@@ -1,0 +1,18 @@
+[package]
+name = "greenlight-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "greenlightd"
+path = "src/main.rs"
+
+[dependencies]
+greenlight-hal.workspace = true
+greenlight-hal-sim.workspace = true
+greenlight-compositor.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+greenlight-hal-mazda-gen1.workspace = true

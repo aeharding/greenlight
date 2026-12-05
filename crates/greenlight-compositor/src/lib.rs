@@ -1,0 +1,220 @@
+//! Greenlight OS Compositor State Machine & Pure-Rust Framebuffer Renderer
+//!
+//! Enforces the safety invariant: whenever `reverse_engaged` is true,
+//! `ActiveSurface::BackupCamera` unconditionally overrides every projection
+//! or UI surface.
+
+pub mod ui;
+
+use greenlight_hal::{CarEvent, CameraEvent, ProjectionKind};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveSurface {
+    /// Safety-critical top hardware overlay plane — always wins!
+    BackupCamera,
+    /// Native Greenlight OS launcher / status dashboard
+    Launcher,
+    /// Active projection stream (Wireless CarPlay / Wireless Android Auto)
+    Projection(ProjectionKind),
+}
+
+#[derive(Debug, Clone)]
+pub struct CompositorState {
+    reverse_engaged: bool,
+    preferred_surface: ActiveSurface,
+    carplay_connected: bool,
+    aa_connected: bool,
+    night_mode: bool,
+}
+
+impl Default for CompositorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompositorState {
+    pub fn new() -> Self {
+        Self {
+            reverse_engaged: false,
+            preferred_surface: ActiveSurface::Launcher,
+            carplay_connected: false,
+            aa_connected: false,
+            night_mode: true,
+        }
+    }
+
+    /// Returns the surface that MUST own the display right now.
+    /// BackupCamera unconditionally preempts all other surfaces (FMVSS 111).
+    pub fn active_surface(&self) -> ActiveSurface {
+        if self.reverse_engaged {
+            ActiveSurface::BackupCamera
+        } else {
+            self.preferred_surface
+        }
+    }
+
+    pub fn is_reverse_engaged(&self) -> bool {
+        self.reverse_engaged
+    }
+
+    pub fn night_mode(&self) -> bool {
+        self.night_mode
+    }
+
+    pub fn set_projection_connected(&mut self, kind: ProjectionKind, connected: bool) {
+        match kind {
+            ProjectionKind::CarPlay => self.carplay_connected = connected,
+            ProjectionKind::AndroidAuto => self.aa_connected = connected,
+        }
+        if connected && self.preferred_surface == ActiveSurface::Launcher {
+            self.preferred_surface = ActiveSurface::Projection(kind);
+        } else if !connected && self.preferred_surface == ActiveSurface::Projection(kind) {
+            self.preferred_surface = if self.carplay_connected {
+                ActiveSurface::Projection(ProjectionKind::CarPlay)
+            } else if self.aa_connected {
+                ActiveSurface::Projection(ProjectionKind::AndroidAuto)
+            } else {
+                ActiveSurface::Launcher
+            };
+        }
+    }
+
+    /// Instant (<50 ms) switch between CarPlay, Android Auto, and Launcher.
+    /// Cannot override BackupCamera while Reverse is engaged.
+    pub fn switch_to(&mut self, surface: ActiveSurface) {
+        if surface != ActiveSurface::BackupCamera {
+            self.preferred_surface = surface;
+        }
+    }
+
+    pub fn on_hal_event(&mut self, event: &CarEvent) {
+        match event {
+            CarEvent::Camera(CameraEvent::ReverseChanged { engaged, .. }) => {
+                self.reverse_engaged = *engaged;
+            }
+            CarEvent::Vehicle(greenlight_hal::VehicleEvent::IlluminationChanged {
+                night_mode,
+                ..
+            }) => {
+                self.night_mode = *night_mode;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Software RGBA/BGRA8888 canvas helper for instant early-boot splash and
+/// diagnostics before full `etnaviv` GLES2 / DRM atomic planes take over.
+pub struct Canvas<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: &'a mut [u32],
+}
+
+impl<'a> Canvas<'a> {
+    pub fn clear(&mut self, bgra: u32) {
+        self.pixels.fill(bgra);
+    }
+
+    pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, bgra: u32) {
+        let x2 = (x + w).min(self.width);
+        let y2 = (y + h).min(self.height);
+        for row in y..y2 {
+            let start = row * self.width + x;
+            let end = row * self.width + x2;
+            self.pixels[start..end].fill(bgra);
+        }
+    }
+
+    pub fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, bgra: u32) {
+        let r2 = r * r;
+        let y0 = (cy - r).max(0) as usize;
+        let y1 = (cy + r + 1).min(self.height as i32) as usize;
+        let x0 = (cx - r).max(0) as usize;
+        let x1 = (cx + r + 1).min(self.width as i32) as usize;
+        for y in y0..y1 {
+            let dy = y as i32 - cy;
+            for x in x0..x1 {
+                let dx = x as i32 - cx;
+                if dx * dx + dy * dy <= r2 {
+                    self.pixels[y * self.width + x] = bgra;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use greenlight_hal::ReverseSource;
+
+    #[test]
+    fn backup_camera_always_overrides_projection() {
+        let mut comp = CompositorState::new();
+        comp.set_projection_connected(ProjectionKind::CarPlay, true);
+        assert_eq!(
+            comp.active_surface(),
+            ActiveSurface::Projection(ProjectionKind::CarPlay)
+        );
+
+        // Engage reverse: BackupCamera MUST preempt CarPlay immediately
+        comp.on_hal_event(&CarEvent::Camera(CameraEvent::ReverseChanged {
+            engaged: true,
+            source: ReverseSource::Gpio,
+        }));
+        assert_eq!(comp.active_surface(), ActiveSurface::BackupCamera);
+
+        // Attempting to switch to Android Auto while in reverse MUST NOT hide camera
+        comp.switch_to(ActiveSurface::Projection(ProjectionKind::AndroidAuto));
+        assert_eq!(comp.active_surface(), ActiveSurface::BackupCamera);
+
+        // Disengaging reverse cleanly restores the newly selected projection
+        comp.on_hal_event(&CarEvent::Camera(CameraEvent::ReverseChanged {
+            engaged: false,
+            source: ReverseSource::Gpio,
+        }));
+        assert_eq!(
+            comp.active_surface(),
+            ActiveSurface::Projection(ProjectionKind::AndroidAuto)
+        );
+    }
+
+    #[test]
+    fn all_six_native_views_render_cleanly_at_800x480() {
+        let mut pixels = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
+        let hw = ui::HardwareStatus {
+            adv7180_ok: true,
+            adv7180_ident: 0x41,
+            mfi_ok: true,
+            mfi_signed_ok: true,
+            wifi_ok: true,
+            usb_ok: true,
+            audio_ok: true,
+            vip_acks: 420,
+            wdi_kicks: 999,
+            ..Default::default()
+        };
+
+        let views = [
+            ui::ActiveView::Home(ui::HomeTile::CarPlay),
+            ui::ActiveView::CarPlay,
+            ui::ActiveView::BackupCamera,
+            ui::ActiveView::MediaRadio,
+            ui::ActiveView::OfflineMaps,
+            ui::ActiveView::Settings(ui::SettingsTab::GreenlightOs),
+            ui::ActiveView::Settings(ui::SettingsTab::MazdaVehicleHal),
+        ];
+        for (i, &v) in views.iter().enumerate() {
+            pixels.fill(0);
+            let mut canvas = Canvas {
+                width: ui::SCREEN_W,
+                height: ui::SCREEN_H,
+                pixels: &mut pixels,
+            };
+            ui::render_view(&mut canvas, v, &hw, i as u32);
+            assert!(canvas.pixels.iter().any(|&p| p != 0), "view {v:?} drew nothing");
+        }
+    }
+}
