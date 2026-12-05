@@ -130,6 +130,8 @@ pub struct MotionState {
     pub settings_vel: f32,
     /// View transition progress (`0.0 -> 1.0`) for smooth slide & fade on view changes.
     pub view_alpha: f32,
+    /// Keeps Frame 0 at `view_alpha == 0.0` so `plane-0` flips with 100% outgoing preview before easing.
+    pub transition_just_started: bool,
     /// Continuous elapsed seconds for 60 fps analog clock & subtle ambient animations.
     pub time_s: f32,
     /// Measured compositor frame rate for diagnostics.
@@ -149,6 +151,7 @@ impl Default for MotionState {
             settings_pos: 0.0,
             settings_vel: 0.0,
             view_alpha: 1.0,
+            transition_just_started: false,
             time_s: 0.0,
             measured_fps: 60.0,
             map_zoom: 1.15,
@@ -179,8 +182,15 @@ impl MotionState {
         let force_s = (target_s - self.settings_pos) * 210.0 - self.settings_vel * 29.0;
         self.settings_vel += force_s * dt;
         self.settings_pos += self.settings_vel * dt;
+        if (target_s - self.settings_pos).abs() < 0.002 && self.settings_vel.abs() < 0.005 {
+            self.settings_pos = target_s;
+            self.settings_vel = 0.0;
+        }
 
-        if self.view_alpha < 1.0 {
+        if self.transition_just_started {
+            self.transition_just_started = false;
+            self.view_alpha = 0.0;
+        } else if self.view_alpha < 1.0 {
             self.view_alpha = (self.view_alpha + dt * 4.5).min(1.0);
         }
         self.map_zoom += (self.map_target_zoom - self.map_zoom) * (dt * 10.0).min(1.0);
@@ -188,6 +198,7 @@ impl MotionState {
 
     pub fn trigger_transition(&mut self) {
         self.view_alpha = 0.0;
+        self.transition_just_started = true;
     }
 }
 
@@ -294,7 +305,10 @@ pub struct UiRenderer {
     map_cache_key: (i32, i32, i32),
     blur_stage: Vec<u32>,
     blur_tmp: Vec<u32>,
+    last_thumb: Vec<u32>,
+    last_thumb_valid: bool,
     blur_active: bool,
+    blur_external: bool,
     blur_passes_done: u8,
     last_page_kind: Option<u8>,
 }
@@ -318,13 +332,22 @@ impl UiRenderer {
             map_cache_key: (i32::MIN, i32::MIN, i32::MIN),
             blur_stage: vec![rgb(0, 0, 0); BLUR_W * BLUR_H],
             blur_tmp: vec![rgb(0, 0, 0); BLUR_W * BLUR_H],
+            last_thumb: vec![rgb(0, 0, 0); BLUR_W * BLUR_H],
+            last_thumb_valid: false,
             blur_active: false,
+            blur_external: false,
             blur_passes_done: 0,
             last_page_kind: None,
         }
     }
 
-    /// Capture an outgoing 800×480 frame into our 200×120 L2-cached frosted-glass transition buffer.
+    /// Synchronize the renderer's active page tracker when hardware-overlay CarPlay bypasses `render()`.
+    pub fn note_active_view(&mut self, view: ActiveView) {
+        self.last_page_kind = Some(view_page_kind(view));
+    }
+
+    /// Capture an outgoing 800×480 frame (e.g. live CODA960 CarPlay overlay) into our 200×120
+    /// L2-cached frosted-glass Layer 0 transition buffer.
     pub fn begin_blur_transition_from(&mut self, outgoing_800x480: &[u32]) {
         if outgoing_800x480.len() < SCREEN_W * SCREEN_H {
             return;
@@ -334,6 +357,7 @@ impl UiRenderer {
         separable_box_blur_r2(&mut self.blur_stage, &mut self.blur_tmp);
         self.blur_passes_done = 1;
         self.blur_active = true;
+        self.blur_external = true;
     }
 
     pub fn render(
@@ -352,32 +376,66 @@ impl UiRenderer {
             if matches!(view, ActiveView::BackupCamera) {
                 // FMVSS 111 safety: Reverse camera ALWAYS snaps in instantaneously (<16 ms, zero blur delay)
                 self.blur_active = false;
-            } else if !self.blur_active {
-                self.begin_blur_transition_from(c.pixels);
+                self.blur_external = false;
+            } else if !self.blur_external {
+                // Always capture from the clean pre-dimmed thumbnail of the outgoing page (never double-dimmed!)
+                if self.last_thumb_valid {
+                    self.blur_stage.copy_from_slice(&self.last_thumb);
+                } else {
+                    downsample_4x4(c.pixels, &mut self.blur_stage);
+                }
+                separable_box_blur_r2(&mut self.blur_stage, &mut self.blur_tmp);
+                self.blur_passes_done = 1;
+                self.blur_active = true;
             }
         }
+        self.blur_external = false;
         self.last_page_kind = Some(page_kind);
 
+        // ── LAYER 0: Base View Backdrop + Optional Blurred Outgoing Preview Layer ───────────
+        // Blur is STRICTLY composited into Layer 0 underneath active UI chrome so foreground text,
+        // icons, and focus pills are NEVER blurred or smudged!
+        let is_live_proj = matches!(view, ActiveView::CarPlay) && live_projection.is_some();
         match view {
-            ActiveView::Home(_) => self.render_home(c, hw, motion),
+            ActiveView::Home(_) => {
+                c.pixels.copy_from_slice(&self.home_backdrop);
+            }
             ActiveView::CarPlay => {
                 if let Some(frame) = live_projection {
                     let n = c.pixels.len().min(frame.len());
                     c.pixels[..n].copy_from_slice(&frame[..n]);
                 } else {
-                    self.render_carplay_standby(c, hw, motion);
+                    c.clear(rgb(0, 0, 0));
                 }
             }
             ActiveView::BackupCamera => {
                 self.render_backup_camera(c, hw, live_camera);
             }
-            ActiveView::Entertainment => self.render_entertainment(c, hw, motion),
-            ActiveView::Navigation => self.render_navigation(c, hw, motion),
-            ActiveView::Settings(tab) => self.render_settings(c, tab, hw, motion),
+            ActiveView::Entertainment | ActiveView::Settings(_) => {
+                c.clear(rgb(0, 0, 0));
+            }
+            ActiveView::Navigation => {
+                let key = (
+                    (motion.map_zoom * 100.0).round() as i32,
+                    (motion.map_pan_x * 4.0).round() as i32,
+                    (motion.map_pan_y * 4.0).round() as i32,
+                );
+                if key != self.map_cache_key {
+                    self.map_cache_key = key;
+                    let mut mc = Canvas {
+                        width: SCREEN_W,
+                        height: SCREEN_H,
+                        pixels: &mut self.map_cache,
+                    };
+                    rasterize_osm_map(&mut self.fonts, &mut mc, motion);
+                }
+                let n = c.pixels.len().min(self.map_cache.len());
+                c.pixels[..n].copy_from_slice(&self.map_cache[..n]);
+            }
         }
 
-        // Silky 60 fps CarPlay-style frosted-glass blur + gentle zoom crossfade on page transitions!
-        if self.blur_active && !matches!(view, ActiveView::BackupCamera) {
+        let mut hide_fg_for_frame0 = false;
+        if self.blur_active && !matches!(view, ActiveView::BackupCamera) && !is_live_proj {
             if motion.view_alpha >= 0.995 {
                 self.blur_active = false;
             } else {
@@ -388,12 +446,43 @@ impl UiRenderer {
                 let t = motion.view_alpha.clamp(0.0, 1.0);
                 let inv = 1.0 - t;
                 let ease = 1.0 - inv * inv * inv; // Cubic ease-out
-                let overlay_alpha = ((1.0 - ease) * 244.0).round() as u8;
+                let overlay_alpha = ((1.0 - ease) * 255.0).round() as u8;
                 if overlay_alpha > 1 {
-                    let zoom = 1.0 + 0.055 * ease;
+                    let zoom = 1.0 + 0.045 * ease;
                     composite_blur_overlay(&self.blur_stage, c.pixels, overlay_alpha, zoom);
                 }
+                // On Frame 0 (t < 0.02), show 100% of the outgoing blurred preview on Layer 0 so
+                // plane-1 (CarPlay) -> plane-0 handoff has ZERO pop or flash; Layer 1 appears crisp on Frame 1+.
+                if t < 0.02 {
+                    hide_fg_for_frame0 = true;
+                } else if overlay_alpha > 16 {
+                    // Subtle obsidian scrim on Layer 0 so crisp Layer 1 foreground text always pops
+                    let scrim = (u16::from(overlay_alpha) * 110 / 255) as u8;
+                    fill_translucent_rect(c, 0, 0, SCREEN_W, SCREEN_H, rgb(0, 0, 0), scrim);
+                }
             }
+        }
+
+        // ── LAYER 1: Crisp Foreground UI Chrome & Typography (Never Blurred!) ──────────────
+        if !hide_fg_for_frame0 {
+            match view {
+                ActiveView::Home(_) => self.render_home(c, hw, motion),
+                ActiveView::CarPlay => {
+                    if live_projection.is_none() {
+                        self.render_carplay_standby(c, hw, motion);
+                    }
+                }
+                ActiveView::BackupCamera => {}
+                ActiveView::Entertainment => self.render_entertainment(c, hw, motion),
+                ActiveView::Navigation => self.render_navigation(c, hw, motion),
+                ActiveView::Settings(tab) => self.render_settings(c, tab, hw, motion),
+            }
+        }
+
+        // Capture clean pre-dimmed 200x120 thumbnail for the next outgoing page transition
+        if !matches!(view, ActiveView::BackupCamera) {
+            downsample_4x4(c.pixels, &mut self.last_thumb);
+            self.last_thumb_valid = true;
         }
 
         // Smooth real-time night dimmer when brightness slider < 4900 (alongside LVDS UART1 cmd)
@@ -409,11 +498,9 @@ impl UiRenderer {
         }
     }
 
-    /// Mazda Gen-2-inspired Home Screen:
-    /// Pure obsidian `#000000`, left etched rotary ring + curved 60 fps spring-animated dial menu,
-    /// right minimalist analog clock with smooth sweeping hands.
+    /// Mazda Gen-2-inspired Home Screen (Layer 1 foreground — backdrop is already painted on Layer 0):
+    /// Left etched rotary ring + curved 60 fps spring-animated dial menu, right minimalist analog clock.
     fn render_home(&mut self, c: &mut Canvas<'_>, hw: &HardwareStatus, motion: &MotionState) {
-        c.pixels.copy_from_slice(&self.home_backdrop);
 
         // Curved vertical menu list gliding smoothly along the etched ring via `motion.dial_pos`
         for (idx, tile) in HomeTile::ALL.iter().enumerate() {
@@ -551,7 +638,6 @@ impl UiRenderer {
 
     /// Refined Wireless CarPlay standby / pairing screen (when no live H.264 stream is active yet).
     fn render_carplay_standby(&mut self, c: &mut Canvas<'_>, hw: &HardwareStatus, motion: &MotionState) {
-        c.clear(rgb(0, 0, 0));
         self.draw_clean_header(c, "CarPlay", "Wireless CarPlay", hw);
 
         // Left: subtle concentric breathing silver rings (pure minimalist aesthetic)
@@ -660,7 +746,6 @@ impl UiRenderer {
 
     /// Real USB / SD Audio Player & Minimalist FM Tuner View (lists REAL scanned files from `/mnt/usb`!).
     fn render_entertainment(&mut self, c: &mut Canvas<'_>, hw: &HardwareStatus, motion: &MotionState) {
-        c.clear(rgb(0, 0, 0));
         self.draw_clean_header(
             c,
             "Entertainment",
@@ -770,26 +855,8 @@ impl UiRenderer {
         }
     }
 
-    /// Real Offline OpenStreetMap Vector Maps View (Madison, WI Isthmus OSM coordinates, 60 fps pan/zoom).
+    /// Real Offline OpenStreetMap Vector Maps View (Layer 1 HUD — cached OSM map is painted on Layer 0).
     fn render_navigation(&mut self, c: &mut Canvas<'_>, hw: &HardwareStatus, motion: &MotionState) {
-        // Pre-cached OSM vector map layer: only re-rasterize when zoom/pan moves (1.2ms memcpy when settled -> 60 FPS!)
-        let key = (
-            (motion.map_zoom * 100.0).round() as i32,
-            (motion.map_pan_x * 4.0).round() as i32,
-            (motion.map_pan_y * 4.0).round() as i32,
-        );
-        if key != self.map_cache_key {
-            self.map_cache_key = key;
-            let mut mc = Canvas {
-                width: SCREEN_W,
-                height: SCREEN_H,
-                pixels: &mut self.map_cache,
-            };
-            rasterize_osm_map(&mut self.fonts, &mut mc, motion);
-        }
-        let n = c.pixels.len().min(self.map_cache.len());
-        c.pixels[..n].copy_from_slice(&self.map_cache[..n]);
-
         // Minimal translucent obsidian HUD turn card + zoom readout
         fill_translucent_rect(c, 28, 74, 355, 80, rgb(0, 0, 0), 215);
         draw_hline(c, 28, 383, 74, rgb(56, 62, 72));
@@ -854,7 +921,7 @@ impl UiRenderer {
         }
     }
 
-    /// Refined Mazda Gen-2 Settings View (left hairline rail + right clean key/value rows).
+    /// Refined Mazda Gen-2 Settings View (Layer 1 crisp chrome over Layer 0 backdrop — zero blur bleed!).
     fn render_settings(
         &mut self,
         c: &mut Canvas<'_>,
@@ -862,22 +929,27 @@ impl UiRenderer {
         hw: &HardwareStatus,
         motion: &MotionState,
     ) {
-        c.clear(rgb(0, 0, 0));
         self.draw_clean_header(c, "Settings", "Open Car HAL v1", hw);
 
-        // Left vertical rail (x=36..245)
+        // Left vertical rail (x=24..248), strictly below y=58 header divider
         draw_vline(c, 248, 76, 444, rgb(28, 32, 38));
-        // Spring-animated subtle highlight bar on the active tab
-        let sel_y = 104.0 + motion.settings_pos * 64.0;
-        draw_soft_radial_glow(c, 128.0, sel_y + 12.0, 74.0, rgb(66, 70, 80), 42);
-        c.fill_rect(246, sel_y as usize - 6, 2, 34, rgb(238, 242, 246));
+
+        // Crisp bounded glass highlight pill + 2px active bar (replaces bleeding 74px radial glow!)
+        let sel_y = (104.0 + motion.settings_pos * 64.0).round() as usize;
+        let pill_y = sel_y.saturating_sub(12).max(66);
+        let pill_h = 46usize;
+        fill_translucent_rect(c, 24, pill_y, 218, pill_h, rgb(42, 48, 58), 115);
+        draw_hline(c, 24, 242, pill_y, rgb(76, 84, 98));
+        draw_hline(c, 24, 242, pill_y + pill_h, rgb(48, 54, 64));
+        c.fill_rect(246, pill_y + 6, 2, pill_h - 12, rgb(244, 247, 250));
 
         for (i, t) in SettingsTab::ALL.iter().enumerate() {
             let y = 122.0 + (i as f32) * 64.0;
-            let active = *t == tab;
-            let col = if active { rgb(248, 250, 252) } else { rgb(176, 182, 192) };
-            let px = if active { 22.0 } else { 18.0 };
-            self.fonts.draw_text(c, 44.0, y, Weight::Light, px, col, 248, t.label());
+            let focus = (1.0 - (i as f32 - motion.settings_pos).abs()).clamp(0.0, 1.0);
+            let lum = (164.0 + 86.0 * focus).round() as u8;
+            let col = rgb(lum, lum.saturating_add(2), lum.saturating_add(4));
+            let px = 18.0 + 3.5 * focus;
+            self.fonts.draw_text(c, 42.0, y, Weight::Light, px, col, 250, t.label());
         }
 
         // Right settings panel (x=282..760)
@@ -903,7 +975,7 @@ impl UiRenderer {
             SettingsTab::System => vec![
                 ("Kernel", hw.kernel_version.clone()),
                 ("Audio Device", if hw.audio_alsa_ok { hw.audio_card_name.clone() } else { "TLV320AIC310x".into() }),
-                ("H.264 Decode", if hw.vpu_coda_ok { "OpenH264 NEON · CODA960 Ready".into() } else { "OpenH264 NEON SIMD".into() }),
+                ("H.264 Decode", if hw.vpu_coda_ok { "CODA960 HW VPU · Zero-Copy DMABUF".into() } else { "OpenH264 NEON SIMD".into() }),
                 ("Flash Safety", "Zero Writes (NOR/NAND/eMMC Off)".into()),
             ],
         };

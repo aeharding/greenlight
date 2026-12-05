@@ -317,13 +317,17 @@ pub fn run_cmu_supervisor() {
                         }
                     }
                     UiEvent::SetView(v) => {
+                        let page_changed =
+                            std::mem::discriminant(&active_view) != std::mem::discriminant(&v);
                         if let ActiveView::Home(t) = v {
                             home_idx = HomeTile::ALL.iter().position(|x| *x == t).unwrap_or(0);
                         } else if let ActiveView::Settings(tab) = v {
                             settings_idx = SettingsTab::ALL.iter().position(|x| *x == tab).unwrap_or(0);
                         }
                         active_view = v;
-                        motion.trigger_transition();
+                        if page_changed {
+                            motion.trigger_transition();
+                        }
                         if matches!(v, ActiveView::CarPlay) && carplay_live {
                             if audio_player.is_playing() {
                                 audio_player.stop();
@@ -689,9 +693,12 @@ pub fn run_cmu_supervisor() {
                 g.clock_min = clock_m;
             }
 
+            let mut disable_overlay_after_present = false;
             if !use_hw_overlay {
-                // Leaving live hardware-overlay CarPlay -> Home/Native: snapshot active YUV420 frame
-                // ONCE for our 60 fps frosted-glass blur-out transition, then disable overlay in 1 ioctl!
+                // Leaving live hardware-overlay CarPlay -> Home/Native:
+                // 1. Snapshot the live CODA960 YUV420 overlay buffer into `d.scratch` for Layer 0 blur.
+                // 2. Keep `plane-1` visible until `plane-0` has rendered AND flipped Frame 0 onto glass!
+                //    This eliminates the 1-VSYNC stale pre-CarPlay Home flash completely.
                 if let Some(ref mut d) = drm
                     && d.is_overlay_active()
                 {
@@ -701,10 +708,9 @@ pub fn run_cmu_supervisor() {
                     {
                         renderer.begin_blur_transition_from(&d.scratch);
                     }
-                    d.disable_overlay();
-                }
-                // Release any held/pending overlay buffers back to CODA960 while overlay is hidden
-                if let Some(ref ipc) = video_ipc {
+                    disable_overlay_after_present = true;
+                } else if let Some(ref ipc) = video_ipc {
+                    // Overlay already off — release any leftover buffers immediately
                     if let Some(idx) = held_overlay_buf.take() {
                         ipc.send_release(idx);
                     }
@@ -717,6 +723,7 @@ pub fn run_cmu_supervisor() {
             let mut overlay_handled_frame = false;
             let mut frame_presented = false;
             if use_hw_overlay {
+                renderer.note_active_view(ActiveView::CarPlay);
                 if let Some(next_idx) = pending_overlay_queue.pop_front() {
                     if let Some(ref mut d) = drm
                         && d.present_overlay(next_idx as usize)
@@ -737,6 +744,7 @@ pub fn run_cmu_supervisor() {
                 overlay_handled_frame = true;
             } else if in_live_carplay && shm_carplay_live {
                 // Fallback SHM CarPlay (e.g. OpenH264 SW) blitted via write-combined DRM dumb buffer!
+                renderer.note_active_view(ActiveView::CarPlay);
                 let seq = proj_hdr.map(|h| h.frame_seq).unwrap_or(0);
                 let view_changed = last_presented_view != Some(rendered_view);
                 if (seq != last_proj_seq || view_changed)
@@ -753,6 +761,7 @@ pub fn run_cmu_supervisor() {
                 overlay_handled_frame = true;
             } else if matches!(last_presented_view, Some(ActiveView::CarPlay))
                 && !matches!(rendered_view, ActiveView::BackupCamera)
+                && !disable_overlay_after_present
                 && !dmabuf_stream_live
                 && let Some(ref mut d) = drm
             {
@@ -790,6 +799,20 @@ pub fn run_cmu_supervisor() {
                     if cam_live { Some(&cam_buf) } else { None },
                 );
                 d.present();
+                if disable_overlay_after_present {
+                    // Wait until `plane-0` has physically flipped to Frame 0 before disabling `plane-1`!
+                    // Then release overlay DMABUFs safely after IPU1 DP FG stops scanning them.
+                    d.wait_flip_complete();
+                    d.disable_overlay();
+                    if let Some(ref ipc) = video_ipc {
+                        if let Some(idx) = held_overlay_buf.take() {
+                            ipc.send_release(idx);
+                        }
+                        while let Some(idx) = pending_overlay_queue.pop_front() {
+                            ipc.send_release(idx);
+                        }
+                    }
+                }
                 last_presented_view = Some(rendered_view);
                 frame_presented = true;
             }

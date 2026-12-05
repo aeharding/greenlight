@@ -325,4 +325,190 @@ mod tests {
         comp.set_projection_connected(ProjectionKind::AndroidAuto, false);
         assert_eq!(comp.active_surface(), ActiveSurface::Launcher);
     }
+
+    #[test]
+    fn settings_highlight_never_bleeds_into_header_or_blurs_foreground() {
+        let mut renderer = ui::UiRenderer::new();
+        let hw = ui::HardwareStatus {
+            brightness: 5000,
+            ..Default::default()
+        };
+        let mut m0 = ui::MotionState::default();
+        let mut buf0 = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
+        {
+            let mut c = Canvas {
+                width: ui::SCREEN_W,
+                height: ui::SCREEN_H,
+                pixels: &mut buf0,
+            };
+            renderer.render(
+                &mut c,
+                ui::ActiveView::Settings(ui::SettingsTab::Display),
+                &hw,
+                &m0,
+                None,
+                None,
+            );
+        }
+
+        // Move focus through all 4 Settings tabs and verify the header (y < 58) is 100% invariant!
+        let header_ref = buf0[..ui::SCREEN_W * 58].to_vec();
+        for (idx, tab) in ui::SettingsTab::ALL.iter().enumerate() {
+            m0.settings_pos = idx as f32;
+            let mut buf = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
+            let mut c = Canvas {
+                width: ui::SCREEN_W,
+                height: ui::SCREEN_H,
+                pixels: &mut buf,
+            };
+            renderer.render(&mut c, ui::ActiveView::Settings(*tab), &hw, &m0, None, None);
+            assert_eq!(
+                &buf[..ui::SCREEN_W * 58],
+                &header_ref[..],
+                "Settings tab {tab:?} highlight bled into header!"
+            );
+        }
+
+        // Now trigger a transition from a bright outgoing CarPlay frame into Settings and verify
+        // Layer 1 foreground Settings text stays razor-sharp (peak white >= 240) mid-transition!
+        let bright_carplay = vec![0xff_30_90_e0; ui::SCREEN_W * ui::SCREEN_H];
+        renderer.note_active_view(ui::ActiveView::CarPlay);
+        renderer.begin_blur_transition_from(&bright_carplay);
+        let mut mt = ui::MotionState::default();
+        mt.trigger_transition();
+        mt.step(0.05, ui::HomeTile::Settings, ui::SettingsTab::Display); // Frame 0 (view_alpha == 0)
+        mt.step(1.0 / 60.0, ui::HomeTile::Settings, ui::SettingsTab::Display); // Frame 1 (mid-blur)
+        let mut mid = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
+        {
+            let mut c = Canvas {
+                width: ui::SCREEN_W,
+                height: ui::SCREEN_H,
+                pixels: &mut mid,
+            };
+            renderer.render(
+                &mut c,
+                ui::ActiveView::Settings(ui::SettingsTab::Display),
+                &hw,
+                &mt,
+                None,
+                None,
+            );
+        }
+        // Check header title region (x=30..140, y=15..45) has crisp high-contrast white text (>= 235)
+        let mut peak_luma = 0u32;
+        for y in 15..45 {
+            for x in 30..140 {
+                let p = mid[y * ui::SCREEN_W + x];
+                peak_luma = peak_luma.max((p >> 16) & 0xff);
+            }
+        }
+        assert!(
+            peak_luma >= 235,
+            "Layer 1 Settings header text was washed out/blurred by Layer 0 (peak_luma={peak_luma})"
+        );
+    }
+
+    #[test]
+    fn carplay_to_home_frame0_has_zero_pop_and_smooth_dissolve() {
+        let mut renderer = ui::UiRenderer::new();
+        let hw = ui::HardwareStatus {
+            brightness: 5000,
+            carplay_connected: true,
+            ..Default::default()
+        };
+        let solid_carplay = vec![0xff_e0_60_20; ui::SCREEN_W * ui::SCREEN_H];
+        renderer.note_active_view(ui::ActiveView::CarPlay);
+        renderer.begin_blur_transition_from(&solid_carplay);
+
+        let mut motion = ui::MotionState::default();
+        motion.trigger_transition();
+        // Even with a worst-case 50 ms dt on exit, Frame 0 MUST hold view_alpha == 0.0 (zero pop!)
+        motion.step(0.05, ui::HomeTile::CarPlay, ui::SettingsTab::Display);
+        assert_eq!(motion.view_alpha, 0.0, "Frame 0 popped past view_alpha=0.0!");
+
+        let mut f0 = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
+        {
+            let mut c = Canvas {
+                width: ui::SCREEN_W,
+                height: ui::SCREEN_H,
+                pixels: &mut f0,
+            };
+            renderer.render(
+                &mut c,
+                ui::ActiveView::Home(ui::HomeTile::CarPlay),
+                &hw,
+                &motion,
+                None,
+                None,
+            );
+        }
+        // Center pixel of Frame 0 must closely match the outgoing orange CarPlay frame (not obsidian black!)
+        let center = f0[240 * ui::SCREEN_W + 400];
+        let r = (center >> 16) & 0xff;
+        assert!(r >= 200, "Frame 0 flashed dark/stale instead of matching CarPlay (r={r})");
+
+        // Advance to end of transition and confirm clean convergence to obsidian Home
+        for _ in 0..30 {
+            motion.step(1.0 / 60.0, ui::HomeTile::CarPlay, ui::SettingsTab::Display);
+        }
+        assert_eq!(motion.view_alpha, 1.0);
+        let mut f_end = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
+        {
+            let mut c = Canvas {
+                width: ui::SCREEN_W,
+                height: ui::SCREEN_H,
+                pixels: &mut f_end,
+            };
+            renderer.render(
+                &mut c,
+                ui::ActiveView::Home(ui::HomeTile::CarPlay),
+                &hw,
+                &motion,
+                None,
+                None,
+            );
+        }
+        let corner = f_end[10 * ui::SCREEN_W + 10];
+        assert_eq!(corner & 0x00ff_ffff, 0, "Home corner did not settle cleanly to obsidian");
+    }
+
+    #[test]
+    fn backup_camera_preempts_mid_blur_transition_immediately() {
+        let mut renderer = ui::UiRenderer::new();
+        let hw = ui::HardwareStatus {
+            brightness: 5000,
+            camera_streaming: true,
+            ..Default::default()
+        };
+        let bright = vec![0xff_ff_00_00; ui::SCREEN_W * ui::SCREEN_H];
+        let cam_frame = vec![0xff_00_cc_44; ui::SCREEN_W * ui::SCREEN_H];
+        renderer.note_active_view(ui::ActiveView::CarPlay);
+        renderer.begin_blur_transition_from(&bright);
+
+        let mut motion = ui::MotionState::default();
+        motion.trigger_transition();
+        motion.step(0.016, ui::HomeTile::CarPlay, ui::SettingsTab::Display);
+
+        let mut out = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
+        {
+            let mut c = Canvas {
+                width: ui::SCREEN_W,
+                height: ui::SCREEN_H,
+                pixels: &mut out,
+            };
+            renderer.render(
+                &mut c,
+                ui::ActiveView::BackupCamera,
+                &hw,
+                &motion,
+                None,
+                Some(&cam_frame),
+            );
+        }
+        // Center of reverse camera MUST show pure green camera feed immediately, zero red blur!
+        let center = out[240 * ui::SCREEN_W + 400];
+        let r = (center >> 16) & 0xff;
+        let g = (center >> 8) & 0xff;
+        assert!(g >= 180 && r < 20, "Reverse camera delayed/contaminated by blur: r={r}, g={g}");
+    }
 }

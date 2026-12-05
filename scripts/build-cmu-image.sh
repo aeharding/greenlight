@@ -262,21 +262,23 @@ echo "=== GREENLIGHT OS SINGLE-STAGE INIT (Mainline Linux $(uname -r)) ==="
     fi
   done
 
-  for i in 1 2 3 4 5 6; do
-    [ -d /sys/class/net/wlan0 ] && break
-    sleep 1
-  done
-
-  if [ -d /sys/class/net/wlan0 ] && [ -x /usr/sbin/hostapd ]; then
-    ip link set wlan0 up 2>/dev/null || true
-    ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
-    WMAC=$(cat /sys/class/net/wlan0/address 2>/dev/null | tr -d ":" | tr "A-F" "a-f")
-    OUI=$(echo "$WMAC" | cut -c1-6)
-    LAST_HEX=$(echo "$WMAC" | cut -c11-12)
-    BT_LAST=$(printf "%02x" $(( (0x$LAST_HEX - 1) & 0xff )) 2>/dev/null || echo "$LAST_HEX")
-    BMAC="$(echo "$WMAC" | cut -c1-10)$BT_LAST"
-    CARPLAY_IE="dd4400a0400000020022010b477265656e6c6967687400020b477265656e6c6967687400030b477265656e6c69676874000403${OUI}0606${BMAC}0706${WMAC}"
-    cat > /tmp/hostapd.conf << HEOF
+  # Launch Wi-Fi AP, Bluetooth/D-Bus, and ALSA/Reverse-Camera bring-up IN PARALLEL
+  # (eliminates ~6-7s of serial sleep chains for fast cold-boot -> Wireless CarPlay!).
+  (
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      [ -d /sys/class/net/wlan0 ] && break
+      usleep 300000
+    done
+    if [ -d /sys/class/net/wlan0 ] && [ -x /usr/sbin/hostapd ]; then
+      ip link set wlan0 up 2>/dev/null || true
+      ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
+      WMAC=$(cat /sys/class/net/wlan0/address 2>/dev/null | tr -d ":" | tr "A-F" "a-f")
+      OUI=$(echo "$WMAC" | cut -c1-6)
+      LAST_HEX=$(echo "$WMAC" | cut -c11-12)
+      BT_LAST=$(printf "%02x" $(( (0x$LAST_HEX - 1) & 0xff )) 2>/dev/null || echo "$LAST_HEX")
+      BMAC="$(echo "$WMAC" | cut -c1-10)$BT_LAST"
+      CARPLAY_IE="dd4400a0400000020022010b477265656e6c6967687400020b477265656e6c6967687400030b477265656e6c69676874000403${OUI}0606${BMAC}0706${WMAC}"
+      cat > /tmp/hostapd.conf << HEOF
 interface=wlan0
 driver=nl80211
 ssid=Greenlight-CarPlay
@@ -295,14 +297,6 @@ max_num_sta=7
 dtim_period=1
 beacon_int=100
 uapsd_advertisement_enabled=0
-interworking=1
-internet=0
-asra=0
-esr=0
-uesa=0
-venue_group=10
-venue_type=1
-access_network_type=4
 rts_threshold=2347
 fragm_threshold=2346
 supported_rates=60 90 120 180 240 360 480 540
@@ -330,64 +324,73 @@ vendor_elements=${CARPLAY_IE}
 assocresp_elements=${CARPLAY_IE}
 ctrl_interface=/var/run/hostapd
 HEOF
-    echo "Greenlight-CarPlay" > /tmp/greenlight-ssid
-    /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
-    /bin/udhcpd /etc/udhcpd.conf >/tmp/udhcpd.log 2>&1 || true
-    # Real Linux 7.3.7 low-latency TCP & 4 MiB socket buffers for 60 fps Wireless CarPlay
-    /usr/bin/iw dev wlan0 set power_save off 2>/dev/null || true
-    echo 0 > /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null || true
-    echo 0 > /proc/sys/net/ipv4/tcp_autocorking 2>/dev/null || true
-    echo 1 > /proc/sys/net/ipv4/tcp_thin_dupack 2>/dev/null || true
-    echo 1 > /proc/sys/net/ipv4/tcp_thin_linear_timeouts 2>/dev/null || true
-    echo 1 > /proc/sys/net/ipv4/tcp_no_metrics_save 2>/dev/null || true
-    echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || true
-    echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true
-    echo 4194304 > /proc/sys/net/core/rmem_max 2>/dev/null || true
-    echo 4194304 > /proc/sys/net/core/wmem_max 2>/dev/null || true
-  fi
+      echo "Greenlight-CarPlay" > /tmp/greenlight-ssid
+      /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
+      /bin/udhcpd /etc/udhcpd.conf >/tmp/udhcpd.log 2>&1 || true
+      # Real Linux 7.3.7 low-latency TCP, 4 MiB buffers, and wlcore CAM mode (sleep_auth=0)
+      /usr/bin/iw dev wlan0 set power_save off 2>/dev/null || true
+      for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
+        [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
+      done
+      echo 0 > /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null || true
+      echo 0 > /proc/sys/net/ipv4/tcp_autocorking 2>/dev/null || true
+      echo 1 > /proc/sys/net/ipv4/tcp_thin_dupack 2>/dev/null || true
+      echo 1 > /proc/sys/net/ipv4/tcp_thin_linear_timeouts 2>/dev/null || true
+      echo 1 > /proc/sys/net/ipv4/tcp_no_metrics_save 2>/dev/null || true
+      echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || true
+      echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true
+      echo 4194304 > /proc/sys/net/core/rmem_max 2>/dev/null || true
+      echo 4194304 > /proc/sys/net/core/wmem_max 2>/dev/null || true
+    fi
+  ) &
 
-  if [ -x /usr/bin/btattach ] && [ -c /dev/ttymxc3 ]; then
-    /usr/bin/btattach -B /dev/ttymxc3 -P h4 -S 3000000 >/tmp/btattach.log 2>&1 &
-    sleep 1
-  fi
+  (
+    if [ -x /usr/bin/btattach ] && [ -c /dev/ttymxc3 ]; then
+      /usr/bin/btattach -B /dev/ttymxc3 -P h4 -S 3000000 >/tmp/btattach.log 2>&1 &
+    fi
+    if [ -x /usr/bin/dbus-daemon ] && [ -x /usr/libexec/bluetooth/bluetoothd ]; then
+      /usr/bin/dbus-daemon --system --nofork >/tmp/dbus.log 2>&1 &
+      for i in 1 2 3 4 5 6 7 8 9 10; do
+        [ -S /run/dbus/system_bus_socket ] && break
+        usleep 100000
+      done
+      /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
+    fi
+  ) &
 
-  if [ -x /usr/bin/dbus-daemon ] && [ -x /usr/libexec/bluetooth/bluetoothd ]; then
-    /usr/bin/dbus-daemon --system --nofork >/tmp/dbus.log 2>&1 &
-    sleep 1
-    /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
-    sleep 1
-  fi
+  (
+    if [ -e /dev/snd/controlC0 ] && [ -x /usr/bin/amixer ]; then
+      /usr/bin/amixer -c 0 sset "PCM" 127 unmute >/dev/null 2>&1 || true
+      /usr/bin/amixer -c 0 sset "Left DAC Mux" "DAC_L1" >/dev/null 2>&1 || true
+      /usr/bin/amixer -c 0 sset "Right DAC Mux" "DAC_R1" >/dev/null 2>&1 || true
+      /usr/bin/amixer -c 0 sset "Left Line Mixer DACL1" on >/dev/null 2>&1 || true
+      /usr/bin/amixer -c 0 sset "Right Line Mixer DACR1" on >/dev/null 2>&1 || true
+      /usr/bin/amixer -c 0 sset "Line DAC" 118 unmute >/dev/null 2>&1 || true
+      /usr/bin/amixer -c 0 sset "Line" 127 unmute >/dev/null 2>&1 || true
+    fi
 
-  if [ -e /dev/snd/controlC0 ] && [ -x /usr/bin/amixer ]; then
-    /usr/bin/amixer -c 0 sset "PCM" 127 unmute >/dev/null 2>&1 || true
-    /usr/bin/amixer -c 0 sset "Left DAC Mux" "DAC_L1" >/dev/null 2>&1 || true
-    /usr/bin/amixer -c 0 sset "Right DAC Mux" "DAC_R1" >/dev/null 2>&1 || true
-    /usr/bin/amixer -c 0 sset "Left Line Mixer DACL1" on >/dev/null 2>&1 || true
-    /usr/bin/amixer -c 0 sset "Right Line Mixer DACR1" on >/dev/null 2>&1 || true
-    /usr/bin/amixer -c 0 sset "Line DAC" 118 unmute >/dev/null 2>&1 || true
-    /usr/bin/amixer -c 0 sset "Line" 127 unmute >/dev/null 2>&1 || true
-  fi
-
-  if [ -x /usr/bin/media-ctl ] && [ -x /usr/bin/greenlight-v4l2-cam ] && [ -c /dev/video7 ]; then
-    /usr/bin/media-ctl -r >/dev/null 2>&1 || true
-    /usr/bin/media-ctl -l "'\''adv7180 1-0020'\'':0->'\''ipu2_csi1_mux'\'':1[1]" >/dev/null 2>&1 || true
-    /usr/bin/media-ctl -l "'\''ipu2_csi1_mux'\'':2->'\''ipu2_csi1'\'':0[1]" >/dev/null 2>&1 || true
-    /usr/bin/media-ctl -l "'\''ipu2_csi1'\'':2->'\''ipu2_csi1 capture'\'':0[1]" >/dev/null 2>&1 || true
-    /usr/bin/media-ctl -V "'\''adv7180 1-0020'\'':0[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
-    /usr/bin/media-ctl -V "'\''ipu2_csi1_mux'\'':2[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
-    /usr/bin/media-ctl -V "'\''ipu2_csi1'\'':2[fmt:UYVY8_2X8/720x480 field:interlaced]" >/dev/null 2>&1 || true
-    /usr/bin/v4l2-ctl -d /dev/video7 --set-fmt-video=width=720,height=480,pixelformat=UYVY,field=interlaced >/dev/null 2>&1 || true
-    i2cset -y -f 1 0x20 0x0f 0x04 >/dev/null 2>&1 || true
-    i2cset -y -f 1 0x20 0x03 0x0c >/dev/null 2>&1 || true
-    i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
-    i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
-    i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
-    /usr/bin/greenlight-v4l2-cam /dev/video7 >/tmp/v4l2_cam.log 2>&1 &
-    usleep 450000
-    i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
-    i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
-    i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
-  fi
+    if [ -x /usr/bin/media-ctl ] && [ -x /usr/bin/greenlight-v4l2-cam ] && [ -c /dev/video7 ]; then
+      /usr/bin/media-ctl -r >/dev/null 2>&1 || true
+      /usr/bin/media-ctl -l "'\''adv7180 1-0020'\'':0->'\''ipu2_csi1_mux'\'':1[1]" >/dev/null 2>&1 || true
+      /usr/bin/media-ctl -l "'\''ipu2_csi1_mux'\'':2->'\''ipu2_csi1'\'':0[1]" >/dev/null 2>&1 || true
+      /usr/bin/media-ctl -l "'\''ipu2_csi1'\'':2->'\''ipu2_csi1 capture'\'':0[1]" >/dev/null 2>&1 || true
+      /usr/bin/media-ctl -V "'\''adv7180 1-0020'\'':0[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
+      /usr/bin/media-ctl -V "'\''ipu2_csi1_mux'\'':2[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
+      /usr/bin/media-ctl -V "'\''ipu2_csi1'\'':2[fmt:UYVY8_2X8/720x480 field:interlaced]" >/dev/null 2>&1 || true
+      /usr/bin/v4l2-ctl -d /dev/video7 --set-fmt-video=width=720,height=480,pixelformat=UYVY,field=interlaced >/dev/null 2>&1 || true
+      i2cset -y -f 1 0x20 0x0f 0x04 >/dev/null 2>&1 || true
+      i2cset -y -f 1 0x20 0x03 0x0c >/dev/null 2>&1 || true
+      i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
+      i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
+      i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
+      /usr/bin/greenlight-v4l2-cam /dev/video7 >/tmp/v4l2_cam.log 2>&1 &
+      usleep 450000
+      i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
+      i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
+      i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
+    fi
+  ) &
+  wait
 ) &
 
 exec /bin/sh

@@ -876,7 +876,7 @@ impl DrmDisplay {
     }
 
     /// Wait for any in-flight kernel VSYNC page-flip event without busy-spinning.
-    fn wait_flip_complete(&mut self) {
+    pub fn wait_flip_complete(&mut self) {
         if !self.flip_pending {
             return;
         }
@@ -896,6 +896,7 @@ impl DrmDisplay {
 
     /// Snapshot the currently displayed primary front buffer into `self.scratch`.
     pub fn snapshot_front_to_scratch(&mut self) {
+        self.wait_flip_complete();
         let src = self.buffers[self.front].map;
         unsafe {
             ptr::copy_nonoverlapping(src, self.scratch.as_mut_ptr(), SCREEN_W * SCREEN_H);
