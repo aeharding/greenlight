@@ -8,6 +8,8 @@
 //! - `ecspi1` (`mx25l6405d` NOR flash), `gpmi` NAND, `usdhc3` eMMC: DISABLED for zero brick risk.
 
 pub mod adv7180;
+pub mod carplay_ie;
+pub mod lvds_uart;
 pub mod mfi;
 pub mod vip;
 

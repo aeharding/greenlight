@@ -44,7 +44,7 @@
 		regulator-min-microvolt = <1800000>;
 		regulator-max-microvolt = <1800000>;
 		gpio = <&gpio4 25 GPIO_ACTIVE_HIGH>; /* GPIO4_IO25 = GPIO 121 (DO_WL_EN) */
-		startup-delay-us = <70000>;
+		startup-delay-us = <150000>;
 		enable-active-high;
 	};
 
@@ -67,6 +67,49 @@
 		enable-active-high;
 		regulator-always-on;
 	};
+
+	reg_audio_3v3: regulator-audio-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "audio-3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
+	reg_audio_1v8: regulator-audio-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "audio-1v8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+	};
+
+	sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "mazda-aic310x";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,bitclock-master = <&sound_codec>;
+		simple-audio-card,frame-master = <&sound_codec>;
+		simple-audio-card,widgets =
+			"Line", "Line Out",
+			"Microphone", "Mic Jack";
+		simple-audio-card,routing =
+			"Line Out", "LLOUT",
+			"Line Out", "RLOUT",
+			"Line Out", "HPLOUT",
+			"Line Out", "HPROUT",
+			"LINE1L", "Mic Jack",
+			"LINE1R", "Mic Jack";
+
+		sound_cpu: simple-audio-card,cpu {
+			sound-dai = <&ssi1>;
+		};
+
+		sound_codec: simple-audio-card,codec {
+			sound-dai = <&tlv320aic310x>;
+			system-clock-frequency = <12000000>;
+		};
+	};
 };
 
 /*
@@ -80,7 +123,43 @@
  * - &ocotp  (i.MX6 eFuses):                    DISABLED
  */
 
+/* UART1 (0x02020000): 7" Mazda LVDS Display MCU (Multi-Touch + Backlight @ 230400 8E1) */
+&uart1 {
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	status = "okay";
+};
+
+/* UART2 (0x021e8000): Console debug UART (115200 8N1) */
 &uart2 {
+	status = "okay";
+};
+
+/* UART4 (0x021f0000): TI WL1285Q Bluetooth HCI (/dev/ttymxc3, 3 Mbps H4/LL) */
+&uart4 {
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	uart-has-rtscts;
+	status = "okay";
+};
+
+/* AUDMUX: exact verified Mazda Gen-1 routing SSI1 (port 0) <-> AUD4 (port 3) */
+&audmux {
+	status = "okay";
+
+	ssi1_port {
+		fsl,audmux-port = <0>;
+		fsl,port-config = <0x9cc00800 0x00006000>;
+	};
+
+	aud4_port {
+		fsl,audmux-port = <3>;
+		fsl,port-config = <0x00000800 0x00000000>;
+	};
+};
+
+&ssi1 {
+	fsl,mode = "i2s-slave";
 	status = "okay";
 };
 
@@ -88,12 +167,52 @@
 &i2c1 {
 	clock-frequency = <100000>;
 	status = "okay";
+
+	tlv320aic310x: codec@18 {
+		compatible = "ti,tlv320aic3x";
+		reg = <0x18>;
+		#sound-dai-cells = <0>;
+		/* GPIO5_IO06 (DO_CODEC_RESET) stays de-asserted HIGH from bootloader */
+		AVDD-supply = <&reg_audio_3v3>;
+		DRVDD-supply = <&reg_audio_3v3>;
+		IOVDD-supply = <&reg_audio_1v8>;
+		DVDD-supply = <&reg_audio_1v8>;
+	};
 };
 
 /* I2C-1 (0x021a4000): Analog Devices ADV7180 backup camera decoder @ 0x20 */
 &i2c2 {
 	clock-frequency = <100000>;
 	status = "okay";
+
+	adv7180: camera@20 {
+		compatible = "adi,adv7180";
+		reg = <0x20>;
+		interrupt-parent = <&gpio6>;
+		interrupts = <16 IRQ_TYPE_LEVEL_LOW>; /* GPIO6_IO16 = GPIO 176 (ADV7180 IRQ) */
+
+		port {
+			adv7180_to_ipu2_csi1_mux: endpoint {
+				remote-endpoint = <&ipu2_csi1_mux_from_parallel_sensor>;
+				bus-width = <8>;
+			};
+		};
+	};
+};
+
+&ipu2_csi1_mux_from_parallel_sensor {
+	remote-endpoint = <&adv7180_to_ipu2_csi1_mux>;
+};
+
+&ipu2 {
+	status = "okay";
+};
+
+/* Bind all IPU1 + IPU2 CSI ports so /dev/media0 exposes ADV7180 -> ipu2_csi1 */
+/ {
+	capture-subsystem {
+		ports = <&ipu1_csi0>, <&ipu1_csi1>, <&ipu2_csi0>, <&ipu2_csi1>;
+	};
 };
 
 /* I2C-2 (0x021a8000): Apple MFi 2.0C Auth Coprocessor @ 0x10 (reset GPIO1_IO16)
@@ -166,6 +285,11 @@
 		ref-clock-frequency = <26000000>;
 		tcxo-clock-frequency = <26000000>;
 	};
+};
+
+/* Keep VPU/PU power domain supplied for CODA960 hardware H.264 decoder */
+&reg_pu {
+	regulator-always-on;
 };
 
 /* Hardware H.264 VPU (CODA960 @ 0x02040000) */

@@ -18,14 +18,27 @@ pub const ADV7180_IRQ_GPIO: u32 = 176; // GPIO6_IO16
 
 // Key ADV7180 register addresses
 pub const REG_INPUT_CTRL: u8 = 0x00;
-pub const REG_DEF_VALUE_Y: u8 = 0x0C; // bit 0 = DEF_VAL_EN (free-run / color bars!)
+pub const REG_OUTPUT_CTRL: u8 = 0x03;     // 0x0C = 8-bit LLC1 4:2:2 ITU-R BT.656 (TOD=0)
+pub const REG_EXT_OUTPUT_CTRL: u8 = 0x04; // 0x57 = BT.656-3 + TIM_OE=1 (required by i.MX6 IPU2_CSI1)
+pub const REG_DEF_VALUE_Y: u8 = 0x0C;     // bit 0 = DEF_VAL_EN (0x36 = auto free-run, 0x37 = forced)
 pub const REG_DEF_VALUE_C: u8 = 0x0D;
-pub const REG_POWER_MGMT: u8 = 0x0F;
+pub const REG_POWER_MGMT: u8 = 0x0F;      // 0x04 = powered up (PWRDN=0)
 pub const REG_STATUS1: u8 = 0x10;
-pub const REG_IDENT: u8 = 0x11; // Expected ~0x1B..0x1E (ADV7180 silicon rev)
+pub const REG_IDENT: u8 = 0x11;           // ADV7180 silicon rev (0x41 on Mazda Gen-1 CMU)
 pub const REG_STATUS2: u8 = 0x12;
 pub const REG_STATUS3: u8 = 0x13;
-pub const REG_ANALOG_CLAMP_CTL: u8 = 0x14; // bits [2:0] = 0b001 -> color bars!
+pub const REG_ANALOG_CLAMP_CTL: u8 = 0x14; // 0x11 = blue free-run, 0x10 = SMPTE color bars
+pub const REG_LLC_DRV_CTRL: u8 = 0x1D;     // 0x40 = EN_LLC=1, TRI_LLC=0 (drives EIM_A16 PIXCLK!)
+
+/// Hardware-verified Mazda Gen-1 I2C register sequence to stream 8-bit BT.656-3 frames
+/// from ADV7180 (`i2c-1 @ 0x20`) into `IPU2_CSI1` (`EIM_A16..A24`, `/dev/video7`).
+pub const MAZDA_IPU2_CSI1_BT656_SEQ: &[(u8, u8)] = &[
+    (REG_POWER_MGMT, 0x04),
+    (REG_OUTPUT_CTRL, 0x0C),
+    (REG_EXT_OUTPUT_CTRL, 0x57),
+    (REG_LLC_DRV_CTRL, 0x40),
+    (REG_DEF_VALUE_Y, 0x36),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Adv7180Status {

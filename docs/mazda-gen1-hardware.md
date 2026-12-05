@@ -36,7 +36,7 @@ All three i.MX6 I2C controllers host key automotive peripherals with upstream Li
 | Bus | MMIO Base | Addr | Stock Name | Chip | Greenlight Role |
 |---|---|---|---|---|---|
 | **`i2c-0`** (`i2c1`) | `0x021a0000` | **`0x18`** | `aic310x` | **TI TLV320AIC310x** stereo audio codec | Main ALSA audio (`imx-ssi.0`, 48 kHz I2S) |
-| **`i2c-1`** (`i2c2`) | `0x021a4000` | **`0x20`** | `adv7180` | **Analog Devices ADV7180** CVBS video decoder | **Backup camera** (CSI0 → IPU, IRQ **`GPIO6_IO16`** = GPIO 176) |
+| **`i2c-1`** (`i2c2`) | `0x021a4000` | **`0x20`** | `adv7180` | **Analog Devices ADV7180** CVBS video decoder (`ident=0x41`) | **Backup camera** (`EIM_A16..A24` ALT2 → **`IPU2_CSI1`** → `/dev/video7`, BT.656-3 `0x04=0x57`, `LLC1` `0x1D=0x40`, IRQ `GPIO6_IO16` = GPIO 176) |
 | **`i2c-2`** (`i2c3`) | `0x021a8000` | **`0x10`** | `auth-ic` | **Apple MFi 2.0C Auth Coprocessor** (`DeviceVersion=0x0003`) | **Native CarPlay auth!** Reset **`GPIO1_IO16`** (GPIO 16): assert `1` to wake/open session, `0` on close |
 
 ---
@@ -88,9 +88,9 @@ All three i.MX6 I2C controllers host key automotive peripherals with upstream Li
 |---|---|---|---|
 | **Display** | 7" 800×480×32 LVDS (`ldb=sin0`) | `imx-drm` + `imx-ldb` | Preserves `PLL5_VIDEO` across soft-kexec; `fb0 @ 0x18000000` |
 | **GPU** | Vivante GC2000 (3D `0x00130000`), GC320 (2D `0x00134000`), GC355 (VG `0x02204000`) | `etnaviv` | Upstream Mesa OpenGL ES 2.0 |
-| **Video Decode** | Chips&Media CODA960 (`0x02040000`, IRQ 44) | `coda-vpu` | Hardware H.264 decode for CarPlay/AA (`/lib/firmware/vpu/`) |
-| **Backup Camera** | `ADV7180` (`i2c-1 @ 0x20`) → IPU CSI | `adv7180` + `imx-media` | Supports built-in hardware color-bar test pattern for bench validation |
-| **Touchscreen** | `LVDS TouchScreen` (`lvds_cdrv` + `DI_LVDS_INT`) / `mchpar1xxx` on `ttymxc0` | Custom / `evdev` | Dispatched into `car.input` |
+| **Video Decode** | Chips&Media CODA960 (`0x02040000`, IRQ 44) | `coda-vpu` + ARMv7 NEON | `coda-video-decoder` at `/dev/video12` (stock v2.1.8 fw vs mainline v3.1.1); OpenH264 + ARMv7 NEON SIMD (`3.14 ms` CSC, `13.48 ms` total) |
+| **Backup Camera** | `ADV7180` (`i2c-1 @ 0x20`) → **`IPU2_CSI1`** (`EIM_A16..A24` ALT2, daisy-chain `0x1`) | `adv7180` + `imx-media` | **Verified live `/dev/video7` (720×480 UYVY BT.656-3)**: requires `0x04=0x57` (BT.656-3 + `TIM_OE`) and `0x1D=0x40` (`EN_LLC=1, TRI_LLC=0`); `IPU1` skips reset while `IPU2` runs clean reset |
+| **Touchscreen** | `LVDS TouchScreen` (`/dev/ttymxc0` 230400 8E1 + `DI_LVDS_INT` GPIO 164) | Transient open/close in `lvds_uart.rs` | Keeping `/dev/ttymxc0` closed when `DI_LVDS_INT` is idle eliminates `imx-uart` RX-flood soft resets (`RX_FLOOD_COUNT = 0`) |
 
 ---
 
@@ -100,7 +100,7 @@ All three i.MX6 I2C controllers host key automotive peripherals with upstream Li
 |---|---|---|
 | **Main Audio** | `TLV320AIC310x` (`i2c-0 @ 0x18`) ↔ `imx-ssi.0` (`0x02028000`) | 48 kHz I2S playback & capture |
 | **BT Voice Audio** | `WL1285Q` ↔ `imx-ssi.1` (`0x0202c000`) | SCO/HFP voice path |
-| **Wi-Fi (5 GHz AP)** | **TI WL1285Q** on `usdhc2` (`0x02194000`, SDIO `mmc0`) | Power enable **`GPIO4_IO25`** (GPIO 121), IRQ **`GPIO4_IO26`** (GPIO 122, IRQ 378), firmware `wl128x-fw-4-sr.bin` / `wl128x-fw-4-mr.bin` + `wl1271-nvs.bin` |
+| **Wi-Fi (2.4 GHz AP)** | **TI WL1285Q** on `usdhc2` (`0x02194000`, SDIO `mmc0`) | Power enable `GPIO4_IO25` (GPIO 121), IRQ `GPIO4_IO26` (GPIO 122), firmware `wl128x-fw-5-mr.bin` (`Rev 7.3.10.0.142`). **Wireless CarPlay discovery requires:** (1) stripping `0x7f`/`0x3b` IEs in `wlcore` AP templates (`SCAN_RESULT_NET_FLAGS = ()`) and (2) Apple's `00:A0:40` CarPlay Vendor IE (`vendor_elements` + `assocresp_elements` with `0x0022` flags + BT & Wi-Fi MAC TLVs — implemented cleanly in `crates/greenlight-hal-mazda-gen1/src/carplay_ie.rs`) |
 | **Bluetooth** | **TI WL1285Q** (`TI_ST` / `hci_ll`) | RFKILL/enable **`GPIO4_IO16`** (GPIO 112), firmware `TIInit_10.6.15.bts` |
 | **USB OTG (`usb1`)** | `fsl-ehci.0` / `fsl-usb2-udc` (`0x02184000`, IRQ 75) | CarPlay USB Hub (`0508:b002` + `0424:2530` bridge) |
 | **USB Host (`usb2`)** | `fsl-ehci.1` (`0x02184200`, IRQ 72) | Internal Hub (`0424:2640`) → **SD Card Reader (`0424:4040`)** + bench USB Ethernet (`05ac:1402` ASIX AX88772) |

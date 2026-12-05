@@ -4,6 +4,8 @@
 //! `ActiveSurface::BackupCamera` unconditionally overrides every projection
 //! or UI surface.
 
+pub mod font;
+pub mod projection_shm;
 pub mod ui;
 
 use greenlight_hal::{CarEvent, CameraEvent, ProjectionKind};
@@ -182,38 +184,47 @@ mod tests {
     }
 
     #[test]
-    fn all_six_native_views_render_cleanly_at_800x480() {
+    fn all_refined_mazda_gen2_views_render_at_800x480() {
         let mut pixels = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
         let hw = ui::HardwareStatus {
             adv7180_ok: true,
             adv7180_ident: 0x41,
             mfi_ok: true,
             mfi_signed_ok: true,
+            mfi_cert_bytes: 908,
             wifi_ok: true,
+            wifi_ap_active: true,
+            bt_ok: true,
             usb_ok: true,
-            audio_ok: true,
+            usb_eth_up: true,
+            audio_alsa_ok: true,
+            vpu_coda_ok: true,
+            lvds_touch_ok: true,
             vip_acks: 420,
             wdi_kicks: 999,
             ..Default::default()
         };
+        let mut renderer = ui::UiRenderer::new();
+        let mut motion = ui::MotionState::default();
+        motion.step(0.016, ui::HomeTile::Entertainment, ui::SettingsTab::MazdaVehicle);
 
         let views = [
             ui::ActiveView::Home(ui::HomeTile::CarPlay),
             ui::ActiveView::CarPlay,
             ui::ActiveView::BackupCamera,
-            ui::ActiveView::MediaRadio,
-            ui::ActiveView::OfflineMaps,
-            ui::ActiveView::Settings(ui::SettingsTab::GreenlightOs),
-            ui::ActiveView::Settings(ui::SettingsTab::MazdaVehicleHal),
+            ui::ActiveView::Entertainment,
+            ui::ActiveView::Navigation,
+            ui::ActiveView::Settings(ui::SettingsTab::Display),
+            ui::ActiveView::Settings(ui::SettingsTab::MazdaVehicle),
         ];
-        for (i, &v) in views.iter().enumerate() {
+        for &v in &views {
             pixels.fill(0);
             let mut canvas = Canvas {
                 width: ui::SCREEN_W,
                 height: ui::SCREEN_H,
                 pixels: &mut pixels,
             };
-            ui::render_view(&mut canvas, v, &hw, i as u32);
+            renderer.render(&mut canvas, v, &hw, &motion, None, None);
             assert!(canvas.pixels.iter().any(|&p| p != 0), "view {v:?} drew nothing");
         }
     }

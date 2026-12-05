@@ -554,6 +554,7 @@ pub mod linux {
         pub rx_nacks: std::sync::atomic::AtomicU64,
         pub reverse_engaged: std::sync::atomic::AtomicBool,
         pub acc_off: std::sync::atomic::AtomicBool,
+        pub input_queue: std::sync::Mutex<std::collections::VecDeque<InputEvent>>,
     }
 
     impl VipSpiBus {
@@ -654,10 +655,21 @@ pub mod linux {
                     }
                     for ev in &events {
                         println!("HAL_EVENT [{:6.2}s]: {:?}", started.elapsed().as_secs_f64(), ev);
-                        if let CarEvent::Camera(CameraEvent::ReverseChanged { engaged, .. }) = ev {
-                            if let Some(t) = telemetry {
-                                t.reverse_engaged.store(*engaged, Ordering::Relaxed);
+                        match ev {
+                            CarEvent::Camera(CameraEvent::ReverseChanged { engaged, .. }) => {
+                                if let Some(t) = telemetry {
+                                    t.reverse_engaged.store(*engaged, Ordering::Relaxed);
+                                }
                             }
+                            CarEvent::Input(inp) => {
+                                if let Some(t) = telemetry
+                                    && let Ok(mut q) = t.input_queue.lock()
+                                    && q.len() < 128
+                                {
+                                    q.push_back(inp.clone());
+                                }
+                            }
+                            _ => {}
                         }
                     }
 
