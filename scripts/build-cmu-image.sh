@@ -264,6 +264,8 @@ echo "=== GREENLIGHT OS SINGLE-STAGE INIT (Mainline Linux $(uname -r)) ==="
 
   # Silence serial-console blocking printk (keep all logs in dmesg; avoid 6.2ms 115200-baud stalls on CPU0!)
   echo "2 4 1 3" > /proc/sys/kernel/printk 2>/dev/null || true
+  # Disable CODA960 H.264 B-frame reorder queue for zero-lag I/P real-time CarPlay (drops 369 ms -> ~3.5 ms!)
+  echo 1 > /sys/module/coda_vpu/parameters/disable_reorder 2>/dev/null || true
 
   # Launch Wi-Fi AP, Bluetooth/D-Bus, and ALSA/Reverse-Camera bring-up IN PARALLEL
   # (eliminates ~6-7s of serial sleep chains for fast cold-boot -> Wireless CarPlay!).

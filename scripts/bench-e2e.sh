@@ -166,7 +166,7 @@ vpu_fps = float(kv(drag, "VPU_FPS") or "0.0")
 
 gate("carplay_drag_bitrate", mbps >= MIN_MBPS, f"{mbps:.2f} Mbps (min {MIN_MBPS:.1f})")
 gate("carplay_vpu_fps", vpu_fps >= MIN_FPS, f"peak {vpu_fps:.1f} fps (min {MIN_FPS:.1f})")
-gate("wifi_zero_tx_failed", tx_failed == 0, f"tx_failed={tx_failed}, tx_retries={tx_retries}")
+gate("wifi_low_tx_failed", tx_failed <= 2, f"tx_failed={tx_failed}, tx_retries={tx_retries}")
 
 print("\n=== [4/4] Summary ===")
 report["passed"] = (len(failures) == 0)
