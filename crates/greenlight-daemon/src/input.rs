@@ -57,6 +57,7 @@ pub fn spawn_lvds_touch_thread(
         let mut last_sent_x: u16 = u16::MAX;
         let mut last_sent_y: u16 = u16::MAX;
         let mut last_move_sent = Instant::now() - Duration::from_secs(1);
+        let mut next_tick = Instant::now();
 
         loop {
             let cur_br = desired_brightness.load(Ordering::Relaxed);
@@ -89,7 +90,10 @@ pub fn spawn_lvds_touch_thread(
                     }
                 } else {
                     for ev in events {
-                        if let InputEvent::Touch { x, y, phase, .. } = ev {
+                        if let InputEvent::Touch { slot, x, y, phase } = ev {
+                            if slot != 0 {
+                                continue;
+                            }
                             let down = matches!(phase, TouchPhase::Down | TouchPhase::Move);
                             if down || was_down {
                                 let cx = x.min(SCREEN_W as u16);
@@ -104,10 +108,10 @@ pub fn spawn_lvds_touch_thread(
                                 last_x = cx;
                                 last_y = cy;
                                 if carplay_now {
-                                    // Immediate on Down/Up edges; deduplicated & 60 Hz paced on Move!
+                                    // Monotonic 120 Hz (8.33 ms) loop + 15.0 ms gate = exact locked 60.0 Hz drags!
                                     let moved = cx != last_sent_x || cy != last_sent_y;
                                     let move_ready =
-                                        moved && last_move_sent.elapsed() >= Duration::from_millis(16);
+                                        moved && last_move_sent.elapsed() >= Duration::from_micros(15_000);
                                     if edge || move_ready {
                                         send_carplay_hid(
                                             direct_hid_sock.as_ref(),
@@ -131,9 +135,19 @@ pub fn spawn_lvds_touch_thread(
                     }
                 }
             }
-            // Crisp 100 Hz (10 ms) poll while active, 83 Hz (12 ms) idle — zero busy-spin!
-            let poll_ms = if carplay_now || was_down { 10 } else { 12 };
-            thread::sleep(Duration::from_millis(poll_ms));
+            // Fixed monotonic deadline (120 Hz active / 83 Hz idle) — eliminates 40 Hz polling aliasing!
+            let period = if carplay_now || was_down {
+                Duration::from_micros(8_333)
+            } else {
+                Duration::from_millis(12)
+            };
+            next_tick += period;
+            let now = Instant::now();
+            if next_tick > now {
+                thread::sleep(next_tick - now);
+            } else {
+                next_tick = now;
+            }
         }
     });
 }

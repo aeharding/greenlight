@@ -280,6 +280,8 @@ echo "=== GREENLIGHT OS SINGLE-STAGE INIT (Mainline Linux $(uname -r)) ==="
 interface=wlan0
 driver=nl80211
 ssid=Greenlight-CarPlay
+country_code=US
+ieee80211d=1
 auth_algs=3
 ignore_broadcast_ssid=0
 hw_mode=g
@@ -291,6 +293,8 @@ rsn_pairwise=CCMP
 wpa_pairwise=CCMP
 max_num_sta=7
 dtim_period=1
+beacon_int=100
+uapsd_advertisement_enabled=0
 interworking=1
 internet=0
 asra=0
@@ -299,11 +303,27 @@ uesa=0
 venue_group=10
 venue_type=1
 access_network_type=4
-beacon_int=40
 rts_threshold=2347
 fragm_threshold=2346
-supported_rates=10 20 55 110 60 90 120 180 240 360 480 540
+supported_rates=60 90 120 180 240 360 480 540
+basic_rates=60 120 240
 wmm_enabled=1
+wmm_ac_bk_cwmin=4
+wmm_ac_bk_cwmax=10
+wmm_ac_bk_aifs=7
+wmm_ac_bk_txop_limit=0
+wmm_ac_be_cwmin=4
+wmm_ac_be_cwmax=10
+wmm_ac_be_aifs=3
+wmm_ac_be_txop_limit=0
+wmm_ac_vi_cwmin=3
+wmm_ac_vi_cwmax=4
+wmm_ac_vi_aifs=2
+wmm_ac_vi_txop_limit=94
+wmm_ac_vo_cwmin=2
+wmm_ac_vo_cwmax=3
+wmm_ac_vo_aifs=2
+wmm_ac_vo_txop_limit=47
 ieee80211n=1
 ht_capab=[SHORT-GI-20][RX-STBC1]
 vendor_elements=${CARPLAY_IE}
@@ -313,14 +333,17 @@ HEOF
     echo "Greenlight-CarPlay" > /tmp/greenlight-ssid
     /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
     /bin/udhcpd /etc/udhcpd.conf >/tmp/udhcpd.log 2>&1 || true
-    # Low-latency Wi-Fi & 4 MiB TCP socket buffers for zero-stall 60 fps Wireless CarPlay
+    # Real Linux 7.3.7 low-latency TCP & 4 MiB socket buffers for 60 fps Wireless CarPlay
     /usr/bin/iw dev wlan0 set power_save off 2>/dev/null || true
-    echo 1 > /proc/sys/net/ipv4/tcp_low_latency 2>/dev/null || true
+    echo 0 > /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null || true
+    echo 0 > /proc/sys/net/ipv4/tcp_autocorking 2>/dev/null || true
+    echo 1 > /proc/sys/net/ipv4/tcp_thin_dupack 2>/dev/null || true
+    echo 1 > /proc/sys/net/ipv4/tcp_thin_linear_timeouts 2>/dev/null || true
+    echo 1 > /proc/sys/net/ipv4/tcp_no_metrics_save 2>/dev/null || true
+    echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || true
+    echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true
     echo 4194304 > /proc/sys/net/core/rmem_max 2>/dev/null || true
     echo 4194304 > /proc/sys/net/core/wmem_max 2>/dev/null || true
-    for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
-      [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
-    done
   fi
 
   if [ -x /usr/bin/btattach ] && [ -c /dev/ttymxc3 ]; then

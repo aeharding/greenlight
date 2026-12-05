@@ -166,20 +166,31 @@ pub mod linux {
             let iomux_page = Self::open_iomux();
             if !iomux_page.is_null() {
                 unsafe {
-                    // Keep CSI0_DAT11 permanently muxed to UART1_RX_DATA (3) with 100k pull-up (0x0001b040).
-                    // Toggling 3 <-> 5 per poll hides the GMSL turnaround edge from imx-uart and trips
-                    // kernel "RX flood detected: soft reset" every ~2s; keeping it permanently at 3 yields
-                    // 0 soft resets and eliminates the 640 us busy-spin!
+                    // Configure 100k pull-up on CSI0_DAT11 and park it at ALT5 (GPIO5_IO29) while idle.
+                    // The half-duplex MAX9259 GMSL reverse channel emits idle line noise whenever the
+                    // display MCU is not actively driving a reply; keeping MUX=5 outside the ~1.5 ms
+                    // RX window prevents continuous imx-uart parity/break storms and RX flood resets,
+                    // matching stock Mazda `lvds_service` (LVDS_Enable/DisableReverseChannel).
                     std::ptr::write_volatile(iomux_page.add(UART1_RX_PAD_OFF), 0x0001_b040);
-                    std::ptr::write_volatile(iomux_page.add(UART1_RX_MUX_OFF), 3);
+                    std::ptr::write_volatile(iomux_page.add(UART1_RX_MUX_OFF), 5);
                 }
             }
             let file = Self::open_configured(dev)?;
             Ok(Self { file, iomux_page })
         }
 
+        #[inline]
+        fn set_rx_mux(&self, alt: u32) {
+            if !self.iomux_page.is_null() {
+                unsafe {
+                    std::ptr::write_volatile(self.iomux_page.add(UART1_RX_MUX_OFF), alt);
+                }
+            }
+        }
+
         /// Set 7" Mazda display backlight brightness (`0..=5000`, e.g., `5000` = full bright, `1200` = night).
         pub fn set_brightness(&mut self, level: u16) -> Result<(), HalError> {
+            self.set_rx_mux(5);
             let cmd = encode_brightness_cmd(level);
             self.file
                 .write_all(&cmd)
@@ -191,23 +202,45 @@ pub mod linux {
             Ok(())
         }
 
-        /// Poll multi-touch coordinates over `/dev/ttymxc0` with zero IOMUX toggling and zero busy-spin.
-        /// `decode_touch_frame` scans past any half-duplex TX echo (`0x79 0x04 ...`) to the validated
-        /// checksummed display MCU reply (`0x79 0x02 0x00 ...`).
+        /// Poll multi-touch coordinates over `/dev/ttymxc0` with zero busy-spin.
+        /// Keeps `CSI0_DAT11` parked at ALT5 (`GPIO5_IO29`) during idle + half-duplex TX so
+        /// GMSL idle noise never floods `imx-uart`, and enables ALT3 (`UART1_RX_DATA`) strictly
+        /// for the ~1.5 ms display MCU reply window (mirroring stock Mazda `lvds_service`).
         pub fn poll_touch_frame(&mut self) -> Option<Vec<InputEvent>> {
+            self.set_rx_mux(5);
             unsafe {
                 let _ = libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
             }
             if self.file.write_all(&LVDS_TOUCH_POLL_CMD).is_err() {
                 return None;
             }
-            // Yield CPU while 11-byte 230400 8E1 TX shifts out (~530 us)
-            std::thread::sleep(std::time::Duration::from_micros(600));
+            // Yield CPU while 11-byte 230400 8E1 TX shifts out (~530 us) before enabling RX
+            std::thread::sleep(std::time::Duration::from_micros(550));
+            unsafe {
+                let _ = libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
+            }
+            self.set_rx_mux(3);
 
             let mut buf = [0u8; 96];
             let mut got = 0usize;
-            let rx_start = std::time::Instant::now();
-            while rx_start.elapsed() < std::time::Duration::from_micros(2600) {
+            let fd = self.file.as_raw_fd();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_micros(2600);
+            let mut decoded = None;
+            loop {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let rem_ms = ((deadline - now).as_micros() as i32 + 999) / 1000;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let pr = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
+                if pr <= 0 {
+                    break;
+                }
                 if let Ok(n) = self.file.read(&mut buf[got..])
                     && n > 0
                 {
@@ -215,15 +248,18 @@ pub mod linux {
                     if got >= 13
                         && let Some(evs) = decode_touch_frame(&buf[..got])
                     {
-                        return Some(evs);
+                        decoded = Some(evs);
+                        break;
                     }
                     if got >= buf.len() {
                         break;
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_micros(150));
             }
-            if got >= 13 {
+            self.set_rx_mux(5);
+            if decoded.is_some() {
+                decoded
+            } else if got >= 13 {
                 decode_touch_frame(&buf[..got])
             } else {
                 None

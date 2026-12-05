@@ -1,14 +1,15 @@
 // Greenlight OS Hardware Video Decoder Daemon (`greenlight-vpu` / `greenlight-h264-shm`)
 //
-// Zero-copy pipeline for NXP i.MX6Q CODA960 VPU -> Linux imx-drm YUV420 hardware overlay:
-//   1. Reads length-prefixed H.264 Annex-B frames from stdin (1 MiB pipe headroom via F_SETPIPE_SZ).
-//   2. Decodes on CODA960 V4L2 M2M hardware VPU (zero-lag filler-flush, ~1.5 ms/frame, <2% CPU).
-//   3. Exports 8 CMA YUV420 capture buffers ONCE via VIDIOC_EXPBUF and sends them to `greenlightd`
-//      over `/run/greenlight/video.sock` (`AF_UNIX`, `SOCK_SEQPACKET` + `SCM_RIGHTS`).
-//   4. For each decoded frame, sends a 16-byte PRESENT(buf_idx) message (0 bytes copied, 0% CSC CPU!).
-//      Re-queues buffers back to CODA960 ONLY after `greenlightd` replies RELEASE(buf_idx) post-VSYNC.
-//   5. Cleanly falls back to OpenH264 NEON + SHM (`/dev/shm/greenlight-projection.bgra`) if VPU or
-//      DRM overlay IPC is unavailable. Zero `/dev/mem` access anywhere!
+// True Zero-Lag Event-Driven CODA960 VPU -> Linux imx-drm YUV420 Hardware Overlay:
+//   - Single non-blocking `poll({STDIN_FILENO, vpu.fd, ipc.fd})` event loop!
+//   - Eliminates the synchronous `read_exact(STDIN)` 1-frame CODA960 capture phase lock:
+//     every decoded frame is `DQBUF`'d and sent via 16-byte `PRESENT(buf_idx)` the exact
+//     millisecond CODA960 raises `POLLIN` (~3 ms), never trapped for the next inter-frame gap!
+//   - Exports 8 CMA YUV420 capture buffers ONCE via `VIDIOC_EXPBUF` + `SCM_RIGHTS` over
+//     `/run/greenlight/video.sock` (`AF_UNIX`, `SOCK_SEQPACKET`).
+//   - Expands stdin pipe to 1 MiB (`F_SETPIPE_SZ`) and output bitstream buffer to 512 KiB.
+//   - Cleanly falls back to OpenH264 NEON + SHM (`/dev/shm/greenlight-projection.bgra`) if VPU
+//     or DRM overlay IPC is unavailable. Zero `/dev/mem` access anywhere!
 
 #include <arm_neon.h>
 #include <climits>
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/videodev2.h>
@@ -73,16 +75,10 @@ struct ReleaseMsg {
     uint32_t buf_idx;
 };
 
-static bool read_exact(int fd, void* buf, size_t n) {
-    uint8_t* p = static_cast<uint8_t*>(buf);
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = read(fd, p + got, n - got);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return false;
-        got += static_cast<size_t>(r);
-    }
-    return true;
+static inline double now_ms() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
 static int xioctl(int fd, unsigned long req, void* arg) {
@@ -229,7 +225,6 @@ struct VideoIpcClient {
         return true;
     }
 
-    // Drain all RELEASE messages from `greenlightd`
     template <typename Fn>
     void drain_releases(Fn&& on_release) {
         if (fd < 0) return;
@@ -248,7 +243,60 @@ struct VideoIpcClient {
     }
 };
 
-struct Coda960DmabufDecoder {
+// Non-blocking length-prefixed stdin frame accumulator (`[u32 len][len bytes H.264 Annex-B]`)
+struct StdinFrameReader {
+    enum State { READ_LEN, READ_BODY };
+    State state = READ_LEN;
+    uint8_t len_buf[4] = {};
+    size_t len_got = 0;
+    uint32_t body_len = 0;
+    size_t body_got = 0;
+    std::vector<uint8_t> cur;
+    std::deque<std::vector<uint8_t>> ready;
+    bool eof = false;
+
+    void poll_read(int fd) {
+        while (!eof && ready.size() < 16) {
+            if (state == READ_LEN) {
+                ssize_t r = read(fd, len_buf + len_got, 4 - len_got);
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    eof = true;
+                    break;
+                }
+                if (r == 0) { eof = true; break; }
+                len_got += static_cast<size_t>(r);
+                if (len_got == 4) {
+                    memcpy(&body_len, len_buf, 4);
+                    len_got = 0;
+                    if (body_len == 0) continue;
+                    if (body_len > 4 * 1024 * 1024) { eof = true; break; }
+                    cur.resize(body_len);
+                    body_got = 0;
+                    state = READ_BODY;
+                }
+            } else {
+                ssize_t r = read(fd, cur.data() + body_got, body_len - body_got);
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    eof = true;
+                    break;
+                }
+                if (r == 0) { eof = true; break; }
+                body_got += static_cast<size_t>(r);
+                if (body_got == body_len) {
+                    ready.push_back(std::move(cur));
+                    cur.clear();
+                    state = READ_LEN;
+                }
+            }
+        }
+    }
+};
+
+struct Coda960AsyncDecoder {
     static constexpr int N_OUT = 4;
     static constexpr int N_CAP = 8;
     static constexpr size_t FILLER_BYTES = 518;
@@ -273,7 +321,12 @@ struct Coda960DmabufDecoder {
     std::vector<uint8_t> pending_hdr;
     uint8_t filler_nal[FILLER_BYTES];
 
-    Coda960DmabufDecoder() {
+    // Track per-frame submit timestamps (ring of 64) for exact VPU decode latency telemetry
+    static constexpr size_t TS_RING = 64;
+    double submit_ms[TS_RING] = {};
+    uint32_t in_seq = 0;
+
+    Coda960AsyncDecoder() {
         for (int i = 0; i < N_CAP; ++i) cap_dmabuf[i] = -1;
         filler_nal[0] = 0x00;
         filler_nal[1] = 0x00;
@@ -284,7 +337,7 @@ struct Coda960DmabufDecoder {
         filler_nal[FILLER_BYTES - 1] = 0x80;
     }
 
-    ~Coda960DmabufDecoder() { close_dev(); }
+    ~Coda960AsyncDecoder() { close_dev(); }
 
     void close_dev() {
         if (fd >= 0) {
@@ -354,7 +407,7 @@ struct Coda960DmabufDecoder {
         out_fmt.fmt.pix.height = DST_H;
         out_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_H264;
         out_fmt.fmt.pix.field = V4L2_FIELD_NONE;
-        out_fmt.fmt.pix.sizeimage = 256 * 1024;
+        out_fmt.fmt.pix.sizeimage = 512 * 1024;
         if (xioctl(fd, VIDIOC_S_FMT, &out_fmt) < 0) { close_dev(); return false; }
 
         struct v4l2_format cap_fmt{};
@@ -384,7 +437,7 @@ struct Coda960DmabufDecoder {
             if (out_mem[i] == MAP_FAILED) { close_dev(); return false; }
             out_queued[i] = false;
         }
-        fprintf(stderr, "CODA960_VPU_READY: out=H264 out_len=%zu cap=YU12 %dx%d stride=%d\n",
+        fprintf(stderr, "CODA960_VPU_READY: out=H264 out_len=%zu cap=YU12 %dx%d stride=%d async=1\n",
                 out_len[0], cap_w, cap_h, cap_stride);
         return true;
     }
@@ -460,13 +513,6 @@ struct Coda960DmabufDecoder {
         return true;
     }
 
-    bool start_output_and_capture(VideoIpcClient& ipc) {
-        enum v4l2_buf_type t_out = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-        if (xioctl(fd, VIDIOC_STREAMON, &t_out) < 0) { perror("CODA STREAMON OUTPUT"); return false; }
-        out_streaming = true;
-        return start_capture(ipc);
-    }
-
     void qbuf_capture(uint32_t idx) {
         if (idx >= static_cast<uint32_t>(cap_count)) return;
         struct v4l2_buffer b{};
@@ -484,7 +530,6 @@ struct Coda960DmabufDecoder {
                 qbuf_capture(idx);
             }
         });
-        // If IPC disconnected unexpectedly, reclaim any display-held buffers so VPU never starves
         if (dmabuf_registered && ipc.fd < 0) {
             dmabuf_registered = false;
             for (int i = 0; i < cap_count; ++i) {
@@ -506,34 +551,22 @@ struct Coda960DmabufDecoder {
         }
     }
 
-    int decode_and_present(
-        const uint8_t* data, size_t len,
-        VideoIpcClient& ipc, uint32_t* shm_pixels,
-        uint32_t seq_next, uint32_t fps_x10,
-        double& vpu_ms, double& present_ms, int& skipped)
-    {
-        skipped = 0;
+    int find_free_out_slot() {
+        drain_output();
+        for (int i = 0; i < N_OUT; ++i) {
+            if (!out_queued[i] && out_mem[i]) return i;
+        }
+        return -1;
+    }
+
+    // Non-blocking submit of one H.264 Annex-B unit. Returns 1 if queued, 0 if header buffered, -1 on error/full.
+    int try_submit(const uint8_t* data, size_t len, VideoIpcClient& ipc) {
         if (!has_vcl_slice(data, len)) {
             pending_hdr.insert(pending_hdr.end(), data, data + len);
             return 0;
         }
-
-        reclaim_released_buffers(ipc);
-        drain_output();
-
-        int slot = -1;
-        for (int i = 0; i < N_OUT; ++i) {
-            if (!out_queued[i] && out_mem[i]) { slot = i; break; }
-        }
-        if (slot < 0) {
-            struct pollfd pfd{fd, POLLOUT, 0};
-            poll(&pfd, 1, 20);
-            drain_output();
-            for (int i = 0; i < N_OUT; ++i) {
-                if (!out_queued[i] && out_mem[i]) { slot = i; break; }
-            }
-        }
-        if (slot < 0) return -1;
+        int slot = find_free_out_slot();
+        if (slot < 0) return -2; // temporarily full, retry on POLLOUT
 
         size_t total = pending_hdr.size() + len + FILLER_BYTES;
         if (total > out_len[slot]) return -1;
@@ -550,8 +583,8 @@ struct Coda960DmabufDecoder {
         memcpy(dst + pos, filler_nal, FILLER_BYTES);
         pos += FILLER_BYTES;
 
-        struct timespec t0{}, t1{}, t2{};
-        clock_gettime(CLOCK_MONOTONIC, &t0);
+        uint32_t my_seq = ++in_seq;
+        submit_ms[my_seq % TS_RING] = now_ms();
 
         struct v4l2_buffer ob{};
         ob.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
@@ -560,91 +593,88 @@ struct Coda960DmabufDecoder {
         ob.field = V4L2_FIELD_NONE;
         ob.length = static_cast<uint32_t>(out_len[slot]);
         ob.bytesused = static_cast<uint32_t>(pos);
+        ob.timestamp.tv_sec = 0;
+        ob.timestamp.tv_usec = static_cast<suseconds_t>(my_seq & 0x7FFFFFFFu);
         if (xioctl(fd, VIDIOC_QBUF, &ob) < 0) return -1;
         out_queued[slot] = true;
 
         if (!out_streaming) {
-            if (!start_output_and_capture(ipc)) return -1;
-        } else if (!cap_streaming) {
+            enum v4l2_buf_type t_out = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+            if (xioctl(fd, VIDIOC_STREAMON, &t_out) < 0) { perror("CODA STREAMON OUTPUT"); return -1; }
+            out_streaming = true;
             if (!start_capture(ipc)) return -1;
         }
+        return 1;
+    }
 
-        // Wait for either VPU decoded frame OR buffer release from display compositor
-        struct pollfd pfds[2] = {
-            {fd, POLLIN, 0},
-            {ipc.fd, POLLIN, 0}
-        };
-        int nfds = (ipc.fd >= 0) ? 2 : 1;
-        int pr = poll(pfds, nfds, 40);
-        reclaim_released_buffers(ipc);
-        if (pr <= 0 || !(pfds[0].revents & POLLIN)) {
-            // Re-poll briefly if we only woke on IPC release
-            if (nfds == 2 && (pfds[1].revents & POLLIN)) {
-                struct pollfd p1{fd, POLLIN, 0};
-                if (poll(&p1, 1, 25) <= 0 || !(p1.revents & POLLIN)) {
-                    drain_output();
-                    return 0;
-                }
-            } else {
-                drain_output();
-                return 0;
-            }
-        }
-
-        // Drain all ready capture buffers, keeping ONLY the freshest decoded frame!
-        struct v4l2_buffer latest{};
-        bool have_latest = false;
-        while (true) {
+    // Drain EVERY ready decoded capture buffer immediately and hand off to greenlightd!
+    int drain_captures(
+        VideoIpcClient& ipc, uint32_t* shm_pixels, volatile uint32_t* hdr,
+        uint32_t& out_seq, uint32_t& fps_frames, double& fps_t0_ms, uint32_t& fps_x10)
+    {
+        int presented = 0;
+        while (cap_streaming) {
             struct v4l2_buffer cb{};
             cb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             cb.memory = V4L2_MEMORY_MMAP;
             if (xioctl(fd, VIDIOC_DQBUF, &cb) < 0) break;
-            if (have_latest) {
-                xioctl(fd, VIDIOC_QBUF, &latest);
-                skipped++;
+
+            double t_done = now_ms();
+            uint32_t tag_seq = static_cast<uint32_t>(cb.timestamp.tv_usec);
+            double vpu_ms = (tag_seq > 0 && tag_seq <= in_seq)
+                ? (t_done - submit_ms[tag_seq % TS_RING])
+                : 0.0;
+
+            out_seq++;
+            fps_frames++;
+            double dt_fps = (t_done - fps_t0_ms) / 1000.0;
+            if (dt_fps >= 1.0) {
+                fps_x10 = static_cast<uint32_t>((fps_frames / dt_fps) * 10.0);
+                if (fps_x10 > 600) fps_x10 = 600;
+                hdr[5] = fps_x10;
+                fps_t0_ms = t_done;
+                fps_frames = 0;
             }
-            latest = cb;
-            have_latest = true;
-        }
-        if (!have_latest) {
-            drain_output();
-            return 0;
-        }
 
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-
-        if (dmabuf_registered && ipc.fd >= 0) {
-            // ZERO-COPY PATH: hand DMABUF index straight to greenlightd IPU1 YUV420 overlay!
-            cap_in_display[latest.index] = true;
-            if (!ipc.send_present(latest.index, seq_next, fps_x10)) {
-                qbuf_capture(latest.index);
+            if (dmabuf_registered && ipc.fd >= 0) {
+                cap_in_display[cb.index] = true;
+                if (!ipc.send_present(cb.index, out_seq, fps_x10)) {
+                    qbuf_capture(cb.index);
+                }
+            } else {
+                const uint8_t* y = static_cast<const uint8_t*>(cap_mem[cb.index]);
+                int y_size = cap_stride * cap_h;
+                int uv_stride = cap_stride >> 1;
+                int uv_size = uv_stride * (cap_h >> 1);
+                yuv420_to_bgra_neon(y, y + y_size, y + y_size + uv_size, cap_stride, uv_stride,
+                                    reinterpret_cast<uint8_t*>(shm_pixels));
+                __sync_synchronize();
+                hdr[2] = out_seq;
+                hdr[1] = 1;
+                xioctl(fd, VIDIOC_QBUF, &cb);
             }
-            reclaim_released_buffers(ipc);
-        } else {
-            // Fallback path: NEON CSC -> SHM
-            const uint8_t* y = static_cast<const uint8_t*>(cap_mem[latest.index]);
-            int y_size = cap_stride * cap_h;
-            int uv_stride = cap_stride >> 1;
-            int uv_size = uv_stride * (cap_h >> 1);
-            yuv420_to_bgra_neon(y, y + y_size, y + y_size + uv_size, cap_stride, uv_stride,
-                                reinterpret_cast<uint8_t*>(shm_pixels));
-            __sync_synchronize();
-            xioctl(fd, VIDIOC_QBUF, &latest);
-        }
 
-        clock_gettime(CLOCK_MONOTONIC, &t2);
-        vpu_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-        present_ms = (t2.tv_sec - t1.tv_sec) * 1000.0 + (t2.tv_nsec - t1.tv_nsec) / 1e6;
-        drain_output();
-        return 1;
+            double present_ms = now_ms() - t_done;
+            if (out_seq == 1 || (out_seq % 60) == 0) {
+                fprintf(stderr,
+                        "GREENLIGHT_VPU_FRAME: backend=CODA960 dmabuf=%d seq=%u in_seq=%u lag=%d src=%dx%d vpu_ms=%.2f present_ms=%.3f fps=%.1f\n",
+                        dmabuf_registered ? 1 : 0, out_seq, in_seq,
+                        static_cast<int>(in_seq - tag_seq),
+                        cap_w, cap_h, vpu_ms, present_ms, fps_x10 / 10.0);
+            }
+            presented++;
+        }
+        return presented;
     }
 };
 
 int main(int argc, char** argv) {
     const char* shm_path = (argc > 1) ? argv[1] : "/dev/shm/greenlight-projection.bgra";
 
-    // Expand stdin pipe buffer to 1 MiB so CarPlay TCP receiver NEVER stalls on 64 KB pipe backpressure!
+    // Expand stdin pipe to 1 MiB and switch to non-blocking for zero-lag async event loop!
     fcntl(STDIN_FILENO, F_SETPIPE_SZ, 1024 * 1024);
+    int fl = fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (fl >= 0) fcntl(STDIN_FILENO, F_SETFL, fl | O_NONBLOCK);
     setpriority(PRIO_PROCESS, 0, -15);
 
     int fd = open(shm_path, O_RDWR | O_CREAT, 0666);
@@ -665,7 +695,7 @@ int main(int argc, char** argv) {
 
     VideoIpcClient ipc;
     bool use_vpu = (getenv("GL_DISABLE_VPU") == nullptr);
-    Coda960DmabufDecoder vpu;
+    Coda960AsyncDecoder vpu;
     if (use_vpu) {
         use_vpu = vpu.init();
     }
@@ -688,90 +718,96 @@ int main(int argc, char** argv) {
 
     fprintf(stderr, "GREENLIGHT_VPU_READY: shm=%s ipc=%s dst=%dx%d backend=%s\n",
             shm_path, VIDEO_SOCK_PATH, DST_W, DST_H,
-            use_vpu ? "CODA960_DMABUF_ZERO_COPY" : "OpenH264_SW");
+            use_vpu ? "CODA960_ASYNC_DMABUF" : "OpenH264_SW");
 
-    uint8_t* inbuf = nullptr;
-    size_t incap = 0;
+    StdinFrameReader reader;
     uint32_t seq = 0;
-    uint32_t fps_x10 = 600;
-    struct timespec fps_t0{};
-    clock_gettime(CLOCK_MONOTONIC, &fps_t0);
     uint32_t fps_frames = 0;
-    int vpu_zero_streak = 0;
+    uint32_t fps_x10 = 600;
+    double fps_t0_ms = now_ms();
 
-    while (true) {
-        uint32_t len = 0;
-        if (!read_exact(STDIN_FILENO, &len, 4)) break;
-        if (len == 0) continue;
-        if (len > 4 * 1024 * 1024) break;
-        if (len > incap) {
-            free(inbuf);
-            incap = len + 4096;
-            inbuf = static_cast<uint8_t*>(malloc(incap));
-        }
-        if (!read_exact(STDIN_FILENO, inbuf, len)) break;
-
+    while (!reader.eof || !reader.ready.empty()) {
+        // 1. Reclaim any display-released DMABUFs and drain any completed CODA960 frames first
         if (use_vpu) {
-            double vpu_ms = 0.0, present_ms = 0.0;
-            int skipped = 0;
-            int r = vpu.decode_and_present(inbuf, len, ipc, pixels, seq + 1, fps_x10,
-                                           vpu_ms, present_ms, skipped);
-            if (r > 0) {
-                vpu_zero_streak = 0;
-                seq++;
-                fps_frames++;
-                struct timespec now{};
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                double dt_fps = (now.tv_sec - fps_t0.tv_sec) + (now.tv_nsec - fps_t0.tv_nsec) / 1e9;
-                if (dt_fps >= 1.0) {
-                    fps_x10 = static_cast<uint32_t>((fps_frames / dt_fps) * 10.0);
-                    if (fps_x10 > 600) fps_x10 = 600;
-                    hdr[5] = fps_x10;
-                    fps_t0 = now;
-                    fps_frames = 0;
+            vpu.reclaim_released_buffers(ipc);
+            vpu.drain_output();
+            vpu.drain_captures(ipc, pixels, hdr, seq, fps_frames, fps_t0_ms, fps_x10);
+        }
+
+        // 2. Submit ready H.264 frames to CODA960 immediately (bounded by N_OUT slots)
+        //    so CODA960 stays fed at full 60 fps while poll({STDIN, VPU, IPC}) drains captures live!
+        while (!reader.ready.empty()) {
+            const auto& pkt = reader.ready.front();
+            if (use_vpu) {
+                int sr = vpu.try_submit(pkt.data(), pkt.size(), ipc);
+                if (sr == -2) {
+                    break; // OUTPUT slots busy — wait on POLLOUT/POLLIN in poll() below
+                } else if (sr == -1) {
+                    fprintf(stderr, "CODA960_VPU_ERR_FALLBACK_TO_SW\n");
+                    use_vpu = false;
+                    ipc.close_sock();
+                    vpu.close_dev();
+                    init_sw();
+                    continue;
                 }
-                if (!vpu.dmabuf_registered) {
+                reader.ready.pop_front();
+            } else if (sw_dec) {
+                uint8_t* dst_planes[3] = {nullptr, nullptr, nullptr};
+                SBufferInfo info{};
+                DECODING_STATE st = sw_dec->DecodeFrameNoDelay(
+                    pkt.data(), static_cast<int>(pkt.size()), dst_planes, &info);
+                if (st == dsErrorFree && info.iBufferStatus == 1 &&
+                    dst_planes[0] && dst_planes[1] && dst_planes[2]) {
+                    yuv420_to_bgra_neon(dst_planes[0], dst_planes[1], dst_planes[2],
+                                        info.UsrData.sSystemBuffer.iStride[0],
+                                        info.UsrData.sSystemBuffer.iStride[1],
+                                        reinterpret_cast<uint8_t*>(pixels));
+                    __sync_synchronize();
+                    seq++;
                     hdr[2] = seq;
                     hdr[1] = 1;
                 }
-                if (seq == 1 || (seq % 60) == 0) {
-                    fprintf(stderr,
-                            "GREENLIGHT_VPU_FRAME: backend=CODA960 dmabuf=%d seq=%u src=%dx%d vpu_ms=%.2f present_ms=%.3f total_ms=%.2f skip=%d\n",
-                            vpu.dmabuf_registered ? 1 : 0, seq, vpu.cap_w, vpu.cap_h,
-                            vpu_ms, present_ms, vpu_ms + present_ms, skipped);
-                }
-                continue;
-            } else if (r == 0) {
-                if (has_vcl_slice(inbuf, len)) vpu_zero_streak++;
-                if (vpu_zero_streak < 8) continue;
-                fprintf(stderr, "CODA960_VPU_STALL_FALLBACK_TO_SW\n");
-                use_vpu = false;
-                ipc.close_sock();
-                vpu.close_dev();
-                init_sw();
+                reader.ready.pop_front();
             } else {
-                fprintf(stderr, "CODA960_VPU_ERR_FALLBACK_TO_SW\n");
-                use_vpu = false;
-                ipc.close_sock();
-                vpu.close_dev();
-                init_sw();
+                reader.ready.pop_front();
             }
         }
 
-        if (sw_dec) {
-            uint8_t* dst_planes[3] = {nullptr, nullptr, nullptr};
-            SBufferInfo info{};
-            DECODING_STATE st = sw_dec->DecodeFrameNoDelay(inbuf, static_cast<int>(len), dst_planes, &info);
-            if (st == dsErrorFree && info.iBufferStatus == 1 && dst_planes[0] && dst_planes[1] && dst_planes[2]) {
-                yuv420_to_bgra_neon(dst_planes[0], dst_planes[1], dst_planes[2],
-                                    info.UsrData.sSystemBuffer.iStride[0],
-                                    info.UsrData.sSystemBuffer.iStride[1],
-                                    reinterpret_cast<uint8_t*>(pixels));
-                __sync_synchronize();
-                seq++;
-                hdr[2] = seq;
-                hdr[1] = 1;
-            }
+        // 3. Single unified poll over {STDIN, VPU, IPC} — wakes immediately on ANY event!
+        struct pollfd pfds[3];
+        int nfds = 0;
+        int stdin_idx = -1, vpu_idx = -1, ipc_idx = -1;
+
+        if (!reader.eof && reader.ready.size() < 16) {
+            stdin_idx = nfds;
+            pfds[nfds++] = {STDIN_FILENO, POLLIN, 0};
+        }
+        if (use_vpu && vpu.fd >= 0) {
+            vpu_idx = nfds;
+            short ev = POLLIN;
+            if (!reader.ready.empty()) ev |= POLLOUT;
+            pfds[nfds++] = {vpu.fd, ev, 0};
+        }
+        if (use_vpu && ipc.fd >= 0) {
+            ipc_idx = nfds;
+            pfds[nfds++] = {ipc.fd, POLLIN, 0};
+        }
+
+        if (nfds == 0) break;
+        int pr = poll(pfds, nfds, 50);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (stdin_idx >= 0 && (pfds[stdin_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            reader.poll_read(STDIN_FILENO);
+        }
+        if (ipc_idx >= 0 && (pfds[ipc_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            vpu.reclaim_released_buffers(ipc);
+        }
+        if (vpu_idx >= 0 && (pfds[vpu_idx].revents & (POLLIN | POLLOUT))) {
+            vpu.drain_output();
+            vpu.drain_captures(ipc, pixels, hdr, seq, fps_frames, fps_t0_ms, fps_x10);
         }
     }
 
@@ -782,7 +818,6 @@ int main(int argc, char** argv) {
         sw_dec->Uninitialize();
         WelsDestroyDecoder(sw_dec);
     }
-    free(inbuf);
     munmap(mem, TOTAL_BYTES);
     close(fd);
     return 0;

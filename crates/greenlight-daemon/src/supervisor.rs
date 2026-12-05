@@ -143,11 +143,12 @@ pub fn run_cmu_supervisor() {
         let mut last_key_press: Option<(CarKey, Instant)> = None;
         let mut native_touch_down = false;
 
-        // Zero-copy CODA960 DMABUF overlay state
+        // Zero-copy CODA960 DMABUF overlay state (3-frame VSYNC-paced FIFO — preserves burst motion!)
         let mut dmabuf_stream_live = false;
         let mut held_overlay_buf: Option<u32> = None;
-        let mut pending_overlay_buf: Option<u32> = None;
+        let mut pending_overlay_queue: VecDeque<u32> = VecDeque::with_capacity(4);
         let mut overlay_frames_presented = 0u64;
+        let mut last_status_sec = u32::MAX;
 
         loop {
             let now = Instant::now();
@@ -158,13 +159,13 @@ pub fn run_cmu_supervisor() {
             let rev_hw = ui_telem.reverse_engaged.load(Ordering::Relaxed)
                 || rev_override.load(Ordering::Relaxed);
 
-            // 5a. Drain all pending CODA960 DMABUF video IPC messages (always keeping ONLY latest frame!)
+            // 5a. Drain all pending CODA960 DMABUF video IPC messages into a 3-frame VSYNC-paced FIFO
             if let Some(ref mut ipc) = video_ipc {
                 if ipc.accept_if_ready() {
                     if let Some(prev) = held_overlay_buf.take() {
                         ipc.send_release(prev);
                     }
-                    if let Some(prev) = pending_overlay_buf.take() {
+                    while let Some(prev) = pending_overlay_queue.pop_front() {
                         ipc.send_release(prev);
                     }
                     dmabuf_stream_live = false;
@@ -178,7 +179,7 @@ pub fn run_cmu_supervisor() {
                             if let Some(prev) = held_overlay_buf.take() {
                                 ipc.send_release(prev);
                             }
-                            if let Some(prev) = pending_overlay_buf.take() {
+                            while let Some(prev) = pending_overlay_queue.pop_front() {
                                 ipc.send_release(prev);
                             }
                             if let Some(ref mut d) = drm {
@@ -211,17 +212,21 @@ pub fn run_cmu_supervisor() {
                                 }
                             }
                         }
-                        VideoEvent::Present { buf_idx, .. } => {
-                            // If an unpresented older frame was queued, release it immediately (zero lag!)
-                            if let Some(skipped) = pending_overlay_buf.replace(buf_idx) {
-                                ipc.send_release(skipped);
+                        VideoEvent::Present { buf_idx } => {
+                            // Keep up to 3 queued frames so brief wireless bursts pace smoothly across
+                            // consecutive 60 Hz VSYNCs instead of discarding real intermediate motion!
+                            while pending_overlay_queue.len() >= 3 {
+                                if let Some(oldest) = pending_overlay_queue.pop_front() {
+                                    ipc.send_release(oldest);
+                                }
                             }
+                            pending_overlay_queue.push_back(buf_idx);
                             dmabuf_stream_live = true;
                         }
                         VideoEvent::Stopped => {
                             dmabuf_stream_live = false;
                             held_overlay_buf = None;
-                            pending_overlay_buf = None;
+                            pending_overlay_queue.clear();
                             if let Some(ref mut d) = drm {
                                 d.clear_overlay_buffers();
                             }
@@ -631,34 +636,6 @@ pub fn run_cmu_supervisor() {
                 }
             }
 
-            // Real wall-clock time for minimalist analog clock
-            let (clock_h, clock_m) = unsafe {
-                let t = libc::time(std::ptr::null_mut());
-                let mut tm: libc::tm = std::mem::zeroed();
-                if t > 1_600_000_000 && !libc::localtime_r(&t, &mut tm).is_null() {
-                    (tm.tm_hour as u32, tm.tm_min as u32)
-                } else {
-                    (10, 10)
-                }
-            };
-
-            {
-                let mut g = ui_status.lock().unwrap();
-                g.vip_uptime_s = elapsed;
-                g.vip_acks = ui_telem.rx_acks.load(Ordering::Relaxed);
-                g.wdi_kicks = ui_telem.wdi_kicks.load(Ordering::Relaxed);
-                g.carplay_connected = carplay_live;
-                g.camera_streaming = cam_live;
-                g.playing_track_idx = track_idx;
-                g.audio_playing = audio_playing;
-                g.audio_progress = audio_progress;
-                g.radio_mode = radio_mode;
-                g.fm_freq_khz = fm_freq_khz;
-                g.fm_station = media::lookup_fm_station(fm_freq_khz).to_string();
-                g.clock_hour = clock_h;
-                g.clock_min = clock_m;
-            }
-
             // FMVSS 111: Hardware Reverse Gear ALWAYS wins unconditionally!
             let rendered_view = if rev_hw {
                 ActiveView::BackupCamera
@@ -684,6 +661,34 @@ pub fn run_cmu_supervisor() {
                 && dmabuf_stream_live
                 && drm.as_ref().map(|d| d.has_yuv420_overlay()).unwrap_or(false);
 
+            // Avoid per-frame heap/localtime overhead during fullscreen hardware-overlay CarPlay
+            if !use_hw_overlay || elapsed != last_status_sec {
+                last_status_sec = elapsed;
+                let (clock_h, clock_m) = unsafe {
+                    let t = libc::time(std::ptr::null_mut());
+                    let mut tm: libc::tm = std::mem::zeroed();
+                    if t > 1_600_000_000 && !libc::localtime_r(&t, &mut tm).is_null() {
+                        (tm.tm_hour as u32, tm.tm_min as u32)
+                    } else {
+                        (10, 10)
+                    }
+                };
+                let mut g = ui_status.lock().unwrap();
+                g.vip_uptime_s = elapsed;
+                g.vip_acks = ui_telem.rx_acks.load(Ordering::Relaxed);
+                g.wdi_kicks = ui_telem.wdi_kicks.load(Ordering::Relaxed);
+                g.carplay_connected = carplay_live;
+                g.camera_streaming = cam_live;
+                g.playing_track_idx = track_idx;
+                g.audio_playing = audio_playing;
+                g.audio_progress = audio_progress;
+                g.radio_mode = radio_mode;
+                g.fm_freq_khz = fm_freq_khz;
+                g.fm_station = media::lookup_fm_station(fm_freq_khz).to_string();
+                g.clock_hour = clock_h;
+                g.clock_min = clock_m;
+            }
+
             if !use_hw_overlay {
                 // Leaving live hardware-overlay CarPlay -> Home/Native: snapshot active YUV420 frame
                 // ONCE for our 60 fps frosted-glass blur-out transition, then disable overlay in 1 ioctl!
@@ -703,7 +708,7 @@ pub fn run_cmu_supervisor() {
                     if let Some(idx) = held_overlay_buf.take() {
                         ipc.send_release(idx);
                     }
-                    if let Some(idx) = pending_overlay_buf.take() {
+                    while let Some(idx) = pending_overlay_queue.pop_front() {
                         ipc.send_release(idx);
                     }
                 }
@@ -712,7 +717,7 @@ pub fn run_cmu_supervisor() {
             let mut overlay_handled_frame = false;
             let mut frame_presented = false;
             if use_hw_overlay {
-                if let Some(next_idx) = pending_overlay_buf.take() {
+                if let Some(next_idx) = pending_overlay_queue.pop_front() {
                     if let Some(ref mut d) = drm
                         && d.present_overlay(next_idx as usize)
                     {
@@ -803,12 +808,15 @@ pub fn run_cmu_supervisor() {
                 fps_timer = Instant::now();
             }
 
-            // During active zero-copy CarPlay overlay, wake IMMEDIATELY on the next CODA960 frame!
+            // During active zero-copy CarPlay overlay, immediately present the next queued frame if
+            // one is ready; otherwise wake immediately on the next CODA960 frame!
             if use_hw_overlay {
-                if let Some(ref ipc) = video_ipc {
-                    ipc.wait_readable(12);
-                } else {
-                    thread::sleep(Duration::from_millis(8));
+                if pending_overlay_queue.is_empty() {
+                    if let Some(ref ipc) = video_ipc {
+                        ipc.wait_readable(12);
+                    } else {
+                        thread::sleep(Duration::from_millis(8));
+                    }
                 }
             } else {
                 let frame_cost = now.elapsed();
