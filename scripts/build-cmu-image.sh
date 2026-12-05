@@ -1,0 +1,394 @@
+#!/usr/bin/env bash
+# Greenlight OS — Reproducible Single-Stage Mazda Connect Gen-1 CMU Image Builder
+#
+# Builds:
+#   1. `greenlightd` (ARMv7 hard-float Rust release binary — pure DRM/KMS + zero-copy YUV420 overlay)
+#   2. `greenlight-vpu` / `greenlight-h264-shm` (in-repo C++ CODA960 VPU -> DMABUF zero-copy decoder)
+#   3. Slim single-stage `initramfs` (carries the real glibc `greenlightd` — ZERO hot-swap!)
+#   4. Userspace overlay `greenlight-overlay.cpio.gz` (hostapd, bluez, alsa, v4l2, greenlight-vpu)
+#   5. Mainline Linux 7.3.7 `zImage + DTB` (imx-drm KMS + imx-ldb + panel-lvds + CODA960 + PM/GPC)
+#      and RAM-only `oc_kexec_greenlight-hw11.ko` soft-kexec module (ZERO flash writes!).
+#
+# Runtime-only proprietary blobs (NXP VPU firmware, TI WL1285 firmware, Bookworm armhf sysroot)
+# are supplied from external host paths and NEVER committed to git.
+
+set -euo pipefail
+
+REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
+SCRATCH_DIR="${SCRATCH_DIR:-$HOME/.gemini/antigravity-cli/brain/3e5edaec-60c5-494a-8c76-db4c8f971f7d/scratch/greenlight-m0}"
+KEXEC_DIR="${KEXEC_DIR:-$HOME/.gemini/antigravity-cli/brain/3e5edaec-60c5-494a-8c76-db4c8f971f7d/scratch/linux6-exp}"
+OUT_DIR="${OUT_DIR:-$HOME/.local/share/mini-preview}"
+IMAGE_TAG="${IMAGE_TAG:-hw11}"
+
+echo "=== [1/3] Building ARMv7 Rust greenlightd + C++ greenlight-vpu ==="
+docker run --rm \
+  -v "$REPO_DIR:/work" \
+  -v "$SCRATCH_DIR:/scratch" \
+  -v "$OUT_DIR:/preview" \
+  -v greenlight-cargo-reg:/usr/local/cargo/registry \
+  -v greenlight-cargo-git:/usr/local/cargo/git \
+  -w /work \
+  greenlight-rust-armhf:latest bash -c '
+set -euo pipefail
+cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon
+cp -f target/armv7-unknown-linux-gnueabihf/release/greenlightd /preview/greenlightd-live
+
+INC=$(dirname $(dirname $(find /scratch /usr -name codec_api.h 2>/dev/null | head -n 1)))
+arm-linux-gnueabihf-g++ -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+  -Wall -Wextra -I"$INC" \
+  tools/greenlight-vpu/greenlight_vpu.cpp \
+  -o /preview/greenlight-h264-shm \
+  -L/preview -l:libopenh264.so.7 -lpthread
+cp -f /preview/greenlight-h264-shm /preview/greenlight-vpu
+ls -lh /preview/greenlightd-live /preview/greenlight-vpu
+'
+
+echo "=== [2/3] Packing single-stage initramfs + userspace overlay + Linux 7.3.7 zImage/DTB/kexec ==="
+docker run --rm \
+  -v linux7-build:/build \
+  -v "$REPO_DIR:/gl" \
+  -v "$SCRATCH_DIR:/scratch" \
+  -v "$KEXEC_DIR:/kexec" \
+  -v "$OUT_DIR:/preview" \
+  -e IMAGE_TAG="$IMAGE_TAG" \
+  mazda-linux6-builder:latest bash -c '
+set -euo pipefail
+ROOT=/scratch/arm-tools/rootfs
+
+# --- A. Userspace overlay (hostapd, bluez, alsa, v4l2, greenlight-vpu) ---
+OVL=/tmp/ovl-stage
+rm -rf "$OVL"
+mkdir -p "$OVL"/{usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share,lib/arm-linux-gnueabihf,usr/lib/arm-linux-gnueabihf,etc/dbus-1/system.d}
+
+for b in usr/bin/amixer usr/bin/aplay usr/bin/bluetoothctl usr/bin/btmgmt usr/bin/btattach \
+         usr/bin/media-ctl usr/bin/v4l2-ctl usr/bin/dbus-daemon usr/bin/iw \
+         usr/sbin/hostapd usr/libexec/bluetooth/bluetoothd; do
+  [ -f "$ROOT/$b" ] && cp -f "$ROOT/$b" "$OVL/$b" && chmod 755 "$OVL/$b"
+done
+ln -sf /usr/libexec/bluetooth/bluetoothd "$OVL/usr/sbin/bluetoothd"
+cp -a "$ROOT/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" "$OVL/lib/arm-linux-gnueabihf/"
+ln -sf /lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 "$OVL/lib/ld-linux-armhf.so.3"
+
+python3 - "$OVL" "$ROOT" << "PYEOF"
+import os, shutil, subprocess, sys
+stage, root = sys.argv[1], sys.argv[2]
+search_dirs = [os.path.join(root, "lib/arm-linux-gnueabihf"), os.path.join(root, "usr/lib/arm-linux-gnueabihf")]
+bins = [os.path.join(stage, rel) for rel in [
+    "usr/bin/amixer", "usr/bin/aplay", "usr/bin/bluetoothctl", "usr/bin/btmgmt", "usr/bin/btattach",
+    "usr/bin/media-ctl", "usr/bin/v4l2-ctl", "usr/bin/dbus-daemon", "usr/bin/iw",
+    "usr/sbin/hostapd", "usr/libexec/bluetooth/bluetoothd",
+] if os.path.exists(os.path.join(stage, rel))]
+def needed(path):
+    out = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-d", path], text=True, stderr=subprocess.DEVNULL)
+    return [line.split("[")[1].split("]")[0] for line in out.splitlines() if "(NEEDED)" in line and "[" in line]
+queue, copied = list(bins), set()
+while queue:
+    cur = queue.pop()
+    for lib in needed(cur):
+        if lib in copied or lib.startswith("ld-linux"): continue
+        found = next((os.path.join(d, lib) for d in search_dirs if os.path.exists(os.path.join(d, lib)) or os.path.islink(os.path.join(d, lib))), None)
+        if not found: continue
+        dst = os.path.join(stage, "lib/arm-linux-gnueabihf", lib)
+        shutil.copy2(os.path.realpath(found), dst)
+        os.chmod(dst, 0o755)
+        copied.add(lib)
+        queue.append(dst)
+print(f"Overlay libs={len(copied)}")
+PYEOF
+
+for extra in libnss_files.so.2 libnss_dns.so.2; do
+  for d in "$ROOT/lib/arm-linux-gnueabihf" "$ROOT/usr/lib/arm-linux-gnueabihf"; do
+    if [ -e "$d/$extra" ]; then
+      cp -L "$d/$extra" "$OVL/lib/arm-linux-gnueabihf/$extra" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$extra"
+      break
+    fi
+  done
+done
+
+for lib in libopenh264.so.7 libstdc++.so.6 libssl.so.3; do
+  [ -f "/preview/$lib" ] && cp -f "/preview/$lib" "$OVL/lib/arm-linux-gnueabihf/$lib" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$lib"
+done
+for tool in greenlight-h264-shm greenlight-vpu greenlight-v4l2-cam glctl; do
+  [ -f "/preview/$tool" ] && cp -f "/preview/$tool" "$OVL/usr/bin/$tool" && chmod 755 "$OVL/usr/bin/$tool"
+done
+
+cp -a "$ROOT/usr/share/alsa" "$OVL/usr/share/" 2>/dev/null || true
+cp -a "$ROOT/usr/share/dbus-1" "$OVL/usr/share/" 2>/dev/null || true
+cp -a "$ROOT/etc/dbus-1" "$OVL/etc/" 2>/dev/null || true
+chmod -R a+rX "$OVL/usr/share" "$OVL/etc/dbus-1"
+
+(cd "$OVL" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > /preview/greenlight-overlay.cpio.gz)
+ls -lh /preview/greenlight-overlay.cpio.gz
+
+# --- B. Single-stage initramfs with REAL glibc greenlightd (ZERO hot-swap!) ---
+STAGE=/tmp/initramfs-stage
+rm -rf "$STAGE"
+mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,etc,lib/arm-linux-gnueabihf,run/dbus,var/run/hostapd,var/lib/bluetooth,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
+ln -sf /run/dbus "$STAGE/var/run/dbus"
+
+mkdir -p /tmp/base-ir
+gzip -dc /scratch/initramfs.cpio.gz | (cd /tmp/base-ir && cpio -id >/dev/null 2>&1)
+cp -a /tmp/base-ir/bin/busybox "$STAGE/bin/busybox"
+[ -f /tmp/base-ir/bin/catplay_mfi ] && cp -a /tmp/base-ir/bin/catplay_mfi "$STAGE/bin/catplay_mfi" && chmod 755 "$STAGE/bin/catplay_mfi"
+chmod 755 "$STAGE/bin/busybox"
+
+for app in sh ash ls cat echo printf date mount umount mkdir rm cp mv chmod chown ln sleep usleep \
+           dmesg ps kill killall pidof grep head tail sed awk tr cut wc sort uniq sync \
+           ip ifconfig route ping udhcpd telnetd wget gunzip gzip zcat cpio httpd \
+           uname devmem i2cdetect i2cget i2cset i2cdump poweroff reboot mknod df free top seq find strings xargs od; do
+  ln -sf busybox "$STAGE/bin/$app"
+done
+
+# Minimal glibc runtime for single-stage /bin/greenlightd (only 4 files!)
+cp -L "$ROOT/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" "$STAGE/lib/arm-linux-gnueabihf/"
+ln -sf /lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 "$STAGE/lib/ld-linux-armhf.so.3"
+for lib in libc.so.6 libm.so.6 libgcc_s.so.1; do
+  for d in "$ROOT/lib/arm-linux-gnueabihf" "$ROOT/usr/lib/arm-linux-gnueabihf"; do
+    if [ -e "$d/$lib" ]; then
+      cp -L "$d/$lib" "$STAGE/lib/arm-linux-gnueabihf/$lib"
+      chmod 755 "$STAGE/lib/arm-linux-gnueabihf/$lib"
+      break
+    fi
+  done
+done
+
+cp -f /preview/greenlightd-live "$STAGE/bin/greenlightd"
+chmod 755 "$STAGE/bin/greenlightd"
+
+cat > "$STAGE/etc/passwd" << "EOF"
+root:x:0:0:root:/:/bin/sh
+messagebus:x:100:101:D-Bus:/var/run/dbus:/bin/false
+EOF
+cat > "$STAGE/etc/group" << "EOF"
+root:x:0:
+messagebus:x:101:
+bluetooth:x:102:root
+EOF
+cat > "$STAGE/etc/nsswitch.conf" << "EOF"
+passwd: files
+group: files
+hosts: files
+EOF
+
+# Runtime firmware (WL1285Q Wi-Fi/BT, CODA960 v3.1.1 VPU, SDMA, regdb)
+cp -f /scratch/wl128x-fw5/wl128x-fw-5-mr.bin "$STAGE/lib/firmware/ti-connectivity/"
+cp -f /scratch/wl128x-fw5/wl128x-fw-5-sr.bin "$STAGE/lib/firmware/ti-connectivity/"
+cp -f /scratch/cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl128x-nvs.bin"
+cp -f /scratch/cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl1271-nvs.bin"
+cp -f /scratch/cmu-bins/lib/firmware/TI128x_INIT.bts "$STAGE/lib/firmware/ti-connectivity/TI128x_INIT.bts"
+cp -f /scratch/cmu-bins/lib/firmware/TIInit_10.6.15.bts "$STAGE/lib/firmware/ti-connectivity/TIInit_10.6.15.bts"
+for sym in TIInit_7.6.15.bts TIInit_7.2.31.bts TIInit_6.0.15.bts TIInit_11.8.32.bts; do
+  ln -sf TI128x_INIT.bts "$STAGE/lib/firmware/ti-connectivity/$sym"
+done
+cp -f /preview/vpu_fw_imx6q_311.bin "$STAGE/lib/firmware/vpu_fw_imx6q.bin"
+cp -f /preview/vpu_fw_imx6q_311.bin "$STAGE/lib/firmware/vpu/vpu_fw_imx6q.bin"
+cp -f /scratch/sdma-imx6q.bin "$STAGE/lib/firmware/imx/sdma/sdma-imx6q.bin"
+cp -f /scratch/regulatory.db "$STAGE/lib/firmware/regulatory.db"
+cp -f /scratch/regulatory.db.p7s "$STAGE/lib/firmware/regulatory.db.p7s"
+
+cat > "$STAGE/etc/udhcpd.conf" << "EOF"
+interface wlan0
+start 192.168.100.100
+end 192.168.100.200
+opt subnet 255.255.255.0
+opt router 192.168.100.1
+opt dns 192.168.100.1
+opt lease 86400
+lease_file /var/lib/misc/udhcpd.leases
+EOF
+touch "$STAGE/var/lib/misc/udhcpd.leases"
+
+cat > "$STAGE/init" << "EOF"
+#!/bin/sh
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /run/greenlight /run/dbus /var/run/hostapd /var/lib/misc /mnt/usb
+touch /var/lib/misc/udhcpd.leases
+ln -sf /run/dbus /var/run/dbus 2>/dev/null || true
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+ip link set lo up 2>/dev/null || true
+export LD_LIBRARY_PATH=/lib/arm-linux-gnueabihf:/usr/lib/arm-linux-gnueabihf
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export TZ=CST6CDT,M3.2.0,M11.1.0
+
+echo "=== GREENLIGHT OS SINGLE-STAGE INIT (Mainline Linux $(uname -r)) ==="
+
+# Start REAL DRM/KMS greenlightd ONCE at boot (VIP watchdog + imx-drm 800x480@60Hz + zero-copy video IPC)
+/bin/greenlightd --cmu >/tmp/greenlightd.log 2>&1 &
+
+(
+  # Wait up to 3s for USB Ethernet eth0
+  for i in 1 2 3 4 5 6; do
+    [ -d /sys/class/net/eth0 ] && break
+    usleep 500000
+  done
+
+  if [ -d /sys/class/net/eth0 ]; then
+    ip addr add 10.94.70.12/24 dev eth0 2>/dev/null || true
+    ip link set eth0 up 2>/dev/null || true
+    ip route add default via 10.94.70.1 2>/dev/null || true
+    /bin/telnetd -l /bin/sh -p 2323 2>/dev/null &
+    echo "ETH0_ONLINE: 10.94.70.12 telnet:2323"
+    for i in 1 2 3 4 5; do
+      if wget -qO /tmp/overlay.cpio.gz http://10.94.70.10:8787/greenlight-overlay.cpio.gz 2>/dev/null; then
+        gunzip -c /tmp/overlay.cpio.gz | (cd / && cpio -idmu >/dev/null 2>&1)
+        rm -f /tmp/overlay.cpio.gz
+        ln -sf /usr/bin/greenlight-h264-shm /tmp/greenlight-h264-shm 2>/dev/null || true
+        ln -sf /usr/bin/greenlight-v4l2-cam /tmp/greenlight-v4l2-cam 2>/dev/null || true
+        ln -sf /usr/bin/glctl /tmp/glctl 2>/dev/null || true
+        echo "OVERLAY_UNPACK_OK"
+        break
+      fi
+      sleep 1
+    done
+  fi
+
+  # Pin IRQs cleanly: wl12xx & UART1 on CPU0, CODA960 VPU on CPU1
+  for irq_dir in /proc/irq/*; do
+    [ -d "$irq_dir" ] || continue
+    if ls "$irq_dir"/*coda* "$irq_dir"/*2040000* >/dev/null 2>&1; then
+      echo 2 > "$irq_dir/smp_affinity" 2>/dev/null || true
+    elif ls "$irq_dir"/*wl12* "$irq_dir"/*2020000* >/dev/null 2>&1; then
+      echo 1 > "$irq_dir/smp_affinity" 2>/dev/null || true
+    fi
+  done
+
+  for dev in /dev/sda1 /dev/sda /dev/sdb1; do
+    if [ -b "$dev" ]; then
+      mount -o ro "$dev" /mnt/usb 2>/dev/null && break
+    fi
+  done
+
+  for i in 1 2 3 4 5 6; do
+    [ -d /sys/class/net/wlan0 ] && break
+    sleep 1
+  done
+
+  if [ -d /sys/class/net/wlan0 ] && [ -x /usr/sbin/hostapd ]; then
+    ip link set wlan0 up 2>/dev/null || true
+    ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
+    WMAC=$(cat /sys/class/net/wlan0/address 2>/dev/null | tr -d ":" | tr "A-F" "a-f")
+    OUI=$(echo "$WMAC" | cut -c1-6)
+    LAST_HEX=$(echo "$WMAC" | cut -c11-12)
+    BT_LAST=$(printf "%02x" $(( (0x$LAST_HEX - 1) & 0xff )) 2>/dev/null || echo "$LAST_HEX")
+    BMAC="$(echo "$WMAC" | cut -c1-10)$BT_LAST"
+    CARPLAY_IE="dd4400a0400000020022010b477265656e6c6967687400020b477265656e6c6967687400030b477265656e6c69676874000403${OUI}0606${BMAC}0706${WMAC}"
+    cat > /tmp/hostapd.conf << HEOF
+interface=wlan0
+driver=nl80211
+ssid=Greenlight-CarPlay
+auth_algs=3
+ignore_broadcast_ssid=0
+hw_mode=g
+channel=6
+wpa=2
+wpa_passphrase=greenlight2026
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_pairwise=CCMP
+max_num_sta=7
+dtim_period=1
+interworking=1
+internet=0
+asra=0
+esr=0
+uesa=0
+venue_group=10
+venue_type=1
+access_network_type=4
+beacon_int=40
+rts_threshold=2347
+fragm_threshold=2346
+supported_rates=10 20 55 110 60 90 120 180 240 360 480 540
+wmm_enabled=1
+ieee80211n=1
+ht_capab=[SHORT-GI-20][RX-STBC1]
+vendor_elements=${CARPLAY_IE}
+assocresp_elements=${CARPLAY_IE}
+ctrl_interface=/var/run/hostapd
+HEOF
+    echo "Greenlight-CarPlay" > /tmp/greenlight-ssid
+    /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
+    /bin/udhcpd /etc/udhcpd.conf >/tmp/udhcpd.log 2>&1 || true
+    # Low-latency Wi-Fi & 4 MiB TCP socket buffers for zero-stall 60 fps Wireless CarPlay
+    /usr/bin/iw dev wlan0 set power_save off 2>/dev/null || true
+    echo 1 > /proc/sys/net/ipv4/tcp_low_latency 2>/dev/null || true
+    echo 4194304 > /proc/sys/net/core/rmem_max 2>/dev/null || true
+    echo 4194304 > /proc/sys/net/core/wmem_max 2>/dev/null || true
+    for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
+      [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
+    done
+  fi
+
+  if [ -x /usr/bin/btattach ] && [ -c /dev/ttymxc3 ]; then
+    /usr/bin/btattach -B /dev/ttymxc3 -P h4 -S 3000000 >/tmp/btattach.log 2>&1 &
+    sleep 1
+  fi
+
+  if [ -x /usr/bin/dbus-daemon ] && [ -x /usr/libexec/bluetooth/bluetoothd ]; then
+    /usr/bin/dbus-daemon --system --nofork >/tmp/dbus.log 2>&1 &
+    sleep 1
+    /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
+    sleep 1
+  fi
+
+  if [ -e /dev/snd/controlC0 ] && [ -x /usr/bin/amixer ]; then
+    /usr/bin/amixer -c 0 sset "PCM" 127 unmute >/dev/null 2>&1 || true
+    /usr/bin/amixer -c 0 sset "Left DAC Mux" "DAC_L1" >/dev/null 2>&1 || true
+    /usr/bin/amixer -c 0 sset "Right DAC Mux" "DAC_R1" >/dev/null 2>&1 || true
+    /usr/bin/amixer -c 0 sset "Left Line Mixer DACL1" on >/dev/null 2>&1 || true
+    /usr/bin/amixer -c 0 sset "Right Line Mixer DACR1" on >/dev/null 2>&1 || true
+    /usr/bin/amixer -c 0 sset "Line DAC" 118 unmute >/dev/null 2>&1 || true
+    /usr/bin/amixer -c 0 sset "Line" 127 unmute >/dev/null 2>&1 || true
+  fi
+
+  if [ -x /usr/bin/media-ctl ] && [ -x /usr/bin/greenlight-v4l2-cam ] && [ -c /dev/video7 ]; then
+    /usr/bin/media-ctl -r >/dev/null 2>&1 || true
+    /usr/bin/media-ctl -l "'\''adv7180 1-0020'\'':0->'\''ipu2_csi1_mux'\'':1[1]" >/dev/null 2>&1 || true
+    /usr/bin/media-ctl -l "'\''ipu2_csi1_mux'\'':2->'\''ipu2_csi1'\'':0[1]" >/dev/null 2>&1 || true
+    /usr/bin/media-ctl -l "'\''ipu2_csi1'\'':2->'\''ipu2_csi1 capture'\'':0[1]" >/dev/null 2>&1 || true
+    /usr/bin/media-ctl -V "'\''adv7180 1-0020'\'':0[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
+    /usr/bin/media-ctl -V "'\''ipu2_csi1_mux'\'':2[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
+    /usr/bin/media-ctl -V "'\''ipu2_csi1'\'':2[fmt:UYVY8_2X8/720x480 field:interlaced]" >/dev/null 2>&1 || true
+    /usr/bin/v4l2-ctl -d /dev/video7 --set-fmt-video=width=720,height=480,pixelformat=UYVY,field=interlaced >/dev/null 2>&1 || true
+    i2cset -y -f 1 0x20 0x0f 0x04 >/dev/null 2>&1 || true
+    i2cset -y -f 1 0x20 0x03 0x0c >/dev/null 2>&1 || true
+    i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
+    i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
+    i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
+    /usr/bin/greenlight-v4l2-cam /dev/video7 >/tmp/v4l2_cam.log 2>&1 &
+    usleep 450000
+    i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
+    i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
+    i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
+  fi
+) &
+
+exec /bin/sh
+EOF
+chmod 755 "$STAGE/init"
+mknod -m 600 "$STAGE/dev/console" c 5 1 2>/dev/null || true
+mknod -m 666 "$STAGE/dev/null" c 1 3 2>/dev/null || true
+
+(cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "/scratch/initramfs-${IMAGE_TAG}.cpio.gz")
+ls -lh "/scratch/initramfs-${IMAGE_TAG}.cpio.gz"
+
+# --- C. Build Linux 7.3.7 zImage + DTB + RAM-only oc_kexec module ---
+cp -f /gl/board/mazda-gen1/imx6q-mazda-cmu.dts /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts
+cd /build/linux
+scripts/config --set-str CONFIG_INITRAMFS_SOURCE "/scratch/initramfs-${IMAGE_TAG}.cpio.gz"
+make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- -j"$(nproc)" zImage nxp/imx/imx6q-mazda-cmu.dtb
+cat /build/linux/arch/arm/boot/zImage /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb > "/scratch/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb"
+
+mkdir -p /host
+ln -sf "/scratch/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb" /host/zImage-7.3.7-mazda-dtb
+arm-linux-gnueabihf-gcc -O2 -Wall -fno-PIC -fno-PIE -ffreestanding -nostdlib -march=armv7-a -marm -mfloat-abi=soft -c /kexec/oc_kexec.c -o /tmp/oc_kexec.o
+arm-linux-gnueabihf-gcc -march=armv7-a -marm -mfloat-abi=soft -c /kexec/oc_kexec_tramp.S -o /tmp/oc_kexec_tramp.o
+arm-linux-gnueabihf-ld -r /tmp/oc_kexec.o /tmp/oc_kexec_tramp.o -o "/preview/oc_kexec_greenlight-${IMAGE_TAG}.ko"
+ls -lh "/preview/oc_kexec_greenlight-${IMAGE_TAG}.ko"
+'
+
+echo "=== [3/3] DONE: $OUT_DIR/oc_kexec_greenlight-${IMAGE_TAG}.ko ==="

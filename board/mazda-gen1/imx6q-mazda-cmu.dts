@@ -18,7 +18,7 @@
 
 	chosen {
 		stdout-path = &uart2;
-		bootargs = "console=ttymxc1,115200 cma=64M loglevel=3 clk_ignore_unused rdinit=/init";
+		bootargs = "console=ttymxc1,115200 cma=96M loglevel=3 clk_ignore_unused rdinit=/init";
 	};
 
 	memory@10000000 {
@@ -108,6 +108,37 @@
 		sound_codec: simple-audio-card,codec {
 			sound-dai = <&tlv320aic310x>;
 			system-clock-frequency = <12000000>;
+		};
+	};
+
+	/* Mazda Gen-1 7" 800x480 LVDS display (exact timings extracted from live IPU1_DI0 & clk_summary) */
+	panel_lvds: lvds-panel {
+		compatible = "panel-lvds";
+		label = "mazda-gen1-7in-wvga";
+		width-mm = <154>;
+		height-mm = <86>;
+		data-mapping = "vesa-24";
+
+		panel-timing {
+			/* 1058 x 525 x 60.011 Hz = 33.333 MHz (pll5=933.324 MHz / 4 / 7) */
+			clock-frequency = <33333000>;
+			hactive = <800>;
+			vactive = <480>;
+			hsync-len = <64>;
+			hback-porch = <134>;
+			hfront-porch = <60>;
+			vsync-len = <3>;
+			vback-porch = <32>;
+			vfront-porch = <10>;
+			hsync-active = <0>;
+			vsync-active = <0>;
+			de-active = <1>;
+		};
+
+		port {
+			panel_in_lvds0: endpoint {
+				remote-endpoint = <&lvds0_out>;
+			};
 		};
 	};
 };
@@ -206,6 +237,31 @@
 
 &ipu2 {
 	status = "okay";
+};
+
+/* Keep LDB_DI0_SEL parented to PLL5 video PLL for exact 33.333 MHz LVDS pixel clock */
+&clks {
+	assigned-clocks = <&clks IMX6QDL_CLK_LDB_DI0_SEL>;
+	assigned-clock-parents = <&clks IMX6QDL_CLK_PLL5_VIDEO_DIV>;
+};
+
+/* LVDS Display Bridge channel 0 -> Mazda 7" 24-bit SPWG panel (imx-drm KMS) */
+&ldb {
+	status = "okay";
+
+	lvds-channel@0 {
+		fsl,data-mapping = "spwg";
+		fsl,data-width = <24>;
+		status = "okay";
+
+		port@4 {
+			reg = <4>;
+
+			lvds0_out: endpoint {
+				remote-endpoint = <&panel_in_lvds0>;
+			};
+		};
+	};
 };
 
 /* Bind all IPU1 + IPU2 CSI ports so /dev/media0 exposes ADV7180 -> ipu2_csi1 */

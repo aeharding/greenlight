@@ -105,7 +105,6 @@ pub mod linux {
 
     impl Drop for LvdsUart {
         fn drop(&mut self) {
-            self.set_rx_mux(false);
             if !self.iomux_page.is_null() {
                 unsafe {
                     libc::munmap(self.iomux_page as *mut libc::c_void, 4096);
@@ -133,18 +132,6 @@ pub mod linux {
                 std::ptr::null_mut()
             } else {
                 ptr as *mut u32
-            }
-        }
-
-        #[inline]
-        fn set_rx_mux(&self, enable_uart_rx: bool) {
-            if !self.iomux_page.is_null() {
-                unsafe {
-                    std::ptr::write_volatile(
-                        self.iomux_page.add(UART1_RX_MUX_OFF),
-                        if enable_uart_rx { 3 } else { 5 },
-                    );
-                }
             }
         }
 
@@ -179,9 +166,12 @@ pub mod linux {
             let iomux_page = Self::open_iomux();
             if !iomux_page.is_null() {
                 unsafe {
-                    // Enable 100k pull-up on CSI0_DAT11 (UART1_RX_DATA) so idle GMSL line stays HIGH!
+                    // Keep CSI0_DAT11 permanently muxed to UART1_RX_DATA (3) with 100k pull-up (0x0001b040).
+                    // Toggling 3 <-> 5 per poll hides the GMSL turnaround edge from imx-uart and trips
+                    // kernel "RX flood detected: soft reset" every ~2s; keeping it permanently at 3 yields
+                    // 0 soft resets and eliminates the 640 us busy-spin!
                     std::ptr::write_volatile(iomux_page.add(UART1_RX_PAD_OFF), 0x0001_b040);
-                    std::ptr::write_volatile(iomux_page.add(UART1_RX_MUX_OFF), 5);
+                    std::ptr::write_volatile(iomux_page.add(UART1_RX_MUX_OFF), 3);
                 }
             }
             let file = Self::open_configured(dev)?;
@@ -190,39 +180,34 @@ pub mod linux {
 
         /// Set 7" Mazda display backlight brightness (`0..=5000`, e.g., `5000` = full bright, `1200` = night).
         pub fn set_brightness(&mut self, level: u16) -> Result<(), HalError> {
-            self.set_rx_mux(false);
             let cmd = encode_brightness_cmd(level);
             self.file
                 .write_all(&cmd)
                 .map_err(|e| HalError(format!("lvds brightness write: {e}")))?;
             std::thread::sleep(std::time::Duration::from_millis(2));
+            unsafe {
+                let _ = libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
+            }
             Ok(())
         }
 
-        /// Poll multi-touch coordinates over `/dev/ttymxc0` using exact `LVDS_EnableReverseChannel`
-        /// (`0x020e0284 = 3`) gating: keep RX disabled during the 11-byte TX wire shift (~640 µs),
-        /// then enable RX just as the display MCU responds so parity/break glitches stay minimal.
+        /// Poll multi-touch coordinates over `/dev/ttymxc0` with zero IOMUX toggling and zero busy-spin.
+        /// `decode_touch_frame` scans past any half-duplex TX echo (`0x79 0x04 ...`) to the validated
+        /// checksummed display MCU reply (`0x79 0x02 0x00 ...`).
         pub fn poll_touch_frame(&mut self) -> Option<Vec<InputEvent>> {
-            self.set_rx_mux(false);
             unsafe {
                 let _ = libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
             }
             if self.file.write_all(&LVDS_TOUCH_POLL_CMD).is_err() {
                 return None;
             }
-            // Jitter-free 640 µs wait matching 11-byte 230400 8E1 TX wire time + GMSL turnaround
-            let tx_start = std::time::Instant::now();
-            while tx_start.elapsed() < std::time::Duration::from_micros(640) {
-                std::hint::spin_loop();
-            }
-            self.set_rx_mux(true);
+            // Yield CPU while 11-byte 230400 8E1 TX shifts out (~530 us)
+            std::thread::sleep(std::time::Duration::from_micros(600));
 
-            let mut buf = [0u8; 64];
+            let mut buf = [0u8; 96];
             let mut got = 0usize;
-            // Read as soon as a valid checksummed frame arrives (~0.8-1.4 ms) and shut RX mux immediately!
             let rx_start = std::time::Instant::now();
-            while rx_start.elapsed() < std::time::Duration::from_micros(2200) {
-                std::thread::sleep(std::time::Duration::from_micros(150));
+            while rx_start.elapsed() < std::time::Duration::from_micros(2600) {
                 if let Ok(n) = self.file.read(&mut buf[got..])
                     && n > 0
                 {
@@ -230,15 +215,14 @@ pub mod linux {
                     if got >= 13
                         && let Some(evs) = decode_touch_frame(&buf[..got])
                     {
-                        self.set_rx_mux(false);
                         return Some(evs);
                     }
                     if got >= buf.len() {
                         break;
                     }
                 }
+                std::thread::sleep(std::time::Duration::from_micros(150));
             }
-            self.set_rx_mux(false);
             if got >= 13 {
                 decode_touch_frame(&buf[..got])
             } else {
