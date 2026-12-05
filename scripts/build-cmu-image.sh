@@ -249,7 +249,7 @@ echo "=== GREENLIGHT OS SINGLE-STAGE INIT (Mainline Linux $(uname -r)) ==="
   # Pin IRQs cleanly: wl12xx & UART1 on CPU0, CODA960 VPU on CPU1
   for irq_dir in /proc/irq/*; do
     [ -d "$irq_dir" ] || continue
-    if ls "$irq_dir"/*coda* "$irq_dir"/*2040000* >/dev/null 2>&1; then
+    if ls "$irq_dir"/*coda* "$irq_dir"/*vdoa* "$irq_dir"/*2040000* >/dev/null 2>&1; then
       echo 2 > "$irq_dir/smp_affinity" 2>/dev/null || true
     elif ls "$irq_dir"/*wl12* "$irq_dir"/*2020000* >/dev/null 2>&1; then
       echo 1 > "$irq_dir/smp_affinity" 2>/dev/null || true
@@ -300,7 +300,7 @@ rsn_pairwise=CCMP
 wpa_pairwise=CCMP
 max_num_sta=7
 dtim_period=1
-beacon_int=100
+beacon_int=40
 uapsd_advertisement_enabled=0
 rts_threshold=2347
 fragm_threshold=2346
@@ -330,6 +330,10 @@ assocresp_elements=${CARPLAY_IE}
 ctrl_interface=/var/run/hostapd
 HEOF
       echo "Greenlight-CarPlay" > /tmp/greenlight-ssid
+      # Force wlcore CAM mode (sleep_auth=0) BEFORE hostapd starts so wl12xx never enters ELP mid-init
+      for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
+        [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
+      done
       /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
       /bin/udhcpd /etc/udhcpd.conf >/tmp/udhcpd.log 2>&1 || true
       # Real Linux 7.3.7 low-latency TCP, 4 MiB buffers, and wlcore CAM mode (sleep_auth=0)
@@ -396,16 +400,17 @@ HEOF
     fi
   ) &
   wait
-  # Re-apply dual-core IRQ affinity AFTER wl12xx/mmc1/coda IRQs are allocated:
-  # CPU0 = Wi-Fi SDIO (mmc1 + wl12xx), CPU1 = H.264 Hardware VPU (coda-video + coda-jpeg)
-  for irq_dir in /proc/irq/*; do
-    [ -d "$irq_dir" ] || continue
-    if ls "$irq_dir"/*coda* "$irq_dir"/*2040000* >/dev/null 2>&1; then
-      echo 2 > "$irq_dir/smp_affinity" 2>/dev/null || true
-    elif ls "$irq_dir"/*wl12* "$irq_dir"/*mmc1* >/dev/null 2>&1; then
-      echo 1 > "$irq_dir/smp_affinity" 2>/dev/null || true
-    fi
-  done
+  # Re-apply dual-core IRQ affinity AFTER wl12xx/mmc1/coda/vdoa IRQs are allocated:
+  # CPU0 = Wi-Fi SDIO (mmc1 + wl12xx), CPU1 = H.264 Hardware VPU (coda + vdoa)
+  while read -r irq_col rest; do
+    irq_num="${irq_col%:}"
+    case "$irq_num" in [0-9]*)
+      case "$rest" in
+        *coda*|*vdoa*) echo 2 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
+        *wl12*|*mmc1*) echo 1 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
+      esac
+    ;; esac
+  done < /proc/interrupts
 ) &
 
 exec /bin/sh

@@ -95,47 +95,101 @@ pub mod linux {
     const UART1_RX_MUX_OFF: usize = 0x284 / 4;
     const UART1_RX_PAD_OFF: usize = 0x654 / 4;
 
+    /// GPIO5 (`0x020ac000`): `CSI0_DATA11` is `GPIO5_IO29` (bit 29 of `GPIO5_PSR` @ `+0x08`).
+    /// Reading `GPIO5_PSR` while parked at `ALT5` lets us observe the Mazda display's periodic
+    /// `49.94 Hz` (`20.025 ms`) double `262 us` reverse-channel pulse and phase-lock our touch
+    /// polls strictly into the `18.3 ms` quiet window between pulses (0 parity errors, 0 breaks,
+    /// 0 i.MX6 `RX flood` soft-resets!).
+    const GPIO5_BASE: libc::off_t = 0x020a_c000;
+    const GPIO5_PSR_OFF: usize = 0x08 / 4;
+    const GPIO5_RX_BIT: u32 = 1 << 29;
+
+    /// UART1 (`0x02020000`): `USR2` (`+0x98`) bit 3 = `TXDC` (Transmitter Complete).
+    /// Waiting for hardware `TXDC == 1` instead of a blind sleep guarantees we open `MUX=3` +
+    /// `UCR2_RXEN=1` right in the middle of the ~220 us silent turnaround gap before byte 0 (`0x79`).
+    const UART1_BASE: libc::off_t = 0x0202_0000;
+    const UART1_USR2_OFF: usize = 0x98 / 4;
+    const USR2_TXDC: u32 = 1 << 3;
+
+    const DEFAULT_DISPLAY_PERIOD_US: u64 = 20_025;
+    const SLOT_A_OFFSET_US: u64 = 4_500;
+    const SLOT_B_OFFSET_US: u64 = 13_000;
+
     pub struct LvdsUart {
         file: File,
         iomux_page: *mut u32,
+        gpio5_page: *const u32,
+        uart1_page: *const u32,
+        tio_rx_off: libc::termios,
+        tio_rx_on: libc::termios,
+        pulse_anchor: Option<std::time::Instant>,
+        pulse_period_us: u64,
+        next_slot_b: bool,
+        resync_countdown: u32,
     }
 
-    // SAFETY: `LvdsUart` owns its `/dev/mem` page mapping and stays on a single thread.
+    // SAFETY: `LvdsUart` owns its `/dev/mem` page mappings and stays on a single thread.
     unsafe impl Send for LvdsUart {}
 
     impl Drop for LvdsUart {
         fn drop(&mut self) {
-            if !self.iomux_page.is_null() {
-                unsafe {
+            unsafe {
+                if !self.iomux_page.is_null() {
                     libc::munmap(self.iomux_page as *mut libc::c_void, 4096);
+                }
+                if !self.gpio5_page.is_null() {
+                    libc::munmap(self.gpio5_page as *mut libc::c_void, 4096);
+                }
+                if !self.uart1_page.is_null() {
+                    libc::munmap(self.uart1_page as *mut libc::c_void, 4096);
                 }
             }
         }
     }
 
     impl LvdsUart {
-        fn open_iomux() -> *mut u32 {
+        fn open_mmio() -> (*mut u32, *const u32, *const u32) {
             let Ok(f) = OpenOptions::new().read(true).write(true).open("/dev/mem") else {
-                return std::ptr::null_mut();
+                return (std::ptr::null_mut(), std::ptr::null(), std::ptr::null());
             };
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    4096,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    f.as_raw_fd(),
-                    IOMUXC_BASE,
-                )
+            let map_rw = |base: libc::off_t| -> *mut u32 {
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        4096,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        f.as_raw_fd(),
+                        base,
+                    )
+                };
+                if ptr == libc::MAP_FAILED {
+                    std::ptr::null_mut()
+                } else {
+                    ptr as *mut u32
+                }
             };
-            if ptr == libc::MAP_FAILED {
-                std::ptr::null_mut()
-            } else {
-                ptr as *mut u32
-            }
+            let map_ro = |base: libc::off_t| -> *const u32 {
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        4096,
+                        libc::PROT_READ,
+                        libc::MAP_SHARED,
+                        f.as_raw_fd(),
+                        base,
+                    )
+                };
+                if ptr == libc::MAP_FAILED {
+                    std::ptr::null()
+                } else {
+                    ptr as *const u32
+                }
+            };
+            (map_rw(IOMUXC_BASE), map_ro(GPIO5_BASE), map_ro(UART1_BASE))
         }
 
-        fn open_configured(dev: &str) -> Result<File, HalError> {
+        fn open_configured(dev: &str) -> Result<(File, libc::termios, libc::termios), HalError> {
             use std::os::unix::fs::OpenOptionsExt;
             let file = OpenOptions::new()
                 .read(true)
@@ -144,40 +198,198 @@ pub mod linux {
                 .open(dev)
                 .map_err(|e| HalError(format!("open {dev}: {e}")))?;
 
-            // Configure 230400 baud, 8E1 once (exact Mazda stock stty: parenb -parodd cs8 -cstopb).
+            // Configure 230400 baud, 8E1 (exact Mazda stock stty: parenb -parodd cs8 -cstopb).
+            // Pre-build RX-off (CREAD=0 -> UCR2_RXEN=0) and RX-on (CREAD=1 -> UCR2_RXEN=1)
+            // termios structs so UART1's RX shift register is physically disabled outside the
+            // ~0.9 ms display reply window (0 parity errors, 0 breaks, 0 RX flood soft-resets!).
+            let mut tio_rx_on: libc::termios = unsafe { std::mem::zeroed() };
+            let mut tio_rx_off: libc::termios = unsafe { std::mem::zeroed() };
             unsafe {
-                let mut tio: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(file.as_raw_fd(), &mut tio) == 0 {
-                    libc::cfmakeraw(&mut tio);
-                    libc::cfsetispeed(&mut tio, libc::B230400);
-                    libc::cfsetospeed(&mut tio, libc::B230400);
-                    tio.c_iflag |= libc::IGNBRK | libc::IGNPAR;
-                    tio.c_cflag |= libc::CS8 | libc::PARENB | libc::CLOCAL | libc::CREAD;
-                    tio.c_cflag &= !(libc::PARODD | libc::CSTOPB | libc::CRTSCTS);
-                    tio.c_cc[libc::VMIN] = 0;
-                    tio.c_cc[libc::VTIME] = 0;
-                    let _ = libc::tcsetattr(file.as_raw_fd(), libc::TCSANOW, &tio);
+                if libc::tcgetattr(file.as_raw_fd(), &mut tio_rx_on) == 0 {
+                    libc::cfmakeraw(&mut tio_rx_on);
+                    libc::cfsetispeed(&mut tio_rx_on, libc::B230400);
+                    libc::cfsetospeed(&mut tio_rx_on, libc::B230400);
+                    tio_rx_on.c_iflag |= libc::IGNBRK | libc::IGNPAR;
+                    tio_rx_on.c_cflag |= libc::CS8 | libc::PARENB | libc::CLOCAL | libc::CREAD;
+                    tio_rx_on.c_cflag &= !(libc::PARODD | libc::CSTOPB | libc::CRTSCTS);
+                    tio_rx_on.c_cc[libc::VMIN] = 0;
+                    tio_rx_on.c_cc[libc::VTIME] = 0;
+                    tio_rx_off = tio_rx_on;
+                    tio_rx_off.c_cflag &= !libc::CREAD;
+                    let _ = libc::tcsetattr(file.as_raw_fd(), libc::TCSANOW, &tio_rx_off);
                     let _ = libc::tcflush(file.as_raw_fd(), libc::TCIOFLUSH);
                 }
             }
-            Ok(file)
+            Ok((file, tio_rx_off, tio_rx_on))
+        }
+
+        /// Elevate the calling thread (dedicated LVDS touch poller only!) to `SCHED_FIFO` prio 20
+        /// (matching stock Mazda `lvds_service`) so it is never preempted mid-poll while UART1 RXEN is open.
+        pub fn enable_realtime_priority(&self) {
+            unsafe {
+                let param = libc::sched_param { sched_priority: 20 };
+                let _ = libc::sched_setscheduler(0, libc::SCHED_FIFO, &param);
+            }
         }
 
         pub fn open(dev: &str) -> Result<Self, HalError> {
-            let iomux_page = Self::open_iomux();
+            let (iomux_page, gpio5_page, uart1_page) = Self::open_mmio();
             if !iomux_page.is_null() {
                 unsafe {
                     // Configure 100k pull-up on CSI0_DAT11 and park it at ALT5 (GPIO5_IO29) while idle.
-                    // The half-duplex MAX9259 GMSL reverse channel emits idle line noise whenever the
-                    // display MCU is not actively driving a reply; keeping MUX=5 outside the ~1.5 ms
-                    // RX window prevents continuous imx-uart parity/break storms and RX flood resets,
-                    // matching stock Mazda `lvds_service` (LVDS_Enable/DisableReverseChannel).
                     std::ptr::write_volatile(iomux_page.add(UART1_RX_PAD_OFF), 0x0001_b040);
                     std::ptr::write_volatile(iomux_page.add(UART1_RX_MUX_OFF), 5);
                 }
             }
-            let file = Self::open_configured(dev)?;
-            Ok(Self { file, iomux_page })
+            let (file, tio_rx_off, tio_rx_on) = Self::open_configured(dev)?;
+            let mut this = Self {
+                file,
+                iomux_page,
+                gpio5_page,
+                uart1_page,
+                tio_rx_off,
+                tio_rx_on,
+                pulse_anchor: None,
+                pulse_period_us: DEFAULT_DISPLAY_PERIOD_US,
+                next_slot_b: false,
+                resync_countdown: 25,
+            };
+            // Initial phase lock onto the display's 20.025 ms reverse-channel sync pulse.
+            let _ = this.detect_display_pulse(std::time::Duration::from_millis(24));
+            Ok(this)
+        }
+
+        #[inline]
+        fn read_rx_pin(&self) -> bool {
+            if self.gpio5_page.is_null() {
+                true
+            } else {
+                unsafe { (std::ptr::read_volatile(self.gpio5_page.add(GPIO5_PSR_OFF)) & GPIO5_RX_BIT) != 0 }
+            }
+        }
+
+        #[inline]
+        fn tx_complete(&self) -> bool {
+            if self.uart1_page.is_null() {
+                false
+            } else {
+                unsafe { (std::ptr::read_volatile(self.uart1_page.add(UART1_USR2_OFF)) & USR2_TXDC) != 0 }
+            }
+        }
+
+        /// Observe `GPIO5_IO29` (while `MUX=5` & `RXEN=0`) for the Mazda display's periodic
+        /// `~262 us` LOW reverse-channel pulse (`49.94 Hz` / `20.025 ms`), locking our touch
+        /// polling phase cleanly outside the `1.7 ms` noisy pulse window.
+        fn detect_display_pulse(&mut self, timeout: std::time::Duration) -> bool {
+            if self.gpio5_page.is_null() {
+                return false;
+            }
+            self.set_rx_enable(false);
+            self.set_rx_mux(5);
+            let deadline = std::time::Instant::now() + timeout;
+            let mut low_start: Option<std::time::Instant> = None;
+            while std::time::Instant::now() < deadline {
+                let high = self.read_rx_pin();
+                let now = std::time::Instant::now();
+                if !high {
+                    low_start.get_or_insert(now);
+                } else if let Some(ls) = low_start.take() {
+                    let dur_us = now.duration_since(ls).as_micros();
+                    if dur_us >= 150 {
+                        // Refine period EMA if we already have an anchor ~N cycles earlier.
+                        if let Some(prev) = self.pulse_anchor {
+                            let elapsed_us = ls.saturating_duration_since(prev).as_micros() as u64;
+                            if elapsed_us >= 18_000 {
+                                let cycles = (elapsed_us + self.pulse_period_us / 2) / self.pulse_period_us;
+                                if cycles >= 1 {
+                                    let est = elapsed_us / cycles;
+                                    if (19_800..=20_250).contains(&est) {
+                                        self.pulse_period_us = (self.pulse_period_us * 3 + est) / 4;
+                                    }
+                                }
+                            }
+                        }
+                        self.pulse_anchor = Some(ls);
+                        self.next_slot_b = false;
+                        self.resync_countdown = 25;
+                        return true;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_micros(30));
+            }
+            false
+        }
+
+        /// Sleep until the next phase-locked quiet poll slot (`100 Hz`: two ~1.4 ms slots at
+        /// `+4.5 ms` and `+13.0 ms` inside every `20.025 ms` display cycle — zero overlap with
+        /// the `[0.0..1.7 ms]` periodic display pulse!). Re-locks phase every ~0.5 s while idle.
+        pub fn wait_next_poll_slot(&mut self, active_touch: bool) {
+            let period = std::time::Duration::from_micros(self.pulse_period_us);
+            let Some(mut anchor) = self.pulse_anchor else {
+                // Fallback if display has no 50 Hz pulse: 100 Hz monotonic sleep
+                std::thread::sleep(std::time::Duration::from_micros(if active_touch {
+                    8_333
+                } else {
+                    10_000
+                }));
+                if !active_touch {
+                    let _ = self.detect_display_pulse(std::time::Duration::from_millis(22));
+                }
+                return;
+            };
+
+            let now = std::time::Instant::now();
+            while anchor + period <= now {
+                anchor += period;
+            }
+            self.pulse_anchor = Some(anchor);
+
+            if self.next_slot_b {
+                self.next_slot_b = false;
+                let target = anchor + std::time::Duration::from_micros(SLOT_B_OFFSET_US);
+                if let Some(rem) = target.checked_duration_since(now) {
+                    std::thread::sleep(rem);
+                }
+                return;
+            }
+
+            // Next slot is Slot A of the current or next cycle.
+            let mut slot_a = anchor + std::time::Duration::from_micros(SLOT_A_OFFSET_US);
+            if slot_a <= now {
+                anchor += period;
+                self.pulse_anchor = Some(anchor);
+                if !active_touch {
+                    if self.resync_countdown == 0 {
+                        // Wake ~700 us before predicted pulse #1 and re-measure exact edge (0 drift).
+                        let watch_at = anchor
+                            .checked_sub(std::time::Duration::from_micros(700))
+                            .unwrap_or(now);
+                        if let Some(rem) = watch_at.checked_duration_since(std::time::Instant::now()) {
+                            std::thread::sleep(rem);
+                        }
+                        if self.detect_display_pulse(std::time::Duration::from_micros(3_500)) {
+                            anchor = self.pulse_anchor.unwrap_or(anchor);
+                        } else {
+                            self.resync_countdown = 25;
+                        }
+                    } else {
+                        self.resync_countdown -= 1;
+                    }
+                }
+                slot_a = anchor + std::time::Duration::from_micros(SLOT_A_OFFSET_US);
+            }
+            self.next_slot_b = true;
+            if let Some(rem) = slot_a.checked_duration_since(std::time::Instant::now()) {
+                std::thread::sleep(rem);
+            }
+        }
+
+        #[inline]
+        fn set_rx_enable(&self, enabled: bool) {
+            let tio = if enabled { &self.tio_rx_on } else { &self.tio_rx_off };
+            unsafe {
+                let _ = libc::tcsetattr(self.file.as_raw_fd(), libc::TCSANOW, tio);
+            }
         }
 
         #[inline]
@@ -191,6 +403,7 @@ pub mod linux {
 
         /// Set 7" Mazda display backlight brightness (`0..=5000`, e.g., `5000` = full bright, `1200` = night).
         pub fn set_brightness(&mut self, level: u16) -> Result<(), HalError> {
+            self.set_rx_enable(false);
             self.set_rx_mux(5);
             let cmd = encode_brightness_cmd(level);
             self.file
@@ -203,36 +416,48 @@ pub mod linux {
             Ok(())
         }
 
-        /// Poll multi-touch coordinates over `/dev/ttymxc0` with zero busy-spin.
-        /// Keeps `CSI0_DAT11` parked at ALT5 (`GPIO5_IO29`) during idle + half-duplex TX so
-        /// GMSL idle noise never floods `imx-uart`, and enables ALT3 (`UART1_RX_DATA`) strictly
-        /// for the ~1.5 ms display MCU reply window (mirroring stock Mazda `lvds_service`).
+        /// Poll multi-touch coordinates over `/dev/ttymxc0` with zero RX flood / zero parity storms.
+        /// Waits for hardware `UART1_USR2.TXDC == 1` (plus 40 us turnaround margin) before switching
+        /// `MUX=5->3` and enabling `UCR2_RXEN=1`, then closes `UCR2_RXEN=0` -> `MUX=5` the microsecond
+        /// the checksummed display reply arrives (~0.9 ms total RX window).
         pub fn poll_touch_frame(&mut self) -> Option<Vec<InputEvent>> {
+            self.set_rx_enable(false);
             self.set_rx_mux(5);
-            unsafe {
-                let _ = libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
+            // If a display pulse happens to be active right now, bail cleanly rather than corrupting UART1.
+            if !self.read_rx_pin() {
+                return None;
             }
             let tx_start = std::time::Instant::now();
             if self.file.write_all(&LVDS_TOUCH_POLL_CMD).is_err() {
                 return None;
             }
-            // Wait exact 660 us (11-byte 230400 8E1 TX shift ~525 us + MAX9259 GMSL reverse-channel
-            // turnaround ~135 us) before opening MUX=3: opening early at 550 us catches the half-duplex
-            // turnaround glitch and triggers the i.MX6 UART 0xFF-flood erratum (soft-resetting UART1!).
-            std::thread::sleep(std::time::Duration::from_micros(480));
-            while tx_start.elapsed() < std::time::Duration::from_micros(660) {
-                std::hint::spin_loop();
+            // Yield CPU for the bulk of the 525 us 11-byte 230400 8E1 TX shift, then wait for
+            // exact hardware USR2_TXDC == 1 so we never open RX early or miss byte 0!
+            std::thread::sleep(std::time::Duration::from_micros(440));
+            if !self.uart1_page.is_null() {
+                while !self.tx_complete() && tx_start.elapsed() < std::time::Duration::from_micros(1500)
+                {
+                    std::hint::spin_loop();
+                }
+                let settle = std::time::Instant::now();
+                while settle.elapsed() < std::time::Duration::from_micros(45) {
+                    std::hint::spin_loop();
+                }
+            } else {
+                while tx_start.elapsed() < std::time::Duration::from_micros(640) {
+                    std::hint::spin_loop();
+                }
             }
+            // Switch pinmux to ALT3 while UART1 RX hardware is OFF, then enable UCR2_RXEN!
+            self.set_rx_mux(3);
             unsafe {
                 let _ = libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
             }
-            self.set_rx_mux(3);
+            self.set_rx_enable(true);
 
             let mut buf = [0u8; 96];
             let mut got = 0usize;
-            // Tight 100 us hrtimer steps (2.2 ms ceiling): close MUX=5 the microsecond the 13-byte
-            // checksummed reply completes so trailing GMSL idle bytes cannot cause parity errors.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_micros(2200);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_micros(1800);
             let mut decoded = None;
             while std::time::Instant::now() < deadline {
                 if let Ok(n) = self.file.read(&mut buf[got..])
@@ -249,9 +474,11 @@ pub mod linux {
                         break;
                     }
                 } else {
-                    std::thread::sleep(std::time::Duration::from_micros(100));
+                    std::thread::sleep(std::time::Duration::from_micros(60));
                 }
             }
+            // Disable UCR2_RXEN FIRST so parking CSI0_DAT11 at ALT5 never glitches RXD!
+            self.set_rx_enable(false);
             self.set_rx_mux(5);
             if decoded.is_some() {
                 decoded

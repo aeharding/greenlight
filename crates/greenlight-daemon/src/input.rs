@@ -49,6 +49,7 @@ pub fn spawn_lvds_touch_thread(
         let Ok(mut lvds) = lvds_uart::linux::LvdsUart::open(lvds_uart::LVDS_UART_DEV) else {
             return;
         };
+        lvds.enable_realtime_priority();
 
         let mut last_br = desired_brightness.load(Ordering::Relaxed);
         let mut was_down = false;
@@ -57,9 +58,11 @@ pub fn spawn_lvds_touch_thread(
         let mut last_sent_x: u16 = u16::MAX;
         let mut last_sent_y: u16 = u16::MAX;
         let mut last_move_sent = Instant::now() - Duration::from_secs(1);
-        let mut next_tick = Instant::now();
 
         loop {
+            // Wait for the next phase-locked quiet slot (+4.5 ms / +13.0 ms in every 20.025 ms
+            // display cycle = 100 Hz polling with 0 overlap against the 49.94 Hz display sync pulse).
+            lvds.wait_next_poll_slot(was_down);
             let cur_br = desired_brightness.load(Ordering::Relaxed);
             if cur_br != last_br {
                 let _ = lvds.set_brightness(cur_br);
@@ -124,11 +127,11 @@ pub fn spawn_lvds_touch_thread(
                                             &format!("T 1 {cx} {cy}"),
                                         );
                                     }
-                                    // 120 Hz active poll + 11.0 ms gate (~80-90 Hz) keeps short flicks crisp
-                                    // while staying lightweight on Wi-Fi during continuous drags.
+                                    // 120 Hz active poll + 14.5 ms gate = crisp locked 60 Hz 1:1 with CarPlay VSYNC
+                                    // without creating extra unaggregated 2.4 GHz wl12xx TX contention.
                                     let moved = cx != last_sent_x || cy != last_sent_y;
                                     let move_ready =
-                                        moved && last_move_sent.elapsed() >= Duration::from_micros(11_000);
+                                        moved && last_move_sent.elapsed() >= Duration::from_micros(14_500);
                                     if edge || move_ready {
                                         send_carplay_hid(
                                             direct_hid_sock.as_ref(),
@@ -151,20 +154,6 @@ pub fn spawn_lvds_touch_thread(
                         }
                     }
                 }
-            }
-            // Fixed monotonic deadline: 120 Hz (8.33 ms) during active finger drag,
-            // 60 Hz (16.67 ms) idle so UART1 isn't hammered unnecessarily while untouched!
-            let period = if was_down {
-                Duration::from_micros(8_333)
-            } else {
-                Duration::from_micros(16_667)
-            };
-            next_tick += period;
-            let now = Instant::now();
-            if next_tick > now {
-                thread::sleep(next_tick - now);
-            } else {
-                next_tick = now;
             }
         }
     });

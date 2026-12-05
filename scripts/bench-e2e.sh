@@ -3,7 +3,7 @@
 #
 # Verifies a live Mazda Connect Gen-1 bench CMU running Greenlight OS (10.94.70.12:2323):
 #   1. Kernel & Subsystem Health (Linux 7.3.7, imx-drm KMS, CODA960 VPU, VIP SPI ACKs, 0 panics)
-#   2. Wi-Fi & Radio Discipline (OFDM basic_rate_set=0x248, beacon_int=100, sleep_auth=0, bt_coex_state=0)
+#   2. Wi-Fi & Radio Discipline (OFDM basic_rate_set=0x248, beacon_int=40, sleep_auth=0, bt_coex_state=0)
 #   3. Transition & Layered UI Verification (CarPlay -> Home -> Settings tabs -> Reverse -> CarPlay)
 #      with physical USB webcam frames saved to ~/.local/share/mini-preview/greenlight/e2e-latest/
 #   4. 10-Second Continuous 60 Hz CarPlay Icon-Grid Drag Stress Gate
@@ -91,7 +91,10 @@ echo "VIP_LAST=$(grep 'VIP_ALIVE' /tmp/greenlightd.log | tail -n 1)"
 echo "VIFS=$(grep -E 'beacon_int|basic_rate_set' /sys/kernel/debug/ieee80211/phy0/wlcore/vifs_state | tr '\\n' ' ')"
 echo "SLEEP_AUTH=$(cat /sys/kernel/debug/ieee80211/phy0/wlcore/sleep_auth 2>/dev/null)"
 echo "BT_COEX=$(cat /sys/bus/platform/devices/wl12xx.0.auto/bt_coex_state 2>/dev/null | head -n 1)"
-""", wait=3.5)
+echo "RX_FLOOD_1=$(dmesg | grep -c 'RX flood')"
+sleep 1
+echo "RX_FLOOD_2=$(dmesg | grep -c 'RX flood')"
+""", wait=4.5)
 
 def kv(text, key):
     m = re.search(rf"^{key}=(.*)$", text, re.MULTILINE)
@@ -104,12 +107,14 @@ vip_last = kv(health, "VIP_LAST")
 vifs = kv(health, "VIFS")
 sleep_auth = kv(health, "SLEEP_AUTH")
 bt_coex = kv(health, "BT_COEX")
+rx_flood_delta = int(kv(health, "RX_FLOOD_2") or "99") - int(kv(health, "RX_FLOOD_1") or "0")
 
 gate("kernel_mainline_7", "7.3.7-greenlight" in uname, f"uname={uname}")
 gate("zero_kernel_panics", panics == 0, f"panics={panics}")
+gate("zero_uart1_rx_flood", rx_flood_delta == 0, f"rx_flood_delta={rx_flood_delta}")
 gate("imx_drm_ready", drm_ready >= 1, f"drm_ready={drm_ready}")
 gate("vip_spi_alive", "nacks=0" in vip_last and "hello=true" in vip_last, vip_last or "missing")
-gate("wifi_ofdm_beacon", "basic_rate_set = 0x248" in vifs and "beacon_int = 100" in vifs, vifs)
+gate("wifi_ofdm_beacon", "basic_rate_set = 0x248" in vifs and "beacon_int = 40" in vifs, vifs)
 gate("wlcore_cam_mode", sleep_auth == "0", f"sleep_auth={sleep_auth}")
 gate("bt_coex_off_during_carplay", bt_coex == "0", f"bt_coex_state={bt_coex}")
 
@@ -147,13 +152,17 @@ if USE_WEBCAM:
 
 drag = telnet_cmd("""
 B1=$(cat /sys/class/net/wlan0/statistics/rx_bytes)
+F1=$(/usr/bin/iw dev wlan0 station dump | awk '/tx failed:/{print $3}')
+R1=$(/usr/bin/iw dev wlan0 station dump | awk '/tx retries:/{print $3}')
 /tmp/drag_60fps_5s
 /tmp/drag_60fps_5s
 sleep 0.3
 B2=$(cat /sys/class/net/wlan0/statistics/rx_bytes)
+F2=$(/usr/bin/iw dev wlan0 station dump | awk '/tx failed:/{print $3}')
+R2=$(/usr/bin/iw dev wlan0 station dump | awk '/tx retries:/{print $3}')
 echo "DRAG_MBPS=$(awk -v b=$((B2-B1)) 'BEGIN{printf "%.2f", (b*8.0)/(10.3*1000000.0)}')"
-echo "TX_FAILED=$(/usr/bin/iw dev wlan0 station dump | awk '/tx failed:/{print $3}')"
-echo "TX_RETRIES=$(/usr/bin/iw dev wlan0 station dump | awk '/tx retries:/{print $3}')"
+echo "TX_FAILED=$(( ${F2:-0} - ${F1:-0} ))"
+echo "TX_RETRIES=$(( ${R2:-0} - ${R1:-0} ))"
 echo "VPU_FPS=$(grep 'GREENLIGHT_VPU_FRAME' /tmp/cp_*.log 2>/dev/null | tail -n 5 | awk -F'fps=' '{if ($2+0 > m) m=$2+0} END{printf "%.1f", m}')"
 """, wait=14.0)
 if ff:
