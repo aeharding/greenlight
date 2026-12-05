@@ -265,13 +265,19 @@ mod cmu {
 
     const FB_PHYS: libc::off_t = 0x1800_0000;
     const FB_PAGES_BYTES: usize = SCREEN_W * SCREEN_H * 4 * 2;
+    const IPU1_CM_PHYS: libc::off_t = 0x0260_0000;
+    const IPU_INT_STAT_1_WORD: usize = 0x200 / 4; // W1C bit 23 = CH23 EOF (VSYNC)
+    const IPU_CUR_BUF_0_WORD: usize = 0x23c / 4;  // W1T bit 23 = toggle EBA0 (page1) <-> EBA1 (page0)
+    const IPU_CH23_MASK: u32 = 1u32 << 23;
 
     struct LiveFb {
         ptr: *mut u32,
+        ipu_cm: *mut u32,
         scratch: Vec<u32>,
+        flip_pending: bool,
     }
 
-    // SAFETY: `LiveFb` exclusively owns the mapped framebuffer and stays on the UI thread.
+    // SAFETY: `LiveFb` exclusively owns the mapped framebuffer + IPU1 CM page and stays on the UI thread.
     unsafe impl Send for LiveFb {}
 
     impl LiveFb {
@@ -290,26 +296,84 @@ mod cmu {
             if ptr == libc::MAP_FAILED {
                 return None;
             }
+            let ipu = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    f.as_raw_fd(),
+                    IPU1_CM_PHYS,
+                )
+            };
+            let ipu_cm = if ipu == libc::MAP_FAILED {
+                std::ptr::null_mut()
+            } else {
+                ipu as *mut u32
+            };
             Some(Self {
                 ptr: ptr as *mut u32,
+                ipu_cm,
                 scratch: vec![0u32; SCREEN_W * SCREEN_H],
+                flip_pending: false,
             })
         }
 
-        fn present(&mut self) {
+        /// Copy the currently displayed front buffer into `self.scratch` (e.g. so exiting CarPlay
+        /// into Home smoothly blurs the live CarPlay screen into the Mazda Gen-2 Home screen!).
+        fn snapshot_active_front_to_scratch(&mut self) {
             let frame_words = SCREEN_W * SCREEN_H;
             unsafe {
-                // Single active scanout page (0x18000000): cuts uncached DDR3 FB traffic in half!
-                std::ptr::copy_nonoverlapping(self.scratch.as_ptr(), self.ptr, frame_words);
+                let cur_is_page0 = if self.ipu_cm.is_null() {
+                    true
+                } else {
+                    (std::ptr::read_volatile(self.ipu_cm.add(IPU_CUR_BUF_0_WORD)) & IPU_CH23_MASK) != 0
+                };
+                let src = if cur_is_page0 { self.ptr } else { self.ptr.add(frame_words) };
+                std::ptr::copy_nonoverlapping(src, self.scratch.as_mut_ptr(), frame_words);
             }
         }
 
-        /// Zero-intermediate-copy direct blit from projection SHM straight to FB page 0!
-        fn present_direct_shm(&mut self, src: *const u32) {
+        fn present_words(&mut self, src: *const u32) {
             let frame_words = SCREEN_W * SCREEN_H;
             unsafe {
-                std::ptr::copy_nonoverlapping(src, self.ptr, frame_words);
+                if self.ipu_cm.is_null() {
+                    std::ptr::copy_nonoverlapping(src, self.ptr, frame_words);
+                    return;
+                }
+                if self.flip_pending {
+                    let mut spins = 0;
+                    while (std::ptr::read_volatile(self.ipu_cm.add(IPU_INT_STAT_1_WORD)) & IPU_CH23_MASK) == 0
+                        && spins < 34
+                    {
+                        std::thread::sleep(Duration::from_micros(500));
+                        spins += 1;
+                    }
+                    self.flip_pending = false;
+                }
+                let cur_is_page0 =
+                    (std::ptr::read_volatile(self.ipu_cm.add(IPU_CUR_BUF_0_WORD)) & IPU_CH23_MASK) != 0;
+                let dst = if cur_is_page0 {
+                    self.ptr.add(frame_words) // page 1 (0x18177000, EBA0)
+                } else {
+                    self.ptr // page 0 (0x18000000, EBA1)
+                };
+                std::ptr::copy_nonoverlapping(src, dst, frame_words);
+                std::sync::atomic::fence(Ordering::SeqCst);
+                std::ptr::write_volatile(self.ipu_cm.add(IPU_INT_STAT_1_WORD), IPU_CH23_MASK);
+                std::ptr::write_volatile(self.ipu_cm.add(IPU_CUR_BUF_0_WORD), IPU_CH23_MASK);
+                self.flip_pending = true;
             }
+        }
+
+        fn present(&mut self) {
+            let src = self.scratch.as_ptr();
+            self.present_words(src);
+        }
+
+        /// Zero-intermediate-copy direct blit from projection SHM into the off-screen back buffer + VSYNC flip!
+        fn present_direct_shm(&mut self, src: *const u32) {
+            self.present_words(src);
         }
     }
 
@@ -510,14 +574,19 @@ mod cmu {
         let ui_events: Arc<Mutex<VecDeque<UiEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
         let desired_brightness = Arc::new(AtomicU16::new(5000));
         let rev_override = Arc::new(AtomicBool::new(false));
+        let in_live_carplay_flag = Arc::new(AtomicBool::new(false));
 
         // 4a. Live LVDS UART1 Touch + Brightness thread (/dev/ttymxc0 + DI_LVDS_INT gpio-164)
+        // Zero-hop fast path: when CarPlay is active, sends UDP `T <down> <x> <y>` straight to
+        // `127.0.0.1:49876` in <50 µs without waiting for the 60 Hz compositor loop!
         {
             let q = Arc::clone(&ui_events);
             let br = Arc::clone(&desired_brightness);
+            let cp_active = Arc::clone(&in_live_carplay_flag);
             thread::spawn(move || {
                 // Wait briefly for initial hw probe to release UART1
                 thread::sleep(Duration::from_millis(600));
+                let direct_hid_sock = UdpSocket::bind("127.0.0.1:0").ok();
                 if let Ok(mut lvds) = lvds_uart::linux::LvdsUart::open(lvds_uart::LVDS_UART_DEV) {
                     let mut last_br = br.load(Ordering::Relaxed);
                     let mut was_down = false;
@@ -529,11 +598,14 @@ mod cmu {
                             let _ = lvds.set_brightness(cur_br);
                             last_br = cur_br;
                         }
+                        let carplay_now = cp_active.load(Ordering::Relaxed);
                         if let Some(events) = lvds.poll_touch_frame() {
                             if events.is_empty() {
                                 if was_down {
                                     println!("LVDS_TOUCH: up ({last_x}, {last_y})");
-                                    if let Ok(mut g) = q.lock()
+                                    if carplay_now {
+                                        send_carplay_hid(direct_hid_sock.as_ref(), &format!("T 0 {last_x} {last_y}"));
+                                    } else if let Ok(mut g) = q.lock()
                                         && g.len() < 128
                                     {
                                         g.push_back(UiEvent::Touch {
@@ -556,7 +628,12 @@ mod cmu {
                                             }
                                             last_x = cx;
                                             last_y = cy;
-                                            if let Ok(mut g) = q.lock()
+                                            if carplay_now {
+                                                send_carplay_hid(
+                                                    direct_hid_sock.as_ref(),
+                                                    &format!("T {} {cx} {cy}", i32::from(down)),
+                                                );
+                                            } else if let Ok(mut g) = q.lock()
                                                 && g.len() < 128
                                             {
                                                 g.push_back(UiEvent::Touch { down, x: cx, y: cy });
@@ -567,9 +644,8 @@ mod cmu {
                                 }
                             }
                         }
-                        // Adaptive touch poll rate: 125 Hz (8 ms) while finger is touching glass for
-                        // silky CarPlay drag/panning, 62 Hz (16 ms) when idle.
-                        let poll_ms = if was_down { 8 } else { 16 };
+                        // Zero-lag touch cadence: 125 Hz (8 ms) during CarPlay or active touch drag, 83 Hz (12 ms) idle!
+                        let poll_ms = if carplay_now || was_down { 8 } else { 12 };
                         thread::sleep(Duration::from_millis(poll_ms));
                     }
                 }
@@ -1066,9 +1142,21 @@ mod cmu {
                 // On Reverse / Home / Settings / dim, immediately revoke direct_fb BEFORE painting!
                 let cur_brightness = desired_brightness.load(Ordering::Relaxed);
                 let in_live_carplay = matches!(rendered_view, ActiveView::CarPlay) && carplay_live;
+                in_live_carplay_flag.store(in_live_carplay, Ordering::Relaxed);
                 let direct_fb_ok = in_live_carplay && !rev_hw && cur_brightness >= 4900;
                 if let Some(r) = proj_reader.as_ref() {
                     r.set_direct_fb(direct_fb_ok);
+                }
+
+                // When leaving live direct_fb CarPlay for a native view, snapshot the live front buffer
+                // so CarPlay smoothly blurs out into the native Mazda Gen-2 UI at 60 fps!
+                if !in_live_carplay
+                    && matches!(last_presented_view, Some(ActiveView::CarPlay))
+                    && !matches!(rendered_view, ActiveView::BackupCamera)
+                    && let Some(ref mut f) = fb
+                {
+                    f.snapshot_active_front_to_scratch();
+                    renderer.begin_blur_transition_from(&f.scratch);
                 }
 
                 let mut did_direct_carplay = false;
