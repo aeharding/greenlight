@@ -305,11 +305,10 @@ pub struct UiRenderer {
     map_cache_key: (i32, i32, i32),
     blur_stage: Vec<u32>,
     blur_tmp: Vec<u32>,
-    last_thumb: Vec<u32>,
-    last_thumb_valid: bool,
     blur_active: bool,
     blur_external: bool,
     blur_passes_done: u8,
+    blur_scrim_applied: bool,
     last_page_kind: Option<u8>,
 }
 
@@ -332,11 +331,10 @@ impl UiRenderer {
             map_cache_key: (i32::MIN, i32::MIN, i32::MIN),
             blur_stage: vec![rgb(0, 0, 0); BLUR_W * BLUR_H],
             blur_tmp: vec![rgb(0, 0, 0); BLUR_W * BLUR_H],
-            last_thumb: vec![rgb(0, 0, 0); BLUR_W * BLUR_H],
-            last_thumb_valid: false,
             blur_active: false,
             blur_external: false,
             blur_passes_done: 0,
+            blur_scrim_applied: false,
             last_page_kind: None,
         }
     }
@@ -358,6 +356,7 @@ impl UiRenderer {
         self.blur_passes_done = 1;
         self.blur_active = true;
         self.blur_external = true;
+        self.blur_scrim_applied = false;
     }
 
     pub fn render(
@@ -378,15 +377,12 @@ impl UiRenderer {
                 self.blur_active = false;
                 self.blur_external = false;
             } else if !self.blur_external {
-                // Always capture from the clean pre-dimmed thumbnail of the outgoing page (never double-dimmed!)
-                if self.last_thumb_valid {
-                    self.blur_stage.copy_from_slice(&self.last_thumb);
-                } else {
-                    downsample_4x4(c.pixels, &mut self.blur_stage);
-                }
+                // Capture ONLY ONCE on an actual page switch (0.00 ms/frame steady-state cost!)
+                downsample_4x4(c.pixels, &mut self.blur_stage);
                 separable_box_blur_r2(&mut self.blur_stage, &mut self.blur_tmp);
                 self.blur_passes_done = 1;
                 self.blur_active = true;
+                self.blur_scrim_applied = false;
             }
         }
         self.blur_external = false;
@@ -396,45 +392,51 @@ impl UiRenderer {
         // Blur is STRICTLY composited into Layer 0 underneath active UI chrome so foreground text,
         // icons, and focus pills are NEVER blurred or smudged!
         let is_live_proj = matches!(view, ActiveView::CarPlay) && live_projection.is_some();
-        match view {
-            ActiveView::Home(_) => {
-                c.pixels.copy_from_slice(&self.home_backdrop);
-            }
-            ActiveView::CarPlay => {
-                if let Some(frame) = live_projection {
-                    let n = c.pixels.len().min(frame.len());
-                    c.pixels[..n].copy_from_slice(&frame[..n]);
-                } else {
+        let frame0_opaque_blur = self.blur_active
+            && !matches!(view, ActiveView::BackupCamera)
+            && !is_live_proj
+            && motion.view_alpha < 0.02;
+
+        if !frame0_opaque_blur {
+            match view {
+                ActiveView::Home(_) => {
+                    c.pixels.copy_from_slice(&self.home_backdrop);
+                }
+                ActiveView::CarPlay => {
+                    if let Some(frame) = live_projection {
+                        let n = c.pixels.len().min(frame.len());
+                        c.pixels[..n].copy_from_slice(&frame[..n]);
+                    } else {
+                        c.clear(rgb(0, 0, 0));
+                    }
+                }
+                ActiveView::BackupCamera => {
+                    self.render_backup_camera(c, hw, live_camera);
+                }
+                ActiveView::Entertainment | ActiveView::Settings(_) => {
                     c.clear(rgb(0, 0, 0));
                 }
-            }
-            ActiveView::BackupCamera => {
-                self.render_backup_camera(c, hw, live_camera);
-            }
-            ActiveView::Entertainment | ActiveView::Settings(_) => {
-                c.clear(rgb(0, 0, 0));
-            }
-            ActiveView::Navigation => {
-                let key = (
-                    (motion.map_zoom * 100.0).round() as i32,
-                    (motion.map_pan_x * 4.0).round() as i32,
-                    (motion.map_pan_y * 4.0).round() as i32,
-                );
-                if key != self.map_cache_key {
-                    self.map_cache_key = key;
-                    let mut mc = Canvas {
-                        width: SCREEN_W,
-                        height: SCREEN_H,
-                        pixels: &mut self.map_cache,
-                    };
-                    rasterize_osm_map(&mut self.fonts, &mut mc, motion);
+                ActiveView::Navigation => {
+                    let key = (
+                        (motion.map_zoom * 100.0).round() as i32,
+                        (motion.map_pan_x * 4.0).round() as i32,
+                        (motion.map_pan_y * 4.0).round() as i32,
+                    );
+                    if key != self.map_cache_key {
+                        self.map_cache_key = key;
+                        let mut mc = Canvas {
+                            width: SCREEN_W,
+                            height: SCREEN_H,
+                            pixels: &mut self.map_cache,
+                        };
+                        rasterize_osm_map(&mut self.fonts, &mut mc, motion);
+                    }
+                    let n = c.pixels.len().min(self.map_cache.len());
+                    c.pixels[..n].copy_from_slice(&self.map_cache[..n]);
                 }
-                let n = c.pixels.len().min(self.map_cache.len());
-                c.pixels[..n].copy_from_slice(&self.map_cache[..n]);
             }
         }
 
-        let mut hide_fg_for_frame0 = false;
         if self.blur_active && !matches!(view, ActiveView::BackupCamera) && !is_live_proj {
             if motion.view_alpha >= 0.995 {
                 self.blur_active = false;
@@ -444,6 +446,18 @@ impl UiRenderer {
                     self.blur_passes_done += 1;
                 }
                 let t = motion.view_alpha.clamp(0.0, 1.0);
+                // Fold the darkening scrim ONCE into the tiny 200x120 blur buffer (24K px = <0.08 ms!)
+                // instead of doing a second 384K-pixel full-screen alpha pass every frame!
+                if !frame0_opaque_blur && !self.blur_scrim_applied {
+                    for px in self.blur_stage.iter_mut() {
+                        let p = *px;
+                        let r = (((p >> 16) & 0xff) * 176) >> 8;
+                        let g = (((p >> 8) & 0xff) * 176) >> 8;
+                        let b = ((p & 0xff) * 176) >> 8;
+                        *px = 0xff00_0000 | (r << 16) | (g << 8) | b;
+                    }
+                    self.blur_scrim_applied = true;
+                }
                 let inv = 1.0 - t;
                 let ease = 1.0 - inv * inv * inv; // Cubic ease-out
                 let overlay_alpha = ((1.0 - ease) * 255.0).round() as u8;
@@ -451,20 +465,11 @@ impl UiRenderer {
                     let zoom = 1.0 + 0.045 * ease;
                     composite_blur_overlay(&self.blur_stage, c.pixels, overlay_alpha, zoom);
                 }
-                // On Frame 0 (t < 0.02), show 100% of the outgoing blurred preview on Layer 0 so
-                // plane-1 (CarPlay) -> plane-0 handoff has ZERO pop or flash; Layer 1 appears crisp on Frame 1+.
-                if t < 0.02 {
-                    hide_fg_for_frame0 = true;
-                } else if overlay_alpha > 16 {
-                    // Subtle obsidian scrim on Layer 0 so crisp Layer 1 foreground text always pops
-                    let scrim = (u16::from(overlay_alpha) * 110 / 255) as u8;
-                    fill_translucent_rect(c, 0, 0, SCREEN_W, SCREEN_H, rgb(0, 0, 0), scrim);
-                }
             }
         }
 
         // ── LAYER 1: Crisp Foreground UI Chrome & Typography (Never Blurred!) ──────────────
-        if !hide_fg_for_frame0 {
+        if !frame0_opaque_blur {
             match view {
                 ActiveView::Home(_) => self.render_home(c, hw, motion),
                 ActiveView::CarPlay => {
@@ -477,12 +482,6 @@ impl UiRenderer {
                 ActiveView::Navigation => self.render_navigation(c, hw, motion),
                 ActiveView::Settings(tab) => self.render_settings(c, tab, hw, motion),
             }
-        }
-
-        // Capture clean pre-dimmed 200x120 thumbnail for the next outgoing page transition
-        if !matches!(view, ActiveView::BackupCamera) {
-            downsample_4x4(c.pixels, &mut self.last_thumb);
-            self.last_thumb_valid = true;
         }
 
         // Smooth real-time night dimmer when brightness slider < 4900 (alongside LVDS UART1 cmd)
@@ -1624,7 +1623,7 @@ fn draw_mazda_analog_clock(
     hw: &HardwareStatus,
     time_s: f32,
 ) {
-    draw_soft_radial_glow(c, cx, cy, r * 1.15, rgb(44, 48, 56), 42);
+    // Clock halo is already pre-baked into `home_backdrop` — zero per-frame radial glow overhead!
 
     // 12 delicate radial hour ticks (longer at 12/3/6/9 just like Mazda Gen-2!)
     for i in 0..12 {

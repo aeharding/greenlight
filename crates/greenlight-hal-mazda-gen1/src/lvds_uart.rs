@@ -151,6 +151,7 @@ pub mod linux {
                     libc::cfmakeraw(&mut tio);
                     libc::cfsetispeed(&mut tio, libc::B230400);
                     libc::cfsetospeed(&mut tio, libc::B230400);
+                    tio.c_iflag |= libc::IGNBRK | libc::IGNPAR;
                     tio.c_cflag |= libc::CS8 | libc::PARENB | libc::CLOCAL | libc::CREAD;
                     tio.c_cflag &= !(libc::PARODD | libc::CSTOPB | libc::CRTSCTS);
                     tio.c_cc[libc::VMIN] = 0;
@@ -223,24 +224,12 @@ pub mod linux {
 
             let mut buf = [0u8; 96];
             let mut got = 0usize;
-            let fd = self.file.as_raw_fd();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_micros(2600);
+            // Use hrtimer nanosleep (200 us steps, tight 1.8 ms ceiling) instead of libc::poll(1 ms):
+            // on CONFIG_HZ=100, poll(1 ms) sleeps 10-20 ms with CSI0_DAT11 open at MUX=3, letting
+            // GMSL idle noise trigger imx_uart_soft_reset ("RX flood detected") 4-10x/sec!
+            let deadline = std::time::Instant::now() + std::time::Duration::from_micros(1800);
             let mut decoded = None;
-            loop {
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let rem_ms = ((deadline - now).as_micros() as i32 + 999) / 1000;
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let pr = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
-                if pr <= 0 {
-                    break;
-                }
+            while std::time::Instant::now() < deadline {
                 if let Ok(n) = self.file.read(&mut buf[got..])
                     && n > 0
                 {
@@ -254,6 +243,8 @@ pub mod linux {
                     if got >= buf.len() {
                         break;
                     }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
                 }
             }
             self.set_rx_mux(5);

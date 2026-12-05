@@ -262,6 +262,9 @@ echo "=== GREENLIGHT OS SINGLE-STAGE INIT (Mainline Linux $(uname -r)) ==="
     fi
   done
 
+  # Silence serial-console blocking printk (keep all logs in dmesg; avoid 6.2ms 115200-baud stalls on CPU0!)
+  echo "2 4 1 3" > /proc/sys/kernel/printk 2>/dev/null || true
+
   # Launch Wi-Fi AP, Bluetooth/D-Bus, and ALSA/Reverse-Camera bring-up IN PARALLEL
   # (eliminates ~6-7s of serial sleep chains for fast cold-boot -> Wireless CarPlay!).
   (
@@ -391,6 +394,16 @@ HEOF
     fi
   ) &
   wait
+  # Re-apply dual-core IRQ affinity AFTER wl12xx/mmc1/coda IRQs are allocated:
+  # CPU0 = Wi-Fi SDIO (mmc1 + wl12xx), CPU1 = H.264 Hardware VPU (coda-video + coda-jpeg)
+  for irq_dir in /proc/irq/*; do
+    [ -d "$irq_dir" ] || continue
+    if ls "$irq_dir"/*coda* "$irq_dir"/*2040000* >/dev/null 2>&1; then
+      echo 2 > "$irq_dir/smp_affinity" 2>/dev/null || true
+    elif ls "$irq_dir"/*wl12* "$irq_dir"/*mmc1* >/dev/null 2>&1; then
+      echo 1 > "$irq_dir/smp_affinity" 2>/dev/null || true
+    fi
+  done
 ) &
 
 exec /bin/sh

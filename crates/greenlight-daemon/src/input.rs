@@ -135,11 +135,12 @@ pub fn spawn_lvds_touch_thread(
                     }
                 }
             }
-            // Fixed monotonic deadline (120 Hz active / 83 Hz idle) — eliminates 40 Hz polling aliasing!
-            let period = if carplay_now || was_down {
+            // Fixed monotonic deadline: 120 Hz (8.33 ms) during active finger drag,
+            // 60 Hz (16.67 ms) idle so UART1 isn't hammered unnecessarily while untouched!
+            let period = if was_down {
                 Duration::from_micros(8_333)
             } else {
-                Duration::from_millis(12)
+                Duration::from_micros(16_667)
             };
             next_tick += period;
             let now = Instant::now();

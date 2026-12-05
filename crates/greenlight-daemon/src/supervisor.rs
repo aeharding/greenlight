@@ -213,9 +213,9 @@ pub fn run_cmu_supervisor() {
                             }
                         }
                         VideoEvent::Present { buf_idx } => {
-                            // Keep up to 3 queued frames so brief wireless bursts pace smoothly across
-                            // consecutive 60 Hz VSYNCs instead of discarding real intermediate motion!
-                            while pending_overlay_queue.len() >= 3 {
+                            // Keep up to 2 queued frames (1 active + 1 burst cushion) for silky VSYNC
+                            // pacing without inflating touch-to-glass latency!
+                            while pending_overlay_queue.len() >= 2 {
                                 if let Some(oldest) = pending_overlay_queue.pop_front() {
                                     ipc.send_release(oldest);
                                 }
