@@ -71,6 +71,15 @@ pub fn spawn_lvds_touch_thread(
                     if was_down {
                         println!("LVDS_TOUCH: up ({last_x}, {last_y})");
                         if carplay_now {
+                            // Always flush the final unsent Move coordinate as Touch=1 right before
+                            // Touch=0 so iOS UIPanGestureRecognizer gets the true release velocity
+                            // during fast flicks (e.g. Dashboard/Widgets -> Apps)!
+                            if last_x != last_sent_x || last_y != last_sent_y {
+                                send_carplay_hid(
+                                    direct_hid_sock.as_ref(),
+                                    &format!("T 1 {last_x} {last_y}"),
+                                );
+                            }
                             send_carplay_hid(
                                 direct_hid_sock.as_ref(),
                                 &format!("T 0 {last_x} {last_y}"),
@@ -108,10 +117,18 @@ pub fn spawn_lvds_touch_thread(
                                 last_x = cx;
                                 last_y = cy;
                                 if carplay_now {
-                                    // Monotonic 120 Hz (8.33 ms) loop + 15.0 ms gate = exact locked 60.0 Hz drags!
+                                    // Flush any unsent pre-lift position right before a TouchPhase::Up edge
+                                    if !down && was_down && (cx != last_sent_x || cy != last_sent_y) {
+                                        send_carplay_hid(
+                                            direct_hid_sock.as_ref(),
+                                            &format!("T 1 {cx} {cy}"),
+                                        );
+                                    }
+                                    // 120 Hz active poll + 11.0 ms gate (~80-90 Hz) keeps short flicks crisp
+                                    // while staying lightweight on Wi-Fi during continuous drags.
                                     let moved = cx != last_sent_x || cy != last_sent_y;
                                     let move_ready =
-                                        moved && last_move_sent.elapsed() >= Duration::from_micros(15_000);
+                                        moved && last_move_sent.elapsed() >= Duration::from_micros(11_000);
                                     if edge || move_ready {
                                         send_carplay_hid(
                                             direct_hid_sock.as_ref(),

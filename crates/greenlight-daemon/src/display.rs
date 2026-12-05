@@ -42,6 +42,7 @@ const DRM_MODE_CONNECTED: u32 = 1;
 
 pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'XR24'
 pub const DRM_FORMAT_YUV420: u32 = 0x3231_5559; // 'YU12'
+pub const DRM_FORMAT_NV12: u32 = 0x3231_564e; // 'NV12'
 
 #[repr(C)]
 #[derive(Default)]
@@ -332,7 +333,13 @@ impl ImportedYuvBuffer {
         let uv_stride = self.uv_stride as usize;
         let u_off = self.u_offset as usize;
         let v_off = self.v_offset as usize;
-        if v_off + (h / 2) * uv_stride > self.map_len {
+        let is_nv12 = self.v_offset == 0;
+        let needed = if is_nv12 {
+            u_off + (h / 2) * uv_stride
+        } else {
+            v_off + (h / 2) * uv_stride
+        };
+        if needed > self.map_len {
             return false;
         }
         unsafe {
@@ -344,8 +351,12 @@ impl ImportedYuvBuffer {
                 let dst_row = dst.as_mut_ptr().add(row * SCREEN_W);
                 for col in 0..w {
                     let y = (*y_row.add(col) as i32 - 16).max(0);
-                    let u = *u_row.add(col >> 1) as i32 - 128;
-                    let v = *v_row.add(col >> 1) as i32 - 128;
+                    let (u, v) = if is_nv12 {
+                        let uv_col = col & !1;
+                        (*u_row.add(uv_col) as i32 - 128, *u_row.add(uv_col + 1) as i32 - 128)
+                    } else {
+                        (*u_row.add(col >> 1) as i32 - 128, *v_row.add(col >> 1) as i32 - 128)
+                    };
                     // BT.709 limited-range integer CSC (matches Apple CarPlay H.264 stream)
                     let c = 298 * y;
                     let r = ((c + 459 * v + 128) >> 8).clamp(0, 255) as u32;
@@ -753,16 +764,31 @@ impl DrmDisplay {
             drm_ioctl(drm_fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut prime)
                 .map_err(|e| format!("PRIME_FD_TO_HANDLE[{i}]: {e}"))?;
 
-            let mut addfb = DrmModeFbCmd2 {
-                width,
-                height,
-                pixel_format: DRM_FORMAT_YUV420,
-                flags: 0,
-                handles: [prime.handle, prime.handle, prime.handle, 0],
-                pitches: [y_stride, uv_stride, uv_stride, 0],
-                offsets: [0, u_offset, v_offset, 0],
-                modifier: [0; 4],
-                fb_id: 0,
+            let is_nv12 = v_offset == 0;
+            let mut addfb = if is_nv12 {
+                DrmModeFbCmd2 {
+                    width,
+                    height,
+                    pixel_format: DRM_FORMAT_NV12,
+                    flags: 0,
+                    handles: [prime.handle, prime.handle, 0, 0],
+                    pitches: [y_stride, uv_stride, 0, 0],
+                    offsets: [0, u_offset, 0, 0],
+                    modifier: [0; 4],
+                    fb_id: 0,
+                }
+            } else {
+                DrmModeFbCmd2 {
+                    width,
+                    height,
+                    pixel_format: DRM_FORMAT_YUV420,
+                    flags: 0,
+                    handles: [prime.handle, prime.handle, prime.handle, 0],
+                    pitches: [y_stride, uv_stride, uv_stride, 0],
+                    offsets: [0, u_offset, v_offset, 0],
+                    modifier: [0; 4],
+                    fb_id: 0,
+                }
             };
             if let Err(e) = drm_ioctl(drm_fd, DRM_IOCTL_MODE_ADDFB2, &mut addfb) {
                 let mut close = DrmGemClose {
@@ -770,7 +796,10 @@ impl DrmDisplay {
                     pad: 0,
                 };
                 let _ = drm_ioctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &mut close);
-                return Err(format!("ADDFB2(YUV420)[{i}]: {e}"));
+                return Err(format!(
+                    "ADDFB2({})[{i}]: {e}",
+                    if is_nv12 { "NV12" } else { "YUV420" }
+                ));
             }
 
             // Optional read-only mmap so CarPlay->Home blur-out can snapshot the active frame once.

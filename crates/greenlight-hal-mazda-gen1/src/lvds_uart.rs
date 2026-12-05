@@ -212,11 +212,17 @@ pub mod linux {
             unsafe {
                 let _ = libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
             }
+            let tx_start = std::time::Instant::now();
             if self.file.write_all(&LVDS_TOUCH_POLL_CMD).is_err() {
                 return None;
             }
-            // Yield CPU while 11-byte 230400 8E1 TX shifts out (~530 us) before enabling RX
-            std::thread::sleep(std::time::Duration::from_micros(550));
+            // Wait exact 660 us (11-byte 230400 8E1 TX shift ~525 us + MAX9259 GMSL reverse-channel
+            // turnaround ~135 us) before opening MUX=3: opening early at 550 us catches the half-duplex
+            // turnaround glitch and triggers the i.MX6 UART 0xFF-flood erratum (soft-resetting UART1!).
+            std::thread::sleep(std::time::Duration::from_micros(480));
+            while tx_start.elapsed() < std::time::Duration::from_micros(660) {
+                std::hint::spin_loop();
+            }
             unsafe {
                 let _ = libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
             }
@@ -224,10 +230,9 @@ pub mod linux {
 
             let mut buf = [0u8; 96];
             let mut got = 0usize;
-            // Use hrtimer nanosleep (200 us steps, tight 1.8 ms ceiling) instead of libc::poll(1 ms):
-            // on CONFIG_HZ=100, poll(1 ms) sleeps 10-20 ms with CSI0_DAT11 open at MUX=3, letting
-            // GMSL idle noise trigger imx_uart_soft_reset ("RX flood detected") 4-10x/sec!
-            let deadline = std::time::Instant::now() + std::time::Duration::from_micros(1800);
+            // Tight 100 us hrtimer steps (2.2 ms ceiling): close MUX=5 the microsecond the 13-byte
+            // checksummed reply completes so trailing GMSL idle bytes cannot cause parity errors.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_micros(2200);
             let mut decoded = None;
             while std::time::Instant::now() < deadline {
                 if let Ok(n) = self.file.read(&mut buf[got..])
@@ -244,7 +249,7 @@ pub mod linux {
                         break;
                     }
                 } else {
-                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    std::thread::sleep(std::time::Duration::from_micros(100));
                 }
             }
             self.set_rx_mux(5);

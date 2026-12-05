@@ -315,9 +315,11 @@ struct Coda960AsyncDecoder {
     int cap_w = DST_W;
     int cap_h = DST_H;
     int cap_stride = DST_W;
+    bool cap_is_nv12 = false;
     bool out_streaming = false;
     bool cap_streaming = false;
     bool dmabuf_registered = false;
+    bool kernel_zero_lag = false;
     std::vector<uint8_t> pending_hdr;
     uint8_t filler_nal[FILLER_BYTES];
 
@@ -410,16 +412,36 @@ struct Coda960AsyncDecoder {
         out_fmt.fmt.pix.sizeimage = 512 * 1024;
         if (xioctl(fd, VIDIOC_S_FMT, &out_fmt) < 0) { close_dev(); return false; }
 
+        // Prefer V4L2_PIX_FMT_NV12: activates CODA960 tiled DPB + VDOA hardware DMA, which
+        // enables lag=0 synchronous same-frame VDOA output (~4.5 ms!) when disable_reorder=1!
         struct v4l2_format cap_fmt{};
         cap_fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         cap_fmt.fmt.pix.width = DST_W;
         cap_fmt.fmt.pix.height = DST_H;
-        cap_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420;
+        cap_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
         cap_fmt.fmt.pix.field = V4L2_FIELD_NONE;
-        if (xioctl(fd, VIDIOC_S_FMT, &cap_fmt) < 0) { close_dev(); return false; }
+        if (xioctl(fd, VIDIOC_S_FMT, &cap_fmt) == 0 &&
+            cap_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_NV12) {
+            cap_is_nv12 = true;
+        } else {
+            cap_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420;
+            if (xioctl(fd, VIDIOC_S_FMT, &cap_fmt) < 0) { close_dev(); return false; }
+            cap_is_nv12 = false;
+        }
         cap_w = static_cast<int>(cap_fmt.fmt.pix.width);
         cap_h = static_cast<int>(cap_fmt.fmt.pix.height);
         cap_stride = static_cast<int>(cap_fmt.fmt.pix.bytesperline);
+
+        // When Linux coda_vpu.disable_reorder=1 is active, the kernel appends its own
+        // 776-byte H.264 Filler NAL after meta->end for lag=0 same-frame decode; avoid
+        // double-padding in userspace.
+        if (FILE* fp = fopen("/sys/module/coda_vpu/parameters/disable_reorder", "r")) {
+            char c = 0;
+            if (fread(&c, 1, 1, fp) == 1 && c == '1') {
+                kernel_zero_lag = true;
+            }
+            fclose(fp);
+        }
 
         struct v4l2_requestbuffers req{};
         req.count = N_OUT;
@@ -437,8 +459,8 @@ struct Coda960AsyncDecoder {
             if (out_mem[i] == MAP_FAILED) { close_dev(); return false; }
             out_queued[i] = false;
         }
-        fprintf(stderr, "CODA960_VPU_READY: out=H264 out_len=%zu cap=YU12 %dx%d stride=%d async=1\n",
-                out_len[0], cap_w, cap_h, cap_stride);
+        fprintf(stderr, "CODA960_VPU_READY: out=H264 out_len=%zu cap=%s %dx%d stride=%d async=1 zero_lag=%d\n",
+                out_len[0], cap_is_nv12 ? "NV12" : "YU12", cap_w, cap_h, cap_stride, kernel_zero_lag ? 1 : 0);
         return true;
     }
 
@@ -493,8 +515,6 @@ struct Coda960AsyncDecoder {
 
         if (all_expbuf_ok && ipc.connect_sock()) {
             uint32_t y_size = static_cast<uint32_t>(cap_stride * cap_h);
-            uint32_t uv_stride = static_cast<uint32_t>(cap_stride >> 1);
-            uint32_t uv_size = uv_stride * static_cast<uint32_t>(cap_h >> 1);
             RegisterBuffersMsg msg{};
             msg.cmd = CMD_REGISTER_BUFFERS;
             msg.count = static_cast<uint32_t>(cap_count);
@@ -502,8 +522,16 @@ struct Coda960AsyncDecoder {
             msg.height = static_cast<uint32_t>(cap_h);
             msg.y_stride = static_cast<uint32_t>(cap_stride);
             msg.u_offset = y_size;
-            msg.v_offset = y_size + uv_size;
-            msg.uv_stride = uv_stride;
+            if (cap_is_nv12) {
+                // v_offset == 0 signals DRM_FORMAT_NV12 (interleaved UV plane at u_offset, stride = y_stride)
+                msg.v_offset = 0;
+                msg.uv_stride = static_cast<uint32_t>(cap_stride);
+            } else {
+                uint32_t uv_stride = static_cast<uint32_t>(cap_stride >> 1);
+                uint32_t uv_size = uv_stride * static_cast<uint32_t>(cap_h >> 1);
+                msg.v_offset = y_size + uv_size;
+                msg.uv_stride = uv_stride;
+            }
             msg.buf_size = static_cast<uint32_t>(cap_len[0]);
             dmabuf_registered = ipc.send_register_buffers(msg, cap_dmabuf, cap_count);
         }
@@ -568,7 +596,8 @@ struct Coda960AsyncDecoder {
         int slot = find_free_out_slot();
         if (slot < 0) return -2; // temporarily full, retry on POLLOUT
 
-        size_t total = pending_hdr.size() + len + FILLER_BYTES;
+        size_t pad_bytes = kernel_zero_lag ? 0 : FILLER_BYTES;
+        size_t total = pending_hdr.size() + len + pad_bytes;
         if (total > out_len[slot]) return -1;
 
         uint8_t* dst = static_cast<uint8_t*>(out_mem[slot]);
@@ -580,8 +609,10 @@ struct Coda960AsyncDecoder {
         }
         memcpy(dst + pos, data, len);
         pos += len;
-        memcpy(dst + pos, filler_nal, FILLER_BYTES);
-        pos += FILLER_BYTES;
+        if (pad_bytes > 0) {
+            memcpy(dst + pos, filler_nal, pad_bytes);
+            pos += pad_bytes;
+        }
 
         uint32_t my_seq = ++in_seq;
         submit_ms[my_seq % TS_RING] = now_ms();

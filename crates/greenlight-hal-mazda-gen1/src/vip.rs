@@ -623,6 +623,20 @@ pub mod linux {
             handle_shutdown: bool,
             telemetry: Option<&VipLiveTelemetry>,
         ) -> Result<(), HalError> {
+            self.run_keepalive_with_hook(state, max_duration, handle_shutdown, telemetry, |_| false)
+        }
+
+        pub fn run_keepalive_with_hook<F>(
+            &mut self,
+            state: &mut VipLinkState,
+            max_duration: Duration,
+            handle_shutdown: bool,
+            telemetry: Option<&VipLiveTelemetry>,
+            mut on_input: F,
+        ) -> Result<(), HalError>
+        where
+            F: FnMut(&InputEvent) -> bool,
+        {
             use std::sync::atomic::Ordering;
             state.enqueue_startup_handshake();
             let started = Instant::now();
@@ -710,7 +724,8 @@ pub mod linux {
                                 }
                             }
                             CarEvent::Input(inp) => {
-                                if let Some(t) = telemetry
+                                if !on_input(inp)
+                                    && let Some(t) = telemetry
                                     && let Ok(mut q) = t.input_queue.lock()
                                     && q.len() < 128
                                 {

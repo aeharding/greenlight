@@ -67,16 +67,90 @@ pub fn run_cmu_supervisor() {
     }
 
     // 2. Start Renesas VIP SPI + DO_WDI hardware watchdog thread IMMEDIATELY!
+    //    Direct CarPlay HID fast-path forwards Commander knob & directional/push/back
+    //    events straight over localhost UDP (<50 us) instead of waiting 6-17 ms for the
+    //    overlay loop's VSYNC / IPC poll wakeup!
+    let in_live_carplay_flag = Arc::new(AtomicBool::new(false));
     let vip_telem_bg = Arc::clone(&vip_telem);
+    let vip_carplay_flag = Arc::clone(&in_live_carplay_flag);
     let vip_handle = thread::spawn(move || {
+        let direct_hid_sock = UdpSocket::bind("127.0.0.1:0").ok();
+        let mut last_vip_press: Option<(CarKey, Instant)> = None;
         match vip::linux::VipSpiBus::open(vip::VIP_SPI_DEV, vip::VIP_IRQ_GPIO) {
             Ok(mut bus) => {
                 let mut st = vip::VipLinkState::new();
-                if let Err(e) = bus.run_keepalive_with_telemetry(
+                if let Err(e) = bus.run_keepalive_with_hook(
                     &mut st,
                     Duration::from_secs(36000),
                     true,
                     Some(&vip_telem_bg),
+                    |inp| {
+                        if !vip_carplay_flag.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        match *inp {
+                            InputEvent::Rotary {
+                                id: greenlight_hal::RotaryId::Commander,
+                                delta,
+                            } => {
+                                // Emit individual +1/-1 detent reports when VIP batches multiple
+                                // steps (`data=[02]`) during fast spins so CarPlay highlights every
+                                // Home screen item sequentially instead of leaping over icons!
+                                let step = delta.signum();
+                                let count = delta.abs().min(8);
+                                for _ in 0..count {
+                                    input::send_carplay_hid(
+                                        direct_hid_sock.as_ref(),
+                                        &format!("K 0 0 0 0 0 {step}"),
+                                    );
+                                }
+                                true
+                            }
+                            InputEvent::Button { key, pressed }
+                                if matches!(
+                                    key,
+                                    CarKey::CommanderPush
+                                        | CarKey::Back
+                                        | CarKey::CommanderUp
+                                        | CarKey::CommanderDown
+                                        | CarKey::CommanderLeft
+                                        | CarKey::CommanderRight
+                                ) =>
+                            {
+                                if pressed {
+                                    if let Some((prev_k, prev_t)) = last_vip_press
+                                        && prev_k == key
+                                        && prev_t.elapsed() < Duration::from_millis(40)
+                                    {
+                                        return true;
+                                    }
+                                    last_vip_press = Some((key, Instant::now()));
+                                }
+                                let sel = i32::from(key == CarKey::CommanderPush && pressed);
+                                let back = i32::from(key == CarKey::Back && pressed);
+                                let dx = if key == CarKey::CommanderLeft && pressed {
+                                    -1
+                                } else if key == CarKey::CommanderRight && pressed {
+                                    1
+                                } else {
+                                    0
+                                };
+                                let dy = if key == CarKey::CommanderUp && pressed {
+                                    -1
+                                } else if key == CarKey::CommanderDown && pressed {
+                                    1
+                                } else {
+                                    0
+                                };
+                                input::send_carplay_hid(
+                                    direct_hid_sock.as_ref(),
+                                    &format!("K {sel} {back} 0 {dx} {dy} 0"),
+                                );
+                                true
+                            }
+                            _ => false,
+                        }
+                    },
                 ) {
                     eprintln!("VIP_LOOP_ERR: {e}");
                 }
@@ -107,7 +181,6 @@ pub fn run_cmu_supervisor() {
     let ui_events: Arc<Mutex<VecDeque<UiEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
     let desired_brightness = Arc::new(AtomicU16::new(5000));
     let rev_override = Arc::new(AtomicBool::new(false));
-    let in_live_carplay_flag = Arc::new(AtomicBool::new(false));
 
     // 4a. Zero-flood LVDS UART1 Multi-Touch + Brightness thread
     input::spawn_lvds_touch_thread(
@@ -213,9 +286,10 @@ pub fn run_cmu_supervisor() {
                             }
                         }
                         VideoEvent::Present { buf_idx } => {
-                            // Keep up to 2 queued frames (1 active + 1 burst cushion) for silky VSYNC
-                            // pacing without inflating touch-to-glass latency!
-                            while pending_overlay_queue.len() >= 2 {
+                            // Latest-frame-wins (depth 1): with lag=0 CODA960 decoding in ~4.5 ms,
+                            // always present the freshest decoded frame on the next VSYNC instead
+                            // of holding an extra 16.7 ms queue slot!
+                            while !pending_overlay_queue.is_empty() {
                                 if let Some(oldest) = pending_overlay_queue.pop_front() {
                                     ipc.send_release(oldest);
                                 }
@@ -337,7 +411,14 @@ pub fn run_cmu_supervisor() {
                     }
                     UiEvent::Knob(delta) => {
                         if matches!(active_view, ActiveView::CarPlay) && carplay_live {
-                            input::send_carplay_hid(hid_sock.as_ref(), &format!("K 0 0 0 0 0 {delta}"));
+                            let step = delta.signum();
+                            let count = (delta as i32).abs().min(8);
+                            for _ in 0..count {
+                                input::send_carplay_hid(
+                                    hid_sock.as_ref(),
+                                    &format!("K 0 0 0 0 0 {step}"),
+                                );
+                            }
                         } else {
                             match active_view {
                                 ActiveView::Home(_) => {
