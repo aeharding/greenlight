@@ -216,3 +216,21 @@ pub mod linux {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mfi_coprocessor_addresses_match_mazda_gen1_hardware() {
+        assert_eq!(MFI_I2C_DEV, "/dev/i2c-2");
+        assert_eq!(MFI_I2C_ADDR, 0x10);
+        assert_eq!(MFI_RESET_GPIO, 16); // GPIO1_IO16
+        assert_eq!(REG_DEVICE_VERSION, 0x00);
+        assert_eq!(REG_AUTH_CTRL_STATUS, 0x10);
+        assert_eq!(REG_CHALLENGE_RESP_DATA, 0x12);
+        assert_eq!(REG_CHALLENGE_DATA, 0x21);
+        assert_eq!(REG_CERT_DATA_LEN, 0x30);
+        assert_eq!(REG_CERT_DATA_PAGE0, 0x31);
+    }
+}

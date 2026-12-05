@@ -184,6 +184,17 @@ mod tests {
     }
 
     #[test]
+    fn brightness_checksum_holds_across_full_range() {
+        for level in [0u16, 1, 255, 1200, 2500, 4096, 5000, 6500] {
+            let cmd = encode_brightness_cmd(level);
+            let sum: u8 = cmd[..10].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+            assert_eq!(cmd[10], sum, "checksum mismatch for brightness={level}");
+            let clamped = level.min(5000);
+            assert_eq!(u16::from_le_bytes([cmd[8], cmd[9]]), clamped);
+        }
+    }
+
+    #[test]
     fn touch_response_decodes_multitouch_slot() {
         // 1 finger down at x=400 (0x190 -> b2=0x64, b4_hi=0), y_inv=240 (0x0f0 -> b3=0x3c, b4_mid=0)
         let pkt = [

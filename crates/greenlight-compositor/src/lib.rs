@@ -228,4 +228,101 @@ mod tests {
             assert!(canvas.pixels.iter().any(|&p| p != 0), "view {v:?} drew nothing");
         }
     }
+
+    #[test]
+    fn branchless_blend_px_matches_exact_div_255() {
+        // Exhaustively check corners + representative alpha/channel combinations
+        for a in [0u8, 1, 17, 64, 127, 128, 191, 254, 255] {
+            for s in [0u8, 37, 128, 219, 255] {
+                for d in [0u8, 19, 100, 200, 255] {
+                    let src = ui::rgb(s, 255 - s, s / 2);
+                    let dst = ui::rgb(d, d / 2, 255 - d);
+                    let got = ui::blend_px(dst, src, a);
+                    let exact = |sc: u8, dc: u8| -> u8 {
+                        ((sc as u32 * a as u32 + dc as u32 * (255 - a as u32) + 128) / 255) as u8
+                    };
+                    let gr = ((got >> 16) & 0xff) as u8;
+                    let gg = ((got >> 8) & 0xff) as u8;
+                    let gb = (got & 0xff) as u8;
+                    assert!(gr.abs_diff(exact(s, d)) <= 1);
+                    assert!(gg.abs_diff(exact(255 - s, d / 2)) <= 1);
+                    assert!(gb.abs_diff(exact(s / 2, 255 - d)) <= 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spring_physics_converges_cleanly_without_overshoot() {
+        let mut m = ui::MotionState::default();
+        let target = ui::HomeTile::Navigation; // index 3
+        let mut max_pos = 0.0f32;
+        for _ in 0..90 {
+            m.step(1.0 / 60.0, target, ui::SettingsTab::System);
+            if m.dial_pos > max_pos {
+                max_pos = m.dial_pos;
+            }
+        }
+        assert!((m.dial_pos - 3.0).abs() < 0.01, "dial_pos={}", m.dial_pos);
+        assert!(max_pos <= 3.05, "overshoot detected: max_pos={max_pos}");
+        assert!((m.settings_pos - 3.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn fm_radio_and_live_luminance_dimmer_render_cleanly() {
+        let mut pixels_bright = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
+        let mut pixels_dim = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
+        let mut renderer = ui::UiRenderer::new();
+        let motion = ui::MotionState::default();
+
+        let mut hw = ui::HardwareStatus {
+            radio_mode: true,
+            fm_freq_khz: 89900,
+            fm_station: "WORT · Community Radio Madison".into(),
+            brightness: 5000,
+            ..Default::default()
+        };
+        let mut c1 = Canvas {
+            width: ui::SCREEN_W,
+            height: ui::SCREEN_H,
+            pixels: &mut pixels_bright,
+        };
+        renderer.render(&mut c1, ui::ActiveView::Entertainment, &hw, &motion, None, None);
+
+        hw.brightness = 1000;
+        let mut c2 = Canvas {
+            width: ui::SCREEN_W,
+            height: ui::SCREEN_H,
+            pixels: &mut pixels_dim,
+        };
+        renderer.render(&mut c2, ui::ActiveView::Entertainment, &hw, &motion, None, None);
+
+        let sum_luma = |buf: &[u32]| -> u64 {
+            buf.iter()
+                .map(|&p| (((p >> 16) & 0xff) + ((p >> 8) & 0xff) + (p & 0xff)) as u64)
+                .sum()
+        };
+        let l_bright = sum_luma(&pixels_bright);
+        let l_dim = sum_luma(&pixels_dim);
+        assert!(l_bright > 1_000_000);
+        assert!(l_dim < l_bright / 2, "dimmer did not attenuate luminance: {l_dim} vs {l_bright}");
+    }
+
+    #[test]
+    fn projection_disconnect_falls_back_to_other_or_launcher() {
+        let mut comp = CompositorState::new();
+        comp.set_projection_connected(ProjectionKind::CarPlay, true);
+        comp.set_projection_connected(ProjectionKind::AndroidAuto, true);
+        assert_eq!(
+            comp.active_surface(),
+            ActiveSurface::Projection(ProjectionKind::CarPlay)
+        );
+        comp.set_projection_connected(ProjectionKind::CarPlay, false);
+        assert_eq!(
+            comp.active_surface(),
+            ActiveSurface::Projection(ProjectionKind::AndroidAuto)
+        );
+        comp.set_projection_connected(ProjectionKind::AndroidAuto, false);
+        assert_eq!(comp.active_surface(), ActiveSurface::Launcher);
+    }
 }

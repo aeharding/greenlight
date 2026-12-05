@@ -74,6 +74,8 @@ pub enum CarEvent {
     Input(InputEvent),
     Audio(AudioEvent),
     Vehicle(VehicleEvent),
+    Tuner(TunerEvent),
+    VehicleSetting(VehicleSettingEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +84,9 @@ pub enum CarCommand {
     Camera(CameraCommand),
     Hud(HudCommand),
     Audio(AudioCommand),
+    Tuner(TunerCommand),
+    Display(DisplayCommand),
+    VehicleSetting(VehicleSettingCommand),
 }
 
 // ── 1. car.power ─────────────────────────────────────────────────────────────
@@ -274,6 +279,179 @@ pub enum VehicleEvent {
     GearChanged { gear: Gear },
 }
 
+// ── 7. car.tuner ─────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TunerBand {
+    Fm,
+    Am,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TunerEvent {
+    Tuned {
+        band: TunerBand,
+        freq_khz: u32,
+        station_name: Option<String>,
+        stereo: bool,
+        signal_strength: u8,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TunerCommand {
+    SetFrequency { band: TunerBand, freq_khz: u32 },
+    Seek { up: bool },
+}
+
+// ── 8. car.display & car.vehicle_settings ────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayCommand {
+    /// Hardware backlight brightness (`0..=5000` on Mazda Gen-1 LVDS UART1).
+    SetBrightness { level: u16 },
+    SetNightMode { enabled: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VehicleSettingKey {
+    WalkAwayLock,
+    ThreeBlinkTurnSignal,
+    AutoHeadlightSensitivity,
+    HudHeight,
+    InteriorLightTimeoutSec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VehicleSettingValue {
+    Bool(bool),
+    Int(i32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VehicleSettingEvent {
+    Changed {
+        key: VehicleSettingKey,
+        value: VehicleSettingValue,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VehicleSettingCommand {
+    Set {
+        key: VehicleSettingKey,
+        value: VehicleSettingValue,
+    },
+}
+
+// ── Extensible Greenlight App Registry ───────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppCategory {
+    Projection,
+    Safety,
+    Media,
+    Navigation,
+    Vehicle,
+    Plugin,
+}
+
+/// Metadata descriptor for built-in and third-party Greenlight OS applications.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppDescriptor {
+    pub id: String,
+    pub title: String,
+    pub category: AppCategory,
+    pub priority: u8,
+    pub supports_commander_knob: bool,
+    pub supports_touch: bool,
+}
+
+/// Deterministic, priority-sorted registry for built-in and extensible apps.
+#[derive(Debug, Default, Clone)]
+pub struct AppRegistry {
+    apps: Vec<AppDescriptor>,
+}
+
+impl AppRegistry {
+    pub fn new() -> Self {
+        Self { apps: Vec::new() }
+    }
+
+    pub fn with_builtin_defaults() -> Self {
+        let mut reg = Self::new();
+        for app in [
+            AppDescriptor {
+                id: "greenlight.carplay".into(),
+                title: "CarPlay".into(),
+                category: AppCategory::Projection,
+                priority: 10,
+                supports_commander_knob: true,
+                supports_touch: true,
+            },
+            AppDescriptor {
+                id: "greenlight.entertainment".into(),
+                title: "Entertainment".into(),
+                category: AppCategory::Media,
+                priority: 20,
+                supports_commander_knob: true,
+                supports_touch: true,
+            },
+            AppDescriptor {
+                id: "greenlight.camera".into(),
+                title: "Camera".into(),
+                category: AppCategory::Safety,
+                priority: 30,
+                supports_commander_knob: true,
+                supports_touch: true,
+            },
+            AppDescriptor {
+                id: "greenlight.navigation".into(),
+                title: "Navigation".into(),
+                category: AppCategory::Navigation,
+                priority: 40,
+                supports_commander_knob: true,
+                supports_touch: true,
+            },
+            AppDescriptor {
+                id: "greenlight.settings".into(),
+                title: "Settings".into(),
+                category: AppCategory::Vehicle,
+                priority: 50,
+                supports_commander_knob: true,
+                supports_touch: true,
+            },
+        ] {
+            reg.register(app);
+        }
+        reg
+    }
+
+    /// Register or replace an app by `id`, maintaining stable ascending priority order.
+    pub fn register(&mut self, app: AppDescriptor) {
+        if let Some(existing) = self.apps.iter_mut().find(|a| a.id == app.id) {
+            *existing = app;
+        } else {
+            self.apps.push(app);
+        }
+        self.apps.sort_by_key(|a| a.priority);
+    }
+
+    pub fn unregister(&mut self, id: &str) -> bool {
+        let before = self.apps.len();
+        self.apps.retain(|a| a.id != id);
+        self.apps.len() != before
+    }
+
+    pub fn get(&self, id: &str) -> Option<&AppDescriptor> {
+        self.apps.iter().find(|a| a.id == id)
+    }
+
+    pub fn list(&self) -> &[AppDescriptor] {
+        &self.apps
+    }
+}
+
 // ── Layer 1 Trait ────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -338,5 +516,85 @@ mod tests {
         let line2 = hud.to_ndjson_line().unwrap();
         let parsed2 = HalEnvelope::from_ndjson_line(&line2).unwrap();
         assert_eq!(hud, parsed2);
+    }
+
+    #[test]
+    fn roundtrip_tuner_display_and_vehicle_settings() {
+        let messages = [
+            HalEnvelope::command(
+                100,
+                CarCommand::Tuner(TunerCommand::SetFrequency {
+                    band: TunerBand::Fm,
+                    freq_khz: 89900,
+                }),
+            ),
+            HalEnvelope::event(
+                101,
+                CarEvent::Tuner(TunerEvent::Tuned {
+                    band: TunerBand::Fm,
+                    freq_khz: 89900,
+                    station_name: Some("WORT".into()),
+                    stereo: true,
+                    signal_strength: 85,
+                }),
+            ),
+            HalEnvelope::command(
+                102,
+                CarCommand::Display(DisplayCommand::SetBrightness { level: 3200 }),
+            ),
+            HalEnvelope::command(
+                103,
+                CarCommand::VehicleSetting(VehicleSettingCommand::Set {
+                    key: VehicleSettingKey::WalkAwayLock,
+                    value: VehicleSettingValue::Bool(true),
+                }),
+            ),
+            HalEnvelope::event(
+                104,
+                CarEvent::VehicleSetting(VehicleSettingEvent::Changed {
+                    key: VehicleSettingKey::HudHeight,
+                    value: VehicleSettingValue::Int(2),
+                }),
+            ),
+        ];
+
+        for env in messages {
+            let line = env.to_ndjson_line().unwrap();
+            assert!(line.ends_with('\n'));
+            let parsed = HalEnvelope::from_ndjson_line(&line).unwrap();
+            assert_eq!(env, parsed);
+        }
+    }
+
+    #[test]
+    fn app_registry_supports_priority_ordering_and_plugins() {
+        let mut reg = AppRegistry::with_builtin_defaults();
+        assert_eq!(reg.list().len(), 5);
+        assert_eq!(reg.list()[0].id, "greenlight.carplay");
+
+        reg.register(AppDescriptor {
+            id: "community.obd2".into(),
+            title: "Gauges".into(),
+            category: AppCategory::Plugin,
+            priority: 25,
+            supports_commander_knob: true,
+            supports_touch: true,
+        });
+        assert_eq!(reg.list().len(), 6);
+        assert_eq!(reg.list()[2].id, "community.obd2");
+
+        // Re-registering same ID updates in place without duplicating.
+        reg.register(AppDescriptor {
+            id: "community.obd2".into(),
+            title: "OBD-II Live".into(),
+            category: AppCategory::Plugin,
+            priority: 15,
+            supports_commander_knob: true,
+            supports_touch: true,
+        });
+        assert_eq!(reg.list().len(), 6);
+        assert_eq!(reg.list()[1].title, "OBD-II Live");
+        assert!(reg.unregister("community.obd2"));
+        assert!(reg.get("community.obd2").is_none());
     }
 }

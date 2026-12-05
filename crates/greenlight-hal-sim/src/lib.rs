@@ -5,7 +5,7 @@
 //! without needing physical bench hardware.
 
 use greenlight_hal::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 pub struct SimHal {
     caps: HalCapabilities,
@@ -17,6 +17,11 @@ pub struct SimHal {
     pub test_pattern: bool,
     pub volume: u8,
     pub muted: bool,
+    pub brightness: u16,
+    pub night_mode: bool,
+    pub tuner_band: TunerBand,
+    pub tuner_freq_khz: u32,
+    pub vehicle_settings: HashMap<VehicleSettingKey, VehicleSettingValue>,
     pub last_hud: Option<HudCommand>,
 }
 
@@ -46,6 +51,11 @@ impl SimHal {
             test_pattern: false,
             volume: 20,
             muted: false,
+            brightness: 5000,
+            night_mode: false,
+            tuner_band: TunerBand::Fm,
+            tuner_freq_khz: 88700,
+            vehicle_settings: HashMap::new(),
             last_hud: None,
         }
     }
@@ -116,6 +126,46 @@ impl CarHal for SimHal {
                 }));
             }
             CarCommand::Audio(_) => {}
+            CarCommand::Tuner(TunerCommand::SetFrequency { band, freq_khz }) => {
+                self.tuner_band = band;
+                self.tuner_freq_khz = freq_khz;
+                self.inject(CarEvent::Tuner(TunerEvent::Tuned {
+                    band,
+                    freq_khz,
+                    station_name: None,
+                    stereo: true,
+                    signal_strength: 80,
+                }));
+            }
+            CarCommand::Tuner(TunerCommand::Seek { up }) => {
+                let delta = if up { 200 } else { -200 };
+                let next = (self.tuner_freq_khz as i32 + delta).clamp(88100, 107900) as u32;
+                self.tuner_freq_khz = next;
+                self.inject(CarEvent::Tuner(TunerEvent::Tuned {
+                    band: self.tuner_band,
+                    freq_khz: next,
+                    station_name: None,
+                    stereo: true,
+                    signal_strength: 80,
+                }));
+            }
+            CarCommand::Display(DisplayCommand::SetBrightness { level }) => {
+                self.brightness = level.min(5000);
+            }
+            CarCommand::Display(DisplayCommand::SetNightMode { enabled }) => {
+                self.night_mode = enabled;
+                self.inject(CarEvent::Vehicle(VehicleEvent::IlluminationChanged {
+                    night_mode: enabled,
+                    dimmer_level: if enabled { 30 } else { 100 },
+                }));
+            }
+            CarCommand::VehicleSetting(VehicleSettingCommand::Set { key, value }) => {
+                self.vehicle_settings.insert(key, value.clone());
+                self.inject(CarEvent::VehicleSetting(VehicleSettingEvent::Changed {
+                    key,
+                    value,
+                }));
+            }
         }
         Ok(())
     }
@@ -157,5 +207,46 @@ mod tests {
             .unwrap();
         assert!(sim.powerdown_ready);
         assert!(!sim.power_hold);
+    }
+
+    #[test]
+    fn sim_tuner_display_and_vehicle_settings() {
+        let mut sim = SimHal::new();
+        sim.send_command(CarCommand::Tuner(TunerCommand::SetFrequency {
+            band: TunerBand::Fm,
+            freq_khz: 89900,
+        }))
+        .unwrap();
+        assert_eq!(sim.tuner_freq_khz, 89900);
+        assert!(matches!(
+            sim.poll_event().unwrap(),
+            Some(CarEvent::Tuner(TunerEvent::Tuned {
+                freq_khz: 89900,
+                ..
+            }))
+        ));
+
+        sim.send_command(CarCommand::Display(DisplayCommand::SetBrightness {
+            level: 9999,
+        }))
+        .unwrap();
+        assert_eq!(sim.brightness, 5000);
+
+        sim.send_command(CarCommand::VehicleSetting(VehicleSettingCommand::Set {
+            key: VehicleSettingKey::WalkAwayLock,
+            value: VehicleSettingValue::Bool(true),
+        }))
+        .unwrap();
+        assert_eq!(
+            sim.vehicle_settings.get(&VehicleSettingKey::WalkAwayLock),
+            Some(&VehicleSettingValue::Bool(true))
+        );
+        assert!(matches!(
+            sim.poll_event().unwrap(),
+            Some(CarEvent::VehicleSetting(VehicleSettingEvent::Changed {
+                key: VehicleSettingKey::WalkAwayLock,
+                value: VehicleSettingValue::Bool(true),
+            }))
+        ));
     }
 }

@@ -813,7 +813,7 @@ impl UiRenderer {
             SettingsTab::System => vec![
                 ("Kernel", hw.kernel_version.clone()),
                 ("Audio Device", if hw.audio_alsa_ok { hw.audio_card_name.clone() } else { "TLV320AIC310x".into() }),
-                ("H.264 Decode", if hw.vpu_coda_ok { "CODA960 VPU".into() } else { "OpenH264 NEON SIMD".into() }),
+                ("H.264 Decode", if hw.vpu_coda_ok { "OpenH264 NEON · CODA960 Ready".into() } else { "OpenH264 NEON SIMD".into() }),
                 ("Flash Safety", "Zero Writes (NOR/NAND/eMMC Off)".into()),
             ],
         };

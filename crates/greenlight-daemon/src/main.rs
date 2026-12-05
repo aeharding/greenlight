@@ -119,7 +119,10 @@ mod cmu {
     use super::*;
     use greenlight_compositor::projection_shm::{self, PROJECTION_SHM_PATH};
     use greenlight_compositor::ui::{SCREEN_H, SCREEN_W};
-    use greenlight_hal::{CarKey, InputEvent, TouchPhase};
+    use greenlight_hal::{
+        CarCommand, CarKey, HalEnvelope, HudCommand, HudManeuver, InputEvent, TouchPhase,
+        TunerBand, TunerCommand,
+    };
     use greenlight_hal_mazda_gen1::{adv7180, lvds_uart, mfi, vip};
     use std::collections::VecDeque;
     use std::fs::OpenOptions;
@@ -231,6 +234,14 @@ mod cmu {
         SetBrightness(u16),
         SetReverseOverride(bool),
         SetRadioMode(bool),
+    }
+
+    const FM_PRESETS: &[u32] = &[88700, 89900, 91700, 94100, 101500, 105500];
+
+    fn emit_hal_command(ts_ms: u64, cmd: CarCommand) {
+        if let Ok(line) = HalEnvelope::command(ts_ms, cmd).to_ndjson_line() {
+            print!("{line}");
+        }
     }
 
     fn lookup_fm_station(khz: u32) -> &'static str {
@@ -677,7 +688,15 @@ mod cmu {
                                 audio_player.stop();
                             }
                             active_view = ActiveView::Entertainment;
-                            println!("{{\"topic\":\"car.tuner\",\"mode\":\"{}\",\"freq_khz\":{fm_freq_khz}}}", if on { "FM" } else { "USB" });
+                            if on {
+                                emit_hal_command(
+                                    boot_t.elapsed().as_millis() as u64,
+                                    CarCommand::Tuner(TunerCommand::SetFrequency {
+                                        band: TunerBand::Fm,
+                                        freq_khz: fm_freq_khz,
+                                    }),
+                                );
+                            }
                         }
                         UiEvent::SetView(v) => {
                             if let ActiveView::Home(t) = v {
@@ -714,7 +733,13 @@ mod cmu {
                                         if radio_mode {
                                             let next = (fm_freq_khz as i32 + (delta as i32) * 200).clamp(88100, 107900) as u32;
                                             fm_freq_khz = next;
-                                            println!("{{\"topic\":\"car.tuner\",\"band\":\"FM\",\"freq_khz\":{fm_freq_khz}}}");
+                                            emit_hal_command(
+                                                boot_t.elapsed().as_millis() as u64,
+                                                CarCommand::Tuner(TunerCommand::SetFrequency {
+                                                    band: TunerBand::Fm,
+                                                    freq_khz: fm_freq_khz,
+                                                }),
+                                            );
                                         } else {
                                             let tracks = scan_usb_music();
                                             if !tracks.is_empty() {
@@ -771,14 +796,28 @@ mod cmu {
                                                 send_carplay_hid(hid_sock.as_ref(), "M keyframe");
                                             }
                                             if matches!(active_view, ActiveView::Navigation) {
-                                                println!("{{\"topic\":\"car.hud\",\"turn\":\"Right\",\"dist_m\":640,\"street\":\"E Washington Ave\"}}");
+                                                emit_hal_command(
+                                                    boot_t.elapsed().as_millis() as u64,
+                                                    CarCommand::Hud(HudCommand::SetNavGuidance {
+                                                        active: true,
+                                                        maneuver: HudManeuver::Right,
+                                                        distance_m: 640,
+                                                        road_name: Some("E Washington Ave".into()),
+                                                        speed_limit_kph: Some(55),
+                                                    }),
+                                                );
                                             }
                                         } else if matches!(active_view, ActiveView::Entertainment) {
                                             if radio_mode {
-                                                const PRESETS: &[u32] = &[88700, 89900, 91700, 94100, 101500, 105500];
-                                                let cur_i = PRESETS.iter().position(|&f| f == fm_freq_khz).map(|i| (i + 1) % PRESETS.len()).unwrap_or(0);
-                                                fm_freq_khz = PRESETS[cur_i];
-                                                println!("{{\"topic\":\"car.tuner\",\"band\":\"FM\",\"freq_khz\":{fm_freq_khz}}}");
+                                                let cur_i = FM_PRESETS.iter().position(|&f| f == fm_freq_khz).map(|i| (i + 1) % FM_PRESETS.len()).unwrap_or(0);
+                                                fm_freq_khz = FM_PRESETS[cur_i];
+                                                emit_hal_command(
+                                                    boot_t.elapsed().as_millis() as u64,
+                                                    CarCommand::Tuner(TunerCommand::SetFrequency {
+                                                        band: TunerBand::Fm,
+                                                        freq_khz: fm_freq_khz,
+                                                    }),
+                                                );
                                             } else if audio_player.child.is_some() {
                                                 audio_player.stop();
                                                 println!("GREENLIGHT_AUDIO_PAUSE");
@@ -841,6 +880,13 @@ mod cmu {
                                             HomeTile::Settings => ActiveView::Settings(SettingsTab::ALL[settings_idx]),
                                         };
                                         motion.trigger_transition();
+                                        if matches!(active_view, ActiveView::CarPlay) && carplay_live {
+                                            // Clean hw:0,0 ALSA arbitration on Touch Home -> CarPlay!
+                                            if audio_player.child.is_some() {
+                                                audio_player.stop();
+                                            }
+                                            send_carplay_hid(hid_sock.as_ref(), "M keyframe");
+                                        }
                                     } else {
                                         home_idx = idx;
                                         active_view = ActiveView::Home(HomeTile::ALL[home_idx]);
@@ -869,6 +915,23 @@ mod cmu {
                                             let frac = (x - 64) as f32 / 672.0;
                                             let steps = (frac * 99.0).round() as u32;
                                             fm_freq_khz = (88100 + steps * 200).clamp(88100, 107900);
+                                            emit_hal_command(
+                                                boot_t.elapsed().as_millis() as u64,
+                                                CarCommand::Tuner(TunerCommand::SetFrequency {
+                                                    band: TunerBand::Fm,
+                                                    freq_khz: fm_freq_khz,
+                                                }),
+                                            );
+                                        } else if (56..=748).contains(&x) && (384..=436).contains(&y) {
+                                            let preset_idx = (((x - 56) / 114) as usize).min(FM_PRESETS.len() - 1);
+                                            fm_freq_khz = FM_PRESETS[preset_idx];
+                                            emit_hal_command(
+                                                boot_t.elapsed().as_millis() as u64,
+                                                CarCommand::Tuner(TunerCommand::SetFrequency {
+                                                    band: TunerBand::Fm,
+                                                    freq_khz: fm_freq_khz,
+                                                }),
+                                            );
                                         }
                                     } else {
                                         let tracks = scan_usb_music();

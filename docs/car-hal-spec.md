@@ -71,6 +71,27 @@ Standardizes turn-by-turn navigation & alerts so CarPlay, Android Auto, or any n
   - `ParkingBrakeChanged { engaged: bool }`
   - `GearChanged { gear: Gear }` (`Park | Reverse | Neutral | Drive | Low | Unknown`)
 
+### 7. `car.tuner` — Broadcast FM / AM Radio Tuner
+- **Events (HAL → OS):**
+  - `Tuned { band: TunerBand, freq_khz: u32, station_name: Option<String>, stereo: bool, signal_strength: u8 }`
+- **Commands (OS → HAL):**
+  - `SetFrequency { band: TunerBand, freq_khz: u32 }` *(e.g. `Fm`, `89900` = `89.9 MHz`)*
+  - `Seek { up: bool }`
+
+### 8. `car.display` & `car.vehicle_settings` — Display Dimming & OEM Body Settings
+- **Display Commands (OS → HAL):**
+  - `SetBrightness { level: u16 }` *(`0..=5000`, framed onto Mazda Gen-1 LVDS UART1 with exact modular checksum)*
+  - `SetNightMode { enabled: bool }`
+- **Vehicle Setting Events & Commands (OS ↔ HAL):**
+  - `Set { key: VehicleSettingKey, value: VehicleSettingValue }` / `Changed { key, value }`
+  - Extensible keys: `WalkAwayLock`, `ThreeBlinkTurnSignal`, `AutoHeadlightSensitivity`, `HudHeight`, `InteriorLightTimeoutSec`.
+
+---
+
+## Extensible Application Registry (`AppRegistry`)
+
+Greenlight OS provides a priority-ordered `AppRegistry` (`AppDescriptor` + `AppCategory`) in `greenlight-hal` so built-in apps (`CarPlay`, `Entertainment`, `Camera`, `Navigation`, `Settings`) and future plugins (`OBD-II Gauges`, `Android Auto`, `Dashcam`, custom vehicle tools) register through one vehicle-agnostic interface with Commander Knob and Touch capability flags.
+
 ---
 
 ## Example Wire Messages (`NDJSON`)
@@ -79,5 +100,6 @@ Standardizes turn-by-turn navigation & alerts so CarPlay, Android Auto, or any n
 {"v":1,"ts_ms":1640,"event":{"Camera":{"ReverseChanged":{"engaged":true,"source":"Gpio"}}}}
 {"v":1,"ts_ms":2110,"event":{"Input":{"Rotary":{"id":"Commander","delta":1}}}}
 {"v":1,"ts_ms":2450,"cmd":{"Hud":{"SetNavGuidance":{"active":true,"maneuver":"Right","distance_m":250,"road_name":"Congress Ave","speed_limit_kph":55}}}}
+{"v":1,"ts_ms":4820,"cmd":{"Tuner":{"SetFrequency":{"band":"Fm","freq_khz":89900}}}}
 {"v":1,"ts_ms":99010,"event":{"Power":{"ShutdownRequested":{"reason":"AccOff","deadline_ms":3000}}}}
 ```

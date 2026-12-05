@@ -176,3 +176,30 @@ pub mod linux {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mazda_ipu2_csi1_sequence_enables_bt656_3_and_llc_clock_driver() {
+        // IPU2_CSI1 EOF timeout happens if 0x1D leaves TRI_LLC=1 or 0x04 uses BT.656-4.
+        assert!(MAZDA_IPU2_CSI1_BT656_SEQ.contains(&(REG_POWER_MGMT, 0x04)));
+        assert!(MAZDA_IPU2_CSI1_BT656_SEQ.contains(&(REG_OUTPUT_CTRL, 0x0C)));
+        assert!(MAZDA_IPU2_CSI1_BT656_SEQ.contains(&(REG_EXT_OUTPUT_CTRL, 0x57)));
+        assert!(MAZDA_IPU2_CSI1_BT656_SEQ.contains(&(REG_LLC_DRV_CTRL, 0x40)));
+        assert!(MAZDA_IPU2_CSI1_BT656_SEQ.contains(&(REG_DEF_VALUE_Y, 0x36)));
+    }
+
+    #[test]
+    fn status_registers_decode_lock_and_free_run() {
+        let locked = Adv7180Status::from_regs(0x41, 0x05, 0x00, 0x00);
+        assert_eq!(locked.ident, 0x41);
+        assert!(locked.in_lock);
+        assert!(!locked.free_run_active);
+
+        let free_run = Adv7180Status::from_regs(0x41, 0x00, 0x00, 0x10);
+        assert!(!free_run.in_lock);
+        assert!(free_run.free_run_active);
+    }
+}
