@@ -75,10 +75,170 @@ struct ReleaseMsg {
     uint32_t buf_idx;
 };
 
-static inline double now_ms() {
+static inline uint64_t now_us() {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
+}
+
+static inline double now_ms() {
+    return static_cast<double>(now_us()) / 1000.0;
+}
+
+// Non-blocking Flight Recorder Unix datagram emitter (zero hot-path stalls!)
+class FlightVpuEmitter {
+public:
+    int fd = -1;
+    struct sockaddr_un addr{};
+
+    FlightVpuEmitter() {
+        fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+        if (fd >= 0) {
+            int fl = fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            int sz = 512 * 1024;
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+        }
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, "/run/greenlight/flightrec.sock", sizeof(addr.sun_path) - 1);
+    }
+
+    ~FlightVpuEmitter() {
+        if (fd >= 0) close(fd);
+    }
+
+    void send_json(const char* buf, size_t len) const {
+        if (fd < 0 || len == 0) return;
+        sendto(fd, buf, len, MSG_DONTWAIT, reinterpret_cast<const struct sockaddr*>(&addr), sizeof(addr));
+    }
+
+    void emit_sps(uint32_t bytes, uint16_t w, uint16_t h) const {
+        char buf[256];
+        int n = snprintf(buf, sizeof(buf),
+                         "{\"ts_us\":%llu,\"src\":\"vpu\",\"t\":\"vpu_sps\",\"bytes\":%u,\"w\":%u,\"h\":%u}",
+                         static_cast<unsigned long long>(now_us()), bytes, w, h);
+        if (n > 0 && n < static_cast<int>(sizeof(buf))) send_json(buf, static_cast<size_t>(n));
+    }
+
+    void emit_frame(uint32_t seq, uint32_t in_seq, int lag, uint32_t bytes, bool idr,
+                    uint32_t read_gap_us, uint32_t vpu_us, uint32_t present_us) const {
+        char buf[320];
+        int n = snprintf(buf, sizeof(buf),
+                         "{\"ts_us\":%llu,\"src\":\"vpu\",\"t\":\"vpu_frame\",\"seq\":%u,\"in_seq\":%u,"
+                         "\"lag\":%d,\"bytes\":%u,\"idr\":%s,\"read_gap_us\":%u,\"vpu_us\":%u,\"present_us\":%u}",
+                         static_cast<unsigned long long>(now_us()), seq, in_seq, lag, bytes,
+                         idr ? "true" : "false", read_gap_us, vpu_us, present_us);
+        if (n > 0 && n < static_cast<int>(sizeof(buf))) send_json(buf, static_cast<size_t>(n));
+    }
+
+    void emit_err(const char* msg) const {
+        char buf[320];
+        int n = snprintf(buf, sizeof(buf),
+                         "{\"ts_us\":%llu,\"src\":\"vpu\",\"t\":\"vpu_err\",\"msg\":\"%s\"}",
+                         static_cast<unsigned long long>(now_us()), msg);
+        if (n > 0 && n < static_cast<int>(sizeof(buf))) send_json(buf, static_cast<size_t>(n));
+    }
+};
+
+// Lock-free 16 MiB /dev/shm/greenlight-h264-ring writer (matches crates/greenlight-recorder/src/lib.rs)
+class H264RingWriter {
+public:
+    static constexpr uint32_t RING_MAGIC = 0x31524C47u;  // "GLR1"
+    static constexpr uint32_t ENTRY_MAGIC = 0x46524C47u; // "GLRF"
+    static constexpr uint32_t WRAP_MAGIC = 0x57524C47u;  // "GLRW"
+    static constexpr size_t HDR_BYTES = 4096;
+    static constexpr size_t DATA_BYTES = 16 * 1024 * 1024;
+    static constexpr size_t TOTAL_BYTES = HDR_BYTES + DATA_BYTES;
+
+    int fd = -1;
+    uint8_t* base = nullptr;
+    uint32_t write_pos = 0;
+    uint64_t write_epoch = 0;
+    uint64_t total_frames = 0;
+
+    void open_ring() {
+        if (getenv("GL_DISABLE_H264_RING") != nullptr) return;
+        fd = open("/dev/shm/greenlight-h264-ring", O_RDWR | O_CREAT, 0666);
+        if (fd < 0) return;
+        if (ftruncate(fd, TOTAL_BYTES) < 0) { close(fd); fd = -1; return; }
+        void* m = mmap(nullptr, TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) { close(fd); fd = -1; return; }
+        base = static_cast<uint8_t*>(m);
+        memset(base, 0, HDR_BYTES);
+        put_u32(0, RING_MAGIC);
+        put_u32(4, 1);
+        put_u32(8, static_cast<uint32_t>(DATA_BYTES));
+        put_u32(12, 0);
+        put_u64(16, 0);
+        put_u64(24, 0);
+        put_u32(32, DST_W);
+        put_u32(36, DST_H);
+        put_u32(40, 0);
+        __sync_synchronize();
+    }
+
+    ~H264RingWriter() {
+        if (base) munmap(base, TOTAL_BYTES);
+        if (fd >= 0) close(fd);
+    }
+
+    void update_sps(const uint8_t* data, size_t len) {
+        if (!base || len == 0) return;
+        size_t clen = (len > 2048) ? 2048 : len;
+        memcpy(base + 48, data, clen);
+        __sync_synchronize();
+        put_u32(40, static_cast<uint32_t>(clen));
+    }
+
+    void push_frame(uint32_t seq, uint32_t flags, const uint8_t* p1, size_t l1, const uint8_t* p2, size_t l2) {
+        if (!base) return;
+        size_t payload = l1 + l2;
+        if (payload == 0 || payload > 1024 * 1024) return;
+        size_t total = (24 + payload + 7) & ~size_t(7);
+        uint8_t* ring = base + HDR_BYTES;
+        if (write_pos + total + 24 > DATA_BYTES) {
+            if (write_pos + 4 <= DATA_BYTES) {
+                uint32_t wm = WRAP_MAGIC;
+                memcpy(ring + write_pos, &wm, 4);
+            }
+            write_epoch += (DATA_BYTES - write_pos);
+            write_pos = 0;
+        }
+        uint8_t* dst = ring + write_pos;
+        uint32_t em = ENTRY_MAGIC;
+        uint32_t plen = static_cast<uint32_t>(payload);
+        uint64_t ts = now_us();
+        memcpy(dst + 0, &em, 4);
+        memcpy(dst + 4, &plen, 4);
+        memcpy(dst + 8, &ts, 8);
+        memcpy(dst + 16, &seq, 4);
+        memcpy(dst + 20, &flags, 4);
+        if (l1 > 0) memcpy(dst + 24, p1, l1);
+        if (l2 > 0) memcpy(dst + 24 + l1, p2, l2);
+        __sync_synchronize();
+        write_pos += static_cast<uint32_t>(total);
+        write_epoch += total;
+        total_frames++;
+        put_u32(12, write_pos);
+        put_u64(16, write_epoch);
+        put_u64(24, total_frames);
+    }
+
+private:
+    void put_u32(size_t off, uint32_t v) { memcpy(base + off, &v, 4); }
+    void put_u64(size_t off, uint64_t v) { memcpy(base + off, &v, 8); }
+};
+
+static bool has_nal_type(const uint8_t* data, size_t len, uint8_t target) {
+    for (size_t i = 0; i + 4 < len; ++i) {
+        if (data[i] == 0 && data[i + 1] == 0) {
+            size_t off = 0;
+            if (data[i + 2] == 1) off = i + 3;
+            else if (data[i + 2] == 0 && data[i + 3] == 1) off = i + 4;
+            if (off > 0 && off < len && (data[off] & 0x1F) == target) return true;
+        }
+    }
+    return false;
 }
 
 static int xioctl(int fd, unsigned long req, void* arg) {
@@ -326,7 +486,13 @@ struct Coda960AsyncDecoder {
     // Track per-frame submit timestamps (ring of 64) for exact VPU decode latency telemetry
     static constexpr size_t TS_RING = 64;
     double submit_ms[TS_RING] = {};
+    uint32_t submit_bytes[TS_RING] = {};
+    uint32_t submit_gap_us[TS_RING] = {};
+    bool submit_idr[TS_RING] = {};
+    uint64_t last_submit_us = 0;
     uint32_t in_seq = 0;
+    FlightVpuEmitter* flight_rec = nullptr;
+    H264RingWriter* h264_ring = nullptr;
 
     Coda960AsyncDecoder() {
         for (int i = 0; i < N_CAP; ++i) cap_dmabuf[i] = -1;
@@ -591,6 +757,8 @@ struct Coda960AsyncDecoder {
     int try_submit(const uint8_t* data, size_t len, VideoIpcClient& ipc) {
         if (!has_vcl_slice(data, len)) {
             pending_hdr.insert(pending_hdr.end(), data, data + len);
+            if (h264_ring) h264_ring->update_sps(pending_hdr.data(), pending_hdr.size());
+            if (flight_rec) flight_rec->emit_sps(static_cast<uint32_t>(len), DST_W, DST_H);
             return 0;
         }
         int slot = find_free_out_slot();
@@ -598,10 +766,22 @@ struct Coda960AsyncDecoder {
 
         size_t pad_bytes = kernel_zero_lag ? 0 : FILLER_BYTES;
         size_t total = pending_hdr.size() + len + pad_bytes;
-        if (total > out_len[slot]) return -1;
+        if (total > out_len[slot]) {
+            if (flight_rec) flight_rec->emit_err("frame_exceeds_out_buf");
+            return -1;
+        }
 
         uint8_t* dst = static_cast<uint8_t*>(out_mem[slot]);
         size_t pos = 0;
+        bool is_idr = has_nal_type(data, len, 5);
+        bool has_sps = !pending_hdr.empty() || has_nal_type(data, len, 7);
+        uint32_t my_seq = ++in_seq;
+        if (h264_ring) {
+            uint32_t rflags = (is_idr ? 1u : 0u) | (has_sps ? 2u : 0u);
+            h264_ring->push_frame(my_seq, rflags,
+                                  pending_hdr.empty() ? nullptr : pending_hdr.data(), pending_hdr.size(),
+                                  data, len);
+        }
         if (!pending_hdr.empty()) {
             memcpy(dst + pos, pending_hdr.data(), pending_hdr.size());
             pos += pending_hdr.size();
@@ -614,8 +794,15 @@ struct Coda960AsyncDecoder {
             pos += pad_bytes;
         }
 
-        uint32_t my_seq = ++in_seq;
-        submit_ms[my_seq % TS_RING] = now_ms();
+        uint64_t t_now_us = now_us();
+        uint32_t gap_us = (last_submit_us > 0 && t_now_us >= last_submit_us)
+            ? static_cast<uint32_t>((t_now_us - last_submit_us > 60000000ULL) ? 60000000ULL : (t_now_us - last_submit_us))
+            : 0;
+        last_submit_us = t_now_us;
+        submit_ms[my_seq % TS_RING] = static_cast<double>(t_now_us) / 1000.0;
+        submit_bytes[my_seq % TS_RING] = static_cast<uint32_t>(len);
+        submit_gap_us[my_seq % TS_RING] = gap_us;
+        submit_idr[my_seq % TS_RING] = is_idr;
 
         struct v4l2_buffer ob{};
         ob.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
@@ -686,6 +873,16 @@ struct Coda960AsyncDecoder {
             }
 
             double present_ms = now_ms() - t_done;
+            if (flight_rec) {
+                uint32_t fbytes = (tag_seq > 0) ? submit_bytes[tag_seq % TS_RING] : 0;
+                uint32_t fgap = (tag_seq > 0) ? submit_gap_us[tag_seq % TS_RING] : 0;
+                bool fidr = (tag_seq > 0) ? submit_idr[tag_seq % TS_RING] : false;
+                flight_rec->emit_frame(
+                    out_seq, in_seq, static_cast<int>(in_seq - tag_seq),
+                    fbytes, fidr, fgap,
+                    static_cast<uint32_t>(vpu_ms * 1000.0),
+                    static_cast<uint32_t>(present_ms * 1000.0));
+            }
             if (out_seq == 1 || (out_seq % 60) == 0) {
                 fprintf(stderr,
                         "GREENLIGHT_VPU_FRAME: backend=CODA960 dmabuf=%d seq=%u in_seq=%u lag=%d src=%dx%d vpu_ms=%.2f present_ms=%.3f fps=%.1f\n",
@@ -725,8 +922,13 @@ int main(int argc, char** argv) {
     hdr[6] = 1;
 
     VideoIpcClient ipc;
+    FlightVpuEmitter flight_rec;
+    H264RingWriter h264_ring;
+    h264_ring.open_ring();
     bool use_vpu = (getenv("GL_DISABLE_VPU") == nullptr);
     Coda960AsyncDecoder vpu;
+    vpu.flight_rec = &flight_rec;
+    vpu.h264_ring = &h264_ring;
     if (use_vpu) {
         use_vpu = vpu.init();
     }

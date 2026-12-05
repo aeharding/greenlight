@@ -12,6 +12,7 @@ path = "src/main.rs"
 greenlight-hal.workspace = true
 greenlight-hal-sim.workspace = true
 greenlight-compositor.workspace = true
+greenlight-recorder.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

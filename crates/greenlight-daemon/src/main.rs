@@ -128,6 +128,15 @@ fn run_render_preview(dir: &str) {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = info.to_string();
+        eprintln!("GREENLIGHTD_PANIC: {msg}");
+        let em = greenlight_recorder::FlightEmitter::new("daemon");
+        em.emit(greenlight_recorder::FlightEvent::Crash {
+            proc_name: "greenlightd".into(),
+            detail: msg,
+        });
+    }));
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
         let dir = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("/tmp/gl-preview");

@@ -4,6 +4,7 @@
 use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab, SCREEN_H, SCREEN_W};
 use greenlight_hal::{CarKey, InputEvent, TouchPhase};
 use greenlight_hal_mazda_gen1::lvds_uart;
+use greenlight_recorder::{FlightEmitter, FlightEvent};
 use std::collections::VecDeque;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -50,6 +51,7 @@ pub fn spawn_lvds_touch_thread(
             return;
         };
         lvds.enable_realtime_priority();
+        let rec = FlightEmitter::new("daemon");
 
         let mut last_br = desired_brightness.load(Ordering::Relaxed);
         let mut was_down = false;
@@ -69,10 +71,33 @@ pub fn spawn_lvds_touch_thread(
                 last_br = cur_br;
             }
             let carplay_now = in_live_carplay.load(Ordering::Relaxed);
-            if let Some(events) = lvds.poll_touch_frame() {
+            let poll_t0 = Instant::now();
+            let poll_res = lvds.poll_touch_frame();
+            let poll_us = poll_t0.elapsed().as_micros() as u32;
+            if poll_res.is_none() {
+                if was_down || poll_us >= 3_000 {
+                    rec.emit(FlightEvent::TouchPollAnomaly {
+                        reason: if was_down { "missed_in_swipe" } else { "missed_idle" }.into(),
+                        poll_us,
+                    });
+                }
+            } else if poll_us >= 3_500 {
+                rec.emit(FlightEvent::TouchPollAnomaly {
+                    reason: "slow_poll".into(),
+                    poll_us,
+                });
+            }
+            if let Some(events) = poll_res {
                 if events.is_empty() {
                     if was_down {
                         println!("LVDS_TOUCH: up ({last_x}, {last_y})");
+                        rec.emit(FlightEvent::TouchRaw {
+                            slot: 0,
+                            phase: 2,
+                            x: last_x,
+                            y: last_y,
+                            poll_us,
+                        });
                         if carplay_now {
                             // Always flush the final unsent Move coordinate as Touch=1 right before
                             // Touch=0 so iOS UIPanGestureRecognizer gets the true release velocity
@@ -82,11 +107,23 @@ pub fn spawn_lvds_touch_thread(
                                     direct_hid_sock.as_ref(),
                                     &format!("T 1 {last_x} {last_y}"),
                                 );
+                                rec.emit(FlightEvent::TouchHid {
+                                    action: "flushed_pre_up".into(),
+                                    down: true,
+                                    x: last_x,
+                                    y: last_y,
+                                });
                             }
                             send_carplay_hid(
                                 direct_hid_sock.as_ref(),
                                 &format!("T 0 {last_x} {last_y}"),
                             );
+                            rec.emit(FlightEvent::TouchHid {
+                                action: "sent".into(),
+                                down: false,
+                                x: last_x,
+                                y: last_y,
+                            });
                         } else if let Ok(mut g) = ui_events.lock()
                             && g.len() < 128
                         {
@@ -111,6 +148,19 @@ pub fn spawn_lvds_touch_thread(
                                 let cx = x.min(SCREEN_W as u16);
                                 let cy = y.min(SCREEN_H as u16);
                                 let edge = down != was_down;
+                                let phase_code = match phase {
+                                    TouchPhase::Down => 0,
+                                    TouchPhase::Move => 1,
+                                    TouchPhase::Up => 2,
+                                    TouchPhase::Cancel => 3,
+                                };
+                                rec.emit(FlightEvent::TouchRaw {
+                                    slot,
+                                    phase: phase_code,
+                                    x: cx,
+                                    y: cy,
+                                    poll_us,
+                                });
                                 if edge {
                                     println!(
                                         "LVDS_TOUCH: {} ({cx}, {cy})",
@@ -126,8 +176,14 @@ pub fn spawn_lvds_touch_thread(
                                             direct_hid_sock.as_ref(),
                                             &format!("T 1 {cx} {cy}"),
                                         );
+                                        rec.emit(FlightEvent::TouchHid {
+                                            action: "flushed_pre_up".into(),
+                                            down: true,
+                                            x: cx,
+                                            y: cy,
+                                        });
                                     }
-                                    // 120 Hz active poll + 14.5 ms gate = crisp locked 60 Hz 1:1 with CarPlay VSYNC
+                                    // 100 Hz active poll + 14.5 ms gate = crisp locked 60 Hz 1:1 with CarPlay VSYNC
                                     // without creating extra unaggregated 2.4 GHz wl12xx TX contention.
                                     let moved = cx != last_sent_x || cy != last_sent_y;
                                     let move_ready =
@@ -137,9 +193,22 @@ pub fn spawn_lvds_touch_thread(
                                             direct_hid_sock.as_ref(),
                                             &format!("T {} {cx} {cy}", i32::from(down)),
                                         );
+                                        rec.emit(FlightEvent::TouchHid {
+                                            action: "sent".into(),
+                                            down,
+                                            x: cx,
+                                            y: cy,
+                                        });
                                         last_sent_x = cx;
                                         last_sent_y = cy;
                                         last_move_sent = Instant::now();
+                                    } else if moved {
+                                        rec.emit(FlightEvent::TouchHid {
+                                            action: "held".into(),
+                                            down,
+                                            x: cx,
+                                            y: cy,
+                                        });
                                     }
                                 } else if (edge || cx != last_sent_x || cy != last_sent_y)
                                     && let Ok(mut g) = ui_events.lock()
@@ -165,12 +234,26 @@ pub fn spawn_control_udp_thread(ui_events: Arc<Mutex<VecDeque<UiEvent>>>) {
         let Ok(sock) = UdpSocket::bind(GREENLIGHT_CTL_ADDR) else {
             return;
         };
+        let rec = FlightEmitter::new("daemon");
         println!("GREENLIGHT_CTL_READY: udp://{GREENLIGHT_CTL_ADDR}");
         let mut buf = [0u8; 256];
         while let Ok((n, _)) = sock.recv_from(&mut buf) {
             let line = String::from_utf8_lossy(&buf[..n]);
             let p: Vec<&str> = line.split_whitespace().collect();
             if p.is_empty() {
+                continue;
+            }
+            if p[0] == "mark" {
+                let reason = if p.len() >= 2 {
+                    p[1..].join("_")
+                } else {
+                    "manual_mark".into()
+                };
+                println!("GREENLIGHT_FLIGHT_MARK: {reason}");
+                rec.emit(FlightEvent::Mark {
+                    reason,
+                    manual: true,
+                });
                 continue;
             }
             let ev = match p[0] {

@@ -1,0 +1,19 @@
+[package]
+name = "greenlight-recorder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Greenlight OS Black-Box Flight Recorder & Deterministic Replay Harness"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+
+[[bin]]
+name = "greenlight-recorder"
+path = "src/bin/greenlight-recorder.rs"
+
+[[bin]]
+name = "greenlight-replay"
+path = "src/bin/greenlight-replay.rs"

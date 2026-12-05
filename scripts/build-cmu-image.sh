@@ -30,8 +30,10 @@ docker run --rm \
   -w /work \
   greenlight-rust-armhf:latest bash -c '
 set -euo pipefail
-cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon
+cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon -p greenlight-recorder
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlightd /preview/greenlightd-live
+cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-recorder /preview/greenlight-recorder
+cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-replay /preview/greenlight-replay
 
 INC=$(dirname $(dirname $(find /scratch /usr -name codec_api.h 2>/dev/null | head -n 1)))
 arm-linux-gnueabihf-g++ -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
@@ -40,7 +42,7 @@ arm-linux-gnueabihf-g++ -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
   -o /preview/greenlight-h264-shm \
   -L/preview -l:libopenh264.so.7 -lpthread
 cp -f /preview/greenlight-h264-shm /preview/greenlight-vpu
-ls -lh /preview/greenlightd-live /preview/greenlight-vpu
+ls -lh /preview/greenlightd-live /preview/greenlight-vpu /preview/greenlight-recorder /preview/greenlight-replay
 '
 
 echo "=== [2/3] Packing single-stage initramfs + userspace overlay + Linux 7.3.7 zImage/DTB/kexec ==="
@@ -108,7 +110,7 @@ done
 for lib in libopenh264.so.7 libstdc++.so.6 libssl.so.3; do
   [ -f "/preview/$lib" ] && cp -f "/preview/$lib" "$OVL/lib/arm-linux-gnueabihf/$lib" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$lib"
 done
-for tool in greenlight-h264-shm greenlight-vpu greenlight-v4l2-cam glctl; do
+for tool in greenlight-h264-shm greenlight-vpu greenlight-v4l2-cam greenlight-recorder greenlight-replay glctl; do
   [ -f "/preview/$tool" ] && cp -f "/preview/$tool" "$OVL/usr/bin/$tool" && chmod 755 "$OVL/usr/bin/$tool"
 done
 
@@ -256,11 +258,17 @@ echo "=== GREENLIGHT OS SINGLE-STAGE INIT (Mainline Linux $(uname -r)) ==="
     fi
   done
 
-  for dev in /dev/sda1 /dev/sda /dev/sdb1; do
+  for dev in /dev/sda1 /dev/sda /dev/sdb1 /dev/mmcblk0p1; do
     if [ -b "$dev" ]; then
+      mount -o rw,noatime "$dev" /mnt/usb 2>/dev/null && break
       mount -o ro "$dev" /mnt/usb 2>/dev/null && break
     fi
   done
+
+  # Start low-priority Black-Box Flight Recorder (writes CRC32 .glrec + incident .glvid to removable USB/SD + bench mirror)
+  if [ -x /usr/bin/greenlight-recorder ]; then
+    /usr/bin/greenlight-recorder >/tmp/recorder.log 2>&1 &
+  fi
 
   # Silence serial-console blocking printk (keep all logs in dmesg; avoid 6.2ms 115200-baud stalls on CPU0!)
   echo "2 4 1 3" > /proc/sys/kernel/printk 2>/dev/null || true

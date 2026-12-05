@@ -5,6 +5,7 @@ members = [
     "crates/greenlight-hal-sim",
     "crates/greenlight-hal-mazda-gen1",
     "crates/greenlight-compositor",
+    "crates/greenlight-recorder",
     "crates/greenlight-daemon",
 ]
 
@@ -21,6 +22,7 @@ greenlight-hal = { path = "crates/greenlight-hal" }
 greenlight-hal-sim = { path = "crates/greenlight-hal-sim" }
 greenlight-hal-mazda-gen1 = { path = "crates/greenlight-hal-mazda-gen1" }
 greenlight-compositor = { path = "crates/greenlight-compositor" }
+greenlight-recorder = { path = "crates/greenlight-recorder" }
 
 [profile.release]
 opt-level = "s"

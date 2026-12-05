@@ -22,6 +22,7 @@ use greenlight_hal::{
     TunerCommand,
 };
 use greenlight_hal_mazda_gen1::vip;
+use greenlight_recorder::{FlightEmitter, FlightEvent};
 use std::collections::VecDeque;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -75,7 +76,9 @@ pub fn run_cmu_supervisor() {
     let vip_carplay_flag = Arc::clone(&in_live_carplay_flag);
     let vip_handle = thread::spawn(move || {
         let direct_hid_sock = UdpSocket::bind("127.0.0.1:0").ok();
+        let vip_rec = FlightEmitter::new("daemon");
         let mut last_vip_press: Option<(CarKey, Instant)> = None;
+        let mut bookmark_hold_start: Option<(CarKey, Instant)> = None;
         match vip::linux::VipSpiBus::open(vip::VIP_SPI_DEV, vip::VIP_IRQ_GPIO) {
             Ok(mut bus) => {
                 let mut st = vip::VipLinkState::new();
@@ -85,6 +88,39 @@ pub fn run_cmu_supervisor() {
                     true,
                     Some(&vip_telem_bg),
                     |inp| {
+                        // Record every Commander rotary/button input for deterministic replay
+                        // and allow holding Favorites (star) or Mute >= 1.5s to pin an in-car incident!
+                        match *inp {
+                            InputEvent::Rotary { delta, .. } => {
+                                vip_rec.emit(FlightEvent::VipRaw {
+                                    id: 0x0041,
+                                    data: vec![delta as u8],
+                                });
+                            }
+                            InputEvent::Button { key, pressed } => {
+                                vip_rec.emit(FlightEvent::VipRaw {
+                                    id: 0x0040,
+                                    data: vec![key as u8, u8::from(pressed)],
+                                });
+                                if matches!(key, CarKey::Favorites | CarKey::SwcMute) {
+                                    if pressed {
+                                        bookmark_hold_start = Some((key, Instant::now()));
+                                    } else if let Some((k, t0)) = bookmark_hold_start.take()
+                                        && k == key
+                                        && t0.elapsed() >= Duration::from_millis(1500)
+                                    {
+                                        println!("GREENLIGHT_INCAR_BOOKMARK: hold_{key:?}");
+                                        vip_rec.emit(FlightEvent::Mark {
+                                            reason: format!("incar_hold_{key:?}"),
+                                            manual: true,
+                                        });
+                                        return true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+
                         if !vip_carplay_flag.load(Ordering::Relaxed) {
                             return false;
                         }
@@ -103,6 +139,14 @@ pub fn run_cmu_supervisor() {
                                         direct_hid_sock.as_ref(),
                                         &format!("K 0 0 0 0 0 {step}"),
                                     );
+                                    vip_rec.emit(FlightEvent::KnobHid {
+                                        sel: false,
+                                        back: false,
+                                        home: false,
+                                        dx: 0,
+                                        dy: 0,
+                                        wheel: step as i8,
+                                    });
                                 }
                                 true
                             }
@@ -146,6 +190,14 @@ pub fn run_cmu_supervisor() {
                                     direct_hid_sock.as_ref(),
                                     &format!("K {sel} {back} 0 {dx} {dy} 0"),
                                 );
+                                vip_rec.emit(FlightEvent::KnobHid {
+                                    sel: sel != 0,
+                                    back: back != 0,
+                                    home: false,
+                                    dx,
+                                    dy,
+                                    wheel: 0,
+                                });
                                 true
                             }
                             _ => false,
@@ -222,6 +274,8 @@ pub fn run_cmu_supervisor() {
         let mut pending_overlay_queue: VecDeque<u32> = VecDeque::with_capacity(4);
         let mut overlay_frames_presented = 0u64;
         let mut last_status_sec = u32::MAX;
+        let ui_rec = FlightEmitter::new("daemon");
+        let mut last_overlay_flip = Instant::now();
 
         loop {
             let now = Instant::now();
@@ -803,12 +857,29 @@ pub fn run_cmu_supervisor() {
 
             let mut overlay_handled_frame = false;
             let mut frame_presented = false;
+            if last_presented_view != Some(rendered_view) {
+                ui_rec.emit(FlightEvent::UiState {
+                    view: format!("{rendered_view:?}"),
+                    reason: if rev_hw {
+                        "reverse"
+                    } else if in_live_carplay {
+                        "carplay"
+                    } else {
+                        "nav"
+                    }
+                    .into(),
+                });
+            }
             if use_hw_overlay {
                 renderer.note_active_view(ActiveView::CarPlay);
                 if let Some(next_idx) = pending_overlay_queue.pop_front() {
+                    let flip_t0 = Instant::now();
                     if let Some(ref mut d) = drm
                         && d.present_overlay(next_idx as usize)
                     {
+                        let flip_us = flip_t0.elapsed().as_micros() as u32;
+                        let gap_us = flip_t0.duration_since(last_overlay_flip).as_micros() as u32;
+                        last_overlay_flip = Instant::now();
                         // DRM_IOCTL_MODE_SETPLANE completed hardware VSYNC flip — previous buffer is now 100% free!
                         if let Some(prev_idx) = held_overlay_buf.replace(next_idx)
                             && let Some(ref ipc) = video_ipc
@@ -817,6 +888,16 @@ pub fn run_cmu_supervisor() {
                         }
                         overlay_frames_presented += 1;
                         frame_presented = true;
+                        ui_rec.emit(FlightEvent::DrmFlip {
+                            seq: overlay_frames_presented as u32,
+                            plane: 1,
+                            fb: next_idx,
+                            flip_us,
+                            gap_us,
+                            view: "CarPlay".into(),
+                            live: true,
+                            dmabuf: true,
+                        });
                     } else if let Some(ref ipc) = video_ipc {
                         ipc.send_release(next_idx);
                     }

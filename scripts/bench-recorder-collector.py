@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""
+Greenlight OS — Persistent Bench Flight-Recorder Collector Daemon (runs on mini.home.arpa).
+
+- UDP :5514 — mirrors live CMU flight-recorder JSON lines into ~/.local/share/mini-preview/greenlight/recorder/live.ndjson
+- TCP :5515 — receives auto-triggered & manually bookmarked incident bundles (incident.json, events.glrec,
+              snapshot.txt, video.glvid) from the CMU, immediately runs scripts/glrec-report.py to generate
+              the interactive HTML waterfall + touch-overlaid MP4, and updates the index page at:
+              http://mini.home.arpa:8787/greenlight/recorder/
+"""
+
+import json
+import os
+import socket
+import struct
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(os.path.expanduser("~/.local/share/mini-preview/greenlight/recorder"))
+INCIDENTS = ROOT / "incidents"
+REPORT_SCRIPT = Path(__file__).resolve().parent / "glrec-report.py"
+
+
+def rebuild_index():
+    INCIDENTS.mkdir(parents=True, exist_ok=True)
+    rows = []
+    dirs = sorted([d for d in INCIDENTS.iterdir() if d.is_dir()], key=lambda p: p.stat().st_mtime, reverse=True)
+    for d in dirs[:100]:
+        meta_p = d / "incident.json"
+        reason, evs, vframes = "?", 0, 0
+        if meta_p.exists():
+            try:
+                m = json.loads(meta_p.read_text())
+                reason = m.get("reason", "?")
+                evs = m.get("events_captured", 0)
+                vframes = m.get("video_frames", 0)
+            except Exception:
+                pass
+        ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(d.stat().st_mtime))
+        rows.append(
+            f"<tr><td>{ts_str}</td><td><a href='incidents/{d.name}/'><code>{d.name}</code></a></td>"
+            f"<td><code>{reason}</code></td><td>{evs}</td><td>{vframes}</td></tr>"
+        )
+    html = f"""<!doctype html>
+<html><head><meta charset="utf-8"><title>Greenlight Flight Recorder — Bench Collector</title>
+<style>
+body {{ font-family:-apple-system,BlinkMacSystemFont,sans-serif; background:#0b0d10; color:#e5e7eb; max-width:1050px; margin:24px auto; padding:0 16px; }}
+table {{ width:100%; border-collapse:collapse; font-size:14px; }}
+th,td {{ border-bottom:1px solid #262b33; padding:8px 10px; text-align:left; }}
+th {{ background:#14181f; color:#9ca3af; }}
+a {{ color:#60a5fa; }}
+</style></head><body>
+<h1>Greenlight OS — Flight Recorder Incidents</h1>
+<p>Live event stream: <a href="live.ndjson" download>live.ndjson</a> | Total captured incidents: <b>{len(dirs)}</b></p>
+<table><tr><th>Captured</th><th>Incident</th><th>Trigger</th><th>Events</th><th>H.264 Frames</th></tr>
+{''.join(rows) or '<tr><td colspan="5">No incidents captured yet. Trigger one via <code>glctl mark</code> or hold Favorites/Mute 1.5s!</td></tr>'}
+</table></body></html>"""
+    (ROOT / "index.html").write_text(html)
+
+
+def udp_loop():
+    ROOT.mkdir(parents=True, exist_ok=True)
+    live_path = ROOT / "live.ndjson"
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("0.0.0.0", 5514))
+    print("GLREC_COLLECTOR_UDP_READY: 0.0.0.0:5514", flush=True)
+    f = open(live_path, "ab", buffering=0)
+    written = 0
+    while True:
+        data, _ = sock.recvfrom(16384)
+        if not data:
+            continue
+        f.write(data)
+        if not data.endswith(b"\n"):
+            f.write(b"\n")
+        written += len(data)
+        # Rotate live.ndjson at 32 MiB so disk stays bounded forever
+        if written >= 32 * 1024 * 1024:
+            f.close()
+            try:
+                live_path.rename(ROOT / "live.prev.ndjson")
+            except OSError:
+                pass
+            f = open(live_path, "ab", buffering=0)
+            written = 0
+
+
+def recv_line(conn: socket.socket):
+    buf = bytearray()
+    while len(buf) < 512:
+        ch = conn.recv(1)
+        if not ch:
+            return None
+        if ch == b"\n":
+            return buf.decode("utf-8", "replace").strip()
+        buf.extend(ch)
+    return None
+
+
+def recv_exact(conn: socket.socket, n: int):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(min(65536, n - len(buf)))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def handle_tcp_client(conn: socket.socket):
+    try:
+        conn.settimeout(15.0)
+        magic = recv_line(conn)
+        if magic != "GLINC1":
+            return
+        inc_id = recv_line(conn)
+        if not inc_id or "/" in inc_id or ".." in inc_id:
+            return
+        inc_dir = INCIDENTS / inc_id
+        inc_dir.mkdir(parents=True, exist_ok=True)
+        while True:
+            fname = recv_line(conn)
+            if not fname or fname == "END":
+                break
+            if "/" in fname or ".." in fname:
+                break
+            hdr = recv_exact(conn, 8)
+            if not hdr:
+                break
+            flen = struct.unpack("<Q", hdr)[0]
+            if flen > 64 * 1024 * 1024:
+                break
+            payload = recv_exact(conn, flen)
+            if payload is None:
+                break
+            (inc_dir / fname).write_bytes(payload)
+        print(f"GLREC_COLLECTOR_RECEIVED: {inc_dir}", flush=True)
+        subprocess.run(["python3", str(REPORT_SCRIPT), str(inc_dir)], check=False)
+        rebuild_index()
+    except Exception as e:
+        print(f"GLREC_COLLECTOR_TCP_ERR: {e}", flush=True)
+    finally:
+        conn.close()
+
+
+def tcp_loop():
+    INCIDENTS.mkdir(parents=True, exist_ok=True)
+    rebuild_index()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", 5515))
+    srv.listen(8)
+    print("GLREC_COLLECTOR_TCP_READY: 0.0.0.0:5515", flush=True)
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle_tcp_client, args=(conn,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    t = threading.Thread(target=udp_loop, daemon=True)
+    t.start()
+    tcp_loop()
