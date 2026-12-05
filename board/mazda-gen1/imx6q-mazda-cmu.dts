@@ -18,7 +18,7 @@
 
 	chosen {
 		stdout-path = &uart2;
-		bootargs = "console=ttymxc1,115200 clk_ignore_unused ignore_loglevel rdinit=/init";
+		bootargs = "console=ttymxc1,115200 cma=64M loglevel=3 clk_ignore_unused rdinit=/init";
 	};
 
 	memory@10000000 {

@@ -77,6 +77,16 @@ pub mod linux {
             fence(Ordering::Release);
         }
 
+        /// Signal projection decoder whether it may render directly into FB page 0 (`0x18000000`).
+        /// Always cleared immediately to `false` on Reverse, Home, Settings, or dimming!
+        pub fn set_direct_fb(&self, allowed: bool) {
+            unsafe {
+                let hdr = self.ptr as *mut ProjectionHeader;
+                std::ptr::write_volatile(&mut (*hdr).reserved[1], u32::from(allowed));
+            }
+            fence(Ordering::Release);
+        }
+
         pub fn header(&self) -> ProjectionHeader {
             fence(Ordering::Acquire);
             unsafe { std::ptr::read_volatile(self.ptr as *const ProjectionHeader) }
@@ -85,6 +95,11 @@ pub mod linux {
         pub fn is_active(&self) -> bool {
             let h = self.header();
             h.magic == PROJECTION_MAGIC && h.active == 1 && h.frame_seq > 0
+        }
+
+        /// Direct read-only pointer to the 800x480 BGRA pixel buffer in SHM (zero intermediate copy!).
+        pub fn pixels_ptr(&self) -> *const u32 {
+            unsafe { self.ptr.add(PROJECTION_HEADER_BYTES) as *const u32 }
         }
 
         /// Copy the latest live 800x480 BGRA frame into `dst`. Returns `Some(seq)` if active.

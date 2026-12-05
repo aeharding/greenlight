@@ -50,15 +50,17 @@ pub const MSG_MIC_PWR_EN: u16 = 0x004a;
 pub const MSG_CAM_PWR_EN: u16 = 0x004b;
 pub const MSG_MAP_NORMAL_MODE: u16 = 0x0050;
 pub const MSG_MAP_POWERDOWN_READY: u16 = 0x0051;
+pub const MSG_SPI_COMM_READY: u16 = 0x0160; // i.MX6 -> VIP (len 0, vim_app::iuc_sendSPICommReady)
 pub const MSG_MAP_BOOT_FAIL: u16 = 0x020a;
 
 // VIP -> i.MX6 Power / Input / Vehicle messages (binary payload)
 pub const MSG_SYS_POWER_STATE: u16 = 0x0041; // [02, 00] = ACC off / standby
 pub const MSG_POWER_MODE: u16 = 0x0044; // [02, 00] = ACC off
-pub const MSG_COMMANDER_ROTARY_CW: u16 = 0x0084;
-pub const MSG_COMMANDER_ROTARY_CCW: u16 = 0x0085;
-pub const MSG_COMMANDER_BUTTON: u16 = 0x0086;
-pub const MSG_SWC_BUTTON: u16 = 0x0087;
+pub const MSG_VOLUME_ROTARY_CW: u16 = 0x0084; // Encoder 1 CW (Volume Knob)
+pub const MSG_VOLUME_ROTARY_CCW: u16 = 0x0085; // Encoder 1 CCW (Volume Knob)
+pub const MSG_COMMANDER_ROTARY_CW: u16 = 0x0086; // Encoder 2 CW (Commander Knob — verified live!)
+pub const MSG_COMMANDER_ROTARY_CCW: u16 = 0x0087; // Encoder 2 CCW (Commander Knob — verified live!)
+pub const MSG_ALL_BUTTONS_RELEASED: u16 = 0x008a; // vim_app keyapp_MsgHandler release
 pub const MSG_GPIO_STATUS: u16 = 0x00c0;
 pub const MSG_CAN_DAY_MODE: u16 = 0x00e0;
 pub const MSG_SAFE_SHUTDOWN: u16 = 0x00e1; // len 0
@@ -152,6 +154,7 @@ pub struct VipLinkState {
     pub vip_hello_seen: bool,
     pub safe_shutdown_seen: bool,
     pub acc_off_seen: bool,
+    last_button: Option<CarKey>,
 }
 
 impl Default for VipLinkState {
@@ -177,6 +180,7 @@ impl VipLinkState {
             vip_hello_seen: false,
             safe_shutdown_seen: false,
             acc_off_seen: false,
+            last_button: None,
         }
     }
 
@@ -194,6 +198,7 @@ impl VipLinkState {
         self.enqueue(VipMessage::ascii_bool(MSG_MAP_NORMAL_MODE, true));
         self.enqueue(VipMessage::ascii_bool(MSG_MAP_POWERDOWN_READY, false));
         self.enqueue(VipMessage::empty(MSG_SYS_HELLO));
+        self.enqueue(VipMessage::empty(MSG_SPI_COMM_READY));
     }
 
     pub fn enqueue_heartbeat(&mut self) {
@@ -301,7 +306,8 @@ impl VipLinkState {
         match msg.msg_id {
             MSG_SYS_HELLO => {
                 self.vip_hello_seen = true;
-                // Sync MIC & CAM power defaults just like GPIOMON_VIPsync
+                // Mirror vim_app: send SPI Comm Ready (0x0160) + sync MIC/CAM defaults!
+                self.enqueue(VipMessage::empty(MSG_SPI_COMM_READY));
                 self.enqueue(VipMessage::ascii_bool(MSG_MIC_PWR_EN, true));
                 self.enqueue(VipMessage::ascii_bool(MSG_CAM_PWR_EN, false));
             }
@@ -335,28 +341,70 @@ impl VipLinkState {
                     delta: -steps,
                 }));
             }
-            MSG_COMMANDER_BUTTON | MSG_SWC_BUTTON => {
-                if let (Some(&code), Some(&state)) = (msg.payload.first(), msg.payload.get(1)) {
-                    let key = match code {
-                        0x01 => Some(CarKey::CommanderPush),
-                        0x02 => Some(CarKey::Back),
-                        0x03 => Some(CarKey::Home),
-                        0x04 => Some(CarKey::Nav),
-                        0x05 => Some(CarKey::Music),
-                        0x06 => Some(CarKey::Favorites),
-                        0x10 => Some(CarKey::SwcVolumeUp),
-                        0x11 => Some(CarKey::SwcVolumeDown),
-                        0x12 => Some(CarKey::SwcMute),
-                        0x13 => Some(CarKey::SwcTrackNext),
-                        0x14 => Some(CarKey::SwcTrackPrev),
-                        _ => None,
-                    };
-                    if let Some(key) = key {
-                        events.push(CarEvent::Input(InputEvent::Button {
-                            key,
-                            pressed: state != 0,
-                        }));
+            MSG_VOLUME_ROTARY_CW => {
+                let steps = msg.payload.first().copied().unwrap_or(1).max(1) as i32;
+                events.push(CarEvent::Input(InputEvent::Rotary {
+                    id: RotaryId::Volume,
+                    delta: steps,
+                }));
+            }
+            MSG_VOLUME_ROTARY_CCW => {
+                let steps = msg.payload.first().copied().unwrap_or(1).max(1) as i32;
+                events.push(CarEvent::Input(InputEvent::Rotary {
+                    id: RotaryId::Volume,
+                    delta: -steps,
+                }));
+            }
+            MSG_ALL_BUTTONS_RELEASED => {
+                if let Some(key) = self.last_button.take() {
+                    events.push(CarEvent::Input(InputEvent::Button {
+                        key,
+                        pressed: false,
+                    }));
+                }
+            }
+            // Individual Mazda Gen-1 / Volans switch MsgIDs from `vim_app` (`JCI_KEY_CONFIG.xml`)
+            0x008b..=0x00bb => {
+                let key = match msg.msg_id {
+                    // SW1 (Steering Wheel)
+                    0x008b => Some(CarKey::SwcVolumeDown),
+                    0x008c => Some(CarKey::SwcVolumeUp),
+                    0x008d => Some(CarKey::SwcTrackNext),
+                    0x008e => Some(CarKey::SwcTrackPrev),
+                    0x0090 => Some(CarKey::SwcMute),
+                    // SW2 (Commander + SWC Call/Voice)
+                    0x0098 => Some(CarKey::SwcCallAnswer),
+                    0x0099 => Some(CarKey::SwcCallHangup),
+                    0x009a => Some(CarKey::Home),
+                    0x009b => Some(CarKey::Back),
+                    0x009d => Some(CarKey::CommanderUp),
+                    0x009e => Some(CarKey::CommanderPush),
+                    0x009f => Some(CarKey::CommanderDown),
+                    0x00a0 => Some(CarKey::CommanderLeft),
+                    0x00a1 => Some(CarKey::CommanderRight),
+                    // SW3 (Volans Commander cluster)
+                    0x00a7 => Some(CarKey::Music),
+                    0x00aa => Some(CarKey::CommanderUp),
+                    0x00ab => Some(CarKey::CommanderPush),
+                    0x00ac => Some(CarKey::CommanderDown),
+                    0x00ad => Some(CarKey::CommanderLeft),
+                    0x00ae => Some(CarKey::CommanderRight),
+                    // SW4 (Home / Back / Nav / Music / Favorites)
+                    0x00b2 => Some(CarKey::Home),
+                    0x00b3 => Some(CarKey::Back),
+                    0x00b4 => Some(CarKey::Nav),
+                    0x00b5 => Some(CarKey::Music),
+                    0x00b6 => Some(CarKey::Favorites),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    let pressed = msg.payload.first().copied().unwrap_or(1) != 0;
+                    if pressed {
+                        self.last_button = Some(key);
+                    } else if self.last_button == Some(key) {
+                        self.last_button = None;
                     }
+                    events.push(CarEvent::Input(InputEvent::Button { key, pressed }));
                 }
             }
             MSG_GPIO_STATUS => {

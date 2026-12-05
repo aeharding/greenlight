@@ -299,12 +299,16 @@ mod cmu {
         fn present(&mut self) {
             let frame_words = SCREEN_W * SCREEN_H;
             unsafe {
+                // Single active scanout page (0x18000000): cuts uncached DDR3 FB traffic in half!
                 std::ptr::copy_nonoverlapping(self.scratch.as_ptr(), self.ptr, frame_words);
-                std::ptr::copy_nonoverlapping(
-                    self.scratch.as_ptr(),
-                    self.ptr.add(frame_words),
-                    frame_words,
-                );
+            }
+        }
+
+        /// Zero-intermediate-copy direct blit from projection SHM straight to FB page 0!
+        fn present_direct_shm(&mut self, src: *const u32) {
+            let frame_words = SCREEN_W * SCREEN_H;
+            unsafe {
+                std::ptr::copy_nonoverlapping(src, self.ptr, frame_words);
             }
         }
     }
@@ -517,29 +521,56 @@ mod cmu {
                 if let Ok(mut lvds) = lvds_uart::linux::LvdsUart::open(lvds_uart::LVDS_UART_DEV) {
                     let mut last_br = br.load(Ordering::Relaxed);
                     let mut was_down = false;
+                    let mut last_x: u16 = 400;
+                    let mut last_y: u16 = 240;
                     loop {
                         let cur_br = br.load(Ordering::Relaxed);
                         if cur_br != last_br {
                             let _ = lvds.set_brightness(cur_br);
                             last_br = cur_br;
                         }
-                        let events = lvds.poll_touch();
-                        for ev in events {
-                            if let InputEvent::Touch { x, y, phase, .. } = ev {
-                                let down = matches!(phase, TouchPhase::Down | TouchPhase::Move);
-                                if down || was_down {
-                                    let cx = x.min(SCREEN_W as u16);
-                                    let cy = y.min(SCREEN_H as u16);
+                        if let Some(events) = lvds.poll_touch_frame() {
+                            if events.is_empty() {
+                                if was_down {
+                                    println!("LVDS_TOUCH: up ({last_x}, {last_y})");
                                     if let Ok(mut g) = q.lock()
                                         && g.len() < 128
                                     {
-                                        g.push_back(UiEvent::Touch { down, x: cx, y: cy });
+                                        g.push_back(UiEvent::Touch {
+                                            down: false,
+                                            x: last_x,
+                                            y: last_y,
+                                        });
                                     }
-                                    was_down = down;
+                                    was_down = false;
+                                }
+                            } else {
+                                for ev in events {
+                                    if let InputEvent::Touch { x, y, phase, .. } = ev {
+                                        let down = matches!(phase, TouchPhase::Down | TouchPhase::Move);
+                                        if down || was_down {
+                                            let cx = x.min(SCREEN_W as u16);
+                                            let cy = y.min(SCREEN_H as u16);
+                                            if down != was_down {
+                                                println!("LVDS_TOUCH: {} ({cx}, {cy})", if down { "down" } else { "up" });
+                                            }
+                                            last_x = cx;
+                                            last_y = cy;
+                                            if let Ok(mut g) = q.lock()
+                                                && g.len() < 128
+                                            {
+                                                g.push_back(UiEvent::Touch { down, x: cx, y: cy });
+                                            }
+                                            was_down = down;
+                                        }
+                                    }
                                 }
                             }
                         }
-                        thread::sleep(Duration::from_millis(20));
+                        // Adaptive touch poll rate: 125 Hz (8 ms) while finger is touching glass for
+                        // silky CarPlay drag/panning, 62 Hz (16 ms) when idle.
+                        let poll_ms = if was_down { 8 } else { 16 };
+                        thread::sleep(Duration::from_millis(poll_ms));
                     }
                 }
             });
@@ -610,6 +641,10 @@ mod cmu {
             let mut was_carplay_live = false;
             let mut last_proj_seq: u32 = 0;
             let mut last_cam_seq: u32 = 0;
+            let mut last_presented_view: Option<ActiveView> = None;
+            let mut last_presented_brightness: u16 = 5000;
+            let mut last_key_press: Option<(CarKey, Instant)> = None;
+            let mut native_touch_down = false;
 
             loop {
                 let now = Instant::now();
@@ -653,7 +688,11 @@ mod cmu {
                     while let Some(inp) = vip_q.pop_front() {
                         if let Ok(mut uq) = ui_events.lock() {
                             match inp {
-                                InputEvent::Rotary { delta, .. } => uq.push_back(UiEvent::Knob(delta.clamp(-127, 127) as i8)),
+                                InputEvent::Rotary { id, delta } => {
+                                    if id == greenlight_hal::RotaryId::Commander {
+                                        uq.push_back(UiEvent::Knob(delta.clamp(-127, 127) as i8));
+                                    }
+                                }
                                 InputEvent::Button { key, pressed } => uq.push_back(UiEvent::Key { key, pressed }),
                                 InputEvent::Touch { x, y, phase, .. } => uq.push_back(UiEvent::Touch {
                                     down: matches!(phase, TouchPhase::Down | TouchPhase::Move),
@@ -759,6 +798,16 @@ mod cmu {
                             }
                         }
                         UiEvent::Key { key, pressed } => {
+                            // 40 ms hardware switch debounce on press edges
+                            if pressed {
+                                if let Some((prev_k, prev_t)) = last_key_press
+                                    && prev_k == key
+                                    && prev_t.elapsed() < Duration::from_millis(40)
+                                {
+                                    continue;
+                                }
+                                last_key_press = Some((key, Instant::now()));
+                            }
                             // Commander Home ALWAYS swaps cleanly back to Mazda Gen-2 Home (keeping CarPlay alive!)
                             if key == CarKey::Home && pressed {
                                 active_view = ActiveView::Home(HomeTile::ALL[home_idx]);
@@ -858,44 +907,15 @@ mod cmu {
                         }
                         UiEvent::Touch { down, x, y } => {
                             if matches!(active_view, ActiveView::CarPlay) && carplay_live {
+                                native_touch_down = false;
                                 // Forward real multi-touch straight to live iPhone CarPlay!
                                 send_carplay_hid(hid_sock.as_ref(), &format!("T {} {} {}", i32::from(down), x, y));
-                            } else if down {
-                                // Native UI touch handling
-                                if y < 58 && !matches!(active_view, ActiveView::Home(_)) {
-                                    // Top bar tap returns cleanly to Home
-                                    active_view = ActiveView::Home(HomeTile::ALL[home_idx]);
-                                    motion.trigger_transition();
-                                } else if matches!(active_view, ActiveView::Home(_)) && x < 480 {
-                                    // Tap on Mazda Gen-2 Home list selects / opens item
-                                    let rel = ((y as f32 - 240.0) / 68.0).round() as i32;
-                                    let idx = (home_idx as i32 + rel).clamp(0, (HomeTile::ALL.len() - 1) as i32) as usize;
-                                    if idx == home_idx {
-                                        let tile = HomeTile::ALL[home_idx];
-                                        active_view = match tile {
-                                            HomeTile::CarPlay => ActiveView::CarPlay,
-                                            HomeTile::Entertainment => ActiveView::Entertainment,
-                                            HomeTile::Camera => ActiveView::BackupCamera,
-                                            HomeTile::Navigation => ActiveView::Navigation,
-                                            HomeTile::Settings => ActiveView::Settings(SettingsTab::ALL[settings_idx]),
-                                        };
-                                        motion.trigger_transition();
-                                        if matches!(active_view, ActiveView::CarPlay) && carplay_live {
-                                            // Clean hw:0,0 ALSA arbitration on Touch Home -> CarPlay!
-                                            if audio_player.child.is_some() {
-                                                audio_player.stop();
-                                            }
-                                            send_carplay_hid(hid_sock.as_ref(), "M keyframe");
-                                        }
-                                    } else {
-                                        home_idx = idx;
-                                        active_view = ActiveView::Home(HomeTile::ALL[home_idx]);
-                                    }
-                                } else if matches!(active_view, ActiveView::Settings(_)) && x < 260 && y > 80 {
-                                    let tab_idx = (((y.saturating_sub(90)) / 64) as usize).min(SettingsTab::ALL.len() - 1);
-                                    settings_idx = tab_idx;
-                                    active_view = ActiveView::Settings(SettingsTab::ALL[settings_idx]);
-                                } else if matches!(active_view, ActiveView::Settings(SettingsTab::Display))
+                            } else {
+                                let down_edge = down && !native_touch_down;
+                                native_touch_down = down;
+                                // Sliders allow continuous drag while finger is down; discrete buttons fire ONLY on down_edge!
+                                if down
+                                    && matches!(active_view, ActiveView::Settings(SettingsTab::Display))
                                     && (280..=770).contains(&x)
                                     && (176..=244).contains(&y)
                                 {
@@ -904,55 +924,93 @@ mod cmu {
                                     desired_brightness.store(val, Ordering::Relaxed);
                                     ui_status.lock().unwrap().brightness = val;
                                     println!("GREENLIGHT_BRIGHTNESS: {val}");
-                                } else if matches!(active_view, ActiveView::Entertainment) && y > 60 {
-                                    if y < 108 && x < 230 {
-                                        radio_mode = x >= 122;
-                                        if radio_mode && audio_player.child.is_some() {
-                                            audio_player.stop();
-                                        }
-                                    } else if radio_mode {
-                                        if (64..=736).contains(&x) && (275..=340).contains(&y) {
-                                            let frac = (x - 64) as f32 / 672.0;
-                                            let steps = (frac * 99.0).round() as u32;
-                                            fm_freq_khz = (88100 + steps * 200).clamp(88100, 107900);
-                                            emit_hal_command(
-                                                boot_t.elapsed().as_millis() as u64,
-                                                CarCommand::Tuner(TunerCommand::SetFrequency {
-                                                    band: TunerBand::Fm,
-                                                    freq_khz: fm_freq_khz,
-                                                }),
-                                            );
-                                        } else if (56..=748).contains(&x) && (384..=436).contains(&y) {
-                                            let preset_idx = (((x - 56) / 114) as usize).min(FM_PRESETS.len() - 1);
-                                            fm_freq_khz = FM_PRESETS[preset_idx];
-                                            emit_hal_command(
-                                                boot_t.elapsed().as_millis() as u64,
-                                                CarCommand::Tuner(TunerCommand::SetFrequency {
-                                                    band: TunerBand::Fm,
-                                                    freq_khz: fm_freq_khz,
-                                                }),
-                                            );
-                                        }
-                                    } else {
-                                        let tracks = scan_usb_music();
-                                        if x < 410 {
-                                            if audio_player.child.is_some() {
-                                                audio_player.stop();
-                                                println!("GREENLIGHT_AUDIO_PAUSE");
-                                            } else if let Some((_, path)) = tracks.get(track_idx) {
-                                                audio_player.play(path);
+                                } else if down
+                                    && matches!(active_view, ActiveView::Entertainment)
+                                    && radio_mode
+                                    && (64..=736).contains(&x)
+                                    && (275..=340).contains(&y)
+                                {
+                                    let frac = (x - 64) as f32 / 672.0;
+                                    let steps = (frac * 99.0).round() as u32;
+                                    fm_freq_khz = (88100 + steps * 200).clamp(88100, 107900);
+                                    emit_hal_command(
+                                        boot_t.elapsed().as_millis() as u64,
+                                        CarCommand::Tuner(TunerCommand::SetFrequency {
+                                            band: TunerBand::Fm,
+                                            freq_khz: fm_freq_khz,
+                                        }),
+                                    );
+                                } else if down_edge {
+                                    // Discrete Native UI tap actions (fire once per tap!)
+                                    if y < 58 && !matches!(active_view, ActiveView::Home(_)) {
+                                        active_view = ActiveView::Home(HomeTile::ALL[home_idx]);
+                                        motion.trigger_transition();
+                                    } else if matches!(active_view, ActiveView::Home(_)) && x < 480 {
+                                        let rel = ((y as f32 - 240.0) / 68.0).round() as i32;
+                                        let idx = (home_idx as i32 + rel).clamp(0, (HomeTile::ALL.len() - 1) as i32) as usize;
+                                        if idx == home_idx {
+                                            let tile = HomeTile::ALL[home_idx];
+                                            active_view = match tile {
+                                                HomeTile::CarPlay => ActiveView::CarPlay,
+                                                HomeTile::Entertainment => ActiveView::Entertainment,
+                                                HomeTile::Camera => ActiveView::BackupCamera,
+                                                HomeTile::Navigation => ActiveView::Navigation,
+                                                HomeTile::Settings => ActiveView::Settings(SettingsTab::ALL[settings_idx]),
+                                            };
+                                            motion.trigger_transition();
+                                            if matches!(active_view, ActiveView::CarPlay) && carplay_live {
+                                                if audio_player.child.is_some() {
+                                                    audio_player.stop();
+                                                }
+                                                send_carplay_hid(hid_sock.as_ref(), "M keyframe");
                                             }
-                                        } else if y >= 132 && !tracks.is_empty() {
-                                            let idx = (((y - 132) / 46) as usize).min(tracks.len() - 1);
-                                            track_idx = idx;
-                                            audio_player.play(&tracks[track_idx].1);
+                                        } else {
+                                            home_idx = idx;
+                                            active_view = ActiveView::Home(HomeTile::ALL[home_idx]);
                                         }
-                                    }
-                                } else if matches!(active_view, ActiveView::Navigation) && y > 60 {
-                                    if x > 620 {
-                                        motion.map_target_zoom = (motion.map_target_zoom + 0.35).clamp(0.65, 2.8);
-                                    } else if x < 180 {
-                                        motion.map_target_zoom = (motion.map_target_zoom - 0.35).clamp(0.65, 2.8);
+                                    } else if matches!(active_view, ActiveView::Settings(_)) && x < 260 && y > 80 {
+                                        let tab_idx = (((y.saturating_sub(90)) / 64) as usize).min(SettingsTab::ALL.len() - 1);
+                                        settings_idx = tab_idx;
+                                        active_view = ActiveView::Settings(SettingsTab::ALL[settings_idx]);
+                                    } else if matches!(active_view, ActiveView::Entertainment) && y > 60 {
+                                        if y < 108 && x < 230 {
+                                            radio_mode = x >= 122;
+                                            if radio_mode && audio_player.child.is_some() {
+                                                audio_player.stop();
+                                            }
+                                        } else if radio_mode {
+                                            if (56..=748).contains(&x) && (384..=436).contains(&y) {
+                                                let preset_idx = (((x - 56) / 114) as usize).min(FM_PRESETS.len() - 1);
+                                                fm_freq_khz = FM_PRESETS[preset_idx];
+                                                emit_hal_command(
+                                                    boot_t.elapsed().as_millis() as u64,
+                                                    CarCommand::Tuner(TunerCommand::SetFrequency {
+                                                        band: TunerBand::Fm,
+                                                        freq_khz: fm_freq_khz,
+                                                    }),
+                                                );
+                                            }
+                                        } else {
+                                            let tracks = scan_usb_music();
+                                            if x < 410 {
+                                                if audio_player.child.is_some() {
+                                                    audio_player.stop();
+                                                    println!("GREENLIGHT_AUDIO_PAUSE");
+                                                } else if let Some((_, path)) = tracks.get(track_idx) {
+                                                    audio_player.play(path);
+                                                }
+                                            } else if y >= 132 && !tracks.is_empty() {
+                                                let idx = (((y - 132) / 46) as usize).min(tracks.len() - 1);
+                                                track_idx = idx;
+                                                audio_player.play(&tracks[track_idx].1);
+                                            }
+                                        }
+                                    } else if matches!(active_view, ActiveView::Navigation) && y > 60 {
+                                        if x > 620 {
+                                            motion.map_target_zoom = (motion.map_target_zoom + 0.35).clamp(0.65, 2.8);
+                                        } else if x < 180 {
+                                            motion.map_target_zoom = (motion.map_target_zoom - 0.35).clamp(0.65, 2.8);
+                                        }
                                     }
                                 }
                             }
@@ -1001,16 +1059,47 @@ mod cmu {
                     r.set_demand(cam_visible);
                 }
 
-                // Copy SHM pixels ONLY when the active view displays that stream AND a newer frame arrived!
-                if matches!(rendered_view, ActiveView::CarPlay) && carplay_live {
+                // Fast zero-copy CarPlay direct-to-FB handoff:
+                // When displaying live CarPlay at full brightness with Reverse OFF, authorize
+                // `greenlight-h264-shm` (CODA960 hardware VPU + NEON CSC) to render DIRECTLY into
+                // FB page 0 (`0x18000000`) -> zero SHM copy, zero wakeup jitter, ~0% greenlightd CPU!
+                // On Reverse / Home / Settings / dim, immediately revoke direct_fb BEFORE painting!
+                let cur_brightness = desired_brightness.load(Ordering::Relaxed);
+                let in_live_carplay = matches!(rendered_view, ActiveView::CarPlay) && carplay_live;
+                let direct_fb_ok = in_live_carplay && !rev_hw && cur_brightness >= 4900;
+                if let Some(r) = proj_reader.as_ref() {
+                    r.set_direct_fb(direct_fb_ok);
+                }
+
+                let mut did_direct_carplay = false;
+                if in_live_carplay {
                     let seq = proj_hdr.map(|h| h.frame_seq).unwrap_or(0);
-                    if seq != last_proj_seq
-                        && let Some(r) = proj_reader.as_ref()
-                        && let Some(copied_seq) = r.copy_frame_if_active(&mut proj_buf)
-                    {
-                        last_proj_seq = copied_seq;
+                    let view_changed = last_presented_view != Some(rendered_view)
+                        || cur_brightness != last_presented_brightness;
+                    if direct_fb_ok {
+                        if view_changed {
+                            // Paint cached last frame immediately while keyframe arrives (<16 ms)
+                            if let (Some(f), Some(r)) = (fb.as_mut(), proj_reader.as_ref()) {
+                                f.present_direct_shm(r.pixels_ptr());
+                                last_proj_seq = seq;
+                                last_presented_view = Some(rendered_view);
+                                last_presented_brightness = cur_brightness;
+                            }
+                        } else {
+                            last_proj_seq = seq;
+                        }
+                        did_direct_carplay = true;
+                    } else if seq != last_proj_seq || view_changed {
+                        if let Some(r) = proj_reader.as_ref()
+                            && let Some(copied_seq) = r.copy_frame_if_active(&mut proj_buf)
+                        {
+                            last_proj_seq = copied_seq;
+                        }
+                    } else {
+                        did_direct_carplay = true;
                     }
                 }
+
                 if cam_visible && cam_live {
                     let seq = cam_hdr.map(|h| h.frame_seq).unwrap_or(0);
                     if seq != last_cam_seq
@@ -1023,7 +1112,9 @@ mod cmu {
 
                 motion.step(dt, HomeTile::ALL[home_idx], SettingsTab::ALL[settings_idx]);
 
-                if let Some(ref mut f) = fb {
+                if !did_direct_carplay
+                    && let Some(ref mut f) = fb
+                {
                     let snap = ui_status.lock().unwrap().clone();
                     let mut canvas = Canvas {
                         width: SCREEN_W,
@@ -1039,10 +1130,12 @@ mod cmu {
                         if cam_live { Some(&cam_buf) } else { None },
                     );
                     f.present();
+                    last_presented_view = Some(rendered_view);
+                    last_presented_brightness = cur_brightness;
                 }
 
                 fps_frames += 1;
-                if fps_timer.elapsed() >= Duration::from_secs(2) {
+                if fps_timer.elapsed() >= Duration::from_secs(10) {
                     let fps = fps_frames as f32 / fps_timer.elapsed().as_secs_f32();
                     motion.measured_fps = fps;
                     println!("UI_FPS: {:.1} fps (view={:?} carplay_live={})", fps, rendered_view, carplay_live);
@@ -1050,7 +1143,7 @@ mod cmu {
                     fps_timer = Instant::now();
                 }
 
-                // Pace cleanly to 60 Hz (16.66 ms)
+                // Pace cleanly: 16.66 ms (60 Hz) everywhere; during direct_fb CarPlay, greenlightd sleeps cheaply!
                 let frame_cost = now.elapsed();
                 let target_frame = Duration::from_micros(16_667);
                 if frame_cost < target_frame {

@@ -24,18 +24,33 @@ pub fn encode_brightness_cmd(level: u16) -> [u8; 11] {
     [0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, lo, hi, csum]
 }
 
-/// Decode a raw Mazda LVDS touch response packet into Open Car HAL `InputEvent::Touch` events.
-///
-/// Header: `[0x79, 0x02, 0x00, _, 0x03]`, followed by `N` 7-byte records (`N <= 4`) + 1 trailing byte.
-pub fn decode_touch_response(raw: &[u8]) -> Vec<InputEvent> {
-    if raw.len() < 13 || raw[0] != 0x79 || raw[1] != 0x02 || raw[2] != 0x00 || raw[4] != 0x03 {
-        return Vec::new();
+/// Decode a validated Mazda LVDS touch frame into `Some(events)` (`Ok` frame; empty vec = no fingers)
+/// or `None` if no valid checksummed `[0x79, 0x02, 0x00, len, 0x03, ..., csum]` frame is present.
+pub fn decode_touch_frame(raw: &[u8]) -> Option<Vec<InputEvent>> {
+    // Scan for header (mirrors `DispWriteRead` in `lvds_service` skipping leading line noise).
+    let pos = raw
+        .windows(3)
+        .position(|w| w[0] == 0x79 && w[1] == 0x02 && w[2] == 0x00)?;
+    let pkt = &raw[pos..];
+    if pkt.len() < 13 || pkt[4] != 0x03 {
+        return None;
     }
-    let payload_len = raw.len().saturating_sub(6);
-    let count = (payload_len / 7).min(4);
+    let body_len = pkt[3] as usize; // includes cmd byte 0x03 + N*7-byte records
+    if body_len < 8 || pkt.len() < 4 + body_len + 1 {
+        return None;
+    }
+    let csum_idx = 4 + body_len;
+    let calc = pkt[..csum_idx]
+        .iter()
+        .fold(0u8, |acc, &b| acc.wrapping_add(b));
+    if pkt[csum_idx] != calc {
+        return None;
+    }
+
+    let count = ((body_len - 1) / 7).min(4);
     let mut events = Vec::with_capacity(count);
     for i in 0..count {
-        let rec = &raw[5 + i * 7..5 + (i + 1) * 7];
+        let rec = &pkt[5 + i * 7..5 + (i + 1) * 7];
         let raw_id = rec[0];
         if raw_id < 2 {
             continue;
@@ -57,7 +72,12 @@ pub fn decode_touch_response(raw: &[u8]) -> Vec<InputEvent> {
         let y = 479u16.saturating_sub(y_inv);
         events.push(InputEvent::Touch { slot, x, y, phase });
     }
-    events
+    Some(events)
+}
+
+/// Decode a raw Mazda LVDS touch response packet into Open Car HAL `InputEvent::Touch` events.
+pub fn decode_touch_response(raw: &[u8]) -> Vec<InputEvent> {
+    decode_touch_frame(raw).unwrap_or_default()
 }
 
 #[cfg(target_os = "linux")]
@@ -68,37 +88,86 @@ pub mod linux {
     use std::io::{Read, Write};
     use std::os::unix::io::AsRawFd;
 
+    /// IOMUXC `SW_MUX_CTL_PAD_CSI0_DATA11` (`0x020e0284`):
+    /// Exact reverse-channel RX pinmux switch extracted from `lvds_service`
+    /// (`LVDS_EnableReverseChannel` = `3` UART1_RX_DATA, `LVDS_DisableReverseChannel` = `5` GPIO5_IO29).
+    const IOMUXC_BASE: libc::off_t = 0x020e_0000;
+    const UART1_RX_MUX_OFF: usize = 0x284 / 4;
+    const UART1_RX_PAD_OFF: usize = 0x654 / 4;
+
     pub struct LvdsUart {
-        dev: String,
-        int_gpio_path: Option<String>,
+        file: File,
+        iomux_page: *mut u32,
+    }
+
+    // SAFETY: `LvdsUart` owns its `/dev/mem` page mapping and stays on a single thread.
+    unsafe impl Send for LvdsUart {}
+
+    impl Drop for LvdsUart {
+        fn drop(&mut self) {
+            self.set_rx_mux(false);
+            if !self.iomux_page.is_null() {
+                unsafe {
+                    libc::munmap(self.iomux_page as *mut libc::c_void, 4096);
+                }
+            }
+        }
     }
 
     impl LvdsUart {
-        fn open_configured(dev: &str, enable_rx: bool) -> Result<File, HalError> {
+        fn open_iomux() -> *mut u32 {
+            let Ok(f) = OpenOptions::new().read(true).write(true).open("/dev/mem") else {
+                return std::ptr::null_mut();
+            };
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    f.as_raw_fd(),
+                    IOMUXC_BASE,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                std::ptr::null_mut()
+            } else {
+                ptr as *mut u32
+            }
+        }
+
+        #[inline]
+        fn set_rx_mux(&self, enable_uart_rx: bool) {
+            if !self.iomux_page.is_null() {
+                unsafe {
+                    std::ptr::write_volatile(
+                        self.iomux_page.add(UART1_RX_MUX_OFF),
+                        if enable_uart_rx { 3 } else { 5 },
+                    );
+                }
+            }
+        }
+
+        fn open_configured(dev: &str) -> Result<File, HalError> {
             use std::os::unix::fs::OpenOptionsExt;
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .custom_flags(libc::O_NONBLOCK)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
                 .open(dev)
                 .map_err(|e| HalError(format!("open {dev}: {e}")))?;
 
-            // Configure 230400 baud, 8E1 (exact Mazda stock stty: parenb -parodd cs8 -cstopb).
+            // Configure 230400 baud, 8E1 once (exact Mazda stock stty: parenb -parodd cs8 -cstopb).
             unsafe {
                 let mut tio: libc::termios = std::mem::zeroed();
                 if libc::tcgetattr(file.as_raw_fd(), &mut tio) == 0 {
                     libc::cfmakeraw(&mut tio);
                     libc::cfsetispeed(&mut tio, libc::B230400);
                     libc::cfsetospeed(&mut tio, libc::B230400);
-                    tio.c_cflag |= libc::CS8 | libc::PARENB | libc::CLOCAL;
-                    if enable_rx {
-                        tio.c_cflag |= libc::CREAD;
-                    } else {
-                        tio.c_cflag &= !libc::CREAD;
-                    }
+                    tio.c_cflag |= libc::CS8 | libc::PARENB | libc::CLOCAL | libc::CREAD;
                     tio.c_cflag &= !(libc::PARODD | libc::CSTOPB | libc::CRTSCTS);
                     tio.c_cc[libc::VMIN] = 0;
-                    tio.c_cc[libc::VTIME] = 1;
+                    tio.c_cc[libc::VTIME] = 0;
                     let _ = libc::tcsetattr(file.as_raw_fd(), libc::TCSANOW, &tio);
                     let _ = libc::tcflush(file.as_raw_fd(), libc::TCIOFLUSH);
                 }
@@ -107,65 +176,78 @@ pub mod linux {
         }
 
         pub fn open(dev: &str) -> Result<Self, HalError> {
-            // Verify device node exists and is accessible, then close while idle so
-            // mainline imx-uart never hits spurious RX-flood soft resets on UART1.
-            let _probe = Self::open_configured(dev, false)?;
-
-            // Export DI_LVDS_INT (GPIO6_IO04 = Linux GPIO 164, active-low) so we only poll
-            // /dev/ttymxc0 when a touch interrupt is asserted.
-            let val_path = format!("/sys/class/gpio/gpio{LVDS_INT_GPIO}/value");
-            if !std::path::Path::new(&val_path).exists() {
-                let _ = std::fs::write("/sys/class/gpio/export", LVDS_INT_GPIO.to_string());
+            let iomux_page = Self::open_iomux();
+            if !iomux_page.is_null() {
+                unsafe {
+                    // Enable 100k pull-up on CSI0_DAT11 (UART1_RX_DATA) so idle GMSL line stays HIGH!
+                    std::ptr::write_volatile(iomux_page.add(UART1_RX_PAD_OFF), 0x0001_b040);
+                    std::ptr::write_volatile(iomux_page.add(UART1_RX_MUX_OFF), 5);
+                }
             }
-            let int_gpio_path = if std::path::Path::new(&val_path).exists() {
-                Some(val_path)
-            } else {
-                None
-            };
-
-            Ok(Self {
-                dev: dev.to_string(),
-                int_gpio_path,
-            })
-        }
-
-        /// Returns true when DI_LVDS_INT (active-low) indicates a pending touch frame.
-        fn touch_irq_active(&self) -> bool {
-            match &self.int_gpio_path {
-                Some(path) => std::fs::read_to_string(path)
-                    .map(|s| s.trim() == "0")
-                    .unwrap_or(false),
-                None => false,
-            }
+            let file = Self::open_configured(dev)?;
+            Ok(Self { file, iomux_page })
         }
 
         /// Set 7" Mazda display backlight brightness (`0..=5000`, e.g., `5000` = full bright, `1200` = night).
         pub fn set_brightness(&mut self, level: u16) -> Result<(), HalError> {
-            let mut file = Self::open_configured(&self.dev, false)?;
+            self.set_rx_mux(false);
             let cmd = encode_brightness_cmd(level);
-            file.write_all(&cmd)
+            self.file
+                .write_all(&cmd)
                 .map_err(|e| HalError(format!("lvds brightness write: {e}")))?;
             std::thread::sleep(std::time::Duration::from_millis(2));
             Ok(())
         }
 
-        /// Poll multi-touch coordinates over `/dev/ttymxc0` when `DI_LVDS_INT` is asserted.
+        /// Poll multi-touch coordinates over `/dev/ttymxc0` using exact `LVDS_EnableReverseChannel`
+        /// (`0x020e0284 = 3`) gating: keep RX disabled during the 11-byte TX wire shift (~640 µs),
+        /// then enable RX just as the display MCU responds so parity/break glitches stay minimal.
+        pub fn poll_touch_frame(&mut self) -> Option<Vec<InputEvent>> {
+            self.set_rx_mux(false);
+            unsafe {
+                let _ = libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
+            }
+            if self.file.write_all(&LVDS_TOUCH_POLL_CMD).is_err() {
+                return None;
+            }
+            // Jitter-free 640 µs wait matching 11-byte 230400 8E1 TX wire time + GMSL turnaround
+            let tx_start = std::time::Instant::now();
+            while tx_start.elapsed() < std::time::Duration::from_micros(640) {
+                std::hint::spin_loop();
+            }
+            self.set_rx_mux(true);
+
+            let mut buf = [0u8; 64];
+            let mut got = 0usize;
+            // Read as soon as a valid checksummed frame arrives (~0.8-1.4 ms) and shut RX mux immediately!
+            let rx_start = std::time::Instant::now();
+            while rx_start.elapsed() < std::time::Duration::from_micros(2200) {
+                std::thread::sleep(std::time::Duration::from_micros(150));
+                if let Ok(n) = self.file.read(&mut buf[got..])
+                    && n > 0
+                {
+                    got += n;
+                    if got >= 13
+                        && let Some(evs) = decode_touch_frame(&buf[..got])
+                    {
+                        self.set_rx_mux(false);
+                        return Some(evs);
+                    }
+                    if got >= buf.len() {
+                        break;
+                    }
+                }
+            }
+            self.set_rx_mux(false);
+            if got >= 13 {
+                decode_touch_frame(&buf[..got])
+            } else {
+                None
+            }
+        }
+
         pub fn poll_touch(&mut self) -> Vec<InputEvent> {
-            if !self.touch_irq_active() {
-                return Vec::new();
-            }
-            let Ok(mut file) = Self::open_configured(&self.dev, true) else {
-                return Vec::new();
-            };
-            if file.write_all(&LVDS_TOUCH_POLL_CMD).is_err() {
-                return Vec::new();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(4));
-            let mut buf = [0u8; 40];
-            match file.read(&mut buf) {
-                Ok(n) if n >= 13 => decode_touch_response(&buf[..n]),
-                _ => Vec::new(),
-            }
+            self.poll_touch_frame().unwrap_or_default()
         }
     }
 }
@@ -197,11 +279,15 @@ mod tests {
     #[test]
     fn touch_response_decodes_multitouch_slot() {
         // 1 finger down at x=400 (0x190 -> b2=0x64, b4_hi=0), y_inv=240 (0x0f0 -> b3=0x3c, b4_mid=0)
-        let pkt = [
+        // Include leading 0x00/0xff noise + trailing 0xff line idle bytes to verify robust framing!
+        let mut pkt = [
+            0x00, 0xff, // leading noise
             0x79, 0x02, 0x00, 0x08, 0x03, // header
             0x02, 0x01, 0x64, 0x3c, 0x00, 0x05, 0x10, // 7-byte record
-            0x00, // trailing checksum
+            0x00, // checksum placeholder
+            0xff, 0xff, 0xff, // trailing idle bytes
         ];
+        pkt[14] = pkt[2..14].iter().fold(0u8, |a, &b| a.wrapping_add(b));
         let evs = decode_touch_response(&pkt);
         assert_eq!(
             evs,
@@ -212,5 +298,8 @@ mod tests {
                 phase: TouchPhase::Down
             }]
         );
+        // Valid idle frame (no fingers) returns Some(empty)
+        let idle = [0x79, 0x02, 0x00, 0x08, 0x03, 0, 0, 0, 0, 0, 0, 0, 0x86, 0xff, 0xff];
+        assert_eq!(decode_touch_frame(&idle), Some(vec![]));
     }
 }
