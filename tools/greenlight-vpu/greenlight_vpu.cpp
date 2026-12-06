@@ -41,7 +41,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <vector>
+#ifdef GL_ENABLE_OPENH264
 #include <wels/codec_api.h>
+#endif
 
 #include "prewarm_h264.h"
 #include "sps_policy.h"
@@ -1727,6 +1729,7 @@ int main(int argc, char** argv) {
         use_vpu = vpu.init();
     }
 
+#ifdef GL_ENABLE_OPENH264
     ISVCDecoder* sw_dec = nullptr;
     auto init_sw = [&]() -> bool {
         if (sw_dec) return true;
@@ -1737,6 +1740,9 @@ int main(int argc, char** argv) {
         param.eEcActiveIdc = ERROR_CON_SLICE_COPY;
         return sw_dec->Initialize(&param) == 0;
     };
+#else
+    auto init_sw = [&]() -> bool { return false; };
+#endif
 
     if (!use_vpu && !init_sw()) {
         fprintf(stderr, "Failed to initialize both CODA960 VPU and OpenH264\n");
@@ -1764,10 +1770,12 @@ int main(int argc, char** argv) {
         listen_fd = bind_stream_listener(stream_sock_path);
         if (listen_fd < 0) {
             ipc.close_sock();
+#ifdef GL_ENABLE_OPENH264
             if (sw_dec) {
                 sw_dec->Uninitialize();
                 WelsDestroyDecoder(sw_dec);
             }
+#endif
             munmap(mem, TOTAL_BYTES);
             close(fd);
             return 3;
@@ -1856,6 +1864,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 reader.ready.pop_front();
+#ifdef GL_ENABLE_OPENH264
             } else if (sw_dec) {
                 uint8_t* dst_planes[3] = {nullptr, nullptr, nullptr};
                 SBufferInfo info{};
@@ -1885,6 +1894,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 reader.ready.pop_front();
+#endif
             } else {
                 reader.ready.pop_front();
             }
@@ -1980,10 +1990,12 @@ int main(int argc, char** argv) {
     ipc.close_sock();
     hdr[1] = 0;
     __sync_synchronize();
+#ifdef GL_ENABLE_OPENH264
     if (sw_dec) {
         sw_dec->Uninitialize();
         WelsDestroyDecoder(sw_dec);
     }
+#endif
     munmap(mem, TOTAL_BYTES);
     close(fd);
     return 0;

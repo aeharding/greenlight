@@ -6,12 +6,11 @@
 # - RAM-resident radio/BT/VPU/Audio/CarPlay bring-up starts at T=0 with ZERO /dev/sda2 (GL_SYS_A) wait.
 # - Pre-staged Stage-1 RAM vault (0x37ff2000) unpacked & scrubbed at T=0 when present, with seamless
 #   fallback to /dev/sda4 (GL_DATA) greenlight-persist when absent.
-# - Bench eth0 + HTTP overlay fetch strictly opt-in via `greenlight.bench=1` on /proc/cmdline.
-# - Unauthenticated telnetd:2323 strictly opt-in via `greenlight.telnet=1` on /proc/cmdline (NEVER on wlan0).
+# - Bench eth0 + telnetd:2323 strictly opt-in via `greenlight.bench=1` / `greenlight.telnet=1` (NEVER on wlan0).
 # - Bench mock GNSS (Madison, WI) strictly opt-in via `greenlight.bench_gps=1` (always OFF in-car).
 # - Verbose diagnostics (`hostapd -t`, `RUST_LOG=info`) strictly opt-in via `greenlight.verbose=1`.
 # - Automatic `greenlight-boot settle` once greenlightd verifies live DRM/KMS + VIP heartbeat + DO_WDI.
-# - Single-owner hci0: when greenlight-carplay-rx is present, bt-fast-connect.sh is skipped so hci0 never contends.
+# - Mainline serdev WL1285Q BT (`ti,wl1285-st`) + single-owner hci0 (greenlight-carplay-rx).
 # - Clean separation of CMUBOOT (brief RW settle only) vs GL_SYS_A/B (RO) vs GL_DATA (/mnt/data) vs
 #   external USB music drives (/mnt/usb RO).
 
@@ -77,11 +76,8 @@ launch_vpu_and_recorder() {
     fi
 }
 
-# Idempotent BT HCI attach + system D-Bus launch (RAM-resident at T=0, fallback-safe).
-launch_btattach_and_dbus() {
-    if [ -x /usr/bin/btattach ] && [ -c /dev/ttymxc3 ] && mkdir /run/greenlight/btattach.lock 2>/dev/null; then
-        /usr/bin/btattach -B /dev/ttymxc3 -P h4 -S 3000000 >/tmp/btattach.log 2>&1 &
-    fi
+# Idempotent system D-Bus launch (RAM-resident at T=0; serdev ti,wl1285-st owns uart4 BT).
+launch_dbus() {
     if [ -x /usr/bin/dbus-daemon ] && mkdir /run/greenlight/dbus.lock 2>/dev/null; then
         /usr/bin/dbus-daemon --system --nofork >/tmp/dbus.log 2>&1 &
     fi
@@ -269,7 +265,7 @@ write_sysctl /sys/module/coda_vpu/parameters/disable_reorder 1
 apply_irq_affinity
 
 launch_vpu_and_recorder
-launch_btattach_and_dbus
+launch_dbus
 launch_alsa_and_camera &
 
 # 4. Parallel Wireless AP + BlueZ + CarPlay Bring-Up (ZERO /dev/sda2 wait!)
@@ -413,11 +409,11 @@ HEOF
 
     # 4b. Deterministic cold-boot WL1285Q BD_ADDR + BlueZ daemon + immediate CarPlay launch (ZERO PID_CAM / VPU wait!)
     (
-        launch_btattach_and_dbus
+        launch_dbus
 
-        # Cold-boot / Option A2 deterministic BD_ADDR (#41 / #42 P0 / P1-1):
-        # Clears Linux 7's 2 s post-HCI_SETUP HCI_AUTO_OFF window before calling btmgmt public-addr
-        # so WL1285Q adopts Mazda's paired BD_ADDR BEFORE bluetoothd loads /var/lib/bluetooth.
+        # Cold-boot / Option A2 deterministic BD_ADDR (#41 / #42 P0 / #47 / #50):
+        # Native greenlight-boot bt-addr handles absent hci0, HCI_UNCONFIGURED serdev,
+        # and HCI_AUTO_OFF so WL1285Q adopts Mazda's paired BD_ADDR BEFORE bluetoothd starts.
         sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
 
         if [ -x /usr/libexec/bluetooth/bluetoothd ]; then
@@ -502,29 +498,8 @@ HEOF
         fi
     fi
 
-    # Hydrate per-car CSPRNG Wi-Fi PSK + BlueZ/CarPlay vaults from GL_DATA when Stage-1 RAM vault
-    # was absent OR partial/empty (e.g. missing homekit.bin or bonded BlueZ LinkKey; #41 P0-2).
-    vault_complete=0
-    if [ "$GL_VAULT_PRESTAGED" -eq 1 ] && [ -s /var/lib/greenlight/carplay/homekit.bin ] \
-        && find_expected_bt_adapter_mac /var/lib/bluetooth /dev/null >/dev/null 2>&1; then
-        vault_complete=1
-    fi
-    for pbin in /bin/greenlight-persist /usr/bin/greenlight-persist; do
-        if [ -x "$pbin" ]; then
-            if [ "$GL_VAULT_PRESTAGED" -eq 0 ] || [ ! -s /run/greenlight/wifi-psk ]; then
-                "$pbin" wifi-psk --no-auto-mount --out /run/greenlight/wifi-psk >/tmp/persist-init.log 2>&1 || true
-            fi
-            if [ "$vault_complete" -eq 0 ] && [ "$GL_DATA_MOUNTED" -eq 1 ]; then
-                "$pbin" restore --no-auto-mount >>/tmp/persist-init.log 2>&1 || true
-                echo "GL_PERSIST_RESTORE_DONE: bin=$pbin prestaged=$GL_VAULT_PRESTAGED"
-            fi
-            break
-        fi
-    done
-    # Always signal persist-ready so non-vault wireless bring-up unblocks immediately!
-    : > /run/greenlight/persist-ready 2>/dev/null || true
-
     # 5c. Activate secondary offline userspace runtime from read-only GL_SYS_A / GL_SYS_B
+    #     (carries greenlight-persist, greenlight-recorder, glctl, bluetoothctl, & camera tools)
     RUNTIME_LOADED=0
     if [ "$GL_SLOT" = "b" ]; then
         PRIMARY_SYS="$GL_SYS_B_DEV"
@@ -545,22 +520,27 @@ HEOF
         fi
     done
 
-    # Secondary offline fallback: extract on-SD CMUBOOT overlay archive if GL_SYS_A/B absent
-    if [ "$RUNTIME_LOADED" -eq 0 ] && [ -n "$GL_BOOT_DEV" ] && [ -b "$GL_BOOT_DEV" ]; then
-        if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$GL_BOOT_DEV" /mnt/cmuboot 2>/dev/null; then
-            for ovl in /mnt/cmuboot/boot/greenlight-overlay.cpio.gz /mnt/cmuboot/greenlight-overlay.cpio.gz; do
-                if [ -f "$ovl" ] && [ ! -L "$ovl" ]; then
-                    if gunzip -c "$ovl" | (cd / && cpio -idmu >/dev/null 2>&1); then
-                        RUNTIME_LOADED=1
-                        boot_stage "sd_overlay_unpacked"
-                        echo "OFFLINE_SD_OVERLAY_OK: src=$ovl"
-                    fi
-                    break
-                fi
-            done
-            umount /mnt/cmuboot 2>/dev/null || true
-        fi
+    # Hydrate per-car CSPRNG Wi-Fi PSK + BlueZ/CarPlay vaults from GL_DATA when Stage-1 RAM vault
+    # was absent OR partial/empty (greenlight-persist lives in GL_SYS_A to keep T=0 initramfs lean).
+    vault_complete=0
+    if [ "$GL_VAULT_PRESTAGED" -eq 1 ] && [ -s /var/lib/greenlight/carplay/homekit.bin ] \
+        && find_expected_bt_adapter_mac /var/lib/bluetooth /dev/null >/dev/null 2>&1; then
+        vault_complete=1
     fi
+    for pbin in /bin/greenlight-persist /usr/bin/greenlight-persist; do
+        if [ -x "$pbin" ]; then
+            if [ "$GL_VAULT_PRESTAGED" -eq 0 ] || [ ! -s /run/greenlight/wifi-psk ]; then
+                "$pbin" wifi-psk --no-auto-mount --out /run/greenlight/wifi-psk >/tmp/persist-init.log 2>&1 || true
+            fi
+            if [ "$vault_complete" -eq 0 ] && [ "$GL_DATA_MOUNTED" -eq 1 ]; then
+                "$pbin" restore --no-auto-mount >>/tmp/persist-init.log 2>&1 || true
+                echo "GL_PERSIST_RESTORE_DONE: bin=$pbin prestaged=$GL_VAULT_PRESTAGED"
+            fi
+            break
+        fi
+    done
+    # Always signal persist-ready so non-vault wireless bring-up unblocks immediately!
+    : > /run/greenlight/persist-ready 2>/dev/null || true
 
     # 5d. Mount separate removable USB music stick RO at /mnt/usb (NEVER collides with CMUBOOT!)
     if [ -n "$GL_USB_MEDIA_DEV" ] && [ -b "$GL_USB_MEDIA_DEV" ]; then
@@ -588,18 +568,6 @@ HEOF
                 ip route add default via "$GL_BENCH_GW" 2>/dev/null || true
             fi
             echo "BENCH_ETH0_ONLINE: ip=$GL_BENCH_IP"
-            if [ "$GL_BENCH" = "1" ] && [ -n "$GL_OVERLAY_URL" ] && { [ "$RUNTIME_LOADED" -eq 0 ] || [ "$GL_BENCH_OVERLAY" = "1" ]; }; then
-                for i in 1 2 3 4 5; do
-                    if wget -qO /tmp/overlay.cpio.gz "$GL_OVERLAY_URL" 2>/dev/null; then
-                        gunzip -c /tmp/overlay.cpio.gz | (cd / && cpio -idmu >/dev/null 2>&1)
-                        rm -f /tmp/overlay.cpio.gz
-                        RUNTIME_LOADED=1
-                        echo "BENCH_HTTP_OVERLAY_OK: url=$GL_OVERLAY_URL"
-                        break
-                    fi
-                    sleep 1
-                done
-            fi
         fi
     fi
 
@@ -630,9 +598,6 @@ HEOF
     launch_alsa_and_camera &
     if [ -x /usr/bin/greenlight-carplay-rx ]; then
         launch_carplay_rx
-    elif [ ! -d /run/greenlight/carplay-rx.lock ]; then
-        # Open-source build without greenlight-carplay-rx: run standalone Warm Fast-Connect BT paging.
-        "$INIT_DIR/bt-fast-connect.sh" /mnt/data /var/lib/bluetooth >/tmp/bt-fast-connect.log 2>&1 &
     fi
 
     # 5h. Re-apply dual-core IRQ affinity AFTER wl12xx/mmc1/coda/vdoa/cam IRQs are allocated

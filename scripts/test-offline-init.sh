@@ -43,7 +43,7 @@ echo "=== Greenlight OS Offline Runtime & Carrier Hook Verification (#26) ==="
 # ---------------------------------------------------------------------------
 echo "[1/10] POSIX sh / bash syntax & static security audit"
 for f in "${INIT_DIR}/init" "${INIT_DIR}/lib-runtime.sh" "${INIT_DIR}/supervise.sh" \
-         "${INIT_DIR}/settle-boot.sh" "${INIT_DIR}/bt-fast-connect.sh" \
+         "${INIT_DIR}/settle-boot.sh" \
          "${HOOK_DIR}/greenlight-carrier-hook.sh" "${HOOK_DIR}/install-carrier-hook.sh" \
          "${HOOK_DIR}/uninstall-carrier-hook.sh"; do
     if sh -n "$f"; then
@@ -53,10 +53,11 @@ for f in "${INIT_DIR}/init" "${INIT_DIR}/lib-runtime.sh" "${INIT_DIR}/supervise.
     fi
 done
 
-if bash -n "${REPO_DIR}/scripts/build-cmu-image.sh"; then
-    pass "bash -n build-cmu-image.sh"
+if bash -n "${REPO_DIR}/scripts/build-cmu-image.sh" \
+    && bash -n "${REPO_DIR}/scripts/build-slim-radio-userspace.sh"; then
+    pass "bash -n build-cmu-image.sh & build-slim-radio-userspace.sh"
 else
-    fail "bash -n build-cmu-image.sh"
+    fail "bash -n build-cmu-image.sh or build-slim-radio-userspace.sh"
 fi
 
 if grep -Eq 'greenlight\.(bench|telnet|bench_gps)=1' "${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts"; then
@@ -153,11 +154,24 @@ else
 fi
 
 if grep -Fq 'release/glctl /preview/glctl' "${REPO_DIR}/scripts/build-cmu-image.sh" \
-    && grep -Fq 'mkfifo' "${REPO_DIR}/scripts/build-cmu-image.sh" \
+    && grep -Fq 'bt-addr --index 0' "${INIT_DIR}/lib-runtime.sh" \
     && grep -Fq '0008-bluetooth-hci-ll-fast-baud-fw-download.patch' "${REPO_DIR}/scripts/build-cmu-image.sh"; then
-    pass "#41 P0-1/P0-3/P1-1: build-cmu-image.sh stages glctl, mkfifo, and 0008 hci_ll fast-baud patch"
+    pass "#41/#47/#50: build-cmu-image.sh stages glctl + 0008 hci_ll patch and lib-runtime.sh uses native greenlight-boot bt-addr"
 else
-    fail "#41 P0-1/P0-3/P1-1: build-cmu-image.sh missing glctl, mkfifo, or 0008 patch"
+    fail "#41/#47/#50: missing glctl, 0008 patch, or native greenlight-boot bt-addr wiring"
+fi
+
+if [ ! -e "${REPO_DIR}/board/mazda-gen1/patches/0007-bluetooth-hci-ldisc-ti-set-bdaddr.patch" ] \
+    && [ ! -e "${INIT_DIR}/bt-fast-connect.sh" ] \
+    && ! grep -Fq 'catplay_mfi' "${REPO_DIR}/scripts/build-cmu-image.sh" \
+    && ! grep -Fq 'wl128x-fw-5-sr.bin' "${REPO_DIR}/scripts/build-cmu-image.sh" \
+    && ! grep -Fq 'mkfifo' "${REPO_DIR}/scripts/build-cmu-image.sh" \
+    && ! grep -Fq 'run_btmgmt' "${INIT_DIR}/lib-runtime.sh" \
+    && ! grep -Fq 'btattach' "${INIT_DIR}/init" \
+    && grep -Fq 'GL_ENABLE_OPENH264' "${REPO_DIR}/tools/greenlight-vpu/greenlight_vpu.cpp"; then
+    pass "Phase 1.5 cuts (#50): 0007/bt-fast-connect/btattach/catplay_mfi/wl128x-sr/run_btmgmt/mkfifo removed and OpenH264 optional"
+else
+    fail "Phase 1.5 cuts (#50): legacy dead code still present or OpenH264 not optional"
 fi
 
 if bash -n "${REPO_DIR}/scripts/bench-e2e.sh" \
@@ -171,28 +185,28 @@ fi
 # ---------------------------------------------------------------------------
 # 2. parse_cmdline Fail-Closed Production Defaults & Injection Rejection
 # ---------------------------------------------------------------------------
-echo "[2/10] parse_cmdline fail-closed security & slot/tz/url parsing"
+echo "[2/10] parse_cmdline fail-closed security & slot/tz/ip parsing"
 run_parse() {
     local line="$1"
     local f="${TMP_ROOT}/cmdline"
     printf '%s\n' "$line" > "$f"
-    sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${f}'; printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \"\$GL_BENCH\" \"\$GL_TELNET\" \"\$GL_BENCH_OVERLAY\" \"\$GL_BENCH_GPS\" \"\$GL_SLOT\" \"\$GL_TZ_CMDLINE\" \"\$GL_OVERLAY_URL\" \"\$GL_BENCH_IP\" \"\$GL_BENCH_GW\""
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${f}'; printf '%s|%s|%s|%s|%s|%s|%s\n' \"\$GL_BENCH\" \"\$GL_TELNET\" \"\$GL_BENCH_GPS\" \"\$GL_SLOT\" \"\$GL_TZ_CMDLINE\" \"\$GL_BENCH_IP\" \"\$GL_BENCH_GW\""
 }
 
 out="$(run_parse "console=ttymxc1,115200 cma=128M loglevel=3 clk_ignore_unused rdinit=/init")"
-assert_eq "$out" "0|0|0|0|a||||" "production default cmdline disables bench, telnet, bench_gps and leaves lab endpoints empty"
+assert_eq "$out" "0|0|0|a|||" "production default cmdline disables bench, telnet, bench_gps and leaves lab endpoints empty"
 
 out="$(run_parse "console=ttymxc1,115200 greenlight.bench=1")"
-assert_eq "$out" "1|0|0|0|a||||" "greenlight.bench=1 does NOT auto-enable telnet or bench_gps"
+assert_eq "$out" "1|0|0|a|||" "greenlight.bench=1 does NOT auto-enable telnet or bench_gps"
 
 out="$(run_parse "greenlight.bench=true greenlight.telnet=yes greenlight.bench_gps=true greenlight.slot=c")"
-assert_eq "$out" "0|0|0|0|a||||" "non-'1' values fail closed"
+assert_eq "$out" "0|0|0|a|||" "non-'1' values fail closed"
 
-out="$(run_parse "greenlight.bench=1 greenlight.telnet=1 greenlight.bench_gps=1 greenlight.slot=b greenlight.tz=EST5EDT,M3.2.0,M11.1.0 greenlight.overlay_url=http://192.0.2.10:8787/test.cpio.gz greenlight.bench_ip=192.0.2.22/24 greenlight.bench_gw=192.0.2.1")"
-assert_eq "$out" "1|1|0|1|b|EST5EDT,M3.2.0,M11.1.0|http://192.0.2.10:8787/test.cpio.gz|192.0.2.22/24|192.0.2.1" "explicit opt-in tokens parsed accurately"
+out="$(run_parse "greenlight.bench=1 greenlight.telnet=1 greenlight.bench_gps=1 greenlight.slot=b greenlight.tz=EST5EDT,M3.2.0,M11.1.0 greenlight.bench_ip=192.0.2.22/24 greenlight.bench_gw=192.0.2.1")"
+assert_eq "$out" "1|1|1|b|EST5EDT,M3.2.0,M11.1.0|192.0.2.22/24|192.0.2.1" "explicit opt-in tokens parsed accurately"
 
-out="$(run_parse "root=/dev/sda3 greenlight.tz=../../etc/passwd greenlight.overlay_url=file:///etc/shadow greenlight.bench_ip=999.0.0.1/24 greenlight.bench_gw=999.0.0.1")"
-assert_eq "$out" "0|0|0|0|b||||" "malicious tz/url/ip/gw tokens rejected; root=/dev/sda3 selects slot b"
+out="$(run_parse "root=/dev/sda3 greenlight.tz=../../etc/passwd greenlight.bench_ip=999.0.0.1/24 greenlight.bench_gw=999.0.0.1")"
+assert_eq "$out" "0|0|0|b|||" "malicious tz/ip/gw tokens rejected; root=/dev/sda3 selects slot b"
 
 # #41: greenlight.verbose=1 fail-closed opt-in check
 printf 'console=ttymxc1,115200 quiet\n' > "${TMP_ROOT}/cmdline_v0"
@@ -820,195 +834,60 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 9. bt-fast-connect.sh Warm Fast-Connect & Active Paging
+# 9. Cold-Boot WL1285Q BD_ADDR Programming via Native `greenlight-boot bt-addr` (#47/#50)
 # ---------------------------------------------------------------------------
-echo "[9/10] bt-fast-connect.sh btmgmt fast-conn + active BT paging"
-BT_LOG="${TMP_ROOT}/bt-calls.log"
-BT_HCI="${TMP_ROOT}/hci0"
-mkdir -p "$BT_HCI"
-cat > "${TMP_ROOT}/mock-btmgmt.sh" << EOF
-#!/bin/sh
-echo "btmgmt \$*" >> "$BT_LOG"
-EOF
-cat > "${TMP_ROOT}/mock-btctl.sh" << EOF
-#!/bin/sh
-echo "btctl \$*" >> "$BT_LOG"
-if [ "\$1" = "info" ] && [ -f "${TMP_ROOT}/bt-connected" ]; then
-    echo "Connected: yes"
-fi
-if [ "\$1" = "connect" ]; then
-    touch "${TMP_ROOT}/bt-connected"
-fi
-EOF
-chmod +x "${TMP_ROOT}/mock-btmgmt.sh" "${TMP_ROOT}/mock-btctl.sh"
+echo "[9/10] sync_bt_public_addr native greenlight-boot bt-addr wiring (cold, warm, wlan0-1 fallback)"
 
-GL_HCI_SYSFS="$BT_HCI" GL_BTMGMT_BIN="${TMP_ROOT}/mock-btmgmt.sh" GL_BTCTL_BIN="${TMP_ROOT}/mock-btctl.sh" \
-    GL_BT_TEST_NO_SLEEP=1 \
-    sh "${INIT_DIR}/bt-fast-connect.sh" "$DATA_MOCK" "$BLUEZ_MOCK" >/dev/null
-
-if grep -Fq "btmgmt --index 0 fast-conn on" "$BT_LOG" && grep -Fq "btctl connect DE:AD:BE:EF:00:01" "$BT_LOG"; then
-    pass "bt-fast-connect.sh enables fast-conn and pages paired MAC"
+if "$BOOT_BIN" --help 2>&1 | grep -Fq "greenlight-boot bt-addr"; then
+    pass "#47/#50: real greenlight-boot supports native bt-addr subcommand"
 else
-    fail "bt-fast-connect.sh missing expected btmgmt/btctl calls: $(cat "$BT_LOG")"
+    fail "#47/#50: real greenlight-boot missing bt-addr subcommand"
 fi
 
-# #41: Single-owner hci0 guard when greenlight-carplay-rx owns hci0
-BT_LOG_OWNED="${TMP_ROOT}/bt-calls-owned.log"
-: > "$BT_LOG_OWNED"
-cat > "${TMP_ROOT}/mock-btmgmt-owned.sh" << EOF
-#!/bin/sh
-echo "btmgmt \$*" >> "$BT_LOG_OWNED"
-EOF
-chmod +x "${TMP_ROOT}/mock-btmgmt-owned.sh"
-GL_CARPLAY_RX_OWNS_HCI=1 GL_HCI_SYSFS="$BT_HCI" GL_BTMGMT_BIN="${TMP_ROOT}/mock-btmgmt-owned.sh" GL_BTCTL_BIN="${TMP_ROOT}/mock-btmgmt-owned.sh" \
-    GL_BT_TEST_NO_SLEEP=1 \
-    sh "${INIT_DIR}/bt-fast-connect.sh" "$DATA_MOCK" "$BLUEZ_MOCK" >/dev/null
-if [ ! -s "$BT_LOG_OWNED" ]; then
-    pass "#41: bt-fast-connect.sh yields hci0 cleanly when GL_CARPLAY_RX_OWNS_HCI=1"
-else
-    fail "#41: bt-fast-connect.sh invoked btmgmt/btctl despite GL_CARPLAY_RX_OWNS_HCI=1"
-fi
-
-# #41 P1-1 regression: stateful Linux 7.3.7 HCI_SETUP -> HCI_AUTO_OFF -> power on -> power off -> public-addr
 BT_ADDR_LOG="${TMP_ROOT}/bt-pubaddr-calls.log"
-BT_ADDR_STATE="${TMP_ROOT}/bt-pubaddr-state"
-mkdir -p "$BT_ADDR_STATE"
-printf '0\n' > "${BT_ADDR_STATE}/info_calls"
-printf '1\n' > "${BT_ADDR_STATE}/hci_up"
-printf '1\n' > "${BT_ADDR_STATE}/auto_off"
-printf '7C:66:9D:B1:08:C8\n' > "${BT_ADDR_STATE}/addr"
-cat > "${TMP_ROOT}/mock-btmgmt-stateful.sh" << EOF
+cat > "${TMP_ROOT}/mock-boot-btaddr.sh" << EOF
 #!/bin/sh
-# Mirror BlueZ 5.66 bt_shell stdin-EOF bug (#41 P0-3): if fd 0 is immediately at EOF
-# (e.g. background subshell stdin=/dev/null), exit 0 with ZERO output before MGMT replies!
-if python3 -c 'import os, select, sys; r, _, _ = select.select([0], [], [], 0); sys.exit(1 if (r and os.read(0, 1) == b"") else 0)'; then
-  :
-else
-  echo "ERROR_BLUEZ566_EARLY_EOF_ON_STDIN" >> "$BT_ADDR_LOG"
-  exit 0
-fi
-echo "btmgmt \$*" >> "$BT_ADDR_LOG"
-# Strip --index 0
-if [ "\$1" = "--index" ]; then shift 2; fi
-cmd="\$1"; shift || true
-case "\$cmd" in
-  info)
-    n=\$(cat "${BT_ADDR_STATE}/info_calls")
-    n=\$((n + 1))
-    echo "\$n" > "${BT_ADDR_STATE}/info_calls"
-    # Simulate pre-HCI_SETUP Invalid Index on 1st poll, and mid-HCI_CONFIG gap on 1st post-public-addr poll
-    if [ "\$n" -eq 1 ] || [ -f "${BT_ADDR_STATE}/config_pending" ]; then
-      rm -f "${BT_ADDR_STATE}/config_pending"
-      echo "Invalid Index" >&2
-      exit 1
-    fi
-    addr=\$(cat "${BT_ADDR_STATE}/addr")
-    echo "hci0: Primary controller"
-    echo "	addr \$addr version 6 manufacturer 13 class 0x000000"
-    ;;
-  power)
-    val="\$1"
-    up=\$(cat "${BT_ADDR_STATE}/hci_up")
-    aoff=\$(cat "${BT_ADDR_STATE}/auto_off")
-    if [ "\$val" = "on" ]; then
-      # Clears HCI_AUTO_OFF so hdev_is_powered() becomes true
-      echo "0" > "${BT_ADDR_STATE}/auto_off"
-      echo "1" > "${BT_ADDR_STATE}/hci_up"
-    elif [ "\$val" = "off" ]; then
-      # Mirror net/bluetooth/mgmt.c:1429: no-op if HCI_AUTO_OFF is still set!
-      if [ "\$up" = "1" ] && [ "\$aoff" = "0" ]; then
-        echo "0" > "${BT_ADDR_STATE}/hci_up"
-      fi
-    fi
-    ;;
-  public-addr)
-    new_addr="\$1"
-    up=\$(cat "${BT_ADDR_STATE}/hci_up")
-    if [ "\$up" != "0" ]; then
-      echo "ERROR_EALREADY_HCI_UP_STILL_1" >> "$BT_ADDR_LOG"
-      exit 1
-    fi
-    echo "\$new_addr" > "${BT_ADDR_STATE}/addr"
-    touch "${BT_ADDR_STATE}/config_pending"
-    ;;
-esac
+echo "greenlight-boot \$*" >> "$BT_ADDR_LOG"
+changed="\${MOCK_BT_CHANGED:-1}"
+mac=""
+for a in "\$@"; do mac="\$a"; done
+echo "BT_ADDR_OK: index=0 addr=\$mac changed=\$changed"
+exit 0
 EOF
-chmod +x "${TMP_ROOT}/mock-btmgmt-stateful.sh"
-sync_out="$(GL_HCI_SYSFS="$BT_HCI" GL_BTMGMT_BIN="${TMP_ROOT}/mock-btmgmt-stateful.sh" GL_BT_TEST_NO_SLEEP=1 \
-    sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'" </dev/null)"
-assert_eq "$sync_out" "BT_BDADDR_PROGRAMMED: hci0 addr=11:22:33:44:55:66 target=11:22:33:44:55:66" "#41 P1-1/P0-3: sync_bt_public_addr clears HCI_AUTO_OFF and survives </dev/null via O_RDWR FIFO"
-if grep -Fq "btmgmt --index 0 power on" "$BT_ADDR_LOG" \
-    && grep -Fq "btmgmt --index 0 power off" "$BT_ADDR_LOG" \
-    && grep -Fq "btmgmt --index 0 public-addr 11:22:33:44:55:66" "$BT_ADDR_LOG" \
-    && ! grep -Fq "ERROR_EALREADY" "$BT_ADDR_LOG" \
-    && ! grep -Fq "ERROR_BLUEZ566_EARLY_EOF_ON_STDIN" "$BT_ADDR_LOG"; then
-    pass "#41 P1-1/P0-3: exact MGMT sequence + zero BlueZ 5.66 stdin-EOF exits verified"
-else
-    fail "#41 P1-1/P0-3: unexpected btmgmt sequence: $(cat "$BT_ADDR_LOG")"
-fi
-# Warm boot (addr already matches): must be a no-op with zero power/public-addr calls (still under </dev/null!)
+chmod +x "${TMP_ROOT}/mock-boot-btaddr.sh"
+
+# Cold boot (changed=1, bonded BlueZ adapter dir): emits BT_ADDR_OK + BT_BDADDR_PROGRAMMED under </dev/null
 : > "$BT_ADDR_LOG"
-warm_out="$(GL_HCI_SYSFS="$BT_HCI" GL_BTMGMT_BIN="${TMP_ROOT}/mock-btmgmt-stateful.sh" GL_BT_TEST_NO_SLEEP=1 \
+sync_out="$(MOCK_BT_CHANGED=1 GL_BOOT_BIN="${TMP_ROOT}/mock-boot-btaddr.sh" GL_BT_TEST_NO_SLEEP=1 \
     sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'" </dev/null)"
-if [ -z "$warm_out" ] && ! grep -Eq "power|public-addr" "$BT_ADDR_LOG"; then
-    pass "#41 P1-1: warm boot matching BD_ADDR skips power on/off/public-addr (0 ms no-op)"
+if printf '%s\n' "$sync_out" | grep -Fq "BT_ADDR_OK: index=0 addr=11:22:33:44:55:66 changed=1" \
+    && printf '%s\n' "$sync_out" | grep -Fq "BT_BDADDR_PROGRAMMED: hci0 addr=11:22:33:44:55:66 target=11:22:33:44:55:66" \
+    && grep -Fq "greenlight-boot bt-addr --index 0 --timeout-ms 3000 11:22:33:44:55:66" "$BT_ADDR_LOG"; then
+    pass "#47/#50: cold boot invokes greenlight-boot bt-addr with bonded adapter MAC and emits BT_BDADDR_PROGRAMMED"
 else
-    fail "#41 P1-1: warm boot unexpectedly modified hci0: out='$warm_out' log='$(cat "$BT_ADDR_LOG")'"
+    fail "#47/#50: unexpected cold bt-addr output='$sync_out' log='$(cat "$BT_ADDR_LOG")'"
 fi
 
-# #41 serdev HCI_UNCONFIGURED regression (CONFIG_NVMEM=n -> hci_ti_probe -EOPNOTSUPP -> missing public-address)
-BT_UNCONF_LOG="${TMP_ROOT}/bt-unconf-calls.log"
-BT_UNCONF_STATE="${TMP_ROOT}/bt-unconf-state"
-mkdir -p "$BT_UNCONF_STATE"
-printf '1\n' > "${BT_UNCONF_STATE}/unconf"
-printf '00:00:00:00:00:00\n' > "${BT_UNCONF_STATE}/addr"
-cat > "${TMP_ROOT}/mock-btmgmt-unconf.sh" << EOF
-#!/bin/sh
-if python3 -c 'import os, select, sys; r, _, _ = select.select([0], [], [], 0); sys.exit(1 if (r and os.read(0, 1) == b"") else 0)'; then
-  :
-else
-  echo "ERROR_BLUEZ566_EARLY_EOF_ON_STDIN" >> "$BT_UNCONF_LOG"
-  exit 0
-fi
-echo "btmgmt \$*" >> "$BT_UNCONF_LOG"
-if [ "\$1" = "--index" ]; then shift 2; fi
-cmd="\$1"; shift || true
-case "\$cmd" in
-  info)
-    if [ "\$(cat "${BT_UNCONF_STATE}/unconf")" = "1" ]; then
-      echo "Reading info for index 0 failed with status 0x11 (Invalid Index)" >&2
-      exit 1
-    fi
-    addr=\$(cat "${BT_UNCONF_STATE}/addr")
-    echo "hci0: Primary controller"
-    echo "	addr \$addr version 6 manufacturer 13 class 0x000000"
-    ;;
-  config)
-    if [ "\$(cat "${BT_UNCONF_STATE}/unconf")" = "1" ]; then
-      echo "hci25393: Unconfigured controller"
-      echo "	manufacturer 13"
-      echo "	supported options: public-address"
-      echo "	missing options: public-address"
-    fi
-    ;;
-  public-addr)
-    echo "\$1" > "${BT_UNCONF_STATE}/addr"
-    echo "0" > "${BT_UNCONF_STATE}/unconf"
-    echo "hci0 Set Public Address complete"
-    ;;
-esac
-EOF
-chmod +x "${TMP_ROOT}/mock-btmgmt-unconf.sh"
-unconf_out="$(GL_HCI_SYSFS="$BT_HCI" GL_BTMGMT_BIN="${TMP_ROOT}/mock-btmgmt-unconf.sh" GL_BT_TEST_NO_SLEEP=1 \
+# Warm boot (changed=0): single call, emits BT_ADDR_OK only (no redundant BT_BDADDR_PROGRAMMED)
+: > "$BT_ADDR_LOG"
+warm_out="$(MOCK_BT_CHANGED=0 GL_BOOT_BIN="${TMP_ROOT}/mock-boot-btaddr.sh" GL_BT_TEST_NO_SLEEP=1 \
     sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'" </dev/null)"
-assert_eq "$unconf_out" "BT_BDADDR_PROGRAMMED: hci0 addr=11:22:33:44:55:66 target=11:22:33:44:55:66" "#41 serdev: sync_bt_public_addr detects HCI_UNCONFIGURED via 'btmgmt config' and programs public-addr"
-if grep -Fq "btmgmt --index 0 config" "$BT_UNCONF_LOG" \
-    && grep -Fq "btmgmt --index 0 public-addr 11:22:33:44:55:66" "$BT_UNCONF_LOG" \
-    && ! grep -Fq "power " "$BT_UNCONF_LOG" \
-    && ! grep -Fq "ERROR_BLUEZ566_EARLY_EOF_ON_STDIN" "$BT_UNCONF_LOG"; then
-    pass "#41 serdev: HCI_UNCONFIGURED path calls public-addr directly without power on/off under </dev/null"
+if printf '%s\n' "$warm_out" | grep -Fq "BT_ADDR_OK: index=0 addr=11:22:33:44:55:66 changed=0" \
+    && ! printf '%s\n' "$warm_out" | grep -Fq "BT_BDADDR_PROGRAMMED"; then
+    pass "#47/#50: warm boot matching BD_ADDR completes in single bt-addr call (changed=0)"
 else
-    fail "#41 serdev: unexpected HCI_UNCONFIGURED btmgmt sequence: $(cat "$BT_UNCONF_LOG")"
+    fail "#47/#50: unexpected warm bt-addr output='$warm_out' log='$(cat "$BT_ADDR_LOG")'"
+fi
+
+# Empty BlueZ dir fallback: derives wlan0 MAC - 1 (0C:D9:C1:8D:89:37) and passes to bt-addr
+: > "$BT_ADDR_LOG"
+fb_out="$(MOCK_BT_CHANGED=1 GL_BOOT_BIN="${TMP_ROOT}/mock-boot-btaddr.sh" GL_BT_TEST_NO_SLEEP=1 \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${TMP_ROOT}/empty-bluez' '${WLAN_ADDR_MOCK}'" </dev/null)"
+if grep -Fq "greenlight-boot bt-addr --index 0 --timeout-ms 3000 0C:D9:C1:8D:89:37" "$BT_ADDR_LOG" \
+    && printf '%s\n' "$fb_out" | grep -Fq "BT_BDADDR_PROGRAMMED: hci0 addr=0C:D9:C1:8D:89:37 target=0C:D9:C1:8D:89:37"; then
+    pass "#47/#50: empty BlueZ fallback passes wlan0 MAC - 1 to native greenlight-boot bt-addr"
+else
+    fail "#47/#50: unexpected wlan0-1 fallback output='$fb_out' log='$(cat "$BT_ADDR_LOG")'"
 fi
 
 # ---------------------------------------------------------------------------

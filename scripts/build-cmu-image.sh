@@ -5,12 +5,11 @@
 #   1. `greenlightd` (ARMv7 hard-float Rust release binary — pure DRM/KMS + zero-copy YUV420 overlay)
 #   2. `greenlight-vpu` / `greenlight-h264-shm` (in-repo C++ CODA960 VPU -> DMABUF zero-copy decoder)
 #   3. Fast-boot single-stage RAM-resident `initramfs` (uncompressed `.cpio` compressed ONCE by
-#      `CONFIG_KERNEL_LZ4=y` — carries real glibc `greenlightd`, `greenlight-boot`, `greenlight-persist`,
-#      `hostapd`, `iw`, `btattach`, `dbus-daemon`, `bluetoothd`, `btmgmt`, `bluetoothctl`, `amixer`,
-#      `aplay`, `greenlight-vpu`, `greenlight-recorder`, optional `greenlight-carplay-rx`, & offline `/init`
-#      for ZERO `/dev/sda2` wait!)
-#   4. Self-contained offline SD userspace `rootfs-a/` (for p2 `GL_SYS_A`) + `greenlight-overlay.cpio.gz`
-#      (backup camera media-ctl/v4l2-ctl/greenlight-v4l2-cam, optional post-drive STA tools, & fallback)
+#      `CONFIG_KERNEL_LZ4=y` — carries real glibc `greenlightd`, static `greenlight-boot` (with
+#      native `bt-addr`), slim `hostapd`/`dbus-daemon`/`bluetoothd`, `iw`, `amixer`, `aplay`,
+#      `greenlight-vpu`, optional `greenlight-carplay-rx`, & offline `/init` for ZERO `/dev/sda2` wait!)
+#   4. Self-contained offline SD userspace `rootfs-a/` (for p2 `GL_SYS_A`: `greenlight-persist`,
+#      `greenlight-recorder`, `glctl`, `bluetoothctl`, backup camera tools, & optional post-drive STA)
 #   5. Mainline Linux 7.3.7 LZ4 `zImage + DTB` (imx-drm KMS + imx-ldb + panel-lvds + CODA960 + CAAM TRNG + PM/GPC)
 #      and RAM-only `oc_kexec_jump-hw11.ko` soft-kexec module (ZERO flash writes!).
 #
@@ -32,12 +31,13 @@ GREENLIGHT_SYSROOT_DIR="${GREENLIGHT_SYSROOT_DIR:-${SCRATCH_DIR:-$REPO_DIR/work/
 GREENLIGHT_KEXEC_DIR="${GREENLIGHT_KEXEC_DIR:-${KEXEC_DIR:-$REPO_DIR/work/kexec}}"
 GREENLIGHT_OUT_DIR="${GREENLIGHT_OUT_DIR:-${OUT_DIR:-$REPO_DIR/dist}}"
 GREENLIGHT_BLOBS_DIR="${GREENLIGHT_BLOBS_DIR:-}"
+GREENLIGHT_BOOT_BIN="${GREENLIGHT_BOOT_BIN:-}"
 GREENLIGHT_CARPLAY_RX_BIN="${GREENLIGHT_CARPLAY_RX_BIN:-}"
 GREENLIGHT_BENCH_MODE="${GREENLIGHT_BENCH_MODE:-0}"
 GREENLIGHT_BENCH_ETH0_IP="${GREENLIGHT_BENCH_ETH0_IP:-}"
 GREENLIGHT_BENCH_ETH0_GW="${GREENLIGHT_BENCH_ETH0_GW:-}"
-GREENLIGHT_BENCH_OVERLAY_URL="${GREENLIGHT_BENCH_OVERLAY_URL:-}"
 GREENLIGHT_CMDLINE_EXTRA="${GREENLIGHT_CMDLINE_EXTRA:-}"
+GREENLIGHT_ENABLE_OPENH264="${GREENLIGHT_ENABLE_OPENH264:-0}"
 GREENLIGHT_IMAGE_TAG="${GREENLIGHT_IMAGE_TAG:-${IMAGE_TAG:-hw11}}"
 IMAGE_TAG="$GREENLIGHT_IMAGE_TAG"
 GREENLIGHT_KEXEC_MODE="${GREENLIGHT_KEXEC_MODE:-staged}"
@@ -47,6 +47,8 @@ GREENLIGHT_SYSROOT_PROFILE="${GREENLIGHT_SYSROOT_PROFILE:-bookworm}"
 GREENLIGHT_STAGE_POSTDRIVE_STA="${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}"
 INCLUDE_ETNAVIV="${INCLUDE_ETNAVIV:-1}"
 ETNAVIV_OVERLAY_DIR="${ETNAVIV_OVERLAY_DIR:-}"
+INCLUDE_SLIM_RADIO="${INCLUDE_SLIM_RADIO:-1}"
+SLIM_RADIO_OVERLAY_DIR="${SLIM_RADIO_OVERLAY_DIR:-$REPO_DIR/build/slim-radio-overlay}"
 
 GREENLIGHT_RUST_IMAGE="${GREENLIGHT_RUST_IMAGE:-greenlight-rust-armhf:latest}"
 GREENLIGHT_KERNEL_IMAGE="${GREENLIGHT_KERNEL_IMAGE:-mazda-linux6-builder:latest}"
@@ -111,16 +113,19 @@ Environment variables (defaults contain zero personal/scratch paths):
   GREENLIGHT_INITRAMFS_COMPRESS  none | gzip | xz                (default: none -> single-pass CONFIG_KERNEL_LZ4=y with zero double-compression)
   GREENLIGHT_KEXEC_MAX_BYTES     Monolithic .ko hard ceiling     (default: 12435456 = 11.86 MiB stock Linux 3.0.35 MODULES_VADDR)
   GREENLIGHT_OUT_DIR       Build artifact output dir             (default: \$REPO_DIR/dist)
-  GREENLIGHT_BLOBS_DIR     Optional dir holding libopenh264.so.7, vpu_fw_imx6q_311.bin, & optional greenlight-carplay-rx
+  GREENLIGHT_BLOBS_DIR     Optional dir holding vpu_fw_imx6q_311.bin, optional libopenh264.so.7, & optional greenlight-carplay-rx
+  GREENLIGHT_BOOT_BIN      Optional prebuilt static ARMv7 musl greenlight-boot binary (else built fresh from source)
   GREENLIGHT_CARPLAY_RX_BIN  Optional path to external ARMv7 greenlight-carplay-rx binary
   GREENLIGHT_BENCH_MODE    0 (production offline, default) | 1 (opt-in bench eth0 + telnetd:2323)
   GREENLIGHT_BENCH_ETH0_IP Optional opt-in bench eth0 CIDR       (e.g. 192.0.2.12/24; only used when BENCH_MODE=1)
   GREENLIGHT_BENCH_ETH0_GW Optional opt-in bench eth0 gateway    (e.g. 192.0.2.1; only used when BENCH_MODE=1)
-  GREENLIGHT_BENCH_OVERLAY_URL Optional opt-in bench HTTP overlay URL (only used when BENCH_MODE=1)
+  GREENLIGHT_ENABLE_OPENH264  Compile SW OpenH264 VPU fallback   (default: 0 — CODA960 HW decode only, saves 673 KiB)
   GREENLIGHT_CMDLINE_EXTRA Optional extra DTB bootargs tokens (rejected if containing control chars/quotes)
   GREENLIGHT_IMAGE_TAG     Output artifact tag                   (default: hw11)
   INCLUDE_ETNAVIV          Stage lean Mesa etnaviv GLES2 (1/0)   (default: 1)
   ETNAVIV_OVERLAY_DIR      Cached lean Mesa etnaviv overlay dir  (default: \$REPO_DIR/build/etnaviv-overlay-lean)
+  INCLUDE_SLIM_RADIO       Stage slim dbus/bluez/hostapd (1/0)   (default: 1; drops systemd/gcrypt/dw/OpenSSL deps)
+  SLIM_RADIO_OVERLAY_DIR   Cached slim radio/dbus overlay dir    (default: \$REPO_DIR/build/slim-radio-overlay)
   GREENLIGHT_RUST_IMAGE    ARMv7 Rust builder image              (default: greenlight-rust-armhf:latest)
   GREENLIGHT_KERNEL_IMAGE  ARMv7 Linux kernel builder image      (default: mazda-linux6-builder:latest)
   GREENLIGHT_KERNEL_VOL    Docker volume holding Linux 7 tree    (default: linux7-build)
@@ -166,9 +171,13 @@ check_deps() {
   echo "  GREENLIGHT_KEXEC_MAX_BYTES    = $GREENLIGHT_KEXEC_MAX_BYTES"
   echo "  GREENLIGHT_BENCH_MODE         = $GREENLIGHT_BENCH_MODE"
   echo "  GREENLIGHT_SYSROOT_PROFILE    = $GREENLIGHT_SYSROOT_PROFILE"
+  echo "  GREENLIGHT_BOOT_BIN           = ${GREENLIGHT_BOOT_BIN:-<build from source>}"
   echo "  GREENLIGHT_CARPLAY_RX_BIN     = ${GREENLIGHT_CARPLAY_RX_BIN:-<optional; auto-probe BLOBS_DIR/OUT_DIR>}"
+  echo "  GREENLIGHT_ENABLE_OPENH264    = $GREENLIGHT_ENABLE_OPENH264"
   echo "  INCLUDE_ETNAVIV               = $INCLUDE_ETNAVIV"
   echo "  ETNAVIV_OVERLAY_DIR           = $ETNAVIV_OVERLAY_DIR"
+  echo "  INCLUDE_SLIM_RADIO            = $INCLUDE_SLIM_RADIO"
+  echo "  SLIM_RADIO_OVERLAY_DIR        = $SLIM_RADIO_OVERLAY_DIR"
   echo ""
 
   case "$GREENLIGHT_SYSROOT_PROFILE" in
@@ -187,14 +196,29 @@ check_deps() {
         ;;
     esac
   fi
-  for _bval in "$GREENLIGHT_BENCH_ETH0_IP" "$GREENLIGHT_BENCH_ETH0_GW" "$GREENLIGHT_BENCH_OVERLAY_URL"; do
+  for _bval in "$GREENLIGHT_BENCH_ETH0_IP" "$GREENLIGHT_BENCH_ETH0_GW"; do
     [ -n "$_bval" ] || continue
     case "$_bval" in
       *[!A-Za-z0-9._:/+-]*)
-        report_miss "GREENLIGHT_BENCH_ETH0_*/OVERLAY_URL contains disallowed characters"
+        report_miss "GREENLIGHT_BENCH_ETH0_* contains disallowed characters"
         ;;
     esac
   done
+  case "$GREENLIGHT_ENABLE_OPENH264" in
+    0|1) ;;
+    *) report_miss "GREENLIGHT_ENABLE_OPENH264=$GREENLIGHT_ENABLE_OPENH264 (expected 0 or 1)" ;;
+  esac
+  case "$INCLUDE_SLIM_RADIO" in
+    0|1) ;;
+    *) report_miss "INCLUDE_SLIM_RADIO=$INCLUDE_SLIM_RADIO (expected 0 or 1)" ;;
+  esac
+  if [ -n "$GREENLIGHT_BOOT_BIN" ]; then
+    if [ -f "$GREENLIGHT_BOOT_BIN" ] && [ ! -L "$GREENLIGHT_BOOT_BIN" ]; then
+      report_ok "greenlight-boot: $GREENLIGHT_BOOT_BIN"
+    else
+      report_miss "greenlight-boot: $GREENLIGHT_BOOT_BIN (must be an existing regular file)"
+    fi
+  fi
   if [ -n "$GREENLIGHT_CARPLAY_RX_BIN" ]; then
     if [ -f "$GREENLIGHT_CARPLAY_RX_BIN" ] && [ ! -L "$GREENLIGHT_CARPLAY_RX_BIN" ]; then
       report_ok "carplay-rx: $GREENLIGHT_CARPLAY_RX_BIN"
@@ -249,13 +273,11 @@ check_deps() {
     "board/mazda-gen1/atod-calibration.json" \
     "board/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch" \
     "board/mazda-gen1/patches/0006-arm-compressed-inplace-0x38000000.patch" \
-    "board/mazda-gen1/patches/0007-bluetooth-hci-ldisc-ti-set-bdaddr.patch" \
     "board/mazda-gen1/patches/0008-bluetooth-hci-ll-fast-baud-fw-download.patch" \
     "board/mazda-gen1/init/init" \
     "board/mazda-gen1/init/lib-runtime.sh" \
     "board/mazda-gen1/init/supervise.sh" \
-    "board/mazda-gen1/init/settle-boot.sh" \
-    "board/mazda-gen1/init/bt-fast-connect.sh"; do
+    "board/mazda-gen1/init/settle-boot.sh"; do
     if [ -f "$REPO_DIR/$rel" ]; then
       report_ok "board: $rel"
     else
@@ -277,7 +299,6 @@ check_deps() {
     "arm-tools/rootfs/usr/sbin/hostapd" \
     "initramfs.cpio.gz" \
     "wl128x-fw5/wl128x-fw-5-mr.bin" \
-    "wl128x-fw5/wl128x-fw-5-sr.bin" \
     "cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin" \
     "cmu-bins/lib/firmware/TI128x_INIT.bts" \
     "sdma-imx6q.bin" \
@@ -290,14 +311,16 @@ check_deps() {
     fi
   done
 
-  local codec_hdr=""
-  if [ -d "$GREENLIGHT_SYSROOT_DIR" ]; then
-    codec_hdr="$(find "$GREENLIGHT_SYSROOT_DIR" -maxdepth 6 -name codec_api.h 2>/dev/null | head -n 1 || true)"
-  fi
-  if [ -n "$codec_hdr" ]; then
-    report_ok "openh264 header: $codec_hdr"
-  else
-    report_miss "openh264 header: codec_api.h under $GREENLIGHT_SYSROOT_DIR (required for greenlight-vpu)"
+  if [ "$GREENLIGHT_ENABLE_OPENH264" = "1" ]; then
+    local codec_hdr=""
+    if [ -d "$GREENLIGHT_SYSROOT_DIR" ]; then
+      codec_hdr="$(find "$GREENLIGHT_SYSROOT_DIR" -maxdepth 6 -name codec_api.h 2>/dev/null | head -n 1 || true)"
+    fi
+    if [ -n "$codec_hdr" ]; then
+      report_ok "openh264 header: $codec_hdr"
+    else
+      report_miss "openh264 header: codec_api.h under $GREENLIGHT_SYSROOT_DIR (required when GREENLIGHT_ENABLE_OPENH264=1)"
+    fi
   fi
 
   echo "-- Soft-kexec trampoline sources (mode: $GREENLIGHT_KEXEC_MODE) --"
@@ -323,8 +346,11 @@ check_deps() {
   fi
 
   echo "-- Prebuilt runtime blobs (GREENLIGHT_BLOBS_DIR or GREENLIGHT_OUT_DIR) --"
-  local blob
-  for blob in "libopenh264.so.7" "vpu_fw_imx6q_311.bin"; do
+  local blob req_blobs=("vpu_fw_imx6q_311.bin")
+  if [ "$GREENLIGHT_ENABLE_OPENH264" = "1" ]; then
+    req_blobs+=("libopenh264.so.7")
+  fi
+  for blob in "${req_blobs[@]}"; do
     if [ -n "$GREENLIGHT_BLOBS_DIR" ] && [ -f "$GREENLIGHT_BLOBS_DIR/$blob" ]; then
       report_ok "blob: $GREENLIGHT_BLOBS_DIR/$blob"
     elif [ -f "$GREENLIGHT_OUT_DIR/$blob" ]; then
@@ -350,13 +376,27 @@ fi
 
 mkdir -p "$GREENLIGHT_OUT_DIR"
 if [ -n "$GREENLIGHT_BLOBS_DIR" ]; then
-  for blob in libopenh264.so.7 vpu_fw_imx6q_311.bin libstdc++.so.6 libssl.so.3; do
+  blob_list=(vpu_fw_imx6q_311.bin libstdc++.so.6 libssl.so.3)
+  [ "$GREENLIGHT_ENABLE_OPENH264" = "1" ] && blob_list+=(libopenh264.so.7)
+  for blob in "${blob_list[@]}"; do
     src_blob="$GREENLIGHT_BLOBS_DIR/$blob"
     dst_blob="$GREENLIGHT_OUT_DIR/$blob"
     if [ -f "$src_blob" ] && ! [ "$src_blob" -ef "$dst_blob" ]; then
       cp -f "$src_blob" "$dst_blob"
     fi
   done
+fi
+
+# Stage optional prebuilt static ARMv7 musl greenlight-boot (else built fresh from source in [1/3])
+GREENLIGHT_BOOT_PREBUILT=0
+if [ -n "$GREENLIGHT_BOOT_BIN" ]; then
+  dst_boot="$GREENLIGHT_OUT_DIR/greenlight-boot"
+  if ! [ "$GREENLIGHT_BOOT_BIN" -ef "$dst_boot" ]; then
+    cp -f "$GREENLIGHT_BOOT_BIN" "$dst_boot"
+  fi
+  chmod 755 "$dst_boot"
+  GREENLIGHT_BOOT_PREBUILT=1
+  echo "Staged prebuilt greenlight-boot binary: $GREENLIGHT_BOOT_BIN"
 fi
 
 # Stage optional external out-of-repo CarPlay receiver binary (never committed to git)
@@ -399,6 +439,19 @@ if [ "$INCLUDE_ETNAVIV" = "1" ]; then
   DOCKER_EXTRA_ARGS+=(-v "$ETNAVIV_OVERLAY_DIR:/etnaviv:ro")
 fi
 
+if [ "$INCLUDE_SLIM_RADIO" = "1" ]; then
+  if [ ! -f "$SLIM_RADIO_OVERLAY_DIR/usr/bin/dbus-daemon" ] || \
+     [ ! -f "$SLIM_RADIO_OVERLAY_DIR/lib/arm-linux-gnueabihf/libdbus-1.so.3" ] || \
+     [ ! -f "$SLIM_RADIO_OVERLAY_DIR/usr/libexec/bluetooth/bluetoothd" ] || \
+     [ ! -f "$SLIM_RADIO_OVERLAY_DIR/usr/sbin/hostapd" ]; then
+    echo "=== [0b/3] Building slim dbus/bluetoothd/hostapd userspace overlay at $SLIM_RADIO_OVERLAY_DIR ==="
+    "$REPO_DIR/scripts/build-slim-radio-userspace.sh" --out "$SLIM_RADIO_OVERLAY_DIR"
+  else
+    echo "=== [0b/3] Reusing cached slim dbus/bluetoothd/hostapd overlay at $SLIM_RADIO_OVERLAY_DIR ==="
+  fi
+  DOCKER_EXTRA_ARGS+=(-v "$SLIM_RADIO_OVERLAY_DIR:/slim-radio:ro")
+fi
+
 echo "=== [1/3] Building ARMv7 Rust greenlightd + greenlight-boot + greenlight-persist + recorder + C++ greenlight-vpu ==="
 docker run --rm \
   -v "$REPO_DIR:/work" \
@@ -407,35 +460,50 @@ docker run --rm \
   -v "$GREENLIGHT_CARGO_REG_VOL:/usr/local/cargo/registry" \
   -v "$GREENLIGHT_CARGO_GIT_VOL:/usr/local/cargo/git" \
   -e GREENLIGHT_STAGE_POSTDRIVE_STA="$GREENLIGHT_STAGE_POSTDRIVE_STA" \
+  -e GREENLIGHT_ENABLE_OPENH264="$GREENLIGHT_ENABLE_OPENH264" \
+  -e GREENLIGHT_BOOT_PREBUILT="$GREENLIGHT_BOOT_PREBUILT" \
   -w /work \
   "$GREENLIGHT_RUST_IMAGE" bash -c '
 set -euo pipefail
-cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon -p greenlight-persist -p greenlight-recorder -p greenlight-boot
+cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon -p greenlight-persist -p greenlight-recorder
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlightd /preview/greenlightd-live
 cp -f target/armv7-unknown-linux-gnueabihf/release/glctl /preview/glctl
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-persist /preview/greenlight-persist
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-recorder /preview/greenlight-recorder
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-replay /preview/greenlight-replay
-cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-boot /preview/greenlight-boot-gnu
 if [ "${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}" = "1" ]; then
   cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-sync --bin greenlight-sync
   cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-hal-mazda-gen1 --bin greenlight-mazda-atod
   cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-sync /preview/greenlight-sync
   cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-mazda-atod /preview/greenlight-mazda-atod
 fi
-if rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
+rm -f /preview/greenlight-boot-gnu
+if [ "${GREENLIGHT_BOOT_PREBUILT:-0}" = "1" ]; then
+  echo "Using explicitly staged prebuilt /preview/greenlight-boot (skipping source rebuild)"
+elif rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
   cargo build --release --target armv7-unknown-linux-musleabihf -p greenlight-boot
   cp -f target/armv7-unknown-linux-musleabihf/release/greenlight-boot /preview/greenlight-boot
+else
+  cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-boot
+  cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-boot /preview/greenlight-boot
 fi
 
-INC=$(dirname $(dirname $(find /scratch /usr -name codec_api.h 2>/dev/null | head -n 1)))
-arm-linux-gnueabihf-g++ -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
-  -Wall -Wextra -I"$INC" \
-  tools/greenlight-vpu/greenlight_vpu.cpp \
-  -o /preview/greenlight-h264-shm \
-  -L/preview -l:libopenh264.so.7 -lpthread
-cp -f /preview/greenlight-h264-shm /preview/greenlight-vpu
-ls -lh /preview/greenlightd-live /preview/glctl /preview/greenlight-persist /preview/greenlight-boot-gnu /preview/greenlight-vpu /preview/greenlight-recorder /preview/greenlight-replay
+rm -f /preview/greenlight-h264-shm
+if [ "${GREENLIGHT_ENABLE_OPENH264:-0}" = "1" ]; then
+  INC=$(dirname $(dirname $(find /scratch /usr -name codec_api.h 2>/dev/null | head -n 1)))
+  arm-linux-gnueabihf-g++ -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+    -fno-exceptions -fno-rtti -Wall -Wextra -DGL_ENABLE_OPENH264=1 -I"$INC" \
+    tools/greenlight-vpu/greenlight_vpu.cpp \
+    -o /preview/greenlight-vpu \
+    -L/preview -l:libopenh264.so.7 -lpthread
+else
+  arm-linux-gnueabihf-g++ -Os -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+    -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections -Wall -Wextra \
+    tools/greenlight-vpu/greenlight_vpu.cpp \
+    -o /preview/greenlight-vpu \
+    -lpthread
+fi
+ls -lh /preview/greenlightd-live /preview/glctl /preview/greenlight-persist /preview/greenlight-boot /preview/greenlight-vpu /preview/greenlight-recorder /preview/greenlight-replay
 '
 
 KEXEC_MOUNT_DIR="$REPO_DIR/board/mazda-gen1/kexec"
@@ -453,6 +521,7 @@ docker run --rm \
   "${DOCKER_EXTRA_ARGS[@]}" \
   -e IMAGE_TAG="$IMAGE_TAG" \
   -e INCLUDE_ETNAVIV="$INCLUDE_ETNAVIV" \
+  -e INCLUDE_SLIM_RADIO="$INCLUDE_SLIM_RADIO" \
   -e GREENLIGHT_SYSROOT_PROFILE="$GREENLIGHT_SYSROOT_PROFILE" \
   -e GREENLIGHT_STAGE_POSTDRIVE_STA="$GREENLIGHT_STAGE_POSTDRIVE_STA" \
   -e GREENLIGHT_KEXEC_MODE="$GREENLIGHT_KEXEC_MODE" \
@@ -461,8 +530,8 @@ docker run --rm \
   -e GREENLIGHT_BENCH_MODE="$GREENLIGHT_BENCH_MODE" \
   -e GREENLIGHT_BENCH_ETH0_IP="$GREENLIGHT_BENCH_ETH0_IP" \
   -e GREENLIGHT_BENCH_ETH0_GW="$GREENLIGHT_BENCH_ETH0_GW" \
-  -e GREENLIGHT_BENCH_OVERLAY_URL="$GREENLIGHT_BENCH_OVERLAY_URL" \
   -e GREENLIGHT_CMDLINE_EXTRA="$GREENLIGHT_CMDLINE_EXTRA" \
+  -e GREENLIGHT_ENABLE_OPENH264="$GREENLIGHT_ENABLE_OPENH264" \
   "$GREENLIGHT_KERNEL_IMAGE" bash -c '
 set -euo pipefail
 ROOT=/scratch/arm-tools/rootfs
@@ -472,11 +541,25 @@ OVL=/tmp/ovl-stage
 rm -rf "$OVL"
 mkdir -p "$OVL"/{usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share/greenlight/assets,lib/arm-linux-gnueabihf,usr/lib/arm-linux-gnueabihf,etc/dbus-1/system.d}
 
-for b in usr/bin/amixer usr/bin/aplay usr/bin/bluetoothctl usr/bin/btmgmt usr/bin/btattach \
+for b in usr/bin/amixer usr/bin/aplay usr/bin/bluetoothctl \
          usr/bin/media-ctl usr/bin/v4l2-ctl usr/bin/dbus-daemon usr/bin/iw \
          usr/sbin/hostapd usr/sbin/wpa_supplicant usr/libexec/bluetooth/bluetoothd; do
   [ -f "$ROOT/$b" ] && cp -L "$ROOT/$b" "$OVL/$b" && chmod 755 "$OVL/$b"
 done
+
+# Overlay slim cross-built dbus-daemon, libdbus-1, bluetoothd, and CONFIG_TLS=internal hostapd (#50)
+# so neither initramfs nor rootfs-a pulls libsystemd/libgcrypt/libzstd/liblz4/libdw/libnl-route!
+if [ "${INCLUDE_SLIM_RADIO:-1}" = "1" ]; then
+  for sb in usr/bin/dbus-daemon usr/libexec/bluetooth/bluetoothd usr/sbin/hostapd lib/arm-linux-gnueabihf/libdbus-1.so.3; do
+    if [ ! -f "/slim-radio/$sb" ]; then
+      echo "ERROR: INCLUDE_SLIM_RADIO=1 but /slim-radio/$sb is missing!" >&2
+      exit 1
+    fi
+    cp -f "/slim-radio/$sb" "$OVL/$sb"
+    chmod 755 "$OVL/$sb"
+  done
+  echo "Applied slim radio/dbus overlay to sysroot stage (zero systemd/gcrypt/dw/OpenSSL in dbus/bluez/hostapd)"
+fi
 
 # Optional Post-1.0 (#4) STA Firewall + HTTPS OTA userspace staging (strictly opt-in; default OFF!)
 # Uses jailed sysroot symlink resolution in Python so absolute symlinks inside $ROOT
@@ -694,7 +777,7 @@ chmod 755 "$OVL/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
 ln -sf /lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 "$OVL/lib/ld-linux-armhf.so.3"
 
 if [ "${GREENLIGHT_SYSROOT_PROFILE:-bookworm}" = "trixie" ]; then
-  [ -f "/preview/libopenh264.so.7" ] && cp -f "/preview/libopenh264.so.7" "$OVL/lib/arm-linux-gnueabihf/libopenh264.so.7" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/libopenh264.so.7"
+  [ "${GREENLIGHT_ENABLE_OPENH264:-0}" = "1" ] && [ -f "/preview/libopenh264.so.7" ] && cp -f "/preview/libopenh264.so.7" "$OVL/lib/arm-linux-gnueabihf/libopenh264.so.7" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/libopenh264.so.7"
   for lib in libstdc++.so.6 libssl.so.3; do
     for d in "$ROOT/usr/lib/arm-linux-gnueabihf" "$ROOT/lib/arm-linux-gnueabihf" "/preview"; do
       if [ -e "$d/$lib" ]; then
@@ -705,7 +788,9 @@ if [ "${GREENLIGHT_SYSROOT_PROFILE:-bookworm}" = "trixie" ]; then
   done
   [ -f "$ROOT/etc/greenlight-sysroot-profile" ] && mkdir -p "$OVL/etc" && cp -f "$ROOT/etc/greenlight-sysroot-profile" "$OVL/etc/greenlight-sysroot-profile"
 else
-  for lib in libopenh264.so.7 libstdc++.so.6 libssl.so.3; do
+  ovl_libs=(libstdc++.so.6 libssl.so.3)
+  [ "${GREENLIGHT_ENABLE_OPENH264:-0}" = "1" ] && ovl_libs+=(libopenh264.so.7)
+  for lib in "${ovl_libs[@]}"; do
     [ -f "/preview/$lib" ] && cp -f "/preview/$lib" "$OVL/lib/arm-linux-gnueabihf/$lib" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$lib"
   done
 fi
@@ -715,8 +800,6 @@ done
 [ -f "$OVL/usr/bin/greenlight-vpu" ] && ln -sf greenlight-vpu "$OVL/usr/bin/greenlight-h264-shm"
 if [ -f /preview/greenlight-boot ]; then
   cp -f /preview/greenlight-boot "$OVL/usr/bin/greenlight-boot" && chmod 755 "$OVL/usr/bin/greenlight-boot"
-elif [ -f /preview/greenlight-boot-gnu ]; then
-  cp -f /preview/greenlight-boot-gnu "$OVL/usr/bin/greenlight-boot" && chmod 755 "$OVL/usr/bin/greenlight-boot"
 fi
 
 for extra in libnss_files.so.2 libnss_dns.so.2; do
@@ -949,9 +1032,7 @@ fi
 printf "schema=1\nimage_tag=%s\n" "$IMAGE_TAG" > "$OVL/etc/greenlight-sysroot"
 chmod -R a+rX "$OVL/usr/share" "$OVL/etc/dbus-1" "$OVL/etc/greenlight-sysroot"
 
-# Emit backwards-compatible complete greenlight-overlay.cpio.gz (offline CMUBOOT fallback & opt-in bench HTTP)
-(cd "$OVL" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > /preview/greenlight-overlay.cpio.gz)
-ls -lh /preview/greenlight-overlay.cpio.gz
+rm -f /preview/greenlight-overlay.cpio.gz
 
 # --- B. Single-stage RAM-resident initramfs (ZERO /dev/sda2 wait for display, VPU, Wi-Fi AP, BT, Audio & CarPlay!) ---
 STAGE=/tmp/initramfs-stage
@@ -962,12 +1043,11 @@ ln -sf /run/dbus "$STAGE/var/run/dbus"
 mkdir -p /tmp/base-ir
 gzip -dc /scratch/initramfs.cpio.gz | (cd /tmp/base-ir && cpio -id >/dev/null 2>&1)
 cp -a /tmp/base-ir/bin/busybox "$STAGE/bin/busybox"
-[ -f /tmp/base-ir/bin/catplay_mfi ] && cp -a /tmp/base-ir/bin/catplay_mfi "$STAGE/bin/catplay_mfi" && chmod 755 "$STAGE/bin/catplay_mfi"
 chmod 755 "$STAGE/bin/busybox"
 
 for app in sh ash ls cat echo printf date mount umount mkdir rm cp mv chmod chown ln sleep usleep \
            dmesg ps kill killall pidof grep head tail sed awk tr cut wc sort uniq sync dd hwclock \
-           timeout touch stat readlink basename dirname env mktemp mkfifo test \
+           timeout touch stat readlink basename dirname env mktemp test \
            ip ifconfig route ping udhcpd telnetd wget gunzip gzip zcat cpio httpd \
            uname devmem i2cdetect i2cget i2cset i2cdump poweroff reboot mknod df free top seq find strings xargs od; do
   ln -sf busybox "$STAGE/bin/$app"
@@ -1002,31 +1082,20 @@ done
 
 cp -f /preview/greenlightd-live "$STAGE/bin/greenlightd"
 chmod 755 "$STAGE/bin/greenlightd"
-if [ -f /preview/greenlight-persist ]; then
-  cp -f /preview/greenlight-persist "$STAGE/bin/greenlight-persist"
-  chmod 755 "$STAGE/bin/greenlight-persist"
-fi
 if [ -f /preview/greenlight-boot ]; then
   cp -f /preview/greenlight-boot "$STAGE/bin/greenlight-boot"
   chmod 755 "$STAGE/bin/greenlight-boot"
-elif [ -f /preview/greenlight-boot-gnu ]; then
-  cp -f /preview/greenlight-boot-gnu "$STAGE/bin/greenlight-boot"
-  chmod 755 "$STAGE/bin/greenlight-boot"
 fi
 
-# Stage RAM-resident radio, Bluetooth, VPU, Audio, Recorder & optional CarPlay receiver into initramfs (#41)
-# so Wi-Fi AP, BlueZ, CODA960 VPU pre-warm, ALSA, and CarPlay launch at T=0 with ZERO /dev/sda2 wait!
+# Stage lean T=0 RAM-resident radio, Bluetooth, VPU, Audio & optional CarPlay receiver into initramfs (#41/#50)
+# Non-T=0 tools (greenlight-persist, greenlight-recorder, bluetoothctl, btmgmt, glctl) stay in GL_SYS_A rootfs-a.
 for ram_bin in \
   usr/sbin/hostapd \
-  usr/bin/btattach \
   usr/bin/dbus-daemon \
   usr/libexec/bluetooth/bluetoothd \
-  usr/bin/btmgmt \
-  usr/bin/bluetoothctl \
   usr/bin/amixer \
   usr/bin/aplay \
-  usr/bin/greenlight-vpu \
-  usr/bin/greenlight-recorder; do
+  usr/bin/greenlight-vpu; do
   if [ ! -f "$OVL/$ram_bin" ]; then
     echo "ERROR: Fast-boot RAM-resident initramfs missing required binary $ram_bin in overlay!" >&2
     exit 1
@@ -1057,9 +1126,16 @@ if [ -d "$OVL/usr/share/dbus-1" ]; then
   mkdir -p "$STAGE/usr/share/dbus-1"
   cp -a "$OVL/usr/share/dbus-1/." "$STAGE/usr/share/dbus-1/"
 fi
+if [ "${INCLUDE_SLIM_RADIO:-1}" = "1" ]; then
+  cp -f /slim-radio/lib/arm-linux-gnueabihf/libdbus-1.so.3 "$STAGE/lib/arm-linux-gnueabihf/libdbus-1.so.3"
+  chmod 755 "$STAGE/lib/arm-linux-gnueabihf/libdbus-1.so.3"
+fi
 if [ -d "$OVL/usr/share/alsa" ]; then
-  mkdir -p "$STAGE/usr/share/alsa"
-  cp -a "$OVL/usr/share/alsa/." "$STAGE/usr/share/alsa/"
+  # Stage minimal ALSA confs (alsa.conf + aliases + pcm) in T=0 initramfs; full cards/ stays in GL_SYS_A (-160 KiB)
+  mkdir -p "$STAGE/usr/share/alsa/cards" "$STAGE/usr/share/alsa/pcm"
+  [ -f "$OVL/usr/share/alsa/alsa.conf" ] && cp -f "$OVL/usr/share/alsa/alsa.conf" "$STAGE/usr/share/alsa/alsa.conf"
+  [ -f "$OVL/usr/share/alsa/cards/aliases.conf" ] && cp -f "$OVL/usr/share/alsa/cards/aliases.conf" "$STAGE/usr/share/alsa/cards/aliases.conf"
+  [ -d "$OVL/usr/share/alsa/pcm" ] && cp -a "$OVL/usr/share/alsa/pcm/." "$STAGE/usr/share/alsa/pcm/"
 fi
 if [ -d "$OVL/usr/share/greenlight/assets" ]; then
   cp -a "$OVL/usr/share/greenlight/assets/." "$STAGE/usr/share/greenlight/assets/"
@@ -1287,6 +1363,14 @@ if missing_libs:
     raise SystemExit("ERROR: Unresolved DT_NEEDED in single-stage initramfs: " + " ".join(sorted(set(missing_libs))))
 if missing_vers:
     raise SystemExit("ERROR: Unresolved ELF VERNEED symbol versions in single-stage initramfs: " + " ".join(sorted(set(missing_vers))))
+if os.environ.get("INCLUDE_SLIM_RADIO", "1") == "1":
+    forbidden_slim = ("libsystemd", "libgcrypt", "libgpg-error", "libzstd", "liblz4", "libdw", "libelf", "libnl-route", "libreadline", "libtinfo")
+    leaked = [
+        os.path.basename(e) for e in elfs
+        if any(os.path.basename(e).startswith(pfx) for pfx in forbidden_slim)
+    ]
+    if leaked:
+        raise SystemExit("ERROR: Slim radio gate violated — bloated transitive libs leaked into initramfs: " + " ".join(sorted(set(leaked))))
 print(f"T=0 RAM initramfs ELF closure PASS ({len(elfs)} ELFs, +{copied_libs} transitive libs, stripped={stripped_count}, saved={saved_bytes // 1024} KiB, 0 missing DT_NEEDED, 0 VERNEED mismatches)")
 PYEOF
 
@@ -1313,9 +1397,8 @@ hosts: files
 EOF
 fi
 
-# Runtime firmware (WL1285Q Wi-Fi/BT, CODA960 v3.1.1 VPU, SDMA, regdb)
+# Runtime firmware (WL1285Q MR Wi-Fi + 2017 automotive BT, CODA960 v3.1.1 VPU, SDMA, regdb)
 cp -f /scratch/wl128x-fw5/wl128x-fw-5-mr.bin "$STAGE/lib/firmware/ti-connectivity/"
-cp -f /scratch/wl128x-fw5/wl128x-fw-5-sr.bin "$STAGE/lib/firmware/ti-connectivity/"
 cp -f /scratch/cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl1271-nvs.bin"
 ln -sf wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl128x-nvs.bin"
 cp -f /scratch/cmu-bins/lib/firmware/TI128x_INIT.bts "$STAGE/lib/firmware/ti-connectivity/TI128x_INIT.bts"
@@ -1342,7 +1425,7 @@ touch "$STAGE/var/lib/misc/udhcpd.leases"
 # Install modular offline /init and runtime supervision/settle/fast-connect helpers
 cp -f /gl/board/mazda-gen1/init/init "$STAGE/init"
 chmod 755 "$STAGE/init"
-for helper in lib-runtime.sh supervise.sh settle-boot.sh bt-fast-connect.sh; do
+for helper in lib-runtime.sh supervise.sh settle-boot.sh; do
   cp -f "/gl/board/mazda-gen1/init/$helper" "$STAGE/etc/greenlight/init/$helper"
   chmod 755 "$STAGE/etc/greenlight/init/$helper"
 done
@@ -1487,12 +1570,11 @@ ROOTFS_HYGIENE_PYEOF
 cp -f /gl/board/mazda-gen1/imx6q-mazda-cmu.dts /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts
 cd /build/linux
 
-# Idempotently apply fast-boot, zero-copy kexec, & TI BT patches (0005-0008) and fail-closed verify!
+# Idempotently apply fast-boot, zero-copy kexec, & TI serdev BT patches (0005, 0006, 0008) and fail-closed verify!
 # Note: GNU patch requires `-R -f` (--force) so unpatched trees return non-zero instead of prompting/flipping.
 for kpatch in \
   /gl/board/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch \
   /gl/board/mazda-gen1/patches/0006-arm-compressed-inplace-0x38000000.patch \
-  /gl/board/mazda-gen1/patches/0007-bluetooth-hci-ldisc-ti-set-bdaddr.patch \
   /gl/board/mazda-gen1/patches/0008-bluetooth-hci-ll-fast-baud-fw-download.patch; do
   if patch -p1 -R -f --fuzz=0 --dry-run --silent < "$kpatch" >/dev/null 2>&1; then
     echo "Kernel patch already applied: $(basename "$kpatch")"
@@ -1504,7 +1586,6 @@ done
 grep -Fq "usleep_range(5000, 10000);" drivers/net/wireless/ti/wl12xx/main.c || { echo "PATCH_GATE_VIOLATION: 0005 wl12xx/main.c marker missing!" >&2; exit 1; }
 grep -Fq "#define WL1271_POWER_ON_SLEEP 80" drivers/net/wireless/ti/wlcore/wlcore_i.h || { echo "PATCH_GATE_VIOLATION: 0005 wlcore_i.h marker missing!" >&2; exit 1; }
 grep -Eq "cmp[[:space:]]+r0,[[:space:]]*#0x38000000" arch/arm/boot/compressed/head.S || { echo "PATCH_GATE_VIOLATION: 0006 head.S 0x38000000 marker missing!" >&2; exit 1; }
-grep -Fq "hci_ti_ldisc_set_bdaddr" drivers/bluetooth/hci_ldisc.c || { echo "PATCH_GATE_VIOLATION: 0007 hci_ldisc.c TI set_bdaddr marker missing!" >&2; exit 1; }
 grep -Fq "ll_write_bdaddr_raw" drivers/bluetooth/hci_ll.c || { echo "PATCH_GATE_VIOLATION: 0008 hci_ll.c fast-baud/bdaddr marker missing!" >&2; exit 1; }
 
 # Preserve any existing .config so a failed Kconfig gate never leaves a polluted .config behind.
@@ -1732,7 +1813,6 @@ if [ "${GREENLIGHT_BENCH_MODE:-0}" = "1" ]; then
   NEW_BOOTARGS="${NEW_BOOTARGS} greenlight.bench=1 greenlight.telnet=1"
   [ -n "${GREENLIGHT_BENCH_ETH0_IP:-}" ] && NEW_BOOTARGS="${NEW_BOOTARGS} greenlight.bench_ip=${GREENLIGHT_BENCH_ETH0_IP}"
   [ -n "${GREENLIGHT_BENCH_ETH0_GW:-}" ] && NEW_BOOTARGS="${NEW_BOOTARGS} greenlight.bench_gw=${GREENLIGHT_BENCH_ETH0_GW}"
-  [ -n "${GREENLIGHT_BENCH_OVERLAY_URL:-}" ] && NEW_BOOTARGS="${NEW_BOOTARGS} greenlight.overlay_url=${GREENLIGHT_BENCH_OVERLAY_URL}"
 fi
 if [ -n "${GREENLIGHT_CMDLINE_EXTRA:-}" ]; then
   NEW_BOOTARGS="${NEW_BOOTARGS} ${GREENLIGHT_CMDLINE_EXTRA}"
@@ -1807,6 +1887,73 @@ if [ "${GREENLIGHT_KEXEC_MODE:-staged}" = "embedded" ] || [ "${GREENLIGHT_KEXEC_
   fi
   BUILT_ARTIFACTS=("/preview/oc_kexec_greenlight-${IMAGE_TAG}.ko" "${BUILT_ARTIFACTS[@]}")
 fi
+
+# Emit per-component size treemap (Kernel raw + Initramfs raw by subsystem + compressed zImage-dtb vs 17.0 MiB target)
+python3 - "$STAGE" /build/linux/arch/arm/boot/Image /build/linux/usr/initramfs_data.o "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb" << "TREEMAP_PYEOF"
+import os, sys
+from collections import defaultdict
+
+stage, img_path, ir_obj, zimg_path = sys.argv[1:5]
+img_sz = os.path.getsize(img_path)
+ir_obj_sz = os.path.getsize(ir_obj) if os.path.exists(ir_obj) else 0
+kern_raw = max(0, img_sz - ir_obj_sz)
+zimg_sz = os.path.getsize(zimg_path)
+
+buckets = defaultdict(int)
+seen_inodes = set()
+top_files = []
+for dp, _, files in os.walk(stage):
+    for fn in files:
+        p = os.path.join(dp, fn)
+        if os.path.islink(p) or not os.path.isfile(p):
+            continue
+        st = os.stat(p)
+        ino = (st.st_dev, st.st_ino)
+        if ino in seen_inodes:
+            continue
+        seen_inodes.add(ino)
+        sz = st.st_size
+        rel = os.path.relpath(p, stage)
+        top_files.append((sz, rel))
+        if rel.startswith("usr/lib/arm-linux-gnueabihf/dri/") or any(k in fn for k in ("libEGL", "libGLES", "libgbm", "libglapi", "libgallium", "libdrm", "libexpat")):
+            buckets["Mesa + DRM (etnaviv)"] += sz
+        elif fn == "greenlightd":
+            buckets["greenlightd (Kodo)"] += sz
+        elif fn == "greenlight-carplay-rx":
+            buckets["greenlight-carplay-rx"] += sz
+        elif fn in ("libcrypto.so.3", "libssl.so.3"):
+            buckets["OpenSSL (crypto+ssl)"] += sz
+        elif fn in ("hostapd", "iw") or fn.startswith("libnl-"):
+            buckets["Wi-Fi AP (hostapd+iw+libnl)"] += sz
+        elif fn in ("dbus-daemon", "bluetoothd", "btmgmt") or any(fn.startswith(k) for k in ("libdbus", "libglib", "libpcre2", "libsystemd", "libgcrypt", "libgpg-error", "libzstd", "liblz4", "libdw", "libelf", "libreadline", "libtinfo", "libcap", "liblzma")):
+            buckets["BT + D-Bus (+transitive)"] += sz
+        elif fn.startswith("libstdc++"):
+            buckets["libstdc++"] += sz
+        elif fn == "busybox":
+            buckets["BusyBox"] += sz
+        elif fn in ("greenlight-boot", "greenlight-vpu"):
+            buckets["greenlight-boot + vpu"] += sz
+        elif rel.startswith("lib/firmware/"):
+            buckets["Firmware (WL1285/VPU/SDMA)"] += sz
+        elif fn in ("amixer", "aplay") or fn.startswith("libasound") or rel.startswith("usr/share/alsa"):
+            buckets["Audio (ALSA)"] += sz
+        elif fn.startswith(("libc.so", "libm.so", "ld-linux", "libgcc_s", "libnss_", "libresolv", "libpthread", "libdl", "librt")):
+            buckets["glibc + runtime"] += sz
+        else:
+            buckets["Other"] += sz
+
+ir_raw = sum(buckets.values())
+print("=== Phase 1.5 Per-Component Footprint Breakdown ===")
+print(f"  Kernel raw (Image - initramfs):   {kern_raw/1048576:6.2f} MiB")
+print(f"  Initramfs raw (unique inodes):    {ir_raw/1048576:6.2f} MiB")
+for name, sz in sorted(buckets.items(), key=lambda x: -x[1]):
+    print(f"    - {name:28s}  {sz/1048576:6.2f} MiB ({sz/1024:7.1f} KiB)")
+top_files.sort(reverse=True)
+print("  Top 10 largest initramfs files:")
+for sz, rel in top_files[:10]:
+    print(f"    * {sz/1024:7.1f} KiB  {rel}")
+print(f"  FINAL zImage-dtb (compressed):    {zimg_sz/1048576:6.2f} MiB  (delta vs 17.0 MiB target: {(zimg_sz - 17*1048576)/1048576:+.2f} MiB; vs 18.05 MiB /dev/ffx00 tail: {(zimg_sz - 18.05*1048576)/1048576:+.2f} MiB)")
+TREEMAP_PYEOF
 
 ls -lh "${BUILT_ARTIFACTS[@]}"
 '

@@ -10,12 +10,10 @@
 
 GL_BENCH=0
 GL_TELNET=0
-GL_BENCH_OVERLAY=0
 GL_BENCH_GPS=0
 GL_VERBOSE=0
 GL_SLOT="a"
 GL_TZ_CMDLINE=""
-GL_OVERLAY_URL=""
 GL_BENCH_IP=""
 GL_BENCH_GW=""
 
@@ -85,25 +83,6 @@ validate_ipv4_cidr() {
     validate_ipv4 "$ip_part"
 }
 
-validate_http_url() {
-    url="$1"
-    [ -n "$url" ] || return 1
-    [ "${#url}" -le 256 ] || return 1
-    case "$url" in
-        http://*|https://*)
-            ;;
-        *)
-            return 1
-            ;;
-    esac
-    case "$url" in
-        *[!A-Za-z0-9._:/+-]*)
-            return 1
-            ;;
-    esac
-    return 0
-}
-
 validate_bt_mac() {
     mac="$1"
     [ "${#mac}" -eq 17 ] || return 1
@@ -139,12 +118,10 @@ parse_cmdline() {
     cmdline_file="${1:-/proc/cmdline}"
     GL_BENCH=0
     GL_TELNET=0
-    GL_BENCH_OVERLAY=0
     GL_BENCH_GPS=0
     GL_VERBOSE=0
     GL_SLOT="a"
     GL_TZ_CMDLINE=""
-    GL_OVERLAY_URL=""
     GL_BENCH_IP=""
     GL_BENCH_GW=""
 
@@ -158,9 +135,6 @@ parse_cmdline() {
                 ;;
             greenlight.telnet=1)
                 GL_TELNET=1
-                ;;
-            greenlight.bench_overlay=1)
-                GL_BENCH_OVERLAY=1
                 ;;
             greenlight.bench_gps=1)
                 GL_BENCH_GPS=1
@@ -184,12 +158,6 @@ parse_cmdline() {
                 val="${tok#greenlight.tz=}"
                 if validate_posix_tz "$val"; then
                     GL_TZ_CMDLINE="$val"
-                fi
-                ;;
-            greenlight.overlay_url=*)
-                val="${tok#greenlight.overlay_url=}"
-                if validate_http_url "$val"; then
-                    GL_OVERLAY_URL="$val"
                 fi
                 ;;
             greenlight.bench_ip=*)
@@ -442,83 +410,18 @@ is_ext4_mount() {
     ' "$m_mounts" 2>/dev/null
 }
 
-# Run BlueZ 5.66 btmgmt safely inside background subshells (where stdin is /dev/null).
-# BlueZ bt_shell exits immediately on stdin EOF before async MGMT replies arrive (#41 P0-3);
-# opening a temporary FIFO O_RDWR (`<>`) keeps fd 0 open with zero EOF and zero sleep procs.
-run_btmgmt() {
-    r_bin="$1"
-    shift
-    r_dir=$(mktemp -d "${TMPDIR:-/tmp}/gl-btmgmt.XXXXXX" 2>/dev/null || echo "")
-    if [ -n "$r_dir" ] && [ -d "$r_dir" ]; then
-        r_fifo="$r_dir/in"
-        if mkfifo "$r_fifo" 2>/dev/null || mknod "$r_fifo" p 2>/dev/null; then
-            if command -v timeout >/dev/null 2>&1; then
-                timeout 2 "$r_bin" "$@" <> "$r_fifo"
-            else
-                "$r_bin" "$@" <> "$r_fifo"
-            fi
-            r_rc=$?
-            rm -rf "$r_dir" 2>/dev/null || true
-            return "$r_rc"
-        fi
-        rm -rf "$r_dir" 2>/dev/null || true
-    fi
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 2 "$r_bin" "$@"
-    else
-        "$r_bin" "$@"
-    fi
-}
-
-# Deterministically program TI WL1285Q BD_ADDR via kernel MGMT public-addr (#41/#42 P0/P1-1/P0-3):
-#   1. Wait for hci0 sysfs AND MGMT index readiness: either `btmgmt --index 0 info` returning a
-#      valid addr (configured controller) OR `btmgmt --index 0 config` showing
-#      `missing options: ... public-address` (HCI_UNCONFIGURED serdev controller when NVMEM=n).
-#   2. Resolve expected Mazda adapter BD_ADDR (/var/lib/bluetooth bonded dir or wlan0 MAC - 1).
-#   3. When configured & mismatched, run `power on` -> `power off` BEFORE `public-addr` to clear
-#      Linux 7's 2 s post-HCI_SETUP HCI_AUTO_OFF window; when HCI_UNCONFIGURED, invoke
-#      `public-addr` directly so kernel programs 0xFC06 and promotes hci0 to configured.
-#   4. Poll `btmgmt --index 0 info` until the programmed BD_ADDR is active.
+# Deterministically program TI WL1285Q BD_ADDR via in-tree `greenlight-boot bt-addr` (#47/#50):
+#   1. Resolve expected Mazda adapter BD_ADDR (/var/lib/bluetooth bonded dir or wlan0 MAC - 1).
+#   2. Invoke pure-libc AF_BLUETOOTH MGMT helper `greenlight-boot bt-addr --index 0 --timeout-ms 3000 <MAC>`
+#      (handles absent hci0 poll, HCI_UNCONFIGURED serdev, configured HCI_AUTO_OFF, and warm 0 ms no-op
+#      with zero btmgmt/libreadline/libtinfo/mkfifo dependencies!).
 sync_bt_public_addr() {
     s_bluez_dir="${1:-/var/lib/bluetooth}"
     s_wlan_addr="${2:-/sys/class/net/wlan0/address}"
-    s_hci_sysfs="${GL_HCI_SYSFS:-/sys/class/bluetooth/hci0}"
-    s_btmgmt="${GL_BTMGMT_BIN:-/usr/bin/btmgmt}"
+    s_boot_bin="${GL_BOOT_BIN:-/bin/greenlight-boot}"
     s_no_sleep="${GL_BT_TEST_NO_SLEEP:-0}"
 
-    [ -x "$s_btmgmt" ] || return 0
-
-    s_i=0
-    while [ "$s_i" -lt 150 ]; do
-        [ -d "$s_hci_sysfs" ] && break
-        [ "$s_no_sleep" = "1" ] && break
-        usleep 20000
-        s_i=$((s_i + 1))
-    done
-    [ -d "$s_hci_sysfs" ] || return 0
-
-    s_cur_bt=""
-    s_unconfigured=0
-    s_i=0
-    while [ "$s_i" -lt 150 ]; do
-        s_cand=$(run_btmgmt "$s_btmgmt" --index 0 info 2>/dev/null | awk '/addr /{print toupper($2); exit}' || true)
-        if [ -n "$s_cand" ] && validate_bt_mac "$s_cand"; then
-            s_cur_bt="$s_cand"
-            break
-        fi
-        if run_btmgmt "$s_btmgmt" --index 0 config 2>/dev/null | grep -Eq 'missing options:.*public-address'; then
-            s_unconfigured=1
-            break
-        fi
-        if [ "$s_no_sleep" = "1" ]; then
-            s_i=$((s_i + 1))
-            [ "$s_i" -ge 5 ] && break
-            continue
-        fi
-        usleep 20000
-        s_i=$((s_i + 1))
-    done
-    [ -n "$s_cur_bt" ] || [ "$s_unconfigured" -eq 1 ] || return 0
+    [ -x "$s_boot_bin" ] || return 0
 
     s_target_bt=$(find_expected_bt_adapter_mac "$s_bluez_dir" "$s_wlan_addr" 2>/dev/null || true)
     if [ -z "$s_target_bt" ]; then
@@ -535,31 +438,14 @@ sync_bt_public_addr() {
     if [ -z "$s_target_bt" ] || ! validate_bt_mac "$s_target_bt"; then
         return 0
     fi
-    if [ "$s_unconfigured" -eq 0 ] && [ "$s_cur_bt" = "$s_target_bt" ]; then
-        return 0
-    fi
 
-    if [ "$s_unconfigured" -eq 0 ]; then
-        run_btmgmt "$s_btmgmt" --index 0 power on >/dev/null 2>&1 || true
-        run_btmgmt "$s_btmgmt" --index 0 power off >/dev/null 2>&1 || true
-    fi
-    if run_btmgmt "$s_btmgmt" --index 0 public-addr "$s_target_bt" >/dev/null 2>&1; then
-        s_k=0
-        while [ "$s_k" -lt 75 ]; do
-            s_cand=$(run_btmgmt "$s_btmgmt" --index 0 info 2>/dev/null | awk '/addr /{print toupper($2); exit}' || true)
-            if [ "$s_cand" = "$s_target_bt" ]; then
-                s_cur_bt="$s_cand"
-                break
-            fi
-            if [ "$s_no_sleep" = "1" ]; then
-                s_k=$((s_k + 1))
-                [ "$s_k" -ge 5 ] && break
-                continue
-            fi
-            usleep 20000
-            s_k=$((s_k + 1))
-        done
-        echo "BT_BDADDR_PROGRAMMED: hci0 addr=${s_cur_bt:-unknown} target=${s_target_bt}"
+    if s_bt_out=$("$s_boot_bin" bt-addr --index 0 --timeout-ms 3000 "$s_target_bt" 2>/dev/null); then
+        [ -n "$s_bt_out" ] && printf '%s\n' "$s_bt_out"
+        case "$s_bt_out" in
+            *changed=1*)
+                echo "BT_BDADDR_PROGRAMMED: hci0 addr=${s_target_bt} target=${s_target_bt}"
+                ;;
+        esac
     fi
     return 0
 }
