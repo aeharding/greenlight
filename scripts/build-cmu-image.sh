@@ -55,6 +55,8 @@ Environment variables (defaults contain zero personal/scratch paths):
   GREENLIGHT_RUST_IMAGE    ARMv7 Rust builder image              (default: greenlight-rust-armhf:latest)
   GREENLIGHT_KERNEL_IMAGE  ARMv7 Linux kernel builder image      (default: mazda-linux6-builder:latest)
   GREENLIGHT_KERNEL_VOL    Docker volume holding Linux 7 tree    (default: linux7-build)
+  GREENLIGHT_CARGO_REG_VOL Docker volume for Cargo registry      (default: greenlight-cargo-reg)
+  GREENLIGHT_CARGO_GIT_VOL Docker volume for Cargo git cache     (default: greenlight-cargo-git)
 
 See docs/building.md for full setup instructions.
 EOF
@@ -105,6 +107,7 @@ check_deps() {
     report_miss "docker volume: $GREENLIGHT_KERNEL_VOL (Linux 7.3.7 build volume)"
   fi
 
+  local rel
   echo "-- Board DTS & Kconfig fragment (repo) --"
   for rel in "board/mazda-gen1/imx6q-mazda-cmu.dts" "board/mazda-gen1/kernel.fragment"; do
     if [ -f "$REPO_DIR/$rel" ]; then
@@ -115,7 +118,6 @@ check_deps() {
   done
 
   echo "-- Host sysroot & firmware (GREENLIGHT_SYSROOT_DIR) --"
-  local rel
   for rel in \
     "arm-tools/rootfs/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" \
     "arm-tools/rootfs/usr/sbin/hostapd" \
@@ -183,8 +185,10 @@ fi
 mkdir -p "$GREENLIGHT_OUT_DIR"
 if [ -n "$GREENLIGHT_BLOBS_DIR" ]; then
   for blob in libopenh264.so.7 vpu_fw_imx6q_311.bin libstdc++.so.6 libssl.so.3; do
-    if [ -f "$GREENLIGHT_BLOBS_DIR/$blob" ] && [ ! -e "$GREENLIGHT_OUT_DIR/$blob" ]; then
-      cp -f "$GREENLIGHT_BLOBS_DIR/$blob" "$GREENLIGHT_OUT_DIR/$blob"
+    src_blob="$GREENLIGHT_BLOBS_DIR/$blob"
+    dst_blob="$GREENLIGHT_OUT_DIR/$blob"
+    if [ -f "$src_blob" ] && ! [ "$src_blob" -ef "$dst_blob" ]; then
+      cp -f "$src_blob" "$dst_blob"
     fi
   done
 fi
@@ -609,6 +613,22 @@ ls -lh "/preview/initramfs-${IMAGE_TAG}.cpio.gz"
 # --- C. Build Linux 7.3.7 zImage + DTB + RAM-only oc_kexec module ---
 cp -f /gl/board/mazda-gen1/imx6q-mazda-cmu.dts /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts
 cd /build/linux
+
+# Preserve any existing .config so a failed Kconfig gate never leaves a polluted .config behind.
+HAD_PRIOR_CONFIG=0
+if [ -f .config ]; then
+  cp -f .config /tmp/gl-prev.config
+  HAD_PRIOR_CONFIG=1
+fi
+restore_kconfig_on_err() {
+  if [ "$HAD_PRIOR_CONFIG" -eq 1 ]; then
+    cp -f /tmp/gl-prev.config /build/linux/.config
+  else
+    rm -f /build/linux/.config
+  fi
+}
+
+trap restore_kconfig_on_err ERR
 if [ ! -f .config ]; then
   make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- imx_v6_v7_defconfig
 fi
@@ -616,16 +636,50 @@ scripts/kconfig/merge_config.sh -m .config /gl/board/mazda-gen1/kernel.fragment
 scripts/config --set-str CONFIG_INITRAMFS_SOURCE "/preview/initramfs-${IMAGE_TAG}.cpio.gz"
 make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
 
-# Zero-Brick Kconfig Hard Gate: internal flash/fuse drivers MUST stay disabled!
-for sym in CONFIG_MTD CONFIG_NVMEM CONFIG_NVMEM_IMX_OCOTP CONFIG_MTD_NAND_GPMI_NAND CONFIG_MTD_SPI_NOR CONFIG_IMX_THERMAL; do
+# Zero-Brick Kconfig Hard Gate (fail-closed: EVERY forbidden flash/fuse symbol MUST be `n` or `undef`!)
+for sym in \
+  CONFIG_MTD CONFIG_MTD_BLOCK CONFIG_MTD_SPI_NOR CONFIG_MTD_RAW_NAND \
+  CONFIG_MTD_NAND_GPMI_NAND CONFIG_SPI_FSL_QUADSPI \
+  CONFIG_NVMEM CONFIG_NVMEM_IMX_OCOTP CONFIG_NVMEM_IMX_IIM CONFIG_NVMEM_SNVS_LPGPR \
+  CONFIG_IMX_THERMAL; do
   st=$(scripts/config --state "$sym")
-  if [ "$st" = "y" ] || [ "$st" = "m" ]; then
-    echo "ZERO_BRICK_KCONFIG_VIOLATION: $sym=$st (must be disabled!)" >&2
+  if [ "$st" != "n" ] && [ "$st" != "undef" ]; then
+    echo "ZERO_BRICK_KCONFIG_VIOLATION: $sym=$st (must be n or undef!)" >&2
+    restore_kconfig_on_err
     exit 1
   fi
 done
 
+# Appended-DTB Boot Contract Gate (required by oc_kexec.ko & docs/boot-spec.md)
+if [ "$(scripts/config --state CONFIG_ARM_APPENDED_DTB)" != "y" ]; then
+  echo "BOOT_CONTRACT_VIOLATION: CONFIG_ARM_APPENDED_DTB must be y!" >&2
+  restore_kconfig_on_err
+  exit 1
+fi
+atag_st=$(scripts/config --state CONFIG_ARM_ATAG_DTB_COMPAT)
+if [ "$atag_st" != "n" ] && [ "$atag_st" != "undef" ]; then
+  echo "BOOT_CONTRACT_VIOLATION: CONFIG_ARM_ATAG_DTB_COMPAT=$atag_st (must be n or undef!)" >&2
+  restore_kconfig_on_err
+  exit 1
+fi
+trap - ERR
+rm -f /tmp/gl-prev.config
+
 make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- -j"$(nproc)" zImage nxp/imx/imx6q-mazda-cmu.dtb
+
+# Compiled-DTB Zero-Brick Hard Gate (sole lock protecting NOR/eMMC since SPI_IMX & ESDHC_IMX stay enabled!)
+COMPILED_DTB=/build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb
+for node in \
+  /soc/bus@2000000/spba-bus@2000000/spi@2008000 \
+  /soc/nand-controller@112000 \
+  /soc/bus@2100000/mmc@2198000 \
+  /soc/bus@2100000/efuse@21bc000; do
+  dtb_st=$(fdtget -t s "$COMPILED_DTB" "$node" status 2>/dev/null || echo "<missing>")
+  if [ "$dtb_st" != "disabled" ]; then
+    echo "ZERO_BRICK_DTB_VIOLATION: $node status=$dtb_st (must be disabled!)" >&2
+    exit 1
+  fi
+done
 cp -f /build/linux/arch/arm/boot/zImage "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}"
 cp -f /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb "/preview/imx6q-mazda-cmu.dtb"
 cat /build/linux/arch/arm/boot/zImage /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb > "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb"

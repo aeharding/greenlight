@@ -245,6 +245,12 @@ pub fn execute_boot(
         }
     };
 
+    // 4b. Re-check Reverse + Escape Hatch AFTER multi-second payload hashing and BEFORE
+    //     burning an anti-bootloop attempt (closes FMVSS 111 Reverse TOCTOU race!).
+    if let Some(reason) = check_safety_interlocks(&manifest, platform) {
+        return BootOutcome::FallthroughToStock { reason };
+    }
+
     // 5. ATOMIC COMMIT POINT: decrement & fsync (file + parent dir) BEFORE quiesce & kexec!
     if let Err(e) = state::save_state_atomic(boot_dir, &plan.next_state) {
         return BootOutcome::FallthroughToStock {
@@ -257,6 +263,26 @@ pub fn execute_boot(
         return BootOutcome::FallthroughToStock {
             reason: FallthroughReason::StorageQuiesceFailed(e.to_string()),
         };
+    }
+
+    // 6b. Final FMVSS 111 Reverse check immediately BEFORE SYS_init_module!
+    //     If Reverse asserted during fsync/quiesce, restore stock storage RW and fall through.
+    if manifest.safety.defer_on_reverse {
+        match platform.is_reverse_engaged() {
+            Ok(true) => {
+                let _ = platform.restore_storage();
+                return BootOutcome::FallthroughToStock {
+                    reason: FallthroughReason::ReverseEngaged,
+                };
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let _ = platform.restore_storage();
+                return BootOutcome::FallthroughToStock {
+                    reason: FallthroughReason::ReverseProbeFailed(e.to_string()),
+                };
+            }
+        }
     }
 
     // 7. Invoke SYS_init_module(oc_kexec.ko) with exact verified module bytes.
@@ -276,6 +302,8 @@ pub fn execute_boot(
     };
 
     if let Err(e) = platform.kexec_load_module(&req) {
+        // Restore stock /tmp/mnt/data_persist back to RW so stock Mazda Connect isn't stuck RO!
+        let _ = platform.restore_storage();
         return BootOutcome::FallthroughToStock {
             reason: FallthroughReason::KexecFailed(e.to_string()),
         };
@@ -324,6 +352,7 @@ fn map_state_error(err: StateError) -> FallthroughReason {
             max_attempts,
             boot_count,
         },
+        StateError::InvalidPolicy { reason } => FallthroughReason::CorruptState(reason),
         StateError::Corrupt { path, reason } => {
             FallthroughReason::CorruptState(format!("{}: {reason}", path.display()))
         }

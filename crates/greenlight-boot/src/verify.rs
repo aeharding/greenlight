@@ -1,21 +1,126 @@
-//! Streaming SHA-256 payload verification with strict path/symlink containment.
+//! Streaming SHA-256 payload verification with `openat(..., O_NOFOLLOW)` containment.
 //!
 //! Guarantees:
-//! - Every payload path in `cmu-boot.toml` resolves strictly inside `boot_dir`
-//!   with zero symlinks anywhere along the path and must be a regular file.
-//! - `kernel`, `dtb`, and `initramfs` are verified in streaming 64 KiB chunks.
-//! - `kexec_module` can be loaded and verified in one pass (`verify_and_load_kexec`)
-//!   so there is zero TOCTOU window between SHA-256 verification and `SYS_init_module`.
+//! - Every payload path in `cmu-boot.toml` is opened step-by-step from an open `boot_dir`
+//!   directory descriptor via `openat(O_NOFOLLOW | O_CLOEXEC)` — closing check-then-open
+//!   symlink TOCTOU races (100% Linux 3.0.35 compatible; `openat` landed in Linux 2.6.16).
+//! - Rejects empty (0-byte) payloads, non-regular files (dirs/FIFOs/devices), and enforces
+//!   strict per-payload size caps (`dtb <= 4 MiB`, `kexec_module <= 64 MiB`,
+//!   `kernel <= 64 MiB`, `initramfs <= 256 MiB`).
+//! - Uses fallible `try_reserve_exact` when loading `kexec_module` into memory so OOM falls
+//!   through cleanly to stock Mazda Connect instead of aborting.
 
 use crate::manifest::{BootManifest, PayloadKind, SafeRelPath};
 use crate::sha256::{Digest, Sha256};
+use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-/// Maximum kexec `.ko` module size accepted into memory (64 MiB).
+/// Maximum `oc_kexec.ko` module size accepted into memory (64 MiB).
 pub const MAX_KEXEC_MODULE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum `zImage` kernel size (64 MiB).
+pub const MAX_KERNEL_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum compiled Device Tree Blob size (4 MiB).
+pub const MAX_DTB_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum `initramfs.cpio.gz` size (256 MiB).
+pub const MAX_INITRAMFS_BYTES: u64 = 256 * 1024 * 1024;
+
+/// ELF magic (`\x7fELF`) required at offset 0 for `kexec_module` (`oc_kexec.ko`).
+pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+/// Flattened Device Tree (FDT) big-endian magic (`0xd00dfeed`) required at offset 0 for `dtb`.
+pub const FDT_MAGIC: [u8; 4] = [0xd0, 0x0d, 0xfe, 0xed];
+/// ARM Linux `zImage` little-endian magic (`0x016f2818`) at byte offset `0x24` (36..40).
+pub const ARM_ZIMAGE_MAGIC_OFFSET: usize = 0x24;
+pub const ARM_ZIMAGE_MAGIC_LE: [u8; 4] = [0x18, 0x28, 0x6f, 0x01];
+/// Legacy U-Boot `uImage` big-endian magic (`0x27051956`) at offset 0 (also accepted for `kernel`).
+pub const UIMAGE_MAGIC_BE: [u8; 4] = [0x27, 0x05, 0x19, 0x56];
+
+/// Validate payload binary header magic (ELF for `kexec_module`, FDT for `dtb`,
+/// ARM `zImage`/`uImage` for `kernel`) from the first >= 40 bytes of the file.
+pub fn validate_payload_magic(
+    kind: PayloadKind,
+    rel: &SafeRelPath,
+    header: &[u8],
+) -> Result<(), VerifyError> {
+    match kind {
+        PayloadKind::KexecModule => {
+            if header.len() >= 4 && header[..4] == ELF_MAGIC {
+                Ok(())
+            } else {
+                Err(VerifyError::InvalidMagic {
+                    kind,
+                    rel_path: rel.as_str().to_string(),
+                    expected: "ELF header (\\x7fELF)",
+                })
+            }
+        }
+        PayloadKind::Dtb => {
+            if header.len() >= 4 && header[..4] == FDT_MAGIC {
+                Ok(())
+            } else {
+                Err(VerifyError::InvalidMagic {
+                    kind,
+                    rel_path: rel.as_str().to_string(),
+                    expected: "FDT DTB magic (0xd00dfeed)",
+                })
+            }
+        }
+        PayloadKind::Kernel => {
+            let is_arm_zimage = header.len() >= ARM_ZIMAGE_MAGIC_OFFSET + 4
+                && header[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4]
+                    == ARM_ZIMAGE_MAGIC_LE;
+            let is_uimage = header.len() >= 4 && header[..4] == UIMAGE_MAGIC_BE;
+            if is_arm_zimage || is_uimage {
+                Ok(())
+            } else {
+                Err(VerifyError::InvalidMagic {
+                    kind,
+                    rel_path: rel.as_str().to_string(),
+                    expected: "ARM zImage magic (0x016f2818 @ 0x24) or uImage magic (0x27051956)",
+                })
+            }
+        }
+        PayloadKind::Initramfs => Ok(()),
+    }
+}
+
+/// Stream-hash a reader while capturing up to the first 64 header bytes in a single pass.
+fn hash_reader_with_header<R: Read>(
+    reader: &mut R,
+) -> io::Result<(Digest, u64, [u8; 64], usize)> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut header = [0u8; 64];
+    let mut header_len = 0usize;
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if header_len < header.len() {
+            let take = (header.len() - header_len).min(n);
+            header[header_len..header_len + take].copy_from_slice(&buf[..take]);
+            header_len += take;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((hasher.finalize(), total, header, header_len))
+}
+
+/// Return the hard safety size cap for a given payload slot.
+pub fn max_bytes_for_payload(kind: PayloadKind) -> u64 {
+    match kind {
+        PayloadKind::KexecModule => MAX_KEXEC_MODULE_BYTES,
+        PayloadKind::Kernel => MAX_KERNEL_BYTES,
+        PayloadKind::Dtb => MAX_DTB_BYTES,
+        PayloadKind::Initramfs => MAX_INITRAMFS_BYTES,
+    }
+}
 
 /// Verified metadata for a single chainload payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,10 +158,19 @@ pub enum VerifyError {
         kind: PayloadKind,
         path: PathBuf,
     },
+    EmptyPayload {
+        kind: PayloadKind,
+        rel_path: String,
+    },
     TooLarge {
         kind: PayloadKind,
         size: u64,
         limit: u64,
+    },
+    InvalidMagic {
+        kind: PayloadKind,
+        rel_path: String,
+        expected: &'static str,
     },
     HashMismatch {
         kind: PayloadKind,
@@ -98,12 +212,23 @@ impl fmt::Display for VerifyError {
                     path.display()
                 )
             }
+            Self::EmptyPayload { kind, rel_path } => {
+                write!(f, "payload `{kind}` ({rel_path}) is empty (0 bytes)")
+            }
             Self::TooLarge { kind, size, limit } => {
                 write!(
                     f,
                     "payload `{kind}` size {size} bytes exceeds safety limit of {limit} bytes"
                 )
             }
+            Self::InvalidMagic {
+                kind,
+                rel_path,
+                expected,
+            } => write!(
+                f,
+                "invalid binary header magic for `{kind}` ({rel_path}): expected {expected}"
+            ),
             Self::HashMismatch {
                 kind,
                 rel_path,
@@ -126,60 +251,138 @@ impl fmt::Display for VerifyError {
 
 impl std::error::Error for VerifyError {}
 
-/// Resolve `rel` strictly inside `boot_dir`, rejecting symlinks, non-files, and escapes.
-pub fn resolve_contained_file(
+/// Open `rel` strictly inside `boot_dir` via step-by-step `openat(O_NOFOLLOW | O_CLOEXEC)`
+/// with zero check-then-open symlink TOCTOU window, returning `(File, canonical_path)`.
+pub fn open_contained_file(
     boot_dir: &Path,
     kind: PayloadKind,
     rel: &SafeRelPath,
-) -> Result<PathBuf, VerifyError> {
+) -> Result<(File, PathBuf), VerifyError> {
     let canon_root = fs::canonicalize(boot_dir).map_err(|e| VerifyError::Io {
         kind,
         path: boot_dir.to_path_buf(),
         source: e.to_string(),
     })?;
 
+    let c_root = CString::new(canon_root.to_string_lossy().as_bytes()).map_err(|_| {
+        VerifyError::Io {
+            kind,
+            path: canon_root.clone(),
+            source: "boot_dir contains NUL".to_string(),
+        }
+    })?;
+    let root_raw = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err(VerifyError::Io {
+            kind,
+            path: canon_root,
+            source: io::Error::last_os_error().to_string(),
+        });
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
     let segments: Vec<&str> = rel.segments().collect();
-    let mut cur = boot_dir.to_path_buf();
+    let mut cur_path = canon_root.clone();
+
     for (idx, seg) in segments.iter().enumerate() {
-        cur.push(seg);
-        let meta = match fs::symlink_metadata(&cur) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(VerifyError::Missing { kind, path: cur });
-            }
-            Err(e) => {
-                return Err(VerifyError::Io {
+        cur_path.push(seg);
+        let is_last = idx + 1 == segments.len();
+        let c_seg = CString::new(*seg).map_err(|_| VerifyError::Io {
+            kind,
+            path: cur_path.clone(),
+            source: "segment contains NUL".to_string(),
+        })?;
+
+        let flags = if is_last {
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        } else {
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        };
+
+        let next_raw = unsafe { libc::openat(dir_fd.as_raw_fd(), c_seg.as_ptr(), flags) };
+        if next_raw < 0 {
+            let err = io::Error::last_os_error();
+            return Err(classify_openat_error(kind, &cur_path, &err));
+        }
+
+        if is_last {
+            let file = unsafe { File::from_raw_fd(next_raw) };
+            let meta = file.metadata().map_err(|e| VerifyError::Io {
+                kind,
+                path: cur_path.clone(),
+                source: e.to_string(),
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(VerifyError::NotRegularFile {
                     kind,
-                    path: cur,
-                    source: e.to_string(),
+                    path: cur_path,
                 });
             }
-        };
-        if meta.file_type().is_symlink() {
-            return Err(VerifyError::SymlinkRejected { kind, path: cur });
-        }
-        let is_last = idx + 1 == segments.len();
-        if is_last {
-            if !meta.file_type().is_file() {
-                return Err(VerifyError::NotRegularFile { kind, path: cur });
+            if !cur_path.starts_with(&canon_root) {
+                return Err(VerifyError::EscapesBootDir {
+                    kind,
+                    path: cur_path,
+                });
             }
-        } else if !meta.file_type().is_dir() {
-            return Err(VerifyError::NotRegularFile { kind, path: cur });
+            return Ok((file, cur_path));
+        } else {
+            dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
         }
     }
 
-    let canon_file = fs::canonicalize(&cur).map_err(|e| VerifyError::Io {
+    Err(VerifyError::Missing {
         kind,
-        path: cur.clone(),
-        source: e.to_string(),
-    })?;
-    if !canon_file.starts_with(&canon_root) {
-        return Err(VerifyError::EscapesBootDir {
+        path: cur_path,
+    })
+}
+
+fn classify_openat_error(kind: PayloadKind, path: &Path, err: &io::Error) -> VerifyError {
+    match err.raw_os_error() {
+        Some(libc::ENOENT) => VerifyError::Missing {
             kind,
-            path: canon_file,
-        });
+            path: path.to_path_buf(),
+        },
+        Some(libc::ELOOP) => VerifyError::SymlinkRejected {
+            kind,
+            path: path.to_path_buf(),
+        },
+        Some(libc::ENOTDIR) => {
+            if fs::symlink_metadata(path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                VerifyError::SymlinkRejected {
+                    kind,
+                    path: path.to_path_buf(),
+                }
+            } else {
+                VerifyError::NotRegularFile {
+                    kind,
+                    path: path.to_path_buf(),
+                }
+            }
+        }
+        _ => VerifyError::Io {
+            kind,
+            path: path.to_path_buf(),
+            source: err.to_string(),
+        },
     }
-    Ok(canon_file)
+}
+
+/// Resolve `rel` strictly inside `boot_dir`, rejecting symlinks, non-files, and escapes.
+pub fn resolve_contained_file(
+    boot_dir: &Path,
+    kind: PayloadKind,
+    rel: &SafeRelPath,
+) -> Result<PathBuf, VerifyError> {
+    let (_file, path) = open_contained_file(boot_dir, kind, rel)?;
+    Ok(path)
 }
 
 /// Verify all 4 payloads using streaming 64 KiB SHA-256 (zero large allocations).
@@ -191,28 +394,46 @@ pub fn verify_all_streaming(
     let mut total_bytes = 0u64;
 
     for (kind, rel, expected) in manifest.payloads() {
-        let resolved = resolve_contained_file(boot_dir, kind, rel)?;
-        let mut file = File::open(&resolved).map_err(|e| VerifyError::Io {
-            kind,
-            path: resolved.clone(),
-            source: e.to_string(),
-        })?;
+        let limit = max_bytes_for_payload(kind);
+        let (file, resolved) = open_contained_file(boot_dir, kind, rel)?;
         let meta = file.metadata().map_err(|e| VerifyError::Io {
             kind,
             path: resolved.clone(),
             source: e.to_string(),
         })?;
-        if !meta.file_type().is_file() {
-            return Err(VerifyError::NotRegularFile {
+        if meta.len() == 0 {
+            return Err(VerifyError::EmptyPayload {
                 kind,
-                path: resolved,
+                rel_path: rel.as_str().to_string(),
             });
         }
-        let (actual, size_bytes) = Sha256::hash_reader(&mut file).map_err(|e| VerifyError::Io {
-            kind,
-            path: resolved.clone(),
-            source: e.to_string(),
-        })?;
+        if meta.len() > limit {
+            return Err(VerifyError::TooLarge {
+                kind,
+                size: meta.len(),
+                limit,
+            });
+        }
+        let mut bounded = file.take(limit + 1);
+        let (actual, size_bytes, header, header_len) =
+            hash_reader_with_header(&mut bounded).map_err(|e| VerifyError::Io {
+                kind,
+                path: resolved.clone(),
+                source: e.to_string(),
+            })?;
+        if size_bytes == 0 {
+            return Err(VerifyError::EmptyPayload {
+                kind,
+                rel_path: rel.as_str().to_string(),
+            });
+        }
+        if size_bytes > limit {
+            return Err(VerifyError::TooLarge {
+                kind,
+                size: size_bytes,
+                limit,
+            });
+        }
         if !actual.ct_eq(&expected) {
             return Err(VerifyError::HashMismatch {
                 kind,
@@ -221,6 +442,7 @@ pub fn verify_all_streaming(
                 actual,
             });
         }
+        validate_payload_magic(kind, rel, &header[..header_len])?;
         total_bytes = total_bytes.saturating_add(size_bytes);
         verified.push(VerifiedPayload {
             kind,
@@ -239,8 +461,8 @@ pub fn verify_all_streaming(
 
 /// Verify all 4 payloads AND return the exact verified `kexec_module` byte buffer.
 ///
-/// Reading and hashing `kexec_module` from the same file descriptor into a single
-/// bounded buffer eliminates any TOCTOU window before `SYS_init_module`.
+/// Uses `openat(O_NOFOLLOW)` + fallible `try_reserve_exact` + single-pass in-memory
+/// hashing of `kexec_module` so there is zero TOCTOU window and zero OOM abort risk.
 pub fn verify_and_load_kexec(
     boot_dir: &Path,
     manifest: &BootManifest,
@@ -250,46 +472,57 @@ pub fn verify_and_load_kexec(
     let mut kexec_bytes: Option<Vec<u8>> = None;
 
     for (kind, rel, expected) in manifest.payloads() {
-        let resolved = resolve_contained_file(boot_dir, kind, rel)?;
-        let mut file = File::open(&resolved).map_err(|e| VerifyError::Io {
-            kind,
-            path: resolved.clone(),
-            source: e.to_string(),
-        })?;
+        let limit = max_bytes_for_payload(kind);
+        let (file, resolved) = open_contained_file(boot_dir, kind, rel)?;
         let meta = file.metadata().map_err(|e| VerifyError::Io {
             kind,
             path: resolved.clone(),
             source: e.to_string(),
         })?;
-        if !meta.file_type().is_file() {
-            return Err(VerifyError::NotRegularFile {
+        if meta.len() == 0 {
+            return Err(VerifyError::EmptyPayload {
                 kind,
-                path: resolved,
+                rel_path: rel.as_str().to_string(),
+            });
+        }
+        if meta.len() > limit {
+            return Err(VerifyError::TooLarge {
+                kind,
+                size: meta.len(),
+                limit,
             });
         }
 
         let (actual, size_bytes) = if kind == PayloadKind::KexecModule {
-            if meta.len() > MAX_KEXEC_MODULE_BYTES {
-                return Err(VerifyError::TooLarge {
-                    kind,
-                    size: meta.len(),
-                    limit: MAX_KEXEC_MODULE_BYTES,
-                });
-            }
-            let mut buf = Vec::with_capacity(meta.len() as usize);
-            file.by_ref()
-                .take(MAX_KEXEC_MODULE_BYTES + 1)
+            let cap = usize::try_from(meta.len()).map_err(|_| VerifyError::TooLarge {
+                kind,
+                size: meta.len(),
+                limit,
+            })?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(cap).map_err(|e| VerifyError::Io {
+                kind,
+                path: resolved.clone(),
+                source: format!("fallible allocation of {cap} bytes failed: {e}"),
+            })?;
+            file.take(limit + 1)
                 .read_to_end(&mut buf)
                 .map_err(|e| VerifyError::Io {
                     kind,
                     path: resolved.clone(),
                     source: e.to_string(),
                 })?;
-            if buf.len() as u64 > MAX_KEXEC_MODULE_BYTES {
+            if buf.is_empty() {
+                return Err(VerifyError::EmptyPayload {
+                    kind,
+                    rel_path: rel.as_str().to_string(),
+                });
+            }
+            if buf.len() as u64 > limit {
                 return Err(VerifyError::TooLarge {
                     kind,
                     size: buf.len() as u64,
-                    limit: MAX_KEXEC_MODULE_BYTES,
+                    limit,
                 });
             }
             let digest = Sha256::hash_bytes(&buf);
@@ -302,14 +535,30 @@ pub fn verify_and_load_kexec(
                     actual: digest,
                 });
             }
+            validate_payload_magic(kind, rel, &buf)?;
             kexec_bytes = Some(buf);
             (digest, len)
         } else {
-            let (digest, len) = Sha256::hash_reader(&mut file).map_err(|e| VerifyError::Io {
-                kind,
-                path: resolved.clone(),
-                source: e.to_string(),
-            })?;
+            let mut bounded = file.take(limit + 1);
+            let (digest, len, header, header_len) =
+                hash_reader_with_header(&mut bounded).map_err(|e| VerifyError::Io {
+                    kind,
+                    path: resolved.clone(),
+                    source: e.to_string(),
+                })?;
+            if len == 0 {
+                return Err(VerifyError::EmptyPayload {
+                    kind,
+                    rel_path: rel.as_str().to_string(),
+                });
+            }
+            if len > limit {
+                return Err(VerifyError::TooLarge {
+                    kind,
+                    size: len,
+                    limit,
+                });
+            }
             if !digest.ct_eq(&expected) {
                 return Err(VerifyError::HashMismatch {
                     kind,
@@ -318,6 +567,7 @@ pub fn verify_and_load_kexec(
                     actual: digest,
                 });
             }
+            validate_payload_magic(kind, rel, &header[..header_len])?;
             (digest, len)
         };
 

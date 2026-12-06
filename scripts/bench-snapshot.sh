@@ -8,7 +8,9 @@
 # Usage: ./scripts/bench-snapshot.sh [reason]
 
 set -euo pipefail
-REASON="${1:-manual_snapshot}"
+RAW_REASON="${1:-manual_snapshot}"
+REASON="$(printf '%s' "$RAW_REASON" | tr -c 'A-Za-z0-9_.-' '_' | sed 's/^_*//; s/_*$//')"
+[ -n "$REASON" ] || REASON="manual_snapshot"
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 CMU_IP="${CMU_IP:-10.94.70.12}"
 CMU_PORT="${CMU_PORT:-2323}"
@@ -30,7 +32,8 @@ time.sleep(0.3)
 s.close()
 PY
 
-TMP_CAM="/tmp/gl_snap_cam.jpg"
+TMP_CAM="$(mktemp -t gl_snap_cam.XXXXXX.jpg)"
+trap 'rm -f "$TMP_CAM"' EXIT
 ffmpeg -y -f avfoundation -framerate 30 -video_size 1280x720 -i 0 -frames:v 1 "$TMP_CAM" >/dev/null 2>&1 || true
 
 echo "Waiting for 4s post-trigger incident bundle to mirror from CMU..."
@@ -49,7 +52,7 @@ if [ -z "$NEW_INC" ]; then
   exit 1
 fi
 
-if [ -f "$TMP_CAM" ]; then
+if [ -s "$TMP_CAM" ]; then
   cp -f "$TMP_CAM" "$INC_ROOT/$NEW_INC/webcam.jpg"
   python3 "$REPO_DIR/scripts/glrec-report.py" "$INC_ROOT/$NEW_INC" >/dev/null
 fi

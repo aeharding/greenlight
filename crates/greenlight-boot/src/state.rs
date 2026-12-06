@@ -17,12 +17,14 @@
 //! syscalls — 100% compatible with stock Mazda Connect Linux 3.0.35 VFAT (`CONFIG_VFAT_FS=y`)
 //! without relying on `renameat2` or `O_TMPFILE`.
 
-use crate::manifest::BootManifest;
+use crate::manifest::{BootManifest, MAX_UNSETTLED_BOOTS_LIMIT};
 use crate::sha256::Digest;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// State file stored at the root of the boot partition alongside `cmu-boot.toml`.
@@ -89,6 +91,9 @@ pub enum StateError {
         max_attempts: u32,
         boot_count: u64,
     },
+    InvalidPolicy {
+        reason: String,
+    },
     Corrupt {
         path: PathBuf,
         reason: String,
@@ -108,6 +113,10 @@ impl fmt::Display for StateError {
             } => write!(
                 f,
                 "anti-bootloop attempts exhausted (0/{max_attempts} remaining after {boot_count} boot(s)); falling through to stock"
+            ),
+            Self::InvalidPolicy { reason } => write!(
+                f,
+                "invalid anti-bootloop safety policy ({reason}); failing closed to stock"
             ),
             Self::Corrupt { path, reason } => write!(
                 f,
@@ -140,6 +149,7 @@ impl BootState {
     }
 
     pub fn parse(input: &str) -> Result<Self, String> {
+        let mut seen_keys = BTreeSet::new();
         let mut schema: Option<u32> = None;
         let mut status: Option<BootStatus> = None;
         let mut remaining_attempts: Option<u32> = None;
@@ -157,6 +167,9 @@ impl BootState {
             };
             let k = k.trim();
             let v = v.trim();
+            if !seen_keys.insert(k) {
+                return Err(format!("line {}: duplicate state key {k:?}", idx + 1));
+            }
             match k {
                 "schema" => {
                     let s = v
@@ -232,9 +245,19 @@ pub fn state_file_path(boot_dir: &Path) -> PathBuf {
 /// (`Err(StateError::Corrupt)`) if the file is a symlink, oversized, or unparseable.
 pub fn load_state(boot_dir: &Path) -> Result<Option<BootState>, StateError> {
     let path = state_file_path(boot_dir);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
+    let f = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+    {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(StateError::Corrupt {
+                path,
+                reason: "state path is a symlink (rejected via O_NOFOLLOW)".to_string(),
+            });
+        }
         Err(e) => {
             return Err(StateError::Io {
                 path,
@@ -242,10 +265,14 @@ pub fn load_state(boot_dir: &Path) -> Result<Option<BootState>, StateError> {
             });
         }
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let meta = f.metadata().map_err(|e| StateError::Io {
+        path: path.clone(),
+        source: e.to_string(),
+    })?;
+    if !meta.file_type().is_file() {
         return Err(StateError::Corrupt {
             path,
-            reason: "state path is not a regular non-symlink file".to_string(),
+            reason: "state path is not a regular file".to_string(),
         });
     }
     if meta.len() > MAX_STATE_BYTES {
@@ -255,10 +282,6 @@ pub fn load_state(boot_dir: &Path) -> Result<Option<BootState>, StateError> {
         });
     }
 
-    let f = File::open(&path).map_err(|e| StateError::Io {
-        path: path.clone(),
-        source: e.to_string(),
-    })?;
     let mut buf = Vec::new();
     f.take(MAX_STATE_BYTES + 1)
         .read_to_end(&mut buf)
@@ -286,6 +309,16 @@ pub fn plan_next_attempt(
     manifest: &BootManifest,
 ) -> Result<AttemptPlan, StateError> {
     let max_attempts = manifest.safety.max_unsettled_boots;
+    if max_attempts == 0 || max_attempts > MAX_UNSETTLED_BOOTS_LIMIT {
+        return Err(StateError::InvalidPolicy {
+            reason: format!(
+                "max_unsettled_boots must be in 1..={MAX_UNSETTLED_BOOTS_LIMIT} (got {max_attempts})"
+            ),
+        });
+    }
+    let next_from_fresh = max_attempts.checked_sub(1).ok_or_else(|| StateError::InvalidPolicy {
+        reason: "max_unsettled_boots underflow".to_string(),
+    })?;
     let fp = manifest.fingerprint();
 
     match existing {
@@ -294,7 +327,7 @@ pub fn plan_next_attempt(
             next_state: BootState {
                 schema: STATE_SCHEMA_V1,
                 status: BootStatus::Unsettled,
-                remaining_attempts: max_attempts - 1,
+                remaining_attempts: next_from_fresh,
                 max_attempts,
                 boot_count: 1,
                 manifest_sha256: Some(fp),
@@ -313,7 +346,7 @@ pub fn plan_next_attempt(
                     next_state: BootState {
                         schema: STATE_SCHEMA_V1,
                         status: BootStatus::Unsettled,
-                        remaining_attempts: max_attempts - 1,
+                        remaining_attempts: next_from_fresh,
                         max_attempts,
                         boot_count: prev.boot_count.saturating_add(1),
                         manifest_sha256: Some(fp),
@@ -328,7 +361,7 @@ pub fn plan_next_attempt(
                     next_state: BootState {
                         schema: STATE_SCHEMA_V1,
                         status: BootStatus::Unsettled,
-                        remaining_attempts: max_attempts - 1,
+                        remaining_attempts: next_from_fresh,
                         max_attempts,
                         boot_count: prev.boot_count.saturating_add(1),
                         manifest_sha256: Some(fp),
@@ -338,20 +371,20 @@ pub fn plan_next_attempt(
             }
 
             // Previous boot was unsettled.
-            if prev.remaining_attempts == 0 {
+            let current_remaining = prev.remaining_attempts.min(max_attempts);
+            let Some(next_remaining) = current_remaining.checked_sub(1) else {
                 return Err(StateError::Exhausted {
                     max_attempts: prev.max_attempts,
                     boot_count: prev.boot_count,
                 });
-            }
+            };
 
-            let current_remaining = prev.remaining_attempts.min(max_attempts);
             Ok(AttemptPlan {
                 current_remaining,
                 next_state: BootState {
                     schema: STATE_SCHEMA_V1,
                     status: BootStatus::Unsettled,
-                    remaining_attempts: current_remaining - 1,
+                    remaining_attempts: next_remaining,
                     max_attempts,
                     boot_count: prev.boot_count.saturating_add(1),
                     manifest_sha256: Some(fp),
@@ -407,11 +440,14 @@ pub(crate) fn atomic_write_and_fsync(
     let tmp_path = dir.join(tmp_name);
     let final_path = dir.join(final_name);
 
+    // Unlink any stale temp file or symlink before exclusive O_NOFOLLOW creation.
+    let _ = fs::remove_file(&tmp_path);
+
     {
         let mut f = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp_path)
             .map_err(|e| (tmp_path.clone(), e.to_string()))?;
         f.write_all(bytes)

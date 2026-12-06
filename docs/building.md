@@ -41,8 +41,8 @@ The stock Mazda Connect Gen-1 CMU (`74.00.324A NA`) runs **Linux 3.0.35** on an 
 Key Linux 3.0.35 syscall & ABI invariants enforced in `crates/greenlight-boot`:
 - **Zero dynamic libraries & zero kernel-version ABI gate:** `.cargo/config.toml` configures `armv7-unknown-linux-musleabihf` with `linker = "rust-lld"` and `["-C", "target-feature=+crt-static", "-C", "link-arg=-static"]`, producing a single ~520 KiB stripped static ELF (`ARMv7-A`, `Thumb-2`, `VFPv3-D16`, hard-float EABI) that cross-compiles directly on macOS or Linux without an external C cross-linker.
 - **`SYS_init_module` (ARM EABI #128), NOT `SYS_finit_module`:** `finit_module` was introduced in Linux 3.8 and fails with `-ENOSYS` on 3.0.35. `greenlight-boot` reads `oc_kexec.ko` into a bounded buffer once (zero TOCTOU), verifies its SHA-256 in memory, and calls `SYS_init_module(ptr, len, params)`.
-- **Classic POSIX atomic persistence on FAT32/VFAT:** State transitions use `open(O_CREAT|O_TRUNC)` -> `write` -> `fsync(file_fd)` -> `rename(2)` -> `fsync(parent_dir_fd)`. It deliberately avoids `O_TMPFILE` (Linux 3.11) and `renameat2` (Linux 3.15).
-- **Classic `evdev` + `sysfs` interlocks:** Escape-hatch polling uses the Linux 2.6+ `EVIOCGKEY` ioctl (`0x80604518`) across `/dev/input/event*`; Reverse gear sense reads `/sys/class/gpio/Reverse/value` (falling back to `/sys/class/gpio/gpio43/value`, `DI_VIP_SHIFTR`).
+- **Classic POSIX atomic persistence & `openat(O_NOFOLLOW)` containment on FAT32/VFAT:** State transitions unlink any stale `.tmp`, create a fresh file via `open(O_CREAT|O_EXCL|O_NOFOLLOW)` -> `write` -> `fsync(file_fd)` -> `rename(2)` -> `fsync(parent_dir_fd)` (deliberately avoiding `O_TMPFILE` [Linux 3.11] and `renameat2` [Linux 3.15]). Payload reads walk `boot_dir` step-by-step via `openat(O_NOFOLLOW|O_CLOEXEC)` (Linux 2.6.16+) and verify ELF/FDT/`zImage` binary magic and non-empty size bounds before burning an attempt.
+- **Classic `evdev` + `sysfs` interlocks (zero-TOCTOU FMVSS 111 Reverse):** Reverse gear sense reads `/sys/class/gpio/Reverse/value` (falling back to a temporary export/unexport of `/sys/class/gpio/gpio43/value`, `DI_VIP_SHIFTR`, so stock `cmu_io`/`vim_app` never sees `-EBUSY`) **three times**: before hashing, after hashing (before burning an attempt), and immediately before `SYS_init_module` (remounting `/tmp/mnt/data_persist` back RW if a late Reverse abort or failed `SYS_init_module` occurs). Escape-hatch polling checks `/tmp/greenlight-escape-hatch`, `/run/greenlight-escape-hatch`, and Linux 2.6+ `EVIOCGKEY` (`0x80604518`, opened `O_NONBLOCK|O_CLOEXEC`) across `/dev/input/event*`. *(Note: during very early stock 3.0.35 boot before `vim_app` spawns a uinput device, the physical Commander Back button is delivered over VIP SPI; carrier hooks running pre-`vim_app` should assert `/tmp/greenlight-escape-hatch` if VIP reports Back held.)*
 - **Lean, auditable dependency graph:** `crates/greenlight-boot` depends **only** on `libc` (pure-Rust FIPS 180-4 SHA-256 and strict TOML schema v1 parser with zero proc-macro or crypto supply-chain bloat).
 
 ### Build Commands
@@ -77,6 +77,8 @@ Runtime-only proprietary blobs (Bookworm armhf sysroot, TI WL1285Q firmware, NXP
 | `GREENLIGHT_RUST_IMAGE` | `greenlight-rust-armhf:latest` | Docker image with Rust + `armv7-unknown-linux-gnueabihf` + `arm-linux-gnueabihf-g++` |
 | `GREENLIGHT_KERNEL_IMAGE` | `mazda-linux6-builder:latest` | Docker image for ARMv7 kernel/DTB/kexec build |
 | `GREENLIGHT_KERNEL_VOL` | `linux7-build` | Docker volume containing the configured Linux 7.3.7 source tree at `/build/linux` |
+| `GREENLIGHT_CARGO_REG_VOL` | `greenlight-cargo-reg` | Docker volume caching Cargo crates.io registry across builds |
+| `GREENLIGHT_CARGO_GIT_VOL` | `greenlight-cargo-git` | Docker volume caching Cargo git dependencies across builds |
 
 *(Legacy aliases `SCRATCH_DIR`, `KEXEC_DIR`, `OUT_DIR`, and `IMAGE_TAG` remain accepted as fallbacks if the `GREENLIGHT_*` equivalents are unset.)*
 
@@ -123,8 +125,10 @@ export GREENLIGHT_OUT_DIR="$PWD/dist"
 ./scripts/build-cmu-image.sh --check-deps
 
 # 2. Run the full reproducible build (runs --check-deps automatically first,
-#    merges board/mazda-gen1/kernel.fragment into .config, and enforces the
-#    Zero-Brick Kconfig gate asserting MTD/NVMEM/OCOTP/IMX_THERMAL stay disabled)
+#    merges board/mazda-gen1/kernel.fragment into .config, and enforces BOTH
+#    the fail-closed Zero-Brick Kconfig gate [MTD/SPI-NOR/GPMI/NVMEM/OCOTP/IMX_THERMAL
+#    unset + CONFIG_ARM_APPENDED_DTB=y] AND the Compiled-DTB gate [fdtget asserting
+#    status="disabled" on ecspi1, gpmi, usdhc3, and ocotp])
 ./scripts/build-cmu-image.sh
 ```
 
@@ -205,6 +209,8 @@ Once Greenlight OS boots cleanly in mainline Linux 7.3.7 (after `greenlightd` re
 | `15` | Pre-kexec state `fsync`, storage quiesce (`MS_REMOUNT\|MS_RDONLY`), or `SYS_init_module` failed | Fall through to stock Mazda Connect |
 
 > **Reverse GPIO Polarity Note:** On stock Mazda Connect Gen-1 (`74.00.324A NA`, Linux 3.0.35), `/sys/class/gpio/Reverse/value` (`DI_VIP_SHIFTR`, `GPIO2_IO11` / GPIO 43) empirically reads `1` when idle in Park and `0` when Reverse is engaged (active-low). `greenlight-boot` defaults to `--reverse-active-low`; override with `--reverse-active-high` or `--reverse-gpio <PATH>` for alternate boards/harnesses.
+>
+> **v1 Embedded-Payload `oc_kexec.ko` & `cmdline` Note:** On Mazda Gen-1 v1 builds, `oc_kexec.ko` embeds the appended `zImage+dtb` via `.incbin` and the kernel consumes bootargs from the DTB `chosen/bootargs` node (`board/mazda-gen1/imx6q-mazda-cmu.dts`). `greenlight-boot` validates `cmdline` in `cmu-boot.toml` and passes it in `KexecRequest` for future non-embedded trampolines; `SYS_init_module` currently receives the verified `oc_kexec.ko` bytes plus any explicit `--module-params`.
 
 ---
 

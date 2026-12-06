@@ -9,8 +9,8 @@
 //! - End-to-end `pack` + `verify` + `dry-run` + `boot` + `settle` + CLI binary execution
 
 use greenlight_boot::manifest::{
-    BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, ManifestError, PayloadKind, SafeRelPath,
-    SafetyPolicy,
+    BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, MAX_UNSETTLED_BOOTS_LIMIT,
+    ManifestError, PayloadKind, SafeRelPath, SafetyPolicy,
 };
 use greenlight_boot::pack::{PackOptions, discover_artifacts, pack_boot_dir};
 use greenlight_boot::platform::{
@@ -19,10 +19,15 @@ use greenlight_boot::platform::{
 };
 use greenlight_boot::sha256::{Digest, Sha256};
 use greenlight_boot::state::{
-    BootState, BootStatus, load_state, save_state_atomic, settle_boot, state_file_path,
+    BootState, BootStatus, StateError, load_state, plan_next_attempt, save_state_atomic,
+    settle_boot, state_file_path,
 };
-use greenlight_boot::verify::{VerifyError, verify_all_streaming};
+use greenlight_boot::verify::{
+    ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, ELF_MAGIC, FDT_MAGIC, MAX_DTB_BYTES,
+    UIMAGE_MAGIC_BE, VerifyError, verify_all_streaming,
+};
 use greenlight_boot::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -56,6 +61,34 @@ impl Drop for TempDir {
     }
 }
 
+fn synthetic_kexec_bytes(tag: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&ELF_MAGIC);
+    v.extend_from_slice(&[1, 1, 1, 0]); // ELF32 LE v1 SYSV
+    v.extend_from_slice(&tag.repeat(256));
+    v
+}
+
+fn synthetic_zimage_bytes(tag: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x00; ARM_ZIMAGE_MAGIC_OFFSET];
+    v.extend_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+    v.extend_from_slice(&tag.repeat(512));
+    v
+}
+
+fn synthetic_dtb_bytes(tag: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&FDT_MAGIC);
+    v.extend_from_slice(&tag.repeat(128));
+    v
+}
+
+fn synthetic_initramfs_bytes(tag: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x1f, 0x8b, 0x08, 0x00];
+    v.extend_from_slice(&tag.repeat(384));
+    v
+}
+
 struct Fixture {
     dir: TempDir,
     manifest_path: PathBuf,
@@ -67,11 +100,11 @@ impl Fixture {
         let dir = TempDir::new(prefix);
         let src = TempDir::new(&format!("{prefix}-src"));
 
-        // Synthetic payloads large enough to span multiple SHA-256 blocks
-        let kexec_bytes = b"ELF-OC-KEXEC-TRAMPOLINE-PAYLOAD".repeat(256);
-        let kernel_bytes = b"ARM-ZIMAGE-7.3.7-GREENLIGHT".repeat(512);
-        let dtb_bytes = b"\xd0\x0d\xfe\xedIMX6Q-MAZDA-CMU-DTB".repeat(128);
-        let initramfs_bytes = b"\x1f\x8b\x08INITRAMFS-CPIO-GZ".repeat(384);
+        // Synthetic payloads large enough to span multiple SHA-256 blocks with valid binary headers
+        let kexec_bytes = synthetic_kexec_bytes(b"OC-KEXEC-TRAMPOLINE-PAYLOAD");
+        let kernel_bytes = synthetic_zimage_bytes(b"ARM-ZIMAGE-7.3.7-GREENLIGHT");
+        let dtb_bytes = synthetic_dtb_bytes(b"IMX6Q-MAZDA-CMU-DTB");
+        let initramfs_bytes = synthetic_initramfs_bytes(b"INITRAMFS-CPIO-GZ");
 
         let kexec_src = src.path().join("oc_kexec_greenlight-hw11.ko");
         let kernel_src = src.path().join("zImage-7.3.7-greenlight");
@@ -465,14 +498,17 @@ fn anti_bootloop_decrements_before_quiesce_and_kexec_and_exhausts_safely() {
             && persisted_state.boot_count == 1
     ));
 
-    // Assert exact platform event ordering!
+    // Assert exact platform event ordering (including post-hash & pre-kexec FMVSS 111 Reverse re-checks)!
     let expected_kexec_sha = Sha256::hash_bytes(&fix.kexec_bytes);
     assert_eq!(
         mock1.events,
         vec![
             PlatformEvent::CheckReverse,
             PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
             PlatformEvent::QuiesceStorage,
+            PlatformEvent::CheckReverse,
             PlatformEvent::KexecLoadModule {
                 module_len: fix.kexec_bytes.len(),
                 module_sha256: expected_kexec_sha,
@@ -608,7 +644,7 @@ fn newly_packed_manifest_resets_exhausted_counter_from_prior_broken_build() {
     // User updates kernel + cmu-boot.toml with a fixed kernel (without deleting state file)
     let mut new_manifest = old_manifest;
     let kernel_path = new_manifest.kernel.join_under(fix.boot_dir());
-    let new_kernel_bytes = b"FIXED-ZIMAGE-7.3.7-GREENLIGHT".repeat(256);
+    let new_kernel_bytes = synthetic_zimage_bytes(b"FIXED-ZIMAGE-7.3.7-GREENLIGHT");
     fs::write(&kernel_path, &new_kernel_bytes).unwrap();
     new_manifest.sha256.kernel = Sha256::hash_bytes(&new_kernel_bytes);
     fs::write(&fix.manifest_path, new_manifest.to_toml_string()).unwrap();
@@ -759,6 +795,8 @@ fn storage_quiesce_failure_aborts_before_kexec() {
         vec![
             PlatformEvent::CheckReverse,
             PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
             PlatformEvent::QuiesceStorage,
         ]
     );
@@ -766,7 +804,7 @@ fn storage_quiesce_failure_aborts_before_kexec() {
 }
 
 #[test]
-fn kexec_failure_returns_fallthrough_and_keeps_decremented_counter() {
+fn kexec_failure_returns_fallthrough_restores_storage_and_keeps_decremented_counter() {
     let fix = Fixture::create("kexec-fail", SafetyPolicy::default());
     let mut mock = MockPlatform {
         kexec_result: Err(PlatformError::KexecFailed("EINVAL".into())),
@@ -780,6 +818,23 @@ fn kexec_failure_returns_fallthrough_and_keeps_decremented_counter() {
             reason: FallthroughReason::KexecFailed(_)
         }
     ));
+    let expected_kexec_sha = Sha256::hash_bytes(&fix.kexec_bytes);
+    assert_eq!(
+        mock.events,
+        vec![
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::QuiesceStorage,
+            PlatformEvent::CheckReverse,
+            PlatformEvent::KexecLoadModule {
+                module_len: fix.kexec_bytes.len(),
+                module_sha256: expected_kexec_sha,
+            },
+            PlatformEvent::RestoreStorage,
+        ]
+    );
     let persisted = load_state(fix.boot_dir()).unwrap().unwrap();
     assert_eq!(persisted.status, BootStatus::Unsettled);
     assert_eq!(persisted.remaining_attempts, 1);
@@ -853,22 +908,22 @@ fn end_to_end_cli_pack_verify_dry_run_settle_and_tamper_detection() {
 
     fs::write(
         artifacts.path().join("oc_kexec_greenlight-hw11.ko"),
-        b"KEXEC-BINARY-CONTENT".repeat(128),
+        synthetic_kexec_bytes(b"KEXEC-BINARY-CONTENT"),
     )
     .unwrap();
     fs::write(
         artifacts.path().join("zImage-7.3.7-greenlight-hw11"),
-        b"ZIMAGE-CONTENT".repeat(256),
+        synthetic_zimage_bytes(b"ZIMAGE-CONTENT"),
     )
     .unwrap();
     fs::write(
         artifacts.path().join("imx6q-mazda-cmu.dtb"),
-        b"DTB-CONTENT".repeat(64),
+        synthetic_dtb_bytes(b"DTB-CONTENT"),
     )
     .unwrap();
     fs::write(
         artifacts.path().join("initramfs-hw11.cpio.gz"),
-        b"INITRAMFS-CONTENT".repeat(192),
+        synthetic_initramfs_bytes(b"INITRAMFS-CONTENT"),
     )
     .unwrap();
 
@@ -1001,10 +1056,10 @@ fn pack_in_place_and_missing_manifest_fallthrough() {
     let dtb = boot.join("imx6q-mazda-cmu.dtb");
     let initramfs = boot.join("initramfs.cpio.gz");
 
-    fs::write(&kexec, b"in-place-kexec").unwrap();
-    fs::write(&kernel, b"in-place-kernel").unwrap();
-    fs::write(&dtb, b"in-place-dtb").unwrap();
-    fs::write(&initramfs, b"in-place-initramfs").unwrap();
+    fs::write(&kexec, synthetic_kexec_bytes(b"in-place-kexec")).unwrap();
+    fs::write(&kernel, synthetic_zimage_bytes(b"in-place-kernel")).unwrap();
+    fs::write(&dtb, synthetic_dtb_bytes(b"in-place-dtb")).unwrap();
+    fs::write(&initramfs, synthetic_initramfs_bytes(b"in-place-initramfs")).unwrap();
 
     // Before packing, missing manifest must cleanly fall through with code 10.
     let mut mock = MockPlatform::default();
@@ -1116,12 +1171,13 @@ fn linux_platform_reads_reverse_gpio_escape_flag_and_quiesce_mounts() {
 
     let mut plat = LinuxPlatform::new(PlatformConfig {
         reverse_gpio_paths: vec![gpio.clone()],
+        explicit_reverse_gpio: true,
         reverse_gpio_export_num: None,
         reverse_active_low: true,
         escape_flag_paths: vec![esc.clone()],
         input_dev_dir: dir.path().join("no-input"),
         escape_keycodes: vec![158, 14, 1],
-        quiesce_mount_path: PathBuf::from("/tmp/mnt/data_persist"),
+        quiesce_mount_path: PathBuf::from("/tmp/mnt/data_persist/"),
         proc_mounts_path: mounts.clone(),
     });
 
@@ -1134,8 +1190,10 @@ fn linux_platform_reads_reverse_gpio_escape_flag_and_quiesce_mounts() {
     assert_eq!(plat.is_escape_hatch_triggered(EscapeHatch::HoldBack), Ok(true));
     assert_eq!(plat.is_escape_hatch_triggered(EscapeHatch::None), Ok(false));
 
-    // Already mounted RO in proc_mounts -> quiesce_storage succeeds without EPERM
+    // Already mounted RO in proc_mounts (even with trailing slash!) -> quiesce_storage succeeds without EPERM
     assert_eq!(plat.quiesce_storage(), Ok(()));
+    // restore_storage is a clean no-op because quiesce_storage didn't flip RW -> RO
+    assert_eq!(plat.restore_storage(), Ok(()));
 
     // Missing Reverse GPIO -> fail-closed ReverseProbe error
     fs::remove_file(&gpio).unwrap();
@@ -1143,4 +1201,343 @@ fn linux_platform_reads_reverse_gpio_escape_flag_and_quiesce_mounts() {
         plat.is_reverse_engaged(),
         Err(PlatformError::ReverseProbe(_))
     ));
+}
+
+// ── 7. Security & Audit Remediation Regression Tests (P0-2..P0-4, P1, P2) ────
+
+#[test]
+fn mid_hash_reverse_aborts_before_burning_attempt_or_quiesce() {
+    let fix = Fixture::create("mid-hash-reverse", SafetyPolicy::default());
+    let mut mock = MockPlatform {
+        reverse_sequence: VecDeque::from([Ok(false), Ok(true)]),
+        ..MockPlatform::with_state_inspection(fix.boot_dir())
+    };
+
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+    assert!(matches!(
+        out,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::ReverseEngaged
+        }
+    ));
+    assert_eq!(
+        mock.events,
+        vec![
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::CheckReverse,
+        ]
+    );
+    assert!(
+        load_state(fix.boot_dir()).unwrap().is_none(),
+        "mid-hash Reverse must abort BEFORE burning an anti-bootloop attempt"
+    );
+    assert!(mock.last_kexec_bytes.is_none());
+}
+
+#[test]
+fn late_reverse_after_quiesce_restores_storage_and_skips_kexec() {
+    let fix = Fixture::create("late-reverse", SafetyPolicy::default());
+    let mut mock = MockPlatform {
+        reverse_sequence: VecDeque::from([Ok(false), Ok(false), Ok(true)]),
+        ..MockPlatform::with_state_inspection(fix.boot_dir())
+    };
+
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+    assert!(matches!(
+        out,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::ReverseEngaged
+        }
+    ));
+    assert_eq!(
+        mock.events,
+        vec![
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::QuiesceStorage,
+            PlatformEvent::CheckReverse,
+            PlatformEvent::RestoreStorage,
+        ]
+    );
+    assert!(mock.last_kexec_bytes.is_none());
+}
+
+#[test]
+fn plan_next_attempt_rejects_zero_or_excessive_max_unsettled_boots() {
+    let fix = Fixture::create("zero-max-policy", SafetyPolicy::default());
+    let mut manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
+
+    // Direct API caller constructing max_unsettled_boots = 0 must NEVER wrap 0u32 - 1 -> u32::MAX!
+    manifest.safety.max_unsettled_boots = 0;
+    assert!(matches!(
+        plan_next_attempt(None, &manifest),
+        Err(StateError::InvalidPolicy { .. })
+    ));
+
+    // Also guard > MAX_UNSETTLED_BOOTS_LIMIT
+    manifest.safety.max_unsettled_boots = MAX_UNSETTLED_BOOTS_LIMIT + 1;
+    assert!(matches!(
+        plan_next_attempt(None, &manifest),
+        Err(StateError::InvalidPolicy { .. })
+    ));
+}
+
+#[test]
+fn boot_state_rejects_duplicate_keys() {
+    let dup = "\
+schema = 1
+status = \"unsettled\"
+remaining_attempts = 1
+remaining_attempts = 99
+max_attempts = 2
+boot_count = 1
+";
+    assert!(
+        BootState::parse(dup).is_err(),
+        "duplicate keys in cmu-boot.state must fail closed"
+    );
+}
+
+#[test]
+fn proc_mounts_normalizes_trailing_slashes_and_octal_escapes() {
+    let mounts = "\
+/dev/mmcblk0p5 /tmp/mnt/data_persist ext4 rw,relatime 0 0
+/dev/sda1 /mnt/my\\040sd\\011card vfat ro,noatime 0 0
+rootfs / rootfs rw 0 0
+";
+    assert_eq!(
+        parse_proc_mounts_state(mounts, "/tmp/mnt/data_persist/"),
+        MountState::MountedReadWrite
+    );
+    assert_eq!(
+        parse_proc_mounts_state(mounts, "/tmp/mnt/data_persist///"),
+        MountState::MountedReadWrite
+    );
+    assert_eq!(
+        parse_proc_mounts_state(mounts, "/mnt/my sd\tcard"),
+        MountState::MountedReadOnly
+    );
+    assert_eq!(
+        parse_proc_mounts_state(mounts, "/mnt/my sd\tcard/"),
+        MountState::MountedReadOnly
+    );
+    assert_eq!(
+        parse_proc_mounts_state(mounts, "/"),
+        MountState::MountedReadWrite
+    );
+}
+
+#[test]
+fn verifier_rejects_empty_payload_oversized_dtb_and_invalid_magic_before_step_5() {
+    // 1. 0-byte kexec_module (even with matching SHA-256 of empty bytes) must fail closed before Step 5!
+    let fix_empty = Fixture::create("empty-kexec", SafetyPolicy::default());
+    let mut m_empty = BootManifest::from_file(&fix_empty.manifest_path).unwrap();
+    let kexec_path = m_empty.kexec_module.join_under(fix_empty.boot_dir());
+    fs::write(&kexec_path, b"").unwrap();
+    m_empty.sha256.kexec_module = Sha256::hash_bytes(b"");
+    fs::write(&fix_empty.manifest_path, m_empty.to_toml_string()).unwrap();
+
+    let mut mock = MockPlatform::with_state_inspection(fix_empty.boot_dir());
+    let out = execute_boot(fix_empty.boot_dir(), &fix_empty.manifest_path, "", &mut mock);
+    assert!(matches!(
+        out,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::Integrity(VerifyError::EmptyPayload {
+                kind: PayloadKind::KexecModule,
+                ..
+            })
+        }
+    ));
+    assert!(load_state(fix_empty.boot_dir()).unwrap().is_none());
+    assert!(!mock.events.contains(&PlatformEvent::QuiesceStorage));
+
+    // 2. Bad ELF magic on kexec_module (with matching SHA-256)
+    let fix_magic = Fixture::create("bad-magic", SafetyPolicy::default());
+    let mut m_magic = BootManifest::from_file(&fix_magic.manifest_path).unwrap();
+    let bad_ko = b"NOT-AN-ELF-MODULE".repeat(16);
+    fs::write(m_magic.kexec_module.join_under(fix_magic.boot_dir()), &bad_ko).unwrap();
+    m_magic.sha256.kexec_module = Sha256::hash_bytes(&bad_ko);
+    assert!(matches!(
+        verify_all_streaming(fix_magic.boot_dir(), &m_magic),
+        Err(VerifyError::InvalidMagic {
+            kind: PayloadKind::KexecModule,
+            ..
+        })
+    ));
+
+    // 3. Bad FDT magic on DTB (with matching SHA-256)
+    let fix_dtb = Fixture::create("bad-dtb-magic", SafetyPolicy::default());
+    let mut m_dtb = BootManifest::from_file(&fix_dtb.manifest_path).unwrap();
+    let bad_dtb = b"NOT-A-DTB-HEADER".repeat(16);
+    fs::write(m_dtb.dtb.join_under(fix_dtb.boot_dir()), &bad_dtb).unwrap();
+    m_dtb.sha256.dtb = Sha256::hash_bytes(&bad_dtb);
+    assert!(matches!(
+        verify_all_streaming(fix_dtb.boot_dir(), &m_dtb),
+        Err(VerifyError::InvalidMagic {
+            kind: PayloadKind::Dtb,
+            ..
+        })
+    ));
+
+    // 4. Bad ARM zImage magic on kernel rejected, while U-Boot uImage magic is accepted
+    let fix_kern = Fixture::create("bad-kernel-magic", SafetyPolicy::default());
+    let mut m_kern = BootManifest::from_file(&fix_kern.manifest_path).unwrap();
+    let bad_kern = b"NOT-A-KERNEL-IMAGE".repeat(16);
+    fs::write(m_kern.kernel.join_under(fix_kern.boot_dir()), &bad_kern).unwrap();
+    m_kern.sha256.kernel = Sha256::hash_bytes(&bad_kern);
+    assert!(matches!(
+        verify_all_streaming(fix_kern.boot_dir(), &m_kern),
+        Err(VerifyError::InvalidMagic {
+            kind: PayloadKind::Kernel,
+            ..
+        })
+    ));
+
+    let mut uimage = UIMAGE_MAGIC_BE.to_vec();
+    uimage.extend_from_slice(&[0u8; 64]);
+    fs::write(m_kern.kernel.join_under(fix_kern.boot_dir()), &uimage).unwrap();
+    m_kern.sha256.kernel = Sha256::hash_bytes(&uimage);
+    assert!(verify_all_streaming(fix_kern.boot_dir(), &m_kern).is_ok());
+
+    // 5. DTB exceeding MAX_DTB_BYTES (4 MiB) is rejected
+    let fix_big = Fixture::create("big-dtb", SafetyPolicy::default());
+    let m_big = BootManifest::from_file(&fix_big.manifest_path).unwrap();
+    let dtb_p = m_big.dtb.join_under(fix_big.boot_dir());
+    let f = fs::File::create(&dtb_p).unwrap();
+    f.set_len(MAX_DTB_BYTES + 1).unwrap();
+    assert!(matches!(
+        verify_all_streaming(fix_big.boot_dir(), &m_big),
+        Err(VerifyError::TooLarge {
+            kind: PayloadKind::Dtb,
+            ..
+        })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_state_stale_tmp_symlink_and_intermediate_dir_symlink_are_handled_safely() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlink at cmu-boot.state is rejected by load_state (O_NOFOLLOW)
+    let dir = TempDir::new("symlink-state");
+    let outside = TempDir::new("symlink-state-outside");
+    let outside_target = outside.path().join("secret.txt");
+    fs::write(&outside_target, "UNTOUCHED").unwrap();
+
+    symlink(&outside_target, state_file_path(dir.path())).unwrap();
+    assert!(load_state(dir.path()).is_err());
+    fs::remove_file(state_file_path(dir.path())).unwrap();
+
+    // 2. Pre-existing symlink at cmu-boot.state.tmp is unlinked safely without overwriting target!
+    let tmp_path = dir.path().join("cmu-boot.state.tmp");
+    symlink(&outside_target, &tmp_path).unwrap();
+    let sample_state = BootState {
+        schema: 1,
+        status: BootStatus::Settled,
+        remaining_attempts: 2,
+        max_attempts: 2,
+        boot_count: 0,
+        manifest_sha256: None,
+    };
+    save_state_atomic(dir.path(), &sample_state).unwrap();
+    assert_eq!(
+        fs::read_to_string(&outside_target).unwrap(),
+        "UNTOUCHED",
+        "stale .tmp symlink target must NEVER be overwritten"
+    );
+    assert!(load_state(dir.path()).unwrap().is_some());
+
+    // 3. Intermediate directory symlink inside boot_dir (`boot -> outside_dir`) rejected by openat(O_NOFOLLOW)
+    let fix = Fixture::create("intermediate-dir-symlink", SafetyPolicy::default());
+    let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
+    let relocated = TempDir::new("relocated-boot-dir");
+    let real_boot = fix.boot_dir().join("boot");
+    let dst_boot = relocated.path().join("boot");
+    fs::rename(&real_boot, &dst_boot).unwrap();
+    symlink(&dst_boot, &real_boot).unwrap();
+
+    assert!(matches!(
+        verify_all_streaming(fix.boot_dir(), &manifest),
+        Err(VerifyError::SymlinkRejected { .. })
+    ));
+}
+
+#[test]
+fn manifest_rejects_control_chars_in_cmdline_and_pack_accepts_root_boot_subdir() {
+    let h = "b".repeat(64);
+    let bad_cmdline_esc = format!(
+        "\
+schema = 1
+name = \"Greenlight\"
+board = \"mazda-gen1-imx6q\"
+kexec_module = \"oc_kexec.ko\"
+kernel = \"zImage\"
+dtb = \"cmu.dtb\"
+initramfs = \"initramfs.cpio.gz\"
+cmdline = \"console=ttymxc1\\u0007quiet\"
+[sha256]
+kexec_module = \"{h}\"
+kernel = \"{h}\"
+dtb = \"{h}\"
+initramfs = \"{h}\"
+"
+    );
+    assert!(matches!(
+        BootManifest::parse(&bad_cmdline_esc),
+        Err(ManifestError::InvalidValue { .. })
+    ));
+
+    let bad_cmdline_raw = bad_cmdline_esc.replace("\\u0007", "\x07");
+    assert!(matches!(
+        BootManifest::parse(&bad_cmdline_raw),
+        Err(ManifestError::Syntax { .. })
+    ));
+
+    // Pack with --boot-subdir "/" normalizes cleanly to root of out_dir
+    let src = TempDir::new("root-subdir-src");
+    let out = TempDir::new("root-subdir-out");
+    let kexec = src.path().join("oc_kexec.ko");
+    let kernel = src.path().join("zImage-7.3.7");
+    let dtb = src.path().join("imx6q-mazda-cmu.dtb");
+    let initramfs = src.path().join("initramfs.cpio.gz");
+    fs::write(&kexec, synthetic_kexec_bytes(b"root-k")).unwrap();
+    fs::write(&kernel, synthetic_zimage_bytes(b"root-z")).unwrap();
+    fs::write(&dtb, synthetic_dtb_bytes(b"root-d")).unwrap();
+    fs::write(&initramfs, synthetic_initramfs_bytes(b"root-i")).unwrap();
+
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: out.path().to_path_buf(),
+        name: "Greenlight Root".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        safety: SafetyPolicy::default(),
+        kexec_module_src: kexec,
+        kernel_src: kernel,
+        dtb_src: dtb,
+        initramfs_src: initramfs,
+        boot_subdir: "/".to_string(),
+        in_place: false,
+    })
+    .expect("pack with boot_subdir '/' should succeed");
+    assert_eq!(packed.manifest.kexec_module.as_str(), "oc_kexec.ko");
+
+    // CLI dry-run with explicit nonexistent --reverse-gpio MUST fail closed with exit code 13
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let missing_gpio = out.path().join("does-not-exist-gpio");
+    let dry_missing = Command::new(bin)
+        .args([
+            "dry-run",
+            "--boot-dir",
+            out.path().to_str().unwrap(),
+            "--reverse-gpio",
+            missing_gpio.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run dry-run missing explicit reverse-gpio");
+    assert_eq!(dry_missing.status.code(), Some(13));
+    assert!(String::from_utf8_lossy(&dry_missing.stderr).contains("REVERSE_PROBE_FAILED"));
 }

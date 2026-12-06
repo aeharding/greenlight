@@ -10,6 +10,8 @@ CONFIG_ARCH_MXC=y
 CONFIG_SOC_IMX6Q=y
 CONFIG_SMP=y
 CONFIG_NR_CPUS=2
+CONFIG_ARM_APPENDED_DTB=y
+# CONFIG_ARM_ATAG_DTB_COMPAT is not set
 CONFIG_VFP=y
 CONFIG_NEON=y
 CONFIG_HIGHMEM=y
@@ -63,9 +65,20 @@ CONFIG_THERMAL_DEFAULT_GOV_STEP_WISE=y
 # CONFIG_PM_DEVFREQ is not set
 
 # ZERO-BRICK LOCKS (Internal NOR/NAND/eMMC/eFuse drivers strictly disabled!)
+# Note: DRM_MSM and RTC_NVMEM must also be disabled so clean imx_v6_v7_defconfig
+# builds do not transitively `select NVMEM`.
 # CONFIG_MTD is not set
+# CONFIG_MTD_BLOCK is not set
+# CONFIG_MTD_SPI_NOR is not set
+# CONFIG_MTD_RAW_NAND is not set
+# CONFIG_MTD_NAND_GPMI_NAND is not set
+# CONFIG_SPI_FSL_QUADSPI is not set
+# CONFIG_DRM_MSM is not set
+# CONFIG_RTC_NVMEM is not set
 # CONFIG_NVMEM is not set
 # CONFIG_NVMEM_IMX_OCOTP is not set
+# CONFIG_NVMEM_IMX_IIM is not set
+# CONFIG_NVMEM_SNVS_LPGPR is not set
 
 # Hardware Video Decode (CODA960 VPU) & Backup Camera (ADV7180 -> IPU2 CSI1)
 CONFIG_MEDIA_SUPPORT=y

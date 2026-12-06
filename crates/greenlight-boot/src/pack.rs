@@ -13,8 +13,9 @@ use crate::sha256::{Digest, Sha256};
 use crate::state::{self, BootState, StateError};
 use crate::verify::{self, VerificationReport, VerifyError};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const COPY_BUF_LEN: usize = 64 * 1024;
@@ -248,13 +249,27 @@ fn stage_payload(
     kind: PayloadKind,
     src: &Path,
 ) -> Result<(SafeRelPath, Digest), PackError> {
-    let meta = fs::metadata(src).map_err(|e| PackError::Io {
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(src)
+        .map_err(|e| PackError::Io {
+            path: src.to_path_buf(),
+            source: format!("missing or symlinked source for `{kind}`: {e}"),
+        })?;
+    let meta = reader.metadata().map_err(|e| PackError::Io {
         path: src.to_path_buf(),
-        source: format!("missing source for `{kind}`: {e}"),
+        source: e.to_string(),
     })?;
     if !meta.file_type().is_file() {
         return Err(PackError::InvalidInput(format!(
             "source for `{kind}` ({}) is not a regular file",
+            src.display()
+        )));
+    }
+    if meta.len() == 0 {
+        return Err(PackError::InvalidInput(format!(
+            "source for `{kind}` ({}) is empty (0 bytes)",
             src.display()
         )));
     }
@@ -279,11 +294,7 @@ fn stage_payload(
             PackError::InvalidInput(format!("non-UTF-8 path {}", rel.display()))
         })?;
         let safe_rel = SafeRelPath::parse(rel_str).map_err(PackError::Manifest)?;
-        let mut f = File::open(&canon_src).map_err(|e| PackError::Io {
-            path: canon_src,
-            source: e.to_string(),
-        })?;
-        let (digest, _) = Sha256::hash_reader(&mut f).map_err(|e| PackError::Io {
+        let (digest, _) = Sha256::hash_reader(&mut reader).map_err(|e| PackError::Io {
             path: src.to_path_buf(),
             source: e.to_string(),
         })?;
@@ -294,10 +305,11 @@ fn stage_payload(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| PackError::InvalidInput(format!("invalid filename {}", src.display())))?;
-    let rel_str = if opts.boot_subdir.is_empty() {
+    let clean_subdir = opts.boot_subdir.trim_matches('/');
+    let rel_str = if clean_subdir.is_empty() {
         fname.to_string()
     } else {
-        format!("{}/{fname}", opts.boot_subdir.trim_matches('/'))
+        format!("{clean_subdir}/{fname}")
     };
     let safe_rel = SafeRelPath::parse(&rel_str).map_err(PackError::Manifest)?;
     let dst = safe_rel.join_under(&opts.out_dir);
@@ -314,28 +326,22 @@ fn stage_payload(
         _ => false,
     };
     if same_file {
-        let mut f = File::open(src).map_err(|e| PackError::Io {
-            path: src.to_path_buf(),
-            source: e.to_string(),
-        })?;
-        let (digest, _) = Sha256::hash_reader(&mut f).map_err(|e| PackError::Io {
+        let (digest, _) = Sha256::hash_reader(&mut reader).map_err(|e| PackError::Io {
             path: src.to_path_buf(),
             source: e.to_string(),
         })?;
         return Ok((safe_rel, digest));
     }
 
-    let mut reader = File::open(src).map_err(|e| PackError::Io {
-        path: src.to_path_buf(),
-        source: e.to_string(),
-    })?;
+    let tmp_dst = dst.with_file_name(format!("{fname}.tmp"));
+    let _ = fs::remove_file(&tmp_dst);
     let mut writer = OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .write(true)
-        .truncate(true)
-        .open(&dst)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp_dst)
         .map_err(|e| PackError::Io {
-            path: dst.clone(),
+            path: tmp_dst.clone(),
             source: e.to_string(),
         })?;
 
@@ -351,19 +357,26 @@ fn stage_payload(
         }
         hasher.update(&buf[..n]);
         writer.write_all(&buf[..n]).map_err(|e| PackError::Io {
-            path: dst.clone(),
+            path: tmp_dst.clone(),
             source: e.to_string(),
         })?;
     }
     writer.flush().map_err(|e| PackError::Io {
-        path: dst.clone(),
+        path: tmp_dst.clone(),
         source: e.to_string(),
     })?;
     state::fsync_file(&writer).map_err(|e| PackError::Io {
-        path: dst.clone(),
+        path: tmp_dst.clone(),
         source: e.to_string(),
     })?;
     drop(writer);
+    fs::rename(&tmp_dst, &dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp_dst);
+        PackError::Io {
+            path: dst.clone(),
+            source: e.to_string(),
+        }
+    })?;
     if let Some(parent) = dst.parent() {
         state::fsync_dir(parent).map_err(|e| PackError::Io {
             path: parent.to_path_buf(),

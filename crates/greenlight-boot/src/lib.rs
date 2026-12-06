@@ -30,6 +30,7 @@ pub use state::{
     plan_next_attempt, save_state_atomic, settle_boot, state_file_path,
 };
 pub use verify::{
-    MAX_KEXEC_MODULE_BYTES, VerificationReport, VerifiedPayload, VerifyError,
+    MAX_DTB_BYTES, MAX_INITRAMFS_BYTES, MAX_KERNEL_BYTES, MAX_KEXEC_MODULE_BYTES,
+    VerificationReport, VerifiedPayload, VerifyError, max_bytes_for_payload, open_contained_file,
     resolve_contained_file, verify_all_streaming, verify_and_load_kexec,
 };

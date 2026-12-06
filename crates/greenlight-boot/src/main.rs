@@ -108,6 +108,7 @@ fn parse_common_boot_args(args: &[String], allow_platform: bool, allow_params: b
         && !p.is_empty()
     {
         platform_cfg.reverse_gpio_paths = vec![PathBuf::from(p)];
+        platform_cfg.explicit_reverse_gpio = true;
         platform_cfg.reverse_gpio_export_num = None;
     }
     if std::env::var("GREENLIGHT_BOOT_REVERSE_ACTIVE_HIGH").as_deref() == Ok("1") {
@@ -126,6 +127,7 @@ fn parse_common_boot_args(args: &[String], allow_platform: bool, allow_params: b
             "--reverse-gpio" if allow_platform => {
                 let p = PathBuf::from(next_val(args, &mut i, "--reverse-gpio")?);
                 platform_cfg.reverse_gpio_paths = vec![p];
+                platform_cfg.explicit_reverse_gpio = true;
                 platform_cfg.reverse_gpio_export_num = None;
             }
             "--reverse-active-high" if allow_platform => {

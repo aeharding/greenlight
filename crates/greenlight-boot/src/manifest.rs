@@ -253,14 +253,33 @@ pub struct BootManifest {
 impl BootManifest {
     /// Load and validate a `cmu-boot.toml` file from disk (size-capped to 64 KiB).
     pub fn from_file(path: &Path) -> Result<Self, ManifestError> {
-        let meta = fs::symlink_metadata(path).map_err(|e| ManifestError::Io {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    ManifestError::InvalidValue {
+                        field: "manifest".to_string(),
+                        reason: format!("{} is a symlink (rejected via O_NOFOLLOW)", path.display()),
+                    }
+                } else {
+                    ManifestError::Io {
+                        path: path.to_path_buf(),
+                        source: e.to_string(),
+                    }
+                }
+            })?;
+        let meta = f.metadata().map_err(|e| ManifestError::Io {
             path: path.to_path_buf(),
             source: e.to_string(),
         })?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        if !meta.file_type().is_file() {
             return Err(ManifestError::InvalidValue {
                 field: "manifest".to_string(),
-                reason: format!("{} must be a regular non-symlink file", path.display()),
+                reason: format!("{} must be a regular file", path.display()),
             });
         }
         if meta.len() > MAX_MANIFEST_BYTES {
@@ -272,13 +291,8 @@ impl BootManifest {
                 ),
             });
         }
-        let mut f = fs::File::open(path).map_err(|e| ManifestError::Io {
-            path: path.to_path_buf(),
-            source: e.to_string(),
-        })?;
         let mut buf = Vec::new();
-        f.by_ref()
-            .take(MAX_MANIFEST_BYTES + 1)
+        f.take(MAX_MANIFEST_BYTES + 1)
             .read_to_end(&mut buf)
             .map_err(|e| ManifestError::Io {
                 path: path.to_path_buf(),
@@ -422,10 +436,10 @@ impl BootManifest {
                 }
                 (Section::Root, "cmdline") => {
                     let s = parse_string(val_str, line_no, "cmdline")?;
-                    if s.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+                    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
                         return Err(ManifestError::InvalidValue {
                             field: "cmdline".to_string(),
-                            reason: "cmdline must not contain NUL or newline characters"
+                            reason: "cmdline must not contain NUL or ASCII control characters"
                                 .to_string(),
                         });
                     }

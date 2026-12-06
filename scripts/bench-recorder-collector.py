@@ -29,29 +29,35 @@ DEFAULT_ROOT = Path(
 ROOT = DEFAULT_ROOT
 INCIDENTS = ROOT / "incidents"
 REPORT_SCRIPT = Path(__file__).resolve().parent / "glrec-report.py"
+_INDEX_LOCK = threading.Lock()
 
 
 def rebuild_index():
-    INCIDENTS.mkdir(parents=True, exist_ok=True)
-    rows = []
-    dirs = sorted([d for d in INCIDENTS.iterdir() if d.is_dir()], key=lambda p: p.stat().st_mtime, reverse=True)
-    for d in dirs[:100]:
-        meta_p = d / "incident.json"
-        reason, evs, vframes = "?", 0, 0
-        if meta_p.exists():
-            try:
-                m = json.loads(meta_p.read_text())
-                reason = m.get("reason", "?")
-                evs = m.get("events_captured", 0)
-                vframes = m.get("video_frames", 0)
-            except Exception:
-                pass
-        ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(d.stat().st_mtime))
-        rows.append(
-            f"<tr><td>{ts_str}</td><td><a href='incidents/{d.name}/'><code>{d.name}</code></a></td>"
-            f"<td><code>{reason}</code></td><td>{evs}</td><td>{vframes}</td></tr>"
+    with _INDEX_LOCK:
+        INCIDENTS.mkdir(parents=True, exist_ok=True)
+        rows = []
+        dirs = sorted(
+            [d for d in INCIDENTS.iterdir() if d.is_dir()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
         )
-    html = f"""<!doctype html>
+        for d in dirs[:100]:
+            meta_p = d / "incident.json"
+            reason, evs, vframes = "?", 0, 0
+            if meta_p.exists():
+                try:
+                    m = json.loads(meta_p.read_text())
+                    reason = m.get("reason", "?")
+                    evs = m.get("events_captured", 0)
+                    vframes = m.get("video_frames", 0)
+                except Exception:
+                    pass
+            ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(d.stat().st_mtime))
+            rows.append(
+                f"<tr><td>{ts_str}</td><td><a href='incidents/{d.name}/'><code>{d.name}</code></a></td>"
+                f"<td><code>{reason}</code></td><td>{evs}</td><td>{vframes}</td></tr>"
+            )
+        html = f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>Greenlight Flight Recorder — Bench Collector</title>
 <style>
 body {{ font-family:-apple-system,BlinkMacSystemFont,sans-serif; background:#0b0d10; color:#e5e7eb; max-width:1050px; margin:24px auto; padding:0 16px; }}
@@ -65,7 +71,9 @@ a {{ color:#60a5fa; }}
 <table><tr><th>Captured</th><th>Incident</th><th>Trigger</th><th>Events</th><th>H.264 Frames</th></tr>
 {''.join(rows) or '<tr><td colspan="5">No incidents captured yet. Trigger one via <code>glctl mark</code> or hold Favorites/Mute 1.5s!</td></tr>'}
 </table></body></html>"""
-    (ROOT / "index.html").write_text(html)
+        tmp_path = ROOT / f"index.html.tmp.{os.getpid()}.{threading.get_ident()}"
+        tmp_path.write_text(html)
+        os.replace(tmp_path, ROOT / "index.html")
 
 
 def udp_loop(bind_host: str = "0.0.0.0", udp_port: int = 5514):
