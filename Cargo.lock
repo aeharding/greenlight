@@ -77,6 +77,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "greenlight-fastconnect"
+version = "0.1.0"
+dependencies = [
+ "greenlight-hal",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "greenlight-hal"
 version = "0.1.0"
 dependencies = [
