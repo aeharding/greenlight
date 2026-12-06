@@ -3,16 +3,8 @@ name = "greenlight-fastconnect"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Wireless CarPlay fast-connect orchestration: headless door-unlock pre-wake, race-free active BT paging, immediate IPv6 fe80:: mDNS readiness, and boot-stage latency profiling."
-
-[[bin]]
-name = "greenlight-boot-prof"
-path = "src/bin/greenlight-boot-prof.rs"
+description = "Headless door-unlock pre-wake state machine and canonical BOOT_STAGE waterfall formatting."
 
 [dependencies]
 greenlight-hal.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true

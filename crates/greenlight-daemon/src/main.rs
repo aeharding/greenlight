@@ -8,7 +8,6 @@
 //!   zero-flood LVDS UART1 multi-touch + brightness, zero-copy CODA960 DMABUF YUV420 CarPlay
 //!   hardware overlay, and unconditional FMVSS 111 Backup Camera preemption.
 
-mod aa;
 mod health;
 mod kodo_host;
 mod maps;
@@ -34,10 +33,15 @@ mod video_ipc;
 mod vip_loop;
 
 use greenlight_compositor::ui::{self, ActiveView, HardwareStatus, HomeTile, SettingsTab};
-use greenlight_compositor::{ActiveSurface, Canvas, CompositorState};
+use greenlight_compositor::Canvas;
+#[cfg(not(target_arch = "arm"))]
+use greenlight_compositor::{ActiveSurface, CompositorState};
+#[cfg(not(target_arch = "arm"))]
 use greenlight_hal::{CarCommand, CarHal, PowerCommand, ProjectionKind};
+#[cfg(not(target_arch = "arm"))]
 use greenlight_hal_sim::SimHal;
 
+#[cfg(not(target_arch = "arm"))]
 fn run_sim_selftest() {
     let mut hal = SimHal::new();
     let mut comp = CompositorState::new();
@@ -161,5 +165,11 @@ fn main() {
         eprintln!("--probe-hw is only supported on Linux CMU targets");
         return;
     }
+    #[cfg(not(target_arch = "arm"))]
     run_sim_selftest();
+    #[cfg(target_arch = "arm")]
+    {
+        eprintln!("greenlightd: --sim is only supported on host/desktop builds; pass --cmu or --probe-hw");
+        std::process::exit(2);
+    }
 }

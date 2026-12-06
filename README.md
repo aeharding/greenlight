@@ -48,12 +48,12 @@ cargo run -p greenlight-daemon -- --sim
 - **Offline 4-Partition SD Boot & 7/7 Safety/Privacy CI Gate:** Unprivileged, loop-free [`scripts/pack-sd-card.sh`](scripts/pack-sd-card.sh) (`CMUBOOT` FAT32, A/B `GL_SYS_A`/`GL_SYS_B` ext4, `GL_DATA` ext4), decoupled ~5.1 KiB `oc_kexec_jump.ko` + DDR3 stager (`<= 64 MiB`, bypassing stock Linux 3.0.35's `11.86 MiB` `MODULES_VADDR` ceiling), automatic `greenlight-boot settle`, and 7/7 strict CI enforcement (`scripts/check-safety-invariants.sh --strict`).
 
 ### `v1.1+` Roadmap
-- **Live Wireless Android Auto Bring-Up:** Clean-room GPLv3 AAP engine & pluggable `ProjectionProvider` switcher (`crates/greenlight-aa`, `#15`) are already in-tree and tested offline; live phone bring-up targets `v1.1`.
 - **Post-Drive Home Wi-Fi STA Sync & Ed25519-Signed OTA:** Bounded post-drive VIP power-hold, `WL1285Q` STA sync, and A/B OTA staging (`crates/greenlight-sync`, `#4`).
 - **Headless Door-Unlock Pre-Wake & `< 4 s` Early Boot:** Headless pre-wake orchestration (`crates/greenlight-fastconnect`, `#3`) and live bench validation of the pre-`autostart` early-boot spike (`docs/early-boot-and-pnp-research.md`).
 - **Interactive Offline Vector Maps UI:** Wiring `crates/greenlight-maps` (`.glmap` v1 tile store + 60 fps culler + HUD TBT engine, `#24`) into the Kodo UI.
 - **OEM BCM & Active Driving Display (HUD) Integration:** Native vehicle settings and pop-up HUD turn-by-turn output.
 - **Evergreen Userspace Bump:** Debian Trixie + Mesa 25/26 userspace refresh (`#34`).
+- **Wireless Android Auto (Deferred):** Archived at tag `v1.0.2` to keep the daily-driver `greenlightd` binary lean on Wireless CarPlay + Kodo.
 
 ---
 
@@ -79,13 +79,13 @@ Plugging a Greenlight SD card into an untouched factory Mazda Connect Gen-1 CMU 
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                   Layer 2 — Hardware-Agnostic Rust OS                       │
 │                                                                             │
-│  ┌──────────────────┐ ┌──────────────────┐ ┌──────────────┐ ┌────────────┐  │
-│  │ CarPlay Bridge   │ │ Wireless Android │ │ Native Media │ │ Offline    │  │
-│  │ (Continuity/iAP2)│ │ Auto (v1.1 AAP)  │ │ & Silk RMS   │ │ Maps (v1.1)│  │
-│  └────────┬─────────┘ └────────┬─────────┘ └──────┬───────┘ └──────┬─────┘  │
-│           │ CODA960 VPU /      │                  │                │        │
-│           │ DMA-BUF Overlay    │                  │                │        │
-│  ┌────────▼────────────────────▼──────────────────▼────────────────▼─────┐  │
+│  ┌──────────────────────┐  ┌──────────────────────┐  ┌───────────────────┐  │
+│  │ Wireless CarPlay     │  │ Native USB Media &   │  │ Offline Maps      │  │
+│  │ (Continuity / iAP2)  │  │ Silk RMS Visualizer  │  │ (v1.1 .glmap)     │  │
+│  └──────────┬───────────┘  └──────────┬───────────┘  └─────────┬─────────┘  │
+│             │ CODA960 VPU /           │                        │            │
+│             │ DMA-BUF Overlay         │                        │            │
+│  ┌──────────▼─────────────────────────▼────────────────────────▼─────────┐  │
 │  │     greenlight-kodo (Etnaviv GLES2) + greenlight-compositor (DRM)     │  │
 │  │   [Top HW Plane: FMVSS 111 GPIO43 || VIP Reverse — Always Wins!]      │  │
 │  └────────────────────────────────┬──────────────────────────────────────┘  │
@@ -123,13 +123,12 @@ Plugging a Greenlight SD card into an untouched factory Mazda Connect Gen-1 CMU 
 | [`crates/greenlight-compositor`](crates/greenlight-compositor) | Layer 2 | Lightweight DRM/KMS compositor, dynamic `/dev/dri/card0..7` discovery, and FMVSS 111 safety-first hardware camera override |
 | [`crates/greenlight-kodo`](crates/greenlight-kodo) | Layer 2 | Kodo Obsidian v1.3 60 fps GLSL ES 1.00 compositor, spring physics engine, MSDF text batcher, silk visualizer, and Vivante GC2000 `etnaviv` DRM/EGL backend |
 | [`crates/greenlight-carplay`](crates/greenlight-carplay) | Layer 2 | CarPlay Continuity & iAP2 bridge: Modes resource arbitration, smart Commander routing, NDJSON IPC, pop-up HUD turn-by-turn mapper, mid-call timer, and iAP2 NMEA/Location pass-through |
-| [`crates/greenlight-aa`](crates/greenlight-aa) | Layer 2 | Clean-room GPLv3 pure-Rust Wireless Android Auto (AAP) engine and pluggable `ProjectionProvider` switcher (`v1.1+` bring-up) |
-| [`crates/greenlight-fastconnect`](crates/greenlight-fastconnect) | Layer 2 | Wireless CarPlay fast-connect orchestration: headless door-unlock pre-wake (`v1.1+`), race-free active BT paging, immediate IPv6 `fe80::` mDNS readiness, and `greenlight-boot-prof` profiler |
+| [`crates/greenlight-fastconnect`](crates/greenlight-fastconnect) | Layer 2 | Headless door-unlock pre-wake state machine (`v1.1+`) and canonical `BOOT_STAGE` monotonic waterfall formatter |
 | [`crates/greenlight-media`](crates/greenlight-media) | Layer 2 | Zero-brick removable USB audio library scanner (`O_NOFOLLOW`), bounded WAV/FLAC/MP3 tag parser, streaming 48 kHz PCM resampler with Q15 polite ducking, and 60 Hz Silk RMS analyzer |
 | [`crates/greenlight-maps`](crates/greenlight-maps) | Layer 2 | Clean-room offline `.glmap` v1 binary vector tile store (double CRC32 + anti-rollback OTA hot-swap), zero-alloc 60 fps 800×480 culler, and turn-by-turn guidance engine (`v1.1+` UI wiring) |
 | [`crates/greenlight-sync`](crates/greenlight-sync) | Layer 2 | Bounded post-drive VIP power-hold, `WL1285Q` Home Wi-Fi STA sync, and Ed25519-signed OTA staging (`v1.1+` bring-up) |
 | [`crates/greenlight-recorder`](crates/greenlight-recorder) | Diagnostics | Bounded black-box flight recorder (`greenlight-recorder`) and deterministic replay harness (`greenlight-replay`) |
-| [`crates/greenlight-daemon`](crates/greenlight-daemon) | Runtime | Top-level `greenlightd` system supervisor integrating HAL, `GPIO43` dual-source Reverse, Kodo GLES2, `greenlight-persist`, `greenlight-media`, `greenlight-carplay`, and projection switching |
+| [`crates/greenlight-daemon`](crates/greenlight-daemon) | Runtime | Top-level `greenlightd` system supervisor integrating HAL, `GPIO43` dual-source Reverse, Kodo GLES2, `greenlight-persist`, `greenlight-media`, and `greenlight-carplay` |
 
 ### Board Support, Native Tools & Scripts
 

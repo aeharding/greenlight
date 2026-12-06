@@ -3,16 +3,6 @@
 version = 4
 
 [[package]]
-name = "greenlight-aa"
-version = "0.1.0"
-dependencies = [
- "greenlight-hal",
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "greenlight-boot"
 version = "0.1.0"
 dependencies = [
@@ -40,7 +30,6 @@ dependencies = [
 name = "greenlight-daemon"
 version = "0.1.0"
 dependencies = [
- "greenlight-aa",
  "greenlight-carplay",
  "greenlight-compositor",
  "greenlight-fastconnect",
@@ -63,9 +52,7 @@ name = "greenlight-fastconnect"
 version = "0.1.0"
 dependencies = [
  "greenlight-hal",
- "libc",
  "serde",
- "serde_json",
 ]
 
 [[package]]

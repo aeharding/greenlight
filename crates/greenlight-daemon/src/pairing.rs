@@ -27,11 +27,6 @@ pub const MIN_VALID_UNIX_SECS: i64 = 1_577_836_800;
 pub const MAX_VALID_UNIX_SECS: i64 = 253_402_300_799;
 /// Default advertised Bluetooth adapter name for first-time pairing instructions.
 pub const DEFAULT_BT_ADAPTER_NAME: &str = "Mazda Greenlight";
-/// Single-source-of-truth runtime path for the unique per-car WPA2 passphrase (owned exclusively
-/// by `#27` `PersistRuntime::EnsureWifiPsk` & `/init` `greenlight-persist wifi-psk`).
-pub const RUNTIME_WPA2_PASSPHRASE_PATH: &str = "/run/greenlight/wifi-psk";
-/// Forbidden legacy hardcoded passphrase that must always be rotated/rejected on boot.
-pub const LEGACY_FORBIDDEN_WPA2_PASSPHRASE: &str = "greenlight2026";
 /// Default `GL_DATA` persistent root (exact match to `init:150` & `#27` `greenlight-persist`).
 pub const DEFAULT_GL_DATA_DIR: &str = "/mnt/data/greenlight-data";
 /// Maximum recursion depth for safe symlink-proof directory clearing (P1-2).
@@ -1107,6 +1102,153 @@ impl PtyPromptScanner {
     }
 }
 
+/// Read a bounded regular file without following symlinks (`O_NOFOLLOW | O_CLOEXEC` on Unix).
+fn read_bounded_regular_file_nofollow(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    f.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Pure-Rust, symlink-safe scanner for BlueZ `/var/lib/bluetooth/<ADAPTER>/<PEER>/info` & `settings`.
+/// Hydrates adapter alias and bonded devices at boot with ZERO subprocesses so `bluetoothctl`
+/// stays strictly lazy (spawned only on explicit pairing / connect actions).
+pub fn scan_bluez_paired_devices_dir(root: &Path) -> (Option<String>, Vec<(String, String)>) {
+    const MAX_BLUEZ_INI_BYTES: usize = 16_384;
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return (None, Vec::new());
+    };
+    if !root_meta.file_type().is_dir() {
+        return (None, Vec::new());
+    }
+
+    let mut adapters: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_valid_bt_mac(&name) {
+                adapters.push(name);
+            }
+        }
+    }
+    adapters.sort();
+
+    let mut adapter_alias: Option<String> = None;
+    let mut paired: Vec<(String, String)> = Vec::new();
+
+    for adapter in adapters {
+        let adapter_dir = root.join(&adapter);
+        let Ok(ameta) = std::fs::symlink_metadata(&adapter_dir) else {
+            continue;
+        };
+        if !ameta.file_type().is_dir() {
+            continue;
+        }
+
+        if adapter_alias.is_none()
+            && let Some(settings) =
+                read_bounded_regular_file_nofollow(&adapter_dir.join("settings"), MAX_BLUEZ_INI_BYTES)
+        {
+            let mut in_general = false;
+            for raw_line in settings.lines() {
+                let line = raw_line.trim();
+                if line.starts_with('[') && line.ends_with(']') {
+                    in_general = line == "[General]";
+                } else if in_general
+                    && let Some(val) = line.strip_prefix("Alias=")
+                {
+                    let alias = val.trim();
+                    if !alias.is_empty() {
+                        adapter_alias = Some(alias.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut peers: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&adapter_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_valid_bt_mac(&name) {
+                    peers.push(name);
+                }
+            }
+        }
+        peers.sort();
+
+        for peer in peers {
+            let peer_dir = adapter_dir.join(&peer);
+            let Ok(pmeta) = std::fs::symlink_metadata(&peer_dir) else {
+                continue;
+            };
+            if !pmeta.file_type().is_dir() {
+                continue;
+            }
+            let Some(info) =
+                read_bounded_regular_file_nofollow(&peer_dir.join("info"), MAX_BLUEZ_INI_BYTES)
+            else {
+                continue;
+            };
+            let mut section = "";
+            let mut has_bond_key = false;
+            let mut name_opt: Option<String> = None;
+            let mut alias_opt: Option<String> = None;
+            for raw_line in info.lines() {
+                let line = raw_line.trim();
+                if line.starts_with('[') && line.ends_with(']') {
+                    section = &line[1..line.len() - 1];
+                    if matches!(
+                        section,
+                        "LinkKey"
+                            | "LongTermKey"
+                            | "SlaveLongTermKey"
+                            | "PeripheralLongTermKey"
+                    ) {
+                        has_bond_key = true;
+                    }
+                } else if section == "General" {
+                    if let Some(val) = line.strip_prefix("Name=") {
+                        let n = val.trim();
+                        if !n.is_empty() {
+                            name_opt = Some(n.to_string());
+                        }
+                    } else if let Some(val) = line.strip_prefix("Alias=") {
+                        let a = val.trim();
+                        if !a.is_empty() {
+                            alias_opt = Some(a.to_string());
+                        }
+                    }
+                }
+            }
+            if !has_bond_key {
+                continue;
+            }
+            let addr = peer.to_ascii_uppercase();
+            let display_name = name_opt
+                .or(alias_opt)
+                .unwrap_or_else(|| "iPhone".to_string());
+            if !paired.iter().any(|(a, _)| a == &addr) {
+                paired.push((addr, display_name));
+            }
+        }
+    }
+
+    (adapter_alias, paired)
+}
+
 // ============================================================================
 // Linux Runtime Non-Blocking PTY BlueZ SSP + Safe Stock Mazda Recovery Worker
 // ============================================================================
@@ -1665,18 +1807,31 @@ pub mod linux_bluez {
         reverse_guard: Arc<DualSourceReverse>,
         persist_rt: Arc<PersistRuntime>,
     ) {
+        const IDLE_SESSION_GRACE: Duration = Duration::from_secs(5);
+        const CONNECT_SESSION_GRACE: Duration = Duration::from_secs(15);
+        const FS_SCAN_INTERVAL_INITIAL: Duration = Duration::from_secs(2);
+        const FS_SCAN_INTERVAL_SETTLED: Duration = Duration::from_secs(10);
+
         let mut session: Option<BluezSession> = None;
         let mut next_spawn_at = Instant::now();
         let mut backoff_s = 1u64;
+        let mut discoverable_on = false;
+        let mut pairable_on = false;
+        let mut last_discoverable_timeout_s = (PAIRING_WINDOW_MS / 1000) as u16;
+        let mut session_idle_deadline: Option<Instant> = None;
 
         let mut last_dev_addr = String::new();
         let mut last_dev_name = String::from("iPhone");
         let mut paired_accum: Vec<(String, String)> = Vec::new();
         let mut last_emitted_paired: Vec<(String, String)> = Vec::new();
+        let mut last_emitted_alias: Option<String> = None;
+        let mut next_fs_scan_at = Instant::now();
 
+        // Returns `true` if a fresh `bluetoothctl` PTY session was spawned on this call.
         let ensure_session = |session: &mut Option<BluezSession>,
                               next_spawn_at: &mut Instant,
-                              backoff_s: &mut u64| {
+                              backoff_s: &mut u64|
+         -> bool {
             // Reap exited child immediately so we NEVER leak zombies (P0-2)
             if let Some(ref mut s) = *session {
                 match s.child.try_wait() {
@@ -1685,11 +1840,11 @@ pub mod linux_bluez {
                         *next_spawn_at = Instant::now() + Duration::from_secs(*backoff_s);
                         *backoff_s = (*backoff_s * 2).min(5);
                     }
-                    Ok(None) => return,
+                    Ok(None) => return false,
                 }
             }
             if Instant::now() < *next_spawn_at {
-                return;
+                return false;
             }
             let Some(bt_bin) = find_binary(&[
                 "/usr/bin/bluetoothctl",
@@ -1699,12 +1854,12 @@ pub mod linux_bluez {
                 // T=0 boot race before GL_SYS_A overlay mounts: retry cleanly with backoff!
                 *next_spawn_at = Instant::now() + Duration::from_secs(*backoff_s);
                 *backoff_s = (*backoff_s * 2).min(5);
-                return;
+                return false;
             };
             if !dbus_system_bus_ready() {
                 *next_spawn_at = Instant::now() + Duration::from_secs(*backoff_s);
                 *backoff_s = (*backoff_s * 2).min(5);
-                return;
+                return false;
             }
             match spawn_bluetoothctl_pty(&bt_bin) {
                 Ok((child, pty)) => {
@@ -1715,24 +1870,80 @@ pub mod linux_bluez {
                     };
                     let _ = s.write_cmd("agent DisplayYesNo");
                     let _ = s.write_cmd("default-agent");
-                    let _ = s.write_cmd("discoverable off");
-                    let _ = s.write_cmd("pairable off");
                     let _ = s.write_cmd("show");
                     let _ = s.write_cmd("devices Paired");
                     *session = Some(s);
                     *backoff_s = 1;
+                    true
                 }
                 Err(e) => {
                     eprintln!("GREENLIGHT_BLUEZ_PTY_WARN: {e}");
                     *next_spawn_at = Instant::now() + Duration::from_secs(*backoff_s);
                     *backoff_s = (*backoff_s * 2).min(5);
+                    false
                 }
             }
         };
 
         let mut raw_buf = [0u8; 512];
         loop {
-            ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s);
+            let now = Instant::now();
+
+            // Strictly lazy PTY lifecycle: NEVER spawn `bluetoothctl` at boot or while idle!
+            // Hydrate paired devices & adapter alias natively from `/var/lib/bluetooth/*/*/info`.
+            if session.is_none() && !discoverable_on && !pairable_on {
+                if now >= next_fs_scan_at {
+                    let (fs_alias, fs_paired) =
+                        scan_bluez_paired_devices_dir(Path::new("/var/lib/bluetooth"));
+                    if let Some(alias) = fs_alias
+                        && last_emitted_alias.as_deref() != Some(alias.as_str())
+                    {
+                        last_emitted_alias = Some(alias.clone());
+                        let _ = ev_tx.try_send(BtBackendEvent::AdapterName(alias));
+                    }
+                    if fs_paired != last_emitted_paired {
+                        paired_accum = fs_paired.clone();
+                        last_emitted_paired = fs_paired;
+                        let _ = ev_tx.try_send(BtBackendEvent::PairedDevices(
+                            last_emitted_paired.clone(),
+                        ));
+                    }
+                    next_fs_scan_at = now
+                        + if last_emitted_paired.is_empty() {
+                            FS_SCAN_INTERVAL_INITIAL
+                        } else {
+                            FS_SCAN_INTERVAL_SETTLED
+                        };
+                }
+            } else if discoverable_on || pairable_on {
+                if ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s)
+                    && let Some(ref mut s) = session
+                {
+                    let ok = if discoverable_on {
+                        s.write_cmd("pairable on")
+                            && s.write_cmd(&format!(
+                                "discoverable-timeout {last_discoverable_timeout_s}"
+                            ))
+                            && s.write_cmd("discoverable on")
+                    } else {
+                        s.write_cmd("pairable on")
+                    };
+                    if !ok && let Some(old) = session.take() {
+                        old.close_and_reap();
+                    }
+                }
+            } else if let Some(ref mut s) = session {
+                // Idle grace period after pairing/connect finishes: reap exited child or close on deadline.
+                let exited = !matches!(s.child.try_wait(), Ok(None));
+                let expired = session_idle_deadline.is_some_and(|d| now >= d);
+                if exited || expired {
+                    if let Some(old) = session.take() {
+                        old.close_and_reap();
+                    }
+                    session_idle_deadline = None;
+                    next_fs_scan_at = now + FS_SCAN_INTERVAL_INITIAL;
+                }
+            }
 
             // Drain non-blocking PTY output & scan incrementally for SSP prompts (P0-2, P0-3)
             let mut pty_broken = false;
@@ -1820,7 +2031,10 @@ pub mod linux_bluez {
                                     strip_leading_bt_prompt(&line).strip_prefix("Alias:")
                                 {
                                     let alias = alias.trim();
-                                    if !alias.is_empty() {
+                                    if !alias.is_empty()
+                                        && last_emitted_alias.as_deref() != Some(alias)
+                                    {
+                                        last_emitted_alias = Some(alias.to_string());
                                         let _ = ev_tx.try_send(BtBackendEvent::AdapterName(
                                             alias.to_string(),
                                         ));
@@ -1844,13 +2058,26 @@ pub mod linux_bluez {
                 backoff_s = (backoff_s * 2).min(5);
             }
 
-            // Wait up to 25 ms for next command (keeps PTY prompt latency <= 25 ms at ~0% CPU)
-            match cmd_rx.recv_timeout(Duration::from_millis(25)) {
+            // 25 ms poll during active PTY session for crisp SSP latency; 250 ms idle sleep otherwise.
+            let wait_dur = if session.is_some() {
+                Duration::from_millis(25)
+            } else {
+                Duration::from_millis(250)
+            };
+            match cmd_rx.recv_timeout(wait_dur) {
                 Ok(cmd) => match cmd {
                     WorkerCmd::SetDiscoverable(enabled, timeout_s) => {
-                        if enabled && session.is_none() {
-                            next_spawn_at = Instant::now();
-                            ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s);
+                        discoverable_on = enabled;
+                        if enabled {
+                            pairable_on = true;
+                            last_discoverable_timeout_s = timeout_s;
+                            session_idle_deadline = None;
+                            if session.is_none() {
+                                next_spawn_at = Instant::now();
+                                ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s);
+                            }
+                        } else if !pairable_on && session.is_some() {
+                            session_idle_deadline = Some(Instant::now() + IDLE_SESSION_GRACE);
                         }
                         if let Some(ref mut s) = session {
                             let ok = if enabled {
@@ -1868,10 +2095,15 @@ pub mod linux_bluez {
                         }
                     }
                     WorkerCmd::SetPairable(enabled) => {
-                        // P1-3: Ensure session is spawned/respawned before pairable on!
-                        if enabled && session.is_none() {
-                            next_spawn_at = Instant::now();
-                            ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s);
+                        pairable_on = enabled;
+                        if enabled {
+                            session_idle_deadline = None;
+                            if session.is_none() {
+                                next_spawn_at = Instant::now();
+                                ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s);
+                            }
+                        } else if !discoverable_on && session.is_some() {
+                            session_idle_deadline = Some(Instant::now() + IDLE_SESSION_GRACE);
                         }
                         if let Some(ref mut s) = session {
                             let ok =
@@ -1886,6 +2118,8 @@ pub mod linux_bluez {
                             let ok = s.write_cmd(if accepted { "yes" } else { "no" });
                             if !ok && let Some(old) = session.take() {
                                 old.close_and_reap();
+                            } else if accepted && !discoverable_on && !pairable_on {
+                                session_idle_deadline = Some(Instant::now() + IDLE_SESSION_GRACE);
                             }
                         }
                     }
@@ -1896,24 +2130,32 @@ pub mod linux_bluez {
                                 next_spawn_at = Instant::now();
                                 ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s);
                             }
-                            if let Some(ref mut s) = session
-                                && !s.write_cmd(&format!("connect {addr}"))
-                                && let Some(old) = session.take()
-                            {
-                                old.close_and_reap();
+                            if let Some(ref mut s) = session {
+                                if !s.write_cmd(&format!("connect {addr}")) {
+                                    if let Some(old) = session.take() {
+                                        old.close_and_reap();
+                                    }
+                                } else if !discoverable_on && !pairable_on {
+                                    session_idle_deadline =
+                                        Some(Instant::now() + CONNECT_SESSION_GRACE);
+                                }
                             }
                         }
                     }
                     WorkerCmd::ClearAllPairings => {
                         // P0-3c: Clear paired_accum immediately so deleted devices NEVER resurrect!
+                        discoverable_on = false;
+                        pairable_on = false;
+                        session_idle_deadline = None;
                         paired_accum.clear();
                         last_emitted_paired.clear();
                         last_dev_addr.clear();
                         last_dev_name = "iPhone".to_string();
-                        if let Some(ref mut s) = session {
+                        if let Some(mut s) = session.take() {
                             s.scanner.clear();
                             let _ = s.write_cmd("discoverable off");
                             let _ = s.write_cmd("pairable off");
+                            s.close_and_reap();
                         }
                         if let Some(bt_bin) = find_binary(&[
                             "/usr/bin/bluetoothctl",
@@ -1952,6 +2194,7 @@ pub mod linux_bluez {
                         }
                         persist_rt.clear_all_carplay_pairings();
                         persist_rt.on_bluetooth_bond_change(0);
+                        next_fs_scan_at = Instant::now() + FS_SCAN_INTERVAL_SETTLED;
                         let _ = ev_tx.try_send(BtBackendEvent::PairedDevices(Vec::new()));
                         let _ = ev_tx.try_send(BtBackendEvent::Notice(
                             "All Pairings Cleared".to_string(),
@@ -2259,5 +2502,75 @@ mod tests {
             .push(BtBackendEvent::PairedDevices(Vec::new()));
         ctrl.tick(134_000, &mut engine, 134.0);
         assert!(engine.paired_devices().is_empty());
+    }
+
+    #[test]
+    fn native_bluez_dir_scanner_reads_bonded_devices_and_rejects_unbonded_and_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "greenlight-bluez-scan-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let adapter = root.join("00:11:22:33:44:55");
+        let bonded_classic = adapter.join("AA:BB:CC:DD:EE:01");
+        let bonded_ble = adapter.join("AA:BB:CC:DD:EE:02");
+        let unbonded_scan = adapter.join("AA:BB:CC:DD:EE:03");
+        let invalid_dir = adapter.join("not-a-mac");
+        std::fs::create_dir_all(&bonded_classic).unwrap();
+        std::fs::create_dir_all(&bonded_ble).unwrap();
+        std::fs::create_dir_all(&unbonded_scan).unwrap();
+        std::fs::create_dir_all(&invalid_dir).unwrap();
+
+        std::fs::write(
+            adapter.join("settings"),
+            "[General]\nAlias=Greenlight Mazda\nDiscoverableTimeout=120\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bonded_classic.join("info"),
+            "[General]\nName=Alex's iPhone\nTrusted=true\n\n[LinkKey]\nKey=0123456789ABCDEF\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bonded_ble.join("info"),
+            "[General]\nAlias=Work iPhone\n\n[LongTermKey]\nKey=FEDCBA9876543210\n",
+        )
+        .unwrap();
+        std::fs::write(
+            unbonded_scan.join("info"),
+            "[General]\nName=Passing Car\nTrusted=false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            invalid_dir.join("info"),
+            "[General]\nName=Ignored\n\n[LinkKey]\nKey=AAAA\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            let secret = root.join("outside-info");
+            std::fs::write(
+                &secret,
+                "[General]\nName=SymlinkEscape\n\n[LinkKey]\nKey=DEAD\n",
+            )
+            .unwrap();
+            let sym_peer = adapter.join("AA:BB:CC:DD:EE:04");
+            std::fs::create_dir_all(&sym_peer).unwrap();
+            let _ = std::os::unix::fs::symlink(&secret, sym_peer.join("info"));
+            let _ = std::os::unix::fs::symlink(&bonded_classic, adapter.join("AA:BB:CC:DD:EE:05"));
+        }
+
+        let (alias, devices) = scan_bluez_paired_devices_dir(&root);
+        assert_eq!(alias.as_deref(), Some("Greenlight Mazda"));
+        assert_eq!(
+            devices,
+            vec![
+                ("AA:BB:CC:DD:EE:01".to_string(), "Alex's iPhone".to_string()),
+                ("AA:BB:CC:DD:EE:02".to_string(), "Work iPhone".to_string()),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

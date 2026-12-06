@@ -7,7 +7,6 @@ members = [
     "crates/greenlight-compositor",
     "crates/greenlight-kodo",
     "crates/greenlight-carplay",
-    "crates/greenlight-aa",
     "crates/greenlight-media",
     "crates/greenlight-maps",
     "crates/greenlight-recorder",
@@ -33,7 +32,6 @@ greenlight-hal-mazda-gen1 = { path = "crates/greenlight-hal-mazda-gen1" }
 greenlight-compositor = { path = "crates/greenlight-compositor" }
 greenlight-kodo = { path = "crates/greenlight-kodo" }
 greenlight-carplay = { path = "crates/greenlight-carplay" }
-greenlight-aa = { path = "crates/greenlight-aa" }
 greenlight-maps = { path = "crates/greenlight-maps" }
 greenlight-media = { path = "crates/greenlight-media" }
 greenlight-persist = { path = "crates/greenlight-persist" }
@@ -42,9 +40,10 @@ greenlight-fastconnect = { path = "crates/greenlight-fastconnect" }
 greenlight-sync = { path = "crates/greenlight-sync" }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
+panic = "abort"
 strip = true
 
 # Optimize `greenlight-boot` for speed (not size): it is a tiny (~300 KiB)
