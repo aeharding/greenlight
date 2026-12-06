@@ -180,15 +180,15 @@ check_deps() {
 
   echo "-- Soft-kexec trampoline sources (mode: $GREENLIGHT_KEXEC_MODE) --"
   if [ "$GREENLIGHT_KEXEC_MODE" = "staged" ] || [ "$GREENLIGHT_KEXEC_MODE" = "both" ]; then
-    for rel in "oc_kexec_jump.c" "oc_kexec_jump_tramp.S"; do
-      if [ -f "$GREENLIGHT_KEXEC_DIR/$rel" ]; then
-        report_ok "kexec(staged): $GREENLIGHT_KEXEC_DIR/$rel"
-      elif [ -f "$REPO_DIR/board/mazda-gen1/kexec/$rel" ]; then
-        report_ok "kexec(staged): board/mazda-gen1/kexec/$rel"
-      else
-        report_miss "kexec(staged): $rel (in GREENLIGHT_KEXEC_DIR or board/mazda-gen1/kexec/)"
-      fi
-    done
+    if [ -f "$GREENLIGHT_KEXEC_DIR/oc_kexec_jump.c" ] && [ -f "$GREENLIGHT_KEXEC_DIR/oc_kexec_jump_tramp.S" ]; then
+      report_ok "kexec(staged): $GREENLIGHT_KEXEC_DIR/oc_kexec_jump.c"
+      report_ok "kexec(staged): $GREENLIGHT_KEXEC_DIR/oc_kexec_jump_tramp.S"
+    elif [ -f "$REPO_DIR/board/mazda-gen1/kexec/oc_kexec_jump.c" ] && [ -f "$REPO_DIR/board/mazda-gen1/kexec/oc_kexec_jump_tramp.S" ]; then
+      report_ok "kexec(staged): board/mazda-gen1/kexec/oc_kexec_jump.c"
+      report_ok "kexec(staged): board/mazda-gen1/kexec/oc_kexec_jump_tramp.S"
+    else
+      report_miss "kexec(staged): pair oc_kexec_jump.c + oc_kexec_jump_tramp.S (in GREENLIGHT_KEXEC_DIR or board/mazda-gen1/kexec/)"
+    fi
   fi
   if [ "$GREENLIGHT_KEXEC_MODE" = "embedded" ] || [ "$GREENLIGHT_KEXEC_MODE" = "both" ]; then
     for rel in "oc_kexec.c" "oc_kexec_tramp.S"; do
@@ -758,6 +758,7 @@ scripts/kconfig/merge_config.sh -m .config /gl/board/mazda-gen1/kernel.fragment
 scripts/config --set-str CONFIG_INITRAMFS_SOURCE "$INITRAMFS_OUT"
 if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}" = "xz" ]; then
   scripts/config --enable CONFIG_RD_XZ
+  scripts/config --enable CONFIG_XZ_DEC_ARM
 fi
 make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
 
@@ -794,10 +795,12 @@ if [ "$atag_st" != "n" ] && [ "$atag_st" != "undef" ]; then
   restore_kconfig_on_err
   exit 1
 fi
-if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}" = "xz" ] && [ "$(scripts/config --state CONFIG_RD_XZ)" != "y" ]; then
-  echo "INITRAMFS_KCONFIG_VIOLATION: CONFIG_RD_XZ must be y when GREENLIGHT_INITRAMFS_COMPRESS=xz!" >&2
-  restore_kconfig_on_err
-  exit 1
+if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}" = "xz" ]; then
+  if [ "$(scripts/config --state CONFIG_RD_XZ)" != "y" ] || [ "$(scripts/config --state CONFIG_XZ_DEC_ARM)" != "y" ]; then
+    echo "INITRAMFS_KCONFIG_VIOLATION: CONFIG_RD_XZ and CONFIG_XZ_DEC_ARM must both be y when GREENLIGHT_INITRAMFS_COMPRESS=xz!" >&2
+    restore_kconfig_on_err
+    exit 1
+  fi
 fi
 trap - ERR
 rm -f /tmp/gl-prev.config
@@ -822,6 +825,7 @@ cat /build/linux/arch/arm/boot/zImage /build/linux/arch/arm/boot/dts/nxp/imx/imx
 
 ZIMAGE_DTB_SZ=$(stat -c %s "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb")
 if [ "$ZIMAGE_DTB_SZ" -gt 67108864 ]; then
+  rm -f "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb"
   echo "STAGING_CEILING_EXCEEDED: zImage+dtb is ${ZIMAGE_DTB_SZ} bytes (> 64 MiB DDR3 staging limit at 0x38000000)!" >&2
   exit 1
 fi

@@ -18,7 +18,10 @@
 
 use crate::manifest::{PayloadKind, SafeRelPath};
 use crate::sha256::{Digest, Sha256};
-use crate::verify::{ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, FDT_MAGIC, open_contained_file};
+use crate::verify::{
+    ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, FDT_MAGIC, MAX_DTB_BYTES, MAX_KERNEL_BYTES,
+    open_contained_file,
+};
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -273,12 +276,18 @@ impl StagingRegion for MockStagingRegion {
     }
 }
 
-/// Immediately invalidate `hdr[0]` (`GLKX_MAGIC = 0`) with memory barriers.
+/// Immediately invalidate `hdr[0]` (`GLKX_MAGIC = 0`) and scrub `hdr[1..4]` with barriers.
 pub fn clear_handoff_header(region: &mut dyn StagingRegion) {
     if region.len_words() > HDR_WORD_OFF {
         region.memory_barrier();
         region.write_word(HDR_WORD_OFF, 0);
         region.memory_barrier();
+        if region.len_words() >= HDR_WORD_OFF + 4 {
+            region.write_word(HDR_WORD_OFF + 1, 0);
+            region.write_word(HDR_WORD_OFF + 2, 0);
+            region.write_word(HDR_WORD_OFF + 3, 0);
+            region.memory_barrier();
+        }
     }
 }
 
@@ -302,10 +311,37 @@ pub fn plan_staged_payload(
             "kernel too small ({kernel_len_u64} bytes; need >= 48 for ARM zImage header)"
         )));
     }
+    if kernel_len_u64 > MAX_KERNEL_BYTES {
+        return Err(StageError::InvalidSize {
+            payload_bytes: kernel_len_u64,
+            min: MIN_STAGED_PAYLOAD_BYTES,
+            max: MAX_KERNEL_BYTES as usize,
+        });
+    }
     if dtb_len_u64 < 4 {
         return Err(StageError::InvalidZimageHeader(format!(
             "dtb too small ({dtb_len_u64} bytes)"
         )));
+    }
+    if dtb_len_u64 > MAX_DTB_BYTES {
+        return Err(StageError::InvalidSize {
+            payload_bytes: dtb_len_u64,
+            min: 4,
+            max: MAX_DTB_BYTES as usize,
+        });
+    }
+
+    dtb_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| StageError::Io(format!("seek dtb start: {e}")))?;
+    let mut dtb_magic = [0u8; 4];
+    dtb_file
+        .read_exact(&mut dtb_magic)
+        .map_err(|e| StageError::Io(format!("read dtb FDT magic: {e}")))?;
+    if dtb_magic != FDT_MAGIC {
+        return Err(StageError::InvalidZimageHeader(
+            "dtb missing FDT magic 0xd00dfeed".to_string(),
+        ));
     }
 
     kernel_file
@@ -542,6 +578,7 @@ fn stage_inner(
 
     let mut buf = vec![0u8; STREAM_BUF_LEN];
     let mut sha_kernel = Sha256::new();
+    let mut sha_kernel_staged = Sha256::new();
     let mut sha_dtb = Sha256::new();
 
     let (fnv_write, written_payload_bytes) = {
@@ -566,6 +603,9 @@ fn stage_inner(
             sha_kernel.update(&buf[..n]);
             if kernel_read < plan.kernel_staged_len {
                 let take = (plan.kernel_staged_len - kernel_read).min(n);
+                if plan.replaced_embedded_dtb {
+                    sha_kernel_staged.update(&buf[..take]);
+                }
                 writer.write_bytes(&buf[..take]);
             }
             kernel_read = next_total;
@@ -718,13 +758,16 @@ fn stage_inner(
             "DDR3 readback dtb SHA-256 mismatch: expected {expected_dtb_sha256}, got {rb_dtb_sha}"
         )));
     }
-    if !plan.replaced_embedded_dtb {
-        let rb_kernel_sha = sha_rb_kernel.finalize();
-        if !rb_kernel_sha.ct_eq(&expected_kernel_sha256) {
-            return Err(StageError::IntegrityMismatch(format!(
-                "DDR3 readback kernel SHA-256 mismatch: expected {expected_kernel_sha256}, got {rb_kernel_sha}"
-            )));
-        }
+    let expected_staged_kernel_sha = if plan.replaced_embedded_dtb {
+        sha_kernel_staged.finalize()
+    } else {
+        expected_kernel_sha256
+    };
+    let rb_kernel_sha = sha_rb_kernel.finalize();
+    if !rb_kernel_sha.ct_eq(&expected_staged_kernel_sha) {
+        return Err(StageError::IntegrityMismatch(format!(
+            "DDR3 readback kernel SHA-256 mismatch: expected {expected_staged_kernel_sha}, got {rb_kernel_sha}"
+        )));
     }
 
     // 3. Publish handoff header at 0x37ff1000 (GLKX_MAGIC MUST be written LAST after barrier!).

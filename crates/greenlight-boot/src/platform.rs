@@ -16,7 +16,9 @@
 use crate::manifest::{EscapeHatch, PayloadKind, SafeRelPath};
 use crate::sha256::{Digest, Sha256};
 #[cfg(target_os = "linux")]
-use crate::stager::{HDR_OFF, StagingRegion};
+use crate::stager::{
+    HDR_OFF, MAX_STAGED_PAYLOAD_BYTES, PHYS_STAGING, StagingRegion, required_map_bytes,
+};
 use crate::stager::{
     MockStagingRegion, PHYS_TRAMP, StagedSummary, clear_handoff_header, plan_staged_payload,
     stage_verified_files_into_region,
@@ -208,35 +210,64 @@ pub fn parse_gpio_value(raw: &str, active_low: bool) -> Result<bool, String> {
     }
 }
 
+/// Return `true` if the parent directory of `value_path` is a raw numeric sysfs GPIO
+/// node (e.g. `/sys/class/gpio/gpio43/value`), whose hardware polarity is active-HIGH.
+fn is_raw_numbered_gpio_node(value_path: &Path) -> bool {
+    let Some(name) = value_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    else {
+        return false;
+    };
+    name.strip_prefix("gpio")
+        .map(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or(false)
+}
+
 /// Resolve the effective active-low polarity for a Mazda Gen-1 `DI_VIP_SHIFTR` (GPIO 43)
-/// sysfs `value` path by inspecting its sibling `active_low` file when `explicit_polarity`
-/// is `false`.
+/// sysfs `value` path (FMVSS 111 fail-closed).
 ///
 /// Raw `GPIO43` is active-HIGH (`0` = Park, `1` = Reverse):
-/// - If sibling `active_low` reads `"1"` (stock 3.0.35 `/sys/class/gpio/Reverse`), the kernel
-///   inverts `value`, so `effective_active_low = true` (`0` = Reverse, `1` = Park).
-/// - If sibling `active_low` reads `"0"` (raw `/sys/class/gpio/gpio43`), `value` is non-inverted,
-///   so `effective_active_low = false` (`1` = Reverse, `0` = Park).
-/// - If `explicit_polarity == true` or no sibling `active_low` exists, returns `default_active_low`.
+/// - If `explicit_override` is `Some(flag)` (`--reverse-active-low` / `--reverse-active-high`),
+///   returns `Ok(flag)` unconditionally.
+/// - Otherwise inspects sibling `active_low`:
+///   - `"1"` -> `Ok(true)` (stock 3.0.35 `/sys/class/gpio/Reverse`: `0` = Reverse, `1` = Park)
+///   - `"0"` -> `Ok(false)` (raw `/sys/class/gpio/gpio43`: `1` = Reverse, `0` = Park)
+///   - `NotFound` -> `Ok(false)` if parent dir is raw `gpio<digits>` (active-HIGH!), else `Ok(default_active_low)`
+///   - Any other I/O error or unexpected content -> `Err(...)` (fail-closed -> exit 13!)
 pub fn resolve_gpio_active_low(
     value_path: &Path,
     default_active_low: bool,
-    explicit_polarity: bool,
-) -> bool {
-    if explicit_polarity {
-        return default_active_low;
+    explicit_override: Option<bool>,
+) -> Result<bool, String> {
+    if let Some(flag) = explicit_override {
+        return Ok(flag);
     }
     let Some(parent) = value_path.parent() else {
-        return default_active_low;
+        return Ok(default_active_low);
     };
     let active_low_path = parent.join("active_low");
-    let Ok(raw) = read_bounded_to_string(&active_low_path, 16) else {
-        return default_active_low;
-    };
-    match raw.trim() {
-        "1" => true,
-        "0" => false,
-        _ => default_active_low,
+    match read_bounded_to_string(&active_low_path, 16) {
+        Ok(raw) => match raw.trim() {
+            "1" => Ok(true),
+            "0" => Ok(false),
+            other => Err(format!(
+                "corrupt sysfs {} value {other:?} (expected '0' or '1')",
+                active_low_path.display()
+            )),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if is_raw_numbered_gpio_node(value_path) {
+                Ok(false)
+            } else {
+                Ok(default_active_low)
+            }
+        }
+        Err(e) => Err(format!(
+            "failed reading {}: {e}",
+            active_low_path.display()
+        )),
     }
 }
 
@@ -320,13 +351,21 @@ struct MappedDevMem {
 impl MappedDevMem {
     fn open_and_map(path: &Path, phys_offset: u64, map_bytes: usize) -> Result<Self, PlatformError> {
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 
-        if !phys_offset.is_multiple_of(4096) || !map_bytes.is_multiple_of(4096) || map_bytes == 0 {
+        let max_map_bytes = required_map_bytes(MAX_STAGED_PAYLOAD_BYTES).unwrap();
+        if !phys_offset.is_multiple_of(4096)
+            || !map_bytes.is_multiple_of(4096)
+            || map_bytes == 0
+            || map_bytes > max_map_bytes
+        {
             return Err(PlatformError::KernelStaging(format!(
-                "unaligned /dev/mem mapping request: offset=0x{phys_offset:x} len={map_bytes}"
+                "invalid /dev/mem mapping request: offset=0x{phys_offset:x} len={map_bytes} (max={max_map_bytes})"
             )));
         }
+        let end_offset = phys_offset.checked_add(map_bytes as u64).ok_or_else(|| {
+            PlatformError::KernelStaging("mapping offset + len overflow".to_string())
+        })?;
         let off = libc::off_t::try_from(phys_offset).map_err(|_| {
             PlatformError::KernelStaging(format!("phys_offset 0x{phys_offset:x} overflows off_t"))
         })?;
@@ -339,6 +378,34 @@ impl MappedDevMem {
             .map_err(|e| {
                 PlatformError::KernelStaging(format!("open {} failed: {e}", path.display()))
             })?;
+
+        let meta = file.metadata().map_err(|e| {
+            PlatformError::KernelStaging(format!("fstat {} failed: {e}", path.display()))
+        })?;
+        let ft = meta.file_type();
+        if ft.is_char_device() {
+            // Real `/dev/mem`: enforce strict Zero-Brick galcore carveout [0x37ff0000, 0x3c000000].
+            let carveout_end = PHYS_STAGING + (MAX_STAGED_PAYLOAD_BYTES as u64);
+            if phys_offset != PHYS_TRAMP || end_offset > carveout_end {
+                return Err(PlatformError::KernelStaging(format!(
+                    "refusing char device mapping [0x{phys_offset:x}, 0x{end_offset:x}) outside galcore carveout [0x{PHYS_TRAMP:x}, 0x{carveout_end:x}]"
+                )));
+            }
+        } else if ft.is_file() {
+            // Regular backing file (Linux test harness): enforce length >= end_offset to prevent SIGBUS!
+            if meta.len() < end_offset {
+                return Err(PlatformError::KernelStaging(format!(
+                    "backing file {} too small ({} bytes < required {end_offset} bytes)",
+                    path.display(),
+                    meta.len()
+                )));
+            }
+        } else {
+            return Err(PlatformError::KernelStaging(format!(
+                "refusing non-char/non-regular staging target {} (block devices, FIFOs, sockets, dirs forbidden)",
+                path.display()
+            )));
+        }
 
         let raw = unsafe {
             libc::mmap(
@@ -415,17 +482,20 @@ impl LinuxPlatform {
     }
 
     fn read_reverse_gpio(&self) -> Result<bool, PlatformError> {
+        let explicit_override = self
+            .cfg
+            .explicit_reverse_polarity
+            .then_some(self.cfg.reverse_active_low);
+
         // 1. Try existing candidate paths first without mutating sysfs.
         for path in &self.cfg.reverse_gpio_paths {
             if path.exists() {
                 let raw = read_bounded_to_string(path, 64).map_err(|e| {
                     PlatformError::ReverseProbe(format!("failed reading {}: {e}", path.display()))
                 })?;
-                let eff_active_low = resolve_gpio_active_low(
-                    path,
-                    self.cfg.reverse_active_low,
-                    self.cfg.explicit_reverse_polarity,
-                );
+                let eff_active_low =
+                    resolve_gpio_active_low(path, self.cfg.reverse_active_low, explicit_override)
+                        .map_err(PlatformError::ReverseProbe)?;
                 return parse_gpio_value(&raw, eff_active_low).map_err(|e| {
                     PlatformError::ReverseProbe(format!("{}: {e}", path.display()))
                 });
@@ -434,29 +504,32 @@ impl LinuxPlatform {
 
         // 2. Fallback: temporarily export GPIO 43 (DI_VIP_SHIFTR), read it, and ALWAYS
         //    unexport it afterward so stock Mazda `cmu_io`/`vim_app` never hits `-EBUSY`!
-        //    Freshly exported raw `gpio43` has `active_low = 0` (raw hardware active-HIGH!).
+        //    Freshly exported raw `gpio43` has `active_low = 0` (raw hardware active-HIGH),
+        //    while explicit `--reverse-active-low` / `--reverse-active-high` still takes precedence!
         if let Some(gpio_num) = self.cfg.reverse_gpio_export_num {
             let export_path = Path::new("/sys/class/gpio/export");
             let unexport_path = Path::new("/sys/class/gpio/unexport");
             let fallback = PathBuf::from(format!("/sys/class/gpio/gpio{gpio_num}/value"));
             if export_path.exists() && !fallback.exists() && fs::write(export_path, format!("{gpio_num}\n")).is_ok() {
                 let result = if fallback.exists() {
-                    let eff_active_low = resolve_gpio_active_low(
-                        &fallback,
-                        false, // raw GPIO43 fallback is active-HIGH unless overridden
-                        self.cfg.explicit_reverse_polarity,
-                    );
-                    read_bounded_to_string(&fallback, 64)
-                        .map_err(|e| {
-                            PlatformError::ReverseProbe(format!(
-                                "failed reading exported {}: {e}",
-                                fallback.display()
-                            ))
-                        })
-                        .and_then(|raw| {
-                            parse_gpio_value(&raw, eff_active_low).map_err(|e| {
-                                PlatformError::ReverseProbe(format!("{}: {e}", fallback.display()))
-                            })
+                    resolve_gpio_active_low(&fallback, false, explicit_override)
+                        .map_err(PlatformError::ReverseProbe)
+                        .and_then(|eff_active_low| {
+                            read_bounded_to_string(&fallback, 64)
+                                .map_err(|e| {
+                                    PlatformError::ReverseProbe(format!(
+                                        "failed reading exported {}: {e}",
+                                        fallback.display()
+                                    ))
+                                })
+                                .and_then(|raw| {
+                                    parse_gpio_value(&raw, eff_active_low).map_err(|e| {
+                                        PlatformError::ReverseProbe(format!(
+                                            "{}: {e}",
+                                            fallback.display()
+                                        ))
+                                    })
+                                })
                         })
                 } else {
                     Err(PlatformError::ReverseProbe(format!(
@@ -751,16 +824,18 @@ impl HostStubPlatform {
 #[cfg(not(target_os = "linux"))]
 impl ChainloadPlatform for HostStubPlatform {
     fn is_reverse_engaged(&mut self) -> Result<bool, PlatformError> {
+        let explicit_override = self
+            .cfg
+            .explicit_reverse_polarity
+            .then_some(self.cfg.reverse_active_low);
         for path in &self.cfg.reverse_gpio_paths {
             if path.exists() {
                 let raw = read_bounded_to_string(path, 64).map_err(|e| {
                     PlatformError::ReverseProbe(format!("failed reading {}: {e}", path.display()))
                 })?;
-                let eff_active_low = resolve_gpio_active_low(
-                    path,
-                    self.cfg.reverse_active_low,
-                    self.cfg.explicit_reverse_polarity,
-                );
+                let eff_active_low =
+                    resolve_gpio_active_low(path, self.cfg.reverse_active_low, explicit_override)
+                        .map_err(PlatformError::ReverseProbe)?;
                 return parse_gpio_value(&raw, eff_active_low).map_err(|e| {
                     PlatformError::ReverseProbe(format!("{}: {e}", path.display()))
                 });

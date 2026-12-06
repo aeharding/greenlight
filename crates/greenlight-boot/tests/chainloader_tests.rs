@@ -1777,7 +1777,7 @@ fn staged_kexec_readback_bitflip_late_reverse_and_kexec_err_clear_glkx_and_resto
             reason: FallthroughReason::KernelStagingFailed(_)
         }
     ));
-    assert_eq!(mock1.mock_ddr3.as_ref().unwrap().header()[0], 0);
+    assert_eq!(mock1.mock_ddr3.as_ref().unwrap().header(), [0, 0, 0, 0]);
     assert!(mock1.events.contains(&PlatformEvent::ClearStagedKernel));
     assert!(mock1.events.contains(&PlatformEvent::RestoreStorage));
     assert!(mock1.last_kexec_bytes.is_none());
@@ -1795,7 +1795,7 @@ fn staged_kexec_readback_bitflip_late_reverse_and_kexec_err_clear_glkx_and_resto
             reason: FallthroughReason::ReverseEngaged
         }
     ));
-    assert_eq!(mock2.mock_ddr3.as_ref().unwrap().header()[0], 0);
+    assert_eq!(mock2.mock_ddr3.as_ref().unwrap().header(), [0, 0, 0, 0]);
     assert_eq!(
         mock2.events.iter().rev().take(3).cloned().collect::<Vec<_>>(),
         vec![
@@ -1819,7 +1819,7 @@ fn staged_kexec_readback_bitflip_late_reverse_and_kexec_err_clear_glkx_and_resto
             reason: FallthroughReason::KexecFailed(_)
         }
     ));
-    assert_eq!(mock3.mock_ddr3.as_ref().unwrap().header()[0], 0);
+    assert_eq!(mock3.mock_ddr3.as_ref().unwrap().header(), [0, 0, 0, 0]);
     assert_eq!(
         mock3.events.iter().rev().take(2).cloned().collect::<Vec<_>>(),
         vec![
@@ -1901,13 +1901,20 @@ fn gpio43_reverse_polarity_handles_both_stock_inverted_and_raw_active_high() {
     let dir = TempDir::new("gpio43-polarity");
     let stock_rev = dir.path().join("Reverse");
     let raw_gpio43 = dir.path().join("gpio43");
+    let raw_gpio43_no_al = dir.path().join("no-al").join("gpio43");
+    let corrupt_dir = dir.path().join("corrupt-rev");
     fs::create_dir_all(&stock_rev).unwrap();
     fs::create_dir_all(&raw_gpio43).unwrap();
+    fs::create_dir_all(&raw_gpio43_no_al).unwrap();
+    fs::create_dir_all(&corrupt_dir).unwrap();
 
     // Case 1: Stock Mazda 3.0.35 /sys/class/gpio/Reverse (active_low=1 -> 1=Park, 0=Reverse)
     fs::write(stock_rev.join("active_low"), "1\n").unwrap();
     fs::write(stock_rev.join("value"), "1\n").unwrap();
-    assert!(resolve_gpio_active_low(&stock_rev.join("value"), true, false));
+    assert_eq!(
+        resolve_gpio_active_low(&stock_rev.join("value"), true, None),
+        Ok(true)
+    );
     let mut p_stock = native_platform(PlatformConfig {
         reverse_gpio_paths: vec![stock_rev.join("value")],
         reverse_gpio_export_num: None,
@@ -1920,7 +1927,10 @@ fn gpio43_reverse_polarity_handles_both_stock_inverted_and_raw_active_high() {
     // Case 2: Raw GPIO43 (DI_VIP_SHIFTR active_low=0 -> 0=Park, 1=Reverse)
     fs::write(raw_gpio43.join("active_low"), "0\n").unwrap();
     fs::write(raw_gpio43.join("value"), "0\n").unwrap();
-    assert!(!resolve_gpio_active_low(&raw_gpio43.join("value"), true, false));
+    assert_eq!(
+        resolve_gpio_active_low(&raw_gpio43.join("value"), true, None),
+        Ok(false)
+    );
     let mut p_raw = native_platform(PlatformConfig {
         reverse_gpio_paths: vec![raw_gpio43.join("value")],
         reverse_gpio_export_num: None,
@@ -1930,9 +1940,86 @@ fn gpio43_reverse_polarity_handles_both_stock_inverted_and_raw_active_high() {
     fs::write(raw_gpio43.join("value"), "1\n").unwrap();
     assert_eq!(p_raw.is_reverse_engaged(), Ok(true));
 
-    // Case 3: Explicit CLI override always wins over sibling active_low
-    assert!(resolve_gpio_active_low(&raw_gpio43.join("value"), true, true));
-    assert!(!resolve_gpio_active_low(&stock_rev.join("value"), false, true));
+    // Case 3 (P0-1): Pre-existing raw gpio43/value WITHOUT sibling active_low MUST default
+    // to active-HIGH (1=Reverse, 0=Park) — never silently inverted to active-low!
+    fs::write(raw_gpio43_no_al.join("value"), "0\n").unwrap();
+    assert_eq!(
+        resolve_gpio_active_low(&raw_gpio43_no_al.join("value"), true, None),
+        Ok(false)
+    );
+    let mut p_raw_no_al = native_platform(PlatformConfig {
+        reverse_gpio_paths: vec![raw_gpio43_no_al.join("value")],
+        reverse_gpio_export_num: None,
+        reverse_active_low: true,
+        explicit_reverse_polarity: false,
+        ..PlatformConfig::default()
+    });
+    assert_eq!(p_raw_no_al.is_reverse_engaged(), Ok(false));
+    fs::write(raw_gpio43_no_al.join("value"), "1\n").unwrap();
+    assert_eq!(p_raw_no_al.is_reverse_engaged(), Ok(true));
+
+    // Case 4 (P0-1): Explicit CLI override (--reverse-active-low / --reverse-active-high)
+    // wins unconditionally on BOTH raw gpio43 fallback AND stock Reverse!
+    assert_eq!(
+        resolve_gpio_active_low(&raw_gpio43.join("value"), false, Some(true)),
+        Ok(true)
+    );
+    assert_eq!(
+        resolve_gpio_active_low(&stock_rev.join("value"), true, Some(false)),
+        Ok(false)
+    );
+    let mut p_explicit = native_platform(PlatformConfig {
+        reverse_gpio_paths: vec![raw_gpio43.join("value")],
+        reverse_gpio_export_num: None,
+        reverse_active_low: true,
+        explicit_reverse_polarity: true,
+        ..PlatformConfig::default()
+    });
+    // raw_gpio43/value currently holds "1\n"; explicit --reverse-active-low treats "1" as idle
+    assert_eq!(p_explicit.is_reverse_engaged(), Ok(false));
+
+    // Case 5 (P0-1): Corrupt sibling active_low MUST fail closed (ReverseProbe -> exit 13)!
+    fs::write(corrupt_dir.join("active_low"), "2\n").unwrap();
+    fs::write(corrupt_dir.join("value"), "1\n").unwrap();
+    assert!(resolve_gpio_active_low(&corrupt_dir.join("value"), true, None).is_err());
+    let mut p_corrupt = native_platform(PlatformConfig {
+        reverse_gpio_paths: vec![corrupt_dir.join("value")],
+        reverse_gpio_export_num: None,
+        ..PlatformConfig::default()
+    });
+    assert!(matches!(
+        p_corrupt.is_reverse_engaged(),
+        Err(PlatformError::ReverseProbe(_))
+    ));
+}
+
+#[test]
+fn plan_staged_payload_rejects_bad_dtb_magic_and_oversized_dtb() {
+    use greenlight_boot::stager::{StageError, plan_staged_payload};
+
+    let dir = TempDir::new("stage-plan-bounds");
+    let kp = dir.path().join("zImage");
+    let dp = dir.path().join("bad.dtb");
+    fs::write(&kp, synthetic_zimage_with_end_header(8192, b"")).unwrap();
+    fs::write(&dp, b"NOT-FDT-BYTES-123456").unwrap();
+
+    let mut kf = fs::File::open(&kp).unwrap();
+    let mut df = fs::File::open(&dp).unwrap();
+    assert!(matches!(
+        plan_staged_payload(&mut kf, &mut df),
+        Err(StageError::InvalidZimageHeader(_))
+    ));
+
+    // Oversized DTB (> MAX_DTB_BYTES) rejected inside plan_staged_payload directly
+    let dp_big = dir.path().join("big.dtb");
+    let f = fs::File::create(&dp_big).unwrap();
+    f.set_len(MAX_DTB_BYTES + 1).unwrap();
+    drop(f);
+    let mut df_big = fs::File::open(&dp_big).unwrap();
+    assert!(matches!(
+        plan_staged_payload(&mut kf, &mut df_big),
+        Err(StageError::InvalidSize { .. })
+    ));
 }
 
 #[cfg(target_os = "linux")]
@@ -2013,6 +2100,30 @@ fn linux_platform_mmap_stager_writes_verifies_and_clears_backing_file() {
 
     plat.clear_staged_kernel().expect("clear GLKX header");
     let raw_after = fs::read(&backing).unwrap();
-    let hdr0_after = u32::from_le_bytes(raw_after[HDR_OFF..HDR_OFF + 4].try_into().unwrap());
-    assert_eq!(hdr0_after, 0, "clear_staged_kernel must zero GLKX magic");
+    let hdr_after = [
+        u32::from_le_bytes(raw_after[HDR_OFF..HDR_OFF + 4].try_into().unwrap()),
+        u32::from_le_bytes(raw_after[HDR_OFF + 4..HDR_OFF + 8].try_into().unwrap()),
+        u32::from_le_bytes(raw_after[HDR_OFF + 8..HDR_OFF + 12].try_into().unwrap()),
+        u32::from_le_bytes(raw_after[HDR_OFF + 12..HDR_OFF + 16].try_into().unwrap()),
+    ];
+    assert_eq!(hdr_after, [0, 0, 0, 0], "clear_staged_kernel must scrub all 4 header words");
+
+    // P1-3: Undersized regular backing file MUST fail cleanly before mmap (zero SIGBUS!)
+    let tiny_backing = out.path().join("too-small-dev-mem.bin");
+    fs::write(&tiny_backing, [0u8; 4096]).unwrap();
+    let mut plat_tiny = LinuxPlatform::new(PlatformConfig {
+        dev_mem_path: tiny_backing,
+        dev_mem_phys_offset: 0,
+        ..PlatformConfig::default()
+    });
+    assert!(matches!(
+        plat_tiny.stage_kernel_to_ram(&StageRequest {
+            boot_dir: out.path(),
+            kernel_rel: &packed.manifest.kernel,
+            kernel_sha256: packed.manifest.sha256.kernel,
+            dtb_rel: &packed.manifest.dtb,
+            dtb_sha256: packed.manifest.sha256.dtb,
+        }),
+        Err(PlatformError::KernelStaging(_))
+    ));
 }

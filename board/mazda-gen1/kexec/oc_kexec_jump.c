@@ -60,7 +60,7 @@ static uint32_t rd_le32(const uint8_t *p) {
 
 int init_module(void) {
     size_t tramp_sz = (size_t)(oc_kexec_tramp_end - oc_kexec_tramp_start);
-    if (tramp_sz == 0 || tramp_sz > 4096u) {
+    if (tramp_sz == 0 || tramp_sz > 4096u || (tramp_sz & 3u) != 0u) {
         KSYM_PRINTK("oc_kexec_jump: invalid tramp_sz=%u\n", (unsigned)tramp_sz);
         return -22;
     }
@@ -73,6 +73,7 @@ int init_module(void) {
     }
     volatile uint32_t *hdr = tramp_page + (0x1000u / 4u);
     uint32_t magic = hdr[0];
+    __asm__ volatile("dsb" ::: "memory");
     uint32_t pay_sz = hdr[1];
     uint32_t expect_hash = hdr[2];
     uint32_t zmagic_hdr = hdr[3];
@@ -95,6 +96,7 @@ int init_module(void) {
     if (stage[0x24 / 4u] != ZIMAGE_MAGIC) {
         KSYM_PRINTK("oc_kexec_jump: DDR3 zImage magic mismatch 0x%08x\n", stage[0x24 / 4u]);
         hdr[0] = 0u;
+        __asm__ volatile("dsb" ::: "memory");
         KSYM_IOUNMAP(stage);
         KSYM_IOUNMAP(tramp_page);
         return -5;
@@ -108,17 +110,18 @@ int init_module(void) {
     if (hash != expect_hash) {
         KSYM_PRINTK("oc_kexec_jump: DDR3 checksum mismatch got=0x%08x exp=0x%08x\n", hash, expect_hash);
         hdr[0] = 0u;
+        __asm__ volatile("dsb" ::: "memory");
         KSYM_IOUNMAP(stage);
         KSYM_IOUNMAP(tramp_page);
         return -5;
     }
 
+    /* Free up to 64 MiB of vmalloc space BEFORE mapping MMIO peripherals (VMSPLIT_2G).
+     * The MMU-off trampoline copies directly from physical 0x38000000. */
+    KSYM_IOUNMAP(stage);
+    stage = NULL;
+
     volatile uint32_t *uart2 = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_UART2, 4096u, MT_DEVICE);
-    if (!uart2) {
-        KSYM_IOUNMAP(stage);
-        KSYM_IOUNMAP(tramp_page);
-        return -12;
-    }
     volatile uint32_t *src = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_SRC, 4096u, MT_DEVICE);
     volatile uint32_t *gpc = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_GPC, 4096u, MT_DEVICE);
     volatile uint32_t *ccm = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_CCM, 4096u, MT_DEVICE);
@@ -127,13 +130,30 @@ int init_module(void) {
     volatile uint32_t *sdma = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_SDMA, 4096u, MT_DEVICE);
     volatile uint32_t *usb = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_USB, 4096u, MT_DEVICE);
     volatile uint32_t *gpio4 = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_GPIO4, 4096u, MT_DEVICE);
+    if (!uart2 || !src || !gpc || !ccm || !anatop || !wdog1 || !sdma || !usb || !gpio4) {
+        KSYM_PRINTK("oc_kexec_jump: critical MMIO ioremap failed, aborting safely\n");
+        hdr[0] = 0u;
+        __asm__ volatile("dsb" ::: "memory");
+        if (gpio4) KSYM_IOUNMAP(gpio4);
+        if (usb) KSYM_IOUNMAP(usb);
+        if (sdma) KSYM_IOUNMAP(sdma);
+        if (wdog1) KSYM_IOUNMAP(wdog1);
+        if (anatop) KSYM_IOUNMAP(anatop);
+        if (ccm) KSYM_IOUNMAP(ccm);
+        if (gpc) KSYM_IOUNMAP(gpc);
+        if (src) KSYM_IOUNMAP(src);
+        if (uart2) KSYM_IOUNMAP(uart2);
+        KSYM_IOUNMAP(tramp_page);
+        return -12;
+    }
 
     /* Copy MMU-off trampoline to 0x37ff0000 and consume handoff header */
-    size_t tramp_words = (tramp_sz + 3u) / 4u;
+    size_t tramp_words = tramp_sz / 4u;
     for (size_t i = 0; i < tramp_words; ++i) {
         tramp_page[i] = rd_le32(oc_kexec_tramp_start + i * 4u);
     }
     hdr[0] = 0u;
+    __asm__ volatile("dsb" ::: "memory");
 
     KSYM_PRINTK("oc_kexec_jump: verified %u bytes in DDR3 (fnv=0x%08x), jumping to Linux 7!\n",
                 pay_sz, hash);
