@@ -2028,17 +2028,13 @@ impl KodoRenderer {
                 } else {
                     "RDS"
                 };
-                let rt = if !rds.rt.as_str().is_empty() {
-                    rds.rt.as_str()
-                } else {
-                    "Rotate ±0.2 MHz · Push for Presets"
-                };
+                let rt = rds.rt.as_str();
                 (ps, pty, rt)
             } else {
                 (
                     "FM STEREO",
                     if is_fine { "FINE TUNE" } else { "PRESETS" },
-                    "Rotate ±0.2 MHz · Push for Presets",
+                    "",
                 )
             };
 
@@ -2068,18 +2064,20 @@ impl KodoRenderer {
                     pty_col,
                 );
             }
-            self.text.push_wrapped(
-                rt,
-                440.0,
-                2,
-                29.0,
-                764.0,
-                150.0,
-                FontWeight::Regular,
-                23.0,
-                TextAlign::Right,
-                [0.886, 0.910, 0.941, day_mix(0.88, 0.96, f.day_w) * plane_alpha],
-            );
+            if !rt.is_empty() {
+                self.text.push_wrapped(
+                    rt,
+                    440.0,
+                    2,
+                    29.0,
+                    764.0,
+                    150.0,
+                    FontWeight::Regular,
+                    23.0,
+                    TextAlign::Right,
+                    [0.886, 0.910, 0.941, day_mix(0.88, 0.96, f.day_w) * plane_alpha],
+                );
+            }
 
             // Frequency scale numerals (88, 92, 96, 100, 104, 108)
             for freq_tick in [88u32, 92, 96, 100, 104, 108] {
