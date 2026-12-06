@@ -104,7 +104,8 @@ for cand in $MOUNT_CANDIDATES; do
     fi
 done
 
-# 2. Bounded scan of removable USB-hub SD partitions (/dev/sd[a-d]1 ONLY — NEVER mmcblk*/mtd*)
+# 2. Bounded scan of removable USB-hub SD partitions (/dev/sd[a-d]1 ONLY — NEVER mmcblk*/mtd*).
+#    Probe RO first so user music USB sticks are NEVER mounted RW; remount RW only once CMUBOOT matches.
 SAW_USB_BLOCK=0
 if [ -z "$BOOT_DIR" ] && [ "$SKIP_DEV_SCAN" != "1" ]; then
     mkdir -p "$MOUNT_DIR" 2>/dev/null || true
@@ -113,11 +114,13 @@ if [ -z "$BOOT_DIR" ] && [ "$SKIP_DEV_SCAN" != "1" ]; then
         for dev in /dev/sda1 /dev/sdb1 /dev/sdc1 /dev/sdd1; do
             [ -b "$dev" ] || continue
             SAW_USB_BLOCK=1
-            if mount -t vfat -o rw,noatime,sync,nosuid,nodev "$dev" "$MOUNT_DIR" 2>/dev/null; then
+            if mount -t vfat -o ro,noatime,nosuid,nodev "$dev" "$MOUNT_DIR" 2>/dev/null; then
                 if has_valid_cmuboot "$MOUNT_DIR"; then
-                    MOUNTED_BY_HOOK=1
-                    BOOT_DIR="$MOUNT_DIR"
-                    break
+                    if mount -o remount,rw,noatime,sync,nosuid,nodev "$MOUNT_DIR" 2>/dev/null; then
+                        MOUNTED_BY_HOOK=1
+                        BOOT_DIR="$MOUNT_DIR"
+                        break
+                    fi
                 fi
                 umount "$MOUNT_DIR" 2>/dev/null || true
             fi
@@ -150,7 +153,8 @@ if [ "$MOUNTED_BY_HOOK" -eq 0 ] && mount_has_opt "$BOOT_DIR" "ro"; then
     if mount -o remount,rw "$BOOT_DIR" 2>/dev/null; then
         REMOUNTED_RO_RESTORE=1
     else
-        write_state "ran"
+        # Do NOT write 'ran': greenlight-boot never executed, so let stage_1.sh retry once mounts settle
+        write_state "deferred_env"
         exit 0
     fi
 fi
@@ -160,12 +164,12 @@ BOOT_SRC="$BOOT_DIR/greenlight-boot"
 BIN_SZ=$(wc -c < "$BOOT_SRC" 2>/dev/null | tr -d ' ')
 case "$BIN_SZ" in
     ""|*[!0-9]*)
-        write_state "ran"
+        write_state "invalid_bin"
         exit 0
         ;;
 esac
 if [ "$BIN_SZ" -le 0 ] || [ "$BIN_SZ" -gt "$MAX_BOOT_BIN_BYTES" ]; then
-    write_state "ran"
+    write_state "invalid_bin"
     exit 0
 fi
 
@@ -176,7 +180,8 @@ if [ ! -x "$BOOT_SRC" ] || mount_has_opt "$BOOT_DIR" "noexec"; then
     if ( umask 077 && cp -f "$BOOT_SRC" "$TMP_EXEC" && chmod 700 "$TMP_EXEC" ) && [ -f "$TMP_EXEC" ] && [ ! -L "$TMP_EXEC" ]; then
         EXEC_BIN="$TMP_EXEC"
     else
-        write_state "ran"
+        # Staging failed (e.g. /tmp not yet writable) — do NOT suppress secondary stage_1.sh hook
+        write_state "deferred_env"
         exit 0
     fi
 fi

@@ -48,7 +48,7 @@ case "$TARGET_REL" in
 esac
 TARGET_REL="${TARGET_REL%/}"
 case "$TARGET_REL" in
-    ""|*..*|*[!A-Za-z0-9._/-]*|*//*)
+    ""|*..*|*/./*|*/.|*[!A-Za-z0-9._/-]*|*//*)
         echo "ERROR: Invalid --target path: $TARGET_REL" >&2
         exit 2
         ;;
@@ -80,6 +80,11 @@ ROOT_PREFIX="${ROOT_DIR%/}"
 TARGET_PATH="${ROOT_PREFIX}${TARGET_REL}"
 BACKUP="${TARGET_PATH}.greenlight-early-orig"
 HOOK_DST="${ROOT_PREFIX}/jci/scripts/greenlight-early-hook.sh"
+
+if [ -L "$TARGET_PATH" ] || [ -L "$BACKUP" ] || [ -L "$HOOK_DST" ]; then
+    echo "ERROR: Refusing symlink at $TARGET_PATH, $BACKUP, or $HOOK_DST" >&2
+    exit 1
+fi
 
 REMOUNTED_RW=0
 TMP_TARGET=""

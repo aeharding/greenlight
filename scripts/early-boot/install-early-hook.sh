@@ -54,7 +54,7 @@ case "$TARGET_REL" in
 esac
 TARGET_REL="${TARGET_REL%/}"
 case "$TARGET_REL" in
-    ""|*..*|*[!A-Za-z0-9._/-]*|*//*)
+    ""|*..*|*/./*|*/.|*[!A-Za-z0-9._/-]*|*//*)
         echo "ERROR: Invalid --target path: $TARGET_REL" >&2
         exit 2
         ;;
@@ -155,8 +155,9 @@ sh -n "$TMP_HOOK"
 mv -f "$TMP_HOOK" "$HOOK_DST"
 TMP_HOOK=""
 
-# Insert isolated hook block immediately BEFORE any /usr/bin/autostart invocation (or before
-# trailing `exit`, or right after shebang if neither appears) so it fires pre-autostart!
+# Two-pass insertion: prioritize immediately BEFORE non-comment /usr/bin/autostart (or exec ... autostart);
+# only if no autostart invocation exists, fall back to the last unindented top-level `^exit` line or EOF
+# (NEVER inject inside an indented early error-branch `if ...; then exit 1; fi`!).
 TMP_TARGET="${TARGET_PATH}.tmp.$$"
 awk '
     function emit_hook() {
@@ -164,15 +165,26 @@ awk '
         print "if [ -x /jci/scripts/greenlight-early-hook.sh ]; then /jci/scripts/greenlight-early-hook.sh || true; fi"
         print "# END GREENLIGHT EARLY BOOT HOOK"
     }
-    !inserted && !/^[[:space:]]*#/ && (/\/usr\/bin\/autostart/ || /^[[:space:]]*exec[[:space:]]+.*autostart/ || /^[[:space:]]*exit([[:space:]]|$)/) {
-        emit_hook()
-        inserted = 1
-        print
-        next
+    {
+        lines[NR] = $0
+        if ($0 !~ /^[[:space:]]*#/) {
+            if (autostart_ln == 0 && ($0 ~ /\/usr\/bin\/autostart/ || $0 ~ /^[[:space:]]*exec[[:space:]]+.*autostart/)) {
+                autostart_ln = NR
+            }
+            if ($0 ~ /^exit([[:space:]]|$)/) {
+                top_exit_ln = NR
+            }
+        }
     }
-    { print }
     END {
-        if (!inserted) {
+        ins = (autostart_ln > 0) ? autostart_ln : top_exit_ln
+        for (i = 1; i <= NR; i++) {
+            if (ins > 0 && i == ins) {
+                emit_hook()
+            }
+            print lines[i]
+        }
+        if (ins == 0) {
             emit_hook()
         }
     }

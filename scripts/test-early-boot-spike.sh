@@ -85,9 +85,12 @@ chmod 755 "${OC_MOCK}/etc/init.d/rcS" "${OC_MOCK}/usr/bin/autostart" "${OC_MOCK}
 for protected in \
     "/usr/bin/autostart" \
     "/usr/bin/autostart/" \
+    "/usr/bin/./autostart" \
+    "/usr/bin/autostart/." \
     "/usr/bin/open-connect-boot-select" \
     "/etc/ssh/sshd_config" \
     "/jci/sm/sm.conf" \
+    "/jci/sm/./sm.conf" \
     "/jci/sm/sm_WCP.conf" \
     "/jci/scripts/start_wifi.sh" \
     "/jci/scripts/jci-fw.sh" \
@@ -109,6 +112,9 @@ done
 # 3. Side-by-Side Open Connect Co-Residency (Install, Placement, Uninstall)
 # ---------------------------------------------------------------------------
 echo "[3/6] Side-by-side Open Connect co-residency (zero clobbering, pre-autostart placement)"
+# P1-2 regression: indented early error-branch `exit 1` BEFORE `/usr/bin/autostart` must NOT capture hook!
+printf '#!/bin/sh\n# /usr/bin/autostart comment line\nmount -t proc proc /proc\nif [ ! -d /proc/1 ]; then\n    exit 1\nfi\n/usr/bin/autostart\n' > "${OC_MOCK}/etc/init.d/rcS"
+chmod 755 "${OC_MOCK}/etc/init.d/rcS"
 RCS_ORIG_SHA="$(sha256_file "${OC_MOCK}/etc/init.d/rcS")"
 AUTOSTART_SHA="$(sha256_file "${OC_MOCK}/usr/bin/autostart")"
 OC_SEL_SHA="$(sha256_file "${OC_MOCK}/usr/bin/open-connect-boot-select")"
@@ -126,15 +132,29 @@ sh "${EARLY_DIR}/install-early-hook.sh" --root "$OC_MOCK" --target /etc/init.d/r
 hits="$(grep -c '^# BEGIN GREENLIGHT EARLY BOOT HOOK$' "${OC_MOCK}/etc/init.d/rcS")"
 assert_eq "$hits" "1" "install-early-hook.sh is idempotent"
 
-# Hook MUST be placed AFTER mount/comment and BEFORE actual /usr/bin/autostart call!
+# Hook MUST be placed AFTER `fi` (NOT inside indented `if ... exit 1; fi`!) and BEFORE `/usr/bin/autostart`!
 hook_ln="$(grep -n '^# BEGIN GREENLIGHT EARLY BOOT HOOK$' "${OC_MOCK}/etc/init.d/rcS" | cut -d: -f1)"
-mount_ln="$(grep -n '^mount -t proc proc /proc$' "${OC_MOCK}/etc/init.d/rcS" | cut -d: -f1)"
+fi_ln="$(grep -n '^fi$' "${OC_MOCK}/etc/init.d/rcS" | cut -d: -f1)"
 auto_ln="$(grep -n '^/usr/bin/autostart$' "${OC_MOCK}/etc/init.d/rcS" | cut -d: -f1)"
-if [ "$hook_ln" -gt "$mount_ln" ] && [ "$hook_ln" -lt "$auto_ln" ]; then
-    pass "hook placed after proc mount & comment, strictly before /usr/bin/autostart (line $mount_ln < $hook_ln < $auto_ln)"
+if [ "$hook_ln" -gt "$fi_ln" ] && [ "$hook_ln" -lt "$auto_ln" ]; then
+    pass "P1-2: hook placed after early error-branch fi and strictly before /usr/bin/autostart (line $fi_ln < $hook_ln < $auto_ln)"
 else
-    fail "unexpected hook line placement (mount=$mount_ln hook=$hook_ln autostart=$auto_ln)"
+    fail "P1-2: hook misplaced around early exit branch (fi=$fi_ln hook=$hook_ln autostart=$auto_ln)"
 fi
+
+# P1-2 regression B: script without autostart but with indented `exit 1` + top-level `exit 0`
+printf '#!/bin/sh\nif [ ! -d /proc/1 ]; then\n    exit 1\nfi\nexit 0\n' > "${OC_MOCK}/etc/init.d/rcS-noauto"
+chmod 755 "${OC_MOCK}/etc/init.d/rcS-noauto"
+sh "${EARLY_DIR}/install-early-hook.sh" --root "$OC_MOCK" --target /etc/init.d/rcS-noauto >/dev/null
+noa_fi="$(grep -n '^fi$' "${OC_MOCK}/etc/init.d/rcS-noauto" | cut -d: -f1)"
+noa_hook="$(grep -n '^# BEGIN GREENLIGHT EARLY BOOT HOOK$' "${OC_MOCK}/etc/init.d/rcS-noauto" | cut -d: -f1)"
+noa_exit="$(grep -n '^exit 0$' "${OC_MOCK}/etc/init.d/rcS-noauto" | cut -d: -f1)"
+if [ "$noa_hook" -gt "$noa_fi" ] && [ "$noa_hook" -lt "$noa_exit" ]; then
+    pass "P1-2: without autostart, hook placed after indented exit branch and before top-level exit 0 ($noa_fi < $noa_hook < $noa_exit)"
+else
+    fail "P1-2: without autostart, hook misplaced (fi=$noa_fi hook=$noa_hook exit0=$noa_exit)"
+fi
+sh "${EARLY_DIR}/uninstall-early-hook.sh" --root "$OC_MOCK" --target /etc/init.d/rcS-noauto >/dev/null
 
 # Every Open Connect file MUST remain 100% byte-identical!
 assert_eq "$(sha256_file "${OC_MOCK}/usr/bin/autostart")" "$AUTOSTART_SHA" "Open Connect /usr/bin/autostart untouched after install"
@@ -214,10 +234,29 @@ GL_HOOK_MOUNT_CANDIDATES="$CMUBOOT_MOCK" GL_HOOK_TMP_DIR="$HOOK_TMP" GL_HOOK_SKI
 assert_eq "$(cat "$RUN_COUNT")" "1" "secondary stage_1.sh carrier hook runs after deferred_no_usb handoff"
 assert_eq "$(cat "$STATE_MOCK")" "ran" "secondary hook transitions state to 'ran'"
 
+# Case C (P1-3 regression): Early staging failure (read-only TMP_EXEC_DIR) emits `deferred_env`,
+# NEVER `ran`, so secondary stage_1.sh carrier hook still executes greenlight-boot!
+rm -f "$STATE_MOCK" "$RUN_COUNT"
+RO_TMP="${TMP_ROOT}/ro-tmp"
+mkdir -p "$RO_TMP"
+chmod 555 "$RO_TMP"
+GL_EARLY_MOUNT_CANDIDATES="$CMUBOOT_MOCK" GL_EARLY_TMP_DIR="$RO_TMP" GL_EARLY_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${EARLY_DIR}/greenlight-early-hook.sh"
+chmod 755 "$RO_TMP"
+assert_eq "$(cat "$STATE_MOCK")" "deferred_env" "P1-3: early staging failure emits state='deferred_env' (not 'ran')"
+if [ ! -e "$RUN_COUNT" ]; then
+    pass "P1-3: failed early staging did not invoke greenlight-boot"
+else
+    fail "P1-3: unexpectedly invoked greenlight-boot on RO tmp"
+fi
+GL_HOOK_MOUNT_CANDIDATES="$CMUBOOT_MOCK" GL_HOOK_TMP_DIR="$HOOK_TMP" GL_HOOK_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${CARRIER_DIR}/greenlight-carrier-hook.sh"
+assert_eq "$(cat "$RUN_COUNT")" "1" "P1-3: secondary stage_1.sh hook still executes after early deferred_env"
+
 # ---------------------------------------------------------------------------
-# 5. Symlink Rejection & Oversized Binary Fail-Closed Guard
+# 5. Symlink Rejection & Oversized (>8 MiB) Binary Fail-Closed Guard (P2-1)
 # ---------------------------------------------------------------------------
-echo "[5/6] Symlink rejection & oversized binary fail-closed guard"
+echo "[5/6] Symlink rejection & oversized (>8 MiB) binary fail-closed guard"
 rm -f "$STATE_MOCK" "$RUN_COUNT"
 SYM_BOOT="${TMP_ROOT}/sym-cmuboot"
 mkdir -p "$SYM_BOOT"
@@ -229,6 +268,26 @@ if [ ! -e "$RUN_COUNT" ]; then
     pass "early hook rejects symlinked greenlight-boot binary"
 else
     fail "early hook followed symlinked greenlight-boot binary"
+fi
+
+# P2-1: Oversized >8 MiB sparse binary must be rejected with state='invalid_bin'
+rm -f "$STATE_MOCK" "$RUN_COUNT"
+BIG_BOOT="${TMP_ROOT}/big-cmuboot"
+mkdir -p "$BIG_BOOT"
+printf 'schema = 1\n' > "${BIG_BOOT}/cmu-boot.toml"
+python3 -c "
+with open('${BIG_BOOT}/greenlight-boot', 'wb') as f:
+    f.write(b'#!/bin/sh\necho ran > ${RUN_COUNT}\n')
+    f.truncate(8388609)
+"
+chmod 755 "${BIG_BOOT}/greenlight-boot"
+GL_EARLY_MOUNT_CANDIDATES="$BIG_BOOT" GL_EARLY_TMP_DIR="$HOOK_TMP" GL_EARLY_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${EARLY_DIR}/greenlight-early-hook.sh"
+assert_eq "$(cat "$STATE_MOCK")" "invalid_bin" "P2-1: oversized (>8 MiB) binary rejected with state='invalid_bin'"
+if [ ! -e "$RUN_COUNT" ]; then
+    pass "P2-1: oversized (>8 MiB) binary never executed"
+else
+    fail "P2-1: oversized (>8 MiB) binary was executed"
 fi
 
 # ---------------------------------------------------------------------------
