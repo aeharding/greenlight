@@ -89,11 +89,11 @@ fi
 # ---------------------------------------------------------------------------
 echo "[2/5] Bookworm v1.0 default preservation & opt-in Trixie profile resolution"
 DEF_CFG="$(env -u GREENLIGHT_SYSROOT_PROFILE -u MESA_VER -u DOCKER_IMAGE -u MESA_TARBALL_URL bash "$MESA_SCRIPT" --print-config)"
-assert_contains "$DEF_CFG" "PROFILE=bookworm" "Default profile stays bookworm (v1.0 untouched)"
-assert_contains "$DEF_CFG" "MESA_VER=22.3.6" "Default Mesa version stays 22.3.6 (v1.0 untouched)"
+assert_contains "$DEF_CFG" "PROFILE=bookworm" "Default profile stays bookworm"
+assert_contains "$DEF_CFG" "MESA_VER=24.0.9" "Default Mesa version resolves to 24.0.9 (GLES2-only + shader-cache)"
 assert_contains "$DEF_CFG" "DOCKER_IMAGE=mazda-linux6-builder:latest" "Default Docker image stays mazda-linux6-builder:latest"
 assert_contains "$DEF_CFG" "OUT_DIR=${REPO_DIR}/build/etnaviv-overlay-lean" "Default output dir stays build/etnaviv-overlay-lean"
-assert_contains "$DEF_CFG" "mesa_22.3.6.orig.tar.gz" "Default tarball URL stays Bookworm Mesa 22.3.6"
+assert_contains "$DEF_CFG" "https://archive.mesa3d.org/mesa-24.0.9.tar.xz" "Default tarball URL resolves upstream Mesa 24.0.9"
 
 TRIX_CFG="$(env -u GREENLIGHT_SYSROOT_PROFILE -u MESA_VER -u DOCKER_IMAGE -u MESA_TARBALL_URL bash "$MESA_SCRIPT" --profile trixie --print-config)"
 assert_contains "$TRIX_CFG" "PROFILE=trixie" "Opt-in --profile trixie resolves PROFILE=trixie"

@@ -6,16 +6,20 @@
 # stays slim while Kodo Obsidian gets hardware GLES2 on imx-drm KMS + etnaviv Vivante GC2000.
 #
 # Two supported sysroot profiles:
-#   --profile bookworm   (DEFAULT — v1.0 production baseline, 100% unchanged!)
-#                        Cross-compiles Mesa 22.3.6 (Debian Bookworm) inside `mazda-linux6-builder:latest`
-#                        with `etnaviv,kmsro` Gallium DRI (`dri/etnaviv_dri.so` + `dri/imx-drm_dri.so`).
+#   --profile bookworm   (DEFAULT — Debian Bookworm armhf production baseline)
+#                        Cross-compiles lean upstream Mesa 24.0.9 inside `mazda-linux6-builder:latest`
+#                        against Debian Bookworm armhf (`glibc 2.36`, `libdrm 2.4.114`) with
+#                        `etnaviv,kmsro` Gallium DRI (`dri/etnaviv_dri.so` + `dri/imx-drm_dri.so`),
+#                        GLES2-only (`-Dopengl=false`), zero `xmlconfig`/`libexpat.so.1`, and
+#                        on-disk `etnaviv` shader cache (`-Dshader-cache=enabled`, SHA-1 build-id).
 #   --profile trixie     (OPT-IN evergreen preview — Issue #34, Post-1.0!)
 #                        Cross-compiles lean upstream Mesa 26.3.1 (or any `MESA_VER=25.*`/`26.*`)
 #                        inside `debian:trixie-slim` against Debian Trixie (13) armhf (`glibc 2.41`,
 #                        `libstdc++6 14.2`, `libdrm 2.4.124`), staging Mesa's direct-Gallium runtime
 #                        (`libgallium-*.so`, `libEGL.so.1`, `libGLESv2.so.2`, `libgbm.so.1`,
-#                        `gbm/dri_gbm.so`) with ZERO LLVM, ZERO Z3, ZERO ICU, ZERO X11/Wayland,
-#                        and fail-closed `DT_NEEDED` + `VERNEED` (`GLIBC_*`/`GLIBCXX_*`) verification!
+#                        `gbm/dri_gbm.so`) with ZERO LLVM, ZERO Z3, ZERO ICU, ZERO expat,
+#                        ZERO X11/Wayland, on-disk shader cache, and fail-closed `DT_NEEDED` +
+#                        `VERNEED` (`GLIBC_*`/`GLIBCXX_*`) verification!
 #
 # Modes:
 #   --mode lean          (DEFAULT) Cross-compiles minimal etnaviv+kmsro GBM/EGL/GLES2 runtime.
@@ -23,7 +27,7 @@
 #   --mode trixie-deb    Fast (~15s) zero-compile staging from Trixie armhf .debs (bench comparison).
 #
 # Usage:
-#   ./scripts/build-etnaviv-userspace.sh                                    # v1.0 default (Bookworm + Mesa 22.3.6)
+#   ./scripts/build-etnaviv-userspace.sh                                    # Default (Bookworm + Mesa 24.0.9 GLES2-only)
 #   ./scripts/build-etnaviv-userspace.sh --profile trixie                   # Evergreen opt-in (Trixie + Mesa 26.3.1)
 #   MESA_VER=25.0.7 ./scripts/build-etnaviv-userspace.sh --profile trixie   # Evergreen opt-in (Trixie + Mesa 25.0.7)
 #
@@ -47,9 +51,9 @@ usage() {
 Usage: $(basename "$0") [OPTIONS]
 
 Options:
-  --profile bookworm|trixie          Target sysroot profile (default: bookworm — v1.0 baseline)
+  --profile bookworm|trixie          Target sysroot profile (default: bookworm)
   --mode lean|bookworm-deb|trixie-deb  Build/staging strategy (default: lean)
-  --mesa-ver VER                     Override Mesa version (default: 22.3.6 for bookworm, 26.3.1 for trixie)
+  --mesa-ver VER                     Override Mesa version (default: 24.0.9 for bookworm, 26.3.1 for trixie)
   --out DIR                          Staging overlay root directory
                                        (default: ./build/etnaviv-overlay-<mode> for bookworm,
                                                  ./build/etnaviv-overlay-trixie-<mode> for trixie)
@@ -147,11 +151,16 @@ if [ -n "$JOBS" ]; then
   fi
 fi
 
-# Resolve profile-specific defaults (keeping Bookworm v1.0 defaults 100% unchanged!)
+# Resolve profile-specific defaults
 if [ "$PROFILE" = "bookworm" ]; then
   : "${DOCKER_IMAGE:=mazda-linux6-builder:latest}"
-  : "${MESA_VER:=22.3.6}"
-  : "${MESA_TARBALL_URL:=https://deb.debian.org/debian/pool/main/m/mesa/mesa_${MESA_VER}.orig.tar.gz}"
+  : "${MESA_VER:=24.0.9}"
+  if [ -z "$MESA_TARBALL_URL" ]; then
+    MESA_TARBALL_URL="https://archive.mesa3d.org/mesa-${MESA_VER}.tar.xz"
+    if [ "$MESA_VER" = "24.0.9" ] && [ -z "$MESA_TARBALL_SHA256" ]; then
+      MESA_TARBALL_SHA256="51aa686ca4060e38711a9e8f60c8f1efaa516baf411946ed7f2c265cd582ca4c"
+    fi
+  fi
 else
   : "${DOCKER_IMAGE:=debian:trixie-slim}"
   : "${MESA_VER:=26.3.1}"
@@ -261,8 +270,8 @@ echo "  overlay   : ${OUT_DIR}"
 echo "  cpio.gz   : ${CPIO_DIR}/${CPIO_NAME}"
 
 # Base runtime libraries guaranteed present in initramfs + greenlight-overlay.cpio.gz
-# (never duplicated; libz.so.1 and libexpat.so.1 ARE staged so the etnaviv overlay is
-# self-contained even before/without dbus-daemon or extra overlay binaries!).
+# (never duplicated; libdrm.so.2 and libz.so.1 ARE staged so the etnaviv overlay is
+# self-contained; libexpat.so.1 is NOT required when xmlconfig=disabled + expat=disabled!).
 BASE_ROOTFS_LIBS="ld-linux-armhf.so.3 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libgcc_s.so.1 libstdc++.so.6"
 
 if [ "$MODE" = "lean" ] && [ "$PROFILE" = "bookworm" ]; then
@@ -279,13 +288,13 @@ if [ "$MODE" = "lean" ] && [ "$PROFILE" = "bookworm" ]; then
 export DEBIAN_FRONTEND=noninteractive
 NPROC="${JOBS:-$(nproc)}"
 
-echo "[1/4] Installing Meson cross-build prerequisites + Bookworm armhf libdrm-dev/zlib/expat..."
+echo "[1/4] Installing Meson cross-build prerequisites + Bookworm armhf libdrm-dev/zlib (NO expat)..."
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
   ca-certificates curl xz-utils \
-  meson ninja-build python3-mako pkg-config \
+  meson ninja-build python3-mako python3-yaml pkg-config \
   gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
-  libdrm-dev:armhf libdrm2:armhf libexpat1-dev:armhf zlib1g-dev:armhf >/dev/null
+  libdrm-dev:armhf libdrm2:armhf zlib1g-dev:armhf >/dev/null
 
 echo "[2/4] Downloading Mesa ${MESA_VER} source tarball..."
 mkdir -p /tmp/mesa-src /tmp/mesa-build /tmp/mesa-install
@@ -317,8 +326,10 @@ needs_exe_wrapper = true
 pkg_config_libdir = '\''/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig'\''
 
 [built-in options]
-c_args = ['\''-mcpu=cortex-a9'\'', '\''-mfpu=neon'\'', '\''-mfloat-abi=hard'\'', '\''-Os'\'']
-cpp_args = ['\''-mcpu=cortex-a9'\'', '\''-mfpu=neon'\'', '\''-mfloat-abi=hard'\'', '\''-Os'\'']
+c_args = ['\''-mcpu=cortex-a9'\'', '\''-mfpu=neon'\'', '\''-mfloat-abi=hard'\'', '\''-Os'\'', '\''-ffunction-sections'\'', '\''-fdata-sections'\'', '\''-fmerge-all-constants'\'']
+cpp_args = ['\''-mcpu=cortex-a9'\'', '\''-mfpu=neon'\'', '\''-mfloat-abi=hard'\'', '\''-Os'\'', '\''-ffunction-sections'\'', '\''-fdata-sections'\'', '\''-fmerge-all-constants'\'', '\''-fno-exceptions'\'', '\''-fno-rtti'\'']
+c_link_args = ['\''-Wl,--gc-sections'\'', '\''-Wl,--build-id=sha1'\'']
+cpp_link_args = ['\''-Wl,--gc-sections'\'', '\''-Wl,--build-id=sha1'\'']
 
 [host_machine]
 system = '\''linux'\''
@@ -327,7 +338,15 @@ cpu = '\''armv7l'\''
 endian = '\''little'\''
 CROSS
 
-echo "[3/4] Cross-compiling lean Mesa ${MESA_VER} (etnaviv + kmsro, GBM+EGL+GLES2, ZERO LLVM/X11/Wayland)..."
+echo "[3/4] Cross-compiling lean Mesa ${MESA_VER} (etnaviv + kmsro, GLES2-only, ZERO expat/LLVM/X11/Wayland, shader-cache=enabled)..."
+MESON_EXTRA_OPTS=()
+OPT_FILE="/tmp/mesa-src/meson.options"
+[ -f "$OPT_FILE" ] || OPT_FILE="/tmp/mesa-src/meson_options.txt"
+grep -Fq "'\''xmlconfig'\''" "$OPT_FILE" && MESON_EXTRA_OPTS+=("-Dxmlconfig=disabled")
+grep -Fq "'\''expat'\''" "$OPT_FILE" && MESON_EXTRA_OPTS+=("-Dexpat=disabled")
+grep -Fq "'\''gallium-rusticl'\''" "$OPT_FILE" && MESON_EXTRA_OPTS+=("-Dgallium-rusticl=false")
+grep -Fq "'\''video-codecs'\''" "$OPT_FILE" && MESON_EXTRA_OPTS+=("-Dvideo-codecs=")
+
 PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig \
 meson setup /tmp/mesa-build /tmp/mesa-src \
   --cross-file /tmp/armhf-cross.ini \
@@ -336,10 +355,11 @@ meson setup /tmp/mesa-build /tmp/mesa-src \
   --buildtype=minsize \
   -Dstrip=true \
   -Dplatforms= \
+  -Degl-native-platform=drm \
   -Dgallium-drivers=etnaviv,kmsro \
   -Dvulkan-drivers= \
   -Dglx=disabled \
-  -Dopengl=true \
+  -Dopengl=false \
   -Dgles1=disabled \
   -Dgles2=enabled \
   -Degl=enabled \
@@ -348,27 +368,32 @@ meson setup /tmp/mesa-build /tmp/mesa-src \
   -Dshared-glapi=enabled \
   -Dllvm=disabled \
   -Dshared-llvm=disabled \
+  -Ddraw-use-llvm=false \
   -Dlibunwind=disabled \
   -Dlmsensors=disabled \
   -Dzstd=disabled \
-  -Dshader-cache=disabled \
+  -Dshader-cache=enabled \
   -Dgallium-vdpau=disabled \
   -Dgallium-va=disabled \
+  -Dgallium-omx=disabled \
   -Dgallium-xa=disabled \
   -Dgallium-nine=false \
   -Dgallium-opencl=disabled \
+  -Dosmesa=false \
+  -Dperfetto=false \
   -Dvalgrind=disabled \
-  -Dbuild-tests=false
+  -Dbuild-tests=false \
+  "${MESON_EXTRA_OPTS[@]}"
 
 ninja -C /tmp/mesa-build -j"${NPROC}"
 DESTDIR=/tmp/mesa-install ninja -C /tmp/mesa-build install >/dev/null
 
-echo "[4/4] Staging minimal stripped runtime overlay + verifying ELF DT_NEEDED closure..."
+echo "[4/4] Staging minimal stripped runtime overlay + verifying ELF DT_NEEDED, SHA-1 build-id & zero-expat closure..."
 rm -rf /out/*
 mkdir -p /out/usr/lib/arm-linux-gnueabihf/dri /out/usr/share/greenlight
 
-# Stage libdrm.so.2 + tiny self-contained deps (libexpat.so.1, libz.so.1) from Bookworm armhf
-for sys_so in libdrm.so.2 libexpat.so.1 libz.so.1; do
+# Stage libdrm.so.2 + libz.so.1 (zlib used by Mesa on-disk shader cache) from Bookworm armhf — NO libexpat.so.1!
+for sys_so in libdrm.so.2 libz.so.1; do
   found=""
   for d in /usr/lib/arm-linux-gnueabihf /lib/arm-linux-gnueabihf; do
     if [ -e "${d}/${sys_so}" ]; then
@@ -411,9 +436,18 @@ cat > /out/usr/share/greenlight/mesa-profile.txt << MEOF
 profile=bookworm
 mesa_ver=${MESA_VER}
 layout=dri-megadriver
+opengl=false
+xmlconfig=disabled
+shader_cache=enabled
 MEOF
 
-# Verify ELF closure and guarantee zero LLVM / Z3 / ICU / X11 / Wayland bloat!
+# Verify 20-byte GNU SHA-1 build-id (required by etnaviv_disk_cache.c build_id_length == 20)
+if ! arm-linux-gnueabihf-readelf -n /out/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so | grep -Eq "0x00000014[[:space:]]+NT_GNU_BUILD_ID"; then
+  echo "FAIL: missing 20-byte SHA-1 NT_GNU_BUILD_ID on etnaviv_dri.so (required by etnaviv disk shader cache)!" >&2
+  exit 1
+fi
+
+# Verify ELF closure and guarantee zero expat / LLVM / Z3 / ICU / X11 / Wayland bloat!
 python3 - << "PYEOF"
 import os, subprocess
 
@@ -429,9 +463,9 @@ for root, _, files in os.walk("/out/usr/lib/arm-linux-gnueabihf"):
         staged_files.append((os.path.relpath(p, "/out"), p, st.st_size, dup))
 
 staged_sonames = {os.path.basename(p) for _, p, _, _ in staged_files}
-forbidden = ("libLLVM", "libz3", "libicu", "libxml2", "libxcb", "libX11", "libwayland", "libsensors")
+forbidden = ("libLLVM", "libz3", "libicu", "libxml2", "libexpat", "libxcb", "libX11", "libwayland", "libsensors")
 
-print("=== Lean Etnaviv+kmsro Overlay Footprint (Bookworm) ===")
+print("=== Lean Etnaviv+kmsro Overlay Footprint (Bookworm / Mesa " + os.environ["MESA_VER"] + " GLES2-only) ===")
 total_bytes = 0
 missing = set()
 for rel, p, sz, dup in staged_files:
@@ -452,7 +486,7 @@ print(f"TOTAL UNIQUE UNCOMPRESSED: {total_bytes/1024/1024:.2f} MiB ({total_bytes
 if missing:
     print("WARNING: unresolved non-base DT_NEEDED:", sorted(missing))
     raise SystemExit(1)
-print("CLOSURE CHECK: 100% SATISFIED (ZERO LLVM / Z3 / ICU / X11 / Wayland deps!)")
+print("CLOSURE CHECK: 100% SATISFIED (ZERO expat / LLVM / Z3 / ICU / X11 / Wayland deps, SHA-1 build-id OK!)")
 PYEOF
 
 (cd /out && find . -mindepth 1 -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 > "/cpio_out/${CPIO_NAME}")
@@ -473,7 +507,7 @@ elif [ "$MODE" = "lean" ] && [ "$PROFILE" = "trixie" ]; then
 export DEBIAN_FRONTEND=noninteractive
 NPROC="${JOBS:-$(nproc)}"
 
-echo "[1/4] Installing Meson cross-build prerequisites + Debian Trixie (13) armhf libdrm-dev/zlib/expat..."
+echo "[1/4] Installing Meson cross-build prerequisites + Debian Trixie (13) armhf libdrm-dev/zlib (NO expat)..."
 dpkg --add-architecture armhf
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
@@ -481,7 +515,7 @@ apt-get install -y -qq --no-install-recommends \
   meson ninja-build python3-mako python3-yaml python3-pycparser pkg-config bison flex \
   gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
   libc6:armhf libstdc++6:armhf libgcc-s1:armhf \
-  libdrm-dev:armhf libdrm2:armhf libexpat1-dev:armhf zlib1g-dev:armhf >/dev/null
+  libdrm-dev:armhf libdrm2:armhf zlib1g-dev:armhf >/dev/null
 
 echo "[2/4] Downloading Mesa ${MESA_VER} source tarball (${MESA_TARBALL_URL})..."
 mkdir -p /tmp/mesa-src /tmp/mesa-build /tmp/mesa-install
@@ -514,10 +548,10 @@ needs_exe_wrapper = true
 pkg_config_libdir = '\''/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig'\''
 
 [built-in options]
-c_args = ['\''-mcpu=cortex-a9'\'', '\''-mfpu=neon'\'', '\''-mfloat-abi=hard'\'', '\''-Os'\'', '\''-ffunction-sections'\'', '\''-fdata-sections'\'']
-cpp_args = ['\''-mcpu=cortex-a9'\'', '\''-mfpu=neon'\'', '\''-mfloat-abi=hard'\'', '\''-Os'\'', '\''-ffunction-sections'\'', '\''-fdata-sections'\'']
-c_link_args = ['\''-Wl,--gc-sections'\'']
-cpp_link_args = ['\''-Wl,--gc-sections'\'']
+c_args = ['\''-mcpu=cortex-a9'\'', '\''-mfpu=neon'\'', '\''-mfloat-abi=hard'\'', '\''-Os'\'', '\''-ffunction-sections'\'', '\''-fdata-sections'\'', '\''-fmerge-all-constants'\'']
+cpp_args = ['\''-mcpu=cortex-a9'\'', '\''-mfpu=neon'\'', '\''-mfloat-abi=hard'\'', '\''-Os'\'', '\''-ffunction-sections'\'', '\''-fdata-sections'\'', '\''-fmerge-all-constants'\'', '\''-fno-exceptions'\'', '\''-fno-rtti'\'']
+c_link_args = ['\''-Wl,--gc-sections'\'', '\''-Wl,--build-id=sha1'\'']
+cpp_link_args = ['\''-Wl,--gc-sections'\'', '\''-Wl,--build-id=sha1'\'']
 
 [host_machine]
 system = '\''linux'\''
@@ -535,6 +569,8 @@ grep -Fq "'\''gallium-vdpau'\''" "$OPT_FILE" && MESON_EXTRA_OPTS+=("-Dgallium-vd
 grep -Fq "'\''gallium-xa'\''" "$OPT_FILE" && MESON_EXTRA_OPTS+=("-Dgallium-xa=disabled")
 grep -Fq "'\''gallium-nine'\''" "$OPT_FILE" && MESON_EXTRA_OPTS+=("-Dgallium-nine=false")
 grep -Fq "'\''gallium-opencl'\''" "$OPT_FILE" && MESON_EXTRA_OPTS+=("-Dgallium-opencl=disabled")
+grep -Fq "'\''xmlconfig'\''" "$OPT_FILE" && MESON_EXTRA_OPTS+=("-Dxmlconfig=disabled")
+grep -Fq "'\''expat'\''" "$OPT_FILE" && MESON_EXTRA_OPTS+=("-Dexpat=disabled")
 
 PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig \
 meson setup /tmp/mesa-build /tmp/mesa-src \
@@ -558,7 +594,7 @@ meson setup /tmp/mesa-build /tmp/mesa-src \
   -Dlibunwind=disabled \
   -Dlmsensors=disabled \
   -Dzstd=disabled \
-  -Dshader-cache=disabled \
+  -Dshader-cache=enabled \
   -Dgallium-va=disabled \
   -Dvideo-codecs= \
   -Dvalgrind=disabled \
@@ -572,8 +608,8 @@ echo "[4/4] Staging minimal stripped Trixie Mesa ${MESA_VER} overlay + verifying
 rm -rf /out/*
 mkdir -p /out/usr/lib/arm-linux-gnueabihf/gbm /out/usr/share/greenlight /out/usr/share/drirc.d
 
-# Stage libdrm.so.2 + tiny self-contained deps (libexpat.so.1, libz.so.1) from Trixie armhf
-for sys_so in libdrm.so.2 libexpat.so.1 libz.so.1; do
+# Stage libdrm.so.2 + libz.so.1 from Trixie armhf (NO libexpat.so.1 with xmlconfig=disabled)
+for sys_so in libdrm.so.2 libz.so.1; do
   found=""
   for d in /usr/lib/arm-linux-gnueabihf /lib/arm-linux-gnueabihf; do
     if [ -e "${d}/${sys_so}" ]; then
@@ -642,6 +678,12 @@ fi
 chmod 755 /out/usr/lib/arm-linux-gnueabihf/*.so* /out/usr/lib/arm-linux-gnueabihf/gbm/*.so
 [ -d /out/usr/lib/arm-linux-gnueabihf/dri ] && chmod 755 /out/usr/lib/arm-linux-gnueabihf/dri/*.so 2>/dev/null || true
 
+# Verify 20-byte GNU SHA-1 build-id on libgallium-*.so (required by etnaviv disk shader cache)
+if ! arm-linux-gnueabihf-readelf -n "/out/usr/lib/arm-linux-gnueabihf/${GALLIUM_NAME}" | grep -Eq "0x00000014[[:space:]]+NT_GNU_BUILD_ID"; then
+  echo "FAIL: missing 20-byte SHA-1 NT_GNU_BUILD_ID on ${GALLIUM_NAME}!" >&2
+  exit 1
+fi
+
 # Verify DT_NEEDED closure, zero bloat, etnaviv+imx-drm driver presence, AND VERNEED vs Trixie VERDEF!
 python3 - "$GALLIUM_NAME" << "PYEOF"
 import os, re, subprocess, sys
@@ -659,7 +701,7 @@ for root, _, files in os.walk("/out/usr/lib/arm-linux-gnueabihf"):
         staged_files.append((os.path.relpath(p, "/out"), p, st.st_size, dup))
 
 staged_sonames = {os.path.basename(p) for _, p, _, _ in staged_files}
-forbidden = ("libLLVM", "libz3", "libicu", "libxml2", "libxcb", "libX11", "libwayland", "libsensors")
+forbidden = ("libLLVM", "libz3", "libicu", "libxml2", "libexpat", "libxcb", "libX11", "libwayland", "libsensors")
 
 # Collect exported VERDEF version tags from Trixie armhf base runtime libraries
 trixie_verdef = {}

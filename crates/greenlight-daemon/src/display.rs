@@ -1,18 +1,16 @@
-//! Native Linux DRM/KMS Fallback Display Engine (`imx-drm` + `imx-ldb` + `panel-lvds`).
+//! Emergency FMVSS 111 Reverse-Only Linux DRM/KMS Dumb-Buffer Fallback (`imx-drm` + `panel-lvds`).
 //!
-//! Used by the unified compositor loop in `supervisor.rs` whenever Vivante GC2000 `etnaviv`
-//! GLES2 is unavailable or `GREENLIGHT_UI=legacy` is requested:
+//! Primary UI runs exclusively on Vivante GC2000 `etnaviv` GLES2 (`greenlight-kodo`). This lean
+//! dumb-buffer fallback activates only if GLES2 initialization fails:
 //! - Sole DRM Master discovered dynamically across `/dev/dri/card0..=card7` (never hardcodes card0).
-//! - Double-buffered write-combined CMA XRGB8888 dumb buffers (`673 MB/s`, DMA-coherent) with
-//!   kernel-VSYNC `DRM_IOCTL_MODE_PAGE_FLIP` and `SETCRTC` fallback.
-//! - Zero hardware overlay planes enabled — guarantees FMVSS 111 Backup Camera can never be occluded.
+//! - Double-buffered write-combined CMA XRGB8888 dumb buffers with `DRM_IOCTL_MODE_PAGE_FLIP` and
+//!   `SETCRTC` fallback — zero heap scratch buffers, zero legacy CPU UI or font code.
+//! - Unconditional `0 ms` FMVSS 111 Backup Camera live frame scanout (pure `#000000` black when no
+//!   CVBS signal is locked — never synthetic/demo imagery) and live CarPlay SHM passthrough.
 
 use crate::health::DaemonHealthGate;
 use crate::kodo_host::kodo_frame_to_active_view;
-use greenlight_compositor::ui::{
-    self, ActiveView, HardwareStatus, SCREEN_H, SCREEN_W,
-};
-use greenlight_compositor::Canvas;
+use greenlight_compositor::ui::{ActiveView, HardwareStatus, SCREEN_H, SCREEN_W};
 use greenlight_kodo::state::KodoEngine;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -205,7 +203,6 @@ pub struct DrmDisplay {
     buffers: [DumbBuffer; 2],
     front: usize,
     flip_pending: bool,
-    pub scratch: Vec<u32>,
 }
 
 // SAFETY: `DrmDisplay` owns its DRM fd and CMA mmap pointers and stays on the UI compositor thread.
@@ -378,7 +375,6 @@ impl DrmDisplay {
             buffers: [b0, b1],
             front: 0,
             flip_pending: false,
-            scratch: vec![0u32; SCREEN_W * SCREEN_H],
         })
     }
 
@@ -462,30 +458,11 @@ impl DrmDisplay {
         self.flip_pending = false;
     }
 
-    pub fn present_words(&mut self, src: *const u32) {
-        self.wait_flip_complete();
-        let back = 1 - self.front;
-        let dst_buf = &self.buffers[back];
-        let row_bytes = SCREEN_W * 4;
-        unsafe {
-            if dst_buf.pitch as usize == row_bytes {
-                ptr::copy_nonoverlapping(src, dst_buf.map, SCREEN_W * SCREEN_H);
-            } else {
-                let dst_bytes = dst_buf.map as *mut u8;
-                let src_bytes = src as *const u8;
-                for y in 0..SCREEN_H {
-                    ptr::copy_nonoverlapping(
-                        src_bytes.add(y * row_bytes),
-                        dst_bytes.add(y * dst_buf.pitch as usize),
-                        row_bytes,
-                    );
-                }
-            }
-        }
-
+    fn submit_back_buffer(&mut self, back: usize) {
+        let fb_id = self.buffers[back].fb_id;
         let mut flip = DrmModeCrtcPageFlip {
             crtc_id: self.crtc_id,
-            fb_id: dst_buf.fb_id,
+            fb_id,
             flags: DRM_MODE_PAGE_FLIP_EVENT,
             reserved: 0,
             user_data: back as u64,
@@ -499,7 +476,7 @@ impl DrmDisplay {
                 set_connectors_ptr: conn_arr.as_mut_ptr() as u64,
                 count_connectors: 1,
                 crtc_id: self.crtc_id,
-                fb_id: dst_buf.fb_id,
+                fb_id,
                 mode_valid: 1,
                 mode: self.mode,
                 ..Default::default()
@@ -509,8 +486,47 @@ impl DrmDisplay {
         }
     }
 
-    pub fn present(&mut self) {
-        self.present_words(self.scratch.as_ptr());
+    pub fn present_words(&mut self, src: &[u32]) {
+        if src.len() < SCREEN_W * SCREEN_H {
+            return;
+        }
+        self.wait_flip_complete();
+        let back = 1 - self.front;
+        let dst_buf = &self.buffers[back];
+        let row_bytes = SCREEN_W * 4;
+        if (dst_buf.pitch as usize) < row_bytes
+            || dst_buf.size < SCREEN_H.saturating_mul(dst_buf.pitch as usize)
+        {
+            return;
+        }
+        unsafe {
+            if dst_buf.pitch as usize == row_bytes {
+                ptr::copy_nonoverlapping(src.as_ptr(), dst_buf.map, SCREEN_W * SCREEN_H);
+            } else {
+                let dst_bytes = dst_buf.map as *mut u8;
+                let src_bytes = src.as_ptr() as *const u8;
+                for y in 0..SCREEN_H {
+                    ptr::copy_nonoverlapping(
+                        src_bytes.add(y * row_bytes),
+                        dst_bytes.add(y * dst_buf.pitch as usize),
+                        row_bytes,
+                    );
+                }
+            }
+        }
+        self.submit_back_buffer(back);
+    }
+
+    /// Clear the back CMA dumb buffer directly to pure `#000000` black and page-flip
+    /// (zero intermediate heap scratch allocation).
+    pub fn present_black(&mut self) {
+        self.wait_flip_complete();
+        let back = 1 - self.front;
+        let dst_buf = &self.buffers[back];
+        unsafe {
+            ptr::write_bytes(dst_buf.map as *mut u8, 0, dst_buf.size);
+        }
+        self.submit_back_buffer(back);
     }
 }
 
@@ -524,13 +540,19 @@ impl Drop for DrmDisplay {
     }
 }
 
-/// Minimal CPU DRM/KMS fallback display adapter driven by the single unified compositor loop
-/// whenever Vivante GC2000 `etnaviv` GLES2 is unavailable or `GREENLIGHT_UI=legacy` is set.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FallbackFrame {
+    None,
+    Black,
+    Camera,
+    CarPlay,
+}
+
+/// Lean FMVSS 111 emergency CPU DRM/KMS dumb-buffer fallback driven by the unified supervisor loop
+/// if Vivante GC2000 `etnaviv` GLES2 is unavailable.
 pub struct CpuDrmDisplay {
     drm: Option<DrmDisplay>,
-    renderer: ui::UiRenderer,
-    measured_fps: f32,
-    last_presented_view: Option<ActiveView>,
+    last_frame: FallbackFrame,
 }
 
 pub struct CpuPresentArgs<'a> {
@@ -550,78 +572,63 @@ pub struct CpuPresentArgs<'a> {
 
 impl CpuDrmDisplay {
     pub fn open(
-        engine: &KodoEngine,
-        init_rev: bool,
-        ui_status: &Mutex<HardwareStatus>,
+        _engine: &KodoEngine,
+        _init_rev: bool,
+        _ui_status: &Mutex<HardwareStatus>,
         health_gate: &mut DaemonHealthGate,
     ) -> Self {
         let mut drm = DrmDisplay::open();
-        let mut renderer = ui::UiRenderer::new();
-        if let Some(ref mut disp) = drm {
-            let init_view = kodo_frame_to_active_view(engine, init_rev);
-            let snap = ui_status.lock().unwrap().clone();
-            let mut canvas = Canvas {
-                width: SCREEN_W,
-                height: SCREEN_H,
-                pixels: &mut disp.scratch,
-            };
-            renderer.render(&mut canvas, init_view, &snap, 60.0, None, None);
-            disp.present();
+        let last_frame = if let Some(ref mut disp) = drm {
+            disp.present_black();
             health_gate.mark_drm_painted("cpu_drm");
             println!("GREENLIGHT_UI_PAINTED_800x480_DRM");
+            FallbackFrame::Black
         } else {
             eprintln!("GREENLIGHT_DRM_OPEN_ERR: KMS display node unavailable");
-        }
-        Self {
-            drm,
-            renderer,
-            measured_fps: 60.0,
-            last_presented_view: None,
-        }
+            FallbackFrame::None
+        };
+        Self { drm, last_frame }
     }
 
-    pub fn set_measured_fps(&mut self, fps: f32) {
-        self.measured_fps = fps;
-    }
+    pub fn set_measured_fps(&mut self, _fps: f32) {}
 
     pub fn present_frame(&mut self, args: CpuPresentArgs<'_>) -> bool {
-        let _ = args.dt;
+        let _ = (args.dt, args.carplay_live, args.ui_status);
         let rendered_view = kodo_frame_to_active_view(args.engine, args.rev_hw);
+        let frame_pixels = SCREEN_W * SCREEN_H;
 
         let mut presented = false;
         if let Some(ref mut d) = self.drm {
-            if args.now_live_cp && args.shm_carplay_live {
-                if args.proj_frame_updated || self.last_presented_view != Some(rendered_view) {
-                    d.present_words(args.proj_buf.as_ptr());
-                    self.last_presented_view = Some(rendered_view);
-                    presented = true;
+            match rendered_view {
+                ActiveView::BackupCamera => {
+                    if args.cam_live && args.cam_buf.len() >= frame_pixels {
+                        d.present_words(args.cam_buf);
+                        self.last_frame = FallbackFrame::Camera;
+                        presented = true;
+                    } else if self.last_frame != FallbackFrame::Black {
+                        d.present_black();
+                        self.last_frame = FallbackFrame::Black;
+                        presented = true;
+                    }
                 }
-            } else {
-                let snap = args.ui_status.lock().unwrap().clone();
-                let mut canvas = Canvas {
-                    width: SCREEN_W,
-                    height: SCREEN_H,
-                    pixels: &mut d.scratch,
-                };
-                self.renderer.render(
-                    &mut canvas,
-                    rendered_view,
-                    &snap,
-                    self.measured_fps,
-                    if args.carplay_live {
-                        Some(args.proj_buf)
-                    } else {
-                        None
-                    },
-                    if args.cam_live {
-                        Some(args.cam_buf)
-                    } else {
-                        None
-                    },
-                );
-                d.present();
-                self.last_presented_view = Some(rendered_view);
-                presented = true;
+                ActiveView::CarPlay
+                    if args.now_live_cp
+                        && args.shm_carplay_live
+                        && args.proj_buf.len() >= frame_pixels =>
+                {
+                    if args.proj_frame_updated || self.last_frame != FallbackFrame::CarPlay {
+                        d.present_words(args.proj_buf);
+                        self.last_frame = FallbackFrame::CarPlay;
+                        presented = true;
+                    }
+                }
+                _ => {
+                    if self.last_frame != FallbackFrame::Black {
+                        d.present_black();
+                        self.last_frame = FallbackFrame::Black;
+                        presented = true;
+                    }
+                }
             }
         }
 

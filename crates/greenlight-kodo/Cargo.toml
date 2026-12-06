@@ -19,3 +19,9 @@ libc.workspace = true
 default = []
 # Enable Linux DRM/GBM/EGL + Etnaviv runtime backend
 drm-egl = ["dep:libc"]
+# Enable synthetic desktop preview demo textures (excluded from production CMU builds)
+preview = []
+
+[[example]]
+name = "kodo_preview"
+required-features = ["preview"]

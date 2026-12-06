@@ -10,6 +10,7 @@
 
 mod audio;
 mod backdrop;
+#[cfg(any(test, feature = "preview"))]
 mod demo_textures;
 pub mod geometry;
 pub mod gl;
@@ -24,6 +25,7 @@ mod standby;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "preview"))]
 pub use demo_textures::{fill_demo_carplay_rgba, fill_demo_reverse_rgba};
 
 use core::ffi::c_void;
@@ -467,7 +469,9 @@ impl KodoRenderer {
     }
 
     /// Explicitly opt in to synthetic demo CarPlay & Reverse textures for desktop preview/sim harnesses.
-    /// Never called by `KodoRenderer::new()` so live automotive builds never display fake camera imagery.
+    /// Compiled only under `#[cfg(any(test, feature = "preview"))]` so production automotive builds
+    /// cannot link or display synthetic camera imagery.
+    #[cfg(any(test, feature = "preview"))]
     pub fn seed_demo_textures(&mut self, day_mode: bool) {
         let mut demo_cp = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
         fill_demo_carplay_rgba(&mut demo_cp, day_mode);
