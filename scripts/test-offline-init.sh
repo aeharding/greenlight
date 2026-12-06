@@ -374,6 +374,8 @@ printf 'initramfs-libc\n' > "${ROOT_STA}/lib/arm-linux-gnueabihf/libc.so.6"
 printf 'initramfs-passwd\n' > "${ROOT_STA}/etc/passwd"
 printf '#!/bin/sh\necho wpa\n' > "${SYS_STA}/usr/sbin/wpa_supplicant" && chmod 755 "${SYS_STA}/usr/sbin/wpa_supplicant"
 printf '#!/bin/sh\necho curl\n' > "${SYS_STA}/usr/bin/curl" && chmod 755 "${SYS_STA}/usr/bin/curl"
+printf '#!/bin/sh\necho iw\n' > "${SYS_STA}/usr/bin/iw" && chmod 755 "${SYS_STA}/usr/bin/iw"
+printf '#!/bin/sh\necho hostapd\n' > "${SYS_STA}/usr/sbin/hostapd" && chmod 755 "${SYS_STA}/usr/sbin/hostapd"
 printf '#!/bin/sh\necho xtables\n' > "${SYS_STA}/usr/sbin/xtables-nft-multi" && chmod 755 "${SYS_STA}/usr/sbin/xtables-nft-multi"
 ln -s xtables-nft-multi "${SYS_STA}/usr/sbin/iptables"
 printf 'xt-conntrack\n' > "${SYS_STA}/usr/lib/arm-linux-gnueabihf/xtables/libxt_conntrack.so" && chmod 755 "${SYS_STA}/usr/lib/arm-linux-gnueabihf/xtables/libxt_conntrack.so"
@@ -389,6 +391,8 @@ cat > "${SYS_STA}/etc/greenlight/postdrive-sta.manifest" << 'EOF'
 # Test manifest including valid STA entries AND adversarial lines that MUST be rejected!
 F usr/sbin/wpa_supplicant
 F usr/bin/curl
+F usr/bin/iw
+F usr/sbin/hostapd
 F usr/sbin/xtables-nft-multi
 L usr/sbin/iptables xtables-nft-multi
 F usr/lib/arm-linux-gnueabihf/xtables/libxt_conntrack.so
@@ -413,6 +417,8 @@ rm -rf "${SYS_STA}"
 for ram_f in \
     usr/sbin/wpa_supplicant \
     usr/bin/curl \
+    usr/bin/iw \
+    usr/sbin/hostapd \
     usr/sbin/xtables-nft-multi \
     usr/lib/arm-linux-gnueabihf/xtables/libxt_conntrack.so \
     lib/arm-linux-gnueabihf/libcurl.so.4 \
@@ -425,8 +431,8 @@ for ram_f in \
         fail "Issue #4 RAM-stage: ${ram_f} missing or symlinked after /mnt/sys drop"
     fi
 done
-if [ -x "${ROOT_STA}/usr/sbin/wpa_supplicant" ] && [ -x "${ROOT_STA}/usr/sbin/iptables" ] && [ "$(readlink "${ROOT_STA}/usr/sbin/iptables")" = "xtables-nft-multi" ]; then
-    pass "Issue #4 RAM-stage: executable bits & relative RAM symlink usr/sbin/iptables -> xtables-nft-multi survive rail drop"
+if [ -x "${ROOT_STA}/usr/sbin/wpa_supplicant" ] && [ -x "${ROOT_STA}/usr/bin/iw" ] && [ -x "${ROOT_STA}/usr/sbin/hostapd" ] && [ -x "${ROOT_STA}/usr/sbin/iptables" ] && [ "$(readlink "${ROOT_STA}/usr/sbin/iptables")" = "xtables-nft-multi" ]; then
+    pass "Issue #4 RAM-stage: executable bits (wpa_supplicant/iw/hostapd/iptables) & relative RAM symlink survive rail drop"
 else
     fail "Issue #4 RAM-stage: executable bit or relative symlink broken after rail drop"
 fi

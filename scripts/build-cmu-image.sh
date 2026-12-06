@@ -508,11 +508,15 @@ def stage_file(rel_src, rel_dst, mode):
     os.chmod(dst, mode)
     return True
 
-# 1. Required wpa_supplicant & curl binaries
+# 1. Required wpa_supplicant, curl, iw, & hostapd binaries
 if not stage_file("usr/sbin/wpa_supplicant", "usr/sbin/wpa_supplicant", 0o755):
     raise SystemExit(f"ERROR: --with-postdrive-sta requires usr/sbin/wpa_supplicant in {root}")
 if not stage_file("usr/bin/curl", "usr/bin/curl", 0o755):
     raise SystemExit(f"ERROR: --with-postdrive-sta requires usr/bin/curl in {root}")
+if not (stage_file("usr/bin/iw", "usr/bin/iw", 0o755) or stage_file("usr/sbin/iw", "usr/bin/iw", 0o755)):
+    raise SystemExit(f"ERROR: --with-postdrive-sta requires usr/bin/iw (or usr/sbin/iw) in {root}")
+if not stage_file("usr/sbin/hostapd", "usr/sbin/hostapd", 0o755):
+    raise SystemExit(f"ERROR: --with-postdrive-sta requires usr/sbin/hostapd in {root}")
 
 # 2. iptables / xtables multi-call binaries (strictly jailed to ARMv7 sysroot)
 have_nft = stage_file("usr/sbin/xtables-nft-multi", "usr/sbin/xtables-nft-multi", 0o755)
@@ -829,17 +833,32 @@ def readelf_needed(path):
 
 # Seed every binary, xtables plugin, and NSS resolver required during ACC-OFF post-drive STA/OTA
 # and ACC-ON CarPlay AP restore so link_sysroot_overlay materializes them into RAM before the
-# Mazda Gen-1 0.486 s USB/SD rail drop cuts /dev/sda2 (eliminates demand-paged SIGBUS!).
-seed_rels = []
-for rel in (
+# Mazda Gen-1 ACC-OFF USB/SD rail drop cuts /dev/sda2 (eliminates demand-paged SIGBUS!).
+required_rels = (
     "usr/sbin/wpa_supplicant",
     "usr/bin/curl",
+    "usr/bin/iw",
     "usr/sbin/hostapd",
     "usr/bin/greenlight-sync",
     "usr/bin/greenlight-mazda-atod",
-    "usr/sbin/xtables-nft-multi",
-    "usr/sbin/xtables-legacy-multi",
-    "usr/sbin/iptables",
+)
+seed_rels = []
+for rel in required_rels:
+    p = os.path.join(ovl, rel)
+    if not (os.path.isfile(p) and not os.path.islink(p)):
+        raise SystemExit(f"ERROR: --with-postdrive-sta RAM manifest missing required binary {rel}")
+    seed_rels.append(rel)
+
+have_xt_bin = False
+for rel in ("usr/sbin/xtables-nft-multi", "usr/sbin/xtables-legacy-multi", "usr/sbin/iptables"):
+    p = os.path.join(ovl, rel)
+    if os.path.isfile(p) and not os.path.islink(p):
+        seed_rels.append(rel)
+        have_xt_bin = True
+if not have_xt_bin:
+    raise SystemExit("ERROR: --with-postdrive-sta RAM manifest missing iptables/xtables binary")
+
+for rel in (
     "usr/sbin/udhcpc",
     "lib/arm-linux-gnueabihf/libnss_files.so.2",
     "lib/arm-linux-gnueabihf/libnss_dns.so.2",
@@ -849,12 +868,16 @@ for rel in (
         seed_rels.append(rel)
 
 xt_dir = os.path.join(ovl, "usr/lib/arm-linux-gnueabihf/xtables")
+xt_count = 0
 if os.path.isdir(xt_dir):
     for fname in sorted(os.listdir(xt_dir)):
         if (fname.startswith("libxt_") or fname.startswith("libipt_")) and fname.endswith(".so"):
             p = os.path.join(xt_dir, fname)
             if os.path.isfile(p) and not os.path.islink(p):
                 seed_rels.append(os.path.join("usr/lib/arm-linux-gnueabihf/xtables", fname))
+                xt_count += 1
+if xt_count == 0:
+    raise SystemExit("ERROR: --with-postdrive-sta RAM manifest missing xtables match plugins")
 
 files = set(seed_rels)
 queue = [os.path.join(ovl, r) for r in seed_rels]
