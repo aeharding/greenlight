@@ -1545,3 +1545,25 @@ fn p1_5_and_p1_8_call_timer_hygiene_and_hid_touch_and_opposite_dpad_reset() {
         .expect("releasing Left while Right held emits +127");
     assert_eq!(rep.dpad_x, 127);
 }
+
+#[test]
+fn bench_gps_opt_in_fails_closed_for_incar_safety() {
+    assert_eq!(BENCH_GPS_ENV_VAR, "GREENLIGHT_BENCH_GPS");
+    // Fail-closed: unset, empty, "0", "true", "yes", " 1 " must ALL stay disabled!
+    for val in [None, Some(""), Some("0"), Some("false"), Some("true"), Some("yes"), Some(" 1 ")] {
+        assert!(
+            !bench_gps_enabled_from(val),
+            "bench_gps_enabled_from({val:?}) must fail closed"
+        );
+        assert!(
+            BenchLocationFeed::madison_bench_from_env(1_796_495_445_000, val).is_none(),
+            "madison_bench_from_env({val:?}) must return None"
+        );
+    }
+    // Strictly "1" opts in
+    assert!(bench_gps_enabled_from(Some("1")));
+    let mut feed = BenchLocationFeed::madison_bench_from_env(1_796_495_445_000, Some("1"))
+        .expect("GREENLIGHT_BENCH_GPS=1 must construct bench feed");
+    let fix = feed.next_fix(0);
+    assert!((fix.latitude_deg - 43.0731).abs() < 1e-4);
+}

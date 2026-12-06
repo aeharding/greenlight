@@ -21,11 +21,12 @@
 
 use greenlight_carplay::modes::ResourceTransfer;
 use greenlight_carplay::{
-    BorrowReason, ButtonRouter, ButtonRouterConfig, CallTimerTracker, CarPlayHidAction,
-    CarPlayRouteGuidance, CarPlayUiUrl, CommanderHomeMapping, ContinuityCommand, ContinuityEvent,
-    Entity, FavoritesMapping, ModeArbitrator, ModeChangeRequest, ModeEffect, ModeStateSnapshot,
-    ModeTransferType, NativeDestination, NightModeOverride, NightModeSync, OemIconSet,
-    ResourceConstraint, ResourceKind, RouteAction,
+    encode_nmea_bundle, BenchLocationFeed, BorrowReason, ButtonRouter, ButtonRouterConfig,
+    CallTimerTracker, CarPlayHidAction, CarPlayRouteGuidance, CarPlayUiUrl, CommanderHomeMapping,
+    ContinuityCommand, ContinuityEvent, Entity, FavoritesMapping, ModeArbitrator,
+    ModeChangeRequest, ModeEffect, ModeStateSnapshot, ModeTransferType, NativeDestination,
+    NightModeOverride, NightModeSync, NmeaSentenceMask, OemIconSet, ResourceConstraint,
+    ResourceKind, RouteAction,
 };
 use greenlight_hal::{
     AudioStream as HalAudioStream, AutoScreenOffTimeout, BacklightState, CarCommand, CarKey,
@@ -215,6 +216,9 @@ pub struct DaemonSubsystems<A: AudioHardware, B: BacklightSink> {
     remote_audio_borrow_owner: Option<Entity>,
     bench_rds_sim: Option<BenchRdsSimulator>,
     last_sim_rds_ms: u64,
+    location_active: bool,
+    location_mask: NmeaSentenceMask,
+    bench_gps_feed: Option<BenchLocationFeed>,
 
     continuity_outbox: VecDeque<ContinuityCommand>,
     hal_outbox: VecDeque<CarCommand>,
@@ -232,6 +236,13 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         let sim_rds = std::env::var("GREENLIGHT_SIM_RDS")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let now_utc_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1_764_966_000_000);
+        // Issue #11 / #26: Bench mock GNSS (Madison, WI) is strictly opt-in via
+        // `GREENLIGHT_BENCH_GPS=1` and NEVER active by default in production / in-car boots.
+        let bench_gps_feed = BenchLocationFeed::madison_bench_if_enabled(now_utc_ms);
         Self {
             backlight: DayNightBacklightController::new(backlight_sink),
             audio: AudioDspRouter::new(audio_hw),
@@ -267,11 +278,27 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 None
             },
             last_sim_rds_ms: 0,
+            location_active: false,
+            location_mask: NmeaSentenceMask::iap2_standard(),
+            bench_gps_feed,
             continuity_outbox: VecDeque::with_capacity(16),
             hal_outbox: VecDeque::with_capacity(16),
             vip_tx_outbox: VecDeque::with_capacity(8),
             directives: VecDeque::with_capacity(16),
         }
+    }
+
+    /// Explicit deterministic bench GNSS opt-in helper for unit tests and bench harnesses.
+    /// Production in-car boots MUST NEVER enable `BenchLocationFeed` unless `GREENLIGHT_BENCH_GPS=1`.
+    #[cfg(test)]
+    pub fn set_bench_gps_opt_in(&mut self, enabled: bool, start_utc_ms: u64) {
+        self.bench_gps_feed = enabled.then(|| BenchLocationFeed::madison_bench(start_utc_ms));
+    }
+
+    /// Returns `true` if indoor bench mock GNSS is currently enabled.
+    #[cfg(test)]
+    pub fn bench_gps_enabled(&self) -> bool {
+        self.bench_gps_feed.is_some()
     }
 
     /// Initialize codec routing once at startup.
@@ -1057,7 +1084,12 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 println!("GREENLIGHT_CARPLAY_NIGHT_MODE_ACK: enabled={enabled}");
             }
             ContinuityEvent::LocationControl { active, mask } => {
-                println!("GREENLIGHT_CARPLAY_LOCATION_CTRL: active={active} mask={mask:?}");
+                self.location_active = active;
+                self.location_mask = mask;
+                println!(
+                    "GREENLIGHT_CARPLAY_LOCATION_CTRL: active={active} mask={mask:?} bench_gps={}",
+                    self.bench_gps_feed.is_some()
+                );
             }
             ContinuityEvent::HidSetInputMode { uuid, mode } => {
                 println!("GREENLIGHT_CARPLAY_HID_INPUT_MODE: uuid={uuid} mode={mode:?}");
@@ -1476,7 +1508,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             engine.handle_input(KodoInput::CallTimerSync(call_secs), now_s);
         }
 
-        // 6. Optional bench RDS simulator (opt-in via GREENLIGHT_SIM_RDS=1)
+        // 7. Optional bench RDS simulator (opt-in via GREENLIGHT_SIM_RDS=1)
         if let Some(sim) = self.bench_rds_sim.as_ref()
             && (self.last_sim_rds_ms == 0 || now_ms.saturating_sub(self.last_sim_rds_ms) >= 5_000)
         {
@@ -1484,6 +1516,21 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             let bytes = sim.generate_jcitds_bytes(self.tuner.freq_khz(), now_ms);
             if !bytes.is_empty() {
                 self.on_rs485_rds_bytes(&bytes, engine);
+            }
+        }
+
+        // 8. Optional indoor bench GNSS pass-through (strictly opt-in via GREENLIGHT_BENCH_GPS=1;
+        //    always None in-car so real driving Navigation never teleports to Madison, WI!).
+        if self.location_active
+            && let Some(feed) = self.bench_gps_feed.as_mut()
+            && let Some(fix) = feed.tick(now_ms)
+        {
+            let nmea_sentences = encode_nmea_bundle(&fix, self.location_mask);
+            if !nmea_sentences.is_empty() {
+                self.push_continuity(ContinuityCommand::SendLocation {
+                    fix,
+                    nmea_sentences,
+                });
             }
         }
 
@@ -3200,5 +3247,67 @@ mod tests {
         assert_eq!(rds.ps.as_str(), "WORT");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn issue26_bench_gps_is_disabled_by_default_and_strictly_opt_in() {
+        let mut subsys = make_subsystems();
+        let mut engine = KodoEngine::new_live();
+
+        // Production default: bench GPS MUST be OFF (never teleport real cars to Madison!)
+        subsys.set_bench_gps_opt_in(false, 1_796_495_445_000);
+        assert!(!subsys.bench_gps_enabled());
+
+        subsys.on_continuity_event(
+            ContinuityEvent::LocationControl {
+                active: true,
+                mask: NmeaSentenceMask::iap2_standard(),
+            },
+            100,
+            &mut engine,
+            0.1,
+        );
+        let _ = subsys.tick(1_500, &mut engine, 1.5);
+        let mut sent_loc = 0;
+        while let Some(cmd) = subsys.pop_continuity_cmd() {
+            if matches!(cmd, ContinuityCommand::SendLocation { .. }) {
+                sent_loc += 1;
+            }
+        }
+        assert_eq!(
+            sent_loc, 0,
+            "default in-car mode must emit ZERO mock Madison GPS updates"
+        );
+
+        // Explicit GREENLIGHT_BENCH_GPS=1 opt-in: emits valid 1 Hz NMEA sentences when active
+        subsys.set_bench_gps_opt_in(true, 1_796_495_445_000);
+        assert!(subsys.bench_gps_enabled());
+        let _ = subsys.tick(2_000, &mut engine, 2.0);
+        let mut got_nmea = Vec::new();
+        while let Some(cmd) = subsys.pop_continuity_cmd() {
+            if let ContinuityCommand::SendLocation { nmea_sentences, .. } = cmd {
+                got_nmea = nmea_sentences;
+            }
+        }
+        assert_eq!(got_nmea.len(), 3, "expected $GPGGA, $GPRMC, $GPHDT bundle");
+        assert!(got_nmea[0].starts_with("$GPGGA,"));
+
+        // StopLocationInformation stops emissions immediately
+        subsys.on_continuity_event(
+            ContinuityEvent::LocationControl {
+                active: false,
+                mask: NmeaSentenceMask::iap2_standard(),
+            },
+            2_500,
+            &mut engine,
+            2.5,
+        );
+        let _ = subsys.tick(4_000, &mut engine, 4.0);
+        while let Some(cmd) = subsys.pop_continuity_cmd() {
+            assert!(
+                !matches!(cmd, ContinuityCommand::SendLocation { .. }),
+                "LocationControl(active=false) must stop bench GPS updates"
+            );
+        }
     }
 }

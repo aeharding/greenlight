@@ -42,14 +42,14 @@ pub use ipc::{
 #[cfg(unix)]
 pub use ipc::{ContinuityUnixConn, ContinuityUnixServer};
 pub use location::{
-    decode_iap2_location_information, decode_iap2_start_location,
-    decode_iap2_start_location_request, encode_gpgga, encode_gphdt, encode_gprmc, encode_gpvtg,
-    encode_iap2_location_information, encode_iap2_start_location, encode_iap2_stop_location,
-    encode_nmea_bundle, format_nmea_sentence, is_iap2_stop_location, nmea_checksum,
-    verify_nmea_sentence, BenchLocationFeed, BenchLocationProfile, GnssFix, GnssFixQuality,
-    Iap2LocationComponentConfig, LocationError, NmeaSentenceMask, StartLocationRequest,
-    IAP2_MSG_LOCATION_INFORMATION, IAP2_MSG_START_LOCATION_INFORMATION,
-    IAP2_MSG_STOP_LOCATION_INFORMATION,
+    bench_gps_enabled, bench_gps_enabled_from, decode_iap2_location_information,
+    decode_iap2_start_location, decode_iap2_start_location_request, encode_gpgga, encode_gphdt,
+    encode_gprmc, encode_gpvtg, encode_iap2_location_information, encode_iap2_start_location,
+    encode_iap2_stop_location, encode_nmea_bundle, format_nmea_sentence, is_iap2_stop_location,
+    nmea_checksum, verify_nmea_sentence, BenchLocationFeed, BenchLocationProfile, GnssFix,
+    GnssFixQuality, Iap2LocationComponentConfig, LocationError, NmeaSentenceMask,
+    StartLocationRequest, BENCH_GPS_ENV_VAR, IAP2_MSG_LOCATION_INFORMATION,
+    IAP2_MSG_START_LOCATION_INFORMATION, IAP2_MSG_STOP_LOCATION_INFORMATION,
 };
 pub use modes::{
     AppStateKind, BorrowEntry, BorrowReason, ButtonRouter, ButtonRouterConfig, CarPlayHidAction,

@@ -686,6 +686,27 @@ fn parse_iap2_message(
 
 // ── Deterministic Bench Mock GNSS Feed ────────────────────────────────────────
 
+/// Environment variable that explicitly opts into indoor bench mock GNSS fixes
+/// (`BenchLocationFeed::madison_bench`).
+///
+/// **Safety / In-Car Guard (Issue #11 / #26):** Strictly fail-closed — ONLY the exact
+/// value `"1"` enables mock bench coordinates. In-car production boots MUST NEVER set
+/// this variable so real driving Navigation never teleports to Madison, WI.
+pub const BENCH_GPS_ENV_VAR: &str = "GREENLIGHT_BENCH_GPS";
+
+/// Pure, testable helper evaluating whether an env value explicitly opts into bench mock GNSS.
+///
+/// Fails closed: only `Some("1")` returns `true`.
+pub fn bench_gps_enabled_from(env_val: Option<&str>) -> bool {
+    env_val == Some("1")
+}
+
+/// Returns `true` ONLY when `GREENLIGHT_BENCH_GPS=1` is explicitly set in the process environment.
+pub fn bench_gps_enabled() -> bool {
+    let val = std::env::var(BENCH_GPS_ENV_VAR).ok();
+    bench_gps_enabled_from(val.as_deref())
+}
+
 /// Movement profile for [`BenchLocationFeed`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum BenchLocationProfile {
@@ -738,8 +759,22 @@ impl BenchLocationFeed {
     }
 
     /// Creates a stationary Madison, WI bench feed emitting at 1 Hz (`1000 ms`).
+    ///
+    /// Prefer [`Self::madison_bench_if_enabled`] in production daemons so indoor mock
+    /// coordinates are strictly gated behind `GREENLIGHT_BENCH_GPS=1`.
     pub fn madison_bench(start_utc_ms: u64) -> Self {
         Self::new(BenchLocationProfile::default(), start_utc_ms, 1_000)
+    }
+
+    /// Creates a Madison, WI bench feed ONLY when `env_val == Some("1")` (fail-closed).
+    pub fn madison_bench_from_env(start_utc_ms: u64, env_val: Option<&str>) -> Option<Self> {
+        bench_gps_enabled_from(env_val).then(|| Self::madison_bench(start_utc_ms))
+    }
+
+    /// Creates a Madison, WI bench feed ONLY when `GREENLIGHT_BENCH_GPS=1` is set in the
+    /// process environment; returns `None` in all production / in-car boots.
+    pub fn madison_bench_if_enabled(start_utc_ms: u64) -> Option<Self> {
+        bench_gps_enabled().then(|| Self::madison_bench(start_utc_ms))
     }
 
     /// Emits a new deterministic [`GnssFix`] whenever `interval_ms` has elapsed on `now_mono_ms`.

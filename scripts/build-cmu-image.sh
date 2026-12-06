@@ -4,17 +4,20 @@
 # Builds:
 #   1. `greenlightd` (ARMv7 hard-float Rust release binary — pure DRM/KMS + zero-copy YUV420 overlay)
 #   2. `greenlight-vpu` / `greenlight-h264-shm` (in-repo C++ CODA960 VPU -> DMABUF zero-copy decoder)
-#   3. Slim single-stage `initramfs` (carries the real glibc `greenlightd` — ZERO hot-swap!)
-#   4. Userspace overlay `greenlight-overlay.cpio.gz` (hostapd, bluez, alsa, v4l2, greenlight-vpu)
+#   3. Slim single-stage `initramfs` (carries real glibc `greenlightd` + `greenlight-boot` + offline `/init`)
+#   4. Self-contained offline SD userspace `rootfs-a/` (for p2 `GL_SYS_A`) + `greenlight-overlay.cpio.gz`
+#      (hostapd, bluez, alsa, v4l2, greenlight-vpu, greenlight-recorder, Mazda OEM icons, optional carplay-rx)
 #   5. Mainline Linux 7.3.7 `zImage + DTB` (imx-drm KMS + imx-ldb + panel-lvds + CODA960 + PM/GPC)
-#      and RAM-only `oc_kexec_greenlight-hw11.ko` soft-kexec module (ZERO flash writes!).
+#      and RAM-only `oc_kexec_jump-hw11.ko` soft-kexec module (ZERO flash writes!).
 #
-# Runtime-only proprietary blobs (NXP VPU firmware, TI WL1285 firmware, Bookworm armhf sysroot)
-# are supplied from external host paths and NEVER committed to git.
+# Runtime-only proprietary blobs (NXP VPU firmware, TI WL1285 firmware, Bookworm armhf sysroot,
+# optional out-of-repo greenlight-carplay-rx) are supplied from external host paths and NEVER committed to git.
 #
 # Usage:
-#   ./scripts/build-cmu-image.sh --check-deps   # Verify Docker images, volumes, and host blobs
-#   ./scripts/build-cmu-image.sh                # Preflight check + full CMU image build
+#   ./scripts/build-cmu-image.sh --check-deps            # Verify Docker images, volumes, and host blobs
+#   ./scripts/build-cmu-image.sh                         # Production 100% offline SD build (ZERO telnetd/HTTP!)
+#   ./scripts/build-cmu-image.sh --bench                 # Opt-in bench/lab build (appends greenlight.bench=1 telnet=1)
+#   ./scripts/build-cmu-image.sh --carplay-rx-bin <BIN>  # Stage external CarPlay receiver into rootfs-a/overlay
 #
 # See docs/building.md for environment variables and FAT32 CMUBOOT SD-card packing.
 
@@ -25,6 +28,9 @@ GREENLIGHT_SYSROOT_DIR="${GREENLIGHT_SYSROOT_DIR:-${SCRATCH_DIR:-$REPO_DIR/work/
 GREENLIGHT_KEXEC_DIR="${GREENLIGHT_KEXEC_DIR:-${KEXEC_DIR:-$REPO_DIR/work/kexec}}"
 GREENLIGHT_OUT_DIR="${GREENLIGHT_OUT_DIR:-${OUT_DIR:-$REPO_DIR/dist}}"
 GREENLIGHT_BLOBS_DIR="${GREENLIGHT_BLOBS_DIR:-}"
+GREENLIGHT_CARPLAY_RX_BIN="${GREENLIGHT_CARPLAY_RX_BIN:-}"
+GREENLIGHT_BENCH_MODE="${GREENLIGHT_BENCH_MODE:-0}"
+GREENLIGHT_CMDLINE_EXTRA="${GREENLIGHT_CMDLINE_EXTRA:-}"
 GREENLIGHT_IMAGE_TAG="${GREENLIGHT_IMAGE_TAG:-${IMAGE_TAG:-hw11}}"
 IMAGE_TAG="$GREENLIGHT_IMAGE_TAG"
 GREENLIGHT_KEXEC_MODE="${GREENLIGHT_KEXEC_MODE:-staged}"
@@ -46,13 +52,35 @@ CHECK_DEPS_ONLY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --check-deps) CHECK_DEPS_ONLY=1 ;;
+    --bench) GREENLIGHT_BENCH_MODE=1 ;;
+    --carplay-rx-bin)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "Error: --carplay-rx-bin requires a file path" >&2
+        exit 2
+      fi
+      GREENLIGHT_CARPLAY_RX_BIN="$2"
+      shift
+      ;;
+    --boot-cmdline-extra)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "Error: --boot-cmdline-extra requires a bootargs string" >&2
+        exit 2
+      fi
+      GREENLIGHT_CMDLINE_EXTRA="$2"
+      shift
+      ;;
     -h|--help)
       cat <<EOF
-Usage: $(basename "$0") [--check-deps]
+Usage: $(basename "$0") [--check-deps] [--bench] [--carplay-rx-bin <PATH>] [--boot-cmdline-extra <STR>]
 
 Options:
-  --check-deps   Verify all required Docker images, volumes, and host blobs without building.
-  -h, --help     Show this help message.
+  --check-deps                 Verify all required Docker images, volumes, and host blobs without building.
+  --bench                      Opt-in lab/bench build: appends 'greenlight.bench=1 greenlight.telnet=1' to
+                               built DTB /chosen/bootargs (NEVER set in default production builds!).
+  --carplay-rx-bin <PATH>      Stage an external ARMv7 greenlight-carplay-rx binary into rootfs-a & overlay
+                               (out-of-repo only; never vendored in git).
+  --boot-cmdline-extra <STR>   Append extra validated tokens to built DTB /chosen/bootargs (e.g. greenlight.tz=...).
+  -h, --help                   Show this help message.
 
 Environment variables (defaults contain zero personal/scratch paths):
   GREENLIGHT_SYSROOT_DIR   Bookworm armhf sysroot + firmware root (default: \$REPO_DIR/work/sysroot)
@@ -61,7 +89,10 @@ Environment variables (defaults contain zero personal/scratch paths):
   GREENLIGHT_INITRAMFS_COMPRESS  gzip | xz                       (default: gzip; xz saves ~2.5-3 MiB with CRC32 + ARM BCJ)
   GREENLIGHT_KEXEC_MAX_BYTES     Monolithic .ko hard ceiling     (default: 12435456 = 11.86 MiB stock Linux 3.0.35 MODULES_VADDR)
   GREENLIGHT_OUT_DIR       Build artifact output dir             (default: \$REPO_DIR/dist)
-  GREENLIGHT_BLOBS_DIR     Optional dir holding libopenh264.so.7 & vpu_fw_imx6q_311.bin
+  GREENLIGHT_BLOBS_DIR     Optional dir holding libopenh264.so.7, vpu_fw_imx6q_311.bin, & optional greenlight-carplay-rx
+  GREENLIGHT_CARPLAY_RX_BIN  Optional path to external ARMv7 greenlight-carplay-rx binary
+  GREENLIGHT_BENCH_MODE    0 (production offline, default) | 1 (opt-in bench eth0 + telnetd:2323)
+  GREENLIGHT_CMDLINE_EXTRA Optional extra DTB bootargs tokens (rejected if containing control chars/quotes)
   GREENLIGHT_IMAGE_TAG     Output artifact tag                   (default: hw11)
   INCLUDE_ETNAVIV          Stage lean Mesa etnaviv GLES2 (1/0)   (default: 1)
   ETNAVIV_OVERLAY_DIR      Cached lean Mesa etnaviv overlay dir  (default: \$REPO_DIR/build/etnaviv-overlay-lean)
@@ -71,7 +102,7 @@ Environment variables (defaults contain zero personal/scratch paths):
   GREENLIGHT_CARGO_REG_VOL Docker volume for Cargo registry      (default: greenlight-cargo-reg)
   GREENLIGHT_CARGO_GIT_VOL Docker volume for Cargo git cache     (default: greenlight-cargo-git)
 
-See docs/building.md for full setup instructions.
+See docs/building.md and docs/carrier-hook.md for full setup instructions.
 EOF
       exit 0
       ;;
@@ -100,8 +131,29 @@ check_deps() {
   echo "  GREENLIGHT_KEXEC_MODE  = $GREENLIGHT_KEXEC_MODE"
   echo "  GREENLIGHT_INITRAMFS_COMPRESS = $GREENLIGHT_INITRAMFS_COMPRESS"
   echo "  GREENLIGHT_KEXEC_MAX_BYTES    = $GREENLIGHT_KEXEC_MAX_BYTES"
-  echo "  INCLUDE_ETNAVIV        = $INCLUDE_ETNAVIV"
+  echo "  GREENLIGHT_BENCH_MODE         = $GREENLIGHT_BENCH_MODE"
+  echo "  GREENLIGHT_CARPLAY_RX_BIN     = ${GREENLIGHT_CARPLAY_RX_BIN:-<optional; auto-probe BLOBS_DIR/OUT_DIR>}"
+  echo "  INCLUDE_ETNAVIV               = $INCLUDE_ETNAVIV"
   echo ""
+
+  case "$GREENLIGHT_BENCH_MODE" in
+    0|1) ;;
+    *) report_miss "GREENLIGHT_BENCH_MODE=$GREENLIGHT_BENCH_MODE (expected 0 or 1)" ;;
+  esac
+  if [ -n "$GREENLIGHT_CMDLINE_EXTRA" ]; then
+    case "$GREENLIGHT_CMDLINE_EXTRA" in
+      *[!A-Za-z0-9._=:,/+\ -]*)
+        report_miss "GREENLIGHT_CMDLINE_EXTRA contains disallowed characters"
+        ;;
+    esac
+  fi
+  if [ -n "$GREENLIGHT_CARPLAY_RX_BIN" ]; then
+    if [ -f "$GREENLIGHT_CARPLAY_RX_BIN" ] && [ ! -L "$GREENLIGHT_CARPLAY_RX_BIN" ]; then
+      report_ok "carplay-rx: $GREENLIGHT_CARPLAY_RX_BIN"
+    else
+      report_miss "carplay-rx: $GREENLIGHT_CARPLAY_RX_BIN (must be an existing regular file)"
+    fi
+  fi
 
   case "$GREENLIGHT_KEXEC_MODE" in
     staged|embedded|both) ;;
@@ -142,8 +194,15 @@ check_deps() {
   fi
 
   local rel
-  echo "-- Board DTS & Kconfig fragment (repo) --"
-  for rel in "board/mazda-gen1/imx6q-mazda-cmu.dts" "board/mazda-gen1/kernel.fragment"; do
+  echo "-- Board DTS, Kconfig fragment & offline init scripts (repo) --"
+  for rel in \
+    "board/mazda-gen1/imx6q-mazda-cmu.dts" \
+    "board/mazda-gen1/kernel.fragment" \
+    "board/mazda-gen1/init/init" \
+    "board/mazda-gen1/init/lib-runtime.sh" \
+    "board/mazda-gen1/init/supervise.sh" \
+    "board/mazda-gen1/init/settle-boot.sh" \
+    "board/mazda-gen1/init/bt-fast-connect.sh"; do
     if [ -f "$REPO_DIR/$rel" ]; then
       report_ok "board: $rel"
     else
@@ -240,6 +299,24 @@ if [ -n "$GREENLIGHT_BLOBS_DIR" ]; then
   done
 fi
 
+# Stage optional external out-of-repo CarPlay receiver binary (never committed to git)
+RESOLVED_CARPLAY_RX=""
+if [ -n "$GREENLIGHT_CARPLAY_RX_BIN" ]; then
+  RESOLVED_CARPLAY_RX="$GREENLIGHT_CARPLAY_RX_BIN"
+elif [ -n "$GREENLIGHT_BLOBS_DIR" ] && [ -f "$GREENLIGHT_BLOBS_DIR/greenlight-carplay-rx" ]; then
+  RESOLVED_CARPLAY_RX="$GREENLIGHT_BLOBS_DIR/greenlight-carplay-rx"
+elif [ -f "$GREENLIGHT_OUT_DIR/greenlight-carplay-rx" ]; then
+  RESOLVED_CARPLAY_RX="$GREENLIGHT_OUT_DIR/greenlight-carplay-rx"
+fi
+if [ -n "$RESOLVED_CARPLAY_RX" ]; then
+  dst_rx="$GREENLIGHT_OUT_DIR/greenlight-carplay-rx"
+  if ! [ "$RESOLVED_CARPLAY_RX" -ef "$dst_rx" ]; then
+    cp -f "$RESOLVED_CARPLAY_RX" "$dst_rx"
+  fi
+  chmod 755 "$dst_rx"
+  echo "Staged external CarPlay receiver binary: $RESOLVED_CARPLAY_RX"
+fi
+
 DOCKER_EXTRA_ARGS=()
 if [ "$INCLUDE_ETNAVIV" = "1" ]; then
   if [ ! -f "$ETNAVIV_OVERLAY_DIR/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so" ]; then
@@ -251,7 +328,7 @@ if [ "$INCLUDE_ETNAVIV" = "1" ]; then
   DOCKER_EXTRA_ARGS+=(-v "$ETNAVIV_OVERLAY_DIR:/etnaviv:ro")
 fi
 
-echo "=== [1/3] Building ARMv7 Rust greenlightd + C++ greenlight-vpu ==="
+echo "=== [1/3] Building ARMv7 Rust greenlightd + greenlight-boot + recorder + C++ greenlight-vpu ==="
 docker run --rm \
   -v "$REPO_DIR:/work" \
   -v "$GREENLIGHT_SYSROOT_DIR:/scratch:ro" \
@@ -261,10 +338,15 @@ docker run --rm \
   -w /work \
   "$GREENLIGHT_RUST_IMAGE" bash -c '
 set -euo pipefail
-cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon -p greenlight-recorder
+cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon -p greenlight-recorder -p greenlight-boot
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlightd /preview/greenlightd-live
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-recorder /preview/greenlight-recorder
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-replay /preview/greenlight-replay
+cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-boot /preview/greenlight-boot-gnu
+if rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
+  cargo build --release --target armv7-unknown-linux-musleabihf -p greenlight-boot
+  cp -f target/armv7-unknown-linux-musleabihf/release/greenlight-boot /preview/greenlight-boot
+fi
 
 INC=$(dirname $(dirname $(find /scratch /usr -name codec_api.h 2>/dev/null | head -n 1)))
 arm-linux-gnueabihf-g++ -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
@@ -273,7 +355,7 @@ arm-linux-gnueabihf-g++ -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
   -o /preview/greenlight-h264-shm \
   -L/preview -l:libopenh264.so.7 -lpthread
 cp -f /preview/greenlight-h264-shm /preview/greenlight-vpu
-ls -lh /preview/greenlightd-live /preview/greenlight-vpu /preview/greenlight-recorder /preview/greenlight-replay
+ls -lh /preview/greenlightd-live /preview/greenlight-boot-gnu /preview/greenlight-vpu /preview/greenlight-recorder /preview/greenlight-replay
 '
 
 KEXEC_MOUNT_DIR="$REPO_DIR/board/mazda-gen1/kexec"
@@ -294,6 +376,8 @@ docker run --rm \
   -e GREENLIGHT_KEXEC_MODE="$GREENLIGHT_KEXEC_MODE" \
   -e GREENLIGHT_INITRAMFS_COMPRESS="$GREENLIGHT_INITRAMFS_COMPRESS" \
   -e GREENLIGHT_KEXEC_MAX_BYTES="$GREENLIGHT_KEXEC_MAX_BYTES" \
+  -e GREENLIGHT_BENCH_MODE="$GREENLIGHT_BENCH_MODE" \
+  -e GREENLIGHT_CMDLINE_EXTRA="$GREENLIGHT_CMDLINE_EXTRA" \
   -e GREENLIGHT_BENCH_ETH0_IP="$GREENLIGHT_BENCH_ETH0_IP" \
   -e GREENLIGHT_BENCH_ETH0_GW="$GREENLIGHT_BENCH_ETH0_GW" \
   -e GREENLIGHT_BENCH_OVERLAY_URL="$GREENLIGHT_BENCH_OVERLAY_URL" \
@@ -301,10 +385,10 @@ docker run --rm \
 set -euo pipefail
 ROOT=/scratch/arm-tools/rootfs
 
-# --- A. Userspace overlay (hostapd, bluez, alsa, v4l2, greenlight-vpu) ---
+# --- A. Self-contained offline SD userspace (GL_SYS_A rootfs-a + backwards-compatible overlay cpio) ---
 OVL=/tmp/ovl-stage
 rm -rf "$OVL"
-mkdir -p "$OVL"/{usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share,lib/arm-linux-gnueabihf,usr/lib/arm-linux-gnueabihf,etc/dbus-1/system.d}
+mkdir -p "$OVL"/{usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share/greenlight/assets,lib/arm-linux-gnueabihf,usr/lib/arm-linux-gnueabihf,etc/dbus-1/system.d}
 
 for b in usr/bin/amixer usr/bin/aplay usr/bin/bluetoothctl usr/bin/btmgmt usr/bin/btattach \
          usr/bin/media-ctl usr/bin/v4l2-ctl usr/bin/dbus-daemon usr/bin/iw \
@@ -315,23 +399,45 @@ ln -sf /usr/libexec/bluetooth/bluetoothd "$OVL/usr/sbin/bluetoothd"
 cp -a "$ROOT/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" "$OVL/lib/arm-linux-gnueabihf/"
 ln -sf /lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 "$OVL/lib/ld-linux-armhf.so.3"
 
+for lib in libopenh264.so.7 libstdc++.so.6 libssl.so.3; do
+  [ -f "/preview/$lib" ] && cp -f "/preview/$lib" "$OVL/lib/arm-linux-gnueabihf/$lib" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$lib"
+done
+for tool in greenlight-h264-shm greenlight-vpu greenlight-v4l2-cam greenlight-recorder greenlight-replay glctl greenlight-carplay-rx; do
+  [ -f "/preview/$tool" ] && cp -f "/preview/$tool" "$OVL/usr/bin/$tool" && chmod 755 "$OVL/usr/bin/$tool"
+done
+if [ -f /preview/greenlight-boot ]; then
+  cp -f /preview/greenlight-boot "$OVL/usr/bin/greenlight-boot" && chmod 755 "$OVL/usr/bin/greenlight-boot"
+elif [ -f /preview/greenlight-boot-gnu ]; then
+  cp -f /preview/greenlight-boot-gnu "$OVL/usr/bin/greenlight-boot" && chmod 755 "$OVL/usr/bin/greenlight-boot"
+fi
+
 python3 - "$OVL" "$ROOT" << "PYEOF"
 import os, shutil, subprocess, sys
 stage, root = sys.argv[1], sys.argv[2]
 search_dirs = [os.path.join(root, "lib/arm-linux-gnueabihf"), os.path.join(root, "usr/lib/arm-linux-gnueabihf")]
-bins = [os.path.join(stage, rel) for rel in [
-    "usr/bin/amixer", "usr/bin/aplay", "usr/bin/bluetoothctl", "usr/bin/btmgmt", "usr/bin/btattach",
-    "usr/bin/media-ctl", "usr/bin/v4l2-ctl", "usr/bin/dbus-daemon", "usr/bin/iw",
-    "usr/sbin/hostapd", "usr/libexec/bluetooth/bluetoothd",
-] if os.path.exists(os.path.join(stage, rel))]
+bins = []
+for rel_dir in ("usr/bin", "usr/sbin", "usr/libexec/bluetooth"):
+    d = os.path.join(stage, rel_dir)
+    if not os.path.isdir(d):
+        continue
+    for name in sorted(os.listdir(d)):
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and not os.path.islink(p):
+            bins.append(p)
 def needed(path):
-    out = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-d", path], text=True, stderr=subprocess.DEVNULL)
+    try:
+        out = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-d", path], text=True, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        return []
     return [line.split("[")[1].split("]")[0] for line in out.splitlines() if "(NEEDED)" in line and "[" in line]
 queue, copied = list(bins), set()
 while queue:
     cur = queue.pop()
     for lib in needed(cur):
         if lib in copied or lib.startswith("ld-linux"): continue
+        if os.path.exists(os.path.join(stage, "lib/arm-linux-gnueabihf", lib)):
+            copied.add(lib)
+            continue
         found = next((os.path.join(d, lib) for d in search_dirs if os.path.exists(os.path.join(d, lib)) or os.path.islink(os.path.join(d, lib))), None)
         if not found: continue
         dst = os.path.join(stage, "lib/arm-linux-gnueabihf", lib)
@@ -339,7 +445,7 @@ while queue:
         os.chmod(dst, 0o755)
         copied.add(lib)
         queue.append(dst)
-print(f"Overlay libs={len(copied)}")
+print(f"Offline sysroot bins={len(bins)} libs={len(copied)}")
 PYEOF
 
 for extra in libnss_files.so.2 libnss_dns.so.2; do
@@ -351,25 +457,28 @@ for extra in libnss_files.so.2 libnss_dns.so.2; do
   done
 done
 
-for lib in libopenh264.so.7 libstdc++.so.6 libssl.so.3; do
-  [ -f "/preview/$lib" ] && cp -f "/preview/$lib" "$OVL/lib/arm-linux-gnueabihf/$lib" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$lib"
-done
-for tool in greenlight-h264-shm greenlight-vpu greenlight-v4l2-cam greenlight-recorder greenlight-replay glctl; do
-  [ -f "/preview/$tool" ] && cp -f "/preview/$tool" "$OVL/usr/bin/$tool" && chmod 755 "$OVL/usr/bin/$tool"
-done
-
 cp -a "$ROOT/usr/share/alsa" "$OVL/usr/share/" 2>/dev/null || true
 cp -a "$ROOT/usr/share/dbus-1" "$OVL/usr/share/" 2>/dev/null || true
 cp -a "$ROOT/etc/dbus-1" "$OVL/etc/" 2>/dev/null || true
-chmod -R a+rX "$OVL/usr/share" "$OVL/etc/dbus-1"
+if [ -d /gl/crates/greenlight-kodo/assets ]; then
+  cp -f /gl/crates/greenlight-kodo/assets/carplay-mazda-oem-*.png "$OVL/usr/share/greenlight/assets/" 2>/dev/null || true
+fi
+printf "schema=1\nimage_tag=%s\n" "$IMAGE_TAG" > "$OVL/etc/greenlight-sysroot"
+chmod -R a+rX "$OVL/usr/share" "$OVL/etc/dbus-1" "$OVL/etc/greenlight-sysroot"
 
+# Emit ready-to-pack GL_SYS_A directory (consumed by scripts/pack-sd-card.sh --rootfs-a)
+rm -rf /preview/rootfs-a
+mkdir -p /preview/rootfs-a
+cp -a "$OVL/." /preview/rootfs-a/
+
+# Also emit greenlight-overlay.cpio.gz (offline CMUBOOT fallback & opt-in bench HTTP workflow)
 (cd "$OVL" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > /preview/greenlight-overlay.cpio.gz)
 ls -lh /preview/greenlight-overlay.cpio.gz
 
-# --- B. Single-stage initramfs with REAL glibc greenlightd (ZERO hot-swap!) ---
+# --- B. Single-stage initramfs with REAL glibc greenlightd + greenlight-boot + offline /init ---
 STAGE=/tmp/initramfs-stage
 rm -rf "$STAGE"
-mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,etc,lib/arm-linux-gnueabihf,run/dbus,var/run/hostapd,var/lib/bluetooth,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
+mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,etc/greenlight/init,lib/arm-linux-gnueabihf,run/dbus,var/run/hostapd,var/lib/bluetooth,var/lib/greenlight/carplay,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/sys,mnt/data,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
 ln -sf /run/dbus "$STAGE/var/run/dbus"
 
 mkdir -p /tmp/base-ir
@@ -379,13 +488,15 @@ cp -a /tmp/base-ir/bin/busybox "$STAGE/bin/busybox"
 chmod 755 "$STAGE/bin/busybox"
 
 for app in sh ash ls cat echo printf date mount umount mkdir rm cp mv chmod chown ln sleep usleep \
-           dmesg ps kill killall pidof grep head tail sed awk tr cut wc sort uniq sync \
+           dmesg ps kill killall pidof grep head tail sed awk tr cut wc sort uniq sync dd hwclock \
+           timeout touch stat readlink basename dirname env nice mktemp test \
            ip ifconfig route ping udhcpd telnetd wget gunzip gzip zcat cpio httpd \
            uname devmem i2cdetect i2cget i2cset i2cdump poweroff reboot mknod df free top seq find strings xargs od; do
   ln -sf busybox "$STAGE/bin/$app"
 done
+ln -sf busybox "$STAGE/bin/["
 
-# Minimal glibc runtime for single-stage /bin/greenlightd (only 4 files!)
+# Minimal glibc runtime for single-stage /bin/greenlightd & /bin/greenlight-boot
 cp -L "$ROOT/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" "$STAGE/lib/arm-linux-gnueabihf/"
 ln -sf /lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 "$STAGE/lib/ld-linux-armhf.so.3"
 for lib in libc.so.6 libm.so.6 libgcc_s.so.1; do
@@ -400,6 +511,13 @@ done
 
 cp -f /preview/greenlightd-live "$STAGE/bin/greenlightd"
 chmod 755 "$STAGE/bin/greenlightd"
+if [ -f /preview/greenlight-boot ]; then
+  cp -f /preview/greenlight-boot "$STAGE/bin/greenlight-boot"
+  chmod 755 "$STAGE/bin/greenlight-boot"
+elif [ -f /preview/greenlight-boot-gnu ]; then
+  cp -f /preview/greenlight-boot-gnu "$STAGE/bin/greenlight-boot"
+  chmod 755 "$STAGE/bin/greenlight-boot"
+fi
 
 # Lean Mesa 22.3.6 etnaviv+kmsro GLES2 runtime (7.66 MiB / ~2.7 MiB compressed, ZERO LLVM/X11)
 # Packed straight into single-stage initramfs so greenlightd boots into 60 FPS Kodo GLES2 at T=0!
@@ -435,8 +553,9 @@ if [ "${INCLUDE_ETNAVIV:-1}" = "1" ]; then
     exit 1
   fi
   MISSING_LIBS=""
-  for elf in "$STAGE/bin/greenlightd" \
+  for elf in "$STAGE/bin/greenlightd" "$STAGE/bin/greenlight-boot" \
              $(find "$STAGE/usr/lib/arm-linux-gnueabihf" -type f -name "*.so*"); do
+    [ -f "$elf" ] || continue
     for need in $(arm-linux-gnueabihf-readelf -d "$elf" 2>/dev/null | awk -F"[][]" "/NEEDED/{print \$2}"); do
       if [ ! -e "$STAGE/lib/arm-linux-gnueabihf/$need" ] && \
          [ ! -e "$STAGE/usr/lib/arm-linux-gnueabihf/$need" ]; then
@@ -492,256 +611,13 @@ lease_file /var/lib/misc/udhcpd.leases
 EOF
 touch "$STAGE/var/lib/misc/udhcpd.leases"
 
-cat > "$STAGE/init" << "EOF"
-#!/bin/sh
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /dev/shm /run/greenlight /run/dbus /var/run/hostapd /var/lib/misc /mnt/usb
-touch /var/lib/misc/udhcpd.leases
-ln -sf /run/dbus /var/run/dbus 2>/dev/null || true
-mount -t devpts devpts /dev/pts 2>/dev/null || true
-mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
-ip link set lo up 2>/dev/null || true
-export LD_LIBRARY_PATH=/lib/arm-linux-gnueabihf:/usr/lib/arm-linux-gnueabihf
-export LIBGL_DRIVERS_PATH=/usr/lib/arm-linux-gnueabihf/dri
-export PATH=/bin:/sbin:/usr/bin:/usr/sbin
-export TZ=CST6CDT,M3.2.0,M11.1.0
-
-echo "=== GREENLIGHT OS SINGLE-STAGE INIT (Mainline Linux $(uname -r)) ==="
-
-# Start REAL DRM/KMS greenlightd ONCE at boot (VIP watchdog + imx-drm 800x480@60Hz + zero-copy video IPC)
-/bin/greenlightd --cmu >/tmp/greenlightd.log 2>&1 &
-
-(
-  # Wait up to 3s for USB Ethernet eth0
-  for i in 1 2 3 4 5 6; do
-    [ -d /sys/class/net/eth0 ] && break
-    usleep 500000
-  done
-
-  if [ -d /sys/class/net/eth0 ] && [ -n "@@BENCH_ETH0_IP@@" ]; then
-    ip addr add "@@BENCH_ETH0_IP@@" dev eth0 2>/dev/null || true
-    ip link set eth0 up 2>/dev/null || true
-    if [ -n "@@BENCH_ETH0_GW@@" ]; then
-      ip route add default via "@@BENCH_ETH0_GW@@" 2>/dev/null || true
-    fi
-    /bin/telnetd -l /bin/sh -p 2323 2>/dev/null &
-    echo "ETH0_ONLINE: @@BENCH_ETH0_IP@@ telnet:2323"
-    if [ -n "@@BENCH_OVERLAY_URL@@" ]; then
-      for i in 1 2 3 4 5; do
-        if wget -qO /tmp/overlay.cpio.gz "@@BENCH_OVERLAY_URL@@" 2>/dev/null; then
-          gunzip -c /tmp/overlay.cpio.gz | (cd / && cpio -idmu >/dev/null 2>&1)
-          rm -f /tmp/overlay.cpio.gz
-          ln -sf /usr/bin/greenlight-h264-shm /tmp/greenlight-h264-shm 2>/dev/null || true
-          ln -sf /usr/bin/greenlight-v4l2-cam /tmp/greenlight-v4l2-cam 2>/dev/null || true
-          ln -sf /usr/bin/glctl /tmp/glctl 2>/dev/null || true
-          echo "OVERLAY_UNPACK_OK"
-          break
-        fi
-        sleep 1
-      done
-    fi
-  fi
-
-  # Pin IRQs cleanly: wl12xx & UART1 on CPU0, CODA960 VPU on CPU1
-  for irq_dir in /proc/irq/*; do
-    [ -d "$irq_dir" ] || continue
-    if ls "$irq_dir"/*coda* "$irq_dir"/*vdoa* "$irq_dir"/*2040000* "$irq_dir"/*etnaviv* "$irq_dir"/*gpu* >/dev/null 2>&1; then
-      echo 2 > "$irq_dir/smp_affinity" 2>/dev/null || true
-    elif ls "$irq_dir"/*wl12* "$irq_dir"/*2020000* >/dev/null 2>&1; then
-      echo 1 > "$irq_dir/smp_affinity" 2>/dev/null || true
-    fi
-  done
-
-  for dev in /dev/sda1 /dev/sda /dev/sdb1 /dev/mmcblk0p1; do
-    if [ -b "$dev" ]; then
-      mount -o rw,noatime "$dev" /mnt/usb 2>/dev/null && break
-      mount -o ro "$dev" /mnt/usb 2>/dev/null && break
-    fi
-  done
-
-  # Start low-priority Black-Box Flight Recorder (writes CRC32 .glrec + incident .glvid to removable USB/SD + bench mirror)
-  if [ -x /usr/bin/greenlight-recorder ]; then
-    /usr/bin/greenlight-recorder >/tmp/recorder.log 2>&1 &
-  fi
-
-  # Silence serial-console blocking printk (keep all logs in dmesg; avoid 6.2ms 115200-baud stalls on CPU0!)
-  echo "2 4 1 3" > /proc/sys/kernel/printk 2>/dev/null || true
-  # Disable CODA960 H.264 B-frame reorder queue for zero-lag I/P real-time CarPlay (drops 369 ms -> ~3.5 ms!)
-  echo 1 > /sys/module/coda_vpu/parameters/disable_reorder 2>/dev/null || true
-
-  # Launch Wi-Fi AP, Bluetooth/D-Bus, and ALSA/Reverse-Camera bring-up IN PARALLEL
-  # (eliminates ~6-7s of serial sleep chains for fast cold-boot -> Wireless CarPlay!).
-  (
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-      [ -d /sys/class/net/wlan0 ] && break
-      usleep 300000
-    done
-    if [ -d /sys/class/net/wlan0 ] && [ -x /usr/sbin/hostapd ]; then
-      ip link set wlan0 up 2>/dev/null || true
-      ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
-      WMAC=$(cat /sys/class/net/wlan0/address 2>/dev/null | tr -d ":" | tr "A-F" "a-f")
-      OUI=$(echo "$WMAC" | cut -c1-6)
-      LAST_HEX=$(echo "$WMAC" | cut -c11-12)
-      BT_LAST=$(printf "%02x" $(( (0x$LAST_HEX - 1) & 0xff )) 2>/dev/null || echo "$LAST_HEX")
-      BMAC="$(echo "$WMAC" | cut -c1-10)$BT_LAST"
-      CARPLAY_IE="dd4400a0400000020022010b477265656e6c6967687400020b477265656e6c6967687400030b477265656e6c69676874000403${OUI}0606${BMAC}0706${WMAC}"
-      cat > /tmp/hostapd.conf << HEOF
-interface=wlan0
-driver=nl80211
-ssid=Greenlight-CarPlay
-country_code=US
-ieee80211d=1
-auth_algs=3
-ignore_broadcast_ssid=0
-hw_mode=g
-channel=6
-wpa=2
-wpa_passphrase=greenlight2026
-wpa_key_mgmt=WPA-PSK
-rsn_pairwise=CCMP
-wpa_pairwise=CCMP
-max_num_sta=7
-dtim_period=1
-interworking=1
-internet=0
-asra=0
-esr=0
-uesa=0
-venue_group=10
-venue_type=1
-access_network_type=4
-beacon_int=40
-uapsd_advertisement_enabled=0
-rts_threshold=2347
-fragm_threshold=2346
-supported_rates=60 90 120 180 240 360 480 540
-basic_rates=60 120 240
-wmm_enabled=1
-wmm_ac_bk_cwmin=4
-wmm_ac_bk_cwmax=10
-wmm_ac_bk_aifs=7
-wmm_ac_bk_txop_limit=0
-wmm_ac_be_cwmin=4
-wmm_ac_be_cwmax=10
-wmm_ac_be_aifs=3
-wmm_ac_be_txop_limit=0
-wmm_ac_vi_cwmin=3
-wmm_ac_vi_cwmax=4
-wmm_ac_vi_aifs=2
-wmm_ac_vi_txop_limit=94
-wmm_ac_vo_cwmin=2
-wmm_ac_vo_cwmax=3
-wmm_ac_vo_aifs=2
-wmm_ac_vo_txop_limit=47
-ieee80211n=1
-ht_capab=[SHORT-GI-20][RX-STBC1]
-vendor_elements=${CARPLAY_IE}
-assocresp_elements=${CARPLAY_IE}
-ctrl_interface=/var/run/hostapd
-HEOF
-      echo "Greenlight-CarPlay" > /tmp/greenlight-ssid
-      # Force wlcore CAM mode (sleep_auth=0) BEFORE hostapd starts so wl12xx never enters ELP mid-init
-      for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
-        [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
-      done
-      /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
-      /bin/udhcpd /etc/udhcpd.conf >/tmp/udhcpd.log 2>&1 || true
-      # Real Linux 7.3.7 low-latency TCP, 4 MiB buffers, and wlcore CAM mode (sleep_auth=0)
-      /usr/bin/iw dev wlan0 set power_save off 2>/dev/null || true
-      for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
-        [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
-      done
-      echo 0 > /proc/sys/net/ipv4/tcp_ecn 2>/dev/null || true
-      echo 0 > /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null || true
-      echo 0 > /proc/sys/net/ipv4/tcp_autocorking 2>/dev/null || true
-      echo 1 > /proc/sys/net/ipv4/tcp_thin_dupack 2>/dev/null || true
-      echo 1 > /proc/sys/net/ipv4/tcp_thin_linear_timeouts 2>/dev/null || true
-      echo 1 > /proc/sys/net/ipv4/tcp_no_metrics_save 2>/dev/null || true
-      echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || true
-      echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true
-      echo 4194304 > /proc/sys/net/core/rmem_max 2>/dev/null || true
-      echo 4194304 > /proc/sys/net/core/wmem_max 2>/dev/null || true
-    fi
-  ) &
-
-  (
-    if [ -x /usr/bin/btattach ] && [ -c /dev/ttymxc3 ]; then
-      /usr/bin/btattach -B /dev/ttymxc3 -P h4 -S 3000000 >/tmp/btattach.log 2>&1 &
-    fi
-    if [ -x /usr/bin/dbus-daemon ] && [ -x /usr/libexec/bluetooth/bluetoothd ]; then
-      /usr/bin/dbus-daemon --system --nofork >/tmp/dbus.log 2>&1 &
-      for i in 1 2 3 4 5 6 7 8 9 10; do
-        [ -S /run/dbus/system_bus_socket ] && break
-        usleep 100000
-      done
-      /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
-    fi
-  ) &
-
-  (
-    if [ -e /dev/snd/controlC0 ] && [ -x /usr/bin/amixer ]; then
-      /usr/bin/amixer -c 0 sset "PCM" 127 unmute >/dev/null 2>&1 || true
-      /usr/bin/amixer -c 0 sset "Left DAC Mux" "DAC_L1" >/dev/null 2>&1 || true
-      /usr/bin/amixer -c 0 sset "Right DAC Mux" "DAC_R1" >/dev/null 2>&1 || true
-      /usr/bin/amixer -c 0 sset "Left Line Mixer DACL1" on >/dev/null 2>&1 || true
-      /usr/bin/amixer -c 0 sset "Right Line Mixer DACR1" on >/dev/null 2>&1 || true
-      /usr/bin/amixer -c 0 sset "Line DAC" 118 unmute >/dev/null 2>&1 || true
-      /usr/bin/amixer -c 0 sset "Line" 127 unmute >/dev/null 2>&1 || true
-    fi
-
-    if [ -x /usr/bin/media-ctl ] && [ -x /usr/bin/greenlight-v4l2-cam ] && [ -c /dev/video7 ]; then
-      /usr/bin/media-ctl -r >/dev/null 2>&1 || true
-      /usr/bin/media-ctl -l "'\''adv7180 1-0020'\'':0->'\''ipu2_csi1_mux'\'':1[1]" >/dev/null 2>&1 || true
-      /usr/bin/media-ctl -l "'\''ipu2_csi1_mux'\'':2->'\''ipu2_csi1'\'':0[1]" >/dev/null 2>&1 || true
-      /usr/bin/media-ctl -l "'\''ipu2_csi1'\'':2->'\''ipu2_csi1 capture'\'':0[1]" >/dev/null 2>&1 || true
-      /usr/bin/media-ctl -V "'\''adv7180 1-0020'\'':0[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
-      /usr/bin/media-ctl -V "'\''ipu2_csi1_mux'\'':2[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
-      /usr/bin/media-ctl -V "'\''ipu2_csi1'\'':2[fmt:UYVY8_2X8/720x480 field:interlaced]" >/dev/null 2>&1 || true
-      /usr/bin/v4l2-ctl -d /dev/video7 --set-fmt-video=width=720,height=480,pixelformat=UYVY,field=interlaced >/dev/null 2>&1 || true
-      i2cset -y -f 1 0x20 0x0f 0x04 >/dev/null 2>&1 || true
-      i2cset -y -f 1 0x20 0x03 0x0c >/dev/null 2>&1 || true
-      i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
-      i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
-      i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
-      /usr/bin/greenlight-v4l2-cam /dev/video7 >/tmp/v4l2_cam.log 2>&1 &
-      usleep 450000
-      i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
-      i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
-      i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
-    fi
-  ) &
-  wait
-  # Re-apply dual-core IRQ affinity AFTER wl12xx/mmc1/coda/vdoa IRQs are allocated:
-  # CPU0 = Wi-Fi SDIO (mmc1 + wl12xx), CPU1 = H.264 Hardware VPU (coda + vdoa)
-  while read -r irq_col rest; do
-    irq_num="${irq_col%:}"
-    case "$irq_num" in [0-9]*)
-      case "$rest" in
-        *coda*|*vdoa*|*etnaviv*|*gpu*) echo 2 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
-        *wl12*|*mmc1*) echo 1 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
-      esac
-    ;; esac
-  done < /proc/interrupts
-) &
-
-exec /bin/sh
-EOF
-python3 - "$STAGE/init" << "PYEOF"
-import os, sys
-p = sys.argv[1]
-txt = open(p, "r", encoding="utf-8").read()
-for k, env_k in [
-    ("@@BENCH_ETH0_IP@@", "GREENLIGHT_BENCH_ETH0_IP"),
-    ("@@BENCH_ETH0_GW@@", "GREENLIGHT_BENCH_ETH0_GW"),
-    ("@@BENCH_OVERLAY_URL@@", "GREENLIGHT_BENCH_OVERLAY_URL"),
-]:
-    txt = txt.replace(k, os.environ.get(env_k, ""))
-open(p, "w", encoding="utf-8").write(txt)
-PYEOF
+# Install modular offline /init and runtime supervision/settle/fast-connect helpers
+cp -f /gl/board/mazda-gen1/init/init "$STAGE/init"
 chmod 755 "$STAGE/init"
+for helper in lib-runtime.sh supervise.sh settle-boot.sh bt-fast-connect.sh; do
+  cp -f "/gl/board/mazda-gen1/init/$helper" "$STAGE/etc/greenlight/init/$helper"
+  chmod 755 "$STAGE/etc/greenlight/init/$helper"
+done
 mknod -m 600 "$STAGE/dev/console" c 5 1 2>/dev/null || true
 mknod -m 666 "$STAGE/dev/null" c 1 3 2>/dev/null || true
 
@@ -843,7 +719,37 @@ for node in \
 done
 cp -f /build/linux/arch/arm/boot/zImage "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}"
 cp -f /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb "/preview/imx6q-mazda-cmu.dtb"
-cat /build/linux/arch/arm/boot/zImage /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb > "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb"
+
+# Apply explicit opt-in bench/extra kernel bootargs strictly onto the built output DTB (never tracked DTS).
+OUT_DTB="/preview/imx6q-mazda-cmu.dtb"
+BASE_BOOTARGS=$(fdtget -t s "$OUT_DTB" /chosen bootargs)
+NEW_BOOTARGS="$BASE_BOOTARGS"
+if [ "${GREENLIGHT_BENCH_MODE:-0}" = "1" ]; then
+  NEW_BOOTARGS="${NEW_BOOTARGS} greenlight.bench=1 greenlight.telnet=1"
+fi
+if [ -n "${GREENLIGHT_CMDLINE_EXTRA:-}" ]; then
+  NEW_BOOTARGS="${NEW_BOOTARGS} ${GREENLIGHT_CMDLINE_EXTRA}"
+fi
+if [ "$NEW_BOOTARGS" != "$BASE_BOOTARGS" ]; then
+  fdtput -t s "$OUT_DTB" /chosen bootargs "$NEW_BOOTARGS"
+fi
+
+# Fail-closed Production DTB Security Gate: default production builds MUST NEVER enable telnetd, bench HTTP, or mock GPS!
+FINAL_BOOTARGS=$(fdtget -t s "$OUT_DTB" /chosen bootargs)
+if [ "${GREENLIGHT_BENCH_MODE:-0}" != "1" ]; then
+  for forbidden_tok in greenlight.bench=1 greenlight.telnet=1 greenlight.bench_gps=1; do
+    case " ${FINAL_BOOTARGS} " in
+      *" ${forbidden_tok} "*)
+        rm -f "$OUT_DTB"
+        echo "PRODUCTION_DTB_SECURITY_VIOLATION: forbidden token '${forbidden_tok}' present in production DTB bootargs!" >&2
+        exit 1
+        ;;
+    esac
+  done
+fi
+echo "DTB /chosen/bootargs (bench=${GREENLIGHT_BENCH_MODE:-0}): ${FINAL_BOOTARGS}"
+
+cat /build/linux/arch/arm/boot/zImage "$OUT_DTB" > "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb"
 
 ZIMAGE_DTB_SZ=$(stat -c %s "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb")
 if [ "$ZIMAGE_DTB_SZ" -gt 67108864 ]; then
@@ -898,6 +804,7 @@ fi
 ls -lh "${BUILT_ARTIFACTS[@]}"
 '
 
-echo "=== [3/3] DONE (kexec_mode=${GREENLIGHT_KEXEC_MODE}, initramfs=${GREENLIGHT_INITRAMFS_COMPRESS}): $GREENLIGHT_OUT_DIR ==="
-echo "Next: pack a verified FAT32 CMUBOOT SD card with:"
-echo "  cargo run -p greenlight-boot -- pack --artifact-dir \"$GREENLIGHT_OUT_DIR\" --out-dir /path/to/CMUBOOT"
+echo "=== [3/3] DONE (kexec_mode=${GREENLIGHT_KEXEC_MODE}, initramfs=${GREENLIGHT_INITRAMFS_COMPRESS}, bench=${GREENLIGHT_BENCH_MODE}): $GREENLIGHT_OUT_DIR ==="
+echo "Offline SD rootfs staged at: $GREENLIGHT_OUT_DIR/rootfs-a"
+echo "Next: pack a verified 4-partition offline SD card image with:"
+echo "  ./scripts/pack-sd-card.sh --artifact-dir \"$GREENLIGHT_OUT_DIR\" --rootfs-a \"$GREENLIGHT_OUT_DIR/rootfs-a\" --output-image \"$GREENLIGHT_OUT_DIR/greenlight-sd.img\" --build-carrier"

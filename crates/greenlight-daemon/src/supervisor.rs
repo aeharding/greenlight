@@ -8,6 +8,7 @@
 //! - Zero-flood LVDS UART1 Multi-Touch + Smart CarPlay HID coalescing
 
 use crate::display::DrmDisplay;
+use crate::health::DaemonHealthGate;
 use crate::input::{self, UiEvent};
 use crate::kodo_host::linux_gles::KodoGlesHost;
 use crate::kodo_host::{
@@ -383,6 +384,8 @@ fn emit_hal_command(ts_ms: u64, cmd: CarCommand) {
 }
 
 pub fn run_cmu_supervisor() {
+    let mut health_gate = DaemonHealthGate::default();
+    health_gate.clear_stale();
     let hw_status = Arc::new(Mutex::new(HardwareStatus::default()));
     let vip_telem = Arc::new(vip::linux::VipLiveTelemetry::default());
 
@@ -520,10 +523,12 @@ pub fn run_cmu_supervisor() {
 
         match kodo_ready {
             Ok((kodo_host, kodo_engine, init_rev)) => {
+                health_gate.mark_drm_painted("kodo_gles2");
                 run_kodo_gles_compositor_loop(
                     kodo_host,
                     kodo_engine,
                     init_rev,
+                    health_gate,
                     video_ipc,
                     proj_reader,
                     cam_reader,
@@ -574,6 +579,7 @@ pub fn run_cmu_supervisor() {
             };
             renderer.render(&mut canvas, init_view, &snap, &motion, None, None);
             disp.present();
+            health_gate.mark_drm_painted("cpu_drm");
             println!("GREENLIGHT_UI_PAINTED_800x480_DRM");
         } else {
             eprintln!("GREENLIGHT_DRM_OPEN_ERR: /dev/dri/card0 unavailable");
@@ -1220,10 +1226,22 @@ pub fn run_cmu_supervisor() {
                         (10, 10)
                     }
                 };
+                let vip_acks = ui_telem.rx_acks.load(Ordering::Relaxed);
+                let wdi_kicks = ui_telem.wdi_kicks.load(Ordering::Relaxed);
+                if !health_gate.is_published() {
+                    match health_gate.evaluate_and_publish(vip_acks, wdi_kicks) {
+                        Ok(true) => println!(
+                            "GREENLIGHT_DAEMON_HEALTHY: mode={} vip_acks={vip_acks} wdi_kicks={wdi_kicks}",
+                            health_gate.mode()
+                        ),
+                        Ok(false) => {}
+                        Err(e) => eprintln!("GREENLIGHT_DAEMON_HEALTHY_ERR: {e}"),
+                    }
+                }
                 let mut g = ui_status.lock().unwrap();
                 g.vip_uptime_s = elapsed;
-                g.vip_acks = ui_telem.rx_acks.load(Ordering::Relaxed);
-                g.wdi_kicks = ui_telem.wdi_kicks.load(Ordering::Relaxed);
+                g.vip_acks = vip_acks;
+                g.wdi_kicks = wdi_kicks;
                 g.carplay_connected = carplay_live;
                 g.camera_streaming = cam_live;
                 g.playing_track_idx = track_idx;
@@ -1715,6 +1733,7 @@ fn run_kodo_gles_compositor_loop(
     mut host: KodoGlesHost,
     mut engine: KodoEngine,
     init_rev: bool,
+    mut health_gate: DaemonHealthGate,
     mut video_ipc: Option<VideoIpcServer>,
     proj_reader: Option<projection_shm::linux::ProjectionShmReader>,
     cam_reader: Option<projection_shm::linux::ProjectionShmReader>,
@@ -2252,10 +2271,22 @@ fn run_kodo_gles_compositor_loop(
                 },
                 now_s,
             );
+            let vip_acks = ui_telem.rx_acks.load(Ordering::Relaxed);
+            let wdi_kicks = ui_telem.wdi_kicks.load(Ordering::Relaxed);
+            if !health_gate.is_published() {
+                match health_gate.evaluate_and_publish(vip_acks, wdi_kicks) {
+                    Ok(true) => println!(
+                        "GREENLIGHT_DAEMON_HEALTHY: mode={} vip_acks={vip_acks} wdi_kicks={wdi_kicks}",
+                        health_gate.mode()
+                    ),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("GREENLIGHT_DAEMON_HEALTHY_ERR: {e}"),
+                }
+            }
             let mut g = ui_status.lock().unwrap();
             g.vip_uptime_s = elapsed;
-            g.vip_acks = ui_telem.rx_acks.load(Ordering::Relaxed);
-            g.wdi_kicks = ui_telem.wdi_kicks.load(Ordering::Relaxed);
+            g.vip_acks = vip_acks;
+            g.wdi_kicks = wdi_kicks;
             g.carplay_connected = carplay_live;
             g.camera_streaming = cam_live;
             g.audio_playing = audio_playing;
