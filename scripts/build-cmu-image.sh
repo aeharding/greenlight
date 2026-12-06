@@ -760,7 +760,7 @@ if [ "${GREENLIGHT_BENCH_MODE:-0}" != "1" ]; then
     case " ${FINAL_BOOTARGS} " in
       *" ${forbidden_tok} "*)
         rm -f "$OUT_DTB"
-        echo "PRODUCTION_DTB_SECURITY_VIOLATION: forbidden token '${forbidden_tok}' present in production DTB bootargs!" >&2
+        echo "PRODUCTION_DTB_SECURITY_VIOLATION: forbidden token ${forbidden_tok} present in production DTB bootargs!" >&2
         exit 1
         ;;
     esac
