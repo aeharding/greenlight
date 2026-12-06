@@ -31,6 +31,297 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const CAMERA_SHM_PATH: &str = "/dev/shm/greenlight-camera.bgra";
+const CARPLAY_KEY_DEBOUNCE: Duration = Duration::from_millis(40);
+const CARPLAY_DPAD_DEFLECTION: i8 = 127;
+
+/// Single CarPlay Commander HID report (`K sel back home dx dy wheel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CarPlayHidReport {
+    pub sel: bool,
+    pub back: bool,
+    pub home: bool,
+    pub dx: i8,
+    pub dy: i8,
+    pub wheel: i8,
+}
+
+impl CarPlayHidReport {
+    pub const ALL_RELEASED: Self = Self {
+        sel: false,
+        back: false,
+        home: false,
+        dx: 0,
+        dy: 0,
+        wheel: 0,
+    };
+
+    pub fn format_wire(self) -> String {
+        format!(
+            "K {} {} {} {} {} {}",
+            i32::from(self.sel),
+            i32::from(self.back),
+            i32::from(self.home),
+            self.dx,
+            self.dy,
+            self.wheel
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CarPlayKeyResult {
+    /// Key is not a CarPlay Commander HID key (e.g. `Home`, `Favorites`, `SwcMute`).
+    NotCarPlayKey,
+    /// Live CarPlay is currently inactive (Reverse, Home, Settings, or disconnected).
+    NotLive,
+    /// Duplicate press suppressed by the 40 ms mechanical switch debounce window.
+    Debounced,
+    /// Key event was consumed in CarPlay without changing effective HID state.
+    NoChange,
+    /// Effective HID state changed; emit this report to CarPlay + FlightRecorder.
+    Send(CarPlayHidReport),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VipFastPathAction {
+    /// Not handled by CarPlay fast-path; let the event flow to the UI queue.
+    PassThrough,
+    /// Consumed by CarPlay fast-path without emitting a new HID report.
+    ConsumedNoSend,
+    /// Consumed by CarPlay fast-path; emit `report` `count` times (`count >= 1`).
+    Emit {
+        report: CarPlayHidReport,
+        count: usize,
+    },
+}
+
+/// Shared Commander HID state synchronized between the real-hardware VIP SPI
+/// fast-path thread and the 60 Hz UI/control thread.
+///
+/// Guarantees:
+/// - Both paths produce identical full `±127` D-pad deflection and preserve held
+///   buttons/axes across rotary detents.
+/// - Opposite D-pad directions (`left`/`right`, `up`/`down`) are tracked
+///   independently so releasing one key never cancels the opposite held key.
+/// - Any falling edge of `live` (`Home`, `SetView`, `SetRadioMode`, Reverse
+///   preemption, or CarPlay disconnect) atomically clears held state and emits a
+///   single `"K 0 0 0 0 0 0"` release report whenever any control was held.
+#[derive(Debug, Default)]
+pub(crate) struct CarPlayHidState {
+    live: bool,
+    sel: bool,
+    back: bool,
+    left: bool,
+    right: bool,
+    up: bool,
+    down: bool,
+    last_press: Option<(CarKey, Instant)>,
+}
+
+impl CarPlayHidState {
+    pub fn is_carplay_key(key: CarKey) -> bool {
+        matches!(
+            key,
+            CarKey::CommanderPush
+                | CarKey::Back
+                | CarKey::CommanderUp
+                | CarKey::CommanderDown
+                | CarKey::CommanderLeft
+                | CarKey::CommanderRight
+        )
+    }
+
+    pub fn any_held(&self) -> bool {
+        self.sel || self.back || self.left || self.right || self.up || self.down
+    }
+
+    fn dx(&self) -> i8 {
+        match (self.left, self.right) {
+            (true, false) => -CARPLAY_DPAD_DEFLECTION,
+            (false, true) => CARPLAY_DPAD_DEFLECTION,
+            _ => 0,
+        }
+    }
+
+    fn dy(&self) -> i8 {
+        match (self.up, self.down) {
+            (true, false) => -CARPLAY_DPAD_DEFLECTION,
+            (false, true) => CARPLAY_DPAD_DEFLECTION,
+            _ => 0,
+        }
+    }
+
+    pub fn current_report(&self, wheel: i8) -> CarPlayHidReport {
+        CarPlayHidReport {
+            sel: self.sel,
+            back: self.back,
+            home: false,
+            dx: self.dx(),
+            dy: self.dy(),
+            wheel,
+        }
+    }
+
+    /// Update live CarPlay gating. On any `true -> false` transition (or if any held
+    /// bit is somehow set while inactive), clears all held state and returns
+    /// `Some(CarPlayHidReport::ALL_RELEASED)` iff any control was held.
+    pub fn set_live(&mut self, live: bool) -> Option<CarPlayHidReport> {
+        let was_live = self.live;
+        self.live = live;
+        if !live {
+            let had_held = self.any_held();
+            self.sel = false;
+            self.back = false;
+            self.left = false;
+            self.right = false;
+            self.up = false;
+            self.down = false;
+            self.last_press = None;
+            if was_live && had_held {
+                return Some(CarPlayHidReport::ALL_RELEASED);
+            }
+        }
+        None
+    }
+
+    /// Handle a Commander rotary event while preserving all held buttons & D-pad axes.
+    /// Returns `Some((report, count))` with `count in 1..=8` individual `±1` detent steps.
+    pub fn handle_rotary(&self, delta: i32) -> Option<(CarPlayHidReport, usize)> {
+        if !self.live || delta == 0 {
+            return None;
+        }
+        let step = delta.signum() as i8;
+        let count = delta.abs().min(8) as usize;
+        Some((self.current_report(step), count))
+    }
+
+    /// Handle a Commander key press/release edge using shared debounce and held state.
+    pub fn handle_key(&mut self, key: CarKey, pressed: bool, now: Instant) -> CarPlayKeyResult {
+        if !Self::is_carplay_key(key) {
+            return CarPlayKeyResult::NotCarPlayKey;
+        }
+        if !self.live {
+            return CarPlayKeyResult::NotLive;
+        }
+        if pressed {
+            if let Some((prev_k, prev_t)) = self.last_press
+                && prev_k == key
+                && now.saturating_duration_since(prev_t) < CARPLAY_KEY_DEBOUNCE
+            {
+                return CarPlayKeyResult::Debounced;
+            }
+            self.last_press = Some((key, now));
+        }
+
+        let before = self.current_report(0);
+        match key {
+            CarKey::CommanderPush => self.sel = pressed,
+            CarKey::Back => self.back = pressed,
+            CarKey::CommanderLeft => self.left = pressed,
+            CarKey::CommanderRight => self.right = pressed,
+            CarKey::CommanderUp => self.up = pressed,
+            CarKey::CommanderDown => self.down = pressed,
+            _ => unreachable!(),
+        }
+        let after = self.current_report(0);
+        if after != before {
+            CarPlayKeyResult::Send(after)
+        } else {
+            CarPlayKeyResult::NoChange
+        }
+    }
+}
+
+/// Evaluate a raw VIP SPI input on the CarPlay fast-path and invoke `emit`
+/// **while holding `hid_state`'s mutex** so wire UDP packet order is strictly
+/// linearizable with `sync_carplay_hid_live(false)` across threads (zero race
+/// where a key press could land on the wire after `"K 0 0 0 0 0 0"`).
+pub(crate) fn process_vip_carplay_fastpath_with<F>(
+    inp: &InputEvent,
+    live_flag: &AtomicBool,
+    reverse_engaged: bool,
+    hid_state: &Mutex<CarPlayHidState>,
+    now: Instant,
+    mut emit: F,
+) -> VipFastPathAction
+where
+    F: FnMut(CarPlayHidReport, usize),
+{
+    if reverse_engaged || !live_flag.load(Ordering::Acquire) {
+        return VipFastPathAction::PassThrough;
+    }
+    let Ok(mut st) = hid_state.lock() else {
+        return VipFastPathAction::PassThrough;
+    };
+    if !st.live {
+        return VipFastPathAction::PassThrough;
+    }
+    let action = match *inp {
+        InputEvent::Rotary {
+            id: greenlight_hal::RotaryId::Commander,
+            delta,
+        } => match st.handle_rotary(delta) {
+            Some((report, count)) => VipFastPathAction::Emit { report, count },
+            None => VipFastPathAction::ConsumedNoSend,
+        },
+        InputEvent::Button { key, pressed } => match st.handle_key(key, pressed, now) {
+            CarPlayKeyResult::Send(report) => VipFastPathAction::Emit { report, count: 1 },
+            CarPlayKeyResult::Debounced | CarPlayKeyResult::NoChange => {
+                VipFastPathAction::ConsumedNoSend
+            }
+            CarPlayKeyResult::NotCarPlayKey | CarPlayKeyResult::NotLive => {
+                VipFastPathAction::PassThrough
+            }
+        },
+        _ => VipFastPathAction::PassThrough,
+    };
+    if let VipFastPathAction::Emit { report, count } = action {
+        emit(report, count);
+    }
+    action
+}
+
+#[cfg(test)]
+pub(crate) fn process_vip_carplay_fastpath(
+    inp: &InputEvent,
+    live_flag: &AtomicBool,
+    reverse_engaged: bool,
+    hid_state: &Mutex<CarPlayHidState>,
+    now: Instant,
+) -> VipFastPathAction {
+    process_vip_carplay_fastpath_with(inp, live_flag, reverse_engaged, hid_state, now, |_, _| {})
+}
+
+fn emit_carplay_hid_report(
+    sock: Option<&UdpSocket>,
+    rec: &FlightEmitter,
+    report: CarPlayHidReport,
+) {
+    input::send_carplay_hid(sock, &report.format_wire());
+    rec.emit(FlightEvent::KnobHid {
+        sel: report.sel,
+        back: report.back,
+        home: report.home,
+        dx: report.dx,
+        dy: report.dy,
+        wheel: report.wheel,
+    });
+}
+
+fn sync_carplay_hid_live(
+    now_live: bool,
+    live_flag: &AtomicBool,
+    hid_state: &Mutex<CarPlayHidState>,
+    sock: Option<&UdpSocket>,
+    rec: &FlightEmitter,
+) {
+    live_flag.store(now_live, Ordering::Release);
+    if let Ok(mut st) = hid_state.lock()
+        && let Some(release_report) = st.set_live(now_live)
+    {
+        emit_carplay_hid_report(sock, rec, release_report);
+    }
+}
 
 fn emit_hal_command(ts_ms: u64, cmd: CarCommand) {
     if let Ok(line) = HalEnvelope::command(ts_ms, cmd).to_ndjson_line() {
@@ -70,14 +361,15 @@ pub fn run_cmu_supervisor() {
     // 2. Start Renesas VIP SPI + DO_WDI hardware watchdog thread IMMEDIATELY!
     //    Direct CarPlay HID fast-path forwards Commander knob & directional/push/back
     //    events straight over localhost UDP (<50 us) instead of waiting 6-17 ms for the
-    //    overlay loop's VSYNC / IPC poll wakeup!
+    //    overlay loop's VSYNC / IPC poll wakeup, sharing `CarPlayHidState` with the UI loop!
     let in_live_carplay_flag = Arc::new(AtomicBool::new(false));
+    let carplay_hid = Arc::new(Mutex::new(CarPlayHidState::default()));
     let vip_telem_bg = Arc::clone(&vip_telem);
     let vip_carplay_flag = Arc::clone(&in_live_carplay_flag);
+    let vip_carplay_hid = Arc::clone(&carplay_hid);
     let vip_handle = thread::spawn(move || {
         let direct_hid_sock = UdpSocket::bind("127.0.0.1:0").ok();
         let vip_rec = FlightEmitter::new("daemon");
-        let mut last_vip_press: Option<(CarKey, Instant)> = None;
         let mut bookmark_hold_start: Option<(CarKey, Instant)> = None;
         match vip::linux::VipSpiBus::open(vip::VIP_SPI_DEV, vip::VIP_IRQ_GPIO) {
             Ok(mut bus) => {
@@ -121,87 +413,26 @@ pub fn run_cmu_supervisor() {
                             _ => {}
                         }
 
-                        if !vip_carplay_flag.load(Ordering::Relaxed) {
-                            return false;
-                        }
-                        match *inp {
-                            InputEvent::Rotary {
-                                id: greenlight_hal::RotaryId::Commander,
-                                delta,
-                            } => {
-                                // Emit individual +1/-1 detent reports when VIP batches multiple
-                                // steps (`data=[02]`) during fast spins so CarPlay highlights every
-                                // Home screen item sequentially instead of leaping over icons!
-                                let step = delta.signum();
-                                let count = delta.abs().min(8);
-                                for _ in 0..count {
-                                    input::send_carplay_hid(
-                                        direct_hid_sock.as_ref(),
-                                        &format!("K 0 0 0 0 0 {step}"),
-                                    );
-                                    vip_rec.emit(FlightEvent::KnobHid {
-                                        sel: false,
-                                        back: false,
-                                        home: false,
-                                        dx: 0,
-                                        dy: 0,
-                                        wheel: step as i8,
-                                    });
-                                }
-                                true
-                            }
-                            InputEvent::Button { key, pressed }
-                                if matches!(
-                                    key,
-                                    CarKey::CommanderPush
-                                        | CarKey::Back
-                                        | CarKey::CommanderUp
-                                        | CarKey::CommanderDown
-                                        | CarKey::CommanderLeft
-                                        | CarKey::CommanderRight
-                                ) =>
-                            {
-                                if pressed {
-                                    if let Some((prev_k, prev_t)) = last_vip_press
-                                        && prev_k == key
-                                        && prev_t.elapsed() < Duration::from_millis(40)
-                                    {
-                                        return true;
+                        let rev_now = vip_telem_bg.reverse_engaged.load(Ordering::Relaxed);
+                        !matches!(
+                            process_vip_carplay_fastpath_with(
+                                inp,
+                                &vip_carplay_flag,
+                                rev_now,
+                                &vip_carplay_hid,
+                                Instant::now(),
+                                |report, count| {
+                                    for _ in 0..count {
+                                        emit_carplay_hid_report(
+                                            direct_hid_sock.as_ref(),
+                                            &vip_rec,
+                                            report,
+                                        );
                                     }
-                                    last_vip_press = Some((key, Instant::now()));
-                                }
-                                let sel = i32::from(key == CarKey::CommanderPush && pressed);
-                                let back = i32::from(key == CarKey::Back && pressed);
-                                let dx = if key == CarKey::CommanderLeft && pressed {
-                                    -1
-                                } else if key == CarKey::CommanderRight && pressed {
-                                    1
-                                } else {
-                                    0
-                                };
-                                let dy = if key == CarKey::CommanderUp && pressed {
-                                    -1
-                                } else if key == CarKey::CommanderDown && pressed {
-                                    1
-                                } else {
-                                    0
-                                };
-                                input::send_carplay_hid(
-                                    direct_hid_sock.as_ref(),
-                                    &format!("K {sel} {back} 0 {dx} {dy} 0"),
-                                );
-                                vip_rec.emit(FlightEvent::KnobHid {
-                                    sel: sel != 0,
-                                    back: back != 0,
-                                    home: false,
-                                    dx,
-                                    dy,
-                                    wheel: 0,
-                                });
-                                true
-                            }
-                            _ => false,
-                        }
+                                },
+                            ),
+                            VipFastPathAction::PassThrough
+                        )
                     },
                 ) {
                     eprintln!("VIP_LOOP_ERR: {e}");
@@ -265,12 +496,8 @@ pub fn run_cmu_supervisor() {
         let mut last_proj_seq: u32 = 0;
         let mut last_cam_seq: u32 = 0;
         let mut last_presented_view: Option<ActiveView> = None;
-        let mut last_key_press: Option<(CarKey, Instant)> = None;
+        let mut last_native_key_press: Option<(CarKey, Instant)> = None;
         let mut native_touch_down = false;
-        let mut cp_sel_held = false;
-        let mut cp_back_held = false;
-        let mut cp_dx_held: i8 = 0;
-        let mut cp_dy_held: i8 = 0;
 
         // Zero-copy CODA960 DMABUF overlay state (3-frame VSYNC-paced FIFO — preserves burst motion!)
         let mut dmabuf_stream_live = false;
@@ -287,7 +514,7 @@ pub fn run_cmu_supervisor() {
             last_frame = now;
 
             let elapsed = boot_t.elapsed().as_secs() as u32;
-            let rev_hw = ui_telem.reverse_engaged.load(Ordering::Relaxed)
+            let mut rev_hw = ui_telem.reverse_engaged.load(Ordering::Relaxed)
                 || rev_override.load(Ordering::Relaxed);
 
             // 5a. Drain all pending CODA960 DMABUF video IPC messages into a 3-frame VSYNC-paced FIFO
@@ -390,6 +617,16 @@ pub fn run_cmu_supervisor() {
             }
             was_carplay_live = carplay_live;
 
+            // Synchronize live CarPlay gate BEFORE draining interactive events so hardware
+            // Reverse preemption or CarPlay disconnect immediately releases any held keys!
+            sync_carplay_hid_live(
+                !rev_hw && matches!(active_view, ActiveView::CarPlay) && carplay_live,
+                &in_live_carplay_flag,
+                &carplay_hid,
+                hid_sock.as_ref(),
+                &ui_rec,
+            );
+
             // Drain hardware VIP Commander Knob events into unified UI queue
             if let Ok(mut vip_q) = ui_telem.input_queue.lock() {
                 while let Some(inp) = vip_q.pop_front() {
@@ -431,6 +668,14 @@ pub fn run_cmu_supervisor() {
                     }
                     UiEvent::SetReverseOverride(on) => {
                         rev_override.store(on, Ordering::Relaxed);
+                        rev_hw = ui_telem.reverse_engaged.load(Ordering::Relaxed) || on;
+                        sync_carplay_hid_live(
+                            !rev_hw && matches!(active_view, ActiveView::CarPlay) && carplay_live,
+                            &in_live_carplay_flag,
+                            &carplay_hid,
+                            hid_sock.as_ref(),
+                            &ui_rec,
+                        );
                     }
                     UiEvent::SetRadioMode(on) => {
                         radio_mode = on;
@@ -438,6 +683,13 @@ pub fn run_cmu_supervisor() {
                             audio_player.stop();
                         }
                         active_view = ActiveView::Entertainment;
+                        sync_carplay_hid_live(
+                            false,
+                            &in_live_carplay_flag,
+                            &carplay_hid,
+                            hid_sock.as_ref(),
+                            &ui_rec,
+                        );
                         if on {
                             emit_hal_command(
                                 boot_t.elapsed().as_millis() as u64,
@@ -457,6 +709,13 @@ pub fn run_cmu_supervisor() {
                             settings_idx = SettingsTab::ALL.iter().position(|x| *x == tab).unwrap_or(0);
                         }
                         active_view = v;
+                        sync_carplay_hid_live(
+                            !rev_hw && matches!(active_view, ActiveView::CarPlay) && carplay_live,
+                            &in_live_carplay_flag,
+                            &carplay_hid,
+                            hid_sock.as_ref(),
+                            &ui_rec,
+                        );
                         if page_changed {
                             motion.trigger_transition();
                         }
@@ -468,18 +727,13 @@ pub fn run_cmu_supervisor() {
                         }
                     }
                     UiEvent::Knob(delta) => {
-                        if matches!(active_view, ActiveView::CarPlay) && carplay_live {
-                            let step = delta.signum();
-                            let count = (delta as i32).abs().min(8);
-                            for _ in 0..count {
-                                input::send_carplay_hid(
-                                    hid_sock.as_ref(),
-                                    &format!(
-                                        "K {} {} 0 {cp_dx_held} {cp_dy_held} {step}",
-                                        i32::from(cp_sel_held),
-                                        i32::from(cp_back_held)
-                                    ),
-                                );
+                        if !rev_hw && matches!(active_view, ActiveView::CarPlay) && carplay_live {
+                            if let Ok(st) = carplay_hid.lock()
+                                && let Some((report, count)) = st.handle_rotary(i32::from(delta))
+                            {
+                                for _ in 0..count {
+                                    emit_carplay_hid_report(hid_sock.as_ref(), &ui_rec, report);
+                                }
                             }
                         } else {
                             match active_view {
@@ -531,57 +785,41 @@ pub fn run_cmu_supervisor() {
                         }
                     }
                     UiEvent::Key { key, pressed } => {
-                        if pressed {
-                            if let Some((prev_k, prev_t)) = last_key_press
+                        if key == CarKey::Home && pressed {
+                            if let Some((prev_k, prev_t)) = last_native_key_press
                                 && prev_k == key
-                                && prev_t.elapsed() < Duration::from_millis(40)
+                                && prev_t.elapsed() < CARPLAY_KEY_DEBOUNCE
                             {
                                 continue;
                             }
-                            last_key_press = Some((key, Instant::now()));
-                        }
-                        if key == CarKey::Home && pressed {
-                            if cp_sel_held || cp_back_held || cp_dx_held != 0 || cp_dy_held != 0 {
-                                cp_sel_held = false;
-                                cp_back_held = false;
-                                cp_dx_held = 0;
-                                cp_dy_held = 0;
-                                if carplay_live {
-                                    input::send_carplay_hid(hid_sock.as_ref(), "K 0 0 0 0 0 0");
-                                }
-                            }
+                            last_native_key_press = Some((key, Instant::now()));
                             active_view = ActiveView::Home(HomeTile::ALL[home_idx]);
+                            sync_carplay_hid_live(
+                                false,
+                                &in_live_carplay_flag,
+                                &carplay_hid,
+                                hid_sock.as_ref(),
+                                &ui_rec,
+                            );
                             motion.trigger_transition();
-                        } else if matches!(active_view, ActiveView::CarPlay) && carplay_live {
-                            let mut changed = true;
-                            match key {
-                                CarKey::CommanderPush => cp_sel_held = pressed,
-                                CarKey::Back => cp_back_held = pressed,
-                                CarKey::CommanderLeft => {
-                                    cp_dx_held = if pressed { -127 } else { 0 };
-                                }
-                                CarKey::CommanderRight => {
-                                    cp_dx_held = if pressed { 127 } else { 0 };
-                                }
-                                CarKey::CommanderUp => {
-                                    cp_dy_held = if pressed { -127 } else { 0 };
-                                }
-                                CarKey::CommanderDown => {
-                                    cp_dy_held = if pressed { 127 } else { 0 };
-                                }
-                                _ => changed = false,
-                            }
-                            if changed {
-                                input::send_carplay_hid(
-                                    hid_sock.as_ref(),
-                                    &format!(
-                                        "K {} {} 0 {cp_dx_held} {cp_dy_held} 0",
-                                        i32::from(cp_sel_held),
-                                        i32::from(cp_back_held)
-                                    ),
-                                );
+                        } else if !rev_hw
+                            && matches!(active_view, ActiveView::CarPlay)
+                            && carplay_live
+                        {
+                            if let Ok(mut st) = carplay_hid.lock()
+                                && let CarPlayKeyResult::Send(report) =
+                                    st.handle_key(key, pressed, Instant::now())
+                            {
+                                emit_carplay_hid_report(hid_sock.as_ref(), &ui_rec, report);
                             }
                         } else if pressed {
+                            if let Some((prev_k, prev_t)) = last_native_key_press
+                                && prev_k == key
+                                && prev_t.elapsed() < CARPLAY_KEY_DEBOUNCE
+                            {
+                                continue;
+                            }
+                            last_native_key_press = Some((key, Instant::now()));
                             match key {
                                 CarKey::Back => {
                                     active_view = ActiveView::Home(HomeTile::ALL[home_idx]);
@@ -598,6 +836,15 @@ pub fn run_cmu_supervisor() {
                                                 ActiveView::Settings(SettingsTab::ALL[settings_idx])
                                             }
                                         };
+                                        sync_carplay_hid_live(
+                                            !rev_hw
+                                                && matches!(active_view, ActiveView::CarPlay)
+                                                && carplay_live,
+                                            &in_live_carplay_flag,
+                                            &carplay_hid,
+                                            hid_sock.as_ref(),
+                                            &ui_rec,
+                                        );
                                         motion.trigger_transition();
                                         if matches!(active_view, ActiveView::CarPlay) && carplay_live {
                                             if audio_player.is_playing() {
@@ -673,7 +920,7 @@ pub fn run_cmu_supervisor() {
                         }
                     }
                     UiEvent::Touch { down, x, y } => {
-                        if matches!(active_view, ActiveView::CarPlay) && carplay_live {
+                        if !rev_hw && matches!(active_view, ActiveView::CarPlay) && carplay_live {
                             native_touch_down = false;
                             input::send_carplay_hid(
                                 hid_sock.as_ref(),
@@ -729,6 +976,15 @@ pub fn run_cmu_supervisor() {
                                             }
                                         };
                                         motion.trigger_transition();
+                                        sync_carplay_hid_live(
+                                            !rev_hw
+                                                && matches!(active_view, ActiveView::CarPlay)
+                                                && carplay_live,
+                                            &in_live_carplay_flag,
+                                            &carplay_hid,
+                                            hid_sock.as_ref(),
+                                            &ui_rec,
+                                        );
                                         if matches!(active_view, ActiveView::CarPlay) && carplay_live {
                                             if audio_player.is_playing() {
                                                 audio_player.stop();
@@ -810,7 +1066,13 @@ pub fn run_cmu_supervisor() {
             }
 
             let in_live_carplay = matches!(rendered_view, ActiveView::CarPlay) && carplay_live;
-            in_live_carplay_flag.store(in_live_carplay, Ordering::Relaxed);
+            sync_carplay_hid_live(
+                in_live_carplay,
+                &in_live_carplay_flag,
+                &carplay_hid,
+                hid_sock.as_ref(),
+                &ui_rec,
+            );
             // Never let legacy SHM decoder touch /dev/mem directly when DRM owns display!
             if let Some(r) = proj_reader.as_ref() {
                 r.set_direct_fb(false);
@@ -1036,4 +1298,352 @@ pub fn run_cmu_supervisor() {
     });
 
     let _ = vip_handle.join();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use greenlight_hal::RotaryId;
+
+    #[test]
+    fn vip_fastpath_and_ui_path_send_full_127_dpad_and_preserve_held_on_rotary() {
+        let live_flag = AtomicBool::new(true);
+        let state = Mutex::new(CarPlayHidState::default());
+        assert_eq!(state.lock().unwrap().set_live(true), None);
+        let t0 = Instant::now();
+
+        // VIP fast-path presses CommanderRight -> full +127 deflection (not +1!)
+        let act = process_vip_carplay_fastpath(
+            &InputEvent::Button {
+                key: CarKey::CommanderRight,
+                pressed: true,
+            },
+            &live_flag,
+            false,
+            &state,
+            t0,
+        );
+        assert_eq!(
+            act,
+            VipFastPathAction::Emit {
+                report: CarPlayHidReport {
+                    sel: false,
+                    back: false,
+                    home: false,
+                    dx: 127,
+                    dy: 0,
+                    wheel: 0,
+                },
+                count: 1,
+            }
+        );
+        if let VipFastPathAction::Emit { report, .. } = act {
+            assert_eq!(report.format_wire(), "K 0 0 0 127 0 0");
+        }
+
+        // VIP fast-path presses CommanderPush simultaneously -> both sel=1 and dx=127 held!
+        let act2 = process_vip_carplay_fastpath(
+            &InputEvent::Button {
+                key: CarKey::CommanderPush,
+                pressed: true,
+            },
+            &live_flag,
+            false,
+            &state,
+            t0 + Duration::from_millis(5),
+        );
+        assert_eq!(
+            act2,
+            VipFastPathAction::Emit {
+                report: CarPlayHidReport {
+                    sel: true,
+                    back: false,
+                    home: false,
+                    dx: 127,
+                    dy: 0,
+                    wheel: 0,
+                },
+                count: 1,
+            }
+        );
+
+        // VIP fast-path rotary spin (+3 detents) preserves BOTH sel=1 and dx=127 (never K 0 0 0 0 0 1!)
+        let rot = process_vip_carplay_fastpath(
+            &InputEvent::Rotary {
+                id: RotaryId::Commander,
+                delta: 3,
+            },
+            &live_flag,
+            false,
+            &state,
+            t0 + Duration::from_millis(10),
+        );
+        assert_eq!(
+            rot,
+            VipFastPathAction::Emit {
+                report: CarPlayHidReport {
+                    sel: true,
+                    back: false,
+                    home: false,
+                    dx: 127,
+                    dy: 0,
+                    wheel: 1,
+                },
+                count: 3,
+            }
+        );
+        if let VipFastPathAction::Emit { report, .. } = rot {
+            assert_eq!(report.format_wire(), "K 1 0 0 127 0 1");
+        }
+
+        // UI slow-path rotary spin (-2 detents) sees the exact same shared held state!
+        let ui_rot = state.lock().unwrap().handle_rotary(-2);
+        assert_eq!(
+            ui_rot,
+            Some((
+                CarPlayHidReport {
+                    sel: true,
+                    back: false,
+                    home: false,
+                    dx: 127,
+                    dy: 0,
+                    wheel: -1,
+                },
+                2
+            ))
+        );
+    }
+
+    #[test]
+    fn opposite_dpad_axis_release_preserves_still_held_direction() {
+        let mut st = CarPlayHidState::default();
+        st.set_live(true);
+        let t0 = Instant::now();
+
+        // Hold Right (+127), then press Left (cancels to 0), then release Left -> Right (+127) restored!
+        assert_eq!(
+            st.handle_key(CarKey::CommanderRight, true, t0),
+            CarPlayKeyResult::Send(CarPlayHidReport {
+                dx: 127,
+                ..CarPlayHidReport::ALL_RELEASED
+            })
+        );
+        assert_eq!(
+            st.handle_key(CarKey::CommanderLeft, true, t0 + Duration::from_millis(5)),
+            CarPlayKeyResult::Send(CarPlayHidReport::ALL_RELEASED)
+        );
+        assert_eq!(
+            st.handle_key(CarKey::CommanderLeft, false, t0 + Duration::from_millis(10)),
+            CarPlayKeyResult::Send(CarPlayHidReport {
+                dx: 127,
+                ..CarPlayHidReport::ALL_RELEASED
+            })
+        );
+        assert_eq!(
+            st.handle_key(CarKey::CommanderRight, false, t0 + Duration::from_millis(15)),
+            CarPlayKeyResult::Send(CarPlayHidReport::ALL_RELEASED)
+        );
+
+        // Same invariant on vertical axis (Up = -127, Down = +127)
+        assert_eq!(
+            st.handle_key(CarKey::CommanderUp, true, t0 + Duration::from_millis(20)),
+            CarPlayKeyResult::Send(CarPlayHidReport {
+                dy: -127,
+                ..CarPlayHidReport::ALL_RELEASED
+            })
+        );
+        assert_eq!(
+            st.handle_key(CarKey::CommanderDown, true, t0 + Duration::from_millis(25)),
+            CarPlayKeyResult::Send(CarPlayHidReport::ALL_RELEASED)
+        );
+        assert_eq!(
+            st.handle_key(CarKey::CommanderDown, false, t0 + Duration::from_millis(30)),
+            CarPlayKeyResult::Send(CarPlayHidReport {
+                dy: -127,
+                ..CarPlayHidReport::ALL_RELEASED
+            })
+        );
+        assert_eq!(
+            st.handle_key(CarKey::CommanderUp, false, t0 + Duration::from_millis(35)),
+            CarPlayKeyResult::Send(CarPlayHidReport::ALL_RELEASED)
+        );
+    }
+
+    #[test]
+    fn falling_edge_on_reverse_setview_or_disconnect_clears_held_and_emits_zero() {
+        let live_flag = AtomicBool::new(true);
+        let state = Mutex::new(CarPlayHidState::default());
+        state.lock().unwrap().set_live(true);
+        let t0 = Instant::now();
+
+        // Hold Back + Down via VIP fast-path
+        assert!(matches!(
+            process_vip_carplay_fastpath(
+                &InputEvent::Button {
+                    key: CarKey::Back,
+                    pressed: true,
+                },
+                &live_flag,
+                false,
+                &state,
+                t0,
+            ),
+            VipFastPathAction::Emit { .. }
+        ));
+        assert!(matches!(
+            process_vip_carplay_fastpath(
+                &InputEvent::Button {
+                    key: CarKey::CommanderDown,
+                    pressed: true,
+                },
+                &live_flag,
+                false,
+                &state,
+                t0 + Duration::from_millis(5),
+            ),
+            VipFastPathAction::Emit { .. }
+        ));
+        assert!(state.lock().unwrap().any_held());
+
+        // Hardware reverse preempts immediately even before UI thread flips flag
+        assert_eq!(
+            process_vip_carplay_fastpath(
+                &InputEvent::Rotary {
+                    id: RotaryId::Commander,
+                    delta: 1,
+                },
+                &live_flag,
+                true,
+                &state,
+                t0 + Duration::from_millis(10),
+            ),
+            VipFastPathAction::PassThrough
+        );
+
+        // Falling edge (Reverse / SetView / disconnect / Home) emits ALL_RELEASED once and clears all state
+        live_flag.store(false, Ordering::Release);
+        assert_eq!(
+            state.lock().unwrap().set_live(false),
+            Some(CarPlayHidReport::ALL_RELEASED)
+        );
+        assert!(!state.lock().unwrap().any_held());
+        // Second falling-edge call when already inactive does not spam extra reports
+        assert_eq!(state.lock().unwrap().set_live(false), None);
+
+        // Re-entering CarPlay starts clean, and a stale release of Back does not emit spurious noise
+        live_flag.store(true, Ordering::Release);
+        assert_eq!(state.lock().unwrap().set_live(true), None);
+        assert_eq!(
+            process_vip_carplay_fastpath(
+                &InputEvent::Button {
+                    key: CarKey::Back,
+                    pressed: false,
+                },
+                &live_flag,
+                false,
+                &state,
+                t0 + Duration::from_millis(60),
+            ),
+            VipFastPathAction::ConsumedNoSend
+        );
+    }
+
+    #[test]
+    fn debounce_and_home_passthrough_shared_across_paths() {
+        let live_flag = AtomicBool::new(true);
+        let state = Mutex::new(CarPlayHidState::default());
+        state.lock().unwrap().set_live(true);
+        let t0 = Instant::now();
+
+        // Home is never consumed by VIP fast-path (must reach UI thread to exit CarPlay!)
+        assert_eq!(
+            process_vip_carplay_fastpath(
+                &InputEvent::Button {
+                    key: CarKey::Home,
+                    pressed: true,
+                },
+                &live_flag,
+                false,
+                &state,
+                t0,
+            ),
+            VipFastPathAction::PassThrough
+        );
+
+        // Press CommanderPush -> Sent
+        assert!(matches!(
+            state
+                .lock()
+                .unwrap()
+                .handle_key(CarKey::CommanderPush, true, t0),
+            CarPlayKeyResult::Send(_)
+        ));
+        // Release at +15ms -> Sent
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .handle_key(CarKey::CommanderPush, false, t0 + Duration::from_millis(15)),
+            CarPlayKeyResult::Send(CarPlayHidReport::ALL_RELEASED)
+        );
+        // Mechanical bounce press at +25ms (<40ms) -> Debounced (consumed, not leaked to UI!)
+        assert_eq!(
+            process_vip_carplay_fastpath(
+                &InputEvent::Button {
+                    key: CarKey::CommanderPush,
+                    pressed: true,
+                },
+                &live_flag,
+                false,
+                &state,
+                t0 + Duration::from_millis(25),
+            ),
+            VipFastPathAction::ConsumedNoSend
+        );
+        // Legitimate new press at +45ms (>=40ms) -> Sent!
+        assert!(matches!(
+            process_vip_carplay_fastpath(
+                &InputEvent::Button {
+                    key: CarKey::CommanderPush,
+                    pressed: true,
+                },
+                &live_flag,
+                false,
+                &state,
+                t0 + Duration::from_millis(45),
+            ),
+            VipFastPathAction::Emit { .. }
+        ));
+    }
+
+    #[test]
+    fn vip_fastpath_holds_hid_mutex_across_emit_callback_for_linearizability() {
+        let live_flag = AtomicBool::new(true);
+        let state = Mutex::new(CarPlayHidState::default());
+        state.lock().unwrap().set_live(true);
+
+        let mut emitted = false;
+        let act = process_vip_carplay_fastpath_with(
+            &InputEvent::Button {
+                key: CarKey::CommanderPush,
+                pressed: true,
+            },
+            &live_flag,
+            false,
+            &state,
+            Instant::now(),
+            |_report, count| {
+                assert_eq!(count, 1);
+                // While `emit` executes, `state` MUST still be locked so `sync_carplay_hid_live(false)`
+                // cannot interleave `"K 0 0 0 0 0 0"` ahead of this press report on the wire!
+                assert!(
+                    state.try_lock().is_err(),
+                    "carplay_hid lock must be held across emit_carplay_hid_report"
+                );
+                emitted = true;
+            },
+        );
+        assert!(emitted);
+        assert!(matches!(act, VipFastPathAction::Emit { .. }));
+    }
 }

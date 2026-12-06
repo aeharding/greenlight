@@ -6,6 +6,7 @@ use greenlight_hal::{CarKey, InputEvent, TouchPhase};
 use greenlight_hal_mazda_gen1::lvds_uart;
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use std::collections::VecDeque;
+use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,10 @@ use std::time::{Duration, Instant};
 
 pub const CARPLAY_HID_ADDR: &str = "127.0.0.1:49876";
 pub const GREENLIGHT_CTL_ADDR: &str = "127.0.0.1:49875";
+/// Non-blocking auto-release hold duration for CLI `select` / `back` commands.
+/// Set above `supervisor.rs`'s 40 ms press debounce window so back-to-back commands
+/// never sit on the debounce edge.
+const CTL_AUTO_RELEASE_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone)]
 pub enum UiEvent {
@@ -232,91 +237,298 @@ pub fn spawn_lvds_touch_thread(
     });
 }
 
+enum ControlAction {
+    Mark(String),
+    Event {
+        ev: UiEvent,
+        auto_release: Option<CarKey>,
+    },
+    Ignore,
+}
+
+fn parse_control_command(line: &str) -> ControlAction {
+    let p: Vec<&str> = line.split_whitespace().collect();
+    if p.is_empty() {
+        return ControlAction::Ignore;
+    }
+    if p[0] == "mark" {
+        let reason = if p.len() >= 2 {
+            p[1..].join("_")
+        } else {
+            "manual_mark".into()
+        };
+        return ControlAction::Mark(reason);
+    }
+    let ev = match p[0] {
+        "knob" if p.len() >= 2 => p[1].parse::<i8>().ok().map(UiEvent::Knob),
+        "select" => Some(UiEvent::Key {
+            key: CarKey::CommanderPush,
+            pressed: true,
+        }),
+        "back" => Some(UiEvent::Key {
+            key: CarKey::Back,
+            pressed: true,
+        }),
+        "home" => Some(UiEvent::Key {
+            key: CarKey::Home,
+            pressed: true,
+        }),
+        "touch" if p.len() >= 4 => {
+            let down = p[1] == "down" || p[1] == "1";
+            let x = p[2].parse::<u16>().unwrap_or(400);
+            let y = p[3].parse::<u16>().unwrap_or(240);
+            Some(UiEvent::Touch { down, x, y })
+        }
+        "brightness" if p.len() >= 2 => p[1].parse::<u16>().ok().map(UiEvent::SetBrightness),
+        "reverse" if p.len() >= 2 => {
+            Some(UiEvent::SetReverseOverride(p[1] == "on" || p[1] == "1"))
+        }
+        "radio" => Some(UiEvent::SetRadioMode(
+            p.get(1).copied() != Some("off") && p.get(1).copied() != Some("0"),
+        )),
+        "view" if p.len() >= 2 => match p[1] {
+            "home" => Some(UiEvent::SetView(ActiveView::Home(HomeTile::CarPlay))),
+            "carplay" => Some(UiEvent::SetView(ActiveView::CarPlay)),
+            "camera" => Some(UiEvent::SetView(ActiveView::BackupCamera)),
+            "entertainment" => Some(UiEvent::SetView(ActiveView::Entertainment)),
+            "navigation" => Some(UiEvent::SetView(ActiveView::Navigation)),
+            "settings" => Some(UiEvent::SetView(ActiveView::Settings(SettingsTab::Display))),
+            _ => None,
+        },
+        _ => None,
+    };
+    let auto_release = match p[0] {
+        "select" => Some(CarKey::CommanderPush),
+        "back" => Some(CarKey::Back),
+        _ => None,
+    };
+    match ev {
+        Some(ev) => ControlAction::Event { ev, auto_release },
+        None => ControlAction::Ignore,
+    }
+}
+
+/// Non-blocking deadline scheduler for delayed CLI `select` / `back` key releases.
+/// Ensures `spawn_control_udp_thread()` never sleeps synchronously while other
+/// urgent UDP commands (`reverse on`, `home`, `touch`, `mark`) may arrive.
+#[derive(Debug, Default)]
+struct AutoReleaseQueue {
+    pending: Vec<(CarKey, Instant)>,
+}
+
+impl AutoReleaseQueue {
+    fn schedule(&mut self, key: CarKey, now: Instant) {
+        let deadline = now + CTL_AUTO_RELEASE_DELAY;
+        if let Some(entry) = self.pending.iter_mut().find(|(k, _)| *k == key) {
+            entry.1 = deadline;
+        } else {
+            self.pending.push((key, deadline));
+        }
+    }
+
+    fn drain_due(&mut self, now: Instant) -> Vec<CarKey> {
+        let mut due = Vec::new();
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].1 <= now {
+                due.push(self.pending.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        due.sort_by_key(|(_, dl)| *dl);
+        due.into_iter().map(|(k, _)| k).collect()
+    }
+
+    fn next_read_timeout(&self, now: Instant) -> Option<Duration> {
+        self.pending
+            .iter()
+            .map(|(_, dl)| dl.saturating_duration_since(now))
+            .min()
+            // Linux rejects `SO_RCVTIMEO` == 0 as "infinite timeout", so clamp to >= 1 ms.
+            .map(|d| d.max(Duration::from_millis(1)))
+    }
+}
+
+fn run_control_udp_loop(
+    sock: UdpSocket,
+    ui_events: Arc<Mutex<VecDeque<UiEvent>>>,
+    stop: Option<Arc<AtomicBool>>,
+) {
+    let rec = FlightEmitter::new("daemon");
+    let mut releases = AutoReleaseQueue::default();
+    let mut buf = [0u8; 256];
+
+    loop {
+        if stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            break;
+        }
+
+        let now = Instant::now();
+        let due = releases.drain_due(now);
+        if !due.is_empty()
+            && let Ok(mut g) = ui_events.lock()
+        {
+            for key in due {
+                g.push_back(UiEvent::Key {
+                    key,
+                    pressed: false,
+                });
+            }
+        }
+
+        // Wait infinitely when idle (0 wakeups), or wake right at the earliest release deadline
+        // (or bounded 20 ms when a test stop flag is attached).
+        let timeout = match (releases.next_read_timeout(now), stop.is_some()) {
+            (Some(t), true) => Some(t.min(Duration::from_millis(20))),
+            (Some(t), false) => Some(t),
+            (None, true) => Some(Duration::from_millis(20)),
+            (None, false) => None,
+        };
+        let _ = sock.set_read_timeout(timeout);
+
+        match sock.recv_from(&mut buf) {
+            Ok((n, _)) => {
+                let line = String::from_utf8_lossy(&buf[..n]);
+                match parse_control_command(&line) {
+                    ControlAction::Mark(reason) => {
+                        println!("GREENLIGHT_FLIGHT_MARK: {reason}");
+                        rec.emit(FlightEvent::Mark {
+                            reason,
+                            manual: true,
+                        });
+                    }
+                    ControlAction::Event { ev, auto_release } => {
+                        let urgent = matches!(
+                            ev,
+                            UiEvent::SetReverseOverride(_)
+                                | UiEvent::Key {
+                                    key: CarKey::Home,
+                                    ..
+                                }
+                                | UiEvent::Key { pressed: false, .. }
+                        );
+                        if let Ok(mut g) = ui_events.lock()
+                            && (g.len() < 128 || urgent)
+                        {
+                            g.push_back(ev);
+                        }
+                        if let Some(key) = auto_release {
+                            releases.schedule(key, Instant::now());
+                        }
+                    }
+                    ControlAction::Ignore => {}
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
+    }
+}
+
 /// Spawn the local UDP control socket (`127.0.0.1:49875`) for bench/CLI UI control.
 pub fn spawn_control_udp_thread(ui_events: Arc<Mutex<VecDeque<UiEvent>>>) {
     thread::spawn(move || {
         let Ok(sock) = UdpSocket::bind(GREENLIGHT_CTL_ADDR) else {
             return;
         };
-        let rec = FlightEmitter::new("daemon");
         println!("GREENLIGHT_CTL_READY: udp://{GREENLIGHT_CTL_ADDR}");
-        let mut buf = [0u8; 256];
-        while let Ok((n, _)) = sock.recv_from(&mut buf) {
-            let line = String::from_utf8_lossy(&buf[..n]);
-            let p: Vec<&str> = line.split_whitespace().collect();
-            if p.is_empty() {
-                continue;
-            }
-            if p[0] == "mark" {
-                let reason = if p.len() >= 2 {
-                    p[1..].join("_")
-                } else {
-                    "manual_mark".into()
-                };
-                println!("GREENLIGHT_FLIGHT_MARK: {reason}");
-                rec.emit(FlightEvent::Mark {
-                    reason,
-                    manual: true,
-                });
-                continue;
-            }
-            let ev = match p[0] {
-                "knob" if p.len() >= 2 => p[1].parse::<i8>().ok().map(UiEvent::Knob),
-                "select" => Some(UiEvent::Key {
-                    key: CarKey::CommanderPush,
-                    pressed: true,
-                }),
-                "back" => Some(UiEvent::Key {
-                    key: CarKey::Back,
-                    pressed: true,
-                }),
-                "home" => Some(UiEvent::Key {
-                    key: CarKey::Home,
-                    pressed: true,
-                }),
-                "touch" if p.len() >= 4 => {
-                    let down = p[1] == "down" || p[1] == "1";
-                    let x = p[2].parse::<u16>().unwrap_or(400);
-                    let y = p[3].parse::<u16>().unwrap_or(240);
-                    Some(UiEvent::Touch { down, x, y })
-                }
-                "brightness" if p.len() >= 2 => p[1].parse::<u16>().ok().map(UiEvent::SetBrightness),
-                "reverse" if p.len() >= 2 => {
-                    Some(UiEvent::SetReverseOverride(p[1] == "on" || p[1] == "1"))
-                }
-                "radio" => Some(UiEvent::SetRadioMode(
-                    p.get(1).copied() != Some("off") && p.get(1).copied() != Some("0"),
-                )),
-                "view" if p.len() >= 2 => match p[1] {
-                    "home" => Some(UiEvent::SetView(ActiveView::Home(HomeTile::CarPlay))),
-                    "carplay" => Some(UiEvent::SetView(ActiveView::CarPlay)),
-                    "camera" => Some(UiEvent::SetView(ActiveView::BackupCamera)),
-                    "entertainment" => Some(UiEvent::SetView(ActiveView::Entertainment)),
-                    "navigation" => Some(UiEvent::SetView(ActiveView::Navigation)),
-                    "settings" => Some(UiEvent::SetView(ActiveView::Settings(SettingsTab::Display))),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let auto_release_key = match p[0] {
-                "select" => Some(CarKey::CommanderPush),
-                "back" => Some(CarKey::Back),
-                _ => None,
-            };
-            if let Some(ev) = ev
-                && let Ok(mut g) = ui_events.lock()
-            {
-                g.push_back(ev);
-            }
-            if let Some(key) = auto_release_key {
-                thread::sleep(Duration::from_millis(40));
-                if let Ok(mut g) = ui_events.lock() {
-                    g.push_back(UiEvent::Key {
-                        key,
-                        pressed: false,
-                    });
-                }
-            }
-        }
+        run_control_udp_loop(sock, ui_events, None);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_release_queue_tracks_deadlines_without_blocking() {
+        let mut q = AutoReleaseQueue::default();
+        let t0 = Instant::now();
+
+        assert_eq!(q.next_read_timeout(t0), None);
+        q.schedule(CarKey::CommanderPush, t0);
+        q.schedule(CarKey::Back, t0 + Duration::from_millis(10));
+
+        assert!(q.drain_due(t0 + Duration::from_millis(49)).is_empty());
+        assert!(q.next_read_timeout(t0 + Duration::from_millis(49)).is_some());
+
+        // At +50ms only CommanderPush is due; Back remains scheduled until +60ms
+        assert_eq!(
+            q.drain_due(t0 + Duration::from_millis(50)),
+            vec![CarKey::CommanderPush]
+        );
+        assert!(q.drain_due(t0 + Duration::from_millis(59)).is_empty());
+        assert_eq!(
+            q.drain_due(t0 + Duration::from_millis(60)),
+            vec![CarKey::Back]
+        );
+        assert_eq!(q.next_read_timeout(t0 + Duration::from_millis(60)), None);
+    }
+
+    #[test]
+    fn udp_control_loop_never_blocks_urgent_commands_during_select_release() {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = sock.local_addr().unwrap();
+        let ui_events: Arc<Mutex<VecDeque<UiEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let ev_bg = Arc::clone(&ui_events);
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || run_control_udp_loop(sock, ev_bg, Some(stop_bg)));
+
+        let client = UdpSocket::bind("127.0.0.1:0").expect("bind client");
+        let t0 = Instant::now();
+        client.send_to(b"select\n", addr).unwrap();
+        client.send_to(b"reverse on\n", addr).unwrap();
+
+        // Wait until both `select` press and `reverse on` arrive — must happen far faster than 40ms!
+        let mut saw_reverse_at = None;
+        for _ in 0..30 {
+            if let Ok(g) = ui_events.lock()
+                && g.iter()
+                    .any(|e| matches!(e, UiEvent::SetReverseOverride(true)))
+            {
+                saw_reverse_at = Some(t0.elapsed());
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let rev_latency = saw_reverse_at.expect("reverse on should arrive promptly");
+        assert!(
+            rev_latency < Duration::from_millis(30),
+            "reverse on was blocked behind select auto-release (took {rev_latency:?})"
+        );
+
+        // Delayed auto-release for CommanderPush must still arrive after ~50ms
+        let mut saw_release = false;
+        for _ in 0..100 {
+            if let Ok(g) = ui_events.lock()
+                && g.iter().any(|e| {
+                    matches!(
+                        e,
+                        UiEvent::Key {
+                            key: CarKey::CommanderPush,
+                            pressed: false
+                        }
+                    )
+                })
+            {
+                saw_release = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(saw_release, "delayed CommanderPush release must fire");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
 }

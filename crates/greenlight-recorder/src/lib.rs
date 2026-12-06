@@ -23,6 +23,15 @@ pub const H264_RING_TOTAL_BYTES: usize = H264_RING_HEADER_BYTES + H264_RING_DATA
 pub const H264_FLAG_IDR: u32 = 1 << 0;
 pub const H264_FLAG_HAS_SPS: u32 = 1 << 1;
 
+/// Nominal incident clip duration before the latest captured frame (20 s).
+pub const H264_CLIP_TARGET_US: u64 = 20_000_000;
+/// Maximum extra backward scan before `cutoff` when looking for an IDR keyframe
+/// (caps total incident clip length at 30 s even if only a session-start IDR exists).
+pub const H264_IDR_LOOKBACK_US: u64 = 10_000_000;
+/// Maximum leading P-frame duration to trim forward to an in-window IDR keyframe.
+/// Late IDRs further into the window do NOT amputate pre-incident footage.
+pub const H264_FORWARD_IDR_TRIM_US: u64 = 3_000_000;
+
 /// Monotonic clock in microseconds (shared across `greenlightd`, `greenlight-vpu`,
 /// `greenlight-carplay-rx`, and `greenlight-recorder`).
 pub fn mono_us() -> u64 {
@@ -444,10 +453,55 @@ pub struct H264RingHeader {
     pub sps_data: [u8; 2048],
 }
 
-/// Snapshot intact H.264 frames from a raw ring buffer byte slice (`header + data`),
-/// returning a playable clip trimmed to start cleanly on the earliest IDR keyframe!
-pub fn snapshot_h264_ring_bytes(buf: &[u8]) -> Option<GlvidClip> {
-    if buf.len() < H264_RING_HEADER_BYTES + 64 {
+#[derive(Debug, Clone, Copy)]
+struct RingFrameSpan {
+    mono_us: u64,
+    seq: u32,
+    flags: u32,
+    data_off: usize,
+    data_len: usize,
+}
+
+struct ParsedRingSnapshot<'a> {
+    width: u16,
+    height: u16,
+    sps_pps: &'a [u8],
+    data: &'a [u8],
+    frames: Vec<RingFrameSpan>,
+}
+
+/// Inspect the 4096-byte ring header and return the minimum byte count (`header + active data`)
+/// needed to snapshot the ring. Before the ring wraps (`write_epoch <= ring_size`), only
+/// `H264_RING_HEADER_BYTES + write_pos` bytes are needed instead of the full 16 MiB ring.
+pub fn h264_ring_snapshot_read_len(hdr: &[u8], file_len: usize) -> Option<usize> {
+    if hdr.len() < 48 || file_len < H264_RING_HEADER_BYTES + 24 {
+        return None;
+    }
+    let magic = u32::from_le_bytes(hdr[0..4].try_into().ok()?);
+    let version = u32::from_le_bytes(hdr[4..8].try_into().ok()?);
+    let ring_size = u32::from_le_bytes(hdr[8..12].try_into().ok()?) as usize;
+    let write_pos = u32::from_le_bytes(hdr[12..16].try_into().ok()?) as usize;
+    let write_epoch = u64::from_le_bytes(hdr[16..24].try_into().ok()?);
+    if magic != H264_RING_MAGIC || version != 1 || ring_size < 64 || write_pos > ring_size {
+        return None;
+    }
+    let need_data = if write_epoch > ring_size as u64 {
+        ring_size
+    } else {
+        write_pos
+    };
+    if need_data < 24 {
+        return None;
+    }
+    let total = H264_RING_HEADER_BYTES.checked_add(need_data)?;
+    if total > file_len || total > H264_RING_TOTAL_BYTES {
+        return None;
+    }
+    Some(total)
+}
+
+fn parse_h264_ring_snapshot(buf: &[u8]) -> Option<ParsedRingSnapshot<'_>> {
+    if buf.len() < H264_RING_HEADER_BYTES {
         return None;
     }
     let magic = u32::from_le_bytes(buf[0..4].try_into().ok()?);
@@ -459,21 +513,24 @@ pub fn snapshot_h264_ring_bytes(buf: &[u8]) -> Option<GlvidClip> {
     let height = u32::from_le_bytes(buf[36..40].try_into().ok()?) as u16;
     let sps_len = (u32::from_le_bytes(buf[40..44].try_into().ok()?) as usize).min(2048);
 
-    if magic != H264_RING_MAGIC || version != 1 || ring_size < 64 {
+    if magic != H264_RING_MAGIC || version != 1 || ring_size < 64 || write_pos > ring_size {
         return None;
     }
     let data = &buf[H264_RING_HEADER_BYTES..];
-    if data.len() < ring_size || write_pos > ring_size {
+    let wrapped = write_epoch > ring_size as u64;
+    if wrapped {
+        if data.len() < ring_size {
+            return None;
+        }
+    } else if data.len() < write_pos {
         return None;
     }
-    let sps_pps = buf[48..48 + sps_len].to_vec();
+    let sps_pps = &buf[48..48 + sps_len];
 
-    // Parse entries from linear segment(s):
-    // If write_epoch > ring_size, the ring has wrapped; scan the old tail first
-    // (skipping a 256 KiB safety guard ahead of write_pos to avoid writer race),
-    // then scan [0 .. write_pos).
-    let mut frames = Vec::new();
-    let parse_range = |mut pos: usize, end: usize, out: &mut Vec<GlvidFrame>| {
+    // Zero-copy index pass over `&buf`: collect lightweight `RingFrameSpan` descriptors
+    // before slicing/copying any H.264 payloads so we never double-allocate the 16 MiB ring!
+    let mut spans = Vec::new();
+    let parse_range = |mut pos: usize, end: usize, out: &mut Vec<RingFrameSpan>| {
         while pos + 24 <= end {
             let emagic = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
             if emagic == H264_WRAP_MAGIC {
@@ -488,60 +545,145 @@ pub fn snapshot_h264_ring_bytes(buf: &[u8]) -> Option<GlvidClip> {
             let mono_us = u64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap());
             let seq = u32::from_le_bytes(data[pos + 16..pos + 20].try_into().unwrap());
             let flags = u32::from_le_bytes(data[pos + 20..pos + 24].try_into().unwrap());
-            let total = (24 + len + 7) & !7;
-            if len == 0 || len > 1024 * 1024 || pos + total > end {
+            if len == 0 || len > 1024 * 1024 {
                 break;
             }
-            out.push(GlvidFrame {
+            let total = (24 + len + 7) & !7;
+            let Some(next_pos) = pos.checked_add(total) else {
+                break;
+            };
+            if next_pos > end {
+                break;
+            }
+            out.push(RingFrameSpan {
                 mono_us,
                 seq,
                 flags,
-                data: data[pos + 24..pos + 24 + len].to_vec(),
+                data_off: pos + 24,
+                data_len: len,
             });
-            pos += total;
+            pos = next_pos;
         }
     };
 
-    if write_epoch > ring_size as u64 {
+    if wrapped {
         let guard = (write_pos + 256 * 1024).min(ring_size);
         let tail_start = (guard + 7) & !7;
         if tail_start < ring_size {
-            parse_range(tail_start, ring_size, &mut frames);
+            parse_range(tail_start, ring_size, &mut spans);
         }
     }
-    parse_range(0, write_pos, &mut frames);
+    parse_range(0, write_pos, &mut spans);
 
     // Ensure strictly increasing sequence numbers across any wrap boundary
-    let mut clean: Vec<GlvidFrame> = Vec::with_capacity(frames.len());
-    for f in frames {
-        if clean.last().is_none_or(|prev| f.seq > prev.seq) {
-            clean.push(f);
+    let mut clean: Vec<RingFrameSpan> = Vec::with_capacity(spans.len());
+    for sp in spans {
+        if clean.last().is_none_or(|prev| sp.seq > prev.seq) {
+            clean.push(sp);
         }
     }
-    // Cap incident clips to the last ~20 seconds (or last IDR <= 20s) so SD dumps stay fast
-    // (~2-6 MiB) and never stall CarPlay I/O during real-car drives!
+
+    // Cap incident clips to the last ~20 s (with at most 10 s backward IDR lookback -> 30 s hard
+    // max) so a single session-start IDR from minutes ago NEVER bypasses the cap and dumps 16 MiB!
+    let mut start_idx = 0usize;
     if let Some(last_ts) = clean.last().map(|f| f.mono_us) {
-        let cutoff = last_ts.saturating_sub(20_000_000);
+        let cutoff = last_ts.saturating_sub(H264_CLIP_TARGET_US);
+        let earliest_idr = cutoff.saturating_sub(H264_IDR_LOOKBACK_US);
         if let Some(cut_idx) = clean.iter().position(|f| f.mono_us >= cutoff) {
-            // If an IDR exists at or right before cut_idx, start there for clean keyframe decode
-            let start_idx = clean[..=cut_idx]
-                .iter()
-                .rposition(|f| (f.flags & H264_FLAG_IDR) != 0)
-                .unwrap_or(cut_idx);
-            if start_idx > 0 {
-                clean.drain(..start_idx);
+            let mut found_idr = None;
+            for idx in (0..=cut_idx).rev() {
+                let f = clean[idx];
+                if f.mono_us < earliest_idr {
+                    break;
+                }
+                if (f.flags & H264_FLAG_IDR) != 0 {
+                    found_idr = Some(idx);
+                    break;
+                }
             }
+            start_idx = found_idr.unwrap_or(cut_idx);
         }
     }
-    // Trim leading non-IDR P-frames only when an IDR exists within the window!
-    if let Some(first_idr) = clean.iter().position(|f| (f.flags & H264_FLAG_IDR) != 0) {
-        clean.drain(..first_idr);
+
+    // Only trim leading P-frames forward to an in-window IDR if that IDR arrives within the
+    // first 3 s of the kept window; otherwise preserve pre-incident P-frames (decodable with
+    // `-flags2 +showall`) instead of amputating footage right before the trigger!
+    if let Some(window_start_ts) = clean.get(start_idx).map(|f| f.mono_us) {
+        let max_trim_ts = window_start_ts.saturating_add(H264_FORWARD_IDR_TRIM_US);
+        if let Some(rel_idr) = clean[start_idx..]
+            .iter()
+            .take_while(|f| f.mono_us <= max_trim_ts)
+            .position(|f| (f.flags & H264_FLAG_IDR) != 0)
+        {
+            start_idx += rel_idr;
+        }
     }
-    Some(GlvidClip {
+
+    if start_idx > 0 {
+        clean.drain(..start_idx);
+    }
+
+    Some(ParsedRingSnapshot {
         width: if width == 0 { 800 } else { width },
         height: if height == 0 { 480 } else { height },
         sps_pps,
+        data,
         frames: clean,
+    })
+}
+
+/// Stream a bounded 20–30 s `.glvid` snapshot directly from `&buf` to `w` with ZERO
+/// per-frame payload cloning. Returns `Ok(Some((frame_count, payload_bytes)))` when frames
+/// were written, or `Ok(None)` if the ring header is invalid or empty.
+pub fn write_h264_ring_snapshot<W: Write>(
+    buf: &[u8],
+    mut w: W,
+) -> io::Result<Option<(usize, usize)>> {
+    let Some(parsed) = parse_h264_ring_snapshot(buf) else {
+        return Ok(None);
+    };
+    if parsed.frames.is_empty() {
+        return Ok(None);
+    }
+    w.write_all(&GLVID_FILE_MAGIC)?;
+    w.write_all(&parsed.width.to_le_bytes())?;
+    w.write_all(&parsed.height.to_le_bytes())?;
+    w.write_all(&(parsed.sps_pps.len() as u32).to_le_bytes())?;
+    w.write_all(parsed.sps_pps)?;
+
+    let mut total_bytes = 0usize;
+    for sp in &parsed.frames {
+        let payload = &parsed.data[sp.data_off..sp.data_off + sp.data_len];
+        w.write_all(&sp.mono_us.to_le_bytes())?;
+        w.write_all(&sp.seq.to_le_bytes())?;
+        w.write_all(&sp.flags.to_le_bytes())?;
+        w.write_all(&(payload.len() as u32).to_le_bytes())?;
+        w.write_all(payload)?;
+        total_bytes += payload.len();
+    }
+    w.flush()?;
+    Ok(Some((parsed.frames.len(), total_bytes)))
+}
+
+/// Snapshot intact H.264 frames from a raw ring buffer byte slice (`header + data`),
+/// returning a bounded 20–30 s clip without cloning discarded frames' payloads!
+pub fn snapshot_h264_ring_bytes(buf: &[u8]) -> Option<GlvidClip> {
+    let parsed = parse_h264_ring_snapshot(buf)?;
+    let frames = parsed
+        .frames
+        .iter()
+        .map(|sp| GlvidFrame {
+            mono_us: sp.mono_us,
+            seq: sp.seq,
+            flags: sp.flags,
+            data: parsed.data[sp.data_off..sp.data_off + sp.data_len].to_vec(),
+        })
+        .collect();
+    Some(GlvidClip {
+        width: parsed.width,
+        height: parsed.height,
+        sps_pps: parsed.sps_pps.to_vec(),
+        frames,
     })
 }
 
@@ -758,5 +900,219 @@ mod tests {
             },
         };
         assert!(ok.anomaly_trigger().is_none());
+    }
+
+    fn build_synthetic_ring(ring_size: usize, frames: &[(u32, u64, u32)]) -> Vec<u8> {
+        let mut buf = vec![0u8; H264_RING_HEADER_BYTES + ring_size];
+        let sps = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1e];
+        buf[0..4].copy_from_slice(&H264_RING_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&(ring_size as u32).to_le_bytes());
+        buf[32..36].copy_from_slice(&800u32.to_le_bytes());
+        buf[36..40].copy_from_slice(&480u32.to_le_bytes());
+        buf[40..44].copy_from_slice(&(sps.len() as u32).to_le_bytes());
+        buf[48..48 + sps.len()].copy_from_slice(&sps);
+
+        let mut pos = 0usize;
+        for &(seq, mono_us, flags) in frames {
+            let payload = if (flags & H264_FLAG_IDR) != 0 {
+                [0, 0, 0, 1, 0x65, (seq & 0xff) as u8]
+            } else {
+                [0, 0, 0, 1, 0x41, (seq & 0xff) as u8]
+            };
+            let off = H264_RING_HEADER_BYTES + pos;
+            buf[off..off + 4].copy_from_slice(&H264_ENTRY_MAGIC.to_le_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf[off + 8..off + 16].copy_from_slice(&mono_us.to_le_bytes());
+            buf[off + 16..off + 20].copy_from_slice(&seq.to_le_bytes());
+            buf[off + 20..off + 24].copy_from_slice(&flags.to_le_bytes());
+            buf[off + 24..off + 24 + payload.len()].copy_from_slice(&payload);
+            pos += (24 + payload.len() + 7) & !7;
+        }
+        buf[12..16].copy_from_slice(&(pos as u32).to_le_bytes());
+        buf[16..24].copy_from_slice(&(pos as u64).to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn ring_snapshot_caps_clip_when_only_session_start_idr_exists() {
+        // 120 seconds at 1 fps: ONLY frame 0 (t=0s) is an IDR; all others are P-frames.
+        // Previously unbounded rposition(IDR) returned all 121 frames (bypassing the 20s cap!).
+        let frames: Vec<(u32, u64, u32)> = (0..=120u32)
+            .map(|s| {
+                let flags = if s == 0 { H264_FLAG_IDR } else { 0 };
+                (s + 1, u64::from(s) * 1_000_000, flags)
+            })
+            .collect();
+        let buf = build_synthetic_ring(64 * 1024, &frames);
+
+        let clip = snapshot_h264_ring_bytes(&buf).expect("snapshot");
+        // Must start at cutoff (t = 100s), NOT jump back to session-start IDR at t = 0s!
+        assert_eq!(clip.frames.first().unwrap().mono_us, 100_000_000);
+        assert_eq!(clip.frames.last().unwrap().mono_us, 120_000_000);
+        assert_eq!(clip.frames.len(), 21);
+
+        // Zero-clone streaming writer produces byte-identical GLVID output
+        let mut streamed = Vec::new();
+        let (cnt, bytes) = write_h264_ring_snapshot(&buf, &mut streamed)
+            .unwrap()
+            .expect("streamed");
+        assert_eq!(cnt, clip.frames.len());
+        assert_eq!(bytes, clip.frames.len() * 6);
+        assert_eq!(read_glvid(streamed.as_slice()).unwrap(), clip);
+    }
+
+    #[test]
+    fn ring_snapshot_uses_recent_idr_within_10s_lookback_but_caps_at_30s() {
+        // IDR at t=0s and t=94s (6s before 100s cutoff, within 10s lookback) -> starts at t=94s!
+        let frames: Vec<(u32, u64, u32)> = (0..=120u32)
+            .map(|s| {
+                let flags = if s == 0 || s == 94 { H264_FLAG_IDR } else { 0 };
+                (s + 1, u64::from(s) * 1_000_000, flags)
+            })
+            .collect();
+        let buf = build_synthetic_ring(64 * 1024, &frames);
+        let clip = snapshot_h264_ring_bytes(&buf).expect("snapshot");
+        assert_eq!(clip.frames.first().unwrap().mono_us, 94_000_000);
+        assert_eq!(clip.frames.first().unwrap().flags & H264_FLAG_IDR, H264_FLAG_IDR);
+        assert_eq!(clip.frames.last().unwrap().mono_us, 120_000_000);
+
+        // IDR at t=89s (11s before 100s cutoff, OUTSIDE 10s lookback) -> stays capped at t=100s!
+        let frames_old: Vec<(u32, u64, u32)> = (0..=120u32)
+            .map(|s| {
+                let flags = if s == 89 { H264_FLAG_IDR } else { 0 };
+                (s + 1, u64::from(s) * 1_000_000, flags)
+            })
+            .collect();
+        let buf_old = build_synthetic_ring(64 * 1024, &frames_old);
+        let clip_old = snapshot_h264_ring_bytes(&buf_old).expect("snapshot");
+        assert_eq!(clip_old.frames.first().unwrap().mono_us, 100_000_000);
+        assert_eq!(clip_old.frames.last().unwrap().mono_us, 120_000_000);
+    }
+
+    #[test]
+    fn ring_snapshot_preserves_pre_incident_p_frames_when_late_idr_arrives() {
+        // Wrapped ring with P-frames from t=40s..58s and a late IDR at t=58s (2s before dump).
+        // Must NOT amputate 40s..58s!
+        let frames: Vec<(u32, u64, u32)> = (40..=60u32)
+            .map(|s| {
+                let flags = if s == 58 { H264_FLAG_IDR } else { 0 };
+                (s, u64::from(s) * 1_000_000, flags)
+            })
+            .collect();
+        let buf = build_synthetic_ring(64 * 1024, &frames);
+        let clip = snapshot_h264_ring_bytes(&buf).expect("snapshot");
+        assert_eq!(clip.frames.first().unwrap().mono_us, 40_000_000);
+        assert_eq!(clip.frames.last().unwrap().mono_us, 60_000_000);
+        assert_eq!(clip.frames.len(), 21);
+
+        // Conversely, an early IDR at t=42s (2s into the 40s..60s window, <=3s) trims cleanly to t=42s!
+        let frames_early: Vec<(u32, u64, u32)> = (40..=60u32)
+            .map(|s| {
+                let flags = if s == 42 { H264_FLAG_IDR } else { 0 };
+                (s, u64::from(s) * 1_000_000, flags)
+            })
+            .collect();
+        let buf_early = build_synthetic_ring(64 * 1024, &frames_early);
+        let clip_early = snapshot_h264_ring_bytes(&buf_early).expect("snapshot");
+        assert_eq!(clip_early.frames.first().unwrap().mono_us, 42_000_000);
+        assert_eq!(clip_early.frames.last().unwrap().mono_us, 60_000_000);
+    }
+
+    #[test]
+    fn ring_snapshot_active_read_len_avoids_reading_unused_tail_before_wrap() {
+        let frames = vec![(1, 1_000_000, H264_FLAG_IDR), (2, 2_000_000, 0)];
+        let full_buf = build_synthetic_ring(64 * 1024, &frames);
+        let read_len =
+            h264_ring_snapshot_read_len(&full_buf[..H264_RING_HEADER_BYTES], full_buf.len())
+                .expect("read_len");
+        assert!(read_len < H264_RING_HEADER_BYTES + 256);
+
+        // Snapshotting the truncated active-only buffer works identically without allocating 64 KiB!
+        let clip = snapshot_h264_ring_bytes(&full_buf[..read_len]).expect("partial snapshot");
+        assert_eq!(clip.frames.len(), 2);
+        assert_eq!(clip.frames[0].seq, 1);
+        assert_eq!(clip.frames[1].seq, 2);
+    }
+
+    #[test]
+    fn ring_snapshot_wrapped_ring_streams_in_seq_order_and_respects_cap() {
+        // Construct a wrapped ring larger than the 256 KiB guard window (512 KiB data)
+        let ring_size = 512 * 1024usize;
+        let mut buf = vec![0u8; H264_RING_HEADER_BYTES + ring_size];
+        let sps = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1e];
+        buf[0..4].copy_from_slice(&H264_RING_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&(ring_size as u32).to_le_bytes());
+        buf[32..36].copy_from_slice(&800u32.to_le_bytes());
+        buf[36..40].copy_from_slice(&480u32.to_le_bytes());
+        buf[40..44].copy_from_slice(&(sps.len() as u32).to_le_bytes());
+        buf[48..48 + sps.len()].copy_from_slice(&sps);
+
+        let write_at = |buf: &mut [u8], pos: &mut usize, seq: u32, mono_us: u64, flags: u32| {
+            let payload = [0, 0, 0, 1, if flags != 0 { 0x65 } else { 0x41 }, (seq & 0xff) as u8];
+            let off = H264_RING_HEADER_BYTES + *pos;
+            buf[off..off + 4].copy_from_slice(&H264_ENTRY_MAGIC.to_le_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf[off + 8..off + 16].copy_from_slice(&mono_us.to_le_bytes());
+            buf[off + 16..off + 20].copy_from_slice(&seq.to_le_bytes());
+            buf[off + 20..off + 24].copy_from_slice(&flags.to_le_bytes());
+            buf[off + 24..off + 24 + payload.len()].copy_from_slice(&payload);
+            *pos += (24 + payload.len() + 7) & !7;
+        };
+
+        // Older tail segment after the 256 KiB guard (starting at 300 KiB):
+        // seq 10 at t=5s (IDR, outside 30s cap), seq 11 at t=45s (P), seq 12 at t=50s (P)
+        let mut tail_pos = 300 * 1024usize;
+        write_at(&mut buf, &mut tail_pos, 10, 5_000_000, H264_FLAG_IDR);
+        write_at(&mut buf, &mut tail_pos, 11, 45_000_000, 0);
+        write_at(&mut buf, &mut tail_pos, 12, 50_000_000, 0);
+        // Wrap sentinel at end of tail
+        let wrap_off = H264_RING_HEADER_BYTES + tail_pos;
+        buf[wrap_off..wrap_off + 4].copy_from_slice(&H264_WRAP_MAGIC.to_le_bytes());
+
+        // Newer wrapped head segment [0..write_pos):
+        // seq 13 at t=55s (P), seq 14 at t=60s (P), seq 15 at t=62s (IDR, late!), seq 16 at t=64s (P)
+        let mut head_pos = 0usize;
+        write_at(&mut buf, &mut head_pos, 13, 55_000_000, 0);
+        write_at(&mut buf, &mut head_pos, 14, 60_000_000, 0);
+        write_at(&mut buf, &mut head_pos, 15, 62_000_000, H264_FLAG_IDR);
+        write_at(&mut buf, &mut head_pos, 16, 64_000_000, 0);
+
+        buf[12..16].copy_from_slice(&(head_pos as u32).to_le_bytes());
+        buf[16..24].copy_from_slice(&((ring_size + head_pos) as u64).to_le_bytes());
+
+        assert_eq!(
+            h264_ring_snapshot_read_len(&buf[..H264_RING_HEADER_BYTES], buf.len()),
+            Some(H264_RING_HEADER_BYTES + ring_size)
+        );
+
+        let mut streamed = Vec::new();
+        let (cnt, _) = write_h264_ring_snapshot(&buf, &mut streamed)
+            .unwrap()
+            .expect("wrapped snapshot");
+        let clip = read_glvid(streamed.as_slice()).unwrap();
+        // last_ts = 64s -> cutoff = 44s, earliest_idr = 34s -> drops t=5s IDR, preserves 45s..64s
+        // despite late IDR at 62s!
+        let seqs: Vec<u32> = clip.frames.iter().map(|f| f.seq).collect();
+        assert_eq!(cnt, 6);
+        assert_eq!(seqs, vec![11, 12, 13, 14, 15, 16]);
+    }
+
+    #[test]
+    fn ring_snapshot_tolerates_corrupt_huge_frame_len_without_overflow() {
+        let mut buf = build_synthetic_ring(1024, &[(1, 1_000_000, H264_FLAG_IDR)]);
+        // Append a corrupt entry right after frame 1 with len = 0xFFFF_FFF0 (would overflow 32-bit `24 + len + 7`)
+        let write_pos = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
+        let off = H264_RING_HEADER_BYTES + write_pos;
+        buf[off..off + 4].copy_from_slice(&H264_ENTRY_MAGIC.to_le_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        let new_pos = write_pos + 32;
+        buf[12..16].copy_from_slice(&(new_pos as u32).to_le_bytes());
+        buf[16..24].copy_from_slice(&(new_pos as u64).to_le_bytes());
+
+        let clip = snapshot_h264_ring_bytes(&buf).expect("should keep valid frame 1 cleanly");
+        assert_eq!(clip.frames.len(), 1);
+        assert_eq!(clip.frames[0].seq, 1);
     }
 }

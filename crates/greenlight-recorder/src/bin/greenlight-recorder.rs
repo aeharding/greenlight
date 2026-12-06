@@ -25,20 +25,22 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod linux_daemon {
     use greenlight_recorder::{
-        FLIGHTREC_SOCK_PATH, FlightEvent, FlightRecord, GlrecWriter, H264_RING_SHM_PATH,
-        H264_RING_TOTAL_BYTES, mono_us, snapshot_h264_ring_bytes, write_glvid,
+        FLIGHTREC_SOCK_PATH, FlightEvent, FlightRecord, GlrecWriter, H264_RING_HEADER_BYTES,
+        H264_RING_SHM_PATH, H264_RING_TOTAL_BYTES, h264_ring_snapshot_read_len, mono_us,
+        write_h264_ring_snapshot,
     };
     use std::collections::VecDeque;
     use std::fs::{self, File, OpenOptions};
-    use std::io::{Read, Write};
+    use std::io::{BufWriter, Read, Write};
     use std::net::{TcpStream, UdpSocket};
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::UnixDatagram;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, SyncSender, TrySendError};
     use std::sync::{Arc, Mutex};
-    use std::thread;
+    use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     const MAX_RING_EVENTS: usize = 16_000;
@@ -46,6 +48,7 @@ mod linux_daemon {
     const INCIDENTS_QUOTA_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB pinned incidents
     const AUTO_COOLDOWN_SECS: u64 = 60;
     const POST_TRIGGER_SECS: u64 = 4;
+    const FINALIZE_QUEUE_DEPTH: usize = 4;
 
     static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -59,6 +62,19 @@ mod linux_daemon {
         manual: bool,
         trigger_ts_us: u64,
         finalize_at: Instant,
+    }
+
+    struct FinalizeJob {
+        id: String,
+        boot_id: String,
+        reason: String,
+        manual: bool,
+        trigger_ts_us: u64,
+        incidents_dir: PathBuf,
+        ring_shm_path: PathBuf,
+        collector_host: Option<String>,
+        capture_sys_snapshot: bool,
+        events: Vec<Arc<[u8]>>,
     }
 
     fn is_removable_block(dev_name: &str) -> bool {
@@ -265,23 +281,105 @@ mod linux_daemon {
         out
     }
 
-    fn snapshot_h264_ring_to_file(dst: &Path) -> Option<(usize, usize)> {
-        let mut f = File::open(H264_RING_SHM_PATH).ok()?;
+    fn snapshot_h264_ring_to_file_from(src: &Path, dst: &Path) -> Option<(usize, usize)> {
+        let mut f = File::open(src).ok()?;
         let md = f.metadata().ok()?;
-        let sz = (md.len() as usize).min(H264_RING_TOTAL_BYTES);
-        if sz < 4096 + 64 {
+        let file_len = (md.len() as usize).min(H264_RING_TOTAL_BYTES);
+        if file_len < H264_RING_HEADER_BYTES + 24 {
             return None;
         }
-        let mut buf = vec![0u8; sz];
-        f.read_exact(&mut buf).ok()?;
-        let clip = snapshot_h264_ring_bytes(&buf)?;
-        if clip.frames.is_empty() {
-            return None;
-        }
-        let total_bytes: usize = clip.frames.iter().map(|fr| fr.data.len()).sum();
+        // Read only the 4 KiB header first so unwrapped rings allocate only active bytes
+        // (`4 KiB + write_pos`) instead of blindly allocating the full 16 MiB ring.
+        let mut hdr = [0u8; H264_RING_HEADER_BYTES];
+        f.read_exact(&mut hdr).ok()?;
+        let read_len = h264_ring_snapshot_read_len(&hdr, file_len)?;
+        let mut buf = vec![0u8; read_len];
+        buf[..H264_RING_HEADER_BYTES].copy_from_slice(&hdr);
+        f.read_exact(&mut buf[H264_RING_HEADER_BYTES..]).ok()?;
+
+        // Stream directly from `&buf` into a buffered writer with ZERO per-frame cloning
+        // (eliminating the ~32 MiB double-copy RAM spike on 1 GiB CMU).
         let out_f = File::create(dst).ok()?;
-        write_glvid(out_f, clip.width, clip.height, &clip.sps_pps, &clip.frames).ok()?;
-        Some((clip.frames.len(), total_bytes))
+        let mut bw = BufWriter::with_capacity(64 * 1024, out_f);
+        match write_h264_ring_snapshot(&buf, &mut bw) {
+            Ok(Some(stats)) => {
+                if let Ok(inner) = bw.into_inner() {
+                    let _ = inner.sync_data();
+                }
+                Some(stats)
+            }
+            _ => {
+                drop(bw);
+                let _ = fs::remove_file(dst);
+                None
+            }
+        }
+    }
+
+    fn finalize_incident_job(job: FinalizeJob) {
+        let inc_dir = job.incidents_dir.join(&job.id);
+        let _ = fs::create_dir_all(&inc_dir);
+
+        let ev_count = job.events.len();
+        if let Ok(f) = File::create(inc_dir.join("events.glrec")) {
+            let mut iw = GlrecWriter::new(f);
+            for line in &job.events {
+                let _ = iw.push_raw_line(line);
+            }
+            if let Ok(f2) = iw.into_inner() {
+                let _ = f2.sync_data();
+            }
+        }
+
+        // Snapshot rolling H.264 bitstream ring -> video.glvid (single buffer, bounded 20-30s clip)
+        let vid_info = snapshot_h264_ring_to_file_from(&job.ring_shm_path, &inc_dir.join("video.glvid"));
+
+        // Point-in-time hardware/kernel snapshot (runs on worker thread, never blocks ingest loop;
+        // skipped during SIGTERM/ACC_OFF shutdown so we stay well inside the 3s powerdown window)
+        if job.capture_sys_snapshot && !STOP_FLAG.load(Ordering::Relaxed) {
+            let snap = capture_system_snapshot();
+            let _ = fs::write(inc_dir.join("snapshot.txt"), snap);
+        }
+
+        let inc_meta = serde_json::json!({
+            "id": job.id,
+            "boot_id": job.boot_id,
+            "reason": job.reason,
+            "manual": job.manual,
+            "trigger_ts_us": job.trigger_ts_us,
+            "events_captured": ev_count,
+            "video_frames": vid_info.map(|v| v.0).unwrap_or(0),
+            "video_bytes": vid_info.map(|v| v.1).unwrap_or(0),
+        });
+        let _ = fs::write(
+            inc_dir.join("incident.json"),
+            serde_json::to_string_pretty(&inc_meta).unwrap_or_default(),
+        );
+        eprintln!(
+            "GLREC_INCIDENT_SAVED: {} events={} video_frames={}",
+            inc_dir.display(),
+            ev_count,
+            vid_info.map(|v| v.0).unwrap_or(0)
+        );
+
+        prune_oldest_dirs(&job.incidents_dir, INCIDENTS_QUOTA_BYTES, Some(&job.id));
+
+        // Async mirror incident bundle to bench collector on mini.home.arpa if reachable
+        if let Some(ch) = job.collector_host {
+            let idir = inc_dir.clone();
+            let iid = job.id.clone();
+            thread::spawn(move || push_incident_to_bench(&ch, &idir, &iid));
+        }
+    }
+
+    fn spawn_incident_worker() -> (SyncSender<FinalizeJob>, JoinHandle<()>) {
+        let (tx, rx) = mpsc::sync_channel::<FinalizeJob>(FINALIZE_QUEUE_DEPTH);
+        let handle = thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                finalize_incident_job(job);
+            }
+        });
+        (tx, handle)
     }
 
     /// Push a finalized incident folder to the bench collector (`10.94.70.10:5515` TCP) if reachable.
@@ -564,6 +662,7 @@ mod linux_daemon {
         let internal_q: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
         spawn_kmsg_thread(Arc::clone(&internal_q));
         spawn_telemetry_thread(Arc::clone(&internal_q));
+        let (finalize_tx, finalize_worker) = spawn_incident_worker();
 
         eprintln!(
             "GREENLIGHT_RECORDER_READY: sock={} dir={} removable={} collector={}",
@@ -573,7 +672,7 @@ mod linux_daemon {
             collector_host
         );
 
-        let mut ring: VecDeque<(u64, Vec<u8>)> = VecDeque::with_capacity(MAX_RING_EVENTS);
+        let mut ring: VecDeque<(u64, Arc<[u8]>)> = VecDeque::with_capacity(MAX_RING_EVENTS);
         let mut rx_buf = [0u8; 8192];
         let mut last_sync = Instant::now();
         let mut last_auto_incident = Instant::now() - Duration::from_secs(AUTO_COOLDOWN_SECS);
@@ -581,7 +680,7 @@ mod linux_daemon {
         let mut incident_seq = 0u32;
 
         let ingest_line = |raw: &[u8],
-                               ring: &mut VecDeque<(u64, Vec<u8>)>,
+                               ring: &mut VecDeque<(u64, Arc<[u8]>)>,
                                writer: &mut GlrecWriter<File>,
                                pending_inc: &mut Option<PendingIncident>,
                                last_auto_incident: &mut Instant,
@@ -595,7 +694,7 @@ mod linux_daemon {
             if ring.len() >= MAX_RING_EVENTS {
                 ring.pop_front();
             }
-            ring.push_back((ts, raw.to_vec()));
+            ring.push_back((ts, Arc::<[u8]>::from(raw)));
 
             if let Some(rec) = parsed
                 && let Some((reason, bypass)) = rec.anomaly_trigger()
@@ -673,70 +772,144 @@ mod linux_daemon {
                 last_sync = Instant::now();
             }
 
-            // 4. Finalize any pending incident after its 4s post-trigger tail window completes!
+            // 4. Offload any ready incident to the single background worker thread!
+            //    Only cheap `Arc<[u8]>` refcount clones happen on the ingest loop so `sock.recv()`
+            //    NEVER stalls during SD I/O, H.264 snapshot, or `iw`/`ps`/`dmesg` subprocesses.
             let ready = pending_inc
                 .as_ref()
                 .is_some_and(|p| Instant::now() >= p.finalize_at);
             if ready && let Some(inc) = pending_inc.take() {
-                let inc_dir = incidents_dir.join(&inc.id);
-                let _ = fs::create_dir_all(&inc_dir);
-
-                // Slice ±35s around trigger from RAM ring
                 let window_start = inc.trigger_ts_us.saturating_sub(35_000_000);
-                let mut ev_count = 0usize;
-                if let Ok(f) = File::create(inc_dir.join("events.glrec")) {
-                    let mut iw = GlrecWriter::new(f);
-                    for (ets, line) in &ring {
-                        if *ets >= window_start {
-                            let _ = iw.push_raw_line(line);
-                            ev_count += 1;
-                        }
-                    }
-                    if let Ok(f2) = iw.into_inner() {
-                        let _ = f2.sync_data();
-                    }
+                let events: Vec<Arc<[u8]>> = ring
+                    .iter()
+                    .filter(|(ets, _)| *ets >= window_start)
+                    .map(|(_, line)| Arc::clone(line))
+                    .collect();
+                let job = FinalizeJob {
+                    id: inc.id.clone(),
+                    boot_id: boot_id.clone(),
+                    reason: inc.reason,
+                    manual: inc.manual,
+                    trigger_ts_us: inc.trigger_ts_us,
+                    incidents_dir: incidents_dir.clone(),
+                    ring_shm_path: PathBuf::from(H264_RING_SHM_PATH),
+                    collector_host: Some(collector_host.clone()),
+                    capture_sys_snapshot: true,
+                    events,
+                };
+                if let Err(TrySendError::Full(_)) = finalize_tx.try_send(job) {
+                    eprintln!("GLREC_INCIDENT_QUEUE_FULL: dropped {}", inc.id);
                 }
-
-                // Snapshot rolling 16 MiB raw H.264 bitstream ring -> video.glvid
-                let vid_info = snapshot_h264_ring_to_file(&inc_dir.join("video.glvid"));
-
-                // Full point-in-time hardware/kernel snapshot
-                let snap = capture_system_snapshot();
-                let _ = fs::write(inc_dir.join("snapshot.txt"), snap);
-
-                let inc_meta = serde_json::json!({
-                    "id": inc.id,
-                    "boot_id": boot_id,
-                    "reason": inc.reason,
-                    "manual": inc.manual,
-                    "trigger_ts_us": inc.trigger_ts_us,
-                    "events_captured": ev_count,
-                    "video_frames": vid_info.map(|v| v.0).unwrap_or(0),
-                    "video_bytes": vid_info.map(|v| v.1).unwrap_or(0),
-                });
-                let _ = fs::write(
-                    inc_dir.join("incident.json"),
-                    serde_json::to_string_pretty(&inc_meta).unwrap_or_default(),
-                );
-                eprintln!(
-                    "GLREC_INCIDENT_SAVED: {} events={} video_frames={}",
-                    inc_dir.display(),
-                    ev_count,
-                    vid_info.map(|v| v.0).unwrap_or(0)
-                );
-
-                // Async mirror incident bundle to bench collector on mini.home.arpa if reachable!
-                let ch = collector_host.clone();
-                let idir = inc_dir.clone();
-                let iid = inc.id.clone();
-                thread::spawn(move || push_incident_to_bench(&ch, &idir, &iid));
-                prune_oldest_dirs(&incidents_dir, INCIDENTS_QUOTA_BYTES, Some(&inc.id));
             }
         }
 
-        // Clean flush on SIGTERM / ACC_OFF!
+        // Flush and durably sync the main session `.glrec` FIRST (<5ms) on SIGTERM / ACC_OFF
+        // before joining the background incident worker so the 3s powerdown window never drops
+        // the final session block even if an SD incident dump is in flight!
         let _ = writer.flush_block();
         let _ = writer.inner_mut().sync_all();
+        drop(finalize_tx);
+        let _ = finalize_worker.join();
         eprintln!("GREENLIGHT_RECORDER_STOPPED_CLEANLY");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use greenlight_recorder::{
+            H264_ENTRY_MAGIC, H264_FLAG_IDR, H264_RING_MAGIC, read_glrec, read_glvid,
+        };
+
+        fn write_test_ring(path: &Path, frames: &[(u32, u64, u32)]) {
+            let ring_size = 64 * 1024usize;
+            let mut buf = vec![0u8; H264_RING_HEADER_BYTES + ring_size];
+            let sps = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1e];
+            buf[0..4].copy_from_slice(&H264_RING_MAGIC.to_le_bytes());
+            buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+            buf[8..12].copy_from_slice(&(ring_size as u32).to_le_bytes());
+            buf[32..36].copy_from_slice(&800u32.to_le_bytes());
+            buf[36..40].copy_from_slice(&480u32.to_le_bytes());
+            buf[40..44].copy_from_slice(&(sps.len() as u32).to_le_bytes());
+            buf[48..48 + sps.len()].copy_from_slice(&sps);
+
+            let mut pos = 0usize;
+            for &(seq, ts_us, flags) in frames {
+                let payload = [0, 0, 0, 1, if flags != 0 { 0x65 } else { 0x41 }, (seq & 0xff) as u8];
+                let off = H264_RING_HEADER_BYTES + pos;
+                buf[off..off + 4].copy_from_slice(&H264_ENTRY_MAGIC.to_le_bytes());
+                buf[off + 4..off + 8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+                buf[off + 8..off + 16].copy_from_slice(&ts_us.to_le_bytes());
+                buf[off + 16..off + 20].copy_from_slice(&seq.to_le_bytes());
+                buf[off + 20..off + 24].copy_from_slice(&flags.to_le_bytes());
+                buf[off + 24..off + 24 + payload.len()].copy_from_slice(&payload);
+                pos += (24 + payload.len() + 7) & !7;
+            }
+            buf[12..16].copy_from_slice(&(pos as u32).to_le_bytes());
+            buf[16..24].copy_from_slice(&(pos as u64).to_le_bytes());
+            fs::write(path, &buf).unwrap();
+        }
+
+        #[test]
+        fn background_incident_worker_finalizes_events_and_bounded_video_nonblockingly() {
+            let tmp = std::env::temp_dir().join(format!(
+                "glrec-worker-test-{}-{}",
+                std::process::id(),
+                mono_us()
+            ));
+            let incidents_dir = tmp.join("incidents");
+            fs::create_dir_all(&incidents_dir).unwrap();
+            let ring_path = tmp.join("h264.ring");
+
+            // 90s clip with only session-start IDR -> must save bounded 20s clip (21 frames)!
+            let frames: Vec<(u32, u64, u32)> = (0..=90u32)
+                .map(|s| (s + 1, u64::from(s) * 1_000_000, if s == 0 { H264_FLAG_IDR } else { 0 }))
+                .collect();
+            write_test_ring(&ring_path, &frames);
+
+            let rec = FlightRecord {
+                ts_us: 90_000_000,
+                src: "daemon".into(),
+                ev: FlightEvent::Mark {
+                    reason: "test_mark".into(),
+                    manual: true,
+                },
+            };
+            let ev_bytes: Arc<[u8]> = Arc::from(serde_json::to_vec(&rec).unwrap());
+
+            let (tx, worker) = spawn_incident_worker();
+            let job = FinalizeJob {
+                id: "boot-00001-inc001-test".into(),
+                boot_id: "boot-00001".into(),
+                reason: "test_mark".into(),
+                manual: true,
+                trigger_ts_us: 90_000_000,
+                incidents_dir: incidents_dir.clone(),
+                ring_shm_path: ring_path,
+                collector_host: None,
+                capture_sys_snapshot: false,
+                events: vec![ev_bytes],
+            };
+            tx.try_send(job).expect("non-blocking enqueue");
+            drop(tx);
+            worker.join().expect("worker finished cleanly");
+
+            let inc_dir = incidents_dir.join("boot-00001-inc001-test");
+            let (recs, skipped) = read_glrec(File::open(inc_dir.join("events.glrec")).unwrap());
+            assert_eq!(skipped, 0);
+            assert_eq!(recs.len(), 1);
+            assert_eq!(recs[0], rec);
+
+            let clip = read_glvid(File::open(inc_dir.join("video.glvid")).unwrap()).unwrap();
+            assert_eq!(clip.frames.len(), 21);
+            assert_eq!(clip.frames.first().unwrap().mono_us, 70_000_000);
+            assert_eq!(clip.frames.last().unwrap().mono_us, 90_000_000);
+
+            let meta_str = fs::read_to_string(inc_dir.join("incident.json")).unwrap();
+            let meta: serde_json::Value = serde_json::from_str(&meta_str).unwrap();
+            assert_eq!(meta["events_captured"], 1);
+            assert_eq!(meta["video_frames"], 21);
+
+            let _ = fs::remove_dir_all(&tmp);
+        }
     }
 }
