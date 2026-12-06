@@ -136,8 +136,8 @@ echo "RX_FLOOD_2=$(dmesg | grep -c 'RX flood')"
 """, wait=5.0)
 
 def kv(text, key):
-    m = re.search(rf"^{key}=(.*)$", text, re.MULTILINE)
-    return m.group(1).strip() if m else ""
+    matches = re.findall(rf"^{key}=(.*)$", text, re.MULTILINE)
+    return matches[-1].strip() if matches else ""
 
 uname = kv(health, "UNAME")
 panics = int(kv(health, "PANICS") or "99")
