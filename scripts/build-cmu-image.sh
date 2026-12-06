@@ -27,6 +27,8 @@ GREENLIGHT_OUT_DIR="${GREENLIGHT_OUT_DIR:-${OUT_DIR:-$REPO_DIR/dist}}"
 GREENLIGHT_BLOBS_DIR="${GREENLIGHT_BLOBS_DIR:-}"
 GREENLIGHT_IMAGE_TAG="${GREENLIGHT_IMAGE_TAG:-${IMAGE_TAG:-hw11}}"
 IMAGE_TAG="$GREENLIGHT_IMAGE_TAG"
+INCLUDE_ETNAVIV="${INCLUDE_ETNAVIV:-1}"
+ETNAVIV_OVERLAY_DIR="${ETNAVIV_OVERLAY_DIR:-$REPO_DIR/build/etnaviv-overlay-lean}"
 
 GREENLIGHT_RUST_IMAGE="${GREENLIGHT_RUST_IMAGE:-greenlight-rust-armhf:latest}"
 GREENLIGHT_KERNEL_IMAGE="${GREENLIGHT_KERNEL_IMAGE:-mazda-linux6-builder:latest}"
@@ -52,6 +54,8 @@ Environment variables (defaults contain zero personal/scratch paths):
   GREENLIGHT_OUT_DIR       Build artifact output dir             (default: \$REPO_DIR/dist)
   GREENLIGHT_BLOBS_DIR     Optional dir holding libopenh264.so.7 & vpu_fw_imx6q_311.bin
   GREENLIGHT_IMAGE_TAG     Output artifact tag                   (default: hw11)
+  INCLUDE_ETNAVIV          Stage lean Mesa etnaviv GLES2 (1/0)   (default: 1)
+  ETNAVIV_OVERLAY_DIR      Cached lean Mesa etnaviv overlay dir  (default: \$REPO_DIR/build/etnaviv-overlay-lean)
   GREENLIGHT_RUST_IMAGE    ARMv7 Rust builder image              (default: greenlight-rust-armhf:latest)
   GREENLIGHT_KERNEL_IMAGE  ARMv7 Linux kernel builder image      (default: mazda-linux6-builder:latest)
   GREENLIGHT_KERNEL_VOL    Docker volume holding Linux 7 tree    (default: linux7-build)
@@ -84,6 +88,7 @@ check_deps() {
   echo "  GREENLIGHT_OUT_DIR     = $GREENLIGHT_OUT_DIR"
   echo "  GREENLIGHT_BLOBS_DIR   = ${GREENLIGHT_BLOBS_DIR:-<unset; checking GREENLIGHT_OUT_DIR>}"
   echo "  GREENLIGHT_IMAGE_TAG   = $IMAGE_TAG"
+  echo "  INCLUDE_ETNAVIV        = $INCLUDE_ETNAVIV"
   echo ""
 
   echo "-- Docker runtime, images & volumes --"
@@ -193,6 +198,17 @@ if [ -n "$GREENLIGHT_BLOBS_DIR" ]; then
   done
 fi
 
+DOCKER_EXTRA_ARGS=()
+if [ "$INCLUDE_ETNAVIV" = "1" ]; then
+  if [ ! -f "$ETNAVIV_OVERLAY_DIR/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so" ]; then
+    echo "=== [0/3] Building lean Mesa 22.3.6 etnaviv+kmsro userspace (~7.7 MiB / ~2.7 MiB cpio.gz) ==="
+    "$REPO_DIR/scripts/build-etnaviv-userspace.sh" --mode lean --out "$ETNAVIV_OVERLAY_DIR"
+  else
+    echo "=== [0/3] Reusing cached lean Mesa etnaviv userspace at $ETNAVIV_OVERLAY_DIR ==="
+  fi
+  DOCKER_EXTRA_ARGS+=(-v "$ETNAVIV_OVERLAY_DIR:/etnaviv:ro")
+fi
+
 echo "=== [1/3] Building ARMv7 Rust greenlightd + C++ greenlight-vpu ==="
 docker run --rm \
   -v "$REPO_DIR:/work" \
@@ -225,7 +241,9 @@ docker run --rm \
   -v "$GREENLIGHT_SYSROOT_DIR:/scratch:ro" \
   -v "$GREENLIGHT_KEXEC_DIR:/kexec:ro" \
   -v "$GREENLIGHT_OUT_DIR:/preview" \
+  "${DOCKER_EXTRA_ARGS[@]}" \
   -e IMAGE_TAG="$IMAGE_TAG" \
+  -e INCLUDE_ETNAVIV="$INCLUDE_ETNAVIV" \
   "$GREENLIGHT_KERNEL_IMAGE" bash -c '
 set -euo pipefail
 ROOT=/scratch/arm-tools/rootfs
@@ -330,6 +348,15 @@ done
 cp -f /preview/greenlightd-live "$STAGE/bin/greenlightd"
 chmod 755 "$STAGE/bin/greenlightd"
 
+# Lean Mesa 22.3.6 etnaviv+kmsro GLES2 runtime (7.66 MiB / ~2.7 MiB compressed, ZERO LLVM/X11)
+# Packed straight into single-stage initramfs so greenlightd boots into 60 FPS Kodo GLES2 at T=0!
+if [ "${INCLUDE_ETNAVIV:-1}" = "1" ] && [ -d /etnaviv/usr/lib/arm-linux-gnueabihf/dri ]; then
+  mkdir -p "$STAGE/usr/lib/arm-linux-gnueabihf/dri"
+  cp -a /etnaviv/lib/arm-linux-gnueabihf/. "$STAGE/lib/arm-linux-gnueabihf/" 2>/dev/null || true
+  cp -a /etnaviv/usr/lib/arm-linux-gnueabihf/. "$STAGE/usr/lib/arm-linux-gnueabihf/"
+  echo "Staged lean Mesa etnaviv+kmsro GLES2 userspace into single-stage initramfs"
+fi
+
 cat > "$STAGE/etc/passwd" << "EOF"
 root:x:0:0:root:/:/bin/sh
 messagebus:x:100:101:D-Bus:/var/run/dbus:/bin/false
@@ -384,6 +411,7 @@ mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
 ip link set lo up 2>/dev/null || true
 export LD_LIBRARY_PATH=/lib/arm-linux-gnueabihf:/usr/lib/arm-linux-gnueabihf
+export LIBGL_DRIVERS_PATH=/usr/lib/arm-linux-gnueabihf/dri
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export TZ=CST6CDT,M3.2.0,M11.1.0
 
@@ -422,7 +450,7 @@ echo "=== GREENLIGHT OS SINGLE-STAGE INIT (Mainline Linux $(uname -r)) ==="
   # Pin IRQs cleanly: wl12xx & UART1 on CPU0, CODA960 VPU on CPU1
   for irq_dir in /proc/irq/*; do
     [ -d "$irq_dir" ] || continue
-    if ls "$irq_dir"/*coda* "$irq_dir"/*vdoa* "$irq_dir"/*2040000* >/dev/null 2>&1; then
+    if ls "$irq_dir"/*coda* "$irq_dir"/*vdoa* "$irq_dir"/*2040000* "$irq_dir"/*etnaviv* "$irq_dir"/*gpu* >/dev/null 2>&1; then
       echo 2 > "$irq_dir/smp_affinity" 2>/dev/null || true
     elif ls "$irq_dir"/*wl12* "$irq_dir"/*2020000* >/dev/null 2>&1; then
       echo 1 > "$irq_dir/smp_affinity" 2>/dev/null || true
@@ -594,7 +622,7 @@ HEOF
     irq_num="${irq_col%:}"
     case "$irq_num" in [0-9]*)
       case "$rest" in
-        *coda*|*vdoa*) echo 2 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
+        *coda*|*vdoa*|*etnaviv*|*gpu*) echo 2 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
         *wl12*|*mmc1*) echo 1 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
       esac
     ;; esac
@@ -613,7 +641,6 @@ ls -lh "/preview/initramfs-${IMAGE_TAG}.cpio.gz"
 # --- C. Build Linux 7.3.7 zImage + DTB + RAM-only oc_kexec module ---
 cp -f /gl/board/mazda-gen1/imx6q-mazda-cmu.dts /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts
 cd /build/linux
-
 # Preserve any existing .config so a failed Kconfig gate never leaves a polluted .config behind.
 HAD_PRIOR_CONFIG=0
 if [ -f .config ]; then
@@ -650,6 +677,13 @@ for sym in \
   fi
 done
 
+# Vivante GC2000 etnaviv DRM contract gate when INCLUDE_ETNAVIV=1
+if [ "${INCLUDE_ETNAVIV:-1}" = "1" ] && [ "$(scripts/config --state CONFIG_DRM_ETNAVIV)" != "y" ]; then
+  echo "ETNAVIV_KCONFIG_VIOLATION: CONFIG_DRM_ETNAVIV must be y when INCLUDE_ETNAVIV=1!" >&2
+  restore_kconfig_on_err
+  exit 1
+fi
+
 # Appended-DTB Boot Contract Gate (required by oc_kexec.ko & docs/boot-spec.md)
 if [ "$(scripts/config --state CONFIG_ARM_APPENDED_DTB)" != "y" ]; then
   echo "BOOT_CONTRACT_VIOLATION: CONFIG_ARM_APPENDED_DTB must be y!" >&2
@@ -664,7 +698,6 @@ if [ "$atag_st" != "n" ] && [ "$atag_st" != "undef" ]; then
 fi
 trap - ERR
 rm -f /tmp/gl-prev.config
-
 make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- -j"$(nproc)" zImage nxp/imx/imx6q-mazda-cmu.dtb
 
 # Compiled-DTB Zero-Brick Hard Gate (sole lock protecting NOR/eMMC since SPI_IMX & ESDHC_IMX stay enabled!)

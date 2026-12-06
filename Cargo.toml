@@ -26,6 +26,7 @@ greenlight-hal = { path = "crates/greenlight-hal" }
 greenlight-hal-sim = { path = "crates/greenlight-hal-sim" }
 greenlight-hal-mazda-gen1 = { path = "crates/greenlight-hal-mazda-gen1" }
 greenlight-compositor = { path = "crates/greenlight-compositor" }
+greenlight-kodo = { path = "crates/greenlight-kodo" }
 greenlight-recorder = { path = "crates/greenlight-recorder" }
 
 [profile.release]

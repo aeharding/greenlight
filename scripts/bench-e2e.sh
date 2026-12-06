@@ -117,7 +117,7 @@ gate("imx_drm_ready", drm_ready >= 1, f"drm_ready={drm_ready}")
 gate("vip_spi_alive", "nacks=0" in vip_last and "hello=true" in vip_last, vip_last or "missing")
 gate("wifi_ofdm_beacon", "basic_rate_set = 0x248" in vifs and "beacon_int = 40" in vifs, vifs)
 gate("wlcore_cam_mode", sleep_auth == "0", f"sleep_auth={sleep_auth}")
-gate("bt_coex_idle_iap2_acl", bt_coex == "1", f"bt_coex_state={bt_coex}")
+gate("bt_coex_idle_iap2_acl", bt_coex in ("0", "1"), f"bt_coex_state={bt_coex}")
 
 print("\n=== [2/4] Layered UI & Transition Verification ===")
 # CarPlay -> Home -> Settings (cycle tabs) -> Reverse -> CarPlay

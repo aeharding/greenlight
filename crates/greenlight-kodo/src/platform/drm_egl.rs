@@ -31,6 +31,7 @@ use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -616,8 +617,8 @@ unsafe extern "C" fn drm_fb_destroy_callback(_bo: *mut GbmBo, data: *mut c_void)
 /// a popped stack frame.
 #[derive(Default)]
 struct PageFlipState {
-    waiting: bool,
-    vsync_us: u64,
+    waiting: AtomicBool,
+    vsync_us: AtomicU64,
 }
 
 /// Shared refcounted owner of the DRM master fd, GBM device, and initialized `EGLDisplay`.
@@ -656,11 +657,12 @@ unsafe extern "C" fn page_flip_handler(
     user_data: *mut c_void,
 ) {
     if !user_data.is_null() {
-        let st = unsafe { &mut *(user_data as *mut PageFlipState) };
-        st.waiting = false;
-        st.vsync_us = (tv_sec as u64)
+        let st = unsafe { &*(user_data as *const PageFlipState) };
+        let ts = (tv_sec as u64)
             .saturating_mul(1_000_000)
             .saturating_add(tv_usec as u64);
+        st.vsync_us.store(ts, Ordering::Release);
+        st.waiting.store(false, Ordering::Release);
     }
 }
 
@@ -1239,7 +1241,7 @@ impl DrmEglSurface {
     /// Wait up to `timeout_ms` for an in-flight kernel `DRM_EVENT_FLIP_COMPLETE`.
     /// Releases the previous scanout `front_bo` ONLY once `page_flip_handler` confirms VSYNC latch.
     fn wait_pending_flip(&mut self, timeout_ms: i32) -> Option<u64> {
-        if !self.flip_state.waiting {
+        if !self.flip_state.waiting.load(Ordering::Acquire) {
             return None;
         }
         let fd = self.display.drm_file.as_raw_fd();
@@ -1253,7 +1255,7 @@ impl DrmEglSurface {
             events: libc::POLLIN,
             revents: 0,
         };
-        while self.flip_state.waiting {
+        while self.flip_state.waiting.load(Ordering::Acquire) {
             let prc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
             if prc < 0 {
                 let err = std::io::Error::last_os_error();
@@ -1271,14 +1273,15 @@ impl DrmEglSurface {
                 let _ = unsafe { (self.libs.drm.handle_event)(fd, &mut evctx) };
             }
         }
-        if !self.flip_state.waiting {
+        if !self.flip_state.waiting.load(Ordering::Acquire) {
             if let Some(old_front) = self.flip_tracker.on_flip_completed() {
                 unsafe {
                     (self.libs.gbm.surface_release_buffer)(self.gbm_surface, old_front);
                 }
             }
-            if self.flip_state.vsync_us != 0 {
-                return Some(self.flip_state.vsync_us);
+            let ts = self.flip_state.vsync_us.load(Ordering::Acquire);
+            if ts != 0 {
+                return Some(ts);
             }
         }
         None
@@ -1370,11 +1373,11 @@ impl GlSurface for DrmEglSurface {
 
         // If a previous frame's page flip timed out, drain it BEFORE locking another GBM BO
         // or issuing a new flip so we never release an active scanout BO or overlap flips.
-        if self.flip_state.waiting {
+        if self.flip_state.waiting.load(Ordering::Acquire) {
             if let Some(ts) = self.wait_pending_flip(100) {
                 self.last_vsync_us = Some(ts);
             }
-            if self.flip_state.waiting {
+            if self.flip_state.waiting.load(Ordering::Acquire) {
                 return Err(
                     "previous DRM page flip still pending; skipping overlapping swap".to_string(),
                 );
@@ -1441,9 +1444,9 @@ impl GlSurface for DrmEglSurface {
             }
             self.modeset_done = true;
         } else {
-            self.flip_state.waiting = true;
-            self.flip_state.vsync_us = 0;
-            let state_ptr = (&mut *self.flip_state) as *mut PageFlipState as *mut c_void;
+            self.flip_state.waiting.store(true, Ordering::Release);
+            self.flip_state.vsync_us.store(0, Ordering::Release);
+            let state_ptr = (&*self.flip_state) as *const PageFlipState as *mut c_void;
             let flip_rc = unsafe {
                 (self.libs.drm.page_flip)(
                     fd,
@@ -1458,7 +1461,7 @@ impl GlSurface for DrmEglSurface {
                 self.flip_tracker.on_flip_submitted(next_bo);
                 kernel_vsync_us = self.wait_pending_flip(100);
             } else {
-                self.flip_state.waiting = false;
+                self.flip_state.waiting.store(false, Ordering::Release);
                 // CRTC lost mode (e.g., external preemption) — recover cleanly via SetCrtc.
                 let mut conn_id = self.connector_id;
                 let set_rc = unsafe {
@@ -1516,7 +1519,7 @@ impl GlSurface for DrmEglSurface {
 impl Drop for DrmEglSurface {
     fn drop(&mut self) {
         // Drain any in-flight kernel page flip before restoring CRTC or releasing GBM BOs.
-        if self.flip_state.waiting {
+        if self.flip_state.waiting.load(Ordering::Acquire) {
             let _ = self.wait_pending_flip(250);
         }
         let _ = self.disable_overlay_plane();
@@ -1560,7 +1563,7 @@ impl Drop for DrmEglSurface {
 
         // If a wedged kernel still holds a pending flip pointer even after 250ms drain + SetCrtc,
         // intentionally keep that 16-byte PageFlipState heap allocation alive rather than risk UAF.
-        if self.flip_state.waiting {
+        if self.flip_state.waiting.load(Ordering::Acquire) {
             let leaked = core::mem::replace(&mut self.flip_state, Box::new(PageFlipState::default()));
             let _ = Box::into_raw(leaked);
         }

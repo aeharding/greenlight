@@ -9,7 +9,7 @@ description = "Greenlight OS Kodo Obsidian v1.3 60 FPS GLES2 UI compositor, phys
 greenlight-hal.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace = true
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 libc.workspace = true
@@ -17,4 +17,4 @@ libc.workspace = true
 [features]
 default = []
 # Enable Linux DRM/GBM/EGL + Etnaviv runtime backend
-drm-egl = []
+drm-egl = ["dep:libc"]

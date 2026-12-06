@@ -564,8 +564,11 @@ impl KodoRenderer {
 
         // ------------------------------------------------------------------
         // PASS 1: 1/4-Res (200x120) Obsidian Atmospheric Mist FBO (<0.3 ms)
+        // Skip entirely during 100% opaque fullscreen CarPlay (1 draw call fast-path!).
         // ------------------------------------------------------------------
-        self.run_mist_pass(f);
+        if f.cp_w < 0.999 {
+            self.run_mist_pass(f);
+        }
 
         // ------------------------------------------------------------------
         // PASS 2: Dual-Kawase Blur Pyramid over Live CarPlay (<0.3 ms, only when needed)

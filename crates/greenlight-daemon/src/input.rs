@@ -23,6 +23,7 @@ const CTL_AUTO_RELEASE_DELAY: Duration = Duration::from_millis(50);
 #[derive(Debug, Clone)]
 pub enum UiEvent {
     Knob(i8),
+    Volume(i8),
     Key { key: CarKey, pressed: bool },
     Touch { down: bool, x: u16, y: u16 },
     SetView(ActiveView),
@@ -261,6 +262,7 @@ fn parse_control_command(line: &str) -> ControlAction {
     }
     let ev = match p[0] {
         "knob" if p.len() >= 2 => p[1].parse::<i8>().ok().map(UiEvent::Knob),
+        "vol" | "volume" if p.len() >= 2 => p[1].parse::<i8>().ok().map(UiEvent::Volume),
         "select" => Some(UiEvent::Key {
             key: CarKey::CommanderPush,
             pressed: true,
@@ -269,8 +271,15 @@ fn parse_control_command(line: &str) -> ControlAction {
             key: CarKey::Back,
             pressed: true,
         }),
-        "home" => Some(UiEvent::Key {
+        // `glctl home` deterministically exits to Greenlight Home (used by bench-e2e.sh);
+        // `home-short` / `home-long` / `favorites` test Issue #2 dual-action Commander ergonomics.
+        "home" => Some(UiEvent::SetView(ActiveView::Home(HomeTile::CarPlay))),
+        "home-short" | "home-long" => Some(UiEvent::Key {
             key: CarKey::Home,
+            pressed: true,
+        }),
+        "favorites" | "fav" => Some(UiEvent::Key {
+            key: CarKey::Favorites,
             pressed: true,
         }),
         "touch" if p.len() >= 4 => {
@@ -300,6 +309,8 @@ fn parse_control_command(line: &str) -> ControlAction {
     let auto_release = match p[0] {
         "select" => Some(CarKey::CommanderPush),
         "back" => Some(CarKey::Back),
+        "home-short" => Some(CarKey::Home),
+        "favorites" | "fav" => Some(CarKey::Favorites),
         _ => None,
     };
     match ev {

@@ -8,6 +8,7 @@
 //!   zero-flood LVDS UART1 multi-touch + brightness, zero-copy CODA960 DMABUF YUV420 CarPlay
 //!   hardware overlay, and unconditional FMVSS 111 Backup Camera preemption.
 
+mod kodo_host;
 #[cfg(target_os = "linux")]
 mod display;
 #[cfg(target_os = "linux")]
