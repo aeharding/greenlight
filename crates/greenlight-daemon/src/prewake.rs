@@ -25,6 +25,9 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use crate::persistence::{MAX_CONFIG_FILE_BYTES, read_bounded_regular_file};
+#[cfg(any(target_os = "linux", test))]
+pub use crate::persistence::load_atod_calibration_file;
 use crate::subsystems::DaemonSubsystems;
 use greenlight_fastconnect::prewake::{
     BacklightReason, MAX_PREWAKE_TIMEOUT_MS, MIN_REVERSE_BRIGHTNESS, PreWakeAction, PreWakeConfig,
@@ -36,8 +39,7 @@ use greenlight_hal::{
 use greenlight_hal_mazda_gen1::audio::AudioHardware;
 use greenlight_hal_mazda_gen1::backlight::BacklightSink;
 use greenlight_hal_mazda_gen1::vip::{
-    AtodCalibration, DoorUnlockRule, MSG_MAP_NORMAL_MODE, MSG_MAP_POWERDOWN_READY, MSG_POWER_HOLD,
-    VipMessage,
+    DoorUnlockRule, MSG_MAP_NORMAL_MODE, MSG_MAP_POWERDOWN_READY, MSG_POWER_HOLD, VipMessage,
 };
 use greenlight_kodo::state::{KodoEngine, KodoInput};
 use std::collections::VecDeque;
@@ -46,8 +48,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Hard size cap on external JSON calibration / door-unlock rule files (64 KiB).
-const MAX_CONFIG_FILE_BYTES: u64 = 65_536;
 /// Hard queue cap on VIP -> PreWake HAL events so VIP `DO_WDI` never blocks or allocates unboundedly.
 const MAX_VIP_PREWAKE_QUEUE: usize = 128;
 /// Normal v1.0 ACC-OFF debounce duration before VIP deep-sleep powerdown (6 s).
@@ -232,74 +232,10 @@ impl PreWakeRuntimeConfig {
     }
 }
 
-fn read_bounded_regular_file(path: &Path) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Single-syscall O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC eliminates lstat/open TOCTOU
-        // and prevents a FIFO or special device from ever stalling the VIP DO_WDI thread!
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("cannot safely open '{}': {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("cannot fstat '{}': {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "refusing non-regular file or symlink '{}'",
-            path.display()
-        ));
-    }
-    if meta.len() > MAX_CONFIG_FILE_BYTES {
-        return Err(format!(
-            "config file '{}' exceeds {} byte limit ({} bytes)",
-            path.display(),
-            MAX_CONFIG_FILE_BYTES,
-            meta.len()
-        ));
-    }
-    let mut buf = Vec::with_capacity(meta.len().min(MAX_CONFIG_FILE_BYTES) as usize);
-    file.take(MAX_CONFIG_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
-    if buf.len() as u64 > MAX_CONFIG_FILE_BYTES {
-        return Err(format!(
-            "config file '{}' grew past {} byte limit during read",
-            path.display(),
-            MAX_CONFIG_FILE_BYTES
-        ));
-    }
-    Ok(buf)
-}
-
-/// Safely load and validate a bench-verified Layer-1 [`AtodCalibration`] JSON file.
-/// Rejects symlinks, oversized files (`> 64 KiB`), parse errors, and invalid calibration constants.
-pub fn load_atod_calibration_file(path: &Path) -> Result<AtodCalibration, String> {
-    let bytes = read_bounded_regular_file(path)?;
-    let cal: AtodCalibration = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("invalid AtodCalibration JSON '{}': {e}", path.display()))?;
-    if !cal.is_valid() {
-        return Err(format!(
-            "AtodCalibration '{}' failed validation (msg_id=0x{:04x}, offset={}, max_valid_mv={})",
-            path.display(),
-            cal.msg_id,
-            cal.byte_offset,
-            cal.max_valid_mv
-        ));
-    }
-    Ok(cal)
-}
-
 /// Safely load and validate an in-car verified Layer-1 [`DoorUnlockRule`] JSON file.
 /// Rejects symlinks, oversized files (`> 64 KiB`), parse errors, and reserved VIP MsgIDs.
 pub fn load_door_unlock_rule_file(path: &Path) -> Result<DoorUnlockRule, String> {
-    let bytes = read_bounded_regular_file(path)?;
+    let bytes = read_bounded_regular_file(path, MAX_CONFIG_FILE_BYTES, false)?;
     let rule: DoorUnlockRule = serde_json::from_slice(&bytes)
         .map_err(|e| format!("invalid DoorUnlockRule JSON '{}': {e}", path.display()))?;
     if !rule.is_valid() {
@@ -1228,6 +1164,7 @@ pub fn parse_bench_control_line(line: &str) -> Option<PreWakeBenchCommand> {
 mod tests {
     use super::*;
     use greenlight_hal::AudioStream;
+    use greenlight_hal_mazda_gen1::vip::AtodCalibration;
     use greenlight_hal_mazda_gen1::audio::MockAudioHardware;
     use greenlight_hal_mazda_gen1::backlight::{MockBacklightSink, PREWAKE_REVERSE_MIN_BRIGHTNESS};
     use greenlight_carplay::ButtonRouterConfig;

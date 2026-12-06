@@ -21,15 +21,15 @@ use greenlight_media::player::{
     MediaFocusState, MediaLibrary, PlaybackController, PlaybackState, PumpOutcome,
     MAX_HAL_COMMAND_QUEUE,
 };
-use greenlight_media::scanner::{
-    open_audio_file_within_config, scan_mount_root, ScannerConfig,
-};
+use greenlight_media::scanner::{open_audio_file_within_config, ScannerConfig};
+#[cfg(any(target_os = "linux", test))]
+use greenlight_media::scanner::scan_mount_root;
 #[cfg(target_os = "linux")]
 use greenlight_media::scanner::UsbMountWatcher;
 use greenlight_media::sink::{AlsaConfig, AlsaPipeSink, AudioOutSink};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -43,7 +43,6 @@ const RMS_NONE_SENTINEL: u32 = u32::MAX;
 
 pub const FM_PRESETS: &[u32] = &[88700, 89900, 91700, 94100, 101500, 105500];
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn lookup_fm_station(khz: u32) -> &'static str {
     match khz {
         88700 => "WERN · Wisconsin Public Radio",
@@ -62,6 +61,7 @@ struct CachedUsbLibrary {
     generation: u64,
     mounted_count: usize,
     library: MediaLibrary,
+    #[cfg(target_os = "linux")]
     display_pairs: Vec<(String, String)>,
 }
 
@@ -78,6 +78,7 @@ fn usb_mount_watcher() -> &'static Mutex<UsbMountWatcher> {
     USB_MOUNT_WATCHER.get_or_init(|| Mutex::new(UsbMountWatcher::new(ScannerConfig::mazda_default())))
 }
 
+#[cfg(target_os = "linux")]
 fn format_track_display_label(track: &TrackMetadata) -> String {
     let title = track.title.trim();
     let artist = track.artist.trim();
@@ -90,6 +91,7 @@ fn format_track_display_label(track: &TrackMetadata) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn rebuild_display_pairs(lib: &MediaLibrary) -> Vec<(String, String)> {
     lib.tracks()
         .iter()
@@ -100,22 +102,6 @@ fn rebuild_display_pairs(lib: &MediaLibrary) -> Vec<(String, String)> {
             )
         })
         .collect()
-}
-
-/// Scan a given set of removable USB mount roots with bounded `greenlight-media` metadata
-/// parsing (zero internal flash touches, `O_NOFOLLOW`) and return deterministic `TrackMetadata`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn scan_removable_roots_into_library(
-    roots: &[PathBuf],
-    cfg: &ScannerConfig,
-) -> Vec<TrackMetadata> {
-    let mut lib = MediaLibrary::new();
-    for root in roots {
-        if let Ok(report) = scan_mount_root(root, cfg) {
-            lib.upsert_mount(root.clone(), report.tracks);
-        }
-    }
-    lib.tracks().to_vec()
 }
 
 /// Scan mounted removable USB drives off the 60 Hz compositor thread using `greenlight-media`'s
@@ -169,12 +155,7 @@ pub fn refresh_usb_music_cache() -> Vec<(String, String)> {
     cache.display_pairs.clone()
 }
 
-#[cfg(not(target_os = "linux"))]
-#[allow(dead_code)]
-pub fn refresh_usb_music_cache() -> Vec<(String, String)> {
-    cached_display_pairs()
-}
-
+#[cfg(target_os = "linux")]
 fn cached_display_pairs() -> Vec<(String, String)> {
     usb_library_cache()
         .try_lock()
@@ -185,6 +166,7 @@ fn cached_display_pairs() -> Vec<(String, String)> {
 
 /// Legacy compatibility entry point returning `(display_label, full_path)` pairs from the
 /// zero-brick `greenlight-media` scanner cache.
+#[cfg(target_os = "linux")]
 pub fn scan_usb_music() -> Vec<(String, String)> {
     refresh_usb_music_cache()
 }
@@ -249,17 +231,12 @@ pub fn cached_usb_kodo_snapshot(last_gen: &mut u64) -> Option<(UsbDriveState, Ve
 }
 
 #[derive(Debug)]
-#[allow(dead_code)]
 enum MediaCmd {
     LoadTracks(Vec<TrackMetadata>),
     PlayIndex(usize),
     PlayPath(PathBuf),
     Pause,
-    Resume,
     Stop,
-    SeekMs(u64),
-    NextTrack,
-    PrevTrack,
     TransientFocusLost,
     TransientFocusRegained,
     YieldToProjection,
@@ -328,9 +305,6 @@ struct SharedPlayerState {
     playing: AtomicBool,
     progress_bits: AtomicU32,
     rms_bits: AtomicU32,
-    position_ms: AtomicU64,
-    duration_ms: AtomicU64,
-    track_index: AtomicUsize,
     duck_db: AtomicU8,
     hal_outbox: Mutex<VecDeque<CarCommand>>,
 }
@@ -341,9 +315,6 @@ impl SharedPlayerState {
             playing: AtomicBool::new(false),
             progress_bits: AtomicU32::new(0.0_f32.to_bits()),
             rms_bits: AtomicU32::new(RMS_NONE_SENTINEL),
-            position_ms: AtomicU64::new(0),
-            duration_ms: AtomicU64::new(0),
-            track_index: AtomicUsize::new(usize::MAX),
             duck_db: AtomicU8::new(0),
             hal_outbox: Mutex::new(VecDeque::with_capacity(16)),
         }
@@ -363,10 +334,6 @@ impl SharedPlayerState {
             _ => RMS_NONE_SENTINEL,
         };
         self.rms_bits.store(rms_encoded, Ordering::Release);
-        self.position_ms.store(snap.position_ms, Ordering::Release);
-        self.duration_ms.store(snap.duration_ms, Ordering::Release);
-        self.track_index
-            .store(snap.track_index.unwrap_or(usize::MAX), Ordering::Release);
 
         let cmds = ctrl.drain_hal_commands();
         if !cmds.is_empty()
@@ -393,7 +360,6 @@ pub struct UsbAudioPlayer {
     worker: Option<JoinHandle<()>>,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl UsbAudioPlayer {
     /// Spawn the production Mazda Gen-1 USB audio player (`AlsaPipeSink` on `hw:0,0` +
     /// zero-brick `BuiltinWavDecoder` enforcing `ScannerConfig::mazda_default()`).
@@ -475,35 +441,11 @@ impl UsbAudioPlayer {
         self.enqueue(MediaCmd::Pause);
     }
 
-    /// Resume playback from the exact paused sample position.
-    #[allow(dead_code)]
-    pub fn resume(&self) {
-        self.enqueue(MediaCmd::Resume);
-    }
-
     /// Stop playback completely and release `AudioStream::Media` focus.
     pub fn stop(&mut self) {
         self.shared.playing.store(false, Ordering::Release);
         self.shared.rms_bits.store(RMS_NONE_SENTINEL, Ordering::Release);
         self.enqueue(MediaCmd::Stop);
-    }
-
-    /// Seek active track to `position_ms` (clamped to track duration).
-    #[allow(dead_code)]
-    pub fn seek_ms(&self, position_ms: u64) {
-        self.enqueue(MediaCmd::SeekMs(position_ms));
-    }
-
-    /// Skip to next track in play order.
-    #[allow(dead_code)]
-    pub fn next_track(&self) {
-        self.enqueue(MediaCmd::NextTrack);
-    }
-
-    /// Smart previous track (`> 3 s` restarts current track; `<= 3 s` steps backward).
-    #[allow(dead_code)]
-    pub fn prev_track(&self) {
-        self.enqueue(MediaCmd::PrevTrack);
     }
 
     /// Configure software-only polite ducking attenuation (`0..=60` dB) applied strictly to USB
@@ -570,29 +512,6 @@ impl UsbAudioPlayer {
                 0.0
             },
         )
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub fn position_ms(&self) -> u64 {
-        self.shared.position_ms.load(Ordering::Acquire)
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub fn duration_ms(&self) -> u64 {
-        self.shared.duration_ms.load(Ordering::Acquire)
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub fn current_track_index(&self) -> Option<usize> {
-        let idx = self.shared.track_index.load(Ordering::Acquire);
-        if idx == usize::MAX {
-            None
-        } else {
-            Some(idx)
-        }
     }
 
     /// Drain pending `CarCommand::Audio(...)` focus commands emitted by `PlaybackController`.
@@ -693,28 +612,8 @@ fn handle_media_cmd<S: AudioOutSink, F: PcmSourceFactory>(
         MediaCmd::Pause => {
             ctrl.pause();
         }
-        MediaCmd::Resume => {
-            if let Err(err) = ctrl.play() {
-                eprintln!("GREENLIGHT_MEDIA_RESUME_ERR: {err}");
-            }
-        }
         MediaCmd::Stop => {
             ctrl.stop();
-        }
-        MediaCmd::SeekMs(ms) => {
-            if let Err(err) = ctrl.seek_ms(ms) {
-                eprintln!("GREENLIGHT_MEDIA_SEEK_ERR({ms}ms): {err}");
-            }
-        }
-        MediaCmd::NextTrack => {
-            if let Err(err) = ctrl.next_track() {
-                eprintln!("GREENLIGHT_MEDIA_NEXT_ERR: {err}");
-            }
-        }
-        MediaCmd::PrevTrack => {
-            if let Err(err) = ctrl.prev_track() {
-                eprintln!("GREENLIGHT_MEDIA_PREV_ERR: {err}");
-            }
         }
         MediaCmd::TransientFocusLost => {
             ctrl.on_transient_focus_lost();
@@ -927,7 +826,6 @@ mod tests {
         );
         let (playing, _prog) = player.poll();
         assert!(playing);
-        assert_eq!(player.current_track_index(), Some(0));
 
         // Drain initial RequestFocus(Media) command
         let initial_cmds = player.drain_hal_commands();
@@ -935,12 +833,11 @@ mod tests {
             stream: AudioStream::Media
         })));
 
-        // Seek, Next, Prev, and software polite ducking
-        player.seek_ms(5_000);
-        assert!(wait_until(500, || player.position_ms() >= 5_000));
-        player.next_track();
-        assert!(wait_until(500, || player.current_track_index() == Some(1)));
+        // Switch tracks via production play_index() and apply software polite ducking
+        player.play_index(1);
         player.set_polite_duck_db(12);
+        assert!(wait_until(500, || player.is_playing()
+            && player.live_rms().is_some_and(|r| r > 0.01 && r <= 1.0)));
 
         // Yield cleanly to CarPlay -> pauses playback, clears RMS, NEVER emits ReleaseFocus(Media)!
         player.drain_hal_commands();
@@ -963,27 +860,39 @@ mod tests {
             SineTrackFactory,
             RmsConfig::default(),
         );
-        let player = UsbAudioPlayer::with_controller_and_config(
+        let mut player = UsbAudioPlayer::with_controller_and_config(
             ctrl,
             ScannerConfig::default(),
             Duration::from_millis(2),
         );
-        player.load_tracks(vec![make_track(1, "Roadtrip", 30_000)]);
+        player.load_tracks(vec![make_track(1, "Roadtrip", 2_000)]);
         player.play_index(0);
-        assert!(wait_until(500, || player.is_playing()));
-
-        player.seek_ms(8_000);
-        assert!(wait_until(500, || player.position_ms() >= 8_000));
+        assert!(wait_until(500, || {
+            let (playing, prog) = player.poll();
+            playing && prog >= 0.35
+        }));
 
         // HFP call / Siri interrupts -> pauses cleanly
         player.on_transient_focus_lost();
         assert!(wait_until(500, || !player.is_playing()));
-        let paused_pos = player.position_ms();
-        assert!(paused_pos >= 8_000, "paused position must be preserved: {paused_pos}");
+        let (_, paused_prog) = player.poll();
+        assert!(
+            paused_prog >= 0.35,
+            "paused progress must be preserved: {paused_prog}"
+        );
 
-        // Call ends -> resumes automatically from preserved position (>= 8_000 ms, not 0!)
+        // Call ends -> resumes automatically from preserved position (immediate check rules out reset-to-0!)
         player.on_transient_focus_regained();
-        assert!(wait_until(500, || player.is_playing() && player.position_ms() >= paused_pos));
+        assert!(wait_until(500, || player.is_playing()));
+        let (_, resumed_prog) = player.poll();
+        assert!(
+            resumed_prog >= paused_prog,
+            "resumed progress must not reset to 0: resumed={resumed_prog}, paused={paused_prog}"
+        );
+        assert!(wait_until(500, || {
+            let (playing, prog) = player.poll();
+            playing && prog > resumed_prog
+        }));
     }
 
     #[test]
@@ -1005,7 +914,11 @@ mod tests {
         }
 
         let cfg = ScannerConfig::for_test_root(&root);
-        let tracks = scan_removable_roots_into_library(std::slice::from_ref(&root), &cfg);
+        let mut lib = MediaLibrary::new();
+        if let Ok(report) = scan_mount_root(&root, &cfg) {
+            lib.upsert_mount(root.clone(), report.tracks);
+        }
+        let tracks = lib.tracks().to_vec();
         assert_eq!(tracks.len(), 1, "symlink must be rejected; only real WAV indexed");
         assert_eq!(tracks[0].format, AudioFormat::Wav);
         assert_eq!(tracks[0].sample_rate_hz, 48_000);
@@ -1044,7 +957,7 @@ mod tests {
 
         // Flood with more than MAX_PENDING_MEDIA_CMDS transport commands before worker wakes
         for i in 0..(MAX_PENDING_MEDIA_CMDS + 40) {
-            mb.push(MediaCmd::SeekMs(i as u64 * 100));
+            mb.push(MediaCmd::PlayIndex(i));
         }
 
         assert_eq!(mb.queue.len(), MAX_PENDING_MEDIA_CMDS);
@@ -1056,10 +969,10 @@ mod tests {
             matches!(mb.queue.get(1), Some(MediaCmd::YieldToProjection)),
             "queued preemption must never be evicted by transport bursts"
         );
-        // Most recent SeekMs is retained at the tail
+        // Most recent PlayIndex is retained at the tail
         assert!(matches!(
             mb.queue.back(),
-            Some(MediaCmd::SeekMs(ms)) if *ms == ((MAX_PENDING_MEDIA_CMDS + 39) as u64) * 100
+            Some(MediaCmd::PlayIndex(idx)) if *idx == MAX_PENDING_MEDIA_CMDS + 39
         ));
 
         // A newer LoadTracks coalesces the stale one while keeping YieldToProjection intact

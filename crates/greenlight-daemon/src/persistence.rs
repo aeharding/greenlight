@@ -23,6 +23,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use greenlight_hal::{TunerBand, VehicleSettingValue};
+use greenlight_hal_mazda_gen1::vip::AtodCalibration;
 use greenlight_persist::{
     AccessMode, AudioSource, AutoScreenOff, CarPlayPairingRegistry,
     DEFAULT_ACC_OFF_QUIESCE_BUDGET, DEFAULT_BLUEZ_RUNTIME_DIR, DEFAULT_CARPLAY_RUNTIME_DIR,
@@ -30,7 +31,7 @@ use greenlight_persist::{
     PendingQuiesceState, PersistConfig, PersistManager, QuiesceReport, QuiesceState, QuiesceTask,
     RadioPreset, ScreenOffGate, StorageMode, StoragePlatform, StoragePolicy, UserSettings,
     VaultBinding, VaultKind, WriteOutcome, atomic_write_file, native_storage_platform,
-    sanitize_timezone, spawn_quiesce_mounted_only_with_pending, zeroize_string,
+    sanitize_timezone, spawn_quiesce_mounted_only_with_pending, zeroize_bytes, zeroize_string,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -45,6 +46,95 @@ pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(1_500);
 
 /// Default runtime path for the `0600` per-car CarPlay Wi-Fi WPA2-PSK passphrase file.
 pub const DEFAULT_WIFI_PSK_RUNTIME_PATH: &str = "/run/greenlight/wifi-psk";
+
+/// Hard size cap on external JSON calibration / rule / profile files (64 KiB).
+pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 65_536;
+
+/// Open a regular file safely in a single `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` syscall,
+/// reject non-regular files (symlinks, FIFOs, sockets, device nodes) and files exceeding
+/// `max_bytes`, optionally enforce owner-only permissions (`0600`/`0400`, zero group/other bits),
+/// and scrub partial buffers on read error or oversize.
+pub(crate) fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: u64,
+    require_owner_only: bool,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Single-syscall O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC eliminates lstat/open TOCTOU
+        // and prevents a FIFO or special device from ever stalling the VIP DO_WDI thread.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("cannot safely open '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot fstat '{}': {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing non-regular file or symlink '{}'",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    if require_owner_only {
+        use std::os::unix::fs::MetadataExt;
+        let mode = meta.mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(format!(
+                "refusing '{}' with overly broad permissions 0{mode:03o} (must be 0600 or 0400)",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_owner_only;
+
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "file '{}' exceeds {max_bytes} byte limit ({} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    if let Err(e) = file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf) {
+        zeroize_bytes(&mut buf);
+        return Err(format!("cannot read '{}': {e}", path.display()));
+    }
+    if buf.len() as u64 > max_bytes {
+        zeroize_bytes(&mut buf);
+        return Err(format!(
+            "file '{}' grew past {max_bytes} byte limit during read",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+/// Safely load and validate a bench-verified Layer-1 [`AtodCalibration`] JSON file.
+/// Rejects symlinks, FIFOs/devices, oversized files (`> 64 KiB`), parse errors, and invalid constants.
+pub fn load_atod_calibration_file(path: &Path) -> Result<AtodCalibration, String> {
+    let bytes = read_bounded_regular_file(path, MAX_CONFIG_FILE_BYTES, false)?;
+    let cal: AtodCalibration = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid AtodCalibration JSON '{}': {e}", path.display()))?;
+    if !cal.is_valid() {
+        return Err(format!(
+            "AtodCalibration '{}' failed validation (msg_id=0x{:04x}, offset={}, max_valid_mv={})",
+            path.display(),
+            cal.msg_id,
+            cal.byte_offset,
+            cal.max_valid_mv
+        ));
+    }
+    Ok(cal)
+}
 
 /// Maximum duration to retry late-mount `GL_DATA` (`p4`) discovery after T=0 daemon start
 /// while USB hub enumeration completes on Mazda Gen-1.
@@ -606,7 +696,6 @@ impl PersistRuntime {
     }
 
     /// Snapshot of the current storage mode (`Persistent` vs `InMemory`).
-    #[allow(dead_code)]
     pub fn storage_mode(&self) -> StorageMode {
         self.shared
             .lock()
@@ -1545,9 +1634,15 @@ impl PersistRuntime {
                     match mgr.ensure_carplay_wifi_passphrase() {
                         Ok((mut psk, outcome)) => {
                             if let Some(ref out_path) = self.cfg.wifi_psk_out_path {
-                                let needs_sync = std::fs::read_to_string(out_path)
-                                    .map(|cur| cur.trim() != psk)
-                                    .unwrap_or(true);
+                                let needs_sync = match read_bounded_regular_file(out_path, 256, false) {
+                                    Ok(mut cur) => {
+                                        let matches = std::str::from_utf8(&cur)
+                                            .is_ok_and(|s| s.trim() == psk);
+                                        zeroize_bytes(&mut cur);
+                                        !matches
+                                    }
+                                    Err(_) => true,
+                                };
                                 if needs_sync {
                                     write_wifi_psk_file_0600(out_path, &psk);
                                 }

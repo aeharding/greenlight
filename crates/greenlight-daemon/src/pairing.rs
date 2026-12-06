@@ -2,7 +2,7 @@
 //! Timezone Civil Date Formatter, & 1-Tap Stock Mazda Recovery (#28 & #29).
 //!
 //! Pure-Rust state machine (`PairingController`, `TimezoneChoice`, `format_local_clock_and_date`,
-//! `generate_wpa2_passphrase`, `parse_bluetoothctl_ssp_passkey`, `parse_bluetoothctl_device_event`,
+//! `parse_bluetoothctl_ssp_passkey`, `parse_bluetoothctl_device_event`,
 //! `PtyPromptScanner`, `is_valid_bt_mac`, `is_safe_removable_vfat_device`,
 //! `clear_dir_contents_nofollow`) compiles and unit-tests deterministically on both macOS host
 //! and ARMv7 Linux; non-blocking Linux PTY BlueZ + Stock Mazda recovery worker lives under
@@ -11,9 +11,9 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use greenlight_kodo::state::{KodoEngine, KodoInput, PairedDeviceUi, StackStr};
+#[cfg(target_os = "linux")]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bounded Bluetooth Discoverable + Pairable window (120 s).
 /// Auto-expires to `discoverable off` / `pairable off` to preserve Issue #11 0% WL1285Q scan duty cycle!
@@ -29,21 +29,13 @@ pub const MAX_VALID_UNIX_SECS: i64 = 253_402_300_799;
 pub const DEFAULT_BT_ADAPTER_NAME: &str = "Mazda Greenlight";
 /// Single-source-of-truth runtime path for the unique per-car WPA2 passphrase (owned exclusively
 /// by `#27` `PersistRuntime::EnsureWifiPsk` & `/init` `greenlight-persist wifi-psk`).
-#[allow(dead_code)]
 pub const RUNTIME_WPA2_PASSPHRASE_PATH: &str = "/run/greenlight/wifi-psk";
-/// Persistent per-car WPA2 passphrase filename under `GL_DATA` (legacy/helper constant).
-#[allow(dead_code)]
-pub const PERSISTENT_WPA2_PASSPHRASE_FILENAME: &str = "wifi_psk";
 /// Forbidden legacy hardcoded passphrase that must always be rotated/rejected on boot.
-#[allow(dead_code)]
 pub const LEGACY_FORBIDDEN_WPA2_PASSPHRASE: &str = "greenlight2026";
 /// Default `GL_DATA` persistent root (exact match to `init:150` & `#27` `greenlight-persist`).
 pub const DEFAULT_GL_DATA_DIR: &str = "/mnt/data/greenlight-data";
 /// Maximum recursion depth for safe symlink-proof directory clearing (P1-2).
 const MAX_CLEAR_DEPTH: usize = 4;
-
-#[allow(dead_code)]
-static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Supported v1.0 Settings -> Display -> Timezone choices (#29).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -219,186 +211,6 @@ pub fn format_local_clock_and_date(unix_secs: i64, tz: TimezoneChoice) -> LocalC
     }
 }
 
-/// Unambiguous 57-character WPA2 passphrase alphabet (omits `0/O/1/l/I`).
-#[allow(dead_code)]
-const WPA2_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-/// Largest multiple of `WPA2_ALPHABET.len()` (57) strictly <= 256 (`57 * 4 = 228`) for zero-bias
-/// rejection sampling (P1-1).
-#[allow(dead_code)]
-const WPA2_REJECTION_LIMIT: u8 = 228;
-
-/// Generate a unique 16-character unbiased WPA2 passphrase from a CSPRNG byte stream using
-/// rejection sampling (`b < 228` -> exact uniform `1/57` over every symbol, P1-1).
-/// Fails closed if the entropy source errors or exhausts before yielding 16 unbiased symbols.
-#[allow(dead_code)]
-pub fn generate_wpa2_passphrase_from_reader<R: Read>(mut reader: R) -> Result<String, String> {
-    let mut out = String::with_capacity(16);
-    let mut buf = [0u8; 32];
-    for _ in 0..64 {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("CSPRNG read failed: {e}"))?;
-        if n == 0 {
-            return Err("CSPRNG returned EOF before generating 16-char passphrase".to_string());
-        }
-        for &b in &buf[..n] {
-            if b < WPA2_REJECTION_LIMIT {
-                out.push(WPA2_ALPHABET[(b % (WPA2_ALPHABET.len() as u8)) as usize] as char);
-                if out.len() == 16 {
-                    return Ok(out);
-                }
-            }
-        }
-    }
-    Err("CSPRNG exceeded rejection sampling bound".to_string())
-}
-
-/// Generate a fresh per-car WPA2 passphrase strictly from `/dev/urandom` (fail-closed; zero LCG fallback, P1-1).
-#[allow(dead_code)]
-pub fn generate_wpa2_passphrase() -> Result<String, String> {
-    let urandom = std::fs::File::open("/dev/urandom")
-        .map_err(|e| format!("open /dev/urandom failed: {e}"))?;
-    generate_wpa2_passphrase_from_reader(urandom)
-}
-
-/// Load or create a unique per-car WPA2 passphrase (standalone pure-Rust helper; at runtime `#27`
-/// `PersistRuntime::EnsureWifiPsk` + `/init` `greenlight-persist wifi-psk` are the sole owners of
-/// `/run/greenlight/wifi-psk` and `GL_DATA` so there is never a split-brain PSK race).
-#[allow(dead_code)]
-pub fn ensure_per_car_wpa2_passphrase(
-    persist_dir: Option<&Path>,
-    runtime_path: &Path,
-) -> Result<String, String> {
-    let persist_file = persist_dir.map(|d| d.join(PERSISTENT_WPA2_PASSPHRASE_FILENAME));
-    let legacy_persist_file = persist_dir.map(|d| d.join("wifi-passphrase"));
-    let is_valid = |s: &str| {
-        let t = s.trim();
-        (8..=63).contains(&t.len())
-            && t != LEGACY_FORBIDDEN_WPA2_PASSPHRASE
-            && t.bytes().all(|b| (0x21..=0x7e).contains(&b))
-    };
-
-    if let Some(ref pf) = persist_file
-        && let Ok(existing) = read_regular_secret_file(pf)
-        && is_valid(&existing)
-    {
-        let pass = existing.trim().to_string();
-        write_secret_file(runtime_path, &pass)?;
-        return Ok(pass);
-    }
-
-    if let Some(ref legacy_pf) = legacy_persist_file
-        && let Ok(existing) = read_regular_secret_file(legacy_pf)
-        && is_valid(&existing)
-    {
-        let pass = existing.trim().to_string();
-        if let Some(ref pf) = persist_file {
-            let _ = write_secret_file(pf, &pass);
-        }
-        write_secret_file(runtime_path, &pass)?;
-        return Ok(pass);
-    }
-
-    if let Ok(existing) = read_regular_secret_file(runtime_path)
-        && is_valid(&existing)
-    {
-        let pass = existing.trim().to_string();
-        if let Some(ref pf) = persist_file {
-            let _ = write_secret_file(pf, &pass);
-        }
-        return Ok(pass);
-    }
-
-    let fresh = generate_wpa2_passphrase()?;
-    if let Some(ref pf) = persist_file {
-        let _ = write_secret_file(pf, &fresh);
-    }
-    write_secret_file(runtime_path, &fresh)?;
-    Ok(fresh)
-}
-
-#[allow(dead_code)]
-fn read_regular_secret_file(path: &Path) -> Result<String, String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("stat {}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!("refusing non-regular secret file {}", path.display()));
-    }
-    std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))
-}
-
-/// Atomically write a secret file with `create_new(true)` + `0600` creation mode + `O_NOFOLLOW` +
-/// file `sync_all()` + atomic `rename()` + parent directory `fsync` (P1-1).
-#[allow(dead_code)]
-pub fn write_secret_file(path: &Path, secret: &str) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("secret path {} has no parent directory", path.display()))?;
-    if !parent.as_os_str().is_empty() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!("refusing to overwrite symlink {}", path.display()));
-    }
-
-    let seq = SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("secret");
-    let tmp = parent.join(format!(".{base_name}.tmp.{}.{seq}", std::process::id()));
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        #[cfg(target_os = "linux")]
-        opts.custom_flags(libc::O_NOFOLLOW);
-        #[cfg(target_os = "macos")]
-        opts.custom_flags(0x0100); // Darwin O_NOFOLLOW
-    }
-
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("create temp secret {}: {e}", tmp.display()))?;
-    if let Err(e) = file
-        .write_all(secret.as_bytes())
-        .and_then(|()| file.write_all(b"\n"))
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("write/fsync {}: {e}", tmp.display()));
-    }
-    drop(file);
-
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("rename {} -> {}: {e}", tmp.display(), path.display()));
-    }
-
-    // Best-effort directory fsync so the atomic rename survives sudden ACC-OFF power loss
-    #[cfg(unix)]
-    if !parent.as_os_str().is_empty() {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut dir_opts = std::fs::OpenOptions::new();
-        dir_opts.read(true);
-        #[cfg(target_os = "linux")]
-        dir_opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
-        #[cfg(target_os = "macos")]
-        dir_opts.custom_flags(0x0010_0000 | 0x0100); // Darwin O_DIRECTORY | O_NOFOLLOW
-        if let Ok(dir_fd) = dir_opts.open(parent) {
-            let _ = dir_fd.sync_all();
-        }
-    }
-    Ok(())
-}
-
 /// Detect whether removable persistent `GL_DATA` storage is mounted & writable (#27/#29 seam).
 pub fn detect_persistent_data_dir() -> Option<PathBuf> {
     let dir = std::env::var("GREENLIGHT_DATA_DIR")
@@ -500,8 +312,6 @@ pub fn is_safe_removable_sd_sysfs(removable_txt: Option<&str>, dev_realpath: Opt
     rem_flag || on_usb
 }
 
-/// Safely wipe persisted CarPlay & BlueZ pairing artifacts inside `GL_DATA` (`/mnt/data/greenlight-data`)
-/// WITHOUT following symlinks and strictly PRESERVING `settings.glp*` and `wifi_psk` (P1-1).
 /// Remove only legacy `last_paired_iphone_mac` from persistent `GL_DATA` without following symlinks.
 /// `carplay_pairings.glp*` and `vaults/*.vault*` are owned exclusively by `PersistRuntime` so
 /// `gl-persist-worker` remains the single writer on `GL_DATA` (zero concurrent-writer races!).
@@ -519,65 +329,6 @@ fn clear_legacy_paired_mac_nofollow(persist_dir: &Path) {
     {
         let _ = std::fs::remove_file(&p);
     }
-}
-
-#[allow(dead_code)]
-pub fn clear_persisted_pairings_nofollow(persist_dir: &Path) -> Result<usize, String> {
-    let meta = match std::fs::symlink_metadata(persist_dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(format!("lstat {}: {e}", persist_dir.display())),
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(format!(
-            "refusing non-directory or symlink persist_dir {}",
-            persist_dir.display()
-        ));
-    }
-
-    let mut removed = 0usize;
-    let entries = std::fs::read_dir(persist_dir)
-        .map_err(|e| format!("read_dir {}: {e}", persist_dir.display()))?;
-    for entry_res in entries {
-        let entry = entry_res.map_err(|e| format!("entry {}: {e}", persist_dir.display()))?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let should_delete =
-            name_str.starts_with("carplay_pairings.glp") || name_str == "last_paired_iphone_mac";
-        if should_delete {
-            let p = entry.path();
-            if let Ok(cm) = std::fs::symlink_metadata(&p)
-                && cm.file_type().is_file()
-                && std::fs::remove_file(&p).is_ok()
-            {
-                removed += 1;
-            }
-        }
-    }
-
-    // Clear BlueZ / CarPlay encrypted vaults inside `persist_dir/vaults/*.vault*` without following symlinks
-    let vaults_dir = persist_dir.join("vaults");
-    if let Ok(vm) = std::fs::symlink_metadata(&vaults_dir)
-        && !vm.file_type().is_symlink()
-        && vm.file_type().is_dir()
-        && let Ok(ventries) = std::fs::read_dir(&vaults_dir)
-    {
-        for entry_res in ventries.flatten() {
-            let name = entry_res.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.contains(".vault") {
-                let p = entry_res.path();
-                if let Ok(cm) = std::fs::symlink_metadata(&p)
-                    && cm.file_type().is_file()
-                    && std::fs::remove_file(&p).is_ok()
-                {
-                    removed += 1;
-                }
-            }
-        }
-    }
-
-    Ok(removed)
 }
 
 /// Parse `/proc/mounts` to find the top-most mount covering `target_dir`.
@@ -684,8 +435,6 @@ pub enum BtBackendEvent {
         passkey: u32,
     },
     SspConfirmCancelled,
-    #[allow(dead_code)] // Part of BluetoothBackend fault contract & unit tests
-    Fault(Option<String>),
     Notice(String),
 }
 
@@ -1050,9 +799,6 @@ impl<B: BluetoothBackend> PairingController<B> {
                 BtBackendEvent::SspConfirmCancelled => {
                     self.active_ssp = None;
                     engine.handle_input(KodoInput::SspConfirmCleared, now_s);
-                }
-                BtBackendEvent::Fault(reason) => {
-                    self.set_fault(reason, engine, now_s);
                 }
                 BtBackendEvent::Notice(msg) => {
                     engine.set_status_notice(Some(&msg));
@@ -2270,58 +2016,6 @@ mod tests {
     }
 
     #[test]
-    fn p1_1_unbiased_rejection_sampling_fail_closed_and_atomic_secret_file() {
-        // Rejection sampling skips >= 228 bytes cleanly without modulo bias
-        let mut entropy = vec![228u8, 255, 229, 240];
-        entropy.extend_from_slice(&[0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
-        let pass = generate_wpa2_passphrase_from_reader(&entropy[..]).unwrap();
-        assert_eq!(pass.len(), 16);
-        assert_eq!(pass, "ABCDEFGHJKLMNPQR");
-
-        // Fail-closed when entropy stream is empty (zero predictable LCG fallback!)
-        assert!(generate_wpa2_passphrase_from_reader(&[][..]).is_err());
-
-        // Atomic 0600 secret file write + legacy "greenlight2026" rotation + symlink refusal
-        let base = std::env::temp_dir().join(format!("gl_wpa2_p11_{}", std::process::id()));
-        let persist_dir = base.join("persist");
-        let runtime_file = base.join("run/wifi-psk");
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&persist_dir).unwrap();
-
-        std::fs::write(
-            persist_dir.join(PERSISTENT_WPA2_PASSPHRASE_FILENAME),
-            "greenlight2026\n",
-        )
-        .unwrap();
-        let p1 = ensure_per_car_wpa2_passphrase(Some(&persist_dir), &runtime_file).unwrap();
-        assert_eq!(p1.len(), 16);
-        assert_ne!(p1, LEGACY_FORBIDDEN_WPA2_PASSPHRASE);
-        assert!(persist_dir.join(PERSISTENT_WPA2_PASSPHRASE_FILENAME).is_file());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::symlink_metadata(&runtime_file)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-        let p2 = ensure_per_car_wpa2_passphrase(Some(&persist_dir), &runtime_file).unwrap();
-        assert_eq!(p1, p2);
-
-        // Symlink destination must be rejected
-        #[cfg(unix)]
-        {
-            let sym = base.join("run/symlink-psk");
-            std::os::unix::fs::symlink(&runtime_file, &sym).unwrap();
-            assert!(write_secret_file(&sym, "AbCdEfGhJkMnPq23").is_err());
-        }
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
     fn p0_2_p0_3_strict_ssp_parser_anti_spoofing_pty_scanner_and_device_events() {
         // Valid BlueZ prompts (with or without leading prompt / ANSI codes / trailing colon)
         assert_eq!(
@@ -2467,32 +2161,6 @@ mod tests {
         assert!(!is_safe_removable_sd_sysfs(Some("1\n"), Some("/sys/devices/soc0/2198000.usdhc/mmc_host/mmcblk0")));
         assert!(!is_safe_removable_sd_sysfs(Some("1\n"), Some("/sys/devices/soc0/ecspi1/mtd0")));
         assert!(!is_safe_removable_sd_sysfs(Some("0\n"), Some("/sys/devices/soc0/other/block/sda")));
-
-        // P1-1: clear_persisted_pairings_nofollow wipes pairings & vaults while preserving settings & wifi_psk!
-        let gl_base = std::env::temp_dir().join(format!("gl_persist_p11_{}", std::process::id()));
-        let gl_data = gl_base.join("greenlight-data");
-        let _ = std::fs::remove_dir_all(&gl_base);
-        std::fs::create_dir_all(gl_data.join("vaults")).unwrap();
-        std::fs::write(gl_data.join("settings.glp"), "keep-settings").unwrap();
-        std::fs::write(gl_data.join("settings.glp.bak"), "keep-settings-bak").unwrap();
-        std::fs::write(gl_data.join("wifi_psk"), "KeepPerCarPsk234\n").unwrap();
-        std::fs::write(gl_data.join("carplay_pairings.glp"), "wipe").unwrap();
-        std::fs::write(gl_data.join("carplay_pairings.glp.bak"), "wipe").unwrap();
-        std::fs::write(gl_data.join("last_paired_iphone_mac"), "AA:BB:CC:DD:EE:FF").unwrap();
-        std::fs::write(gl_data.join("vaults/bluez.vault"), "wipe").unwrap();
-        std::fs::write(gl_data.join("vaults/carplay-homekit.vault.bak"), "wipe").unwrap();
-
-        let wiped = clear_persisted_pairings_nofollow(&gl_data).unwrap();
-        assert_eq!(wiped, 5);
-        assert!(gl_data.join("settings.glp").exists());
-        assert!(gl_data.join("settings.glp.bak").exists());
-        assert!(gl_data.join("wifi_psk").exists());
-        assert!(!gl_data.join("carplay_pairings.glp").exists());
-        assert!(!gl_data.join("carplay_pairings.glp.bak").exists());
-        assert!(!gl_data.join("last_paired_iphone_mac").exists());
-        assert!(!gl_data.join("vaults/bluez.vault").exists());
-        assert!(!gl_data.join("vaults/carplay-homekit.vault.bak").exists());
-        let _ = std::fs::remove_dir_all(&gl_base);
 
         // P1-2 Symlink-proof directory clear deletes children + symlink itself WITHOUT touching target!
         let base = std::env::temp_dir().join(format!("gl_clear_p12_{}", std::process::id()));

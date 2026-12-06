@@ -24,6 +24,9 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use crate::persistence::{
+    MAX_CONFIG_FILE_BYTES, load_atod_calibration_file, read_bounded_regular_file,
+};
 use greenlight_hal::{CameraEvent, CarEvent, DisplayCommand, IgnitionState, PowerCommand, PowerEvent};
 use greenlight_hal_mazda_gen1::vip::{
     AtodCalibration, MSG_MAP_NORMAL_MODE, MSG_POWER_HOLD, VipMessage,
@@ -39,9 +42,6 @@ use greenlight_sync::{
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::fs::OpenOptions;
-use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,9 +61,6 @@ pub const POSTDRIVE_MIN_RESTORE_BRIGHTNESS: u16 = 1_500;
 /// Minimum plausible wall-clock epoch (2023-11-14 UTC) required to treat RTC clock as verified
 /// for OTA manifest expiration checks.
 const MIN_VERIFIED_EPOCH_S: u64 = 1_700_000_000;
-
-const MAX_ATOD_CAL_FILE_BYTES: u64 = 16 * 1024;
-const MAX_POSTDRIVE_PROFILE_BYTES: u64 = 64 * 1024;
 
 /// Single trusted Ed25519 release public key entry in `postdrive-sync.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,84 +248,10 @@ fn is_not_found_open_err(path: &Path) -> bool {
     )
 }
 
-/// Load a bench-verified Layer-1 [`AtodCalibration`] JSON file safely (`O_NOFOLLOW | O_NONBLOCK`, bounded size).
-pub fn load_atod_calibration_file(path: &Path) -> Result<AtodCalibration, String> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| format!("open ATOD calibration {}: {e}", path.display()))?;
-    let meta = f
-        .metadata()
-        .map_err(|e| format!("stat ATOD calibration {}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "ATOD calibration {} is not a regular file",
-            path.display()
-        ));
-    }
-    let mut raw = Vec::new();
-    f.take(MAX_ATOD_CAL_FILE_BYTES.saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read ATOD calibration {}: {e}", path.display()))?;
-    if raw.len() as u64 > MAX_ATOD_CAL_FILE_BYTES {
-        return Err(format!(
-            "ATOD calibration {} exceeds {MAX_ATOD_CAL_FILE_BYTES} byte limit",
-            path.display()
-        ));
-    }
-    let cal: AtodCalibration = serde_json::from_slice(&raw)
-        .map_err(|e| format!("parse ATOD calibration {}: {e}", path.display()))?;
-    if !cal.is_valid() {
-        return Err(format!(
-            "ATOD calibration {} failed Layer-1 validity checks",
-            path.display()
-        ));
-    }
-    Ok(cal)
-}
-
 /// Load a [`PostDriveSyncProfile`] JSON file from an owner-only (`0600`/`0400`) non-symlink regular
 /// file (`O_NOFOLLOW | O_NONBLOCK`), scrubbing raw file buffers from RAM immediately after parsing.
 pub fn load_postdrive_profile_file(path: &Path) -> Result<PostDriveSyncProfile, String> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| format!("open postdrive profile {}: {e}", path.display()))?;
-    let meta = f
-        .metadata()
-        .map_err(|e| format!("stat postdrive profile {}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "postdrive profile {} is not a regular file",
-            path.display()
-        ));
-    }
-    let mode = meta.mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        return Err(format!(
-            "postdrive profile {} has overly broad permissions 0{mode:03o} (must be 0600 or 0400)",
-            path.display()
-        ));
-    }
-
-    let mut raw = Vec::new();
-    let read_res = f
-        .take(MAX_POSTDRIVE_PROFILE_BYTES.saturating_add(1))
-        .read_to_end(&mut raw);
-    if let Err(e) = read_res {
-        zeroize_bytes(&mut raw);
-        return Err(format!("read postdrive profile {}: {e}", path.display()));
-    }
-    if raw.len() as u64 > MAX_POSTDRIVE_PROFILE_BYTES {
-        zeroize_bytes(&mut raw);
-        return Err(format!(
-            "postdrive profile {} exceeds {MAX_POSTDRIVE_PROFILE_BYTES} byte limit",
-            path.display()
-        ));
-    }
-
+    let raw = read_bounded_regular_file(path, MAX_CONFIG_FILE_BYTES, true)?;
     let mut text = match String::from_utf8(raw) {
         Ok(s) => s,
         Err(e) => {
