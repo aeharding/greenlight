@@ -6,13 +6,37 @@ Greenlight OS runs **100% from a standard removable SD card** inserted into the 
 
 ---
 
-## 0. Prerequisites: One-Time Reversible Carrier Hook & Factory Nav SD Card
+## 0. Prerequisites: One-Time Reversible `greenlight-bootstrap` & Factory Nav SD Card
 
-### One-Time Carrier Hook (Stock Mazda Connect v70 / v74)
-Plugging a Greenlight SD card into a completely untouched factory CMU will **not** auto-boot on its own — stock Mazda Connect Gen-1 firmware (especially v70/v74, where USB autorun is locked) requires a tiny **one-time, reversible carrier hook** (installed via **Open Connect** or a one-time serial console session) that runs `/mnt/cmuboot/greenlight-boot boot --boot-dir /mnt/cmuboot` during early boot and falls straight through to stock Mazda Connect whenever the SD card is absent or `greenlight-boot` returns non-zero.
+### First-Party Standalone `greenlight-bootstrap` (Zero Open Connect Dependency, 100% Co-Resident)
+Plugging a Greenlight SD card into a completely untouched factory CMU will **not** auto-boot on its own — stock Mazda Connect Gen-1 Linux 3.0.35 does not execute binaries from the SD card slot. Greenlight OS ships its own tiny, auditable, **100% reversible** POSIX `sh` bootstrapper (`scripts/bootstrap/`) with **zero bootloader, NOR, NAND, eMMC, or OCOTP eFuse writes** and **100% side-by-side compatibility with Open Connect** (sharing the identical `docs/boot-spec.md` SD card contract):
 
-- **One-time setup (reversible):** Install the carrier hook once on stock Mazda Connect. If you ever sell the car or want a 100% factory software image, remove that single hook line (or run Open Connect's uninstall) and the CMU is completely back to factory.
-- **Forever after (zero flash writes):** All Greenlight OS boots, upgrades, settings, Bluetooth/CarPlay keys, and rollbacks happen strictly on the removable SD card. Plug SD to drive Greenlight; pull SD to boot stock Mazda Connect.
+Choose the **one-time** setup path that matches your Mazda Connect firmware:
+
+1. **Path 1 — Pre-`59.00.502` Firmware (`v55` – `59.00.449`, Plug-and-Play FAT32 USB, Zero Serial):**
+   Stock firmware before `59.00.502` supports Mazda's USB `tweaks.sh` autorun natively.
+   ```bash
+   ./scripts/bootstrap/build-usb-bootstrapper.sh --out-dir /Volumes/USB_STICK
+   ```
+   Copy the staged files to a FAT32 USB drive root, plug it into a center-console USB port with ignition **ACC ON**, wait ~15 seconds (audit log written to `greenlight-bootstrap-install.log`), unplug USB, and reboot. *(To uninstall plug-and-play later, pass `--uninstall-mode` or drop a 0-byte `UNINSTALL_GREENLIGHT_BOOTSTRAP` file on the USB root.)*
+
+2. **Path 2 — Existing Open Connect, SSH, or Mazda AIO (One-Command Co-Resident Install):**
+   Copy `scripts/bootstrap/` to `/tmp/greenlight-bootstrap/` on your CMU and run:
+   ```sh
+   sh /tmp/greenlight-bootstrap/greenlight-bootstrap.sh install
+   sh /tmp/greenlight-bootstrap/greenlight-bootstrap.sh verify
+   ```
+   - **Automatic Open Connect co-residency:** If Open Connect is already installed and already dispatches `greenlight-boot`, `install` detects it and **defers cleanly without modifying Open Connect** — just insert your Greenlight SD card and drive! If Open Connect is installed without `greenlight-boot` dispatch, `install` inserts only an isolated `# BEGIN GREENLIGHT BOOTSTRAP` block in `/jci/scripts/stage_1.sh` (using the shared `/tmp/.greenlight-boot-state` single-invocation guard) and never overwrites or clobbers Open Connect.
+
+3. **Path 3 — Bone-Stock `v70` / `v74` Without Open Connect (Guided One-Time Serial Install):**
+   Stock `v70` / `v74` locked factory USB `tweaks.sh` autorun (there is no non-exploit OEM USB/SD auto-exec on `v70`/`v74`). Use our guided host helper to stage `greenlight-bootstrap/` + `SHA256SUMS` onto a FAT32 USB drive and print the exact 3.3 V TTL UART (`115200 8N1`) steps:
+   ```bash
+   ./scripts/bootstrap/serial-install.sh --stage-usb /Volumes/USB_STICK --print-only
+   ```
+   *(Honest `74.00.324A` note: hardened `74.00.324A+` builds locked legacy `user`/`jci` serial credentials; owners without existing shell access can install Open Connect first as a 100% compatible co-resident carrier on supported `74.00.324A+` units, and never need serial.)*
+
+- **One-command clean uninstall (all paths):** Run `sh /tmp/greenlight-bootstrap/greenlight-bootstrap.sh uninstall`. It strips **only** Greenlight's isolated hook and marker block, restoring the byte-identical factory `/jci/scripts/stage_1.sh` when unmodified — or preserving Open Connect / Mazda AIO edits 100% intact if co-resident.
+- **Forever after (zero flash writes):** All Greenlight OS boots, updates, settings, Bluetooth/CarPlay vaults, and rollbacks happen strictly on the removable SD card. Plug SD to drive Greenlight; pull SD to boot stock Mazda Connect (or Open Connect).
 
 ### Factory Mazda Navigation SD Card
 Your Mazda's center console has **one SD card slot**. Before inserting your Greenlight SD card:
@@ -114,7 +138,7 @@ sync
 3. Turn ignition to **ACC ON** (keep gear selector in **Park / Neutral**):
    - Stock Mazda carrier runs `/mnt/cmuboot/greenlight-boot boot --boot-dir /mnt/cmuboot`.
    - `greenlight-boot` verifies all 4 SHA-256 hashes, atomically decrements & `fsync`s `cmu-boot.state`, quiesces stock `/tmp/mnt/data_persist` read-only, stages the verified kernel/DTB/initramfs (`.cpio.xz` or `.cpio.gz`) into DDR3 via `/dev/mem` and loads the ~5.1 KiB `oc_kexec_jump.ko` (or legacy embedded module), handing off cleanly to mainline Linux 7 + Greenlight OS (~8.9 s cold boot).
-   - **Settling healthy boots (`greenlight-boot settle`):** Once Greenlight OS boots cleanly, `greenlight-boot settle --boot-dir /mnt/cmuboot` resets `cmu-boot.state` back to `status = "settled"`. *(Note: automated `settle` invocation from mainline `/init` / `greenlightd` after KMS + VIP readiness is being wired on the v1.0 integration track; until wired, two consecutive boots without running `settle` will intentionally trip Layer 3's automatic fallback to stock Mazda Connect — see §5 Layer 3.)*
+   - **Automatic healthy-boot settle (`greenlight-boot settle`):** Once `greenlightd` verifies live DRM/KMS scanout, Renesas VIP SPI heartbeats, and `DO_WDI` kicks, `/etc/greenlight/init/settle-boot.sh` briefly mounts `CMUBOOT` RW, runs `greenlight-boot settle --boot-dir /mnt/cmuboot` to reset `cmu-boot.state` back to `status = "settled"`, syncs, and immediately unmounts `CMUBOOT`. If a broken image fails to become healthy twice in a row, Layer 3 automatically falls back to stock Mazda Connect on Boot 3.
 4. Verify **FMVSS 111 backup camera** immediately by shifting into Reverse — full-screen camera must appear instantaneously with zero lag.
 
 ---
@@ -128,12 +152,13 @@ Greenlight OS enforces **four independent fail-closed recovery layers**:
 2. Press and eject the SD card from the center-console slot.
 3. Turn ignition **ACC ON** — factory Mazda Connect boots immediately, 100% stock.
 
-### Layer 2 — Early-Boot `hold-back` Escape Hatch (Single-Drive Stock Boot)
-Want factory Mazda Connect for one trip without ejecting the SD card?
-- Hold the center-console Commander **Back** button during early boot (or have the carrier hook touch `/tmp/greenlight-escape-hatch`).
-- `greenlight-boot` exits with code **`14` (`ESCAPE_HATCH_TRIGGERED`)** **without decrementing** `max_unsettled_boots`, and falls straight through to factory Mazda Connect for that drive.
+### Layer 2 — Single-Drive Stock Boot (`skip-once` & `hold-back` Escape Hatch)
+Want factory Mazda Connect (for OEM BCM/TPMS settings) for one trip without ejecting the SD card?
+- **From Greenlight OS UI:** Tap **Settings → System → Reboot to Stock Mazda** (runs `greenlight-boot skip-once --boot-dir /mnt/cmuboot`, arming a one-shot flag cleared automatically on the next ignition).
+- **Or during early boot:** Hold the center-console Commander **Back** button (or have the carrier hook touch `/tmp/greenlight-escape-hatch`).
+- `greenlight-boot` exits with code **`14` (`SKIP_ONCE_REQUESTED` / `ESCAPE_HATCH_TRIGGERED`)** **without decrementing** `max_unsettled_boots`, leaves `/tmp/mnt/data_persist` RW with zero stale mounts, and falls straight through to factory Mazda Connect (or Open Connect) for that drive.
 - On the next ignition cycle (without holding Back), Greenlight OS boots normally again.
-- *(Honest hardware note: during very early stock 3.0.35 boot before `vim_app` spawns a Linux `uinput` device, the physical Commander Back button arrives over Renesas VIP SPI rather than `/dev/input/event*`. Pre-`vim_app` carrier hooks should surface VIP Back via `/tmp/greenlight-escape-hatch`; **Pull-SD-to-Stock [Layer 1]** always works unconditionally regardless of hook timing.)*
+- *(Honest hardware note: during very early stock 3.0.35 boot before `vim_app` spawns a Linux `uinput` device, the physical Commander Back button arrives over Renesas VIP SPI rather than `/dev/input/event*`. Pre-`vim_app` carrier hooks should surface VIP Back via `/tmp/greenlight-escape-hatch`; **Pull-SD-to-Stock [Layer 1]** and **`skip-once`** always work unconditionally regardless of hook timing.)*
 
 ### Layer 3 — Automatic `max_unsettled_boots` Anti-Bootloop Recovery
 If a newly flashed kernel or userspace image crashes before calling `greenlight-boot settle`:
@@ -165,5 +190,5 @@ If the driver shifts into **Reverse** before or during early boot (checked three
 | `11` | `INTEGRITY_FAILED` | Missing file, symlink rejected, size cap exceeded, or SHA-256 mismatch — re-pack SD card |
 | `12` | `ATTEMPTS_EXHAUSTED` / `STATE_CORRUPT` | Anti-bootloop limit hit (`0` attempts left) or corrupt `cmu-boot.state` — inspect build & re-pack or `settle` |
 | `13` | `REVERSE_ENGAGED` / `REVERSE_PROBE_FAILED` | FMVSS 111 deferred for Reverse gear (no attempt burned) |
-| `14` | `ESCAPE_HATCH_TRIGGERED` / `ESCAPE_PROBE_FAILED` | Driver held Back button during early boot or escape-hatch probe failed closed (no attempt burned) |
+| `14` | `ESCAPE_HATCH_TRIGGERED` / `SKIP_ONCE_REQUESTED` / `ESCAPE_PROBE_FAILED` | Driver requested one-shot stock boot (`skip-once`), held Back during early boot, or escape-hatch probe failed closed (no attempt burned) |
 | `15` | `STATE_PERSIST` / `QUIESCE` / `STAGING` / `KEXEC_FAILED` | Pre-kexec I/O, storage quiesce, DDR3 staging, or `SYS_init_module` failed — storage restored RW & fell through to stock |

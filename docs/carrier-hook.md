@@ -1,6 +1,8 @@
-# Minimal Reversible Stock Mazda Connect v70/v74 Carrier Hook
+# Minimal Reversible Stock Mazda Connect Carrier Hook & `greenlight-bootstrap`
 
 This document describes the **minimal, one-time, 100% reversible carrier hook** referenced in `docs/in-car-install.md §0` and `docs/boot-spec.md`.
+
+> **Recommended First-Party Entry Point (`#32`):** For new installs, use the standalone first-party **`scripts/bootstrap/`** suite (`greenlight-bootstrap.sh`, `build-usb-bootstrapper.sh`, and `serial-install.sh`), which adds automatic **side-by-side Open Connect co-residency detection**, non-destructive uninstall (preserving Open Connect / Mazda AIO edits), `/tmp/mnt/data_persist` RW fall-through recovery, and guided pre-`59.00.502` USB + `v70`/`v74` serial flows. The lower-level `scripts/carrier-hook/` scripts remain supported and can be migrated cleanly via `greenlight-bootstrap.sh install --upgrade-legacy`.
 
 ---
 
