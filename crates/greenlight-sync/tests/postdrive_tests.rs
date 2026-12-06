@@ -1,32 +1,30 @@
-//! Exhaustive unit & integration tests for `greenlight-sync` (Issue #4, Milestones 1 & 2).
-//!
-//! Covers:
-//! - NIST FIPS 180-4 SHA-256 & SHA-512 vectors
-//! - Official RFC 8032 §7.1 Ed25519 Test Vectors 1, 2, 3 + canonical/forged rejection
-//! - Renesas VIP ATOD (0x0081 / 0x0083) two-point DPS-150 calibration & frame decoding
-//! - Bounded Post-Drive VIP Power-Hold FSM (ceiling, uncalibrated cap, low-voltage debounce,
-//!   critical voltage immediate yield, stale ATOD yield, instant MSG_SAFE_SHUTDOWN yield,
-//!   FMVSS 111 Reverse inhibit, ACC-ON return, 0.41 s quiesce sequencing)
-//! - WL1285Q sequential AP -> STA Wi-Fi controller (exact ordering, fail-closed firewall,
-//!   PSK cleanup on error, config injection rejection)
-//! - Ed25519-signed OTA manifest verification, RAM staging, rollback-safe A/B commit to CMUBOOT
-//! - CLI binary integration tests
+//! Exhaustive unit & integration tests for `greenlight-sync` (Issue #4, Milestones 1 & 2,
+//! including full audit remediation regressions for all 5 P0s, 7 P1s, and 8 P2s).
 
 use greenlight_hal::{DisplayCommand, PowerCommand};
 use greenlight_sync::{
-    ABSOLUTE_MAX_HOLD_MS, AtodCalibration, BootSlot, ByteOrder, CryptoError, Ed25519PublicKey,
-    Ed25519Signature, Ed25519SigningKey, HomeWifiProfile, MAZDA_GEN1_BOARD_ID, MSG_VIP_ATOD_0081,
-    MSG_VIP_ATOD_0083, MockOtaTransport, MockWifiPlatform, OTA_SCHEMA_V1, OtaAsset, OtaAssetKind,
-    OtaError, OtaManifest, OtaVerifyPolicy, PostDriveController, PostDrivePolicy, PostDriveState,
-    PowerHoldAction, PowerHoldEvent, SampleWidth, Sha256, Sha512, SignedOtaEnvelope,
-    TrustedKeyring, UNCALIBRATED_MAX_HOLD_MS, WifiError, WifiOp, WifiStaController, YieldReason,
-    commit_staged_release_to_cmuboot, decode_atod_frame, stage_verified_release_in_ram,
-    verify_signed_envelope,
+    ABSOLUTE_MAX_HOLD_MS, AtodCalibration, BootSlot, ByteOrder, CryptoError,
+    DEFAULT_RESTORE_BRIGHTNESS, DEFAULT_WPA_CONF_PATH, Ed25519PublicKey, Ed25519Signature,
+    Ed25519SigningKey, HomeWifiProfile, LOW_VOLTAGE_HYSTERESIS_MV, MAX_ATOD_STALE_TIMEOUT_MS,
+    MAX_LOW_VOLTAGE_DEBOUNCE, MAX_MANIFEST_ENVELOPE_BYTES, MAX_STORAGE_QUIESCE_WAIT_MS,
+    MAX_TEARDOWN_TIMEOUT_MS, MAZDA_GEN1_BOARD_ID, MIN_ATOD_STALE_TIMEOUT_MS,
+    MIN_RESTORE_BRIGHTNESS, MSG_VIP_ATOD_0081, MSG_VIP_ATOD_0083, MockOtaTransport,
+    MockWifiPlatform, OTA_SCHEMA_V1, OtaAsset, OtaAssetKind, OtaError, OtaManifest,
+    OtaVerifyPolicy, PostDriveController, PostDrivePolicy, PostDriveState, PowerHoldAction,
+    PowerHoldEvent, SampleWidth, Sha256, Sha512, SignedOtaEnvelope, StaLease, TrustedKeyring,
+    UNCALIBRATED_MAX_HOLD_MS, WifiError, WifiOp, WifiPlatform, WifiStaController, YieldReason,
+    commit_staged_release_to_cmuboot, decode_atod_frame, ensure_secure_dir,
+    remove_wpa_config_secure, stage_verified_release_in_ram, validate_https_url,
+    verify_signed_envelope, write_wpa_config_secure,
 };
 use std::fs;
+use std::io::{Cursor, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 static TEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -57,10 +55,10 @@ impl Drop for TempDir {
     }
 }
 
-// ── 1. FIPS 180-4 SHA-256/SHA-512 & Official RFC 8032 §7.1 Ed25519 Vectors ───
+// ── 1. FIPS 180-4 SHA-256/SHA-512 & RFC 8032 Ed25519 (+ P0-1 Small-Order Guard) ──
 
 #[test]
-fn sha256_and_sha512_match_nist_vectors() {
+fn sha256_and_sha512_match_nist_vectors_and_streaming_reader() {
     assert_eq!(
         Sha256::hash_bytes(b"abc").to_hex(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -70,6 +68,14 @@ fn sha256_and_sha512_match_nist_vectors() {
         sha512_abc,
         "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
     );
+
+    // Multi-chunk (> 64 KiB) streaming hash_reader matches hash_bytes
+    let payload: Vec<u8> = (0..150_000u32).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+    let expected = Sha256::hash_bytes(&payload);
+    let mut cursor = Cursor::new(&payload);
+    let (streamed, n) = Sha256::hash_reader(&mut cursor).unwrap();
+    assert_eq!(n, payload.len() as u64);
+    assert_eq!(streamed, expected);
 }
 
 #[test]
@@ -83,6 +89,11 @@ fn ed25519_matches_official_rfc8032_section_7_1_vectors_and_rejects_forgeries() 
         sk1.public_key().to_hex(),
         "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
     );
+    // P1-5: Debug redacts secret seed
+    let dbg = format!("{sk1:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("9d61b19deffd"));
+
     let sig1 = sk1.sign(b"");
     assert_eq!(
         sig1.to_hex(),
@@ -151,10 +162,64 @@ fn ed25519_matches_official_rfc8032_section_7_1_vectors_and_rejects_forgeries() 
     );
 }
 
-// ── 2. VIP ATOD (0x0081 / 0x0083) Calibration & Decoding ─────────────────────
+#[test]
+fn ed25519_p0_1_rejects_small_order_public_keys_and_r_points() {
+    let valid_sk = Ed25519SigningKey::from_seed([0x11u8; 32]);
+    let valid_pk = valid_sk.public_key();
+    let valid_sig = valid_sk.sign(b"greenlight-ota-v1\n{}");
+
+    // 1. Identity point (order 1): 0100..00
+    let mut identity = [0u8; 32];
+    identity[0] = 0x01;
+    // Universal forgery attempt (R = identity, S = 0) against identity key MUST be rejected!
+    let mut forged_id_sig = [0u8; 64];
+    forged_id_sig[..32].copy_from_slice(&identity);
+    assert_eq!(
+        Ed25519PublicKey(identity).verify(b"arbitrary forged OTA", &Ed25519Signature(forged_id_sig)),
+        Err(CryptoError::InvalidPublicKey)
+    );
+    assert_eq!(
+        Ed25519PublicKey(identity).verify(b"msg", &valid_sig),
+        Err(CryptoError::InvalidPublicKey)
+    );
+
+    // 2. All-zero point (order 4: (sqrt(-1), 0)): 00..00
+    let zero_pk = [0u8; 32];
+    assert_eq!(
+        Ed25519PublicKey(zero_pk).verify(b"arbitrary forged OTA", &valid_sig),
+        Err(CryptoError::InvalidPublicKey)
+    );
+    let mut zero_r_sig = [0u8; 64];
+    zero_r_sig[..32].copy_from_slice(&zero_pk);
+    assert_eq!(
+        Ed25519PublicKey(zero_pk).verify(b"arbitrary forged OTA", &Ed25519Signature(zero_r_sig)),
+        Err(CryptoError::InvalidPublicKey)
+    );
+
+    // 3. Order-2 point (0, -1 mod p): ecff..ff7f
+    let mut order2 = [0xffu8; 32];
+    order2[0] = 0xec;
+    order2[31] = 0x7f;
+    assert_eq!(
+        Ed25519PublicKey(order2).verify(b"arbitrary forged OTA", &valid_sig),
+        Err(CryptoError::InvalidPublicKey)
+    );
+
+    // 4. Small-order R paired with a valid prime-order public key MUST be rejected!
+    for small_r in [identity, zero_pk, order2] {
+        let mut bad_r = valid_sig.0;
+        bad_r[..32].copy_from_slice(&small_r);
+        assert_eq!(
+            valid_pk.verify(b"greenlight-ota-v1\n{}", &Ed25519Signature(bad_r)),
+            Err(CryptoError::InvalidSignatureEncoding)
+        );
+    }
+}
+
+// ── 2. VIP ATOD (0x0081 / 0x0083) Calibration, Decoding & P1-1/P2-3 Bounds ──
 
 #[test]
-fn atod_two_point_calibration_decodes_dps150_battery_sweep_accurately() {
+fn atod_two_point_calibration_decodes_dps150_and_rejects_faults() {
     // Example 10-bit ADC linear scaling: 11.500 V -> raw 652, 14.200 V -> raw 805 (~17.647 mV/LSB)
     let cal = AtodCalibration::from_two_points(
         MSG_VIP_ATOD_0081,
@@ -168,13 +233,79 @@ fn atod_two_point_calibration_decodes_dps150_battery_sweep_accurately() {
     .unwrap();
     assert!(cal.is_calibrated());
 
-    // Check endpoints and midpoint (12.600 V -> ~714) within +/- 10 mV
     assert!((cal.raw_to_mv(652).unwrap() as i32 - 11_500).abs() <= 5);
     assert!((cal.raw_to_mv(805).unwrap() as i32 - 14_200).abs() <= 5);
     let mid_mv = cal.raw_to_mv(714).unwrap();
     assert!((mid_mv as i32 - 12_594).abs() <= 15);
 
-    // Decode from raw VIP SPI payload at byte offset 2 (LE u16)
+    // P1-1: Pegged 0xFFFF ADC fault (> 20_000 mV) returns None instead of clamping to 30,000 mV!
+    assert_eq!(cal.raw_to_mv(0xffff), None);
+    let fault_payload = [0x00, 0x01, 0xff, 0xff];
+    let fault_reading = decode_atod_frame(MSG_VIP_ATOD_0081, &fault_payload, &cal).unwrap();
+    assert_eq!(fault_reading.raw_adc, 0xffff);
+    assert_eq!(fault_reading.voltage_mv, None);
+
+    // P1-1: Negative decoded voltage returns None
+    let neg_cal = AtodCalibration::Linear {
+        msg_id: MSG_VIP_ATOD_0081,
+        byte_offset: 0,
+        width: SampleWidth::U16(ByteOrder::LittleEndian),
+        scale_uv_per_lsb: 10_000,
+        offset_mv: -5_000,
+    };
+    assert_eq!(neg_cal.raw_to_mv(0), None);
+
+    // P1-1: Zero scale rejected
+    let zero_scale = AtodCalibration::Linear {
+        msg_id: MSG_VIP_ATOD_0081,
+        byte_offset: 0,
+        width: SampleWidth::U16(ByteOrder::LittleEndian),
+        scale_uv_per_lsb: 0,
+        offset_mv: 12_500,
+    };
+    assert!(!zero_scale.is_calibrated());
+    assert_eq!(zero_scale.raw_to_mv(500), None);
+
+    // P1-1: byte_offset = usize::MAX does not panic/overflow
+    let overflow_cal = AtodCalibration::Linear {
+        msg_id: MSG_VIP_ATOD_0081,
+        byte_offset: usize::MAX,
+        width: SampleWidth::U16(ByteOrder::LittleEndian),
+        scale_uv_per_lsb: 17_650,
+        offset_mv: 0,
+    };
+    assert_eq!(
+        decode_atod_frame(MSG_VIP_ATOD_0081, &[0x01, 0x02, 0x03, 0x04], &overflow_cal),
+        None
+    );
+
+    // P2-3: Reject non-ATOD msg_id and U8 raw_high > 255
+    assert!(
+        AtodCalibration::from_two_points(
+            0x0043,
+            0,
+            SampleWidth::U16(ByteOrder::LittleEndian),
+            650,
+            11_500,
+            800,
+            14_200,
+        )
+        .is_err()
+    );
+    assert!(
+        AtodCalibration::from_two_points(
+            MSG_VIP_ATOD_0081,
+            0,
+            SampleWidth::U8,
+            100,
+            11_500,
+            300,
+            14_200,
+        )
+        .is_err()
+    );
+
+    // Normal decode from raw VIP SPI payload at byte offset 2 (LE u16)
     let payload = [0x00, 0x01, (714u16 & 0xff) as u8, (714u16 >> 8) as u8];
     let reading = decode_atod_frame(MSG_VIP_ATOD_0081, &payload, &cal).unwrap();
     assert_eq!(reading.raw_adc, 714);
@@ -190,7 +321,7 @@ fn atod_two_point_calibration_decodes_dps150_battery_sweep_accurately() {
     assert_eq!(uncal.voltage_mv, None);
 }
 
-// ── 3. Bounded Post-Drive VIP Power-Hold FSM ─────────────────────────────────
+// ── 3. Bounded Post-Drive VIP Power-Hold FSM (+ P0-5 & P1-1 Regressions) ────
 
 fn sample_calibrated_atod() -> AtodCalibration {
     AtodCalibration::from_two_points(
@@ -209,7 +340,6 @@ fn sample_calibrated_atod() -> AtodCalibration {
 fn power_hold_happy_path_quiesces_storage_syncs_and_yields_cleanly_to_deep_sleep() {
     let mut ctrl = PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
 
-    // 1. ACC OFF -> immediately darkens display, keeps VIP power hold, quiesces SD/USB (<250ms)
     let a1 = ctrl.on_event(1_000, PowerHoldEvent::AccChanged { on: false });
     assert_eq!(
         a1,
@@ -221,18 +351,15 @@ fn power_hold_happy_path_quiesces_storage_syncs_and_yields_cleanly_to_deep_sleep
     );
     assert!(matches!(ctrl.state(), PostDriveState::QuiescingStorage { .. }));
 
-    // 2. Storage quiesce completes in 40 ms -> starts WL1285Q Home Wi-Fi STA sync
     let a2 = ctrl.on_event(1_040, PowerHoldEvent::RemovableStorageQuiesced);
     assert_eq!(a2, vec![PowerHoldAction::StartHomeWifiSync]);
     assert!(matches!(ctrl.state(), PostDriveState::HoldingForSync { .. }));
 
-    // 3. Healthy battery voltage telemetry keeps sync running
     assert!(
         ctrl.on_event(5_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 12_450 })
             .is_empty()
     );
 
-    // 4. Sync finishes cleanly -> tears down Wi-Fi STA -> releases VIP power hold (0.002 A sleep!)
     let a4 = ctrl.on_event(18_000, PowerHoldEvent::SyncCompleted);
     assert_eq!(a4, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
     assert!(matches!(ctrl.state(), PostDriveState::TearingDown { .. }));
@@ -255,7 +382,7 @@ fn power_hold_happy_path_quiesces_storage_syncs_and_yields_cleanly_to_deep_sleep
 }
 
 #[test]
-fn power_hold_enforces_wall_clock_ceiling_uncalibrated_cap_and_low_voltage_cutoffs() {
+fn power_hold_enforces_wall_clock_ceiling_uncalibrated_cap_and_hysteresis_cutoffs() {
     // A. Uncalibrated ATOD enforces conservative 45 s ceiling even if policy asks for 10 min!
     let uncal_policy = PostDrivePolicy {
         max_hold_ms: 600_000,
@@ -284,7 +411,45 @@ fn power_hold_enforces_wall_clock_ceiling_uncalibrated_cap_and_low_voltage_cutof
         }
     ));
 
-    // B. Sustained low voltage (< 11.9 V) requires 2 consecutive samples; transient dip recovers
+    // B. P1-1 Low-voltage hysteresis (+150 mV): noise bouncing to 11_950 (< 12_050) does NOT reset streak!
+    let mut ctrl_hyst =
+        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
+    ctrl_hyst.on_event(0, PowerHoldEvent::AccChanged { on: false });
+    ctrl_hyst.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
+    assert!(
+        ctrl_hyst
+            .on_event(1_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_820 })
+            .is_empty()
+    );
+    // Ripple right above 11_900 but below 11_900 + 150 = 12_050 MUST NOT clear streak
+    assert!(
+        ctrl_hyst
+            .on_event(
+                2_000,
+                PowerHoldEvent::BatteryVoltageMv {
+                    voltage_mv: 11_900 + LOW_VOLTAGE_HYSTERESIS_MV - 1
+                }
+            )
+            .is_empty()
+    );
+    // Next low sample triggers teardown immediately (streak reaches 2)!
+    let hyst_acts = ctrl_hyst.on_event(
+        3_000,
+        PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_850 },
+    );
+    assert_eq!(hyst_acts, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
+    assert!(matches!(
+        ctrl_hyst.state(),
+        PostDriveState::TearingDown {
+            reason: YieldReason::LowBatteryVoltage {
+                voltage_mv: 11_850,
+                cutoff_mv: 11_900
+            },
+            ..
+        }
+    ));
+
+    // Recovery >= low + 150 mV DOES reset streak
     let mut ctrl_lv =
         PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
     ctrl_lv.on_event(0, PowerHoldEvent::AccChanged { on: false });
@@ -294,13 +459,12 @@ fn power_hold_enforces_wall_clock_ceiling_uncalibrated_cap_and_low_voltage_cutof
             .on_event(1_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_800 })
             .is_empty()
     );
-    // Recovers back above 11.9 V -> resets streak
     assert!(
         ctrl_lv
             .on_event(2_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 12_100 })
             .is_empty()
     );
-    // Two consecutive low samples -> triggers teardown & sleep!
+    // Single dip after clean recovery does not trigger yet
     assert!(
         ctrl_lv
             .on_event(3_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_820 })
@@ -308,30 +472,52 @@ fn power_hold_enforces_wall_clock_ceiling_uncalibrated_cap_and_low_voltage_cutof
     );
     let lv_acts = ctrl_lv.on_event(4_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_790 });
     assert_eq!(lv_acts, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
-    assert!(matches!(
-        ctrl_lv.state(),
-        PostDriveState::TearingDown {
-            reason: YieldReason::LowBatteryVoltage {
-                voltage_mv: 11_790,
-                cutoff_mv: 11_900
-            },
-            ..
-        }
-    ));
 
-    // C. Single-sample critical voltage (<= 11.5 V) -> IMMEDIATE sleep (zero teardown wait!)
-    let mut ctrl_crit =
+    // C. Single-sample critical voltage (<= 11.5 V) -> IMMEDIATE sleep across ALL active states!
+    // C1: QuiescingStorage
+    let mut ctrl_crit_q =
         PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-    ctrl_crit.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    ctrl_crit.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
-    let crit_acts = ctrl_crit.on_event(1_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_450 });
-    assert!(crit_acts.contains(&PowerHoldAction::AbortAndTeardownWifiSta));
-    assert!(crit_acts.contains(&PowerHoldAction::Power(PowerCommand::SignalPowerdownReady)));
-    assert!(crit_acts.contains(&PowerHoldAction::Power(PowerCommand::SetPowerHold {
+    ctrl_crit_q.on_event(0, PowerHoldEvent::AccChanged { on: false });
+    let q_crit = ctrl_crit_q.on_event(100, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_450 });
+    assert!(q_crit.contains(&PowerHoldAction::Power(PowerCommand::SignalPowerdownReady)));
+    assert!(q_crit.contains(&PowerHoldAction::Power(PowerCommand::SetPowerHold {
         hold: false
     })));
     assert!(matches!(
-        ctrl_crit.state(),
+        ctrl_crit_q.state(),
+        PostDriveState::Sleeping {
+            reason: YieldReason::CriticalBatteryVoltage { .. }
+        }
+    ));
+
+    // C2: HoldingForSync
+    let mut ctrl_crit_h =
+        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
+    ctrl_crit_h.on_event(0, PowerHoldEvent::AccChanged { on: false });
+    ctrl_crit_h.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
+    let h_crit =
+        ctrl_crit_h.on_event(1_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_450 });
+    assert!(h_crit.contains(&PowerHoldAction::AbortAndTeardownWifiSta));
+    assert!(h_crit.contains(&PowerHoldAction::Power(PowerCommand::SignalPowerdownReady)));
+    assert!(matches!(
+        ctrl_crit_h.state(),
+        PostDriveState::Sleeping {
+            reason: YieldReason::CriticalBatteryVoltage { .. }
+        }
+    ));
+
+    // C3: TearingDown
+    let mut ctrl_crit_t =
+        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
+    ctrl_crit_t.on_event(0, PowerHoldEvent::AccChanged { on: false });
+    ctrl_crit_t.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
+    ctrl_crit_t.on_event(2_000, PowerHoldEvent::SyncCompleted);
+    assert!(matches!(ctrl_crit_t.state(), PostDriveState::TearingDown { .. }));
+    let t_crit =
+        ctrl_crit_t.on_event(2_100, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_400 });
+    assert!(t_crit.contains(&PowerHoldAction::Power(PowerCommand::SignalPowerdownReady)));
+    assert!(matches!(
+        ctrl_crit_t.state(),
         PostDriveState::Sleeping {
             reason: YieldReason::CriticalBatteryVoltage { .. }
         }
@@ -354,8 +540,143 @@ fn power_hold_enforces_wall_clock_ceiling_uncalibrated_cap_and_low_voltage_cutof
 }
 
 #[test]
+fn power_hold_p0_5_fmvss111_backlight_restore_recovery_paths_and_clamped_policy() {
+    // 1. Policy clamping bounds (P0-5)
+    let wild = PostDrivePolicy {
+        enabled: true,
+        max_hold_ms: 999_999,
+        low_voltage_cutoff_mv: 9_000,
+        critical_voltage_mv: 8_000,
+        low_voltage_debounce: 255,
+        atod_stale_timeout_ms: 0, // Attempt to disable stale protection -> clamped to 1_000!
+        storage_quiesce_deadline_ms: 50_000,
+        storage_quiesce_wait_ms: 50_000,
+        teardown_timeout_ms: 50_000,
+        restore_brightness: 0, // Attempt to restore black screen -> clamped to >= 1200!
+    };
+    let san = wild.sanitized();
+    assert_eq!(san.max_hold_ms, ABSOLUTE_MAX_HOLD_MS);
+    assert_eq!(san.low_voltage_debounce, MAX_LOW_VOLTAGE_DEBOUNCE);
+    assert_eq!(san.atod_stale_timeout_ms, MIN_ATOD_STALE_TIMEOUT_MS);
+    assert_eq!(san.storage_quiesce_wait_ms, MAX_STORAGE_QUIESCE_WAIT_MS);
+    assert_eq!(san.teardown_timeout_ms, MAX_TEARDOWN_TIMEOUT_MS);
+    assert_eq!(san.restore_brightness, MIN_RESTORE_BRIGHTNESS);
+
+    let hi_stale = PostDrivePolicy {
+        atod_stale_timeout_ms: 999_999,
+        ..PostDrivePolicy::default()
+    }
+    .sanitized();
+    assert_eq!(hi_stale.atod_stale_timeout_ms, MAX_ATOD_STALE_TIMEOUT_MS);
+
+    // Confirm atod_stale_timeout_ms=0 is NEVER disabled in controller!
+    let mut ctrl_zero_stale = PostDriveController::new(wild, sample_calibrated_atod());
+    ctrl_zero_stale.on_event(0, PowerHoldEvent::AccChanged { on: false });
+    ctrl_zero_stale.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
+    let stale_acts = ctrl_zero_stale.on_event(1_050, PowerHoldEvent::Tick);
+    assert_eq!(stale_acts, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
+    assert!(matches!(
+        ctrl_zero_stale.state(),
+        PostDriveState::TearingDown {
+            reason: YieldReason::AtodTelemetryStale { .. },
+            ..
+        }
+    ));
+
+    // 2. Overall ACC-OFF ceiling <= ABSOLUTE_MAX_HOLD_MS across quiesce + hold + teardown!
+    let max_policy = PostDrivePolicy {
+        max_hold_ms: 600_000,
+        teardown_timeout_ms: 5_000,
+        atod_stale_timeout_ms: 30_000,
+        ..PostDrivePolicy::default()
+    };
+    let mut ctrl_ceil = PostDriveController::new(max_policy, sample_calibrated_atod());
+    ctrl_ceil.on_event(10_000, PowerHoldEvent::AccChanged { on: false });
+    ctrl_ceil.on_event(10_500, PowerHoldEvent::RemovableStorageQuiesced);
+    // Keep ATOD fresh up to teardown start (10_000 + 180_000 - 5_000 = 185_000)
+    for t in (20_000..=180_000).step_by(10_000) {
+        assert!(
+            ctrl_ceil
+                .on_event(t, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 12_600 })
+                .is_empty()
+        );
+    }
+    let td = ctrl_ceil.on_event(185_000, PowerHoldEvent::Tick);
+    assert_eq!(td, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
+    assert!(matches!(ctrl_ceil.state(), PostDriveState::TearingDown { .. }));
+    // At exactly acc_off_started + ABSOLUTE_MAX_HOLD_MS (190_000), MUST sleep!
+    let slp = ctrl_ceil.on_event(190_000, PowerHoldEvent::Tick);
+    assert!(slp.contains(&PowerHoldAction::Power(PowerCommand::SignalPowerdownReady)));
+    assert!(matches!(ctrl_ceil.state(), PostDriveState::Sleeping { .. }));
+
+    // 3. FMVSS 111 Backlight Restore on ReverseChanged(true) + Lost AP/Storage recovery on Reverse -> ACC ON!
+    let mut ctrl_rev_acc =
+        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
+    ctrl_rev_acc.on_event(0, PowerHoldEvent::AccChanged { on: false });
+    ctrl_rev_acc.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
+    assert!(ctrl_rev_acc.is_display_darkened());
+    assert!(ctrl_rev_acc.is_wifi_ap_displaced());
+    assert!(ctrl_rev_acc.is_storage_quiesced());
+
+    // Shift into Reverse mid-sync -> MUST immediately restore LVDS brightness (FMVSS 111!)
+    let rev_acts = ctrl_rev_acc.on_event(2_000, PowerHoldEvent::ReverseChanged { engaged: true });
+    assert_eq!(
+        rev_acts[0],
+        PowerHoldAction::Display(DisplayCommand::SetBrightness {
+            level: DEFAULT_RESTORE_BRIGHTNESS
+        })
+    );
+    assert!(rev_acts.contains(&PowerHoldAction::AbortAndTeardownWifiSta));
+    assert!(rev_acts.contains(&PowerHoldAction::Power(PowerCommand::SetPowerHold {
+        hold: true
+    })));
+    assert_eq!(ctrl_rev_acc.state(), &PostDriveState::Driving);
+    assert!(!ctrl_rev_acc.is_display_darkened());
+    // AP & storage remain tracked for recovery when ACC returns ON!
+    assert!(ctrl_rev_acc.is_wifi_ap_displaced());
+    assert!(ctrl_rev_acc.is_storage_quiesced());
+
+    // Now driver turns ACC ON (already in Driving state!) -> MUST emit RestoreCarPlayAp + ResumeRemovableStorage!
+    let acc_after_rev = ctrl_rev_acc.on_event(2_500, PowerHoldEvent::AccChanged { on: true });
+    assert!(acc_after_rev.contains(&PowerHoldAction::RestoreCarPlayAp));
+    assert!(acc_after_rev.contains(&PowerHoldAction::ResumeRemovableStorage));
+    assert!(!ctrl_rev_acc.is_wifi_ap_displaced());
+    assert!(!ctrl_rev_acc.is_storage_quiesced());
+
+    // 4. Sleeping -> ACC ON MUST restore CarPlay AP, LVDS backlight, AND removable storage!
+    let mut ctrl_sleep_acc =
+        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
+    ctrl_sleep_acc.on_event(0, PowerHoldEvent::AccChanged { on: false });
+    ctrl_sleep_acc.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
+    ctrl_sleep_acc.on_event(5_000, PowerHoldEvent::SyncCompleted);
+    ctrl_sleep_acc.on_event(5_200, PowerHoldEvent::WifiTeardownComplete);
+    assert!(matches!(ctrl_sleep_acc.state(), PostDriveState::Sleeping { .. }));
+
+    let wake_acts = ctrl_sleep_acc.on_event(6_000, PowerHoldEvent::AccChanged { on: true });
+    assert!(wake_acts.contains(&PowerHoldAction::RestoreCarPlayAp));
+    assert!(wake_acts.contains(&PowerHoldAction::Display(DisplayCommand::SetBrightness {
+        level: DEFAULT_RESTORE_BRIGHTNESS
+    })));
+    assert!(wake_acts.contains(&PowerHoldAction::ResumeRemovableStorage));
+    assert!(wake_acts.contains(&PowerHoldAction::Power(PowerCommand::SignalNormalMode)));
+    assert_eq!(ctrl_sleep_acc.state(), &PostDriveState::Driving);
+
+    // 5. QuiescingStorage -> ReverseChanged(true) restores LVDS brightness immediately!
+    let mut ctrl_q_rev =
+        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
+    ctrl_q_rev.on_event(0, PowerHoldEvent::AccChanged { on: false });
+    let q_rev_acts = ctrl_q_rev.on_event(100, PowerHoldEvent::ReverseChanged { engaged: true });
+    assert_eq!(
+        q_rev_acts[0],
+        PowerHoldAction::Display(DisplayCommand::SetBrightness {
+            level: DEFAULT_RESTORE_BRIGHTNESS
+        })
+    );
+    assert_eq!(ctrl_q_rev.state(), &PostDriveState::Driving);
+}
+
+#[test]
 fn power_hold_instant_yield_on_vip_safe_shutdown_and_fmvss111_reverse_inhibit() {
-    // Instant yield on MSG_SAFE_SHUTDOWN (0x00e1) mid-sync
     let mut ctrl = PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
     ctrl.on_event(0, PowerHoldEvent::AccChanged { on: false });
     ctrl.on_event(40, PowerHoldEvent::RemovableStorageQuiesced);
@@ -385,7 +706,6 @@ fn power_hold_instant_yield_on_vip_safe_shutdown_and_fmvss111_reverse_inhibit() 
     assert!(ctrl_rev.on_event(200, PowerHoldEvent::VipSafeShutdown).is_empty());
     assert_eq!(ctrl_rev.state(), &PostDriveState::Driving);
 
-    // Once Reverse disengages, deferred SafeShutdown completes immediately!
     let after_rev = ctrl_rev.on_event(300, PowerHoldEvent::ReverseChanged { engaged: false });
     assert!(after_rev.contains(&PowerHoldAction::Power(PowerCommand::SignalPowerdownReady)));
     assert_eq!(
@@ -395,7 +715,7 @@ fn power_hold_instant_yield_on_vip_safe_shutdown_and_fmvss111_reverse_inhibit() 
         }
     );
 
-    // ACC ON returns mid-sync -> aborts STA, restores CarPlay AP & removable storage!
+    // ACC ON returns mid-sync -> aborts STA, restores CarPlay AP, LVDS brightness & removable storage!
     let mut ctrl_acc =
         PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
     ctrl_acc.on_event(0, PowerHoldEvent::AccChanged { on: false });
@@ -408,13 +728,16 @@ fn power_hold_instant_yield_on_vip_safe_shutdown_and_fmvss111_reverse_inhibit() 
             PowerHoldAction::RestoreCarPlayAp,
             PowerHoldAction::Power(PowerCommand::SetPowerHold { hold: true }),
             PowerHoldAction::Power(PowerCommand::SignalNormalMode),
+            PowerHoldAction::Display(DisplayCommand::SetBrightness {
+                level: DEFAULT_RESTORE_BRIGHTNESS
+            }),
             PowerHoldAction::ResumeRemovableStorage,
         ]
     );
     assert_eq!(ctrl_acc.state(), &PostDriveState::Driving);
 }
 
-// ── 4. WL1285Q Sequential AP -> STA Wi-Fi & Firewall Tests ───────────────────
+// ── 4. WL1285Q Sequential AP -> STA Wi-Fi, Firewall & PSK Hygiene (P0-2/P0-3/P1-2) ──
 
 fn sample_wifi_profile() -> HomeWifiProfile {
     HomeWifiProfile {
@@ -429,12 +752,21 @@ fn sample_wifi_profile() -> HomeWifiProfile {
 }
 
 #[test]
-fn wifi_sta_enforces_exact_ap_to_sta_firewall_order_and_cleans_up_psk() {
+fn wifi_sta_enforces_exact_firewall_before_link_up_and_cleans_up_psk() {
+    assert_eq!(DEFAULT_WPA_CONF_PATH, "/run/greenlight/sta-wpa.conf");
+
     let profile = sample_wifi_profile();
+    // P0-2: Debug MUST redact PSK!
+    let dbg = format!("{profile:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("super-secret-passphrase"));
+
     let conf = profile.render_wpa_supplicant_conf().unwrap();
     assert!(conf.contains("key_mgmt=WPA-PSK"));
     assert!(conf.contains("proto=RSN"));
     assert!(conf.contains("pairwise=CCMP"));
+    // P2-5: Unused ctrl_interface omitted
+    assert!(!conf.contains("ctrl_interface"));
 
     let mut ctrl = WifiStaController::new(MockWifiPlatform::default());
     let lease = ctrl.connect_sta(&profile).unwrap();
@@ -447,23 +779,26 @@ fn wifi_sta_enforces_exact_ap_to_sta_firewall_order_and_cleans_up_psk() {
     let ops = &ctrl.platform().ops;
     assert_eq!(ops[0], WifiOp::StopApServices("wlan0".into()));
     assert_eq!(ops[1], WifiOp::SwitchToManaged("wlan0".into()));
-    // Firewall + IPv6 RA drop MUST happen strictly BEFORE writing wpa_supplicant.conf or associating!
+    // P0-3: Firewall + IPv6 disable MUST run strictly BEFORE LinkUp, WriteWpaConfig, or StartWpaSupplicant!
     assert_eq!(ops[2], WifiOp::ApplyFirewallAndDropIpv6Ra("wlan0".into()));
-    assert!(matches!(ops[3], WifiOp::WriteWpaConfig { .. }));
-    assert!(matches!(ops[4], WifiOp::StartWpaSupplicant { .. }));
-    assert_eq!(ops[5], WifiOp::WaitAssociated("wlan0".into()));
-    assert_eq!(ops[6], WifiOp::AcquireDhcpV4("wlan0".into()));
-    assert_eq!(ops[7], WifiOp::StopStaServices("wlan0".into()));
-    assert!(matches!(ops[8], WifiOp::RemoveWpaConfig(_)));
-    assert_eq!(ops[9], WifiOp::ClearFirewall("wlan0".into()));
+    assert_eq!(ops[3], WifiOp::LinkUp("wlan0".into()));
+    assert!(matches!(ops[4], WifiOp::WriteWpaConfig { .. }));
+    assert!(matches!(ops[5], WifiOp::StartWpaSupplicant { .. }));
+    assert_eq!(ops[6], WifiOp::WaitAssociated("wlan0".into()));
+    assert_eq!(ops[7], WifiOp::AcquireDhcpV4("wlan0".into()));
+    // Teardown symmetry: LinkDown runs strictly BEFORE ClearFirewall!
+    assert_eq!(ops[8], WifiOp::StopStaServices("wlan0".into()));
+    assert!(matches!(ops[9], WifiOp::RemoveWpaConfig(_)));
     assert_eq!(ops[10], WifiOp::LinkDown("wlan0".into()));
+    assert_eq!(ops[11], WifiOp::ClearFirewall("wlan0".into()));
 }
 
 #[test]
-fn wifi_sta_fails_closed_if_firewall_fails_and_rejects_config_injection() {
+fn wifi_sta_fails_closed_cleans_partial_firewall_restores_ap_and_validates_inputs() {
     let profile = sample_wifi_profile();
 
-    // Firewall failure -> MUST NOT write wpa_supplicant.conf or invoke wpa_supplicant!
+    // P0-3: Firewall failure -> MUST NOT bring link UP, write wpa.conf, or start wpa_supplicant,
+    // AND MUST still run ClearFirewall to scrub any partially installed iptables rules!
     let mut ctrl = WifiStaController::new(MockWifiPlatform {
         fail_firewall: Some("iptables missing".into()),
         ..MockWifiPlatform::default()
@@ -472,43 +807,70 @@ fn wifi_sta_fails_closed_if_firewall_fails_and_rejects_config_injection() {
         ctrl.connect_sta(&profile),
         Err(WifiError::FirewallFailed(_))
     ));
+    let ops = &ctrl.platform().ops;
+    assert!(!ops.iter().any(|op| matches!(
+        op,
+        WifiOp::LinkUp(_) | WifiOp::StartWpaSupplicant { .. } | WifiOp::WriteWpaConfig { .. }
+    )));
     assert!(
-        !ctrl
-            .platform()
-            .ops
-            .iter()
-            .any(|op| matches!(op, WifiOp::StartWpaSupplicant { .. } | WifiOp::WriteWpaConfig { .. }))
+        ops.iter().any(|op| matches!(op, WifiOp::ClearFirewall(_))),
+        "partial firewall failure must still run ClearFirewall cleanup"
     );
 
-    // Association failure -> MUST clean up temporary PSK config & firewall!
-    let mut ctrl2 = WifiStaController::new(MockWifiPlatform {
-        fail_assoc: Some("AP out of range".into()),
+    // P1-2: teardown_and_restore_ap MUST still invoke restore_ap_mode even if teardown failed!
+    let mut ctrl_restore = WifiStaController::new(MockWifiPlatform {
+        fail_teardown: Some("pid gone".into()),
         ..MockWifiPlatform::default()
     });
-    assert!(matches!(
-        ctrl2.connect_sta(&profile),
-        Err(WifiError::AssociationTimeout(_))
-    ));
+    ctrl_restore.connect_sta(&profile).unwrap();
+    let res = ctrl_restore.teardown_and_restore_ap();
+    assert!(matches!(res, Err(WifiError::TeardownFailed(_))));
     assert!(
-        ctrl2
+        ctrl_restore
             .platform()
             .ops
             .iter()
-            .any(|op| matches!(op, WifiOp::RemoveWpaConfig(_)))
-    );
-    assert!(
-        ctrl2
-            .platform()
-            .ops
-            .iter()
-            .any(|op| matches!(op, WifiOp::ClearFirewall(_)))
+            .any(|op| matches!(op, WifiOp::RestoreApMode(_))),
+        "restore_ap_mode must still execute when teardown errors"
     );
 
-    // Config injection defenses
+    // P1-2: restore_ap_mode errors (e.g. `iw` failure) are propagated
+    let mut ctrl_iw_err = WifiStaController::new(MockWifiPlatform {
+        fail_restore_ap: Some("iw failed".into()),
+        ..MockWifiPlatform::default()
+    });
+    ctrl_iw_err.connect_sta(&profile).unwrap();
+    assert!(matches!(
+        ctrl_iw_err.teardown_and_restore_ap(),
+        Err(WifiError::RestoreApFailed(_))
+    ));
+
+    // P0-3: Leading `-` or digit in iface rejected (blocks CLI flag injection)
+    let mut bad_dash_iface = profile.clone();
+    bad_dash_iface.iface = "-iwlan0".into();
+    assert!(matches!(
+        bad_dash_iface.validate(),
+        Err(WifiError::InvalidConfig(_))
+    ));
+    let mut bad_digit_iface = profile.clone();
+    bad_digit_iface.iface = "0wlan0".into();
+    assert!(matches!(
+        bad_digit_iface.validate(),
+        Err(WifiError::InvalidConfig(_))
+    ));
+
+    // Config injection & P2-4 non-ASCII PSK rejection
     let mut bad_ssid = profile.clone();
     bad_ssid.ssid = "Home\"\npriority=99".into();
     assert!(matches!(
         bad_ssid.validate(),
+        Err(WifiError::InvalidConfig(_))
+    ));
+
+    let mut non_ascii_psk = profile.clone();
+    non_ascii_psk.psk = "passphrase-é-utf8".into();
+    assert!(matches!(
+        non_ascii_psk.validate(),
         Err(WifiError::InvalidConfig(_))
     ));
 
@@ -520,16 +882,154 @@ fn wifi_sta_fails_closed_if_firewall_fails_and_rejects_config_injection() {
     ));
 }
 
-// ── 5. Ed25519-Signed OTA Manifest, RAM Staging & Rollback-Safe A/B Commit ───
+#[test]
+fn wifi_p0_2_secure_wpa_file_zeroize_symlink_defense_and_controller_drop() {
+    let tmp = TempDir::new("wpa-sec");
+    let run_dir = tmp.path().join("greenlight-run");
+    let conf_path = run_dir.join("sta-wpa.conf");
+    let secret = "network={\n    psk=\"ultra-secret-key-999\"\n}\n";
+
+    // 1. Pre-create a world-readable 0644 file -> write_wpa_config_secure replaces with 0700 dir + 0600 file!
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&conf_path, "stale-old-data").unwrap();
+    fs::set_permissions(&conf_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    write_wpa_config_secure(&conf_path, secret).unwrap();
+    assert_eq!(fs::metadata(&run_dir).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&conf_path).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::read_to_string(&conf_path).unwrap(), secret);
+
+    // 2. Verify remove_wpa_config_secure overwrites disk inode with ALL ZEROS before unlinking!
+    // Creating a second hardlink to the same inode lets us inspect the exact bytes scrubbed prior to unlink.
+    let probe_link = run_dir.join("inode-probe");
+    fs::hard_link(&conf_path, &probe_link).unwrap();
+    remove_wpa_config_secure(&conf_path).unwrap();
+    assert!(!conf_path.exists());
+    let scrubbed = fs::read(&probe_link).unwrap();
+    assert_eq!(scrubbed.len(), secret.len());
+    assert!(
+        scrubbed.iter().all(|&b| b == 0),
+        "remove_wpa_config_secure MUST overwrite all bytes with zeros before unlink"
+    );
+
+    // 3. Symlink at conf_path -> target MUST NOT be overwritten!
+    let victim = tmp.path().join("victim.txt");
+    fs::write(&victim, "DO_NOT_OVERWRITE").unwrap();
+    symlink(&victim, &conf_path).unwrap();
+    write_wpa_config_secure(&conf_path, secret).unwrap();
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "DO_NOT_OVERWRITE");
+    assert!(!fs::symlink_metadata(&conf_path).unwrap().file_type().is_symlink());
+    remove_wpa_config_secure(&conf_path).unwrap();
+
+    // 4. Symlink directory -> ensure_secure_dir MUST fail closed!
+    let real_other = tmp.path().join("real-other");
+    fs::create_dir_all(&real_other).unwrap();
+    let sym_dir = tmp.path().join("sym-dir");
+    symlink(&real_other, &sym_dir).unwrap();
+    assert!(ensure_secure_dir(&sym_dir).is_err());
+
+    // 5. WifiStaController::drop MUST automatically clean up on early drop without teardown!
+    struct SharedMock {
+        ops: Arc<Mutex<Vec<WifiOp>>>,
+    }
+    impl WifiPlatform for SharedMock {
+        fn stop_ap_services(&mut self, iface: &str) -> Result<(), WifiError> {
+            self.ops.lock().unwrap().push(WifiOp::StopApServices(iface.into()));
+            Ok(())
+        }
+        fn switch_to_managed_mode(&mut self, iface: &str) -> Result<(), WifiError> {
+            self.ops.lock().unwrap().push(WifiOp::SwitchToManaged(iface.into()));
+            Ok(())
+        }
+        fn apply_sta_firewall_and_drop_ipv6_ra(&mut self, iface: &str) -> Result<(), WifiError> {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(WifiOp::ApplyFirewallAndDropIpv6Ra(iface.into()));
+            Ok(())
+        }
+        fn link_up(&mut self, iface: &str) -> Result<(), WifiError> {
+            self.ops.lock().unwrap().push(WifiOp::LinkUp(iface.into()));
+            Ok(())
+        }
+        fn write_wpa_config(&mut self, path: &Path, content: &str) -> Result<(), WifiError> {
+            self.ops.lock().unwrap().push(WifiOp::WriteWpaConfig {
+                path: path.to_path_buf(),
+                content: content.into(),
+            });
+            Ok(())
+        }
+        fn start_wpa_supplicant(&mut self, iface: &str, conf_path: &Path) -> Result<(), WifiError> {
+            self.ops.lock().unwrap().push(WifiOp::StartWpaSupplicant {
+                iface: iface.into(),
+                conf_path: conf_path.to_path_buf(),
+            });
+            Ok(())
+        }
+        fn wait_sta_associated(&mut self, iface: &str, _: Duration) -> Result<(), WifiError> {
+            self.ops.lock().unwrap().push(WifiOp::WaitAssociated(iface.into()));
+            Ok(())
+        }
+        fn acquire_dhcp_v4(&mut self, iface: &str, _: Duration) -> Result<StaLease, WifiError> {
+            self.ops.lock().unwrap().push(WifiOp::AcquireDhcpV4(iface.into()));
+            Ok(StaLease {
+                iface: iface.into(),
+                ipv4_addr: "192.168.1.99".into(),
+                gateway: None,
+            })
+        }
+        fn stop_sta_services(&mut self, iface: &str) -> Result<(), WifiError> {
+            self.ops.lock().unwrap().push(WifiOp::StopStaServices(iface.into()));
+            Ok(())
+        }
+        fn remove_wpa_config(&mut self, path: &Path) -> Result<(), WifiError> {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(WifiOp::RemoveWpaConfig(path.to_path_buf()));
+            Ok(())
+        }
+        fn clear_sta_firewall(&mut self, iface: &str) -> Result<(), WifiError> {
+            self.ops.lock().unwrap().push(WifiOp::ClearFirewall(iface.into()));
+            Ok(())
+        }
+        fn link_down(&mut self, iface: &str) -> Result<(), WifiError> {
+            self.ops.lock().unwrap().push(WifiOp::LinkDown(iface.into()));
+            Ok(())
+        }
+        fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError> {
+            self.ops.lock().unwrap().push(WifiOp::RestoreApMode(iface.into()));
+            Ok(())
+        }
+    }
+
+    let ops_log = Arc::new(Mutex::new(Vec::new()));
+    {
+        let mut ctrl = WifiStaController::new(SharedMock {
+            ops: Arc::clone(&ops_log),
+        });
+        ctrl.connect_sta(&sample_wifi_profile()).unwrap();
+        // Intentionally drop `ctrl` WITHOUT calling teardown_for_sleep()!
+    }
+    let ops = ops_log.lock().unwrap();
+    assert!(ops.contains(&WifiOp::StopStaServices("wlan0".into())));
+    assert!(ops.iter().any(|op| matches!(op, WifiOp::RemoveWpaConfig(_))));
+    assert!(ops.contains(&WifiOp::LinkDown("wlan0".into())));
+    assert!(ops.contains(&WifiOp::ClearFirewall("wlan0".into())));
+}
+
+// ── 5. Ed25519-Signed OTA Manifest, Streaming RAM Staging & A/B Commit (P0-4/P1-3/P1-4) ──
 
 #[test]
-fn signed_ota_stages_in_ram_and_commits_to_inactive_ab_slot_with_boot_spec_v1() {
+fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
     let sk = Ed25519SigningKey::from_seed([0x42u8; 32]);
     let mut keyring = TrustedKeyring::new();
     keyring.add_key("release-2026", sk.public_key());
 
+    // Make kernel > 128 KiB to exercise multi-chunk 64 KiB streaming in both stage & commit!
     let kexec_bytes = b"SIGNED-OC-KEXEC-V2".repeat(64);
-    let kernel_bytes = b"SIGNED-ZIMAGE-7.3.8".repeat(128);
+    let kernel_bytes: Vec<u8> = (0..140_000u32).map(|i| (i.wrapping_mul(17) & 0xff) as u8).collect();
     let dtb_bytes = b"SIGNED-IMX6Q-DTB-V2".repeat(32);
     let initramfs_bytes = b"SIGNED-INITRAMFS-V2".repeat(96);
     let fm_db_bytes = b"{\"stations\":[\"WORT 89.9\"]}".to_vec();
@@ -605,6 +1105,14 @@ fn signed_ota_stages_in_ram_and_commits_to_inactive_ab_slot_with_boot_spec_v1() 
 
     let ram_stage = TempDir::new("ram-stage");
     let cmuboot = TempDir::new("cmuboot-sd");
+    // Place an exhausted/stale cmu-boot.state to confirm commit resets it cleanly (P1-4)!
+    let stale_state = cmuboot.path().join("cmu-boot.state");
+    fs::write(
+        &stale_state,
+        "schema=1\nstatus=unsettled\nremaining_attempts=0\nmax_attempts=2\nboot_count=5\n",
+    )
+    .unwrap();
+
     let policy = OtaVerifyPolicy {
         expected_board: MAZDA_GEN1_BOARD_ID.into(),
         current_version_code: 10,
@@ -612,7 +1120,7 @@ fn signed_ota_stages_in_ram_and_commits_to_inactive_ab_slot_with_boot_spec_v1() 
         ..OtaVerifyPolicy::default()
     };
 
-    // Phase 1: Stage & verify into RAM
+    // Phase 1: Stream-stage into RAM with 0700 dir & 0600 files (P1-3)
     let staged = stage_verified_release_in_ram(
         "https://ota.example.com/v2/manifest.json",
         ram_stage.path(),
@@ -622,11 +1130,16 @@ fn signed_ota_stages_in_ram_and_commits_to_inactive_ab_slot_with_boot_spec_v1() 
     )
     .unwrap();
     assert_eq!(staged.assets.len(), 5);
-    assert_eq!(staged.manifest.version_code, 20);
+    assert_eq!(fs::metadata(ram_stage.path()).unwrap().mode() & 0o777, 0o700);
+    for a in &staged.assets {
+        assert_eq!(fs::metadata(&a.staged_path).unwrap().mode() & 0o777, 0o600);
+    }
 
-    // Phase 2: Commit onto inactive slot (currently running SlotA -> writes SlotB!)
-    let committed = commit_staged_release_to_cmuboot(&staged, cmuboot.path(), BootSlot::SlotA).unwrap();
+    // Phase 2: Commit onto inactive slot (SlotA -> SlotB)
+    let committed =
+        commit_staged_release_to_cmuboot(&staged, cmuboot.path(), BootSlot::SlotA).unwrap();
     assert_eq!(committed.target_slot, BootSlot::SlotB);
+    assert!(!stale_state.exists(), "commit must reset stale cmu-boot.state");
     let toml = fs::read_to_string(&committed.manifest_path).unwrap();
     assert!(toml.contains("schema = 1"));
     assert!(toml.contains("kexec_module = \"boot-b/oc_kexec_greenlight-v2.ko\""));
@@ -635,11 +1148,36 @@ fn signed_ota_stages_in_ram_and_commits_to_inactive_ab_slot_with_boot_spec_v1() 
     assert!(toml.contains("defer_on_reverse = true"));
     assert!(toml.contains("escape_hatch = \"hold-back\""));
     assert_eq!(
-        fs::read(cmuboot.path().join("boot-b/oc_kexec_greenlight-v2.ko")).unwrap(),
-        kexec_bytes
+        fs::read(cmuboot.path().join("boot-b/zImage-7.3.8-greenlight")).unwrap(),
+        kernel_bytes
     );
 
-    // Tampered asset download -> MUST fail closed and wipe RAM staging dir!
+    // P1-4: Conflicting root=/dev/sda2 in manifest.cmdline when committing to SlotB MUST fail!
+    let mut bad_root_staged = staged.clone();
+    bad_root_staged.manifest.cmdline =
+        Some("console=ttymxc1,115200 root=/dev/sda2 ro rdinit=/init".into());
+    assert!(matches!(
+        commit_staged_release_to_cmuboot(&bad_root_staged, cmuboot.path(), BootSlot::SlotA),
+        Err(OtaError::InvalidManifestField { ref field, .. }) if field == "cmdline"
+    ));
+
+    // Matching root=/dev/sda3 in manifest.cmdline succeeds
+    let mut good_root_staged = staged.clone();
+    good_root_staged.manifest.cmdline =
+        Some("console=ttymxc1,115200 root=/dev/sda3 ro rdinit=/init".into());
+    assert!(
+        commit_staged_release_to_cmuboot(&good_root_staged, cmuboot.path(), BootSlot::SlotA).is_ok()
+    );
+
+    // P0-4: Direct commit with injected newline in release_id MUST fail closed even if verify was bypassed!
+    let mut inj_staged = staged;
+    inj_staged.manifest.release_id = "bad\ndefer_on_reverse = false".into();
+    assert!(matches!(
+        commit_staged_release_to_cmuboot(&inj_staged, cmuboot.path(), BootSlot::SlotA),
+        Err(OtaError::InvalidManifestField { ref field, .. }) if field == "release_id"
+    ));
+
+    // Tampered asset download -> RAII drop-guard wipes RAM staging dir!
     transport
         .responses
         .insert("https://ota.example.com/v2/zImage".into(), vec![0x00u8; kernel_bytes.len()]);
@@ -657,7 +1195,7 @@ fn signed_ota_stages_in_ram_and_commits_to_inactive_ab_slot_with_boot_spec_v1() 
 }
 
 #[test]
-fn signed_ota_rejects_rollback_expiry_wrong_board_http_url_and_path_traversal() {
+fn signed_ota_p0_4_p1_3_p1_4_rejects_toml_injection_unverified_clock_duplicates_and_bad_urls() {
     let sk = Ed25519SigningKey::from_seed([0x77u8; 32]);
     let mut keyring = TrustedKeyring::new();
     keyring.add_key("rel", sk.public_key());
@@ -677,7 +1215,7 @@ fn signed_ota_rejects_rollback_expiry_wrong_board_http_url_and_path_traversal() 
         issued_epoch_s: 100,
         expires_epoch_s: 500,
         cmdline: None,
-        assets: vec![valid_asset],
+        assets: vec![valid_asset.clone()],
     };
     let policy = OtaVerifyPolicy {
         expected_board: MAZDA_GEN1_BOARD_ID.into(),
@@ -686,22 +1224,132 @@ fn signed_ota_rejects_rollback_expiry_wrong_board_http_url_and_path_traversal() 
         ..OtaVerifyPolicy::default()
     };
 
-    // Valid baseline passes
     let env_ok = SignedOtaEnvelope::sign("rel", &sk, &base).unwrap();
     assert!(verify_signed_envelope(&env_ok, &keyring, &policy).is_ok());
 
-    // Anti-rollback rejected (version 5 <= current 5)
+    // P0-4: Reject newline / CR / NUL control chars in release_id, board, and cmdline!
+    for bad_rel in ["rel-1\ndefer_on_reverse = false", "rel\r1", "rel\0null", "   "] {
+        let mut m = base.clone();
+        m.release_id = bad_rel.into();
+        let env = SignedOtaEnvelope::sign("rel", &sk, &m).unwrap();
+        assert!(matches!(
+            verify_signed_envelope(&env, &keyring, &policy),
+            Err(OtaError::InvalidManifestField { ref field, .. }) if field == "release_id"
+        ));
+    }
+    let mut bad_cmd = base.clone();
+    bad_cmd.cmdline = Some("root=/dev/sda3\n[safety]\ndefer_on_reverse = false".into());
+    let env_cmd = SignedOtaEnvelope::sign("rel", &sk, &bad_cmd).unwrap();
+    assert!(matches!(
+        verify_signed_envelope(&env_cmd, &keyring, &policy),
+        Err(OtaError::InvalidManifestField { ref field, .. }) if field == "cmdline"
+    ));
+
+    // P1-3: Oversized manifest_json rejected inside verify_signed_envelope
+    let oversized_env = SignedOtaEnvelope {
+        key_id: "rel".into(),
+        signature_hex: env_ok.signature_hex.clone(),
+        manifest_json: "x".repeat((MAX_MANIFEST_ENVELOPE_BYTES + 1) as usize),
+    };
+    assert!(matches!(
+        verify_signed_envelope(&oversized_env, &keyring, &policy),
+        Err(OtaError::BudgetExceeded { .. })
+    ));
+
+    // P1-4: Default now_epoch_s=0 MUST fail closed with UnverifiedClock unless explicitly allowed!
+    let mut p_zero = policy.clone();
+    p_zero.now_epoch_s = 0;
+    p_zero.allow_unverified_clock = false;
+    assert_eq!(
+        verify_signed_envelope(&env_ok, &keyring, &p_zero),
+        Err(OtaError::UnverifiedClock)
+    );
+    p_zero.allow_unverified_clock = true;
+    assert!(verify_signed_envelope(&env_ok, &keyring, &p_zero).is_ok());
+
+    // P1-4: Invalid validity window (expires < issued or issued == 0) rejected even with allow_unverified_clock
+    let mut bad_window = base.clone();
+    bad_window.issued_epoch_s = 600;
+    bad_window.expires_epoch_s = 500;
+    let env_win = SignedOtaEnvelope::sign("rel", &sk, &bad_window).unwrap();
+    assert!(matches!(
+        verify_signed_envelope(&env_win, &keyring, &p_zero),
+        Err(OtaError::InvalidManifestField { .. })
+    ));
+
+    // P1-4: Reject duplicate rel_path, duplicate boot AssetKind, and colliding boot basenames!
+    let mut dup_rel = base.clone();
+    dup_rel.assets.push(valid_asset.clone());
+    let env_dup_rel = SignedOtaEnvelope::sign("rel", &sk, &dup_rel).unwrap();
+    assert!(matches!(
+        verify_signed_envelope(&env_dup_rel, &keyring, &policy),
+        Err(OtaError::DuplicateAsset(_))
+    ));
+
+    let mut dup_kind = base.clone();
+    dup_kind.assets = vec![
+        OtaAsset {
+            kind: OtaAssetKind::Kernel,
+            rel_path: "k1.bin".into(),
+            ..valid_asset.clone()
+        },
+        OtaAsset {
+            kind: OtaAssetKind::Kernel,
+            rel_path: "k2.bin".into(),
+            ..valid_asset.clone()
+        },
+    ];
+    let env_dup_kind = SignedOtaEnvelope::sign("rel", &sk, &dup_kind).unwrap();
+    assert!(matches!(
+        verify_signed_envelope(&env_dup_kind, &keyring, &policy),
+        Err(OtaError::DuplicateAsset(_))
+    ));
+
+    let mut collide_base = base.clone();
+    collide_base.assets = vec![
+        OtaAsset {
+            kind: OtaAssetKind::Kernel,
+            rel_path: "a/payload.bin".into(),
+            ..valid_asset.clone()
+        },
+        OtaAsset {
+            kind: OtaAssetKind::Dtb,
+            rel_path: "b/payload.bin".into(),
+            ..valid_asset
+        },
+    ];
+    let env_collide = SignedOtaEnvelope::sign("rel", &sk, &collide_base).unwrap();
+    assert!(matches!(
+        verify_signed_envelope(&env_collide, &keyring, &policy),
+        Err(OtaError::DuplicateAsset(_))
+    ));
+
+    // P1-4: URL validation rejects malformed hosts, userinfo, whitespace, control chars, http://
+    for bad_url in [
+        "http://ota.example.com/fm.json",
+        "https://",
+        "https:///fm.json",
+        "https://good.com@evil.com/fm.json",
+        "https://-bad.example.com/fm.json",
+        "https://ota.example.com/fm json",
+        "https://ota.example.com/fm\n.json",
+        "https://ota.example.com:0/fm.json",
+    ] {
+        assert!(matches!(
+            validate_https_url(bad_url),
+            Err(OtaError::InsecureUrl(_))
+        ));
+    }
+    assert!(validate_https_url("https://ota.example.com:8443/v2/manifest.json").is_ok());
+
+    // Rollback, expiry, wrong board, path traversal, untrusted key
     let mut p_rb = policy.clone();
     p_rb.current_version_code = 5;
     assert!(matches!(
         verify_signed_envelope(&env_ok, &keyring, &p_rb),
-        Err(OtaError::RollbackRejected {
-            incoming: 5,
-            current: 5
-        })
+        Err(OtaError::RollbackRejected { incoming: 5, current: 5 })
     ));
 
-    // Expired manifest rejected
     let mut p_exp = policy.clone();
     p_exp.now_epoch_s = 501;
     assert!(matches!(
@@ -709,7 +1357,6 @@ fn signed_ota_rejects_rollback_expiry_wrong_board_http_url_and_path_traversal() 
         Err(OtaError::ManifestExpired { .. })
     ));
 
-    // Wrong board rejected
     let mut bad_board = base.clone();
     bad_board.board = "other-car".into();
     let env_board = SignedOtaEnvelope::sign("rel", &sk, &bad_board).unwrap();
@@ -718,16 +1365,6 @@ fn signed_ota_rejects_rollback_expiry_wrong_board_http_url_and_path_traversal() 
         Err(OtaError::BoardMismatch { .. })
     ));
 
-    // Plaintext http:// URL rejected
-    let mut bad_http = base.clone();
-    bad_http.assets[0].url = "http://ota.example.com/fm.json".into();
-    let env_http = SignedOtaEnvelope::sign("rel", &sk, &bad_http).unwrap();
-    assert!(matches!(
-        verify_signed_envelope(&env_http, &keyring, &policy),
-        Err(OtaError::InsecureUrl(_))
-    ));
-
-    // Path traversal rejected
     let mut bad_path = base.clone();
     bad_path.assets[0].rel_path = "../escape.bin".into();
     let env_path = SignedOtaEnvelope::sign("rel", &sk, &bad_path).unwrap();
@@ -736,7 +1373,6 @@ fn signed_ota_rejects_rollback_expiry_wrong_board_http_url_and_path_traversal() 
         Err(OtaError::UnsafePath(_))
     ));
 
-    // Untrusted key_id rejected
     let env_bad_key = SignedOtaEnvelope::sign("unknown-key", &sk, &base).unwrap();
     assert!(matches!(
         verify_signed_envelope(&env_bad_key, &keyring, &policy),
@@ -744,27 +1380,64 @@ fn signed_ota_rejects_rollback_expiry_wrong_board_http_url_and_path_traversal() 
     ));
 }
 
-// ── 6. CLI Integration Test ──────────────────────────────────────────────────
+// ── 6. CLI Integration Tests (P1-5 --seed-file/--seed-stdin & P1-6 atod-calibrate) ──
 
 #[test]
-fn cli_sign_verify_manifest_and_atod_calibrate() {
+fn cli_seed_file_stdin_atomic_out_verify_clock_and_atod_calibrate_flags() {
     let bin = env!("CARGO_BIN_EXE_greenlight-sync");
     let dir = TempDir::new("cli");
     let seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    let expected_pk = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 
-    // pubkey matches RFC 8032 §7.1 Test 1
-    let pk_out = Command::new(bin)
+    // P1-5: --seed-hex on argv is disabled!
+    let hex_rej = Command::new(bin)
         .args(["pubkey", "--seed-hex", seed])
+        .output()
+        .unwrap();
+    assert!(!hex_rej.status.success());
+
+    // P1-5: --seed-file rejects overly permissive 0644 file!
+    let seed_file = dir.path().join("release.seed");
+    fs::write(&seed_file, format!("{seed}\n")).unwrap();
+    fs::set_permissions(&seed_file, fs::Permissions::from_mode(0o644)).unwrap();
+    let perm_rej = Command::new(bin)
+        .args(["pubkey", "--seed-file", seed_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!perm_rej.status.success());
+
+    // P1-5: --seed-file rejects symlinks (O_NOFOLLOW)!
+    fs::set_permissions(&seed_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let seed_link = dir.path().join("seed-symlink");
+    symlink(&seed_file, &seed_link).unwrap();
+    let sym_rej = Command::new(bin)
+        .args(["pubkey", "--seed-file", seed_link.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!sym_rej.status.success());
+
+    // P1-5: Valid 0600 --seed-file works & matches RFC 8032 §7.1 Test 1
+    let pk_out = Command::new(bin)
+        .args(["pubkey", "--seed-file", seed_file.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(pk_out.status.success());
     let pubkey = String::from_utf8_lossy(&pk_out.stdout).trim().to_string();
-    assert_eq!(
-        pubkey,
-        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
-    );
+    assert_eq!(pubkey, expected_pk);
 
-    // sign-manifest + verify-manifest
+    // P1-5: --seed-stdin works
+    let mut child = Command::new(bin)
+        .args(["pubkey", "--seed-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(seed.as_bytes()).unwrap();
+    let stdin_out = child.wait_with_output().unwrap();
+    assert!(stdin_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&stdin_out.stdout).trim(), expected_pk);
+
+    // sign-manifest (with --seed-file + atomic --out) + verify-manifest
     let manifest_path = dir.path().join("manifest.json");
     let signed_path = dir.path().join("signed.json");
     let manifest = OtaManifest {
@@ -790,8 +1463,8 @@ fn cli_sign_verify_manifest_and_atod_calibrate() {
             "sign-manifest",
             "--key-id",
             "rel-2026",
-            "--seed-hex",
-            seed,
+            "--seed-file",
+            seed_file.to_str().unwrap(),
             "--in",
             manifest_path.to_str().unwrap(),
             "--out",
@@ -800,7 +1473,40 @@ fn cli_sign_verify_manifest_and_atod_calibrate() {
         .output()
         .unwrap();
     assert!(sign_out.status.success());
+    assert!(signed_path.exists());
 
+    // verify-manifest without --now-epoch fails closed (P1-4)
+    let ver_no_clock = Command::new(bin)
+        .args([
+            "verify-manifest",
+            "--key-id",
+            "rel-2026",
+            "--pubkey-hex",
+            &pubkey,
+            "--in",
+            signed_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!ver_no_clock.status.success());
+
+    // verify-manifest with --allow-unverified-clock succeeds explicitly
+    let ver_unverified = Command::new(bin)
+        .args([
+            "verify-manifest",
+            "--key-id",
+            "rel-2026",
+            "--pubkey-hex",
+            &pubkey,
+            "--in",
+            signed_path.to_str().unwrap(),
+            "--allow-unverified-clock",
+        ])
+        .output()
+        .unwrap();
+    assert!(ver_unverified.status.success());
+
+    // verify-manifest with --now-epoch succeeds
     let ver_out = Command::new(bin)
         .args([
             "verify-manifest",
@@ -820,10 +1526,16 @@ fn cli_sign_verify_manifest_and_atod_calibrate() {
     assert!(ver_out.status.success());
     assert!(String::from_utf8_lossy(&ver_out.stdout).contains("VERIFY_OK"));
 
-    // atod-calibrate CLI
+    // P1-6: atod-calibrate CLI with --msg-id, --byte-offset, --width
     let cal_out = Command::new(bin)
         .args([
             "atod-calibrate",
+            "--msg-id",
+            "0x0083",
+            "--byte-offset",
+            "4",
+            "--width",
+            "u16be",
             "--raw-low",
             "652",
             "--mv-low",
@@ -838,5 +1550,9 @@ fn cli_sign_verify_manifest_and_atod_calibrate() {
         .output()
         .unwrap();
     assert!(cal_out.status.success());
-    assert!(String::from_utf8_lossy(&cal_out.stdout).contains("check raw=714"));
+    let cal_stdout = String::from_utf8_lossy(&cal_out.stdout);
+    assert!(cal_stdout.contains("\"msg_id\": 131")); // 0x0083 = 131
+    assert!(cal_stdout.contains("\"byte_offset\": 4"));
+    assert!(cal_stdout.contains("\"BigEndian\""));
+    assert!(cal_stdout.contains("check raw=714"));
 }

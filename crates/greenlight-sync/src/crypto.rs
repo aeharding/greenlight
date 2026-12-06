@@ -1,5 +1,5 @@
-//! Pure-Rust, zero-unsafe, zero-external-dependency cryptographic primitives for
-//! signed OTA verification:
+//! Pure-Rust, zero-external-dependency cryptographic primitives for signed OTA
+//! verification (with minimal `unsafe` confined solely to volatile secret zeroization):
 //! - FIPS 180-4 SHA-256 (streaming file verification & manifest hashing)
 //! - FIPS 180-4 SHA-512 (RFC 8032 Ed25519 digest engine)
 //! - RFC 8032 Ed25519 strict canonical signature verification & signing
@@ -9,8 +9,30 @@
 
 use std::fmt;
 use std::io::{self, Read};
+use std::sync::atomic::{Ordering, compiler_fence};
 
 const STREAM_BUF_LEN: usize = 64 * 1024;
+
+/// Overwrite a sensitive byte slice with zeros using volatile writes + a `SeqCst`
+/// compiler fence so the optimizer cannot elide secret scrubbing.
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, uniquely borrowed `&mut u8` inside `buf`.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Overwrite a sensitive `String`'s backing bytes with zeros before clearing it.
+pub fn zeroize_string(s: &mut String) {
+    // SAFETY: writing ASCII NUL (`0x00`) bytes preserves valid UTF-8 before `clear()`.
+    unsafe {
+        zeroize_bytes(s.as_bytes_mut());
+    }
+    s.clear();
+}
 
 // ── Hex & Digest Types ───────────────────────────────────────────────────────
 
@@ -96,10 +118,27 @@ impl fmt::Debug for Ed25519Signature {
 }
 
 /// Ed25519 signing seed (32-byte private key seed per RFC 8032 §5.1.5).
+///
+/// The secret seed is zeroized on drop and redacted in [`fmt::Debug`].
 #[derive(Clone)]
 pub struct Ed25519SigningKey {
     seed: [u8; 32],
     public: Ed25519PublicKey,
+}
+
+impl Drop for Ed25519SigningKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.seed);
+    }
+}
+
+impl fmt::Debug for Ed25519SigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ed25519SigningKey")
+            .field("seed", &"<redacted>")
+            .field("public", &self.public)
+            .finish()
+    }
 }
 
 impl Ed25519SigningKey {
@@ -109,7 +148,8 @@ impl Ed25519SigningKey {
     }
 
     pub fn from_seed_hex(s: &str) -> Result<Self, CryptoError> {
-        Ok(Self::from_seed(decode_hex_array::<32>(s)?))
+        let seed = decode_hex_array::<32>(s)?;
+        Ok(Self::from_seed(seed))
     }
 
     pub fn public_key(&self) -> Ed25519PublicKey {
@@ -848,6 +888,19 @@ impl EdwardsPoint {
         }
     }
 
+    /// Complete unified doubling on twisted Edwards curve with a = -1.
+    fn double(self, two_d: Fe) -> Self {
+        self.add(self, two_d)
+    }
+
+    /// Returns `true` iff `self` lies in the 8-torsion small-order subgroup (`[8]P == IDENTITY`).
+    fn is_small_order(self, two_d: Fe) -> bool {
+        let p2 = self.double(two_d);
+        let p4 = p2.double(two_d);
+        let p8 = p4.double(two_d);
+        ct_eq_bytes(&p8.encode(), &Self::IDENTITY.encode())
+    }
+
     fn scalar_mul(self, scalar: &[u8; 32]) -> Self {
         let d = edwards_d();
         let two_d = d.add(d);
@@ -976,19 +1029,23 @@ fn clamp_secret(digest_lo: &[u8]) -> [u8; 32] {
 }
 
 fn ed25519_public_from_seed(seed: &[u8; 32]) -> [u8; 32] {
-    let h = Sha512::hash_bytes(seed);
-    let a = clamp_secret(&h[..32]);
-    EdwardsPoint::basepoint().scalar_mul(&a).encode()
+    let mut h = Sha512::hash_bytes(seed);
+    let mut a = clamp_secret(&h[..32]);
+    let pk = EdwardsPoint::basepoint().scalar_mul(&a).encode();
+    zeroize_bytes(&mut h);
+    zeroize_bytes(&mut a);
+    pk
 }
 
 fn ed25519_sign(seed: &[u8; 32], public: &[u8; 32], message: &[u8]) -> [u8; 64] {
-    let h = Sha512::hash_bytes(seed);
-    let a = clamp_secret(&h[..32]);
+    let mut h = Sha512::hash_bytes(seed);
+    let mut a = clamp_secret(&h[..32]);
 
     let mut hr = Sha512::new();
     hr.update(&h[32..64]);
     hr.update(message);
-    let r = scalar_reduce_u512(&hr.finalize());
+    let mut r_wide = hr.finalize();
+    let mut r = scalar_reduce_u512(&r_wide);
     let r_enc = EdwardsPoint::basepoint().scalar_mul(&r).encode();
 
     let mut hk = Sha512::new();
@@ -999,6 +1056,11 @@ fn ed25519_sign(seed: &[u8; 32], public: &[u8; 32], message: &[u8]) -> [u8; 64] 
 
     let s = scalar_mul_add_mod_l(&r, &k, &a);
 
+    zeroize_bytes(&mut h);
+    zeroize_bytes(&mut a);
+    zeroize_bytes(&mut r_wide);
+    zeroize_bytes(&mut r);
+
     let mut sig = [0u8; 64];
     sig[..32].copy_from_slice(&r_enc);
     sig[32..64].copy_from_slice(&s);
@@ -1006,11 +1068,20 @@ fn ed25519_sign(seed: &[u8; 32], public: &[u8; 32], message: &[u8]) -> [u8; 64] 
 }
 
 fn ed25519_verify(public: &[u8; 32], message: &[u8], sig: &[u8; 64]) -> Result<(), CryptoError> {
+    let d = edwards_d();
+    let two_d = d.add(d);
+
     let a_pt = EdwardsPoint::decode(public).ok_or(CryptoError::InvalidPublicKey)?;
+    if a_pt.is_small_order(two_d) {
+        return Err(CryptoError::InvalidPublicKey);
+    }
 
     let mut r_bytes = [0u8; 32];
     r_bytes.copy_from_slice(&sig[..32]);
     let r_pt = EdwardsPoint::decode(&r_bytes).ok_or(CryptoError::InvalidSignatureEncoding)?;
+    if r_pt.is_small_order(two_d) {
+        return Err(CryptoError::InvalidSignatureEncoding);
+    }
 
     let mut s_bytes = [0u8; 32];
     s_bytes.copy_from_slice(&sig[32..64]);
@@ -1024,8 +1095,6 @@ fn ed25519_verify(public: &[u8; 32], message: &[u8], sig: &[u8; 64]) -> Result<(
     hk.update(message);
     let k = scalar_reduce_u512(&hk.finalize());
 
-    let d = edwards_d();
-    let two_d = d.add(d);
     let lhs = EdwardsPoint::basepoint().scalar_mul(&s_bytes);
     let rhs = r_pt.add(a_pt.scalar_mul(&k), two_d);
 

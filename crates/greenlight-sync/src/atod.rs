@@ -7,8 +7,17 @@
 //!   forcing conservative short post-drive hold ceilings.
 //! - Once two DPS-150 reference points (e.g., `11_500 mV` and `14_200 mV`) are recorded,
 //!   [`AtodCalibration::from_two_points`] yields exact integer millivolt scaling with zero float drift.
+//!
+//! ## Planned 2-Layer Car HAL Boundary Migration
+//! Per `AGENTS.md`, board-specific Renesas VIP SPI MsgID decoding (`0x0081`/`0x0083`) will move into
+//! Layer 1 (`crates/greenlight-hal-mazda-gen1`) behind a vehicle-agnostic `greenlight-hal`
+//! `BatteryVoltageMv` event before daemon integration, leaving `greenlight-sync` strictly on Layer 2.
 
 use serde::{Deserialize, Serialize};
+
+/// Upper bound of plausible 12 V automotive battery/alternator rail readings (20.0 V).
+/// Readings above this (or `< 0 mV`) indicate a pegged/faulted ADC (e.g. `0xFFFF`) and return `None`.
+pub const MAX_PLAUSIBLE_BATTERY_MV: u32 = 20_000;
 
 /// VIP SPI MsgIDs relevant to post-drive power hold and ATOD battery monitoring.
 pub const MSG_VIP_POWER_HOLD: u16 = 0x0043;
@@ -65,15 +74,33 @@ impl AtodCalibration {
         raw_high: u16,
         mv_high: u32,
     ) -> Result<Self, String> {
+        if msg_id != MSG_VIP_ATOD_0081 && msg_id != MSG_VIP_ATOD_0083 {
+            return Err(format!(
+                "unsupported VIP ATOD msg_id 0x{msg_id:04x} (expected 0x0081 or 0x0083)"
+            ));
+        }
+        if matches!(width, SampleWidth::U8) && raw_high > u16::from(u8::MAX) {
+            return Err(format!(
+                "raw_high ({raw_high}) exceeds 8-bit sample range (0..=255) for SampleWidth::U8"
+            ));
+        }
         if raw_high <= raw_low {
             return Err("raw_high must be strictly greater than raw_low".to_string());
         }
         if mv_high <= mv_low {
             return Err("mv_high must be strictly greater than mv_low".to_string());
         }
+        if mv_high > MAX_PLAUSIBLE_BATTERY_MV {
+            return Err(format!(
+                "mv_high ({mv_high} mV) exceeds plausible automotive maximum ({MAX_PLAUSIBLE_BATTERY_MV} mV)"
+            ));
+        }
         let d_raw = i64::from(raw_high) - i64::from(raw_low);
         let d_uv = (i64::from(mv_high) - i64::from(mv_low)) * 1000;
         let scale_uv = (d_uv + d_raw / 2) / d_raw; // rounded integer uV/LSB
+        if scale_uv <= 0 {
+            return Err("computed scale_uv_per_lsb must be > 0".to_string());
+        }
         let offset_mv = i64::from(mv_low) - (i64::from(raw_low) * scale_uv + 500) / 1000;
 
         let scale_uv_per_lsb = u32::try_from(scale_uv)
@@ -91,10 +118,17 @@ impl AtodCalibration {
     }
 
     pub fn is_calibrated(&self) -> bool {
-        matches!(self, Self::Linear { .. })
+        matches!(
+            self,
+            Self::Linear {
+                scale_uv_per_lsb,
+                ..
+            } if *scale_uv_per_lsb > 0
+        )
     }
 
-    /// Convert a raw ADC sample to millivolts if calibrated.
+    /// Convert a raw ADC sample to millivolts if calibrated and within plausible vehicle
+    /// voltage bounds (`0..=20_000 mV`). Returns `None` on zero scale or out-of-range/pegged ADC faults.
     pub fn raw_to_mv(&self, raw: u16) -> Option<u32> {
         match *self {
             Self::Uncalibrated => None,
@@ -103,9 +137,15 @@ impl AtodCalibration {
                 offset_mv,
                 ..
             } => {
+                if scale_uv_per_lsb == 0 {
+                    return None;
+                }
                 let mv = i64::from(offset_mv)
                     + (i64::from(raw) * i64::from(scale_uv_per_lsb) + 500) / 1000;
-                Some(mv.clamp(0, 30_000) as u32)
+                if !(0..=i64::from(MAX_PLAUSIBLE_BATTERY_MV)).contains(&mv) {
+                    return None;
+                }
+                Some(mv as u32)
             }
         }
     }
@@ -157,12 +197,12 @@ pub fn decode_atod_frame(
                 SampleWidth::U8 => u16::from(*payload.get(byte_offset)?),
                 SampleWidth::U16(ByteOrder::LittleEndian) => {
                     let lo = *payload.get(byte_offset)?;
-                    let hi = *payload.get(byte_offset + 1)?;
+                    let hi = *payload.get(byte_offset.checked_add(1)?)?;
                     u16::from_le_bytes([lo, hi])
                 }
                 SampleWidth::U16(ByteOrder::BigEndian) => {
                     let hi = *payload.get(byte_offset)?;
-                    let lo = *payload.get(byte_offset + 1)?;
+                    let lo = *payload.get(byte_offset.checked_add(1)?)?;
                     u16::from_be_bytes([hi, lo])
                 }
             };

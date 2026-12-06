@@ -2,10 +2,11 @@
 //!
 //! Safety guarantees:
 //! 1. **Zero 12 V battery drain risk:** Enforces a strict wall-clock hold ceiling
-//!    (default 90 s calibrated / 45 s uncalibrated, hard-capped at 180 s), a sustained
-//!    low-voltage cutoff (`>= 11_900 mV` across 2 consecutive ATOD samples), an immediate
-//!    single-sample critical cutoff (`<= 11_500 mV`), and stale-ATOD yield if voltage
-//!    telemetry stops arriving.
+//!    (default 90 s calibrated / 45 s uncalibrated, hard-capped at 180 s overall across
+//!    quiesce + hold + teardown), a sustained low-voltage cutoff (`< 11_900 mV` across 2
+//!    consecutive ATOD samples with `150 mV` recovery hysteresis), an immediate single-sample
+//!    critical cutoff (`<= 11_500 mV` across all active post-drive states), and mandatory
+//!    stale-ATOD yield (`1–30 s`, never disabled) if voltage telemetry stops arriving.
 //! 2. **Instant yield on `MSG_SAFE_SHUTDOWN (0x00e1)`:** Immediately aborts sync and
 //!    emits `DisplayCommand::SetBrightness { level: 0 }`, `PowerCommand::SignalPowerdownReady`,
 //!    and `PowerCommand::SetPowerHold { hold: false }` -> `0.002 A` deep sleep.
@@ -35,14 +36,42 @@ pub const DEFAULT_LOW_VOLTAGE_CUTOFF_MV: u32 = 11_900;
 /// Default immediate single-sample critical voltage cutoff (11.5 V).
 pub const DEFAULT_CRITICAL_VOLTAGE_MV: u32 = 11_500;
 
+/// Hysteresis margin above `low_voltage_cutoff_mv` required to reset `low_voltage_streak` (150 mV).
+/// Prevents ADC noise or Wi-Fi TX current ripple from defeating the 2-sample low-voltage cutoff.
+pub const LOW_VOLTAGE_HYSTERESIS_MV: u32 = 150;
+
 /// Maximum time allowed for removable SD/USB RO quiesce before 0.41 s USB rail drop.
 pub const DEFAULT_STORAGE_QUIESCE_DEADLINE_MS: u64 = 250;
 
 /// Timeout waiting for storage quiesce acknowledgment before proceeding with Wi-Fi STA sync.
 pub const DEFAULT_STORAGE_QUIESCE_WAIT_MS: u64 = 350;
 
+/// Hard upper bound for `storage_quiesce_wait_ms` (1 s).
+pub const MAX_STORAGE_QUIESCE_WAIT_MS: u64 = 1_000;
+
 /// Maximum time allowed for graceful Wi-Fi STA teardown before releasing VIP power hold.
 pub const DEFAULT_TEARDOWN_TIMEOUT_MS: u64 = 1_500;
+
+/// Hard upper bound for `teardown_timeout_ms` (5 s).
+pub const MAX_TEARDOWN_TIMEOUT_MS: u64 = 5_000;
+
+/// Minimum allowed calibrated ATOD stale timeout (1 s — never disabled).
+pub const MIN_ATOD_STALE_TIMEOUT_MS: u64 = 1_000;
+
+/// Maximum allowed calibrated ATOD stale timeout (30 s).
+pub const MAX_ATOD_STALE_TIMEOUT_MS: u64 = 30_000;
+
+/// Maximum consecutive low-voltage debounce samples (prevents misconfiguration disabling cutoff).
+pub const MAX_LOW_VOLTAGE_DEBOUNCE: u8 = 5;
+
+/// Default LVDS brightness restored on FMVSS 111 Reverse engage or ACC ON (Mazda Gen-1 day scale).
+pub const DEFAULT_RESTORE_BRIGHTNESS: u16 = 5_000;
+
+/// Minimum allowable restored LVDS brightness (matches Mazda Gen-1 `REVERSE_MIN_BRIGHTNESS`).
+pub const MIN_RESTORE_BRIGHTNESS: u16 = 1_200;
+
+/// Maximum allowable LVDS brightness (`LVDS_BRIGHTNESS_MAX`).
+pub const MAX_RESTORE_BRIGHTNESS: u16 = 5_000;
 
 /// Configuration for [`PostDriveController`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,16 +85,18 @@ pub struct PostDrivePolicy {
     pub low_voltage_cutoff_mv: u32,
     /// Immediate single-sample emergency voltage cutoff in mV.
     pub critical_voltage_mv: u32,
-    /// Consecutive low-voltage samples before yielding (`>= 1`, default `2`).
+    /// Consecutive low-voltage samples before yielding (`1..=5`, default `2`).
     pub low_voltage_debounce: u8,
-    /// If ATOD is calibrated and no voltage sample arrives for this long, yield cleanly (default 15 s).
+    /// If ATOD is calibrated and no voltage sample arrives for this long, yield cleanly (`1..=30 s`, default `15 s`).
     pub atod_stale_timeout_ms: u64,
-    /// Removable SD/USB quiesce budget passed to `greenlight-persist` (default 250 ms < 410 ms cut).
+    /// Removable SD/USB quiesce budget passed to `greenlight-persist` (default 250 ms < 410 ms cut, clamped `<= 1000 ms`).
     pub storage_quiesce_deadline_ms: u64,
-    /// Max wait for storage quiesce completion before starting Wi-Fi sync (default 350 ms).
+    /// Max wait for storage quiesce completion before starting Wi-Fi sync (default 350 ms, clamped `<= 1000 ms`).
     pub storage_quiesce_wait_ms: u64,
-    /// Max wait for Wi-Fi STA teardown before dropping VIP power hold (default 1500 ms).
+    /// Max wait for Wi-Fi STA teardown before dropping VIP power hold (default 1500 ms, clamped `<= 5000 ms`).
     pub teardown_timeout_ms: u64,
+    /// LVDS backlight brightness restored whenever Reverse engages or ACC returns ON (clamped `1200..=5000`).
+    pub restore_brightness: u16,
 }
 
 impl Default for PostDrivePolicy {
@@ -80,11 +111,38 @@ impl Default for PostDrivePolicy {
             storage_quiesce_deadline_ms: DEFAULT_STORAGE_QUIESCE_DEADLINE_MS,
             storage_quiesce_wait_ms: DEFAULT_STORAGE_QUIESCE_WAIT_MS,
             teardown_timeout_ms: DEFAULT_TEARDOWN_TIMEOUT_MS,
+            restore_brightness: DEFAULT_RESTORE_BRIGHTNESS,
         }
     }
 }
 
 impl PostDrivePolicy {
+    /// Return a copy of this policy with all safety-critical bounds strictly clamped.
+    pub fn sanitized(&self) -> Self {
+        let low = self.effective_low_voltage_mv();
+        let crit = self.effective_critical_voltage_mv();
+        Self {
+            enabled: self.enabled,
+            max_hold_ms: self.max_hold_ms.clamp(1_000, ABSOLUTE_MAX_HOLD_MS),
+            low_voltage_cutoff_mv: low,
+            critical_voltage_mv: crit,
+            low_voltage_debounce: self.low_voltage_debounce.clamp(1, MAX_LOW_VOLTAGE_DEBOUNCE),
+            atod_stale_timeout_ms: self
+                .atod_stale_timeout_ms
+                .clamp(MIN_ATOD_STALE_TIMEOUT_MS, MAX_ATOD_STALE_TIMEOUT_MS),
+            storage_quiesce_deadline_ms: self
+                .storage_quiesce_deadline_ms
+                .min(MAX_STORAGE_QUIESCE_WAIT_MS),
+            storage_quiesce_wait_ms: self
+                .storage_quiesce_wait_ms
+                .min(MAX_STORAGE_QUIESCE_WAIT_MS),
+            teardown_timeout_ms: self.teardown_timeout_ms.min(MAX_TEARDOWN_TIMEOUT_MS),
+            restore_brightness: self
+                .restore_brightness
+                .clamp(MIN_RESTORE_BRIGHTNESS, MAX_RESTORE_BRIGHTNESS),
+        }
+    }
+
     /// Compute the effective wall-clock hold ceiling enforcing hard battery-safety bounds.
     pub fn effective_max_hold_ms(&self, cal: &AtodCalibration) -> u64 {
         let cap = if cal.is_calibrated() {
@@ -193,17 +251,25 @@ pub struct PostDriveController {
     acc_on: bool,
     reverse_engaged: bool,
     deferred_safe_shutdown: bool,
+    display_darkened: bool,
+    wifi_ap_displaced: bool,
+    storage_quiesced: bool,
+    acc_off_started_ms: Option<u64>,
 }
 
 impl PostDriveController {
     pub fn new(policy: PostDrivePolicy, calibration: AtodCalibration) -> Self {
         Self {
-            policy,
+            policy: policy.sanitized(),
             calibration,
             state: PostDriveState::Driving,
             acc_on: true,
             reverse_engaged: false,
             deferred_safe_shutdown: false,
+            display_darkened: false,
+            wifi_ap_displaced: false,
+            storage_quiesced: false,
+            acc_off_started_ms: None,
         }
     }
 
@@ -223,6 +289,18 @@ impl PostDriveController {
         self.reverse_engaged
     }
 
+    pub fn is_display_darkened(&self) -> bool {
+        self.display_darkened
+    }
+
+    pub fn is_wifi_ap_displaced(&self) -> bool {
+        self.wifi_ap_displaced
+    }
+
+    pub fn is_storage_quiesced(&self) -> bool {
+        self.storage_quiesced
+    }
+
     /// Process a monotonic timestamped event and return the ordered list of actions to execute.
     pub fn on_event(&mut self, now_ms: u64, event: PowerHoldEvent) -> Vec<PowerHoldAction> {
         let mut actions = Vec::new();
@@ -231,7 +309,14 @@ impl PostDriveController {
             PowerHoldEvent::ReverseChanged { engaged } => {
                 self.reverse_engaged = engaged;
                 if engaged {
-                    // FMVSS 111: if Reverse engages during pre-sleep quiesce/hold, abort sleep!
+                    // FMVSS 111: NEVER leave LVDS backlight blanked (0) when Reverse engages!
+                    if self.display_darkened {
+                        actions.push(PowerHoldAction::Display(DisplayCommand::SetBrightness {
+                            level: self.policy.restore_brightness,
+                        }));
+                        self.display_darkened = false;
+                    }
+                    // FMVSS 111: if Reverse engages during pre-sleep quiesce/hold/teardown/sleep, abort sleep!
                     if !matches!(self.state, PostDriveState::Driving) {
                         if matches!(
                             self.state,
@@ -244,6 +329,7 @@ impl PostDriveController {
                             hold: true,
                         }));
                         actions.push(PowerHoldAction::Power(PowerCommand::SignalNormalMode));
+                        self.acc_off_started_ms = None;
                         self.state = PostDriveState::Driving;
                     }
                 } else if self.deferred_safe_shutdown {
@@ -258,21 +344,36 @@ impl PostDriveController {
                 self.acc_on = on;
                 if on {
                     self.deferred_safe_shutdown = false;
-                    if !matches!(self.state, PostDriveState::Driving) {
-                        let need_wifi_abort = matches!(
-                            self.state,
-                            PostDriveState::HoldingForSync { .. }
-                                | PostDriveState::TearingDown { .. }
-                        );
-                        if need_wifi_abort {
-                            actions.push(PowerHoldAction::AbortAndTeardownWifiSta);
-                            actions.push(PowerHoldAction::RestoreCarPlayAp);
-                        }
+                    let was_non_driving = !matches!(self.state, PostDriveState::Driving);
+                    let need_wifi_abort = matches!(
+                        self.state,
+                        PostDriveState::HoldingForSync { .. } | PostDriveState::TearingDown { .. }
+                    );
+                    if need_wifi_abort {
+                        actions.push(PowerHoldAction::AbortAndTeardownWifiSta);
+                    }
+                    if self.wifi_ap_displaced {
+                        actions.push(PowerHoldAction::RestoreCarPlayAp);
+                        self.wifi_ap_displaced = false;
+                    }
+                    if was_non_driving {
                         actions.push(PowerHoldAction::Power(PowerCommand::SetPowerHold {
                             hold: true,
                         }));
                         actions.push(PowerHoldAction::Power(PowerCommand::SignalNormalMode));
+                    }
+                    if self.display_darkened {
+                        actions.push(PowerHoldAction::Display(DisplayCommand::SetBrightness {
+                            level: self.policy.restore_brightness,
+                        }));
+                        self.display_darkened = false;
+                    }
+                    if self.storage_quiesced {
                         actions.push(PowerHoldAction::ResumeRemovableStorage);
+                        self.storage_quiesced = false;
+                    }
+                    if was_non_driving {
+                        self.acc_off_started_ms = None;
                         self.state = PostDriveState::Driving;
                     }
                 } else if matches!(self.state, PostDriveState::Driving) && !self.reverse_engaged {
@@ -303,44 +404,71 @@ impl PostDriveController {
             }
 
             PowerHoldEvent::BatteryVoltageMv { voltage_mv } => {
-                if let PostDriveState::HoldingForSync {
-                    ref mut last_atod_ms,
-                    ref mut low_voltage_streak,
-                    ref mut last_voltage_mv,
-                    ..
-                } = self.state
-                {
-                    *last_atod_ms = now_ms;
-                    *last_voltage_mv = Some(voltage_mv);
+                if self.reverse_engaged {
+                    return actions;
+                }
+                let crit = self.policy.effective_critical_voltage_mv();
+                let low = self.policy.effective_low_voltage_mv();
 
-                    let crit = self.policy.effective_critical_voltage_mv();
-                    let low = self.policy.effective_low_voltage_mv();
-
-                    if voltage_mv <= crit {
-                        actions.push(PowerHoldAction::AbortAndTeardownWifiSta);
-                        self.enter_immediate_sleep(
-                            YieldReason::CriticalBatteryVoltage {
-                                voltage_mv,
-                                cutoff_mv: crit,
-                            },
-                            &mut actions,
-                        );
-                    } else if voltage_mv < low {
-                        *low_voltage_streak = low_voltage_streak.saturating_add(1);
-                        let needed = self.policy.low_voltage_debounce.max(1);
-                        if *low_voltage_streak >= needed {
-                            self.begin_teardown(
-                                now_ms,
-                                YieldReason::LowBatteryVoltage {
+                match self.state {
+                    PostDriveState::QuiescingStorage { .. } => {
+                        if voltage_mv <= crit {
+                            self.enter_immediate_sleep(
+                                YieldReason::CriticalBatteryVoltage {
                                     voltage_mv,
-                                    cutoff_mv: low,
+                                    cutoff_mv: crit,
                                 },
                                 &mut actions,
                             );
                         }
-                    } else {
-                        *low_voltage_streak = 0;
                     }
+                    PostDriveState::TearingDown { .. } => {
+                        if voltage_mv <= crit {
+                            self.enter_immediate_sleep(
+                                YieldReason::CriticalBatteryVoltage {
+                                    voltage_mv,
+                                    cutoff_mv: crit,
+                                },
+                                &mut actions,
+                            );
+                        }
+                    }
+                    PostDriveState::HoldingForSync {
+                        ref mut last_atod_ms,
+                        ref mut low_voltage_streak,
+                        ref mut last_voltage_mv,
+                        ..
+                    } => {
+                        *last_atod_ms = now_ms;
+                        *last_voltage_mv = Some(voltage_mv);
+
+                        if voltage_mv <= crit {
+                            actions.push(PowerHoldAction::AbortAndTeardownWifiSta);
+                            self.enter_immediate_sleep(
+                                YieldReason::CriticalBatteryVoltage {
+                                    voltage_mv,
+                                    cutoff_mv: crit,
+                                },
+                                &mut actions,
+                            );
+                        } else if voltage_mv < low {
+                            *low_voltage_streak = low_voltage_streak.saturating_add(1);
+                            let needed = self.policy.low_voltage_debounce;
+                            if *low_voltage_streak >= needed {
+                                self.begin_teardown(
+                                    now_ms,
+                                    YieldReason::LowBatteryVoltage {
+                                        voltage_mv,
+                                        cutoff_mv: low,
+                                    },
+                                    &mut actions,
+                                );
+                            }
+                        } else if voltage_mv >= low.saturating_add(LOW_VOLTAGE_HYSTERESIS_MV) {
+                            *low_voltage_streak = 0;
+                        }
+                    }
+                    PostDriveState::Driving | PostDriveState::Sleeping { .. } => {}
                 }
             }
 
@@ -362,46 +490,84 @@ impl PostDriveController {
                 }
             }
 
-            PowerHoldEvent::Tick => match self.state.clone() {
-                PostDriveState::QuiescingStorage { started_ms } => {
-                    if now_ms.saturating_sub(started_ms) >= self.policy.storage_quiesce_wait_ms {
-                        self.finish_quiesce_phase(now_ms, &mut actions);
+            PowerHoldEvent::Tick => {
+                // Hard overall ACC-OFF ceiling across quiesce + hold + teardown <= ABSOLUTE_MAX_HOLD_MS.
+                if let Some(acc_started) = self.acc_off_started_ms {
+                    let overall_elapsed = now_ms.saturating_sub(acc_started);
+                    if overall_elapsed >= ABSOLUTE_MAX_HOLD_MS {
+                        match self.state.clone() {
+                            PostDriveState::QuiescingStorage { .. } => {
+                                self.enter_immediate_sleep(
+                                    YieldReason::WallClockCeilingReached {
+                                        elapsed_ms: overall_elapsed,
+                                    },
+                                    &mut actions,
+                                );
+                                return actions;
+                            }
+                            PostDriveState::HoldingForSync { .. } => {
+                                actions.push(PowerHoldAction::AbortAndTeardownWifiSta);
+                                self.enter_immediate_sleep(
+                                    YieldReason::WallClockCeilingReached {
+                                        elapsed_ms: overall_elapsed,
+                                    },
+                                    &mut actions,
+                                );
+                                return actions;
+                            }
+                            PostDriveState::TearingDown { reason, .. } => {
+                                self.enter_immediate_sleep(reason, &mut actions);
+                                return actions;
+                            }
+                            PostDriveState::Driving | PostDriveState::Sleeping { .. } => {}
+                        }
                     }
                 }
-                PostDriveState::HoldingForSync {
-                    started_ms,
-                    deadline_ms,
-                    last_atod_ms,
-                    ..
-                } => {
-                    if now_ms >= deadline_ms {
-                        self.begin_teardown(
-                            now_ms,
-                            YieldReason::WallClockCeilingReached {
-                                elapsed_ms: now_ms.saturating_sub(started_ms),
-                            },
-                            &mut actions,
-                        );
-                    } else if self.calibration.is_calibrated()
-                        && self.policy.atod_stale_timeout_ms > 0
-                        && now_ms.saturating_sub(last_atod_ms) >= self.policy.atod_stale_timeout_ms
-                    {
-                        self.begin_teardown(
-                            now_ms,
-                            YieldReason::AtodTelemetryStale {
-                                stale_ms: now_ms.saturating_sub(last_atod_ms),
-                            },
-                            &mut actions,
-                        );
+
+                match self.state.clone() {
+                    PostDriveState::QuiescingStorage { started_ms } => {
+                        if now_ms.saturating_sub(started_ms) >= self.policy.storage_quiesce_wait_ms
+                        {
+                            self.finish_quiesce_phase(now_ms, &mut actions);
+                        }
                     }
-                }
-                PostDriveState::TearingDown { started_ms, reason } => {
-                    if now_ms.saturating_sub(started_ms) >= self.policy.teardown_timeout_ms {
-                        self.enter_immediate_sleep(reason, &mut actions);
+                    PostDriveState::HoldingForSync {
+                        started_ms,
+                        deadline_ms,
+                        last_atod_ms,
+                        ..
+                    } => {
+                        if now_ms >= deadline_ms {
+                            let elapsed_ms = self
+                                .acc_off_started_ms
+                                .map(|s| now_ms.saturating_sub(s))
+                                .unwrap_or_else(|| now_ms.saturating_sub(started_ms));
+                            self.begin_teardown(
+                                now_ms,
+                                YieldReason::WallClockCeilingReached { elapsed_ms },
+                                &mut actions,
+                            );
+                        } else if self.calibration.is_calibrated()
+                            && now_ms.saturating_sub(last_atod_ms)
+                                >= self.policy.atod_stale_timeout_ms
+                        {
+                            self.begin_teardown(
+                                now_ms,
+                                YieldReason::AtodTelemetryStale {
+                                    stale_ms: now_ms.saturating_sub(last_atod_ms),
+                                },
+                                &mut actions,
+                            );
+                        }
                     }
+                    PostDriveState::TearingDown { started_ms, reason } => {
+                        if now_ms.saturating_sub(started_ms) >= self.policy.teardown_timeout_ms {
+                            self.enter_immediate_sleep(reason, &mut actions);
+                        }
+                    }
+                    PostDriveState::Driving | PostDriveState::Sleeping { .. } => {}
                 }
-                PostDriveState::Driving | PostDriveState::Sleeping { .. } => {}
-            },
+            }
         }
 
         actions
@@ -412,12 +578,15 @@ impl PostDriveController {
         actions.push(PowerHoldAction::Display(DisplayCommand::SetBrightness {
             level: 0,
         }));
+        self.display_darkened = true;
         actions.push(PowerHoldAction::Power(PowerCommand::SetPowerHold {
             hold: true,
         }));
         actions.push(PowerHoldAction::QuiesceRemovableStorage {
             deadline_ms: self.policy.storage_quiesce_deadline_ms,
         });
+        self.storage_quiesced = true;
+        self.acc_off_started_ms = Some(now_ms);
         self.state = PostDriveState::QuiescingStorage { started_ms: now_ms };
     }
 
@@ -426,9 +595,25 @@ impl PostDriveController {
             self.enter_immediate_sleep(YieldReason::SyncDisabled, actions);
             return;
         }
+        let acc_started = self.acc_off_started_ms.unwrap_or(now_ms);
         let max_hold = self.policy.effective_max_hold_ms(&self.calibration);
-        let deadline_ms = now_ms.saturating_add(max_hold);
+        let overall_sleep_deadline = acc_started.saturating_add(ABSOLUTE_MAX_HOLD_MS);
+        let max_sync_before_hard_cut =
+            overall_sleep_deadline.saturating_sub(self.policy.teardown_timeout_ms);
+        let deadline_ms = acc_started
+            .saturating_add(max_hold)
+            .min(max_sync_before_hard_cut);
+        if now_ms >= deadline_ms {
+            self.enter_immediate_sleep(
+                YieldReason::WallClockCeilingReached {
+                    elapsed_ms: now_ms.saturating_sub(acc_started),
+                },
+                actions,
+            );
+            return;
+        }
         actions.push(PowerHoldAction::StartHomeWifiSync);
+        self.wifi_ap_displaced = true;
         self.state = PostDriveState::HoldingForSync {
             started_ms: now_ms,
             deadline_ms,
@@ -455,10 +640,12 @@ impl PostDriveController {
         actions.push(PowerHoldAction::Display(DisplayCommand::SetBrightness {
             level: 0,
         }));
+        self.display_darkened = true;
         actions.push(PowerHoldAction::Power(PowerCommand::SignalPowerdownReady));
         actions.push(PowerHoldAction::Power(PowerCommand::SetPowerHold {
             hold: false,
         }));
+        self.acc_off_started_ms = None;
         self.state = PostDriveState::Sleeping { reason };
     }
 }

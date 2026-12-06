@@ -6,12 +6,14 @@ use crate::crypto::{
     CryptoError, Ed25519PublicKey, Ed25519Signature, Ed25519SigningKey, Sha256, Sha256Digest,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Supported signed OTA manifest schema version.
 pub const OTA_SCHEMA_V1: u32 = 1;
@@ -27,6 +29,11 @@ pub const DEFAULT_MAX_RAM_STAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum signed manifest envelope size (256 KiB).
 pub const MAX_MANIFEST_ENVELOPE_BYTES: u64 = 256 * 1024;
+
+/// Streaming I/O chunk size (64 KiB) to avoid doubling peak RAM during staging/commit.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Atomic A/B OS partition slots per `docs/boot-spec.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +68,7 @@ impl BootSlot {
 }
 
 /// Asset categories supported by Home Wi-Fi signed sync (Issue #4 Milestone 2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum OtaAssetKind {
     KexecModule,
     Kernel,
@@ -86,7 +93,7 @@ pub struct OtaAsset {
     pub kind: OtaAssetKind,
     /// Filename / relative path (strictly validated; no `..` or absolute paths).
     pub rel_path: String,
-    /// Must be `https://` — plaintext `http://` is strictly rejected.
+    /// Must be a valid `https://` URL — plaintext `http://` and malformed URLs are strictly rejected.
     pub url: String,
     pub size_bytes: u64,
     pub sha256: String,
@@ -161,7 +168,11 @@ impl TrustedKeyring {
 pub struct OtaVerifyPolicy {
     pub expected_board: String,
     pub current_version_code: u64,
+    /// Current verified UTC epoch seconds (`0` is rejected unless `allow_unverified_clock` is explicitly `true`).
     pub now_epoch_s: u64,
+    /// Explicit opt-in to skip expiry checks when RTC/TLS time is unavailable (`now_epoch_s == 0`).
+    /// Defaults to `false` (fail closed).
+    pub allow_unverified_clock: bool,
     pub max_total_bytes: u64,
     pub allow_downgrade: bool,
 }
@@ -172,6 +183,7 @@ impl Default for OtaVerifyPolicy {
             expected_board: MAZDA_GEN1_BOARD_ID.to_string(),
             current_version_code: 0,
             now_epoch_s: 0,
+            allow_unverified_clock: false,
             max_total_bytes: DEFAULT_MAX_RAM_STAGE_BYTES,
             allow_downgrade: false,
         }
@@ -185,11 +197,14 @@ pub enum OtaError {
     Crypto(CryptoError),
     Json(String),
     UnsupportedSchema { got: u32, expected: u32 },
+    InvalidManifestField { field: String, reason: String },
     BoardMismatch { got: String, expected: String },
     RollbackRejected { incoming: u64, current: u64 },
+    UnverifiedClock,
     ManifestExpired { expires: u64, now: u64 },
     InsecureUrl(String),
     UnsafePath(String),
+    DuplicateAsset(String),
     EmptyAssets,
     BudgetExceeded { total_bytes: u64, limit: u64 },
     SizeMismatch { rel_path: String, expected: u64, actual: u64 },
@@ -208,6 +223,9 @@ impl fmt::Display for OtaError {
             Self::UnsupportedSchema { got, expected } => {
                 write!(f, "unsupported OTA schema {got} (expected {expected})")
             }
+            Self::InvalidManifestField { field, reason } => {
+                write!(f, "invalid OTA manifest field `{field}`: {reason}")
+            }
             Self::BoardMismatch { got, expected } => {
                 write!(f, "OTA board mismatch: got {got:?}, expected {expected:?}")
             }
@@ -215,15 +233,22 @@ impl fmt::Display for OtaError {
                 f,
                 "OTA anti-rollback rejected version_code {incoming} <= current {current}"
             ),
+            Self::UnverifiedClock => write!(
+                f,
+                "OTA verification requires a valid wall-clock epoch (now_epoch_s > 0) unless allow_unverified_clock is explicitly enabled"
+            ),
             Self::ManifestExpired { expires, now } => {
                 write!(f, "OTA manifest expired at {expires} (now={now})")
             }
-            Self::InsecureUrl(u) => write!(f, "OTA asset URL must use https:// (got {u:?})"),
+            Self::InsecureUrl(u) => {
+                write!(f, "OTA URL must be a valid https:// URL with host (got {u:?})")
+            }
             Self::UnsafePath(p) => write!(f, "unsafe OTA asset relative path {p:?}"),
+            Self::DuplicateAsset(s) => write!(f, "duplicate or colliding OTA asset: {s}"),
             Self::EmptyAssets => write!(f, "OTA manifest contains zero assets"),
             Self::BudgetExceeded { total_bytes, limit } => write!(
                 f,
-                "OTA payload total {total_bytes} bytes exceeds RAM staging cap {limit}"
+                "OTA payload total {total_bytes} bytes exceeds limit {limit}"
             ),
             Self::SizeMismatch {
                 rel_path,
@@ -256,12 +281,94 @@ impl From<CryptoError> for OtaError {
     }
 }
 
+fn validate_no_control_chars(field: &str, value: &str, require_non_empty: bool) -> Result<(), OtaError> {
+    if require_non_empty && value.trim().is_empty() {
+        return Err(OtaError::InvalidManifestField {
+            field: field.to_string(),
+            reason: "must not be empty".to_string(),
+        });
+    }
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(OtaError::InvalidManifestField {
+            field: field.to_string(),
+            reason: "ASCII control characters (including newline/CR/NUL) are forbidden".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Validate that `url` is a clean `https://` URL with printable ASCII characters and a valid host.
+pub fn validate_https_url(url: &str) -> Result<(), OtaError> {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(OtaError::InsecureUrl(url.to_string()));
+    };
+    if rest.is_empty() || !url.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(OtaError::InsecureUrl(url.to_string()));
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(OtaError::InsecureUrl(url.to_string()));
+    }
+
+    let (host, port_opt) = if let Some(after_lbracket) = authority.strip_prefix('[') {
+        let Some(rbracket) = after_lbracket.find(']') else {
+            return Err(OtaError::InsecureUrl(url.to_string()));
+        };
+        let host = &after_lbracket[..rbracket];
+        let tail = &after_lbracket[rbracket + 1..];
+        if tail.is_empty() {
+            (host, None)
+        } else if let Some(port) = tail.strip_prefix(':') {
+            (host, Some(port))
+        } else {
+            return Err(OtaError::InsecureUrl(url.to_string()));
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(OtaError::InsecureUrl(url.to_string()));
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return Err(OtaError::InsecureUrl(url.to_string()));
+    }
+
+    if let Some(port_str) = port_opt {
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| OtaError::InsecureUrl(url.to_string()))?;
+        if port == 0 {
+            return Err(OtaError::InsecureUrl(url.to_string()));
+        }
+    }
+    Ok(())
+}
+
 /// Strictly verify an Ed25519 [`SignedOtaEnvelope`] against `keyring` and `policy`.
 pub fn verify_signed_envelope(
     envelope: &SignedOtaEnvelope,
     keyring: &TrustedKeyring,
     policy: &OtaVerifyPolicy,
 ) -> Result<OtaManifest, OtaError> {
+    if envelope.manifest_json.len() as u64 > MAX_MANIFEST_ENVELOPE_BYTES {
+        return Err(OtaError::BudgetExceeded {
+            total_bytes: envelope.manifest_json.len() as u64,
+            limit: MAX_MANIFEST_ENVELOPE_BYTES,
+        });
+    }
+
     let pubkey = keyring
         .get(&envelope.key_id)
         .ok_or_else(|| OtaError::UntrustedKeyId(envelope.key_id.clone()))?;
@@ -281,6 +388,14 @@ pub fn verify_signed_envelope(
             expected: OTA_SCHEMA_V1,
         });
     }
+
+    // Reject ASCII control characters (prevent TOML comment/key injection).
+    validate_no_control_chars("release_id", &manifest.release_id, true)?;
+    validate_no_control_chars("board", &manifest.board, true)?;
+    if let Some(ref cmd) = manifest.cmdline {
+        validate_no_control_chars("cmdline", cmd, false)?;
+    }
+
     if manifest.board != policy.expected_board {
         return Err(OtaError::BoardMismatch {
             got: manifest.board,
@@ -293,7 +408,20 @@ pub fn verify_signed_envelope(
             current: policy.current_version_code,
         });
     }
-    if policy.now_epoch_s > 0 && policy.now_epoch_s > manifest.expires_epoch_s {
+    if manifest.issued_epoch_s == 0 || manifest.expires_epoch_s < manifest.issued_epoch_s {
+        return Err(OtaError::InvalidManifestField {
+            field: "expires_epoch_s".to_string(),
+            reason: format!(
+                "invalid validity window (issued={}, expires={})",
+                manifest.issued_epoch_s, manifest.expires_epoch_s
+            ),
+        });
+    }
+    if policy.now_epoch_s == 0 {
+        if !policy.allow_unverified_clock {
+            return Err(OtaError::UnverifiedClock);
+        }
+    } else if policy.now_epoch_s > manifest.expires_epoch_s {
         return Err(OtaError::ManifestExpired {
             expires: manifest.expires_epoch_s,
             now: policy.now_epoch_s,
@@ -304,11 +432,36 @@ pub fn verify_signed_envelope(
     }
 
     let mut total_bytes = 0u64;
+    let mut seen_rel_paths = BTreeSet::new();
+    let mut seen_boot_kinds = BTreeSet::new();
+    let mut seen_boot_basenames = BTreeSet::new();
+
     for asset in &manifest.assets {
         validate_safe_rel_path(&asset.rel_path)?;
-        if !asset.url.starts_with("https://") {
-            return Err(OtaError::InsecureUrl(asset.url.clone()));
+        if !seen_rel_paths.insert(asset.rel_path.as_str()) {
+            return Err(OtaError::DuplicateAsset(format!(
+                "duplicate rel_path {:?}",
+                asset.rel_path
+            )));
         }
+        if asset.kind.is_boot_payload() {
+            if !seen_boot_kinds.insert(asset.kind) {
+                return Err(OtaError::DuplicateAsset(format!(
+                    "duplicate boot payload kind {:?}",
+                    asset.kind
+                )));
+            }
+            let fname = Path::new(&asset.rel_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| OtaError::UnsafePath(asset.rel_path.clone()))?;
+            if !seen_boot_basenames.insert(fname) {
+                return Err(OtaError::DuplicateAsset(format!(
+                    "colliding boot payload basename {fname:?}"
+                )));
+            }
+        }
+        validate_https_url(&asset.url)?;
         let _ = Sha256Digest::from_hex(&asset.sha256)?;
         total_bytes = total_bytes.saturating_add(asset.size_bytes);
     }
@@ -347,8 +500,38 @@ pub fn validate_safe_rel_path(raw: &str) -> Result<(), OtaError> {
 }
 
 /// Testable HTTPS fetch boundary for downloading signed manifests and assets.
+///
+/// ## Milestone 3 Linux HTTPS Transport Hardening Contract
+/// Any production Linux implementation (e.g. `curl` subprocess or Rust TLS client) MUST enforce:
+/// - TLS 1.2+ only (`--tlsv1.2`)
+/// - Pinned/system CA bundle (`--cacert <ca_bundle_path>`)
+/// - HTTPS-only protocol & redirects (`--proto =https --proto-redir =https`)
+/// - Strict response size cap (`--max-filesize <max_bytes>`)
+/// - Explicit `--` option terminator immediately before the URL argument
 pub trait OtaTransport: Send {
     fn fetch_bytes(&mut self, url: &str, max_bytes: u64) -> Result<Vec<u8>, OtaError>;
+
+    /// Stream an HTTPS asset into `writer` with a strict `max_bytes` upper bound.
+    /// Production transports should override this to stream in 64 KiB chunks without
+    /// buffering multi-megabyte payloads on the heap.
+    fn fetch_to_writer(
+        &mut self,
+        url: &str,
+        max_bytes: u64,
+        writer: &mut dyn Write,
+    ) -> Result<u64, OtaError> {
+        let data = self.fetch_bytes(url, max_bytes)?;
+        if data.len() as u64 > max_bytes {
+            return Err(OtaError::BudgetExceeded {
+                total_bytes: data.len() as u64,
+                limit: max_bytes,
+            });
+        }
+        writer
+            .write_all(&data)
+            .map_err(|e| OtaError::Io(e.to_string()))?;
+        Ok(data.len() as u64)
+    }
 }
 
 /// A single asset downloaded and SHA-256-verified inside the RAM staging directory.
@@ -370,10 +553,102 @@ pub struct StagedRelease {
     pub total_bytes: u64,
 }
 
-/// Phase 1: Fetch, Ed25519-verify, download, and SHA-256-verify an OTA release into RAM staging.
+/// RAII cleanup guard that deletes `ram_stage_dir` on any early return or panic unless disarmed.
+struct StageDirGuard<'a> {
+    dir: &'a Path,
+    armed: bool,
+}
+
+impl Drop for StageDirGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(self.dir);
+        }
+    }
+}
+
+/// RAII cleanup guard that unlinks a unique temporary file on error unless disarmed after rename.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Streaming writer that hashes every byte via SHA-256 and enforces a strict byte cap while writing.
+struct BoundedHashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+    written: u64,
+    max_bytes: u64,
+    overflowed: bool,
+}
+
+impl<W: Write> BoundedHashingWriter<W> {
+    fn new(inner: W, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            written: 0,
+            max_bytes,
+            overflowed: false,
+        }
+    }
+
+    fn finish(mut self) -> io::Result<(W, Sha256Digest, u64)> {
+        self.inner.flush()?;
+        Ok((self.inner, self.hasher.finalize(), self.written))
+    }
+}
+
+impl<W: Write> Write for BoundedHashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next = self.written.saturating_add(buf.len() as u64);
+        if next > self.max_bytes {
+            self.overflowed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("stream exceeded max_bytes ({})", self.max_bytes),
+            ));
+        }
+        self.inner.write_all(buf)?;
+        self.hasher.update(buf);
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn create_secure_stage_dir(dir: &Path) -> Result<(), OtaError> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| OtaError::Io(format!("mkdir {}: {e}", dir.display())))?;
+    let fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| OtaError::Io(format!("open dir {}: {e}", dir.display())))?;
+    fd.set_permissions(fs::Permissions::from_mode(0o700))
+        .map_err(|e| OtaError::Io(format!("chmod 0700 {}: {e}", dir.display())))?;
+    Ok(())
+}
+
+/// Phase 1: Fetch, Ed25519-verify, stream-download, and SHA-256-verify an OTA release into RAM staging.
 ///
 /// Safe to execute during post-drive VIP power hold AFTER external SD/USB loses power at 0.41 s.
-/// Cleans up `ram_stage_dir` atomically on any failure (fail closed).
+/// Creates `ram_stage_dir` with `0700` permissions, stages assets via `O_NOFOLLOW | O_EXCL | 0600`
+/// using streaming 64 KiB hashing, and cleans up `ram_stage_dir` via an RAII drop-guard on ANY failure.
 pub fn stage_verified_release_in_ram(
     manifest_url: &str,
     ram_stage_dir: &Path,
@@ -381,41 +656,71 @@ pub fn stage_verified_release_in_ram(
     policy: &OtaVerifyPolicy,
     transport: &mut dyn OtaTransport,
 ) -> Result<StagedRelease, OtaError> {
-    if !manifest_url.starts_with("https://") {
-        return Err(OtaError::InsecureUrl(manifest_url.to_string()));
-    }
+    validate_https_url(manifest_url)?;
 
     let raw_env = transport.fetch_bytes(manifest_url, MAX_MANIFEST_ENVELOPE_BYTES)?;
+    if raw_env.len() as u64 > MAX_MANIFEST_ENVELOPE_BYTES {
+        return Err(OtaError::BudgetExceeded {
+            total_bytes: raw_env.len() as u64,
+            limit: MAX_MANIFEST_ENVELOPE_BYTES,
+        });
+    }
     let envelope: SignedOtaEnvelope =
         serde_json::from_slice(&raw_env).map_err(|e| OtaError::Json(e.to_string()))?;
     let manifest = verify_signed_envelope(&envelope, keyring, policy)?;
 
     let _ = fs::remove_dir_all(ram_stage_dir);
-    fs::create_dir_all(ram_stage_dir).map_err(|e| OtaError::Io(e.to_string()))?;
+    create_secure_stage_dir(ram_stage_dir)?;
+    let mut stage_guard = StageDirGuard {
+        dir: ram_stage_dir,
+        armed: true,
+    };
 
     let mut staged = Vec::with_capacity(manifest.assets.len());
     let mut total_bytes = 0u64;
 
     for asset in &manifest.assets {
         let expected_digest = Sha256Digest::from_hex(&asset.sha256)?;
-        let data = match transport.fetch_bytes(&asset.url, asset.size_bytes) {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = fs::remove_dir_all(ram_stage_dir);
-                return Err(e);
+        let dst = ram_stage_dir.join(&asset.rel_path);
+        if let Some(parent) = dst.parent()
+            && parent != ram_stage_dir
+        {
+            create_secure_stage_dir(parent)?;
+        }
+
+        let dst_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&dst)
+            .map_err(|e| OtaError::Io(format!("create staged {}: {e}", dst.display())))?;
+        dst_file
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| OtaError::Io(format!("fchmod 0600 {}: {e}", dst.display())))?;
+
+        let mut writer = BoundedHashingWriter::new(dst_file, asset.size_bytes);
+        if let Err(e) = transport.fetch_to_writer(&asset.url, asset.size_bytes, &mut writer) {
+            if writer.overflowed {
+                return Err(OtaError::BudgetExceeded {
+                    total_bytes: asset.size_bytes.saturating_add(1),
+                    limit: asset.size_bytes,
+                });
             }
-        };
-        if data.len() as u64 != asset.size_bytes {
-            let _ = fs::remove_dir_all(ram_stage_dir);
+            return Err(e);
+        }
+
+        let (_file, actual_digest, actual_len) = writer
+            .finish()
+            .map_err(|e| OtaError::Io(format!("flush staged {}: {e}", dst.display())))?;
+        if actual_len != asset.size_bytes {
             return Err(OtaError::SizeMismatch {
                 rel_path: asset.rel_path.clone(),
                 expected: asset.size_bytes,
-                actual: data.len() as u64,
+                actual: actual_len,
             });
         }
-        let actual_digest = Sha256::hash_bytes(&data);
         if !actual_digest.ct_eq(&expected_digest) {
-            let _ = fs::remove_dir_all(ram_stage_dir);
             return Err(OtaError::HashMismatch {
                 rel_path: asset.rel_path.clone(),
                 expected: expected_digest.to_hex(),
@@ -423,11 +728,6 @@ pub fn stage_verified_release_in_ram(
             });
         }
 
-        let dst = ram_stage_dir.join(&asset.rel_path);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|e| OtaError::Io(e.to_string()))?;
-        }
-        fs::write(&dst, &data).map_err(|e| OtaError::Io(e.to_string()))?;
         total_bytes = total_bytes.saturating_add(asset.size_bytes);
         staged.push(StagedAsset {
             kind: asset.kind,
@@ -438,6 +738,7 @@ pub fn stage_verified_release_in_ram(
         });
     }
 
+    stage_guard.armed = false;
     Ok(StagedRelease {
         manifest,
         stage_dir: ram_stage_dir.to_path_buf(),
@@ -460,32 +761,83 @@ pub struct AbCommitResult {
 ///
 /// Only called while the removable `CMUBOOT` SD partition is powered and writable (ACC ON
 /// in driveway, driver return before sleep, or B+-powered bench). Never writes to internal flash!
+///
+/// ## Scope of Committed Assets
+/// This function commits strictly the 4 A/B chainload boot payloads (`KexecModule`, `Kernel`,
+/// `Dtb`, `Initramfs`) into `CMUBOOT/boot-a/` or `CMUBOOT/boot-b/`, writes `cmu-boot.toml`
+/// atomically, and resets `cmu-boot.state` so `greenlight-boot` begins with a fresh
+/// `max_unsettled_boots` budget. Non-boot data assets (`OtaAssetKind::FmStationDb` and
+/// `OtaAssetKind::OsmTiles`) remain verified inside `staged.stage_dir` and are **not**
+/// committed onto `CMUBOOT` by this function (they are persisted separately onto data
+/// partition `p4` via `greenlight-persist`).
 pub fn commit_staged_release_to_cmuboot(
     staged: &StagedRelease,
     cmuboot_dir: &Path,
     active_slot: BootSlot,
 ) -> Result<AbCommitResult, OtaError> {
-    let kexec = find_asset(staged, OtaAssetKind::KexecModule)?;
-    let kernel = find_asset(staged, OtaAssetKind::Kernel)?;
-    let dtb = find_asset(staged, OtaAssetKind::Dtb)?;
-    let initramfs = find_asset(staged, OtaAssetKind::Initramfs)?;
+    // Re-validate manifest text fields against control-char / TOML injection (defense in depth).
+    validate_no_control_chars("release_id", &staged.manifest.release_id, true)?;
+    validate_no_control_chars("board", &staged.manifest.board, true)?;
+    if let Some(ref cmd) = staged.manifest.cmdline {
+        validate_no_control_chars("cmdline", cmd, false)?;
+    }
+
+    let kexec = find_unique_boot_asset(staged, OtaAssetKind::KexecModule)?;
+    let kernel = find_unique_boot_asset(staged, OtaAssetKind::Kernel)?;
+    let dtb = find_unique_boot_asset(staged, OtaAssetKind::Dtb)?;
+    let initramfs = find_unique_boot_asset(staged, OtaAssetKind::Initramfs)?;
+
+    // Reject colliding boot payload basenames before writing to the flat slot directory.
+    let mut boot_basenames = BTreeSet::new();
+    for asset in [kexec, kernel, dtb, initramfs] {
+        let fname = Path::new(&asset.rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| OtaError::UnsafePath(asset.rel_path.clone()))?;
+        if !boot_basenames.insert(fname) {
+            return Err(OtaError::DuplicateAsset(format!(
+                "colliding boot payload basename {fname:?}"
+            )));
+        }
+    }
 
     let target_slot = active_slot.other();
+    let expected_root = format!("root={}", target_slot.root_device());
+    let cmdline = match staged.manifest.cmdline {
+        Some(ref custom) => {
+            for token in custom.split_ascii_whitespace() {
+                if let Some(root_val) = token.strip_prefix("root=")
+                    && root_val != target_slot.root_device()
+                {
+                    return Err(OtaError::InvalidManifestField {
+                        field: "cmdline".to_string(),
+                        reason: format!(
+                            "conflicting `root={root_val}` does not match target inactive slot `{expected_root}`"
+                        ),
+                    });
+                }
+            }
+            custom.clone()
+        }
+        None => format!(
+            "console=ttymxc1,115200 cma=128M loglevel=3 clk_ignore_unused {} ro rdinit=/init",
+            expected_root
+        ),
+    };
+
     let subdir = target_slot.boot_subdir();
     let slot_dir = cmuboot_dir.join(subdir);
     fs::create_dir_all(&slot_dir).map_err(|e| OtaError::Io(e.to_string()))?;
+    fsync_dir(cmuboot_dir).map_err(|e| OtaError::Io(e.to_string()))?;
 
-    let kexec_rel = copy_and_verify_payload(kexec, cmuboot_dir, subdir)?;
-    let kernel_rel = copy_and_verify_payload(kernel, cmuboot_dir, subdir)?;
-    let dtb_rel = copy_and_verify_payload(dtb, cmuboot_dir, subdir)?;
-    let initramfs_rel = copy_and_verify_payload(initramfs, cmuboot_dir, subdir)?;
+    let kexec_rel = stream_copy_and_verify_payload(kexec, cmuboot_dir, subdir)?;
+    let kernel_rel = stream_copy_and_verify_payload(kernel, cmuboot_dir, subdir)?;
+    let dtb_rel = stream_copy_and_verify_payload(dtb, cmuboot_dir, subdir)?;
+    let initramfs_rel = stream_copy_and_verify_payload(initramfs, cmuboot_dir, subdir)?;
 
-    let cmdline = staged.manifest.cmdline.clone().unwrap_or_else(|| {
-        format!(
-            "console=ttymxc1,115200 cma=128M loglevel=3 clk_ignore_unused root={} ro rdinit=/init",
-            target_slot.root_device()
-        )
-    });
+    let safe_release = escape_toml(&staged.manifest.release_id);
+    let safe_board = escape_toml(&staged.manifest.board);
+    let safe_cmdline = escape_toml(&cmdline);
 
     // Emit schema-v1 `cmu-boot.toml` matching `docs/boot-spec.md` & `greenlight-boot`!
     let toml = format!(
@@ -513,16 +865,16 @@ max_unsettled_boots = 2
 defer_on_reverse = true
 escape_hatch = \"hold-back\"
 ",
-        staged.manifest.release_id,
+        safe_release,
         staged.manifest.version_code,
         target_slot,
-        escape_toml(&staged.manifest.release_id),
-        escape_toml(&staged.manifest.board),
+        safe_release,
+        safe_board,
         kexec_rel,
         kernel_rel,
         dtb_rel,
         initramfs_rel,
-        escape_toml(&cmdline),
+        safe_cmdline,
         kexec.sha256.to_hex(),
         kernel.sha256.to_hex(),
         dtb.sha256.to_hex(),
@@ -530,6 +882,17 @@ escape_hatch = \"hold-back\"
     );
 
     atomic_write_sync(cmuboot_dir, "cmu-boot.toml", toml.as_bytes())?;
+
+    // Reset `cmu-boot.state` so `greenlight-boot` gives the newly committed A/B slot a
+    // clean fresh `max_unsettled_boots` attempt budget (and clears any stale/exhausted state).
+    let state_path = cmuboot_dir.join("cmu-boot.state");
+    match fs::remove_file(&state_path) {
+        Ok(()) => {
+            fsync_dir(cmuboot_dir).map_err(|e| OtaError::Io(e.to_string()))?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(OtaError::Io(e.to_string())),
+    }
 
     Ok(AbCommitResult {
         target_slot,
@@ -539,22 +902,36 @@ escape_hatch = \"hold-back\"
     })
 }
 
-fn find_asset(staged: &StagedRelease, kind: OtaAssetKind) -> Result<&StagedAsset, OtaError> {
-    staged
-        .assets
-        .iter()
-        .find(|a| a.kind == kind)
-        .ok_or_else(|| OtaError::IncompleteBootBundle(format!("missing required {kind:?} asset")))
+fn find_unique_boot_asset(
+    staged: &StagedRelease,
+    kind: OtaAssetKind,
+) -> Result<&StagedAsset, OtaError> {
+    let mut matches = staged.assets.iter().filter(|a| a.kind == kind);
+    let Some(first) = matches.next() else {
+        return Err(OtaError::IncompleteBootBundle(format!(
+            "missing required {kind:?} asset"
+        )));
+    };
+    if matches.next().is_some() {
+        return Err(OtaError::DuplicateAsset(format!(
+            "multiple {kind:?} boot payload assets present"
+        )));
+    }
+    Ok(first)
 }
 
-fn copy_and_verify_payload(
+fn unique_tmp_path(dir: &Path, filename: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{filename}.tmp.{}.{seq}", std::process::id()))
+}
+
+/// Stream a RAM-staged payload to the target `CMUBOOT` slot directory in 64 KiB chunks while
+/// computing SHA-256 on the exact bytes written; atomically renames ONLY after size & digest match.
+fn stream_copy_and_verify_payload(
     asset: &StagedAsset,
     cmuboot_dir: &Path,
     subdir: &str,
 ) -> Result<String, OtaError> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-
     let fname = Path::new(&asset.rel_path)
         .file_name()
         .and_then(|n| n.to_str())
@@ -562,55 +939,111 @@ fn copy_and_verify_payload(
     let rel_out = format!("{subdir}/{fname}");
     validate_safe_rel_path(&rel_out)?;
 
-    let f = OpenOptions::new()
+    let src_file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&asset.staged_path)
         .map_err(|e| OtaError::Io(e.to_string()))?;
-    let mut bytes = Vec::new();
-    f.take(asset.size_bytes + 1)
-        .read_to_end(&mut bytes)
+    let meta = src_file
+        .metadata()
         .map_err(|e| OtaError::Io(e.to_string()))?;
-    if bytes.len() as u64 != asset.size_bytes {
-        return Err(OtaError::SizeMismatch {
-            rel_path: asset.rel_path.clone(),
-            expected: asset.size_bytes,
-            actual: bytes.len() as u64,
-        });
+    if !meta.file_type().is_file() {
+        return Err(OtaError::Io(format!(
+            "staged asset {} is not a regular file",
+            asset.staged_path.display()
+        )));
     }
-    let actual = Sha256::hash_bytes(&bytes);
-    if !actual.ct_eq(&asset.sha256) {
-        return Err(OtaError::HashMismatch {
-            rel_path: asset.rel_path.clone(),
-            expected: asset.sha256.to_hex(),
-            actual: actual.to_hex(),
-        });
+
+    let slot_dir = cmuboot_dir.join(subdir);
+    let tmp_path = unique_tmp_path(&slot_dir, fname);
+    let dst_path = slot_dir.join(fname);
+    let mut tmp_guard = TempFileGuard {
+        path: tmp_path.clone(),
+        armed: true,
+    };
+
+    {
+        let mut tmp_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp_path)
+            .map_err(|e| OtaError::Io(e.to_string()))?;
+
+        let mut reader = src_file.take(asset.size_bytes.saturating_add(1));
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut total = 0u64;
+
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| OtaError::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > asset.size_bytes {
+                return Err(OtaError::SizeMismatch {
+                    rel_path: asset.rel_path.clone(),
+                    expected: asset.size_bytes,
+                    actual: total,
+                });
+            }
+            hasher.update(&buf[..n]);
+            tmp_file
+                .write_all(&buf[..n])
+                .map_err(|e| OtaError::Io(e.to_string()))?;
+        }
+
+        if total != asset.size_bytes {
+            return Err(OtaError::SizeMismatch {
+                rel_path: asset.rel_path.clone(),
+                expected: asset.size_bytes,
+                actual: total,
+            });
+        }
+        let actual = hasher.finalize();
+        if !actual.ct_eq(&asset.sha256) {
+            return Err(OtaError::HashMismatch {
+                rel_path: asset.rel_path.clone(),
+                expected: asset.sha256.to_hex(),
+                actual: actual.to_hex(),
+            });
+        }
+
+        tmp_file.flush().map_err(|e| OtaError::Io(e.to_string()))?;
+        fsync_file(&tmp_file).map_err(|e| OtaError::Io(e.to_string()))?;
     }
-    atomic_write_sync(&cmuboot_dir.join(subdir), fname, &bytes)?;
+
+    fs::rename(&tmp_path, &dst_path).map_err(|e| OtaError::Io(e.to_string()))?;
+    tmp_guard.armed = false;
+    fsync_dir(&slot_dir).map_err(|e| OtaError::Io(e.to_string()))?;
     Ok(rel_out)
 }
 
-fn atomic_write_sync(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), OtaError> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let tmp = dir.join(format!("{filename}.tmp"));
+pub fn atomic_write_sync(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), OtaError> {
+    let tmp = unique_tmp_path(dir, filename);
     let dst = dir.join(filename);
-    let _ = fs::remove_file(&tmp);
+    let mut tmp_guard = TempFileGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
+
     {
         let mut f = OpenOptions::new()
             .create_new(true)
             .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp)
             .map_err(|e| OtaError::Io(e.to_string()))?;
         f.write_all(bytes).map_err(|e| OtaError::Io(e.to_string()))?;
         f.flush().map_err(|e| OtaError::Io(e.to_string()))?;
         fsync_file(&f).map_err(|e| OtaError::Io(e.to_string()))?;
     }
-    fs::rename(&tmp, &dst).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        OtaError::Io(e.to_string())
-    })?;
+
+    fs::rename(&tmp, &dst).map_err(|e| OtaError::Io(e.to_string()))?;
+    tmp_guard.armed = false;
     fsync_dir(dir).map_err(|e| OtaError::Io(e.to_string()))?;
     Ok(())
 }
@@ -619,6 +1052,7 @@ fn fsync_file(file: &File) -> io::Result<()> {
     match file.sync_all() {
         Ok(()) => Ok(()),
         Err(e) if is_fullfsync_unsupported(&e) => {
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
             let rc = unsafe { libc::fsync(file.as_raw_fd()) };
             if rc == 0 {
                 Ok(())
@@ -631,7 +1065,11 @@ fn fsync_file(file: &File) -> io::Result<()> {
 }
 
 fn fsync_dir(dir: &Path) -> io::Result<()> {
-    let d = File::open(dir)?;
+    let d = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)?;
+    // SAFETY: `d.as_raw_fd()` is a valid open directory fd opened with `O_NOFOLLOW | O_DIRECTORY`.
     let rc = unsafe { libc::fsync(d.as_raw_fd()) };
     if rc == 0 {
         Ok(())
@@ -649,7 +1087,21 @@ fn is_fullfsync_unsupported(err: &io::Error) -> bool {
 }
 
 fn escape_toml(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ── Deterministic Mock Transport for Tests ───────────────────────────────────
@@ -673,5 +1125,31 @@ impl OtaTransport for MockOtaTransport {
             });
         }
         Ok(data.clone())
+    }
+
+    fn fetch_to_writer(
+        &mut self,
+        url: &str,
+        max_bytes: u64,
+        writer: &mut dyn Write,
+    ) -> Result<u64, OtaError> {
+        self.fetched_urls.push(url.to_string());
+        let Some(data) = self.responses.get(url) else {
+            return Err(OtaError::Transport(format!("404 not found: {url}")));
+        };
+        if data.len() as u64 > max_bytes {
+            return Err(OtaError::BudgetExceeded {
+                total_bytes: data.len() as u64,
+                limit: max_bytes,
+            });
+        }
+        let mut written = 0u64;
+        for chunk in data.chunks(STREAM_CHUNK_BYTES) {
+            writer
+                .write_all(chunk)
+                .map_err(|e| OtaError::Io(e.to_string()))?;
+            written = written.saturating_add(chunk.len() as u64);
+        }
+        Ok(written)
     }
 }

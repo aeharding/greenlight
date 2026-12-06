@@ -1,32 +1,67 @@
-//! WL1285Q sequential AP -> STA Home Wi-Fi sync controller with strict inbound
-//! firewall and IPv6 RA drop (Issue #4, Milestone 2).
+//! WL1285Q sequential AP -> STA Home Wi-Fi sync controller with strict inbound/outbound/forward
+//! firewall, IPv6 RA drop, and CarPlay IPv6 restoration (Issue #4, Milestone 2).
 //!
 //! Hardware note (Mazda Gen-1 TI WL1285Q on `usdhc2`):
-//! Switching sequentially (`stop hostapd/udhcpd` -> `iw dev wlan0 set type managed` ->
-//! inbound firewall + IPv6 RA drop -> `wpa_supplicant` -> `udhcpc`) reuses the already
-//! loaded `wl128x-fw-5-sr.bin` / `wl128x-fw-5-mr.bin` firmware with ZERO firmware reload.
+//! Switching sequentially (`stop hostapd/udhcpd` -> `ip link set wlan0 down` ->
+//! `iw dev wlan0 set type managed` -> firewall + IPv6 RA/disable -> `ip link set wlan0 up` ->
+//! `wpa_supplicant` -> `udhcpc`) reuses the already loaded `wl128x-fw-5-sr.bin` /
+//! `wl128x-fw-5-mr.bin` firmware with ZERO firmware reload.
 //!
 //! Security invariants:
-//! - Strict inbound firewall (DROP all unsolicited inbound on `wlan0`; allow only
-//!   `ESTABLISHED,RELATED` + DHCPv4 UDP 68) and IPv6 RA drop (`accept_ra=0`, `disable_ipv6=1`)
-//!   MUST succeed BEFORE `wpa_supplicant` ever associates with a LAN.
-//! - Temporary `wpa_supplicant.conf` is written with `0600` permissions (WPA2-AES/RSN only;
-//!   no WEP/TKIP/open downgrade) and unconditionally deleted on teardown.
+//! - `wlan0` MUST stay `DOWN` while switching to `managed` mode and applying the firewall
+//!   (`INPUT` + `OUTPUT` + `FORWARD` DROP chains) and IPv6 disable (`accept_ra=0`,
+//!   `disable_ipv6=1`). Link `UP` and `wpa_supplicant` MUST NOT run unless firewall setup succeeds.
+//! - Temporary `wpa_supplicant.conf` is written inside a `0700` non-symlink runtime directory
+//!   (`/run/greenlight/sta-wpa.conf`) using `O_CREAT | O_EXCL | O_NOFOLLOW` + `fchmod(0600)`,
+//!   scrubbed from RAM via volatile zeroization immediately after writing, and overwritten with
+//!   zeros + `fsync` before unlinking on teardown.
+//! - On AP restore (`ACC_ON`), `net.ipv6.conf.<iface>.disable_ipv6` is restored to `0` so
+//!   Wireless CarPlay IPv6 link-local Bonjour/mDNS continues working.
 
+use crate::crypto::zeroize_string;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const DEFAULT_WLAN_IFACE: &str = "wlan0";
-pub const DEFAULT_WPA_CONF_PATH: &str = "/tmp/greenlight-sta-wpa.conf";
+pub const DEFAULT_RUNTIME_DIR: &str = "/run/greenlight";
+pub const DEFAULT_WPA_CONF_PATH: &str = "/run/greenlight/sta-wpa.conf";
 pub const DEFAULT_CA_BUNDLE_PATH: &str = "/etc/ssl/certs/ca-certificates.crt";
 
+#[cfg(target_os = "linux")]
+const CHAIN_STA_IN: &str = "GREENLIGHT_STA_IN";
+#[cfg(target_os = "linux")]
+const CHAIN_STA_OUT: &str = "GREENLIGHT_STA_OUT";
+#[cfg(target_os = "linux")]
+const CHAIN_STA_FWD: &str = "GREENLIGHT_STA_FWD";
+
+/// RAII wrapper ensuring temporary secret strings (e.g., rendered `wpa_supplicant.conf`) are
+/// zeroized in RAM on every exit path (normal return, error, or panic).
+struct ZeroizingString(String);
+
+impl ZeroizingString {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
 /// Validated Home Wi-Fi STA credentials and timeouts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The `psk` field is redacted in [`fmt::Debug`] and zeroized in RAM on [`Drop`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomeWifiProfile {
     pub ssid: String,
-    /// WPA2-PSK passphrase (8..=63 printable ASCII) or 64-char hex PMK.
+    /// WPA2-PSK passphrase (8..=63 printable ASCII `0x20..=0x7e`) or 64-char hex PMK.
     pub psk: String,
     #[serde(default = "default_iface")]
     pub iface: String,
@@ -38,6 +73,26 @@ pub struct HomeWifiProfile {
     pub dhcp_timeout_ms: u64,
     #[serde(default = "default_ca_bundle")]
     pub ca_bundle_path: PathBuf,
+}
+
+impl Drop for HomeWifiProfile {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.psk);
+    }
+}
+
+impl fmt::Debug for HomeWifiProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HomeWifiProfile")
+            .field("ssid", &self.ssid)
+            .field("psk", &"<redacted>")
+            .field("iface", &self.iface)
+            .field("country_code", &self.country_code)
+            .field("assoc_timeout_ms", &self.assoc_timeout_ms)
+            .field("dhcp_timeout_ms", &self.dhcp_timeout_ms)
+            .field("ca_bundle_path", &self.ca_bundle_path)
+            .finish()
+    }
 }
 
 fn default_iface() -> String {
@@ -58,15 +113,16 @@ fn default_ca_bundle() -> PathBuf {
 
 impl HomeWifiProfile {
     pub fn validate(&self) -> Result<(), WifiError> {
-        if self.iface.is_empty()
-            || self.iface.len() > 15
-            || !self
-                .iface
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        let iface_bytes = self.iface.as_bytes();
+        if iface_bytes.is_empty()
+            || iface_bytes.len() > 15
+            || !iface_bytes[0].is_ascii_alphabetic()
+            || !iface_bytes
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
             return Err(WifiError::InvalidConfig(format!(
-                "invalid wireless interface name {:?}",
+                "invalid wireless interface name {:?} (must start with ASCII letter, 1..=15 chars)",
                 self.iface
             )));
         }
@@ -93,13 +149,13 @@ impl HomeWifiProfile {
 
         let is_hex_pmk = self.psk.len() == 64 && self.psk.bytes().all(|b| b.is_ascii_hexdigit());
         let is_passphrase = (8..=63).contains(&self.psk.len())
-            && !self
+            && self
                 .psk
                 .bytes()
-                .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\');
+                .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\');
         if !is_hex_pmk && !is_passphrase {
             return Err(WifiError::InvalidConfig(
-                "PSK must be an 8..=63 char printable WPA2 passphrase (no quotes/backslashes) or 64-hex PMK"
+                "PSK must be an 8..=63 char printable ASCII (0x20..=0x7e, no quotes/backslashes) WPA2 passphrase or 64-hex PMK"
                     .to_string(),
             ));
         }
@@ -107,6 +163,7 @@ impl HomeWifiProfile {
     }
 
     /// Render a hardened WPA2-AES (`RSN`/`CCMP`) `wpa_supplicant.conf` after validation.
+    /// Omits unused `ctrl_interface` to minimize local attack surface.
     pub fn render_wpa_supplicant_conf(&self) -> Result<String, WifiError> {
         self.validate()?;
         let is_hex_pmk = self.psk.len() == 64 && self.psk.bytes().all(|b| b.is_ascii_hexdigit());
@@ -117,7 +174,6 @@ impl HomeWifiProfile {
         };
         Ok(format!(
             "\
-ctrl_interface=/var/run/wpa_supplicant
 update_config=0
 country={}
 ap_scan=1
@@ -152,11 +208,13 @@ pub enum WifiError {
     StopApFailed(String),
     ModeSwitchFailed(String),
     FirewallFailed(String),
+    LinkUpFailed(String),
     WpaConfigFailed(String),
     WpaStartFailed(String),
     AssociationTimeout(String),
     DhcpFailed(String),
     TeardownFailed(String),
+    RestoreApFailed(String),
 }
 
 impl fmt::Display for WifiError {
@@ -166,24 +224,234 @@ impl fmt::Display for WifiError {
             Self::StopApFailed(s) => write!(f, "failed stopping CarPlay AP services: {s}"),
             Self::ModeSwitchFailed(s) => write!(f, "failed switching wlan0 to managed STA: {s}"),
             Self::FirewallFailed(s) => {
-                write!(f, "failed applying strict STA inbound firewall / IPv6 RA drop: {s}")
+                write!(f, "failed applying strict STA firewall / IPv6 RA drop: {s}")
             }
+            Self::LinkUpFailed(s) => write!(f, "failed bringing STA link up: {s}"),
             Self::WpaConfigFailed(s) => write!(f, "failed writing 0600 wpa_supplicant.conf: {s}"),
             Self::WpaStartFailed(s) => write!(f, "failed starting wpa_supplicant: {s}"),
             Self::AssociationTimeout(s) => write!(f, "Home Wi-Fi STA association failed: {s}"),
             Self::DhcpFailed(s) => write!(f, "DHCPv4 lease acquisition failed: {s}"),
             Self::TeardownFailed(s) => write!(f, "STA teardown error: {s}"),
+            Self::RestoreApFailed(s) => write!(f, "failed restoring CarPlay AP mode / IPv6: {s}"),
         }
     }
 }
 
 impl std::error::Error for WifiError {}
 
+// ── Secure POSIX File Hygiene Helpers (shared across Linux & macOS tests) ────
+
+/// Create (if needed) and verify a `0700` non-symlink directory atomically via `O_NOFOLLOW | O_DIRECTORY`.
+pub fn ensure_secure_dir(dir: &Path) -> Result<(), WifiError> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(WifiError::WpaConfigFailed(format!(
+                "{} is not a real directory (symlink or non-dir rejected)",
+                dir.display()
+            )));
+        }
+    } else {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| WifiError::WpaConfigFailed(format!("mkdir {}: {e}", dir.display())))?;
+    }
+
+    let dir_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| {
+            WifiError::WpaConfigFailed(format!("open secure dir {}: {e}", dir.display()))
+        })?;
+    dir_fd
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .map_err(|e| WifiError::WpaConfigFailed(format!("chmod 0700 {}: {e}", dir.display())))?;
+    Ok(())
+}
+
+/// Write `wpa_supplicant.conf` safely:
+/// 1. Ensure parent dir is a `0700` non-symlink directory.
+/// 2. Unlink any stale file or symlink at `path` (never following symlinks).
+/// 3. Create brand-new inode with `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` and mode `0600`.
+/// 4. Enforce `0600` via `fchmod`, write bytes, `flush`, and `sync_all`.
+pub fn write_wpa_config_secure(path: &Path, content: &str) -> Result<(), WifiError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_secure_dir(parent)?;
+    }
+
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(WifiError::WpaConfigFailed(format!(
+                "unlink stale {}: {e}",
+                path.display()
+            )));
+        }
+    }
+
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| WifiError::WpaConfigFailed(format!("create {}: {e}", path.display())))?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| WifiError::WpaConfigFailed(format!("fchmod 0600 {}: {e}", path.display())))?;
+    f.write_all(content.as_bytes())
+        .map_err(|e| WifiError::WpaConfigFailed(format!("write {}: {e}", path.display())))?;
+    f.flush()
+        .map_err(|e| WifiError::WpaConfigFailed(format!("flush {}: {e}", path.display())))?;
+    let _ = f.sync_all();
+    Ok(())
+}
+
+/// Overwrite `wpa_supplicant.conf` contents with zeros and `fsync` BEFORE unlinking.
+/// Never follows symlinks (`O_NOFOLLOW`).
+pub fn remove_wpa_config_secure(path: &Path) -> Result<(), WifiError> {
+    match OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(mut f) => {
+            if let Ok(meta) = f.metadata()
+                && meta.file_type().is_file()
+            {
+                let mut remaining = meta.len();
+                let zeros = [0u8; 4096];
+                while remaining > 0 {
+                    let chunk = remaining.min(zeros.len() as u64) as usize;
+                    f.write_all(&zeros[..chunk]).map_err(|e| {
+                        WifiError::TeardownFailed(format!("zeroize {}: {e}", path.display()))
+                    })?;
+                    remaining -= chunk as u64;
+                }
+                let _ = f.flush();
+                let _ = f.sync_all();
+            }
+            drop(f);
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            // Symlink at path: do not follow, just unlink below.
+        }
+        Err(e) => {
+            return Err(WifiError::TeardownFailed(format!(
+                "open for zeroize {}: {e}",
+                path.display()
+            )));
+        }
+    }
+
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(WifiError::TeardownFailed(format!(
+            "unlink {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Stop a single daemon tracked by `pid_path` using `SIGTERM` -> poll -> `SIGKILL` escalation,
+/// then unlink the pidfile. Never kills PID `<= 1` and verifies `/proc/<pid>/comm` on Linux
+/// to guard against PID reuse.
+pub fn stop_pidfile(
+    pid_path: &Path,
+    expected_comm: Option<&str>,
+    grace: Duration,
+) -> Result<(), WifiError> {
+    let f = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(pid_path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            let _ = fs::remove_file(pid_path);
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(WifiError::TeardownFailed(format!(
+                "open pidfile {}: {e}",
+                pid_path.display()
+            )));
+        }
+    };
+
+    let mut buf = Vec::new();
+    let _ = f.take(64).read_to_end(&mut buf);
+    let pid_str = String::from_utf8_lossy(&buf);
+    let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() else {
+        let _ = fs::remove_file(pid_path);
+        return Ok(());
+    };
+    if pid <= 1 {
+        let _ = fs::remove_file(pid_path);
+        return Ok(());
+    }
+
+    // On Linux, verify `/proc/<pid>/comm` matches the expected process name before signaling.
+    #[cfg(target_os = "linux")]
+    if let Some(expected) = expected_comm {
+        let comm_path = format!("/proc/{pid}/comm");
+        if let Ok(comm) = fs::read_to_string(&comm_path)
+            && !comm.trim().starts_with(expected)
+        {
+            let _ = fs::remove_file(pid_path);
+            return Ok(());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = expected_comm;
+
+    // SAFETY: `pid > 1` is validated above; sending SIGTERM to our scoped child PID is safe.
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    if rc == 0 {
+        let deadline = std::time::Instant::now() + grace;
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            // SAFETY: signal 0 checks process existence without delivering a signal.
+            let probe = unsafe { libc::kill(pid, 0) };
+            if probe != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !exited {
+            // SAFETY: escalate to SIGKILL if the scoped daemon ignored SIGTERM past grace window.
+            let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+            let kill_deadline = std::time::Instant::now() + Duration::from_millis(250);
+            while std::time::Instant::now() < kill_deadline {
+                let probe = unsafe { libc::kill(pid, 0) };
+                if probe != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    let _ = fs::remove_file(pid_path);
+    Ok(())
+}
+
 /// Testable OS interface for WL1285Q AP <-> STA transitions and firewall enforcement.
 pub trait WifiPlatform: Send {
     fn stop_ap_services(&mut self, iface: &str) -> Result<(), WifiError>;
+    /// Bring `iface` DOWN and switch to `managed` mode (MUST keep link DOWN until firewall succeeds).
     fn switch_to_managed_mode(&mut self, iface: &str) -> Result<(), WifiError>;
     fn apply_sta_firewall_and_drop_ipv6_ra(&mut self, iface: &str) -> Result<(), WifiError>;
+    /// Bring `iface` UP strictly AFTER firewall + IPv6 disable succeed.
+    fn link_up(&mut self, iface: &str) -> Result<(), WifiError>;
     fn write_wpa_config(&mut self, path: &Path, content: &str) -> Result<(), WifiError>;
     fn start_wpa_supplicant(&mut self, iface: &str, conf_path: &Path) -> Result<(), WifiError>;
     fn wait_sta_associated(&mut self, iface: &str, timeout: Duration) -> Result<(), WifiError>;
@@ -192,16 +460,29 @@ pub trait WifiPlatform: Send {
     fn remove_wpa_config(&mut self, path: &Path) -> Result<(), WifiError>;
     fn clear_sta_firewall(&mut self, iface: &str) -> Result<(), WifiError>;
     fn link_down(&mut self, iface: &str) -> Result<(), WifiError>;
+    /// Switch `iface` back to `__ap` mode and restore IPv6 (`disable_ipv6=0`) for CarPlay Bonjour.
     fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError>;
 }
 
 /// Orchestrates the sequential WL1285Q AP -> STA switch with guaranteed fail-closed cleanup.
+///
+/// Implements [`Drop`] so early returns or panics while STA/firewall/PSK state is active
+/// always run fail-closed teardown.
 pub struct WifiStaController<P: WifiPlatform> {
     platform: P,
     wpa_conf_path: PathBuf,
     sta_active: bool,
-    firewall_installed: bool,
+    firewall_attempted: bool,
+    wpa_conf_written: bool,
     active_iface: Option<String>,
+}
+
+impl<P: WifiPlatform> Drop for WifiStaController<P> {
+    fn drop(&mut self) {
+        if self.sta_active || self.firewall_attempted || self.wpa_conf_written {
+            let _ = self.teardown_for_sleep();
+        }
+    }
 }
 
 impl<P: WifiPlatform> WifiStaController<P> {
@@ -210,7 +491,8 @@ impl<P: WifiPlatform> WifiStaController<P> {
             platform,
             wpa_conf_path: PathBuf::from(DEFAULT_WPA_CONF_PATH),
             sta_active: false,
-            firewall_installed: false,
+            firewall_attempted: false,
+            wpa_conf_written: false,
             active_iface: None,
         }
     }
@@ -233,15 +515,17 @@ impl<P: WifiPlatform> WifiStaController<P> {
     }
 
     /// Execute the exact WL1285Q sequential AP -> STA switch:
-    /// 1. Validate profile & render hardened WPA2-AES config
+    /// 1. Validate profile & render hardened WPA2-AES config (wrapped in RAM-zeroizing guard)
     /// 2. Stop `hostapd` & `udhcpd`
-    /// 3. Switch `wlan0` to `managed` mode (zero WL1285Q firmware reload!)
-    /// 4. Install strict inbound DROP firewall + IPv6 RA drop (fail-closed!)
-    /// 5. Write `0600` `wpa_supplicant.conf`, associate, and obtain DHCPv4 lease
+    /// 3. Bring `wlan0` DOWN and switch to `managed` mode (zero WL1285Q firmware reload!)
+    /// 4. Install strict `INPUT` + `OUTPUT` + `FORWARD` DROP firewall + IPv6 RA/disable (fail-closed!)
+    /// 5. Bring `wlan0` UP (strictly AFTER step 4 succeeds!)
+    /// 6. Write `0600` `wpa_supplicant.conf` (scrubbing RAM copy immediately), associate, and acquire DHCPv4
     ///
-    /// On ANY error after step 2, automatically runs fail-closed STA teardown & PSK cleanup.
+    /// On ANY error after step 2, automatically runs fail-closed STA teardown, firewall cleanup
+    /// (including partial firewall installs), and PSK zeroization/removal.
     pub fn connect_sta(&mut self, profile: &HomeWifiProfile) -> Result<StaLease, WifiError> {
-        let wpa_conf = profile.render_wpa_supplicant_conf()?;
+        let wpa_conf = ZeroizingString(profile.render_wpa_supplicant_conf()?);
         let iface = profile.iface.clone();
         self.active_iface = Some(iface.clone());
 
@@ -252,18 +536,31 @@ impl<P: WifiPlatform> WifiStaController<P> {
             return Err(e);
         }
 
-        // Security invariant: firewall + IPv6 RA drop MUST succeed BEFORE wpa_supplicant starts!
+        // Security invariant: mark attempted BEFORE running rules so partial failures always clean up,
+        // and firewall + IPv6 disable MUST succeed BEFORE bringing link UP or starting wpa_supplicant!
+        self.firewall_attempted = true;
         if let Err(e) = self.platform.apply_sta_firewall_and_drop_ipv6_ra(&iface) {
             let _ = self.teardown_for_sleep();
             return Err(e);
         }
-        self.firewall_installed = true;
 
-        if let Err(e) = self.platform.write_wpa_config(&self.wpa_conf_path, &wpa_conf) {
+        if let Err(e) = self.platform.link_up(&iface) {
             let _ = self.teardown_for_sleep();
             return Err(e);
         }
 
+        self.wpa_conf_written = true;
+        let write_res = self
+            .platform
+            .write_wpa_config(&self.wpa_conf_path, wpa_conf.as_str());
+        // Scrub rendered PSK config from RAM immediately after handoff to disk.
+        drop(wpa_conf);
+        if let Err(e) = write_res {
+            let _ = self.teardown_for_sleep();
+            return Err(e);
+        }
+
+        self.sta_active = true;
         if let Err(e) = self
             .platform
             .start_wpa_supplicant(&iface, &self.wpa_conf_path)
@@ -271,7 +568,6 @@ impl<P: WifiPlatform> WifiStaController<P> {
             let _ = self.teardown_for_sleep();
             return Err(e);
         }
-        self.sta_active = true;
 
         if let Err(e) = self
             .platform
@@ -293,7 +589,7 @@ impl<P: WifiPlatform> WifiStaController<P> {
         }
     }
 
-    /// Cleanly tear down STA mode, delete temporary PSK config, remove firewall rules,
+    /// Cleanly tear down STA mode, zeroize & delete temporary PSK config, remove firewall rules,
     /// and power down `wlan0` for `0.002 A` deep sleep.
     pub fn teardown_for_sleep(&mut self) -> Result<(), WifiError> {
         let iface = self
@@ -308,14 +604,16 @@ impl<P: WifiPlatform> WifiStaController<P> {
         if let Err(e) = self.platform.remove_wpa_config(&self.wpa_conf_path) {
             first_err.get_or_insert(e);
         }
-        if self.firewall_installed {
+        self.wpa_conf_written = false;
+
+        if let Err(e) = self.platform.link_down(&iface) {
+            first_err.get_or_insert(e);
+        }
+        if self.firewall_attempted {
             if let Err(e) = self.platform.clear_sta_firewall(&iface) {
                 first_err.get_or_insert(e);
             }
-            self.firewall_installed = false;
-        }
-        if let Err(e) = self.platform.link_down(&iface) {
-            first_err.get_or_insert(e);
+            self.firewall_attempted = false;
         }
 
         self.sta_active = false;
@@ -326,24 +624,51 @@ impl<P: WifiPlatform> WifiStaController<P> {
     }
 
     /// Tear down STA mode and hand `wlan0` cleanly back to CarPlay AP mode (driver returned ACC ON).
+    /// Always attempts `restore_ap_mode` (including IPv6 restoration) even if teardown returned an error.
     pub fn teardown_and_restore_ap(&mut self) -> Result<(), WifiError> {
         let iface = self
             .active_iface
             .clone()
             .unwrap_or_else(|| DEFAULT_WLAN_IFACE.to_string());
-        self.teardown_for_sleep()?;
-        self.platform.restore_ap_mode(&iface)
+        let teardown_res = self.teardown_for_sleep();
+        let restore_res = self.platform.restore_ap_mode(&iface);
+        teardown_res.and(restore_res)
     }
 }
 
 // ── Real Linux WL1285Q Implementation ────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
-#[derive(Debug, Default)]
-pub struct LinuxWifiPlatform;
+#[derive(Debug, Clone)]
+pub struct LinuxWifiPlatform {
+    runtime_dir: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for LinuxWifiPlatform {
+    fn default() -> Self {
+        Self {
+            runtime_dir: PathBuf::from(DEFAULT_RUNTIME_DIR),
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl LinuxWifiPlatform {
+    pub fn with_runtime_dir(runtime_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            runtime_dir: runtime_dir.into(),
+        }
+    }
+
+    fn wpa_pid_path(&self, iface: &str) -> PathBuf {
+        self.runtime_dir.join(format!("sta-wpa-{iface}.pid"))
+    }
+
+    fn udhcpc_pid_path(&self, iface: &str) -> PathBuf {
+        self.runtime_dir.join(format!("sta-udhcpc-{iface}.pid"))
+    }
+
     fn run_cmd(prog: &str, args: &[&str]) -> Result<String, String> {
         let out = std::process::Command::new(prog)
             .args(args)
@@ -360,42 +685,16 @@ impl LinuxWifiPlatform {
             ))
         }
     }
-}
 
-#[cfg(target_os = "linux")]
-impl WifiPlatform for LinuxWifiPlatform {
-    fn stop_ap_services(&mut self, iface: &str) -> Result<(), WifiError> {
-        let _ = Self::run_cmd("killall", &["hostapd"]);
-        let _ = Self::run_cmd("killall", &["udhcpd"]);
-        let _ = Self::run_cmd("ip", &["addr", "flush", "dev", iface]);
-        Ok(())
+    fn iptables_delete_all(args: &[&str]) {
+        for _ in 0..16 {
+            if Self::run_cmd("iptables", args).is_err() {
+                break;
+            }
+        }
     }
 
-    fn switch_to_managed_mode(&mut self, iface: &str) -> Result<(), WifiError> {
-        Self::run_cmd("ip", &["link", "set", iface, "down"]).map_err(WifiError::ModeSwitchFailed)?;
-        Self::run_cmd("iw", &["dev", iface, "set", "type", "managed"])
-            .map_err(WifiError::ModeSwitchFailed)?;
-        Self::run_cmd("ip", &["link", "set", iface, "up"]).map_err(WifiError::ModeSwitchFailed)?;
-        Ok(())
-    }
-
-    fn apply_sta_firewall_and_drop_ipv6_ra(&mut self, iface: &str) -> Result<(), WifiError> {
-        // 1. Drop IPv6 Router Advertisements & disable IPv6 on STA interface (if IPv6 enabled in kernel).
-        let accept_ra = format!("/proc/sys/net/ipv6/conf/{iface}/accept_ra");
-        let disable_v6 = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
-        if Path::new(&accept_ra).exists() {
-            std::fs::write(&accept_ra, "0\n")
-                .map_err(|e| WifiError::FirewallFailed(format!("{accept_ra}: {e}")))?;
-        }
-        if Path::new(&disable_v6).exists() {
-            std::fs::write(&disable_v6, "1\n")
-                .map_err(|e| WifiError::FirewallFailed(format!("{disable_v6}: {e}")))?;
-        }
-
-        // 2. Install strict inbound DROP chain on `iface` via iptables (allow only ESTABLISHED,RELATED + DHCPv4 UDP 68).
-        let chain = "GREENLIGHT_STA_IN";
-        let _ = Self::run_cmd("iptables", &["-N", chain]);
-        Self::run_cmd("iptables", &["-F", chain]).map_err(WifiError::FirewallFailed)?;
+    fn add_established_accept(chain: &str) -> Result<(), WifiError> {
         Self::run_cmd(
             "iptables",
             &[
@@ -424,41 +723,170 @@ impl WifiPlatform for LinuxWifiPlatform {
                 ],
             )
         })
+        .map(|_| ())
+        .map_err(WifiError::FirewallFailed)
+    }
+
+    fn ensure_fresh_chain(chain: &str) -> Result<(), WifiError> {
+        let _ = Self::run_cmd("iptables", &["-N", chain]);
+        Self::run_cmd("iptables", &["-F", chain]).map_err(WifiError::FirewallFailed)?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl WifiPlatform for LinuxWifiPlatform {
+    fn stop_ap_services(&mut self, iface: &str) -> Result<(), WifiError> {
+        let _ = Self::run_cmd("killall", &["hostapd"]);
+        let _ = Self::run_cmd("killall", &["udhcpd"]);
+        let _ = Self::run_cmd("ip", &["addr", "flush", "dev", iface]);
+        Ok(())
+    }
+
+    fn switch_to_managed_mode(&mut self, iface: &str) -> Result<(), WifiError> {
+        // Keep link DOWN until firewall & IPv6 disable are installed!
+        Self::run_cmd("ip", &["link", "set", iface, "down"]).map_err(WifiError::ModeSwitchFailed)?;
+        Self::run_cmd("iw", &["dev", iface, "set", "type", "managed"])
+            .map_err(WifiError::ModeSwitchFailed)?;
+        Ok(())
+    }
+
+    fn apply_sta_firewall_and_drop_ipv6_ra(&mut self, iface: &str) -> Result<(), WifiError> {
+        // 1. Drop IPv6 Router Advertisements & disable IPv6 on STA interface while link is DOWN.
+        let accept_ra = format!("/proc/sys/net/ipv6/conf/{iface}/accept_ra");
+        let disable_v6 = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
+        if Path::new(&accept_ra).exists() {
+            fs::write(&accept_ra, "0\n")
+                .map_err(|e| WifiError::FirewallFailed(format!("{accept_ra}: {e}")))?;
+        }
+        if Path::new(&disable_v6).exists() {
+            fs::write(&disable_v6, "1\n")
+                .map_err(|e| WifiError::FirewallFailed(format!("{disable_v6}: {e}")))?;
+        }
+
+        // 2. INPUT chain: allow only ESTABLISHED,RELATED + DHCPv4 replies (UDP sport 67 -> dport 68), DROP rest.
+        Self::ensure_fresh_chain(CHAIN_STA_IN)?;
+        Self::add_established_accept(CHAIN_STA_IN)?;
+        Self::run_cmd(
+            "iptables",
+            &[
+                "-A",
+                CHAIN_STA_IN,
+                "-p",
+                "udp",
+                "--sport",
+                "67",
+                "--dport",
+                "68",
+                "-j",
+                "ACCEPT",
+            ],
+        )
+        .map_err(WifiError::FirewallFailed)?;
+        Self::run_cmd("iptables", &["-A", CHAIN_STA_IN, "-j", "DROP"])
+            .map_err(WifiError::FirewallFailed)?;
+
+        Self::iptables_delete_all(&["-D", "INPUT", "-i", iface, "-j", CHAIN_STA_IN]);
+        Self::run_cmd(
+            "iptables",
+            &["-I", "INPUT", "1", "-i", iface, "-j", CHAIN_STA_IN],
+        )
+        .map_err(WifiError::FirewallFailed)?;
+
+        // 3. OUTPUT chain: allow only ESTABLISHED,RELATED + DHCPv4 (UDP 68->67) + DNS (UDP/TCP 53) + HTTPS (TCP 443), DROP rest.
+        Self::ensure_fresh_chain(CHAIN_STA_OUT)?;
+        Self::add_established_accept(CHAIN_STA_OUT)?;
+        Self::run_cmd(
+            "iptables",
+            &[
+                "-A",
+                CHAIN_STA_OUT,
+                "-p",
+                "udp",
+                "--sport",
+                "68",
+                "--dport",
+                "67",
+                "-j",
+                "ACCEPT",
+            ],
+        )
         .map_err(WifiError::FirewallFailed)?;
         Self::run_cmd(
             "iptables",
-            &["-A", chain, "-p", "udp", "--dport", "68", "-j", "ACCEPT"],
+            &["-A", CHAIN_STA_OUT, "-p", "udp", "--dport", "53", "-j", "ACCEPT"],
         )
         .map_err(WifiError::FirewallFailed)?;
-        Self::run_cmd("iptables", &["-A", chain, "-j", "DROP"])
+        Self::run_cmd(
+            "iptables",
+            &["-A", CHAIN_STA_OUT, "-p", "tcp", "--dport", "53", "-j", "ACCEPT"],
+        )
+        .map_err(WifiError::FirewallFailed)?;
+        Self::run_cmd(
+            "iptables",
+            &["-A", CHAIN_STA_OUT, "-p", "tcp", "--dport", "443", "-j", "ACCEPT"],
+        )
+        .map_err(WifiError::FirewallFailed)?;
+        Self::run_cmd("iptables", &["-A", CHAIN_STA_OUT, "-j", "DROP"])
             .map_err(WifiError::FirewallFailed)?;
 
-        let _ = Self::run_cmd("iptables", &["-D", "INPUT", "-i", iface, "-j", chain]);
-        Self::run_cmd("iptables", &["-I", "INPUT", "1", "-i", iface, "-j", chain])
+        Self::iptables_delete_all(&["-D", "OUTPUT", "-o", iface, "-j", CHAIN_STA_OUT]);
+        Self::run_cmd(
+            "iptables",
+            &["-I", "OUTPUT", "1", "-o", iface, "-j", CHAIN_STA_OUT],
+        )
+        .map_err(WifiError::FirewallFailed)?;
+
+        // 4. FORWARD chain: unconditionally DROP any traffic forwarded to/from STA interface.
+        Self::ensure_fresh_chain(CHAIN_STA_FWD)?;
+        Self::run_cmd("iptables", &["-A", CHAIN_STA_FWD, "-j", "DROP"])
             .map_err(WifiError::FirewallFailed)?;
+
+        Self::iptables_delete_all(&["-D", "FORWARD", "-i", iface, "-j", CHAIN_STA_FWD]);
+        Self::iptables_delete_all(&["-D", "FORWARD", "-o", iface, "-j", CHAIN_STA_FWD]);
+        Self::run_cmd(
+            "iptables",
+            &["-I", "FORWARD", "1", "-i", iface, "-j", CHAIN_STA_FWD],
+        )
+        .map_err(WifiError::FirewallFailed)?;
+        Self::run_cmd(
+            "iptables",
+            &["-I", "FORWARD", "1", "-o", iface, "-j", CHAIN_STA_FWD],
+        )
+        .map_err(WifiError::FirewallFailed)?;
+
+        Ok(())
+    }
+
+    fn link_up(&mut self, iface: &str) -> Result<(), WifiError> {
+        Self::run_cmd("ip", &["link", "set", iface, "up"]).map_err(WifiError::LinkUpFailed)?;
         Ok(())
     }
 
     fn write_wpa_config(&mut self, path: &Path, content: &str) -> Result<(), WifiError> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| WifiError::WpaConfigFailed(format!("{}: {e}", path.display())))?;
-        f.write_all(content.as_bytes())
-            .map_err(|e| WifiError::WpaConfigFailed(e.to_string()))?;
-        Ok(())
+        write_wpa_config_secure(path, content)
     }
 
     fn start_wpa_supplicant(&mut self, iface: &str, conf_path: &Path) -> Result<(), WifiError> {
+        ensure_secure_dir(&self.runtime_dir)?;
+        let pid_path = self.wpa_pid_path(iface);
+        let _ = fs::remove_file(&pid_path);
         let conf = conf_path.to_string_lossy();
-        Self::run_cmd("wpa_supplicant", &["-B", "-Dnl80211", "-i", iface, "-c", &conf])
-            .map_err(WifiError::WpaStartFailed)?;
+        let pid_arg = pid_path.to_string_lossy();
+        Self::run_cmd(
+            "wpa_supplicant",
+            &[
+                "-B",
+                "-Dnl80211",
+                "-i",
+                iface,
+                "-c",
+                &conf,
+                "-P",
+                &pid_arg,
+            ],
+        )
+        .map_err(WifiError::WpaStartFailed)?;
         Ok(())
     }
 
@@ -479,9 +907,29 @@ impl WifiPlatform for LinuxWifiPlatform {
     }
 
     fn acquire_dhcp_v4(&mut self, iface: &str, timeout: Duration) -> Result<StaLease, WifiError> {
+        ensure_secure_dir(&self.runtime_dir)?;
+        let pid_path = self.udhcpc_pid_path(iface);
+        let _ = fs::remove_file(&pid_path);
+        let pid_arg = pid_path.to_string_lossy();
         let tries = (timeout.as_secs() / 2).clamp(2, 10).to_string();
-        Self::run_cmd("udhcpc", &["-i", iface, "-n", "-q", "-t", &tries, "-T", "2"])
-            .map_err(WifiError::DhcpFailed)?;
+        let dhcp_res = Self::run_cmd(
+            "udhcpc",
+            &[
+                "-i",
+                iface,
+                "-p",
+                &pid_arg,
+                "-n",
+                "-q",
+                "-t",
+                &tries,
+                "-T",
+                "2",
+            ],
+        );
+        let _ = fs::remove_file(&pid_path);
+        dhcp_res.map_err(WifiError::DhcpFailed)?;
+
         let out = Self::run_cmd("ip", &["-4", "addr", "show", "dev", iface])
             .map_err(WifiError::DhcpFailed)?;
         let ipv4 = out
@@ -501,25 +949,51 @@ impl WifiPlatform for LinuxWifiPlatform {
     }
 
     fn stop_sta_services(&mut self, iface: &str) -> Result<(), WifiError> {
-        let _ = Self::run_cmd("killall", &["udhcpc"]);
-        let _ = Self::run_cmd("killall", &["wpa_supplicant"]);
+        let mut first_err = None;
+        if let Err(e) = stop_pidfile(
+            &self.udhcpc_pid_path(iface),
+            Some("udhcpc"),
+            Duration::from_millis(500),
+        ) {
+            first_err.get_or_insert(e);
+        }
+        if let Err(e) = stop_pidfile(
+            &self.wpa_pid_path(iface),
+            Some("wpa_supplicant"),
+            Duration::from_millis(1_000),
+        ) {
+            first_err.get_or_insert(e);
+        }
         let _ = Self::run_cmd("ip", &["addr", "flush", "dev", iface]);
-        Ok(())
-    }
-
-    fn remove_wpa_config(&mut self, path: &Path) -> Result<(), WifiError> {
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(WifiError::TeardownFailed(format!("{}: {e}", path.display()))),
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
+    fn remove_wpa_config(&mut self, path: &Path) -> Result<(), WifiError> {
+        remove_wpa_config_secure(path)
+    }
+
     fn clear_sta_firewall(&mut self, iface: &str) -> Result<(), WifiError> {
-        let chain = "GREENLIGHT_STA_IN";
-        let _ = Self::run_cmd("iptables", &["-D", "INPUT", "-i", iface, "-j", chain]);
-        let _ = Self::run_cmd("iptables", &["-F", chain]);
-        let _ = Self::run_cmd("iptables", &["-X", chain]);
+        Self::iptables_delete_all(&["-D", "INPUT", "-i", iface, "-j", CHAIN_STA_IN]);
+        let _ = Self::run_cmd("iptables", &["-F", CHAIN_STA_IN]);
+        let _ = Self::run_cmd("iptables", &["-X", CHAIN_STA_IN]);
+
+        Self::iptables_delete_all(&["-D", "OUTPUT", "-o", iface, "-j", CHAIN_STA_OUT]);
+        let _ = Self::run_cmd("iptables", &["-F", CHAIN_STA_OUT]);
+        let _ = Self::run_cmd("iptables", &["-X", CHAIN_STA_OUT]);
+
+        Self::iptables_delete_all(&["-D", "FORWARD", "-i", iface, "-j", CHAIN_STA_FWD]);
+        Self::iptables_delete_all(&["-D", "FORWARD", "-o", iface, "-j", CHAIN_STA_FWD]);
+        let _ = Self::run_cmd("iptables", &["-F", CHAIN_STA_FWD]);
+        let _ = Self::run_cmd("iptables", &["-X", CHAIN_STA_FWD]);
+
+        // Restore IPv6 (while link is already DOWN) so CarPlay AP link-local Bonjour/mDNS is never left broken.
+        let disable_v6 = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
+        if Path::new(&disable_v6).exists() {
+            let _ = fs::write(&disable_v6, "0\n");
+        }
         Ok(())
     }
 
@@ -529,8 +1003,18 @@ impl WifiPlatform for LinuxWifiPlatform {
     }
 
     fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError> {
-        let _ = Self::run_cmd("iw", &["dev", iface, "set", "type", "__ap"]);
-        Ok(())
+        // Restore IPv6 so Wireless CarPlay IPv6 link-local (fe80::) Bonjour/mDNS works on ACC ON!
+        let disable_v6 = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
+        let ipv6_res = if Path::new(&disable_v6).exists() {
+            fs::write(&disable_v6, "0\n")
+                .map_err(|e| WifiError::RestoreApFailed(format!("{disable_v6}: {e}")))
+        } else {
+            Ok(())
+        };
+        let iw_res = Self::run_cmd("iw", &["dev", iface, "set", "type", "__ap"])
+            .map(|_| ())
+            .map_err(WifiError::RestoreApFailed);
+        ipv6_res.and(iw_res)
     }
 }
 
@@ -541,6 +1025,7 @@ pub enum WifiOp {
     StopApServices(String),
     SwitchToManaged(String),
     ApplyFirewallAndDropIpv6Ra(String),
+    LinkUp(String),
     WriteWpaConfig { path: PathBuf, content: String },
     StartWpaSupplicant { iface: String, conf_path: PathBuf },
     WaitAssociated(String),
@@ -556,8 +1041,11 @@ pub enum WifiOp {
 pub struct MockWifiPlatform {
     pub ops: Vec<WifiOp>,
     pub fail_firewall: Option<String>,
+    pub fail_link_up: Option<String>,
     pub fail_assoc: Option<String>,
     pub fail_dhcp: Option<String>,
+    pub fail_teardown: Option<String>,
+    pub fail_restore_ap: Option<String>,
     pub lease_ip: Option<String>,
 }
 
@@ -577,6 +1065,14 @@ impl WifiPlatform for MockWifiPlatform {
             .push(WifiOp::ApplyFirewallAndDropIpv6Ra(iface.to_string()));
         if let Some(ref msg) = self.fail_firewall {
             return Err(WifiError::FirewallFailed(msg.clone()));
+        }
+        Ok(())
+    }
+
+    fn link_up(&mut self, iface: &str) -> Result<(), WifiError> {
+        self.ops.push(WifiOp::LinkUp(iface.to_string()));
+        if let Some(ref msg) = self.fail_link_up {
+            return Err(WifiError::LinkUpFailed(msg.clone()));
         }
         Ok(())
     }
@@ -622,6 +1118,9 @@ impl WifiPlatform for MockWifiPlatform {
 
     fn stop_sta_services(&mut self, iface: &str) -> Result<(), WifiError> {
         self.ops.push(WifiOp::StopStaServices(iface.to_string()));
+        if let Some(ref msg) = self.fail_teardown {
+            return Err(WifiError::TeardownFailed(msg.clone()));
+        }
         Ok(())
     }
 
@@ -642,6 +1141,9 @@ impl WifiPlatform for MockWifiPlatform {
 
     fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError> {
         self.ops.push(WifiOp::RestoreApMode(iface.to_string()));
+        if let Some(ref msg) = self.fail_restore_ap {
+            return Err(WifiError::RestoreApFailed(msg.clone()));
+        }
         Ok(())
     }
 }
