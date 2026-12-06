@@ -164,14 +164,15 @@ fi
 if [ ! -e "${REPO_DIR}/board/mazda-gen1/patches/0007-bluetooth-hci-ldisc-ti-set-bdaddr.patch" ] \
     && [ ! -e "${INIT_DIR}/bt-fast-connect.sh" ] \
     && ! grep -Fq 'catplay_mfi' "${REPO_DIR}/scripts/build-cmu-image.sh" \
-    && ! grep -Fq 'wl128x-fw-5-sr.bin' "${REPO_DIR}/scripts/build-cmu-image.sh" \
+    && grep -Fq 'wl128x-fw-5-sr.bin' "${REPO_DIR}/scripts/build-cmu-image.sh" \
+    && ! grep -Fq 'wl128x-fw-5-mr.bin' "${REPO_DIR}/scripts/build-cmu-image.sh" \
     && ! grep -Fq 'mkfifo' "${REPO_DIR}/scripts/build-cmu-image.sh" \
     && ! grep -Fq 'run_btmgmt' "${INIT_DIR}/lib-runtime.sh" \
     && ! grep -Fq 'btattach' "${INIT_DIR}/init" \
     && grep -Fq 'GL_ENABLE_OPENH264' "${REPO_DIR}/tools/greenlight-vpu/greenlight_vpu.cpp"; then
-    pass "Phase 1.5 cuts (#50): 0007/bt-fast-connect/btattach/catplay_mfi/wl128x-sr/run_btmgmt/mkfifo removed and OpenH264 optional"
+    pass "Phase 1.5 cuts (#50): 0007/bt-fast-connect/btattach/catplay_mfi/wl128x-mr/run_btmgmt/mkfifo removed, wl128x-sr kept, and OpenH264 optional"
 else
-    fail "Phase 1.5 cuts (#50): legacy dead code still present or OpenH264 not optional"
+    fail "Phase 1.5 cuts (#50): legacy dead code still present, wl128x-sr missing, or OpenH264 not optional"
 fi
 
 if bash -n "${REPO_DIR}/scripts/bench-e2e.sh" \

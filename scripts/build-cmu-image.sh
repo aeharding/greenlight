@@ -302,7 +302,7 @@ check_deps() {
     "arm-tools/rootfs/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" \
     "arm-tools/rootfs/usr/sbin/hostapd" \
     "initramfs.cpio.gz" \
-    "wl128x-fw5/wl128x-fw-5-mr.bin" \
+    "wl128x-fw5/wl128x-fw-5-sr.bin" \
     "cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin" \
     "cmu-bins/lib/firmware/TI128x_INIT.bts" \
     "sdma-imx6q.bin" \
@@ -1402,8 +1402,10 @@ hosts: files
 EOF
 fi
 
-# Runtime firmware (WL1285Q MR Wi-Fi + 2017 automotive BT, CODA960 v3.1.1 VPU, SDMA, regdb)
-cp -f /scratch/wl128x-fw5/wl128x-fw-5-mr.bin "$STAGE/lib/firmware/ti-connectivity/"
+# Runtime firmware (WL1285Q SR single-VIF AP/STA Wi-Fi + 2017 automotive BT, CODA960 v3.1.1 VPU, SDMA, regdb)
+# Note: Linux wlcore/main.c selects wl128x-fw-5-sr.bin for all single-VIF (last_vif_count <= 1) AP & STA modes;
+# multi-role (-mr) firmware is only requested for concurrent multi-VIF (> 1) and is omitted to save 361 KiB.
+cp -f /scratch/wl128x-fw5/wl128x-fw-5-sr.bin "$STAGE/lib/firmware/ti-connectivity/"
 cp -f /scratch/cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl1271-nvs.bin"
 ln -sf wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl128x-nvs.bin"
 cp -f /scratch/cmu-bins/lib/firmware/TI128x_INIT.bts "$STAGE/lib/firmware/ti-connectivity/TI128x_INIT.bts"

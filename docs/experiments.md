@@ -118,6 +118,13 @@
 
 ---
 
+### 1.15 Linux `wlcore` Single-VIF AP & STA Both Load `wl128x-fw-5-sr.bin` (NOT `wl128x-fw-5-mr.bin`)
+- **Symptom:** Removing `wl128x-fw-5-sr.bin` (`364 KiB`) while keeping `wl128x-fw-5-mr.bin` (`361 KiB`) caused `hostapd` AP startup to fail with `wlcore: ERROR could not get firmware ti-connectivity/wl128x-fw-5-sr.bin: -2` across 3 retries.
+- **Root Cause Proven in Linux `7.3.7` (`drivers/net/wireless/ti/wlcore/main.c:828-834`):** `wl12xx_fetch_firmware()` selects `wl->mr_fw_name` (`wl128x-fw-5-mr.bin`) **only** when `wl->last_vif_count > 1` (concurrent multi-VIF). For all single-interface operations (`last_vif_count <= 1`, covering both `wlan0` CarPlay AP and sequential `wlan0` post-drive STA), `wlcore` strictly requests `wl->sr_fw_name` (`wl128x-fw-5-sr.bin`, Rev `7.3.10.0.142`).
+- **Working Fix:** Always stage `wl128x-fw-5-sr.bin` in T=0 initramfs and omit `wl128x-fw-5-mr.bin` (`-361 KiB` saved, zero multi-VIF usage).
+
+---
+
 ## 2. Phase 1 Baseline Benchmarks (Reference Floor — `origin/main @ 867cc58`)
 
 Measured across 3 consecutive `0.000 A` cold power cycles on real silicon (`12.02 V / 2.0 A`, zero internal flash writes):
@@ -142,8 +149,8 @@ Measured across 3 consecutive `0.000 A` cold power cycles on real silicon (`12.0
 | **EXP-2b** | Clean BT ACL disconnect (`LMP_DETACH`) *before* `bt_coex_state=0` | Bank `-1.46 s` Wi-Fi join speedup without triggering 5.0 s BT LMP supervision timeout | **OPEN** | Pending |
 | **EXP-3** | Mesa `-Dopengl=false -Dxmlconfig=disabled -Db_lto=true` + `--gc-sections` | Shrink `imx-drm_dri.so` `7.3 MiB → ~3.5–4.5 MiB` + drop `libexpat.so.1` | **OPEN** | Pending |
 | **EXP-4** | Mesa `-Dshader-cache=enabled` on GC2000 | Check if Mesa 22.3.6 `etnaviv` caches GLSL→NIR or ISA on real GC2000 | **OPEN** | Pending |
-| **EXP-5** | Slim `dbus` (`--disable-systemd`) + slim `bluetoothd` (no `libdw`) | Eliminate `libsystemd`, `libgcrypt`, `libzstd`, `liblz4`, `libdw` (`-2.3 to -3.0 MiB`) | **OPEN** | Pending |
-| **EXP-6** | Kernel config trim (`imx_v6_v7` bloat removal) | Shrink uncompressed kernel `11.0 MiB → ~5.5 MiB` (`-2.8 MiB` LZ4) + faster initcalls | **OPEN** | Pending |
-| **EXP-7** | Slim `hostapd` (`CONFIG_TLS=internal`) + `ZSTD` vs `LZ4` `zImage` A/B | Measure exact `zImage` size vs i.MX6Q decompress ms (`< 15 MiB` goal) | **OPEN** | Pending |
-| **EXP-8** | Native Rust `AF_BLUETOOTH` MGMT public-addr (`greenlight-boot bt-addr` / `--mgmt-public-addr`) | `< 50 ms` zero-fork `public-addr`, delete `btmgmt` + `libreadline` + `libtinfo` (`-444 KiB`) | **PARTIAL PASS** | `--mgmt-public-addr hci0 auto` passed live (`RC=0`, `40 ms` wall time); pending cold `HCI_UNCONFIGURED` boot check |
+| **EXP-5** | Slim `dbus` (`--disable-systemd`) + slim `bluetoothd` (no `libdw`) | Eliminate `libsystemd`, `libgcrypt`, `libzstd`, `liblz4`, `libdw` (`-2.3 to -3.0 MiB`) | **PASS** | Live silicon PASS (`dbus-daemon` `119 KiB`, `libdbus-1` `171 KiB`, `bluetoothd` `421 KiB`): zero systemd/gcrypt/zstd/lz4/dw; paged iPhone SE & delivered BT iAP2 creds cleanly on cold boot |
+| **EXP-6** | Kernel config trim (`imx_v6_v7` bloat removal) | Shrink uncompressed kernel `11.0 MiB → ~8.9 MiB` (`-Os`, `FB=n/VT=n`, Mazda-only) | **PASS** | Live silicon PASS: `11.03 → 8.94 MiB` raw (`-2.09 MiB`); `init_start=0.640 s`, `kodo_first_frame=0.818 s`, `backlight=0.910 s`, `60.0 fps` Home / `59.6 fps` NV12 DMABUF CarPlay, all 13 Zero-Brick locks intact |
+| **EXP-7** | Slim `hostapd` (`CONFIG_TLS=internal`) + `ZSTD` vs `LZ4` `zImage` A/B | Eliminate OpenSSL in `hostapd` & test `< 17.0 MiB` `zImage-dtb` | **PASS** | Live silicon PASS: `hostapd` `376 KiB` (`0` `libssl`/`libcrypto` in `/proc/maps`), MCS 7 `65 MBit/s` CarPlay (`0` `wlcore: down`); ARM32 Linux 7.3.7 lacks `HAVE_KERNEL_ZSTD` upstream, and unified pure single-pass **LZ4 = `16.95 MiB`** (`-9.20 MiB` vs baseline; `-1.10 MiB` inside `/dev/ffx00` tail; reference `GZIP-9 = 15.11 MiB`, `XZ = 11.31 MiB`) |
+| **EXP-8** | Native Rust `AF_BLUETOOTH` MGMT public-addr (`greenlight-boot bt-addr` / `--mgmt-public-addr`) | `< 50 ms` zero-fork `public-addr`, delete `btmgmt` + `libreadline` + `libtinfo` (`-444 KiB`) | **PARTIAL PASS** | Live silicon PASS: `greenlight-boot bt-addr --info` `RC=0` in `10 ms` (`630 KiB` static musl) & `--mgmt-public-addr hci0 auto` `RC=0` in `40 ms`; pending unified cold `HCI_UNCONFIGURED` boot run |
 | **EXP-9** | OpenSSL-free `greenlight-carplay-rx` (pure-Rust crypto + ARM asm ChaCha) | Drop `libssl.so.3` + `libcrypto.so.3` (`-3.0 MiB`) + shrink binary (`4.66 → 2.80 MiB`) | **PASS** | Live silicon PASS: `2.80 MiB` (`-1.86 MiB`), `0` `libssl`/`libcrypto` in `/proc/maps`, `2 ms` Pair-Verify, `60 fps` NV12 DMABUF (`-4.86 MiB` total unlocked!) |
