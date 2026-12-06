@@ -168,6 +168,8 @@ pub struct KodoRenderer {
     vbo_text: GLuint,
     vbo_ribbon_cursor: usize,
     vbo_text_cursor: usize,
+    vbo_ribbon_orphaned: bool,
+    vbo_text_orphaned: bool,
 
     ribbons: RibbonBatcher,
     text: TextBatcher,
@@ -430,6 +432,8 @@ impl KodoRenderer {
             vbo_text,
             vbo_ribbon_cursor: 0,
             vbo_text_cursor: 0,
+            vbo_ribbon_orphaned: false,
+            vbo_text_orphaned: false,
             ribbons: RibbonBatcher::new(MAX_RIBBON_VERTS),
             text: TextBatcher::new(atlas, MAX_TEXT_GLYPHS),
             str_buf: StackStr::new(),
@@ -631,6 +635,23 @@ impl KodoRenderer {
         if f.vol_alpha * f.wake_text > 0.015 {
             self.draw_volume_layer(f, f.cp_w > 0.02);
         }
+
+        // ------------------------------------------------------------------
+        // PASS 9: ISSUE #1 NIGHT-DRIVING BLACK SCRIM (0 draw calls when awake or in Reverse!)
+        // ------------------------------------------------------------------
+        if f.night_scrim_alpha > 0.002 && f.rev_w <= 0.0 {
+            let a = f.night_scrim_alpha.clamp(0.0, 1.0);
+            self.ribbons.clear();
+            self.ribbons.push_gradient_rect(
+                0.0,
+                0.0,
+                SCREEN_W as f32,
+                SCREEN_H as f32,
+                [0.0, 0.0, 0.0, a],
+                [0.0, 0.0, 0.0, a],
+            );
+            self.flush_ribbons(&ORTHO_800X480, false);
+        }
     }
 
     fn run_mist_pass(&mut self, f: &KodoFrameState) {
@@ -780,6 +801,30 @@ impl KodoRenderer {
                 (gl.active_texture)(GL_TEXTURE0);
                 (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, rev_tex);
                 (gl.uniform_1i)(rev_ext.u_rev_tex, 0);
+                self.draw_static_2d_strip(self.vbo_fs_quad);
+                (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
+            }
+            self.last_stats.draw_calls += 1;
+            return;
+        }
+
+        // Vivante GC2000 60.0 FPS fast-path: settled fullscreen live external-OES CarPlay
+        // (zero mist, zero blur, zero zoom) -> single-texture `REVERSE_EXT_FRAG` blit.
+        // Eliminates 2 wasted full-screen DRAM fetches (`uMistTex` + `uCarPlayBlur`) and all
+        // composite mix/zoom ALU while CODA960 decodes 12+ Mbps H.264 on shared LPDDR2.
+        if let (true, Some((cp_tex, true)), Some(direct_ext)) = (
+            f.cp_w >= 0.999 && f.rev_w <= 0.001 && f.wake >= 0.999,
+            self.external_carplay_tex,
+            &self.reverse_ext,
+        ) {
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+                (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                (gl.disable)(GL_BLEND);
+                (gl.use_program)(direct_ext.prog);
+                (gl.active_texture)(GL_TEXTURE0);
+                (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, cp_tex);
+                (gl.uniform_1i)(direct_ext.u_rev_tex, 0);
                 self.draw_static_2d_strip(self.vbo_fs_quad);
                 (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
             }
@@ -977,17 +1022,38 @@ impl KodoRenderer {
                         let _ = write!(sub_str, "24-BIT · FLAC");
                     }
                 } else {
-                    let presets = engine.fm_presets();
-                    let st = presets
-                        .iter()
-                        .find(|p| (p.freq - f.tuned_freq).abs() < 0.06);
-                    if let Some(st) = st {
-                        let _ = write!(main_str, "{:.1} · {}", st.freq, st.ps);
-                        let rt_short = st.rt.split('·').next().unwrap_or(st.rt).trim();
-                        let _ = write!(sub_str, "{rt_short}");
+                    let live_rds = engine.live_rds().filter(|r| {
+                        ((r.freq_khz as f32 / 1000.0) - f.tuned_freq).abs() < 0.06
+                            && (!r.ps.as_str().is_empty() || !r.rt.as_str().is_empty())
+                    });
+                    if let Some(rds) = live_rds {
+                        let ps = if rds.ps.as_str().is_empty() {
+                            if rds.stereo { "FM STEREO" } else { "FM" }
+                        } else {
+                            rds.ps.as_str()
+                        };
+                        let _ = write!(main_str, "{:.1} · {ps}", f.tuned_freq);
+                        if !rds.rt.as_str().is_empty() {
+                            let rt_short = rds.rt.as_str().split('·').next().unwrap_or(rds.rt.as_str()).trim();
+                            let _ = write!(sub_str, "{rt_short}");
+                        } else if !rds.pty.as_str().is_empty() {
+                            let _ = write!(sub_str, "{}", rds.pty.as_str());
+                        } else {
+                            let _ = write!(sub_str, "Live RDS");
+                        }
                     } else {
-                        let _ = write!(main_str, "{:.1} · FM STEREO", f.tuned_freq);
-                        let _ = write!(sub_str, "Manual Tune");
+                        let presets = engine.fm_presets();
+                        let st = presets
+                            .iter()
+                            .find(|p| (p.freq - f.tuned_freq).abs() < 0.06);
+                        if let Some(st) = st {
+                            let _ = write!(main_str, "{:.1} · {}", st.freq, st.ps);
+                            let rt_short = st.rt.split('·').next().unwrap_or(st.rt).trim();
+                            let _ = write!(sub_str, "{rt_short}");
+                        } else {
+                            let _ = write!(main_str, "{:.1} · FM STEREO", f.tuned_freq);
+                            let _ = write!(sub_str, "Manual Tune");
+                        }
                     }
                 }
             }
@@ -1114,8 +1180,8 @@ impl KodoRenderer {
                 day_boost,
             );
 
-            let dim_in = day_mix(0.50, 0.70, f.day_w);
-            let dim_out = day_mix(0.36, 0.56, f.day_w);
+            let dim_in = day_mix(0.68, 0.82, f.day_w);
+            let dim_out = day_mix(0.52, 0.68, f.day_w);
             for (i, cat) in cats.iter().enumerate() {
                 let cx = 88.0 + i as f32 * 156.0;
                 let norm_x = (cx - 400.0) / 362.0;
@@ -1128,13 +1194,13 @@ impl KodoRenderer {
                     (
                         FontWeight::Medium,
                         22.0,
-                        [1.0, 1.0, 1.0, day_mix(0.86, 0.95, f.day_w) * ridge_alpha],
+                        [1.0, 1.0, 1.0, day_mix(0.88, 0.96, f.day_w) * ridge_alpha],
                     )
                 } else {
                     (
                         FontWeight::Regular,
                         20.0,
-                        [0.784, 0.831, 0.886, (if in_rail { dim_in } else { dim_out }) * ridge_alpha],
+                        [0.863, 0.902, 0.941, (if in_rail { dim_in } else { dim_out }) * ridge_alpha],
                     )
                 };
                 self.text
@@ -1227,8 +1293,10 @@ impl KodoRenderer {
         }
 
         // 4. Settings rows (labels + toggles + resting/inline-silk sliders + cycles + info)
-        let valley_dim = day_mix(0.58, 0.74, f.day_w);
-        let row_dim = day_mix(0.66, 0.82, f.day_w);
+        // Calibrated for Mazda 7" TN-LVDS panel: avoid double-dimming left labels when browsing
+        // the top Horizon Ridge (`in_rail`), keeping left labels crisp alongside right values.
+        let valley_dim = day_mix(0.76, 0.86, f.day_w);
+        let row_dim = day_mix(0.80, 0.90, f.day_w);
         for (i, row) in cat.rows.iter().enumerate() {
             let y = crate::state::SET_ROW_TOP + i as f32 * crate::state::SET_ROW_PITCH - f.set_scroll_y;
             if !(112.0..=494.0).contains(&y) {
@@ -1247,7 +1315,12 @@ impl KodoRenderer {
             let (lw, lsz, lcol) = if is_foc || is_adj {
                 (FontWeight::Medium, 27.0, [1.0, 1.0, 1.0, row_alpha])
             } else {
-                (FontWeight::Regular, 22.0, [0.847, 0.878, 0.925, row_dim * row_alpha])
+                let label_a = if in_rail {
+                    row_alpha
+                } else {
+                    row_dim * row_alpha
+                };
+                (FontWeight::Regular, 22.0, [0.910, 0.941, 0.973, label_a])
             };
             self.text
                 .push_text(row.label, 64.0, y, lw, lsz, TextAlign::Left, lcol);
@@ -1257,7 +1330,7 @@ impl KodoRenderer {
                     let tcol = if on {
                         [1.0, 1.0, 1.0, row_alpha]
                     } else {
-                        [0.690, 0.745, 0.808, day_mix(0.58, 0.76, f.day_w) * row_alpha]
+                        [0.765, 0.816, 0.875, day_mix(0.68, 0.82, f.day_w) * row_alpha]
                     };
                     self.text.push_text(
                         if on { "On" } else { "Off" },
@@ -1394,7 +1467,7 @@ impl KodoRenderer {
                         FontWeight::Regular,
                         20.0,
                         TextAlign::Right,
-                        [0.722, 0.776, 0.839, day_mix(0.70, 0.86, f.day_w) * row_alpha],
+                        [0.804, 0.851, 0.902, day_mix(0.78, 0.90, f.day_w) * row_alpha],
                     );
                 }
             }
@@ -1645,9 +1718,36 @@ impl KodoRenderer {
             );
 
             let matched = presets.iter().find(|p| (p.freq - f.tuned_freq).abs() < 0.06);
-            let (ps, pty, rt) = match matched {
-                Some(p) => (p.ps, p.pty, p.rt),
-                None => ("FM STEREO", "MANUAL", "Rotate ±0.2 MHz · Push for Presets"),
+            let live_rds = engine.live_rds().filter(|r| {
+                ((r.freq_khz as f32 / 1000.0) - f.tuned_freq).abs() < 0.06
+                    && (!r.ps.as_str().is_empty()
+                        || !r.pty.as_str().is_empty()
+                        || !r.rt.as_str().is_empty())
+            });
+            let (ps, pty, rt) = if let Some(rds) = live_rds {
+                let ps = if !rds.ps.as_str().is_empty() {
+                    rds.ps.as_str()
+                } else {
+                    matched.map(|p| p.ps).unwrap_or("FM STEREO")
+                };
+                let pty = if !rds.pty.as_str().is_empty() {
+                    rds.pty.as_str()
+                } else {
+                    matched.map(|p| p.pty).unwrap_or("RDS")
+                };
+                let rt = if !rds.rt.as_str().is_empty() {
+                    rds.rt.as_str()
+                } else {
+                    matched
+                        .map(|p| p.rt)
+                        .unwrap_or("Rotate ±0.2 MHz · Push for Presets")
+                };
+                (ps, pty, rt)
+            } else {
+                match matched {
+                    Some(p) => (p.ps, p.pty, p.rt),
+                    None => ("FM STEREO", "MANUAL", "Rotate ±0.2 MHz · Push for Presets"),
+                }
             };
 
             let ps_w = self.text.measure_width(ps, FontWeight::Medium, 32.0);
@@ -2034,23 +2134,11 @@ impl KodoRenderer {
     fn begin_frame_vbos(&mut self) {
         self.vbo_ribbon_cursor = 0;
         self.vbo_text_cursor = 0;
-        let gl = &self.gl;
-        unsafe {
-            (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_ribbon);
-            (gl.buffer_data)(
-                GL_ARRAY_BUFFER,
-                (MAX_RIBBON_VERTS * size_of::<RibbonVertex>()) as GLsizeiptr,
-                core::ptr::null(),
-                GL_STREAM_DRAW,
-            );
-            (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_text);
-            (gl.buffer_data)(
-                GL_ARRAY_BUFFER,
-                (MAX_TEXT_VERTS * size_of::<TextVertex>()) as GLsizeiptr,
-                core::ptr::null(),
-                GL_STREAM_DRAW,
-            );
-        }
+        // Lazy-orphan streaming VBOs on the first flush of each frame that actually emits
+        // vertices, avoiding ~1.1 MiB/frame of unused etnaviv GEM allocations during settled
+        // fullscreen CarPlay video playback.
+        self.vbo_ribbon_orphaned = false;
+        self.vbo_text_orphaned = false;
     }
 
     fn flush_ribbons(&mut self, mvp: &[f32; 16], feather: bool) {
@@ -2060,6 +2148,8 @@ impl KodoRenderer {
         if count == 0 {
             return;
         }
+        let orphan_now = !self.vbo_ribbon_orphaned;
+        self.vbo_ribbon_orphaned = true;
         let gl = &self.gl;
         let stride = size_of::<RibbonVertex>() as GLsizei;
         let first_vert = self.vbo_ribbon_cursor;
@@ -2079,6 +2169,14 @@ impl KodoRenderer {
             }
 
             (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_ribbon);
+            if orphan_now {
+                (gl.buffer_data)(
+                    GL_ARRAY_BUFFER,
+                    (MAX_RIBBON_VERTS * size_of::<RibbonVertex>()) as GLsizeiptr,
+                    core::ptr::null(),
+                    GL_STREAM_DRAW,
+                );
+            }
             (gl.buffer_sub_data)(
                 GL_ARRAY_BUFFER,
                 byte_offset,
@@ -2112,6 +2210,8 @@ impl KodoRenderer {
         if count == 0 {
             return;
         }
+        let orphan_now = !self.vbo_text_orphaned;
+        self.vbo_text_orphaned = true;
         let gl = &self.gl;
         let stride = size_of::<TextVertex>() as GLsizei;
         let first_vert = self.vbo_text_cursor;
@@ -2134,6 +2234,14 @@ impl KodoRenderer {
             }
 
             (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_text);
+            if orphan_now {
+                (gl.buffer_data)(
+                    GL_ARRAY_BUFFER,
+                    (MAX_TEXT_VERTS * size_of::<TextVertex>()) as GLsizeiptr,
+                    core::ptr::null(),
+                    GL_STREAM_DRAW,
+                );
+            }
             (gl.buffer_sub_data)(
                 GL_ARRAY_BUFFER,
                 byte_offset,

@@ -14,16 +14,6 @@
 use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
 use greenlight_kodo::platform::{ExternalVideoFrame, DRM_FORMAT_NV12, DRM_FORMAT_YUV420};
 use greenlight_kodo::state::{AudioSource, KodoEngine, KodoInput, Screen, SettingsZone};
-use std::time::{Duration, Instant};
-
-/// Threshold distinguishing short-press CarPlay `AC Home` vs. long-press Greenlight Home (#2).
-pub const HOME_LONG_PRESS_DURATION: Duration = Duration::from_millis(600);
-
-/// Non-blocking hold window for CarPlay HID `AC Home` pulse (`K 0 0 1 0 0 0` -> `K 0 0 0 0 0 0`).
-pub const CARPLAY_AC_HOME_PULSE: Duration = Duration::from_millis(45);
-
-/// Mechanical switch debounce window for Commander keys (matches `CARPLAY_KEY_DEBOUNCE`).
-pub const KODO_KEY_DEBOUNCE: Duration = Duration::from_millis(40);
 
 /// FMVSS 111 minimum LVDS backlight floor while hardware Reverse is engaged (`30%` of `5000`).
 /// Prevents `SetBrightness(0)` or night-mode screen-off from blanking the backup camera.
@@ -31,46 +21,6 @@ pub const MIN_REVERSE_BRIGHTNESS: u16 = 1500;
 
 /// Fixed capacity of the zero-alloc post-VSYNC DMABUF retirement queue (CODA960 uses 8 buffers).
 pub const MAX_RETIRING_DMABUFS: usize = 16;
-
-/// User-configurable Mazda Commander `Home` button mode (Issue #2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CommanderHomeMode {
-    /// Default (matches stock Mazda muscle memory):
-    /// - Short press `Home` inside CarPlay -> Apple CarPlay `AC Home` (Dashboard <-> App Grid)
-    /// - Long press `Home` (>= 600 ms) inside CarPlay -> exit CarPlay -> Greenlight Home
-    /// - `Favorites ★` short press -> 1-press toggle CarPlay <-> Greenlight Home
-    #[default]
-    StockMazda,
-    /// Alternate mode: short press `Home` inside CarPlay immediately exits to Greenlight Home.
-    ShortExitsCarPlay,
-}
-
-impl CommanderHomeMode {
-    pub fn from_env() -> Self {
-        match std::env::var("GREENLIGHT_HOME_MODE")
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "short" | "legacy" | "greenlight" => Self::ShortExitsCarPlay,
-            _ => Self::StockMazda,
-        }
-    }
-}
-
-/// Semantic outcome from the Issue #2 Commander `Home` / `Favorites` ergonomic state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HomeKeyAction {
-    None,
-    /// Send Apple CarPlay HID `AC Home` (`K 0 0 1 0 0 0`, released after `CARPLAY_AC_HOME_PULSE`).
-    CarPlayAcHome,
-    /// Smoothly exit CarPlay to Greenlight Home Stop 0 (blurred rack-focus glass).
-    ExitCarPlayToHome,
-    /// Toggle CarPlay <-> Greenlight Home via `Favorites ★`.
-    ToggleCarPlayHome,
-    /// Standard Greenlight OS `HardKey::Home` behavior outside live CarPlay.
-    NativeHome,
-}
 
 /// FMVSS 111 backlight floor guard (P0-5): ensures hardware Reverse can never show on a blanked
 /// (`0`) LVDS panel, while remembering and restoring the user's desired brightness on Reverse exit.
@@ -114,158 +64,6 @@ impl ReverseBacklightGuard {
         } else {
             None
         }
-    }
-}
-
-/// Deterministic press/release state machine for Commander `Home` (600 ms long press) and
-/// `Favorites ★` (1-press toggle), plus non-blocking `AC Home` release pulse scheduling.
-#[derive(Debug, Default)]
-pub struct HomeKeyStateMachine {
-    mode: CommanderHomeMode,
-    home_down_at: Option<Instant>,
-    home_long_fired: bool,
-    ac_home_release_at: Option<Instant>,
-    last_home_press: Option<Instant>,
-    last_fav_press: Option<Instant>,
-    fav_down: bool,
-}
-
-impl HomeKeyStateMachine {
-    pub fn new(mode: CommanderHomeMode) -> Self {
-        Self {
-            mode,
-            home_down_at: None,
-            home_long_fired: false,
-            ac_home_release_at: None,
-            last_home_press: None,
-            last_fav_press: None,
-            fav_down: false,
-        }
-    }
-
-    pub fn mode(&self) -> CommanderHomeMode {
-        self.mode
-    }
-
-    #[allow(dead_code)]
-    pub fn set_mode(&mut self, mode: CommanderHomeMode) {
-        self.mode = mode;
-    }
-
-    /// Clear any held `Home` / `Favorites` press state (e.g. when FMVSS 111 Reverse preempts).
-    pub fn cancel_hold(&mut self) {
-        self.home_down_at = None;
-        self.home_long_fired = false;
-        self.fav_down = false;
-    }
-
-    /// Process a `CarKey::Home` press/release edge with 40 ms mechanical switch debounce.
-    pub fn on_home_key(
-        &mut self,
-        pressed: bool,
-        in_live_carplay: bool,
-        now: Instant,
-    ) -> HomeKeyAction {
-        if pressed {
-            if let Some(prev) = self.last_home_press
-                && now.saturating_duration_since(prev) < KODO_KEY_DEBOUNCE
-            {
-                return HomeKeyAction::None;
-            }
-            self.last_home_press = Some(now);
-        }
-
-        if !in_live_carplay {
-            self.home_down_at = None;
-            self.home_long_fired = false;
-            return if pressed {
-                HomeKeyAction::NativeHome
-            } else {
-                HomeKeyAction::None
-            };
-        }
-
-        match self.mode {
-            CommanderHomeMode::ShortExitsCarPlay => {
-                self.home_down_at = None;
-                self.home_long_fired = false;
-                if pressed {
-                    HomeKeyAction::ExitCarPlayToHome
-                } else {
-                    HomeKeyAction::None
-                }
-            }
-            CommanderHomeMode::StockMazda => {
-                if pressed {
-                    if self.home_down_at.is_none() {
-                        self.home_down_at = Some(now);
-                        self.home_long_fired = false;
-                    }
-                    HomeKeyAction::None
-                } else {
-                    let was_down = self.home_down_at.take().is_some();
-                    let fired = self.home_long_fired;
-                    self.home_long_fired = false;
-                    if was_down && !fired {
-                        self.ac_home_release_at = Some(now + CARPLAY_AC_HOME_PULSE);
-                        HomeKeyAction::CarPlayAcHome
-                    } else {
-                        HomeKeyAction::None
-                    }
-                }
-            }
-        }
-    }
-
-    /// Process a `CarKey::Favorites` press/release edge (holds >= 1500 ms are consumed by the VIP
-    /// incident bookmark hook before reaching the UI queue, so reaching here means short press).
-    /// Tracks `fav_down` + 40 ms debounce so stray release edges never spuriously toggle CarPlay.
-    pub fn on_favorites_key(&mut self, pressed: bool, now: Instant) -> HomeKeyAction {
-        if pressed {
-            if let Some(prev) = self.last_fav_press
-                && now.saturating_duration_since(prev) < KODO_KEY_DEBOUNCE
-            {
-                return HomeKeyAction::None;
-            }
-            self.last_fav_press = Some(now);
-            self.fav_down = true;
-            HomeKeyAction::None
-        } else if self.fav_down {
-            self.fav_down = false;
-            HomeKeyAction::ToggleCarPlayHome
-        } else {
-            HomeKeyAction::None
-        }
-    }
-
-    /// Poll once per UI frame (`~60 Hz`) for:
-    /// - `Home` long-press threshold crossing (`>= 600 ms` inside live CarPlay -> immediate exit!)
-    /// - Due `AC Home` release pulse (`true` when `CarPlayHidState::set_home(false)` should emit).
-    pub fn poll_tick(&mut self, in_live_carplay: bool, now: Instant) -> (HomeKeyAction, bool) {
-        let mut action = HomeKeyAction::None;
-        if in_live_carplay {
-            if let Some(t0) = self.home_down_at
-                && !self.home_long_fired
-                && now.saturating_duration_since(t0) >= HOME_LONG_PRESS_DURATION
-            {
-                self.home_long_fired = true;
-                action = HomeKeyAction::ExitCarPlayToHome;
-            }
-        } else if self.home_down_at.is_some() {
-            self.home_down_at = None;
-            self.home_long_fired = false;
-        }
-
-        let release_ac_home = if let Some(deadline) = self.ac_home_release_at
-            && now >= deadline
-        {
-            self.ac_home_release_at = None;
-            true
-        } else {
-            false
-        };
-
-        (action, release_ac_home)
     }
 }
 
@@ -560,6 +358,7 @@ pub mod linux_gles {
     use std::os::unix::io::RawFd;
     use std::path::Path;
     use std::thread;
+    use std::time::{Duration, Instant};
 
     const ETNAVIV_RENDER_NODE: &str = "/dev/dri/renderD128";
 
@@ -833,108 +632,6 @@ pub mod linux_gles {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stock_mazda_home_short_sends_ac_home_and_long_exits_carplay() {
-        let mut sm = HomeKeyStateMachine::new(CommanderHomeMode::StockMazda);
-        let t0 = Instant::now();
-
-        // Short press inside live CarPlay (120 ms) -> CarPlay AC Home + scheduled release pulse
-        assert_eq!(sm.on_home_key(true, true, t0), HomeKeyAction::None);
-        assert_eq!(
-            sm.poll_tick(true, t0 + Duration::from_millis(120)),
-            (HomeKeyAction::None, false)
-        );
-        assert_eq!(
-            sm.on_home_key(false, true, t0 + Duration::from_millis(120)),
-            HomeKeyAction::CarPlayAcHome
-        );
-        // Release pulse fires after CARPLAY_AC_HOME_PULSE (45 ms)
-        assert_eq!(
-            sm.poll_tick(true, t0 + Duration::from_millis(160)),
-            (HomeKeyAction::None, false)
-        );
-        assert_eq!(
-            sm.poll_tick(true, t0 + Duration::from_millis(166)),
-            (HomeKeyAction::None, true)
-        );
-
-        // Long press inside live CarPlay (>= 600 ms) fires immediately on tick & suppresses release
-        let t1 = t0 + Duration::from_secs(1);
-        assert_eq!(sm.on_home_key(true, true, t1), HomeKeyAction::None);
-        assert_eq!(
-            sm.poll_tick(true, t1 + Duration::from_millis(599)),
-            (HomeKeyAction::None, false)
-        );
-        assert_eq!(
-            sm.poll_tick(true, t1 + Duration::from_millis(600)),
-            (HomeKeyAction::ExitCarPlayToHome, false)
-        );
-        assert_eq!(
-            sm.on_home_key(false, true, t1 + Duration::from_millis(700)),
-            HomeKeyAction::None
-        );
-
-        // Favorites short release toggles CarPlay <-> Home immediately
-        let t2 = t1 + Duration::from_secs(1);
-        assert_eq!(sm.on_favorites_key(true, t2), HomeKeyAction::None);
-        assert_eq!(
-            sm.on_favorites_key(false, t2 + Duration::from_millis(80)),
-            HomeKeyAction::ToggleCarPlayHome
-        );
-    }
-
-    #[test]
-    fn home_and_favorites_debounce_and_stray_release_guard() {
-        let mut sm = HomeKeyStateMachine::new(CommanderHomeMode::StockMazda);
-        let t0 = Instant::now();
-
-        // Stray Favorites release without prior press MUST NOT toggle CarPlay/Home (P1-1)
-        assert_eq!(sm.on_favorites_key(false, t0), HomeKeyAction::None);
-
-        // Mechanical bounce on Favorites within 40 ms is ignored
-        assert_eq!(sm.on_favorites_key(true, t0), HomeKeyAction::None);
-        assert_eq!(
-            sm.on_favorites_key(false, t0 + Duration::from_millis(10)),
-            HomeKeyAction::ToggleCarPlayHome
-        );
-        assert_eq!(
-            sm.on_favorites_key(true, t0 + Duration::from_millis(20)),
-            HomeKeyAction::None
-        );
-        // Because the bounced press at +20ms was debounced, releasing at +25ms does not double-fire
-        assert_eq!(
-            sm.on_favorites_key(false, t0 + Duration::from_millis(25)),
-            HomeKeyAction::None
-        );
-
-        // Home mechanical bounce outside CarPlay within 40 ms does not double-fire NativeHome
-        let t1 = t0 + Duration::from_secs(1);
-        assert_eq!(sm.on_home_key(true, false, t1), HomeKeyAction::NativeHome);
-        assert_eq!(
-            sm.on_home_key(true, false, t1 + Duration::from_millis(15)),
-            HomeKeyAction::None
-        );
-        assert_eq!(
-            sm.on_home_key(true, false, t1 + Duration::from_millis(45)),
-            HomeKeyAction::NativeHome
-        );
-    }
-
-    #[test]
-    fn short_exits_mode_and_native_home_outside_carplay() {
-        let mut sm = HomeKeyStateMachine::new(CommanderHomeMode::ShortExitsCarPlay);
-        let t0 = Instant::now();
-        assert_eq!(
-            sm.on_home_key(true, true, t0),
-            HomeKeyAction::ExitCarPlayToHome
-        );
-        assert_eq!(sm.on_home_key(false, true, t0), HomeKeyAction::None);
-
-        let mut stock = HomeKeyStateMachine::new(CommanderHomeMode::StockMazda);
-        assert_eq!(stock.on_home_key(true, false, t0), HomeKeyAction::NativeHome);
-        assert_eq!(stock.on_home_key(false, false, t0), HomeKeyAction::None);
-    }
 
     #[test]
     fn dmabuf_ring_decodes_nv12_vs_yu12_and_releases_only_post_vsync() {

@@ -11,11 +11,12 @@ path = "src/main.rs"
 [dependencies]
 greenlight-hal.workspace = true
 greenlight-hal-sim.workspace = true
+greenlight-hal-mazda-gen1.workspace = true
 greenlight-compositor.workspace = true
 greenlight-kodo.workspace = true
+greenlight-carplay.workspace = true
 greenlight-recorder.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
-greenlight-hal-mazda-gen1.workspace = true
 greenlight-kodo = { workspace = true, features = ["drm-egl"] }

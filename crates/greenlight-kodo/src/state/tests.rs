@@ -70,9 +70,9 @@ fn data_tables_and_helpers_match_spec() {
     assert_eq!(eng.settings_cats()[0].name, "Audio");
     assert_eq!(eng.settings_cats()[0].rows.len(), 7);
     assert_eq!(eng.settings_cats()[1].name, "Vehicle");
-    assert_eq!(eng.settings_cats()[1].rows.len(), 8);
+    assert_eq!(eng.settings_cats()[1].rows.len(), 9);
     assert_eq!(eng.settings_cats()[2].name, "Display");
-    assert_eq!(eng.settings_cats()[2].rows.len(), 6);
+    assert_eq!(eng.settings_cats()[2].rows.len(), 8);
     assert_eq!(eng.settings_cats()[3].name, "CarPlay");
     assert_eq!(eng.settings_cats()[3].rows.len(), 5);
     assert_eq!(eng.settings_cats()[4].name, "System");
@@ -1341,4 +1341,41 @@ fn fmvss_111_inhibits_sleep_and_commander_steering_during_hw_reverse() {
     eng.handle_input(KodoInput::KeyPress(HardKey::Nav), t);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
     assert_eq!(eng.frame().rev_w, 0.0);
+}
+
+#[test]
+fn night_scrim_call_timer_sync_and_live_rds_respect_fmvss111_reverse() {
+    let mut eng = KodoEngine::new_live();
+    eng.handle_input(KodoInput::SetNightScrim(0.85), 0.1);
+    assert!((eng.frame().night_scrim_alpha - 0.85).abs() < 1e-4);
+
+    // FMVSS 111: Hardware Reverse unconditionally forces night_scrim_alpha to 0.0!
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 0.2);
+    assert_eq!(eng.frame().night_scrim_alpha, 0.0);
+
+    // Exiting Reverse restores current scrim cleanly
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 0.3);
+    assert!((eng.frame().night_scrim_alpha - 0.85).abs() < 1e-4);
+
+    // Authoritative CallTimerSync drives active_call_secs for Kodo (400, 34)
+    eng.handle_input(KodoInput::CallTimerSync(Some(125)), 0.4);
+    assert_eq!(eng.frame().active_call_secs, Some(125));
+    eng.handle_input(KodoInput::CallTimerSync(None), 0.5);
+    assert_eq!(eng.frame().active_call_secs, None);
+
+    // Zero-alloc live RDS overlay stores callsign, genre, and radio text cleanly
+    eng.set_live_rds(
+        91_500,
+        Some("WERN-FM"),
+        Some("Public"),
+        Some("Morning Edition"),
+        true,
+    );
+    let rds = eng.live_rds().unwrap();
+    assert_eq!(rds.freq_khz, 91_500);
+    assert_eq!(rds.ps.as_str(), "WERN-FM");
+    assert_eq!(rds.pty.as_str(), "Public");
+    assert_eq!(rds.rt.as_str(), "Morning Edition");
+    eng.clear_live_rds();
+    assert!(eng.live_rds().is_none());
 }

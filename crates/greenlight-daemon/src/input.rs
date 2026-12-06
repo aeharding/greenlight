@@ -1,8 +1,9 @@
 //! Input subsystem: Zero-flood LVDS UART1 Multi-Touch with Smart CarPlay HID Coalescing,
 //! and local UDP control socket (`127.0.0.1:49875`).
 
+use greenlight_carplay::{CommanderHomeMapping, FavoritesMapping, NightModeOverride};
 use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab, SCREEN_H, SCREEN_W};
-use greenlight_hal::{CarKey, InputEvent, TouchPhase};
+use greenlight_hal::{AutoScreenOffTimeout, CarKey, InputEvent, TouchPhase};
 use greenlight_hal_mazda_gen1::lvds_uart;
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use std::collections::VecDeque;
@@ -30,6 +31,19 @@ pub enum UiEvent {
     SetBrightness(u16),
     SetReverseOverride(bool),
     SetRadioMode(bool),
+    /// Issue #1: VIP 0x00e0 CAN illumination edge (night_mode, dimmer_level)
+    CanIllumination { night_mode: bool, dimmer_level: u8 },
+    /// Issue #1: CLI/UDP manual Day/Night override (`night on|off|auto`)
+    SetNightOverride(NightModeOverride),
+    /// Issue #1: CLI/UDP auto screen-off timeout (`screenoff off|15|30|60|120`)
+    SetAutoScreenOff(AutoScreenOffTimeout),
+    /// Issue #1: CLI/UDP wake-for-nav preference (`wake-nav on|off`)
+    SetWakeForNav(bool),
+    /// Issue #2: CLI/UDP Commander mapping (`home-mode stock|fav|short`)
+    SetCommanderMapping {
+        home: CommanderHomeMapping,
+        favorites: FavoritesMapping,
+    },
 }
 
 pub fn send_carplay_hid(sock: Option<&UdpSocket>, msg: &str) {
@@ -48,6 +62,7 @@ pub fn spawn_lvds_touch_thread(
     ui_events: Arc<Mutex<VecDeque<UiEvent>>>,
     desired_brightness: Arc<AtomicU16>,
     in_live_carplay: Arc<AtomicBool>,
+    display_sleeping: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
         // Wait briefly for initial hw probe to release UART1
@@ -61,6 +76,7 @@ pub fn spawn_lvds_touch_thread(
 
         let mut last_br = desired_brightness.load(Ordering::Relaxed);
         let mut was_down = false;
+        let mut wake_swallowing = false;
         let mut last_x: u16 = 400;
         let mut last_y: u16 = 240;
         let mut last_sent_x: u16 = u16::MAX;
@@ -71,12 +87,13 @@ pub fn spawn_lvds_touch_thread(
             // Wait for the next phase-locked quiet slot (+4.5 ms / +13.0 ms in every 20.025 ms
             // display cycle = 100 Hz polling with 0 overlap against the 49.94 Hz display sync pulse).
             lvds.wait_next_poll_slot(was_down);
-            let cur_br = desired_brightness.load(Ordering::Relaxed);
+            let cur_br = desired_brightness.load(Ordering::Acquire);
             if cur_br != last_br {
                 let _ = lvds.set_brightness(cur_br);
                 last_br = cur_br;
             }
-            let carplay_now = in_live_carplay.load(Ordering::Relaxed);
+            let sleeping_now = display_sleeping.load(Ordering::Acquire);
+            let carplay_now = in_live_carplay.load(Ordering::Acquire) && !sleeping_now && !wake_swallowing;
             let poll_t0 = Instant::now();
             let poll_res = lvds.poll_touch_frame();
             let poll_us = poll_t0.elapsed().as_micros() as u32;
@@ -140,6 +157,7 @@ pub fn spawn_lvds_touch_thread(
                             });
                         }
                         was_down = false;
+                        wake_swallowing = false;
                         last_sent_x = u16::MAX;
                         last_sent_y = u16::MAX;
                     }
@@ -150,6 +168,12 @@ pub fn spawn_lvds_touch_thread(
                                 continue;
                             }
                             let down = matches!(phase, TouchPhase::Down | TouchPhase::Move);
+                            if down && !was_down && sleeping_now {
+                                // Issue #1: First touch on sleeping screen wakes display via UI loop
+                                // without leaking a blind tap into CarPlay HID!
+                                wake_swallowing = true;
+                            }
+                            let carplay_route = carplay_now && !wake_swallowing;
                             if down || was_down {
                                 let cx = x.min(SCREEN_W as u16);
                                 let cy = y.min(SCREEN_H as u16);
@@ -179,7 +203,7 @@ pub fn spawn_lvds_touch_thread(
                                 }
                                 last_x = cx;
                                 last_y = cy;
-                                if carplay_now {
+                                if carplay_route {
                                     // Flush any unsent pre-lift position right before a TouchPhase::Up edge
                                     if !down && was_down && (cx != last_sent_x || cy != last_sent_y) {
                                         send_carplay_hid(
@@ -229,6 +253,9 @@ pub fn spawn_lvds_touch_thread(
                                     last_sent_y = cy;
                                 }
                                 was_down = down;
+                                if !down {
+                                    wake_swallowing = false;
+                                }
                             }
                         }
                     }
@@ -282,6 +309,48 @@ fn parse_control_command(line: &str) -> ControlAction {
             key: CarKey::Favorites,
             pressed: true,
         }),
+        "mute" => Some(UiEvent::Key {
+            key: CarKey::SwcMute,
+            pressed: true,
+        }),
+        "music" => Some(UiEvent::Key {
+            key: CarKey::Music,
+            pressed: true,
+        }),
+        "nav" => Some(UiEvent::Key {
+            key: CarKey::Nav,
+            pressed: true,
+        }),
+        "night" if p.len() >= 2 => match p[1] {
+            "on" | "1" | "night" => Some(UiEvent::SetNightOverride(NightModeOverride::ForceNight)),
+            "off" | "0" | "day" => Some(UiEvent::SetNightOverride(NightModeOverride::ForceDay)),
+            "auto" => Some(UiEvent::SetNightOverride(NightModeOverride::AutoCarSync)),
+            _ => None,
+        },
+        "screenoff" if p.len() >= 2 => match p[1] {
+            "off" | "0" => Some(UiEvent::SetAutoScreenOff(AutoScreenOffTimeout::Off)),
+            "15" | "15s" => Some(UiEvent::SetAutoScreenOff(AutoScreenOffTimeout::Sec15)),
+            "30" | "30s" => Some(UiEvent::SetAutoScreenOff(AutoScreenOffTimeout::Sec30)),
+            "60" | "60s" => Some(UiEvent::SetAutoScreenOff(AutoScreenOffTimeout::Sec60)),
+            "120" | "2m" => Some(UiEvent::SetAutoScreenOff(AutoScreenOffTimeout::Sec120)),
+            _ => None,
+        },
+        "wake-nav" if p.len() >= 2 => Some(UiEvent::SetWakeForNav(p[1] == "on" || p[1] == "1")),
+        "home-mode" if p.len() >= 2 => match p[1] {
+            "stock" => Some(UiEvent::SetCommanderMapping {
+                home: CommanderHomeMapping::StockMazda,
+                favorites: FavoritesMapping::ToggleCarPlayGreenlight,
+            }),
+            "fav" | "favorites" => Some(UiEvent::SetCommanderMapping {
+                home: CommanderHomeMapping::StockMazda,
+                favorites: FavoritesMapping::ToggleCarPlayGreenlight,
+            }),
+            "short" | "legacy" => Some(UiEvent::SetCommanderMapping {
+                home: CommanderHomeMapping::ShortExitsToGreenlight,
+                favorites: FavoritesMapping::NativeFavorites,
+            }),
+            _ => None,
+        },
         "touch" if p.len() >= 4 => {
             let down = p[1] == "down" || p[1] == "1";
             let x = p[2].parse::<u16>().unwrap_or(400);
@@ -311,6 +380,9 @@ fn parse_control_command(line: &str) -> ControlAction {
         "back" => Some(CarKey::Back),
         "home-short" => Some(CarKey::Home),
         "favorites" | "fav" => Some(CarKey::Favorites),
+        "mute" => Some(CarKey::SwcMute),
+        "music" => Some(CarKey::Music),
+        "nav" => Some(CarKey::Nav),
         _ => None,
     };
     match ev {

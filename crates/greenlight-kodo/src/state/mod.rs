@@ -15,8 +15,10 @@ mod tests;
 pub use data::{
     default_settings_cats, format_mm_ss, format_slider_row, format_slider_val, freq_to_x,
     get_vol_stream_colors, preset_center_x, station_for_freq, tone_palette,
-    CARPLAY_STANDBY_PALETTE, FM_PRESETS, HOME_ITEMS, SETTINGS_CATS, SettingCategorySpec, StackStr,
-    TONES, TONE_OBSIDIAN, TONE_TAKUMI, TonePalette, USB_AUDIO_PALETTE, USB_TRACKS,
+    CARPLAY_STANDBY_PALETTE, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
+    DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS, HOME_ITEMS, SETTINGS_CATS,
+    SettingCategorySpec, StackStr, TONES, TONE_OBSIDIAN, TONE_TAKUMI, TonePalette,
+    USB_AUDIO_PALETTE, USB_TRACKS, VEHICLE_ROW_COMMANDER_HOME,
 };
 pub use glyph::{morph_glyph_into, sample_all_glyphs, sample_glyph, GlyphShape};
 pub use pose::{
@@ -129,6 +131,29 @@ pub enum KodoInput {
     SetTone(TonePreset),
     SetAudioSource(AudioSource),
     GoScreen(Screen),
+    /// Issue #1 smooth night-driving compositor black-scrim alpha (`0.0` = awake, `1.0` = black).
+    /// Unconditionally bypassed whenever hardware Reverse is active (FMVSS 111).
+    SetNightScrim(f32),
+    /// Issue #10 authoritative CarPlay active call duration in seconds (`None` = no active call),
+    /// driving Kodo's centered `(400, 34)` top-bar mid-call timer.
+    CallTimerSync(Option<u32>),
+    /// Issue #9 authoritative `AudioDspRouter` volume/mute sync for Kodo's bottom volume overlay.
+    AudioVolumeSync {
+        stream: AudioStream,
+        level: u8,
+        muted: bool,
+        show_overlay: bool,
+    },
+}
+
+/// Zero-allocation live broadcast RDS metadata overlay fed from UART5 RS-485 `jciTds` (#9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveRdsOverlay {
+    pub freq_khz: u32,
+    pub ps: StackStr<16>,
+    pub pty: StackStr<24>,
+    pub rt: StackStr<80>,
+    pub stereo: bool,
 }
 
 /// Semantic actions emitted to `greenlight-daemon` / `greenlight-hal` / CarPlay provider.
@@ -227,6 +252,8 @@ pub struct KodoFrameState {
     pub awake: bool,
     pub wake: f32,
     pub wake_text: f32,
+    /// Issue #1 smooth night-driving compositor black scrim (`0.0..=1.0`; forced `0.0` in Reverse).
+    pub night_scrim_alpha: f32,
     pub screen: Screen,
     pub prev_screen: Screen,
 
@@ -319,6 +346,7 @@ impl Default for KodoFrameState {
             awake: true,
             wake: 1.0,
             wake_text: 1.0,
+            night_scrim_alpha: 0.0,
             screen: Screen::Home,
             prev_screen: Screen::Home,
             screen_w: [1.0, 0.0, 0.0],
@@ -446,6 +474,9 @@ pub struct KodoEngine {
     pub(crate) vol_timer: f32,
     pub(crate) vol_impulse: f32,
     pub(crate) call_elapsed_s: Option<f32>,
+    pub(crate) external_call_secs: Option<u32>,
+    pub(crate) night_scrim_alpha: f32,
+    pub(crate) live_rds: Option<LiveRdsOverlay>,
 
     // Active touch direct-manipulation state
     pub(crate) drag: Option<TouchDrag>,
@@ -508,6 +539,9 @@ impl KodoEngine {
             vol_timer: 0.0,
             vol_impulse: 0.0,
             call_elapsed_s: None,
+            external_call_secs: None,
+            night_scrim_alpha: 0.0,
+            live_rds: None,
             drag: None,
         };
 
@@ -598,6 +632,41 @@ impl KodoEngine {
                         self.user_navigated_from_boot = true;
                     }
                     self.go_screen(scr);
+                }
+            }
+            KodoInput::SetNightScrim(alpha) => {
+                if alpha.is_finite() {
+                    self.night_scrim_alpha = alpha.clamp(0.0, 1.0);
+                }
+            }
+            KodoInput::CallTimerSync(secs) => {
+                self.external_call_secs = secs;
+                if secs.is_none() && self.active_audio_stream != AudioStream::Phone {
+                    self.call_elapsed_s = None;
+                }
+            }
+            KodoInput::AudioVolumeSync {
+                stream,
+                level,
+                muted,
+                show_overlay,
+            } => {
+                let clamped = match stream {
+                    AudioStream::Music => level.min(40),
+                    AudioStream::Nav | AudioStream::Phone => level.clamp(4, 40),
+                };
+                match stream {
+                    AudioStream::Music => {
+                        self.vol_music = clamped;
+                        self.music_muted = muted;
+                    }
+                    AudioStream::Nav => self.vol_nav = clamped,
+                    AudioStream::Phone => self.vol_phone = clamped,
+                }
+                if show_overlay {
+                    self.latched_vol_stream = Some(stream);
+                    self.vol_timer = 2.4;
+                    self.vol_impulse = 1.0;
                 }
             }
         }
@@ -1455,6 +1524,73 @@ impl KodoEngine {
         }
     }
 
+    /// Update live UART5 RS-485 `jciTds` RDS metadata for the currently tuned FM station (zero-alloc).
+    pub fn set_live_rds(
+        &mut self,
+        freq_khz: u32,
+        ps: Option<&str>,
+        pty: Option<&str>,
+        rt: Option<&str>,
+        stereo: bool,
+    ) {
+        use core::fmt::Write as _;
+        let mut ps_buf = StackStr::<16>::new();
+        if let Some(s) = ps {
+            let _ = ps_buf.write_str(s.trim());
+        }
+        let mut pty_buf = StackStr::<24>::new();
+        if let Some(s) = pty {
+            let _ = pty_buf.write_str(s.trim());
+        }
+        let mut rt_buf = StackStr::<80>::new();
+        if let Some(s) = rt {
+            let _ = rt_buf.write_str(s.trim());
+        }
+        self.live_rds = Some(LiveRdsOverlay {
+            freq_khz,
+            ps: ps_buf,
+            pty: pty_buf,
+            rt: rt_buf,
+            stereo,
+        });
+    }
+
+    /// Clear any live RDS overlay (e.g. when tuning away to a fresh frequency).
+    pub fn clear_live_rds(&mut self) {
+        self.live_rds = None;
+    }
+
+    /// Currently active live RDS overlay, if populated from UART5 RS-485.
+    pub fn live_rds(&self) -> Option<&LiveRdsOverlay> {
+        self.live_rds.as_ref()
+    }
+
+    /// Silently synchronize a Cycle setting row without emitting `KodoAction::SettingChanged`
+    /// (used when external CLI/IPC updates preferences so Settings UI stays in sync).
+    pub fn set_setting_cycle_silent(&mut self, cat_idx: usize, row_idx: usize, new_idx: usize) {
+        if let Some(SettingRow {
+            kind: SettingKind::Cycle { options, idx },
+            ..
+        }) = self.settings.get_mut(cat_idx).and_then(|c| c.rows.get_mut(row_idx))
+            && new_idx < options.len()
+        {
+            *idx = new_idx;
+            self.sync_frame_immediate();
+        }
+    }
+
+    /// Silently synchronize a Toggle setting row without emitting `KodoAction::SettingChanged`.
+    pub fn set_setting_toggle_silent(&mut self, cat_idx: usize, row_idx: usize, new_on: bool) {
+        if let Some(SettingRow {
+            kind: SettingKind::Toggle { on },
+            ..
+        }) = self.settings.get_mut(cat_idx).and_then(|c| c.rows.get_mut(row_idx))
+        {
+            *on = new_on;
+            self.sync_frame_immediate();
+        }
+    }
+
     pub(crate) fn set_setting_toggle(&mut self, cat_idx: usize, row_idx: usize, new_on: bool) {
         if let Some(SettingRow {
             kind: SettingKind::Toggle { on },
@@ -1747,7 +1883,16 @@ impl KodoEngine {
             self.stream_volume(cur_vol_stream)
         };
         self.frame.vol_impulse = self.vol_impulse;
-        self.frame.active_call_secs = self.call_elapsed_s.map(|s| s as u32);
+        self.frame.active_call_secs = self
+            .external_call_secs
+            .or_else(|| self.call_elapsed_s.map(|s| s as u32));
+        // FMVSS 111: night-driving black scrim is unconditionally 0.0 during Reverse!
+        self.frame.night_scrim_alpha =
+            if self.screen == Screen::Reverse || self.hw_reverse_engaged {
+                0.0
+            } else {
+                self.night_scrim_alpha
+            };
     }
 
     fn sync_frame_from_state(&mut self, poses: ComputedPoses, audio_rms: f32) {

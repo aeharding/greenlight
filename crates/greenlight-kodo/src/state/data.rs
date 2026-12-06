@@ -294,7 +294,21 @@ const VEHICLE_ROWS: &[SettingRow] = &[
             idx: 0,
         },
     },
+    SettingRow {
+        label: "Commander Home",
+        kind: SettingKind::Cycle {
+            options: &["Stock Mazda", "Fav. Toggle", "Short Home"],
+            idx: 0,
+        },
+    },
 ];
+
+/// Named Settings row indices for `greenlight-daemon` wiring (#1, #2).
+pub const VEHICLE_ROW_COMMANDER_HOME: usize = 8;
+pub const DISPLAY_ROW_ILLUMINATION: usize = 0;
+pub const DISPLAY_ROW_NIGHT_TRIM: usize = 1;
+pub const DISPLAY_ROW_AUTO_SCREEN_OFF: usize = 6;
+pub const DISPLAY_ROW_WAKE_FOR_NAV: usize = 7;
 
 const DISPLAY_ROWS: &[SettingRow] = &[
     SettingRow {
@@ -336,6 +350,17 @@ const DISPLAY_ROWS: &[SettingRow] = &[
             options: &["Standard", "High Glare"],
             idx: 1,
         },
+    },
+    SettingRow {
+        label: "Auto Screen-Off",
+        kind: SettingKind::Cycle {
+            options: &["Off", "15 sec", "30 sec", "60 sec", "2 min"],
+            idx: 0,
+        },
+    },
+    SettingRow {
+        label: "Wake for Nav",
+        kind: SettingKind::Toggle { on: true },
     },
 ];
 

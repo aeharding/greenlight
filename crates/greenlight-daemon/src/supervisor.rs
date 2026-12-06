@@ -11,25 +11,34 @@ use crate::display::DrmDisplay;
 use crate::input::{self, UiEvent};
 use crate::kodo_host::linux_gles::KodoGlesHost;
 use crate::kodo_host::{
-    apply_daemon_view_to_kodo, apply_radio_mode_to_kodo, CommanderHomeMode, HomeKeyAction,
-    HomeKeyStateMachine, ReverseBacklightGuard, KODO_KEY_DEBOUNCE,
+    apply_daemon_view_to_kodo, apply_radio_mode_to_kodo, ReverseBacklightGuard,
 };
 use crate::media::{self, UsbAudioPlayer};
 use crate::probe;
+use crate::subsystems::linux_adapters::{
+    spawn_uart5_rds_reader, AsyncAlsaAudioHardware, ContinuityIpcBridge,
+};
+use crate::subsystems::{
+    button_router_config_from_env, try_load_oem_icons, AtomicBacklightSink, DaemonDirective,
+    DaemonSubsystems, InputWakeDisposition,
+};
 use crate::video_ipc::{VideoEvent, VideoIpcServer, VIDEO_SOCK_PATH};
+use greenlight_carplay::ContinuityEvent;
 use greenlight_compositor::projection_shm::{self, PROJECTION_SHM_PATH};
 use greenlight_compositor::ui::{
     self, ActiveView, HardwareStatus, HomeTile, MotionState, SettingsTab, SCREEN_H, SCREEN_W,
 };
 use greenlight_compositor::Canvas;
 use greenlight_hal::{
-    CarCommand, CarEvent, CarKey, DisplayCommand, HalEnvelope, HudCommand, HudManeuver, InputEvent,
-    RotaryId, TouchPhase, TunerBand, TunerCommand,
+    CameraEvent, CarCommand, CarEvent, CarKey, DisplayCommand, HalEnvelope, HudCommand,
+    HudManeuver, InputEvent, RotaryId, TouchPhase, TunerBand, TunerCommand, VehicleEvent,
 };
+use greenlight_hal_mazda_gen1::audio::{AmplifierProfile, ALSA_CARD_INDEX};
+use greenlight_hal_mazda_gen1::backlight::WakeTrigger;
 use greenlight_hal_mazda_gen1::vip;
-use greenlight_kodo::hal_bridge::{hal_event_to_kodo_input, kodo_action_to_hal_commands};
+use greenlight_kodo::hal_bridge::kodo_action_to_hal_commands;
 use greenlight_kodo::state::{
-    AudioSource, HardKey, KodoAction, KodoEngine, KodoInput, Screen, TouchEventKind,
+    AudioSource, KodoAction, KodoEngine, KodoInput, Screen, TouchEventKind,
 };
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use std::collections::VecDeque;
@@ -182,6 +191,18 @@ impl CarPlayHidState {
             return None;
         }
         self.home = pressed;
+        Some(self.current_report(0))
+    }
+
+    /// Update the `AC Back` bit under the shared HID mutex (used by `ButtonRouter` Back routing).
+    pub fn set_back(&mut self, pressed: bool) -> Option<CarPlayHidReport> {
+        if pressed && !self.live {
+            return None;
+        }
+        if self.back == pressed {
+            return None;
+        }
+        self.back = pressed;
         Some(self.current_report(0))
     }
 
@@ -364,77 +385,32 @@ pub fn run_cmu_supervisor() {
     //    events straight over localhost UDP (<50 us) instead of waiting 6-17 ms for the
     //    overlay loop's VSYNC / IPC poll wakeup, sharing `CarPlayHidState` with the UI loop!
     let in_live_carplay_flag = Arc::new(AtomicBool::new(false));
+    let display_sleeping = Arc::new(AtomicBool::new(false));
     let carplay_hid = Arc::new(Mutex::new(CarPlayHidState::default()));
+    let ui_events: Arc<Mutex<VecDeque<UiEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let vip_tx_queue: Arc<Mutex<VecDeque<vip::VipMessage>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
     let vip_telem_bg = Arc::clone(&vip_telem);
     let vip_carplay_flag = Arc::clone(&in_live_carplay_flag);
+    let vip_sleeping_flag = Arc::clone(&display_sleeping);
     let vip_carplay_hid = Arc::clone(&carplay_hid);
+    let vip_ui_events = Arc::clone(&ui_events);
+    let vip_tx_bg = Arc::clone(&vip_tx_queue);
     let vip_handle = thread::spawn(move || {
         let direct_hid_sock = UdpSocket::bind("127.0.0.1:0").ok();
         let vip_rec = FlightEmitter::new("daemon");
-        let mut bookmark_hold_start: Option<(CarKey, Instant)> = None;
         match vip::linux::VipSpiBus::open(vip::VIP_SPI_DEV, vip::VIP_IRQ_GPIO) {
             Ok(mut bus) => {
-                let mut st = vip::VipLinkState::new();
-                if let Err(e) = bus.run_keepalive_with_hook(
-                    &mut st,
-                    Duration::from_secs(36000),
-                    true,
-                    Some(&vip_telem_bg),
-                    |inp| {
-                        // Record every Commander rotary/button input for deterministic replay
-                        // and allow holding Favorites (star) or Mute >= 1.5s to pin an in-car incident!
-                        match *inp {
-                            InputEvent::Rotary { delta, .. } => {
-                                vip_rec.emit(FlightEvent::VipRaw {
-                                    id: 0x0041,
-                                    data: vec![delta as u8],
-                                });
-                            }
-                            InputEvent::Button { key, pressed } => {
-                                vip_rec.emit(FlightEvent::VipRaw {
-                                    id: 0x0040,
-                                    data: vec![key as u8, u8::from(pressed)],
-                                });
-                                if matches!(key, CarKey::Favorites | CarKey::SwcMute) {
-                                    if pressed {
-                                        bookmark_hold_start = Some((key, Instant::now()));
-                                    } else if let Some((k, t0)) = bookmark_hold_start.take()
-                                        && k == key
-                                        && t0.elapsed() >= Duration::from_millis(1500)
-                                    {
-                                        println!("GREENLIGHT_INCAR_BOOKMARK: hold_{key:?}");
-                                        vip_rec.emit(FlightEvent::Mark {
-                                            reason: format!("incar_hold_{key:?}"),
-                                            manual: true,
-                                        });
-                                        return true;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-
-                        let rev_now = vip_telem_bg.reverse_engaged.load(Ordering::Relaxed);
-                        !matches!(
-                            process_vip_carplay_fastpath_with(
-                                inp,
-                                &vip_carplay_flag,
-                                rev_now,
-                                &vip_carplay_hid,
-                                Instant::now(),
-                                |report, count| {
-                                    for _ in 0..count {
-                                        emit_carplay_hid_report(
-                                            direct_hid_sock.as_ref(),
-                                            &vip_rec,
-                                            report,
-                                        );
-                                    }
-                                },
-                            ),
-                            VipFastPathAction::PassThrough
-                        )
-                    },
+                if let Err(e) = run_daemon_vip_loop(
+                    &mut bus,
+                    &vip_telem_bg,
+                    &vip_carplay_flag,
+                    &vip_sleeping_flag,
+                    &vip_carplay_hid,
+                    &vip_ui_events,
+                    &vip_tx_bg,
+                    direct_hid_sock.as_ref(),
+                    &vip_rec,
                 ) {
                     eprintln!("VIP_LOOP_ERR: {e}");
                 }
@@ -455,22 +431,23 @@ pub fn run_cmu_supervisor() {
         }
     });
 
-    // 4. Open zero-copy CODA960 DMABUF video IPC server + fallback SHM readers
+    // 4. Open zero-copy CODA960 DMABUF video IPC server + fallback SHM readers + UART5 RDS reader
     let mut video_ipc = VideoIpcServer::bind(VIDEO_SOCK_PATH);
     let proj_reader = projection_shm::linux::ProjectionShmReader::open_or_create(PROJECTION_SHM_PATH).ok();
     let cam_reader = projection_shm::linux::ProjectionShmReader::open_or_create(CAMERA_SHM_PATH).ok();
+    let uart5_rds_rx = spawn_uart5_rds_reader();
     let mut proj_buf = vec![0u32; SCREEN_W * SCREEN_H];
     let mut cam_buf = vec![0u32; SCREEN_W * SCREEN_H];
 
-    let ui_events: Arc<Mutex<VecDeque<UiEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
     let desired_brightness = Arc::new(AtomicU16::new(5000));
     let rev_override = Arc::new(AtomicBool::new(false));
 
-    // 4a. Zero-flood LVDS UART1 Multi-Touch + Brightness thread
+    // 4a. Zero-flood LVDS UART1 Multi-Touch + Brightness thread (sleep-aware for Issue #1!)
     input::spawn_lvds_touch_thread(
         Arc::clone(&ui_events),
         Arc::clone(&desired_brightness),
         Arc::clone(&in_live_carplay_flag),
+        Arc::clone(&display_sleeping),
     );
 
     // 4b. Control UDP socket (`127.0.0.1:49875`)
@@ -514,10 +491,13 @@ pub fn run_cmu_supervisor() {
                     video_ipc,
                     proj_reader,
                     cam_reader,
+                    uart5_rds_rx,
                     proj_buf,
                     cam_buf,
                     ui_events,
+                    vip_tx_queue,
                     desired_brightness,
+                    display_sleeping,
                     rev_override,
                     in_live_carplay_flag,
                     carplay_hid,
@@ -748,6 +728,11 @@ pub fn run_cmu_supervisor() {
                         ui_status.lock().unwrap().brightness = eff;
                         println!("GREENLIGHT_BRIGHTNESS: {eff}");
                     }
+                    UiEvent::CanIllumination { .. }
+                    | UiEvent::SetNightOverride(_)
+                    | UiEvent::SetAutoScreenOff(_)
+                    | UiEvent::SetWakeForNav(_)
+                    | UiEvent::SetCommanderMapping { .. } => {}
                     UiEvent::SetReverseOverride(on) => {
                         rev_override.store(on, Ordering::Relaxed);
                         rev_hw = ui_telem.reverse_engaged.load(Ordering::Relaxed) || on;
@@ -1397,7 +1382,271 @@ const fn screen_label(screen: Screen) -> &'static str {
     }
 }
 
-/// Primary 60.0 FPS Hardware GLES2 Kodo Obsidian v1.3 Compositor Loop (Vivante GC2000 `etnaviv`).
+/// Daemon VIP SPI loop driving Renesas keepalive, 400 ms `DO_WDI`, 900 ms heartbeat,
+/// live VIP `MSG_CAN_DAY_MODE (0x00e0)` illumination forwarding, sleep-aware `<50 us` CarPlay
+/// HID fast-path, outbound HAL VIP TX queue, and FMVSS 111 Reverse-gated `Safe_Shutdown`.
+#[allow(clippy::too_many_arguments)]
+fn run_daemon_vip_loop(
+    bus: &mut vip::linux::VipSpiBus,
+    telemetry: &vip::linux::VipLiveTelemetry,
+    carplay_flag: &AtomicBool,
+    display_sleeping: &AtomicBool,
+    carplay_hid: &Mutex<CarPlayHidState>,
+    ui_events: &Mutex<VecDeque<UiEvent>>,
+    vip_tx_queue: &Mutex<VecDeque<vip::VipMessage>>,
+    direct_hid_sock: Option<&UdpSocket>,
+    vip_rec: &FlightEmitter,
+) -> Result<(), greenlight_hal::HalError> {
+    let mut state = vip::VipLinkState::new();
+    state.enqueue_startup_handshake();
+    let started = Instant::now();
+    let mut last_hb = Instant::now();
+    let mut last_wdi = Instant::now() - Duration::from_secs(1);
+    let mut last_log = Instant::now();
+    let mut acc_off_since: Option<Instant> = None;
+    let mut bookmark_hold_start: Option<(CarKey, Instant)> = None;
+    let mut irq_count: u64 = 0;
+    let mut tx_data_count: u64 = 0;
+    let mut wdi_kicks: u64 = 0;
+
+    println!(
+        "VIP_LOOP_START: spidev={} wdi_gpio={} speed={}Hz mode={}",
+        vip::VIP_SPI_DEV,
+        vip::HW_WDI_GPIO,
+        vip::VIP_SPI_SPEED_HZ,
+        vip::VIP_SPI_MODE
+    );
+
+    if vip::linux::kick_hw_wdi(vip::HW_WDI_GPIO).is_ok() {
+        wdi_kicks += 1;
+        last_wdi = Instant::now();
+        telemetry.wdi_kicks.store(wdi_kicks, Ordering::Relaxed);
+    }
+
+    let mut initial_pending = bus.is_irq_low();
+    let max_duration = Duration::from_secs(36_000);
+
+    while started.elapsed() < max_duration {
+        // Drain any verified HAL outbound VIP messages (e.g. MSG_MIC_PWR_EN on phone call)
+        if let Ok(mut txq) = vip_tx_queue.lock() {
+            while let Some(msg) = txq.pop_front() {
+                state.enqueue(msg);
+            }
+        }
+
+        // Pet external hardware watchdog (DO_WDI gpio-84) every 400 ms
+        if last_wdi.elapsed() >= Duration::from_millis(400) {
+            if vip::linux::kick_hw_wdi(vip::HW_WDI_GPIO).is_ok() {
+                wdi_kicks += 1;
+                telemetry.wdi_kicks.store(wdi_kicks, Ordering::Relaxed);
+            }
+            last_wdi = Instant::now();
+        }
+
+        let got_irq = if initial_pending {
+            initial_pending = false;
+            true
+        } else {
+            bus.wait_irq(50)
+        };
+
+        if got_irq {
+            irq_count += 1;
+            let (tx, sent_data) = state.next_tx_frame();
+            if sent_data {
+                tx_data_count += 1;
+            }
+            let rx = bus.transfer(&tx)?;
+            let (decoded, events) = state.on_rx_frame(&rx, sent_data);
+            telemetry.rx_acks.store(state.rx_acks, Ordering::Relaxed);
+            telemetry
+                .rx_valid
+                .store(state.rx_valid_frames, Ordering::Relaxed);
+            telemetry.rx_nacks.store(state.rx_nacks, Ordering::Relaxed);
+            telemetry
+                .acc_off
+                .store(state.acc_off_seen, Ordering::Relaxed);
+
+            if let vip::RxFrame::Data(ref msg) = decoded {
+                if msg.msg_id == vip::MSG_HB_REQ {
+                    println!(
+                        "VIP_HB_REQ [{:6.2}s] count={} -> queued 0x0030!",
+                        started.elapsed().as_secs_f64(),
+                        state.hb_requests
+                    );
+                } else if msg.msg_id != 0x0175 {
+                    println!(
+                        "VIP_RX [{:6.2}s] id=0x{:04x} len={} data={:02x?}",
+                        started.elapsed().as_secs_f64(),
+                        msg.msg_id,
+                        msg.payload.len(),
+                        msg.payload
+                    );
+                }
+            }
+
+            for ev in &events {
+                println!(
+                    "HAL_EVENT [{:6.2}s]: {:?}",
+                    started.elapsed().as_secs_f64(),
+                    ev
+                );
+                match ev {
+                    CarEvent::Camera(CameraEvent::ReverseChanged { engaged, .. }) => {
+                        telemetry.reverse_engaged.store(*engaged, Ordering::Relaxed);
+                    }
+                    CarEvent::Vehicle(VehicleEvent::IlluminationChanged {
+                        night_mode,
+                        dimmer_level,
+                    }) => {
+                        // Issue #1 & #10: Live VIP 0x00e0 Day/Night illumination -> UI/Backlight/CarPlay
+                        if let Ok(mut uq) = ui_events.lock()
+                            && uq.len() < 128
+                        {
+                            uq.push_back(UiEvent::CanIllumination {
+                                night_mode: *night_mode,
+                                dimmer_level: *dimmer_level,
+                            });
+                        }
+                    }
+                    CarEvent::Input(inp) => {
+                        let mut consumed = false;
+                        match *inp {
+                            InputEvent::Rotary { delta, .. } => {
+                                vip_rec.emit(FlightEvent::VipRaw {
+                                    id: 0x0041,
+                                    data: vec![delta as u8],
+                                });
+                            }
+                            InputEvent::Button { key, pressed } => {
+                                vip_rec.emit(FlightEvent::VipRaw {
+                                    id: 0x0040,
+                                    data: vec![key as u8, u8::from(pressed)],
+                                });
+                                if matches!(key, CarKey::Favorites | CarKey::SwcMute) {
+                                    if pressed {
+                                        bookmark_hold_start = Some((key, Instant::now()));
+                                    } else if let Some((k, t0)) = bookmark_hold_start.take()
+                                        && k == key
+                                        && t0.elapsed() >= Duration::from_millis(1500)
+                                    {
+                                        println!("GREENLIGHT_INCAR_BOOKMARK: hold_{key:?}");
+                                        vip_rec.emit(FlightEvent::Mark {
+                                            reason: format!("incar_hold_{key:?}"),
+                                            manual: true,
+                                        });
+                                        consumed = true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+
+                        let rev_now = telemetry.reverse_engaged.load(Ordering::Relaxed);
+                        let sleeping_now = display_sleeping.load(Ordering::Acquire);
+                        // Issue #1: While sleeping/fading at night, bypass CarPlay HID fast-path so
+                        // the UI thread wakes the display cleanly and swallows that first wake blip!
+                        if !consumed && !sleeping_now {
+                            consumed = !matches!(
+                                process_vip_carplay_fastpath_with(
+                                    inp,
+                                    carplay_flag,
+                                    rev_now,
+                                    carplay_hid,
+                                    Instant::now(),
+                                    |report, count| {
+                                        for _ in 0..count {
+                                            emit_carplay_hid_report(
+                                                direct_hid_sock,
+                                                vip_rec,
+                                                report,
+                                            );
+                                        }
+                                    },
+                                ),
+                                VipFastPathAction::PassThrough
+                            );
+                        }
+
+                        if !consumed
+                            && let Ok(mut q) = telemetry.input_queue.lock()
+                            && q.len() < 128
+                        {
+                            q.push_back(inp.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if state.acc_off_seen {
+                if acc_off_since.is_none() {
+                    acc_off_since = Some(Instant::now());
+                }
+            } else {
+                acc_off_since = None;
+            }
+
+            let acc_debounce_expired = acc_off_since
+                .map(|t0| t0.elapsed() >= Duration::from_secs(6))
+                .unwrap_or(false);
+            let rev_now = telemetry.reverse_engaged.load(Ordering::Relaxed);
+
+            // FMVSS 111: Never execute Safe_Shutdown / ACC-OFF powerdown while Reverse is engaged!
+            if !rev_now && (state.safe_shutdown_seen || acc_debounce_expired) {
+                println!(
+                    "VIP_SAFE_SHUTDOWN_TRIGGERED (safe_shutdown={} acc_off={}) -> sending powerdown sequence!",
+                    state.safe_shutdown_seen, state.acc_off_seen
+                );
+                state.enqueue_powerdown();
+                let drain_start = Instant::now();
+                while drain_start.elapsed() < Duration::from_secs(2) && state.tx_queue_len() > 0 {
+                    if bus.wait_irq(50) {
+                        let (tx2, sd2) = state.next_tx_frame();
+                        if let Ok(rx2) = bus.transfer(&tx2) {
+                            let _ = state.on_rx_frame(&rx2, sd2);
+                        }
+                    }
+                }
+                println!("VIP_POWERDOWN_ACKED -> syncing and halting for 0.001A sleep!");
+                unsafe {
+                    libc::sync();
+                }
+                return Ok(());
+            }
+        }
+
+        // Periodic 0.9s heartbeat (beats 5s VIP timeout with huge margin)
+        if last_hb.elapsed() >= Duration::from_millis(900) {
+            state.enqueue_heartbeat();
+            last_hb = Instant::now();
+        }
+
+        // Exact VIP_ALIVE telemetry every 2.0s (required by scripts/bench-e2e.sh!)
+        if last_log.elapsed() >= Duration::from_secs(2) {
+            println!(
+                "VIP_ALIVE uptime={:.1}s wdi_kicks={} irqs={} tx={} rx_valid={} acks={} nacks={} bad_csum={} hb_req={} hb_tx={} hello={}",
+                started.elapsed().as_secs_f64(),
+                wdi_kicks,
+                irq_count,
+                tx_data_count,
+                state.rx_valid_frames,
+                state.rx_acks,
+                state.rx_nacks,
+                state.rx_bad_checksums,
+                state.hb_requests,
+                state.hb_responses_queued,
+                state.vip_hello_seen
+            );
+            last_log = Instant::now();
+        }
+    }
+    Ok(())
+}
+
+/// Primary 60.0 FPS Hardware GLES2 Kodo Obsidian v1.3 Compositor Loop (Vivante GC2000 `etnaviv`)
+/// wired with Issues #1, #2, #9, and #10 (`DaemonSubsystems`, `ContinuityIpcBridge`,
+/// `AsyncAlsaAudioHardware`, `DayNightBacklightController`, `FmTunerController`).
 #[allow(clippy::too_many_arguments)]
 fn run_kodo_gles_compositor_loop(
     mut host: KodoGlesHost,
@@ -1406,10 +1655,13 @@ fn run_kodo_gles_compositor_loop(
     mut video_ipc: Option<VideoIpcServer>,
     proj_reader: Option<projection_shm::linux::ProjectionShmReader>,
     cam_reader: Option<projection_shm::linux::ProjectionShmReader>,
+    uart5_rds_rx: std::sync::mpsc::Receiver<Vec<u8>>,
     mut proj_buf: Vec<u32>,
     mut cam_buf: Vec<u32>,
     ui_events: Arc<Mutex<VecDeque<UiEvent>>>,
+    vip_tx_queue: Arc<Mutex<VecDeque<vip::VipMessage>>>,
     desired_brightness: Arc<AtomicU16>,
+    display_sleeping: Arc<AtomicBool>,
     rev_override: Arc<AtomicBool>,
     in_live_carplay_flag: Arc<AtomicBool>,
     carplay_hid: Arc<Mutex<CarPlayHidState>>,
@@ -1427,15 +1679,29 @@ fn run_kodo_gles_compositor_loop(
         video_ipc = None;
     }
 
-    let mut home_keys = HomeKeyStateMachine::new(CommanderHomeMode::from_env());
-    let mut audio_player = UsbAudioPlayer::new();
-    let ui_rec = FlightEmitter::new("daemon");
-    let mut backlight_guard =
-        ReverseBacklightGuard::new(desired_brightness.load(Ordering::Relaxed));
-    if let Some(eff_br) = backlight_guard.on_reverse_changed(init_rev) {
-        desired_brightness.store(eff_br, Ordering::Relaxed);
-        ui_status.lock().unwrap().brightness = eff_br;
+    let amp_profile = if std::env::var("GREENLIGHT_AMP_BOSE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        AmplifierProfile::BoseExternalAmp
+    } else {
+        AmplifierProfile::StandardLine
+    };
+    let mut subsys = DaemonSubsystems::new(
+        AsyncAlsaAudioHardware::spawn(ALSA_CARD_INDEX, amp_profile),
+        AtomicBacklightSink::new(Arc::clone(&desired_brightness)),
+        button_router_config_from_env(),
+        try_load_oem_icons(),
+    );
+    subsys.init(0);
+    if init_rev {
+        subsys.on_reverse_changed(true, 0, &mut engine, 0.0);
     }
+
+    let mut continuity_ipc = ContinuityIpcBridge::bind_default();
+    let mut audio_player = UsbAudioPlayer::new();
+    let mut usb_paused_path: Option<String> = None;
+    let ui_rec = FlightEmitter::new("daemon");
 
     let mut last_frame = Instant::now();
     let mut fps_frames = 0u32;
@@ -1452,21 +1718,24 @@ fn run_kodo_gles_compositor_loop(
     let mut last_presented_screen: Option<Screen> = None;
     let mut native_touch_down = false;
     let mut last_overlay_flip = Instant::now();
-    let mut last_kodo_key_press: Option<(CarKey, Instant)> = None;
     // P1-3: Reusable hot-loop scratch buffers (zero 60 Hz heap reallocations)
     let mut pending_events: Vec<UiEvent> = Vec::with_capacity(64);
     let mut drained_actions: Vec<KodoAction> = Vec::with_capacity(64);
+    let mut continuity_events: Vec<ContinuityEvent> = Vec::with_capacity(16);
 
     println!(
-        "GREENLIGHT_KODO_LOOP_START: home_mode={:?}",
-        home_keys.mode()
+        "GREENLIGHT_KODO_LOOP_START: home_mode={:?} amp={:?}",
+        subsys.buttons.config().home_mapping,
+        amp_profile
     );
 
     loop {
         let now = Instant::now();
         let dt = now.duration_since(last_frame).as_secs_f32().clamp(0.001, 0.05);
         last_frame = now;
-        let now_s = boot_t.elapsed().as_secs_f64();
+        let now_dur = boot_t.elapsed();
+        let now_s = now_dur.as_secs_f64();
+        let now_ms = now_dur.as_millis() as u64;
         let elapsed = now_s as u32;
 
         // 1. FMVSS 111 Hardware Reverse preemption (checked first on every tick!)
@@ -1474,22 +1743,13 @@ fn run_kodo_gles_compositor_loop(
             || rev_override.load(Ordering::Relaxed);
         if rev_hw != last_rev_hw {
             last_rev_hw = rev_hw;
-            engine.handle_input(KodoInput::ReverseChanged { engaged: rev_hw }, now_s);
-            if rev_hw {
-                home_keys.cancel_hold();
-            }
-            if let Some(eff_br) = backlight_guard.on_reverse_changed(rev_hw) {
-                desired_brightness.store(eff_br, Ordering::Relaxed);
-                ui_status.lock().unwrap().brightness = eff_br;
-                println!("GREENLIGHT_BRIGHTNESS: {eff_br}");
-            }
+            subsys.on_reverse_changed(rev_hw, now_ms, &mut engine, now_s);
+            ui_status.lock().unwrap().brightness = subsys.backlight_state().hardware_level;
         }
 
         // 2. Drain zero-copy CODA960 DMABUF video IPC messages
         if let Some(ref mut ipc) = video_ipc {
             if ipc.accept_if_ready() {
-                // P1-3: Pass `None` on new client accept so stale releases from the dead client
-                // are NEVER sent to the newly connected `greenlight-vpu` session!
                 host.clear_dmabufs(None);
             }
             while let Some(ev) = ipc.try_recv() {
@@ -1508,13 +1768,27 @@ fn run_kodo_gles_compositor_loop(
             }
         }
 
+        // 2b. Poll non-blocking CarPlay Continuity IPC (Modes, TBT HUD, Call Timer, OEM Icons, NightMode)
+        continuity_events.clear();
+        if continuity_ipc.poll_events(&mut continuity_events, 16) {
+            subsys.on_continuity_client_accepted();
+        }
+        for cev in continuity_events.drain(..) {
+            subsys.on_continuity_event(cev, now_ms, &mut engine, now_s);
+        }
+
+        // 2c. Drain non-blocking UART5 RS-485 `jciTds` live FM RDS bytes
+        while let Ok(rds_chunk) = uart5_rds_rx.try_recv() {
+            subsys.on_rs485_rds_bytes(&rds_chunk, &mut engine);
+        }
+
         // 3. Check CarPlay & Backup Camera liveness
         let dmabuf_live = host.dmabuf_stream_live();
         let proj_hdr = proj_reader.as_ref().map(|r| r.header());
         let shm_carplay_live = proj_hdr
             .map(|h| h.magic == projection_shm::PROJECTION_MAGIC && h.active == 1 && h.frame_seq > 0)
             .unwrap_or(false);
-        let carplay_live = dmabuf_live || shm_carplay_live;
+        let carplay_live = dmabuf_live || shm_carplay_live || subsys.modes.carplay_connected();
 
         let cam_hdr = cam_reader.as_ref().map(|r| r.header());
         let cam_live = cam_hdr
@@ -1523,43 +1797,31 @@ fn run_kodo_gles_compositor_loop(
 
         let (audio_playing, audio_progress) = audio_player.poll();
 
-        if carplay_live != was_carplay_live {
-            was_carplay_live = carplay_live;
-            engine.handle_input(KodoInput::CarPlayConnected(carplay_live), now_s);
-            if carplay_live {
+        let video_live = dmabuf_live || shm_carplay_live;
+        if video_live != was_carplay_live {
+            was_carplay_live = video_live;
+            subsys.on_carplay_connected(video_live, now_ms, &mut engine, now_s);
+            if video_live {
                 println!("GREENLIGHT_UI_AUTO_FOCUS_CARPLAY! (dmabuf={dmabuf_live})");
             }
         }
 
-        // 4. Synchronize CarPlay HID live gate BEFORE draining interactive events
+        // 4. Advance 60 Hz subsystem timers (2-stage 800 ms LVDS ramp + scrim, 600 ms Home long-press,
+        //    45 ms AC Home release, 1 Hz CallTimerTracker -> Kodo (400, 34), AudioDspRouter latch)
+        let bl_state = subsys.tick(now_ms, &mut engine, now_s);
+        display_sleeping.store(subsys.is_display_sleeping_or_fading(), Ordering::Release);
+        ui_status.lock().unwrap().brightness = bl_state.hardware_level;
+
+        // 5. Synchronize CarPlay HID live gate BEFORE draining interactive events
         let mut in_live_carplay =
             !rev_hw && engine.frame().screen == Screen::CarPlay && carplay_live;
         sync_carplay_hid_live(
-            in_live_carplay,
+            in_live_carplay && !subsys.is_display_sleeping_or_fading(),
             &in_live_carplay_flag,
             &carplay_hid,
             hid_sock.as_ref(),
             &ui_rec,
         );
-
-        // 5. Poll Issue #2 Home long-press threshold (600ms) & non-blocking AC Home release pulse
-        let (home_tick_action, release_ac_home) = home_keys.poll_tick(in_live_carplay, now);
-        if release_ac_home
-            && let Ok(mut st) = carplay_hid.lock()
-            && let Some(report) = st.set_home(false)
-        {
-            emit_carplay_hid_report(hid_sock.as_ref(), &ui_rec, report);
-        }
-        if home_tick_action == HomeKeyAction::ExitCarPlayToHome {
-            sync_carplay_hid_live(
-                false,
-                &in_live_carplay_flag,
-                &carplay_hid,
-                hid_sock.as_ref(),
-                &ui_rec,
-            );
-            engine.handle_input(KodoInput::KeyPress(HardKey::Home), now_s);
-        }
 
         // 6. Drain hardware VIP SPI events into unified UI queue
         if let Ok(mut vip_q) = ui_telem.input_queue.lock() {
@@ -1589,7 +1851,7 @@ fn run_kodo_gles_compositor_loop(
             }
         }
 
-        // 7. Process interactive events through KodoEngine + CarPlayHidState + HomeKeyStateMachine
+        // 7. Process interactive & vehicle events through DaemonSubsystems + KodoEngine + CarPlayHidState
         pending_events.clear();
         if let Ok(mut q) = ui_events.lock() {
             pending_events.extend(q.drain(..));
@@ -1598,11 +1860,35 @@ fn run_kodo_gles_compositor_loop(
         for ev in pending_events.drain(..) {
             in_live_carplay = !rev_hw && engine.frame().screen == Screen::CarPlay && carplay_live;
             match ev {
+                UiEvent::CanIllumination {
+                    night_mode,
+                    dimmer_level,
+                } => {
+                    subsys.on_illumination_changed(
+                        night_mode,
+                        dimmer_level,
+                        now_ms,
+                        &mut engine,
+                        now_s,
+                    );
+                }
+                UiEvent::SetNightOverride(mode) => {
+                    subsys.set_night_override_pref(mode, now_ms, &mut engine, now_s);
+                }
+                UiEvent::SetAutoScreenOff(timeout) => {
+                    subsys.set_auto_screen_off_pref(timeout, now_ms, &mut engine);
+                }
+                UiEvent::SetWakeForNav(on) => {
+                    subsys.set_wake_for_nav_pref(on, now_ms, &mut engine);
+                }
+                UiEvent::SetCommanderMapping { home, favorites } => {
+                    subsys.set_commander_mapping_pref(home, favorites, &mut engine);
+                }
                 UiEvent::SetBrightness(val) => {
-                    let eff = backlight_guard.on_set_brightness(val);
-                    desired_brightness.store(eff, Ordering::Relaxed);
-                    ui_status.lock().unwrap().brightness = eff;
-                    println!("GREENLIGHT_BRIGHTNESS: {eff}");
+                    if let Ok(eff) = subsys.set_manual_brightness(val, now_ms) {
+                        ui_status.lock().unwrap().brightness = eff;
+                        println!("GREENLIGHT_BRIGHTNESS: {eff}");
+                    }
                 }
                 UiEvent::SetReverseOverride(on) => {
                     rev_override.store(on, Ordering::Relaxed);
@@ -1610,15 +1896,9 @@ fn run_kodo_gles_compositor_loop(
                     if next_rev != rev_hw {
                         rev_hw = next_rev;
                         last_rev_hw = rev_hw;
-                        engine.handle_input(KodoInput::ReverseChanged { engaged: rev_hw }, now_s);
-                        if rev_hw {
-                            home_keys.cancel_hold();
-                        }
-                        if let Some(eff_br) = backlight_guard.on_reverse_changed(rev_hw) {
-                            desired_brightness.store(eff_br, Ordering::Relaxed);
-                            ui_status.lock().unwrap().brightness = eff_br;
-                            println!("GREENLIGHT_BRIGHTNESS: {eff_br}");
-                        }
+                        subsys.on_reverse_changed(rev_hw, now_ms, &mut engine, now_s);
+                        ui_status.lock().unwrap().brightness =
+                            subsys.backlight_state().hardware_level;
                     }
                     sync_carplay_hid_live(
                         !rev_hw && engine.frame().screen == Screen::CarPlay && carplay_live,
@@ -1631,8 +1911,10 @@ fn run_kodo_gles_compositor_loop(
                 UiEvent::SetRadioMode(on) => {
                     if on && audio_player.is_playing() {
                         audio_player.stop();
+                        usb_paused_path = None;
                     }
                     apply_radio_mode_to_kodo(&mut engine, on, now_s);
+                    subsys.sync_local_screen_owner(engine.frame().screen, now_ms, &mut engine, now_s);
                     sync_carplay_hid_live(
                         false,
                         &in_live_carplay_flag,
@@ -1643,6 +1925,7 @@ fn run_kodo_gles_compositor_loop(
                 }
                 UiEvent::SetView(v) => {
                     apply_daemon_view_to_kodo(&mut engine, v, now_s);
+                    subsys.sync_local_screen_owner(engine.frame().screen, now_ms, &mut engine, now_s);
                     let now_cp =
                         !rev_hw && engine.frame().screen == Screen::CarPlay && carplay_live;
                     sync_carplay_hid_live(
@@ -1655,14 +1938,23 @@ fn run_kodo_gles_compositor_loop(
                     if now_cp {
                         if audio_player.is_playing() {
                             audio_player.stop();
+                            usb_paused_path = None;
                         }
                         input::send_carplay_hid(hid_sock.as_ref(), "M keyframe");
                     }
                 }
                 UiEvent::Volume(delta) => {
-                    engine.handle_input(KodoInput::VolumeDelta(delta), now_s);
+                    subsys.on_volume_delta(delta, now_ms, &mut engine, now_s);
                 }
                 UiEvent::Knob(delta) => {
+                    // Issue #1: First Commander rotary blip wakes sleeping screen cleanly without moving focus!
+                    if !rev_hw
+                        && subsys.on_wake_trigger(WakeTrigger::Commander, now_ms)
+                            == InputWakeDisposition::ConsumedForWake
+                    {
+                        display_sleeping.store(false, Ordering::Release);
+                        continue;
+                    }
                     if in_live_carplay {
                         if let Ok(st) = carplay_hid.lock()
                             && let Some((report, count)) = st.handle_rotary(delta as i32)
@@ -1676,91 +1968,28 @@ fn run_kodo_gles_compositor_loop(
                     }
                 }
                 UiEvent::Key { key, pressed } => {
-                    if key == CarKey::Home {
-                        match home_keys.on_home_key(pressed, in_live_carplay, now) {
-                            HomeKeyAction::CarPlayAcHome => {
-                                if let Ok(mut st) = carplay_hid.lock()
-                                    && let Some(report) = st.set_home(true)
-                                {
-                                    emit_carplay_hid_report(hid_sock.as_ref(), &ui_rec, report);
-                                }
-                            }
-                            HomeKeyAction::ExitCarPlayToHome => {
-                                sync_carplay_hid_live(
-                                    false,
-                                    &in_live_carplay_flag,
-                                    &carplay_hid,
-                                    hid_sock.as_ref(),
-                                    &ui_rec,
-                                );
-                                engine.handle_input(KodoInput::KeyPress(HardKey::Home), now_s);
-                            }
-                            HomeKeyAction::NativeHome => {
-                                engine.handle_input(KodoInput::KeyPress(HardKey::Home), now_s);
-                            }
-                            HomeKeyAction::ToggleCarPlayHome | HomeKeyAction::None => {}
-                        }
-                    } else if key == CarKey::Favorites {
-                        if home_keys.on_favorites_key(pressed, now)
-                            == HomeKeyAction::ToggleCarPlayHome
-                            && !rev_hw
-                        {
-                            if in_live_carplay {
-                                sync_carplay_hid_live(
-                                    false,
-                                    &in_live_carplay_flag,
-                                    &carplay_hid,
-                                    hid_sock.as_ref(),
-                                    &ui_rec,
-                                );
-                                engine.handle_input(KodoInput::GoScreen(Screen::Home), now_s);
-                            } else if carplay_live {
-                                engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
-                                sync_carplay_hid_live(
-                                    true,
-                                    &in_live_carplay_flag,
-                                    &carplay_hid,
-                                    hid_sock.as_ref(),
-                                    &ui_rec,
-                                );
-                                if audio_player.is_playing() {
-                                    audio_player.stop();
-                                }
-                                input::send_carplay_hid(hid_sock.as_ref(), "M keyframe");
-                            }
-                        }
-                    } else if in_live_carplay && CarPlayHidState::is_carplay_key(key) {
+                    if in_live_carplay
+                        && !subsys.is_display_sleeping_or_fading()
+                        && CarPlayHidState::is_carplay_key(key)
+                        && key != CarKey::Back
+                    {
+                        let _ = subsys.on_wake_trigger(WakeTrigger::Commander, now_ms);
                         if let Ok(mut st) = carplay_hid.lock()
                             && let CarPlayKeyResult::Send(report) = st.handle_key(key, pressed, now)
                         {
                             emit_carplay_hid_report(hid_sock.as_ref(), &ui_rec, report);
                         }
                     } else {
-                        // P1-1: 40 ms mechanical switch debounce on native Kodo button presses
-                        let debounced = if pressed {
-                            let is_bounce = last_kodo_key_press.is_some_and(|(prev_k, prev_t)| {
-                                prev_k == key
-                                    && now.saturating_duration_since(prev_t) < KODO_KEY_DEBOUNCE
-                            });
-                            if !is_bounce {
-                                last_kodo_key_press = Some((key, now));
-                            }
-                            is_bounce
-                        } else {
-                            false
-                        };
-                        if !debounced
-                            && let Some(kodo_inp) =
-                                hal_event_to_kodo_input(&CarEvent::Input(InputEvent::Button {
-                                    key,
-                                    pressed,
-                                }))
-                        {
-                            engine.handle_input(kodo_inp, now_s);
-                        }
+                        let _ = subsys.handle_button(key, pressed, now_ms, &mut engine, now_s);
                     }
                 }
                 UiEvent::Touch { down, x, y } => {
+                    // Issue #1: First touch tap on dark screen wakes display & swallows whole gesture!
+                    if subsys.on_touch_wake(down, now_ms) == InputWakeDisposition::ConsumedForWake {
+                        display_sleeping.store(false, Ordering::Release);
+                        native_touch_down = false;
+                        continue;
+                    }
                     if in_live_carplay {
                         native_touch_down = false;
                         input::send_carplay_hid(
@@ -1796,34 +2025,24 @@ fn run_kodo_gles_compositor_loop(
         // 8. Advance 60 Hz Kodo Obsidian spring physics & 3D poses
         engine.step(dt, now_s);
 
-        // 9. Drain semantic KodoActions -> CarPlay HID, USB Audio, LVDS Brightness, Open Car HAL
+        // 9. Drain semantic KodoActions -> DaemonSubsystems + USB Audio + Open Car HAL
         let ts_ms = boot_t.elapsed().as_millis() as u64;
         drained_actions.clear();
         drained_actions.extend(engine.drain_actions());
         for action in drained_actions.drain(..) {
+            subsys.on_kodo_action(action, now_ms, &mut engine, now_s);
             match action {
-                KodoAction::FocusCarPlay { .. } => {
-                    if audio_player.is_playing() {
-                        audio_player.stop();
-                    }
-                    if carplay_live {
-                        input::send_carplay_hid(hid_sock.as_ref(), "M keyframe");
-                    }
-                }
-                KodoAction::SetAudioSource(AudioSource::Fm) => {
-                    if audio_player.is_playing() {
-                        audio_player.stop();
-                    }
-                }
                 KodoAction::UsbSetPlaying(play) => {
                     if play {
                         let tracks = media::scan_usb_music();
                         let idx = engine.frame().usb_idx;
                         if let Some((_, path)) = tracks.get(idx) {
                             audio_player.play(path);
+                            usb_paused_path = None;
                         }
                     } else if audio_player.is_playing() {
                         audio_player.stop();
+                        usb_paused_path = None;
                         println!("GREENLIGHT_AUDIO_PAUSE");
                     }
                 }
@@ -1831,21 +2050,79 @@ fn run_kodo_gles_compositor_loop(
                     let tracks = media::scan_usb_music();
                     if let Some((_, path)) = tracks.get(idx) {
                         audio_player.play(path);
+                        usb_paused_path = None;
                     }
                 }
                 _ => {}
             }
             for cmd in kodo_action_to_hal_commands(action) {
-                let cmd = match cmd {
-                    CarCommand::Display(DisplayCommand::SetBrightness { level }) => {
-                        let eff = backlight_guard.on_set_brightness(level);
-                        desired_brightness.store(eff, Ordering::Relaxed);
-                        ui_status.lock().unwrap().brightness = eff;
-                        CarCommand::Display(DisplayCommand::SetBrightness { level: eff })
+                // NightTrim brightness is already applied through DayNightBacklightController above
+                if matches!(cmd, CarCommand::Display(DisplayCommand::SetBrightness { .. })) {
+                    emit_hal_command(ts_ms, subsys.current_hal_brightness_cmd());
+                } else {
+                    emit_hal_command(ts_ms, cmd);
+                }
+            }
+        }
+
+        // 9b. Flush directives, outbound Continuity IPC commands, HAL commands (`car.hud`), & VIP TX
+        while let Some(dir) = subsys.pop_directive() {
+            match dir {
+                DaemonDirective::CarPlayHidHome { pressed } => {
+                    if let Ok(mut st) = carplay_hid.lock()
+                        && let Some(report) = st.set_home(pressed)
+                    {
+                        emit_carplay_hid_report(hid_sock.as_ref(), &ui_rec, report);
                     }
-                    other => other,
-                };
-                emit_hal_command(ts_ms, cmd);
+                }
+                DaemonDirective::CarPlayHidBack { pressed } => {
+                    if let Ok(mut st) = carplay_hid.lock()
+                        && let Some(report) = st.set_back(pressed)
+                    {
+                        emit_carplay_hid_report(hid_sock.as_ref(), &ui_rec, report);
+                    }
+                }
+                DaemonDirective::SendLegacyKeyframe => {
+                    input::send_carplay_hid(hid_sock.as_ref(), "M keyframe");
+                }
+                DaemonDirective::StopNativeUsbAudio => {
+                    if audio_player.is_playing() {
+                        audio_player.stop();
+                    }
+                    usb_paused_path = None;
+                }
+                DaemonDirective::PauseNativeUsbAudio => {
+                    if audio_player.is_playing() {
+                        let tracks = media::scan_usb_music();
+                        if let Some((_, path)) = tracks.get(engine.frame().usb_idx) {
+                            usb_paused_path = Some(path.clone());
+                        }
+                        audio_player.stop();
+                    }
+                }
+                DaemonDirective::ResumeNativeUsbAudio => {
+                    if let Some(path) = usb_paused_path.take()
+                        && !audio_player.is_playing()
+                    {
+                        audio_player.play(&path);
+                    }
+                }
+                DaemonDirective::ForwardToKodo(hk) => {
+                    engine.handle_input(KodoInput::KeyPress(hk), now_s);
+                }
+            }
+        }
+        while let Some(cmd) = subsys.pop_continuity_cmd() {
+            continuity_ipc.send_command(ts_ms, cmd);
+        }
+        while let Some(cmd) = subsys.pop_hal_cmd() {
+            emit_hal_command(ts_ms, cmd);
+        }
+        if let Ok(mut txq) = vip_tx_queue.lock() {
+            while let Some(msg) = subsys.pop_vip_tx() {
+                if txq.len() < 32 {
+                    txq.push_back(msg);
+                }
             }
         }
 
@@ -1859,8 +2136,9 @@ fn run_kodo_gles_compositor_loop(
             r.set_direct_fb(false);
         }
         let now_live_cp = !rev_hw && screen_now == Screen::CarPlay && carplay_live;
+        display_sleeping.store(subsys.is_display_sleeping_or_fading(), Ordering::Release);
         sync_carplay_hid_live(
-            now_live_cp,
+            now_live_cp && !subsys.is_display_sleeping_or_fading(),
             &in_live_carplay_flag,
             &carplay_hid,
             hid_sock.as_ref(),
