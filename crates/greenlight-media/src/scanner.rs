@@ -18,6 +18,12 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
+use std::ffi::CString;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 /// Hard ceiling on `/proc/mounts` bytes read into memory (256 KiB).
@@ -70,9 +76,13 @@ const IGNORED_DIR_NAMES: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScannerConfig {
     pub allowed_mount_prefixes: Vec<PathBuf>,
-    /// When `true` (production default), `scan_mount_root` refuses paths outside
-    /// `allowed_mount_prefixes`. Set `false` only via [`ScannerConfig::for_test_root`].
+    /// When `true` (production default), `scan_mount_root` and `BuiltinWavDecoder` refuse
+    /// paths outside `allowed_mount_prefixes`.
     pub enforce_allowed_prefixes: bool,
+    /// When `true` (production default), requires the target mount root to reside on a
+    /// distinct filesystem (`st_dev != parent st_dev` on Unix) so unmounted mountpoints on
+    /// rootfs are never indexed or played. Set `false` via [`ScannerConfig::for_test_root`].
+    pub require_distinct_mount_dev: bool,
     pub max_depth: usize,
     pub max_dirs_visited: usize,
     pub max_tracks: usize,
@@ -94,6 +104,7 @@ impl ScannerConfig {
                 .map(PathBuf::from)
                 .collect(),
             enforce_allowed_prefixes: true,
+            require_distinct_mount_dev: true,
             max_depth: 8,
             max_dirs_visited: 1_024,
             max_tracks: 2_000,
@@ -104,9 +115,19 @@ impl ScannerConfig {
     /// Test-only configuration permitting scanning a temporary host directory while preserving
     /// all traversal caps, symlink defenses, and same-filesystem checks.
     pub fn for_test_root(root: impl Into<PathBuf>) -> Self {
+        Self::for_test_roots([root.into()])
+    }
+
+    /// Test-only configuration permitting multiple temporary host roots (e.g. dual USB ports).
+    pub fn for_test_roots<I, P>(roots: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
         Self {
-            allowed_mount_prefixes: vec![root.into()],
+            allowed_mount_prefixes: roots.into_iter().map(Into::into).collect(),
             enforce_allowed_prefixes: true,
+            require_distinct_mount_dev: false,
             max_depth: 8,
             max_dirs_visited: 1_024,
             max_tracks: 2_000,
@@ -158,6 +179,7 @@ pub struct ScanReport {
     pub skipped_symlinks: usize,
     pub skipped_non_regular: usize,
     pub skipped_cross_device: usize,
+    pub skipped_empty: usize,
     pub skipped_oversized: usize,
     pub parse_errors: usize,
     pub truncated: bool,
@@ -338,13 +360,17 @@ impl UsbMountWatcher {
     }
 
     /// Reconcile a `/proc/mounts` snapshot, returning newly mounted and unmounted USB drives.
+    ///
+    /// Collapses ALL parsed entries into `BTreeMap<mount_point, MountEntry>` FIRST so the
+    /// topmost (last) Linux VFS mount wins at every mount point, and THEN filters by
+    /// [`is_safe_removable_usb_mount`] — ensuring an internal flash/tmpfs over-mount strictly
+    /// evicts any shadowed removable USB entry.
     pub fn reconcile_proc_mounts(&mut self, proc_mounts_content: &str) -> MountDelta {
         let mut next: BTreeMap<PathBuf, MountEntry> = BTreeMap::new();
         for entry in parse_proc_mounts(proc_mounts_content) {
-            if is_safe_removable_usb_mount(&entry, &self.cfg) {
-                next.insert(entry.mount_point.clone(), entry);
-            }
+            next.insert(entry.mount_point.clone(), entry);
         }
+        next.retain(|_, entry| is_safe_removable_usb_mount(entry, &self.cfg));
 
         let mut mounted = Vec::new();
         let mut unmounted = Vec::new();
@@ -376,14 +402,38 @@ impl UsbMountWatcher {
         }
     }
 
-    /// Read `/proc/mounts` on Linux using a strictly bounded read (`<= MAX_PROC_MOUNTS_BYTES`).
+    /// Reconcile `/proc/mounts` fail-closed: rejects oversized or line-truncated snapshots so
+    /// trailing over-mounts can never be silently dropped.
+    pub fn reconcile_proc_mounts_strict(&mut self, proc_mounts_content: &str) -> io::Result<MountDelta> {
+        if proc_mounts_content.len() > MAX_PROC_MOUNTS_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "/proc/mounts exceeded MAX_PROC_MOUNTS_BYTES",
+            ));
+        }
+        if proc_mounts_content.lines().count() > MAX_MOUNT_LINES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "/proc/mounts exceeded MAX_MOUNT_LINES",
+            ));
+        }
+        Ok(self.reconcile_proc_mounts(proc_mounts_content))
+    }
+
+    /// Read `/proc/mounts` on Linux fail-closed (`<= MAX_PROC_MOUNTS_BYTES` and `<= MAX_MOUNT_LINES`).
     pub fn poll_system_mounts(&mut self) -> io::Result<MountDelta> {
         let file = File::open("/proc/mounts")?;
         let mut buf = Vec::new();
-        file.take(MAX_PROC_MOUNTS_BYTES as u64)
+        file.take((MAX_PROC_MOUNTS_BYTES as u64).saturating_add(1))
             .read_to_end(&mut buf)?;
+        if buf.len() > MAX_PROC_MOUNTS_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "/proc/mounts exceeded MAX_PROC_MOUNTS_BYTES",
+            ));
+        }
         let text = String::from_utf8_lossy(&buf);
-        Ok(self.reconcile_proc_mounts(&text))
+        self.reconcile_proc_mounts_strict(&text)
     }
 }
 
@@ -393,6 +443,7 @@ pub enum OpenRejectReason {
     Symlink,
     NonRegular,
     CrossDevice,
+    Empty,
     Oversized,
 }
 
@@ -438,7 +489,10 @@ pub fn open_file_nofollow_regular(
     let _ = expected_dev;
 
     let file_len = meta.len();
-    if file_len == 0 || file_len > max_file_bytes {
+    if file_len == 0 {
+        return Ok(Err(OpenRejectReason::Empty));
+    }
+    if file_len > max_file_bytes {
         return Ok(Err(OpenRejectReason::Oversized));
     }
 
@@ -446,7 +500,7 @@ pub fn open_file_nofollow_regular(
 }
 
 #[cfg(unix)]
-fn verify_dir_nofollow(path: &Path, expected_dev: u64) -> Result<Result<(), OpenRejectReason>, io::Error> {
+fn verify_dir_nofollow_get_dev(path: &Path) -> Result<Result<u64, OpenRejectReason>, io::Error> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC);
@@ -456,6 +510,10 @@ fn verify_dir_nofollow(path: &Path, expected_dev: u64) -> Result<Result<(), Open
             return Ok(Err(OpenRejectReason::Symlink));
         }
         Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+            // Linux returns ENOTDIR (instead of ELOOP) when O_NOFOLLOW | O_DIRECTORY hits a symlink.
+            if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Ok(Err(OpenRejectReason::Symlink));
+            }
             return Ok(Err(OpenRejectReason::NonRegular));
         }
         Err(e) => return Err(e),
@@ -464,10 +522,208 @@ fn verify_dir_nofollow(path: &Path, expected_dev: u64) -> Result<Result<(), Open
     if !meta.is_dir() {
         return Ok(Err(OpenRejectReason::NonRegular));
     }
-    if meta.dev() != expected_dev {
-        return Ok(Err(OpenRejectReason::CrossDevice));
+    Ok(Ok(meta.dev()))
+}
+
+#[cfg(unix)]
+fn verify_dir_nofollow(path: &Path, expected_dev: u64) -> Result<Result<(), OpenRejectReason>, io::Error> {
+    match verify_dir_nofollow_get_dev(path)? {
+        Ok(dev) if dev == expected_dev => Ok(Ok(())),
+        Ok(_) => Ok(Err(OpenRejectReason::CrossDevice)),
+        Err(reason) => Ok(Err(reason)),
     }
-    Ok(Ok(()))
+}
+
+fn path_has_dot_or_parent_traversal(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+}
+
+/// Securely open an audio file enforcing [`ScannerConfig`] prefix allowlists, step-by-step
+/// `openat(O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` traversal anchored at the allowed prefix FD
+/// (zero check-then-open symlink TOCTOU), distinct mount-device isolation, and same-`st_dev`
+/// verification.
+pub fn open_audio_file_within_config(
+    path: &Path,
+    cfg: &ScannerConfig,
+) -> Result<Result<(File, u64), OpenRejectReason>, io::Error> {
+    if !path.is_absolute() || path_has_dot_or_parent_traversal(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "audio path must be absolute and contain no '.' or '..' components",
+        ));
+    }
+
+    if !cfg.enforce_allowed_prefixes {
+        return open_file_nofollow_regular(path, None, cfg.effective_max_file_bytes());
+    }
+
+    let matched_prefix = cfg
+        .allowed_mount_prefixes
+        .iter()
+        .filter(|p| p.is_absolute() && !path_has_dot_or_parent_traversal(p))
+        .find(|prefix| path.starts_with(prefix))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "audio path is outside allowed removable USB mount prefixes",
+            )
+        })?;
+
+    let rel = path.strip_prefix(matched_prefix).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "audio path could not be anchored under allowed mount prefix",
+        )
+    })?;
+    let mut segments = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => segments.push(s),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "audio path contains non-normal path segment",
+                ));
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Ok(Err(OpenRejectReason::NonRegular));
+    }
+
+    #[cfg(unix)]
+    {
+        let c_root = CString::new(matched_prefix.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "mount prefix contains NUL")
+        })?;
+        let root_raw = unsafe {
+            libc::open(
+                c_root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP)
+                || (err.raw_os_error() == Some(libc::ENOTDIR)
+                    && fs::symlink_metadata(matched_prefix)
+                        .is_ok_and(|m| m.file_type().is_symlink()))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "allowed mount prefix must not be a symlink",
+                ));
+            }
+            return Err(err);
+        }
+        let mut dir_file = File::from(unsafe { OwnedFd::from_raw_fd(root_raw) });
+        let prefix_meta = dir_file.metadata()?;
+        if !prefix_meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "allowed mount prefix must be a real directory",
+            ));
+        }
+
+        let prefix_dev = prefix_meta.dev();
+        let prefix_is_distinct_mount = matched_prefix
+            .parent()
+            .and_then(|p| fs::symlink_metadata(p).ok())
+            .is_some_and(|pm| pm.dev() != prefix_dev);
+        let mut expected_dev: Option<u64> =
+            if !cfg.require_distinct_mount_dev || prefix_is_distinct_mount {
+                Some(prefix_dev)
+            } else {
+                None
+            };
+
+        let mut cur_path = matched_prefix.to_path_buf();
+        for (idx, seg) in segments.iter().enumerate() {
+            cur_path.push(seg);
+            let is_last = idx + 1 == segments.len();
+            let c_seg = CString::new(seg.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "audio path segment contains NUL")
+            })?;
+            let flags = if is_last {
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
+            } else {
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            };
+            let next_raw = unsafe { libc::openat(dir_file.as_raw_fd(), c_seg.as_ptr(), flags) };
+            if next_raw < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Ok(Err(OpenRejectReason::Symlink));
+                }
+                if !is_last && err.raw_os_error() == Some(libc::ENOTDIR) {
+                    if fs::symlink_metadata(&cur_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                        return Ok(Err(OpenRejectReason::Symlink));
+                    }
+                    return Ok(Err(OpenRejectReason::NonRegular));
+                }
+                return Err(err);
+            }
+
+            let next_file = File::from(unsafe { OwnedFd::from_raw_fd(next_raw) });
+            let meta = next_file.metadata()?;
+            if is_last {
+                if !meta.is_file() {
+                    return Ok(Err(OpenRejectReason::NonRegular));
+                }
+                if cfg.require_distinct_mount_dev && expected_dev.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "audio path resides on rootfs rather than a distinct mounted USB filesystem",
+                    ));
+                }
+                if let Some(dev) = expected_dev
+                    && meta.dev() != dev
+                {
+                    return Ok(Err(OpenRejectReason::CrossDevice));
+                }
+                let file_len = meta.len();
+                if file_len == 0 {
+                    return Ok(Err(OpenRejectReason::Empty));
+                }
+                if file_len > cfg.effective_max_file_bytes() {
+                    return Ok(Err(OpenRejectReason::Oversized));
+                }
+                return Ok(Ok((next_file, file_len)));
+            } else {
+                if !meta.is_dir() {
+                    return Ok(Err(OpenRejectReason::NonRegular));
+                }
+                let step_dev = meta.dev();
+                if let Some(dev) = expected_dev {
+                    if step_dev != dev {
+                        return Ok(Err(OpenRejectReason::CrossDevice));
+                    }
+                } else if step_dev != prefix_dev {
+                    expected_dev = Some(step_dev);
+                }
+                dir_file = next_file;
+            }
+        }
+
+        Ok(Err(OpenRejectReason::NonRegular))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut cur = matched_prefix.to_path_buf();
+        for seg in &segments[..segments.len() - 1] {
+            cur.push(seg);
+            let sm = fs::symlink_metadata(&cur)?;
+            if sm.file_type().is_symlink() {
+                return Ok(Err(OpenRejectReason::Symlink));
+            }
+            if !sm.is_dir() {
+                return Ok(Err(OpenRejectReason::NonRegular));
+            }
+        }
+        open_file_nofollow_regular(path, None, cfg.effective_max_file_bytes())
+    }
 }
 
 fn should_skip_name(name: &str) -> bool {
@@ -525,6 +781,23 @@ pub fn scan_mount_root(root: &Path, cfg: &ScannerConfig) -> io::Result<ScanRepor
     }
 
     #[cfg(unix)]
+    if cfg.require_distinct_mount_dev {
+        let Some(parent) = root.parent() else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "mount root cannot be filesystem root '/'",
+            ));
+        };
+        let parent_meta = fs::symlink_metadata(parent)?;
+        if root_meta.dev() == parent_meta.dev() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "mount root shares st_dev with parent directory (not a distinct USB mount)",
+            ));
+        }
+    }
+
+    #[cfg(unix)]
     let root_dev: Option<u64> = Some(root_meta.dev());
     #[cfg(not(unix))]
     let root_dev: Option<u64> = None;
@@ -542,6 +815,7 @@ pub fn scan_mount_root(root: &Path, cfg: &ScannerConfig) -> io::Result<ScanRepor
         skipped_symlinks: 0,
         skipped_non_regular: 0,
         skipped_cross_device: 0,
+        skipped_empty: 0,
         skipped_oversized: 0,
         parse_errors: 0,
         truncated: false,
@@ -572,7 +846,7 @@ pub fn scan_mount_root(root: &Path, cfg: &ScannerConfig) -> io::Result<ScanRepor
                     report.skipped_cross_device += 1;
                     continue;
                 }
-                Ok(Err(OpenRejectReason::NonRegular | OpenRejectReason::Oversized)) => {
+                Ok(Err(OpenRejectReason::NonRegular | OpenRejectReason::Empty | OpenRejectReason::Oversized)) => {
                     report.skipped_non_regular += 1;
                     continue;
                 }
@@ -669,6 +943,7 @@ pub fn scan_mount_root(root: &Path, cfg: &ScannerConfig) -> io::Result<ScanRepor
                 Ok(Err(OpenRejectReason::Symlink)) => report.skipped_symlinks += 1,
                 Ok(Err(OpenRejectReason::NonRegular)) => report.skipped_non_regular += 1,
                 Ok(Err(OpenRejectReason::CrossDevice)) => report.skipped_cross_device += 1,
+                Ok(Err(OpenRejectReason::Empty)) => report.skipped_empty += 1,
                 Ok(Err(OpenRejectReason::Oversized)) => report.skipped_oversized += 1,
                 Err(_) => report.parse_errors += 1,
             }

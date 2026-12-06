@@ -36,7 +36,8 @@ Because Greenlight OS boots live on Mazda Gen-1 CMUs with internal eMMC/NOR/NAND
    - Strictly bounded reads (`MAX_PROC_MOUNTS_BYTES = 256 KiB`, `MAX_MOUNT_LINES = 256`) with Linux octal unescaping (`\040`, `\011`, `\012`, `\134`) rejecting NUL and control characters.
    - **Hard-rejects** all internal flash/virtual devices (`/dev/mtd*`, `/dev/mmcblk*`, `/dev/ubi*`, `/dev/nand*`, `/dev/nvme*`, `/dev/loop*`, `/dev/dm-*`, `/dev/mapper/*`, `/dev/ram*`, `/dev/zram*`, `/dev/root`, `/dev/disk*`).
    - **Allowlists** ONLY `/dev/sd[a-z][1-99]?` devices formatted with removable filesystems (`vfat`, `exfat`, `ntfs`, `ntfs3`, `fuseblk`, `ext2`, `ext3`, `ext4`, `iso9660`, `udf`) mounted under `DEFAULT_ALLOWED_MOUNT_PREFIXES` (`/mnt/usb`, `/mnt/usb0`, `/mnt/usb1`, `/media`, `/run/media`).
-   - `UsbMountWatcher` tracks mount, unmount, and device-swap transitions cleanly across both Mazda Gen-1 USB ports.
+   - `UsbMountWatcher` collapses ALL `/proc/mounts` lines into the topmost VFS mount per path *before* filtering (so an internal flash/tmpfs over-mount strictly evicts any shadowed USB entry), fails closed if `/proc/mounts` exceeds `MAX_PROC_MOUNTS_BYTES` or `MAX_MOUNT_LINES`, and tracks both Mazda Gen-1 USB ports cleanly.
+   - `ScannerConfig::mazda_default()` enables `require_distinct_mount_dev = true`, verifying `root st_dev != parent st_dev` on Unix so unmounted mountpoints on rootfs are never indexed.
 
 2. **Bounded, Symlink- & TOCTOU-Safe Traversal (`scan_mount_root`, `open_file_nofollow_regular`):**
    - Hard ceilings protect the 1 GiB CMU from adversarial USB sticks: `MAX_DEPTH_HARD_CAP = 16`, `MAX_DIRS_HARD_CAP = 4_096`, `MAX_ENTRIES_PER_DIR = 4_096`, `MAX_TRACKS_HARD_CAP = 10_000`, `MAX_FILE_BYTES_HARD_CAP = 2 GiB`.
@@ -63,7 +64,7 @@ All tag strings pass through `sanitize_tag_string`, stripping control characters
 
 - **Streaming Decoder (`WavPcmSource` & `PcmSourceFactory`):**
   - Streams WAV files in 20 ms chunks (`DEFAULT_CHUNK_FRAMES = 960` stereo frames @ 48 kHz) supporting 8/16/24/32-bit PCM, IEEE 32-bit float (sanitizing `NaN`/`Inf` to `0`), and `WAVE_FORMAT_EXTENSIBLE`, mono or stereo, with sample-accurate `seek_ms`.
-  - `BuiltinWavDecoder` re-verifies `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` at playback open time to close scan-to-play symlink TOCTOU races.
+  - `BuiltinWavDecoder` enforces the full `ScannerConfig` policy at playback open time (`open_audio_file_within_config`: allowed prefixes, intermediate directory `O_NOFOLLOW`, distinct mount device boundary, same `st_dev`, and `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`) to close scan-to-play symlink/TOCTOU races.
   - Custom codecs (e.g., streaming FLAC/MP3 decoders) plug cleanly into `PcmSourceFactory`; tests use `StaticPcmSource`.
 - **Zero-Alloc Resampler (`ResamplingPcmStage`):**
   - Native 48 kHz tracks take a zero-copy fast path.
@@ -75,7 +76,7 @@ All tag strings pass through `sanitize_tag_string`, stripping control characters
   - Guarantees finite output in `0.0..=1.0`, converging smoothly to `0.0` via `decay_to_silence()` when paused, and reporting `None` in `PlaybackSnapshot.rms_level` when stopped or yielded to projection.
 - **ALSA Output Sink (`AudioOutSink`, `AlsaPipeSink`, `MockAudioSink`):**
   - `AlsaConfig::validate_device` prevents `aplay` argument injection (rejects leading `-`, shell/control characters, or `> 64`-byte names).
-  - `AlsaPipeSink` spawns `aplay -q -D <device> -t raw -f S16_LE -c 2 -r 48000` directly (never a shell), writes bounded `<= 8 KiB` chunks, and reaps child processes deterministically on `pause()`, `flush()`, `close()`, and `Drop` (zero zombies).
+  - `AlsaPipeSink` spawns `/usr/bin/aplay` (or `/bin/aplay`, never untrusted `PATH` lookup) directly with clamped timing (`buffer_time_us >= 2 * period_time_us`), writes bounded `<= 8 KiB` chunks, respawns seamlessly on `flush()` when open (preserving live playback across seek & smart `prev_track`), and reaps child processes deterministically on `pause()`, `close()`, and `Drop` (zero zombies).
 
 ---
 

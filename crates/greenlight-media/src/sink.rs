@@ -62,6 +62,14 @@ impl AlsaConfig {
         }
     }
 
+    /// Return clamped `(period_time_us, buffer_time_us)` guaranteeing `buffer_time_us >= 2 * period_time_us`.
+    pub fn effective_timing_us(&self) -> (u32, u32) {
+        let period_us = self.period_time_us.clamp(5_000, 200_000);
+        let min_buffer_us = period_us.saturating_mul(2);
+        let buffer_us = self.buffer_time_us.clamp(min_buffer_us, 500_000);
+        (period_us, buffer_us)
+    }
+
     /// Validate ALSA device identifier against argument injection and illegal characters.
     pub fn validate_device(device: &str) -> io::Result<()> {
         if device.is_empty() || device.len() > MAX_ALSA_DEVICE_LEN {
@@ -90,9 +98,14 @@ impl AlsaConfig {
     }
 }
 
+/// Explicit absolute candidate paths for `aplay` (never searches untrusted `PATH`).
+const APLAY_BINARY_CANDIDATES: &[&str] = &["/usr/bin/aplay", "/bin/aplay"];
+
 /// Production ALSA raw PCM pipe sink streaming 48 kHz S16_LE stereo into `aplay`.
 pub struct AlsaPipeSink {
     config: AlsaConfig,
+    active_sample_rate: u32,
+    active_channels: u8,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     byte_buf: Vec<u8>,
@@ -103,6 +116,8 @@ impl AlsaPipeSink {
         AlsaConfig::validate_device(&config.device)?;
         Ok(Self {
             config,
+            active_sample_rate: TARGET_SAMPLE_RATE_HZ,
+            active_channels: TARGET_CHANNELS,
             child: None,
             stdin: None,
             byte_buf: Vec::with_capacity(960 * 4),
@@ -130,8 +145,9 @@ impl AlsaPipeSink {
     fn spawn_aplay(&self, sample_rate_hz: u32, channels: u8) -> io::Result<Child> {
         let rate_str = sample_rate_hz.to_string();
         let ch_str = channels.to_string();
-        let period_str = self.config.period_time_us.clamp(5_000, 200_000).to_string();
-        let buffer_str = self.config.buffer_time_us.clamp(20_000, 500_000).to_string();
+        let (period_us, buffer_us) = self.config.effective_timing_us();
+        let period_str = period_us.to_string();
+        let buffer_str = buffer_us.to_string();
 
         let args = [
             "-q",
@@ -151,24 +167,28 @@ impl AlsaPipeSink {
             buffer_str.as_str(),
         ];
 
-        Command::new("/usr/bin/aplay")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .or_else(|err| {
-                if err.kind() == io::ErrorKind::NotFound {
-                    Command::new("aplay")
-                        .args(args)
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                } else {
-                    Err(err)
+        let mut last_err = None;
+        for bin in APLAY_BINARY_CANDIDATES {
+            match Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => return Ok(child),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    last_err = Some(err);
                 }
-            })
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "aplay binary not found at /usr/bin/aplay or /bin/aplay",
+            )
+        }))
     }
 }
 
@@ -190,6 +210,8 @@ impl AudioOutSink for AlsaPipeSink {
             let _ = child.wait();
             io::Error::other("aplay stdin pipe unavailable")
         })?;
+        self.active_sample_rate = sample_rate_hz;
+        self.active_channels = channels;
         self.child = Some(child);
         self.stdin = Some(stdin);
         Ok(())
@@ -230,8 +252,13 @@ impl AudioOutSink for AlsaPipeSink {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.terminate_child(true);
-        Ok(())
+        // Drop queued PCM in `aplay` and immediately respawn if open so subsequent
+        // `write_interleaved_i16` calls after seek / smart-prev continue seamlessly.
+        if self.is_open() {
+            self.open(self.active_sample_rate, self.active_channels)
+        } else {
+            Ok(())
+        }
     }
 
     fn close(&mut self) -> io::Result<()> {
@@ -266,6 +293,7 @@ pub struct MockAudioSink {
     captured: VecDeque<i16>,
     inject_open_error: Option<io::ErrorKind>,
     inject_write_error: Option<io::ErrorKind>,
+    inject_flush_error: Option<io::ErrorKind>,
 }
 
 impl Default for MockAudioSink {
@@ -290,6 +318,7 @@ impl MockAudioSink {
             captured: VecDeque::new(),
             inject_open_error: None,
             inject_write_error: None,
+            inject_flush_error: None,
         }
     }
 
@@ -299,6 +328,10 @@ impl MockAudioSink {
 
     pub fn inject_next_write_error(&mut self, kind: io::ErrorKind) {
         self.inject_write_error = Some(kind);
+    }
+
+    pub fn inject_next_flush_error(&mut self, kind: io::ErrorKind) {
+        self.inject_flush_error = Some(kind);
     }
 
     pub fn sample_rate_hz(&self) -> u32 {
@@ -405,6 +438,10 @@ impl AudioOutSink for MockAudioSink {
 
     fn flush(&mut self) -> io::Result<()> {
         self.flush_count += 1;
+        if let Some(kind) = self.inject_flush_error.take() {
+            self.is_open = false;
+            return Err(io::Error::new(kind, "injected mock sink flush error"));
+        }
         Ok(())
     }
 

@@ -18,6 +18,7 @@ use crate::pcm::{
     DEFAULT_CHUNK_FRAMES, TARGET_CHANNELS, TARGET_SAMPLE_RATE_HZ,
 };
 use crate::rms::{RmsConfig, SilkRmsAnalyzer};
+use crate::scanner::ScannerConfig;
 use crate::sink::AudioOutSink;
 use greenlight_hal::{AudioCommand, AudioStream, CarCommand};
 use serde::{Deserialize, Serialize};
@@ -249,7 +250,15 @@ pub struct PlaybackController<S: AudioOutSink, F: PcmSourceFactory = BuiltinWavD
 
 impl<S: AudioOutSink> PlaybackController<S, BuiltinWavDecoder> {
     pub fn with_builtin_wav(sink: S) -> Self {
-        Self::new(sink, BuiltinWavDecoder, RmsConfig::default())
+        Self::new(sink, BuiltinWavDecoder::default(), RmsConfig::default())
+    }
+
+    pub fn with_builtin_wav_config(sink: S, scanner_config: ScannerConfig) -> Self {
+        Self::new(
+            sink,
+            BuiltinWavDecoder::with_config(scanner_config),
+            RmsConfig::default(),
+        )
     }
 }
 
@@ -482,8 +491,11 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
             && stage.position_ms() > SMART_PREV_RESTART_MS
         {
             stage.seek_ms(0).map_err(MediaError::Decoder)?;
-            if self.sink.is_open() {
-                let _ = self.sink.flush();
+            if self.sink.is_open()
+                && let Err(err) = self.sink.flush()
+            {
+                self.abort_playback_and_release_focus();
+                return Err(MediaError::Sink(err));
             }
             return Ok(self.current_track_index());
         }
@@ -533,8 +545,11 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
             .as_mut()
             .ok_or(MediaError::EmptyLibrary)?;
         let pos = stage.seek_ms(target_ms).map_err(MediaError::Decoder)?;
-        if self.sink.is_open() {
-            let _ = self.sink.flush();
+        if self.sink.is_open()
+            && let Err(err) = self.sink.flush()
+        {
+            self.abort_playback_and_release_focus();
+            return Err(MediaError::Sink(err));
         }
         Ok(pos)
     }

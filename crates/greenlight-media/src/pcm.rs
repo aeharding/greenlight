@@ -11,10 +11,9 @@
 //!   touches the shared TLV320 hardware master DAC volume (preserving Nav/Alerts headroom).
 
 use crate::metadata::{AudioFormat, TrackMetadata};
-use crate::scanner::{open_file_nofollow_regular, OpenRejectReason, MAX_FILE_BYTES_HARD_CAP};
+use crate::scanner::{open_audio_file_within_config, OpenRejectReason, ScannerConfig};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Component;
 
 /// Native hardware DAC sample rate for Mazda Gen-1 TLV320AIC3106 (48 kHz).
 pub const TARGET_SAMPLE_RATE_HZ: u32 = 48_000;
@@ -128,8 +127,26 @@ impl<R: Read + Seek + Send> WavPcmSource<R> {
                     let ba = u16::from_le_bytes([fmt[12], fmt[13]]);
                     let bps = u16::from_le_bytes([fmt[14], fmt[15]]);
 
-                    // WAVE_FORMAT_EXTENSIBLE (0xFFFE): extract SubFormat tag from bytes 24..26.
-                    if fmt_tag == 0xFFFE && read_len >= 40 {
+                    // WAVE_FORMAT_EXTENSIBLE (0xFFFE): validate cbSize >= 22 and the 14-byte
+                    // KSDATAFORMAT_SUBTYPE GUID tail before extracting the 2-byte SubFormat tag.
+                    const KSDATAFORMAT_SUBTYPE_TAIL: [u8; 14] = [
+                        0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+                        0x9B, 0x71,
+                    ];
+                    if fmt_tag == 0xFFFE {
+                        if read_len < 40 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "truncated WAVE_FORMAT_EXTENSIBLE fmt chunk",
+                            ));
+                        }
+                        let cb_size = u16::from_le_bytes([fmt[16], fmt[17]]);
+                        if cb_size < 22 || fmt[26..40] != KSDATAFORMAT_SUBTYPE_TAIL {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "unsupported WAVE_FORMAT_EXTENSIBLE SubFormat GUID",
+                            ));
+                        }
                         fmt_tag = u16::from_le_bytes([fmt[24], fmt[25]]);
                     }
 
@@ -481,55 +498,62 @@ pub fn apply_duck_db_in_place(pcm: &mut [i16], duck_db: u8) {
     }
 }
 
-/// Built-in zero-dependency decoder factory opening WAV files safely with `O_NOFOLLOW`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct BuiltinWavDecoder;
+/// Built-in zero-dependency decoder factory opening WAV files safely under [`ScannerConfig`]
+/// (enforcing allowed USB mount prefixes, intermediate directory `O_NOFOLLOW`, distinct mount
+/// device boundary, and same-filesystem `st_dev` isolation).
+#[derive(Debug, Clone, Default)]
+pub struct BuiltinWavDecoder {
+    scanner_config: ScannerConfig,
+}
+
+impl BuiltinWavDecoder {
+    pub fn with_config(scanner_config: ScannerConfig) -> Self {
+        Self { scanner_config }
+    }
+
+    pub fn scanner_config(&self) -> &ScannerConfig {
+        &self.scanner_config
+    }
+}
 
 impl PcmSourceFactory for BuiltinWavDecoder {
     fn open(&self, track: &TrackMetadata) -> io::Result<Box<dyn PcmSource>> {
-        if track
-            .path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "refusing to open audio path containing '..' traversal",
-            ));
-        }
         match track.format {
             AudioFormat::Wav => {
-                let (file, file_len) = match open_file_nofollow_regular(
-                    &track.path,
-                    None,
-                    MAX_FILE_BYTES_HARD_CAP,
-                )? {
-                    Ok(pair) => pair,
-                    Err(OpenRejectReason::Symlink) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "refusing to open symlink audio path",
-                        ));
-                    }
-                    Err(OpenRejectReason::NonRegular) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "refusing to open non-regular audio path",
-                        ));
-                    }
-                    Err(OpenRejectReason::CrossDevice) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "audio path crossed filesystem boundary",
-                        ));
-                    }
-                    Err(OpenRejectReason::Oversized) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "audio file empty or exceeds maximum allowed size",
-                        ));
-                    }
-                };
+                let (file, file_len) =
+                    match open_audio_file_within_config(&track.path, &self.scanner_config)? {
+                        Ok(pair) => pair,
+                        Err(OpenRejectReason::Symlink) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "refusing to open symlink audio path",
+                            ));
+                        }
+                        Err(OpenRejectReason::NonRegular) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "refusing to open non-regular audio path",
+                            ));
+                        }
+                        Err(OpenRejectReason::CrossDevice) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "audio path crossed filesystem boundary",
+                            ));
+                        }
+                        Err(OpenRejectReason::Empty) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "audio file is empty",
+                            ));
+                        }
+                        Err(OpenRejectReason::Oversized) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "audio file exceeds maximum allowed size",
+                            ));
+                        }
+                    };
                 let src: WavPcmSource<File> = WavPcmSource::new(file, file_len)?;
                 Ok(Box::new(src))
             }

@@ -138,7 +138,11 @@ fn build_wav_custom(
         fmt_payload.extend_from_slice(&22u16.to_le_bytes()); // cbSize
         fmt_payload.extend_from_slice(&bits_per_sample.to_le_bytes()); // validBits
         fmt_payload.extend_from_slice(&3u32.to_le_bytes()); // channelMask
-        let mut guid = [0u8; 16];
+        // KSDATAFORMAT_SUBTYPE_PCM / IEEE_FLOAT canonical 16-byte GUID
+        let mut guid = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
         guid[0..2].copy_from_slice(&sub.to_le_bytes());
         fmt_payload.extend_from_slice(&guid);
     }
@@ -433,19 +437,55 @@ fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
         assert!(report.skipped_non_regular >= 1);
     }
 
-    // Verify BuiltinWavDecoder returns Unsupported cleanly for FLAC metadata tracks
-    let dec = BuiltinWavDecoder;
+    // Verify BuiltinWavDecoder::default() (production config) rejects host temp paths (P0-4)
+    let prod_dec = BuiltinWavDecoder::default();
+    let out_of_prefix_err = prod_dec
+        .open(&report.tracks[1])
+        .err()
+        .expect("production BuiltinWavDecoder must reject host temp path");
+    assert_eq!(out_of_prefix_err.kind(), io::ErrorKind::PermissionDenied);
+
+    // Verify BuiltinWavDecoder::with_config returns Unsupported cleanly for FLAC metadata tracks
+    let dec = BuiltinWavDecoder::with_config(ScannerConfig::for_test_root(&usb_root));
     let flac_err = dec.open(&report.tracks[0]).err().expect("FLAC decode should be Unsupported");
     assert_eq!(flac_err.kind(), io::ErrorKind::Unsupported);
 
-    // Verify BuiltinWavDecoder also blocks symlinked WAV files at playback time (TOCTOU defense)
+    // Verify BuiltinWavDecoder also blocks BOTH leaf symlinks and intermediate-dir symlinks (P0-4)
     #[cfg(unix)]
     {
         let mut sym_track = report.tracks[1].clone();
         sym_track.path = usb_root.join("escape.wav");
-        let sym_err = dec.open(&sym_track).err().expect("symlink WAV must fail");
+        let sym_err = dec.open(&sym_track).err().expect("leaf symlink WAV must fail");
         assert_eq!(sym_err.kind(), io::ErrorKind::PermissionDenied);
+
+        let mut inter_track = report.tracks[1].clone();
+        inter_track.path = usb_root.join("escape_dir/secret.wav");
+        let inter_err = dec
+            .open(&inter_track)
+            .err()
+            .expect("intermediate-dir symlink WAV must fail");
+        assert_eq!(inter_err.kind(), io::ErrorKind::PermissionDenied);
     }
+
+    // Verify P1-1 require_distinct_mount_dev rejects a non-mounted host directory sharing parent st_dev
+    #[cfg(unix)]
+    {
+        let mut distinct_cfg = ScannerConfig::for_test_root(&usb_root);
+        distinct_cfg.require_distinct_mount_dev = true;
+        let distinct_err = scan_mount_root(&usb_root, &distinct_cfg).unwrap_err();
+        assert_eq!(distinct_err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    // Verify P2-3: 0-byte audio file reports OpenRejectReason::Empty & skipped_empty
+    let empty_wav = usb_root.join("zero.wav");
+    fs::write(&empty_wav, b"").unwrap();
+    assert_eq!(
+        open_file_nofollow_regular(&empty_wav, None, 1024 * 1024).unwrap().unwrap_err(),
+        OpenRejectReason::Empty
+    );
+    let report_with_empty = scan_mount_root(&usb_root, &cfg).unwrap();
+    assert_eq!(report_with_empty.skipped_empty, 1);
+    assert_eq!(report_with_empty.skipped_oversized, 0);
 
     // Verify max_tracks hard cap truncates cleanly
     let mut capped_cfg = ScannerConfig::for_test_root(&usb_root);
@@ -819,7 +859,10 @@ fn test_playback_controller_full_automotive_lifecycle() {
     let report_a = scan_mount_root(&usb_a, &ScannerConfig::for_test_root(&usb_a)).unwrap();
     let report_b = scan_mount_root(&usb_b, &ScannerConfig::for_test_root(&usb_b)).unwrap();
 
-    let mut ctrl = PlaybackController::with_builtin_wav(MockAudioSink::default());
+    let mut ctrl = PlaybackController::with_builtin_wav_config(
+        MockAudioSink::default(),
+        ScannerConfig::for_test_roots([usb_a.clone(), usb_b.clone()]),
+    );
     ctrl.upsert_mount_tracks(usb_a.clone(), report_a.tracks);
     ctrl.upsert_mount_tracks(usb_b.clone(), report_b.tracks);
     assert_eq!(ctrl.library().len(), 3);
@@ -1015,4 +1058,140 @@ fn test_transport_smart_prev_repeat_shuffle_eof_and_sink_fault_recovery() {
     // Clean recovery after transient ALSA fault
     ctrl.play().unwrap();
     assert!(matches!(ctrl.pump_chunk().unwrap(), PumpOutcome::Rendered { .. }));
+
+    // P0-1 regression: seek_ms() and >3s smart prev_track() keep sink open and keep rendering;
+    // flush errors propagate fail-closed and release focus without leaking!
+    assert_eq!(ctrl.seek_ms(4_100).unwrap(), 4_100);
+    assert!(ctrl.sink().is_open());
+    assert!(matches!(ctrl.pump_chunk().unwrap(), PumpOutcome::Rendered { .. }));
+    assert_eq!(ctrl.prev_track().unwrap(), Some(3)); // restarted >3s track cleanly
+    assert!(ctrl.sink().is_open());
+    assert!(matches!(ctrl.pump_chunk().unwrap(), PumpOutcome::Rendered { .. }));
+
+    ctrl.drain_hal_commands();
+    ctrl.sink_mut().inject_next_flush_error(io::ErrorKind::BrokenPipe);
+    assert!(matches!(ctrl.seek_ms(1_000), Err(MediaError::Sink(_))));
+    assert_eq!(ctrl.state(), PlaybackState::Stopped);
+    assert_eq!(ctrl.focus_state(), MediaFocusState::Idle);
+    assert_eq!(
+        ctrl.drain_hal_commands(),
+        vec![CarCommand::Audio(AudioCommand::ReleaseFocus { stream: AudioStream::Media })]
+    );
+}
+
+#[test]
+fn test_audit_regressions_p0_2_armv7_overflow_p0_3_shadow_mounts_p1_3_p2_1_p2_2() {
+    // 1) P0-2: 32-bit ARMv7 usize wraparound vectors in FLAC VORBIS_COMMENT & WAV LIST/INFO
+    // FLAC with vendor_len = u32::MAX - 6 (0xFFFF_FFF9): 4 + vendor_len = 0xFFFF_FFFD on 32-bit!
+    let mut flac_wrap = Vec::from(&b"fLaC"[..]);
+    let mut vc_bad = Vec::new();
+    vc_bad.extend_from_slice(&(u32::MAX - 6).to_le_bytes()); // vendor_len
+    vc_bad.extend_from_slice(&[0u8; 16]);
+    flac_wrap.push(0x84); // is_last | VORBIS_COMMENT
+    flac_wrap.extend_from_slice(&[0, 0, vc_bad.len() as u8]);
+    flac_wrap.extend_from_slice(&vc_bad);
+    let mut cur = Cursor::new(flac_wrap.as_slice());
+    let flac_meta = parse_metadata_from_reader(
+        &mut cur,
+        Path::new("/mnt/usb/wrap.flac"),
+        flac_wrap.len() as u64,
+    )
+    .expect("32-bit wraparound vendor_len must not panic");
+    assert_eq!(flac_meta.title, "wrap");
+
+    // WAV LIST/INFO with subchunk len = u32::MAX - 15 (0xFFFF_FFF0): 8 + len = 0xFFFF_FFF8 on 32-bit!
+    let mut info_bad = Vec::from(&b"INFO"[..]);
+    info_bad.extend_from_slice(b"INAM");
+    info_bad.extend_from_slice(&(u32::MAX - 15).to_le_bytes());
+    info_bad.extend_from_slice(b"SafeTitle\0");
+    let mut wav_wrap = Vec::new();
+    wav_wrap.extend_from_slice(b"RIFF");
+    wav_wrap.extend_from_slice(&((4 + 8 + info_bad.len()) as u32).to_le_bytes());
+    wav_wrap.extend_from_slice(b"WAVE");
+    wav_wrap.extend_from_slice(b"LIST");
+    wav_wrap.extend_from_slice(&(info_bad.len() as u32).to_le_bytes());
+    wav_wrap.extend_from_slice(&info_bad);
+    let mut cur_w = Cursor::new(wav_wrap.as_slice());
+    let wav_meta = parse_metadata_from_reader(
+        &mut cur_w,
+        Path::new("/mnt/usb/wrap.wav"),
+        wav_wrap.len() as u64,
+    )
+    .expect("32-bit wraparound LIST/INFO subchunk must not panic");
+    assert_eq!(wav_meta.title, "SafeTitle");
+
+    // 2) P0-3: Over-mount shadowing (/dev/mmcblk0p1 over /dev/sda1 on /mnt/usb0) MUST evict!
+    let mut watcher = UsbMountWatcher::new(ScannerConfig::mazda_default());
+    let d1 = watcher.reconcile_proc_mounts("/dev/sda1 /mnt/usb0 vfat ro 0 0\n");
+    assert_eq!(d1.active.len(), 1);
+    assert_eq!(d1.mounted.len(), 1);
+
+    // Internal eMMC over-mounts the exact same mount_point /mnt/usb0 later in /proc/mounts
+    let shadowed = "\
+/dev/sda1 /mnt/usb0 vfat ro 0 0
+/dev/mmcblk0p1 /mnt/usb0 ext4 rw 0 0
+";
+    let d2 = watcher.reconcile_proc_mounts(shadowed);
+    assert!(d2.active.is_empty(), "shadowed /mnt/usb0 MUST be evicted");
+    assert_eq!(d2.unmounted.len(), 1);
+    assert_eq!(d2.unmounted[0].device, "/dev/sda1");
+
+    // Strict /proc/mounts line limit must fail closed (never silently drop trailing shadow mounts)
+    let mut many_lines = String::new();
+    for i in 0..300 {
+        many_lines.push_str(&format!("tmpfs /tmp/m{i} tmpfs rw 0 0\n"));
+    }
+    let trunc_err = watcher.reconcile_proc_mounts_strict(&many_lines).unwrap_err();
+    assert_eq!(trunc_err.kind(), io::ErrorKind::InvalidData);
+
+    // 3) P1-3: AlsaConfig timing guarantees buffer_time_us >= 2 * period_time_us
+    let cfg_timing = AlsaConfig {
+        device: "hw:0,0".into(),
+        period_time_us: 200_000,
+        buffer_time_us: 20_000,
+    };
+    let (p_us, b_us) = cfg_timing.effective_timing_us();
+    assert_eq!(p_us, 200_000);
+    assert_eq!(b_us, 400_000);
+    // Closed AlsaPipeSink::flush() is a clean no-op
+    let mut closed_sink = AlsaPipeSink::new(cfg_timing).unwrap();
+    assert!(!closed_sink.is_open());
+    closed_sink.flush().unwrap();
+    assert!(!closed_sink.is_open());
+
+    // 4) P2-1: WAVE_FORMAT_EXTENSIBLE with bogus custom GUID tail MUST be rejected
+    let mut bad_ext = build_wav_custom(0xFFFE, 48_000, 1, 24, Some(1), &[0, 0, 0]);
+    // Corrupt one byte of the 14-byte KSDATAFORMAT_SUBTYPE GUID tail (starts at 12+8+26 = 46)
+    bad_ext[48] ^= 0xFF;
+    let ext_err = WavPcmSource::new(Cursor::new(bad_ext.as_slice()), bad_ext.len() as u64)
+        .err()
+        .expect("non-KSDATAFORMAT custom GUID must be rejected");
+    assert_eq!(ext_err.kind(), io::ErrorKind::InvalidData);
+
+    // 5) P2-2: ID3v2.4 frame-level unsynchronisation (0xFF 0x00 -> 0xFF) preserves UTF-16LE BOM
+    let mut unsync_body = vec![1u8, 0xFF, 0x00, 0xFE]; // UTF-16LE BOM with unsync 0x00 after 0xFF
+    for u in "Zoom".encode_utf16() {
+        unsync_body.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut frame = Vec::new();
+    frame.extend_from_slice(b"TIT2");
+    frame.extend_from_slice(&encode_synchsafe(unsync_body.len() as u32));
+    frame.extend_from_slice(&[0x00, 0x02]); // ID3v2.4 frame-level unsynchronisation flag
+    frame.extend_from_slice(&unsync_body);
+
+    let mut mp3_unsync = Vec::new();
+    mp3_unsync.extend_from_slice(b"ID3");
+    mp3_unsync.extend_from_slice(&[4, 0, 0]);
+    mp3_unsync.extend_from_slice(&encode_synchsafe(frame.len() as u32));
+    mp3_unsync.extend_from_slice(&frame);
+    mp3_unsync.extend_from_slice(&build_mpeg1_l3_frame_44k_128k_with_xing(None));
+
+    let mut cur_u = Cursor::new(mp3_unsync.as_slice());
+    let mu = parse_metadata_from_reader(
+        &mut cur_u,
+        Path::new("/mnt/usb/unsync.mp3"),
+        mp3_unsync.len() as u64,
+    )
+    .expect("ID3v2.4 unsynchronised UTF-16 frame must decode cleanly");
+    assert_eq!(mu.title, "Zoom");
 }

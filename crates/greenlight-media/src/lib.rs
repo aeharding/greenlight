@@ -37,11 +37,11 @@ pub use player::{
 };
 pub use rms::{RmsConfig, SilkRmsAnalyzer};
 pub use scanner::{
-    is_forbidden_internal_device, is_safe_removable_usb_mount, open_file_nofollow_regular,
-    parse_proc_mounts, scan_mount_root, MountDelta, MountEntry, OpenRejectReason, ScanReport,
-    ScannerConfig, UsbMountWatcher, DEFAULT_ALLOWED_MOUNT_PREFIXES, MAX_DEPTH_HARD_CAP,
-    MAX_DIRS_HARD_CAP, MAX_ENTRIES_PER_DIR, MAX_FILE_BYTES_HARD_CAP, MAX_MOUNT_LINES,
-    MAX_PROC_MOUNTS_BYTES, MAX_TRACKS_HARD_CAP,
+    is_forbidden_internal_device, is_safe_removable_usb_mount, open_audio_file_within_config,
+    open_file_nofollow_regular, parse_proc_mounts, scan_mount_root, MountDelta, MountEntry,
+    OpenRejectReason, ScanReport, ScannerConfig, UsbMountWatcher, DEFAULT_ALLOWED_MOUNT_PREFIXES,
+    MAX_DEPTH_HARD_CAP, MAX_DIRS_HARD_CAP, MAX_ENTRIES_PER_DIR, MAX_FILE_BYTES_HARD_CAP,
+    MAX_MOUNT_LINES, MAX_PROC_MOUNTS_BYTES, MAX_TRACKS_HARD_CAP,
 };
 pub use sink::{
     AlsaConfig, AlsaPipeSink, AudioOutSink, MockAudioSink, DEFAULT_MOCK_CAPTURE_CAPACITY,

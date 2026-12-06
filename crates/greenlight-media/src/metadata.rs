@@ -242,7 +242,7 @@ fn parse_wav<R: Read + Seek>(r: &mut R, file_len: u64) -> io::Result<ParsedField
     let mut pos = 12u64;
 
     for _ in 0..MAX_RIFF_CHUNKS {
-        if pos + 8 > file_len {
+        if pos.checked_add(8).is_none_or(|e| e > file_len) {
             break;
         }
         r.seek(SeekFrom::Start(pos))?;
@@ -308,10 +308,12 @@ fn parse_wav<R: Read + Seek>(r: &mut R, file_len: u64) -> io::Result<ParsedField
 fn parse_wav_info_subchunks(info: &[u8], fields: &mut ParsedFields) {
     let mut off = 0usize;
     let mut count = 0usize;
-    while off + 8 <= info.len() && count < 64 {
+    while off.checked_add(8).is_some_and(|e| e <= info.len()) && count < 64 {
         count += 1;
         let id = &info[off..off + 4];
-        let len = u32::from_le_bytes([info[off + 4], info[off + 5], info[off + 6], info[off + 7]]) as usize;
+        let len =
+            u32::from_le_bytes([info[off + 4], info[off + 5], info[off + 6], info[off + 7]])
+                as usize;
         off += 8;
         let end = off.saturating_add(len).min(info.len());
         let text = decode_latin1_or_utf8(&info[off..end]);
@@ -327,6 +329,9 @@ fn parse_wav_info_subchunks(info: &[u8], fields: &mut ParsedFields) {
         let Some(next) = off.checked_add(step) else {
             break;
         };
+        if next > info.len() {
+            break;
+        }
         off = next;
     }
 }
@@ -344,7 +349,7 @@ fn parse_flac<R: Read + Seek>(r: &mut R, file_len: u64) -> io::Result<ParsedFiel
 
     let mut pos = 4u64;
     for _ in 0..MAX_FLAC_BLOCKS {
-        if pos + 4 > file_len {
+        if pos.checked_add(4).is_none_or(|e| e > file_len) {
             break;
         }
         r.seek(SeekFrom::Start(pos))?;
@@ -425,21 +430,27 @@ fn parse_vorbis_comments(data: &[u8], fields: &mut ParsedFields) {
     let Some(mut pos) = 4usize.checked_add(vendor_len) else {
         return;
     };
-    if pos + 4 > data.len() {
+    let Some(count_end) = pos.checked_add(4) else {
+        return;
+    };
+    if count_end > data.len() {
         return;
     }
     let count =
         (u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize)
             .min(MAX_VORBIS_COMMENTS);
-    pos += 4;
+    pos = count_end;
 
     for _ in 0..count {
-        if pos + 4 > data.len() {
+        let Some(len_end) = pos.checked_add(4) else {
+            break;
+        };
+        if len_end > data.len() {
             break;
         }
         let len =
             u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
+        pos = len_end;
         let Some(end) = pos.checked_add(len) else {
             break;
         };
@@ -500,7 +511,10 @@ fn parse_mp3<R: Read + Seek>(r: &mut R, file_len: u64) -> io::Result<ParsedField
             let mut pos = 10u64;
 
             // Skip optional ID3v2.3/v2.4 extended header
-            if (flags & 0x40) != 0 && ver_major >= 3 && pos + 4 <= tag_end {
+            if (flags & 0x40) != 0
+                && ver_major >= 3
+                && pos.checked_add(4).is_some_and(|e| e <= tag_end)
+            {
                 r.seek(SeekFrom::Start(pos))?;
                 let mut ex = [0u8; 4];
                 if read_exact_bounded(r, &mut ex, &mut budget)? {
@@ -513,7 +527,8 @@ fn parse_mp3<R: Read + Seek>(r: &mut R, file_len: u64) -> io::Result<ParsedField
                 }
             }
 
-            parse_id3v2_frames(r, ver_major, pos, tag_end, &mut budget, &mut fields)?;
+            let tag_unsync = (flags & 0x80) != 0;
+            parse_id3v2_frames(r, ver_major, tag_unsync, pos, tag_end, &mut budget, &mut fields)?;
         }
     }
 
@@ -568,9 +583,24 @@ fn parse_mp3<R: Read + Seek>(r: &mut R, file_len: u64) -> io::Result<ParsedField
     Ok(fields)
 }
 
+fn deunsync_id3(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        out.push(raw[i]);
+        if raw[i] == 0xFF && i + 1 < raw.len() && raw[i + 1] == 0x00 {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 fn parse_id3v2_frames<R: Read + Seek>(
     r: &mut R,
     ver_major: u8,
+    tag_unsync: bool,
     mut pos: u64,
     tag_end: u64,
     budget: &mut usize,
@@ -579,7 +609,7 @@ fn parse_id3v2_frames<R: Read + Seek>(
     let hdr_size = if ver_major == 2 { 6u64 } else { 10u64 };
 
     for _ in 0..MAX_ID3_FRAMES {
-        if pos + hdr_size > tag_end {
+        if pos.checked_add(hdr_size).is_none_or(|e| e > tag_end) {
             break;
         }
         r.seek(SeekFrom::Start(pos))?;
@@ -642,6 +672,7 @@ fn parse_id3v2_frames<R: Read + Seek>(
             false
         };
         let has_v24_dli = ver_major == 4 && (fhdr[9] & 0x01) != 0;
+        let frame_unsync = tag_unsync || (ver_major == 4 && (fhdr[9] & 0x02) != 0);
 
         if is_target_text
             && !skip_encoded_frame
@@ -652,10 +683,17 @@ fn parse_id3v2_frames<R: Read + Seek>(
             if sz <= *budget {
                 let mut fbuf = vec![0u8; sz];
                 if read_exact_bounded(r, &mut fbuf, budget)? {
-                    let text_slice = if has_v24_dli && fbuf.len() > 4 {
-                        &fbuf[4..]
+                    let clean_buf;
+                    let payload: &[u8] = if frame_unsync {
+                        clean_buf = deunsync_id3(&fbuf);
+                        &clean_buf
                     } else {
-                        &fbuf[..]
+                        &fbuf
+                    };
+                    let text_slice = if has_v24_dli && payload.len() > 4 {
+                        &payload[4..]
+                    } else {
+                        payload
                     };
                     let decoded = decode_id3_text(text_slice);
                     match frame_id {
