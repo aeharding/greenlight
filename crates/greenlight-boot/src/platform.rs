@@ -193,6 +193,10 @@ pub struct PlatformConfig {
     pub dev_mem_path: PathBuf,
     /// Physical base offset mapped in `dev_mem_path` (default `PHYS_TRAMP = 0x37ff0000`).
     pub dev_mem_phys_offset: u64,
+    /// Sysfs CPU topology directory scanned for secondary-CPU hotplug offline (`cpu[1..N]/online`)
+    /// prior to `SYS_init_module` so secondary cores exit Cortex-A9 SCU coherency cleanly before
+    /// `oc_kexec_jump.ko` asserts `SRC_SCR.CORE1_ENABLE = 0`.
+    pub cpu_sysfs_dir: PathBuf,
 }
 
 impl Default for PlatformConfig {
@@ -218,6 +222,7 @@ impl Default for PlatformConfig {
             proc_mounts_path: PathBuf::from("/proc/mounts"),
             dev_mem_path: PathBuf::from("/dev/mem"),
             dev_mem_phys_offset: PHYS_TRAMP,
+            cpu_sysfs_dir: PathBuf::from("/sys/devices/system/cpu"),
         }
     }
 }
@@ -572,6 +577,290 @@ pub fn restore_mounts_with_ops(
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// Parse a sysfs CPU directory name (`"cpu1"`, `"cpu2"`, ...) into a secondary CPU ID (`>= 1`).
+/// Always returns `None` for `"cpu0"` (boot CPU) and non-numeric entries (`"cpufreq"`, `"cpuidle"`).
+pub fn parse_secondary_cpu_id(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("cpu")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id = digits.parse::<u32>().ok()?;
+    (id > 0).then_some(id)
+}
+
+/// Discover all secondary CPU `online` sysfs paths (`cpu1/online`, `cpu2/online`, ...) under
+/// `cpu_sysfs_dir`, sorted ascending by CPU ID. Never includes `cpu0`.
+pub fn discover_secondary_cpu_online_paths(cpu_sysfs_dir: &Path) -> Vec<(u32, PathBuf)> {
+    let Ok(entries) = fs::read_dir(cpu_sysfs_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(cpu_id) = parse_secondary_cpu_id(name_str) else {
+            continue;
+        };
+        let cpu_dir = entry.path();
+        let Ok(dir_meta) = fs::symlink_metadata(&cpu_dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            continue;
+        }
+        let online_path = cpu_dir.join("online");
+        if fs::symlink_metadata(&online_path).is_ok() {
+            found.push((cpu_id, online_path));
+        }
+    }
+    found.sort_by_key(|(cpu_id, _)| *cpu_id);
+    found
+}
+
+/// Read a sysfs `cpu<N>/online` attribute (`"0"` or `"1"`) safely (`O_NOFOLLOW | O_CLOEXEC`).
+fn read_sysfs_cpu_online(path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let mut raw = String::new();
+    file.take(17).read_to_string(&mut raw)?;
+    if raw.len() > 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds 16-byte limit", path.display()),
+        ));
+    }
+    match raw.trim() {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected cpu online value {other:?} in {}", path.display()),
+        )),
+    }
+}
+
+/// Write `"0\n"` or `"1\n"` to an existing sysfs `cpu<N>/online` attribute (`O_NOFOLLOW | O_CLOEXEC`,
+/// never `O_CREAT`).
+fn write_sysfs_cpu_online(path: &Path, online: bool) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    file.write_all(if online { b"1\n" } else { b"0\n" })
+}
+
+/// RAII guard that cleanly offlines secondary CPUs (`cpu[1..N]/online <- 0`) before soft-kexec
+/// and automatically restores every offlined CPU back online (`1`) in reverse order on drop
+/// (e.g., if `SYS_init_module` returns an error and we fall through to stock Mazda Connect).
+#[derive(Debug)]
+pub struct SecondaryCpuOfflineGuard {
+    offlined_paths: Vec<PathBuf>,
+}
+
+impl SecondaryCpuOfflineGuard {
+    const MAX_RETRIES: usize = 5;
+    const RETRY_DELAY_MS: u64 = 20;
+
+    /// Offline all currently-online secondary CPUs under `cpu_sysfs_dir`.
+    ///
+    /// - CPUs already reading `"0"` are untouched (and not re-onlined on rollback).
+    /// - Transient `EBUSY`/`EAGAIN`/`EINTR` writes are retried briefly (up to 5 tries).
+    /// - `ENOSYS`/`EOPNOTSUPP` (kernel without hotplug for that CPU) logs a warning and continues.
+    /// - Any other error (symlink `ELOOP`, permission denied, readback staying `"1"`) fails closed
+    ///   and immediately restores any CPUs already offlined via `Drop`.
+    pub fn offline_all(cpu_sysfs_dir: &Path) -> Result<Self, PlatformError> {
+        let mut guard = Self {
+            offlined_paths: Vec::new(),
+        };
+
+        for (cpu_id, online_path) in discover_secondary_cpu_online_paths(cpu_sysfs_dir) {
+            let is_online = match read_sysfs_cpu_online(&online_path) {
+                Ok(v) => v,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(PlatformError::KexecFailed(format!(
+                        "failed reading cpu{cpu_id} online state ({}): {e}",
+                        online_path.display()
+                    )));
+                }
+            };
+            if !is_online {
+                continue;
+            }
+
+            let mut succeeded = false;
+            let mut unsupported = false;
+            let mut last_err = String::new();
+            let mut recorded_for_rollback = false;
+
+            for attempt in 0..Self::MAX_RETRIES {
+                match write_sysfs_cpu_online(&online_path, false) {
+                    Ok(()) => {
+                        if !recorded_for_rollback {
+                            guard.offlined_paths.push(online_path.clone());
+                            recorded_for_rollback = true;
+                        }
+                        match read_sysfs_cpu_online(&online_path) {
+                            Ok(false) => {
+                                succeeded = true;
+                                break;
+                            }
+                            Ok(true) => {
+                                last_err = format!(
+                                    "cpu{cpu_id} ({}) remained online after writing 0",
+                                    online_path.display()
+                                );
+                            }
+                            Err(e) => {
+                                last_err = format!(
+                                    "failed confirming cpu{cpu_id} offline ({}): {e}",
+                                    online_path.display()
+                                );
+                            }
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)
+                        ) =>
+                    {
+                        eprintln!(
+                            "WARN: kexec_load_module: cpu{cpu_id} hotplug offline unsupported ({e}); continuing pinned to CPU0"
+                        );
+                        unsupported = true;
+                        break;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::EBUSY) | Some(libc::EAGAIN) | Some(libc::EINTR)
+                        ) =>
+                    {
+                        last_err = format!(
+                            "transient error offlining cpu{cpu_id} ({}): {e}",
+                            online_path.display()
+                        );
+                    }
+                    Err(e) => {
+                        return Err(PlatformError::KexecFailed(format!(
+                            "failed to offline cpu{cpu_id} ({}): {e}",
+                            online_path.display()
+                        )));
+                    }
+                }
+                if attempt + 1 < Self::MAX_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis(Self::RETRY_DELAY_MS));
+                }
+            }
+
+            if !succeeded && !unsupported {
+                return Err(PlatformError::KexecFailed(last_err));
+            }
+        }
+
+        Ok(guard)
+    }
+
+    pub fn offlined_paths(&self) -> &[PathBuf] {
+        &self.offlined_paths
+    }
+}
+
+impl Drop for SecondaryCpuOfflineGuard {
+    fn drop(&mut self) {
+        for path in self.offlined_paths.drain(..).rev() {
+            let _ = write_sysfs_cpu_online(&path, true);
+        }
+    }
+}
+
+/// RAII guard that pins the calling thread strictly to CPU 0 (`sched_setaffinity`) before
+/// offlining secondary CPUs and invoking `SYS_init_module(oc_kexec_jump.ko)`.
+///
+/// Running `oc_kexec_jump.ko` on CPU 1 causes CPU 1 to stop CPU 0 via `smp_send_stop()` and
+/// then hardware-reset itself via `SRC_SCR.CORE1_ENABLE = 0`! On error rollback, `Drop`
+/// restores the previous CPU affinity mask cleanly.
+#[cfg(target_os = "linux")]
+struct Cpu0AffinityGuard {
+    prev_set: Option<libc::cpu_set_t>,
+}
+
+#[cfg(target_os = "linux")]
+impl Cpu0AffinityGuard {
+    fn pin_current_thread_to_cpu0() -> Result<Self, PlatformError> {
+        let mut prev_set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        let have_prev = unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut prev_set) == 0
+        };
+
+        let mut target_set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::CPU_ZERO(&mut target_set);
+            libc::CPU_SET(0, &mut target_set);
+        }
+
+        let rc = unsafe {
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &target_set)
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            return Err(PlatformError::KexecFailed(format!(
+                "sched_setaffinity(CPU0) failed (refusing unsafe non-CPU0 kexec): {err}"
+            )));
+        }
+
+        let guard = Self {
+            prev_set: have_prev.then_some(prev_set),
+        };
+
+        // Confirm migration onto CPU 0 completed (ARM EABI SYS_getcpu #345, Linux >= 2.6.19).
+        let cpu = unsafe { libc::sched_getcpu() };
+        if cpu > 0 {
+            return Err(PlatformError::KexecFailed(format!(
+                "thread remained on CPU {cpu} after sched_setaffinity(CPU0)"
+            )));
+        }
+
+        Ok(guard)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Cpu0AffinityGuard {
+    fn drop(&mut self) {
+        if let Some(ref prev) = self.prev_set {
+            unsafe {
+                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), prev);
+            }
+        }
     }
 }
 
@@ -1148,10 +1437,21 @@ impl ChainloadPlatform for LinuxPlatform {
             PlatformError::KexecFailed("module_params contains interior NUL".to_string())
         })?;
 
-        // Use SYS_init_module (ARM EABI #128), NOT SYS_finit_module (added in Linux 3.8),
-        // for full compatibility with stock Mazda Connect Linux 3.0.35!
-        // Note: Mazda Gen-1 v1 `oc_kexec.ko` embeds `zImage+dtb` via `.incbin` and reads
-        // bootargs from DTB `chosen/bootargs`; `req.module_params` forwards any CLI overrides.
+        // 1. Pin this thread strictly to CPU 0 BEFORE offlining secondary CPUs or invoking
+        //    SYS_init_module(oc_kexec_jump.ko). Declared BEFORE `_cpu_offline_guard` so on any
+        //    error rollback Rust drops `_cpu_offline_guard` first (re-onlining cpu1..N) and
+        //    restores the original multi-CPU affinity mask second!
+        let _cpu0_guard = Cpu0AffinityGuard::pin_current_thread_to_cpu0()?;
+
+        // 2. Cleanly offline secondary CPUs (/sys/devices/system/cpu/cpu[1..N]/online <- 0) so
+        //    stock Linux 3.0.35 runs imx_cpu_die() (L1 clean+invalidate, ACTLR.SMP=0, SCU
+        //    coherency exit, WFI) BEFORE oc_kexec_jump.ko clears SRC_SCR.CORE1_ENABLE!
+        let _cpu_offline_guard = SecondaryCpuOfflineGuard::offline_all(&self.cfg.cpu_sysfs_dir)?;
+
+        // 3. Use SYS_init_module (ARM EABI #128), NOT SYS_finit_module (added in Linux 3.8),
+        //    for full compatibility with stock Mazda Connect Linux 3.0.35!
+        //    Note: Mazda Gen-1 v1 `oc_kexec.ko` embeds `zImage+dtb` via `.incbin` and reads
+        //    bootargs from DTB `chosen/bootargs`; `req.module_params` forwards any CLI overrides.
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_init_module,

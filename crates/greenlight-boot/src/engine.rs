@@ -333,6 +333,10 @@ pub fn execute_boot(
         None
     };
 
+    // Free multi-megabyte staged RAM buffers immediately once DDR3 staging & readback
+    // verification are complete so SYS_init_module runs with maximum free memory headroom.
+    drop(staged_buffers);
+
     // 6b. Final FMVSS 111 Reverse check immediately BEFORE SYS_init_module!
     //     If Reverse asserted during fsync/quiesce/staging, invalidate GLKX header (if staged),
     //     restore stock storage RW, and fall through cleanly.

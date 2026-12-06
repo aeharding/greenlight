@@ -58,6 +58,12 @@ static uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static inline uint32_t current_cpu_id(void) {
+    uint32_t mpidr = 0u;
+    __asm__ volatile("mrc p15, 0, %0, c0, c0, 5" : "=r"(mpidr));
+    return mpidr & 0x3u;
+}
+
 int init_module(void) {
     size_t tramp_sz = (size_t)(oc_kexec_tramp_end - oc_kexec_tramp_start);
     if (tramp_sz == 0 || tramp_sz > 4096u || (tramp_sz & 3u) != 0u) {
@@ -72,6 +78,19 @@ int init_module(void) {
         return -12;
     }
     volatile uint32_t *hdr = tramp_page + (0x1000u / 4u);
+
+    /* Refuse execution on any secondary core: KSYM_SMP_SEND_STOP() would halt CPU 0 and
+     * clearing SRC_SCR.CORE1_ENABLE (bit 22) would immediately hardware-reset ourselves! */
+    uint32_t cpu_id = current_cpu_id();
+    if (cpu_id != 0u) {
+        KSYM_PRINTK("oc_kexec_jump: refusing kexec on non-CPU0 (cpu=%u); pin to CPU0 first\n",
+                    cpu_id);
+        hdr[0] = 0u;
+        __asm__ volatile("dsb" ::: "memory");
+        KSYM_IOUNMAP(tramp_page);
+        return -22;
+    }
+
     uint32_t magic = hdr[0];
     __asm__ volatile("dsb" ::: "memory");
     uint32_t pay_sz = hdr[1];
@@ -145,6 +164,27 @@ int init_module(void) {
         if (uart2) KSYM_IOUNMAP(uart2);
         KSYM_IOUNMAP(tramp_page);
         return -12;
+    }
+
+    /* Re-verify CPU 0 immediately before installing trampoline / printing [OC]A (closes any
+     * preemption migration window during FNV-1a verification if caller failed to pin CPU 0). */
+    cpu_id = current_cpu_id();
+    if (cpu_id != 0u) {
+        KSYM_PRINTK("oc_kexec_jump: migrated off CPU0 (cpu=%u) before jump, aborting safely\n",
+                    cpu_id);
+        hdr[0] = 0u;
+        __asm__ volatile("dsb" ::: "memory");
+        KSYM_IOUNMAP(gpio4);
+        KSYM_IOUNMAP(usb);
+        KSYM_IOUNMAP(sdma);
+        KSYM_IOUNMAP(wdog1);
+        KSYM_IOUNMAP(anatop);
+        KSYM_IOUNMAP(ccm);
+        KSYM_IOUNMAP(gpc);
+        KSYM_IOUNMAP(src);
+        KSYM_IOUNMAP(uart2);
+        KSYM_IOUNMAP(tramp_page);
+        return -22;
     }
 
     /* Copy MMU-off trampoline to 0x37ff0000 and consume handoff header */

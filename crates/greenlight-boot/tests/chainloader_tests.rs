@@ -2761,3 +2761,191 @@ fn linux_dev_mem_preloaded_bulk_staging_matches_streaming_and_handles_tail_words
         expected.as_slice()
     );
 }
+
+#[test]
+fn secondary_cpu_offline_guard_offlines_and_rolls_back_cleanly() {
+    use greenlight_boot::platform::{
+        SecondaryCpuOfflineGuard, discover_secondary_cpu_online_paths, parse_secondary_cpu_id,
+    };
+
+    // 1. CPU directory parser strictly excludes cpu0 and non-numeric sysfs entries.
+    assert_eq!(parse_secondary_cpu_id("cpu0"), None);
+    assert_eq!(parse_secondary_cpu_id("cpu"), None);
+    assert_eq!(parse_secondary_cpu_id("cpufreq"), None);
+    assert_eq!(parse_secondary_cpu_id("cpuidle"), None);
+    assert_eq!(parse_secondary_cpu_id("cpu1a"), None);
+    assert_eq!(parse_secondary_cpu_id("cpu1"), Some(1));
+    assert_eq!(parse_secondary_cpu_id("cpu2"), Some(2));
+    assert_eq!(parse_secondary_cpu_id("cpu10"), Some(10));
+
+    // 2. Missing sysfs dir (single-core / non-hotplug kernel) is a clean no-op.
+    let missing = TempDir::new("cpu-sysfs-missing");
+    let guard_missing =
+        SecondaryCpuOfflineGuard::offline_all(&missing.path().join("nope")).unwrap();
+    assert!(guard_missing.offlined_paths().is_empty());
+
+    // 3. Multi-core sysfs: cpu0 untouched, already-offline cpu2 untouched, cpu1 & cpu3
+    //    offlined ascending and restored cleanly to "1\n" on Drop!
+    let sysfs = TempDir::new("cpu-sysfs-multi");
+    for (dir, val) in [
+        ("cpu0", Some("1\n")),
+        ("cpu1", Some("1\n")),
+        ("cpu2", Some("0\n")),
+        ("cpu3", Some("1\n")),
+        ("cpufreq", None),
+    ] {
+        let d = sysfs.path().join(dir);
+        fs::create_dir_all(&d).unwrap();
+        if let Some(v) = val {
+            fs::write(d.join("online"), v).unwrap();
+        }
+    }
+
+    let discovered = discover_secondary_cpu_online_paths(sysfs.path());
+    assert_eq!(
+        discovered.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+
+    {
+        let guard = SecondaryCpuOfflineGuard::offline_all(sysfs.path())
+            .expect("offlining cpu1 and cpu3 must succeed");
+        assert_eq!(guard.offlined_paths().len(), 2);
+        assert_eq!(
+            fs::read_to_string(sysfs.path().join("cpu0/online")).unwrap(),
+            "1\n",
+            "boot cpu0 must NEVER be offlined"
+        );
+        assert_eq!(
+            fs::read_to_string(sysfs.path().join("cpu1/online")).unwrap(),
+            "0\n"
+        );
+        assert_eq!(
+            fs::read_to_string(sysfs.path().join("cpu2/online")).unwrap(),
+            "0\n"
+        );
+        assert_eq!(
+            fs::read_to_string(sysfs.path().join("cpu3/online")).unwrap(),
+            "0\n"
+        );
+    }
+
+    // After Drop: cpu1 & cpu3 restored to "1\n", pre-offline cpu2 remains "0\n"!
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu0/online")).unwrap(),
+        "1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu1/online")).unwrap(),
+        "1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu2/online")).unwrap(),
+        "0\n",
+        "already-offline cpu2 must NOT be spuriously brought online on rollback"
+    );
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu3/online")).unwrap(),
+        "1\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn secondary_cpu_offline_guard_fails_closed_and_rolls_back_on_symlink_or_corrupt_node() {
+    use greenlight_boot::platform::SecondaryCpuOfflineGuard;
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlink at cpu2/online -> fails closed (O_NOFOLLOW), preserves symlink target,
+    //    AND automatically restores earlier-offlined cpu1/online back to "1\n"!
+    let sysfs = TempDir::new("cpu-sysfs-symlink");
+    let outside = TempDir::new("cpu-sysfs-outside");
+    let secret = outside.path().join("secret");
+    fs::write(&secret, "1\n").unwrap();
+
+    fs::create_dir_all(sysfs.path().join("cpu1")).unwrap();
+    fs::create_dir_all(sysfs.path().join("cpu2")).unwrap();
+    fs::write(sysfs.path().join("cpu1/online"), "1\n").unwrap();
+    symlink(&secret, sysfs.path().join("cpu2/online")).unwrap();
+
+    let err = SecondaryCpuOfflineGuard::offline_all(sysfs.path())
+        .expect_err("symlinked cpu2/online MUST fail closed");
+    assert!(matches!(err, PlatformError::KexecFailed(_)));
+    assert_eq!(
+        fs::read_to_string(&secret).unwrap(),
+        "1\n",
+        "symlink target must never be modified"
+    );
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu1/online")).unwrap(),
+        "1\n",
+        "cpu1 MUST be rolled back online when cpu2 fails"
+    );
+
+    // 2. Corrupt cpu2/online value -> fails closed AND rolls back cpu1 online!
+    fs::remove_file(sysfs.path().join("cpu2/online")).unwrap();
+    fs::write(sysfs.path().join("cpu2/online"), "maybe\n").unwrap();
+    let err2 = SecondaryCpuOfflineGuard::offline_all(sysfs.path())
+        .expect_err("corrupt cpu2/online MUST fail closed");
+    assert!(matches!(err2, PlatformError::KexecFailed(_)));
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu1/online")).unwrap(),
+        "1\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_kexec_load_module_pins_cpu0_offlines_secondary_and_rolls_back_on_error() {
+    use greenlight_boot::{
+        ChainloadPlatform, KexecRequest, PlatformConfig, PlatformError, platform::LinuxPlatform,
+    };
+
+    let sysfs = TempDir::new("linux-kexec-cpu-rollback");
+    fs::create_dir_all(sysfs.path().join("cpu0")).unwrap();
+    fs::create_dir_all(sysfs.path().join("cpu1")).unwrap();
+    fs::write(sysfs.path().join("cpu0/online"), "1\n").unwrap();
+    fs::write(sysfs.path().join("cpu1/online"), "1\n").unwrap();
+
+    let mut before_set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let have_before = unsafe {
+        libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut before_set) == 0
+    };
+    assert!(have_before, "sched_getaffinity should succeed on Linux");
+
+    let mut plat = LinuxPlatform::new(PlatformConfig {
+        cpu_sysfs_dir: sysfs.path().to_path_buf(),
+        ..PlatformConfig::default()
+    });
+    let dummy_path = sysfs.path().join("dummy.ko");
+    let res = plat.kexec_load_module(&KexecRequest {
+        module_bytes: b"\x7fELFnot-a-real-ko",
+        module_path: &dummy_path,
+        kernel_path: &dummy_path,
+        dtb_path: &dummy_path,
+        initramfs_path: &dummy_path,
+        cmdline: None,
+        module_params: "",
+    });
+    assert!(
+        matches!(res, Err(PlatformError::KexecFailed(_))),
+        "invalid ELF module must return KexecFailed, got {res:?}"
+    );
+
+    // Rollback invariants: cpu1/online restored to "1\n" AND CPU affinity restored!
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu1/online")).unwrap(),
+        "1\n",
+        "cpu1/online MUST be restored to 1 after SYS_init_module fails"
+    );
+    let mut after_set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut after_set) },
+        0
+    );
+    for cpu in 0..64 {
+        let b = unsafe { libc::CPU_ISSET(cpu, &before_set) };
+        let a = unsafe { libc::CPU_ISSET(cpu, &after_set) };
+        assert_eq!(a, b, "CPU {cpu} affinity bit must be restored after kexec failure");
+    }
+}
