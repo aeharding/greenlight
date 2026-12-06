@@ -35,6 +35,7 @@ use greenlight_persist::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -445,6 +446,8 @@ struct PersistShared {
     quiesce_gen: u64,
     quiesce_started_at: Option<Instant>,
     active_quiesce: Option<ActiveQuiesce>,
+    active_cancel_remount: Option<Arc<AtomicBool>>,
+    worker_draining_quiesce: bool,
     quiesce_retrigger_needed: bool,
     pending_worker_quiesce_sync: Option<QuiesceReport>,
     completed_quiesce_reports: VecDeque<QuiesceReport>,
@@ -543,6 +546,8 @@ impl PersistRuntime {
             quiesce_gen: 0,
             quiesce_started_at: None,
             active_quiesce: None,
+            active_cancel_remount: None,
+            worker_draining_quiesce: false,
             quiesce_retrigger_needed: false,
             pending_worker_quiesce_sync: None,
             completed_quiesce_reports: VecDeque::new(),
@@ -832,9 +837,10 @@ impl PersistRuntime {
             let started = Instant::now();
             g.quiesce_started_at = Some(started);
 
-            // P0-3: Single-flight enforcement! If a prior quiesce task is still finishing,
-            // never spawn a second concurrent thread or drop the existing handle.
-            if g.active_quiesce.is_some() {
+            // P0-3 / P1-1: Single-flight enforcement! If a prior quiesce task is still finishing
+            // (including while `gl-persist-worker` is draining it via `wait_timeout`), never spawn
+            // a second concurrent thread or drop/overwrite the existing handle.
+            if g.active_quiesce.is_some() || g.worker_draining_quiesce {
                 g.quiesce_retrigger_needed = true;
                 self.cvar.notify_all();
                 return true;
@@ -889,6 +895,7 @@ impl PersistRuntime {
                     if g.quiesce_gen != qgen || !g.quiesced {
                         cancel_remount.store(true, Ordering::Release);
                     }
+                    g.active_cancel_remount = Some(Arc::clone(&cancel_remount));
                     g.active_quiesce = Some(ActiveQuiesce {
                         quiesce_gen: qgen,
                         started,
@@ -931,6 +938,9 @@ impl PersistRuntime {
         if let Some(ref active) = g.active_quiesce {
             active.cancel_remount.store(true, Ordering::Release);
         }
+        if let Some(ref cancel) = g.active_cancel_remount {
+            cancel.store(true, Ordering::Release);
+        }
         self.cvar.notify_all();
         true
     }
@@ -940,12 +950,24 @@ impl PersistRuntime {
         let Ok(mut g) = self.shared.lock() else {
             return None;
         };
-        if let Some(active) = g.active_quiesce.as_ref()
-            && let Ok(report) = active.task.try_recv()
-        {
-            let active = g.active_quiesce.take().unwrap();
-            Self::record_quiesce_completion_locked(&mut g, active, report);
-            self.cvar.notify_all();
+        if let Some(active) = g.active_quiesce.as_ref() {
+            match active.task.try_recv() {
+                Ok(report) => {
+                    let active = g.active_quiesce.take().unwrap();
+                    g.active_cancel_remount = None;
+                    Self::record_quiesce_completion_locked(&mut g, active, report);
+                    self.cvar.notify_all();
+                }
+                Err(TryRecvError::Disconnected) => {
+                    g.active_quiesce = None;
+                    g.active_cancel_remount = None;
+                    if g.quiesced {
+                        g.quiesce_retrigger_needed = true;
+                    }
+                    self.cvar.notify_all();
+                }
+                Err(TryRecvError::Empty) => {}
+            }
         }
         g.completed_quiesce_reports.pop_front()
     }
@@ -957,6 +979,7 @@ impl PersistRuntime {
             .lock()
             .map(|g| {
                 g.active_quiesce.is_none()
+                    && !g.worker_draining_quiesce
                     && g.pending_worker_quiesce_sync.is_none()
                     && !g.quiesce_retrigger_needed
             })
@@ -1036,12 +1059,21 @@ impl PersistRuntime {
             return false;
         };
         while Instant::now() < deadline {
-            if let Some(active) = g.active_quiesce.as_ref()
-                && let Ok(report) = active.task.try_recv()
-            {
-                let active = g.active_quiesce.take().unwrap();
-                Self::record_quiesce_completion_locked(&mut g, active, report);
-                self.cvar.notify_all();
+            if let Some(active) = g.active_quiesce.as_ref() {
+                match active.task.try_recv() {
+                    Ok(report) => {
+                        let active = g.active_quiesce.take().unwrap();
+                        g.active_cancel_remount = None;
+                        Self::record_quiesce_completion_locked(&mut g, active, report);
+                        self.cvar.notify_all();
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        g.active_quiesce = None;
+                        g.active_cancel_remount = None;
+                        self.cvar.notify_all();
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
             }
             let work_left = g.initial_open_pending
                 || g.worker_busy
@@ -1053,6 +1085,7 @@ impl PersistRuntime {
                         || g.ensure_wifi_psk_pending
                         || g.resume_requested))
                 || g.active_quiesce.is_some()
+                || g.worker_draining_quiesce
                 || g.pending_worker_quiesce_sync.is_some()
                 || (g.quiesced && g.quiesce_retrigger_needed);
             if !work_left {
@@ -1147,6 +1180,11 @@ impl PersistRuntime {
             g.pairings_retry_at = None;
         }
         g.ensure_wifi_psk_pending = self.cfg.wifi_psk_out_path.is_some();
+        // P2-2: If ACC-OFF arrived while initial open / ProbeLateMount was executing, immediately
+        // quiesce the newly mounted RW partition before the 0.41 s power-cut window expires!
+        if g.quiesced {
+            g.quiesce_retrigger_needed = true;
+        }
     }
 
     fn worker_loop(self: Arc<Self>, initial_mgr: Option<PersistManager>) {
@@ -1206,17 +1244,32 @@ impl PersistRuntime {
                 g.worker_busy = false;
                 g.worker_writing_settings = false;
                 g.worker_writing_pairings = false;
+                g.worker_draining_quiesce = false;
                 self.cvar.notify_all();
                 let next = loop {
                     if g.shutdown {
                         break WorkerAction::Shutdown;
                     }
                     // Poll any finished single-flight quiesce task cleanly
-                    if let Some(active) = g.active_quiesce.as_ref()
-                        && let Ok(report) = active.task.try_recv()
-                    {
-                        let active = g.active_quiesce.take().unwrap();
-                        Self::record_quiesce_completion_locked(&mut g, active, report);
+                    if let Some(active) = g.active_quiesce.as_ref() {
+                        match active.task.try_recv() {
+                            Ok(report) => {
+                                let active = g.active_quiesce.take().unwrap();
+                                g.active_cancel_remount = None;
+                                Self::record_quiesce_completion_locked(&mut g, active, report);
+                            }
+                            Err(TryRecvError::Disconnected) => {
+                                eprintln!(
+                                    "GREENLIGHT_PERSIST_QUIESCE_WARN: quiesce worker disconnected without report"
+                                );
+                                g.active_quiesce = None;
+                                g.active_cancel_remount = None;
+                                if g.quiesced {
+                                    g.quiesce_retrigger_needed = true;
+                                }
+                            }
+                            Err(TryRecvError::Empty) => {}
+                        }
                     }
                     // 1. Synchronize any completed external quiesce report monotonically into PersistManager!
                     if let Some(rep) = g.pending_worker_quiesce_sync.take() {
@@ -1228,6 +1281,7 @@ impl PersistRuntime {
                         if g.quiesce_retrigger_needed {
                             g.quiesce_retrigger_needed = false;
                             let inflight = g.active_quiesce.take();
+                            g.worker_draining_quiesce = inflight.is_some();
                             let started = g.quiesce_started_at.unwrap_or_else(Instant::now);
                             break WorkerAction::WorkerQuiesceRetry { inflight, started };
                         }
@@ -1246,15 +1300,19 @@ impl PersistRuntime {
                     if g.resume_requested {
                         g.resume_requested = false;
                         let inflight = g.active_quiesce.take();
+                        g.worker_draining_quiesce = inflight.is_some();
                         break WorkerAction::ResumeWritable(inflight);
                     }
-                    // 4. Ensure per-car CSPRNG Wi-Fi WPA2-PSK & 0600 file ONLY when persistent (P1-1)
+                    // 4. Ensure per-car CSPRNG Wi-Fi WPA2-PSK & 0600 file ONLY when persistent (P1-1, P2-3)
                     if g.ensure_wifi_psk_pending && mgr.storage_mode().is_persistent() {
                         g.ensure_wifi_psk_pending = false;
+                        g.worker_writing_pairings = true;
                         break WorkerAction::EnsureWifiPsk;
                     }
-                    // 5. Explicit vault clears (e.g. last paired device removed!)
-                    if let Some(kind) = g.vaults_to_clear.pop_front() {
+                    // 5. Explicit vault clears ONLY when persistent (P2-1: retain across late mount!)
+                    if mgr.storage_mode().is_persistent()
+                        && let Some(kind) = g.vaults_to_clear.pop_front()
+                    {
                         break WorkerAction::ClearVault(kind);
                     }
                     // 6. CarPlay pairings flush (immediate or retry backoff after EROFS/I/O error)
@@ -1293,6 +1351,7 @@ impl PersistRuntime {
                             g.pairings_retry_at = None;
                         }
                         g.vault_sync_pending = false;
+                        g.vaults_to_clear.clear();
                         g.ensure_wifi_psk_pending = false;
                         self.cvar.notify_all();
                     }
@@ -1349,25 +1408,39 @@ impl PersistRuntime {
                     mgr.mark_externally_quiesced(&rep);
                 }
                 WorkerAction::WorkerQuiesceRetry { inflight, started } => {
-                    // Drain any single-flight quiesce task first (never drop it!)
+                    // Drain any single-flight quiesce task first (never drop or double-spawn!)
                     if let Some(active) = inflight {
                         match active.task.wait_timeout(Duration::from_millis(250)) {
                             Ok(report) => {
                                 mgr.mark_externally_quiesced(&report);
                                 if let Ok(mut g) = self.shared.lock() {
+                                    g.worker_draining_quiesce = false;
+                                    g.active_cancel_remount = None;
                                     Self::record_quiesce_completion_locked(&mut g, active, report);
                                     g.pending_worker_quiesce_sync = None;
                                 }
                             }
-                            Err(_) => {
+                            Err(RecvTimeoutError::Timeout) => {
                                 // Still running on a slow/dying SD card: put handle back!
                                 if let Ok(mut g) = self.shared.lock() {
+                                    g.worker_draining_quiesce = false;
                                     g.active_quiesce = Some(active);
                                     if g.quiesced {
                                         g.quiesce_retrigger_needed = true;
                                     }
                                 }
                                 continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => {
+                                // Quiesce thread exited without sending report: never spin; proceed to
+                                // direct worker quiesce if ACC is still OFF.
+                                eprintln!(
+                                    "GREENLIGHT_PERSIST_QUIESCE_WARN: quiesce task disconnected during retry"
+                                );
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.worker_draining_quiesce = false;
+                                    g.active_cancel_remount = None;
+                                }
                             }
                         }
                     }
@@ -1391,23 +1464,26 @@ impl PersistRuntime {
                     }
                 }
                 WorkerAction::ResumeWritable(inflight) => {
-                    // P0-3: Drain single-flight quiesce task BEFORE calling resume_writable()!
+                    // P0-3 / P1-1: Drain single-flight quiesce task BEFORE calling resume_writable()!
                     if let Some(active) = inflight {
                         active.cancel_remount.store(true, Ordering::Release);
                         match active.task.wait_timeout(Duration::from_millis(350)) {
                             Ok(report) => {
                                 mgr.mark_externally_quiesced(&report);
                                 if let Ok(mut g) = self.shared.lock() {
+                                    g.worker_draining_quiesce = false;
+                                    g.active_cancel_remount = None;
                                     Self::record_quiesce_completion_locked(&mut g, active, report);
                                     g.pending_worker_quiesce_sync = None;
                                 }
                             }
-                            Err(e) => {
+                            Err(RecvTimeoutError::Timeout) => {
                                 // Never prematurely mark Active while a quiesce thread is still running!
                                 eprintln!(
-                                    "GREENLIGHT_PERSIST_RESUME_WAIT_WARN: quiesce task still running: {e}"
+                                    "GREENLIGHT_PERSIST_RESUME_WAIT_WARN: quiesce task still running (timeout)"
                                 );
                                 if let Ok(mut g) = self.shared.lock() {
+                                    g.worker_draining_quiesce = false;
                                     g.active_quiesce = Some(active);
                                     if !g.quiesced {
                                         g.resume_requested = true;
@@ -1416,10 +1492,26 @@ impl PersistRuntime {
                                 thread::sleep(Duration::from_millis(25));
                                 continue;
                             }
+                            Err(RecvTimeoutError::Disconnected) => {
+                                // Quiesce thread exited without sending report: never spin; proceed
+                                // to resume_writable() (which checks /proc/mounts for RO).
+                                eprintln!(
+                                    "GREENLIGHT_PERSIST_RESUME_WAIT_WARN: quiesce task disconnected"
+                                );
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.worker_draining_quiesce = false;
+                                    g.active_cancel_remount = None;
+                                }
+                            }
                         }
                     }
-                    // Abort resume if ACC flipped back OFF while we awaited the quiesce task!
-                    if self.shared.lock().map(|g| g.quiesced).unwrap_or(false) {
+                    // Abort resume if ACC flipped back OFF or another quiesce is active!
+                    if self
+                        .shared
+                        .lock()
+                        .map(|g| g.quiesced || g.active_quiesce.is_some())
+                        .unwrap_or(false)
+                    {
                         continue;
                     }
                     match mgr.resume_writable() {

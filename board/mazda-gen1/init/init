@@ -130,8 +130,14 @@ boot_stage "greenlightd_spawned"
 
     # 4. Mount persistent GL_DATA (p4) at /mnt/data (#27 seam) — strictly BEFORE `/mnt/usb`,
     #    `hostapd`, `bluetoothd`, `bt-fast-connect.sh`, and `greenlight-carplay-rx`!
+    #    P1-2: `greenlightd` starts at T=0 with `allow_auto_mount=true`, so `/mnt/data` may already
+    #    be mounted before `/init` reaches step 4 (or win the mount race with EBUSY). Check
+    #    `/proc/mounts` before AND after `mount` so `resolve_timezone` and `restore` NEVER skip!
     GL_DATA_MOUNTED=0
-    if [ -n "$GL_DATA_DEV" ] && [ -b "$GL_DATA_DEV" ]; then
+    if awk '$2 == "/mnt/data" { found = 1; exit } END { exit(found ? 0 : 1) }' /proc/mounts 2>/dev/null; then
+        GL_DATA_MOUNTED=1
+        echo "GL_DATA_MOUNTED: dev=${GL_DATA_DEV:-auto} mount=/mnt/data mode=already_mounted"
+    elif [ -n "$GL_DATA_DEV" ] && [ -b "$GL_DATA_DEV" ]; then
         if mount -t ext4 -o rw,noatime,sync,nosuid,nodev,noexec "$GL_DATA_DEV" /mnt/data 2>/dev/null; then
             GL_DATA_MOUNTED=1
             echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=rw"
@@ -139,6 +145,10 @@ boot_stage "greenlightd_spawned"
             # Write-protected SD card: still restore persisted vaults & per-car Wi-Fi PSK read-only
             GL_DATA_MOUNTED=1
             echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=ro"
+        elif awk '$2 == "/mnt/data" { found = 1; exit } END { exit(found ? 0 : 1) }' /proc/mounts 2>/dev/null; then
+            # Concurrent auto-mount by T=0 greenlightd succeeded right before our mount returned EBUSY
+            GL_DATA_MOUNTED=1
+            echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=already_mounted"
         fi
     fi
 
