@@ -8,6 +8,10 @@ license.workspace = true
 name = "greenlightd"
 path = "src/main.rs"
 
+[[bin]]
+name = "glctl"
+path = "src/bin/glctl.rs"
+
 [dependencies]
 greenlight-hal.workspace = true
 greenlight-hal-sim.workspace = true

@@ -19,6 +19,7 @@ mod postdrive;
 mod prewake;
 mod reverse_gpio;
 mod subsystems;
+mod vehicle_hal;
 #[cfg(target_os = "linux")]
 mod display;
 #[cfg(target_os = "linux")]
