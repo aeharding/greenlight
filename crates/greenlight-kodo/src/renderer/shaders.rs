@@ -240,12 +240,20 @@ void main() {
         float blurMix = clamp((1.0 - uCpW) * 1.15, 0.0, 1.0);
         vec3 cpCol = mix(cpSharp, cpBlur, blurMix);
 
-        // Smoked obsidian glass alpha over blurred CarPlay on Home Stop 0
-        float cpSmokeAlpha = mix(0.88, mix(0.54, 0.66, uDayW), vig);
+        // Apple UIVisualEffectView Dark Vibrancy grade (active only as CarPlay blurs behind Home;
+        // 100% bit-exact untouched when uCpW == 1.0, zero extra fetches, pure multiply toe curve)
+        float cpLuma = dot(cpCol, vec3(0.2126, 0.7152, 0.0722));
+        vec3 cpVib = clamp(mix(vec3(cpLuma), cpCol, mix(1.0, 1.55, blurMix)), 0.0, 1.0);
+        vec3 cpRich = cpVib * mix(vec3(1.0), cpVib, 0.38 * blurMix);
+        cpCol = cpRich * mix(1.0, mix(0.56, 0.42, uDayW), blurMix);
+
+        // Deeper smoked obsidian vignette + quieted mist over blurred CarPlay for jewel contrast
+        float cpSmokeAlpha = mix(0.92, mix(0.58, 0.70, uDayW), vig);
         float baseAlpha = mix(1.0, cpSmokeAlpha, uCpBgVis * mistVis);
         float overlayAlpha = clamp(baseAlpha * (1.0 - uCpW), 0.0, 1.0);
+        vec3 smokedMist = mistCol * mix(1.0, 0.55, uCpBgVis * (1.0 - uCpW));
 
-        outCol = mix(cpCol, mistCol, overlayAlpha);
+        outCol = mix(cpCol, smokedMist, overlayAlpha);
     }
 
     gl_FragColor = vec4(outCol, 1.0);
@@ -304,11 +312,19 @@ void main() {
         float blurMix = clamp((1.0 - uCpW) * 1.15, 0.0, 1.0);
         vec3 cpCol = mix(cpSharp, cpBlur, blurMix);
 
-        float cpSmokeAlpha = mix(0.88, mix(0.54, 0.66, uDayW), vig);
+        // Apple UIVisualEffectView Dark Vibrancy grade (active only as CarPlay blurs behind Home;
+        // 100% bit-exact untouched when uCpW == 1.0, zero extra fetches, pure multiply toe curve)
+        float cpLuma = dot(cpCol, vec3(0.2126, 0.7152, 0.0722));
+        vec3 cpVib = clamp(mix(vec3(cpLuma), cpCol, mix(1.0, 1.55, blurMix)), 0.0, 1.0);
+        vec3 cpRich = cpVib * mix(vec3(1.0), cpVib, 0.38 * blurMix);
+        cpCol = cpRich * mix(1.0, mix(0.56, 0.42, uDayW), blurMix);
+
+        float cpSmokeAlpha = mix(0.92, mix(0.58, 0.70, uDayW), vig);
         float baseAlpha = mix(1.0, cpSmokeAlpha, uCpBgVis * mistVis);
         float overlayAlpha = clamp(baseAlpha * (1.0 - uCpW), 0.0, 1.0);
+        vec3 smokedMist = mistCol * mix(1.0, 0.55, uCpBgVis * (1.0 - uCpW));
 
-        outCol = mix(cpCol, mistCol, overlayAlpha);
+        outCol = mix(cpCol, smokedMist, overlayAlpha);
     }
 
     gl_FragColor = vec4(outCol, 1.0);

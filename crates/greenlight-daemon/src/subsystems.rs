@@ -53,6 +53,9 @@ pub const AC_HOME_PULSE_MS: u64 = 45;
 pub const FAVORITES_SHORT_MAX_MS: u64 = 1_400;
 /// Upcoming maneuver distance threshold (m) for Issue #1 `wake_for_nav`.
 pub const DEFAULT_NAV_WAKE_THRESHOLD_M: u32 = 500;
+/// Grace window (ms) before a legacy H.264/DMABUF video stream drop triggers CarPlay disconnect.
+/// Prevents ~100 ms CODA960 VPU SPS-reconfiguration blips (Issue #22) from bouncing CarPlay -> Home.
+pub const VIDEO_DISCONNECT_GRACE_MS: u64 = 750;
 /// Bounded capacity for outbound Continuity IPC / HAL / VIP queues (prevents unbounded growth).
 const MAX_OUTBOX_LEN: usize = 64;
 
@@ -207,6 +210,7 @@ pub struct DaemonSubsystems<A: AudioHardware, B: BacklightSink> {
     continuity_hid_peer: bool,
     continuity_session_active: bool,
     prev_video_live: bool,
+    video_drop_since_ms: Option<u64>,
     remote_screen_borrow_owner: Option<Entity>,
     remote_audio_borrow_owner: Option<Entity>,
     bench_rds_sim: Option<BenchRdsSimulator>,
@@ -254,6 +258,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             continuity_hid_peer: false,
             continuity_session_active: false,
             prev_video_live: false,
+            video_drop_since_ms: None,
             remote_screen_borrow_owner: None,
             remote_audio_borrow_owner: None,
             bench_rds_sim: if sim_rds {
@@ -394,7 +399,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     }
 
     /// Update observed H.264/SHM CarPlay video stream liveness without falsely tearing down an
-    /// active Continuity IPC session when video pauses while backgrounded or in Reverse (P0-5).
+    /// active Continuity IPC session when video pauses while backgrounded or in Reverse (P0-5),
+    /// and debounce legacy `video_live` `true -> false` drops by [`VIDEO_DISCONNECT_GRACE_MS`]
+    /// (750 ms) so ~100 ms CODA960 VPU SPS reconfigurations never bounce CarPlay -> Home (Issue #22).
     /// Returns `true` on a rising `false -> true` video edge.
     pub fn on_video_stream_live(
         &mut self,
@@ -403,12 +410,19 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         engine: &mut KodoEngine,
         now_s: f64,
     ) -> bool {
+        if video_live {
+            self.video_drop_since_ms = None;
+        }
         if video_live == self.prev_video_live {
             return false;
         }
         self.prev_video_live = video_live;
         if !self.continuity_session_active {
-            self.on_carplay_connected(video_live, now_ms, engine, now_s);
+            if video_live {
+                self.on_carplay_connected(true, now_ms, engine, now_s);
+            } else if self.modes.carplay_connected() {
+                self.video_drop_since_ms = Some(now_ms);
+            }
         }
         video_live
     }
@@ -443,6 +457,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         } else {
             self.remote_screen_borrow_owner = None;
             self.remote_audio_borrow_owner = None;
+            self.video_drop_since_ms = None;
             self.swallowing_wake_key = None;
             let effects = self.modes.on_carplay_disconnected();
             self.night_sync.on_carplay_disconnected();
@@ -1444,7 +1459,17 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             self.push_directive(DaemonDirective::CarPlayHidHome { pressed: false });
         }
 
-        // 5. Monotonic CarPlay active call MM:SS update for Kodo (400, 34)
+        // 5. Issue #22: Debounced legacy video-stream disconnect grace timer (750 ms)
+        if let Some(dropped_at) = self.video_drop_since_ms {
+            if self.continuity_session_active || self.prev_video_live {
+                self.video_drop_since_ms = None;
+            } else if now_ms.saturating_sub(dropped_at) >= VIDEO_DISCONNECT_GRACE_MS {
+                self.video_drop_since_ms = None;
+                self.on_carplay_connected(false, now_ms, engine, now_s);
+            }
+        }
+
+        // 6. Monotonic CarPlay active call MM:SS update for Kodo (400, 34)
         let call_secs = self.call_timer.elapsed_secs(now_ms);
         if call_secs != self.last_call_secs_pushed {
             self.last_call_secs_pushed = call_secs;
@@ -3118,5 +3143,50 @@ mod tests {
             subsys.handle_button(CarKey::CommanderPush, false, 17_150, &mut engine, 17.15),
             InputWakeDisposition::Processed
         );
+    }
+
+    #[test]
+    fn issue22_video_disconnect_750ms_grace_prevents_vpu_reconfigure_bounce() {
+        let mut subsys = make_subsystems();
+        let mut engine = KodoEngine::new_live();
+
+        // Legacy non-Continuity CarPlay video starts -> enters Screen::CarPlay
+        assert!(subsys.on_video_stream_live(true, 100, &mut engine, 0.1));
+        assert!(subsys.modes.carplay_connected());
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+        // User navigates to Home then explicitly re-enters CarPlay (sets user_navigated_from_boot)
+        engine.handle_input(KodoInput::GoScreen(Screen::Home), 0.5);
+        subsys.sync_local_screen_owner(Screen::Home, 500, &mut engine, 0.5);
+        engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+        subsys.sync_local_screen_owner(Screen::CarPlay, 1_000, &mut engine, 1.0);
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+        // Simulate CODA960_VPU_RECONFIGURE_ON_SPS_CHANGE (~100 ms VideoEvent::Stopped blip!)
+        subsys.on_video_stream_live(false, 1_020, &mut engine, 1.02);
+        let _ = subsys.tick(1_120, &mut engine, 1.12);
+        assert!(
+            subsys.modes.carplay_connected(),
+            "100 ms VPU reconfigure MUST NOT disconnect CarPlay"
+        );
+        assert_eq!(
+            engine.frame().screen,
+            Screen::CarPlay,
+            "100 ms VPU reconfigure MUST NOT bounce CarPlay back to Home"
+        );
+
+        // VPU finishes re-registering DMABUFs -> grace window cancels cleanly!
+        assert!(subsys.on_video_stream_live(true, 1_140, &mut engine, 1.14));
+        let _ = subsys.tick(3_000, &mut engine, 3.0);
+        assert!(subsys.modes.carplay_connected());
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+        // Genuine CarPlay unplug (video stays down >= 750 ms) disconnects cleanly after grace window
+        subsys.on_video_stream_live(false, 4_000, &mut engine, 4.0);
+        let _ = subsys.tick(4_749, &mut engine, 4.749);
+        assert!(subsys.modes.carplay_connected());
+        let _ = subsys.tick(4_750, &mut engine, 4.750);
+        assert!(!subsys.modes.carplay_connected());
+        assert_eq!(engine.frame().screen, Screen::Home);
     }
 }
