@@ -1,21 +1,21 @@
 //! `greenlight-persist` CLI — Removable SD/USB Persistent State & Key Vault Tool.
 //!
 //! Subcommands:
-//!   status           Show detected storage mode (Removable vs InMemory), settings & vaults
-//!   restore          Restore BlueZ & CarPlay/HomeKit key vaults into volatile runtime dirs
+//!   status           Show detected storage mode (Removable vs InMemory), settings & vaults (zero writes)
+//!   restore          Restore BlueZ & CarPlay/HomeKit key vaults into volatile runtime dirs (zero SD writes)
 //!   sync             Atomically sync changed BlueZ & CarPlay/HomeKit vaults to removable storage
-//!   quiesce          Flush dirty state + syncfs + MS_REMOUNT|MS_RDONLY for 0.41 s ACC-OFF cut
-//!   settings show    Print current validated UserSettings JSON
+//!   quiesce          Flush dirty vaults + syncfs + MS_REMOUNT|MS_RDONLY for 0.41 s ACC-OFF cut
+//!   settings show    Print current validated UserSettings JSON (zero writes)
 //!   settings reset   Reset UserSettings to clean defaults and persist atomically
 
 use greenlight_persist::{
-    DEFAULT_ACC_OFF_QUIESCE_BUDGET, DEFAULT_BLUEZ_RUNTIME_DIR, DEFAULT_CARPLAY_RUNTIME_DIR,
-    DiscoveryConfig, PersistConfig, PersistManager, StorageMode, StoragePolicy, VaultBinding,
-    VaultRestoreOutcome, VaultSyncOutcome, native_storage_platform,
+    AccessMode, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DEFAULT_BLUEZ_RUNTIME_DIR,
+    DEFAULT_CARPLAY_RUNTIME_DIR, DiscoveryConfig, PersistConfig, PersistManager, StorageMode,
+    StoragePolicy, VaultBinding, VaultRestoreOutcome, VaultSyncOutcome, native_storage_platform,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -74,7 +74,12 @@ struct CommonOpts {
     budget: Duration,
 }
 
-fn parse_common(args: &[String], allow_budget: bool) -> Result<CommonOpts, String> {
+fn parse_common(
+    args: &[String],
+    allow_budget: bool,
+    access_mode: AccessMode,
+    default_auto_mount: bool,
+) -> Result<CommonOpts, String> {
     let mut data_dir = std::env::var("GREENLIGHT_DATA_DIR")
         .ok()
         .filter(|s| !s.is_empty())
@@ -82,7 +87,7 @@ fn parse_common(args: &[String], allow_budget: bool) -> Result<CommonOpts, Strin
     let mut explicit_dir = false;
     let mut bluez_dir = PathBuf::from(DEFAULT_BLUEZ_RUNTIME_DIR);
     let mut carplay_dir = PathBuf::from(DEFAULT_CARPLAY_RUNTIME_DIR);
-    let mut allow_auto_mount = true;
+    let mut allow_auto_mount = default_auto_mount;
     let mut budget = DEFAULT_ACC_OFF_QUIESCE_BUDGET;
 
     let mut i = 0;
@@ -116,8 +121,9 @@ fn parse_common(args: &[String], allow_budget: bool) -> Result<CommonOpts, Strin
     let cfg = PersistConfig {
         discovery: DiscoveryConfig {
             policy,
+            access_mode,
             explicit_dir: data_dir,
-            allow_auto_mount,
+            allow_auto_mount: allow_auto_mount && access_mode == AccessMode::ReadWrite,
             ..DiscoveryConfig::default()
         },
         vaults: vec![
@@ -137,7 +143,7 @@ fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Stri
 }
 
 fn cmd_status(args: &[String]) -> i32 {
-    let opts = match parse_common(args, false) {
+    let opts = match parse_common(args, false, AccessMode::ReadOnly, false) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -151,6 +157,8 @@ fn cmd_status(args: &[String]) -> i32 {
             mount_point,
             backing_device,
             fstype,
+            read_only,
+            ..
         } => {
             println!("STORAGE_MODE: Persistent");
             println!("  data_dir:       {}", data_dir.display());
@@ -165,7 +173,11 @@ fn cmd_status(args: &[String]) -> i32 {
                 "  backing_device: {}",
                 backing_device.as_deref().unwrap_or("<unknown>")
             );
-            println!("  fstype:         {}", fstype.as_deref().unwrap_or("<unknown>"));
+            println!(
+                "  fstype:         {}",
+                fstype.as_deref().unwrap_or("<unknown>")
+            );
+            println!("  read_only:      {read_only}");
         }
         StorageMode::InMemory { reason } => {
             println!("STORAGE_MODE: InMemory ({reason})");
@@ -189,7 +201,7 @@ fn cmd_status(args: &[String]) -> i32 {
 }
 
 fn cmd_restore(args: &[String]) -> i32 {
-    let opts = match parse_common(args, false) {
+    let opts = match parse_common(args, false, AccessMode::ReadOnly, false) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -224,7 +236,7 @@ fn cmd_restore(args: &[String]) -> i32 {
 }
 
 fn cmd_sync(args: &[String]) -> i32 {
-    let opts = match parse_common(args, false) {
+    let opts = match parse_common(args, false, AccessMode::ReadWrite, true) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -254,6 +266,9 @@ fn cmd_sync(args: &[String]) -> i32 {
                     VaultSyncOutcome::RuntimeEmpty { vault } => {
                         println!("SYNC_EMPTY [{vault}]: runtime directory empty")
                     }
+                    VaultSyncOutcome::Cleared { vault, generation } => {
+                        println!("SYNC_CLEARED [{vault}]: gen={generation}")
+                    }
                 }
             }
             0
@@ -266,15 +281,17 @@ fn cmd_sync(args: &[String]) -> i32 {
 }
 
 fn cmd_quiesce(args: &[String]) -> i32 {
-    let opts = match parse_common(args, true) {
+    // P0-4: Start ACC-OFF timer immediately at entry, disable auto-mount, skip write-probe & JSON load!
+    let started = Instant::now();
+    let opts = match parse_common(args, true, AccessMode::QuiesceFast, false) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
             return 1;
         }
     };
-    let mut mgr = PersistManager::open(opts.cfg, native_storage_platform());
-    let rep = mgr.quiesce_for_power_loss(opts.budget);
+    let rep =
+        PersistManager::quiesce_mounted_only(opts.cfg, native_storage_platform(), started, opts.budget);
     println!(
         "QUIESCE_DONE: elapsed_ms={} within_410ms={} persistent={} synced_fs={} remounted_ro={} synced_vaults={}",
         rep.elapsed.as_millis(),
@@ -299,7 +316,15 @@ fn cmd_settings(args: &[String]) -> i32 {
         eprintln!("error: `settings` requires subcommand `show` or `reset`");
         return 1;
     };
-    let opts = match parse_common(&args[1..], false) {
+    let (access_mode, default_auto_mount) = match action {
+        "show" => (AccessMode::ReadOnly, false),
+        "reset" => (AccessMode::ReadWrite, true),
+        other => {
+            eprintln!("error: unknown settings action `{other}` (use `show` or `reset`)");
+            return 1;
+        }
+    };
+    let opts = match parse_common(&args[1..], false, access_mode, default_auto_mount) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -328,9 +353,6 @@ fn cmd_settings(args: &[String]) -> i32 {
                 1
             }
         },
-        other => {
-            eprintln!("error: unknown settings action `{other}` (use `show` or `reset`)");
-            1
-        }
+        _ => unreachable!(),
     }
 }

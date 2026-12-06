@@ -5,23 +5,28 @@
 //! - Versioned, `0600` CRC32-framed `CarPlayPairingRegistry` (`carplay_pairings.glp` + `.bak`)
 //! - Atomic snapshot vaults for BlueZ BT pairings & CarPlay/HomeKit key directories
 //! - Clean in-memory fallback when no safe removable SD/USB partition is mounted (bench/sim)
-//! - Bounded ACC-OFF quiesce (`quiesce_for_power_loss`) that flushes dirty state, calls
-//!   `syncfs`, and remounts the removable data partition `MS_REMOUNT | MS_RDONLY` safely
-//!   inside Mazda Gen-1's measured **0.41 s** switched-ACC USB/SD power-cut window (#4).
+//! - Bounded ACC-OFF quiesce (`quiesce_for_power_loss`, `quiesce_mounted_only`, and non-blocking
+//!   `spawn_quiesce_mounted_only`) engineered for Mazda Gen-1's measured **0.41 s** switched-ACC
+//!   USB/SD power-cut window (#4) without ever stalling `DO_WDI` or FMVSS 111 Reverse.
 
-use crate::integrity::{DoubleBufferLoad, IntegrityError, load_double_buffered, save_double_buffered};
+use crate::integrity::{
+    DoubleBufferLoad, IntegrityError, load_double_buffered, load_double_buffered_validated,
+    save_double_buffered_on_dev, verify_dir_st_dev,
+};
 use crate::schema::{
     CARPLAY_PAIRINGS_SCHEMA_V1, CarPlayPairingRegistry, SETTINGS_SCHEMA_V1, UserSettings,
 };
 use crate::storage::{
-    DiscoveryConfig, StorageError, StorageMode, StoragePlatform, StoragePolicy, discover_storage,
+    AccessMode, DiscoveryConfig, StorageError, StorageMode, StoragePlatform, StoragePolicy,
+    discover_storage,
 };
 use crate::vault::{
     VaultBinding, VaultError, VaultKind, VaultRestoreOutcome, VaultSyncOutcome,
-    restore_vault_from_disk, sync_vault_to_disk,
+    clear_vault_on_disk_on_dev, restore_vault_from_disk_on_dev, sync_vault_to_disk_on_dev,
 };
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// Filename for double-buffered user settings (`settings.glp` + `settings.glp.bak`).
@@ -42,12 +47,16 @@ pub const ACC_OFF_USB_POWER_CUT_WINDOW: Duration = Duration::from_millis(410);
 /// Default quiesce flush budget leaving ~160 ms safety margin before rail collapse at 410 ms.
 pub const DEFAULT_ACC_OFF_QUIESCE_BUDGET: Duration = Duration::from_millis(250);
 
+/// Explicit headroom reserved at the tail of `budget` for `syncfs` + `MS_REMOUNT | MS_RDONLY`
+/// so starting a late multi-fsync write never starves final filesystem quiesce.
+pub const QUIESCE_SYNC_REMOUNT_HEADROOM: Duration = Duration::from_millis(60);
+
 /// How an initial state file was loaded on startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadStatus {
     /// Loaded cleanly from primary file.
     LoadedPrimary { generation: u64 },
-    /// Primary was corrupt/missing; recovered automatically from `.bak`.
+    /// Primary was corrupt/missing/invalid; recovered automatically from `.bak`.
     RecoveredFromBackup {
         generation: u64,
         primary_error: String,
@@ -67,7 +76,15 @@ pub enum QuiesceState {
     Active,
     /// ACC-OFF quiesce in progress; new writes deferred to RAM.
     Quiescing,
-    /// Removable storage flushed and remounted RO; reads/mutations continue in RAM safely.
+    /// Quiesce ran, but `syncfs` and/or `remount_read_only` failed (e.g. `EBUSY`);
+    /// new writes remain blocked in RAM, and a retry of `quiesce_for_power_loss` will
+    /// re-attempt whichever step(s) have not yet succeeded.
+    QuiescedPartial {
+        filesystem_synced: bool,
+        remounted_read_only: bool,
+    },
+    /// Removable storage fully flushed and remounted RO (or InMemory/no mountpoint);
+    /// reads/mutations continue in RAM safely.
     ReadOnlyQuiesced,
 }
 
@@ -82,7 +99,7 @@ pub enum WriteOutcome {
     DeferredQuiesced,
 }
 
-/// Summary produced by [`PersistManager::quiesce_for_power_loss`].
+/// Summary produced by [`PersistManager::quiesce_for_power_loss`] or [`PersistManager::quiesce_mounted_only`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuiesceReport {
     pub elapsed: Duration,
@@ -96,6 +113,45 @@ pub struct QuiesceReport {
     pub filesystem_synced: bool,
     pub remounted_read_only: bool,
     pub warnings: Vec<String>,
+}
+
+/// Non-blocking handle to an isolated ACC-OFF quiesce worker thread (`gl-persist-quiesce`).
+///
+/// Allows `greenlightd`'s VIP/FMVSS-111 main loop to kick off ACC-OFF quiesce in `< 0.1 ms`
+/// and poll completion between watchdog ticks so a slow/unplugged USB SD card can NEVER starve
+/// the 500 ms `DO_WDI` heartbeat or 0 ms Reverse preemption.
+pub struct QuiesceTask {
+    rx: Receiver<QuiesceReport>,
+}
+
+impl QuiesceTask {
+    /// Non-blocking poll for completion.
+    pub fn try_recv(&self) -> Result<QuiesceReport, TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// Wait up to `timeout` for the isolated quiesce worker to report completion.
+    pub fn wait_timeout(&self, timeout: Duration) -> Result<QuiesceReport, RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+}
+
+/// Spawn a dedicated background worker thread (`gl-persist-quiesce`) to run
+/// [`PersistManager::quiesce_mounted_only`] without ever blocking the caller's real-time loop.
+pub fn spawn_quiesce_mounted_only(
+    cfg: PersistConfig,
+    platform: Box<dyn StoragePlatform>,
+    budget: Duration,
+) -> Result<QuiesceTask, std::io::Error> {
+    let started = Instant::now();
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("gl-persist-quiesce".to_string())
+        .spawn(move || {
+            let report = PersistManager::quiesce_mounted_only(cfg, platform, started, budget);
+            let _ = tx.send(report);
+        })?;
+    Ok(QuiesceTask { rx })
 }
 
 /// Top-level persistence errors.
@@ -151,6 +207,21 @@ impl PersistConfig {
         Self {
             discovery: DiscoveryConfig {
                 policy: StoragePolicy::ExplicitDirectory,
+                access_mode: AccessMode::ReadWrite,
+                explicit_dir: Some(dir.into()),
+                allow_auto_mount: false,
+                ..DiscoveryConfig::default()
+            },
+            vaults: Vec::new(),
+        }
+    }
+
+    /// Configure for read-only inspection/restore of an explicit directory (zero disk writes).
+    pub fn for_explicit_dir_read_only(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            discovery: DiscoveryConfig {
+                policy: StoragePolicy::ExplicitDirectory,
+                access_mode: AccessMode::ReadOnly,
                 explicit_dir: Some(dir.into()),
                 allow_auto_mount: false,
                 ..DiscoveryConfig::default()
@@ -164,6 +235,7 @@ impl PersistConfig {
         Self {
             discovery: DiscoveryConfig {
                 policy: StoragePolicy::RemovableOnly,
+                access_mode: AccessMode::ReadWrite,
                 explicit_dir: None,
                 candidate_mounts: Vec::new(),
                 candidate_devices: Vec::new(),
@@ -200,8 +272,8 @@ impl PersistManager {
     /// Open the persistence manager using `cfg` and `platform`.
     ///
     /// Never fails on missing storage or corrupted files: missing removable storage
-    /// gracefully activates `StorageMode::InMemory`, and corrupted files fall back to
-    /// `.bak` or safe defaults while recording the exact [`LoadStatus`].
+    /// gracefully activates `StorageMode::InMemory`, and corrupted or semantically invalid
+    /// primary files fall back to `.bak` or safe defaults while recording [`LoadStatus`].
     pub fn open(cfg: PersistConfig, mut platform: Box<dyn StoragePlatform>) -> Self {
         let mode = discover_storage(&cfg.discovery, platform.as_mut());
 
@@ -246,51 +318,40 @@ impl PersistManager {
         };
         settings.sanitize();
 
-        let (pairings, pairings_gen, pairings_load_status) = match mode.data_dir() {
+        // P1-2: Validate semantically inside double-buffer loader so a primary that passes CRC32
+        // + JSON but fails `CarPlayPairingRegistry::validate()` cleanly recovers from `.bak`!
+        let (mut pairings, pairings_gen, pairings_load_status) = match mode.data_dir() {
             None => (
                 CarPlayPairingRegistry::default(),
                 0,
                 LoadStatus::InMemoryDefaults,
             ),
-            Some(dir) => match load_double_buffered::<CarPlayPairingRegistry>(
+            Some(dir) => match load_double_buffered_validated::<CarPlayPairingRegistry, _>(
                 dir,
                 CARPLAY_PAIRINGS_FILENAME,
                 CARPLAY_PAIRINGS_SCHEMA_V1,
                 MAX_PAIRINGS_BYTES,
+                |reg| reg.validate(),
             ) {
-                Ok(DoubleBufferLoad::Primary { header, value }) => match value.validate() {
-                    Ok(()) => (
-                        value,
-                        header.generation,
-                        LoadStatus::LoadedPrimary {
-                            generation: header.generation,
-                        },
-                    ),
-                    Err(reason) => (
-                        CarPlayPairingRegistry::default(),
-                        0,
-                        LoadStatus::FallbackToDefaults { reason },
-                    ),
-                },
+                Ok(DoubleBufferLoad::Primary { header, value }) => (
+                    value,
+                    header.generation,
+                    LoadStatus::LoadedPrimary {
+                        generation: header.generation,
+                    },
+                ),
                 Ok(DoubleBufferLoad::RecoveredFromBackup {
                     header,
                     value,
                     primary_error,
-                }) => match value.validate() {
-                    Ok(()) => (
-                        value,
-                        header.generation,
-                        LoadStatus::RecoveredFromBackup {
-                            generation: header.generation,
-                            primary_error,
-                        },
-                    ),
-                    Err(reason) => (
-                        CarPlayPairingRegistry::default(),
-                        0,
-                        LoadStatus::FallbackToDefaults { reason },
-                    ),
-                },
+                }) => (
+                    value,
+                    header.generation,
+                    LoadStatus::RecoveredFromBackup {
+                        generation: header.generation,
+                        primary_error,
+                    },
+                ),
                 Ok(DoubleBufferLoad::NotFound) => (
                     CarPlayPairingRegistry::default(),
                     0,
@@ -305,6 +366,7 @@ impl PersistManager {
                 ),
             },
         };
+        pairings.normalize();
 
         Self {
             platform,
@@ -320,6 +382,39 @@ impl PersistManager {
             pairings_load_status,
             vaults: cfg.vaults,
         }
+    }
+
+    /// Fast-path ACC-OFF quiesce for CLI/one-shot invocations (`greenlight-persist quiesce`):
+    /// - Starts from caller-provided `started` timestamp (measured from process/command entry).
+    /// - Disables `allow_auto_mount` and uses `AccessMode::QuiesceFast` (ZERO auto-mount,
+    ///   ZERO `probe_writable`, ZERO JSON loading, ZERO directory creation).
+    /// - Only quiesces an already-mounted RW removable partition (or existing explicit dir).
+    /// - Reserves [`QUIESCE_SYNC_REMOUNT_HEADROOM`] before starting optional vault writes.
+    pub fn quiesce_mounted_only(
+        mut cfg: PersistConfig,
+        mut platform: Box<dyn StoragePlatform>,
+        started: Instant,
+        budget: Duration,
+    ) -> QuiesceReport {
+        cfg.discovery.allow_auto_mount = false;
+        cfg.discovery.access_mode = AccessMode::QuiesceFast;
+
+        let mode = discover_storage(&cfg.discovery, platform.as_mut());
+        let mut mgr = Self {
+            platform,
+            mode,
+            quiesce_state: QuiesceState::Active,
+            settings: UserSettings::default(),
+            settings_gen: 0,
+            settings_dirty: false,
+            settings_load_status: LoadStatus::InMemoryDefaults,
+            pairings: CarPlayPairingRegistry::default(),
+            pairings_gen: 0,
+            pairings_dirty: false,
+            pairings_load_status: LoadStatus::InMemoryDefaults,
+            vaults: cfg.vaults,
+        };
+        mgr.quiesce_with_start(started, budget)
     }
 
     pub fn storage_mode(&self) -> &StorageMode {
@@ -393,6 +488,11 @@ impl PersistManager {
         if self.quiesce_state != QuiesceState::Active {
             return Ok(WriteOutcome::DeferredQuiesced);
         }
+        if self.mode.is_read_only() {
+            return Err(PersistError::Storage(StorageError::MountFailed(
+                "cannot persist settings: storage opened read-only".to_string(),
+            )));
+        }
         let Some(dir) = self.mode.data_dir().map(PathBuf::from) else {
             self.settings_dirty = false;
             return Ok(WriteOutcome::InMemoryOnly);
@@ -403,7 +503,7 @@ impl PersistManager {
             });
         }
         let next_gen = self.settings_gen.saturating_add(1);
-        let hdr = save_double_buffered(
+        let hdr = save_double_buffered_on_dev(
             &dir,
             SETTINGS_FILENAME,
             SETTINGS_SCHEMA_V1,
@@ -411,6 +511,7 @@ impl PersistManager {
             &self.settings,
             0o644,
             MAX_SETTINGS_BYTES,
+            self.mode.expected_st_dev(),
         )?;
         self.settings_gen = hdr.generation;
         self.settings_dirty = false;
@@ -419,7 +520,7 @@ impl PersistManager {
         })
     }
 
-    /// Mutate structured CarPlay/HomeKit pairings, validate keys, and commit atomically (`0600`).
+    /// Mutate structured CarPlay/HomeKit pairings, validate keys, normalize hex casing, and commit atomically (`0600`).
     pub fn update_carplay_pairings<F>(&mut self, f: F) -> Result<WriteOutcome, PersistError>
     where
         F: FnOnce(&mut CarPlayPairingRegistry) -> Result<(), String>,
@@ -427,6 +528,7 @@ impl PersistManager {
         let mut candidate = self.pairings.clone();
         f(&mut candidate).map_err(PersistError::Validation)?;
         candidate.validate().map_err(PersistError::Validation)?;
+        candidate.normalize();
         self.pairings = candidate;
         self.pairings_dirty = true;
         self.flush_carplay_pairings()
@@ -437,12 +539,22 @@ impl PersistManager {
         if self.quiesce_state != QuiesceState::Active {
             return Ok(WriteOutcome::DeferredQuiesced);
         }
+        if self.mode.is_read_only() {
+            return Err(PersistError::Storage(StorageError::MountFailed(
+                "cannot persist pairings: storage opened read-only".to_string(),
+            )));
+        }
         let Some(dir) = self.mode.data_dir().map(PathBuf::from) else {
             self.pairings_dirty = false;
             return Ok(WriteOutcome::InMemoryOnly);
         };
+        if !self.pairings_dirty && self.pairings_gen > 0 {
+            return Ok(WriteOutcome::Persisted {
+                generation: self.pairings_gen,
+            });
+        }
         let next_gen = self.pairings_gen.saturating_add(1);
-        let hdr = save_double_buffered(
+        let hdr = save_double_buffered_on_dev(
             &dir,
             CARPLAY_PAIRINGS_FILENAME,
             CARPLAY_PAIRINGS_SCHEMA_V1,
@@ -450,6 +562,7 @@ impl PersistManager {
             &self.pairings,
             0o600,
             MAX_PAIRINGS_BYTES,
+            self.mode.expected_st_dev(),
         )?;
         self.pairings_gen = hdr.generation;
         self.pairings_dirty = false;
@@ -470,6 +583,7 @@ impl PersistManager {
     /// Restore all registered key vaults from removable storage into volatile runtime dirs.
     ///
     /// Intended to be invoked during early boot BEFORE `bluetoothd` and CarPlay start.
+    /// Works cleanly even on read-only removable mounts (zero writes to SD/USB).
     /// In `InMemory` mode, returns `NoPersistedVault` cleanly without touching disk.
     pub fn restore_all_vaults(&self) -> Result<Vec<VaultRestoreOutcome>, PersistError> {
         let Some(dir) = self.mode.data_dir() else {
@@ -481,9 +595,10 @@ impl PersistManager {
                 })
                 .collect());
         };
+        let expected_dev = self.mode.expected_st_dev();
         let mut results = Vec::with_capacity(self.vaults.len());
         for b in &self.vaults {
-            results.push(restore_vault_from_disk(dir, b)?);
+            results.push(restore_vault_from_disk_on_dev(dir, b, expected_dev)?);
         }
         Ok(results)
     }
@@ -493,14 +608,47 @@ impl PersistManager {
         if self.quiesce_state != QuiesceState::Active {
             return Ok(Vec::new());
         }
+        if self.mode.is_read_only() {
+            return Err(PersistError::Storage(StorageError::MountFailed(
+                "cannot sync vaults: storage opened read-only".to_string(),
+            )));
+        }
         let Some(dir) = self.mode.data_dir() else {
             return Ok(Vec::new());
         };
+        let expected_dev = self.mode.expected_st_dev();
         let mut results = Vec::with_capacity(self.vaults.len());
         for b in &self.vaults {
-            results.push(sync_vault_to_disk(dir, b)?);
+            results.push(sync_vault_to_disk_on_dev(dir, b, expected_dev)?);
         }
         Ok(results)
+    }
+
+    /// Explicitly persist an intentional empty vault snapshot (e.g. after unpairing the last
+    /// Bluetooth or CarPlay device) so removed pairings are never resurrected on next boot.
+    pub fn clear_vault(&mut self, kind: &VaultKind) -> Result<VaultSyncOutcome, PersistError> {
+        kind.validate()?;
+        if self.quiesce_state != QuiesceState::Active {
+            return Ok(VaultSyncOutcome::RuntimeEmpty {
+                vault: kind.clone(),
+            });
+        }
+        if self.mode.is_read_only() {
+            return Err(PersistError::Storage(StorageError::MountFailed(
+                "cannot clear vault: storage opened read-only".to_string(),
+            )));
+        }
+        let Some(dir) = self.mode.data_dir().map(PathBuf::from) else {
+            return Ok(VaultSyncOutcome::Cleared {
+                vault: kind.clone(),
+                generation: 0,
+            });
+        };
+        Ok(clear_vault_on_disk_on_dev(
+            &dir,
+            kind,
+            self.mode.expected_st_dev(),
+        )?)
     }
 
     /// Execute the bounded ACC-OFF read-only quiesce sequence for Mazda Gen-1's
@@ -508,33 +656,47 @@ impl PersistManager {
     ///
     /// Order of operations:
     /// 1. Transition to `Quiescing` (blocks new disk writes).
-    /// 2. If within `budget`: flush dirty settings & dirty CarPlay pairings.
-    /// 3. If within `budget`: sync changed runtime vaults (BlueZ / CarPlay keys).
-    /// 4. Call `sync_filesystem(data_dir)` (`syncfs`).
-    /// 5. Call `remount_read_only(mount_point)` (`MS_REMOUNT | MS_RDONLY`) if mount-backed.
-    /// 6. Transition to `ReadOnlyQuiesced` (reads & RAM mutations remain safe).
+    /// 2. While within `budget.saturating_sub(QUIESCE_SYNC_REMOUNT_HEADROOM)`: flush dirty
+    ///    settings, dirty CarPlay pairings, and changed runtime vaults (BlueZ / CarPlay keys).
+    /// 3. Verify `expected_st_dev` and call `sync_filesystem` (`syncfs`).
+    /// 4. Call `remount_read_only(mount_point)` (`MS_REMOUNT | MS_RDONLY`) if mount-backed.
+    /// 5. Transition to `ReadOnlyQuiesced` ONLY if all required sync/remount steps succeeded;
+    ///    otherwise transition to `QuiescedPartial` so a subsequent retry re-attempts the failed step(s).
     pub fn quiesce_for_power_loss(&mut self, budget: Duration) -> QuiesceReport {
-        let started = Instant::now();
+        self.quiesce_with_start(Instant::now(), budget)
+    }
+
+    fn quiesce_with_start(&mut self, started: Instant, budget: Duration) -> QuiesceReport {
         let mut warnings = Vec::new();
         let mut flushed_settings = false;
         let mut flushed_pairings = false;
         let mut synced_vaults = Vec::new();
         let mut skipped_due_to_budget = false;
 
+        // True idempotency ONLY when prior quiesce completely succeeded!
         if self.quiesce_state == QuiesceState::ReadOnlyQuiesced {
+            let elapsed = started.elapsed();
             return QuiesceReport {
-                elapsed: started.elapsed(),
-                within_power_cut_window: true,
+                elapsed,
+                within_power_cut_window: elapsed <= ACC_OFF_USB_POWER_CUT_WINDOW,
                 storage_was_persistent: self.mode.is_persistent(),
                 flushed_settings: false,
                 flushed_pairings: false,
                 synced_vaults,
                 skipped_due_to_budget: false,
-                filesystem_synced: true,
+                filesystem_synced: self.mode.is_persistent() && !self.mode.is_read_only(),
                 remounted_read_only: self.mode.mount_point().is_some(),
                 warnings,
             };
         }
+
+        let prev_partial = match self.quiesce_state {
+            QuiesceState::QuiescedPartial {
+                filesystem_synced,
+                remounted_read_only,
+            } => Some((filesystem_synced, remounted_read_only)),
+            _ => None,
+        };
 
         self.quiesce_state = QuiesceState::Quiescing;
 
@@ -555,100 +717,187 @@ impl PersistManager {
             };
         };
 
-        // 1. Flush dirty settings if within budget.
-        if self.settings_dirty {
-            if started.elapsed() < budget {
-                let next_gen = self.settings_gen.saturating_add(1);
-                match save_double_buffered(
-                    &data_dir,
-                    SETTINGS_FILENAME,
-                    SETTINGS_SCHEMA_V1,
-                    next_gen,
-                    &self.settings,
-                    0o644,
-                    MAX_SETTINGS_BYTES,
-                ) {
-                    Ok(hdr) => {
-                        self.settings_gen = hdr.generation;
-                        self.settings_dirty = false;
-                        flushed_settings = true;
+        if self.mode.is_read_only() {
+            self.quiesce_state = QuiesceState::ReadOnlyQuiesced;
+            let elapsed = started.elapsed();
+            return QuiesceReport {
+                elapsed,
+                within_power_cut_window: elapsed <= ACC_OFF_USB_POWER_CUT_WINDOW,
+                storage_was_persistent: true,
+                flushed_settings: false,
+                flushed_pairings: false,
+                synced_vaults,
+                skipped_due_to_budget: false,
+                filesystem_synced: false,
+                remounted_read_only: self.mode.mount_point().is_some(),
+                warnings,
+            };
+        }
+
+        let expected_dev = self.mode.expected_st_dev();
+        let mount_point = self.mode.mount_point().map(PathBuf::from);
+        let write_deadline = budget.saturating_sub(QUIESCE_SYNC_REMOUNT_HEADROOM);
+
+        // Only perform optional dirty/vault writes on the initial Active -> Quiescing transition;
+        // on a QuiescedPartial retry, focus directly on completing syncfs + remount_ro.
+        if prev_partial.is_none() {
+            // 1. Flush dirty settings while write headroom remains.
+            if self.settings_dirty {
+                if started.elapsed() < write_deadline {
+                    let next_gen = self.settings_gen.saturating_add(1);
+                    match save_double_buffered_on_dev(
+                        &data_dir,
+                        SETTINGS_FILENAME,
+                        SETTINGS_SCHEMA_V1,
+                        next_gen,
+                        &self.settings,
+                        0o644,
+                        MAX_SETTINGS_BYTES,
+                        expected_dev,
+                    ) {
+                        Ok(hdr) => {
+                            self.settings_gen = hdr.generation;
+                            self.settings_dirty = false;
+                            flushed_settings = true;
+                        }
+                        Err(e) => warnings.push(format!("settings flush failed: {e}")),
                     }
-                    Err(e) => warnings.push(format!("settings flush failed: {e}")),
+                } else {
+                    skipped_due_to_budget = true;
+                    warnings.push(
+                        "skipped dirty settings flush: quiesce write headroom exhausted"
+                            .to_string(),
+                    );
+                }
+            }
+
+            // 2. Flush dirty CarPlay pairings while write headroom remains.
+            if self.pairings_dirty {
+                if started.elapsed() < write_deadline {
+                    let next_gen = self.pairings_gen.saturating_add(1);
+                    match save_double_buffered_on_dev(
+                        &data_dir,
+                        CARPLAY_PAIRINGS_FILENAME,
+                        CARPLAY_PAIRINGS_SCHEMA_V1,
+                        next_gen,
+                        &self.pairings,
+                        0o600,
+                        MAX_PAIRINGS_BYTES,
+                        expected_dev,
+                    ) {
+                        Ok(hdr) => {
+                            self.pairings_gen = hdr.generation;
+                            self.pairings_dirty = false;
+                            flushed_pairings = true;
+                        }
+                        Err(e) => warnings.push(format!("pairings flush failed: {e}")),
+                    }
+                } else {
+                    skipped_due_to_budget = true;
+                    warnings.push(
+                        "skipped dirty pairings flush: quiesce write headroom exhausted"
+                            .to_string(),
+                    );
+                }
+            }
+
+            // 3. Sync changed runtime vaults (BlueZ / CarPlay) while write headroom remains
+            //    and data_dir actually exists on the expected device (never create new dirs on ACC-OFF).
+            let data_dir_ready = expected_dev
+                .map(|dev| verify_dir_st_dev(&data_dir, dev).is_ok())
+                .unwrap_or_else(|| data_dir.is_dir());
+
+            if data_dir_ready {
+                for binding in &self.vaults {
+                    if started.elapsed() >= write_deadline {
+                        skipped_due_to_budget = true;
+                        warnings.push(format!(
+                            "skipped vault `{}` sync: quiesce write headroom exhausted",
+                            binding.kind
+                        ));
+                        continue;
+                    }
+                    match sync_vault_to_disk_on_dev(&data_dir, binding, expected_dev) {
+                        Ok(VaultSyncOutcome::Synced { vault, .. }) => synced_vaults.push(vault),
+                        Ok(VaultSyncOutcome::Unchanged { .. })
+                        | Ok(VaultSyncOutcome::RuntimeEmpty { .. })
+                        | Ok(VaultSyncOutcome::Cleared { .. }) => {}
+                        Err(e) => {
+                            warnings.push(format!("vault `{}` sync failed: {e}", binding.kind))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Verify device boundary and flush filesystem page cache (`syncfs`) BEFORE remounting RO.
+        let sync_target = if data_dir.exists() {
+            data_dir.clone()
+        } else if let Some(ref mp) = mount_point {
+            mp.clone()
+        } else {
+            data_dir.clone()
+        };
+
+        let filesystem_synced = if prev_partial.is_some_and(|(synced, _)| synced) {
+            true
+        } else {
+            let boundary_ok = match expected_dev {
+                Some(dev) => match verify_dir_st_dev(&sync_target, dev) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warnings.push(format!(
+                            "refusing syncfs after mount boundary change: {e}"
+                        ));
+                        false
+                    }
+                },
+                None => true,
+            };
+            if boundary_ok {
+                match self.platform.sync_filesystem(&sync_target) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warnings.push(format!("syncfs failed: {e}"));
+                        false
+                    }
                 }
             } else {
-                skipped_due_to_budget = true;
-                warnings.push("skipped dirty settings flush: quiesce budget exhausted".to_string());
-            }
-        }
-
-        // 2. Flush dirty CarPlay pairings if within budget.
-        if self.pairings_dirty {
-            if started.elapsed() < budget {
-                let next_gen = self.pairings_gen.saturating_add(1);
-                match save_double_buffered(
-                    &data_dir,
-                    CARPLAY_PAIRINGS_FILENAME,
-                    CARPLAY_PAIRINGS_SCHEMA_V1,
-                    next_gen,
-                    &self.pairings,
-                    0o600,
-                    MAX_PAIRINGS_BYTES,
-                ) {
-                    Ok(hdr) => {
-                        self.pairings_gen = hdr.generation;
-                        self.pairings_dirty = false;
-                        flushed_pairings = true;
-                    }
-                    Err(e) => warnings.push(format!("pairings flush failed: {e}")),
-                }
-            } else {
-                skipped_due_to_budget = true;
-                warnings.push("skipped dirty pairings flush: quiesce budget exhausted".to_string());
-            }
-        }
-
-        // 3. Sync changed runtime vaults (BlueZ / CarPlay) while budget remains.
-        for binding in &self.vaults {
-            if started.elapsed() >= budget {
-                skipped_due_to_budget = true;
-                warnings.push(format!(
-                    "skipped vault `{}` sync: quiesce budget exhausted",
-                    binding.kind
-                ));
-                continue;
-            }
-            match sync_vault_to_disk(&data_dir, binding) {
-                Ok(VaultSyncOutcome::Synced { vault, .. }) => synced_vaults.push(vault),
-                Ok(VaultSyncOutcome::Unchanged { .. })
-                | Ok(VaultSyncOutcome::RuntimeEmpty { .. }) => {}
-                Err(e) => warnings.push(format!("vault `{}` sync failed: {e}", binding.kind)),
-            }
-        }
-
-        // 4. Always flush filesystem page cache (`syncfs`) BEFORE remounting read-only.
-        let filesystem_synced = match self.platform.sync_filesystem(&data_dir) {
-            Ok(()) => true,
-            Err(e) => {
-                warnings.push(format!("syncfs failed: {e}"));
                 false
             }
         };
 
         // 5. Remount backing removable mountpoint read-only (`MS_REMOUNT | MS_RDONLY`).
-        let remounted_read_only = match self.mode.mount_point().map(PathBuf::from) {
-            Some(mp) => match self.platform.remount_read_only(&mp) {
-                Ok(()) => true,
-                Err(e) => {
-                    warnings.push(format!("remount RO failed for {}: {e}", mp.display()));
-                    false
+        let remounted_read_only = match mount_point.as_ref() {
+            Some(mp) => {
+                if prev_partial.is_some_and(|(_, ro)| ro) {
+                    true
+                } else {
+                    match self.platform.remount_read_only(mp) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            warnings
+                                .push(format!("remount RO failed for {}: {e}", mp.display()));
+                            false
+                        }
+                    }
                 }
-            },
+            }
             None => false,
         };
 
-        self.quiesce_state = QuiesceState::ReadOnlyQuiesced;
-        let elapsed = started.elapsed();
+        // 6. Honestly record completion vs partial quiesce so retries work!
+        let fully_quiesced = filesystem_synced && (mount_point.is_none() || remounted_read_only);
+        self.quiesce_state = if fully_quiesced {
+            QuiesceState::ReadOnlyQuiesced
+        } else {
+            QuiesceState::QuiescedPartial {
+                filesystem_synced,
+                remounted_read_only,
+            }
+        };
 
+        let elapsed = started.elapsed();
         QuiesceReport {
             elapsed,
             within_power_cut_window: elapsed <= ACC_OFF_USB_POWER_CUT_WINDOW,
@@ -665,10 +914,23 @@ impl PersistManager {
 
     /// Re-enable writable persistence (e.g., if driver switches ACC back ON before VIP sleep).
     pub fn resume_writable(&mut self) -> Result<(), PersistError> {
+        if self.mode.is_read_only() {
+            return Err(PersistError::Storage(StorageError::MountFailed(
+                "cannot resume writable: storage opened read-only".to_string(),
+            )));
+        }
         if self.quiesce_state == QuiesceState::Active {
             return Ok(());
         }
-        if let Some(mp) = self.mode.mount_point().map(PathBuf::from) {
+        let was_remounted_ro = matches!(
+            self.quiesce_state,
+            QuiesceState::ReadOnlyQuiesced
+                | QuiesceState::QuiescedPartial {
+                    remounted_read_only: true,
+                    ..
+                }
+        );
+        if was_remounted_ro && let Some(mp) = self.mode.mount_point().map(PathBuf::from) {
             self.platform.remount_read_write(&mp)?;
         }
         self.quiesce_state = QuiesceState::Active;

@@ -4,9 +4,11 @@
 //! deterministic `sanitize()` clamping so corrupted or hand-edited values never
 //! push unsafe backlight/tuner/timing parameters onto Mazda hardware.
 
+use crate::integrity::zeroize_string;
 use greenlight_hal::{TunerBand, VehicleSettingKey, VehicleSettingValue};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 /// Schema version for `settings.glp`.
 pub const SETTINGS_SCHEMA_V1: u32 = 1;
@@ -28,6 +30,15 @@ pub const FM_MAX_KHZ: u32 = 108_000;
 pub const AM_MIN_KHZ: u32 = 530;
 pub const AM_MAX_KHZ: u32 = 1_710;
 
+/// Maximum persisted `VehiclePreferences` entries.
+pub const MAX_VEHICLE_PREFERENCES: usize = 64;
+
+/// Maximum UTF-8 character length for a `VehiclePreferences` key.
+pub const MAX_VEHICLE_PREF_KEY_LEN: usize = 64;
+
+/// Maximum paired iOS CarPlay/HomeKit controllers stored in `CarPlayPairingRegistry`.
+pub const MAX_PAIRED_CONTROLLERS: usize = 32;
+
 // ── 1. User Settings (FM Presets, Night Trim #1, Commander #2, Audio, Vehicle) ─
 
 /// Top-level persisted Greenlight OS user settings (schema v1).
@@ -48,6 +59,7 @@ impl UserSettings {
         self.display.sanitize();
         self.commander.sanitize();
         self.audio.sanitize();
+        self.vehicle.sanitize();
     }
 }
 
@@ -347,10 +359,28 @@ impl VehiclePreferences {
 
     pub fn set(&mut self, key: VehicleSettingKey, value: VehicleSettingValue) {
         self.entries.insert(Self::key_name(key).to_string(), value);
+        self.sanitize();
     }
 
     pub fn get(&self, key: VehicleSettingKey) -> Option<&VehicleSettingValue> {
         self.entries.get(Self::key_name(key))
+    }
+
+    /// Enforce bounded entry count and key lengths, dropping empty or control-character keys.
+    pub fn sanitize(&mut self) {
+        let mut clean = BTreeMap::new();
+        for (raw_k, val) in std::mem::take(&mut self.entries) {
+            if clean.len() >= MAX_VEHICLE_PREFERENCES {
+                break;
+            }
+            let trimmed = raw_k.trim();
+            if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                continue;
+            }
+            let key: String = trimmed.chars().take(MAX_VEHICLE_PREF_KEY_LEN).collect();
+            clean.insert(key, val);
+        }
+        self.entries = clean;
     }
 }
 
@@ -376,21 +406,49 @@ pub struct PairedController {
 }
 
 /// Structured CarPlay / HomeKit identity and controller pairing key registry (`0600` on disk).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+///
+/// Implements redacted [`fmt::Debug`] (never logs `accessory_ltsk_hex`) and zeroes out the
+/// long-term secret key buffer on [`Drop`].
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CarPlayPairingRegistry {
     /// Accessory HAP pairing ID (e.g. `"AA:BB:CC:DD:EE:FF"`).
+    #[serde(default)]
     pub accessory_id: Option<String>,
     /// Accessory Ed25519 long-term secret key (64 hex chars = 32 bytes).
+    #[serde(default)]
     pub accessory_ltsk_hex: Option<String>,
     /// Accessory Ed25519 long-term public key (64 hex chars = 32 bytes).
+    #[serde(default)]
     pub accessory_ltpk_hex: Option<String>,
     /// Paired iOS controllers sorted by `controller_id`.
+    #[serde(default)]
     pub controllers: Vec<PairedController>,
 }
 
+impl fmt::Debug for CarPlayPairingRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CarPlayPairingRegistry")
+            .field("accessory_id", &self.accessory_id)
+            .field(
+                "accessory_ltsk_hex",
+                &self.accessory_ltsk_hex.as_ref().map(|_| "<redacted>"),
+            )
+            .field("accessory_ltpk_hex", &self.accessory_ltpk_hex)
+            .field("controllers", &self.controllers)
+            .finish()
+    }
+}
+
+impl Drop for CarPlayPairingRegistry {
+    fn drop(&mut self) {
+        if let Some(ref mut secret) = self.accessory_ltsk_hex {
+            zeroize_string(secret);
+        }
+    }
+}
+
 impl CarPlayPairingRegistry {
-    /// Validate hex key lengths and reject empty controller IDs.
+    /// Validate hex key lengths, controller count, non-empty IDs, and uniqueness of `controller_id`.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref k) = self.accessory_ltsk_hex {
             validate_hex_key("accessory_ltsk_hex", k, 64)?;
@@ -398,20 +456,45 @@ impl CarPlayPairingRegistry {
         if let Some(ref k) = self.accessory_ltpk_hex {
             validate_hex_key("accessory_ltpk_hex", k, 64)?;
         }
+        if self.controllers.len() > MAX_PAIRED_CONTROLLERS {
+            return Err(format!(
+                "paired controllers count {} exceeds cap {MAX_PAIRED_CONTROLLERS}",
+                self.controllers.len()
+            ));
+        }
+        let mut seen_ids = BTreeSet::new();
         for c in &self.controllers {
             if c.controller_id.trim().is_empty() {
                 return Err("paired controller_id must not be empty".to_string());
+            }
+            if !seen_ids.insert(c.controller_id.as_str()) {
+                return Err(format!("duplicate paired controller_id {:?}", c.controller_id));
             }
             validate_hex_key("controller.ltpk_hex", &c.ltpk_hex, 64)?;
         }
         Ok(())
     }
 
+    /// Normalize hex key casing to lowercase and sort controllers deterministically.
+    pub fn normalize(&mut self) {
+        if let Some(ref mut k) = self.accessory_ltsk_hex {
+            k.make_ascii_lowercase();
+        }
+        if let Some(ref mut k) = self.accessory_ltpk_hex {
+            k.make_ascii_lowercase();
+        }
+        for c in &mut self.controllers {
+            c.ltpk_hex.make_ascii_lowercase();
+        }
+        self.controllers
+            .sort_by(|a, b| a.controller_id.cmp(&b.controller_id));
+    }
+
     pub fn upsert_controller(&mut self, mut ctrl: PairedController) -> Result<(), String> {
         if ctrl.controller_id.trim().is_empty() {
             return Err("controller_id must not be empty".to_string());
         }
-        ctrl.ltpk_hex = ctrl.ltpk_hex.to_ascii_lowercase();
+        ctrl.ltpk_hex.make_ascii_lowercase();
         validate_hex_key("controller.ltpk_hex", &ctrl.ltpk_hex, 64)?;
         if let Some(existing) = self
             .controllers
@@ -420,6 +503,11 @@ impl CarPlayPairingRegistry {
         {
             *existing = ctrl;
         } else {
+            if self.controllers.len() >= MAX_PAIRED_CONTROLLERS {
+                return Err(format!(
+                    "paired controllers limit ({MAX_PAIRED_CONTROLLERS}) reached"
+                ));
+            }
             self.controllers.push(ctrl);
             self.controllers
                 .sort_by(|a, b| a.controller_id.cmp(&b.controller_id));

@@ -2,13 +2,15 @@
 //!
 //! Provides crash-safe persistence on removable SD/USB storage (`p4` Data partition per
 //! `docs/boot-spec.md`, zero writes to internal CMU NOR/NAND/eMMC/eFuses):
-//! - Versioned, CRC32-framed, double-buffered `UserSettings` (FM/AM presets, Night Trim &
+//! - Versioned, header+body CRC32-framed, double-buffered `UserSettings` (FM/AM presets, Night Trim &
 //!   Auto Screen-Off #1, Commander Home/Favorites mapping #2, audio & vehicle preferences)
-//! - Structured `0600` HomeKit/CarPlay pairing key registry (`CarPlayPairingRegistry`)
+//! - Structured `0600` HomeKit/CarPlay pairing key registry (`CarPlayPairingRegistry`) with
+//!   redacted `Debug` and drop zeroization
 //! - Atomic, permission-preserving directory snapshot vaults for BlueZ (`/var/lib/bluetooth`)
 //!   and CarPlay/HomeKit runtime key trees (`vault`)
-//! - Bounded ACC-OFF read-only quiesce (`quiesce_for_power_loss`) engineered for Mazda Gen-1's
-//!   **0.41 s** switched-ACC USB/SD power-drop window (#4)
+//! - Bounded ACC-OFF read-only quiesce (`quiesce_for_power_loss`, `quiesce_mounted_only`,
+//!   `spawn_quiesce_mounted_only`) engineered for Mazda Gen-1's **0.41 s** switched-ACC USB/SD
+//!   power-drop window (#4)
 //! - Clean `InMemory` fallback for bench/simulator runs with no removable media attached
 
 pub mod integrity;
@@ -18,30 +20,41 @@ pub mod storage;
 pub mod vault;
 
 pub use integrity::{
-    DoubleBufferLoad, FRAME_MAGIC, FrameHeader, IntegrityError, atomic_write_file, b64_decode,
-    b64_encode, crc32, decode_framed, encode_framed, load_double_buffered, save_double_buffered,
+    DoubleBufferLoad, FRAME_MAGIC, FrameHeader, IntegrityError, ZeroizingBytes, atomic_write_file,
+    atomic_write_file_on_dev, b64_decode, b64_encode, compute_frame_crc32, crc32, decode_framed,
+    encode_framed, load_double_buffered, load_double_buffered_validated, read_regular_bounded,
+    save_double_buffered, save_double_buffered_on_dev, verify_dir_st_dev, zeroize_bytes,
+    zeroize_string,
 };
 pub use manager::{
     ACC_OFF_USB_POWER_CUT_WINDOW, CARPLAY_PAIRINGS_FILENAME, DEFAULT_ACC_OFF_QUIESCE_BUDGET,
-    LoadStatus, PersistConfig, PersistError, PersistManager, QuiesceReport, QuiesceState,
-    SETTINGS_FILENAME, WriteOutcome,
+    LoadStatus, MAX_PAIRINGS_BYTES, MAX_SETTINGS_BYTES, PersistConfig, PersistError,
+    PersistManager, QUIESCE_SYNC_REMOUNT_HEADROOM, QuiesceReport, QuiesceState, QuiesceTask,
+    SETTINGS_FILENAME, WriteOutcome, spawn_quiesce_mounted_only,
 };
 pub use schema::{
     AM_MAX_KHZ, AM_MIN_KHZ, AudioSettings, AudioSource, AutoScreenOff, CARPLAY_PAIRINGS_SCHEMA_V1,
     CarPlayPairingRegistry, CommanderSettings, DisplaySettings, FM_MAX_KHZ, FM_MIN_KHZ,
-    FavoritesAction, HomeButtonMode, MAX_BACKLIGHT_LEVEL, MAX_RADIO_PRESETS, PairedController,
+    FavoritesAction, HomeButtonMode, MAX_BACKLIGHT_LEVEL, MAX_PAIRED_CONTROLLERS,
+    MAX_RADIO_PRESETS, MAX_VEHICLE_PREF_KEY_LEN, MAX_VEHICLE_PREFERENCES, PairedController,
     RadioPreset, SETTINGS_SCHEMA_V1, ScreenOffGate, TunerSettings, UserSettings,
     VehiclePreferences,
 };
 pub use storage::{
-    DATA_SUBDIR_NAME, DEFAULT_DATA_MOUNT, DeviceSafety, DiscoveryConfig, MockStoragePlatform,
-    MountEntry, StorageError, StorageMode, StorageOp, StoragePlatform, StoragePolicy, SysBlockInfo,
-    base_block_device, classify_device, discover_storage, find_mount_for_path,
-    native_storage_platform, parse_proc_mounts, verify_removable_dir,
+    AccessMode, CMUBOOT_MARKER_FILE, DATA_SUBDIR_NAME, DEFAULT_DATA_MOUNT, DeviceSafety,
+    DiscoveryConfig, MockStoragePlatform, MountEntry, PreservedMountFlags, StorageError,
+    StorageMode, StorageOp, StoragePlatform, StoragePolicy, SysBlockInfo,
+    VFAT_SECRET_MOUNT_OPTIONS, base_block_device, classify_device, discover_storage,
+    find_mount_for_path, is_cmu_boot_partition, mount_options_for_fstype, native_storage_platform,
+    parse_proc_mounts, verify_mount_boundary_stat, verify_removable_dir,
+    verify_removable_dir_with_mode,
 };
 pub use vault::{
     DEFAULT_BLUEZ_RUNTIME_DIR, DEFAULT_CARPLAY_RUNTIME_DIR, DEFAULT_MAX_VAULT_RAW_BYTES,
-    VAULT_SCHEMA_V1, VAULTS_SUBDIR, VaultBinding, VaultError, VaultFileEntry, VaultKind,
-    VaultRestoreOutcome, VaultSnapshot, VaultSyncOutcome, capture_runtime_dir,
-    restore_vault_from_disk, sync_vault_to_disk, validate_vault_rel_path,
+    MAX_VAULT_ENCODED_BYTES, MAX_VAULT_ENTRIES, MAX_VAULT_RECURSION_DEPTH, VAULT_SCHEMA_V1,
+    VAULTS_SUBDIR, VaultBinding, VaultError, VaultFileEntry, VaultKind, VaultRestoreOutcome,
+    VaultSnapshot, VaultSyncOutcome, capture_runtime_dir, clamp_vault_file_mode,
+    clear_vault_on_disk, clear_vault_on_disk_on_dev, restore_vault_from_disk,
+    restore_vault_from_disk_on_dev, sync_vault_to_disk, sync_vault_to_disk_on_dev,
+    validate_vault_rel_path,
 };

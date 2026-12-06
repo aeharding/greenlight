@@ -8,15 +8,15 @@ Enable true self-contained in-car driving across power cycles with **zero writes
 
 ## Storage Layout (`p4` Data Partition)
 
-Per `docs/boot-spec.md`, persistent runtime data lives on **partition 4 (`ext4`, `noatime,sync`)** of the removable SD card behind `usbh1` (`/dev/sda4`, mounted at `/mnt/data/greenlight-data`) — or on a verified removable USB drive (`/mnt/usb/greenlight-data`):
+Per `docs/boot-spec.md`, persistent runtime data lives on **partition 4 (`ext4`, `noatime,sync,nosuid,nodev,noexec`)** of the removable SD card behind `usbh1` (`/dev/sda4`, mounted at `/mnt/data/greenlight-data`) — or on a verified removable USB drive (`/mnt/usb/greenlight-data`, mounted `vfat` with `fmask=0177,dmask=0077,shortname=mixed,utf8` so secret keys are owner-only `0600`/`0700` even on FAT32):
 
 ```text
 /mnt/data/greenlight-data/
-├── settings.glp              # GLP1 CRC32-framed UserSettings (schema v1)
+├── settings.glp              # 0644 GLP1 CRC32-framed UserSettings (schema v1)
 ├── settings.glp.bak          # Double-buffered last-known-good settings backup
 ├── carplay_pairings.glp      # 0600 GLP1 CRC32-framed CarPlay/HomeKit Ed25519 keys
 ├── carplay_pairings.glp.bak  # Double-buffered last-known-good pairings backup
-└── vaults/
+└── vaults/                   # 0700 owner-only directory (created atomically via DirBuilder)
     ├── bluez.vault           # 0600 atomic snapshot of /var/lib/bluetooth
     ├── bluez.vault.bak
     ├── carplay-homekit.vault # 0600 atomic snapshot of /var/lib/greenlight/carplay
@@ -25,22 +25,42 @@ Per `docs/boot-spec.md`, persistent runtime data lives on **partition 4 (`ext4`,
 
 ---
 
-## Zero-Brick Internal Flash Guard
+## Zero-Brick Internal Flash Guard & Mount-Boundary Enforcement
 
-Under `StoragePolicy::RemovableOnly` (the production CMU default), `greenlight-persist` inspects `/proc/mounts` and `/sys/block/<base>` before mounting or writing:
+Under `StoragePolicy::RemovableOnly` (the production CMU default), `greenlight-persist` enforces strict fail-closed checks on `/proc/mounts`, `/dev/...`, `/sys/block/<base>`, and open directory descriptors before mounting or writing:
 
-- **Explicitly forbidden:** `mtd*`, `ubi*`, `ffx*`, eMMC `boot0`/`boot1`/`rpmb`, any `mmcblk*` behind `2198000` / `usdhc3` (internal `MMC04G` eMMC), any controller path referencing `gpmi`/`00112000`, `ecspi1`/`2008000`, or `ocotp`/`21bc000`, and volatile filesystems (`tmpfs`, `ramfs`, `rootfs`, `overlay`, `squashfs`).
-- **Allowed:** Verified removable USB mass-storage devices (`/dev/sd*` on `/usb` or `removable=1`) and external removable SD slots (`mmcblk*` with `removable=1` outside `usdhc3`).
-- **Graceful In-Memory Fallback:** If no verified writable removable partition is mounted (e.g., bench CMU without SD/USB, macOS laptop, or `greenlight-hal-sim`), `PersistManager::open` seamlessly activates `StorageMode::InMemory` so every API continues working in RAM with zero errors.
+- **Explicitly forbidden devices & controllers:**
+  - Block device classes: `mtd*`, `ubi*`, `ffx*`, `loop*`, `zram*`, `ram*`, eMMC `boot0`/`boot1`/`rpmb`.
+  - i.MX6Q internal flash controllers (canonicalized `/sys/block/<base>`):
+    - Internal eMMC: `2198000` / `usdhc3` (`MMC04G`) and `219c000` / `usdhc4`
+    - Internal NAND: `00112000`, `112000.nand` (mainline Linux DT `112000.nand-controller`), `112000.gpmi`, `gpmi`
+    - Internal NOR: `2008000` / `ecspi1`
+    - eFuses: `21bc000` / `ocotp`
+  - Volatile/pseudo filesystems: `tmpfs`, `ramfs`, `rootfs`, `devtmpfs`, `overlay`, `squashfs`, etc.
+  - `CMUBOOT` boot partitions: any already-mounted or auto-mounted partition containing `cmu-boot.toml` (e.g. `sda1`) is immediately skipped / unmounted (`umount2`) and never mutated.
+- **Fail-closed removable classification:**
+  - `/dev/...` symlinks are canonicalized before extracting `base_block_device`.
+  - Canonical `/sys/block/<base>` (`sysfs_target`) is **mandatory** — missing sysfs metadata always fails closed (`Unverified`).
+  - `/dev/sd*` requires verified `sysfs_target` AND (`removable == 1` OR USB bus path `/usb`).
+  - `/dev/mmcblk*` is permitted **only** when `removable == 1`, `/sys/block/<base>/device/type == "SD"` (rejects `"MMC"` eMMC), and `sysfs_target` excludes `2198000`/`usdhc3`/`219c000`/`usdhc4`.
+- **Anti-traversal, anti-symlink & post-mount `st_dev` verification:**
+  - `verify_removable_dir` rejects `..` (`Component::ParentDir`), walks up via `symlink_metadata` to canonicalize the deepest existing ancestor (catching dangling symlinks), rejects any symlink or sub-mount along the mount path, and verifies `stat(mp).st_dev != stat(mp/..).st_dev`.
+  - Opening or mounting removable storage records the mount's `expected_st_dev`. Every write, vault operation, and `syncfs` opens the target directory with `O_DIRECTORY | O_NOFOLLOW` and re-verifies `fstat(dir_fd).st_dev == expected_st_dev` — never calling `create_dir_all` across an unmounted or hot-unplugged mountpoint.
+  - Auto-mount always calls `umount2(2)` if post-mount verification, `CMUBOOT` detection, or `probe_writable` fails (zero leaked/stacked mounts).
+- **Access Modes (`AccessMode`):**
+  - `AccessMode::ReadWrite`: full persistence (creates `greenlight-data` if absent, probes writability with unique `O_CREAT | O_EXCL | O_NOFOLLOW` probe file).
+  - `AccessMode::ReadOnly`: zero-write mode used by `status`, `restore`, and `settings show`; accepts read-only removable mounts with zero `create_dir`, zero `probe_writable`, and zero auto-mount.
+  - `AccessMode::QuiesceFast`: fast ACC-OFF path used by `quiesce`; accepts only already-mounted RW removable mounts with zero auto-mount, zero `probe_writable`, and zero JSON loading.
+- **Graceful In-Memory Fallback:** If no verified removable partition is available (bench CMU without SD/USB, macOS host, or `greenlight-hal-sim`), `PersistManager::open` seamlessly activates `StorageMode::InMemory`.
 
 ---
 
 ## Crash-Safe Write Protocol (`GLP1` + Double Buffering)
 
-Every persisted file uses a human-readable header + IEEE 802.3 CRC32 over the exact UTF-8 JSON body:
+Every persisted file uses a human-readable header whose metadata (`schema`, `gen`, `ts`, `len`) AND exact UTF-8 JSON body are jointly protected by IEEE 802.3 CRC32:
 
 ```text
-GLP1 crc32=a1b2c3d4 schema=1 gen=7 ts=1764988800
+GLP1 crc32=a1b2c3d4 schema=1 gen=7 ts=1764988800 len=412
 {
   "tuner": { ... },
   "display": { ... },
@@ -50,40 +70,64 @@ GLP1 crc32=a1b2c3d4 schema=1 gen=7 ts=1764988800
 }
 ```
 
-1. **Rotate known-good primary to `.bak`:** If the existing primary file passes CRC32 verification, it is atomically rotated (`tmp` → `fsync` → `rename` → `fsync(dir)`) into `.bak`.
-2. **Atomic commit of new generation:** The new framed file is written to `.tmp`, `fsync`'d, `rename(2)`'d over primary, and the parent directory is `fsync`'d.
-3. **Automatic recovery on load:** If primary is missing or fails CRC32/JSON validation (e.g. abrupt power cut mid-FTL flush), load transparently recovers from `.bak` (`LoadStatus::RecoveredFromBackup`). If both are corrupt, load falls back to sanitized defaults (`LoadStatus::FallbackToDefaults`) — never panicking or blocking boot.
+The CRC32 is computed over the canonical metadata prefix followed directly by the body bytes:
+
+```text
+GLP1 schema=<schema> gen=<gen> ts=<ts> len=<len>\n<UTF-8 JSON payload bytes>
+```
+
+Header parsing requires exact 8 hex digits for `crc32=`, strict unsigned digits for `schema=`/`gen=`/`ts=`/`len=`, and rejects duplicate or unknown keys.
+
+1. **Write-side size cap enforcement:** Encoded byte length is checked against `max_bytes` **before** rotating `.bak` or touching disk, preventing self-inflicted `TooLarge` load failures on the next boot.
+2. **Rotate known-good primary to `.bak`:** If the existing primary file passes `O_NOFOLLOW | O_NONBLOCK` bounded read and full `GLP1` CRC32 verification, it is atomically rotated into `.bak`.
+3. **TOCTOU-free atomic commit:** Each write opens a unique staging file `.{filename}.{pid}.{seq}.tmp` with `O_CREAT | O_EXCL | O_NOFOLLOW` and explicit `mode` (`0600` for secret pairings/vaults), guarded by an RAII unlink-on-failure drop guard, then `fchmod` (failing closed on POSIX filesystem errors), `write_all`, `flush`, `fsync(tmp)`, `rename(2)`, and `fsync(dir_fd)`.
+4. **Automatic semantic & integrity recovery on load:** `load_double_buffered_validated` verifies CRC32, JSON decoding, AND domain validation (`CarPlayPairingRegistry::validate`, full `VaultSnapshot` `vault_name`/`total_raw_bytes`/`content_crc32`/path-prefix checks). If primary fails any check, load transparently recovers from `.bak` (`LoadStatus::RecoveredFromBackup`); only if both fail does it fall back to sanitized defaults (`LoadStatus::FallbackToDefaults`).
+
+### Secret Handling & Vault Hardening
+- `CarPlayPairingRegistry`, `VaultFileEntry`, and `VaultSnapshot` implement redacted `Debug` (never logging `accessory_ltsk_hex` or `data_b64`) and zeroize secret buffers with volatile writes on `Drop`.
+- `vaults/` and restored `runtime_dir` trees are created atomically with `DirBuilder::mode(0o700)` (no `0755 -> chmod` window), symlinked dirs/files are rejected, capture depth is capped at `16`, `read_dir` I/O errors propagate cleanly, and restored file modes are clamped to owner-only `(mode & 0o600) | 0o400`.
+- `PersistManager::clear_vault(&mut self, &VaultKind)` persists an intentional empty vault snapshot when the last Bluetooth or CarPlay device is unpaired so removed pairings do not resurrect on the next boot.
+- `VaultKind::validate` rejects FAT32/Windows reserved names (`con`, `prn`, `aux`, `nul`, `com1..9`, `lpt1..9`).
 
 ### Persisted Domains
 - **FM/AM Tuner & Presets:** Active band, last tuned frequency (clamped to FM `87.5–108.0 MHz` / AM `530–1710 kHz`), up to 18 deduplicated presets.
 - **Display, Night Trim & Auto Screen-Off (#1):** Day/night LVDS backlight (`0..=5000`), Night Trim offset (`-1000..=1000`), Auto Screen-Off (`Off`/`15s`/`30s`/`60s`/`2m`), CAN night gate (`NightOnly` vs `Always`), `wake_for_nav_guidance`, `wake_on_audio_volume`, `backlight_ramp_ms` (`100..=3000`, default `800`).
 - **Commander Mapping (#2):** `HomeButtonMode` (`StockMazda` short=CarPlay `AC Home` / long=Greenlight Home vs `ShortGreenlight`), `FavoritesAction` (`ToggleCarPlayHome`, `NativeFavorites`, `ToggleScreenOff`, `BookmarkFlightRecorder`), and `long_press_ms` (`250..=1500`, default `600`).
-- **Audio & Vehicle Preferences:** Media/Nav/Voice volumes, mute state, last source, and `greenlight-hal::VehicleSettingKey` values.
-- **BlueZ BT Pairings & CarPlay/HomeKit Keys:** Both structured `0600` `CarPlayPairingRegistry` (accessory Ed25519 keys + paired controllers) AND atomic snapshot vaults (`bluez.vault`, `carplay-homekit.vault`) that preserve `0600`/`0700` POSIX permissions even on FAT32 USB drives and skip writes completely when unchanged.
+- **Audio & Vehicle Preferences:** Media/Nav/Voice volumes, mute state, last source, and bounded `greenlight-hal::VehicleSettingKey` preferences (max 64 entries, max 64-char keys).
+- **BlueZ BT Pairings & CarPlay/HomeKit Keys:** Both structured `0600` `CarPlayPairingRegistry` (max 32 controllers, duplicate `controller_id` rejected, lowercase hex normalization) AND atomic snapshot vaults (`bluez.vault`, `carplay-homekit.vault`).
 
 ---
 
-## 0.41 s ACC-OFF Power-Cut Quiesce Timeline (#4)
+## 0.41 s ACC-OFF Power-Cut Quiesce Timeline & FMVSS 111 Isolation (#4)
 
 On Mazda Gen-1, switched ACC pin `1K` drops external USB hub / SD card power **0.41 s (410 ms)** after ACC OFF while the i.MX6 remains awake under VIP power hold.
 
-On `PowerEvent::AccChanged { on: false }` / `ShutdownRequested`, call `PersistManager::quiesce_for_power_loss(DEFAULT_ACC_OFF_QUIESCE_BUDGET)` (`250 ms` budget, leaving `160 ms` margin before rail collapse):
+### Quiesce Sequence
+On `PowerEvent::AccChanged { on: false }` / `ShutdownRequested`:
 
-1. Switch to `QuiesceState::Quiescing` (new writes are deferred to RAM only).
-2. Within budget: flush any deferred dirty settings/pairings and sync changed BlueZ/CarPlay vaults.
-3. Call `syncfs(data_dir)` to flush only the removable data filesystem page cache.
-4. Call `mount(NULL, mount_point, NULL, MS_REMOUNT | MS_RDONLY, NULL)` to close the ext4 journal / mark FAT32 clean **before** power drops.
-5. Switch to `QuiesceState::ReadOnlyQuiesced` (call `resume_writable()` if ACC turns back ON before VIP sleep).
+1. Transition to `QuiesceState::Quiescing` (new writes are deferred to RAM only).
+2. Reserve explicit headroom (`QUIESCE_SYNC_REMOUNT_HEADROOM = 60 ms`) at the tail of the `250 ms` budget so optional writes stop at `190 ms`, guaranteeing time for `syncfs` + `remount_ro` well inside the `410 ms` power-cut window.
+3. Re-verify `expected_st_dev` and call `syncfs(dir_fd)` (never falls back to unbounded global `libc::sync()` on `ENOSYS`).
+4. Call `mount(NULL, mount_point, NULL, MS_REMOUNT | MS_RDONLY | preserved_flags, NULL)`, preserving existing `MS_NOATIME | MS_SYNCHRONOUS | MS_NOSUID | MS_NODEV | MS_NOEXEC` flags (and preserving them again when `resume_writable()` clears `MS_RDONLY` on an ACC OFF→ON bounce).
+5. Transition to `QuiesceState::ReadOnlyQuiesced` **only** if both `syncfs` and `remount_ro` succeeded; if either failed (e.g. `EBUSY`), record `QuiesceState::QuiescedPartial { filesystem_synced, remounted_read_only }` so a subsequent retry genuinely re-attempts the failed step(s).
+
+### FMVSS 111 & 500 ms `DO_WDI` Worker-Thread Isolation
+A failing or abruptly unplugged USB SD card reader can block synchronous `fsync`/`syncfs`/`mount` calls in kernel `TASK_UNINTERRUPTIBLE` state for up to 30 s. **NEVER** invoke synchronous disk quiesce directly on `greenlightd`'s main VIP/FMVSS-111 thread (which must service 500 ms `DO_WDI` watchdogs and 0 ms Reverse camera preemption).
+
+Instead, offload persistence and ACC-OFF quiesce to a dedicated worker thread using `spawn_quiesce_mounted_only(cfg, platform, DEFAULT_ACC_OFF_QUIESCE_BUDGET)` (which runs `PersistManager::quiesce_mounted_only` on a named `gl-persist-quiesce` thread and returns a non-blocking `QuiesceTask` polled via `try_recv()` / `wait_timeout()` between VIP ticks).
 
 ### Early-Boot / Shutdown CLI Usage
 
 ```sh
-# Early boot (before bluetoothd & CarPlay start):
+# Read-only status inspection (zero SD writes; works on RO mounts):
+greenlight-persist status
+
+# Early boot (before bluetoothd & CarPlay start; zero SD writes; works on RO mounts):
 greenlight-persist restore
 
 # Periodic or post-pairing checkpoint:
 greenlight-persist sync
 
-# Immediately on ACC OFF (completes well inside the 410 ms USB/SD power-drop window):
+# Immediately on ACC OFF (starts timer at entry; no auto-mount, no probe, no JSON load):
 greenlight-persist quiesce --budget-ms 250
 ```
