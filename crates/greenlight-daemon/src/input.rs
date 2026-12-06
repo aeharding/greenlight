@@ -269,7 +269,7 @@ enum ControlAction {
     Mark(String),
     Event {
         ev: UiEvent,
-        auto_release: Option<CarKey>,
+        auto_release: Option<(CarKey, Duration)>,
     },
     Ignore,
 }
@@ -339,7 +339,7 @@ fn parse_control_command(line: &str) -> ControlAction {
         "home-mode" if p.len() >= 2 => match p[1] {
             "stock" => Some(UiEvent::SetCommanderMapping {
                 home: CommanderHomeMapping::StockMazda,
-                favorites: FavoritesMapping::ToggleCarPlayGreenlight,
+                favorites: FavoritesMapping::NativeFavorites,
             }),
             "fav" | "favorites" => Some(UiEvent::SetCommanderMapping {
                 home: CommanderHomeMapping::StockMazda,
@@ -376,13 +376,16 @@ fn parse_control_command(line: &str) -> ControlAction {
         _ => None,
     };
     let auto_release = match p[0] {
-        "select" => Some(CarKey::CommanderPush),
-        "back" => Some(CarKey::Back),
-        "home-short" => Some(CarKey::Home),
-        "favorites" | "fav" => Some(CarKey::Favorites),
-        "mute" => Some(CarKey::SwcMute),
-        "music" => Some(CarKey::Music),
-        "nav" => Some(CarKey::Nav),
+        "select" => Some((CarKey::CommanderPush, CTL_AUTO_RELEASE_DELAY)),
+        "back" => Some((CarKey::Back, CTL_AUTO_RELEASE_DELAY)),
+        "home-short" => Some((CarKey::Home, CTL_AUTO_RELEASE_DELAY)),
+        // Schedule 650 ms release for `home-long` so ButtonRouter crosses the 600 ms long-press
+        // threshold cleanly and never leaves `Home` logically stuck held (P2-4).
+        "home-long" => Some((CarKey::Home, Duration::from_millis(650))),
+        "favorites" | "fav" => Some((CarKey::Favorites, CTL_AUTO_RELEASE_DELAY)),
+        "mute" => Some((CarKey::SwcMute, CTL_AUTO_RELEASE_DELAY)),
+        "music" => Some((CarKey::Music, CTL_AUTO_RELEASE_DELAY)),
+        "nav" => Some((CarKey::Nav, CTL_AUTO_RELEASE_DELAY)),
         _ => None,
     };
     match ev {
@@ -400,8 +403,13 @@ struct AutoReleaseQueue {
 }
 
 impl AutoReleaseQueue {
+    #[allow(dead_code)]
     fn schedule(&mut self, key: CarKey, now: Instant) {
-        let deadline = now + CTL_AUTO_RELEASE_DELAY;
+        self.schedule_after(key, CTL_AUTO_RELEASE_DELAY, now);
+    }
+
+    fn schedule_after(&mut self, key: CarKey, delay: Duration, now: Instant) {
+        let deadline = now + delay;
         if let Some(entry) = self.pending.iter_mut().find(|(k, _)| *k == key) {
             entry.1 = deadline;
         } else {
@@ -500,8 +508,8 @@ fn run_control_udp_loop(
                         {
                             g.push_back(ev);
                         }
-                        if let Some(key) = auto_release {
-                            releases.schedule(key, Instant::now());
+                        if let Some((key, delay)) = auto_release {
+                            releases.schedule_after(key, delay, Instant::now());
                         }
                     }
                     ControlAction::Ignore => {}

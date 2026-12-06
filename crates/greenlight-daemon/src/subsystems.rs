@@ -21,9 +21,9 @@
 
 use greenlight_carplay::modes::ResourceTransfer;
 use greenlight_carplay::{
-    ButtonRouter, ButtonRouterConfig, CallTimerTracker, CarPlayHidAction, CarPlayRouteGuidance,
-    CarPlayUiUrl, CommanderHomeMapping, ContinuityCommand, ContinuityEvent, Entity,
-    FavoritesMapping, ModeArbitrator, ModeChangeRequest, ModeEffect, ModeStateSnapshot,
+    BorrowReason, ButtonRouter, ButtonRouterConfig, CallTimerTracker, CarPlayHidAction,
+    CarPlayRouteGuidance, CarPlayUiUrl, CommanderHomeMapping, ContinuityCommand, ContinuityEvent,
+    Entity, FavoritesMapping, ModeArbitrator, ModeChangeRequest, ModeEffect, ModeStateSnapshot,
     ModeTransferType, NativeDestination, NightModeOverride, NightModeSync, OemIconSet,
     ResourceConstraint, ResourceKind, RouteAction,
 };
@@ -202,7 +202,13 @@ pub struct DaemonSubsystems<A: AudioHardware, B: BacklightSink> {
     last_call_secs_pushed: Option<u32>,
     last_nav_focus: bool,
     last_speech_focus: bool,
+    last_mic_powered: bool,
     last_kodo_scrim_u8: u8,
+    continuity_hid_peer: bool,
+    continuity_session_active: bool,
+    prev_video_live: bool,
+    remote_screen_borrow_owner: Option<Entity>,
+    remote_audio_borrow_owner: Option<Entity>,
     bench_rds_sim: Option<BenchRdsSimulator>,
     last_sim_rds_ms: u64,
 
@@ -228,8 +234,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             tuner: FmTunerController::with_bench_presets(),
             modes: ModeArbitrator::new(),
             buttons: ButtonRouter::new(button_cfg),
-            // Default car state is day=false (night=true) until VIP 0x00e0 arrives, matching Kodo Obsidian default
-            night_sync: NightModeSync::new(true),
+            // Align NightModeSync initial state with DayNightBacklightController::new() (day=false night)
+            // until VIP 0x00e0 CAN illumination arrives (P2-3).
+            night_sync: NightModeSync::new(false),
             call_timer: CallTimerTracker::new(),
             oem_icons,
             nav_wake_threshold_m: DEFAULT_NAV_WAKE_THRESHOLD_M,
@@ -242,7 +249,13 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             last_call_secs_pushed: None,
             last_nav_focus: false,
             last_speech_focus: false,
+            last_mic_powered: false,
             last_kodo_scrim_u8: 0,
+            continuity_hid_peer: false,
+            continuity_session_active: false,
+            prev_video_live: false,
+            remote_screen_borrow_owner: None,
+            remote_audio_borrow_owner: None,
             bench_rds_sim: if sim_rds {
                 Some(BenchRdsSimulator::new())
             } else {
@@ -256,16 +269,14 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         }
     }
 
-    /// Initialize codec routing + initial hardware backlight state once at startup.
+    /// Initialize codec routing once at startup.
+    /// Note: `DayNightBacklightController` and `NightModeSync` start aligned in Day (`night=false`),
+    /// while `KodoEngine::new_live()` renders Obsidian Night on unconnected bench harnesses until
+    /// the first live VIP `0x00e0` CAN illumination frame aligns all three (P2-3).
     pub fn init(&mut self, now_ms: u64) {
         if let Err(e) = self.audio.init(now_ms) {
             eprintln!("GREENLIGHT_AUDIO_INIT_WARN: {e}");
         }
-        // Align initial night_sync with backlight default (day mode until VIP 0x00e0 says night)
-        let _ = self.night_sync.on_vehicle_event(&VehicleEvent::IlluminationChanged {
-            night_mode: self.backlight.is_night_mode(),
-            dimmer_level: if self.backlight.is_night_mode() { 30 } else { 100 },
-        });
     }
 
     pub fn is_display_sleeping_or_fading(&self) -> bool {
@@ -352,6 +363,13 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     }
 
     /// Handle FMVSS 111 hardware Reverse gear state change (`0 ms` unconditional wake + borrow).
+    ///
+    /// Dispatches `KodoInput::ReverseChanged` BEFORE `apply_mode_effects()` (P0-4):
+    /// - On entry (`engaged == true`), Kodo immediately enters `Screen::Reverse` and latches its
+    ///   FMVSS 111 lockout.
+    /// - On exit (`engaged == false`), Kodo lifts its hardware Reverse lockout first so any
+    ///   `ModeEffect::FocusCarPlayScreen` / `ShowNativeScreen` from ownership changes that occurred
+    ///   while in Reverse (e.g., an incoming phone call) is honored rather than silently dropped!
     pub fn on_reverse_changed(
         &mut self,
         engaged: bool,
@@ -370,9 +388,29 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             self.last_kodo_scrim_u8 = 0;
             engine.handle_input(KodoInput::SetNightScrim(0.0), now_s);
         }
+        engine.handle_input(KodoInput::ReverseChanged { engaged }, now_s);
         let effects = self.modes.set_reverse_engaged(engaged);
         self.apply_mode_effects(&effects, now_ms, engine, now_s);
-        engine.handle_input(KodoInput::ReverseChanged { engaged }, now_s);
+    }
+
+    /// Update observed H.264/SHM CarPlay video stream liveness without falsely tearing down an
+    /// active Continuity IPC session when video pauses while backgrounded or in Reverse (P0-5).
+    /// Returns `true` on a rising `false -> true` video edge.
+    pub fn on_video_stream_live(
+        &mut self,
+        video_live: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) -> bool {
+        if video_live == self.prev_video_live {
+            return false;
+        }
+        self.prev_video_live = video_live;
+        if !self.continuity_session_active {
+            self.on_carplay_connected(video_live, now_ms, engine, now_s);
+        }
+        video_live
     }
 
     /// Handle CarPlay connectivity change (from either `video_ipc`/`projection_shm` or Continuity IPC).
@@ -403,19 +441,21 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 self.apply_mode_effects(&eff, now_ms, engine, now_s);
             }
         } else {
+            self.remote_screen_borrow_owner = None;
+            self.remote_audio_borrow_owner = None;
+            self.swallowing_wake_key = None;
             let effects = self.modes.on_carplay_disconnected();
             self.night_sync.on_carplay_disconnected();
             self.call_timer.clear();
-            self.sync_call_state_effects(now_ms, engine, now_s);
             if self.last_nav_focus {
                 self.last_nav_focus = false;
                 let _ = self.backlight.set_nav_maneuver_active(false, now_ms);
                 let _ = self.audio.release_focus(HalAudioStream::Navigation, now_ms);
+                self.sync_audio_to_kodo(now_ms, false, engine, now_s);
             }
-            if self.last_speech_focus {
-                self.last_speech_focus = false;
-                let _ = self.audio.release_focus(HalAudioStream::Voice, now_ms);
-            }
+            // Releases Telephony/Voice focus, turns OFF hardware mic bias + VIP MSG_MIC_PWR_EN(false),
+            // and clears the Kodo (400, 34) call timer cleanly (P0-3).
+            self.sync_call_and_speech_effects(now_ms, engine, now_s);
             self.apply_mode_effects(&effects, now_ms, engine, now_s);
             engine.handle_input(KodoInput::CarPlayConnected(false), now_s);
         }
@@ -478,11 +518,29 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     /// Advertise current Night Mode and validated Mazda OEM icons immediately when a new
     /// `greenlight-carplay-rx` client connects on `/run/greenlight/carplay-continuity.sock`.
     pub fn on_continuity_client_accepted(&mut self) {
+        self.continuity_hid_peer = true;
         self.push_continuity(ContinuityCommand::SetNightMode {
             enabled: self.night_sync.effective_night_mode(),
         });
         if let Some(ref icons) = self.oem_icons {
             self.push_continuity(icons.to_set_oem_icons_command());
+        }
+    }
+
+    /// Handle Unix Continuity client EOF / disconnect (P0-2, P0-5): fall back to legacy HID
+    /// transport and tear down the session if no active video stream remains.
+    pub fn on_continuity_client_disconnected(
+        &mut self,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        self.continuity_hid_peer = false;
+        if self.continuity_session_active {
+            self.continuity_session_active = false;
+            if !self.prev_video_live {
+                self.on_carplay_connected(false, now_ms, engine, now_s);
+            }
         }
     }
 
@@ -553,18 +611,22 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         engine: &mut KodoEngine,
         now_s: f64,
     ) -> InputWakeDisposition {
-        // 1. Issue #1 first-blip wake: swallow press AND its matching release if display was asleep
+        // 1. Issue #1 first-blip wake: swallow press AND its matching release if display was asleep.
+        //    Clear any stale wake-key marker on a fresh press edge so a previous wake release handled
+        //    on the VIP fast-path never lingers (P1-6).
         if !pressed && self.swallowing_wake_key == Some(key) {
             self.swallowing_wake_key = None;
             return InputWakeDisposition::ConsumedForWake;
         }
-        if pressed
-            && !self.modes.is_reverse_active()
-            && self.on_wake_trigger(WakeTrigger::Commander, now_ms)
-                == InputWakeDisposition::ConsumedForWake
-        {
-            self.swallowing_wake_key = Some(key);
-            return InputWakeDisposition::ConsumedForWake;
+        if pressed {
+            self.swallowing_wake_key = None;
+            if !self.modes.is_reverse_active()
+                && self.on_wake_trigger(WakeTrigger::Commander, now_ms)
+                    == InputWakeDisposition::ConsumedForWake
+            {
+                self.swallowing_wake_key = Some(key);
+                return InputWakeDisposition::ConsumedForWake;
+            }
         }
 
         // 2. 40 ms mechanical switch debounce on press edges
@@ -668,19 +730,28 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     ) {
         match route {
             RouteAction::None | RouteAction::BlockedByReverse => {}
-            RouteAction::CarPlayHid(action) => {
-                match action {
-                    CarPlayHidAction::AcHomePulse => {
+            RouteAction::CarPlayHid(action) => match action {
+                // Single authoritative transport (P0-2): use Continuity IPC when a Continuity peer
+                // is attached; otherwise use legacy UDP 127.0.0.1:49876 HID bridge without duplicating.
+                CarPlayHidAction::AcHomePulse => {
+                    if self.continuity_hid_peer {
+                        self.push_continuity(ContinuityCommand::SendHid { action });
+                    } else {
                         self.push_directive(DaemonDirective::CarPlayHidHome { pressed: true });
                         self.ac_home_release_at_ms = Some(now_ms.saturating_add(AC_HOME_PULSE_MS));
                     }
-                    CarPlayHidAction::AcBack { pressed } => {
+                }
+                CarPlayHidAction::AcBack { pressed } => {
+                    if self.continuity_hid_peer {
+                        self.push_continuity(ContinuityCommand::SendHid { action });
+                    } else {
                         self.push_directive(DaemonDirective::CarPlayHidBack { pressed });
                     }
-                    _ => {}
                 }
-                self.push_continuity(ContinuityCommand::SendHid { action });
-            }
+                _ => {
+                    self.push_continuity(ContinuityCommand::SendHid { action });
+                }
+            },
             RouteAction::CarPlayRequestUi(url) => {
                 self.push_continuity(ContinuityCommand::RequestUi {
                     url: url.as_url_str().to_string(),
@@ -872,10 +943,17 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             } => {
                 let mut cfg = self.buttons.config();
                 match value {
-                    1 => {
+                    // 0 = "Stock + Fav" (ButtonRouterConfig::default())
+                    0 => {
                         cfg.home_mapping = CommanderHomeMapping::StockMazda;
                         cfg.favorites_mapping = FavoritesMapping::ToggleCarPlayGreenlight;
                     }
+                    // 1 = "Stock Mazda" (pure Stock Mazda: Favorites stays native)
+                    1 => {
+                        cfg.home_mapping = CommanderHomeMapping::StockMazda;
+                        cfg.favorites_mapping = FavoritesMapping::NativeFavorites;
+                    }
+                    // 2 = "Short Home" (short Home exits directly to Greenlight)
                     2 => {
                         cfg.home_mapping = CommanderHomeMapping::ShortExitsToGreenlight;
                         cfg.favorites_mapping = FavoritesMapping::NativeFavorites;
@@ -907,6 +985,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 rx_version,
                 capabilities,
             } => {
+                self.continuity_hid_peer = true;
                 println!(
                     "GREENLIGHT_CARPLAY_CONTINUITY_HELLO: rx={rx_version} caps={capabilities:?}"
                 );
@@ -924,6 +1003,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 device_name,
                 wireless,
             } => {
+                self.continuity_session_active = connected;
                 println!(
                     "GREENLIGHT_CARPLAY_SESSION: connected={connected} wireless={wireless} device={device_name:?}"
                 );
@@ -933,11 +1013,24 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 self.reconcile_remote_mode_snapshot(&snapshot, now_ms, engine, now_s);
             }
             ContinuityEvent::RouteGuidance { guidance } => {
-                self.on_route_guidance(&guidance, now_ms);
+                self.on_route_guidance(&guidance, now_ms, engine, now_s);
             }
             ContinuityEvent::CallState { call } => {
+                let prev_timer = self.call_timer.is_in_call();
                 self.call_timer.update(&call, now_ms);
-                self.sync_call_state_effects(now_ms, engine, now_s);
+                let now_timer = self.call_timer.is_in_call();
+                // Only update ModeArbitrator phoneCall on an actual CallTimer active edge so an
+                // initial CallState(Idle) never clobbers a prior ModesChanged{phone_call: Some} (P0-3).
+                if now_timer != prev_timer {
+                    let owner = if now_timer {
+                        Some(Entity::Controller)
+                    } else {
+                        None
+                    };
+                    let effects = self.modes.set_phone_call(owner);
+                    self.apply_mode_effects(&effects, now_ms, engine, now_s);
+                }
+                self.sync_call_and_speech_effects(now_ms, engine, now_s);
             }
             ContinuityEvent::OemIconRequested { sizes_px } => {
                 println!("GREENLIGHT_CARPLAY_OEM_ICON_REQ: sizes={sizes_px:?}");
@@ -968,8 +1061,10 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         now_s: f64,
     ) {
         if snap.carplay_connected && !self.modes.carplay_connected() {
+            self.continuity_session_active = true;
             self.on_carplay_connected(true, now_ms, engine, now_s);
         } else if !snap.carplay_connected && self.modes.carplay_connected() {
+            self.continuity_session_active = false;
             self.on_carplay_connected(false, now_ms, engine, now_s);
             return;
         }
@@ -1006,40 +1101,70 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         let effects = self.modes.apply_remote_mode_change(&req);
         self.apply_mode_effects(&effects, now_ms, engine, now_s);
 
-        // Sync phone call audio focus if phoneCall changed via ModesChanged before CallState
-        let call_active = self.call_timer.is_in_call() || self.modes.phone_call_owner().is_some();
-        if call_active != self.last_call_active {
-            self.last_call_active = call_active;
-            if call_active {
-                let _ = self
-                    .backlight
-                    .trigger_wake(WakeTrigger::TelephonyOrVoice, now_ms);
-                let _ = self.audio.request_focus(HalAudioStream::Telephony, now_ms);
-                let _ = self.audio.set_mic_power(true);
-                self.push_vip_tx(VipMessage::ascii_bool(MSG_MIC_PWR_EN, true));
-            } else {
-                let _ = self.audio.release_focus(HalAudioStream::Telephony, now_ms);
-            }
-            self.sync_audio_to_kodo(now_ms, false, engine, now_s);
+        // Reconcile remote transient Screen / MainAudio Borrow & Unborrow outside phoneCall/speech (P1-4)
+        let mut borrow_req = ModeChangeRequest::default();
+        let cur = self.modes.snapshot();
+        if snap.screen_borrowed
+            && !cur.screen_borrowed
+            && snap.screen_owner != snap.screen_permanent_owner
+        {
+            borrow_req.screen = Some(ResourceTransfer {
+                transfer: ModeTransferType::Borrow,
+                entity: snap.screen_owner,
+                reason: Some(BorrowReason::TransientUi),
+                take_constraint: None,
+                borrow_constraint: None,
+            });
+            self.remote_screen_borrow_owner = Some(snap.screen_owner);
+        } else if !snap.screen_borrowed
+            && let Some(prev_owner) = self.remote_screen_borrow_owner.take()
+        {
+            borrow_req.screen = Some(ResourceTransfer {
+                transfer: ModeTransferType::Unborrow,
+                entity: prev_owner,
+                reason: Some(BorrowReason::TransientUi),
+                take_constraint: None,
+                borrow_constraint: None,
+            });
+        }
+        if snap.main_audio_borrowed
+            && !cur.main_audio_borrowed
+            && snap.main_audio_owner != snap.main_audio_permanent_owner
+        {
+            borrow_req.main_audio = Some(ResourceTransfer {
+                transfer: ModeTransferType::Borrow,
+                entity: snap.main_audio_owner,
+                reason: Some(BorrowReason::TransientUi),
+                take_constraint: None,
+                borrow_constraint: None,
+            });
+            self.remote_audio_borrow_owner = Some(snap.main_audio_owner);
+        } else if !snap.main_audio_borrowed
+            && let Some(prev_owner) = self.remote_audio_borrow_owner.take()
+        {
+            borrow_req.main_audio = Some(ResourceTransfer {
+                transfer: ModeTransferType::Unborrow,
+                entity: prev_owner,
+                reason: Some(BorrowReason::TransientUi),
+                take_constraint: None,
+                borrow_constraint: None,
+            });
+        }
+        if borrow_req.screen.is_some() || borrow_req.main_audio.is_some() {
+            let borrow_effects = self.modes.apply_remote_mode_change(&borrow_req);
+            self.apply_mode_effects(&borrow_effects, now_ms, engine, now_s);
         }
 
-        // Sync Siri / Voice speech focus into AudioDspRouter (-18 dB polite duck) + smart wake
-        let speech_active = self.modes.speech_state().is_some();
-        if speech_active != self.last_speech_focus {
-            self.last_speech_focus = speech_active;
-            if speech_active {
-                let _ = self
-                    .backlight
-                    .trigger_wake(WakeTrigger::TelephonyOrVoice, now_ms);
-                let _ = self.audio.request_focus(HalAudioStream::Voice, now_ms);
-            } else {
-                let _ = self.audio.release_focus(HalAudioStream::Voice, now_ms);
-            }
-            self.sync_audio_to_kodo(now_ms, false, engine, now_s);
-        }
+        self.sync_call_and_speech_effects(now_ms, engine, now_s);
     }
 
-    fn on_route_guidance(&mut self, guidance: &CarPlayRouteGuidance, now_ms: u64) {
+    fn on_route_guidance(
+        &mut self,
+        guidance: &CarPlayRouteGuidance,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
         let hud_cmd = guidance.to_hud_command();
         self.push_hal(CarCommand::Hud(hud_cmd));
 
@@ -1052,43 +1177,67 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             } else {
                 let _ = self.audio.release_focus(HalAudioStream::Navigation, now_ms);
             }
+            self.sync_audio_to_kodo(now_ms, false, engine, now_s);
         }
     }
 
-    fn sync_call_state_effects(
+    /// Unified call, Siri speech, and hardware microphone power coordinator (P0-3).
+    /// Ensures `set_mic_power(need)` and VIP `MSG_MIC_PWR_EN(need)` assert on BOTH phone calls
+    /// AND Siri speech and cleanly de-assert when both end or CarPlay disconnects.
+    fn sync_call_and_speech_effects(
         &mut self,
         now_ms: u64,
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        let in_call = self.call_timer.is_in_call();
-        if in_call != self.last_call_active {
-            self.last_call_active = in_call;
-            let owner = if in_call {
-                Some(Entity::Controller)
-            } else {
-                None
-            };
-            let effects = self.modes.set_phone_call(owner);
-            self.apply_mode_effects(&effects, now_ms, engine, now_s);
+        let mut audio_changed = false;
 
-            if in_call {
+        let call_active = self.call_timer.is_in_call() || self.modes.phone_call_owner().is_some();
+        if call_active != self.last_call_active {
+            self.last_call_active = call_active;
+            if call_active {
                 let _ = self
                     .backlight
                     .trigger_wake(WakeTrigger::TelephonyOrVoice, now_ms);
                 let _ = self.audio.request_focus(HalAudioStream::Telephony, now_ms);
-                let _ = self.audio.set_mic_power(true);
-                self.push_vip_tx(VipMessage::ascii_bool(MSG_MIC_PWR_EN, true));
             } else {
                 let _ = self.audio.release_focus(HalAudioStream::Telephony, now_ms);
             }
+            audio_changed = true;
+        }
+
+        let speech_active = self.modes.speech_state().is_some();
+        if speech_active != self.last_speech_focus {
+            self.last_speech_focus = speech_active;
+            if speech_active {
+                let _ = self
+                    .backlight
+                    .trigger_wake(WakeTrigger::TelephonyOrVoice, now_ms);
+                let _ = self.audio.request_focus(HalAudioStream::Voice, now_ms);
+            } else {
+                let _ = self.audio.release_focus(HalAudioStream::Voice, now_ms);
+            }
+            audio_changed = true;
+        }
+
+        if audio_changed {
             self.sync_audio_to_kodo(now_ms, false, engine, now_s);
         }
+        self.sync_mic_power();
 
         let secs = self.call_timer.elapsed_secs(now_ms);
         if secs != self.last_call_secs_pushed {
             self.last_call_secs_pushed = secs;
             engine.handle_input(KodoInput::CallTimerSync(secs), now_s);
+        }
+    }
+
+    fn sync_mic_power(&mut self) {
+        let need_mic = self.last_call_active || self.last_speech_focus;
+        if need_mic != self.last_mic_powered {
+            self.last_mic_powered = need_mic;
+            let _ = self.audio.set_mic_power(need_mic);
+            self.push_vip_tx(VipMessage::ascii_bool(MSG_MIC_PWR_EN, need_mic));
         }
     }
 
@@ -1133,6 +1282,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                         self.last_nav_focus = false;
                         let _ = self.backlight.set_nav_maneuver_active(false, now_ms);
                         let _ = self.audio.release_focus(HalAudioStream::Navigation, now_ms);
+                        self.sync_audio_to_kodo(now_ms, false, engine, now_s);
                     }
                 }
                 ModeEffect::ClearActiveCall => {
@@ -1210,7 +1360,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         mode: NightModeOverride,
         now_ms: u64,
         engine: &mut KodoEngine,
-        now_s: f64,
+        _now_s: f64,
     ) {
         let (bl_ov, row_idx) = match mode {
             NightModeOverride::AutoCarSync => (None, 0),
@@ -1218,13 +1368,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             NightModeOverride::ForceDay => (Some(false), 2),
         };
         let _ = self.backlight.set_manual_night_override(bl_ov, now_ms);
+        // Update Settings -> Display -> Theme silently WITHOUT clobbering KodoEngine's cached CAN
+        // `day_mode`, so switching back to `Auto` immediately restores live CAN Day/Night (P2-3).
         engine.set_setting_cycle_silent(2, DISPLAY_ROW_ILLUMINATION, row_idx);
-        engine.handle_input(
-            KodoInput::IlluminationChanged {
-                day_mode: !self.backlight.is_night_mode(),
-            },
-            now_s,
-        );
         if let Some(cmd) = self.night_sync.set_override(mode)
             && self.modes.carplay_connected()
         {
@@ -1245,8 +1391,8 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         self.buttons.set_config(cfg);
         let idx = match (home_mapping, favorites_mapping) {
             (CommanderHomeMapping::ShortExitsToGreenlight, _) => 2,
+            (CommanderHomeMapping::StockMazda, FavoritesMapping::NativeFavorites) => 1,
             (CommanderHomeMapping::StockMazda, FavoritesMapping::ToggleCarPlayGreenlight) => 0,
-            _ => 1,
         };
         engine.set_setting_cycle_silent(1, VEHICLE_ROW_COMMANDER_HOME, idx);
     }
@@ -1378,117 +1524,331 @@ impl BacklightSink for AtomicBacklightSink {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub mod linux_adapters {
+/// Latest-state coalescing mailbox shared between the 60 Hz compositor thread and the background
+/// ALSA worker thread (P0-1). Producers overwrite the target desired state in O(1) without ever
+/// blocking or silently dropping final mute/duck/gain/mic transitions under rapid rotary bursts.
+#[derive(Default)]
+struct PendingAlsaState {
+    init_pending: bool,
+    mic_power: Option<bool>,
+    mute: Option<bool>,
+    gain: Option<(u8, u8, u8)>,
+    bg_duck_db: Option<u8>,
+    shutdown: bool,
+}
+
+impl PendingAlsaState {
+    fn has_work(&self) -> bool {
+        self.init_pending
+            || self.mic_power.is_some()
+            || self.mute.is_some()
+            || self.gain.is_some()
+            || self.bg_duck_db.is_some()
+    }
+
+    fn take_batch(&mut self) -> Self {
+        Self {
+            init_pending: std::mem::take(&mut self.init_pending),
+            mic_power: self.mic_power.take(),
+            mute: self.mute.take(),
+            gain: self.gain.take(),
+            bg_duck_db: self.bg_duck_db.take(),
+            shutdown: false,
+        }
+    }
+}
+
+/// Non-blocking [`AudioHardware`] wrapper offloading slow codec calls (`amixer`) onto a single
+/// worker thread backed by a latest-state coalescing `Mutex + Condvar` mailbox (P0-1).
+pub struct CoalescingAudioHardware<B: AudioHardware + Send + 'static> {
+    mailbox: std::sync::Arc<(std::sync::Mutex<PendingAlsaState>, std::sync::Condvar)>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    worker: Option<std::thread::JoinHandle<B>>,
+}
+
+impl<B: AudioHardware + Send + 'static> CoalescingAudioHardware<B> {
+    pub fn spawn(mut backend: B) -> Self {
+        let mailbox = std::sync::Arc::new((
+            std::sync::Mutex::new(PendingAlsaState::default()),
+            std::sync::Condvar::new(),
+        ));
+        let worker_box = std::sync::Arc::clone(&mailbox);
+        let worker = std::thread::spawn(move || {
+            let (lock, cvar) = &*worker_box;
+            loop {
+                let batch = {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    while !guard.has_work() && !guard.shutdown {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                    }
+                    if !guard.has_work() && guard.shutdown {
+                        break;
+                    }
+                    guard.take_batch()
+                };
+
+                // Apply in deterministic order so final codec state always converges cleanly:
+                // init -> mic -> mute -> gain -> bg_duck
+                if batch.init_pending
+                    && let Err(e) = backend.init_codec_routing()
+                {
+                    eprintln!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
+                }
+                if let Some(enabled) = batch.mic_power
+                    && let Err(e) = backend.set_mic_power(enabled)
+                {
+                    eprintln!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
+                }
+                if let Some(muted) = batch.mute
+                    && let Err(e) = backend.set_output_mute(muted)
+                {
+                    eprintln!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
+                }
+                if let Some((step, max_step, duck_db)) = batch.gain
+                    && let Err(e) = backend.set_output_gain(step, max_step, duck_db)
+                {
+                    eprintln!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
+                }
+                if let Some(duck_db) = batch.bg_duck_db
+                    && let Err(e) = backend.set_background_music_duck_db(duck_db)
+                {
+                    eprintln!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
+                }
+            }
+            backend
+        });
+        Self {
+            mailbox,
+            worker: Some(worker),
+        }
+    }
+
+    fn update<F: FnOnce(&mut PendingAlsaState)>(&self, f: F) {
+        let (lock, cvar) = &*self.mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            f(&mut guard);
+            cvar.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn shutdown_and_join(mut self) -> B {
+        let (lock, cvar) = &*self.mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            guard.shutdown = true;
+            cvar.notify_one();
+        }
+        self.worker
+            .take()
+            .expect("worker present")
+            .join()
+            .expect("worker thread clean exit")
+    }
+}
+
+impl<B: AudioHardware + Send + 'static> Drop for CoalescingAudioHardware<B> {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            guard.shutdown = true;
+            cvar.notify_one();
+        }
+    }
+}
+
+impl<B: AudioHardware + Send + 'static> AudioHardware for CoalescingAudioHardware<B> {
+    fn init_codec_routing(&mut self) -> Result<(), HalError> {
+        self.update(|s| s.init_pending = true);
+        Ok(())
+    }
+
+    fn set_output_gain(
+        &mut self,
+        step: u8,
+        max_step: u8,
+        duck_attenuation_db: u8,
+    ) -> Result<(), HalError> {
+        self.update(|s| s.gain = Some((step, max_step, duck_attenuation_db)));
+        Ok(())
+    }
+
+    fn set_background_music_duck_db(&mut self, duck_db: u8) -> Result<(), HalError> {
+        self.update(|s| s.bg_duck_db = Some(duck_db));
+        Ok(())
+    }
+
+    fn set_output_mute(&mut self, muted: bool) -> Result<(), HalError> {
+        self.update(|s| s.mute = Some(muted));
+        Ok(())
+    }
+
+    fn set_mic_power(&mut self, enabled: bool) -> Result<(), HalError> {
+        self.update(|s| s.mic_power = Some(enabled));
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+pub mod unix_ipc {
+    use greenlight_carplay::ipc::MAX_IPC_LINE_BYTES;
     use greenlight_carplay::{
         ContinuityCommand, ContinuityEnvelope, ContinuityEvent, ContinuityIpcError,
-        ContinuityUdpEndpoint, ContinuityUnixConn, ContinuityUnixServer,
-        DEFAULT_CARPLAY_CMD_UDP_ADDR, DEFAULT_CARPLAY_EVT_UDP_ADDR, DEFAULT_CONTINUITY_SOCKET_PATH,
+        ContinuityMessage, ContinuityUdpEndpoint, DEFAULT_CARPLAY_CMD_UDP_ADDR,
+        DEFAULT_CARPLAY_EVT_UDP_ADDR, DEFAULT_CONTINUITY_SOCKET_PATH,
     };
-    use greenlight_hal::HalError;
-    use greenlight_hal_mazda_gen1::audio::{AlsaTlv320Backend, AmplifierProfile, AudioHardware};
-    use greenlight_hal_mazda_gen1::tuner::RS485_UART_DEV;
-    use std::io::ErrorKind;
+    use std::collections::VecDeque;
+    use std::io::{self, ErrorKind, Read, Write};
     use std::net::SocketAddr;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
-    use std::sync::mpsc::{self, SyncSender};
-    use std::thread;
 
-    enum AlsaWorkItem {
-        Init,
-        SetGain { step: u8, max_step: u8, duck_db: u8 },
-        SetBgDuck { duck_db: u8 },
-        SetMute { muted: bool },
-        SetMic { enabled: bool },
+    /// Bounded non-blocking outbound Unix socket write buffer cap (64 KiB, P0-2).
+    pub const MAX_CONTINUITY_TX_BYTES: usize = 64 * 1024;
+
+    /// Outcome flags from [`ContinuityIpcBridge::poll_events`].
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct ContinuityPollResult {
+        pub accepted: bool,
+        pub unix_disconnected: bool,
     }
 
-    /// Non-blocking [`AudioHardware`] wrapper offloading `amixer` subprocesses onto a single
-    /// bounded background thread so the 60 Hz VSYNC compositor loop NEVER blocks on fork/exec!
-    pub struct AsyncAlsaAudioHardware {
-        tx: SyncSender<AlsaWorkItem>,
+    /// Non-blocking streaming NDJSON Unix client with bounded RX & TX buffers (P0-2).
+    /// Preserves exact partial-write suffixes across `WouldBlock` so outbound NDJSON lines can
+    /// never interleave or corrupt framing; drops cleanly if the 64 KiB cap is exceeded.
+    struct NonBlockingUnixClient {
+        stream: UnixStream,
+        read_buf: Vec<u8>,
+        write_buf: VecDeque<u8>,
     }
 
-    impl AsyncAlsaAudioHardware {
-        pub fn spawn(card: u32, profile: AmplifierProfile) -> Self {
-            let (tx, rx) = mpsc::sync_channel::<AlsaWorkItem>(32);
-            thread::spawn(move || {
-                let mut backend = AlsaTlv320Backend::new(card, profile);
-                while let Ok(item) = rx.recv() {
-                    let res = match item {
-                        AlsaWorkItem::Init => backend.init_codec_routing(),
-                        AlsaWorkItem::SetGain {
-                            step,
-                            max_step,
-                            duck_db,
-                        } => backend.set_output_gain(step, max_step, duck_db),
-                        AlsaWorkItem::SetBgDuck { duck_db } => {
-                            backend.set_background_music_duck_db(duck_db)
-                        }
-                        AlsaWorkItem::SetMute { muted } => backend.set_output_mute(muted),
-                        AlsaWorkItem::SetMic { enabled } => backend.set_mic_power(enabled),
-                    };
-                    if let Err(e) = res {
-                        eprintln!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
+    impl NonBlockingUnixClient {
+        fn new(stream: UnixStream) -> Self {
+            Self {
+                stream,
+                read_buf: Vec::with_capacity(1024),
+                write_buf: VecDeque::with_capacity(4096),
+            }
+        }
+
+        fn flush_tx(&mut self) -> io::Result<()> {
+            while !self.write_buf.is_empty() {
+                let (front, _) = self.write_buf.as_slices();
+                match self.stream.write(front) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            ErrorKind::WriteZero,
+                            "continuity unix peer closed during write",
+                        ));
                     }
+                    Ok(n) => {
+                        self.write_buf.drain(..n);
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                    Err(e) => return Err(e),
                 }
-            });
-            Self { tx }
+            }
+            Ok(())
+        }
+
+        fn queue_send(&mut self, env: &ContinuityEnvelope) -> Result<(), ContinuityIpcError> {
+            let line = env.to_ndjson_line()?;
+            let bytes = line.as_bytes();
+            if self.write_buf.len().saturating_add(bytes.len()) > MAX_CONTINUITY_TX_BYTES {
+                return Err(ContinuityIpcError::Io(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "continuity tx buffer overflow (>64 KiB)",
+                )));
+            }
+            self.write_buf.extend(bytes);
+            self.flush_tx().map_err(ContinuityIpcError::Io)
+        }
+
+        fn recv(&mut self) -> Result<Option<ContinuityEnvelope>, ContinuityIpcError> {
+            loop {
+                if let Some(nl_pos) = self.read_buf.iter().position(|&b| b == b'\n') {
+                    let line_len = nl_pos + 1;
+                    if line_len > MAX_IPC_LINE_BYTES {
+                        self.read_buf.clear();
+                        return Err(ContinuityIpcError::MessageTooLarge {
+                            max: MAX_IPC_LINE_BYTES,
+                            actual: line_len,
+                        });
+                    }
+                    let raw: Vec<u8> = self.read_buf.drain(..line_len).collect();
+                    let line = std::str::from_utf8(&raw)
+                        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+                    return Ok(Some(ContinuityEnvelope::from_ndjson_line(line)?));
+                }
+
+                if self.read_buf.len() >= MAX_IPC_LINE_BYTES {
+                    self.read_buf.clear();
+                    return Err(ContinuityIpcError::MessageTooLarge {
+                        max: MAX_IPC_LINE_BYTES,
+                        actual: MAX_IPC_LINE_BYTES + 1,
+                    });
+                }
+
+                let room = (MAX_IPC_LINE_BYTES - self.read_buf.len()).min(4096);
+                let mut chunk = [0u8; 4096];
+                match self.stream.read(&mut chunk[..room]) {
+                    Ok(0) => return Ok(None),
+                    Ok(n) => self.read_buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(ContinuityIpcError::Io(e)),
+                }
+            }
         }
     }
 
-    impl AudioHardware for AsyncAlsaAudioHardware {
-        fn init_codec_routing(&mut self) -> Result<(), HalError> {
-            let _ = self.tx.try_send(AlsaWorkItem::Init);
-            Ok(())
-        }
-
-        fn set_output_gain(
-            &mut self,
-            step: u8,
-            max_step: u8,
-            duck_attenuation_db: u8,
-        ) -> Result<(), HalError> {
-            let _ = self.tx.try_send(AlsaWorkItem::SetGain {
-                step,
-                max_step,
-                duck_db: duck_attenuation_db,
-            });
-            Ok(())
-        }
-
-        fn set_background_music_duck_db(&mut self, duck_db: u8) -> Result<(), HalError> {
-            let _ = self.tx.try_send(AlsaWorkItem::SetBgDuck { duck_db });
-            Ok(())
-        }
-
-        fn set_output_mute(&mut self, muted: bool) -> Result<(), HalError> {
-            let _ = self.tx.try_send(AlsaWorkItem::SetMute { muted });
-            Ok(())
-        }
-
-        fn set_mic_power(&mut self, enabled: bool) -> Result<(), HalError> {
-            let _ = self.tx.try_send(AlsaWorkItem::SetMic { enabled });
-            Ok(())
-        }
-    }
-
-    /// Non-blocking dual-transport CarPlay Continuity IPC bridge (`ContinuityUnixServer` on
-    /// `/run/greenlight/carplay-continuity.sock` + localhost UDP `127.0.0.1:49878`/`49877`).
+    /// Non-blocking CarPlay Continuity IPC bridge (`/run/greenlight/carplay-continuity.sock`
+    /// primary Unix NDJSON stream + localhost UDP `127.0.0.1:49878`/`49877` fallback ONLY when
+    /// no Unix client is connected, eliminating dual-transport command duplication per P0-2).
     pub struct ContinuityIpcBridge {
-        unix_server: Option<ContinuityUnixServer>,
-        unix_client: Option<ContinuityUnixConn>,
+        unix_server: Option<UnixListener>,
+        unix_client: Option<NonBlockingUnixClient>,
         udp_rx: Option<ContinuityUdpEndpoint>,
         udp_cmd_target: Option<SocketAddr>,
     }
 
     impl ContinuityIpcBridge {
         pub fn bind_default() -> Self {
-            let sock_path = Path::new(DEFAULT_CONTINUITY_SOCKET_PATH);
+            Self::bind_at(
+                Path::new(DEFAULT_CONTINUITY_SOCKET_PATH),
+                true,
+                DEFAULT_CARPLAY_EVT_UDP_ADDR,
+                DEFAULT_CARPLAY_CMD_UDP_ADDR,
+            )
+        }
+
+        pub fn bind_at(
+            sock_path: &Path,
+            restrict_parent_dir: bool,
+            udp_evt_addr: &str,
+            udp_cmd_addr: &str,
+        ) -> Self {
             if let Some(parent) = sock_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
+                if restrict_parent_dir {
+                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
             }
-            let unix_server = match ContinuityUnixServer::bind(sock_path) {
+            if sock_path.exists() {
+                let _ = std::fs::remove_file(sock_path);
+            }
+            let unix_server = match UnixListener::bind(sock_path) {
                 Ok(srv) => {
+                    let _ = std::fs::set_permissions(
+                        sock_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
                     let _ = srv.set_nonblocking(true);
                     println!(
                         "GREENLIGHT_CONTINUITY_IPC_READY: {}",
@@ -1501,7 +1861,7 @@ pub mod linux_adapters {
                     None
                 }
             };
-            let udp_rx = match ContinuityUdpEndpoint::bind(DEFAULT_CARPLAY_EVT_UDP_ADDR) {
+            let udp_rx = match ContinuityUdpEndpoint::bind(udp_evt_addr) {
                 Ok(ep) => {
                     let _ = ep.set_nonblocking(true);
                     Some(ep)
@@ -1511,7 +1871,7 @@ pub mod linux_adapters {
                     None
                 }
             };
-            let udp_cmd_target = DEFAULT_CARPLAY_CMD_UDP_ADDR.parse::<SocketAddr>().ok();
+            let udp_cmd_target = udp_cmd_addr.parse::<SocketAddr>().ok();
             Self {
                 unix_server,
                 unix_client: None,
@@ -1520,30 +1880,54 @@ pub mod linux_adapters {
             }
         }
 
-        /// Accept any new `greenlight-carplay-rx` Unix connection and drain up to `max_events`
-        /// inbound [`ContinuityEvent`]s without blocking the 60 Hz compositor loop.
-        /// Returns `true` if a new Unix client was accepted on this tick.
-        pub fn poll_events(&mut self, out: &mut Vec<ContinuityEvent>, max_events: usize) -> bool {
-            let mut accepted = false;
+        #[cfg(test)]
+        pub fn has_unix_client(&self) -> bool {
+            self.unix_client.is_some()
+        }
+
+        #[cfg(test)]
+        pub fn pending_tx_bytes(&self) -> usize {
+            self.unix_client
+                .as_ref()
+                .map(|c| c.write_buf.len())
+                .unwrap_or(0)
+        }
+
+        /// Accept any new `greenlight-carplay-rx` Unix connection, flush any buffered outbound
+        /// bytes, and drain up to `max_events` inbound [`ContinuityEvent`]s without blocking.
+        pub fn poll_events(
+            &mut self,
+            out: &mut Vec<ContinuityEvent>,
+            max_events: usize,
+        ) -> ContinuityPollResult {
+            let mut result = ContinuityPollResult::default();
             if let Some(ref srv) = self.unix_server {
                 match srv.accept() {
-                    Ok(conn) => {
-                        let _ = conn.set_nonblocking(true);
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(true);
                         println!("GREENLIGHT_CONTINUITY_CLIENT_CONNECTED");
-                        self.unix_client = Some(conn);
-                        accepted = true;
+                        self.unix_client = Some(NonBlockingUnixClient::new(stream));
+                        result.accepted = true;
                     }
-                    Err(ContinuityIpcError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
                     Err(e) => eprintln!("GREENLIGHT_CONTINUITY_ACCEPT_WARN: {e}"),
                 }
             }
 
             let mut drop_client = false;
-            if let Some(ref mut client) = self.unix_client {
+            if let Some(ref mut client) = self.unix_client
+                && let Err(e) = client.flush_tx()
+            {
+                eprintln!("GREENLIGHT_CONTINUITY_FLUSH_ERR: {e}");
+                drop_client = true;
+            }
+            if !drop_client
+                && let Some(ref mut client) = self.unix_client
+            {
                 while out.len() < max_events {
                     match client.recv() {
                         Ok(Some(env)) => {
-                            if let greenlight_carplay::ContinuityMessage::Event(ev) = env.body {
+                            if let ContinuityMessage::Event(ev) = env.body {
                                 out.push(ev);
                             }
                         }
@@ -1567,13 +1951,14 @@ pub mod linux_adapters {
             }
             if drop_client {
                 self.unix_client = None;
+                result.unix_disconnected = true;
             }
 
             if let Some(ref udp) = self.udp_rx {
                 while out.len() < max_events {
                     match udp.recv_from() {
                         Ok((env, _peer)) => {
-                            if let greenlight_carplay::ContinuityMessage::Event(ev) = env.body {
+                            if let ContinuityMessage::Event(ev) = env.body {
                                 out.push(ev);
                             }
                         }
@@ -1589,26 +1974,78 @@ pub mod linux_adapters {
                     }
                 }
             }
-            accepted
+            result
         }
 
-        /// Send a [`ContinuityCommand`] over the active Unix client (if connected) and UDP command port.
-        pub fn send_command(&mut self, ts_ms: u64, cmd: ContinuityCommand) {
+        /// Send a [`ContinuityCommand`] over the active Unix client (with framing-safe non-blocking
+        /// write buffering), falling back to UDP `127.0.0.1:49877` ONLY when no Unix client is
+        /// connected (eliminates dual-transport duplication per P0-2).
+        /// Returns `true` if the Unix client was dropped due to fatal write error / TX cap overflow.
+        pub fn send_command(&mut self, ts_ms: u64, cmd: ContinuityCommand) -> bool {
             let env = ContinuityEnvelope::command(ts_ms, cmd);
-            let mut drop_client = false;
-            if let Some(ref mut client) = self.unix_client
-                && let Err(e) = client.send(&env)
-                && !matches!(e, ContinuityIpcError::Io(ref io_e) if io_e.kind() == ErrorKind::WouldBlock)
-            {
-                eprintln!("GREENLIGHT_CONTINUITY_SEND_ERR: {e}");
-                drop_client = true;
-            }
-            if drop_client {
-                self.unix_client = None;
+            if let Some(ref mut client) = self.unix_client {
+                if let Err(e) = client.queue_send(&env) {
+                    eprintln!("GREENLIGHT_CONTINUITY_SEND_ERR: {e}");
+                    self.unix_client = None;
+                    return true;
+                }
+                return false;
             }
             if let (Some(udp), Some(target)) = (self.udp_rx.as_ref(), self.udp_cmd_target) {
                 let _ = udp.send_to(&env, target);
             }
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux_adapters {
+    pub use super::unix_ipc::ContinuityIpcBridge;
+    use super::CoalescingAudioHardware;
+    use greenlight_hal::HalError;
+    use greenlight_hal_mazda_gen1::audio::{AlsaTlv320Backend, AmplifierProfile, AudioHardware};
+    use greenlight_hal_mazda_gen1::tuner::RS485_UART_DEV;
+    use std::io::ErrorKind;
+    use std::sync::mpsc;
+    use std::thread;
+
+    /// Non-blocking [`AudioHardware`] wrapper offloading `amixer` subprocesses onto a single
+    /// background worker thread backed by a latest-state coalescing mailbox (P0-1).
+    pub struct AsyncAlsaAudioHardware(CoalescingAudioHardware<AlsaTlv320Backend>);
+
+    impl AsyncAlsaAudioHardware {
+        pub fn spawn(card: u32, profile: AmplifierProfile) -> Self {
+            Self(CoalescingAudioHardware::spawn(AlsaTlv320Backend::new(
+                card, profile,
+            )))
+        }
+    }
+
+    impl AudioHardware for AsyncAlsaAudioHardware {
+        fn init_codec_routing(&mut self) -> Result<(), HalError> {
+            self.0.init_codec_routing()
+        }
+
+        fn set_output_gain(
+            &mut self,
+            step: u8,
+            max_step: u8,
+            duck_attenuation_db: u8,
+        ) -> Result<(), HalError> {
+            self.0.set_output_gain(step, max_step, duck_attenuation_db)
+        }
+
+        fn set_background_music_duck_db(&mut self, duck_db: u8) -> Result<(), HalError> {
+            self.0.set_background_music_duck_db(duck_db)
+        }
+
+        fn set_output_mute(&mut self, muted: bool) -> Result<(), HalError> {
+            self.0.set_output_mute(muted)
+        }
+
+        fn set_mic_power(&mut self, enabled: bool) -> Result<(), HalError> {
+            self.0.set_mic_power(enabled)
         }
     }
 
@@ -1624,10 +2061,11 @@ pub mod linux_adapters {
             let Ok(cpath) = CString::new(RS485_UART_DEV) else {
                 return;
             };
+            // O_CLOEXEC prevents leaking /dev/ttymxc4 into amixer/aplay children (P1-1).
             let fd: RawFd = unsafe {
                 libc::open(
                     cpath.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOCTTY | libc::O_NONBLOCK,
+                    libc::O_RDONLY | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
                 )
             };
             if fd < 0 {
@@ -1659,10 +2097,17 @@ pub mod linux_adapters {
                 if rc <= 0 {
                     continue;
                 }
+                // Break cleanly on tty hangup / error so we never 100% busy-spin (P1-1).
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    break;
+                }
                 let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                 if n > 0 {
                     let _ = tx.try_send(buf[..n as usize].to_vec());
-                } else if n < 0 {
+                } else if n == 0 {
+                    // Clean EOF on tty/fd -> exit instead of spinning 100% CPU (P1-1).
+                    break;
+                } else {
                     let err = std::io::Error::last_os_error();
                     if err.kind() != ErrorKind::WouldBlock && err.kind() != ErrorKind::Interrupted {
                         break;
@@ -1931,14 +2376,12 @@ mod tests {
         subsys.on_illumination_changed(true, 30, 400, &mut engine, 0.4);
         assert_eq!(subsys.pop_continuity_cmd(), None);
 
-        // Focus CarPlay, then verify Stock Mazda short Home -> AC Home pulse + 45ms release
+        // Focus CarPlay, then verify Stock Mazda short Home -> single authoritative Continuity
+        // SendHid(AcHomePulse) with ZERO duplicate legacy UDP 49876 CarPlayHidHome directive (P0-2).
         assert_eq!(engine.frame().screen, Screen::CarPlay);
         subsys.handle_button(CarKey::Home, true, 1_000, &mut engine, 1.0);
         subsys.handle_button(CarKey::Home, false, 1_120, &mut engine, 1.12);
-        assert_eq!(
-            subsys.pop_directive(),
-            Some(DaemonDirective::CarPlayHidHome { pressed: true })
-        );
+        assert_eq!(subsys.pop_directive(), None);
         assert!(matches!(
             subsys.pop_continuity_cmd(),
             Some(ContinuityCommand::SendHid {
@@ -1946,10 +2389,7 @@ mod tests {
             })
         ));
         let _ = subsys.tick(1_170, &mut engine, 1.17);
-        assert_eq!(
-            subsys.pop_directive(),
-            Some(DaemonDirective::CarPlayHidHome { pressed: false })
-        );
+        assert_eq!(subsys.pop_directive(), None);
 
         // Stock Mazda 600ms long Home -> exits CarPlay to Greenlight Home!
         subsys.handle_button(CarKey::Home, true, 2_000, &mut engine, 2.0);
@@ -1989,7 +2429,7 @@ mod tests {
         let _ = subsys.tick(91_000, &mut engine, 91.0);
         assert_eq!(engine.frame().active_call_secs, Some(87));
 
-        // Ending call clears Kodo timer and unducks audio cleanly
+        // Ending call clears Kodo timer, unducks audio, and powers OFF hardware mic (P0-3)
         subsys.on_continuity_event(
             ContinuityEvent::CallState {
                 call: CarPlayCallState {
@@ -2007,6 +2447,10 @@ mod tests {
         );
         assert_eq!(engine.frame().active_call_secs, None);
         assert_eq!(subsys.audio.hardware().last_duck_db, 0);
+        assert!(!subsys.audio.hardware().last_mic);
+        let mic_off = subsys.pop_vip_tx().expect("MSG_MIC_PWR_EN(false) queued");
+        assert_eq!(mic_off.msg_id, MSG_MIC_PWR_EN);
+        assert_eq!(mic_off.payload, b"0");
     }
 
     #[test]
@@ -2041,5 +2485,638 @@ mod tests {
         assert_eq!(rds.ps.as_str(), "WORT");
         assert_eq!(rds.pty.as_str(), "Jazz");
         assert!(rds.rt.as_str().contains("Miles Davis"));
+    }
+
+    #[test]
+    fn p0_1_coalescing_audio_hardware_never_drops_final_state_under_burst() {
+        struct SlowMockAudio {
+            inner: MockAudioHardware,
+            delay: std::time::Duration,
+        }
+        impl AudioHardware for SlowMockAudio {
+            fn init_codec_routing(&mut self) -> Result<(), HalError> {
+                std::thread::sleep(self.delay);
+                self.inner.init_codec_routing()
+            }
+            fn set_output_gain(
+                &mut self,
+                step: u8,
+                max_step: u8,
+                duck_db: u8,
+            ) -> Result<(), HalError> {
+                std::thread::sleep(self.delay);
+                self.inner.set_output_gain(step, max_step, duck_db)
+            }
+            fn set_background_music_duck_db(&mut self, duck_db: u8) -> Result<(), HalError> {
+                std::thread::sleep(self.delay);
+                self.inner.set_background_music_duck_db(duck_db)
+            }
+            fn set_output_mute(&mut self, muted: bool) -> Result<(), HalError> {
+                std::thread::sleep(self.delay);
+                self.inner.set_output_mute(muted)
+            }
+            fn set_mic_power(&mut self, enabled: bool) -> Result<(), HalError> {
+                std::thread::sleep(self.delay);
+                self.inner.set_mic_power(enabled)
+            }
+        }
+
+        let mut hw = CoalescingAudioHardware::spawn(SlowMockAudio {
+            inner: MockAudioHardware::new(),
+            delay: std::time::Duration::from_millis(2),
+        });
+        hw.init_codec_routing().unwrap();
+        // Rapid burst of 120 updates (> old 32-slot channel cap!) ending in unmuted, unducked, mic OFF, step 42
+        for i in 0..120u8 {
+            hw.set_output_mute(i % 2 == 0).unwrap();
+            hw.set_background_music_duck_db(if i % 2 == 0 { 36 } else { 12 })
+                .unwrap();
+            hw.set_mic_power(i % 2 == 0).unwrap();
+            hw.set_output_gain(i % 63, 63, 0).unwrap();
+        }
+        hw.set_output_mute(false).unwrap();
+        hw.set_background_music_duck_db(0).unwrap();
+        hw.set_mic_power(false).unwrap();
+        hw.set_output_gain(42, 63, 0).unwrap();
+
+        let final_hw = hw.shutdown_and_join().inner;
+        assert_eq!(final_hw.init_calls, 1);
+        assert_eq!(final_hw.last_step, Some(42));
+        assert!(!final_hw.last_muted);
+        assert_eq!(final_hw.last_duck_db, 0);
+        assert!(!final_hw.last_mic);
+        // Coalescing must execute far fewer calls than 120 raw detents
+        assert!(final_hw.gain_history.len() < 40);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p0_2_continuity_ipc_single_transport_and_nonblocking_partial_write_framing() {
+        use greenlight_carplay::{ContinuityEnvelope, ContinuityMessage};
+        use std::io::Read;
+        use std::net::UdpSocket;
+        use std::os::unix::net::UnixStream;
+        use unix_ipc::ContinuityIpcBridge;
+
+        // Use short `/tmp` path so macOS `SUN_LEN` (104 bytes) is never exceeded
+        let sock_path = std::path::PathBuf::from(format!("/tmp/gl_p02_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+
+        // Bind a UDP command receiver on an ephemeral port to catch any spurious UDP duplicates
+        let udp_cmd_rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_cmd_rx.set_nonblocking(true).unwrap();
+        let udp_cmd_addr = udp_cmd_rx.local_addr().unwrap().to_string();
+
+        let mut bridge = ContinuityIpcBridge::bind_at(&sock_path, false, "127.0.0.1:0", &udp_cmd_addr);
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+        client.set_nonblocking(true).unwrap();
+
+        let mut events = Vec::new();
+        let poll = bridge.poll_events(&mut events, 16);
+        assert!(poll.accepted);
+        assert!(bridge.has_unix_client());
+
+        // 1. With Unix client connected, send_command MUST deliver ONLY on Unix (ZERO UDP duplicate!)
+        let dropped = bridge.send_command(
+            100,
+            ContinuityCommand::SendHid {
+                action: CarPlayHidAction::AcHomePulse,
+            },
+        );
+        assert!(!dropped);
+        let mut udp_buf = [0u8; 512];
+        assert_eq!(
+            udp_cmd_rx.recv(&mut udp_buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "UDP fallback MUST NOT fire when Unix client is connected"
+        );
+
+        let mut raw = vec![0u8; 512];
+        let n = client.read(&mut raw).unwrap();
+        let line = std::str::from_utf8(&raw[..n]).unwrap();
+        let env = ContinuityEnvelope::from_ndjson_line(line).unwrap();
+        assert!(matches!(
+            env.body,
+            ContinuityMessage::Command(ContinuityCommand::SendHid {
+                action: CarPlayHidAction::AcHomePulse
+            })
+        ));
+
+        // 2. Backpressure / partial-write test: push commands without reading until WouldBlock
+        //    buffers bytes in write_buf, then drain from peer and verify EVERY NDJSON line is intact!
+        let mut sent_count = 0usize;
+        for i in 0..400u64 {
+            let dropped = bridge.send_command(
+                1000 + i,
+                ContinuityCommand::RequestUi {
+                    url: format!("maps://route/{i:04}/{}", "x".repeat(120)),
+                },
+            );
+            assert!(!dropped);
+            sent_count += 1;
+            if bridge.pending_tx_bytes() > 0 {
+                // Send 2 more lines while partially buffered to verify zero interleaving!
+                assert!(!bridge.send_command(
+                    2000,
+                    ContinuityCommand::SetNightMode { enabled: true }
+                ));
+                assert!(!bridge.send_command(
+                    2001,
+                    ContinuityCommand::SetNightMode { enabled: false }
+                ));
+                sent_count += 2;
+                break;
+            }
+        }
+        // Now read and flush until empty
+        let mut received = Vec::new();
+        let mut tmp = [0u8; 4096];
+        for _ in 0..500 {
+            let _ = bridge.poll_events(&mut events, 16);
+            match client.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if bridge.pending_tx_bytes() == 0 {
+                        let got_lines = received.iter().filter(|&&b| b == b'\n').count();
+                        if got_lines >= sent_count {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => panic!("unexpected read err: {e}"),
+            }
+        }
+        let all_text = String::from_utf8(received).expect("valid UTF-8 stream");
+        let parsed_lines: Vec<_> = all_text
+            .lines()
+            .map(|l| ContinuityEnvelope::from_ndjson_line(l).expect("intact NDJSON framing"))
+            .collect();
+        assert_eq!(parsed_lines.len(), sent_count);
+
+        // 3. Reconnect a second wedged client that never reads -> exceeding 64 KiB TX cap drops cleanly!
+        drop(client);
+        let poll2 = bridge.poll_events(&mut events, 16);
+        assert!(poll2.unix_disconnected);
+        assert!(!bridge.has_unix_client());
+
+        // UDP fallback resumes cleanly once Unix client is gone!
+        udp_cmd_rx.set_nonblocking(false).unwrap();
+        udp_cmd_rx
+            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        bridge.send_command(3000, ContinuityCommand::RequestKeyframe);
+        let n_udp = udp_cmd_rx.recv(&mut udp_buf).unwrap();
+        let udp_env =
+            ContinuityEnvelope::from_ndjson_line(std::str::from_utf8(&udp_buf[..n_udp]).unwrap())
+                .unwrap();
+        assert!(matches!(
+            udp_env.body,
+            ContinuityMessage::Command(ContinuityCommand::RequestKeyframe)
+        ));
+
+        let _wedged = UnixStream::connect(&sock_path).unwrap();
+        let poll3 = bridge.poll_events(&mut events, 16);
+        assert!(poll3.accepted);
+        let mut overflowed = false;
+        for i in 0..2000u64 {
+            if bridge.send_command(
+                4000 + i,
+                ContinuityCommand::RequestUi {
+                    url: format!("maps://overflow/{i:04}/{}", "z".repeat(256)),
+                },
+            ) {
+                overflowed = true;
+                break;
+            }
+        }
+        assert!(overflowed, "stalled Unix client must be dropped on >64 KiB TX overflow");
+        assert!(!bridge.has_unix_client());
+
+        // 4. Legacy non-Continuity mode sends AcHomePulse ONLY via DaemonDirective (zero Continuity dup)
+        let mut legacy = make_subsystems();
+        let mut legacy_engine = KodoEngine::new_live();
+        legacy.on_video_stream_live(true, 100, &mut legacy_engine, 0.1);
+        while legacy.pop_continuity_cmd().is_some() {}
+        while legacy.pop_directive().is_some() {}
+        legacy.handle_button(CarKey::Home, true, 1_000, &mut legacy_engine, 1.0);
+        legacy.handle_button(CarKey::Home, false, 1_100, &mut legacy_engine, 1.1);
+        assert_eq!(
+            legacy.pop_directive(),
+            Some(DaemonDirective::CarPlayHidHome { pressed: true })
+        );
+        assert_eq!(legacy.pop_continuity_cmd(), None);
+        let _ = legacy.tick(1_150, &mut legacy_engine, 1.15);
+        assert_eq!(
+            legacy.pop_directive(),
+            Some(DaemonDirective::CarPlayHidHome { pressed: false })
+        );
+
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn p0_3_mic_power_lifecycle_call_siri_disconnect_and_modes_callstate_ordering() {
+        use greenlight_carplay::{SpeechMode, SpeechState};
+
+        let mut subsys = make_subsystems();
+        let mut engine = KodoEngine::new_live();
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("iPhone 17".into()),
+                wireless: true,
+            },
+            100,
+            &mut engine,
+            0.1,
+        );
+        while subsys.pop_vip_tx().is_some() {}
+
+        // 1. Siri speech activates -> mic power turns ON (TLV320 + VIP MSG_MIC_PWR_EN(1))
+        let mut siri_snap = subsys.modes.snapshot();
+        siri_snap.speech = Some(SpeechState {
+            entity: Entity::Controller,
+            mode: SpeechMode::Speaking,
+        });
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged { snapshot: siri_snap },
+            200,
+            &mut engine,
+            0.2,
+        );
+        assert!(subsys.audio.hardware().last_mic);
+        let m_on = subsys.pop_vip_tx().expect("Siri mic ON");
+        assert_eq!(m_on.msg_id, MSG_MIC_PWR_EN);
+        assert_eq!(m_on.payload, b"1");
+        // P1-2: Siri MUST NOT spawn a phantom green 0:00 phone call timer in live mode!
+        assert_eq!(engine.frame().active_call_secs, None);
+
+        // Siri ends -> mic power turns OFF cleanly
+        let mut siri_off = subsys.modes.snapshot();
+        siri_off.speech = None;
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged { snapshot: siri_off },
+            300,
+            &mut engine,
+            0.3,
+        );
+        assert!(!subsys.audio.hardware().last_mic);
+        let m_off = subsys.pop_vip_tx().expect("Siri mic OFF");
+        assert_eq!(m_off.msg_id, MSG_MIC_PWR_EN);
+        assert_eq!(m_off.payload, b"0");
+
+        // 2. ModesChanged { phone_call: Some } arrives BEFORE CallState(Active); an intervening
+        //    CallState(Idle) snapshot MUST NOT clobber Telephony focus or drop mic power!
+        let mut call_snap = subsys.modes.snapshot();
+        call_snap.phone_call = Some(Entity::Controller);
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged { snapshot: call_snap },
+            400,
+            &mut engine,
+            0.4,
+        );
+        assert!(subsys.audio.hardware().last_mic);
+        assert_eq!(subsys.pop_vip_tx().map(|m| m.payload), Some(b"1".to_vec()));
+
+        subsys.on_continuity_event(
+            ContinuityEvent::CallState {
+                call: CarPlayCallState {
+                    status: CallStatus::Idle,
+                    call_uuid: None,
+                    display_name: None,
+                    started_mono_ms: None,
+                    direction: None,
+                    muted: false,
+                },
+            },
+            450,
+            &mut engine,
+            0.45,
+        );
+        assert!(subsys.audio.hardware().last_mic);
+        assert_eq!(subsys.modes.phone_call_owner(), Some(Entity::Controller));
+
+        // 3. Abrupt CarPlay disconnect mid-call MUST turn OFF mic power & emit MSG_MIC_PWR_EN(0)!
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: false,
+                device_name: None,
+                wireless: true,
+            },
+            500,
+            &mut engine,
+            0.5,
+        );
+        assert!(!subsys.audio.hardware().last_mic);
+        let disc_off = subsys.pop_vip_tx().expect("disconnect mic OFF");
+        assert_eq!(disc_off.msg_id, MSG_MIC_PWR_EN);
+        assert_eq!(disc_off.payload, b"0");
+    }
+
+    #[test]
+    fn p0_4_reverse_exit_honors_mode_arbitrator_screen_transfer_during_reverse() {
+        let mut subsys = make_subsystems();
+        let mut engine = KodoEngine::new_live();
+
+        // Connect CarPlay, then user navigates to native Settings
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("iPhone 17".into()),
+                wireless: true,
+            },
+            100,
+            &mut engine,
+            0.1,
+        );
+        engine.handle_input(KodoInput::GoScreen(Screen::Settings), 0.2);
+        subsys.sync_local_screen_owner(Screen::Settings, 200, &mut engine, 0.2);
+        assert_eq!(engine.frame().screen, Screen::Settings);
+
+        // Engage hardware Reverse -> FMVSS 111 immediate cut
+        subsys.on_reverse_changed(true, 300, &mut engine, 0.3);
+        assert_eq!(engine.frame().screen, Screen::Reverse);
+
+        // While in Reverse, an incoming CarPlay phone call arrives (borrows Screen for Controller!)
+        subsys.on_continuity_event(
+            ContinuityEvent::CallState {
+                call: CarPlayCallState {
+                    status: CallStatus::Active,
+                    call_uuid: Some("rev-call".into()),
+                    display_name: Some("Dispatch".into()),
+                    started_mono_ms: Some(400),
+                    direction: Some(CallDirection::Incoming),
+                    muted: false,
+                },
+            },
+            400,
+            &mut engine,
+            0.4,
+        );
+        // Still locked on Reverse during hardware gear engagement!
+        assert_eq!(engine.frame().screen, Screen::Reverse);
+
+        // Disengage Reverse -> Kodo lifts lockout BEFORE ModeArbitrator applies FocusCarPlayScreen,
+        // landing directly on CarPlay instead of getting stuck on Settings!
+        subsys.on_reverse_changed(false, 500, &mut engine, 0.5);
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+    }
+
+    #[test]
+    fn p0_5_transient_video_pause_preserves_continuity_session_call_timer_and_hud() {
+        let mut subsys = make_subsystems();
+        let mut engine = KodoEngine::new_live();
+
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("iPhone 17".into()),
+                wireless: true,
+            },
+            100,
+            &mut engine,
+            0.1,
+        );
+        assert!(subsys.on_video_stream_live(true, 150, &mut engine, 0.15));
+
+        // Start active call + route guidance
+        subsys.on_continuity_event(
+            ContinuityEvent::CallState {
+                call: CarPlayCallState {
+                    status: CallStatus::Active,
+                    call_uuid: Some("c1".into()),
+                    display_name: Some("Alex".into()),
+                    started_mono_ms: Some(200),
+                    direction: Some(CallDirection::Outgoing),
+                    muted: false,
+                },
+            },
+            200,
+            &mut engine,
+            0.2,
+        );
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: CarPlayRouteGuidance {
+                    route_state: CarPlayRouteState::Active,
+                    maneuver: CarPlayManeuverType::Right,
+                    distance_to_maneuver_m: Some(250),
+                    distance_units: Some(DistanceUnits::Meters),
+                    road_name: Some("E Washington Ave".into()),
+                    current_road_name: None,
+                    destination_name: None,
+                    speed_limit_kph: None,
+                    eta_seconds: None,
+                },
+            },
+            300,
+            &mut engine,
+            0.3,
+        );
+        let _ = subsys.tick(5_200, &mut engine, 5.2);
+        assert_eq!(engine.frame().active_call_secs, Some(5));
+        while subsys.pop_hal_cmd().is_some() {}
+
+        // H.264 / VPU stream pauses while backgrounded -> MUST NOT tear down Continuity session!
+        subsys.on_video_stream_live(false, 6_000, &mut engine, 6.0);
+        assert!(subsys.modes.carplay_connected());
+        let _ = subsys.tick(7_200, &mut engine, 7.2);
+        assert_eq!(engine.frame().active_call_secs, Some(7));
+        assert!(subsys.pop_hal_cmd().is_none());
+
+        // Explicit SessionState(false) tears down cleanly EVEN IF video_live is still true!
+        subsys.on_video_stream_live(true, 7_500, &mut engine, 7.5);
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: false,
+                device_name: None,
+                wireless: true,
+            },
+            8_000,
+            &mut engine,
+            8.0,
+        );
+        assert!(!subsys.modes.carplay_connected());
+        assert_eq!(engine.frame().active_call_secs, None);
+        // Repeated video_live=true with no edge does not spuriously reconnect
+        assert!(!subsys.on_video_stream_live(true, 8_100, &mut engine, 8.1));
+        assert!(!subsys.modes.carplay_connected());
+    }
+
+    #[test]
+    fn p1_4_p1_5_p1_6_p2_2_p2_3_audit_regressions() {
+        let mut subsys = make_subsystems();
+        let mut engine = KodoEngine::new_live();
+
+        // P1-5: RouteGuidance syncs Nav audio stream to Kodo and restores Music on cancel
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: CarPlayRouteGuidance {
+                    route_state: CarPlayRouteState::Active,
+                    maneuver: CarPlayManeuverType::Left,
+                    distance_to_maneuver_m: Some(200),
+                    distance_units: Some(DistanceUnits::Meters),
+                    road_name: Some("State St".into()),
+                    current_road_name: None,
+                    destination_name: None,
+                    speed_limit_kph: None,
+                    eta_seconds: None,
+                },
+            },
+            100,
+            &mut engine,
+            0.1,
+        );
+        assert_eq!(engine.frame().vol_stream, KodoAudioStream::Nav);
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: CarPlayRouteGuidance {
+                    route_state: CarPlayRouteState::Cancelled,
+                    maneuver: CarPlayManeuverType::NoTurn,
+                    distance_to_maneuver_m: None,
+                    distance_units: None,
+                    road_name: None,
+                    current_road_name: None,
+                    destination_name: None,
+                    speed_limit_kph: None,
+                    eta_seconds: None,
+                },
+            },
+            200,
+            &mut engine,
+            0.2,
+        );
+        assert_eq!(engine.frame().vol_stream, KodoAudioStream::Music);
+
+        // P1-4: Remote transient mainAudio Borrow/Unborrow (without call/speech) pauses & resumes USB
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("iPhone 17".into()),
+                wireless: true,
+            },
+            300,
+            &mut engine,
+            0.3,
+        );
+        // Native USB owns mainAudio permanently
+        subsys.on_kodo_action(KodoAction::UsbSetPlaying(true), 310, &mut engine, 0.31);
+        while subsys.pop_directive().is_some() {}
+
+        let mut borrow_snap = subsys.modes.snapshot();
+        borrow_snap.main_audio_permanent_owner = Entity::Accessory;
+        borrow_snap.main_audio_owner = Entity::Controller;
+        borrow_snap.main_audio_borrowed = true;
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: borrow_snap.clone(),
+            },
+            350,
+            &mut engine,
+            0.35,
+        );
+        assert_eq!(
+            subsys.pop_directive(),
+            Some(DaemonDirective::PauseNativeUsbAudio)
+        );
+
+        borrow_snap.main_audio_owner = Entity::Accessory;
+        borrow_snap.main_audio_borrowed = false;
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: borrow_snap,
+            },
+            400,
+            &mut engine,
+            0.4,
+        );
+        assert_eq!(
+            subsys.pop_directive(),
+            Some(DaemonDirective::ResumeNativeUsbAudio)
+        );
+
+        // P2-2: Settings Commander Home options 0, 1, 2 are all distinct
+        subsys.on_kodo_action(
+            KodoAction::SettingChanged {
+                cat_idx: 1,
+                row_idx: VEHICLE_ROW_COMMANDER_HOME,
+                value: 0,
+            },
+            450,
+            &mut engine,
+            0.45,
+        );
+        assert_eq!(subsys.buttons.config().home_mapping, CommanderHomeMapping::StockMazda);
+        assert_eq!(
+            subsys.buttons.config().favorites_mapping,
+            FavoritesMapping::ToggleCarPlayGreenlight
+        );
+
+        subsys.on_kodo_action(
+            KodoAction::SettingChanged {
+                cat_idx: 1,
+                row_idx: VEHICLE_ROW_COMMANDER_HOME,
+                value: 1,
+            },
+            460,
+            &mut engine,
+            0.46,
+        );
+        assert_eq!(subsys.buttons.config().home_mapping, CommanderHomeMapping::StockMazda);
+        assert_eq!(
+            subsys.buttons.config().favorites_mapping,
+            FavoritesMapping::NativeFavorites
+        );
+
+        subsys.on_kodo_action(
+            KodoAction::SettingChanged {
+                cat_idx: 1,
+                row_idx: VEHICLE_ROW_COMMANDER_HOME,
+                value: 2,
+            },
+            470,
+            &mut engine,
+            0.47,
+        );
+        assert_eq!(
+            subsys.buttons.config().home_mapping,
+            CommanderHomeMapping::ShortExitsToGreenlight
+        );
+        assert_eq!(
+            subsys.buttons.config().favorites_mapping,
+            FavoritesMapping::NativeFavorites
+        );
+
+        // P2-3: Manual night override ForceDay -> AutoCarSync preserves cached CAN night mode!
+        subsys.on_illumination_changed(true, 30, 500, &mut engine, 0.5);
+        assert!(!engine.frame().effective_day_mode);
+        subsys.set_night_override_pref(NightModeOverride::ForceDay, 510, &mut engine, 0.51);
+        assert!(engine.frame().effective_day_mode);
+        subsys.set_night_override_pref(NightModeOverride::AutoCarSync, 520, &mut engine, 0.52);
+        assert!(
+            !engine.frame().effective_day_mode,
+            "returning to AutoCarSync must restore cached CAN night mode"
+        );
+
+        // P1-6: Stale swallowing_wake_key cleared on fresh press even if previous release bypassed UI
+        subsys.set_auto_screen_off_pref(AutoScreenOffTimeout::Sec15, 600, &mut engine);
+        let _ = subsys.tick(15_600, &mut engine, 15.6);
+        let _ = subsys.tick(16_500, &mut engine, 16.5);
+        assert_eq!(
+            subsys.handle_button(CarKey::CommanderPush, true, 17_000, &mut engine, 17.0),
+            InputWakeDisposition::ConsumedForWake
+        );
+        // Simulate release going via VIP fast-path (never reaches handle_button); next press clears stale key
+        let _ = subsys.tick(17_050, &mut engine, 17.05);
+        assert_eq!(
+            subsys.handle_button(CarKey::Music, true, 17_100, &mut engine, 17.1),
+            InputWakeDisposition::Processed
+        );
+        assert_eq!(
+            subsys.handle_button(CarKey::CommanderPush, false, 17_150, &mut engine, 17.15),
+            InputWakeDisposition::Processed
+        );
     }
 }

@@ -110,7 +110,8 @@ void main() {
     col += uColA * (veil1 * (0.14 + 0.08 * uDayW) + focusAura * (1.0 + 0.22 * uDayW)) * mistVis;
     col += uColB * (veil2 * (0.12 + 0.06 * uDayW)) * mistVis;
     col += mix(vec3(0.86, 0.92, 1.0), uColA + vec3(0.45), 0.35) * (stars * starBright + roadRibs) * mistVis;
-    col *= (0.16 + 0.84 * vig) * mix(1.0, 0.72, uSetW);
+    // Issue #19 backlit-LCD obsidian floor: pull Night ambient mist ~28% deeper while keeping Day full.
+    col *= (0.16 + 0.84 * vig) * mix(1.0, 0.72, uSetW) * mix(0.72, 1.0, uDayW);
 
     // Pack vignette into alpha so the composite pass reuses it for zero extra ALU!
     gl_FragColor = vec4(col, vig);

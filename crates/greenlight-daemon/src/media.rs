@@ -1,6 +1,31 @@
 //! Media subsystem: USB ALSA audio playback & FM radio tuner table.
 
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+
+static CACHED_USB_TRACKS: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+
+fn usb_track_cache() -> &'static Mutex<Vec<(String, String)>> {
+    CACHED_USB_TRACKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Scan mounted USB music directories off the 60 Hz compositor thread and refresh the
+/// in-memory track path cache so compositor play/select actions never perform disk I/O (P1-3).
+pub fn refresh_usb_music_cache() -> Vec<(String, String)> {
+    let tracks = scan_usb_music();
+    if let Ok(mut guard) = usb_track_cache().lock() {
+        *guard = tracks.clone();
+    }
+    tracks
+}
+
+/// Read the cached USB audio file path for `idx` in O(1) without touching the filesystem (P1-3).
+pub fn cached_usb_track_path(idx: usize) -> Option<String> {
+    usb_track_cache()
+        .try_lock()
+        .ok()
+        .and_then(|g| g.get(idx).map(|(_, path)| path.clone()))
+}
 
 pub const FM_PRESETS: &[u32] = &[88700, 89900, 91700, 94100, 101500, 105500];
 
@@ -44,6 +69,7 @@ pub struct UsbAudioPlayer {
     child: Option<std::process::Child>,
     started: Option<Instant>,
     duration_s: f32,
+    current_path: Option<String>,
 }
 
 impl UsbAudioPlayer {
@@ -52,11 +78,21 @@ impl UsbAudioPlayer {
             child: None,
             started: None,
             duration_s: 30.0,
+            current_path: None,
         }
     }
 
     pub fn is_playing(&self) -> bool {
         self.child.is_some()
+    }
+
+    /// Return the currently playing file path in O(1) without filesystem I/O (P1-3).
+    pub fn current_path(&self) -> Option<&str> {
+        if self.child.is_some() {
+            self.current_path.as_deref()
+        } else {
+            None
+        }
     }
 
     pub fn stop(&mut self) {
@@ -65,6 +101,7 @@ impl UsbAudioPlayer {
             let _ = c.wait();
         }
         self.started = None;
+        self.current_path = None;
     }
 
     fn wav_duration_secs(path: &str) -> f32 {
@@ -98,6 +135,7 @@ impl UsbAudioPlayer {
             self.child = Some(c);
             self.started = Some(Instant::now());
             self.duration_s = dur;
+            self.current_path = Some(path.to_string());
         } else {
             eprintln!("GREENLIGHT_AUDIO_ERR: failed to spawn aplay for {path}");
         }
@@ -108,6 +146,7 @@ impl UsbAudioPlayer {
             if let Ok(Some(_)) = c.try_wait() {
                 self.child = None;
                 self.started = None;
+                self.current_path = None;
                 return (false, 0.0);
             }
             let prog = self

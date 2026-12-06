@@ -297,7 +297,7 @@ const VEHICLE_ROWS: &[SettingRow] = &[
     SettingRow {
         label: "Commander Home",
         kind: SettingKind::Cycle {
-            options: &["Stock Mazda", "Fav. Toggle", "Short Home"],
+            options: &["Stock + Fav", "Stock Mazda", "Short Home"],
             idx: 0,
         },
     },

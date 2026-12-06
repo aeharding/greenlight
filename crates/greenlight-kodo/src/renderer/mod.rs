@@ -945,7 +945,8 @@ impl KodoRenderer {
         );
 
         // 4. Home arc destinations (CarPlay · FM Radio / USB Audio · Settings)
-        let inactive_floor = day_mix(0.38, 0.60, f.day_w);
+        // Issue #19 real-glass LVDS legibility: lift inactive Home neighbors (0.38 -> 0.48).
+        let inactive_floor = day_mix(0.48, 0.64, f.day_w);
         let items = engine.home_items();
         let fallback_names = ["CarPlay", "FM Radio", "Settings"];
         let count = if items.is_empty() { 3 } else { items.len() };

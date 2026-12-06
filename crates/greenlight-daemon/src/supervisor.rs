@@ -1711,7 +1711,7 @@ fn run_kodo_gles_compositor_loop(
     let mut dmabuf_frames_presented = 0u64;
     let mut last_status_sec = u32::MAX;
     let mut last_rev_hw = init_rev;
-    let mut was_carplay_live = false;
+    let mut last_ui_brightness = u16::MAX;
     let mut last_proj_seq = 0u32;
     let mut last_cam_seq = 0u32;
     let mut cam_has_frame = false;
@@ -1770,11 +1770,15 @@ fn run_kodo_gles_compositor_loop(
 
         // 2b. Poll non-blocking CarPlay Continuity IPC (Modes, TBT HUD, Call Timer, OEM Icons, NightMode)
         continuity_events.clear();
-        if continuity_ipc.poll_events(&mut continuity_events, 16) {
+        let poll_res = continuity_ipc.poll_events(&mut continuity_events, 16);
+        if poll_res.accepted {
             subsys.on_continuity_client_accepted();
         }
         for cev in continuity_events.drain(..) {
             subsys.on_continuity_event(cev, now_ms, &mut engine, now_s);
+        }
+        if poll_res.unix_disconnected {
+            subsys.on_continuity_client_disconnected(now_ms, &mut engine, now_s);
         }
 
         // 2c. Drain non-blocking UART5 RS-485 `jciTds` live FM RDS bytes
@@ -1782,13 +1786,17 @@ fn run_kodo_gles_compositor_loop(
             subsys.on_rs485_rds_bytes(&rds_chunk, &mut engine);
         }
 
-        // 3. Check CarPlay & Backup Camera liveness
+        // 3. Check CarPlay & Backup Camera liveness (P0-5: Continuity session decoupled from transient video pause)
         let dmabuf_live = host.dmabuf_stream_live();
         let proj_hdr = proj_reader.as_ref().map(|r| r.header());
         let shm_carplay_live = proj_hdr
             .map(|h| h.magic == projection_shm::PROJECTION_MAGIC && h.active == 1 && h.frame_seq > 0)
             .unwrap_or(false);
-        let carplay_live = dmabuf_live || shm_carplay_live || subsys.modes.carplay_connected();
+        let video_live = dmabuf_live || shm_carplay_live;
+        if subsys.on_video_stream_live(video_live, now_ms, &mut engine, now_s) {
+            println!("GREENLIGHT_UI_AUTO_FOCUS_CARPLAY! (dmabuf={dmabuf_live})");
+        }
+        let carplay_live = subsys.modes.carplay_connected();
 
         let cam_hdr = cam_reader.as_ref().map(|r| r.header());
         let cam_live = cam_hdr
@@ -1797,20 +1805,14 @@ fn run_kodo_gles_compositor_loop(
 
         let (audio_playing, audio_progress) = audio_player.poll();
 
-        let video_live = dmabuf_live || shm_carplay_live;
-        if video_live != was_carplay_live {
-            was_carplay_live = video_live;
-            subsys.on_carplay_connected(video_live, now_ms, &mut engine, now_s);
-            if video_live {
-                println!("GREENLIGHT_UI_AUTO_FOCUS_CARPLAY! (dmabuf={dmabuf_live})");
-            }
-        }
-
         // 4. Advance 60 Hz subsystem timers (2-stage 800 ms LVDS ramp + scrim, 600 ms Home long-press,
         //    45 ms AC Home release, 1 Hz CallTimerTracker -> Kodo (400, 34), AudioDspRouter latch)
         let bl_state = subsys.tick(now_ms, &mut engine, now_s);
         display_sleeping.store(subsys.is_display_sleeping_or_fading(), Ordering::Release);
-        ui_status.lock().unwrap().brightness = bl_state.hardware_level;
+        if bl_state.hardware_level != last_ui_brightness {
+            last_ui_brightness = bl_state.hardware_level;
+            ui_status.lock().unwrap().brightness = bl_state.hardware_level;
+        }
 
         // 5. Synchronize CarPlay HID live gate BEFORE draining interactive events
         let mut in_live_carplay =
@@ -1886,7 +1888,10 @@ fn run_kodo_gles_compositor_loop(
                 }
                 UiEvent::SetBrightness(val) => {
                     if let Ok(eff) = subsys.set_manual_brightness(val, now_ms) {
-                        ui_status.lock().unwrap().brightness = eff;
+                        if eff != last_ui_brightness {
+                            last_ui_brightness = eff;
+                            ui_status.lock().unwrap().brightness = eff;
+                        }
                         println!("GREENLIGHT_BRIGHTNESS: {eff}");
                     }
                 }
@@ -1897,11 +1902,17 @@ fn run_kodo_gles_compositor_loop(
                         rev_hw = next_rev;
                         last_rev_hw = rev_hw;
                         subsys.on_reverse_changed(rev_hw, now_ms, &mut engine, now_s);
-                        ui_status.lock().unwrap().brightness =
-                            subsys.backlight_state().hardware_level;
+                        let eff_bl = subsys.backlight_state().hardware_level;
+                        if eff_bl != last_ui_brightness {
+                            last_ui_brightness = eff_bl;
+                            ui_status.lock().unwrap().brightness = eff_bl;
+                        }
                     }
                     sync_carplay_hid_live(
-                        !rev_hw && engine.frame().screen == Screen::CarPlay && carplay_live,
+                        !rev_hw
+                            && engine.frame().screen == Screen::CarPlay
+                            && carplay_live
+                            && !subsys.is_display_sleeping_or_fading(),
                         &in_live_carplay_flag,
                         &carplay_hid,
                         hid_sock.as_ref(),
@@ -1929,7 +1940,7 @@ fn run_kodo_gles_compositor_loop(
                     let now_cp =
                         !rev_hw && engine.frame().screen == Screen::CarPlay && carplay_live;
                     sync_carplay_hid_live(
-                        now_cp,
+                        now_cp && !subsys.is_display_sleeping_or_fading(),
                         &in_live_carplay_flag,
                         &carplay_hid,
                         hid_sock.as_ref(),
@@ -1971,7 +1982,6 @@ fn run_kodo_gles_compositor_loop(
                     if in_live_carplay
                         && !subsys.is_display_sleeping_or_fading()
                         && CarPlayHidState::is_carplay_key(key)
-                        && key != CarKey::Back
                     {
                         let _ = subsys.on_wake_trigger(WakeTrigger::Commander, now_ms);
                         if let Ok(mut st) = carplay_hid.lock()
@@ -2034,10 +2044,9 @@ fn run_kodo_gles_compositor_loop(
             match action {
                 KodoAction::UsbSetPlaying(play) => {
                     if play {
-                        let tracks = media::scan_usb_music();
                         let idx = engine.frame().usb_idx;
-                        if let Some((_, path)) = tracks.get(idx) {
-                            audio_player.play(path);
+                        if let Some(path) = media::cached_usb_track_path(idx) {
+                            audio_player.play(&path);
                             usb_paused_path = None;
                         }
                     } else if audio_player.is_playing() {
@@ -2047,9 +2056,8 @@ fn run_kodo_gles_compositor_loop(
                     }
                 }
                 KodoAction::UsbSelectTrack(idx) if audio_player.is_playing() => {
-                    let tracks = media::scan_usb_music();
-                    if let Some((_, path)) = tracks.get(idx) {
-                        audio_player.play(path);
+                    if let Some(path) = media::cached_usb_track_path(idx) {
+                        audio_player.play(&path);
                         usb_paused_path = None;
                     }
                 }
@@ -2092,11 +2100,8 @@ fn run_kodo_gles_compositor_loop(
                     usb_paused_path = None;
                 }
                 DaemonDirective::PauseNativeUsbAudio => {
-                    if audio_player.is_playing() {
-                        let tracks = media::scan_usb_music();
-                        if let Some((_, path)) = tracks.get(engine.frame().usb_idx) {
-                            usb_paused_path = Some(path.clone());
-                        }
+                    if let Some(path) = audio_player.current_path().map(str::to_owned) {
+                        usb_paused_path = Some(path);
                         audio_player.stop();
                     }
                 }
@@ -2113,7 +2118,9 @@ fn run_kodo_gles_compositor_loop(
             }
         }
         while let Some(cmd) = subsys.pop_continuity_cmd() {
-            continuity_ipc.send_command(ts_ms, cmd);
+            if continuity_ipc.send_command(ts_ms, cmd) {
+                subsys.on_continuity_client_disconnected(now_ms, &mut engine, now_s);
+            }
         }
         while let Some(cmd) = subsys.pop_hal_cmd() {
             emit_hal_command(ts_ms, cmd);

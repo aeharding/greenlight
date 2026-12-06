@@ -97,7 +97,7 @@ pub fn refresh_subsystems(
             })
         })
         .unwrap_or(false);
-    let usb_tracks = media::scan_usb_music();
+    let usb_tracks = media::refresh_usb_music_cache();
     let active_ssid = std::fs::read_to_string("/tmp/greenlight-ssid")
         .ok()
         .map(|s| s.trim().to_string())

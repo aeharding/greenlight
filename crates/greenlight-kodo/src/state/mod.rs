@@ -475,6 +475,7 @@ pub struct KodoEngine {
     pub(crate) vol_impulse: f32,
     pub(crate) call_elapsed_s: Option<f32>,
     pub(crate) external_call_secs: Option<u32>,
+    pub(crate) live_mode: bool,
     pub(crate) night_scrim_alpha: f32,
     pub(crate) live_rds: Option<LiveRdsOverlay>,
 
@@ -540,6 +541,7 @@ impl KodoEngine {
             vol_impulse: 0.0,
             call_elapsed_s: None,
             external_call_secs: None,
+            live_mode: false,
             night_scrim_alpha: 0.0,
             live_rds: None,
             drag: None,
@@ -558,6 +560,7 @@ impl KodoEngine {
     /// - `outside_temp_f = None` (omit temperature readout until real CAN/HAL telemetry arrives)
     pub fn new_live() -> Self {
         let mut engine = Self::new();
+        engine.live_mode = true;
         engine.carplay_live = false;
         engine.springs.cp_bg_vis.snap(0.0);
         engine.steer_deg = 0.0;
@@ -600,10 +603,15 @@ impl KodoEngine {
             KodoInput::ActiveAudioStreamChanged(stream) => {
                 let prev = self.active_audio_stream;
                 self.active_audio_stream = stream;
-                if stream == AudioStream::Phone && prev != AudioStream::Phone {
-                    self.call_elapsed_s = Some(0.0);
-                } else if stream != AudioStream::Phone {
-                    self.call_elapsed_s = None;
+                // In live automotive mode (`new_live()`), the green (400, 34) call timer is driven
+                // exclusively by `CallTimerSync` (from CarPlay `CallState`) so Siri (`Voice`) never
+                // spawns a phantom 0:00 phone-call timer (P1-2).
+                if !self.live_mode {
+                    if stream == AudioStream::Phone && prev != AudioStream::Phone {
+                        self.call_elapsed_s = Some(0.0);
+                    } else if stream != AudioStream::Phone {
+                        self.call_elapsed_s = None;
+                    }
                 }
             }
             KodoInput::ExternalAudioRms(rms) => {
@@ -641,7 +649,7 @@ impl KodoEngine {
             }
             KodoInput::CallTimerSync(secs) => {
                 self.external_call_secs = secs;
-                if secs.is_none() && self.active_audio_stream != AudioStream::Phone {
+                if secs.is_none() {
                     self.call_elapsed_s = None;
                 }
             }
@@ -1883,9 +1891,12 @@ impl KodoEngine {
             self.stream_volume(cur_vol_stream)
         };
         self.frame.vol_impulse = self.vol_impulse;
-        self.frame.active_call_secs = self
-            .external_call_secs
-            .or_else(|| self.call_elapsed_s.map(|s| s as u32));
+        self.frame.active_call_secs = if self.live_mode {
+            self.external_call_secs
+        } else {
+            self.external_call_secs
+                .or_else(|| self.call_elapsed_s.map(|s| s as u32))
+        };
         // FMVSS 111: night-driving black scrim is unconditionally 0.0 during Reverse!
         self.frame.night_scrim_alpha =
             if self.screen == Screen::Reverse || self.hw_reverse_engaged {

@@ -403,7 +403,9 @@ impl RibbonBatcher {
             let a = (taper * (0.62 + 0.20 * ripple) * day_boost + cp_pulse * 0.72) * vis;
             self.pts_scratch.push((x, y, [r, g, b, a.min(1.0)]));
         }
-        self.extrude_scratch(5.5, 1.25, false);
+        // Issue #19 real-glass 133-PPI LVDS anti-aliasing: ~1.57 px FWHM (2*ln(2)/0.88)
+        // eliminates scanline beading along the shallow parabola while staying razor-delicate.
+        self.extrude_scratch(6.5, 0.88, false);
     }
 
     /// Ignition Wake / ACC-Off Sleep pinpoint starlight spark + outward-drawing horizon line.
