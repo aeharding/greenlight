@@ -99,6 +99,25 @@
 
 ---
 
+### 1.13 CarPlay `GET /info` `initialModes` & Post-`RECORD` `requestUI` Nudge (`EXP-1` Dead End)
+- **Hypothesis:** Eliminating `Take(MainScreen, MainAudio)=AccessoryHas` from `GET /info` (`initialModes=controller` or `empty_perm`) or sending `requestUI` / `untake + requestUI` immediately upon RTSP `RECORD` would eliminate the `~1.9–2.6 s` `RECORD → SETUP Screen` gap.
+- **Empirical Result on Live Silicon (14 controlled trials on iOS 15.8.8 / A9 iPhone SE):**
+  - Alternating 6-trial A/B (`legacy` vs `controller`, `nudge=none`): `controller` **regressed** `RECORD → SETUP Screen` (`1,959–2,566 ms` vs `500–2,270 ms` for `legacy`).
+  - 8-trial nudge sweep (`request_ui`, `untake_request_ui`, `empty_perm`): even when `legacy + request_ui` moved `RECORD → SETUP Screen` down to **`392 ms`**, iOS simply held back the first H.264 IDR frame for **`2,385 ms`** (`RECORD → first_idr_rx = 2,776 ms`). Across 7/8 trials, `(RECORD → SETUP) + (SETUP → first_idr_rx)` summed to a constant **`2,218–2,788 ms`** (iOS `CarPlayApp` scene/encoder bring-up window on A9; only 1 warm back-to-back rejoin hit `372 ms`).
+- **Do Not Retry:** Keep `initialModes=legacy` (`AccessoryHas`) as default; do not chase `RECORD → SETUP Screen` in isolation without measuring end-to-end `RECORD → first_idr_rx`.
+
+---
+
+### 1.14 WL1285Q Early `bt_coex_state=0` Without BT ACL Teardown Triggers 5.0 s LMP Supervision Timeout (`EXP-2`)
+- **Hypothesis:** Flipping WL1285Q `bt_coex_state=0` `+150 ms` (or `+50 ms` / `+500 ms`) after sending BT iAP2 Wi-Fi credentials gives the 2.4 GHz Ch 6 AP uncontested airtime and cuts the `1.4–5.1 s` Wi-Fi join / mDNS tail.
+- **Empirical Result on Live Silicon (12 pure `STA=0` BT→Wi-Fi switches after 12 s AP drop):**
+  - **Wi-Fi win confirmed:** `coex_off=+150 ms` slashed `bt_wifi_creds_sent → mdns_phone_found` from `3,618 ms` mean (`2,953–4,815 ms`) down to **`2,533 ms` (`-1,085 ms`)**, and `creds → RECORD` from `4,786 ms` down to **`3,327 ms` (`-1,459 ms`)**, with `0` `wlcore: down`. (`+50 ms` is too early and starved iAP2 cred delivery on 1/2 trials.)
+  - **Hidden Trap Discovered:** Cutting `bt_coex_state=0` while the BT iAP2 ACL connection is still active drops WL1285Q's shared 2.4 GHz RF switch away from BT, causing the active BT iAP2 session to stall until **`IO error: Connection timed out (os error 110)` exactly `4.84–5.00 s` later** (the Bluetooth LMP Link Supervision Timeout). iOS stalls `ModesChanged` / `SETUP Screen` until that zombie BT link times out (`RECORD → first_idr_rx` jumped `+1,403 ms`, from `1,740 ms` to `3,143 ms`, canceling the Wi-Fi gain!).
+  - **Watchdog Pitfall:** Any restore watchdog timer for early `bt_coex_state=0` MUST be cancelled immediately on `mdns_phone_found` and `rtsp_tcp_accepted` (never left running until `open_screen`, or it can fire mid-RTSP and flip `bt_coex_state` back to `1`).
+- **Next Path (`EXP-2b`):** Explicitly disconnect the BT iAP2 / ACL link cleanly (`LMP_DETACH`, ~20 ms while `bt_coex_state=1` is still active) `+150–200 ms` after sending Wi-Fi credentials, wait for disconnect completion, and *then* flip `bt_coex_state=0`.
+
+---
+
 ## 2. Phase 1 Baseline Benchmarks (Reference Floor — `origin/main @ 867cc58`)
 
 Measured across 3 consecutive `0.000 A` cold power cycles on real silicon (`12.02 V / 2.0 A`, zero internal flash writes):
@@ -118,11 +137,13 @@ Measured across 3 consecutive `0.000 A` cold power cycles on real silicon (`12.0
 
 | ID | Experiment | Hypothesis / Target | Status | Live Silicon Result |
 |---|---|---|---|---|
-| **EXP-1** | CarPlay `RECORD → ModesChanged` `1.9–2.6 s` gap | Trial 2 hit `204 ms` vs `2.6 s` on T1/T3; check `initialModes` / `changeModes` / Wi-Fi iAP2 timing | **OPEN** | Pending |
-| **EXP-2** | Early `bt_coex_state=0` after Wi-Fi cred ACK | Clamp `1.36–5.10 s` Wi-Fi assoc/mDNS tail on 2.4 GHz Ch 6 | **OPEN** | Pending |
+| **EXP-1** | CarPlay `RECORD → ModesChanged` `1.9–2.6 s` gap | Check `initialModes` (`controller`/`empty_perm`) & post-`RECORD` `requestUI` nudges | **DEAD END** | 14 trials: `controller` regressed `rec→setup` (`1.96–2.57 s`); even `392 ms` `rec→setup` held IDR `2,385 ms` (constant `2.22–2.79 s` iOS A9 bring-up; see §1.13) |
+| **EXP-2** | Early `bt_coex_state=0` (`+50/150/500 ms`) after Wi-Fi creds | Clamp `1.36–5.10 s` Wi-Fi assoc/mDNS tail on 2.4 GHz Ch 6 | **PARTIAL / TRAP** | `+150 ms` cut `creds→RECORD` **`-1.46 s`** (`3.33 s` vs `4.79 s`), `0` `wlcore: down`, but unclosed BT ACL caused 4.84–5.00 s LMP timeout (`+1.40 s` `rec→IDR`; see §1.14) |
+| **EXP-2b** | Clean BT ACL disconnect (`LMP_DETACH`) *before* `bt_coex_state=0` | Bank `-1.46 s` Wi-Fi join speedup without triggering 5.0 s BT LMP supervision timeout | **OPEN** | Pending |
 | **EXP-3** | Mesa `-Dopengl=false -Dxmlconfig=disabled -Db_lto=true` + `--gc-sections` | Shrink `imx-drm_dri.so` `7.3 MiB → ~3.5–4.5 MiB` + drop `libexpat.so.1` | **OPEN** | Pending |
 | **EXP-4** | Mesa `-Dshader-cache=enabled` on GC2000 | Check if Mesa 22.3.6 `etnaviv` caches GLSL→NIR or ISA on real GC2000 | **OPEN** | Pending |
 | **EXP-5** | Slim `dbus` (`--disable-systemd`) + slim `bluetoothd` (no `libdw`) | Eliminate `libsystemd`, `libgcrypt`, `libzstd`, `liblz4`, `libdw` (`-2.3 to -3.0 MiB`) | **OPEN** | Pending |
 | **EXP-6** | Kernel config trim (`imx_v6_v7` bloat removal) | Shrink uncompressed kernel `11.0 MiB → ~5.5 MiB` (`-2.8 MiB` LZ4) + faster initcalls | **OPEN** | Pending |
 | **EXP-7** | Slim `hostapd` (`CONFIG_TLS=internal`) + `ZSTD` vs `LZ4` `zImage` A/B | Measure exact `zImage` size vs i.MX6Q decompress ms (`< 15 MiB` goal) | **OPEN** | Pending |
-| **EXP-8** | Native Rust `AF_BLUETOOTH` MGMT (`greenlight-boot bt-addr`) | `< 2 ms` `public-addr`, delete `btmgmt` + `libreadline` + `libtinfo` (`-444 KiB`) | **OPEN** | Pending |
+| **EXP-8** | Native Rust `AF_BLUETOOTH` MGMT public-addr (`greenlight-boot bt-addr` / `--mgmt-public-addr`) | `< 50 ms` zero-fork `public-addr`, delete `btmgmt` + `libreadline` + `libtinfo` (`-444 KiB`) | **PARTIAL PASS** | `--mgmt-public-addr hci0 auto` passed live (`RC=0`, `40 ms` wall time); pending cold `HCI_UNCONFIGURED` boot check |
+| **EXP-9** | OpenSSL-free `greenlight-carplay-rx` (pure-Rust crypto + ARM asm ChaCha) | Drop `libssl.so.3` + `libcrypto.so.3` (`-3.0 MiB`) + shrink binary (`4.66 → 2.80 MiB`) | **PASS** | Live silicon PASS: `2.80 MiB` (`-1.86 MiB`), `0` `libssl`/`libcrypto` in `/proc/maps`, `2 ms` Pair-Verify, `60 fps` NV12 DMABUF (`-4.86 MiB` total unlocked!) |
