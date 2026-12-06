@@ -14,9 +14,10 @@
 //!
 //! Therefore `kexec-stock` stages up to 4 page-aligned, non-overlapping segments:
 //! 1. `0x10000000` (4 KiB): zeroed prefix + exact IBC ATAGS at offset `0x100` (`0x10000100`).
-//! 2. `0x10007000` (4 KiB): 40-byte ARMv7 shim (`entry = 0x10007000`) setting
-//!    `r0 = 0`, `r1 = mach_type`, `r2 = 0x10000100`, running `ICIALLU + DSB + ISB`,
-//!    and jumping to `0x10008000`.
+//! 2. `0x10003000` (4 KiB): 40-byte ARMv7 shim (`entry = 0x10003000`, strictly outside
+//!    Stock 3.0.35's `0x10004000..0x10007fff` L1 page tables!) setting `r0 = 0`,
+//!    `r1 = mach_type`, `r2 = 0x10000100`, running `ICIALLU + DSB + ISB`, and jumping to
+//!    `0x10008000`.
 //! 3. `0x10008000`: verified Stock 3.0.35 `zImage` (`0x016f2818` magic).
 //! 4. `0x10800000` (optional): verified Stock 3.0.35 `initrd`.
 //!
@@ -40,9 +41,9 @@ pub const ATAGS_PAGE_OFFSET: usize = 0x100;
 /// Exact physical address of IBC ATAGS (`0x10000100`).
 pub const PHYS_ATAGS_ADDR: u32 = PHYS_ATAGS_PAGE + ATAGS_PAGE_OFFSET as u32;
 /// Page-aligned physical entry address for the 40-byte ARMv7 register-fixup shim.
-/// Runs and exits to `0x10008000` BEFORE Stock `zImage`'s `head.S` builds page tables
-/// in `0x10004000..0x10007fff`.
-pub const PHYS_SHIM_PAGE: u32 = 0x1000_7000;
+/// Placed at `0x10003000` (above ATAGS `0x10000000..0x10000fff` and strictly below Stock
+/// 3.0.35 `head.S` L1 page tables `0x10004000..0x10007fff`).
+pub const PHYS_SHIM_PAGE: u32 = 0x1000_3000;
 /// Standard ARM Linux `zImage` physical load address (`bank[0].start + 0x8000`).
 pub const PHYS_STOCK_ZIMAGE: u32 = 0x1000_8000;
 /// IBC 1.68.21 `type=1` initrd physical load address (`bank[0].start + 0x800000`).

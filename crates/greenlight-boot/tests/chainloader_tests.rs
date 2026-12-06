@@ -4756,7 +4756,7 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
         String::from_utf8_lossy(&dry.stderr)
     );
     let dry_out = String::from_utf8_lossy(&dry.stdout);
-    assert!(dry_out.contains("KEXEC_STOCK_DRY_RUN: entry=0x10007000 mach_type=0x0efd"));
+    assert!(dry_out.contains("KEXEC_STOCK_DRY_RUN: entry=0x10003000 mach_type=0x0efd"));
     assert!(dry_out.contains("segments=4"));
 
     // Reverse engaged (raw active-high gpio43 = '1') -> exit 13!

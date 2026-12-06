@@ -44,8 +44,9 @@ pub const GLKX_FLAG_INPLACE_BOOT: u32 = 0x0000_0001;
 /// `GLK2` header flag (bit 1): Gate 2A RAM-only IBC 1.68.21 emulation (`0x10008000` load +
 /// exact 2-entry ATAGS @ `0x10000100` + `r0=0/r1=0x0efd/r2=0x10000100` + `SCTLR.M=0,I=1,C=1`).
 pub const GLKX_FLAG_IBC_EMU: u32 = 0x0000_0002;
-/// `GLK2` header flag (bit 2): Gate 2A Cold-IBC GPIO reset simulation (`DO_CODEC_RESET=0`,
-/// `DI_ACC_SENSE=out 0`, `DO_BT_EN=0`, `DO_WDI=0`, `DO_WDI_DISABLE=1`; requires `GLKX_FLAG_IBC_EMU`).
+/// `GLK2` header flag (bit 2): Gate 2A Cold-IBC GPIO reset simulation (`i2css_reset=0`,
+/// `DO_CODEC_RESET=0`, `DO_LVDS_PWRDWN=0`, `DI_ACC_SENSE=out 0`, `DO_BT_EN=0`, `DO_WDI=0`,
+/// `DO_WDI_DISABLE=1`; requires `GLKX_FLAG_IBC_EMU`).
 pub const GLKX_FLAG_IBC_COLD_GPIO: u32 = 0x0000_0004;
 /// Union of all valid `GLK2` descriptor flag bits accepted by `oc_kexec_jump.ko`.
 pub const GLKX_FLAGS_ALLOWED: u32 =

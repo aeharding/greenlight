@@ -607,10 +607,17 @@ pub fn is_valid_option_a2_toob(sector0: &[u8]) -> bool {
 
 // ── OS-verified O_NOFOLLOW / O_CLOEXEC / BLKFLSBUF helpers (zero external deps) ──
 
-#[cfg(all(target_os = "linux", target_arch = "arm"))]
-const OS_O_NOFOLLOW: i32 = 1 << 15; // verified linux-7.3.7 arch/arm/include/uapi/asm/fcntl.h
-#[cfg(all(target_os = "linux", not(target_arch = "arm")))]
-const OS_O_NOFOLLOW: i32 = 1 << 17; // verified linux-7.3.7 include/uapi/asm-generic/fcntl.h
+// Verified in Linux 7.3.7 UAPI:
+// - arch/arm/include/uapi/asm/fcntl.h:6    -> O_NOFOLLOW = 0100000 (1 << 15)
+// - arch/arm64/include/uapi/asm/fcntl.h:24 -> O_NOFOLLOW = 0100000 (1 << 15)
+// - include/uapi/asm-generic/fcntl.h       -> O_NOFOLLOW = 0400000 (1 << 17) (x86/x86_64/riscv64)
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const OS_O_NOFOLLOW: i32 = 1 << 15;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+))]
+const OS_O_NOFOLLOW: i32 = 1 << 17;
 #[cfg(target_os = "macos")]
 const OS_O_NOFOLLOW: i32 = 0x0100;
 
@@ -978,20 +985,41 @@ pub fn install_option_a2(
         });
     }
 
-    // ── STAGE A: Write cmdline (8,192) & padded zImage-dtb (8,208..) while S0 still boots Stock ──
+    // ── STAGE 0 (--allow-upgrade safety): Revert sector 0 to Stock BEFORE overwriting 8,192/8,208.. ──
+    // IBC 1.68.21 has zero fallback paths; never overwrite the live Linux 7 slot while sector 0
+    // still points to it! Flipping sector 0 back to verified factory_sec0 first guarantees power
+    // loss, Stage-A verification failure, or --stage-a-only always leaves untouched Stock bootable.
+    if cur_sec0.as_slice() != factory_sec0.as_slice() {
+        let factory_s0_sha = Sha256::hash_bytes(&factory_sec0);
+        write_all_at_offset(&opened.file, &factory_sec0, 0)?;
+        flush_and_drop_cache(&opened)?;
+        let mut s0_check = [0u8; SECTOR_SIZE];
+        read_exact_at_offset(&opened.file, &mut s0_check, 0)?;
+        let s0_check_sha = Sha256::hash_bytes(&s0_check);
+        if s0_check_sha != factory_s0_sha {
+            return Err(OptionA2Error::IntegrityMismatch(format!(
+                "ABORTED BEFORE STAGE A: pre-upgrade sector-0 revert to Stock failed readback (got {s0_check_sha}, expected {factory_s0_sha})"
+            )));
+        }
+    }
+
+    // ── STAGE A: Write cmdline (8,192) & strictly 512 B sector-aligned zImage-dtb (8,208..) ──
     let cmd_offset = (LINUX7_CMDLINE_SECTOR as u64) * (SECTOR_SIZE as u64);
     write_all_at_offset(&opened.file, &cmdline_sec, cmd_offset)?;
 
     let kern_offset = (LINUX7_KERNEL_START_SECTOR as u64) * (SECTOR_SIZE as u64);
-    let padded_kern_len = (zimage_sectors as usize) * SECTOR_SIZE;
-    write_all_at_offset(&opened.file, &zimage_dtb, kern_offset)?;
-    let rem_pad = padded_kern_len - zimage_dtb.len();
-    if rem_pad > 0 {
-        let zeros = vec![0u8; rem_pad];
+    let full_sector_bytes = zimage_dtb.len() & !(SECTOR_SIZE - 1);
+    if full_sector_bytes > 0 {
+        write_all_at_offset(&opened.file, &zimage_dtb[..full_sector_bytes], kern_offset)?;
+    }
+    let tail_bytes = zimage_dtb.len() - full_sector_bytes;
+    if tail_bytes > 0 {
+        let mut last_sector = [0u8; SECTOR_SIZE];
+        last_sector[..tail_bytes].copy_from_slice(&zimage_dtb[full_sector_bytes..]);
         write_all_at_offset(
             &opened.file,
-            &zeros,
-            kern_offset + (zimage_dtb.len() as u64),
+            &last_sector,
+            kern_offset + (full_sector_bytes as u64),
         )?;
     }
 

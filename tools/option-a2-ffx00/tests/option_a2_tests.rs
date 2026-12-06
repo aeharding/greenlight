@@ -410,3 +410,155 @@ fn offline_22_9_mib_mock_install_verify_and_byte_identical_factory_revert() {
     let built = build_option_a2_toob_sector(zimage_dtb.len() as u32, 34_715, 24).unwrap();
     assert_eq!(parse_toob_sector(&built).unwrap().entries.len(), 2);
 }
+
+#[test]
+fn p1_2_allow_upgrade_reverts_sector0_before_stage_a_and_pads_final_sector() {
+    let dir = TempDir::new("p1-2-allow-upgrade");
+    let target_path = dir.path().join("mock-ffx00.bin");
+    let factory_s0_path = dir.path().join("ffx00-sector0.bin");
+    let v1_path = dir.path().join("zImage-v1-dtb");
+    let v2_path = dir.path().join("zImage-v2-dtb");
+
+    let (factory_img, factory_s0) = make_synthetic_factory_ffx00();
+    let factory_full_sha = Sha256::hash_bytes(&factory_img);
+    let factory_s0_sha = Sha256::hash_bytes(&factory_s0);
+    let stock_start = (STOCK_PROTECTED_FIRST_SECTOR as usize) * SECTOR_SIZE;
+    let stock_end = ((STOCK_PROTECTED_LAST_SECTOR_INCL + 1) as usize) * SECTOR_SIZE;
+    let factory_stock_sha = Sha256::hash_bytes(&factory_img[stock_start..stock_end]);
+
+    fs::write(&target_path, &factory_img).unwrap();
+    fs::write(&factory_s0_path, factory_s0).unwrap();
+
+    // v1: non-512B-aligned size (65,536 + 137 B)
+    let v1 = make_synthetic_zimage_dtb(65_536, 137);
+    let v1_sha = Sha256::hash_bytes(&v1);
+    fs::write(&v1_path, &v1).unwrap();
+
+    // v2: different non-512B-aligned size (131,072 + 271 B) & distinct bytes
+    let mut v2 = make_synthetic_zimage_dtb(131_072, 271);
+    v2[0x80] ^= 0xff;
+    let v2_sha = Sha256::hash_bytes(&v2);
+    assert_ne!(v1_sha, v2_sha);
+    fs::write(&v2_path, &v2).unwrap();
+
+    let auth = WriteSafetyAuth {
+        allow_regular_file: true,
+        ..WriteSafetyAuth::default()
+    };
+
+    // 1. Install v1 cleanly
+    let r1 = install_option_a2(
+        &target_path,
+        &v1_path,
+        &factory_s0_path,
+        &InstallOptions {
+            cmdline: "greenlight.direct_ibc=1 ver=1".to_string(),
+            expected_stock_sha256: Some(factory_stock_sha),
+            expected_zimage_sha256: Some(v1_sha),
+            dry_run: false,
+            auth,
+            ..InstallOptions::default()
+        },
+    )
+    .expect("install v1");
+    assert!(r1.sector0_flipped);
+    assert_ne!(r1.new_sector0_sha256, factory_s0_sha);
+
+    // 2. Without --allow-upgrade, installing v2 over live v1 MUST fail closed!
+    let blocked = install_option_a2(
+        &target_path,
+        &v2_path,
+        &factory_s0_path,
+        &InstallOptions {
+            expected_stock_sha256: Some(factory_stock_sha),
+            allow_upgrade_from_option_a2: false,
+            dry_run: false,
+            auth,
+            ..InstallOptions::default()
+        },
+    );
+    assert!(matches!(blocked, Err(OptionA2Error::IntegrityMismatch(_))));
+
+    // 3. --allow-upgrade --stage-a-only MUST revert sector 0 to factory_s0 BEFORE writing v2!
+    let upg_a = install_option_a2(
+        &target_path,
+        &v2_path,
+        &factory_s0_path,
+        &InstallOptions {
+            cmdline: "greenlight.direct_ibc=1 ver=2".to_string(),
+            expected_stock_sha256: Some(factory_stock_sha),
+            expected_zimage_sha256: Some(v2_sha),
+            allow_upgrade_from_option_a2: true,
+            stage_a_only: true,
+            dry_run: false,
+            auth,
+        },
+    )
+    .expect("allow-upgrade stage-a-only");
+    assert!(!upg_a.sector0_flipped);
+    let after_upg_a = fs::read(&target_path).unwrap();
+    assert_eq!(
+        &after_upg_a[0..SECTOR_SIZE],
+        &factory_s0,
+        "P1-2: --allow-upgrade --stage-a-only MUST leave sector 0 safely reverted to factory Stock TOOB!"
+    );
+    assert_eq!(
+        Sha256::hash_bytes(&after_upg_a[stock_start..stock_end]),
+        factory_stock_sha
+    );
+    // Verify P2-1: final partial sector trailing bytes are strictly zero-padded on disk!
+    let kern_off = (LINUX7_KERNEL_START_SECTOR as usize) * SECTOR_SIZE;
+    assert_eq!(Sha256::hash_bytes(&after_upg_a[kern_off..kern_off + v2.len()]), v2_sha);
+    let padded_end = kern_off + v2.len().div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
+    assert!(after_upg_a[kern_off + v2.len()..padded_end].iter().all(|&b| b == 0));
+
+    // 4. Re-install v1, then execute FULL --allow-upgrade v1 -> v2 (Stage 0 -> Stage A -> Stage B)
+    install_option_a2(
+        &target_path,
+        &v1_path,
+        &factory_s0_path,
+        &InstallOptions {
+            expected_stock_sha256: Some(factory_stock_sha),
+            dry_run: false,
+            auth,
+            ..InstallOptions::default()
+        },
+    )
+    .expect("reinstall v1");
+
+    let upg_full = install_option_a2(
+        &target_path,
+        &v2_path,
+        &factory_s0_path,
+        &InstallOptions {
+            cmdline: "greenlight.direct_ibc=1 ver=2".to_string(),
+            expected_stock_sha256: Some(factory_stock_sha),
+            expected_zimage_sha256: Some(v2_sha),
+            allow_upgrade_from_option_a2: true,
+            stage_a_only: false,
+            dry_run: false,
+            auth,
+        },
+    )
+    .expect("full allow-upgrade v1 -> v2");
+    assert!(upg_full.sector0_flipped);
+    assert_eq!(upg_full.stock_protected_sha256, factory_stock_sha);
+
+    let ver2 = verify_option_a2(&target_path, &v2_path, Some(factory_stock_sha)).expect("verify v2");
+    assert_eq!(ver2.zimage_sha256, v2_sha);
+    assert_eq!(ver2.cmdline, "greenlight.direct_ibc=1 ver=2");
+
+    // 5. Revert --restore-erased-fill STILL restores byte-identical 22.9 MiB factory SHA-256!
+    let rev = revert_to_factory(
+        &target_path,
+        &factory_s0_path,
+        &RevertOptions {
+            expected_stock_sha256: Some(factory_stock_sha),
+            restore_erased_fill: true,
+            dry_run: false,
+            auth,
+        },
+    )
+    .expect("revert after v1->v2 upgrade");
+    assert_eq!(rev.full_image_sha256, factory_full_sha);
+}

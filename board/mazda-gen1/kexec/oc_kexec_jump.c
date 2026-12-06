@@ -47,6 +47,7 @@ typedef void (*setup_mm_fn)(char mode);
 #define PHYS_WDOG1       0x020bc000u
 #define PHYS_SDMA        0x020ec000u
 #define PHYS_USB         0x02184000u
+#define PHYS_GPIO1       0x0209c000u
 #define PHYS_GPIO3       0x020a4000u
 #define PHYS_GPIO4       0x020a8000u
 #define PHYS_GPIO5       0x020ac000u
@@ -237,6 +238,9 @@ int init_module(void) {
     volatile uint32_t *usb = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_USB, 4096u, MT_DEVICE);
     volatile uint32_t *gpio4 = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_GPIO4, 4096u, MT_DEVICE);
     int want_cold_gpio = (flags & GLKX_FLAG_IBC_COLD_GPIO) != 0u;
+    volatile uint32_t *gpio1 = want_cold_gpio
+        ? (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_GPIO1, 4096u, MT_DEVICE)
+        : NULL;
     volatile uint32_t *gpio3 = want_cold_gpio
         ? (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_GPIO3, 4096u, MT_DEVICE)
         : NULL;
@@ -244,12 +248,13 @@ int init_module(void) {
         ? (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_GPIO5, 4096u, MT_DEVICE)
         : NULL;
     if (!uart2 || !src || !gpc || !ccm || !anatop || !wdog1 || !sdma || !usb || !gpio4 ||
-        (want_cold_gpio && (!gpio3 || !gpio5))) {
+        (want_cold_gpio && (!gpio1 || !gpio3 || !gpio5))) {
         KSYM_PRINTK("oc_kexec_jump: critical MMIO ioremap failed, aborting safely\n");
         hdr[0] = 0u;
         __asm__ volatile("dsb" ::: "memory");
         if (gpio5) KSYM_IOUNMAP(gpio5);
         if (gpio3) KSYM_IOUNMAP(gpio3);
+        if (gpio1) KSYM_IOUNMAP(gpio1);
         if (gpio4) KSYM_IOUNMAP(gpio4);
         if (usb) KSYM_IOUNMAP(usb);
         if (sdma) KSYM_IOUNMAP(sdma);
@@ -273,6 +278,7 @@ int init_module(void) {
         __asm__ volatile("dsb" ::: "memory");
         if (gpio5) KSYM_IOUNMAP(gpio5);
         if (gpio3) KSYM_IOUNMAP(gpio3);
+        if (gpio1) KSYM_IOUNMAP(gpio1);
         KSYM_IOUNMAP(gpio4);
         KSYM_IOUNMAP(usb);
         KSYM_IOUNMAP(sdma);
@@ -364,15 +370,19 @@ int init_module(void) {
     if (gpio4) {
         gpio4[0] &= ~(1u << 25);
     }
-    if (want_cold_gpio && gpio3 && gpio4 && gpio5) {
+    if (want_cold_gpio && gpio1 && gpio3 && gpio4 && gpio5) {
         /* Emulate exact IBC 1.68.21 cold GPIO state before handing off to Linux 7 (Gate 2A #46):
+         *  - GPIO1_IO16 (i2css_reset):    GDIR=1, DR=0 (Apple MFi 2.0C held in reset)
          *  - GPIO5_IO06 (DO_CODEC_RESET): GDIR=1, DR=0 (TI TLV320AIC310x held in hardware reset)
+         *  - GPIO5_IO20 (DO_LVDS_PWRDWN): GDIR=1, DR=0 (MAX9259 LVDS serializer PWDNB LOW)
          *  - GPIO4_IO10 (DI_ACC_SENSE):   GDIR=1, DR=0 (IBC table 0x009266ec drives LOW!)
          *  - GPIO4_IO16 (DO_BT_EN):       GDIR=1, DR=0 (TI WL1285Q BT held in reset)
          *  - GPIO3_IO20 (DO_WDI):         GDIR=1, DR=0 (watchdog kick pin low)
          *  - GPIO3_IO23 (DO_WDI_DISABLE): GDIR=1, DR=1 (IBC 0x00913708 disables ext WDI) */
-        gpio5[0] &= ~(1u << 6);
-        gpio5[1] |= (1u << 6);
+        gpio1[0] &= ~(1u << 16);
+        gpio1[1] |= (1u << 16);
+        gpio5[0] &= ~((1u << 6) | (1u << 20));
+        gpio5[1] |= (1u << 6) | (1u << 20);
         gpio4[0] &= ~((1u << 10) | (1u << 16));
         gpio4[1] |= (1u << 10) | (1u << 16);
         gpio3[0] &= ~(1u << 20);
