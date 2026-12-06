@@ -2,15 +2,12 @@
 /*
  * Tiny (~6 KiB) ARMv7 Linux 3.0.35 RAM soft-kexec jump module for Mazda Gen-1 CMU (#18, #45).
  *
- * Supports two handoff protocols via the 0x37ff1000 header (ZERO flash writes):
- *   - v2 fast cached staging ("GLK2", 0x474c4b32): copies verified zImage || dtb directly
- *     from caller userspace RAM into physical 0x38000000 mapped MT_DEVICE_CACHED (mtype=2,
- *     verified WB C|B in Stock 3.0.35 mem_types[2]) via 32 KiB L1-hot __copy_from_user +
- *     fused FNV-1a verification (~70-100 ms for 24 MiB vs ~5.2 s uncached /dev/mem!),
- *     flushed cleanly to DDR3 via existing v7_flush_kern_cache_all + l2x0_flush_all.
- *     Supports GLKX_FLAG_INPLACE_BOOT (bit 0) for 0 ms trampoline copy at 0x38000000.
- *   - v1 legacy staging ("GLKX", 0x474c4b58): reads pre-staged DDR3 at 0x38000000 via
- *     MT_DEVICE for backward compatibility with older chainloader binaries.
+ * Uses the v2 fast cached staging protocol via the 0x37ff1000 "GLK2" (0x474c4b32) header
+ * (ZERO flash writes): copies verified zImage || dtb directly from caller userspace RAM into
+ * physical 0x38000000 mapped MT_DEVICE_CACHED (mtype=2, verified WB C|B in Stock 3.0.35
+ * mem_types[2]) via 32 KiB L1-hot __copy_from_user + fused 4x-unrolled FNV-1a verification
+ * (~70-100 ms for 24 MiB), flushed cleanly to DDR3 via v7_flush_kern_cache_all + l2x0_flush_all.
+ * Supports GLKX_FLAG_INPLACE_BOOT (bit 0) for 0 ms trampoline copy at 0x38000000.
  *
  * Target carrier: Stock Mazda Connect Gen-1 (74.00.324A NA, Linux 3.0.35, i.MX6Q rev 1.2,
  * VMSPLIT_2G, CONFIG_MODVERSIONS=n).
@@ -57,8 +54,7 @@ typedef void (*setup_mm_fn)(char mode);
 #define MT_DEVICE        0u
 #define MT_DEVICE_CACHED 2u
 
-#define GLKX_MAGIC              0x474c4b58u /* "GLKX" (v1 pre-staged DDR3) */
-#define GLK2_MAGIC              0x474c4b32u /* "GLK2" (v2 cached __copy_from_user) */
+#define GLK2_MAGIC              0x474c4b32u /* "GLK2" (cached __copy_from_user) */
 #define GLK2_HDR_XOR_MASK       0xa5a55a5au
 #define GLKX_FLAG_INPLACE_BOOT  0x00000001u /* Jump directly to 0x38000000 (0 ms copy) */
 #define ZIMAGE_MAGIC            0x016f2818u
@@ -115,21 +111,13 @@ int init_module(void) {
     uint32_t pay_sz = hdr[1];
     uint32_t expect_hash = hdr[2];
     uint32_t zmagic_hdr = hdr[3];
-    uint32_t user_vaddr = 0u;
-    uint32_t flags = 0u;
-    uint32_t caller_pid = 0u;
-    uint32_t hdr_check = 0u;
-    uint32_t is_v2 = (magic == GLK2_MAGIC) ? 1u : 0u;
+    uint32_t user_vaddr = hdr[4];
+    uint32_t flags = hdr[5];
+    uint32_t caller_pid = hdr[6];
+    uint32_t hdr_check = hdr[7];
+    __asm__ volatile("dsb" ::: "memory");
 
-    if (is_v2) {
-        user_vaddr = hdr[4];
-        flags = hdr[5];
-        caller_pid = hdr[6];
-        hdr_check = hdr[7];
-        __asm__ volatile("dsb" ::: "memory");
-    }
-
-    if ((magic != GLKX_MAGIC && magic != GLK2_MAGIC) || zmagic_hdr != ZIMAGE_MAGIC ||
+    if (magic != GLK2_MAGIC || zmagic_hdr != ZIMAGE_MAGIC ||
         pay_sz < 4096u || pay_sz > MAX_PAYLOAD) {
         KSYM_PRINTK("oc_kexec_jump: bad hdr magic=0x%08x sz=%u zm=0x%08x\n", magic, pay_sz, zmagic_hdr);
         hdr[0] = 0u;
@@ -140,130 +128,93 @@ int init_module(void) {
     uint32_t pay_aligned = (pay_sz + 31u) & ~31u;
     uint32_t hash = 2166136261u;
 
-    if (is_v2) {
-        uint32_t expect_check =
-            magic ^ pay_sz ^ expect_hash ^ zmagic_hdr ^ user_vaddr ^ flags ^ caller_pid ^
-            GLK2_HDR_XOR_MASK;
-        if (hdr_check != expect_check || (flags & ~GLKX_FLAG_INPLACE_BOOT) != 0u ||
-            user_vaddr == 0u || (user_vaddr & 3u) != 0u || user_vaddr >= USER_VADDR_LIMIT ||
-            pay_aligned > (USER_VADDR_LIMIT - user_vaddr)) {
-            KSYM_PRINTK(
-                "oc_kexec_jump: bad GLK2 hdr vaddr=0x%08x flags=0x%08x chk=0x%08x exp=0x%08x\n",
-                user_vaddr, flags, hdr_check, expect_check);
-            hdr[0] = 0u;
-            __asm__ volatile("dsb" ::: "memory");
-            KSYM_IOUNMAP(tramp_page);
-            return -22;
-        }
+    uint32_t expect_check =
+        magic ^ pay_sz ^ expect_hash ^ zmagic_hdr ^ user_vaddr ^ flags ^ caller_pid ^
+        GLK2_HDR_XOR_MASK;
+    if (hdr_check != expect_check || (flags & ~GLKX_FLAG_INPLACE_BOOT) != 0u ||
+        user_vaddr == 0u || (user_vaddr & 3u) != 0u || user_vaddr >= USER_VADDR_LIMIT ||
+        pay_aligned > (USER_VADDR_LIMIT - user_vaddr)) {
+        KSYM_PRINTK(
+            "oc_kexec_jump: bad GLK2 hdr vaddr=0x%08x flags=0x%08x chk=0x%08x exp=0x%08x\n",
+            user_vaddr, flags, hdr_check, expect_check);
+        hdr[0] = 0u;
+        __asm__ volatile("dsb" ::: "memory");
+        KSYM_IOUNMAP(tramp_page);
+        return -22;
+    }
 
-        /* Map physical 0x38000000 as WB-cached (MT_DEVICE_CACHED=2, verified mem_types[2]
-         * prot_pte=0x26f / prot_sect=0x40e) and stream 32 KiB L1-hot chunks directly from
-         * caller userspace RAM via Stock 3.0.35 __copy_from_user + fused FNV-1a! */
-        uint8_t *stage_cached =
-            (uint8_t *)KSYM_ARM_IOREMAP(PHYS_STAGING, pay_aligned, MT_DEVICE_CACHED);
-        if (!stage_cached) {
-            KSYM_PRINTK("oc_kexec_jump: ioremap_cached(staging, %u) failed\n", pay_aligned);
-            hdr[0] = 0u;
-            __asm__ volatile("dsb" ::: "memory");
-            KSYM_IOUNMAP(tramp_page);
-            return -12;
-        }
+    /* Map physical 0x38000000 as WB-cached (MT_DEVICE_CACHED=2, verified mem_types[2]
+     * prot_pte=0x26f / prot_sect=0x40e) and stream 32 KiB L1-hot chunks directly from
+     * caller userspace RAM via Stock 3.0.35 __copy_from_user + fused FNV-1a! */
+    uint8_t *stage_cached =
+        (uint8_t *)KSYM_ARM_IOREMAP(PHYS_STAGING, pay_aligned, MT_DEVICE_CACHED);
+    if (!stage_cached) {
+        KSYM_PRINTK("oc_kexec_jump: ioremap_cached(staging, %u) failed\n", pay_aligned);
+        hdr[0] = 0u;
+        __asm__ volatile("dsb" ::: "memory");
+        KSYM_IOUNMAP(tramp_page);
+        return -12;
+    }
 
-        uint32_t off = 0u;
-        while (off < pay_aligned) {
-            uint32_t rem = pay_aligned - off;
-            uint32_t chunk = (rem > L1_CHUNK_BYTES) ? L1_CHUNK_BYTES : rem;
-            unsigned long uncopied = KSYM_COPY_FROM_USER(
-                stage_cached + off,
-                (const void *)(uintptr_t)(user_vaddr + off),
-                (unsigned long)chunk);
-            if (uncopied != 0ul) {
-                KSYM_PRINTK("oc_kexec_jump: copy_from_user fault off=%u rem=%lu\n", off, uncopied);
-                hdr[0] = 0u;
-                __asm__ volatile("dsb" ::: "memory");
-                KSYM_IOUNMAP(stage_cached);
-                KSYM_IOUNMAP(tramp_page);
-                return -14;
-            }
-            const uint32_t *w = (const uint32_t *)(const void *)(stage_cached + off);
-            uint32_t nwords = chunk / 4u;
-            uint32_t i = 0u;
-            for (; i + 4u <= nwords; i += 4u) {
-                hash ^= w[i];
-                hash *= 16777619u;
-                hash ^= w[i + 1u];
-                hash *= 16777619u;
-                hash ^= w[i + 2u];
-                hash *= 16777619u;
-                hash ^= w[i + 3u];
-                hash *= 16777619u;
-            }
-            for (; i < nwords; ++i) {
-                hash ^= w[i];
-                hash *= 16777619u;
-            }
-            off += chunk;
-        }
-
-        uint32_t staged_zmagic = ((const uint32_t *)(const void *)stage_cached)[0x24u / 4u];
-        if (staged_zmagic != ZIMAGE_MAGIC) {
-            KSYM_PRINTK("oc_kexec_jump: cached DDR3 zImage magic mismatch 0x%08x\n", staged_zmagic);
+    uint32_t off = 0u;
+    while (off < pay_aligned) {
+        uint32_t rem = pay_aligned - off;
+        uint32_t chunk = (rem > L1_CHUNK_BYTES) ? L1_CHUNK_BYTES : rem;
+        unsigned long uncopied = KSYM_COPY_FROM_USER(
+            stage_cached + off,
+            (const void *)(uintptr_t)(user_vaddr + off),
+            (unsigned long)chunk);
+        if (uncopied != 0ul) {
+            KSYM_PRINTK("oc_kexec_jump: copy_from_user fault off=%u rem=%lu\n", off, uncopied);
             hdr[0] = 0u;
             __asm__ volatile("dsb" ::: "memory");
             KSYM_IOUNMAP(stage_cached);
             KSYM_IOUNMAP(tramp_page);
-            return -5;
+            return -14;
         }
-        if (hash != expect_hash) {
-            KSYM_PRINTK("oc_kexec_jump: cached DDR3 checksum mismatch got=0x%08x exp=0x%08x\n",
-                        hash, expect_hash);
-            hdr[0] = 0u;
-            __asm__ volatile("dsb" ::: "memory");
-            KSYM_IOUNMAP(stage_cached);
-            KSYM_IOUNMAP(tramp_page);
-            return -5;
-        }
-
-        /* Unmap vmalloc window before mapping MMIO; dirty WB lines for 0x38000000+ remain
-         * in PIPT L1+PL310 L2 and are flushed cleanly to DDR3 by V7_FLUSH + L2X0_FLUSH_ALL
-         * immediately before jumping to the MMU-off trampoline! */
-        KSYM_IOUNMAP(stage_cached);
-    } else {
-        volatile uint32_t *stage =
-            (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_STAGING, pay_aligned, MT_DEVICE);
-        if (!stage) {
-            KSYM_PRINTK("oc_kexec_jump: ioremap(staging, %u) failed\n", pay_aligned);
-            hdr[0] = 0u;
-            __asm__ volatile("dsb" ::: "memory");
-            KSYM_IOUNMAP(tramp_page);
-            return -12;
-        }
-
-        /* Legacy v1: verify ARM zImage magic + full FNV-1a word checksum directly from DDR3 */
-        if (stage[0x24 / 4u] != ZIMAGE_MAGIC) {
-            KSYM_PRINTK("oc_kexec_jump: DDR3 zImage magic mismatch 0x%08x\n", stage[0x24 / 4u]);
-            hdr[0] = 0u;
-            __asm__ volatile("dsb" ::: "memory");
-            KSYM_IOUNMAP(stage);
-            KSYM_IOUNMAP(tramp_page);
-            return -5;
-        }
-        uint32_t pay_words = pay_aligned / 4u;
-        for (uint32_t i = 0; i < pay_words; ++i) {
-            hash ^= stage[i];
+        const uint32_t *w = (const uint32_t *)(const void *)(stage_cached + off);
+        uint32_t nwords = chunk / 4u;
+        uint32_t i = 0u;
+        for (; i + 4u <= nwords; i += 4u) {
+            hash ^= w[i];
+            hash *= 16777619u;
+            hash ^= w[i + 1u];
+            hash *= 16777619u;
+            hash ^= w[i + 2u];
+            hash *= 16777619u;
+            hash ^= w[i + 3u];
             hash *= 16777619u;
         }
-        if (hash != expect_hash) {
-            KSYM_PRINTK("oc_kexec_jump: DDR3 checksum mismatch got=0x%08x exp=0x%08x\n",
-                        hash, expect_hash);
-            hdr[0] = 0u;
-            __asm__ volatile("dsb" ::: "memory");
-            KSYM_IOUNMAP(stage);
-            KSYM_IOUNMAP(tramp_page);
-            return -5;
+        for (; i < nwords; ++i) {
+            hash ^= w[i];
+            hash *= 16777619u;
         }
-        KSYM_IOUNMAP(stage);
+        off += chunk;
     }
+
+    uint32_t staged_zmagic = ((const uint32_t *)(const void *)stage_cached)[0x24u / 4u];
+    if (staged_zmagic != ZIMAGE_MAGIC) {
+        KSYM_PRINTK("oc_kexec_jump: cached DDR3 zImage magic mismatch 0x%08x\n", staged_zmagic);
+        hdr[0] = 0u;
+        __asm__ volatile("dsb" ::: "memory");
+        KSYM_IOUNMAP(stage_cached);
+        KSYM_IOUNMAP(tramp_page);
+        return -5;
+    }
+    if (hash != expect_hash) {
+        KSYM_PRINTK("oc_kexec_jump: cached DDR3 checksum mismatch got=0x%08x exp=0x%08x\n",
+                    hash, expect_hash);
+        hdr[0] = 0u;
+        __asm__ volatile("dsb" ::: "memory");
+        KSYM_IOUNMAP(stage_cached);
+        KSYM_IOUNMAP(tramp_page);
+        return -5;
+    }
+
+    /* Unmap vmalloc window before mapping MMIO; dirty WB lines for 0x38000000+ remain
+     * in PIPT L1+PL310 L2 and are flushed cleanly to DDR3 by V7_FLUSH + L2X0_FLUSH_ALL
+     * immediately before jumping to the MMU-off trampoline! */
+    KSYM_IOUNMAP(stage_cached);
 
     volatile uint32_t *uart2 = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_UART2, 4096u, MT_DEVICE);
     volatile uint32_t *src = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_SRC, 4096u, MT_DEVICE);
@@ -320,8 +271,8 @@ int init_module(void) {
     hdr[0] = 0u;
     __asm__ volatile("dsb" ::: "memory");
 
-    KSYM_PRINTK("oc_kexec_jump: verified %u bytes in DDR3 (v%u fnv=0x%08x inplace=%u), jumping to Linux 7!\n",
-                pay_sz, is_v2 ? 2u : 1u, hash, (flags & GLKX_FLAG_INPLACE_BOOT) ? 1u : 0u);
+    KSYM_PRINTK("oc_kexec_jump: verified %u bytes in DDR3 (GLK2 fnv=0x%08x inplace=%u), jumping to Linux 7!\n",
+                pay_sz, hash, (flags & GLKX_FLAG_INPLACE_BOOT) ? 1u : 0u);
     uart2_putc_mapped(uart2, '\r');
     uart2_putc_mapped(uart2, '\n');
     uart2_putc_mapped(uart2, '[');

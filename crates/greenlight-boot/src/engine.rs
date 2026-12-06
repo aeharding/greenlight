@@ -14,8 +14,8 @@
 //! Any failure at any stage falls through cleanly to stock Mazda Connect with a
 //! structured diagnostic and deterministic exit code.
 
-use crate::manifest::{BootManifest, EscapeHatch, KexecMode, ManifestError, PayloadKind};
-use crate::platform::{ChainloadPlatform, KexecRequest, PreloadedStagePayload, StageRequest};
+use crate::manifest::{BootManifest, EscapeHatch, ManifestError, PayloadKind};
+use crate::platform::{ChainloadPlatform, KexecRequest};
 use crate::stager::{StagedSummary, module_supports_glk2_cached, prepare_cached_stage_payload};
 use crate::state::{self, BootState, StateError};
 use crate::verify::{self, VerificationReport, VerifyError};
@@ -268,9 +268,9 @@ pub fn execute_boot(
         }
     };
 
-    // 4. Verify SHA-256 of active payloads (zero-TOCTOU in-memory for `kexec_module`, and in
-    //    `KexecMode::Staged` single-pass RAM-verified `kernel`+`dtb` while skipping unused
-    //    `initramfs` hashing because `oc_kexec_jump.ko` boots self-contained `zImage || dtb`).
+    // 4. Verify SHA-256 of active payloads in a single RAM pass (`kexec_module`, `kernel`, `dtb`)
+    //    while skipping unused standalone `initramfs` hashing (`oc_kexec_jump.ko` boots self-contained
+    //    `zImage || dtb`).
     let loaded = match verify::verify_and_load_boot_payloads(boot_dir, &manifest) {
         Ok(v) => v,
         Err(e) => {
@@ -281,7 +281,7 @@ pub fn execute_boot(
     };
     let report = loaded.report;
     let module_bytes = loaded.module_bytes;
-    let mut staged_buffers = loaded.staged_buffers;
+    let staged_buffers = loaded.staged_buffers;
     let initramfs_path = loaded.initramfs_path;
 
     // 4b. Re-check Reverse + Escape Hatch AFTER multi-second payload hashing and BEFORE
@@ -304,85 +304,52 @@ pub fn execute_boot(
         };
     }
 
-    // 6a. Decoupled `oc_kexec_jump.ko` mode: stage optional `<8 KiB` `GLV1` RAM vault at
-    //     0x37ff2000 (non-fatal; Linux 7 falls back to `/dev/sda4`) and stage verified
-    //     `zImage || dtb` into physical DDR3 0x38000000 with handoff header at 0x37ff1000.
-    let vault_staged = if manifest.kexec_mode == KexecMode::Staged {
-        match platform.stage_vault_for_boot(boot_dir) {
-            Ok(bytes) => bytes > 0,
-            Err(e) => {
-                eprintln!(
-                    "WARN: stage_vault_for_boot failed ({e}); proceeding with /dev/sda4 fallback"
-                );
-                false
-            }
+    // 6a. GLK2 cached staging for `oc_kexec_jump.ko`: stage optional `<8 KiB` `GLV1` RAM vault at
+    //     0x37ff2000 (non-fatal; Linux 7 falls back to `/dev/sda4`), pin assembled `zImage || dtb`
+    //     in userspace RAM, and publish the 32-byte `"GLK2"` descriptor at 0x37ff1000.
+    let vault_staged = match platform.stage_vault_for_boot(boot_dir) {
+        Ok(bytes) => bytes > 0,
+        Err(e) => {
+            eprintln!(
+                "WARN: stage_vault_for_boot failed ({e}); proceeding with /dev/sda4 fallback"
+            );
+            false
         }
-    } else {
-        false
     };
 
-    let staged_summary = if manifest.kexec_mode == KexecMode::Staged {
-        if module_supports_glk2_cached(&module_bytes)
-            && let Some(bufs) = staged_buffers.take()
-        {
-            let plan = bufs.plan;
-            match prepare_cached_stage_payload(bufs.kernel_bytes, &bufs.dtb_bytes, &plan)
-                .map_err(|e| e.to_string())
-                .and_then(|prepared| {
-                    platform
-                        .stage_kernel_cached_v2(prepared, &plan)
-                        .map_err(|e| e.to_string())
-                }) {
-                Ok(summary) => Some(summary),
-                Err(msg) => {
-                    if vault_staged {
-                        let _ = platform.clear_staged_vault();
-                    }
-                    let _ = platform.clear_staged_kernel();
-                    let _ = platform.restore_storage();
-                    return BootOutcome::FallthroughToStock {
-                        reason: FallthroughReason::KernelStagingFailed(msg),
-                    };
-                }
+    if !module_supports_glk2_cached(&module_bytes) {
+        eprintln!(
+            "WARN: kexec_module does not advertise glkx_abi=v2_cached; continuing with GLK2 handoff"
+        );
+    }
+
+    let stage_plan = staged_buffers.plan;
+    let staged_summary = match prepare_cached_stage_payload(
+        staged_buffers.kernel_bytes,
+        &staged_buffers.dtb_bytes,
+        &stage_plan,
+    )
+    .map_err(|e| e.to_string())
+    .and_then(|prepared| {
+        platform
+            .stage_kernel_cached_v2(prepared, &stage_plan)
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(summary) => Some(summary),
+        Err(msg) => {
+            if vault_staged {
+                let _ = platform.clear_staged_vault();
             }
-        } else {
-            let stage_req = StageRequest {
-                boot_dir,
-                kernel_rel: &manifest.kernel,
-                kernel_sha256: manifest.sha256.kernel,
-                dtb_rel: &manifest.dtb,
-                dtb_sha256: manifest.sha256.dtb,
-                preloaded: staged_buffers.as_ref().map(|b| PreloadedStagePayload {
-                    kernel_bytes: &b.kernel_bytes,
-                    dtb_bytes: &b.dtb_bytes,
-                    plan: b.plan,
-                }),
+            let _ = platform.clear_staged_kernel();
+            let _ = platform.restore_storage();
+            return BootOutcome::FallthroughToStock {
+                reason: FallthroughReason::KernelStagingFailed(msg),
             };
-            match platform.stage_kernel_to_ram(&stage_req) {
-                Ok(summary) => Some(summary),
-                Err(e) => {
-                    if vault_staged {
-                        let _ = platform.clear_staged_vault();
-                    }
-                    let _ = platform.clear_staged_kernel();
-                    let _ = platform.restore_storage();
-                    return BootOutcome::FallthroughToStock {
-                        reason: FallthroughReason::KernelStagingFailed(e.to_string()),
-                    };
-                }
-            }
         }
-    } else {
-        None
     };
-
-    // Free multi-megabyte staged RAM buffers in legacy v1 mode immediately once DDR3 staging
-    // & readback verification are complete (in v2 GLK2 mode `staged_buffers` was moved into
-    // `platform` to stay pinned across Step 6b -> Step 7 `SYS_init_module`).
-    drop(staged_buffers);
 
     // 6b. Final FMVSS 111 Reverse check immediately BEFORE SYS_init_module!
-    //     If Reverse asserted during fsync/quiesce/staging, invalidate GLKX header (if staged),
+    //     If Reverse asserted during fsync/quiesce/staging, invalidate GLK2 header,
     //     zero-scrub any staged RAM vault, restore stock storage RW, and fall through cleanly.
     if manifest.safety.defer_on_reverse {
         match platform.is_reverse_engaged() {

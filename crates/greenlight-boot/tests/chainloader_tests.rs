@@ -19,8 +19,7 @@ use greenlight_boot::platform::{
 };
 use greenlight_boot::sha256::{Digest, Sha256};
 use greenlight_boot::stager::{
-    GLKX_MAGIC, MAX_STAGED_JUMP_MODULE_BYTES, STOCK_3035_MODULES_CEILING_BYTES, ZIMAGE_MAGIC,
-    align_up_32,
+    GLK2_MAGIC, MAX_STAGED_JUMP_MODULE_BYTES, ZIMAGE_MAGIC, align_up_32,
 };
 use greenlight_boot::state::{
     BootState, BootStatus, StateError, load_state, plan_next_attempt, save_state_atomic,
@@ -412,25 +411,38 @@ fn verifier_detects_bad_hash_on_every_payload() {
             "expected HashMismatch for {kind}, got {err:?}"
         );
 
-        // And execute_boot MUST fail closed without touching state or calling kexec!
+        // And `dry_run` MUST fail closed on every payload (all 4), while `execute_boot`
+        // fails closed on the 3 active GLK2 payloads (skipping redundant standalone initramfs hash)!
         let mut mock = MockPlatform::with_state_inspection(fix.boot_dir());
-        let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+        let dry = dry_run(fix.boot_dir(), &fix.manifest_path, &mut mock);
         assert!(matches!(
-            out,
-            BootOutcome::FallthroughToStock {
-                reason: FallthroughReason::Integrity(VerifyError::HashMismatch { kind: k, .. })
+            dry,
+            DryRunOutcome::WouldFallthrough {
+                reason: FallthroughReason::Integrity(VerifyError::HashMismatch { kind: k, .. }),
+                ..
             } if k == kind
         ));
-        assert!(
-            !state_file_path(fix.boot_dir()).exists(),
-            "bad hash must NOT burn an anti-bootloop attempt"
-        );
-        assert!(
-            !mock
-                .events
-                .iter()
-                .any(|e| matches!(e, PlatformEvent::QuiesceStorage | PlatformEvent::KexecLoadModule { .. }))
-        );
+
+        if kind != PayloadKind::Initramfs {
+            let mut mock_boot = MockPlatform::with_state_inspection(fix.boot_dir());
+            let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock_boot);
+            assert!(matches!(
+                out,
+                BootOutcome::FallthroughToStock {
+                    reason: FallthroughReason::Integrity(VerifyError::HashMismatch { kind: k, .. })
+                } if k == kind
+            ));
+            assert!(
+                !state_file_path(fix.boot_dir()).exists(),
+                "bad hash must NOT burn an anti-bootloop attempt"
+            );
+            assert!(
+                !mock_boot
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, PlatformEvent::QuiesceStorage | PlatformEvent::KexecLoadModule { .. }))
+            );
+        }
     }
 }
 
@@ -506,22 +518,22 @@ fn anti_bootloop_decrements_before_quiesce_and_kexec_and_exhausts_safely() {
             && persisted_state.boot_count == 1
     ));
 
-    // Assert exact platform event ordering (including post-hash & pre-kexec FMVSS 111 Reverse re-checks)!
+    // Assert exact platform event ordering (including post-hash, GLK2 staging & pre-kexec FMVSS 111 Reverse re-checks)!
     let expected_kexec_sha = Sha256::hash_bytes(&fix.kexec_bytes);
+    assert_eq!(mock1.events.len(), 8);
+    assert_eq!(mock1.events[0], PlatformEvent::CheckReverse);
+    assert_eq!(mock1.events[1], PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack));
+    assert_eq!(mock1.events[2], PlatformEvent::CheckReverse);
+    assert_eq!(mock1.events[3], PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack));
+    assert_eq!(mock1.events[4], PlatformEvent::QuiesceStorage);
+    assert!(matches!(mock1.events[5], PlatformEvent::StageKernelCachedV2 { .. }));
+    assert_eq!(mock1.events[6], PlatformEvent::CheckReverse);
     assert_eq!(
-        mock1.events,
-        vec![
-            PlatformEvent::CheckReverse,
-            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
-            PlatformEvent::CheckReverse,
-            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
-            PlatformEvent::QuiesceStorage,
-            PlatformEvent::CheckReverse,
-            PlatformEvent::KexecLoadModule {
-                module_len: fix.kexec_bytes.len(),
-                module_sha256: expected_kexec_sha,
-            },
-        ]
+        mock1.events[7],
+        PlatformEvent::KexecLoadModule {
+            module_len: fix.kexec_bytes.len(),
+            module_sha256: expected_kexec_sha,
+        }
     );
 
     // Assert zero-TOCTOU exact module bytes delivered to SYS_init_module!
@@ -828,22 +840,19 @@ fn kexec_failure_returns_fallthrough_restores_storage_and_keeps_decremented_coun
         }
     ));
     let expected_kexec_sha = Sha256::hash_bytes(&fix.kexec_bytes);
+    assert_eq!(mock.events.len(), 10);
+    assert_eq!(mock.events[4], PlatformEvent::QuiesceStorage);
+    assert!(matches!(mock.events[5], PlatformEvent::StageKernelCachedV2 { .. }));
+    assert_eq!(mock.events[6], PlatformEvent::CheckReverse);
     assert_eq!(
-        mock.events,
-        vec![
-            PlatformEvent::CheckReverse,
-            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
-            PlatformEvent::CheckReverse,
-            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
-            PlatformEvent::QuiesceStorage,
-            PlatformEvent::CheckReverse,
-            PlatformEvent::KexecLoadModule {
-                module_len: fix.kexec_bytes.len(),
-                module_sha256: expected_kexec_sha,
-            },
-            PlatformEvent::RestoreStorage,
-        ]
+        mock.events[7],
+        PlatformEvent::KexecLoadModule {
+            module_len: fix.kexec_bytes.len(),
+            module_sha256: expected_kexec_sha,
+        }
     );
+    assert_eq!(mock.events[8], PlatformEvent::ClearStagedKernel);
+    assert_eq!(mock.events[9], PlatformEvent::RestoreStorage);
     let persisted = load_state(fix.boot_dir()).unwrap().unwrap();
     assert_eq!(persisted.status, BootStatus::Unsettled);
     assert_eq!(persisted.remaining_attempts, 1);
@@ -1262,18 +1271,12 @@ fn late_reverse_after_quiesce_restores_storage_and_skips_kexec() {
             reason: FallthroughReason::ReverseEngaged
         }
     ));
-    assert_eq!(
-        mock.events,
-        vec![
-            PlatformEvent::CheckReverse,
-            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
-            PlatformEvent::CheckReverse,
-            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
-            PlatformEvent::QuiesceStorage,
-            PlatformEvent::CheckReverse,
-            PlatformEvent::RestoreStorage,
-        ]
-    );
+    assert_eq!(mock.events.len(), 9);
+    assert_eq!(mock.events[4], PlatformEvent::QuiesceStorage);
+    assert!(matches!(mock.events[5], PlatformEvent::StageKernelCachedV2 { .. }));
+    assert_eq!(mock.events[6], PlatformEvent::CheckReverse);
+    assert_eq!(mock.events[7], PlatformEvent::ClearStagedKernel);
+    assert_eq!(mock.events[8], PlatformEvent::RestoreStorage);
     assert!(mock.last_kexec_bytes.is_none());
 }
 
@@ -1394,7 +1397,7 @@ fn verifier_rejects_empty_payload_oversized_dtb_and_invalid_magic_before_step_5(
         })
     ));
 
-    // 4. Bad ARM zImage magic on kernel rejected, while U-Boot uImage magic is accepted
+    // 4. Bad ARM zImage magic and U-Boot uImage are both rejected (GLK2 requires ARM zImage!)
     let fix_kern = Fixture::create("bad-kernel-magic", SafetyPolicy::default());
     let mut m_kern = BootManifest::from_file(&fix_kern.manifest_path).unwrap();
     let bad_kern = b"NOT-A-KERNEL-IMAGE".repeat(16);
@@ -1409,10 +1412,16 @@ fn verifier_rejects_empty_payload_oversized_dtb_and_invalid_magic_before_step_5(
     ));
 
     let mut uimage = UIMAGE_MAGIC_BE.to_vec();
-    uimage.extend_from_slice(&[0u8; 64]);
+    uimage.extend_from_slice(&[0u8; 4096]);
     fs::write(m_kern.kernel.join_under(fix_kern.boot_dir()), &uimage).unwrap();
     m_kern.sha256.kernel = Sha256::hash_bytes(&uimage);
-    assert!(verify_all_streaming(fix_kern.boot_dir(), &m_kern).is_ok());
+    assert!(matches!(
+        verify_all_streaming(fix_kern.boot_dir(), &m_kern),
+        Err(VerifyError::InvalidMagic {
+            kind: PayloadKind::Kernel,
+            ..
+        })
+    ));
 
     // 5. DTB exceeding MAX_DTB_BYTES (4 MiB) is rejected
     let fix_big = Fixture::create("big-dtb", SafetyPolicy::default());
@@ -1518,7 +1527,7 @@ initramfs = \"{h}\"
     let dtb = src.path().join("imx6q-mazda-cmu.dtb");
     let initramfs = src.path().join("initramfs.cpio.gz");
     fs::write(&kexec, synthetic_kexec_bytes(b"root-k")).unwrap();
-    fs::write(&kernel, synthetic_zimage_bytes(b"root-z")).unwrap();
+    fs::write(&kernel, synthetic_zimage_bytes(b"root-zimage-pad!")).unwrap();
     fs::write(&dtb, synthetic_dtb_bytes(b"root-d")).unwrap();
     fs::write(&initramfs, synthetic_initramfs_bytes(b"root-i")).unwrap();
 
@@ -1656,9 +1665,10 @@ fn staged_kexec_end_to_end_verifies_glkx_header_fnv1a_and_appended_dtb() {
             PlatformEvent::CheckReverse,
             PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
             PlatformEvent::QuiesceStorage,
-            PlatformEvent::StageKernelToRam {
+            PlatformEvent::StageKernelCachedV2 {
                 payload_bytes: expected_combined.len(),
                 fnv1a: expected_fnv,
+                in_place_boot: false,
             },
             PlatformEvent::CheckReverse,
             PlatformEvent::KexecLoadModule {
@@ -1668,18 +1678,24 @@ fn staged_kexec_end_to_end_verifies_glkx_header_fnv1a_and_appended_dtb() {
         ]
     );
 
-    // Inspect exact binary DDR3 layout matching oc_kexec_jump.c!
+    // Inspect exact 32-byte GLK2 descriptor layout matching oc_kexec_jump.c!
     let ddr3 = mock.mock_ddr3.as_ref().expect("mock DDR3 populated");
+    let hdr = ddr3.header_v2();
     assert_eq!(
-        ddr3.header(),
+        [hdr[0], hdr[1], hdr[2], hdr[3]],
         [
-            GLKX_MAGIC,
+            GLK2_MAGIC,
             expected_combined.len() as u32,
             expected_fnv,
             ZIMAGE_MAGIC,
         ]
     );
-    assert_eq!(ddr3.staged_bytes(expected_combined.len()), expected_combined);
+    let mut padded = expected_combined.clone();
+    padded.resize(align_up_32(padded.len()).unwrap(), 0);
+    assert_eq!(
+        mock.mock_pinned_v2_payload.as_ref().unwrap().as_bytes(),
+        padded.as_slice()
+    );
 }
 
 #[test]
@@ -1699,7 +1715,7 @@ fn staged_kexec_splices_authoritative_dtb_when_kernel_has_old_appended_dtb() {
     let kernel_src = src.path().join("zImage-7.3.7-greenlight-hw11-dtb");
     let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
     let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
-    fs::write(&kexec_src, synthetic_kexec_bytes(b"JUMP")).unwrap();
+    fs::write(&kexec_src, synthetic_glk2_jump_module_bytes(b"JUMP")).unwrap();
     fs::write(&kernel_src, &kernel_with_old_dtb).unwrap();
     fs::write(&dtb_src, &new_dtb).unwrap();
     fs::write(&initramfs_src, synthetic_initramfs_bytes(b"INIT")).unwrap();
@@ -1730,17 +1746,23 @@ fn staged_kexec_splices_authoritative_dtb_when_kernel_has_old_appended_dtb() {
         other => panic!("expected staged chainload, got {other:?}"),
     };
     assert!(st.replaced_embedded_dtb);
+    assert!(st.cached_v2);
     assert_eq!(st.payload_bytes, pure_zimage_len + new_dtb.len());
 
     let mut expected = kernel_with_old_dtb[..pure_zimage_len].to_vec();
     expected.extend_from_slice(&new_dtb);
-    let ddr3 = mock.mock_ddr3.as_ref().unwrap();
-    assert_eq!(ddr3.staged_bytes(st.payload_bytes), expected);
-    assert_eq!(ddr3.header()[2], reference_c_fnv1a_words(&expected));
+    let expected_fnv = reference_c_fnv1a_words(&expected);
+    let mut padded = expected.clone();
+    padded.resize(align_up_32(padded.len()).unwrap(), 0);
+    assert_eq!(
+        mock.mock_pinned_v2_payload.as_ref().unwrap().as_bytes(),
+        padded.as_slice()
+    );
+    assert_eq!(mock.mock_ddr3.as_ref().unwrap().header_v2()[2], expected_fnv);
 }
 
 #[test]
-fn staged_kexec_readback_bitflip_late_reverse_and_kexec_err_clear_glkx_and_restore_storage() {
+fn staged_kexec_staging_err_late_reverse_and_kexec_err_clear_glk2_and_restore_storage() {
     let make_staged = |tag: &str| {
         let src = TempDir::new(&format!("{tag}-src"));
         let out = TempDir::new(&format!("{tag}-out"));
@@ -1748,7 +1770,7 @@ fn staged_kexec_readback_bitflip_late_reverse_and_kexec_err_clear_glkx_and_resto
         let kernel_src = src.path().join("zImage-7.3.7-hw11");
         let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
         let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
-        fs::write(&kexec_src, synthetic_kexec_bytes(b"JUMP")).unwrap();
+        fs::write(&kexec_src, synthetic_glk2_jump_module_bytes(b"JUMP")).unwrap();
         fs::write(&kernel_src, synthetic_zimage_with_end_header(8192, b"")).unwrap();
         fs::write(&dtb_src, synthetic_dtb_bytes(b"DTB")).unwrap();
         fs::write(&initramfs_src, synthetic_initramfs_bytes(b"INIT")).unwrap();
@@ -1770,10 +1792,10 @@ fn staged_kexec_readback_bitflip_late_reverse_and_kexec_err_clear_glkx_and_resto
         (out, packed.manifest_path)
     };
 
-    // 1. DDR3 readback bitflip -> KernelStagingFailed (exit 15), GLKX cleared, storage restored, no kexec!
-    let (out1, m1) = make_staged("rb-flip");
+    // 1. GLK2 staging error -> KernelStagingFailed (exit 15), GLK2 cleared, storage restored, no kexec!
+    let (out1, m1) = make_staged("stage-err");
     let mut mock1 = MockPlatform {
-        inject_stage_readback_flip_word: Some(25),
+        stage_result: Some(Err(PlatformError::KernelStaging("mmap failed".into()))),
         ..MockPlatform::default()
     };
     let r1 = execute_boot(out1.path(), &m1, "", &mut mock1);
@@ -1783,12 +1805,11 @@ fn staged_kexec_readback_bitflip_late_reverse_and_kexec_err_clear_glkx_and_resto
             reason: FallthroughReason::KernelStagingFailed(_)
         }
     ));
-    assert_eq!(mock1.mock_ddr3.as_ref().unwrap().header(), [0, 0, 0, 0]);
     assert!(mock1.events.contains(&PlatformEvent::ClearStagedKernel));
     assert!(mock1.events.contains(&PlatformEvent::RestoreStorage));
     assert!(mock1.last_kexec_bytes.is_none());
 
-    // 2. Late Reverse immediately AFTER staging -> GLKX wiped, storage restored, no kexec!
+    // 2. Late Reverse immediately AFTER staging -> GLK2 wiped, payload unpinned, storage restored, no kexec!
     let (out2, m2) = make_staged("staged-late-rev");
     let mut mock2 = MockPlatform {
         reverse_sequence: VecDeque::from([Ok(false), Ok(false), Ok(true)]),
@@ -1801,7 +1822,8 @@ fn staged_kexec_readback_bitflip_late_reverse_and_kexec_err_clear_glkx_and_resto
             reason: FallthroughReason::ReverseEngaged
         }
     ));
-    assert_eq!(mock2.mock_ddr3.as_ref().unwrap().header(), [0, 0, 0, 0]);
+    assert_eq!(mock2.mock_ddr3.as_ref().unwrap().header_v2(), [0; 8]);
+    assert!(mock2.mock_pinned_v2_payload.is_none());
     assert_eq!(
         mock2.events.iter().rev().take(3).cloned().collect::<Vec<_>>(),
         vec![
@@ -1812,7 +1834,7 @@ fn staged_kexec_readback_bitflip_late_reverse_and_kexec_err_clear_glkx_and_resto
     );
     assert!(mock2.last_kexec_bytes.is_none());
 
-    // 3. SYS_init_module failure after staging -> GLKX wiped and storage restored!
+    // 3. SYS_init_module failure after staging -> GLK2 wiped, payload unpinned, and storage restored!
     let (out3, m3) = make_staged("staged-kexec-err");
     let mut mock3 = MockPlatform {
         kexec_result: Err(PlatformError::KexecFailed("EIO".into())),
@@ -1825,7 +1847,8 @@ fn staged_kexec_readback_bitflip_late_reverse_and_kexec_err_clear_glkx_and_resto
             reason: FallthroughReason::KexecFailed(_)
         }
     ));
-    assert_eq!(mock3.mock_ddr3.as_ref().unwrap().header(), [0, 0, 0, 0]);
+    assert_eq!(mock3.mock_ddr3.as_ref().unwrap().header_v2(), [0; 8]);
+    assert!(mock3.mock_pinned_v2_payload.is_none());
     assert_eq!(
         mock3.events.iter().rev().take(2).cloned().collect::<Vec<_>>(),
         vec![
@@ -1836,29 +1859,15 @@ fn staged_kexec_readback_bitflip_late_reverse_and_kexec_err_clear_glkx_and_resto
 }
 
 #[test]
-fn stock_3035_modules_vaddr_11_86_mib_ceiling_and_staged_jump_caps_enforced() {
-    // 1. Monolithic embedded .ko exceeding 11.86 MiB (12,435,456 B) is rejected BEFORE Step 5!
-    let fix = Fixture::create("ceiling-11-86", SafetyPolicy::default());
+fn staged_jump_module_cap_and_arm_zimage_requirement_enforced() {
+    // 1. Staged mode jump .ko exceeding 512 KiB is rejected BEFORE Step 5!
+    let fix = Fixture::create("staged-jump-cap", SafetyPolicy::default());
     let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
     let ko_path = manifest.kexec_module.join_under(fix.boot_dir());
     let f = fs::File::create(&ko_path).unwrap();
-    f.set_len(STOCK_3035_MODULES_CEILING_BYTES + 1).unwrap();
+    f.set_len(MAX_STAGED_JUMP_MODULE_BYTES + 1).unwrap();
     assert!(matches!(
         verify_all_streaming(fix.boot_dir(), &manifest),
-        Err(VerifyError::TooLarge {
-            kind: PayloadKind::KexecModule,
-            limit,
-            ..
-        }) if limit == STOCK_3035_MODULES_CEILING_BYTES
-    ));
-
-    // 2. Staged mode jump .ko exceeding 512 KiB is rejected BEFORE Step 5!
-    let mut staged_manifest = manifest.clone();
-    staged_manifest.kexec_mode = KexecMode::Staged;
-    let f2 = fs::File::create(&ko_path).unwrap();
-    f2.set_len(MAX_STAGED_JUMP_MODULE_BYTES + 1).unwrap();
-    assert!(matches!(
-        verify_all_streaming(fix.boot_dir(), &staged_manifest),
         Err(VerifyError::TooLarge {
             kind: PayloadKind::KexecModule,
             limit,
@@ -1866,10 +1875,9 @@ fn stock_3035_modules_vaddr_11_86_mib_ceiling_and_staged_jump_caps_enforced() {
         }) if limit == MAX_STAGED_JUMP_MODULE_BYTES
     ));
 
-    // 3. Staged mode rejects U-Boot uImage (oc_kexec_jump.ko requires ARM zImage magic 0x016f2818)
+    // 2. Staged mode rejects U-Boot uImage (oc_kexec_jump.ko requires ARM zImage magic 0x016f2818)
     let fix_uimg = Fixture::create("staged-uimage", SafetyPolicy::default());
     let mut m_uimg = BootManifest::from_file(&fix_uimg.manifest_path).unwrap();
-    m_uimg.kexec_mode = KexecMode::Staged;
     let mut uimage = UIMAGE_MAGIC_BE.to_vec();
     uimage.extend_from_slice(&[0u8; 8192]);
     fs::write(m_uimg.kernel.join_under(fix_uimg.boot_dir()), &uimage).unwrap();
@@ -2030,92 +2038,19 @@ fn plan_staged_payload_rejects_bad_dtb_magic_and_oversized_dtb() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn linux_platform_mmap_stager_writes_verifies_and_clears_backing_file() {
-    use greenlight_boot::platform::{ChainloadPlatform, LinuxPlatform, PlatformConfig, StageRequest};
-    use greenlight_boot::stager::{HDR_OFF, STAGING_OFF, required_map_bytes};
+fn linux_platform_glk2_rejects_high_64bit_vaddr_without_v1_fallback() {
+    use greenlight_boot::platform::{ChainloadPlatform, LinuxPlatform, PlatformConfig};
+    use greenlight_boot::stager::{
+        HDR_MAP_BYTES, plan_staged_payload_from_slices, prepare_cached_stage_payload,
+    };
 
-    let src = TempDir::new("linux-mmap-src");
-    let out = TempDir::new("linux-mmap-out");
-    let backing = out.path().join("fake-dev-mem.bin");
-
-    let kexec_bytes = synthetic_kexec_bytes(b"JUMP");
+    let out = TempDir::new("linux-glk2-bounds");
     let kernel_bytes = synthetic_zimage_with_end_header(8192, b"");
-    let dtb_bytes = synthetic_dtb_bytes(b"LINUX-MMAP-DTB");
-    let initramfs_bytes = synthetic_initramfs_bytes(b"INIT");
+    let dtb_bytes = synthetic_dtb_bytes(b"LINUX-GLK2-DTB");
+    let plan = plan_staged_payload_from_slices(&kernel_bytes, &dtb_bytes).unwrap();
+    let prepared = prepare_cached_stage_payload(kernel_bytes, &dtb_bytes, &plan).unwrap();
 
-    let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
-    let kernel_src = src.path().join("zImage-7.3.7-hw11");
-    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
-    let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
-    fs::write(&kexec_src, &kexec_bytes).unwrap();
-    fs::write(&kernel_src, &kernel_bytes).unwrap();
-    fs::write(&dtb_src, &dtb_bytes).unwrap();
-    fs::write(&initramfs_src, &initramfs_bytes).unwrap();
-
-    let packed = pack_boot_dir(&PackOptions {
-        out_dir: out.path().to_path_buf(),
-        name: "Linux Mmap Stager".to_string(),
-        board: "mazda-gen1-imx6q".to_string(),
-        cmdline: None,
-        kexec_mode: Some(KexecMode::Staged),
-        safety: SafetyPolicy::default(),
-        kexec_module_src: kexec_src,
-        kernel_src,
-        dtb_src,
-        initramfs_src,
-        boot_subdir: "boot".to_string(),
-        in_place: false,
-    })
-    .unwrap();
-
-    let total_pay = kernel_bytes.len() + dtb_bytes.len();
-    let map_sz = required_map_bytes(total_pay).unwrap();
-    let f = fs::File::create(&backing).unwrap();
-    f.set_len(map_sz as u64).unwrap();
-    drop(f);
-
-    let mut plat = LinuxPlatform::new(PlatformConfig {
-        dev_mem_path: backing.clone(),
-        dev_mem_phys_offset: 0,
-        ..PlatformConfig::default()
-    });
-
-    let summary = plat
-        .stage_kernel_to_ram(&StageRequest {
-            boot_dir: out.path(),
-            kernel_rel: &packed.manifest.kernel,
-            kernel_sha256: packed.manifest.sha256.kernel,
-            dtb_rel: &packed.manifest.dtb,
-            dtb_sha256: packed.manifest.sha256.dtb,
-            preloaded: None,
-        })
-        .expect("Linux mmap stager should succeed on backing file");
-
-    let mut expected = kernel_bytes.clone();
-    expected.extend_from_slice(&dtb_bytes);
-    let expected_fnv = reference_c_fnv1a_words(&expected);
-    assert_eq!(summary.payload_bytes, expected.len());
-    assert_eq!(summary.fnv1a, expected_fnv);
-
-    let raw = fs::read(&backing).unwrap();
-    let hdr0 = u32::from_le_bytes(raw[HDR_OFF..HDR_OFF + 4].try_into().unwrap());
-    let hdr1 = u32::from_le_bytes(raw[HDR_OFF + 4..HDR_OFF + 8].try_into().unwrap());
-    let hdr2 = u32::from_le_bytes(raw[HDR_OFF + 8..HDR_OFF + 12].try_into().unwrap());
-    let hdr3 = u32::from_le_bytes(raw[HDR_OFF + 12..HDR_OFF + 16].try_into().unwrap());
-    assert_eq!([hdr0, hdr1, hdr2, hdr3], [GLKX_MAGIC, expected.len() as u32, expected_fnv, ZIMAGE_MAGIC]);
-    assert_eq!(&raw[STAGING_OFF..STAGING_OFF + expected.len()], expected.as_slice());
-
-    plat.clear_staged_kernel().expect("clear GLKX header");
-    let raw_after = fs::read(&backing).unwrap();
-    let hdr_after = [
-        u32::from_le_bytes(raw_after[HDR_OFF..HDR_OFF + 4].try_into().unwrap()),
-        u32::from_le_bytes(raw_after[HDR_OFF + 4..HDR_OFF + 8].try_into().unwrap()),
-        u32::from_le_bytes(raw_after[HDR_OFF + 8..HDR_OFF + 12].try_into().unwrap()),
-        u32::from_le_bytes(raw_after[HDR_OFF + 12..HDR_OFF + 16].try_into().unwrap()),
-    ];
-    assert_eq!(hdr_after, [0, 0, 0, 0], "clear_staged_kernel must scrub all 4 header words");
-
-    // P1-3: Undersized regular backing file MUST fail cleanly before mmap (zero SIGBUS!)
+    // Undersized regular backing file (< HDR_MAP_BYTES) or 64-bit host pointer fails cleanly!
     let tiny_backing = out.path().join("too-small-dev-mem.bin");
     fs::write(&tiny_backing, [0u8; 4096]).unwrap();
     let mut plat_tiny = LinuxPlatform::new(PlatformConfig {
@@ -2123,17 +2058,15 @@ fn linux_platform_mmap_stager_writes_verifies_and_clears_backing_file() {
         dev_mem_phys_offset: 0,
         ..PlatformConfig::default()
     });
-    assert!(matches!(
-        plat_tiny.stage_kernel_to_ram(&StageRequest {
-            boot_dir: out.path(),
-            kernel_rel: &packed.manifest.kernel,
-            kernel_sha256: packed.manifest.sha256.kernel,
-            dtb_rel: &packed.manifest.dtb,
-            dtb_sha256: packed.manifest.sha256.dtb,
-            preloaded: None,
-        }),
-        Err(PlatformError::KernelStaging(_))
-    ));
+    let res = plat_tiny.stage_kernel_cached_v2(prepared, &plan);
+    assert!(
+        matches!(
+            res,
+            Err(PlatformError::UnsupportedHost(_)) | Err(PlatformError::KernelStaging(_))
+        ),
+        "expected fail-closed GLK2 rejection on undersized backing or 64-bit host, got {res:?}"
+    );
+    assert_eq!(HDR_MAP_BYTES, 8192);
 }
 
 #[test]
@@ -2550,30 +2483,13 @@ fn staged_execute_boot_skips_unused_initramfs_hash_while_verify_and_dry_run_stil
             })
         }
     ));
-
-    // 4. In KexecMode::Embedded, tampered initramfs MUST STILL fail execute_boot!
-    let fix = Fixture::create("embedded-initramfs-still-checked", SafetyPolicy::default());
-    let emb_init = fix.boot_dir().join("boot/initramfs-hw11.cpio.gz");
-    let mut emb_raw = fs::read(&emb_init).unwrap();
-    emb_raw[0] ^= 0xff;
-    fs::write(&emb_init, &emb_raw).unwrap();
-    let mut emb_mock = MockPlatform::default();
-    assert!(matches!(
-        execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut emb_mock),
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::Integrity(VerifyError::HashMismatch {
-                kind: PayloadKind::Initramfs,
-                ..
-            })
-        }
-    ));
 }
 
 #[test]
-fn staged_slices_handles_all_unaligned_seams_splice_and_catches_fnv1a_collision() {
+fn glk2_prepare_cached_payload_handles_all_unaligned_seams_and_splices_dtb() {
     use greenlight_boot::{
-        MockStagingRegion, StageError, StagingRegion, plan_staged_payload_from_slices,
-        stage_verified_slices_into_region, stager::STAGING_WORD_OFF,
+        MockStagingRegion, plan_staged_payload_from_slices, prepare_cached_stage_payload,
+        write_glk2_handoff_header,
     };
 
     // Exercise every (kernel_staged_len % 4, dtb_len % 4) seam combination + appended DTB splice!
@@ -2595,176 +2511,31 @@ fn staged_slices_handles_all_unaligned_seams_splice_and_catches_fnv1a_collision(
             assert_eq!(plan.kernel_staged_len, pure_z_len);
             assert_eq!(plan.payload_bytes, pure_z_len + dtb.len());
 
-            let mut region = MockStagingRegion::for_payload_bytes(plan.payload_bytes);
-            let summary = stage_verified_slices_into_region(&kernel, &dtb, &plan, &mut region)
-                .expect("unaligned seam slice staging must succeed");
+            let prepared = prepare_cached_stage_payload(kernel.clone(), &dtb, &plan)
+                .expect("unaligned seam GLK2 preparation must succeed");
+            let mut region = MockStagingRegion::for_header();
+            let summary = write_glk2_handoff_header(
+                &mut region,
+                &plan,
+                prepared.fnv1a,
+                0x1000_4000,
+                prepared.in_place_boot,
+                1234,
+            )
+            .expect("write GLK2 header");
 
             let mut expected = kernel[..pure_z_len].to_vec();
             expected.extend_from_slice(&dtb);
             let expected_fnv = reference_c_fnv1a_words(&expected);
             assert_eq!(summary.fnv1a, expected_fnv);
-            assert_eq!(region.staged_bytes(expected.len()), expected);
+            assert_eq!(&prepared.buffer.as_bytes()[..expected.len()], expected.as_slice());
+            let hdr = region.header_v2();
             assert_eq!(
-                region.header(),
-                [GLKX_MAGIC, expected.len() as u32, expected_fnv, ZIMAGE_MAGIC]
+                [hdr[0], hdr[1], hdr[2], hdr[3]],
+                [GLK2_MAGIC, expected.len() as u32, expected_fnv, ZIMAGE_MAGIC]
             );
         }
     }
-
-    // Adversarial test: craft a 2-word DDR3 readback corruption whose 32-bit FNV-1a checksum
-    // STILL EQUALS the written FNV-1a! Bit-exact readback comparison MUST STILL catch it and
-    // zero the GLKX handoff header!
-    let kernel = synthetic_zimage_with_end_header(8192, b"");
-    let dtb = synthetic_dtb_bytes(b"COLLISION-GUARD");
-    let plan = plan_staged_payload_from_slices(&kernel, &dtb).unwrap();
-
-    // Compute exact FNV-1a state right before word 20 and craft colliding words (20, 21).
-    let mut base_region = MockStagingRegion::for_payload_bytes(plan.payload_bytes);
-    let ok_summary = stage_verified_slices_into_region(&kernel, &dtb, &plan, &mut base_region)
-        .expect("baseline staging");
-
-    struct CollidingReadbackRegion {
-        inner: MockStagingRegion,
-        idx0: usize,
-        w0_bad: u32,
-        w1_bad: u32,
-    }
-    impl StagingRegion for CollidingReadbackRegion {
-        fn len_words(&self) -> usize {
-            self.inner.len_words()
-        }
-        fn read_word(&self, word_idx: usize) -> u32 {
-            if word_idx == STAGING_WORD_OFF + self.idx0 {
-                self.w0_bad
-            } else if word_idx == STAGING_WORD_OFF + self.idx0 + 1 {
-                self.w1_bad
-            } else {
-                self.inner.read_word(word_idx)
-            }
-        }
-        fn write_word(&mut self, word_idx: usize, val: u32) {
-            self.inner.write_word(word_idx, val);
-        }
-        fn read_words(&self, start_word: usize, dst: &mut [u32]) {
-            self.inner.read_words(start_word, dst);
-            let a0 = STAGING_WORD_OFF + self.idx0;
-            let a1 = a0 + 1;
-            if a0 >= start_word && a0 < start_word + dst.len() {
-                dst[a0 - start_word] = self.w0_bad;
-            }
-            if a1 >= start_word && a1 < start_word + dst.len() {
-                dst[a1 - start_word] = self.w1_bad;
-            }
-        }
-        fn write_words(&mut self, start_word: usize, src: &[u32]) {
-            self.inner.write_words(start_word, src);
-        }
-    }
-
-    const FNV_PRIME_INV: u32 = 0x359c_449b;
-    assert_eq!(16_777_619u32.wrapping_mul(FNV_PRIME_INV), 1);
-
-    let idx0 = 20usize;
-    let mut h_before = 2_166_136_261u32;
-    for i in 0..idx0 {
-        h_before ^= base_region.words[STAGING_WORD_OFF + i];
-        h_before = h_before.wrapping_mul(16_777_619u32);
-    }
-    let w0_orig = base_region.words[STAGING_WORD_OFF + idx0];
-    let w1_orig = base_region.words[STAGING_WORD_OFF + idx0 + 1];
-    let h_after_w0 = (h_before ^ w0_orig).wrapping_mul(16_777_619u32);
-    let h_after_w1 = (h_after_w0 ^ w1_orig).wrapping_mul(16_777_619u32);
-
-    let w0_bad = w0_orig ^ 0x0001_0001;
-    let h_after_w0_bad = (h_before ^ w0_bad).wrapping_mul(16_777_619u32);
-    let w1_bad = h_after_w0_bad ^ h_after_w1.wrapping_mul(FNV_PRIME_INV);
-    assert_ne!(w0_bad, w0_orig);
-    assert_ne!(w1_bad, w1_orig);
-    // Confirm crafted 2-word mutation produces the EXACT same post-w1 FNV-1a state!
-    assert_eq!(
-        (h_after_w0_bad ^ w1_bad).wrapping_mul(16_777_619u32),
-        h_after_w1
-    );
-
-    let mut colliding = CollidingReadbackRegion {
-        inner: MockStagingRegion::for_payload_bytes(plan.payload_bytes),
-        idx0,
-        w0_bad,
-        w1_bad,
-    };
-    let err = stage_verified_slices_into_region(&kernel, &dtb, &plan, &mut colliding)
-        .expect_err("bit-exact readback MUST catch crafted 32-bit FNV-1a collision");
-    assert!(
-        matches!(err, StageError::IntegrityMismatch(_)),
-        "expected IntegrityMismatch on colliding FNV-1a readback, got {err:?}"
-    );
-    assert_eq!(colliding.inner.header(), [0, 0, 0, 0]);
-    let _ = ok_summary;
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn linux_dev_mem_preloaded_bulk_staging_matches_streaming_and_handles_tail_words() {
-    use greenlight_boot::{
-        ChainloadPlatform, PlatformConfig, PreloadedStagePayload, StageRequest,
-        plan_staged_payload_from_slices,
-        platform::LinuxPlatform,
-        stager::{HDR_OFF, STAGING_OFF, required_map_bytes},
-    };
-
-    let out = TempDir::new("linux-devmem-preloaded");
-    // Choose payload size where total_words % 4 != 0? payload_aligned_bytes is 32-byte aligned
-    // (8-word multiple), while payload_bytes itself is unaligned (+5 bytes)!
-    let kernel = synthetic_zimage_with_end_header(12_293, b"");
-    let dtb = synthetic_dtb_bytes(b"LINUX-PRELOADED-BULK-STAGER");
-    let plan = plan_staged_payload_from_slices(&kernel, &dtb).unwrap();
-
-    let backing = out.path().join("fake-dev-mem-preloaded.bin");
-    let f = fs::File::create(&backing).unwrap();
-    f.set_len(required_map_bytes(plan.payload_bytes).unwrap() as u64)
-        .unwrap();
-    drop(f);
-
-    let dummy_rel = SafeRelPath::parse("boot/unused.bin").unwrap();
-    let mut plat = LinuxPlatform::new(PlatformConfig {
-        dev_mem_path: backing.clone(),
-        dev_mem_phys_offset: 0,
-        ..PlatformConfig::default()
-    });
-    let summary = plat
-        .stage_kernel_to_ram(&StageRequest {
-            boot_dir: out.path(),
-            kernel_rel: &dummy_rel,
-            kernel_sha256: Sha256::hash_bytes(&kernel),
-            dtb_rel: &dummy_rel,
-            dtb_sha256: Sha256::hash_bytes(&dtb),
-            preloaded: Some(PreloadedStagePayload {
-                kernel_bytes: &kernel,
-                dtb_bytes: &dtb,
-                plan,
-            }),
-        })
-        .expect("Linux preloaded bulk stager must succeed without re-reading disk");
-
-    let mut expected = kernel.clone();
-    expected.extend_from_slice(&dtb);
-    let expected_fnv = reference_c_fnv1a_words(&expected);
-    assert_eq!(summary.payload_bytes, expected.len());
-    assert_eq!(summary.fnv1a, expected_fnv);
-
-    let raw = fs::read(&backing).unwrap();
-    let hdr0 = u32::from_le_bytes(raw[HDR_OFF..HDR_OFF + 4].try_into().unwrap());
-    let hdr1 = u32::from_le_bytes(raw[HDR_OFF + 4..HDR_OFF + 8].try_into().unwrap());
-    let hdr2 = u32::from_le_bytes(raw[HDR_OFF + 8..HDR_OFF + 12].try_into().unwrap());
-    let hdr3 = u32::from_le_bytes(raw[HDR_OFF + 12..HDR_OFF + 16].try_into().unwrap());
-    assert_eq!(
-        [hdr0, hdr1, hdr2, hdr3],
-        [GLKX_MAGIC, expected.len() as u32, expected_fnv, ZIMAGE_MAGIC]
-    );
-    assert_eq!(
-        &raw[STAGING_OFF..STAGING_OFF + expected.len()],
-        expected.as_slice()
-    );
 }
 
 #[test]
@@ -3391,17 +3162,17 @@ fn glk2_cached_staging_end_to_end_inplace_and_legacy_v1_fallback() {
     assert_eq!(hdr2[0], GLK2_MAGIC);
     assert_eq!(hdr2[5], 0, "GLKX_FLAG_INPLACE_BOOT must NOT be set on legacy DTB");
 
-    // Case 3: legacy v1 oc_kexec_jump.ko (lacking glkx_abi=v2_cached\0) -> automatic v1 GLKX fallback!
-    let (out3, plat3) = run_case("glk1-fallback", &ko_v1, &dtb_inplace);
+    // Case 3: GLK2 is now the ONLY staging path even if a synthetic test .ko omits glkx_abi=v2_cached\0
+    // (real silicon v1 .ko safely rejects GLK2_MAGIC with -EINVAL and falls through to Stock Mazda).
+    let (out3, plat3) = run_case("glk2-unmarked-ko", &ko_v1, &dtb_inplace);
     let summary3 = match out3 {
         BootOutcome::Chainloaded { staged_summary: Some(s), .. } => s,
         other => panic!("expected Chainloaded, got {other:?}"),
     };
-    assert!(!summary3.cached_v2);
-    assert!(!summary3.in_place_boot);
-    assert_eq!(plat3.mock_ddr3.as_ref().unwrap().header()[0], GLKX_MAGIC);
-    assert!(plat3.events.iter().any(|e| matches!(e, PlatformEvent::StageKernelToRam { .. })));
-    assert!(!plat3.events.iter().any(|e| matches!(e, PlatformEvent::StageKernelCachedV2 { .. })));
+    assert!(summary3.cached_v2);
+    assert!(summary3.in_place_boot);
+    assert_eq!(plat3.mock_ddr3.as_ref().unwrap().header_v2()[0], GLK2_MAGIC);
+    assert!(plat3.events.iter().any(|e| matches!(e, PlatformEvent::StageKernelCachedV2 { .. })));
 }
 
 #[test]
@@ -4201,26 +3972,24 @@ fn p1_2_staged_mode_allows_omitted_initramfs_while_embedded_and_partial_fail_clo
         .expect("run CLI verify");
     assert!(cli_verify.status.success());
 
-    // 3. Embedded mode MUST STILL reject omitted initramfs (fail-closed)!
-    let emb_err = pack_boot_dir(&PackOptions {
-        out_dir: work.path().join("cmuboot-emb-fail"),
-        name: "Legacy Embedded".to_string(),
-        board: "mazda-gen1-imx6q".to_string(),
-        cmdline: None,
-        kexec_mode: Some(KexecMode::Embedded),
-        safety: SafetyPolicy::default(),
-        kexec_module_src: ko_emb,
-        kernel_src: kernel,
-        dtb_src: dtb,
-        initramfs_src: PathBuf::new(),
-        boot_subdir: "boot".to_string(),
-        in_place: false,
-    })
-    .expect_err("embedded mode MUST reject omitted initramfs");
-    assert!(emb_err.to_string().contains("embedded"));
+    // 3. Removed `kexec_mode = "embedded"` MUST be rejected fail-closed by manifest parser AND CLI pack!
+    let cli_emb = Command::new(bin)
+        .args([
+            "pack",
+            "--artifact-dir",
+            src.to_str().unwrap(),
+            "--kexec-mode",
+            "embedded",
+            "--out-dir",
+            work.path().join("cmuboot-emb-fail").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run CLI pack --kexec-mode embedded");
+    assert!(!cli_emb.status.success(), "CLI pack --kexec-mode embedded must fail closed");
+    let _ = ko_emb;
 
     // 4. Manifest parser rejects partial initramfs (path without sha256 or sha256 without path)
-    //    AND rejects omitted initramfs in Embedded mode!
+    //    AND rejects removed `kexec_mode = "embedded"`!
     let dummy_hex = "a".repeat(64);
     let partial_path_only = format!(
         "schema = 1\nname = \"x\"\nboard = \"b\"\nkexec_mode = \"staged\"\n\
@@ -4242,14 +4011,283 @@ fn p1_2_staged_mode_allows_omitted_initramfs_while_embedded_and_partial_fail_clo
         Err(ManifestError::MissingField("initramfs"))
     ));
 
-    let embedded_missing = format!(
+    let embedded_rejected = format!(
         "schema = 1\nname = \"x\"\nboard = \"b\"\nkexec_mode = \"embedded\"\n\
          kexec_module = \"boot/k.ko\"\nkernel = \"boot/z\"\ndtb = \"boot/d.dtb\"\n\
          [sha256]\nkexec_module = \"{dummy_hex}\"\nkernel = \"{dummy_hex}\"\ndtb = \"{dummy_hex}\"\n"
     );
     assert!(matches!(
-        BootManifest::parse(&embedded_missing),
-        Err(ManifestError::MissingField("initramfs"))
+        BootManifest::parse(&embedded_rejected),
+        Err(ManifestError::InvalidValue { ref field, .. }) if field == "kexec_mode"
+    ));
+}
+
+#[test]
+fn bt_mgmt_bdaddr_parsing_wire_order_and_framing() {
+    use greenlight_boot::bt_mgmt::{
+        BdAddr, BtMgmtError, MGMT_EV_CMD_COMPLETE, MGMT_OP_SET_PUBLIC_ADDRESS, decode_mgmt_frame,
+        encode_mgmt_cmd,
+    };
+
+    let addr = BdAddr::parse("70:77:81:aa:bb:cc").expect("valid MAC");
+    assert_eq!(addr.to_string(), "70:77:81:AA:BB:CC");
+    assert_eq!(addr.to_wire_le(), [0xCC, 0xBB, 0xAA, 0x81, 0x77, 0x70]);
+    assert_eq!(BdAddr::from_wire_le(addr.to_wire_le()), addr);
+
+    for bad in [
+        "00:00:00:00:00:00",
+        "70:77:81:AA:BB",
+        "70:77:81:AA:BB:CC:DD",
+        "70-77-81-AA-BB-CC",
+        "ZZ:77:81:AA:BB:CC",
+        "",
+    ] {
+        assert!(
+            matches!(BdAddr::parse(bad), Err(BtMgmtError::InvalidAddress(_))),
+            "expected InvalidAddress for {bad:?}"
+        );
+    }
+
+    let pkt = encode_mgmt_cmd(MGMT_OP_SET_PUBLIC_ADDRESS, 0, &addr.to_wire_le()).unwrap();
+    assert_eq!(pkt.len(), 12);
+    assert_eq!(&pkt[0..6], &[0x39, 0x00, 0x00, 0x00, 0x06, 0x00]);
+    assert_eq!(&pkt[6..12], &[0xCC, 0xBB, 0xAA, 0x81, 0x77, 0x70]);
+
+    let raw_ev = [0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x39, 0x00, 0x00];
+    let frame = decode_mgmt_frame(&raw_ev).unwrap();
+    assert_eq!(frame.event, MGMT_EV_CMD_COMPLETE);
+    assert_eq!(frame.index, 0);
+    assert_eq!(frame.params, vec![0x39, 0x00, 0x00]);
+    assert!(matches!(
+        decode_mgmt_frame(&raw_ev[..5]),
+        Err(BtMgmtError::Protocol(_))
+    ));
+
+    // CLI argument validation smoke checks (`bt-addr` fails closed with BT_ADDR_FAIL + exit 1).
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    for bad_args in [
+        &["bt-addr", "00:00:00:00:00:00"][..],
+        &["bt-addr", "--set", "not-a-mac"][..],
+        &["bt-addr", "--mac", "00:00:00:00:00:00"][..],
+        &["bt-addr", "--index", "65535", "--info"][..],
+        &["bt-addr", "--timeout-ms", "0", "--info"][..],
+        &["bt-addr", "--info", "--power", "on"][..],
+        &["bt-addr", "--power", "maybe"][..],
+    ] {
+        let out = Command::new(bin)
+            .args(bad_args)
+            .output()
+            .expect("run greenlight-boot bt-addr");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 for {bad_args:?}, got {:?}",
+            out.status.code()
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("BT_ADDR_FAIL:"),
+            "expected BT_ADDR_FAIL stderr for {bad_args:?}, got {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn bt_mgmt_unconfigured_auto_off_settings_and_timeout_state_machine() {
+    use greenlight_boot::bt_mgmt::{
+        BdAddr, BtMgmtError, ControllerProbe, ControllerSettingsUpdate, MGMT_EV_INDEX_ADDED,
+        MGMT_EV_UNCONF_INDEX_ADDED, MGMT_OP_READ_CONFIG_INFO, MGMT_OP_READ_INFO,
+        MGMT_OP_SET_CONNECTABLE, MGMT_OP_SET_FAST_CONNECTABLE, MGMT_OP_SET_POWERED,
+        MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_OPTION_PUBLIC_ADDRESS, MGMT_SETTING_CONNECTABLE,
+        MGMT_SETTING_FAST_CONNECTABLE, MGMT_SETTING_POWERED, MGMT_STATUS_INVALID_INDEX,
+        MGMT_STATUS_REJECTED, MGMT_STATUS_SUCCESS, MockMgmtTransport, apply_controller_settings,
+        ensure_public_address, wait_for_controller,
+    };
+    use std::time::Duration;
+
+    let target = BdAddr::parse("70:77:81:12:34:56").unwrap();
+    let other = BdAddr::parse("00:11:22:33:44:55").unwrap();
+    let timeout = Duration::from_millis(500);
+
+    // 1. Already configured with target BD_ADDR -> changed=false in a single READ_INFO!
+    let mut t1 = MockMgmtTransport::default();
+    t1.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(target, 0x07, MGMT_SETTING_POWERED),
+    );
+    let r1 = ensure_public_address(&mut t1, 0, target, timeout).unwrap();
+    assert!(!r1.changed);
+    assert_eq!(r1.addr, target);
+    assert_eq!(t1.sent.len(), 1);
+    assert_eq!(t1.sent[0].0, MGMT_OP_READ_INFO);
+
+    // 2. HCI_UNCONFIGURED WL1285Q flow -> READ_INFO(INVALID_INDEX) -> READ_CONFIG_INFO(missing=0x2)
+    //    -> SET_PUBLIC_ADDRESS(0x0039) -> READ_INFO(INVALID_INDEX while power_on runs 0xFC06)
+    //    -> MGMT_EV_INDEX_ADDED(0x0004) -> READ_INFO(target) => changed=true!
+    let mut t2 = MockMgmtTransport::default();
+    t2.push_cmd_status(0, MGMT_OP_READ_INFO, MGMT_STATUS_INVALID_INDEX);
+    t2.push_cmd_complete(
+        0,
+        MGMT_OP_READ_CONFIG_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_config_info_payload(
+            MGMT_OPTION_PUBLIC_ADDRESS,
+            MGMT_OPTION_PUBLIC_ADDRESS,
+        ),
+    );
+    t2.push_cmd_complete(0, MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_STATUS_SUCCESS, &0u32.to_le_bytes());
+    t2.push_cmd_status(0, MGMT_OP_READ_INFO, MGMT_STATUS_INVALID_INDEX);
+    t2.push_event(MGMT_EV_INDEX_ADDED, 0, &[]);
+    t2.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(target, 0x07, 0),
+    );
+    let r2 = ensure_public_address(&mut t2, 0, target, timeout).unwrap();
+    assert!(r2.changed);
+    assert_eq!(r2.addr, target);
+    assert_eq!(
+        t2.sent.iter().map(|c| c.0).collect::<Vec<_>>(),
+        vec![
+            MGMT_OP_READ_INFO,
+            MGMT_OP_READ_CONFIG_INFO,
+            MGMT_OP_SET_PUBLIC_ADDRESS,
+            MGMT_OP_READ_INFO,
+            MGMT_OP_READ_INFO,
+        ]
+    );
+    assert_eq!(t2.sent[2].2, target.to_wire_le());
+
+    // 3. HCI_AUTO_OFF 2s window (SET_PUBLIC_ADDRESS returns REJECTED 0x0b) -> SET_POWERED(1) ->
+    //    SET_POWERED(0) -> retry SET_PUBLIC_ADDRESS -> confirm READ_INFO!
+    let mut t3 = MockMgmtTransport::default();
+    t3.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(other, 0x07, 0),
+    );
+    t3.push_cmd_status(0, MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_STATUS_REJECTED);
+    t3.push_cmd_complete(
+        0,
+        MGMT_OP_SET_POWERED,
+        MGMT_STATUS_SUCCESS,
+        &MGMT_SETTING_POWERED.to_le_bytes(),
+    );
+    t3.push_cmd_complete(0, MGMT_OP_SET_POWERED, MGMT_STATUS_SUCCESS, &0u32.to_le_bytes());
+    t3.push_cmd_complete(0, MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_STATUS_SUCCESS, &0u32.to_le_bytes());
+    t3.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(target, 0x07, 0),
+    );
+    let r3 = ensure_public_address(&mut t3, 0, target, timeout).unwrap();
+    assert!(r3.changed);
+    assert_eq!(
+        t3.sent.iter().map(|c| c.0).collect::<Vec<_>>(),
+        vec![
+            MGMT_OP_READ_INFO,
+            MGMT_OP_SET_PUBLIC_ADDRESS,
+            MGMT_OP_SET_POWERED,
+            MGMT_OP_SET_POWERED,
+            MGMT_OP_SET_PUBLIC_ADDRESS,
+            MGMT_OP_READ_INFO,
+        ]
+    );
+
+    // 4. Settings update applies connectable (0x0007) -> fast_conn (0x0008) -> power (0x0005)!
+    let mut t4 = MockMgmtTransport::default();
+    t4.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(target, 0x07, 0),
+    );
+    let s_conn = MGMT_SETTING_CONNECTABLE;
+    let s_fast = MGMT_SETTING_CONNECTABLE | MGMT_SETTING_FAST_CONNECTABLE;
+    let s_all = s_fast | MGMT_SETTING_POWERED;
+    t4.push_cmd_complete(0, MGMT_OP_SET_CONNECTABLE, MGMT_STATUS_SUCCESS, &s_conn.to_le_bytes());
+    t4.push_cmd_complete(
+        0,
+        MGMT_OP_SET_FAST_CONNECTABLE,
+        MGMT_STATUS_SUCCESS,
+        &s_fast.to_le_bytes(),
+    );
+    t4.push_cmd_complete(0, MGMT_OP_SET_POWERED, MGMT_STATUS_SUCCESS, &s_all.to_le_bytes());
+    let final_s = apply_controller_settings(
+        &mut t4,
+        0,
+        ControllerSettingsUpdate {
+            power: Some(true),
+            connectable: Some(true),
+            fast_conn: Some(true),
+        },
+        timeout,
+    )
+    .unwrap();
+    assert_eq!(final_s, s_all);
+    assert_eq!(
+        t4.sent.iter().map(|c| c.0).collect::<Vec<_>>(),
+        vec![
+            MGMT_OP_READ_INFO,
+            MGMT_OP_SET_CONNECTABLE,
+            MGMT_OP_SET_FAST_CONNECTABLE,
+            MGMT_OP_SET_POWERED,
+        ]
+    );
+
+    // 5. Initially absent hci0 wakes up on MGMT_EV_UNCONF_INDEX_ADDED (0x001d)!
+    let mut t5 = MockMgmtTransport::default();
+    t5.push_cmd_status(0, MGMT_OP_READ_INFO, MGMT_STATUS_INVALID_INDEX);
+    t5.push_cmd_status(0, MGMT_OP_READ_CONFIG_INFO, MGMT_STATUS_INVALID_INDEX);
+    t5.push_event(MGMT_EV_UNCONF_INDEX_ADDED, 0, &[]);
+    t5.push_cmd_status(0, MGMT_OP_READ_INFO, MGMT_STATUS_INVALID_INDEX);
+    t5.push_cmd_complete(
+        0,
+        MGMT_OP_READ_CONFIG_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_config_info_payload(
+            MGMT_OPTION_PUBLIC_ADDRESS,
+            MGMT_OPTION_PUBLIC_ADDRESS,
+        ),
+    );
+    assert_eq!(
+        wait_for_controller(&mut t5, 0, timeout).unwrap(),
+        ControllerProbe::Unconfigured {
+            supported_options: MGMT_OPTION_PUBLIC_ADDRESS,
+            missing_options: MGMT_OPTION_PUBLIC_ADDRESS,
+        }
+    );
+
+    // 6. Readback mismatch fails closed with AddressMismatch; timeout fails closed with Timeout!
+    let mut t6 = MockMgmtTransport::default();
+    t6.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(other, 0x07, 0),
+    );
+    t6.push_cmd_complete(0, MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_STATUS_SUCCESS, &0u32.to_le_bytes());
+    t6.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(other, 0x07, 0),
+    );
+    assert!(matches!(
+        ensure_public_address(&mut t6, 0, target, timeout),
+        Err(BtMgmtError::AddressMismatch { expected, actual }) if expected == target && actual == other
+    ));
+
+    let mut t7 = MockMgmtTransport::default();
+    t7.push_timeout();
+    assert!(matches!(
+        ensure_public_address(&mut t7, 0, target, Duration::from_millis(50)),
+        Err(BtMgmtError::Timeout(_))
     ));
 }
 

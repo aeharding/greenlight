@@ -1087,18 +1087,85 @@ python3 -c 'import gzip, pathlib, sys; pathlib.Path(sys.argv[2]).write_bytes(gzi
 [[ -f "${FIT_WORK}/target-gz/boot/initramfs-hw11.cpio.gz" ]] || { echo "FAIL: compressed legacy .cpio.gz should remain packed!" >&2; exit 1; }
 grep -Fq 'initramfs = "boot/initramfs-hw11.cpio.gz"' "${FIT_WORK}/target-gz/cmu-boot.toml" || { echo "FAIL: legacy .cpio.gz missing from cmu-boot.toml!" >&2; exit 1; }
 
-# 19e. --no-initramfs MUST be rejected in embedded kexec mode!
+# 19e. Legacy --kexec-mode embedded MUST be rejected cleanly (with or without --no-initramfs)!
 if "$PACKER" \
   --artifact-dir "${FIT_WORK}/art-raw" \
   --kexec-mode embedded \
-  --no-initramfs \
   --target-dir "${FIT_WORK}/target-explicit-no" \
   --no-carrier-bin \
   --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null 2>&1; then
-  echo "FAIL: pack-sd-card.sh unexpectedly allowed --no-initramfs in embedded mode!" >&2
+  echo "FAIL: pack-sd-card.sh unexpectedly allowed removed --kexec-mode embedded!" >&2
   exit 1
 fi
 echo "  [PASS] Staged 63 MiB CMUBOOT fit verified (auto-omit .cpio, --no-initramfs .img, hygiene intact, legacy .cpio.gz compat, embedded refused)"
 
+echo "=== [Test 20] Phase 1.5: Fail-closed --max-zimage-mib budget gate (target-dir, output-image, verify-only & invalid args) ==="
+BUDGET_WORK="${WORK}/zimage-budget"
+mkdir -p "${BUDGET_WORK}/ok-dir" "${BUDGET_WORK}/over-dir"
+
+# 20a. Under budget (1.0 MiB > ~155 KiB zImage-clean-lz4) MUST PASS in target-dir, output-image & verify-only!
+"$PACKER" \
+  --artifact-dir "${FIT_WORK}/art-raw" \
+  --no-initramfs \
+  --max-zimage-mib 1.0 \
+  --target-dir "${BUDGET_WORK}/ok-dir" \
+  --no-carrier-bin \
+  --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null
+BUDGET_IMG="${BUDGET_WORK}/budget-ok.img"
+"$PACKER" \
+  --artifact-dir "${FIT_WORK}/art-raw" \
+  --no-initramfs \
+  --max-zimage-mib 1.0 \
+  --output-image "$BUDGET_IMG" \
+  --boot-mib 36 --sys-mib 8 --data-mib 8 \
+  --no-carrier-bin \
+  --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null
+"$PACKER" --verify-only "$BUDGET_IMG" --max-zimage-mib 1.0 --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null
+
+# 20b. Over budget (0.1 MiB = 104,857 B < ~155 KiB) MUST FAIL CLOSED across all 3 modes with ZERO mutation!
+if "$PACKER" \
+  --artifact-dir "${FIT_WORK}/art-raw" \
+  --no-initramfs \
+  --max-zimage-mib 0.1 \
+  --target-dir "${BUDGET_WORK}/over-dir" \
+  --no-carrier-bin \
+  --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null 2>&1; then
+  echo "FAIL: --target-dir unexpectedly accepted zImage exceeding --max-zimage-mib 0.1!" >&2
+  exit 1
+fi
+[[ ! -f "${BUDGET_WORK}/over-dir/cmu-boot.toml" ]] || { echo "FAIL: over-budget --target-dir mutated target!" >&2; exit 1; }
+
+if "$PACKER" \
+  --artifact-dir "${FIT_WORK}/art-raw" \
+  --no-initramfs \
+  --max-zimage-mib 0.1 \
+  --output-image "${BUDGET_WORK}/budget-over.img" \
+  --boot-mib 36 --sys-mib 8 --data-mib 8 \
+  --no-carrier-bin \
+  --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null 2>&1; then
+  echo "FAIL: --output-image unexpectedly accepted zImage exceeding --max-zimage-mib 0.1!" >&2
+  exit 1
+fi
+[[ ! -e "${BUDGET_WORK}/budget-over.img" ]] || { echo "FAIL: over-budget --output-image left image file behind!" >&2; exit 1; }
+
+if "$PACKER" --verify-only "$BUDGET_IMG" --max-zimage-mib 0.1 --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null 2>&1; then
+  echo "FAIL: --verify-only unexpectedly accepted zImage exceeding --max-zimage-mib 0.1!" >&2
+  exit 1
+fi
+
+# 20c. Invalid --max-zimage-mib values MUST be rejected immediately!
+for bad_mib in 0 -1 64.1 NaN Infinity abc; do
+  if "$PACKER" \
+    --artifact-dir "${FIT_WORK}/art-raw" \
+    --max-zimage-mib "$bad_mib" \
+    --target-dir "${BUDGET_WORK}/over-dir" \
+    --no-carrier-bin \
+    --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null 2>&1; then
+    echo "FAIL: invalid --max-zimage-mib '$bad_mib' was unexpectedly accepted!" >&2
+    exit 1
+  fi
+done
+echo "  [PASS] --max-zimage-mib fail-closed budget gate verified across target-dir, output-image, verify-only & invalid args"
+
 echo "-------------------------------------------------------------------"
-echo "ALL_SD_PACKER_TESTS_PASSED (19/19)"
+echo "ALL_SD_PACKER_TESTS_PASSED (20/20)"

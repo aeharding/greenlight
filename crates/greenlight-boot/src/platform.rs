@@ -13,17 +13,13 @@
 //! - [`MockPlatform`] provides a deterministic, inspectable mock (including multi-step
 //!   Reverse sequences for TOCTOU testing).
 
-use crate::manifest::{EscapeHatch, PayloadKind, SafeRelPath};
+use crate::manifest::EscapeHatch;
 use crate::sha256::{Digest, Sha256};
 #[cfg(target_os = "linux")]
-use crate::stager::{
-    HDR_OFF, MAX_STAGED_PAYLOAD_BYTES, PHYS_STAGING, StagingRegion, USER_VADDR_LIMIT_32,
-    required_map_bytes,
-};
+use crate::stager::{HDR_MAP_BYTES, StagingRegion, USER_VADDR_LIMIT_32};
 use crate::stager::{
     AlignedStagePayload, MockStagingRegion, PHYS_TRAMP, PreparedCachedPayload, StagedPayloadPlan,
-    StagedSummary, clear_handoff_header, plan_staged_payload, stage_verified_files_into_region,
-    stage_verified_slices_into_region, write_glk2_handoff_header,
+    StagedSummary, clear_handoff_header, write_glk2_handoff_header,
 };
 #[cfg(target_os = "linux")]
 use crate::vault::{VaultPackSources, collect_vault_bundle};
@@ -32,7 +28,6 @@ use crate::vault::{
     zeroize_bytes,
 };
 use crate::state::state_file_path;
-use crate::verify::open_contained_file;
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
@@ -55,19 +50,14 @@ fn read_bounded_to_string(path: &Path, max_bytes: u64) -> io::Result<String> {
 
 /// Verified handoff payload passed to [`ChainloadPlatform::kexec_load_module`].
 ///
-/// - In `KexecMode::Staged` (recommended for Mazda Gen-1 images > 11.86 MiB):
-///   `greenlight-boot` stages the verified `zImage || dtb` into physical DDR3 `0x38000000`
-///   via [`ChainloadPlatform::stage_kernel_to_ram`] (writing the FNV-1a-verified `"GLKX"`
-///   handoff header at `0x37ff1000`), and then passes the tiny ~5.1 KiB `oc_kexec_jump.ko`
-///   in `module_bytes` to `SYS_init_module`.
-/// - In `KexecMode::Embedded` (legacy monolithic `.incbin` `oc_kexec.ko`):
-///   `oc_kexec.ko` embeds the appended `zImage+dtb` internally and is bounded by stock
-///   Linux 3.0.35's 11.86 MiB `MODULES_VADDR` ceiling.
-///
-/// In both modes the target kernel consumes bootargs from DTB `chosen/bootargs`.
+/// `greenlight-boot` pins the verified `zImage || dtb` payload in userspace RAM, publishes
+/// the 32-byte `"GLK2"` handoff descriptor at `0x37ff1000` via
+/// [`ChainloadPlatform::stage_kernel_cached_v2`], and passes the tiny ~6 KiB `oc_kexec_jump.ko`
+/// in `module_bytes` to `SYS_init_module`. The target kernel consumes bootargs from DTB
+/// `chosen/bootargs`.
 #[derive(Debug)]
 pub struct KexecRequest<'a> {
-    /// Exact verified bytes of `oc_kexec*.ko` (zero-TOCTOU).
+    /// Exact verified bytes of `oc_kexec_jump.ko` (zero-TOCTOU).
     pub module_bytes: &'a [u8],
     pub module_path: &'a Path,
     pub kernel_path: &'a Path,
@@ -75,28 +65,6 @@ pub struct KexecRequest<'a> {
     pub initramfs_path: Option<&'a Path>,
     pub cmdline: Option<&'a str>,
     pub module_params: &'a str,
-}
-
-/// SHA-256-verified in-memory `kernel` + `dtb` slices and precomputed staging plan
-/// handed directly from Step 4 into Step 6a (eliminating duplicate SD reads, duplicate
-/// SHA-256 passes, and Step 4 -> Step 6a TOCTOU).
-#[derive(Debug, Copy, Clone)]
-pub struct PreloadedStagePayload<'a> {
-    pub kernel_bytes: &'a [u8],
-    pub dtb_bytes: &'a [u8],
-    pub plan: StagedPayloadPlan,
-}
-
-/// Request passed to [`ChainloadPlatform::stage_kernel_to_ram`] in `KexecMode::Staged`.
-#[derive(Debug)]
-pub struct StageRequest<'a> {
-    pub boot_dir: &'a Path,
-    pub kernel_rel: &'a SafeRelPath,
-    pub kernel_sha256: Digest,
-    pub dtb_rel: &'a SafeRelPath,
-    pub dtb_sha256: Digest,
-    /// Optional pre-verified in-memory buffers from Step 4 (`None` uses streaming file fallback).
-    pub preloaded: Option<PreloadedStagePayload<'a>>,
 }
 
 /// Errors produced by hardware interlock checks, storage quiesce, staging, or `SYS_init_module`.
@@ -142,14 +110,9 @@ pub trait ChainloadPlatform {
     /// returned an error or a late Reverse check aborted handoff).
     fn restore_storage(&mut self) -> Result<(), PlatformError>;
 
-    /// Stage verified `zImage || dtb` into physical DDR3 (`0x38000000`) with readback
-    /// FNV-1a + SHA-256 verification and publish the `"GLKX"` header at `0x37ff1000`
-    /// for legacy v1 `oc_kexec_jump.ko`.
-    fn stage_kernel_to_ram(&mut self, req: &StageRequest<'_>) -> Result<StagedSummary, PlatformError>;
-
-    /// Fast v2 (`GLK2`) cached staging (#45): pins the assembled `zImage || dtb` payload in
-    /// userspace RAM (`mlock`) and writes only the 32-byte `"GLK2"` descriptor at `0x37ff1000`
-    /// so `oc_kexec_jump.ko` copies it into `MT_DEVICE_CACHED` DDR3 via `__copy_from_user`.
+    /// Cached `GLK2` staging (#45): pins the assembled `zImage || dtb` payload in userspace
+    /// RAM (`mlock`) and writes only the 32-byte `"GLK2"` descriptor at `0x37ff1000` so
+    /// `oc_kexec_jump.ko` streams it into `MT_DEVICE_CACHED` DDR3 via `__copy_from_user`.
     fn stage_kernel_cached_v2(
         &mut self,
         _prepared: PreparedCachedPayload,
@@ -160,7 +123,7 @@ pub trait ChainloadPlatform {
         ))
     }
 
-    /// Best-effort rollback: invalidate `hdr[0] = 0` at `0x37ff1000` so no stale `"GLKX"`
+    /// Best-effort rollback: invalidate `hdr[0..8] = 0` at `0x37ff1000` so no stale `"GLK2"`
     /// magic remains in DDR3 on a late Reverse abort or failed `SYS_init_module`.
     fn clear_staged_kernel(&mut self) -> Result<(), PlatformError>;
 
@@ -1198,7 +1161,8 @@ impl Drop for Cpu0AffinityGuard {
     }
 }
 
-/// RAII volatile `/dev/mem` mapping for Layer-0 carrier staging (`0x37ff0000..0x3c000000`).
+/// RAII volatile `/dev/mem` mapping strictly confined to the 8 KiB trampoline + `"GLK2"`
+/// handoff descriptor pages (`0x37ff0000..0x37ff2000`).
 #[cfg(target_os = "linux")]
 struct MappedDevMem {
     ptr: *mut u32,
@@ -1211,14 +1175,11 @@ impl MappedDevMem {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 
-        let max_map_bytes = required_map_bytes(MAX_STAGED_PAYLOAD_BYTES).unwrap();
         if !phys_offset.is_multiple_of(4096)
-            || !map_bytes.is_multiple_of(4096)
-            || map_bytes == 0
-            || map_bytes > max_map_bytes
+            || map_bytes != HDR_MAP_BYTES
         {
             return Err(PlatformError::KernelStaging(format!(
-                "invalid /dev/mem mapping request: offset=0x{phys_offset:x} len={map_bytes} (max={max_map_bytes})"
+                "invalid /dev/mem mapping request: offset=0x{phys_offset:x} len={map_bytes} (expected {HDR_MAP_BYTES})"
             )));
         }
         let end_offset = phys_offset.checked_add(map_bytes as u64).ok_or_else(|| {
@@ -1242,11 +1203,11 @@ impl MappedDevMem {
         })?;
         let ft = meta.file_type();
         if ft.is_char_device() {
-            // Real `/dev/mem`: enforce strict Zero-Brick galcore carveout [0x37ff0000, 0x3c000000].
-            let carveout_end = PHYS_STAGING + (MAX_STAGED_PAYLOAD_BYTES as u64);
-            if phys_offset != PHYS_TRAMP || end_offset > carveout_end {
+            // Real `/dev/mem`: strictly confined to the 8 KiB GLK2 header window [0x37ff0000, 0x37ff2000).
+            if phys_offset != PHYS_TRAMP || map_bytes != HDR_MAP_BYTES {
                 return Err(PlatformError::KernelStaging(format!(
-                    "refusing char device mapping [0x{phys_offset:x}, 0x{end_offset:x}) outside galcore carveout [0x{PHYS_TRAMP:x}, 0x{carveout_end:x}]"
+                    "refusing char device mapping [0x{phys_offset:x}, 0x{end_offset:x}) outside GLK2 header window [0x{PHYS_TRAMP:x}, 0x{:x})",
+                    PHYS_TRAMP + (HDR_MAP_BYTES as u64)
                 )));
             }
         } else if ft.is_file() {
@@ -1290,44 +1251,6 @@ impl MappedDevMem {
     }
 }
 
-/// Aligned 4-word (`16-byte`) ARMv7 burst copy for Strongly-Ordered (`O_SYNC`) `/dev/mem`
-/// staging and readback.
-///
-/// Safety invariants:
-/// - Caller guarantees `dst` and `src` are 4-byte aligned, non-overlapping, and valid for
-///   `words` contiguous `u32` elements.
-/// - Uses only `r0..=r3` in ascending order (valid in both ARM and Thumb-2; never touches
-///   frame pointer `r7`/`r11`, `r9`, `sp`, or `lr`) and avoids libc `memcpy` (which may emit
-///   unaligned/NEON ops that fault on Strongly-Ordered memory).
-#[cfg(all(target_os = "linux", target_arch = "arm"))]
-unsafe fn devmem_burst_copy_words(mut dst: *mut u32, mut src: *const u32, words: usize) {
-    let blocks = words / 4;
-    if blocks > 0 {
-        unsafe {
-            core::arch::asm!(
-                "2:",
-                "ldmia {src}!, {{r0, r1, r2, r3}}",
-                "stmia {dst}!, {{r0, r1, r2, r3}}",
-                "subs {blocks}, {blocks}, #1",
-                "bne 2b",
-                src = inout(reg) src,
-                dst = inout(reg) dst,
-                blocks = inout(reg) blocks => _,
-                out("r0") _,
-                out("r1") _,
-                out("r2") _,
-                out("r3") _,
-                options(nostack),
-            );
-        }
-    }
-    for i in 0..(words & 3) {
-        unsafe {
-            std::ptr::write_volatile(dst.add(i), std::ptr::read_volatile(src.add(i)));
-        }
-    }
-}
-
 #[cfg(target_os = "linux")]
 impl StagingRegion for MappedDevMem {
     fn len_words(&self) -> usize {
@@ -1342,42 +1265,6 @@ impl StagingRegion for MappedDevMem {
     fn write_word(&mut self, word_idx: usize, val: u32) {
         assert!(word_idx < self.len_words(), "MappedDevMem write OOB");
         unsafe { std::ptr::write_volatile(self.ptr.add(word_idx), val) }
-    }
-
-    fn read_words(&self, start_word: usize, dst: &mut [u32]) {
-        let end = start_word
-            .checked_add(dst.len())
-            .expect("MappedDevMem read range overflow");
-        assert!(end <= self.len_words(), "MappedDevMem read OOB");
-        #[cfg(target_arch = "arm")]
-        unsafe {
-            devmem_burst_copy_words(dst.as_mut_ptr(), self.ptr.add(start_word), dst.len());
-        }
-        #[cfg(not(target_arch = "arm"))]
-        {
-            let base = unsafe { self.ptr.add(start_word) };
-            for (i, slot) in dst.iter_mut().enumerate() {
-                *slot = unsafe { std::ptr::read_volatile(base.add(i)) };
-            }
-        }
-    }
-
-    fn write_words(&mut self, start_word: usize, src: &[u32]) {
-        let end = start_word
-            .checked_add(src.len())
-            .expect("MappedDevMem write range overflow");
-        assert!(end <= self.len_words(), "MappedDevMem write OOB");
-        #[cfg(target_arch = "arm")]
-        unsafe {
-            devmem_burst_copy_words(self.ptr.add(start_word), src.as_ptr(), src.len());
-        }
-        #[cfg(not(target_arch = "arm"))]
-        {
-            let base = unsafe { self.ptr.add(start_word) };
-            for (i, &val) in src.iter().enumerate() {
-                unsafe { std::ptr::write_volatile(base.add(i), val) };
-            }
-        }
     }
 }
 
@@ -1523,7 +1410,7 @@ pub struct LinuxPlatform {
     cfg: PlatformConfig,
     /// Tracks mounts transitioned RO or frozen during `quiesce_storage()` for rollback.
     quiesce_rollback: QuiesceRollbackState,
-    /// Tracks whether `stage_kernel_to_ram()` mapped/touched the DDR3 handoff header.
+    /// Tracks whether `stage_kernel_cached_v2()` mapped/touched the DDR3 handoff header.
     staged_in_ram: bool,
     /// Tracks whether `stage_vault_for_boot()` wrote a `GLV1` vault into DDR3 `0x37ff2000`.
     vault_staged_in_ram: bool,
@@ -1742,100 +1629,43 @@ impl ChainloadPlatform for LinuxPlatform {
         restore_mounts_with_ops(&mut ops, &mut self.quiesce_rollback)
     }
 
-    fn stage_kernel_to_ram(&mut self, req: &StageRequest<'_>) -> Result<StagedSummary, PlatformError> {
-        if let Some(pre) = req.preloaded {
-            let mut mapped = MappedDevMem::open_and_map(
-                &self.cfg.dev_mem_path,
-                self.cfg.dev_mem_phys_offset,
-                pre.plan.map_bytes,
-            )?;
-            self.staged_in_ram = true;
-            return stage_verified_slices_into_region(
-                pre.kernel_bytes,
-                pre.dtb_bytes,
-                &pre.plan,
-                &mut mapped,
-            )
-            .map_err(|e| PlatformError::KernelStaging(e.to_string()));
-        }
-
-        let (mut kfile, _) = open_contained_file(req.boot_dir, PayloadKind::Kernel, req.kernel_rel)
-            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
-        let (mut dfile, _) = open_contained_file(req.boot_dir, PayloadKind::Dtb, req.dtb_rel)
-            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
-
-        let plan = plan_staged_payload(&mut kfile, &mut dfile)
-            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
-
-        let mut mapped = MappedDevMem::open_and_map(
-            &self.cfg.dev_mem_path,
-            self.cfg.dev_mem_phys_offset,
-            plan.map_bytes,
-        )?;
-        self.staged_in_ram = true;
-
-        let summary = stage_verified_files_into_region(
-            &mut kfile,
-            req.kernel_sha256,
-            &mut dfile,
-            req.dtb_sha256,
-            &plan,
-            &mut mapped,
-        )
-        .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
-
-        Ok(summary)
-    }
-
     fn stage_kernel_cached_v2(
         &mut self,
         prepared: PreparedCachedPayload,
         plan: &StagedPayloadPlan,
     ) -> Result<StagedSummary, PlatformError> {
         let ptr_addr = prepared.buffer.as_ptr() as usize as u64;
-        if ptr_addr > 0
-            && ptr_addr.is_multiple_of(4)
-            && ptr_addr < USER_VADDR_LIMIT_32
-            && (plan.payload_aligned_bytes as u64) <= (USER_VADDR_LIMIT_32 - ptr_addr)
+        if ptr_addr == 0
+            || !ptr_addr.is_multiple_of(4)
+            || ptr_addr >= USER_VADDR_LIMIT_32
+            || (plan.payload_aligned_bytes as u64) > (USER_VADDR_LIMIT_32 - ptr_addr)
         {
-            let pinned = PinnedStagePayload::pin(prepared.buffer);
-            let user_vaddr = pinned.as_ptr() as usize as u32;
-            // Map ONLY the 8 KiB trampoline + handoff header pages (0x37ff0000..0x37ff2000):
-            // ZERO bulk uncached /dev/mem writes!
-            let hdr_map_bytes = HDR_OFF + 4096;
-            let mut mapped = MappedDevMem::open_and_map(
-                &self.cfg.dev_mem_path,
-                self.cfg.dev_mem_phys_offset,
-                hdr_map_bytes,
-            )?;
-            self.staged_in_ram = true;
-            let summary = write_glk2_handoff_header(
-                &mut mapped,
-                plan,
-                prepared.fnv1a,
-                user_vaddr,
-                prepared.in_place_boot,
-                std::process::id(),
-            )
-            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
-            self.pinned_v2_payload = Some(pinned);
-            return Ok(summary);
+            return Err(PlatformError::UnsupportedHost(format!(
+                "GLK2 cached staging requires a 32-bit userspace virtual address below 0x{USER_VADDR_LIMIT_32:08x} (got 0x{ptr_addr:x})"
+            )));
         }
 
-        // 64-bit host / high-address fallback: stage assembled bytes via legacy v1 GLKX.
+        let pinned = PinnedStagePayload::pin(prepared.buffer);
+        let user_vaddr = pinned.as_ptr() as usize as u32;
+        // Map ONLY the 8 KiB trampoline + handoff header pages (0x37ff0000..0x37ff2000):
+        // ZERO bulk uncached /dev/mem writes!
         let mut mapped = MappedDevMem::open_and_map(
             &self.cfg.dev_mem_path,
             self.cfg.dev_mem_phys_offset,
-            plan.map_bytes,
+            HDR_MAP_BYTES,
         )?;
         self.staged_in_ram = true;
-        let raw = prepared.buffer.as_bytes();
-        let kernel_staged = &raw[..plan.kernel_staged_len];
-        let dtb_slice = &raw[plan.kernel_staged_len..plan.payload_bytes];
-        let mut v1_plan = *plan;
-        v1_plan.kernel_file_len = plan.kernel_staged_len;
-        stage_verified_slices_into_region(kernel_staged, dtb_slice, &v1_plan, &mut mapped)
-            .map_err(|e| PlatformError::KernelStaging(e.to_string()))
+        let summary = write_glk2_handoff_header(
+            &mut mapped,
+            plan,
+            prepared.fnv1a,
+            user_vaddr,
+            prepared.in_place_boot,
+            std::process::id(),
+        )
+        .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
+        self.pinned_v2_payload = Some(pinned);
+        Ok(summary)
     }
 
     fn clear_staged_kernel(&mut self) -> Result<(), PlatformError> {
@@ -1844,11 +1674,10 @@ impl ChainloadPlatform for LinuxPlatform {
             return Ok(());
         }
         self.staged_in_ram = false;
-        let hdr_map_bytes = HDR_OFF + 4096;
         let mut mapped = MappedDevMem::open_and_map(
             &self.cfg.dev_mem_path,
             self.cfg.dev_mem_phys_offset,
-            hdr_map_bytes,
+            HDR_MAP_BYTES,
         )?;
         clear_handoff_header(&mut mapped);
         Ok(())
@@ -2050,12 +1879,6 @@ impl ChainloadPlatform for HostStubPlatform {
 
     fn restore_storage(&mut self) -> Result<(), PlatformError> {
         Ok(())
-    }
-
-    fn stage_kernel_to_ram(&mut self, _req: &StageRequest<'_>) -> Result<StagedSummary, PlatformError> {
-        Err(PlatformError::UnsupportedHost(
-            "DDR3 /dev/mem staging requires Linux ARMv7".to_string(),
-        ))
     }
 
     fn clear_staged_kernel(&mut self) -> Result<(), PlatformError> {
@@ -2369,10 +2192,6 @@ pub enum PlatformEvent {
     CheckEscapeHatch(EscapeHatch),
     QuiesceStorage,
     RestoreStorage,
-    StageKernelToRam {
-        payload_bytes: usize,
-        fnv1a: u32,
-    },
     StageKernelCachedV2 {
         payload_bytes: usize,
         fnv1a: u32,
@@ -2399,12 +2218,10 @@ pub struct MockPlatform {
     pub escape_result: Result<bool, PlatformError>,
     pub quiesce_result: Result<(), PlatformError>,
     pub restore_result: Result<(), PlatformError>,
-    /// Optional forced error/override for `stage_kernel_to_ram()`. When `None`, runs the real
-    /// streaming stager against `mock_ddr3` so tests inspect exact DDR3 words & `GLKX` header!
+    /// Optional forced error/override for `stage_kernel_cached_v2()`. When `None`, writes the
+    /// real 32-byte `"GLK2"` descriptor into `mock_ddr3` and pins the payload buffer!
     pub stage_result: Option<Result<StagedSummary, PlatformError>>,
-    /// Optional word index inside staged payload to flip during DDR3 readback (simulates RAM fault).
-    pub inject_stage_readback_flip_word: Option<usize>,
-    /// Populated by `stage_kernel_to_ram()` with exact `[PHYS_TRAMP..]` words (including `0x37ff1000` hdr).
+    /// Populated by `stage_kernel_cached_v2()` with the 8 KiB `[PHYS_TRAMP..]` header window.
     pub mock_ddr3: Option<MockStagingRegion>,
     pub kexec_result: Result<(), PlatformError>,
     /// Optional boot dir whose `cmu-boot.state` is snapshotted right at quiesce & kexec!
@@ -2433,7 +2250,6 @@ impl Default for MockPlatform {
             quiesce_result: Ok(()),
             restore_result: Ok(()),
             stage_result: None,
-            inject_stage_readback_flip_word: None,
             mock_ddr3: None,
             kexec_result: Ok(()),
             inspect_boot_dir: None,
@@ -2489,60 +2305,6 @@ impl ChainloadPlatform for MockPlatform {
         self.restore_result.clone()
     }
 
-    fn stage_kernel_to_ram(&mut self, req: &StageRequest<'_>) -> Result<StagedSummary, PlatformError> {
-        if let Some(ref forced) = self.stage_result {
-            let res = forced.clone();
-            if let Ok(summary) = res {
-                self.events.push(PlatformEvent::StageKernelToRam {
-                    payload_bytes: summary.payload_bytes,
-                    fnv1a: summary.fnv1a,
-                });
-            }
-            return res;
-        }
-        if let Some(pre) = req.preloaded {
-            let mut region = MockStagingRegion::for_payload_bytes(pre.plan.payload_bytes);
-            region.inject_readback_flip_payload_word = self.inject_stage_readback_flip_word;
-            let res = stage_verified_slices_into_region(
-                pre.kernel_bytes,
-                pre.dtb_bytes,
-                &pre.plan,
-                &mut region,
-            );
-            self.mock_ddr3 = Some(region);
-            let summary = res.map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
-            self.events.push(PlatformEvent::StageKernelToRam {
-                payload_bytes: summary.payload_bytes,
-                fnv1a: summary.fnv1a,
-            });
-            return Ok(summary);
-        }
-        let (mut kfile, _) = open_contained_file(req.boot_dir, PayloadKind::Kernel, req.kernel_rel)
-            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
-        let (mut dfile, _) = open_contained_file(req.boot_dir, PayloadKind::Dtb, req.dtb_rel)
-            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
-        let plan = plan_staged_payload(&mut kfile, &mut dfile)
-            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
-
-        let mut region = MockStagingRegion::for_payload_bytes(plan.payload_bytes);
-        region.inject_readback_flip_payload_word = self.inject_stage_readback_flip_word;
-        let res = stage_verified_files_into_region(
-            &mut kfile,
-            req.kernel_sha256,
-            &mut dfile,
-            req.dtb_sha256,
-            &plan,
-            &mut region,
-        );
-        self.mock_ddr3 = Some(region);
-        let summary = res.map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
-        self.events.push(PlatformEvent::StageKernelToRam {
-            payload_bytes: summary.payload_bytes,
-            fnv1a: summary.fnv1a,
-        });
-        Ok(summary)
-    }
-
     fn stage_kernel_cached_v2(
         &mut self,
         prepared: PreparedCachedPayload,
@@ -2560,10 +2322,7 @@ impl ChainloadPlatform for MockPlatform {
             return res;
         }
         // Only map header pages (8 KiB), never full payload DDR3!
-        let mut region = MockStagingRegion {
-            words: vec![0u32; (0x1000 + 4096) / 4],
-            inject_readback_flip_payload_word: None,
-        };
+        let mut region = MockStagingRegion::for_header();
         let synthetic_vaddr: u32 = 0x1000_4000;
         let summary = write_glk2_handoff_header(
             &mut region,

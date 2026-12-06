@@ -2,8 +2,7 @@
 //!
 //! Implements the Generic CMU SD-Card Chainload Boot Specification (`docs/boot-spec.md`):
 //! - Requires `schema = 1`, `name`, `board`, relative payload paths (`kexec_module`, `kernel`,
-//!   `dtb`, plus `initramfs` in `embedded` mode — optional in `staged` mode when initramfs is
-//!   embedded inside the single-pass LZ4 `zImage`), and matching `[sha256]` digests.
+//!   `dtb`, plus optional `initramfs` for backward compatibility), and matching `[sha256]` digests.
 //! - Rejects path traversal (`..`), `.`, absolute paths, backslashes, drive
 //!   prefixes, control chars, duplicate keys/tables, and unknown keys/tables.
 
@@ -162,34 +161,35 @@ impl fmt::Display for SafeRelPath {
 }
 
 /// Chainload handoff mode for `kexec_module` in `cmu-boot.toml`.
+///
+/// Legacy monolithic `.incbin` (`embedded`) mode has been removed in Phase 1.5; all builds
+/// standardize on decoupled `oc_kexec_jump.ko` + `GLK2` cached `__copy_from_user` DDR3 handoff.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
 pub enum KexecMode {
-    /// Legacy monolithic `.incbin` `oc_kexec.ko` (bounded by stock Linux 3.0.35's
-    /// 11.86 MiB `MODULES_VADDR` ceiling). Default when omitted in older v1 manifests.
+    /// Decoupled ~6 KiB `oc_kexec_jump.ko` + `GLK2` cached `__copy_from_user` DDR3 handoff
+    /// (`0x37ff1000` descriptor -> `0x38000000` staging), supporting payloads up to 64 MiB.
     #[default]
-    Embedded,
-    /// Decoupled ~5.1 KiB `oc_kexec_jump.ko` + `/dev/mem` (`0x38000000`) FNV-1a verified
-    /// DDR3 stager (`0x37ff1000` `"GLKX"` handoff header), supporting payloads up to 64 MiB.
     Staged,
 }
 
 impl KexecMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Embedded => "embedded",
             Self::Staged => "staged",
         }
     }
 
     pub fn parse(s: &str) -> Result<Self, ManifestError> {
         match s {
-            "embedded" => Ok(Self::Embedded),
             "staged" => Ok(Self::Staged),
+            "embedded" => Err(ManifestError::InvalidValue {
+                field: "kexec_mode".to_string(),
+                reason: "legacy \"embedded\" kexec_mode has been removed; use \"staged\" (oc_kexec_jump.ko)"
+                    .to_string(),
+            }),
             other => Err(ManifestError::InvalidValue {
                 field: "kexec_mode".to_string(),
-                reason: format!(
-                    "unsupported kexec_mode {other:?} (expected \"staged\" or \"embedded\")"
-                ),
+                reason: format!("unsupported kexec_mode {other:?} (expected \"staged\")"),
             }),
         }
     }
@@ -244,8 +244,8 @@ pub struct Sha256Manifest {
     pub kexec_module: Digest,
     pub kernel: Digest,
     pub dtb: Digest,
-    /// Required in `KexecMode::Embedded`; optional (`None`) in `KexecMode::Staged` when
-    /// initramfs is embedded directly inside `zImage` (`CONFIG_INITRAMFS_SOURCE`).
+    /// Optional (`None`) when initramfs is embedded directly inside `zImage`
+    /// (`CONFIG_INITRAMFS_SOURCE`). Must be paired with `manifest.initramfs`.
     pub initramfs: Option<Digest>,
 }
 
@@ -288,8 +288,8 @@ pub struct BootManifest {
     pub kexec_module: SafeRelPath,
     pub kernel: SafeRelPath,
     pub dtb: SafeRelPath,
-    /// Standalone initramfs path (required in `KexecMode::Embedded`; optional in `KexecMode::Staged`
-    /// when initramfs is embedded inside the single-pass `zImage` to save CMUBOOT FAT32 space).
+    /// Optional legacy standalone initramfs path (omitted when initramfs is embedded inside
+    /// the single-pass `zImage` to fit CMUBOOT FAT32).
     pub initramfs: Option<SafeRelPath>,
     pub cmdline: Option<String>,
     pub sha256: Sha256Manifest,
@@ -367,7 +367,7 @@ impl BootManifest {
         let mut schema: Option<u32> = None;
         let mut name: Option<String> = None;
         let mut board: Option<String> = None;
-        let mut kexec_mode = KexecMode::Embedded;
+        let mut kexec_mode = KexecMode::Staged;
         let mut kexec_module: Option<SafeRelPath> = None;
         let mut kernel: Option<SafeRelPath> = None;
         let mut dtb: Option<SafeRelPath> = None;
@@ -545,21 +545,12 @@ impl BootManifest {
         let dtb = dtb.ok_or(ManifestError::MissingField("dtb"))?;
 
         // Strict fail-closed `initramfs` <-> `sha256.initramfs` pairing:
-        // - `KexecMode::Embedded`: BOTH `initramfs` and `sha256.initramfs` are mandatory.
-        // - `KexecMode::Staged`: either BOTH are present (full 4-payload manifest) OR BOTH are
-        //   omitted (3-payload manifest where initramfs is embedded inside `zImage`).
-        let (initramfs, sha_initramfs) = match (kexec_mode, initramfs, sha_initramfs) {
-            (KexecMode::Embedded, None, _) => return Err(ManifestError::MissingField("initramfs")),
-            (KexecMode::Embedded, Some(_), None) => {
-                return Err(ManifestError::MissingField("sha256.initramfs"));
-            }
-            (KexecMode::Staged, Some(_), None) => {
-                return Err(ManifestError::MissingField("sha256.initramfs"));
-            }
-            (KexecMode::Staged, None, Some(_)) => {
-                return Err(ManifestError::MissingField("initramfs"));
-            }
-            (_, path, digest) => (path, digest),
+        // either BOTH are omitted (standard 3-payload staged manifest where initramfs is embedded
+        // inside single-pass LZ4 `zImage`) OR BOTH are present (legacy 4-payload manifest).
+        let (initramfs, sha_initramfs) = match (initramfs, sha_initramfs) {
+            (Some(_), None) => return Err(ManifestError::MissingField("sha256.initramfs")),
+            (None, Some(_)) => return Err(ManifestError::MissingField("initramfs")),
+            (path, digest) => (path, digest),
         };
 
         let sha256 = Sha256Manifest {
@@ -621,9 +612,7 @@ impl BootManifest {
         } else {
             h.update(&[0]);
         }
-        if self.kexec_mode != KexecMode::Embedded {
-            hash_len_prefixed(&mut h, self.kexec_mode.as_str().as_bytes());
-        }
+        hash_len_prefixed(&mut h, self.kexec_mode.as_str().as_bytes());
         h.finalize()
     }
 
@@ -634,12 +623,10 @@ impl BootManifest {
         out.push_str(&format!("schema = {}\n", self.schema));
         out.push_str(&format!("name = {}\n", toml_quote(&self.name)));
         out.push_str(&format!("board = {}\n", toml_quote(&self.board)));
-        if self.kexec_mode != KexecMode::Embedded {
-            out.push_str(&format!(
-                "kexec_mode = {}\n",
-                toml_quote(self.kexec_mode.as_str())
-            ));
-        }
+        out.push_str(&format!(
+            "kexec_mode = {}\n",
+            toml_quote(self.kexec_mode.as_str())
+        ));
         out.push('\n');
         out.push_str("# Files relative to the boot partition root\n");
         out.push_str(&format!(

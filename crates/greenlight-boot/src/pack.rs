@@ -40,20 +40,9 @@ pub struct DiscoveredArtifactsOptional {
     pub initramfs: Option<PathBuf>,
 }
 
-/// Resolve the effective [`KexecMode`] from an explicit override or `kexec_module` filename.
-pub fn resolve_kexec_mode(explicit: Option<KexecMode>, kexec_module_src: &Path) -> KexecMode {
-    explicit.unwrap_or_else(|| {
-        let is_jump = kexec_module_src
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.to_ascii_lowercase().contains("jump"))
-            .unwrap_or(false);
-        if is_jump {
-            KexecMode::Staged
-        } else {
-            KexecMode::Embedded
-        }
-    })
+/// Resolve the effective [`KexecMode`] (always `KexecMode::Staged` in GLK2).
+pub fn resolve_kexec_mode(explicit: Option<KexecMode>, _kexec_module_src: &Path) -> KexecMode {
+    explicit.unwrap_or(KexecMode::Staged)
 }
 
 /// Options controlling `greenlight-boot pack`.
@@ -63,15 +52,14 @@ pub struct PackOptions {
     pub name: String,
     pub board: String,
     pub cmdline: Option<String>,
-    /// Optional explicit kexec mode (`None` auto-selects `Staged` for `oc_kexec_jump*.ko`, else `Embedded`).
+    /// Optional explicit kexec mode (`None` defaults to `KexecMode::Staged`).
     pub kexec_mode: Option<KexecMode>,
     pub safety: SafetyPolicy,
     pub kexec_module_src: PathBuf,
     pub kernel_src: PathBuf,
     pub dtb_src: PathBuf,
-    /// Standalone initramfs source path. May be an empty `PathBuf::new()` in `KexecMode::Staged`
-    /// to omit the redundant standalone initramfs copy on FAT32 `CMUBOOT` (strictly rejected in
-    /// `KexecMode::Embedded`).
+    /// Optional standalone initramfs source path (`PathBuf::new()` omits standalone initramfs
+    /// on FAT32 `CMUBOOT`, standard for single-pass LZ4 `zImage` builds).
     pub initramfs_src: PathBuf,
     /// Subdirectory inside `out_dir` where payloads are copied (default `"boot"`).
     pub boot_subdir: String,
@@ -300,13 +288,6 @@ pub fn discover_artifacts_optional(
 pub fn pack_boot_dir(opts: &PackOptions) -> Result<PackResult, PackError> {
     let resolved_mode = resolve_kexec_mode(opts.kexec_mode, &opts.kexec_module_src);
     let omit_initramfs = opts.initramfs_src.as_os_str().is_empty();
-    if omit_initramfs && resolved_mode != KexecMode::Staged {
-        return Err(PackError::InvalidInput(
-            "kexec_mode = \"embedded\" requires a standalone --initramfs payload \
-             (omitting initramfs is only supported in kexec_mode = \"staged\")"
-                .to_string(),
-        ));
-    }
 
     fs::create_dir_all(&opts.out_dir).map_err(|e| PackError::Io {
         path: opts.out_dir.clone(),

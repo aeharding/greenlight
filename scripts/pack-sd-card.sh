@@ -34,6 +34,7 @@ INITRAMFS_PATH=""
 NO_INITRAMFS=0
 KEXEC_MODE="auto"
 BOOT_SUBDIR="boot"
+MAX_ZIMAGE_MIB=""
 
 OS_NAME="Greenlight OS 0.1.0"
 BOARD_ID="mazda-gen1-imx6q"
@@ -88,10 +89,10 @@ Payload options (#18 staged oc_kexec_jump.ko + .cpio.xz/.cpio.gz supported):
   --kernel <PATH>               Explicit path to zImage*
   --dtb <PATH>                  Explicit path to *.dtb
   --initramfs <PATH>            Explicit path to initramfs*.cpio.{cpio,lz4,zst,xz,gz}
-  --no-initramfs                Omit standalone initramfs on CMUBOOT (staged mode only; fits 63 MiB CMUBOOT)
-  --kexec-mode <auto|staged|embedded>
-                                Kexec handoff mode (default: auto -> staged for oc_kexec_jump*.ko,
-                                DDR3 stager supporting up to 64 MiB payloads)
+  --no-initramfs                Omit standalone initramfs on CMUBOOT (fits 63 MiB CMUBOOT)
+  --kexec-mode <auto|staged>    Kexec handoff mode (default: auto -> staged GLK2 cached)
+  --max-zimage-mib <FLOAT>      Optional fail-closed zImage size budget in MiB (e.g. 17.5 or 18.0
+                                for Phase 2 /dev/ffx00 18.05 MiB free-tail fit; max 64.0)
   --boot-subdir <DIR>           Subdirectory under CMUBOOT root (default: boot)
 
 Manifest & safety policy:
@@ -140,6 +141,7 @@ while [[ $# -gt 0 ]]; do
     --initramfs) need_val "$@"; INITRAMFS_PATH="$2"; shift 2 ;;
     --no-initramfs) NO_INITRAMFS=1; shift ;;
     --kexec-mode) need_val "$@"; KEXEC_MODE="$2"; shift 2 ;;
+    --max-zimage-mib) need_val "$@"; MAX_ZIMAGE_MIB="$2"; shift 2 ;;
     --boot-subdir) need_val "$@"; BOOT_SUBDIR="$2"; shift 2 ;;
     --name) need_val "$@"; OS_NAME="$2"; shift 2 ;;
     --board) need_val "$@"; BOARD_ID="$2"; shift 2 ;;
@@ -176,14 +178,36 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
+if [[ -n "$MAX_ZIMAGE_MIB" ]]; then
+  if ! python3 - "$MAX_ZIMAGE_MIB" <<'PY'
+from decimal import Decimal, InvalidOperation
+import sys
+
+raw = sys.argv[1].strip()
+try:
+    val = Decimal(raw)
+except InvalidOperation:
+    print(f"error: invalid --max-zimage-mib '{raw}' (expected positive decimal MiB <= 64.0)", file=sys.stderr)
+    sys.exit(2)
+if not val.is_finite() or val <= 0 or val > Decimal("64"):
+    print(f"error: --max-zimage-mib '{raw}' must be > 0 and <= 64.0 MiB", file=sys.stderr)
+    sys.exit(2)
+PY
+  then
+    exit 2
+  fi
+fi
+
 run_artifact_hygiene_gates() {
   local kernel_path="${1:-}"
   local initramfs_path="${2:-}"
   local carrier_bin="${3:-}"
   local rootfs_a="${4:-}"
   local kexec_mod="${5:-}"
+  local max_zimage_mib="${6:-}"
 
-  python3 - "$kernel_path" "$initramfs_path" "$carrier_bin" "$rootfs_a" "$kexec_mod" <<'PY'
+  python3 - "$kernel_path" "$initramfs_path" "$carrier_bin" "$rootfs_a" "$kexec_mod" "$max_zimage_mib" <<'PY'
+from decimal import Decimal
 import hashlib
 import lzma
 import os
@@ -194,7 +218,7 @@ import subprocess
 import sys
 import zlib
 
-kernel_arg, initramfs_arg, carrier_arg, rootfs_arg, kexec_arg = sys.argv[1:6]
+kernel_arg, initramfs_arg, carrier_arg, rootfs_arg, kexec_arg, max_zimage_mib_arg = sys.argv[1:7]
 
 CPIO_MAGICS = (b"070701", b"070702")
 HEX_BYTES = set(b"0123456789abcdefABCDEF")
@@ -612,11 +636,23 @@ if kexec_arg:
     if kp.is_file():
         inspect_elf_stripped(kp.read_bytes(), f"kexec:{kp.name}", allow_symtab_for_rel=True)
 
-# ── B. zImage double-compression + embedded initramfs inspection ─────────────
+# ── B. zImage size budget + double-compression + embedded initramfs inspection ─
 embedded_cpio_items = []
+zimage_budget_note = ""
 if kernel_arg:
     kp = pathlib.Path(kernel_arg)
     if kp.is_file():
+        actual_zbytes = kp.stat().st_size
+        if max_zimage_mib_arg:
+            max_mib = Decimal(max_zimage_mib_arg.strip())
+            max_bytes = int(max_mib * Decimal(1024 * 1024))
+            actual_mib = actual_zbytes / (1024.0 * 1024.0)
+            if actual_zbytes > max_bytes:
+                fail(
+                    f"zImage `{kp.name}` size {actual_zbytes} bytes ({actual_mib:.2f} MiB) exceeds "
+                    f"--max-zimage-mib {max_mib} ({max_bytes} bytes)"
+                )
+            zimage_budget_note = f", zImage {actual_mib:.2f}/{float(max_mib):.2f} MiB"
         zdata = kp.read_bytes()
         # Strip any appended DTB at ARM zImage _end - _start
         if len(zdata) >= 0x30 and zdata[0x24:0x28] == b"\x18\x28\x6f\x01":
@@ -732,7 +768,9 @@ if standalone_cpio_items:
 if rootfs_items and not embedded_cpio_items and not standalone_cpio_items:
     scan_entries_set("rootfs-a", rootfs_items)
 
-print("  [OK] Artifact hygiene gates passed (stripped ELFs, single-pass compression, zero dup firmware/binaries)")
+print(
+    f"  [OK] Artifact hygiene gates passed (stripped ELFs, single-pass compression, zero dup firmware/binaries{zimage_budget_note})"
+)
 PY
 }
 
@@ -763,7 +801,7 @@ PY
   if [[ -z "$c_path" && -f "${boot_dir}/greenlight-boot" && ! -L "${boot_dir}/greenlight-boot" ]]; then
     c_path="${boot_dir}/greenlight-boot"
   fi
-  run_artifact_hygiene_gates "$k_path" "$i_path" "$c_path" "$rootfs_override" "$m_path"
+  run_artifact_hygiene_gates "$k_path" "$i_path" "$c_path" "$rootfs_override" "$m_path" "$MAX_ZIMAGE_MIB"
 }
 
 resolve_host_greenlight_boot() {
@@ -973,9 +1011,13 @@ elif [[ -z "$CARRIER_BIN" ]]; then
 fi
 
 case "$KEXEC_MODE" in
-  auto|staged|embedded) ;;
+  auto|staged) ;;
+  embedded)
+    echo "error: --kexec-mode 'embedded' was removed; use 'staged' (or 'auto') with GLK2 cached oc_kexec_jump.ko" >&2
+    exit 2
+    ;;
   *)
-    echo "error: invalid --kexec-mode '$KEXEC_MODE' (expected auto|staged|embedded)" >&2
+    echo "error: invalid --kexec-mode '$KEXEC_MODE' (expected auto|staged)" >&2
     exit 2
     ;;
 esac
@@ -984,22 +1026,18 @@ if [[ "$NO_INITRAMFS" -eq 1 && -n "$INITRAMFS_PATH" ]]; then
   echo "error: --no-initramfs and --initramfs are mutually exclusive" >&2
   exit 2
 fi
-if [[ "$NO_INITRAMFS" -eq 1 && "$KEXEC_MODE" == "embedded" ]]; then
-  echo "error: --no-initramfs is only supported in staged kexec mode (embedded requires standalone initramfs)" >&2
-  exit 2
-fi
 
 # Auto-fit 63 MiB FAT32 CMUBOOT in staged mode (#45 P1-2): when --artifact-dir contains a
 # single-pass zImage that already embeds a valid uncompressed cpio AND a redundant standalone
 # uncompressed `.cpio` (e.g. 36.6 MiB alongside 26.1 MiB zImage), automatically omit the
 # redundant standalone copy unless the caller explicitly passed --initramfs <PATH>.
 # Compressed standalone `.cpio.{gz,xz,lz4,zst}` remain packed by default for v1.0.x compatibility.
-if [[ "$NO_INITRAMFS" -eq 0 && -z "$INITRAMFS_PATH" && -n "$ARTIFACT_DIR" && "$KEXEC_MODE" != "embedded" ]]; then
-  AUTO_OMIT_NAME="$(python3 - "$ARTIFACT_DIR" "$KEXEC_MODULE" "$KERNEL_PATH" "$KEXEC_MODE" <<'PY'
+if [[ "$NO_INITRAMFS" -eq 0 && -z "$INITRAMFS_PATH" && -n "$ARTIFACT_DIR" ]]; then
+  AUTO_OMIT_NAME="$(python3 - "$ARTIFACT_DIR" "$KERNEL_PATH" <<'PY'
 import lzma, os, pathlib, shutil, struct, subprocess, sys, zlib
 
 art_dir = pathlib.Path(sys.argv[1])
-kexec_ov, kern_ov, kmode = sys.argv[2], sys.argv[3], sys.argv[4]
+kern_ov = sys.argv[2]
 
 def collect(d: pathlib.Path):
     out = []
@@ -1012,21 +1050,7 @@ def collect(d: pathlib.Path):
 
 files = collect(art_dir) + collect(art_dir / "boot")
 
-# 1. Confirm staged mode (explicit staged or jump module)
-if kmode == "staged":
-    is_staged = True
-else:
-    if kexec_ov:
-        kexec_name = os.path.basename(kexec_ov).lower()
-        is_staged = "jump" in kexec_name
-    else:
-        ko_cands = [p for p in files if p.name.startswith("oc_kexec") and p.name.endswith(".ko")]
-        jump_cands = [p for p in ko_cands if p.name.startswith("oc_kexec_jump")]
-        is_staged = len(jump_cands) == 1 or (len(ko_cands) == 1 and "jump" in ko_cands[0].name.lower())
-if not is_staged:
-    sys.exit(0)
-
-# 2. Check if standalone initramfs candidate is uncompressed `.cpio`
+# 1. Check if standalone initramfs candidate is uncompressed `.cpio`
 exts = (".cpio", ".cpio.lz4", ".cpio.zst", ".cpio.xz", ".cpio.gz")
 icands = [p for p in files if p.name.startswith("initramfs") and p.name.endswith(exts)]
 if not icands:

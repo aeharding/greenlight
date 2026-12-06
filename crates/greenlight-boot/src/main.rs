@@ -9,13 +9,17 @@
 //!   pack         - Pack a verified FAT32 `CMUBOOT` tree + `cmu-boot.toml` from build artifacts
 //!   vault-pack   - Pack `<8 KiB` `GLV1` Wi-Fi/BlueZ/HomeKit/TZ RAM-handoff cache
 //!   vault-unpack - Unpack + optional zero-scrub `GLV1` RAM vault from `0x37ff2000`
+//!   bt-addr      - Native AF_BLUETOOTH MGMT BD_ADDR + radio config (replaces btmgmt)
 
+use greenlight_boot::bt_mgmt::{
+    BdAddr, ControllerProbe, ControllerSettingsUpdate, DEFAULT_BT_TIMEOUT_MS, MAX_BT_TIMEOUT_MS,
+    MGMT_SETTING_CONNECTABLE, MGMT_SETTING_FAST_CONNECTABLE, MGMT_SETTING_POWERED,
+    apply_controller_settings, ensure_public_address, open_native_mgmt, wait_for_controller,
+};
 use greenlight_boot::manifest::{
     BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, SafetyPolicy,
 };
-use greenlight_boot::pack::{
-    PackOptions, discover_artifacts_optional, pack_boot_dir, resolve_kexec_mode,
-};
+use greenlight_boot::pack::{PackOptions, discover_artifacts_optional, pack_boot_dir};
 use greenlight_boot::platform::{PlatformConfig, native_platform, read_vault_handoff_mem};
 use greenlight_boot::vault::{
     PHYS_VAULT, VaultBundle, VaultHandoffError, VaultPackSources, VaultPackWriteOutcome,
@@ -49,6 +53,7 @@ fn main() -> ExitCode {
         "pack" => cmd_pack(&args[1..]),
         "vault-pack" => cmd_vault_pack(&args[1..]),
         "vault-unpack" => cmd_vault_unpack(&args[1..]),
+        "bt-addr" => cmd_bt_addr(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`\n");
             print_usage();
@@ -73,6 +78,7 @@ USAGE:
   greenlight-boot pack      --out-dir <DIR> [--artifact-dir <DIR>] [PAYLOAD & POLICY OPTIONS]
   greenlight-boot vault-pack   --out <FILE> [--data-dir <DIR>] [--wifi-psk <FILE>] [--bluez-dir <DIR>] [--carplay-dir <DIR>] [--allow-empty]
   greenlight-boot vault-unpack [--phys 0x37ff2000] [--dev <PATH>] [--scrub] [--run-dir <DIR>] [--bluez-dir <DIR>] [--carplay-dir <DIR>]
+  greenlight-boot bt-addr      [--index 0] [--timeout-ms 3000] [--info | [--set] <XX:XX:XX:XX:XX:XX>] [--power on|off] [--connectable on|off] [--fast-conn on|off]
 
 PLATFORM OPTIONS (dry-run / boot):
   --reverse-gpio <PATH>     Override sysfs Reverse GPIO path (default: /sys/class/gpio/Reverse/value)
@@ -86,8 +92,7 @@ PLATFORM OPTIONS (dry-run / boot):
 PACK OPTIONS:
   --out-dir <DIR>                 Destination FAT32 CMUBOOT directory (required)
   --artifact-dir <DIR>            Auto-discover oc_kexec*.ko, zImage*, *.dtb, initramfs*.cpio{{,.gz,.xz,.lz4,.zst}}
-  --kexec-mode <auto|staged|embedded>
-                                  Kexec handoff mode (default: auto -> staged for oc_kexec_jump*.ko)
+  --kexec-mode <auto|staged>      Kexec handoff mode (default: staged GLK2 cached)
   --kexec-module <PATH>           Explicit path to oc_kexec*.ko
   --kernel <PATH>                 Explicit path to zImage*
   --dtb <PATH>                    Explicit path to *.dtb
@@ -548,7 +553,6 @@ fn cmd_pack(args: &[String]) -> i32 {
     let search_dir = artifact_dir.or_else(|| if in_place { Some(out_dir.clone()) } else { None });
     let (kexec_module_src, kernel_src, dtb_src, initramfs_src) =
         if let Some(dir) = search_dir {
-            let allow_missing = kexec_mode != Some(KexecMode::Embedded);
             match discover_artifacts_optional(
                 &dir,
                 kexec_src,
@@ -556,7 +560,7 @@ fn cmd_pack(args: &[String]) -> i32 {
                 dtb_src,
                 initramfs_src,
                 omit_initramfs,
-                allow_missing,
+                true,
             ) {
                 Ok(d) => (
                     d.kexec_module,
@@ -572,14 +576,10 @@ fn cmd_pack(args: &[String]) -> i32 {
         } else {
             match (kexec_src, kernel_src, dtb_src, initramfs_src) {
                 (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
-                (Some(a), Some(b), Some(c), None)
-                    if omit_initramfs || resolve_kexec_mode(kexec_mode, &a) == KexecMode::Staged =>
-                {
-                    (a, b, c, PathBuf::new())
-                }
+                (Some(a), Some(b), Some(c), None) => (a, b, c, PathBuf::new()),
                 _ => {
                     eprintln!(
-                        "error: `pack` requires either `--artifact-dir <DIR>`, all four of --kexec-module/--kernel/--dtb/--initramfs, or --kexec-module/--kernel/--dtb with staged kexec mode"
+                        "error: `pack` requires either `--artifact-dir <DIR>` or --kexec-module/--kernel/--dtb (with optional --initramfs)"
                     );
                     return 1;
                 }
@@ -797,6 +797,188 @@ fn cmd_vault_unpack(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("VAULT_UNPACK_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn parse_on_off(flag: &str, raw: &str) -> Result<bool, String> {
+    match raw {
+        "on" | "1" | "true" => Ok(true),
+        "off" | "0" | "false" => Ok(false),
+        other => Err(format!("invalid value `{other}` for `{flag}` (expected on|off)")),
+    }
+}
+
+fn cmd_bt_addr(args: &[String]) -> i32 {
+    let mut index: u16 = 0;
+    let mut timeout_ms: u64 = DEFAULT_BT_TIMEOUT_MS;
+    let mut info_only = false;
+    let mut target_addr_raw: Option<String> = None;
+    let mut settings = ControllerSettingsUpdate::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        let res: Result<(), String> = (|| {
+            match args[i].as_str() {
+                "--index" => {
+                    let raw = next_val(args, &mut i, "--index")?;
+                    index = raw
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid --index `{raw}` (expected 0..65534)"))?;
+                    if index == u16::MAX {
+                        return Err("invalid --index 65535 (reserved for HCI_DEV_NONE)".to_string());
+                    }
+                }
+                "--timeout-ms" => {
+                    let raw = next_val(args, &mut i, "--timeout-ms")?;
+                    timeout_ms = raw
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --timeout-ms `{raw}`"))?;
+                    if timeout_ms == 0 || timeout_ms > MAX_BT_TIMEOUT_MS {
+                        return Err(format!(
+                            "--timeout-ms must be in 1..={MAX_BT_TIMEOUT_MS} (got {timeout_ms})"
+                        ));
+                    }
+                }
+                "--info" => info_only = true,
+                "--set" | "--mac" => {
+                    if target_addr_raw.is_some() {
+                        return Err("multiple BD_ADDR arguments specified".to_string());
+                    }
+                    let flag = args[i].as_str();
+                    target_addr_raw = Some(next_val(args, &mut i, flag)?);
+                }
+                "--power" => {
+                    let raw = next_val(args, &mut i, "--power")?;
+                    settings.power = Some(parse_on_off("--power", &raw)?);
+                }
+                "--connectable" => {
+                    let raw = next_val(args, &mut i, "--connectable")?;
+                    settings.connectable = Some(parse_on_off("--connectable", &raw)?);
+                }
+                "--fast-conn" => {
+                    let raw = next_val(args, &mut i, "--fast-conn")?;
+                    settings.fast_conn = Some(parse_on_off("--fast-conn", &raw)?);
+                }
+                arg if !arg.starts_with('-') => {
+                    if target_addr_raw.is_some() {
+                        return Err(format!("unexpected extra positional argument `{arg}`"));
+                    }
+                    target_addr_raw = Some(arg.to_string());
+                }
+                other => return Err(format!("unknown argument `{other}`")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            eprintln!("BT_ADDR_FAIL: {e}");
+            return 1;
+        }
+        i += 1;
+    }
+
+    if info_only && (target_addr_raw.is_some() || !settings.is_empty()) {
+        eprintln!("BT_ADDR_FAIL: `--info` cannot be combined with `--set` or radio setting flags");
+        return 1;
+    }
+
+    let target_addr = match target_addr_raw {
+        Some(ref raw) => match BdAddr::parse(raw) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                eprintln!("BT_ADDR_FAIL: {e}");
+                return 1;
+            }
+        },
+        None => None,
+    };
+
+    let timeout = std::time::Duration::from_millis(timeout_ms);
+    let mut transport = match open_native_mgmt() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("BT_ADDR_FAIL: {e}");
+            return 1;
+        }
+    };
+
+    if let Some(addr) = target_addr {
+        let outcome = match ensure_public_address(transport.as_mut(), index, addr, timeout) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("BT_ADDR_FAIL: {e}");
+                return 1;
+            }
+        };
+        if !settings.is_empty() {
+            let final_settings =
+                match apply_controller_settings(transport.as_mut(), index, settings, timeout) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("BT_ADDR_FAIL: {e}");
+                        return 1;
+                    }
+                };
+            println!(
+                "BT_ADDR_OK: index={index} addr={} changed={} powered={} connectable={} fast_conn={}",
+                outcome.addr,
+                usize::from(outcome.changed),
+                usize::from((final_settings & MGMT_SETTING_POWERED) != 0),
+                usize::from((final_settings & MGMT_SETTING_CONNECTABLE) != 0),
+                usize::from((final_settings & MGMT_SETTING_FAST_CONNECTABLE) != 0),
+            );
+        } else {
+            println!(
+                "BT_ADDR_OK: index={index} addr={} changed={}",
+                outcome.addr,
+                usize::from(outcome.changed)
+            );
+        }
+        return 0;
+    }
+
+    if !settings.is_empty() {
+        let final_settings =
+            match apply_controller_settings(transport.as_mut(), index, settings, timeout) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("BT_ADDR_FAIL: {e}");
+                    return 1;
+                }
+            };
+        println!(
+            "BT_MGMT_OK: index={index} powered={} connectable={} fast_conn={}",
+            usize::from((final_settings & MGMT_SETTING_POWERED) != 0),
+            usize::from((final_settings & MGMT_SETTING_CONNECTABLE) != 0),
+            usize::from((final_settings & MGMT_SETTING_FAST_CONNECTABLE) != 0),
+        );
+        return 0;
+    }
+
+    match wait_for_controller(transport.as_mut(), index, timeout) {
+        Ok(ControllerProbe::Configured(info)) => {
+            println!(
+                "BT_ADDR_INFO: index={index} state=configured addr={} powered={} connectable={} fast_conn={} missing_opts=0x0",
+                info.addr,
+                usize::from(info.powered()),
+                usize::from(info.connectable()),
+                usize::from(info.fast_connectable()),
+            );
+            0
+        }
+        Ok(ControllerProbe::Unconfigured { missing_options, .. }) => {
+            println!(
+                "BT_ADDR_INFO: index={index} state=unconfigured addr=none powered=0 connectable=0 fast_conn=0 missing_opts=0x{missing_options:x}"
+            );
+            0
+        }
+        Ok(ControllerProbe::Absent) => {
+            eprintln!("BT_ADDR_FAIL: hci{index} not present");
+            1
+        }
+        Err(e) => {
+            eprintln!("BT_ADDR_FAIL: {e}");
             1
         }
     }

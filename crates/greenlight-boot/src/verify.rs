@@ -14,8 +14,7 @@ use crate::manifest::{BootManifest, KexecMode, PayloadKind, SafeRelPath};
 use crate::sha256::{Digest, Sha256};
 use crate::stager::{
     MAX_STAGED_JUMP_MODULE_BYTES, MAX_STAGED_PAYLOAD_BYTES, MIN_STAGED_PAYLOAD_BYTES,
-    STOCK_3035_MODULES_CEILING_BYTES, StagedPayloadPlan, plan_staged_payload,
-    plan_staged_payload_from_slices,
+    StagedPayloadPlan, plan_staged_payload, plan_staged_payload_from_slices,
 };
 use std::ffi::CString;
 use std::fmt;
@@ -24,10 +23,8 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-/// Maximum legacy monolithic `oc_kexec.ko` size accepted into memory:
-/// stock Mazda Connect ARMv7 Linux 3.0.35 `MODULES_VADDR..MODULES_END` ceiling (`11.86 MiB`).
-/// Payloads above this MUST use `kexec_mode = "staged"` (`oc_kexec_jump.ko` + DDR3 stager).
-pub const MAX_KEXEC_MODULE_BYTES: u64 = STOCK_3035_MODULES_CEILING_BYTES;
+/// Maximum decoupled `oc_kexec_jump.ko` size accepted into memory (512 KiB).
+pub const MAX_KEXEC_MODULE_BYTES: u64 = MAX_STAGED_JUMP_MODULE_BYTES;
 /// Maximum `zImage` kernel size (64 MiB).
 pub const MAX_KERNEL_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum compiled Device Tree Blob size (4 MiB).
@@ -119,18 +116,15 @@ fn hash_reader_with_header<R: Read>(
     Ok((hasher.finalize(), total, header, header_len))
 }
 
-/// Return the hard safety size cap for a given payload slot (legacy embedded ceiling).
+/// Return the hard safety size cap for a given payload slot.
 pub fn max_bytes_for_payload(kind: PayloadKind) -> u64 {
-    max_bytes_for_manifest_payload(kind, KexecMode::Embedded)
+    max_bytes_for_manifest_payload(kind, KexecMode::Staged)
 }
 
 /// Return the hard safety size cap for a payload slot under a specific [`KexecMode`].
-pub fn max_bytes_for_manifest_payload(kind: PayloadKind, mode: KexecMode) -> u64 {
+pub fn max_bytes_for_manifest_payload(kind: PayloadKind, _mode: KexecMode) -> u64 {
     match kind {
-        PayloadKind::KexecModule => match mode {
-            KexecMode::Embedded => STOCK_3035_MODULES_CEILING_BYTES,
-            KexecMode::Staged => MAX_STAGED_JUMP_MODULE_BYTES,
-        },
+        PayloadKind::KexecModule => MAX_STAGED_JUMP_MODULE_BYTES,
         PayloadKind::Kernel => MAX_KERNEL_BYTES,
         PayloadKind::Dtb => MAX_DTB_BYTES,
         PayloadKind::Initramfs => MAX_INITRAMFS_BYTES,
@@ -468,9 +462,7 @@ pub fn verify_all_streaming(
         });
     }
 
-    if manifest.kexec_mode == KexecMode::Staged {
-        validate_staged_preflight(boot_dir, manifest)?;
-    }
+    validate_staged_preflight(boot_dir, manifest)?;
 
     Ok(VerificationReport {
         payloads: verified,
@@ -538,47 +530,24 @@ pub struct StagedBootBuffers {
 pub struct VerifiedBootPayloads {
     /// Payloads cryptographically verified with SHA-256 during this boot.
     pub report: VerificationReport,
-    /// Exact verified bytes of `oc_kexec*.ko` (zero-TOCTOU).
+    /// Exact verified bytes of `oc_kexec_jump.ko` (zero-TOCTOU).
     pub module_bytes: Vec<u8>,
-    /// Pre-verified RAM buffers for `KexecMode::Staged` when fallible `try_reserve_exact`
-    /// succeeded (`None` in `KexecMode::Embedded` or on low-memory streaming fallback).
-    pub staged_buffers: Option<StagedBootBuffers>,
-    /// Contained canonical path of `manifest.initramfs` if declared (`None` when omitted in
-    /// `KexecMode::Staged` with initramfs embedded inside `zImage`).
+    /// Pre-verified RAM buffers for `GLK2` cached staging (`kernel_bytes` + `dtb_bytes` + `plan`).
+    pub staged_buffers: StagedBootBuffers,
+    /// Contained canonical path of optional `manifest.initramfs` (`None` in 3-payload manifests).
     pub initramfs_path: Option<PathBuf>,
 }
 
-/// Verify and load payloads for live `execute_boot()`:
-/// - In `KexecMode::Embedded`: verifies all 4 payloads identically to [`verify_and_load_kexec`].
-/// - In `KexecMode::Staged`:
-///   - Verifies `kexec_module`, `kernel`, and `dtb` in a SINGLE pass into fallibly-reserved
-///     RAM buffers (eliminating redundant SD re-reads, duplicate SHA-256 passes, and any
-///     Step 4 -> Step 6a TOCTOU window; falls back cleanly to streaming if RAM allocation fails).
-///   - Validates `initramfs` containment/non-empty regular-file bounds via `openat(O_NOFOLLOW)`
-///     without hashing its contents, because `oc_kexec_jump.ko` executes only the staged
-///     `zImage || dtb` (where initramfs is embedded in `zImage` via `CONFIG_INITRAMFS_SOURCE`).
-///     `greenlight-boot verify` and `dry-run` continue to SHA-256-verify all 4 payloads.
+/// Verify and load active boot payloads in a single RAM pass for `GLK2` `execute_boot()`:
+/// - Verifies `kexec_module`, `kernel`, and `dtb` in a SINGLE pass into fallibly-reserved RAM
+///   buffers (eliminating redundant SD reads, duplicate SHA-256 passes, and TOCTOU windows).
+/// - If an optional legacy standalone `initramfs` is declared in `cmu-boot.toml`, validates its
+///   `openat(O_NOFOLLOW)` containment and non-empty regular-file bounds without paying redundant
+///   hashing I/O (since `oc_kexec_jump.ko` boots self-contained `zImage || dtb`).
 pub fn verify_and_load_boot_payloads(
     boot_dir: &Path,
     manifest: &BootManifest,
 ) -> Result<VerifiedBootPayloads, VerifyError> {
-    if manifest.kexec_mode == KexecMode::Embedded {
-        let (report, module_bytes) = verify_and_load_kexec(boot_dir, manifest)?;
-        let initramfs_path = report
-            .payloads
-            .iter()
-            .find(|p| p.kind == PayloadKind::Initramfs)
-            .expect("Embedded report always includes Initramfs")
-            .resolved_path
-            .clone();
-        return Ok(VerifiedBootPayloads {
-            report,
-            module_bytes,
-            staged_buffers: None,
-            initramfs_path: Some(initramfs_path),
-        });
-    }
-
     let mut verified = Vec::with_capacity(3);
     let mut total_bytes = 0u64;
     let mut kexec_bytes: Option<Vec<u8>> = None;
@@ -609,115 +578,58 @@ pub fn verify_and_load_boot_payloads(
         }
 
         if kind == PayloadKind::Initramfs {
-            // Staged `oc_kexec_jump.ko` boots self-contained `zImage || dtb` directly from
-            // DDR3 0x38000000 and never reads `manifest.initramfs`. Containment + non-empty
-            // regular-file bounds are verified above without paying ~11 MiB of redundant I/O.
             initramfs_path = Some(resolved);
             continue;
         }
 
-        let want_in_ram = match kind {
-            PayloadKind::KexecModule => true,
-            PayloadKind::Kernel => true,
-            PayloadKind::Dtb => kernel_bytes.is_some(),
-            PayloadKind::Initramfs => false,
-        };
-
-        let mut loaded_buf: Option<Vec<u8>> = None;
-        if want_in_ram {
-            let cap = usize::try_from(meta.len()).map_err(|_| VerifyError::TooLarge {
+        let cap = usize::try_from(meta.len()).map_err(|_| VerifyError::TooLarge {
+            kind,
+            size: meta.len(),
+            limit,
+        })?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(cap).map_err(|e| VerifyError::Io {
+            kind,
+            path: resolved.clone(),
+            source: format!("fallible allocation of {cap} bytes failed: {e}"),
+        })?;
+        file.take(limit + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| VerifyError::Io {
                 kind,
-                size: meta.len(),
-                limit,
+                path: resolved.clone(),
+                source: e.to_string(),
             })?;
-            let mut buf = Vec::new();
-            match buf.try_reserve_exact(cap) {
-                Ok(()) => loaded_buf = Some(buf),
-                Err(e) if kind == PayloadKind::KexecModule => {
-                    return Err(VerifyError::Io {
-                        kind,
-                        path: resolved.clone(),
-                        source: format!("fallible allocation of {cap} bytes failed: {e}"),
-                    });
-                }
-                Err(_) => {
-                    // Graceful low-memory fallback: stream-verify kernel/dtb and stage from file.
-                    kernel_bytes = None;
-                }
-            }
+        if buf.is_empty() {
+            return Err(VerifyError::EmptyPayload {
+                kind,
+                rel_path: rel.as_str().to_string(),
+            });
         }
-
-        let (actual, size_bytes) = if let Some(mut buf) = loaded_buf {
-            file.take(limit + 1)
-                .read_to_end(&mut buf)
-                .map_err(|e| VerifyError::Io {
-                    kind,
-                    path: resolved.clone(),
-                    source: e.to_string(),
-                })?;
-            if buf.is_empty() {
-                return Err(VerifyError::EmptyPayload {
-                    kind,
-                    rel_path: rel.as_str().to_string(),
-                });
-            }
-            if buf.len() as u64 > limit {
-                return Err(VerifyError::TooLarge {
-                    kind,
-                    size: buf.len() as u64,
-                    limit,
-                });
-            }
-            let digest = Sha256::hash_bytes(&buf);
-            let len = buf.len() as u64;
-            if !digest.ct_eq(&expected) {
-                return Err(VerifyError::HashMismatch {
-                    kind,
-                    rel_path: rel.as_str().to_string(),
-                    expected,
-                    actual: digest,
-                });
-            }
-            validate_payload_magic(kind, rel, &buf)?;
-            match kind {
-                PayloadKind::KexecModule => kexec_bytes = Some(buf),
-                PayloadKind::Kernel => kernel_bytes = Some(buf),
-                PayloadKind::Dtb => dtb_bytes = Some(buf),
-                PayloadKind::Initramfs => unreachable!(),
-            }
-            (digest, len)
-        } else {
-            let mut bounded = file.take(limit + 1);
-            let (digest, len, header, header_len) =
-                hash_reader_with_header(&mut bounded).map_err(|e| VerifyError::Io {
-                    kind,
-                    path: resolved.clone(),
-                    source: e.to_string(),
-                })?;
-            if len == 0 {
-                return Err(VerifyError::EmptyPayload {
-                    kind,
-                    rel_path: rel.as_str().to_string(),
-                });
-            }
-            if len > limit {
-                return Err(VerifyError::TooLarge {
-                    kind,
-                    size: len,
-                    limit,
-                });
-            }
-            if !digest.ct_eq(&expected) {
-                return Err(VerifyError::HashMismatch {
-                    kind,
-                    rel_path: rel.as_str().to_string(),
-                    expected,
-                    actual: digest,
-                });
-            }
-            validate_payload_magic(kind, rel, &header[..header_len])?;
-            (digest, len)
-        };
+        if buf.len() as u64 > limit {
+            return Err(VerifyError::TooLarge {
+                kind,
+                size: buf.len() as u64,
+                limit,
+            });
+        }
+        let actual = Sha256::hash_bytes(&buf);
+        let size_bytes = buf.len() as u64;
+        if !actual.ct_eq(&expected) {
+            return Err(VerifyError::HashMismatch {
+                kind,
+                rel_path: rel.as_str().to_string(),
+                expected,
+                actual,
+            });
+        }
+        validate_payload_magic(kind, rel, &buf)?;
+        match kind {
+            PayloadKind::KexecModule => kexec_bytes = Some(buf),
+            PayloadKind::Kernel => kernel_bytes = Some(buf),
+            PayloadKind::Dtb => dtb_bytes = Some(buf),
+            PayloadKind::Initramfs => unreachable!(),
+        }
 
         total_bytes = total_bytes.saturating_add(size_bytes);
         verified.push(VerifiedPayload {
@@ -730,22 +642,10 @@ pub fn verify_and_load_boot_payloads(
     }
 
     let module_bytes = kexec_bytes.expect("PayloadKind::KexecModule is always verified");
-
-    let staged_buffers = match (kernel_bytes, dtb_bytes) {
-        (Some(kb), Some(db)) => {
-            let plan = plan_staged_payload_from_slices(&kb, &db)
-                .map_err(|err| map_staged_preflight_error(boot_dir, manifest, err))?;
-            Some(StagedBootBuffers {
-                kernel_bytes: kb,
-                dtb_bytes: db,
-                plan,
-            })
-        }
-        _ => {
-            validate_staged_preflight(boot_dir, manifest)?;
-            None
-        }
-    };
+    let kb = kernel_bytes.expect("PayloadKind::Kernel is always verified");
+    let db = dtb_bytes.expect("PayloadKind::Dtb is always verified");
+    let plan = plan_staged_payload_from_slices(&kb, &db)
+        .map_err(|err| map_staged_preflight_error(boot_dir, manifest, err))?;
 
     Ok(VerifiedBootPayloads {
         report: VerificationReport {
@@ -753,142 +653,11 @@ pub fn verify_and_load_boot_payloads(
             total_bytes,
         },
         module_bytes,
-        staged_buffers,
+        staged_buffers: StagedBootBuffers {
+            kernel_bytes: kb,
+            dtb_bytes: db,
+            plan,
+        },
         initramfs_path,
     })
-}
-
-/// Verify all 4 payloads AND return the exact verified `kexec_module` byte buffer.
-///
-/// Uses `openat(O_NOFOLLOW)` + fallible `try_reserve_exact` + single-pass in-memory
-/// hashing of `kexec_module` so there is zero TOCTOU window and zero OOM abort risk.
-pub fn verify_and_load_kexec(
-    boot_dir: &Path,
-    manifest: &BootManifest,
-) -> Result<(VerificationReport, Vec<u8>), VerifyError> {
-    let mut verified = Vec::with_capacity(4);
-    let mut total_bytes = 0u64;
-    let mut kexec_bytes: Option<Vec<u8>> = None;
-
-    for (kind, rel, expected) in manifest.payloads() {
-        let limit = max_bytes_for_manifest_payload(kind, manifest.kexec_mode);
-        let (file, resolved) = open_contained_file(boot_dir, kind, rel)?;
-        let meta = file.metadata().map_err(|e| VerifyError::Io {
-            kind,
-            path: resolved.clone(),
-            source: e.to_string(),
-        })?;
-        if meta.len() == 0 {
-            return Err(VerifyError::EmptyPayload {
-                kind,
-                rel_path: rel.as_str().to_string(),
-            });
-        }
-        if meta.len() > limit {
-            return Err(VerifyError::TooLarge {
-                kind,
-                size: meta.len(),
-                limit,
-            });
-        }
-
-        let (actual, size_bytes) = if kind == PayloadKind::KexecModule {
-            let cap = usize::try_from(meta.len()).map_err(|_| VerifyError::TooLarge {
-                kind,
-                size: meta.len(),
-                limit,
-            })?;
-            let mut buf = Vec::new();
-            buf.try_reserve_exact(cap).map_err(|e| VerifyError::Io {
-                kind,
-                path: resolved.clone(),
-                source: format!("fallible allocation of {cap} bytes failed: {e}"),
-            })?;
-            file.take(limit + 1)
-                .read_to_end(&mut buf)
-                .map_err(|e| VerifyError::Io {
-                    kind,
-                    path: resolved.clone(),
-                    source: e.to_string(),
-                })?;
-            if buf.is_empty() {
-                return Err(VerifyError::EmptyPayload {
-                    kind,
-                    rel_path: rel.as_str().to_string(),
-                });
-            }
-            if buf.len() as u64 > limit {
-                return Err(VerifyError::TooLarge {
-                    kind,
-                    size: buf.len() as u64,
-                    limit,
-                });
-            }
-            let digest = Sha256::hash_bytes(&buf);
-            let len = buf.len() as u64;
-            if !digest.ct_eq(&expected) {
-                return Err(VerifyError::HashMismatch {
-                    kind,
-                    rel_path: rel.as_str().to_string(),
-                    expected,
-                    actual: digest,
-                });
-            }
-            validate_payload_magic(kind, rel, &buf)?;
-            kexec_bytes = Some(buf);
-            (digest, len)
-        } else {
-            let mut bounded = file.take(limit + 1);
-            let (digest, len, header, header_len) =
-                hash_reader_with_header(&mut bounded).map_err(|e| VerifyError::Io {
-                    kind,
-                    path: resolved.clone(),
-                    source: e.to_string(),
-                })?;
-            if len == 0 {
-                return Err(VerifyError::EmptyPayload {
-                    kind,
-                    rel_path: rel.as_str().to_string(),
-                });
-            }
-            if len > limit {
-                return Err(VerifyError::TooLarge {
-                    kind,
-                    size: len,
-                    limit,
-                });
-            }
-            if !digest.ct_eq(&expected) {
-                return Err(VerifyError::HashMismatch {
-                    kind,
-                    rel_path: rel.as_str().to_string(),
-                    expected,
-                    actual: digest,
-                });
-            }
-            validate_payload_magic(kind, rel, &header[..header_len])?;
-            (digest, len)
-        };
-
-        total_bytes = total_bytes.saturating_add(size_bytes);
-        verified.push(VerifiedPayload {
-            kind,
-            rel_path: rel.clone(),
-            resolved_path: resolved,
-            size_bytes,
-            sha256: actual,
-        });
-    }
-
-    let module_bytes = kexec_bytes.expect("PayloadKind::KexecModule is always verified");
-    if manifest.kexec_mode == KexecMode::Staged {
-        validate_staged_preflight(boot_dir, manifest)?;
-    }
-    Ok((
-        VerificationReport {
-            payloads: verified,
-            total_bytes,
-        },
-        module_bytes,
-    ))
 }

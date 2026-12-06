@@ -9,6 +9,7 @@
 //!   `SYS_init_module(oc_kexec.ko)` compatible with stock Mazda Linux 3.0.35 ARMv7
 //! - Chainload orchestrator (`engine`) and FAT32 `CMUBOOT` SD-card packer (`pack`)
 
+pub mod bt_mgmt;
 pub mod engine;
 pub mod manifest;
 pub mod pack;
@@ -19,6 +20,19 @@ pub mod state;
 pub mod vault;
 pub mod verify;
 
+pub use bt_mgmt::{
+    AF_BLUETOOTH, BTPROTO_HCI, BdAddr, BtMgmtError, ControllerInfo, ControllerProbe,
+    ControllerSettingsUpdate, DEFAULT_BT_TIMEOUT_MS, HCI_CHANNEL_CONTROL, HCI_DEV_NONE,
+    MAX_BT_TIMEOUT_MS, MGMT_EV_CMD_COMPLETE, MGMT_EV_CMD_STATUS, MGMT_EV_INDEX_ADDED,
+    MGMT_EV_UNCONF_INDEX_ADDED, MGMT_HDR_SIZE, MGMT_OP_READ_CONFIG_INFO, MGMT_OP_READ_INFO,
+    MGMT_OP_SET_CONNECTABLE, MGMT_OP_SET_FAST_CONNECTABLE, MGMT_OP_SET_POWERED,
+    MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_OPTION_EXTERNAL_CONFIG, MGMT_OPTION_PUBLIC_ADDRESS,
+    MGMT_SETTING_CONNECTABLE, MGMT_SETTING_FAST_CONNECTABLE, MGMT_SETTING_POWERED,
+    MGMT_STATUS_INVALID_INDEX, MGMT_STATUS_INVALID_PARAMS, MGMT_STATUS_NOT_SUPPORTED,
+    MGMT_STATUS_REJECTED, MGMT_STATUS_SUCCESS, MgmtFrame, MgmtTransport, MockMgmtTransport,
+    SetAddrOutcome, apply_controller_settings, decode_mgmt_frame, encode_mgmt_cmd,
+    ensure_public_address, open_native_mgmt, probe_controller_once, wait_for_controller,
+};
 pub use engine::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
 pub use manifest::{
     BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, MANIFEST_SCHEMA_V1,
@@ -30,19 +44,17 @@ pub use pack::{
 };
 pub use platform::{
     ChainloadPlatform, KexecRequest, MockPlatform, PlatformConfig, PlatformError, PlatformEvent,
-    PreloadedStagePayload, StageRequest, read_vault_handoff_mem, write_vault_handoff_mem,
+    read_vault_handoff_mem, write_vault_handoff_mem,
 };
 pub use sha256::{Digest, DigestParseError, Sha256};
 pub use stager::{
     AlignedStagePayload, DTB_INPLACE_ZRELADDR_PROP, Fnv1a32Words, GLK2_HDR_XOR_MASK, GLK2_MAGIC,
-    GLKX_FLAG_INPLACE_BOOT, GLKX_MAGIC, GLKX_V2_ABI_MARKER, MAX_STAGED_JUMP_MODULE_BYTES,
+    GLKX_FLAG_INPLACE_BOOT, GLKX_V2_ABI_MARKER, HDR_MAP_BYTES, MAX_STAGED_JUMP_MODULE_BYTES,
     MAX_STAGED_PAYLOAD_BYTES, MIN_STAGED_PAYLOAD_BYTES, MockStagingRegion, PHYS_STAGING,
-    PHYS_TRAMP, PreparedCachedPayload, STOCK_3035_MODULES_CEILING_BYTES, StageError,
-    StagedPayloadPlan, StagedSummary, StagingRegion, USER_VADDR_LIMIT_32, ZIMAGE_MAGIC,
-    clear_handoff_header, compute_glk2_header_check, dtb_has_chosen_property,
-    module_supports_glk2_cached, plan_staged_payload, plan_staged_payload_from_slices,
-    prepare_cached_stage_payload, stage_boot_dir_into_region, stage_verified_files_into_region,
-    stage_verified_slices_into_region, write_glk2_handoff_header,
+    PHYS_TRAMP, PreparedCachedPayload, StageError, StagedPayloadPlan, StagedSummary, StagingRegion,
+    USER_VADDR_LIMIT_32, ZIMAGE_MAGIC, clear_handoff_header, compute_glk2_header_check,
+    dtb_has_chosen_property, module_supports_glk2_cached, plan_staged_payload,
+    plan_staged_payload_from_slices, prepare_cached_stage_payload, write_glk2_handoff_header,
 };
 pub use state::{
     AttemptPlan, BootState, BootStatus, DEFAULT_STATE_FILENAME, StateError, clear_skip_once,
@@ -61,5 +73,4 @@ pub use verify::{
     StagedBootBuffers, VerificationReport, VerifiedBootPayloads, VerifiedPayload, VerifyError,
     max_bytes_for_manifest_payload, max_bytes_for_payload, open_contained_file,
     resolve_contained_file, verify_all_streaming, verify_and_load_boot_payloads,
-    verify_and_load_kexec,
 };
