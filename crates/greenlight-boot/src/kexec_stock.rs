@@ -1,23 +1,24 @@
-//! Pure-Rust Linux ARMv7 `SYS_kexec_load` + 40-byte register-fixup shim for
-//! **Linux 7 -> Stock 3.0.35** 1-command software undo (Phase 2 Gate 2A, #46).
+//! Pure-Rust Linux ARMv7 `SYS_kexec_load` + 704-byte hardware-quiesce & register-fixup shim
+//! for **Linux 7 -> Stock 3.0.35** 1-command software undo (Phase 2 Gate 2A, #46).
 //!
-//! Why a 40-byte ARMv7 entry shim is required (verified directly in Linux 7.3.7
-//! `arch/arm/kernel/machine_kexec.c:164` & `relocate_kernel.S`):
-//! - On a DT-booted Linux 7 kernel, `machine_arch_type == 0xffffffff`, so mainline
-//!   `relocate_new_kernel` jumps with `r1 = 0xffffffff`.
-//! - Stock Mazda Connect Linux 3.0.35 requires legacy ATAGS boot with
-//!   `r0 = 0`, `r1 = 0x00000efd` (`3837`, `MACH_TYPE_MX6Q_ARM2`), and
-//!   `r2 = 0x10000100` (exact IBC 1.68.21 ATAGS block including `ATAG_INITRD2`
-//!   pointing to `0x10800000`).
-//! - Furthermore, Linux `kernel/kexec_core.c:144` requires every segment's
-//!   physical `mem` and `memsz` to be 4 KiB page-aligned.
+//! Why the MMU-off ARMv7 shim (`board/mazda-gen1/kexec/kexec_stock_shim.S`) is required:
+//! 1. **Hardware quiesce (proven in live Test C):** Linux 7.3.7 `imx-drm`/`ipu-v3` has no
+//!    `.shutdown()` hook, leaving IPU1 scanning out LVDS with pending VSYNC IRQs across
+//!    `machine_kexec()`; Stock 3.0.35 `ipu_probe()` then faults on immediate IRQ 38 before
+//!    initializing its state. The MMU-off shim disables external HW WDI (`GPIO3_IO23=1`),
+//!    ungates CCM clocks, quiesces USB OTG/H1 & SDMA, resets IPU1/IPU2 (+ GPU/VPU if VDDPU
+//!    is on, keeping VDDPU ON!), clears all GIC Distributor/CPU pending IRQs, and drains/masks
+//!    UART2 (`[KS]\r\n`).
+//! 2. **DT-to-ATAGS register fixup (`arch/arm/kernel/machine_kexec.c:164`):** On a DT-booted
+//!    Linux 7 kernel, `machine_arch_type == 0xffffffff`, whereas Stock 3.0.35 requires
+//!    `r0 = 0`, `r1 = 0x00000efd` (`3837`, `MACH_TYPE_MX6Q_ARM2`), and `r2 = 0x10000100`.
+//! 3. **Page alignment (`kernel/kexec_core.c:144`):** Every segment's `mem` and `memsz` must
+//!    be 4 KiB page-aligned.
 //!
 //! Therefore `kexec-stock` stages up to 4 page-aligned, non-overlapping segments:
 //! 1. `0x10000000` (4 KiB): zeroed prefix + exact IBC ATAGS at offset `0x100` (`0x10000100`).
-//! 2. `0x10003000` (4 KiB): 40-byte ARMv7 shim (`entry = 0x10003000`, strictly outside
-//!    Stock 3.0.35's `0x10004000..0x10007fff` L1 page tables!) setting `r0 = 0`,
-//!    `r1 = mach_type`, `r2 = 0x10000100`, running `ICIALLU + DSB + ISB`, and jumping to
-//!    `0x10008000`.
+//! 2. `0x10003000` (4 KiB): 704-byte ARMv7 quiesce + register-fixup shim (`entry = 0x10003000`,
+//!    strictly outside Stock 3.0.35's `0x10004000..0x10007fff` L1 page tables!).
 //! 3. `0x10008000`: verified Stock 3.0.35 `zImage` (`0x016f2818` magic).
 //! 4. `0x10800000` (optional): verified Stock 3.0.35 `initrd`.
 //!
@@ -76,8 +77,43 @@ pub const LINUX_REBOOT_MAGIC2: u32 = 672_274_793;
 /// `uapi/linux/reboot.h`: `LINUX_REBOOT_CMD_KEXEC`.
 pub const LINUX_REBOOT_CMD_KEXEC: u32 = 0x4558_4543;
 
-/// Exact byte length of the ARMv7 register-fixup shim (`10` little-endian `u32` words).
-pub const ARM_SHIM_BYTES: usize = 40;
+/// Exact byte length of the ARMv7 hardware-quiesce + register-fixup shim
+/// (`173` verified instruction/literal-pool words + `3` parameterized tail words = `704` bytes).
+pub const ARM_SHIM_BYTES: usize = 704;
+
+/// Verified machine-code body assembled from `board/mazda-gen1/kexec/kexec_stock_shim.S`
+/// via `arm-linux-gnueabihf-gcc -march=armv7-a -marm -mfloat-abi=soft -c`.
+const ARM_SHIM_BODY_WORDS: [u32; 173] = [
+    0xf10c_00c0, 0xe59f_4270, 0xe594_3000, 0xe383_3502, 0xe584_3000, 0xe594_3004,
+    0xe383_3502, 0xe584_3004, 0xf57f_f04f, 0xe59f_4254, 0xe594_3074, 0xe59f_2250,
+    0xe183_3002, 0xe584_3074, 0xe594_307c, 0xe383_30c0, 0xe383_340f, 0xe584_307c,
+    0xe594_3080, 0xe383_3003, 0xe584_3080, 0xf57f_f04f, 0xf57f_f06f, 0xe59f_5224,
+    0xe595_3140, 0xe3c3_3001, 0xe585_3140, 0xe595_3340, 0xe3c3_3001, 0xe585_3340,
+    0xf57f_f04f, 0xe59f_2208, 0xe252_2001, 0x1aff_fffd, 0xe3a0_3002, 0xe585_3140,
+    0xe585_3340, 0xf57f_f04f, 0xe59f_21f0, 0xe595_3140, 0xe595_1340, 0xe183_3001,
+    0xe313_0002, 0x0a00_0001, 0xe252_2001, 0x1aff_fff8, 0xe59f_51d4, 0xe3e0_3000,
+    0xe585_3008, 0xe3a0_3000, 0xe585_300c, 0xe585_3000, 0xe585_3038, 0xe3a0_3001,
+    0xe585_3024, 0xf57f_f04f, 0xe59f_21a8, 0xe595_3024, 0xe313_0001, 0x0a00_0001,
+    0xe252_2001, 0x1aff_fffa, 0xe59f_5198, 0xe59f_6198, 0xe595_3000, 0xe183_3006,
+    0xe585_3000, 0xf57f_f04f, 0xe59f_2188, 0xe595_3000, 0xe113_0006, 0x0a00_0001,
+    0xe252_2001, 0x1aff_fffa, 0xe59f_6174, 0xe596_3000, 0xe3a0_2c3e, 0xe113_0002,
+    0x0a00_0013, 0xe594_306c, 0xe383_340f, 0xe584_306c, 0xe594_3074, 0xe383_3103,
+    0xe584_3074, 0xe594_3080, 0xe383_3903, 0xe584_3080, 0xf57f_f04f, 0xe595_3000,
+    0xe383_3016, 0xe585_3000, 0xf57f_f04f, 0xe59f_2124, 0xe595_3000, 0xe313_0016,
+    0x0a00_0001, 0xe252_2001, 0x1aff_fffa, 0xe59f_5114, 0xe3a0_3000, 0xe585_3000,
+    0xe595_1004, 0xe201_101f, 0xe281_1001, 0xe351_0008, 0x83a0_1008, 0xe285_6d06,
+    0xe285_7d0a, 0xe3e0_3000, 0xe486_3004, 0xe487_3004, 0xe251_1001, 0x1aff_fffb,
+    0xe59f_50dc, 0xe3a0_3000, 0xe585_3000, 0xf57f_f04f, 0xf57f_f06f, 0xe59f_70cc,
+    0xe597_3080, 0xe313_0001, 0x0a00_0011, 0xe28f_6080, 0xe3a0_1006, 0xe59f_2094,
+    0xe597_30b4, 0xe313_0010, 0x0a00_0001, 0xe252_2001, 0x1aff_fffa, 0xe4d6_3001,
+    0xe587_3040, 0xe251_1001, 0x1aff_fff5, 0xe59f_207c, 0xe597_3098, 0xe313_0008,
+    0x1a00_0001, 0xe252_2001, 0x1aff_fffa, 0xe3a0_3001, 0xe587_3080, 0xe3a0_3000,
+    0xe587_308c, 0xe30f_3fff, 0xe587_3094, 0xe587_3098, 0xf57f_f04f, 0xe3a0_0000,
+    0xee07_0f15, 0xee07_0fd5, 0xf57f_f04f, 0xf57f_f06f, 0xe59f_1044, 0xe59f_2044,
+    0xe59f_f044, 0x5d53_4b5b, 0x0000_0a0d, 0x020a_4000, 0x020c_4000, 0x0000_0fff,
+    0x0218_4000, 0x0000_c350, 0x0001_86a0, 0x020e_c000, 0x020d_8000, 0x0000_1008,
+    0x0003_0d40, 0x020c_8140, 0x00a0_1000, 0x00a0_0100, 0x021e_8000,
+];
 
 /// Standard ARM ATAG constants (`arch/arm/include/uapi/asm/setup.h`).
 pub const ATAG_NONE: u32 = 0x0000_0000;
@@ -161,37 +197,25 @@ pub const fn align_up_page(len: usize) -> Option<usize> {
     }
 }
 
-/// Build the verified 40-byte ARMv7 register-fixup shim (`arm-linux-gnueabihf-gcc -marm`):
+/// Build the verified 704-byte ARMv7 MMU-off hardware-quiesce + register-fixup shim
+/// assembled from `board/mazda-gen1/kexec/kexec_stock_shim.S`.
 ///
-/// ```text
-/// 0x00: e3a00000  mov  r0, #0
-/// 0x04: e59f1010  ldr  r1, [pc, #16]   @ 0x1c -> mach_type
-/// 0x08: e59f2010  ldr  r2, [pc, #16]   @ 0x20 -> atags_phys
-/// 0x0c: ee070f15  mcr  p15, 0, r0, c7, c5, 0  @ ICIALLU
-/// 0x10: f57ff04f  dsb  sy
-/// 0x14: f57ff06f  isb  sy
-/// 0x18: e59ff004  ldr  pc, [pc, #4]    @ 0x24 -> entry_phys
-/// 0x1c: <mach_type>
-/// 0x20: <atags_phys>
-/// 0x24: <entry_phys>
-/// ```
-pub fn build_arm_kexec_shim(mach_type: u32, atags_phys: u32, entry_phys: u32) -> [u8; ARM_SHIM_BYTES] {
-    let words: [u32; 10] = [
-        0xe3a0_0000, // mov r0, #0
-        0xe59f_1010, // ldr r1, [pc, #16] -> 0x1c
-        0xe59f_2010, // ldr r2, [pc, #16] -> 0x20
-        0xee07_0f15, // mcr p15, 0, r0, cr7, cr5, {0} (ICIALLU)
-        0xf57f_f04f, // dsb sy
-        0xf57f_f06f, // isb sy
-        0xe59f_f004, // ldr pc, [pc, #4]  -> 0x24
-        mach_type,
-        atags_phys,
-        entry_phys,
-    ];
+/// The final 12 bytes (`[692..704]`) carry the parameterized `[mach_type, atags_phys, entry_phys]`
+/// literal pool words loaded by the final `ldr r1/r2/pc` jump instructions.
+pub fn build_arm_kexec_shim(
+    mach_type: u32,
+    atags_phys: u32,
+    entry_phys: u32,
+) -> [u8; ARM_SHIM_BYTES] {
+    const { assert!((ARM_SHIM_BODY_WORDS.len() + 3) * 4 == ARM_SHIM_BYTES) };
     let mut out = [0u8; ARM_SHIM_BYTES];
-    for (idx, word) in words.iter().enumerate() {
+    for (idx, word) in ARM_SHIM_BODY_WORDS.iter().enumerate() {
         out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_le_bytes());
     }
+    let tail_off = ARM_SHIM_BODY_WORDS.len() * 4;
+    out[tail_off..tail_off + 4].copy_from_slice(&mach_type.to_le_bytes());
+    out[tail_off + 4..tail_off + 8].copy_from_slice(&atags_phys.to_le_bytes());
+    out[tail_off + 8..tail_off + 12].copy_from_slice(&entry_phys.to_le_bytes());
     out
 }
 

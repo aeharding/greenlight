@@ -4554,29 +4554,66 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
         extract_stock_from_toob_bytes, plan_stock_kexec, validate_kexec_segments,
     };
 
-    // 1. Verify exact 40-byte ARMv7 shim opcodes assembled by arm-linux-gnueabihf-gcc
+    // 1. Verify exact 704-byte ARMv7 hardware-quiesce + register-fixup shim assembled from
+    //    board/mazda-gen1/kexec/kexec_stock_shim.S (fits easily in 4 KiB page @ 0x10003000)
     let shim = build_arm_kexec_shim(DEFAULT_STOCK_MACH_TYPE, PHYS_ATAGS_ADDR, PHYS_STOCK_ZIMAGE);
     assert_eq!(shim.len(), ARM_SHIM_BYTES);
+    assert_eq!(shim.len(), 704);
+    assert!(shim.len() <= KEXEC_PAGE_SIZE);
     let shim_words: Vec<u32> = shim
         .as_chunks::<4>()
         .0
         .iter()
         .map(|c| u32::from_le_bytes(*c))
         .collect();
+    assert_eq!(shim_words[0], 0xf10c_00c0, "must start with cpsid if");
+    // Final jump sequence before uart_tag/literal pool (words 149..157)
     assert_eq!(
-        shim_words,
-        vec![
+        &shim_words[149..157],
+        &[
             0xe3a0_0000, // mov r0, #0
-            0xe59f_1010, // ldr r1, [pc, #16] -> 0x1c
-            0xe59f_2010, // ldr r2, [pc, #16] -> 0x20
             0xee07_0f15, // mcr p15, 0, r0, cr7, cr5, {0} (ICIALLU)
+            0xee07_0fd5, // mcr p15, 0, r0, cr7, cr5, {6} (BPIALL)
             0xf57f_f04f, // dsb sy
             0xf57f_f06f, // isb sy
-            0xe59f_f004, // ldr pc, [pc, #4]  -> 0x24
-            0x0000_0efd, // MACH_TYPE_MX6Q_ARM2 (3837)
-            0x1000_0100, // IBC ATAGS physical base
-            0x1000_8000, // Stock zImage entry
+            0xe59f_1044, // ldr r1, [pc, #68] -> lit_mach
+            0xe59f_2044, // ldr r2, [pc, #68] -> lit_atags
+            0xe59f_f044, // ldr pc, [pc, #68] -> lit_entry
         ]
+    );
+    // All critical i.MX6Q quiesce MMIO bases & masks present in literal pool
+    for expected_lit in [
+        0x020a_4000u32, // GPIO3 (DO_WDI_DISABLE)
+        0x020c_4000,    // CCM (CCGR1/3/5/6)
+        0x0218_4000,    // USB OTG/H1
+        0x020e_c000,    // SDMA
+        0x020d_8000,    // SRC_SCR (IPU1/2 + GPU/VPU reset)
+        0x0000_1008,    // SW_IPU1_RST | SW_IPU2_RST
+        0x020c_8140,    // ANATOP_REG_CORE (VDDPU check)
+        0x00a0_1000,    // GIC_DIST
+        0x00a0_0100,    // GIC_CPU
+        0x021e_8000,    // UART2
+    ] {
+        assert!(
+            shim_words.contains(&expected_lit),
+            "missing MMIO literal 0x{expected_lit:08x} in quiesce shim"
+        );
+    }
+    // Parameterized 3-word tail matches inputs exactly (verify custom params too!)
+    assert_eq!(
+        &shim_words[shim_words.len() - 3..],
+        &[0x0000_0efd, 0x1000_0100, 0x1000_8000]
+    );
+    let custom_shim = build_arm_kexec_shim(0x1234, 0x2000_0100, 0x2000_8000);
+    let custom_words: Vec<u32> = custom_shim
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(
+        &custom_words[custom_words.len() - 3..],
+        &[0x1234, 0x2000_0100, 0x2000_8000]
     );
 
     // 2. Verify exact IBC 1.68.21 ATAGS page layout (zeroed 0..0x100, exact tags @ 0x100)
