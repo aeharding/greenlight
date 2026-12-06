@@ -690,6 +690,10 @@ impl<H: AudioHardware> AudioDspRouter<H> {
                 self.set_mic_power(enabled)?;
                 Ok(None)
             }
+            AudioCommand::SetEqParam { .. } => Err(HalError(
+                "AudioCommand::SetEqParam must be routed through MazdaBoseEqController / MazdaGen1Hal"
+                    .into(),
+            )),
         }
     }
 

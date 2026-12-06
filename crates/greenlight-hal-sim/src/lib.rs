@@ -149,6 +149,7 @@ pub struct SimHal {
     pub muted: bool,
     pub audio_focus: Option<AudioStream>,
     pub mic_power: bool,
+    pub audio_eq: HashMap<AudioEqParam, i8>,
     pub brightness: u16,
     saved_brightness_before_reverse: Option<u16>,
     pub night_mode: bool,
@@ -174,17 +175,38 @@ impl SimHal {
     /// Maximum HUD history entries retained to prevent unbounded growth in long soak tests.
     pub const MAX_HUD_HISTORY: usize = 1024;
 
+    /// Default full-featured desktop simulator capabilities (all EQ, HUD, and BCM settings verified).
+    pub fn default_capabilities() -> HalCapabilities {
+        HalCapabilities {
+            board_id: "sim-desktop-v1".into(),
+            has_backup_camera: true,
+            has_mfi_coprocessor: false,
+            has_hud: true,
+            has_commander_knob: true,
+            display_width: 800,
+            display_height: 480,
+            hud_support: CapabilitySupport::Verified,
+            hud_live_tx_enabled: true,
+            supported_audio_eq: AudioEqParam::ALL
+                .iter()
+                .map(|&p| p.descriptor(CapabilitySupport::Verified, true))
+                .collect(),
+            supported_vehicle_settings: VehicleSettingKey::ALL
+                .iter()
+                .map(|&k| k.descriptor(CapabilitySupport::Verified, true))
+                .collect(),
+        }
+    }
+
     pub fn new() -> Self {
+        Self::with_capabilities(Self::default_capabilities())
+    }
+
+    /// Create a desktop simulator constrained to a specific vehicle trim's [`HalCapabilities`]
+    /// (e.g. non-Bose `StandardLine`, no ADD HUD, or bench-default Mazda Gen-1).
+    pub fn with_capabilities(caps: HalCapabilities) -> Self {
         Self {
-            caps: HalCapabilities {
-                board_id: "sim-desktop-v1".into(),
-                has_backup_camera: true,
-                has_mfi_coprocessor: false,
-                has_hud: true,
-                has_commander_knob: true,
-                display_width: 800,
-                display_height: 480,
-            },
+            caps,
             events: VecDeque::new(),
             power_hold: false,
             normal_mode: false,
@@ -197,6 +219,7 @@ impl SimHal {
             muted: false,
             audio_focus: Some(AudioStream::Media),
             mic_power: false,
+            audio_eq: HashMap::new(),
             brightness: 5000,
             saved_brightness_before_reverse: None,
             night_mode: false,
@@ -207,6 +230,14 @@ impl SimHal {
             hud_history: VecDeque::new(),
             command_log: VecDeque::new(),
         }
+    }
+
+    /// Read current simulated value for an EQ/DSP control (falling back to its neutral default).
+    pub fn audio_eq_value(&self, param: AudioEqParam) -> i8 {
+        self.audio_eq
+            .get(&param)
+            .copied()
+            .unwrap_or_else(|| param.default_value())
     }
 
     pub fn inject(&mut self, event: CarEvent) {
@@ -339,6 +370,23 @@ impl CarHal for SimHal {
                 self.test_pattern = enabled;
             }
             CarCommand::Hud(hud) => {
+                if matches!(
+                    hud,
+                    HudCommand::SetNavGuidance { active: true, .. }
+                        | HudCommand::SetHudBrightness { .. }
+                ) {
+                    if !self.caps.has_hud || !self.caps.hud_support.is_supported() {
+                        return Err(HalError(
+                            "Active Driving Display (ADD HUD) unsupported by simulated trim".into(),
+                        ));
+                    }
+                    if self.reverse_engaged {
+                        return Err(HalError(
+                            "FMVSS 111: HUD guidance/brightness inhibited while Reverse is engaged"
+                                .into(),
+                        ));
+                    }
+                }
                 if self.hud_history.len() >= Self::MAX_HUD_HISTORY {
                     self.hud_history.pop_front();
                 }
@@ -371,6 +419,20 @@ impl CarHal for SimHal {
             }
             CarCommand::Audio(AudioCommand::SetMicPower { enabled }) => {
                 self.mic_power = enabled;
+            }
+            CarCommand::Audio(AudioCommand::SetEqParam { param, value }) => {
+                if !self.caps.audio_eq_support(param).is_supported() {
+                    return Err(HalError(format!(
+                        "audio EQ parameter '{}' unsupported by simulated trim",
+                        param.as_str()
+                    )));
+                }
+                let clamped = param.clamp(value);
+                self.audio_eq.insert(param, clamped);
+                self.inject(CarEvent::Audio(AudioEvent::EqParamChanged {
+                    param,
+                    value: clamped,
+                }));
             }
             CarCommand::Tuner(TunerCommand::SetFrequency { band, freq_khz }) => {
                 self.tuner_band = band;
@@ -420,6 +482,19 @@ impl CarHal for SimHal {
                 }));
             }
             CarCommand::VehicleSetting(VehicleSettingCommand::Set { key, value }) => {
+                if self.reverse_engaged {
+                    return Err(HalError(
+                        "FMVSS 111: vehicle setting mutation inhibited while Reverse is engaged"
+                            .into(),
+                    ));
+                }
+                if !self.caps.vehicle_setting_support(key).is_supported() {
+                    return Err(HalError(format!(
+                        "vehicle setting '{}' unsupported by simulated trim",
+                        key.as_str()
+                    )));
+                }
+                key.validate_value(&value)?;
                 self.vehicle_settings.insert(key, value.clone());
                 self.inject(CarEvent::VehicleSetting(VehicleSettingEvent::Changed {
                     key,

@@ -500,13 +500,7 @@ pub struct VehiclePreferences {
 
 impl VehiclePreferences {
     pub fn key_name(key: VehicleSettingKey) -> &'static str {
-        match key {
-            VehicleSettingKey::WalkAwayLock => "walk_away_lock",
-            VehicleSettingKey::ThreeBlinkTurnSignal => "three_blink_turn_signal",
-            VehicleSettingKey::AutoHeadlightSensitivity => "auto_headlight_sensitivity",
-            VehicleSettingKey::HudHeight => "hud_height",
-            VehicleSettingKey::InteriorLightTimeoutSec => "interior_light_timeout_sec",
-        }
+        key.as_str()
     }
 
     pub fn set(&mut self, key: VehicleSettingKey, value: VehicleSettingValue) {

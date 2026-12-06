@@ -59,6 +59,66 @@ pub enum HalMessage {
     Command(CarCommand),
 }
 
+/// Readiness / verification tier for an optional vehicle capability (Kodo Rule 05 + `AGENTS.md` §4).
+///
+/// Kodo's default production UI MUST only render controls reporting [`CapabilitySupport::Verified`],
+/// guaranteeing zero dead or phantom controls across vehicle trims (e.g. non-Bose, non-HUD, or
+/// unverified buses).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CapabilitySupport {
+    /// Hardware present, protocol verified, and live bus/HAL path active.
+    Verified,
+    /// Controller/encoder exists, but live vehicle-bus TX is opt-in experimental or awaiting
+    /// stock-firmware / live-vehicle verification. Hidden in default production UI.
+    OptInExperimental,
+    /// Hardware absent on this vehicle trim or not supported by this board port.
+    #[default]
+    Unsupported,
+}
+
+impl CapabilitySupport {
+    pub const fn is_verified(self) -> bool {
+        matches!(self, Self::Verified)
+    }
+
+    pub const fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+}
+
+/// Metadata descriptor for one discoverable hardware EQ/DSP control (`car.audio`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioEqDescriptor {
+    pub param: AudioEqParam,
+    pub support: CapabilitySupport,
+    pub min_value: i8,
+    pub max_value: i8,
+    pub default_value: i8,
+    pub is_bool: bool,
+    /// True when live hardware/bus TX for this control is currently enabled on this HAL.
+    #[serde(default)]
+    pub live_tx_enabled: bool,
+}
+
+/// Allowed value domain for an OEM vehicle setting (`car.vehicle_settings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SettingValueSpec {
+    Bool,
+    IntRange { min: i32, max: i32 },
+}
+
+/// Metadata descriptor for one discoverable OEM BCM/HUD vehicle setting (`car.vehicle_settings`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VehicleSettingDescriptor {
+    pub key: VehicleSettingKey,
+    pub support: CapabilitySupport,
+    pub value_spec: SettingValueSpec,
+    pub default_value: VehicleSettingValue,
+    /// True when live vehicle-bus TX for this setting is currently enabled on this HAL.
+    #[serde(default)]
+    pub live_tx_enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HalCapabilities {
     pub board_id: String,
@@ -68,6 +128,74 @@ pub struct HalCapabilities {
     pub has_commander_knob: bool,
     pub display_width: u16,
     pub display_height: u16,
+    /// Verification/readiness tier of `car.hud` (Active Driving Display).
+    #[serde(default)]
+    pub hud_support: CapabilitySupport,
+    /// True when live vehicle-bus TX for `car.hud` is currently enabled.
+    #[serde(default)]
+    pub hud_live_tx_enabled: bool,
+    /// Discoverable hardware amplifier EQ/DSP controls (`car.audio`).
+    #[serde(default)]
+    pub supported_audio_eq: Vec<AudioEqDescriptor>,
+    /// Discoverable OEM BCM / ADD HUD vehicle settings (`car.vehicle_settings`).
+    #[serde(default)]
+    pub supported_vehicle_settings: Vec<VehicleSettingDescriptor>,
+}
+
+impl HalCapabilities {
+    /// True only when ADD HUD hardware is present AND its live HAL path is verified.
+    pub fn supports_verified_hud(&self) -> bool {
+        self.has_hud && self.hud_support.is_verified()
+    }
+
+    pub fn audio_eq_descriptor(&self, param: AudioEqParam) -> Option<&AudioEqDescriptor> {
+        self.supported_audio_eq.iter().find(|d| d.param == param)
+    }
+
+    pub fn audio_eq_support(&self, param: AudioEqParam) -> CapabilitySupport {
+        self.audio_eq_descriptor(param)
+            .map_or(CapabilitySupport::Unsupported, |d| d.support)
+    }
+
+    pub fn vehicle_setting_descriptor(
+        &self,
+        key: VehicleSettingKey,
+    ) -> Option<&VehicleSettingDescriptor> {
+        self.supported_vehicle_settings.iter().find(|d| d.key == key)
+    }
+
+    pub fn vehicle_setting_support(&self, key: VehicleSettingKey) -> CapabilitySupport {
+        self.vehicle_setting_descriptor(key)
+            .map_or(CapabilitySupport::Unsupported, |d| d.support)
+    }
+
+    /// Kodo Rule 05 filter: returns ONLY verified hardware EQ controls safe to display by default.
+    pub fn visible_audio_eq(&self) -> impl Iterator<Item = &AudioEqDescriptor> {
+        self.supported_audio_eq
+            .iter()
+            .filter(|d| d.support.is_verified())
+    }
+
+    /// Kodo Rule 05 filter: returns ONLY verified OEM vehicle settings safe to display by default.
+    pub fn visible_vehicle_settings(&self) -> impl Iterator<Item = &VehicleSettingDescriptor> {
+        self.supported_vehicle_settings
+            .iter()
+            .filter(|d| d.support.is_verified())
+    }
+
+    /// Developer/opt-in filter: returns experimental EQ controls with live bus TX explicitly enabled.
+    pub fn experimental_audio_eq(&self) -> impl Iterator<Item = &AudioEqDescriptor> {
+        self.supported_audio_eq
+            .iter()
+            .filter(|d| d.support == CapabilitySupport::OptInExperimental && d.live_tx_enabled)
+    }
+
+    /// Developer/opt-in filter: returns experimental vehicle settings with live bus TX explicitly enabled.
+    pub fn experimental_vehicle_settings(&self) -> impl Iterator<Item = &VehicleSettingDescriptor> {
+        self.supported_vehicle_settings
+            .iter()
+            .filter(|d| d.support == CapabilitySupport::OptInExperimental && d.live_tx_enabled)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,9 +417,126 @@ pub struct AudioRoutingState {
     pub mic_enabled: bool,
 }
 
+/// Hardware amplifier / DSP equalizer & sound-processing parameter (`car.audio`).
+///
+/// Mapped on Mazda Connect Gen-1 to binary-verified stock `VBS_AM` VIP SPI MsgID `0x0189`
+/// (`libjcimod_am.so @ 0x4644`): `0x2C` Bass, `0x2E` Treble, `0x30` Fader, `0x32` Balance,
+/// `0x34` Speed Volume (ALC/ASL), `0x83` Bose Centerpoint, `0x84` Bose AudioPilot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AudioEqParam {
+    /// Bass tone (`-6..=+6`, neutral `0`).
+    Bass,
+    /// Treble tone (`-6..=+6`, neutral `0`).
+    Treble,
+    /// Front/rear speaker fade (`-8..=+8`, neutral `0`; negative = rear, positive = front).
+    Fade,
+    /// Left/right speaker balance (`-8..=+8`, neutral `0`; negative = left, positive = right).
+    Balance,
+    /// Speed-compensated volume / Automatic Level Control (`0..=7`, `0` = off).
+    SpeedVolume,
+    /// Bose Centerpoint surround processing (`0` = off, `1` = on; Bose amp trims only).
+    Centerpoint,
+    /// Bose AudioPilot ambient noise compensation (`0` = off, `1` = on; Bose amp trims only).
+    AudioPilot,
+}
+
+impl AudioEqParam {
+    pub const ALL: [Self; 7] = [
+        Self::Bass,
+        Self::Treble,
+        Self::Fade,
+        Self::Balance,
+        Self::SpeedVolume,
+        Self::Centerpoint,
+        Self::AudioPilot,
+    ];
+
+    pub const fn min_value(self) -> i8 {
+        match self {
+            Self::Bass | Self::Treble => -6,
+            Self::Fade | Self::Balance => -8,
+            Self::SpeedVolume | Self::Centerpoint | Self::AudioPilot => 0,
+        }
+    }
+
+    pub const fn max_value(self) -> i8 {
+        match self {
+            Self::Bass | Self::Treble => 6,
+            Self::Fade | Self::Balance => 8,
+            Self::SpeedVolume => 7,
+            Self::Centerpoint | Self::AudioPilot => 1,
+        }
+    }
+
+    pub const fn default_value(self) -> i8 {
+        0
+    }
+
+    pub const fn is_bool(self) -> bool {
+        matches!(self, Self::Centerpoint | Self::AudioPilot)
+    }
+
+    pub const fn is_bose_only(self) -> bool {
+        matches!(self, Self::Centerpoint | Self::AudioPilot)
+    }
+
+    pub const fn clamp(self, value: i8) -> i8 {
+        let min = self.min_value();
+        let max = self.max_value();
+        if value < min {
+            min
+        } else if value > max {
+            max
+        } else {
+            value
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bass => "bass",
+            Self::Treble => "treble",
+            Self::Fade => "fade",
+            Self::Balance => "balance",
+            Self::SpeedVolume => "speed_volume",
+            Self::Centerpoint => "centerpoint",
+            Self::AudioPilot => "audiopilot",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bass => "Bass",
+            Self::Treble => "Treble",
+            Self::Fade => "Fade",
+            Self::Balance => "Balance",
+            Self::SpeedVolume => "Speed Volume",
+            Self::Centerpoint => "Centerpoint",
+            Self::AudioPilot => "AudioPilot",
+        }
+    }
+
+    pub const fn descriptor(
+        self,
+        support: CapabilitySupport,
+        live_tx_enabled: bool,
+    ) -> AudioEqDescriptor {
+        AudioEqDescriptor {
+            param: self,
+            support,
+            min_value: self.min_value(),
+            max_value: self.max_value(),
+            default_value: self.default_value(),
+            is_bool: self.is_bool(),
+            live_tx_enabled,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioEvent {
     VolumeChanged { level: u8, max: u8, muted: bool },
+    EqParamChanged { param: AudioEqParam, value: i8 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +546,7 @@ pub enum AudioCommand {
     SetVolume { level: u8 },
     SetMute { muted: bool },
     SetMicPower { enabled: bool },
+    SetEqParam { param: AudioEqParam, value: i8 },
 }
 
 // ── 6. car.vehicle ───────────────────────────────────────────────────────────
@@ -509,6 +755,129 @@ pub enum VehicleSettingKey {
     AutoHeadlightSensitivity,
     HudHeight,
     InteriorLightTimeoutSec,
+    AutoRelockTimeSec,
+    RainSensingWipers,
+    DoorLockMode,
+    HudBrightness,
+    HudTilt,
+}
+
+impl VehicleSettingKey {
+    pub const ALL: [Self; 10] = [
+        Self::WalkAwayLock,
+        Self::ThreeBlinkTurnSignal,
+        Self::AutoHeadlightSensitivity,
+        Self::InteriorLightTimeoutSec,
+        Self::AutoRelockTimeSec,
+        Self::RainSensingWipers,
+        Self::DoorLockMode,
+        Self::HudHeight,
+        Self::HudBrightness,
+        Self::HudTilt,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WalkAwayLock => "walk_away_lock",
+            Self::ThreeBlinkTurnSignal => "three_blink_turn_signal",
+            Self::AutoHeadlightSensitivity => "auto_headlight_sensitivity",
+            Self::HudHeight => "hud_height",
+            Self::InteriorLightTimeoutSec => "interior_light_timeout_sec",
+            Self::AutoRelockTimeSec => "auto_relock_time_sec",
+            Self::RainSensingWipers => "rain_sensing_wipers",
+            Self::DoorLockMode => "door_lock_mode",
+            Self::HudBrightness => "hud_brightness",
+            Self::HudTilt => "hud_tilt",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WalkAwayLock => "Walk-Away Lock",
+            Self::ThreeBlinkTurnSignal => "Three-Blink Turn Signal",
+            Self::AutoHeadlightSensitivity => "Auto Headlight Sensitivity",
+            Self::HudHeight => "HUD Height",
+            Self::InteriorLightTimeoutSec => "Interior Light Timeout",
+            Self::AutoRelockTimeSec => "Auto Relock Time",
+            Self::RainSensingWipers => "Rain-Sensing Wipers",
+            Self::DoorLockMode => "Auto Door Lock Mode",
+            Self::HudBrightness => "HUD Brightness",
+            Self::HudTilt => "HUD Tilt",
+        }
+    }
+
+    /// True for settings that physically require an Active Driving Display (ADD HUD).
+    pub const fn requires_hud(self) -> bool {
+        matches!(self, Self::HudHeight | Self::HudBrightness | Self::HudTilt)
+    }
+
+    pub const fn value_spec(self) -> SettingValueSpec {
+        match self {
+            Self::WalkAwayLock | Self::ThreeBlinkTurnSignal | Self::RainSensingWipers => {
+                SettingValueSpec::Bool
+            }
+            Self::AutoHeadlightSensitivity => SettingValueSpec::IntRange { min: 1, max: 5 },
+            Self::InteriorLightTimeoutSec => SettingValueSpec::IntRange { min: 0, max: 60 },
+            Self::AutoRelockTimeSec => SettingValueSpec::IntRange { min: 30, max: 90 },
+            Self::DoorLockMode => SettingValueSpec::IntRange { min: 0, max: 4 },
+            Self::HudHeight => SettingValueSpec::IntRange { min: -15, max: 15 },
+            Self::HudBrightness => SettingValueSpec::IntRange { min: -20, max: 20 },
+            Self::HudTilt => SettingValueSpec::IntRange { min: -5, max: 5 },
+        }
+    }
+
+    pub const fn default_value(self) -> VehicleSettingValue {
+        match self {
+            Self::WalkAwayLock => VehicleSettingValue::Bool(false),
+            Self::ThreeBlinkTurnSignal | Self::RainSensingWipers => VehicleSettingValue::Bool(true),
+            Self::AutoHeadlightSensitivity => VehicleSettingValue::Int(3),
+            Self::InteriorLightTimeoutSec => VehicleSettingValue::Int(15),
+            Self::AutoRelockTimeSec => VehicleSettingValue::Int(60),
+            Self::DoorLockMode => VehicleSettingValue::Int(1),
+            Self::HudHeight | Self::HudBrightness | Self::HudTilt => VehicleSettingValue::Int(0),
+        }
+    }
+
+    /// Validate that `value` matches this key's expected type and inclusive bounds.
+    pub fn validate_value(self, value: &VehicleSettingValue) -> Result<(), HalError> {
+        match (self.value_spec(), value) {
+            (SettingValueSpec::Bool, VehicleSettingValue::Bool(_)) => Ok(()),
+            (SettingValueSpec::IntRange { min, max }, VehicleSettingValue::Int(v)) => {
+                if *v >= min && *v <= max {
+                    Ok(())
+                } else {
+                    Err(HalError(format!(
+                        "vehicle setting '{}' value {v} out of allowed range {min}..={max}",
+                        self.as_str()
+                    )))
+                }
+            }
+            (SettingValueSpec::Bool, VehicleSettingValue::Int(_)) => Err(HalError(format!(
+                "vehicle setting '{}' expects Bool, got Int",
+                self.as_str()
+            ))),
+            (SettingValueSpec::IntRange { .. }, VehicleSettingValue::Bool(_)) => {
+                Err(HalError(format!(
+                    "vehicle setting '{}' expects Int, got Bool",
+                    self.as_str()
+                )))
+            }
+        }
+    }
+
+    pub const fn descriptor(
+        self,
+        support: CapabilitySupport,
+        live_tx_enabled: bool,
+    ) -> VehicleSettingDescriptor {
+        VehicleSettingDescriptor {
+            key: self,
+            support,
+            value_spec: self.value_spec(),
+            default_value: self.default_value(),
+            live_tx_enabled,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -820,5 +1189,116 @@ mod tests {
         let json = serde_json::to_string(&rds).unwrap();
         let back: RdsMetadata = serde_json::from_str(&json).unwrap();
         assert_eq!(rds, back);
+    }
+
+    #[test]
+    fn capabilities_fail_closed_deserialization_and_kodo_rule05_filtering() {
+        // Legacy HalCapabilities JSON without new capability fields MUST default fail-closed.
+        let legacy_json = r#"{
+            "v": 1,
+            "ts_ms": 42,
+            "hello": {
+                "board_id": "legacy-board",
+                "has_backup_camera": true,
+                "has_mfi_coprocessor": true,
+                "has_hud": true,
+                "has_commander_knob": true,
+                "display_width": 800,
+                "display_height": 480
+            }
+        }"#;
+        let parsed = HalEnvelope::from_ndjson_line(legacy_json).unwrap();
+        let HalMessage::Hello(caps) = parsed.body else {
+            panic!("expected Hello message");
+        };
+        assert_eq!(caps.hud_support, CapabilitySupport::Unsupported);
+        assert!(!caps.hud_live_tx_enabled);
+        assert!(!caps.supports_verified_hud());
+        assert_eq!(caps.visible_audio_eq().count(), 0);
+        assert_eq!(caps.visible_vehicle_settings().count(), 0);
+
+        // Capability filtering exposes ONLY Verified items in visible_* iterators.
+        let rich = HalCapabilities {
+            board_id: "test-board".into(),
+            has_backup_camera: true,
+            has_mfi_coprocessor: true,
+            has_hud: true,
+            has_commander_knob: true,
+            display_width: 800,
+            display_height: 480,
+            hud_support: CapabilitySupport::OptInExperimental,
+            hud_live_tx_enabled: true,
+            supported_audio_eq: vec![
+                AudioEqParam::Bass.descriptor(CapabilitySupport::Verified, true),
+                AudioEqParam::Centerpoint.descriptor(CapabilitySupport::Unsupported, false),
+                AudioEqParam::SpeedVolume.descriptor(CapabilitySupport::OptInExperimental, true),
+            ],
+            supported_vehicle_settings: vec![
+                VehicleSettingKey::WalkAwayLock
+                    .descriptor(CapabilitySupport::OptInExperimental, true),
+                VehicleSettingKey::HudHeight.descriptor(CapabilitySupport::Unsupported, false),
+            ],
+        };
+        assert!(!rich.supports_verified_hud());
+        let visible_eq: Vec<_> = rich.visible_audio_eq().map(|d| d.param).collect();
+        assert_eq!(visible_eq, vec![AudioEqParam::Bass]);
+        let exp_eq: Vec<_> = rich.experimental_audio_eq().map(|d| d.param).collect();
+        assert_eq!(exp_eq, vec![AudioEqParam::SpeedVolume]);
+        assert_eq!(rich.visible_vehicle_settings().count(), 0);
+        let exp_settings: Vec<_> = rich.experimental_vehicle_settings().map(|d| d.key).collect();
+        assert_eq!(exp_settings, vec![VehicleSettingKey::WalkAwayLock]);
+    }
+
+    #[test]
+    fn audio_eq_and_vehicle_setting_validation_and_ndjson_roundtrip() {
+        for param in AudioEqParam::ALL {
+            assert!(param.min_value() <= param.default_value());
+            assert!(param.default_value() <= param.max_value());
+            assert_eq!(param.clamp(i8::MIN), param.min_value());
+            assert_eq!(param.clamp(i8::MAX), param.max_value());
+            assert!(!param.as_str().is_empty());
+            assert!(!param.label().is_empty());
+        }
+
+        for key in VehicleSettingKey::ALL {
+            assert!(key.validate_value(&key.default_value()).is_ok());
+            assert!(!key.as_str().is_empty());
+            assert!(!key.label().is_empty());
+        }
+        assert!(VehicleSettingKey::WalkAwayLock
+            .validate_value(&VehicleSettingValue::Int(1))
+            .is_err());
+        assert!(VehicleSettingKey::AutoHeadlightSensitivity
+            .validate_value(&VehicleSettingValue::Bool(true))
+            .is_err());
+        assert!(VehicleSettingKey::AutoHeadlightSensitivity
+            .validate_value(&VehicleSettingValue::Int(6))
+            .is_err());
+        assert!(VehicleSettingKey::HudHeight
+            .validate_value(&VehicleSettingValue::Int(-16))
+            .is_err());
+
+        let eq_cmd = HalEnvelope::command(
+            200,
+            CarCommand::Audio(AudioCommand::SetEqParam {
+                param: AudioEqParam::Centerpoint,
+                value: 1,
+            }),
+        );
+        assert_eq!(
+            HalEnvelope::from_ndjson_line(&eq_cmd.to_ndjson_line().unwrap()).unwrap(),
+            eq_cmd
+        );
+        let eq_ev = HalEnvelope::event(
+            201,
+            CarEvent::Audio(AudioEvent::EqParamChanged {
+                param: AudioEqParam::Bass,
+                value: -3,
+            }),
+        );
+        assert_eq!(
+            HalEnvelope::from_ndjson_line(&eq_ev.to_ndjson_line().unwrap()).unwrap(),
+            eq_ev
+        );
     }
 }
