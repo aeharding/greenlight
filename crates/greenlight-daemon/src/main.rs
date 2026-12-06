@@ -10,14 +10,13 @@
 
 mod health;
 mod kodo_host;
+mod media;
 mod reverse_gpio;
 mod subsystems;
 #[cfg(target_os = "linux")]
 mod display;
 #[cfg(target_os = "linux")]
 mod input;
-#[cfg(target_os = "linux")]
-mod media;
 #[cfg(target_os = "linux")]
 mod probe;
 #[cfg(target_os = "linux")]

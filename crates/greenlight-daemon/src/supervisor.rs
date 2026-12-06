@@ -839,7 +839,7 @@ pub fn run_cmu_supervisor() {
                         }
                         if matches!(v, ActiveView::CarPlay) && carplay_live {
                             if audio_player.is_playing() {
-                                audio_player.stop();
+                                audio_player.yield_to_projection();
                             }
                             input::send_carplay_hid(hid_sock.as_ref(), "M keyframe");
                         }
@@ -971,7 +971,7 @@ pub fn run_cmu_supervisor() {
                                         motion.trigger_transition();
                                         if matches!(active_view, ActiveView::CarPlay) && carplay_live {
                                             if audio_player.is_playing() {
-                                                audio_player.stop();
+                                                audio_player.yield_to_projection();
                                             }
                                             input::send_carplay_hid(hid_sock.as_ref(), "M keyframe");
                                         }
@@ -1113,7 +1113,7 @@ pub fn run_cmu_supervisor() {
                                         );
                                         if matches!(active_view, ActiveView::CarPlay) && carplay_live {
                                             if audio_player.is_playing() {
-                                                audio_player.stop();
+                                                audio_player.yield_to_projection();
                                             }
                                             input::send_carplay_hid(hid_sock.as_ref(), "M keyframe");
                                         }
@@ -1782,7 +1782,9 @@ fn run_kodo_gles_compositor_loop(
 
     let mut continuity_ipc = ContinuityIpcBridge::bind_default();
     let mut audio_player = UsbAudioPlayer::new();
-    let mut usb_paused_path: Option<String> = None;
+    let mut last_usb_lib_gen = 0u64;
+    let mut last_usb_duck_db = u8::MAX;
+    let mut last_usb_rms_bits: Option<u32> = None;
     let ui_rec = FlightEmitter::new("daemon");
 
     let mut last_frame = Instant::now();
@@ -1894,11 +1896,26 @@ fn run_kodo_gles_compositor_loop(
             .map(|h| h.magic == projection_shm::PROJECTION_MAGIC && h.active == 1 && h.frame_seq > 0)
             .unwrap_or(false);
 
+        if let Some((lib_gen, tracks)) = media::cached_usb_library_if_newer(last_usb_lib_gen) {
+            last_usb_lib_gen = lib_gen;
+            audio_player.load_tracks(tracks);
+        }
         let (audio_playing, audio_progress) = audio_player.poll();
+        let usb_rms = audio_player.live_rms();
+        let usb_rms_bits = usb_rms.map(f32::to_bits);
+        if usb_rms_bits != last_usb_rms_bits {
+            last_usb_rms_bits = usb_rms_bits;
+            engine.handle_input(KodoInput::ExternalAudioRms(usb_rms), now_s);
+        }
 
         // 4. Advance 60 Hz subsystem timers (2-stage 800 ms LVDS ramp + scrim, 600 ms Home long-press,
         //    45 ms AC Home release, 1 Hz CallTimerTracker -> Kodo (400, 34), AudioDspRouter latch)
         let bl_state = subsys.tick(now_ms, &mut engine, now_s);
+        let duck_db = subsys.audio.duck_attenuation_db();
+        if duck_db != last_usb_duck_db {
+            last_usb_duck_db = duck_db;
+            audio_player.set_polite_duck_db(duck_db);
+        }
         display_sleeping.store(subsys.is_display_sleeping_or_fading(), Ordering::Release);
         if bl_state.hardware_level != last_ui_brightness {
             last_ui_brightness = bl_state.hardware_level;
@@ -2015,8 +2032,7 @@ fn run_kodo_gles_compositor_loop(
                 }
                 UiEvent::SetRadioMode(on) => {
                     if on && audio_player.is_playing() {
-                        audio_player.stop();
-                        usb_paused_path = None;
+                        audio_player.yield_to_projection();
                     }
                     apply_radio_mode_to_kodo(&mut engine, on, now_s);
                     subsys.sync_local_screen_owner(engine.frame().screen, now_ms, &mut engine, now_s);
@@ -2045,8 +2061,7 @@ fn run_kodo_gles_compositor_loop(
                     );
                     if now_cp {
                         if audio_player.is_playing() {
-                            audio_player.stop();
-                            usb_paused_path = None;
+                            audio_player.yield_to_projection();
                         }
                         input::send_carplay_hid(hid_sock.as_ref(), "M keyframe");
                     }
@@ -2141,22 +2156,14 @@ fn run_kodo_gles_compositor_loop(
             match action {
                 KodoAction::UsbSetPlaying(play) => {
                     if play {
-                        let idx = engine.frame().usb_idx;
-                        if let Some(path) = media::cached_usb_track_path(idx) {
-                            audio_player.play(&path);
-                            usb_paused_path = None;
-                        }
+                        audio_player.play_index(engine.frame().usb_idx);
                     } else if audio_player.is_playing() {
-                        audio_player.stop();
-                        usb_paused_path = None;
+                        audio_player.pause();
                         println!("GREENLIGHT_AUDIO_PAUSE");
                     }
                 }
                 KodoAction::UsbSelectTrack(idx) if audio_player.is_playing() => {
-                    if let Some(path) = media::cached_usb_track_path(idx) {
-                        audio_player.play(&path);
-                        usb_paused_path = None;
-                    }
+                    audio_player.play_index(idx);
                 }
                 _ => {}
             }
@@ -2191,23 +2198,13 @@ fn run_kodo_gles_compositor_loop(
                     input::send_carplay_hid(hid_sock.as_ref(), "M keyframe");
                 }
                 DaemonDirective::StopNativeUsbAudio => {
-                    if audio_player.is_playing() {
-                        audio_player.stop();
-                    }
-                    usb_paused_path = None;
+                    audio_player.yield_to_projection();
                 }
                 DaemonDirective::PauseNativeUsbAudio => {
-                    if let Some(path) = audio_player.current_path().map(str::to_owned) {
-                        usb_paused_path = Some(path);
-                        audio_player.stop();
-                    }
+                    audio_player.on_transient_focus_lost();
                 }
                 DaemonDirective::ResumeNativeUsbAudio => {
-                    if let Some(path) = usb_paused_path.take()
-                        && !audio_player.is_playing()
-                    {
-                        audio_player.play(&path);
-                    }
+                    audio_player.on_transient_focus_regained();
                 }
                 DaemonDirective::ForwardToKodo(hk) => {
                     engine.handle_input(KodoInput::KeyPress(hk), now_s);
@@ -2220,6 +2217,9 @@ fn run_kodo_gles_compositor_loop(
             }
         }
         while let Some(cmd) = subsys.pop_hal_cmd() {
+            emit_hal_command(ts_ms, cmd);
+        }
+        for cmd in audio_player.drain_hal_commands() {
             emit_hal_command(ts_ms, cmd);
         }
         if let Ok(mut txq) = vip_tx_queue.lock() {

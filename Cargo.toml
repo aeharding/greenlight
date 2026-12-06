@@ -33,6 +33,7 @@ greenlight-hal-mazda-gen1 = { path = "crates/greenlight-hal-mazda-gen1" }
 greenlight-compositor = { path = "crates/greenlight-compositor" }
 greenlight-kodo = { path = "crates/greenlight-kodo" }
 greenlight-carplay = { path = "crates/greenlight-carplay" }
+greenlight-media = { path = "crates/greenlight-media" }
 greenlight-recorder = { path = "crates/greenlight-recorder" }
 
 [profile.release]

@@ -80,7 +80,7 @@ fi
 # ---------------------------------------------------------------------------
 # 1. Zero-Brick DTS Hardware Locks (ecspi1, gpmi, usdhc3, ocotp, gpu_vg)
 # ---------------------------------------------------------------------------
-echo "[1/6] Zero-Brick DTS hardware locks"
+echo "[1/7] Zero-Brick DTS hardware locks"
 DTS_FILE="${ROOT_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts"
 if [[ ! -f "${DTS_FILE}" ]]; then
   fail "Missing DTS file: ${DTS_FILE}"
@@ -255,7 +255,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2. Zero-Brick Kernel Config Locks (ALL 13 mandatory lock-offs in kernel.fragment)
 # ---------------------------------------------------------------------------
-echo "[2/6] Zero-Brick kernel.fragment locks (all 13 mandatory symbols)"
+echo "[2/7] Zero-Brick kernel.fragment locks (all 13 mandatory symbols)"
 KFRAG="${ROOT_DIR}/board/mazda-gen1/kernel.fragment"
 if [[ ! -f "${KFRAG}" ]]; then
   fail "Missing kernel fragment: ${KFRAG}"
@@ -300,7 +300,7 @@ fi
 # ---------------------------------------------------------------------------
 # 3. GLSL ES 1.00 / Vivante GC2000 Static Hygiene
 # ---------------------------------------------------------------------------
-echo "[3/6] GLSL ES 1.00 / Vivante GC2000 shader hygiene"
+echo "[3/7] GLSL ES 1.00 / Vivante GC2000 shader hygiene"
 SHADER_CANDIDATES=()
 SHADER_SCAN_DIRS=("${ROOT_DIR}/crates")
 [[ -d "${ROOT_DIR}/tools" ]] && SHADER_SCAN_DIRS+=("${ROOT_DIR}/tools")
@@ -619,7 +619,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Strict Zero Hardcoded /dev/dri/card0 & Zero Layer-2 /dev/mem
 # ---------------------------------------------------------------------------
-echo "[4/6] Strict DRM node discovery (zero /dev/dri/card0) & zero Layer-2 /dev/mem"
+echo "[4/7] Strict DRM node discovery (zero /dev/dri/card0) & zero Layer-2 /dev/mem"
 CARD0_HITS=0
 DEVMEM_HITS=0
 SRC_SCANNED=0
@@ -745,7 +745,7 @@ else
   done <<< "${SRC_LIST}"
 
   if [[ ${SRC_SCANNED} -eq 0 ]]; then
-    fail "Fail-closed: 0 production source files scanned in [4/6]"
+    fail "Fail-closed: 0 production source files scanned in [4/7]"
   else
     if [[ ${CARD0_HITS} -eq 0 ]]; then
       pass "Zero hardcoded /dev/dri/card0 call sites across ${SRC_SCANNED} production source file(s)"
@@ -759,7 +759,7 @@ fi
 # ---------------------------------------------------------------------------
 # 5. Strict 2-Layer Car HAL Boundary (No Layer-2 Crate Depends on Any Board HAL)
 # ---------------------------------------------------------------------------
-echo "[5/6] Strict 2-layer HAL boundary"
+echo "[5/7] Strict 2-layer HAL boundary"
 HAL_BOUNDARY_BAD=0
 LAYER2_MANIFESTS_SCANNED=0
 
@@ -812,7 +812,7 @@ else
 fi
 
 if [[ ${LAYER2_MANIFESTS_SCANNED} -eq 0 ]]; then
-  fail "Fail-closed: 0 Layer-2 crate manifests scanned in [5/6]"
+  fail "Fail-closed: 0 Layer-2 crate manifests scanned in [5/7]"
 elif [[ ${HAL_BOUNDARY_BAD} -eq 0 ]]; then
   pass "All ${LAYER2_MANIFESTS_SCANNED} Layer-2 crate manifest(s) stay cleanly decoupled from board-specific HAL crates"
 fi
@@ -820,7 +820,7 @@ fi
 # ---------------------------------------------------------------------------
 # 6. Licensing & Clean-Room Hygiene (Zero Proprietary CarPlay / Firmware Blobs)
 # ---------------------------------------------------------------------------
-echo "[6/6] Licensing & clean-room hygiene"
+echo "[6/7] Licensing & clean-room hygiene"
 PROP_HITS=0
 
 BAD_FILES="$(find "${ROOT_DIR}" \
@@ -871,6 +871,87 @@ done
 
 if [[ ${PROP_HITS} -eq 0 ]]; then
   pass "Zero vendored proprietary CarPlay stacks or NXP/TI firmware blobs across manifests & tree"
+fi
+
+# ---------------------------------------------------------------------------
+# 7. Public-Repo Privacy Guard (Zero personal home paths, private lab hostnames/IPs)
+# ---------------------------------------------------------------------------
+echo "[7/7] Public-repo privacy guard (zero personal paths, private hostnames, or lab IPs)"
+PRIVACY_HITS=0
+PRIVACY_FILES_SCANNED=0
+
+# Construct regexes without literal forbidden strings so this script itself is scanned with
+# ZERO file exemptions!
+PRIV_RE_MAC_HOME='(^|[^A-Za-z0-9_])/'Users'/[A-Za-z0-9._-]+'
+PRIV_RE_HOME_ARPA='(^|[^A-Za-z0-9_-])([A-Za-z0-9._-]+[.]home[.]arpa|home[.]arpa)([^A-Za-z0-9_-]|$)'
+PRIV_RE_LAB_IP='(^|[^0-9.])10[.]94[.]([0-9]{1,3}|[*])([.]([0-9]{1,3}|[*]))?([^0-9.]|$)'
+
+PRIVACY_FILES=()
+if command -v git >/dev/null 2>&1 && git -C "${ROOT_DIR}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  # Scan every tracked file AND every non-gitignored untracked file in the worktree.
+  while IFS= read -r -d '' rel_path; do
+    [[ -z "${rel_path}" ]] && continue
+    full_path="${ROOT_DIR}/${rel_path}"
+    if [[ -f "${full_path}" && ! -L "${full_path}" ]]; then
+      PRIVACY_FILES+=("${full_path}")
+    fi
+  done < <(git -C "${ROOT_DIR}" ls-files -z --cached --others --exclude-standard)
+else
+  # Non-git fallback (used by synthetic --root fixture tests): scan all regular non-symlink files.
+  while IFS= read -r -d '' full_path; do
+    [[ -z "${full_path}" ]] && continue
+    if [[ -f "${full_path}" && ! -L "${full_path}" ]]; then
+      PRIVACY_FILES+=("${full_path}")
+    fi
+  done < <(find "${ROOT_DIR}" \
+    \( -path "${ROOT_DIR}/.git" -o -path "${ROOT_DIR}/target" -o -path "*/target" \
+       -o -path "${ROOT_DIR}/dist" -o -path "${ROOT_DIR}/build" \) -prune -o \
+    -type f -print0)
+fi
+
+PRIVACY_FILES_SCANNED=${#PRIVACY_FILES[@]}
+if [[ ${PRIVACY_FILES_SCANNED} -eq 0 ]]; then
+  fail "Fail-closed: 0 repository files scanned in [7/7]"
+else
+  scan_privacy_batch() {
+    local label="$1"
+    local grep_flags="$2"
+    local pattern="$3"
+    shift 3
+    local matches=""
+    local rc=0
+    matches="$(grep ${grep_flags} -- "${pattern}" "$@")" || rc=$?
+    if [[ ${rc} -gt 1 ]]; then
+      fail "Fail-closed: privacy guard grep failed (exit ${rc}) while scanning for ${label}"
+      PRIVACY_HITS=$((PRIVACY_HITS + 1))
+      return
+    fi
+    if [[ -n "${matches}" ]]; then
+      while IFS= read -r mline; do
+        [[ -z "${mline}" ]] && continue
+        local rel_m="${mline#"${ROOT_DIR}/"}"
+        local file_ln="${rel_m%%:*}"
+        local rest="${rel_m#*:}"
+        local ln="${rest%%:*}"
+        fail "Public-repo privacy violation (${label}) in ${file_ln}:${ln}"
+        PRIVACY_HITS=$((PRIVACY_HITS + 1))
+      done <<< "${matches}"
+    fi
+  }
+
+  BATCH_SIZE=200
+  idx=0
+  while [[ ${idx} -lt ${PRIVACY_FILES_SCANNED} ]]; do
+    batch=("${PRIVACY_FILES[@]:idx:BATCH_SIZE}")
+    scan_privacy_batch "personal macOS home path" "-IHnE" "${PRIV_RE_MAC_HOME}" "${batch[@]}"
+    scan_privacy_batch "private local lab hostname" "-IHnEi" "${PRIV_RE_HOME_ARPA}" "${batch[@]}"
+    scan_privacy_batch "hardcoded private lab subnet IP" "-IHnE" "${PRIV_RE_LAB_IP}" "${batch[@]}"
+    idx=$((idx + BATCH_SIZE))
+  done
+
+  if [[ ${PRIVACY_HITS} -eq 0 ]]; then
+    pass "Zero personal home paths, private lab hostnames, or hardcoded lab IPs across ${PRIVACY_FILES_SCANNED} file(s)"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

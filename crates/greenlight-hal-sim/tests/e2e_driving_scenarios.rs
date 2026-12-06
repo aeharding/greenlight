@@ -1164,4 +1164,27 @@ fn static_safety_gate_passes_repo_and_catches_every_forbidden_mutation() {
             "expected per-crate catplay-eval + firmware blob fails on stderr:\n{err}"
         );
     }
+
+    // Issue #35 [7/7]: Public-repo privacy guard MUST catch personal macOS paths, private
+    //                  local lab hostnames, and hardcoded lab subnet IPs!
+    {
+        let fx = make_clean_fixture("privacy-guard-leaks");
+        std::fs::create_dir_all(fx.path().join("docs")).unwrap();
+        let personal_path = concat!("HOME=/", "Users", "/alice/project\n");
+        let private_host = concat!("url = http://mini.", "home", ".arpa:8787/\n");
+        let lab_ip = concat!("CMU_IP=", "10", ".94", ".70.12\n");
+        std::fs::write(
+            fx.path().join("docs/leak.md"),
+            format!("{personal_path}{private_host}{lab_ip}"),
+        )
+        .unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("personal macOS home path")
+                && err.contains("private local lab hostname")
+                && err.contains("hardcoded private lab subnet IP")
+                && err.contains("docs/leak.md"),
+            "expected all 3 [7/7] public-repo privacy guard violations on stderr:\n{err}"
+        );
+    }
 }

@@ -84,6 +84,7 @@ dependencies = [
  "greenlight-hal-mazda-gen1",
  "greenlight-hal-sim",
  "greenlight-kodo",
+ "greenlight-media",
  "greenlight-recorder",
  "libc",
 ]
