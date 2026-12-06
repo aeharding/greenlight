@@ -764,6 +764,7 @@ impl RibbonBatcher {
         row_y: f32,
         takeover_w: f32,
         slider_norm: f32,
+        zero_norm: Option<f32>,
         t_sec: f32,
         vis: f32,
         day_boost: f32,
@@ -787,7 +788,19 @@ impl RibbonBatcher {
             for i in 0..=steps {
                 let x = sx0 + (sx1 - sx0) * (i as f32 / steps as f32);
                 let in_span = smoothstep(sx0 - 6.0, sx0 + 8.0, x) * smoothstep(sx1 + 6.0, sx1 - 8.0, x);
-                let lit = smoothstep(fill_x + 6.0, fill_x - 4.0, x) * smoothstep(sx0 - 4.0, sx0 + 6.0, x);
+                let lit = if let Some(zn) = zero_norm {
+                    let zx = sx0 + (sx1 - sx0) * zn;
+                    let lo = zx.min(fill_x);
+                    let hi = zx.max(fill_x);
+                    if hi - lo < 2.0 {
+                        0.0
+                    } else {
+                        smoothstep(lo - 4.0, lo + 4.0, x) * smoothstep(hi + 4.0, hi - 4.0, x)
+                    }
+                } else {
+                    smoothstep(fill_x + 6.0, fill_x - 4.0, x)
+                        * smoothstep(sx0 - 4.0, sx0 + 6.0, x)
+                };
                 let crest_env = (-((x - fill_x) / 76.0).powi(2)).exp();
                 let wave = (x * 0.032 - t_sec * 1.4 + fi * 0.65).sin()
                     * (0.9 + 3.4 * crest_env)

@@ -14,8 +14,8 @@
 use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
 use greenlight_kodo::platform::{ExternalVideoFrame, DRM_FORMAT_NV12, DRM_FORMAT_YUV420};
 use greenlight_kodo::state::{
-    AudioSource, KodoEngine, KodoInput, Screen, SettingsZone, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM,
-    HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
+    AudioSource, KodoEngine, KodoInput, Screen, SettingCategoryId, SettingsZone, CAT_CARPLAY,
+    CAT_DISPLAY, CAT_SYSTEM, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
 };
 
 /// FMVSS 111 minimum LVDS backlight floor while hardware Reverse is engaged (`30%` of `5000`).
@@ -313,10 +313,19 @@ pub fn apply_daemon_view_to_kodo(engine: &mut KodoEngine, view: ActiveView, now_
                 return;
             }
             let target_cat = match tab {
-                SettingsTab::Display => CAT_DISPLAY,
-                SettingsTab::Connectivity => CAT_CARPLAY,
-                SettingsTab::MazdaVehicle => CAT_CARPLAY,
-                SettingsTab::System => CAT_SYSTEM,
+                SettingsTab::Display => engine
+                    .category_index(SettingCategoryId::Display)
+                    .unwrap_or(CAT_DISPLAY),
+                SettingsTab::Connectivity => engine
+                    .category_index(SettingCategoryId::CarPlay)
+                    .unwrap_or(CAT_CARPLAY),
+                SettingsTab::MazdaVehicle => engine
+                    .category_index(SettingCategoryId::Vehicle)
+                    .or_else(|| engine.category_index(SettingCategoryId::CarPlay))
+                    .unwrap_or(CAT_CARPLAY),
+                SettingsTab::System => engine
+                    .category_index(SettingCategoryId::System)
+                    .unwrap_or(CAT_SYSTEM),
             };
             let cur_cat = engine.frame().set_cat_idx;
             let step = if target_cat > cur_cat { 1 } else { -1 };

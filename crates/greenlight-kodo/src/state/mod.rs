@@ -12,22 +12,30 @@ mod touch;
 mod tests;
 
 pub use data::{
-    compute_map_scale_bar, default_settings_cats, format_map_distance_imperial, format_mm_ss,
-    format_slider_row, format_slider_val, format_ssp_passkey, freq_to_x, get_vol_stream_colors,
-    preset_center_x, settings_cat_index_at_x, settings_cat_span, settings_cat_x, settings_cat_y,
-    station_for_freq, tone_palette, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP,
-    CARPLAY_PAIRED_START, CARPLAY_ROW_AUTO_LAUNCH, CARPLAY_ROW_COMMANDER_HOME,
-    CARPLAY_ROW_PAIR_NEW, CARPLAY_STANDBY_PALETTE, CAT_AUDIO, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM,
+    audio_eq_param_slot, compute_map_scale_bar, default_settings_cats, format_map_distance_imperial,
+    format_mm_ss, format_slider_row, format_slider_val, format_slider_value, format_ssp_passkey,
+    freq_to_x, get_vol_stream_colors, preset_center_x, settings_cat_index_at_x, settings_cat_span,
+    settings_cat_x, settings_cat_y, station_for_freq, tone_palette,
+    vehicle_setting_cycle_to_value, vehicle_setting_key_slot, vehicle_setting_ui_label,
+    AUDIO_EQ_UI_ORDER, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP, BCM_AUTO_RELOCK_OPTIONS,
+    BCM_AUTO_RELOCK_VALUES, BCM_DOOR_LOCK_OPTIONS, BCM_HEADLIGHT_SENS_OPTIONS,
+    BCM_INTERIOR_LIGHT_OPTIONS, BCM_INTERIOR_LIGHT_VALUES, CARPLAY_PAIRED_START,
+    CARPLAY_ROW_AUTO_LAUNCH, CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW,
+    CARPLAY_STANDBY_PALETTE, CAT_AUDIO, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM,
     DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
     DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIMEZONE, DISPLAY_ROW_TIME_FORMAT,
     DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_FM,
-    HOME_STOP_MAPS, HOME_STOP_SETTINGS, SETTINGS_CATS, SYSTEM_ROW_CLEAR_PAIRINGS,
+    HOME_STOP_MAPS, HOME_STOP_SETTINGS, KodoVehicleState, SETTINGS_CATS, SYSTEM_ROW_CLEAR_PAIRINGS,
     SYSTEM_ROW_OS_VERSION, SYSTEM_ROW_REBOOT_STOCK, SYSTEM_ROW_REVERSE_GUIDES, SYSTEM_ROW_STORAGE,
-    SYSTEM_ROW_VIP_LINK, SettingCategorySpec, StackStr, TONES, TONE_OBSIDIAN, TONE_TAKUMI,
-    TonePalette, USB_AUDIO_PALETTE, USB_TRACKS, UsbTrackSpec,
+    SYSTEM_ROW_VIP_LINK, SettingCategoryId, SettingCategorySpec, SettingRowId, SliderFormat,
+    StackStr, TONES, TONE_OBSIDIAN, TONE_TAKUMI, TonePalette, USB_AUDIO_PALETTE, USB_TRACKS,
+    UsbTrackSpec, VEHICLE_BCM_UI_ORDER,
 };
 pub use glyph::{morph_glyph_into, sample_all_glyphs, sample_glyph, GlyphShape};
-pub use greenlight_hal::HudManeuver;
+pub use greenlight_hal::{
+    AudioEqParam, CapabilitySupport, HalCapabilities, HudManeuver, VehicleSettingKey,
+    VehicleSettingValue,
+};
 pub use greenlight_maps::{
     fractional_tile_to_geo, geo_to_fractional_tile, GeoCoord, ViewportCamera, PIXELS_PER_TILE,
 };
@@ -395,6 +403,27 @@ pub enum KodoInput {
     MapSetZoom(f32),
     MapSetOrientation(MapOrientation),
     MapRecenter,
+    /// Issue #31 Track 3: Capability-gated OEM vehicle settings & EQ snapshot (strictly Rule 05
+    /// `CapabilitySupport::Verified && live_tx_enabled`, zero heap allocation).
+    VehicleCapabilitiesUpdated(KodoVehicleState),
+    /// Focus a Settings category by stable [`SettingCategoryId`] regardless of 4-tab vs 5-tab layout.
+    FocusSettingsCategory(SettingCategoryId),
+}
+
+/// Zero-allocation `Copy` payload mirroring `greenlight_hal::VehicleSettingValue` for [`KodoAction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KodoSettingValue {
+    Bool(bool),
+    Int(i32),
+}
+
+impl KodoSettingValue {
+    pub const fn to_hal(self) -> VehicleSettingValue {
+        match self {
+            Self::Bool(b) => VehicleSettingValue::Bool(b),
+            Self::Int(v) => VehicleSettingValue::Int(v),
+        }
+    }
 }
 
 /// Zero-allocation live broadcast RDS metadata overlay fed from UART5 RS-485 `jciTds` (#9).
@@ -435,6 +464,15 @@ pub enum KodoAction {
     RequestRebootToStock,
     /// Issue #29: Driver confirmed 2-step `"Clear All Pairings"` (wipe BlueZ + HomeKit vaults).
     RequestClearPairings,
+    /// Issue #31 Track 3: Driver adjusted a verified `VBS_AM` amplifier / Bose EQ control.
+    SetAudioEq { param: AudioEqParam, value: i8 },
+    /// Issue #31 Track 3: Driver adjusted a verified OEM BCM or ADD HUD vehicle setting.
+    SetVehicleSetting {
+        key: VehicleSettingKey,
+        value: KodoSettingValue,
+    },
+    /// Issue #31 Track 3: Driver adjusted verified ADD HUD brightness (`0..=100%`).
+    SetHudBrightness { percent: u8 },
     RequestDeepSleep,
 }
 
@@ -515,7 +553,14 @@ impl UsbTrack {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingKind {
     Toggle { on: bool },
-    Slider { val: i32, step: i32, min: i32, max: i32, unit: &'static str, signed: bool },
+    Slider {
+        val: i32,
+        step: i32,
+        min: i32,
+        max: i32,
+        unit: &'static str,
+        format: SliderFormat,
+    },
     Cycle { options: &'static [&'static str], idx: usize },
     Action { hint: RowText, action: SettingsRowAction },
     Info { val: RowText },
@@ -523,6 +568,7 @@ pub enum SettingKind {
 
 #[derive(Debug, Clone, Copy)]
 pub struct SettingRow {
+    pub id: SettingRowId,
     pub label: RowText,
     pub kind: SettingKind,
 }
@@ -535,6 +581,7 @@ impl SettingRow {
 
 #[derive(Debug, Clone)]
 pub struct SettingCategory {
+    pub id: SettingCategoryId,
     pub name: &'static str,
     pub rows: Vec<SettingRow>,
 }
@@ -817,6 +864,11 @@ pub struct KodoEngine {
     pub(crate) set_row_idx: usize,
     pub(crate) set_scroll_idx: usize,
     carplay_status_text: StackStr<48>,
+    system_storage_text: StackStr<48>,
+    system_os_text: StackStr<48>,
+    system_vip_text: StackStr<48>,
+    vehicle_state: KodoVehicleState,
+    vehicle_rows_scratch: Vec<SettingRow>,
 
     // FM / USB Audio
     pub(crate) audio_source: AudioSource,
@@ -936,6 +988,11 @@ impl KodoEngine {
             set_row_idx: 0,
             set_scroll_idx: 0,
             carplay_status_text: StackStr::from_str_trunc("Connected · 60 FPS"),
+            system_storage_text: StackStr::from_str_trunc("Temporary · RAM Only"),
+            system_os_text: StackStr::from_str_trunc("v1.0.0 · i.MX6Q"),
+            system_vip_text: StackStr::from_str_trunc("Offline"),
+            vehicle_state: KodoVehicleState::default(),
+            vehicle_rows_scratch: Vec::with_capacity(12),
             audio_source: AudioSource::Fm,
             usb_drive_state: UsbDriveState::Ready,
             fm_mode: FmMode::Presets,
@@ -1100,29 +1157,243 @@ impl KodoEngine {
         carplay_status: &str,
     ) {
         self.carplay_status_text.set_trunc(carplay_status);
-        if let Some(cp_cat) = self.settings.get_mut(CAT_CARPLAY)
-            && let Some(last_row) = cp_cat.rows.last_mut()
-            && matches!(last_row.kind, SettingKind::Info { .. })
-        {
-            last_row.kind = SettingKind::Info {
+        self.system_storage_text.set_trunc(storage);
+        self.system_os_text.set_trunc(os_version);
+        self.system_vip_text.set_trunc(vip_link);
+        if let Some(r) = self.find_setting_row_mut(SettingRowId::CarPlayStatus) {
+            r.kind = SettingKind::Info {
                 val: RowText::from_dynamic(carplay_status),
             };
         }
-        if let Some(sys_cat) = self.settings.get_mut(CAT_SYSTEM) {
-            if let Some(r) = sys_cat.rows.get_mut(SYSTEM_ROW_STORAGE) {
-                r.kind = SettingKind::Info {
-                    val: RowText::from_dynamic(storage),
-                };
+        if let Some(r) = self.find_setting_row_mut(SettingRowId::SystemStorage) {
+            r.kind = SettingKind::Info {
+                val: RowText::from_dynamic(storage),
+            };
+        }
+        if let Some(r) = self.find_setting_row_mut(SettingRowId::SystemOsVersion) {
+            r.kind = SettingKind::Info {
+                val: RowText::from_dynamic(os_version),
+            };
+        }
+        if let Some(r) = self.find_setting_row_mut(SettingRowId::SystemVipLink) {
+            r.kind = SettingKind::Info {
+                val: RowText::from_dynamic(vip_link),
+            };
+        }
+        self.sync_frame_immediate();
+    }
+
+    /// Look up the current live index of a Settings category (`Audio`, `Vehicle`, `Display`,
+    /// `CarPlay`, `System`), invariant across 4-tab and 5-tab capability layouts.
+    pub fn category_index(&self, id: SettingCategoryId) -> Option<usize> {
+        self.settings.iter().position(|c| c.id == id)
+    }
+
+    /// Look up any Settings row by its stable [`SettingRowId`].
+    pub fn find_setting_row(&self, id: SettingRowId) -> Option<&SettingRow> {
+        self.settings
+            .iter()
+            .flat_map(|c| c.rows.iter())
+            .find(|r| r.id == id)
+    }
+
+    fn find_setting_row_mut(&mut self, id: SettingRowId) -> Option<&mut SettingRow> {
+        self.settings
+            .iter_mut()
+            .flat_map(|c| c.rows.iter_mut())
+            .find(|r| r.id == id)
+    }
+
+    /// Read-only view of the currently applied capability-gated OEM vehicle state (`#31`).
+    pub fn vehicle_state(&self) -> &KodoVehicleState {
+        &self.vehicle_state
+    }
+
+    /// Dynamically synchronize Kodo Settings with live-verified OEM vehicle hardware capabilities
+    /// (`#31` Track 3, Kodo Rule 05):
+    /// - Rebuilds `Audio` with verified `VBS_AM` EQ controls at top (preserving `Nav Ducking` & `Startup Vol Cap`).
+    /// - Dynamically inserts/updates/removes the 5th `Vehicle` tab (`Audio · Vehicle · Display · CarPlay · System`)
+    ///   strictly when >=1 verified ADD HUD or BCM control is active.
+    /// - Shows the read-only `Amplifier` row in `System` strictly when `VBS_AM` EQ is verified.
+    /// - Preserves focused category/row identity and cleanly exits `Adjust` if a focused row disappears.
+    pub fn apply_vehicle_capabilities(&mut self, next: KodoVehicleState) {
+        self.vehicle_state = next;
+
+        // Snapshot active category & row identity before structural rebuild
+        let prev_cat_id = self
+            .settings
+            .get(self.set_cat_idx)
+            .map(|c| c.id)
+            .unwrap_or(SettingCategoryId::Audio);
+        let prev_row_id = self
+            .settings
+            .get(self.set_cat_idx)
+            .and_then(|c| c.rows.get(self.set_row_idx))
+            .map(|r| r.id);
+
+        // 1. Rebuild Audio tab: verified VBS_AM EQ rows first, then preserved Nav Ducking & Startup Vol Cap
+        let nav_duck_row = self
+            .find_setting_row(SettingRowId::AudioNavDucking)
+            .copied()
+            .unwrap_or(SETTINGS_CATS[CAT_AUDIO].rows[AUDIO_ROW_NAV_DUCKING]);
+        let startup_cap_row = self
+            .find_setting_row(SettingRowId::AudioStartupVolCap)
+            .copied()
+            .unwrap_or(SETTINGS_CATS[CAT_AUDIO].rows[AUDIO_ROW_STARTUP_VOL_CAP]);
+        if let Some(audio_idx) = self.category_index(SettingCategoryId::Audio) {
+            let rows = &mut self.settings[audio_idx].rows;
+            rows.clear();
+            for &param in &AUDIO_EQ_UI_ORDER {
+                if next.eq_verified[audio_eq_param_slot(param)] {
+                    rows.push(next.build_audio_eq_row(param));
+                }
             }
-            if let Some(r) = sys_cat.rows.get_mut(SYSTEM_ROW_OS_VERSION) {
-                r.kind = SettingKind::Info {
-                    val: RowText::from_dynamic(os_version),
-                };
+            rows.push(nav_duck_row);
+            rows.push(startup_cap_row);
+        }
+
+        // 2. Dynamically insert / update / remove the 5th "Vehicle" tab at index 1
+        //    Order: Audio · Vehicle · Display · CarPlay · System (156px pitch).
+        let wants_vehicle = next.has_any_vehicle();
+        let existing_vehicle_idx = self.category_index(SettingCategoryId::Vehicle);
+        if wants_vehicle {
+            let mut vehicle_rows = core::mem::take(&mut self.vehicle_rows_scratch);
+            vehicle_rows.clear();
+            let bcm_has_hud_brightness =
+                next.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::HudBrightness)];
+            let mut inserted_hud_pct = false;
+            for &key in &VEHICLE_BCM_UI_ORDER {
+                if key == VehicleSettingKey::HudBrightness
+                    && !bcm_has_hud_brightness
+                    && next.hud_verified
+                {
+                    vehicle_rows.push(next.build_hud_brightness_percent_row());
+                    inserted_hud_pct = true;
+                }
+                if next.bcm_verified[vehicle_setting_key_slot(key)] {
+                    vehicle_rows.push(next.build_vehicle_setting_row(key));
+                }
             }
-            if let Some(r) = sys_cat.rows.get_mut(SYSTEM_ROW_VIP_LINK) {
-                r.kind = SettingKind::Info {
-                    val: RowText::from_dynamic(vip_link),
-                };
+            if next.hud_verified && !bcm_has_hud_brightness && !inserted_hud_pct {
+                vehicle_rows.push(next.build_hud_brightness_percent_row());
+            }
+
+            if let Some(v_idx) = existing_vehicle_idx {
+                self.settings[v_idx].rows.clear();
+                self.settings[v_idx].rows.extend_from_slice(&vehicle_rows);
+                self.vehicle_rows_scratch = vehicle_rows;
+            } else {
+                let mut rows = Vec::with_capacity(12);
+                rows.extend_from_slice(&vehicle_rows);
+                self.vehicle_rows_scratch = vehicle_rows;
+                let insert_at = self
+                    .category_index(SettingCategoryId::Audio)
+                    .map(|i| i + 1)
+                    .unwrap_or(0)
+                    .min(self.settings.len());
+                self.settings.insert(
+                    insert_at,
+                    SettingCategory {
+                        id: SettingCategoryId::Vehicle,
+                        name: SettingCategoryId::Vehicle.title(),
+                        rows,
+                    },
+                );
+            }
+        } else if let Some(v_idx) = existing_vehicle_idx {
+            let removed = self.settings.remove(v_idx);
+            self.vehicle_rows_scratch = removed.rows;
+            self.vehicle_rows_scratch.clear();
+        }
+
+        // 3. Rebuild System tab: optional read-only Amplifier row ONLY when VBS_AM EQ is verified
+        let rev_guides_row = self
+            .find_setting_row(SettingRowId::SystemReverseGuides)
+            .copied()
+            .unwrap_or(SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_REVERSE_GUIDES]);
+        let reboot_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_REBOOT_STOCK];
+        let clear_pairings_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_CLEAR_PAIRINGS];
+        if let Some(sys_idx) = self.category_index(SettingCategoryId::System) {
+            let rows = &mut self.settings[sys_idx].rows;
+            rows.clear();
+            rows.push(rev_guides_row);
+            rows.push(reboot_row);
+            rows.push(clear_pairings_row);
+            if next.has_any_eq() {
+                rows.push(SettingRow {
+                    id: SettingRowId::SystemAmplifier,
+                    label: RowText::Static("Amplifier"),
+                    kind: SettingKind::Info {
+                        val: RowText::Static(if next.bose_amp_present {
+                            "Bose External"
+                        } else {
+                            "Standard"
+                        }),
+                    },
+                });
+            }
+            rows.push(SettingRow {
+                id: SettingRowId::SystemStorage,
+                label: RowText::Static("Storage"),
+                kind: SettingKind::Info {
+                    val: RowText::Dynamic(self.system_storage_text),
+                },
+            });
+            rows.push(SettingRow {
+                id: SettingRowId::SystemOsVersion,
+                label: RowText::Static("Greenlight OS"),
+                kind: SettingKind::Info {
+                    val: RowText::Dynamic(self.system_os_text),
+                },
+            });
+            rows.push(SettingRow {
+                id: SettingRowId::SystemVipLink,
+                label: RowText::Static("MCU / VIP Link"),
+                kind: SettingKind::Info {
+                    val: RowText::Dynamic(self.system_vip_text),
+                },
+            });
+        }
+
+        // 4. Restore focused category & row identity safely
+        if let Some(new_cat_idx) = self.category_index(prev_cat_id) {
+            self.set_cat_idx = new_cat_idx;
+            let row_count = self.settings[new_cat_idx].rows.len();
+            if let Some(target_row_id) = prev_row_id {
+                if let Some(new_row_idx) = self.settings[new_cat_idx]
+                    .rows
+                    .iter()
+                    .position(|r| r.id == target_row_id)
+                {
+                    self.set_row_idx = new_row_idx;
+                } else {
+                    self.set_row_idx = self.set_row_idx.min(row_count.saturating_sub(1));
+                    if self.set_zone == SettingsZone::Adjust {
+                        self.set_zone = SettingsZone::Pane;
+                    }
+                }
+            } else {
+                self.set_row_idx = self.set_row_idx.min(row_count.saturating_sub(1));
+            }
+        } else {
+            self.set_cat_idx = 0;
+            self.set_row_idx = 0;
+            self.set_scroll_idx = 0;
+            self.set_zone = SettingsZone::Rail;
+        }
+
+        let snap_scroll = self.screen != Screen::Settings;
+        self.sync_settings_scroll(snap_scroll);
+        if snap_scroll {
+            self.springs
+                .cat_x
+                .snap(settings_cat_x(self.set_cat_idx, self.settings.len()));
+        }
+        if let Some(norm) = self.focused_slider_norm() {
+            if self.set_zone == SettingsZone::Adjust {
+                self.springs.slider_norm.target = norm;
+            } else {
+                self.springs.slider_norm.snap(norm);
             }
         }
         self.sync_frame_immediate();
@@ -1205,12 +1476,23 @@ impl KodoEngine {
     }
 
     fn rebuild_carplay_settings_rows(&mut self) {
-        let Some(cat) = self.settings.get_mut(CAT_CARPLAY) else {
+        let Some(cp_cat_idx) = self.category_index(SettingCategoryId::CarPlay) else {
             return;
         };
+        let cat = &mut self.settings[cp_cat_idx];
         // Preserve current Auto-Launch & Commander Home states
-        let auto_launch_row = cat.rows.first().copied().unwrap_or(SETTINGS_CATS[CAT_CARPLAY].rows[0]);
-        let cmd_home_row = cat.rows.get(1).copied().unwrap_or(SETTINGS_CATS[CAT_CARPLAY].rows[1]);
+        let auto_launch_row = cat
+            .rows
+            .iter()
+            .find(|r| r.id == SettingRowId::CarPlayAutoLaunch)
+            .copied()
+            .unwrap_or(SETTINGS_CATS[CAT_CARPLAY].rows[CARPLAY_ROW_AUTO_LAUNCH]);
+        let cmd_home_row = cat
+            .rows
+            .iter()
+            .find(|r| r.id == SettingRowId::CarPlayCommanderHome)
+            .copied()
+            .unwrap_or(SETTINGS_CATS[CAT_CARPLAY].rows[CARPLAY_ROW_COMMANDER_HOME]);
         let pair_new_row = SETTINGS_CATS[CAT_CARPLAY].rows[CARPLAY_ROW_PAIR_NEW];
 
         cat.rows.clear();
@@ -1227,6 +1509,7 @@ impl KodoEngine {
                 RowText::Static("Connect  ›")
             };
             cat.rows.push(SettingRow {
+                id: SettingRowId::CarPlayPairedDevice(i),
                 label: RowText::Dynamic(StackStr::from_str_trunc(dev.name.as_str())),
                 kind: SettingKind::Action {
                     hint,
@@ -1236,13 +1519,14 @@ impl KodoEngine {
         }
 
         cat.rows.push(SettingRow {
+            id: SettingRowId::CarPlayStatus,
             label: RowText::Static("Status"),
             kind: SettingKind::Info {
                 val: RowText::Dynamic(self.carplay_status_text),
             },
         });
 
-        if self.set_cat_idx == CAT_CARPLAY {
+        if self.set_cat_idx == cp_cat_idx {
             let max_idx = cat.rows.len().saturating_sub(1);
             if self.set_row_idx > max_idx {
                 self.set_row_idx = max_idx;
@@ -1474,6 +1758,20 @@ impl KodoEngine {
             }
             KodoInput::MapRecenter => {
                 self.recenter_map();
+            }
+            KodoInput::VehicleCapabilitiesUpdated(state) => {
+                self.apply_vehicle_capabilities(state);
+            }
+            KodoInput::FocusSettingsCategory(cat_id) => {
+                if !(self.screen == Screen::Reverse && self.hw_reverse_engaged)
+                    && let Some(idx) = self.category_index(cat_id)
+                {
+                    self.set_cat_idx = idx;
+                    self.set_row_idx = 0;
+                    self.set_scroll_idx = 0;
+                    self.set_zone = SettingsZone::Rail;
+                    self.sync_settings_scroll(true);
+                }
             }
         }
 
@@ -2752,10 +3050,17 @@ impl KodoEngine {
     }
 
     pub fn set_setting_cycle_silent(&mut self, cat_idx: usize, row_idx: usize, new_idx: usize) {
+        let target_row = if let Some(id) = SettingRowId::from_canonical(cat_idx, row_idx) {
+            self.find_setting_row_mut(id)
+        } else {
+            self.settings
+                .get_mut(cat_idx)
+                .and_then(|c| c.rows.get_mut(row_idx))
+        };
         if let Some(SettingRow {
             kind: SettingKind::Cycle { options, idx },
             ..
-        }) = self.settings.get_mut(cat_idx).and_then(|c| c.rows.get_mut(row_idx))
+        }) = target_row
             && new_idx < options.len()
         {
             *idx = new_idx;
@@ -2764,10 +3069,17 @@ impl KodoEngine {
     }
 
     pub fn set_setting_toggle_silent(&mut self, cat_idx: usize, row_idx: usize, new_on: bool) {
+        let target_row = if let Some(id) = SettingRowId::from_canonical(cat_idx, row_idx) {
+            self.find_setting_row_mut(id)
+        } else {
+            self.settings
+                .get_mut(cat_idx)
+                .and_then(|c| c.rows.get_mut(row_idx))
+        };
         if let Some(SettingRow {
             kind: SettingKind::Toggle { on },
             ..
-        }) = self.settings.get_mut(cat_idx).and_then(|c| c.rows.get_mut(row_idx))
+        }) = target_row
         {
             *on = new_on;
             self.sync_frame_immediate();
@@ -2777,13 +3089,20 @@ impl KodoEngine {
     /// Silently synchronize a Slider setting row without emitting `KodoAction::SettingChanged`
     /// or `KodoAction::SetNightTrim` (used for boot hydration from `greenlight-persist`).
     pub fn set_setting_slider_silent(&mut self, cat_idx: usize, row_idx: usize, new_val: i32) {
+        let target_row = if let Some(id) = SettingRowId::from_canonical(cat_idx, row_idx) {
+            self.find_setting_row_mut(id)
+        } else {
+            self.settings
+                .get_mut(cat_idx)
+                .and_then(|c| c.rows.get_mut(row_idx))
+        };
         if let Some(SettingRow {
             kind:
                 SettingKind::Slider {
                     val, min, max, ..
                 },
             ..
-        }) = self.settings.get_mut(cat_idx).and_then(|c| c.rows.get_mut(row_idx))
+        }) = target_row
         {
             *val = new_val.clamp(*min, *max);
             self.sync_frame_immediate();
@@ -2820,25 +3139,47 @@ impl KodoEngine {
     }
 
     pub(crate) fn set_setting_toggle(&mut self, cat_idx: usize, row_idx: usize, new_on: bool) {
+        let mut changed_id: Option<SettingRowId> = None;
         if let Some(SettingRow {
+            id,
             kind: SettingKind::Toggle { on },
             ..
         }) = self.settings.get_mut(cat_idx).and_then(|c| c.rows.get_mut(row_idx))
             && *on != new_on
         {
             *on = new_on;
-            self.push_action(KodoAction::SettingChanged {
-                cat_idx,
-                row_idx,
-                value: i32::from(new_on),
-            });
+            changed_id = Some(*id);
+        }
+        if let Some(row_id) = changed_id {
+            match row_id {
+                SettingRowId::AudioEq(param) => {
+                    let v = i8::from(new_on);
+                    self.vehicle_state.set_eq_value(param, v);
+                    self.push_action(KodoAction::SetAudioEq { param, value: v });
+                }
+                SettingRowId::VehicleSetting(key) => {
+                    let v = KodoSettingValue::Bool(new_on);
+                    self.vehicle_state.set_bcm_value(key, &v.to_hal());
+                    self.push_action(KodoAction::SetVehicleSetting { key, value: v });
+                }
+                _ => {
+                    let (canon_cat, canon_row) =
+                        row_id.to_canonical().unwrap_or((cat_idx, row_idx));
+                    self.push_action(KodoAction::SettingChanged {
+                        cat_idx: canon_cat,
+                        row_idx: canon_row,
+                        value: i32::from(new_on),
+                    });
+                }
+            }
         }
     }
 
     pub(crate) fn set_setting_slider(&mut self, cat_idx: usize, row_idx: usize, new_val: i32) {
-        let mut changed = false;
+        let mut changed_id: Option<SettingRowId> = None;
         let mut clamped = new_val;
         if let Some(SettingRow {
+            id,
             kind:
                 SettingKind::Slider {
                     val, min, max, ..
@@ -2849,26 +3190,47 @@ impl KodoEngine {
             clamped = new_val.clamp(*min, *max);
             if *val != clamped {
                 *val = clamped;
-                changed = true;
+                changed_id = Some(*id);
             }
         }
-        if changed {
-            self.push_action(KodoAction::SettingChanged {
-                cat_idx,
-                row_idx,
-                value: clamped,
-            });
-            // Display -> Night Trim (CAT_DISPLAY, DISPLAY_ROW_NIGHT_TRIM)
-            if cat_idx == CAT_DISPLAY && row_idx == DISPLAY_ROW_NIGHT_TRIM {
-                self.push_action(KodoAction::SetNightTrim(clamped as i8));
+        if let Some(row_id) = changed_id {
+            match row_id {
+                SettingRowId::AudioEq(param) => {
+                    let v = param.clamp(clamped as i8);
+                    self.vehicle_state.set_eq_value(param, v);
+                    self.push_action(KodoAction::SetAudioEq { param, value: v });
+                }
+                SettingRowId::VehicleSetting(key) => {
+                    let v = KodoSettingValue::Int(clamped);
+                    self.vehicle_state.set_bcm_value(key, &v.to_hal());
+                    self.push_action(KodoAction::SetVehicleSetting { key, value: v });
+                }
+                SettingRowId::VehicleHudBrightnessPercent => {
+                    let pct = clamped.clamp(0, 100) as u8;
+                    self.vehicle_state.hud_brightness_percent = pct;
+                    self.push_action(KodoAction::SetHudBrightness { percent: pct });
+                }
+                _ => {
+                    let (canon_cat, canon_row) =
+                        row_id.to_canonical().unwrap_or((cat_idx, row_idx));
+                    self.push_action(KodoAction::SettingChanged {
+                        cat_idx: canon_cat,
+                        row_idx: canon_row,
+                        value: clamped,
+                    });
+                    if row_id == SettingRowId::DisplayNightTrim {
+                        self.push_action(KodoAction::SetNightTrim(clamped as i8));
+                    }
+                }
             }
         }
     }
 
     pub(crate) fn set_setting_cycle(&mut self, cat_idx: usize, row_idx: usize, new_idx: usize) {
         let prev_day = self.effective_day_mode();
-        let mut changed = false;
+        let mut changed_id: Option<SettingRowId> = None;
         if let Some(SettingRow {
+            id,
             kind: SettingKind::Cycle { options, idx },
             ..
         }) = self.settings.get_mut(cat_idx).and_then(|c| c.rows.get_mut(row_idx))
@@ -2876,19 +3238,34 @@ impl KodoEngine {
             && *idx != new_idx
         {
             *idx = new_idx;
-            changed = true;
+            changed_id = Some(*id);
         }
-        if changed {
-            self.push_action(KodoAction::SettingChanged {
-                cat_idx,
-                row_idx,
-                value: new_idx as i32,
-            });
-            // Display -> Illumination (CAT_DISPLAY, DISPLAY_ROW_ILLUMINATION)
-            if cat_idx == CAT_DISPLAY && row_idx == DISPLAY_ROW_ILLUMINATION {
-                let new_day = self.effective_day_mode();
-                if new_day != prev_day {
-                    self.push_action(KodoAction::SetDayMode(new_day));
+        if let Some(row_id) = changed_id {
+            match row_id {
+                SettingRowId::VehicleSetting(key) => {
+                    if let Some(hal_val) = vehicle_setting_cycle_to_value(key, new_idx) {
+                        self.vehicle_state.set_bcm_value(key, &hal_val);
+                        let v = match hal_val {
+                            VehicleSettingValue::Bool(b) => KodoSettingValue::Bool(b),
+                            VehicleSettingValue::Int(n) => KodoSettingValue::Int(n),
+                        };
+                        self.push_action(KodoAction::SetVehicleSetting { key, value: v });
+                    }
+                }
+                _ => {
+                    let (canon_cat, canon_row) =
+                        row_id.to_canonical().unwrap_or((cat_idx, row_idx));
+                    self.push_action(KodoAction::SettingChanged {
+                        cat_idx: canon_cat,
+                        row_idx: canon_row,
+                        value: new_idx as i32,
+                    });
+                    if row_id == SettingRowId::DisplayIllumination {
+                        let new_day = self.effective_day_mode();
+                        if new_day != prev_day {
+                            self.push_action(KodoAction::SetDayMode(new_day));
+                        }
+                    }
                 }
             }
         }
@@ -2924,10 +3301,7 @@ impl KodoEngine {
         if let Some(SettingRow {
             kind: SettingKind::Cycle { idx, .. },
             ..
-        }) = self
-            .settings
-            .get(CAT_DISPLAY)
-            .and_then(|c| c.rows.get(DISPLAY_ROW_ILLUMINATION))
+        }) = self.find_setting_row(SettingRowId::DisplayIllumination)
         {
             match *idx {
                 1 => return false,
@@ -2940,9 +3314,7 @@ impl KodoEngine {
 
     fn audio_breath_enabled(&self) -> bool {
         matches!(
-            self.settings
-                .get(CAT_DISPLAY)
-                .and_then(|c| c.rows.get(DISPLAY_ROW_AUDIO_BREATH)),
+            self.find_setting_row(SettingRowId::DisplayAudioBreath),
             Some(SettingRow {
                 kind: SettingKind::Toggle { on: true },
                 ..
@@ -2952,9 +3324,7 @@ impl KodoEngine {
 
     fn is_24h_enabled(&self) -> bool {
         matches!(
-            self.settings
-                .get(CAT_DISPLAY)
-                .and_then(|c| c.rows.get(DISPLAY_ROW_TIME_FORMAT)),
+            self.find_setting_row(SettingRowId::DisplayTimeFormat),
             Some(SettingRow {
                 kind: SettingKind::Cycle { idx: 1, .. },
                 ..
@@ -2964,9 +3334,7 @@ impl KodoEngine {
 
     fn carplay_auto_launch_enabled(&self) -> bool {
         matches!(
-            self.settings
-                .get(CAT_CARPLAY)
-                .and_then(|c| c.rows.get(CARPLAY_ROW_AUTO_LAUNCH)),
+            self.find_setting_row(SettingRowId::CarPlayAutoLaunch),
             Some(SettingRow {
                 kind: SettingKind::Toggle { on: true },
                 ..
@@ -2976,9 +3344,7 @@ impl KodoEngine {
 
     fn reverse_guides_enabled(&self) -> bool {
         matches!(
-            self.settings
-                .get(CAT_SYSTEM)
-                .and_then(|c| c.rows.get(SYSTEM_ROW_REVERSE_GUIDES)),
+            self.find_setting_row(SettingRowId::SystemReverseGuides),
             Some(SettingRow {
                 kind: SettingKind::Toggle { on: true },
                 ..

@@ -1654,7 +1654,7 @@ impl KodoRenderer {
                     min,
                     max,
                     unit,
-                    signed,
+                    format,
                     ..
                 } => {
                     let s_expand = if is_foc { inline_s } else { 0.0 };
@@ -1666,17 +1666,23 @@ impl KodoRenderer {
                     let x0 = 448.0 + (296.0 - 448.0) * s_expand;
                     let x1 = 632.0 + (626.0 - 632.0) * s_expand;
                     let fx = x0 + norm * (x1 - x0);
+                    let is_bipolar = min < 0 && max > 0;
+                    let zx = if is_bipolar {
+                        x0 + ((0 - min) as f32 / (max - min) as f32) * (x1 - x0)
+                    } else {
+                        x0
+                    };
 
-                    if signed && min < 0 && max > 0 {
-                        let zx = x0 + ((0 - min) as f32 / (max - min) as f32) * (x1 - x0);
-                        let half_h = 6.0 + 3.0 * s_expand;
+                    if is_bipolar {
+                        // Subtle hairline neutral center tick: 2x10px @ 0.28 resting -> 2x14px @ 0.42 expanded
+                        let half_h = 5.0 + 2.0 * s_expand;
                         self.ribbons.push_segment(
                             zx,
                             y - half_h,
                             zx,
                             y + half_h,
-                            1.5,
-                            [1.0, 1.0, 1.0, (0.24 + 0.16 * s_expand) * row_alpha],
+                            2.0,
+                            [1.0, 1.0, 1.0, (0.28 + 0.14 * s_expand) * row_alpha],
                             false,
                         );
                     }
@@ -1692,23 +1698,39 @@ impl KodoRenderer {
                             [1.0, 1.0, 1.0, day_mix(0.18, 0.32, f.day_w) * rest_a],
                             true,
                         );
-                        self.ribbons
-                            .push_segment(x0, y, fx, y, 3.5, [1.0, 1.0, 1.0, rest_a], true);
+                        if is_bipolar {
+                            // Bipolar sliders fill outward from neutral center (0 -> knob); at 0, only the dot sits on the tick!
+                            if (fx - zx).abs() > 1.5 {
+                                let (fa, fb) = if fx < zx { (fx, zx) } else { (zx, fx) };
+                                self.ribbons.push_segment(
+                                    fa,
+                                    y,
+                                    fb,
+                                    y,
+                                    3.5,
+                                    [1.0, 1.0, 1.0, rest_a],
+                                    true,
+                                );
+                            }
+                        } else if (fx - x0).abs() > 1.5 {
+                            self.ribbons
+                                .push_segment(x0, y, fx, y, 3.5, [1.0, 1.0, 1.0, rest_a], true);
+                        }
                         self.ribbons.push_disc(fx, y, 5.5, [1.0, 1.0, 1.0, rest_a]);
                     }
 
                     if s_expand > 0.01 {
+                        let zero_norm = if is_bipolar {
+                            Some(((0 - min) as f32 / (max - min) as f32).clamp(0.0, 1.0))
+                        } else {
+                            None
+                        };
                         self.ribbons.push_inline_silk_slider(
-                            y, s_expand, norm, f.time_s, set_vis, day_boost,
+                            y, s_expand, norm, zero_norm, f.time_s, set_vis, day_boost,
                         );
                     }
 
-                    self.str_buf.clear();
-                    let _ = if signed && val > 0 {
-                        write!(self.str_buf, "+{val}{unit}")
-                    } else {
-                        write!(self.str_buf, "{val}{unit}")
-                    };
+                    let val_label = crate::state::format_slider_value(val, unit, format);
                     let val_px = (21.0 + 6.0 * s_expand).round();
                     let val_col = if s_expand > 0.25 {
                         [0.820, 0.980, 0.898, row_alpha]
@@ -1716,7 +1738,7 @@ impl KodoRenderer {
                         [1.0, 1.0, 1.0, row_alpha]
                     };
                     self.text.push_text(
-                        self.str_buf.as_str(),
+                        val_label.as_str(),
                         736.0,
                         y,
                         FontWeight::Medium,

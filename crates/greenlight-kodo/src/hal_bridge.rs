@@ -232,6 +232,21 @@ pub fn kodo_action_to_hal_commands(action: KodoAction) -> HalCommandBatch {
             HalCommandBatch::one(CarCommand::Power(PowerCommand::SignalPowerdownReady))
         }
 
+        KodoAction::SetAudioEq { param, value } => {
+            HalCommandBatch::one(CarCommand::Audio(AudioCommand::SetEqParam { param, value }))
+        }
+
+        KodoAction::SetVehicleSetting { key, value } => HalCommandBatch::one(
+            CarCommand::VehicleSetting(greenlight_hal::VehicleSettingCommand::Set {
+                key,
+                value: value.to_hal(),
+            }),
+        ),
+
+        KodoAction::SetHudBrightness { percent } => HalCommandBatch::one(CarCommand::Hud(
+            greenlight_hal::HudCommand::SetHudBrightness { percent },
+        )),
+
         // Handled by CarPlay / USB / DSP / Pairing / Recovery services inside greenlight-daemon.
         // Note: unimplemented Mazda BCM body/HUD settings were intentionally pruned in v1.0 (#29)
         // so zero dead HAL commands are emitted.

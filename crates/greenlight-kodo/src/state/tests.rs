@@ -2043,3 +2043,312 @@ fn issue_24_audit_regressions_confirm_lr_reverse_drag_cleanup_call_tap_and_ancho
         "P2-1: tapping top-center call timer on Screen::Maps must jump straight to CarPlay"
     );
 }
+
+#[test]
+fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms_reverse() {
+    use greenlight_hal::{
+        AudioEqDescriptor, AudioEqParam, CapabilitySupport, HalCapabilities,
+        VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
+    };
+
+    // 1. Default fail-closed HalCapabilities (OptInExperimental / Unsupported) -> 0 OEM rows!
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 60, 1.0 / 60.0, 0.0);
+    let caps_default = HalCapabilities {
+        board_id: "mazda-gen1-imx6q".into(),
+        has_backup_camera: true,
+        has_mfi_coprocessor: true,
+        has_hud: true,
+        has_commander_knob: true,
+        display_width: 800,
+        display_height: 480,
+        hud_support: CapabilitySupport::OptInExperimental,
+        hud_live_tx_enabled: true, // Experimental even with TX on -> MUST stay hidden!
+        supported_audio_eq: AudioEqParam::ALL
+            .iter()
+            .map(|&p| p.descriptor(CapabilitySupport::OptInExperimental, true))
+            .collect(),
+        supported_vehicle_settings: VehicleSettingKey::ALL
+            .iter()
+            .map(|&k| k.descriptor(CapabilitySupport::OptInExperimental, true))
+            .collect(),
+    };
+    let st_default = KodoVehicleState::from_hal_capabilities(
+        &caps_default,
+        true,
+        75,
+        |_| 0,
+        |k| k.default_value(),
+    );
+    assert!(!st_default.has_any_eq());
+    assert!(!st_default.has_any_vehicle());
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st_default), t);
+    assert_eq!(eng.settings_cats().len(), 4);
+    assert!(eng.category_index(SettingCategoryId::Vehicle).is_none());
+    assert_eq!(eng.settings_cats()[CAT_AUDIO].rows.len(), 2);
+    assert!(eng.find_setting_row(SettingRowId::SystemAmplifier).is_none());
+
+    // 2. StandardLine + Verified VBS_AM EQ -> 5 EQ rows (Bose Centerpoint/AudioPilot hidden!), 4 tabs
+    let caps_std_eq = HalCapabilities {
+        supported_audio_eq: AudioEqParam::ALL
+            .iter()
+            .map(|&p| {
+                if p.is_bose_only() {
+                    p.descriptor(CapabilitySupport::Unsupported, false)
+                } else {
+                    p.descriptor(CapabilitySupport::Verified, true)
+                }
+            })
+            .collect(),
+        ..caps_default.clone()
+    };
+    let st_std_eq = KodoVehicleState::from_hal_capabilities(
+        &caps_std_eq,
+        false,
+        60,
+        |p| match p {
+            AudioEqParam::Bass => 3,
+            AudioEqParam::Fade => -4,
+            AudioEqParam::Balance => 0,
+            AudioEqParam::SpeedVolume => 0,
+            _ => 0,
+        },
+        |k| k.default_value(),
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st_std_eq), t + 0.02);
+    assert_eq!(eng.settings_cats().len(), 4);
+    let audio_rows_std: Vec<&str> = eng.settings_cats()[0]
+        .rows
+        .iter()
+        .map(|r| r.label_str())
+        .collect();
+    assert_eq!(
+        audio_rows_std,
+        vec![
+            "Bass",
+            "Treble",
+            "Fade",
+            "Balance",
+            "Speed Volume",
+            "Nav Ducking",
+            "Startup Vol Cap",
+        ]
+    );
+    assert_eq!(
+        format_slider_row(eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Bass)).unwrap())
+            .as_str(),
+        "+3"
+    );
+    assert_eq!(
+        format_slider_row(eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Fade)).unwrap())
+            .as_str(),
+        "R4"
+    );
+    assert_eq!(
+        format_slider_row(
+            eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Balance))
+                .unwrap()
+        )
+        .as_str(),
+        "Center"
+    );
+    assert_eq!(
+        format_slider_row(
+            eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::SpeedVolume))
+                .unwrap()
+        )
+        .as_str(),
+        "Off"
+    );
+    assert!(matches!(
+        eng.find_setting_row(SettingRowId::SystemAmplifier).map(|r| r.kind),
+        Some(SettingKind::Info { val }) if val.as_str() == "Standard"
+    ));
+
+    // 3. Full Verified 5-tab trim (Bose External Amp EQ + Verified ADD HUD + Verified BCM!)
+    //    Verify focus preservation while focused on Display -> Night Trim across 4-tab -> 5-tab shift!
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.04);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Display),
+        t + 0.05,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.06); // Enter Display Pane
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.07); // Focus Night Trim
+    assert_eq!(eng.frame().set_cat_idx, 1); // Display was index 1 in 4-tab layout
+
+    let caps_full = HalCapabilities {
+        hud_support: CapabilitySupport::Verified,
+        hud_live_tx_enabled: true,
+        supported_audio_eq: AudioEqParam::ALL
+            .iter()
+            .map(|&p| AudioEqDescriptor {
+                param: p,
+                support: CapabilitySupport::Verified,
+                min_value: p.min_value(),
+                max_value: p.max_value(),
+                default_value: p.default_value(),
+                is_bool: p.is_bool(),
+                live_tx_enabled: true,
+            })
+            .collect(),
+        supported_vehicle_settings: VehicleSettingKey::ALL
+            .iter()
+            .map(|&k| VehicleSettingDescriptor {
+                key: k,
+                support: CapabilitySupport::Verified,
+                value_spec: k.value_spec(),
+                default_value: k.default_value(),
+                live_tx_enabled: true,
+            })
+            .collect(),
+        ..caps_default
+    };
+    let st_full = KodoVehicleState::from_hal_capabilities(
+        &caps_full,
+        true,
+        75,
+        |p| match p {
+            AudioEqParam::Bass => 3,
+            AudioEqParam::Treble => 1,
+            AudioEqParam::Fade => 2,
+            AudioEqParam::Balance => -3,
+            AudioEqParam::Centerpoint => 1,
+            AudioEqParam::SpeedVolume => 4,
+            _ => 0,
+        },
+        |k| match k {
+            VehicleSettingKey::HudHeight => VehicleSettingValue::Int(2),
+            VehicleSettingKey::HudBrightness => VehicleSettingValue::Int(-4),
+            VehicleSettingKey::WalkAwayLock => VehicleSettingValue::Bool(true),
+            VehicleSettingKey::DoorLockMode => VehicleSettingValue::Int(2),
+            _ => k.default_value(),
+        },
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st_full), t + 0.08);
+    // 5 tabs in t6w's exact order: Audio · Vehicle · Display · CarPlay · System!
+    let tab_names: Vec<&str> = eng.settings_cats().iter().map(|c| c.name).collect();
+    assert_eq!(
+        tab_names,
+        vec!["Audio", "Vehicle", "Display", "CarPlay", "System"]
+    );
+    assert_eq!(settings_cat_span(5), 156.0);
+    // Display focus + Night Trim row MUST be preserved seamlessly at new index 2!
+    assert_eq!(eng.frame().set_cat_idx, 2);
+    assert_eq!(
+        eng.settings_cats()[2].rows[eng.frame().set_row_idx].id,
+        SettingRowId::DisplayNightTrim
+    );
+    // Verify Bose Audio order & System Amplifier = "Bose External"
+    let audio_rows_bose: Vec<&str> = eng.settings_cats()[0]
+        .rows
+        .iter()
+        .map(|r| r.label_str())
+        .collect();
+    assert_eq!(
+        audio_rows_bose,
+        vec![
+            "Bass",
+            "Treble",
+            "Fade",
+            "Balance",
+            "Centerpoint",
+            "AudioPilot",
+            "Speed Volume",
+            "Nav Ducking",
+            "Startup Vol Cap",
+        ]
+    );
+    assert!(matches!(
+        eng.find_setting_row(SettingRowId::SystemAmplifier).map(|r| r.kind),
+        Some(SettingKind::Info { val }) if val.as_str() == "Bose External"
+    ));
+    // Verify Vehicle tab row order & Fade/Balance/SpeedVol formatting
+    let vehicle_rows: Vec<&str> = eng.settings_cats()[1]
+        .rows
+        .iter()
+        .map(|r| r.label_str())
+        .collect();
+    assert_eq!(
+        vehicle_rows,
+        vec![
+            "HUD Height",
+            "HUD Brightness",
+            "HUD Tilt",
+            "Walk-Away Lock",
+            "3-Blink Signal",
+            "Rain Wipers",
+            "Headlight Sens.",
+            "Door Lock Mode",
+            "Auto Relock",
+            "Interior Light",
+        ]
+    );
+    assert_eq!(
+        format_slider_row(eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Fade)).unwrap())
+            .as_str(),
+        "F2"
+    );
+    assert_eq!(
+        format_slider_row(
+            eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Balance))
+                .unwrap()
+        )
+        .as_str(),
+        "L3"
+    );
+    assert_eq!(
+        format_slider_row(
+            eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::SpeedVolume))
+                .unwrap()
+        )
+        .as_str(),
+        "4"
+    );
+
+    // 4. Semantic actions: mutating Nav Ducking (now row 7 in Audio!) still emits canonical
+    //    (CAT_AUDIO, AUDIO_ROW_NAV_DUCKING); mutating Bass emits SetAudioEq; mutating Walk-Away Lock
+    //    emits SetVehicleSetting!
+    let _ = eng.drain_actions().count();
+    eng.set_setting_slider(0, 0, 4); // Audio row 0 = Bass -> +4
+    eng.set_setting_cycle(0, 7, 2); // Audio row 7 = Nav Ducking -> Strong (2)
+    eng.set_setting_toggle(1, 3, false); // Vehicle row 3 = Walk-Away Lock -> false
+    eng.set_setting_cycle(1, 8, 2); // Vehicle row 8 = Auto Relock -> 90s
+    let actions: Vec<KodoAction> = eng.drain_actions().collect();
+    assert!(actions.contains(&KodoAction::SetAudioEq {
+        param: AudioEqParam::Bass,
+        value: 4,
+    }));
+    assert!(actions.contains(&KodoAction::SettingChanged {
+        cat_idx: CAT_AUDIO,
+        row_idx: AUDIO_ROW_NAV_DUCKING,
+        value: 2,
+    }));
+    assert!(actions.contains(&KodoAction::SetVehicleSetting {
+        key: VehicleSettingKey::WalkAwayLock,
+        value: KodoSettingValue::Bool(false),
+    }));
+    assert!(actions.contains(&KodoAction::SetVehicleSetting {
+        key: VehicleSettingKey::AutoRelockTimeSec,
+        value: KodoSettingValue::Int(90),
+    }));
+
+    // 5. Silent canonical hydration STILL hits Display -> Night Trim even when Display is at index 2!
+    eng.set_setting_slider_silent(CAT_DISPLAY, DISPLAY_ROW_NIGHT_TRIM, -2);
+    assert!(matches!(
+        eng.find_setting_row(SettingRowId::DisplayNightTrim).map(|r| r.kind),
+        Some(SettingKind::Slider { val: -2, .. })
+    ));
+
+    // 6. FMVSS 111: 0 ms hardware Reverse preempts 5-tab Vehicle Settings and restores cleanly!
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+        t + 0.12,
+    );
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t + 0.12);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().rev_w, 1.0);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.02);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert_eq!(eng.frame().set_cat_idx, 1); // Vehicle tab restored!
+}

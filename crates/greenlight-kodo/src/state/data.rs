@@ -4,6 +4,8 @@
 use core::fmt::{self, Write as _};
 use core::ops::Deref;
 
+use greenlight_hal::{AudioEqParam, HalCapabilities, VehicleSettingKey, VehicleSettingValue};
+
 use super::{
     AudioStream, FmPreset, HomeItemSpec, RowText, SettingCategory, SettingKind, SettingRow,
     SettingsRowAction, TonePreset, UsbTrack,
@@ -224,11 +226,468 @@ pub const USB_TRACKS: [UsbTrackSpec; 4] = [
 // HONEST v1.0 4-CATEGORY SETTINGS IA (#28 & #29 — 100% REAL WIRED CONTROLS)
 // ============================================================================
 
-/// Named Settings category indices for `greenlight-daemon` wiring (#1, #2, #28, #29).
+/// Named Settings category indices for default 4-tab `greenlight-daemon` wiring (#1, #2, #28, #29).
 pub const CAT_AUDIO: usize = 0;
 pub const CAT_DISPLAY: usize = 1;
 pub const CAT_CARPLAY: usize = 2;
 pub const CAT_SYSTEM: usize = 3;
+
+/// Stable semantic identity for every Settings category (invariant across 4-tab vs 5-tab layouts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingCategoryId {
+    Audio,
+    /// Dynamically shown ONLY when >=1 verified ADD HUD or BCM vehicle capability is live (`#31`).
+    Vehicle,
+    Display,
+    CarPlay,
+    System,
+}
+
+impl SettingCategoryId {
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Audio => "Audio",
+            Self::Vehicle => "Vehicle",
+            Self::Display => "Display",
+            Self::CarPlay => "CarPlay",
+            Self::System => "System",
+        }
+    }
+}
+
+/// Stable semantic identity for every static and capability-gated Settings row (`#29`, `#31`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingRowId {
+    // Audio (core v1.0)
+    AudioNavDucking,
+    AudioStartupVolCap,
+    // Audio (capability-gated verified VBS_AM EQ)
+    AudioEq(AudioEqParam),
+    // Vehicle (capability-gated verified ADD HUD & BCM)
+    VehicleSetting(VehicleSettingKey),
+    VehicleHudBrightnessPercent,
+    // Display (core v1.0)
+    DisplayIllumination,
+    DisplayNightTrim,
+    DisplayAutoScreenOff,
+    DisplayWakeForNav,
+    DisplayAudioBreath,
+    DisplayTimeFormat,
+    DisplayTimezone,
+    // CarPlay (core v1.0)
+    CarPlayAutoLaunch,
+    CarPlayCommanderHome,
+    CarPlayPairNew,
+    CarPlayPairedDevice(usize),
+    CarPlayStatus,
+    // System (core v1.0 + capability-gated Amplifier info row)
+    SystemReverseGuides,
+    SystemRebootStock,
+    SystemClearPairings,
+    SystemAmplifier,
+    SystemStorage,
+    SystemOsVersion,
+    SystemVipLink,
+}
+
+impl SettingRowId {
+    /// Map legacy v1.0 canonical `(cat_idx, row_idx)` coordinates onto a stable [`SettingRowId`].
+    pub const fn from_canonical(cat_idx: usize, row_idx: usize) -> Option<Self> {
+        match (cat_idx, row_idx) {
+            (CAT_AUDIO, AUDIO_ROW_NAV_DUCKING) => Some(Self::AudioNavDucking),
+            (CAT_AUDIO, AUDIO_ROW_STARTUP_VOL_CAP) => Some(Self::AudioStartupVolCap),
+            (CAT_DISPLAY, DISPLAY_ROW_ILLUMINATION) => Some(Self::DisplayIllumination),
+            (CAT_DISPLAY, DISPLAY_ROW_NIGHT_TRIM) => Some(Self::DisplayNightTrim),
+            (CAT_DISPLAY, DISPLAY_ROW_AUTO_SCREEN_OFF) => Some(Self::DisplayAutoScreenOff),
+            (CAT_DISPLAY, DISPLAY_ROW_WAKE_FOR_NAV) => Some(Self::DisplayWakeForNav),
+            (CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH) => Some(Self::DisplayAudioBreath),
+            (CAT_DISPLAY, DISPLAY_ROW_TIME_FORMAT) => Some(Self::DisplayTimeFormat),
+            (CAT_DISPLAY, DISPLAY_ROW_TIMEZONE) => Some(Self::DisplayTimezone),
+            (CAT_CARPLAY, CARPLAY_ROW_AUTO_LAUNCH) => Some(Self::CarPlayAutoLaunch),
+            (CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME) => Some(Self::CarPlayCommanderHome),
+            (CAT_CARPLAY, CARPLAY_ROW_PAIR_NEW) => Some(Self::CarPlayPairNew),
+            (CAT_SYSTEM, SYSTEM_ROW_REVERSE_GUIDES) => Some(Self::SystemReverseGuides),
+            (CAT_SYSTEM, SYSTEM_ROW_REBOOT_STOCK) => Some(Self::SystemRebootStock),
+            (CAT_SYSTEM, SYSTEM_ROW_CLEAR_PAIRINGS) => Some(Self::SystemClearPairings),
+            (CAT_SYSTEM, SYSTEM_ROW_STORAGE) => Some(Self::SystemStorage),
+            (CAT_SYSTEM, SYSTEM_ROW_OS_VERSION) => Some(Self::SystemOsVersion),
+            (CAT_SYSTEM, SYSTEM_ROW_VIP_LINK) => Some(Self::SystemVipLink),
+            _ => None,
+        }
+    }
+
+    /// Map a core v1.0 [`SettingRowId`] back to its canonical `(cat_idx, row_idx)` for
+    /// backward-compatible `KodoAction::SettingChanged` emission even under 5-tab/EQ layouts.
+    pub const fn to_canonical(self) -> Option<(usize, usize)> {
+        match self {
+            Self::AudioNavDucking => Some((CAT_AUDIO, AUDIO_ROW_NAV_DUCKING)),
+            Self::AudioStartupVolCap => Some((CAT_AUDIO, AUDIO_ROW_STARTUP_VOL_CAP)),
+            Self::DisplayIllumination => Some((CAT_DISPLAY, DISPLAY_ROW_ILLUMINATION)),
+            Self::DisplayNightTrim => Some((CAT_DISPLAY, DISPLAY_ROW_NIGHT_TRIM)),
+            Self::DisplayAutoScreenOff => Some((CAT_DISPLAY, DISPLAY_ROW_AUTO_SCREEN_OFF)),
+            Self::DisplayWakeForNav => Some((CAT_DISPLAY, DISPLAY_ROW_WAKE_FOR_NAV)),
+            Self::DisplayAudioBreath => Some((CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH)),
+            Self::DisplayTimeFormat => Some((CAT_DISPLAY, DISPLAY_ROW_TIME_FORMAT)),
+            Self::DisplayTimezone => Some((CAT_DISPLAY, DISPLAY_ROW_TIMEZONE)),
+            Self::CarPlayAutoLaunch => Some((CAT_CARPLAY, CARPLAY_ROW_AUTO_LAUNCH)),
+            Self::CarPlayCommanderHome => Some((CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME)),
+            Self::CarPlayPairNew => Some((CAT_CARPLAY, CARPLAY_ROW_PAIR_NEW)),
+            Self::SystemReverseGuides => Some((CAT_SYSTEM, SYSTEM_ROW_REVERSE_GUIDES)),
+            Self::SystemRebootStock => Some((CAT_SYSTEM, SYSTEM_ROW_REBOOT_STOCK)),
+            Self::SystemClearPairings => Some((CAT_SYSTEM, SYSTEM_ROW_CLEAR_PAIRINGS)),
+            Self::SystemStorage => Some((CAT_SYSTEM, SYSTEM_ROW_STORAGE)),
+            Self::SystemOsVersion => Some((CAT_SYSTEM, SYSTEM_ROW_OS_VERSION)),
+            Self::SystemVipLink => Some((CAT_SYSTEM, SYSTEM_ROW_VIP_LINK)),
+            _ => None,
+        }
+    }
+}
+
+/// Glanceable Kodo Rule 05 display formatter for inline [`SettingKind::Slider`] values (`#31`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliderFormat {
+    /// Signed integer (`"-6"`, `"0"`, `"+6"`), with optional `unit`.
+    Signed,
+    /// Front/rear speaker fade (`"R8".."R1"`, `"Center"`, `"F1".."F8"`).
+    Fade,
+    /// Left/right speaker balance (`"L8".."L1"`, `"Center"`, `"R1".."R8"`).
+    Balance,
+    /// Unipolar level where `0` displays `"Off"` (`"Off"`, `"1".."7"`).
+    ZeroOff,
+    /// Unsigned value with optional `unit` (`"0%".."100%"`).
+    Unsigned,
+}
+
+/// Driver-expected Audio tab order for verified `VBS_AM` EQ controls (`#31` Track 3).
+pub const AUDIO_EQ_UI_ORDER: [AudioEqParam; 7] = [
+    AudioEqParam::Bass,
+    AudioEqParam::Treble,
+    AudioEqParam::Fade,
+    AudioEqParam::Balance,
+    AudioEqParam::Centerpoint,
+    AudioEqParam::AudioPilot,
+    AudioEqParam::SpeedVolume,
+];
+
+/// Most-adjusted-first Vehicle tab order for verified ADD HUD & BCM settings (`#31` Track 3).
+pub const VEHICLE_BCM_UI_ORDER: [VehicleSettingKey; 10] = [
+    VehicleSettingKey::HudHeight,
+    VehicleSettingKey::HudBrightness,
+    VehicleSettingKey::HudTilt,
+    VehicleSettingKey::WalkAwayLock,
+    VehicleSettingKey::ThreeBlinkTurnSignal,
+    VehicleSettingKey::RainSensingWipers,
+    VehicleSettingKey::AutoHeadlightSensitivity,
+    VehicleSettingKey::DoorLockMode,
+    VehicleSettingKey::AutoRelockTimeSec,
+    VehicleSettingKey::InteriorLightTimeoutSec,
+];
+
+pub const BCM_HEADLIGHT_SENS_OPTIONS: &[&str] = &["Darkest", "Dark", "Medium", "Light", "Lightest"];
+pub const BCM_DOOR_LOCK_OPTIONS: &[&str] =
+    &["Off", "Driving", "Shift from P", "Unlock in P", "Ign Off"];
+pub const BCM_AUTO_RELOCK_OPTIONS: &[&str] = &["30s", "60s", "90s"];
+pub const BCM_AUTO_RELOCK_VALUES: [i32; 3] = [30, 60, 90];
+pub const BCM_INTERIOR_LIGHT_OPTIONS: &[&str] = &["Off", "15s", "30s", "45s", "60s"];
+pub const BCM_INTERIOR_LIGHT_VALUES: [i32; 5] = [0, 15, 30, 45, 60];
+
+pub const fn audio_eq_param_slot(param: AudioEqParam) -> usize {
+    match param {
+        AudioEqParam::Bass => 0,
+        AudioEqParam::Treble => 1,
+        AudioEqParam::Fade => 2,
+        AudioEqParam::Balance => 3,
+        AudioEqParam::SpeedVolume => 4,
+        AudioEqParam::Centerpoint => 5,
+        AudioEqParam::AudioPilot => 6,
+    }
+}
+
+pub const fn vehicle_setting_key_slot(key: VehicleSettingKey) -> usize {
+    match key {
+        VehicleSettingKey::WalkAwayLock => 0,
+        VehicleSettingKey::ThreeBlinkTurnSignal => 1,
+        VehicleSettingKey::AutoHeadlightSensitivity => 2,
+        VehicleSettingKey::InteriorLightTimeoutSec => 3,
+        VehicleSettingKey::AutoRelockTimeSec => 4,
+        VehicleSettingKey::RainSensingWipers => 5,
+        VehicleSettingKey::DoorLockMode => 6,
+        VehicleSettingKey::HudHeight => 7,
+        VehicleSettingKey::HudBrightness => 8,
+        VehicleSettingKey::HudTilt => 9,
+    }
+}
+
+/// Concise Kodo Rule 05 display label for each OEM vehicle setting key.
+pub const fn vehicle_setting_ui_label(key: VehicleSettingKey) -> &'static str {
+    match key {
+        VehicleSettingKey::HudHeight => "HUD Height",
+        VehicleSettingKey::HudBrightness => "HUD Brightness",
+        VehicleSettingKey::HudTilt => "HUD Tilt",
+        VehicleSettingKey::WalkAwayLock => "Walk-Away Lock",
+        VehicleSettingKey::ThreeBlinkTurnSignal => "3-Blink Signal",
+        VehicleSettingKey::RainSensingWipers => "Rain Wipers",
+        VehicleSettingKey::AutoHeadlightSensitivity => "Headlight Sens.",
+        VehicleSettingKey::DoorLockMode => "Door Lock Mode",
+        VehicleSettingKey::AutoRelockTimeSec => "Auto Relock",
+        VehicleSettingKey::InteriorLightTimeoutSec => "Interior Light",
+    }
+}
+
+fn nearest_bucket_index(val: i32, table: &[i32]) -> usize {
+    let mut best_i = 0usize;
+    let mut best_d = i32::MAX;
+    for (i, &entry) in table.iter().enumerate() {
+        let d = (val - entry).abs();
+        if d < best_d {
+            best_d = d;
+            best_i = i;
+        }
+    }
+    best_i
+}
+
+/// Convert a Kodo Cycle option index back to its wire [`VehicleSettingValue`].
+pub fn vehicle_setting_cycle_to_value(
+    key: VehicleSettingKey,
+    idx: usize,
+) -> Option<VehicleSettingValue> {
+    match key {
+        VehicleSettingKey::AutoHeadlightSensitivity => {
+            Some(VehicleSettingValue::Int((idx.min(4) as i32) + 1))
+        }
+        VehicleSettingKey::DoorLockMode => Some(VehicleSettingValue::Int(idx.min(4) as i32)),
+        VehicleSettingKey::AutoRelockTimeSec => Some(VehicleSettingValue::Int(
+            BCM_AUTO_RELOCK_VALUES[idx.min(BCM_AUTO_RELOCK_VALUES.len() - 1)],
+        )),
+        VehicleSettingKey::InteriorLightTimeoutSec => Some(VehicleSettingValue::Int(
+            BCM_INTERIOR_LIGHT_VALUES[idx.min(BCM_INTERIOR_LIGHT_VALUES.len() - 1)],
+        )),
+        _ => None,
+    }
+}
+
+/// Fixed-size, zero-allocation Layer-2 snapshot of live-verified OEM vehicle capabilities & values
+/// (`#31` Track 3). Strictly obeys Kodo Rule 05: ONLY controls reporting
+/// `CapabilitySupport::Verified && live_tx_enabled` are ever exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KodoVehicleState {
+    pub bose_amp_present: bool,
+    pub eq_verified: [bool; 7],
+    pub eq_values: [i8; 7],
+    pub hud_verified: bool,
+    pub hud_brightness_percent: u8,
+    pub bcm_verified: [bool; 10],
+    pub bcm_values: [i32; 10],
+}
+
+impl Default for KodoVehicleState {
+    fn default() -> Self {
+        let mut bcm_values = [0i32; 10];
+        for &key in &VehicleSettingKey::ALL {
+            let slot = vehicle_setting_key_slot(key);
+            bcm_values[slot] = match key.default_value() {
+                VehicleSettingValue::Bool(b) => i32::from(b),
+                VehicleSettingValue::Int(v) => v,
+            };
+        }
+        Self {
+            bose_amp_present: false,
+            eq_verified: [false; 7],
+            eq_values: [0; 7],
+            hud_verified: false,
+            hud_brightness_percent: 60,
+            bcm_verified: [false; 10],
+            bcm_values,
+        }
+    }
+}
+
+impl KodoVehicleState {
+    /// Build a strictly Rule-05-compliant [`KodoVehicleState`] from Layer-2 [`HalCapabilities`]
+    /// and current hardware values. Any control whose `support != Verified` or `!live_tx_enabled`
+    /// is unconditionally hidden.
+    pub fn from_hal_capabilities(
+        caps: &HalCapabilities,
+        bose_amp_present: bool,
+        hud_brightness_percent: u8,
+        eq_value: impl Fn(AudioEqParam) -> i8,
+        bcm_value: impl Fn(VehicleSettingKey) -> VehicleSettingValue,
+    ) -> Self {
+        let mut st = Self {
+            bose_amp_present,
+            hud_verified: caps.supports_verified_hud() && caps.hud_live_tx_enabled,
+            hud_brightness_percent: hud_brightness_percent.min(100),
+            ..Self::default()
+        };
+        for desc in &caps.supported_audio_eq {
+            if desc.support.is_verified() && desc.live_tx_enabled {
+                let slot = audio_eq_param_slot(desc.param);
+                st.eq_verified[slot] = true;
+                st.eq_values[slot] = desc.param.clamp(eq_value(desc.param));
+            }
+        }
+        for desc in &caps.supported_vehicle_settings {
+            if desc.support.is_verified() && desc.live_tx_enabled {
+                let slot = vehicle_setting_key_slot(desc.key);
+                st.bcm_verified[slot] = true;
+                let v = bcm_value(desc.key);
+                st.bcm_values[slot] = match v {
+                    VehicleSettingValue::Bool(b) => i32::from(b),
+                    VehicleSettingValue::Int(n) => n,
+                };
+            }
+        }
+        st
+    }
+
+    pub fn has_any_eq(&self) -> bool {
+        self.eq_verified.iter().any(|&v| v)
+    }
+
+    pub fn has_any_vehicle(&self) -> bool {
+        self.hud_verified || self.bcm_verified.iter().any(|&v| v)
+    }
+
+    pub fn eq_value(&self, param: AudioEqParam) -> i8 {
+        self.eq_values[audio_eq_param_slot(param)]
+    }
+
+    pub fn set_eq_value(&mut self, param: AudioEqParam, value: i8) {
+        self.eq_values[audio_eq_param_slot(param)] = param.clamp(value);
+    }
+
+    pub fn bcm_value(&self, key: VehicleSettingKey) -> i32 {
+        self.bcm_values[vehicle_setting_key_slot(key)]
+    }
+
+    pub fn set_bcm_value(&mut self, key: VehicleSettingKey, value: &VehicleSettingValue) {
+        let slot = vehicle_setting_key_slot(key);
+        self.bcm_values[slot] = match *value {
+            VehicleSettingValue::Bool(b) => i32::from(b),
+            VehicleSettingValue::Int(n) => n,
+        };
+    }
+
+    /// Build a Kodo [`SettingRow`] for one verified `AudioEqParam`.
+    pub fn build_audio_eq_row(&self, param: AudioEqParam) -> SettingRow {
+        let val = i32::from(self.eq_value(param));
+        let kind = match param {
+            AudioEqParam::Bass | AudioEqParam::Treble => SettingKind::Slider {
+                val,
+                step: 1,
+                min: i32::from(param.min_value()),
+                max: i32::from(param.max_value()),
+                unit: "",
+                format: SliderFormat::Signed,
+            },
+            AudioEqParam::Fade => SettingKind::Slider {
+                val,
+                step: 1,
+                min: i32::from(param.min_value()),
+                max: i32::from(param.max_value()),
+                unit: "",
+                format: SliderFormat::Fade,
+            },
+            AudioEqParam::Balance => SettingKind::Slider {
+                val,
+                step: 1,
+                min: i32::from(param.min_value()),
+                max: i32::from(param.max_value()),
+                unit: "",
+                format: SliderFormat::Balance,
+            },
+            AudioEqParam::SpeedVolume => SettingKind::Slider {
+                val,
+                step: 1,
+                min: i32::from(param.min_value()),
+                max: i32::from(param.max_value()),
+                unit: "",
+                format: SliderFormat::ZeroOff,
+            },
+            AudioEqParam::Centerpoint | AudioEqParam::AudioPilot => {
+                SettingKind::Toggle { on: val != 0 }
+            }
+        };
+        SettingRow {
+            id: SettingRowId::AudioEq(param),
+            label: RowText::Static(param.label()),
+            kind,
+        }
+    }
+
+    /// Build a Kodo [`SettingRow`] for one verified `VehicleSettingKey`.
+    pub fn build_vehicle_setting_row(&self, key: VehicleSettingKey) -> SettingRow {
+        let raw = self.bcm_value(key);
+        let kind = match key {
+            VehicleSettingKey::WalkAwayLock
+            | VehicleSettingKey::ThreeBlinkTurnSignal
+            | VehicleSettingKey::RainSensingWipers => SettingKind::Toggle { on: raw != 0 },
+            VehicleSettingKey::HudHeight => SettingKind::Slider {
+                val: raw.clamp(-15, 15),
+                step: 1,
+                min: -15,
+                max: 15,
+                unit: "",
+                format: SliderFormat::Signed,
+            },
+            VehicleSettingKey::HudBrightness => SettingKind::Slider {
+                val: raw.clamp(-20, 20),
+                step: 1,
+                min: -20,
+                max: 20,
+                unit: "",
+                format: SliderFormat::Signed,
+            },
+            VehicleSettingKey::HudTilt => SettingKind::Slider {
+                val: raw.clamp(-5, 5),
+                step: 1,
+                min: -5,
+                max: 5,
+                unit: "",
+                format: SliderFormat::Signed,
+            },
+            VehicleSettingKey::AutoHeadlightSensitivity => SettingKind::Cycle {
+                options: BCM_HEADLIGHT_SENS_OPTIONS,
+                idx: (raw.clamp(1, 5) - 1) as usize,
+            },
+            VehicleSettingKey::DoorLockMode => SettingKind::Cycle {
+                options: BCM_DOOR_LOCK_OPTIONS,
+                idx: raw.clamp(0, 4) as usize,
+            },
+            VehicleSettingKey::AutoRelockTimeSec => SettingKind::Cycle {
+                options: BCM_AUTO_RELOCK_OPTIONS,
+                idx: nearest_bucket_index(raw, &BCM_AUTO_RELOCK_VALUES),
+            },
+            VehicleSettingKey::InteriorLightTimeoutSec => SettingKind::Cycle {
+                options: BCM_INTERIOR_LIGHT_OPTIONS,
+                idx: nearest_bucket_index(raw, &BCM_INTERIOR_LIGHT_VALUES),
+            },
+        };
+        SettingRow {
+            id: SettingRowId::VehicleSetting(key),
+            label: RowText::Static(vehicle_setting_ui_label(key)),
+            kind,
+        }
+    }
+
+    /// Build the unipolar `0..=100%` `car.hud` brightness slider row when `hud_verified` is active
+    /// without a separate BCM `HudBrightness` offset setting.
+    pub fn build_hud_brightness_percent_row(&self) -> SettingRow {
+        SettingRow {
+            id: SettingRowId::VehicleHudBrightnessPercent,
+            label: RowText::Static("HUD Brightness"),
+            kind: SettingKind::Slider {
+                val: i32::from(self.hud_brightness_percent.min(100)),
+                step: 5,
+                min: 0,
+                max: 100,
+                unit: "%",
+                format: SliderFormat::Unsigned,
+            },
+        }
+    }
+}
 
 /// Audio category row indices (`CAT_AUDIO = 0`).
 pub const AUDIO_ROW_NAV_DUCKING: usize = 0;
@@ -260,6 +719,7 @@ pub const SYSTEM_ROW_VIP_LINK: usize = 5;
 
 const AUDIO_ROWS: &[SettingRow] = &[
     SettingRow {
+        id: SettingRowId::AudioNavDucking,
         label: RowText::Static("Nav Ducking"),
         kind: SettingKind::Cycle {
             options: &["Gentle", "Balanced", "Strong", "Off"],
@@ -267,6 +727,7 @@ const AUDIO_ROWS: &[SettingRow] = &[
         },
     },
     SettingRow {
+        id: SettingRowId::AudioStartupVolCap,
         label: RowText::Static("Startup Vol Cap"),
         kind: SettingKind::Cycle {
             options: &["Last", "Quiet", "Medium"],
@@ -277,6 +738,7 @@ const AUDIO_ROWS: &[SettingRow] = &[
 
 const DISPLAY_ROWS: &[SettingRow] = &[
     SettingRow {
+        id: SettingRowId::DisplayIllumination,
         label: RowText::Static("Illumination"),
         kind: SettingKind::Cycle {
             options: &["Auto · Car Sync", "Night", "Day"],
@@ -284,6 +746,7 @@ const DISPLAY_ROWS: &[SettingRow] = &[
         },
     },
     SettingRow {
+        id: SettingRowId::DisplayNightTrim,
         label: RowText::Static("Night Trim"),
         kind: SettingKind::Slider {
             val: 0,
@@ -291,10 +754,11 @@ const DISPLAY_ROWS: &[SettingRow] = &[
             min: -2,
             max: 2,
             unit: "",
-            signed: true,
+            format: SliderFormat::Signed,
         },
     },
     SettingRow {
+        id: SettingRowId::DisplayAutoScreenOff,
         label: RowText::Static("Auto Screen-Off"),
         kind: SettingKind::Cycle {
             options: &["Off", "15 sec", "30 sec", "60 sec", "2 min"],
@@ -302,14 +766,17 @@ const DISPLAY_ROWS: &[SettingRow] = &[
         },
     },
     SettingRow {
+        id: SettingRowId::DisplayWakeForNav,
         label: RowText::Static("Wake for Nav"),
         kind: SettingKind::Toggle { on: true },
     },
     SettingRow {
+        id: SettingRowId::DisplayAudioBreath,
         label: RowText::Static("Audio Breath"),
         kind: SettingKind::Toggle { on: true },
     },
     SettingRow {
+        id: SettingRowId::DisplayTimeFormat,
         label: RowText::Static("Time Format"),
         kind: SettingKind::Cycle {
             options: &["12-Hour", "24-Hour"],
@@ -317,6 +784,7 @@ const DISPLAY_ROWS: &[SettingRow] = &[
         },
     },
     SettingRow {
+        id: SettingRowId::DisplayTimezone,
         label: RowText::Static("Timezone"),
         kind: SettingKind::Cycle {
             options: &["Eastern", "Central", "Mountain", "Pacific", "UTC"],
@@ -327,10 +795,12 @@ const DISPLAY_ROWS: &[SettingRow] = &[
 
 const CARPLAY_ROWS: &[SettingRow] = &[
     SettingRow {
+        id: SettingRowId::CarPlayAutoLaunch,
         label: RowText::Static("Auto-Launch"),
         kind: SettingKind::Toggle { on: true },
     },
     SettingRow {
+        id: SettingRowId::CarPlayCommanderHome,
         label: RowText::Static("Commander Home"),
         kind: SettingKind::Cycle {
             options: &["Stock + Fav", "Stock Mazda", "Short Home"],
@@ -338,6 +808,7 @@ const CARPLAY_ROWS: &[SettingRow] = &[
         },
     },
     SettingRow {
+        id: SettingRowId::CarPlayPairNew,
         label: RowText::Static("Pair New iPhone"),
         kind: SettingKind::Action {
             hint: RowText::Static("›"),
@@ -345,6 +816,7 @@ const CARPLAY_ROWS: &[SettingRow] = &[
         },
     },
     SettingRow {
+        id: SettingRowId::CarPlayStatus,
         label: RowText::Static("Status"),
         kind: SettingKind::Info {
             val: RowText::Static("Standby · MFi Ready"),
@@ -354,10 +826,12 @@ const CARPLAY_ROWS: &[SettingRow] = &[
 
 const SYSTEM_ROWS: &[SettingRow] = &[
     SettingRow {
+        id: SettingRowId::SystemReverseGuides,
         label: RowText::Static("Reverse Guides"),
         kind: SettingKind::Toggle { on: true },
     },
     SettingRow {
+        id: SettingRowId::SystemRebootStock,
         label: RowText::Static("Reboot to Stock Mazda"),
         kind: SettingKind::Action {
             hint: RowText::Static("›"),
@@ -365,6 +839,7 @@ const SYSTEM_ROWS: &[SettingRow] = &[
         },
     },
     SettingRow {
+        id: SettingRowId::SystemClearPairings,
         label: RowText::Static("Clear Pairings"),
         kind: SettingKind::Action {
             hint: RowText::Static("›"),
@@ -372,18 +847,21 @@ const SYSTEM_ROWS: &[SettingRow] = &[
         },
     },
     SettingRow {
+        id: SettingRowId::SystemStorage,
         label: RowText::Static("Storage"),
         kind: SettingKind::Info {
             val: RowText::Static("Temporary · RAM Only"),
         },
     },
     SettingRow {
+        id: SettingRowId::SystemOsVersion,
         label: RowText::Static("Greenlight OS"),
         kind: SettingKind::Info {
             val: RowText::Static("v1.0.0 · i.MX6Q"),
         },
     },
     SettingRow {
+        id: SettingRowId::SystemVipLink,
         label: RowText::Static("MCU / VIP Link"),
         kind: SettingKind::Info {
             val: RowText::Static("Offline"),
@@ -394,37 +872,44 @@ const SYSTEM_ROWS: &[SettingRow] = &[
 /// Static specification of the 4 honest v1.0 Settings categories (`Audio`, `Display`, `CarPlay`, `System`).
 #[derive(Debug, Clone, Copy)]
 pub struct SettingCategorySpec {
+    pub id: SettingCategoryId,
     pub name: &'static str,
     pub rows: &'static [SettingRow],
 }
 
 pub const SETTINGS_CATS: [SettingCategorySpec; 4] = [
     SettingCategorySpec {
+        id: SettingCategoryId::Audio,
         name: "Audio",
         rows: AUDIO_ROWS,
     },
     SettingCategorySpec {
+        id: SettingCategoryId::Display,
         name: "Display",
         rows: DISPLAY_ROWS,
     },
     SettingCategorySpec {
+        id: SettingCategoryId::CarPlay,
         name: "CarPlay",
         rows: CARPLAY_ROWS,
     },
     SettingCategorySpec {
+        id: SettingCategoryId::System,
         name: "System",
         rows: SYSTEM_ROWS,
     },
 ];
 
 /// Builds the mutable initial `Vec<SettingCategory>` once at `KodoEngine::new()`.
+/// Pre-allocates capacity for the optional 5th `Vehicle` tab and dynamic Audio EQ / CarPlay rows
+/// so capability updates and runtime navigation never reallocate on the 60 Hz render loop.
 pub fn default_settings_cats() -> Vec<SettingCategory> {
-    let mut out = Vec::with_capacity(SETTINGS_CATS.len());
+    let mut out = Vec::with_capacity(5);
     for spec in &SETTINGS_CATS {
-        // Reserve modest extra capacity in CarPlay for up to 8 paired devices with zero reallocations.
-        let mut rows = Vec::with_capacity(spec.rows.len() + 8);
+        let mut rows = Vec::with_capacity(spec.rows.len() + 10);
         rows.extend_from_slice(spec.rows);
         out.push(SettingCategory {
+            id: spec.id,
             name: spec.name,
             rows,
         });
@@ -632,12 +1117,55 @@ pub fn format_slider_val(val: i32, unit: &str, signed: bool) -> StackStr<32> {
     s
 }
 
+/// Zero-allocation slider value formatter with full Kodo Rule 05 domain formatting (`#31`).
+pub fn format_slider_value(val: i32, unit: &str, format: SliderFormat) -> StackStr<32> {
+    let mut s = StackStr::<32>::new();
+    match format {
+        SliderFormat::Signed => {
+            if val > 0 {
+                let _ = write!(s, "+{}{}", val, unit);
+            } else {
+                let _ = write!(s, "{}{}", val, unit);
+            }
+        }
+        SliderFormat::Fade => {
+            if val < 0 {
+                let _ = write!(s, "R{}", val.saturating_abs());
+            } else if val > 0 {
+                let _ = write!(s, "F{}", val);
+            } else {
+                let _ = write!(s, "Center");
+            }
+        }
+        SliderFormat::Balance => {
+            if val < 0 {
+                let _ = write!(s, "L{}", val.saturating_abs());
+            } else if val > 0 {
+                let _ = write!(s, "R{}", val);
+            } else {
+                let _ = write!(s, "Center");
+            }
+        }
+        SliderFormat::ZeroOff => {
+            if val <= 0 {
+                let _ = write!(s, "Off");
+            } else {
+                let _ = write!(s, "{}{}", val, unit);
+            }
+        }
+        SliderFormat::Unsigned => {
+            let _ = write!(s, "{}{}", val, unit);
+        }
+    }
+    s
+}
+
 /// Convenience helper formatting a `SettingKind::Slider` row with zero allocation.
 pub fn format_slider_row(row: &SettingRow) -> StackStr<32> {
     match row.kind {
         SettingKind::Slider {
-            val, unit, signed, ..
-        } => format_slider_val(val, unit, signed),
+            val, unit, format, ..
+        } => format_slider_value(val, unit, format),
         _ => StackStr::new(),
     }
 }

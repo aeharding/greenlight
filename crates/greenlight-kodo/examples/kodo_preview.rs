@@ -717,6 +717,160 @@ pub fn run() -> Result<(), String> {
     step_settled(&mut maps_eng, 65, &mut mt);
     shot("26-home-maps-stop", &maps_eng, &mut renderer)?;
 
+    // =========================================================================
+    // #31 Track 3: Capability-Gated OEM Settings (Default 4-Tab, Bose EQ, Full 5-Tab)
+    // =========================================================================
+    use greenlight_kodo::state::{
+        AudioEqParam, CapabilitySupport, HalCapabilities, KodoVehicleState, SettingCategoryId,
+        VehicleSettingKey, VehicleSettingValue,
+    };
+
+    let make_oem_eng = |veh_state: KodoVehicleState, now_t: &mut f64| -> KodoEngine {
+        let mut e = KodoEngine::new_live();
+        e.handle_input(KodoInput::CarPlayConnected(true), *now_t);
+        e.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 10,
+                minute: 14,
+                date_label: StackStr::from_str_trunc("SUN · DEC 6"),
+                clock_valid: true,
+                outside_temp_f: Some(42),
+            },
+            *now_t,
+        );
+        e.set_system_telemetry(
+            "GL_DATA · Persistent",
+            "v1.0.0 · i.MX6Q",
+            "VIP SPI · Online",
+            "Connected · 60 FPS",
+        );
+        e.handle_input(KodoInput::VehicleCapabilitiesUpdated(veh_state), *now_t);
+        e.handle_input(KodoInput::GoScreen(Screen::Settings), *now_t);
+        step_settled(&mut e, 55, now_t);
+        e
+    };
+
+    // 27. Default Fail-Closed Boot (0 verified OEM controls -> 100% honest 4-tab Audio!)
+    let mut ot = 60.0f64;
+    let oem_default = make_oem_eng(KodoVehicleState::default(), &mut ot);
+    shot("27-settings-default-4tab-honest", &oem_default, &mut renderer)?;
+
+    // 28. Bose External Amp + Verified VBS_AM EQ (4 tabs, bipolar center-out sliders + Center neutral tick!)
+    let caps_bose = HalCapabilities {
+        board_id: "mazda-gen1-imx6q".into(),
+        has_backup_camera: true,
+        has_mfi_coprocessor: true,
+        has_hud: false,
+        has_commander_knob: true,
+        display_width: 800,
+        display_height: 480,
+        hud_support: CapabilitySupport::Unsupported,
+        hud_live_tx_enabled: false,
+        supported_audio_eq: AudioEqParam::ALL
+            .iter()
+            .map(|&p| p.descriptor(CapabilitySupport::Verified, true))
+            .collect(),
+        supported_vehicle_settings: Vec::new(),
+    };
+    let st_bose = KodoVehicleState::from_hal_capabilities(
+        &caps_bose,
+        true,
+        60,
+        |p| match p {
+            AudioEqParam::Bass => 3,
+            AudioEqParam::Treble => 1,
+            AudioEqParam::Fade => 2,
+            AudioEqParam::Balance => 0,
+            AudioEqParam::Centerpoint => 1,
+            AudioEqParam::AudioPilot => 0,
+            AudioEqParam::SpeedVolume => 4,
+        },
+        |k| k.default_value(),
+    );
+    let mut oem_bose = make_oem_eng(st_bose, &mut ot);
+    oem_bose.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ot); // Enter Audio Pane (row 0 = Bass +3)
+    step_settled(&mut oem_bose, 40, &mut ot);
+    shot("28-settings-bose-eq-verified", &oem_bose, &mut renderer)?;
+
+    // 29. Bipolar Inline 3-Strand Living Silk Slider on Bass +3 (center-out glow + 2x14px neutral tick!)
+    oem_bose.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ot); // Expand Bass slider
+    step_settled(&mut oem_bose, 45, &mut ot);
+    shot("29-settings-bose-eq-inline-silk", &oem_bose, &mut renderer)?;
+
+    // 30. Scrolled Bose Audio tab (Centerpoint On, AudioPilot Off, Speed Volume 4, Nav Ducking)
+    oem_bose.handle_input(KodoInput::KeyPress(HardKey::Back), ot); // Exit Adjust -> Pane
+    for _ in 0..5 {
+        oem_bose.handle_input(KodoInput::CommanderRotate(1), ot);
+    }
+    step_settled(&mut oem_bose, 45, &mut ot);
+    shot("30-settings-bose-eq-scrolled-toggles", &oem_bose, &mut renderer)?;
+
+    // 33. System tab with Bose VBS_AM verified -> classy read-only "Amplifier: Bose External" info row!
+    oem_bose.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        ot,
+    );
+    oem_bose.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ot);
+    for _ in 0..3 {
+        oem_bose.handle_input(KodoInput::CommanderRotate(1), ot);
+    }
+    step_settled(&mut oem_bose, 45, &mut ot);
+    shot("33-settings-system-bose-amplifier", &oem_bose, &mut renderer)?;
+
+    // 31. Full Verified 5-Tab Layout (Audio · Vehicle · Display · CarPlay · System @ 156px pitch!)
+    let caps_full = HalCapabilities {
+        has_hud: true,
+        hud_support: CapabilitySupport::Verified,
+        hud_live_tx_enabled: true,
+        supported_vehicle_settings: VehicleSettingKey::ALL
+            .iter()
+            .filter(|&&k| k != VehicleSettingKey::HudBrightness) // Exercise 0..=100% ADD HUD Brightness row!
+            .map(|&k| k.descriptor(CapabilitySupport::Verified, true))
+            .collect(),
+        ..caps_bose
+    };
+    let st_full = KodoVehicleState::from_hal_capabilities(
+        &caps_full,
+        true,
+        75,
+        |p| match p {
+            AudioEqParam::Bass => 3,
+            AudioEqParam::Treble => 1,
+            AudioEqParam::Fade => 2,
+            AudioEqParam::Balance => 0,
+            AudioEqParam::Centerpoint => 1,
+            AudioEqParam::SpeedVolume => 4,
+            _ => 0,
+        },
+        |k| match k {
+            VehicleSettingKey::HudHeight => VehicleSettingValue::Int(4),
+            VehicleSettingKey::HudTilt => VehicleSettingValue::Int(0),
+            VehicleSettingKey::WalkAwayLock => VehicleSettingValue::Bool(true),
+            VehicleSettingKey::ThreeBlinkTurnSignal => VehicleSettingValue::Bool(true),
+            VehicleSettingKey::RainSensingWipers => VehicleSettingValue::Bool(true),
+            VehicleSettingKey::AutoHeadlightSensitivity => VehicleSettingValue::Int(3),
+            VehicleSettingKey::DoorLockMode => VehicleSettingValue::Int(2),
+            VehicleSettingKey::AutoRelockTimeSec => VehicleSettingValue::Int(60),
+            VehicleSettingKey::InteriorLightTimeoutSec => VehicleSettingValue::Int(15),
+            _ => k.default_value(),
+        },
+    );
+    let mut oem_full = make_oem_eng(st_full, &mut ot);
+    oem_full.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+        ot,
+    );
+    oem_full.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ot); // Enter Vehicle Pane
+    step_settled(&mut oem_full, 45, &mut ot);
+    shot("31-settings-5tab-vehicle-hud-bcm", &oem_full, &mut renderer)?;
+
+    // 32. Scrolled 5-Tab Vehicle BCM cycles (Rain Wipers, Headlight Sens., Door Lock Mode, Auto Relock)
+    for _ in 0..6 {
+        oem_full.handle_input(KodoInput::CommanderRotate(1), ot);
+    }
+    step_settled(&mut oem_full, 45, &mut ot);
+    shot("32-settings-5tab-vehicle-bcm-cycles", &oem_full, &mut renderer)?;
+
     // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
     let b0 = Instant::now();
     for _ in 0..120 {

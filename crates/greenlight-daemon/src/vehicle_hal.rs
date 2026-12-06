@@ -30,6 +30,7 @@ use greenlight_hal_mazda_gen1::audio::AmplifierProfile;
 use greenlight_hal_mazda_gen1::oem_controls::{OemBusTxPolicy, VbsAmValueEncoding};
 use greenlight_hal_mazda_gen1::vip::VipMessage;
 use greenlight_hal_mazda_gen1::MazdaGen1Hal;
+use greenlight_kodo::state::{KodoAction, KodoVehicleState};
 use greenlight_persist::UserSettings;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -125,6 +126,7 @@ pub struct VehicleHalCoordinator {
     reverse_active: bool,
     active_tbt_owner: Option<ResourceOwner>,
     pending_vip_tx: VecDeque<VipMessage>,
+    state_revision: u64,
 }
 
 impl VehicleHalCoordinator {
@@ -140,6 +142,47 @@ impl VehicleHalCoordinator {
             reverse_active: false,
             active_tbt_owner: None,
             pending_vip_tx: VecDeque::new(),
+            state_revision: 1,
+        }
+    }
+
+    /// Monotonic revision bumped whenever hydrated or mutated EQ/BCM/HUD state changes
+    /// so the 60 Hz compositor loop syncs `KodoEngine` with zero polling overhead.
+    pub fn state_revision(&self) -> u64 {
+        self.state_revision
+    }
+
+    /// Build a zero-allocation, Rule-05-filtered [`KodoVehicleState`] snapshot for `KodoEngine`
+    /// (`#31` Track 3): strictly hides any control whose `support != Verified` or `!live_tx_enabled`.
+    pub fn kodo_vehicle_state(&self) -> KodoVehicleState {
+        let caps = self.hal.capabilities();
+        KodoVehicleState::from_hal_capabilities(
+            &caps,
+            self.hal.amplifier_profile() == AmplifierProfile::BoseExternalAmp,
+            self.hal.hud().brightness_percent(),
+            |param| self.hal.bose_eq().get(param),
+            |key| self.hal.bcm_settings().get(key),
+        )
+    }
+
+    /// Route an OEM capability-gated [`KodoAction`] (`SetAudioEq`, `SetVehicleSetting`,
+    /// `SetHudBrightness`) through full `VehicleHalCoordinator` policy, Reverse interlock,
+    /// VIP SPI outbox, and `PersistRuntime` validation. Returns `None` for non-OEM actions.
+    pub fn apply_kodo_action(&mut self, action: KodoAction) -> Option<VehicleHalResponse> {
+        match action {
+            KodoAction::SetAudioEq { param, value } => {
+                Some(self.handle_request(VehicleHalRequest::SetAudioEq { param, value }))
+            }
+            KodoAction::SetVehicleSetting { key, value } => {
+                Some(self.handle_request(VehicleHalRequest::SetVehicleSetting {
+                    key,
+                    value: value.to_hal(),
+                }))
+            }
+            KodoAction::SetHudBrightness { percent } => {
+                Some(self.handle_request(VehicleHalRequest::SetHudBrightness { percent }))
+            }
+            _ => None,
         }
     }
 
@@ -211,6 +254,7 @@ impl VehicleHalCoordinator {
         }
 
         self.hal.set_oem_tx_policy(saved_policy);
+        self.state_revision = self.state_revision.wrapping_add(1);
         bcm_hydrated
     }
 
@@ -371,6 +415,7 @@ impl VehicleHalCoordinator {
             false
         };
 
+        self.state_revision = self.state_revision.wrapping_add(1);
         VehicleHalResponse::ok(
             format!("set VBS_AM EQ {}={value}", param.as_str()),
             queued,
@@ -437,6 +482,7 @@ impl VehicleHalCoordinator {
             false
         };
 
+        self.state_revision = self.state_revision.wrapping_add(1);
         VehicleHalResponse::ok(
             format!("set vehicle setting {}={value:?}", key.as_str()),
             queued,
@@ -476,6 +522,7 @@ impl VehicleHalCoordinator {
             return VehicleHalResponse::rejected(VehicleHalStatus::BadRequest, e.to_string());
         }
         let queued = self.drain_hal_vip_tx();
+        self.state_revision = self.state_revision.wrapping_add(1);
         VehicleHalResponse::ok(format!("set ADD HUD brightness={percent}%"), queued, false)
     }
 
@@ -1006,5 +1053,92 @@ mod tests {
 
         assert_eq!(eq_resp.status, VehicleHalStatus::DisabledByPolicy);
         assert_eq!(eq_resp.vip_frames_queued, 0);
+    }
+
+    #[test]
+    fn kodo_oem_settings_ui_roundtrip_capability_gating_glctl_sync_and_rejection_snapback() {
+        use greenlight_kodo::state::{
+            KodoEngine, KodoInput, KodoSettingValue, SettingCategoryId, SettingKind, SettingRowId,
+        };
+
+        // 1. Default fail-closed config -> 0 verified OEM rows, identical 4-tab v1.0 Settings!
+        let coord_default = VehicleHalCoordinator::new(VehicleHalConfig::default(), None);
+        let mut eng = KodoEngine::new_live();
+        eng.handle_input(
+            KodoInput::VehicleCapabilitiesUpdated(coord_default.kodo_vehicle_state()),
+            1.0,
+        );
+        assert_eq!(eng.settings_cats().len(), 4);
+        assert!(eng.category_index(SettingCategoryId::Vehicle).is_none());
+        assert_eq!(eng.settings_cats()[0].rows.len(), 2); // Nav Ducking + Startup Vol Cap only
+        assert!(eng.find_setting_row(SettingRowId::SystemAmplifier).is_none());
+
+        // 2. Bose External Amp + opt-in VBS_AM EQ TX -> 7 verified EQ rows at top of Audio + Amplifier info row!
+        let cfg_bose = VehicleHalConfig {
+            amp_profile: AmplifierProfile::BoseExternalAmp,
+            tx_policy: OemBusTxPolicy {
+                vbs_am_eq_tx_enabled: true,
+                ..OemBusTxPolicy::default()
+            },
+            ..VehicleHalConfig::default()
+        };
+        let mut coord_bose = VehicleHalCoordinator::new(cfg_bose, None);
+        eng.handle_input(
+            KodoInput::VehicleCapabilitiesUpdated(coord_bose.kodo_vehicle_state()),
+            1.1,
+        );
+        assert_eq!(eng.settings_cats().len(), 4); // Vehicle stays hidden (BCM/HUD are still OptInExperimental)
+        assert_eq!(eng.settings_cats()[0].rows.len(), 9); // 7 Bose EQ + Nav Ducking + Startup Vol Cap
+        assert!(eng.find_setting_row(SettingRowId::SystemAmplifier).is_some());
+
+        // Kodo action SetAudioEq(Bass, +3) -> accepted by coordinator, queues 0x0189 VIP TX, bumps revision!
+        let rev0 = coord_bose.state_revision();
+        let resp = coord_bose
+            .apply_kodo_action(KodoAction::SetAudioEq {
+                param: AudioEqParam::Bass,
+                value: 3,
+            })
+            .expect("handled OEM action");
+        assert!(resp.status.is_ok());
+        assert_eq!(resp.vip_frames_queued, 1);
+        assert!(coord_bose.state_revision() > rev0);
+        assert_eq!(
+            coord_bose.pop_vip_tx().unwrap().msg_id,
+            greenlight_hal_mazda_gen1::tuner::MSG_AM_AUDIO_SETTINGS
+        );
+
+        // 3. External glctl IPC mutation (Centerpoint=1) -> revision bump -> Kodo live sync!
+        let rev1 = coord_bose.state_revision();
+        let ipc_resp = coord_bose.handle_request(VehicleHalRequest::SetAudioEq {
+            param: AudioEqParam::Centerpoint,
+            value: 1,
+        });
+        assert!(ipc_resp.status.is_ok());
+        assert!(coord_bose.state_revision() > rev1);
+        eng.handle_input(
+            KodoInput::VehicleCapabilitiesUpdated(coord_bose.kodo_vehicle_state()),
+            1.2,
+        );
+        assert!(matches!(
+            eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Centerpoint))
+                .map(|r| r.kind),
+            Some(SettingKind::Toggle { on: true })
+        ));
+        assert!(matches!(
+            eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Bass))
+                .map(|r| r.kind),
+            Some(SettingKind::Slider { val: 3, .. })
+        ));
+
+        // 4. FMVSS 111 Reverse rejection snap-back: rejected SetVehicleSetting NEVER lies or queues TX!
+        coord_bose.set_reverse_active(true);
+        let rej = coord_bose
+            .apply_kodo_action(KodoAction::SetVehicleSetting {
+                key: VehicleSettingKey::WalkAwayLock,
+                value: KodoSettingValue::Bool(true),
+            })
+            .expect("handled OEM action");
+        assert_eq!(rej.status, VehicleHalStatus::InhibitedByReverse);
+        assert_eq!(rej.vip_frames_queued, 0);
     }
 }

@@ -2499,6 +2499,11 @@ fn run_kodo_gles_compositor_loop(
         vehicle_hal.set_reverse_active(true);
     }
     let initial_vhal_hydrated = vehicle_hal.hydrate_from_settings(&initial_settings);
+    engine.handle_input(
+        KodoInput::VehicleCapabilitiesUpdated(vehicle_hal.kodo_vehicle_state()),
+        0.0,
+    );
+    let mut last_vhal_rev = vehicle_hal.state_revision();
     let mut vhal_late_hydrated =
         persist_rt.storage_mode().is_persistent() && initial_vhal_hydrated;
     let mut vhal_late_eq_hydrated = persist_rt.storage_mode().is_persistent();
@@ -3303,6 +3308,7 @@ fn run_kodo_gles_compositor_loop(
         drained_actions.extend(engine.drain_actions());
         for action in drained_actions.drain(..) {
             subsys.on_kodo_action(action, now_ms, &mut engine, now_s);
+            let mut oem_hal_rejected = false;
             match action {
                 KodoAction::UsbSetPlaying(play) => {
                     if play && !prewake.is_audio_muted() {
@@ -3345,6 +3351,30 @@ fn run_kodo_gles_compositor_loop(
                     subsys.clear_all_carplay_pairings();
                     subsys.on_bluetooth_bond_change(0);
                 }
+                KodoAction::SetAudioEq { .. }
+                | KodoAction::SetVehicleSetting { .. }
+                | KodoAction::SetHudBrightness { .. } => {
+                    if let Some(resp) = vehicle_hal.apply_kodo_action(action) {
+                        if resp.status.is_ok() {
+                            last_vhal_rev = vehicle_hal.state_revision();
+                        } else {
+                            oem_hal_rejected = true;
+                            eprintln!(
+                                "GREENLIGHT_KODO_VHAL_REJECT: status={} detail={}",
+                                resp.status.as_code(),
+                                resp.detail
+                            );
+                            // Rule 05 honesty: immediately snap UI back to authoritative HAL value!
+                            engine.handle_input(
+                                KodoInput::VehicleCapabilitiesUpdated(
+                                    vehicle_hal.kodo_vehicle_state(),
+                                ),
+                                now_s,
+                            );
+                            last_vhal_rev = vehicle_hal.state_revision();
+                        }
+                    }
+                }
                 KodoAction::SettingChanged {
                     cat_idx: CAT_DISPLAY,
                     row_idx: DISPLAY_ROW_TIMEZONE,
@@ -3355,12 +3385,14 @@ fn run_kodo_gles_compositor_loop(
                 }
                 _ => {}
             }
-            for cmd in kodo_action_to_hal_commands(action) {
-                // NightTrim brightness is already applied through DayNightBacklightController above
-                if matches!(cmd, CarCommand::Display(DisplayCommand::SetBrightness { .. })) {
-                    emit_hal_command(ts_ms, subsys.current_hal_brightness_cmd());
-                } else {
-                    emit_hal_command(ts_ms, cmd);
+            if !oem_hal_rejected {
+                for cmd in kodo_action_to_hal_commands(action) {
+                    // NightTrim brightness is already applied through DayNightBacklightController above
+                    if matches!(cmd, CarCommand::Display(DisplayCommand::SetBrightness { .. })) {
+                        emit_hal_command(ts_ms, subsys.current_hal_brightness_cmd());
+                    } else {
+                        emit_hal_command(ts_ms, cmd);
+                    }
                 }
             }
         }
@@ -3426,6 +3458,14 @@ fn run_kodo_gles_compositor_loop(
         vehicle_hal.sync_tbt_owner_from_modes(subsys.modes.turn_by_turn_owner());
         if let Some(ref mut vhal_srv) = vehicle_hal_ipc {
             vhal_srv.poll_and_serve(4, |req| vehicle_hal.handle_request(req));
+        }
+        let vhal_rev_now = vehicle_hal.state_revision();
+        if vhal_rev_now != last_vhal_rev {
+            last_vhal_rev = vhal_rev_now;
+            engine.handle_input(
+                KodoInput::VehicleCapabilitiesUpdated(vehicle_hal.kodo_vehicle_state()),
+                now_s,
+            );
         }
 
         while let Some(cmd) = subsys.pop_hal_cmd() {
