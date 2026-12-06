@@ -3,7 +3,8 @@
 #
 # Builds and verifies a pull-SD-to-stock 4-partition SD card image per `docs/boot-spec.md`
 # completely loop-free and unprivileged (macOS, Linux, Docker, CI):
-#   p1  FAT32  CMUBOOT   (256 MiB default) — cmu-boot.toml, cmu-boot.state, greenlight-boot, boot/*
+#   p1  FAT32  CMUBOOT   (256 MiB default) — cmu-boot.toml, cmu-boot.state, greenlight-boot,
+#                                            boot/{oc_kexec_jump*.ko, zImage*, *.dtb, initramfs*.cpio.{xz,gz}}
 #   p2  ext4   GL_SYS_A  (1024 MiB default) — Atomic A/B OS slot A
 #   p3  ext4   GL_SYS_B  (1024 MiB default) — Atomic A/B OS slot B
 #   p4  ext4   GL_DATA   (512 MiB default)  — Persistent settings & secret vaults (greenlight-persist)
@@ -52,6 +53,19 @@ BUILD_CARRIER=0
 NO_CARRIER_BIN=0
 RUN_FSCK=1
 
+CLEANUP_DIRS=()
+TMP_IMAGE=""
+cleanup_all() {
+  if [[ -n "$TMP_IMAGE" ]]; then
+    rm -f -- "$TMP_IMAGE"
+  fi
+  local d
+  for d in "${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}"; do
+    [[ -n "$d" ]] && rm -rf -- "$d"
+  done
+}
+trap cleanup_all EXIT
+
 usage() {
   cat <<EOF
 Usage:
@@ -60,18 +74,22 @@ Usage:
   $(basename "$0") --verify-only <FILE.img> [--greenlight-boot-bin <BIN>] [--no-fsck]
 
 Target modes (choose exactly one):
-  --output-image <FILE.img>     Build sparse loop-free 4-partition SD image + offline verify.
+  --output-image <FILE.img>     Build sparse loop-free 4-partition SD image + offline verify
+                                (atomically published only after all verification checks pass).
   --target-dir <DIR>            Pack directly into an existing mounted FAT32 CMUBOOT directory
-                                (with strict Zero-Brick host/mount safety guards).
+                                (pre-staged & verified before any target mutation, with Zero-Brick guards).
   --verify-only <FILE.img>      Run full offline verification against an existing .img file.
 
-Payload options:
-  --artifact-dir <DIR>          Auto-discover oc_kexec*.ko, zImage*, *.dtb, initramfs*.cpio.{gz,xz}
-  --kexec-module <PATH>         Explicit path to oc_kexec*.ko (e.g. oc_kexec_jump-hw11.ko)
+Payload options (#18 staged oc_kexec_jump.ko + .cpio.xz/.cpio.gz supported):
+  --artifact-dir <DIR>          Auto-discover oc_kexec_jump*.ko (or legacy oc_kexec*.ko), zImage*,
+                                *.dtb, initramfs*.cpio.{xz,gz}
+  --kexec-module <PATH>         Explicit path to oc_kexec_jump*.ko (or legacy oc_kexec*.ko)
   --kernel <PATH>               Explicit path to zImage*
   --dtb <PATH>                  Explicit path to *.dtb
-  --initramfs <PATH>            Explicit path to initramfs*.cpio.{gz,xz}
-  --kexec-mode <auto|staged|embedded>  Optional kexec_mode passed through if supported
+  --initramfs <PATH>            Explicit path to initramfs*.cpio.{xz,gz}
+  --kexec-mode <auto|staged|embedded>
+                                Kexec handoff mode (default: auto -> staged for oc_kexec_jump*.ko,
+                                DDR3 stager supporting up to 64 MiB payloads)
   --boot-subdir <DIR>           Subdirectory under CMUBOOT root (default: boot)
 
 Manifest & safety policy:
@@ -94,7 +112,7 @@ Chainloader binaries:
   --carrier-bin <BIN>           Static ARMv7 musl greenlight-boot binary to bundle on CMUBOOT
   --build-carrier               Cross-compile armv7-unknown-linux-musleabihf carrier binary
   --no-carrier-bin              Do not bundle /greenlight-boot onto CMUBOOT
-  --no-fsck                     Skip external fsck_msdos/e2fsck checks during verification
+  --no-fsck                     Skip external fsck_msdos/fsck.fat/dosfsck/e2fsck checks during verification
   -h, --help                    Show this help message
 
 See docs/in-car-install.md and docs/boot-spec.md for flashing and in-car recovery instructions.
@@ -186,57 +204,109 @@ resolve_host_greenlight_boot() {
 
 validate_safe_target_dir() {
   local raw="$1"
-  if [[ -L "$raw" ]]; then
+  # Strip trailing slashes (preserving "/") BEFORE [[ -L ]] so "$sym/" cannot bypass symlink check!
+  local stripped="$raw"
+  while [[ "$stripped" != "/" && "$stripped" == */ ]]; do
+    stripped="${stripped%/}"
+  done
+  if [[ -L "$stripped" ]]; then
     echo "ZERO-BRICK ERROR: --target-dir must not be a symlink: $raw" >&2
     exit 1
   fi
-  if [[ ! -d "$raw" ]]; then
+  # Walk every existing component with os.lstat (rejecting any symlink) & validate protected paths
+  python3 - "$BUILDER_PY" "$stripped" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+    mod.check_safe_target_dir_path(sys.argv[2])
+except mod.ImageError as exc:
+    print(f"ZERO-BRICK ERROR: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+  if [[ ! -d "$stripped" ]]; then
     echo "error: --target-dir does not exist or is not a directory: $raw" >&2
     exit 1
   fi
   local canon
-  canon="$(cd "$raw" && pwd -P)"
+  canon="$(cd -- "$stripped" && pwd -P)"
   case "$canon" in
-    /|/System|/System/*|/Library|/Library/*|/Applications|/Applications/*|/Users|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/var|/lib|/lib/*|/boot|/boot/*|/jci|/jci/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/tmp/mnt/data_persist|/tmp/mnt/data_persist/*)
+    /|/System|/System/*|/Library|/Library/*|/Applications|/Applications/*|/Users|/etc|/etc/*|/private/etc|/private/etc/*|/private/var|/private/var/db|/private/var/db/*|/private/tmp|/private/tmp/mnt/data_persist|/private/tmp/mnt/data_persist/*|/Volumes|/root|/tmp|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/var|/var/db|/var/db/*|/lib|/lib/*|/lib64|/lib64/*|/boot|/boot/*|/jci|/jci/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/tmp/mnt/data_persist|/tmp/mnt/data_persist/*)
       echo "ZERO-BRICK ERROR: refusing to pack into protected OS/internal path: $canon" >&2
       exit 1
       ;;
   esac
 
-  # On Linux, verify the target mount is NOT backed by internal flash/eMMC/NOR/NAND!
+  # On Linux, verify the target mount is NOT backed by internal flash/eMMC/NOR/NAND (matches classify_device)!
   if [[ -r /proc/mounts ]]; then
-    python3 - "$canon" <<'PY'
-import os, sys
-target = os.path.realpath(sys.argv[1]).rstrip("/") or "/"
-best_mp, best_dev = "", ""
-with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as f:
-    for line in f:
-        parts = line.split()
-        if len(parts) < 3:
-            continue
-        dev, mp = parts[0], parts[1].replace("\\040", " ").rstrip("/") or "/"
-        if target == mp or (mp == "/" and target.startswith("/")) or target.startswith(mp + "/"):
-            if len(mp) >= len(best_mp):
-                best_mp, best_dev = mp, dev
-forbidden_dev = ("/dev/mtd", "/dev/ubi", "/dev/ffx")
-if any(best_dev.startswith(p) for p in forbidden_dev):
-    print(f"ZERO-BRICK ERROR: target {target} is backed by internal flash device {best_dev}!", file=sys.stderr)
+    python3 - "$BUILDER_PY" "$canon" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+    mod.check_linux_mount_safety(sys.argv[2])
+except mod.ImageError as exc:
+    print(str(exc), file=sys.stderr)
     sys.exit(1)
-if best_dev.startswith("/dev/"):
-    real_dev = os.path.realpath(best_dev)
-    base = os.path.basename(real_dev)
-    if base.startswith("mmcblk") or base.startswith("nvme"):
-        base_blk = base.split("p", 1)[0]
-    else:
-        base_blk = base.rstrip("0123456789")
-    sys_blk = f"/sys/block/{base_blk}"
-    if os.path.exists(sys_blk):
-        sys_real = os.path.realpath(sys_blk)
-        for bad in ("2198000", "usdhc3", "219c000", "usdhc4", "00112000", "112000.nand", "112000.gpmi", "gpmi", "2008000", "ecspi1", "21bc000", "ocotp"):
-            if bad in sys_real.lower():
-                print(f"ZERO-BRICK ERROR: target {target} resolves to forbidden internal controller ({sys_real})!", file=sys.stderr)
-                sys.exit(1)
 PY
+  fi
+}
+
+run_boot_dir_dry_run_checks() {
+  local boot_dir="$1"
+  local quiet="${2:-0}"
+  local gpio_dir
+  gpio_dir="$(mktemp -d -t gl-sim-gpio.XXXXXX)"
+  CLEANUP_DIRS+=("$gpio_dir")
+  local idle_gpio="${gpio_dir}/sim_reverse_idle"
+  local rev_gpio="${gpio_dir}/sim_reverse_engaged"
+  printf '1\n' > "$idle_gpio"
+  printf '0\n' > "$rev_gpio"
+
+  local dry_out
+  if ! dry_out="$("$GREENLIGHT_BOOT_BIN" dry-run --boot-dir "$boot_dir" --reverse-gpio "$idle_gpio" --reverse-active-low 2>&1)"; then
+    echo "error: greenlight-boot dry-run (idle Reverse) failed: $dry_out" >&2
+    exit 1
+  fi
+  if [[ "$dry_out" != *"WOULD_CHAINLOAD"* ]]; then
+    echo "error: greenlight-boot dry-run (idle Reverse) did not report WOULD_CHAINLOAD: $dry_out" >&2
+    exit 1
+  fi
+  if [[ "$quiet" -eq 0 ]]; then
+    echo "  [OK] greenlight-boot dry-run (idle Reverse) -> WOULD_CHAINLOAD"
+  fi
+
+  # FMVSS 111 check: when defer_on_reverse is enabled (default), verify Reverse asserted -> exit 13!
+  local defer_enabled
+  defer_enabled="$(python3 - "$BUILDER_PY" "${boot_dir}/cmu-boot.toml" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+doc = mod.verify_no_internal_flash_refs(pathlib.Path(sys.argv[2]))
+safety = doc.get("safety")
+defer = True
+if isinstance(safety, dict) and "defer_on_reverse" in safety:
+    defer = safety["defer_on_reverse"] is not False
+print("1" if defer else "0")
+PY
+)"
+  if [[ "$defer_enabled" == "1" ]]; then
+    local rev_err=""
+    local rev_rc=0
+    set +e
+    rev_err="$("$GREENLIGHT_BOOT_BIN" dry-run --boot-dir "$boot_dir" --reverse-gpio "$rev_gpio" --reverse-active-low 2>&1 >/dev/null)"
+    rev_rc=$?
+    set -e
+    if [[ "$rev_rc" -ne 13 || "$rev_err" != *"REVERSE_ENGAGED"* ]]; then
+      echo "error: FMVSS 111 Reverse check failed (expected rc=13 REVERSE_ENGAGED, got rc=${rev_rc}): ${rev_err}" >&2
+      exit 1
+    fi
+    if [[ "$quiet" -eq 0 ]]; then
+      echo "  [OK] greenlight-boot dry-run (FMVSS 111 Reverse asserted) -> exit 13 REVERSE_ENGAGED"
+    fi
   fi
 }
 
@@ -266,6 +336,12 @@ elif [[ -z "$CARRIER_BIN" && "$NO_CARRIER_BIN" -eq 0 ]]; then
   fi
 fi
 
+if [[ "$NO_CARRIER_BIN" -eq 1 ]]; then
+  echo "  [WARN] /greenlight-boot carrier binary omitted (--no-carrier-bin); CMUBOOT will not include the ARMv7 chainloader" >&2
+elif [[ -z "$CARRIER_BIN" ]]; then
+  echo "  [WARN] /greenlight-boot carrier binary omitted (prebuilt ARMv7 binary not found; pass --build-carrier or --carrier-bin <BIN> to bundle it)" >&2
+fi
+
 # Build greenlight-boot pack argument array
 PACK_ARGS=(
   pack
@@ -291,60 +367,166 @@ if [[ -n "$KEXEC_MODE" ]]; then
   fi
 fi
 
-# ── Mode 2: --target-dir (Direct to mounted FAT32 CMUBOOT dir) ───────────────
-if [[ -n "$TARGET_DIR" ]]; then
-  validate_safe_target_dir "$TARGET_DIR"
-  echo "=== Packing & Verifying Mounted CMUBOOT Directory: $TARGET_DIR ==="
-  "$GREENLIGHT_BOOT_BIN" "${PACK_ARGS[@]}" --out-dir "$TARGET_DIR"
+# Pre-validate --cmdline and --carrier-bin upfront (fail closed before mutating anything!)
+if [[ -n "$CMDLINE" ]]; then
+  python3 - "$BUILDER_PY" "$CMDLINE" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+    mod.verify_no_internal_flash_text(sys.argv[2], "--cmdline")
+except mod.ImageError as exc:
+    print(f"SD_IMAGE_ERROR: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+fi
 
-  if [[ -n "$CARRIER_BIN" && "$NO_CARRIER_BIN" -eq 0 ]]; then
-    python3 - "$BUILDER_PY" "$CARRIER_BIN" <<'PY'
+if [[ -n "$CARRIER_BIN" && "$NO_CARRIER_BIN" -eq 0 ]]; then
+  python3 - "$BUILDER_PY" "$CARRIER_BIN" <<'PY'
 import importlib.util, pathlib, sys
 spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-desc = mod.verify_armv7_static_carrier_elf(pathlib.Path(sys.argv[2]))
-print(f"  [OK] carrier binary verified: {desc}")
+try:
+    desc = mod.verify_armv7_static_carrier_elf(pathlib.Path(sys.argv[2]))
+    print(f"  [OK] carrier binary verified: {desc}")
+except mod.ImageError as exc:
+    print(f"SD_IMAGE_ERROR: {exc}", file=sys.stderr)
+    sys.exit(1)
 PY
-    cp -f "$CARRIER_BIN" "${TARGET_DIR}/greenlight-boot"
-    chmod 0755 "${TARGET_DIR}/greenlight-boot" 2>/dev/null || true
+fi
+
+# ── Mode 2: --target-dir (Direct to mounted FAT32 CMUBOOT dir) ───────────────
+if [[ -n "$TARGET_DIR" ]]; then
+  validate_safe_target_dir "$TARGET_DIR"
+  TARGET_STRIPPED="$TARGET_DIR"
+  while [[ "$TARGET_STRIPPED" != "/" && "$TARGET_STRIPPED" == */ ]]; do
+    TARGET_STRIPPED="${TARGET_STRIPPED%/}"
+  done
+  TARGET_DIR="$TARGET_STRIPPED"
+
+  # Reject pre-existing symlink at ${TARGET_DIR}/greenlight-boot BEFORE writing a single byte!
+  if [[ -n "$CARRIER_BIN" && "$NO_CARRIER_BIN" -eq 0 ]]; then
+    python3 - "$BUILDER_PY" "$TARGET_DIR" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+    mod.check_carrier_dest_not_symlink(pathlib.Path(sys.argv[2]))
+except mod.ImageError as exc:
+    print(f"SD_IMAGE_ERROR: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
   fi
 
-  # Run verify + zero-flash check + simulated idle/reverse dry-run on target dir
+  # Pre-stage and validate EVERYTHING in a temp dir BEFORE touching live $TARGET_DIR!
+  PRE_STAGE="$(mktemp -d -t gl-target-prestage.XXXXXX)"
+  CLEANUP_DIRS+=("$PRE_STAGE")
+  echo "=== Pre-staging & validating CMUBOOT payloads before writing to $TARGET_DIR ==="
+  "$GREENLIGHT_BOOT_BIN" "${PACK_ARGS[@]}" --out-dir "$PRE_STAGE" >/dev/null
+  python3 - "$BUILDER_PY" "${PRE_STAGE}/cmu-boot.toml" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+    mod.verify_no_internal_flash_refs(pathlib.Path(sys.argv[2]))
+except mod.ImageError as exc:
+    print(f"SD_IMAGE_ERROR: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+  "$GREENLIGHT_BOOT_BIN" verify --boot-dir "$PRE_STAGE" >/dev/null
+  run_boot_dir_dry_run_checks "$PRE_STAGE" 1
+
+  echo "=== Packing & Verifying Mounted CMUBOOT Directory: $TARGET_DIR ==="
+  "$GREENLIGHT_BOOT_BIN" "${PACK_ARGS[@]}" --out-dir "$TARGET_DIR"
+
+  if [[ -n "$CARRIER_BIN" && "$NO_CARRIER_BIN" -eq 0 ]]; then
+    python3 - "$BUILDER_PY" "$CARRIER_BIN" "$TARGET_DIR" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+    desc = mod.atomic_install_carrier_bin(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]))
+    print(f"  [OK] /greenlight-boot installed atomically: {desc}")
+except mod.ImageError as exc:
+    print(f"SD_IMAGE_ERROR: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+  fi
+
+  # Re-verify directly on $TARGET_DIR (SHA-256, zero-flash, idle & FMVSS 111 Reverse dry-runs)
   "$GREENLIGHT_BOOT_BIN" verify --boot-dir "$TARGET_DIR"
   python3 - "$BUILDER_PY" "${TARGET_DIR}/cmu-boot.toml" <<'PY'
 import importlib.util, pathlib, sys
 spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-mod.verify_no_internal_flash_refs(pathlib.Path(sys.argv[2]))
-print("  [OK] Zero internal-flash references in cmu-boot.toml")
+try:
+    mod.verify_no_internal_flash_refs(pathlib.Path(sys.argv[2]))
+    print("  [OK] Zero internal-flash references in cmu-boot.toml")
+except mod.ImageError as exc:
+    print(f"SD_IMAGE_ERROR: {exc}", file=sys.stderr)
+    sys.exit(1)
 PY
-  TMP_GPIO="$(mktemp -t gl-sim-gpio.XXXXXX)"
-  trap 'rm -f "$TMP_GPIO"' EXIT
-  printf '1\n' > "$TMP_GPIO"
-  "$GREENLIGHT_BOOT_BIN" dry-run --boot-dir "$TARGET_DIR" --reverse-gpio "$TMP_GPIO"
+  run_boot_dir_dry_run_checks "$TARGET_DIR" 0
   echo "=== TARGET_DIR_PACK_OK: $TARGET_DIR ==="
   exit 0
 fi
 
 # ── Mode 3: --output-image (Loop-Free Sparse 4-Partition SD Image) ───────────
+# Validate final output path BEFORE creating staging or temp files
+python3 - "$BUILDER_PY" "$OUTPUT_IMAGE" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+    mod.check_safe_output_image_path(pathlib.Path(sys.argv[2]))
+except mod.ImageError as exc:
+    print(f"SD_IMAGE_ERROR: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+
 STAGE_DIR="$(mktemp -d -t gl-cmuboot-stage.XXXXXX)"
-trap 'rm -rf "$STAGE_DIR"' EXIT
+CLEANUP_DIRS+=("$STAGE_DIR")
 
 echo "=== [1/3] Packing verified CMUBOOT payload tree ==="
 "$GREENLIGHT_BOOT_BIN" "${PACK_ARGS[@]}" --out-dir "$STAGE_DIR"
 
 if [[ -n "$CARRIER_BIN" && "$NO_CARRIER_BIN" -eq 0 ]]; then
-  cp -f "$CARRIER_BIN" "${STAGE_DIR}/greenlight-boot"
-  chmod 0755 "${STAGE_DIR}/greenlight-boot"
+  python3 - "$BUILDER_PY" "$CARRIER_BIN" "$STAGE_DIR" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+    mod.atomic_install_carrier_bin(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]))
+except mod.ImageError as exc:
+    print(f"SD_IMAGE_ERROR: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
 fi
 
-echo "=== [2/3] Building loop-free sparse 4-partition SD image ==="
+# Allocate temp image in the SAME directory as $OUTPUT_IMAGE; publish ONLY after Step [3/3] passes!
+TMP_IMAGE="$(python3 - "$OUTPUT_IMAGE" <<'PY'
+import os, pathlib, sys, tempfile
+out = pathlib.Path(sys.argv[1])
+out.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.verify.", suffix=".tmp", dir=str(out.parent))
+os.close(fd)
+print(tmp_name)
+PY
+)"
+
+echo "=== [2/3] Building loop-free sparse 4-partition SD image (staged temp) ==="
 BUILD_ARGS=(
   build
   --boot-dir "$STAGE_DIR"
-  --output "$OUTPUT_IMAGE"
+  --output "$TMP_IMAGE"
   --boot-mib "$BOOT_MIB"
   --sys-mib "$SYS_MIB"
   --data-mib "$DATA_MIB"
@@ -353,14 +535,36 @@ BUILD_ARGS=(
 [[ -n "$DATA_DIR" ]] && BUILD_ARGS+=(--data-dir "$DATA_DIR")
 python3 "$BUILDER_PY" "${BUILD_ARGS[@]}"
 
-echo "=== [3/3] Running offline verification on generated SD image ==="
-VERIFY_ARGS=(verify --image "$OUTPUT_IMAGE" --greenlight-boot-bin "$GREENLIGHT_BOOT_BIN")
+echo "=== [3/3] Running offline verification on staged SD image ==="
+VERIFY_ARGS=(verify --image "$TMP_IMAGE" --greenlight-boot-bin "$GREENLIGHT_BOOT_BIN")
 [[ "$RUN_FSCK" -eq 0 ]] && VERIFY_ARGS+=(--no-fsck)
 python3 "$BUILDER_PY" "${VERIFY_ARGS[@]}"
+
+# Atomically publish verified temp image into $OUTPUT_IMAGE + fsync parent directory
+python3 - "$BUILDER_PY" "$TMP_IMAGE" "$OUTPUT_IMAGE" <<'PY'
+import importlib.util, os, pathlib, sys
+spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+tmp_p = pathlib.Path(sys.argv[2])
+out_p = pathlib.Path(sys.argv[3])
+try:
+    mod.check_safe_output_image_path(out_p)
+    os.replace(tmp_p, out_p)
+    dir_fd = os.open(out_p.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+except Exception as exc:
+    print(f"SD_IMAGE_ERROR: failed to atomically publish verified image: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+TMP_IMAGE=""
 
 echo ""
 echo "=== SD IMAGE READY & VERIFIED: $OUTPUT_IMAGE ==="
 echo "Next — flash to a removable SD card (double-check your SD device node first!):"
-echo "  macOS: diskutil list && diskutil unmountDisk /dev/diskN && sudo dd if=\"$OUTPUT_IMAGE\" of=/dev/rdiskN bs=4m status=progress && diskutil eject /dev/diskN"
+echo "  macOS: diskutil list external physical && diskutil unmountDisk /dev/diskN && sudo dd if=\"$OUTPUT_IMAGE\" of=/dev/rdiskN bs=4m status=progress && diskutil eject /dev/diskN"
 echo "  Linux: lsblk && sudo dd if=\"$OUTPUT_IMAGE\" of=/dev/sdX bs=4M conv=fsync status=progress && sync"
 echo "Full installation, escape-hatch & pull-to-stock guide: docs/in-car-install.md"

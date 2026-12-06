@@ -28,7 +28,7 @@ Use any reliable **8 GB – 64 GB** high-endurance microSD/SDHC card (industrial
 
 | Partition | Type / FS | Label | Default Size | Role |
 |---|---|---|---|---|
-| `p1` | `0x0C` FAT32 (bootable) | `CMUBOOT` | `256 MiB` | `cmu-boot.toml`, `cmu-boot.state`, static ARMv7 `greenlight-boot`, `boot/{oc_kexec*.ko, zImage*, *.dtb, initramfs*}` |
+| `p1` | `0x0C` FAT32 (bootable) | `CMUBOOT` | `256 MiB` | `cmu-boot.toml`, `cmu-boot.state`, static ARMv7 `greenlight-boot`, `boot/{oc_kexec_jump*.ko, zImage*, *.dtb, initramfs*.cpio.{xz,gz}}` |
 | `p2` | `0x83` ext4 | `GL_SYS_A` | `1024 MiB` | Atomic A/B OS slot A (read-only) |
 | `p3` | `0x83` ext4 | `GL_SYS_B` | `1024 MiB` | Atomic A/B OS slot B (rollback-safe OTA) |
 | `p4` | `0x83` ext4 (`noatime,sync`) | `GL_DATA` | `512 MiB`+ | Persistent settings, FM presets, BlueZ & CarPlay/HomeKit secret vaults (`greenlight-persist`) |
@@ -50,11 +50,11 @@ First build CMU image artifacts into `./dist` (see `docs/building.md`), then run
 ./scripts/pack-sd-card.sh --verify-only ./dist/greenlight-sd.img
 ```
 
-`scripts/pack-sd-card.sh` automatically performs all offline checks before reporting success:
+`scripts/pack-sd-card.sh` automatically discovers decoupled `#18` staged payloads (`oc_kexec_jump*.ko` + `zImage*` + `*.dtb` + `initramfs*.cpio.{xz,gz}`, defaulting `--kexec-mode` to `auto` -> `staged` for up to 64 MiB payloads via the DDR3 stager, bypassing stock Linux 3.0.35's 11.86 MiB `MODULES_VADDR` ceiling), builds to a staged temp image, and performs all offline checks before atomically publishing `--output-image`:
 - **MBR geometry:** 1 MiB alignment, zero partition overlaps, bootable `p1` (`0x0C`), `p2`/`p3`/`p4` (`0x83`).
-- **FAT32 `CMUBOOT` integrity:** strict FAT32 cluster count (`>= 65,525`), backup boot sector match, `FAT1 == FAT2` mirror, VFAT LFN checksums, and external `fsck_msdos -n` (when available).
-- **ext4 integrity:** `0xEF53` superblock magic & volume labels (`GL_SYS_A`, `GL_SYS_B`, `GL_DATA`) plus `e2fsck -fn` (when available).
-- **Zero-Brick & Chainloader verification:** extracts `p1` offline and runs `greenlight-boot verify`, `greenlight-boot dry-run` (verifying `WOULD_CHAINLOAD` at idle AND **FMVSS 111** exit code `13` `REVERSE_ENGAGED` when Reverse is asserted), confirms zero internal-flash references in `cmu-boot.toml`, and verifies `/greenlight-boot` is a static `ELF32 ARM` binary with zero `PT_INTERP` and zero `.note.ABI-tag` (stock Linux 3.0.35 compatible).
+- **FAT32 `CMUBOOT` integrity:** strict FAT32 cluster count (`65,525..0x0FFFFFF4`), primary & backup boot sector / FSInfo match, `FAT1 == FAT2` mirror, strict VFAT LFN sequence & checksums, and external `fsck_msdos -n` (macOS) or `fsck.fat -n` / `dosfsck -n` (Linux) when available.
+- **ext4 integrity:** `0xEF53` superblock magic, volume labels (`GL_SYS_A`, `GL_SYS_B`, `GL_DATA`), clean unmount state, geometry bounds, required `EXTENTS` + `HAS_JOURNAL` feature flags (`^orphan_file` for Ubuntu 22.04 `e2fsprogs 1.46.5` compatibility), plus `e2fsck -fn` when available.
+- **Zero-Brick & Chainloader verification:** extracts `p1` offline and runs `greenlight-boot verify`, `greenlight-boot dry-run --reverse-active-low` (verifying `WOULD_CHAINLOAD` at idle AND **FMVSS 111** exit code `13` `REVERSE_ENGAGED` when Reverse is asserted), TOML-parses `cmu-boot.toml` to confirm zero internal-flash references (including Unicode escapes & non-`/dev/` `mtdparts=`/`ubi.mtd=`/`mtdblock`/`0x112000` forms), and verifies `/greenlight-boot` is a static `ELF32 LE ARM EABI v5` executable with non-zero entry point, `>= 1` `PT_LOAD`, zero `PT_INTERP`, zero `DT_NEEDED`, and zero `.note.ABI-tag` (stock Linux 3.0.35 compatible).
 
 ### Updating an Already-Flashed SD Card (`--target-dir`)
 
@@ -67,7 +67,7 @@ Once your SD card already has the 4 partitions, you can update `p1` (`CMUBOOT`) 
   --build-carrier
 ```
 
-`--target-dir` enforces strict Zero-Brick host guards (rejecting symlinks, system paths like `/etc`/`/System`/`/jci`/`/tmp/mnt/data_persist`, and internal flash controllers on Linux).
+`--target-dir` pre-stages and validates all payloads, `cmu-boot.toml`, `--carrier-bin` ELF ABI, and idle + FMVSS 111 Reverse dry-runs in a temp directory *before* mutating the target, installs `/greenlight-boot` atomically with `fsync`, and enforces strict Zero-Brick host guards (rejecting symlinks, system paths like `/etc`/`/private/etc`/`/System`/`/jci`/`/tmp/mnt/data_persist`, and internal flash/eMMC mounts on Linux).
 
 ---
 
@@ -113,7 +113,7 @@ sync
 2. Insert the flashed SD card into the Mazda Connect center-console SD slot until it clicks.
 3. Turn ignition to **ACC ON** (keep gear selector in **Park / Neutral**):
    - Stock Mazda carrier runs `/mnt/cmuboot/greenlight-boot boot --boot-dir /mnt/cmuboot`.
-   - `greenlight-boot` verifies all 4 SHA-256 hashes, atomically decrements & `fsync`s `cmu-boot.state`, quiesces stock `/tmp/mnt/data_persist` read-only, stages/loads the verified kexec payload, and hands off cleanly to mainline Linux 7 + Greenlight OS (~8.9 s cold boot).
+   - `greenlight-boot` verifies all 4 SHA-256 hashes, atomically decrements & `fsync`s `cmu-boot.state`, quiesces stock `/tmp/mnt/data_persist` read-only, stages the verified kernel/DTB/initramfs (`.cpio.xz` or `.cpio.gz`) into DDR3 via `/dev/mem` and loads the ~5.1 KiB `oc_kexec_jump.ko` (or legacy embedded module), handing off cleanly to mainline Linux 7 + Greenlight OS (~8.9 s cold boot).
    - **Settling healthy boots (`greenlight-boot settle`):** Once Greenlight OS boots cleanly, `greenlight-boot settle --boot-dir /mnt/cmuboot` resets `cmu-boot.state` back to `status = "settled"`. *(Note: automated `settle` invocation from mainline `/init` / `greenlightd` after KMS + VIP readiness is being wired on the v1.0 integration track; until wired, two consecutive boots without running `settle` will intentionally trip Layer 3's automatic fallback to stock Mazda Connect — see §5 Layer 3.)*
 4. Verify **FMVSS 111 backup camera** immediately by shifting into Reverse — full-screen camera must appear instantaneously with zero lag.
 
@@ -165,5 +165,5 @@ If the driver shifts into **Reverse** before or during early boot (checked three
 | `11` | `INTEGRITY_FAILED` | Missing file, symlink rejected, size cap exceeded, or SHA-256 mismatch — re-pack SD card |
 | `12` | `ATTEMPTS_EXHAUSTED` / `STATE_CORRUPT` | Anti-bootloop limit hit (`0` attempts left) or corrupt `cmu-boot.state` — inspect build & re-pack or `settle` |
 | `13` | `REVERSE_ENGAGED` / `REVERSE_PROBE_FAILED` | FMVSS 111 deferred for Reverse gear (no attempt burned) |
-| `14` | `ESCAPE_HATCH_TRIGGERED` | Driver held Back button during early boot (no attempt burned) |
+| `14` | `ESCAPE_HATCH_TRIGGERED` / `ESCAPE_PROBE_FAILED` | Driver held Back button during early boot or escape-hatch probe failed closed (no attempt burned) |
 | `15` | `STATE_PERSIST` / `QUIESCE` / `STAGING` / `KEXEC_FAILED` | Pre-kexec I/O, storage quiesce, DDR3 staging, or `SYS_init_module` failed — storage restored RW & fell through to stock |

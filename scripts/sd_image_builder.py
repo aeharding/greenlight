@@ -7,15 +7,15 @@ with ZERO root privileges, ZERO loop devices (`losetup`), and ZERO external Pyth
 
   p1  FAT32 (type 0x0C, bootable, label CMUBOOT)  — cmu-boot.toml, cmu-boot.state,
                                                     greenlight-boot (static ARMv7 musl),
-                                                    boot/{oc_kexec*.ko, zImage*, *.dtb, initramfs*}
+                                                    boot/{oc_kexec_jump*.ko, zImage*, *.dtb, initramfs*.cpio.{xz,gz}}
   p2  ext4  (type 0x83, label GL_SYS_A)           — Atomic A/B system slot A
   p3  ext4  (type 0x83, label GL_SYS_B)           — Atomic A/B system slot B
   p4  ext4  (type 0x83, label GL_DATA)            — Persistent user settings & secret vaults
 
 Subcommands:
   build   Create a verified sparse 4-partition `.img` from a packed `CMUBOOT` directory.
-  verify  Inspect an `.img` offline (MBR, FAT32 BPB/FAT mirror/LFN/fsck_msdos, ext4
-          superblocks/labels/e2fsck, zero internal-flash references, ARMv7 ELF ABI check,
+  verify  Inspect an `.img` offline (MBR, FAT32 BPB/FAT mirror/LFN/fsck_msdos|fsck.fat|dosfsck,
+          ext4 superblocks/features/labels/e2fsck, zero internal-flash references, ARMv7 ELF ABI check,
           and optional `greenlight-boot verify` + `dry-run` against extracted p1).
 """
 
@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import secrets
 import shutil
 import stat
 import struct
@@ -31,7 +32,12 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ImportError:  # Python < 3.11
+    tomllib = None  # type: ignore[assignment]
 
 SECTOR_SIZE = 512
 ALIGN_SECTORS = 2048  # 1 MiB alignment
@@ -45,13 +51,23 @@ MIN_BOOT_MIB = 36  # >= 65,525 clusters at 1 sector/cluster for strict FAT32 com
 MIN_EXT4_MIB = 8
 
 FAT32_MIN_CLUSTERS = 65525
+FAT32_MAX_CLUSTERS = 0x0FFF_FFF4
+FAT32_MAX_DIR_BYTES = 65536 * 32
 FAT32_EOC = 0x0FFF_FFFF
 FAT32_EOC_MIN = 0x0FFF_FFF8
 FAT32_RESERVED_SECTORS = 32
 FAT32_NUM_FATS = 2
 FAT32_VOLUME_LABEL = "CMUBOOT"
+
 EXT4_SUPER_OFFSET = 1024
 EXT4_MAGIC = 0xEF53
+EXT4_VALID_FS = 1
+EXT4_FEATURE_COMPAT_HAS_JOURNAL = 0x0004
+EXT4_FEATURE_INCOMPAT_EXTENTS = 0x0040
+EXT4_FEATURE_INCOMPAT_64BIT = 0x0080
+
+MAX_MANIFEST_BYTES = 64 * 1024
+MAX_CARRIER_BYTES = 16 * MIB
 
 DEFAULT_DISK_ID = 0x474C5344  # "GLSD"
 DEFAULT_VOL_ID = 0x474C3031  # "GL01"
@@ -97,6 +113,11 @@ FORBIDDEN_FLASH_PATTERNS = (
     r"/dev/ubi",
     r"/dev/ffx",
     r"/dev/mmcblk0(?:\b|p\d+|boot\d+|rpmb)",
+    r"\bmtdparts=",
+    r"\bmtdblock\d*",
+    r"\bubi\.mtd=",
+    r"\bubi\d+[:_]",
+    r"\b0x0*112000\b",
     r"\busdhc3\b",
     r"\busdhc4\b",
     r"\becspi1\b",
@@ -110,18 +131,57 @@ FORBIDDEN_FLASH_PATTERNS = (
     r"0*21bc000",
 )
 
+HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
 # Forbidden host output destinations (Zero-Brick host safety).
 FORBIDDEN_HOST_PREFIXES = (
     "/dev/",
     "/proc/",
     "/sys/",
     "/System/",
+    "/Library/",
+    "/Applications/",
     "/etc/",
+    "/private/etc/",
+    "/private/var/db/",
+    "/var/db/",
     "/usr/",
     "/bin/",
     "/sbin/",
+    "/lib/",
+    "/lib64/",
+    "/boot/",
+    "/root/",
     "/jci/",
-    "/tmp/mnt/data_persist",
+    "/tmp/mnt/data_persist/",
+    "/private/tmp/mnt/data_persist/",
+)
+
+FORBIDDEN_HOST_EXACT = {
+    "/",
+    "/dev",
+    "/tmp",
+    "/private/tmp",
+    "/var",
+    "/private/var",
+    "/Volumes",
+    "/Users",
+    "/root",
+}
+
+FORBIDDEN_INTERNAL_CONTROLLERS = (
+    "2198000",
+    "usdhc3",
+    "219c000",
+    "usdhc4",
+    "00112000",
+    "112000.nand",
+    "112000.gpmi",
+    "gpmi",
+    "2008000",
+    "ecspi1",
+    "21bc000",
+    "ocotp",
 )
 
 
@@ -129,15 +189,125 @@ class ImageError(RuntimeError):
     pass
 
 
-# ── Host Safety & Tool Discovery ─────────────────────────────────────────────
+# ── Host Safety, Symlink & Linux Mount Guards ────────────────────────────────
+
+
+def _is_benign_macos_root_symlink(cur: str) -> bool:
+    """Allow macOS's standard root-level `/tmp -> private/tmp` and `/var -> private/var` aliases ONLY as non-final parents."""
+    if sys.platform != "darwin":
+        return False
+    if cur not in ("/tmp", "/var"):
+        return False
+    try:
+        target = os.readlink(cur)
+    except OSError:
+        return False
+    return target in (f"private{cur}", f"/private{cur}")
+
+
+def _walk_components_reject_symlinks(path_str: str, is_raw_pass: bool = False) -> None:
+    """Walk every existing component along `path_str` using `os.lstat`, rejecting any symlink."""
+    if not path_str:
+        raise ImageError("empty path is forbidden")
+
+    if os.path.isabs(path_str):
+        base_parts: List[str] = []
+        raw_parts = [p for p in path_str.split("/") if p]
+    else:
+        cwd = os.getcwd()
+        base_parts = [p for p in cwd.split("/") if p]
+        raw_parts = [p for p in path_str.split("/") if p]
+
+    # First check cwd prefix (if relative)
+    stack: List[str] = []
+    for idx, part in enumerate(base_parts):
+        stack.append(part)
+        cur = "/" + "/".join(stack)
+        if not os.path.lexists(cur):
+            return
+        st = os.lstat(cur)
+        if stat.S_ISLNK(st.st_mode):
+            has_more = (idx < len(base_parts) - 1) or bool(raw_parts)
+            if has_more and _is_benign_macos_root_symlink(cur):
+                continue
+            raise ImageError(f"refusing path traversing symlink component {cur}: {path_str}")
+
+    for idx, part in enumerate(raw_parts):
+        if part == ".":
+            continue
+        if part == "..":
+            if stack:
+                stack.pop()
+            continue
+        stack.append(part)
+        cur = "/" + "/".join(stack)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            if is_raw_pass:
+                # Non-existent component: stop checking further along this raw branch
+                # (the normalized abspath pass will still check resolved ancestors).
+                return
+            return
+        if stat.S_ISLNK(st.st_mode):
+            has_more = any(p not in ("", ".") for p in raw_parts[idx + 1 :])
+            if has_more and _is_benign_macos_root_symlink(cur):
+                continue
+            raise ImageError(f"refusing path traversing or targeting symlink {cur}: {path_str}")
+
+
+def check_no_symlink_components(raw_path: str) -> None:
+    """Reject any symlink on target or existing parent components (both before and after `..` collapse)."""
+    if not raw_path:
+        raise ImageError("empty path is forbidden")
+    _walk_components_reject_symlinks(raw_path, is_raw_pass=True)
+    abs_path = os.path.abspath(raw_path)
+    _walk_components_reject_symlinks(abs_path, is_raw_pass=False)
+
+
+def _canonicalize_deepest_existing_ancestor(abs_path: str) -> str:
+    """Resolve `os.path.realpath` on the deepest existing ancestor of `abs_path` and rejoin tail."""
+    cur = abs_path
+    tail_parts: List[str] = []
+    while True:
+        if os.path.lexists(cur):
+            real_anc = os.path.realpath(cur)
+            if tail_parts:
+                return os.path.join(real_anc, *reversed(tail_parts))
+            return real_anc
+        parent, name = os.path.split(cur)
+        if parent == cur:
+            return abs_path
+        tail_parts.append(name)
+        cur = parent
+
+
+def _is_forbidden_host_path(norm_path: str) -> bool:
+    if norm_path in FORBIDDEN_HOST_EXACT:
+        return True
+    return any(norm_path == p.rstrip("/") or norm_path.startswith(p) for p in FORBIDDEN_HOST_PREFIXES)
 
 
 def check_safe_output_image_path(path: Path) -> None:
     raw = str(path)
-    if raw in ("/", "/dev") or any(raw == p.rstrip("/") or raw.startswith(p) for p in FORBIDDEN_HOST_PREFIXES):
-        raise ImageError(f"refusing to write output image to forbidden system/device path: {path}")
-    if path.exists() or path.is_symlink():
-        st = os.lstat(path)
+    if not raw:
+        raise ImageError("output image path must not be empty")
+    if raw != "/" and raw.endswith("/"):
+        raise ImageError(f"output image path must be a file, not a directory: {path}")
+
+    abs_path = os.path.abspath(raw)
+    resolved = _canonicalize_deepest_existing_ancestor(abs_path)
+
+    if _is_forbidden_host_path(abs_path) or _is_forbidden_host_path(resolved):
+        raise ImageError(
+            f"refusing to write output image to forbidden system/device path: {path} (resolved: {resolved})"
+        )
+
+    # Reject symlinks on target and any existing parent component (raw + normalized)
+    check_no_symlink_components(raw)
+
+    if os.path.lexists(abs_path):
+        st = os.lstat(abs_path)
         if stat.S_ISLNK(st.st_mode):
             raise ImageError(f"refusing to overwrite symlink output path: {path}")
         if stat.S_ISBLK(st.st_mode) or stat.S_ISCHR(st.st_mode):
@@ -147,30 +317,226 @@ def check_safe_output_image_path(path: Path) -> None:
             )
         if stat.S_ISDIR(st.st_mode):
             raise ImageError(f"output image path is a directory: {path}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ImageError(f"refusing to overwrite non-regular output path: {path}")
+
+
+def check_safe_target_dir_path(raw: str) -> str:
+    """Validate `--target-dir` rejecting trailing-slash symlinks, symlink parents, and protected OS paths."""
+    if not raw:
+        raise ImageError("--target-dir must not be empty")
+    stripped = raw.rstrip("/") or "/"
+
+    # Reject symlinks on leaf and every existing component BEFORE resolving/cd'ing
+    check_no_symlink_components(stripped)
+
+    if not os.path.lexists(stripped):
+        raise ImageError(f"--target-dir does not exist: {raw}")
+    st = os.lstat(stripped)
+    if stat.S_ISLNK(st.st_mode):
+        raise ImageError(f"ZERO-BRICK ERROR: --target-dir must not be a symlink: {raw}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ImageError(f"--target-dir is not a directory: {raw}")
+
+    abs_path = os.path.abspath(stripped)
+    canon = os.path.realpath(stripped)
+    for candidate in (abs_path, canon):
+        if _is_forbidden_host_path(candidate):
+            raise ImageError(
+                f"ZERO-BRICK ERROR: refusing to pack into protected OS/internal path: {candidate}"
+            )
+    return canon
+
+
+def unescape_proc_mount_field(s: str) -> str:
+    """Decode Linux `/proc/mounts` octal escapes (`\\040`, `\\011`, `\\012`, `\\134`)."""
+    escapes = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
+    out: List[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "\\" and i + 3 < n and s[i + 1 : i + 4] in escapes:
+            out.append(escapes[s[i + 1 : i + 4]])
+            i += 4
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out)
+
+
+def base_block_device(device: str) -> str:
+    """Derive Linux `/sys/block/<base>` name matching `greenlight-persist::storage::base_block_device`."""
+    name = device[5:] if device.startswith("/dev/") else device
+    if "/" in name:
+        name = os.path.basename(name)
+    if name.startswith(("mmcblk", "nvme")):
+        pos = name.rfind("p")
+        if pos != -1 and name[pos + 1 :].isdigit():
+            return name[:pos]
+        return name
+    return name.rstrip("0123456789")
+
+
+def check_linux_mount_safety(
+    target: str,
+    proc_mounts_path: str = "/proc/mounts",
+    sys_block_root: str = "/sys/block",
+) -> None:
+    """Verify a target path on Linux is NOT backed by internal flash/eMMC/NOR/NAND (matches `classify_device`)."""
+    if not os.path.exists(proc_mounts_path):
+        return
+    canon_target = os.path.realpath(target).rstrip("/") or "/"
+    best_depth = -1
+    best_dev = ""
+    with open(proc_mounts_path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            dev = unescape_proc_mount_field(parts[0])
+            mp = unescape_proc_mount_field(parts[1]).rstrip("/") or "/"
+            if canon_target == mp or mp == "/" or canon_target.startswith(mp + "/"):
+                depth = 0 if mp == "/" else len(mp.strip("/").split("/"))
+                if depth >= best_depth:
+                    best_depth = depth
+                    best_dev = dev
+
+    if not best_dev:
+        return
+
+    candidates = [best_dev]
+    if best_dev.startswith("/dev/") and os.path.exists(best_dev):
+        real_dev = os.path.realpath(best_dev)
+        if real_dev not in candidates:
+            candidates.append(real_dev)
+
+    for cand in candidates:
+        dev_name = cand[5:] if cand.startswith("/dev/") else cand
+        dev_low = dev_name.lower()
+        if dev_low.startswith(("mtd", "ubi", "ffx")):
+            raise ImageError(
+                f"ZERO-BRICK ERROR: target {canon_target} is backed by internal flash device {best_dev}!"
+            )
+        if dev_low.startswith("mmcblk0"):
+            raise ImageError(
+                f"ZERO-BRICK ERROR: target {canon_target} is backed by internal eMMC device {best_dev}!"
+            )
+        if "boot0" in dev_low or "boot1" in dev_low or "rpmb" in dev_low:
+            raise ImageError(
+                f"ZERO-BRICK ERROR: target {canon_target} is backed by eMMC hardware boot/RPMB partition {best_dev}!"
+            )
+
+    primary = candidates[-1]
+    primary_name = primary[5:] if primary.startswith("/dev/") else primary
+    primary_low = primary_name.lower()
+    is_mmc = primary_low.startswith("mmcblk")
+
+    if primary.startswith("/dev/") or is_mmc:
+        base_blk = base_block_device(primary_name)
+        if not base_blk:
+            if is_mmc:
+                raise ImageError(
+                    f"ZERO-BRICK ERROR: cannot derive base block device for MMC mount {best_dev}!"
+                )
+            return
+        sys_blk = os.path.join(sys_block_root, base_blk)
+        if not os.path.exists(sys_blk):
+            if is_mmc:
+                raise ImageError(
+                    f"ZERO-BRICK ERROR: refusing unverified MMC target {canon_target} ({best_dev}): "
+                    f"{sys_blk} absent (fail closed)"
+                )
+            return
+
+        sys_real = os.path.realpath(sys_blk)
+        sys_real_low = sys_real.lower()
+        for bad in FORBIDDEN_INTERNAL_CONTROLLERS:
+            if bad in sys_real_low:
+                raise ImageError(
+                    f"ZERO-BRICK ERROR: target {canon_target} resolves to forbidden internal controller ({sys_real})!"
+                )
+
+        type_path = os.path.join(sys_blk, "device", "type")
+        dev_type: Optional[str] = None
+        if os.path.isfile(type_path):
+            try:
+                dev_type = Path(type_path).read_text(encoding="utf-8", errors="replace").strip().upper()
+            except OSError:
+                dev_type = None
+
+        if dev_type == "MMC":
+            raise ImageError(
+                f"ZERO-BRICK ERROR: target {canon_target} ({best_dev}) is an internal eMMC/MMC card "
+                f"({type_path} == 'MMC')!"
+            )
+        if is_mmc and dev_type != "SD":
+            raise ImageError(
+                f"ZERO-BRICK ERROR: refusing unverified MMC target {canon_target} ({best_dev}): "
+                f"{type_path} is {dev_type!r} (expected 'SD')"
+            )
 
 
 def find_tool(name: str, extra_dirs: Sequence[str] = ()) -> Optional[str]:
     found = shutil.which(name)
     if found:
         return found
-    for d in (*extra_dirs, "/opt/homebrew/bin", "/opt/homebrew/sbin", "/opt/homebrew/opt/e2fsprogs/sbin", "/usr/sbin", "/sbin", "/usr/local/sbin"):
+    for d in (
+        *extra_dirs,
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/opt/homebrew/opt/e2fsprogs/sbin",
+        "/usr/sbin",
+        "/sbin",
+        "/usr/local/sbin",
+    ):
         cand = Path(d) / name
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
     return None
 
 
-# ── Static ARMv7 Linux 3.0.35 ELF ABI Check ──────────────────────────────────
+# ── Static ARMv7 Linux 3.0.35 ELF ABI Check & Atomic Carrier Install ─────────
+
+
+def _read_regular_nofollow(path: Path, max_bytes: int, label: str) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ImageError(f"{label} cannot be opened safely (symlink or missing): {path} ({exc})") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ImageError(f"{label} must be a regular non-symlink file: {path}")
+        if st.st_size > max_bytes:
+            raise ImageError(f"{label} exceeds {max_bytes}-byte safety cap ({st.st_size} bytes): {path}")
+        with os.fdopen(fd, "rb") as rf:
+            fd = -1
+            data = rf.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ImageError(f"{label} grew past {max_bytes}-byte safety cap while reading: {path}")
+        return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _check_no_dt_needed(dyn_blob: bytes, path: Path, source_label: str) -> None:
+    if len(dyn_blob) % 8 != 0:
+        raise ImageError(f"carrier ELF {source_label} has truncated Elf32_Dyn table: {path}")
+    for pos in range(0, len(dyn_blob), 8):
+        d_tag, _d_val = struct.unpack_from("<iI", dyn_blob, pos)
+        if d_tag == 0:  # DT_NULL
+            break
+        if d_tag == 1:  # DT_NEEDED
+            raise ImageError(
+                f"carrier binary has {source_label} DT_NEEDED (shared library / dynamically linked — fails on Linux 3.0.35!): {path}"
+            )
 
 
 def verify_armv7_static_carrier_elf(path: Path) -> str:
-    """Verify a bundled `greenlight-boot` carrier binary is ELF32 LE ARMv7 static with zero .note.ABI-tag."""
-    st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ImageError(f"carrier binary must be a regular non-symlink file: {path}")
-    if st.st_size > 16 * MIB:
-        raise ImageError(f"carrier binary exceeds 16 MiB safety cap ({st.st_size} bytes): {path}")
-    data = path.read_bytes()
+    """Verify a bundled `greenlight-boot` carrier binary is ELF32 LE ARM EABI v5 static with zero .note.ABI-tag."""
+    data = _read_regular_nofollow(path, MAX_CARRIER_BYTES, "carrier binary")
     if len(data) < 52:
         raise ImageError(f"carrier binary too small ({len(data)} bytes): {path}")
     if data[:4] != b"\x7fELF":
@@ -180,62 +546,568 @@ def verify_armv7_static_carrier_elf(path: Path) -> str:
         raise ImageError(f"carrier binary must be ELF32 (got EI_CLASS={ei_class}): {path}")
     if ei_data != 1:
         raise ImageError(f"carrier binary must be little-endian (got EI_DATA={ei_data}): {path}")
-    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+
+    (
+        e_type,
+        e_machine,
+        _e_version,
+        e_entry,
+        e_phoff,
+        e_shoff,
+        e_flags,
+        _e_ehsize,
+        e_phentsize,
+        e_phnum,
+        e_shentsize,
+        e_shnum,
+    ) = struct.unpack_from("<HHIIIIIHHHHH", data, 16)
+
     if e_machine != 40:  # EM_ARM
         raise ImageError(
             f"carrier binary must be ARM (EM_ARM=40), got e_machine={e_machine}: {path}"
         )
     if e_type not in (2, 3):  # ET_EXEC or ET_DYN (static-pie)
         raise ImageError(f"carrier binary is not an executable ELF (e_type={e_type}): {path}")
-
-    e_phoff, e_shoff, _e_flags, _e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum = (
-        struct.unpack_from("<IIIHHHHH", data, 28)
-    )
+    if e_entry == 0:
+        raise ImageError(f"carrier binary has zero entry point (e_entry=0; shared library?): {path}")
+    if (e_flags & 0xFF00_0000) != 0x0500_0000:
+        raise ImageError(
+            f"carrier binary must be ARM EABI v5 (e_flags & 0xFF000000 == 0x05000000), got e_flags=0x{e_flags:08x}: {path}"
+        )
     if e_phnum == 0 or e_phentsize < 32:
         raise ImageError(f"carrier ELF missing program headers: {path}")
 
+    pt_load_count = 0
     for idx in range(e_phnum):
         off = e_phoff + idx * e_phentsize
         if off + 32 > len(data):
             raise ImageError(f"truncated ELF program header {idx}: {path}")
         p_type, p_offset, _p_vaddr, _p_paddr, p_filesz = struct.unpack_from("<IIIII", data, off)
-        if p_type == 3:  # PT_INTERP
+        if p_type == 1:  # PT_LOAD
+            pt_load_count += 1
+        elif p_type == 2:  # PT_DYNAMIC
+            if p_offset + p_filesz > len(data):
+                raise ImageError(f"carrier ELF PT_DYNAMIC segment out of bounds: {path}")
+            _check_no_dt_needed(data[p_offset : p_offset + p_filesz], path, "PT_DYNAMIC")
+        elif p_type == 3:  # PT_INTERP
             raise ImageError(
                 f"carrier binary has PT_INTERP (dynamically linked — fails on stock Linux 3.0.35!): {path}"
             )
-        if p_type == 4 and p_filesz > 0 and p_offset + p_filesz <= len(data):  # PT_NOTE
-            _check_no_gnu_abi_tag_note(data[p_offset : p_offset + p_filesz], path)
+        elif p_type == 4:  # PT_NOTE
+            if p_offset + p_filesz > len(data):
+                raise ImageError(f"carrier ELF PT_NOTE segment out of bounds: {path}")
+            if p_filesz > 0:
+                _check_no_gnu_abi_tag_note(data[p_offset : p_offset + p_filesz], path)
 
-    # Also scan SHT_NOTE sections if present
-    if e_shoff > 0 and e_shnum > 0 and e_shentsize >= 40:
+    if pt_load_count < 1:
+        raise ImageError(f"carrier ELF missing PT_LOAD segments: {path}")
+
+    # Also scan SHT_NOTE / SHT_DYNAMIC sections if present (fail closed on OOB!)
+    if e_shoff > 0 and e_shnum > 0:
+        if e_shentsize < 40:
+            raise ImageError(f"carrier ELF invalid section header entry size ({e_shentsize}): {path}")
         for idx in range(e_shnum):
             off = e_shoff + idx * e_shentsize
             if off + 40 > len(data):
-                break
+                raise ImageError(f"truncated ELF section header {idx}: {path}")
             _sh_name, sh_type, _sh_flags, _sh_addr, sh_offset, sh_size = struct.unpack_from(
                 "<IIIIII", data, off
             )
-            if sh_type == 7 and sh_size > 0 and sh_offset + sh_size <= len(data):  # SHT_NOTE
-                _check_no_gnu_abi_tag_note(data[sh_offset : sh_offset + sh_size], path)
+            if sh_type == 6:  # SHT_DYNAMIC
+                if sh_offset + sh_size > len(data):
+                    raise ImageError(f"carrier ELF SHT_DYNAMIC section {idx} out of bounds: {path}")
+                _check_no_dt_needed(data[sh_offset : sh_offset + sh_size], path, "SHT_DYNAMIC")
+            elif sh_type == 7:  # SHT_NOTE
+                if sh_offset + sh_size > len(data):
+                    raise ImageError(f"carrier ELF SHT_NOTE section {idx} out of bounds: {path}")
+                if sh_size > 0:
+                    _check_no_gnu_abi_tag_note(data[sh_offset : sh_offset + sh_size], path)
 
-    return f"ELF32 LE ARM static (osabi={ei_osabi}, {len(data)} bytes, 0 PT_INTERP, 0 .note.ABI-tag)"
+    return (
+        f"ELF32 LE ARM EABI v5 static (osabi={ei_osabi}, entry=0x{e_entry:x}, "
+        f"{pt_load_count} PT_LOAD, {len(data)} bytes, 0 PT_INTERP, 0 DT_NEEDED, 0 .note.ABI-tag)"
+    )
 
 
 def _check_no_gnu_abi_tag_note(blob: bytes, path: Path) -> None:
     pos = 0
-    while pos + 12 <= len(blob):
+    while pos < len(blob):
+        if pos + 12 > len(blob):
+            raise ImageError(f"carrier ELF contains truncated note header: {path}")
         namesz, descsz, ntype = struct.unpack_from("<III", blob, pos)
         pos += 12
         name_aligned = (namesz + 3) & ~3
         desc_aligned = (descsz + 3) & ~3
         if pos + name_aligned + desc_aligned > len(blob):
-            break
+            raise ImageError(f"carrier ELF contains truncated/out-of-bounds note payload: {path}")
         name = blob[pos : pos + namesz]
         if name == b"GNU\x00" and ntype == 1:  # NT_GNU_ABI_TAG (.note.ABI-tag)
             raise ImageError(
                 f"carrier binary contains .note.ABI-tag (glibc kernel-version gate — fails on Linux 3.0.35!): {path}"
             )
         pos += name_aligned + desc_aligned
+
+
+def check_carrier_dest_not_symlink(target_dir: Path) -> None:
+    dest = target_dir / "greenlight-boot"
+    if os.path.lexists(dest):
+        st = os.lstat(dest)
+        if stat.S_ISLNK(st.st_mode):
+            raise ImageError(f"ZERO-BRICK ERROR: refusing to overwrite symlink at destination: {dest}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ImageError(f"refusing to overwrite non-regular destination: {dest}")
+
+
+def atomic_install_carrier_bin(src_path: Path, target_dir: Path) -> str:
+    """Verify ARMv7 carrier ELF, reject destination symlinks, and install atomically with fsync."""
+    abi_desc = verify_armv7_static_carrier_elf(src_path)
+    data = _read_regular_nofollow(src_path, MAX_CARRIER_BYTES, "carrier binary")
+    check_carrier_dest_not_symlink(target_dir)
+
+    dest = target_dir / "greenlight-boot"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    tmp_path: Optional[Path] = None
+    fd = -1
+    for _ in range(16):
+        cand = target_dir / f".greenlight-boot.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        try:
+            fd = os.open(cand, flags, 0o755)
+            tmp_path = cand
+            break
+        except FileExistsError:
+            continue
+    if tmp_path is None or fd < 0:
+        raise ImageError(f"failed to allocate unique temp file in {target_dir}")
+
+    try:
+        with os.fdopen(fd, "wb") as wf:
+            fd = -1
+            wf.write(data)
+            wf.flush()
+            try:
+                os.fchmod(wf.fileno(), 0o755)
+            except OSError:
+                pass
+            os.fsync(wf.fileno())
+
+        # Re-check destination right before atomic replace
+        check_carrier_dest_not_symlink(target_dir)
+        os.replace(tmp_path, dest)
+        tmp_path = None
+
+        dir_fd = os.open(target_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception:
+        if fd >= 0:
+            os.close(fd)
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+    return abi_desc
+
+
+# ── Strict TOML Parser (tomllib >= 3.11 + Escape/Comment-Aware Fallback) ─────
+
+
+class _FallbackTomlParser:
+    """Minimal spec-compliant TOML 1.0 parser fallback for Python < 3.11 (decodes all escapes & comments)."""
+
+    _SIMPLE_ESCAPES = {
+        "b": "\b",
+        "t": "\t",
+        "n": "\n",
+        "f": "\f",
+        "r": "\r",
+        '"': '"',
+        "\\": "\\",
+    }
+
+    def __init__(self, text: str) -> None:
+        if text.startswith("\ufeff"):
+            text = text[1:]
+        self.s = text
+        self.n = len(text)
+        self.i = 0
+
+    def _err(self, msg: str) -> ImageError:
+        line = self.s.count("\n", 0, self.i) + 1
+        return ImageError(f"TOML syntax error on line {line}: {msg}")
+
+    def _skip_inline_ws(self) -> None:
+        while self.i < self.n and self.s[self.i] in (" ", "\t"):
+            self.i += 1
+
+    def _skip_ws_newlines_comments(self) -> None:
+        while self.i < self.n:
+            ch = self.s[self.i]
+            if ch in (" ", "\t", "\r", "\n"):
+                self.i += 1
+            elif ch == "#":
+                while self.i < self.n and self.s[self.i] != "\n":
+                    self.i += 1
+            else:
+                break
+
+    def _expect_eol_or_eof(self) -> None:
+        self._skip_inline_ws()
+        if self.i < self.n and self.s[self.i] == "#":
+            while self.i < self.n and self.s[self.i] != "\n":
+                self.i += 1
+        if self.i < self.n:
+            if self.s[self.i] == "\r":
+                self.i += 1
+            if self.i < self.n and self.s[self.i] == "\n":
+                self.i += 1
+            elif self.i < self.n:
+                raise self._err(f"unexpected trailing character {self.s[self.i]!r}")
+
+    def _parse_escape(self) -> str:
+        if self.i >= self.n:
+            raise self._err("unterminated escape sequence")
+        ch = self.s[self.i]
+        self.i += 1
+        if ch in self._SIMPLE_ESCAPES:
+            return self._SIMPLE_ESCAPES[ch]
+        if ch in ("u", "U"):
+            width = 4 if ch == "u" else 8
+            hex_part = self.s[self.i : self.i + width]
+            if len(hex_part) != width or not all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                raise self._err(f"invalid \\{ch} Unicode escape {hex_part!r}")
+            self.i += width
+            cp = int(hex_part, 16)
+            if 0xD800 <= cp <= 0xDFFF or cp > 0x10FFFF:
+                raise self._err(f"invalid Unicode scalar value 0x{cp:x}")
+            return chr(cp)
+        raise self._err(f"invalid TOML escape \\{ch}")
+
+    def _parse_basic_string(self, multiline: bool) -> str:
+        delim = '"""' if multiline else '"'
+        self.i += len(delim)
+        if multiline:
+            if self.s[self.i : self.i + 2] == "\r\n":
+                self.i += 2
+            elif self.i < self.n and self.s[self.i] == "\n":
+                self.i += 1
+        out: List[str] = []
+        while self.i < self.n:
+            if multiline and self.s[self.i : self.i + 3] == '"""':
+                self.i += 3
+                # Up to 2 extra quotes immediately before closing delimiter belong to content
+                extra = 0
+                while self.i < self.n and self.s[self.i] == '"' and extra < 2:
+                    out.append('"')
+                    self.i += 1
+                    extra += 1
+                return "".join(out)
+            ch = self.s[self.i]
+            if not multiline and ch == '"':
+                self.i += 1
+                return "".join(out)
+            if not multiline and ch in ("\n", "\r"):
+                raise self._err("unterminated basic string")
+            if ch == "\\":
+                self.i += 1
+                if multiline:
+                    # Line-ending backslash trims whitespace and newlines
+                    j = self.i
+                    while j < self.n and self.s[j] in (" ", "\t"):
+                        j += 1
+                    if j < self.n and self.s[j] in ("\r", "\n"):
+                        self.i = j
+                        while self.i < self.n and self.s[self.i] in (" ", "\t", "\r", "\n"):
+                            self.i += 1
+                        continue
+                out.append(self._parse_escape())
+            else:
+                out.append(ch)
+                self.i += 1
+        raise self._err("unterminated basic string")
+
+    def _parse_literal_string(self, multiline: bool) -> str:
+        delim = "'''" if multiline else "'"
+        self.i += len(delim)
+        if multiline:
+            if self.s[self.i : self.i + 2] == "\r\n":
+                self.i += 2
+            elif self.i < self.n and self.s[self.i] == "\n":
+                self.i += 1
+        out: List[str] = []
+        while self.i < self.n:
+            if multiline and self.s[self.i : self.i + 3] == "'''":
+                self.i += 3
+                extra = 0
+                while self.i < self.n and self.s[self.i] == "'" and extra < 2:
+                    out.append("'")
+                    self.i += 1
+                    extra += 1
+                return "".join(out)
+            ch = self.s[self.i]
+            if not multiline and ch == "'":
+                self.i += 1
+                return "".join(out)
+            if not multiline and ch in ("\n", "\r"):
+                raise self._err("unterminated literal string")
+            out.append(ch)
+            self.i += 1
+        raise self._err("unterminated literal string")
+
+    def _parse_key_segment(self) -> str:
+        self._skip_inline_ws()
+        if self.i >= self.n:
+            raise self._err("expected key")
+        ch = self.s[self.i]
+        if ch == '"':
+            if self.s[self.i : self.i + 3] == '"""':
+                raise self._err("multiline strings are not valid TOML keys")
+            return self._parse_basic_string(multiline=False)
+        if ch == "'":
+            if self.s[self.i : self.i + 3] == "'''":
+                raise self._err("multiline strings are not valid TOML keys")
+            return self._parse_literal_string(multiline=False)
+        start = self.i
+        while self.i < self.n and (self.s[self.i].isalnum() or self.s[self.i] in ("_", "-")):
+            self.i += 1
+        if self.i == start:
+            raise self._err(f"invalid bare key starting at {self.s[self.i]!r}")
+        return self.s[start : self.i]
+
+    def _parse_dotted_key(self) -> List[str]:
+        parts = [self._parse_key_segment()]
+        while True:
+            self._skip_inline_ws()
+            if self.i < self.n and self.s[self.i] == ".":
+                self.i += 1
+                parts.append(self._parse_key_segment())
+            else:
+                break
+        return parts
+
+    def _parse_value(self) -> Any:
+        self._skip_inline_ws()
+        if self.i >= self.n:
+            raise self._err("missing TOML value")
+        if self.s[self.i : self.i + 3] == '"""':
+            return self._parse_basic_string(multiline=True)
+        if self.s[self.i] == '"':
+            return self._parse_basic_string(multiline=False)
+        if self.s[self.i : self.i + 3] == "'''":
+            return self._parse_literal_string(multiline=True)
+        if self.s[self.i] == "'":
+            return self._parse_literal_string(multiline=False)
+        if self.s[self.i] == "[":
+            return self._parse_array()
+        if self.s[self.i] == "{":
+            return self._parse_inline_table()
+
+        start = self.i
+        while self.i < self.n and self.s[self.i] not in (" ", "\t", "\r", "\n", "#", ",", "]", "}"):
+            self.i += 1
+        tok = self.s[start : self.i]
+        if not tok:
+            raise self._err("empty TOML value")
+        if tok == "true":
+            return True
+        if tok == "false":
+            return False
+        clean = tok.replace("_", "")
+        try:
+            if clean.startswith(("0x", "0X")):
+                return int(clean, 16)
+            if clean.startswith(("0o", "0O")):
+                return int(clean, 8)
+            if clean.startswith(("0b", "0B")):
+                return int(clean, 2)
+            return int(clean, 10)
+        except ValueError:
+            pass
+        try:
+            return float(clean)
+        except ValueError:
+            pass
+        # Allow ISO/RFC3339 date/time tokens; reject arbitrary unquoted junk
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?", tok):
+            return tok
+        raise self._err(f"invalid TOML scalar value {tok!r}")
+
+    def _parse_array(self) -> List[Any]:
+        self.i += 1  # consume '['
+        arr: List[Any] = []
+        while True:
+            self._skip_ws_newlines_comments()
+            if self.i >= self.n:
+                raise self._err("unterminated array")
+            if self.s[self.i] == "]":
+                self.i += 1
+                return arr
+            arr.append(self._parse_value())
+            self._skip_ws_newlines_comments()
+            if self.i < self.n and self.s[self.i] == ",":
+                self.i += 1
+                continue
+            if self.i < self.n and self.s[self.i] == "]":
+                self.i += 1
+                return arr
+            raise self._err("expected ',' or ']' in array")
+
+    def _parse_inline_table(self) -> Dict[str, Any]:
+        self.i += 1  # consume '{'
+        tbl: Dict[str, Any] = {}
+        self._skip_inline_ws()
+        if self.i < self.n and self.s[self.i] == "}":
+            self.i += 1
+            return tbl
+        while True:
+            keys = self._parse_dotted_key()
+            self._skip_inline_ws()
+            if self.i >= self.n or self.s[self.i] != "=":
+                raise self._err("expected '=' in inline table")
+            self.i += 1
+            val = self._parse_value()
+            self._assign_dotted(tbl, keys, val)
+            self._skip_inline_ws()
+            if self.i < self.n and self.s[self.i] == ",":
+                self.i += 1
+                self._skip_inline_ws()
+                continue
+            if self.i < self.n and self.s[self.i] == "}":
+                self.i += 1
+                return tbl
+            raise self._err("expected ',' or '}' in inline table")
+
+    def _assign_dotted(self, table: Dict[str, Any], keys: List[str], value: Any) -> None:
+        cur = table
+        for seg in keys[:-1]:
+            if seg not in cur:
+                cur[seg] = {}
+            elif not isinstance(cur[seg], dict):
+                raise self._err(f"cannot redefine non-table key {seg!r} as table")
+            cur = cur[seg]
+        leaf = keys[-1]
+        if leaf in cur:
+            raise self._err(f"duplicate TOML key {leaf!r}")
+        cur[leaf] = value
+
+    def parse(self) -> Dict[str, Any]:
+        root: Dict[str, Any] = {}
+        cur_table = root
+        defined_tables: set[Tuple[str, ...]] = set()
+        while True:
+            self._skip_ws_newlines_comments()
+            if self.i >= self.n:
+                break
+            if self.s[self.i] == "[":
+                is_aot = self.s[self.i : self.i + 2] == "[["
+                self.i += 2 if is_aot else 1
+                keys = self._parse_dotted_key()
+                self._skip_inline_ws()
+                if is_aot:
+                    if self.s[self.i : self.i + 2] != "]]":
+                        raise self._err("expected ']]' closing array-of-tables header")
+                    self.i += 2
+                else:
+                    if self.i >= self.n or self.s[self.i] != "]":
+                        raise self._err("expected ']' closing table header")
+                    self.i += 1
+                self._expect_eol_or_eof()
+                if is_aot:
+                    parent = root
+                    for seg in keys[:-1]:
+                        nxt = parent.setdefault(seg, {})
+                        if isinstance(nxt, list):
+                            nxt = nxt[-1]
+                        if not isinstance(nxt, dict):
+                            raise self._err(f"key conflict at {seg!r}")
+                        parent = nxt
+                    leaf = keys[-1]
+                    lst = parent.setdefault(leaf, [])
+                    if not isinstance(lst, list):
+                        raise self._err(f"cannot redefine {leaf!r} as array of tables")
+                    new_tbl: Dict[str, Any] = {}
+                    lst.append(new_tbl)
+                    cur_table = new_tbl
+                else:
+                    ktup = tuple(keys)
+                    if ktup in defined_tables:
+                        raise self._err(f"duplicate TOML table [{'.'.join(keys)}]")
+                    defined_tables.add(ktup)
+                    parent = root
+                    for seg in keys:
+                        nxt = parent.setdefault(seg, {})
+                        if isinstance(nxt, list):
+                            nxt = nxt[-1]
+                        if not isinstance(nxt, dict):
+                            raise self._err(f"key conflict at {seg!r}")
+                        parent = nxt
+                    cur_table = parent
+            else:
+                keys = self._parse_dotted_key()
+                self._skip_inline_ws()
+                if self.i >= self.n or self.s[self.i] != "=":
+                    raise self._err("expected '=' after key")
+                self.i += 1
+                val = self._parse_value()
+                self._expect_eol_or_eof()
+                self._assign_dotted(cur_table, keys, val)
+        return root
+
+
+def _parse_toml_fallback(text: str) -> Dict[str, Any]:
+    return _FallbackTomlParser(text).parse()
+
+
+def parse_toml_document(text: str) -> Dict[str, Any]:
+    if tomllib is not None:
+        try:
+            return tomllib.loads(text)
+        except Exception as exc:
+            raise ImageError(f"invalid TOML syntax: {exc}") from exc
+    return _parse_toml_fallback(text)
+
+
+def verify_no_internal_flash_text(text: str, source_label: str) -> None:
+    for pat in FORBIDDEN_FLASH_PATTERNS:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            raise ImageError(
+                f"ZERO-BRICK VIOLATION: forbidden internal-flash reference {m.group(0)!r} found in {source_label}"
+            )
+
+
+def verify_no_internal_flash_refs(manifest_path: Path) -> Dict[str, Any]:
+    raw = _read_regular_nofollow(manifest_path, MAX_MANIFEST_BYTES, "manifest")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ImageError(f"manifest {manifest_path.name} is not valid UTF-8: {exc}") from exc
+
+    doc = parse_toml_document(text)
+
+    def _scan_value(val: Any, key_path: str, in_sha256: bool) -> None:
+        if isinstance(val, dict):
+            for k, v in val.items():
+                k_str = str(k)
+                child_path = f"{key_path}.{k_str}" if key_path else k_str
+                is_sha = (key_path == "" and k_str == "sha256") or in_sha256
+                if not is_sha:
+                    verify_no_internal_flash_text(k_str, f"{manifest_path.name} ({child_path} key)")
+                _scan_value(v, child_path, is_sha)
+        elif isinstance(val, list):
+            for idx, item in enumerate(val):
+                _scan_value(item, f"{key_path}[{idx}]", in_sha256)
+        elif isinstance(val, str):
+            if in_sha256 and HEX64_RE.fullmatch(val):
+                return
+            verify_no_internal_flash_text(val, f"{manifest_path.name} ({key_path})")
+
+    _scan_value(doc, "", False)
+    return doc
 
 
 # ── MBR Partition Table Builder & Parser ─────────────────────────────────────
@@ -311,30 +1183,31 @@ def parse_mbr(sector0: bytes) -> List[Dict[str, int]]:
 
 
 def _choose_fat32_geometry(total_sectors: int) -> Tuple[int, int, int]:
-    """Return `(sec_per_clus, fat_sz32, count_of_clusters)` guaranteed to satisfy FAT32 >= 65525."""
-    for spc in (8, 4, 2, 1):
-        fat_sz = 1
-        for _ in range(16):
-            data_sec = total_sectors - FAT32_RESERVED_SECTORS - FAT32_NUM_FATS * fat_sz
-            if data_sec <= 0:
-                count = 0
-                break
-            count = data_sec // spc
-            needed = ((count + 2) * 4 + SECTOR_SIZE - 1) // SECTOR_SIZE
-            if needed == fat_sz:
-                break
-            fat_sz = needed
-        else:
+    """Return `(sec_per_clus, fat_sz32, count_of_clusters)` via closed-form monotonic FAT32 geometry."""
+    if total_sectors <= FAT32_RESERVED_SECTORS:
+        raise ImageError(
+            f"partition size {total_sectors} sectors too small for spec-compliant FAT32 (>= {FAT32_MIN_CLUSTERS} clusters)"
+        )
+    entries_per_sector = SECTOR_SIZE // 4
+    for spc in (64, 32, 16, 8, 4, 2, 1):
+        denom = spc * entries_per_sector + FAT32_NUM_FATS
+        numer = total_sectors - FAT32_RESERVED_SECTORS + 2 * spc
+        if numer <= 0:
+            continue
+        fat_sz = (numer + denom - 1) // denom
+        if fat_sz <= 0:
             continue
         data_sec = total_sectors - FAT32_RESERVED_SECTORS - FAT32_NUM_FATS * fat_sz
-        count = data_sec // spc
-        if count >= FAT32_MIN_CLUSTERS and total_sectors <= 524_288 and spc == 8:
-            # Prefer 4 sec/clus for 256 MiB (~130k clusters) for comfortable FAT32 margin
+        if data_sec <= 0:
             continue
-        if count >= FAT32_MIN_CLUSTERS:
+        count = data_sec // spc
+        if fat_sz * entries_per_sector < count + 2:
+            continue
+        if FAT32_MIN_CLUSTERS <= count <= FAT32_MAX_CLUSTERS:
             return (spc, fat_sz, count)
     raise ImageError(
-        f"partition size {total_sectors} sectors too small for spec-compliant FAT32 (>= {FAT32_MIN_CLUSTERS} clusters)"
+        f"partition size {total_sectors} sectors cannot satisfy spec-compliant FAT32 "
+        f"({FAT32_MIN_CLUSTERS}..{FAT32_MAX_CLUSTERS} clusters)"
     )
 
 
@@ -346,8 +1219,17 @@ def _lfn_checksum(short_11: bytes) -> int:
 
 
 def _validate_fat_component_name(name: str) -> None:
-    if not name or name in (".", "..") or len(name) > 255:
+    if not name or name in (".", ".."):
         raise ImageError(f"invalid FAT32 entry name: {name!r}")
+    try:
+        utf16 = name.encode("utf-16-le")
+    except UnicodeEncodeError as exc:
+        raise ImageError(f"invalid Unicode in FAT32 entry name {name!r}: {exc}") from exc
+    code_unit_len = len(utf16) // 2
+    if code_unit_len == 0 or code_unit_len > 255:
+        raise ImageError(
+            f"FAT32 entry name {name!r} has {code_unit_len} UTF-16 code units (must be 1..255)"
+        )
     if name.endswith(" ") or name.endswith("."):
         raise ImageError(f"FAT32 forbids trailing space/dot in filename: {name!r}")
     for ch in name:
@@ -413,13 +1295,18 @@ def _make_short_83_name(name: str, used_short: set[bytes]) -> Tuple[bytes, bool]
 
 
 def _encode_lfn_entries(long_name: str, short_11: bytes) -> bytes:
-    """Encode VFAT Long File Name directory entries in reverse on-disk order."""
+    """Encode VFAT Long File Name directory entries in reverse on-disk order (strict 1..255 UTF-16 code units)."""
     chk = _lfn_checksum(short_11)
-    utf16 = long_name.encode("utf-16-le")
+    try:
+        utf16 = long_name.encode("utf-16-le")
+    except UnicodeEncodeError as exc:
+        raise ImageError(f"invalid Unicode in FAT32 filename {long_name!r}: {exc}") from exc
     code_units = [struct.unpack_from("<H", utf16, i)[0] for i in range(0, len(utf16), 2)]
+    if not (0 < len(code_units) <= 255):
+        raise ImageError(
+            f"filename {long_name!r} has {len(code_units)} UTF-16 code units (VFAT limit is 1..255)"
+        )
     num_entries = (len(code_units) + 12) // 13
-    if num_entries == 0 or num_entries > 20:
-        raise ImageError(f"filename {long_name!r} exceeds VFAT 255-char LFN limit")
 
     padded = list(code_units)
     if len(padded) < num_entries * 13:
@@ -504,31 +1391,27 @@ class Fat32PartitionWriter:
         if rem > 0:
             self.f.write(b"\x00" * rem)
 
-    def _write_blob_chain(self, data: bytes) -> int:
-        if not data:
-            return 0
-        n_clus = (len(data) + self.cluster_bytes - 1) // self.cluster_bytes
-        clusters = self._alloc_clusters(n_clus)
-        for idx, clus in enumerate(clusters):
-            chunk = data[idx * self.cluster_bytes : (idx + 1) * self.cluster_bytes]
-            self._write_cluster_bytes(clus, chunk)
-        return clusters[0]
-
     def _write_file_stream(self, src_path: Path) -> Tuple[int, int]:
-        st = os.lstat(src_path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise ImageError(f"refusing non-regular/symlink payload in CMUBOOT tree: {src_path}")
-        size = st.st_size
-        if size > 0xFFFF_FFFF:
-            raise ImageError(f"file exceeds FAT32 4 GiB limit: {src_path}")
-        if size == 0:
-            return (0, 0)
-        n_clus = (size + self.cluster_bytes - 1) // self.cluster_bytes
-        clusters = self._alloc_clusters(n_clus)
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(src_path, flags)
         try:
+            fd = os.open(src_path, flags)
+        except OSError as exc:
+            raise ImageError(f"refusing non-regular/symlink payload in CMUBOOT tree: {src_path} ({exc})") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ImageError(f"refusing non-regular payload in CMUBOOT tree: {src_path}")
+            size = st.st_size
+            if size > 0xFFFF_FFFF:
+                raise ImageError(f"file exceeds FAT32 4 GiB limit: {src_path}")
+            if size == 0:
+                if os.read(fd, 1) != b"":
+                    raise ImageError(f"file grew concurrently while packing {src_path}")
+                return (0, 0)
+            n_clus = (size + self.cluster_bytes - 1) // self.cluster_bytes
+            clusters = self._alloc_clusters(n_clus)
             with os.fdopen(fd, "rb") as rf:
+                fd = -1
                 remaining = size
                 for clus in clusters:
                     to_read = min(self.cluster_bytes, remaining)
@@ -537,15 +1420,19 @@ class Fat32PartitionWriter:
                         raise ImageError(f"short read while packing {src_path}")
                     self._write_cluster_bytes(clus, buf)
                     remaining -= to_read
-        except Exception:
-            raise
-        return (clusters[0], size)
+                if rf.read(1) != b"":
+                    raise ImageError(f"file grew concurrently while packing {src_path}")
+            return (clusters[0], size)
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
     def _populate_dir(self, host_dir: Path, is_root: bool, parent_cluster: int, depth: int = 0) -> int:
         if depth > 16:
             raise ImageError(f"directory nesting too deep (>16) under {host_dir}")
         entries = sorted(os.listdir(host_dir))
         used_short: set[bytes] = set()
+        seen_ci: set[str] = set()
 
         dir_records = bytearray()
         if is_root:
@@ -562,6 +1449,11 @@ class Fat32PartitionWriter:
 
         for name in entries:
             _validate_fat_component_name(name)
+            ci = name.casefold()
+            if ci in seen_ci:
+                raise ImageError(f"case-insensitive FAT32 filename collision in {host_dir}: {name!r}")
+            seen_ci.add(ci)
+
             full = host_dir / name
             st = os.lstat(full)
             if stat.S_ISLNK(st.st_mode):
@@ -579,6 +1471,11 @@ class Fat32PartitionWriter:
                 dir_records.extend(_encode_short_entry(short_11, ATTR_ARCHIVE, first_clus, fsize))
             else:
                 raise ImageError(f"unsupported file type in CMUBOOT staging tree: {full}")
+
+            if len(dir_records) > FAT32_MAX_DIR_BYTES:
+                raise ImageError(
+                    f"FAT32 directory {host_dir} exceeds spec limit of {FAT32_MAX_DIR_BYTES} bytes (65536 entries)"
+                )
 
         # Write directory clusters (extending chain if directory exceeds 1 cluster)
         n_clus = max(1, (len(dir_records) + self.cluster_bytes - 1) // self.cluster_bytes)
@@ -665,6 +1562,18 @@ class Fat32PartitionWriter:
 # ── Pure-Python Offline FAT32 + VFAT LFN Verifier & Extractor ────────────────
 
 
+def _verify_fsinfo_signatures(sector: bytes, label: str) -> None:
+    if len(sector) != SECTOR_SIZE:
+        raise ImageError(f"p1 FAT32 {label} truncated ({len(sector)} bytes)")
+    lead, struc, trail = (
+        struct.unpack_from("<I", sector, 0)[0],
+        struct.unpack_from("<I", sector, 484)[0],
+        struct.unpack_from("<I", sector, 508)[0],
+    )
+    if (lead, struc, trail) != (0x41615252, 0x61417272, 0xAA550000):
+        raise ImageError(f"p1 FAT32 {label} signatures invalid")
+
+
 def _read_fat32_and_extract(img_file, start_lba: int, num_sectors: int, extract_dir: Path) -> Dict[str, object]:
     part_off = start_lba * SECTOR_SIZE
     img_file.seek(part_off)
@@ -672,10 +1581,7 @@ def _read_fat32_and_extract(img_file, start_lba: int, num_sectors: int, extract_
     fsinfo = img_file.read(SECTOR_SIZE)
     if len(bpb) != SECTOR_SIZE or bpb[510:512] != b"\x55\xAA":
         raise ImageError("p1 FAT32 boot sector invalid signature")
-    img_file.seek(part_off + 6 * SECTOR_SIZE)
-    bk_bpb = img_file.read(SECTOR_SIZE)
-    if bk_bpb != bpb:
-        raise ImageError("p1 FAT32 backup boot sector does not match primary boot sector")
+    _verify_fsinfo_signatures(fsinfo, "primary FSInfo")
 
     byts_per_sec = struct.unpack_from("<H", bpb, 11)[0]
     spc = bpb[13]
@@ -684,37 +1590,64 @@ def _read_fat32_and_extract(img_file, start_lba: int, num_sectors: int, extract_
     tot_sec32 = struct.unpack_from("<I", bpb, 32)[0]
     fat_sz32 = struct.unpack_from("<I", bpb, 36)[0]
     root_clus = struct.unpack_from("<I", bpb, 44)[0]
+    fsinfo_sec = struct.unpack_from("<H", bpb, 48)[0]
+    bk_boot_sec = struct.unpack_from("<H", bpb, 50)[0]
     vol_label = bpb[71:82].decode("ascii", errors="replace").strip()
     fs_type = bpb[82:90].decode("ascii", errors="replace").strip()
 
-    if byts_per_sec != 512 or spc == 0 or num_fats != 2 or root_clus < 2:
-        raise ImageError(f"invalid FAT32 BPB geometry (bps={byts_per_sec}, spc={spc}, fats={num_fats})")
+    if byts_per_sec != SECTOR_SIZE:
+        raise ImageError(f"invalid FAT32 BPB_BytsPerSec={byts_per_sec} (expected {SECTOR_SIZE})")
+    if spc not in (1, 2, 4, 8, 16, 32, 64, 128):
+        raise ImageError(f"invalid FAT32 BPB_SecPerClus={spc} (must be power of two 1..128)")
+    if num_fats != FAT32_NUM_FATS:
+        raise ImageError(f"invalid FAT32 BPB_NumFATs={num_fats} (expected {FAT32_NUM_FATS})")
+    if rsvd_sec < 8:
+        raise ImageError(f"invalid FAT32 BPB_RsvdSecCnt={rsvd_sec} (must be >= 8 for backup BPB & FSInfo)")
+    if fsinfo_sec != 1 or bk_boot_sec != 6 or bk_boot_sec + 1 >= rsvd_sec:
+        raise ImageError(
+            f"invalid FAT32 FSInfo/BkBootSec geometry (fsinfo={fsinfo_sec}, bk_boot={bk_boot_sec}, rsvd={rsvd_sec})"
+        )
     if tot_sec32 != num_sectors:
         raise ImageError(f"FAT32 BPB_TotSec32 ({tot_sec32}) != MBR partition sectors ({num_sectors})")
+    if fat_sz32 == 0:
+        raise ImageError("invalid FAT32 BPB_FATSz32=0")
     if vol_label != FAT32_VOLUME_LABEL:
         raise ImageError(f"p1 FAT32 volume label mismatch: expected {FAT32_VOLUME_LABEL!r}, got {vol_label!r}")
     if fs_type != "FAT32":
         raise ImageError(f"p1 BS_FilSysType mismatch: expected 'FAT32', got {fs_type!r}")
 
-    # Verify FSInfo signatures
-    lead, struc, trail = (
-        struct.unpack_from("<I", fsinfo, 0)[0],
-        struct.unpack_from("<I", fsinfo, 484)[0],
-        struct.unpack_from("<I", fsinfo, 508)[0],
-    )
-    if (lead, struc, trail) != (0x41615252, 0x61417272, 0xAA550000):
-        raise ImageError("p1 FAT32 FSInfo signatures invalid")
+    # Verify backup boot sector (sector 6) and backup FSInfo (sector 7)
+    img_file.seek(part_off + bk_boot_sec * SECTOR_SIZE)
+    bk_bpb = img_file.read(SECTOR_SIZE)
+    bk_fsinfo = img_file.read(SECTOR_SIZE)
+    if len(bk_bpb) != SECTOR_SIZE or bk_bpb != bpb:
+        raise ImageError("p1 FAT32 backup boot sector does not match primary boot sector")
+    _verify_fsinfo_signatures(bk_fsinfo, "backup FSInfo (sector 7)")
+    if bk_fsinfo != fsinfo:
+        raise ImageError("p1 FAT32 backup FSInfo (sector 7) does not match primary FSInfo")
 
     data_sec = tot_sec32 - rsvd_sec - num_fats * fat_sz32
+    if data_sec <= 0:
+        raise ImageError(f"invalid FAT32 layout: non-positive data sector count ({data_sec})")
     total_clusters = data_sec // spc
-    if total_clusters < FAT32_MIN_CLUSTERS:
-        raise ImageError(f"p1 cluster count {total_clusters} < FAT32 minimum {FAT32_MIN_CLUSTERS}")
+    if total_clusters < FAT32_MIN_CLUSTERS or total_clusters > FAT32_MAX_CLUSTERS:
+        raise ImageError(
+            f"p1 cluster count {total_clusters} outside FAT32 bounds ({FAT32_MIN_CLUSTERS}..{FAT32_MAX_CLUSTERS})"
+        )
+    if fat_sz32 * SECTOR_SIZE < (total_clusters + 2) * 4:
+        raise ImageError(
+            f"p1 FAT32 BPB_FATSz32 ({fat_sz32} sectors) too small for {total_clusters + 2} FAT entries"
+        )
+    if root_clus < 2 or root_clus >= total_clusters + 2:
+        raise ImageError(f"p1 FAT32 BPB_RootClus ({root_clus}) out of valid range 2..{total_clusters + 1}")
 
     # Verify FAT1 == FAT2 exact mirror
     fat_byte_len = fat_sz32 * SECTOR_SIZE
     img_file.seek(part_off + rsvd_sec * SECTOR_SIZE)
     fat1_raw = img_file.read(fat_byte_len)
     fat2_raw = img_file.read(fat_byte_len)
+    if len(fat1_raw) != fat_byte_len or len(fat2_raw) != fat_byte_len:
+        raise ImageError("p1 FAT32 FAT tables truncated")
     if fat1_raw != fat2_raw:
         raise ImageError("p1 FAT32 FAT1 and FAT2 copies differ!")
 
@@ -724,12 +1657,14 @@ def _read_fat32_and_extract(img_file, start_lba: int, num_sectors: int, extract_
     claimed_clusters: set[int] = set()
 
     def read_chain(start_clus: int) -> bytes:
-        if start_clus == 0:
-            return b""
+        if start_clus < 2 or start_clus >= total_clusters + 2:
+            raise ImageError(
+                f"FAT32 invalid start cluster {start_clus:#x} (valid range 2..{total_clusters + 1})"
+            )
         buf = bytearray()
         cur = start_clus
         seen: set[int] = set()
-        while 2 <= cur < total_clusters + 2:
+        while True:
             if cur in seen:
                 raise ImageError(f"FAT32 cluster cycle detected at cluster {cur}")
             if cur in claimed_clusters:
@@ -738,7 +1673,10 @@ def _read_fat32_and_extract(img_file, start_lba: int, num_sectors: int, extract_
             claimed_clusters.add(cur)
             sec = data_start_sec + (cur - 2) * spc
             img_file.seek(part_off + sec * SECTOR_SIZE)
-            buf.extend(img_file.read(cluster_bytes))
+            chunk = img_file.read(cluster_bytes)
+            if len(chunk) != cluster_bytes:
+                raise ImageError(f"FAT32 truncated cluster read at cluster {cur}")
+            buf.extend(chunk)
             nxt = fat_entries[cur]
             if nxt >= FAT32_EOC_MIN:
                 break
@@ -754,13 +1692,25 @@ def _read_fat32_and_extract(img_file, start_lba: int, num_sectors: int, extract_
         nonlocal root_vol_entry_label
         if depth > 16:
             raise ImageError("FAT32 directory recursion exceeded depth 16")
+        if dir_clus < 2 or dir_clus >= total_clusters + 2:
+            raise ImageError(f"FAT32 invalid directory cluster {dir_clus:#x} for {rel_prefix or '/'}")
         out_dir.mkdir(parents=True, exist_ok=True)
         raw = read_chain(dir_clus)
-        lfn_parts: List[Tuple[int, int, List[int]]] = []
+        if len(raw) > FAT32_MAX_DIR_BYTES:
+            raise ImageError(f"FAT32 directory exceeds spec limit ({len(raw)} bytes)")
+
+        # List of (raw_first, seq, chk, units_13) in on-disk reverse order
+        lfn_parts: List[Tuple[int, int, int, List[int]]] = []
+        seen_names_ci: set[str] = set()
+
         for off in range(0, len(raw), 32):
             ent = raw[off : off + 32]
+            if len(ent) != 32:
+                raise ImageError("FAT32 truncated directory entry")
             first = ent[0]
             if first == 0x00:
+                if lfn_parts:
+                    raise ImageError("orphaned VFAT LFN entries before end of directory")
                 break
             if first == 0xE5:
                 lfn_parts.clear()
@@ -768,43 +1718,80 @@ def _read_fat32_and_extract(img_file, start_lba: int, num_sectors: int, extract_
             attr = ent[11]
             if attr == ATTR_LFN:
                 seq = first & 0x1F
+                if seq < 1 or seq > 20:
+                    raise ImageError(f"invalid VFAT LFN sequence number {seq} (raw 0x{first:02x})")
+                if ent[12] != 0 or struct.unpack_from("<H", ent, 26)[0] != 0:
+                    raise ImageError("corrupt VFAT LFN entry (non-zero LDIR_Type or LDIR_FstClusLO)")
                 chk = ent[13]
-                units = []
-                for pos in (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30):
-                    units.append(struct.unpack_from("<H", ent, pos)[0])
-                lfn_parts.append((seq, chk, units))
+                units = [
+                    struct.unpack_from("<H", ent, pos)[0]
+                    for pos in (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
+                ]
+                lfn_parts.append((first, seq, chk, units))
                 continue
             if attr & ATTR_VOLUME_ID:
+                if lfn_parts:
+                    raise ImageError("orphaned VFAT LFN entries before volume label")
                 if is_root and root_vol_entry_label is None:
                     root_vol_entry_label = ent[0:11].decode("ascii", errors="replace").strip()
-                lfn_parts.clear()
                 continue
 
             short_11 = ent[0:11]
+            from_lfn = False
             if lfn_parts:
+                from_lfn = True
                 expected_chk = _lfn_checksum(short_11)
-                lfn_parts.sort(key=lambda t: t[0])
+                total_lfn = len(lfn_parts)
+                for idx_disk, (raw_first, seq, chk, _units) in enumerate(lfn_parts):
+                    expected_seq = total_lfn - idx_disk
+                    is_last_flag = (raw_first & 0x40) != 0
+                    if seq != expected_seq or chk != expected_chk or is_last_flag != (idx_disk == 0):
+                        raise ImageError(
+                            f"corrupt VFAT LFN sequence/order/checksum for short entry {short_11!r}"
+                        )
                 units_all: List[int] = []
-                for idx_lfn, (seq, chk, units) in enumerate(lfn_parts, start=1):
-                    if seq != idx_lfn or chk != expected_chk:
-                        raise ImageError(f"corrupt VFAT LFN sequence/checksum for short entry {short_11!r}")
+                for _rf, _sq, _ck, units in reversed(lfn_parts):
                     units_all.extend(units)
                 lfn_parts.clear()
-                trimmed = []
+
+                trimmed: List[int] = []
+                saw_nul = False
                 for u in units_all:
-                    if u == 0x0000 or u == 0xFFFF:
-                        break
-                    trimmed.append(u)
-                name = struct.pack(f"<{len(trimmed)}H", *trimmed).decode("utf-16-le")
+                    if not saw_nul:
+                        if u == 0x0000:
+                            saw_nul = True
+                        elif u == 0xFFFF:
+                            raise ImageError(f"corrupt VFAT LFN padding (0xFFFF before NUL) for {short_11!r}")
+                        else:
+                            trimmed.append(u)
+                    else:
+                        if u != 0xFFFF:
+                            raise ImageError(f"corrupt VFAT LFN padding (non-0xFFFF after NUL) for {short_11!r}")
+
+                if not (0 < len(trimmed) <= 255):
+                    raise ImageError(
+                        f"invalid VFAT LFN length ({len(trimmed)} UTF-16 code units) for {short_11!r}"
+                    )
+                try:
+                    name = struct.pack(f"<{len(trimmed)}H", *trimmed).decode("utf-16-le")
+                except UnicodeDecodeError as exc:
+                    raise ImageError(f"invalid UTF-16 in VFAT LFN for {short_11!r}: {exc}") from exc
             else:
                 base = short_11[0:8].decode("ascii", errors="replace").rstrip(" ")
                 ext = short_11[8:11].decode("ascii", errors="replace").rstrip(" ")
                 name = f"{base}.{ext}" if ext else base
 
             if name in (".", ".."):
+                if is_root or from_lfn:
+                    raise ImageError(f"invalid FAT32 dot entry {name!r} (is_root={is_root}, from_lfn={from_lfn})")
                 continue
-            if "/" in name or "\\" in name or ".." == name:
+            if not name or "/" in name or "\\" in name or any(ord(ch) < 0x20 for ch in name):
                 raise ImageError(f"unsafe FAT32 filename rejected during extraction: {name!r}")
+
+            ci = name.casefold()
+            if ci in seen_names_ci:
+                raise ImageError(f"duplicate FAT32 directory entry {name!r} in {rel_prefix or '/'}")
+            seen_names_ci.add(ci)
 
             clus_hi = struct.unpack_from("<H", ent, 20)[0]
             clus_lo = struct.unpack_from("<H", ent, 26)[0]
@@ -813,12 +1800,30 @@ def _read_fat32_and_extract(img_file, start_lba: int, num_sectors: int, extract_
 
             rel = f"{rel_prefix}/{name}" if rel_prefix else name
             if attr & ATTR_DIRECTORY:
+                if fsize != 0:
+                    raise ImageError(f"FAT32 directory {rel} has non-zero file size ({fsize})")
+                if first_clus < 2 or first_clus >= total_clusters + 2:
+                    raise ImageError(f"FAT32 directory {rel} has invalid start cluster {first_clus:#x}")
                 walk_dir(first_clus, out_dir / name, rel, is_root=False, depth=depth + 1)
             else:
-                blob = read_chain(first_clus)
-                if len(blob) < fsize:
-                    raise ImageError(f"truncated FAT32 cluster chain for {rel}: {len(blob)} < {fsize}")
-                (out_dir / name).write_bytes(blob[:fsize])
+                if fsize == 0:
+                    if first_clus != 0:
+                        raise ImageError(
+                            f"0-byte FAT32 file {rel} has non-zero first cluster {first_clus:#x}"
+                        )
+                    blob = b""
+                else:
+                    blob = read_chain(first_clus)
+                    if len(blob) < fsize:
+                        raise ImageError(f"truncated FAT32 cluster chain for {rel}: {len(blob)} < {fsize}")
+                    if len(blob) >= fsize + cluster_bytes:
+                        raise ImageError(
+                            f"oversized FAT32 cluster chain for {rel}: {len(blob)} bytes for {fsize}-byte file"
+                        )
+                dest_file = out_dir / name
+                if dest_file.is_dir():
+                    raise ImageError(f"FAT32 filename collision with directory: {rel}")
+                dest_file.write_bytes(blob[:fsize])
                 extracted_files.append(rel)
 
     walk_dir(root_clus, extract_dir, "", is_root=True)
@@ -851,11 +1856,24 @@ def format_ext4_into_image(
         part_img = Path(td) / f"{label}.ext4"
         with open(part_img, "wb") as pf:
             pf.truncate(part_bytes)
-        cmd = [mke2fs_bin, "-t", "ext4", "-q", "-F", "-L", label, "-m", "0"]
+
+        base_cmd = [mke2fs_bin, "-t", "ext4", "-q", "-F", "-L", label, "-m", "0"]
         if populate_dir is not None:
-            cmd.extend(["-d", str(populate_dir)])
-        cmd.append(str(part_img))
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+            base_cmd.extend(["-d", str(populate_dir)])
+
+        # Disable `orphan_file` (default in e2fsprogs 1.47+) so Ubuntu 22.04 e2fsprogs 1.46.5 stays compatible.
+        cmd_compat = [mke2fs_bin, "-t", "ext4", "-O", "^orphan_file", "-q", "-F", "-L", label, "-m", "0"]
+        if populate_dir is not None:
+            cmd_compat.extend(["-d", str(populate_dir)])
+        cmd_compat.append(str(part_img))
+
+        proc = subprocess.run(cmd_compat, capture_output=True, text=True)
+        if proc.returncode != 0 and "orphan_file" in (proc.stderr + proc.stdout).lower():
+            # Older e2fsprogs (< 1.47) does not know `orphan_file` (and won't enable it) — fall back cleanly.
+            with open(part_img, "wb") as pf:
+                pf.truncate(part_bytes)
+            proc = subprocess.run([*base_cmd, str(part_img)], capture_output=True, text=True)
+
         if proc.returncode != 0:
             raise ImageError(f"mke2fs failed for {label}: {proc.stderr.strip() or proc.stdout.strip()}")
 
@@ -869,7 +1887,8 @@ def format_ext4_into_image(
                 buf = pf.read(min(chunk_sz, part_bytes - offset))
                 if not buf:
                     break
-                if buf != zero_chunk and any(buf):
+                is_zero = (buf == zero_chunk) if len(buf) == chunk_sz else (buf == b"\x00" * len(buf))
+                if not is_zero:
                     img_file.seek(base_off + offset)
                     img_file.write(buf)
                 offset += len(buf)
@@ -887,18 +1906,57 @@ def verify_ext4_partition(
     part_bytes = num_sectors * SECTOR_SIZE
     img_file.seek(part_off + EXT4_SUPER_OFFSET)
     sb = img_file.read(1024)
-    if len(sb) < 256:
-        raise ImageError(f"ext4 partition {expected_label} truncated")
+    if len(sb) < 1024:
+        raise ImageError(f"ext4 partition {expected_label} superblock truncated ({len(sb)} bytes)")
+
+    inodes_count = struct.unpack_from("<I", sb, 0x00)[0]
+    blocks_lo = struct.unpack_from("<I", sb, 0x04)[0]
+    log_block_size = struct.unpack_from("<I", sb, 0x18)[0]
+    blocks_per_group = struct.unpack_from("<I", sb, 0x20)[0]
+    inodes_per_group = struct.unpack_from("<I", sb, 0x28)[0]
     magic = struct.unpack_from("<H", sb, 0x38)[0]
+    fs_state = struct.unpack_from("<H", sb, 0x3A)[0]
+    feature_compat = struct.unpack_from("<I", sb, 0x5C)[0]
+    feature_incompat = struct.unpack_from("<I", sb, 0x60)[0]
+    vol_name = sb[0x78 : 0x78 + 16].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
     if magic != EXT4_MAGIC:
         raise ImageError(
             f"partition {expected_label} invalid ext4 superblock magic 0x{magic:04x} (expected 0x{EXT4_MAGIC:04x})"
         )
-    vol_name = sb[0x78 : 0x78 + 16].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
     if vol_name != expected_label:
         raise ImageError(f"ext4 label mismatch: expected {expected_label!r}, got {vol_name!r}")
+    if fs_state != EXT4_VALID_FS:
+        raise ImageError(
+            f"ext4 partition {expected_label} not cleanly unmounted (s_state={fs_state}, expected {EXT4_VALID_FS})"
+        )
+    if log_block_size > 6:
+        raise ImageError(
+            f"ext4 partition {expected_label} invalid s_log_block_size={log_block_size} (expected 0..6)"
+        )
+    block_size = 1024 << log_block_size
+    blocks_hi = struct.unpack_from("<I", sb, 0x150)[0] if (feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) else 0
+    blocks_count = (blocks_hi << 32) | blocks_lo
+    if blocks_count == 0 or blocks_count * block_size > part_bytes:
+        raise ImageError(
+            f"ext4 partition {expected_label} geometry invalid: blocks_count={blocks_count} * {block_size} "
+            f"> partition bytes {part_bytes}"
+        )
+    if inodes_count == 0 or blocks_per_group == 0 or inodes_per_group == 0:
+        raise ImageError(
+            f"ext4 partition {expected_label} corrupt superblock counts "
+            f"(inodes={inodes_count}, bpg={blocks_per_group}, ipg={inodes_per_group})"
+        )
+    if not (feature_compat & EXT4_FEATURE_COMPAT_HAS_JOURNAL):
+        raise ImageError(
+            f"ext4 partition {expected_label} missing required HAS_JOURNAL feature (compat=0x{feature_compat:x})"
+        )
+    if not (feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS):
+        raise ImageError(
+            f"ext4 partition {expected_label} missing required EXTENTS feature (incompat=0x{feature_incompat:x})"
+        )
 
-    fsck_status = "skipped"
+    fsck_status = "superblock_ok"
     if run_fsck and e2fsck_bin:
         with tempfile.TemporaryDirectory(prefix="gl-e2fsck-") as td:
             part_tmp = Path(td) / f"{expected_label}.ext4"
@@ -907,12 +1965,14 @@ def verify_ext4_partition(
                 img_file.seek(part_off)
                 remaining = part_bytes
                 chunk_sz = 256 * 1024
+                zero_chunk = b"\x00" * chunk_sz
                 offset = 0
                 while remaining > 0:
                     buf = img_file.read(min(chunk_sz, remaining))
                     if not buf:
                         break
-                    if any(buf):
+                    is_zero = (buf == zero_chunk) if len(buf) == chunk_sz else (buf == b"\x00" * len(buf))
+                    if not is_zero:
                         pf.seek(offset)
                         pf.write(buf)
                     offset += len(buf)
@@ -924,40 +1984,39 @@ def verify_ext4_partition(
                 )
             fsck_status = "e2fsck_ok"
 
-    return {"label": vol_name, "magic": f"0x{magic:04x}", "fsck": fsck_status}
-
-
-def verify_no_internal_flash_refs(manifest_path: Path) -> None:
-    text = manifest_path.read_text(encoding="utf-8")
-    in_sha256_section = False
-    for line_no, raw_line in enumerate(text.splitlines(), start=1):
-        stripped = raw_line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            in_sha256_section = stripped[1:-1].strip() == "sha256"
-            continue
-        if in_sha256_section or stripped.startswith("#"):
-            continue
-        for pat in FORBIDDEN_FLASH_PATTERNS:
-            m = re.search(pat, raw_line, flags=re.IGNORECASE)
-            if m:
-                raise ImageError(
-                    f"ZERO-BRICK VIOLATION: forbidden internal-flash reference {m.group(0)!r} "
-                    f"found in {manifest_path.name}:{line_no}"
-                )
+    return {
+        "label": vol_name,
+        "magic": f"0x{magic:04x}",
+        "block_size": block_size,
+        "blocks": blocks_count,
+        "fsck": fsck_status,
+    }
 
 
 # ── Build & Verify Orchestration ─────────────────────────────────────────────
 
 
+def _validate_non_symlink_input_dir(raw_path: str, flag_name: str) -> Path:
+    stripped = raw_path.rstrip("/") or "/"
+    check_no_symlink_components(stripped)
+    p = Path(stripped)
+    if p.is_symlink() or not p.is_dir():
+        raise ImageError(f"{flag_name} must be a non-symlink directory: {raw_path}")
+    return p.resolve()
+
+
 def cmd_build(args: argparse.Namespace) -> int:
-    boot_dir = Path(args.boot_dir).resolve()
+    # Validate all paths BEFORE allocating any output image!
+    boot_dir = _validate_non_symlink_input_dir(args.boot_dir, "--boot-dir")
+    rootfs_a = _validate_non_symlink_input_dir(args.rootfs_a, "--rootfs-a") if args.rootfs_a else None
+    data_src = _validate_non_symlink_input_dir(args.data_dir, "--data-dir") if args.data_dir else None
+
     out_img = Path(args.output)
     check_safe_output_image_path(out_img)
 
-    if not boot_dir.is_dir() or boot_dir.is_symlink():
-        raise ImageError(f"boot_dir must be a non-symlink directory: {boot_dir}")
-    if not (boot_dir / "cmu-boot.toml").is_file():
-        raise ImageError(f"boot_dir is missing cmu-boot.toml: {boot_dir}")
+    manifest_path = boot_dir / "cmu-boot.toml"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ImageError(f"boot_dir is missing regular cmu-boot.toml: {boot_dir}")
 
     if args.boot_mib < MIN_BOOT_MIB:
         raise ImageError(f"--boot-mib must be >= {MIN_BOOT_MIB} for strict FAT32 (>= 65,525 clusters)")
@@ -969,7 +2028,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         abi_desc = verify_armv7_static_carrier_elf(carrier_bin)
         print(f"  [OK] carrier binary verified: {abi_desc}")
 
-    verify_no_internal_flash_refs(boot_dir / "cmu-boot.toml")
+    verify_no_internal_flash_refs(manifest_path)
 
     mke2fs_bin = find_tool("mke2fs") or find_tool("mkfs.ext4")
     if not mke2fs_bin:
@@ -998,20 +2057,15 @@ def cmd_build(args: argparse.Namespace) -> int:
     )
 
     out_img.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_img.parent / f".{out_img.name}.{os.getpid()}.tmp"
-    # Unlink stale tmp if any, then create atomically with O_CREAT|O_EXCL|O_NOFOLLOW
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_img.name}.", suffix=".tmp", dir=str(out_img.parent))
+    tmp_path = Path(tmp_name)
     try:
-        os.unlink(tmp_path)
-    except FileNotFoundError:
-        pass
-
-    fd = os.open(
-        tmp_path,
-        os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-        0o644,
-    )
-    try:
+        try:
+            os.fchmod(fd, 0o644)
+        except OSError:
+            pass
         with os.fdopen(fd, "r+b") as img_f:
+            fd = -1
             img_f.truncate(total_bytes)
             img_f.seek(0)
             img_f.write(mbr_bytes)
@@ -1019,8 +2073,6 @@ def cmd_build(args: argparse.Namespace) -> int:
             fat_writer = Fat32PartitionWriter(img_f, p1_start, boot_sectors, FAT32_VOLUME_LABEL)
             fat_info = fat_writer.write_from_directory(boot_dir)
 
-            rootfs_a = Path(args.rootfs_a).resolve() if args.rootfs_a else None
-            data_src = Path(args.data_dir).resolve() if args.data_dir else None
             format_ext4_into_image(img_f, p2_start, sys_sectors, "GL_SYS_A", mke2fs_bin, rootfs_a)
             format_ext4_into_image(img_f, p3_start, sys_sectors, "GL_SYS_B", mke2fs_bin, None)
             format_ext4_into_image(img_f, p4_start, data_sectors, "GL_DATA", mke2fs_bin, data_src)
@@ -1028,6 +2080,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             img_f.flush()
             os.fsync(img_f.fileno())
 
+        check_safe_output_image_path(out_img)
         os.replace(tmp_path, out_img)
         dir_fd = os.open(out_img.parent, os.O_RDONLY)
         try:
@@ -1035,6 +2088,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         finally:
             os.close(dir_fd)
     except Exception:
+        if fd >= 0:
+            os.close(fd)
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -1054,142 +2109,188 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 def cmd_verify(args: argparse.Namespace) -> int:
     img_path = Path(args.image)
-    if not img_path.is_file() or img_path.is_symlink():
-        raise ImageError(f"image must be a regular non-symlink file: {img_path}")
-    img_size = img_path.stat().st_size
-    if img_size < ALIGN_SECTORS * SECTOR_SIZE or img_size % SECTOR_SIZE != 0:
-        raise ImageError(f"invalid image size: {img_size} bytes")
-    total_sectors = img_size // SECTOR_SIZE
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        img_fd = os.open(img_path, flags)
+    except OSError as exc:
+        raise ImageError(f"image must be a regular non-symlink file: {img_path} ({exc})") from exc
 
-    e2fsck_bin = find_tool("e2fsck")
-    fsck_msdos_bin = find_tool("fsck_msdos")
+    try:
+        st = os.fstat(img_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ImageError(f"image must be a regular non-symlink file: {img_path}")
+        img_size = st.st_size
+        if img_size < ALIGN_SECTORS * SECTOR_SIZE or img_size % SECTOR_SIZE != 0:
+            raise ImageError(f"invalid image size: {img_size} bytes")
+        total_sectors = img_size // SECTOR_SIZE
 
-    with open(img_path, "rb") as img_f:
-        mbr = img_f.read(SECTOR_SIZE)
-        parts = parse_mbr(mbr)
+        e2fsck_bin = find_tool("e2fsck")
+        fat_fsck_bin = find_tool("fsck_msdos") or find_tool("fsck.fat") or find_tool("dosfsck")
 
-        expected_specs = [
-            (0x80, 0x0C, "CMUBOOT"),
-            (0x00, 0x83, "GL_SYS_A"),
-            (0x00, 0x83, "GL_SYS_B"),
-            (0x00, 0x83, "GL_DATA"),
-        ]
-        prev_end = ALIGN_SECTORS
-        for part, (exp_boot, exp_type, exp_label) in zip(parts, expected_specs):
-            if part["boot_flag"] != exp_boot:
-                raise ImageError(
-                    f"p{part['index']} ({exp_label}) boot_flag=0x{part['boot_flag']:02x}, expected 0x{exp_boot:02x}"
-                )
-            if part["type"] != exp_type:
-                raise ImageError(
-                    f"p{part['index']} ({exp_label}) type=0x{part['type']:02x}, expected 0x{exp_type:02x}"
-                )
-            if part["start_lba"] < prev_end or part["start_lba"] % ALIGN_SECTORS != 0:
-                raise ImageError(
-                    f"p{part['index']} ({exp_label}) start_lba={part['start_lba']} misaligned or overlapping (prev_end={prev_end})"
-                )
-            end_lba = part["start_lba"] + part["num_sectors"]
-            if part["num_sectors"] == 0 or end_lba > total_sectors:
-                raise ImageError(
-                    f"p{part['index']} ({exp_label}) exceeds image bounds ({end_lba} > {total_sectors})"
-                )
-            prev_end = end_lba
+        with os.fdopen(img_fd, "rb") as img_f:
+            img_fd = -1
+            mbr = img_f.read(SECTOR_SIZE)
+            parts = parse_mbr(mbr)
 
-        print("  [OK] MBR 4-partition table verified (1 MiB aligned, zero overlaps, p1=0x0C bootable, p2/p3/p4=0x83)")
+            expected_specs = [
+                (0x80, 0x0C, "CMUBOOT"),
+                (0x00, 0x83, "GL_SYS_A"),
+                (0x00, 0x83, "GL_SYS_B"),
+                (0x00, 0x83, "GL_DATA"),
+            ]
+            prev_end = ALIGN_SECTORS
+            for part, (exp_boot, exp_type, exp_label) in zip(parts, expected_specs):
+                if part["boot_flag"] != exp_boot:
+                    raise ImageError(
+                        f"p{part['index']} ({exp_label}) boot_flag=0x{part['boot_flag']:02x}, expected 0x{exp_boot:02x}"
+                    )
+                if part["type"] != exp_type:
+                    raise ImageError(
+                        f"p{part['index']} ({exp_label}) type=0x{part['type']:02x}, expected 0x{exp_type:02x}"
+                    )
+                if part["start_lba"] < prev_end or part["start_lba"] % ALIGN_SECTORS != 0:
+                    raise ImageError(
+                        f"p{part['index']} ({exp_label}) start_lba={part['start_lba']} misaligned or overlapping (prev_end={prev_end})"
+                    )
+                end_lba = part["start_lba"] + part["num_sectors"]
+                if part["num_sectors"] == 0 or end_lba > total_sectors:
+                    raise ImageError(
+                        f"p{part['index']} ({exp_label}) exceeds image bounds ({end_lba} > {total_sectors})"
+                    )
+                prev_end = end_lba
 
-        with tempfile.TemporaryDirectory(prefix="gl-sd-verify-") as td:
-            extract_p1 = Path(td) / "cmuboot"
-            fat_res = _read_fat32_and_extract(
-                img_f, parts[0]["start_lba"], parts[0]["num_sectors"], extract_p1
-            )
             print(
-                f"  [OK] p1 FAT32 CMUBOOT verified ({fat_res['total_clusters']} clusters, "
-                f"FAT1==FAT2, backup BPB match, {len(fat_res['extracted_files'])} files extracted)"
+                "  [OK] MBR 4-partition table verified (1 MiB aligned, zero overlaps, p1=0x0C bootable, p2/p3/p4=0x83)"
             )
 
-            # Optional external fsck_msdos -n validation on extracted p1 slice (macOS!)
-            if args.run_fsck and fsck_msdos_bin:
-                p1_slice = Path(td) / "p1_cmuboot.fat32"
-                p1_bytes = parts[0]["num_sectors"] * SECTOR_SIZE
-                img_f.seek(parts[0]["start_lba"] * SECTOR_SIZE)
-                with open(p1_slice, "wb") as out_p1:
-                    rem = p1_bytes
-                    while rem > 0:
-                        chunk = img_f.read(min(256 * 1024, rem))
-                        if not chunk:
-                            break
-                        out_p1.write(chunk)
-                        rem -= len(chunk)
-                proc = subprocess.run([fsck_msdos_bin, "-n", str(p1_slice)], capture_output=True, text=True)
-                if proc.returncode != 0:
-                    raise ImageError(
-                        f"fsck_msdos -n failed on p1 CMUBOOT: {proc.stderr.strip() or proc.stdout.strip()}"
-                    )
-                print("  [OK] p1 FAT32 passed external fsck_msdos -n")
-
-            manifest_p = extract_p1 / "cmu-boot.toml"
-            if not manifest_p.is_file():
-                raise ImageError("p1 CMUBOOT missing cmu-boot.toml")
-            verify_no_internal_flash_refs(manifest_p)
-            print("  [OK] Zero internal-flash references in extracted cmu-boot.toml")
-
-            carrier_p = extract_p1 / "greenlight-boot"
-            if carrier_p.exists():
-                abi_desc = verify_armv7_static_carrier_elf(carrier_p)
-                print(f"  [OK] p1 /greenlight-boot verified: {abi_desc}")
-
-            if args.greenlight_boot_bin:
-                gl_bin = str(Path(args.greenlight_boot_bin).resolve())
-                # 1. SHA-256 + schema v1 verify
-                p_ver = subprocess.run(
-                    [gl_bin, "verify", "--boot-dir", str(extract_p1)],
-                    capture_output=True,
-                    text=True,
+            with tempfile.TemporaryDirectory(prefix="gl-sd-verify-") as td:
+                extract_p1 = Path(td) / "cmuboot"
+                fat_res = _read_fat32_and_extract(
+                    img_f, parts[0]["start_lba"], parts[0]["num_sectors"], extract_p1
                 )
-                if p_ver.returncode != 0 or "VERIFY_OK" not in p_ver.stdout:
-                    raise ImageError(
-                        f"greenlight-boot verify failed (rc={p_ver.returncode}): {p_ver.stderr.strip() or p_ver.stdout.strip()}"
-                    )
-                print("  [OK] greenlight-boot verify passed on extracted p1 CMUBOOT")
-
-                # 2. dry-run with idle Reverse GPIO ('1' active-low -> WOULD_CHAINLOAD, rc=0)
-                idle_gpio = Path(td) / "sim_reverse_idle"
-                idle_gpio.write_text("1\n", encoding="utf-8")
-                p_dry = subprocess.run(
-                    [gl_bin, "dry-run", "--boot-dir", str(extract_p1), "--reverse-gpio", str(idle_gpio)],
-                    capture_output=True,
-                    text=True,
+                print(
+                    f"  [OK] p1 FAT32 CMUBOOT verified ({fat_res['total_clusters']} clusters, "
+                    f"FAT1==FAT2, backup BPB/FSInfo match, {len(fat_res['extracted_files'])} files extracted)"
                 )
-                if p_dry.returncode != 0 or "WOULD_CHAINLOAD" not in p_dry.stdout:
-                    raise ImageError(
-                        f"greenlight-boot dry-run (idle) failed (rc={p_dry.returncode}): {p_dry.stderr.strip() or p_dry.stdout.strip()}"
-                    )
-                print("  [OK] greenlight-boot dry-run (idle Reverse) -> WOULD_CHAINLOAD")
 
-                # 3. FMVSS 111 check: when defer_on_reverse is enabled (default), verify Reverse asserted -> rc=13!
-                manifest_text = manifest_p.read_text(encoding="utf-8")
-                if not re.search(r"^\s*defer_on_reverse\s*=\s*false\b", manifest_text, flags=re.MULTILINE):
-                    rev_gpio = Path(td) / "sim_reverse_engaged"
-                    rev_gpio.write_text("0\n", encoding="utf-8")
-                    p_rev = subprocess.run(
-                        [gl_bin, "dry-run", "--boot-dir", str(extract_p1), "--reverse-gpio", str(rev_gpio)],
+                # External FAT32 fsck validation on extracted p1 slice (macOS fsck_msdos or Linux fsck.fat/dosfsck)
+                if args.run_fsck:
+                    if fat_fsck_bin:
+                        p1_slice = Path(td) / "p1_cmuboot.fat32"
+                        p1_bytes = parts[0]["num_sectors"] * SECTOR_SIZE
+                        img_f.seek(parts[0]["start_lba"] * SECTOR_SIZE)
+                        with open(p1_slice, "wb") as out_p1:
+                            rem = p1_bytes
+                            while rem > 0:
+                                chunk = img_f.read(min(256 * 1024, rem))
+                                if not chunk:
+                                    break
+                                out_p1.write(chunk)
+                                rem -= len(chunk)
+                        fsck_name = Path(fat_fsck_bin).name
+                        proc = subprocess.run([fat_fsck_bin, "-n", str(p1_slice)], capture_output=True, text=True)
+                        if proc.returncode != 0:
+                            raise ImageError(
+                                f"{fsck_name} -n failed on p1 CMUBOOT: {proc.stderr.strip() or proc.stdout.strip()}"
+                            )
+                        print(f"  [OK] p1 FAT32 passed external {fsck_name} -n")
+                    else:
+                        print(
+                            "  [WARN] no external FAT32 fsck found (checked fsck_msdos, fsck.fat, dosfsck); "
+                            "relying on built-in FAT32 verifier"
+                        )
+
+                manifest_p = extract_p1 / "cmu-boot.toml"
+                if not manifest_p.is_file():
+                    raise ImageError("p1 CMUBOOT missing cmu-boot.toml")
+                manifest_doc = verify_no_internal_flash_refs(manifest_p)
+                print("  [OK] Zero internal-flash references in extracted cmu-boot.toml")
+
+                carrier_p = extract_p1 / "greenlight-boot"
+                if carrier_p.exists() or carrier_p.is_symlink():
+                    abi_desc = verify_armv7_static_carrier_elf(carrier_p)
+                    print(f"  [OK] p1 /greenlight-boot verified: {abi_desc}")
+
+                if args.greenlight_boot_bin:
+                    gl_bin = str(Path(args.greenlight_boot_bin).resolve())
+                    # 1. SHA-256 + schema v1 verify
+                    p_ver = subprocess.run(
+                        [gl_bin, "verify", "--boot-dir", str(extract_p1)],
                         capture_output=True,
                         text=True,
                     )
-                    if p_rev.returncode != 13 or "REVERSE_ENGAGED" not in p_rev.stderr:
+                    if p_ver.returncode != 0 or "VERIFY_OK" not in p_ver.stdout:
                         raise ImageError(
-                            f"FMVSS 111 check failed: expected rc=13 REVERSE_ENGAGED, got rc={p_rev.returncode}: {p_rev.stderr.strip()}"
+                            f"greenlight-boot verify failed (rc={p_ver.returncode}): "
+                            f"{p_ver.stderr.strip() or p_ver.stdout.strip()}"
                         )
-                    print("  [OK] greenlight-boot dry-run (FMVSS 111 Reverse asserted) -> exit 13 REVERSE_ENGAGED")
+                    print("  [OK] greenlight-boot verify passed on extracted p1 CMUBOOT")
 
-        for part, label in zip(parts[1:], ("GL_SYS_A", "GL_SYS_B", "GL_DATA")):
-            ext_res = verify_ext4_partition(
-                img_f, part["start_lba"], part["num_sectors"], label, e2fsck_bin, args.run_fsck
-            )
-            print(
-                f"  [OK] p{part['index']} ext4 {ext_res['label']} verified "
-                f"(magic={ext_res['magic']}, fsck={ext_res['fsck']})"
-            )
+                    # 2. dry-run with idle Reverse GPIO ('1' active-low -> WOULD_CHAINLOAD, rc=0)
+                    idle_gpio = Path(td) / "sim_reverse_idle"
+                    idle_gpio.write_text("1\n", encoding="utf-8")
+                    p_dry = subprocess.run(
+                        [
+                            gl_bin,
+                            "dry-run",
+                            "--boot-dir",
+                            str(extract_p1),
+                            "--reverse-gpio",
+                            str(idle_gpio),
+                            "--reverse-active-low",
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if p_dry.returncode != 0 or "WOULD_CHAINLOAD" not in p_dry.stdout:
+                        raise ImageError(
+                            f"greenlight-boot dry-run (idle) failed (rc={p_dry.returncode}): "
+                            f"{p_dry.stderr.strip() or p_dry.stdout.strip()}"
+                        )
+                    print("  [OK] greenlight-boot dry-run (idle Reverse) -> WOULD_CHAINLOAD")
+
+                    # 3. FMVSS 111 check: when defer_on_reverse is enabled (default), verify Reverse asserted -> rc=13!
+                    safety_tbl = manifest_doc.get("safety")
+                    defer_on_rev = True
+                    if isinstance(safety_tbl, dict) and "defer_on_reverse" in safety_tbl:
+                        defer_on_rev = safety_tbl["defer_on_reverse"] is not False
+                    if defer_on_rev:
+                        rev_gpio = Path(td) / "sim_reverse_engaged"
+                        rev_gpio.write_text("0\n", encoding="utf-8")
+                        p_rev = subprocess.run(
+                            [
+                                gl_bin,
+                                "dry-run",
+                                "--boot-dir",
+                                str(extract_p1),
+                                "--reverse-gpio",
+                                str(rev_gpio),
+                                "--reverse-active-low",
+                            ],
+                            capture_output=True,
+                            text=True,
+                        )
+                        if p_rev.returncode != 13 or "REVERSE_ENGAGED" not in p_rev.stderr:
+                            raise ImageError(
+                                f"FMVSS 111 check failed: expected rc=13 REVERSE_ENGAGED, "
+                                f"got rc={p_rev.returncode}: {p_rev.stderr.strip()}"
+                            )
+                        print("  [OK] greenlight-boot dry-run (FMVSS 111 Reverse asserted) -> exit 13 REVERSE_ENGAGED")
+
+            if args.run_fsck and not e2fsck_bin:
+                print("  [WARN] e2fsck not found; relying on built-in ext4 superblock/feature verifier")
+
+            for part, label in zip(parts[1:], ("GL_SYS_A", "GL_SYS_B", "GL_DATA")):
+                ext_res = verify_ext4_partition(
+                    img_f, part["start_lba"], part["num_sectors"], label, e2fsck_bin, args.run_fsck
+                )
+                print(
+                    f"  [OK] p{part['index']} ext4 {ext_res['label']} verified "
+                    f"(magic={ext_res['magic']}, bs={ext_res['block_size']}, blocks={ext_res['blocks']}, fsck={ext_res['fsck']})"
+                )
+    finally:
+        if img_fd >= 0:
+            os.close(img_fd)
 
     print(f"SD_IMAGE_VERIFY_OK: {img_path}")
     return 0
@@ -1213,7 +2314,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_ver = sub.add_parser("verify", help="Verify an SD card .img offline")
     p_ver.add_argument("--image", required=True, help="Path to SD card .img file")
     p_ver.add_argument("--greenlight-boot-bin", default=None, help="Host greenlight-boot binary for verify/dry-run")
-    p_ver.add_argument("--no-fsck", dest="run_fsck", action="store_false", default=True, help="Skip external fsck_msdos/e2fsck")
+    p_ver.add_argument(
+        "--no-fsck",
+        dest="run_fsck",
+        action="store_false",
+        default=True,
+        help="Skip external fsck_msdos/fsck.fat/dosfsck/e2fsck",
+    )
 
     args = parser.parse_args(argv)
     try:
