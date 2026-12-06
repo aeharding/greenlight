@@ -41,7 +41,7 @@ echo "=== Greenlight OS Offline Runtime & Carrier Hook Verification (#26) ==="
 # ---------------------------------------------------------------------------
 # 1. Syntax & Static Production-Security Audit
 # ---------------------------------------------------------------------------
-echo "[1/10] POSIX sh / bash syntax & static security audit"
+echo "[1/11] POSIX sh / bash syntax & static security audit"
 for f in "${INIT_DIR}/init" "${INIT_DIR}/lib-runtime.sh" "${INIT_DIR}/supervise.sh" \
          "${INIT_DIR}/settle-boot.sh" \
          "${HOOK_DIR}/greenlight-carrier-hook.sh" "${HOOK_DIR}/install-carrier-hook.sh" \
@@ -186,7 +186,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2. parse_cmdline Fail-Closed Production Defaults & Injection Rejection
 # ---------------------------------------------------------------------------
-echo "[2/10] parse_cmdline fail-closed security & slot/tz/ip parsing"
+echo "[2/11] parse_cmdline fail-closed security & slot/tz/ip parsing"
 run_parse() {
     local line="$1"
     local f="${TMP_ROOT}/cmdline"
@@ -220,7 +220,7 @@ assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${TMP_ROOT}/c
 # ---------------------------------------------------------------------------
 # 3. resolve_timezone & read_wifi_psk (including symlink rejection)
 # ---------------------------------------------------------------------------
-echo "[3/10] resolve_timezone & read_wifi_psk validation"
+echo "[3/11] resolve_timezone & read_wifi_psk validation"
 DATA_MOCK="${TMP_ROOT}/data"
 mkdir -p "${DATA_MOCK}/greenlight-data"
 
@@ -262,7 +262,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Bluetooth MAC validation & GL_DATA / BlueZ paired-device extraction
 # ---------------------------------------------------------------------------
-echo "[4/10] validate_bt_mac & find_last_paired_bt_mac"
+echo "[4/11] validate_bt_mac & find_last_paired_bt_mac"
 for bad_mac in "" "00:00:00:00:00:00" "ff:ff:ff:ff:ff:ff" "AA:BB:CC:DD:EE" "AA:BB:CC:DD:EE:GG" "AA:BB:CC:DD:EE:FF;id"; do
     if sh -c ". '${INIT_DIR}/lib-runtime.sh'; validate_bt_mac \"\$1\"" -- "$bad_mac"; then
         fail "validate_bt_mac should reject '$bad_mac'"
@@ -331,7 +331,7 @@ assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac
 # ---------------------------------------------------------------------------
 # 5. Sector-Aligned Partition Discovery & CMUBOOT vs /mnt/usb Deconfliction
 # ---------------------------------------------------------------------------
-echo "[5/10] Sector-aligned ext4/FAT32 partition discovery & CMUBOOT vs /mnt/usb separation"
+echo "[5/11] Sector-aligned ext4/FAT32 partition discovery & CMUBOOT vs /mnt/usb separation"
 python3 - "${TMP_ROOT}" << 'PYEOF'
 import os, struct, sys
 
@@ -447,7 +447,7 @@ fi
 # ---------------------------------------------------------------------------
 # 6. link_sysroot_overlay Non-Destructive RO Linking (including P0-1 recursion isolation!)
 # ---------------------------------------------------------------------------
-echo "[6/10] link_sysroot_overlay non-destructive RO linking & P0-1 recursion isolation"
+echo "[6/11] link_sysroot_overlay non-destructive RO linking & P0-1 recursion isolation"
 SYS_MOCK="${TMP_ROOT}/mnt_sys"
 ROOT_MOCK="${TMP_ROOT}/mock_root"
 mkdir -p "${SYS_MOCK}"/{usr/bin,usr/libexec/bluetooth,usr/share/alsa,usr/share/udhcpc,usr/lib/arm-linux-gnueabihf,lib/arm-linux-gnueabihf,etc/ssl/certs}
@@ -607,7 +607,7 @@ fi
 # ---------------------------------------------------------------------------
 # 7. Real End-to-End settle-boot.sh + Real greenlight-boot Integration
 # ---------------------------------------------------------------------------
-echo "[7/10] Real greenlight-boot settle gating & atomic state reset"
+echo "[7/11] Real greenlight-boot settle gating & atomic state reset"
 BOOT_BIN="${CARGO_TARGET_DIR:-${REPO_DIR}/target}/debug/greenlight-boot"
 if [ ! -x "$BOOT_BIN" ]; then
     cargo build --manifest-path "${REPO_DIR}/Cargo.toml" -p greenlight-boot --quiet
@@ -790,7 +790,7 @@ fi
 # ---------------------------------------------------------------------------
 # 8. supervise.sh Crash-Restart, Log Rotation & Clean SIGTERM
 # ---------------------------------------------------------------------------
-echo "[8/10] supervise.sh crash-restart, bounded log rotation & SIGTERM"
+echo "[8/11] supervise.sh crash-restart, bounded log rotation & SIGTERM"
 SUP_RUN="${TMP_ROOT}/sup-run"
 SUP_LOG="${TMP_ROOT}/sup.log"
 CRASH_COUNT="${TMP_ROOT}/crash-count"
@@ -837,7 +837,7 @@ fi
 # ---------------------------------------------------------------------------
 # 9. Cold-Boot WL1285Q BD_ADDR Programming via Native `greenlight-boot bt-addr` (#47/#50)
 # ---------------------------------------------------------------------------
-echo "[9/10] sync_bt_public_addr native greenlight-boot bt-addr wiring (cold, warm, wlan0-1 fallback)"
+echo "[9/11] sync_bt_public_addr native greenlight-boot bt-addr wiring (cold, warm, wlan0-1 fallback)"
 
 if "$BOOT_BIN" --help 2>&1 | grep -Fq "greenlight-boot bt-addr"; then
     pass "#47/#50: real greenlight-boot supports native bt-addr subcommand"
@@ -894,7 +894,7 @@ fi
 # ---------------------------------------------------------------------------
 # 10. Carrier Hook Reversible Install / Fallback / Factory Uninstall (P1-2 & P1-3)
 # ---------------------------------------------------------------------------
-echo "[10/10] Carrier hook install, Pull-SD-to-Stock, noexec/fmask & byte-identical uninstall"
+echo "[10/11] Carrier hook install, Pull-SD-to-Stock, noexec/fmask & byte-identical uninstall"
 CMU_MOCK="${TMP_ROOT}/stock-cmu"
 mkdir -p "${CMU_MOCK}/jci/scripts"
 printf '#!/bin/sh\necho stock-stage1\nexit 0\n' > "${CMU_MOCK}/jci/scripts/stage_1.sh"
@@ -981,6 +981,129 @@ if [ -x "${CMU_MOCK}/jci/scripts/stage_1.sh" ] && ! grep -Fq 'GREENLIGHT CARRIER
     pass "P1-3: uninstall awk fallback strips hook block AND preserves executable bit (0755)"
 else
     fail "P1-3: uninstall awk fallback left stage_1.sh non-executable or unstripped"
+fi
+
+# ---------------------------------------------------------------------------
+# 11. Phase 2 Gate 2A Cold Direct-IBC DTS, CONFIG_KEXEC=y & /init Safety Net (#46)
+# ---------------------------------------------------------------------------
+echo "[11/11] Direct-IBC cold DTS/Kconfig, gpio106/DO_WDI safety net, CMUBOOT vault & Mesa shader cache (#46)"
+DTS_FILE="${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts"
+KFRAG_FILE="${REPO_DIR}/board/mazda-gen1/kernel.fragment"
+
+if grep -Fq 'MX6QDL_PAD_EIM_D31__GPIO3_IO31' "$DTS_FILE" \
+    && grep -Fq 'MX6QDL_PAD_KEY_ROW4__GPIO4_IO15' "$DTS_FILE" \
+    && grep -Fq 'MX6QDL_PAD_CSI0_DATA_EN__GPIO5_IO20' "$DTS_FILE" \
+    && grep -Fq 'MX6QDL_PAD_CSI0_DAT14__GPIO6_IO00' "$DTS_FILE" \
+    && grep -Fq 'MX6QDL_PAD_DISP0_DAT12__GPIO5_IO06' "$DTS_FILE" \
+    && grep -Fq 'power-supply = <&reg_lvds_ser>;' "$DTS_FILE" \
+    && grep -Fq 'reset-gpios = <&gpio5 6 GPIO_ACTIVE_LOW>;' "$DTS_FILE" \
+    && grep -Fq 'line-name = "DO_LVDS_MS";' "$DTS_FILE" \
+    && ! grep -Eq '^[[:space:]]*&gpio4[[:space:]]*\{' "$DTS_FILE"; then
+    pass "#46: DTS has cold-IBC USB VBUS ALT5, MAX9259 LVDS PWDNB/MS, AIC310x reset-gpios & zero &gpio4 hog"
+else
+    fail "#46: DTS missing cold-IBC pinmux/regulator/reset-gpios or unexpectedly hogged &gpio4"
+fi
+
+if grep -Fq 'CONFIG_HOTPLUG_CPU=y' "$KFRAG_FILE" \
+    && grep -Fq 'CONFIG_PM_SLEEP=y' "$KFRAG_FILE" \
+    && grep -Fq 'CONFIG_SUSPEND=y' "$KFRAG_FILE" \
+    && grep -Fq 'CONFIG_KEXEC=y' "$KFRAG_FILE" \
+    && grep -Fq '# CONFIG_CRASH_DUMP is not set' "$KFRAG_FILE" \
+    && grep -Fq '# CONFIG_PROC_VMCORE is not set' "$KFRAG_FILE"; then
+    pass "#46: kernel.fragment enables CONFIG_KEXEC=y (+PM_SLEEP/SUSPEND/HOTPLUG_CPU) with CRASH_DUMP disabled"
+else
+    fail "#46: kernel.fragment missing CONFIG_KEXEC=y or CRASH_DUMP lock-off"
+fi
+
+if grep -Fq 'export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache' "${INIT_DIR}/init" \
+    && grep -Fq 'init_cold_gpio_safety /sys/class/gpio' "${INIT_DIR}/init" \
+    && grep -Fq 'run_early_wdi_kicker /sys/class/gpio /run/greenlight/healthy' "${INIT_DIR}/init" \
+    && grep -Fq 'while [ "$i" -lt 400 ]; do' "${INIT_DIR}/init" \
+    && grep -Fq 'unpack_cmuboot_vault_file /mnt/cmuboot/greenlight-vault.bin' "${INIT_DIR}/init" \
+    && grep -Fq '/bin/sh </dev/console >/dev/console 2>&1' "${INIT_DIR}/init"; then
+    pass "#46: /init wires cold GPIO safety, early WDI kicker, 8s persist-ready, CMUBOOT vault, Mesa cache & UART2 shell"
+else
+    fail "#46: /init missing one or more Direct-IBC safety-net hooks"
+fi
+
+# 11a: init_cold_gpio_safety sets gpio106 (DI_ACC_SENSE) -> in, gpio16 (MFi reset) -> high, and gpio84 (DO_WDI) -> low + initial pulse
+GPIO_MOCK="${TMP_ROOT}/mock-gpio"
+mkdir -p "${GPIO_MOCK}/gpio106" "${GPIO_MOCK}/gpio16" "${GPIO_MOCK}/gpio84"
+printf 'out\n' > "${GPIO_MOCK}/gpio106/direction"
+printf 'low\n' > "${GPIO_MOCK}/gpio16/direction"
+printf 'in\n' > "${GPIO_MOCK}/gpio84/direction"
+printf '0\n' > "${GPIO_MOCK}/gpio84/value"
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_cold_gpio_safety '${GPIO_MOCK}' 0"
+assert_eq "$(cat "${GPIO_MOCK}/gpio106/direction")" "in" "#46: init_cold_gpio_safety forces gpio106 (DI_ACC_SENSE) direction=in"
+assert_eq "$(cat "${GPIO_MOCK}/gpio16/direction")" "high" "#46: init_cold_gpio_safety releases gpio16 (MFi 2.0C reset) direction=high"
+assert_eq "$(cat "${GPIO_MOCK}/gpio84/direction")" "low" "#46: init_cold_gpio_safety configures gpio84 (DO_WDI) direction=low"
+assert_eq "$(cat "${GPIO_MOCK}/gpio84/value")" "0" "#46: init_cold_gpio_safety completes DO_WDI pulse back to 0"
+
+# 11b: run_early_wdi_kicker kicks while unhealthy/symlinked-healthy and yields on regular healthy marker
+WDI_HEALTH="${TMP_ROOT}/wdi-healthy"
+printf 'x\n' > "${GPIO_MOCK}/gpio84/value"
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_early_wdi_kicker '${GPIO_MOCK}' '${WDI_HEALTH}' 0 2 0"
+assert_eq "$(cat "${GPIO_MOCK}/gpio84/value")" "0" "#46: run_early_wdi_kicker pulses DO_WDI when healthy marker is absent"
+
+printf 'status=healthy\n' > "${TMP_ROOT}/real-wdi-healthy"
+ln -s "${TMP_ROOT}/real-wdi-healthy" "$WDI_HEALTH"
+printf 'x\n' > "${GPIO_MOCK}/gpio84/value"
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_early_wdi_kicker '${GPIO_MOCK}' '${WDI_HEALTH}' 0 1 0"
+assert_eq "$(cat "${GPIO_MOCK}/gpio84/value")" "0" "#46: run_early_wdi_kicker ignores symlinked healthy marker (fail-closed)"
+
+rm -f "$WDI_HEALTH"
+printf 'status=healthy\n' > "$WDI_HEALTH"
+printf 'untouched\n' > "${GPIO_MOCK}/gpio84/value"
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_early_wdi_kicker '${GPIO_MOCK}' '${WDI_HEALTH}' 0 5 0"
+assert_eq "$(cat "${GPIO_MOCK}/gpio84/value")" "untouched" "#46: run_early_wdi_kicker yields cleanly once regular healthy marker exists"
+
+# 11c: unpack_cmuboot_vault_file unpacks a real <8192 B greenlight-vault.bin via real greenlight-boot!
+VDATA_REAL="${TMP_ROOT}/cmuboot-vdata"
+VOUT_BIN="${TMP_ROOT}/cmuboot-greenlight-vault.bin"
+VRUN_DST="${TMP_ROOT}/cmuboot-run"
+VBT_DST="${TMP_ROOT}/cmuboot-bt"
+VCP_DST="${TMP_ROOT}/cmuboot-cp"
+mkdir -p "${VDATA_REAL}" "$VRUN_DST" "$VBT_DST" "$VCP_DST"
+printf 'DirectIbcSecretKey2026!\n' > "${VDATA_REAL}/wifi_psk"
+printf 'CST6CDT,M3.2.0,M11.1.0\n' > "${VDATA_REAL}/timezone"
+printf 'AA:BB:CC:DD:EE:11\n' > "${VDATA_REAL}/last_paired_iphone_mac"
+"$BOOT_BIN" vault-pack --data-dir "$VDATA_REAL" --out "$VOUT_BIN" >/dev/null
+VOUT_SZ="$(wc -c < "$VOUT_BIN" | tr -d ' \t\r\n')"
+if [ "$VOUT_SZ" -gt 16 ] && [ "$VOUT_SZ" -lt 8192 ] \
+    && GL_BOOT_BIN="$BOOT_BIN" TMPDIR="$TMP_ROOT" sh -c ". '${INIT_DIR}/lib-runtime.sh'; unpack_cmuboot_vault_file '${VOUT_BIN}' '${VRUN_DST}' '${VBT_DST}' '${VCP_DST}'"; then
+    pass "#46: unpack_cmuboot_vault_file unpacked real ${VOUT_SZ} B (<8192 B) CMUBOOT vault via greenlight-boot"
+else
+    fail "#46: unpack_cmuboot_vault_file failed on real ${VOUT_SZ} B CMUBOOT vault"
+fi
+assert_eq "$(cat "${VRUN_DST}/wifi-psk")" "DirectIbcSecretKey2026!" "#46: CMUBOOT vault restored wifi-psk"
+assert_eq "$(cat "${VRUN_DST}/timezone")" "CST6CDT,M3.2.0,M11.1.0" "#46: CMUBOOT vault restored timezone"
+assert_eq "$(cat "${VRUN_DST}/last-bt-mac")" "AA:BB:CC:DD:EE:11" "#46: CMUBOOT vault restored last-bt-mac"
+if ! ls "${TMP_ROOT}"/.cmuboot-vault.*.bin >/dev/null 2>&1; then
+    pass "#46: unpack_cmuboot_vault_file scrubbed and removed temporary 8 KiB pad file"
+else
+    fail "#46: unpack_cmuboot_vault_file left temporary pad file behind"
+fi
+ln -s "$VOUT_BIN" "${TMP_ROOT}/sym-vault.bin"
+if GL_BOOT_BIN="$BOOT_BIN" TMPDIR="$TMP_ROOT" sh -c ". '${INIT_DIR}/lib-runtime.sh'; unpack_cmuboot_vault_file '${TMP_ROOT}/sym-vault.bin' '${VRUN_DST}' '${VBT_DST}' '${VCP_DST}'"; then
+    fail "#46: unpack_cmuboot_vault_file must reject symlinked vault file"
+else
+    pass "#46: unpack_cmuboot_vault_file rejects symlinked vault file fail-closed"
+fi
+
+# 11d: hydrate_mesa_shader_cache copies 3-level regular Mesa cache files and rejects symlinks
+MESA_DATA="${TMP_ROOT}/mesa-data"
+MESA_DST="${TMP_ROOT}/mesa-ram-cache"
+mkdir -p "${MESA_DATA}/greenlight-data/mesa-shader-cache/mesa_shader_cache/ab"
+printf 'shader-blob\n' > "${MESA_DATA}/greenlight-data/mesa-shader-cache/mesa_shader_cache/ab/cdef0123"
+printf 'foz-index\n' > "${MESA_DATA}/greenlight-data/mesa-shader-cache/index"
+ln -s /etc/hosts "${MESA_DATA}/greenlight-data/mesa-shader-cache/mesa_shader_cache/ab/evil-link"
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; hydrate_mesa_shader_cache '${MESA_DATA}' '${MESA_DST}'"
+assert_eq "$(cat "${MESA_DST}/mesa_shader_cache/ab/cdef0123")" "shader-blob" "#46: hydrate_mesa_shader_cache copies 3-level nested Mesa shader cache file"
+assert_eq "$(cat "${MESA_DST}/index")" "foz-index" "#46: hydrate_mesa_shader_cache copies top-level index file"
+if [ ! -e "${MESA_DST}/mesa_shader_cache/ab/evil-link" ] && [ ! -L "${MESA_DST}/mesa_shader_cache/ab/evil-link" ]; then
+    pass "#46: hydrate_mesa_shader_cache rejects symlinked cache entry fail-closed"
+else
+    fail "#46: hydrate_mesa_shader_cache copied symlinked cache entry"
 fi
 
 echo ""

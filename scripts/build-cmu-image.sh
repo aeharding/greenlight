@@ -1680,6 +1680,23 @@ for bt_req in CONFIG_SERIAL_DEV_BUS CONFIG_SERIAL_DEV_CTRL_TTYPORT CONFIG_BT_HCI
   fi
 done
 
+# Software Undo Contract Gate (#46): Linux 7 -> Stock 3.0.35 kexec_load without CRASH_DUMP bloat
+for kexec_req in CONFIG_HOTPLUG_CPU CONFIG_PM_SLEEP CONFIG_SUSPEND CONFIG_KEXEC; do
+  if [ "$(scripts/config --state "$kexec_req")" != "y" ]; then
+    echo "KEXEC_KCONFIG_VIOLATION: $kexec_req must be y for Direct-IBC software undo!" >&2
+    restore_kconfig_on_err
+    exit 1
+  fi
+done
+for kexec_off in CONFIG_CRASH_DUMP CONFIG_PROC_VMCORE CONFIG_HIBERNATION; do
+  st=$(scripts/config --state "$kexec_off")
+  if [ "$st" != "n" ] && [ "$st" != "undef" ]; then
+    echo "KEXEC_KCONFIG_VIOLATION: $kexec_off=$st (must be disabled to stay within the IBC LZ4 size ceiling!)" >&2
+    restore_kconfig_on_err
+    exit 1
+  fi
+done
+
 # Vivante GC2000 etnaviv DRM contract gate when INCLUDE_ETNAVIV=1
 if [ "${INCLUDE_ETNAVIV:-1}" = "1" ] && [ "$(scripts/config --state CONFIG_DRM_ETNAVIV)" != "y" ]; then
   echo "ETNAVIV_KCONFIG_VIOLATION: CONFIG_DRM_ETNAVIV must be y when INCLUDE_ETNAVIV=1!" >&2
@@ -1809,6 +1826,32 @@ case " $ccm_parents " in
   *" 1 "*" 169 "*) ;;
   *) echo "DTB_CONTRACT_VIOLATION: CCM assigned-clock-parents=\"$ccm_parents\" missing CKIL(1) & CKO1(169)!" >&2; exit 1 ;;
 esac
+# Verify Direct-IBC cold-peripheral bring-up nodes (#46): USB VBUS pinctrl, MAX9259 LVDS PWDNB/MS, AIC310x reset
+for reg_node in /regulator-usb-h1-vbus /regulator-usb-otg-vbus /regulator-lvds-ser; do
+  if ! fdtget -p "$COMPILED_DTB" "$reg_node" 2>/dev/null | grep -Fx "pinctrl-0" >/dev/null \
+    || ! fdtget -p "$COMPILED_DTB" "$reg_node" 2>/dev/null | grep -Fx "regulator-boot-on" >/dev/null; then
+    echo "DTB_CONTRACT_VIOLATION: $reg_node missing pinctrl-0 or regulator-boot-on!" >&2
+    exit 1
+  fi
+done
+if ! fdtget -p "$COMPILED_DTB" /lvds-panel 2>/dev/null | grep -Fx "power-supply" >/dev/null; then
+  echo "DTB_CONTRACT_VIOLATION: /lvds-panel missing power-supply = <&reg_lvds_ser>!" >&2
+  exit 1
+fi
+if ! fdtget -p "$COMPILED_DTB" /soc/bus@2100000/i2c@21a0000/codec@18 2>/dev/null | grep -Fx "reset-gpios" >/dev/null \
+  || ! fdtget -p "$COMPILED_DTB" /soc/bus@2100000/i2c@21a0000/codec@18 2>/dev/null | grep -Fx "pinctrl-0" >/dev/null; then
+  echo "DTB_CONTRACT_VIOLATION: codec@18 missing reset-gpios or pinctrl-0!" >&2
+  exit 1
+fi
+if ! fdtget -p "$COMPILED_DTB" /soc/bus@2000000/gpio@20b0000/lvds-ms-hog 2>/dev/null | grep -Fx "gpio-hog" >/dev/null \
+  || ! fdtget -p "$COMPILED_DTB" /soc/bus@2000000/gpio@20b0000/lvds-ms-hog 2>/dev/null | grep -Fx "output-low" >/dev/null; then
+  echo "DTB_CONTRACT_VIOLATION: gpio6/lvds-ms-hog missing gpio-hog or output-low!" >&2
+  exit 1
+fi
+if fdtget -l "$COMPILED_DTB" /soc/bus@2000000/gpio@20a8000 2>/dev/null | grep -q .; then
+  echo "DTB_CONTRACT_VIOLATION: gpio4 must NOT hog DI_ACC_SENSE (gpio106) — /init configures direction=in via sysfs so prewake.rs never hits -EBUSY!" >&2
+  exit 1
+fi
 cp -f /build/linux/arch/arm/boot/zImage "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}"
 cp -f /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb "/preview/imx6q-mazda-cmu.dtb"
 
@@ -1959,7 +2002,7 @@ top_files.sort(reverse=True)
 print("  Top 10 largest initramfs files:")
 for sz, rel in top_files[:10]:
     print(f"    * {sz/1024:7.1f} KiB  {rel}")
-print(f"  FINAL zImage-dtb (compressed):    {zimg_sz/1048576:6.2f} MiB  (delta vs 17.0 MiB target: {(zimg_sz - 17*1048576)/1048576:+.2f} MiB; vs 18.05 MiB /dev/ffx00 tail: {(zimg_sz - 18.05*1048576)/1048576:+.2f} MiB)")
+print(f"  FINAL zImage-dtb (compressed):    {zimg_sz/1048576:6.2f} MiB  (delta vs 17.30 MiB target: {(zimg_sz - 17.30*1048576)/1048576:+.2f} MiB; vs 17.808 MiB safe IBC /dev/ffx00 cap: {(zimg_sz - 17.808*1048576)/1048576:+.2f} MiB)")
 TREEMAP_PYEOF
 
 ls -lh "${BUILT_ARTIFACTS[@]}"

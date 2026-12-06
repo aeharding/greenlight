@@ -18,9 +18,9 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /dev/shm /run/greenlight /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/misc /mnt/cmuboot /mnt/sys /mnt/data /mnt/usb
+mkdir -p /dev/pts /dev/shm /run/greenlight /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/misc /var/cache/mesa-shader-cache /mnt/cmuboot /mnt/sys /mnt/data /mnt/usb
 chmod 755 /run/greenlight /mnt/cmuboot /mnt/sys /mnt/data /mnt/usb 2>/dev/null || true
-chmod 700 /var/lib/bluetooth /var/lib/greenlight /var/lib/greenlight/carplay 2>/dev/null || true
+chmod 700 /var/lib/bluetooth /var/lib/greenlight /var/lib/greenlight/carplay /var/cache/mesa-shader-cache 2>/dev/null || true
 touch /var/lib/misc/udhcpd.leases
 ln -sf /run/dbus /var/run/dbus 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
@@ -29,6 +29,7 @@ ip link set lo up 2>/dev/null || true
 
 export LD_LIBRARY_PATH=/lib/arm-linux-gnueabihf:/usr/lib/arm-linux-gnueabihf
 export LIBGL_DRIVERS_PATH=/usr/lib/arm-linux-gnueabihf/dri
+export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
 INIT_DIR=/etc/greenlight/init
@@ -199,6 +200,12 @@ launch_carplay_rx() {
 boot_stage "init_start"
 parse_cmdline /proc/cmdline
 
+# Cold Direct-IBC GPIO safety net (#46): fix DI_ACC_SENSE (gpio106) direction=in BEFORE
+# greenlightd reads it, and kick DO_WDI (gpio84) immediately while greenlightd starts up.
+# Background kicker yields cleanly once greenlightd publishes /run/greenlight/healthy.
+init_cold_gpio_safety /sys/class/gpio 500
+run_early_wdi_kicker /sys/class/gpio /run/greenlight/healthy 1000000 0 500 &
+
 # Sync system clock from hardware RTC if present and valid (>= 2020-01-01)
 if [ -c /dev/rtc0 ] && command -v hwclock >/dev/null 2>&1; then
     hwclock -s -u 2>/dev/null || hwclock -s 2>/dev/null || true
@@ -269,11 +276,12 @@ launch_dbus
 launch_alsa_and_camera &
 
 # 4. Parallel Wireless AP + BlueZ + CarPlay Bring-Up (ZERO /dev/sda2 wait!)
-#    Starts at T=0 when Stage-1 RAM vault is present, else immediately after /dev/sda4 persist-ready.
+#    Starts at T=0 when Stage-1 RAM vault is present, else immediately after CMUBOOT vault or /dev/sda4 persist-ready.
 (
     if [ "$GL_VAULT_PRESTAGED" -eq 0 ]; then
+        # Bounded 8.0 s wait (> 5.0 s SD discovery window) so Direct-IBC boots never race persist-ready.
         i=0
-        while [ "$i" -lt 250 ]; do
+        while [ "$i" -lt 400 ]; do
             [ -f /run/greenlight/persist-ready ] && break
             usleep 20000
             i=$((i + 1))
@@ -457,6 +465,35 @@ HEOF
         echo "SD_DISCOVERED: none (elapsed 5s)"
     fi
 
+    # 5a-2. Direct-IBC fast vault restore (#46): when Stage-1 RAM vault (0x37ff2000) was absent,
+    #       mount CMUBOOT strictly RO for <20 ms and unpack greenlight-vault.bin via greenlight-boot
+    #       so Wi-Fi AP + BlueZ + CarPlay unblock immediately without waiting for GL_SYS_A!
+    if [ "$GL_VAULT_PRESTAGED" -eq 0 ] && [ -n "$GL_BOOT_DEV" ] && [ -b "$GL_BOOT_DEV" ]; then
+        if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$GL_BOOT_DEV" /mnt/cmuboot 2>/dev/null; then
+            if unpack_cmuboot_vault_file /mnt/cmuboot/greenlight-vault.bin /run/greenlight /var/lib/bluetooth /var/lib/greenlight/carplay; then
+                GL_VAULT_PRESTAGED=1
+                boot_stage "vault_unpacked_cmuboot"
+                echo "GL_VAULT_CMUBOOT_OK: dev=$GL_BOOT_DEV"
+                if [ -z "$GL_TZ_CMDLINE" ] && [ -f /run/greenlight/timezone ] && [ ! -L /run/greenlight/timezone ] && [ -r /run/greenlight/timezone ]; then
+                    vault_tz=$(head -n 1 /run/greenlight/timezone 2>/dev/null | tr -d '\r\n ')
+                    if validate_posix_tz "$vault_tz" && [ "$vault_tz" != "$TZ" ]; then
+                        TZ="$vault_tz"
+                        export TZ
+                        printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
+                        echo "TZ_UPDATED_FROM_VAULT: tz=$TZ"
+                    fi
+                fi
+                # Unblock Step 4 wireless bring-up immediately ONLY when vault is complete
+                # (partial vaults fall through to Step 5c greenlight-persist restore from GL_DATA).
+                if [ -s /run/greenlight/wifi-psk ] && [ -s /var/lib/greenlight/carplay/homekit.bin ] \
+                    && find_expected_bt_adapter_mac /var/lib/bluetooth /dev/null >/dev/null 2>&1; then
+                    : > /run/greenlight/persist-ready 2>/dev/null || true
+                fi
+            fi
+            umount /mnt/cmuboot 2>/dev/null || umount -l /mnt/cmuboot 2>/dev/null || true
+        fi
+    fi
+
     # 5b. Mount persistent GL_DATA (p4 ext4) at /mnt/data FIRST (#27 seam / #41 P0-2) — strictly
     #     BEFORE /mnt/usb and /mnt/sys. Verify fstype=ext4 + expected GL_DATA_DEV so an auto-mounted
     #     FAT32 USB music stick can NEVER shadow real GL_DATA!
@@ -485,6 +522,8 @@ HEOF
     fi
 
     if [ "$GL_DATA_MOUNTED" -eq 1 ]; then
+        # Hydrate persisted Mesa 24.0.9 etnaviv shader cache into RAM cache dir (zero SD SIGBUS risk)
+        hydrate_mesa_shader_cache /mnt/data /var/cache/mesa-shader-cache
         # Only override T=0 TZ (cmdline or vault) when GL_DATA explicitly persists a timezone file!
         if [ -z "$GL_TZ_CMDLINE" ] && { [ -f /mnt/data/greenlight-data/timezone ] || [ -f /mnt/data/etc/TZ ]; }; then
             NEW_TZ=$(resolve_timezone "" /mnt/data)
@@ -605,13 +644,14 @@ HEOF
 ) &
 
 # PID 1 must NEVER exit (exiting PID 1 causes a kernel panic if /dev/console returns EOF in-car).
-if [ "$GL_BENCH" = "1" ]; then
-    while true; do
-        /bin/sh
-        sleep 1
-    done
-else
-    while true; do
+# Keep an always-alive physical UART2 (/dev/console, ttymxc1) recovery shell so Direct-IBC boots
+# always retain local serial access for diagnostics & `greenlight-boot kexec-stock` undo (0% CPU
+# when idle; network eth0 & telnetd:2323 remain strictly fail-closed behind greenlight.bench/telnet=1).
+while true; do
+    if [ -c /dev/console ]; then
+        /bin/sh </dev/console >/dev/console 2>&1
+    else
         sleep 60
-    done
-fi
+    fi
+    sleep 1
+done

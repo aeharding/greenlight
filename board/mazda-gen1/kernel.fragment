@@ -33,6 +33,20 @@ CONFIG_PM=y
 CONFIG_PM_GENERIC_DOMAINS=y
 CONFIG_PM_GENERIC_DOMAINS_OF=y
 
+# Software Undo & Direct-IBC Recovery (Linux 7 -> Stock 3.0.35 kexec_load; Issue #46)
+# On ARM SMP, ARCH_SUPPORTS_KEXEC requires (!SMP || PM_SLEEP_SMP) && MMU.
+# Keep CRASH_DUMP / PROC_VMCORE / HIBERNATION / PM_DEBUG disabled to preserve the LZ4 size budget.
+CONFIG_HOTPLUG_CPU=y
+CONFIG_PM_SLEEP=y
+CONFIG_SUSPEND=y
+CONFIG_KEXEC=y
+# CONFIG_CRASH_DUMP is not set
+# CONFIG_PROC_VMCORE is not set
+# CONFIG_HIBERNATION is not set
+# CONFIG_PM_DEBUG is not set
+# CONFIG_PM_SLEEP_DEBUG is not set
+# CONFIG_ATAGS_PROC is not set
+
 # Display Stack: Native Mainline imx-drm KMS + imx-ldb + panel-lvds
 # Provides write-combined DMA-coherent primary buffers + hardware VSYNC
 # page-flipping + IPU1 DP hardware DRM_FORMAT_YUV420 overlay plane!

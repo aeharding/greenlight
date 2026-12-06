@@ -770,3 +770,171 @@ link_sysroot_overlay() {
         fi
     fi
 }
+
+# Portable microsecond sleep helper (uses BusyBox usleep on target; no-op when 0 or absent on host tests).
+_sleep_us() {
+    s_us="$1"
+    case "$s_us" in
+        ""|0|*[!0-9]*) return 0 ;;
+    esac
+    if command -v usleep >/dev/null 2>&1; then
+        usleep "$s_us" 2>/dev/null || true
+    fi
+}
+
+# Pulse DO_WDI (gpio-84 = GPIO3_IO20) once: 1 -> 500 us -> 0 (matches SmWatchdog::touch).
+pulse_hw_wdi() {
+    w_gpio_root="${1:-/sys/class/gpio}"
+    w_pulse_us="${2:-500}"
+    w_val="${w_gpio_root}/gpio84/value"
+    if [ -w "$w_val" ]; then
+        printf '1\n' > "$w_val" 2>/dev/null || true
+        _sleep_us "$w_pulse_us"
+        printf '0\n' > "$w_val" 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
+
+# Cold Direct-IBC GPIO safety initialization (Issue #46):
+# - DI_ACC_SENSE (gpio-106 = GPIO4_IO10): IBC 1.68.21 leaves GDIR=1, DR=0 (OUTPUT-LOW!).
+#   Export via sysfs and switch to direction=in BEFORE greenlightd starts (NOT DTS gpio-hog,
+#   which would claim the line exclusively and return -EBUSY to sysfs/prewake.rs).
+# - MFi 2.0C Reset (gpio-16 = GPIO1_IO16): IBC 1.68.21 leaves GDIR=1, DR=0 (HELD IN RESET!)
+#   for ~700 ms from power-on; release to output-high at T=0 so MFi wakes before CarPlay auth.
+# - DO_WDI (gpio-84 = GPIO3_IO20): export as output-low and emit one immediate watchdog pulse
+#   at T=0 so external hardware WDI never approaches its ~4.7 s reset ceiling.
+init_cold_gpio_safety() {
+    g_root="${1:-/sys/class/gpio}"
+    g_pulse_us="${2:-500}"
+
+    if [ ! -d "${g_root}/gpio106" ] && [ -w "${g_root}/export" ]; then
+        printf '106\n' > "${g_root}/export" 2>/dev/null || true
+    fi
+    if [ -w "${g_root}/gpio106/direction" ]; then
+        printf 'in\n' > "${g_root}/gpio106/direction" 2>/dev/null || true
+    fi
+
+    if [ ! -d "${g_root}/gpio16" ] && [ -w "${g_root}/export" ]; then
+        printf '16\n' > "${g_root}/export" 2>/dev/null || true
+    fi
+    if [ -w "${g_root}/gpio16/direction" ]; then
+        printf 'high\n' > "${g_root}/gpio16/direction" 2>/dev/null || true
+    fi
+
+    if [ ! -d "${g_root}/gpio84" ] && [ -w "${g_root}/export" ]; then
+        printf '84\n' > "${g_root}/export" 2>/dev/null || true
+    fi
+    if [ -w "${g_root}/gpio84/direction" ]; then
+        printf 'low\n' > "${g_root}/gpio84/direction" 2>/dev/null || true
+    fi
+    pulse_hw_wdi "$g_root" "$g_pulse_us" || true
+}
+
+# Early DO_WDI background safety kicker (Issue #46):
+# Keeps pulsing gpio-84 every ~1.0 s until greenlightd publishes a regular non-symlink
+# /run/greenlight/healthy marker (proving greenlightd's own 400 ms WDI + VIP loop is live).
+# If greenlightd fails to start during recovery, keeps kicking indefinitely for UART2 recovery.
+# Usage: run_early_wdi_kicker [gpio_root] [health_file] [interval_us] [max_ticks] [pulse_us]
+run_early_wdi_kicker() {
+    k_gpio_root="${1:-/sys/class/gpio}"
+    k_health="${2:-/run/greenlight/healthy}"
+    k_interval_us="${3:-1000000}"
+    k_max_ticks="${4:-0}"
+    k_pulse_us="${5:-500}"
+    k_tick=0
+
+    while true; do
+        if [ -f "$k_health" ] && [ ! -L "$k_health" ] && [ -s "$k_health" ]; then
+            return 0
+        fi
+        pulse_hw_wdi "$k_gpio_root" "$k_pulse_us" || true
+        k_tick=$((k_tick + 1))
+        if [ "$k_max_ticks" -gt 0 ] && [ "$k_tick" -ge "$k_max_ticks" ]; then
+            return 0
+        fi
+        _sleep_us "$k_interval_us"
+    done
+}
+
+# Unpack a regular, non-symlink CMUBOOT/greenlight-vault.bin (<= 8192 B) under Direct-IBC
+# where Stage-1 RAM vault handoff (0x37ff2000) did not run (Issue #46).
+# Pads the file into a 0600 8192-byte tmpfs buffer (matching PHYS_VAULT slot geometry), invokes
+# `greenlight-boot vault-unpack --dev <tmp> --phys 0 --scrub`, and removes the temp file.
+# Usage: unpack_cmuboot_vault_file <vault_file> [run_dir] [bluez_dir] [carplay_dir]
+unpack_cmuboot_vault_file() {
+    u_src="$1"
+    u_run="${2:-/run/greenlight}"
+    u_bluez="${3:-/var/lib/bluetooth}"
+    u_carplay="${4:-/var/lib/greenlight/carplay}"
+    u_boot_bin="${GL_BOOT_BIN:-/bin/greenlight-boot}"
+    u_tmp="${TMPDIR:-/tmp}/.cmuboot-vault.$$.bin"
+
+    [ -x "$u_boot_bin" ] || return 1
+    [ -f "$u_src" ] && [ ! -L "$u_src" ] && [ -s "$u_src" ] || return 1
+
+    u_sz=$(wc -c < "$u_src" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+    case "$u_sz" in
+        ""|*[!0-9]*) return 1 ;;
+    esac
+    if [ "$u_sz" -lt 16 ] || [ "$u_sz" -gt 8192 ]; then
+        return 1
+    fi
+
+    rm -f "$u_tmp" 2>/dev/null || true
+    if ! (
+        umask 077
+        dd if=/dev/zero bs=8192 count=1 of="$u_tmp" 2>/dev/null \
+            && dd if="$u_src" of="$u_tmp" bs=8192 count=1 conv=notrunc 2>/dev/null
+    ); then
+        rm -f "$u_tmp" 2>/dev/null || true
+        return 1
+    fi
+
+    u_out=$("$u_boot_bin" vault-unpack --dev "$u_tmp" --phys 0 --scrub \
+        --run-dir "$u_run" --bluez-dir "$u_bluez" --carplay-dir "$u_carplay" \
+        2>"${TMPDIR:-/tmp}/vault-cmuboot-unpack.log" || true)
+    rm -f "$u_tmp" 2>/dev/null || true
+
+    case "$u_out" in
+        *VAULT_UNPACKED*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# Bounded recursive non-symlink regular-file copy helper (depth-limited for POSIX safety).
+_copy_tree_regular_files() {
+    c_src="$1"
+    c_dst="$2"
+    c_depth="$3"
+    [ "$c_depth" -gt 0 ] || return 0
+    [ -d "$c_src" ] && [ ! -L "$c_src" ] || return 0
+    mkdir -p "$c_dst" 2>/dev/null || return 0
+    [ -d "$c_dst" ] && [ ! -L "$c_dst" ] || return 0
+
+    for c_entry in "$c_src"/*; do
+        [ -e "$c_entry" ] || continue
+        [ -L "$c_entry" ] && continue
+        c_name=$(basename "$c_entry")
+        if [ -f "$c_entry" ]; then
+            if [ ! -e "${c_dst}/${c_name}" ] && [ ! -L "${c_dst}/${c_name}" ]; then
+                cp "$c_entry" "${c_dst}/${c_name}" 2>/dev/null || true
+            fi
+        elif [ -d "$c_entry" ]; then
+            ( _copy_tree_regular_files "$c_entry" "${c_dst}/${c_name}" $((c_depth - 1)) )
+        fi
+    done
+}
+
+# Copy persisted Mesa 24.0.9 etnaviv shader-cache files from GL_DATA into RAM cache_dir
+# (fail-closed against symlinks so SD rail drops on ACC-OFF can never SIGBUS Mesa!).
+# Usage: hydrate_mesa_shader_cache <data_dir> <cache_dir>
+hydrate_mesa_shader_cache() {
+    h_src="${1%/}/greenlight-data/mesa-shader-cache"
+    h_dst="${2%/}"
+    [ -d "$h_src" ] && [ ! -L "$h_src" ] || return 0
+    [ -n "$h_dst" ] || return 0
+    ( _copy_tree_regular_files "$h_src" "$h_dst" 4 )
+}
