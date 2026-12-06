@@ -161,12 +161,13 @@ impl RibbonBatcher {
         if max_radius <= 0.5 || color[3] <= 0.002 {
             return;
         }
+        let eff_falloff = (rate * max_radius).max(0.01);
         let mk = |ox: f32, oy: f32| RibbonVertex {
             x: cx + ox * max_radius,
             y: cy + oy * max_radius,
-            dx: ox * max_radius,
-            dy: oy * max_radius,
-            falloff: rate.max(0.01),
+            dx: ox,
+            dy: oy,
+            falloff: eff_falloff,
             r: color[0],
             g: color[1],
             b: color[2],
@@ -187,8 +188,8 @@ impl RibbonBatcher {
         if rx <= 1.0 || ry <= 1.0 || color[3] <= 0.002 {
             return;
         }
-        // 2.35 sigma reaches exp(-5.52) ~= 0.004 (invisible cutoff)
-        const SIGMA: f32 = 2.35;
+        // 2.70 sigma reaches exp(-7.29) ~= 0.0007 and feathers smoothly to exact 0.0 at quad edge
+        const SIGMA: f32 = 2.70;
         let hw = rx * SIGMA;
         let hh = ry * SIGMA;
         let mk = |ox: f32, oy: f32| RibbonVertex {
@@ -213,8 +214,12 @@ impl RibbonBatcher {
             return;
         }
         let seg_count = if closed { n } else { n - 1 };
-        let use_norm_dist = falloff < 0.0;
-        let d_edge = if use_norm_dist { 1.0 } else { half_w };
+        let d_edge = 1.0f32;
+        let eff_falloff = if falloff > 0.0 {
+            (falloff * half_w).max(0.01)
+        } else {
+            falloff
+        };
 
         // Compute smooth miter/average normals at each vertex
         let mut prev_l = RibbonVertex::default();
@@ -248,7 +253,7 @@ impl RibbonBatcher {
                 y: y + ny * half_w,
                 dx: d_edge,
                 dy: 0.0,
-                falloff,
+                falloff: eff_falloff,
                 r: col[0],
                 g: col[1],
                 b: col[2],
@@ -259,7 +264,7 @@ impl RibbonBatcher {
                 y: y - ny * half_w,
                 dx: -d_edge,
                 dy: 0.0,
-                falloff,
+                falloff: eff_falloff,
                 r: col[0],
                 g: col[1],
                 b: col[2],
@@ -576,13 +581,19 @@ impl RibbonBatcher {
         base_y + macro_y
     }
 
-    /// Home 48-point twin-contour morphing focal glyph at `(cx, cy)` with subtle breathing scale & glow!
+    /// Home 48-point twin-contour morphing focal glyph at `(cx, cy)` with subtle breathing scale & glow.
+    ///
+    /// During mid-drag morphs (`home_scroll` off an integer stop), crumpled or hairpin-reversing
+    /// segments where a closed contour transitions into an open wave softly feather down so
+    /// mid-morph strokes stay silky without crossover spikes or bright additive knots.
+    #[allow(clippy::too_many_arguments)]
     pub fn push_morphing_glyph(
         &mut self,
         glyph_a: &[[f32; 2]; MORPH_N + 1],
         glyph_b: &[[f32; 2]; MORPH_N + 1],
         cx: f32,
         cy: f32,
+        home_scroll: f32,
         alpha: f32,
         t_sec: f32,
     ) {
@@ -590,39 +601,68 @@ impl RibbonBatcher {
             return;
         }
         let scale = 1.18 * (1.0 + (t_sec * 1.4).sin() * 0.025);
+        let mid_morph = ((home_scroll - home_scroll.round()).abs() * 2.0).clamp(0.0, 1.0);
+
+        let push_contour = |this: &mut Self,
+                            pts: &[[f32; 2]; MORPH_N + 1],
+                            base_alpha: f32,
+                            half_w: f32,
+                            falloff: f32| {
+            this.pts_scratch.clear();
+            let n = pts.len();
+            for i in 0..n {
+                let x = cx + pts[i][0] * scale;
+                let y = cy + pts[i][1] * scale;
+                let mut damp = 1.0f32;
+                if mid_morph > 0.01 {
+                    // Measure local segment length & turn cosine to softly dissolve hairpin/knot kinks
+                    let (ax, ay) = if i > 0 {
+                        (
+                            (pts[i][0] - pts[i - 1][0]) * scale,
+                            (pts[i][1] - pts[i - 1][1]) * scale,
+                        )
+                    } else {
+                        (
+                            (pts[1][0] - pts[0][0]) * scale,
+                            (pts[1][1] - pts[0][1]) * scale,
+                        )
+                    };
+                    let (bx, by) = if i + 1 < n {
+                        (
+                            (pts[i + 1][0] - pts[i][0]) * scale,
+                            (pts[i + 1][1] - pts[i][1]) * scale,
+                        )
+                    } else {
+                        (ax, ay)
+                    };
+                    let la = (ax * ax + ay * ay).sqrt();
+                    let lb = (bx * bx + by * by).sqrt();
+                    let seg_len = la.min(lb);
+                    let len_w = smoothstep(0.35, 1.55, seg_len);
+                    let dot_t = if la > 1e-4 && lb > 1e-4 {
+                        (ax * bx + ay * by) / (la * lb)
+                    } else {
+                        -1.0
+                    };
+                    let turn_w = smoothstep(-0.25, 0.55, dot_t);
+                    // Feather the open/closing seam near u=0 and u=1 during mid-morph
+                    let u = i as f32 / (n - 1) as f32;
+                    let seam_w = smoothstep(0.0, 0.14, u) * smoothstep(1.0, 0.86, u);
+                    let k = (len_w * turn_w * seam_w).clamp(0.0, 1.0);
+                    damp = 1.0 + (k - 1.0) * mid_morph;
+                }
+                this.pts_scratch
+                    .push((x, y, [1.0, 1.0, 1.0, base_alpha * damp]));
+            }
+            this.extrude_scratch(half_w, falloff, false);
+        };
 
         // Soft halo behind primary contour A
-        self.pts_scratch.clear();
-        for pt in glyph_a.iter() {
-            self.pts_scratch.push((
-                cx + pt[0] * scale,
-                cy + pt[1] * scale,
-                [1.0, 1.0, 1.0, alpha * 0.24],
-            ));
-        }
-        self.extrude_scratch(7.0, 0.42, false);
-
+        push_contour(self, glyph_a, alpha * 0.24, 7.0, 0.42);
         // Crisp primary contour A
-        self.pts_scratch.clear();
-        for pt in glyph_a.iter() {
-            self.pts_scratch.push((
-                cx + pt[0] * scale,
-                cy + pt[1] * scale,
-                [1.0, 1.0, 1.0, alpha * 0.94],
-            ));
-        }
-        self.extrude_scratch(2.1, -0.30, false);
-
+        push_contour(self, glyph_a, alpha * 0.94, 2.1, -0.30);
         // Secondary contour B
-        self.pts_scratch.clear();
-        for pt in glyph_b.iter() {
-            self.pts_scratch.push((
-                cx + pt[0] * scale,
-                cy + pt[1] * scale,
-                [1.0, 1.0, 1.0, alpha * 0.62],
-            ));
-        }
-        self.extrude_scratch(1.65, -0.32, false);
+        push_contour(self, glyph_b, alpha * 0.62, 1.65, -0.32);
     }
 
     /// Settings 3D Curved Horizon Ridge (`y = 126 + ridgeX^2 * 6`) + active category crest & aura.
@@ -735,19 +775,19 @@ impl RibbonBatcher {
             self.extrude_scratch(3.6, 1.50, false);
         }
 
-        // Crystal crest node + emerald halo
+        // Crystal crest node + emerald halo (generous 46px radius so tail hits 0.0 well inside quad)
         let crest_y = row_y + (fill_x * 0.032 - t_sec * 1.4).sin() * 1.2;
         self.push_radial_glow(
             fill_x,
             crest_y,
-            26.0,
+            46.0,
             0.095,
             [0.45, 0.86, 0.66, 0.28 * takeover_w * vis * day_boost],
         );
         self.push_radial_glow(
             fill_x,
             crest_y,
-            10.0,
+            16.0,
             0.52,
             [silk_rgb[0], silk_rgb[1], silk_rgb[2], 0.96 * takeover_w * vis * day_boost],
         );
@@ -800,7 +840,8 @@ impl RibbonBatcher {
         }
         match stream {
             AudioStream::Nav => {
-                let c = [0.576, 0.773, 0.992, alpha];
+                // Bright #E0F2FE sky-crystal tint for instant noon-sunlight legibility at 32"
+                let c = [0.878, 0.949, 0.996, alpha];
                 self.push_segment(cx, cy - 11.0, cx + 9.0, cy + 9.0, 2.0, c, true);
                 self.push_segment(cx + 9.0, cy + 9.0, cx, cy + 4.5, 2.0, c, true);
                 self.push_segment(cx, cy + 4.5, cx - 9.0, cy + 9.0, 2.0, c, true);
@@ -1028,12 +1069,14 @@ impl RibbonBatcher {
             let x0 = lx + 4.0;
             let x1 = rx - 4.0;
             let mx = (x0 + x1) * 0.5;
+            // Gentle shallow upward curve matching the organic silk language & wide-angle lens
+            let arch = 16.0 + (1.0 - u) * 14.0;
             self.pts_scratch.clear();
-            for i in 0..=14 {
-                let t = i as f32 / 14.0;
+            for i in 0..=18 {
+                let t = i as f32 / 18.0;
                 let inv = 1.0 - t;
                 let px = inv * inv * x0 + 2.0 * inv * t * mx + t * t * x1;
-                let py = inv * inv * y + 2.0 * inv * t * (y - 6.0) + t * t * y;
+                let py = inv * inv * y + 2.0 * inv * t * (y - arch) + t * t * y;
                 self.pts_scratch.push((px, py, col));
             }
             self.extrude_scratch(w * 0.5 + 0.7, -0.35, false);

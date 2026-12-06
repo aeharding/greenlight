@@ -758,8 +758,15 @@ impl KodoRenderer {
         }
 
         // 3. 48-point twin-contour morphing focal glyph at (400, 148)
-        self.ribbons
-            .push_morphing_glyph(&f.glyph_a, &f.glyph_b, 400.0, 148.0, text_alpha, f.time_s);
+        self.ribbons.push_morphing_glyph(
+            &f.glyph_a,
+            &f.glyph_b,
+            400.0,
+            148.0,
+            f.home_scroll,
+            text_alpha,
+            f.time_s,
+        );
 
         // 4. Home arc destinations (CarPlay · FM Radio / USB Audio · Settings)
         let inactive_floor = day_mix(0.38, 0.60, f.day_w);
@@ -782,7 +789,9 @@ impl KodoRenderer {
             let focus_f = (1.0 - abs_d * 0.92).max(0.0);
             let smooth_f = focus_f * focus_f * (3.0 - 2.0 * focus_f);
             let font_size = (25.0 + smooth_f * 27.0).round();
-            let edge_fade = (1.0 - (abs_d - 1.25).max(0.0) * 1.1).max(0.0);
+            let stop_fade = 1.0 - smoothstep(1.04, 1.36, abs_d);
+            let bezel_fade = smoothstep(56.0, 136.0, x) * smoothstep(744.0, 664.0, x);
+            let edge_fade = stop_fade * bezel_fade;
             let op = ((inactive_floor + smooth_f * (1.0 - inactive_floor)) * edge_fade).max(0.0)
                 * text_alpha;
 
@@ -1052,8 +1061,8 @@ impl KodoRenderer {
             self.ribbons.push_gaussian_aura(
                 400.0,
                 f.row_screen_y,
-                310.0,
-                34.0,
+                320.0,
+                38.0,
                 [glow_col[0], glow_col[1], glow_col[2], 0.14 * pane_active * set_vis * day_boost],
             );
             self.ribbons.push_tapered_h_beam(
@@ -1074,10 +1083,12 @@ impl KodoRenderer {
         }
 
         // 3. Right-edge whisper-fine scroll filament (`x=774, y=166..414`)
+        // Whisper-subtle on Horizon Ridge (~0.16), rises smoothly once pivoted into Valley rows.
         if f.scroll_vis > 0.01 {
-            let sv = f.scroll_vis * set_vis * day_boost;
+            let ridge_damp = 0.16 + 0.84 * pane_active;
+            let sv = f.scroll_vis * ridge_damp * set_vis * day_boost;
             self.ribbons
-                .push_segment(774.0, 166.0, 774.0, 414.0, 1.4, [0.95, 0.98, 1.0, 0.14 * sv], true);
+                .push_segment(774.0, 166.0, 774.0, 414.0, 1.4, [0.95, 0.98, 1.0, 0.06 * sv], true);
             let t0 = f.set_scroll_meta[2];
             let t1 = f.set_scroll_meta[3];
             self.ribbons
@@ -1840,7 +1851,7 @@ impl KodoRenderer {
                     FontWeight::Medium,
                     20.0,
                     TextAlign::Left,
-                    [0.729, 0.902, 0.992, a],
+                    [0.878, 0.949, 0.996, a],
                 );
             }
             AudioStream::Phone => {
@@ -1861,7 +1872,7 @@ impl KodoRenderer {
             [0.769, 0.816, 0.871, 0.86 * a]
         } else {
             match f.vol_stream {
-                AudioStream::Nav => [0.729, 0.902, 0.992, a],
+                AudioStream::Nav => [0.950, 0.985, 1.0, a],
                 AudioStream::Phone => [0.655, 0.953, 0.816, a],
                 AudioStream::Music => [1.0, 1.0, 1.0, a],
             }

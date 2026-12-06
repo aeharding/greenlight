@@ -290,9 +290,11 @@ varying float vPlaneY;
 void main() {
     float profile;
     if (vDist.z > 0.0) {
-        profile = exp(-length(vDist.xy) * vDist.z);
+        float r = length(vDist.xy);
+        profile = exp(-r * vDist.z) * (1.0 - smoothstep(0.68, 1.0, r));
     } else if (vDist.z < -0.5) {
-        profile = exp(-dot(vDist.xy, vDist.xy) * (-vDist.z - 1.0));
+        float edge = smoothstep(2.70, 1.95, abs(vDist.x)) * smoothstep(2.70, 1.95, abs(vDist.y));
+        profile = exp(-dot(vDist.xy, vDist.xy) * (-vDist.z - 1.0)) * edge;
     } else if (vDist.z < 0.0) {
         profile = smoothstep(1.0, max(0.0, 1.0 + vDist.z * 2.0), length(vDist.xy));
     } else {
