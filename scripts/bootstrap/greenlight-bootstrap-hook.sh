@@ -25,6 +25,12 @@ STATE_FILE="${GL_BOOT_STATE_FILE:-/tmp/.greenlight-boot-state}"
 PROC_MOUNTS="${GL_HOOK_PROC_MOUNTS:-/proc/mounts}"
 DATA_PERSIST_MP="${GL_HOOK_DATA_PERSIST:-/tmp/mnt/data_persist}"
 WAIT_S="${GL_HOOK_WAIT_S:-4}"
+case "$WAIT_S" in
+    ""|*[!0-9]*) WAIT_S=4 ;;
+esac
+if [ "$WAIT_S" -gt 30 ]; then
+    WAIT_S=30
+fi
 SKIP_DEV_SCAN="${GL_HOOK_SKIP_DEV_SCAN:-0}"
 MAX_BOOT_BIN_BYTES=8388608
 
@@ -106,12 +112,15 @@ if [ -z "$BOOT_DIR" ] && [ "$SKIP_DEV_SCAN" != "1" ]; then
     while [ "$ticks" -lt "$max_ticks" ] && [ -z "$BOOT_DIR" ]; do
         for dev in /dev/sda1 /dev/sdb1 /dev/sdc1 /dev/sdd1; do
             [ -b "$dev" ] || continue
-            # Mount removable SD CMUBOOT RW so greenlight-boot can atomically update cmu-boot.state
-            if mount -t vfat -o rw,noatime,sync,nosuid,nodev "$dev" "$MOUNT_DIR" 2>/dev/null; then
+            # P2-2: Probe unknown removable USB/SD partitions READ-ONLY first so unrelated user
+            # music drives are never mounted RW; remount RW ONLY after confirming CMUBOOT!
+            if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$dev" "$MOUNT_DIR" 2>/dev/null; then
                 if has_valid_cmuboot "$MOUNT_DIR"; then
-                    MOUNTED_BY_HOOK=1
-                    BOOT_DIR="$MOUNT_DIR"
-                    break
+                    if mount -o remount,rw,noatime,sync,nosuid,nodev "$MOUNT_DIR" 2>/dev/null; then
+                        MOUNTED_BY_HOOK=1
+                        BOOT_DIR="$MOUNT_DIR"
+                        break
+                    fi
                 fi
                 umount "$MOUNT_DIR" 2>/dev/null || true
             fi

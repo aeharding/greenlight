@@ -76,25 +76,38 @@ if [ ! -f "$BOOTSTRAP_CLI" ] || [ -L "$BOOTSTRAP_CLI" ] \
     exit 1
 fi
 
-# Zero-Brick host path guard: refuse symlinks and host/CMU system directories (checking canonical parent!)
+# Zero-Brick host path guard (P1-3):
+# - Strips trailing '/' so POSIX doesn't resolve a leaf symlink via trailing slash.
+# - Walks ALL path components up to '/' checking `[ -L ]` (allowing macOS's OS-root `/tmp` and
+#   `/var` symlinks while rejecting any user/leaf/intermediate symlink).
+# - Canonicalizes deepest existing ancestor with `cd --` and forbids all host/CMU system dirs.
 check_safe_target_dir() {
     cand="$1"
     flag="$2"
+    while [ "$cand" != "/" ] && [ "${cand%/}" != "$cand" ]; do
+        cand="${cand%/}"
+    done
     if [ -L "$cand" ]; then
         echo "ERROR: Refusing symlink $flag: $cand" >&2
         exit 1
     fi
+    walk="$cand"
+    while [ -n "$walk" ] && [ "$walk" != "/" ] && [ "$walk" != "." ]; do
+        if [ "$walk" != "/tmp" ] && [ "$walk" != "/var" ] && [ -L "$walk" ]; then
+            echo "ERROR: Refusing symlink path component ($walk) for $flag: $cand" >&2
+            exit 1
+        fi
+        parent="$(dirname "$walk")"
+        [ "$parent" = "$walk" ] && break
+        walk="$parent"
+    done
     probe="$cand"
     while [ ! -e "$probe" ]; do
         parent="$(dirname "$probe")"
         [ "$parent" = "$probe" ] && break
         probe="$parent"
     done
-    if [ -L "$probe" ]; then
-        echo "ERROR: Refusing symlink ancestor ($probe) for $flag: $cand" >&2
-        exit 1
-    fi
-    canon="$(cd "$probe" 2>/dev/null && pwd -P || echo "$probe")"
+    canon="$(cd -- "$probe" 2>/dev/null && pwd -P || echo "$probe")"
     for check in "$cand" "$canon"; do
         case "$check" in
             /|/bin|/bin/*|/sbin|/sbin/*|/usr|/usr/*|/etc|/etc/*|/private/etc|/private/etc/*|/System|/System/*|/jci|/jci/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*)
@@ -104,7 +117,25 @@ check_safe_target_dir() {
         esac
     done
 }
+while [ "$OUT_DIR" != "/" ] && [ "${OUT_DIR%/}" != "$OUT_DIR" ]; do
+    OUT_DIR="${OUT_DIR%/}"
+done
 check_safe_target_dir "$OUT_DIR" "--out-dir"
+
+# Refuse any pre-existing symlink at destination subdir or output files (P1-3)
+refuse_symlink_target() {
+    if [ -L "$1" ]; then
+        echo "ERROR: Refusing to follow pre-existing symlink at output path: $1" >&2
+        exit 1
+    fi
+}
+refuse_symlink_target "$OUT_DIR/greenlight-bootstrap"
+refuse_symlink_target "$OUT_DIR/greenlight-bootstrap/greenlight-bootstrap.sh"
+refuse_symlink_target "$OUT_DIR/greenlight-bootstrap/greenlight-bootstrap-hook.sh"
+refuse_symlink_target "$OUT_DIR/greenlight-bootstrap/SHA256SUMS"
+refuse_symlink_target "$OUT_DIR/tweaks.sh"
+refuse_symlink_target "$OUT_DIR/README.txt"
+refuse_symlink_target "$OUT_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP"
 
 mkdir -p "$OUT_DIR/greenlight-bootstrap"
 
@@ -184,7 +215,9 @@ BOOTSTRAP_HOOK="${BOOTSTRAP_DIR}/greenlight-bootstrap-hook.sh"
 
 log_msg() {
     printf '%s\n' "$1"
-    printf '%s\n' "$1" >> "$LOG_FILE" 2>/dev/null || true
+    if [ ! -L "$LOG_FILE" ]; then
+        printf '%s\n' "$1" >> "$LOG_FILE" 2>/dev/null || true
+    fi
 }
 
 notify_cmu() {
@@ -256,9 +289,16 @@ run_bootstrap() {
 if OUT=$(run_bootstrap "$ACTION"); then
     log_msg "$OUT"
     if [ "$ACTION" = "install" ]; then
-        VERIFY_OUT=$(run_bootstrap verify || true)
-        log_msg "$VERIFY_OUT"
-        notify_cmu "Greenlight bootstrap installed. Remove USB, insert Greenlight SD card, and restart."
+        if VERIFY_OUT=$(run_bootstrap verify); then
+            log_msg "$VERIFY_OUT"
+            notify_cmu "Greenlight bootstrap installed. Remove USB, insert Greenlight SD card, and restart."
+        else
+            VRC=$?
+            log_msg "$VERIFY_OUT"
+            log_msg "USB_BOOTSTRAP_DONE: action=install status=verify_failed rc=$VRC"
+            sync
+            exit "$VRC"
+        fi
     else
         notify_cmu "Greenlight bootstrap uninstalled. Stock Mazda Connect restored."
     fi

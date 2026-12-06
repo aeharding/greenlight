@@ -92,21 +92,32 @@ PYEOF
 }
 
 if [ -n "$STAGE_USB" ]; then
+    # P1-3: Strip trailing '/', walk ALL components checking symlinks (allowing macOS OS-root
+    # /tmp and /var), canonicalize with `cd --`, and refuse protected dirs & output symlinks.
+    while [ "$STAGE_USB" != "/" ] && [ "${STAGE_USB%/}" != "$STAGE_USB" ]; do
+        STAGE_USB="${STAGE_USB%/}"
+    done
     if [ -L "$STAGE_USB" ]; then
         echo "ERROR: Refusing symlink --stage-usb: $STAGE_USB" >&2
         exit 1
     fi
+    walk="$STAGE_USB"
+    while [ -n "$walk" ] && [ "$walk" != "/" ] && [ "$walk" != "." ]; do
+        if [ "$walk" != "/tmp" ] && [ "$walk" != "/var" ] && [ -L "$walk" ]; then
+            echo "ERROR: Refusing symlink path component ($walk) for --stage-usb: $STAGE_USB" >&2
+            exit 1
+        fi
+        parent="$(dirname "$walk")"
+        [ "$parent" = "$walk" ] && break
+        walk="$parent"
+    done
     probe="$STAGE_USB"
     while [ ! -e "$probe" ]; do
         parent="$(dirname "$probe")"
         [ "$parent" = "$probe" ] && break
         probe="$parent"
     done
-    if [ -L "$probe" ]; then
-        echo "ERROR: Refusing symlink ancestor ($probe) for --stage-usb: $STAGE_USB" >&2
-        exit 1
-    fi
-    canon="$(cd "$probe" 2>/dev/null && pwd -P || echo "$probe")"
+    canon="$(cd -- "$probe" 2>/dev/null && pwd -P || echo "$probe")"
     for check in "$STAGE_USB" "$canon"; do
         case "$check" in
             /|/bin|/bin/*|/sbin|/sbin/*|/usr|/usr/*|/etc|/etc/*|/private/etc|/private/etc/*|/System|/System/*|/jci|/jci/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*)
@@ -116,7 +127,13 @@ if [ -n "$STAGE_USB" ]; then
         esac
     done
 
-    DEST="${STAGE_USB%/}/greenlight-bootstrap"
+    DEST="${STAGE_USB}/greenlight-bootstrap"
+    for p in "$DEST" "$DEST/greenlight-bootstrap.sh" "$DEST/greenlight-bootstrap-hook.sh" "$DEST/SHA256SUMS"; do
+        if [ -L "$p" ]; then
+            echo "ERROR: Refusing to follow pre-existing symlink at output path: $p" >&2
+            exit 1
+        fi
+    done
     mkdir -p "$DEST"
     cp -f "$BOOTSTRAP_CLI" "$DEST/greenlight-bootstrap.sh"
     cp -f "$BOOTSTRAP_HOOK" "$DEST/greenlight-bootstrap-hook.sh"
@@ -153,14 +170,14 @@ Honest Firmware Credential Note (v70 vs 74.00.324A):
     supported 74.00.324A+ units) or use an existing shell session.
 
 One-Time Commands on the CMU Shell (with staged FAT32 USB drive plugged in):
-  1. Locate your mounted USB drive (typically /tmp/mnt/sda1 or /tmp/mnt/sdb1):
-       USB=$(dirname "$(ls /tmp/mnt/sd*/greenlight-bootstrap/greenlight-bootstrap.sh 2>/dev/null | head -n 1)")
-       echo "USB=$USB"
+  1. Locate your staged bootstrap folder on USB (typically under /tmp/mnt/sda1 or /tmp/mnt/sdb1):
+       BS_DIR=$(dirname "$(ls /tmp/mnt/sd*/greenlight-bootstrap/greenlight-bootstrap.sh 2>/dev/null | head -n 1)")
+       echo "BS_DIR=$BS_DIR"
 
   2. Verify SHA-256 checksums and copy to a 0700 tmpdir (FAT32 may be noexec):
-       (cd "$USB/greenlight-bootstrap" && sha256sum -c SHA256SUMS)
+       (cd "$BS_DIR" && sha256sum -c SHA256SUMS)
        mkdir -p /tmp/gl-bs && chmod 700 /tmp/gl-bs
-       cp "$USB/greenlight-bootstrap/"*.sh /tmp/gl-bs/ && chmod 700 /tmp/gl-bs/*.sh
+       cp "$BS_DIR/"*.sh /tmp/gl-bs/ && chmod 700 /tmp/gl-bs/*.sh
 
   3. Run the reversible installer (auto-detects & preserves Open Connect if present):
        sh /tmp/gl-bs/greenlight-bootstrap.sh install

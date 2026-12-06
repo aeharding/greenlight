@@ -122,10 +122,13 @@ detect_open_connect() {
     OC_DISPATCHES_GREENLIGHT=0
     OC_EVIDENCE=""
 
-    # 1. Check standard Open Connect installation directories & scripts (read-only)
+    # 1. Check standard Mazda Gen-1 Open Connect installation directories & scripts (read-only)
     for p in \
+        "${ROOT_PREFIX}/usr/bin/open-connect-boot-select" \
+        "${ROOT_PREFIX}/tmp/mnt/data_persist/open-connect" \
         "${ROOT_PREFIX}/tmp/mnt/data_persist/dev/openconnect" \
         "${ROOT_PREFIX}/tmp/mnt/data_persist/dev/open-connect" \
+        "${ROOT_PREFIX}/tmp/open-connect" \
         "${ROOT_PREFIX}/jci/scripts/openconnect" \
         "${ROOT_PREFIX}/jci/scripts/startup-hook.sh" \
         "${ROOT_PREFIX}/jci/scripts/startup-join.sh" \
@@ -152,9 +155,16 @@ detect_open_connect() {
         fi
     done
 
-    # 3. Check if an Open Connect script already dispatches `greenlight-boot` (docs/boot-spec.md),
-    #    ignoring comment lines so comments like `# no greenlight-boot` never trigger false defer!
+    # 3. Check if an Open Connect script or binary already dispatches `greenlight-boot` (docs/boot-spec.md):
+    #    - For `.sh` scripts: ignore `#` comment lines so comments like `# no greenlight-boot` never false-defer.
+    #    - For non-`.sh` binaries/scripts (e.g. `/usr/bin/open-connect-boot-select`): use `LC_ALL=C grep -Fqa`.
     for f in \
+        "${ROOT_PREFIX}/usr/bin/open-connect-boot-select" \
+        "${ROOT_PREFIX}/usr/bin/boot-select" \
+        "${ROOT_PREFIX}/tmp/mnt/data_persist/dev/bin/boot-select" \
+        "${ROOT_PREFIX}/tmp/mnt/data_persist/open-connect/boot-select.sh" \
+        "${ROOT_PREFIX}/tmp/mnt/data_persist/open-connect/startup-hook.sh" \
+        "${ROOT_PREFIX}/tmp/mnt/data_persist/open-connect/startup-join.sh" \
         "${ROOT_PREFIX}/jci/scripts/boot-select.sh" \
         "${ROOT_PREFIX}/jci/scripts/startup-hook.sh" \
         "${ROOT_PREFIX}/jci/scripts/startup-join.sh" \
@@ -164,7 +174,25 @@ detect_open_connect() {
         "${ROOT_PREFIX}/tmp/mnt/data_persist/dev/open-connect/startup-hook.sh"
     do
         [ -f "$f" ] && [ ! -L "$f" ] || continue
-        if awk '!/^[[:space:]]*#/ && index($0, "greenlight-boot") > 0 { found = 1; exit } END { exit(found ? 0 : 1) }' "$f" 2>/dev/null; then
+        dispatches=0
+        case "$f" in
+            *.sh)
+                if awk '!/^[[:space:]]*#/ && index($0, "greenlight-boot") > 0 { found = 1; exit } END { exit(found ? 0 : 1) }' "$f" 2>/dev/null; then
+                    dispatches=1
+                fi
+                ;;
+            *)
+                # May be an ELF binary or shell wrapper without .sh suffix
+                if head -c 2 "$f" 2>/dev/null | grep -Fq '#!'; then
+                    if awk '!/^[[:space:]]*#/ && index($0, "greenlight-boot") > 0 { found = 1; exit } END { exit(found ? 0 : 1) }' "$f" 2>/dev/null; then
+                        dispatches=1
+                    fi
+                elif LC_ALL=C grep -Fqa 'greenlight-boot' "$f" 2>/dev/null; then
+                    dispatches=1
+                fi
+                ;;
+        esac
+        if [ "$dispatches" -eq 1 ]; then
             OC_PRESENT=1
             OC_DISPATCHES_GREENLIGHT=1
             OC_EVIDENCE="${OC_EVIDENCE}${OC_EVIDENCE:+, }${f#${ROOT_PREFIX}}(greenlight-boot)"
@@ -316,7 +344,26 @@ cmd_install() {
     fi
 
     if has_bootstrap_marker; then
-        echo "ALREADY_INSTALLED: $STAGE1 already contains greenlight-bootstrap hook (no changes made)"
+        # P2-3: Only report ALREADY_INSTALLED if HOOK_DST is healthy (+x regular non-symlink, valid sh)
+        if [ -f "$HOOK_DST" ] && [ ! -L "$HOOK_DST" ] && [ -x "$HOOK_DST" ] && sh -n "$HOOK_DST" 2>/dev/null; then
+            echo "ALREADY_INSTALLED: $STAGE1 already contains greenlight-bootstrap hook (no changes made)"
+            exit 0
+        fi
+        # Self-heal missing/non-+x/corrupt hook script without duplicating the marker block!
+        trap cleanup_rw EXIT TERM INT HUP
+        if [ "$DO_REMOUNT" -eq 1 ]; then
+            mount -o remount,rw /
+            REMOUNTED_RW=1
+        fi
+        TMP_HOOK="${HOOK_DST}.tmp.$$"
+        cp -f "$HOOK_SRC" "$TMP_HOOK"
+        chmod 755 "$TMP_HOOK"
+        sh -n "$TMP_HOOK"
+        mv -f "$TMP_HOOK" "$HOOK_DST"
+        TMP_HOOK=""
+        sync
+        cleanup_rw
+        echo "GREENLIGHT_BOOTSTRAP_REPAIRED: restored $HOOK_DST (marker already present in $STAGE1)"
         exit 0
     fi
 
@@ -360,9 +407,13 @@ cmd_install() {
     mv -f "$TMP_HOOK" "$HOOK_DST"
     TMP_HOOK=""
 
-    # Prepare base stage_1.sh (strip legacy block cleanly only if --upgrade-legacy)
+    # Prepare base stage_1.sh (strip legacy block cleanly only if --upgrade-legacy & markers balanced; P2-1)
     BASE_STAGE1="$STAGE1"
     if [ "$UPGRADE_LEGACY" -eq 1 ] && has_legacy_marker; then
+        if ! grep -Fxq "$LEGACY_END" "$STAGE1" 2>/dev/null; then
+            echo "ERROR: Unbalanced $LEGACY_BEGIN without $LEGACY_END in $STAGE1 (refusing destructive strip)" >&2
+            exit 1
+        fi
         TMP_STRIP="${STAGE1}.strip.$$"
         strip_block_to_file "$STAGE1" "$TMP_STRIP" "$LEGACY_BEGIN" "$LEGACY_END"
         BASE_STAGE1="$TMP_STRIP"

@@ -209,6 +209,18 @@ else
     fail "Oversized carrier binary did not fail closed"
 fi
 
+# P2-2: Malformed non-numeric GL_HOOK_WAIT_S sanitized safely (never aborts dash arithmetic)
+if GL_HOOK_SKIP_DEV_SCAN=1 GL_HOOK_WAIT_S="not-a-number" GL_HOOK_MOUNT_CANDIDATES="$EMPTY_CAND" GL_BOOT_STATE_FILE="$TMP_ROOT/state-badwait" sh "$HOOK"; then
+    pass "P2-2: malformed GL_HOOK_WAIT_S sanitized safely"
+else
+    fail "P2-2: malformed GL_HOOK_WAIT_S crashed hook"
+fi
+if grep -Fq 'mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$dev" "$MOUNT_DIR"' "$HOOK"; then
+    pass "P2-2: device scan probes unknown /dev/sd[a-d]1 RO first before CMUBOOT remount RW"
+else
+    fail "P2-2: device scan must probe RO first"
+fi
+
 # ---------------------------------------------------------------------------
 # 3. Standalone install / verify / status / uninstall (byte-identical restore!)
 # ---------------------------------------------------------------------------
@@ -238,6 +250,17 @@ fi
 
 OUT_IDEM="$(sh "$CLI" install --root "$ROOT_STOCK")"
 assert_contains "$OUT_IDEM" "ALREADY_INSTALLED" "Re-running install is idempotent"
+
+# P2-3: Removing HOOK_DST while marker exists triggers self-heal repair instead of false ALREADY_INSTALLED
+rm -f "$ROOT_STOCK/jci/scripts/greenlight-bootstrap-hook.sh"
+OUT_HEAL="$(sh "$CLI" install --root "$ROOT_STOCK")"
+assert_contains "$OUT_HEAL" "GREENLIGHT_BOOTSTRAP_REPAIRED" "P2-3: missing HOOK_DST self-heals instead of false ALREADY_INSTALLED"
+if [ -x "$ROOT_STOCK/jci/scripts/greenlight-bootstrap-hook.sh" ] \
+    && [ "$(grep -Fc '# BEGIN GREENLIGHT BOOTSTRAP' "$ROOT_STOCK/jci/scripts/stage_1.sh")" -eq 1 ]; then
+    pass "P2-3: self-heal restored +x hook without duplicating marker block"
+else
+    fail "P2-3: self-heal failed or duplicated marker block"
+fi
 
 OUT_VER="$(sh "$CLI" verify --root "$ROOT_STOCK")"
 assert_contains "$OUT_VER" "VERIFY_OK" "verify passes after install"
@@ -400,6 +423,45 @@ else
     fail "Case D: uninstall after legacy upgrade lost factory original"
 fi
 
+# Case E (P1-1): Real Mazda Gen-1 Open Connect paths (`/usr/bin/open-connect-boot-select` &
+# `/tmp/mnt/data_persist/open-connect/*`) detected & deferred cleanly!
+ROOT_OC_REAL="$TMP_ROOT/root-oc-real"
+mkdir -p "$ROOT_OC_REAL/jci/scripts" "$ROOT_OC_REAL/usr/bin" "$ROOT_OC_REAL/tmp/mnt/data_persist/open-connect"
+cp -p "$TMP_ROOT/stock-orig-ref" "$ROOT_OC_REAL/jci/scripts/stage_1.sh"
+# Simulate ELF binary containing `greenlight-boot` string at /usr/bin/open-connect-boot-select
+printf '\177ELF\001\001\001\000greenlight-boot\000' > "$ROOT_OC_REAL/usr/bin/open-connect-boot-select"
+chmod 755 "$ROOT_OC_REAL/usr/bin/open-connect-boot-select"
+cat > "$ROOT_OC_REAL/tmp/mnt/data_persist/open-connect/startup-hook.sh" << 'EOF'
+#!/bin/sh
+/usr/bin/open-connect-boot-select
+EOF
+chmod 755 "$ROOT_OC_REAL/tmp/mnt/data_persist/open-connect/startup-hook.sh"
+OUT_REAL_STAT="$(sh "$CLI" status --root "$ROOT_OC_REAL")"
+assert_contains "$OUT_REAL_STAT" "open_connect_detected:    yes" "P1-1: detects /usr/bin/open-connect-boot-select & /tmp/mnt/data_persist/open-connect"
+assert_contains "$OUT_REAL_STAT" "open_connect_dispatches:  yes" "P1-1: detects greenlight-boot dispatch inside non-.sh open-connect-boot-select binary"
+OUT_REAL_INST="$(sh "$CLI" install --root "$ROOT_OC_REAL")"
+assert_contains "$OUT_REAL_INST" "OPEN_CONNECT_COEXIST_DEFER" "P1-1: defers cleanly on real Open Connect paths"
+
+# Case F (P2-1): `--upgrade-legacy` refuses destructive strip when legacy END marker is missing
+ROOT_LEG_UNBAL="$TMP_ROOT/root-leg-unbal"
+mkdir -p "$ROOT_LEG_UNBAL/jci/scripts"
+cat > "$ROOT_LEG_UNBAL/jci/scripts/stage_1.sh" << 'EOF'
+#!/bin/sh
+# BEGIN GREENLIGHT CARRIER HOOK
+echo "STOCK_BODY_MUST_SURVIVE"
+EOF
+chmod 755 "$ROOT_LEG_UNBAL/jci/scripts/stage_1.sh"
+if sh "$CLI" install --root "$ROOT_LEG_UNBAL" --upgrade-legacy >/dev/null 2>&1; then
+    fail "P2-1: --upgrade-legacy must fail closed on unbalanced legacy marker"
+else
+    pass "P2-1: --upgrade-legacy refuses unbalanced legacy marker without truncating stage_1.sh"
+fi
+if grep -Fq 'STOCK_BODY_MUST_SURVIVE' "$ROOT_LEG_UNBAL/jci/scripts/stage_1.sh"; then
+    pass "P2-1: stage_1.sh untouched after unbalanced legacy rejection"
+else
+    fail "P2-1: stage_1.sh damaged!"
+fi
+
 # ---------------------------------------------------------------------------
 # 5. Pre-59.00.502 Plug-and-Play FAT32 USB Bootstrapper (build-usb-bootstrapper.sh)
 # ---------------------------------------------------------------------------
@@ -444,7 +506,7 @@ else
     fail "USB plug-and-play uninstall did not restore stock stage_1.sh"
 fi
 
-# Protected directory & symlink guard on build-usb-bootstrapper.sh
+# Protected directory & symlink guards on build-usb-bootstrapper.sh (P1-3: trailing '/', deep ancestor, dest files)
 if sh "$USB_BUILDER" --out-dir /etc >/dev/null 2>&1; then
     fail "build-usb-bootstrapper.sh must refuse /etc"
 else
@@ -458,6 +520,42 @@ else
     pass "build-usb-bootstrapper.sh refuses symlinked ancestor pointing to /etc"
 fi
 
+# P1-3(1): Trailing '/' on symlinked target directory MUST NOT bypass symlink check!
+VICTIM_DIR="$TMP_ROOT/victim-dir"
+mkdir -p "$VICTIM_DIR"
+SYM_DIR="$TMP_ROOT/sym-dir"
+ln -s "$VICTIM_DIR" "$SYM_DIR"
+if sh "$USB_BUILDER" --out-dir "$SYM_DIR/" >/dev/null 2>&1; then
+    fail "P1-3: trailing slash bypassed symlink guard on --out-dir!"
+else
+    pass "P1-3: trailing slash on symlinked --out-dir rejected cleanly"
+fi
+if [ -z "$(ls -A "$VICTIM_DIR")" ]; then
+    pass "P1-3: victim directory completely untouched"
+else
+    fail "P1-3: files leaked into victim directory via trailing slash!"
+fi
+
+# P1-3(2): Pre-existing symlink at destination file (tweaks.sh -> precious.txt) MUST NOT overwrite target!
+DEST_SYM_DIR="$TMP_ROOT/dest-sym-dir"
+mkdir -p "$DEST_SYM_DIR"
+PRECIOUS="$TMP_ROOT/precious.txt"
+printf 'DO_NOT_OVERWRITE\n' > "$PRECIOUS"
+ln -s "$PRECIOUS" "$DEST_SYM_DIR/tweaks.sh"
+if sh "$USB_BUILDER" --out-dir "$DEST_SYM_DIR" >/dev/null 2>&1; then
+    fail "P1-3: pre-existing tweaks.sh symlink must be rejected"
+else
+    pass "P1-3: pre-existing destination file symlink rejected cleanly"
+fi
+assert_eq "$(cat "$PRECIOUS")" "DO_NOT_OVERWRITE" "P1-3: precious target file untouched"
+
+# P1-3(3): tweaks.sh fails closed if post-install verify fails (never swallows error as status=ok)
+if grep -Fq 'status=verify_failed' "$USB_STAGE/tweaks.sh" && ! grep -Fq 'run_bootstrap verify || true' "$USB_STAGE/tweaks.sh"; then
+    pass "P1-3: tweaks.sh fails closed when post-install verify returns non-zero"
+else
+    fail "P1-3: tweaks.sh still swallows verify failure!"
+fi
+
 # ---------------------------------------------------------------------------
 # 6. Guided v70/v74 serial installer (serial-install.sh)
 # ---------------------------------------------------------------------------
@@ -467,6 +565,7 @@ OUT_SER="$(sh "$SERIAL_TOOL" --stage-usb "$SER_USB" --print-only)"
 assert_contains "$OUT_SER" "SERIAL_USB_STAGED" "serial-install.sh stages greenlight-bootstrap onto USB"
 assert_contains "$OUT_SER" "115200 baud, 8N1" "serial-install.sh prints 3.3V UART 115200 8N1 guide"
 assert_contains "$OUT_SER" "74.00.324A" "serial-install.sh includes honest 74.00.324A credential note"
+assert_contains "$OUT_SER" 'BS_DIR=$(dirname' "P1-2: serial guide computes BS_DIR cleanly"
 if [ -f "$SER_USB/greenlight-bootstrap/SHA256SUMS" ] \
     && [ -x "$SER_USB/greenlight-bootstrap/greenlight-bootstrap.sh" ] \
     && [ -x "$SER_USB/greenlight-bootstrap/greenlight-bootstrap-hook.sh" ]; then
@@ -474,10 +573,27 @@ if [ -f "$SER_USB/greenlight-bootstrap/SHA256SUMS" ] \
 else
     fail "serial-install.sh missing staged files"
 fi
+
+# P1-2: Empirically execute the printed Step 1 + Step 2 lookup against a mock /mnt/sda1 tree!
+SER_MOCK_MNT="$TMP_ROOT/ser-mnt"
+mkdir -p "$SER_MOCK_MNT/sda1"
+cp -R "$SER_USB/greenlight-bootstrap" "$SER_MOCK_MNT/sda1/"
+RESOLVED_BS_DIR=$(dirname "$(ls "$SER_MOCK_MNT"/sd*/greenlight-bootstrap/greenlight-bootstrap.sh 2>/dev/null | head -n 1)")
+if [ -f "$RESOLVED_BS_DIR/SHA256SUMS" ] && [ -f "$RESOLVED_BS_DIR/greenlight-bootstrap.sh" ]; then
+    pass "P1-2: printed Step 1 BS_DIR resolves directly to SHA256SUMS & scripts (no double path)"
+else
+    fail "P1-2: resolved BS_DIR ($RESOLVED_BS_DIR) missing SHA256SUMS"
+fi
+
 if sh "$SERIAL_TOOL" --stage-usb /etc --print-only >/dev/null 2>&1; then
     fail "serial-install.sh must refuse /etc"
 else
     pass "serial-install.sh refuses protected /etc directory"
+fi
+if sh "$SERIAL_TOOL" --stage-usb "$SYM_DIR/" --print-only >/dev/null 2>&1; then
+    fail "P1-3: serial-install.sh must reject trailing-slash symlinked --stage-usb"
+else
+    pass "P1-3: serial-install.sh rejects trailing-slash symlinked --stage-usb"
 fi
 
 echo ""
