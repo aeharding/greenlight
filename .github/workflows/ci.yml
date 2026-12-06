@@ -30,14 +30,22 @@ jobs:
       - name: Verify Shell Script Syntax (bash -n & POSIX sh -n)
         run: |
           for f in scripts/*.sh; do
+            [ -f "$f" ] || { echo "Expected shell script not found: $f" >&2; exit 1; }
             bash -n "$f"
           done
-          for f in board/mazda-gen1/init/* scripts/carrier-hook/*.sh; do
-            [ -f "$f" ] && sh -n "$f"
+          for f in board/mazda-gen1/init/* scripts/carrier-hook/*.sh scripts/early-boot/*.sh scripts/bootstrap/*.sh; do
+            [ -f "$f" ] || { echo "Expected POSIX sh script not found: $f" >&2; exit 1; }
+            sh -n "$f"
           done
 
       - name: Verify Zero-Brick, GLSL ES 1.00, DRM, HAL, Licensing & Privacy Invariants (7/7)
         run: ./scripts/check-safety-invariants.sh --strict
+
+      - name: Run Standalone greenlight-bootstrap & Open Connect Co-Residency Suite (#32 Track A)
+        run: ./scripts/test-greenlight-bootstrap.sh
+
+      - name: Run Early-Boot Hook & Open Connect Co-Residency Suite (#32 Track B)
+        run: ./scripts/test-early-boot-spike.sh
 
   rust-linux:
     name: Rust Workspace Tests, Clippy & v1.0 Offline Ship Gates (Linux)

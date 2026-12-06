@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to **Greenlight OS** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [Unreleased] — v1.0.0 Daily Driver Readiness
+
+### Safety, Zero-Brick & FMVSS 111
+- **Zero-Brick Hardware Partitioning:** Locked internal boot flash (`ecspi1` NOR), stock rootfs (`gpmi` NAND), internal eMMC (`usdhc3`), and eFuses (`ocotp`) off in `board/mazda-gen1/imx6q-mazda-cmu.dts` and enforced all 13 mandatory Kconfig symbols in `board/mazda-gen1/kernel.fragment`.
+- **Direct `GPIO43` Dual-Source FMVSS 111 Reverse (`#30`):** Wired `greenlight_hal_mazda_gen1::hardkeys::LinuxReverseGpio` (`GPIO43` / `DI_VIP_SHIFTR`, verified `active_low=0` active-HIGH on live Linux `7.3.7-greenlight`) into `greenlight-daemon` via a single-`AtomicU8` tear-free `DualSourceReverse` bitmask OR-ed with Renesas VIP SPI, featuring synchronous `T=0` boot sampling, a `5 ms` zero-alloc poller, fail-closed transient glitch hysteresis with graceful VIP backup degradation, `< 5 ms` CarPlay HID release, full-width `800×480` camera scaling, and `>= 1200` minimum safety backlight (`REVERSE_MIN_BRIGHTNESS`).
+- **7/7 Static Safety, Zero-Brick & Privacy Gate (`#17`, `#35`):** Enforced zero-brick DTS, Kconfig, GLSL ES 1.00 / GC2000 hygiene, dynamic DRM node discovery (zero `/dev/dri/card0`), strict 2-layer HAL boundary, clean-room licensing, and zero-exemption public-repo privacy guard (`scripts/check-safety-invariants.sh --strict`).
+- **Automated v1.0 Offline Ship-Gate Harness (`#30`):** Added cross-crate `v1_daily_driver_gate` tests and `scripts/v1-offline-acceptance.sh` (`--mode sim`, `--mode bench`, and hardened `O_NOFOLLOW` + CRC32 `--mode offline-verify`), paired with `docs/v1-acceptance-checklist.md`.
+
+### Offline Boot, 4-Partition SD Packer & Open Connect Co-Residency
+- **Zero-Brick Static ARMv7 SD Chainloader (`#8`, `#18`, `#29`):** Built `crates/greenlight-boot` (`armv7-unknown-linux-musleabihf`, zero `PT_INTERP`, zero `.note.ABI-tag` for stock Linux `3.0.35` compatibility) supporting `boot`, `verify`, `dry-run`, `settle`, `skip-once` (one-shot **Reboot to Stock Mazda**), `pack`, 3× FMVSS 111 Reverse checks (`exit 13`), and decoupled ~5.1 KiB `oc_kexec_jump.ko` + DDR3 stager (`<= 64 MiB`, bypassing stock `3.0.35`'s `11.86 MiB` `MODULES_VADDR` ceiling).
+- **Loop-Free 4-Partition SD Image Builder & Offline Verifier (`#25`):** Added unprivileged `scripts/pack-sd-card.sh` and `scripts/sd_image_builder.py` generating verified MBR images (`CMUBOOT` FAT32, A/B `GL_SYS_A`/`GL_SYS_B` ext4, `GL_DATA` ext4) with `fsck.fat`/`fsck_msdos`, `e2fsck`, TOML zero-brick validation, ELF ABI checks, and in-place `--target-dir` updates (`scripts/test-pack-sd-card.sh`, 15/15 regression tests).
+- **Self-Contained Offline SD Runtime & Auto-Settle (`#26`):** Wired offline `/init`, automatic `greenlight-boot settle` once Kodo reaches live scanout, runtime daemon supervision, warm fast-connect readiness, and reversible carrier hook (`scripts/carrier-hook/`, `docs/in-car-install.md`, `docs/carrier-hook.md`, `scripts/test-offline-init.sh`).
+- **First-Party Standalone `greenlight-bootstrap` & Early-Boot Spike (`#32`):**
+  - **Track A (`scripts/bootstrap/`, `scripts/test-greenlight-bootstrap.sh`, 75/75 tests):** Delivered standalone reversible POSIX `sh` bootstrapper (`install`/`uninstall`/`status`/`verify`, `--upgrade-legacy`), pre-`59.00.502` FAT32 USB bootstrapper builder (`build-usb-bootstrapper.sh`), Open Connect / SSH / AIO one-command co-resident install (auto-deferring when Open Connect already dispatches `greenlight-boot`), and guided one-time serial installer for locked `v70`/`v74` (`serial-install.sh`).
+  - **Track B (`docs/early-boot-and-pnp-research.md`, `scripts/early-boot/`, `scripts/test-early-boot-spike.sh`, 59/59 tests):** Added experimental pre-`autostart` `< 4 s` hook spike with bounded `/dev/sd[a-d]1` probing, `/tmp/.greenlight-boot-state` single-invocation bridge, fail-closed Open Connect protected-file blocklist leaving `/usr/bin/autostart` byte-identical, read-only `bench-probe-early-boot.sh`, and honest `v70`/`v74` plug-and-play research.
+
+### Persistence & Power Management
+- **Crash-Safe `GL_DATA` (`p4`) Persistence & `0.41 s` ACC-OFF Quiesce (`#14`, `#27`):** Implemented `crates/greenlight-persist` and wired it into `/init` and `greenlight-daemon` with double-buffered `GLP1` IEEE CRC32 state files, per-car Wi-Fi PSK persistence, `0600` owner-only BlueZ & CarPlay secret vaults (zeroized on `Drop`), strict removable-only mount-boundary (`st_dev`) enforcement, and dedicated worker-thread `syncfs` + `MS_RDONLY` remount completing inside a `250 ms` budget well ahead of Mazda's `410 ms` (`0.41 s`) pin-1K USB/SD power cut.
+- **Verified `0.001–0.002 A` Deep Sleep & Post-Drive Sync (`#4`):** Verified pure-Rust `DO_WDI` (`gpio-84`) watchdog + Renesas VIP SPI keepalive (`0` NACKs across 2.6-hour endurance soak) with clean ACC-OFF deep sleep (`0.001–0.002 A`), plus `crates/greenlight-sync` (`v1.1+` bring-up) for bounded post-drive VIP power-hold, `WL1285Q` Home Wi-Fi STA sync, and Ed25519-signed OTA staging.
+
+### Kodo Obsidian GLES2 UI, Projection, Media & HAL
+- **60.0 FPS Kodo Obsidian GLES2 Compositor (`#6`, `#7`, `#16`, `#19`):** Implemented `crates/greenlight-kodo` and `crates/greenlight-compositor` for Vivante GC2000 (`etnaviv` + `kmsro`, GLSL ES 1.00) with dynamic `/dev/dri/card0..7` discovery, MSDF text batching, spring-physics controls, Night Auto-Dim & Auto Screen-Off (`#1`, `< 30 ms` wake with first wake blip swallowed), and live `60.0 fps` silicon verification.
+- **CarPlay Continuity Bridge, VPU Stability & Pluggable Android Auto (`#2`, `#3`, `#10`, `#15`, `#22`):** Delivered `crates/greenlight-carplay` (Modes arbitration, smart Commander routing, iAP2 HUD/NMEA bridge; runtime receiver supplied separately via `--carplay-rx-bin`), `crates/greenlight-fastconnect` (race-free BT paging, `fe80::` mDNS, `greenlight-boot-prof`, `v1.1+` door-unlock pre-wake), event-driven CODA960 H.264 VPU decoder (`tools/greenlight-vpu/`) avoiding cold reconfigure on live in-band SPS updates (`test_sps_policy.cpp`), and clean-room GPLv3 Wireless Android Auto (`crates/greenlight-aa`, `v1.1+` bring-up).
+- **Native USB ALSA Media & Offline Vector Maps (`#20`, `#24`, `#35`):** Built and wired `crates/greenlight-media` (zero-brick `O_NOFOLLOW` USB scanner, bounded WAV/FLAC/MP3 tag parser, streaming 48 kHz stereo PCM with Q15 software polite ducking, lock-free 60 Hz Silk RMS engine) directly into `greenlightd`, and implemented `crates/greenlight-maps` (`.glmap` v1 binary vector tile store with double CRC32 + anti-rollback OTA hot-swap, zero-alloc 60 fps culler, and HUD turn-by-turn guidance for `v1.1+` UI wiring).
+- **Mazda Gen-1 HAL & Flight Recorder (`#9`, `#12`, `#13`):** Wired `TLV320AIC310x` audio/DSP ducking, dual-bus FM/AM RDS (incl. UART5 RS-485 `B500000`), VIP rotary bounce/release hardening, and bounded `crates/greenlight-recorder` + `greenlight-replay`.
+
+### Licensing, Public Release & CI
+- **Public GPL-3.0-or-Later Release (`#33`):** Adopted `GPL-3.0-or-later` (`LICENSE`), documented component license boundaries (`GPL-2.0-only` kernel/kexec/DTS, `SIL OFL-1.1` Inter font assets in `NOTICE`) and vulnerability reporting (`SECURITY.md`), removed hardcoded lab IPs/paths in favor of opt-in environment variables, and confirmed zero proprietary firmware or receiver blobs in-tree.
+- **100% Green Public GitHub Actions CI (`#36`, `#37`):** Upgraded pinned `actions/checkout` to `v7.0.1` for native Git SHA-256 repository support, enforced `--locked` Rust builds/tests/Clippy on Linux and ARMv7, `dosfstools` (`fsck.fat`) + `e2fsck`, C++17 `-Werror` & VPU SPS policy tests, `test-pack-sd-card.sh`, `test-offline-init.sh`, `test-greenlight-bootstrap.sh`, `test-early-boot-spike.sh`, `v1-offline-acceptance.sh --mode sim`, and per-file `bash -n` / `sh -n` syntax checks across all shell scripts.
+
+### Remaining Live-Bench Sign-Off Before `v1.0.0` Tag
+- Unplugged no-`eth0` live Mazda Gen-1 CMU 7-gate daily-driver verification (`docs/v1-acceptance-checklist.md`, `#30`).
+- Completion of in-flight v1.0 first-time CarPlay pairing & honest 4-category Kodo Settings UI polish (`#28`, `#29`).
