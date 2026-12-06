@@ -365,6 +365,101 @@ else
     fail "P1-2: symlinked ca-certificates.crt was copied into target root"
 fi
 
+# Issue #4 Real-Silicon 0.486 s USB/SD Rail-Drop Survival: RAM-staged postdrive-sta.manifest
+SYS_STA="${TMP_ROOT}/mnt_sys_postdrive_sta"
+ROOT_STA="${TMP_ROOT}/mock_root_postdrive_sta"
+mkdir -p "${SYS_STA}"/{usr/sbin,usr/bin,usr/lib/arm-linux-gnueabihf/xtables,usr/share/udhcpc,lib/arm-linux-gnueabihf,etc/ssl/certs,etc/greenlight}
+mkdir -p "${ROOT_STA}"/{lib/arm-linux-gnueabihf,etc}
+printf 'initramfs-libc\n' > "${ROOT_STA}/lib/arm-linux-gnueabihf/libc.so.6"
+printf 'initramfs-passwd\n' > "${ROOT_STA}/etc/passwd"
+printf '#!/bin/sh\necho wpa\n' > "${SYS_STA}/usr/sbin/wpa_supplicant" && chmod 755 "${SYS_STA}/usr/sbin/wpa_supplicant"
+printf '#!/bin/sh\necho curl\n' > "${SYS_STA}/usr/bin/curl" && chmod 755 "${SYS_STA}/usr/bin/curl"
+printf '#!/bin/sh\necho xtables\n' > "${SYS_STA}/usr/sbin/xtables-nft-multi" && chmod 755 "${SYS_STA}/usr/sbin/xtables-nft-multi"
+ln -s xtables-nft-multi "${SYS_STA}/usr/sbin/iptables"
+printf 'xt-conntrack\n' > "${SYS_STA}/usr/lib/arm-linux-gnueabihf/xtables/libxt_conntrack.so" && chmod 755 "${SYS_STA}/usr/lib/arm-linux-gnueabihf/xtables/libxt_conntrack.so"
+printf 'libcurl-so\n' > "${SYS_STA}/lib/arm-linux-gnueabihf/libcurl.so.4" && chmod 755 "${SYS_STA}/lib/arm-linux-gnueabihf/libcurl.so.4"
+printf 'libnss-dns-so\n' > "${SYS_STA}/lib/arm-linux-gnueabihf/libnss_dns.so.2" && chmod 755 "${SYS_STA}/lib/arm-linux-gnueabihf/libnss_dns.so.2"
+printf 'sysroot-libc\n' > "${SYS_STA}/lib/arm-linux-gnueabihf/libc.so.6" && chmod 755 "${SYS_STA}/lib/arm-linux-gnueabihf/libc.so.6"
+printf '#!/bin/sh\nexit 0\n' > "${SYS_STA}/usr/share/udhcpc/default.script" && chmod 755 "${SYS_STA}/usr/share/udhcpc/default.script"
+printf 'ca-bundle-pem\n' > "${SYS_STA}/etc/ssl/certs/ca-certificates.crt" && chmod 644 "${SYS_STA}/etc/ssl/certs/ca-certificates.crt"
+printf 'non-sta-vpu\n' > "${SYS_STA}/usr/bin/greenlight-vpu" && chmod 755 "${SYS_STA}/usr/bin/greenlight-vpu"
+printf 'evil-passwd\n' > "${SYS_STA}/etc/passwd"
+ln -s /etc/hosts "${SYS_STA}/usr/bin/sym-evil"
+cat > "${SYS_STA}/etc/greenlight/postdrive-sta.manifest" << 'EOF'
+# Test manifest including valid STA entries AND adversarial lines that MUST be rejected!
+F usr/sbin/wpa_supplicant
+F usr/bin/curl
+F usr/sbin/xtables-nft-multi
+L usr/sbin/iptables xtables-nft-multi
+F usr/lib/arm-linux-gnueabihf/xtables/libxt_conntrack.so
+F lib/arm-linux-gnueabihf/libcurl.so.4
+F lib/arm-linux-gnueabihf/libnss_dns.so.2
+F lib/arm-linux-gnueabihf/libc.so.6
+F usr/share/udhcpc/default.script
+F etc/ssl/certs/ca-certificates.crt
+F ../escape
+F /etc/passwd
+F etc/passwd
+F usr/bin/sym-evil
+F usr/bin/*
+L usr/sbin/badlink ../mnt/sys/evil
+L usr/sbin/badabs /etc/passwd
+EOF
+
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; link_sysroot_overlay '${SYS_STA}' '${ROOT_STA}'"
+# Simulate exact Mazda Gen-1 +0.486 s ACC-OFF USB/SD rail drop: /mnt/sys vanishes completely!
+rm -rf "${SYS_STA}"
+
+for ram_f in \
+    usr/sbin/wpa_supplicant \
+    usr/bin/curl \
+    usr/sbin/xtables-nft-multi \
+    usr/lib/arm-linux-gnueabihf/xtables/libxt_conntrack.so \
+    lib/arm-linux-gnueabihf/libcurl.so.4 \
+    lib/arm-linux-gnueabihf/libnss_dns.so.2 \
+    usr/share/udhcpc/default.script \
+    etc/ssl/certs/ca-certificates.crt; do
+    if [ -f "${ROOT_STA}/${ram_f}" ] && [ ! -L "${ROOT_STA}/${ram_f}" ]; then
+        pass "Issue #4 RAM-stage: ${ram_f} survives /mnt/sys disappearance as real RAM file"
+    else
+        fail "Issue #4 RAM-stage: ${ram_f} missing or symlinked after /mnt/sys drop"
+    fi
+done
+if [ -x "${ROOT_STA}/usr/sbin/wpa_supplicant" ] && [ -x "${ROOT_STA}/usr/sbin/iptables" ] && [ "$(readlink "${ROOT_STA}/usr/sbin/iptables")" = "xtables-nft-multi" ]; then
+    pass "Issue #4 RAM-stage: executable bits & relative RAM symlink usr/sbin/iptables -> xtables-nft-multi survive rail drop"
+else
+    fail "Issue #4 RAM-stage: executable bit or relative symlink broken after rail drop"
+fi
+assert_eq "$(cat "${ROOT_STA}/lib/arm-linux-gnueabihf/libc.so.6")" "initramfs-libc" "Issue #4 RAM-stage: preserves initramfs libc.so.6"
+assert_eq "$(cat "${ROOT_STA}/etc/passwd")" "initramfs-passwd" "Issue #4 RAM-stage: rejects manifest etc/passwd overwrite"
+if [ ! -e "${ROOT_STA}/usr/bin/greenlight-vpu" ]; then
+    pass "Issue #4 RAM-stage: non-STA binary remained symlink to /mnt/sys (zero unnecessary RAM bloat)"
+else
+    fail "Issue #4 RAM-stage: non-STA binary unexpectedly copied into RAM"
+fi
+if [ ! -e "${ROOT_STA}/usr/sbin/badlink" ] && [ ! -L "${ROOT_STA}/usr/sbin/badlink" ] \
+    && [ ! -e "${ROOT_STA}/usr/sbin/badabs" ] && [ ! -L "${ROOT_STA}/usr/sbin/badabs" ] \
+    && [ ! -f "${ROOT_STA}/usr/bin/sym-evil" ]; then
+    pass "Issue #4 RAM-stage: adversarial traversal, symlinked source, glob & cross-dir L entries rejected"
+else
+    fail "Issue #4 RAM-stage: adversarial manifest entry was not rejected"
+fi
+
+# Adversarial: symlinked postdrive-sta.manifest MUST be rejected fail-closed
+SYS_SYM_MAN="${TMP_ROOT}/mnt_sys_sym_man"
+ROOT_SYM_MAN="${TMP_ROOT}/mock_root_sym_man"
+mkdir -p "${SYS_SYM_MAN}/etc/greenlight" "${SYS_SYM_MAN}/usr/bin" "${ROOT_SYM_MAN}"
+printf 'real-curl\n' > "${SYS_SYM_MAN}/usr/bin/curl"
+printf 'F usr/bin/curl\n' > "${TMP_ROOT}/outside.manifest"
+ln -s "${TMP_ROOT}/outside.manifest" "${SYS_SYM_MAN}/etc/greenlight/postdrive-sta.manifest"
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; link_sysroot_overlay '${SYS_SYM_MAN}' '${ROOT_SYM_MAN}'"
+rm -rf "${SYS_SYM_MAN}"
+if [ ! -e "${ROOT_SYM_MAN}/usr/bin/curl" ]; then
+    pass "Issue #4 RAM-stage: symlinked postdrive-sta.manifest rejected fail-closed"
+else
+    fail "Issue #4 RAM-stage: symlinked postdrive-sta.manifest was followed"
+fi
+
 # ---------------------------------------------------------------------------
 # 7. Real End-to-End settle-boot.sh + Real greenlight-boot Integration
 # ---------------------------------------------------------------------------

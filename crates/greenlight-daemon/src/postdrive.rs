@@ -58,6 +58,18 @@ pub const DEFAULT_RAM_STAGE_DIR: &str = "/dev/shm/greenlight-ota-stage";
 /// Hard minimum LVDS backlight restored on FMVSS 111 Reverse preemption or ACC ON return.
 pub const POSTDRIVE_MIN_RESTORE_BRIGHTNESS: u16 = 1_500;
 
+/// Allowlisted Mazda Gen-1 VIP ATOD request MsgIDs paired with RX responses `0x0081`/`0x0083`.
+pub const MSG_ATOD_REQUEST_1: u16 = 0x0080;
+pub const MSG_ATOD_REQUEST_2: u16 = 0x0082;
+/// Default/min/max active VIP ATOD poll cadence (ms) when `--vip-atod-poll` is opted in.
+pub const DEFAULT_VIP_ATOD_POLL_INTERVAL_MS: u64 = 2_000;
+pub const MIN_VIP_ATOD_POLL_INTERVAL_MS: u64 = 500;
+pub const MAX_VIP_ATOD_POLL_INTERVAL_MS: u64 = 30_000;
+/// Maximum in-flight/queued VIP TX messages allowed before skipping a non-critical ATOD poll.
+const MAX_VIP_TX_QUEUE_FOR_ATOD_POLL: usize = 8;
+/// Maximum VIP SPI frame payload length (`VipMessage::encode` hard cap).
+const MAX_VIP_ATOD_PAYLOAD_BYTES: usize = 16;
+
 /// Minimum plausible wall-clock epoch (2023-11-14 UTC) required to treat RTC clock as verified
 /// for OTA manifest expiration checks.
 const MIN_VERIFIED_EPOCH_S: u64 = 1_700_000_000;
@@ -185,6 +197,106 @@ impl PostDriveSyncProfile {
     }
 }
 
+/// Strictly opt-in active VIP SPI ATOD TX poll configuration (`--vip-atod-poll` / `GREENLIGHT_VIP_ATOD_POLL`).
+///
+/// Real Mazda Gen-1 silicon emits zero unsolicited `0x0081`/`0x0083` ATOD frames unless the host
+/// transmits an ATOD query frame. Defaults to `None` (zero extra VIP TX on v1.0 daily driver) and
+/// strictly allowlists only `0x0080` / `0x0082` with `0..=16` payload bytes and clamped `500..=30_000 ms`
+/// cadence so reserved VIP control/powerdown/reset MsgIDs can never be injected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VipAtodPollConfig {
+    pub msg_id: u16,
+    payload: [u8; MAX_VIP_ATOD_PAYLOAD_BYTES],
+    payload_len: u8,
+    pub interval_ms: u64,
+}
+
+impl VipAtodPollConfig {
+    /// Parse `<MSG_ID>` or `<MSG_ID>:<HEX_PAYLOAD>` (e.g. `0x0080` or `0x0080:0100`).
+    pub fn parse_spec(spec: &str, interval_ms: Option<u64>) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        let (id_part, payload_part) = match trimmed.split_once(':') {
+            Some((a, b)) => (a.trim(), Some(b.trim())),
+            None => (trimmed, None),
+        };
+        let hex_id = id_part
+            .strip_prefix("0x")
+            .or_else(|| id_part.strip_prefix("0X"))
+            .ok_or_else(|| format!("VIP ATOD poll msg_id '{id_part}' must be 0x-prefixed hex"))?;
+        let msg_id = u16::from_str_radix(hex_id, 16)
+            .map_err(|_| format!("invalid VIP ATOD poll msg_id '{id_part}'"))?;
+        if !matches!(msg_id, MSG_ATOD_REQUEST_1 | MSG_ATOD_REQUEST_2) {
+            return Err(format!(
+                "VIP ATOD poll msg_id 0x{msg_id:04x} rejected (allowlist: 0x0080, 0x0082)"
+            ));
+        }
+
+        let mut payload = [0u8; MAX_VIP_ATOD_PAYLOAD_BYTES];
+        let mut payload_len = 0usize;
+        if let Some(hex_pay) = payload_part
+            && !hex_pay.is_empty()
+        {
+            let clean = hex_pay
+                .strip_prefix("0x")
+                .or_else(|| hex_pay.strip_prefix("0X"))
+                .unwrap_or(hex_pay);
+            if !clean.len().is_multiple_of(2) || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("invalid VIP ATOD hex payload '{hex_pay}'"));
+            }
+            payload_len = clean.len() / 2;
+            if payload_len > MAX_VIP_ATOD_PAYLOAD_BYTES {
+                return Err(format!(
+                    "VIP ATOD payload length {payload_len} exceeds {MAX_VIP_ATOD_PAYLOAD_BYTES} bytes"
+                ));
+            }
+            for (i, slot) in payload.iter_mut().take(payload_len).enumerate() {
+                *slot = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16)
+                    .map_err(|_| format!("invalid hex byte in '{hex_pay}'"))?;
+            }
+        }
+
+        let clamped_ms = interval_ms
+            .unwrap_or(DEFAULT_VIP_ATOD_POLL_INTERVAL_MS)
+            .clamp(MIN_VIP_ATOD_POLL_INTERVAL_MS, MAX_VIP_ATOD_POLL_INTERVAL_MS);
+        Ok(Self {
+            msg_id,
+            payload,
+            payload_len: payload_len as u8,
+            interval_ms: clamped_ms,
+        })
+    }
+
+    pub fn payload_bytes(&self) -> &[u8] {
+        &self.payload[..usize::from(self.payload_len)]
+    }
+
+    pub fn to_vip_message(self) -> VipMessage {
+        VipMessage {
+            msg_id: self.msg_id,
+            payload: self.payload_bytes().to_vec(),
+        }
+    }
+
+    /// Returns `true` only once VIP handshake hello is observed, the VIP TX queue has headroom
+    /// (`< 8` messages so `0x0030` HB / `MSG_POWER_HOLD` / camera power are never starved),
+    /// and the configured poll cadence has elapsed.
+    pub fn is_poll_due(
+        &self,
+        now_ms: u64,
+        last_poll_ms: Option<u64>,
+        vip_hello_seen: bool,
+        tx_queue_len: usize,
+    ) -> bool {
+        if !vip_hello_seen || tx_queue_len >= MAX_VIP_TX_QUEUE_FOR_ATOD_POLL {
+            return false;
+        }
+        match last_poll_ms {
+            None => true,
+            Some(prev) => now_ms.saturating_sub(prev) >= self.interval_ms,
+        }
+    }
+}
+
 /// Strictly opt-in configuration for [`PostDriveRuntime`].
 #[derive(Debug, Clone)]
 pub struct PostDriveDaemonConfig {
@@ -201,6 +313,9 @@ pub struct PostDriveDaemonConfig {
     pub atod_calibration: Option<AtodCalibration>,
     /// Optional validated Home Wi-Fi STA + Ed25519 OTA profile.
     pub profile: Option<PostDriveSyncProfile>,
+    /// Strictly opt-in active VIP ATOD TX poll (`--vip-atod-poll` / `GREENLIGHT_VIP_ATOD_POLL`).
+    /// Usable both with `--enable-postdrive-sync` and standalone during bench calibration sweeps.
+    pub vip_atod_poll: Option<VipAtodPollConfig>,
     /// Sanitized power-hold policy (`restore_brightness >= 1_500`).
     pub policy: PostDrivePolicy,
     /// Path to the `0600` temporary `wpa_supplicant.conf` file (zeroized & unlinked on teardown).
@@ -217,6 +332,7 @@ impl Default for PostDriveDaemonConfig {
             profile_path: None,
             atod_calibration: None,
             profile: None,
+            vip_atod_poll: None,
             policy: sanitize_daemon_policy(PostDrivePolicy {
                 restore_brightness: DEFAULT_RESTORE_BRIGHTNESS,
                 ..PostDrivePolicy::default()
@@ -281,10 +397,27 @@ impl PostDriveDaemonConfig {
     }
 
     fn parse_flags_with_env<F: Fn(&str) -> Option<String>>(args: &[String], get_env: F) -> Self {
+        let poll_interval_ms = cli_flag_value(args, "--vip-atod-poll-ms")
+            .or_else(|| get_env("GREENLIGHT_VIP_ATOD_POLL_MS"))
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let vip_atod_poll = cli_flag_value(args, "--vip-atod-poll")
+            .or_else(|| get_env("GREENLIGHT_VIP_ATOD_POLL"))
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|spec| match VipAtodPollConfig::parse_spec(&spec, poll_interval_ms) {
+                Ok(cfg) => Some(cfg),
+                Err(e) => {
+                    eprintln!("VIP_ATOD_POLL_CONFIG_WARN: {e} (ignoring invalid ATOD poll spec)");
+                    None
+                }
+            });
+
         let enabled = args.iter().any(|a| a == "--enable-postdrive-sync")
             || env_truthy_lookup(&get_env, "GREENLIGHT_ENABLE_POSTDRIVE_SYNC");
         if !enabled {
-            return Self::default();
+            return Self {
+                vip_atod_poll,
+                ..Self::default()
+            };
         }
 
         // Accept `--atod-calibration`, `GREENLIGHT_ATOD_CALIBRATION_PATH`, and `#3`-harmonized
@@ -305,6 +438,7 @@ impl PostDriveDaemonConfig {
             enabled: true,
             atod_calibration_path,
             profile_path: Some(profile_path),
+            vip_atod_poll,
             ..Self::default()
         }
     }
@@ -2314,5 +2448,97 @@ mod tests {
             assert!(sleep_eff.enter_powerdown_sleep);
             assert!(log.ops.lock().unwrap().iter().any(|s| s == "dhcp:wlan0"));
         }
+    }
+
+    #[test]
+    fn vip_atod_poll_config_enforces_allowlist_payload_bounds_cadence_and_standalone_opt_in() {
+        // 1. Default OFF (v1.0 zero extra VIP TX frames)
+        let def = PostDriveDaemonConfig::parse_flags_with_env(&["greenlightd".into()], |_| None);
+        assert!(!def.enabled);
+        assert!(def.vip_atod_poll.is_none());
+
+        // 2. Allowlisted 0x0080 (empty payload) & 0x0082 (with hex payload) + interval clamping
+        let p1 = VipAtodPollConfig::parse_spec("0x0080", None).unwrap();
+        assert_eq!(p1.msg_id, MSG_ATOD_REQUEST_1);
+        assert_eq!(p1.payload_bytes(), &[] as &[u8]);
+        assert_eq!(p1.interval_ms, DEFAULT_VIP_ATOD_POLL_INTERVAL_MS);
+        assert_eq!(p1.to_vip_message(), VipMessage::empty(MSG_ATOD_REQUEST_1));
+
+        let p2 = VipAtodPollConfig::parse_spec("0x0082:01aF", Some(100)).unwrap();
+        assert_eq!(p2.msg_id, MSG_ATOD_REQUEST_2);
+        assert_eq!(p2.payload_bytes(), &[0x01, 0xaf]);
+        assert_eq!(p2.interval_ms, MIN_VIP_ATOD_POLL_INTERVAL_MS);
+        assert_eq!(
+            p2.to_vip_message(),
+            VipMessage {
+                msg_id: MSG_ATOD_REQUEST_2,
+                payload: vec![0x01, 0xaf]
+            }
+        );
+
+        let p3 = VipAtodPollConfig::parse_spec("0x0080:00", Some(999_999)).unwrap();
+        assert_eq!(p3.interval_ms, MAX_VIP_ATOD_POLL_INTERVAL_MS);
+
+        // 3. Fail-closed allowlist rejects dangerous/reserved/RX-only MsgIDs & bad payloads
+        for bad in [
+            "0x0037",                                    // VIP self-reset
+            "0x0048",                                    // Emergency
+            "0x0051",                                    // Powerdown ready
+            "0x0081",                                    // RX-only ATOD response 1
+            "0x0083",                                    // RX-only ATOD response 2
+            "0x020a",                                    // Boot fail
+            "0080",                                      // missing 0x prefix
+            "0x0080:abc",                                // odd hex length
+            "0x0080:zz",                                 // non-hex
+            "0x0080:00112233445566778899aabbccddeeff00", // 17 bytes > 16 cap
+        ] {
+            assert!(
+                VipAtodPollConfig::parse_spec(bad, None).is_err(),
+                "expected fail-closed rejection for '{bad}'"
+            );
+        }
+
+        // 4. Cadence & safety gating: waits for vip_hello_seen & TX queue headroom (< 8)
+        assert!(!p1.is_poll_due(1_000, None, false, 0));
+        assert!(!p1.is_poll_due(1_000, None, true, 8));
+        assert!(p1.is_poll_due(1_000, None, true, 0));
+        assert!(!p1.is_poll_due(2_999, Some(1_000), true, 0));
+        assert!(p1.is_poll_due(3_000, Some(1_000), true, 7));
+
+        // 5. Standalone bench opt-in via CLI/env works even when --enable-postdrive-sync is OFF
+        let bench = PostDriveDaemonConfig::parse_flags_with_env(
+            &[
+                "greenlightd".into(),
+                "--cmu".into(),
+                "--vip-atod-poll".into(),
+                "0x0080:01".into(),
+                "--vip-atod-poll-ms".into(),
+                "1500".into(),
+            ],
+            |_| None,
+        );
+        assert!(!bench.enabled);
+        let poll = bench.vip_atod_poll.expect("standalone ATOD poll active");
+        assert_eq!(poll.msg_id, MSG_ATOD_REQUEST_1);
+        assert_eq!(poll.payload_bytes(), &[0x01]);
+        assert_eq!(poll.interval_ms, 1_500);
+
+        // Env fallback + invalid spec fails closed to None
+        let env_ok = PostDriveDaemonConfig::parse_flags_with_env(
+            &["greenlightd".into()],
+            |k| match k {
+                "GREENLIGHT_VIP_ATOD_POLL" => Some("0x0082".into()),
+                "GREENLIGHT_VIP_ATOD_POLL_MS" => Some("2500".into()),
+                _ => None,
+            },
+        );
+        assert_eq!(env_ok.vip_atod_poll.unwrap().msg_id, MSG_ATOD_REQUEST_2);
+        assert_eq!(env_ok.vip_atod_poll.unwrap().interval_ms, 2_500);
+
+        let env_bad = PostDriveDaemonConfig::parse_flags_with_env(
+            &["greenlightd".into()],
+            |k| (k == "GREENLIGHT_VIP_ATOD_POLL").then(|| "0x0051".into()),
+        );
+        assert!(env_bad.vip_atod_poll.is_none());
     }
 }

@@ -606,6 +606,7 @@ fn run_daemon_vip_loop(
     );
     let started = Instant::now();
     let mut last_hb = Instant::now();
+    let mut last_atod_poll_ms: Option<u64> = None;
     let mut wdi = WdiTracker::new();
     let mut last_log = Instant::now();
     let mut acc_off_since: Option<Instant> = args.seed_vip_acc_off.then(Instant::now);
@@ -613,6 +614,15 @@ fn run_daemon_vip_loop(
     let mut bookmark_hold_start: Option<(CarKey, Instant)> = None;
     let mut irq_count: u64 = 0;
     let mut tx_data_count: u64 = 0;
+
+    if let Some(ref poll_cfg) = args.postdrive_cfg.vip_atod_poll {
+        println!(
+            "VIP_ATOD_POLL_ENABLED: msg_id=0x{:04x} payload={:02x?} interval_ms={}",
+            poll_cfg.msg_id,
+            poll_cfg.payload_bytes(),
+            poll_cfg.interval_ms
+        );
+    }
 
     println!(
         "VIP_LOOP_START: spidev={} wdi_gpio={} speed={}Hz mode={}",
@@ -1011,6 +1021,19 @@ fn run_daemon_vip_loop(
         if last_hb.elapsed() >= Duration::from_millis(900) {
             state.enqueue_heartbeat();
             last_hb = Instant::now();
+        }
+
+        if let Some(ref poll_cfg) = args.postdrive_cfg.vip_atod_poll {
+            let now_ms = started.elapsed().as_millis() as u64;
+            if poll_cfg.is_poll_due(
+                now_ms,
+                last_atod_poll_ms,
+                state.vip_hello_seen,
+                state.tx_queue_len(),
+            ) {
+                state.enqueue(poll_cfg.to_vip_message());
+                last_atod_poll_ms = Some(now_ms);
+            }
         }
 
         if last_log.elapsed() >= Duration::from_secs(2) {

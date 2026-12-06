@@ -514,12 +514,119 @@ _link_tree_merge() {
     done
 }
 
+_is_safe_manifest_relpath() {
+    case "$1" in
+        ""|/*|*/|.|..|./*|*/.|*/./*|../*|*/..|*/../*|*//*) return 1 ;;
+        *[!A-Za-z0-9._/+-]*) return 1 ;;
+    esac
+    case "$1" in
+        usr/bin/*|usr/sbin/*|usr/lib/*|usr/share/*|lib/*|etc/ssl/certs/ca-certificates.crt)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+_is_safe_manifest_basename() {
+    case "$1" in
+        ""|.|..|*/*|*[!A-Za-z0-9._+-]*) return 1 ;;
+    esac
+    return 0
+}
+
+# Verify no component along relative path $2 under root $1 is a symlink.
+_has_no_symlink_ancestors() {
+    anc_root="${1%/}"
+    anc_rest="$2"
+    anc_cur="$anc_root"
+    while [ -n "$anc_rest" ]; do
+        case "$anc_rest" in
+            */*)
+                anc_part="${anc_rest%%/*}"
+                anc_rest="${anc_rest#*/}"
+                ;;
+            *)
+                anc_part="$anc_rest"
+                anc_rest=""
+                ;;
+        esac
+        anc_cur="${anc_cur}/${anc_part}"
+        if [ -L "$anc_cur" ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# Issue #4 real-silicon fix: materialize --with-postdrive-sta binaries, xtables plugins,
+# transitive shared libs, udhcpc hook, and ca-certificates.crt from GL_SYS_A/B into RAM root
+# BEFORE _link_tree_merge so the Mazda Gen-1 0.486 s ACC-OFF USB/SD rail drop never causes
+# demand-paged SIGBUS. Strictly opt-in (no-op when postdrive-sta.manifest is absent).
+materialize_postdrive_sta_to_ram() {
+    m_sys_root="${1%/}"
+    m_target_root="${2:-/}"
+    m_target_root="${m_target_root%/}"
+    m_manifest="${m_sys_root}/etc/greenlight/postdrive-sta.manifest"
+
+    [ -f "$m_manifest" ] && [ ! -L "$m_manifest" ] || return 0
+    _has_no_symlink_ancestors "$m_sys_root" "etc/greenlight/postdrive-sta.manifest" || return 0
+
+    while IFS=' ' read -r m_kind m_rel m_arg3 m_arg4 || [ -n "$m_kind" ]; do
+        case "$m_kind" in
+            ""|\#*) continue ;;
+        esac
+        [ -z "$m_arg4" ] || continue
+        _is_safe_manifest_relpath "$m_rel" || continue
+
+        m_dst="${m_target_root}/${m_rel}"
+        m_dst_dir=$(dirname "$m_dst")
+        case "$m_rel" in
+            */*) m_parent_rel="${m_rel%/*}" ;;
+            *)   m_parent_rel="" ;;
+        esac
+
+        case "$m_kind" in
+            F)
+                [ -z "$m_arg3" ] || continue
+                m_src="${m_sys_root}/${m_rel}"
+                [ -f "$m_src" ] && [ ! -L "$m_src" ] || continue
+                _has_no_symlink_ancestors "$m_sys_root" "$m_rel" || continue
+                [ ! -e "$m_dst" ] && [ ! -L "$m_dst" ] || continue
+                if [ -n "$m_parent_rel" ]; then
+                    _has_no_symlink_ancestors "$m_target_root" "$m_parent_rel" || continue
+                fi
+                mkdir -p "$m_dst_dir" || continue
+                if cp "$m_src" "$m_dst"; then
+                    if [ -x "$m_src" ]; then
+                        chmod 755 "$m_dst"
+                    else
+                        chmod 644 "$m_dst"
+                    fi
+                fi
+                ;;
+            L)
+                _is_safe_manifest_basename "$m_arg3" || continue
+                [ ! -e "$m_dst" ] && [ ! -L "$m_dst" ] || continue
+                if [ -n "$m_parent_rel" ]; then
+                    _has_no_symlink_ancestors "$m_target_root" "$m_parent_rel" || continue
+                fi
+                mkdir -p "$m_dst_dir" || continue
+                ln -s "$m_arg3" "$m_dst"
+                ;;
+        esac
+    done < "$m_manifest"
+}
+
 # Link only approved read-only runtime directories from mounted GL_SYS_A/B into target root.
 # Usage: link_sysroot_overlay /mnt/sys /
 link_sysroot_overlay() {
     sys_root="$1"
     target_root="${2:-/}"
     target_root="${target_root%/}"
+
+    # Issue #4: Materialize opt-in post-drive STA runtime into RAM BEFORE symlinking /mnt/sys
+    # so ACC-OFF USB/SD rail drop (+0.486 s) never causes SIGBUS on demand-paged binaries/libs.
+    materialize_postdrive_sta_to_ram "$sys_root" "$target_root"
 
     for rel in usr/bin usr/sbin usr/libexec usr/lib usr/share lib etc/dbus-1 etc/greenlight; do
         if [ -d "$sys_root/$rel" ]; then
