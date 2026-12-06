@@ -1,10 +1,11 @@
 //! AAP H.264 `800×480 @ 60 fps` Video Sink & `greenlight-vpu` (CODA960 / `video_ipc`) Contract.
 //!
 //! Decodes AAP Media channel (`CH_VIDEO = 3`) setup, start/stop, video focus, and H.264
-//! Annex-B payloads, tracks SPS/PPS codec configuration for instant IDR recovery on focus
-//! switches, enforces low-latency `MediaAck` flow control, and ships `VpuPipeVideoSink<W>`
-//! emitting the exact `[u32_le len][Annex-B NAL bytes]` framing read by
-//! `tools/greenlight-vpu/greenlight_vpu.cpp` (`CODA960` DMABUF -> `/run/greenlight/video.sock`).
+//! Annex-B payloads, tracks SPS and PPS codec parameters independently for instant IDR
+//! recovery on focus switches, gates all `VideoSink` writes strictly on `VideoFocusMode::Projected`
+//! (never corrupting CODA960 during CarPlay or FMVSS 111 Reverse!), enforces low-latency
+//! `MediaAck` flow control, and ships `VpuPipeVideoSink<W>` emitting the exact
+//! `[u32_le len][Annex-B NAL bytes]` framing read by `tools/greenlight-vpu/greenlight_vpu.cpp`.
 
 use crate::proto::{ProtoError, ProtoReader, ProtoWriter};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,8 @@ pub const MEDIA_VIDEO_FOCUS_NOTIFICATION: u16 = 0x8008;
 /// Default maximum unacknowledged frames advertised in `MediaSetupResponse`.
 /// Keeping `max_unacked = 2` minimizes CODA960 pipeline latency while absorbing Wi-Fi jitter.
 pub const DEFAULT_VIDEO_MAX_UNACKED: u32 = 2;
+/// Hard per-parameter-set bound for cached SPS / PPS NAL buffers (`2 KiB` each).
+pub const MAX_CODEC_PARAM_BYTES: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u32)]
@@ -54,10 +57,12 @@ pub struct H264NalInfo {
     pub has_sps: bool,
     pub has_pps: bool,
     pub has_idr: bool,
+    /// True if payload contains any VCL video slice (`nal_type == 1` non-IDR or `nal_type == 5` IDR).
+    pub has_vcl: bool,
     pub nal_count: usize,
 }
 
-/// Scan an Annex-B H.264 buffer (`00 00 01` or `00 00 00 01` start codes) for SPS/PPS/IDR.
+/// Scan an Annex-B H.264 buffer (`00 00 01` or `00 00 00 01` start codes) for SPS/PPS/IDR/VCL.
 pub fn inspect_h264_annex_b(data: &[u8]) -> H264NalInfo {
     let mut info = H264NalInfo::default();
     let mut i = 0usize;
@@ -80,9 +85,13 @@ pub fn inspect_h264_annex_b(data: &[u8]) -> H264NalInfo {
             let nal_type = data[nal_idx] & 0x1F;
             info.nal_count += 1;
             match nal_type {
+                1 => info.has_vcl = true,
+                5 => {
+                    info.has_idr = true;
+                    info.has_vcl = true;
+                }
                 7 => info.has_sps = true,
                 8 => info.has_pps = true,
-                5 => info.has_idr = true,
                 _ => {}
             }
         }
@@ -91,11 +100,9 @@ pub fn inspect_h264_annex_b(data: &[u8]) -> H264NalInfo {
     info
 }
 
-/// Extract all H.264 Annex-B SPS (`nal_type == 7`) and PPS (`nal_type == 8`) NAL units
-/// (preserving their original 3-byte or 4-byte Annex-B start codes) from an access unit.
-/// Ensures CODA960 SPS/PPS re-injection works even when Android phones bundle SPS+PPS+IDR
-/// into a single `MEDIA_DATA_WITH_TIMESTAMP` frame instead of a separate config packet.
-pub fn extract_sps_pps_annex_b(data: &[u8]) -> Vec<u8> {
+/// Extract Annex-B SPS (`nal_type == 7`) and PPS (`nal_type == 8`) NAL units separately
+/// (preserving original 3-byte or 4-byte start codes), each capped at `MAX_CODEC_PARAM_BYTES`.
+pub fn extract_sps_and_pps_annex_b(data: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut starts: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
     while i + 3 < data.len() {
@@ -115,17 +122,32 @@ pub fn extract_sps_pps_annex_b(data: &[u8]) -> Vec<u8> {
         }
     }
 
-    let mut out = Vec::new();
+    let mut sps = Vec::new();
+    let mut pps = Vec::new();
     for (idx, &(sc_start, nal_start)) in starts.iter().enumerate() {
         if nal_start >= data.len() {
             continue;
         }
         let nal_end = starts.get(idx + 1).map_or(data.len(), |&(next, _)| next);
+        let slice = &data[sc_start..nal_end];
         let nal_type = data[nal_start] & 0x1F;
-        if nal_type == 7 || nal_type == 8 {
-            out.extend_from_slice(&data[sc_start..nal_end]);
+        if nal_type == 7 && slice.len() <= MAX_CODEC_PARAM_BYTES {
+            sps.clear();
+            sps.extend_from_slice(slice);
+        } else if nal_type == 8 && slice.len() <= MAX_CODEC_PARAM_BYTES {
+            pps.clear();
+            pps.extend_from_slice(slice);
         }
     }
+    (sps, pps)
+}
+
+/// Extract concatenated H.264 Annex-B SPS + PPS NAL units from an access unit.
+pub fn extract_sps_pps_annex_b(data: &[u8]) -> Vec<u8> {
+    let (sps, pps) = extract_sps_and_pps_annex_b(data);
+    let mut out = Vec::with_capacity(sps.len() + pps.len());
+    out.extend_from_slice(&sps);
+    out.extend_from_slice(&pps);
     out
 }
 
@@ -185,9 +207,9 @@ impl<W: Write + Send> VpuPipeVideoSink<W> {
         self.config_packets
     }
 
-    fn write_vpu_packet(&mut self, payload: &[u8]) -> io::Result<()> {
+    fn write_vpu_packet(&mut self, payload: &[u8]) -> io::Result<bool> {
         if payload.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let len = u32::try_from(payload.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "H.264 packet > 4 GiB"))?;
@@ -195,14 +217,16 @@ impl<W: Write + Send> VpuPipeVideoSink<W> {
         self.writer.write_all(payload)?;
         self.writer.flush()?;
         self.bytes_written += payload.len() as u64;
-        Ok(())
+        Ok(true)
     }
 }
 
 impl<W: Write + Send> VideoSink for VpuPipeVideoSink<W> {
     fn on_codec_config(&mut self, sps_pps: &[u8]) -> io::Result<()> {
-        self.config_packets += 1;
-        self.write_vpu_packet(sps_pps)
+        if self.write_vpu_packet(sps_pps)? {
+            self.config_packets += 1;
+        }
+        Ok(())
     }
 
     fn on_video_frame(
@@ -211,8 +235,10 @@ impl<W: Write + Send> VideoSink for VpuPipeVideoSink<W> {
         annex_b: &[u8],
         _nal: H264NalInfo,
     ) -> io::Result<()> {
-        self.frames_written += 1;
-        self.write_vpu_packet(annex_b)
+        if self.write_vpu_packet(annex_b)? {
+            self.frames_written += 1;
+        }
+        Ok(())
     }
 }
 
@@ -224,38 +250,68 @@ pub struct VideoTxMessage {
 }
 
 /// AAP `CH_VIDEO` stream & flow-control state machine.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AaVideoChannel {
     pub session_id: i32,
     pub config_index: u32,
     pub streaming: bool,
-    pub focus: Option<VideoFocusMode>,
+    /// Always explicitly initialized (`Native` by default — NEVER defaults to `Projected`
+    /// so connecting while Reverse or CarPlay is active can never steal the display/VPU!).
+    pub focus: VideoFocusMode,
     pub max_unacked: u32,
     pub frames_received: u64,
     pub idr_frames_received: u64,
-    cached_sps_pps: Vec<u8>,
+    cached_sps: Vec<u8>,
+    cached_pps: Vec<u8>,
     needs_sps_reinject: bool,
+}
+
+impl Default for AaVideoChannel {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AaVideoChannel {
     pub fn new() -> Self {
         Self {
+            session_id: 0,
+            config_index: 0,
+            streaming: false,
+            focus: VideoFocusMode::Native,
             max_unacked: DEFAULT_VIDEO_MAX_UNACKED,
-            ..Self::default()
+            frames_received: 0,
+            idr_frames_received: 0,
+            cached_sps: Vec::new(),
+            cached_pps: Vec::new(),
+            needs_sps_reinject: false,
         }
     }
 
-    pub fn cached_sps_pps(&self) -> &[u8] {
-        &self.cached_sps_pps
+    pub fn has_cached_params(&self) -> bool {
+        !self.cached_sps.is_empty() || !self.cached_pps.is_empty()
+    }
+
+    /// Concatenated cached SPS + PPS Annex-B parameter sets (capped at `<= 4 KiB`).
+    pub fn cached_sps_pps(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.cached_sps.len() + self.cached_pps.len());
+        out.extend_from_slice(&self.cached_sps);
+        out.extend_from_slice(&self.cached_pps);
+        out
     }
 
     /// Build an unsolicited `VideoFocusNotification` (`0x8008`) for instant focus switching
     /// (`Projected` on AA focus, `Native` on CarPlay/Home swap, `NativeTransient` on Reverse).
-    pub fn set_focus(&mut self, mode: VideoFocusMode, unsolicited: bool, sink: &mut dyn VideoSink) -> VideoTxMessage {
+    pub fn set_focus(
+        &mut self,
+        mode: VideoFocusMode,
+        unsolicited: bool,
+        sink: &mut dyn VideoSink,
+    ) -> VideoTxMessage {
         let prev = self.focus;
-        self.focus = Some(mode);
-        if mode == VideoFocusMode::Projected && prev != Some(VideoFocusMode::Projected) {
-            self.needs_sps_reinject = !self.cached_sps_pps.is_empty();
+        self.focus = mode;
+        if mode == VideoFocusMode::Projected && prev != VideoFocusMode::Projected {
+            self.needs_sps_reinject = self.has_cached_params();
         }
         sink.on_focus_changed(mode);
         VideoTxMessage {
@@ -264,8 +320,22 @@ impl AaVideoChannel {
         }
     }
 
+    fn update_cached_params(&mut self, annex_b: &[u8]) {
+        let (sps, pps) = extract_sps_and_pps_annex_b(annex_b);
+        if !sps.is_empty() {
+            self.cached_sps = sps;
+        }
+        if !pps.is_empty() {
+            self.cached_pps = pps;
+        }
+    }
+
     /// Process an incoming `CH_VIDEO` message and return any immediate reply (`SetupResponse`,
     /// `VideoFocusNotification`, or `MediaAck`).
+    ///
+    /// Writes to `sink` (`VpuPipeVideoSink` / CODA960) ONLY when `self.focus == VideoFocusMode::Projected`.
+    /// While backgrounded (`Native` / `NativeTransient`), SPS/PPS remain cached and `MediaAck`
+    /// credits continue flowing so warm sessions never drop or corrupt another provider's VPU!
     pub fn on_message(
         &mut self,
         msg_type: u16,
@@ -273,20 +343,17 @@ impl AaVideoChannel {
         sink: &mut dyn VideoSink,
     ) -> Result<Option<VideoTxMessage>, io::Error> {
         match msg_type {
-            MEDIA_SETUP_REQUEST => {
-                // Reply READY (status = 2) with config index 0 and low-latency max_unacked
-                Ok(Some(VideoTxMessage {
-                    msg_type: MEDIA_SETUP_RESPONSE,
-                    payload: encode_media_setup_response(2, self.max_unacked, 0),
-                }))
-            }
+            MEDIA_SETUP_REQUEST => Ok(Some(VideoTxMessage {
+                msg_type: MEDIA_SETUP_RESPONSE,
+                payload: encode_media_setup_response(2, self.max_unacked, 0),
+            })),
             MEDIA_START_INDICATION => {
                 let (sid, cfg_idx) = decode_media_start(payload)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 self.session_id = sid;
                 self.config_index = cfg_idx;
                 self.streaming = true;
-                self.needs_sps_reinject = !self.cached_sps_pps.is_empty();
+                self.needs_sps_reinject = self.has_cached_params();
                 Ok(None)
             }
             MEDIA_STOP_INDICATION => {
@@ -295,10 +362,10 @@ impl AaVideoChannel {
                 Ok(None)
             }
             MEDIA_VIDEO_FOCUS_REQUEST => {
-                let mode = self.focus.unwrap_or(VideoFocusMode::Projected);
+                // Reply strictly with our current authority-owned focus (never default to Projected!).
                 Ok(Some(VideoTxMessage {
                     msg_type: MEDIA_VIDEO_FOCUS_NOTIFICATION,
-                    payload: encode_video_focus_notification(mode, false),
+                    payload: encode_video_focus_notification(self.focus, false),
                 }))
             }
             MEDIA_DATA_WITH_TIMESTAMP | MEDIA_DATA => {
@@ -316,38 +383,40 @@ impl AaVideoChannel {
                 };
 
                 let nal = inspect_h264_annex_b(annex_b);
-                let is_config_only = (nal.has_sps || nal.has_pps) && !nal.has_idr && nal.nal_count <= 2;
-
                 if nal.has_sps || nal.has_pps {
+                    self.update_cached_params(annex_b);
+                }
+
+                let is_config_only = !nal.has_vcl && (nal.has_sps || nal.has_pps);
+                let is_projected = self.focus == VideoFocusMode::Projected;
+
+                if is_projected {
                     if is_config_only {
-                        self.cached_sps_pps.clear();
-                        self.cached_sps_pps.extend_from_slice(annex_b);
                         self.needs_sps_reinject = false;
                         sink.on_codec_config(annex_b)?;
-                    } else {
-                        // Combined SPS+PPS+IDR access unit — extract & cache SPS/PPS for
-                        // seamless CODA960 recovery across subsequent CarPlay/Reverse swaps.
-                        let extracted = extract_sps_pps_annex_b(annex_b);
-                        if !extracted.is_empty() {
-                            self.cached_sps_pps = extracted;
-                        }
+                    } else if nal.has_sps || nal.has_pps {
+                        // Combined SPS/PPS + VCL frame — already carries fresh params
                         self.needs_sps_reinject = false;
                         self.frames_received += 1;
                         if nal.has_idr {
                             self.idr_frames_received += 1;
                         }
                         sink.on_video_frame(ts_us, annex_b, nal)?;
+                    } else {
+                        if self.needs_sps_reinject && self.has_cached_params() {
+                            let cfg = self.cached_sps_pps();
+                            sink.on_codec_config(&cfg)?;
+                            self.needs_sps_reinject = false;
+                        }
+                        self.frames_received += 1;
+                        if nal.has_idr {
+                            self.idr_frames_received += 1;
+                        }
+                        sink.on_video_frame(ts_us, annex_b, nal)?;
                     }
-                } else {
-                    if self.needs_sps_reinject && !self.cached_sps_pps.is_empty() {
-                        sink.on_codec_config(&self.cached_sps_pps)?;
-                        self.needs_sps_reinject = false;
-                    }
-                    self.frames_received += 1;
-                    if nal.has_idr {
-                        self.idr_frames_received += 1;
-                    }
-                    sink.on_video_frame(ts_us, annex_b, nal)?;
+                } else if self.has_cached_params() {
+                    // While backgrounded or in Reverse, never write to CODA960 — ensure re-inject on resume!
+                    self.needs_sps_reinject = true;
                 }
 
                 Ok(Some(VideoTxMessage {

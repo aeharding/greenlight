@@ -40,19 +40,28 @@ pub fn check_system_clock_for_tls() -> Result<u64, String> {
 }
 
 /// Apply Mazda Gen-1 low-latency TCP options (`TCP_NODELAY=1`, `SO_RCVBUF=256 KiB`).
+///
+/// Daemon callers integrating a live TCP `:5277` socket should also set non-blocking mode
+/// (`set_nonblocking(true)`) or explicit read/write timeouts and suppress `SIGPIPE`
+/// (`MSG_NOSIGNAL` / `SIG_IGN`) so abrupt peer Wi-Fi drops never stall or kill `greenlightd`.
 pub fn configure_aap_tcp_stream(stream: &TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
     #[cfg(target_os = "linux")]
-    unsafe {
+    {
         use std::os::unix::io::AsRawFd;
         let sz: libc::c_int = AAP_TCP_RCVBUF_BYTES as libc::c_int;
-        let _ = libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &sz as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
+        let rc = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &sz as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
 }

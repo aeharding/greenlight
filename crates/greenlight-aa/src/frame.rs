@@ -10,6 +10,13 @@
 //! - Bytes 2..4: `frame_len: u16 BE` (byte length of THIS frame's wire payload, after any TLS wrap)
 //! - Bytes 4..8 (ONLY when `FIRST && !LAST`): `total_len: u32 BE` (total unencrypted logical size)
 //! - Payload bytes: `[u16 BE msg_type][message body...]` (encrypted if `FLAG_ENCRYPTED` is set)
+//!
+//! Embedded 1 GiB CMU memory & security invariants enforced directly inside `AapDeframer`:
+//! - Hard caps on `rx_buf` (`128 KiB`), concurrent partials (`10`), aggregate partial bytes (`2 MiB`),
+//!   pre-TLS message size (`64 KiB`, channel `0` plaintext only), and fragments per message (`128`).
+//! - Post-TLS enforcement rejecting plaintext frames/fragments before decryption or partial insertion.
+//! - Rejects `0`-byte continuation frames, duplicate `FIRST` frames, mismatched encryption/control
+//!   flags, and `expected_total != actual_len` truncation/oversize attacks.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -22,17 +29,52 @@ pub const FLAG_ENCRYPTED: u8 = 0x08;
 
 /// Standard AAP maximum unfragmented logical chunk size per frame (16 KiB).
 pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024;
-/// Hard cap on a single reassembled AAP logical message (1 MiB, prevents OOM from corrupt frames).
+/// Hard cap on a single reassembled AAP logical message (1 MiB).
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Maximum encrypted single-frame length on the wire (16 KiB + generous TLS record overhead).
 pub const MAX_WIRE_FRAME_LEN: usize = MAX_FRAME_PAYLOAD + 2048;
+/// Hard cap on unread streaming receive buffer bytes (128 KiB).
+pub const MAX_RX_BUF_BYTES: usize = 128 * 1024;
+/// Hard cap on concurrent in-flight fragmented messages across all `(channel, is_control)` streams.
+pub const MAX_CONCURRENT_PARTIALS: usize = 10;
+/// Hard aggregate RAM cap across all active partial reassembly buffers (2 MiB).
+pub const MAX_TOTAL_PARTIAL_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum permitted logical message size before TLS authentication completes (64 KiB).
+pub const MAX_PRE_TLS_MESSAGE_BYTES: usize = 64 * 1024;
+/// Maximum fragments allowed per logical AAP message (prevents tiny-fragment CPU DoS).
+pub const MAX_FRAGMENTS_PER_MSG: usize = 128;
+
+/// Framing-level TLS policy enforced directly by `AapDeframer` before buffering partials.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TlsFramePolicy {
+    /// Raw low-level framing without session TLS restrictions (standalone framing tests).
+    #[default]
+    Unrestricted,
+    /// Pre-TLS handshake phase: ONLY channel `0`, plaintext (`!FLAG_ENCRYPTED`), `<= 64 KiB`.
+    PreTlsControlOnly,
+    /// Post-TLS authenticated session: EVERY frame MUST carry `FLAG_ENCRYPTED`.
+    PostTlsEncryptedOnly,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameError {
     FrameTooLarge(usize),
     MessageTooLarge(usize),
+    RxBufferOverflow(usize),
+    TooManyPartials(usize),
+    TooManyFragments { channel: u8, count: usize },
+    EmptyContinuation { channel: u8 },
+    DuplicateFirstFrame { channel: u8 },
     UnexpectedContinuation { channel: u8 },
     MixedFragmentEncryption { channel: u8 },
+    MixedFragmentControl { channel: u8 },
+    LengthMismatch {
+        channel: u8,
+        expected: usize,
+        actual: usize,
+    },
+    PreTlsViolation { channel: u8 },
+    PostTlsPlaintextViolation { channel: u8 },
     CipherError(String),
     ShortPayload { channel: u8, len: usize },
 }
@@ -40,8 +82,31 @@ pub enum FrameError {
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::FrameTooLarge(n) => write!(f, "AAP wire frame length {n} exceeds {MAX_WIRE_FRAME_LEN}"),
-            Self::MessageTooLarge(n) => write!(f, "AAP reassembled message {n} exceeds {MAX_MESSAGE_BYTES}"),
+            Self::FrameTooLarge(n) => {
+                write!(f, "AAP wire frame length {n} exceeds {MAX_WIRE_FRAME_LEN}")
+            }
+            Self::MessageTooLarge(n) => {
+                write!(f, "AAP reassembled message {n} exceeds limit")
+            }
+            Self::RxBufferOverflow(n) => {
+                write!(f, "AAP rx_buf ({n} B) exceeded {MAX_RX_BUF_BYTES} B cap")
+            }
+            Self::TooManyPartials(n) => {
+                write!(
+                    f,
+                    "AAP concurrent partial assemblies ({n}) exceeded {MAX_CONCURRENT_PARTIALS}"
+                )
+            }
+            Self::TooManyFragments { channel, count } => write!(
+                f,
+                "AAP channel {channel} exceeded {MAX_FRAGMENTS_PER_MSG} fragments (got {count})"
+            ),
+            Self::EmptyContinuation { channel } => {
+                write!(f, "AAP empty 0-byte continuation frame on channel {channel}")
+            }
+            Self::DuplicateFirstFrame { channel } => {
+                write!(f, "AAP duplicate FIRST frame while partial active on channel {channel}")
+            }
             Self::UnexpectedContinuation { channel } => {
                 write!(f, "AAP continuation frame on channel {channel} without prior FIRST")
             }
@@ -50,6 +115,26 @@ impl fmt::Display for FrameError {
                     f,
                     "AAP continuation frame on channel {channel} mismatched encryption flag"
                 )
+            }
+            Self::MixedFragmentControl { channel } => {
+                write!(
+                    f,
+                    "AAP continuation frame on channel {channel} mismatched control flag"
+                )
+            }
+            Self::LengthMismatch {
+                channel,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "AAP channel {channel} reassembled length mismatch (expected {expected}, got {actual})"
+            ),
+            Self::PreTlsViolation { channel } => {
+                write!(f, "AAP pre-TLS framing violation on channel {channel}")
+            }
+            Self::PostTlsPlaintextViolation { channel } => {
+                write!(f, "AAP plaintext frame rejected post-TLS on channel {channel}")
             }
             Self::CipherError(msg) => write!(f, "AAP cipher error: {msg}"),
             Self::ShortPayload { channel, len } => {
@@ -85,7 +170,7 @@ pub trait AapCipher: Send {
 }
 
 /// Loopback / simulation passthrough cipher for host unit tests and deterministic protocol replay.
-/// Completes a 1-RTT mock TLS handshake (`"MOCK_TLS_CLIENT_HELLO"` <-> `"MOCK_TLS_SERVER_HELLO"`).
+/// Completes a 1-RTT mock TLS handshake (`"GL_AA_MOCK_TLS_HELLO"` <-> `"GL_AA_MOCK_TLS_SERVER_DONE"`).
 #[derive(Debug, Default)]
 pub struct LoopbackTestCipher {
     established: bool,
@@ -153,7 +238,13 @@ pub struct AapMessage {
 }
 
 impl AapMessage {
-    pub fn new(channel: u8, is_control: bool, encrypted: bool, msg_type: u16, payload: Vec<u8>) -> Self {
+    pub fn new(
+        channel: u8,
+        is_control: bool,
+        encrypted: bool,
+        msg_type: u16,
+        payload: Vec<u8>,
+    ) -> Self {
         Self {
             channel,
             is_control,
@@ -170,14 +261,16 @@ impl AapMessage {
         cipher: Option<&mut dyn AapCipher>,
         max_chunk: usize,
     ) -> Result<Vec<u8>, FrameError> {
+        // Bound check BEFORE allocating `logical` to prevent OOM on huge payloads!
+        if self.payload.len() > MAX_MESSAGE_BYTES - 2 {
+            return Err(FrameError::MessageTooLarge(
+                self.payload.len().saturating_add(2),
+            ));
+        }
         let chunk_lim = max_chunk.clamp(16, MAX_FRAME_PAYLOAD);
         let mut logical = Vec::with_capacity(2 + self.payload.len());
         logical.extend_from_slice(&self.msg_type.to_be_bytes());
         logical.extend_from_slice(&self.payload);
-
-        if logical.len() > MAX_MESSAGE_BYTES {
-            return Err(FrameError::MessageTooLarge(logical.len()));
-        }
 
         let mut cipher = cipher;
         let total_len = logical.len();
@@ -234,31 +327,93 @@ struct PartialAssembly {
     is_control: bool,
     encrypted: bool,
     expected_total: usize,
+    fragments: usize,
     buf: Vec<u8>,
 }
 
-/// Streaming AAP binary frame parser & per-channel multi-frame reassembler.
+/// Streaming AAP binary frame parser & bounded per-`(channel, is_control)` reassembler.
 #[derive(Debug, Default)]
 pub struct AapDeframer {
     rx_buf: Vec<u8>,
-    partials: BTreeMap<u8, PartialAssembly>,
+    rx_pos: usize,
+    partials: BTreeMap<(u8, bool), PartialAssembly>,
+    total_partial_bytes: usize,
+    tls_policy: TlsFramePolicy,
 }
 
 impl AapDeframer {
     pub fn new() -> Self {
         Self {
             rx_buf: Vec::with_capacity(32 * 1024),
+            rx_pos: 0,
             partials: BTreeMap::new(),
+            total_partial_bytes: 0,
+            tls_policy: TlsFramePolicy::Unrestricted,
         }
     }
 
-    pub fn push_bytes(&mut self, bytes: &[u8]) {
+    pub fn set_tls_policy(&mut self, policy: TlsFramePolicy) {
+        if self.tls_policy != policy {
+            self.tls_policy = policy;
+            // Clear any partial fragments from a prior security phase
+            self.partials.clear();
+            self.total_partial_bytes = 0;
+        }
+    }
+
+    pub fn tls_policy(&self) -> TlsFramePolicy {
+        self.tls_policy
+    }
+
+    pub fn unread_len(&self) -> usize {
+        self.rx_buf.len().saturating_sub(self.rx_pos)
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
+        let unread = self.unread_len();
+        let new_len = unread.saturating_add(bytes.len());
+        if new_len > MAX_RX_BUF_BYTES {
+            return Err(FrameError::RxBufferOverflow(new_len));
+        }
+        if self.rx_pos > 0 && (self.rx_pos >= self.rx_buf.len() || self.rx_buf.len() + bytes.len() > MAX_RX_BUF_BYTES) {
+            self.compact_rx_buf();
+        }
         self.rx_buf.extend_from_slice(bytes);
+        Ok(())
     }
 
     pub fn clear(&mut self) {
         self.rx_buf.clear();
+        self.rx_pos = 0;
+        if self.rx_buf.capacity() > 64 * 1024 {
+            self.rx_buf.shrink_to(32 * 1024);
+        }
         self.partials.clear();
+        self.total_partial_bytes = 0;
+    }
+
+    fn compact_rx_buf(&mut self) {
+        if self.rx_pos == 0 {
+            return;
+        }
+        if self.rx_pos >= self.rx_buf.len() {
+            self.rx_buf.clear();
+            self.rx_pos = 0;
+            if self.rx_buf.capacity() > 64 * 1024 {
+                self.rx_buf.shrink_to(32 * 1024);
+            }
+        } else if self.rx_pos >= 32 * 1024 || self.rx_pos * 2 >= self.rx_buf.len() {
+            let rem = self.rx_buf.len() - self.rx_pos;
+            self.rx_buf.copy_within(self.rx_pos.., 0);
+            self.rx_buf.truncate(rem);
+            self.rx_pos = 0;
+        }
+    }
+
+    fn remove_partial(&mut self, key: (u8, bool)) -> Option<PartialAssembly> {
+        let removed = self.partials.remove(&key)?;
+        self.total_partial_bytes = self.total_partial_bytes.saturating_sub(removed.buf.len());
+        Some(removed)
     }
 
     /// Pop the next complete reassembled `AapMessage`, or `Ok(None)` if more bytes are needed.
@@ -267,14 +422,18 @@ impl AapDeframer {
         mut cipher: Option<&mut dyn AapCipher>,
     ) -> Result<Option<AapMessage>, FrameError> {
         loop {
-            if self.rx_buf.len() < 4 {
+            let avail = self.unread_len();
+            if avail < 4 {
+                self.compact_rx_buf();
                 return Ok(None);
             }
-            let channel = self.rx_buf[0];
-            let flags = self.rx_buf[1];
-            let frame_len = u16::from_be_bytes([self.rx_buf[2], self.rx_buf[3]]) as usize;
+            let base = self.rx_pos;
+            let channel = self.rx_buf[base];
+            let flags = self.rx_buf[base + 1];
+            let frame_len =
+                u16::from_be_bytes([self.rx_buf[base + 2], self.rx_buf[base + 3]]) as usize;
             if frame_len > MAX_WIRE_FRAME_LEN {
-                self.rx_buf.clear();
+                self.clear();
                 return Err(FrameError::FrameTooLarge(frame_len));
             }
             let is_first = (flags & FLAG_FIRST) != 0;
@@ -283,19 +442,26 @@ impl AapDeframer {
             let is_encrypted = (flags & FLAG_ENCRYPTED) != 0;
 
             let hdr_len = if is_first && !is_last { 8 } else { 4 };
-            if self.rx_buf.len() < hdr_len + frame_len {
+            if avail < hdr_len + frame_len {
                 return Ok(None);
             }
 
+            let max_msg_cap = match self.tls_policy {
+                TlsFramePolicy::PreTlsControlOnly => MAX_PRE_TLS_MESSAGE_BYTES,
+                TlsFramePolicy::Unrestricted | TlsFramePolicy::PostTlsEncryptedOnly => {
+                    MAX_MESSAGE_BYTES
+                }
+            };
+
             let total_len = if hdr_len == 8 {
                 let t = u32::from_be_bytes([
-                    self.rx_buf[4],
-                    self.rx_buf[5],
-                    self.rx_buf[6],
-                    self.rx_buf[7],
+                    self.rx_buf[base + 4],
+                    self.rx_buf[base + 5],
+                    self.rx_buf[base + 6],
+                    self.rx_buf[base + 7],
                 ]) as usize;
-                if t > MAX_MESSAGE_BYTES {
-                    self.rx_buf.clear();
+                if t > max_msg_cap {
+                    self.clear();
                     return Err(FrameError::MessageTooLarge(t));
                 }
                 t
@@ -303,8 +469,33 @@ impl AapDeframer {
                 frame_len
             };
 
-            let raw_payload = self.rx_buf[hdr_len..hdr_len + frame_len].to_vec();
-            self.rx_buf.drain(..hdr_len + frame_len);
+            // Enforce framing-level TLS security policy BEFORE decryption or partial buffering!
+            match self.tls_policy {
+                TlsFramePolicy::PreTlsControlOnly => {
+                    if channel != 0 || is_encrypted || !is_control || frame_len > max_msg_cap {
+                        self.rx_pos += hdr_len + frame_len;
+                        self.compact_rx_buf();
+                        return Err(FrameError::PreTlsViolation { channel });
+                    }
+                }
+                TlsFramePolicy::PostTlsEncryptedOnly => {
+                    if !is_encrypted {
+                        self.rx_pos += hdr_len + frame_len;
+                        self.compact_rx_buf();
+                        return Err(FrameError::PostTlsPlaintextViolation { channel });
+                    }
+                }
+                TlsFramePolicy::Unrestricted => {}
+            }
+
+            let raw_payload = self.rx_buf[base + hdr_len..base + hdr_len + frame_len].to_vec();
+            self.rx_pos += hdr_len + frame_len;
+            self.compact_rx_buf();
+
+            if !is_first && raw_payload.is_empty() {
+                self.remove_partial((channel, is_control));
+                return Err(FrameError::EmptyContinuation { channel });
+            }
 
             let plain = if is_encrypted {
                 let c = cipher.as_deref_mut().ok_or_else(|| {
@@ -315,39 +506,123 @@ impl AapDeframer {
                 raw_payload
             };
 
+            let key = (channel, is_control);
+
             if is_first && is_last {
-                // Single unfragmented frame — clear any stale partial on this channel
-                self.partials.remove(&channel);
+                if self.partials.contains_key(&key) {
+                    self.remove_partial(key);
+                    return Err(FrameError::DuplicateFirstFrame { channel });
+                }
+                if plain.len() > max_msg_cap {
+                    return Err(FrameError::MessageTooLarge(plain.len()));
+                }
                 return Self::finish_message(channel, is_control, is_encrypted, plain).map(Some);
             } else if is_first {
+                if self.partials.contains_key(&key) {
+                    self.remove_partial(key);
+                    return Err(FrameError::DuplicateFirstFrame { channel });
+                }
+                if self.partials.len() >= MAX_CONCURRENT_PARTIALS {
+                    return Err(FrameError::TooManyPartials(self.partials.len() + 1));
+                }
+                if plain.len() > total_len || total_len > max_msg_cap {
+                    return Err(FrameError::LengthMismatch {
+                        channel,
+                        expected: total_len,
+                        actual: plain.len(),
+                    });
+                }
+                let new_total_partial = self.total_partial_bytes.saturating_add(plain.len());
+                if new_total_partial > MAX_TOTAL_PARTIAL_BYTES {
+                    return Err(FrameError::MessageTooLarge(new_total_partial));
+                }
                 let mut buf = Vec::with_capacity(total_len.min(64 * 1024));
                 buf.extend_from_slice(&plain);
+                self.total_partial_bytes = new_total_partial;
                 self.partials.insert(
-                    channel,
+                    key,
                     PartialAssembly {
                         is_control,
                         encrypted: is_encrypted,
                         expected_total: total_len,
+                        fragments: 1,
                         buf,
                     },
                 );
             } else {
-                let Some(partial) = self.partials.get_mut(&channel) else {
+                if plain.is_empty() {
+                    self.remove_partial(key);
+                    return Err(FrameError::EmptyContinuation { channel });
+                }
+                if !self.partials.contains_key(&key) {
+                    // Distinguish control-flag mismatch against an active partial on same channel
+                    if self.partials.contains_key(&(channel, !is_control)) {
+                        return Err(FrameError::MixedFragmentControl { channel });
+                    }
                     return Err(FrameError::UnexpectedContinuation { channel });
+                }
+                let (enc_mismatch, ctrl_mismatch, frag_over, msg_over, tot_over, new_len, next_frags) = {
+                    let partial = self.partials.get(&key).unwrap();
+                    let next_frags = partial.fragments.saturating_add(1);
+                    let new_len = partial.buf.len().saturating_add(plain.len());
+                    let new_tot = self.total_partial_bytes.saturating_add(plain.len());
+                    (
+                        partial.encrypted != is_encrypted,
+                        partial.is_control != is_control,
+                        next_frags > MAX_FRAGMENTS_PER_MSG,
+                        new_len > max_msg_cap || new_len > partial.expected_total,
+                        new_tot > MAX_TOTAL_PARTIAL_BYTES,
+                        new_len,
+                        next_frags,
+                    )
                 };
-                if partial.encrypted != is_encrypted {
-                    self.partials.remove(&channel);
+                if enc_mismatch {
+                    self.remove_partial(key);
                     return Err(FrameError::MixedFragmentEncryption { channel });
                 }
-                if partial.buf.len().saturating_add(plain.len()) > MAX_MESSAGE_BYTES {
-                    let over = partial.buf.len().saturating_add(plain.len());
-                    self.partials.remove(&channel);
+                if ctrl_mismatch {
+                    self.remove_partial(key);
+                    return Err(FrameError::MixedFragmentControl { channel });
+                }
+                if frag_over {
+                    self.remove_partial(key);
+                    return Err(FrameError::TooManyFragments {
+                        channel,
+                        count: next_frags,
+                    });
+                }
+                if msg_over {
+                    let expected = self.partials.get(&key).map_or(0, |p| p.expected_total);
+                    self.remove_partial(key);
+                    if new_len > max_msg_cap {
+                        return Err(FrameError::MessageTooLarge(new_len));
+                    }
+                    return Err(FrameError::LengthMismatch {
+                        channel,
+                        expected,
+                        actual: new_len,
+                    });
+                }
+                if tot_over {
+                    let over = self.total_partial_bytes.saturating_add(plain.len());
+                    self.remove_partial(key);
                     return Err(FrameError::MessageTooLarge(over));
                 }
+
+                let partial = self.partials.get_mut(&key).unwrap();
+                partial.fragments = next_frags;
                 partial.buf.extend_from_slice(&plain);
+                self.total_partial_bytes = self.total_partial_bytes.saturating_add(plain.len());
+
                 if is_last {
-                    let done = self.partials.remove(&channel).unwrap();
-                    let _ = done.expected_total;
+                    let done = self.remove_partial(key).unwrap();
+                    if done.buf.len() != done.expected_total {
+                        return Err(FrameError::LengthMismatch {
+                            channel,
+                            expected: done.expected_total,
+                            actual: done.buf.len(),
+                        });
+                    }
                     return Self::finish_message(channel, done.is_control, done.encrypted, done.buf)
                         .map(Some);
                 }

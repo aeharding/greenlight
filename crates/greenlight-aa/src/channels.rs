@@ -132,11 +132,14 @@ impl HeadUnitProfile {
     pub fn encode_service_discovery_response(&self, supported_keycodes: &[u32]) -> Vec<u8> {
         let mut w = ProtoWriter::with_capacity(512);
 
-        // Service 1: Input Source (Touchscreen 800x480 + Mazda Commander keycodes)
+        // Service 1: Input Source (Touchscreen 800x480 + optional Mazda Commander keycodes)
         w.write_message(1, |svc| {
             svc.write_uint32(1, u32::from(CH_INPUT));
             svc.write_message(3, |inp| {
                 for &kc in supported_keycodes {
+                    if !self.has_commander_knob && ((19..=23).contains(&kc) || kc == 0x0001_0001) {
+                        continue;
+                    }
                     inp.write_uint32(1, kc);
                 }
                 if self.has_touchscreen {
@@ -169,13 +172,18 @@ impl HeadUnitProfile {
             });
         });
 
-        // Service 3: H.264 800x480@60 Video Sink (CODA960 hardware decode)
+        // Service 3: H.264 Video Sink (CODA960 hardware decode)
+        let res_enum = match (self.width, self.height) {
+            (1920, 1080) => 3, // VIDEO_1920x1080
+            (1280, 720) => 2,  // VIDEO_1280x720
+            _ => 1,            // VIDEO_800x480
+        };
         w.write_message(1, |svc| {
             svc.write_uint32(1, u32::from(CH_VIDEO));
             svc.write_message(4, |sink| {
                 sink.write_uint32(1, 3); // MEDIA_CODEC_VIDEO_H264_BP
                 sink.write_message(4, |vcfg| {
-                    vcfg.write_uint32(1, 1); // VIDEO_800x480
+                    vcfg.write_uint32(1, res_enum);
                     vcfg.write_uint32(2, if self.fps >= 60 { 1 } else { 2 }); // 1=60fps, 2=30fps
                     vcfg.write_uint32(3, 0); // margin_width
                     vcfg.write_uint32(4, 0); // margin_height
@@ -322,43 +330,41 @@ impl AudioFocusState {
 }
 
 /// Map an incoming AAP `AudioFocusRequest` to the corresponding `AudioFocusState` reply
-/// and `greenlight_hal::AudioCommand` for the vehicle's audio router.
+/// and optional `greenlight_hal::AudioCommand` for the vehicle's audio router.
+///
+/// When `unsolicited_loss_active` is true (AA is backgrounded while CarPlay or Native owns
+/// audio), returns `(LossTransient, None)` so backgrounded AA NEVER kills CarPlay's media focus!
 pub fn resolve_audio_focus_request(
     req: AudioFocusRequestType,
     unsolicited_loss_active: bool,
-) -> (AudioFocusState, AudioCommand) {
+) -> (AudioFocusState, Option<AudioCommand>) {
     if unsolicited_loss_active && req != AudioFocusRequestType::Release {
-        return (
-            AudioFocusState::LossTransient,
-            AudioCommand::ReleaseFocus {
-                stream: AudioStream::Media,
-            },
-        );
+        return (AudioFocusState::LossTransient, None);
     }
     match req {
         AudioFocusRequestType::Gain => (
             AudioFocusState::Gain,
-            AudioCommand::RequestFocus {
+            Some(AudioCommand::RequestFocus {
                 stream: AudioStream::Media,
-            },
+            }),
         ),
         AudioFocusRequestType::GainTransient => (
             AudioFocusState::GainTransient,
-            AudioCommand::RequestFocus {
+            Some(AudioCommand::RequestFocus {
                 stream: AudioStream::Voice,
-            },
+            }),
         ),
         AudioFocusRequestType::GainTransientMayDuck => (
             AudioFocusState::GainTransientGuidanceOnly,
-            AudioCommand::RequestFocus {
+            Some(AudioCommand::RequestFocus {
                 stream: AudioStream::Navigation,
-            },
+            }),
         ),
         AudioFocusRequestType::Release => (
             AudioFocusState::Loss,
-            AudioCommand::ReleaseFocus {
+            Some(AudioCommand::ReleaseFocus {
                 stream: AudioStream::Media,
-            },
+            }),
         ),
     }
 }
@@ -395,7 +401,10 @@ pub fn decode_channel_open_request(payload: &[u8]) -> Result<(i32, u8), ProtoErr
     while let Some((f, v)) = r.next_field()? {
         match f {
             1 => priority = v.as_i32(f)?,
-            2 => channel_id = v.as_u32(f)? as u8,
+            2 => {
+                let raw = v.as_u32(f)?;
+                channel_id = u8::try_from(raw).map_err(|_| ProtoError::InvalidTag)?;
+            }
             _ => {}
         }
     }
@@ -427,13 +436,14 @@ pub fn encode_ping_timestamp(ts: u64) -> Vec<u8> {
 
 pub fn decode_audio_focus_request(payload: &[u8]) -> Result<AudioFocusRequestType, ProtoError> {
     let mut r = ProtoReader::new(payload);
-    let mut raw = 1u32;
+    let mut raw: Option<u32> = None;
     while let Some((f, v)) = r.next_field()? {
         if f == 1 {
-            raw = v.as_u32(f)?;
+            raw = Some(v.as_u32(f)?);
         }
     }
-    Ok(AudioFocusRequestType::from_wire(raw).unwrap_or(AudioFocusRequestType::Gain))
+    raw.and_then(AudioFocusRequestType::from_wire)
+        .ok_or(ProtoError::InvalidTag)
 }
 
 pub fn encode_audio_focus_notification(state: AudioFocusState, unsolicited: bool) -> Vec<u8> {
@@ -637,6 +647,28 @@ pub struct NavClusterState {
     pub distance_meters: u32,
 }
 
+/// Maximum UTF-8 byte length retained for `NavClusterState::road_name`.
+pub const MAX_HUD_ROAD_NAME_BYTES: usize = 128;
+
+fn sanitize_road_name(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_HUD_ROAD_NAME_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 impl NavClusterState {
     /// Update state from AAP `NAV_STATUS_UPDATE` (`0x8003`), `NAV_TURN_EVENT` (`0x8004`),
     /// or `NAV_DISTANCE_EVENT` (`0x8005`), returning the translated `greenlight_hal::HudCommand`.
@@ -652,17 +684,25 @@ impl NavClusterState {
                 }
                 self.active = status == 1;
                 if !self.active {
+                    self.road_name = None;
+                    self.turn_event = 0;
+                    self.turn_side = 0;
+                    self.turn_number = 0;
+                    self.distance_meters = 0;
                     return Ok(Some(HudCommand::ClearHud));
                 }
                 Ok(None)
             }
             NAV_TURN_EVENT => {
+                // Reset previous maneuver fields so stale metadata never bleeds into a new turn!
+                self.road_name = None;
+                self.turn_side = 0;
+                self.turn_event = 0;
+                self.turn_number = 0;
+                self.distance_meters = 0;
                 while let Some((f, v)) = r.next_field()? {
                     match f {
-                        1 => {
-                            let s = v.as_str(f)?;
-                            self.road_name = if s.is_empty() { None } else { Some(s.to_owned()) };
-                        }
+                        1 => self.road_name = sanitize_road_name(v.as_str(f)?),
                         2 => self.turn_side = v.as_u32(f)?,
                         3 => self.turn_event = v.as_u32(f)?,
                         5 => self.turn_number = v.as_u32(f)?,

@@ -17,7 +17,7 @@
 
 | Module | Responsibility |
 |---|---|
-| `proto` | Bounds-checked, allocation-minimal Protobuf wire encoder/decoder (`ProtoWriter`, `ProtoReader`, ZigZag `sint32`, max-depth/varint guards) |
+| `proto` | Bounds-checked, allocation-minimal Protobuf wire encoder/decoder (`ProtoWriter`, `ProtoReader`, ZigZag `sint32`, varint & 29-bit field-tag guards) |
 | `wpp` | Bluetooth RFCOMM Wi-Fi Projection Bootstrap (SDP UUID `4de17a00-52cb-11e6-bdf4-0800200c9a66`, AP credentials, BT A2DP-block / HFP-keepalive directives) |
 | `frame` | AAP multiplexed framing (`FIRST`/`LAST`/`CONTROL`/`ENCRYPTED`), 16 KiB fragmentation, bounded 1 MiB per-channel `AapDeframer`, pluggable `AapCipher` |
 | `tcp_tuning` | Mazda Gen-1 TCP `:5277` tuning (`TCP_NODELAY`, 256 KiB `SO_RCVBUF`, Linux one-shot `TCP_QUICKACK` flush) + pre-TLS wall-clock sanity gate |
@@ -57,7 +57,7 @@
 
 ### Mazda Gen-1 Radio & Transport Invariants
 
-1. **BT A2DP vs. HFP Coexistence:** Unlike Wireless CarPlay (which carries telephony over AirPlay/Wi-Fi), Wireless Android Auto routes phone calls over **Bluetooth HFP (eSCO)**. On RFCOMM connect, `WppBootstrapSession` emits `WppAction::SetBluetoothA2dpBlocked(true)` to prevent Android from hijacking media audio via A2DP, while keeping `WppAction::EnsureBluetoothHfpAvailable` active.
+1. **BT A2DP vs. HFP Coexistence:** Unlike Wireless CarPlay (which carries telephony over AirPlay/Wi-Fi), Wireless Android Auto routes phone calls over **Bluetooth HFP (eSCO)**. On RFCOMM connect, `WppBootstrapSession` emits `WppAction::ConfigureBtCoex { block_a2dp_avdtp: true, keep_hfp_alive: true }` to prevent Android from hijacking media audio via A2DP while keeping HFP active for voice calls.
 2. **WL1285Q TCP `:5277` Low-Latency Tuning (`tcp_tuning`):**
    - `TCP_NODELAY = 1` (disables Nagle on input reports and `MediaAck` credits).
    - `SO_RCVBUF = 256 KiB` (absorbs 60 fps H.264 IDR bursts over 5 GHz Wi-Fi).
@@ -81,7 +81,7 @@
 - `FLAG_CONTROL = 0x04` (channel-0 control / channel-open control frames).
 - `FLAG_ENCRYPTED = 0x08` (payload encrypted via `AapCipher` once TLS completes).
 - Outgoing messages exceeding `MAX_FRAME_PAYLOAD` (`16 384` bytes) are automatically segmented into `FIRST` → middle → `LAST` frames.
-- `AapDeframer` maintains independent per-channel reassembly buffers capped at `1 MiB` (`MAX_MESSAGE_SIZE`) so interleaved high-bitrate video frames never corrupt control, audio, or sensor channels and malformed headers cannot OOM the 1 GiB CMU.
+- `AapDeframer` maintains independent per-`(channel, is_control)` reassembly buffers capped at `1 MiB` (`MAX_MESSAGE_BYTES`), `10` concurrent partials (`MAX_CONCURRENT_PARTIALS`), `2 MiB` aggregate partial RAM (`MAX_TOTAL_PARTIAL_BYTES`), and `128 KiB` `rx_buf` (`MAX_RX_BUF_BYTES`), enforcing pre-TLS (channel `0` plaintext `<= 64 KiB` only) and post-TLS encryption directly before buffering.
 
 ### Channel Allocation (`channels.rs`)
 
@@ -159,7 +159,7 @@ Additional video invariants enforced by `AaVideoChannel`:
 `crates/greenlight-aa` intentionally stays decoupled from `greenlight-daemon` and `greenlight-hal-mazda-gen1`. Wiring live Wireless Android Auto on the Mazda Gen-1 bench CMU (`10.94.70.12`) + Pixel 7a requires only four thin OS glue adapters in `greenlight-daemon`:
 
 1. **TLS Cipher Adapter:** Implement `AapCipher` using OpenSSL `BIO_s_mem()` (already present on the CMU image) or pure-Rust `rustls` with an AA-compatible head-unit certificate/key pair.
-2. **BlueZ RFCOMM SDP Listener:** Register SDP UUID `4de17a00-52cb-11e6-bdf4-0800200c9a66`, bind an `AF_BLUETOOTH` / `BTPROTO_RFCOMM` listener, and pipe bytes into `WppBootstrapSession::feed_rfcomm()` while executing `WppAction::{SetBluetoothA2dpBlocked, EnsureBluetoothHfpAvailable}`.
+2. **BlueZ RFCOMM SDP Listener:** Register SDP UUID `4de17a00-52cb-11e6-bdf4-0800200c9a66`, bind an `AF_BLUETOOTH` / `BTPROTO_RFCOMM` listener, and pipe bytes into `WppBootstrapSession::feed_rfcomm()` while executing `WppAction::ConfigureBtCoex { block_a2dp_avdtp, keep_hfp_alive }`.
 3. **TCP `:5277` Event Loop:** Accept connections on `192.168.100.1:5277`, call `configure_aap_tcp_stream()`, verify system clock (`check_system_clock_for_tls`), and drive `AaSession::feed_tcp()` + `flush_tcp_quickack_oneshot()`.
 4. **VPU & Switcher Wiring:** Pass `VpuPipeVideoSink::new(vpu_stdin)` to `AaSession`, register both the CarPlay `ProjectionProvider` and `AaSession` into `ProjectionSwitcher`, and apply each returned `PlaneSwapAction` to `greenlight-compositor` / DRM KMS.
 

@@ -15,6 +15,9 @@ use crate::proto::{ProtoError, ProtoReader, ProtoWriter};
 use greenlight_hal::{CarKey, InputEvent, RotaryId, TouchPhase};
 use std::collections::BTreeSet;
 
+/// Maximum simultaneous capacitive touch slots tracked by `AaInputEncoder` & decoded on wire.
+pub const MAX_TOUCH_SLOTS: usize = 10;
+
 pub const INPUT_EVENT_INDICATION: u16 = 0x8001;
 pub const INPUT_BINDING_REQUEST: u16 = 0x8002;
 pub const INPUT_BINDING_RESPONSE: u16 = 0x8003;
@@ -198,11 +201,13 @@ impl AaInputReport {
                                         _ => {}
                                     }
                                 }
-                                pointers.push(TouchPointer {
-                                    x,
-                                    y,
-                                    pointer_id: pid,
-                                });
+                                if pointers.len() < MAX_TOUCH_SLOTS {
+                                    pointers.push(TouchPointer {
+                                        x,
+                                        y,
+                                        pointer_id: pid,
+                                    });
+                                }
                             }
                             2 => action_index = tv.as_u32(tf)?,
                             3 => action = tv.as_u32(tf)?,
@@ -296,7 +301,7 @@ impl AaInputEncoder {
         Self {
             width: width.max(1),
             height: height.max(1),
-            active_pointers: Vec::with_capacity(10),
+            active_pointers: Vec::with_capacity(MAX_TOUCH_SLOTS),
             held_keycodes: BTreeSet::new(),
         }
     }
@@ -306,7 +311,7 @@ impl AaInputEncoder {
     }
 
     fn alloc_pointer_id(&self) -> u32 {
-        for pid in 0..10u32 {
+        for pid in 0..(MAX_TOUCH_SLOTS as u32) {
             if !self
                 .active_pointers
                 .iter()
@@ -330,8 +335,9 @@ impl AaInputEncoder {
                 }
                 // Emit individual ±1 detent steps (capped at 8) so Android Auto advances focus
                 // smoothly item-by-item without skipping cards during fast spins.
+                // Use `unsigned_abs()` so `i32::MIN` never overflows/wraps in debug or release!
                 let step = delta.signum();
-                let count = delta.abs().min(8) as usize;
+                let count = delta.unsigned_abs().min(8) as usize;
                 (0..count)
                     .map(|_| AaInputReport::Relative {
                         timestamp_us,
@@ -392,11 +398,11 @@ impl AaInputEncoder {
                     return Some(AaInputReport::Touch {
                         timestamp_us,
                         action: TOUCH_ACTION_MOVE,
-                        action_index: idx as u32,
+                        action_index: 0,
                         pointers: self.active_pointers.iter().map(|(_, p)| *p).collect(),
                     });
                 }
-                if self.active_pointers.len() >= 10 {
+                if self.active_pointers.len() >= MAX_TOUCH_SLOTS {
                     return None;
                 }
                 let pid = self.alloc_pointer_id();
@@ -433,7 +439,7 @@ impl AaInputEncoder {
                     Some(AaInputReport::Touch {
                         timestamp_us,
                         action: TOUCH_ACTION_MOVE,
-                        action_index: idx as u32,
+                        action_index: 0,
                         pointers: self.active_pointers.iter().map(|(_, p)| *p).collect(),
                     })
                 } else {

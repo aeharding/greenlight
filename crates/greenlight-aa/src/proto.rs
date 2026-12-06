@@ -90,6 +90,10 @@ impl ProtoWriter {
     }
 
     fn write_tag(&mut self, field: u32, wire_type: u8) {
+        debug_assert!(
+            field > 0 && field <= 536_870_911,
+            "protobuf field number out of 29-bit range: {field}"
+        );
         let tag = (u64::from(field) << 3) | u64::from(wire_type);
         self.write_varint_raw(tag);
     }
@@ -273,9 +277,12 @@ impl<'a> ProtoReader<'a> {
             return Ok(None);
         }
         let tag = self.read_varint()?;
+        if tag > u64::from(u32::MAX) {
+            return Err(ProtoError::InvalidTag);
+        }
         let field = (tag >> 3) as u32;
         let wire_type = (tag & 0x07) as u8;
-        if field == 0 {
+        if field == 0 || field > 536_870_911 {
             return Err(ProtoError::InvalidTag);
         }
         let value = match wire_type {

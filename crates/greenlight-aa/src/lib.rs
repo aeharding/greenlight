@@ -30,8 +30,10 @@ pub mod video;
 pub mod wpp;
 
 pub use channels::{DisplayDensity, HeadUnitProfile, SensorType, VehicleSensorSnapshot};
-pub use frame::{AapCipher, AapDeframer, AapMessage, FrameError, LoopbackTestCipher};
-pub use input::{AaInputEncoder, AaInputReport, MAZDA_SUPPORTED_KEYCODES};
+pub use frame::{
+    AapCipher, AapDeframer, AapMessage, FrameError, LoopbackTestCipher, TlsFramePolicy,
+};
+pub use input::{AaInputEncoder, AaInputReport, MAX_TOUCH_SLOTS, MAZDA_SUPPORTED_KEYCODES};
 pub use session::{AaError, AaEvent, AaSession, AaSessionState, AudioSink, NullAudioSink};
 pub use switcher::{
     ManagedProjectionProvider, PlaneSwapAction, ProjectionFocusMode, ProjectionSurface,

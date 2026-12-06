@@ -81,14 +81,16 @@ pub trait ManagedProjectionProvider: ProjectionProvider {
 }
 
 /// Concurrent CarPlay ↔ Android Auto ↔ Native switcher enforcing:
-/// 1. Unconditional `0 ms` FMVSS 111 Backup Camera override (`reverse_engaged == true`).
+/// 1. Unconditional `0 ms` FMVSS 111 Backup Camera override (`reverse_engaged == true`),
+///    never aborted or wedged by a failing projection provider.
 /// 2. `< 50 ms` atomic plane + audio focus swap between warm sessions (zero reconnect!).
-/// 3. Zero stuck keys/fingers across swaps or Reverse edges.
+/// 3. Zero stuck keys/fingers across swaps, provider replacement, or Reverse edges.
 /// 4. Vehicle event fanout (night mode, driving status, parking brake) to all connected providers.
 pub struct ProjectionSwitcher {
     carplay: Option<Box<dyn ManagedProjectionProvider>>,
     android_auto: Option<Box<dyn ManagedProjectionProvider>>,
     reverse_engaged: bool,
+    suspended_projection: Option<ProjectionKind>,
     preferred_surface: ProjectionSurface,
     active_surface: ProjectionSurface,
 }
@@ -105,16 +107,29 @@ impl ProjectionSwitcher {
             carplay: None,
             android_auto: None,
             reverse_engaged: false,
+            suspended_projection: None,
             preferred_surface: ProjectionSurface::Native,
             active_surface: ProjectionSurface::Native,
         }
     }
 
-    pub fn register(&mut self, provider: Box<dyn ManagedProjectionProvider>) {
-        match provider.kind() {
-            ProjectionKind::CarPlay => self.carplay = Some(provider),
-            ProjectionKind::AndroidAuto => self.android_auto = Some(provider),
+    /// Register (or replace) a `ManagedProjectionProvider`.
+    /// Best-effort flushes held inputs on any replaced provider and keeps newly registered
+    /// non-foreground providers cleanly in `BackgroundWarm`.
+    pub fn register(&mut self, mut provider: Box<dyn ManagedProjectionProvider>) {
+        let kind = provider.kind();
+        let slot = match kind {
+            ProjectionKind::CarPlay => &mut self.carplay,
+            ProjectionKind::AndroidAuto => &mut self.android_auto,
+        };
+        if let Some(mut old) = slot.take() {
+            let _ = old.release_held_inputs();
+            let _ = old.set_focus_mode(ProjectionFocusMode::BackgroundWarm);
         }
+        if self.active_surface != ProjectionSurface::Projection(kind) {
+            let _ = provider.set_focus_mode(ProjectionFocusMode::BackgroundWarm);
+        }
+        *slot = Some(provider);
     }
 
     pub fn provider(&self, kind: ProjectionKind) -> Option<&dyn ManagedProjectionProvider> {
@@ -150,6 +165,10 @@ impl ProjectionSwitcher {
         self.preferred_surface
     }
 
+    pub fn suspended_projection(&self) -> Option<ProjectionKind> {
+        self.suspended_projection
+    }
+
     fn active_projection(&self) -> Option<ProjectionKind> {
         match self.active_surface {
             ProjectionSurface::Projection(k) => Some(k),
@@ -157,7 +176,51 @@ impl ProjectionSwitcher {
         }
     }
 
+    /// Best-effort deactivate `kind` to `BackgroundWarm`, flushing held inputs and releasing
+    /// stale media focus without ever aborting a safety/surface transition on provider error.
+    fn deactivate_projection_best_effort(
+        &mut self,
+        kind: ProjectionKind,
+        hal_commands: &mut Vec<CarCommand>,
+    ) {
+        if let Some(p) = self.provider_mut(kind) {
+            let _ = p.release_held_inputs();
+            let _ = p.set_focus_mode(ProjectionFocusMode::BackgroundWarm);
+            hal_commands.extend(p.drain_hal_commands());
+        }
+        if !hal_commands.iter().any(|c| {
+            matches!(
+                c,
+                CarCommand::Audio(AudioCommand::ReleaseFocus {
+                    stream: AudioStream::Media
+                })
+            )
+        }) {
+            hal_commands.push(CarCommand::Audio(AudioCommand::ReleaseFocus {
+                stream: AudioStream::Media,
+            }));
+        }
+    }
+
+    /// Ensure every connected non-foreground provider sits explicitly in `BackgroundWarm`
+    /// (never leaving newly connected sessions in an ambiguous focus state during Reverse/CarPlay).
+    fn enforce_background_focus(&mut self, foreground: Option<ProjectionKind>) {
+        for kind in [ProjectionKind::CarPlay, ProjectionKind::AndroidAuto] {
+            if Some(kind) == foreground || Some(kind) == self.suspended_projection {
+                continue;
+            }
+            if let Some(p) = self.provider_mut(kind)
+                && p.is_connected()
+            {
+                let _ = p.set_focus_mode(ProjectionFocusMode::BackgroundWarm);
+            }
+        }
+    }
+
     /// FMVSS 111 `0 ms` Reverse preemption & instant warm restoration.
+    ///
+    /// Engaging Reverse ALWAYS transitions `active_surface` to `BackupCamera` and returns
+    /// `ShowBackupCamera`, even if the outgoing projection provider fails on teardown!
     pub fn on_reverse_changed(&mut self, engaged: bool) -> Result<SwitchOutcome, HalError> {
         if self.reverse_engaged == engaged {
             return Ok(SwitchOutcome {
@@ -171,14 +234,17 @@ impl ProjectionSwitcher {
 
         if engaged {
             let suspended = self.active_projection();
+            // FMVSS 111: lock BackupCamera surface FIRST so a provider error can NEVER wedge Reverse!
+            self.active_surface = ProjectionSurface::BackupCamera;
+            self.suspended_projection = suspended;
             if let Some(kind) = suspended
                 && let Some(p) = self.provider_mut(kind)
             {
-                p.release_held_inputs()?;
-                p.set_focus_mode(ProjectionFocusMode::ReverseTransient)?;
+                let _ = p.release_held_inputs();
+                let _ = p.set_focus_mode(ProjectionFocusMode::ReverseTransient);
                 hal_commands.extend(p.drain_hal_commands());
             }
-            self.active_surface = ProjectionSurface::BackupCamera;
+            self.enforce_background_focus(None);
             return Ok(SwitchOutcome {
                 active_surface: self.active_surface,
                 plane_action: PlaneSwapAction::ShowBackupCamera {
@@ -188,7 +254,8 @@ impl ProjectionSwitcher {
             });
         }
 
-        // Disengaging Reverse: immediately restore preferred connected projection or Native
+        // Disengaging Reverse: immediately restore preferred connected projection or Native,
+        // and cleanly deactivate any suspended projection if target changed mid-Reverse!
         self.reconcile_preferred_surface()
     }
 
@@ -230,8 +297,16 @@ impl ProjectionSwitcher {
     /// Reconcile live connectivity (call after a provider connects or disconnects):
     /// - If active projection disconnects, automatically falls back to the other warm
     ///   connected projection (if any) or Native launcher and releases stale audio focus.
-    /// - If on Native and a projection just connected (with `auto_focus == true`), activates it.
+    /// - Explicitly places newly connected non-foreground providers into `BackgroundWarm`
+    ///   even while Reverse is engaged or another projection owns the screen.
     pub fn sync_connectivity(&mut self, auto_focus: bool) -> Result<SwitchOutcome, HalError> {
+        // Clear suspended_projection if that provider disconnected mid-Reverse
+        if let Some(susp) = self.suspended_projection
+            && !self.is_connected(susp)
+        {
+            self.suspended_projection = None;
+        }
+
         // Handle disconnect of preferred projection
         if let ProjectionSurface::Projection(pref) = self.preferred_surface
             && !self.is_connected(pref)
@@ -255,13 +330,18 @@ impl ProjectionSwitcher {
         }
 
         if self.reverse_engaged {
+            // Keep newly connected non-suspended providers explicitly in BackgroundWarm!
+            self.enforce_background_focus(None);
             return Ok(SwitchOutcome {
                 active_surface: ProjectionSurface::BackupCamera,
                 plane_action: PlaneSwapAction::Unchanged,
                 hal_commands: Vec::new(),
             });
         }
-        self.reconcile_preferred_surface()
+
+        let outcome = self.reconcile_preferred_surface()?;
+        self.enforce_background_focus(self.active_projection());
+        Ok(outcome)
     }
 
     fn reconcile_preferred_surface(&mut self) -> Result<SwitchOutcome, HalError> {
@@ -272,7 +352,9 @@ impl ProjectionSwitcher {
             _ => ProjectionSurface::Native,
         };
 
-        if target_surface == self.active_surface {
+        let suspended = self.suspended_projection.take();
+
+        if target_surface == self.active_surface && suspended.is_none() {
             return Ok(SwitchOutcome {
                 active_surface: self.active_surface,
                 plane_action: PlaneSwapAction::Unchanged,
@@ -280,30 +362,14 @@ impl ProjectionSwitcher {
             });
         }
 
-        let prev_proj = self.active_projection();
+        let prev_proj = self.active_projection().or(suspended);
         let mut hal_commands = Vec::new();
 
-        // 1. Deactivate outgoing projection cleanly (releases held inputs & media focus, stays warm!)
+        // 1. Deactivate outgoing (or mid-Reverse suspended!) projection cleanly (best-effort)
         if let Some(old) = prev_proj
             && target_surface != ProjectionSurface::Projection(old)
         {
-            if let Some(p) = self.provider_mut(old) {
-                p.release_held_inputs()?;
-                p.set_focus_mode(ProjectionFocusMode::BackgroundWarm)?;
-                hal_commands.extend(p.drain_hal_commands());
-            }
-            if !hal_commands.iter().any(|c| {
-                matches!(
-                    c,
-                    CarCommand::Audio(AudioCommand::ReleaseFocus {
-                        stream: AudioStream::Media
-                    })
-                )
-            }) {
-                hal_commands.push(CarCommand::Audio(AudioCommand::ReleaseFocus {
-                    stream: AudioStream::Media,
-                }));
-            }
+            self.deactivate_projection_best_effort(old, &mut hal_commands);
         }
 
         // 2. Activate incoming target
@@ -331,6 +397,7 @@ impl ProjectionSwitcher {
         };
 
         self.active_surface = target_surface;
+        self.enforce_background_focus(self.active_projection());
         Ok(SwitchOutcome {
             active_surface: self.active_surface,
             plane_action,

@@ -3,15 +3,16 @@ use greenlight_aa::channels::{
     CH_AUDIO_GUIDANCE, CH_AUDIO_MEDIA, CH_CONTROL, CH_INPUT, CH_NAV_STATUS, CH_SENSOR, CH_VIDEO,
     CTRL_AUDIO_FOCUS_NOTIFICATION, CTRL_AUDIO_FOCUS_REQUEST, CTRL_AUTH_COMPLETE,
     CTRL_BYEBYE_REQUEST, CTRL_BYEBYE_RESPONSE, CTRL_CHANNEL_OPEN_REQUEST,
-    CTRL_CHANNEL_OPEN_RESPONSE, CTRL_PING_REQUEST, CTRL_PING_RESPONSE,
-    CTRL_SERVICE_DISCOVERY_REQUEST, CTRL_SERVICE_DISCOVERY_RESPONSE, CTRL_SSL_HANDSHAKE,
-    CTRL_VERSION_REQUEST, CTRL_VERSION_RESPONSE, NAV_DISTANCE_EVENT, NAV_STATUS_UPDATE,
-    NAV_TURN_EVENT, SENSOR_EVENT_INDICATION, SENSOR_START_REQUEST, SENSOR_START_RESPONSE,
-    SensorType,
+    CTRL_CHANNEL_OPEN_RESPONSE, CTRL_NAV_FOCUS_REQUEST, CTRL_NAV_FOCUS_RESPONSE,
+    CTRL_PING_REQUEST, CTRL_PING_RESPONSE, CTRL_SERVICE_DISCOVERY_REQUEST,
+    CTRL_SERVICE_DISCOVERY_RESPONSE, CTRL_SSL_HANDSHAKE, CTRL_VERSION_REQUEST,
+    CTRL_VERSION_RESPONSE, NAV_DISTANCE_EVENT, NAV_STATUS_UPDATE, NAV_TURN_EVENT,
+    SENSOR_EVENT_INDICATION, SENSOR_START_REQUEST, SENSOR_START_RESPONSE, SensorType,
 };
 use greenlight_aa::frame::{
     AapCipher, AapDeframer, AapMessage, FLAG_CONTROL, FLAG_ENCRYPTED, FLAG_FIRST, FLAG_LAST,
-    FrameError, LoopbackTestCipher, MAX_FRAME_PAYLOAD,
+    FrameError, LoopbackTestCipher, MAX_CONCURRENT_PARTIALS, MAX_FRAME_PAYLOAD, MAX_RX_BUF_BYTES,
+    TlsFramePolicy,
 };
 use greenlight_aa::input::{
     AaInputReport, INPUT_EVENT_INDICATION, KEYCODE_BACK, KEYCODE_DPAD_CENTER, KEYCODE_DPAD_RIGHT,
@@ -28,7 +29,7 @@ use greenlight_aa::tcp_tuning::{configure_aap_tcp_stream, flush_tcp_quickack_one
 use greenlight_aa::video::{
     MEDIA_ACK_INDICATION, MEDIA_DATA, MEDIA_DATA_WITH_TIMESTAMP, MEDIA_SETUP_REQUEST,
     MEDIA_SETUP_RESPONSE, MEDIA_START_INDICATION, MEDIA_VIDEO_FOCUS_NOTIFICATION,
-    MEDIA_VIDEO_FOCUS_REQUEST, VpuPipeVideoSink, extract_sps_pps_annex_b,
+    MEDIA_VIDEO_FOCUS_REQUEST, VideoFocusMode, VpuPipeVideoSink, extract_sps_pps_annex_b,
 };
 use greenlight_aa::wpp::{
     AAP_TCP_PORT, AccessPointType, WPP_RFCOMM_UUID, WifiApConfig, WifiSecurityMode, WppAction,
@@ -84,7 +85,7 @@ impl MockAndroidPhone {
     }
 
     fn recv_all(&mut self, bytes: &[u8]) -> Vec<AapMessage> {
-        self.deframer.push_bytes(bytes);
+        self.deframer.push_bytes(bytes).expect("phone push");
         let mut out = Vec::new();
         loop {
             let cipher = if self.cipher.is_established() {
@@ -287,7 +288,7 @@ fn wpp_bluetooth_rfcomm_bootstrap_full_pixel_handshake() {
     };
     // Feed byte-by-byte to verify streaming decoder
     for b in &start_bytes {
-        phone_dec.push(&[*b]);
+        phone_dec.push(&[*b]).unwrap();
     }
     assert_eq!(
         phone_dec.next_message().unwrap(),
@@ -302,7 +303,7 @@ fn wpp_bluetooth_rfcomm_bootstrap_full_pixel_handshake() {
     let v_acts = hu.feed_rfcomm(&vreq).unwrap();
     assert_eq!(hu.state(), WppState::VersionNegotiated);
     if let WppAction::SendRfcomm(bytes) = &v_acts[0] {
-        phone_dec.push(bytes);
+        phone_dec.push(bytes).unwrap();
         assert_eq!(
             phone_dec.next_message().unwrap(),
             Some(WppMessage::WifiVersionResponse {
@@ -324,7 +325,7 @@ fn wpp_bluetooth_rfcomm_bootstrap_full_pixel_handshake() {
         port: AAP_TCP_PORT,
     }));
     if let WppAction::SendRfcomm(bytes) = &i_acts[0] {
-        phone_dec.push(bytes);
+        phone_dec.push(bytes).unwrap();
         assert_eq!(
             phone_dec.next_message().unwrap(),
             Some(WppMessage::WifiInfoResponse {
@@ -349,7 +350,7 @@ fn wpp_bluetooth_rfcomm_bootstrap_full_pixel_handshake() {
 
     // Oversized WPP frame rejected cleanly (>512 bytes)
     let mut bad = WppFrameDecoder::new();
-    bad.push(&[0x04, 0x00, 0x00, 0x03]);
+    bad.push(&[0x04, 0x00, 0x00, 0x03]).unwrap();
     assert_eq!(bad.next_message(), Err(WppError::PayloadTooLarge(1024)));
 }
 
@@ -396,7 +397,7 @@ fn aap_framing_fragmentation_encryption_and_interleaved_channels() {
     let mut deframer = AapDeframer::new();
     let mut received = Vec::new();
     for chunk in combined.chunks(17) {
-        deframer.push_bytes(chunk);
+        deframer.push_bytes(chunk).unwrap();
         while let Some(m) = deframer.next_message(Some(&mut rx_cipher)).unwrap() {
             received.push(m);
         }
@@ -411,7 +412,7 @@ fn aap_framing_fragmentation_encryption_and_interleaved_channels() {
     let mut bad_hdr = vec![CH_VIDEO, FLAG_FIRST, 0x00, 0x04];
     bad_hdr.extend_from_slice(&(2 * 1024 * 1024u32).to_be_bytes());
     bad_hdr.extend_from_slice(&[0, 0, 0, 0]);
-    bad_deframer.push_bytes(&bad_hdr);
+    bad_deframer.push_bytes(&bad_hdr).unwrap();
     assert!(matches!(
         bad_deframer.next_message(None),
         Err(FrameError::MessageTooLarge(_))
@@ -537,9 +538,9 @@ fn full_simulated_android_phone_aap_handshake_video_audio_sensors_input_hud() {
     assert_eq!(hu.audio_focus(), AudioFocusState::Gain);
     assert!(af_evs.contains(&AaEvent::AudioFocusChanged {
         state: AudioFocusState::Gain,
-        cmd: AudioCommand::RequestFocus {
+        cmd: Some(AudioCommand::RequestFocus {
             stream: AudioStream::Media,
-        },
+        }),
     }));
     let af_resp = phone.recv_all(&hu.take_tx_bytes());
     assert_eq!(af_resp[0].msg_type, CTRL_AUDIO_FOCUS_NOTIFICATION);
@@ -1177,13 +1178,16 @@ fn pre_tls_and_post_tls_plaintext_injection_and_mixed_fragments_rejected() {
     let err = hu.feed_tcp(&forged_sdr).unwrap_err();
     assert!(matches!(err, AaError::Protocol(_)));
 
-    // 2. Post-TLS: unencrypted Ping/Video injection MUST be rejected!
+    // 2. Post-TLS: unencrypted Ping/Video injection MUST be rejected directly inside AapDeframer!
     let (mut hu_run, _phone) = establish_full_aa_session();
     let forged_plain_ping = AapMessage::new(CH_CONTROL, true, false, CTRL_PING_REQUEST, vec![8, 1])
         .encode_frames(None, MAX_FRAME_PAYLOAD)
         .unwrap();
     let err2 = hu_run.feed_tcp(&forged_plain_ping).unwrap_err();
-    assert!(matches!(err2, AaError::Protocol(_)));
+    assert!(matches!(
+        err2,
+        AaError::Frame(FrameError::PostTlsPlaintextViolation { channel: CH_CONTROL })
+    ));
 
     // 3. Deframer rejects mixed encrypted FIRST + plaintext LAST fragments on the same channel!
     let mut deframer = AapDeframer::new();
@@ -1196,7 +1200,7 @@ fn pre_tls_and_post_tls_plaintext_injection_and_mixed_fragments_rejected() {
     // LAST plaintext fragment on CH_VIDEO (missing FLAG_ENCRYPTED!)
     mixed_wire.extend_from_slice(&[CH_VIDEO, FLAG_LAST, 0, 4, 0xCC, 0xDD, 0xEE, 0xFF]);
 
-    deframer.push_bytes(&mixed_wire);
+    deframer.push_bytes(&mixed_wire).unwrap();
     let ferr = deframer
         .next_message(Some(&mut enc_c as &mut dyn AapCipher))
         .unwrap_err();
@@ -1209,6 +1213,8 @@ fn pre_tls_and_post_tls_plaintext_injection_and_mixed_fragments_rejected() {
 #[test]
 fn byebye_clears_active_hud_and_session_cleanly_reconnects() {
     let (mut hu, mut phone) = establish_full_aa_session();
+    hu.apply_focus_mode(ProjectionFocusMode::Active).unwrap();
+    let _ = hu.take_tx_bytes();
 
     // Activate Mazda ADD HUD turn-by-turn guidance
     let mut ns = ProtoWriter::new();
@@ -1250,4 +1256,512 @@ fn byebye_clears_active_hud_and_session_cleanly_reconnects() {
     let evs2 = hu.feed_tcp(&ver_resp).unwrap();
     assert!(evs2.contains(&AaEvent::VersionNegotiated { major: 1, minor: 7 }));
     assert_eq!(hu.state(), AaSessionState::TlsHandshaking);
+}
+
+struct FailingCarPlayProvider {
+    connected: bool,
+    fail_on_teardown: bool,
+    focus_mode: Option<ProjectionFocusMode>,
+}
+
+impl ProjectionProvider for FailingCarPlayProvider {
+    fn kind(&self) -> ProjectionKind {
+        ProjectionKind::CarPlay
+    }
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+    fn set_focus(&mut self, focused: bool) -> Result<(), HalError> {
+        self.set_focus_mode(if focused {
+            ProjectionFocusMode::Active
+        } else {
+            ProjectionFocusMode::BackgroundWarm
+        })
+    }
+    fn handle_input(&mut self, _event: &InputEvent) -> Result<(), HalError> {
+        Ok(())
+    }
+}
+
+impl ManagedProjectionProvider for FailingCarPlayProvider {
+    fn set_focus_mode(&mut self, mode: ProjectionFocusMode) -> Result<(), HalError> {
+        if self.fail_on_teardown && mode != ProjectionFocusMode::Active {
+            return Err(HalError("simulated broken CarPlay transport".into()));
+        }
+        self.focus_mode = Some(mode);
+        Ok(())
+    }
+
+    fn release_held_inputs(&mut self) -> Result<(), HalError> {
+        if self.fail_on_teardown {
+            return Err(HalError("simulated HID release error".into()));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn p0_1_and_p0_5_failing_provider_never_wedges_reverse_and_mid_reverse_switch_deactivates_suspended() {
+    // 1. P0-1: Failing provider MUST NOT abort or wedge FMVSS 111 BackupCamera preemption!
+    let mut switcher = ProjectionSwitcher::new();
+    switcher.register(Box::new(FailingCarPlayProvider {
+        connected: true,
+        fail_on_teardown: true,
+        focus_mode: None,
+    }));
+    switcher.sync_connectivity(true).unwrap();
+    assert_eq!(
+        switcher.active_surface(),
+        ProjectionSurface::Projection(ProjectionKind::CarPlay)
+    );
+
+    let rev_on = switcher.on_reverse_changed(true).unwrap();
+    assert_eq!(rev_on.active_surface, ProjectionSurface::BackupCamera);
+    assert_eq!(
+        rev_on.plane_action,
+        PlaneSwapAction::ShowBackupCamera {
+            suspended_projection: Some(ProjectionKind::CarPlay),
+        }
+    );
+    assert!(switcher.is_reverse_engaged());
+
+    // Switching to Native mid-Reverse & exiting Reverse MUST NOT abort on failing CarPlay teardown!
+    switcher.switch_to_native().unwrap();
+    let rev_off = switcher.on_reverse_changed(false).unwrap();
+    assert_eq!(rev_off.active_surface, ProjectionSurface::Native);
+    assert!(rev_off
+        .hal_commands
+        .contains(&CarCommand::Audio(AudioCommand::ReleaseFocus {
+            stream: AudioStream::Media,
+        })));
+
+    // 2. P0-5: Active AA -> Reverse -> switch to CarPlay mid-Reverse -> Reverse exit MUST
+    // transition suspended AA to BackgroundWarm & release AA's Media focus!
+    let (mut hu_aa, mut phone) = establish_full_aa_session();
+    hu_aa.apply_focus_mode(ProjectionFocusMode::Active).unwrap();
+    let _ = hu_aa.take_tx_bytes();
+    let mut af = ProtoWriter::new();
+    af.write_uint32(1, AudioFocusRequestType::Gain as u32);
+    let af_wire = phone.send_msg(CH_CONTROL, true, true, CTRL_AUDIO_FOCUS_REQUEST, af.into_bytes());
+    hu_aa.feed_tcp(&af_wire).unwrap();
+    let _ = hu_aa.drain_hal_commands();
+    let _ = hu_aa.take_tx_bytes();
+    assert!(hu_aa.owned_audio_streams().contains(&AudioStream::Media));
+
+    let cp_shared = Arc::new(Mutex::new(MockCarPlayState {
+        connected: true,
+        focus_mode: None,
+        inputs_received: Vec::new(),
+        night_mode: true,
+        release_held_inputs_calls: 0,
+    }));
+
+    let mut sw2 = ProjectionSwitcher::new();
+    sw2.register(Box::new(hu_aa));
+    sw2.register(Box::new(MockCarPlayProvider {
+        shared: Arc::clone(&cp_shared),
+    }));
+    sw2.switch_to_projection(ProjectionKind::AndroidAuto).unwrap();
+    sw2.on_reverse_changed(true).unwrap();
+    assert_eq!(sw2.suspended_projection(), Some(ProjectionKind::AndroidAuto));
+
+    // User switches target to CarPlay while Reverse is engaged
+    sw2.switch_to_projection(ProjectionKind::CarPlay).unwrap();
+    assert_eq!(sw2.active_surface(), ProjectionSurface::BackupCamera);
+
+    // Exiting Reverse activates CarPlay AND cleanly deactivates suspended Android Auto!
+    let out = sw2.on_reverse_changed(false).unwrap();
+    assert_eq!(
+        out.active_surface,
+        ProjectionSurface::Projection(ProjectionKind::CarPlay)
+    );
+    assert_eq!(sw2.suspended_projection(), None);
+    assert_eq!(
+        out.plane_action,
+        PlaneSwapAction::ActivateProjection {
+            target: ProjectionKind::CarPlay,
+            deactivated: Some(ProjectionKind::AndroidAuto),
+            request_keyframe: true,
+        }
+    );
+    assert!(out
+        .hal_commands
+        .contains(&CarCommand::Audio(AudioCommand::ReleaseFocus {
+            stream: AudioStream::Media,
+        })));
+}
+
+#[test]
+fn p0_2_deframer_bounds_pre_tls_oom_post_tls_plaintext_zero_cont_and_length_mismatch() {
+    // 1. rx_buf hard cap (128 KiB) prevents unbounded buffering
+    let mut deframer = AapDeframer::new();
+    let giant = vec![0u8; MAX_RX_BUF_BYTES + 1];
+    assert_eq!(
+        deframer.push_bytes(&giant),
+        Err(FrameError::RxBufferOverflow(MAX_RX_BUF_BYTES + 1))
+    );
+
+    // 2. Pre-TLS policy rejects non-zero channels immediately BEFORE buffering into partials!
+    deframer.set_tls_policy(TlsFramePolicy::PreTlsControlOnly);
+    let non_ch0_frag = [CH_VIDEO, FLAG_FIRST, 0, 4, 0, 0, 0, 16, 1, 2, 3, 4];
+    deframer.push_bytes(&non_ch0_frag).unwrap();
+    assert_eq!(
+        deframer.next_message(None),
+        Err(FrameError::PreTlsViolation { channel: CH_VIDEO })
+    );
+
+    // 3. Concurrent partials cap (MAX_CONCURRENT_PARTIALS = 10) blocks 256-channel OOM!
+    let mut df_cap = AapDeframer::new();
+    for ch in 0..(MAX_CONCURRENT_PARTIALS as u8) {
+        let frag = [ch, FLAG_FIRST, 0, 4, 0, 0, 0, 32, 0, 1, 2, 3];
+        df_cap.push_bytes(&frag).unwrap();
+        assert_eq!(df_cap.next_message(None).unwrap(), None);
+    }
+    let over_ch = MAX_CONCURRENT_PARTIALS as u8;
+    let frag_over = [over_ch, FLAG_FIRST, 0, 4, 0, 0, 0, 32, 0, 1, 2, 3];
+    df_cap.push_bytes(&frag_over).unwrap();
+    assert_eq!(
+        df_cap.next_message(None),
+        Err(FrameError::TooManyPartials(MAX_CONCURRENT_PARTIALS + 1))
+    );
+
+    // 4. 0-byte continuation frame rejected (prevents infinite empty-continuation CPU DoS)
+    let mut df_zero = AapDeframer::new();
+    df_zero
+        .push_bytes(&[CH_VIDEO, FLAG_FIRST, 0, 4, 0, 0, 0, 8, 0, 1, 2, 3])
+        .unwrap();
+    assert_eq!(df_zero.next_message(None).unwrap(), None);
+    df_zero.push_bytes(&[CH_VIDEO, 0, 0, 0]).unwrap();
+    assert_eq!(
+        df_zero.next_message(None),
+        Err(FrameError::EmptyContinuation { channel: CH_VIDEO })
+    );
+
+    // 5. Length mismatch on LAST fragment (expected 10, got 8) rejected!
+    let mut df_len = AapDeframer::new();
+    df_len
+        .push_bytes(&[CH_VIDEO, FLAG_FIRST, 0, 4, 0, 0, 0, 10, 0, 1, 2, 3])
+        .unwrap();
+    assert_eq!(df_len.next_message(None).unwrap(), None);
+    df_len
+        .push_bytes(&[CH_VIDEO, FLAG_LAST, 0, 4, 4, 5, 6, 7])
+        .unwrap();
+    assert_eq!(
+        df_len.next_message(None),
+        Err(FrameError::LengthMismatch {
+            channel: CH_VIDEO,
+            expected: 10,
+            actual: 8,
+        })
+    );
+
+    // 6. Control-flag mismatch on continuation rejected, and duplicate FIRST rejected!
+    let mut df_ctrl = AapDeframer::new();
+    df_ctrl
+        .push_bytes(&[CH_VIDEO, FLAG_FIRST, 0, 4, 0, 0, 0, 8, 0, 1, 2, 3])
+        .unwrap();
+    assert_eq!(df_ctrl.next_message(None).unwrap(), None);
+    df_ctrl
+        .push_bytes(&[CH_VIDEO, FLAG_LAST | FLAG_CONTROL, 0, 4, 4, 5, 6, 7])
+        .unwrap();
+    assert_eq!(
+        df_ctrl.next_message(None),
+        Err(FrameError::MixedFragmentControl { channel: CH_VIDEO })
+    );
+    df_ctrl
+        .push_bytes(&[CH_VIDEO, FLAG_FIRST, 0, 4, 0, 0, 0, 8, 0, 1, 2, 3])
+        .unwrap();
+    assert_eq!(
+        df_ctrl.next_message(None),
+        Err(FrameError::DuplicateFirstFrame { channel: CH_VIDEO })
+    );
+
+    // 7. Post-TLS policy rejects plaintext non-final fragment BEFORE partial insertion!
+    let mut df_post = AapDeframer::new();
+    df_post.set_tls_policy(TlsFramePolicy::PostTlsEncryptedOnly);
+    df_post
+        .push_bytes(&[CH_VIDEO, FLAG_FIRST, 0, 4, 0, 0, 0, 8, 0, 1, 2, 3])
+        .unwrap();
+    assert_eq!(
+        df_post.next_message(None),
+        Err(FrameError::PostTlsPlaintextViolation { channel: CH_VIDEO })
+    );
+}
+
+#[test]
+fn p0_3_state_machine_rejects_disconnected_bypass_post_tls_downgrade_and_unopened_channels() {
+    // 1. Disconnected session MUST reject VersionResponse (cannot bypass 2020 TLS clock gate!)
+    let mut hu_disc = AaSession::new(
+        HeadUnitProfile::mazda_gen1(),
+        LoopbackTestCipher::new(0x5A),
+        VpuPipeVideoSink::new(Vec::new()),
+        RecordingAudioSink::default(),
+    );
+    let ver_wire = AapMessage::new(CH_CONTROL, true, false, CTRL_VERSION_RESPONSE, vec![0, 1, 0, 7, 0, 0])
+        .encode_frames(None, MAX_FRAME_PAYLOAD)
+        .unwrap();
+    assert!(matches!(hu_disc.feed_tcp(&ver_wire), Err(AaError::Protocol(_))));
+    assert_eq!(hu_disc.state(), AaSessionState::Disconnected);
+
+    // 2. Running session MUST reject encrypted VersionResponse & SslHandshake (no state downgrade!)
+    let (mut hu, mut phone) = establish_full_aa_session();
+    let enc_ver = phone.send_msg(CH_CONTROL, true, true, CTRL_VERSION_RESPONSE, vec![0, 1, 0, 7, 0, 0]);
+    assert!(matches!(hu.feed_tcp(&enc_ver), Err(AaError::Protocol(_))));
+    assert_eq!(hu.state(), AaSessionState::Running);
+
+    let enc_ssl = phone.send_msg(CH_CONTROL, true, true, CTRL_SSL_HANDSHAKE, b"downgrade".to_vec());
+    assert!(matches!(hu.feed_tcp(&enc_ssl), Err(AaError::Protocol(_))));
+    assert_eq!(hu.state(), AaSessionState::Running);
+
+    // 3. Unopened channel traffic (CH_AUDIO_SYSTEM was never opened) MUST be rejected!
+    let unopened_msg = phone.send_msg(
+        greenlight_aa::channels::CH_AUDIO_SYSTEM,
+        false,
+        true,
+        MEDIA_SETUP_REQUEST,
+        vec![],
+    );
+    assert!(matches!(hu.feed_tcp(&unopened_msg), Err(AaError::Protocol(_))));
+
+    // 4. Mismatched ChannelOpenRequest header vs payload channel MUST be rejected!
+    let mut bad_open = ProtoWriter::new();
+    bad_open.write_int32(1, 0);
+    bad_open.write_uint32(2, u32::from(CH_VIDEO));
+    let mismatch_wire = phone.send_msg(
+        greenlight_aa::channels::CH_AUDIO_SYSTEM,
+        true,
+        true,
+        CTRL_CHANNEL_OPEN_REQUEST,
+        bad_open.into_bytes(),
+    );
+    assert!(matches!(hu.feed_tcp(&mismatch_wire), Err(AaError::Protocol(_))));
+}
+
+#[test]
+fn p0_4_background_and_reverse_gate_vpu_video_focus_nav_focus_and_hud() {
+    // Session starts in BackgroundWarm (focus = Native) -> NEVER grants Projected or writes VPU!
+    let (mut hu, mut phone) = establish_full_aa_session();
+    assert_eq!(hu.focus_mode(), ProjectionFocusMode::BackgroundWarm);
+    assert_eq!(hu.video_channel().focus, VideoFocusMode::Native);
+
+    // 1. Phone requests VideoFocus while AA is BackgroundWarm -> MUST receive Native (2), NOT Projected!
+    let vfreq = phone.send_msg(CH_VIDEO, false, true, MEDIA_VIDEO_FOCUS_REQUEST, vec![]);
+    hu.feed_tcp(&vfreq).unwrap();
+    let vfresp = phone.recv_all(&hu.take_tx_bytes());
+    assert_eq!(vfresp[0].msg_type, MEDIA_VIDEO_FOCUS_NOTIFICATION);
+    let mut pr = ProtoReader::new(&vfresp[0].payload);
+    let (_, mode_val) = pr.next_field().unwrap().unwrap();
+    assert_eq!(mode_val.as_u32(1).unwrap(), VideoFocusMode::Native as u32);
+
+    // 2. Phone sends H.264 SPS/PPS + IDR while AA is BackgroundWarm -> MUST NOT write to VPU sink,
+    //    yet MUST cache SPS/PPS and reply MediaAck so session stays warm!
+    let sps_pps = vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80];
+    let bg_cfg = phone.send_msg(CH_VIDEO, false, true, MEDIA_DATA, sps_pps.clone());
+    hu.feed_tcp(&bg_cfg).unwrap();
+    let ack1 = phone.recv_all(&hu.take_tx_bytes());
+    assert_eq!(ack1[0].msg_type, MEDIA_ACK_INDICATION);
+
+    let mut bg_idr = 1000u64.to_be_bytes().to_vec();
+    bg_idr.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0xAA, 0xBB]);
+    let bg_idr_wire = phone.send_msg(CH_VIDEO, false, true, MEDIA_DATA_WITH_TIMESTAMP, bg_idr);
+    hu.feed_tcp(&bg_idr_wire).unwrap();
+    let ack2 = phone.recv_all(&hu.take_tx_bytes());
+    assert_eq!(ack2[0].msg_type, MEDIA_ACK_INDICATION);
+    assert_eq!(hu.video_sink().config_packets(), 0);
+    assert_eq!(hu.video_sink().frames_written(), 0);
+    assert_eq!(hu.video_sink().bytes_written(), 0);
+    assert_eq!(hu.video_channel().cached_sps_pps(), sps_pps);
+
+    // 3. Phone requests NavFocus & sends HUD turn while BackgroundWarm -> denied (NAV_FOCUS_NATIVE) & zero HUD!
+    let nav_req = phone.send_msg(CH_CONTROL, true, true, CTRL_NAV_FOCUS_REQUEST, vec![8, 2]);
+    hu.feed_tcp(&nav_req).unwrap();
+    let nav_resp = phone.recv_all(&hu.take_tx_bytes());
+    assert_eq!(nav_resp[0].msg_type, CTRL_NAV_FOCUS_RESPONSE);
+    let mut nr = ProtoReader::new(&nav_resp[0].payload);
+    assert_eq!(nr.next_field().unwrap().unwrap().1.as_u32(1).unwrap(), 1); // NAV_FOCUS_NATIVE
+
+    let mut ns = ProtoWriter::new();
+    ns.write_uint32(1, 1);
+    hu.feed_tcp(&phone.send_msg(CH_NAV_STATUS, false, true, NAV_STATUS_UPDATE, ns.into_bytes()))
+        .unwrap();
+    let mut nt = ProtoWriter::new();
+    nt.write_string(1, "Background St");
+    nt.write_uint32(2, 2);
+    nt.write_uint32(3, 4);
+    let evs = hu
+        .feed_tcp(&phone.send_msg(CH_NAV_STATUS, false, true, NAV_TURN_EVENT, nt.into_bytes()))
+        .unwrap();
+    assert!(evs.is_empty());
+    assert!(hu.drain_hal_commands().is_empty());
+
+    // 4. Once activated, cached SPS/PPS auto-injects before the very next P-frame!
+    hu.apply_focus_mode(ProjectionFocusMode::Active).unwrap();
+    let _ = hu.take_tx_bytes();
+    let mut pf = 2000u64.to_be_bytes().to_vec();
+    pf.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x33]);
+    hu.feed_tcp(&phone.send_msg(CH_VIDEO, false, true, MEDIA_DATA_WITH_TIMESTAMP, pf))
+        .unwrap();
+    assert_eq!(hu.video_sink().config_packets(), 1);
+    assert_eq!(hu.video_sink().frames_written(), 1);
+}
+
+#[test]
+fn p0_5_audio_focus_releases_voice_nav_never_kills_carplay_and_tcp_disconnect_cleans_up() {
+    let (mut hu, mut phone) = establish_full_aa_session();
+
+    // 1. While AA is BackgroundWarm (CarPlay owns Media), incoming AA AudioFocusRequest(Gain)
+    //    MUST NOT emit ReleaseFocus { Media } (which would kill CarPlay's music)!
+    let mut gain = ProtoWriter::new();
+    gain.write_uint32(1, AudioFocusRequestType::Gain as u32);
+    let bg_af = phone.send_msg(CH_CONTROL, true, true, CTRL_AUDIO_FOCUS_REQUEST, gain.into_bytes());
+    hu.feed_tcp(&bg_af).unwrap();
+    assert!(hu.drain_hal_commands().is_empty());
+    assert_eq!(hu.audio_focus(), AudioFocusState::LossTransient);
+
+    // 2. Activate AA -> request GainTransient (Voice) & GainTransientMayDuck (Navigation) ->
+    //    Release MUST release BOTH Voice AND Navigation (zero permanent ducking leak)!
+    hu.apply_focus_mode(ProjectionFocusMode::Active).unwrap();
+    let _ = hu.take_tx_bytes();
+
+    for req_t in [
+        AudioFocusRequestType::GainTransient,
+        AudioFocusRequestType::GainTransientMayDuck,
+    ] {
+        let mut w = ProtoWriter::new();
+        w.write_uint32(1, req_t as u32);
+        hu.feed_tcp(&phone.send_msg(CH_CONTROL, true, true, CTRL_AUDIO_FOCUS_REQUEST, w.into_bytes()))
+            .unwrap();
+    }
+    let _ = hu.drain_hal_commands();
+    assert!(hu.owned_audio_streams().contains(&AudioStream::Voice));
+    assert!(hu.owned_audio_streams().contains(&AudioStream::Navigation));
+
+    let mut rel = ProtoWriter::new();
+    rel.write_uint32(1, AudioFocusRequestType::Release as u32);
+    hu.feed_tcp(&phone.send_msg(CH_CONTROL, true, true, CTRL_AUDIO_FOCUS_REQUEST, rel.into_bytes()))
+        .unwrap();
+    let rel_cmds = hu.drain_hal_commands();
+    assert!(rel_cmds.contains(&CarCommand::Audio(AudioCommand::ReleaseFocus {
+        stream: AudioStream::Voice,
+    })));
+    assert!(rel_cmds.contains(&CarCommand::Audio(AudioCommand::ReleaseFocus {
+        stream: AudioStream::Navigation,
+    })));
+    assert!(hu.owned_audio_streams().is_empty());
+
+    // 3. Unexpected TCP EOF (`on_tcp_disconnected`): starts Media audio, holds touch, enables HUD,
+    //    then drops TCP abruptly -> MUST release audio focus, stop audio sink, clear HUD, clear inputs!
+    let mut gain2 = ProtoWriter::new();
+    gain2.write_uint32(1, AudioFocusRequestType::Gain as u32);
+    hu.feed_tcp(&phone.send_msg(CH_CONTROL, true, true, CTRL_AUDIO_FOCUS_REQUEST, gain2.into_bytes()))
+        .unwrap();
+    let mut astart = ProtoWriter::new();
+    astart.write_int32(1, 9);
+    astart.write_uint32(2, 0);
+    hu.feed_tcp(&phone.send_msg(CH_AUDIO_MEDIA, false, true, MEDIA_START_INDICATION, astart.into_bytes()))
+        .unwrap();
+    hu.send_input_at(
+        &InputEvent::Touch {
+            slot: 0,
+            x: 100,
+            y: 100,
+            phase: TouchPhase::Down,
+        },
+        50_000,
+    )
+    .unwrap();
+    let mut ns = ProtoWriter::new();
+    ns.write_uint32(1, 1);
+    hu.feed_tcp(&phone.send_msg(CH_NAV_STATUS, false, true, NAV_STATUS_UPDATE, ns.into_bytes()))
+        .unwrap();
+    let mut nt = ProtoWriter::new();
+    nt.write_string(1, "Drop Rd");
+    nt.write_uint32(2, 1);
+    nt.write_uint32(3, 4);
+    hu.feed_tcp(&phone.send_msg(CH_NAV_STATUS, false, true, NAV_TURN_EVENT, nt.into_bytes()))
+        .unwrap();
+    let _ = hu.drain_hal_commands();
+
+    let disc_evs = hu.on_tcp_disconnected();
+    assert!(disc_evs.contains(&AaEvent::Disconnected));
+    assert!(disc_evs.contains(&AaEvent::HudUpdate(HudCommand::ClearHud)));
+    let disc_cmds = hu.drain_hal_commands();
+    assert!(disc_cmds.contains(&CarCommand::Audio(AudioCommand::ReleaseFocus {
+        stream: AudioStream::Media,
+    })));
+    assert!(disc_cmds.contains(&CarCommand::Hud(HudCommand::ClearHud)));
+    assert!(hu.audio_sink().stops.contains(&CH_AUDIO_MEDIA));
+    assert!(!hu.has_held_inputs());
+    assert_eq!(hu.state(), AaSessionState::Disconnected);
+    assert!(hu.take_tx_bytes().is_empty());
+}
+
+#[test]
+fn p0_6_and_p1_rotary_i32_min_wpp_redaction_validation_proto_tags_and_separate_sps_pps() {
+    // 1. P0-6: `Rotary { delta: i32::MIN }` MUST NOT panic in debug OR OOM-loop in release!
+    let mut enc = greenlight_aa::AaInputEncoder::new(800, 480);
+    let reps = enc.encode_hal_input(
+        &InputEvent::Rotary {
+            id: RotaryId::Commander,
+            delta: i32::MIN,
+        },
+        1000,
+    );
+    assert_eq!(reps.len(), 8);
+    assert!(reps.iter().all(|r| matches!(
+        r,
+        AaInputReport::Relative {
+            scan_code: REL_SCAN_ROTARY_WHEEL,
+            delta: -1,
+            ..
+        }
+    )));
+
+    // 2. P1-1: WifiApConfig redacts passphrase in Debug & validates parameters cleanly
+    let ap = WifiApConfig::mazda_default("Mazda-AA", "SuperSecretWPA2!", "aa:bb:cc:dd:ee:ff");
+    let dbg = format!("{ap:?}");
+    assert!(!dbg.contains("SuperSecretWPA2!"));
+    assert!(dbg.contains("<redacted>"));
+    assert!(ap.validate().is_ok());
+
+    let bad_ap = WifiApConfig::mazda_default("", "short", "not-a-mac");
+    assert!(matches!(bad_ap.validate(), Err(WppError::InvalidConfig(_))));
+
+    // 3. P1-2: WppFrameDecoder drains malformed frame before returning error (no permanent wedge!)
+    let mut dec = WppFrameDecoder::new();
+    // Frame 1: malformed protobuf (field tag 0) on WifiStartRequest
+    dec.push(&[0x00, 0x01, 0x00, 0x01, 0x00]).unwrap();
+    // Frame 2: valid WifiVersionRequest right behind it
+    dec.push(&[0x00, 0x00, 0x00, 0x04]).unwrap();
+    assert!(dec.next_message().is_err());
+    assert_eq!(dec.next_message().unwrap(), Some(WppMessage::WifiVersionRequest));
+
+    // 4. P1-3: 64-bit protobuf tag > u32::MAX rejected instead of truncated
+    let mut bad_tag = ProtoWriter::new();
+    bad_tag.write_varint_raw(1u64 << 35);
+    bad_tag.write_varint_raw(1);
+    assert_eq!(
+        ProtoReader::new(bad_tag.as_bytes()).next_field(),
+        Err(ProtoError::InvalidTag)
+    );
+
+    // 5. P1-4: Separate SPS packet followed by separate PPS packet preserves BOTH independently,
+    //    and [SPS][P-slice] is delivered as video (NOT dropped as config-only)!
+    let mut vch = greenlight_aa::AaVideoChannel::new();
+    let mut vsink = VpuPipeVideoSink::new(Vec::new());
+    vch.set_focus(VideoFocusMode::Projected, true, &mut vsink);
+    let sps = vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E];
+    let pps = vec![0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80];
+    vch.on_message(MEDIA_DATA, &sps, &mut vsink).unwrap();
+    vch.on_message(MEDIA_DATA, &pps, &mut vsink).unwrap();
+    let mut expected = sps.clone();
+    expected.extend_from_slice(&pps);
+    assert_eq!(vch.cached_sps_pps(), expected);
+    assert_eq!(vsink.config_packets(), 2);
+
+    // Combined [SPS][P-slice] (nal_count == 2, has_vcl == true) MUST be delivered as video frame!
+    let mut sps_plus_p = sps;
+    sps_plus_p.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9A, 0x11, 0x22]);
+    vch.on_message(MEDIA_DATA, &sps_plus_p, &mut vsink).unwrap();
+    assert_eq!(vsink.frames_written(), 1);
 }
