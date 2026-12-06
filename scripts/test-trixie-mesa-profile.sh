@@ -191,6 +191,16 @@ fi
 PREFLIGHT_OUT="$(GREENLIGHT_SYSROOT_DIR="$TMP_ROOT/empty-sysroot" bash "$IMAGE_SCRIPT" --sysroot-profile trixie --check-deps 2>&1 || true)"
 assert_contains "$PREFLIGHT_OUT" "expected Debian Trixie sysroot" "build-cmu-image.sh --sysroot-profile trixie fails closed on non-Trixie sysroot at preflight"
 
+# Check that Trixie sysroot builder includes required D-Bus + ALSA runtime config packages & checks
+if grep -Fq 'dbus-system-bus-common' "$SYSROOT_SCRIPT" \
+   && grep -Fq 'libasound2-data' "$SYSROOT_SCRIPT" \
+   && grep -Fq 'usr/share/dbus-1/system.conf' "$SYSROOT_SCRIPT" \
+   && grep -Fq 'usr/share/alsa/alsa.conf' "$SYSROOT_SCRIPT"; then
+  pass "build-trixie-sysroot.sh stages & verifies D-Bus system.conf and ALSA alsa.conf (arch:all)"
+else
+  fail "build-trixie-sysroot.sh missing D-Bus system.conf / ALSA alsa.conf staging or checks"
+fi
+
 # Check that Bookworm vs Trixie Mesa layout + UsrMerge + VERNEED checks exist in build-cmu-image.sh
 if grep -Fq 'MESA_LAYOUT="direct-gallium"' "$IMAGE_SCRIPT" \
    && grep -Fq 'MESA_LAYOUT="dri-megadriver"' "$IMAGE_SCRIPT" \
@@ -274,6 +284,13 @@ if [ -n "$VERIFY_SYSROOT" ] && [ -n "$VERIFY_MESA" ]; then
     pass "Real Trixie sysroot profile verified ($(grep '^libc6:armhf=' "$PROF_SYS"), $(grep '^bluez:armhf=' "$PROF_SYS"))"
   else
     fail "Missing or invalid Trixie sysroot profile at $PROF_SYS"
+  fi
+  if [ -f "$VERIFY_SYSROOT/arm-tools/rootfs/usr/share/dbus-1/system.conf" ] \
+     && [ -f "$VERIFY_SYSROOT/arm-tools/rootfs/usr/share/dbus-1/system.d/bluetooth.conf" ] \
+     && [ -f "$VERIFY_SYSROOT/arm-tools/rootfs/usr/share/alsa/alsa.conf" ]; then
+    pass "Real Trixie sysroot runtime configs verified (dbus system.conf + bluetooth.conf + alsa.conf)"
+  else
+    fail "Missing required D-Bus or ALSA runtime configs in $VERIFY_SYSROOT/arm-tools/rootfs"
   fi
   if [ -f "$PROF_MESA" ] && grep -Fq "profile=trixie" "$PROF_MESA" && grep -Fq "layout=direct-gallium" "$PROF_MESA"; then
     pass "Real Trixie Mesa overlay profile verified ($(grep '^mesa_ver=' "$PROF_MESA"), $(grep '^min_glibc=' "$PROF_MESA"))"

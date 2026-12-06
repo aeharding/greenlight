@@ -151,10 +151,13 @@ SEED_PKGS=(
   zlib1g:armhf
   bluez:armhf
   dbus-daemon:armhf
+  dbus-system-bus-common
+  dbus-session-bus-common
   hostapd:armhf
   wpasupplicant:armhf
   iw:armhf
   alsa-utils:armhf
+  libasound2-data
   v4l-utils:armhf
 )
 
@@ -197,11 +200,16 @@ while queue:
         if line.startswith(("Depends:", "PreDepends:")):
             dep = line.split(":", 1)[1].strip()
             if dep.startswith("<") and dep.endswith(">"):
-                continue
-            dep_name = dep.split()[0]
-            if ":" not in dep_name:
-                dep_name = dep_name + ":armhf"
-            if dep_name not in seen:
+                # Debian prints Architecture:all dependencies of :armhf packages as `<pkg:armhf>`
+                # (e.g. `<libasound2-data:armhf>`, `<dbus-session-bus-common:armhf>`).
+                # Strip angle brackets & `:armhf` and enqueue the arch-all name; pure virtual
+                # packages naturally drop out at the `apt-cache policy` Candidate check.
+                dep_name = dep[1:-1].split()[0].split(":")[0]
+            else:
+                dep_name = dep.split()[0]
+                if ":" not in dep_name:
+                    dep_name = dep_name + ":armhf"
+            if dep_name and dep_name not in seen:
                 queue.append(dep_name)
 
 for p in sorted(set(resolved)):
@@ -241,6 +249,16 @@ req_bins = [
     "usr/sbin/wpa_supplicant",
     "usr/libexec/bluetooth/bluetoothd",
 ]
+
+req_configs = [
+    "usr/share/dbus-1/system.conf",
+    "usr/share/dbus-1/system.d/bluetooth.conf",
+    "usr/share/alsa/alsa.conf",
+]
+for rel in req_configs:
+    p = os.path.join(root, rel)
+    if not os.path.isfile(p):
+        raise SystemExit(f"FAIL: required Trixie runtime config missing: {rel}")
 
 search_dirs = [
     os.path.join(root, "usr/lib/arm-linux-gnueabihf"),
