@@ -864,5 +864,173 @@ CARGO_TARGET_DIR="$CUSTOM_TARGET" "$PACKER" \
 grep -Fq 'kexec_mode = "staged"' "${CUSTOM_SIM}/cmu-boot.toml" || { echo "FAIL: CARGO_TARGET_DIR pack missing staged kexec_mode!" >&2; exit 1; }
 echo "  [PASS] CARGO_TARGET_DIR honored cleanly for host greenlight-boot resolution"
 
+echo "=== [Test 18] #45 Artifact hygiene gates (verbatim gz-in-lz4 double-compression, unstripped ELF, dup firmware) ==="
+HYG_WORK="${WORK}/hygiene-gates"
+mkdir -p "$HYG_WORK"
+python3 - "$HYG_WORK" <<'PY'
+import gzip, pathlib, struct, sys
+
+root = pathlib.Path(sys.argv[1])
+
+def make_cpio_newc(files):
+    buf = bytearray()
+    for idx, (name, mode, data) in enumerate(files, start=1):
+        nb = name.encode("utf-8") + b"\x00"
+        hdr = (
+            b"070701"
+            + f"{idx:08x}{mode:08x}{0:08x}{0:08x}{1:08x}{0:08x}{len(data):08x}"
+              f"{0:08x}{0:08x}{0:08x}{0:08x}{len(nb):08x}{0:08x}".encode("ascii")
+        )
+        buf.extend(hdr)
+        buf.extend(nb)
+        while len(buf) % 4:
+            buf.append(0)
+        buf.extend(data)
+        while len(buf) % 4:
+            buf.append(0)
+    tn = b"TRAILER!!!\x00"
+    buf.extend(b"070701" + b"0" * (8 * 11) + f"{len(tn):08x}".encode("ascii") + b"0" * 8)
+    buf.extend(tn)
+    while len(buf) % 4:
+        buf.append(0)
+    return bytes(buf)
+
+def encode_lz4_legacy_literals(raw: bytes) -> bytes:
+    """Wrap `raw` in a valid LZ4 legacy stream containing pure literal blocks (reproduces verbatim gz-in-lz4!)."""
+    out = bytearray(b"\x02\x21\x4c\x18")
+    # Split into <=64 KiB literal-only blocks
+    pos = 0
+    while pos < len(raw):
+        chunk = raw[pos : pos + 65536]
+        blk = bytearray()
+        lit_len = len(chunk)
+        if lit_len >= 15:
+            blk.append(0xF0)
+            rem = lit_len - 15
+            while rem >= 255:
+                blk.append(255)
+                rem -= 255
+            blk.append(rem)
+        else:
+            blk.append(lit_len << 4)
+        blk.extend(chunk)
+        out.extend(struct.pack("<I", len(blk)))
+        out.extend(blk)
+        pos += len(chunk)
+    out.extend(struct.pack("<I", len(raw)))
+    return bytes(out)
+
+def make_zimage(piggy: bytes) -> bytes:
+    hdr = bytearray(0x40)
+    hdr[0x24:0x28] = struct.pack("<I", 0x016f2818)
+    hdr[0x28:0x2c] = struct.pack("<I", 0)
+    total = len(hdr) + len(piggy)
+    hdr[0x2c:0x30] = struct.pack("<I", total)
+    return bytes(hdr) + piggy
+
+def make_unstripped_elf32() -> bytes:
+    # Valid ARM32 ET_EXEC with a real SHT_SYMTAB section header
+    ehdr = bytearray(52)
+    ehdr[0:4] = b"\x7fELF"
+    ehdr[4], ehdr[5], ehdr[6] = 1, 1, 1
+    shstr = b"\x00.shstrtab\x00.symtab\x00"
+    shstr_off = 52 + 32
+    shoff = (shstr_off + len(shstr) + 3) & ~3
+    struct.pack_into("<HHIIIIIHHHHHH", ehdr, 16, 2, 40, 1, 0x10000, 52, shoff, 0x05000400, 52, 32, 1, 40, 3, 1)
+    phdr = struct.pack("<IIIIIIII", 1, 0, 0x10000, 0x10000, 52, 52, 5, 0x10000)
+    pad = b"\x00" * (shoff - (shstr_off + len(shstr)))
+    sh0 = b"\x00" * 40
+    sh1 = struct.pack("<IIIIIIIIII", 1, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0)
+    sh2 = struct.pack("<IIIIIIIIII", 11, 2, 0, 0, 0, 16, 0, 0, 4, 16)
+    return bytes(ehdr + phdr + shstr + pad + sh0 + sh1 + sh2)
+
+# Clean single-pass LZ4 zImage wrapping >= 80 KiB kernel + uncompressed 72 KiB cpio -> MUST PASS!
+raw_cpio = make_cpio_newc([
+    ("init", 0o100755, b"#!/bin/sh\nexec /bin/greenlightd\n"),
+    ("lib/firmware/ti-connectivity/wl128x-fw-4-mr.bin", 0o100644, b"FW" * 36000),
+])
+clean_img = b"\x00" * (80 * 1024) + raw_cpio
+(root / "zImage-clean-lz4").write_bytes(make_zimage(encode_lz4_legacy_literals(clean_img)))
+
+# P1-1 regression: verbatim gzip(cpio) >= 64 KiB embedded inside outer LZ4 legacy literal block -> MUST REJECT!
+gz_cpio = gzip.compress(raw_cpio, compresslevel=6)
+dbl_img = b"\x00" * (80 * 1024) + gz_cpio
+dbl_lz4 = encode_lz4_legacy_literals(dbl_img)
+assert b"\x1f\x8b\x08" in dbl_lz4, "gzip stream must sit verbatim inside LZ4 literal block"
+(root / "zImage-verbatim-gz-in-lz4").write_bytes(make_zimage(dbl_lz4))
+
+# Unstripped carrier binary -> MUST REJECT!
+(root / "carrier-unstripped").write_bytes(make_unstripped_elf32())
+
+# Duplicate firmware across zImage-initramfs and rootfs-a -> MUST REJECT!
+dup_rootfs = root / "dup-rootfs"
+(dup_rootfs / "lib/firmware/ti-connectivity").mkdir(parents=True)
+(dup_rootfs / "lib/firmware/ti-connectivity/wl128x-fw-4-mr.bin").write_bytes(b"FW" * 36000)
+
+# Clean auxiliary artifacts
+(root / "oc_kexec_jump.ko").write_bytes(b"\x7fELF\x01\x01\x01\x00" + b"J" * 512)
+(root / "imx6q-mazda-cmu.dtb").write_bytes(b"\xd0\x0d\xfe\xed" + b"\x00" * 512)
+(root / "initramfs.cpio").write_bytes(raw_cpio)
+PY
+
+# 18a. Clean single-pass LZ4 zImage + uncompressed .cpio MUST PASS!
+HYG_OK_DIR="${HYG_WORK}/pack-clean"
+mkdir -p "$HYG_OK_DIR"
+"$PACKER" \
+  --kexec-module "${HYG_WORK}/oc_kexec_jump.ko" \
+  --kernel "${HYG_WORK}/zImage-clean-lz4" \
+  --dtb "${HYG_WORK}/imx6q-mazda-cmu.dtb" \
+  --initramfs "${HYG_WORK}/initramfs.cpio" \
+  --target-dir "$HYG_OK_DIR" \
+  --no-carrier-bin \
+  --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null
+
+# 18b. P1-1 verbatim gz-in-lz4 double-compressed zImage MUST BE REJECTED with zero target mutation!
+HYG_DBL_DIR="${HYG_WORK}/pack-dbl"
+mkdir -p "$HYG_DBL_DIR"
+if "$PACKER" \
+  --kexec-module "${HYG_WORK}/oc_kexec_jump.ko" \
+  --kernel "${HYG_WORK}/zImage-verbatim-gz-in-lz4" \
+  --dtb "${HYG_WORK}/imx6q-mazda-cmu.dtb" \
+  --initramfs "${HYG_WORK}/initramfs.cpio" \
+  --target-dir "$HYG_DBL_DIR" \
+  --no-carrier-bin \
+  --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null 2>&1; then
+  echo "FAIL: pack-sd-card.sh unexpectedly accepted verbatim gz-in-lz4 double-compressed zImage!" >&2
+  exit 1
+fi
+[[ ! -f "${HYG_DBL_DIR}/cmu-boot.toml" ]] || { echo "FAIL: failed hygiene gate mutated target dir!" >&2; exit 1; }
+
+# 18c. Unstripped carrier ELF MUST BE REJECTED!
+HYG_UNSTRIP_DIR="${HYG_WORK}/pack-unstrip"
+mkdir -p "$HYG_UNSTRIP_DIR"
+if "$PACKER" \
+  --kexec-module "${HYG_WORK}/oc_kexec_jump.ko" \
+  --kernel "${HYG_WORK}/zImage-clean-lz4" \
+  --dtb "${HYG_WORK}/imx6q-mazda-cmu.dtb" \
+  --initramfs "${HYG_WORK}/initramfs.cpio" \
+  --carrier-bin "${HYG_WORK}/carrier-unstripped" \
+  --target-dir "$HYG_UNSTRIP_DIR" \
+  --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null 2>&1; then
+  echo "FAIL: pack-sd-card.sh unexpectedly accepted unstripped carrier ELF!" >&2
+  exit 1
+fi
+
+# 18d. Duplicate firmware across initramfs & rootfs-a MUST BE REJECTED!
+if "$PACKER" \
+  --kexec-module "${HYG_WORK}/oc_kexec_jump.ko" \
+  --kernel "${HYG_WORK}/zImage-clean-lz4" \
+  --dtb "${HYG_WORK}/imx6q-mazda-cmu.dtb" \
+  --initramfs "${HYG_WORK}/initramfs.cpio" \
+  --rootfs-a "${HYG_WORK}/dup-rootfs" \
+  --output-image "${HYG_WORK}/dup.img" \
+  --boot-mib 36 --sys-mib 8 --data-mib 8 \
+  --no-carrier-bin \
+  --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null 2>&1; then
+  echo "FAIL: pack-sd-card.sh unexpectedly accepted duplicate firmware across initramfs + rootfs-a!" >&2
+  exit 1
+fi
+echo "  [PASS] Artifact hygiene gates passed clean LZ4 zImage and rejected verbatim gz-in-lz4, unstripped ELF & dup firmware"
+
 echo "-------------------------------------------------------------------"
-echo "ALL_SD_PACKER_TESTS_PASSED (17/17)"
+echo "ALL_SD_PACKER_TESTS_PASSED (18/18)"

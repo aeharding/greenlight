@@ -3869,6 +3869,59 @@ fn vault_handoff_mem_rejects_unaligned_symlink_and_oversized_inputs() {
     assert!(read_vault_handoff_mem(Some(&link), 0, false).is_err());
 }
 
+#[test]
+fn vault_collect_selects_highest_last_seen_bt_mac_and_honors_last_paired_file() {
+    use greenlight_boot::{VaultEntryKind, VaultPackSources, collect_vault_bundle};
+
+    let work = TempDir::new("vault-multi-phone-mac");
+    let base = work.path().join("greenlight-data");
+    fs::create_dir_all(&base).unwrap();
+
+    // Multi-phone carplay_pairings.glp: second phone has higher last_seen_epoch_s -> MUST win!
+    let pairings_json = r#"{
+  "wifi_wpa2_passphrase": "GreenlightMultiPhone26!",
+  "controllers": [
+    {"controller_id": "old", "bt_mac": "11:11:11:11:11:11", "last_seen_epoch_s": 1700000100},
+    {"controller_id": "newest", "bt_mac": "de:ad:be:ef:00:02", "last_seen_epoch_s": 1765009999},
+    {"controller_id": "mid", "bt_mac": "22:22:22:22:22:22", "last_seen_epoch_s": 1750000500}
+  ]
+}"#;
+    fs::write(
+        base.join("carplay_pairings.glp"),
+        encode_glp1_frame(pairings_json, 1, 1, 1765010000),
+    )
+    .unwrap();
+
+    let bundle1 = collect_vault_bundle(&VaultPackSources {
+        data_dir: Some(work.path().to_path_buf()),
+        ..VaultPackSources::default()
+    })
+    .expect("collect multi-phone bundle");
+    let mac1 = bundle1
+        .entries
+        .iter()
+        .find(|e| e.kind == VaultEntryKind::LastBtMac)
+        .expect("LastBtMac present");
+    assert_eq!(
+        mac1.data, b"DE:AD:BE:EF:00:02",
+        "must pick controller with highest last_seen_epoch_s"
+    );
+
+    // Explicit plain-text `last_paired_iphone_mac` takes priority 1 (matches lib-runtime.sh:256-270)!
+    fs::write(base.join("last_paired_iphone_mac"), "aa:11:bb:22:cc:33\n").unwrap();
+    let bundle2 = collect_vault_bundle(&VaultPackSources {
+        data_dir: Some(work.path().to_path_buf()),
+        ..VaultPackSources::default()
+    })
+    .expect("collect bundle with explicit last_paired_iphone_mac");
+    let mac2 = bundle2
+        .entries
+        .iter()
+        .find(|e| e.kind == VaultEntryKind::LastBtMac)
+        .expect("LastBtMac present");
+    assert_eq!(mac2.data, b"AA:11:BB:22:CC:33");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_platform_stage_vault_and_clear_scrubs_backing_mem_cleanly() {

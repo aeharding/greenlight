@@ -1038,7 +1038,7 @@ fn load_from_gl_data_dir(
         data_dir.to_path_buf()
     };
 
-    // 1. Plain-text fallbacks (`wifi_psk`, `timezone`) if present alongside GLP1 files
+    // 1. Plain-text fallbacks (`wifi_psk`, `timezone`, `last_paired_iphone_mac`) alongside GLP1 files
     if let Some(raw) = read_optional_small_text(&base.join("wifi_psk"), 128)? {
         let t = raw.trim();
         if validate_wifi_psk(t).is_ok() {
@@ -1051,6 +1051,12 @@ fn load_from_gl_data_dir(
             *timezone = Some(t.to_string());
         }
     }
+    // Priority 1 (matches board/mazda-gen1/init/lib-runtime.sh:256-270): explicit plain-text MAC
+    if let Some(raw) = read_optional_small_text(&base.join("last_paired_iphone_mac"), 64)?
+        && let Ok(norm) = validate_and_normalize_bt_mac(raw.trim())
+    {
+        *last_bt_mac = Some(norm);
+    }
 
     // 2. `settings.glp` (+ `.bak`) -> `"timezone"`
     if let Some(json) = load_glp1_double_buffered(&base.join("settings.glp"))?
@@ -1060,15 +1066,17 @@ fn load_from_gl_data_dir(
         *timezone = Some(tz);
     }
 
-    // 3. `carplay_pairings.glp` (+ `.bak`) -> `"wifi_wpa2_passphrase"` + first valid `"bt_mac"`
+    // 3. `carplay_pairings.glp` (+ `.bak`) -> `"wifi_wpa2_passphrase"` + most recently seen `"bt_mac"`
+    //    (highest `last_seen_epoch_s`, matching `lib-runtime.sh:272-295`, unless overridden by
+    //    priority-1 `last_paired_iphone_mac` above).
     if let Some(mut json) = load_glp1_double_buffered(&base.join("carplay_pairings.glp"))? {
         if let Some(psk) = extract_json_string_field(&json, "wifi_wpa2_passphrase")
             && validate_wifi_psk(&psk).is_ok()
         {
             *wifi_psk = Some(psk);
         }
-        if let Some(mac) = extract_json_string_field(&json, "bt_mac")
-            && let Ok(norm) = validate_and_normalize_bt_mac(&mac)
+        if last_bt_mac.is_none()
+            && let Some(norm) = extract_most_recent_bt_mac(&json)
         {
             *last_bt_mac = Some(norm);
         }
@@ -1100,6 +1108,68 @@ fn load_glp1_double_buffered(primary: &Path) -> Result<Option<String>, VaultHand
     }
 }
 
+/// RAII zeroizing byte buffer ensuring raw GLP1 secret payloads are scrubbed on EVERY exit path.
+struct ZeroizingRawBuf(Vec<u8>);
+
+impl Drop for ZeroizingRawBuf {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Extract the valid `bt_mac` with the highest `last_seen_epoch_s` across JSON objects in
+/// `carplay_pairings.glp` (parity with `board/mazda-gen1/init/lib-runtime.sh:272-295`).
+fn extract_most_recent_bt_mac(json: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut best: Option<(u64, String)> = None;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => stack.push(i),
+            b'}' => {
+                if let Some(start) = stack.pop() {
+                    // Only inspect leaf controller objects (depth >= 1 inside root object)
+                    if !stack.is_empty() {
+                        let obj = &json[start..=i];
+                        if let Some(mac) = extract_json_string_field(obj, "bt_mac")
+                            && let Ok(norm) = validate_and_normalize_bt_mac(&mac)
+                        {
+                            let ts = extract_json_u64_field(obj, "last_seen_epoch_s").unwrap_or(0);
+                            let replace = match &best {
+                                None => true,
+                                Some((best_ts, _)) => ts > *best_ts,
+                            };
+                            if replace {
+                                best = Some((ts, norm));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((_, mac)) = best {
+        return Some(mac);
+    }
+    extract_json_string_field(json, "bt_mac")
+        .and_then(|mac| validate_and_normalize_bt_mac(&mac).ok())
+}
+
 /// Parse and verify a `GLP1` framed file (`greenlight-persist` format), returning the verified
 /// UTF-8 JSON body.
 fn load_glp1_verified(path: &Path) -> Result<Option<String>, VaultHandoffError> {
@@ -1121,12 +1191,12 @@ fn load_glp1_verified(path: &Path) -> Result<Option<String>, VaultHandoffError> 
             path.display()
         )));
     }
-    let mut raw = Vec::new();
+    let mut raw_guard = ZeroizingRawBuf(Vec::new());
     file.take(MAX_SOURCE_GLP1_BYTES + 1)
-        .read_to_end(&mut raw)
+        .read_to_end(&mut raw_guard.0)
         .map_err(|e| VaultHandoffError::Io(format!("read {}: {e}", path.display())))?;
+    let raw = raw_guard.0.as_slice();
     let Some(nl) = raw.iter().position(|&b| b == b'\n') else {
-        zeroize_bytes(&mut raw);
         return Err(VaultHandoffError::InvalidEntry(format!(
             "GLP1 header missing newline in {}",
             path.display()
@@ -1139,7 +1209,6 @@ fn load_glp1_verified(path: &Path) -> Result<Option<String>, VaultHandoffError> 
 
     let mut tokens = hdr.split_whitespace();
     if tokens.next() != Some("GLP1") {
-        zeroize_bytes(&mut raw);
         return Err(VaultHandoffError::InvalidEntry(format!(
             "missing GLP1 magic in {}",
             path.display()
@@ -1165,7 +1234,6 @@ fn load_glp1_verified(path: &Path) -> Result<Option<String>, VaultHandoffError> 
     let (Some(crc_s), Some(schema_v), Some(gen_v), Some(ts_v), Some(len_v)) =
         (crc_hex, schema, generation, ts, len)
     else {
-        zeroize_bytes(&mut raw);
         return Err(VaultHandoffError::InvalidEntry(format!(
             "incomplete GLP1 header in {}",
             path.display()
@@ -1175,7 +1243,6 @@ fn load_glp1_verified(path: &Path) -> Result<Option<String>, VaultHandoffError> 
         VaultHandoffError::InvalidEntry(format!("invalid GLP1 crc32 in {}", path.display()))
     })?;
     if body.len() != len_v {
-        zeroize_bytes(&mut raw);
         return Err(VaultHandoffError::InvalidEntry(format!(
             "GLP1 body length mismatch in {}",
             path.display()
@@ -1185,7 +1252,6 @@ fn load_glp1_verified(path: &Path) -> Result<Option<String>, VaultHandoffError> 
     let actual_crc =
         crc32_update(crc32_update(0xffff_ffffu32, canonical.as_bytes()), body) ^ 0xffff_ffffu32;
     if actual_crc != expected_crc {
-        zeroize_bytes(&mut raw);
         return Err(VaultHandoffError::CrcMismatch {
             expected: expected_crc,
             actual: actual_crc,
@@ -1194,7 +1260,6 @@ fn load_glp1_verified(path: &Path) -> Result<Option<String>, VaultHandoffError> 
     let body_str = String::from_utf8(body.to_vec()).map_err(|_| {
         VaultHandoffError::InvalidEntry(format!("GLP1 body non-UTF-8 in {}", path.display()))
     })?;
-    zeroize_bytes(&mut raw);
     Ok(Some(body_str))
 }
 

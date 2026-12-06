@@ -258,10 +258,11 @@ def decode_lz4_block(src: bytes, max_out: int) -> bytes:
     return bytes(out)
 
 
-def decode_lz4_legacy(data: bytes, start: int = 0, max_out: int = 96 * 1024 * 1024) -> bytes:
+def decode_lz4_legacy(data: bytes, start: int = 0, max_out: int = 96 * 1024 * 1024):
     if data[start : start + 4] != b"\x02\x21\x4c\x18":
         raise ValueError("not legacy LZ4")
     pos = start + 4
+    end_pos = pos
     out = bytearray()
     blocks = 0
     while pos + 4 <= len(data) and len(out) < max_out:
@@ -269,12 +270,48 @@ def decode_lz4_legacy(data: bytes, start: int = 0, max_out: int = 96 * 1024 * 10
         pos += 4
         if blk_sz == 0 or blk_sz > 16 * 1024 * 1024 or pos + blk_sz > len(data):
             break
-        out.extend(decode_lz4_block(data[pos : pos + blk_sz], max_out - len(out)))
+        try:
+            decoded = decode_lz4_block(data[pos : pos + blk_sz], max_out - len(out))
+        except ValueError:
+            if blocks > 0:
+                break
+            raise
+        out.extend(decoded)
         pos += blk_sz
+        end_pos = pos
         blocks += 1
     if blocks == 0 or not out:
         raise ValueError("empty legacy LZ4 stream")
-    return bytes(out)
+    return bytes(out), end_pos
+
+
+def lz4_frame_end_pos(data: bytes, start: int) -> int:
+    """Return byte offset immediately after a standard LZ4 frame starting at `start`."""
+    n = len(data)
+    if start + 7 > n or data[start : start + 4] != b"\x04\x22\x4d\x18":
+        return n
+    flg = data[start + 4]
+    pos = start + 6
+    if flg & 0x08:  # Content Size (8 bytes)
+        pos += 8
+    if flg & 0x01:  # Dict ID (4 bytes)
+        pos += 4
+    pos += 1  # Header Checksum
+    has_blk_cksum = bool(flg & 0x10)
+    while pos + 4 <= n:
+        blk_hdr = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+        if blk_hdr == 0:
+            if flg & 0x04:  # Content Checksum
+                pos = min(n, pos + 4)
+            return pos
+        blk_sz = blk_hdr & 0x7FFFFFFF
+        if pos + blk_sz > n:
+            return n
+        pos += blk_sz
+        if has_blk_cksum:
+            pos = min(n, pos + 4)
+    return n
 
 
 def try_decompress_prefix(data: bytes, start: int, max_out: int = 512):
@@ -297,7 +334,7 @@ def try_decompress_prefix(data: bytes, start: int, max_out: int = 512):
             return None
     elif head[:4] == b"\x02\x21\x4c\x18":
         try:
-            out = decode_lz4_legacy(data, start, max_out)
+            out, _ = decode_lz4_legacy(data, start, max_out)
             if len(out) >= 16:
                 return ("lz4-legacy", out)
         except Exception:
@@ -328,28 +365,31 @@ def try_decompress_prefix(data: bytes, start: int, max_out: int = 512):
 
 
 def try_decompress_full(data: bytes, start: int = 0, max_out: int = 128 * 1024 * 1024):
+    """Decompress a single stream at `start`, returning `(fmt, end_pos, out_bytes)` or `None`."""
     head = data[start : start + 8]
     if head[:3] == b"\x1f\x8b\x08":
         try:
             d = zlib.decompressobj(16 + zlib.MAX_WBITS)
             out = d.decompress(data[start:], max_out)
-            if out:
-                return ("gzip", out)
+            end_pos = len(data) - len(d.unused_data)
+            if out and end_pos > start:
+                return ("gzip", end_pos, out)
         except Exception:
             return None
     elif head[:6] == b"\xfd7zXZ\x00":
         try:
             d = lzma.LZMADecompressor()
             out = d.decompress(data[start:], max_out)
-            if out:
-                return ("xz", out)
+            end_pos = len(data) - len(d.unused_data)
+            if out and end_pos > start:
+                return ("xz", end_pos, out)
         except Exception:
             return None
     elif head[:4] == b"\x02\x21\x4c\x18":
         try:
-            out = decode_lz4_legacy(data, start, max_out)
-            if out:
-                return ("lz4-legacy", out)
+            out, end_pos = decode_lz4_legacy(data, start, max_out)
+            if out and end_pos > start:
+                return ("lz4-legacy", end_pos, out)
         except Exception:
             return None
     elif head[:4] == b"\x04\x22\x4d\x18":
@@ -357,13 +397,13 @@ def try_decompress_full(data: bytes, start: int = 0, max_out: int = 128 * 1024 *
         if lz4_bin:
             p = subprocess.run([lz4_bin, "-dc"], input=data[start:], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             if p.returncode == 0 and p.stdout:
-                return ("lz4", p.stdout[:max_out])
+                return ("lz4", lz4_frame_end_pos(data, start), p.stdout[:max_out])
     elif head[:4] == b"\x28\xb5\x2f\xfd":
         zstd_bin = shutil.which("zstd")
         if zstd_bin:
             p = subprocess.run([zstd_bin, "-dc"], input=data[start:], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             if p.returncode == 0 and p.stdout:
-                return ("zstd", p.stdout[:max_out])
+                return ("zstd", len(data), p.stdout[:max_out])
     return None
 
 
@@ -585,7 +625,10 @@ if kernel_arg:
 
         outer_fmt = None
         decompressed_img = None
-        # Search for real ARM zImage piggy payload (gzip, xz, legacy LZ4, LZ4 frame, zstd)
+        # Collect ALL valid ARM zImage piggy candidates across formats, then drop any candidate
+        # strictly nested inside an outer candidate's compressed byte span (prevents verbatim
+        # incompressible gzip/xz streams inside an outer LZ4 literal block from spoofing the
+        # outer kernel Image!).
         piggy_magics = (
             b"\x1f\x8b\x08",
             b"\xfd7zXZ\x00",
@@ -593,6 +636,7 @@ if kernel_arg:
             b"\x04\x22\x4d\x18",
             b"\x28\xb5\x2f\xfd",
         )
+        candidates = []
         for magic in piggy_magics:
             off = 0x30
             while True:
@@ -600,12 +644,21 @@ if kernel_arg:
                 if idx == -1:
                     break
                 res = try_decompress_full(zdata, idx)
-                if res is not None and len(res[1]) >= 64 * 1024:
-                    outer_fmt, decompressed_img = res
-                    break
-                off = idx + len(magic)
-            if decompressed_img is not None:
-                break
+                if res is not None and len(res[2]) >= 64 * 1024:
+                    fmt, end_pos, out = res
+                    candidates.append((fmt, idx, end_pos, out))
+                    off = max(idx + len(magic), end_pos)
+                else:
+                    off = idx + len(magic)
+
+        top_level = [
+            c for c in candidates
+            if not any(o[1] < c[1] < o[2] for o in candidates)
+        ]
+        if top_level:
+            outer_fmt, _outer_start, _outer_end, decompressed_img = max(
+                top_level, key=lambda c: (len(c[3]), -c[1])
+            )
 
         if decompressed_img is not None:
             # Fail closed if decompressed Image embeds a compressed initramfs archive!
@@ -642,7 +695,7 @@ if initramfs_arg:
         else:
             dec = try_decompress_full(idata, 0)
             if dec is not None:
-                outer_fmt, inner = dec
+                outer_fmt, _end_pos, inner = dec
                 # Reject double-compressed standalone initramfs (e.g. .cpio.gz.gz / .cpio.xz.gz)
                 nested = try_decompress_prefix(inner, 0, max_out=256)
                 if nested is not None and (
