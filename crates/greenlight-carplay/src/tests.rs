@@ -1,0 +1,964 @@
+//! Exhaustive unit tests for `greenlight-carplay` (`modes`, `ipc`, `location`).
+
+use crate::ipc::*;
+use crate::location::*;
+use crate::modes::*;
+use greenlight_hal::{CarKey, HudCommand, HudManeuver, VehicleEvent};
+
+/// Builds a structurally valid minimal PNG (valid signature + IHDR with CRC-32 + IEND with CRC-32).
+fn make_minimal_png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    // 8-byte PNG signature
+    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+
+    // IHDR chunk (13 bytes payload)
+    let mut ihdr = Vec::with_capacity(17);
+    ihdr.extend_from_slice(b"IHDR");
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // RGBA color type
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    let ihdr_crc = png_crc32(&ihdr);
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(&ihdr);
+    out.extend_from_slice(&ihdr_crc.to_be_bytes());
+
+    // IEND chunk (0 bytes payload)
+    let iend_crc = png_crc32(b"IEND");
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(b"IEND");
+    out.extend_from_slice(&iend_crc.to_be_bytes());
+    out
+}
+
+// ============================================================================
+// 1. APPLE CARPLAY MODES & RESOURCE ARBITRATION (TAKE VS BORROW/UNBORROW RACES)
+// ============================================================================
+
+#[test]
+fn modes_take_last_started_wins_for_audio_and_screen() {
+    let mut arb = ModeArbitrator::new();
+    arb.on_carplay_connected();
+
+    // Viewing CarPlay Maps while listening to Native FM: Screen = Controller, MainAudio = Accessory
+    let scr_fx = arb.take_resource(ResourceKind::Screen, Entity::Controller);
+    assert_eq!(arb.screen_owner(), Entity::Controller);
+    assert_eq!(arb.main_audio_owner(), Entity::Accessory);
+    assert!(scr_fx.contains(&ModeEffect::FocusCarPlayScreen));
+    assert!(scr_fx.contains(&ModeEffect::RequestCarPlayKeyframe));
+
+    // User hits Play in Apple Music / Spotify -> CarPlay takes mainAudio and stops Native FM!
+    let aud_fx = arb.take_resource(ResourceKind::MainAudio, Entity::Controller);
+    assert_eq!(arb.main_audio_owner(), Entity::Controller);
+    assert!(aud_fx.contains(&ModeEffect::StopNativeAudio));
+
+    // User switches back to Native FM -> Accessory takes mainAudio and notifies CarPlay
+    let nat_fx = arb.take_resource(ResourceKind::MainAudio, Entity::Accessory);
+    assert_eq!(arb.main_audio_owner(), Entity::Accessory);
+    assert!(nat_fx.iter().any(|e| matches!(
+        e,
+        ModeEffect::SendModeChange(ModeChangeRequest {
+            main_audio: Some(ResourceTransfer {
+                transfer: ModeTransferType::Take,
+                entity: Entity::Accessory,
+                ..
+            }),
+            ..
+        })
+    )));
+}
+
+#[test]
+fn modes_reverse_call_and_nav_borrow_unborrow_overlap_race() {
+    let mut arb = ModeArbitrator::new();
+    arb.on_carplay_connected();
+
+    // Base state: Native FM playing (mainAudio = Accessory), viewing CarPlay Maps (screen = Controller)
+    arb.take_resource(ResourceKind::Screen, Entity::Controller);
+    arb.set_turn_by_turn(Some(Entity::Controller));
+    assert_eq!(arb.screen_owner(), Entity::Controller);
+    assert_eq!(arb.main_audio_owner(), Entity::Accessory);
+
+    // 1. Incoming Phone Call borrows Screen + MainAudio (priority 70) -> pauses Native FM
+    let call_fx = arb.set_phone_call(Some(Entity::Controller));
+    assert_eq!(arb.screen_owner(), Entity::Controller);
+    assert_eq!(arb.main_audio_owner(), Entity::Controller);
+    assert!(call_fx.contains(&ModeEffect::PauseNativeAudio));
+    assert!(arb.is_borrowed(ResourceKind::Screen));
+    assert!(arb.is_borrowed(ResourceKind::MainAudio));
+
+    // 2. While on the call, driver shifts into Reverse (FMVSS 111 priority 100 > PhoneCall 70!)
+    let rev_fx = arb.set_reverse_engaged(true);
+    assert!(arb.is_reverse_active());
+    assert_eq!(arb.screen_owner(), Entity::Accessory); // Reverse WINS unconditionally!
+    assert_eq!(arb.main_audio_owner(), Entity::Controller); // Phone call audio NEVER cut!
+    assert!(rev_fx.contains(&ModeEffect::ShowReverseCamera));
+
+    // 3. While still in Reverse, a CarPlay Nav prompt borrows Screen (priority 40) AND CarPlay attempts Take(Screen)
+    let nav_fx = arb.borrow_resource(
+        ResourceKind::Screen,
+        Entity::Controller,
+        BorrowReason::NavPrompt,
+    );
+    assert_eq!(arb.screen_owner(), Entity::Accessory); // Still Reverse!
+    assert!(!nav_fx.contains(&ModeEffect::FocusCarPlayScreen));
+
+    let take_during_rev = arb.take_resource(ResourceKind::Screen, Entity::Controller);
+    assert_eq!(arb.screen_owner(), Entity::Accessory); // Still Reverse!
+    assert!(!take_during_rev.contains(&ModeEffect::FocusCarPlayScreen));
+
+    // 4. Driver shifts OUT of Reverse -> unborrows straight back to Controller (PhoneCall 70 + keyframe!)
+    let unrev_fx = arb.set_reverse_engaged(false);
+    assert!(!arb.is_reverse_active());
+    assert_eq!(arb.screen_owner(), Entity::Controller);
+    assert!(unrev_fx.contains(&ModeEffect::FocusCarPlayScreen));
+    assert!(unrev_fx.contains(&ModeEffect::RequestCarPlayKeyframe));
+
+    // 5. Nav prompt finishes while still on call
+    arb.unborrow_resource(ResourceKind::Screen, BorrowReason::NavPrompt);
+    assert_eq!(arb.screen_owner(), Entity::Controller);
+
+    // 6. Phone call ends -> cleanly unborrows MainAudio back to Native FM (ResumeNativeAudio)!
+    let end_call_fx = arb.set_phone_call(None);
+    assert_eq!(arb.main_audio_owner(), Entity::Accessory);
+    assert_eq!(arb.screen_owner(), Entity::Controller);
+    assert!(end_call_fx.contains(&ModeEffect::ResumeNativeAudio));
+    assert!(!arb.is_borrowed(ResourceKind::Screen));
+    assert!(!arb.is_borrowed(ResourceKind::MainAudio));
+}
+
+#[test]
+fn modes_siri_speech_borrow_and_turn_by_turn_mutual_exclusion() {
+    let mut arb = ModeArbitrator::new();
+    arb.on_carplay_connected();
+
+    // Native Settings on screen + Native FM on audio + Native OSM guiding
+    arb.set_turn_by_turn(Some(Entity::Accessory));
+    assert_eq!(arb.screen_owner(), Entity::Accessory);
+    assert_eq!(arb.main_audio_owner(), Entity::Accessory);
+
+    // Siri starts -> borrows Screen + MainAudio (priority 60), pauses Native FM
+    let siri_on = arb.set_speech(Some(SpeechState {
+        entity: Entity::Controller,
+        mode: SpeechMode::Recognizing,
+    }));
+    assert_eq!(arb.screen_owner(), Entity::Controller);
+    assert_eq!(arb.main_audio_owner(), Entity::Controller);
+    assert!(siri_on.contains(&ModeEffect::FocusCarPlayScreen));
+    assert!(siri_on.contains(&ModeEffect::PauseNativeAudio));
+
+    // Siri ends -> restores Native Settings + resumes Native FM
+    let siri_off = arb.set_speech(None);
+    assert_eq!(arb.screen_owner(), Entity::Accessory);
+    assert_eq!(arb.main_audio_owner(), Entity::Accessory);
+    assert!(siri_off.contains(&ModeEffect::ShowNativeScreen));
+    assert!(siri_off.contains(&ModeEffect::ResumeNativeAudio));
+
+    // Starting CarPlay route cancels Native OSM navigation (mutual exclusion!)
+    let cp_tbt = arb.set_turn_by_turn(Some(Entity::Controller));
+    assert_eq!(arb.turn_by_turn_owner(), Some(Entity::Controller));
+    assert!(cp_tbt.contains(&ModeEffect::CancelNativeNavigation));
+
+    // Starting Native OSM route takes turnByTurn back and clears CarPlay HUD
+    let nat_tbt = arb.set_turn_by_turn(Some(Entity::Accessory));
+    assert_eq!(arb.turn_by_turn_owner(), Some(Entity::Accessory));
+    assert!(nat_tbt.contains(&ModeEffect::ClearHudGuidance));
+    assert!(nat_tbt
+        .iter()
+        .any(|e| matches!(e, ModeEffect::SendModeChange(_))));
+}
+
+#[test]
+fn modes_carplay_disconnect_cleans_up_all_controller_state() {
+    let mut arb = ModeArbitrator::new();
+    arb.on_carplay_connected();
+    arb.take_resource(ResourceKind::Screen, Entity::Controller);
+    arb.set_turn_by_turn(Some(Entity::Controller));
+    arb.set_phone_call(Some(Entity::Controller));
+
+    let fx = arb.on_carplay_disconnected();
+    assert!(!arb.carplay_connected());
+    assert_eq!(arb.screen_owner(), Entity::Accessory);
+    assert_eq!(arb.main_audio_owner(), Entity::Accessory);
+    assert_eq!(arb.turn_by_turn_owner(), None);
+    assert_eq!(arb.phone_call_owner(), None);
+    assert!(fx.contains(&ModeEffect::ReturnToNativeHome));
+    assert!(fx.contains(&ModeEffect::ClearHudGuidance));
+    assert!(fx.contains(&ModeEffect::ClearActiveCall));
+    assert!(fx.contains(&ModeEffect::ResumeNativeAudio));
+}
+
+// ============================================================================
+// 2. SMART PHYSICAL COMMANDER BUTTON ROUTER (ISSUE #2)
+// ============================================================================
+
+#[test]
+fn button_router_full_issue_2_routing_table() {
+    let mut arb = ModeArbitrator::new();
+    arb.on_carplay_connected();
+    arb.take_resource(ResourceKind::Screen, Entity::Controller);
+    let mut router = ButtonRouter::default();
+
+    // 1. Inside CarPlay + StockMazda: Home short press (<600ms) -> HID AC Home (0x0C/0x0223)
+    assert_eq!(
+        router.handle_button(CarKey::Home, true, 1_000, &arb),
+        RouteAction::None
+    );
+    let short_act = router.handle_button(CarKey::Home, false, 1_180, &arb);
+    assert_eq!(short_act, RouteAction::CarPlayHid(CarPlayHidAction::AcHomePulse));
+    assert_eq!(
+        CarPlayHidAction::AcHomePulse.hid_usage(),
+        (HID_CONSUMER_PAGE, HID_USAGE_AC_HOME)
+    );
+    assert_eq!(
+        CarPlayHidAction::AcHomePulse.to_legacy_udp_frames(),
+        vec!["K 0 0 1 0 0 0", "K 0 0 0 0 0 0"]
+    );
+
+    // 2. Inside CarPlay: Home long press (>=600ms) fires immediately on tick(1600), no double-fire on release
+    assert_eq!(
+        router.handle_button(CarKey::Home, true, 2_000, &arb),
+        RouteAction::None
+    );
+    assert_eq!(router.tick(2_599, &arb), RouteAction::None);
+    assert_eq!(
+        router.tick(2_600, &arb),
+        RouteAction::EnterNative(NativeDestination::Home)
+    );
+    assert_eq!(
+        router.handle_button(CarKey::Home, false, 2_750, &arb),
+        RouteAction::None
+    );
+
+    // 3. Inside CarPlay: Back -> HID AC Back (0x0C/0x0224) press & release
+    assert_eq!(
+        router.handle_button(CarKey::Back, true, 3_000, &arb),
+        RouteAction::CarPlayHid(CarPlayHidAction::AcBack { pressed: true })
+    );
+    assert_eq!(
+        router.handle_button(CarKey::Back, false, 3_060, &arb),
+        RouteAction::CarPlayHid(CarPlayHidAction::AcBack { pressed: false })
+    );
+    assert_eq!(
+        CarPlayHidAction::AcBack { pressed: true }.hid_usage(),
+        (HID_CONSUMER_PAGE, HID_USAGE_AC_BACK)
+    );
+
+    // 4. Inside CarPlay: Music when Native FM owns mainAudio -> Greenlight Entertainment;
+    //    when CarPlay owns mainAudio -> requestUI("nowplaying:")
+    assert_eq!(
+        router.handle_button(CarKey::Music, true, 3_100, &arb),
+        RouteAction::EnterNative(NativeDestination::Entertainment)
+    );
+    arb.take_resource(ResourceKind::MainAudio, Entity::Controller);
+    assert_eq!(
+        router.handle_button(CarKey::Music, true, 3_200, &arb),
+        RouteAction::CarPlayRequestUi(CarPlayUiUrl::NowPlaying)
+    );
+    assert_eq!(CarPlayUiUrl::NowPlaying.as_url_str(), "nowplaying:");
+
+    // 5. Inside CarPlay: Nav when CarPlay owns TBT -> requestUI("maps:");
+    //    when Native Nav owns TBT -> Greenlight Navigation
+    assert_eq!(
+        router.handle_button(CarKey::Nav, true, 3_300, &arb),
+        RouteAction::CarPlayRequestUi(CarPlayUiUrl::Maps)
+    );
+    arb.set_turn_by_turn(Some(Entity::Accessory));
+    assert_eq!(
+        router.handle_button(CarKey::Nav, true, 3_400, &arb),
+        RouteAction::EnterNative(NativeDestination::Navigation)
+    );
+
+    // 6. Favorites ★ default (1-press instant CarPlay <-> Greenlight toggle!)
+    assert_eq!(
+        router.handle_button(CarKey::Favorites, true, 3_500, &arb),
+        RouteAction::EnterNative(NativeDestination::Home)
+    );
+
+    // Now switch screen to Greenlight Native (outside CarPlay)
+    arb.take_resource(ResourceKind::Screen, Entity::Accessory);
+
+    // Favorites ★ from Native -> EnterCarPlay immediately
+    assert_eq!(
+        router.handle_button(CarKey::Favorites, true, 3_600, &arb),
+        RouteAction::EnterCarPlay { request_ui: None }
+    );
+    // Home short press outside CarPlay -> Greenlight Home; long press -> EnterCarPlay
+    router.handle_button(CarKey::Home, true, 4_000, &arb);
+    assert_eq!(
+        router.handle_button(CarKey::Home, false, 4_120, &arb),
+        RouteAction::EnterNative(NativeDestination::Home)
+    );
+    router.handle_button(CarKey::Home, true, 5_000, &arb);
+    assert_eq!(
+        router.tick(5_600, &arb),
+        RouteAction::EnterCarPlay { request_ui: None }
+    );
+    router.handle_button(CarKey::Home, false, 5_700, &arb);
+
+    // Music outside CarPlay: CarPlay owns mainAudio -> EnterCarPlay("nowplaying:");
+    // Native owns mainAudio -> Greenlight Entertainment
+    assert_eq!(
+        router.handle_button(CarKey::Music, true, 6_000, &arb),
+        RouteAction::EnterCarPlay {
+            request_ui: Some(CarPlayUiUrl::NowPlaying)
+        }
+    );
+    arb.take_resource(ResourceKind::MainAudio, Entity::Accessory);
+    assert_eq!(
+        router.handle_button(CarKey::Music, true, 6_100, &arb),
+        RouteAction::EnterNative(NativeDestination::Entertainment)
+    );
+
+    // Nav outside CarPlay: Native owns TBT -> Native Navigation; CarPlay owns TBT -> EnterCarPlay("maps:")
+    assert_eq!(
+        router.handle_button(CarKey::Nav, true, 6_200, &arb),
+        RouteAction::EnterNative(NativeDestination::Navigation)
+    );
+    arb.set_turn_by_turn(Some(Entity::Controller));
+    assert_eq!(
+        router.handle_button(CarKey::Nav, true, 6_300, &arb),
+        RouteAction::EnterCarPlay {
+            request_ui: Some(CarPlayUiUrl::Maps)
+        }
+    );
+
+    // Back outside CarPlay -> NativeBack
+    assert_eq!(
+        router.handle_button(CarKey::Back, true, 6_400, &arb),
+        RouteAction::NativeBack
+    );
+
+    // FMVSS 111: While Reverse is engaged, ALL Commander navigation buttons are blocked!
+    arb.set_reverse_engaged(true);
+    for key in [
+        CarKey::Home,
+        CarKey::Music,
+        CarKey::Nav,
+        CarKey::Favorites,
+        CarKey::Back,
+    ] {
+        assert_eq!(
+            router.handle_button(key, true, 7_000, &arb),
+            RouteAction::BlockedByReverse
+        );
+    }
+}
+
+// ============================================================================
+// 3. CONTINUITY IPC BRIDGE, NIGHT-MODE SYNC, OEM ICONS, HUD TBT, CALL TIMER
+// ============================================================================
+
+#[test]
+fn continuity_ipc_ndjson_udp_and_unix_roundtrips() {
+    let fix = BenchLocationFeed::madison_bench(1_764_966_000_000).next_fix(0);
+    let nmea = encode_nmea_bundle(&fix, NmeaSentenceMask::all());
+
+    let messages = vec![
+        ContinuityEnvelope::command(100, ContinuityCommand::SetNightMode { enabled: true }),
+        ContinuityEnvelope::command(
+            110,
+            ContinuityCommand::RequestUi {
+                url: "maps:".into(),
+            },
+        ),
+        ContinuityEnvelope::command(
+            120,
+            ContinuityCommand::SendLocation {
+                fix,
+                nmea_sentences: nmea,
+            },
+        ),
+        ContinuityEnvelope::event(
+            130,
+            ContinuityEvent::RouteGuidance {
+                guidance: CarPlayRouteGuidance {
+                    route_state: CarPlayRouteState::Active,
+                    maneuver: CarPlayManeuverType::RoundaboutExit { exit_number: 2 },
+                    distance_to_maneuver_m: Some(320),
+                    distance_units: Some(DistanceUnits::Meters),
+                    road_name: Some("E Washington Ave".into()),
+                    current_road_name: Some("S Blair St".into()),
+                    destination_name: Some("Capitol Square".into()),
+                    speed_limit_kph: Some(50),
+                    eta_seconds: Some(240),
+                },
+            },
+        ),
+        ContinuityEnvelope::event(
+            140,
+            ContinuityEvent::CallState {
+                call: CarPlayCallState {
+                    status: CallStatus::Active,
+                    call_uuid: Some("call-42".into()),
+                    display_name: Some("Alex".into()),
+                    started_mono_ms: Some(12_000),
+                    direction: Some(CallDirection::Incoming),
+                    muted: false,
+                },
+            },
+        ),
+    ];
+
+    // 1. NDJSON serialization + version check
+    for env in &messages {
+        let line = env.to_ndjson_line().unwrap();
+        assert!(line.ends_with('\n'));
+        let parsed = ContinuityEnvelope::from_ndjson_line(&line).unwrap();
+        assert_eq!(*env, parsed);
+    }
+
+    // Reject unsupported protocol versions
+    let bad_ver = r#"{"v":99,"ts_ms":1,"cmd":{"type":"request_keyframe"}}"#;
+    assert!(matches!(
+        ContinuityEnvelope::from_ndjson_line(bad_ver),
+        Err(ContinuityIpcError::UnsupportedVersion {
+            expected: 1,
+            actual: 99
+        })
+    ));
+
+    // 2. Real localhost UDP roundtrip
+    let rx = ContinuityUdpEndpoint::bind("127.0.0.1:0").unwrap();
+    let tx = ContinuityUdpEndpoint::bind("127.0.0.1:0").unwrap();
+    let dst = rx.local_addr().unwrap();
+    tx.send_to(&messages[0], dst).unwrap();
+    let (got, _) = rx.recv_from().unwrap();
+    assert_eq!(got, messages[0]);
+
+    // 3. Real Unix domain socket streaming NDJSON roundtrip
+    #[cfg(unix)]
+    {
+        let sock_path = std::env::temp_dir().join(format!(
+            "greenlight-carplay-test-{}.sock",
+            std::process::id()
+        ));
+        let server = ContinuityUnixServer::bind(&sock_path).unwrap();
+        let mut client = ContinuityUnixConn::connect(&sock_path).unwrap();
+        let mut srv_conn = server.accept().unwrap();
+
+        client.send(&messages[3]).unwrap();
+        let received = srv_conn.recv().unwrap().unwrap();
+        assert_eq!(received, messages[3]);
+
+        srv_conn.send(&messages[4]).unwrap();
+        let reply = client.recv().unwrap().unwrap();
+        assert_eq!(reply, messages[4]);
+
+        let _ = std::fs::remove_file(&sock_path);
+    }
+}
+
+#[test]
+fn night_mode_sync_from_vip_0x00e0_and_overrides() {
+    let mut sync = NightModeSync::new(true);
+
+    // On CarPlay connect, immediately emits current night mode
+    assert_eq!(
+        sync.on_carplay_connected(),
+        ContinuityCommand::SetNightMode { enabled: true }
+    );
+
+    // Duplicate headlight event does NOT spam RTSP
+    assert_eq!(
+        sync.on_vehicle_event(&VehicleEvent::IlluminationChanged {
+            night_mode: true,
+            dimmer_level: 80,
+        }),
+        None
+    );
+
+    // Daylight transition emits SetNightMode(false)
+    assert_eq!(
+        sync.on_vehicle_event(&VehicleEvent::IlluminationChanged {
+            night_mode: false,
+            dimmer_level: 255,
+        }),
+        Some(ContinuityCommand::SetNightMode { enabled: false })
+    );
+
+    // Manual ForceNight override emits SetNightMode(true) and ignores car Day event
+    assert_eq!(
+        sync.set_override(NightModeOverride::ForceNight),
+        Some(ContinuityCommand::SetNightMode { enabled: true })
+    );
+    assert_eq!(
+        sync.on_vehicle_event(&VehicleEvent::IlluminationChanged {
+            night_mode: false,
+            dimmer_level: 255,
+        }),
+        None
+    );
+}
+
+#[test]
+fn oem_return_icon_png_validation_and_loader() {
+    let p120 = make_minimal_png(120, 120);
+    let p180 = make_minimal_png(180, 180);
+    let p256 = make_minimal_png(256, 256);
+
+    let set = OemIconSet::from_png_triple(p120.clone(), p180.clone(), p256.clone()).unwrap();
+    assert_eq!(set.label, DEFAULT_OEM_ICON_LABEL);
+    assert_eq!(set.get(120).unwrap().width_px, 120);
+    assert_eq!(set.get(180).unwrap().width_px, 180);
+    assert_eq!(set.get(256).unwrap().width_px, 256);
+    assert!(set.get(64).is_none());
+
+    let cmd = set.to_set_oem_icons_command();
+    assert!(matches!(cmd, ContinuityCommand::SetOemIcons { ref icons, .. } if icons.len() == 3));
+
+    // Directory loader test
+    let dir = std::env::temp_dir().join(format!("greenlight-oem-icons-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join(OEM_ICON_FILENAMES[0].1), &p120).unwrap();
+    std::fs::write(dir.join(OEM_ICON_FILENAMES[1].1), &p180).unwrap();
+    std::fs::write(dir.join(OEM_ICON_FILENAMES[2].1), &p256).unwrap();
+    let loaded = OemIconSet::load_from_dir(&dir).unwrap();
+    assert_eq!(loaded.descriptors().len(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Reject bad signature, corrupted IHDR CRC, non-square, unsupported size, missing IEND
+    assert_eq!(
+        validate_png_header(&[0u8; 64]),
+        Err(OemIconError::InvalidSignature)
+    );
+    let mut bad_crc = p120.clone();
+    bad_crc[30] ^= 0xFF;
+    assert!(matches!(
+        validate_png_header(&bad_crc),
+        Err(OemIconError::InvalidIhdrCrc { .. })
+    ));
+    let non_sq = make_minimal_png(120, 100);
+    assert_eq!(
+        OemIconAsset::from_png_bytes(non_sq, None, true, None),
+        Err(OemIconError::NonSquare {
+            width: 120,
+            height: 100
+        })
+    );
+    let bad_sz = make_minimal_png(64, 64);
+    assert_eq!(
+        OemIconAsset::from_png_bytes(bad_sz, None, true, None),
+        Err(OemIconError::UnsupportedSize(64))
+    );
+    let truncated = p120[..35].to_vec();
+    assert_eq!(validate_png_header(&truncated), Err(OemIconError::TooShort(35)));
+}
+
+#[test]
+fn hud_turn_by_turn_maneuver_mapping_and_night_wake() {
+    // Check key iAP2 numeric maneuver codes -> HudManeuver
+    assert_eq!(
+        CarPlayManeuverType::from_iap2_code(1, None).to_hud_maneuver(),
+        HudManeuver::Left
+    );
+    assert_eq!(
+        CarPlayManeuverType::from_iap2_code(2, None).to_hud_maneuver(),
+        HudManeuver::Right
+    );
+    assert_eq!(
+        CarPlayManeuverType::from_iap2_code(6, Some(3)).to_hud_maneuver(),
+        HudManeuver::RoundaboutExit(3)
+    );
+    assert_eq!(
+        CarPlayManeuverType::from_iap2_code(19, None).to_hud_maneuver(),
+        HudManeuver::SlightLeft
+    );
+    assert_eq!(
+        CarPlayManeuverType::from_iap2_code(22, None).to_hud_maneuver(),
+        HudManeuver::SharpRight
+    );
+    assert_eq!(
+        CarPlayManeuverType::from_iap2_code(31, None).to_hud_maneuver(),
+        HudManeuver::MergeLeft
+    );
+    assert_eq!(
+        CarPlayManeuverType::from_iap2_code(16, None).to_hud_maneuver(),
+        HudManeuver::Arrive
+    );
+
+    // Active maneuver maps to SetNavGuidance with sanitized road name and wakes night screen <= 500m
+    let long_road = "   Pacific Coast Highway Southbound Scenic Route 101 Extra Long Name   ";
+    let g = CarPlayRouteGuidance {
+        route_state: CarPlayRouteState::Active,
+        maneuver: CarPlayManeuverType::Right,
+        distance_to_maneuver_m: Some(250),
+        distance_units: Some(DistanceUnits::Meters),
+        road_name: Some(long_road.into()),
+        current_road_name: None,
+        destination_name: None,
+        speed_limit_kph: Some(65),
+        eta_seconds: Some(180),
+    };
+    assert!(g.should_wake_night_screen(500));
+    assert!(!g.should_wake_night_screen(150));
+    match g.to_hud_command() {
+        HudCommand::SetNavGuidance {
+            active,
+            maneuver,
+            distance_m,
+            road_name,
+            speed_limit_kph,
+        } => {
+            assert!(active);
+            assert_eq!(maneuver, HudManeuver::Right);
+            assert_eq!(distance_m, 250);
+            assert_eq!(speed_limit_kph, Some(65));
+            let rn = road_name.unwrap();
+            assert_eq!(rn.chars().count(), MAX_HUD_ROAD_NAME_CHARS);
+            assert!(rn.starts_with("Pacific Coast Highway"));
+        }
+        other => panic!("unexpected HUD command: {other:?}"),
+    }
+
+    // Cancelled / NotSet -> ClearHud; Rerouting -> OffRoute; Arrived -> Arrive
+    let mut cancelled = g.clone();
+    cancelled.route_state = CarPlayRouteState::Cancelled;
+    assert_eq!(cancelled.to_hud_command(), HudCommand::ClearHud);
+    assert!(!cancelled.should_wake_night_screen(1000));
+
+    let mut reroute = g.clone();
+    reroute.route_state = CarPlayRouteState::Rerouting;
+    assert!(matches!(
+        reroute.to_hud_command(),
+        HudCommand::SetNavGuidance {
+            maneuver: HudManeuver::OffRoute,
+            ..
+        }
+    ));
+    assert!(reroute.should_wake_night_screen(100));
+}
+
+#[test]
+fn call_timer_monotonic_tracking_and_mm_ss_formatting() {
+    assert_eq!(format_call_duration_mm_ss(0), "0:00");
+    assert_eq!(format_call_duration_mm_ss(9), "0:09");
+    assert_eq!(format_call_duration_mm_ss(65), "1:05");
+    assert_eq!(format_call_duration_mm_ss(3_661), "61:01");
+
+    let mut tracker = CallTimerTracker::new();
+    assert!(!tracker.is_in_call());
+    assert_eq!(tracker.elapsed_secs(10_000), None);
+
+    // Incoming ring does not start elapsed timer yet, but is_in_call() is true
+    tracker.update(
+        &CarPlayCallState {
+            status: CallStatus::Incoming,
+            call_uuid: Some("c1".into()),
+            display_name: Some("Mom".into()),
+            started_mono_ms: None,
+            direction: Some(CallDirection::Incoming),
+            muted: false,
+        },
+        10_000,
+    );
+    assert!(tracker.is_in_call());
+    assert_eq!(tracker.format_mm_ss(12_000), None);
+
+    // Answered at 15_000 ms (no explicit started_mono_ms -> latches 15_000)
+    tracker.update(
+        &CarPlayCallState {
+            status: CallStatus::Active,
+            call_uuid: Some("c1".into()),
+            display_name: None,
+            started_mono_ms: None,
+            direction: Some(CallDirection::Incoming),
+            muted: false,
+        },
+        15_000,
+    );
+    assert_eq!(tracker.display_name(), Some("Mom"));
+    assert_eq!(tracker.format_mm_ss(15_000).as_deref(), Some("0:00"));
+    assert_eq!(tracker.format_mm_ss(80_500).as_deref(), Some("1:05"));
+
+    // Subsequent mute update preserves original started_mono_ms!
+    tracker.update(
+        &CarPlayCallState {
+            status: CallStatus::Active,
+            call_uuid: None,
+            display_name: None,
+            started_mono_ms: None,
+            direction: None,
+            muted: true,
+        },
+        90_000,
+    );
+    assert!(tracker.muted());
+    assert_eq!(tracker.started_mono_ms(), Some(15_000));
+    assert_eq!(tracker.format_mm_ss(90_000).as_deref(), Some("1:15"));
+
+    // Hangup clears cleanly
+    tracker.update(
+        &CarPlayCallState {
+            status: CallStatus::Idle,
+            call_uuid: None,
+            display_name: None,
+            started_mono_ms: None,
+            direction: None,
+            muted: false,
+        },
+        95_000,
+    );
+    assert!(!tracker.is_in_call());
+    assert_eq!(tracker.format_mm_ss(96_000), None);
+}
+
+// ============================================================================
+// 4. iAP2 GPS / LOCATION PASS-THROUGH & NMEA 0183 CHECKSUMS
+// ============================================================================
+
+#[test]
+fn nmea_0183_checksums_formatting_and_minute_carry() {
+    // Classic NMEA reference checksum check
+    assert_eq!(
+        nmea_checksum("GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,"),
+        0x47
+    );
+    assert!(verify_nmea_sentence(
+        "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n"
+    ));
+    assert!(!verify_nmea_sentence(
+        "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*48\r\n"
+    ));
+
+    // Exact date/time: 2026-12-05T18:30:45.500Z = 1796495445500 ms
+    let fix = GnssFix {
+        timestamp_utc_ms: 1_796_495_445_500,
+        latitude_deg: 43.0731,
+        longitude_deg: -89.4012,
+        altitude_m: 266.0,
+        geoid_separation_m: -34.2,
+        speed_kph: 55.56, // exactly 30.00 knots!
+        heading_deg: 270.5,
+        satellites: 9,
+        hdop: 0.8,
+        fix_quality: GnssFixQuality::GpsFix,
+    };
+
+    let gga = encode_gpgga(&fix);
+    let rmc = encode_gprmc(&fix);
+    let vtg = encode_gpvtg(&fix);
+
+    assert!(verify_nmea_sentence(&gga), "bad GGA: {gga}");
+    assert!(verify_nmea_sentence(&rmc), "bad RMC: {rmc}");
+    assert!(verify_nmea_sentence(&vtg), "bad VTG: {vtg}");
+    assert!(gga.starts_with("$GPGGA,183045.50,4304.3860,N,08924.0720,W,1,09,0.8,266.0,M,-34.2,M,,*"));
+    assert!(rmc.contains(",A,4304.3860,N,08924.0720,W,30.00,270.50,051226,,,A*"));
+    assert!(vtg.starts_with("$GPVTG,270.50,T,,M,30.00,N,55.56,K,A*"));
+
+    // Minute carry edge case: 43.9999999 deg MUST become 4400.0000, NEVER 4360.0000!
+    let mut carry_fix = fix;
+    carry_fix.latitude_deg = 43.9999999;
+    let carry_gga = encode_gpgga(&carry_fix);
+    assert!(verify_nmea_sentence(&carry_gga));
+    assert!(carry_gga.contains(",4400.0000,N,"), "minute carry failed: {carry_gga}");
+}
+
+#[test]
+fn iap2_location_binary_framing_and_deterministic_bench_feed() {
+    let mut feed = BenchLocationFeed::madison_bench(1_764_966_000_000);
+    // 1 Hz cadence gating on tick()
+    let f0 = feed.tick(1_000).expect("first tick emits immediately");
+    assert!(feed.tick(1_500).is_none());
+    let f1 = feed.tick(2_000).expect("1000ms later emits next fix");
+    assert_eq!(f1.timestamp_utc_ms, f0.timestamp_utc_ms + 1_000);
+
+    // StartLocationInformation (0xFFFA) roundtrip
+    let req_mask = NmeaSentenceMask {
+        gpgga: true,
+        gprmc: true,
+        gpvtg: false,
+    };
+    let start_frame = encode_iap2_start_location(req_mask);
+    assert_eq!(&start_frame[0..2], &[0x40, 0x40]);
+    assert_eq!(
+        u16::from_be_bytes([start_frame[4], start_frame[5]]),
+        IAP2_MSG_START_LOCATION_INFORMATION
+    );
+    assert_eq!(decode_iap2_start_location(&start_frame).unwrap(), req_mask);
+
+    // LocationInformation (0xFFFB) binary framing roundtrip with NMEA sentences
+    let sentences = encode_nmea_bundle(&f1, req_mask);
+    assert_eq!(sentences.len(), 2);
+    let loc_frame = encode_iap2_location_information(&sentences).unwrap();
+    assert_eq!(&loc_frame[0..2], &[0x40, 0x40]);
+    assert_eq!(
+        u16::from_be_bytes([loc_frame[4], loc_frame[5]]),
+        IAP2_MSG_LOCATION_INFORMATION
+    );
+    let decoded = decode_iap2_location_information(&loc_frame).unwrap();
+    assert_eq!(decoded, sentences);
+    for s in &decoded {
+        assert!(verify_nmea_sentence(s));
+    }
+
+    // StopLocationInformation (0xFFFC)
+    let stop_frame = encode_iap2_stop_location();
+    assert_eq!(stop_frame, vec![0x40, 0x40, 0x00, 0x06, 0xFF, 0xFC]);
+    assert!(is_iap2_stop_location(&stop_frame));
+
+    // Reject corrupted sentinel & length mismatch
+    let mut bad = loc_frame.clone();
+    bad[0] = 0x00;
+    assert!(matches!(
+        decode_iap2_location_information(&bad),
+        Err(LocationError::InvalidStartSentinel([0x00, 0x40]))
+    ));
+    let mut trunc = loc_frame.clone();
+    trunc.pop();
+    assert!(matches!(
+        decode_iap2_location_information(&trunc),
+        Err(LocationError::LengthMismatch { .. })
+    ));
+
+    // Deterministic DriveLoop profile moves smoothly and reproduces identically across runs
+    let prof = BenchLocationProfile::DriveLoop {
+        center_lat: 43.0731,
+        center_lon: -89.4012,
+        radius_deg: 0.005,
+        speed_kph: 48.0,
+    };
+    let mut d1 = BenchLocationFeed::new(prof, 1_764_966_000_000, 1_000);
+    let mut d2 = BenchLocationFeed::new(prof, 1_764_966_000_000, 1_000);
+    let a = d1.next_fix(1_000);
+    let b = d1.next_fix(1_000);
+    assert_ne!(a.latitude_deg, b.latitude_deg);
+    assert_eq!(a, d2.next_fix(1_000));
+    assert_eq!(b, d2.next_fix(1_000));
+}
+
+#[test]
+fn modes_remote_change_and_idempotent_borrows_and_swc_routing() {
+    let mut arb = ModeArbitrator::new();
+    arb.on_carplay_connected();
+
+    // Remote iPhone changeModes request taking Screen and starting TurnByTurn + Speech
+    let req = ModeChangeRequest {
+        screen: Some(ResourceTransfer {
+            transfer: ModeTransferType::Take,
+            entity: Entity::Controller,
+            reason: None,
+            take_constraint: Some(ResourceConstraint::Anytime),
+            borrow_constraint: Some(ResourceConstraint::Anytime),
+        }),
+        main_audio: None,
+        turn_by_turn: Some(Some(Entity::Controller)),
+        phone_call: None,
+        speech: Some(Some(SpeechState {
+            entity: Entity::Controller,
+            mode: SpeechMode::Speaking,
+        })),
+    };
+    let fx = arb.apply_remote_mode_change(&req);
+    assert_eq!(arb.screen_owner(), Entity::Controller);
+    assert_eq!(arb.main_audio_owner(), Entity::Controller); // borrowed by speech
+    assert_eq!(arb.turn_by_turn_owner(), Some(Entity::Controller));
+    assert!(fx.contains(&ModeEffect::FocusCarPlayScreen));
+    assert!(fx.contains(&ModeEffect::PauseNativeAudio));
+
+    // Duplicate borrow with same reason updates in place without duplicating borrow entries
+    arb.borrow_resource(ResourceKind::Screen, Entity::Controller, BorrowReason::Speech);
+    assert_eq!(arb.active_borrows(ResourceKind::Screen).len(), 1);
+
+    // Stale unborrow of an inactive reason is a safe no-op
+    assert!(arb
+        .unborrow_resource(ResourceKind::Screen, BorrowReason::NavPrompt)
+        .is_empty());
+
+    // Alternate button configs: ShortExitsToGreenlight + NativeFavorites + SWC media/telephony
+    let mut router = ButtonRouter::new(ButtonRouterConfig {
+        home_mapping: CommanderHomeMapping::ShortExitsToGreenlight,
+        favorites_mapping: FavoritesMapping::NativeFavorites,
+        long_press_ms: 600,
+    });
+    router.handle_button(CarKey::Home, true, 100, &arb);
+    assert_eq!(
+        router.handle_button(CarKey::Home, false, 200, &arb),
+        RouteAction::EnterNative(NativeDestination::Home)
+    );
+    assert_eq!(
+        router.handle_button(CarKey::Favorites, true, 300, &arb),
+        RouteAction::EnterNative(NativeDestination::Favorites)
+    );
+    assert_eq!(
+        router.handle_button(CarKey::SwcVoice, true, 350, &arb),
+        RouteAction::CarPlayHid(CarPlayHidAction::SiriVoicePulse)
+    );
+    assert_eq!(
+        router.handle_button(CarKey::SwcTrackNext, true, 400, &arb),
+        RouteAction::CarPlayHid(CarPlayHidAction::NextTrackPulse)
+    );
+    assert_eq!(
+        router.handle_button(CarKey::SwcCallAnswer, true, 450, &arb),
+        RouteAction::CarPlayHid(CarPlayHidAction::CallAnswerPulse)
+    );
+    assert_eq!(
+        router.handle_button(CarKey::SwcCallHangup, true, 500, &arb),
+        RouteAction::CarPlayHid(CarPlayHidAction::CallHangupPulse)
+    );
+    assert_eq!(
+        CarPlayHidAction::CallAnswerPulse.hid_usage(),
+        (HID_TELEPHONY_PAGE, HID_USAGE_HOOK_SWITCH)
+    );
+}
+
+#[test]
+fn nmea_southern_eastern_hemisphere_and_invalid_fix_and_vehicle_speed() {
+    // Sydney, Australia (-33.8688 S, +151.2093 E) with VehicleEvent speed injection
+    let base = GnssFix {
+        timestamp_utc_ms: 1_796_495_445_000,
+        latitude_deg: -33.8688,
+        longitude_deg: 151.2093,
+        altitude_m: 19.0,
+        geoid_separation_m: 22.4,
+        speed_kph: 0.0,
+        heading_deg: -15.0, // wraps cleanly to 345.00 deg
+        satellites: 11,
+        hdop: 0.7,
+        fix_quality: GnssFixQuality::DgpsFix,
+    };
+    let moving = base.with_vehicle_speed_kph_x10(740, 1_796_495_446_000); // 74.0 km/h
+    let gga = encode_gpgga(&moving);
+    let rmc = encode_gprmc(&moving);
+    let vtg = encode_gpvtg(&moving);
+    assert!(verify_nmea_sentence(&gga));
+    assert!(verify_nmea_sentence(&rmc));
+    assert!(verify_nmea_sentence(&vtg));
+    assert!(gga.contains(",3352.1280,S,15112.5580,E,2,11,"));
+    assert!(rmc.contains(",A,3352.1280,S,15112.5580,E,"));
+    assert!(vtg.starts_with("$GPVTG,345.00,T,,M,"));
+    assert!(vtg.contains(",74.00,K,D*"));
+
+    // Invalid GNSS fix emits V (void) and N (no fix) indicators
+    let mut invalid = moving;
+    invalid.fix_quality = GnssFixQuality::Invalid;
+    let inv_rmc = encode_gprmc(&invalid);
+    let inv_vtg = encode_gpvtg(&invalid);
+    assert!(verify_nmea_sentence(&inv_rmc));
+    assert!(verify_nmea_sentence(&inv_vtg));
+    assert!(inv_rmc.contains(",V,"));
+    assert!(inv_rmc.contains(",,,N*"));
+    assert!(inv_vtg.contains(",K,N*"));
+}
+
+#[test]
+fn png_validator_handles_multi_chunk_png_with_idat() {
+    let mut png = make_minimal_png(180, 180);
+    // Insert a valid dummy IDAT chunk before the 12-byte IEND chunk
+    let iend = png.split_off(png.len() - 12);
+    let mut idat = Vec::new();
+    idat.extend_from_slice(b"IDAT");
+    idat.extend_from_slice(&[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    let crc = png_crc32(&idat);
+    png.extend_from_slice(&8u32.to_be_bytes());
+    png.extend_from_slice(&idat);
+    png.extend_from_slice(&crc.to_be_bytes());
+    png.extend_from_slice(&iend);
+
+    let asset = OemIconAsset::from_png_bytes(png, Some(180), true, None).unwrap();
+    assert_eq!(asset.width_px, 180);
+    assert_eq!(asset.height_px, 180);
+}

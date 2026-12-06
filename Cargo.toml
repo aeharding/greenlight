@@ -6,6 +6,7 @@ members = [
     "crates/greenlight-hal-mazda-gen1",
     "crates/greenlight-compositor",
     "crates/greenlight-kodo",
+    "crates/greenlight-carplay",
     "crates/greenlight-recorder",
     "crates/greenlight-daemon",
 ]

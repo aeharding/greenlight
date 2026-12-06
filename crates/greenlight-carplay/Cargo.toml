@@ -1,0 +1,11 @@
+[package]
+name = "greenlight-carplay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Greenlight OS CarPlay Continuity & iAP2 bridge: Modes resource arbitration, smart Commander routing, NDJSON IPC, OEM return icons, pop-up HUD TBT mapper, mid-call timer, and iAP2 NMEA/Location pass-through"
+
+[dependencies]
+greenlight-hal.workspace = true
+serde.workspace = true
+serde_json.workspace = true

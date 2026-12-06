@@ -40,6 +40,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "greenlight-carplay"
+version = "0.1.0"
+dependencies = [
+ "greenlight-hal",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "greenlight-compositor"
 version = "0.1.0"
 dependencies = [
