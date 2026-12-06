@@ -31,7 +31,8 @@ pub use bt_mgmt::{
     MGMT_STATUS_INVALID_INDEX, MGMT_STATUS_INVALID_PARAMS, MGMT_STATUS_NOT_SUPPORTED,
     MGMT_STATUS_REJECTED, MGMT_STATUS_SUCCESS, MgmtFrame, MgmtTransport, MockMgmtTransport,
     SetAddrOutcome, apply_controller_settings, decode_mgmt_frame, encode_mgmt_cmd,
-    ensure_public_address, open_native_mgmt, probe_controller_once, wait_for_controller,
+    ensure_public_address, open_native_mgmt, probe_controller_once, validate_mgmt_write_len,
+    wait_for_controller,
 };
 pub use engine::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
 pub use manifest::{

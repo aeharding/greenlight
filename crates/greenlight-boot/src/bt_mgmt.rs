@@ -312,6 +312,23 @@ pub fn decode_mgmt_frame(raw: &[u8]) -> Result<MgmtFrame, BtMgmtError> {
     })
 }
 
+/// Validate the non-negative byte count returned by `write(2)` on a Linux Bluetooth MGMT
+/// (`HCI_CHANNEL_CONTROL`) socket.
+///
+/// Linux `net/bluetooth/hci_sock.c:hci_mgmt_cmd()` returns `skb->len` on normal dispatch, OR
+/// `0` when early-rejecting a command via `mgmt_cmd_status()` (for example `MGMT_OP_READ_INFO`
+/// on an `HCI_UNCONFIGURED`, `HCI_SETUP`, `HCI_CONFIG`, or absent controller), after queuing
+/// the `MGMT_EV_CMD_STATUS` reply frame onto the socket. Both `0` and `expected` are therefore
+/// valid Linux kernel write completions (matching BlueZ `src/shared/mgmt.c`).
+pub fn validate_mgmt_write_len(written: isize, expected: usize) -> Result<(), BtMgmtError> {
+    if written == 0 || (written > 0 && (written as usize) == expected) {
+        return Ok(());
+    }
+    Err(BtMgmtError::Io(format!(
+        "short MGMT write ({written} != {expected} bytes)"
+    )))
+}
+
 /// Real Linux `AF_BLUETOOTH` `HCI_CHANNEL_CONTROL` non-blocking MGMT socket.
 #[cfg(target_os = "linux")]
 pub struct LinuxMgmtSocket {
@@ -396,13 +413,7 @@ impl MgmtTransport for LinuxMgmtSocket {
                     "write(MGMT opcode=0x{opcode:04x} index={index}) failed: {err}"
                 )));
             }
-            if (n as usize) != pkt.len() {
-                return Err(BtMgmtError::Io(format!(
-                    "short MGMT write ({n} != {} bytes)",
-                    pkt.len()
-                )));
-            }
-            return Ok(());
+            return validate_mgmt_write_len(n, pkt.len());
         }
     }
 

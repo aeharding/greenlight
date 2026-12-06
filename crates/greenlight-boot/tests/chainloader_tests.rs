@@ -4026,7 +4026,7 @@ fn p1_2_staged_mode_allows_omitted_initramfs_while_embedded_and_partial_fail_clo
 fn bt_mgmt_bdaddr_parsing_wire_order_and_framing() {
     use greenlight_boot::bt_mgmt::{
         BdAddr, BtMgmtError, MGMT_EV_CMD_COMPLETE, MGMT_OP_SET_PUBLIC_ADDRESS, decode_mgmt_frame,
-        encode_mgmt_cmd,
+        encode_mgmt_cmd, validate_mgmt_write_len,
     };
 
     let addr = BdAddr::parse("70:77:81:aa:bb:cc").expect("valid MAC");
@@ -4061,6 +4061,24 @@ fn bt_mgmt_bdaddr_parsing_wire_order_and_framing() {
     assert!(matches!(
         decode_mgmt_frame(&raw_ev[..5]),
         Err(BtMgmtError::Protocol(_))
+    ));
+
+    // Linux hci_sock.c:hci_mgmt_cmd() returns 0 on early mgmt_cmd_status() (e.g. READ_INFO on
+    // HCI_UNCONFIGURED / HCI_SETUP / HCI_CONFIG / absent hci0) and skb->len on normal dispatch!
+    assert_eq!(validate_mgmt_write_len(0, 6), Ok(()));
+    assert_eq!(validate_mgmt_write_len(6, 6), Ok(()));
+    assert_eq!(validate_mgmt_write_len(12, 12), Ok(()));
+    assert!(matches!(
+        validate_mgmt_write_len(3, 6),
+        Err(BtMgmtError::Io(_))
+    ));
+    assert!(matches!(
+        validate_mgmt_write_len(7, 6),
+        Err(BtMgmtError::Io(_))
+    ));
+    assert!(matches!(
+        validate_mgmt_write_len(-1, 6),
+        Err(BtMgmtError::Io(_))
     ));
 
     // CLI argument validation smoke checks (`bt-addr` fails closed with BT_ADDR_FAIL + exit 1).
