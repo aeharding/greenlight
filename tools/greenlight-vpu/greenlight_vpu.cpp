@@ -44,6 +44,7 @@
 #include <wels/codec_api.h>
 
 #include "prewarm_h264.h"
+#include "sps_policy.h"
 
 #ifndef F_SETPIPE_SZ
 #define F_SETPIPE_SZ 1031
@@ -655,6 +656,7 @@ struct Coda960AsyncDecoder {
     bool session_first_presented = false;
     bool kernel_zero_lag = false;
     bool needs_reconfigure = false;
+    bool active_sps_is_synthetic = false;
     uint32_t decode_error_streak = 0;
     uint32_t session_min_seq = 1;
     std::vector<uint8_t> pending_hdr;
@@ -712,6 +714,7 @@ struct Coda960AsyncDecoder {
         prewarmed = false;
         session_first_presented = false;
         needs_reconfigure = false;
+        active_sps_is_synthetic = false;
         decode_error_streak = 0;
         cap_count = 0;
         pending_hdr.clear();
@@ -991,6 +994,7 @@ struct Coda960AsyncDecoder {
 
         if (!queue_prewarm_frame()) return false;
         extract_nal_payload(PREWARM_800X480_H264, sizeof(PREWARM_800X480_H264), 7, active_sps);
+        active_sps_is_synthetic = !active_sps.empty();
 
         // When disable_reorder=0, coda_job_ready() requires >= 2 queued buffers before starting
         // PIC_RUN; queue a second synthetic frame immediately so pre-warm finishes in ~10 ms
@@ -1038,6 +1042,10 @@ struct Coda960AsyncDecoder {
             if (pfd.revents & POLLPRI) poll_events();
         }
         drain_output();
+        // Drain any initial V4L2_EVENT_SOURCE_CHANGE emitted by the synthetic pre-warm SEQ_INIT
+        // itself so it never forces an unnecessary cold teardown on an identical first real SPS.
+        poll_events();
+        needs_reconfigure = false;
         prewarmed = true;
 
         uint64_t t1_us = now_us();
@@ -1177,8 +1185,11 @@ struct Coda960AsyncDecoder {
             return 0;
         }
 
-        // Check whether an incoming SPS differs from active SEQ_INIT (e.g., different profile,
-        // crop, or resolution than pre-warm) or V4L2_EVENT_SOURCE_CHANGE fired (P0-1).
+        // Only cold-reconfigure CODA960 on V4L2_EVENT_SOURCE_CHANGE / decode error streak
+        // (`needs_reconfigure == true`) OR on the very first real stream SPS replacing the
+        // synthetic boot pre-warm SPS (`active_sps_is_synthetic == true`). Once live, same-geometry
+        // in-band VUI/timing bit flips (e.g. iOS CarPlay `M keyframe`) pass straight through
+        // without tearing down `/dev/video12` or emitting `VideoEvent::Stopped` (Issue #22).
         std::vector<uint8_t> incoming_sps;
         if (!pending_hdr.empty()) {
             extract_nal_payload(pending_hdr.data(), pending_hdr.size(), 7, incoming_sps);
@@ -1186,11 +1197,12 @@ struct Coda960AsyncDecoder {
         if (incoming_sps.empty()) {
             extract_nal_payload(data, len, 7, incoming_sps);
         }
-        if (out_streaming &&
-            (needs_reconfigure ||
-             (!incoming_sps.empty() && !active_sps.empty() && incoming_sps != active_sps))) {
-            fprintf(stderr, "CODA960_VPU_RECONFIGURE_ON_SPS_CHANGE: incoming_sps=%zu active_sps=%zu ev=%d\n",
-                    incoming_sps.size(), active_sps.size(), needs_reconfigure ? 1 : 0);
+        if (should_cold_reconfigure_vpu(
+                out_streaming, needs_reconfigure, active_sps_is_synthetic, incoming_sps, active_sps)) {
+            fprintf(stderr,
+                    "CODA960_VPU_RECONFIGURE_ON_SPS_CHANGE: incoming_sps=%zu active_sps=%zu synthetic=%d ev=%d\n",
+                    incoming_sps.size(), active_sps.size(),
+                    active_sps_is_synthetic ? 1 : 0, needs_reconfigure ? 1 : 0);
             if (!reconfigure_preserve_headers(ipc)) {
                 return -1;
             }
@@ -1283,8 +1295,21 @@ struct Coda960AsyncDecoder {
             out_streaming = true;
             if (!incoming_sps.empty()) {
                 active_sps = std::move(incoming_sps);
+            } else if (!last_sps_pps.empty()) {
+                extract_nal_payload(last_sps_pps.data(), last_sps_pps.size(), 7, active_sps);
             }
+            active_sps_is_synthetic = false;
             if (!start_capture(ipc, true, 0)) return -1;
+        } else {
+            if (!active_sps_is_synthetic && !incoming_sps.empty() && incoming_sps != active_sps) {
+                fprintf(stderr,
+                        "CODA960_VPU_INBAND_SPS_PASSTHROUGH: incoming_sps=%zu prev_sps=%zu (keeping live stream)\n",
+                        incoming_sps.size(), active_sps.size());
+                active_sps = std::move(incoming_sps);
+            } else if (!incoming_sps.empty()) {
+                active_sps = std::move(incoming_sps);
+            }
+            active_sps_is_synthetic = false;
         }
         return 1;
     }
