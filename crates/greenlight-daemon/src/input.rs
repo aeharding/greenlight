@@ -74,6 +74,8 @@ pub enum UiEvent {
     SetCarPlayFault(Option<String>),
     /// Issue #29: CLI/UDP clear all paired iPhones (`clear-pairings`)
     ClearPairings,
+    /// Issue #3 / #31: Opt-in bench/HIL pre-wake control (`--enable-prewake --prewake-bench-ctl` only)
+    PreWakeBench(crate::prewake::PreWakeBenchCommand),
 }
 
 pub fn send_carplay_hid(sock: Option<&UdpSocket>, msg: &str) {
@@ -104,7 +106,9 @@ pub fn spawn_lvds_touch_thread(
         lvds.enable_realtime_priority();
         let rec = FlightEmitter::new("daemon");
 
-        let mut last_br = desired_brightness.load(Ordering::Relaxed);
+        // Track `Option<u16>` so an initial `desired_brightness == 0` (Issue #3 stealth pre-wake)
+        // is flushed immediately to LVDS UART1 rather than skipped as unchanged!
+        let mut last_br: Option<u16> = None;
         let mut was_down = false;
         let mut wake_swallowing = false;
         let mut last_x: u16 = 400;
@@ -118,9 +122,9 @@ pub fn spawn_lvds_touch_thread(
             // display cycle = 100 Hz polling with 0 overlap against the 49.94 Hz display sync pulse).
             lvds.wait_next_poll_slot(was_down);
             let cur_br = desired_brightness.load(Ordering::Acquire);
-            if cur_br != last_br {
+            if last_br != Some(cur_br) {
                 let _ = lvds.set_brightness(cur_br);
-                last_br = cur_br;
+                last_br = Some(cur_br);
             }
             let sleeping_now = display_sleeping.load(Ordering::Acquire);
             let carplay_now = in_live_carplay.load(Ordering::Acquire) && !sleeping_now && !wake_swallowing;
@@ -475,7 +479,7 @@ fn parse_control_command(line: &str) -> ControlAction {
             }
         }
         "clear-pairings" => Some(UiEvent::ClearPairings),
-        _ => None,
+        _ => crate::prewake::parse_bench_control_line(line).map(UiEvent::PreWakeBench),
     };
     let auto_release = match p[0] {
         "select" => Some((CarKey::CommanderPush, CTL_AUTO_RELEASE_DELAY)),

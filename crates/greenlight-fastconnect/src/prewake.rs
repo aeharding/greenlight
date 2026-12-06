@@ -202,6 +202,9 @@ pub enum PreWakeAction {
         ramp_ms: u32,
         reason: BacklightReason,
     },
+    /// Force system-wide stealth audio mute across all streams during `HeadlessPreWake` /
+    /// `ColdSleep` / `PoweringDown`, and release only on `ACC/IGN ON` reveal.
+    SetStealthAudioMute { muted: bool },
     /// Emit Layer-1 Open Car HAL power command.
     HalPower(PowerCommand),
     /// Launch or ensure `greenlight-vpu --daemon` CODA960 pre-warm is running.
@@ -242,6 +245,7 @@ pub struct PreWakeController {
     last_prewake_end_ms: Option<u64>,
     pending_shutdown_reason: Option<ShutdownReason>,
     current_backlight: u16,
+    audio_muted: bool,
 }
 
 impl PreWakeController {
@@ -264,6 +268,7 @@ impl PreWakeController {
             last_prewake_end_ms: None,
             pending_shutdown_reason: None,
             current_backlight: 0,
+            audio_muted: true,
         }
     }
 
@@ -277,6 +282,10 @@ impl PreWakeController {
 
     pub fn current_backlight(&self) -> u16 {
         self.current_backlight
+    }
+
+    pub fn is_audio_muted(&self) -> bool {
+        self.audio_muted
     }
 
     pub fn is_reverse_engaged(&self) -> bool {
@@ -348,6 +357,15 @@ impl PreWakeController {
                 CarEvent::Power(PowerEvent::ShutdownRequested { reason, .. }) => {
                     self.handle_shutdown_request(now_ms, reason, &mut actions);
                 }
+                CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv }) => {
+                    // Saturate >u16::MAX to u16::MAX (CAN SNA) so overflow never wraps into a valid 12V reading!
+                    let mv = u16::try_from(voltage_mv).unwrap_or(u16::MAX);
+                    self.record_battery_sample(mv, now_ms);
+                    self.evaluate_active_prewake_voltage(now_ms, &mut actions);
+                }
+                CarEvent::Power(PowerEvent::DoorUnlockWake) => {
+                    self.handle_door_unlock(now_ms, &mut actions);
+                }
                 _ => {}
             },
         }
@@ -395,7 +413,8 @@ impl PreWakeController {
         mv >= required_mv
     }
 
-    /// Check sustained low voltage during active `HeadlessPreWake` with solenoid-dip debounce (P1-8).
+    /// Check sustained low voltage (with 1.5 s solenoid-dip debounce) AND telemetry staleness
+    /// (`> battery_ttl_ms`) during active `HeadlessPreWake`.
     fn evaluate_active_prewake_voltage(
         &mut self,
         now_ms: u64,
@@ -405,20 +424,30 @@ impl PreWakeController {
             return false;
         }
         let min_mv = self.config.effective_min_battery_mv();
-        let is_low_or_invalid = match self.last_battery_sample {
-            None => true,
-            Some((mv, _)) => !is_plausible_battery_mv(mv) || mv < min_mv,
+        let Some((mv, sampled_ms)) = self.last_battery_sample else {
+            // Missing or rejected implausible (e.g. CAN SNA 0xFFFF) telemetry -> debounced abort
+            let since = *self.low_voltage_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= self.config.low_voltage_debounce_ms {
+                self.begin_powerdown(now_ms, ShutdownReason::LowVoltage, actions);
+                return true;
+            }
+            return false;
         };
-        if is_low_or_invalid {
+        if !is_plausible_battery_mv(mv) || mv < min_mv {
             let since = *self.low_voltage_since_ms.get_or_insert(now_ms);
             if now_ms.saturating_sub(since) >= self.config.low_voltage_debounce_ms {
                 self.low_voltage_tripped = true;
                 self.begin_powerdown(now_ms, ShutdownReason::LowVoltage, actions);
                 return true;
             }
-        } else {
-            self.low_voltage_since_ms = None;
+            return false;
         }
+        // Plausible and >= min_mv: verify ATOD telemetry has not gone stale (> battery_ttl_ms)!
+        if now_ms.saturating_sub(sampled_ms) > self.config.battery_ttl_ms {
+            self.begin_powerdown(now_ms, ShutdownReason::LowVoltage, actions);
+            return true;
+        }
+        self.low_voltage_since_ms = None;
         false
     }
 
@@ -445,6 +474,11 @@ impl PreWakeController {
             ramp_ms,
             reason,
         });
+    }
+
+    fn emit_stealth_audio_mute(&mut self, muted: bool, actions: &mut Vec<PreWakeAction>) {
+        self.audio_muted = muted;
+        actions.push(PreWakeAction::SetStealthAudioMute { muted });
     }
 
     fn ensure_services_started(&mut self, actions: &mut Vec<PreWakeAction>) {
@@ -477,9 +511,12 @@ impl PreWakeController {
         match self.state {
             PreWakeState::HeadlessPreWake { .. } => {
                 // Idempotent: do NOT extend the 12V battery deadline on repeated CAN door-unlock
-                // or door-ajar frames; keep backlight strictly 0.
+                // or door-ajar frames; keep backlight strictly 0 and audio strictly muted.
                 if self.current_backlight != 0 {
                     self.emit_backlight(0, 0, BacklightReason::HeadlessPreWakeDark, actions);
+                }
+                if !self.audio_muted {
+                    self.emit_stealth_audio_mute(true, actions);
                 }
                 return;
             }
@@ -530,8 +567,9 @@ impl PreWakeController {
             deadline_ms,
             carplay_ready: self.carplay_ready,
         };
-        // Force backlight strictly to 0 BEFORE bringing up VPU/radio!
+        // Force backlight strictly to 0 and audio strictly muted BEFORE bringing up VPU/radio!
         self.emit_backlight(0, 0, BacklightReason::HeadlessPreWakeDark, actions);
+        self.emit_stealth_audio_mute(true, actions);
         actions.push(PreWakeAction::HalPower(PowerCommand::SetPowerHold {
             hold: true,
         }));
@@ -562,8 +600,12 @@ impl PreWakeController {
             }
 
             if self.reverse_engaged {
-                // Reverse holds screen priority while engaged; services can still warm up.
+                // Reverse holds screen priority while engaged; services can still warm up and
+                // audio stealth mute lifts once ACC/IGN is ON.
                 self.ensure_services_started(actions);
+                if self.audio_muted {
+                    self.emit_stealth_audio_mute(false, actions);
+                }
                 return;
             }
             match self.state {
@@ -580,6 +622,7 @@ impl PreWakeController {
                     }));
                     actions.push(PreWakeAction::HalPower(PowerCommand::SignalNormalMode));
                     self.ensure_services_started(actions);
+                    self.emit_stealth_audio_mute(false, actions);
                     self.emit_backlight(
                         target,
                         self.config.reveal_ramp_ms,
@@ -650,22 +693,33 @@ impl PreWakeController {
                 self.state = PreWakeState::Awake;
                 actions.push(PreWakeAction::HalPower(PowerCommand::SignalNormalMode));
                 self.ensure_services_started(actions);
+                if self.audio_muted {
+                    self.emit_stealth_audio_mute(false, actions);
+                }
                 self.emit_backlight(target, 0, BacklightReason::AccReveal, actions);
             } else if let Some(reason) = self.pending_shutdown_reason.take() {
                 self.begin_powerdown(now_ms, reason, actions);
             } else if let (Some(entered_ms), Some(deadline_ms)) =
                 (self.prewake_entered_ms, self.prewake_deadline_ms)
             {
-                if now_ms < deadline_ms && self.is_battery_healthy_for_entry(now_ms) {
-                    // Return to stealth headless pre-wake (screen dark again!).
+                if now_ms >= deadline_ms {
+                    self.timeout_prewake(now_ms, actions);
+                } else if self.is_battery_healthy_for_entry(now_ms) {
+                    // Return to stealth headless pre-wake (screen dark + audio muted again!).
                     self.state = PreWakeState::HeadlessPreWake {
                         entered_ms,
                         deadline_ms,
                         carplay_ready: self.carplay_ready,
                     };
                     self.emit_backlight(0, 0, BacklightReason::HeadlessPreWakeDark, actions);
+                    self.emit_stealth_audio_mute(true, actions);
                 } else {
-                    self.timeout_prewake(now_ms, actions);
+                    if let Some((mv, _)) = self.last_battery_sample
+                        && mv < self.config.effective_min_battery_mv()
+                    {
+                        self.low_voltage_tripped = true;
+                    }
+                    self.begin_powerdown(now_ms, ShutdownReason::LowVoltage, actions);
                 }
             } else {
                 self.begin_powerdown(now_ms, ShutdownReason::AccOff, actions);
@@ -695,12 +749,20 @@ impl PreWakeController {
     fn handle_tick(&mut self, now_ms: u64, actions: &mut Vec<PreWakeAction>) {
         match self.state {
             PreWakeState::HeadlessPreWake { deadline_ms, .. } => {
-                if self.evaluate_active_prewake_voltage(now_ms, actions) {
+                // If an active low-voltage debounce has already matured, abort with LowVoltage;
+                // otherwise check bounded pre-wake deadline before staleness so normal timeout
+                // expiration reports PreWakeTimedOut cleanly.
+                if let Some(since) = self.low_voltage_since_ms
+                    && now_ms.saturating_sub(since) >= self.config.low_voltage_debounce_ms
+                    && self.evaluate_active_prewake_voltage(now_ms, actions)
+                {
                     return;
                 }
                 if now_ms >= deadline_ms {
                     self.timeout_prewake(now_ms, actions);
+                    return;
                 }
+                let _ = self.evaluate_active_prewake_voltage(now_ms, actions);
             }
             PreWakeState::Revealing { started_ms, .. }
                 if now_ms.saturating_sub(started_ms) >= u64::from(self.config.reveal_ramp_ms) =>
@@ -740,6 +802,7 @@ impl PreWakeController {
             self.prewake_services_started = false;
             actions.push(PreWakeAction::StopPreWakeServices);
         }
+        self.emit_stealth_audio_mute(true, actions);
         self.emit_backlight(0, 0, BacklightReason::PowerdownDark, actions);
         actions.push(PreWakeAction::HalPower(PowerCommand::SetPowerHold {
             hold: false,
@@ -1190,5 +1253,81 @@ mod tests {
         assert!(matches!(ctrl.state(), PreWakeState::Revealing { .. }));
         assert!(acc_acts.contains(&PreWakeAction::StartVpuPrewarm));
         assert!(acc_acts.contains(&PreWakeAction::StartRadioStack));
+    }
+
+    #[test]
+    fn hal_battery_voltage_and_door_unlock_events_enforce_stealth_mute_stale_and_u32_overflow() {
+        let mut ctrl = PreWakeController::new(PreWakeConfig::default());
+        assert!(ctrl.is_audio_muted());
+
+        // Overflow attack: 65_536 + 12_400 = 77_936 mV must NOT truncate to plausible 12_400 mV!
+        ctrl.handle_event(
+            1_000,
+            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::BatteryVoltageMv {
+                voltage_mv: 65_536 + 12_400,
+            })),
+        );
+        ctrl.handle_event(
+            1_100,
+            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::DoorUnlockWake)),
+        );
+        assert_eq!(
+            ctrl.state(),
+            PreWakeState::PoweringDown {
+                reason: ShutdownReason::LowVoltage
+            }
+        );
+        assert!(ctrl.is_audio_muted());
+
+        // Calibrated HAL BatteryVoltageMv + HAL DoorUnlockWake -> stealth dark + stealth audio muted!
+        let mut ctrl2 = PreWakeController::new(PreWakeConfig::default());
+        ctrl2.handle_event(
+            1_000,
+            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::BatteryVoltageMv {
+                voltage_mv: 12_400,
+            })),
+        );
+        let acts = ctrl2.handle_event(
+            1_100,
+            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::DoorUnlockWake)),
+        );
+        assert!(matches!(ctrl2.state(), PreWakeState::HeadlessPreWake { .. }));
+        assert_eq!(ctrl2.current_backlight(), 0);
+        assert!(ctrl2.is_audio_muted());
+        assert!(acts.contains(&PreWakeAction::SetStealthAudioMute { muted: true }));
+
+        // If ATOD telemetry goes stale (>10_000 ms) mid-pre-wake before deadline, fail closed!
+        let stale_acts = ctrl2.handle_event(11_001, PreWakeEvent::Tick);
+        assert_eq!(
+            ctrl2.state(),
+            PreWakeState::PoweringDown {
+                reason: ShutdownReason::LowVoltage
+            }
+        );
+        assert!(ctrl2.is_audio_muted());
+        assert!(stale_acts.contains(&PreWakeAction::StopPreWakeServices));
+        assert!(stale_acts.contains(&PreWakeAction::HalPower(
+            PowerCommand::SignalPowerdownReady
+        )));
+
+        // Fresh pre-wake followed by ACC ON lifts stealth audio mute cleanly!
+        let mut ctrl3 = PreWakeController::new(PreWakeConfig::default());
+        ctrl3.handle_event(
+            1_000,
+            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::BatteryVoltageMv {
+                voltage_mv: 12_500,
+            })),
+        );
+        ctrl3.handle_event(
+            1_050,
+            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::DoorUnlockWake)),
+        );
+        assert!(ctrl3.is_audio_muted());
+        let acc_acts = ctrl3.handle_event(
+            3_000,
+            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::AccChanged { on: true })),
+        );
+        assert!(!ctrl3.is_audio_muted());
+        assert!(acc_acts.contains(&PreWakeAction::SetStealthAudioMute { muted: false }));
     }
 }

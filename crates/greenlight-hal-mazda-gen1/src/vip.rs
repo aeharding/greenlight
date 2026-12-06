@@ -436,6 +436,84 @@ pub fn decode_atod_frame(
     }
 }
 
+/// Explicit, vehicle-verified rule matching a Mazda Gen-1 BCM door-unlock / key-fob wake frame
+/// over Renesas VIP SPI (`Issue #3 / #31`).
+///
+/// Intentionally omits `Default` so unverified CAN/VIP MsgIDs can never silently ship before
+/// live in-car BCM capture. Rejects all known/reserved VIP control, power, ATOD, Reverse,
+/// input, and radio MsgIDs so a misconfigured rule can never hijack existing HAL traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoorUnlockRule {
+    /// 10-bit VIP SPI MsgID (`0x0001..=0x03ff`, excluding known/reserved VIP MsgIDs).
+    pub msg_id: u16,
+    /// Payload byte offset (`0..=15`) inspected for the unlock flag.
+    pub byte_offset: usize,
+    /// Non-zero bitmask applied to `payload[byte_offset]`.
+    pub mask: u8,
+    /// Expected masked value (`(payload[byte_offset] & mask) == expected`; unmasked bits must be 0).
+    pub expected: u8,
+}
+
+/// True if `msg_id` belongs to a known/reserved VIP control, power, ATOD, Reverse, input, or radio stream.
+pub fn is_reserved_vip_rx_msg_id(msg_id: u16) -> bool {
+    matches!(
+        msg_id,
+        0x0000
+            | MSG_SYS_HELLO
+            | MSG_HB_RESP
+            | MSG_HB_REQ
+            | MSG_VIP_SELF_RESET
+            | 0x0039
+            | MSG_SYS_POWER_STATE
+            | MSG_POWER_HOLD
+            | MSG_POWER_MODE
+            | MSG_EMERGENCY
+            | MSG_MIC_PWR_EN
+            | MSG_CAM_PWR_EN
+            | MSG_MAP_NORMAL_MODE
+            | MSG_MAP_POWERDOWN_READY
+            | MSG_ATOD_RESPONSE_1
+            | MSG_ATOD_RESPONSE_2
+            | 0x0084..=0x00bb
+            | MSG_GPIO_STATUS
+            | MSG_CAN_DAY_MODE
+            | MSG_SAFE_SHUTDOWN
+            | MSG_CAN_IGNITION
+            | MSG_WHEEL_SPEED
+            | MSG_YAW_RATE
+            | MSG_REVERSE_LAMP
+            | MSG_ENGINE_INFO_1
+            | MSG_VBS_READY
+            | MSG_SPI_COMM_READY
+            | 0x0175
+            | tuner::MSG_TAU_STATUS
+            | tuner::MSG_RADIO_STATUS
+            | tuner::MSG_RDS_STATUS
+            | tuner::MSG_PSN_STATUS
+            | tuner::MSG_TAU_TEST_MODE_RESP
+            | MSG_MAP_BOOT_FAIL
+    )
+}
+
+impl DoorUnlockRule {
+    pub fn is_valid(&self) -> bool {
+        self.msg_id <= 0x03ff
+            && !is_reserved_vip_rx_msg_id(self.msg_id)
+            && self.byte_offset < 16
+            && self.mask != 0
+            && (self.expected & !self.mask) == 0
+    }
+
+    pub fn matches(&self, msg: &VipMessage) -> bool {
+        self.is_valid()
+            && msg.msg_id == self.msg_id
+            && msg
+                .payload
+                .get(self.byte_offset)
+                .is_some_and(|&b| (b & self.mask) == self.expected)
+    }
+}
+
 /// FMVSS 111 powerdown eligibility check: never initiate VIP powerdown while Reverse is active.
 pub const fn should_trigger_powerdown(
     handle_shutdown: bool,
@@ -489,6 +567,7 @@ pub struct VipLinkState {
     pub atod_frames_rx: u64,
     last_atod_sample: Option<AtodSample>,
     atod_calibration: Option<AtodCalibration>,
+    door_unlock_rule: Option<DoorUnlockRule>,
     /// Explicit opt-in gate for verified stock Mazda v74 `VBS_RADIO` VIP SPI RX frames
     /// (`0x0195`, `0x0196`, `0x0197`, `0x0198`, `0x01b5`). Defaults to `false` until live vehicle/TAU testing.
     vip_radio_rx_enabled: bool,
@@ -530,6 +609,7 @@ impl VipLinkState {
             atod_frames_rx: 0,
             last_atod_sample: None,
             atod_calibration: None,
+            door_unlock_rule: None,
             vip_radio_rx_enabled: false,
             tau_connect_standby: None,
             tuner_band: None,
@@ -583,6 +663,18 @@ impl VipLinkState {
             .is_some_and(AtodCalibration::is_valid)
     }
 
+    /// Install or clear an explicit in-car verified Layer-1 [`DoorUnlockRule`].
+    ///
+    /// Invalid rules (including any rule targeting a reserved VIP MsgID) are rejected fail-closed.
+    pub fn set_door_unlock_rule(&mut self, rule: Option<DoorUnlockRule>) {
+        self.door_unlock_rule = rule.filter(DoorUnlockRule::is_valid);
+    }
+
+    /// Active Layer-1 BCM door-unlock wake rule, if configured.
+    pub fn door_unlock_rule(&self) -> Option<&DoorUnlockRule> {
+        self.door_unlock_rule.as_ref()
+    }
+
     /// Enable or disable decoding verified stock Mazda v74 `VBS_RADIO` RX frames
     /// (`0x0195..=0x0198`, `0x01b5`). Defaults to `false` until live vehicle/TAU validation.
     pub fn set_vip_radio_rx_enabled(&mut self, enabled: bool) {
@@ -623,6 +715,15 @@ impl VipLinkState {
     pub fn enqueue_heartbeat(&mut self) {
         self.enqueue(VipMessage::empty(MSG_HB_RESP));
         self.hb_responses_queued += 1;
+    }
+
+    pub fn enqueue_power_hold(&mut self, hold: bool) {
+        self.enqueue(VipMessage::ascii_bool(MSG_POWER_HOLD, hold));
+    }
+
+    pub fn enqueue_normal_mode(&mut self) {
+        self.enqueue(VipMessage::ascii_bool(MSG_MAP_POWERDOWN_READY, false));
+        self.enqueue(VipMessage::ascii_bool(MSG_MAP_NORMAL_MODE, true));
     }
 
     pub fn enqueue_powerdown(&mut self) {
@@ -1006,7 +1107,13 @@ impl VipLinkState {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(ref rule) = self.door_unlock_rule
+                    && rule.matches(msg)
+                {
+                    events.push(CarEvent::Power(PowerEvent::DoorUnlockWake));
+                }
+            }
         }
     }
 }
@@ -2187,5 +2294,86 @@ mod tests {
                 voltage_mv: 12_600
             })]
         );
+    }
+
+    #[test]
+    fn door_unlock_rule_validates_strictly_and_emits_power_event_on_match() {
+        // Reserved MsgIDs, zero mask, out-of-range offset, or unmasked expected bits fail closed.
+        for bad in [
+            DoorUnlockRule {
+                msg_id: MSG_ATOD_RESPONSE_1,
+                byte_offset: 0,
+                mask: 0x01,
+                expected: 0x01,
+            },
+            DoorUnlockRule {
+                msg_id: MSG_SAFE_SHUTDOWN,
+                byte_offset: 0,
+                mask: 0x01,
+                expected: 0x01,
+            },
+            DoorUnlockRule {
+                msg_id: MSG_REVERSE_LAMP,
+                byte_offset: 1,
+                mask: 0x01,
+                expected: 0x01,
+            },
+            DoorUnlockRule {
+                msg_id: 0x02a0,
+                byte_offset: 16,
+                mask: 0x01,
+                expected: 0x01,
+            },
+            DoorUnlockRule {
+                msg_id: 0x02a0,
+                byte_offset: 0,
+                mask: 0x00,
+                expected: 0x00,
+            },
+            DoorUnlockRule {
+                msg_id: 0x02a0,
+                byte_offset: 0,
+                mask: 0x01,
+                expected: 0x02,
+            },
+            DoorUnlockRule {
+                msg_id: 0x0400,
+                byte_offset: 0,
+                mask: 0x01,
+                expected: 0x01,
+            },
+        ] {
+            assert!(!bad.is_valid(), "invalid rule must fail closed: {bad:?}");
+            let mut st = VipLinkState::new();
+            st.set_door_unlock_rule(Some(bad));
+            assert!(st.door_unlock_rule().is_none());
+        }
+
+        // Valid custom BCM MsgID matches only when (payload[offset] & mask) == expected.
+        let rule = DoorUnlockRule {
+            msg_id: 0x02a0,
+            byte_offset: 2,
+            mask: 0x04,
+            expected: 0x04,
+        };
+        assert!(rule.is_valid());
+        let mut st = VipLinkState::new();
+        st.set_door_unlock_rule(Some(rule));
+
+        let non_match = VipMessage {
+            msg_id: 0x02a0,
+            payload: vec![0x00, 0x00, 0x01],
+        }
+        .encode();
+        let (_, evs0) = st.on_rx_frame(&non_match, false);
+        assert!(evs0.is_empty());
+
+        let matched = VipMessage {
+            msg_id: 0x02a0,
+            payload: vec![0x00, 0x00, 0x05],
+        }
+        .encode();
+        let (_, evs1) = st.on_rx_frame(&matched, false);
+        assert_eq!(evs1, vec![CarEvent::Power(PowerEvent::DoorUnlockWake)]);
     }
 }

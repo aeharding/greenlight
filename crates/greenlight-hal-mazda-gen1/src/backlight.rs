@@ -19,6 +19,9 @@ pub const DEFAULT_DAY_BRIGHTNESS: u16 = 5000;
 pub const DEFAULT_NIGHT_BRIGHTNESS: u16 = 1200;
 /// FMVSS 111 unconditional minimum visible backlight during Reverse gear (never 0!).
 pub const REVERSE_MIN_BRIGHTNESS: u16 = DEFAULT_NIGHT_BRIGHTNESS;
+/// FMVSS 111 minimum visible backlight when waking directly into Reverse from stealth pre-wake
+/// or cold-sleep/powerdown states (matches `greenlight_fastconnect::prewake::MIN_REVERSE_BRIGHTNESS`).
+pub const PREWAKE_REVERSE_MIN_BRIGHTNESS: u16 = 2500;
 /// Lowest flicker-free Mazda 7" LVDS LED duty cycle before software scrim takes over to black.
 pub const DEFAULT_MIN_HW_DUTY: u16 = 180;
 /// Total smooth fade-to-black duration (hardware ease + black-scrim taper -> LED off).
@@ -147,6 +150,7 @@ enum RampPhase {
         from_hw: u16,
         from_scrim: u8,
         to_hw: u16,
+        ramp_ms: u64,
     },
 }
 
@@ -157,6 +161,7 @@ pub struct DayNightBacklightController<S: BacklightSink> {
     can_night_mode: bool,
     manual_night_override: Option<bool>,
     reverse_engaged: bool,
+    stealth_dark: bool,
     nav_maneuver_active: bool,
     last_activity_ms: Option<u64>,
     phase: RampPhase,
@@ -180,6 +185,7 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
             can_night_mode: false,
             manual_night_override: None,
             reverse_engaged: false,
+            stealth_dark: false,
             nav_maneuver_active: false,
             last_activity_ms: None,
             phase: RampPhase::Awake,
@@ -207,11 +213,103 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
         self.reverse_engaged
     }
 
-    /// FMVSS 111 safe target brightness: enforces `>= REVERSE_MIN_BRIGHTNESS` while Reverse is active.
+    pub fn is_stealth_dark(&self) -> bool {
+        self.stealth_dark
+    }
+
+    /// Enforce an immediate `0 ms` FMVSS 111 minimum visible hardware brightness during active
+    /// Reverse without mutating the user's persisted `day_brightness` / `night_brightness`.
+    pub fn enforce_reverse_floor(
+        &mut self,
+        min_level: u16,
+        now_ms: u64,
+    ) -> Result<BacklightState, HalError> {
+        if self.reverse_engaged {
+            let floor = min_level.min(LVDS_BRIGHTNESS_MAX);
+            if self.hw_level < floor || self.scrim_alpha != 0 {
+                self.phase = RampPhase::Awake;
+                self.scrim_alpha = 0;
+                self.hw_level = self.hw_level.max(floor);
+                self.write_if_changed(now_ms, true)?;
+            }
+        }
+        Ok(self.state())
+    }
+
+    /// Engage or release Issue #3 stealth headless pre-wake dark lock.
+    ///
+    /// - When `dark == true`: forces LVDS backlight strictly to `0` and scrim to `255`
+    ///   (black), blocking ALL non-Reverse wakes/brightness writes until `dark == false`.
+    ///   FMVSS 111 Reverse (`set_reverse_engaged(true)`) ALWAYS bypasses stealth dark in `0 ms`
+    ///   to `>= PREWAKE_REVERSE_MIN_BRIGHTNESS` (`2500`), and returns cleanly to `0` on Reverse exit.
+    /// - When `dark == false` (e.g. `ACC ON` reveal): clears the stealth lock and smoothly ramps
+    ///   from `0` up to the active Day/Night target over `reveal_ramp_ms`.
+    pub fn set_stealth_dark(
+        &mut self,
+        dark: bool,
+        reveal_ramp_ms: u64,
+        now_ms: u64,
+    ) -> Result<BacklightState, HalError> {
+        if dark {
+            self.stealth_dark = true;
+            if !self.reverse_engaged {
+                self.phase = RampPhase::ScreenOff;
+                self.hw_level = 0;
+                self.scrim_alpha = 255;
+                self.write_if_changed(now_ms, true)?;
+            } else {
+                // FMVSS 111: if already in Reverse, enforce >= 2500 immediately!
+                let floor = self.reverse_brightness_floor();
+                if self.hw_level < floor {
+                    self.hw_level = self.active_target_brightness().max(floor);
+                    self.scrim_alpha = 0;
+                    self.phase = RampPhase::Awake;
+                    self.write_if_changed(now_ms, true)?;
+                }
+            }
+            return Ok(self.state());
+        }
+
+        let was_dark = self.stealth_dark;
+        self.stealth_dark = false;
+        self.last_activity_ms = Some(now_ms);
+        if was_dark && !self.reverse_engaged {
+            let target = self.effective_target_brightness();
+            self.last_wake = Some(WakeReason::Manual);
+            if reveal_ramp_ms == 0 {
+                self.phase = RampPhase::Awake;
+                self.scrim_alpha = 0;
+                self.hw_level = target;
+                self.write_if_changed(now_ms, true)?;
+            } else {
+                let start_hw = self.hw_level.max(self.cfg.min_hw_duty.min(target));
+                self.hw_level = start_hw;
+                self.phase = RampPhase::Waking {
+                    start_ms: now_ms,
+                    from_hw: start_hw,
+                    from_scrim: self.scrim_alpha,
+                    to_hw: target,
+                    ramp_ms: reveal_ramp_ms,
+                };
+                self.write_if_changed(now_ms, true)?;
+            }
+        }
+        Ok(self.state())
+    }
+
+    fn reverse_brightness_floor(&self) -> u16 {
+        if self.stealth_dark {
+            PREWAKE_REVERSE_MIN_BRIGHTNESS
+        } else {
+            REVERSE_MIN_BRIGHTNESS
+        }
+    }
+
+    /// FMVSS 111 safe target brightness: enforces `>= reverse_brightness_floor()` while Reverse is active.
     fn effective_target_brightness(&self) -> u16 {
         let base = self.active_target_brightness();
         if self.reverse_engaged {
-            base.max(REVERSE_MIN_BRIGHTNESS)
+            base.max(self.reverse_brightness_floor())
         } else {
             base
         }
@@ -220,6 +318,9 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
     pub fn set_config(&mut self, cfg: BacklightConfig, now_ms: u64) -> Result<(), HalError> {
         self.cfg = cfg;
         self.last_activity_ms = Some(now_ms);
+        if self.stealth_dark && !self.reverse_engaged {
+            return Ok(());
+        }
         if matches!(self.phase, RampPhase::Awake | RampPhase::ThemeRamp { .. }) {
             let target = self.effective_target_brightness();
             self.hw_level = target;
@@ -236,6 +337,9 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
 
     pub fn set_night_brightness(&mut self, level: u16, now_ms: u64) -> Result<(), HalError> {
         self.cfg.night_brightness = level.min(LVDS_BRIGHTNESS_MAX);
+        if self.stealth_dark && !self.reverse_engaged {
+            return Ok(());
+        }
         if self.is_night_mode()
             && matches!(self.phase, RampPhase::Awake | RampPhase::ThemeRamp { .. })
         {
@@ -249,6 +353,9 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
 
     pub fn set_day_brightness(&mut self, level: u16, now_ms: u64) -> Result<(), HalError> {
         self.cfg.day_brightness = level.min(LVDS_BRIGHTNESS_MAX);
+        if self.stealth_dark && !self.reverse_engaged {
+            return Ok(());
+        }
         if !self.is_night_mode()
             && matches!(self.phase, RampPhase::Awake | RampPhase::ThemeRamp { .. })
         {
@@ -261,7 +368,8 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
     }
 
     /// Direct manual brightness override (e.g., from `DisplayCommand::SetBrightness`).
-    /// During active Reverse, hardware LED output is unconditionally clamped to `>= REVERSE_MIN_BRIGHTNESS`.
+    /// During active Reverse, hardware LED output is unconditionally clamped to `>= reverse_brightness_floor()`.
+    /// During stealth headless pre-wake (`stealth_dark && !reverse_engaged`), config is updated but LED stays `0`.
     pub fn set_manual_brightness(&mut self, level: u16, now_ms: u64) -> Result<(), HalError> {
         let clamped = level.min(LVDS_BRIGHTNESS_MAX);
         if self.is_night_mode() {
@@ -269,10 +377,13 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
         } else {
             self.cfg.day_brightness = clamped;
         }
+        if self.stealth_dark && !self.reverse_engaged {
+            return Ok(());
+        }
         self.phase = RampPhase::Awake;
         self.scrim_alpha = 0;
         self.hw_level = if self.reverse_engaged {
-            clamped.max(REVERSE_MIN_BRIGHTNESS)
+            clamped.max(self.reverse_brightness_floor())
         } else {
             clamped
         };
@@ -293,7 +404,8 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
     }
 
     pub fn is_sleeping_or_fading(&self) -> bool {
-        matches!(self.phase, RampPhase::FadingOut { .. } | RampPhase::ScreenOff)
+        (self.stealth_dark && !self.reverse_engaged)
+            || matches!(self.phase, RampPhase::FadingOut { .. } | RampPhase::ScreenOff)
     }
 
     pub fn state(&self) -> BacklightState {
@@ -355,6 +467,9 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
     }
 
     fn handle_theme_transition(&mut self, now_night: bool, now_ms: u64) -> Result<(), HalError> {
+        if self.stealth_dark && !self.reverse_engaged {
+            return Ok(());
+        }
         if !now_night && !self.cfg.allow_in_daylight && self.is_sleeping_or_fading() {
             // Transitioning Night -> Day wakes a night-dimmed screen immediately!
             let _ = self.trigger_wake(WakeTrigger::DaylightTransition, now_ms)?;
@@ -414,6 +529,12 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
         self.reverse_engaged = engaged;
         if engaged {
             let _ = self.trigger_wake(WakeTrigger::ReverseGpio43, now_ms)?;
+        } else if self.stealth_dark {
+            // Still in stealth pre-wake / powerdown: immediately return display to dark (`0`)!
+            self.phase = RampPhase::ScreenOff;
+            self.hw_level = 0;
+            self.scrim_alpha = 255;
+            self.write_if_changed(now_ms, true)?;
         } else {
             self.last_activity_ms = Some(now_ms);
             if was_engaged && matches!(self.phase, RampPhase::Awake) {
@@ -437,15 +558,26 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
     ) -> Result<WakeOutcome, HalError> {
         self.last_activity_ms = Some(now_ms);
 
-        // FMVSS 111 Reverse: unconditional 0 ms instant visible cut (>= REVERSE_MIN_BRIGHTNESS)!
+        // FMVSS 111 Reverse: unconditional 0 ms instant visible cut (>= reverse_brightness_floor())!
         if trigger == WakeTrigger::ReverseGpio43 {
-            let reverse_target = self.active_target_brightness().max(REVERSE_MIN_BRIGHTNESS);
+            let reverse_target = self
+                .active_target_brightness()
+                .max(self.reverse_brightness_floor());
             self.phase = RampPhase::Awake;
             self.scrim_alpha = 0;
             self.hw_level = reverse_target;
             self.last_wake = Some(WakeReason::ReverseGear);
             self.write_if_changed(now_ms, true)?;
             return Ok(WakeOutcome::PassThrough);
+        }
+
+        // Issue #3 Stealth Pre-Wake: non-Reverse inputs/triggers NEVER wake the screen!
+        if self.stealth_dark && !self.reverse_engaged {
+            self.phase = RampPhase::ScreenOff;
+            self.hw_level = 0;
+            self.scrim_alpha = 255;
+            self.write_if_changed(now_ms, false)?;
+            return Ok(WakeOutcome::ConsumedForWake);
         }
 
         let target = self.effective_target_brightness();
@@ -466,6 +598,7 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
                     from_hw: start_hw,
                     from_scrim: self.scrim_alpha,
                     to_hw: target,
+                    ramp_ms: self.cfg.wake_ramp_ms,
                 };
                 self.write_if_changed(now_ms, true)?;
             }
@@ -481,6 +614,16 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
 
     /// Advance inactivity timer and smooth hardware/scrim ramps at monotonic `now_ms`.
     pub fn tick(&mut self, now_ms: u64) -> Result<BacklightState, HalError> {
+        // Issue #3 Stealth Pre-Wake: unconditionally keep backlight 0 & scrim 255 until ACC reveal
+        // or FMVSS 111 Reverse engages!
+        if self.stealth_dark && !self.reverse_engaged {
+            self.phase = RampPhase::ScreenOff;
+            self.hw_level = 0;
+            self.scrim_alpha = 255;
+            self.write_if_changed(now_ms, false)?;
+            return Ok(self.state());
+        }
+
         // P1-5: seed inactivity baseline on first tick so late-boot init never immediately dims!
         let last_activity = *self.last_activity_ms.get_or_insert(now_ms);
         let can_auto_dim = (self.is_night_mode() || self.cfg.allow_in_daylight)
@@ -490,7 +633,8 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
         let mut force_flush = false;
         match self.phase {
             RampPhase::Awake => {
-                if self.reverse_engaged && self.hw_level < REVERSE_MIN_BRIGHTNESS {
+                let rev_floor = self.reverse_brightness_floor();
+                if self.reverse_engaged && self.hw_level < rev_floor {
                     self.hw_level = self.effective_target_brightness();
                     self.scrim_alpha = 0;
                     force_flush = true;
@@ -579,8 +723,9 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
                 from_hw,
                 from_scrim,
                 to_hw,
+                ramp_ms,
             } => {
-                let dur = self.cfg.wake_ramp_ms.max(1);
+                let dur = ramp_ms.max(1);
                 let elapsed = now_ms.saturating_sub(start_ms);
                 if elapsed >= dur {
                     self.hw_level = to_hw;
@@ -842,5 +987,56 @@ mod tests {
         let awake = ctrl.tick(40_125).unwrap();
         assert_eq!(awake.hardware_level, DEFAULT_DAY_BRIGHTNESS);
         assert_eq!(ctrl.sink().last_level, Some(DEFAULT_DAY_BRIGHTNESS));
+    }
+
+    #[test]
+    fn stealth_prewake_locks_dark_allows_2500_reverse_and_ramps_on_acc_reveal() {
+        let mut ctrl = DayNightBacklightController::new(MockBacklightSink::new());
+        // Night mode (default night brightness 1200) to prove pre-wake Reverse enforces >= 2500!
+        ctrl.on_vip_can_day_mode(0, 100).unwrap();
+        let dark = ctrl.set_stealth_dark(true, 0, 200).unwrap();
+        assert!(ctrl.is_stealth_dark());
+        assert_eq!(dark.hardware_level, 0);
+        assert_eq!(dark.scrim_alpha, 255);
+        assert_eq!(ctrl.sink().last_level, Some(0));
+        assert!(ctrl.is_sleeping_or_fading());
+
+        // Commander, Touch, Daylight, Nav, Manual brightness MUST NOT wake during stealth dark!
+        assert_eq!(
+            ctrl.trigger_wake(WakeTrigger::Commander, 300).unwrap(),
+            WakeOutcome::ConsumedForWake
+        );
+        assert_eq!(
+            ctrl.trigger_wake(WakeTrigger::Touch, 350).unwrap(),
+            WakeOutcome::ConsumedForWake
+        );
+        ctrl.set_manual_brightness(4500, 400).unwrap();
+        ctrl.on_vip_can_day_mode(0, 450).unwrap();
+        ctrl.set_nav_maneuver_active(true, 500).unwrap();
+        let still_dark = ctrl.tick(600).unwrap();
+        assert_eq!(still_dark.hardware_level, 0);
+        assert_eq!(still_dark.scrim_alpha, 255);
+        assert_eq!(ctrl.sink().last_level, Some(0));
+
+        // FMVSS 111 Reverse snaps in 0 ms to >= 2500 even when night brightness is lower!
+        ctrl.set_night_brightness(1200, 650).unwrap();
+        let rev = ctrl.set_reverse_engaged(true, 700).unwrap();
+        assert!(rev.hardware_level >= PREWAKE_REVERSE_MIN_BRIGHTNESS);
+        assert_eq!(rev.scrim_alpha, 0);
+        assert_eq!(ctrl.sink().last_level, Some(rev.hardware_level));
+
+        // Disengaging Reverse while still stealth-dark returns immediately to 0!
+        let back_dark = ctrl.set_reverse_engaged(false, 900).unwrap();
+        assert_eq!(back_dark.hardware_level, 0);
+        assert_eq!(back_dark.scrim_alpha, 255);
+        assert_eq!(ctrl.sink().last_level, Some(0));
+
+        // ACC ON reveal clears stealth dark and smoothly ramps over 250 ms!
+        let reveal_start = ctrl.set_stealth_dark(false, 250, 1_000).unwrap();
+        assert!(!ctrl.is_stealth_dark());
+        assert!(reveal_start.hardware_level > 0);
+        let reveal_done = ctrl.tick(1_250).unwrap();
+        assert_eq!(reveal_done.hardware_level, 1200);
+        assert_eq!(reveal_done.scrim_alpha, 0);
     }
 }

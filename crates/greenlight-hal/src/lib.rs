@@ -247,6 +247,9 @@ pub enum PowerEvent {
     /// Calibrated, plausibility-checked 12 V vehicle battery rail reading in millivolts
     /// emitted by Layer-1 board HALs (e.g. Mazda Gen-1 VIP SPI ATOD `0x0081`/`0x0083`).
     BatteryVoltageMv { voltage_mv: u32 },
+    /// Vehicle BCM door-unlock / key-fob wake trigger emitted by Layer-1 board HALs
+    /// when a bench/in-car verified door-unlock CAN/VIP frame arrives (Issue #3 / #31).
+    DoorUnlockWake,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1118,6 +1121,7 @@ mod tests {
                 105,
                 CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 12_450 }),
             ),
+            HalEnvelope::event(106, CarEvent::Power(PowerEvent::DoorUnlockWake)),
         ];
 
         for env in messages {

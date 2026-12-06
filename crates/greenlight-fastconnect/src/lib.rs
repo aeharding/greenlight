@@ -182,6 +182,12 @@ impl FastConnectOrchestrator {
                 self.dispatch_prewake_actions(now_ms, pw_acts, &mut out);
             }
             FastConnectEvent::Hal(car_ev) => {
+                if matches!(
+                    car_ev,
+                    CarEvent::Power(greenlight_hal::PowerEvent::DoorUnlockWake)
+                ) {
+                    self.record_stage(now_ms, BootStage::DoorUnlockWake, None, &mut out);
+                }
                 let was_acc_or_ign = self.prewake.is_acc_or_ign_on();
                 let pw_acts = self
                     .prewake

@@ -26,7 +26,8 @@ pub use crate::oem_controls::{
     OemBusTxPolicy, VbsAmValueEncoding,
 };
 pub use crate::vip::{
-    AtodByteOrder, AtodCalibration, AtodReading, AtodSample, AtodSampleWidth, decode_atod_frame,
+    AtodByteOrder, AtodCalibration, AtodReading, AtodSample, AtodSampleWidth, DoorUnlockRule,
+    decode_atod_frame,
 };
 
 use crate::audio::{AmplifierProfile, AudioDspRouter, AudioHardware, MockAudioHardware};

@@ -14,6 +14,7 @@ mod kodo_host;
 mod media;
 mod pairing;
 mod persistence;
+mod prewake;
 mod reverse_gpio;
 mod subsystems;
 #[cfg(target_os = "linux")]

@@ -399,6 +399,7 @@ pub struct AudioDspRouter<H: AudioHardware> {
     chime_active: bool,
     voice_active: bool,
     call_active: bool,
+    stealth_muted: bool,
     sticky_latch: Option<(AudioStream, u64)>,
     hw_synced_step: Option<u8>,
     hw_synced_bg_duck_db: Option<u8>,
@@ -426,6 +427,7 @@ impl<H: AudioHardware> AudioDspRouter<H> {
             chime_active: false,
             voice_active: false,
             call_active: false,
+            stealth_muted: false,
             sticky_latch: None,
             hw_synced_step: None,
             hw_synced_bg_duck_db: None,
@@ -656,6 +658,20 @@ impl<H: AudioHardware> AudioDspRouter<H> {
         self.set_music_mute(!self.music_muted, now_ms)
     }
 
+    /// System-wide stealth audio mute for Issue #3 `HeadlessPreWake` / `ColdSleep` / `PoweringDown`.
+    ///
+    /// Unconditionally forces hardware DAC mute across **all** streams (including Navigation,
+    /// Chime, Voice, and Telephony prompts) without altering the user's persisted `music_muted`
+    /// preference. Clearing stealth mute on `ACC ON` restores gain first, then unmutes cleanly.
+    pub fn set_stealth_mute(&mut self, muted: bool, now_ms: u64) -> Result<(), HalError> {
+        self.stealth_muted = muted;
+        self.sync_hardware(now_ms)
+    }
+
+    pub fn is_stealth_muted(&self) -> bool {
+        self.stealth_muted
+    }
+
     pub fn set_mic_power(&mut self, enabled: bool) -> Result<(), HalError> {
         self.mic_enabled = enabled;
         self.hw.set_mic_power(enabled)
@@ -701,8 +717,9 @@ impl<H: AudioHardware> AudioDspRouter<H> {
         let active = self.active_stream();
         let hw_step = self.stream_volume(active);
         let bg_duck_db = self.duck_attenuation_db();
-        // Music-only mute: hardware output stays unmuted while any Nav/Voice/Call prompt is active!
-        let hw_muted = self.music_muted && !active.is_prompt_or_call();
+        // System stealth mute (Issue #3 HeadlessPreWake) unconditionally silences ALL streams;
+        // otherwise Music-only mute keeps Nav/Voice/Call prompts audible!
+        let hw_muted = self.stealth_muted || (self.music_muted && !active.is_prompt_or_call());
 
         // Update background Music polite ducking separately from the shared master DAC gain so
         // foreground Call/Nav/Voice streams are NEVER attenuated by `bg_duck_db` (P0-1)!
@@ -950,5 +967,39 @@ mod tests {
         router.adjust_volume(1, 5_300).unwrap();
         assert!(!router.state(5_300).music_muted);
         assert_eq!(router.stream_volume(AudioStream::Media), 23);
+    }
+
+    #[test]
+    fn stealth_mute_silences_all_streams_and_preserves_user_mute_on_acc_reveal() {
+        let mut router = AudioDspRouter::new(MockAudioHardware::new());
+        router.init(0).unwrap();
+        assert!(!router.hardware().last_muted);
+
+        // Engage stealth mute during HeadlessPreWake
+        router.set_stealth_mute(true, 100).unwrap();
+        assert!(router.is_stealth_muted());
+        assert!(router.hardware().last_muted);
+
+        // Even high-priority Navigation, Voice, and Telephony MUST remain hardware-muted!
+        router.request_focus(AudioStream::Navigation, 200).unwrap();
+        assert!(router.hardware().last_muted);
+        router.request_focus(AudioStream::Telephony, 300).unwrap();
+        assert!(router.hardware().last_muted);
+        // User's persisted music_muted flag was NOT clobbered!
+        assert!(!router.state(300).music_muted);
+
+        // Clearing stealth mute on ACC ON restores unmuted output cleanly!
+        router.release_focus(AudioStream::Telephony, 400).unwrap();
+        router.release_focus(AudioStream::Navigation, 450).unwrap();
+        router.set_stealth_mute(false, 500).unwrap();
+        assert!(!router.is_stealth_muted());
+        assert!(!router.hardware().last_muted);
+
+        // And if user HAD muted Music before ACC OFF, stealth mute release preserves user mute!
+        router.set_music_mute(true, 600).unwrap();
+        router.set_stealth_mute(true, 700).unwrap();
+        router.set_stealth_mute(false, 800).unwrap();
+        assert!(router.state(800).music_muted);
+        assert!(router.hardware().last_muted);
     }
 }

@@ -60,12 +60,32 @@ stateDiagram-v2
 ```
 
 ### Hard Automotive Safety Invariants
-1. **Stealth Pre-Wake:** In `HeadlessPreWake`, backlight brightness is strictly forced to `0` regardless of CarPlay stream readiness. Repeated door-unlock/ajar CAN frames are idempotent and **never** extend the 12V battery timeout deadline.
-2. **FMVSS 111 0 ms Reverse Override:** Engaging Reverse from *any* state (`ColdSleep`, `HeadlessPreWake`, `PreWakeTimedOut`, `PoweringDown`) immediately commands `SetBacklight { brightness >= 2500, ramp_ms: 0 }`, `EnterReverseCameraImmediate`, and `SetPowerHold { hold: true }`, and defers all timeouts/shutdowns until Reverse disengages. Any active `Thermal` or `LowVoltage` shutdown is preserved across Reverse and resumes immediately on Reverse exit.
-3. **12V Battery Fail-Safe Protection:**
-   - Pre-wake fails **closed** if battery telemetry is missing (`None`), stale (`> 10 s`), or implausible (outside `6_000..=16_500 mV`, rejecting CAN SNA `0xFFFF`). Cached alternator voltage is cleared on `AccOff`.
-   - `min_battery_mv` is hard-floored at `>= 11_500 mV` (default `11_800 mV`), with `1.5 s` transient debounce for door-lock solenoid dips and `+400 mV` hysteresis on re-entry.
-   - Unattended pre-wake is bounded both per attempt (`<= 90 s`, default `45 s`) AND cumulatively per ignition-off cycle (`<= 90 s` total, max 2 attempts with `30 s` cooldown), resetting only when ACC/IGN turns ON.
+1. **Strictly Opt-In & Fail-Closed (`greenlightd --cmu`):**
+   - Disabled by default (`--enable-prewake` / `GREENLIGHT_ENABLE_PREWAKE=1` required) so v1.0 daily-driver behavior stays 100% unchanged until live in-car BCM door-unlock CAN capture and DPS-150 ATOD calibration are verified.
+   - Layer-1 `greenlight-hal-mazda-gen1` requires explicit, validated JSON configs (no `Default`, symlink-rejected, `<= 64 KiB`):
+     - `--atod-calibration <PATH>` (`GREENLIGHT_ATOD_CALIBRATION`): DPS-150 bench-verified `AtodCalibration` (from `greenlight-mazda-atod calibrate`) translating VIP `0x0081`/`0x0083` raw ADC counts to `PowerEvent::BatteryVoltageMv`. Without a valid calibration, `PreWakeCoordinator` drops uncalibrated voltage readings and fails closed on every door-unlock trigger.
+     - `--prewake-door-rule <PATH>` (`GREENLIGHT_PREWAKE_DOOR_RULE`): in-car verified `DoorUnlockRule` (`msg_id`, `byte_offset`, `mask`, `expected`; rejects all reserved VIP control/power/ATOD/Reverse/input/radio MsgIDs) emitting `PowerEvent::DoorUnlockWake`.
+   - Optional bench/HIL UDP triggers (`prewake-door-unlock`, `prewake-batt <mv>`, `prewake-acc on|off`) require BOTH `--enable-prewake` AND explicit `--prewake-bench-ctl` (`GREENLIGHT_PREWAKE_BENCH_CTL=1`) and remain disabled in production.
+2. **Stealth Pre-Wake (Backlight `0` + System Audio Mute):**
+   - In `HeadlessPreWake` (and `ColdSleep` when booted with `DI_ACC_SENSE` GPIO106 HIGH / `--prewake-start-standby`), LVDS hardware backlight is strictly clamped to `0` (`DayNightBacklightController::set_stealth_dark(true)`), Kodo black scrim is `255` (`1.0`), and system-wide audio mute (`AudioDspRouter::set_stealth_mute(true)`) silences **all** streams (Media, Navigation, Chime, Voice, Telephony) without clobbering the user's persisted `music_muted` preference.
+   - Repeated door-unlock/ajar CAN frames are idempotent and **never** extend the 12V battery timeout deadline. On `ACC ON`, backlight reveals smoothly over `--prewake-reveal-ramp-ms` (default `250 ms`) and audio unmutes cleanly.
+3. **FMVSS 111 `0 ms` Reverse Override:**
+   - Engaging Reverse from *any* state (`ColdSleep`, `HeadlessPreWake`, `PreWakeTimedOut`, `PoweringDown`) immediately commands `SetBacklight { brightness >= 2500, ramp_ms: 0 }` (without overwriting the user's persisted Day/Night brightness), `EnterReverseCameraImmediate`, and `SetPowerHold { hold: true }`, and defers all timeouts/shutdowns until Reverse disengages.
+   - Any active `Thermal` or `LowVoltage` shutdown is preserved across Reverse and resumes immediately on Reverse exit.
+4. **12V Battery Fail-Safe Protection + VIP `95 s` Defense-in-Depth Ceiling:**
+   - Pre-wake fails **closed** if calibrated battery telemetry is missing (`None`), stale (`> 10 s` at entry OR mid-pre-wake), or implausible (outside `6_000..=16_500 mV`, rejecting CAN SNA `0xFFFF` and `u32` overflow). Cached alternator voltage is cleared on `AccOff`.
+   - `--prewake-min-battery-mv` is hard-floored at `>= 11_500 mV` (default `11_800 mV`), with `1.5 s` transient debounce for door-lock solenoid dips and `+400 mV` hysteresis on re-entry.
+   - Unattended pre-wake is bounded per attempt (`--prewake-timeout-ms`, clamped `5_000..=90_000`, default `45_000`), cumulatively per ignition-off cycle (`<= 90 s` total, max 2 attempts with `30 s` cooldown), AND by an independent `95 s` VIP-thread ceiling (`VIP_PREWAKE_HARD_CEILING`) while ACC is OFF and Reverse is disengaged — protecting the 12V battery even if the UI thread ever stalls.
+
+```bash
+# Opt-in CMU launch once in-car BCM DoorUnlockRule & DPS-150 AtodCalibration are verified:
+greenlightd --cmu \
+  --enable-prewake \
+  --atod-calibration /mnt/data/atod-calibration.json \
+  --prewake-door-rule /mnt/data/bcm-door-unlock.json \
+  --prewake-timeout-ms 45000 \
+  --prewake-min-battery-mv 11800
+```
 
 ---
 

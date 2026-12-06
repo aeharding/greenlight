@@ -21,6 +21,11 @@ use crate::pairing::{
     format_local_clock_and_date, PairingController, TimezoneChoice,
 };
 use crate::persistence::{local_hm_for_timezone, PersistRuntime, PersistRuntimeConfig};
+use crate::prewake::{
+    load_atod_calibration_file, load_door_unlock_rule_file, probe_hw_acc_on,
+    resolve_initial_acc_on, LinuxPreWakeServiceHooks, PreWakeBenchCommand, PreWakeCoordinator,
+    PreWakeRuntimeConfig, PreWakeStepOutcome, PreWakeVipBridge, VipPowerdownDecision,
+};
 use crate::probe;
 use crate::reverse_gpio::{self, DualSourceReverse};
 use crate::subsystems::linux_adapters::{
@@ -40,10 +45,10 @@ use greenlight_compositor::Canvas;
 use greenlight_hal::{
     AudioCommand, AudioStream, CameraEvent, CarCommand, CarEvent, CarKey, DisplayCommand,
     HalEnvelope, HudCommand, HudManeuver, IgnitionState, InputEvent, PowerEvent, ProjectionKind,
-    RotaryId, TouchPhase, TunerBand, TunerCommand, VehicleEvent,
+    ReverseSource, RotaryId, ShutdownReason, TouchPhase, TunerBand, TunerCommand, VehicleEvent,
 };
 use greenlight_hal_mazda_gen1::audio::{AmplifierProfile, ALSA_CARD_INDEX};
-use greenlight_hal_mazda_gen1::backlight::WakeTrigger;
+use greenlight_hal_mazda_gen1::backlight::{WakeTrigger, PREWAKE_REVERSE_MIN_BRIGHTNESS};
 use greenlight_hal_mazda_gen1::vip;
 use greenlight_kodo::hal_bridge::kodo_action_to_hal_commands;
 use greenlight_kodo::state::{
@@ -408,8 +413,21 @@ pub fn run_cmu_supervisor() {
     //    Direct CarPlay HID fast-path forwards Commander knob & directional/push/back
     //    events straight over localhost UDP (<50 us) instead of waiting 6-17 ms for the
     //    overlay loop's VSYNC / IPC poll wakeup, sharing `CarPlayHidState` with the UI loop!
+    let cli_args: Vec<String> = std::env::args().collect();
+    let prewake_cfg = PreWakeRuntimeConfig::from_env_and_args(&cli_args);
+    let prewake_init_acc_on = resolve_initial_acc_on(&prewake_cfg, probe_hw_acc_on());
+    let prewake_bridge = Arc::new(PreWakeVipBridge::new(prewake_cfg.enabled));
+    if prewake_cfg.enabled {
+        println!(
+            "GREENLIGHT_PREWAKE_ENABLED: init_acc_on={} timeout_ms={} min_batt_mv={} bench_ctl={}",
+            prewake_init_acc_on,
+            prewake_cfg.prewake_timeout_ms,
+            prewake_cfg.min_battery_mv,
+            prewake_cfg.allow_bench_control
+        );
+    }
+
     let in_live_carplay_flag = Arc::new(AtomicBool::new(false));
-    let display_sleeping = Arc::new(AtomicBool::new(false));
     let carplay_hid = Arc::new(Mutex::new(CarPlayHidState::default()));
     let dual_rev = Arc::new(DualSourceReverse::new());
     let ui_events: Arc<Mutex<VecDeque<UiEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -439,6 +457,11 @@ pub fn run_cmu_supervisor() {
         })
     };
 
+    // Sample `dual_rev` AFTER synchronous T=0 GPIO43 init so Reverse at boot is never marked sleeping!
+    let display_sleeping = Arc::new(AtomicBool::new(
+        prewake_cfg.enabled && !prewake_init_acc_on && !dual_rev.is_effective_reverse(),
+    ));
+
     let vip_telem_bg = Arc::clone(&vip_telem);
     let vip_dual_rev = Arc::clone(&dual_rev);
     let vip_carplay_flag = Arc::clone(&in_live_carplay_flag);
@@ -447,6 +470,8 @@ pub fn run_cmu_supervisor() {
     let vip_ui_events = Arc::clone(&ui_events);
     let vip_tx_bg = Arc::clone(&vip_tx_queue);
     let vip_persist = Arc::clone(&persist_rt);
+    let vip_prewake_cfg = prewake_cfg.clone();
+    let vip_prewake_bridge = Arc::clone(&prewake_bridge);
     let vip_handle = thread::spawn(move || {
         let direct_hid_sock = UdpSocket::bind("127.0.0.1:0").ok();
         let vip_rec = FlightEmitter::new("daemon");
@@ -462,6 +487,8 @@ pub fn run_cmu_supervisor() {
                     &vip_ui_events,
                     &vip_tx_bg,
                     &vip_persist,
+                    &vip_prewake_cfg,
+                    &vip_prewake_bridge,
                     direct_hid_sock.as_ref(),
                     &vip_rec,
                 ) {
@@ -492,7 +519,18 @@ pub fn run_cmu_supervisor() {
     let mut proj_buf = vec![0u32; SCREEN_W * SCREEN_H];
     let mut cam_buf = vec![0u32; SCREEN_W * SCREEN_H];
 
-    let desired_brightness = Arc::new(AtomicU16::new(5000));
+    let init_brightness = if prewake_cfg.enabled && !prewake_init_acc_on {
+        if dual_rev.is_effective_reverse() {
+            prewake_cfg
+                .reverse_brightness
+                .max(PREWAKE_REVERSE_MIN_BRIGHTNESS)
+        } else {
+            0
+        }
+    } else {
+        5000
+    };
+    let desired_brightness = Arc::new(AtomicU16::new(init_brightness));
     let ui_dual_rev = Arc::clone(&dual_rev);
 
     // 4a. Zero-flood LVDS UART1 Multi-Touch + Brightness thread (sleep-aware for Issue #1!)
@@ -540,6 +578,8 @@ pub fn run_cmu_supervisor() {
             );
             if init_rev {
                 engine.handle_input(KodoInput::ReverseChanged { engaged: true }, 0.0);
+            } else if prewake_cfg.enabled && !prewake_init_acc_on {
+                engine.handle_input(KodoInput::SetNightScrim(1.0), 0.0);
             }
             engine.step(1.0 / 60.0, 0.0);
             host.render_and_swap(&engine, init_rev, None)
@@ -572,6 +612,9 @@ pub fn run_cmu_supervisor() {
                     ui_status,
                     ui_telem,
                     ui_persist,
+                    prewake_cfg,
+                    prewake_init_acc_on,
+                    prewake_bridge,
                     hid_sock,
                     boot_t,
                 );
@@ -816,7 +859,8 @@ pub fn run_cmu_supervisor() {
                     | UiEvent::SetBtPairing(_)
                     | UiEvent::SimulateSspConfirm { .. }
                     | UiEvent::SetCarPlayFault(_)
-                    | UiEvent::ClearPairings => {}
+                    | UiEvent::ClearPairings
+                    | UiEvent::PreWakeBench(_) => {}
                     UiEvent::SetReverseOverride(on) => {
                         rev_hw = ui_dual_rev.set_override(on);
                         if let Some(eff_br) = legacy_backlight.on_reverse_changed(rev_hw) {
@@ -1515,16 +1559,55 @@ fn run_daemon_vip_loop(
     ui_events: &Mutex<VecDeque<UiEvent>>,
     vip_tx_queue: &Mutex<VecDeque<vip::VipMessage>>,
     persist_rt: &PersistRuntime,
+    prewake_cfg: &PreWakeRuntimeConfig,
+    prewake_bridge: &PreWakeVipBridge,
     direct_hid_sock: Option<&UdpSocket>,
     vip_rec: &FlightEmitter,
 ) -> Result<(), greenlight_hal::HalError> {
     let mut state = vip::VipLinkState::new();
+    if prewake_cfg.enabled {
+        if let Some(ref cal_path) = prewake_cfg.atod_calibration_path {
+            match load_atod_calibration_file(cal_path) {
+                Ok(cal) => {
+                    state.set_atod_calibration(Some(cal));
+                    prewake_bridge.set_atod_calibrated(true);
+                    println!(
+                        "VIP_ATOD_CALIBRATION_LOADED: path={} msg_id=0x{:04x} offset={}",
+                        cal_path.display(),
+                        cal.msg_id,
+                        cal.byte_offset
+                    );
+                }
+                Err(e) => {
+                    eprintln!("VIP_ATOD_CALIBRATION_ERR: {e} (pre-wake fails closed)");
+                }
+            }
+        }
+        if let Some(ref rule_path) = prewake_cfg.door_unlock_rule_path {
+            match load_door_unlock_rule_file(rule_path) {
+                Ok(rule) => {
+                    state.set_door_unlock_rule(Some(rule));
+                    println!(
+                        "VIP_DOOR_UNLOCK_RULE_LOADED: path={} msg_id=0x{:04x} offset={} mask=0x{:02x}",
+                        rule_path.display(),
+                        rule.msg_id,
+                        rule.byte_offset,
+                        rule.mask
+                    );
+                }
+                Err(e) => {
+                    eprintln!("VIP_DOOR_UNLOCK_RULE_ERR: {e}");
+                }
+            }
+        }
+    }
     state.enqueue_startup_handshake();
     let started = Instant::now();
     let mut last_hb = Instant::now();
     let mut last_wdi = Instant::now() - Duration::from_secs(1);
     let mut last_log = Instant::now();
     let mut acc_off_since: Option<Instant> = None;
+    let mut prewake_hold_since: Option<Instant> = None;
     let mut bookmark_hold_start: Option<(CarKey, Instant)> = None;
     let mut irq_count: u64 = 0;
     let mut tx_data_count: u64 = 0;
@@ -1645,6 +1728,9 @@ fn run_daemon_vip_loop(
                         }
                     }
                     CarEvent::Power(PowerEvent::AccChanged { on }) => {
+                        if prewake_bridge.is_enabled() {
+                            prewake_bridge.push_event(ev.clone());
+                        }
                         // Issue #27 (P0-3): `run_daemon_vip_loop` is the SOLE authoritative caller
                         // of `PersistRuntime::trigger_acc_off_quiesce` / `trigger_acc_on_resume`
                         // (no duplicate async `UiEvent` bounce race!). Non-blocking (<0.1 ms) so
@@ -1660,18 +1746,29 @@ fn run_daemon_vip_loop(
                             );
                         }
                     }
-                    CarEvent::Power(PowerEvent::IgnitionChanged {
-                        state: IgnitionState::Run,
-                    }) => {
-                        if persist_rt.trigger_acc_on_resume() {
+                    CarEvent::Power(PowerEvent::IgnitionChanged { state }) => {
+                        if prewake_bridge.is_enabled() {
+                            prewake_bridge.push_event(ev.clone());
+                        }
+                        if *state == IgnitionState::Run && persist_rt.trigger_acc_on_resume() {
                             println!("VIP_IGN_RUN -> queued GL_DATA resume_writable()");
                         }
                     }
                     CarEvent::Power(PowerEvent::ShutdownRequested { .. }) => {
+                        if prewake_bridge.is_enabled() {
+                            prewake_bridge.push_event(ev.clone());
+                        }
                         if persist_rt.trigger_acc_off_quiesce() {
                             println!(
                                 "VIP_SHUTDOWN_REQ -> spawned non-blocking <=250ms GL_DATA quiesce worker!"
                             );
+                        }
+                    }
+                    CarEvent::Power(
+                        PowerEvent::BatteryVoltageMv { .. } | PowerEvent::DoorUnlockWake,
+                    ) => {
+                        if prewake_bridge.is_enabled() {
+                            prewake_bridge.push_event(ev.clone());
                         }
                     }
                     CarEvent::Vehicle(VehicleEvent::IlluminationChanged {
@@ -1765,62 +1862,75 @@ fn run_daemon_vip_loop(
             } else {
                 acc_off_since = None;
             }
+        }
 
-            let acc_debounce_expired = acc_off_since
-                .map(|t0| t0.elapsed() >= Duration::from_secs(6))
-                .unwrap_or(false);
-            // P2-5 + #30: Match `vip.rs` Reverse bus-state parity + GPIO43 dual-source Reverse so
-            // FMVSS 111 shutdown inhibit checks live bus state AND hardware GPIO43/VIP Reverse.
-            let rev_now = state.is_bus_reverse_engaged() || dual_rev.is_hardware_reverse();
-
-            // FMVSS 111: Never execute Safe_Shutdown / ACC-OFF powerdown while Reverse is engaged!
-            if !rev_now && (state.safe_shutdown_seen || acc_debounce_expired) {
-                // Ensure GL_DATA quiesce was triggered and allow up to 300 ms for completion
-                // while continuing to pet DO_WDI (takes 0 ms if already finished at ACC OFF!).
-                let _ = persist_rt.trigger_acc_off_quiesce();
-                let q_wait_t0 = Instant::now();
-                while !persist_rt.is_quiesce_idle()
-                    && q_wait_t0.elapsed() < Duration::from_millis(300)
-                {
-                    if last_wdi.elapsed() >= Duration::from_millis(400) {
-                        if vip::linux::kick_hw_wdi(vip::HW_WDI_GPIO).is_ok() {
-                            wdi_kicks += 1;
-                            telemetry.wdi_kicks.store(wdi_kicks, Ordering::Relaxed);
-                        }
-                        last_wdi = Instant::now();
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
-                while let Some(rep) = persist_rt.poll_quiesce_report() {
-                    println!(
-                        "GREENLIGHT_PERSIST_QUIESCE_DONE: elapsed_ms={} within_410ms={} persistent={} synced_fs={} remounted_ro={}",
-                        rep.elapsed.as_millis(),
-                        rep.within_power_cut_window,
-                        rep.storage_was_persistent,
-                        rep.filesystem_synced,
-                        rep.remounted_read_only
-                    );
-                }
-                println!(
-                    "VIP_SAFE_SHUTDOWN_TRIGGERED (safe_shutdown={} acc_off={}) -> sending powerdown sequence!",
-                    state.safe_shutdown_seen, state.acc_off_seen
-                );
-                state.enqueue_powerdown();
-                let drain_start = Instant::now();
-                while drain_start.elapsed() < Duration::from_secs(2) && state.tx_queue_len() > 0 {
-                    if bus.wait_irq(50) {
-                        let (tx2, sd2) = state.next_tx_frame();
-                        if let Ok(rx2) = bus.transfer(&tx2) {
-                            let _ = state.on_rx_frame(&rx2, sd2);
-                        }
-                    }
-                }
-                println!("VIP_POWERDOWN_ACKED -> syncing and halting for 0.001A sleep!");
-                unsafe {
-                    libc::sync();
-                }
-                return Ok(());
+        if state.acc_off_seen && prewake_bridge.is_holding_power() {
+            if prewake_hold_since.is_none() {
+                prewake_hold_since = Some(Instant::now());
             }
+        } else {
+            prewake_hold_since = None;
+        }
+
+        // P2-5 + #30 + #3: Match `vip.rs` Reverse bus-state parity + GPIO43 dual-source Reverse so
+        // FMVSS 111 shutdown inhibit checks live bus state AND hardware GPIO43/VIP Reverse.
+        let rev_now = state.is_bus_reverse_engaged() || dual_rev.is_hardware_reverse();
+        let pwr_decision = prewake_bridge.vip_powerdown_decision(
+            rev_now,
+            state.safe_shutdown_seen,
+            acc_off_since.map(|t0| t0.elapsed()),
+            prewake_hold_since.map(|t0| t0.elapsed()),
+        );
+
+        // FMVSS 111: Never execute Safe_Shutdown / ACC-OFF / PreWake powerdown while Reverse is engaged!
+        if pwr_decision == VipPowerdownDecision::Execute {
+            // Ensure GL_DATA quiesce was triggered and allow up to 300 ms for completion
+            // while continuing to pet DO_WDI (takes 0 ms if already finished at ACC OFF!).
+            let _ = persist_rt.trigger_acc_off_quiesce();
+            let q_wait_t0 = Instant::now();
+            while !persist_rt.is_quiesce_idle()
+                && q_wait_t0.elapsed() < Duration::from_millis(300)
+            {
+                if last_wdi.elapsed() >= Duration::from_millis(400) {
+                    if vip::linux::kick_hw_wdi(vip::HW_WDI_GPIO).is_ok() {
+                        wdi_kicks += 1;
+                        telemetry.wdi_kicks.store(wdi_kicks, Ordering::Relaxed);
+                    }
+                    last_wdi = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            while let Some(rep) = persist_rt.poll_quiesce_report() {
+                println!(
+                    "GREENLIGHT_PERSIST_QUIESCE_DONE: elapsed_ms={} within_410ms={} persistent={} synced_fs={} remounted_ro={}",
+                    rep.elapsed.as_millis(),
+                    rep.within_power_cut_window,
+                    rep.storage_was_persistent,
+                    rep.filesystem_synced,
+                    rep.remounted_read_only
+                );
+            }
+            println!(
+                "VIP_SAFE_SHUTDOWN_TRIGGERED (safe_shutdown={} acc_off={} prewake_pd={}) -> sending powerdown sequence!",
+                state.safe_shutdown_seen,
+                state.acc_off_seen,
+                prewake_bridge.is_powerdown_requested()
+            );
+            state.enqueue_powerdown();
+            let drain_start = Instant::now();
+            while drain_start.elapsed() < Duration::from_secs(2) && state.tx_queue_len() > 0 {
+                if bus.wait_irq(50) {
+                    let (tx2, sd2) = state.next_tx_frame();
+                    if let Ok(rx2) = bus.transfer(&tx2) {
+                        let _ = state.on_rx_frame(&rx2, sd2);
+                    }
+                }
+            }
+            println!("VIP_POWERDOWN_ACKED -> syncing and halting for 0.001A sleep!");
+            unsafe {
+                libc::sync();
+            }
+            return Ok(());
         }
 
         // Periodic 0.9s heartbeat (beats 5s VIP timeout with huge margin)
@@ -1867,9 +1977,35 @@ fn apply_aa_hal_commands(ts_ms: u64, cmds: Vec<CarCommand>, audio_player: &mut U
     }
 }
 
+fn apply_prewake_outcome(
+    outcome: PreWakeStepOutcome,
+    vip_tx_queue: &Mutex<VecDeque<vip::VipMessage>>,
+    persist_rt: &PersistRuntime,
+    audio_player: &mut UsbAudioPlayer,
+) {
+    if !outcome.vip_messages.is_empty()
+        && let Ok(mut txq) = vip_tx_queue.lock()
+    {
+        for msg in outcome.vip_messages {
+            if txq.len() < 32 {
+                txq.push_back(msg);
+            }
+        }
+    }
+    if outcome.trigger_persist_quiesce {
+        let _ = persist_rt.trigger_acc_off_quiesce();
+    }
+    if outcome.trigger_persist_resume {
+        let _ = persist_rt.trigger_acc_on_resume();
+    }
+    if outcome.suppress_usb_audio && audio_player.is_playing() {
+        audio_player.pause();
+    }
+}
+
 /// Primary 60.0 FPS Hardware GLES2 Kodo Obsidian v1.3 Compositor Loop (Vivante GC2000 `etnaviv`)
-/// wired with Issues #1, #2, #9, and #10 (`DaemonSubsystems`, `ContinuityIpcBridge`,
-/// `AsyncAlsaAudioHardware`, `DayNightBacklightController`, `FmTunerController`).
+/// wired with Issues #1, #2, #3, #9, and #10 (`DaemonSubsystems`, `ContinuityIpcBridge`,
+/// `AsyncAlsaAudioHardware`, `DayNightBacklightController`, `FmTunerController`, `PreWakeCoordinator`).
 #[allow(clippy::too_many_arguments)]
 fn run_kodo_gles_compositor_loop(
     mut host: KodoGlesHost,
@@ -1892,6 +2028,9 @@ fn run_kodo_gles_compositor_loop(
     ui_status: Arc<Mutex<HardwareStatus>>,
     ui_telem: Arc<vip::linux::VipLiveTelemetry>,
     persist_rt: Arc<PersistRuntime>,
+    prewake_cfg: PreWakeRuntimeConfig,
+    prewake_init_acc_on: bool,
+    prewake_bridge: Arc<PreWakeVipBridge>,
     hid_sock: Option<UdpSocket>,
     boot_t: Instant,
 ) {
@@ -1923,11 +2062,6 @@ fn run_kodo_gles_compositor_loop(
     // Issue #27: Hydrate KodoEngine + DaemonSubsystems from persisted UserSettings at startup
     let initial_settings = persist_rt.settings_snapshot();
     subsys.hydrate_from_settings(&initial_settings, 0, &mut engine, 0.0);
-    if init_rev {
-        subsys.on_reverse_changed(true, 0, &mut engine, 0.0);
-    }
-    ui_status.lock().unwrap().brightness = subsys.backlight_state().hardware_level;
-
     let mut continuity_ipc = ContinuityIpcBridge::bind_default();
     // P0-A + #27: Share live DualSourceReverse & PersistRuntime directly with LinuxBluezBackend
     let mut pairing = PairingController::new(LinuxBluezBackend::spawn(
@@ -1935,6 +2069,30 @@ fn run_kodo_gles_compositor_loop(
         Arc::clone(&persist_rt),
     ));
     let mut audio_player = UsbAudioPlayer::new();
+    let mut prewake = PreWakeCoordinator::new(
+        prewake_cfg,
+        prewake_bridge,
+        LinuxPreWakeServiceHooks::new(),
+    );
+    if prewake.is_enabled() {
+        let init_out = prewake.initialize(
+            init_rev,
+            prewake_init_acc_on,
+            0,
+            &mut subsys,
+            &mut engine,
+            0.0,
+        );
+        apply_prewake_outcome(init_out, &vip_tx_queue, &persist_rt, &mut audio_player);
+        display_sleeping.store(subsys.is_display_sleeping_or_fading(), Ordering::Release);
+        ui_status.lock().unwrap().brightness = subsys.backlight_state().hardware_level;
+    } else {
+        if init_rev {
+            subsys.on_reverse_changed(true, 0, &mut engine, 0.0);
+        }
+        ui_status.lock().unwrap().brightness = subsys.backlight_state().hardware_level;
+    }
+    let mut last_prewake_carplay_live = false;
     let mut last_usb_lib_gen = 0u64;
     let mut last_usb_duck_db = u8::MAX;
     let mut last_usb_rms_bits: Option<u32> = None;
@@ -2012,7 +2170,19 @@ fn run_kodo_gles_compositor_loop(
             if rev_hw {
                 aa_touch_down = false;
             }
-            subsys.on_reverse_changed(rev_hw, now_ms, &mut engine, now_s);
+            if prewake.is_enabled() {
+                let pw_rev = prewake.on_reverse_changed(
+                    now_ms,
+                    rev_hw,
+                    ReverseSource::Gpio,
+                    &mut subsys,
+                    &mut engine,
+                    now_s,
+                );
+                apply_prewake_outcome(pw_rev, &vip_tx_queue, &persist_rt, &mut audio_player);
+            } else {
+                subsys.on_reverse_changed(rev_hw, now_ms, &mut engine, now_s);
+            }
             ui_status.lock().unwrap().brightness = subsys.backlight_state().hardware_level;
             if rev_hw {
                 sync_carplay_hid_live(
@@ -2081,6 +2251,17 @@ fn run_kodo_gles_compositor_loop(
             println!("GREENLIGHT_UI_AUTO_FOCUS_CARPLAY! (dmabuf={dmabuf_live})");
         }
         let carplay_live = subsys.modes.carplay_connected();
+        if prewake.is_enabled() && carplay_live != last_prewake_carplay_live {
+            last_prewake_carplay_live = carplay_live;
+            let pw_cp = prewake.on_carplay_stream_ready(
+                now_ms,
+                carplay_live,
+                &mut subsys,
+                &mut engine,
+                now_s,
+            );
+            apply_prewake_outcome(pw_cp, &vip_tx_queue, &persist_rt, &mut audio_player);
+        }
         if let Some(ref mut aa_rt) = aa_runtime {
             let sync_step = aa_rt
                 .coordinator_mut()
@@ -2133,7 +2314,11 @@ fn run_kodo_gles_compositor_loop(
             engine.handle_input(KodoInput::ExternalAudioRms(usb_rms), now_s);
         }
 
-        // 4. Advance 60 Hz subsystem & Bluetooth SSP pairing timers (zero blocking!)
+        // 4. Advance 60 Hz pre-wake, subsystem & Bluetooth SSP pairing timers (zero blocking!)
+        if prewake.is_enabled() {
+            let pw_tick = prewake.tick(now_ms, &mut subsys, &mut engine, now_s);
+            apply_prewake_outcome(pw_tick, &vip_tx_queue, &persist_rt, &mut audio_player);
+        }
         pairing.tick(now_ms, &mut engine, now_s);
         let bl_state = subsys.tick(now_ms, &mut engine, now_s);
         let duck_db = subsys.audio.duck_attenuation_db();
@@ -2353,7 +2538,24 @@ fn run_kodo_gles_compositor_loop(
                         if rev_hw {
                             aa_touch_down = false;
                         }
-                        subsys.on_reverse_changed(rev_hw, now_ms, &mut engine, now_s);
+                        if prewake.is_enabled() {
+                            let pw_rev = prewake.on_reverse_changed(
+                                now_ms,
+                                rev_hw,
+                                ReverseSource::Simulated,
+                                &mut subsys,
+                                &mut engine,
+                                now_s,
+                            );
+                            apply_prewake_outcome(
+                                pw_rev,
+                                &vip_tx_queue,
+                                &persist_rt,
+                                &mut audio_player,
+                            );
+                        } else {
+                            subsys.on_reverse_changed(rev_hw, now_ms, &mut engine, now_s);
+                        }
                         let eff_bl = subsys.backlight_state().hardware_level;
                         if eff_bl != last_ui_brightness {
                             last_ui_brightness = eff_bl;
@@ -2416,7 +2618,10 @@ fn run_kodo_gles_compositor_loop(
                         && subsys.on_wake_trigger(WakeTrigger::Commander, now_ms)
                             == InputWakeDisposition::ConsumedForWake
                     {
-                        display_sleeping.store(false, Ordering::Release);
+                        display_sleeping.store(
+                            subsys.is_display_sleeping_or_fading(),
+                            Ordering::Release,
+                        );
                         continue;
                     }
                     if in_live_carplay {
@@ -2473,7 +2678,10 @@ fn run_kodo_gles_compositor_loop(
                 UiEvent::Touch { down, x, y } => {
                     // Issue #1: First touch tap on dark screen wakes display & swallows whole gesture!
                     if subsys.on_touch_wake(down, now_ms) == InputWakeDisposition::ConsumedForWake {
-                        display_sleeping.store(false, Ordering::Release);
+                        display_sleeping.store(
+                            subsys.is_display_sleeping_or_fading(),
+                            Ordering::Release,
+                        );
                         native_touch_down = false;
                         aa_touch_down = false;
                         continue;
@@ -2530,6 +2738,38 @@ fn run_kodo_gles_compositor_loop(
                         }
                     }
                 }
+                UiEvent::PreWakeBench(cmd) => {
+                    if prewake.is_enabled() && prewake.config().allow_bench_control {
+                        let hal_ev = match cmd {
+                            PreWakeBenchCommand::DoorUnlockWake => {
+                                CarEvent::Power(PowerEvent::DoorUnlockWake)
+                            }
+                            PreWakeBenchCommand::BatteryVoltageMv(voltage_mv) => {
+                                CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv })
+                            }
+                            PreWakeBenchCommand::AccChanged(on) => {
+                                CarEvent::Power(PowerEvent::AccChanged { on })
+                            }
+                            PreWakeBenchCommand::IgnitionChanged(state) => {
+                                CarEvent::Power(PowerEvent::IgnitionChanged { state })
+                            }
+                            PreWakeBenchCommand::ThermalShutdown => {
+                                CarEvent::Power(PowerEvent::ShutdownRequested {
+                                    reason: ShutdownReason::Thermal,
+                                    deadline_ms: 500,
+                                })
+                            }
+                        };
+                        let pw_out = prewake.on_hal_event(
+                            now_ms,
+                            hal_ev,
+                            &mut subsys,
+                            &mut engine,
+                            now_s,
+                        );
+                        apply_prewake_outcome(pw_out, &vip_tx_queue, &persist_rt, &mut audio_player);
+                    }
+                }
             }
         }
 
@@ -2544,7 +2784,7 @@ fn run_kodo_gles_compositor_loop(
             subsys.on_kodo_action(action, now_ms, &mut engine, now_s);
             match action {
                 KodoAction::UsbSetPlaying(play) => {
-                    if play {
+                    if play && !prewake.is_audio_muted() {
                         audio_player.play_index(engine.frame().usb_idx);
                     } else if audio_player.is_playing() {
                         audio_player.pause();
