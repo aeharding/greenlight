@@ -137,6 +137,22 @@ pub fn decode_rx(raw: &[u8; VIP_FRAME_LEN]) -> RxFrame {
     })
 }
 
+/// Maximum plausible rotary detents in a single VIP SPI frame (guards against corrupt count bytes).
+pub const VIP_MAX_ROTARY_STEPS_PER_FRAME: i32 = 16;
+
+/// Decode a VIP rotary payload (`0x0084..=0x0087`) into a non-negative step count.
+///
+/// - Empty payload (`len == 0`): `1` detent tick (pulse-only frame).
+/// - Explicit zero (`payload[0] == 0`): `0` (release / idle frame — MUST NOT emit a phantom tick!).
+/// - Positive count (`1..=255`): clamped to `VIP_MAX_ROTARY_STEPS_PER_FRAME` (`16`).
+pub fn decode_rotary_steps(payload: &[u8]) -> i32 {
+    match payload.first().copied() {
+        None => 1,
+        Some(0) => 0,
+        Some(n) => (n as i32).min(VIP_MAX_ROTARY_STEPS_PER_FRAME),
+    }
+}
+
 /// Exact replica of `IUC_SPI_ReTransmission` per-IRQ state machine.
 pub struct VipLinkState {
     /// 0 = normal, 1 = must send ACK, 2 = must send NACK
@@ -155,7 +171,7 @@ pub struct VipLinkState {
     pub vip_hello_seen: bool,
     pub safe_shutdown_seen: bool,
     pub acc_off_seen: bool,
-    last_button: Option<CarKey>,
+    pressed_buttons: Vec<CarKey>,
 }
 
 impl Default for VipLinkState {
@@ -181,8 +197,13 @@ impl VipLinkState {
             vip_hello_seen: false,
             safe_shutdown_seen: false,
             acc_off_seen: false,
-            last_button: None,
+            pressed_buttons: Vec::with_capacity(4),
         }
+    }
+
+    /// Currently held physical keys tracked across `0x008b..=0x00bb` and `0x008a`.
+    pub fn pressed_buttons(&self) -> &[CarKey] {
+        &self.pressed_buttons
     }
 
     pub fn enqueue(&mut self, msg: VipMessage) {
@@ -329,35 +350,43 @@ impl VipLinkState {
                 }
             }
             MSG_COMMANDER_ROTARY_CW => {
-                let steps = msg.payload.first().copied().unwrap_or(1).max(1) as i32;
-                events.push(CarEvent::Input(InputEvent::Rotary {
-                    id: RotaryId::Commander,
-                    delta: steps,
-                }));
+                let steps = decode_rotary_steps(&msg.payload);
+                if steps > 0 {
+                    events.push(CarEvent::Input(InputEvent::Rotary {
+                        id: RotaryId::Commander,
+                        delta: steps,
+                    }));
+                }
             }
             MSG_COMMANDER_ROTARY_CCW => {
-                let steps = msg.payload.first().copied().unwrap_or(1).max(1) as i32;
-                events.push(CarEvent::Input(InputEvent::Rotary {
-                    id: RotaryId::Commander,
-                    delta: -steps,
-                }));
+                let steps = decode_rotary_steps(&msg.payload);
+                if steps > 0 {
+                    events.push(CarEvent::Input(InputEvent::Rotary {
+                        id: RotaryId::Commander,
+                        delta: -steps,
+                    }));
+                }
             }
             MSG_VOLUME_ROTARY_CW => {
-                let steps = msg.payload.first().copied().unwrap_or(1).max(1) as i32;
-                events.push(CarEvent::Input(InputEvent::Rotary {
-                    id: RotaryId::Volume,
-                    delta: steps,
-                }));
+                let steps = decode_rotary_steps(&msg.payload);
+                if steps > 0 {
+                    events.push(CarEvent::Input(InputEvent::Rotary {
+                        id: RotaryId::Volume,
+                        delta: steps,
+                    }));
+                }
             }
             MSG_VOLUME_ROTARY_CCW => {
-                let steps = msg.payload.first().copied().unwrap_or(1).max(1) as i32;
-                events.push(CarEvent::Input(InputEvent::Rotary {
-                    id: RotaryId::Volume,
-                    delta: -steps,
-                }));
+                let steps = decode_rotary_steps(&msg.payload);
+                if steps > 0 {
+                    events.push(CarEvent::Input(InputEvent::Rotary {
+                        id: RotaryId::Volume,
+                        delta: -steps,
+                    }));
+                }
             }
             MSG_ALL_BUTTONS_RELEASED => {
-                if let Some(key) = self.last_button.take() {
+                for key in self.pressed_buttons.drain(..) {
                     events.push(CarEvent::Input(InputEvent::Button {
                         key,
                         pressed: false,
@@ -402,11 +431,22 @@ impl VipLinkState {
                 if let Some(key) = key {
                     let pressed = msg.payload.first().copied().unwrap_or(1) != 0;
                     if pressed {
-                        self.last_button = Some(key);
-                    } else if self.last_button == Some(key) {
-                        self.last_button = None;
+                        // Deduplicate repeated key-down frames while already pressed (SPI retry / bounce).
+                        if !self.pressed_buttons.contains(&key) {
+                            if self.pressed_buttons.len() < 8 {
+                                self.pressed_buttons.push(key);
+                            }
+                            events.push(CarEvent::Input(InputEvent::Button { key, pressed: true }));
+                        }
+                    } else if let Some(pos) = self.pressed_buttons.iter().position(|&k| k == key) {
+                        // Emit release ONLY if key was actually pressed (prevents spurious release frames
+                        // when VIP sends explicit [0x00] followed by MSG_ALL_BUTTONS_RELEASED 0x008a).
+                        self.pressed_buttons.remove(pos);
+                        events.push(CarEvent::Input(InputEvent::Button {
+                            key,
+                            pressed: false,
+                        }));
                     }
-                    events.push(CarEvent::Input(InputEvent::Button { key, pressed }));
                 }
             }
             MSG_GPIO_STATUS => {
@@ -1003,5 +1043,177 @@ mod tests {
                 signal_strength: 91,
             })]
         );
+    }
+
+    #[test]
+    fn rotary_zero_step_empty_clamping_and_full_duplex_burst_no_dropped_ticks() {
+        let mut st = VipLinkState::new();
+
+        // Explicit zero-step payload [0x00] MUST NOT emit a phantom rotary tick!
+        let zero_cw = VipMessage {
+            msg_id: MSG_COMMANDER_ROTARY_CW,
+            payload: vec![0],
+        }
+        .encode();
+        let (_, evs_zero) = st.on_rx_frame(&zero_cw, false);
+        assert!(evs_zero.is_empty());
+
+        let zero_ccw = VipMessage {
+            msg_id: MSG_COMMANDER_ROTARY_CCW,
+            payload: vec![0],
+        }
+        .encode();
+        assert!(st.on_rx_frame(&zero_ccw, false).1.is_empty());
+
+        // Empty payload (len 0) -> 1 detent tick; corrupt high byte -> clamped to 16
+        let empty_cw = VipMessage::empty(MSG_COMMANDER_ROTARY_CW).encode();
+        assert_eq!(
+            st.on_rx_frame(&empty_cw, false).1,
+            vec![CarEvent::Input(InputEvent::Rotary {
+                id: RotaryId::Commander,
+                delta: 1
+            })]
+        );
+        let huge_ccw = VipMessage {
+            msg_id: MSG_COMMANDER_ROTARY_CCW,
+            payload: vec![250],
+        }
+        .encode();
+        assert_eq!(
+            st.on_rx_frame(&huge_ccw, false).1,
+            vec![CarEvent::Input(InputEvent::Rotary {
+                id: RotaryId::Commander,
+                delta: -VIP_MAX_ROTARY_STEPS_PER_FRAME
+            })]
+        );
+
+        // Full-duplex fast rotation burst interleaved with outbound TX heartbeat + bad-checksum NACK retry:
+        // verify ZERO rotary ticks are dropped!
+        let mut st2 = VipLinkState::new();
+        st2.enqueue_heartbeat();
+
+        // IRQ 1: i.MX6 transmits HB_RESP while VIP simultaneously sends CW [1]
+        let (tx1, sd1) = st2.next_tx_frame();
+        assert!(sd1);
+        assert_eq!(tx1[0], MSG_HB_RESP as u8);
+        let cw1 = VipMessage {
+            msg_id: MSG_COMMANDER_ROTARY_CW,
+            payload: vec![1],
+        }
+        .encode();
+        let (_, e1) = st2.on_rx_frame(&cw1, sd1);
+        assert_eq!(
+            e1,
+            vec![CarEvent::Input(InputEvent::Rotary {
+                id: RotaryId::Commander,
+                delta: 1
+            })]
+        );
+
+        // IRQ 2: i.MX6 sends FRAME_ACK for CW [1] while VIP simultaneously sends CW [2]
+        let (tx2, sd2) = st2.next_tx_frame();
+        assert_eq!(tx2, FRAME_ACK);
+        assert!(!sd2);
+        let cw2 = VipMessage {
+            msg_id: MSG_COMMANDER_ROTARY_CW,
+            payload: vec![2],
+        }
+        .encode();
+        let (_, e2) = st2.on_rx_frame(&cw2, sd2);
+        assert_eq!(
+            e2,
+            vec![CarEvent::Input(InputEvent::Rotary {
+                id: RotaryId::Commander,
+                delta: 2
+            })]
+        );
+
+        // IRQ 3: i.MX6 sends FRAME_ACK for CW [2], VIP sends corrupted CW [1] -> triggers NACK
+        let (tx3, sd3) = st2.next_tx_frame();
+        assert_eq!(tx3, FRAME_ACK);
+        let mut bad_cw = cw1;
+        bad_cw[19] ^= 0xff;
+        let (rx3, e3) = st2.on_rx_frame(&bad_cw, sd3);
+        assert!(matches!(rx3, RxFrame::BadChecksum { .. }));
+        assert!(e3.is_empty());
+
+        // IRQ 4: i.MX6 sends FRAME_NACK and VIP retransmits valid CW [1] -> tick recovered!
+        let (tx4, sd4) = st2.next_tx_frame();
+        assert_eq!(tx4, FRAME_NACK);
+        let (_, e4) = st2.on_rx_frame(&cw1, sd4);
+        assert_eq!(
+            e4,
+            vec![CarEvent::Input(InputEvent::Rotary {
+                id: RotaryId::Commander,
+                delta: 1
+            })]
+        );
+    }
+
+    #[test]
+    fn overlapping_buttons_and_spurious_release_frames_handled_cleanly() {
+        let mut st = VipLinkState::new();
+
+        // Stray MSG_ALL_BUTTONS_RELEASED (0x008a) during idle/rotation emits ZERO events
+        let all_rel = VipMessage::empty(MSG_ALL_BUTTONS_RELEASED).encode();
+        assert!(st.on_rx_frame(&all_rel, false).1.is_empty());
+
+        // Overlapping presses: CommanderPush (0x009e) + CommanderRight (0x00a1)
+        let push_dn = VipMessage {
+            msg_id: 0x009e,
+            payload: vec![1],
+        }
+        .encode();
+        let right_dn = VipMessage {
+            msg_id: 0x00a1,
+            payload: vec![1],
+        }
+        .encode();
+        assert_eq!(
+            st.on_rx_frame(&push_dn, false).1,
+            vec![CarEvent::Input(InputEvent::Button {
+                key: CarKey::CommanderPush,
+                pressed: true
+            })]
+        );
+        // Duplicate key-down bounce while already pressed is deduplicated!
+        assert!(st.on_rx_frame(&push_dn, false).1.is_empty());
+
+        assert_eq!(
+            st.on_rx_frame(&right_dn, false).1,
+            vec![CarEvent::Input(InputEvent::Button {
+                key: CarKey::CommanderRight,
+                pressed: true
+            })]
+        );
+        assert_eq!(
+            st.pressed_buttons(),
+            &[CarKey::CommanderPush, CarKey::CommanderRight]
+        );
+
+        // MSG_ALL_BUTTONS_RELEASED releases BOTH keys cleanly (no stuck Push!)
+        let (_, rel_evs) = st.on_rx_frame(&all_rel, false);
+        assert_eq!(
+            rel_evs,
+            vec![
+                CarEvent::Input(InputEvent::Button {
+                    key: CarKey::CommanderPush,
+                    pressed: false
+                }),
+                CarEvent::Input(InputEvent::Button {
+                    key: CarKey::CommanderRight,
+                    pressed: false
+                }),
+            ]
+        );
+        assert!(st.pressed_buttons().is_empty());
+
+        // Subsequent redundant explicit release [0x00] emits ZERO spurious release frames!
+        let push_up = VipMessage {
+            msg_id: 0x009e,
+            payload: vec![0],
+        }
+        .encode();
+        assert!(st.on_rx_frame(&push_up, false).1.is_empty());
     }
 }

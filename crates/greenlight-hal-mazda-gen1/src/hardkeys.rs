@@ -22,9 +22,25 @@ use greenlight_hal::{
 pub const DEFAULT_LONG_PRESS_MS: u64 = 600;
 /// Hold threshold for pinning an in-car flight-recorder incident bookmark (`Favorites`/`SwcMute`).
 pub const DEFAULT_BOOKMARK_HOLD_MS: u64 = 1_500;
+/// Same-key hardware press debounce window (bench-verified 40 ms eliminates button-up bounce).
+pub const DEFAULT_BUTTON_DEBOUNCE_MS: u64 = 40;
+/// Opposite-direction mechanical rotary quadrature bounce guard (ms).
+/// Same-direction fast-spin detents are NEVER throttled; only an isolated reverse-sign single tick
+/// arriving within `< 8 ms` of the prior detent is suppressed as contact bounce.
+pub const DEFAULT_ROTARY_BOUNCE_GUARD_MS: u64 = 8;
+/// Maximum unit detent steps emitted from a single batched VIP rotary frame (Issue #12).
+pub const MAX_ROTARY_BURST_STEPS: usize = 8;
 /// Apple CarPlay HID Consumer Page (`0x0C`) usage IDs.
 pub const HID_CONSUMER_AC_HOME: u16 = 0x0223;
 pub const HID_CONSUMER_AC_BACK: u16 = 0x0224;
+
+/// Split a batched VIP rotary delta (`data=[02]`/`[03]`) into sequential unit `±1` detents
+/// (capped at [`MAX_ROTARY_BURST_STEPS`]) so CarPlay/native UI highlights every item sequentially.
+pub fn split_rotary_detents(delta: i32) -> impl Iterator<Item = i32> {
+    let step = delta.signum();
+    let count = (delta.unsigned_abs() as usize).min(MAX_ROTARY_BURST_STEPS);
+    core::iter::repeat_n(step, if step == 0 { 0 } else { count })
+}
 
 /// Current active projection, resource ownership, and safety context for smart key routing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -154,10 +170,15 @@ pub struct SmartHardKeyDecoder {
     mapping_mode: CommanderMappingMode,
     long_press_ms: u64,
     bookmark_hold_ms: u64,
+    button_debounce_ms: u64,
+    rotary_bounce_guard_ms: u64,
     ctx: HardKeyContext,
     reverse_gpio_engaged: bool,
     reverse_bus_engaged: bool,
     pending_hold: Option<PendingHold>,
+    held_commander_keys: Vec<CarKey>,
+    last_button_press: Option<(CarKey, u64)>,
+    last_rotary_tick: Option<(i32, u64)>,
 }
 
 impl Default for SmartHardKeyDecoder {
@@ -176,10 +197,15 @@ impl SmartHardKeyDecoder {
             mapping_mode,
             long_press_ms: DEFAULT_LONG_PRESS_MS,
             bookmark_hold_ms: DEFAULT_BOOKMARK_HOLD_MS,
+            button_debounce_ms: DEFAULT_BUTTON_DEBOUNCE_MS,
+            rotary_bounce_guard_ms: DEFAULT_ROTARY_BOUNCE_GUARD_MS,
             ctx: HardKeyContext::default(),
             reverse_gpio_engaged: false,
             reverse_bus_engaged: false,
             pending_hold: None,
+            held_commander_keys: Vec::with_capacity(6),
+            last_button_press: None,
+            last_rotary_tick: None,
         }
     }
 
@@ -199,20 +225,53 @@ impl SmartHardKeyDecoder {
         self.ctx = ctx;
     }
 
+    /// Update routing context and release any held Commander keys if `in_carplay` or
+    /// `carplay_connected` changed (prevents stuck D-pad/Push across view transitions, Issue #12).
+    pub fn set_context_and_drain_held(&mut self, ctx: HardKeyContext) -> Vec<HardKeyAction> {
+        let view_changed = self.ctx.in_carplay != ctx.in_carplay
+            || self.ctx.carplay_connected != ctx.carplay_connected;
+        self.ctx = ctx;
+        if view_changed {
+            self.pending_hold = None;
+            self.release_all_held_commander_keys()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Currently held Commander D-pad / Push keys tracked by this decoder.
+    pub fn held_commander_keys(&self) -> &[CarKey] {
+        &self.held_commander_keys
+    }
+
+    /// Synthesize clean `pressed: false` actions for every held Commander key (call on Reverse
+    /// preemption, CarPlay disconnect, or view switch so HID state never sticks).
+    pub fn release_all_held_commander_keys(&mut self) -> Vec<HardKeyAction> {
+        self.held_commander_keys
+            .drain(..)
+            .map(|key| HardKeyAction::CommanderKey {
+                key,
+                pressed: false,
+            })
+            .collect()
+    }
+
     pub fn is_reverse_active(&self) -> bool {
         self.reverse_gpio_engaged || self.reverse_bus_engaged
     }
 
     /// Hardware Reverse `GPIO43` (`DI_VIP_SHIFTR`) edge — highest FMVSS 111 priority!
     ///
-    /// Immediately cancels any pending button hold timers when Reverse engages so releasing
-    /// a button after shifting to Reverse can never navigate away from the backup camera.
+    /// Immediately cancels any pending button hold timers and clears held Commander state when
+    /// Reverse engages so releasing a button after shifting to Reverse can never navigate away
+    /// from the backup camera.
     pub fn on_reverse_gpio(&mut self, engaged: bool) -> Option<HardKeyAction> {
         let was_active = self.is_reverse_active();
         let changed = self.reverse_gpio_engaged != engaged;
         self.reverse_gpio_engaged = engaged;
         if engaged {
             self.pending_hold = None;
+            self.held_commander_keys.clear();
         }
         let now_active = self.is_reverse_active();
         if changed && (engaged || was_active != now_active) {
@@ -232,6 +291,7 @@ impl SmartHardKeyDecoder {
         self.reverse_bus_engaged = engaged;
         if engaged {
             self.pending_hold = None;
+            self.held_commander_keys.clear();
         }
         let now_active = self.is_reverse_active();
         if was_active != now_active {
@@ -309,7 +369,20 @@ impl SmartHardKeyDecoder {
                 delta,
             } => {
                 if !self.is_reverse_active() && delta != 0 {
-                    actions.push(HardKeyAction::CommanderRotate(delta));
+                    let dir = delta.signum();
+                    // Suppress impossible single-tick opposite-direction quadrature contact bounce
+                    // within `< rotary_bounce_guard_ms` (8 ms); NEVER throttle same-direction spins!
+                    let is_quadrature_bounce = delta.abs() == 1
+                        && self.last_rotary_tick.is_some_and(|(prev_dir, prev_ms)| {
+                            prev_dir == -dir
+                                && now_ms.saturating_sub(prev_ms) < self.rotary_bounce_guard_ms
+                        });
+                    if !is_quadrature_bounce {
+                        self.last_rotary_tick = Some((dir, now_ms));
+                        for unit in split_rotary_detents(delta) {
+                            actions.push(HardKeyAction::CommanderRotate(unit));
+                        }
+                    }
                 }
             }
             InputEvent::Button { key, pressed } => {
@@ -448,7 +521,26 @@ impl SmartHardKeyDecoder {
             | CarKey::CommanderDown
             | CarKey::CommanderLeft
             | CarKey::CommanderRight => {
-                out.push(HardKeyAction::CommanderKey { key, pressed });
+                if pressed {
+                    // 40 ms same-key hardware debounce prevents mechanical button-up bounce
+                    if let Some((prev_k, prev_ms)) = self.last_button_press
+                        && prev_k == key
+                        && now_ms.saturating_sub(prev_ms) < self.button_debounce_ms
+                    {
+                        return;
+                    }
+                    self.last_button_press = Some((key, now_ms));
+                    if !self.held_commander_keys.contains(&key) {
+                        self.held_commander_keys.push(key);
+                        out.push(HardKeyAction::CommanderKey { key, pressed: true });
+                    }
+                } else if let Some(pos) = self.held_commander_keys.iter().position(|&k| k == key) {
+                    self.held_commander_keys.remove(pos);
+                    out.push(HardKeyAction::CommanderKey {
+                        key,
+                        pressed: false,
+                    });
+                }
             }
             CarKey::SwcVolumeUp
             | CarKey::SwcVolumeDown
@@ -747,5 +839,94 @@ mod tests {
             }
         );
         assert!(!dec.is_reverse_active());
+    }
+
+    #[test]
+    fn fast_rotary_burst_splits_without_drops_and_filters_quadrature_bounce() {
+        let mut dec = SmartHardKeyDecoder::new();
+        let rot = |delta: i32| InputEvent::Rotary {
+            id: RotaryId::Commander,
+            delta,
+        };
+
+        // Fast same-direction rotation burst (1 ms apart, batched +3 then +2) -> 5 unit +1 steps, ZERO drops!
+        assert_eq!(
+            dec.on_input(&rot(3), 1000),
+            vec![
+                HardKeyAction::CommanderRotate(1),
+                HardKeyAction::CommanderRotate(1),
+                HardKeyAction::CommanderRotate(1),
+            ]
+        );
+        assert_eq!(
+            dec.on_input(&rot(2), 1001),
+            vec![
+                HardKeyAction::CommanderRotate(1),
+                HardKeyAction::CommanderRotate(1),
+            ]
+        );
+
+        // Single opposite-direction contact bounce 3 ms later (<8 ms guard) -> filtered cleanly!
+        assert!(dec.on_input(&rot(-1), 1004).is_empty());
+
+        // Intentional reverse turn 40 ms later -> passes through cleanly!
+        assert_eq!(
+            dec.on_input(&rot(-1), 1041),
+            vec![HardKeyAction::CommanderRotate(-1)]
+        );
+    }
+
+    #[test]
+    fn commander_key_debounce_spurious_release_and_view_switch_drain() {
+        let mut dec = SmartHardKeyDecoder::new();
+        dec.set_context(HardKeyContext {
+            in_carplay: true,
+            carplay_connected: true,
+            ..Default::default()
+        });
+
+        // Stray release before press emits nothing
+        assert!(dec.on_input(&release(CarKey::CommanderRight), 100).is_empty());
+
+        // Press -> release -> mechanical bounce 15 ms after initial press (<40 ms) is debounced!
+        assert_eq!(
+            dec.on_input(&press(CarKey::CommanderRight), 200),
+            vec![HardKeyAction::CommanderKey {
+                key: CarKey::CommanderRight,
+                pressed: true
+            }]
+        );
+        assert_eq!(
+            dec.on_input(&release(CarKey::CommanderRight), 210),
+            vec![HardKeyAction::CommanderKey {
+                key: CarKey::CommanderRight,
+                pressed: false
+            }]
+        );
+        assert!(dec.on_input(&press(CarKey::CommanderRight), 220).is_empty());
+
+        // Legitimate press after 40 ms passes through and is cleanly drained when leaving CarPlay!
+        assert_eq!(
+            dec.on_input(&press(CarKey::CommanderPush), 300),
+            vec![HardKeyAction::CommanderKey {
+                key: CarKey::CommanderPush,
+                pressed: true
+            }]
+        );
+        assert_eq!(dec.held_commander_keys(), &[CarKey::CommanderPush]);
+
+        let drained = dec.set_context_and_drain_held(HardKeyContext {
+            in_carplay: false,
+            carplay_connected: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            drained,
+            vec![HardKeyAction::CommanderKey {
+                key: CarKey::CommanderPush,
+                pressed: false
+            }]
+        );
+        assert!(dec.held_commander_keys().is_empty());
     }
 }
