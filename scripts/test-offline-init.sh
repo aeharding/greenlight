@@ -956,6 +956,61 @@ else
     fail "#41 P1-1: warm boot unexpectedly modified hci0: out='$warm_out' log='$(cat "$BT_ADDR_LOG")'"
 fi
 
+# #41 serdev HCI_UNCONFIGURED regression (CONFIG_NVMEM=n -> hci_ti_probe -EOPNOTSUPP -> missing public-address)
+BT_UNCONF_LOG="${TMP_ROOT}/bt-unconf-calls.log"
+BT_UNCONF_STATE="${TMP_ROOT}/bt-unconf-state"
+mkdir -p "$BT_UNCONF_STATE"
+printf '1\n' > "${BT_UNCONF_STATE}/unconf"
+printf '00:00:00:00:00:00\n' > "${BT_UNCONF_STATE}/addr"
+cat > "${TMP_ROOT}/mock-btmgmt-unconf.sh" << EOF
+#!/bin/sh
+if python3 -c 'import os, select, sys; r, _, _ = select.select([0], [], [], 0); sys.exit(1 if (r and os.read(0, 1) == b"") else 0)'; then
+  :
+else
+  echo "ERROR_BLUEZ566_EARLY_EOF_ON_STDIN" >> "$BT_UNCONF_LOG"
+  exit 0
+fi
+echo "btmgmt \$*" >> "$BT_UNCONF_LOG"
+if [ "\$1" = "--index" ]; then shift 2; fi
+cmd="\$1"; shift || true
+case "\$cmd" in
+  info)
+    if [ "\$(cat "${BT_UNCONF_STATE}/unconf")" = "1" ]; then
+      echo "Reading info for index 0 failed with status 0x11 (Invalid Index)" >&2
+      exit 1
+    fi
+    addr=\$(cat "${BT_UNCONF_STATE}/addr")
+    echo "hci0: Primary controller"
+    echo "	addr \$addr version 6 manufacturer 13 class 0x000000"
+    ;;
+  config)
+    if [ "\$(cat "${BT_UNCONF_STATE}/unconf")" = "1" ]; then
+      echo "hci25393: Unconfigured controller"
+      echo "	manufacturer 13"
+      echo "	supported options: public-address"
+      echo "	missing options: public-address"
+    fi
+    ;;
+  public-addr)
+    echo "\$1" > "${BT_UNCONF_STATE}/addr"
+    echo "0" > "${BT_UNCONF_STATE}/unconf"
+    echo "hci0 Set Public Address complete"
+    ;;
+esac
+EOF
+chmod +x "${TMP_ROOT}/mock-btmgmt-unconf.sh"
+unconf_out="$(GL_HCI_SYSFS="$BT_HCI" GL_BTMGMT_BIN="${TMP_ROOT}/mock-btmgmt-unconf.sh" GL_BT_TEST_NO_SLEEP=1 \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'" </dev/null)"
+assert_eq "$unconf_out" "BT_BDADDR_PROGRAMMED: hci0 addr=11:22:33:44:55:66 target=11:22:33:44:55:66" "#41 serdev: sync_bt_public_addr detects HCI_UNCONFIGURED via 'btmgmt config' and programs public-addr"
+if grep -Fq "btmgmt --index 0 config" "$BT_UNCONF_LOG" \
+    && grep -Fq "btmgmt --index 0 public-addr 11:22:33:44:55:66" "$BT_UNCONF_LOG" \
+    && ! grep -Fq "power " "$BT_UNCONF_LOG" \
+    && ! grep -Fq "ERROR_BLUEZ566_EARLY_EOF_ON_STDIN" "$BT_UNCONF_LOG"; then
+    pass "#41 serdev: HCI_UNCONFIGURED path calls public-addr directly without power on/off under </dev/null"
+else
+    fail "#41 serdev: unexpected HCI_UNCONFIGURED btmgmt sequence: $(cat "$BT_UNCONF_LOG")"
+fi
+
 # ---------------------------------------------------------------------------
 # 10. Carrier Hook Reversible Install / Fallback / Factory Uninstall (P1-2 & P1-3)
 # ---------------------------------------------------------------------------

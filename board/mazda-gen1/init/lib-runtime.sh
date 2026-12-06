@@ -471,12 +471,13 @@ run_btmgmt() {
 }
 
 # Deterministically program TI WL1285Q BD_ADDR via kernel MGMT public-addr (#41/#42 P0/P1-1/P0-3):
-#   1. Wait for hci0 sysfs AND MGMT index readiness (`btmgmt --index 0 info` returning a valid addr,
-#      proving HCI_SETUP completed and mgmt_index_added() fired).
+#   1. Wait for hci0 sysfs AND MGMT index readiness: either `btmgmt --index 0 info` returning a
+#      valid addr (configured controller) OR `btmgmt --index 0 config` showing
+#      `missing options: ... public-address` (HCI_UNCONFIGURED serdev controller when NVMEM=n).
 #   2. Resolve expected Mazda adapter BD_ADDR (/var/lib/bluetooth bonded dir or wlan0 MAC - 1).
-#   3. When mismatched, run `power on` -> `power off` BEFORE `public-addr` to clear Linux 7's 2 s
-#      post-HCI_SETUP HCI_AUTO_OFF window and synchronously clear HCI_UP=0 via hci_dev_close_sync()
-#      so MGMT_OP_SET_PUBLIC_ADDRESS triggers hdev->set_bdaddr() and mgmt_index_added().
+#   3. When configured & mismatched, run `power on` -> `power off` BEFORE `public-addr` to clear
+#      Linux 7's 2 s post-HCI_SETUP HCI_AUTO_OFF window; when HCI_UNCONFIGURED, invoke
+#      `public-addr` directly so kernel programs 0xFC06 and promotes hci0 to configured.
 #   4. Poll `btmgmt --index 0 info` until the programmed BD_ADDR is active.
 sync_bt_public_addr() {
     s_bluez_dir="${1:-/var/lib/bluetooth}"
@@ -497,11 +498,16 @@ sync_bt_public_addr() {
     [ -d "$s_hci_sysfs" ] || return 0
 
     s_cur_bt=""
+    s_unconfigured=0
     s_i=0
     while [ "$s_i" -lt 150 ]; do
         s_cand=$(run_btmgmt "$s_btmgmt" --index 0 info 2>/dev/null | awk '/addr /{print toupper($2); exit}' || true)
         if [ -n "$s_cand" ] && validate_bt_mac "$s_cand"; then
             s_cur_bt="$s_cand"
+            break
+        fi
+        if run_btmgmt "$s_btmgmt" --index 0 config 2>/dev/null | grep -Eq 'missing options:.*public-address'; then
+            s_unconfigured=1
             break
         fi
         if [ "$s_no_sleep" = "1" ]; then
@@ -512,7 +518,7 @@ sync_bt_public_addr() {
         usleep 20000
         s_i=$((s_i + 1))
     done
-    [ -n "$s_cur_bt" ] || return 0
+    [ -n "$s_cur_bt" ] || [ "$s_unconfigured" -eq 1 ] || return 0
 
     s_target_bt=$(find_expected_bt_adapter_mac "$s_bluez_dir" "$s_wlan_addr" 2>/dev/null || true)
     if [ -z "$s_target_bt" ]; then
@@ -529,12 +535,14 @@ sync_bt_public_addr() {
     if [ -z "$s_target_bt" ] || ! validate_bt_mac "$s_target_bt"; then
         return 0
     fi
-    if [ "$s_cur_bt" = "$s_target_bt" ]; then
+    if [ "$s_unconfigured" -eq 0 ] && [ "$s_cur_bt" = "$s_target_bt" ]; then
         return 0
     fi
 
-    run_btmgmt "$s_btmgmt" --index 0 power on >/dev/null 2>&1 || true
-    run_btmgmt "$s_btmgmt" --index 0 power off >/dev/null 2>&1 || true
+    if [ "$s_unconfigured" -eq 0 ]; then
+        run_btmgmt "$s_btmgmt" --index 0 power on >/dev/null 2>&1 || true
+        run_btmgmt "$s_btmgmt" --index 0 power off >/dev/null 2>&1 || true
+    fi
     if run_btmgmt "$s_btmgmt" --index 0 public-addr "$s_target_bt" >/dev/null 2>&1; then
         s_k=0
         while [ "$s_k" -lt 75 ]; do
