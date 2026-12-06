@@ -1404,6 +1404,7 @@ impl OtaTransport for CurlOtaTransport {
             "CURL_CA_BUNDLE",
             "SSL_CERT_FILE",
             "SSL_CERT_DIR",
+            "SSLKEYLOGFILE",
             "CURL_HOME",
             "HTTP_PROXY",
             "HTTPS_PROXY",

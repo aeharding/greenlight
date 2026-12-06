@@ -60,10 +60,15 @@ resolve_atod_bin() {
     printf '%s\n' "${ATOD_BIN}"
     return 0
   fi
+  local target_dir="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+  case "${target_dir}" in
+    /*) ;;
+    *) target_dir="${ROOT_DIR}/${target_dir}" ;;
+  esac
   local cand
   for cand in \
-    "${ROOT_DIR}/target/debug/greenlight-mazda-atod" \
-    "${ROOT_DIR}/target/release/greenlight-mazda-atod"; do
+    "${target_dir}/debug/greenlight-mazda-atod" \
+    "${target_dir}/release/greenlight-mazda-atod"; do
     if [[ -x "${cand}" ]]; then
       printf '%s\n' "${cand}"
       return 0
@@ -76,7 +81,7 @@ resolve_atod_bin() {
   if command -v cargo >/dev/null 2>&1; then
     (cd "${ROOT_DIR}" && cargo build -q --locked -p greenlight-hal-mazda-gen1 --bin greenlight-mazda-atod) \
       || die "failed building greenlight-mazda-atod"
-    printf '%s\n' "${ROOT_DIR}/target/debug/greenlight-mazda-atod"
+    printf '%s\n' "${target_dir}/debug/greenlight-mazda-atod"
     return 0
   fi
   die "greenlight-mazda-atod binary not found and cargo is unavailable (set ATOD_BIN=/path/to/greenlight-mazda-atod)"

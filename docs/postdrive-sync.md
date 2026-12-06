@@ -50,7 +50,7 @@ Internal TI WL1285Q (`usdhc2`, B+-powered) transitions sequentially from CarPlay
 - Zero external crypto dependencies (`crates/greenlight-sync/src/crypto.rs`): RFC 8032 Ed25519 (strict canonical $S < L$, $y < 2^{255}-19$, **rejects all small-order 8-torsion public keys `A` and signature points `R`** including `00..00` and `0100..00`) + FIPS 180-4 SHA-256/SHA-512.
 - Every `SignedOtaEnvelope` is bounded to `<= 256 KiB` before verification, verified against `TrustedKeyring` (`greenlight-ota-v1\n` domain separation), monotonic anti-rollback `version_code`, validity window (`expires_epoch_s >= issued_epoch_s > 0`), fail-closed clock check (`now_epoch_s > 0`, unless `allow_unverified_clock` is explicitly opted in), target board `"mazda-gen1-imx6q"`, control-character-free `release_id`/`board`/`cmdline`, valid `https://` URLs with host, unique safe relative paths & unique boot payload kinds/basenames, and a `64 MiB` RAM staging budget.
 - CLI signing (`greenlight-sync pubkey` / `sign-manifest`) loads Ed25519 seeds strictly from `--seed-file` (checked `0600`/`0400` + `O_NOFOLLOW` + bounded read) or `--seed-stdin`, scrubs seeds from RAM on drop, and writes `--out` atomically.
-- **Production Linux HTTPS Transport (`CurlOtaTransport` in `crates/greenlight-sync/src/ota.rs`):** Enforces `-q` (disables `~/.curlrc`), scrubs proxy & CA override env vars (`HTTP_PROXY`/`HTTPS_PROXY`/`CURL_CA_BUNDLE`/`SSL_CERT_FILE`), validates `https://` URLs and a non-symlink regular-file CA bundle (`O_NOFOLLOW`), enforces TLS 1.2+ (`--tlsv1.2`), `--cacert <ca_bundle_path>`, `--proto =https --proto-redir =https`, `--globoff`, `--max-filesize <max_bytes>`, bounded timeouts/redirects, optional validated `--interface <iface>`, and `--` immediately before `<url>`, while streaming in 64 KiB chunks with live Rust byte-cap enforcement (killing and reaping `curl` immediately on chunked overflow or writer error, and draining stderr concurrently with a 4 KiB cap).
+- **Production Linux HTTPS Transport (`CurlOtaTransport` in `crates/greenlight-sync/src/ota.rs`):** Enforces `-q` (disables `~/.curlrc`), scrubs proxy & TLS/CA override env vars (`HTTP_PROXY`/`HTTPS_PROXY`/`CURL_CA_BUNDLE`/`SSL_CERT_FILE`/`SSLKEYLOGFILE`), validates `https://` URLs and a non-symlink regular-file CA bundle (`O_NOFOLLOW`), enforces TLS 1.2+ (`--tlsv1.2`), `--cacert <ca_bundle_path>`, `--proto =https --proto-redir =https`, `--globoff`, `--max-filesize <max_bytes>`, bounded timeouts/redirects, optional validated `--interface <iface>`, and `--` immediately before `<url>`, while streaming in 64 KiB chunks with live Rust byte-cap enforcement (killing and reaping `curl` immediately on chunked overflow or writer error, and draining stderr concurrently with a 4 KiB cap).
 
 ### Handling the 0.41 s ACC-OFF SD/USB Power Drop
 Because external USB/SD loses power `0.41 s` after ACC OFF while internal NOR/NAND/eMMC stays disabled (zero-brick policy):
@@ -67,7 +67,7 @@ Because external USB/SD loses power `0.41 s` after ACC OFF while internal NOR/NA
 
 ---
 
-## 4. Bench Measurement Checklist for CMU Controller (`t54`)
+## 4. Bench Measurement Checklist
 
 Execute on the live DPS-150 bench CMU (`<CMU_IP>`) before enabling calibrated post-drive hold in production:
 
