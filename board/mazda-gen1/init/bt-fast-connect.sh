@@ -52,11 +52,11 @@ fi
 
 boot_stage "bt_hci_ready"
 
-# 2. Enable fast connectable page-scan mode on hci0
+# 2. Enable fast connectable page-scan mode on hci0 (via O_RDWR FIFO helper so stdin=/dev/null never drops replies)
 if [ -x "$BTMGMT_BIN" ]; then
-    "$BTMGMT_BIN" --index 0 power on >/dev/null 2>&1 || true
-    "$BTMGMT_BIN" --index 0 connectable on >/dev/null 2>&1 || true
-    "$BTMGMT_BIN" --index 0 fast-conn on >/dev/null 2>&1 || true
+    run_btmgmt "$BTMGMT_BIN" --index 0 power on >/dev/null 2>&1 || true
+    run_btmgmt "$BTMGMT_BIN" --index 0 connectable on >/dev/null 2>&1 || true
+    run_btmgmt "$BTMGMT_BIN" --index 0 fast-conn on >/dev/null 2>&1 || true
     echo "BT_FAST_CONN_ENABLED: hci0"
 fi
 

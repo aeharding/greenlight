@@ -429,7 +429,48 @@ find_expected_bt_adapter_mac() {
     return 1
 }
 
-# Deterministically program TI WL1285Q BD_ADDR via kernel MGMT public-addr (#41/#42 P0/P1-1):
+# Verify <mountpoint> is actually mounted as ext4 (and matches <expected_dev> when provided).
+# Prevents a FAT32 USB music stick auto-mounted at /mnt/data from shadowing real GL_DATA (#41 P0-2).
+is_ext4_mount() {
+    m_target="$1"
+    m_expected_dev="${2:-}"
+    m_mounts="${3:-/proc/mounts}"
+    [ -r "$m_mounts" ] || return 1
+    awk -v tgt="$m_target" -v edev="$m_expected_dev" '
+        $2 == tgt && $3 == "ext4" && (edev == "" || $1 == edev) { found = 1; exit }
+        END { exit(found ? 0 : 1) }
+    ' "$m_mounts" 2>/dev/null
+}
+
+# Run BlueZ 5.66 btmgmt safely inside background subshells (where stdin is /dev/null).
+# BlueZ bt_shell exits immediately on stdin EOF before async MGMT replies arrive (#41 P0-3);
+# opening a temporary FIFO O_RDWR (`<>`) keeps fd 0 open with zero EOF and zero sleep procs.
+run_btmgmt() {
+    r_bin="$1"
+    shift
+    r_dir=$(mktemp -d "${TMPDIR:-/tmp}/gl-btmgmt.XXXXXX" 2>/dev/null || echo "")
+    if [ -n "$r_dir" ] && [ -d "$r_dir" ]; then
+        r_fifo="$r_dir/in"
+        if mkfifo "$r_fifo" 2>/dev/null || mknod "$r_fifo" p 2>/dev/null; then
+            if command -v timeout >/dev/null 2>&1; then
+                timeout 2 "$r_bin" "$@" <> "$r_fifo"
+            else
+                "$r_bin" "$@" <> "$r_fifo"
+            fi
+            r_rc=$?
+            rm -rf "$r_dir" 2>/dev/null || true
+            return "$r_rc"
+        fi
+        rm -rf "$r_dir" 2>/dev/null || true
+    fi
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 2 "$r_bin" "$@"
+    else
+        "$r_bin" "$@"
+    fi
+}
+
+# Deterministically program TI WL1285Q BD_ADDR via kernel MGMT public-addr (#41/#42 P0/P1-1/P0-3):
 #   1. Wait for hci0 sysfs AND MGMT index readiness (`btmgmt --index 0 info` returning a valid addr,
 #      proving HCI_SETUP completed and mgmt_index_added() fired).
 #   2. Resolve expected Mazda adapter BD_ADDR (/var/lib/bluetooth bonded dir or wlan0 MAC - 1).
@@ -457,8 +498,8 @@ sync_bt_public_addr() {
 
     s_cur_bt=""
     s_i=0
-    while [ "$s_i" -lt 75 ]; do
-        s_cand=$("$s_btmgmt" --index 0 info 2>/dev/null | awk '/addr /{print toupper($2); exit}' || true)
+    while [ "$s_i" -lt 150 ]; do
+        s_cand=$(run_btmgmt "$s_btmgmt" --index 0 info 2>/dev/null | awk '/addr /{print toupper($2); exit}' || true)
         if [ -n "$s_cand" ] && validate_bt_mac "$s_cand"; then
             s_cur_bt="$s_cand"
             break
@@ -492,12 +533,12 @@ sync_bt_public_addr() {
         return 0
     fi
 
-    "$s_btmgmt" --index 0 power on >/dev/null 2>&1 || true
-    "$s_btmgmt" --index 0 power off >/dev/null 2>&1 || true
-    if "$s_btmgmt" --index 0 public-addr "$s_target_bt" >/dev/null 2>&1; then
+    run_btmgmt "$s_btmgmt" --index 0 power on >/dev/null 2>&1 || true
+    run_btmgmt "$s_btmgmt" --index 0 power off >/dev/null 2>&1 || true
+    if run_btmgmt "$s_btmgmt" --index 0 public-addr "$s_target_bt" >/dev/null 2>&1; then
         s_k=0
         while [ "$s_k" -lt 75 ]; do
-            s_cand=$("$s_btmgmt" --index 0 info 2>/dev/null | awk '/addr /{print toupper($2); exit}' || true)
+            s_cand=$(run_btmgmt "$s_btmgmt" --index 0 info 2>/dev/null | awk '/addr /{print toupper($2); exit}' || true)
             if [ "$s_cand" = "$s_target_bt" ]; then
                 s_cur_bt="$s_cand"
                 break

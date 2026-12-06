@@ -461,45 +461,62 @@ HEOF
         echo "SD_DISCOVERED: none (elapsed 5s)"
     fi
 
-    # 5b. Mount persistent GL_DATA (p4) at /mnt/data FIRST (#27 seam) — strictly BEFORE /mnt/usb
-    #     and BEFORE /mnt/sys so non-vault boots unblock hostapd/bluetoothd/carplay-rx immediately!
+    # 5b. Mount persistent GL_DATA (p4 ext4) at /mnt/data FIRST (#27 seam / #41 P0-2) — strictly
+    #     BEFORE /mnt/usb and /mnt/sys. Verify fstype=ext4 + expected GL_DATA_DEV so an auto-mounted
+    #     FAT32 USB music stick can NEVER shadow real GL_DATA!
     GL_DATA_MOUNTED=0
-    if awk '$2 == "/mnt/data" { found = 1; exit } END { exit(found ? 0 : 1) }' /proc/mounts 2>/dev/null; then
+    if is_ext4_mount /mnt/data "$GL_DATA_DEV" /proc/mounts; then
         GL_DATA_MOUNTED=1
         echo "GL_DATA_MOUNTED: dev=${GL_DATA_DEV:-auto} mount=/mnt/data mode=already_mounted"
-    elif [ -n "$GL_DATA_DEV" ] && [ -b "$GL_DATA_DEV" ]; then
-        if mount -t ext4 -o rw,noatime,sync,nosuid,nodev,noexec "$GL_DATA_DEV" /mnt/data 2>/dev/null; then
-            GL_DATA_MOUNTED=1
-            echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=rw"
-        elif mount -t ext4 -o ro,noatime,nosuid,nodev,noexec "$GL_DATA_DEV" /mnt/data 2>/dev/null; then
-            GL_DATA_MOUNTED=1
-            echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=ro"
-        elif awk '$2 == "/mnt/data" { found = 1; exit } END { exit(found ? 0 : 1) }' /proc/mounts 2>/dev/null; then
-            GL_DATA_MOUNTED=1
-            echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=already_mounted"
+    else
+        if awk '$2 == "/mnt/data" { found = 1; exit } END { exit(found ? 0 : 1) }' /proc/mounts 2>/dev/null; then
+            bad_src=$(awk '$2 == "/mnt/data" { print $1 " (" $3 ")"; exit }' /proc/mounts 2>/dev/null || echo "unknown")
+            echo "GL_DATA_WRONG_MOUNT_EVICT: mount=/mnt/data was=${bad_src} expected=${GL_DATA_DEV:-ext4}"
+            umount /mnt/data 2>/dev/null || umount -l /mnt/data 2>/dev/null || true
+        fi
+        if [ -n "$GL_DATA_DEV" ] && [ -b "$GL_DATA_DEV" ]; then
+            if mount -t ext4 -o rw,noatime,sync,nosuid,nodev,noexec "$GL_DATA_DEV" /mnt/data 2>/dev/null; then
+                GL_DATA_MOUNTED=1
+                echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=rw"
+            elif mount -t ext4 -o ro,noatime,nosuid,nodev,noexec "$GL_DATA_DEV" /mnt/data 2>/dev/null; then
+                GL_DATA_MOUNTED=1
+                echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=ro"
+            elif is_ext4_mount /mnt/data "$GL_DATA_DEV" /proc/mounts; then
+                GL_DATA_MOUNTED=1
+                echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=already_mounted"
+            fi
         fi
     fi
 
     if [ "$GL_DATA_MOUNTED" -eq 1 ]; then
-        NEW_TZ=$(resolve_timezone "$GL_TZ_CMDLINE" /mnt/data)
-        if [ "$NEW_TZ" != "$TZ" ]; then
-            TZ="$NEW_TZ"
-            export TZ
-            printf '%s\n' "$TZ" > /run/greenlight/timezone 2>/dev/null || true
-            printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
-            echo "TZ_UPDATED_FROM_DATA: tz=$TZ"
+        # Only override T=0 TZ (cmdline or vault) when GL_DATA explicitly persists a timezone file!
+        if [ -z "$GL_TZ_CMDLINE" ] && { [ -f /mnt/data/greenlight-data/timezone ] || [ -f /mnt/data/etc/TZ ]; }; then
+            NEW_TZ=$(resolve_timezone "" /mnt/data)
+            if [ "$NEW_TZ" != "$TZ" ]; then
+                TZ="$NEW_TZ"
+                export TZ
+                printf '%s\n' "$TZ" > /run/greenlight/timezone 2>/dev/null || true
+                printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
+                echo "TZ_UPDATED_FROM_DATA: tz=$TZ"
+            fi
         fi
     fi
 
-    # Hydrate per-car CSPRNG Wi-Fi PSK + BlueZ/CarPlay vaults from GL_DATA when Stage-1 RAM vault was absent.
+    # Hydrate per-car CSPRNG Wi-Fi PSK + BlueZ/CarPlay vaults from GL_DATA when Stage-1 RAM vault
+    # was absent OR partial/empty (e.g. missing homekit.bin or bonded BlueZ LinkKey; #41 P0-2).
+    vault_complete=0
+    if [ "$GL_VAULT_PRESTAGED" -eq 1 ] && [ -s /var/lib/greenlight/carplay/homekit.bin ] \
+        && find_expected_bt_adapter_mac /var/lib/bluetooth /dev/null >/dev/null 2>&1; then
+        vault_complete=1
+    fi
     for pbin in /bin/greenlight-persist /usr/bin/greenlight-persist; do
         if [ -x "$pbin" ]; then
             if [ "$GL_VAULT_PRESTAGED" -eq 0 ] || [ ! -s /run/greenlight/wifi-psk ]; then
                 "$pbin" wifi-psk --no-auto-mount --out /run/greenlight/wifi-psk >/tmp/persist-init.log 2>&1 || true
             fi
-            if [ "$GL_VAULT_PRESTAGED" -eq 0 ] && [ "$GL_DATA_MOUNTED" -eq 1 ]; then
+            if [ "$vault_complete" -eq 0 ] && [ "$GL_DATA_MOUNTED" -eq 1 ]; then
                 "$pbin" restore --no-auto-mount >>/tmp/persist-init.log 2>&1 || true
-                echo "GL_PERSIST_RESTORE_DONE: bin=$pbin"
+                echo "GL_PERSIST_RESTORE_DONE: bin=$pbin prestaged=$GL_VAULT_PRESTAGED"
             fi
             break
         fi

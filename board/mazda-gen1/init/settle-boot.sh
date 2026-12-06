@@ -87,6 +87,73 @@ resolve_boot_bin() {
     return 1
 }
 
+# Refresh <8 KiB GLV1 FAT32 vault cache for next-boot Stage-1 RAM handoff (#41 / #45 / P0-2).
+# Strictly non-fatal and fail-closed against clobbering a valid vault:
+#   - In real CMU mode (or when GL_VAULT_CHECK_EXT4=1), requires /mnt/data to be a real ext4 mount
+#     so an auto-mounted FAT32 USB stick can never poison CMUBOOT/greenlight-vault.bin.
+#   - Requires at least one non-empty persisted credential/pairing file in GL_DATA/greenlight-data.
+#   - Packs into a temp file and atomically replaces greenlight-vault.bin ONLY when > 48 bytes
+#     (rejects empty 16 B headers and 44 B TZ-only stubs) and never downgrades an existing >256 B
+#     populated vault to a <=128 B stub lacking BlueZ/HomeKit vault files.
+refresh_cmuboot_vault() {
+    v_boot_bin="$1"
+    v_boot_dir="$2"
+    v_data_dir="${GL_VAULT_DATA_DIR:-/mnt/data/greenlight-data}"
+    v_mounts="${GL_MOUNTS_FILE:-/proc/mounts}"
+
+    [ -d "$v_data_dir" ] && [ ! -L "$v_data_dir" ] || return 0
+    if [ "$DIR_MODE" -eq 0 ] || [ "${GL_VAULT_CHECK_EXT4:-0}" = "1" ]; then
+        v_data_mnt="${GL_DATA_MNT:-/mnt/data}"
+        is_ext4_mount "$v_data_mnt" "" "$v_mounts" || return 0
+    fi
+
+    v_has_data=0
+    for v_src in \
+        "$v_data_dir/wifi_psk" \
+        "$v_data_dir/carplay_pairings.glp" \
+        "$v_data_dir/vaults/bluez.vault" \
+        "$v_data_dir/vaults/carplay-homekit.vault"; do
+        if [ -f "$v_src" ] && [ ! -L "$v_src" ] && [ -s "$v_src" ]; then
+            v_has_data=1
+            break
+        fi
+    done
+    [ "$v_has_data" -eq 1 ] || return 0
+
+    v_has_pairings=0
+    for v_pair in "$v_data_dir/vaults/bluez.vault" "$v_data_dir/vaults/carplay-homekit.vault"; do
+        if [ -f "$v_pair" ] && [ ! -L "$v_pair" ] && [ -s "$v_pair" ]; then
+            v_has_pairings=1
+            break
+        fi
+    done
+
+    v_dest="$v_boot_dir/greenlight-vault.bin"
+    v_tmp="$v_boot_dir/.greenlight-vault.bin.tmp"
+    rm -f "$v_tmp" 2>/dev/null || true
+    if "$v_boot_bin" vault-pack --data-dir "$v_data_dir" --out "$v_tmp" >/dev/null 2>&1; then
+        v_sz=$(wc -c < "$v_tmp" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+        case "$v_sz" in
+            ''|*[!0-9]*) v_sz=0 ;;
+        esac
+        v_cur_sz=0
+        if [ -f "$v_dest" ] && [ ! -L "$v_dest" ]; then
+            v_cur_sz=$(wc -c < "$v_dest" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+            case "$v_cur_sz" in
+                ''|*[!0-9]*) v_cur_sz=0 ;;
+            esac
+        fi
+        if [ "$v_sz" -gt 48 ] && ! { [ "$v_cur_sz" -gt 256 ] && [ "$v_sz" -le 128 ] && [ "$v_has_pairings" -eq 0 ]; }; then
+            mv -f "$v_tmp" "$v_dest" 2>/dev/null || rm -f "$v_tmp" 2>/dev/null || true
+        else
+            rm -f "$v_tmp" 2>/dev/null || true
+        fi
+    else
+        rm -f "$v_tmp" 2>/dev/null || true
+    fi
+    return 0
+}
+
 if [ "$DIR_MODE" -eq 1 ]; then
     BOOT_BIN=$(resolve_boot_bin "$BOOT_DIR") || {
         echo "BOOT_SETTLE_FAIL: greenlight-boot binary not found" >&2
@@ -99,12 +166,7 @@ if [ "$DIR_MODE" -eq 1 ]; then
     "$BOOT_BIN" settle --boot-dir "$BOOT_DIR"
     rc=$?
     if [ "$rc" -eq 0 ]; then
-        # Refresh <8 KiB GLV1 FAT32 vault cache for next-boot Stage-1 RAM handoff (#41 / #45).
-        # Strictly non-fatal: older greenlight-boot binaries or missing GL_DATA never fail settle.
-        VAULT_DATA_DIR="${GL_VAULT_DATA_DIR:-/mnt/data/greenlight-data}"
-        if [ -d "$VAULT_DATA_DIR" ] && [ ! -L "$VAULT_DATA_DIR" ]; then
-            "$BOOT_BIN" vault-pack --data-dir "$VAULT_DATA_DIR" --out "$BOOT_DIR/greenlight-vault.bin" >/dev/null 2>&1 || true
-        fi
+        refresh_cmuboot_vault "$BOOT_BIN" "$BOOT_DIR"
         mkdir -p "$(dirname "$SETTLED_STAMP")" 2>/dev/null || true
         printf 'status=settled\nboot_dir=%s\n' "$BOOT_DIR" > "$SETTLED_STAMP"
         echo "BOOT_SETTLE_OK: dir=$BOOT_DIR"
@@ -156,12 +218,7 @@ BOOT_BIN=$(resolve_boot_bin "$MNT_DIR") || {
 "$BOOT_BIN" settle --boot-dir "$MNT_DIR"
 rc=$?
 if [ "$rc" -eq 0 ]; then
-    # Refresh <8 KiB GLV1 FAT32 vault cache for next-boot Stage-1 RAM handoff (#41 / #45).
-    # Stock 3.0.35 has no ext4 driver, so CMUBOOT/greenlight-vault.bin is the primary transport.
-    VAULT_DATA_DIR="${GL_VAULT_DATA_DIR:-/mnt/data/greenlight-data}"
-    if [ -d "$VAULT_DATA_DIR" ] && [ ! -L "$VAULT_DATA_DIR" ]; then
-        "$BOOT_BIN" vault-pack --data-dir "$VAULT_DATA_DIR" --out "$MNT_DIR/greenlight-vault.bin" >/dev/null 2>&1 || true
-    fi
+    refresh_cmuboot_vault "$BOOT_BIN" "$MNT_DIR"
 fi
 cleanup_cmuboot
 

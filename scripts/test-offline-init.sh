@@ -133,6 +133,33 @@ else
     fail "#41: kernel.fragment missing LZ4 or CAAM TRNG settings"
 fi
 
+if grep -Fq 'compatible = "ti,wl1285-st";' "${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && grep -Fq 'IMX6QDL_CLK_CKO1_SEL' "${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && grep -Fq 'IMX6QDL_CLK_CKO1' "${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && grep -Fq 'IMX6QDL_CLK_CKIL' "${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && ! grep -Ev '^[[:space:]]*(\*|/\*)' "${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts" | grep -Fq '"ext_clock"'; then
+    pass "#41 P0-1: DTS configures ti,wl1285-st serdev BT (without shared ext_clock) and 32.768 kHz CKO1->CKIL SLOW_CLK"
+else
+    fail "#41 P0-1: DTS missing ti,wl1285-st serdev node or 32.768 kHz CKO1->CKIL clock assignment"
+fi
+
+if grep -Fq 'CONFIG_SERIAL_DEV_BUS=y' "${REPO_DIR}/board/mazda-gen1/kernel.fragment" \
+    && grep -Fq 'CONFIG_SERIAL_DEV_CTRL_TTYPORT=y' "${REPO_DIR}/board/mazda-gen1/kernel.fragment" \
+    && grep -Fq 'CONFIG_BT_HCIUART_SERDEV=y' "${REPO_DIR}/board/mazda-gen1/kernel.fragment" \
+    && grep -Fq 'CONFIG_BT_HCIUART_LL=y' "${REPO_DIR}/board/mazda-gen1/kernel.fragment"; then
+    pass "#41 P0-1: kernel.fragment enables SERIAL_DEV_BUS + BT_HCIUART_SERDEV + BT_HCIUART_LL"
+else
+    fail "#41 P0-1: kernel.fragment missing BT serdev HCILL config options"
+fi
+
+if grep -Fq 'release/glctl /preview/glctl' "${REPO_DIR}/scripts/build-cmu-image.sh" \
+    && grep -Fq 'mkfifo' "${REPO_DIR}/scripts/build-cmu-image.sh" \
+    && grep -Fq '0008-bluetooth-hci-ll-fast-baud-fw-download.patch' "${REPO_DIR}/scripts/build-cmu-image.sh"; then
+    pass "#41 P0-1/P0-3/P1-1: build-cmu-image.sh stages glctl, mkfifo, and 0008 hci_ll fast-baud patch"
+else
+    fail "#41 P0-1/P0-3/P1-1: build-cmu-image.sh missing glctl, mkfifo, or 0008 patch"
+fi
+
 if bash -n "${REPO_DIR}/scripts/bench-e2e.sh" \
     && grep -Fq '/tmp/vpu-daemon.log' "${REPO_DIR}/scripts/bench-e2e.sh" \
     && grep -Fq 'view=CarPlay' "${REPO_DIR}/scripts/bench-e2e.sh"; then
@@ -381,6 +408,27 @@ for bad_dev in /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk1p1 /dev/mtdblock0; do
     fi
 done
 
+# #41 P0-2: is_ext4_mount rejects FAT32 USB sticks shadowing /mnt/data and verifies expected dev
+MOUNTS_VFAT="${TMP_ROOT}/mounts-vfat"
+MOUNTS_EXT4="${TMP_ROOT}/mounts-ext4"
+printf '/dev/sdb1 /mnt/data vfat rw,relatime 0 0\n' > "$MOUNTS_VFAT"
+printf '/dev/sda4 /mnt/data ext4 rw,noatime 0 0\n' > "$MOUNTS_EXT4"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_ext4_mount /mnt/data '' '${MOUNTS_VFAT}'"; then
+    fail "#41 P0-2: is_ext4_mount must reject vfat mount at /mnt/data"
+else
+    pass "#41 P0-2: is_ext4_mount rejects vfat USB stick shadowing /mnt/data"
+fi
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_ext4_mount /mnt/data /dev/sda4 '${MOUNTS_EXT4}'"; then
+    pass "#41 P0-2: is_ext4_mount accepts matching ext4 GL_DATA mount"
+else
+    fail "#41 P0-2: is_ext4_mount failed to accept matching ext4 mount"
+fi
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_ext4_mount /mnt/data /dev/sdb4 '${MOUNTS_EXT4}'"; then
+    fail "#41 P0-2: is_ext4_mount must reject mismatched block device"
+else
+    pass "#41 P0-2: is_ext4_mount rejects mismatched block device"
+fi
+
 # ---------------------------------------------------------------------------
 # 6. link_sysroot_overlay Non-Destructive RO Linking (including P0-1 recursion isolation!)
 # ---------------------------------------------------------------------------
@@ -627,26 +675,101 @@ assert_eq "$(grep '^status=' "${CMUBOOT_MOCK}/cmu-boot.state")" "status=settled"
 assert_eq "$(grep '^remaining_attempts=' "${CMUBOOT_MOCK}/cmu-boot.state")" "remaining_attempts=2" "cmu-boot.state remaining_attempts restored to 2"
 assert_eq "$(grep '^boot_count=' "${CMUBOOT_MOCK}/cmu-boot.state")" "boot_count=1" "cmu-boot.state preserves boot_count=1"
 
-# 7d (#41 / #45): settle-boot.sh invokes vault-pack non-fatally when GL_VAULT_DATA_DIR exists
+# 7d (#41 / #45 / P0-2): settle-boot.sh refreshes CMUBOOT/greenlight-vault.bin atomically and fail-closed
 VAULT_LOG="${TMP_ROOT}/vault-pack-calls.log"
 VAULT_DATA_MOCK="${TMP_ROOT}/vault-data-mock"
-mkdir -p "$VAULT_DATA_MOCK"
+mkdir -p "${VAULT_DATA_MOCK}/vaults"
+printf 'MyCarSecretKey2026!\n' > "${VAULT_DATA_MOCK}/wifi_psk"
+printf 'mock-bluez-vault\n' > "${VAULT_DATA_MOCK}/vaults/bluez.vault"
 cat > "${TMP_ROOT}/mock-boot-vault.sh" << EOF
 #!/bin/sh
 echo "\$*" >> "$VAULT_LOG"
+if [ "\$1" = "vault-pack" ]; then
+    out=""
+    while [ \$# -gt 0 ]; do
+        if [ "\$1" = "--out" ]; then out="\$2"; shift 2; continue; fi
+        shift
+    done
+    sz="\${MOCK_VAULT_BYTES:-100}"
+    if [ -n "\$out" ]; then
+        dd if=/dev/zero bs=1 count="\$sz" of="\$out" 2>/dev/null
+    fi
+fi
 exit 0
 EOF
 chmod +x "${TMP_ROOT}/mock-boot-vault.sh"
-if GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=2 \
+rm -f "${CMUBOOT_MOCK}/greenlight-vault.bin" "${CMUBOOT_MOCK}/.greenlight-vault.bin.tmp"
+if MOCK_VAULT_BYTES=100 GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=2 \
     GL_BOOT_BIN="${TMP_ROOT}/mock-boot-vault.sh" GL_VAULT_DATA_DIR="$VAULT_DATA_MOCK" \
     sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
-    if grep -Fq "vault-pack --data-dir ${VAULT_DATA_MOCK} --out ${CMUBOOT_MOCK}/greenlight-vault.bin" "$VAULT_LOG"; then
-        pass "#41/#45: settle-boot.sh refreshes CMUBOOT/greenlight-vault.bin via vault-pack on healthy settle"
+    v_written_sz=$(wc -c < "${CMUBOOT_MOCK}/greenlight-vault.bin" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+    if grep -Fq "vault-pack --data-dir ${VAULT_DATA_MOCK} --out ${CMUBOOT_MOCK}/.greenlight-vault.bin.tmp" "$VAULT_LOG" \
+        && [ "$v_written_sz" = "100" ] && [ ! -e "${CMUBOOT_MOCK}/.greenlight-vault.bin.tmp" ]; then
+        pass "#41/#45: settle-boot.sh atomically refreshes CMUBOOT/greenlight-vault.bin via tmp->mv"
     else
-        fail "#41/#45: settle-boot.sh did not invoke vault-pack: $(cat "$VAULT_LOG")"
+        fail "#41/#45: settle-boot.sh vault-pack mismatch (sz=${v_written_sz}): $(cat "$VAULT_LOG")"
     fi
 else
     fail "#41/#45: settle-boot.sh failed with mock vault-pack"
+fi
+
+# 7d-2 (P0-2): 44 B empty/TZ-only vault MUST NOT clobber an existing populated greenlight-vault.bin!
+dd if=/dev/zero bs=1 count=300 of="${CMUBOOT_MOCK}/greenlight-vault.bin" 2>/dev/null
+if MOCK_VAULT_BYTES=44 GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=2 \
+    GL_BOOT_BIN="${TMP_ROOT}/mock-boot-vault.sh" GL_VAULT_DATA_DIR="$VAULT_DATA_MOCK" \
+    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
+    v_kept_sz=$(wc -c < "${CMUBOOT_MOCK}/greenlight-vault.bin" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+    if [ "$v_kept_sz" = "300" ] && [ ! -e "${CMUBOOT_MOCK}/.greenlight-vault.bin.tmp" ]; then
+        pass "#41 P0-2: degenerate 44 B vault rejected without clobbering existing 300 B vault"
+    else
+        fail "#41 P0-2: 44 B vault clobbered existing vault (sz=${v_kept_sz})"
+    fi
+else
+    fail "#41 P0-2: settle-boot.sh failed on 44 B vault rejection test"
+fi
+
+# 7d-3 (P0-2): existing >256 B vault must NOT be downgraded to <=128 B stub when BlueZ/HomeKit vaults absent
+rm -f "${VAULT_DATA_MOCK}/vaults/bluez.vault"
+if MOCK_VAULT_BYTES=64 GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=2 \
+    GL_BOOT_BIN="${TMP_ROOT}/mock-boot-vault.sh" GL_VAULT_DATA_DIR="$VAULT_DATA_MOCK" \
+    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
+    v_kept_sz=$(wc -c < "${CMUBOOT_MOCK}/greenlight-vault.bin" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+    assert_eq "$v_kept_sz" "300" "#41 P0-2: populated vault preserved when pairings absent and new pack <=128 B"
+else
+    fail "#41 P0-2: settle-boot.sh failed on downgrade protection test"
+fi
+
+# 7d-4 (P0-2): non-ext4 /mnt/data (FAT32 USB stick) skips vault-pack cleanly
+: > "$VAULT_LOG"
+printf 'mock-bluez-vault\n' > "${VAULT_DATA_MOCK}/vaults/bluez.vault"
+if MOCK_VAULT_BYTES=400 GL_VAULT_CHECK_EXT4=1 GL_MOUNTS_FILE="$MOUNTS_VFAT" \
+    GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=2 \
+    GL_BOOT_BIN="${TMP_ROOT}/mock-boot-vault.sh" GL_VAULT_DATA_DIR="$VAULT_DATA_MOCK" \
+    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
+    if ! grep -Fq "vault-pack" "$VAULT_LOG"; then
+        pass "#41 P0-2: settle-boot.sh skips vault-pack when /mnt/data is vfat (USB stick)"
+    else
+        fail "#41 P0-2: settle-boot.sh ran vault-pack against vfat /mnt/data!"
+    fi
+else
+    fail "#41 P0-2: settle-boot.sh failed on vfat /mnt/data skip test"
+fi
+
+# 7d-5 (P0-2): empty data dir (settings.glp only, no PSK/pairings/vaults) skips vault-pack
+VAULT_EMPTY_MOCK="${TMP_ROOT}/vault-empty-mock"
+mkdir -p "$VAULT_EMPTY_MOCK"
+printf 'settings-only\n' > "${VAULT_EMPTY_MOCK}/settings.glp"
+: > "$VAULT_LOG"
+if MOCK_VAULT_BYTES=400 GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=2 \
+    GL_BOOT_BIN="${TMP_ROOT}/mock-boot-vault.sh" GL_VAULT_DATA_DIR="$VAULT_EMPTY_MOCK" \
+    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
+    if ! grep -Fq "vault-pack" "$VAULT_LOG"; then
+        pass "#41 P0-2: settle-boot.sh skips vault-pack when GL_DATA lacks credential/pairing files"
+    else
+        fail "#41 P0-2: settle-boot.sh ran vault-pack on empty GL_DATA!"
+    fi
+else
+    fail "#41 P0-2: settle-boot.sh failed on empty GL_DATA skip test"
 fi
 
 # ---------------------------------------------------------------------------
@@ -756,6 +879,14 @@ printf '1\n' > "${BT_ADDR_STATE}/auto_off"
 printf '7C:66:9D:B1:08:C8\n' > "${BT_ADDR_STATE}/addr"
 cat > "${TMP_ROOT}/mock-btmgmt-stateful.sh" << EOF
 #!/bin/sh
+# Mirror BlueZ 5.66 bt_shell stdin-EOF bug (#41 P0-3): if fd 0 is immediately at EOF
+# (e.g. background subshell stdin=/dev/null), exit 0 with ZERO output before MGMT replies!
+if python3 -c 'import os, select, sys; r, _, _ = select.select([0], [], [], 0); sys.exit(1 if (r and os.read(0, 1) == b"") else 0)'; then
+  :
+else
+  echo "ERROR_BLUEZ566_EARLY_EOF_ON_STDIN" >> "$BT_ADDR_LOG"
+  exit 0
+fi
 echo "btmgmt \$*" >> "$BT_ADDR_LOG"
 # Strip --index 0
 if [ "\$1" = "--index" ]; then shift 2; fi
@@ -804,20 +935,21 @@ esac
 EOF
 chmod +x "${TMP_ROOT}/mock-btmgmt-stateful.sh"
 sync_out="$(GL_HCI_SYSFS="$BT_HCI" GL_BTMGMT_BIN="${TMP_ROOT}/mock-btmgmt-stateful.sh" GL_BT_TEST_NO_SLEEP=1 \
-    sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'")"
-assert_eq "$sync_out" "BT_BDADDR_PROGRAMMED: hci0 addr=11:22:33:44:55:66 target=11:22:33:44:55:66" "#41 P1-1: sync_bt_public_addr clears HCI_AUTO_OFF (power on->off) before public-addr and verifies addr"
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'" </dev/null)"
+assert_eq "$sync_out" "BT_BDADDR_PROGRAMMED: hci0 addr=11:22:33:44:55:66 target=11:22:33:44:55:66" "#41 P1-1/P0-3: sync_bt_public_addr clears HCI_AUTO_OFF and survives </dev/null via O_RDWR FIFO"
 if grep -Fq "btmgmt --index 0 power on" "$BT_ADDR_LOG" \
     && grep -Fq "btmgmt --index 0 power off" "$BT_ADDR_LOG" \
     && grep -Fq "btmgmt --index 0 public-addr 11:22:33:44:55:66" "$BT_ADDR_LOG" \
-    && ! grep -Fq "ERROR_EALREADY" "$BT_ADDR_LOG"; then
-    pass "#41 P1-1: exact MGMT sequence (info retry -> power on -> power off -> public-addr -> info verify) verified"
+    && ! grep -Fq "ERROR_EALREADY" "$BT_ADDR_LOG" \
+    && ! grep -Fq "ERROR_BLUEZ566_EARLY_EOF_ON_STDIN" "$BT_ADDR_LOG"; then
+    pass "#41 P1-1/P0-3: exact MGMT sequence + zero BlueZ 5.66 stdin-EOF exits verified"
 else
-    fail "#41 P1-1: unexpected btmgmt sequence: $(cat "$BT_ADDR_LOG")"
+    fail "#41 P1-1/P0-3: unexpected btmgmt sequence: $(cat "$BT_ADDR_LOG")"
 fi
-# Warm boot (addr already matches): must be a no-op with zero power/public-addr calls
+# Warm boot (addr already matches): must be a no-op with zero power/public-addr calls (still under </dev/null!)
 : > "$BT_ADDR_LOG"
 warm_out="$(GL_HCI_SYSFS="$BT_HCI" GL_BTMGMT_BIN="${TMP_ROOT}/mock-btmgmt-stateful.sh" GL_BT_TEST_NO_SLEEP=1 \
-    sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'")"
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'" </dev/null)"
 if [ -z "$warm_out" ] && ! grep -Eq "power|public-addr" "$BT_ADDR_LOG"; then
     pass "#41 P1-1: warm boot matching BD_ADDR skips power on/off/public-addr (0 ms no-op)"
 else

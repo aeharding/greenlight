@@ -250,6 +250,7 @@ check_deps() {
     "board/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch" \
     "board/mazda-gen1/patches/0006-arm-compressed-inplace-0x38000000.patch" \
     "board/mazda-gen1/patches/0007-bluetooth-hci-ldisc-ti-set-bdaddr.patch" \
+    "board/mazda-gen1/patches/0008-bluetooth-hci-ll-fast-baud-fw-download.patch" \
     "board/mazda-gen1/init/init" \
     "board/mazda-gen1/init/lib-runtime.sh" \
     "board/mazda-gen1/init/supervise.sh" \
@@ -279,7 +280,6 @@ check_deps() {
     "wl128x-fw5/wl128x-fw-5-sr.bin" \
     "cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin" \
     "cmu-bins/lib/firmware/TI128x_INIT.bts" \
-    "cmu-bins/lib/firmware/TIInit_10.6.15.bts" \
     "sdma-imx6q.bin" \
     "regulatory.db" \
     "regulatory.db.p7s"; do
@@ -412,6 +412,7 @@ docker run --rm \
 set -euo pipefail
 cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon -p greenlight-persist -p greenlight-recorder -p greenlight-boot
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlightd /preview/greenlightd-live
+cp -f target/armv7-unknown-linux-gnueabihf/release/glctl /preview/glctl
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-persist /preview/greenlight-persist
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-recorder /preview/greenlight-recorder
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-replay /preview/greenlight-replay
@@ -434,7 +435,7 @@ arm-linux-gnueabihf-g++ -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
   -o /preview/greenlight-h264-shm \
   -L/preview -l:libopenh264.so.7 -lpthread
 cp -f /preview/greenlight-h264-shm /preview/greenlight-vpu
-ls -lh /preview/greenlightd-live /preview/greenlight-persist /preview/greenlight-boot-gnu /preview/greenlight-vpu /preview/greenlight-recorder /preview/greenlight-replay
+ls -lh /preview/greenlightd-live /preview/glctl /preview/greenlight-persist /preview/greenlight-boot-gnu /preview/greenlight-vpu /preview/greenlight-recorder /preview/greenlight-replay
 '
 
 KEXEC_MOUNT_DIR="$REPO_DIR/board/mazda-gen1/kexec"
@@ -966,7 +967,7 @@ chmod 755 "$STAGE/bin/busybox"
 
 for app in sh ash ls cat echo printf date mount umount mkdir rm cp mv chmod chown ln sleep usleep \
            dmesg ps kill killall pidof grep head tail sed awk tr cut wc sort uniq sync dd hwclock \
-           timeout touch stat readlink basename dirname env mktemp test \
+           timeout touch stat readlink basename dirname env mktemp mkfifo test \
            ip ifconfig route ping udhcpd telnetd wget gunzip gzip zcat cpio httpd \
            uname devmem i2cdetect i2cget i2cset i2cdump poweroff reboot mknod df free top seq find strings xargs od; do
   ln -sf busybox "$STAGE/bin/$app"
@@ -1318,8 +1319,8 @@ cp -f /scratch/wl128x-fw5/wl128x-fw-5-sr.bin "$STAGE/lib/firmware/ti-connectivit
 cp -f /scratch/cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl1271-nvs.bin"
 ln -sf wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl128x-nvs.bin"
 cp -f /scratch/cmu-bins/lib/firmware/TI128x_INIT.bts "$STAGE/lib/firmware/ti-connectivity/TI128x_INIT.bts"
-cp -f /scratch/cmu-bins/lib/firmware/TIInit_10.6.15.bts "$STAGE/lib/firmware/ti-connectivity/TIInit_10.6.15.bts"
-for sym in TIInit_7.6.15.bts TIInit_7.2.31.bts TIInit_6.0.15.bts TIInit_11.8.32.bts; do
+# Use Mazda 2017 automotive TI128x_INIT.bts (TI_P6_15.113) for hci_ll TIInit_10.6.15.bts as well (#41 P0-1)
+for sym in TIInit_10.6.15.bts TIInit_7.6.15.bts TIInit_7.2.31.bts TIInit_6.0.15.bts TIInit_11.8.32.bts; do
   ln -sf TI128x_INIT.bts "$STAGE/lib/firmware/ti-connectivity/$sym"
 done
 cp -f /preview/vpu_fw_imx6q_311.bin "$STAGE/lib/firmware/vpu_fw_imx6q.bin"
@@ -1354,17 +1355,22 @@ chmod 644 "$STAGE/etc/greenlight/atod-calibration.json"
 mknod -m 600 "$STAGE/dev/console" c 5 1 2>/dev/null || true
 mknod -m 666 "$STAGE/dev/null" c 1 3 2>/dev/null || true
 
-rm -f "/preview/initramfs-${IMAGE_TAG}.cpio" "/preview/initramfs-${IMAGE_TAG}.cpio.gz" "/preview/initramfs-${IMAGE_TAG}.cpio.xz"
+rm -f "/preview/initramfs-${IMAGE_TAG}.cpio" "/preview/initramfs-${IMAGE_TAG}.cpio.gz" "/preview/initramfs-${IMAGE_TAG}.cpio.xz" "/tmp/initramfs-${IMAGE_TAG}.cpio"
 if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "none" ]; then
-  INITRAMFS_OUT="/preview/initramfs-${IMAGE_TAG}.cpio"
-  # Single-pass LZ4: leave embedded initramfs uncompressed so CONFIG_KERNEL_LZ4=y compresses once!
-  (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null > "$INITRAMFS_OUT")
+  # Single-pass LZ4: embed raw uncompressed .cpio into CONFIG_INITRAMFS_SOURCE so CONFIG_KERNEL_LZ4=y
+  # compresses ONCE, while emitting gzipped initramfs-*.cpio.gz (~18 MiB) for 63 MiB CMUBOOT (#41 P1-2)!
+  INITRAMFS_KERNEL_SRC="/tmp/initramfs-${IMAGE_TAG}.cpio"
+  INITRAMFS_OUT="/preview/initramfs-${IMAGE_TAG}.cpio.gz"
+  (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null > "$INITRAMFS_KERNEL_SRC")
+  gzip -9 -c "$INITRAMFS_KERNEL_SRC" > "$INITRAMFS_OUT"
 elif [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "xz" ]; then
   INITRAMFS_OUT="/preview/initramfs-${IMAGE_TAG}.cpio.xz"
+  INITRAMFS_KERNEL_SRC="$INITRAMFS_OUT"
   # Linux CONFIG_RD_XZ requires --check=crc32 (NOT default crc64); --arm enables ARM BCJ filter
   (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz --check=crc32 --arm --lzma2=dict=1MiB -6 > "$INITRAMFS_OUT")
 else
   INITRAMFS_OUT="/preview/initramfs-${IMAGE_TAG}.cpio.gz"
+  INITRAMFS_KERNEL_SRC="$INITRAMFS_OUT"
   (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "$INITRAMFS_OUT")
 fi
 ls -lh "$INITRAMFS_OUT"
@@ -1481,12 +1487,13 @@ ROOTFS_HYGIENE_PYEOF
 cp -f /gl/board/mazda-gen1/imx6q-mazda-cmu.dts /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts
 cd /build/linux
 
-# Idempotently apply fast-boot, zero-copy kexec, & TI BT BD_ADDR kernel patches (0005-0007) and fail-closed verify!
+# Idempotently apply fast-boot, zero-copy kexec, & TI BT patches (0005-0008) and fail-closed verify!
 # Note: GNU patch requires `-R -f` (--force) so unpatched trees return non-zero instead of prompting/flipping.
 for kpatch in \
   /gl/board/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch \
   /gl/board/mazda-gen1/patches/0006-arm-compressed-inplace-0x38000000.patch \
-  /gl/board/mazda-gen1/patches/0007-bluetooth-hci-ldisc-ti-set-bdaddr.patch; do
+  /gl/board/mazda-gen1/patches/0007-bluetooth-hci-ldisc-ti-set-bdaddr.patch \
+  /gl/board/mazda-gen1/patches/0008-bluetooth-hci-ll-fast-baud-fw-download.patch; do
   if patch -p1 -R -f --fuzz=0 --dry-run --silent < "$kpatch" >/dev/null 2>&1; then
     echo "Kernel patch already applied: $(basename "$kpatch")"
   else
@@ -1498,6 +1505,7 @@ grep -Fq "usleep_range(5000, 10000);" drivers/net/wireless/ti/wl12xx/main.c || {
 grep -Fq "#define WL1271_POWER_ON_SLEEP 80" drivers/net/wireless/ti/wlcore/wlcore_i.h || { echo "PATCH_GATE_VIOLATION: 0005 wlcore_i.h marker missing!" >&2; exit 1; }
 grep -Eq "cmp[[:space:]]+r0,[[:space:]]*#0x38000000" arch/arm/boot/compressed/head.S || { echo "PATCH_GATE_VIOLATION: 0006 head.S 0x38000000 marker missing!" >&2; exit 1; }
 grep -Fq "hci_ti_ldisc_set_bdaddr" drivers/bluetooth/hci_ldisc.c || { echo "PATCH_GATE_VIOLATION: 0007 hci_ldisc.c TI set_bdaddr marker missing!" >&2; exit 1; }
+grep -Fq "ll_write_bdaddr_raw" drivers/bluetooth/hci_ll.c || { echo "PATCH_GATE_VIOLATION: 0008 hci_ll.c fast-baud/bdaddr marker missing!" >&2; exit 1; }
 
 # Preserve any existing .config so a failed Kconfig gate never leaves a polluted .config behind.
 HAD_PRIOR_CONFIG=0
@@ -1518,7 +1526,7 @@ if [ ! -f .config ]; then
   make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- imx_v6_v7_defconfig
 fi
 scripts/kconfig/merge_config.sh -m .config /gl/board/mazda-gen1/kernel.fragment
-scripts/config --set-str CONFIG_INITRAMFS_SOURCE "$INITRAMFS_OUT"
+scripts/config --set-str CONFIG_INITRAMFS_SOURCE "$INITRAMFS_KERNEL_SRC"
 if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "xz" ]; then
   scripts/config --enable CONFIG_RD_XZ
   scripts/config --enable CONFIG_XZ_DEC_ARM
@@ -1570,6 +1578,15 @@ for caam_off in CONFIG_CRYPTO_DEV_FSL_CAAM_RNG_TEST CONFIG_CRYPTO_DEV_FSL_CAAM_C
   st=$(scripts/config --state "$caam_off")
   if [ "$st" != "n" ] && [ "$st" != "undef" ]; then
     echo "CAAM_KCONFIG_VIOLATION: $caam_off=$st (must be disabled to avoid boot self-test stalls!)" >&2
+    restore_kconfig_on_err
+    exit 1
+  fi
+done
+
+# TI WL1285Q serdev HCILL Cold-Boot BT Contract Gate (#41 P0-1)
+for bt_req in CONFIG_SERIAL_DEV_BUS CONFIG_SERIAL_DEV_CTRL_TTYPORT CONFIG_BT_HCIUART_SERDEV CONFIG_BT_HCIUART_LL; do
+  if [ "$(scripts/config --state "$bt_req")" != "y" ]; then
+    echo "BT_SERDEV_KCONFIG_VIOLATION: $bt_req must be y for cold-boot WL1285Q BT!" >&2
     restore_kconfig_on_err
     exit 1
   fi
@@ -1683,6 +1700,27 @@ if [ "$vault_reg" != "37ff2000 2000" ] || ! fdtget -p "$COMPILED_DTB" /reserved-
   echo "DTB_CONTRACT_VIOLATION: /reserved-memory/greenlight-vault@37ff2000 reg=\"$vault_reg\" or missing no-map!" >&2
   exit 1
 fi
+# Verify cold-boot TI WL1285Q serdev BT node & 32.768 kHz CKO1->CKIL SLOW_CLK assignment (#41 P0-1)
+bt_compat=$(fdtget -t s "$COMPILED_DTB" /soc/bus@2100000/serial@21f0000/bluetooth compatible 2>/dev/null || echo "<missing>")
+bt_speed=$(fdtget -t u "$COMPILED_DTB" /soc/bus@2100000/serial@21f0000/bluetooth max-speed 2>/dev/null || echo "<missing>")
+if [ "$bt_compat" != "ti,wl1285-st" ] || [ "$bt_speed" != "3000000" ]; then
+  echo "DTB_CONTRACT_VIOLATION: uart4/bluetooth compatible=\"$bt_compat\" max-speed=\"$bt_speed\" (expected ti,wl1285-st / 3000000)!" >&2
+  exit 1
+fi
+if fdtget -p "$COMPILED_DTB" /soc/bus@2100000/serial@21f0000/bluetooth 2>/dev/null | grep -Fx "clock-names" >/dev/null; then
+  echo "DTB_CONTRACT_VIOLATION: uart4/bluetooth must NOT bind ext_clock (shared with WL1285Q Wi-Fi SLOW_CLK)!" >&2
+  exit 1
+fi
+ccm_clks=$(fdtget -t u "$COMPILED_DTB" /soc/bus@2000000/clock-controller@20c4000 assigned-clocks 2>/dev/null || echo "<missing>")
+ccm_parents=$(fdtget -t u "$COMPILED_DTB" /soc/bus@2000000/clock-controller@20c4000 assigned-clock-parents 2>/dev/null || echo "<missing>")
+case " $ccm_clks " in
+  *" 57 "*" 201 "*) ;;
+  *) echo "DTB_CONTRACT_VIOLATION: CCM assigned-clocks=\"$ccm_clks\" missing CKO1_SEL(57) & CKO(201)!" >&2; exit 1 ;;
+esac
+case " $ccm_parents " in
+  *" 1 "*" 169 "*) ;;
+  *) echo "DTB_CONTRACT_VIOLATION: CCM assigned-clock-parents=\"$ccm_parents\" missing CKIL(1) & CKO1(169)!" >&2; exit 1 ;;
+esac
 cp -f /build/linux/arch/arm/boot/zImage "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}"
 cp -f /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb "/preview/imx6q-mazda-cmu.dtb"
 

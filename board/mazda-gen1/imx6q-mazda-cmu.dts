@@ -175,12 +175,19 @@
 	status = "okay";
 };
 
-/* UART4 (0x021f0000): TI WL1285Q Bluetooth HCI (/dev/ttymxc3, 3 Mbps H4/LL) */
+/* UART4 (0x021f0000): TI WL1285Q Bluetooth HCI (serdev HCILL, 115200 -> 3 Mbps FW upload, GPIO4_IO16 BT_EN).
+ * Do NOT pass ext_clock (CKO) here: CKO is shared with WL1285Q Wi-Fi SLOW_CLK and kept on cko1 (32.768 kHz) via &clks. */
 &uart4 {
 	/delete-property/ dmas;
 	/delete-property/ dma-names;
 	uart-has-rtscts;
 	status = "okay";
+
+	bluetooth {
+		compatible = "ti,wl1285-st";
+		enable-gpios = <&gpio4 16 GPIO_ACTIVE_HIGH>; /* GPIO4_IO16 = GPIO 112 (DO_BT_EN) */
+		max-speed = <3000000>;
+	};
 };
 
 /* UART5 (0x021f4000, GIC IRQ 62): TAU RS-485 link (/dev/ttymxc4, 500 kbps 8N1 read-only jciTds/SDLP).
@@ -259,10 +266,16 @@
 	status = "okay";
 };
 
-/* Keep LDB_DI0_SEL parented to PLL5 video PLL for exact 33.333 MHz LVDS pixel clock */
+/* Keep LDB_DI0_SEL parented to PLL5 video PLL (33.333 MHz LVDS) and keep CKO parented
+ * to CKO1 -> CKIL (32.768 kHz SLOW_CLK for WL1285Q Wi-Fi/BT; prevents clk-imx6q.c from
+ * reparenting CCM_CCOSR bit 8 to CKO2 12 MHz which hangs WL1285Q BT ROM on cold reset). */
 &clks {
-	assigned-clocks = <&clks IMX6QDL_CLK_LDB_DI0_SEL>;
-	assigned-clock-parents = <&clks IMX6QDL_CLK_PLL5_VIDEO_DIV>;
+	assigned-clocks = <&clks IMX6QDL_CLK_LDB_DI0_SEL>,
+			  <&clks IMX6QDL_CLK_CKO1_SEL>,
+			  <&clks IMX6QDL_CLK_CKO>;
+	assigned-clock-parents = <&clks IMX6QDL_CLK_PLL5_VIDEO_DIV>,
+				 <&clks IMX6QDL_CLK_CKIL>,
+				 <&clks IMX6QDL_CLK_CKO1>;
 };
 
 /* LVDS Display Bridge channel 0 -> Mazda 7" 24-bit SPWG panel (imx-drm KMS) */
