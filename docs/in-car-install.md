@@ -25,8 +25,10 @@ Choose the **one-time** setup path that matches your Mazda Connect firmware:
    ```sh
    sh /tmp/greenlight-bootstrap/greenlight-bootstrap.sh install
    sh /tmp/greenlight-bootstrap/greenlight-bootstrap.sh verify
+   sh /tmp/greenlight-bootstrap/greenlight-bootstrap.sh status
    ```
-   - **Automatic Open Connect co-residency:** If Open Connect is already installed and already dispatches `greenlight-boot`, `install` detects it and **defers cleanly without modifying Open Connect** — just insert your Greenlight SD card and drive! If Open Connect is installed without `greenlight-boot` dispatch, `install` inserts only an isolated `# BEGIN GREENLIGHT BOOTSTRAP` block in `/jci/scripts/stage_1.sh` (using the shared `/tmp/.greenlight-boot-state` single-invocation guard) and never overwrites or clobbers Open Connect.
+   - **Automatic Open Connect co-residency:** If Open Connect is already installed and already dispatches `greenlight-boot`, `install` detects it and **defers cleanly without modifying Open Connect** — just insert your Greenlight SD card and drive! If Open Connect is installed without `greenlight-boot` dispatch, `install` inserts only an isolated `# BEGIN GREENLIGHT BOOTSTRAP` block in `/jci/scripts/stage_1.sh` (using the shared `/tmp/.greenlight-boot-state` single-invocation guard and atomic single-instance lock) and never overwrites or clobbers Open Connect.
+   - **Verified Stock `74.00.324A` BusyBox compatibility & detached 0 ms stock boot:** `greenlight-bootstrap.sh` uses portable POSIX `awk`/`dd` checks compatible with stock Linux `3.0.35` BusyBox (so `verify`, `status`, idempotent re-install / hook refresh, and `uninstall` all work reliably on-device). The installed `stage_1.sh` block launches `/jci/scripts/greenlight-bootstrap-hook.sh` detached via `setsid ... &` (`0 ms` delay to stock Mazda Connect boot when no Greenlight SD card is inserted), while waiting up to `25 s` (`GL_HOOK_WAIT_S=25`, clamped to `60 s`) for the `0424:4040` USB SD reader to enumerate (`/dev/sda1` typically appears at `T=17.9–23.4 s` after stock `stage_1.sh` runs). Re-running `install` cleanly upgrades older synchronous hook blocks or refreshes an outdated hook script without duplicating markers.
 
 3. **Path 3 — Bone-Stock `v70` / `v74` Without Open Connect (Guided One-Time Serial Install):**
    Stock `v70` / `v74` locked factory USB `tweaks.sh` autorun (there is no non-exploit OEM USB/SD auto-exec on `v70`/`v74`). Use our guided host helper to stage `greenlight-bootstrap/` + `SHA256SUMS` onto a FAT32 USB drive and print the exact 3.3 V TTL UART (`115200 8N1`) steps:
@@ -93,6 +95,33 @@ Once your SD card already has the 4 partitions, you can update `p1` (`CMUBOOT`) 
 
 `--target-dir` pre-stages and validates all payloads, `cmu-boot.toml`, `--carrier-bin` ELF ABI, and idle + FMVSS 111 Reverse dry-runs in a temp directory *before* mutating the target, installs `/greenlight-boot` atomically with `fsync`, and enforces strict Zero-Brick host guards (rejecting symlinks, system paths like `/etc`/`/private/etc`/`/System`/`/jci`/`/tmp/mnt/data_persist`, and internal flash/eMMC mounts on Linux).
 
+### Packaging Verified Release Bundles (`scripts/release-v1.sh`)
+
+Greenlight OS enforces strict **GPL-3.0 public-vs-local blob separation** via `scripts/release-v1.sh`:
+
+```bash
+# 1. Public GitHub Release bundle (100% open-source, ZERO proprietary firmware blobs):
+./scripts/release-v1.sh \
+  --public-release \
+  --version v1.0.0 \
+  --out-dir ./dist/release-v1.0.0 \
+  --build-carrier
+
+# 2. Local user-owned SD bundle (includes runnable 4-partition SD .img — NEVER redistribute):
+./scripts/release-v1.sh \
+  --local-sd-bundle \
+  --version v1.0.0 \
+  --artifact-dir ./dist \
+  --out-dir ./dist/local-v1.0.0 \
+  --build-carrier
+
+# 3. Offline verification of any release directory (defaults to strict --public-release rules):
+./scripts/release-v1.sh --verify-only ./dist/release-v1.0.0 --public-release
+```
+
+- `--public-release` packages deterministic `.tar.gz`/`.zip` archives for the pre-`59.00.502` USB bootstrapper & uninstaller, guided `v70`/`v74` serial bootstrap bundle, static ARMv7 musl `greenlight-boot` carrier binary, host SD-card packing toolkit, `RELEASE-MANIFEST.json`, and `SHA256SUMS`. It **fails closed** if any proprietary firmware blob, disk `.img`, kernel/initramfs payload, symlink, traversal entry, or private path/hostname is detected in the output or inside any archive.
+- `--local-sd-bundle` additionally packs and verifies the full 4-partition `greenlight-sd-<ver>.img` using your locally built artifacts and writes a mandatory `LOCAL-USER-BUILD-DO-NOT-REDISTRIBUTE.txt` guard marker (unconditionally rejected by `--verify-only --public-release`).
+
 ---
 
 ## 3. Flash the Verified Image to Your SD Card
@@ -136,8 +165,9 @@ sync
 1. **Ignition OFF** (car parked, cabin quiet).
 2. Insert the flashed SD card into the Mazda Connect center-console SD slot until it clicks.
 3. Turn ignition to **ACC ON** (keep gear selector in **Park / Neutral**):
-   - Stock Mazda carrier runs `/mnt/cmuboot/greenlight-boot boot --boot-dir /mnt/cmuboot`.
-   - `greenlight-boot` verifies all 4 SHA-256 hashes, atomically decrements & `fsync`s `cmu-boot.state`, quiesces stock `/tmp/mnt/data_persist` read-only, stages the verified kernel/DTB/initramfs (`.cpio.xz` or `.cpio.gz`) into DDR3 via `/dev/mem` and loads the ~5.1 KiB `oc_kexec_jump.ko` (or legacy embedded module), handing off cleanly to mainline Linux 7 + Greenlight OS (~8.9 s cold boot).
+   - On stock `74.00.324A`, `stage_1.sh` launches `greenlight-bootstrap-hook.sh` asynchronously (`0 ms` stock boot delay) and catches the `0424:4040` USB SD reader immediately upon enumeration (`T=17.9–23.4 s`), invoking `/tmp/greenlight-boot.run.<pid> boot --boot-dir <CMUBOOT> --quiesce-mount <CMUBOOT>` (staged into a `0700` `/tmp` file when `CMUBOOT` is mounted `noexec`).
+   - `greenlight-boot` verifies all 4 SHA-256 hashes, atomically decrements & `fsync`s `cmu-boot.state`, locks `CMUBOOT` strictly read-only (`MS_REMOUNT | MS_RDONLY`, with atomic rollback on failure), and quiesces stock `/tmp/mnt/data_persist` cleanly — tolerating `EBUSY` when stock `sm_svclauncher` already holds `reflash.log` open by flushing via `FIFREEZE` (when supported, paired with `FITHAW` on fall-through/rollback) + double `sync()`, while still failing closed on non-`EBUSY` errors.
+   - It then streams the verified `zImage+dtb` payload (supporting `.cpio.xz` or `.cpio.gz` initramfs up to 64 MiB) into DDR3 via `/dev/mem` with readback FNV-1a + SHA-256 verification and loads the ~5.1 KiB `oc_kexec_jump.ko`, handing off cleanly to mainline Linux 7 + Greenlight OS (~8.9 s Linux 7 cold boot after handoff).
    - **Automatic healthy-boot settle (`greenlight-boot settle`):** Once `greenlightd` verifies live DRM/KMS scanout, Renesas VIP SPI heartbeats, and `DO_WDI` kicks, `/etc/greenlight/init/settle-boot.sh` briefly mounts `CMUBOOT` RW, runs `greenlight-boot settle --boot-dir /mnt/cmuboot` to reset `cmu-boot.state` back to `status = "settled"`, syncs, and immediately unmounts `CMUBOOT`. If a broken image fails to become healthy twice in a row, Layer 3 automatically falls back to stock Mazda Connect on Boot 3.
 4. Verify **FMVSS 111 backup camera** immediately by shifting into Reverse — full-screen camera must appear instantaneously with zero lag.
 

@@ -850,5 +850,19 @@ mod.verify_kexec_mode_consistency(doc3, ok_staged)
 PY
 echo "  [PASS] Stale pre-#18 host binary & decoupled oc_kexec_jump + embedded mismatch rejected cleanly"
 
+echo "=== [Test 17] P2-2: CARGO_TARGET_DIR honored when resolving prebuilt host greenlight-boot ==="
+CUSTOM_TARGET="${WORK}/custom-cargo-target"
+mkdir -p "${CUSTOM_TARGET}/debug"
+cp -p "$HOST_GL_BOOT" "${CUSTOM_TARGET}/debug/greenlight-boot"
+touch "${CUSTOM_TARGET}/debug/greenlight-boot"
+CUSTOM_SIM="${WORK}/custom-target-cmuboot"
+mkdir -p "$CUSTOM_SIM"
+CARGO_TARGET_DIR="$CUSTOM_TARGET" "$PACKER" \
+  --artifact-dir "$ART_DIR" \
+  --target-dir "$CUSTOM_SIM" \
+  --no-carrier-bin >/dev/null
+grep -Fq 'kexec_mode = "staged"' "${CUSTOM_SIM}/cmu-boot.toml" || { echo "FAIL: CARGO_TARGET_DIR pack missing staged kexec_mode!" >&2; exit 1; }
+echo "  [PASS] CARGO_TARGET_DIR honored cleanly for host greenlight-boot resolution"
+
 echo "-------------------------------------------------------------------"
-echo "ALL_SD_PACKER_TESTS_PASSED (16/16)"
+echo "ALL_SD_PACKER_TESTS_PASSED (17/17)"

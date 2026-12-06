@@ -174,6 +174,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 resolve_host_greenlight_boot() {
+  local cargo_out="${CARGO_TARGET_DIR:-${REPO_DIR}/target}"
   if [[ -n "$GREENLIGHT_BOOT_BIN" ]]; then
     if [[ ! -x "$GREENLIGHT_BOOT_BIN" ]]; then
       echo "error: --greenlight-boot-bin is not executable: $GREENLIGHT_BOOT_BIN" >&2
@@ -187,8 +188,8 @@ resolve_host_greenlight_boot() {
   fi
   local cand stale_file
   for cand in \
-    "${REPO_DIR}/target/release/greenlight-boot" \
-    "${REPO_DIR}/target/debug/greenlight-boot"; do
+    "${cargo_out}/release/greenlight-boot" \
+    "${cargo_out}/debug/greenlight-boot"; do
     if [[ -x "$cand" ]]; then
       if ! "$cand" --help 2>&1 | grep -q -- "--kexec-mode"; then
         echo "  [INFO] Ignoring pre-#18 host binary (missing --kexec-mode): $cand" >&2
@@ -215,7 +216,7 @@ resolve_host_greenlight_boot() {
   fi
   echo "Building host greenlight-boot CLI..."
   cargo build --manifest-path "${REPO_DIR}/Cargo.toml" -p greenlight-boot --quiet
-  GREENLIGHT_BOOT_BIN="${REPO_DIR}/target/debug/greenlight-boot"
+  GREENLIGHT_BOOT_BIN="${cargo_out}/debug/greenlight-boot"
 }
 
 validate_safe_target_dir() {
@@ -338,15 +339,20 @@ if [[ -n "$VERIFY_ONLY" ]]; then
 fi
 
 # ── Resolve optional ARMv7 static carrier binary ─────────────────────────────
+CARGO_OUT_DIR="${CARGO_TARGET_DIR:-${REPO_DIR}/target}"
 if [[ "$BUILD_CARRIER" -eq 1 && "$NO_CARRIER_BIN" -eq 0 ]]; then
-  if ! command -v cargo >/dev/null 2>&1 && [[ -x "/opt/homebrew/opt/rustup/bin/cargo" ]]; then
-    export PATH="/opt/homebrew/opt/rustup/bin:${PATH}"
+  if ! command -v cargo >/dev/null 2>&1; then
+    if [[ -x "/opt/homebrew/opt/rustup/bin/cargo" ]]; then
+      export PATH="/opt/homebrew/opt/rustup/bin:${PATH}"
+    elif [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+      export PATH="${HOME}/.cargo/bin:${PATH}"
+    fi
   fi
   echo "Building static ARMv7 musl carrier greenlight-boot (Linux 3.0.35 compatible)..."
   cargo build --manifest-path "${REPO_DIR}/Cargo.toml" --release --target armv7-unknown-linux-musleabihf -p greenlight-boot
-  CARRIER_BIN="${REPO_DIR}/target/armv7-unknown-linux-musleabihf/release/greenlight-boot"
+  CARRIER_BIN="${CARGO_OUT_DIR}/armv7-unknown-linux-musleabihf/release/greenlight-boot"
 elif [[ -z "$CARRIER_BIN" && "$NO_CARRIER_BIN" -eq 0 ]]; then
-  DEFAULT_CARRIER="${REPO_DIR}/target/armv7-unknown-linux-musleabihf/release/greenlight-boot"
+  DEFAULT_CARRIER="${CARGO_OUT_DIR}/armv7-unknown-linux-musleabihf/release/greenlight-boot"
   if [[ -f "$DEFAULT_CARRIER" ]]; then
     CARRIER_BIN="$DEFAULT_CARRIER"
   fi

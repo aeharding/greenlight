@@ -318,6 +318,18 @@ assert_contains "$OUT_UP_VER" "VERIFY_OK" "Catch #2: verify passes after sync->a
 OUT_IDEM="$(sh "$CLI" install --root "$ROOT_STOCK")"
 assert_contains "$OUT_IDEM" "ALREADY_INSTALLED" "Re-running install is idempotent"
 
+# P2-1: Outdated/modified hook content with async marker already present refreshes HOOK_DST via cmp -s!
+printf '#!/bin/sh\n# older hook\nexit 0\n' > "$ROOT_STOCK/jci/scripts/greenlight-bootstrap-hook.sh"
+chmod 755 "$ROOT_STOCK/jci/scripts/greenlight-bootstrap-hook.sh"
+OUT_HUP="$(sh "$CLI" install --root "$ROOT_STOCK")"
+assert_contains "$OUT_HUP" "GREENLIGHT_BOOTSTRAP_HOOK_UPDATED" "P2-1: modified HOOK_DST refreshes cleanly when async marker already present"
+if cmp -s "$HOOK" "$ROOT_STOCK/jci/scripts/greenlight-bootstrap-hook.sh" \
+    && [ "$(grep -Fc '# BEGIN GREENLIGHT BOOTSTRAP' "$ROOT_STOCK/jci/scripts/stage_1.sh")" -eq 1 ]; then
+    pass "P2-1: hook refresh matched HOOK_SRC without duplicating marker block"
+else
+    fail "P2-1: hook refresh failed or duplicated marker block"
+fi
+
 # P2-3: Removing HOOK_DST while marker exists triggers self-heal repair instead of false ALREADY_INSTALLED
 rm -f "$ROOT_STOCK/jci/scripts/greenlight-bootstrap-hook.sh"
 OUT_HEAL="$(sh "$CLI" install --root "$ROOT_STOCK")"

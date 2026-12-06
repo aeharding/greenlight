@@ -450,12 +450,17 @@ cmd_install() {
             echo "GREENLIGHT_BOOTSTRAP_UPGRADED: migrated $STAGE1 hook to async detached launch & refreshed $HOOK_DST"
             exit 0
         fi
-        # P2-3: Only report ALREADY_INSTALLED if HOOK_DST is healthy (+x regular non-symlink, valid sh)
+        # P2-3 & P2-1: Report ALREADY_INSTALLED only if HOOK_DST is healthy (+x regular non-symlink,
+        # valid sh) AND byte-identical to HOOK_SRC; otherwise atomically refresh/repair HOOK_DST!
+        hook_healthy=0
         if [ -f "$HOOK_DST" ] && [ ! -L "$HOOK_DST" ] && [ -x "$HOOK_DST" ] && sh -n "$HOOK_DST" 2>/dev/null; then
-            echo "ALREADY_INSTALLED: $STAGE1 already contains greenlight-bootstrap hook (no changes made)"
-            exit 0
+            hook_healthy=1
+            if cmp -s "$HOOK_SRC" "$HOOK_DST" 2>/dev/null; then
+                echo "ALREADY_INSTALLED: $STAGE1 already contains greenlight-bootstrap hook (no changes made)"
+                exit 0
+            fi
         fi
-        # Self-heal missing/non-+x/corrupt hook script without duplicating the marker block!
+        # Refresh outdated or self-heal missing/non-+x/corrupt hook script without duplicating marker block!
         trap cleanup_rw EXIT TERM INT HUP
         if [ "$DO_REMOUNT" -eq 1 ]; then
             mount -o remount,rw /
@@ -469,7 +474,11 @@ cmd_install() {
         TMP_HOOK=""
         sync
         cleanup_rw
-        echo "GREENLIGHT_BOOTSTRAP_REPAIRED: restored $HOOK_DST (marker already present in $STAGE1)"
+        if [ "$hook_healthy" -eq 1 ]; then
+            echo "GREENLIGHT_BOOTSTRAP_HOOK_UPDATED: refreshed $HOOK_DST (async marker already present in $STAGE1)"
+        else
+            echo "GREENLIGHT_BOOTSTRAP_REPAIRED: restored $HOOK_DST (marker already present in $STAGE1)"
+        fi
         exit 0
     fi
 
