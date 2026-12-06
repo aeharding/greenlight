@@ -46,6 +46,11 @@ pub fn mazda_gen1_capabilities() -> HalCapabilities {
     }
 }
 
+/// Hard cap on pending `MazdaGen1Hal` outbound VIP SPI frames (matches `VipLinkState::enqueue`).
+const MAX_VIP_OUTBOX: usize = 64;
+/// Hard cap on pending `MazdaGen1Hal` HAL events for un-polled callers (P2-3).
+const MAX_HAL_EVENTS: usize = 128;
+
 /// Integrated Mazda Gen-1 board HAL combining Audio/DSP polite ducking, dual-bus FM/RDS tuner,
 /// Day/Night smooth LVDS backlight ramp, smart Commander/SWC hard-key decoding, and VIP SPI outbox.
 pub struct MazdaGen1Hal<A: AudioHardware = MockAudioHardware, B: BacklightSink = MockBacklightSink>
@@ -117,6 +122,20 @@ impl<A: AudioHardware, B: BacklightSink> MazdaGen1Hal<A, B> {
     pub fn pop_vip_tx(&mut self) -> Option<VipMessage> {
         self.vip_outbox.pop_front()
     }
+
+    fn push_vip_tx(&mut self, msg: VipMessage) {
+        if self.vip_outbox.len() >= MAX_VIP_OUTBOX {
+            self.vip_outbox.pop_front();
+        }
+        self.vip_outbox.push_back(msg);
+    }
+
+    fn push_event(&mut self, ev: CarEvent) {
+        if self.events.len() >= MAX_HAL_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(ev);
+    }
 }
 
 impl<A: AudioHardware, B: BacklightSink> CarHal for MazdaGen1Hal<A, B> {
@@ -137,12 +156,10 @@ impl<A: AudioHardware, B: BacklightSink> CarHal for MazdaGen1Hal<A, B> {
                             .into(),
                     ));
                 }
-                self.vip_outbox
-                    .push_back(VipMessage::ascii_bool(MSG_POWER_HOLD, hold));
+                self.push_vip_tx(VipMessage::ascii_bool(MSG_POWER_HOLD, hold));
             }
             CarCommand::Power(PowerCommand::SignalNormalMode) => {
-                self.vip_outbox
-                    .push_back(VipMessage::ascii_bool(MSG_MAP_NORMAL_MODE, true));
+                self.push_vip_tx(VipMessage::ascii_bool(MSG_MAP_NORMAL_MODE, true));
             }
             CarCommand::Power(PowerCommand::SignalPowerdownReady) => {
                 if self.is_reverse_active() {
@@ -150,26 +167,21 @@ impl<A: AudioHardware, B: BacklightSink> CarHal for MazdaGen1Hal<A, B> {
                         "FMVSS 111: powerdown inhibited while hardware Reverse is engaged".into(),
                     ));
                 }
-                self.vip_outbox
-                    .push_back(VipMessage::ascii_bool(MSG_MAP_NORMAL_MODE, false));
-                self.vip_outbox
-                    .push_back(VipMessage::ascii_bool(MSG_MAP_POWERDOWN_READY, true));
-                self.vip_outbox
-                    .push_back(VipMessage::ascii_bool(MSG_POWER_HOLD, false));
+                self.push_vip_tx(VipMessage::ascii_bool(MSG_MAP_NORMAL_MODE, false));
+                self.push_vip_tx(VipMessage::ascii_bool(MSG_MAP_POWERDOWN_READY, true));
+                self.push_vip_tx(VipMessage::ascii_bool(MSG_POWER_HOLD, false));
             }
             CarCommand::Camera(CameraCommand::SetCameraPower { enabled }) => {
-                self.vip_outbox
-                    .push_back(VipMessage::ascii_bool(MSG_CAM_PWR_EN, enabled));
+                self.push_vip_tx(VipMessage::ascii_bool(MSG_CAM_PWR_EN, enabled));
             }
             CarCommand::Camera(CameraCommand::SetTestPattern { .. }) => {}
             CarCommand::Hud(_) => {}
             CarCommand::Audio(audio_cmd) => {
                 if let AudioCommand::SetMicPower { enabled } = audio_cmd {
-                    self.vip_outbox
-                        .push_back(VipMessage::ascii_bool(MSG_MIC_PWR_EN, enabled));
+                    self.push_vip_tx(VipMessage::ascii_bool(MSG_MIC_PWR_EN, enabled));
                 }
                 if let Some(ev) = self.audio.handle_command(audio_cmd, self.now_ms)? {
-                    self.events.push_back(ev);
+                    self.push_event(ev);
                 }
             }
             CarCommand::Tuner(tuner_cmd) => {
@@ -189,12 +201,12 @@ impl<A: AudioHardware, B: BacklightSink> CarHal for MazdaGen1Hal<A, B> {
                 let (vip_msg, ev) = self.tuner.handle_command(tuner_cmd);
                 if self.vip_radio_tx_enabled {
                     if let Some(sw) = band_switch_msg {
-                        self.vip_outbox.push_back(sw);
+                        self.push_vip_tx(sw);
                     }
-                    self.vip_outbox.push_back(vip_msg);
+                    self.push_vip_tx(vip_msg);
                 }
                 if let Some(e) = ev {
-                    self.events.push_back(e);
+                    self.push_event(e);
                 }
             }
             CarCommand::Display(DisplayCommand::SetBrightness { level }) => {
@@ -204,12 +216,10 @@ impl<A: AudioHardware, B: BacklightSink> CarHal for MazdaGen1Hal<A, B> {
                 let _ = self
                     .backlight
                     .set_manual_night_override(Some(enabled), self.now_ms)?;
-                self.events.push_back(CarEvent::Vehicle(
-                    VehicleEvent::IlluminationChanged {
-                        night_mode: enabled,
-                        dimmer_level: if enabled { 30 } else { 100 },
-                    },
-                ));
+                self.push_event(CarEvent::Vehicle(VehicleEvent::IlluminationChanged {
+                    night_mode: enabled,
+                    dimmer_level: if enabled { 30 } else { 100 },
+                }));
             }
             CarCommand::VehicleSetting(_) => {}
         }
@@ -323,5 +333,20 @@ mod tests {
         assert_eq!(hal.pop_vip_tx().unwrap().msg_id, MSG_MAP_NORMAL_MODE);
         assert_eq!(hal.pop_vip_tx().unwrap().msg_id, MSG_MAP_POWERDOWN_READY);
         assert_eq!(hal.pop_vip_tx().unwrap().msg_id, MSG_POWER_HOLD);
+    }
+
+    #[test]
+    fn p2_3_hal_outbox_and_event_queues_stay_strictly_bounded() {
+        let mut hal = MazdaGen1Hal::new();
+        hal.set_vip_radio_tx_enabled(true);
+        for i in 0..200u32 {
+            hal.send_command(CarCommand::Tuner(TunerCommand::SetFrequency {
+                band: TunerBand::Fm,
+                freq_khz: 87_700 + (i % 100) * 200,
+            }))
+            .unwrap();
+        }
+        assert_eq!(hal.vip_outbox.len(), MAX_VIP_OUTBOX);
+        assert_eq!(hal.events.len(), MAX_HAL_EVENTS);
     }
 }

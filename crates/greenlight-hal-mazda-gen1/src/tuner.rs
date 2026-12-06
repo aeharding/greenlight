@@ -326,11 +326,15 @@ pub fn encode_tune_cmd(band: TunerBand, freq_khz: u32) -> VipMessage {
 
 /// Encode a verified Mazda v74 relative manual step tune (`MSG_RADIO_TUNE_SEEK = 0x0192`, len 3):
 /// `[0xA0, 0x01, steps]` (Up) or `[0xA0, 0x02, steps.wrapping_neg()]` (Down) (`libjcimod_radio.so @ 0x163c8`).
+///
+/// `steps` is clamped to `1..=127` so signed two's-complement negation never wraps into the opposite
+/// direction or encodes a zero-step no-op (P2-2).
 pub fn encode_step_tune_cmd(up: bool, steps: u8) -> VipMessage {
+    let clamped = steps.clamp(1, 127);
     let (sub_cmd, encoded_steps) = if up {
-        (SUBCMD_TUNE_UP, steps)
+        (SUBCMD_TUNE_UP, clamped)
     } else {
-        (SUBCMD_TUNE_DOWN, steps.wrapping_neg())
+        (SUBCMD_TUNE_DOWN, clamped.wrapping_neg())
     };
     VipMessage {
         msg_id: MSG_RADIO_TUNE_SEEK,
@@ -1579,6 +1583,7 @@ impl BenchRdsSimulator {
 pub struct FmTunerController {
     band: TunerBand,
     freq_khz: u32,
+    pending_band_freq: bool,
     stereo: bool,
     signal_strength: u8,
     seeking: bool,
@@ -1623,6 +1628,7 @@ impl FmTunerController {
         Self {
             band,
             freq_khz,
+            pending_band_freq: false,
             stereo: false,
             signal_strength: 0,
             seeking: false,
@@ -1673,6 +1679,7 @@ impl FmTunerController {
         }
         self.band = band;
         self.freq_khz = snapped;
+        self.pending_band_freq = false;
         self.seeking = false;
         self.sync_active_preset();
         (encode_tune_cmd(band, snapped), self.tuned_event())
@@ -1711,6 +1718,7 @@ impl FmTunerController {
                 TunerBand::Fm => 89_900,
                 TunerBand::Am => AM_MIN_KHZ,
             };
+            self.pending_band_freq = false;
             self.rds_parser.reset_station();
             self.stereo = false;
             self.seeking = false;
@@ -1775,21 +1783,40 @@ impl FmTunerController {
                     None => None,
                 };
                 let band_changed = self.band != next_band;
-                let next_freq = resolved_freq.unwrap_or(if band_changed {
-                    match next_band {
-                        TunerBand::Fm => FM_MIN_KHZ,
-                        TunerBand::Am => AM_MIN_KHZ,
-                    }
-                } else {
-                    self.freq_khz
-                });
-                let station_changed = band_changed || self.freq_khz != next_freq;
-                if station_changed {
+                if band_changed {
+                    self.band = next_band;
                     self.rds_parser.reset_station();
                     self.stereo = false;
+                    self.active_preset = None;
+                    if resolved_freq.is_none() {
+                        // P2-1: hold off emitting a synthetic FM_MIN/AM_MIN frequency on a
+                        // band-only 0x0198 transition until the follow-up freq_step arrives.
+                        self.pending_band_freq = true;
+                        if let Some(mode) = psn.mode {
+                            self.seeking = is_radio_mode_seeking_or_scanning(mode);
+                        }
+                        if psn.has_ps_field {
+                            self.rds_parser.metadata_mut().ps_name = psn.ps_name;
+                        }
+                        return None;
+                    }
                 }
-                self.band = next_band;
-                self.freq_khz = next_freq;
+                if let Some(next_freq) = resolved_freq {
+                    if !band_changed && self.freq_khz != next_freq {
+                        self.rds_parser.reset_station();
+                        self.stereo = false;
+                    }
+                    self.freq_khz = next_freq;
+                    self.pending_band_freq = false;
+                } else if self.pending_band_freq {
+                    if let Some(mode) = psn.mode {
+                        self.seeking = is_radio_mode_seeking_or_scanning(mode);
+                    }
+                    if psn.has_ps_field {
+                        self.rds_parser.metadata_mut().ps_name = psn.ps_name;
+                    }
+                    return None;
+                }
                 if let Some(mode) = psn.mode {
                     self.seeking = is_radio_mode_seeking_or_scanning(mode);
                 }
@@ -1804,7 +1831,7 @@ impl FmTunerController {
                     let changed = self.stereo != stereo;
                     self.stereo = stereo;
                     self.rds_parser.metadata_mut().stereo = stereo;
-                    if changed {
+                    if changed && !self.pending_band_freq {
                         return Some(self.tuned_event());
                     }
                 }
@@ -1830,7 +1857,7 @@ impl FmTunerController {
                 if let Some(pi) = rds.pi_code {
                     meta.pi_code = if pi != 0 { Some(pi) } else { None };
                 }
-                if *meta != before {
+                if *meta != before && !self.pending_band_freq {
                     Some(self.tuned_event())
                 } else {
                     None
@@ -1840,7 +1867,7 @@ impl FmTunerController {
                 let strength = metrics.electric_strength.min(100);
                 let changed = self.signal_strength != strength;
                 self.signal_strength = strength;
-                if changed {
+                if changed && !self.pending_band_freq {
                     Some(self.tuned_event())
                 } else {
                     None
@@ -1904,7 +1931,7 @@ pub mod linux {
     use std::fs::{File, OpenOptions};
     use std::io::{ErrorKind, Read};
     use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::io::{AsRawFd, RawFd};
     use std::path::Path;
 
     /// Ensure `DO_RS485_BUF_EN` (`GPIO4_IO06` = `gpio-102`) is driven LOW (`0`) so the
@@ -1939,11 +1966,21 @@ pub mod linux {
         baud: u32,
     }
 
+    impl AsRawFd for Rs485TdsPort {
+        fn as_raw_fd(&self) -> RawFd {
+            self.file.as_raw_fd()
+        }
+    }
+
     impl Rs485TdsPort {
         /// Open Mazda Gen-1 `UART5` (`/dev/ttymxc4`) read-only at verified `500_000` bps (`B500000`),
-        /// best-effort asserting `DO_RS485_BUF_EN` (`gpio-102`) LOW for receive mode.
+        /// asserting `DO_RS485_BUF_EN` (`gpio-102`) LOW for receive mode (logging a warning if sysfs fails).
         pub fn open_default() -> Result<Self, HalError> {
-            let _ = ensure_rs485_receive_mode(RS485_BUF_EN_GPIO);
+            if let Err(e) = ensure_rs485_receive_mode(RS485_BUF_EN_GPIO) {
+                eprintln!(
+                    "WARN: RS-485 failed to force DO_RS485_BUF_EN gpio-{RS485_BUF_EN_GPIO} LOW (RX mode): {e}"
+                );
+            }
             Self::open_with_baud(RS485_UART_DEV, RS485_BAUD)
         }
 
@@ -1952,14 +1989,14 @@ pub mod linux {
             Self::open_with_baud(dev, RS485_BAUD)
         }
 
-        /// Open `dev` read-only (`O_RDONLY | O_NONBLOCK | O_NOCTTY`) at an explicit baud rate.
+        /// Open `dev` read-only (`O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC`) at an explicit baud rate.
         pub fn open_with_baud(dev: &str, baud: u32) -> Result<Self, HalError> {
             let speed = baud_to_speed_t(baud)?;
             // Stock `sdlp_serial_if.c:310` opens UART5 strictly read-only (`O_RDONLY`) so the CMU
             // never drives the shared RS-485 bus while TAU transmits SDLP/RDS data.
             let file = OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
                 .open(dev)
                 .map_err(|e| HalError(format!("open RS-485 {dev}: {e}")))?;
 
@@ -1992,6 +2029,22 @@ pub mod linux {
                             std::io::Error::last_os_error()
                         )));
                     }
+                    // Per termios(3), tcsetattr() succeeds even on partial baud fallback;
+                    // read back tcgetattr() and fail closed if the requested baud did not stick (P1-2).
+                    let mut actual: libc::termios = std::mem::zeroed();
+                    if libc::tcgetattr(fd, &mut actual) != 0 {
+                        return Err(HalError(format!(
+                            "tcgetattr verify RS-485 {dev}: {}",
+                            std::io::Error::last_os_error()
+                        )));
+                    }
+                    let actual_in = libc::cfgetispeed(&actual);
+                    let actual_out = libc::cfgetospeed(&actual);
+                    if actual_in != speed || actual_out != speed {
+                        return Err(HalError(format!(
+                            "RS-485 {dev} baud verification mismatch: requested {baud} (speed_t={speed}), got in={actual_in} out={actual_out}"
+                        )));
+                    }
                     let _ = libc::tcflush(fd, libc::TCIFLUSH);
                 }
             }
@@ -2002,12 +2055,53 @@ pub mod linux {
             self.baud
         }
 
+        /// Block up to `timeout_ms` waiting for RX data via `poll(POLLIN)` (P1-2).
+        ///
+        /// - Returns `Ok(true)` when bytes are ready to read.
+        /// - Returns `Ok(false)` on timeout or `EINTR` (non-fatal).
+        /// - Returns `Err(HalError)` on `POLLERR | POLLHUP | POLLNVAL` or fatal `poll` error.
+        pub fn wait_readable(&self, timeout_ms: i32) -> Result<bool, HalError> {
+            let mut pfd = libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    return Ok(false);
+                }
+                return Err(HalError(format!("RS-485 poll error: {err}")));
+            }
+            if rc == 0 {
+                return Ok(false);
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                return Err(HalError(format!(
+                    "RS-485 UART hangup/error (revents=0x{:x})",
+                    pfd.revents
+                )));
+            }
+            Ok((pfd.revents & libc::POLLIN) != 0)
+        }
+
         /// Non-blocking read of pending RS-485 bytes into `dst`.
-        /// Returns `Ok(0)` on `WouldBlock`; surfaces real I/O errors (`EBADF`, `EIO`, etc.).
+        ///
+        /// - Returns `Ok(n)` (`n > 0`) when bytes were read.
+        /// - Returns `Ok(0)` on `WouldBlock` or `Interrupted` (`EINTR`), or if `dst` is empty.
+        /// - Returns `Err(HalError)` on EOF (`read() == Ok(0)` for non-empty `dst`) or real I/O errors
+        ///   so callers never busy-spin on tty hangup (P1-2).
         pub fn read_available(&mut self, dst: &mut [u8]) -> Result<usize, HalError> {
+            if dst.is_empty() {
+                return Ok(0);
+            }
             match self.file.read(dst) {
+                Ok(0) => Err(HalError("RS-485 UART EOF / hangup".into())),
                 Ok(n) => Ok(n),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(0),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    Ok(0)
+                }
                 Err(e) => Err(HalError(format!("RS-485 read error: {e}"))),
             }
         }
@@ -2049,13 +2143,19 @@ mod tests {
         let wire = tune.encode();
         assert!(matches!(decode_rx(&wire), RxFrame::Data(ref m) if m == &tune));
 
-        // Manual step tune 0x0192 (`VBS_RADIO_Tune_Request_svc @ 0x163c8`)
+        // Manual step tune 0x0192 (`VBS_RADIO_Tune_Request_svc @ 0x163c8`) + P2-2 clamping (1..=127)
         let up = encode_step_tune_cmd(true, 1);
         assert_eq!(up.msg_id, MSG_RADIO_TUNE_SEEK);
         assert_eq!(up.payload, vec![0xA0, 0x01, 0x01]);
         let down = encode_step_tune_cmd(false, 2);
         assert_eq!(down.msg_id, MSG_RADIO_TUNE_SEEK);
         assert_eq!(down.payload, vec![0xA0, 0x02, 0xFE]); // two's complement (-2 & 0xff)
+        assert_eq!(encode_step_tune_cmd(true, 0).payload, vec![0xA0, 0x01, 1]);
+        assert_eq!(encode_step_tune_cmd(true, 200).payload, vec![0xA0, 0x01, 127]);
+        assert_eq!(
+            encode_step_tune_cmd(false, 200).payload,
+            vec![0xA0, 0x02, 127u8.wrapping_neg()]
+        );
 
         // Seek 0x0192 (`VBS_RADIO_Seek_Request_svc @ 0x165d0`)
         assert_eq!(
@@ -2279,6 +2379,36 @@ mod tests {
         ));
         assert_eq!(ctrl.rds().pi_code, Some(0x71C0));
         assert_eq!(ctrl.rds().pty_label.as_deref(), Some("Rock"));
+
+        // P2-1: Band-only 0x0198 transition (FM -> AM, no freq_step) holds off emitting synthetic 530 kHz
+        // until the follow-up step frame arrives!
+        let am_band_only = TauPsnStatus {
+            mode: Some(RADIO_MODE_NORMAL),
+            raw_band: Some(RADIO_BAND_AM_MW),
+            band: Some(TunerBand::Am),
+            freq_step: None,
+            freq_khz: None,
+            ps_name: None,
+            has_ps_field: false,
+        };
+        assert!(ctrl.on_vbs_radio_rx(VbsRadioRxMessage::PsnStatus(am_band_only)).is_none());
+        let am_step_only = TauPsnStatus {
+            mode: None,
+            raw_band: None,
+            band: None,
+            freq_step: Some(49), // 1010 kHz
+            freq_khz: None,
+            ps_name: None,
+            has_ps_field: false,
+        };
+        assert!(matches!(
+            ctrl.on_vbs_radio_rx(VbsRadioRxMessage::PsnStatus(am_step_only)),
+            Some(CarEvent::Tuner(TunerEvent::Tuned {
+                band: TunerBand::Am,
+                freq_khz: 1_010,
+                ..
+            }))
+        ));
     }
 
     #[test]

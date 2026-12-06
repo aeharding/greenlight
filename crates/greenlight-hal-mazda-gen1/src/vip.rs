@@ -285,6 +285,11 @@ pub struct VipLinkState {
     pub vip_hello_seen: bool,
     pub safe_shutdown_seen: bool,
     pub acc_off_seen: bool,
+    /// Independent VehicleBus Reverse sources (`0x00c0[3]` GPIO status & `0x0118[1]` Reverse lamp).
+    /// OR'd together so a lagging `0` on one message cannot cancel an active `1` on the other (FMVSS 111).
+    gpio_status_reverse: bool,
+    reverse_lamp_active: bool,
+    bus_reverse_announced: Option<bool>,
     pub atod_frames_rx: u64,
     last_atod_sample: Option<AtodSample>,
     /// Explicit opt-in gate for verified stock Mazda v74 `VBS_RADIO` VIP SPI RX frames
@@ -322,6 +327,9 @@ impl VipLinkState {
             vip_hello_seen: false,
             safe_shutdown_seen: false,
             acc_off_seen: false,
+            gpio_status_reverse: false,
+            reverse_lamp_active: false,
+            bus_reverse_announced: None,
             atod_frames_rx: 0,
             last_atod_sample: None,
             vip_radio_rx_enabled: false,
@@ -332,6 +340,22 @@ impl VipLinkState {
             tuner_signal_strength: 0,
             tuner_ps_name: None,
             pressed_buttons: Vec::with_capacity(4),
+        }
+    }
+
+    /// True if either VehicleBus Reverse indicator (`0x00c0[3]` or `0x0118[1]`) is currently active.
+    pub fn is_bus_reverse_engaged(&self) -> bool {
+        self.gpio_status_reverse || self.reverse_lamp_active
+    }
+
+    fn emit_bus_reverse_edge(&mut self, events: &mut Vec<CarEvent>) {
+        let engaged = self.is_bus_reverse_engaged();
+        if self.bus_reverse_announced != Some(engaged) {
+            self.bus_reverse_announced = Some(engaged);
+            events.push(CarEvent::Camera(CameraEvent::ReverseChanged {
+                engaged,
+                source: ReverseSource::VehicleBus,
+            }));
         }
     }
 
@@ -499,6 +523,9 @@ impl VipLinkState {
                         events.push(CarEvent::Power(PowerEvent::AccChanged { on: false }));
                     } else if mode == 0x01 {
                         self.acc_off_seen = false;
+                        // Clear any latched Safe_Shutdown from a prior ACC dip/brownout so shifting
+                        // out of Reverse after ACC returns ON never triggers a stale powerdown (P0-1).
+                        self.safe_shutdown_seen = false;
                         events.push(CarEvent::Power(PowerEvent::AccChanged { on: true }));
                     }
                 }
@@ -616,10 +643,8 @@ impl VipLinkState {
                     }));
                 }
                 if let Some(&rev) = msg.payload.get(3) {
-                    events.push(CarEvent::Camera(CameraEvent::ReverseChanged {
-                        engaged: rev == 1,
-                        source: ReverseSource::VehicleBus,
-                    }));
+                    self.gpio_status_reverse = rev == 1;
+                    self.emit_bus_reverse_edge(events);
                 }
             }
             MSG_CAN_DAY_MODE => {
@@ -639,6 +664,10 @@ impl VipLinkState {
             }
             MSG_CAN_IGNITION => {
                 if let Some(&ign) = msg.payload.first() {
+                    if ign == 1 {
+                        self.acc_off_seen = false;
+                        self.safe_shutdown_seen = false;
+                    }
                     events.push(CarEvent::Power(PowerEvent::IgnitionChanged {
                         state: if ign == 1 {
                             IgnitionState::Run
@@ -650,10 +679,8 @@ impl VipLinkState {
             }
             MSG_REVERSE_LAMP => {
                 if let Some(&lamp) = msg.payload.get(1) {
-                    events.push(CarEvent::Camera(CameraEvent::ReverseChanged {
-                        engaged: lamp != 0,
-                        source: ReverseSource::VehicleBus,
-                    }));
+                    self.reverse_lamp_active = lamp != 0;
+                    self.emit_bus_reverse_edge(events);
                 }
             }
             tuner::MSG_TAU_STATUS
@@ -1054,7 +1081,8 @@ pub mod linux {
                     let acc_debounce_expired = acc_off_since
                         .map(|t0| t0.elapsed() >= Duration::from_secs(6))
                         .unwrap_or(false);
-                    let reverse_engaged = reverse_active
+                    let reverse_engaged = state.is_bus_reverse_engaged()
+                        || reverse_active
                         || telemetry
                             .map(|t| t.reverse_engaged.load(Ordering::Relaxed))
                             .unwrap_or(false);
@@ -1546,6 +1574,109 @@ mod tests {
         assert!(should_trigger_powerdown(true, false, true, false));
         assert!(!should_trigger_powerdown(true, false, false, false));
         assert!(!should_trigger_powerdown(false, true, true, false));
+    }
+
+    #[test]
+    fn p0_1_fmvss111_acc_recovery_clears_safe_shutdown_and_reverse_sources_or_independently() {
+        let mut st = VipLinkState::new();
+
+        // 1. Safe_Shutdown during Reverse -> ACC ON (0x0044=[0x01]) -> shift out of Reverse:
+        //    MUST clear safe_shutdown_seen so exiting Reverse does NOT shut down while driving!
+        let gpio_rev_on = VipMessage {
+            msg_id: MSG_GPIO_STATUS,
+            payload: vec![0, 1, 0, 1],
+        }
+        .encode();
+        let _ = st.on_rx_frame(&gpio_rev_on, false);
+        assert!(st.is_bus_reverse_engaged());
+
+        let sd = VipMessage::empty(MSG_SAFE_SHUTDOWN).encode();
+        let _ = st.on_rx_frame(&sd, false);
+        assert!(st.safe_shutdown_seen);
+        assert!(!should_trigger_powerdown(
+            true,
+            st.safe_shutdown_seen,
+            false,
+            st.is_bus_reverse_engaged()
+        ));
+
+        let acc_on = VipMessage {
+            msg_id: MSG_POWER_MODE,
+            payload: vec![0x01, 0x00],
+        }
+        .encode();
+        let _ = st.on_rx_frame(&acc_on, false);
+        assert!(!st.safe_shutdown_seen);
+        assert!(!st.acc_off_seen);
+
+        // 2. Lagging 0x0118[1]=0 while 0x00c0[3]=1 MUST NOT cancel Reverse!
+        let lamp_off = VipMessage {
+            msg_id: MSG_REVERSE_LAMP,
+            payload: vec![0x00, 0x00],
+        }
+        .encode();
+        let (_, evs_lag) = st.on_rx_frame(&lamp_off, false);
+        assert!(evs_lag.is_empty());
+        assert!(st.is_bus_reverse_engaged());
+
+        // Shifting out of Reverse (0x00c0[3]=0) emits ReverseChanged(false) and does NOT trigger powerdown!
+        let gpio_rev_off = VipMessage {
+            msg_id: MSG_GPIO_STATUS,
+            payload: vec![0, 1, 0, 0],
+        }
+        .encode();
+        let (_, evs_exit) = st.on_rx_frame(&gpio_rev_off, false);
+        assert!(!st.is_bus_reverse_engaged());
+        assert!(evs_exit.contains(&CarEvent::Camera(CameraEvent::ReverseChanged {
+            engaged: false,
+            source: ReverseSource::VehicleBus,
+        })));
+        assert!(!should_trigger_powerdown(
+            true,
+            st.safe_shutdown_seen,
+            false,
+            st.is_bus_reverse_engaged()
+        ));
+
+        // 3. Symmetric check: 0x0118[1]=1 stays active across 0x00c0[3]=0, and Ignition Run (0x00e2=[1])
+        //    also clears latched safe_shutdown_seen & acc_off_seen.
+        let lamp_on = VipMessage {
+            msg_id: MSG_REVERSE_LAMP,
+            payload: vec![0x00, 0x01],
+        }
+        .encode();
+        let (_, evs_lamp_on) = st.on_rx_frame(&lamp_on, false);
+        assert_eq!(
+            evs_lamp_on,
+            vec![CarEvent::Camera(CameraEvent::ReverseChanged {
+                engaged: true,
+                source: ReverseSource::VehicleBus,
+            })]
+        );
+        let (_, evs_gpio_zero) = st.on_rx_frame(&gpio_rev_off, false);
+        assert!(!evs_gpio_zero.iter().any(|e| matches!(
+            e,
+            CarEvent::Camera(CameraEvent::ReverseChanged { engaged: false, .. })
+        )));
+        assert!(st.is_bus_reverse_engaged());
+
+        let acc_off = VipMessage {
+            msg_id: MSG_SYS_POWER_STATE,
+            payload: vec![0x02, 0x00],
+        }
+        .encode();
+        let _ = st.on_rx_frame(&acc_off, false);
+        let _ = st.on_rx_frame(&sd, false);
+        assert!(st.acc_off_seen && st.safe_shutdown_seen);
+
+        let ign_run = VipMessage {
+            msg_id: MSG_CAN_IGNITION,
+            payload: vec![0x01],
+        }
+        .encode();
+        let _ = st.on_rx_frame(&ign_run, false);
+        assert!(!st.safe_shutdown_seen);
+        assert!(!st.acc_off_seen);
     }
 
     #[test]

@@ -125,6 +125,20 @@ impl ReverseGpioSource for MockReverseGpio {
     }
 }
 
+/// Parse raw bytes read from `/sys/class/gpio/gpio<N>/value`, failing closed on empty or
+/// non-`'0'`/`'1'` data so an I/O glitch can never silently masquerade as "not in Reverse" (P1-1).
+pub fn parse_sysfs_gpio_level(raw: &[u8]) -> Result<bool, HalError> {
+    match raw.first().copied() {
+        Some(b'1') => Ok(true),
+        Some(b'0') => Ok(false),
+        _ => Err(HalError(format!(
+            "invalid sysfs gpio value bytes ({} bytes): {:?}",
+            raw.len(),
+            raw
+        ))),
+    }
+}
+
 /// Real Linux sysfs reader for Mazda Gen-1 `GPIO43` (`GPIO2_IO11` / `DI_VIP_SHIFTR`).
 ///
 /// Holds an open file descriptor to `/sys/class/gpio/gpio<N>/value` so polling uses
@@ -170,6 +184,11 @@ impl LinuxReverseGpio {
         let dir_path = format!("/sys/class/gpio/gpio{gpio}/direction");
         std::fs::write(&dir_path, "in\n")
             .map_err(|e| HalError(format!("set reverse gpio {gpio} direction=in: {e}")))?;
+        // Explicitly enforce active_low=0 so raw active-HIGH polarity is guaranteed even if a
+        // prior script/service left the sysfs pin inverted (FMVSS 111 / P1-1).
+        let active_low_path = format!("/sys/class/gpio/gpio{gpio}/active_low");
+        std::fs::write(&active_low_path, "0\n")
+            .map_err(|e| HalError(format!("set reverse gpio {gpio} active_low=0: {e}")))?;
         let value_file = std::fs::File::open(&value_path)
             .map_err(|e| HalError(format!("open reverse gpio {gpio} value: {e}")))?;
         Ok(Self {
@@ -192,7 +211,7 @@ impl ReverseGpioSource for LinuxReverseGpio {
             .value_file
             .read(&mut buf)
             .map_err(|e| HalError(format!("read reverse gpio {}: {e}", self.gpio)))?;
-        let high = buf[..n].contains(&b'1');
+        let high = parse_sysfs_gpio_level(&buf[..n])?;
         Ok(if self.active_high { high } else { !high })
     }
 }
@@ -1108,5 +1127,17 @@ mod tests {
                 pressed: false,
             }]
         );
+    }
+
+    #[test]
+    fn p1_1_parse_sysfs_gpio_level_fails_closed_on_empty_or_corrupt_reads() {
+        assert!(parse_sysfs_gpio_level(b"1\n").unwrap());
+        assert!(!parse_sysfs_gpio_level(b"0\n").unwrap());
+        assert!(parse_sysfs_gpio_level(b"1").unwrap());
+        assert!(!parse_sysfs_gpio_level(b"0").unwrap());
+        assert!(parse_sysfs_gpio_level(b"").is_err());
+        assert!(parse_sysfs_gpio_level(b"\n").is_err());
+        assert!(parse_sysfs_gpio_level(b"x\n").is_err());
+        assert!(parse_sysfs_gpio_level(b" 1\n").is_err());
     }
 }
