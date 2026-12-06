@@ -1032,5 +1032,73 @@ if "$PACKER" \
 fi
 echo "  [PASS] Artifact hygiene gates passed clean LZ4 zImage and rejected verbatim gz-in-lz4, unstripped ELF & dup firmware"
 
+echo "=== [Test 19] #45 P1-2: Staged 63 MiB CMUBOOT fit (auto-omit redundant .cpio, --no-initramfs, legacy .cpio.gz compat, hygiene intact) ==="
+FIT_WORK="${WORK}/cmuboot-fit"
+mkdir -p "${FIT_WORK}/art-raw" "${FIT_WORK}/art-gz" "${FIT_WORK}/target-auto" "${FIT_WORK}/target-explicit-no" "${FIT_WORK}/target-gz"
+cp "${HYG_WORK}/oc_kexec_jump.ko" "${FIT_WORK}/art-raw/oc_kexec_jump-hw11.ko"
+cp "${HYG_WORK}/zImage-clean-lz4" "${FIT_WORK}/art-raw/zImage-7.3.7-greenlight"
+cp "${HYG_WORK}/imx6q-mazda-cmu.dtb" "${FIT_WORK}/art-raw/imx6q-mazda-cmu.dtb"
+cp "${HYG_WORK}/initramfs.cpio" "${FIT_WORK}/art-raw/initramfs-hw11.cpio"
+
+# 19a. Auto-omit redundant standalone uncompressed `.cpio` when zImage embeds cpio in staged mode!
+"$PACKER" \
+  --artifact-dir "${FIT_WORK}/art-raw" \
+  --target-dir "${FIT_WORK}/target-auto" \
+  --no-carrier-bin \
+  --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null
+[[ ! -f "${FIT_WORK}/target-auto/boot/initramfs-hw11.cpio" ]] || { echo "FAIL: redundant uncompressed .cpio should have been auto-omitted!" >&2; exit 1; }
+! grep -Fq "initramfs" "${FIT_WORK}/target-auto/cmu-boot.toml" || { echo "FAIL: auto-omitted staged cmu-boot.toml must not list initramfs!" >&2; exit 1; }
+
+# 19b. Full 4-partition loop-free .img build + offline --verify-only with --no-initramfs!
+FIT_IMG="${FIT_WORK}/staged-no-initrd.img"
+"$PACKER" \
+  --artifact-dir "${FIT_WORK}/art-raw" \
+  --no-initramfs \
+  --output-image "$FIT_IMG" \
+  --boot-mib 36 --sys-mib 8 --data-mib 8 \
+  --no-carrier-bin \
+  --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null
+"$PACKER" --verify-only "$FIT_IMG" --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null
+
+# 19c. Hygiene gate STILL rejects duplicate firmware between embedded zImage cpio & rootfs-a even with --no-initramfs!
+if "$PACKER" \
+  --artifact-dir "${FIT_WORK}/art-raw" \
+  --no-initramfs \
+  --rootfs-a "${HYG_WORK}/dup-rootfs" \
+  --output-image "${FIT_WORK}/dup-no-initrd.img" \
+  --boot-mib 36 --sys-mib 8 --data-mib 8 \
+  --no-carrier-bin \
+  --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null 2>&1; then
+  echo "FAIL: --no-initramfs bypassed duplicate firmware check between zImage-initramfs & rootfs-a!" >&2
+  exit 1
+fi
+
+# 19d. Legacy compressed standalone `.cpio.gz` remains packed cleanly (for v1.0.x compatibility)!
+cp "${HYG_WORK}/oc_kexec_jump.ko" "${FIT_WORK}/art-gz/oc_kexec_jump-hw11.ko"
+cp "${HYG_WORK}/zImage-clean-lz4" "${FIT_WORK}/art-gz/zImage-7.3.7-greenlight"
+cp "${HYG_WORK}/imx6q-mazda-cmu.dtb" "${FIT_WORK}/art-gz/imx6q-mazda-cmu.dtb"
+python3 -c 'import gzip, pathlib, sys; pathlib.Path(sys.argv[2]).write_bytes(gzip.compress(pathlib.Path(sys.argv[1]).read_bytes()))' \
+  "${HYG_WORK}/initramfs.cpio" "${FIT_WORK}/art-gz/initramfs-hw11.cpio.gz"
+"$PACKER" \
+  --artifact-dir "${FIT_WORK}/art-gz" \
+  --target-dir "${FIT_WORK}/target-gz" \
+  --no-carrier-bin \
+  --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null
+[[ -f "${FIT_WORK}/target-gz/boot/initramfs-hw11.cpio.gz" ]] || { echo "FAIL: compressed legacy .cpio.gz should remain packed!" >&2; exit 1; }
+grep -Fq 'initramfs = "boot/initramfs-hw11.cpio.gz"' "${FIT_WORK}/target-gz/cmu-boot.toml" || { echo "FAIL: legacy .cpio.gz missing from cmu-boot.toml!" >&2; exit 1; }
+
+# 19e. --no-initramfs MUST be rejected in embedded kexec mode!
+if "$PACKER" \
+  --artifact-dir "${FIT_WORK}/art-raw" \
+  --kexec-mode embedded \
+  --no-initramfs \
+  --target-dir "${FIT_WORK}/target-explicit-no" \
+  --no-carrier-bin \
+  --greenlight-boot-bin "$HOST_GL_BOOT" >/dev/null 2>&1; then
+  echo "FAIL: pack-sd-card.sh unexpectedly allowed --no-initramfs in embedded mode!" >&2
+  exit 1
+fi
+echo "  [PASS] Staged 63 MiB CMUBOOT fit verified (auto-omit .cpio, --no-initramfs .img, hygiene intact, legacy .cpio.gz compat, embedded refused)"
+
 echo "-------------------------------------------------------------------"
-echo "ALL_SD_PACKER_TESTS_PASSED (18/18)"
+echo "ALL_SD_PACKER_TESTS_PASSED (19/19)"

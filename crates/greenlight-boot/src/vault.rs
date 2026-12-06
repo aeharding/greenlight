@@ -195,6 +195,8 @@ pub enum VaultHandoffError {
     CrcMismatch { expected: u32, actual: u32 },
     Overflow { needed: usize, max: usize },
     InvalidEntry(String),
+    RefusedEmpty(String),
+    RefusedClobber(String),
     Io(String),
 }
 
@@ -218,6 +220,8 @@ impl fmt::Display for VaultHandoffError {
                 write!(f, "vault handoff exceeds 8 KiB budget ({needed} > {max} bytes)")
             }
             Self::InvalidEntry(s) => write!(f, "invalid vault entry: {s}"),
+            Self::RefusedEmpty(s) => write!(f, "refusing to write empty vault: {s}"),
+            Self::RefusedClobber(s) => write!(f, "refusing to clobber populated vault: {s}"),
             Self::Io(s) => write!(f, "vault I/O error: {s}"),
         }
     }
@@ -344,6 +348,27 @@ fn validate_entry(entry: &VaultEntry) -> Result<(), VaultHandoffError> {
 impl VaultBundle {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Count `(bluez_files, carplay_files)` pairing entries in this bundle.
+    pub fn pairing_file_counts(&self) -> (usize, usize) {
+        let mut bluez = 0usize;
+        let mut carplay = 0usize;
+        for e in &self.entries {
+            match e.kind {
+                VaultEntryKind::BluezFile => bluez += 1,
+                VaultEntryKind::CarPlayHomeKitFile => carplay += 1,
+                _ => {}
+            }
+        }
+        (bluez, carplay)
+    }
+
+    /// Return `true` iff this bundle carries a validated `WiFiPsk` entry.
+    pub fn has_wifi_psk(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.kind == VaultEntryKind::WiFiPsk)
     }
 
     /// Encode this bundle into a bounded `GLV1` binary buffer (`<= 8,192 B`).
@@ -891,6 +916,90 @@ pub fn collect_vault_bundle(sources: &VaultPackSources) -> Result<VaultBundle, V
     let mut encoded = bundle.encode()?;
     zeroize_bytes(&mut encoded);
     Ok(bundle)
+}
+
+/// Outcome of [`write_vault_cache_guarded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultPackWriteOutcome {
+    /// Atomically wrote a fresh or updated `GLV1` cache file (temp + `fsync` + `rename` + dir `fsync`).
+    Written { bytes: usize, entries: usize },
+    /// Existing file already contains the exact byte-for-byte `GLV1` payload (skipped FAT32 wear).
+    Unchanged { bytes: usize, entries: usize },
+}
+
+/// Fail-closed, atomic writer for `CMUBOOT/greenlight-vault.bin` (`P0-2`, `#45`):
+/// - Rejects pre-existing symlink destinations (`O_NOFOLLOW`).
+/// - Refuses to write a 0-entry vault unless `allow_empty == true` (never creates/clobbers with
+///   empty state if `/mnt/data` wasn't mounted or was hijacked by an unrelated USB stick).
+/// - If `out_path` already contains a valid `GLV1` vault:
+///   - Returns `Unchanged` with zero disk writes when bytes are identical (zero SD wear).
+///   - Refuses to overwrite a populated vault (carrying BlueZ/CarPlay pairing files, or Wi-Fi PSK
+///     when the new bundle drops Wi-Fi PSK too) with an unpaired/degenerate bundle unless
+///     `allow_empty == true` — preserving the existing `greenlight-vault.bin` untouched!
+/// - Commits via sibling temp file (`O_CREAT|O_EXCL|O_NOFOLLOW`) + `fsync` + `rename` + dir `fsync`.
+pub fn write_vault_cache_guarded(
+    out_path: &Path,
+    bundle: &VaultBundle,
+    allow_empty: bool,
+) -> Result<VaultPackWriteOutcome, VaultHandoffError> {
+    if let Ok(meta) = fs::symlink_metadata(out_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(VaultHandoffError::Io(format!(
+            "refusing to overwrite symlink {}",
+            out_path.display()
+        )));
+    }
+
+    if !allow_empty && bundle.entries.is_empty() {
+        return Err(VaultHandoffError::RefusedEmpty(format!(
+            "collected 0 vault entries for {} (pass --allow-empty to override)",
+            out_path.display()
+        )));
+    }
+
+    let encoded = ZeroizingRawBuf(bundle.encode()?);
+    let byte_len = encoded.0.len();
+    let entry_count = bundle.entries.len();
+
+    if let Ok(existing_raw_vec) = load_vault_cache_file(out_path) {
+        let existing_raw = ZeroizingRawBuf(existing_raw_vec);
+        if existing_raw.0.as_slice() == encoded.0.as_slice() {
+            return Ok(VaultPackWriteOutcome::Unchanged {
+                bytes: byte_len,
+                entries: entry_count,
+            });
+        }
+        if !allow_empty
+            && let Ok(prev) = VaultBundle::decode(&existing_raw.0)
+        {
+            let (prev_bz, prev_cp) = prev.pairing_file_counts();
+            let (new_bz, new_cp) = bundle.pairing_file_counts();
+            let drops_pairings = (prev_bz > 0 || prev_cp > 0) && new_bz == 0 && new_cp == 0;
+            let drops_psk_to_unpaired =
+                prev.has_wifi_psk() && !bundle.has_wifi_psk() && new_bz == 0 && new_cp == 0;
+            if drops_pairings || drops_psk_to_unpaired {
+                return Err(VaultHandoffError::RefusedClobber(format!(
+                    "existing {} holds {} BlueZ + {} CarPlay pairing file(s) (wifi_psk={}); \
+                     refusing overwrite with {} BlueZ + {} CarPlay file(s) (entries={entry_count}, wifi_psk={}; \
+                     pass --allow-empty to override)",
+                    out_path.display(),
+                    prev_bz,
+                    prev_cp,
+                    prev.has_wifi_psk(),
+                    new_bz,
+                    new_cp,
+                    bundle.has_wifi_psk(),
+                )));
+            }
+        }
+    }
+
+    atomic_write_nofollow(out_path, &encoded.0, 0o600)?;
+    Ok(VaultPackWriteOutcome::Written {
+        bytes: byte_len,
+        entries: entry_count,
+    })
 }
 
 /// Load a pre-packed `<8 KiB` `GLV1` binary file from disk (`O_NOFOLLOW`, bounded to `8,192 B`).

@@ -13,11 +13,14 @@
 use greenlight_boot::manifest::{
     BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, SafetyPolicy,
 };
-use greenlight_boot::pack::{PackOptions, discover_artifacts, pack_boot_dir};
+use greenlight_boot::pack::{
+    PackOptions, discover_artifacts_optional, pack_boot_dir, resolve_kexec_mode,
+};
 use greenlight_boot::platform::{PlatformConfig, native_platform, read_vault_handoff_mem};
 use greenlight_boot::vault::{
-    PHYS_VAULT, VaultBundle, VaultHandoffError, VaultPackSources, VaultUnpackPaths,
-    atomic_write_nofollow, collect_vault_bundle, unpack_bundle_to_roots, zeroize_bytes,
+    PHYS_VAULT, VaultBundle, VaultHandoffError, VaultPackSources, VaultPackWriteOutcome,
+    VaultUnpackPaths, collect_vault_bundle, unpack_bundle_to_roots, write_vault_cache_guarded,
+    zeroize_bytes,
 };
 use greenlight_boot::{
     BootOutcome, DryRunOutcome, dry_run, execute_boot, load_state, request_skip_once, settle_boot,
@@ -68,7 +71,7 @@ USAGE:
   greenlight-boot settle    [--boot-dir <DIR>] [--manifest <PATH>]
   greenlight-boot skip-once [--boot-dir <DIR>] [--manifest <PATH>]
   greenlight-boot pack      --out-dir <DIR> [--artifact-dir <DIR>] [PAYLOAD & POLICY OPTIONS]
-  greenlight-boot vault-pack   --out <FILE> [--data-dir <DIR>] [--wifi-psk <FILE>] [--bluez-dir <DIR>] [--carplay-dir <DIR>]
+  greenlight-boot vault-pack   --out <FILE> [--data-dir <DIR>] [--wifi-psk <FILE>] [--bluez-dir <DIR>] [--carplay-dir <DIR>] [--allow-empty]
   greenlight-boot vault-unpack [--phys 0x37ff2000] [--dev <PATH>] [--scrub] [--run-dir <DIR>] [--bluez-dir <DIR>] [--carplay-dir <DIR>]
 
 PLATFORM OPTIONS (dry-run / boot):
@@ -89,6 +92,7 @@ PACK OPTIONS:
   --kernel <PATH>                 Explicit path to zImage*
   --dtb <PATH>                    Explicit path to *.dtb
   --initramfs <PATH>              Explicit path to initramfs*.cpio{{,.gz,.xz,.lz4,.zst}}
+  --no-initramfs                  Omit standalone initramfs on CMUBOOT (staged mode only; initramfs embedded in zImage)
   --name <STR>                    Human-readable OS name (default: \"Greenlight OS 0.1.0\")
   --board <STR>                   Target board ID (default: \"mazda-gen1-imx6q\")
   --cmdline <STR>                 Optional kernel cmdline override
@@ -464,6 +468,7 @@ fn cmd_pack(args: &[String]) -> i32 {
     let mut kernel_src: Option<PathBuf> = None;
     let mut dtb_src: Option<PathBuf> = None;
     let mut initramfs_src: Option<PathBuf> = None;
+    let mut omit_initramfs = false;
     let mut name = "Greenlight OS 0.1.0".to_string();
     let mut board = "mazda-gen1-imx6q".to_string();
     let mut cmdline: Option<String> = None;
@@ -488,6 +493,7 @@ fn cmd_pack(args: &[String]) -> i32 {
                 "--initramfs" => {
                     initramfs_src = Some(PathBuf::from(next_val(args, &mut i, "--initramfs")?));
                 }
+                "--no-initramfs" => omit_initramfs = true,
                 "--name" => name = next_val(args, &mut i, "--name")?,
                 "--board" => board = next_val(args, &mut i, "--board")?,
                 "--cmdline" => cmdline = Some(next_val(args, &mut i, "--cmdline")?),
@@ -534,12 +540,30 @@ fn cmd_pack(args: &[String]) -> i32 {
         eprintln!("error: `pack` requires `--out-dir <DIR>`");
         return 1;
     };
+    if omit_initramfs && initramfs_src.is_some() {
+        eprintln!("error: `--no-initramfs` and `--initramfs` are mutually exclusive");
+        return 1;
+    }
 
     let search_dir = artifact_dir.or_else(|| if in_place { Some(out_dir.clone()) } else { None });
     let (kexec_module_src, kernel_src, dtb_src, initramfs_src) =
         if let Some(dir) = search_dir {
-            match discover_artifacts(&dir, kexec_src, kernel_src, dtb_src, initramfs_src) {
-                Ok(d) => (d.kexec_module, d.kernel, d.dtb, d.initramfs),
+            let allow_missing = kexec_mode != Some(KexecMode::Embedded);
+            match discover_artifacts_optional(
+                &dir,
+                kexec_src,
+                kernel_src,
+                dtb_src,
+                initramfs_src,
+                omit_initramfs,
+                allow_missing,
+            ) {
+                Ok(d) => (
+                    d.kexec_module,
+                    d.kernel,
+                    d.dtb,
+                    d.initramfs.unwrap_or_default(),
+                ),
                 Err(e) => {
                     eprintln!("PACK_FAIL: {e}");
                     return 1;
@@ -548,9 +572,14 @@ fn cmd_pack(args: &[String]) -> i32 {
         } else {
             match (kexec_src, kernel_src, dtb_src, initramfs_src) {
                 (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+                (Some(a), Some(b), Some(c), None)
+                    if omit_initramfs || resolve_kexec_mode(kexec_mode, &a) == KexecMode::Staged =>
+                {
+                    (a, b, c, PathBuf::new())
+                }
                 _ => {
                     eprintln!(
-                        "error: `pack` requires either `--artifact-dir <DIR>` or all four of --kexec-module, --kernel, --dtb, --initramfs"
+                        "error: `pack` requires either `--artifact-dir <DIR>`, all four of --kexec-module/--kernel/--dtb/--initramfs, or --kexec-module/--kernel/--dtb with staged kexec mode"
                     );
                     return 1;
                 }
@@ -611,6 +640,7 @@ fn parse_u64_hex_or_dec(raw: &str) -> Result<u64, String> {
 fn cmd_vault_pack(args: &[String]) -> i32 {
     let mut out_path: Option<PathBuf> = None;
     let mut sources = VaultPackSources::default();
+    let mut allow_empty = false;
     let mut i = 0;
     while i < args.len() {
         let res: Result<(), String> = (|| {
@@ -639,6 +669,7 @@ fn cmd_vault_pack(args: &[String]) -> i32 {
                     sources.last_bt_mac_file =
                         Some(PathBuf::from(next_val(args, &mut i, "--last-bt-mac")?));
                 }
+                "--allow-empty" => allow_empty = true,
                 other => return Err(format!("unknown argument `{other}`")),
             }
             Ok(())
@@ -661,24 +692,24 @@ fn cmd_vault_pack(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let mut encoded = match bundle.encode() {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("VAULT_PACK_FAIL: {e}");
-            return 1;
-        }
-    };
-    let byte_len = encoded.len();
-    let entry_count = bundle.entries.len();
-    let write_res = atomic_write_nofollow(&out_path, &encoded, 0o600);
-    zeroize_bytes(&mut encoded);
-    match write_res {
-        Ok(()) => {
+    match write_vault_cache_guarded(&out_path, &bundle, allow_empty) {
+        Ok(VaultPackWriteOutcome::Written { bytes, entries }) => {
             println!(
-                "VAULT_PACK_OK: out={} bytes={byte_len} entries={entry_count}",
+                "VAULT_PACK_OK: out={} bytes={bytes} entries={entries}",
                 out_path.display()
             );
             0
+        }
+        Ok(VaultPackWriteOutcome::Unchanged { bytes, entries }) => {
+            println!(
+                "VAULT_PACK_UNCHANGED: out={} bytes={bytes} entries={entries}",
+                out_path.display()
+            );
+            0
+        }
+        Err(e @ (VaultHandoffError::RefusedEmpty(_) | VaultHandoffError::RefusedClobber(_))) => {
+            eprintln!("VAULT_PACK_REFUSED: {e}");
+            2
         }
         Err(e) => {
             eprintln!("VAULT_PACK_FAIL: {e}");

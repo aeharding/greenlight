@@ -424,7 +424,7 @@ pub fn execute_boot(
         module_path,
         kernel_path,
         dtb_path,
-        initramfs_path: initramfs_path.as_path(),
+        initramfs_path: initramfs_path.as_deref(),
         cmdline: manifest.cmdline.as_deref(),
         module_params,
     };

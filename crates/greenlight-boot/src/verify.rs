@@ -543,8 +543,9 @@ pub struct VerifiedBootPayloads {
     /// Pre-verified RAM buffers for `KexecMode::Staged` when fallible `try_reserve_exact`
     /// succeeded (`None` in `KexecMode::Embedded` or on low-memory streaming fallback).
     pub staged_buffers: Option<StagedBootBuffers>,
-    /// Contained canonical path of `manifest.initramfs` (verified via `openat(O_NOFOLLOW)`).
-    pub initramfs_path: PathBuf,
+    /// Contained canonical path of `manifest.initramfs` if declared (`None` when omitted in
+    /// `KexecMode::Staged` with initramfs embedded inside `zImage`).
+    pub initramfs_path: Option<PathBuf>,
 }
 
 /// Verify and load payloads for live `execute_boot()`:
@@ -574,7 +575,7 @@ pub fn verify_and_load_boot_payloads(
             report,
             module_bytes,
             staged_buffers: None,
-            initramfs_path,
+            initramfs_path: Some(initramfs_path),
         });
     }
 
@@ -729,7 +730,6 @@ pub fn verify_and_load_boot_payloads(
     }
 
     let module_bytes = kexec_bytes.expect("PayloadKind::KexecModule is always verified");
-    let initramfs_path = initramfs_path.expect("PayloadKind::Initramfs path is always checked");
 
     let staged_buffers = match (kernel_bytes, dtb_bytes) {
         (Some(kb), Some(db)) => {

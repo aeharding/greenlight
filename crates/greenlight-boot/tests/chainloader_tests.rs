@@ -396,7 +396,10 @@ fn verifier_detects_bad_hash_on_every_payload() {
             PayloadKind::KexecModule => &manifest.kexec_module,
             PayloadKind::Kernel => &manifest.kernel,
             PayloadKind::Dtb => &manifest.dtb,
-            PayloadKind::Initramfs => &manifest.initramfs,
+            PayloadKind::Initramfs => manifest
+                .initramfs
+                .as_ref()
+                .expect("embedded fixture includes initramfs"),
         };
         let target = rel.join_under(fix.boot_dir());
         let mut bytes = fs::read(&target).unwrap();
@@ -2470,7 +2473,9 @@ fn staged_execute_boot_skips_unused_initramfs_hash_while_verify_and_dry_run_stil
     .unwrap();
 
     // Tamper with initramfs bytes (same non-empty length)
-    let packed_initramfs = out.path().join(packed.manifest.initramfs.as_str());
+    let packed_initramfs = out
+        .path()
+        .join(packed.manifest.initramfs.as_ref().expect("initramfs packed").as_str());
     let mut tampered = fs::read(&packed_initramfs).unwrap();
     tampered[0] ^= 0xff;
     fs::write(&packed_initramfs, &tampered).unwrap();
@@ -2924,7 +2929,7 @@ fn linux_kexec_load_module_pins_cpu0_offlines_secondary_and_rolls_back_on_error(
         module_path: &dummy_path,
         kernel_path: &dummy_path,
         dtb_path: &dummy_path,
-        initramfs_path: &dummy_path,
+        initramfs_path: Some(&dummy_path),
         cmdline: None,
         module_params: "",
     });
@@ -3920,6 +3925,332 @@ fn vault_collect_selects_highest_last_seen_bt_mac_and_honors_last_paired_file() 
         .find(|e| e.kind == VaultEntryKind::LastBtMac)
         .expect("LastBtMac present");
     assert_eq!(mac2.data, b"AA:11:BB:22:CC:33");
+}
+
+#[cfg(unix)]
+#[test]
+fn p0_2_vault_pack_refuses_empty_and_populated_clobber_with_zero_wear_skip() {
+    use greenlight_boot::{
+        VaultBundle, VaultEntry, VaultEntryKind, VaultHandoffError, VaultPackWriteOutcome,
+        crc32_ieee, write_vault_cache_guarded,
+    };
+    use std::os::unix::fs::symlink;
+
+    let work = TempDir::new("vault-pack-p0-2-guard");
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let out_file = work.path().join("greenlight-vault.bin");
+    let empty_data = work.path().join("empty-data");
+    fs::create_dir_all(&empty_data).unwrap();
+
+    // 1. Empty --data-dir on non-existent --out MUST refuse (exit 2) and NOT create the file!
+    let empty_res = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            empty_data.to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run vault-pack on empty dir");
+    assert_eq!(
+        empty_res.status.code(),
+        Some(2),
+        "empty vault-pack must exit 2, got {:?} stderr={}",
+        empty_res.status.code(),
+        String::from_utf8_lossy(&empty_res.stderr)
+    );
+    assert!(String::from_utf8_lossy(&empty_res.stderr).contains("VAULT_PACK_REFUSED:"));
+    assert!(!out_file.exists(), "refused empty vault-pack must never create --out");
+
+    // 2. Populate a realistic paired GL_DATA tree and pack it cleanly
+    let good_data = work.path().join("good-data/greenlight-data");
+    fs::create_dir_all(good_data.join("vaults")).unwrap();
+    fs::write(
+        good_data.join("settings.glp"),
+        encode_glp1_frame(r#"{"timezone":"America/Chicago"}"#, 1, 1, 1765000000),
+    )
+    .unwrap();
+    fs::write(
+        good_data.join("carplay_pairings.glp"),
+        encode_glp1_frame(
+            r#"{"wifi_wpa2_passphrase":"MazdaPopulatedVault2026!","controllers":[{"bt_mac":"AA:BB:CC:DD:EE:FF","last_seen_epoch_s":1765000100}]}"#,
+            1,
+            1,
+            1765000001,
+        ),
+    )
+    .unwrap();
+    let bz = b"[LinkKey]\nKey=00112233445566778899AABBCCDDEEFF\n";
+    let bz_json = format!(
+        r#"{{"vault_name":"bluez","content_crc32":0,"total_raw_bytes":{},"files":[{{"rel_path":"11:22:33:44:55:66/AA:BB:CC:DD:EE:FF/info","mode":384,"size_bytes":{},"crc32":{},"data_b64":"{}"}}]}}"#,
+        bz.len(),
+        bz.len(),
+        crc32_ieee(bz),
+        b64_encode_test(bz)
+    );
+    fs::write(
+        good_data.join("vaults/bluez.vault"),
+        encode_glp1_frame(&bz_json, 1, 1, 1765000002),
+    )
+    .unwrap();
+
+    let ok_res = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            work.path().join("good-data").to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run populated vault-pack");
+    assert!(ok_res.status.success());
+    assert!(String::from_utf8_lossy(&ok_res.stdout).contains("VAULT_PACK_OK:"));
+    let populated_bytes = fs::read(&out_file).unwrap();
+    assert!(populated_bytes.len() > 100);
+
+    // 3. Re-running vault-pack with identical data hits zero-wear VAULT_PACK_UNCHANGED!
+    let same_res = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            work.path().join("good-data").to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run unchanged vault-pack");
+    assert!(same_res.status.success());
+    assert!(String::from_utf8_lossy(&same_res.stdout).contains("VAULT_PACK_UNCHANGED:"));
+    assert_eq!(fs::read(&out_file).unwrap(), populated_bytes);
+
+    // 4. Empty --data-dir against existing populated vault MUST refuse and keep populated bytes!
+    let clobber_empty = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            empty_data.to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run empty clobber attempt");
+    assert_eq!(clobber_empty.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&clobber_empty.stderr).contains("VAULT_PACK_REFUSED:"));
+    assert_eq!(
+        fs::read(&out_file).unwrap(),
+        populated_bytes,
+        "existing populated vault MUST remain bit-for-bit intact on refused empty clobber!"
+    );
+
+    // 5. Simulated Trial-2 USB hijack (44 B timezone/PSK-only dir with 0 BlueZ & 0 CarPlay files)
+    //    MUST refuse to clobber the populated vault!
+    let hijack_data = work.path().join("usb-hijack/greenlight-data");
+    fs::create_dir_all(&hijack_data).unwrap();
+    fs::write(hijack_data.join("timezone"), "America/Chicago\n").unwrap();
+    let clobber_44b = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            work.path().join("usb-hijack").to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run 44B clobber attempt");
+    assert_eq!(clobber_44b.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&clobber_44b.stderr).contains("VAULT_PACK_REFUSED:"));
+    assert_eq!(
+        fs::read(&out_file).unwrap(),
+        populated_bytes,
+        "existing populated vault MUST remain bit-for-bit intact on 44B USB-hijack clobber!"
+    );
+
+    // 6. Explicit `--allow-empty` permits intentional reset/overwrite
+    let override_res = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            work.path().join("usb-hijack").to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+            "--allow-empty",
+        ])
+        .output()
+        .expect("run --allow-empty override");
+    assert!(override_res.status.success());
+    assert!(String::from_utf8_lossy(&override_res.stdout).contains("VAULT_PACK_OK:"));
+    assert_ne!(fs::read(&out_file).unwrap(), populated_bytes);
+
+    // 7. Library-level guard checks: symlink rejected, PSK-only downgraded to TZ-only rejected
+    let psk_vault = work.path().join("psk-only.bin");
+    let b_psk = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::WiFiPsk,
+            mode: 0o600,
+            rel_path: String::new(),
+            data: b"OnlyWifiPsk2026!".to_vec(),
+        }],
+    };
+    assert!(matches!(
+        write_vault_cache_guarded(&psk_vault, &b_psk, false),
+        Ok(VaultPackWriteOutcome::Written { .. })
+    ));
+    let b_tz_only = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::Timezone,
+            mode: 0o644,
+            rel_path: String::new(),
+            data: b"UTC0".to_vec(),
+        }],
+    };
+    assert!(matches!(
+        write_vault_cache_guarded(&psk_vault, &b_tz_only, false),
+        Err(VaultHandoffError::RefusedClobber(_))
+    ));
+    let sym = work.path().join("vault-symlink.bin");
+    symlink(&psk_vault, &sym).unwrap();
+    assert!(matches!(
+        write_vault_cache_guarded(&sym, &b_psk, true),
+        Err(VaultHandoffError::Io(_))
+    ));
+}
+
+#[test]
+fn p1_2_staged_mode_allows_omitted_initramfs_while_embedded_and_partial_fail_closed() {
+    let work = TempDir::new("staged-no-initramfs");
+    let src = work.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let ko_jump = src.join("oc_kexec_jump-hw11.ko");
+    let ko_emb = src.join("oc_kexec_legacy.ko");
+    let kernel = src.join("zImage-7.3.7-greenlight");
+    let dtb = src.join("imx6q-mazda-cmu.dtb");
+    fs::write(&ko_jump, synthetic_glk2_jump_module_bytes(b"P1-2-STAGED-JUMP")).unwrap();
+    fs::write(&ko_emb, synthetic_kexec_bytes(b"P1-2-EMBEDDED-KO")).unwrap();
+    fs::write(&kernel, synthetic_zimage_bytes(b"P1-2-ZIMAGE-7.3.7")).unwrap();
+    fs::write(&dtb, build_synthetic_fdt_v17(true, false, false)).unwrap();
+
+    // 1. Staged mode with empty initramfs_src -> clean 3-payload CMUBOOT + verify + dry_run + GLK2 boot!
+    let out_staged = work.path().join("cmuboot-staged");
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: out_staged.clone(),
+        name: "Greenlight OS v1.1".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: Some(KexecMode::Staged),
+        safety: SafetyPolicy::default(),
+        kexec_module_src: ko_jump.clone(),
+        kernel_src: kernel.clone(),
+        dtb_src: dtb.clone(),
+        initramfs_src: PathBuf::new(),
+        boot_subdir: "boot".to_string(),
+        in_place: false,
+    })
+    .expect("staged mode must allow omitting standalone initramfs");
+
+    assert!(packed.manifest.initramfs.is_none());
+    assert!(packed.manifest.sha256.initramfs.is_none());
+    assert_eq!(packed.report.payloads.len(), 3);
+    let toml_text = fs::read_to_string(&packed.manifest_path).unwrap();
+    assert!(!toml_text.contains("initramfs"));
+
+    let mut mock = MockPlatform::default();
+    assert!(matches!(
+        dry_run(&out_staged, &packed.manifest_path, &mut mock),
+        DryRunOutcome::WouldChainload { .. }
+    ));
+    let boot_out = execute_boot(&out_staged, &packed.manifest_path, "", &mut mock);
+    let summary = match boot_out {
+        BootOutcome::Chainloaded {
+            staged_summary: Some(s),
+            ..
+        } => s,
+        other => panic!("expected GLK2 Chainloaded without standalone initramfs, got {other:?}"),
+    };
+    assert!(summary.cached_v2);
+    assert!(summary.in_place_boot);
+
+    // 2. CLI `greenlight-boot pack --no-initramfs` works end-to-end with --artifact-dir!
+    fs::write(src.join("initramfs-hw11.cpio"), b"070701dummy-raw-cpio").unwrap();
+    let cli_out_dir = work.path().join("cmuboot-cli-no-initrd");
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let cli_pack = Command::new(bin)
+        .args([
+            "pack",
+            "--artifact-dir",
+            src.to_str().unwrap(),
+            "--kexec-module",
+            ko_jump.to_str().unwrap(),
+            "--no-initramfs",
+            "--out-dir",
+            cli_out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run CLI pack --no-initramfs");
+    assert!(
+        cli_pack.status.success(),
+        "CLI pack --no-initramfs failed: {}",
+        String::from_utf8_lossy(&cli_pack.stderr)
+    );
+    assert!(!cli_out_dir.join("boot/initramfs-hw11.cpio").exists());
+    let cli_verify = Command::new(bin)
+        .args(["verify", "--boot-dir", cli_out_dir.to_str().unwrap()])
+        .output()
+        .expect("run CLI verify");
+    assert!(cli_verify.status.success());
+
+    // 3. Embedded mode MUST STILL reject omitted initramfs (fail-closed)!
+    let emb_err = pack_boot_dir(&PackOptions {
+        out_dir: work.path().join("cmuboot-emb-fail"),
+        name: "Legacy Embedded".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: Some(KexecMode::Embedded),
+        safety: SafetyPolicy::default(),
+        kexec_module_src: ko_emb,
+        kernel_src: kernel,
+        dtb_src: dtb,
+        initramfs_src: PathBuf::new(),
+        boot_subdir: "boot".to_string(),
+        in_place: false,
+    })
+    .expect_err("embedded mode MUST reject omitted initramfs");
+    assert!(emb_err.to_string().contains("embedded"));
+
+    // 4. Manifest parser rejects partial initramfs (path without sha256 or sha256 without path)
+    //    AND rejects omitted initramfs in Embedded mode!
+    let dummy_hex = "a".repeat(64);
+    let partial_path_only = format!(
+        "schema = 1\nname = \"x\"\nboard = \"b\"\nkexec_mode = \"staged\"\n\
+         kexec_module = \"boot/k.ko\"\nkernel = \"boot/z\"\ndtb = \"boot/d.dtb\"\ninitramfs = \"boot/i.cpio\"\n\
+         [sha256]\nkexec_module = \"{dummy_hex}\"\nkernel = \"{dummy_hex}\"\ndtb = \"{dummy_hex}\"\n"
+    );
+    assert!(matches!(
+        BootManifest::parse(&partial_path_only),
+        Err(ManifestError::MissingField("sha256.initramfs"))
+    ));
+
+    let partial_sha_only = format!(
+        "schema = 1\nname = \"x\"\nboard = \"b\"\nkexec_mode = \"staged\"\n\
+         kexec_module = \"boot/k.ko\"\nkernel = \"boot/z\"\ndtb = \"boot/d.dtb\"\n\
+         [sha256]\nkexec_module = \"{dummy_hex}\"\nkernel = \"{dummy_hex}\"\ndtb = \"{dummy_hex}\"\ninitramfs = \"{dummy_hex}\"\n"
+    );
+    assert!(matches!(
+        BootManifest::parse(&partial_sha_only),
+        Err(ManifestError::MissingField("initramfs"))
+    ));
+
+    let embedded_missing = format!(
+        "schema = 1\nname = \"x\"\nboard = \"b\"\nkexec_mode = \"embedded\"\n\
+         kexec_module = \"boot/k.ko\"\nkernel = \"boot/z\"\ndtb = \"boot/d.dtb\"\n\
+         [sha256]\nkexec_module = \"{dummy_hex}\"\nkernel = \"{dummy_hex}\"\ndtb = \"{dummy_hex}\"\n"
+    );
+    assert!(matches!(
+        BootManifest::parse(&embedded_missing),
+        Err(ManifestError::MissingField("initramfs"))
+    ));
 }
 
 #[cfg(target_os = "linux")]

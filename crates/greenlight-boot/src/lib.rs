@@ -25,7 +25,8 @@ pub use manifest::{
     ManifestError, PayloadKind, SafeRelPath, SafetyPolicy, Sha256Manifest,
 };
 pub use pack::{
-    DiscoveredArtifacts, PackError, PackOptions, PackResult, discover_artifacts, pack_boot_dir,
+    DiscoveredArtifacts, DiscoveredArtifactsOptional, PackError, PackOptions, PackResult,
+    discover_artifacts, discover_artifacts_optional, pack_boot_dir, resolve_kexec_mode,
 };
 pub use platform::{
     ChainloadPlatform, KexecRequest, MockPlatform, PlatformConfig, PlatformError, PlatformEvent,
@@ -51,9 +52,9 @@ pub use state::{
 pub use vault::{
     DEFAULT_VAULT_CACHE_FILENAME, MAX_VAULT_ENTRY_COUNT, MAX_VAULT_HANDOFF_BYTES,
     MAX_VAULT_PAYLOAD_BYTES, PHYS_VAULT, VAULT_HEADER_LEN, VAULT_MAGIC, VAULT_VERSION, VaultBundle,
-    VaultEntry, VaultEntryKind, VaultHandoffError, VaultPackSources, VaultUnpackPaths,
-    VaultUnpackSummary, atomic_write_nofollow, collect_vault_bundle, crc32_ieee,
-    load_vault_cache_file, unpack_bundle_to_roots, zeroize_bytes,
+    VaultEntry, VaultEntryKind, VaultHandoffError, VaultPackSources, VaultPackWriteOutcome,
+    VaultUnpackPaths, VaultUnpackSummary, atomic_write_nofollow, collect_vault_bundle, crc32_ieee,
+    load_vault_cache_file, unpack_bundle_to_roots, write_vault_cache_guarded, zeroize_bytes,
 };
 pub use verify::{
     MAX_DTB_BYTES, MAX_INITRAMFS_BYTES, MAX_KERNEL_BYTES, MAX_KEXEC_MODULE_BYTES,

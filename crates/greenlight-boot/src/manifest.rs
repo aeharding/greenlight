@@ -1,8 +1,9 @@
 //! Strict schema v1 parser, validator, and serializer for `/cmu-boot.toml`.
 //!
 //! Implements the Generic CMU SD-Card Chainload Boot Specification (`docs/boot-spec.md`):
-//! - Requires `schema = 1`, `name`, `board`, all 4 relative payload paths
-//!   (`kexec_module`, `kernel`, `dtb`, `initramfs`), and all 4 `[sha256]` digests.
+//! - Requires `schema = 1`, `name`, `board`, relative payload paths (`kexec_module`, `kernel`,
+//!   `dtb`, plus `initramfs` in `embedded` mode — optional in `staged` mode when initramfs is
+//!   embedded inside the single-pass LZ4 `zImage`), and matching `[sha256]` digests.
 //! - Rejects path traversal (`..`), `.`, absolute paths, backslashes, drive
 //!   prefixes, control chars, duplicate keys/tables, and unknown keys/tables.
 
@@ -243,15 +244,17 @@ pub struct Sha256Manifest {
     pub kexec_module: Digest,
     pub kernel: Digest,
     pub dtb: Digest,
-    pub initramfs: Digest,
+    /// Required in `KexecMode::Embedded`; optional (`None`) in `KexecMode::Staged` when
+    /// initramfs is embedded directly inside `zImage` (`CONFIG_INITRAMFS_SOURCE`).
+    pub initramfs: Option<Digest>,
 }
 
 impl Sha256Manifest {
-    pub fn get(&self, kind: PayloadKind) -> Digest {
+    pub fn get(&self, kind: PayloadKind) -> Option<Digest> {
         match kind {
-            PayloadKind::KexecModule => self.kexec_module,
-            PayloadKind::Kernel => self.kernel,
-            PayloadKind::Dtb => self.dtb,
+            PayloadKind::KexecModule => Some(self.kexec_module),
+            PayloadKind::Kernel => Some(self.kernel),
+            PayloadKind::Dtb => Some(self.dtb),
             PayloadKind::Initramfs => self.initramfs,
         }
     }
@@ -285,7 +288,9 @@ pub struct BootManifest {
     pub kexec_module: SafeRelPath,
     pub kernel: SafeRelPath,
     pub dtb: SafeRelPath,
-    pub initramfs: SafeRelPath,
+    /// Standalone initramfs path (required in `KexecMode::Embedded`; optional in `KexecMode::Staged`
+    /// when initramfs is embedded inside the single-pass `zImage` to save CMUBOOT FAT32 space).
+    pub initramfs: Option<SafeRelPath>,
     pub cmdline: Option<String>,
     pub sha256: Sha256Manifest,
     pub safety: SafetyPolicy,
@@ -538,13 +543,30 @@ impl BootManifest {
         let kexec_module = kexec_module.ok_or(ManifestError::MissingField("kexec_module"))?;
         let kernel = kernel.ok_or(ManifestError::MissingField("kernel"))?;
         let dtb = dtb.ok_or(ManifestError::MissingField("dtb"))?;
-        let initramfs = initramfs.ok_or(ManifestError::MissingField("initramfs"))?;
+
+        // Strict fail-closed `initramfs` <-> `sha256.initramfs` pairing:
+        // - `KexecMode::Embedded`: BOTH `initramfs` and `sha256.initramfs` are mandatory.
+        // - `KexecMode::Staged`: either BOTH are present (full 4-payload manifest) OR BOTH are
+        //   omitted (3-payload manifest where initramfs is embedded inside `zImage`).
+        let (initramfs, sha_initramfs) = match (kexec_mode, initramfs, sha_initramfs) {
+            (KexecMode::Embedded, None, _) => return Err(ManifestError::MissingField("initramfs")),
+            (KexecMode::Embedded, Some(_), None) => {
+                return Err(ManifestError::MissingField("sha256.initramfs"));
+            }
+            (KexecMode::Staged, Some(_), None) => {
+                return Err(ManifestError::MissingField("sha256.initramfs"));
+            }
+            (KexecMode::Staged, None, Some(_)) => {
+                return Err(ManifestError::MissingField("initramfs"));
+            }
+            (_, path, digest) => (path, digest),
+        };
 
         let sha256 = Sha256Manifest {
             kexec_module: sha_kexec.ok_or(ManifestError::MissingField("sha256.kexec_module"))?,
             kernel: sha_kernel.ok_or(ManifestError::MissingField("sha256.kernel"))?,
             dtb: sha_dtb.ok_or(ManifestError::MissingField("sha256.dtb"))?,
-            initramfs: sha_initramfs.ok_or(ManifestError::MissingField("sha256.initramfs"))?,
+            initramfs: sha_initramfs,
         };
 
         Ok(Self {
@@ -562,22 +584,21 @@ impl BootManifest {
         })
     }
 
-    /// Return all 4 mandatory payloads in canonical verification order.
-    pub fn payloads(&self) -> [(PayloadKind, &SafeRelPath, Digest); 4] {
-        [
-            (
-                PayloadKind::KexecModule,
-                &self.kexec_module,
-                self.sha256.kexec_module,
-            ),
-            (PayloadKind::Kernel, &self.kernel, self.sha256.kernel),
-            (PayloadKind::Dtb, &self.dtb, self.sha256.dtb),
-            (
-                PayloadKind::Initramfs,
-                &self.initramfs,
-                self.sha256.initramfs,
-            ),
-        ]
+    /// Return all declared payloads in canonical verification order (3 in staged-embedded-initramfs
+    /// mode, or 4 when a standalone `initramfs` is included).
+    pub fn payloads(&self) -> Vec<(PayloadKind, &SafeRelPath, Digest)> {
+        let mut out = Vec::with_capacity(4);
+        out.push((
+            PayloadKind::KexecModule,
+            &self.kexec_module,
+            self.sha256.kexec_module,
+        ));
+        out.push((PayloadKind::Kernel, &self.kernel, self.sha256.kernel));
+        out.push((PayloadKind::Dtb, &self.dtb, self.sha256.dtb));
+        if let (Some(rel), Some(digest)) = (&self.initramfs, self.sha256.initramfs) {
+            out.push((PayloadKind::Initramfs, rel, digest));
+        }
+        out
     }
 
     /// Compute a canonical fingerprint of this boot image (board, paths, cmdline, and 4 digests).
@@ -627,10 +648,12 @@ impl BootManifest {
         ));
         out.push_str(&format!("kernel = {}\n", toml_quote(self.kernel.as_str())));
         out.push_str(&format!("dtb = {}\n", toml_quote(self.dtb.as_str())));
-        out.push_str(&format!(
-            "initramfs = {}\n",
-            toml_quote(self.initramfs.as_str())
-        ));
+        if let Some(ref initramfs) = self.initramfs {
+            out.push_str(&format!(
+                "initramfs = {}\n",
+                toml_quote(initramfs.as_str())
+            ));
+        }
         if let Some(ref cmd) = self.cmdline {
             out.push('\n');
             out.push_str("# Optional kernel cmdline override\n");
@@ -651,10 +674,12 @@ impl BootManifest {
             "dtb = {}\n",
             toml_quote(&self.sha256.dtb.to_hex())
         ));
-        out.push_str(&format!(
-            "initramfs = {}\n",
-            toml_quote(&self.sha256.initramfs.to_hex())
-        ));
+        if let Some(ref sha_initramfs) = self.sha256.initramfs {
+            out.push_str(&format!(
+                "initramfs = {}\n",
+                toml_quote(&sha_initramfs.to_hex())
+            ));
+        }
         out.push('\n');
         out.push_str("# Safety policy\n");
         out.push_str("[safety]\n");

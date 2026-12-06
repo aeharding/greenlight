@@ -72,7 +72,7 @@ pub struct KexecRequest<'a> {
     pub module_path: &'a Path,
     pub kernel_path: &'a Path,
     pub dtb_path: &'a Path,
-    pub initramfs_path: &'a Path,
+    pub initramfs_path: Option<&'a Path>,
     pub cmdline: Option<&'a str>,
     pub module_params: &'a str,
 }

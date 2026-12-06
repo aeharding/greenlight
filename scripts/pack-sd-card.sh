@@ -31,6 +31,7 @@ KEXEC_MODULE=""
 KERNEL_PATH=""
 DTB_PATH=""
 INITRAMFS_PATH=""
+NO_INITRAMFS=0
 KEXEC_MODE="auto"
 BOOT_SUBDIR="boot"
 
@@ -86,7 +87,8 @@ Payload options (#18 staged oc_kexec_jump.ko + .cpio.xz/.cpio.gz supported):
   --kexec-module <PATH>         Explicit path to oc_kexec_jump*.ko (or legacy oc_kexec*.ko)
   --kernel <PATH>               Explicit path to zImage*
   --dtb <PATH>                  Explicit path to *.dtb
-  --initramfs <PATH>            Explicit path to initramfs*.cpio.{xz,gz}
+  --initramfs <PATH>            Explicit path to initramfs*.cpio.{cpio,lz4,zst,xz,gz}
+  --no-initramfs                Omit standalone initramfs on CMUBOOT (staged mode only; fits 63 MiB CMUBOOT)
   --kexec-mode <auto|staged|embedded>
                                 Kexec handoff mode (default: auto -> staged for oc_kexec_jump*.ko,
                                 DDR3 stager supporting up to 64 MiB payloads)
@@ -136,6 +138,7 @@ while [[ $# -gt 0 ]]; do
     --kernel) need_val "$@"; KERNEL_PATH="$2"; shift 2 ;;
     --dtb) need_val "$@"; DTB_PATH="$2"; shift 2 ;;
     --initramfs) need_val "$@"; INITRAMFS_PATH="$2"; shift 2 ;;
+    --no-initramfs) NO_INITRAMFS=1; shift ;;
     --kexec-mode) need_val "$@"; KEXEC_MODE="$2"; shift 2 ;;
     --boot-subdir) need_val "$@"; BOOT_SUBDIR="$2"; shift 2 ;;
     --name) need_val "$@"; OS_NAME="$2"; shift 2 ;;
@@ -977,6 +980,183 @@ case "$KEXEC_MODE" in
     ;;
 esac
 
+if [[ "$NO_INITRAMFS" -eq 1 && -n "$INITRAMFS_PATH" ]]; then
+  echo "error: --no-initramfs and --initramfs are mutually exclusive" >&2
+  exit 2
+fi
+if [[ "$NO_INITRAMFS" -eq 1 && "$KEXEC_MODE" == "embedded" ]]; then
+  echo "error: --no-initramfs is only supported in staged kexec mode (embedded requires standalone initramfs)" >&2
+  exit 2
+fi
+
+# Auto-fit 63 MiB FAT32 CMUBOOT in staged mode (#45 P1-2): when --artifact-dir contains a
+# single-pass zImage that already embeds a valid uncompressed cpio AND a redundant standalone
+# uncompressed `.cpio` (e.g. 36.6 MiB alongside 26.1 MiB zImage), automatically omit the
+# redundant standalone copy unless the caller explicitly passed --initramfs <PATH>.
+# Compressed standalone `.cpio.{gz,xz,lz4,zst}` remain packed by default for v1.0.x compatibility.
+if [[ "$NO_INITRAMFS" -eq 0 && -z "$INITRAMFS_PATH" && -n "$ARTIFACT_DIR" && "$KEXEC_MODE" != "embedded" ]]; then
+  AUTO_OMIT_NAME="$(python3 - "$ARTIFACT_DIR" "$KEXEC_MODULE" "$KERNEL_PATH" "$KEXEC_MODE" <<'PY'
+import lzma, os, pathlib, shutil, struct, subprocess, sys, zlib
+
+art_dir = pathlib.Path(sys.argv[1])
+kexec_ov, kern_ov, kmode = sys.argv[2], sys.argv[3], sys.argv[4]
+
+def collect(d: pathlib.Path):
+    out = []
+    if not d.is_dir():
+        return out
+    for p in sorted(d.iterdir()):
+        if not p.is_symlink() and p.is_file():
+            out.append(p)
+    return out
+
+files = collect(art_dir) + collect(art_dir / "boot")
+
+# 1. Confirm staged mode (explicit staged or jump module)
+if kmode == "staged":
+    is_staged = True
+else:
+    if kexec_ov:
+        kexec_name = os.path.basename(kexec_ov).lower()
+        is_staged = "jump" in kexec_name
+    else:
+        ko_cands = [p for p in files if p.name.startswith("oc_kexec") and p.name.endswith(".ko")]
+        jump_cands = [p for p in ko_cands if p.name.startswith("oc_kexec_jump")]
+        is_staged = len(jump_cands) == 1 or (len(ko_cands) == 1 and "jump" in ko_cands[0].name.lower())
+if not is_staged:
+    sys.exit(0)
+
+# 2. Check if standalone initramfs candidate is uncompressed `.cpio`
+exts = (".cpio", ".cpio.lz4", ".cpio.zst", ".cpio.xz", ".cpio.gz")
+icands = [p for p in files if p.name.startswith("initramfs") and p.name.endswith(exts)]
+if not icands:
+    icands = [p for p in files if p.name.endswith(exts) and "overlay" not in p.name]
+raw_cands = [p for p in icands if p.name.endswith(".cpio")]
+if len(raw_cands) != 1:
+    sys.exit(0)
+raw_cpio_cand = raw_cands[0]
+
+# 3. Locate chosen zImage and verify it actually embeds a valid uncompressed cpio!
+if kern_ov:
+    kp = pathlib.Path(kern_ov)
+else:
+    kcands = [p for p in files if p.name.startswith("zImage")]
+    non_dtb = [p for p in kcands if not p.name.endswith("-dtb")]
+    if len(kcands) > 1 and len(non_dtb) == 1:
+        kcands = non_dtb
+    if len(kcands) != 1:
+        sys.exit(0)
+    kp = kcands[0]
+if not kp.is_file():
+    sys.exit(0)
+
+zdata = kp.read_bytes()
+if len(zdata) >= 0x30 and zdata[0x24:0x28] == b"\x18\x28\x6f\x01":
+    zs, ze = struct.unpack_from("<II", zdata, 0x28)
+    if ze > zs and (ze - zs) < len(zdata) and zdata[ze - zs : ze - zs + 4] == b"\xd0\x0d\xfe\xed":
+        zdata = zdata[: ze - zs]
+
+HEX_BYTES = set(b"0123456789abcdefABCDEF")
+def has_valid_cpio(buf: bytes) -> bool:
+    for magic in (b"070701", b"070702"):
+        off = 0
+        while True:
+            idx = buf.find(magic, off)
+            if idx == -1 or idx + 110 > len(buf):
+                break
+            if all(b in HEX_BYTES for b in buf[idx + 6 : idx + 110]):
+                return True
+            off = idx + 6
+    return False
+
+def decode_lz4_block(src: bytes, max_out: int) -> bytes:
+    out = bytearray()
+    i, n = 0, len(src)
+    while i < n:
+        token = src[i]; i += 1
+        lit_len = token >> 4
+        if lit_len == 15:
+            while i < n:
+                b = src[i]; i += 1; lit_len += b
+                if b != 255: break
+        if i + lit_len > n: raise ValueError("trunc")
+        out.extend(src[i : i + lit_len]); i += lit_len
+        if len(out) >= max_out or i >= n: break
+        if i + 2 > n: raise ValueError("off")
+        offset = src[i] | (src[i + 1] << 8); i += 2
+        if offset == 0 or offset > len(out): raise ValueError("bad off")
+        ml = (token & 0x0F) + 4
+        if (token & 0x0F) == 15:
+            while i < n:
+                b = src[i]; i += 1; ml += b
+                if b != 255: break
+        for _ in range(ml):
+            out.append(out[-offset])
+            if len(out) >= max_out: return bytes(out)
+    return bytes(out)
+
+def decode_lz4_legacy(data: bytes, start: int, max_out: int = 96 * 1024 * 1024):
+    pos = start + 4
+    end_pos = pos
+    out = bytearray()
+    blocks = 0
+    while pos + 4 <= len(data) and len(out) < max_out:
+        blk_sz = struct.unpack_from("<I", data, pos)[0]; pos += 4
+        if blk_sz == 0 or blk_sz > 16 * 1024 * 1024 or pos + blk_sz > len(data): break
+        try:
+            dec = decode_lz4_block(data[pos : pos + blk_sz], max_out - len(out))
+        except ValueError:
+            if blocks > 0: break
+            raise
+        out.extend(dec); pos += blk_sz; end_pos = pos; blocks += 1
+    if blocks == 0 or not out: raise ValueError("empty")
+    return bytes(out), end_pos
+
+cands = []
+for magic in (b"\x1f\x8b\x08", b"\xfd7zXZ\x00", b"\x02\x21\x4c\x18", b"\x04\x22\x4d\x18", b"\x28\xb5\x2f\xfd"):
+    off = 0x30
+    while True:
+        idx = zdata.find(magic, off)
+        if idx == -1: break
+        out = None; end_pos = idx + len(magic)
+        try:
+            if magic == b"\x1f\x8b\x08":
+                d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                out = d.decompress(zdata[idx:], 128 * 1024 * 1024)
+                end_pos = len(zdata) - len(d.unused_data)
+            elif magic == b"\xfd7zXZ\x00":
+                d = lzma.LZMADecompressor()
+                out = d.decompress(zdata[idx:], 128 * 1024 * 1024)
+                end_pos = len(zdata) - len(d.unused_data)
+            elif magic == b"\x02\x21\x4c\x18":
+                out, end_pos = decode_lz4_legacy(zdata, idx)
+            elif magic == b"\x04\x22\x4d\x18" and shutil.which("lz4"):
+                p = subprocess.run([shutil.which("lz4"), "-dc"], input=zdata[idx:], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                if p.returncode == 0: out = p.stdout; end_pos = len(zdata)
+            elif magic == b"\x28\xb5\x2f\xfd" and shutil.which("zstd"):
+                p = subprocess.run([shutil.which("zstd"), "-dc"], input=zdata[idx:], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                if p.returncode == 0: out = p.stdout; end_pos = len(zdata)
+        except Exception:
+            out = None
+        if out and len(out) >= 64 * 1024 and end_pos > idx:
+            cands.append((idx, end_pos, out))
+            off = max(idx + len(magic), end_pos)
+        else:
+            off = idx + len(magic)
+
+top = [c for c in cands if not any(o[0] < c[0] < o[1] for o in cands)]
+if top:
+    best = max(top, key=lambda c: (len(c[2]), -c[0]))
+    if has_valid_cpio(best[2]):
+        print(raw_cpio_cand.name)
+PY
+)"
+  if [[ -n "$AUTO_OMIT_NAME" ]]; then
+    echo "  [INFO] Staged mode: omitting redundant standalone uncompressed ${AUTO_OMIT_NAME} already embedded in zImage (pass --initramfs <PATH> to include explicitly)"
+    NO_INITRAMFS=1
+  fi
+fi
+
 # Build greenlight-boot pack argument array
 PACK_ARGS=(
   pack
@@ -993,6 +1173,7 @@ PACK_ARGS=(
 [[ -n "$KERNEL_PATH" ]] && PACK_ARGS+=(--kernel "$KERNEL_PATH")
 [[ -n "$DTB_PATH" ]] && PACK_ARGS+=(--dtb "$DTB_PATH")
 [[ -n "$INITRAMFS_PATH" ]] && PACK_ARGS+=(--initramfs "$INITRAMFS_PATH")
+[[ "$NO_INITRAMFS" -eq 1 ]] && PACK_ARGS+=(--no-initramfs)
 [[ -n "$CMDLINE" ]] && PACK_ARGS+=(--cmdline "$CMDLINE")
 
 # Pre-validate --cmdline and --carrier-bin upfront (fail closed before mutating anything!)

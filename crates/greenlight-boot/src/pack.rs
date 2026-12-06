@@ -30,6 +30,32 @@ pub struct DiscoveredArtifacts {
     pub initramfs: PathBuf,
 }
 
+/// Resolved source paths when `initramfs` is optional (e.g. `KexecMode::Staged` with initramfs
+/// embedded inside `zImage` via `CONFIG_INITRAMFS_SOURCE`).
+#[derive(Debug, Clone)]
+pub struct DiscoveredArtifactsOptional {
+    pub kexec_module: PathBuf,
+    pub kernel: PathBuf,
+    pub dtb: PathBuf,
+    pub initramfs: Option<PathBuf>,
+}
+
+/// Resolve the effective [`KexecMode`] from an explicit override or `kexec_module` filename.
+pub fn resolve_kexec_mode(explicit: Option<KexecMode>, kexec_module_src: &Path) -> KexecMode {
+    explicit.unwrap_or_else(|| {
+        let is_jump = kexec_module_src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase().contains("jump"))
+            .unwrap_or(false);
+        if is_jump {
+            KexecMode::Staged
+        } else {
+            KexecMode::Embedded
+        }
+    })
+}
+
 /// Options controlling `greenlight-boot pack`.
 #[derive(Debug, Clone)]
 pub struct PackOptions {
@@ -43,6 +69,9 @@ pub struct PackOptions {
     pub kexec_module_src: PathBuf,
     pub kernel_src: PathBuf,
     pub dtb_src: PathBuf,
+    /// Standalone initramfs source path. May be an empty `PathBuf::new()` in `KexecMode::Staged`
+    /// to omit the redundant standalone initramfs copy on FAT32 `CMUBOOT` (strictly rejected in
+    /// `KexecMode::Embedded`).
     pub initramfs_src: PathBuf,
     /// Subdirectory inside `out_dir` where payloads are copied (default `"boot"`).
     pub boot_subdir: String,
@@ -96,6 +125,42 @@ pub fn discover_artifacts(
     dtb_override: Option<PathBuf>,
     initramfs_override: Option<PathBuf>,
 ) -> Result<DiscoveredArtifacts, PackError> {
+    let found = discover_artifacts_optional(
+        artifact_dir,
+        kexec_override,
+        kernel_override,
+        dtb_override,
+        initramfs_override,
+        false,
+        false,
+    )?;
+    let initramfs = found.initramfs.ok_or_else(|| {
+        PackError::Discovery(format!(
+            "no `initramfs` artifact found in {} (pass --initramfs explicitly)",
+            artifact_dir.display()
+        ))
+    })?;
+    Ok(DiscoveredArtifacts {
+        kexec_module: found.kexec_module,
+        kernel: found.kernel,
+        dtb: found.dtb,
+        initramfs,
+    })
+}
+
+/// Auto-discover build outputs with optional standalone `initramfs` handling for `KexecMode::Staged`:
+/// - `omit_initramfs == true`: skips initramfs discovery entirely (`initramfs = None`).
+/// - `allow_missing_initramfs == true`: returns `initramfs = None` if no standalone initramfs
+///   archive is present in `artifact_dir` (still rejects ambiguous multiple matches).
+pub fn discover_artifacts_optional(
+    artifact_dir: &Path,
+    kexec_override: Option<PathBuf>,
+    kernel_override: Option<PathBuf>,
+    dtb_override: Option<PathBuf>,
+    initramfs_override: Option<PathBuf>,
+    omit_initramfs: bool,
+    allow_missing_initramfs: bool,
+) -> Result<DiscoveredArtifactsOptional, PackError> {
     let mut files = Vec::new();
     collect_regular_files(artifact_dir, &mut files)?;
     let boot_sub = artifact_dir.join("boot");
@@ -178,43 +243,51 @@ pub fn discover_artifacts(
             || n.ends_with(".cpio.xz")
             || n.ends_with(".cpio.gz")
     };
-    let initramfs = match initramfs_override {
-        Some(p) => p,
-        None => {
-            let mut candidates: Vec<&PathBuf> = files
-                .iter()
-                .filter(|p| {
-                    file_name_str(p)
-                        .map(|n| n.starts_with("initramfs") && is_initramfs_ext(n))
-                        .unwrap_or(false)
-                })
-                .collect();
-            if candidates.is_empty() {
-                candidates = files
+    let initramfs = if omit_initramfs {
+        None
+    } else {
+        match initramfs_override {
+            Some(p) => Some(p),
+            None => {
+                let mut candidates: Vec<&PathBuf> = files
                     .iter()
                     .filter(|p| {
                         file_name_str(p)
-                            .map(|n| is_initramfs_ext(n) && !n.contains("overlay"))
+                            .map(|n| n.starts_with("initramfs") && is_initramfs_ext(n))
                             .unwrap_or(false)
                     })
                     .collect();
-            }
-            // Prefer uncompressed `.cpio` (single-pass LZ4 zImage companion) if present uniquely alongside legacy compressed archives.
-            if candidates.len() > 1 {
-                let raw_only: Vec<&PathBuf> = candidates
-                    .iter()
-                    .copied()
-                    .filter(|p| file_name_str(p).map(|n| n.ends_with(".cpio")).unwrap_or(false))
-                    .collect();
-                if raw_only.len() == 1 {
-                    candidates = raw_only;
+                if candidates.is_empty() {
+                    candidates = files
+                        .iter()
+                        .filter(|p| {
+                            file_name_str(p)
+                                .map(|n| is_initramfs_ext(n) && !n.contains("overlay"))
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                }
+                // Prefer uncompressed `.cpio` (single-pass LZ4 zImage companion) if present uniquely alongside legacy compressed archives.
+                if candidates.len() > 1 {
+                    let raw_only: Vec<&PathBuf> = candidates
+                        .iter()
+                        .copied()
+                        .filter(|p| file_name_str(p).map(|n| n.ends_with(".cpio")).unwrap_or(false))
+                        .collect();
+                    if raw_only.len() == 1 {
+                        candidates = raw_only;
+                    }
+                }
+                if candidates.is_empty() && allow_missing_initramfs {
+                    None
+                } else {
+                    Some(choose_one(candidates, PayloadKind::Initramfs, artifact_dir)?)
                 }
             }
-            choose_one(candidates, PayloadKind::Initramfs, artifact_dir)?
         }
     };
 
-    Ok(DiscoveredArtifacts {
+    Ok(DiscoveredArtifactsOptional {
         kexec_module,
         kernel,
         dtb,
@@ -225,6 +298,16 @@ pub fn discover_artifacts(
 /// Pack a FAT32 `CMUBOOT`-ready directory, write `cmu-boot.toml`, reset `cmu-boot.state`,
 /// and run a complete post-pack verification from disk.
 pub fn pack_boot_dir(opts: &PackOptions) -> Result<PackResult, PackError> {
+    let resolved_mode = resolve_kexec_mode(opts.kexec_mode, &opts.kexec_module_src);
+    let omit_initramfs = opts.initramfs_src.as_os_str().is_empty();
+    if omit_initramfs && resolved_mode != KexecMode::Staged {
+        return Err(PackError::InvalidInput(
+            "kexec_mode = \"embedded\" requires a standalone --initramfs payload \
+             (omitting initramfs is only supported in kexec_mode = \"staged\")"
+                .to_string(),
+        ));
+    }
+
     fs::create_dir_all(&opts.out_dir).map_err(|e| PackError::Io {
         path: opts.out_dir.clone(),
         source: e.to_string(),
@@ -237,22 +320,12 @@ pub fn pack_boot_dir(opts: &PackOptions) -> Result<PackResult, PackError> {
     )?;
     let (kernel_rel, kernel_sha) = stage_payload(opts, PayloadKind::Kernel, &opts.kernel_src)?;
     let (dtb_rel, dtb_sha) = stage_payload(opts, PayloadKind::Dtb, &opts.dtb_src)?;
-    let (initramfs_rel, initramfs_sha) =
-        stage_payload(opts, PayloadKind::Initramfs, &opts.initramfs_src)?;
-
-    let resolved_mode = opts.kexec_mode.unwrap_or_else(|| {
-        let is_jump = opts
-            .kexec_module_src
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.to_ascii_lowercase().contains("jump"))
-            .unwrap_or(false);
-        if is_jump {
-            KexecMode::Staged
-        } else {
-            KexecMode::Embedded
-        }
-    });
+    let (initramfs_rel, initramfs_sha) = if omit_initramfs {
+        (None, None)
+    } else {
+        let (rel, sha) = stage_payload(opts, PayloadKind::Initramfs, &opts.initramfs_src)?;
+        (Some(rel), Some(sha))
+    };
 
     let manifest = BootManifest {
         schema: MANIFEST_SCHEMA_V1,
