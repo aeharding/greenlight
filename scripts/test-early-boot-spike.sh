@@ -41,7 +41,7 @@ echo "=== Greenlight OS Early-Boot Spike & Open Connect Co-Residency Tests (#32 
 # ---------------------------------------------------------------------------
 # 1. POSIX sh Syntax, Zero-Brick & Public-Repo Hygiene Audit
 # ---------------------------------------------------------------------------
-echo "[1/6] POSIX sh syntax, zero-brick mmcblk* exclusion & public hygiene"
+echo "[1/7] POSIX sh syntax, zero-brick mmcblk* exclusion & public hygiene"
 for f in "${EARLY_DIR}/greenlight-early-hook.sh" \
          "${EARLY_DIR}/install-early-hook.sh" \
          "${EARLY_DIR}/uninstall-early-hook.sh" \
@@ -69,7 +69,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2. Mandatory Open Connect Protected-File Blocklist (Fail-Closed)
 # ---------------------------------------------------------------------------
-echo "[2/6] Open Connect protected-file blocklist (fail-closed)"
+echo "[2/7] Open Connect protected-file blocklist (fail-closed)"
 OC_MOCK="${TMP_ROOT}/oc-cmu"
 mkdir -p "${OC_MOCK}"/{etc/init.d,etc/ssh,usr/bin,jci/sm,jci/scripts,jci/vui/plugins,tmp/mnt/data_persist/open-connect}
 printf '#!/bin/sh\n# /usr/bin/autostart comment line\nmount -t proc proc /proc\n/usr/bin/autostart\n' > "${OC_MOCK}/etc/init.d/rcS"
@@ -111,7 +111,7 @@ done
 # ---------------------------------------------------------------------------
 # 3. Side-by-Side Open Connect Co-Residency (Install, Placement, Uninstall)
 # ---------------------------------------------------------------------------
-echo "[3/6] Side-by-side Open Connect co-residency (zero clobbering, pre-autostart placement)"
+echo "[3/7] Side-by-side Open Connect co-residency (zero clobbering, pre-autostart placement)"
 # P1-2 regression: indented early error-branch `exit 1` BEFORE `/usr/bin/autostart` must NOT capture hook!
 printf '#!/bin/sh\n# /usr/bin/autostart comment line\nmount -t proc proc /proc\nif [ ! -d /proc/1 ]; then\n    exit 1\nfi\n/usr/bin/autostart\n' > "${OC_MOCK}/etc/init.d/rcS"
 chmod 755 "${OC_MOCK}/etc/init.d/rcS"
@@ -184,7 +184,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Double-Invocation Guard (Early Hook -> Secondary stage_1.sh Hook)
 # ---------------------------------------------------------------------------
-echo "[4/6] Double-invocation guard & deferred_no_usb handoff"
+echo "[4/7] Double-invocation guard & deferred_no_usb handoff"
 CMUBOOT_MOCK="${TMP_ROOT}/cmuboot"
 HOOK_TMP="${TMP_ROOT}/hook-tmp"
 STATE_MOCK="${TMP_ROOT}/boot-state"
@@ -256,7 +256,7 @@ assert_eq "$(cat "$RUN_COUNT")" "1" "P1-3: secondary stage_1.sh hook still execu
 # ---------------------------------------------------------------------------
 # 5. Symlink Rejection & Oversized (>8 MiB) Binary Fail-Closed Guard (P2-1)
 # ---------------------------------------------------------------------------
-echo "[5/6] Symlink rejection & oversized (>8 MiB) binary fail-closed guard"
+echo "[5/7] Symlink rejection & oversized (>8 MiB) binary fail-closed guard"
 rm -f "$STATE_MOCK" "$RUN_COUNT"
 SYM_BOOT="${TMP_ROOT}/sym-cmuboot"
 mkdir -p "$SYM_BOOT"
@@ -293,7 +293,7 @@ fi
 # ---------------------------------------------------------------------------
 # 6. Zero-Write Bench Probe v2 Sanity, ELF Filter & VBUS/Init Discovery Tests
 # ---------------------------------------------------------------------------
-echo "[6/6] Zero-write bench-probe-early-boot.sh v2 smoke, ELF-skip & VBUS/init tests"
+echo "[6/7] Zero-write bench-probe-early-boot.sh v2 smoke, ELF-skip & VBUS/init tests"
 probe_out="$(sh "${EARLY_DIR}/bench-probe-early-boot.sh")"
 if printf '%s' "$probe_out" | grep -Fq "=== PROBE COMPLETE ==="; then
     pass "bench-probe-early-boot.sh completes cleanly read-only"
@@ -361,6 +361,229 @@ if grep -Fq "usb-storage.ko" "$PROBE_FILE" \
     pass "Probe #2 captures text USB scripts, sm.conf, 0424:2640 auth, GPIO VBUS, regulator & Reverse"
 else
     fail "Probe #2 missing expected USB/GPIO/regulator/sm.conf discovery fields"
+fi
+
+# ---------------------------------------------------------------------------
+# 7. Opt-In GL_EARLY_USB_BRINGUP=1: VID:PID Allowlist, FMVSS 111 & Fallthrough
+# ---------------------------------------------------------------------------
+echo "[7/7] Opt-in GL_EARLY_USB_BRINGUP=1 (VID:PID allowlist, FMVSS 111 pre-check & fallthrough)"
+
+setup_usb_sysfs_mock() {
+    local root="$1"
+    rm -rf "$root"
+    mkdir -p \
+        "${root}/proc" \
+        "${root}/devices/virtual/gpio/DO_HOST1_PWR" \
+        "${root}/devices/platform/GpioChip/gpio/DO_USB_PWR_EN" \
+        "${root}/devices/virtual/gpio/Reverse" \
+        "${root}/sys/class/gpio" \
+        "${root}/sys/bus/usb/devices/usb1" \
+        "${root}/sys/bus/usb/devices/usb2" \
+        "${root}/sys/bus/usb/devices/1-1" \
+        "${root}/sys/bus/usb/devices/1-1.2" \
+        "${root}/sys/bus/usb/devices/2-1" \
+        "${root}/sys/bus/usb/devices/2-1.1" \
+        "${root}/sys/bus/usb/devices/2-1.1:1.0" \
+        "${root}/sys/bus/usb/devices/2-1.3" \
+        "${root}/sys/bus/usb/devices/2-1.4" \
+        "${root}/sys/bus/usb/devices/2-1.9"
+
+    # Match real Linux 3.0.35 sysfs symlink layout for /sys/class/gpio/*
+    ln -s "${root}/devices/virtual/gpio/DO_HOST1_PWR" "${root}/sys/class/gpio/DO_HOST1_PWR"
+    ln -s "${root}/devices/platform/GpioChip/gpio/DO_USB_PWR_EN" "${root}/sys/class/gpio/DO_USB_PWR_EN"
+    ln -s "${root}/devices/virtual/gpio/Reverse" "${root}/sys/class/gpio/Reverse"
+
+    printf '0\n' > "${root}/devices/virtual/gpio/DO_HOST1_PWR/value"
+    printf '0\n' > "${root}/devices/platform/GpioChip/gpio/DO_USB_PWR_EN/value"
+    # Stock Park: Reverse value=1, active_low=1
+    printf '1\n' > "${root}/devices/virtual/gpio/Reverse/value"
+    printf '1\n' > "${root}/devices/virtual/gpio/Reverse/active_low"
+    printf 'wl12xx 190732 0 - Live 0x7f3de000\n' > "${root}/proc/modules"
+
+    printf '0\n' > "${root}/sys/bus/usb/devices/usb1/authorized_default"
+    printf '0\n' > "${root}/sys/bus/usb/devices/usb2/authorized_default"
+
+    # Bus 1 internal devices (MUST remain untouched)
+    printf '0508\n' > "${root}/sys/bus/usb/devices/1-1/idVendor"
+    printf 'b002\n' > "${root}/sys/bus/usb/devices/1-1/idProduct"
+    printf '0\n'    > "${root}/sys/bus/usb/devices/1-1/authorized"
+    printf '0424\n' > "${root}/sys/bus/usb/devices/1-1.2/idVendor"
+    printf '2530\n' > "${root}/sys/bus/usb/devices/1-1.2/idProduct"
+    printf '0\n'    > "${root}/sys/bus/usb/devices/1-1.2/authorized"
+
+    # Bus 2 allowlisted center-console hub (0424:2640) & SD reader (0424:4040)
+    printf '0424\n' > "${root}/sys/bus/usb/devices/2-1/idVendor"
+    printf '2640\n' > "${root}/sys/bus/usb/devices/2-1/idProduct"
+    printf '0\n'    > "${root}/sys/bus/usb/devices/2-1/authorized"
+    printf '0424\n' > "${root}/sys/bus/usb/devices/2-1.1/idVendor"
+    printf '4040\n' > "${root}/sys/bus/usb/devices/2-1.1/idProduct"
+    printf '0\n'    > "${root}/sys/bus/usb/devices/2-1.1/authorized"
+
+    # Bus 2 non-allowlisted devices (Apple USB Ethernet & user flash drive — MUST stay 0!)
+    printf '05ac\n' > "${root}/sys/bus/usb/devices/2-1.3/idVendor"
+    printf '1402\n' > "${root}/sys/bus/usb/devices/2-1.3/idProduct"
+    printf '0\n'    > "${root}/sys/bus/usb/devices/2-1.3/authorized"
+    printf '0781\n' > "${root}/sys/bus/usb/devices/2-1.4/idVendor"
+    printf '5583\n' > "${root}/sys/bus/usb/devices/2-1.4/idProduct"
+    printf '0\n'    > "${root}/sys/bus/usb/devices/2-1.4/authorized"
+
+    # Adversarial symlinked authorized attribute -> MUST NOT follow/overwrite decoy!
+    printf '0424\n' > "${root}/sys/bus/usb/devices/2-1.9/idVendor"
+    printf '4040\n' > "${root}/sys/bus/usb/devices/2-1.9/idProduct"
+    printf 'UNTOUCHED_DECOY\n' > "${root}/decoy-auth"
+    ln -s "${root}/decoy-auth" "${root}/sys/bus/usb/devices/2-1.9/authorized"
+}
+
+USB_SYS="${TMP_ROOT}/usb-sysfs"
+MOCK_KO="${TMP_ROOT}/usb-storage.ko"
+INSMOD_LOG="${TMP_ROOT}/insmod.log"
+MOCK_INSMOD="${TMP_ROOT}/mock-insmod.sh"
+printf 'FAKE_KO\n' > "$MOCK_KO"
+cat > "$MOCK_INSMOD" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${INSMOD_LOG}"
+exit 0
+EOF
+chmod 755 "$MOCK_INSMOD"
+
+# 7a. Default GL_EARLY_USB_BRINGUP=0 MUST NOT touch GPIOs, USB auth, or insmod!
+setup_usb_sysfs_mock "$USB_SYS"
+rm -f "$STATE_MOCK" "$INSMOD_LOG"
+GL_EARLY_SYSFS_ROOT="$USB_SYS" GL_EARLY_USB_STORAGE_KO="$MOCK_KO" GL_EARLY_INSMOD_BIN="$MOCK_INSMOD" \
+    GL_EARLY_MOUNT_CANDIDATES="${TMP_ROOT}/absent" GL_EARLY_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${EARLY_DIR}/greenlight-early-hook.sh"
+assert_eq "$(cat "${USB_SYS}/sys/class/gpio/DO_HOST1_PWR/value")" "0" "default OFF leaves DO_HOST1_PWR untouched"
+assert_eq "$(cat "${USB_SYS}/sys/class/gpio/DO_USB_PWR_EN/value")" "0" "default OFF leaves DO_USB_PWR_EN untouched"
+assert_eq "$(cat "${USB_SYS}/sys/bus/usb/devices/2-1/authorized")" "0" "default OFF leaves 0424:2640 unauthorized"
+if [ ! -e "$INSMOD_LOG" ]; then
+    pass "default OFF never invokes insmod"
+else
+    fail "default OFF unexpectedly invoked insmod"
+fi
+
+# 7b. FMVSS 111 Reverse pre-check BEFORE early USB bring-up (stock active_low=1 value=0, raw gpio43=1, malformed)
+setup_usb_sysfs_mock "$USB_SYS"
+printf '0\n' > "${USB_SYS}/devices/virtual/gpio/Reverse/value"
+rm -f "$STATE_MOCK" "$INSMOD_LOG" "$RUN_COUNT"
+GL_EARLY_USB_BRINGUP=1 GL_EARLY_SYSFS_ROOT="$USB_SYS" GL_EARLY_USB_STORAGE_KO="$MOCK_KO" GL_EARLY_INSMOD_BIN="$MOCK_INSMOD" \
+    GL_EARLY_MOUNT_CANDIDATES="$CMUBOOT_MOCK" GL_EARLY_TMP_DIR="$HOOK_TMP" GL_EARLY_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${EARLY_DIR}/greenlight-early-hook.sh"
+assert_eq "$(cat "$STATE_MOCK")" "ran" "FMVSS 111 stock Reverse (active_low=1, val=0) aborts cleanly"
+assert_eq "$(cat "${USB_SYS}/sys/class/gpio/DO_USB_PWR_EN/value")" "0" "FMVSS 111 Reverse aborts BEFORE DO_USB_PWR_EN write"
+if [ ! -e "$INSMOD_LOG" ] && [ ! -e "$RUN_COUNT" ]; then
+    pass "FMVSS 111 Reverse aborts BEFORE insmod and greenlight-boot execution"
+else
+    fail "FMVSS 111 Reverse failed to abort before bring-up/execution"
+fi
+
+# Malformed Reverse/value fails CLOSED!
+setup_usb_sysfs_mock "$USB_SYS"
+printf 'corrupt\n' > "${USB_SYS}/devices/virtual/gpio/Reverse/value"
+rm -f "$STATE_MOCK" "$INSMOD_LOG" "$RUN_COUNT"
+GL_EARLY_USB_BRINGUP=1 GL_EARLY_SYSFS_ROOT="$USB_SYS" GL_EARLY_USB_STORAGE_KO="$MOCK_KO" GL_EARLY_INSMOD_BIN="$MOCK_INSMOD" \
+    GL_EARLY_MOUNT_CANDIDATES="$CMUBOOT_MOCK" GL_EARLY_TMP_DIR="$HOOK_TMP" GL_EARLY_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${EARLY_DIR}/greenlight-early-hook.sh"
+if [ ! -e "$INSMOD_LOG" ] && [ ! -e "$RUN_COUNT" ]; then
+    pass "FMVSS 111 malformed Reverse/value fails closed before bring-up/execution"
+else
+    fail "FMVSS 111 malformed Reverse/value did not fail closed"
+fi
+
+# Raw gpio43 (active_low=0, val=1 => Reverse) aborts before bring-up!
+setup_usb_sysfs_mock "$USB_SYS"
+rm -f "${USB_SYS}/sys/class/gpio/Reverse"
+mkdir -p "${USB_SYS}/sys/class/gpio/gpio43"
+printf '1\n' > "${USB_SYS}/sys/class/gpio/gpio43/value"
+printf '0\n' > "${USB_SYS}/sys/class/gpio/gpio43/active_low"
+rm -f "$STATE_MOCK" "$INSMOD_LOG" "$RUN_COUNT"
+GL_EARLY_USB_BRINGUP=1 GL_EARLY_SYSFS_ROOT="$USB_SYS" GL_EARLY_USB_STORAGE_KO="$MOCK_KO" GL_EARLY_INSMOD_BIN="$MOCK_INSMOD" \
+    GL_EARLY_MOUNT_CANDIDATES="$CMUBOOT_MOCK" GL_EARLY_TMP_DIR="$HOOK_TMP" GL_EARLY_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${EARLY_DIR}/greenlight-early-hook.sh"
+if [ ! -e "$INSMOD_LOG" ] && [ ! -e "$RUN_COUNT" ]; then
+    pass "FMVSS 111 raw gpio43 (active_low=0, val=1) aborts before bring-up/execution"
+else
+    fail "FMVSS 111 raw gpio43 Reverse did not abort"
+fi
+
+# 7c. Opt-in GL_EARLY_USB_BRINGUP=1 in Park (SD pulled fallthrough): strict VID:PID allowlist & zero blanket auth!
+setup_usb_sysfs_mock "$USB_SYS"
+rm -f "$STATE_MOCK" "$INSMOD_LOG"
+GL_EARLY_USB_BRINGUP=1 GL_EARLY_SYSFS_ROOT="$USB_SYS" GL_EARLY_USB_STORAGE_KO="$MOCK_KO" GL_EARLY_INSMOD_BIN="$MOCK_INSMOD" \
+    GL_EARLY_MOUNT_CANDIDATES="${TMP_ROOT}/absent" GL_EARLY_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${EARLY_DIR}/greenlight-early-hook.sh"
+assert_eq "$(cat "$INSMOD_LOG")" "$MOCK_KO" "opt-in bring-up loads zero-dep usb-storage.ko once"
+assert_eq "$(cat "${USB_SYS}/sys/class/gpio/DO_HOST1_PWR/value")" "1" "opt-in bring-up sets DO_HOST1_PWR=1"
+assert_eq "$(cat "${USB_SYS}/sys/class/gpio/DO_USB_PWR_EN/value")" "1" "opt-in bring-up sets VIP DO_USB_PWR_EN=1"
+assert_eq "$(cat "${USB_SYS}/sys/bus/usb/devices/2-1/authorized")" "1" "opt-in bring-up authorizes 0424:2640 hub"
+assert_eq "$(cat "${USB_SYS}/sys/bus/usb/devices/2-1.1/authorized")" "1" "opt-in bring-up authorizes 0424:4040 SD reader"
+assert_eq "$(cat "${USB_SYS}/sys/bus/usb/devices/usb1/authorized_default")" "0" "usb1 authorized_default remains 0 (no blanket auth)"
+assert_eq "$(cat "${USB_SYS}/sys/bus/usb/devices/usb2/authorized_default")" "0" "usb2 authorized_default remains 0 (no blanket auth)"
+assert_eq "$(cat "${USB_SYS}/sys/bus/usb/devices/1-1/authorized")" "0" "Bus 1 device 0508:b002 remains untouched"
+assert_eq "$(cat "${USB_SYS}/sys/bus/usb/devices/1-1.2/authorized")" "0" "Bus 1 device 0424:2530 remains untouched"
+assert_eq "$(cat "${USB_SYS}/sys/bus/usb/devices/2-1.3/authorized")" "0" "Bus 2 non-allowlisted 05ac:1402 remains 0 for stock jciUSBMGR"
+assert_eq "$(cat "${USB_SYS}/sys/bus/usb/devices/2-1.4/authorized")" "0" "Bus 2 non-allowlisted 0781:5583 remains 0 for stock jciUSBMGR"
+assert_eq "$(cat "${USB_SYS}/decoy-auth")" "UNTOUCHED_DECOY" "symlinked authorized attribute is never followed"
+assert_eq "$(cat "$STATE_MOCK")" "deferred_no_usb" "Pull-SD fallthrough after early USB bring-up exits cleanly"
+
+# 7d. Already-loaded usb_storage in /proc/modules skips redundant insmod
+setup_usb_sysfs_mock "$USB_SYS"
+printf 'usb_storage 34509 1 - Live 0x7f274000\n' >> "${USB_SYS}/proc/modules"
+rm -f "$STATE_MOCK" "$INSMOD_LOG"
+GL_EARLY_USB_BRINGUP=1 GL_EARLY_SYSFS_ROOT="$USB_SYS" GL_EARLY_USB_STORAGE_KO="$MOCK_KO" GL_EARLY_INSMOD_BIN="$MOCK_INSMOD" \
+    GL_EARLY_MOUNT_CANDIDATES="${TMP_ROOT}/absent" GL_EARLY_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${EARLY_DIR}/greenlight-early-hook.sh"
+if [ ! -e "$INSMOD_LOG" ]; then
+    pass "skips redundant insmod when usb_storage is already loaded in /proc/modules"
+else
+    fail "invoked insmod despite usb_storage already present in /proc/modules"
+fi
+
+# 7e. Multi-tick chained hub -> SD reader (2-1 -> 2-1.1) authorization & late mount handoff
+setup_usb_sysfs_mock "$USB_SYS"
+rm -rf "${USB_SYS}/sys/bus/usb/devices/2-1.1"
+LATE_SD="${TMP_ROOT}/late-cmuboot"
+rm -rf "$LATE_SD" "$STATE_MOCK" "$RUN_COUNT" "$INSMOD_LOG"
+(
+    # Simulate 2-1.1 (0424:4040) enumerating right after 2-1 (0424:2640) is authorized
+    _i=0
+    while [ "$_i" -lt 60 ]; do
+        if [ "$(cat "${USB_SYS}/sys/bus/usb/devices/2-1/authorized" 2>/dev/null || true)" = "1" ]; then
+            mkdir -p "${USB_SYS}/sys/bus/usb/devices/2-1.1"
+            printf '0424\n' > "${USB_SYS}/sys/bus/usb/devices/2-1.1/idVendor"
+            printf '4040\n' > "${USB_SYS}/sys/bus/usb/devices/2-1.1/idProduct"
+            printf '0\n'    > "${USB_SYS}/sys/bus/usb/devices/2-1.1/authorized"
+            break
+        fi
+        sleep 0.05
+        _i=$((_i + 1))
+    done
+    # Simulate CMUBOOT mounting right after 2-1.1 (0424:4040) is authorized
+    _j=0
+    while [ "$_j" -lt 60 ]; do
+        if [ "$(cat "${USB_SYS}/sys/bus/usb/devices/2-1.1/authorized" 2>/dev/null || true)" = "1" ]; then
+            mkdir -p "$LATE_SD"
+            cp "${CMUBOOT_MOCK}/cmu-boot.toml" "$LATE_SD/cmu-boot.toml"
+            cp "${CMUBOOT_MOCK}/greenlight-boot" "$LATE_SD/greenlight-boot"
+            chmod 644 "$LATE_SD/greenlight-boot"
+            break
+        fi
+        sleep 0.05
+        _j=$((_j + 1))
+    done
+) &
+BG_PID=$!
+GL_EARLY_USB_BRINGUP=1 GL_EARLY_WAIT_MS=3000 GL_EARLY_SYSFS_ROOT="$USB_SYS" GL_EARLY_USB_STORAGE_KO="$MOCK_KO" GL_EARLY_INSMOD_BIN="$MOCK_INSMOD" \
+    GL_EARLY_MOUNT_CANDIDATES="$LATE_SD" GL_EARLY_TMP_DIR="$HOOK_TMP" GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${EARLY_DIR}/greenlight-early-hook.sh"
+wait "$BG_PID" || true
+assert_eq "$(cat "${USB_SYS}/sys/bus/usb/devices/2-1/authorized")" "1" "multi-tick chain authorized 2-1 (0424:2640)"
+assert_eq "$(cat "${USB_SYS}/sys/bus/usb/devices/2-1.1/authorized")" "1" "multi-tick chain authorized late-appearing 2-1.1 (0424:4040)"
+assert_eq "$(cat "$RUN_COUNT")" "1" "multi-tick chain staged & invoked greenlight-boot once CMUBOOT mounted"
+assert_eq "$(cat "$STATE_MOCK")" "ran" "multi-tick chain recorded state='ran'"
+if [ -z "$(ls -A "$HOOK_TMP")" ]; then
+    pass "multi-tick chain cleaned up temporary staged binary on fallthrough"
+else
+    fail "multi-tick chain left temp file in $HOOK_TMP"
 fi
 
 echo ""
