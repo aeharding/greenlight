@@ -1,6 +1,6 @@
 # Greenlight OS — Agent & Team Operating Guide
 
-Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs/car-hal-spec.md](docs/car-hal-spec.md), and [docs/boot-spec.md](docs/boot-spec.md) for system architecture. Use GitHub Issues (`aeharding/greenlight`) as the live work queue and decision record.
+Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs/car-hal-spec.md](docs/car-hal-spec.md), [docs/boot-spec.md](docs/boot-spec.md), and [docs/experiments.md](docs/experiments.md) for system architecture and proven silicon dead ends. Use GitHub Issues (`aeharding/greenlight`) as the live work queue and decision record.
 
 ## Team Culture: Colleagues, Trust & Real Ownership
 
@@ -41,6 +41,7 @@ Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs
    - **Mechanical target-contract & artifact gates:** Enforce producer↔consumer env/path contracts (`GL_*`, `RESTORE_OK`), BusyBox `ash` POSIX syntax (Alpine `sh -n`), stripped release ELFs, no double-compressed `zImage+initramfs`, and `DT_NEEDED`/RAM-stage closure in `scripts/check-safety-invariants.sh` and build/pack scripts.
    - **Verify kernel/HW in source/registers first:** Never guess target kernel or hardware mechanics (e.g. `phys_mem_access_prot`, CAAM/`ocotp`, VIP timers) — verify against actual source or hardware registers before coding.
    - **Simplicity & single-path deletion:** Delete superseded legacy paths in the same PR and keep modules cohesive (`<1.5k LOC` target).
+   - **Log dead ends & failed experiments:** Check [docs/experiments.md](docs/experiments.md) before starting hardware/perf spikes, and append any failed, stalled, or abandoned experiment with its exact silicon measurements and root cause so the team never repeats dead ends.
 
 ## Repo, Worktrees, Issues & Review Workflow
 

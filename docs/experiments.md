@@ -1,0 +1,128 @@
+# Greenlight OS — Silicon Experiments, Dead Ends & Hardware Traps
+
+*Empirical hardware/software log verified on real Mazda Connect Gen-1 silicon (i.MX6Q rev 1.2 Dual Cortex-A9 @ 996 MHz, 1 GiB DDR3, Vivante GC2000 rev 5108, CODA960 VPU, TI WL1285Q).*
+
+**Rule:** Whenever we try an optimization, driver change, or architecture experiment and it **fails, stalls, or hits a silicon/firmware limit**, log the exact hypothesis, measurement, root cause, and re-evaluation condition here before moving on. Never let a future sprint re-discover a dead end twice.
+
+---
+
+## 1. Proven Dead Ends & Hardware Traps
+
+### 1.1 Mesa 22.3.6 `etnaviv` Disk Shader Cache & `OES_get_program_binary` *(Build-Flag Dependent!)*
+- **Hypothesis:** Eliminate Kodo GC2000 shader compilation (`660.4 ms` across 10 shaders, `204.3 ms` for `mist`) via `MESA_SHADER_CACHE_DIR` or `GL_OES_get_program_binary`.
+- **Empirical Result on Live GC2000:**
+  - `GL_OES_get_program_binary` extension is advertised, **but `GL_NUM_PROGRAM_BINARY_FORMATS == 0`**.
+  - `MESA_SHADER_CACHE_DIR` wrote **`0 bytes`** after full shader compilation.
+- **Root Cause Found:** `scripts/build-etnaviv-userspace.sh` explicitly passes **`-Dshader-cache=disabled`** when cross-building Mesa 22.3.6. Additionally, `etnaviv` in Mesa 22.3.6 may still lack backend ISA binary serialization even if GLSL→NIR caching is enabled.
+- **Status / Re-Evaluation Trigger:** **Dead end against the current `-Dshader-cache=disabled` Mesa build** (do not add `glProgramBinary` / disk-cache boilerplate against it; lazy compilation + 0-draw Frame-0 already achieves `135 ms` cold TTFF). **Re-open only via an explicit A/B Mesa rebuild with `-Dshader-cache=enabled`** verified on real GC2000 silicon first.
+
+---
+
+### 1.2 Stock `3.0.35` Has NO `ext4` Filesystem Driver
+- **Hypothesis:** Stage Stage-1 RAM vault (`GLV1`) directly from `GL_DATA` (`ext4` partition p4) inside the Stock `3.0.35` carrier (`greenlight-boot`) before kexec.
+- **Empirical Result on Live Stock `3.0.35`:** `/proc/filesystems` exposes only `vfat`, `msdos`, `squashfs`, and proprietary `relfs` — **`ext4` is NOT compiled in**.
+- **Consequence & Working Path:** Stock `3.0.35` cannot mount `GL_DATA` (`ext4`). The Stage-1 `< 8 KiB` `GLV1` vault MUST be transported via FAT32 `CMUBOOT/greenlight-vault.bin` (refreshed atomically by Linux 7 `settle-boot.sh` with anti-clobber & zero-wear unchanged guards).
+- **Do Not Retry:** Never add `ext4` mount attempts inside Stock `3.0.35` carrier code.
+
+---
+
+### 1.3 IBC `1.68.21` Does NOT Auto-Fallback to `mtd7` on Corrupt `/dev/ffx00`
+- **Hypothesis (Phase 2 Option A2):** If a direct-boot kernel written to `/dev/ffx00` fails to boot, IBC `1.68.21` will automatically fall back to the recovery image in SPI NOR `mtd7`.
+- **Empirical Result (Binary & Live Flash Recon):**
+  - IBC `1.68.21` checks `mtd1[0] != 0xff` (factory recovery flag) to decide `mtd7` vs `/dev/ffx00`. It has **no CRC/boot-failure auto-fallback** from a bad `/dev/ffx00` image to `mtd7`.
+  - However, `/dev/ffx00` (`TOOB` header, zero CRC, supports native `type=3` FDT `.dtb`) has **`18.05 MiB` of unused empty space** (`sectors 7,784..44,743`) after Stock `3.0.35`.
+- **Consequence & Working Path:**
+  - Never flash `/dev/ffx00` without verified physical hardware recovery (`uuu` USB OTG1 SDP or SOIC-8 3.3 V SPI NOR clip + verified off-device 8 MiB NOR + `/dev/ffx00` backup + 1 read-only drill).
+  - Keep Linux 7 `zImage` **`< 17 MiB`** so Phase 2 dual-slot fits cleanly inside `/dev/ffx00`'s `18.05 MiB` empty space without overwriting Stock `3.0.35`.
+
+---
+
+### 1.4 Mainline Linux `7.3.7` `clk-imx6q` Corrupts WL1285Q `32.768 kHz` Slow Clock (`CCM_CCOSR` Bit 8)
+- **Symptom:** Any cold reset of TI WL1285Q Bluetooth (`DO_BT_EN` / `GPIO4_IO16` `0 → 1`) — including early kexec before Stock's BT daemon ran or Phase 2 direct boot — hung WL1285Q's BT ROM bootloader dead (`UART4_USR1.RTSS = 0`, `hci0: command 0x1001 tx timeout (-110)`, zero bytes on `HCI_Reset` at `115,200` bps).
+- **Root Cause Proven via Live Register Diff:**
+  - Stock `3.0.35`: `CCM_CCOSR (0x020c4060) = 0x012E008E` (bit 8 `CLK_OUT_SEL = 0` → pin `CCM_CLKO1` drives `cko1 = 32.768 kHz` to WL1285Q `SLOW_CLK`).
+  - Mainline Linux `7.3.7` default: `CCM_CCOSR = 0x012E018E` (bit 8 `CLK_OUT_SEL = 1` → `clk-imx6q` parented `cko` to `cko2 = 12 MHz`, clocking WL1285Q `SLOW_CLK` 366× too fast!).
+- **Working Fix (Permanent DTS Invariant):** Pin `IMX6QDL_CLK_CKO1_SEL -> IMX6QDL_CLK_CKIL` and `IMX6QDL_CLK_CKO -> IMX6QDL_CLK_CKO1` in `board/mazda-gen1/imx6q-mazda-cmu.dts` `&clks`. Never remove `assigned-clock-parents` for `IMX6QDL_CLK_CKO`.
+
+---
+
+### 1.5 `btattach -P h4 -S 3000000` Cannot Boot Cold WL1285Q Bluetooth
+- **Symptom:** Works only when Stock `3.0.35` (`bds`) already loaded `TI128x_INIT.bts` and switched `UART4` from `115,200` → `3,000,000` bps prior to kexec (~22.6 s into Stock boot). Fails `-110` on any faster kexec or Phase 2 cold boot.
+- **Working Fix:** Use mainline `serdev` `ti,wl1285-st` (`hci_ll.c` + Patch `0008` switching `0xFF36` to `3 Mbps` before streaming the 46 KiB `TIInit_10.6.15.bts` script, completing in `< 200 ms`). Legacy `btattach` + Patch `0007` (`hci_ldisc`) is obsolete.
+
+---
+
+### 1.6 BlueZ 5.66 `btmgmt` Exits Empty When `stdin` Is `/dev/null`
+- **Symptom:** Running `btmgmt --index 0 info` inside any POSIX background subshell (`(...) &`, where `stdin = /dev/null`) returned **0 bytes** immediately, causing `sync_bt_public_addr` to spin all retry loops (`3.10 s` wasted on every boot) without ever programming the BD_ADDR.
+- **Root Cause:** BlueZ `bt_shell` exits immediately upon reading `EOF` on `stdin` before the asynchronous kernel MGMT reply arrives.
+- **Working Fix:** Short-term: keep fd 0 open via an `O_RDWR` FIFO (`run_btmgmt`, `20 ms`). Ideal path: replace `btmgmt` + `libreadline` + `libtinfo` (`-444 KiB`) completely with a direct `AF_BLUETOOTH` (`BTPROTO_HCI`, `HCI_CHANNEL_CONTROL`) MGMT socket call in Rust (`< 2 ms`).
+
+---
+
+### 1.7 `CONFIG_NVMEM=n` Starts `hci-ti` Serdev `hci0` in `HCI_UNCONFIGURED` State
+- **Symptom:** With `CONFIG_NVMEM=n` (required by our Zero-Brick policy keeping `ocotp` disabled), `hci_ti_probe()` logs `Failed to get "bd-address" nvmem cell (-95)` (`-EOPNOTSUPP`) and sets `HCI_QUIRK_INVALID_BDADDR`.
+- **Trap:** `btmgmt --index 0 info` and `power on/off` return **`status 0x11 (Invalid Index)`** while unconfigured — ONLY `MGMT_OP_READ_CONFIG_INFO` (`btmgmt --index 0 config` showing `missing options: public-address`) and direct `MGMT_OP_SET_PUBLIC_ADDRESS` (`btmgmt --index 0 public-addr <MAC>`) succeed!
+- **Working Fix:** Check config-info / unconfigured state and send `MGMT_OP_SET_PUBLIC_ADDRESS` directly (no `power on/off` roundtrip).
+
+---
+
+### 1.8 Unlabeled `vfat` Auto-Mount Race Hijacks `/mnt/data` & Clobbers `GLV1` Vault
+- **Symptom:** When a removable FAT32 USB drive enumerated before SD card `GL_DATA` (`ext4`), `greenlightd`'s `ProbeLateMount` auto-mounted the USB stick onto `/mnt/data`, causing `/init` to skip `GL_DATA` and `settle-boot.sh` `vault-pack` to overwrite the `5,175 B` `greenlight-vault.bin` with a `44 B` empty vault (wiping BlueZ/HomeKit on the next boot).
+- **Working Fix (3-Layer Defense):**
+  1. `greenlight-persist` requires `ext4` superblock volume label `GL_DATA` (never `vfat` USB sticks); `greenlightd --cmu` sets `allow_auto_mount = false` (`/init` is sole mounter).
+  2. `/init` validates `/mnt/data` backing device and falls back to `greenlight-persist restore` if a pre-staged vault lacks BlueZ/HomeKit files.
+  3. `greenlight-boot vault-pack` refuses to overwrite a populated `GLV1` vault with an empty/unpaired vault (`VAULT_PACK_REFUSED`, exit 2) and skips unchanged writes (`VAULT_PACK_UNCHANGED`).
+
+---
+
+### 1.9 WL1285Q 2.4 GHz BT/Wi-Fi Coex Stall During Wireless CarPlay RTSP
+- **Symptom:** Leaving `bt_coex_state=1` (or `bt_coex_state=0` stuck across daemon restarts) caused up to 64× RTSP/Wi-Fi stalls or failed BT paging on restart.
+- **Working Fix:** Strict ref-counted lifecycle in `greenlight-carplay-rx`: `1` on startup / `bt_page_start` / shutdown / `SIGTERM`; `connectable=off, fast_connectable=off` at `bt_wifi_creds_sent`; `0` immediately at `mdns_phone_found` (`+0.5–0.9 ms`) held through RTSP `SETUP`/`RECORD`/first IDR and active streaming.
+
+---
+
+### 1.10 Stock `3.0.35` LZO `zImage` First-Magic Trap & Uncached `ioremap` Kexec Tax
+- **Trap A:** Stock `3.0.35`'s `zImage` is LZO1X-compressed, and the first `\x89LZO` signature at offset `0x16a0` is the decompressor's constant — the actual LZO stream starts at `0x17e4`.
+- **Trap B:** Stock `3.0.35` `ioremap()` defaults to `MT_DEVICE` (uncached, `~15 MB/s` copy tax during kexec staging). Live kernel inspection proved `MT_DEVICE_CACHED == 2` (`prot_pte=0x26f` WB cached), enabling `GLK2` 55× faster cached staging + `0 ms` in-place `0x38000000` decompression (`Patch 0006`).
+
+---
+
+### 1.11 Standalone Uncompressed `initramfs.cpio` Overflows `63 MiB` `CMUBOOT`
+- **Symptom:** Staging a `26.1 MiB` LZ4 `zImage` (which already embeds the raw cpio) alongside a `36.6 MiB` standalone `initramfs.cpio` exceeds `63.0 MiB` FAT32 `CMUBOOT` (`ENOSPC`).
+- **Working Fix:** `greenlight-boot pack --no-initramfs` (3-payload staged manifest: `oc_kexec_jump-hw11.ko`, `zImage-dtb`, `dtb` = **`27.0 / 63.0 MiB`**, 43% used).
+
+---
+
+### 1.12 `bench-e2e.sh` Telnet Echo `kv()` First-Match Trap
+- **Symptom:** Running `VAULT_NAMES=""` followed later by `echo "VAULT_NAMES=$VAULT_NAMES"` over telnet echoed the assignment line first; `re.search()` matched the echoed `""` instead of the real output line.
+- **Working Fix:** Use `re.findall(...)[-1]` in `kv()` (landed in `78cf400`).
+
+---
+
+## 2. Phase 1 Baseline Benchmarks (Reference Floor — `origin/main @ 867cc58`)
+
+Measured across 3 consecutive `0.000 A` cold power cycles on real silicon (`12.02 V / 2.0 A`, zero internal flash writes):
+
+| Metric | Phase 1 Baseline (`867cc58`) | Phase 1.5 Target |
+|---|---|---|
+| `zImage` size (LZ4, embedded initramfs) | `26.15 MiB` (`36.65 MiB` raw initramfs + `11.03 MiB` raw kernel) | **`< 17.0 MiB`** (fits `/dev/ffx00` `18.05 MiB` dual-slot!) |
+| Kernel `T=0` → Kodo GC2000 Frame-0 | `0.789–0.829 s` (`134.9–146.4 ms` exec→F0) | `< 0.70 s` (`< 120 ms` exec→F0) |
+| Kernel `T=0` → Lit 7″ Glass Reveal | `0.913–0.934 s` (3/3 sub-1s) | `< 0.80 s` |
+| Cold Serdev WL1285Q `bt_ready` | `1.260–1.290 s` (`BT_BDADDR_PROGRAMMED`) | `< 0.75 s` (native Rust MGMT `bt-addr`) |
+| `wlcore: loaded` → `wifi_ap_ready` | `0.913 s` → `1.710–1.760 s` (`0` `wlcore: down`) | `< 1.50 s` |
+| Linux-7 `T=0` → Live `60.0 fps` CarPlay | `8.454 s` (best) / `9.060 s` / `13.118 s` | **`~6.0–6.5 s`** consistent |
+
+---
+
+## 3. Active Phase 1.5 Experiments Log *(Append Results Here!)*
+
+| ID | Experiment | Hypothesis / Target | Status | Live Silicon Result |
+|---|---|---|---|---|
+| **EXP-1** | CarPlay `RECORD → ModesChanged` `1.9–2.6 s` gap | Trial 2 hit `204 ms` vs `2.6 s` on T1/T3; check `initialModes` / `changeModes` / Wi-Fi iAP2 timing | **OPEN** | Pending |
+| **EXP-2** | Early `bt_coex_state=0` after Wi-Fi cred ACK | Clamp `1.36–5.10 s` Wi-Fi assoc/mDNS tail on 2.4 GHz Ch 6 | **OPEN** | Pending |
+| **EXP-3** | Mesa `-Dopengl=false -Dxmlconfig=disabled -Db_lto=true` + `--gc-sections` | Shrink `imx-drm_dri.so` `7.3 MiB → ~3.5–4.5 MiB` + drop `libexpat.so.1` | **OPEN** | Pending |
+| **EXP-4** | Mesa `-Dshader-cache=enabled` on GC2000 | Check if Mesa 22.3.6 `etnaviv` caches GLSL→NIR or ISA on real GC2000 | **OPEN** | Pending |
+| **EXP-5** | Slim `dbus` (`--disable-systemd`) + slim `bluetoothd` (no `libdw`) | Eliminate `libsystemd`, `libgcrypt`, `libzstd`, `liblz4`, `libdw` (`-2.3 to -3.0 MiB`) | **OPEN** | Pending |
+| **EXP-6** | Kernel config trim (`imx_v6_v7` bloat removal) | Shrink uncompressed kernel `11.0 MiB → ~5.5 MiB` (`-2.8 MiB` LZ4) + faster initcalls | **OPEN** | Pending |
+| **EXP-7** | Slim `hostapd` (`CONFIG_TLS=internal`) + `ZSTD` vs `LZ4` `zImage` A/B | Measure exact `zImage` size vs i.MX6Q decompress ms (`< 15 MiB` goal) | **OPEN** | Pending |
+| **EXP-8** | Native Rust `AF_BLUETOOTH` MGMT (`greenlight-boot bt-addr`) | `< 2 ms` `public-addr`, delete `btmgmt` + `libreadline` + `libtinfo` (`-444 KiB`) | **OPEN** | Pending |
