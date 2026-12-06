@@ -87,10 +87,12 @@ esac
 
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd -- "$OUT_DIR" && pwd -P)"
-if [ "$OUT_DIR" = "/" ] || [ "$OUT_DIR" = "${HOME:-}" ] || [ "$OUT_DIR" = "$REPO_DIR" ]; then
-  echo "ERROR: refusing to write overlay directly into '$OUT_DIR'" >&2
-  exit 2
-fi
+case "$OUT_DIR" in
+  ""|"/"|"/tmp"|"/var"|"/etc"|"/usr"|"/private/tmp"|"/private/var"|"/private/etc"|"$REPO_DIR"|"${HOME:-}")
+    echo "ERROR: refusing to write overlay directly into '$OUT_DIR'" >&2
+    exit 2
+    ;;
+esac
 
 echo "=== Greenlight OS Slim Radio & D-Bus Cross-Build (#50) ==="
 echo "  OUT_DIR      = $OUT_DIR"
@@ -139,8 +141,9 @@ export COMMON_CFLAGS="-Os -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -ffunction
 export COMMON_LDFLAGS="-Wl,--gc-sections"
 
 echo "[2/5] Building slim dbus ${DBUS_VER} (--disable-systemd, zero libsystemd/libgcrypt/libzstd/liblz4)..."
+: "${DBUS_SHA256:?ERROR: DBUS_SHA256 must be non-empty for fail-closed tarball verification}"
 curl -fsSL --proto "=https" --proto-redir "=https" "${DBUS_URL}" -o /tmp/src/dbus.tar.xz
-[ -n "${DBUS_SHA256:-}" ] && printf "%s  /tmp/src/dbus.tar.xz\n" "${DBUS_SHA256}" | sha256sum -c - >/dev/null
+printf "%s  /tmp/src/dbus.tar.xz\n" "${DBUS_SHA256}" | sha256sum -c - >/dev/null
 mkdir -p /tmp/src/dbus
 tar -xf /tmp/src/dbus.tar.xz -C /tmp/src/dbus --strip-components=1
 (
@@ -181,8 +184,9 @@ sed -i "s|^prefix=/usr|prefix=/tmp/prefix/usr|g; s|^exec_prefix=/usr|exec_prefix
   /tmp/prefix/usr/lib/arm-linux-gnueabihf/pkgconfig/dbus-1.pc
 
 echo "[3/5] Building slim bluez ${BLUEZ_VER} (bluetoothd GAP/SDP/RFCOMM/iAP2 only, zero libdw/libudev/libsystemd)..."
+: "${BLUEZ_SHA256:?ERROR: BLUEZ_SHA256 must be non-empty for fail-closed tarball verification}"
 curl -fsSL --proto "=https" --proto-redir "=https" "${BLUEZ_URL}" -o /tmp/src/bluez.tar.xz
-[ -n "${BLUEZ_SHA256:-}" ] && printf "%s  /tmp/src/bluez.tar.xz\n" "${BLUEZ_SHA256}" | sha256sum -c - >/dev/null
+printf "%s  /tmp/src/bluez.tar.xz\n" "${BLUEZ_SHA256}" | sha256sum -c - >/dev/null
 mkdir -p /tmp/src/bluez
 tar -xf /tmp/src/bluez.tar.xz -C /tmp/src/bluez --strip-components=1
 (
@@ -229,8 +233,9 @@ tar -xf /tmp/src/bluez.tar.xz -C /tmp/src/bluez --strip-components=1
 )
 
 echo "[4/5] Building slim hostapd ${WPA_VER} (CONFIG_TLS=internal, WPA2-PSK/CCMP + 802.11n + WMM + Interworking, ZERO OpenSSL)..."
+: "${WPA_SHA256:?ERROR: WPA_SHA256 must be non-empty for fail-closed tarball verification}"
 curl -fsSL --proto "=https" --proto-redir "=https" "${WPA_URL}" -o /tmp/src/wpa.tar.xz
-[ -n "${WPA_SHA256:-}" ] && printf "%s  /tmp/src/wpa.tar.xz\n" "${WPA_SHA256}" | sha256sum -c - >/dev/null
+printf "%s  /tmp/src/wpa.tar.xz\n" "${WPA_SHA256}" | sha256sum -c - >/dev/null
 mkdir -p /tmp/src/wpa
 tar -xf /tmp/src/wpa.tar.xz -C /tmp/src/wpa --strip-components=1
 (

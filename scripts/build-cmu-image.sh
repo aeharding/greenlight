@@ -214,7 +214,11 @@ check_deps() {
   esac
   if [ -n "$GREENLIGHT_BOOT_BIN" ]; then
     if [ -f "$GREENLIGHT_BOOT_BIN" ] && [ ! -L "$GREENLIGHT_BOOT_BIN" ]; then
-      report_ok "greenlight-boot: $GREENLIGHT_BOOT_BIN"
+      if grep -aFq "BT_ADDR_OK" "$GREENLIGHT_BOOT_BIN" 2>/dev/null; then
+        report_ok "greenlight-boot: $GREENLIGHT_BOOT_BIN (bt-addr verified)"
+      else
+        report_miss "greenlight-boot: $GREENLIGHT_BOOT_BIN lacks native bt-addr (BT_ADDR_OK marker missing; rebuild from #47+)"
+      fi
     else
       report_miss "greenlight-boot: $GREENLIGHT_BOOT_BIN (must be an existing regular file)"
     fi
@@ -484,6 +488,7 @@ elif rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" 
   cargo build --release --target armv7-unknown-linux-musleabihf -p greenlight-boot
   cp -f target/armv7-unknown-linux-musleabihf/release/greenlight-boot /preview/greenlight-boot
 else
+  echo "[WARN] armv7-unknown-linux-musleabihf unavailable; building dynamic glibc greenlight-boot (pass GREENLIGHT_BOOT_BIN=<musl-bin> for Stock 3.0.35 carrier!)" >&2
   cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-boot
   cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-boot /preview/greenlight-boot
 fi

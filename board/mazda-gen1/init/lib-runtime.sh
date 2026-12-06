@@ -439,7 +439,7 @@ sync_bt_public_addr() {
         return 0
     fi
 
-    if s_bt_out=$("$s_boot_bin" bt-addr --index 0 --timeout-ms 3000 "$s_target_bt" 2>/dev/null); then
+    if s_bt_out=$("$s_boot_bin" bt-addr --index 0 --timeout-ms 3000 "$s_target_bt" 2>"${TMPDIR:-/tmp}/bt-addr.log"); then
         [ -n "$s_bt_out" ] && printf '%s\n' "$s_bt_out"
         case "$s_bt_out" in
             *changed=1*)
