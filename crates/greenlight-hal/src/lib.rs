@@ -235,13 +235,52 @@ pub enum HudCommand {
 
 // ── 5. car.audio ─────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AudioStream {
     Media,
     Navigation,
     Voice,
     Telephony,
     Chime,
+}
+
+impl AudioStream {
+    /// Arbitration priority (`Call > Voice > Nav/Chime > Music`).
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::Telephony => 4,
+            Self::Voice => 3,
+            Self::Navigation | Self::Chime => 2,
+            Self::Media => 1,
+        }
+    }
+
+    /// True for transient prompt/communication streams that politely duck music
+    /// and enforce a non-zero minimum volume floor.
+    pub const fn is_prompt_or_call(self) -> bool {
+        !matches!(self, Self::Media)
+    }
+
+    /// Music-only mute rule: only `Media` can be muted by the user Mute key.
+    pub const fn allows_user_mute(self) -> bool {
+        matches!(self, Self::Media)
+    }
+}
+
+/// Snapshot of active Audio/DSP routing, per-stream volumes, and polite ducking state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioRoutingState {
+    pub active_stream: AudioStream,
+    pub latched_stream: AudioStream,
+    pub music_volume: u8,
+    pub nav_volume: u8,
+    pub phone_volume: u8,
+    pub max_volume: u8,
+    pub music_muted: bool,
+    pub ducked: bool,
+    pub duck_attenuation_db: u8,
+    pub effective_volume: u8,
+    pub mic_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +343,76 @@ pub enum TunerCommand {
     Seek { up: bool },
 }
 
+/// Live broadcast RDS / RBDS / HD Radio PAD metadata (e.g. from Mazda UART5 RS-485 `jciTds`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdsMetadata {
+    /// 16-bit Program Identification (PI) call-sign code.
+    pub pi_code: Option<u16>,
+    /// 8-character Program Service (PS) station name (trimmed).
+    pub ps_name: Option<String>,
+    /// Up to 64-character RadioText (RT) song/artist string (trimmed).
+    pub radio_text: Option<String>,
+    /// RBDS/RDS Program Type code (`0..=31`).
+    pub pty_code: u8,
+    /// Human-readable North American RBDS genre name (e.g. `"Jazz"`, `"Rock"`).
+    pub pty_label: Option<String>,
+    /// True when stereo pilot is locked.
+    pub stereo: bool,
+    /// Traffic Program (TP) flag.
+    pub tp: bool,
+    /// Traffic Announcement (TA) active flag.
+    pub ta: bool,
+    /// Optional HD Radio multicast subchannel (`1..=8`).
+    pub hd_subchannel: Option<u8>,
+}
+
+/// Saved broadcast tuner preset entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunerPreset {
+    pub band: TunerBand,
+    pub freq_khz: u32,
+    pub label: Option<String>,
+}
+
+/// Map a North American RBDS Program Type code (`0..=31`) to its standard genre label.
+pub const fn rbds_pty_name(code: u8) -> &'static str {
+    match code {
+        0 => "None",
+        1 => "News",
+        2 => "Information",
+        3 => "Sports",
+        4 => "Talk",
+        5 => "Rock",
+        6 => "Classic Rock",
+        7 => "Adult Hits",
+        8 => "Soft Rock",
+        9 => "Top 40",
+        10 => "Country",
+        11 => "Oldies",
+        12 => "Soft",
+        13 => "Nostalgia",
+        14 => "Jazz",
+        15 => "Classical",
+        16 => "Rhythm & Blues",
+        17 => "Soft R&B",
+        18 => "Foreign Language",
+        19 => "Religious Music",
+        20 => "Religious Talk",
+        21 => "Personality",
+        22 => "Public",
+        23 => "College",
+        24 => "Spanish Talk",
+        25 => "Spanish Music",
+        26 => "Hip-Hop",
+        27 => "Unassigned",
+        28 => "Unassigned",
+        29 => "Weather",
+        30 => "Emergency Test",
+        31 => "Emergency",
+        _ => "Unknown",
+    }
+}
+
 // ── 8. car.display & car.vehicle_settings ────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +420,80 @@ pub enum DisplayCommand {
     /// Hardware backlight brightness (`0..=5000` on Mazda Gen-1 LVDS UART1).
     SetBrightness { level: u16 },
     SetNightMode { enabled: bool },
+}
+
+/// Auto screen-off inactivity delay for night-driving mode (GitHub Issue #1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutoScreenOffTimeout {
+    #[default]
+    Off,
+    Sec15,
+    Sec30,
+    Sec60,
+    Sec120,
+}
+
+impl AutoScreenOffTimeout {
+    pub const fn as_ms(self) -> Option<u64> {
+        match self {
+            Self::Off => None,
+            Self::Sec15 => Some(15_000),
+            Self::Sec30 => Some(30_000),
+            Self::Sec60 => Some(60_000),
+            Self::Sec120 => Some(120_000),
+        }
+    }
+}
+
+/// Reason a dimmed/sleeping display woke back up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WakeReason {
+    CommanderInput,
+    TouchTap,
+    ReverseGear,
+    NavigationManeuver,
+    TelephonyOrVoice,
+    AudioControl,
+    DaylightTransition,
+    Manual,
+}
+
+/// Combined hardware backlight + compositor scrim state for flicker-free night auto-dim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacklightState {
+    /// Hardware LVDS backlight duty (`0..=5000`; `0` = LED backlight off).
+    pub hardware_level: u16,
+    /// Compositor black scrim opacity (`0` = transparent/awake, `255` = full black).
+    pub scrim_alpha: u8,
+    /// Active night-mode illumination state (from CAN headlights or manual override).
+    pub night_mode: bool,
+    /// True once both scrim has reached full black (`255`) and hardware LED is off (`0`).
+    pub screen_off: bool,
+    /// Most recent wake trigger, if any.
+    pub last_wake: Option<WakeReason>,
+}
+
+/// Commander Home & Favorites mapping mode (GitHub Issue #2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommanderMappingMode {
+    /// Default stock Mazda muscle memory: Short Home = CarPlay Home inside CarPlay,
+    /// Long Home (600 ms) = toggle CarPlay <-> Greenlight, Favorites = instant toggle.
+    #[default]
+    StockMazda,
+    /// Favorites is dedicated 1-press toggle; Home short stays within current owner,
+    /// Home long switches CarPlay <-> Greenlight.
+    FavoritesToggle,
+    /// Legacy Greenlight mode: Short Home exits CarPlay immediately to Greenlight Home,
+    /// Long Home sends CarPlay HID AC Home.
+    ShortGreenlight,
+}
+
+/// Active owner of a CarPlay/Native shared automotive resource (Apple CarPlay Modes spec).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResourceOwner {
+    #[default]
+    Native,
+    CarPlay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -596,5 +779,36 @@ mod tests {
         assert_eq!(reg.list()[1].title, "OBD-II Live");
         assert!(reg.unregister("community.obd2"));
         assert!(reg.get("community.obd2").is_none());
+    }
+
+    #[test]
+    fn audio_stream_priority_and_rds_backlight_helpers() {
+        assert!(AudioStream::Telephony.priority() > AudioStream::Voice.priority());
+        assert!(AudioStream::Voice.priority() > AudioStream::Navigation.priority());
+        assert!(AudioStream::Navigation.priority() > AudioStream::Media.priority());
+        assert!(AudioStream::Media.allows_user_mute());
+        assert!(!AudioStream::Navigation.allows_user_mute());
+        assert!(!AudioStream::Telephony.allows_user_mute());
+
+        assert_eq!(rbds_pty_name(14), "Jazz");
+        assert_eq!(rbds_pty_name(22), "Public");
+        assert_eq!(rbds_pty_name(31), "Emergency");
+        assert_eq!(AutoScreenOffTimeout::Off.as_ms(), None);
+        assert_eq!(AutoScreenOffTimeout::Sec30.as_ms(), Some(30_000));
+
+        let rds = RdsMetadata {
+            pi_code: Some(0x8A12),
+            ps_name: Some("WORT".into()),
+            radio_text: Some("Miles Davis - So What".into()),
+            pty_code: 14,
+            pty_label: Some(rbds_pty_name(14).into()),
+            stereo: true,
+            tp: true,
+            ta: false,
+            hd_subchannel: Some(1),
+        };
+        let json = serde_json::to_string(&rds).unwrap();
+        let back: RdsMetadata = serde_json::from_str(&json).unwrap();
+        assert_eq!(rds, back);
     }
 }

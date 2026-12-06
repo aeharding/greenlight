@@ -12,9 +12,10 @@
 //!   - ACK:  `[0xc1, 0x03, 0..]`
 //!   - NACK: `[0xc2, 0x03, 0..]`
 
+use crate::tuner;
 use greenlight_hal::{
     CameraEvent, CarEvent, CarKey, IgnitionState, InputEvent, PowerEvent, ReverseSource, RotaryId,
-    ShutdownReason, VehicleEvent,
+    ShutdownReason, TunerEvent, VehicleEvent,
 };
 use std::collections::VecDeque;
 
@@ -371,6 +372,7 @@ impl VipLinkState {
                     0x008c => Some(CarKey::SwcVolumeUp),
                     0x008d => Some(CarKey::SwcTrackNext),
                     0x008e => Some(CarKey::SwcTrackPrev),
+                    0x008f => Some(CarKey::SwcVoice),
                     0x0090 => Some(CarKey::SwcMute),
                     // SW2 (Commander + SWC Call/Voice)
                     0x0098 => Some(CarKey::SwcCallAnswer),
@@ -451,6 +453,17 @@ impl VipLinkState {
                     events.push(CarEvent::Camera(CameraEvent::ReverseChanged {
                         engaged: lamp != 0,
                         source: ReverseSource::VehicleBus,
+                    }));
+                }
+            }
+            tuner::MSG_RADIO_STATUS | tuner::MSG_RADIO_SEEK_COMPLETE => {
+                if let Some(status) = tuner::decode_vip_radio_msg(msg) {
+                    events.push(CarEvent::Tuner(TunerEvent::Tuned {
+                        band: status.band,
+                        freq_khz: status.freq_khz,
+                        station_name: None,
+                        stereo: status.stereo,
+                        signal_strength: status.signal_strength,
                     }));
                 }
             }
@@ -950,6 +963,44 @@ mod tests {
             vec![CarEvent::Input(InputEvent::Rotary {
                 id: RotaryId::Commander,
                 delta: 2
+            })]
+        );
+
+        // SWC Voice / Siri key (0x008f) + VBS_RADIO status (0x0110) decode cleanly
+        let voice = VipMessage {
+            msg_id: 0x008f,
+            payload: vec![1],
+        }
+        .encode();
+        let (_, evs5) = st.on_rx_frame(&voice, false);
+        assert_eq!(
+            evs5,
+            vec![CarEvent::Input(InputEvent::Button {
+                key: CarKey::SwcVoice,
+                pressed: true,
+            })]
+        );
+
+        let radio = tuner::RadioVipStatus {
+            band: greenlight_hal::TunerBand::Fm,
+            freq_khz: 89_900,
+            stereo: true,
+            rds_locked: true,
+            seeking: false,
+            seek_complete: false,
+            signal_strength: 91,
+        }
+        .to_vip_message()
+        .encode();
+        let (_, evs6) = st.on_rx_frame(&radio, false);
+        assert_eq!(
+            evs6,
+            vec![CarEvent::Tuner(TunerEvent::Tuned {
+                band: greenlight_hal::TunerBand::Fm,
+                freq_khz: 89_900,
+                station_name: None,
+                stereo: true,
+                signal_strength: 91,
             })]
         );
     }

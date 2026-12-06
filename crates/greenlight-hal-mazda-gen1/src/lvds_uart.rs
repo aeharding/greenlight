@@ -493,6 +493,12 @@ pub mod linux {
             self.poll_touch_frame().unwrap_or_default()
         }
     }
+
+    impl crate::backlight::BacklightSink for LvdsUart {
+        fn apply_brightness(&mut self, level: u16) -> Result<(), HalError> {
+            self.set_brightness(level)
+        }
+    }
 }
 
 #[cfg(test)]

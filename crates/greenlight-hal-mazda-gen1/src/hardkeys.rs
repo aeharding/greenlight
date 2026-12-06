@@ -1,0 +1,751 @@
+//! Mazda Gen-1 Smart Hard-Key, Commander Ergonomics & Reverse GPIO43 Priority Decoder
+//!
+//! Implements GitHub Issues #2 and #9:
+//! - Deterministic short-press vs. `600 ms` long-press state machine for `Home` and
+//!   `Favorites ★`, plus `1500 ms` long-hold incident bookmarking (`Favorites` / `SwcMute`).
+//! - User-selectable mapping modes (`CommanderMappingMode`: `StockMazda`, `FavoritesToggle`,
+//!   `ShortGreenlight`) matching stock Mazda muscle memory.
+//! - Apple CarPlay Modes resource-ownership routing (`mainAudio`, `turnByTurn`, `speech`,
+//!   `phoneCall`) so `NAV`, `MUSIC`, `BACK`, `Siri/Phone`, and SWC buttons always route
+//!   to the active owner.
+//! - **FMVSS 111 Reverse Priority:** Direct SoC `GPIO43` (`GPIO2_IO11` / `DI_VIP_SHIFTR`)
+//!   unconditionally preempts UI navigation keys and cancels pending button hold timers.
+
+#[cfg(target_os = "linux")]
+use crate::vip::HW_REVERSE_GPIO;
+use greenlight_hal::{
+    CameraEvent, CarEvent, CarKey, CommanderMappingMode, HalError, InputEvent, ResourceOwner,
+    ReverseSource, RotaryId,
+};
+
+/// Default long-press threshold for Commander `Home` dual-action ergonomics (GitHub Issue #2).
+pub const DEFAULT_LONG_PRESS_MS: u64 = 600;
+/// Hold threshold for pinning an in-car flight-recorder incident bookmark (`Favorites`/`SwcMute`).
+pub const DEFAULT_BOOKMARK_HOLD_MS: u64 = 1_500;
+/// Apple CarPlay HID Consumer Page (`0x0C`) usage IDs.
+pub const HID_CONSUMER_AC_HOME: u16 = 0x0223;
+pub const HID_CONSUMER_AC_BACK: u16 = 0x0224;
+
+/// Current active projection, resource ownership, and safety context for smart key routing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HardKeyContext {
+    pub in_carplay: bool,
+    pub carplay_connected: bool,
+    pub main_audio_owner: ResourceOwner,
+    pub turn_by_turn_owner: ResourceOwner,
+    pub phone_call_active: bool,
+    pub siri_active: bool,
+}
+
+/// High-level semantic actions emitted by `SmartHardKeyDecoder`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardKeyAction {
+    /// Send Apple CarPlay HID Consumer `AC Home` (`0x0C / 0x0223`: toggle App Grid <-> Dashboard).
+    CarPlayHidHome,
+    /// Send Apple CarPlay HID Consumer `AC Back` (`0x0C / 0x0224`).
+    CarPlayHidBack,
+    /// Focus CarPlay Maps (`requestUI` navigation).
+    CarPlayRequestUiMaps,
+    /// Focus CarPlay Now Playing (`requestUI` media).
+    CarPlayRequestUiNowPlaying,
+    /// Enter CarPlay projection screen (when connected).
+    EnterCarPlay,
+    /// Smoothly exit CarPlay projection back to Greenlight Native Home.
+    ExitCarPlayToHome,
+    /// Single-press instant toggle between CarPlay and Greenlight Home (`Favorites ★`).
+    ToggleCarPlayNative,
+    /// Navigate to Greenlight Native Home.
+    GoNativeHome,
+    /// Navigate to Greenlight Native Navigation (OSM).
+    GoNativeNav,
+    /// Navigate to Greenlight Native Entertainment (FM / USB).
+    GoNativeMusic,
+    /// Open Greenlight Native Favorites / Presets view.
+    OpenNativeFavorites,
+    /// Pop native Settings focus or return to Home.
+    NativeBack,
+    /// Invoke Siri (when CarPlay is connected) or native voice assistant.
+    ActivateVoiceAssistant { carplay_siri: bool },
+    /// Answer incoming/active phone call.
+    PhoneAnswer,
+    /// Hang up / reject phone call.
+    PhoneHangup,
+    /// Signed volume adjustment (`+1` / `-1` or rotary steps).
+    VolumeStep(i32),
+    /// Music-only Mute toggle (never mutes Nav/Phone prompts).
+    ToggleMusicMute,
+    /// Next audio track / FM preset.
+    TrackNext,
+    /// Previous audio track / FM preset.
+    TrackPrev,
+    /// Forward raw Commander D-pad / push button edge.
+    CommanderKey { key: CarKey, pressed: bool },
+    /// Forward Commander rotary detent delta.
+    CommanderRotate(i32),
+    /// Pin a manual flight-recorder incident bookmark (`>= 1500 ms` hold).
+    BookmarkIncident { source: CarKey },
+    /// Unconditional FMVSS 111 Reverse preemption cut (`GPIO43` takes priority over VehicleBus).
+    ReversePreempt {
+        engaged: bool,
+        source: ReverseSource,
+    },
+}
+
+/// Testable hardware abstraction for Mazda's direct SoC Reverse sense (`GPIO43` / `DI_VIP_SHIFTR`).
+pub trait ReverseGpioSource: Send {
+    fn read_reverse_engaged(&mut self) -> Result<bool, HalError>;
+}
+
+/// Deterministic mock for `GPIO43` (`DI_VIP_SHIFTR`) in unit tests and simulator.
+#[derive(Debug, Default, Clone)]
+pub struct MockReverseGpio {
+    pub engaged: bool,
+}
+
+impl ReverseGpioSource for MockReverseGpio {
+    fn read_reverse_engaged(&mut self) -> Result<bool, HalError> {
+        Ok(self.engaged)
+    }
+}
+
+/// Real Linux sysfs reader for Mazda Gen-1 `GPIO43` (`GPIO2_IO11` / `DI_VIP_SHIFTR`).
+#[cfg(target_os = "linux")]
+pub struct LinuxReverseGpio {
+    gpio: u32,
+    active_high: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxReverseGpio {
+    pub fn open_default() -> Result<Self, HalError> {
+        Self::open(HW_REVERSE_GPIO, true)
+    }
+
+    pub fn open(gpio: u32, active_high: bool) -> Result<Self, HalError> {
+        let _ = std::fs::write("/sys/class/gpio/export", format!("{gpio}\n"));
+        let dir_path = format!("/sys/class/gpio/gpio{gpio}/direction");
+        let _ = std::fs::write(&dir_path, "in\n");
+        Ok(Self { gpio, active_high })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ReverseGpioSource for LinuxReverseGpio {
+    fn read_reverse_engaged(&mut self) -> Result<bool, HalError> {
+        let path = format!("/sys/class/gpio/gpio{}/value", self.gpio);
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| HalError(format!("read reverse gpio {}: {e}", self.gpio)))?;
+        let high = raw.trim() == "1";
+        Ok(if self.active_high { high } else { !high })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingHold {
+    key: CarKey,
+    pressed_at_ms: u64,
+    long_fired: bool,
+    bookmark_fired: bool,
+}
+
+/// Deterministic Commander, SWC & Reverse GPIO43 Hard-Key Decoder.
+#[derive(Debug, Clone)]
+pub struct SmartHardKeyDecoder {
+    mapping_mode: CommanderMappingMode,
+    long_press_ms: u64,
+    bookmark_hold_ms: u64,
+    ctx: HardKeyContext,
+    reverse_gpio_engaged: bool,
+    reverse_bus_engaged: bool,
+    pending_hold: Option<PendingHold>,
+}
+
+impl Default for SmartHardKeyDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SmartHardKeyDecoder {
+    pub fn new() -> Self {
+        Self::with_mode(CommanderMappingMode::StockMazda)
+    }
+
+    pub fn with_mode(mapping_mode: CommanderMappingMode) -> Self {
+        Self {
+            mapping_mode,
+            long_press_ms: DEFAULT_LONG_PRESS_MS,
+            bookmark_hold_ms: DEFAULT_BOOKMARK_HOLD_MS,
+            ctx: HardKeyContext::default(),
+            reverse_gpio_engaged: false,
+            reverse_bus_engaged: false,
+            pending_hold: None,
+        }
+    }
+
+    pub fn mapping_mode(&self) -> CommanderMappingMode {
+        self.mapping_mode
+    }
+
+    pub fn set_mapping_mode(&mut self, mode: CommanderMappingMode) {
+        self.mapping_mode = mode;
+    }
+
+    pub fn context(&self) -> HardKeyContext {
+        self.ctx
+    }
+
+    pub fn set_context(&mut self, ctx: HardKeyContext) {
+        self.ctx = ctx;
+    }
+
+    pub fn is_reverse_active(&self) -> bool {
+        self.reverse_gpio_engaged || self.reverse_bus_engaged
+    }
+
+    /// Hardware Reverse `GPIO43` (`DI_VIP_SHIFTR`) edge — highest FMVSS 111 priority!
+    ///
+    /// Immediately cancels any pending button hold timers when Reverse engages so releasing
+    /// a button after shifting to Reverse can never navigate away from the backup camera.
+    pub fn on_reverse_gpio(&mut self, engaged: bool) -> Option<HardKeyAction> {
+        let was_active = self.is_reverse_active();
+        let changed = self.reverse_gpio_engaged != engaged;
+        self.reverse_gpio_engaged = engaged;
+        if engaged {
+            self.pending_hold = None;
+        }
+        let now_active = self.is_reverse_active();
+        if changed && (engaged || was_active != now_active) {
+            Some(HardKeyAction::ReversePreempt {
+                engaged: now_active,
+                source: ReverseSource::Gpio,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Vehicle-bus Reverse update (`MSG_GPIO_STATUS` / `MSG_REVERSE_LAMP`).
+    /// Never overrides an active hardware `GPIO43` assertion.
+    pub fn on_reverse_bus(&mut self, engaged: bool) -> Option<HardKeyAction> {
+        let was_active = self.is_reverse_active();
+        self.reverse_bus_engaged = engaged;
+        if engaged {
+            self.pending_hold = None;
+        }
+        let now_active = self.is_reverse_active();
+        if was_active != now_active {
+            Some(HardKeyAction::ReversePreempt {
+                engaged: now_active,
+                source: ReverseSource::VehicleBus,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Poll a `ReverseGpioSource` (`GPIO43`) and emit an instant-cut `CarEvent` + `HardKeyAction`
+    /// whenever the pin changes.
+    pub fn poll_reverse_gpio<G: ReverseGpioSource>(
+        &mut self,
+        gpio: &mut G,
+    ) -> Result<Option<(CarEvent, HardKeyAction)>, HalError> {
+        let engaged = gpio.read_reverse_engaged()?;
+        if let Some(action) = self.on_reverse_gpio(engaged) {
+            let ev = CarEvent::Camera(CameraEvent::ReverseChanged {
+                engaged: self.is_reverse_active(),
+                source: ReverseSource::Gpio,
+            });
+            return Ok(Some((ev, action)));
+        }
+        Ok(None)
+    }
+
+    /// Advance hold timers (`600 ms` long-press Home, `1500 ms` incident bookmark).
+    /// Fires actions immediately once a hold crosses threshold without waiting for release.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<HardKeyAction> {
+        let mut actions = Vec::new();
+        if self.is_reverse_active() {
+            self.pending_hold = None;
+            return actions;
+        }
+        let Some(mut hold) = self.pending_hold else {
+            return actions;
+        };
+        let elapsed = now_ms.saturating_sub(hold.pressed_at_ms);
+
+        match hold.key {
+            CarKey::Home if !hold.long_fired && elapsed >= self.long_press_ms => {
+                hold.long_fired = true;
+                actions.push(self.resolve_home_long());
+            }
+            CarKey::Favorites | CarKey::SwcMute
+                if !hold.bookmark_fired && elapsed >= self.bookmark_hold_ms =>
+            {
+                hold.bookmark_fired = true;
+                actions.push(HardKeyAction::BookmarkIncident { source: hold.key });
+            }
+            _ => {}
+        }
+
+        self.pending_hold = Some(hold);
+        actions
+    }
+
+    /// Process a standardized HAL `InputEvent` at deterministic monotonic `now_ms`.
+    pub fn on_input(&mut self, event: &InputEvent, now_ms: u64) -> Vec<HardKeyAction> {
+        let mut actions = Vec::new();
+        match *event {
+            InputEvent::Rotary {
+                id: RotaryId::Volume,
+                delta,
+            } => {
+                if delta != 0 {
+                    actions.push(HardKeyAction::VolumeStep(delta));
+                }
+            }
+            InputEvent::Rotary {
+                id: RotaryId::Commander,
+                delta,
+            } => {
+                if !self.is_reverse_active() && delta != 0 {
+                    actions.push(HardKeyAction::CommanderRotate(delta));
+                }
+            }
+            InputEvent::Button { key, pressed } => {
+                self.handle_button(key, pressed, now_ms, &mut actions);
+            }
+            InputEvent::Touch { .. } => {}
+        }
+        actions
+    }
+
+    fn handle_button(
+        &mut self,
+        key: CarKey,
+        pressed: bool,
+        now_ms: u64,
+        out: &mut Vec<HardKeyAction>,
+    ) {
+        // Safety-always keys permitted even while Reverse camera is active:
+        match key {
+            CarKey::SwcVolumeUp => {
+                if pressed {
+                    out.push(HardKeyAction::VolumeStep(1));
+                }
+                return;
+            }
+            CarKey::SwcVolumeDown => {
+                if pressed {
+                    out.push(HardKeyAction::VolumeStep(-1));
+                }
+                return;
+            }
+            CarKey::SwcCallHangup => {
+                if pressed {
+                    out.push(HardKeyAction::PhoneHangup);
+                }
+                return;
+            }
+            CarKey::SwcMute => {
+                self.handle_mute_button(pressed, now_ms, out);
+                return;
+            }
+            _ => {}
+        }
+
+        // FMVSS 111: While Reverse is engaged, suppress all screen-switching / UI nav keys!
+        if self.is_reverse_active() {
+            return;
+        }
+
+        match key {
+            CarKey::Home => {
+                if pressed {
+                    self.pending_hold = Some(PendingHold {
+                        key: CarKey::Home,
+                        pressed_at_ms: now_ms,
+                        long_fired: false,
+                        bookmark_fired: false,
+                    });
+                } else if let Some(hold) = self.pending_hold.take()
+                    && hold.key == CarKey::Home
+                    && !hold.long_fired
+                {
+                    let elapsed = now_ms.saturating_sub(hold.pressed_at_ms);
+                    if elapsed >= self.long_press_ms {
+                        out.push(self.resolve_home_long());
+                    } else {
+                        out.push(self.resolve_home_short());
+                    }
+                }
+            }
+            CarKey::Favorites => {
+                if pressed {
+                    self.pending_hold = Some(PendingHold {
+                        key: CarKey::Favorites,
+                        pressed_at_ms: now_ms,
+                        long_fired: false,
+                        bookmark_fired: false,
+                    });
+                } else if let Some(hold) = self.pending_hold.take()
+                    && hold.key == CarKey::Favorites
+                    && !hold.bookmark_fired
+                {
+                    let elapsed = now_ms.saturating_sub(hold.pressed_at_ms);
+                    if elapsed >= self.bookmark_hold_ms {
+                        out.push(HardKeyAction::BookmarkIncident {
+                            source: CarKey::Favorites,
+                        });
+                    } else {
+                        out.push(self.resolve_favorites_short());
+                    }
+                }
+            }
+            CarKey::Nav => {
+                if pressed {
+                    out.push(self.resolve_nav_press());
+                }
+            }
+            CarKey::Music => {
+                if pressed {
+                    out.push(self.resolve_music_press());
+                }
+            }
+            CarKey::Back => {
+                if pressed {
+                    if self.ctx.in_carplay {
+                        out.push(HardKeyAction::CarPlayHidBack);
+                    } else {
+                        out.push(HardKeyAction::NativeBack);
+                    }
+                }
+            }
+            CarKey::SwcVoice => {
+                if pressed {
+                    out.push(HardKeyAction::ActivateVoiceAssistant {
+                        carplay_siri: self.ctx.carplay_connected,
+                    });
+                }
+            }
+            CarKey::SwcCallAnswer => {
+                if pressed {
+                    out.push(HardKeyAction::PhoneAnswer);
+                }
+            }
+            CarKey::SwcTrackNext => {
+                if pressed {
+                    out.push(HardKeyAction::TrackNext);
+                }
+            }
+            CarKey::SwcTrackPrev => {
+                if pressed {
+                    out.push(HardKeyAction::TrackPrev);
+                }
+            }
+            CarKey::CommanderPush
+            | CarKey::CommanderUp
+            | CarKey::CommanderDown
+            | CarKey::CommanderLeft
+            | CarKey::CommanderRight => {
+                out.push(HardKeyAction::CommanderKey { key, pressed });
+            }
+            CarKey::SwcVolumeUp
+            | CarKey::SwcVolumeDown
+            | CarKey::SwcMute
+            | CarKey::SwcCallHangup => {}
+        }
+    }
+
+    fn handle_mute_button(&mut self, pressed: bool, now_ms: u64, out: &mut Vec<HardKeyAction>) {
+        if pressed {
+            self.pending_hold = Some(PendingHold {
+                key: CarKey::SwcMute,
+                pressed_at_ms: now_ms,
+                long_fired: false,
+                bookmark_fired: false,
+            });
+        } else if let Some(hold) = self.pending_hold.take()
+            && hold.key == CarKey::SwcMute
+            && !hold.bookmark_fired
+        {
+            let elapsed = now_ms.saturating_sub(hold.pressed_at_ms);
+            if elapsed >= self.bookmark_hold_ms && !self.is_reverse_active() {
+                out.push(HardKeyAction::BookmarkIncident {
+                    source: CarKey::SwcMute,
+                });
+            } else {
+                out.push(HardKeyAction::ToggleMusicMute);
+            }
+        }
+    }
+
+    fn resolve_home_short(&self) -> HardKeyAction {
+        if self.ctx.in_carplay {
+            match self.mapping_mode {
+                CommanderMappingMode::StockMazda | CommanderMappingMode::FavoritesToggle => {
+                    HardKeyAction::CarPlayHidHome
+                }
+                CommanderMappingMode::ShortGreenlight => HardKeyAction::ExitCarPlayToHome,
+            }
+        } else {
+            HardKeyAction::GoNativeHome
+        }
+    }
+
+    fn resolve_home_long(&self) -> HardKeyAction {
+        if self.ctx.in_carplay {
+            match self.mapping_mode {
+                CommanderMappingMode::StockMazda | CommanderMappingMode::FavoritesToggle => {
+                    HardKeyAction::ExitCarPlayToHome
+                }
+                CommanderMappingMode::ShortGreenlight => HardKeyAction::CarPlayHidHome,
+            }
+        } else if self.ctx.carplay_connected {
+            HardKeyAction::EnterCarPlay
+        } else {
+            HardKeyAction::GoNativeHome
+        }
+    }
+
+    fn resolve_favorites_short(&self) -> HardKeyAction {
+        match self.mapping_mode {
+            CommanderMappingMode::StockMazda | CommanderMappingMode::FavoritesToggle => {
+                if self.ctx.carplay_connected || self.ctx.in_carplay {
+                    HardKeyAction::ToggleCarPlayNative
+                } else {
+                    HardKeyAction::OpenNativeFavorites
+                }
+            }
+            CommanderMappingMode::ShortGreenlight => HardKeyAction::OpenNativeFavorites,
+        }
+    }
+
+    fn resolve_music_press(&self) -> HardKeyAction {
+        if self.ctx.in_carplay {
+            match self.ctx.main_audio_owner {
+                ResourceOwner::Native => HardKeyAction::GoNativeMusic,
+                ResourceOwner::CarPlay => HardKeyAction::CarPlayRequestUiNowPlaying,
+            }
+        } else if self.ctx.main_audio_owner == ResourceOwner::CarPlay && self.ctx.carplay_connected
+        {
+            HardKeyAction::CarPlayRequestUiNowPlaying
+        } else {
+            HardKeyAction::GoNativeMusic
+        }
+    }
+
+    fn resolve_nav_press(&self) -> HardKeyAction {
+        if self.ctx.in_carplay {
+            match self.ctx.turn_by_turn_owner {
+                ResourceOwner::Native => HardKeyAction::GoNativeNav,
+                ResourceOwner::CarPlay => HardKeyAction::CarPlayRequestUiMaps,
+            }
+        } else if self.ctx.turn_by_turn_owner == ResourceOwner::CarPlay
+            && self.ctx.carplay_connected
+        {
+            HardKeyAction::CarPlayRequestUiMaps
+        } else {
+            HardKeyAction::GoNativeNav
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(key: CarKey) -> InputEvent {
+        InputEvent::Button { key, pressed: true }
+    }
+    fn release(key: CarKey) -> InputEvent {
+        InputEvent::Button {
+            key,
+            pressed: false,
+        }
+    }
+
+    #[test]
+    fn stock_mazda_home_short_vs_600ms_long_and_favorites_toggle() {
+        let mut dec = SmartHardKeyDecoder::with_mode(CommanderMappingMode::StockMazda);
+        dec.set_context(HardKeyContext {
+            in_carplay: true,
+            carplay_connected: true,
+            ..Default::default()
+        });
+
+        // Short Home (<600 ms) inside CarPlay -> CarPlay HID AC Home (0x0223)
+        assert!(dec.on_input(&press(CarKey::Home), 1000).is_empty());
+        assert_eq!(
+            dec.on_input(&release(CarKey::Home), 1250),
+            vec![HardKeyAction::CarPlayHidHome]
+        );
+
+        // Long Home (>=600 ms) fires cleanly on tick without waiting for release!
+        assert!(dec.on_input(&press(CarKey::Home), 2000).is_empty());
+        assert!(dec.tick(2599).is_empty());
+        assert_eq!(dec.tick(2600), vec![HardKeyAction::ExitCarPlayToHome]);
+        // Subsequent release must NOT emit duplicate short press!
+        assert!(dec.on_input(&release(CarKey::Home), 2750).is_empty());
+
+        // Outside CarPlay, Long Home enters CarPlay when connected
+        dec.set_context(HardKeyContext {
+            in_carplay: false,
+            carplay_connected: true,
+            ..Default::default()
+        });
+        dec.on_input(&press(CarKey::Home), 3000);
+        assert_eq!(dec.tick(3600), vec![HardKeyAction::EnterCarPlay]);
+        assert!(dec.on_input(&release(CarKey::Home), 3700).is_empty());
+
+        // Favorites short press -> 1-press instant CarPlay <-> Native toggle
+        dec.on_input(&press(CarKey::Favorites), 4000);
+        assert_eq!(
+            dec.on_input(&release(CarKey::Favorites), 4150),
+            vec![HardKeyAction::ToggleCarPlayNative]
+        );
+
+        // Favorites 1500 ms long hold -> flight recorder incident bookmark
+        dec.on_input(&press(CarKey::Favorites), 5000);
+        assert_eq!(
+            dec.tick(6500),
+            vec![HardKeyAction::BookmarkIncident {
+                source: CarKey::Favorites
+            }]
+        );
+        assert!(dec.on_input(&release(CarKey::Favorites), 6600).is_empty());
+    }
+
+    #[test]
+    fn short_greenlight_mapping_mode_swaps_home_short_and_long() {
+        let mut dec = SmartHardKeyDecoder::with_mode(CommanderMappingMode::ShortGreenlight);
+        dec.set_context(HardKeyContext {
+            in_carplay: true,
+            carplay_connected: true,
+            ..Default::default()
+        });
+
+        dec.on_input(&press(CarKey::Home), 100);
+        assert_eq!(
+            dec.on_input(&release(CarKey::Home), 250),
+            vec![HardKeyAction::ExitCarPlayToHome]
+        );
+
+        dec.on_input(&press(CarKey::Home), 1000);
+        assert_eq!(dec.tick(1600), vec![HardKeyAction::CarPlayHidHome]);
+    }
+
+    #[test]
+    fn nav_music_back_and_swc_voice_phone_follow_resource_ownership() {
+        let mut dec = SmartHardKeyDecoder::new();
+        // Viewing CarPlay Maps while listening to Native FM radio!
+        dec.set_context(HardKeyContext {
+            in_carplay: true,
+            carplay_connected: true,
+            main_audio_owner: ResourceOwner::Native,
+            turn_by_turn_owner: ResourceOwner::CarPlay,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            dec.on_input(&press(CarKey::Music), 100),
+            vec![HardKeyAction::GoNativeMusic]
+        );
+        assert_eq!(
+            dec.on_input(&press(CarKey::Nav), 110),
+            vec![HardKeyAction::CarPlayRequestUiMaps]
+        );
+        assert_eq!(
+            dec.on_input(&press(CarKey::Back), 120),
+            vec![HardKeyAction::CarPlayHidBack]
+        );
+        assert_eq!(
+            dec.on_input(&press(CarKey::SwcVoice), 130),
+            vec![HardKeyAction::ActivateVoiceAssistant { carplay_siri: true }]
+        );
+        assert_eq!(
+            dec.on_input(&press(CarKey::SwcCallAnswer), 140),
+            vec![HardKeyAction::PhoneAnswer]
+        );
+
+        // Outside CarPlay while CarPlay owns Music & Nav -> jump straight into CarPlay apps!
+        dec.set_context(HardKeyContext {
+            in_carplay: false,
+            carplay_connected: true,
+            main_audio_owner: ResourceOwner::CarPlay,
+            turn_by_turn_owner: ResourceOwner::CarPlay,
+            ..Default::default()
+        });
+        assert_eq!(
+            dec.on_input(&press(CarKey::Music), 200),
+            vec![HardKeyAction::CarPlayRequestUiNowPlaying]
+        );
+        assert_eq!(
+            dec.on_input(&press(CarKey::Nav), 210),
+            vec![HardKeyAction::CarPlayRequestUiMaps]
+        );
+        assert_eq!(
+            dec.on_input(&press(CarKey::Back), 220),
+            vec![HardKeyAction::NativeBack]
+        );
+    }
+
+    #[test]
+    fn fmvss111_reverse_gpio43_preempts_navigation_and_overrides_bus() {
+        let mut dec = SmartHardKeyDecoder::new();
+        let mut gpio = MockReverseGpio { engaged: false };
+
+        // Start holding Home just before shifting into Reverse
+        dec.on_input(&press(CarKey::Home), 1000);
+
+        // GPIO43 asserts -> immediate ReversePreempt + cancels pending Home hold!
+        gpio.engaged = true;
+        let (ev, act) = dec.poll_reverse_gpio(&mut gpio).unwrap().unwrap();
+        assert_eq!(
+            ev,
+            CarEvent::Camera(CameraEvent::ReverseChanged {
+                engaged: true,
+                source: ReverseSource::Gpio
+            })
+        );
+        assert_eq!(
+            act,
+            HardKeyAction::ReversePreempt {
+                engaged: true,
+                source: ReverseSource::Gpio
+            }
+        );
+
+        // Pending Home hold and UI nav keys must be completely suppressed during Reverse
+        assert!(dec.tick(2000).is_empty());
+        assert!(dec.on_input(&release(CarKey::Home), 2100).is_empty());
+        assert!(dec.on_input(&press(CarKey::Nav), 2200).is_empty());
+        assert!(dec.on_input(&press(CarKey::Music), 2250).is_empty());
+
+        // Safety-permitted audio/hangup controls still work while reversing!
+        assert_eq!(
+            dec.on_input(&press(CarKey::SwcVolumeDown), 2300),
+            vec![HardKeyAction::VolumeStep(-1)]
+        );
+        assert_eq!(
+            dec.on_input(&press(CarKey::SwcCallHangup), 2350),
+            vec![HardKeyAction::PhoneHangup]
+        );
+
+        // Slower VehicleBus reporting Reverse=false MUST NOT drop Reverse while GPIO43 is HIGH!
+        assert!(dec.on_reverse_bus(false).is_none());
+        assert!(dec.is_reverse_active());
+
+        // GPIO43 clears -> Reverse exits cleanly
+        gpio.engaged = false;
+        let (_, exit_act) = dec.poll_reverse_gpio(&mut gpio).unwrap().unwrap();
+        assert_eq!(
+            exit_act,
+            HardKeyAction::ReversePreempt {
+                engaged: false,
+                source: ReverseSource::Gpio
+            }
+        );
+        assert!(!dec.is_reverse_active());
+    }
+}
