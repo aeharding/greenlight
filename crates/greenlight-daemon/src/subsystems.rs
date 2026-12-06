@@ -2030,8 +2030,8 @@ pub mod linux_adapters {
     use super::CoalescingAudioHardware;
     use greenlight_hal::HalError;
     use greenlight_hal_mazda_gen1::audio::{AlsaTlv320Backend, AmplifierProfile, AudioHardware};
+    use greenlight_hal_mazda_gen1::tuner::linux::Rs485TdsPort;
     use greenlight_hal_mazda_gen1::tuner::RS485_UART_DEV;
-    use std::io::ErrorKind;
     use std::sync::mpsc;
     use std::thread;
 
@@ -2075,72 +2075,52 @@ pub mod linux_adapters {
     }
 
     /// Spawn a background non-blocking reader for Mazda UART5 RS-485 `jciTds` (`/dev/ttymxc4`,
-    /// 38400 8N1) forwarding raw RDS byte chunks over a bounded channel to the compositor thread.
-    /// Fails silently if `/dev/ttymxc4` is unavailable on minimal bench setups.
+    /// verified `500_000` bps 8N1 via [`Rs485TdsPort::open_default`] with `DO_RS485_BUF_EN`
+    /// `gpio-102` forced LOW for receive-only mode), forwarding raw RDS byte chunks over a
+    /// bounded channel to the compositor thread. Fails silently if `/dev/ttymxc4` is unavailable.
     pub fn spawn_uart5_rds_reader() -> mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(32);
         thread::spawn(move || {
-            use std::ffi::CString;
-            use std::os::unix::io::{FromRawFd, RawFd};
-
-            let Ok(cpath) = CString::new(RS485_UART_DEV) else {
+            let Ok(port) = Rs485TdsPort::open_default() else {
                 return;
             };
-            // O_CLOEXEC prevents leaking /dev/ttymxc4 into amixer/aplay children (P1-1).
-            let fd: RawFd = unsafe {
-                libc::open(
-                    cpath.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                return;
-            }
-
-            // Configure 38400 8N1 raw mode on UART5 (`/dev/ttymxc4`)
-            unsafe {
-                let mut tio: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(fd, &mut tio) == 0 {
-                    libc::cfmakeraw(&mut tio);
-                    libc::cfsetispeed(&mut tio, libc::B38400);
-                    libc::cfsetospeed(&mut tio, libc::B38400);
-                    tio.c_cflag |= libc::CLOCAL | libc::CREAD;
-                    let _ = libc::tcsetattr(fd, libc::TCSANOW, &tio);
-                }
-            }
-            println!("GREENLIGHT_UART5_RDS_READY: {RS485_UART_DEV} 38400 8N1");
-            // Wrap fd in File for RAII drop cleanup
-            let _file = unsafe { std::fs::File::from_raw_fd(fd) };
-            let mut buf = [0u8; 256];
-            loop {
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let rc = unsafe { libc::poll(&mut pfd, 1, 500) };
-                if rc <= 0 {
-                    continue;
-                }
-                // Break cleanly on tty hangup / error so we never 100% busy-spin (P1-1).
-                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                    break;
-                }
-                let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-                if n > 0 {
-                    let _ = tx.try_send(buf[..n as usize].to_vec());
-                } else if n == 0 {
-                    // Clean EOF on tty/fd -> exit instead of spinning 100% CPU (P1-1).
-                    break;
-                } else {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() != ErrorKind::WouldBlock && err.kind() != ErrorKind::Interrupted {
-                        break;
-                    }
-                }
-            }
+            println!(
+                "GREENLIGHT_UART5_RDS_READY: {RS485_UART_DEV} {} 8N1",
+                port.baud()
+            );
+            run_uart5_rds_reader_loop(port, tx);
         });
         rx
+    }
+
+    pub(crate) fn run_uart5_rds_reader_loop(
+        mut port: Rs485TdsPort,
+        tx: mpsc::SyncSender<Vec<u8>>,
+    ) {
+        let mut buf = [0u8; 256];
+        loop {
+            match port.wait_readable(500) {
+                Ok(false) => continue,
+                Ok(true) => match port.read_available(&mut buf) {
+                    Ok(0) => continue,
+                    Ok(n) => {
+                        if let Err(mpsc::TrySendError::Disconnected(_)) =
+                            tx.try_send(buf[..n].to_vec())
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("GREENLIGHT_UART5_RDS_STOP: {e}");
+                        break;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("GREENLIGHT_UART5_RDS_STOP: {e}");
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -3188,5 +3168,37 @@ mod tests {
         let _ = subsys.tick(4_750, &mut engine, 4.750);
         assert!(!subsys.modes.carplay_connected());
         assert_eq!(engine.frame().screen, Screen::Home);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uart5_rds_reader_uses_rs485_tds_port_b500000_and_exits_cleanly_on_eof() {
+        use greenlight_hal_mazda_gen1::tuner::linux::Rs485TdsPort;
+        use greenlight_hal_mazda_gen1::tuner::RS485_BAUD;
+
+        let path = format!("/tmp/gl_uart5_rds_test_{}.bin", std::process::id());
+        let sim = BenchRdsSimulator::new();
+        let bytes = sim.generate_jcitds_bytes(89_900, 0);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let port = Rs485TdsPort::open(&path).expect("Rs485TdsPort::open");
+        assert_eq!(port.baud(), RS485_BAUD);
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
+        let handle = std::thread::spawn(move || {
+            linux_adapters::run_uart5_rds_reader_loop(port, tx);
+        });
+
+        let mut subsys = make_subsystems();
+        let mut engine = KodoEngine::new_live();
+        let _ = subsys.tuner.tune(TunerBand::Fm, 89_900);
+        while let Ok(chunk) = rx.recv() {
+            subsys.on_rs485_rds_bytes(&chunk, &mut engine);
+        }
+        handle.join().expect("reader thread exits cleanly on EOF");
+        let rds = engine.live_rds().expect("live RDS decoded from Rs485TdsPort");
+        assert_eq!(rds.ps.as_str(), "WORT");
+
+        let _ = std::fs::remove_file(&path);
     }
 }
