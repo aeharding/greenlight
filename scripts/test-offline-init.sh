@@ -92,6 +92,47 @@ else
     pass "/init omits obsolete tcp_thin_dupack sysctl and guards sysctl writes"
 fi
 
+# Milestone #2 Phase 1 (#41) fast-boot & CarPlay contract static guards
+if grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'ip link set wlan0 up'; then
+    fail "/init must NOT run 'ip link set wlan0 up' before hostapd (causes double wlcore FW boot)"
+else
+    pass "#41: /init avoids pre-hostapd 'ip link set wlan0 up' double wlcore firmware boot"
+fi
+
+if grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'nice -n'; then
+    fail "/init must NOT wrap greenlight-recorder in BusyBox 'nice -n' (missing applet crash-loop)"
+else
+    pass "#41: /init invokes greenlight-recorder directly without BusyBox nice"
+fi
+
+if grep -Fq 'GL_HOMEKIT=/var/lib/greenlight/carplay/homekit.bin' "${INIT_DIR}/init" \
+    && grep -Fq 'GL_BT_CACHE=/var/lib/greenlight/carplay/bt-last.txt' "${INIT_DIR}/init" \
+    && grep -Fq 'GL_BSSID=' "${INIT_DIR}/init" \
+    && grep -Fq 'GL_CHANNEL=6' "${INIT_DIR}/init" \
+    && grep -Fq 'vault-unpack --phys 0x37ff2000 --scrub' "${INIT_DIR}/init"; then
+    pass "#41: /init exports GL_HOMEKIT/GL_BT_CACHE/GL_BSSID/GL_CHANNEL and unpacks 0x37ff2000 vault"
+else
+    fail "#41: /init missing CarPlay env contract or 0x37ff2000 vault-unpack hook"
+fi
+
+if grep -Fq 'greenlight,inplace-zreladdr;' "${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && grep -Fq 'greenlight-vault@37ff2000' "${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && grep -Fq 'startup-delay-us = <70000>;' "${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && grep -Fq 'quiet clk_ignore_unused rdinit=/init' "${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts"; then
+    pass "#41: DTS has quiet bootargs, inplace-zreladdr, vault@37ff2000, and 70 ms reg_wl12xx delay"
+else
+    fail "#41: DTS missing fast-boot/vault/inplace-zreladdr properties"
+fi
+
+if grep -Fq 'CONFIG_KERNEL_LZ4=y' "${REPO_DIR}/board/mazda-gen1/kernel.fragment" \
+    && grep -Fq 'CONFIG_INITRAMFS_COMPRESSION_NONE=y' "${REPO_DIR}/board/mazda-gen1/kernel.fragment" \
+    && grep -Fq 'CONFIG_CRYPTO_DEV_FSL_CAAM_RNG_API=y' "${REPO_DIR}/board/mazda-gen1/kernel.fragment" \
+    && grep -Fq '# CONFIG_CRYPTO_DEV_FSL_CAAM_RNG_TEST is not set' "${REPO_DIR}/board/mazda-gen1/kernel.fragment"; then
+    pass "#41: kernel.fragment enables single-pass LZ4 + CAAM TRNG (with RNG_TEST disabled)"
+else
+    fail "#41: kernel.fragment missing LZ4 or CAAM TRNG settings"
+fi
+
 if bash -n "${REPO_DIR}/scripts/bench-e2e.sh" \
     && grep -Fq '/tmp/vpu-daemon.log' "${REPO_DIR}/scripts/bench-e2e.sh" \
     && grep -Fq 'view=CarPlay' "${REPO_DIR}/scripts/bench-e2e.sh"; then
@@ -125,6 +166,14 @@ assert_eq "$out" "1|1|0|1|b|EST5EDT,M3.2.0,M11.1.0|http://192.0.2.10:8787/test.c
 
 out="$(run_parse "root=/dev/sda3 greenlight.tz=../../etc/passwd greenlight.overlay_url=file:///etc/shadow greenlight.bench_ip=999.0.0.1/24 greenlight.bench_gw=999.0.0.1")"
 assert_eq "$out" "0|0|0|0|b||||" "malicious tz/url/ip/gw tokens rejected; root=/dev/sda3 selects slot b"
+
+# #41: greenlight.verbose=1 fail-closed opt-in check
+printf 'console=ttymxc1,115200 quiet\n' > "${TMP_ROOT}/cmdline_v0"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${TMP_ROOT}/cmdline_v0'; printf '%s' \"\$GL_VERBOSE\"")" "0" "#41: GL_VERBOSE defaults to 0 under quiet production cmdline"
+printf 'console=ttymxc1,115200 greenlight.verbose=yes\n' > "${TMP_ROOT}/cmdline_vbad"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${TMP_ROOT}/cmdline_vbad'; printf '%s' \"\$GL_VERBOSE\"")" "0" "#41: non-'1' greenlight.verbose fails closed to 0"
+printf 'console=ttymxc1,115200 greenlight.verbose=1\n' > "${TMP_ROOT}/cmdline_v1"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${TMP_ROOT}/cmdline_v1'; printf '%s' \"\$GL_VERBOSE\"")" "1" "#41: explicit greenlight.verbose=1 sets GL_VERBOSE=1"
 
 # ---------------------------------------------------------------------------
 # 3. resolve_timezone & read_wifi_psk (including symlink rejection)
@@ -210,6 +259,32 @@ printf '[General]\nPaired=false\n' > "${BLUEZ_MOCK}/11:22:33:44:55:66/AA:BB:CC:1
 printf '[General]\nPaired=true\n[LinkKey]\nKey=0123456789ABCDEF\n' > "${BLUEZ_MOCK}/11:22:33:44:55:66/DE:AD:BE:EF:00:01/info"
 found_bz="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_last_paired_bt_mac '${DATA_MOCK}' '${BLUEZ_MOCK}'")"
 assert_eq "$found_bz" "DE:AD:BE:EF:00:01" "falls back to bonded BlueZ /var/lib/bluetooth info file"
+
+# #41: Pre-staged RAM vault /run/greenlight/last-bt-mac & carplay bt-last.txt priority + symlink rejection
+RUN_MOCK="${TMP_ROOT}/run_gl"
+CP_MOCK="${TMP_ROOT}/carplay_state"
+mkdir -p "$RUN_MOCK" "$CP_MOCK"
+printf 'aa:11:22:33:44:55\n' > "${CP_MOCK}/bt-last.txt"
+found_cp="$(GL_RUN_DIR="$RUN_MOCK" GL_CARPLAY_STATE_DIR="$CP_MOCK" sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_last_paired_bt_mac '${DATA_MOCK}' '${BLUEZ_MOCK}'")"
+assert_eq "$found_cp" "AA:11:22:33:44:55" "#41: carplay bt-last.txt overrides BlueZ fallback"
+printf 'bb:66:77:88:99:aa\n' > "${RUN_MOCK}/last-bt-mac"
+found_vault="$(GL_RUN_DIR="$RUN_MOCK" GL_CARPLAY_STATE_DIR="$CP_MOCK" sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_last_paired_bt_mac '${DATA_MOCK}' '${BLUEZ_MOCK}'")"
+assert_eq "$found_vault" "BB:66:77:88:99:AA" "#41: pre-staged vault last-bt-mac takes highest priority"
+rm -f "${RUN_MOCK}/last-bt-mac"
+ln -s "${CP_MOCK}/bt-last.txt" "${RUN_MOCK}/last-bt-mac"
+printf 'cc:dd:ee:ff:00:11\n' > "${TMP_ROOT}/sym-target-mac"
+rm -f "${RUN_MOCK}/last-bt-mac" "${CP_MOCK}/bt-last.txt"
+ln -s "${TMP_ROOT}/sym-target-mac" "${RUN_MOCK}/last-bt-mac"
+found_sym_reject="$(GL_RUN_DIR="$RUN_MOCK" GL_CARPLAY_STATE_DIR="$CP_MOCK" sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_last_paired_bt_mac '${DATA_MOCK}' '${BLUEZ_MOCK}'")"
+assert_eq "$found_sym_reject" "DE:AD:BE:EF:00:01" "#41: symlinked last-bt-mac rejected fail-closed"
+
+# #41/#42 P0: deterministic cold-boot WL1285Q BD_ADDR derivation (wlan0 - 1 w/ borrow + bonded adapter dir)
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; compute_bt_mac_from_wlan_mac '0c:d9:c1:8d:89:38'")" "0C:D9:C1:8D:89:37" "#41/#42: compute_bt_mac_from_wlan_mac subtracts 1 from wlan0 MAC"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; compute_bt_mac_from_wlan_mac '0c:d9:c1:8d:89:00'")" "0C:D9:C1:8D:88:FF" "#41/#42: compute_bt_mac_from_wlan_mac handles 0x00 octet borrow"
+WLAN_ADDR_MOCK="${TMP_ROOT}/wlan0_address"
+printf '0c:d9:c1:8d:89:38\n' > "$WLAN_ADDR_MOCK"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'")" "11:22:33:44:55:66" "#41/#42: find_expected_bt_adapter_mac prefers bonded BlueZ adapter dir"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac '${TMP_ROOT}/empty-bluez' '${WLAN_ADDR_MOCK}'")" "0C:D9:C1:8D:89:37" "#41/#42: find_expected_bt_adapter_mac falls back to wlan0 MAC - 1"
 
 # ---------------------------------------------------------------------------
 # 5. Sector-Aligned Partition Discovery & CMUBOOT vs /mnt/usb Deconfliction
@@ -552,6 +627,28 @@ assert_eq "$(grep '^status=' "${CMUBOOT_MOCK}/cmu-boot.state")" "status=settled"
 assert_eq "$(grep '^remaining_attempts=' "${CMUBOOT_MOCK}/cmu-boot.state")" "remaining_attempts=2" "cmu-boot.state remaining_attempts restored to 2"
 assert_eq "$(grep '^boot_count=' "${CMUBOOT_MOCK}/cmu-boot.state")" "boot_count=1" "cmu-boot.state preserves boot_count=1"
 
+# 7d (#41 / #45): settle-boot.sh invokes vault-pack non-fatally when GL_VAULT_DATA_DIR exists
+VAULT_LOG="${TMP_ROOT}/vault-pack-calls.log"
+VAULT_DATA_MOCK="${TMP_ROOT}/vault-data-mock"
+mkdir -p "$VAULT_DATA_MOCK"
+cat > "${TMP_ROOT}/mock-boot-vault.sh" << EOF
+#!/bin/sh
+echo "\$*" >> "$VAULT_LOG"
+exit 0
+EOF
+chmod +x "${TMP_ROOT}/mock-boot-vault.sh"
+if GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=2 \
+    GL_BOOT_BIN="${TMP_ROOT}/mock-boot-vault.sh" GL_VAULT_DATA_DIR="$VAULT_DATA_MOCK" \
+    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
+    if grep -Fq "vault-pack --data-dir ${VAULT_DATA_MOCK} --out ${CMUBOOT_MOCK}/greenlight-vault.bin" "$VAULT_LOG"; then
+        pass "#41/#45: settle-boot.sh refreshes CMUBOOT/greenlight-vault.bin via vault-pack on healthy settle"
+    else
+        fail "#41/#45: settle-boot.sh did not invoke vault-pack: $(cat "$VAULT_LOG")"
+    fi
+else
+    fail "#41/#45: settle-boot.sh failed with mock vault-pack"
+fi
+
 # ---------------------------------------------------------------------------
 # 8. supervise.sh Crash-Restart, Log Rotation & Clean SIGTERM
 # ---------------------------------------------------------------------------
@@ -630,6 +727,23 @@ if grep -Fq "btmgmt --index 0 fast-conn on" "$BT_LOG" && grep -Fq "btctl connect
     pass "bt-fast-connect.sh enables fast-conn and pages paired MAC"
 else
     fail "bt-fast-connect.sh missing expected btmgmt/btctl calls: $(cat "$BT_LOG")"
+fi
+
+# #41: Single-owner hci0 guard when greenlight-carplay-rx owns hci0
+BT_LOG_OWNED="${TMP_ROOT}/bt-calls-owned.log"
+: > "$BT_LOG_OWNED"
+cat > "${TMP_ROOT}/mock-btmgmt-owned.sh" << EOF
+#!/bin/sh
+echo "btmgmt \$*" >> "$BT_LOG_OWNED"
+EOF
+chmod +x "${TMP_ROOT}/mock-btmgmt-owned.sh"
+GL_CARPLAY_RX_OWNS_HCI=1 GL_HCI_SYSFS="$BT_HCI" GL_BTMGMT_BIN="${TMP_ROOT}/mock-btmgmt-owned.sh" GL_BTCTL_BIN="${TMP_ROOT}/mock-btmgmt-owned.sh" \
+    GL_BT_TEST_NO_SLEEP=1 \
+    sh "${INIT_DIR}/bt-fast-connect.sh" "$DATA_MOCK" "$BLUEZ_MOCK" >/dev/null
+if [ ! -s "$BT_LOG_OWNED" ]; then
+    pass "#41: bt-fast-connect.sh yields hci0 cleanly when GL_CARPLAY_RX_OWNS_HCI=1"
+else
+    fail "#41: bt-fast-connect.sh invoked btmgmt/btctl despite GL_CARPLAY_RX_OWNS_HCI=1"
 fi
 
 # ---------------------------------------------------------------------------

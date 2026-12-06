@@ -12,6 +12,7 @@ GL_BENCH=0
 GL_TELNET=0
 GL_BENCH_OVERLAY=0
 GL_BENCH_GPS=0
+GL_VERBOSE=0
 GL_SLOT="a"
 GL_TZ_CMDLINE=""
 GL_OVERLAY_URL=""
@@ -140,6 +141,7 @@ parse_cmdline() {
     GL_TELNET=0
     GL_BENCH_OVERLAY=0
     GL_BENCH_GPS=0
+    GL_VERBOSE=0
     GL_SLOT="a"
     GL_TZ_CMDLINE=""
     GL_OVERLAY_URL=""
@@ -162,6 +164,9 @@ parse_cmdline() {
                 ;;
             greenlight.bench_gps=1)
                 GL_BENCH_GPS=1
+                ;;
+            greenlight.verbose=1)
+                GL_VERBOSE=1
                 ;;
             greenlight.slot=a)
                 GL_SLOT="a"
@@ -251,14 +256,28 @@ read_wifi_psk() {
     return 1
 }
 
-# Discover the most recently paired iPhone Bluetooth MAC for Warm Fast-Connect (#3).
+# Discover the most recently paired iPhone Bluetooth MAC for Warm Fast-Connect (#3 / #41).
 # Sources (highest priority first):
-#   1. <data_dir>/greenlight-data/last_paired_iphone_mac (plain single MAC)
-#   2. <data_dir>/greenlight-data/carplay_pairings.glp (highest last_seen_epoch_s with bt_mac)
-#   3. <bluez_dir>/*/*/info (restored BlueZ bonded device with [LinkKey] or Paired=true)
+#   1. ${GL_RUN_DIR:-/run/greenlight}/last-bt-mac (pre-staged RAM vault from greenlight-boot)
+#   2. ${GL_CARPLAY_STATE_DIR:-/var/lib/greenlight/carplay}/bt-last.txt (carplay-rx BT cache)
+#   3. <data_dir>/greenlight-data/last_paired_iphone_mac (plain single MAC)
+#   4. <data_dir>/greenlight-data/carplay_pairings.glp (highest last_seen_epoch_s with bt_mac)
+#   5. <bluez_dir>/*/*/info (restored BlueZ bonded device with [LinkKey] or Paired=true)
 find_last_paired_bt_mac() {
     data_dir="$1"
     bluez_dir="${2:-/var/lib/bluetooth}"
+    run_dir="${GL_RUN_DIR:-/run/greenlight}"
+    carplay_dir="${GL_CARPLAY_STATE_DIR:-/var/lib/greenlight/carplay}"
+
+    for mac_file in "$run_dir/last-bt-mac" "$carplay_dir/bt-last.txt"; do
+        if [ -f "$mac_file" ] && [ ! -L "$mac_file" ] && [ -r "$mac_file" ]; then
+            cand=$(head -n 1 "$mac_file" 2>/dev/null | tr -d '\r\n ')
+            if validate_bt_mac "$cand"; then
+                printf '%s\n' "$(printf '%s' "$cand" | tr 'a-f' 'A-F')"
+                return 0
+            fi
+        fi
+    done
 
     mac_file="$data_dir/greenlight-data/last_paired_iphone_mac"
     if [ -n "$data_dir" ] && [ -f "$mac_file" ] && [ ! -L "$mac_file" ] && [ -r "$mac_file" ]; then
@@ -321,6 +340,90 @@ find_last_paired_bt_mac() {
                 fi
             fi
         done
+    fi
+
+    return 1
+}
+
+# Derive Mazda Gen-1 factory Bluetooth BD_ADDR from wlan0 MAC (48-bit subtract-1 with borrow).
+compute_bt_mac_from_wlan_mac() {
+    wmac="$1"
+    validate_bt_mac "$wmac" || return 1
+    old_ifs="$IFS"
+    IFS=":"
+    # shellcheck disable=SC2086
+    set -- $wmac
+    IFS="$old_ifs"
+    [ "$#" -eq 6 ] || return 1
+    b0=$((0x$1))
+    b1=$((0x$2))
+    b2=$((0x$3))
+    b3=$((0x$4))
+    b4=$((0x$5))
+    b5=$((0x$6))
+    if [ "$b5" -gt 0 ]; then
+        b5=$((b5 - 1))
+    else
+        b5=255
+        if [ "$b4" -gt 0 ]; then
+            b4=$((b4 - 1))
+        else
+            b4=255
+            if [ "$b3" -gt 0 ]; then
+                b3=$((b3 - 1))
+            else
+                b3=255
+                if [ "$b2" -gt 0 ]; then
+                    b2=$((b2 - 1))
+                else
+                    b2=255
+                fi
+            fi
+        fi
+    fi
+    res=$(printf '%02X:%02X:%02X:%02X:%02X:%02X' "$b0" "$b1" "$b2" "$b3" "$b4" "$b5")
+    validate_bt_mac "$res" || return 1
+    printf '%s\n' "$res"
+}
+
+# Resolve expected local Bluetooth adapter BD_ADDR for cold-boot WL1285Q 0xFC06 programming (#41/#42):
+#   1. Bonded adapter directory under <bluez_dir>/<ADAPTER_MAC>/<PEER>/info (instant from vault/GL_DATA)
+#   2. Sole valid-MAC adapter directory under <bluez_dir>/<ADAPTER_MAC>
+#   3. Factory wlan0 MAC - 1 read from <wlan_addr_file>
+find_expected_bt_adapter_mac() {
+    bluez_dir="${1:-/var/lib/bluetooth}"
+    wlan_addr_file="${2:-/sys/class/net/wlan0/address}"
+    fallback_adapter=""
+    adapter_count=0
+
+    if [ -d "$bluez_dir" ]; then
+        for ad in "$bluez_dir"/*; do
+            [ -d "$ad" ] && [ ! -L "$ad" ] || continue
+            cand=$(basename "$ad")
+            validate_bt_mac "$cand" || continue
+            upper=$(printf '%s' "$cand" | tr 'a-f' 'A-F')
+            adapter_count=$((adapter_count + 1))
+            fallback_adapter="$upper"
+            for info in "$ad"/*/info; do
+                [ -f "$info" ] && [ ! -L "$info" ] && [ -r "$info" ] || continue
+                if grep -Eq '^(\[LinkKey\]|Paired=true)$' "$info" 2>/dev/null; then
+                    printf '%s\n' "$upper"
+                    return 0
+                fi
+            done
+        done
+        if [ "$adapter_count" -eq 1 ] && [ -n "$fallback_adapter" ]; then
+            printf '%s\n' "$fallback_adapter"
+            return 0
+        fi
+    fi
+
+    if [ -f "$wlan_addr_file" ] && [ ! -L "$wlan_addr_file" ] && [ -r "$wlan_addr_file" ]; then
+        wmac=$(head -n 1 "$wlan_addr_file" 2>/dev/null | tr -d '\r\n ')
+        if bmac=$(compute_bt_mac_from_wlan_mac "$wmac"); then
+            printf '%s\n' "$bmac"
+            return 0
+        fi
     fi
 
     return 1

@@ -1,0 +1,94 @@
+From: Greenlight OS <greenlight@local>
+Subject: [PATCH] Bluetooth: hci_ldisc: wire TI HCI_VS_Write_BD_Addr (0xFC06) set_bdaddr
+
+On fast kexec or direct bootloader launch on Mazda Gen-1 (TI WL1285Q over
+UART4 H4 line discipline via btattach), stock Bluetooth MAC initialization
+has not run yet, so the controller boots with its raw TI OTP BD_ADDR instead
+of the paired Mazda BD_ADDR (wlan0 MAC - 1 / /var/lib/bluetooth/<MAC>).
+
+drivers/bluetooth/hci_ll.c only wires hdev->set_bdaddr in its serdev probe
+path, and drivers/bluetooth/hci_ldisc.c only checks Intel (2) and Broadcom
+(15) manufacturers when HCI_UART_VND_DETECT is set. Extend hci_uart_setup()
+for H4/LL line disciplines to detect Texas Instruments (manufacturer 13)
+and install hci_ti_ldisc_set_bdaddr() using TI HCI_VS_Write_BD_Addr (0xFC06)
+with immediate HCI_OP_READ_BD_ADDR readback verification so `btmgmt
+public-addr` deterministically programs the controller BD_ADDR before
+bluetoothd starts.
+---
+ drivers/bluetooth/hci_ldisc.c | 50 +++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/bluetooth/hci_ldisc.c b/drivers/bluetooth/hci_ldisc.c
+--- a/drivers/bluetooth/hci_ldisc.c
++++ b/drivers/bluetooth/hci_ldisc.c
+@@ -413,6 +413,48 @@
+ 	       tty->termios.c_ispeed, tty->termios.c_ospeed);
+ }
+ 
++#ifdef CONFIG_BT_HCIUART_LL
++#define HCI_TI_VS_WRITE_BD_ADDR			0xfc06
++
++static int hci_ti_ldisc_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
++{
++	bdaddr_t bdaddr_swapped;
++	struct sk_buff *skb;
++	struct hci_rp_read_bd_addr *rp;
++
++	/* TI HCI_VS_Write_BD_Addr (0xFC06): try MSB-first (baswap, matching
++	 * drivers/bluetooth/hci_ll.c), verify via HCI_OP_READ_BD_ADDR, and
++	 * fall back to LSB-first if this ROM revision echoes reversed bytes.
++	 */
++	baswap(&bdaddr_swapped, bdaddr);
++	skb = __hci_cmd_sync(hdev, HCI_TI_VS_WRITE_BD_ADDR, sizeof(bdaddr_t),
++			     &bdaddr_swapped, HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb))
++		return PTR_ERR(skb);
++	kfree_skb(skb);
++
++	skb = __hci_cmd_sync(hdev, HCI_OP_READ_BD_ADDR, 0, NULL,
++			     HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb))
++		return PTR_ERR(skb);
++	if (skb->len == sizeof(*rp)) {
++		rp = (struct hci_rp_read_bd_addr *)skb->data;
++		if (!rp->status && !bacmp(&rp->bdaddr, &bdaddr_swapped) &&
++		    bacmp(&rp->bdaddr, bdaddr)) {
++			kfree_skb(skb);
++			skb = __hci_cmd_sync(hdev, HCI_TI_VS_WRITE_BD_ADDR,
++					     sizeof(bdaddr_t), bdaddr,
++					     HCI_INIT_TIMEOUT);
++			if (IS_ERR(skb))
++				return PTR_ERR(skb);
++		}
++	}
++	kfree_skb(skb);
++
++	return 0;
++}
++#endif
++
+ static int hci_uart_setup(struct hci_dev *hdev)
+ {
+ 	struct hci_uart *hu = hci_get_drvdata(hdev);
+@@ -449,7 +491,8 @@
+ 	if (hu->proto->setup)
+ 		return hu->proto->setup(hu);
+ 
+-	if (!test_bit(HCI_UART_VND_DETECT, &hu->hdev_flags))
++	if (!test_bit(HCI_UART_VND_DETECT, &hu->hdev_flags) &&
++	    hu->proto->id != HCI_UART_H4 && hu->proto->id != HCI_UART_LL)
+ 		return 0;
+ 
+ 	skb = __hci_cmd_sync(hdev, HCI_OP_READ_LOCAL_VERSION, 0, NULL,
+@@ -473,6 +516,11 @@
+ 	case 2:
+ 		hdev->set_bdaddr = btintel_set_bdaddr;
+ 		btintel_check_bdaddr(hdev);
++		break;
++#endif
++#ifdef CONFIG_BT_HCIUART_LL
++	case 13:
++		hdev->set_bdaddr = hci_ti_ldisc_set_bdaddr;
+ 		break;
+ #endif
+ #ifdef CONFIG_BT_HCIUART_BCM

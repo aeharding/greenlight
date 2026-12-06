@@ -19,7 +19,9 @@
 	chosen {
 		stdout-path = &uart2;
 		/* 128M CMA covers concurrent CODA960 DPB/DMABUFs (~24M) + imx-drm/kmsro scanout (~6M) + ADV7180 CSI (~6M) + etnaviv cmdbuf/MMU headroom */
-		bootargs = "console=ttymxc1,115200 cma=128M loglevel=3 clk_ignore_unused rdinit=/init";
+		bootargs = "console=ttymxc1,115200 cma=128M quiet clk_ignore_unused rdinit=/init";
+		/* Advertises ARM decompressor patch 0006 (zero-copy 0x38000000 -> 0x10008000) to greenlight-boot */
+		greenlight,inplace-zreladdr;
 	};
 
 	memory@10000000 {
@@ -37,6 +39,12 @@
 			reg = <0x18000000 0x00300000>;
 			no-map;
 		};
+
+		/* Preserve pre-staged CarPlay/Wi-Fi/BT vault handed off by greenlight-boot (< 8 KiB) */
+		kexec_vault: greenlight-vault@37ff2000 {
+			reg = <0x37ff2000 0x00002000>;
+			no-map;
+		};
 	};
 
 	reg_wl12xx: regulator-wl12xx {
@@ -45,7 +53,7 @@
 		regulator-min-microvolt = <1800000>;
 		regulator-max-microvolt = <1800000>;
 		gpio = <&gpio4 25 GPIO_ACTIVE_HIGH>; /* GPIO4_IO25 = GPIO 121 (DO_WL_EN) */
-		startup-delay-us = <150000>;
+		startup-delay-us = <70000>;
 		enable-active-high;
 	};
 

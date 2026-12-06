@@ -22,18 +22,25 @@ BTMGMT_BIN="${GL_BTMGMT_BIN:-/usr/bin/btmgmt}"
 BTCTL_BIN="${GL_BTCTL_BIN:-/usr/bin/bluetoothctl}"
 SKIP_SLEEPS="${GL_BT_TEST_NO_SLEEP:-0}"
 
-# 1. Wait up to 5 s for hci0
+# Single-owner hci0 guard (#41): when greenlight-carplay-rx owns hci0 directly,
+# bt-fast-connect.sh MUST NOT contend on btmgmt / bluetoothctl.
+if [ "${GL_CARPLAY_RX_OWNS_HCI:-0}" = "1" ]; then
+    echo "BT_FAST_CONNECT_SKIP: owned_by_carplay_rx"
+    exit 0
+fi
+
+# 1. Wait up to 5 s for hci0 (20 ms poll for instant wakeup)
 i=0
-while [ "$i" -lt 20 ]; do
+while [ "$i" -lt 250 ]; do
     [ -d "$HCI_SYSFS" ] && break
     if [ "$SKIP_SLEEPS" = "1" ]; then
         break
     fi
     if command -v usleep >/dev/null 2>&1; then
-        usleep 250000
+        usleep 20000
     else
         sleep 1
-        i=$((i + 3))
+        i=$((i + 49))
     fi
     i=$((i + 1))
 done

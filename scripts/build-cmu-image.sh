@@ -4,10 +4,14 @@
 # Builds:
 #   1. `greenlightd` (ARMv7 hard-float Rust release binary — pure DRM/KMS + zero-copy YUV420 overlay)
 #   2. `greenlight-vpu` / `greenlight-h264-shm` (in-repo C++ CODA960 VPU -> DMABUF zero-copy decoder)
-#   3. Slim single-stage `initramfs` (carries real glibc `greenlightd` + `greenlight-boot` + offline `/init`)
+#   3. Fast-boot single-stage RAM-resident `initramfs` (uncompressed `.cpio` compressed ONCE by
+#      `CONFIG_KERNEL_LZ4=y` — carries real glibc `greenlightd`, `greenlight-boot`, `greenlight-persist`,
+#      `hostapd`, `iw`, `btattach`, `dbus-daemon`, `bluetoothd`, `btmgmt`, `bluetoothctl`, `amixer`,
+#      `aplay`, `greenlight-vpu`, `greenlight-recorder`, optional `greenlight-carplay-rx`, & offline `/init`
+#      for ZERO `/dev/sda2` wait!)
 #   4. Self-contained offline SD userspace `rootfs-a/` (for p2 `GL_SYS_A`) + `greenlight-overlay.cpio.gz`
-#      (hostapd, bluez, alsa, v4l2, greenlight-vpu, greenlight-recorder, Mazda OEM icons, optional carplay-rx)
-#   5. Mainline Linux 7.3.7 `zImage + DTB` (imx-drm KMS + imx-ldb + panel-lvds + CODA960 + PM/GPC)
+#      (backup camera media-ctl/v4l2-ctl/greenlight-v4l2-cam, optional post-drive STA tools, & fallback)
+#   5. Mainline Linux 7.3.7 LZ4 `zImage + DTB` (imx-drm KMS + imx-ldb + panel-lvds + CODA960 + CAAM TRNG + PM/GPC)
 #      and RAM-only `oc_kexec_jump-hw11.ko` soft-kexec module (ZERO flash writes!).
 #
 # Runtime-only proprietary blobs (NXP VPU firmware, TI WL1285 firmware, Bookworm armhf sysroot,
@@ -37,7 +41,7 @@ GREENLIGHT_CMDLINE_EXTRA="${GREENLIGHT_CMDLINE_EXTRA:-}"
 GREENLIGHT_IMAGE_TAG="${GREENLIGHT_IMAGE_TAG:-${IMAGE_TAG:-hw11}}"
 IMAGE_TAG="$GREENLIGHT_IMAGE_TAG"
 GREENLIGHT_KEXEC_MODE="${GREENLIGHT_KEXEC_MODE:-staged}"
-GREENLIGHT_INITRAMFS_COMPRESS="${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}"
+GREENLIGHT_INITRAMFS_COMPRESS="${GREENLIGHT_INITRAMFS_COMPRESS:-none}"
 GREENLIGHT_KEXEC_MAX_BYTES="${GREENLIGHT_KEXEC_MAX_BYTES:-12435456}"
 GREENLIGHT_SYSROOT_PROFILE="${GREENLIGHT_SYSROOT_PROFILE:-bookworm}"
 GREENLIGHT_STAGE_POSTDRIVE_STA="${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}"
@@ -104,7 +108,7 @@ Environment variables (defaults contain zero personal/scratch paths):
   GREENLIGHT_SYSROOT_DIR      ARMv7 armhf sysroot + firmware root (default: \$REPO_DIR/work/sysroot)
   GREENLIGHT_KEXEC_DIR     Optional external kexec source dir    (default: \$REPO_DIR/work/kexec; staged mode uses in-repo board/mazda-gen1/kexec/)
   GREENLIGHT_KEXEC_MODE    staged | embedded | both              (default: staged -> ~5.1 KiB oc_kexec_jump.ko, breaks 11.86 MiB ceiling)
-  GREENLIGHT_INITRAMFS_COMPRESS  gzip | xz                       (default: gzip; xz saves ~2.5-3 MiB with CRC32 + ARM BCJ)
+  GREENLIGHT_INITRAMFS_COMPRESS  none | gzip | xz                (default: none -> single-pass CONFIG_KERNEL_LZ4=y with zero double-compression)
   GREENLIGHT_KEXEC_MAX_BYTES     Monolithic .ko hard ceiling     (default: 12435456 = 11.86 MiB stock Linux 3.0.35 MODULES_VADDR)
   GREENLIGHT_OUT_DIR       Build artifact output dir             (default: \$REPO_DIR/dist)
   GREENLIGHT_BLOBS_DIR     Optional dir holding libopenh264.so.7, vpu_fw_imx6q_311.bin, & optional greenlight-carplay-rx
@@ -204,8 +208,8 @@ check_deps() {
     *) report_miss "GREENLIGHT_KEXEC_MODE=$GREENLIGHT_KEXEC_MODE (expected staged, embedded, or both)" ;;
   esac
   case "$GREENLIGHT_INITRAMFS_COMPRESS" in
-    gzip|xz) ;;
-    *) report_miss "GREENLIGHT_INITRAMFS_COMPRESS=$GREENLIGHT_INITRAMFS_COMPRESS (expected gzip or xz)" ;;
+    none|gzip|xz) ;;
+    *) report_miss "GREENLIGHT_INITRAMFS_COMPRESS=$GREENLIGHT_INITRAMFS_COMPRESS (expected none, gzip, or xz)" ;;
   esac
   case "$GREENLIGHT_KEXEC_MAX_BYTES" in
     ''|*[!0-9]*) report_miss "GREENLIGHT_KEXEC_MAX_BYTES=$GREENLIGHT_KEXEC_MAX_BYTES (must be positive integer)" ;;
@@ -243,6 +247,9 @@ check_deps() {
     "board/mazda-gen1/imx6q-mazda-cmu.dts" \
     "board/mazda-gen1/kernel.fragment" \
     "board/mazda-gen1/atod-calibration.json" \
+    "board/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch" \
+    "board/mazda-gen1/patches/0006-arm-compressed-inplace-0x38000000.patch" \
+    "board/mazda-gen1/patches/0007-bluetooth-hci-ldisc-ti-set-bdaddr.patch" \
     "board/mazda-gen1/init/init" \
     "board/mazda-gen1/init/lib-runtime.sh" \
     "board/mazda-gen1/init/supervise.sh" \
@@ -949,10 +956,10 @@ cp -a "$OVL/." /preview/rootfs-a/
 (cd "$OVL" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > /preview/greenlight-overlay.cpio.gz)
 ls -lh /preview/greenlight-overlay.cpio.gz
 
-# --- B. Single-stage initramfs with REAL glibc greenlightd + greenlight-boot + offline /init ---
+# --- B. Single-stage RAM-resident initramfs (ZERO /dev/sda2 wait for display, VPU, Wi-Fi AP, BT, Audio & CarPlay!) ---
 STAGE=/tmp/initramfs-stage
 rm -rf "$STAGE"
-mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,etc/greenlight/init,lib/arm-linux-gnueabihf,run/dbus,var/run/hostapd,var/lib/bluetooth,var/lib/greenlight/carplay,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/sys,mnt/data,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
+mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share/greenlight/assets,etc/dbus-1,etc/greenlight/init,lib/arm-linux-gnueabihf,usr/lib/arm-linux-gnueabihf,run/dbus,var/run/hostapd,var/lib/bluetooth,var/lib/greenlight/carplay,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/sys,mnt/data,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
 ln -sf /run/dbus "$STAGE/var/run/dbus"
 
 mkdir -p /tmp/base-ir
@@ -963,7 +970,7 @@ chmod 755 "$STAGE/bin/busybox"
 
 for app in sh ash ls cat echo printf date mount umount mkdir rm cp mv chmod chown ln sleep usleep \
            dmesg ps kill killall pidof grep head tail sed awk tr cut wc sort uniq sync dd hwclock \
-           timeout touch stat readlink basename dirname env nice mktemp test \
+           timeout touch stat readlink basename dirname env mktemp test \
            ip ifconfig route ping udhcpd telnetd wget gunzip gzip zcat cpio httpd \
            uname devmem i2cdetect i2cget i2cset i2cdump poweroff reboot mknod df free top seq find strings xargs od; do
   ln -sf busybox "$STAGE/bin/$app"
@@ -1010,6 +1017,63 @@ elif [ -f /preview/greenlight-boot-gnu ]; then
   chmod 755 "$STAGE/bin/greenlight-boot"
 fi
 
+# Stage RAM-resident radio, Bluetooth, VPU, Audio, Recorder & optional CarPlay receiver into initramfs (#41)
+# so Wi-Fi AP, BlueZ, CODA960 VPU pre-warm, ALSA, and CarPlay launch at T=0 with ZERO /dev/sda2 wait!
+for ram_bin in \
+  usr/sbin/hostapd \
+  usr/bin/btattach \
+  usr/bin/dbus-daemon \
+  usr/libexec/bluetooth/bluetoothd \
+  usr/bin/btmgmt \
+  usr/bin/bluetoothctl \
+  usr/bin/amixer \
+  usr/bin/aplay \
+  usr/bin/greenlight-vpu \
+  usr/bin/greenlight-recorder; do
+  if [ ! -f "$OVL/$ram_bin" ]; then
+    echo "ERROR: Fast-boot RAM-resident initramfs missing required binary $ram_bin in overlay!" >&2
+    exit 1
+  fi
+  cp -f "$OVL/$ram_bin" "$STAGE/$ram_bin"
+  chmod 755 "$STAGE/$ram_bin"
+done
+if [ -f "$OVL/usr/bin/iw" ]; then
+  cp -f "$OVL/usr/bin/iw" "$STAGE/usr/bin/iw"
+  chmod 755 "$STAGE/usr/bin/iw"
+elif [ -f "$OVL/usr/sbin/iw" ]; then
+  cp -f "$OVL/usr/sbin/iw" "$STAGE/usr/bin/iw"
+  chmod 755 "$STAGE/usr/bin/iw"
+else
+  echo "ERROR: Fast-boot RAM-resident initramfs missing required binary usr/bin/iw!" >&2
+  exit 1
+fi
+ln -sf greenlight-vpu "$STAGE/usr/bin/greenlight-h264-shm"
+ln -sf /usr/libexec/bluetooth/bluetoothd "$STAGE/usr/sbin/bluetoothd"
+if [ -f "$OVL/usr/bin/greenlight-carplay-rx" ]; then
+  cp -f "$OVL/usr/bin/greenlight-carplay-rx" "$STAGE/usr/bin/greenlight-carplay-rx"
+  chmod 755 "$STAGE/usr/bin/greenlight-carplay-rx"
+fi
+
+# Required T=0 configs & assets (D-Bus system.conf + bluetooth.conf, ALSA cards, Mazda OEM icons)
+[ -d "$OVL/etc/dbus-1" ] && cp -a "$OVL/etc/dbus-1/." "$STAGE/etc/dbus-1/"
+if [ -d "$OVL/usr/share/dbus-1" ]; then
+  mkdir -p "$STAGE/usr/share/dbus-1"
+  cp -a "$OVL/usr/share/dbus-1/." "$STAGE/usr/share/dbus-1/"
+fi
+if [ -d "$OVL/usr/share/alsa" ]; then
+  mkdir -p "$STAGE/usr/share/alsa"
+  cp -a "$OVL/usr/share/alsa/." "$STAGE/usr/share/alsa/"
+fi
+if [ -d "$OVL/usr/share/greenlight/assets" ]; then
+  cp -a "$OVL/usr/share/greenlight/assets/." "$STAGE/usr/share/greenlight/assets/"
+fi
+for nss_lib in libnss_files.so.2 libnss_dns.so.2; do
+  if [ -f "$OVL/lib/arm-linux-gnueabihf/$nss_lib" ]; then
+    cp -f "$OVL/lib/arm-linux-gnueabihf/$nss_lib" "$STAGE/lib/arm-linux-gnueabihf/$nss_lib"
+    chmod 755 "$STAGE/lib/arm-linux-gnueabihf/$nss_lib"
+  fi
+done
+
 # Lean Mesa etnaviv+kmsro GLES2 runtime (Bookworm Mesa 22.3.6 DRI OR Trixie Mesa 25/26 direct-Gallium!)
 # Packed straight into single-stage initramfs so greenlightd boots into 60 FPS Kodo GLES2 at T=0!
 if [ "${INCLUDE_ETNAVIV:-1}" = "1" ]; then
@@ -1054,38 +1118,139 @@ if [ "${INCLUDE_ETNAVIV:-1}" = "1" ]; then
   done
 
   # Fail-closed T=0 runtime library + ELF VERNEED symbol-version closure gate:
-  # Verifies BOTH every DT_NEEDED library AND every required GLIBC_*/GLIBCXX_*/CXXABI_*/GCC_*
-  # symbol version against the actual staged base libraries inside $STAGE!
   if [ ! -f "$STAGE/lib/arm-linux-gnueabihf/libstdc++.so.6" ] || \
      ! strings "$STAGE/lib/arm-linux-gnueabihf/libstdc++.so.6" | grep -Fx "GLIBCXX_3.4.29" >/dev/null; then
     echo "ERROR: Missing libstdc++.so.6 with GLIBCXX_3.4.29+ in single-stage initramfs!" >&2
     exit 1
   fi
-  python3 - "$STAGE" << "PYEOF"
-import os, re, subprocess, sys
+  echo "Staged lean Mesa etnaviv+kmsro GLES2 userspace (layout=$MESA_LAYOUT, profile=${GREENLIGHT_SYSROOT_PROFILE:-bookworm})"
+fi
 
-stage = sys.argv[1]
-lib_dirs = [os.path.join(stage, "lib/arm-linux-gnueabihf"), os.path.join(stage, "usr/lib/arm-linux-gnueabihf")]
-elfs = [p for p in (
-    os.path.join(stage, "bin/greenlightd"),
-    os.path.join(stage, "bin/greenlight-persist"),
-    os.path.join(stage, "bin/greenlight-boot"),
-) if os.path.isfile(p)]
-for d in lib_dirs:
-    for root, _, files in os.walk(d):
-        for name in sorted(files):
-            if ".so" in name:
-                p = os.path.join(root, name)
-                if os.path.isfile(p) and not os.path.islink(p):
-                    elfs.append(p)
+# Populate transitive DT_NEEDED shared library closure for ALL RAM-resident initramfs ELFs,
+# strip unneeded symbol/debug tables, and run fail-closed DT_NEEDED + VERNEED verification!
+python3 - "$STAGE" "$OVL" "$ROOT" << "PYEOF"
+import os, re, shutil, subprocess, sys
 
-def find_lib(soname):
+stage, ovl, root = sys.argv[1], sys.argv[2], sys.argv[3]
+root_real = os.path.realpath(root)
+stage_lib_dir = os.path.join(stage, "lib/arm-linux-gnueabihf")
+lib_dirs = [stage_lib_dir, os.path.join(stage, "usr/lib/arm-linux-gnueabihf")]
+src_lib_dirs = [
+    os.path.join(ovl, "lib/arm-linux-gnueabihf"),
+    os.path.join(ovl, "usr/lib/arm-linux-gnueabihf"),
+    os.path.join(root, "lib/arm-linux-gnueabihf"),
+    os.path.join(root, "usr/lib/arm-linux-gnueabihf"),
+]
+
+def is_elf(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+def collect_stage_elfs():
+    found = []
+    for rel_dir in ("bin", "sbin", "usr/bin", "usr/sbin", "usr/libexec/bluetooth"):
+        d = os.path.join(stage, rel_dir)
+        if not os.path.isdir(d):
+            continue
+        for name in sorted(os.listdir(d)):
+            p = os.path.join(d, name)
+            if os.path.isfile(p) and not os.path.islink(p) and is_elf(p):
+                found.append(p)
+    for d in lib_dirs:
+        if not os.path.isdir(d):
+            continue
+        for dp, _, files in os.walk(d):
+            for name in sorted(files):
+                if ".so" in name:
+                    p = os.path.join(dp, name)
+                    if os.path.isfile(p) and not os.path.islink(p) and is_elf(p):
+                        found.append(p)
+    return found
+
+def find_staged_lib(soname):
     for d in lib_dirs:
         p = os.path.join(d, soname)
         if os.path.exists(p):
             return p
     return None
 
+def resolve_src_lib(soname):
+    for d in src_lib_dirs:
+        cand = os.path.join(d, soname)
+        if not (os.path.exists(cand) or os.path.islink(cand)):
+            continue
+        if d.startswith(ovl):
+            real_c = os.path.realpath(cand)
+            if os.path.isfile(real_c):
+                return real_c
+        else:
+            cur = cand
+            for _ in range(16):
+                if not os.path.islink(cur):
+                    real_c = os.path.realpath(cur)
+                    if (real_c == root_real or real_c.startswith(root_real + os.sep)) and os.path.isfile(real_c):
+                        return real_c
+                    break
+                target = os.readlink(cur)
+                if os.path.isabs(target):
+                    cur = os.path.normpath(os.path.join(root, target.lstrip("/")))
+                else:
+                    cur = os.path.normpath(os.path.join(os.path.dirname(cur), target))
+    return None
+
+def get_needed(path):
+    try:
+        out = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-d", path], text=True, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        return []
+    return [line.split("[")[1].split("]")[0] for line in out.splitlines() if "(NEEDED)" in line and "[" in line]
+
+# 1. Transitive DT_NEEDED library closure into $STAGE/lib/arm-linux-gnueabihf
+queue = collect_stage_elfs()
+copied_libs = 0
+seen = set(queue)
+while queue:
+    cur = queue.pop()
+    for soname in get_needed(cur):
+        if soname.startswith("ld-linux"):
+            continue
+        if find_staged_lib(soname) is not None:
+            continue
+        src = resolve_src_lib(soname)
+        if src is None:
+            continue
+        dst = os.path.join(stage_lib_dir, soname)
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o755)
+        copied_libs += 1
+        if dst not in seen:
+            seen.add(dst)
+            queue.append(dst)
+
+# 2. Strip unneeded debug/symbol sections from all staged ELFs (preserve ld-linux*, busybox, & hardlink inodes)
+elfs = collect_stage_elfs()
+stripped_count = 0
+saved_bytes = 0
+seen_inodes = set()
+for elf in elfs:
+    base = os.path.basename(elf)
+    if base == "busybox" or base.startswith("ld-linux"):
+        continue
+    st = os.stat(elf)
+    ino_key = (st.st_dev, st.st_ino)
+    if ino_key in seen_inodes:
+        continue
+    seen_inodes.add(ino_key)
+    before = st.st_size
+    rc = subprocess.run(["arm-linux-gnueabihf-strip", "--strip-unneeded", elf], stderr=subprocess.DEVNULL).returncode
+    if rc == 0:
+        stripped_count += 1
+        saved_bytes += max(0, before - os.path.getsize(elf))
+
+# 3. Fail-closed DT_NEEDED + VERNEED verification AFTER stripping
 def get_verdef(path):
     out = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-W", "--version-info", path], text=True, stderr=subprocess.DEVNULL)
     in_def, defs = False, set()
@@ -1101,12 +1266,9 @@ verdef_cache = {}
 missing_libs = []
 missing_vers = []
 for elf in elfs:
-    out_d = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-d", elf], text=True, stderr=subprocess.DEVNULL)
-    for line in out_d.splitlines():
-        if "(NEEDED)" in line and "[" in line:
-            need = line.split("[")[1].split("]")[0]
-            if find_lib(need) is None:
-                missing_libs.append(f"{need}(by {os.path.basename(elf)})")
+    for need in get_needed(elf):
+        if find_staged_lib(need) is None:
+            missing_libs.append(f"{need}(by {os.path.basename(elf)})")
     out_v = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-W", "--version-info", elf], text=True, stderr=subprocess.DEVNULL)
     in_need, cur_file = False, None
     for line in out_v.splitlines():
@@ -1117,7 +1279,7 @@ for elf in elfs:
         if fm: cur_file = fm.group(1); continue
         nm = re.search(r"Name:\s+([A-Za-z0-9_.+-]+)", line)
         if nm and cur_file:
-            lp = find_lib(cur_file)
+            lp = find_staged_lib(cur_file)
             if lp is not None:
                 if cur_file not in verdef_cache:
                     verdef_cache[cur_file] = get_verdef(lp)
@@ -1128,10 +1290,8 @@ if missing_libs:
     raise SystemExit("ERROR: Unresolved DT_NEEDED in single-stage initramfs: " + " ".join(sorted(set(missing_libs))))
 if missing_vers:
     raise SystemExit("ERROR: Unresolved ELF VERNEED symbol versions in single-stage initramfs: " + " ".join(sorted(set(missing_vers))))
-print(f"T=0 initramfs ELF closure PASS ({len(elfs)} ELFs, 0 missing DT_NEEDED, 0 VERNEED mismatches)")
+print(f"T=0 RAM initramfs ELF closure PASS ({len(elfs)} ELFs, +{copied_libs} transitive libs, stripped={stripped_count}, saved={saved_bytes // 1024} KiB, 0 missing DT_NEEDED, 0 VERNEED mismatches)")
 PYEOF
-  echo "Staged lean Mesa etnaviv+kmsro GLES2 userspace (layout=$MESA_LAYOUT, profile=${GREENLIGHT_SYSROOT_PROFILE:-bookworm}, DT_NEEDED + VERNEED closure PASS)"
-fi
 
 cat > "$STAGE/etc/passwd" << "EOF"
 root:x:0:0:root:/:/bin/sh
@@ -1167,7 +1327,7 @@ for sym in TIInit_7.6.15.bts TIInit_7.2.31.bts TIInit_6.0.15.bts TIInit_11.8.32.
   ln -sf TI128x_INIT.bts "$STAGE/lib/firmware/ti-connectivity/$sym"
 done
 cp -f /preview/vpu_fw_imx6q_311.bin "$STAGE/lib/firmware/vpu_fw_imx6q.bin"
-cp -f /preview/vpu_fw_imx6q_311.bin "$STAGE/lib/firmware/vpu/vpu_fw_imx6q.bin"
+ln -sf ../vpu_fw_imx6q.bin "$STAGE/lib/firmware/vpu/vpu_fw_imx6q.bin"
 cp -f /scratch/sdma-imx6q.bin "$STAGE/lib/firmware/imx/sdma/sdma-imx6q.bin"
 cp -f /scratch/regulatory.db "$STAGE/lib/firmware/regulatory.db"
 cp -f /scratch/regulatory.db.p7s "$STAGE/lib/firmware/regulatory.db.p7s"
@@ -1198,7 +1358,12 @@ chmod 644 "$STAGE/etc/greenlight/atod-calibration.json"
 mknod -m 600 "$STAGE/dev/console" c 5 1 2>/dev/null || true
 mknod -m 666 "$STAGE/dev/null" c 1 3 2>/dev/null || true
 
-if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}" = "xz" ]; then
+rm -f "/preview/initramfs-${IMAGE_TAG}.cpio" "/preview/initramfs-${IMAGE_TAG}.cpio.gz" "/preview/initramfs-${IMAGE_TAG}.cpio.xz"
+if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "none" ]; then
+  INITRAMFS_OUT="/preview/initramfs-${IMAGE_TAG}.cpio"
+  # Single-pass LZ4: leave embedded initramfs uncompressed so CONFIG_KERNEL_LZ4=y compresses once!
+  (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null > "$INITRAMFS_OUT")
+elif [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "xz" ]; then
   INITRAMFS_OUT="/preview/initramfs-${IMAGE_TAG}.cpio.xz"
   # Linux CONFIG_RD_XZ requires --check=crc32 (NOT default crc64); --arm enables ARM BCJ filter
   (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz --check=crc32 --arm --lzma2=dict=1MiB -6 > "$INITRAMFS_OUT")
@@ -1208,9 +1373,28 @@ else
 fi
 ls -lh "$INITRAMFS_OUT"
 
-# --- C. Build Linux 7.3.7 zImage + DTB + RAM-only oc_kexec module ---
+# --- C. Build Linux 7.3.7 LZ4 zImage + DTB + RAM-only oc_kexec module ---
 cp -f /gl/board/mazda-gen1/imx6q-mazda-cmu.dts /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts
 cd /build/linux
+
+# Idempotently apply fast-boot, zero-copy kexec, & TI BT BD_ADDR kernel patches (0005-0007) and fail-closed verify!
+# Note: GNU patch requires `-R -f` (--force) so unpatched trees return non-zero instead of prompting/flipping.
+for kpatch in \
+  /gl/board/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch \
+  /gl/board/mazda-gen1/patches/0006-arm-compressed-inplace-0x38000000.patch \
+  /gl/board/mazda-gen1/patches/0007-bluetooth-hci-ldisc-ti-set-bdaddr.patch; do
+  if patch -p1 -R -f --fuzz=0 --dry-run --silent < "$kpatch" >/dev/null 2>&1; then
+    echo "Kernel patch already applied: $(basename "$kpatch")"
+  else
+    patch -p1 -f --fuzz=0 < "$kpatch"
+    echo "Applied kernel patch: $(basename "$kpatch")"
+  fi
+done
+grep -Fq "usleep_range(5000, 10000);" drivers/net/wireless/ti/wl12xx/main.c || { echo "PATCH_GATE_VIOLATION: 0005 wl12xx/main.c marker missing!" >&2; exit 1; }
+grep -Fq "#define WL1271_POWER_ON_SLEEP 80" drivers/net/wireless/ti/wlcore/wlcore_i.h || { echo "PATCH_GATE_VIOLATION: 0005 wlcore_i.h marker missing!" >&2; exit 1; }
+grep -Eq "cmp[[:space:]]+r0,[[:space:]]*#0x38000000" arch/arm/boot/compressed/head.S || { echo "PATCH_GATE_VIOLATION: 0006 head.S 0x38000000 marker missing!" >&2; exit 1; }
+grep -Fq "hci_ti_ldisc_set_bdaddr" drivers/bluetooth/hci_ldisc.c || { echo "PATCH_GATE_VIOLATION: 0007 hci_ldisc.c TI set_bdaddr marker missing!" >&2; exit 1; }
+
 # Preserve any existing .config so a failed Kconfig gate never leaves a polluted .config behind.
 HAD_PRIOR_CONFIG=0
 if [ -f .config ]; then
@@ -1231,21 +1415,57 @@ if [ ! -f .config ]; then
 fi
 scripts/kconfig/merge_config.sh -m .config /gl/board/mazda-gen1/kernel.fragment
 scripts/config --set-str CONFIG_INITRAMFS_SOURCE "$INITRAMFS_OUT"
-if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}" = "xz" ]; then
+if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "xz" ]; then
   scripts/config --enable CONFIG_RD_XZ
   scripts/config --enable CONFIG_XZ_DEC_ARM
 fi
 make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
 
-# Zero-Brick Kconfig Hard Gate (fail-closed: EVERY forbidden flash/fuse symbol MUST be `n` or `undef`!)
+# Zero-Brick Kconfig Hard Gate (fail-closed: ALL 13 forbidden flash/fuse/nvmem symbols MUST be `n` or `undef`!)
 for sym in \
   CONFIG_MTD CONFIG_MTD_BLOCK CONFIG_MTD_SPI_NOR CONFIG_MTD_RAW_NAND \
   CONFIG_MTD_NAND_GPMI_NAND CONFIG_SPI_FSL_QUADSPI \
+  CONFIG_DRM_MSM CONFIG_RTC_NVMEM \
   CONFIG_NVMEM CONFIG_NVMEM_IMX_OCOTP CONFIG_NVMEM_IMX_IIM CONFIG_NVMEM_SNVS_LPGPR \
   CONFIG_IMX_THERMAL; do
   st=$(scripts/config --state "$sym")
   if [ "$st" != "n" ] && [ "$st" != "undef" ]; then
     echo "ZERO_BRICK_KCONFIG_VIOLATION: $sym=$st (must be n or undef!)" >&2
+    restore_kconfig_on_err
+    exit 1
+  fi
+done
+
+# Fast-Boot LZ4 + CAAM TRNG Contract Gates (#41)
+if [ "$(scripts/config --state CONFIG_KERNEL_LZ4)" != "y" ]; then
+  echo "FASTBOOT_KCONFIG_VIOLATION: CONFIG_KERNEL_LZ4 must be y!" >&2
+  restore_kconfig_on_err
+  exit 1
+fi
+for old_comp in CONFIG_KERNEL_GZIP CONFIG_KERNEL_XZ; do
+  st=$(scripts/config --state "$old_comp")
+  if [ "$st" != "n" ] && [ "$st" != "undef" ]; then
+    echo "FASTBOOT_KCONFIG_VIOLATION: $old_comp=$st (must be disabled when CONFIG_KERNEL_LZ4=y!)" >&2
+    restore_kconfig_on_err
+    exit 1
+  fi
+done
+if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "none" ] && [ "$(scripts/config --state CONFIG_INITRAMFS_COMPRESSION_NONE)" != "y" ]; then
+  echo "FASTBOOT_KCONFIG_VIOLATION: CONFIG_INITRAMFS_COMPRESSION_NONE must be y for single-pass LZ4!" >&2
+  restore_kconfig_on_err
+  exit 1
+fi
+for caam_req in CONFIG_HW_RANDOM CONFIG_CRYPTO_DEV_FSL_CAAM CONFIG_CRYPTO_DEV_FSL_CAAM_JR CONFIG_CRYPTO_DEV_FSL_CAAM_RNG_API; do
+  if [ "$(scripts/config --state "$caam_req")" != "y" ]; then
+    echo "CAAM_KCONFIG_VIOLATION: $caam_req must be y for instant <0.2s crng!" >&2
+    restore_kconfig_on_err
+    exit 1
+  fi
+done
+for caam_off in CONFIG_CRYPTO_DEV_FSL_CAAM_RNG_TEST CONFIG_CRYPTO_DEV_FSL_CAAM_CRYPTO_API CONFIG_CRYPTO_DEV_FSL_CAAM_AHASH_API CONFIG_CRYPTO_DEV_FSL_CAAM_PKC_API; do
+  st=$(scripts/config --state "$caam_off")
+  if [ "$st" != "n" ] && [ "$st" != "undef" ]; then
+    echo "CAAM_KCONFIG_VIOLATION: $caam_off=$st (must be disabled to avoid boot self-test stalls!)" >&2
     restore_kconfig_on_err
     exit 1
   fi
@@ -1270,7 +1490,7 @@ if [ "$atag_st" != "n" ] && [ "$atag_st" != "undef" ]; then
   restore_kconfig_on_err
   exit 1
 fi
-if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}" = "xz" ]; then
+if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "xz" ]; then
   if [ "$(scripts/config --state CONFIG_RD_XZ)" != "y" ] || [ "$(scripts/config --state CONFIG_XZ_DEC_ARM)" != "y" ]; then
     echo "INITRAMFS_KCONFIG_VIOLATION: CONFIG_RD_XZ and CONFIG_XZ_DEC_ARM must both be y when GREENLIGHT_INITRAMFS_COMPRESS=xz!" >&2
     restore_kconfig_on_err
@@ -1279,7 +1499,62 @@ if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}" = "xz" ]; then
 fi
 trap - ERR
 rm -f /tmp/gl-prev.config
-make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- -j"$(nproc)" zImage nxp/imx/imx6q-mazda-cmu.dtb
+
+# Provide exact Linux legacy LZ4 (-l -9) host compressor via liblz4.so.1 when /usr/bin/lz4 is absent.
+if command -v lz4 >/dev/null 2>&1; then
+  LZ4_BIN="$(command -v lz4)"
+else
+  cat > /tmp/gl-lz4 << "LZ4_PYEOF"
+#!/usr/bin/env python3
+import ctypes, ctypes.util, struct, sys
+
+# Linux scripts/Makefile.lib invokes: $(LZ4) -l -9 - -
+# Exact framing verified against lib/decompress_unlz4.c (PREBOOT):
+#   4B LE magic 0x184C2102 + repeated (4B LE csize + LZ4 HC block of up to 8 MiB uncompressed)
+lib_path = ctypes.util.find_library("lz4") or "liblz4.so.1"
+lib = ctypes.CDLL(lib_path)
+lib.LZ4_compressBound.argtypes = [ctypes.c_int]
+lib.LZ4_compressBound.restype = ctypes.c_int
+lib.LZ4_compress_HC.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+lib.LZ4_compress_HC.restype = ctypes.c_int
+lib.LZ4_decompress_fast.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+lib.LZ4_decompress_fast.restype = ctypes.c_int
+
+CHUNK = 8 << 20
+MAGIC = 0x184C2102
+level = 9
+for arg in sys.argv[1:]:
+    if len(arg) == 2 and arg[0] == "-" and arg[1].isdigit():
+        level = int(arg[1])
+
+in_f = sys.stdin.buffer
+out_f = sys.stdout.buffer
+out_f.write(struct.pack("<I", MAGIC))
+max_dst = lib.LZ4_compressBound(CHUNK)
+dst_buf = ctypes.create_string_buffer(max_dst)
+verify_buf = ctypes.create_string_buffer(CHUNK)
+
+while True:
+    chunk = in_f.read(CHUNK)
+    if not chunk:
+        break
+    n = len(chunk)
+    csize = lib.LZ4_compress_HC(chunk, dst_buf, n, max_dst, level)
+    if csize <= 0:
+        raise SystemExit(f"ERROR: LZ4_compress_HC failed (rc={csize})")
+    # Fail-closed round-trip check using the exact LZ4_decompress_fast contract of lib/decompress_unlz4.c
+    rc = lib.LZ4_decompress_fast(dst_buf, verify_buf, n)
+    if rc != csize or verify_buf.raw[:n] != chunk:
+        raise SystemExit(f"ERROR: LZ4 round-trip verification failed (rc={rc}, expected={csize})")
+    out_f.write(struct.pack("<I", csize))
+    out_f.write(dst_buf.raw[:csize])
+out_f.flush()
+LZ4_PYEOF
+  chmod 755 /tmp/gl-lz4
+  LZ4_BIN=/tmp/gl-lz4
+fi
+
+make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- LZ4="$LZ4_BIN" -j"$(nproc)" zImage nxp/imx/imx6q-mazda-cmu.dtb
 
 # Compiled-DTB Zero-Brick Hard Gate (sole lock protecting NOR/eMMC since SPI_IMX & ESDHC_IMX stay enabled!)
 COMPILED_DTB=/build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb
@@ -1294,6 +1569,16 @@ for node in \
     exit 1
   fi
 done
+# Verify zero-copy 0x38000000 capability flag and Stage-1 RAM vault reservation exist in compiled DTB
+if ! fdtget -p "$COMPILED_DTB" /chosen 2>/dev/null | grep -Fx "greenlight,inplace-zreladdr" >/dev/null; then
+  echo "DTB_CONTRACT_VIOLATION: /chosen/greenlight,inplace-zreladdr missing from compiled DTB!" >&2
+  exit 1
+fi
+vault_reg=$(fdtget -t x "$COMPILED_DTB" /reserved-memory/greenlight-vault@37ff2000 reg 2>/dev/null || echo "<missing>")
+if [ "$vault_reg" != "37ff2000 2000" ] || ! fdtget -p "$COMPILED_DTB" /reserved-memory/greenlight-vault@37ff2000 2>/dev/null | grep -Fx "no-map" >/dev/null; then
+  echo "DTB_CONTRACT_VIOLATION: /reserved-memory/greenlight-vault@37ff2000 reg=\"$vault_reg\" or missing no-map!" >&2
+  exit 1
+fi
 cp -f /build/linux/arch/arm/boot/zImage "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}"
 cp -f /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb "/preview/imx6q-mazda-cmu.dtb"
 

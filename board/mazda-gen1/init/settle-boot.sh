@@ -99,6 +99,12 @@ if [ "$DIR_MODE" -eq 1 ]; then
     "$BOOT_BIN" settle --boot-dir "$BOOT_DIR"
     rc=$?
     if [ "$rc" -eq 0 ]; then
+        # Refresh <8 KiB GLV1 FAT32 vault cache for next-boot Stage-1 RAM handoff (#41 / #45).
+        # Strictly non-fatal: older greenlight-boot binaries or missing GL_DATA never fail settle.
+        VAULT_DATA_DIR="${GL_VAULT_DATA_DIR:-/mnt/data/greenlight-data}"
+        if [ -d "$VAULT_DATA_DIR" ] && [ ! -L "$VAULT_DATA_DIR" ]; then
+            "$BOOT_BIN" vault-pack --data-dir "$VAULT_DATA_DIR" --out "$BOOT_DIR/greenlight-vault.bin" >/dev/null 2>&1 || true
+        fi
         mkdir -p "$(dirname "$SETTLED_STAMP")" 2>/dev/null || true
         printf 'status=settled\nboot_dir=%s\n' "$BOOT_DIR" > "$SETTLED_STAMP"
         echo "BOOT_SETTLE_OK: dir=$BOOT_DIR"
@@ -149,6 +155,14 @@ BOOT_BIN=$(resolve_boot_bin "$MNT_DIR") || {
 
 "$BOOT_BIN" settle --boot-dir "$MNT_DIR"
 rc=$?
+if [ "$rc" -eq 0 ]; then
+    # Refresh <8 KiB GLV1 FAT32 vault cache for next-boot Stage-1 RAM handoff (#41 / #45).
+    # Stock 3.0.35 has no ext4 driver, so CMUBOOT/greenlight-vault.bin is the primary transport.
+    VAULT_DATA_DIR="${GL_VAULT_DATA_DIR:-/mnt/data/greenlight-data}"
+    if [ -d "$VAULT_DATA_DIR" ] && [ ! -L "$VAULT_DATA_DIR" ]; then
+        "$BOOT_BIN" vault-pack --data-dir "$VAULT_DATA_DIR" --out "$MNT_DIR/greenlight-vault.bin" >/dev/null 2>&1 || true
+    fi
+fi
 cleanup_cmuboot
 
 if [ "$rc" -eq 0 ]; then

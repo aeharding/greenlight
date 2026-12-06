@@ -12,6 +12,11 @@ CONFIG_SMP=y
 CONFIG_NR_CPUS=2
 CONFIG_ARM_APPENDED_DTB=y
 # CONFIG_ARM_ATAG_DTB_COMPAT is not set
+# Single-pass LZ4 kernel + uncompressed RAM-resident initramfs (zero double-gzip)
+CONFIG_KERNEL_LZ4=y
+# CONFIG_KERNEL_GZIP is not set
+# CONFIG_KERNEL_XZ is not set
+CONFIG_INITRAMFS_COMPRESSION_NONE=y
 CONFIG_VFP=y
 CONFIG_NEON=y
 CONFIG_HIGHMEM=y
@@ -126,6 +131,37 @@ CONFIG_SND_SOC_FSL_SSI=y
 CONFIG_SND_SOC_IMX_AUDMUX=y
 CONFIG_SND_SOC_TLV320AIC3X_I2C=y
 CONFIG_SND_SIMPLE_CARD=y
+
+# Hardware TRNG (i.MX6Q CAAM SEC4 Job Ring RNG — initializes crng in <0.2s without OCOTP)
+# Keep bulk CAAM crypto/hash/PKC offloads and multi-minute RNG_TEST disabled for instant boot.
+CONFIG_HW_RANDOM=y
+CONFIG_CRYPTO_DEV_FSL_CAAM=y
+CONFIG_CRYPTO_DEV_FSL_CAAM_JR=y
+CONFIG_CRYPTO_DEV_FSL_CAAM_RNG_API=y
+# CONFIG_CRYPTO_DEV_FSL_CAAM_RNG_TEST is not set
+# CONFIG_CRYPTO_DEV_FSL_CAAM_CRYPTO_API is not set
+# CONFIG_CRYPTO_DEV_FSL_CAAM_AHASH_API is not set
+# CONFIG_CRYPTO_DEV_FSL_CAAM_PKC_API is not set
+
+# Fast-Boot Driver Trim (unused wired Ethernet, TV tuners, bridge, unused USB-net)
+# Keeps CONFIG_USB_USBNET + CONFIG_USB_NET_AX8817X for bench USB Ethernet,
+# CONFIG_BT_RFCOMM for iAP2/HFP, and CONFIG_VIDEO_ADV7180 for backup camera.
+# CONFIG_ETHERNET is not set
+# CONFIG_BRIDGE is not set
+# CONFIG_IPV6_SIT is not set
+# CONFIG_NET_SELFTESTS is not set
+# CONFIG_BT_BNEP is not set
+# CONFIG_BLK_DEV_BSG is not set
+# CONFIG_SCSI_LOWLEVEL is not set
+# CONFIG_MEDIA_ANALOG_TV_SUPPORT is not set
+# CONFIG_USB_NET_AX88179_178A is not set
+# CONFIG_USB_NET_CDCETHER is not set
+# CONFIG_USB_NET_CDC_NCM is not set
+# CONFIG_USB_NET_NET1080 is not set
+# CONFIG_USB_NET_CDC_SUBSET_ENABLE is not set
+# CONFIG_USB_NET_CDC_SUBSET is not set
+# CONFIG_USB_NET_ZAURUS is not set
+# CONFIG_USB_RTL8153_ECM is not set
 
 # Peripherals (VIP SPI, MFi 2.0C I2C, USB OTG/Host1, LVDS UART1)
 CONFIG_SPI=y
