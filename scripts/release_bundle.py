@@ -72,17 +72,27 @@ FORBIDDEN_BLOB_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 )
 
 # Additional payload/blob extensions strictly forbidden in `--public-release` mode
-# (local user-blob SD images, raw `.bin` firmware, kernels, initramfs, personal vaults).
+# (local user-blob SD images, raw `.bin` firmware, kernels, initramfs, shared libs, personal vaults).
 PUBLIC_ONLY_FORBIDDEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("Raw firmware/binary blob (.bin)", re.compile(r"\.bin$", re.IGNORECASE)),
+    ("Broadcom/BT firmware (.hcd)", re.compile(r"\.hcd$", re.IGNORECASE)),
+    ("Shared/native binary library (.so/.dll/.dylib/.elf)", re.compile(r"\.(so(\.[0-9]+)*|dll|dylib|elf|exe)$", re.IGNORECASE)),
     ("Local SD card disk image (.img)", re.compile(r"\.img$", re.IGNORECASE)),
     ("Kernel image (zImage/uImage)", re.compile(r"(^|/)(zimage|uimage)", re.IGNORECASE)),
     ("Compiled device tree (.dtb)", re.compile(r"\.dtb$", re.IGNORECASE)),
     ("Kernel module (.ko)", re.compile(r"\.ko$", re.IGNORECASE)),
     ("Initramfs archive (.cpio*)", re.compile(r"\.cpio(\.(gz|xz|zst|bz2))?$", re.IGNORECASE)),
     ("Personal settings/secret vault (.glp/.vault)", re.compile(r"\.(glp|vault)$", re.IGNORECASE)),
-    ("Local-only non-redistributable marker", re.compile(r"^LOCAL-USER-BUILD-DO-NOT-REDISTRIBUTE\.txt$")),
+    ("Local-only non-redistributable marker", re.compile(r"(^|/)LOCAL-USER-BUILD-DO-NOT-REDISTRIBUTE\.txt$")),
 )
+
+# Nested archive/package patterns strictly forbidden INSIDE bundled plain-text release archives.
+FORBIDDEN_NESTED_ARCHIVE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("Nested tar archive", re.compile(r"\.(tar(\.(gz|xz|bz2|zst))?|tgz|txz|tbz2)$", re.IGNORECASE)),
+    ("Nested compressed/package archive", re.compile(r"\.(zip|7z|rar|deb|rpm|squashfs|ext4|gz|xz|zst|bz2)$", re.IGNORECASE)),
+)
+
+EXPECTED_SPDX_LICENSE = "GPL-3.0-or-later"
 
 # Public-repo privacy regexes (constructed dynamically so this script passes [7/7] cleanly).
 PRIVACY_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
@@ -131,7 +141,12 @@ def validate_version(version: str) -> str:
     return version
 
 
-def check_safe_release_dir(raw: str, must_exist: bool = False) -> Path:
+def check_safe_release_dir(
+    raw: str,
+    must_exist: bool = False,
+    require_empty: bool = False,
+    validate_force_entries: bool = False,
+) -> Path:
     """Validate release directory rejecting symlinks (including trailing slash) & protected OS paths."""
     if not raw:
         raise ReleaseError("release directory path must not be empty")
@@ -154,10 +169,29 @@ def check_safe_release_dir(raw: str, must_exist: bool = False) -> Path:
             raise ReleaseError(f"ZERO-BRICK ERROR: release directory must not be a symlink: {raw}")
         if not stat.S_ISDIR(st.st_mode):
             raise ReleaseError(f"release directory path exists and is not a directory: {raw}")
+        existing = sorted(Path(abs_path).iterdir(), key=lambda p: p.name)
+        if require_empty and existing:
+            raise ReleaseError(
+                f"output directory {abs_path} is not empty ({len(existing)} item(s)); pass --force or choose an empty --out-dir"
+            )
+        if validate_force_entries:
+            _validate_existing_out_dir_entries(existing)
     elif must_exist:
         raise ReleaseError(f"release directory does not exist: {raw}")
 
     return Path(abs_path)
+
+
+def _validate_existing_out_dir_entries(existing: Sequence[Path]) -> None:
+    """Fail closed BEFORE any unlink/write if `--out-dir` contains symlinks, subdirs, or special files."""
+    for entry in existing:
+        st = os.lstat(entry)
+        if stat.S_ISLNK(st.st_mode):
+            raise ReleaseError(f"ZERO-BRICK ERROR: refusing pre-existing symlink in --out-dir: {entry}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ReleaseError(
+                f"ZERO-BRICK ERROR: refusing non-regular entry (directory/special file) in --out-dir: {entry}"
+            )
 
 
 def sha256_file(path: Path) -> Tuple[str, int]:
@@ -344,6 +378,35 @@ def _scan_text_privacy(data: bytes, label: str) -> None:
                 )
 
 
+def _check_archive_member_content(data: bytes, member_label: str) -> None:
+    """Enforce that all 4 bundled release toolkit archives contain strictly UTF-8 plain text (zero ELF/binary smuggling)."""
+    if len(data) > MAX_TEXT_SCAN_BYTES:
+        raise ReleaseError(
+            f"PUBLIC-RELEASE BINARY GATE: archive member {member_label} exceeds {MAX_TEXT_SCAN_BYTES}B plain-text cap"
+        )
+    if data.startswith(b"\x7fELF"):
+        raise ReleaseError(f"PUBLIC-RELEASE BINARY GATE: ELF executable/library smuggled in {member_label}")
+    if data[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xce", b"\xca\xfe\xba\xbe", b"PK\x03\x04", b"\x28\xb5\x2f\xfd"):
+        raise ReleaseError(f"PUBLIC-RELEASE BINARY GATE: binary/archive magic smuggled in {member_label}")
+    if data[:2] == b"\x1f\x8b" or data[:6] == b"\xfd7zXZ\x00":
+        raise ReleaseError(f"PUBLIC-RELEASE BINARY GATE: nested compressed payload smuggled in {member_label}")
+    if b"\x00" in data:
+        raise ReleaseError(f"PUBLIC-RELEASE BINARY GATE: opaque binary (NUL byte) smuggled in {member_label}")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ReleaseError(f"PUBLIC-RELEASE BINARY GATE: non-UTF-8 binary payload in {member_label}: {exc}") from exc
+    _scan_text_privacy(data, member_label)
+
+
+def _check_nested_archive_path(norm: str, archive_label: str) -> None:
+    for desc, pat in FORBIDDEN_NESTED_ARCHIVE_PATTERNS:
+        if pat.search(norm):
+            raise ReleaseError(
+                f"PUBLIC-RELEASE BLOB GATE ({desc}): nested archive {norm!r} forbidden inside {archive_label}"
+            )
+
+
 def _audit_tar_gz(archive_path: Path, public_mode: bool) -> int:
     count = 0
     total_uncompressed = 0
@@ -359,8 +422,9 @@ def _audit_tar_gz(archive_path: Path, public_mode: bool) -> int:
                     raise ReleaseError(
                         f"refusing special file member {member.name!r} inside {archive_path.name}"
                     )
-                # Archives bundled into releases are always open-source toolkits -> enforce strict blob rules!
+                # Archives bundled into releases are always open-source plain-text toolkits!
                 _check_path_against_blob_rules(norm, archive_path.name, public_mode=True)
+                _check_nested_archive_path(norm, archive_path.name)
                 if member.isreg():
                     count += 1
                     total_uncompressed += member.size
@@ -371,8 +435,7 @@ def _audit_tar_gz(archive_path: Path, public_mode: bool) -> int:
                     ef = tf.extractfile(member)
                     if ef is not None:
                         data = ef.read(MAX_TEXT_SCAN_BYTES + 1)
-                        if len(data) <= MAX_TEXT_SCAN_BYTES and _should_scan_text(norm, data):
-                            _scan_text_privacy(data, f"{archive_path.name}!{norm}")
+                        _check_archive_member_content(data, f"{archive_path.name}!{norm}")
     except ReleaseError:
         raise
     except (tarfile.TarError, OSError, EOFError) as exc:
@@ -399,6 +462,7 @@ def _audit_zip(archive_path: Path, public_mode: bool) -> int:
                         f"refusing special file member {info.filename!r} inside {archive_path.name}"
                     )
                 _check_path_against_blob_rules(norm, archive_path.name, public_mode=True)
+                _check_nested_archive_path(norm, archive_path.name)
                 if not info.is_dir():
                     count += 1
                     total_uncompressed += info.file_size
@@ -408,8 +472,7 @@ def _audit_zip(archive_path: Path, public_mode: bool) -> int:
                         )
                     with zf.open(info, "r") as ef:
                         data = ef.read(MAX_TEXT_SCAN_BYTES + 1)
-                    if len(data) <= MAX_TEXT_SCAN_BYTES and _should_scan_text(norm, data):
-                        _scan_text_privacy(data, f"{archive_path.name}!{norm}")
+                    _check_archive_member_content(data, f"{archive_path.name}!{norm}")
     except ReleaseError:
         raise
     except (zipfile.BadZipFile, OSError, EOFError) as exc:
@@ -453,7 +516,7 @@ def finalize_release_metadata(
     manifest = {
         "schema": 1,
         "product": "Greenlight OS",
-        "license": "GPL-3.0-only",
+        "license": EXPECTED_SPDX_LICENSE,
         "release_mode": release_mode,
         "public_redistributable": release_mode == "public-release",
         "version": version,
@@ -545,6 +608,10 @@ def verify_release_directory(
 
     if not isinstance(manifest, dict) or manifest.get("schema") != 1:
         raise ReleaseError(f"{MANIFEST_FILENAME}: expected schema == 1")
+    if manifest.get("license") != EXPECTED_SPDX_LICENSE:
+        raise ReleaseError(
+            f"{MANIFEST_FILENAME}: expected SPDX license {EXPECTED_SPDX_LICENSE!r} (got {manifest.get('license')!r})"
+        )
     got_mode = manifest.get("release_mode")
     if got_mode != expected_mode:
         raise ReleaseError(
@@ -598,6 +665,14 @@ def verify_release_directory(
         if req not in actual_files:
             raise ReleaseError(f"missing required {expected_mode} deliverable: {req}")
 
+    # Enforce strict closed root allowlist (blocks opaque extra files like .so/.hcd/blobs even if re-hashed!)
+    allowed_root = set(required_files) | {MANIFEST_FILENAME, SHA256SUMS_FILENAME}
+    unexpected_root = sorted(set(actual_files.keys()) - allowed_root)
+    if unexpected_root:
+        raise ReleaseError(
+            f"CLOSED ALLOWLIST VIOLATION ({expected_mode}): unexpected root file(s) in {release_dir}: {unexpected_root}"
+        )
+
     # 5. Verify static ARMv7 Linux 3.0.35 carrier ELF ABI
     try:
         carrier_abi = sd_builder.verify_armv7_static_carrier_elf(actual_files[carrier_name])
@@ -632,33 +707,37 @@ def verify_release_directory(
 
 
 def publish_staged_release(stage_dir: Path, out_dir: Path, force: bool) -> None:
-    """Atomically publish all verified files from `stage_dir` into `out_dir` (zero symlinks)."""
-    safe_out = check_safe_release_dir(str(out_dir), must_exist=False)
+    """Atomically publish all verified files from `stage_dir` into `out_dir` (zero symlinks, all-or-nothing preflight)."""
+    safe_out = check_safe_release_dir(
+        str(out_dir),
+        must_exist=False,
+        require_empty=not force,
+        validate_force_entries=force,
+    )
     safe_out.mkdir(parents=True, exist_ok=True)
 
-    existing = list(safe_out.iterdir())
+    existing = sorted(safe_out.iterdir(), key=lambda p: p.name)
     if existing and not force:
         raise ReleaseError(
             f"output directory {safe_out} is not empty ({len(existing)} item(s)); pass --force or choose an empty --out-dir"
         )
 
-    # Refuse any pre-existing symlink inside out_dir BEFORE writing a single byte!
-    for entry in existing:
-        if entry.is_symlink():
-            raise ReleaseError(f"ZERO-BRICK ERROR: refusing pre-existing symlink in --out-dir: {entry}")
+    # P1-3: Validate ALL existing entries are regular non-symlink files BEFORE unlinking or writing a single byte!
+    _validate_existing_out_dir_entries(existing)
 
     staged_files = sorted(stage_dir.iterdir(), key=lambda p: p.name)
     staged_names = {p.name for p in staged_files}
 
-    # Remove stale regular files when --force is set (never follow symlinks or rmtree unknown subdirs)
+    # Pre-validate all staged sources before touching out_dir
+    for src in staged_files:
+        st_src = os.lstat(src)
+        if stat.S_ISLNK(st_src.st_mode) or not stat.S_ISREG(st_src.st_mode):
+            raise ReleaseError(f"ZERO-BRICK ERROR: refusing non-regular staged source: {src}")
+
+    # Remove stale regular files when --force is set (all entries already verified S_ISREG above)
     if force:
         for entry in existing:
             if entry.name not in staged_names:
-                st = os.lstat(entry)
-                if not stat.S_ISREG(st.st_mode):
-                    raise ReleaseError(
-                        f"refusing to overwrite non-regular entry in --out-dir with --force: {entry}"
-                    )
                 os.unlink(entry)
 
     for src in staged_files:
@@ -705,6 +784,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_check = sub.add_parser("check-dir")
     p_check.add_argument("--dir", required=True)
     p_check.add_argument("--must-exist", action="store_true")
+    p_check.add_argument("--require-empty", action="store_true")
+    p_check.add_argument("--validate-force-entries", action="store_true")
 
     p_arc = sub.add_parser("archive")
     p_arc.add_argument("--src-dir", required=True)
@@ -730,7 +811,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.cmd == "check-dir":
-            resolved = check_safe_release_dir(args.dir, must_exist=args.must_exist)
+            resolved = check_safe_release_dir(
+                args.dir,
+                must_exist=args.must_exist,
+                require_empty=args.require_empty,
+                validate_force_entries=args.validate_force_entries,
+            )
             print(str(resolved))
             return 0
         if args.cmd == "archive":

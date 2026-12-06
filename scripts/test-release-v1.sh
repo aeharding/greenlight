@@ -184,50 +184,95 @@ forbidden_names = [
     "settings.glp",
 ]
 
-# 3a. Root-level blob injection (even with freshly recomputed SHA256SUMS + manifest!) MUST FAIL CLOSED
-for idx, bad in enumerate(forbidden_names):
+# 3a. Root-level blob / opaque extra-file injection (even with freshly recomputed SHA256SUMS + manifest!) MUST FAIL CLOSED
+extra_root_cases = forbidden_names + [
+    "libvendor_proprietary.so",
+    "bcm43430.hcd",
+    "unlisted_extra.txt",
+]
+for idx, bad in enumerate(extra_root_cases):
     d = work / f"blob-root-{idx}"
     shutil.copytree(pub_base, d)
-    (d / bad).write_bytes(b"BLOB")
+    payload = b"\x7fELF\x01\x01\x01\x00VENDOR" if bad.endswith(".so") else b"BLOB"
+    (d / bad).write_bytes(payload)
     mod.finalize_release_metadata(d, "public-release", "v1.0.0", "deadbeef0000")
     try:
         mod.verify_release_directory(d, "public-release")
     except mod.ReleaseError:
         pass
     else:
-        raise AssertionError(f"public-release failed to reject root blob {bad!r}!")
+        raise AssertionError(f"public-release failed to reject root file {bad!r}!")
 
-# 3b. Blob hidden inside .tar.gz archive MUST FAIL CLOSED!
-d_tar = work / "blob-in-tar"
-shutil.copytree(pub_base, d_tar)
-tar_p = d_tar / "greenlight-sd-packer-v1.0.0.tar.gz"
-with tarfile.open(tar_p, "w:gz") as tf:
-    ti = tarfile.TarInfo("greenlight-sd-packer-v1.0.0/ti-connectivity/wl128x-fw-4-mr.bin")
-    ti.size = 4
-    tf.addfile(ti, io.BytesIO(b"BLOB"))
-mod.finalize_release_metadata(d_tar, "public-release", "v1.0.0", "deadbeef0000")
+# 3b. P1-1: Verify SPDX license is GPL-3.0-or-later and reject tampered GPL-3.0-only
+import json
+manifest_ok = json.loads((pub_base / "RELEASE-MANIFEST.json").read_text(encoding="utf-8"))
+assert manifest_ok["license"] == "GPL-3.0-or-later", f"unexpected license {manifest_ok['license']!r}"
+d_lic = work / "bad-license"
+shutil.copytree(pub_base, d_lic)
+m_bad = json.loads((d_lic / "RELEASE-MANIFEST.json").read_text(encoding="utf-8"))
+m_bad["license"] = "GPL-3.0-only"
+(d_lic / "RELEASE-MANIFEST.json").write_text(json.dumps(m_bad, indent=2) + "\n", encoding="utf-8")
+# Re-hash SHA256SUMS to prove verify_release_directory enforces license field itself!
+sums_lines = []
+for f in sorted(d_lic.iterdir(), key=lambda p: p.name):
+    if f.name == "SHA256SUMS":
+        continue
+    h, _ = mod.sha256_file(f)
+    sums_lines.append(f"{h}  {f.name}\n")
+(d_lic / "SHA256SUMS").write_text("".join(sums_lines), encoding="utf-8")
 try:
-    mod.verify_release_directory(d_tar, "public-release")
+    mod.verify_release_directory(d_lic, "public-release")
 except mod.ReleaseError:
     pass
 else:
-    raise AssertionError("public-release failed to reject wl128x blob inside .tar.gz!")
+    raise AssertionError("verify_release_directory failed to reject wrong SPDX license!")
 
-# 3c. Blob hidden inside .zip archive MUST FAIL CLOSED!
-d_zip = work / "blob-in-zip"
-shutil.copytree(pub_base, d_zip)
-zip_p = d_zip / "greenlight-sd-packer-v1.0.0.zip"
-with zipfile.ZipFile(zip_p, "w") as zf:
-    zf.writestr("greenlight-sd-packer-v1.0.0/vpu_fw_imx6q.bin", b"BLOB")
-mod.finalize_release_metadata(d_zip, "public-release", "v1.0.0", "deadbeef0000")
-try:
-    mod.verify_release_directory(d_zip, "public-release")
-except mod.ReleaseError:
-    pass
-else:
-    raise AssertionError("public-release failed to reject vpu_fw blob inside .zip!")
+# 3c. P1-2: In-archive smuggling inside .tar.gz (blob, unnamed ELF, NUL binary, nested tar.xz, prefixed DO-NOT-REDISTRIBUTE)
+tar_smuggle_cases = [
+    ("ti_blob", "greenlight-sd-packer-v1.0.0/ti-connectivity/wl128x-fw-4-mr.bin", b"BLOB"),
+    ("unnamed_elf", "greenlight-sd-packer-v1.0.0/opaque_driver", b"\x7fELF\x01\x01\x01\x00" + b"A" * 32),
+    ("opaque_nul", "greenlight-sd-packer-v1.0.0/opaque_blob", b"BIN\x00DATA"),
+    ("nested_tar_xz", "greenlight-sd-packer-v1.0.0/vendor_blobs.tar.xz", b"text"),
+    ("prefixed_local_marker", "greenlight-sd-packer-v1.0.0/LOCAL-USER-BUILD-DO-NOT-REDISTRIBUTE.txt", b"do not share\n"),
+]
+for label, arc_path, body in tar_smuggle_cases:
+    d_tar = work / f"smuggle-tar-{label}"
+    shutil.copytree(pub_base, d_tar)
+    tar_p = d_tar / "greenlight-sd-packer-v1.0.0.tar.gz"
+    with tarfile.open(tar_p, "w:gz") as tf:
+        ti = tarfile.TarInfo(arc_path)
+        ti.size = len(body)
+        tf.addfile(ti, io.BytesIO(body))
+    mod.finalize_release_metadata(d_tar, "public-release", "v1.0.0", "deadbeef0000")
+    try:
+        mod.verify_release_directory(d_tar, "public-release")
+    except mod.ReleaseError:
+        pass
+    else:
+        raise AssertionError(f"public-release failed to reject {label} ({arc_path}) inside .tar.gz!")
+
+# 3d. P1-2: In-archive smuggling inside .zip (blob, unnamed ELF, nested tar.xz, prefixed DO-NOT-REDISTRIBUTE)
+zip_smuggle_cases = [
+    ("vpu_blob", "greenlight-sd-packer-v1.0.0/vpu_fw_imx6q.bin", b"BLOB"),
+    ("unnamed_elf", "greenlight-sd-packer-v1.0.0/opaque_driver", b"\x7fELF\x01\x01\x01\x00" + b"B" * 32),
+    ("nested_zip", "greenlight-sd-packer-v1.0.0/nested_vendor.zip", b"text"),
+    ("prefixed_local_marker", "greenlight-sd-packer-v1.0.0/LOCAL-USER-BUILD-DO-NOT-REDISTRIBUTE.txt", b"do not share\n"),
+]
+for label, arc_path, body in zip_smuggle_cases:
+    d_zip = work / f"smuggle-zip-{label}"
+    shutil.copytree(pub_base, d_zip)
+    zip_p = d_zip / "greenlight-sd-packer-v1.0.0.zip"
+    with zipfile.ZipFile(zip_p, "w") as zf:
+        zf.writestr(arc_path, body)
+    mod.finalize_release_metadata(d_zip, "public-release", "v1.0.0", "deadbeef0000")
+    try:
+        mod.verify_release_directory(d_zip, "public-release")
+    except mod.ReleaseError:
+        pass
+    else:
+        raise AssertionError(f"public-release failed to reject {label} ({arc_path}) inside .zip!")
 PY
-pass "All 13 proprietary blob/image classes rejected at root AND inside .tar.gz / .zip archives"
+pass "P1-1 & P1-2: SPDX GPL-3.0-or-later, closed root allowlist, .so/.hcd & in-archive ELF/nested-archive/marker smuggling all enforced"
 
 # ---------------------------------------------------------------------------
 # 4. Fail-closed privacy leak gate (root text & inside archives)
@@ -413,11 +458,63 @@ else
   fail "Files leaked into victim directory!"
 fi
 
-if "$RELEASE_SH" --public-release --version v1.0.0 --out-dir "$PUB_1" --carrier-bin "$CARRIER_BIN" >/dev/null 2>&1; then
+# P2-2: Non-empty --out-dir without --force must fail FAST before [1/5] repo gate / carrier build!
+NONEMPTY_OUT=""
+if NONEMPTY_OUT="$("$RELEASE_SH" --public-release --version v1.0.0 --out-dir "$PUB_1" --carrier-bin "$CARRIER_BIN" 2>&1)"; then
   fail "Non-empty --out-dir must fail without --force"
+elif [[ "$NONEMPTY_OUT" == *"[1/5]"* || "$NONEMPTY_OUT" == *"[2/5]"* ]]; then
+  fail "P2-2: non-empty --out-dir did not fail fast before [1/5] build steps!"
 else
-  pass "Non-empty --out-dir rejected cleanly without --force"
+  pass "P2-2: non-empty --out-dir fails fast before build work without --force"
 fi
+
+# P1-3: --force with a_victim.txt + z_subdir/ OR colliding SHA256SUMS/ must NOT delete a_victim.txt!
+for bad_sub in "z_subdir" "SHA256SUMS"; do
+  FORCE_GUARD_DIR="${WORK}/force-guard-${bad_sub}"
+  mkdir -p "${FORCE_GUARD_DIR}/${bad_sub}"
+  printf 'KEEP_ME_INTACT\n' > "${FORCE_GUARD_DIR}/a_victim.txt"
+  if "$RELEASE_SH" --public-release --version v1.0.0 --out-dir "$FORCE_GUARD_DIR" --force --carrier-bin "$CARRIER_BIN" >/dev/null 2>&1; then
+    fail "P1-3: --force must refuse --out-dir containing subdirectory ${bad_sub}/"
+  elif [[ -f "${FORCE_GUARD_DIR}/a_victim.txt" && "$(cat "${FORCE_GUARD_DIR}/a_victim.txt")" == "KEEP_ME_INTACT" ]]; then
+    pass "P1-3: --force with ${bad_sub}/ failed closed leaving a_victim.txt 100% untouched"
+  else
+    fail "P1-3: --force partially unlinked a_victim.txt before failing on ${bad_sub}/!"
+  fi
+done
+
+# P2-1: Stale prebuilt DEFAULT_CARRIER older than crates/greenlight-boot/Cargo.toml must fail closed!
+STALE_CARGO_DIR="${WORK}/stale-carrier-target"
+mkdir -p "${STALE_CARGO_DIR}/armv7-unknown-linux-musleabihf/release"
+cp -f "$CARRIER_BIN" "${STALE_CARGO_DIR}/armv7-unknown-linux-musleabihf/release/greenlight-boot"
+touch -t 202001010000 "${STALE_CARGO_DIR}/armv7-unknown-linux-musleabihf/release/greenlight-boot"
+if CARGO_TARGET_DIR="$STALE_CARGO_DIR" "$RELEASE_SH" --public-release --version v1.0.0 --out-dir "${WORK}/stale-carrier-out" --skip-repo-gate >/dev/null 2>&1; then
+  fail "P2-1: stale prebuilt DEFAULT_CARRIER was unexpectedly accepted!"
+else
+  pass "P2-1: stale prebuilt DEFAULT_CARRIER rejected cleanly (instructs --build-carrier)"
+fi
+
+# P1-3: Direct Python test of publish_staged_release(force=True) atomicity (TOCTOU defense-in-depth)
+python3 -B - "$HELPER_PY" "$PUB_1" "$WORK" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("release_bundle", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+stage = pathlib.Path(sys.argv[2])
+work = pathlib.Path(sys.argv[3])
+for bad_sub in ("z_subdir", "SHA256SUMS"):
+    out_d = work / f"direct-pub-guard-{bad_sub}"
+    (out_d / bad_sub).mkdir(parents=True)
+    victim = out_d / "a_victim.txt"
+    victim.write_text("KEEP_DIRECT\n", encoding="utf-8")
+    try:
+        mod.publish_staged_release(stage, out_d, force=True)
+    except mod.ReleaseError:
+        pass
+    else:
+        raise AssertionError(f"publish_staged_release failed to reject {bad_sub}/")
+    assert victim.read_text(encoding="utf-8") == "KEEP_DIRECT\n", "a_victim.txt was mutated!"
+PY
+pass "P1-3: publish_staged_release(force=True) pre-validates all entries before any unlink/write"
 
 if "$RELEASE_SH" --public-release --version v1.0.0 --out-dir "$PUB_1" --force --carrier-bin "$CARRIER_BIN" >/dev/null; then
   pass "Non-empty --out-dir succeeds cleanly with --force"

@@ -205,7 +205,7 @@ if [[ "$MODE" == "local-sd-bundle" && -z "$ARTIFACT_DIR" && ( -z "$KEXEC_MODULE"
   exit 2
 fi
 
-# Validate version & safe output directory BEFORE doing any build/staging work
+# P2-2: Validate version, safe --out-dir, AND non-empty / force-entry safety BEFORE doing any build work!
 python3 -B - "$HELPER_PY" "$VERSION" <<'PY'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("release_bundle", sys.argv[1])
@@ -217,7 +217,13 @@ except mod.ReleaseError as exc:
     print(f"RELEASE_ERROR: {exc}", file=sys.stderr)
     sys.exit(1)
 PY
-SAFE_OUT_DIR="$(python3 -B "$HELPER_PY" check-dir --dir "$OUT_DIR")"
+CHECK_DIR_ARGS=(check-dir --dir "$OUT_DIR")
+if [[ "$FORCE" -eq 1 ]]; then
+  CHECK_DIR_ARGS+=(--validate-force-entries)
+else
+  CHECK_DIR_ARGS+=(--require-empty)
+fi
+SAFE_OUT_DIR="$(python3 -B "$HELPER_PY" "${CHECK_DIR_ARGS[@]}")"
 
 if [[ "$SKIP_REPO_GATE" -eq 0 ]]; then
   echo "=== [1/5] Running repository safety & licensing gate (check-safety-invariants.sh --strict) ==="
@@ -246,6 +252,12 @@ if [[ "$BUILD_CARRIER" -eq 1 ]]; then
 elif [[ -z "$CARRIER_BIN" ]]; then
   DEFAULT_CARRIER="${CARGO_OUT_DIR}/armv7-unknown-linux-musleabihf/release/greenlight-boot"
   if [[ -f "$DEFAULT_CARRIER" ]]; then
+    # P2-1: Never silently ship a stale prebuilt ARMv7 carrier binary older than crates/greenlight-boot!
+    STALE_CARRIER_SRC="$(find "${REPO_DIR}/crates/greenlight-boot/Cargo.toml" "${REPO_DIR}/crates/greenlight-boot/src" -type f -newer "$DEFAULT_CARRIER" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$STALE_CARRIER_SRC" ]]; then
+      echo "RELEASE_ERROR: prebuilt ARMv7 carrier binary ($DEFAULT_CARRIER) is older than ${STALE_CARRIER_SRC#${REPO_DIR}/}; pass --build-carrier or rebuild armv7-unknown-linux-musleabihf greenlight-boot" >&2
+      exit 1
+    fi
     CARRIER_BIN="$DEFAULT_CARRIER"
   else
     echo "RELEASE_ERROR: missing static ARMv7 musl greenlight-boot carrier binary ($DEFAULT_CARRIER); pass --build-carrier or --carrier-bin <BIN>" >&2
