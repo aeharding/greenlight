@@ -350,11 +350,52 @@ chmod 755 "$STAGE/bin/greenlightd"
 
 # Lean Mesa 22.3.6 etnaviv+kmsro GLES2 runtime (7.66 MiB / ~2.7 MiB compressed, ZERO LLVM/X11)
 # Packed straight into single-stage initramfs so greenlightd boots into 60 FPS Kodo GLES2 at T=0!
-if [ "${INCLUDE_ETNAVIV:-1}" = "1" ] && [ -d /etnaviv/usr/lib/arm-linux-gnueabihf/dri ]; then
+if [ "${INCLUDE_ETNAVIV:-1}" = "1" ]; then
+  if [ ! -f /etnaviv/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so ] || \
+     [ ! -f /etnaviv/usr/lib/arm-linux-gnueabihf/dri/imx-drm_dri.so ]; then
+    echo "ERROR: INCLUDE_ETNAVIV=1 but lean Mesa DRI drivers missing from /etnaviv!" >&2
+    exit 1
+  fi
   mkdir -p "$STAGE/usr/lib/arm-linux-gnueabihf/dri"
   cp -a /etnaviv/lib/arm-linux-gnueabihf/. "$STAGE/lib/arm-linux-gnueabihf/" 2>/dev/null || true
   cp -a /etnaviv/usr/lib/arm-linux-gnueabihf/. "$STAGE/usr/lib/arm-linux-gnueabihf/"
-  echo "Staged lean Mesa etnaviv+kmsro GLES2 userspace into single-stage initramfs"
+
+  # P0-2: etnaviv_dri.so and imx-drm_dri.so have DT_NEEDED libstdc++.so.6 (GLIBCXX_3.4.29).
+  # Stage libstdc++.so.6 (and glibc compat stubs if present) into the single-stage initramfs
+  # so Mesa dlopen succeeds at T=0 even offline before the network overlay unpacks!
+  for lib in libstdc++.so.6 libdl.so.2 libpthread.so.0 librt.so.1; do
+    for d in /preview "$ROOT/lib/arm-linux-gnueabihf" "$ROOT/usr/lib/arm-linux-gnueabihf"; do
+      if [ -e "$d/$lib" ]; then
+        cp -L "$d/$lib" "$STAGE/lib/arm-linux-gnueabihf/$lib"
+        chmod 755 "$STAGE/lib/arm-linux-gnueabihf/$lib"
+        break
+      fi
+    done
+  done
+
+  # Fail-closed T=0 runtime library closure gate: verify libstdc++.so.6 (GLIBCXX_3.4.29+) and
+  # every DT_NEEDED shared library of greenlightd + Mesa etnaviv/kmsro exist inside $STAGE!
+  # Note: avoid `grep -q` on pipes under `set -o pipefail` (SIGPIPE 141 when strings exits early).
+  if [ ! -f "$STAGE/lib/arm-linux-gnueabihf/libstdc++.so.6" ] || \
+     ! strings "$STAGE/lib/arm-linux-gnueabihf/libstdc++.so.6" | grep -Fx "GLIBCXX_3.4.29" >/dev/null; then
+    echo "ERROR: Missing libstdc++.so.6 with GLIBCXX_3.4.29 in single-stage initramfs!" >&2
+    exit 1
+  fi
+  MISSING_LIBS=""
+  for elf in "$STAGE/bin/greenlightd" \
+             $(find "$STAGE/usr/lib/arm-linux-gnueabihf" -type f -name "*.so*"); do
+    for need in $(arm-linux-gnueabihf-readelf -d "$elf" 2>/dev/null | awk -F"[][]" "/NEEDED/{print \$2}"); do
+      if [ ! -e "$STAGE/lib/arm-linux-gnueabihf/$need" ] && \
+         [ ! -e "$STAGE/usr/lib/arm-linux-gnueabihf/$need" ]; then
+        MISSING_LIBS="${MISSING_LIBS} ${need}(by $(basename "$elf"))"
+      fi
+    done
+  done
+  if [ -n "$MISSING_LIBS" ]; then
+    echo "ERROR: Unresolved DT_NEEDED in single-stage initramfs:${MISSING_LIBS}" >&2
+    exit 1
+  fi
+  echo "Staged lean Mesa etnaviv+kmsro GLES2 userspace + libstdc++.so.6 (DT_NEEDED closure PASS)"
 fi
 
 cat > "$STAGE/etc/passwd" << "EOF"

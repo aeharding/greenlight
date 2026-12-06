@@ -12,7 +12,7 @@ use crate::input::{self, UiEvent};
 use crate::kodo_host::linux_gles::KodoGlesHost;
 use crate::kodo_host::{
     apply_daemon_view_to_kodo, apply_radio_mode_to_kodo, CommanderHomeMode, HomeKeyAction,
-    HomeKeyStateMachine,
+    HomeKeyStateMachine, ReverseBacklightGuard, KODO_KEY_DEBOUNCE,
 };
 use crate::media::{self, UsbAudioPlayer};
 use crate::probe;
@@ -120,6 +120,7 @@ pub(crate) struct CarPlayHidState {
     live: bool,
     sel: bool,
     back: bool,
+    home: bool,
     left: bool,
     right: bool,
     up: bool,
@@ -141,7 +142,7 @@ impl CarPlayHidState {
     }
 
     pub fn any_held(&self) -> bool {
-        self.sel || self.back || self.left || self.right || self.up || self.down
+        self.sel || self.back || self.home || self.left || self.right || self.up || self.down
     }
 
     fn dx(&self) -> i8 {
@@ -164,11 +165,24 @@ impl CarPlayHidState {
         CarPlayHidReport {
             sel: self.sel,
             back: self.back,
-            home: false,
+            home: self.home,
             dx: self.dx(),
             dy: self.dy(),
             wheel,
         }
+    }
+
+    /// Update the `AC Home` bit under the shared HID mutex so short-press Home pulses
+    /// compose cleanly with any held Select/Back/D-pad buttons and never race `set_live(false)`.
+    pub fn set_home(&mut self, pressed: bool) -> Option<CarPlayHidReport> {
+        if pressed && !self.live {
+            return None;
+        }
+        if self.home == pressed {
+            return None;
+        }
+        self.home = pressed;
+        Some(self.current_report(0))
     }
 
     /// Update live CarPlay gating. On any `true -> false` transition (or if any held
@@ -181,6 +195,7 @@ impl CarPlayHidState {
             let had_held = self.any_held();
             self.sel = false;
             self.back = false;
+            self.home = false;
             self.left = false;
             self.right = false;
             self.up = false;
@@ -473,10 +488,29 @@ pub fn run_cmu_supervisor() {
     let _ui_thread = thread::spawn(move || {
         // Primary path (Issue #7): Hardware Vivante GC2000 GLES2 Kodo Obsidian v1.3 compositor!
         // Created, made current, rendered, swapped, and dropped strictly on this single thread.
-        match KodoGlesHost::try_open() {
-            Ok(kodo_host) => {
+        // P0-3: Validate initial modeset `render_and_swap()` BEFORE committing to the Kodo loop so
+        // any GBM/AddFB2/SetCrtc error drops `KodoGlesHost` (releasing DRM master) and falls back
+        // cleanly to CPU `DrmDisplay::open()`.
+        let init_rev = ui_telem.reverse_engaged.load(Ordering::Relaxed)
+            || rev_override.load(Ordering::Relaxed);
+        let kodo_ready = KodoGlesHost::try_open().and_then(|mut host| {
+            let mut engine = KodoEngine::new_live();
+            if init_rev {
+                engine.handle_input(KodoInput::ReverseChanged { engaged: true }, 0.0);
+            }
+            engine.step(1.0 / 60.0, 0.0);
+            host.render_and_swap(&engine, init_rev, None)
+                .map_err(|e| format!("initial modeset swap failed: {e}"))?;
+            println!("GREENLIGHT_UI_PAINTED_800x480_DRM");
+            Ok((host, engine))
+        });
+
+        match kodo_ready {
+            Ok((kodo_host, kodo_engine)) => {
                 run_kodo_gles_compositor_loop(
                     kodo_host,
+                    kodo_engine,
+                    init_rev,
                     video_ipc,
                     proj_reader,
                     cam_reader,
@@ -546,6 +580,8 @@ pub fn run_cmu_supervisor() {
         let mut last_status_sec = u32::MAX;
         let ui_rec = FlightEmitter::new("daemon");
         let mut last_overlay_flip = Instant::now();
+        let mut legacy_backlight =
+            ReverseBacklightGuard::new(desired_brightness.load(Ordering::Relaxed));
 
         loop {
             let now = Instant::now();
@@ -555,6 +591,10 @@ pub fn run_cmu_supervisor() {
             let elapsed = boot_t.elapsed().as_secs() as u32;
             let mut rev_hw = ui_telem.reverse_engaged.load(Ordering::Relaxed)
                 || rev_override.load(Ordering::Relaxed);
+            if let Some(eff_br) = legacy_backlight.on_reverse_changed(rev_hw) {
+                desired_brightness.store(eff_br, Ordering::Relaxed);
+                ui_status.lock().unwrap().brightness = eff_br;
+            }
 
             // 5a. Drain all pending CODA960 DMABUF video IPC messages into a 3-frame VSYNC-paced FIFO
             if let Some(ref mut ipc) = video_ipc {
@@ -703,14 +743,18 @@ pub fn run_cmu_supervisor() {
             for ev in pending {
                 match ev {
                     UiEvent::SetBrightness(val) => {
-                        let clamped = val.min(5000);
-                        desired_brightness.store(clamped, Ordering::Relaxed);
-                        ui_status.lock().unwrap().brightness = clamped;
-                        println!("GREENLIGHT_BRIGHTNESS: {clamped}");
+                        let eff = legacy_backlight.on_set_brightness(val);
+                        desired_brightness.store(eff, Ordering::Relaxed);
+                        ui_status.lock().unwrap().brightness = eff;
+                        println!("GREENLIGHT_BRIGHTNESS: {eff}");
                     }
                     UiEvent::SetReverseOverride(on) => {
                         rev_override.store(on, Ordering::Relaxed);
                         rev_hw = ui_telem.reverse_engaged.load(Ordering::Relaxed) || on;
+                        if let Some(eff_br) = legacy_backlight.on_reverse_changed(rev_hw) {
+                            desired_brightness.store(eff_br, Ordering::Relaxed);
+                            ui_status.lock().unwrap().brightness = eff_br;
+                        }
                         sync_carplay_hid_live(
                             !rev_hw && matches!(active_view, ActiveView::CarPlay) && carplay_live,
                             &in_live_carplay_flag,
@@ -1343,10 +1387,22 @@ pub fn run_cmu_supervisor() {
     let _ = vip_handle.join();
 }
 
+const fn screen_label(screen: Screen) -> &'static str {
+    match screen {
+        Screen::Home => "Home",
+        Screen::Settings => "Settings",
+        Screen::Fm => "Fm",
+        Screen::CarPlay => "CarPlay",
+        Screen::Reverse => "Reverse",
+    }
+}
+
 /// Primary 60.0 FPS Hardware GLES2 Kodo Obsidian v1.3 Compositor Loop (Vivante GC2000 `etnaviv`).
 #[allow(clippy::too_many_arguments)]
 fn run_kodo_gles_compositor_loop(
     mut host: KodoGlesHost,
+    mut engine: KodoEngine,
+    init_rev: bool,
     mut video_ipc: Option<VideoIpcServer>,
     proj_reader: Option<projection_shm::linux::ProjectionShmReader>,
     cam_reader: Option<projection_shm::linux::ProjectionShmReader>,
@@ -1362,17 +1418,23 @@ fn run_kodo_gles_compositor_loop(
     hid_sock: Option<UdpSocket>,
     boot_t: Instant,
 ) {
-    let mut engine = KodoEngine::new();
+    // P0-4: If EGL DMABUF import is unavailable on this driver, close/unlink `video.sock`
+    // immediately so `greenlight-vpu` falls back cleanly to writing `PROJECTION_SHM_PATH`.
+    if !host.has_dmabuf_importer() && video_ipc.is_some() {
+        eprintln!(
+            "GREENLIGHT_KODO_VIDEO_IPC_DISABLED: dmabuf_importer unavailable -> using SHM CarPlay"
+        );
+        video_ipc = None;
+    }
+
     let mut home_keys = HomeKeyStateMachine::new(CommanderHomeMode::from_env());
     let mut audio_player = UsbAudioPlayer::new();
     let ui_rec = FlightEmitter::new("daemon");
-
-    // Paint initial Kodo Obsidian v1.3 Home frame immediately!
-    engine.step(1.0 / 60.0, 0.0);
-    if let Err(e) = host.render_and_swap(&engine, false, None) {
-        eprintln!("GREENLIGHT_KODO_BOOT_SWAP_ERR: {e}");
-    } else {
-        println!("GREENLIGHT_UI_PAINTED_800x480_DRM");
+    let mut backlight_guard =
+        ReverseBacklightGuard::new(desired_brightness.load(Ordering::Relaxed));
+    if let Some(eff_br) = backlight_guard.on_reverse_changed(init_rev) {
+        desired_brightness.store(eff_br, Ordering::Relaxed);
+        ui_status.lock().unwrap().brightness = eff_br;
     }
 
     let mut last_frame = Instant::now();
@@ -1382,13 +1444,18 @@ fn run_kodo_gles_compositor_loop(
     let mut missed_vsync_count = 0u32;
     let mut dmabuf_frames_presented = 0u64;
     let mut last_status_sec = u32::MAX;
-    let mut last_rev_hw = false;
+    let mut last_rev_hw = init_rev;
     let mut was_carplay_live = false;
     let mut last_proj_seq = 0u32;
     let mut last_cam_seq = 0u32;
+    let mut cam_has_frame = false;
     let mut last_presented_screen: Option<Screen> = None;
     let mut native_touch_down = false;
     let mut last_overlay_flip = Instant::now();
+    let mut last_kodo_key_press: Option<(CarKey, Instant)> = None;
+    // P1-3: Reusable hot-loop scratch buffers (zero 60 Hz heap reallocations)
+    let mut pending_events: Vec<UiEvent> = Vec::with_capacity(64);
+    let mut drained_actions: Vec<KodoAction> = Vec::with_capacity(64);
 
     println!(
         "GREENLIGHT_KODO_LOOP_START: home_mode={:?}",
@@ -1411,12 +1478,19 @@ fn run_kodo_gles_compositor_loop(
             if rev_hw {
                 home_keys.cancel_hold();
             }
+            if let Some(eff_br) = backlight_guard.on_reverse_changed(rev_hw) {
+                desired_brightness.store(eff_br, Ordering::Relaxed);
+                ui_status.lock().unwrap().brightness = eff_br;
+                println!("GREENLIGHT_BRIGHTNESS: {eff_br}");
+            }
         }
 
         // 2. Drain zero-copy CODA960 DMABUF video IPC messages
         if let Some(ref mut ipc) = video_ipc {
             if ipc.accept_if_ready() {
-                host.clear_dmabufs(Some(ipc));
+                // P1-3: Pass `None` on new client accept so stale releases from the dead client
+                // are NEVER sent to the newly connected `greenlight-vpu` session!
+                host.clear_dmabufs(None);
             }
             while let Some(ev) = ipc.try_recv() {
                 match ev {
@@ -1470,8 +1544,11 @@ fn run_kodo_gles_compositor_loop(
 
         // 5. Poll Issue #2 Home long-press threshold (600ms) & non-blocking AC Home release pulse
         let (home_tick_action, release_ac_home) = home_keys.poll_tick(in_live_carplay, now);
-        if release_ac_home {
-            emit_carplay_hid_report(hid_sock.as_ref(), &ui_rec, CarPlayHidReport::ALL_RELEASED);
+        if release_ac_home
+            && let Ok(mut st) = carplay_hid.lock()
+            && let Some(report) = st.set_home(false)
+        {
+            emit_carplay_hid_report(hid_sock.as_ref(), &ui_rec, report);
         }
         if home_tick_action == HomeKeyAction::ExitCarPlayToHome {
             sync_carplay_hid_live(
@@ -1513,19 +1590,19 @@ fn run_kodo_gles_compositor_loop(
         }
 
         // 7. Process interactive events through KodoEngine + CarPlayHidState + HomeKeyStateMachine
-        let pending: Vec<UiEvent> = ui_events
-            .lock()
-            .map(|mut q| q.drain(..).collect())
-            .unwrap_or_default();
+        pending_events.clear();
+        if let Ok(mut q) = ui_events.lock() {
+            pending_events.extend(q.drain(..));
+        }
 
-        for ev in pending {
+        for ev in pending_events.drain(..) {
             in_live_carplay = !rev_hw && engine.frame().screen == Screen::CarPlay && carplay_live;
             match ev {
                 UiEvent::SetBrightness(val) => {
-                    let clamped = val.min(5000);
-                    desired_brightness.store(clamped, Ordering::Relaxed);
-                    ui_status.lock().unwrap().brightness = clamped;
-                    println!("GREENLIGHT_BRIGHTNESS: {clamped}");
+                    let eff = backlight_guard.on_set_brightness(val);
+                    desired_brightness.store(eff, Ordering::Relaxed);
+                    ui_status.lock().unwrap().brightness = eff;
+                    println!("GREENLIGHT_BRIGHTNESS: {eff}");
                 }
                 UiEvent::SetReverseOverride(on) => {
                     rev_override.store(on, Ordering::Relaxed);
@@ -1536,6 +1613,11 @@ fn run_kodo_gles_compositor_loop(
                         engine.handle_input(KodoInput::ReverseChanged { engaged: rev_hw }, now_s);
                         if rev_hw {
                             home_keys.cancel_hold();
+                        }
+                        if let Some(eff_br) = backlight_guard.on_reverse_changed(rev_hw) {
+                            desired_brightness.store(eff_br, Ordering::Relaxed);
+                            ui_status.lock().unwrap().brightness = eff_br;
+                            println!("GREENLIGHT_BRIGHTNESS: {eff_br}");
                         }
                     }
                     sync_carplay_hid_live(
@@ -1597,14 +1679,11 @@ fn run_kodo_gles_compositor_loop(
                     if key == CarKey::Home {
                         match home_keys.on_home_key(pressed, in_live_carplay, now) {
                             HomeKeyAction::CarPlayAcHome => {
-                                emit_carplay_hid_report(
-                                    hid_sock.as_ref(),
-                                    &ui_rec,
-                                    CarPlayHidReport {
-                                        home: true,
-                                        ..CarPlayHidReport::ALL_RELEASED
-                                    },
-                                );
+                                if let Ok(mut st) = carplay_hid.lock()
+                                    && let Some(report) = st.set_home(true)
+                                {
+                                    emit_carplay_hid_report(hid_sock.as_ref(), &ui_rec, report);
+                                }
                             }
                             HomeKeyAction::ExitCarPlayToHome => {
                                 sync_carplay_hid_live(
@@ -1622,7 +1701,8 @@ fn run_kodo_gles_compositor_loop(
                             HomeKeyAction::ToggleCarPlayHome | HomeKeyAction::None => {}
                         }
                     } else if key == CarKey::Favorites {
-                        if home_keys.on_favorites_key(pressed) == HomeKeyAction::ToggleCarPlayHome
+                        if home_keys.on_favorites_key(pressed, now)
+                            == HomeKeyAction::ToggleCarPlayHome
                             && !rev_hw
                         {
                             if in_live_carplay {
@@ -1636,6 +1716,17 @@ fn run_kodo_gles_compositor_loop(
                                 engine.handle_input(KodoInput::GoScreen(Screen::Home), now_s);
                             } else if carplay_live {
                                 engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
+                                sync_carplay_hid_live(
+                                    true,
+                                    &in_live_carplay_flag,
+                                    &carplay_hid,
+                                    hid_sock.as_ref(),
+                                    &ui_rec,
+                                );
+                                if audio_player.is_playing() {
+                                    audio_player.stop();
+                                }
+                                input::send_carplay_hid(hid_sock.as_ref(), "M keyframe");
                             }
                         }
                     } else if in_live_carplay && CarPlayHidState::is_carplay_key(key) {
@@ -1644,13 +1735,29 @@ fn run_kodo_gles_compositor_loop(
                         {
                             emit_carplay_hid_report(hid_sock.as_ref(), &ui_rec, report);
                         }
-                    } else if let Some(kodo_inp) =
-                        hal_event_to_kodo_input(&CarEvent::Input(InputEvent::Button {
-                            key,
-                            pressed,
-                        }))
-                    {
-                        engine.handle_input(kodo_inp, now_s);
+                    } else {
+                        // P1-1: 40 ms mechanical switch debounce on native Kodo button presses
+                        let debounced = if pressed {
+                            let is_bounce = last_kodo_key_press.is_some_and(|(prev_k, prev_t)| {
+                                prev_k == key
+                                    && now.saturating_duration_since(prev_t) < KODO_KEY_DEBOUNCE
+                            });
+                            if !is_bounce {
+                                last_kodo_key_press = Some((key, now));
+                            }
+                            is_bounce
+                        } else {
+                            false
+                        };
+                        if !debounced
+                            && let Some(kodo_inp) =
+                                hal_event_to_kodo_input(&CarEvent::Input(InputEvent::Button {
+                                    key,
+                                    pressed,
+                                }))
+                        {
+                            engine.handle_input(kodo_inp, now_s);
+                        }
                     }
                 }
                 UiEvent::Touch { down, x, y } => {
@@ -1691,8 +1798,9 @@ fn run_kodo_gles_compositor_loop(
 
         // 9. Drain semantic KodoActions -> CarPlay HID, USB Audio, LVDS Brightness, Open Car HAL
         let ts_ms = boot_t.elapsed().as_millis() as u64;
-        let drained_actions: Vec<KodoAction> = engine.drain_actions().collect();
-        for action in drained_actions {
+        drained_actions.clear();
+        drained_actions.extend(engine.drain_actions());
+        for action in drained_actions.drain(..) {
             match action {
                 KodoAction::FocusCarPlay { .. } => {
                     if audio_player.is_playing() {
@@ -1728,11 +1836,15 @@ fn run_kodo_gles_compositor_loop(
                 _ => {}
             }
             for cmd in kodo_action_to_hal_commands(action) {
-                if let CarCommand::Display(DisplayCommand::SetBrightness { level }) = cmd {
-                    let clamped = level.min(5000);
-                    desired_brightness.store(clamped, Ordering::Relaxed);
-                    ui_status.lock().unwrap().brightness = clamped;
-                }
+                let cmd = match cmd {
+                    CarCommand::Display(DisplayCommand::SetBrightness { level }) => {
+                        let eff = backlight_guard.on_set_brightness(level);
+                        desired_brightness.store(eff, Ordering::Relaxed);
+                        ui_status.lock().unwrap().brightness = eff;
+                        CarCommand::Display(DisplayCommand::SetBrightness { level: eff })
+                    }
+                    other => other,
+                };
                 emit_hal_command(ts_ms, cmd);
             }
         }
@@ -1790,7 +1902,7 @@ fn run_kodo_gles_compositor_loop(
 
         if last_presented_screen != Some(screen_now) {
             ui_rec.emit(FlightEvent::UiState {
-                view: format!("{screen_now:?}"),
+                view: screen_label(screen_now).into(),
                 reason: if rev_hw {
                     "reverse"
                 } else if now_live_cp {
@@ -1803,9 +1915,13 @@ fn run_kodo_gles_compositor_loop(
             last_presented_screen = Some(screen_now);
         }
 
-        // 11. Bind latest CODA960 zero-copy DMABUF (or upload SW SHM fallback) + live ADV7180 camera
-        let bound_dmabuf_idx = host.bind_pending_dmabuf();
-        if !dmabuf_live && shm_carplay_live {
+        // 11. Bind latest CODA960 zero-copy DMABUF (skipping during Reverse!) or SW SHM fallback + live ADV7180 camera
+        let bound_dmabuf_idx = if !rev_hw {
+            host.bind_pending_dmabuf(video_ipc.as_ref())
+        } else {
+            None
+        };
+        if !rev_hw && !dmabuf_live && shm_carplay_live {
             let seq = proj_hdr.map(|h| h.frame_seq).unwrap_or(0);
             if seq != last_proj_seq
                 && let Some(r) = proj_reader.as_ref()
@@ -1815,7 +1931,15 @@ fn run_kodo_gles_compositor_loop(
                 host.upload_projection_bgra(&proj_buf);
             }
         }
-        if cam_visible && cam_live {
+        if !cam_live {
+            // P0-5 FMVSS 111: Clear tex_reverse to opaque black whenever camera stream drops so
+            // a subsequent Reverse engagement can NEVER display a stale frozen frame!
+            if cam_has_frame {
+                host.clear_camera_to_black();
+                cam_has_frame = false;
+            }
+            last_cam_seq = 0;
+        } else if cam_visible {
             let seq = cam_hdr.map(|h| h.frame_seq).unwrap_or(0);
             if seq != last_cam_seq
                 && let Some(r) = cam_reader.as_ref()
@@ -1823,6 +1947,7 @@ fn run_kodo_gles_compositor_loop(
             {
                 last_cam_seq = copied_seq;
                 host.upload_camera_bgra(&cam_buf);
+                cam_has_frame = true;
             }
         }
 
@@ -1845,7 +1970,7 @@ fn run_kodo_gles_compositor_loop(
                         fb: buf_idx,
                         flip_us: telem.gpu_wait_us as u32,
                         gap_us,
-                        view: format!("{screen_now:?}"),
+                        view: screen_label(screen_now).into(),
                         live: now_live_cp,
                         dmabuf: true,
                     });
@@ -2228,5 +2353,42 @@ mod tests {
         );
         assert!(emitted);
         assert!(matches!(act, VipFastPathAction::Emit { .. }));
+    }
+
+    #[test]
+    fn carplay_hid_home_pulse_preserves_held_buttons_and_clears_on_live_drop() {
+        let mut st = CarPlayHidState::default();
+        let t0 = Instant::now();
+        // Inactive CarPlay refuses Home press
+        assert_eq!(st.set_home(true), None);
+
+        st.set_live(true);
+        // Hold Select while pulsing AC Home -> both bits preserved in report!
+        assert!(matches!(
+            st.handle_key(CarKey::CommanderPush, true, t0),
+            CarPlayKeyResult::Send(CarPlayHidReport { sel: true, home: false, .. })
+        ));
+        assert_eq!(
+            st.set_home(true),
+            Some(CarPlayHidReport {
+                sel: true,
+                home: true,
+                ..CarPlayHidReport::ALL_RELEASED
+            })
+        );
+        // Releasing AC Home preserves held Select!
+        assert_eq!(
+            st.set_home(false),
+            Some(CarPlayHidReport {
+                sel: true,
+                home: false,
+                ..CarPlayHidReport::ALL_RELEASED
+            })
+        );
+        // If live drops while AC Home is held, set_live(false) emits ALL_RELEASED and clears home
+        assert!(st.set_home(true).is_some());
+        assert_eq!(st.set_live(false), Some(CarPlayHidReport::ALL_RELEASED));
+        // Subsequent stale pulse release at +45ms is cleanly suppressed (None)
+        assert_eq!(st.set_home(false), None);
     }
 }

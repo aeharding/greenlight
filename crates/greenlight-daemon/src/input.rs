@@ -416,6 +416,7 @@ fn run_control_udp_loop(
                         let urgent = matches!(
                             ev,
                             UiEvent::SetReverseOverride(_)
+                                | UiEvent::SetView(ActiveView::Home(_))
                                 | UiEvent::Key {
                                     key: CarKey::Home,
                                     ..

@@ -517,6 +517,29 @@ impl KodoEngine {
         engine
     }
 
+    /// Initializes the Kodo Obsidian v1.3 engine with clean live automotive defaults (P0-5):
+    /// - `carplay_live = false` (no phantom CarPlay glass before an actual session connects)
+    /// - `steer_deg = 0.0` (straight Reverse trajectory guides until real CAN steering arrives)
+    /// - `usb_playing = false` (no phantom USB playback state at boot)
+    /// - `outside_temp_f = None` (omit temperature readout until real CAN/HAL telemetry arrives)
+    pub fn new_live() -> Self {
+        let mut engine = Self::new();
+        engine.carplay_live = false;
+        engine.springs.cp_bg_vis.snap(0.0);
+        engine.steer_deg = 0.0;
+        engine.springs.steer.snap(0.0);
+        engine.usb_playing = false;
+        engine.frame.carplay_live = false;
+        engine.frame.cp_bg_vis = 0.0;
+        engine.frame.steer_deg = 0.0;
+        engine.frame.usb_playing = false;
+        engine.frame.outside_temp_f = None;
+        let poses = compute_3d_poses(&engine.springs);
+        engine.sync_frame_from_state(poses, 0.0);
+        engine.actions.clear();
+        engine
+    }
+
     /// Processes a single hardware Commander, Touch, or Car HAL input with zero heap allocations.
     pub fn handle_input(&mut self, input: KodoInput, now_s: f64) {
         match input {

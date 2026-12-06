@@ -465,6 +465,28 @@ impl DrmDisplay {
                         }
                     }
                 }
+            } else if conn.count_encoders > 0 {
+                let enc_count = (conn.count_encoders as usize).min(encs.len());
+                for &eid in &encs[..enc_count] {
+                    if eid == 0 {
+                        continue;
+                    }
+                    let mut enc = DrmModeGetEncoder {
+                        encoder_id: eid,
+                        ..Default::default()
+                    };
+                    if drm_ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &mut enc).is_ok()
+                        && enc.possible_crtcs != 0
+                    {
+                        for (idx, &cr) in crtcs.iter().enumerate() {
+                            if (enc.possible_crtcs & (1u32 << idx)) != 0 {
+                                chosen_crtc = cr;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
             }
             if chosen_crtc == 0 {
                 continue;
