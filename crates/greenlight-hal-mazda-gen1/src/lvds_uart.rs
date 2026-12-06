@@ -402,14 +402,35 @@ pub mod linux {
         }
 
         /// Set 7" Mazda display backlight brightness (`0..=5000`, e.g., `5000` = full bright, `1200` = night).
+        ///
+        /// Guards the shared half-duplex UART1 line against active 49.94 Hz display heartbeat pulses
+        /// (`read_rx_pin() == false`) before transmitting and waits for hardware `UART1_USR2.TXDC == 1`
+        /// instead of an unconditional blind sleep. Callers on live hardware should serialize calls
+        /// inside the phase-locked touch polling thread (`wait_next_tx_slot()`).
         pub fn set_brightness(&mut self, level: u16) -> Result<(), HalError> {
             self.set_rx_enable(false);
             self.set_rx_mux(5);
+            // Wait up to 4 ms for any in-progress 49.94 Hz display pulse on CSI0_DAT11 to go idle HIGH.
+            let bus_wait = std::time::Instant::now();
+            while !self.read_rx_pin() && bus_wait.elapsed() < std::time::Duration::from_millis(4) {
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
             let cmd = encode_brightness_cmd(level);
+            let tx_start = std::time::Instant::now();
             self.file
                 .write_all(&cmd)
                 .map_err(|e| HalError(format!("lvds brightness write: {e}")))?;
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            // 11 bytes @ 230400 8E1 = ~525 us wire time; wait for TXDC == 1 (bounded 1.5 ms).
+            std::thread::sleep(std::time::Duration::from_micros(450));
+            if !self.uart1_page.is_null() {
+                while !self.tx_complete()
+                    && tx_start.elapsed() < std::time::Duration::from_micros(1500)
+                {
+                    std::hint::spin_loop();
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(300));
+            }
             unsafe {
                 let _ = libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
             }

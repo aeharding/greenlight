@@ -56,6 +56,9 @@ pub struct MazdaGen1Hal<A: AudioHardware = MockAudioHardware, B: BacklightSink =
     pub backlight: DayNightBacklightController<B>,
     pub hardkeys: SmartHardKeyDecoder,
     now_ms: u64,
+    /// Explicit opt-in gate for provisional `VBS_RADIO` VIP SPI TX frames (`0x0101..0x0105`).
+    /// Defaults to `false` on real hardware until exact Mazda NAND MsgIDs are bench-verified (P0-4).
+    vip_radio_tx_enabled: bool,
     events: VecDeque<CarEvent>,
     vip_outbox: VecDeque<VipMessage>,
 }
@@ -81,9 +84,25 @@ impl<A: AudioHardware, B: BacklightSink> MazdaGen1Hal<A, B> {
             backlight: DayNightBacklightController::new(backlight_sink),
             hardkeys: SmartHardKeyDecoder::new(),
             now_ms: 0,
+            vip_radio_tx_enabled: false,
             events: VecDeque::new(),
             vip_outbox: VecDeque::new(),
         }
+    }
+
+    /// Enable or disable live VIP SPI transmission of provisional `VBS_RADIO` frames (`0x0101..0x0105`).
+    /// Must remain `false` on production hardware until NAND-extracted IDs are verified on bench.
+    pub fn set_vip_radio_tx_enabled(&mut self, enabled: bool) {
+        self.vip_radio_tx_enabled = enabled;
+    }
+
+    pub fn is_vip_radio_tx_enabled(&self) -> bool {
+        self.vip_radio_tx_enabled
+    }
+
+    /// True if hardware Reverse is currently engaged (either hardkey GPIO43/bus or backlight state).
+    pub fn is_reverse_active(&self) -> bool {
+        self.hardkeys.is_reverse_active() || self.backlight.is_reverse_engaged()
     }
 
     /// Advance the HAL's monotonic clock and tick backlight ramp & audio sticky-latch timers.
@@ -112,6 +131,12 @@ impl<A: AudioHardware, B: BacklightSink> CarHal for MazdaGen1Hal<A, B> {
     fn send_command(&mut self, cmd: CarCommand) -> Result<(), HalError> {
         match cmd {
             CarCommand::Power(PowerCommand::SetPowerHold { hold }) => {
+                if !hold && self.is_reverse_active() {
+                    return Err(HalError(
+                        "FMVSS 111: cannot release power hold while hardware Reverse is engaged"
+                            .into(),
+                    ));
+                }
                 self.vip_outbox
                     .push_back(VipMessage::ascii_bool(MSG_POWER_HOLD, hold));
             }
@@ -120,6 +145,11 @@ impl<A: AudioHardware, B: BacklightSink> CarHal for MazdaGen1Hal<A, B> {
                     .push_back(VipMessage::ascii_bool(MSG_MAP_NORMAL_MODE, true));
             }
             CarCommand::Power(PowerCommand::SignalPowerdownReady) => {
+                if self.is_reverse_active() {
+                    return Err(HalError(
+                        "FMVSS 111: powerdown inhibited while hardware Reverse is engaged".into(),
+                    ));
+                }
                 self.vip_outbox
                     .push_back(VipMessage::ascii_bool(MSG_MAP_NORMAL_MODE, false));
                 self.vip_outbox
@@ -144,7 +174,9 @@ impl<A: AudioHardware, B: BacklightSink> CarHal for MazdaGen1Hal<A, B> {
             }
             CarCommand::Tuner(tuner_cmd) => {
                 let (vip_msg, ev) = self.tuner.handle_command(tuner_cmd);
-                self.vip_outbox.push_back(vip_msg);
+                if self.vip_radio_tx_enabled {
+                    self.vip_outbox.push_back(vip_msg);
+                }
                 if let Some(e) = ev {
                     self.events.push_back(e);
                 }
@@ -191,14 +223,14 @@ mod tests {
         ));
         assert_eq!(hal.audio.hardware().last_duck_db, audio::DEFAULT_NAV_DUCK_DB);
 
-        // FM Tuner tune queues VIP SPI 0x0101 frame and emits Tuned event
+        // FM Tuner tune does NOT emit provisional VIP SPI frames by default (P0-4 safety gate),
+        // while still updating local state and emitting Tuned event!
         hal.send_command(CarCommand::Tuner(TunerCommand::SetFrequency {
             band: TunerBand::Fm,
             freq_khz: 91_500,
         }))
         .unwrap();
-        let tx = hal.pop_vip_tx().expect("expected VIP radio tune frame");
-        assert_eq!(tx.msg_id, tuner::MSG_RADIO_TUNE_FREQ);
+        assert!(hal.pop_vip_tx().is_none());
         assert!(matches!(
             hal.poll_event().unwrap(),
             Some(CarEvent::Tuner(TunerEvent::Tuned {
@@ -207,11 +239,58 @@ mod tests {
             }))
         ));
 
+        // Explicit opt-in enables VIP SPI radio TX for bench/simulator validation.
+        hal.set_vip_radio_tx_enabled(true);
+        hal.send_command(CarCommand::Tuner(TunerCommand::SetFrequency {
+            band: TunerBand::Fm,
+            freq_khz: 89_900,
+        }))
+        .unwrap();
+        let tx = hal.pop_vip_tx().expect("expected opt-in VIP radio tune frame");
+        assert_eq!(tx.msg_id, tuner::MSG_RADIO_TUNE_FREQ);
+        let _ = hal.poll_event().unwrap();
+
         // Display brightness updates LVDS backlight sink cleanly
         hal.send_command(CarCommand::Display(DisplayCommand::SetBrightness {
             level: 2400,
         }))
         .unwrap();
         assert_eq!(hal.backlight.sink().last_level, Some(2400));
+    }
+
+    #[test]
+    fn p0_3_fmvss111_inhibits_powerdown_and_power_hold_drop_while_reverse_active() {
+        let mut hal = MazdaGen1Hal::new();
+        let _ = hal.hardkeys.on_reverse_gpio(true);
+        assert!(hal.is_reverse_active());
+
+        // Both SignalPowerdownReady and SetPowerHold(false) MUST be rejected with ZERO VIP TX!
+        assert!(
+            hal.send_command(CarCommand::Power(PowerCommand::SignalPowerdownReady))
+                .is_err()
+        );
+        assert!(
+            hal.send_command(CarCommand::Power(PowerCommand::SetPowerHold {
+                hold: false
+            }))
+            .is_err()
+        );
+        assert!(hal.pop_vip_tx().is_none());
+
+        // SetPowerHold(true) remains permitted during Reverse.
+        hal.send_command(CarCommand::Power(PowerCommand::SetPowerHold {
+            hold: true,
+        }))
+        .unwrap();
+        assert_eq!(hal.pop_vip_tx().unwrap().msg_id, MSG_POWER_HOLD);
+
+        // Once Reverse disengages, powerdown proceeds cleanly!
+        let _ = hal.hardkeys.on_reverse_gpio(false);
+        assert!(!hal.is_reverse_active());
+        hal.send_command(CarCommand::Power(PowerCommand::SignalPowerdownReady))
+            .unwrap();
+        assert_eq!(hal.pop_vip_tx().unwrap().msg_id, MSG_MAP_NORMAL_MODE);
+        assert_eq!(hal.pop_vip_tx().unwrap().msg_id, MSG_MAP_POWERDOWN_READY);
+        assert_eq!(hal.pop_vip_tx().unwrap().msg_id, MSG_POWER_HOLD);
     }
 }

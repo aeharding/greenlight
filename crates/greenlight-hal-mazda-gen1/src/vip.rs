@@ -138,6 +138,7 @@ pub fn decode_rx(raw: &[u8; VIP_FRAME_LEN]) -> RxFrame {
 }
 
 /// Maximum plausible rotary detents in a single VIP SPI frame (guards against corrupt count bytes).
+/// Aligned with `hardkeys::MAX_ROTARY_BURST_STEPS` so fast rotary spins never silently clip steps.
 pub const VIP_MAX_ROTARY_STEPS_PER_FRAME: i32 = 16;
 
 /// Decode a VIP rotary payload (`0x0084..=0x0087`) into a non-negative step count.
@@ -171,6 +172,9 @@ pub struct VipLinkState {
     pub vip_hello_seen: bool,
     pub safe_shutdown_seen: bool,
     pub acc_off_seen: bool,
+    /// Explicit opt-in gate for provisional `VBS_RADIO` VIP SPI RX frames (`0x0110`/`0x0111`).
+    /// Defaults to `false` on real hardware until NAND-extracted IDs are verified (P0-4).
+    vip_radio_rx_enabled: bool,
     pressed_buttons: Vec<CarKey>,
 }
 
@@ -197,8 +201,19 @@ impl VipLinkState {
             vip_hello_seen: false,
             safe_shutdown_seen: false,
             acc_off_seen: false,
+            vip_radio_rx_enabled: false,
             pressed_buttons: Vec::with_capacity(4),
         }
+    }
+
+    /// Enable or disable decoding provisional `VBS_RADIO` RX frames (`0x0110`/`0x0111`).
+    /// Keep disabled (`false`) on live hardware until stock NAND MsgIDs are verified.
+    pub fn set_vip_radio_rx_enabled(&mut self, enabled: bool) {
+        self.vip_radio_rx_enabled = enabled;
+    }
+
+    pub fn is_vip_radio_rx_enabled(&self) -> bool {
+        self.vip_radio_rx_enabled
     }
 
     /// Currently held physical keys tracked across `0x008b..=0x00bb` and `0x008a`.
@@ -432,10 +447,10 @@ impl VipLinkState {
                     let pressed = msg.payload.first().copied().unwrap_or(1) != 0;
                     if pressed {
                         // Deduplicate repeated key-down frames while already pressed (SPI retry / bounce).
-                        if !self.pressed_buttons.contains(&key) {
-                            if self.pressed_buttons.len() < 8 {
-                                self.pressed_buttons.push(key);
-                            }
+                        // Cap at 24 (exceeds total CarKey variants) and only emit press when tracked
+                        // so every emitted `pressed: true` is guaranteed a matching release (P2-2).
+                        if !self.pressed_buttons.contains(&key) && self.pressed_buttons.len() < 24 {
+                            self.pressed_buttons.push(key);
                             events.push(CarEvent::Input(InputEvent::Button { key, pressed: true }));
                         }
                     } else if let Some(pos) = self.pressed_buttons.iter().position(|&k| k == key) {
@@ -496,7 +511,9 @@ impl VipLinkState {
                     }));
                 }
             }
-            tuner::MSG_RADIO_STATUS | tuner::MSG_RADIO_SEEK_COMPLETE => {
+            tuner::MSG_RADIO_STATUS | tuner::MSG_RADIO_SEEK_COMPLETE
+                if self.vip_radio_rx_enabled =>
+            {
                 if let Some(status) = tuner::decode_vip_radio_msg(msg) {
                     events.push(CarEvent::Tuner(TunerEvent::Tuned {
                         band: status.band,
@@ -1032,6 +1049,11 @@ mod tests {
         }
         .to_vip_message()
         .encode();
+        // Provisional VBS_RADIO 0x0110 is gated OFF by default on live VIP RX (P0-4).
+        let (_, evs6_gated) = st.on_rx_frame(&radio, false);
+        assert!(evs6_gated.is_empty());
+
+        st.set_vip_radio_rx_enabled(true);
         let (_, evs6) = st.on_rx_frame(&radio, false);
         assert_eq!(
             evs6,

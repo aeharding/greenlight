@@ -97,7 +97,47 @@ pub fn build_amixer_init_commands(card: u32, profile: AmplifierProfile) -> Vec<V
     ]
 }
 
-/// Build the `amixer` invocation setting master PCM volume + duck attenuation + mute state.
+/// Build the `amixer` stdin script (`amixer -c <card> -s`) for one-shot codec routing init.
+pub fn build_amixer_init_script(profile: AmplifierProfile) -> String {
+    let line_dac = profile.max_line_dac();
+    format!(
+        "sset 'Left DAC Mux' 'DAC_L1'\n\
+         sset 'Right DAC Mux' 'DAC_R1'\n\
+         sset 'Left Line Mixer DACL1' on\n\
+         sset 'Right Line Mixer DACR1' on\n\
+         sset 'Line DAC' {line_dac} unmute\n\
+         sset 'Line' 127 unmute\n\
+         sset 'PCM' 127 unmute\n"
+    )
+}
+
+/// Build the `amixer` command setting master `"PCM"` volume WITHOUT touching the mute switch
+/// or `"Line DAC"` (keeps `"Line DAC"` fixed at `profile.max_line_dac()` to avoid series
+/// double-attenuation and avoids muting `"Line DAC"` during prompt preemption).
+pub fn build_amixer_master_pcm_gain_command(card: u32, step: u8) -> Vec<String> {
+    let pcm = volume_step_to_tlv320_pcm(step);
+    vec![
+        "-c".into(),
+        card.to_string(),
+        "sset".into(),
+        "PCM".into(),
+        pcm.to_string(),
+    ]
+}
+
+/// Build the `amixer` command toggling the master `"PCM"` playback mute switch only.
+pub fn build_amixer_master_pcm_mute_command(card: u32, muted: bool) -> Vec<String> {
+    vec![
+        "-c".into(),
+        card.to_string(),
+        "sset".into(),
+        "PCM".into(),
+        if muted { "mute" } else { "unmute" }.into(),
+    ]
+}
+
+/// Build an `amixer` command for a dedicated background-only channel (e.g., separate analog
+/// line-in path) where `duck_db` attenuates background music without affecting foreground prompts.
 pub fn build_amixer_pcm_command(
     card: u32,
     step: u8,
@@ -119,15 +159,24 @@ pub fn build_amixer_pcm_command(
 
 /// Hardware-abstracted ALSA / codec mixer trait (real Linux `amixer` or deterministic mock).
 pub trait AudioHardware: Send {
-    /// Configure `TLV320AIC310x` DAC muxes and line outputs once at boot.
+    /// Configure `TLV320AIC310x` DAC muxes and fixed `"Line DAC"` headroom once at boot.
     fn init_codec_routing(&mut self) -> Result<(), HalError>;
-    /// Apply master output volume (`step` in `0..=max_step`) and polite duck attenuation (`dB`).
+    /// Apply master output volume (`step` in `0..=max_step`) for the active foreground stream.
+    ///
+    /// Note: `duck_attenuation_db` MUST NOT be subtracted from a shared single-DAC master stage
+    /// carrying foreground Call/Nav/Voice audio; background Music ducking is dispatched via
+    /// [`Self::set_background_music_duck_db`].
     fn set_output_gain(
         &mut self,
         step: u8,
         max_step: u8,
         duck_attenuation_db: u8,
     ) -> Result<(), HalError>;
+    /// Apply polite ducking attenuation (`dB`) to the background Music mix / software mixer
+    /// (never attenuates foreground Navigation, Voice, or Telephony streams).
+    fn set_background_music_duck_db(&mut self, _duck_db: u8) -> Result<(), HalError> {
+        Ok(())
+    }
     /// Mute or unmute hardware output stage.
     fn set_output_mute(&mut self, muted: bool) -> Result<(), HalError>;
     /// Enable/disable hands-free microphone bias power (mirrors VIP `MSG_MIC_PWR_EN 0x004a`).
@@ -179,44 +228,65 @@ impl AlsaTlv320Backend {
             )))
         }
     }
+    fn run_amixer_stdin(&self, script: &str) -> Result<(), HalError> {
+        use std::io::Write;
+        let mut child = std::process::Command::new(&self.amixer_bin)
+            .args(["-c", &self.card.to_string(), "-s"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| HalError(format!("amixer -s spawn failed: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(script.as_bytes())
+                .map_err(|e| HalError(format!("amixer -s stdin write failed: {e}")))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| HalError(format!("amixer -s wait failed: {e}")))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(HalError(format!("amixer -s exited with status {status}")))
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl AudioHardware for AlsaTlv320Backend {
     fn init_codec_routing(&mut self) -> Result<(), HalError> {
-        for args in build_amixer_init_commands(self.card, self.profile) {
-            self.run_amixer(&args)?;
-        }
-        Ok(())
+        // One-shot `amixer -c <card> -s` batch configures DAC muxes, keeps `"Line DAC"`
+        // fixed at `profile.max_line_dac()` (118 Standard / 114 Bose) unmuted, and avoids
+        // spawning 7 separate subprocesses during boot.
+        let script = build_amixer_init_script(self.profile);
+        self.run_amixer_stdin(&script)
     }
 
     fn set_output_gain(
         &mut self,
         step: u8,
         _max_step: u8,
-        duck_attenuation_db: u8,
+        _duck_attenuation_db: u8,
     ) -> Result<(), HalError> {
         self.last_step = step;
-        self.last_duck_db = duck_attenuation_db;
-        let line_dac = volume_step_to_line_dac(step, self.profile);
-        let line_args = vec![
-            "-c".into(),
-            self.card.to_string(),
-            "sset".into(),
-            "Line DAC".into(),
-            line_dac.to_string(),
-            if self.last_muted { "mute" } else { "unmute" }.into(),
-        ];
-        self.run_amixer(&line_args)?;
-        let pcm_args =
-            build_amixer_pcm_command(self.card, step, duck_attenuation_db, self.last_muted);
+        // Scale ONLY `"PCM"` (`0..=127`). `"Line DAC"` remains fixed at `profile.max_line_dac()`
+        // and unmuted (zero series double-attenuation and zero `"Line DAC"` mute lock).
+        // Foreground prompts/calls are NEVER attenuated by `duck_attenuation_db` on the shared DAC!
+        let pcm_args = build_amixer_master_pcm_gain_command(self.card, step);
         self.run_amixer(&pcm_args)
+    }
+
+    fn set_background_music_duck_db(&mut self, duck_db: u8) -> Result<(), HalError> {
+        // Background Music polite ducking is applied in the software mixer / CarPlay PCM mix
+        // (`AudioRoutingState::duck_attenuation_db`) rather than on the shared master TLV320 DAC.
+        self.last_duck_db = duck_db;
+        Ok(())
     }
 
     fn set_output_mute(&mut self, muted: bool) -> Result<(), HalError> {
         self.last_muted = muted;
-        let pcm_args =
-            build_amixer_pcm_command(self.card, self.last_step, self.last_duck_db, muted);
+        let pcm_args = build_amixer_master_pcm_mute_command(self.card, muted);
         self.run_amixer(&pcm_args)
     }
 
@@ -232,9 +302,13 @@ impl AudioHardware for AlsaTlv320Backend {
 pub struct MockAudioHardware {
     pub init_calls: u32,
     pub gain_history: Vec<(u8, u8)>,
+    pub bg_duck_history: Vec<u8>,
     pub mute_history: Vec<bool>,
     pub mic_history: Vec<bool>,
     pub last_step: Option<u8>,
+    /// Master hardware stage duck dB (must remain 0 for foreground Call/Nav/Voice!).
+    pub last_master_duck_db: u8,
+    /// Background Music mix duck dB (12 dB Nav, 18 dB Voice, 36 dB Call, 0 dB Media).
     pub last_duck_db: u8,
     pub last_muted: bool,
     pub last_mic: bool,
@@ -259,8 +333,14 @@ impl AudioHardware for MockAudioHardware {
         duck_attenuation_db: u8,
     ) -> Result<(), HalError> {
         self.last_step = Some(step);
-        self.last_duck_db = duck_attenuation_db;
+        self.last_master_duck_db = duck_attenuation_db;
         self.gain_history.push((step, duck_attenuation_db));
+        Ok(())
+    }
+
+    fn set_background_music_duck_db(&mut self, duck_db: u8) -> Result<(), HalError> {
+        self.last_duck_db = duck_db;
+        self.bg_duck_history.push(duck_db);
         Ok(())
     }
 
@@ -320,7 +400,8 @@ pub struct AudioDspRouter<H: AudioHardware> {
     voice_active: bool,
     call_active: bool,
     sticky_latch: Option<(AudioStream, u64)>,
-    hw_synced_gain: Option<(u8, u8)>,
+    hw_synced_step: Option<u8>,
+    hw_synced_bg_duck_db: Option<u8>,
     hw_synced_mute: Option<bool>,
 }
 
@@ -329,7 +410,9 @@ impl<H: AudioHardware> AudioDspRouter<H> {
         Self::with_config(hw, AudioRouterConfig::default())
     }
 
-    pub fn with_config(hw: H, cfg: AudioRouterConfig) -> Self {
+    pub fn with_config(hw: H, mut cfg: AudioRouterConfig) -> Self {
+        // Normalize prompt_floor <= max_volume so clamping can never panic.
+        cfg.prompt_floor = cfg.prompt_floor.min(cfg.max_volume);
         Self {
             hw,
             cfg,
@@ -344,7 +427,8 @@ impl<H: AudioHardware> AudioDspRouter<H> {
             voice_active: false,
             call_active: false,
             sticky_latch: None,
-            hw_synced_gain: None,
+            hw_synced_step: None,
+            hw_synced_bg_duck_db: None,
             hw_synced_mute: None,
         }
     }
@@ -458,8 +542,9 @@ impl<H: AudioHardware> AudioDspRouter<H> {
             AudioStream::Voice => self.voice_active = true,
             AudioStream::Telephony => self.call_active = true,
         }
-        if stream.is_prompt_or_call() {
-            // Clear stale lower-priority latch when a prompt/call takes focus.
+        if stream.is_prompt_or_call() && stream.priority() >= self.active_stream().priority() {
+            // Only latch when this stream is at least as high priority as the active stream
+            // (prevents e.g. Navigation arriving mid-Call from overwriting Telephony's latch).
             self.sticky_latch = Some((stream, now_ms.saturating_add(self.cfg.sticky_window_ms)));
         }
         self.sync_hardware(now_ms)?;
@@ -515,9 +600,11 @@ impl<H: AudioHardware> AudioDspRouter<H> {
 
         match stream {
             AudioStream::Media => {
+                let increased = clamped > self.music_volume;
                 self.music_volume = clamped;
-                // Turning Music volume up cleanly unmutes Music (automotive ergonomics).
-                if clamped > 0 && self.music_muted {
+                // Turning Music volume UP cleanly unmutes Music; turning volume DOWN while
+                // muted preserves mute (automotive ergonomics, matching Kodo).
+                if increased && self.music_muted {
                     self.music_muted = false;
                 }
             }
@@ -597,18 +684,38 @@ impl<H: AudioHardware> AudioDspRouter<H> {
     fn sync_hardware(&mut self, _now_ms: u64) -> Result<(), HalError> {
         let active = self.active_stream();
         let hw_step = self.stream_volume(active);
-        let duck_db = self.duck_attenuation_db();
+        let bg_duck_db = self.duck_attenuation_db();
         // Music-only mute: hardware output stays unmuted while any Nav/Voice/Call prompt is active!
         let hw_muted = self.music_muted && !active.is_prompt_or_call();
 
-        if self.hw_synced_gain != Some((hw_step, duck_db)) {
-            self.hw
-                .set_output_gain(hw_step, self.cfg.max_volume, duck_db)?;
-            self.hw_synced_gain = Some((hw_step, duck_db));
+        // Update background Music polite ducking separately from the shared master DAC gain so
+        // foreground Call/Nav/Voice streams are NEVER attenuated by `bg_duck_db` (P0-1)!
+        if self.hw_synced_bg_duck_db != Some(bg_duck_db) {
+            self.hw.set_background_music_duck_db(bg_duck_db)?;
+            self.hw_synced_bg_duck_db = Some(bg_duck_db);
         }
-        if self.hw_synced_mute != Some(hw_muted) {
-            self.hw.set_output_mute(hw_muted)?;
-            self.hw_synced_mute = Some(hw_muted);
+
+        // Ordering prevents audible blips and mute/gain races:
+        // - When muting: mute FIRST, then update gain.
+        // - When unmuting: update gain FIRST (so prompt level is set), then unmute!
+        if hw_muted {
+            if self.hw_synced_mute != Some(true) {
+                self.hw.set_output_mute(true)?;
+                self.hw_synced_mute = Some(true);
+            }
+            if self.hw_synced_step != Some(hw_step) {
+                self.hw.set_output_gain(hw_step, self.cfg.max_volume, 0)?;
+                self.hw_synced_step = Some(hw_step);
+            }
+        } else {
+            if self.hw_synced_step != Some(hw_step) {
+                self.hw.set_output_gain(hw_step, self.cfg.max_volume, 0)?;
+                self.hw_synced_step = Some(hw_step);
+            }
+            if self.hw_synced_mute != Some(false) {
+                self.hw.set_output_mute(false)?;
+                self.hw_synced_mute = Some(false);
+            }
         }
         Ok(())
     }
@@ -757,5 +864,75 @@ mod tests {
             .unwrap();
         assert!(ev_mic.is_none());
         assert!(!router.hardware().last_mic);
+    }
+
+    #[test]
+    fn p0_1_foreground_call_and_nav_never_silenced_by_ducking_and_line_dac_stays_fixed() {
+        let mut router = AudioDspRouter::new(MockAudioHardware::new());
+        router.init(0).unwrap();
+
+        // Mute Music first, then receive a Phone Call -> must unmute cleanly & keep master duck=0!
+        router.set_music_mute(true, 100).unwrap();
+        assert!(router.hardware().last_muted);
+
+        let st_call = router.request_focus(AudioStream::Telephony, 200).unwrap();
+        assert_eq!(st_call.active_stream, AudioStream::Telephony);
+        assert_eq!(st_call.duck_attenuation_db, DEFAULT_CALL_DUCK_DB);
+        assert!(!router.hardware().last_muted);
+        // CRITICAL P0-1a: shared master DAC receives duck_db=0 while background duck gets 36 dB!
+        assert_eq!(router.hardware().last_master_duck_db, 0);
+        assert_eq!(router.hardware().last_duck_db, DEFAULT_CALL_DUCK_DB);
+        assert_eq!(router.hardware().last_step, Some(32));
+
+        // Master PCM command at phone default (32) and Nav floor (4) stays audible (never 0!).
+        let call_pcm = build_amixer_master_pcm_gain_command(0, 32);
+        assert_eq!(call_pcm, vec!["-c", "0", "sset", "PCM", "65"]);
+        let floor_pcm = build_amixer_master_pcm_gain_command(0, MIN_PROMPT_VOLUME_FLOOR);
+        assert_eq!(floor_pcm, vec!["-c", "0", "sset", "PCM", "8"]);
+        assert_eq!(
+            build_amixer_master_pcm_mute_command(0, false),
+            vec!["-c", "0", "sset", "PCM", "unmute"]
+        );
+
+        // Init script fixes Line DAC once at Bose 114 unmuted (never double-scaled).
+        let script = build_amixer_init_script(AmplifierProfile::BoseExternalAmp);
+        assert!(script.contains("sset 'Line DAC' 114 unmute"));
+        assert!(script.contains("sset 'PCM' 127 unmute"));
+    }
+
+    #[test]
+    fn p1_6_and_p2_1_prompt_floor_clamp_higher_latch_preserved_and_vol_down_stays_muted() {
+        // P1-6: prompt_floor > max_volume must not panic!
+        let bad_cfg = AudioRouterConfig {
+            max_volume: 10,
+            prompt_floor: 20,
+            ..Default::default()
+        };
+        let mut r_clamped = AudioDspRouter::with_config(MockAudioHardware::new(), bad_cfg);
+        assert_eq!(r_clamped.stream_volume(AudioStream::Navigation), 10);
+        assert_eq!(r_clamped.stream_volume(AudioStream::Telephony), 10);
+        r_clamped.set_volume(0, 100).unwrap();
+
+        // P1-6: Navigation arriving during an active Call must NOT overwrite Telephony's latch!
+        let mut router = AudioDspRouter::new(MockAudioHardware::new());
+        router.init(0).unwrap();
+        router.request_focus(AudioStream::Telephony, 1_000).unwrap();
+        router.request_focus(AudioStream::Navigation, 1_100).unwrap();
+        assert_eq!(router.active_stream(), AudioStream::Telephony);
+        assert_eq!(router.latched_stream(1_100), AudioStream::Telephony);
+        router.release_focus(AudioStream::Navigation, 1_200).unwrap();
+        router.release_focus(AudioStream::Telephony, 1_300).unwrap();
+        assert_eq!(router.latched_stream(1_400), AudioStream::Telephony);
+
+        // P2-1: Dialing Music volume DOWN while muted stays muted; dialing UP unmutes!
+        router.tick(5_000).unwrap(); // sticky latch expires -> Media
+        router.set_music_mute(true, 5_100).unwrap();
+        assert!(router.state(5_100).music_muted);
+        router.adjust_volume(-2, 5_200).unwrap();
+        assert!(router.state(5_200).music_muted);
+        assert_eq!(router.stream_volume(AudioStream::Media), 22);
+        router.adjust_volume(1, 5_300).unwrap();
+        assert!(!router.state(5_300).music_muted);
+        assert_eq!(router.stream_volume(AudioStream::Media), 23);
     }
 }

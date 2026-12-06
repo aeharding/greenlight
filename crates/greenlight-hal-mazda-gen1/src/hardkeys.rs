@@ -29,7 +29,8 @@ pub const DEFAULT_BUTTON_DEBOUNCE_MS: u64 = 40;
 /// arriving within `< 8 ms` of the prior detent is suppressed as contact bounce.
 pub const DEFAULT_ROTARY_BOUNCE_GUARD_MS: u64 = 8;
 /// Maximum unit detent steps emitted from a single batched VIP rotary frame (Issue #12).
-pub const MAX_ROTARY_BURST_STEPS: usize = 8;
+/// Aligned with `vip::VIP_MAX_ROTARY_STEPS_PER_FRAME` (`16`) so fast spins never clip steps.
+pub const MAX_ROTARY_BURST_STEPS: usize = 16;
 /// Apple CarPlay HID Consumer Page (`0x0C`) usage IDs.
 pub const HID_CONSUMER_AC_HOME: u16 = 0x0223;
 pub const HID_CONSUMER_AC_BACK: u16 = 0x0224;
@@ -125,40 +126,74 @@ impl ReverseGpioSource for MockReverseGpio {
 }
 
 /// Real Linux sysfs reader for Mazda Gen-1 `GPIO43` (`GPIO2_IO11` / `DI_VIP_SHIFTR`).
+///
+/// Holds an open file descriptor to `/sys/class/gpio/gpio<N>/value` so polling uses
+/// `seek(0) + read` on a stack buffer with zero heap allocations and zero open/close churn.
+///
+/// **Hardware Polarity Note (P1-2):** `DI_ACC_SENSE` (`gpio-106`) on Mazda Gen-1 is active-LOW;
+/// verify `GPIO43` (`DI_VIP_SHIFTR`) live idle vs Reverse level on bench hardware (`t54`) and
+/// pass the verified `active_high` flag to [`Self::open`].
 #[cfg(target_os = "linux")]
 pub struct LinuxReverseGpio {
     gpio: u32,
     active_high: bool,
+    value_file: std::fs::File,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxReverseGpio {
+    /// Open `HW_REVERSE_GPIO` (`GPIO43`) with explicit bench-verified polarity.
+    ///
+    /// Prefer passing explicit `active_high` via [`Self::open`] once `GPIO43` polarity is
+    /// confirmed on live bench hardware.
     pub fn open_default() -> Result<Self, HalError> {
         Self::open(HW_REVERSE_GPIO, true)
     }
 
     pub fn open(gpio: u32, active_high: bool) -> Result<Self, HalError> {
-        let _ = std::fs::write("/sys/class/gpio/export", format!("{gpio}\n"));
+        use std::io::ErrorKind;
+        use std::path::Path;
+
+        let value_path = format!("/sys/class/gpio/gpio{gpio}/value");
+        if !Path::new(&value_path).exists()
+            && let Err(e) = std::fs::write("/sys/class/gpio/export", format!("{gpio}\n"))
+            && e.kind() != ErrorKind::ResourceBusy
+            && !Path::new(&value_path).exists()
+        {
+            return Err(HalError(format!("export reverse gpio {gpio}: {e}")));
+        }
         let dir_path = format!("/sys/class/gpio/gpio{gpio}/direction");
-        let _ = std::fs::write(&dir_path, "in\n");
-        Ok(Self { gpio, active_high })
+        std::fs::write(&dir_path, "in\n")
+            .map_err(|e| HalError(format!("set reverse gpio {gpio} direction=in: {e}")))?;
+        let value_file = std::fs::File::open(&value_path)
+            .map_err(|e| HalError(format!("open reverse gpio {gpio} value: {e}")))?;
+        Ok(Self {
+            gpio,
+            active_high,
+            value_file,
+        })
     }
 }
 
 #[cfg(target_os = "linux")]
 impl ReverseGpioSource for LinuxReverseGpio {
     fn read_reverse_engaged(&mut self) -> Result<bool, HalError> {
-        let path = format!("/sys/class/gpio/gpio{}/value", self.gpio);
-        let raw = std::fs::read_to_string(&path)
+        use std::io::{Read, Seek, SeekFrom};
+        self.value_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| HalError(format!("seek reverse gpio {}: {e}", self.gpio)))?;
+        let mut buf = [0u8; 4];
+        let n = self
+            .value_file
+            .read(&mut buf)
             .map_err(|e| HalError(format!("read reverse gpio {}: {e}", self.gpio)))?;
-        let high = raw.trim() == "1";
+        let high = buf[..n].contains(&b'1');
         Ok(if self.active_high { high } else { !high })
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct PendingHold {
-    key: CarKey,
     pressed_at_ms: u64,
     long_fired: bool,
     bookmark_fired: bool,
@@ -175,7 +210,11 @@ pub struct SmartHardKeyDecoder {
     ctx: HardKeyContext,
     reverse_gpio_engaged: bool,
     reverse_bus_engaged: bool,
-    pending_hold: Option<PendingHold>,
+    // Independent per-key hold slots prevent overlapping Home/Favorites/SwcMute presses from
+    // clobbering each other and preserve SwcMute across Reverse ticks (P0-6).
+    home_hold: Option<PendingHold>,
+    favorites_hold: Option<PendingHold>,
+    mute_hold: Option<PendingHold>,
     held_commander_keys: Vec<CarKey>,
     last_button_press: Option<(CarKey, u64)>,
     last_rotary_tick: Option<(i32, u64)>,
@@ -202,7 +241,9 @@ impl SmartHardKeyDecoder {
             ctx: HardKeyContext::default(),
             reverse_gpio_engaged: false,
             reverse_bus_engaged: false,
-            pending_hold: None,
+            home_hold: None,
+            favorites_hold: None,
+            mute_hold: None,
             held_commander_keys: Vec::with_capacity(6),
             last_button_press: None,
             last_rotary_tick: None,
@@ -232,7 +273,8 @@ impl SmartHardKeyDecoder {
             || self.ctx.carplay_connected != ctx.carplay_connected;
         self.ctx = ctx;
         if view_changed {
-            self.pending_hold = None;
+            self.home_hold = None;
+            self.favorites_hold = None;
             self.release_all_held_commander_keys()
         } else {
             Vec::new()
@@ -262,16 +304,17 @@ impl SmartHardKeyDecoder {
 
     /// Hardware Reverse `GPIO43` (`DI_VIP_SHIFTR`) edge — highest FMVSS 111 priority!
     ///
-    /// Immediately cancels any pending button hold timers and clears held Commander state when
-    /// Reverse engages so releasing a button after shifting to Reverse can never navigate away
-    /// from the backup camera.
+    /// Cancels UI navigation button hold timers (`Home`/`Favorites`) when Reverse engages while
+    /// preserving `SwcMute` holds and leaving `held_commander_keys` intact for explicit drain via
+    /// [`Self::release_all_held_commander_keys`] (or use [`Self::on_reverse_gpio_actions`] to emit
+    /// synthesized releases and `ReversePreempt` atomically, P1-1).
     pub fn on_reverse_gpio(&mut self, engaged: bool) -> Option<HardKeyAction> {
         let was_active = self.is_reverse_active();
         let changed = self.reverse_gpio_engaged != engaged;
         self.reverse_gpio_engaged = engaged;
         if engaged {
-            self.pending_hold = None;
-            self.held_commander_keys.clear();
+            self.home_hold = None;
+            self.favorites_hold = None;
         }
         let now_active = self.is_reverse_active();
         if changed && (engaged || was_active != now_active) {
@@ -284,14 +327,29 @@ impl SmartHardKeyDecoder {
         }
     }
 
+    /// Atomic GPIO43 Reverse transition helper: when Reverse engages, emits synthesized
+    /// `pressed: false` releases for all currently held Commander keys BEFORE `ReversePreempt`
+    /// so CarPlay HID state can never stick (P1-1).
+    pub fn on_reverse_gpio_actions(&mut self, engaged: bool) -> Vec<HardKeyAction> {
+        let mut actions = if engaged {
+            self.release_all_held_commander_keys()
+        } else {
+            Vec::new()
+        };
+        if let Some(preempt) = self.on_reverse_gpio(engaged) {
+            actions.push(preempt);
+        }
+        actions
+    }
+
     /// Vehicle-bus Reverse update (`MSG_GPIO_STATUS` / `MSG_REVERSE_LAMP`).
     /// Never overrides an active hardware `GPIO43` assertion.
     pub fn on_reverse_bus(&mut self, engaged: bool) -> Option<HardKeyAction> {
         let was_active = self.is_reverse_active();
         self.reverse_bus_engaged = engaged;
         if engaged {
-            self.pending_hold = None;
-            self.held_commander_keys.clear();
+            self.home_hold = None;
+            self.favorites_hold = None;
         }
         let now_active = self.is_reverse_active();
         if was_active != now_active {
@@ -302,6 +360,19 @@ impl SmartHardKeyDecoder {
         } else {
             None
         }
+    }
+
+    /// Atomic VehicleBus Reverse transition helper emitting held Commander releases before preempt.
+    pub fn on_reverse_bus_actions(&mut self, engaged: bool) -> Vec<HardKeyAction> {
+        let mut actions = if engaged {
+            self.release_all_held_commander_keys()
+        } else {
+            Vec::new()
+        };
+        if let Some(preempt) = self.on_reverse_bus(engaged) {
+            actions.push(preempt);
+        }
+        actions
     }
 
     /// Poll a `ReverseGpioSource` (`GPIO43`) and emit an instant-cut `CarEvent` + `HardKeyAction`
@@ -326,29 +397,42 @@ impl SmartHardKeyDecoder {
     pub fn tick(&mut self, now_ms: u64) -> Vec<HardKeyAction> {
         let mut actions = Vec::new();
         if self.is_reverse_active() {
-            self.pending_hold = None;
+            // Clear UI-switching holds during Reverse, but preserve `mute_hold` so releasing
+            // `SwcMute` still toggles Music mute cleanly (P0-6)!
+            self.home_hold = None;
+            self.favorites_hold = None;
             return actions;
         }
-        let Some(mut hold) = self.pending_hold else {
-            return actions;
-        };
-        let elapsed = now_ms.saturating_sub(hold.pressed_at_ms);
 
-        match hold.key {
-            CarKey::Home if !hold.long_fired && elapsed >= self.long_press_ms => {
+        if let Some(mut hold) = self.home_hold {
+            if !hold.long_fired && now_ms.saturating_sub(hold.pressed_at_ms) >= self.long_press_ms {
                 hold.long_fired = true;
                 actions.push(self.resolve_home_long());
             }
-            CarKey::Favorites | CarKey::SwcMute
-                if !hold.bookmark_fired && elapsed >= self.bookmark_hold_ms =>
+            self.home_hold = Some(hold);
+        }
+        if let Some(mut hold) = self.favorites_hold {
+            if !hold.bookmark_fired
+                && now_ms.saturating_sub(hold.pressed_at_ms) >= self.bookmark_hold_ms
             {
                 hold.bookmark_fired = true;
-                actions.push(HardKeyAction::BookmarkIncident { source: hold.key });
+                actions.push(HardKeyAction::BookmarkIncident {
+                    source: CarKey::Favorites,
+                });
             }
-            _ => {}
+            self.favorites_hold = Some(hold);
         }
-
-        self.pending_hold = Some(hold);
+        if let Some(mut hold) = self.mute_hold {
+            if !hold.bookmark_fired
+                && now_ms.saturating_sub(hold.pressed_at_ms) >= self.bookmark_hold_ms
+            {
+                hold.bookmark_fired = true;
+                actions.push(HardKeyAction::BookmarkIncident {
+                    source: CarKey::SwcMute,
+                });
+            }
+            self.mute_hold = Some(hold);
+        }
         actions
     }
 
@@ -427,22 +511,30 @@ impl SmartHardKeyDecoder {
             _ => {}
         }
 
-        // FMVSS 111: While Reverse is engaged, suppress all screen-switching / UI nav keys!
+        // FMVSS 111: While Reverse is engaged, suppress all screen-switching / UI nav presses!
+        // Still allow releasing any already-held Commander key so HID state never sticks (P1-1).
         if self.is_reverse_active() {
+            if !pressed
+                && let Some(pos) = self.held_commander_keys.iter().position(|&k| k == key)
+            {
+                self.held_commander_keys.remove(pos);
+                out.push(HardKeyAction::CommanderKey {
+                    key,
+                    pressed: false,
+                });
+            }
             return;
         }
 
         match key {
             CarKey::Home => {
                 if pressed {
-                    self.pending_hold = Some(PendingHold {
-                        key: CarKey::Home,
+                    self.home_hold = Some(PendingHold {
                         pressed_at_ms: now_ms,
                         long_fired: false,
                         bookmark_fired: false,
                     });
-                } else if let Some(hold) = self.pending_hold.take()
-                    && hold.key == CarKey::Home
+                } else if let Some(hold) = self.home_hold.take()
                     && !hold.long_fired
                 {
                     let elapsed = now_ms.saturating_sub(hold.pressed_at_ms);
@@ -455,14 +547,12 @@ impl SmartHardKeyDecoder {
             }
             CarKey::Favorites => {
                 if pressed {
-                    self.pending_hold = Some(PendingHold {
-                        key: CarKey::Favorites,
+                    self.favorites_hold = Some(PendingHold {
                         pressed_at_ms: now_ms,
                         long_fired: false,
                         bookmark_fired: false,
                     });
-                } else if let Some(hold) = self.pending_hold.take()
-                    && hold.key == CarKey::Favorites
+                } else if let Some(hold) = self.favorites_hold.take()
                     && !hold.bookmark_fired
                 {
                     let elapsed = now_ms.saturating_sub(hold.pressed_at_ms);
@@ -551,14 +641,12 @@ impl SmartHardKeyDecoder {
 
     fn handle_mute_button(&mut self, pressed: bool, now_ms: u64, out: &mut Vec<HardKeyAction>) {
         if pressed {
-            self.pending_hold = Some(PendingHold {
-                key: CarKey::SwcMute,
+            self.mute_hold = Some(PendingHold {
                 pressed_at_ms: now_ms,
                 long_fired: false,
                 bookmark_fired: false,
             });
-        } else if let Some(hold) = self.pending_hold.take()
-            && hold.key == CarKey::SwcMute
+        } else if let Some(hold) = self.mute_hold.take()
             && !hold.bookmark_fired
         {
             let elapsed = now_ms.saturating_sub(hold.pressed_at_ms);
@@ -928,5 +1016,92 @@ mod tests {
             }]
         );
         assert!(dec.held_commander_keys().is_empty());
+    }
+
+    #[test]
+    fn p0_6_swc_mute_survives_reverse_ticks_and_concurrent_holds_never_clobber() {
+        let mut dec = SmartHardKeyDecoder::new();
+        dec.set_context(HardKeyContext {
+            in_carplay: true,
+            carplay_connected: true,
+            ..Default::default()
+        });
+
+        // 1. Concurrent Home + Favorites press/release must NOT clobber each other!
+        assert!(dec.on_input(&press(CarKey::Home), 1_000).is_empty());
+        assert!(dec.on_input(&press(CarKey::Favorites), 1_050).is_empty());
+        assert_eq!(
+            dec.on_input(&release(CarKey::Favorites), 1_150),
+            vec![HardKeyAction::ToggleCarPlayNative]
+        );
+        // Home hold MUST still be intact and fire CarPlayHidHome on release!
+        assert_eq!(
+            dec.on_input(&release(CarKey::Home), 1_200),
+            vec![HardKeyAction::CarPlayHidHome]
+        );
+
+        // 2. Pressing SwcMute during Reverse across multiple 60 Hz ticks MUST still emit ToggleMusicMute!
+        let _ = dec.on_reverse_gpio(true);
+        assert!(dec.on_input(&press(CarKey::SwcMute), 2_000).is_empty());
+        assert!(dec.tick(2_016).is_empty());
+        assert!(dec.tick(2_032).is_empty());
+        assert!(dec.tick(4_000).is_empty()); // Must NOT fire BookmarkIncident in Reverse!
+        assert_eq!(
+            dec.on_input(&release(CarKey::SwcMute), 4_050),
+            vec![HardKeyAction::ToggleMusicMute]
+        );
+    }
+
+    #[test]
+    fn p1_1_reverse_entry_releases_held_commander_keys_without_sticking() {
+        let mut dec = SmartHardKeyDecoder::new();
+        dec.set_context(HardKeyContext {
+            in_carplay: true,
+            carplay_connected: true,
+            ..Default::default()
+        });
+
+        // Path A: Atomic on_reverse_gpio_actions() emits synthesized release BEFORE ReversePreempt!
+        dec.on_input(&press(CarKey::CommanderPush), 100);
+        assert_eq!(dec.held_commander_keys(), &[CarKey::CommanderPush]);
+        let acts = dec.on_reverse_gpio_actions(true);
+        assert_eq!(
+            acts,
+            vec![
+                HardKeyAction::CommanderKey {
+                    key: CarKey::CommanderPush,
+                    pressed: false,
+                },
+                HardKeyAction::ReversePreempt {
+                    engaged: true,
+                    source: ReverseSource::Gpio,
+                },
+            ]
+        );
+        assert!(dec.held_commander_keys().is_empty());
+        let _ = dec.on_reverse_gpio(false);
+
+        // Path B: Legacy on_reverse_gpio(true) + release_all_held_commander_keys() also drains cleanly!
+        dec.on_input(&press(CarKey::CommanderUp), 300);
+        assert!(dec.on_reverse_gpio(true).is_some());
+        assert_eq!(
+            dec.release_all_held_commander_keys(),
+            vec![HardKeyAction::CommanderKey {
+                key: CarKey::CommanderUp,
+                pressed: false,
+            }]
+        );
+        let _ = dec.on_reverse_gpio(false);
+
+        // Path C: Even if caller didn't drain, physical release during Reverse still clears key!
+        dec.on_input(&press(CarKey::CommanderLeft), 500);
+        let _ = dec.on_reverse_gpio(true);
+        assert_eq!(
+            dec.on_input(&release(CarKey::CommanderLeft), 550),
+            vec![HardKeyAction::CommanderKey {
+                key: CarKey::CommanderLeft,
+                pressed: false,
+            }]
+        );
     }
 }

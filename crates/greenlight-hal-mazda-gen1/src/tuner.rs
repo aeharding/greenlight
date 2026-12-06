@@ -14,22 +14,28 @@ use greenlight_hal::{
     rbds_pty_name, CarEvent, RdsMetadata, TunerBand, TunerCommand, TunerEvent, TunerPreset,
 };
 
-// ── Bus 1: VBS_RADIO VIP SPI Message IDs (0x0100..=0x01ff) ───────────────────
+// ── Bus 1: Provisional VBS_RADIO VIP SPI Message IDs (0x0100..=0x01ff) ───────
+//
+// SAFETY NOTE (P0-4 / Issue #4 Milestone 3): Exact Mazda OEM `VBS_RADIO` SPI MsgIDs
+// and binary payload layouts have NOT yet been extracted from stock NAND (`vim_app` /
+// `mod_radio_manage_svc`). Live VIP TX/RX handling of `0x0101..0x0111` is therefore
+// gated OFF by default (`MazdaGen1Hal::set_vip_radio_tx_enabled(false)` and
+// `VipLinkState::set_vip_radio_rx_enabled(false)`) until verified on bench hardware!
 
-/// i.MX6 -> VIP: Tune TAU to explicit band + frequency (`[band, freq_khz_le_u32]`).
+/// Provisional i.MX6 -> VIP: Tune TAU to explicit band + frequency (`[band, freq_khz_le_u32]`).
 pub const MSG_RADIO_TUNE_FREQ: u16 = 0x0101;
-/// i.MX6 -> VIP: Auto-seek up (`1`) or down (`0`) (`[band, up]`).
+/// Provisional i.MX6 -> VIP: Auto-seek up (`1`) or down (`0`) (`[band, up]`).
 pub const MSG_RADIO_SEEK: u16 = 0x0102;
-/// i.MX6 -> VIP: Select tuner band (`[band: 0=FM, 1=AM]`).
+/// Provisional i.MX6 -> VIP: Select tuner band (`[band: 0=FM, 1=AM]`).
 pub const MSG_RADIO_BAND: u16 = 0x0103;
-/// i.MX6 -> VIP: Enable/disable TAU analog audio route (`[enable, band]`).
+/// Provisional i.MX6 -> VIP: Enable/disable TAU analog audio route (`[enable, band]`).
 pub const MSG_RADIO_AUDIO_ROUTE: u16 = 0x0104;
-/// i.MX6 -> VIP: Recall stored TAU hardware preset (`[slot_idx]`).
+/// Provisional i.MX6 -> VIP: Recall stored TAU hardware preset (`[slot_idx]`).
 pub const MSG_RADIO_PRESET_RECALL: u16 = 0x0105;
 
-/// VIP -> i.MX6: Live TAU tuner status (`[band, freq_khz_le_u32, flags, rssi_0_100]`).
+/// Provisional VIP -> i.MX6: Live TAU tuner status (`[band, freq_khz_le_u32, flags, rssi_0_100]`).
 pub const MSG_RADIO_STATUS: u16 = 0x0110;
-/// VIP -> i.MX6: TAU seek completed status (`[band, freq_khz_le_u32, flags, rssi_0_100]`).
+/// Provisional VIP -> i.MX6: TAU seek completed status (`[band, freq_khz_le_u32, flags, rssi_0_100]`).
 pub const MSG_RADIO_SEEK_COMPLETE: u16 = 0x0111;
 
 pub const RADIO_FLAG_STEREO: u8 = 1 << 0;
@@ -50,6 +56,14 @@ pub const TDS_FRAME_RDS_GROUP_0A: u8 = 0x01;
 pub const TDS_FRAME_RDS_GROUP_2A: u8 = 0x02;
 /// Consolidated `jciTds` metadata summary packet (PI, PTY, stereo, HD subchannel, PS, RT).
 pub const TDS_FRAME_RDS_SUMMARY: u8 = 0x03;
+/// Hard ceiling on binary `jciTds` payload length (prevents false `0xA5 0x5A 0xFF` stalls).
+pub const TDS_MAX_PAYLOAD: usize = 128;
+/// Hard ceiling on ASCII `$TDS,...*XX\n` line length.
+pub const TDS_MAX_ASCII_LINE: usize = 160;
+/// Hard ceiling on streaming parser buffer bytes (bounds RAM even under hostile fuzz input).
+pub const TDS_MAX_BUF: usize = 1024;
+/// Maximum valid worldwide FM frequency (kHz) accepted by `decode_vip_radio_msg()`.
+pub const FM_VALID_MAX_KHZ: u32 = 108_000;
 
 // ── North American Band Limits & Step Sizes ──────────────────────────────────
 
@@ -201,7 +215,8 @@ impl RadioVipStatus {
     }
 }
 
-/// Decode a `VBS_RADIO` VIP SPI message (`0x0110` / `0x0111`) if recognized.
+/// Decode a provisional `VBS_RADIO` VIP SPI message (`0x0110` / `0x0111`) if recognized
+/// and within valid FM (`87_500..=108_000 kHz`) or AM (`530..=1_710 kHz`) frequency bounds.
 pub fn decode_vip_radio_msg(msg: &VipMessage) -> Option<RadioVipStatus> {
     let seek_complete = match msg.msg_id {
         MSG_RADIO_STATUS => false,
@@ -218,6 +233,13 @@ pub fn decode_vip_radio_msg(msg: &VipMessage) -> Option<RadioVipStatus> {
         msg.payload[3],
         msg.payload[4],
     ]);
+    let freq_valid = match band {
+        TunerBand::Fm => (FM_MIN_KHZ..=FM_VALID_MAX_KHZ).contains(&freq_khz),
+        TunerBand::Am => (AM_MIN_KHZ..=AM_MAX_KHZ).contains(&freq_khz),
+    };
+    if !freq_valid {
+        return None;
+    }
     let flags = msg.payload[5];
     let signal_strength = msg.payload[6].min(100);
     Some(RadioVipStatus {
@@ -238,7 +260,7 @@ fn tds_checksum(bytes: &[u8]) -> u8 {
 }
 
 fn encode_tds_binary(frame_type: u8, payload: &[u8]) -> Vec<u8> {
-    let len = payload.len().min(250);
+    let len = payload.len().min(TDS_MAX_PAYLOAD);
     let mut out = Vec::with_capacity(len + 5);
     out.push(TDS_SYNC_0);
     out.push(TDS_SYNC_1);
@@ -333,6 +355,7 @@ pub struct JciTdsParser {
     rt_buf: [u8; 64],
     rt_ab_flag: Option<bool>,
     rt_len: usize,
+    rt_cr_pos: Option<usize>,
     meta: RdsMetadata,
     pub valid_frames: u64,
     pub bad_frames: u64,
@@ -353,6 +376,7 @@ impl JciTdsParser {
             rt_buf: [b' '; 64],
             rt_ab_flag: None,
             rt_len: 0,
+            rt_cr_pos: None,
             meta: RdsMetadata::default(),
             valid_frames: 0,
             bad_frames: 0,
@@ -366,6 +390,7 @@ impl JciTdsParser {
         self.rt_buf = [b' '; 64];
         self.rt_ab_flag = None;
         self.rt_len = 0;
+        self.rt_cr_pos = None;
         self.meta = RdsMetadata::default();
     }
 
@@ -373,13 +398,35 @@ impl JciTdsParser {
         &self.meta
     }
 
-    /// Feed raw bytes from UART5 RS-485; returns `true` if `metadata()` changed.
+    /// Feed raw bytes from UART5 RS-485 in bounded chunks; returns `true` if `metadata()` changed.
+    ///
+    /// Hardened against RS-485 noise and fuzzing (P0-5):
+    /// - Internal buffer is strictly bounded to `<= TDS_MAX_BUF` (1024 bytes) even for huge slices.
+    /// - Binary `0xA5 0x5A` frames cap `plen <= TDS_MAX_PAYLOAD`, peek and verify checksum BEFORE
+    ///   draining, and drop ONLY 1 byte on checksum failure so valid frames inside the window survive.
+    /// - ASCII `$` frames require exact `$TDS,` prefix and printable bytes so stray `0x24` bytes
+    ///   never stall binary framing.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> bool {
-        if self.buf.len() + bytes.len() > 1024 {
-            self.buf.clear();
+        let mut updated = false;
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            if self.buf.len() >= TDS_MAX_BUF {
+                // Keep the newest tail (`TDS_MAX_BUF / 2`) so partial trailing frames survive.
+                let drop_n = self.buf.len() - (TDS_MAX_BUF / 2);
+                self.buf.drain(..drop_n);
+            }
+            let space = TDS_MAX_BUF - self.buf.len();
+            let take = space.min(bytes.len() - offset);
+            self.buf.extend_from_slice(&bytes[offset..offset + take]);
+            offset += take;
+            if self.drain_available() {
+                updated = true;
+            }
         }
-        self.buf.extend_from_slice(bytes);
+        updated
+    }
 
+    fn drain_available(&mut self) -> bool {
         let mut updated = false;
         loop {
             if self.buf.is_empty() {
@@ -395,40 +442,84 @@ impl JciTdsParser {
                         break;
                     }
                     let plen = self.buf[2] as usize;
+                    if plen > TDS_MAX_PAYLOAD {
+                        // False sync with absurd length -> drop 1 byte and resync immediately!
+                        self.bad_frames += 1;
+                        self.buf.remove(0);
+                        continue;
+                    }
                     let total = plen + 5;
                     if self.buf.len() < total {
                         break;
                     }
-                    let frame: Vec<u8> = self.buf.drain(..total).collect();
-                    let expected = tds_checksum(&frame[2..total - 1]);
-                    if frame[total - 1] == expected {
-                        self.valid_frames += 1;
-                        if self.apply_binary_frame(frame[3], &frame[4..total - 1]) {
-                            updated = true;
-                        }
-                    } else {
+                    // Peek & verify checksum BEFORE draining so valid frames inside a false-sync
+                    // window are never destroyed (P0-5)!
+                    let expected = tds_checksum(&self.buf[2..total - 1]);
+                    if self.buf[total - 1] != expected {
                         self.bad_frames += 1;
+                        self.buf.remove(0);
+                        continue;
+                    }
+                    // Copy payload onto stack (zero heap Vec alloc per frame) and drain exact frame.
+                    let frame_type = self.buf[3];
+                    let mut payload = [0u8; TDS_MAX_PAYLOAD];
+                    payload[..plen].copy_from_slice(&self.buf[4..4 + plen]);
+                    self.buf.drain(..total);
+                    match self.apply_binary_frame(frame_type, &payload[..plen]) {
+                        Ok(changed) => {
+                            self.valid_frames += 1;
+                            if changed {
+                                updated = true;
+                            }
+                        }
+                        Err(()) => {
+                            self.bad_frames += 1;
+                        }
                     }
                     continue;
                 }
             }
 
-            // ASCII diagnostic line: $TDS,...*XX\n
+            // ASCII diagnostic line: must start with exact `$TDS,` prefix and printable ASCII!
             if self.buf[0] == b'$' {
-                if let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
-                    let line_bytes: Vec<u8> = self.buf.drain(..=nl).collect();
-                    if let Ok(line) = std::str::from_utf8(&line_bytes) {
-                        if self.apply_ascii_line(line) {
-                            updated = true;
-                        }
-                    } else {
-                        self.bad_frames += 1;
+                const PREFIX: &[u8] = b"$TDS,";
+                let prefix_check_len = self.buf.len().min(PREFIX.len());
+                if self.buf[..prefix_check_len] == PREFIX[..prefix_check_len] {
+                    if self.buf.len() < PREFIX.len() {
+                        break;
                     }
-                    continue;
-                }
-                // Wait for newline unless buffer grew unreasonably without terminator
-                if self.buf.len() < 256 {
-                    break;
+                    // Scan up to TDS_MAX_ASCII_LINE for '\n', rejecting any binary/non-printable noise.
+                    let scan_limit = self.buf.len().min(TDS_MAX_ASCII_LINE);
+                    let mut nl_pos = None;
+                    let mut invalid_ascii = false;
+                    for (idx, &b) in self.buf[PREFIX.len()..scan_limit].iter().enumerate() {
+                        if b == b'\n' {
+                            nl_pos = Some(PREFIX.len() + idx);
+                            break;
+                        }
+                        if !(0x20..=0x7e).contains(&b) && b != b'\r' {
+                            invalid_ascii = true;
+                            break;
+                        }
+                    }
+                    if let Some(nl) = nl_pos {
+                        let line_len = nl + 1;
+                        let mut line_buf = [0u8; TDS_MAX_ASCII_LINE];
+                        line_buf[..line_len].copy_from_slice(&self.buf[..line_len]);
+                        self.buf.drain(..line_len);
+                        if let Ok(line) = std::str::from_utf8(&line_buf[..line_len]) {
+                            if self.apply_ascii_line(line) {
+                                updated = true;
+                            }
+                        } else {
+                            self.bad_frames += 1;
+                        }
+                        continue;
+                    }
+                    if !invalid_ascii && self.buf.len() < TDS_MAX_ASCII_LINE {
+                        break;
+                    }
+                    self.bad_frames += 1;
                 }
             }
 
@@ -438,12 +529,11 @@ impl JciTdsParser {
         updated
     }
 
-    fn apply_binary_frame(&mut self, frame_type: u8, payload: &[u8]) -> bool {
+    fn apply_binary_frame(&mut self, frame_type: u8, payload: &[u8]) -> Result<bool, ()> {
         match frame_type {
             TDS_FRAME_RDS_GROUP_0A => {
                 if payload.len() < 6 {
-                    self.bad_frames += 1;
-                    return false;
+                    return Err(());
                 }
                 let pi = u16::from_le_bytes([payload[0], payload[1]]);
                 let pty_flags = payload[2];
@@ -468,19 +558,18 @@ impl JciTdsParser {
                 next.ta = ta;
                 next.stereo = stereo;
                 if self.ps_mask == 0x0f {
-                    let ps = String::from_utf8_lossy(&self.ps_buf).trim().to_string();
-                    if !ps.is_empty() {
-                        next.ps_name = Some(ps);
+                    let ps = sanitize_rds_str(&self.ps_buf);
+                    if ps.is_some() {
+                        next.ps_name = ps;
                     }
                 }
                 let changed = next != self.meta;
                 self.meta = next;
-                changed
+                Ok(changed)
             }
             TDS_FRAME_RDS_GROUP_2A => {
                 if payload.len() < 6 {
-                    self.bad_frames += 1;
-                    return false;
+                    return Err(());
                 }
                 let ab = payload[0] != 0;
                 let seg = (payload[1] & 0x0f) as usize;
@@ -488,11 +577,16 @@ impl JciTdsParser {
                     self.rt_ab_flag = Some(ab);
                     self.rt_buf = [b' '; 64];
                     self.rt_len = 0;
+                    self.rt_cr_pos = None;
                 }
                 let base = seg * 4;
                 for (i, &ch) in payload[2..6].iter().enumerate() {
                     if ch == 0x0d {
-                        self.rt_len = base + i;
+                        let pos = base + i;
+                        self.rt_cr_pos = Some(match self.rt_cr_pos {
+                            Some(prev) => prev.min(pos),
+                            None => pos,
+                        });
                         break;
                     }
                     self.rt_buf[base + i] = sanitize_rds_char(ch);
@@ -500,17 +594,17 @@ impl JciTdsParser {
                         self.rt_len = base + i + 1;
                     }
                 }
-                let slice = &self.rt_buf[..self.rt_len.min(64)];
-                let rt = String::from_utf8_lossy(slice).trim().to_string();
-                let new_rt = if rt.is_empty() { None } else { Some(rt) };
+                // P1-7: always cap RadioText at the explicit CR terminator position (if seen),
+                // preventing out-of-order segments beyond CR from leaking stale trailing chars!
+                let effective_len = self.rt_cr_pos.unwrap_or(self.rt_len).min(64);
+                let new_rt = sanitize_rds_str(&self.rt_buf[..effective_len]);
                 let changed = self.meta.radio_text != new_rt;
                 self.meta.radio_text = new_rt;
-                changed
+                Ok(changed)
             }
             TDS_FRAME_RDS_SUMMARY => {
                 if payload.len() < 6 {
-                    self.bad_frames += 1;
-                    return false;
+                    return Err(());
                 }
                 let pi = u16::from_le_bytes([payload[0], payload[1]]);
                 let pty_flags = payload[2];
@@ -518,23 +612,19 @@ impl JciTdsParser {
                 let hd = payload[3];
                 let ps_len = payload[4] as usize;
                 if payload.len() < 6 + ps_len {
-                    self.bad_frames += 1;
-                    return false;
+                    return Err(());
                 }
                 let ps_raw = &payload[5..5 + ps_len];
                 let rt_len = payload[5 + ps_len] as usize;
                 if payload.len() < 6 + ps_len + rt_len {
-                    self.bad_frames += 1;
-                    return false;
+                    return Err(());
                 }
                 let rt_raw = &payload[6 + ps_len..6 + ps_len + rt_len];
 
-                let ps = String::from_utf8_lossy(ps_raw).trim().to_string();
-                let rt = String::from_utf8_lossy(rt_raw).trim().to_string();
                 let next = RdsMetadata {
                     pi_code: if pi != 0 { Some(pi) } else { None },
-                    ps_name: if ps.is_empty() { None } else { Some(ps) },
-                    radio_text: if rt.is_empty() { None } else { Some(rt) },
+                    ps_name: sanitize_rds_str(ps_raw),
+                    radio_text: sanitize_rds_str(rt_raw),
                     pty_code: pty,
                     pty_label: if pty == 0 {
                         None
@@ -548,12 +638,9 @@ impl JciTdsParser {
                 };
                 let changed = next != self.meta;
                 self.meta = next;
-                changed
+                Ok(changed)
             }
-            _ => {
-                self.bad_frames += 1;
-                false
-            }
+            _ => Err(()),
         }
     }
 
@@ -586,8 +673,8 @@ impl JciTdsParser {
         for kv in parts {
             if let Some((k, v)) = kv.split_once('=') {
                 match k {
-                    "PS" => next.ps_name = Some(v.trim().to_string()),
-                    "RT" => next.radio_text = Some(v.trim().to_string()),
+                    "PS" => next.ps_name = sanitize_rds_str(v.as_bytes()),
+                    "RT" => next.radio_text = sanitize_rds_str(v.as_bytes()),
                     "PTY" => {
                         if let Ok(code) = v.parse::<u8>() {
                             let c = code & 0x1f;
@@ -627,6 +714,19 @@ fn sanitize_rds_char(b: u8) -> u8 {
         b
     } else {
         b' '
+    }
+}
+
+fn sanitize_rds_str(raw: &[u8]) -> Option<String> {
+    let clean: String = raw
+        .iter()
+        .map(|&b| sanitize_rds_char(b) as char)
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -863,7 +963,14 @@ impl Default for FmTunerController {
 }
 
 impl FmTunerController {
+    /// Construct a tuner controller pre-populated with bench/simulator presets.
+    /// Production builds that load user presets from persistent storage should use
+    /// [`Self::with_presets`].
     pub fn new() -> Self {
+        Self::with_bench_presets()
+    }
+
+    pub fn with_bench_presets() -> Self {
         let presets = DEFAULT_BENCH_STATIONS
             .iter()
             .map(|s| TunerPreset {
@@ -872,14 +979,24 @@ impl FmTunerController {
                 label: Some(s.ps_name.trim().to_string()),
             })
             .collect();
+        Self::with_presets(presets)
+    }
+
+    /// Construct a tuner controller with an explicit preset table (pass `Vec::new()` for empty).
+    pub fn with_presets(presets: Vec<TunerPreset>) -> Self {
+        let (band, freq_khz, active_preset) = if let Some(first) = presets.first() {
+            (first.band, clamp_band_freq_khz(first.band, first.freq_khz), Some(0))
+        } else {
+            (TunerBand::Fm, 89_900, None)
+        };
         Self {
-            band: TunerBand::Fm,
-            freq_khz: 89_900,
+            band,
+            freq_khz,
             stereo: false,
             signal_strength: 0,
             seeking: false,
             presets,
-            active_preset: Some(0),
+            active_preset,
             rds_parser: JciTdsParser::new(),
         }
     }
@@ -1049,12 +1166,16 @@ impl FmTunerController {
 }
 
 /// Linux UART5 (`/dev/ttymxc4`) RS-485 reader for live Mazda `jciTds` RDS/RBDS frames.
+///
+/// Hardware prerequisites (tracked in Issue #4):
+/// - `&uart5` (`/dev/ttymxc4`) must be enabled in `board/mazda-gen1/imx6q-mazda-cmu.dts`.
+/// - `DO_RS485_BUF_EN` direction-enable GPIO must be configured for receive mode before reads.
 #[cfg(target_os = "linux")]
 pub mod linux {
     use super::RS485_UART_DEV;
     use greenlight_hal::HalError;
     use std::fs::{File, OpenOptions};
-    use std::io::Read;
+    use std::io::{ErrorKind, Read};
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
@@ -1093,10 +1214,12 @@ pub mod linux {
         }
 
         /// Non-blocking read of pending RS-485 bytes into `dst`.
-        pub fn read_available(&mut self, dst: &mut [u8]) -> usize {
+        /// Returns `Ok(0)` on `WouldBlock`; surfaces real I/O errors (`EBADF`, `EIO`, etc.).
+        pub fn read_available(&mut self, dst: &mut [u8]) -> Result<usize, HalError> {
             match self.file.read(dst) {
-                Ok(n) => n,
-                Err(_) => 0,
+                Ok(n) => Ok(n),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(0),
+                Err(e) => Err(HalError(format!("RS-485 read error: {e}"))),
             }
         }
     }
@@ -1227,5 +1350,110 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn p0_4_vip_radio_bounds_and_default_rx_gate() {
+        // Out-of-range frequencies (0 kHz, 4 GHz) must be rejected by decode_vip_radio_msg!
+        let bad_fm_zero = VipMessage {
+            msg_id: MSG_RADIO_STATUS,
+            payload: vec![0, 0, 0, 0, 0, RADIO_FLAG_STEREO, 80],
+        };
+        assert!(decode_vip_radio_msg(&bad_fm_zero).is_none());
+
+        let bad_fm_huge = VipMessage {
+            msg_id: MSG_RADIO_STATUS,
+            payload: vec![0, 0x00, 0x08, 0xAF, 0x2F, RADIO_FLAG_STEREO, 80],
+        };
+        assert!(decode_vip_radio_msg(&bad_fm_huge).is_none());
+
+        let bad_am = VipMessage {
+            msg_id: MSG_RADIO_STATUS,
+            payload: vec![1, 0x00, 0x00, 0x01, 0x00, 0, 50], // 65536 kHz out of AM range
+        };
+        assert!(decode_vip_radio_msg(&bad_am).is_none());
+
+        // VipLinkState ignores provisional 0x0110/0x0111 by default, and decodes only on opt-in!
+        let valid_status = RadioVipStatus {
+            band: TunerBand::Fm,
+            freq_khz: 91_500,
+            stereo: true,
+            rds_locked: true,
+            seeking: false,
+            seek_complete: false,
+            signal_strength: 90,
+        };
+        let wire = valid_status.to_vip_message().encode();
+        let mut link = crate::vip::VipLinkState::new();
+        assert!(!link.is_vip_radio_rx_enabled());
+        let (_, evs_gated) = link.on_rx_frame(&wire, false);
+        assert!(evs_gated.is_empty());
+
+        link.set_vip_radio_rx_enabled(true);
+        let (_, evs_opt_in) = link.on_rx_frame(&wire, false);
+        assert!(matches!(
+            evs_opt_in.as_slice(),
+            [CarEvent::Tuner(TunerEvent::Tuned {
+                freq_khz: 91_500,
+                ..
+            })]
+        ));
+    }
+
+    #[test]
+    fn p0_5_jcitds_false_sync_stray_dollar_and_huge_fuzz_never_drop_valid_frames() {
+        let sim = BenchRdsSimulator::new();
+        let mut parser = JciTdsParser::new();
+
+        // 1. False binary sync with plen=255 + false binary sync with bad checksum (plen=40)
+        //    + stray '$' byte IMMEDIATELY followed by legitimate WORT frames!
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&[TDS_SYNC_0, TDS_SYNC_1, 255, 0x01, 0x99]);
+        stream.extend_from_slice(&[TDS_SYNC_0, TDS_SYNC_1, 40, 0x01, 0x11, 0x22]);
+        stream.push(b'$');
+        stream.extend_from_slice(&sim.generate_jcitds_bytes(89_900, 0));
+
+        assert!(parser.feed_bytes(&stream));
+        assert_eq!(parser.metadata().ps_name.as_deref(), Some("WORT"));
+        assert_eq!(
+            parser.metadata().radio_text.as_deref(),
+            Some("Miles Davis - So What")
+        );
+
+        // 2. Hostile 4 KiB noise chunk followed by valid frame stays strictly bounded <= TDS_MAX_BUF!
+        let mut fuzz = vec![0x55u8; 4096];
+        fuzz.extend_from_slice(&sim.generate_jcitds_bytes(91_500, 0));
+        parser.reset_station();
+        assert!(parser.feed_bytes(&fuzz));
+        assert!(parser.buf.len() <= TDS_MAX_BUF);
+        assert_eq!(parser.metadata().ps_name.as_deref(), Some("WERN-FM"));
+    }
+
+    #[test]
+    fn p1_7_valid_frame_accounting_cr_terminator_and_empty_ascii_sanitization() {
+        let mut parser = JciTdsParser::new();
+
+        // 1. Checksummed binary frame with truncated payload increments bad_frames ONLY (never valid_frames).
+        let truncated = encode_tds_binary(TDS_FRAME_RDS_GROUP_0A, &[0x01, 0x02]);
+        assert!(!parser.feed_bytes(&truncated));
+        assert_eq!(parser.valid_frames, 0);
+        assert_eq!(parser.bad_frames, 1);
+
+        // 2. Group 2A CR terminator at segment 2 must NOT be clobbered by out-of-order segment 4!
+        let mut g2 = Vec::new();
+        g2.extend_from_slice(&encode_tds_group_2a(false, 0, *b"Hell"));
+        g2.extend_from_slice(&encode_tds_group_2a(false, 1, *b"o Wo"));
+        g2.extend_from_slice(&encode_tds_group_2a(false, 2, [b'r', b'l', 0x0d, b'X']));
+        g2.extend_from_slice(&encode_tds_group_2a(false, 4, *b"JUNK"));
+        assert!(parser.feed_bytes(&g2));
+        assert_eq!(parser.metadata().radio_text.as_deref(), Some("Hello Worl"));
+
+        // 3. Empty ASCII PS= and RT= normalize to None (never Some("")), and control chars are sanitized.
+        let body = "TDS,PS=,RT=   ,PTY=0,ST=0";
+        let xor = body.bytes().fold(0u8, |a, b| a ^ b);
+        let empty_line = format!("${body}*{xor:02X}\n");
+        let _ = parser.feed_bytes(empty_line.as_bytes());
+        assert_eq!(parser.metadata().ps_name, None);
+        assert_eq!(parser.metadata().radio_text, None);
     }
 }
