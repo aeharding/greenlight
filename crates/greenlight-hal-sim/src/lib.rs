@@ -248,6 +248,10 @@ impl SimHal {
         }
     }
 
+    pub fn set_battery_voltage_mv(&mut self, voltage_mv: u32) {
+        self.inject(CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv }));
+    }
+
     pub fn set_illumination(&mut self, night_mode: bool, dimmer_level: u8) {
         self.night_mode = night_mode;
         self.inject(CarEvent::Vehicle(VehicleEvent::IlluminationChanged {

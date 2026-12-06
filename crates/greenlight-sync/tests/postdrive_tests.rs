@@ -1,21 +1,25 @@
 //! Exhaustive unit & integration tests for `greenlight-sync` (Issue #4, Milestones 1 & 2,
 //! including full audit remediation regressions for all 5 P0s, 7 P1s, and 8 P2s).
 
-use greenlight_hal::{DisplayCommand, PowerCommand};
+use greenlight_hal::{
+    CameraEvent, CarEvent, DisplayCommand, InputEvent, PowerCommand, PowerEvent, ReverseSource,
+    RotaryId, ShutdownReason,
+};
 use greenlight_sync::{
-    ABSOLUTE_MAX_HOLD_MS, AtodCalibration, BootSlot, ByteOrder, CryptoError,
-    DEFAULT_RESTORE_BRIGHTNESS, DEFAULT_WPA_CONF_PATH, Ed25519PublicKey, Ed25519Signature,
-    Ed25519SigningKey, HomeWifiProfile, LOW_VOLTAGE_HYSTERESIS_MV, MAX_ATOD_STALE_TIMEOUT_MS,
-    MAX_LOW_VOLTAGE_DEBOUNCE, MAX_MANIFEST_ENVELOPE_BYTES, MAX_STORAGE_QUIESCE_WAIT_MS,
-    MAX_TEARDOWN_TIMEOUT_MS, MAZDA_GEN1_BOARD_ID, MIN_ATOD_STALE_TIMEOUT_MS,
-    MIN_RESTORE_BRIGHTNESS, MSG_VIP_ATOD_0081, MSG_VIP_ATOD_0083, MockOtaTransport,
-    MockWifiPlatform, OTA_SCHEMA_V1, OtaAsset, OtaAssetKind, OtaError, OtaManifest,
+    ABSOLUTE_MAX_HOLD_MS, BatteryTelemetryMode, BootSlot, CryptoError, CurlOtaConfig,
+    CurlOtaTransport, DEFAULT_RESTORE_BRIGHTNESS, DEFAULT_WPA_CONF_PATH, Ed25519PublicKey,
+    Ed25519Signature, Ed25519SigningKey, HomeWifiProfile, LOW_VOLTAGE_HYSTERESIS_MV,
+    MAX_ATOD_STALE_TIMEOUT_MS, MAX_CURL_CONNECT_TIMEOUT_SECS, MAX_CURL_MAX_REDIRS,
+    MAX_CURL_MAX_TIME_SECS, MAX_LOW_VOLTAGE_DEBOUNCE, MAX_MANIFEST_ENVELOPE_BYTES,
+    MAX_PLAUSIBLE_BATTERY_MV, MAX_STORAGE_QUIESCE_WAIT_MS, MAX_TEARDOWN_TIMEOUT_MS,
+    MAZDA_GEN1_BOARD_ID, MIN_ATOD_STALE_TIMEOUT_MS, MIN_RESTORE_BRIGHTNESS, MockOtaTransport,
+    MockWifiPlatform, OTA_SCHEMA_V1, OtaAsset, OtaAssetKind, OtaError, OtaManifest, OtaTransport,
     OtaVerifyPolicy, PostDriveController, PostDrivePolicy, PostDriveState, PowerHoldAction,
-    PowerHoldEvent, SampleWidth, Sha256, Sha512, SignedOtaEnvelope, StaLease, TrustedKeyring,
+    PowerHoldEvent, Sha256, Sha512, SignedOtaEnvelope, StaLease, TrustedKeyring,
     UNCALIBRATED_MAX_HOLD_MS, WifiError, WifiOp, WifiPlatform, WifiStaController, YieldReason,
-    commit_staged_release_to_cmuboot, decode_atod_frame, ensure_secure_dir,
-    remove_wpa_config_secure, stage_verified_release_in_ram, validate_https_url,
-    verify_signed_envelope, write_wpa_config_secure,
+    commit_staged_release_to_cmuboot, ensure_secure_dir, remove_wpa_config_secure,
+    stage_verified_release_in_ram, validate_https_url, verify_signed_envelope,
+    write_wpa_config_secure,
 };
 use std::fs;
 use std::io::{Cursor, Write};
@@ -216,124 +220,147 @@ fn ed25519_p0_1_rejects_small_order_public_keys_and_r_points() {
     }
 }
 
-// ── 2. VIP ATOD (0x0081 / 0x0083) Calibration, Decoding & P1-1/P2-3 Bounds ──
+// ── 2. Layer-2 HAL Event Bridge (`greenlight-hal::CarEvent` -> PostDriveController) ──
 
 #[test]
-fn atod_two_point_calibration_decodes_dps150_and_rejects_faults() {
-    // Example 10-bit ADC linear scaling: 11.500 V -> raw 652, 14.200 V -> raw 805 (~17.647 mV/LSB)
-    let cal = AtodCalibration::from_two_points(
-        MSG_VIP_ATOD_0081,
-        2,
-        SampleWidth::U16(ByteOrder::LittleEndian),
-        652,
-        11_500,
-        805,
-        14_200,
-    )
-    .unwrap();
-    assert!(cal.is_calibrated());
-
-    assert!((cal.raw_to_mv(652).unwrap() as i32 - 11_500).abs() <= 5);
-    assert!((cal.raw_to_mv(805).unwrap() as i32 - 14_200).abs() <= 5);
-    let mid_mv = cal.raw_to_mv(714).unwrap();
-    assert!((mid_mv as i32 - 12_594).abs() <= 15);
-
-    // P1-1: Pegged 0xFFFF ADC fault (> 20_000 mV) returns None instead of clamping to 30,000 mV!
-    assert_eq!(cal.raw_to_mv(0xffff), None);
-    let fault_payload = [0x00, 0x01, 0xff, 0xff];
-    let fault_reading = decode_atod_frame(MSG_VIP_ATOD_0081, &fault_payload, &cal).unwrap();
-    assert_eq!(fault_reading.raw_adc, 0xffff);
-    assert_eq!(fault_reading.voltage_mv, None);
-
-    // P1-1: Negative decoded voltage returns None
-    let neg_cal = AtodCalibration::Linear {
-        msg_id: MSG_VIP_ATOD_0081,
-        byte_offset: 0,
-        width: SampleWidth::U16(ByteOrder::LittleEndian),
-        scale_uv_per_lsb: 10_000,
-        offset_mv: -5_000,
-    };
-    assert_eq!(neg_cal.raw_to_mv(0), None);
-
-    // P1-1: Zero scale rejected
-    let zero_scale = AtodCalibration::Linear {
-        msg_id: MSG_VIP_ATOD_0081,
-        byte_offset: 0,
-        width: SampleWidth::U16(ByteOrder::LittleEndian),
-        scale_uv_per_lsb: 0,
-        offset_mv: 12_500,
-    };
-    assert!(!zero_scale.is_calibrated());
-    assert_eq!(zero_scale.raw_to_mv(500), None);
-
-    // P1-1: byte_offset = usize::MAX does not panic/overflow
-    let overflow_cal = AtodCalibration::Linear {
-        msg_id: MSG_VIP_ATOD_0081,
-        byte_offset: usize::MAX,
-        width: SampleWidth::U16(ByteOrder::LittleEndian),
-        scale_uv_per_lsb: 17_650,
-        offset_mv: 0,
-    };
+fn power_hold_consumes_layer2_hal_events_and_rejects_implausible_battery_voltage() {
+    // 1. PowerHoldEvent::from_hal_event maps vehicle-agnostic HAL events cleanly
     assert_eq!(
-        decode_atod_frame(MSG_VIP_ATOD_0081, &[0x01, 0x02, 0x03, 0x04], &overflow_cal),
+        PowerHoldEvent::from_hal_event(&CarEvent::Power(PowerEvent::AccChanged { on: false })),
+        Some(PowerHoldEvent::AccChanged { on: false })
+    );
+    assert_eq!(
+        PowerHoldEvent::from_hal_event(&CarEvent::Power(PowerEvent::BatteryVoltageMv {
+            voltage_mv: 12_450
+        })),
+        Some(PowerHoldEvent::BatteryVoltageMv { voltage_mv: 12_450 })
+    );
+    assert_eq!(
+        PowerHoldEvent::from_hal_event(&CarEvent::Power(PowerEvent::ShutdownRequested {
+            reason: ShutdownReason::LowVoltage,
+            deadline_ms: 500,
+        })),
+        Some(PowerHoldEvent::VipSafeShutdown)
+    );
+    assert_eq!(
+        PowerHoldEvent::from_hal_event(&CarEvent::Camera(CameraEvent::ReverseChanged {
+            engaged: true,
+            source: ReverseSource::Gpio,
+        })),
+        Some(PowerHoldEvent::ReverseChanged { engaged: true })
+    );
+    // Unrelated HAL events (e.g. rotary input) are ignored cleanly
+    assert_eq!(
+        PowerHoldEvent::from_hal_event(&CarEvent::Input(InputEvent::Rotary {
+            id: RotaryId::Commander,
+            delta: 1,
+        })),
+        None
+    );
+    // Implausible / pegged ADC reading (> MAX_PLAUSIBLE_BATTERY_MV) fails closed!
+    assert_eq!(
+        PowerHoldEvent::from_hal_event(&CarEvent::Power(PowerEvent::BatteryVoltageMv {
+            voltage_mv: MAX_PLAUSIBLE_BATTERY_MV + 1
+        })),
+        None
+    );
+    assert_eq!(
+        PowerHoldEvent::from_hal_event(&CarEvent::Power(PowerEvent::BatteryVoltageMv {
+            voltage_mv: 65_535
+        })),
         None
     );
 
-    // P2-3: Reject non-ATOD msg_id and U8 raw_high > 255
+    // 2. End-to-end Layer-2 HAL event consumption through PostDriveController::on_hal_event
+    let mut ctrl = PostDriveController::new(PostDrivePolicy::default(), BatteryTelemetryMode::Calibrated);
+    assert_eq!(ctrl.telemetry_mode(), BatteryTelemetryMode::Calibrated);
+
+    let a1 = ctrl.on_hal_event(1_000, &CarEvent::Power(PowerEvent::AccChanged { on: false }));
+    assert!(a1.contains(&PowerHoldAction::QuiesceRemovableStorage { deadline_ms: 250 }));
+    ctrl.on_event(1_050, PowerHoldEvent::RemovableStorageQuiesced);
+    assert!(matches!(ctrl.state(), PostDriveState::HoldingForSync { .. }));
+
+    // Single low-voltage HAL reading increments streak to 1
     assert!(
-        AtodCalibration::from_two_points(
-            0x0043,
-            0,
-            SampleWidth::U16(ByteOrder::LittleEndian),
-            650,
-            11_500,
-            800,
-            14_200,
+        ctrl.on_hal_event(
+            2_000,
+            &CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 11_800 })
         )
-        .is_err()
+        .is_empty()
+    );
+    // Implausible 65_535 mV reading via BOTH on_hal_event AND direct on_event MUST NOT reset
+    // low_voltage_streak or refresh last_atod_ms!
+    assert!(
+        ctrl.on_hal_event(
+            10_000,
+            &CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 65_535 })
+        )
+        .is_empty()
     );
     assert!(
-        AtodCalibration::from_two_points(
-            MSG_VIP_ATOD_0081,
-            0,
-            SampleWidth::U8,
-            100,
-            11_500,
-            300,
-            14_200,
-        )
-        .is_err()
+        ctrl.on_event(10_500, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 65_535 })
+            .is_empty()
     );
+    // Second genuine low-voltage HAL sample triggers immediate teardown (proving streak survived!)
+    let lv = ctrl.on_hal_event(
+        11_000,
+        &CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 11_820 }),
+    );
+    assert_eq!(lv, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
+    assert!(matches!(
+        ctrl.state(),
+        PostDriveState::TearingDown {
+            reason: YieldReason::LowBatteryVoltage {
+                voltage_mv: 11_820,
+                cutoff_mv: 11_900,
+            },
+            ..
+        }
+    ));
 
-    // Normal decode from raw VIP SPI payload at byte offset 2 (LE u16)
-    let payload = [0x00, 0x01, (714u16 & 0xff) as u8, (714u16 >> 8) as u8];
-    let reading = decode_atod_frame(MSG_VIP_ATOD_0081, &payload, &cal).unwrap();
-    assert_eq!(reading.raw_adc, 714);
-    assert_eq!(reading.voltage_mv, Some(mid_mv));
+    // HAL ShutdownRequested immediately drops power hold from TearingDown
+    let sd = ctrl.on_hal_event(
+        11_200,
+        &CarEvent::Power(PowerEvent::ShutdownRequested {
+            reason: ShutdownReason::LowVoltage,
+            deadline_ms: 0,
+        }),
+    );
+    assert!(sd.contains(&PowerHoldAction::Power(PowerCommand::SignalPowerdownReady)));
+    assert!(matches!(
+        ctrl.state(),
+        PostDriveState::Sleeping {
+            reason: YieldReason::VipSafeShutdown
+        }
+    ));
 
-    // Wrong MsgID ignored when calibrated to 0x0081
-    assert!(decode_atod_frame(MSG_VIP_ATOD_0083, &payload, &cal).is_none());
-
-    // Uncalibrated mode logs raw ADC without guessing mV
-    let uncal = decode_atod_frame(MSG_VIP_ATOD_0083, &[0x2a, 0x02], &AtodCalibration::Uncalibrated)
-        .unwrap();
-    assert_eq!(uncal.raw_adc, 0x022a);
-    assert_eq!(uncal.voltage_mv, None);
+    // Verify implausible direct reading ALSO cannot refresh stale-telemetry timer!
+    let mut ctrl_stale =
+        PostDriveController::new(PostDrivePolicy::default(), BatteryTelemetryMode::Calibrated);
+    ctrl_stale.on_hal_event(0, &CarEvent::Power(PowerEvent::AccChanged { on: false }));
+    ctrl_stale.on_event(100, PowerHoldEvent::RemovableStorageQuiesced);
+    // Feed bogus 65_535 mV at t = 10_000 ms (should be ignored!)
+    assert!(
+        ctrl_stale
+            .on_event(10_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 65_535 })
+            .is_empty()
+    );
+    // At t = 15_200 ms (> 15_000 ms since 100 ms), stale guard MUST still trigger!
+    let stale = ctrl_stale.on_event(15_200, PowerHoldEvent::Tick);
+    assert_eq!(stale, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
+    assert!(matches!(
+        ctrl_stale.state(),
+        PostDriveState::TearingDown {
+            reason: YieldReason::AtodTelemetryStale { .. },
+            ..
+        }
+    ));
 }
 
-// ── 3. Bounded Post-Drive VIP Power-Hold FSM (+ P0-5 & P1-1 Regressions) ────
+// ── 3. Bounded Post-Drive Power-Hold FSM (+ P0-5 & P1-1 Regressions) ────
 
-fn sample_calibrated_atod() -> AtodCalibration {
-    AtodCalibration::from_two_points(
-        MSG_VIP_ATOD_0081,
-        0,
-        SampleWidth::U16(ByteOrder::LittleEndian),
-        650,
-        11_500,
-        800,
-        14_200,
-    )
-    .unwrap()
+fn sample_calibrated_atod() -> BatteryTelemetryMode {
+    BatteryTelemetryMode::Calibrated
 }
 
 #[test]
@@ -389,15 +416,15 @@ fn power_hold_enforces_wall_clock_ceiling_uncalibrated_cap_and_hysteresis_cutoff
         ..PostDrivePolicy::default()
     };
     assert_eq!(
-        uncal_policy.effective_max_hold_ms(&AtodCalibration::Uncalibrated),
+        uncal_policy.effective_max_hold_ms(BatteryTelemetryMode::Uncalibrated),
         UNCALIBRATED_MAX_HOLD_MS
     );
     assert_eq!(
-        uncal_policy.effective_max_hold_ms(&sample_calibrated_atod()),
+        uncal_policy.effective_max_hold_ms(sample_calibrated_atod()),
         ABSOLUTE_MAX_HOLD_MS
     );
 
-    let mut ctrl = PostDriveController::new(uncal_policy, AtodCalibration::Uncalibrated);
+    let mut ctrl = PostDriveController::new(uncal_policy, BatteryTelemetryMode::Uncalibrated);
     ctrl.on_event(0, PowerHoldEvent::AccChanged { on: false });
     ctrl.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
     assert!(ctrl.on_event(44_999, PowerHoldEvent::Tick).is_empty());
@@ -1526,33 +1553,231 @@ fn cli_seed_file_stdin_atomic_out_verify_clock_and_atod_calibrate_flags() {
     assert!(ver_out.status.success());
     assert!(String::from_utf8_lossy(&ver_out.stdout).contains("VERIFY_OK"));
 
-    // P1-6: atod-calibrate CLI with --msg-id, --byte-offset, --width
-    let cal_out = Command::new(bin)
-        .args([
-            "atod-calibrate",
-            "--msg-id",
-            "0x0083",
-            "--byte-offset",
-            "4",
-            "--width",
-            "u16be",
-            "--raw-low",
-            "652",
-            "--mv-low",
-            "11500",
-            "--raw-high",
-            "805",
-            "--mv-high",
-            "14200",
-            "--check-raw",
-            "714",
-        ])
+    // Layer-2 CLI cleanly points legacy `atod-calibrate` callers to Layer-1 `greenlight-mazda-atod`
+    let moved_out = Command::new(bin)
+        .args(["atod-calibrate"])
         .output()
         .unwrap();
-    assert!(cal_out.status.success());
-    let cal_stdout = String::from_utf8_lossy(&cal_out.stdout);
-    assert!(cal_stdout.contains("\"msg_id\": 131")); // 0x0083 = 131
-    assert!(cal_stdout.contains("\"byte_offset\": 4"));
-    assert!(cal_stdout.contains("\"BigEndian\""));
-    assert!(cal_stdout.contains("check raw=714"));
+    assert!(!moved_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&moved_out.stderr).contains("greenlight-mazda-atod")
+    );
+}
+
+// ── 7. Production Hardened Linux HTTPS CurlOtaTransport (Issue #4, Milestone 3) ──
+
+fn write_exec_script(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_validation() {
+    let dir = TempDir::new("curl-ota");
+    let ca_bundle = dir.path().join("ca-certificates.crt");
+    fs::write(&ca_bundle, "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n").unwrap();
+
+    // 1. Verify exact hardened argv vector + timeout/redir clamping + `--` before URL
+    let cfg = CurlOtaConfig::new(&ca_bundle)
+        .with_interface("wlan0")
+        .with_timeouts(999, 999)
+        .with_max_redirs(99);
+    let tr = CurlOtaTransport::new(cfg);
+    let url = "https://ota.example.com/releases/v2/manifest.json";
+    let args = tr.build_curl_args(url, 65_536).unwrap();
+
+    assert_eq!(args[0], "-q", "-q must be argv[0] to disable ~/.curlrc");
+    assert!(args.contains(&"--silent".to_string()));
+    assert!(args.contains(&"--show-error".to_string()));
+    assert!(args.contains(&"--fail".to_string()));
+    assert!(args.contains(&"--globoff".to_string()));
+    assert!(args.contains(&"--tlsv1.2".to_string()));
+    assert!(args.contains(&"--location".to_string()));
+
+    let assert_flag_val = |flag: &str, expected: &str| {
+        let pos = args
+            .iter()
+            .position(|a| a == flag)
+            .unwrap_or_else(|| panic!("missing flag {flag} in {args:?}"));
+        assert_eq!(args[pos + 1], expected, "wrong value for {flag}");
+    };
+    assert_flag_val("--cacert", ca_bundle.to_str().unwrap());
+    assert_flag_val("--proto", "=https");
+    assert_flag_val("--proto-redir", "=https");
+    assert_flag_val("--max-filesize", "65536");
+    assert_flag_val("--connect-timeout", &MAX_CURL_CONNECT_TIMEOUT_SECS.to_string());
+    assert_flag_val("--max-time", &MAX_CURL_MAX_TIME_SECS.to_string());
+    assert_flag_val("--max-redirs", &MAX_CURL_MAX_REDIRS.to_string());
+    assert_flag_val("--interface", "wlan0");
+    assert_eq!(args[args.len() - 2], "--");
+    assert_eq!(args[args.len() - 1], url);
+
+    // max_redirs = 0 omits --location while preserving --proto-redir =https
+    let no_redir_tr = CurlOtaTransport::new(CurlOtaConfig::new(&ca_bundle).with_max_redirs(0));
+    let no_redir_args = no_redir_tr.build_curl_args(url, 0).unwrap();
+    assert!(!no_redir_args.contains(&"--location".to_string()));
+    assert!(no_redir_args.contains(&"--proto-redir".to_string()));
+    // `--max-filesize` never passes `0` (older libcurl treats 0 as unlimited)
+    let mf_idx = no_redir_args.iter().position(|a| a == "--max-filesize").unwrap();
+    assert_eq!(no_redir_args[mf_idx + 1], "1");
+
+    // 2. Fail-closed pre-spawn rejections: non-HTTPS URL, missing/empty/relative/symlink CA, bad iface
+    assert!(matches!(
+        tr.build_curl_args("http://ota.example.com/a", 1024),
+        Err(OtaError::InsecureUrl(_))
+    ));
+    assert!(matches!(
+        tr.build_curl_args("file:///etc/passwd", 1024),
+        Err(OtaError::InsecureUrl(_))
+    ));
+
+    let missing_ca = dir.path().join("nope.crt");
+    assert!(matches!(
+        CurlOtaTransport::new(CurlOtaConfig::new(&missing_ca)).build_curl_args(url, 1024),
+        Err(OtaError::Transport(_))
+    ));
+
+    let empty_ca = dir.path().join("empty.crt");
+    fs::write(&empty_ca, b"").unwrap();
+    assert!(matches!(
+        CurlOtaTransport::new(CurlOtaConfig::new(&empty_ca)).build_curl_args(url, 1024),
+        Err(OtaError::Transport(_))
+    ));
+
+    let sym_ca = dir.path().join("ca-symlink.crt");
+    symlink(&ca_bundle, &sym_ca).unwrap();
+    assert!(matches!(
+        CurlOtaTransport::new(CurlOtaConfig::new(&sym_ca)).build_curl_args(url, 1024),
+        Err(OtaError::Transport(_))
+    ));
+
+    assert!(matches!(
+        CurlOtaTransport::new(CurlOtaConfig::new("relative/ca.crt")).build_curl_args(url, 1024),
+        Err(OtaError::Transport(_))
+    ));
+
+    for bad_iface in ["", "-k", "wlan0\n", "123eth", "interface_name_way_too_long"] {
+        assert!(
+            CurlOtaTransport::new(CurlOtaConfig::new(&ca_bundle).with_interface(bad_iface))
+                .build_curl_args(url, 1024)
+                .is_err(),
+            "expected bad iface {bad_iface:?} to be rejected"
+        );
+    }
+
+    // 3. End-to-end streaming multi-chunk (> 64 KiB) download + Ed25519 manifest staging via mock curl!
+    let sk = Ed25519SigningKey::from_seed([0x42u8; 32]);
+    let mut keyring = TrustedKeyring::new();
+    keyring.add_key("rel-2026", sk.public_key());
+
+    let asset_bytes: Vec<u8> = (0..140_000u32)
+        .map(|i| (i.wrapping_mul(17).wrapping_add(3) & 0xff) as u8)
+        .collect();
+    let asset_path = dir.path().join("asset.bin");
+    fs::write(&asset_path, &asset_bytes).unwrap();
+
+    let manifest = OtaManifest {
+        schema: OTA_SCHEMA_V1,
+        release_id: "curl-e2e-v3".into(),
+        version_code: 3,
+        board: MAZDA_GEN1_BOARD_ID.into(),
+        issued_epoch_s: 1_700_000_000,
+        expires_epoch_s: 1_800_000_000,
+        cmdline: None,
+        assets: vec![OtaAsset {
+            kind: OtaAssetKind::OsmTiles,
+            rel_path: "maps/test-region.mvt".into(),
+            url: "https://ota.example.com/v3/test-region.mvt".into(),
+            size_bytes: asset_bytes.len() as u64,
+            sha256: Sha256::hash_bytes(&asset_bytes).to_hex(),
+        }],
+    };
+    let signed_env = SignedOtaEnvelope::sign("rel-2026", &sk, &manifest).unwrap();
+    let manifest_path = dir.path().join("signed-manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec(&signed_env).unwrap()).unwrap();
+
+    let argv_log = dir.path().join("curl-argv.log");
+    let mock_curl = dir.path().join("mock-curl.sh");
+    write_exec_script(
+        &mock_curl,
+        &format!(
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\n# Verify scrubbed env vars\nif [ -n \"${{HTTPS_PROXY:-}}\" ] || [ -n \"${{CURL_CA_BUNDLE:-}}\" ]; then\n  echo \"ENV_NOT_SCRUBBED\" >&2\n  exit 99\nfi\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  */manifest.json) cat \"{}\" ;;\n  */test-region.mvt) cat \"{}\" ;;\n  */oversize.bin) dd if=/dev/zero bs=4096 count=64 2>/dev/null ;;\n  */filesize63.bin) echo \"Maximum file size exceeded\" >&2; exit 63 ;;\n  */tls-fail.bin) echo \"curl: (60) SSL certificate problem\" >&2; exit 60 ;;\n  */loud-err.bin)\n    i=0\n    while [ \"$i\" -lt 256 ]; do\n      printf 'ERR_LINE_%03d_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\\n' \"$i\" >&2\n      i=$((i + 1))\n    done\n    exit 22\n    ;;\n  *) echo \"unknown url $last\" >&2; exit 22 ;;\nesac\n",
+            argv_log.display(),
+            manifest_path.display(),
+            asset_path.display(),
+        ),
+    );
+
+    let mut transport = CurlOtaTransport::new(
+        CurlOtaConfig::new(&ca_bundle)
+            .with_curl_bin(&mock_curl)
+            .with_interface("wlan0"),
+    );
+    let ram_stage = dir.path().join("ram-stage");
+    let policy = OtaVerifyPolicy {
+        current_version_code: 2,
+        now_epoch_s: 1_750_000_000,
+        ..OtaVerifyPolicy::default()
+    };
+
+    let staged = stage_verified_release_in_ram(
+        "https://ota.example.com/v3/manifest.json",
+        &ram_stage,
+        &keyring,
+        &policy,
+        &mut transport,
+    )
+    .unwrap();
+    assert_eq!(staged.assets.len(), 1);
+    assert_eq!(staged.total_bytes, asset_bytes.len() as u64);
+    assert_eq!(fs::read(&staged.assets[0].staged_path).unwrap(), asset_bytes);
+
+    let recorded_argv = fs::read_to_string(&argv_log).unwrap();
+    let lines: Vec<&str> = recorded_argv.lines().collect();
+    assert_eq!(lines[0], "-q");
+    assert!(lines.contains(&"--tlsv1.2"));
+    assert!(lines.contains(&"=https"));
+    assert_eq!(lines[lines.len() - 2], "--");
+    assert_eq!(lines[lines.len() - 1], "https://ota.example.com/v3/test-region.mvt");
+
+    // 4. Mid-stream chunked oversize abort: 256 KiB stream against 32 KiB limit -> BudgetExceeded!
+    let mut sink = Vec::new();
+    let over_err = transport
+        .fetch_to_writer("https://ota.example.com/v3/oversize.bin", 32_768, &mut sink)
+        .unwrap_err();
+    assert!(
+        matches!(over_err, OtaError::BudgetExceeded { limit: 32_768, .. }),
+        "expected BudgetExceeded, got {over_err:?}"
+    );
+    assert!(sink.len() <= 32_768);
+
+    // 5. curl exit code 63 (CURLE_FILESIZE_EXCEEDED) -> BudgetExceeded!
+    let err63 = transport
+        .fetch_bytes("https://ota.example.com/v3/filesize63.bin", 4_096)
+        .unwrap_err();
+    assert!(matches!(err63, OtaError::BudgetExceeded { limit: 4_096, .. }));
+
+    // 6. TLS verification failure (exit 60) -> Transport with stderr detail
+    let err60 = transport
+        .fetch_bytes("https://ota.example.com/v3/tls-fail.bin", 4_096)
+        .unwrap_err();
+    match err60 {
+        OtaError::Transport(msg) => {
+            assert!(msg.contains("60"));
+            assert!(msg.contains("SSL certificate problem"));
+        }
+        other => panic!("expected Transport error, got {other:?}"),
+    }
+
+    // 7. Loud > 16 KiB stderr never deadlocks and error diagnostic stays bounded!
+    let loud_err = transport
+        .fetch_bytes("https://ota.example.com/v3/loud-err.bin", 4_096)
+        .unwrap_err();
+    match loud_err {
+        OtaError::Transport(msg) => {
+            assert!(msg.contains("22"));
+            assert!(msg.len() <= 4_200, "stderr capture must be bounded, got {} bytes", msg.len());
+        }
+        other => panic!("expected Transport error, got {other:?}"),
+    }
 }

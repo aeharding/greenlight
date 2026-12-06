@@ -14,9 +14,10 @@
 
 use crate::tuner;
 use greenlight_hal::{
-    CameraEvent, CarEvent, CarKey, IgnitionState, InputEvent, PowerEvent, ReverseSource, RotaryId,
-    ShutdownReason, TunerBand, TunerEvent, VehicleEvent,
+    CameraEvent, CarEvent, CarKey, IgnitionState, InputEvent, MAX_PLAUSIBLE_BATTERY_MV,
+    PowerEvent, ReverseSource, RotaryId, ShutdownReason, TunerBand, TunerEvent, VehicleEvent,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 pub const VIP_SPI_DEV: &str = "/dev/spidev1.0";
@@ -151,6 +152,29 @@ pub fn decode_rx(raw: &[u8; VIP_FRAME_LEN]) -> RxFrame {
     })
 }
 
+/// Byte order of a 16-bit raw ADC sample inside a VIP SPI ATOD payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AtodByteOrder {
+    LittleEndian,
+    BigEndian,
+}
+
+/// Width and endianness of a raw ADC sample inside a VIP SPI ATOD payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AtodSampleWidth {
+    U8,
+    U16(AtodByteOrder),
+}
+
+impl AtodSampleWidth {
+    pub const fn byte_len(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16(_) => 2,
+        }
+    }
+}
+
 /// Raw VIP ATOD / Battery Monitor response (`0x0081` or `0x0083`).
 ///
 /// Verified in stock Mazda v74 `/jci/vim/vim_app::iuc_Rx_Process_Request @ 0xda84..0xdaf8`
@@ -164,26 +188,141 @@ pub struct AtodSample {
     pub len: u8,
 }
 
-/// Explicit linear calibration converting a 16-bit ATOD ADC reading to millivolts:
-/// `mv = offset_mv + (raw_counts * numerator_mv) / denominator`.
+/// Decoded Layer-1 VIP ATOD telemetry sample (preserving raw ADC count and optional calibrated mV).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtodReading {
+    pub msg_id: u16,
+    pub raw_adc: u16,
+    pub voltage_mv: Option<u32>,
+}
+
+/// Explicit linear calibration converting a Mazda Gen-1 VIP ATOD (`0x0081`/`0x0083`) raw ADC
+/// count to battery millivolts using exact rounded integer arithmetic:
+/// `mv = offset_mv + (raw_counts * numerator_mv + denominator / 2) / denominator`.
+///
+/// When constructed via [`AtodCalibration::from_two_points`], `numerator_mv` equals
+/// `scale_uv_per_lsb` and `denominator == 1_000`.
 ///
 /// Intentionally omits `Default` so unverified scaling constants can never silently ship.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtodCalibration {
-    /// Byte offset of the 16-bit ADC value within the ATOD payload (`0..=14`).
+    /// Target VIP SPI MsgID carrying the battery rail sample (`0x0081` or `0x0083`).
+    pub msg_id: u16,
+    /// Byte offset of the raw ADC count inside the ATOD payload (`0..=15` for U8, `0..=14` for U16).
     pub byte_offset: usize,
-    /// `true` for big-endian wire order, `false` for little-endian.
-    pub big_endian: bool,
-    /// Millivolt numerator (`> 0`).
+    /// Sample width and byte order (`U8`, `U16(LittleEndian)`, or `U16(BigEndian)`).
+    pub width: AtodSampleWidth,
+    /// Numerator in millivolts per `denominator` counts (`> 0`).
+    /// For two-point DPS-150 calibrations (`denominator = 1_000`), this is microvolts per LSB.
     pub numerator_mv: u32,
-    /// Millivolt denominator (`> 0`).
+    /// Scaling denominator (`> 0`; `1_000` for microvolts-per-LSB).
     pub denominator: u32,
-    /// Signed millivolt offset (e.g. series protection diode drop).
+    /// Signed millivolt intercept offset (e.g. series protection diode drop).
     pub offset_mv: i32,
-    /// Minimum plausible battery voltage in mV (e.g. `5_000`).
-    pub min_valid_mv: u16,
-    /// Maximum plausible battery voltage in mV (e.g. `20_000`).
-    pub max_valid_mv: u16,
+    /// Minimum plausible battery voltage in mV (e.g. `0` or `5_000`).
+    pub min_valid_mv: u32,
+    /// Maximum plausible battery voltage in mV (hard-capped at [`MAX_PLAUSIBLE_BATTERY_MV`]).
+    pub max_valid_mv: u32,
+}
+
+impl AtodCalibration {
+    /// Derive a linear calibration from two DPS-150 bench reference points
+    /// (e.g. `(raw_at_11_5v, 11_500)` and `(raw_at_14_2v, 14_200)`).
+    pub fn from_two_points(
+        msg_id: u16,
+        byte_offset: usize,
+        width: AtodSampleWidth,
+        raw_low: u16,
+        mv_low: u32,
+        raw_high: u16,
+        mv_high: u32,
+    ) -> Result<Self, String> {
+        if !matches!(msg_id, MSG_ATOD_RESPONSE_1 | MSG_ATOD_RESPONSE_2) {
+            return Err(format!(
+                "unsupported VIP ATOD msg_id 0x{msg_id:04x} (expected 0x0081 or 0x0083)"
+            ));
+        }
+        if byte_offset.checked_add(width.byte_len()).is_none_or(|end| end > 16) {
+            return Err(format!(
+                "byte_offset ({byte_offset}) with width {width:?} exceeds 16-byte VIP ATOD payload"
+            ));
+        }
+        if matches!(width, AtodSampleWidth::U8) && raw_high > u16::from(u8::MAX) {
+            return Err(format!(
+                "raw_high ({raw_high}) exceeds 8-bit sample range (0..=255) for AtodSampleWidth::U8"
+            ));
+        }
+        if raw_high <= raw_low {
+            return Err("raw_high must be strictly greater than raw_low".to_string());
+        }
+        if mv_high <= mv_low {
+            return Err("mv_high must be strictly greater than mv_low".to_string());
+        }
+        if mv_high > MAX_PLAUSIBLE_BATTERY_MV {
+            return Err(format!(
+                "mv_high ({mv_high} mV) exceeds plausible automotive maximum ({MAX_PLAUSIBLE_BATTERY_MV} mV)"
+            ));
+        }
+
+        let d_raw = i64::from(raw_high) - i64::from(raw_low);
+        let d_uv = (i64::from(mv_high) - i64::from(mv_low)) * 1_000;
+        let scale_uv = (d_uv + d_raw / 2) / d_raw; // rounded integer uV/LSB
+        if scale_uv <= 0 {
+            return Err("computed scale_uv_per_lsb must be > 0".to_string());
+        }
+        let offset_mv = i64::from(mv_low) - (i64::from(raw_low) * scale_uv + 500) / 1_000;
+
+        let numerator_mv = u32::try_from(scale_uv)
+            .map_err(|_| "computed scale_uv_per_lsb out of range".to_string())?;
+        let offset_mv = i32::try_from(offset_mv)
+            .map_err(|_| "computed offset_mv out of range".to_string())?;
+
+        Ok(Self {
+            msg_id,
+            byte_offset,
+            width,
+            numerator_mv,
+            denominator: 1_000,
+            offset_mv,
+            min_valid_mv: 0,
+            max_valid_mv: MAX_PLAUSIBLE_BATTERY_MV,
+        })
+    }
+
+    /// True if this calibration has valid MsgID, payload bounds, positive scale, and valid mV range.
+    pub fn is_valid(&self) -> bool {
+        matches!(self.msg_id, MSG_ATOD_RESPONSE_1 | MSG_ATOD_RESPONSE_2)
+            && self
+                .byte_offset
+                .checked_add(self.width.byte_len())
+                .is_some_and(|end| end <= 16)
+            && self.numerator_mv > 0
+            && self.denominator > 0
+            && self.min_valid_mv <= self.max_valid_mv
+            && self.min_valid_mv <= MAX_PLAUSIBLE_BATTERY_MV
+    }
+
+    /// Convert a raw ADC sample to millivolts if parameters are valid and the result falls within
+    /// `[min_valid_mv, min(max_valid_mv, MAX_PLAUSIBLE_BATTERY_MV)]`.
+    /// Fail-closed: returns `None` on zero scale/denominator, out-of-range U8 raw values, or
+    /// pegged/faulted ADC readings (e.g. `0xFFFF` > `20_000 mV` or `< 0 mV`).
+    pub fn raw_to_mv(&self, raw: u16) -> Option<u32> {
+        if !self.is_valid() {
+            return None;
+        }
+        if matches!(self.width, AtodSampleWidth::U8) && raw > u16::from(u8::MAX) {
+            return None;
+        }
+        let denom = i64::from(self.denominator);
+        let prod = i64::from(raw).checked_mul(i64::from(self.numerator_mv))?;
+        let scaled = prod.checked_add(denom / 2)? / denom;
+        let mv = scaled.checked_add(i64::from(self.offset_mv))?;
+        let upper = i64::from(self.max_valid_mv.min(MAX_PLAUSIBLE_BATTERY_MV));
+        if mv < i64::from(self.min_valid_mv) || mv > upper {
+            return None;
+        }
+        u32::try_from(mv).ok()
+    }
 }
 
 impl AtodSample {
@@ -211,32 +350,89 @@ impl AtodSample {
 
     /// Extract a 16-bit raw ADC count at `byte_offset`, returning `None` if out of bounds.
     pub fn raw_u16(&self, byte_offset: usize, big_endian: bool) -> Option<u16> {
-        let end = byte_offset.checked_add(2)?;
-        if end > self.len as usize {
-            return None;
-        }
-        let pair = [self.payload[byte_offset], self.payload[byte_offset + 1]];
-        Some(if big_endian {
-            u16::from_be_bytes(pair)
+        let width = if big_endian {
+            AtodSampleWidth::U16(AtodByteOrder::BigEndian)
         } else {
-            u16::from_le_bytes(pair)
-        })
+            AtodSampleWidth::U16(AtodByteOrder::LittleEndian)
+        };
+        self.raw_value(byte_offset, width)
+    }
+
+    /// Extract an 8-bit or 16-bit raw ADC count at `byte_offset`, returning `None` if out of bounds.
+    pub fn raw_value(&self, byte_offset: usize, width: AtodSampleWidth) -> Option<u16> {
+        let bytes = self.payload_bytes();
+        match width {
+            AtodSampleWidth::U8 => bytes.get(byte_offset).copied().map(u16::from),
+            AtodSampleWidth::U16(AtodByteOrder::LittleEndian) => {
+                let end = byte_offset.checked_add(2)?;
+                if end > bytes.len() {
+                    return None;
+                }
+                Some(u16::from_le_bytes([bytes[byte_offset], bytes[byte_offset + 1]]))
+            }
+            AtodSampleWidth::U16(AtodByteOrder::BigEndian) => {
+                let end = byte_offset.checked_add(2)?;
+                if end > bytes.len() {
+                    return None;
+                }
+                Some(u16::from_be_bytes([bytes[byte_offset], bytes[byte_offset + 1]]))
+            }
+        }
     }
 
     /// Convert this raw ATOD sample to battery millivolts using a bench-verified [`AtodCalibration`].
-    /// Fail-closed: returns `None` on invalid calibration parameters, out-of-bounds offset, or
-    /// readings outside `[min_valid_mv, max_valid_mv]`.
-    pub fn to_millivolts(&self, cal: &AtodCalibration) -> Option<u16> {
-        if cal.denominator == 0 || cal.numerator_mv == 0 || cal.min_valid_mv > cal.max_valid_mv {
+    /// Fail-closed: returns `None` on mismatched `msg_id`, invalid calibration parameters,
+    /// out-of-bounds offset, or readings outside `[min_valid_mv, min(max_valid_mv, 20_000)]`.
+    pub fn to_millivolts(&self, cal: &AtodCalibration) -> Option<u32> {
+        if self.msg_id != cal.msg_id || !cal.is_valid() {
             return None;
         }
-        let raw = self.raw_u16(cal.byte_offset, cal.big_endian)? as i64;
-        let scaled = (raw * cal.numerator_mv as i64) / cal.denominator as i64;
-        let mv = scaled.checked_add(cal.offset_mv as i64)?;
-        if mv < cal.min_valid_mv as i64 || mv > cal.max_valid_mv as i64 {
-            return None;
+        let raw = self.raw_value(cal.byte_offset, cal.width)?;
+        cal.raw_to_mv(raw)
+    }
+}
+
+/// Decode a raw Mazda Gen-1 VIP SPI ATOD payload (`0x0081` or `0x0083`) using an optional
+/// bench-verified [`AtodCalibration`].
+///
+/// When `cal` is `None` (uncalibrated), returns the first 16-bit LE (or 8-bit) raw ADC count
+/// with `voltage_mv: None` for bench logging without guessing millivolts.
+/// When `cal` is `Some(c)`, strictly enforces `msg_id == c.msg_id` and fails closed (`voltage_mv: None`)
+/// on pegged/implausible ADC values.
+pub fn decode_atod_frame(
+    msg_id: u16,
+    payload: &[u8],
+    cal: Option<&AtodCalibration>,
+) -> Option<AtodReading> {
+    let sample = AtodSample::from_vip_message(&VipMessage {
+        msg_id,
+        payload: payload.to_vec(),
+    })?;
+    match cal {
+        None => {
+            let bytes = sample.payload_bytes();
+            let raw_adc = if bytes.len() >= 2 {
+                u16::from_le_bytes([bytes[0], bytes[1]])
+            } else {
+                u16::from(bytes[0])
+            };
+            Some(AtodReading {
+                msg_id,
+                raw_adc,
+                voltage_mv: None,
+            })
         }
-        u16::try_from(mv).ok()
+        Some(c) => {
+            if msg_id != c.msg_id {
+                return None;
+            }
+            let raw_adc = sample.raw_value(c.byte_offset, c.width)?;
+            Some(AtodReading {
+                msg_id,
+                raw_adc,
+                voltage_mv: c.raw_to_mv(raw_adc),
+            })
+        }
     }
 }
 
@@ -292,6 +488,7 @@ pub struct VipLinkState {
     bus_reverse_announced: Option<bool>,
     pub atod_frames_rx: u64,
     last_atod_sample: Option<AtodSample>,
+    atod_calibration: Option<AtodCalibration>,
     /// Explicit opt-in gate for verified stock Mazda v74 `VBS_RADIO` VIP SPI RX frames
     /// (`0x0195`, `0x0196`, `0x0197`, `0x0198`, `0x01b5`). Defaults to `false` until live vehicle/TAU testing.
     vip_radio_rx_enabled: bool,
@@ -332,6 +529,7 @@ impl VipLinkState {
             bus_reverse_announced: None,
             atod_frames_rx: 0,
             last_atod_sample: None,
+            atod_calibration: None,
             vip_radio_rx_enabled: false,
             tau_connect_standby: None,
             tuner_band: None,
@@ -362,6 +560,27 @@ impl VipLinkState {
     /// Most recent raw VIP ATOD / Battery Monitor response (`0x0081` or `0x0083`), if received.
     pub fn last_atod_sample(&self) -> Option<AtodSample> {
         self.last_atod_sample
+    }
+
+    /// Install or clear a bench-verified Layer-1 [`AtodCalibration`].
+    ///
+    /// When installed and valid, matching `0x0081`/`0x0083` VIP frames emit vehicle-agnostic
+    /// `CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv })` events whenever the decoded
+    /// reading falls within plausible bounds. Defaults to `None` (fail-closed).
+    pub fn set_atod_calibration(&mut self, cal: Option<AtodCalibration>) {
+        self.atod_calibration = cal.filter(AtodCalibration::is_valid);
+    }
+
+    /// Active Layer-1 ATOD calibration, if configured.
+    pub fn atod_calibration(&self) -> Option<&AtodCalibration> {
+        self.atod_calibration.as_ref()
+    }
+
+    /// True when a valid bench-verified Layer-1 ATOD calibration is installed.
+    pub fn is_atod_calibrated(&self) -> bool {
+        self.atod_calibration
+            .as_ref()
+            .is_some_and(AtodCalibration::is_valid)
     }
 
     /// Enable or disable decoding verified stock Mazda v74 `VBS_RADIO` RX frames
@@ -534,6 +753,11 @@ impl VipLinkState {
                 if let Some(sample) = AtodSample::from_vip_message(msg) {
                     self.atod_frames_rx = self.atod_frames_rx.saturating_add(1);
                     self.last_atod_sample = Some(sample);
+                    if let Some(ref cal) = self.atod_calibration
+                        && let Some(voltage_mv) = sample.to_millivolts(cal)
+                    {
+                        events.push(CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv }));
+                    }
                 }
             }
             MSG_COMMANDER_ROTARY_CW => {
@@ -1713,6 +1937,7 @@ mod tests {
         let mut st = VipLinkState::new();
         assert_eq!(st.atod_frames_rx, 0);
         assert!(st.last_atod_sample().is_none());
+        assert!(!st.is_atod_calibrated());
 
         // Empty ATOD payload is rejected cleanly
         let empty = VipMessage::empty(MSG_ATOD_RESPONSE_1).encode();
@@ -1721,7 +1946,7 @@ mod tests {
         assert_eq!(st.atod_frames_rx, 0);
         assert!(st.last_atod_sample().is_none());
 
-        // Valid 0x0081 LE 10-bit ADC sample: 768 counts * 16000 / 1024 + 300 = 12300 mV
+        // Valid 0x0081 LE 10-bit ADC sample while uncalibrated: captured raw, ZERO HAL event!
         let frame_81 = VipMessage {
             msg_id: MSG_ATOD_RESPONSE_1,
             payload: vec![0x00, 0x03, 0xaa],
@@ -1736,8 +1961,9 @@ mod tests {
         assert_eq!(s1.raw_u16(0, false), Some(768));
 
         let cal = AtodCalibration {
+            msg_id: MSG_ATOD_RESPONSE_1,
             byte_offset: 0,
-            big_endian: false,
+            width: AtodSampleWidth::U16(AtodByteOrder::LittleEndian),
             numerator_mv: 16_000,
             denominator: 1024,
             offset_mv: 300,
@@ -1756,9 +1982,13 @@ mod tests {
         assert_eq!(st.atod_frames_rx, 2);
         let s2 = st.last_atod_sample().expect("captured 0x0083 ATOD sample");
         assert_eq!(s2.msg_id, MSG_ATOD_RESPONSE_2);
+        // Mismatched msg_id (0x0081 cal applied to 0x0083 sample) MUST fail closed!
+        assert_eq!(s2.to_millivolts(&cal), None);
+
         let cal_be = AtodCalibration {
+            msg_id: MSG_ATOD_RESPONSE_2,
             byte_offset: 1,
-            big_endian: true,
+            width: AtodSampleWidth::U16(AtodByteOrder::BigEndian),
             ..cal
         };
         assert_eq!(s2.to_millivolts(&cal_be), Some(12_300));
@@ -1784,6 +2014,178 @@ mod tests {
                 ..cal_be
             }),
             None
+        );
+    }
+
+    #[test]
+    fn atod_two_point_calibration_emits_hal_battery_voltage_mv_and_rejects_faults() {
+        // DPS-150 two-point calibration: 11.500 V -> raw 652, 14.200 V -> raw 805 (~17.647 mV/LSB)
+        let cal = AtodCalibration::from_two_points(
+            MSG_ATOD_RESPONSE_1,
+            2,
+            AtodSampleWidth::U16(AtodByteOrder::LittleEndian),
+            652,
+            11_500,
+            805,
+            14_200,
+        )
+        .unwrap();
+        assert!(cal.is_valid());
+        assert!((cal.raw_to_mv(652).unwrap() as i32 - 11_500).abs() <= 5);
+        assert!((cal.raw_to_mv(805).unwrap() as i32 - 14_200).abs() <= 5);
+        let mid_mv = cal.raw_to_mv(714).unwrap();
+        assert!((mid_mv as i32 - 12_594).abs() <= 15);
+
+        // JSON roundtrip for Layer-1 bench calibration config persistence
+        let json = serde_json::to_string(&cal).unwrap();
+        let back: AtodCalibration = serde_json::from_str(&json).unwrap();
+        assert_eq!(cal, back);
+
+        // Pegged 0xFFFF ADC fault (> 20_000 mV) returns None fail-closed
+        assert_eq!(cal.raw_to_mv(0xffff), None);
+        let fault_payload = [0x00, 0x01, 0xff, 0xff];
+        let fault_reading = decode_atod_frame(MSG_ATOD_RESPONSE_1, &fault_payload, Some(&cal)).unwrap();
+        assert_eq!(fault_reading.raw_adc, 0xffff);
+        assert_eq!(fault_reading.voltage_mv, None);
+
+        // Negative decoded voltage returns None
+        let neg_cal = AtodCalibration {
+            msg_id: MSG_ATOD_RESPONSE_1,
+            byte_offset: 0,
+            width: AtodSampleWidth::U16(AtodByteOrder::LittleEndian),
+            numerator_mv: 10_000,
+            denominator: 1_000,
+            offset_mv: -5_000,
+            min_valid_mv: 0,
+            max_valid_mv: MAX_PLAUSIBLE_BATTERY_MV,
+        };
+        assert_eq!(neg_cal.raw_to_mv(0), None);
+
+        // Zero scale rejected
+        let zero_scale = AtodCalibration {
+            numerator_mv: 0,
+            ..neg_cal
+        };
+        assert!(!zero_scale.is_valid());
+        assert_eq!(zero_scale.raw_to_mv(500), None);
+
+        // byte_offset = usize::MAX does not panic/overflow
+        let overflow_cal = AtodCalibration {
+            byte_offset: usize::MAX,
+            ..cal
+        };
+        assert!(!overflow_cal.is_valid());
+        assert_eq!(
+            decode_atod_frame(MSG_ATOD_RESPONSE_1, &[0x01, 0x02, 0x03, 0x04], Some(&overflow_cal)),
+            None
+        );
+
+        // Reject non-ATOD msg_id, U8 raw_high > 255, and out-of-bounds offset
+        assert!(
+            AtodCalibration::from_two_points(
+                MSG_POWER_HOLD,
+                0,
+                AtodSampleWidth::U16(AtodByteOrder::LittleEndian),
+                650,
+                11_500,
+                800,
+                14_200,
+            )
+            .is_err()
+        );
+        assert!(
+            AtodCalibration::from_two_points(
+                MSG_ATOD_RESPONSE_1,
+                0,
+                AtodSampleWidth::U8,
+                100,
+                11_500,
+                300,
+                14_200,
+            )
+            .is_err()
+        );
+        assert!(
+            AtodCalibration::from_two_points(
+                MSG_ATOD_RESPONSE_1,
+                15,
+                AtodSampleWidth::U16(AtodByteOrder::LittleEndian),
+                650,
+                11_500,
+                800,
+                14_200,
+            )
+            .is_err()
+        );
+
+        // Uncalibrated decode_atod_frame preserves raw ADC count without guessing mV
+        let uncal = decode_atod_frame(MSG_ATOD_RESPONSE_2, &[0x2a, 0x02], None).unwrap();
+        assert_eq!(uncal.raw_adc, 0x022a);
+        assert_eq!(uncal.voltage_mv, None);
+
+        // Wire into VipLinkState: calibrated 0x0081 emits CarEvent::Power(PowerEvent::BatteryVoltageMv)!
+        let mut st = VipLinkState::new();
+        // Attempting to install an invalid calibration is ignored fail-closed
+        st.set_atod_calibration(Some(zero_scale));
+        assert!(!st.is_atod_calibrated());
+
+        st.set_atod_calibration(Some(cal));
+        assert!(st.is_atod_calibrated());
+
+        let good_frame = VipMessage {
+            msg_id: MSG_ATOD_RESPONSE_1,
+            payload: vec![0x00, 0x01, (714u16 & 0xff) as u8, (714u16 >> 8) as u8],
+        }
+        .encode();
+        let (_, evs_good) = st.on_rx_frame(&good_frame, false);
+        assert_eq!(
+            evs_good,
+            vec![CarEvent::Power(PowerEvent::BatteryVoltageMv {
+                voltage_mv: mid_mv
+            })]
+        );
+
+        // Wrong MsgID (0x0083) emits zero BatteryVoltageMv events when calibrated to 0x0081
+        let other_frame = VipMessage {
+            msg_id: MSG_ATOD_RESPONSE_2,
+            payload: vec![0x00, 0x01, (714u16 & 0xff) as u8, (714u16 >> 8) as u8],
+        }
+        .encode();
+        let (_, evs_other) = st.on_rx_frame(&other_frame, false);
+        assert!(evs_other.is_empty());
+
+        // Pegged 0xFFFF fault frame on 0x0081 emits zero BatteryVoltageMv events (fail-closed!)
+        let fault_frame = VipMessage {
+            msg_id: MSG_ATOD_RESPONSE_1,
+            payload: fault_payload.to_vec(),
+        }
+        .encode();
+        let (_, evs_fault) = st.on_rx_frame(&fault_frame, false);
+        assert!(evs_fault.is_empty());
+
+        // U8 calibration works end-to-end through VipLinkState too
+        let cal_u8 = AtodCalibration::from_two_points(
+            MSG_ATOD_RESPONSE_2,
+            3,
+            AtodSampleWidth::U8,
+            115,
+            11_500,
+            142,
+            14_200,
+        )
+        .unwrap();
+        st.set_atod_calibration(Some(cal_u8));
+        let u8_frame = VipMessage {
+            msg_id: MSG_ATOD_RESPONSE_2,
+            payload: vec![0xaa, 0xbb, 0xcc, 126],
+        }
+        .encode();
+        let (_, evs_u8) = st.on_rx_frame(&u8_frame, false);
+        assert_eq!(
+            evs_u8,
+            vec![CarEvent::Power(PowerEvent::BatteryVoltageMv {
+                voltage_mv: 12_600
+            })]
         );
     }
 }

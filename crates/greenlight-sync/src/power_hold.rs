@@ -1,22 +1,49 @@
-//! Bounded Post-Drive VIP Power-Hold state machine (Issue #4, Milestone 1).
+//! Bounded Post-Drive Power-Hold state machine (Issue #4, Milestone 1 & Layer-2 HAL Migration).
+//!
+//! Strictly Layer-2 vehicle-agnostic: consumes [`greenlight_hal::CarEvent`] telemetry
+//! (`PowerEvent::AccChanged`, `PowerEvent::BatteryVoltageMv`, `PowerEvent::ShutdownRequested`,
+//! `CameraEvent::ReverseChanged`) emitted by any Layer-1 board HAL (e.g. Mazda Gen-1 VIP SPI
+//! ATOD `0x0081`/`0x0083` decoded inside `greenlight-hal-mazda-gen1`).
 //!
 //! Safety guarantees:
 //! 1. **Zero 12 V battery drain risk:** Enforces a strict wall-clock hold ceiling
 //!    (default 90 s calibrated / 45 s uncalibrated, hard-capped at 180 s overall across
 //!    quiesce + hold + teardown), a sustained low-voltage cutoff (`< 11_900 mV` across 2
-//!    consecutive ATOD samples with `150 mV` recovery hysteresis), an immediate single-sample
-//!    critical cutoff (`<= 11_500 mV` across all active post-drive states), and mandatory
-//!    stale-ATOD yield (`1–30 s`, never disabled) if voltage telemetry stops arriving.
-//! 2. **Instant yield on `MSG_SAFE_SHUTDOWN (0x00e1)`:** Immediately aborts sync and
-//!    emits `DisplayCommand::SetBrightness { level: 0 }`, `PowerCommand::SignalPowerdownReady`,
-//!    and `PowerCommand::SetPowerHold { hold: false }` -> `0.002 A` deep sleep.
+//!    consecutive samples with `150 mV` recovery hysteresis), an immediate single-sample
+//!    critical cutoff (`<= 11_500 mV` across all active post-drive states), fail-closed
+//!    rejection of implausible `> 20_000 mV` readings, and mandatory stale-telemetry yield
+//!    (`1–30 s`, never disabled) if calibrated voltage telemetry stops arriving.
+//! 2. **Instant yield on HAL `ShutdownRequested` (e.g., VIP `MSG_SAFE_SHUTDOWN`):** Immediately
+//!    aborts sync and emits `DisplayCommand::SetBrightness { level: 0 }`,
+//!    `PowerCommand::SignalPowerdownReady`, and `PowerCommand::SetPowerHold { hold: false }`.
 //! 3. **0.41 s ACC-OFF USB/SD power-cut sequencing:** Triggers removable storage RO quiesce
-//!    immediately on `AccChanged { on: false }` BEFORE starting WL1285Q Home Wi-Fi STA sync.
-//! 4. **FMVSS 111 unconditional Reverse inhibit:** Never darkens the display or drops VIP
+//!    immediately on `AccChanged { on: false }` BEFORE starting Home Wi-Fi STA sync.
+//! 4. **FMVSS 111 unconditional Reverse inhibit:** Never darkens the display or drops
 //!    power hold while hardware Reverse is engaged.
 
-use crate::atod::AtodCalibration;
-use greenlight_hal::{DisplayCommand, PowerCommand};
+use greenlight_hal::{
+    CameraEvent, CarEvent, DisplayCommand, MAX_PLAUSIBLE_BATTERY_MV, PowerCommand, PowerEvent,
+};
+use serde::{Deserialize, Serialize};
+
+/// Whether Layer-1 vehicle HAL battery voltage telemetry is bench-calibrated.
+///
+/// - [`Self::Uncalibrated`]: Enforces the conservative [`UNCALIBRATED_MAX_HOLD_MS`] (45 s) ceiling
+///   and does not expect calibrated [`PowerEvent::BatteryVoltageMv`] telemetry.
+/// - [`Self::Calibrated`]: Permits up to [`ABSOLUTE_MAX_HOLD_MS`] (default 90 s) while enforcing
+///   low-voltage cutoffs and the mandatory stale-telemetry guard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BatteryTelemetryMode {
+    #[default]
+    Uncalibrated,
+    Calibrated,
+}
+
+impl BatteryTelemetryMode {
+    pub const fn is_calibrated(self) -> bool {
+        matches!(self, Self::Calibrated)
+    }
+}
 
 /// Hard maximum post-drive hold ceiling (3 minutes — prevents runaway battery drain).
 pub const ABSOLUTE_MAX_HOLD_MS: u64 = 180_000;
@@ -144,8 +171,8 @@ impl PostDrivePolicy {
     }
 
     /// Compute the effective wall-clock hold ceiling enforcing hard battery-safety bounds.
-    pub fn effective_max_hold_ms(&self, cal: &AtodCalibration) -> u64 {
-        let cap = if cal.is_calibrated() {
+    pub fn effective_max_hold_ms(&self, telemetry_mode: BatteryTelemetryMode) -> u64 {
+        let cap = if telemetry_mode.is_calibrated() {
             ABSOLUTE_MAX_HOLD_MS
         } else {
             UNCALIBRATED_MAX_HOLD_MS
@@ -180,7 +207,7 @@ pub enum YieldReason {
     CriticalBatteryVoltage { voltage_mv: u32, cutoff_mv: u32 },
     /// Calibrated ATOD battery telemetry went stale.
     AtodTelemetryStale { stale_ms: u64 },
-    /// Renesas VIP MCU asserted `MSG_SAFE_SHUTDOWN (0x00e1)` — immediate yield!
+    /// Layer-1 HAL signaled an immediate safe shutdown (`PowerEvent::ShutdownRequested`).
     VipSafeShutdown,
 }
 
@@ -210,15 +237,15 @@ pub enum PostDriveState {
 /// Inputs fed into [`PostDriveController::on_event`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PowerHoldEvent {
-    /// Ignition / ACC rail state changed (`DI_ACC_SENSE` / VIP `0x0041` / `0x0044`).
+    /// Ignition / ACC rail state changed (`CarEvent::Power(PowerEvent::AccChanged)`).
     AccChanged { on: bool },
     /// Hardware Reverse gear changed (FMVSS 111 safety guard).
     ReverseChanged { engaged: bool },
     /// Removable SD/USB persistence quiesce completed (`greenlight-persist`).
     RemovableStorageQuiesced,
-    /// Calibrated or raw ATOD battery voltage reading (`0x0081` / `0x0083`).
+    /// Calibrated vehicle battery voltage reading from Layer-1 HAL (`PowerEvent::BatteryVoltageMv`).
     BatteryVoltageMv { voltage_mv: u32 },
-    /// Renesas VIP MCU asserted `MSG_SAFE_SHUTDOWN (0x00e1)`.
+    /// Layer-1 HAL signaled an immediate safe shutdown (`PowerEvent::ShutdownRequested`).
     VipSafeShutdown,
     /// Home Wi-Fi STA sync completed cleanly.
     SyncCompleted,
@@ -228,6 +255,32 @@ pub enum PowerHoldEvent {
     WifiTeardownComplete,
     /// Periodic monotonic heartbeat tick.
     Tick,
+}
+
+impl PowerHoldEvent {
+    /// Translate a vehicle-agnostic Layer-2 [`CarEvent`] into a [`PowerHoldEvent`].
+    ///
+    /// Implausible battery voltage readings (`> MAX_PLAUSIBLE_BATTERY_MV`) are rejected
+    /// fail-closed (`None`) so pegged ADC faults never refresh the stale timer or clear
+    /// a low-voltage streak. Unrelated HAL events return `None`.
+    pub fn from_hal_event(event: &CarEvent) -> Option<Self> {
+        match event {
+            CarEvent::Power(PowerEvent::AccChanged { on }) => Some(Self::AccChanged { on: *on }),
+            CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv }) => {
+                if *voltage_mv > MAX_PLAUSIBLE_BATTERY_MV {
+                    return None;
+                }
+                Some(Self::BatteryVoltageMv {
+                    voltage_mv: *voltage_mv,
+                })
+            }
+            CarEvent::Power(PowerEvent::ShutdownRequested { .. }) => Some(Self::VipSafeShutdown),
+            CarEvent::Camera(CameraEvent::ReverseChanged { engaged, .. }) => {
+                Some(Self::ReverseChanged { engaged: *engaged })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Side-effect actions emitted by [`PostDriveController`] for the host supervisor / daemon.
@@ -242,11 +295,11 @@ pub enum PowerHoldAction {
     ResumeRemovableStorage,
 }
 
-/// Deterministic bounded post-drive VIP power-hold state machine.
+/// Deterministic bounded post-drive power-hold state machine.
 #[derive(Debug, Clone)]
 pub struct PostDriveController {
     policy: PostDrivePolicy,
-    calibration: AtodCalibration,
+    telemetry_mode: BatteryTelemetryMode,
     state: PostDriveState,
     acc_on: bool,
     reverse_engaged: bool,
@@ -258,10 +311,10 @@ pub struct PostDriveController {
 }
 
 impl PostDriveController {
-    pub fn new(policy: PostDrivePolicy, calibration: AtodCalibration) -> Self {
+    pub fn new(policy: PostDrivePolicy, telemetry_mode: BatteryTelemetryMode) -> Self {
         Self {
             policy: policy.sanitized(),
-            calibration,
+            telemetry_mode,
             state: PostDriveState::Driving,
             acc_on: true,
             reverse_engaged: false,
@@ -281,8 +334,17 @@ impl PostDriveController {
         &self.policy
     }
 
-    pub fn calibration(&self) -> &AtodCalibration {
-        &self.calibration
+    pub fn telemetry_mode(&self) -> BatteryTelemetryMode {
+        self.telemetry_mode
+    }
+
+    /// Consume a vehicle-agnostic Layer-2 [`CarEvent`] directly from `greenlight-hal`.
+    /// Unrelated or implausible HAL events return an empty action vector.
+    pub fn on_hal_event(&mut self, now_ms: u64, event: &CarEvent) -> Vec<PowerHoldAction> {
+        match PowerHoldEvent::from_hal_event(event) {
+            Some(ev) => self.on_event(now_ms, ev),
+            None => Vec::new(),
+        }
     }
 
     pub fn is_reverse_engaged(&self) -> bool {
@@ -404,6 +466,11 @@ impl PostDriveController {
             }
 
             PowerHoldEvent::BatteryVoltageMv { voltage_mv } => {
+                if voltage_mv > MAX_PLAUSIBLE_BATTERY_MV {
+                    // Fail-closed defense in depth: never let an implausible/pegged reading
+                    // refresh `last_atod_ms` or clear `low_voltage_streak`.
+                    return actions;
+                }
                 if self.reverse_engaged {
                     return actions;
                 }
@@ -547,7 +614,7 @@ impl PostDriveController {
                                 YieldReason::WallClockCeilingReached { elapsed_ms },
                                 &mut actions,
                             );
-                        } else if self.calibration.is_calibrated()
+                        } else if self.telemetry_mode.is_calibrated()
                             && now_ms.saturating_sub(last_atod_ms)
                                 >= self.policy.atod_stale_timeout_ms
                         {
@@ -596,7 +663,7 @@ impl PostDriveController {
             return;
         }
         let acc_started = self.acc_off_started_ms.unwrap_or(now_ms);
-        let max_hold = self.policy.effective_max_hold_ms(&self.calibration);
+        let max_hold = self.policy.effective_max_hold_ms(self.telemetry_mode);
         let overall_sleep_deadline = acc_started.saturating_add(ABSOLUTE_MAX_HOLD_MS);
         let max_sync_before_hard_cut =
             overall_sleep_deadline.saturating_sub(self.policy.teardown_timeout_ms);

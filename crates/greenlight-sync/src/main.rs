@@ -1,10 +1,11 @@
-//! `greenlight-sync` CLI — Signed OTA Manifest Utility & DPS-150 ATOD Calibration Helper.
+//! `greenlight-sync` CLI — Layer-2 Ed25519 Signed OTA Manifest Utility.
+//!
+//! Board-specific Mazda Gen-1 VIP SPI ATOD calibration moved to Layer 1 (`greenlight-mazda-atod`).
 
 use greenlight_sync::ota::MAX_MANIFEST_ENVELOPE_BYTES;
 use greenlight_sync::{
-    AtodCalibration, ByteOrder, Ed25519PublicKey, Ed25519SigningKey, MSG_VIP_ATOD_0081,
-    OtaManifest, OtaVerifyPolicy, SampleWidth, SignedOtaEnvelope, TrustedKeyring,
-    atomic_write_sync, verify_signed_envelope, zeroize_bytes, zeroize_string,
+    Ed25519PublicKey, Ed25519SigningKey, OtaManifest, OtaVerifyPolicy, SignedOtaEnvelope,
+    TrustedKeyring, atomic_write_sync, verify_signed_envelope, zeroize_bytes, zeroize_string,
 };
 use std::fs::OpenOptions;
 use std::io::{self, Read};
@@ -144,7 +145,12 @@ fn main() -> ExitCode {
         "pubkey" => cmd_pubkey(&args[1..]),
         "sign-manifest" => cmd_sign_manifest(&args[1..]),
         "verify-manifest" => cmd_verify_manifest(&args[1..]),
-        "atod-calibrate" => cmd_atod_calibrate(&args[1..]),
+        "atod-calibrate" => {
+            eprintln!(
+                "error: `atod-calibrate` moved to Layer-1 board HAL CLI `greenlight-mazda-atod calibrate`"
+            );
+            1
+        }
         other => {
             eprintln!("error: unknown subcommand `{other}`\n");
             print_usage();
@@ -157,13 +163,12 @@ fn main() -> ExitCode {
 fn print_usage() {
     println!(
         "\
-greenlight-sync {} — Post-Drive Sync, Ed25519 OTA & VIP ATOD Tool
+greenlight-sync {} — Post-Drive Sync & Ed25519 OTA Tool
 
 USAGE:
   greenlight-sync pubkey (--seed-file <0600-PATH> | --seed-stdin)
   greenlight-sync sign-manifest --key-id <ID> (--seed-file <0600-PATH> | --seed-stdin) --in <MANIFEST.json> --out <SIGNED.json>
-  greenlight-sync verify-manifest --key-id <ID> --pubkey-hex <64-HEX> --in <SIGNED.json> [--current-version <N>] [--now-epoch <S> | --allow-unverified-clock]
-  greenlight-sync atod-calibrate --raw-low <U16> --mv-low <MV> --raw-high <U16> --mv-high <MV> [--msg-id <0x0081|0x0083>] [--byte-offset <N>] [--width <u8|u16le|u16be>] [--check-raw <U16>]",
+  greenlight-sync verify-manifest --key-id <ID> --pubkey-hex <64-HEX> --in <SIGNED.json> [--current-version <N>] [--now-epoch <S> | --allow-unverified-clock]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -173,26 +178,6 @@ fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Stri
     args.get(*idx)
         .cloned()
         .ok_or_else(|| format!("missing value for `{flag}`"))
-}
-
-fn parse_u16_auto(raw: &str) -> Result<u16, String> {
-    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        u16::from_str_radix(hex, 16).map_err(|_| format!("invalid hex u16 `{raw}`"))
-    } else {
-        raw.parse::<u16>()
-            .map_err(|_| format!("invalid u16 `{raw}`"))
-    }
-}
-
-fn parse_sample_width(raw: &str) -> Result<SampleWidth, String> {
-    match raw.to_ascii_lowercase().as_str() {
-        "u8" => Ok(SampleWidth::U8),
-        "u16le" | "u16-le" | "le" => Ok(SampleWidth::U16(ByteOrder::LittleEndian)),
-        "u16be" | "u16-be" | "be" => Ok(SampleWidth::U16(ByteOrder::BigEndian)),
-        _ => Err(format!(
-            "invalid --width `{raw}` (expected u8, u16le, or u16be)"
-        )),
-    }
 }
 
 fn cmd_pubkey(args: &[String]) -> i32 {
@@ -419,99 +404,6 @@ fn cmd_verify_manifest(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("VERIFY_FAIL: {e}");
-            1
-        }
-    }
-}
-
-fn cmd_atod_calibrate(args: &[String]) -> i32 {
-    let mut raw_low: Option<u16> = None;
-    let mut mv_low: Option<u32> = None;
-    let mut raw_high: Option<u16> = None;
-    let mut mv_high: Option<u32> = None;
-    let mut msg_id: u16 = MSG_VIP_ATOD_0081;
-    let mut byte_offset: usize = 0;
-    let mut width = SampleWidth::U16(ByteOrder::LittleEndian);
-    let mut check_raw: Option<u16> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        let r: Result<(), String> = (|| {
-            match args[i].as_str() {
-                "--raw-low" => {
-                    raw_low = Some(
-                        next_val(args, &mut i, "--raw-low")?
-                            .parse()
-                            .map_err(|_| "bad --raw-low")?,
-                    )
-                }
-                "--mv-low" => {
-                    mv_low = Some(
-                        next_val(args, &mut i, "--mv-low")?
-                            .parse()
-                            .map_err(|_| "bad --mv-low")?,
-                    )
-                }
-                "--raw-high" => {
-                    raw_high = Some(
-                        next_val(args, &mut i, "--raw-high")?
-                            .parse()
-                            .map_err(|_| "bad --raw-high")?,
-                    )
-                }
-                "--mv-high" => {
-                    mv_high = Some(
-                        next_val(args, &mut i, "--mv-high")?
-                            .parse()
-                            .map_err(|_| "bad --mv-high")?,
-                    )
-                }
-                "--msg-id" => {
-                    msg_id = parse_u16_auto(&next_val(args, &mut i, "--msg-id")?)?;
-                }
-                "--byte-offset" => {
-                    byte_offset = next_val(args, &mut i, "--byte-offset")?
-                        .parse()
-                        .map_err(|_| "bad --byte-offset")?;
-                }
-                "--width" => {
-                    width = parse_sample_width(&next_val(args, &mut i, "--width")?)?;
-                }
-                "--check-raw" => {
-                    check_raw = Some(
-                        next_val(args, &mut i, "--check-raw")?
-                            .parse()
-                            .map_err(|_| "bad --check-raw")?,
-                    )
-                }
-                other => return Err(format!("unknown arg `{other}`")),
-            }
-            Ok(())
-        })();
-        if let Err(e) = r {
-            eprintln!("error: {e}");
-            return 1;
-        }
-        i += 1;
-    }
-
-    let (Some(rl), Some(ml), Some(rh), Some(mh)) = (raw_low, mv_low, raw_high, mv_high) else {
-        eprintln!("error: --raw-low, --mv-low, --raw-high, and --mv-high are required");
-        return 1;
-    };
-    match AtodCalibration::from_two_points(msg_id, byte_offset, width, rl, ml, rh, mh) {
-        Ok(cal) => {
-            println!("{}", serde_json::to_string_pretty(&cal).unwrap());
-            if let Some(sample) = check_raw {
-                match cal.raw_to_mv(sample) {
-                    Some(mv) => println!("check raw={sample} -> {mv} mV"),
-                    None => println!("check raw={sample} -> OUT_OF_RANGE (fault)"),
-                }
-            }
-            0
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
             1
         }
     }

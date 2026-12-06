@@ -9,6 +9,9 @@ use std::fmt;
 
 pub const HAL_API_VERSION: u16 = 1;
 pub const DEFAULT_SOCKET_PATH: &str = "/run/greenlight/hal.sock";
+/// Upper bound of plausible 12 V automotive battery/alternator rail readings (20.0 V).
+/// Readings above this (e.g. pegged `0xFFFF` ADC / CAN SNA) must be rejected fail-closed.
+pub const MAX_PLAUSIBLE_BATTERY_MV: u32 = 20_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HalEnvelope {
@@ -113,6 +116,9 @@ pub enum PowerEvent {
     IgnitionChanged { state: IgnitionState },
     ShutdownRequested { reason: ShutdownReason, deadline_ms: u32 },
     WatchdogHeartbeat { seq: u32, uptime_ms: u64 },
+    /// Calibrated, plausibility-checked 12 V vehicle battery rail reading in millivolts
+    /// emitted by Layer-1 board HALs (e.g. Mazda Gen-1 VIP SPI ATOD `0x0081`/`0x0083`).
+    BatteryVoltageMv { voltage_mv: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -738,6 +744,10 @@ mod tests {
                     key: VehicleSettingKey::HudHeight,
                     value: VehicleSettingValue::Int(2),
                 }),
+            ),
+            HalEnvelope::event(
+                105,
+                CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 12_450 }),
             ),
         ];
 

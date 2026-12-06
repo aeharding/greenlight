@@ -20,6 +20,10 @@ pub mod mfi;
 pub mod tuner;
 pub mod vip;
 
+pub use crate::vip::{
+    AtodByteOrder, AtodCalibration, AtodReading, AtodSample, AtodSampleWidth, decode_atod_frame,
+};
+
 use crate::audio::{AudioDspRouter, AudioHardware, MockAudioHardware};
 use crate::backlight::{BacklightSink, DayNightBacklightController, MockBacklightSink};
 use crate::hardkeys::SmartHardKeyDecoder;
