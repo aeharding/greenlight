@@ -1188,7 +1188,8 @@ fn static_safety_gate_passes_repo_and_catches_every_forbidden_mutation() {
         );
     }
 
-    // Issue #44 [8/11]: Target BusyBox POSIX sh -n & GNU-flag lint MUST catch bashisms & GNU ps/date/grep flags!
+    // Issue #44 [8/11]: Target BusyBox POSIX sh -n & GNU-flag lint MUST catch bashisms & GNU ps/date/grep flags
+    // (including quoted `date "+%s%N"` per P2-1)!
     {
         let fx = make_clean_fixture("busybox-gnu-flags");
         std::fs::create_dir_all(fx.path().join("board/mazda-gen1/init")).unwrap();
@@ -1196,7 +1197,7 @@ fn static_safety_gate_passes_repo_and_catches_every_forbidden_mutation() {
             fx.path().join("board/mazda-gen1/init/init"),
             "#!/bin/sh\n\
              ps aux | grep -P 'foo'\n\
-             TS=$(date +%s%N)\n\
+             TS=$(date \"+%s%N\")\n\
              if [[ \"$TS\" != \"\" ]]; then echo ok; fi\n",
         )
         .unwrap();
@@ -1206,7 +1207,7 @@ fn static_safety_gate_passes_repo_and_catches_every_forbidden_mutation() {
                 && err.contains("BusyBox-incompatible GNU grep -P")
                 && err.contains("BusyBox-incompatible GNU date %N")
                 && err.contains("Bashism [[ ... ]]"),
-            "expected [8/11] BusyBox/GNU-flag violations on stderr:\n{err}"
+            "expected [8/11] BusyBox/GNU-flag violations (incl. quoted date %N) on stderr:\n{err}"
         );
     }
 
@@ -1296,9 +1297,89 @@ fn static_safety_gate_passes_repo_and_catches_every_forbidden_mutation() {
             !bad_out.status.success() && bad_err.contains("DOUBLE_COMPRESSED"),
             "double-compressed zImage MUST FAIL:\nstderr:\n{bad_err}"
         );
+
+        // P1-1: Legacy LZ4 (CONFIG_KERNEL_LZ4=y) zImage single-stage PASS vs nested LZ4/gzip FAIL!
+        let lz4_good = fx.path().join("zImage-lz4-single");
+        let lz4_bad_lz4 = fx.path().join("zImage-lz4-nested-lz4");
+        let lz4_bad_gz = fx.path().join("zImage-lz4-nested-gz");
+        let py_lz4 = Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                r#"
+import gzip, struct, sys
+def lz4_encode_literals(data):
+    out = bytearray()
+    n = len(data)
+    if n < 15:
+        out.append(n << 4)
+    else:
+        out.append(15 << 4)
+        rem = n - 15
+        while rem >= 255:
+            out.append(255)
+            rem -= 255
+        out.append(rem)
+    out.extend(data)
+    return bytes(out)
+def lz4_legacy_frame(data):
+    blk = lz4_encode_literals(data)
+    return b"\x02\x21\x4c\x18" + struct.pack("<I", len(blk)) + blk
+# Include a fake literal-pool magic + 4-byte Linux size_append trailer to mimic real ARM zImage!
+stub = b"ARM_STUB" + b"\x02\x21\x4c\x18\xff\xff\xff\xe5" + b"STUB_END"
+raw_cpio = b"070701" + b"0" * 104 + b"TRAILER!!!\0" + b"\0" * 64
+img_good = b"ARM_KERNEL_LZ4" * 8 + raw_cpio
+img_bad_lz4 = b"ARM_KERNEL_LZ4" * 8 + lz4_legacy_frame(raw_cpio)
+img_bad_gz = b"ARM_KERNEL_LZ4" * 8 + gzip.compress(raw_cpio)
+open(sys.argv[1], "wb").write(stub + lz4_legacy_frame(img_good) + struct.pack("<I", len(img_good)))
+open(sys.argv[2], "wb").write(stub + lz4_legacy_frame(img_bad_lz4) + struct.pack("<I", len(img_bad_lz4)))
+open(sys.argv[3], "wb").write(stub + lz4_legacy_frame(img_bad_gz) + struct.pack("<I", len(img_bad_gz)))
+"#,
+            ])
+            .arg(&lz4_good)
+            .arg(&lz4_bad_lz4)
+            .arg(&lz4_bad_gz)
+            .status()
+            .expect("generate synthetic LZ4 zImage fixtures");
+        assert!(py_lz4.success());
+
+        let lz4_good_out = Command::new("bash")
+            .arg(&script)
+            .arg("--strict")
+            .arg("--root")
+            .arg(fx.path())
+            .arg("--zimage")
+            .arg(&lz4_good)
+            .output()
+            .expect("run gate on single-compressed LZ4 zImage");
+        let lz4_good_stdout = String::from_utf8_lossy(&lz4_good_out.stdout);
+        assert!(
+            lz4_good_out.status.success()
+                && lz4_good_stdout.contains("piggy=lz4")
+                && lz4_good_stdout.contains("raw_cpio=True"),
+            "single-compressed LZ4 zImage should pass:\nstdout:\n{lz4_good_stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&lz4_good_out.stderr)
+        );
+
+        for (label, path) in [("lz4-in-lz4", &lz4_bad_lz4), ("gz-in-lz4", &lz4_bad_gz)] {
+            let out = Command::new("bash")
+                .arg(&script)
+                .arg("--strict")
+                .arg("--root")
+                .arg(fx.path())
+                .arg("--zimage")
+                .arg(path)
+                .output()
+                .expect("run gate on double-compressed LZ4 zImage");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains("DOUBLE_COMPRESSED"),
+                "double-compressed {label} zImage MUST FAIL:\nstderr:\n{err}"
+            );
+        }
     }
 
-    // Issue #44 [11/11]: Unreaped Command::spawn() guard MUST catch unreaped & discarded children!
+    // Issue #44 [11/11]: Unreaped Command::spawn() guard MUST catch unreaped & single/multiline discarded children!
     {
         let fx = make_clean_fixture("unreaped-command-spawn");
         std::fs::write(
@@ -1316,14 +1397,18 @@ fn static_safety_gate_passes_repo_and_catches_every_forbidden_mutation() {
         std::fs::write(
             fx.path().join("crates/greenlight-demo/src/lib.rs"),
             "use std::process::Command;\n\
-             pub fn discard_child() { let _ = Command::new(\"btmgmt\").spawn(); }\n\
+             pub fn discard_child_multiline() {\n\
+                 let _ = Command::new(\"btmgmt\")\n\
+                     .args([\"power\", \"on\"])\n\
+                     .spawn();\n\
+             }\n\
              pub fn fake_wait(mut c: std::process::Child) { let _ = c.wait(); }\n",
         )
         .unwrap();
         let (ok2, _out2, err2) = run_gate(&script, fx.path());
         assert!(
             !ok2 && err2.contains("Discarded Command::spawn() Child handle"),
-            "expected [11/11] discarded Child failure on stderr:\n{err2}"
+            "expected [11/11] multiline discarded Child failure on stderr:\n{err2}"
         );
     }
 }

@@ -1029,6 +1029,7 @@ else
 
     # Strip `#` comments and single/double-quoted literals (including multiline `awk '...'`)
     # so we inspect only real shell commands/tokens for Bashisms and GNU-only BusyBox traps.
+    # Keep `no_comment` (for single-line quoted args like `date "+%s%N"`) separate from multiline `'...'`.
     SH_HITS="$(awk '
       BEGIN {
         sq = sprintf("%c", 39)
@@ -1039,17 +1040,22 @@ else
         line = $0
         n = length(line)
         code = ""
+        no_comment = ""
+        started_in_sq = in_sq
         for (i = 1; i <= n; i++) {
           ch = substr(line, i, 1)
           if (in_sq) {
+            if (!started_in_sq) no_comment = no_comment ch
             if (ch == sq) {
               in_sq = 0
             }
             continue
           }
           if (in_dq) {
+            no_comment = no_comment ch
             if (ch == "\\" && i < n) {
               i++
+              no_comment = no_comment substr(line, i, 1)
               continue
             }
             if (ch == "\"") {
@@ -1058,18 +1064,22 @@ else
             continue
           }
           if (ch == "\\" && i < n) {
-            code = code ch substr(line, i + 1, 1)
+            nxt = substr(line, i + 1, 1)
+            code = code ch nxt
+            no_comment = no_comment ch nxt
             i++
             continue
           }
           if (ch == sq) {
             in_sq = 1
             code = code " "
+            if (!started_in_sq) no_comment = no_comment ch
             continue
           }
           if (ch == "\"") {
             in_dq = 1
             code = code " "
+            no_comment = no_comment ch
             continue
           }
           if (ch == "#") {
@@ -1079,6 +1089,7 @@ else
             }
           }
           code = code ch
+          no_comment = no_comment ch
         }
 
         if (code ~ /(^|[[:space:];|&()!])\[\[([[:space:]]|$)/) {
@@ -1099,7 +1110,7 @@ else
         if (code ~ /(^|[[:space:];|&()\/])ps[[:space:]]+(aux|-ef|-eo)([[:space:]]|$)/) {
           printf "%d:BusyBox-incompatible GNU ps flag (use ps or ps w / /proc)\n", NR
         }
-        if (code ~ /(^|[[:space:];|&()\/])date[[:space:]]+[^;|&]*%N/) {
+        if (no_comment ~ /(^|[[:space:];|&()\/])date[[:space:]]+[^;|&]*%N/) {
           printf "%d:BusyBox-incompatible GNU date %%N nanosecond specifier\n", NR
         }
         if (code ~ /(^|[[:space:];|&()\/])grep[[:space:]]+-[A-Za-z]*P([[:space:]]|$)/) {
@@ -1284,13 +1295,118 @@ if [[ -n "${ZIMAGE_PATH}" ]]; then
     ZIMG_OUT=""
     ZIMG_RC=0
     ZIMG_OUT="$(python3 -B - "${ZIMAGE_PATH}" << 'PYEOF'
-import gzip, lzma, subprocess, sys, zlib
+import lzma, struct, subprocess, sys, zlib
 
 path = sys.argv[1]
 data = open(path, "rb").read()
 
+LZ4_LEGACY_MAGIC = b"\x02\x21\x4c\x18"
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+MAX_LZ4_LEGACY_BLOCK = 9 * 1024 * 1024
+
+def lz4_decompress_block(src, max_out=None):
+    out = bytearray()
+    i = 0
+    n = len(src)
+    while i < n:
+        token = src[i]
+        i += 1
+        lit_len = token >> 4
+        if lit_len == 15:
+            while True:
+                if i >= n:
+                    raise ValueError("truncated literal length")
+                b = src[i]
+                i += 1
+                lit_len += b
+                if b != 255:
+                    break
+        if i + lit_len > n:
+            raise ValueError("truncated literals")
+        out.extend(src[i : i + lit_len])
+        i += lit_len
+        if max_out is not None and len(out) >= max_out:
+            return bytes(out[:max_out])
+        if i == n:
+            break
+        if i + 2 > n:
+            raise ValueError("truncated match offset")
+        offset = src[i] | (src[i + 1] << 8)
+        i += 2
+        if offset == 0 or offset > len(out):
+            raise ValueError("invalid match offset")
+        match_len = (token & 0x0F) + 4
+        if (token & 0x0F) == 15:
+            while True:
+                if i >= n:
+                    raise ValueError("truncated match length")
+                b = src[i]
+                i += 1
+                match_len += b
+                if b != 255:
+                    break
+        start = len(out) - offset
+        if offset >= match_len:
+            out.extend(out[start : start + match_len])
+        else:
+            pattern = bytes(out[start:])
+            reps, rem = divmod(match_len, len(pattern))
+            out.extend(pattern * reps)
+            if rem:
+                out.extend(pattern[:rem])
+        if max_out is not None and len(out) >= max_out:
+            return bytes(out[:max_out])
+    return bytes(out)
+
+def decompress_lz4_legacy(blob, pos, max_out=None):
+    if blob[pos : pos + 4] != LZ4_LEGACY_MAGIC:
+        return None
+    cur = pos + 4
+    n = len(blob)
+    out = bytearray()
+    blocks = 0
+    while cur + 4 <= n:
+        # Stop cleanly if a concatenated legacy header or non-block trailer begins after >= 1 block
+        if blocks > 0 and blob[cur : cur + 4] == LZ4_LEGACY_MAGIC:
+            cur += 4
+            continue
+        blk_len = struct.unpack_from("<I", blob, cur)[0]
+        if blk_len == 0 or blk_len > MAX_LZ4_LEGACY_BLOCK or cur + 4 + blk_len > n:
+            break
+        try:
+            remaining = None if max_out is None else max(0, max_out - len(out))
+            dec = lz4_decompress_block(blob[cur + 4 : cur + 4 + blk_len], max_out=remaining)
+        except ValueError:
+            break
+        out.extend(dec)
+        cur += 4 + blk_len
+        blocks += 1
+        if max_out is not None and len(out) >= max_out:
+            return (bytes(out[:max_out]), cur)
+    if blocks == 0:
+        return None
+    return (bytes(out), cur)
+
 def try_decompress_piggy(blob):
-    # Search for gzip, xz, zstd, or legacy lz4 piggy payloads inside ARM zImage
+    # Search for legacy LZ4 (CONFIG_KERNEL_LZ4=y), gzip, xz, or zstd piggy payloads inside ARM zImage.
+    # Track each candidate's (kind, start_pos, end_pos, out), discard candidates strictly nested
+    # inside an outer candidate's compressed byte span (e.g. gzip stored as literals inside LZ4!),
+    # and pick the largest top-level payload so ARM stub literal-pool constants never spoof piggy.
+    candidates = []
+    def consider(kind, pos, end_pos, out):
+        if out is not None and len(out) >= 64 and end_pos > pos:
+            candidates.append((kind, pos, end_pos, out))
+
+    idx = 0
+    while True:
+        pos = blob.find(LZ4_LEGACY_MAGIC, idx)
+        if pos < 0:
+            break
+        res = decompress_lz4_legacy(blob, pos)
+        if res is not None:
+            consider("lz4", pos, res[1], res[0])
+        idx = pos + 1
+
     idx = 0
     while True:
         pos = blob.find(b"\x1f\x8b\x08", idx)
@@ -1299,8 +1415,8 @@ def try_decompress_piggy(blob):
         try:
             d = zlib.decompressobj(16 + zlib.MAX_WBITS)
             out = d.decompress(blob[pos:])
-            if len(out) >= 64:
-                return ("gzip", pos, out)
+            end_pos = len(blob) - len(d.unused_data)
+            consider("gzip", pos, end_pos, out)
         except Exception:
             pass
         idx = pos + 1
@@ -1311,14 +1427,34 @@ def try_decompress_piggy(blob):
         if pos < 0:
             break
         try:
-            out = lzma.decompress(blob[pos:])
-            if len(out) >= 64:
-                return ("xz", pos, out)
+            dec = lzma.LZMADecompressor()
+            out = dec.decompress(blob[pos:])
+            end_pos = len(blob) - len(dec.unused_data)
+            consider("xz", pos, end_pos, out)
         except Exception:
             pass
         idx = pos + 1
 
-    return None
+    idx = 0
+    while True:
+        pos = blob.find(ZSTD_MAGIC, idx)
+        if pos < 0:
+            break
+        try:
+            p = subprocess.run(["zstd", "-dc"], input=blob[pos:], capture_output=True, timeout=5)
+            consider("zstd", pos, len(blob), p.stdout)
+        except Exception:
+            pass
+        idx = pos + 1
+
+    top_level = [
+        c for c in candidates
+        if not any(o[1] < c[1] < o[2] for o in candidates)
+    ]
+    if not top_level:
+        return None
+    kind, pos, _end, out = max(top_level, key=lambda c: len(c[3]))
+    return (kind, pos, out)
 
 piggy = try_decompress_piggy(data)
 if piggy is None:
@@ -1329,6 +1465,17 @@ kind, off, image = piggy
 
 # Scan decompressed kernel Image for a nested compressed initramfs that decompresses to newc cpio (070701/070702)
 def find_nested_cpio(img):
+    # Check nested legacy LZ4
+    idx = 0
+    while True:
+        pos = img.find(LZ4_LEGACY_MAGIC, idx)
+        if pos < 0:
+            break
+        res = decompress_lz4_legacy(img, pos, max_out=64)
+        if res is not None and (res[0].startswith(b"070701") or res[0].startswith(b"070702")):
+            return ("lz4", pos)
+        idx = pos + 1
+
     # Check nested gzip
     idx = 0
     while True:
@@ -1362,7 +1509,7 @@ def find_nested_cpio(img):
     # Check nested zstd (via zstd CLI if present)
     idx = 0
     while True:
-        pos = img.find(b"\x28\xb5\x2f\xfd", idx)
+        pos = img.find(ZSTD_MAGIC, idx)
         if pos < 0:
             break
         try:
@@ -1426,6 +1573,7 @@ else
         has_cmd = 0
         spawn_ln = 0
         discarded_ln = 0
+        discard_stmt = 0
         has_reaper = 0
       }
       {
@@ -1501,11 +1649,17 @@ else
         if (out ~ /Command::new[[:space:]]*\(/) {
           has_cmd = 1
         }
+        if (out ~ /(^|[^A-Za-z0-9_])let[[:space:]]+_[[:space:]]*=/) {
+          discard_stmt = 1
+        }
         if (out ~ /\.spawn[[:space:]]*\([[:space:]]*\)/) {
           if (spawn_ln == 0) spawn_ln = NR
-          if (out ~ /let[[:space:]]+_[[:space:]]*=.*\.spawn[[:space:]]*\([[:space:]]*\)/) {
+          if (discard_stmt || out ~ /let[[:space:]]+_[[:space:]]*=.*\.spawn[[:space:]]*\([[:space:]]*\)/) {
             if (discarded_ln == 0) discarded_ln = NR
           }
+        }
+        if (discard_stmt && out ~ /;/) {
+          discard_stmt = 0
         }
         if (out ~ /(\.wait[[:space:]]*\(|\.try_wait[[:space:]]*\(|\.wait_with_output[[:space:]]*\(|waitpid[[:space:]]*\()/) {
           has_reaper = 1
