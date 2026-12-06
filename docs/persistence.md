@@ -98,9 +98,22 @@ Header parsing requires exact 8 hex digits for `crc32=`, strict unsigned digits 
 
 ---
 
-## 0.41 s ACC-OFF Power-Cut Quiesce Timeline & FMVSS 111 Isolation (#4)
+## ACC-OFF Power-Cut Quiesce Timeline & FMVSS 111 Isolation (#4)
 
-On Mazda Gen-1, switched ACC pin `1K` drops external USB hub / SD card power **0.41 s (410 ms)** after ACC OFF while the i.MX6 remains awake under VIP power hold.
+### Empirical Mazda Gen-1 Real-Silicon ACC-OFF Timeline (Linux 7.3.7 + Renesas VIP)
+Measured on live Mazda Gen-1 bench hardware with 4 ms `DI_ACC_SENSE` (`gpio-106`) polling and UART2 millisecond timestamps relative to switched-ACC (pin `1K`) relay open (`T = 0`):
+
+| Elapsed Time | Observed Hardware / Kernel Event | Implication |
+| :--- | :--- | :--- |
+| **`T + 0 ms`** | Switched ACC (pin `1K`) opens | ACC-fed center-console USB/SD hub rail begins discharging |
+| **`T + 130 ms`** | `EXT4-fs (sda2/sda4): shut down requested (2)` | ACC-fed external USB/SD hub disconnects **first**; kernel deletes `/sys/block/sd*` |
+| **`T + 238 ms`** | `DI_ACC_SENSE` (`gpio-106` / `GPIO4_IO10`) `0 → 1` | RC-filtered SoC ACC sense line crosses threshold (`108 ms` after ACC-fed USB hub collapse) |
+| **`T + 1032 ms`** | Renesas VIP SPI `0x0044 [02, 00]` (`AccChanged { on: false }`) | VIP debounced ACC-OFF notification (`+825 ms` after `gpio-106`) |
+| **`T + 3716 ms`** | Renesas VIP SPI `0x0041 [02, 00]` | Secondary VIP standby frame |
+
+**Architectural Consequence (Two-Layer Power-Loss Protection):**
+1. **Primary durability barrier (zero-race on ACC-fed USB hubs):** Because an ACC-fed center-console USB/SD hub collapses at **`T + 130 ms`** — ahead of both RC-filtered `gpio-106` (`T + 238 ms`) and VIP `0x0044` (`T + 1032 ms`) — `GL_DATA` is always mounted with **`rw,sync,noatime,nosuid,nodev,noexec`** and every `GLP1` / vault commit uses atomic **`tmp -> fsync(tmp) -> rename -> fsync(dir)`** with `.bak` double-buffering immediately at write time (plus immediate vault sync on pairing/connect). Even an instantaneous hard power cut leaves zero torn records.
+2. **Secondary quiesce barrier (B+-powered hubs, soft `ShutdownRequested`, & Reboot-to-Stock):** On `PowerEvent::AccChanged { on: false }` / `ShutdownRequested` / Reboot-to-Stock, `gl-persist-quiesce` executes a bounded `<= 250 ms` flush + `syncfs` + `MS_REMOUNT | MS_RDONLY` sequence. If an ACC-fed hub already disconnected `/sys/block/sd*` before quiesce ran, `QuiesceFast` detects the vanished removable mount and emits a clear diagnostic warning (`removable mount /mnt/data (...) already disconnected before quiesce ... prior rw,sync commits durable`) rather than silently failing; if the mount is already read-only, `QuiesceFast` reports `storage_was_persistent=true, remounted_read_only=true` cleanly with zero writes.
 
 ### Quiesce Sequence
 On `PowerEvent::AccChanged { on: false }` / `ShutdownRequested`:

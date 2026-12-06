@@ -319,7 +319,10 @@ fn cmd_quiesce(args: &[String]) -> i32 {
     for w in &rep.warnings {
         eprintln!("QUIESCE_WARN: {w}");
     }
-    if rep.storage_was_persistent && !rep.filesystem_synced {
+    if rep.storage_was_persistent
+        && !rep.filesystem_synced
+        && !(rep.remounted_read_only && rep.warnings.is_empty())
+    {
         1
     } else {
         0

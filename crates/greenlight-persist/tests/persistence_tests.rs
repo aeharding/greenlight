@@ -2255,3 +2255,149 @@ fn linux_storage_platform_reads_proc_mounts_syncs_and_falls_back_in_memory_witho
         "non-removable Linux rootfs/tmpfs must cleanly fall back to InMemory"
     );
 }
+
+#[test]
+fn real_silicon_acc_off_usb_disconnect_emits_clear_quiesce_diagnostic_and_handles_already_ro() {
+    // Case 1: Real Mazda Gen-1 ACC cut (T+130 ms USB hub collapse -> /sys/block/sda vanished
+    // before VIP 0x0044 arrived at T+1032 ms). `/mnt/data` is still listed in /proc/mounts,
+    // while `inspect_sys_block("sda")` returns empty SysBlockInfo.
+    let mnt = TempDir::new("acc-usb-disconnected");
+    let mnt_str = mnt.path().to_str().unwrap();
+    let plat_gone = MockStoragePlatform {
+        proc_mounts: format!("/dev/sda4 {mnt_str} ext4 rw,sync,noatime 0 0\n"),
+        // Intentionally empty `sys_blocks` — simulates kernel removing /sys/block/sda on USB drop!
+        ..MockStoragePlatform::default()
+    };
+    let cfg_gone = PersistConfig {
+        discovery: DiscoveryConfig {
+            policy: StoragePolicy::RemovableOnly,
+            access_mode: AccessMode::ReadWrite,
+            explicit_dir: None,
+            candidate_mounts: vec![mnt.path().to_path_buf()],
+            candidate_devices: Vec::new(),
+            allow_auto_mount: false,
+            ..DiscoveryConfig::default()
+        },
+        vaults: Vec::new(),
+    };
+    let rep_gone = PersistManager::quiesce_mounted_only(
+        cfg_gone,
+        Box::new(plat_gone),
+        Instant::now(),
+        DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+    );
+    assert!(!rep_gone.storage_was_persistent);
+    assert_eq!(rep_gone.warnings.len(), 1);
+    assert!(
+        rep_gone.warnings[0].contains("already disconnected before quiesce")
+            && rep_gone.warnings[0].contains("/sys/block/sda")
+            && rep_gone.warnings[0].contains("prior rw,sync commits durable"),
+        "unexpected disconnect warning: {:?}",
+        rep_gone.warnings
+    );
+
+    // Pure bench/simulator InMemory with NO candidate mount present must keep warnings empty!
+    let rep_empty = PersistManager::quiesce_mounted_only(
+        PersistConfig::in_memory(),
+        Box::new(MockStoragePlatform::default()),
+        Instant::now(),
+        DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+    );
+    assert!(!rep_empty.storage_was_persistent);
+    assert!(rep_empty.warnings.is_empty());
+
+    // Case 2: Already-RO verified removable mount during QuiesceFast -> reports persistent=true,
+    // remounted_read_only=true, warnings empty, ZERO disk writes or remounts!
+    let ro_mnt = TempDir::new("acc-already-ro");
+    let ro_str = ro_mnt.path().to_str().unwrap();
+    let mut plat_ro = MockStoragePlatform {
+        proc_mounts: format!("/dev/sda4 {ro_str} ext4 ro,noatime,sync 0 0\n"),
+        ..MockStoragePlatform::default()
+    };
+    plat_ro.sys_blocks.insert("sda".into(), usb_sd_sys());
+    let cfg_ro = PersistConfig {
+        discovery: DiscoveryConfig {
+            policy: StoragePolicy::RemovableOnly,
+            access_mode: AccessMode::QuiesceFast,
+            explicit_dir: None,
+            candidate_mounts: vec![ro_mnt.path().to_path_buf()],
+            candidate_devices: Vec::new(),
+            allow_auto_mount: false,
+            ..DiscoveryConfig::default()
+        },
+        vaults: Vec::new(),
+    };
+    let rep_ro = PersistManager::quiesce_mounted_only(
+        cfg_ro,
+        Box::new(plat_ro),
+        Instant::now(),
+        DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+    );
+    assert!(rep_ro.storage_was_persistent);
+    assert!(rep_ro.remounted_read_only);
+    assert!(!rep_ro.filesystem_synced);
+    assert!(rep_ro.warnings.is_empty());
+
+    // Case 3: Already-RO primary mount paired with active RW secondary removable mount ->
+    // QuiesceFast MUST prefer and quiesce the active RW mount!
+    let rw_secondary = TempDir::new("acc-rw-secondary");
+    let rw_sec_str = rw_secondary.path().to_str().unwrap();
+    let mut plat_mixed = MockStoragePlatform {
+        proc_mounts: format!(
+            "/dev/sda4 {ro_str} ext4 ro,noatime 0 0\n/dev/sdb1 {rw_sec_str} vfat rw,noatime 0 0\n"
+        ),
+        ..MockStoragePlatform::default()
+    };
+    plat_mixed.sys_blocks.insert("sda".into(), usb_sd_sys());
+    plat_mixed.sys_blocks.insert("sdb".into(), usb_sd_sys());
+    let cfg_mixed = PersistConfig {
+        discovery: DiscoveryConfig {
+            policy: StoragePolicy::RemovableOnly,
+            access_mode: AccessMode::QuiesceFast,
+            explicit_dir: None,
+            candidate_mounts: vec![ro_mnt.path().to_path_buf(), rw_secondary.path().to_path_buf()],
+            candidate_devices: Vec::new(),
+            allow_auto_mount: false,
+            ..DiscoveryConfig::default()
+        },
+        vaults: Vec::new(),
+    };
+    let rep_mixed = PersistManager::quiesce_mounted_only(
+        cfg_mixed,
+        Box::new(plat_mixed),
+        Instant::now(),
+        DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+    );
+    assert!(rep_mixed.storage_was_persistent);
+    assert!(rep_mixed.filesystem_synced);
+    assert!(rep_mixed.remounted_read_only);
+    assert!(rep_mixed.warnings.is_empty());
+
+    // Case 4: RemovableOnly + explicit_dir on an already-RO mount under QuiesceFast!
+    let ro_data = ro_mnt.path().join(DATA_SUBDIR_NAME);
+    fs::create_dir_all(&ro_data).unwrap();
+    let mut plat_explicit_ro = MockStoragePlatform {
+        proc_mounts: format!("/dev/sda4 {ro_str} ext4 ro,noatime 0 0\n"),
+        ..MockStoragePlatform::default()
+    };
+    plat_explicit_ro.sys_blocks.insert("sda".into(), usb_sd_sys());
+    let cfg_explicit_ro = PersistConfig {
+        discovery: DiscoveryConfig {
+            policy: StoragePolicy::RemovableOnly,
+            access_mode: AccessMode::QuiesceFast,
+            explicit_dir: Some(ro_data),
+            allow_auto_mount: false,
+            ..DiscoveryConfig::default()
+        },
+        vaults: Vec::new(),
+    };
+    let rep_exp_ro = PersistManager::quiesce_mounted_only(
+        cfg_explicit_ro,
+        Box::new(plat_explicit_ro),
+        Instant::now(),
+        DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+    );
+    assert!(rep_exp_ro.storage_was_persistent);
+    assert!(rep_exp_ro.remounted_read_only);
+    assert!(rep_exp_ro.warnings.is_empty());
+}

@@ -849,7 +849,7 @@ fn verify_removable_dir_internal(
 
     match classify_device(&resolved_device, &entry.fstype, &sys) {
         DeviceSafety::SafeRemovable => {
-            if access_mode != AccessMode::ReadOnly && entry.read_only {
+            if access_mode == AccessMode::ReadWrite && entry.read_only {
                 return Err(StorageError::MountFailed(format!(
                     "{} ({}) is mounted read-only",
                     entry.mount_point.display(),
@@ -993,6 +993,9 @@ pub fn discover_storage(
     };
     let mounts = parse_proc_mounts(&raw_mounts);
 
+    let mut already_ro_fallback: Option<StorageMode> = None;
+    let mut quiesce_rejection_reason: Option<String> = None;
+
     for mp in &cfg.candidate_mounts {
         let Some(entry) = find_mount_for_path(&mounts, mp) else {
             continue;
@@ -1000,61 +1003,134 @@ pub fn discover_storage(
         if entry.mount_point != *mp {
             continue;
         }
-        if cfg.access_mode != AccessMode::ReadOnly && entry.read_only {
+        if cfg.access_mode == AccessMode::ReadWrite && entry.read_only {
             continue;
         }
-        if platform.verify_mount_boundary(&entry.mount_point).is_err() {
+        if let Err(e) = platform.verify_mount_boundary(&entry.mount_point) {
+            if cfg.access_mode == AccessMode::QuiesceFast && quiesce_rejection_reason.is_none() {
+                quiesce_rejection_reason = Some(format!(
+                    "removable mount {} ({}, {}) skipped before quiesce: {e}",
+                    entry.mount_point.display(),
+                    entry.device,
+                    entry.fstype
+                ));
+            }
             continue;
         }
         if is_cmu_boot_partition(&entry.mount_point) {
             continue;
         }
-        let Ok((_, mp_dev)) = open_dir_nofollow(&entry.mount_point, None) else {
-            continue;
+        let mp_dev = match open_dir_nofollow(&entry.mount_point, None) {
+            Ok((_, dev)) => dev,
+            Err(e) => {
+                if cfg.access_mode == AccessMode::QuiesceFast && quiesce_rejection_reason.is_none()
+                {
+                    quiesce_rejection_reason = Some(format!(
+                        "removable mount {} ({}, {}) already inaccessible before quiesce (USB/SD likely disconnected by ACC power cut; prior rw,sync commits durable): {e}",
+                        entry.mount_point.display(),
+                        entry.device,
+                        entry.fstype
+                    ));
+                }
+                continue;
+            }
         };
 
         let resolved_dev = platform
             .resolve_device_path(Path::new(&entry.device))
             .to_string_lossy()
             .to_string();
-        let sys = base_block_device(&resolved_dev)
-            .map(|b| platform.inspect_sys_block(&b))
+        let base_dev = base_block_device(&resolved_dev);
+        let sys = base_dev
+            .as_deref()
+            .map(|b| platform.inspect_sys_block(b))
             .unwrap_or_default();
-        if classify_device(&resolved_dev, &entry.fstype, &sys) != DeviceSafety::SafeRemovable {
-            continue;
+        match classify_device(&resolved_dev, &entry.fstype, &sys) {
+            DeviceSafety::SafeRemovable => {}
+            DeviceSafety::Unverified(reason) => {
+                if cfg.access_mode == AccessMode::QuiesceFast && quiesce_rejection_reason.is_none()
+                {
+                    let detail = match base_dev.as_deref() {
+                        Some(base) if base.starts_with("sd") && sys.sysfs_target.is_none() => {
+                            format!(
+                                "removable mount {} ({}, {}) already disconnected before quiesce (sysfs /sys/block/{base} gone after ACC power cut; prior rw,sync commits durable)",
+                                entry.mount_point.display(),
+                                resolved_dev,
+                                entry.fstype
+                            )
+                        }
+                        _ => format!(
+                            "removable mount {} ({}, {}) skipped before quiesce: {reason}",
+                            entry.mount_point.display(),
+                            resolved_dev,
+                            entry.fstype
+                        ),
+                    };
+                    quiesce_rejection_reason = Some(detail);
+                }
+                continue;
+            }
+            DeviceSafety::ForbiddenInternalFlash(_) | DeviceSafety::VolatileRam(_) => {
+                continue;
+            }
         }
 
         let data_dir_res = ensure_data_subdir_on_mount(&entry.mount_point, mp_dev, cfg.access_mode);
-        match data_dir_res {
+        let candidate_mode = match data_dir_res {
             Ok(Some(data_dir)) => {
                 if cfg.access_mode == AccessMode::ReadWrite
                     && !probe_writable(&data_dir, Some(mp_dev))
                 {
                     continue;
                 }
-                return StorageMode::Persistent {
+                StorageMode::Persistent {
                     data_dir,
                     mount_point: Some(entry.mount_point.clone()),
                     backing_device: Some(resolved_dev),
                     fstype: Some(entry.fstype.clone()),
                     read_only: cfg.access_mode == AccessMode::ReadOnly || entry.read_only,
                     expected_st_dev: Some(mp_dev),
-                };
+                }
             }
             Ok(None) => {
                 // ReadOnly or QuiesceFast: zero-write mode; mountpoint is valid even if
                 // `greenlight-data` hasn't been created yet.
-                return StorageMode::Persistent {
+                StorageMode::Persistent {
                     data_dir: entry.mount_point.join(DATA_SUBDIR_NAME),
                     mount_point: Some(entry.mount_point.clone()),
                     backing_device: Some(resolved_dev),
                     fstype: Some(entry.fstype.clone()),
                     read_only: cfg.access_mode == AccessMode::ReadOnly || entry.read_only,
                     expected_st_dev: Some(mp_dev),
-                };
+                }
             }
-            Err(_) => continue,
+            Err(e) => {
+                if cfg.access_mode == AccessMode::QuiesceFast && quiesce_rejection_reason.is_none()
+                {
+                    quiesce_rejection_reason = Some(format!(
+                        "removable mount {} ({}, {}) data dir inaccessible before quiesce: {e}",
+                        entry.mount_point.display(),
+                        resolved_dev,
+                        entry.fstype
+                    ));
+                }
+                continue;
+            }
+        };
+
+        // In QuiesceFast, prefer an active RW removable mount over an already-RO mount so a
+        // write-protected/already-quiesced mount never shadows a secondary RW removable mount.
+        if cfg.access_mode == AccessMode::QuiesceFast && entry.read_only {
+            if already_ro_fallback.is_none() {
+                already_ro_fallback = Some(candidate_mode);
+            }
+            continue;
         }
+        return candidate_mode;
+    }
+
+    if let Some(ro_mode) = already_ro_fallback {
+        return ro_mode;
     }
 
     // Optionally mount an unmounted removable partition (`p4` Data preferred).
@@ -1135,9 +1211,9 @@ pub fn discover_storage(
     StorageMode::InMemory {
         reason: match cfg.access_mode {
             AccessMode::ReadOnly => "no readable removable SD/USB data partition mounted".into(),
-            AccessMode::QuiesceFast => {
+            AccessMode::QuiesceFast => quiesce_rejection_reason.unwrap_or_else(|| {
                 "no already-mounted writable removable SD/USB partition to quiesce".into()
-            }
+            }),
             AccessMode::ReadWrite => {
                 "no writable removable SD/USB data partition mounted".into()
             }
@@ -1272,7 +1348,7 @@ fn discover_removable_explicit(
             mount_point: Some(verified.entry.mount_point),
             backing_device: Some(verified.resolved_device),
             fstype: Some(verified.entry.fstype),
-            read_only: false,
+            read_only: verified.entry.read_only,
             expected_st_dev: Some(verified.mount_st_dev),
         },
         AccessMode::ReadWrite => {

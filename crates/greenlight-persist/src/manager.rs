@@ -850,6 +850,14 @@ impl PersistManager {
         self.quiesce_state = QuiesceState::Quiescing;
 
         let Some(data_dir) = self.mode.data_dir().map(PathBuf::from) else {
+            // Surface candidate-mount disconnect/rejection diagnostics (e.g., ACC-fed USB/SD hub
+            // collapsed and removed /sys/block/sd* before VIP 0x0044 arrived) without adding noise
+            // to pure bench/simulator InMemory runs where no candidate mount was present.
+            if let StorageMode::InMemory { ref reason } = self.mode
+                && reason.starts_with("removable mount ")
+            {
+                warnings.push(reason.clone());
+            }
             self.quiesce_state = QuiesceState::ReadOnlyQuiesced;
             let elapsed = started.elapsed();
             return QuiesceReport {
