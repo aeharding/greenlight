@@ -16,6 +16,7 @@ greenlight-compositor.workspace = true
 greenlight-kodo.workspace = true
 greenlight-carplay.workspace = true
 greenlight-aa.workspace = true
+greenlight-maps.workspace = true
 greenlight-media.workspace = true
 greenlight-persist.workspace = true
 greenlight-recorder.workspace = true

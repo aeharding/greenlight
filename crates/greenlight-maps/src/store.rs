@@ -15,7 +15,7 @@ use crate::format::{
     crc32_ieee, decode_tile_payload, parse_and_verify_pack_index, MapError, VectorTile,
     VerifiedPackIndex, MAX_PACK_BYTES,
 };
-use crate::geo::TileId;
+use crate::geo::{tile_bounds, GeoBounds, GeoCoord, TileId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -35,6 +35,7 @@ use std::fs::OpenOptions;
 
 /// Default allowed offline map pack directories on Greenlight OS (zero internal flash touches).
 pub const DEFAULT_ALLOWED_MAP_ROOTS: &[&str] = &[
+    "/mnt/data/greenlight-data/maps",
     "/data/maps",
     "/var/lib/greenlight/maps",
     "/mnt/usb/maps",
@@ -398,6 +399,42 @@ impl TileStore {
 
     pub fn available_zooms(&self) -> &[u8] {
         &self.available_zooms
+    }
+
+    /// Geographic bounding box spanned by the tiles inside this pack (preferring the highest
+    /// available zoom level so overview centering matches the pack's finest coverage).
+    pub fn pack_bounds(&self) -> Option<GeoBounds> {
+        let target_z = self.available_zooms.last().copied()?;
+        let mut south = f64::INFINITY;
+        let mut west = f64::INFINITY;
+        let mut north = f64::NEG_INFINITY;
+        let mut east = f64::NEG_INFINITY;
+        let mut found = false;
+        for &id in self.index.entries.keys() {
+            if id.z != target_z {
+                continue;
+            }
+            let b = tile_bounds(id);
+            south = south.min(b.south_lat);
+            west = west.min(b.west_lon);
+            north = north.max(b.north_lat);
+            east = east.max(b.east_lon);
+            found = true;
+        }
+        if !found {
+            return None;
+        }
+        GeoBounds::new(south, west, north, east)
+    }
+
+    /// Geographic center of the installed pack's real tile bounds (used for honest No-GPS overview
+    /// centering — never falls back to a hardcoded demo city or `(0, 0)` Null Island!).
+    pub fn pack_center(&self) -> Option<GeoCoord> {
+        let b = self.pack_bounds()?;
+        GeoCoord::new(
+            (b.south_lat + b.north_lat) * 0.5,
+            (b.west_lon + b.east_lon) * 0.5,
+        )
     }
 
     pub fn cached_tile_count(&self) -> usize {

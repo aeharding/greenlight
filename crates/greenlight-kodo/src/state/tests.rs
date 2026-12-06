@@ -27,11 +27,12 @@ fn wake_engine() -> KodoEngine {
 fn data_tables_and_helpers_match_spec() {
     let eng = KodoEngine::new();
 
-    // 3 honest Home destinations
-    assert_eq!(eng.home_items().len(), 3);
-    assert_eq!(eng.home_items()[0].id, "carplay");
-    assert_eq!(eng.home_items()[1].id, "fm");
-    assert_eq!(eng.home_items()[2].id, "settings");
+    // 4 honest Home destinations (CarPlay, FM Radio, Maps, Settings)
+    assert_eq!(eng.home_items().len(), 4);
+    assert_eq!(eng.home_items()[HOME_STOP_CARPLAY].id, "carplay");
+    assert_eq!(eng.home_items()[HOME_STOP_FM].id, "fm");
+    assert_eq!(eng.home_items()[HOME_STOP_MAPS].id, "maps");
+    assert_eq!(eng.home_items()[HOME_STOP_SETTINGS].id, "settings");
 
     // 3 tones
     assert_eq!(TONES.len(), 3);
@@ -677,7 +678,7 @@ fn ios_rubber_band_curve_and_home_live_swipe_inertial_flick() {
         },
         t + 0.035,
     );
-    assert_eq!(eng.frame().home_idx, 2);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_SETTINGS);
     assert!(eng.springs.home_scroll.vel > 3.0);
 
     // Mid-glide touch catch zeros velocity immediately!
@@ -706,11 +707,11 @@ fn ios_rubber_band_curve_and_home_live_swipe_inertial_flick() {
 fn touch_parity_1tap_cycle_back_chevron_carplay_jump_beads_sliders_and_fm() {
     let mut eng = wake_engine();
 
-    // 3-bead mercury tap to Stop 2 (Settings): bead 2 is at x = 366 + 2*34 = 434, y = 426
+    // 4-bead mercury tap to Stop 3 (Settings): bead 3 is at x = 349 + 3*34 = 451, y = 426
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
-            x: 434.0,
+            x: 451.0,
             y: 426.0,
         },
         2.0,
@@ -718,12 +719,12 @@ fn touch_parity_1tap_cycle_back_chevron_carplay_jump_beads_sliders_and_fm() {
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Up,
-            x: 434.0,
+            x: 451.0,
             y: 426.0,
         },
         2.05,
     );
-    assert_eq!(eng.frame().home_idx, 2);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_SETTINGS);
 
     // Tap center of Home to enter Settings
     eng.handle_input(
@@ -1265,11 +1266,17 @@ fn hard_key_music_fm_usb_toggle_and_home_z2_stop_mapping() {
     assert_eq!(eng.frame().screen, Screen::Home);
     assert_eq!(eng.frame().home_idx, 0);
 
-    // Home from Settings (Z=2) keeps matching Home stop (home_idx = 2)
+    // Home from Maps (Z=2) keeps matching Home stop (HOME_STOP_MAPS = 2)
+    eng.handle_input(KodoInput::GoScreen(Screen::Maps), 2.27);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.28);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_MAPS);
+
+    // Home from Settings (Z=2) keeps matching Home stop (HOME_STOP_SETTINGS = 3)
     eng.handle_input(KodoInput::GoScreen(Screen::Settings), 2.30);
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.35);
     assert_eq!(eng.frame().screen, Screen::Home);
-    assert_eq!(eng.frame().home_idx, 2);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_SETTINGS);
 
     // Back from any Home stop (stop 2) -> CarPlay when carplay_live
     eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.40);
@@ -1640,4 +1647,239 @@ fn p0_4_p2_2_p2_5_silent_goscreen_nav_ducking_default_live_call_tap_and_reverse_
         before_vol,
         "volume filament drag during Reverse must still work when SSP confirm is hidden behind Reverse"
     );
+}
+
+#[test]
+fn issue_24_maps_honest_empty_no_gps_ergonomics_and_0ms_reverse_preemption() {
+    // 1. Fresh live engine starts 100% honest: no pack loaded, no GPS lock, zero fake cities!
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 90, 1.0 / 60.0, 0.0);
+    assert!(!eng.frame().map.pack_loaded);
+    assert!(!eng.frame().map.gps_valid);
+    assert!(!eng.frame().map.show_vehicle_cursor);
+    assert!(eng.map_viewport_camera().is_none());
+
+    // Pressing Nav when CarPlay is disconnected enters Native Offline Maps directly!
+    eng.handle_input(KodoInput::KeyPress(HardKey::Nav), t);
+    assert_eq!(eng.frame().screen, Screen::Maps);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_MAPS);
+    t = step_frames(&mut eng, 40, 1.0 / 60.0, t);
+    assert!(eng.frame().maps_w > 0.95);
+
+    // 2. Load a real .glmap pack WITHOUT GPS lock -> centers on real pack center at overview z=12, cursor hidden!
+    eng.handle_input(
+        KodoInput::MapPackChanged {
+            loaded: true,
+            region: StackStr::from_str_trunc("Great Lakes"),
+            center_lat: 43.0747,
+            center_lon: -89.3841,
+        },
+        t,
+    );
+    assert!(eng.frame().map.pack_loaded);
+    assert!(!eng.frame().map.gps_valid);
+    assert!(!eng.frame().map.show_vehicle_cursor);
+    assert!((eng.frame().map.camera_lat - 43.0747).abs() < 1e-4);
+    assert!((eng.frame().map.camera_zoom_f32 - MAP_ZOOM_DEFAULT_OVERVIEW).abs() < 0.05);
+    let (cam_no_gps, _) = eng.map_viewport_camera().expect("pack loaded -> camera");
+    assert_eq!(cam_no_gps.zoom, 12);
+
+    // 3. Receive valid GNSS fix -> glides to driving zoom (z=15), shows vehicle cursor at lower-third y=68%!
+    eng.handle_input(
+        KodoInput::MapGpsFix {
+            lat_deg: 43.0700,
+            lon_deg: -89.3800,
+            heading_deg: 45.0,
+            speed_mps: 12.5,
+        },
+        t,
+    );
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert!(eng.frame().map.gps_valid);
+    assert!(eng.frame().map.show_vehicle_cursor);
+    assert_eq!(eng.frame().map.orientation, MapOrientation::HeadingUp);
+    assert!((eng.frame().map.anchor_y_frac - 0.68).abs() < 1e-3);
+    assert!((eng.frame().map.camera_zoom_f32 - MAP_ZOOM_DEFAULT_DRIVING).abs() < 0.15);
+
+    // 4. Commander Rotate zooms smoothly; 4-way Nudge pans & detaches; Push recenters; 2nd Push toggles North-Up!
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    t = step_frames(&mut eng, 40, 1.0 / 60.0, t);
+    assert!((eng.frame().map.camera_zoom_f32 - 16.0).abs() < 0.15);
+
+    let lat_before_pan = eng.frame().map.camera_lat;
+    let lon_before_pan = eng.frame().map.camera_lon;
+    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t);
+    assert!(eng.frame().map.panned);
+    assert!(
+        (eng.frame().map.camera_lat - lat_before_pan).abs() > 1e-5
+            || (eng.frame().map.camera_lon - lon_before_pan).abs() > 1e-5
+    );
+    // Back while panned Recenters first (does NOT leave Maps!)
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.02);
+    assert_eq!(eng.frame().screen, Screen::Maps);
+    assert!(!eng.frame().map.panned);
+
+    // Push while centered toggles Heading-Up <-> North-Up
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
+    assert_eq!(eng.frame().map.orientation, MapOrientation::NorthUp);
+    // Touch tap Compass (758, 446) toggles back to Heading-Up
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 758.0,
+            y: 446.0,
+        },
+        t + 0.06,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 758.0,
+            y: 446.0,
+        },
+        t + 0.08,
+    );
+    assert_eq!(eng.frame().map.orientation, MapOrientation::HeadingUp);
+
+    // Touch tap "+" (758, 212) zooms in to 17.0, "-" (758, 268) zooms out to 16.0
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 758.0,
+            y: 212.0,
+        },
+        t + 0.10,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 758.0,
+            y: 212.0,
+        },
+        t + 0.12,
+    );
+    t = step_frames(&mut eng, 40, 1.0 / 60.0, t + 0.12);
+    assert!((eng.frame().map.camera_zoom_f32 - 17.0).abs() < 0.15);
+
+    // 5. 1-finger touch drag pans 1:1 and tap bottom-center "Recenter" (400, 446) snaps back
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 240.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 460.0,
+            y: 290.0,
+        },
+        t + 0.02,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 460.0,
+            y: 290.0,
+        },
+        t + 0.04,
+    );
+    assert!(eng.frame().map.panned);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 446.0,
+        },
+        t + 0.06,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 446.0,
+        },
+        t + 0.08,
+    );
+    assert!(!eng.frame().map.panned);
+
+    // 6. FMVSS 111: Hardware Reverse unconditionally preempts Maps in 0 ms and restores Maps on exit!
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.10);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().rev_w, 1.0);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.12);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.14);
+    assert_eq!(eng.frame().screen, Screen::Maps);
+    assert_eq!(eng.frame().rev_w, 0.0);
+
+    // 7. Distance & geodesic scale bar helpers
+    assert_eq!(format_map_distance_imperial(150).as_str(), "500 ft");
+    assert_eq!(format_map_distance_imperial(480).as_str(), "0.3 mi");
+    let (scale_px, scale_lbl) = compute_map_scale_bar(43.0747, 15.0);
+    assert!((48.0..=160.0).contains(&scale_px));
+    assert!(!scale_lbl.is_empty());
+}
+
+#[test]
+fn issue_24_nav_key_routing_respects_active_native_tbt_vs_carplay() {
+    let mut eng = KodoEngine::new_live();
+    let t = step_frames(&mut eng, 90, 1.0 / 60.0, 0.0);
+
+    // 1. CarPlay connected + Native Maps idle -> Nav deep-links CarPlay Maps
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.02);
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::Nav), t + 0.04);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::FocusCarPlay { deep_link_maps: true }),
+        "Nav key with CarPlay live & idle native maps must emit FocusCarPlay(deep_link_maps: true)"
+    );
+
+    // 2. Native Maps active TBT (Navigating) while CarPlay is connected -> Nav returns to Screen::Maps!
+    eng.handle_input(
+        KodoInput::MapGuidanceUpdated {
+            state: MapGuidanceUiState::Navigating,
+            maneuver: greenlight_hal::HudManeuver::Left,
+            distance_to_maneuver_m: 150,
+            remaining_distance_m: 1_900,
+            eta_seconds: 240,
+            road_name: StackStr::from_str_trunc("E Washington Ave"),
+            destination_name: StackStr::from_str_trunc("Capitol Square"),
+        },
+        t + 0.06,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Nav), t + 0.08);
+    assert_eq!(eng.frame().screen, Screen::Maps);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_MAPS);
+
+    // 3. CarPlay takes TBT (YieldedToCarPlay) -> Nav returns to CarPlay Maps!
+    eng.handle_input(
+        KodoInput::MapGuidanceUpdated {
+            state: MapGuidanceUiState::YieldedToCarPlay,
+            maneuver: greenlight_hal::HudManeuver::Straight,
+            distance_to_maneuver_m: 0,
+            remaining_distance_m: 0,
+            eta_seconds: 0,
+            road_name: StackStr::new(),
+            destination_name: StackStr::new(),
+        },
+        t + 0.10,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Nav), t + 0.12);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::FocusCarPlay { deep_link_maps: true })
+    );
+
+    // 4. Home -> Stop 2 (Maps) ALWAYS opens Screen::Maps even while CarPlay is connected!
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.14);
+    eng.handle_input(KodoInput::GoScreen(Screen::Maps), t + 0.16);
+    assert_eq!(eng.frame().screen, Screen::Maps);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_MAPS);
 }

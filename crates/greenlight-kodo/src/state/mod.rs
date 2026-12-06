@@ -12,20 +12,25 @@ mod touch;
 mod tests;
 
 pub use data::{
-    default_settings_cats, format_mm_ss, format_slider_row, format_slider_val, format_ssp_passkey,
-    freq_to_x, get_vol_stream_colors, preset_center_x, settings_cat_index_at_x, settings_cat_span,
-    settings_cat_x, settings_cat_y, station_for_freq, tone_palette, AUDIO_ROW_NAV_DUCKING,
-    AUDIO_ROW_STARTUP_VOL_CAP, CARPLAY_PAIRED_START, CARPLAY_ROW_AUTO_LAUNCH,
-    CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW, CARPLAY_STANDBY_PALETTE, CAT_AUDIO,
-    CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF,
-    DISPLAY_ROW_ILLUMINATION, DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIMEZONE,
-    DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS, HOME_ITEMS, SETTINGS_CATS,
-    SYSTEM_ROW_CLEAR_PAIRINGS, SYSTEM_ROW_OS_VERSION, SYSTEM_ROW_REBOOT_STOCK,
-    SYSTEM_ROW_REVERSE_GUIDES, SYSTEM_ROW_STORAGE, SYSTEM_ROW_VIP_LINK, SettingCategorySpec,
-    StackStr, TONES, TONE_OBSIDIAN, TONE_TAKUMI, TonePalette, USB_AUDIO_PALETTE, USB_TRACKS,
-    UsbTrackSpec,
+    compute_map_scale_bar, default_settings_cats, format_map_distance_imperial, format_mm_ss,
+    format_slider_row, format_slider_val, format_ssp_passkey, freq_to_x, get_vol_stream_colors,
+    preset_center_x, settings_cat_index_at_x, settings_cat_span, settings_cat_x, settings_cat_y,
+    station_for_freq, tone_palette, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP,
+    CARPLAY_PAIRED_START, CARPLAY_ROW_AUTO_LAUNCH, CARPLAY_ROW_COMMANDER_HOME,
+    CARPLAY_ROW_PAIR_NEW, CARPLAY_STANDBY_PALETTE, CAT_AUDIO, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM,
+    DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
+    DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIMEZONE, DISPLAY_ROW_TIME_FORMAT,
+    DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_FM,
+    HOME_STOP_MAPS, HOME_STOP_SETTINGS, SETTINGS_CATS, SYSTEM_ROW_CLEAR_PAIRINGS,
+    SYSTEM_ROW_OS_VERSION, SYSTEM_ROW_REBOOT_STOCK, SYSTEM_ROW_REVERSE_GUIDES, SYSTEM_ROW_STORAGE,
+    SYSTEM_ROW_VIP_LINK, SettingCategorySpec, StackStr, TONES, TONE_OBSIDIAN, TONE_TAKUMI,
+    TonePalette, USB_AUDIO_PALETTE, USB_TRACKS, UsbTrackSpec,
 };
 pub use glyph::{morph_glyph_into, sample_all_glyphs, sample_glyph, GlyphShape};
+pub use greenlight_hal::HudManeuver;
+pub use greenlight_maps::{
+    fractional_tile_to_geo, geo_to_fractional_tile, GeoCoord, ViewportCamera, PIXELS_PER_TILE,
+};
 pub use pose::{
     compute_3d_poses, hinge_pose_x, pose_to_mvp_800x480, proj_plane_3d,
     project_plane_point_800x480, ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y,
@@ -46,14 +51,97 @@ pub const MAX_PAIRED_DEVICES_UI: usize = 8;
 /// Seconds before disconnected Home Stop 0 transitions `"Connecting…"` -> `"Waiting for iPhone"`.
 pub const STANDBY_RECONNECT_HINT_SECS: f32 = 15.0;
 
+pub const MAP_ZOOM_MIN: f32 = 11.0;
+pub const MAP_ZOOM_MAX: f32 = 17.0;
+pub const MAP_ZOOM_DEFAULT_DRIVING: f32 = 15.0;
+pub const MAP_ZOOM_DEFAULT_OVERVIEW: f32 = 12.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     CarPlay,
     Home,
     Fm,
+    Maps,
     Settings,
     CarPlayStandby,
     Reverse,
+}
+
+/// Offline Vector Map camera orientation mode (#24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapOrientation {
+    HeadingUp,
+    NorthUp,
+}
+
+/// Zero-allocation turn-by-turn guidance UI state mirrored from `greenlight_maps::GuidanceState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapGuidanceUiState {
+    Idle,
+    Navigating,
+    OffRoute,
+    Arrived,
+    YieldedToCarPlay,
+}
+
+/// Zero-allocation per-frame Offline Vector Maps snapshot exposed to `KodoRenderer` (#24).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapFrameState {
+    pub pack_loaded: bool,
+    pub pack_region: StackStr<48>,
+    pub gps_valid: bool,
+    pub panned: bool,
+    pub recenter_w: f32,
+    pub orientation: MapOrientation,
+    pub camera_lat: f64,
+    pub camera_lon: f64,
+    pub camera_zoom_f32: f32,
+    pub camera_heading_deg: f32,
+    pub anchor_y_frac: f32,
+    pub show_vehicle_cursor: bool,
+    pub vehicle_screen_x: f32,
+    pub vehicle_screen_y: f32,
+    pub vehicle_rel_heading_deg: f32,
+    pub scale_bar_px: f32,
+    pub scale_bar_label: StackStr<16>,
+    pub guidance_state: MapGuidanceUiState,
+    pub maneuver: HudManeuver,
+    pub distance_to_maneuver_m: u32,
+    pub remaining_distance_m: u32,
+    pub eta_seconds: u32,
+    pub road_name: StackStr<48>,
+    pub destination_name: StackStr<48>,
+}
+
+impl Default for MapFrameState {
+    fn default() -> Self {
+        Self {
+            pack_loaded: false,
+            pack_region: StackStr::new(),
+            gps_valid: false,
+            panned: false,
+            recenter_w: 0.0,
+            orientation: MapOrientation::HeadingUp,
+            camera_lat: 0.0,
+            camera_lon: 0.0,
+            camera_zoom_f32: MAP_ZOOM_DEFAULT_OVERVIEW,
+            camera_heading_deg: 0.0,
+            anchor_y_frac: 0.50,
+            show_vehicle_cursor: false,
+            vehicle_screen_x: 400.0,
+            vehicle_screen_y: 326.4,
+            vehicle_rel_heading_deg: 0.0,
+            scale_bar_px: 88.0,
+            scale_bar_label: StackStr::from_str_trunc("0.2 mi"),
+            guidance_state: MapGuidanceUiState::Idle,
+            maneuver: HudManeuver::Straight,
+            distance_to_maneuver_m: 0,
+            remaining_distance_m: 0,
+            eta_seconds: 0,
+            road_name: StackStr::new(),
+            destination_name: StackStr::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +289,8 @@ pub enum HardKey {
     Mute,
     Up,
     Down,
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -274,6 +364,37 @@ pub enum KodoInput {
         muted: bool,
         show_overlay: bool,
     },
+    /// Issue #24: Installed `.glmap` pack state & real geographic bounds center (honest: `loaded=false`
+    /// renders pure obsidian empty state; never loads hardcoded Madison WI in production!).
+    MapPackChanged {
+        loaded: bool,
+        region: StackStr<48>,
+        center_lat: f64,
+        center_lon: f64,
+    },
+    /// Issue #24: Validated live GNSS fix updating vehicle position, heading, and follow camera.
+    MapGpsFix {
+        lat_deg: f64,
+        lon_deg: f64,
+        heading_deg: f32,
+        speed_mps: f32,
+    },
+    /// Issue #24: GNSS fix lost / unavailable (hides vehicle cursor & shows quiet `"Searching for GPS…"`).
+    MapGpsLost,
+    /// Issue #24: Live turn-by-turn guidance update from `greenlight_maps::GuidanceEngine`.
+    MapGuidanceUpdated {
+        state: MapGuidanceUiState,
+        maneuver: HudManeuver,
+        distance_to_maneuver_m: u32,
+        remaining_distance_m: u32,
+        eta_seconds: u32,
+        road_name: StackStr<48>,
+        destination_name: StackStr<48>,
+    },
+    /// Issue #24: Programmatic zoom / orientation / recenter controls (CLI / bench HIL / tests).
+    MapSetZoom(f32),
+    MapSetOrientation(MapOrientation),
+    MapRecenter,
 }
 
 /// Zero-allocation live broadcast RDS metadata overlay fed from UART5 RS-485 `jciTds` (#9).
@@ -431,6 +552,7 @@ pub struct KodoFrameState {
     pub prev_screen: Screen,
 
     pub screen_w: [f32; 3], // [home, settings, fm]
+    pub maps_w: f32,
     pub standby_w: f32,
     pub cp_w: f32,
     pub cp_bg_vis: f32,
@@ -453,6 +575,7 @@ pub struct KodoFrameState {
     pub pose_set_rail: Pose3D,
     pub pose_set_pane: Pose3D,
     pub pose_fm: Pose3D,
+    pub pose_maps: Pose3D,
     pub pose_standby: Pose3D,
 
     pub focus_pos: [f32; 2],
@@ -464,7 +587,7 @@ pub struct KodoFrameState {
     pub home_scroll: f32,
     pub home_scroll_vel: f32,
     pub dot_pos: [f32; 2],    // [lead, trail]
-    pub bg_weights: [f32; 3], // [carplay, fm_usb, settings]
+    pub bg_weights: [f32; 4], // [carplay, fm_usb, maps, settings]
     pub carplay_live: bool,
     pub carplay_status: CarPlayLinkStatus,
     pub carplay_device_name: StackStr<32>,
@@ -530,6 +653,9 @@ pub struct KodoFrameState {
     pub vol_impulse: f32,
     pub active_call_secs: Option<u32>,
 
+    // Offline Vector Maps (#24)
+    pub map: MapFrameState,
+
     // Top bar telemetry
     pub clock_hour_24: u8,
     pub clock_min: u8,
@@ -550,6 +676,7 @@ impl Default for KodoFrameState {
             screen: Screen::Home,
             prev_screen: Screen::Home,
             screen_w: [1.0, 0.0, 0.0],
+            maps_w: 0.0,
             standby_w: 0.0,
             cp_w: 0.0,
             cp_bg_vis: 1.0,
@@ -570,6 +697,7 @@ impl Default for KodoFrameState {
             pose_set_rail: Pose3D::default(),
             pose_set_pane: Pose3D::default(),
             pose_fm: Pose3D::default(),
+            pose_maps: Pose3D::default(),
             pose_standby: Pose3D::default(),
             focus_pos: [400.0, 236.0],
             ripple: 0.0,
@@ -578,7 +706,7 @@ impl Default for KodoFrameState {
             home_scroll: 0.0,
             home_scroll_vel: 0.0,
             dot_pos: [0.0, 0.0],
-            bg_weights: [1.0, 0.0, 0.0],
+            bg_weights: [1.0, 0.0, 0.0, 0.0],
             carplay_live: true,
             carplay_status: CarPlayLinkStatus::Connected,
             carplay_device_name: StackStr::from_str_trunc("Wireless CarPlay"),
@@ -632,6 +760,7 @@ impl Default for KodoFrameState {
             vol_muted: false,
             vol_impulse: 0.0,
             active_call_secs: None,
+            map: MapFrameState::default(),
             clock_hour_24: 9,
             clock_min: 41,
             clock_valid: true,
@@ -648,7 +777,7 @@ pub struct KodoEngine {
     settings: Vec<SettingCategory>,
     usb_tracks: Vec<UsbTrack>,
     paired_devices: Vec<PairedDeviceUi>,
-    glyph_shapes: [GlyphShape; 3],
+    glyph_shapes: [GlyphShape; 4],
     pub(crate) springs: KodoSprings,
 
     // Core UI state
@@ -720,6 +849,32 @@ pub struct KodoEngine {
     pub(crate) live_mode: bool,
     pub(crate) night_scrim_alpha: f32,
     pub(crate) live_rds: Option<LiveRdsOverlay>,
+
+    // Offline Vector Maps (#24) — 100% zero-alloc inline state, zero hardcoded demo cities!
+    pub(crate) map_pack_loaded: bool,
+    pub(crate) map_pack_region: StackStr<48>,
+    pub(crate) map_pack_center_lat: f64,
+    pub(crate) map_pack_center_lon: f64,
+    pub(crate) map_gps_valid: bool,
+    pub(crate) map_vehicle_lat: f64,
+    pub(crate) map_vehicle_lon: f64,
+    pub(crate) map_vehicle_heading_deg: f32,
+    pub(crate) map_vehicle_speed_mps: f32,
+    pub(crate) map_pan_lat: f64,
+    pub(crate) map_pan_lon: f64,
+    pub(crate) map_panned: bool,
+    pub(crate) map_dragging: bool,
+    pub(crate) map_pan_vx_px: f32,
+    pub(crate) map_pan_vy_px: f32,
+    pub(crate) map_orientation: MapOrientation,
+    pub(crate) map_heading_smoothed_deg: f32,
+    pub(crate) map_guidance_state: MapGuidanceUiState,
+    pub(crate) map_maneuver: HudManeuver,
+    pub(crate) map_distance_to_maneuver_m: u32,
+    pub(crate) map_remaining_distance_m: u32,
+    pub(crate) map_eta_seconds: u32,
+    pub(crate) map_road_name: StackStr<48>,
+    pub(crate) map_destination_name: StackStr<48>,
 
     // Active touch direct-manipulation state
     pub(crate) drag: Option<TouchDrag>,
@@ -807,6 +962,30 @@ impl KodoEngine {
             live_mode: false,
             night_scrim_alpha: 0.0,
             live_rds: None,
+            map_pack_loaded: false,
+            map_pack_region: StackStr::new(),
+            map_pack_center_lat: 0.0,
+            map_pack_center_lon: 0.0,
+            map_gps_valid: false,
+            map_vehicle_lat: 0.0,
+            map_vehicle_lon: 0.0,
+            map_vehicle_heading_deg: 0.0,
+            map_vehicle_speed_mps: 0.0,
+            map_pan_lat: 0.0,
+            map_pan_lon: 0.0,
+            map_panned: false,
+            map_dragging: false,
+            map_pan_vx_px: 0.0,
+            map_pan_vy_px: 0.0,
+            map_orientation: MapOrientation::HeadingUp,
+            map_heading_smoothed_deg: 0.0,
+            map_guidance_state: MapGuidanceUiState::Idle,
+            map_maneuver: HudManeuver::Straight,
+            map_distance_to_maneuver_m: 0,
+            map_remaining_distance_m: 0,
+            map_eta_seconds: 0,
+            map_road_name: StackStr::new(),
+            map_destination_name: StackStr::new(),
             drag: None,
         };
 
@@ -1208,6 +1387,94 @@ impl KodoEngine {
                     self.vol_impulse = 1.0;
                 }
             }
+            KodoInput::MapPackChanged {
+                loaded,
+                region,
+                center_lat,
+                center_lon,
+            } => {
+                let was_loaded = self.map_pack_loaded;
+                self.map_pack_loaded = loaded;
+                self.map_pack_region = if loaded { region } else { StackStr::new() };
+                if loaded {
+                    if let Some(c) = GeoCoord::new(center_lat, center_lon) {
+                        self.map_pack_center_lat = c.lat_deg;
+                        self.map_pack_center_lon = c.lon_deg;
+                    }
+                    if !was_loaded && !self.map_gps_valid {
+                        // Honest No-GPS overview zoom (z=12) centered on real pack bounds
+                        self.springs.map_zoom.snap(MAP_ZOOM_DEFAULT_OVERVIEW);
+                        self.map_panned = false;
+                        self.map_pan_vx_px = 0.0;
+                        self.map_pan_vy_px = 0.0;
+                    }
+                } else {
+                    self.map_panned = false;
+                    self.map_pan_vx_px = 0.0;
+                    self.map_pan_vy_px = 0.0;
+                }
+            }
+            KodoInput::MapGpsFix {
+                lat_deg,
+                lon_deg,
+                heading_deg,
+                speed_mps,
+            } => {
+                if let Some(c) = GeoCoord::new(lat_deg, lon_deg) {
+                    let was_valid = self.map_gps_valid;
+                    self.map_gps_valid = true;
+                    self.map_vehicle_lat = c.lat_deg;
+                    self.map_vehicle_lon = c.lon_deg;
+                    if heading_deg.is_finite() {
+                        self.map_vehicle_heading_deg = heading_deg.rem_euclid(360.0);
+                    }
+                    if speed_mps.is_finite() {
+                        self.map_vehicle_speed_mps = speed_mps.clamp(0.0, 120.0);
+                    }
+                    if !was_valid {
+                        // First GPS lock: glide smoothly into driving zoom (z=15) & vehicle heading
+                        self.springs.map_zoom.target = MAP_ZOOM_DEFAULT_DRIVING;
+                        if self.map_orientation == MapOrientation::HeadingUp {
+                            self.map_heading_smoothed_deg = self.map_vehicle_heading_deg;
+                        }
+                    }
+                }
+            }
+            KodoInput::MapGpsLost => {
+                self.map_gps_valid = false;
+                self.map_vehicle_speed_mps = 0.0;
+                if !self.map_panned {
+                    self.springs.map_zoom.target = MAP_ZOOM_DEFAULT_OVERVIEW;
+                }
+            }
+            KodoInput::MapGuidanceUpdated {
+                state,
+                maneuver,
+                distance_to_maneuver_m,
+                remaining_distance_m,
+                eta_seconds,
+                road_name,
+                destination_name,
+            } => {
+                self.map_guidance_state = state;
+                self.map_maneuver = maneuver;
+                self.map_distance_to_maneuver_m = distance_to_maneuver_m;
+                self.map_remaining_distance_m = remaining_distance_m;
+                self.map_eta_seconds = eta_seconds;
+                self.map_road_name = road_name;
+                self.map_destination_name = destination_name;
+            }
+            KodoInput::MapSetZoom(z) => {
+                if z.is_finite() {
+                    self.springs.map_zoom.target = z.clamp(MAP_ZOOM_MIN, MAP_ZOOM_MAX);
+                }
+            }
+            KodoInput::MapSetOrientation(orient) => {
+                self.map_orientation = orient;
+            }
+            KodoInput::MapRecenter => {
+                self.recenter_map();
+            }
         }
 
         // Keep discrete & immediate fields (especially 0ms Reverse rev_w and 1:1 touch drag) live right away.
@@ -1264,11 +1531,48 @@ impl KodoEngine {
         self.springs.home_w.target = if base_screen == Screen::Home { 1.0 } else { 0.0 };
         self.springs.set_w.target = if base_screen == Screen::Settings { 1.0 } else { 0.0 };
         self.springs.fm_w.target = if base_screen == Screen::Fm { 1.0 } else { 0.0 };
+        self.springs.maps_w.target = if base_screen == Screen::Maps { 1.0 } else { 0.0 };
+        self.springs.map_recenter_w.target =
+            if base_screen == Screen::Maps && self.map_pack_loaded && self.map_panned {
+                1.0
+            } else {
+                0.0
+            };
         self.springs.standby_w.target = if base_screen == Screen::CarPlayStandby {
             1.0
         } else {
             0.0
         };
+
+        // Smooth shortest-arc heading tracking & iOS inertial map pan deceleration (#24)
+        let target_hdg = if self.map_gps_valid && self.map_orientation == MapOrientation::HeadingUp
+        {
+            self.map_vehicle_heading_deg
+        } else {
+            0.0
+        };
+        let mut hdg_diff = (target_hdg - self.map_heading_smoothed_deg).rem_euclid(360.0);
+        if hdg_diff > 180.0 {
+            hdg_diff -= 360.0;
+        }
+        let hdg_alpha = 1.0 - (-10.0 * dt).exp();
+        self.map_heading_smoothed_deg =
+            (self.map_heading_smoothed_deg + hdg_diff * hdg_alpha).rem_euclid(360.0);
+
+        if !self.map_dragging
+            && self.map_pack_loaded
+            && (self.map_pan_vx_px.abs() > 4.0 || self.map_pan_vy_px.abs() > 4.0)
+        {
+            let step_dx = self.map_pan_vx_px * dt;
+            let step_dy = self.map_pan_vy_px * dt;
+            self.apply_map_pan_screen_delta(step_dx, step_dy);
+            let decay = (-5.5 * dt).exp();
+            self.map_pan_vx_px *= decay;
+            self.map_pan_vy_px *= decay;
+        } else if !self.map_dragging {
+            self.map_pan_vx_px = 0.0;
+            self.map_pan_vy_px = 0.0;
+        }
         self.springs.standby_row_y.target =
             STANDBY_ROW_TOP + (self.standby_row_idx as f32) * STANDBY_ROW_PITCH;
         self.springs.cp_w.target = if base_screen == Screen::CarPlay { 1.0 } else { 0.0 };
@@ -1296,11 +1600,15 @@ impl KodoEngine {
         // Continuous live Home backdrop weights driven by home_scroll.v
         self.update_home_backdrop_targets(base_screen, is_rev);
 
-        // CarPlay-Primary 3-Level Z-Depth Hierarchy: 0 = CarPlay, 1 = Home, 2 = FM/USB, Settings, or Standby
+        // CarPlay-Primary 3-Level Z-Depth Hierarchy: 0 = CarPlay, 1 = Home, 2 = FM/USB, Maps, Settings, or Standby
         self.springs.cam_z.target = match base_screen {
             Screen::CarPlay => 0.0,
             Screen::Home => 1.0,
-            Screen::Fm | Screen::Settings | Screen::CarPlayStandby | Screen::Reverse => 2.0,
+            Screen::Fm
+            | Screen::Maps
+            | Screen::Settings
+            | Screen::CarPlayStandby
+            | Screen::Reverse => 2.0,
         };
         self.springs.cat_x.target = settings_cat_x(self.set_cat_idx, self.settings.len());
 
@@ -1458,6 +1766,10 @@ impl KodoEngine {
             Screen::Home => {
                 self.springs.focus_x.target = 400.0;
                 self.springs.focus_y.target = 236.0;
+            }
+            Screen::Maps => {
+                self.springs.focus_x.target = 400.0;
+                self.springs.focus_y.target = if self.map_pack_loaded { 326.0 } else { 266.0 };
             }
             Screen::CarPlayStandby => {
                 self.springs.focus_x.target = 400.0;
@@ -1648,7 +1960,10 @@ impl KodoEngine {
         }
         // Stepping back out of CarPlay or Standby into Home lands on Stop 0 (CarPlay) for seamless rack-focus.
         if (was_carplay || was_standby) && scr == Screen::Home {
-            self.home_idx = 0;
+            self.home_idx = HOME_STOP_CARPLAY;
+        }
+        if scr == Screen::Maps {
+            self.home_idx = HOME_STOP_MAPS;
         }
         self.screen = scr;
 
@@ -1830,6 +2145,11 @@ impl KodoEngine {
                     }
                 }
             }
+            Screen::Maps => {
+                if self.map_pack_loaded {
+                    self.nudge_map_zoom(delta as f32);
+                }
+            }
             Screen::CarPlayStandby => {
                 if self.standby_mode == StandbyMode::DeviceList {
                     let row_len = (self.paired_devices.len() + 1) as i32; // paired phones + "Pair New iPhone"
@@ -1938,7 +2258,7 @@ impl KodoEngine {
                 self.go_screen(Screen::Home);
             }
             Screen::Home => match self.home_idx {
-                0 => {
+                HOME_STOP_CARPLAY => {
                     if self.carplay_live {
                         self.go_screen(Screen::CarPlay);
                     } else {
@@ -1946,17 +2266,30 @@ impl KodoEngine {
                         self.enter_carplay_standby(false);
                     }
                 }
-                1 => {
+                HOME_STOP_FM => {
                     self.user_navigated_from_boot = true;
                     self.go_screen(Screen::Fm);
                 }
-                2 => {
+                HOME_STOP_MAPS => {
+                    self.user_navigated_from_boot = true;
+                    self.go_screen(Screen::Maps);
+                }
+                HOME_STOP_SETTINGS => {
                     self.user_navigated_from_boot = true;
                     self.set_zone = SettingsZone::Rail;
                     self.go_screen(Screen::Settings);
                 }
                 _ => {}
             },
+            Screen::Maps => {
+                if self.map_pack_loaded {
+                    if self.map_panned {
+                        self.recenter_map();
+                    } else {
+                        self.toggle_map_orientation();
+                    }
+                }
+            }
             Screen::CarPlayStandby => match self.standby_mode {
                 StandbyMode::Pairing => {
                     if self.pairing_active {
@@ -2077,6 +2410,14 @@ impl KodoEngine {
                 SettingsZone::Pane => self.set_zone = SettingsZone::Rail,
                 SettingsZone::Rail => self.go_screen(Screen::Home),
             },
+            Screen::Maps => {
+                if self.map_pack_loaded && self.map_panned {
+                    self.recenter_map();
+                } else {
+                    self.home_idx = HOME_STOP_MAPS;
+                    self.go_screen(Screen::Home);
+                }
+            }
             Screen::Fm => {
                 if self.audio_source == AudioSource::Fm && self.fm_mode == FmMode::FineTune {
                     self.fm_mode = FmMode::Presets;
@@ -2119,7 +2460,7 @@ impl KodoEngine {
                 self.user_navigated_from_boot = true;
                 match self.screen {
                     Screen::CarPlay | Screen::CarPlayStandby => {
-                        self.home_idx = 0;
+                        self.home_idx = HOME_STOP_CARPLAY;
                         self.go_screen(Screen::Home);
                     }
                     Screen::Home => {
@@ -2128,11 +2469,15 @@ impl KodoEngine {
                         }
                     }
                     Screen::Fm => {
-                        self.home_idx = 1;
+                        self.home_idx = HOME_STOP_FM;
+                        self.go_screen(Screen::Home);
+                    }
+                    Screen::Maps => {
+                        self.home_idx = HOME_STOP_MAPS;
                         self.go_screen(Screen::Home);
                     }
                     Screen::Settings => {
-                        self.home_idx = 2;
+                        self.home_idx = HOME_STOP_SETTINGS;
                         self.go_screen(Screen::Home);
                     }
                     Screen::Reverse => {}
@@ -2149,7 +2494,11 @@ impl KodoEngine {
                     self.cancel_confirm();
                 }
                 self.user_navigated_from_boot = true;
-                if self.carplay_live {
+                let native_tbt_active = matches!(
+                    self.map_guidance_state,
+                    MapGuidanceUiState::Navigating | MapGuidanceUiState::OffRoute
+                );
+                if self.carplay_live && !native_tbt_active {
                     if self.screen == Screen::Reverse {
                         self.exit_reverse_to(Screen::CarPlay);
                     } else {
@@ -2159,13 +2508,12 @@ impl KodoEngine {
                         deep_link_maps: true,
                     });
                 } else {
-                    self.home_idx = 0;
+                    self.home_idx = HOME_STOP_MAPS;
                     if self.screen == Screen::Reverse {
-                        self.exit_reverse_to(Screen::Home);
+                        self.exit_reverse_to(Screen::Maps);
                     } else {
-                        self.go_screen(Screen::Home);
+                        self.go_screen(Screen::Maps);
                     }
-                    self.springs.cam_z.vel -= 1.2;
                 }
             }
             HardKey::Music => {
@@ -2213,7 +2561,11 @@ impl KodoEngine {
                     self.confirm_focus_right = true;
                     return;
                 }
-                if self.screen == Screen::Settings && self.set_zone == SettingsZone::Rail {
+                if self.screen == Screen::Maps {
+                    if self.map_pack_loaded {
+                        self.apply_map_pan_screen_delta(0.0, -85.0);
+                    }
+                } else if self.screen == Screen::Settings && self.set_zone == SettingsZone::Rail {
                     self.set_zone = SettingsZone::Pane;
                     self.set_row_idx = 0;
                     self.set_scroll_idx = 0;
@@ -2231,13 +2583,43 @@ impl KodoEngine {
                     self.confirm_focus_right = false;
                     return;
                 }
-                if self.screen == Screen::Settings
+                if self.screen == Screen::Maps {
+                    if self.map_pack_loaded {
+                        self.apply_map_pan_screen_delta(0.0, 85.0);
+                    }
+                } else if self.screen == Screen::Settings
                     && self.set_zone == SettingsZone::Pane
                     && self.set_row_idx == 0
                 {
                     self.set_zone = SettingsZone::Rail;
                 } else {
                     self.cmd_rotate(-1);
+                }
+            }
+            HardKey::Left => {
+                if !self.awake {
+                    self.set_awake(true);
+                    return;
+                }
+                if self.screen == Screen::Maps {
+                    if self.map_pack_loaded {
+                        self.apply_map_pan_screen_delta(85.0, 0.0);
+                    }
+                } else {
+                    self.cmd_rotate(-1);
+                }
+            }
+            HardKey::Right => {
+                if !self.awake {
+                    self.set_awake(true);
+                    return;
+                }
+                if self.screen == Screen::Maps {
+                    if self.map_pack_loaded {
+                        self.apply_map_pan_screen_delta(-85.0, 0.0);
+                    }
+                } else {
+                    self.cmd_rotate(1);
                 }
             }
         }
@@ -2633,23 +3015,105 @@ impl KodoEngine {
                     USB_AUDIO_PALETTE
                 } else {
                     TonePalette {
-                        col_a: HOME_ITEMS[1].col_a,
-                        col_b: HOME_ITEMS[1].col_b,
+                        col_a: HOME_ITEMS[HOME_STOP_FM].col_a,
+                        col_b: HOME_ITEMS[HOME_STOP_FM].col_b,
                     }
                 }
             }
+            Screen::Maps => TonePalette {
+                col_a: HOME_ITEMS[HOME_STOP_MAPS].col_a,
+                col_b: HOME_ITEMS[HOME_STOP_MAPS].col_b,
+            },
             Screen::Settings | Screen::CarPlay | Screen::Reverse => TonePalette {
-                col_a: HOME_ITEMS[2].col_a,
-                col_b: HOME_ITEMS[2].col_b,
+                col_a: HOME_ITEMS[HOME_STOP_SETTINGS].col_a,
+                col_b: HOME_ITEMS[HOME_STOP_SETTINGS].col_b,
             },
         }
     }
 
+    /// Pan the Offline Vector Map by screen-space pixel offset `(dx_px, dy_px)` (positive `dx_px`
+    /// shifts ground RIGHT under the finger; rotated into unrotated Web Mercator space by current
+    /// `map_heading_smoothed_deg` so 1:1 drag & 4-way Commander nudge work at any heading!).
+    pub(crate) fn apply_map_pan_screen_delta(&mut self, dx_px: f32, dy_px: f32) {
+        if !self.map_pack_loaded || (!dx_px.is_finite() || !dy_px.is_finite()) {
+            return;
+        }
+        if !self.map_panned {
+            let (base_lat, base_lon) = if self.map_gps_valid {
+                (self.map_vehicle_lat, self.map_vehicle_lon)
+            } else {
+                (self.map_pack_center_lat, self.map_pack_center_lon)
+            };
+            self.map_pan_lat = base_lat;
+            self.map_pan_lon = base_lon;
+            self.map_panned = true;
+        }
+        let zoom_f32 = self.springs.map_zoom.v.clamp(MAP_ZOOM_MIN, MAP_ZOOM_MAX);
+        let zoom_u8 = zoom_f32.floor() as u8;
+        let px_per_tile = PIXELS_PER_TILE * 2.0_f64.powf(f64::from(zoom_f32) - f64::from(zoom_u8));
+        let center = GeoCoord::new(self.map_pan_lat, self.map_pan_lon).unwrap_or(GeoCoord {
+            lat_deg: 0.0,
+            lon_deg: 0.0,
+        });
+        let (fx, fy) = geo_to_fractional_tile(center, zoom_u8);
+        let rad = f64::from(self.map_heading_smoothed_deg).to_radians();
+        let (sin_h, cos_h) = rad.sin_cos();
+        let sx = -f64::from(dx_px);
+        let sy = -f64::from(dy_px);
+        let wx = sx * cos_h - sy * sin_h;
+        let wy = sx * sin_h + sy * cos_h;
+        let max_tile = f64::from(1u32 << zoom_u8);
+        let next_fx = (fx + wx / px_per_tile).clamp(0.0, max_tile);
+        let next_fy = (fy + wy / px_per_tile).clamp(0.0, max_tile);
+        let next_coord = fractional_tile_to_geo(next_fx, next_fy, zoom_u8);
+        self.map_pan_lat = next_coord.lat_deg;
+        self.map_pan_lon = next_coord.lon_deg;
+    }
+
+    pub(crate) fn nudge_map_zoom(&mut self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
+        self.springs.map_zoom.target =
+            (self.springs.map_zoom.target + delta).clamp(MAP_ZOOM_MIN, MAP_ZOOM_MAX);
+    }
+
+    pub(crate) fn toggle_map_orientation(&mut self) {
+        self.map_orientation = match self.map_orientation {
+            MapOrientation::HeadingUp => MapOrientation::NorthUp,
+            MapOrientation::NorthUp => MapOrientation::HeadingUp,
+        };
+    }
+
+    pub(crate) fn recenter_map(&mut self) {
+        self.map_panned = false;
+        self.map_pan_vx_px = 0.0;
+        self.map_pan_vy_px = 0.0;
+    }
+
+    /// Returns the active 800×480 [`ViewportCamera`] + smooth fractional zoom for zero-alloc
+    /// `greenlight_maps::cull_into_viewport`, or `None` when no `.glmap` pack is installed.
+    pub fn map_viewport_camera(&self) -> Option<(ViewportCamera, f32)> {
+        if !self.map_pack_loaded {
+            return None;
+        }
+        let m = &self.frame.map;
+        let center = GeoCoord::new(m.camera_lat, m.camera_lon)?;
+        let zoom_f32 = m.camera_zoom_f32.clamp(MAP_ZOOM_MIN, MAP_ZOOM_MAX);
+        let cull_zoom = zoom_f32.floor() as u8;
+        let mut cam = ViewportCamera::automotive_800x480(center, cull_zoom, m.camera_heading_deg);
+        cam.vehicle_anchor_y_frac = m.anchor_y_frac;
+        cam.night_mode = !self.frame.effective_day_mode;
+        Some((cam, zoom_f32))
+    }
+
     fn update_home_backdrop_targets(&mut self, base_screen: Screen, is_rev: bool) {
-        let hs = self.springs.home_scroll.v.clamp(0.0, 2.0);
+        let max_s = (HOME_ITEMS.len() - 1) as f32;
+        let hs = self.springs.home_scroll.v.clamp(0.0, max_s);
         self.springs.bg_w0.target = (1.0 - hs).max(0.0);
         self.springs.bg_w1.target = (1.0 - (hs - 1.0).abs()).max(0.0);
-        self.springs.bg_w2.target = (hs - 1.0).max(0.0);
+        self.springs.bg_w2.target = (1.0 - (hs - 2.0).abs()).max(0.0);
+        self.springs.bg_w3.target = (hs - 2.0).max(0.0);
         let cp_live_scroll = (1.0 - hs).max(0.0);
         self.springs.cp_bg_vis.target =
             if base_screen == Screen::Home && self.carplay_live && !is_rev {
@@ -2663,10 +3127,12 @@ impl KodoEngine {
     }
 
     pub(crate) fn sync_home_drag_backdrops(&mut self) {
-        let hs = self.springs.home_scroll.v.clamp(0.0, 2.0);
+        let max_s = (HOME_ITEMS.len() - 1) as f32;
+        let hs = self.springs.home_scroll.v.clamp(0.0, max_s);
         let w0 = (1.0 - hs).max(0.0);
         let w1 = (1.0 - (hs - 1.0).abs()).max(0.0);
-        let w2 = (hs - 1.0).max(0.0);
+        let w2 = (1.0 - (hs - 2.0).abs()).max(0.0);
+        let w3 = (hs - 2.0).max(0.0);
         let cp_vis = if self.screen == Screen::Home && self.carplay_live {
             w0
         } else {
@@ -2675,6 +3141,7 @@ impl KodoEngine {
         self.springs.bg_w0.snap(w0);
         self.springs.bg_w1.snap(w1);
         self.springs.bg_w2.snap(w2);
+        self.springs.bg_w3.snap(w3);
         self.springs.cp_bg_vis.snap(cp_vis);
     }
 
@@ -2702,6 +3169,7 @@ impl KodoEngine {
             self.springs.bg_w0.v,
             self.springs.bg_w1.v,
             self.springs.bg_w2.v,
+            self.springs.bg_w3.v,
         ];
         self.frame.cp_bg_vis = self.springs.cp_bg_vis.v;
         self.frame.carplay_live = self.carplay_live;
@@ -2771,6 +3239,85 @@ impl KodoEngine {
         };
         // FMVSS 111: night-driving black scrim is unconditionally 0.0 during Reverse!
         self.frame.night_scrim_alpha = if is_rev { 0.0 } else { self.night_scrim_alpha };
+
+        // Offline Vector Maps frame snapshot (#24, strictly zero-alloc)
+        let (cam_lat, cam_lon) = if self.map_panned {
+            (self.map_pan_lat, self.map_pan_lon)
+        } else if self.map_gps_valid {
+            (self.map_vehicle_lat, self.map_vehicle_lon)
+        } else {
+            (self.map_pack_center_lat, self.map_pack_center_lon)
+        };
+        let zoom_f32 = self.springs.map_zoom.v.clamp(MAP_ZOOM_MIN, MAP_ZOOM_MAX);
+        let cam_hdg = if self.map_gps_valid {
+            self.map_heading_smoothed_deg
+        } else {
+            0.0
+        };
+        let anchor_y_frac = if self.map_gps_valid
+            && !self.map_panned
+            && self.map_orientation == MapOrientation::HeadingUp
+        {
+            0.68
+        } else {
+            0.50
+        };
+        let (veh_sx, veh_sy) = if self.map_gps_valid {
+            if !self.map_panned {
+                (400.0f32, 480.0 * anchor_y_frac)
+            } else {
+                let z_u8 = zoom_f32.floor() as u8;
+                let px_per_tile =
+                    PIXELS_PER_TILE * 2.0_f64.powf(f64::from(zoom_f32) - f64::from(z_u8));
+                let cam_c = GeoCoord::new(cam_lat, cam_lon).unwrap_or(GeoCoord {
+                    lat_deg: 0.0,
+                    lon_deg: 0.0,
+                });
+                let veh_c =
+                    GeoCoord::new(self.map_vehicle_lat, self.map_vehicle_lon).unwrap_or(cam_c);
+                let (cfx, cfy) = geo_to_fractional_tile(cam_c, z_u8);
+                let (vfx, vfy) = geo_to_fractional_tile(veh_c, z_u8);
+                let wx = (vfx - cfx) * px_per_tile;
+                let wy = (vfy - cfy) * px_per_tile;
+                let theta = -f64::from(cam_hdg).to_radians();
+                let (st, ct) = theta.sin_cos();
+                let rx = wx * ct - wy * st;
+                let ry = wx * st + wy * ct;
+                (
+                    (400.0 + rx) as f32,
+                    (480.0 * f64::from(anchor_y_frac) + ry) as f32,
+                )
+            }
+        } else {
+            (400.0, 326.4)
+        };
+        let (scale_px, scale_lbl) = compute_map_scale_bar(cam_lat, zoom_f32);
+        self.frame.map = MapFrameState {
+            pack_loaded: self.map_pack_loaded,
+            pack_region: self.map_pack_region,
+            gps_valid: self.map_gps_valid,
+            panned: self.map_panned,
+            recenter_w: self.springs.map_recenter_w.v,
+            orientation: self.map_orientation,
+            camera_lat: cam_lat,
+            camera_lon: cam_lon,
+            camera_zoom_f32: zoom_f32,
+            camera_heading_deg: cam_hdg,
+            anchor_y_frac,
+            show_vehicle_cursor: self.map_pack_loaded && self.map_gps_valid,
+            vehicle_screen_x: veh_sx,
+            vehicle_screen_y: veh_sy,
+            vehicle_rel_heading_deg: (self.map_vehicle_heading_deg - cam_hdg).rem_euclid(360.0),
+            scale_bar_px: scale_px,
+            scale_bar_label: scale_lbl,
+            guidance_state: self.map_guidance_state,
+            maneuver: self.map_maneuver,
+            distance_to_maneuver_m: self.map_distance_to_maneuver_m,
+            remaining_distance_m: self.map_remaining_distance_m,
+            eta_seconds: self.map_eta_seconds,
+            road_name: self.map_road_name,
+            destination_name: self.map_destination_name,
+        };
     }
 
     fn sync_frame_from_state(&mut self, poses: ComputedPoses, audio_rms: f32) {
@@ -2784,6 +3331,7 @@ impl KodoEngine {
             self.springs.set_w.v,
             self.springs.fm_w.v,
         ];
+        self.frame.maps_w = self.springs.maps_w.v;
         self.frame.standby_w = self.springs.standby_w.v;
         self.frame.cp_w = self.springs.cp_w.v;
         self.frame.day_w = self.springs.day_w.v;
@@ -2813,6 +3361,7 @@ impl KodoEngine {
         self.frame.pose_set_rail = poses.set_rail;
         self.frame.pose_set_pane = poses.set_pane;
         self.frame.pose_fm = poses.fm;
+        self.frame.pose_maps = poses.maps;
         self.frame.pose_standby = poses.standby;
 
         self.frame.focus_pos = [self.springs.focus_x.v, self.springs.focus_y.v];

@@ -17,7 +17,8 @@ pub struct GlyphShape {
 /// Samples the exact 49-point twin-contour focal emblem for stop `idx`:
 /// - `0`: CarPlay — sculpted superellipse aperture (A) + curved inner play-drop (B)
 /// - `1`: FM / USB Audio — primary harmonic sine wave (A) + counter-harmonic silk wave (B)
-/// - `2` (or any `>= 2`): Settings — interlocking fluid dual-orbital rings tilted ±34° (`0.58 rad`)
+/// - `2`: Offline Maps (#24) — compass meridian ring (A) + sculpted navigation chevron (B)
+/// - `3` (or any `>= 3`): Settings — interlocking fluid dual-orbital rings tilted ±34° (`0.58 rad`)
 pub fn sample_glyph(idx: usize) -> GlyphShape {
     let mut a = [[0.0f32; 2]; MORPH_N + 1];
     let mut b = [[0.0f32; 2]; MORPH_N + 1];
@@ -66,6 +67,30 @@ pub fn sample_glyph(idx: usize) -> GlyphShape {
             let env = (u * PI).sin();
             a[i] = [x, -(u * PI * 3.0).sin() * 11.5 * env];
             b[i] = [x, (u * PI * 2.5 + 0.5).sin() * 8.5 * env];
+        } else if idx == 2 {
+            // Offline Maps (#24): Compass bezel ring (A) + sculpted directional chevron (B)
+            let (s, c) = th.sin_cos();
+            a[i] = [c * 14.2, s * 14.2];
+
+            // Closed 4-segment directional chevron centered inside compass ring
+            let seg = u * 4.0;
+            let p0 = [0.0_f32, -8.8_f32];
+            let p1 = [7.4_f32, 7.6_f32];
+            let p2 = [0.0_f32, 3.4_f32];
+            let p3 = [-7.4_f32, 7.6_f32];
+            let (bx, by) = if seg < 1.0 {
+                (p0[0] + (p1[0] - p0[0]) * seg, p0[1] + (p1[1] - p0[1]) * seg)
+            } else if seg < 2.0 {
+                let f = seg - 1.0;
+                (p1[0] + (p2[0] - p1[0]) * f, p1[1] + (p2[1] - p1[1]) * f)
+            } else if seg < 3.0 {
+                let f = seg - 2.0;
+                (p2[0] + (p3[0] - p2[0]) * f, p2[1] + (p3[1] - p2[1]) * f)
+            } else {
+                let f = seg - 3.0;
+                (p3[0] + (p0[0] - p3[0]) * f, p3[1] + (p0[1] - p3[1]) * f)
+            };
+            b[i] = [bx, by];
         } else {
             // Settings: Interlocking fluid dual-orbital rings (A tilted +34°, B tilted -34°)
             let rx = 15.5_f32;
@@ -81,22 +106,28 @@ pub fn sample_glyph(idx: usize) -> GlyphShape {
     GlyphShape { a, b }
 }
 
-/// Precomputes all 3 focal glyph stops once at `KodoEngine::new()`.
-pub fn sample_all_glyphs() -> [GlyphShape; 3] {
-    [sample_glyph(0), sample_glyph(1), sample_glyph(2)]
+/// Precomputes all 4 focal glyph stops once at `KodoEngine::new()`.
+pub fn sample_all_glyphs() -> [GlyphShape; 4] {
+    [
+        sample_glyph(0),
+        sample_glyph(1),
+        sample_glyph(2),
+        sample_glyph(3),
+    ]
 }
 
-/// Smoothstep-interpolates the 49 twin-contour vertices for continuous `scroll_pos` (`0.0..=2.0`)
+/// Smoothstep-interpolates the 49 twin-contour vertices for continuous `scroll_pos` (`0.0..=3.0`)
 /// directly into `out_a` and `out_b` with zero heap allocations.
 pub fn morph_glyph_into(
-    shapes: &[GlyphShape; 3],
+    shapes: &[GlyphShape; 4],
     scroll_pos: f32,
     out_a: &mut [[f32; 2]; MORPH_N + 1],
     out_b: &mut [[f32; 2]; MORPH_N + 1],
 ) {
-    let clamped = scroll_pos.clamp(0.0, 2.0);
-    let i0 = (clamped.floor() as usize).min(2);
-    let i1 = (i0 + 1).min(2);
+    let max_idx = shapes.len() - 1;
+    let clamped = scroll_pos.clamp(0.0, max_idx as f32);
+    let i0 = (clamped.floor() as usize).min(max_idx);
+    let i1 = (i0 + 1).min(max_idx);
     let raw_f = clamped - (i0 as f32);
     let f = raw_f * raw_f * (3.0 - 2.0 * raw_f);
 

@@ -23,11 +23,14 @@ use crate::msdf::{
 use crate::renderer::geometry::{smoothstep, RibbonBatcher, RibbonVertex, StackStr};
 use crate::renderer::gl::*;
 use crate::state::{
-    format_ssp_passkey, settings_cat_x, settings_cat_y, AudioSource, AudioStream,
-    CarPlayLinkStatus, ConfirmKind, FmMode, KodoEngine, KodoFrameState, SettingKind, SettingsZone,
-    StandbyMode, UsbDriveState, PAIRING_WINDOW_SECS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP,
+    format_map_distance_imperial, format_ssp_passkey, settings_cat_x, settings_cat_y, AudioSource,
+    AudioStream, CarPlayLinkStatus, ConfirmKind, FmMode, KodoEngine, KodoFrameState,
+    MapGuidanceUiState, SettingKind, SettingsZone, StandbyMode, UsbDriveState, HOME_STOP_CARPLAY,
+    HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, PAIRING_WINDOW_SECS, STANDBY_ROW_PITCH,
+    STANDBY_ROW_TOP,
 };
 use crate::{SCREEN_H, SCREEN_W};
+use greenlight_maps::{FeatureLayer, GeometryKind, ViewportFrame};
 
 const MIST_W: GLsizei = 200;
 const MIST_H: GLsizei = 120;
@@ -38,7 +41,7 @@ const BLUR_B_H: GLsizei = 60;
 const BLUR_C_W: GLsizei = 50;
 const BLUR_C_H: GLsizei = 30;
 
-const MAX_RIBBON_VERTS: usize = 32_768;
+const MAX_RIBBON_VERTS: usize = 65_536;
 const MAX_TEXT_GLYPHS: usize = 1_365;
 const MAX_TEXT_VERTS: usize = MAX_TEXT_GLYPHS * 6;
 
@@ -184,6 +187,7 @@ pub struct KodoRenderer {
     ribbons: RibbonBatcher,
     text: TextBatcher,
     str_buf: StackStr<128>,
+    map_pts_scratch: Vec<(f32, f32)>,
     last_stats: FrameDrawStats,
 }
 
@@ -398,8 +402,8 @@ impl KodoRenderer {
         let fs_verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
         let vbo_fs_quad = create_static_vbo(&gl, &fs_verts);
 
-        // Tight 136x52 quad for liquid-mercury 3-stop indicator (`x=332..468, y=400..452`)
-        let merc_verts: [f32; 8] = [332.0, 400.0, 468.0, 400.0, 332.0, 452.0, 468.0, 452.0];
+        // Tight 170x52 quad for liquid-mercury 4-stop indicator (`x=315..485, y=400..452`)
+        let merc_verts: [f32; 8] = [315.0, 400.0, 485.0, 400.0, 315.0, 452.0, 485.0, 452.0];
         let vbo_mercury_quad = create_static_vbo(&gl, &merc_verts);
 
         // Tight 800x112 bottom strip for Volume progressive blur + scrim (`y=368..480`)
@@ -453,6 +457,7 @@ impl KodoRenderer {
             ribbons: RibbonBatcher::new(MAX_RIBBON_VERTS),
             text: TextBatcher::new(atlas, MAX_TEXT_GLYPHS),
             str_buf: StackStr::new(),
+            map_pts_scratch: Vec::with_capacity(512),
             last_stats: FrameDrawStats::default(),
         })
     }
@@ -540,6 +545,17 @@ impl KodoRenderer {
     /// Render one complete Kodo Obsidian v1.3 frame into `target_fbo` (0 for default window/GBM surface).
     /// Performs ZERO heap allocations.
     pub fn render_frame(&mut self, engine: &KodoEngine, target_fbo: GLuint) {
+        self.render_frame_with_map(engine, target_fbo, None);
+    }
+
+    /// Render one complete Kodo Obsidian v1.3 frame with optional zero-alloc culled offline vector
+    /// map [`ViewportFrame`] (`#24`) into `target_fbo`. Performs ZERO heap allocations.
+    pub fn render_frame_with_map(
+        &mut self,
+        engine: &KodoEngine,
+        target_fbo: GLuint,
+        map_frame: Option<&ViewportFrame>,
+    ) {
         let f = engine.frame();
         self.last_stats = FrameDrawStats::default();
         self.begin_frame_vbos();
@@ -635,9 +651,10 @@ impl KodoRenderer {
 
         // ------------------------------------------------------------------
         // PASS 1: 1/4-Res (200x120) Obsidian Atmospheric Mist FBO (<0.3 ms)
-        // Skip entirely during 100% opaque fullscreen CarPlay (1 draw call fast-path!).
+        // Skip entirely during 100% opaque fullscreen CarPlay OR settled fullscreen Maps!
         // ------------------------------------------------------------------
-        if f.cp_w < 0.999 {
+        let settled_opaque_maps = f.maps_w >= 0.995 && f.wake >= 0.96 && f.vol_alpha <= 0.015;
+        if f.cp_w < 0.999 && !settled_opaque_maps {
             self.run_mist_pass(f);
         }
 
@@ -681,7 +698,21 @@ impl KodoRenderer {
         // ------------------------------------------------------------------
         // PASS 3: Full-Screen Base Composite (Mist + Rack-Focused CarPlay Glass)
         // ------------------------------------------------------------------
-        self.draw_base_composite(f, target_fbo);
+        if settled_opaque_maps {
+            let gl = &self.gl;
+            let bg_r = if f.map.pack_loaded { day_mix(0.0, 0.055, f.day_w) } else { 0.0 };
+            let bg_g = if f.map.pack_loaded { day_mix(0.0, 0.075, f.day_w) } else { 0.0 };
+            let bg_b = if f.map.pack_loaded { day_mix(0.0, 0.106, f.day_w) } else { 0.0 };
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+                (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                (gl.disable)(GL_BLEND);
+                (gl.clear_color)(bg_r, bg_g, bg_b, 1.0);
+                (gl.clear)(GL_COLOR_BUFFER_BIT);
+            }
+        } else {
+            self.draw_base_composite(f, target_fbo);
+        }
 
         // ------------------------------------------------------------------
         // PASS 4: Ignition Wake / ACC-Off Sleep Spark (pinpoint starlight -> horizon)
@@ -722,6 +753,14 @@ impl KodoRenderer {
         let fm_vis = smoothstep(0.04, 0.58, f.screen_w[2]) * mist_vis;
         if fm_vis > 0.015 {
             self.draw_fm_plane(engine, f, fm_vis, ui_vis, day_boost);
+        }
+
+        // ------------------------------------------------------------------
+        // PASS 7a: OFFLINE VECTOR MAPS 3D HORIZON PLANE (Z=2, #24)
+        // ------------------------------------------------------------------
+        let maps_vis = smoothstep(0.04, 0.58, f.maps_w) * mist_vis;
+        if maps_vis > 0.015 {
+            self.draw_maps_plane(f, map_frame, maps_vis, ui_vis, day_boost, settled_opaque_maps);
         }
 
         // ------------------------------------------------------------------
@@ -1042,22 +1081,34 @@ impl KodoRenderer {
         self.text.clear();
 
         // 1. Curved Home Horizon Line + CarPlay arrival shimmer
-        let horiz_vis = (1.0 - f.bg_weights[1] * 0.72) * smoothstep(0.28, 0.90, f.wake) * home_vis;
-        self.ribbons
-            .push_home_horizon(f.bg_weights[2], f.col_a, f.cp_wave, f.ripple, horiz_vis, day_boost);
+        let horiz_vis = (1.0 - f.bg_weights[HOME_STOP_FM] * 0.72)
+            * smoothstep(0.28, 0.90, f.wake)
+            * home_vis;
+        self.ribbons.push_home_horizon(
+            f.bg_weights[HOME_STOP_SETTINGS],
+            f.col_a,
+            f.cp_wave,
+            f.ripple,
+            horiz_vis,
+            day_boost,
+        );
 
         // 2. Stop-specific organic light sculptures
-        if f.bg_weights[0] > 0.01 {
-            self.ribbons
-                .push_carplay_carrier_arcs(f.col_a, f.time_s, f.bg_weights[0] * home_vis, day_boost);
+        if f.bg_weights[HOME_STOP_CARPLAY] > 0.01 {
+            self.ribbons.push_carplay_carrier_arcs(
+                f.col_a,
+                f.time_s,
+                f.bg_weights[HOME_STOP_CARPLAY] * home_vis,
+                day_boost,
+            );
         }
-        if f.bg_weights[1] > 0.01 {
+        if f.bg_weights[HOME_STOP_FM] > 0.01 {
             let rgb = [
                 (f.col_a[0] + 0.36).min(1.0),
                 (f.col_a[1] + 0.36).min(1.0),
                 (f.col_a[2] + 0.36).min(1.0),
             ];
-            let amp = (0.56 + 0.16 * f.audio_rms) * f.bg_weights[1];
+            let amp = (0.56 + 0.16 * f.audio_rms) * f.bg_weights[HOME_STOP_FM];
             self.ribbons.push_woven_silk_wave(
                 266.0,
                 400.0,
@@ -1065,14 +1116,25 @@ impl KodoRenderer {
                 f.time_s,
                 rgb,
                 f.cp_wave,
-                0.75 * f.bg_weights[1] * home_vis * day_boost,
+                0.75 * f.bg_weights[HOME_STOP_FM] * home_vis * day_boost,
             );
         }
-        if f.bg_weights[2] > 0.01 {
+        if f.bg_weights[HOME_STOP_MAPS] > 0.01 {
+            // Subtle cobalt meridian horizon arc whisper for Offline Maps stop (#24)
+            self.ribbons.push_tinted_curved_horizon(
+                266.0,
+                19.0,
+                [0.42, 0.70, 0.98],
+                None,
+                0.55 * f.bg_weights[HOME_STOP_MAPS] * home_vis,
+                day_boost,
+            );
+        }
+        if f.bg_weights[HOME_STOP_SETTINGS] > 0.01 {
             self.ribbons.push_settings_orbital_rings(
                 f.col_a,
                 f.time_s,
-                f.bg_weights[2] * home_vis,
+                f.bg_weights[HOME_STOP_SETTINGS] * home_vis,
                 day_boost,
             );
         }
@@ -1088,12 +1150,12 @@ impl KodoRenderer {
             f.time_s,
         );
 
-        // 4. Home arc destinations (CarPlay · FM Radio / USB Audio · Settings)
+        // 4. Home arc destinations (CarPlay · FM Radio / USB Audio · Maps · Settings)
         // Issue #19 real-glass LVDS legibility: lift inactive Home neighbors (0.38 -> 0.48).
         let inactive_floor = day_mix(0.48, 0.64, f.day_w);
         let items = engine.home_items();
-        let fallback_names = ["CarPlay", "FM Radio", "Settings"];
-        let count = if items.is_empty() { 3 } else { items.len() };
+        let fallback_names = ["CarPlay", "FM Radio", "Maps", "Settings"];
+        let count = if items.is_empty() { 4 } else { items.len() };
         for i in 0..count {
             let delta = i as f32 - f.home_scroll;
             let abs_d = delta.abs();
@@ -1116,12 +1178,12 @@ impl KodoRenderer {
             let op = ((inactive_floor + smooth_f * (1.0 - inactive_floor)) * edge_fade).max(0.0)
                 * text_alpha;
 
-            let label = if i == 1 && f.audio_source == AudioSource::Usb {
+            let label = if i == HOME_STOP_FM && f.audio_source == AudioSource::Usb {
                 "USB Audio"
             } else if i < items.len() {
                 items[i].name
             } else {
-                fallback_names[i.min(2)]
+                fallback_names[i.min(3)]
             };
             let weight = if smooth_f > 0.5 {
                 FontWeight::Medium
@@ -1240,6 +1302,31 @@ impl KodoRenderer {
                     } else {
                         let _ = write!(main_str, "{:.1} MHz", f.tuned_freq);
                         let _ = write!(sub_str, "FM Stereo");
+                    }
+                }
+            }
+            HOME_STOP_MAPS => {
+                if !f.map.pack_loaded {
+                    let _ = write!(main_str, "Offline Maps");
+                    let _ = write!(sub_str, "No Map Pack");
+                } else if f.map.guidance_state == MapGuidanceUiState::Navigating {
+                    let dist = format_map_distance_imperial(f.map.distance_to_maneuver_m);
+                    if !f.map.road_name.is_empty() {
+                        let _ = write!(main_str, "{} · {}", dist.as_str(), f.map.road_name.as_str());
+                    } else {
+                        let _ = write!(main_str, "Next Turn · {}", dist.as_str());
+                    }
+                    let eta_min = ((f.map.eta_seconds + 30) / 60).max(1);
+                    let rem = format_map_distance_imperial(f.map.remaining_distance_m);
+                    let _ = write!(sub_str, "{eta_min} min · {}", rem.as_str());
+                } else {
+                    let _ = write!(main_str, "Offline Maps");
+                    if !f.map.pack_region.is_empty() {
+                        let _ = write!(sub_str, "{}", f.map.pack_region.as_str());
+                    } else if f.map.gps_valid {
+                        let _ = write!(sub_str, "GPS Ready");
+                    } else {
+                        let _ = write!(sub_str, "Searching for GPS…");
                     }
                 }
             }
@@ -2547,6 +2634,698 @@ impl KodoRenderer {
         self.flush_text(&mvp, false);
     }
 
+    /// PASS 7a: Offline Vector Maps 3D Horizon Plane (Z=2, #24).
+    ///
+    /// Strictly implements Designer `t6w`'s Kodo Obsidian Cartography & Quiet Edge HUD spec:
+    /// - 100% zero-allocation on the 60 Hz render loop (reuses `self.ribbons`, `self.text`,
+    ///   and pre-allocated `self.map_pts_scratch`).
+    /// - Batches ALL Water/Park polygons, Local Roads, Arterial casings/cores, Brushed-Cobalt
+    ///   RouteOverlay glow+core, Vehicle Chevron, Compass Needle, Scale Bar, Zoom strokes, and
+    ///   TBT Maneuver Arrow into ONE single `RibbonBatcher` GLES2 draw call + ONE `MsdfTextBatcher`
+    ///   draw call for locked 60.0 fps on Vivante GC2000!
+    /// - Honest empty state (`!pack_loaded`): pure obsidian + calm cobalt-silver horizon silk
+    ///   with ZERO hardcoded demo cities.
+    /// - Honest No-GPS state (`pack_loaded && !gps_valid`): overview zoom centered on real `.glmap`
+    ///   pack bounds, vehicle cursor hidden, quiet `"Searching for GPS…"`.
+    fn draw_maps_plane(
+        &mut self,
+        f: &KodoFrameState,
+        map_frame: Option<&ViewportFrame>,
+        maps_vis: f32,
+        ui_vis: f32,
+        day_boost: f32,
+        already_cleared_canvas: bool,
+    ) {
+        let mvp = f.pose_maps.to_mvp_800x480();
+        let alpha = (maps_vis * ui_vis).clamp(0.0, 1.0);
+        let m = &f.map;
+
+        self.ribbons.clear();
+        self.text.clear();
+
+        // 1. Honest Empty State: No `.glmap` pack installed (exact sibling to USB empty state!)
+        if !m.pack_loaded {
+            if !already_cleared_canvas {
+                self.ribbons.push_gradient_rect(
+                    0.0,
+                    0.0,
+                    SCREEN_W as f32,
+                    SCREEN_H as f32,
+                    [0.0, 0.0, 0.0, maps_vis],
+                    [0.0, 0.0, 0.0, maps_vis],
+                );
+            }
+            // Calm low-amp (0.14) cobalt-silver horizon silk arc at y=266
+            self.ribbons.push_woven_silk_wave(
+                266.0,
+                400.0,
+                0.14,
+                f.time_s,
+                [0.52, 0.72, 0.96],
+                f.cp_wave,
+                0.62 * maps_vis * day_boost,
+            );
+            self.text.push_text(
+                "No Offline Map Installed",
+                400.0,
+                196.0,
+                FontWeight::Medium,
+                28.0,
+                TextAlign::Center,
+                [1.0, 1.0, 1.0, alpha],
+            );
+            self.text.push_text(
+                "Copy a .glmap region pack to GL_DATA/maps",
+                400.0,
+                326.0,
+                FontWeight::Regular,
+                20.0,
+                TextAlign::Center,
+                [0.580, 0.639, 0.722, day_mix(0.84, 0.96, f.day_w) * alpha],
+            );
+            self.flush_ribbons(&mvp, false);
+            self.flush_text(&mvp, false);
+            return;
+        }
+
+        // 2. Kodo Obsidian Cartography Palette (Night -> Day smooth `day_mix` for 133-PPI LVDS)
+        let d = f.day_w;
+        let canvas_col = [
+            day_mix(0.0, 0.055, d),
+            day_mix(0.0, 0.075, d),
+            day_mix(0.0, 0.106, d),
+            maps_vis,
+        ];
+        if !already_cleared_canvas {
+            self.ribbons.push_gradient_rect(
+                0.0,
+                0.0,
+                SCREEN_W as f32,
+                SCREEN_H as f32,
+                canvas_col,
+                canvas_col,
+            );
+        }
+
+        let water_col = [
+            day_mix(0.027, 0.063, d),
+            day_mix(0.078, 0.145, d),
+            day_mix(0.133, 0.235, d),
+            maps_vis,
+        ];
+        let park_col = [
+            day_mix(0.031, 0.063, d),
+            day_mix(0.094, 0.157, d),
+            day_mix(0.071, 0.118, d),
+            maps_vis,
+        ];
+        let road_col = [
+            day_mix(0.133, 0.227, d),
+            day_mix(0.169, 0.282, d),
+            day_mix(0.220, 0.361, d),
+            maps_vis,
+        ];
+        let arterial_casing_col = [
+            day_mix(0.392, 0.118, d),
+            day_mix(0.455, 0.161, d),
+            day_mix(0.545, 0.231, d),
+            day_mix(0.25, 0.34, d) * maps_vis,
+        ];
+        let arterial_core_col = [
+            day_mix(0.278, 0.482, d),
+            day_mix(0.337, 0.553, d),
+            day_mix(0.420, 0.651, d),
+            maps_vis,
+        ];
+        let route_glow_col = [
+            day_mix(0.145, 0.114, d),
+            day_mix(0.388, 0.306, d),
+            day_mix(0.922, 0.847, d),
+            day_mix(0.35, 0.42, d) * maps_vis,
+        ];
+        let route_core_col = [
+            day_mix(0.376, 0.576, d),
+            day_mix(0.647, 0.773, d),
+            day_mix(0.980, 0.992, d),
+            maps_vis,
+        ];
+        let route_filament_col = [
+            day_mix(0.729, 1.0, d),
+            day_mix(0.902, 1.0, d),
+            day_mix(0.992, 1.0, d),
+            0.92 * maps_vis,
+        ];
+
+        // Smooth continuous zoom scale factor in [1.0, 2.0) relative to integer cull zoom
+        let cull_z = m.camera_zoom_f32.floor().clamp(11.0, 17.0);
+        let zoom_scale = 2.0_f32.powf((m.camera_zoom_f32 - cull_z).clamp(0.0, 1.0));
+        let ax = 400.0f32;
+        let ay = 480.0 * m.anchor_y_frac;
+
+        let tbt_active = matches!(
+            m.guidance_state,
+            MapGuidanceUiState::Navigating
+                | MapGuidanceUiState::OffRoute
+                | MapGuidanceUiState::Arrived
+        );
+
+        // 3. Emit back-to-front vector cartography primitives from zero-alloc ViewportFrame
+        if let Some(vf) = map_frame {
+            for prim in &vf.primitives {
+                let raw_verts = vf.primitive_vertices(prim);
+                if raw_verts.is_empty() {
+                    continue;
+                }
+                self.map_pts_scratch.clear();
+                for sv in raw_verts.iter().take(512) {
+                    let sx = ax + (sv.x - ax) * zoom_scale;
+                    let sy = ay + (sv.y - ay) * zoom_scale;
+                    self.map_pts_scratch.push((sx, sy));
+                }
+                let pts = self.map_pts_scratch.as_slice();
+                match (prim.layer, prim.kind) {
+                    (FeatureLayer::Water, GeometryKind::Polygon) => {
+                        self.ribbons.push_filled_polygon(pts, water_col);
+                    }
+                    (FeatureLayer::Park, GeometryKind::Polygon) => {
+                        self.ribbons.push_filled_polygon(pts, park_col);
+                    }
+                    (FeatureLayer::Road, GeometryKind::Polyline) => {
+                        let w = (prim.width_px * 0.55).clamp(
+                            day_mix(1.6, 1.8, d),
+                            day_mix(2.2, 2.5, d),
+                        );
+                        self.ribbons.push_map_polyline(pts, w, None, road_col, true);
+                    }
+                    (FeatureLayer::Arterial, GeometryKind::Polyline) => {
+                        let w = (prim.width_px * 0.80).clamp(
+                            day_mix(3.2, 3.5, d),
+                            day_mix(4.4, 4.6, d),
+                        );
+                        self.ribbons
+                            .push_map_polyline(pts, w + 2.0, None, arterial_casing_col, true);
+                        self.ribbons
+                            .push_map_polyline(pts, w, None, arterial_core_col, true);
+                    }
+                    (FeatureLayer::RouteOverlay, GeometryKind::Polyline) => {
+                        // Outer feathered cobalt glow (11.5 px) + cobalt-ice core (4.4 px) + filament,
+                        // all with silky circular corner joins (zero V-notches on 90° turns!)
+                        self.ribbons
+                            .push_map_polyline(pts, 11.5, Some(0.52), route_glow_col, true);
+                        self.ribbons
+                            .push_map_polyline(pts, 4.4, None, route_core_col, true);
+                        self.ribbons
+                            .push_map_polyline(pts, 2.0, None, route_filament_col, true);
+                    }
+                    _ => {}
+                }
+            }
+
+            // 4. Layer 5: 18 px hard-floor MSDF street & landmark labels with #000000@0.85 backing shadow
+            //    + zero-alloc 2D MSDF bounding-box collision rejection so labels NEVER overlap at any zoom!
+            let label_shadow = [0.0, 0.0, 0.0, 0.85 * alpha];
+            let mut placed_boxes = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 32];
+            let mut placed_count = 0usize;
+            // Two-pass priority: Arterials & Landmarks first, then local Roads/Parks/Water
+            for pass in 0..2 {
+                for lbl in &vf.labels {
+                    if placed_count >= placed_boxes.len() {
+                        break;
+                    }
+                    let is_primary =
+                        matches!(lbl.layer, FeatureLayer::Arterial | FeatureLayer::Label);
+                    if (pass == 0) != is_primary {
+                        continue;
+                    }
+                    let text = lbl.as_str();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let lx = ax + (lbl.x - ax) * zoom_scale;
+                    let ly = ay + (lbl.y - ay) * zoom_scale;
+                    // Respect quiet edge HUD safe zones so labels never collide with chrome
+                    if !(56.0..=706.0).contains(&lx) || !(72.0..=410.0).contains(&ly) {
+                        continue;
+                    }
+                    if tbt_active && lx < 484.0 && ly < 162.0 {
+                        continue;
+                    }
+                    let half_w = self
+                        .text
+                        .measure_width(text, FontWeight::Regular, 18.0)
+                        .min(220.0)
+                        * 0.5
+                        + 10.0;
+                    let half_h = 13.0f32;
+                    let (x0, y0, x1, y1) = (lx - half_w, ly - half_h, lx + half_w, ly + half_h);
+                    if x0 < 20.0 || x1 > 716.0 {
+                        continue;
+                    }
+                    let mut overlaps = false;
+                    for &(bx0, by0, bx1, by1) in &placed_boxes[..placed_count] {
+                        if x0 < bx1 && x1 > bx0 && y0 < by1 && y1 > by0 {
+                            overlaps = true;
+                            break;
+                        }
+                    }
+                    if overlaps {
+                        continue;
+                    }
+                    placed_boxes[placed_count] = (x0, y0, x1, y1);
+                    placed_count += 1;
+
+                    let fg_col = if is_primary {
+                        [
+                            day_mix(0.796, 0.945, d),
+                            day_mix(0.835, 0.961, d),
+                            day_mix(0.882, 0.976, d),
+                            day_mix(0.86, 0.96, d) * alpha,
+                        ]
+                    } else {
+                        [
+                            day_mix(0.580, 0.796, d),
+                            day_mix(0.639, 0.835, d),
+                            day_mix(0.722, 0.882, d),
+                            day_mix(0.72, 0.88, d) * alpha,
+                        ]
+                    };
+                    self.text.push_truncated(
+                        text,
+                        220.0,
+                        lx + 1.2,
+                        ly + 1.2,
+                        FontWeight::Regular,
+                        18.0,
+                        TextAlign::Center,
+                        label_shadow,
+                    );
+                    self.text.push_truncated(
+                        text,
+                        220.0,
+                        lx - 1.0,
+                        ly + 1.0,
+                        FontWeight::Regular,
+                        18.0,
+                        TextAlign::Center,
+                        label_shadow,
+                    );
+                    self.text.push_truncated(
+                        text,
+                        220.0,
+                        lx,
+                        ly,
+                        FontWeight::Regular,
+                        18.0,
+                        TextAlign::Center,
+                        fg_col,
+                    );
+                }
+            }
+        }
+
+        // 5. Vehicle Cursor (ONLY when GPS fix is valid; anchored at (400, 326) when following!)
+        if m.show_vehicle_cursor {
+            self.ribbons.push_vehicle_chevron(
+                m.vehicle_screen_x,
+                m.vehicle_screen_y,
+                m.vehicle_rel_heading_deg.to_radians(),
+                maps_vis,
+            );
+        }
+
+        // 6. Quiet Edge HUD (Zero Boxes / Zero Pills!)
+        // 6a. Top 0..64 px feathered obsidian gradient (0.78 -> 0.0) under unified Top Bar
+        self.ribbons.push_gradient_rect(
+            0.0,
+            0.0,
+            SCREEN_W as f32,
+            64.0,
+            [0.0, 0.0, 0.0, 0.78 * maps_vis],
+            [0.0, 0.0, 0.0, 0.0],
+        );
+
+        // 6b. Active Turn-by-Turn Banner (ONLY when Navigating / OffRoute / Arrived — zero free-drive chrome!)
+        if tbt_active {
+            // Deep feathered upper-left obsidian shadow (zero hard card box!) so bright arterials
+            // passing behind "500 ft / E Washington Ave" never compete with text legibility!
+            self.ribbons.push_gaussian_aura(
+                220.0,
+                104.0,
+                215.0,
+                58.0,
+                [0.0, 0.0, 0.0, 0.72 * maps_vis],
+            );
+            self.ribbons.push_gaussian_aura(
+                205.0,
+                104.0,
+                148.0,
+                38.0,
+                [0.0, 0.0, 0.0, 0.84 * maps_vis],
+            );
+            match m.guidance_state {
+                MapGuidanceUiState::OffRoute => {
+                    // Calm amber dot (#F59E0B) + "Off Route" (26px Med #FDE68A) + "Return to highlighted route"
+                    self.ribbons.push_radial_glow(
+                        96.0,
+                        104.0,
+                        22.0,
+                        0.12,
+                        [0.961, 0.620, 0.043, 0.28 * maps_vis],
+                    );
+                    self.ribbons
+                        .push_disc(96.0, 104.0, 7.0, [0.961, 0.620, 0.043, alpha]);
+                    self.text.push_text(
+                        "Off Route",
+                        133.2,
+                        93.2,
+                        FontWeight::Medium,
+                        26.0,
+                        TextAlign::Left,
+                        [0.0, 0.0, 0.0, 0.85 * alpha],
+                    );
+                    self.text.push_text(
+                        "Off Route",
+                        132.0,
+                        92.0,
+                        FontWeight::Medium,
+                        26.0,
+                        TextAlign::Left,
+                        [0.992, 0.902, 0.541, alpha],
+                    );
+                    self.text.push_text(
+                        "Return to highlighted route",
+                        133.0,
+                        125.0,
+                        FontWeight::Regular,
+                        19.0,
+                        TextAlign::Left,
+                        [0.0, 0.0, 0.0, 0.85 * alpha],
+                    );
+                    self.text.push_text(
+                        "Return to highlighted route",
+                        132.0,
+                        124.0,
+                        FontWeight::Regular,
+                        19.0,
+                        TextAlign::Left,
+                        [0.796, 0.835, 0.882, alpha],
+                    );
+                    self.ribbons.push_tapered_h_beam(
+                        248.0,
+                        142.0,
+                        172.0,
+                        1.0,
+                        3.2,
+                        1.2,
+                        [0.961, 0.620, 0.043, 0.72 * maps_vis],
+                        36,
+                    );
+                }
+                MapGuidanceUiState::Arrived => {
+                    // Calm emerald mark (#34D399) + "Arrived" (28px Med #A7F3D0) + destination
+                    self.ribbons.push_maneuver_arrow(
+                        96.0,
+                        104.0,
+                        34.0,
+                        greenlight_hal::HudManeuver::Arrive,
+                        [0.204, 0.827, 0.600, alpha],
+                    );
+                    self.text.push_text(
+                        "Arrived",
+                        133.2,
+                        93.2,
+                        FontWeight::Medium,
+                        28.0,
+                        TextAlign::Left,
+                        [0.0, 0.0, 0.0, 0.85 * alpha],
+                    );
+                    self.text.push_text(
+                        "Arrived",
+                        132.0,
+                        92.0,
+                        FontWeight::Medium,
+                        28.0,
+                        TextAlign::Left,
+                        [0.655, 0.953, 0.816, alpha],
+                    );
+                    let dest = if !m.destination_name.is_empty() {
+                        m.destination_name.as_str()
+                    } else {
+                        "Destination Reached"
+                    };
+                    self.text.push_truncated(
+                        dest,
+                        328.0,
+                        133.0,
+                        125.0,
+                        FontWeight::Regular,
+                        20.0,
+                        TextAlign::Left,
+                        [0.0, 0.0, 0.0, 0.85 * alpha],
+                    );
+                    self.text.push_truncated(
+                        dest,
+                        328.0,
+                        132.0,
+                        124.0,
+                        FontWeight::Regular,
+                        20.0,
+                        TextAlign::Left,
+                        [0.796, 0.835, 0.882, alpha],
+                    );
+                    self.ribbons.push_tapered_h_beam(
+                        248.0,
+                        142.0,
+                        172.0,
+                        1.0,
+                        3.2,
+                        1.2,
+                        [0.204, 0.827, 0.600, 0.72 * maps_vis],
+                        36,
+                    );
+                }
+                _ => {
+                    // Navigating: 36px cobalt maneuver arrow + 32px distance + 20px road + 2px cobalt underline
+                    self.ribbons.push_maneuver_arrow(
+                        96.0,
+                        104.0,
+                        36.0,
+                        m.maneuver,
+                        [0.376, 0.647, 0.980, alpha],
+                    );
+                    let dist_str = format_map_distance_imperial(m.distance_to_maneuver_m);
+                    self.text.push_text(
+                        dist_str.as_str(),
+                        133.2,
+                        93.2,
+                        FontWeight::Medium,
+                        32.0,
+                        TextAlign::Left,
+                        [0.0, 0.0, 0.0, 0.85 * alpha],
+                    );
+                    self.text.push_text(
+                        dist_str.as_str(),
+                        132.0,
+                        92.0,
+                        FontWeight::Medium,
+                        32.0,
+                        TextAlign::Left,
+                        [1.0, 1.0, 1.0, alpha],
+                    );
+                    if !m.road_name.is_empty() {
+                        self.text.push_truncated(
+                            m.road_name.as_str(),
+                            328.0,
+                            133.0,
+                            125.0,
+                            FontWeight::Regular,
+                            20.0,
+                            TextAlign::Left,
+                            [0.0, 0.0, 0.0, 0.85 * alpha],
+                        );
+                        self.text.push_truncated(
+                            m.road_name.as_str(),
+                            328.0,
+                            132.0,
+                            124.0,
+                            FontWeight::Regular,
+                            20.0,
+                            TextAlign::Left,
+                            [0.796, 0.835, 0.882, alpha],
+                        );
+                    }
+                    self.ribbons.push_tapered_h_beam(
+                        248.0,
+                        142.0,
+                        172.0,
+                        1.0,
+                        3.2,
+                        1.2,
+                        [0.376, 0.647, 0.980, 0.72 * maps_vis],
+                        36,
+                    );
+                }
+            }
+        }
+
+        // 6c. Bottom-Left Real Ground Scale Bar (GPS locked) OR quiet "Searching for GPS…" (No GPS)
+        if m.gps_valid {
+            self.ribbons
+                .push_map_scale_bracket(28.0, 456.0, m.scale_bar_px, maps_vis);
+            self.text.push_text(
+                m.scale_bar_label.as_str(),
+                29.2,
+                439.2,
+                FontWeight::Regular,
+                18.0,
+                TextAlign::Left,
+                [0.0, 0.0, 0.0, 0.85 * alpha],
+            );
+            self.text.push_text(
+                m.scale_bar_label.as_str(),
+                28.0,
+                438.0,
+                FontWeight::Regular,
+                18.0,
+                TextAlign::Left,
+                [0.796, 0.835, 0.882, 0.92 * alpha],
+            );
+        } else {
+            self.text.push_text(
+                "Searching for GPS…",
+                29.2,
+                451.2,
+                FontWeight::Regular,
+                18.0,
+                TextAlign::Left,
+                [0.0, 0.0, 0.0, 0.85 * alpha],
+            );
+            self.text.push_text(
+                "Searching for GPS…",
+                28.0,
+                450.0,
+                FontWeight::Regular,
+                18.0,
+                TextAlign::Left,
+                [0.580, 0.639, 0.722, 0.92 * alpha],
+            );
+        }
+
+        // 6d. Bottom-Right Minimal North Compass Needle (758, 446)
+        self.ribbons
+            .push_compass_needle(758.0, 446.0, m.camera_heading_deg.to_radians(), maps_vis);
+
+        // 6e. Quiet Right-Margin Single-Finger Touch Zoom ("+" at 758,212; "-" at 758,268)
+        self.ribbons
+            .push_map_zoom_controls(758.0, 212.0, 268.0, maps_vis);
+
+        // 6f. Bottom-Center Dynamic Whisper:
+        // - When panned (`recenter_w > 0.01`): center crosshair reticle + "Recenter" + cobalt underline
+        // - When following & Navigating (`1.0 - recenter_w`): quiet ETA & remaining distance ("4 min · 1.2 mi")
+        // - When following & YieldedToCarPlay: quiet "CarPlay Nav Active" (emerald-silver whisper)
+        let follow_vis = (1.0 - m.recenter_w).clamp(0.0, 1.0) * maps_vis;
+        if follow_vis > 0.02 && m.guidance_state == MapGuidanceUiState::Navigating {
+            let eta_min = ((m.eta_seconds + 30) / 60).max(1);
+            let rem_str = format_map_distance_imperial(m.remaining_distance_m);
+            self.str_buf.clear();
+            let _ = write!(self.str_buf, "{eta_min} min  ·  {}", rem_str.as_str());
+            self.ribbons.push_gaussian_aura(
+                400.0,
+                450.0,
+                96.0,
+                20.0,
+                [0.0, 0.0, 0.0, 0.62 * follow_vis],
+            );
+            self.text.push_text(
+                self.str_buf.as_str(),
+                401.2,
+                451.2,
+                FontWeight::Regular,
+                19.0,
+                TextAlign::Center,
+                [0.0, 0.0, 0.0, 0.85 * follow_vis * ui_vis],
+            );
+            self.text.push_text(
+                self.str_buf.as_str(),
+                400.0,
+                450.0,
+                FontWeight::Regular,
+                19.0,
+                TextAlign::Center,
+                [0.796, 0.835, 0.882, 0.94 * follow_vis * ui_vis],
+            );
+        } else if follow_vis > 0.02 && m.guidance_state == MapGuidanceUiState::YieldedToCarPlay {
+            self.ribbons.push_gaussian_aura(
+                400.0,
+                450.0,
+                104.0,
+                18.0,
+                [0.0, 0.0, 0.0, 0.56 * follow_vis],
+            );
+            self.text.push_text(
+                "CarPlay Nav Active",
+                401.2,
+                451.2,
+                FontWeight::Regular,
+                18.0,
+                TextAlign::Center,
+                [0.0, 0.0, 0.0, 0.85 * follow_vis * ui_vis],
+            );
+            self.text.push_text(
+                "CarPlay Nav Active",
+                400.0,
+                450.0,
+                FontWeight::Regular,
+                18.0,
+                TextAlign::Center,
+                [0.655, 0.953, 0.816, 0.78 * follow_vis * ui_vis],
+            );
+        }
+
+        if m.recenter_w > 0.01 {
+            let rw = (m.recenter_w * maps_vis).clamp(0.0, 1.0);
+            self.ribbons.push_recenter_reticle(400.0, 240.0, rw);
+            self.ribbons.push_gaussian_aura(
+                400.0,
+                448.0,
+                72.0,
+                22.0,
+                [0.0, 0.0, 0.0, 0.62 * rw],
+            );
+            self.text.push_text(
+                "Recenter",
+                401.2,
+                447.2,
+                FontWeight::Medium,
+                20.0,
+                TextAlign::Center,
+                [0.0, 0.0, 0.0, 0.85 * rw * ui_vis],
+            );
+            self.text.push_text(
+                "Recenter",
+                400.0,
+                446.0,
+                FontWeight::Medium,
+                20.0,
+                TextAlign::Center,
+                [0.729, 0.902, 0.992, rw * ui_vis],
+            );
+            self.ribbons.push_tapered_h_beam(
+                400.0,
+                462.0,
+                56.0,
+                1.2,
+                3.6,
+                1.2,
+                [0.576, 0.773, 0.992, 0.78 * rw],
+                28,
+            );
+        }
+
+        self.flush_ribbons(&mvp, false);
+        self.flush_text(&mvp, false);
+    }
+
     /// PASS 8b: Reusable Zero-Box Focus Confirmation Overlay (#28 & #29).
     /// Used for 6-digit Bluetooth SSP comparison, Reboot to Stock Mazda, and Clear All Pairings.
     /// Zero rounded cards/boxes; preempted unconditionally at 0 ms by FMVSS 111 Reverse!
@@ -2743,14 +3522,16 @@ impl KodoRenderer {
         let hw = f.screen_w[0].clamp(0.0, 1.0);
         let sw = f.screen_w[1].clamp(0.0, 1.0);
         let fw = f.screen_w[2].clamp(0.0, 1.0);
+        let mw = f.maps_w.clamp(0.0, 1.0);
         let stw = f.standby_w.clamp(0.0, 1.0);
-        let sub_w = (sw + fw + stw).min(1.0);
-        let sub_non_standby_w = (sw + fw).min(1.0);
+        let sub_w = (sw + fw + mw + stw).min(1.0);
+        let sub_non_standby_w = (sw + fw + mw).min(1.0);
 
         self.ribbons.clear();
         self.text.clear();
 
         // 1. Rock-steady top-right clock (calm horizon anchor; cleanly omitted if time() < 2020-01-01!)
+        let mut clock_rendered_w = 0.0f32;
         if f.clock_valid {
             self.str_buf.clear();
             if f.is_24h {
@@ -2763,6 +3544,9 @@ impl KodoRenderer {
                 let _ = write!(self.str_buf, "{}:{:02}", hr12, f.clock_min);
             }
             let clk_size = (22.0 + hw * 4.0).round();
+            clock_rendered_w =
+                self.text
+                    .measure_width(self.str_buf.as_str(), FontWeight::Medium, clk_size);
             self.text.push_text(
                 self.str_buf.as_str(),
                 764.0,
@@ -2818,7 +3602,11 @@ impl KodoRenderer {
                 (false, None) => {}
             }
             if !self.str_buf.as_str().is_empty() {
-                let date_x = if f.clock_valid { 684.0 } else { 764.0 };
+                let date_x = if f.clock_valid {
+                    (764.0 - clock_rendered_w - 24.0).min(672.0)
+                } else {
+                    764.0
+                };
                 self.text.push_text(
                     self.str_buf.as_str(),
                     date_x,
@@ -2848,13 +3636,13 @@ impl KodoRenderer {
             } else {
                 [0.357, 0.396, 0.463, a]
             };
-            self.ribbons.push_disc(668.0, 34.0, 4.6, dot_col);
+            self.ribbons.push_disc(654.0, 34.0, 4.6, dot_col);
             let wifi_col = if f.carplay_live {
                 [0.945, 0.961, 0.976, 0.90 * a]
             } else {
                 [0.580, 0.639, 0.722, day_mix(0.45, 0.68, f.day_w) * a]
             };
-            self.ribbons.push_wifi_icon(692.0, 34.0, 0.94, wifi_col);
+            self.ribbons.push_wifi_icon(678.0, 34.0, 0.94, wifi_col);
 
             // Quiet emerald active-call timer centered at (400, 34) when visiting FM/Settings mid-call
             if let Some(call_secs) = f.active_call_secs {
@@ -3600,5 +4388,55 @@ mod tests {
         let _ = write!(s, "71°F · CarPlay");
         assert!(core::str::from_utf8(s.as_str().as_bytes()).is_ok());
         assert!(s.as_str().len() <= 8);
+    }
+
+    #[test]
+    fn map_cartography_ear_clipping_polylines_and_maneuvers_zero_alloc() {
+        use greenlight_hal::HudManeuver;
+        let mut batch = RibbonBatcher::new(MAX_RIBBON_VERTS);
+        // Concave L-shaped lake polygon (must ear-clip cleanly into exactly 4 triangles = 12 verts)
+        let concave_lake = [
+            (100.0, 100.0),
+            (300.0, 100.0),
+            (300.0, 180.0),
+            (180.0, 180.0),
+            (180.0, 300.0),
+            (100.0, 300.0),
+        ];
+        batch.push_filled_polygon(&concave_lake, [0.027, 0.078, 0.133, 1.0]);
+        assert_eq!(batch.vertices().len(), 12);
+
+        // Arterial + glowing route polyline
+        let road = [(50.0, 400.0), (240.0, 320.0), (420.0, 210.0), (700.0, 140.0)];
+        batch.push_map_polyline(&road, 4.0, None, [0.278, 0.337, 0.420, 1.0], true);
+        batch.push_map_polyline(&road, 11.5, Some(0.52), [0.145, 0.388, 0.922, 0.35], false);
+        batch.push_vehicle_chevron(400.0, 326.0, 0.4, 1.0);
+        batch.push_compass_needle(758.0, 446.0, 0.4, 1.0);
+        batch.push_map_zoom_controls(758.0, 212.0, 268.0, 1.0);
+        batch.push_map_scale_bracket(28.0, 456.0, 96.0, 1.0);
+        batch.push_recenter_reticle(400.0, 240.0, 1.0);
+
+        for m in [
+            HudManeuver::Straight,
+            HudManeuver::SlightLeft,
+            HudManeuver::Left,
+            HudManeuver::SharpLeft,
+            HudManeuver::SlightRight,
+            HudManeuver::Right,
+            HudManeuver::SharpRight,
+            HudManeuver::UTurnLeft,
+            HudManeuver::UTurnRight,
+            HudManeuver::RoundaboutExit(2),
+            HudManeuver::MergeLeft,
+            HudManeuver::MergeRight,
+            HudManeuver::KeepLeft,
+            HudManeuver::KeepRight,
+            HudManeuver::Arrive,
+            HudManeuver::OffRoute,
+        ] {
+            batch.push_maneuver_arrow(96.0, 104.0, 36.0, m, [0.376, 0.647, 0.980, 1.0]);
+        }
+        assert!(batch.vertices().len() > 100);
+        assert!(batch.vertices().len() <= MAX_RIBBON_VERTS);
     }
 }

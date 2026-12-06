@@ -7,6 +7,8 @@
 use core::fmt::{self, Write};
 use std::f32::consts::PI;
 
+use greenlight_hal::HudManeuver;
+
 use crate::state::{AudioStream, MORPH_N};
 
 #[repr(C)]
@@ -68,18 +70,22 @@ impl<const N: usize> Write for StackStr<N> {
     }
 }
 
-/// Pre-allocated triangle vertex batcher for all Kodo luminous ribbons, glows, discs, and icons.
+/// Pre-allocated triangle vertex batcher for all Kodo luminous ribbons, glows, discs, icons,
+/// and offline vector map cartography (zero heap allocations per frame).
 pub struct RibbonBatcher {
     verts: Vec<RibbonVertex>,
-    /// Reusable stack scratch for curve polylines (avoids stack overflow & zero heap alloc).
+    /// Reusable scratch for curve/map polylines (pre-allocated to `MAX_VERTICES_PER_FEATURE = 512`).
     pts_scratch: Vec<(f32, f32, [f32; 4])>,
+    /// Reusable index ring for zero-alloc ear-clipping polygon triangulation (Water & Parks).
+    poly_idx_scratch: Vec<u16>,
 }
 
 impl RibbonBatcher {
     pub fn new(max_verts: usize) -> Self {
         Self {
             verts: Vec::with_capacity(max_verts),
-            pts_scratch: Vec::with_capacity(256),
+            pts_scratch: Vec::with_capacity(512),
+            poly_idx_scratch: Vec::with_capacity(512),
         }
     }
 
@@ -95,6 +101,24 @@ impl RibbonBatcher {
     fn push_quad(&mut self, tl: RibbonVertex, tr: RibbonVertex, bl: RibbonVertex, br: RibbonVertex) {
         if self.verts.len() + 6 <= self.verts.capacity() {
             self.verts.extend_from_slice(&[tl, bl, tr, tr, bl, br]);
+        }
+    }
+
+    #[inline]
+    fn push_flat_tri(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), color: [f32; 4]) {
+        if self.verts.len() + 3 <= self.verts.capacity() {
+            let mk = |(x, y): (f32, f32)| RibbonVertex {
+                x,
+                y,
+                dx: 0.0,
+                dy: 0.0,
+                falloff: 0.0,
+                r: color[0],
+                g: color[1],
+                b: color[2],
+                a: color[3],
+            };
+            self.verts.extend_from_slice(&[mk(a), mk(b), mk(c)]);
         }
     }
 
@@ -1234,6 +1258,500 @@ impl RibbonBatcher {
             3.4 * scale,
             [rgb[0], rgb[1], rgb[2], (0.85 + 0.15 * breath) * alpha],
         );
+    }
+
+    // ── Issue #24: Zero-Alloc Offline Vector Map Cartography Primitives ──────
+
+    /// Zero-allocation ear-clipping triangulator for arbitrary simple convex & concave map
+    /// polygons (Water lakes, Parks). Uses pre-allocated `poly_idx_scratch` with flat `falloff = 0.0`
+    /// triangles for maximum Vivante GC2000 throughput.
+    pub fn push_filled_polygon(&mut self, pts: &[(f32, f32)], color: [f32; 4]) {
+        if color[3] <= 0.002 || pts.len() < 3 {
+            return;
+        }
+        // Strip duplicate closing vertex if present & cap to scratch capacity
+        let mut n = pts.len().min(self.poly_idx_scratch.capacity());
+        while n >= 3 {
+            let first = pts[0];
+            let last = pts[n - 1];
+            if (first.0 - last.0).abs() < 0.05 && (first.1 - last.1).abs() < 0.05 {
+                n -= 1;
+            } else {
+                break;
+            }
+        }
+        if n < 3 {
+            return;
+        }
+
+        // Signed area in screen coordinates (+Y down) to determine polygon orientation
+        let mut area2 = 0.0f32;
+        for i in 0..n {
+            let p0 = pts[i];
+            let p1 = pts[(i + 1) % n];
+            area2 += p0.0 * p1.1 - p1.0 * p0.1;
+        }
+        if area2.abs() < 0.25 {
+            return;
+        }
+        let winding_sign = if area2 > 0.0 { 1.0f32 } else { -1.0f32 };
+
+        self.poly_idx_scratch.clear();
+        for i in 0..n {
+            self.poly_idx_scratch.push(i as u16);
+        }
+
+        let cross = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| -> f32 {
+            (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+        };
+        let point_in_tri = |p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)| -> bool {
+            let c1 = cross(a, b, p) * winding_sign;
+            let c2 = cross(b, c, p) * winding_sign;
+            let c3 = cross(c, a, p) * winding_sign;
+            c1 >= -1e-3 && c2 >= -1e-3 && c3 >= -1e-3
+        };
+
+        let mut guard = n * 4;
+        while self.poly_idx_scratch.len() > 3 && guard > 0 {
+            guard -= 1;
+            let m = self.poly_idx_scratch.len();
+            let mut clipped = false;
+            for i in 0..m {
+                let ia = self.poly_idx_scratch[(i + m - 1) % m] as usize;
+                let ib = self.poly_idx_scratch[i] as usize;
+                let ic = self.poly_idx_scratch[(i + 1) % m] as usize;
+                let (a, b, c) = (pts[ia], pts[ib], pts[ic]);
+                if cross(a, b, c) * winding_sign <= 1e-4 {
+                    continue;
+                }
+                let mut contains_other = false;
+                for &raw_idx in &self.poly_idx_scratch {
+                    let idx = raw_idx as usize;
+                    if idx == ia || idx == ib || idx == ic {
+                        continue;
+                    }
+                    if point_in_tri(pts[idx], a, b, c) {
+                        contains_other = true;
+                        break;
+                    }
+                }
+                if !contains_other {
+                    self.push_flat_tri(a, b, c, color);
+                    self.poly_idx_scratch.remove(i);
+                    clipped = true;
+                    break;
+                }
+            }
+            if !clipped {
+                // Safe bounded fallback for degenerate/self-intersecting OSM rings
+                let a = pts[self.poly_idx_scratch[0] as usize];
+                for k in 1..m.saturating_sub(1) {
+                    let b = pts[self.poly_idx_scratch[k] as usize];
+                    let c = pts[self.poly_idx_scratch[k + 1] as usize];
+                    self.push_flat_tri(a, b, c, color);
+                }
+                return;
+            }
+        }
+        if self.poly_idx_scratch.len() == 3 {
+            let a = pts[self.poly_idx_scratch[0] as usize];
+            let b = pts[self.poly_idx_scratch[1] as usize];
+            let c = pts[self.poly_idx_scratch[2] as usize];
+            self.push_flat_tri(a, b, c, color);
+        }
+    }
+
+    /// Zero-allocation anti-aliased vector map polyline (local road, arterial casing/core, or
+    /// feathered cobalt active route ribbon). Emits independent per-segment AA quads joined by
+    /// circular corner discs so 90°/180° turns have uniform stroke width with ZERO V-notches!
+    pub fn push_map_polyline(
+        &mut self,
+        pts: &[(f32, f32)],
+        width: f32,
+        glow_rate: Option<f32>,
+        color: [f32; 4],
+        round_joints: bool,
+    ) {
+        if color[3] <= 0.002 || pts.len() < 2 || width <= 0.1 {
+            return;
+        }
+        let max_n = self.pts_scratch.capacity();
+        self.pts_scratch.clear();
+        for &(x, y) in pts.iter().take(max_n) {
+            if let Some(&(px, py, _)) = self.pts_scratch.last()
+                && (x - px).hypot(y - py) < 0.35
+            {
+                continue;
+            }
+            self.pts_scratch.push((x, y, color));
+        }
+        let count = self.pts_scratch.len();
+        if count < 2 {
+            return;
+        }
+        if let Some(rate) = glow_rate {
+            let half_w = (width * 0.5).max(1.0);
+            let eff_falloff = (rate * half_w).max(0.01);
+            for i in 0..(count - 1) {
+                let (x0, y0, c0) = self.pts_scratch[i];
+                let (x1, y1, c1) = self.pts_scratch[i + 1];
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let len = dx.hypot(dy);
+                if len < 0.2 {
+                    continue;
+                }
+                let nx = -dy / len * half_w;
+                let ny = dx / len * half_w;
+                let mk = |x: f32, y: f32, edge: f32, c: [f32; 4]| RibbonVertex {
+                    x,
+                    y,
+                    dx: edge,
+                    dy: 0.0,
+                    falloff: eff_falloff,
+                    r: c[0],
+                    g: c[1],
+                    b: c[2],
+                    a: c[3],
+                };
+                self.push_quad(
+                    mk(x0 + nx, y0 + ny, 1.0, c0),
+                    mk(x1 + nx, y1 + ny, 1.0, c1),
+                    mk(x0 - nx, y0 - ny, -1.0, c0),
+                    mk(x1 - nx, y1 - ny, -1.0, c1),
+                );
+            }
+            if round_joints {
+                for i in 0..count {
+                    let (x, y, c) = self.pts_scratch[i];
+                    self.push_radial_glow(x, y, half_w, rate, [c[0], c[1], c[2], c[3] * 0.72]);
+                }
+            }
+        } else {
+            let half_w = (width * 0.5 + 0.75).max(0.95);
+            let aa = -(0.75 / half_w).clamp(0.08, 0.38);
+            for i in 0..(count - 1) {
+                let (x0, y0, c0) = self.pts_scratch[i];
+                let (x1, y1, c1) = self.pts_scratch[i + 1];
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let len = dx.hypot(dy);
+                if len < 0.2 {
+                    continue;
+                }
+                let nx = -dy / len * half_w;
+                let ny = dx / len * half_w;
+                let mk = |x: f32, y: f32, edge: f32, c: [f32; 4]| RibbonVertex {
+                    x,
+                    y,
+                    dx: edge,
+                    dy: 0.0,
+                    falloff: aa,
+                    r: c[0],
+                    g: c[1],
+                    b: c[2],
+                    a: c[3],
+                };
+                self.push_quad(
+                    mk(x0 + nx, y0 + ny, 1.0, c0),
+                    mk(x1 + nx, y1 + ny, 1.0, c1),
+                    mk(x0 - nx, y0 - ny, -1.0, c0),
+                    mk(x1 - nx, y1 - ny, -1.0, c1),
+                );
+            }
+            if round_joints {
+                let r = width * 0.5;
+                if r >= 0.75 {
+                    for i in 0..count {
+                        let (x, y, c) = self.pts_scratch[i];
+                        self.push_disc(x, y, r, c);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sculpted `22x26 px` `#FFFFFF` Kodo directional vehicle chevron + subtle cobalt-cyan pulse
+    /// ring (`#38BDF8@0.28`, `r = 22 px`), rotated clockwise by `heading_rad` (`0` = pointing Up).
+    pub fn push_vehicle_chevron(&mut self, cx: f32, cy: f32, heading_rad: f32, alpha: f32) {
+        if alpha <= 0.005 {
+            return;
+        }
+        // Subtle cobalt-cyan halo & crisp outer ring (#38BDF8 @ 0.28, r = 22 px)
+        self.push_radial_glow(cx, cy, 30.0, 0.095, [0.220, 0.741, 0.973, 0.22 * alpha]);
+        let segs = 32usize;
+        let ring_r = 22.0f32;
+        self.pts_scratch.clear();
+        for i in 0..segs {
+            let a = (i as f32 / segs as f32) * PI * 2.0;
+            self.pts_scratch.push((
+                cx + a.cos() * ring_r,
+                cy + a.sin() * ring_r,
+                [0.220, 0.741, 0.973, 0.28 * alpha],
+            ));
+        }
+        self.extrude_scratch(1.5, -0.32, true);
+
+        let (sin_h, cos_h) = heading_rad.sin_cos();
+        let xform = |lx: f32, ly: f32, ox: f32, oy: f32| -> (f32, f32) {
+            (
+                cx + ox + lx * cos_h - ly * sin_h,
+                cy + oy + lx * sin_h + ly * cos_h,
+            )
+        };
+
+        // 22x26 px sculpted chevron vertices in local coordinates (nose at -13, tail wings at +13)
+        let tip = (0.0f32, -13.0f32);
+        let right = (11.0f32, 13.0f32);
+        let notch = (0.0f32, 6.2f32);
+        let left = (-11.0f32, 13.0f32);
+
+        // Soft dark obsidian under-shadow so white chevron pops cleanly over bright arterials/routes
+        let shadow_col = [0.0, 0.0, 0.0, 0.72 * alpha];
+        let s_tip = xform(tip.0 * 1.12, tip.1 * 1.12, 0.0, 1.8);
+        let s_r = xform(right.0 * 1.12, right.1 * 1.12, 0.0, 1.8);
+        let s_n = xform(notch.0 * 1.12, notch.1 * 1.12, 0.0, 1.8);
+        let s_l = xform(left.0 * 1.12, left.1 * 1.12, 0.0, 1.8);
+        self.push_flat_tri(s_tip, s_r, s_n, shadow_col);
+        self.push_flat_tri(s_tip, s_n, s_l, shadow_col);
+
+        // Two-tone sculpted white chevron (left facet pure #FFF, right facet #E2E8F0)
+        let w_tip = xform(tip.0, tip.1, 0.0, 0.0);
+        let w_r = xform(right.0, right.1, 0.0, 0.0);
+        let w_n = xform(notch.0, notch.1, 0.0, 0.0);
+        let w_l = xform(left.0, left.1, 0.0, 0.0);
+        self.push_flat_tri(w_tip, w_n, w_l, [1.0, 1.0, 1.0, alpha]);
+        self.push_flat_tri(w_tip, w_r, w_n, [0.886, 0.910, 0.941, alpha]);
+    }
+
+    /// Minimal `28 px` Zero-Box North compass needle at `(cx, cy)` rotated by `-heading_rad`:
+    /// `#F87171` red-coral North tip + `#94A3B8` slate South tail (t6w spec).
+    pub fn push_compass_needle(&mut self, cx: f32, cy: f32, heading_rad: f32, alpha: f32) {
+        if alpha <= 0.005 {
+            return;
+        }
+        // Subtle backing shadow disc (zero card border!)
+        self.push_radial_glow(cx, cy, 24.0, 0.11, [0.0, 0.0, 0.0, 0.55 * alpha]);
+
+        let rot = -heading_rad;
+        let (sr, cr) = rot.sin_cos();
+        let xform = |lx: f32, ly: f32| -> (f32, f32) {
+            (cx + lx * cr - ly * sr, cy + lx * sr + ly * cr)
+        };
+
+        let n_tip = xform(0.0, -14.0);
+        let s_tip = xform(0.0, 14.0);
+        let left = xform(-4.2, 0.0);
+        let right = xform(4.2, 0.0);
+
+        // North half: #F87171 red-coral
+        self.push_flat_tri(n_tip, right, left, [0.973, 0.443, 0.443, 0.96 * alpha]);
+        // South half: #94A3B8 muted slate
+        self.push_flat_tri(s_tip, left, right, [0.580, 0.639, 0.722, 0.80 * alpha]);
+        // Center pivot jewel
+        self.push_disc(cx, cy, 2.0, [0.05, 0.07, 0.10, alpha]);
+    }
+
+    /// Crisp `36 px` Kodo Obsidian vector maneuver arrow centered at `(cx, cy)` for active TBT.
+    pub fn push_maneuver_arrow(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        maneuver: HudManeuver,
+        color: [f32; 4],
+    ) {
+        if color[3] <= 0.005 {
+            return;
+        }
+        let s = size * 0.5; // 18 px radius for 36 px glyph
+        let stroke = (size * 0.105).max(3.0);
+        let head = size * 0.24;
+
+        let draw_head = |batch: &mut Self, tx: f32, ty: f32, dir_x: f32, dir_y: f32| {
+            let len = dir_x.hypot(dir_y).max(1e-4);
+            let ux = dir_x / len;
+            let uy = dir_y / len;
+            let px = -uy;
+            let py = ux;
+            let bx = tx - ux * head;
+            let by = ty - uy * head;
+            batch.push_segment(tx, ty, bx + px * head * 0.72, by + py * head * 0.72, stroke, color, true);
+            batch.push_segment(tx, ty, bx - px * head * 0.72, by - py * head * 0.72, stroke, color, true);
+        };
+
+        match maneuver {
+            HudManeuver::Straight | HudManeuver::KeepLeft | HudManeuver::KeepRight => {
+                let tilt = match maneuver {
+                    HudManeuver::KeepLeft => -s * 0.28,
+                    HudManeuver::KeepRight => s * 0.28,
+                    _ => 0.0,
+                };
+                self.push_segment(cx, cy + s * 0.82, cx + tilt, cy - s * 0.78, stroke, color, true);
+                draw_head(self, cx + tilt, cy - s * 0.78, tilt, -s * 1.6);
+            }
+            HudManeuver::Left
+            | HudManeuver::SlightLeft
+            | HudManeuver::SharpLeft
+            | HudManeuver::MergeLeft => {
+                let (dx, dy) = match maneuver {
+                    HudManeuver::SlightLeft | HudManeuver::MergeLeft => (-s * 0.68, -s * 0.72),
+                    HudManeuver::SharpLeft => (-s * 0.76, s * 0.25),
+                    _ => (-s * 0.80, -s * 0.24),
+                };
+                let elbow_y = if matches!(maneuver, HudManeuver::SharpLeft) {
+                    cy - s * 0.40
+                } else {
+                    cy - s * 0.24
+                };
+                self.push_segment(cx + s * 0.26, cy + s * 0.82, cx + s * 0.26, elbow_y, stroke, color, true);
+                self.push_segment(cx + s * 0.26, elbow_y, cx + dx, cy + dy, stroke, color, true);
+                draw_head(self, cx + dx, cy + dy, dx - s * 0.26, (cy + dy) - elbow_y);
+            }
+            HudManeuver::Right
+            | HudManeuver::SlightRight
+            | HudManeuver::SharpRight
+            | HudManeuver::MergeRight => {
+                let (dx, dy) = match maneuver {
+                    HudManeuver::SlightRight | HudManeuver::MergeRight => (s * 0.68, -s * 0.72),
+                    HudManeuver::SharpRight => (s * 0.76, s * 0.25),
+                    _ => (s * 0.80, -s * 0.24),
+                };
+                let elbow_y = if matches!(maneuver, HudManeuver::SharpRight) {
+                    cy - s * 0.40
+                } else {
+                    cy - s * 0.24
+                };
+                self.push_segment(cx - s * 0.26, cy + s * 0.82, cx - s * 0.26, elbow_y, stroke, color, true);
+                self.push_segment(cx - s * 0.26, elbow_y, cx + dx, cy + dy, stroke, color, true);
+                draw_head(self, cx + dx, cy + dy, dx + s * 0.26, (cy + dy) - elbow_y);
+            }
+            HudManeuver::UTurnLeft | HudManeuver::UTurnRight => {
+                let dir = if matches!(maneuver, HudManeuver::UTurnRight) {
+                    -1.0f32
+                } else {
+                    1.0f32
+                };
+                let rx = s * 0.42;
+                let top_y = cy - s * 0.36;
+                self.push_segment(cx + dir * rx, cy + s * 0.82, cx + dir * rx, top_y, stroke, color, true);
+                self.pts_scratch.clear();
+                for i in 0..=12 {
+                    let a = -(i as f32 / 12.0) * PI;
+                    self.pts_scratch.push((cx + dir * a.cos() * rx, top_y + a.sin() * rx, color));
+                }
+                let half_w = (stroke * 0.5 + 0.75).max(1.0);
+                let aa = -(0.75 / half_w).clamp(0.08, 0.35);
+                self.extrude_scratch(half_w, aa, false);
+                self.push_segment(cx - dir * rx, top_y, cx - dir * rx, cy + s * 0.48, stroke, color, true);
+                draw_head(self, cx - dir * rx, cy + s * 0.48, 0.0, 1.0);
+            }
+            HudManeuver::RoundaboutExit(_) => {
+                let r = s * 0.46;
+                self.pts_scratch.clear();
+                for i in 0..20 {
+                    let a = (i as f32 / 20.0) * PI * 2.0;
+                    self.pts_scratch.push((cx + a.cos() * r, cy + a.sin() * r, color));
+                }
+                let half_w = (stroke * 0.5 + 0.75).max(1.0);
+                let aa = -(0.75 / half_w).clamp(0.08, 0.35);
+                self.extrude_scratch(half_w, aa, true);
+                self.push_segment(cx, cy + s * 0.90, cx, cy + r, stroke, color, true);
+                self.push_segment(cx + r * 0.70, cy - r * 0.70, cx + s * 0.80, cy - s * 0.80, stroke, color, true);
+                draw_head(self, cx + s * 0.80, cy - s * 0.80, 1.0, -1.0);
+            }
+            HudManeuver::Arrive => {
+                // Sculpted destination pin beacon (ring + filled inner jewel)
+                let r = s * 0.55;
+                self.pts_scratch.clear();
+                for i in 0..24 {
+                    let a = (i as f32 / 24.0) * PI * 2.0;
+                    self.pts_scratch.push((cx + a.cos() * r, cy - s * 0.14 + a.sin() * r, color));
+                }
+                let half_w = (stroke * 0.5 + 0.75).max(1.0);
+                let aa = -(0.75 / half_w).clamp(0.08, 0.35);
+                self.extrude_scratch(half_w, aa, true);
+                self.push_disc(cx, cy - s * 0.14, r * 0.38, color);
+                self.push_segment(cx, cy + s * 0.42, cx, cy + s * 0.82, stroke * 0.9, color, true);
+            }
+            HudManeuver::OffRoute => {
+                // Circular reroute arc with arrowhead
+                let r = s * 0.56;
+                self.pts_scratch.clear();
+                for i in 0..=18 {
+                    let a = -PI * 0.20 + (i as f32 / 18.0) * PI * 1.45;
+                    self.pts_scratch.push((cx + a.cos() * r, cy + a.sin() * r, color));
+                }
+                let half_w = (stroke * 0.5 + 0.75).max(1.0);
+                let aa = -(0.75 / half_w).clamp(0.08, 0.35);
+                self.extrude_scratch(half_w, aa, false);
+                let end_a = -PI * 0.20 + PI * 1.45;
+                draw_head(
+                    self,
+                    cx + end_a.cos() * r,
+                    cy + end_a.sin() * r,
+                    -end_a.sin(),
+                    end_a.cos(),
+                );
+            }
+        }
+    }
+
+    /// Quiet right-margin single-finger touch zoom strokes (`+` at `(x, y_plus)`, `-` at `(x, y_minus)`).
+    /// Whisper-clean hairline `20 px`, `#CBD5E1 @ 0.72` with subtle dark under-shadow — ZERO boxes!
+    pub fn push_map_zoom_controls(&mut self, x: f32, y_plus: f32, y_minus: f32, alpha: f32) {
+        if alpha <= 0.005 {
+            return;
+        }
+        let half = 10.0f32;
+        let shadow = [0.0, 0.0, 0.0, 0.75 * alpha];
+        let fg = [0.796, 0.835, 0.882, 0.72 * alpha];
+
+        // Subtle soft dark backing glows so strokes stay legible over bright Day arterials
+        self.push_radial_glow(x, y_plus, 20.0, 0.12, [0.0, 0.0, 0.0, 0.42 * alpha]);
+        self.push_radial_glow(x, y_minus, 20.0, 0.12, [0.0, 0.0, 0.0, 0.42 * alpha]);
+
+        // "+"
+        self.push_segment(x - half, y_plus + 1.0, x + half, y_plus + 1.0, 3.2, shadow, true);
+        self.push_segment(x, y_plus - half + 1.0, x, y_plus + half + 1.0, 3.2, shadow, true);
+        self.push_segment(x - half, y_plus, x + half, y_plus, 2.0, fg, true);
+        self.push_segment(x, y_plus - half, x, y_plus + half, 2.0, fg, true);
+
+        // "-"
+        self.push_segment(x - half, y_minus + 1.0, x + half, y_minus + 1.0, 3.2, shadow, true);
+        self.push_segment(x - half, y_minus, x + half, y_minus, 2.0, fg, true);
+    }
+
+    /// Minimal `2 px` hairline L-bracket ground scale bar at `(x, y)` (t6w spec).
+    pub fn push_map_scale_bracket(&mut self, x: f32, y: f32, width_px: f32, alpha: f32) {
+        if alpha <= 0.005 || width_px < 12.0 {
+            return;
+        }
+        let tick_h = 6.0f32;
+        let shadow = [0.0, 0.0, 0.0, 0.80 * alpha];
+        let fg = [0.796, 0.835, 0.882, 0.88 * alpha];
+        // Under-shadow
+        self.push_segment(x, y + 1.0, x + width_px, y + 1.0, 3.4, shadow, false);
+        self.push_segment(x, y - tick_h, x, y + 1.0, 3.4, shadow, false);
+        self.push_segment(x + width_px, y - tick_h, x + width_px, y + 1.0, 3.4, shadow, false);
+        // Foreground 2 px hairline bracket
+        self.push_segment(x, y, x + width_px, y, 2.0, fg, false);
+        self.push_segment(x, y - tick_h, x, y, 2.0, fg, false);
+        self.push_segment(x + width_px, y - tick_h, x + width_px, y, 2.0, fg, false);
+    }
+
+    /// Subtle `18 px` center crosshair reticle shown ONLY when panned off vehicle (`#94A3B8 @ 0.55`).
+    pub fn push_recenter_reticle(&mut self, cx: f32, cy: f32, alpha: f32) {
+        if alpha <= 0.005 {
+            return;
+        }
+        let inner = 3.5f32;
+        let outer = 9.0f32;
+        let fg = [0.580, 0.639, 0.722, 0.55 * alpha];
+        self.push_segment(cx - outer, cy, cx - inner, cy, 1.5, fg, true);
+        self.push_segment(cx + inner, cy, cx + outer, cy, 1.5, fg, true);
+        self.push_segment(cx, cy - outer, cx, cy - inner, 1.5, fg, true);
+        self.push_segment(cx, cy + inner, cx, cy + outer, 1.5, fg, true);
     }
 }
 

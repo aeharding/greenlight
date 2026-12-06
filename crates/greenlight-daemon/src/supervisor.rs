@@ -15,6 +15,7 @@ use crate::kodo_host::linux_gles::KodoGlesHost;
 use crate::kodo_host::{
     apply_daemon_view_to_kodo, apply_radio_mode_to_kodo, ReverseBacklightGuard,
 };
+use crate::maps::MapRuntime;
 use crate::media::{self, UsbAudioPlayer};
 use crate::pairing::linux_bluez::LinuxBluezBackend;
 use crate::pairing::{
@@ -618,7 +619,7 @@ pub fn run_cmu_supervisor() {
                 engine.handle_input(KodoInput::SetNightScrim(1.0), 0.0);
             }
             engine.step(1.0 / 60.0, 0.0);
-            host.render_and_swap(&engine, init_rev, None)
+            host.render_and_swap(&engine, init_rev, None, None)
                 .map_err(|e| format!("initial modeset swap failed: {e}"))?;
             println!("GREENLIGHT_UI_PAINTED_800x480_DRM");
             Ok((host, engine, init_rev))
@@ -897,7 +898,14 @@ pub fn run_cmu_supervisor() {
                     | UiEvent::SimulateSspConfirm { .. }
                     | UiEvent::SetCarPlayFault(_)
                     | UiEvent::ClearPairings
-                    | UiEvent::PreWakeBench(_) => {}
+                    | UiEvent::PreWakeBench(_)
+                    | UiEvent::MapZoom(_)
+                    | UiEvent::MapOrientationNorthUp(_)
+                    | UiEvent::MapRecenter
+                    | UiEvent::MapGps { .. }
+                    | UiEvent::MapGpsClear
+                    | UiEvent::MapLoadPack(_)
+                    | UiEvent::MapDemo(_) => {}
                     UiEvent::SetReverseOverride(on) => {
                         rev_hw = ui_dual_rev.set_override(on);
                         if let Some(eff_br) = legacy_backlight.on_reverse_changed(rev_hw) {
@@ -1576,6 +1584,7 @@ const fn screen_label(screen: Screen) -> &'static str {
         Screen::Home => "Home",
         Screen::Settings => "Settings",
         Screen::Fm => "Fm",
+        Screen::Maps => "Maps",
         Screen::CarPlayStandby => "CarPlayStandby",
         Screen::CarPlay => "CarPlay",
         Screen::Reverse => "Reverse",
@@ -2446,6 +2455,8 @@ fn run_kodo_gles_compositor_loop(
         Arc::clone(&ui_dual_rev),
         Arc::clone(&persist_rt),
     ));
+    let mut map_rt = MapRuntime::spawn_native();
+    map_rt.set_reverse_engaged(init_rev);
     let mut audio_player = UsbAudioPlayer::new();
     if prewake.is_enabled() {
         let init_out = prewake.initialize(
@@ -2550,6 +2561,7 @@ fn run_kodo_gles_compositor_loop(
             if rev_hw {
                 aa_touch_down = false;
             }
+            map_rt.set_reverse_engaged(rev_hw);
             if prewake.is_enabled() {
                 let pw_rev = prewake.on_reverse_changed(
                     now_ms,
@@ -2899,6 +2911,66 @@ fn run_kodo_gles_compositor_loop(
                     subsys.clear_all_carplay_pairings();
                     subsys.on_bluetooth_bond_change(0);
                 }
+                UiEvent::MapZoom(z) => {
+                    engine.handle_input(KodoInput::MapSetZoom(z), now_s);
+                }
+                UiEvent::MapOrientationNorthUp(north_up) => {
+                    use greenlight_kodo::state::MapOrientation;
+                    engine.handle_input(
+                        KodoInput::MapSetOrientation(if north_up {
+                            MapOrientation::NorthUp
+                        } else {
+                            MapOrientation::HeadingUp
+                        }),
+                        now_s,
+                    );
+                }
+                UiEvent::MapRecenter => {
+                    engine.handle_input(KodoInput::MapRecenter, now_s);
+                }
+                UiEvent::MapGps {
+                    lat_deg,
+                    lon_deg,
+                    heading_deg,
+                    speed_mps,
+                } => {
+                    if let Some(coord) = greenlight_maps::GeoCoord::new(lat_deg, lon_deg)
+                        && let Ok(fix) = greenlight_maps::GpsFix::new(
+                            coord,
+                            speed_mps,
+                            heading_deg,
+                            5.0,
+                            now_ms,
+                        )
+                        && let Some(upd) = map_rt.on_gps_fix(fix, &mut engine, now_s)
+                    {
+                        subsys.on_native_nav_guidance(&upd, now_ms);
+                    }
+                }
+                UiEvent::MapGpsClear => {
+                    map_rt.on_gps_lost(&mut engine, now_s);
+                }
+                UiEvent::MapLoadPack(path_str) => {
+                    map_rt.request_load_pack_path(std::path::PathBuf::from(path_str));
+                }
+                UiEvent::MapDemo(cmd) => match cmd.as_str() {
+                    "madison" => {
+                        map_rt.request_bench_madison_fixture();
+                    }
+                    "route" => match map_rt.start_bench_madison_sample_route(&mut engine, now_s) {
+                        Ok(upd) => subsys.on_native_nav_guidance(&upd, now_ms),
+                        Err(e) => eprintln!("GREENLIGHT_MAPS_DEMO_ROUTE_ERR: {e}"),
+                    },
+                    "clear" | "off" => {
+                        if let Some(cmd) = map_rt.clear_pack_and_route(&mut engine, now_s) {
+                            subsys.enqueue_hal_command(cmd);
+                        }
+                    }
+                    "rescan" => {
+                        map_rt.request_rescan();
+                    }
+                    _ => {}
+                },
                 UiEvent::SetBrightness(val) => {
                     if let Ok(eff) = subsys.set_manual_brightness(val, now_ms) {
                         if eff != last_ui_brightness {
@@ -2923,6 +2995,7 @@ fn run_kodo_gles_compositor_loop(
                         if rev_hw {
                             aa_touch_down = false;
                         }
+                        map_rt.set_reverse_engaged(rev_hw);
                         if prewake.is_enabled() {
                             let pw_rev = prewake.on_reverse_changed(
                                 now_ms,
@@ -3479,9 +3552,14 @@ fn run_kodo_gles_compositor_loop(
             }
         }
 
+        // 11b. Poll non-blocking offline maps loader & sync #2 CarPlay turnByTurn mutual exclusion (#24)
+        map_rt.poll_loader(&mut engine, now_s);
+        map_rt.sync_carplay_tbt_owner(subsys.is_carplay_tbt_active(), &mut engine, now_s);
+        let map_frame = map_rt.prepare_viewport_frame(&engine);
+
         // 12. Render Kodo Obsidian v1.3 on Vivante GC2000 & VSYNC-swap (`drmModePageFlip`)
         let flip_t0 = Instant::now();
-        match host.render_and_swap(&engine, rev_hw, video_ipc.as_ref()) {
+        match host.render_and_swap(&engine, rev_hw, video_ipc.as_ref(), map_frame) {
             Ok(telem) => {
                 fps_frames += 1;
                 gpu_wait_accum_us += telem.gpu_wait_us;

@@ -19,10 +19,14 @@ use greenlight_kodo::msdf::MsdfAtlas;
 use greenlight_kodo::renderer::gl::*;
 use greenlight_kodo::renderer::{fill_demo_carplay_rgba, fill_demo_reverse_rgba, KodoRenderer};
 use greenlight_kodo::state::{
-    AudioSource, AudioStream, ConfirmKind, HardKey, KodoEngine, KodoInput, PairedDeviceUi, Screen,
-    StackStr, TouchEventKind, UsbDriveState, CAT_DISPLAY,
+    AudioSource, AudioStream, ConfirmKind, HardKey, HudManeuver, KodoEngine, KodoInput,
+    MapGuidanceUiState, PairedDeviceUi, Screen, StackStr, TouchEventKind, UsbDriveState,
+    CAT_DISPLAY, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
 };
 use greenlight_kodo::{SCREEN_H, SCREEN_W};
+use greenlight_maps::{
+    build_madison_isthmus_store, cull_into_viewport, madison_isthmus_sample_route, ViewportFrame,
+};
 
 mod cgl_host {
     use super::*;
@@ -368,6 +372,25 @@ pub fn run() -> Result<(), String> {
         Ok(())
     };
 
+    let shot_map = |name: &str,
+                    eng: &KodoEngine,
+                    ren: &mut KodoRenderer,
+                    vf: Option<&ViewportFrame>|
+     -> Result<(), String> {
+        let t0 = Instant::now();
+        ren.render_frame_with_map(eng, target_fbo, vf);
+        unsafe { (ren.gl().finish)() };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let st = ren.last_stats();
+        let path = out_dir.join(format!("{name}.png"));
+        capture_fbo_png(ren.gl(), target_fbo, &path)?;
+        println!(
+            "  [{name:26}] {ms:5.2} ms | draws={:2} | rib_v={:5} | txt_v={:4} | kawase={}",
+            st.draw_calls, st.ribbon_verts, st.text_verts, st.kawase_ran
+        );
+        Ok(())
+    };
+
     // 1. Home Stop 0: CarPlay blurred smoked glass
     shot("01-home-carplay", &engine, &mut renderer)?;
 
@@ -392,8 +415,10 @@ pub fn run() -> Result<(), String> {
     assert_eq!(engine.frame().home_idx, 1, "Shot 03 must be on Home Stop 1 (FM Radio)");
     shot("03-home-fm", &engine, &mut renderer)?;
 
-    // 4. Home Stop 2: Settings
-    engine.handle_input(KodoInput::CommanderRotate(1), t);
+    // 4. Home Stop 3: Settings
+    while engine.frame().home_idx < HOME_STOP_SETTINGS {
+        engine.handle_input(KodoInput::CommanderRotate(1), t);
+    }
     step_settled(&mut engine, 50, &mut t);
     shot("04-home-settings", &engine, &mut renderer)?;
 
@@ -564,6 +589,133 @@ pub fn run() -> Result<(), String> {
     step_settled(&mut live_eng, 1, &mut lt);
     shot("20-reverse-no-signal", &live_eng, &mut renderer)?;
     live_eng.handle_input(KodoInput::ReverseChanged { engaged: false }, lt);
+
+    // =========================================================================
+    // Issue #24: Native Offline Vector Maps Kodo Obsidian Visual Suite (21..26)
+    // =========================================================================
+    let mut map_store = build_madison_isthmus_store(1).map_err(|e| e.to_string())?;
+    let _ = map_store.preload_zoom(15);
+    let _ = map_store.preload_zoom(14);
+    let sample_route = madison_isthmus_sample_route();
+    let mut map_vf = ViewportFrame::with_default_capacities();
+    let pack_center = map_store.pack_center().expect("Madison pack center");
+
+    // 24. Honest Empty State (No .glmap pack installed — pure obsidian + 0.14 cobalt-silver silk)
+    let mut maps_eng = KodoEngine::new_live();
+    let mut mt = 0.0f64;
+    maps_eng.handle_input(
+        KodoInput::ClockSync {
+            hour_24: 10,
+            minute: 14,
+            date_label: StackStr::from_str_trunc("SUN · DEC 6"),
+            clock_valid: true,
+            outside_temp_f: Some(42),
+        },
+        mt,
+    );
+    step_settled(&mut maps_eng, 90, &mut mt);
+    maps_eng.handle_input(KodoInput::KeyPress(HardKey::Nav), mt);
+    step_settled(&mut maps_eng, 55, &mut mt);
+    shot_map("24-maps-no-pack-empty", &maps_eng, &mut renderer, None)?;
+
+    // 25. Pack Installed, No GPS Fix Yet (Overview z=12 on pack bounds center, cursor hidden, "Searching for GPS…")
+    maps_eng.handle_input(
+        KodoInput::MapPackChanged {
+            loaded: true,
+            region: StackStr::from_str_trunc(map_store.region_name()),
+            center_lat: pack_center.lat_deg,
+            center_lon: pack_center.lon_deg,
+        },
+        mt,
+    );
+    step_settled(&mut maps_eng, 45, &mut mt);
+    if let Some((cam, _)) = maps_eng.map_viewport_camera() {
+        cull_into_viewport(&mut map_store, &cam, None, &mut map_vf).map_err(|e| e.to_string())?;
+    }
+    shot_map(
+        "25-maps-no-gps-overview",
+        &maps_eng,
+        &mut renderer,
+        Some(&map_vf),
+    )?;
+
+    // 21. Night Mode Active Vector Map + Brushed Cobalt Route + Zero-Box TBT Banner + Vehicle Chevron
+    maps_eng.handle_input(
+        KodoInput::MapGpsFix {
+            lat_deg: 43.0716,
+            lon_deg: -89.3792,
+            heading_deg: 36.0,
+            speed_mps: 13.4,
+        },
+        mt,
+    );
+    maps_eng.handle_input(
+        KodoInput::MapGuidanceUpdated {
+            state: MapGuidanceUiState::Navigating,
+            maneuver: HudManeuver::Left,
+            distance_to_maneuver_m: 150,
+            remaining_distance_m: 1_920,
+            eta_seconds: 210,
+            road_name: StackStr::from_str_trunc("E Washington Ave"),
+            destination_name: StackStr::from_str_trunc("Wisconsin State Capitol"),
+        },
+        mt,
+    );
+    maps_eng.handle_input(KodoInput::MapSetZoom(14.6), mt);
+    step_settled(&mut maps_eng, 65, &mut mt);
+    if let Some((cam, _)) = maps_eng.map_viewport_camera() {
+        cull_into_viewport(
+            &mut map_store,
+            &cam,
+            Some(&sample_route.polyline),
+            &mut map_vf,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    shot_map("21-maps-night-tbt", &maps_eng, &mut renderer, Some(&map_vf))?;
+
+    // 22. Day Mode Active Vector Map (#0E131B smoked slate, high-contrast arterials & labels)
+    maps_eng.handle_input(KodoInput::IlluminationChanged { day_mode: true }, mt);
+    step_settled(&mut maps_eng, 65, &mut mt);
+    if let Some((cam, _)) = maps_eng.map_viewport_camera() {
+        cull_into_viewport(
+            &mut map_store,
+            &cam,
+            Some(&sample_route.polyline),
+            &mut map_vf,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    shot_map("22-maps-day-tbt", &maps_eng, &mut renderer, Some(&map_vf))?;
+    maps_eng.handle_input(KodoInput::IlluminationChanged { day_mode: false }, mt);
+    step_settled(&mut maps_eng, 65, &mut mt);
+
+    // 23. Off-Center Panned Night Map (center crosshair reticle + bottom-center "Recenter")
+    maps_eng.handle_input(KodoInput::KeyPress(HardKey::Right), mt);
+    maps_eng.handle_input(KodoInput::KeyPress(HardKey::Up), mt + 0.02);
+    step_settled(&mut maps_eng, 45, &mut mt);
+    if let Some((cam, _)) = maps_eng.map_viewport_camera() {
+        cull_into_viewport(
+            &mut map_store,
+            &cam,
+            Some(&sample_route.polyline),
+            &mut map_vf,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    shot_map(
+        "23-maps-panned-recenter",
+        &maps_eng,
+        &mut renderer,
+        Some(&map_vf),
+    )?;
+
+    // 26. Home Horizon Stop 2 (4-stop Home with sculpted Compass/Chevron focal glyph + 4-bead mercury!)
+    maps_eng.handle_input(KodoInput::MapRecenter, mt);
+    maps_eng.handle_input(KodoInput::KeyPress(HardKey::Home), mt + 0.02);
+    assert_eq!(maps_eng.frame().home_idx, HOME_STOP_MAPS);
+    step_settled(&mut maps_eng, 65, &mut mt);
+    shot("26-home-maps-stop", &maps_eng, &mut renderer)?;
 
     // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
     let b0 = Instant::now();

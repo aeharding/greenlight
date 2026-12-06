@@ -9,8 +9,14 @@ use super::{
     SettingsRowAction, TonePreset, UsbTrack,
 };
 
-/// 3 honest real-car native Home destinations (`CarPlay` is primary `Z=0`).
-pub const HOME_ITEMS: [HomeItemSpec; 3] = [
+/// Named Home horizon stop indices (CarPlay -> FM/USB Audio -> Offline Maps -> Settings).
+pub const HOME_STOP_CARPLAY: usize = 0;
+pub const HOME_STOP_FM: usize = 1;
+pub const HOME_STOP_MAPS: usize = 2;
+pub const HOME_STOP_SETTINGS: usize = 3;
+
+/// 4 honest real-car native Home destinations (`CarPlay` is primary `Z=0`).
+pub const HOME_ITEMS: [HomeItemSpec; 4] = [
     HomeItemSpec {
         id: "carplay",
         name: "CarPlay",
@@ -26,6 +32,14 @@ pub const HOME_ITEMS: [HomeItemSpec; 3] = [
         default_sub: "FM Stereo",
         col_a: [0.64, 0.46, 0.26],
         col_b: [0.34, 0.22, 0.16],
+    },
+    HomeItemSpec {
+        id: "maps",
+        name: "Maps",
+        default_main: "Offline Maps",
+        default_sub: "No Map Pack",
+        col_a: [0.22, 0.44, 0.72],
+        col_b: [0.10, 0.22, 0.42],
     },
     HomeItemSpec {
         id: "settings",
@@ -646,4 +660,78 @@ pub fn format_ssp_passkey(passkey: u32) -> StackStr<16> {
     let mut out = StackStr::<16>::new();
     let _ = write!(out, "{hi:03}  {lo:03}");
     out
+}
+
+/// Zero-allocation US automotive imperial maneuver distance formatter (`"50 ft"`, `"500 ft"`, `"0.2 mi"`, `"12 mi"`).
+pub fn format_map_distance_imperial(meters: u32) -> StackStr<16> {
+    let mut out = StackStr::<16>::new();
+    let feet = (meters as f32 * 3.280_84).round() as u32;
+    if feet < 1000 {
+        let rounded = ((feet + 25) / 50 * 50).max(50);
+        let _ = write!(out, "{rounded} ft");
+    } else {
+        let tenths_mi = ((meters as f32 / 1609.344) * 10.0).round() as u32;
+        if tenths_mi < 100 {
+            let whole = tenths_mi / 10;
+            let frac = tenths_mi % 10;
+            let _ = write!(out, "{whole}.{frac} mi");
+        } else {
+            let miles = (tenths_mi + 5) / 10;
+            let _ = write!(out, "{miles} mi");
+        }
+    }
+    out
+}
+
+/// Zero-allocation geodesic ground scale bar calculator for 800×480 Web Mercator viewport (#24).
+/// Returns `(width_px, label)` choosing the cleanest imperial step (`100 ft` .. `10 mi`) that
+/// spans `~62..148 px` at `(lat_deg, zoom_f32)`.
+pub fn compute_map_scale_bar(lat_deg: f64, zoom_f32: f32) -> (f32, StackStr<16>) {
+    let lat_clamped = if lat_deg.is_finite() {
+        lat_deg.clamp(-80.0, 80.0)
+    } else {
+        43.0
+    };
+    let z = if zoom_f32.is_finite() {
+        zoom_f32.clamp(1.0, 18.0) as f64
+    } else {
+        14.0
+    };
+    let m_per_px = (156_543.033_928 * lat_clamped.to_radians().cos() / 2.0_f64.powf(z)).max(0.05);
+    const CANDIDATES: &[(f64, &str)] = &[
+        (30.48, "100 ft"),
+        (60.96, "200 ft"),
+        (152.4, "500 ft"),
+        (321.8688, "0.2 mi"),
+        (804.672, "0.5 mi"),
+        (1609.344, "1 mi"),
+        (3218.688, "2 mi"),
+        (8046.72, "5 mi"),
+        (16093.44, "10 mi"),
+    ];
+    let mut best_px = 88.0f32;
+    let mut best_lbl = "0.2 mi";
+    let mut best_err = f32::INFINITY;
+    for &(meters, lbl) in CANDIDATES {
+        let px = (meters / m_per_px) as f32;
+        if (56.0..=152.0).contains(&px) {
+            let err = (px - 96.0).abs();
+            if err < best_err {
+                best_err = err;
+                best_px = px;
+                best_lbl = lbl;
+            }
+        }
+    }
+    if best_err == f32::INFINITY {
+        // Fallback outside typical zoom 11..17 range
+        let (meters, lbl) = if (CANDIDATES[0].0 / m_per_px) as f32 > 152.0 {
+            CANDIDATES[0]
+        } else {
+            CANDIDATES[CANDIDATES.len() - 1]
+        };
+        best_px = ((meters / m_per_px) as f32).clamp(48.0, 160.0);
+        best_lbl = lbl;
+    }
+    (best_px, StackStr::from_str_trunc(best_lbl))
 }

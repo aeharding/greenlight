@@ -143,8 +143,8 @@ pub fn hal_event_to_kodo_input(event: &CarEvent) -> Option<KodoInput> {
                 CarKey::SwcMute => Some(KodoInput::KeyPress(HardKey::Mute)),
                 CarKey::CommanderUp => Some(KodoInput::KeyPress(HardKey::Up)),
                 CarKey::CommanderDown => Some(KodoInput::KeyPress(HardKey::Down)),
-                CarKey::CommanderLeft => Some(KodoInput::CommanderRotate(-1)),
-                CarKey::CommanderRight => Some(KodoInput::CommanderRotate(1)),
+                CarKey::CommanderLeft => Some(KodoInput::KeyPress(HardKey::Left)),
+                CarKey::CommanderRight => Some(KodoInput::KeyPress(HardKey::Right)),
                 CarKey::SwcVolumeUp => Some(KodoInput::VolumeDelta(1)),
                 CarKey::SwcVolumeDown => Some(KodoInput::VolumeDelta(-1)),
                 CarKey::Favorites

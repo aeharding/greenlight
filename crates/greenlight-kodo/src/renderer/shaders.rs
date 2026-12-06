@@ -468,7 +468,7 @@ precision mediump float;
 
 varying vec2 vPlanePos;
 
-uniform vec2  uDotPos;   // (lead, trail) in [0..2]
+uniform vec2  uDotPos;   // (lead, trail) in [0..3]
 uniform vec3  uColA;
 uniform float uAlpha;
 uniform float uDayBoost;
@@ -487,17 +487,18 @@ float sdCapsule(vec2 p, vec2 a, vec2 b, float r) {
 void main() {
     vec2 p = vPlanePos;
     float indY = 426.0;
-    float threadSpan = smoothstep(344.0, 364.0, p.x) * (1.0 - smoothstep(436.0, 456.0, p.x));
+    float threadSpan = smoothstep(327.0, 347.0, p.x) * (1.0 - smoothstep(453.0, 473.0, p.x));
     float thread = exp(-abs(p.y - indY) * 2.2) * 0.15 * threadSpan * uDayBoost;
 
-    float leadX  = 366.0 + uDotPos.x * 34.0;
-    float trailX = 366.0 + uDotPos.y * 34.0;
+    float leadX  = 349.0 + uDotPos.x * 34.0;
+    float trailX = 349.0 + uDotPos.y * 34.0;
     float dDrop = sdCapsule(p, vec2(min(leadX, trailX) - 5.8, indY), vec2(max(leadX, trailX) + 5.8, indY), 2.4);
 
-    float dB0 = length(p - vec2(366.0, indY)) - 2.0;
-    float dB1 = length(p - vec2(400.0, indY)) - 2.0;
-    float dB2 = length(p - vec2(434.0, indY)) - 2.0;
-    float dBeads = min(dB0, min(dB1, dB2));
+    float dB0 = length(p - vec2(349.0, indY)) - 2.0;
+    float dB1 = length(p - vec2(383.0, indY)) - 2.0;
+    float dB2 = length(p - vec2(417.0, indY)) - 2.0;
+    float dB3 = length(p - vec2(451.0, indY)) - 2.0;
+    float dBeads = min(min(dB0, dB1), min(dB2, dB3));
     float dMorph = smin(dDrop, dBeads, 6.4);
 
     float activeGlow = (1.0 - smoothstep(-0.6, 1.8, dDrop)) * 0.88 + exp(-max(dDrop, 0.0) * 0.24) * 0.28;

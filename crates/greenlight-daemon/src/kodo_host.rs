@@ -15,6 +15,7 @@ use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
 use greenlight_kodo::platform::{ExternalVideoFrame, DRM_FORMAT_NV12, DRM_FORMAT_YUV420};
 use greenlight_kodo::state::{
     AudioSource, KodoEngine, KodoInput, Screen, SettingsZone, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM,
+    HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
 };
 
 /// FMVSS 111 minimum LVDS backlight floor while hardware Reverse is engaged (`30%` of `5000`).
@@ -281,21 +282,25 @@ pub fn apply_daemon_view_to_kodo(engine: &mut KodoEngine, view: ActiveView, now_
                 return;
             }
             let target_idx = match tile {
-                HomeTile::CarPlay | HomeTile::Navigation | HomeTile::Camera => 0,
-                HomeTile::Entertainment => 1,
-                HomeTile::Settings => 2,
+                HomeTile::CarPlay | HomeTile::Camera => HOME_STOP_CARPLAY,
+                HomeTile::Entertainment => HOME_STOP_FM,
+                HomeTile::Navigation => HOME_STOP_MAPS,
+                HomeTile::Settings => HOME_STOP_SETTINGS,
             };
             let cur_idx = engine.frame().home_idx;
             let step = if target_idx > cur_idx { 1 } else { -1 };
-            for _ in 0..cur_idx.abs_diff(target_idx).min(3) {
+            for _ in 0..cur_idx.abs_diff(target_idx).min(4) {
                 if engine.frame().screen != Screen::Home {
                     break;
                 }
                 engine.handle_input(KodoInput::CommanderRotate(step), now_s);
             }
         }
-        ActiveView::CarPlay | ActiveView::Navigation => {
+        ActiveView::CarPlay => {
             engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
+        }
+        ActiveView::Navigation => {
+            engine.handle_input(KodoInput::GoScreen(Screen::Maps), now_s);
         }
         ActiveView::Entertainment => {
             engine.handle_input(KodoInput::GoScreen(Screen::Fm), now_s);
@@ -585,6 +590,7 @@ pub mod linux_gles {
             engine: &KodoEngine,
             rev_hw: bool,
             ipc: Option<&VideoIpcServer>,
+            map_frame: Option<&greenlight_maps::ViewportFrame>,
         ) -> Result<SwapTelemetry, String> {
             if rev_hw {
                 if !self.reverse_preempted {
@@ -596,7 +602,7 @@ pub mod linux_gles {
                 self.reverse_preempted = false;
             }
 
-            self.renderer.render_frame(engine, 0);
+            self.renderer.render_frame_with_map(engine, 0, map_frame);
             let telem = self.surface.swap_buffers()?;
 
             let (retired, count) = self.dmabuf_ring.on_post_vsync_swap();
@@ -754,9 +760,16 @@ mod tests {
         apply_daemon_view_to_kodo(&mut eng, ActiveView::CarPlay, 0.3);
         assert_eq!(eng.frame().screen, Screen::CarPlay);
 
+        apply_daemon_view_to_kodo(&mut eng, ActiveView::Navigation, 0.35);
+        assert_eq!(eng.frame().screen, Screen::Maps);
+
         apply_daemon_view_to_kodo(&mut eng, ActiveView::Home(HomeTile::Entertainment), 0.4);
         assert_eq!(eng.frame().screen, Screen::Home);
-        assert_eq!(eng.frame().home_idx, 1);
+        assert_eq!(eng.frame().home_idx, HOME_STOP_FM);
+
+        apply_daemon_view_to_kodo(&mut eng, ActiveView::Home(HomeTile::Navigation), 0.45);
+        assert_eq!(eng.frame().screen, Screen::Home);
+        assert_eq!(eng.frame().home_idx, HOME_STOP_MAPS);
 
         apply_radio_mode_to_kodo(&mut eng, true, 0.5);
         assert_eq!(eng.frame().screen, Screen::Fm);

@@ -1029,17 +1029,23 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             return InputWakeDisposition::Processed;
         }
 
-        // 6. Native Kodo buttons (CommanderPush / directional arrows outside CarPlay)
+        // 6. Native Kodo buttons (CommanderPush / 4-way directional arrows outside CarPlay)
         if pressed {
             match key {
                 CarKey::CommanderPush => self.push_directive(DaemonDirective::ForwardToKodo(
                     HardKey::CommanderPush,
                 )),
-                CarKey::CommanderUp | CarKey::CommanderLeft => {
-                    engine.handle_input(KodoInput::CommanderRotate(-1), now_s);
+                CarKey::CommanderUp => {
+                    engine.handle_input(KodoInput::KeyPress(HardKey::Up), now_s);
                 }
-                CarKey::CommanderDown | CarKey::CommanderRight => {
-                    engine.handle_input(KodoInput::CommanderRotate(1), now_s);
+                CarKey::CommanderDown => {
+                    engine.handle_input(KodoInput::KeyPress(HardKey::Down), now_s);
+                }
+                CarKey::CommanderLeft => {
+                    engine.handle_input(KodoInput::KeyPress(HardKey::Left), now_s);
+                }
+                CarKey::CommanderRight => {
+                    engine.handle_input(KodoInput::KeyPress(HardKey::Right), now_s);
                 }
                 _ => {}
             }
@@ -1115,7 +1121,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                         }
                     }
                     NativeDestination::Navigation => {
-                        engine.handle_input(KodoInput::KeyPress(HardKey::Nav), now_s);
+                        engine.handle_input(KodoInput::GoScreen(Screen::Maps), now_s);
                     }
                     NativeDestination::Settings => {
                         engine.handle_input(KodoInput::GoScreen(Screen::Settings), now_s);
@@ -2194,6 +2200,53 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         }
 
         bl
+    }
+
+    /// Returns `true` while CarPlay currently owns `turnByTurn` (#2 / #24 mutual exclusion).
+    pub fn is_carplay_tbt_active(&self) -> bool {
+        self.modes.carplay_connected()
+            && self.modes.turn_by_turn_owner() == Some(Entity::Controller)
+    }
+
+    /// Forward native `greenlight-maps` `GuidanceUpdate` into HAL HUD outbox, `ModeArbitrator`
+    /// `turnByTurn` ownership (`docs/carplay-continuity.md §2`), and `#1` Wake-for-Nav!
+    pub fn on_native_nav_guidance(
+        &mut self,
+        update: &greenlight_maps::GuidanceUpdate,
+        now_ms: u64,
+    ) {
+        let native_active = matches!(
+            update.state,
+            greenlight_maps::GuidanceState::Navigating | greenlight_maps::GuidanceState::OffRoute
+        );
+        if native_active && self.modes.turn_by_turn_owner() != Some(Entity::Controller) {
+            let effects = self.modes.set_turn_by_turn(Some(Entity::Accessory));
+            for eff in effects {
+                if let ModeEffect::SendModeChange(req) = eff {
+                    self.push_continuity(ContinuityCommand::ChangeModes { request: req });
+                }
+            }
+        } else if !native_active && self.modes.turn_by_turn_owner() == Some(Entity::Accessory) {
+            let effects = self.modes.set_turn_by_turn(None);
+            for eff in effects {
+                if let ModeEffect::SendModeChange(req) = eff {
+                    self.push_continuity(ContinuityCommand::ChangeModes { request: req });
+                }
+            }
+        }
+        if let Some(cmd) = update.hud_command.clone() {
+            self.push_hal(cmd);
+        }
+        if update.wake_trigger.is_some() && !self.modes.is_reverse_active() {
+            let _ = self
+                .backlight
+                .trigger_wake(WakeTrigger::NavigationManeuver, now_ms);
+        }
+    }
+
+    /// Forward a native `CarCommand` (e.g. `HudCommand::ClearHud` on route cancel) onto `hal_outbox`.
+    pub fn enqueue_hal_command(&mut self, cmd: CarCommand) {
+        self.push_hal(cmd);
     }
 
     fn sync_audio_to_kodo(
@@ -4568,5 +4621,126 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn issue_24_native_maps_nav_key_tbt_arbitration_and_0ms_reverse_override() {
+        use greenlight_hal::{HudManeuver, ResourceOwner, WakeReason};
+        use greenlight_kodo::state::HOME_STOP_MAPS;
+        use greenlight_maps::{GuidanceState, GuidanceUpdate, NavWakeKind, WakeForNavTrigger};
+
+        fn pump<A: AudioHardware, B: BacklightSink>(
+            subsys: &mut DaemonSubsystems<A, B>,
+            engine: &mut KodoEngine,
+            now_ms: u64,
+            now_s: f64,
+        ) {
+            let actions: Vec<_> = engine.drain_actions().collect();
+            for action in actions {
+                subsys.on_kodo_action(action, now_ms, engine, now_s);
+            }
+        }
+
+        let mut subsys = make_subsystems();
+        let mut engine = KodoEngine::new_live();
+        subsys.init(0);
+        let _ = engine.step(1.0, 1.0);
+
+        // 1. CarPlay disconnected -> physical Nav opens Native Offline Maps directly!
+        subsys.handle_button(CarKey::Nav, true, 100, &mut engine, 1.1);
+        pump(&mut subsys, &mut engine, 100, 1.1);
+        assert_eq!(engine.frame().screen, Screen::Maps);
+        assert_eq!(engine.frame().home_idx, HOME_STOP_MAPS);
+
+        // 2. Connect CarPlay (idle TBT) -> physical Nav routes to CarPlay Maps ("maps:")
+        subsys.on_carplay_connected(true, 200, &mut engine, 1.2);
+        pump(&mut subsys, &mut engine, 200, 1.2);
+        while subsys.pop_continuity_cmd().is_some() {}
+
+        engine.handle_input(KodoInput::GoScreen(Screen::Home), 1.3);
+        subsys.sync_local_screen_owner(Screen::Home, 300, &mut engine, 1.3);
+        while subsys.pop_continuity_cmd().is_some() {}
+
+        subsys.handle_button(CarKey::Nav, true, 400, &mut engine, 1.4);
+        pump(&mut subsys, &mut engine, 400, 1.4);
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+        let mut saw_maps_url = false;
+        while let Some(cmd) = subsys.pop_continuity_cmd() {
+            if let ContinuityCommand::RequestUi { url } = cmd
+                && url == "maps:"
+            {
+                saw_maps_url = true;
+            }
+        }
+        assert!(
+            saw_maps_url,
+            "Nav key with CarPlay connected and idle native TBT must deep-link maps:"
+        );
+
+        // 3. Native Offline Maps claims active turn-by-turn guidance -> claims ModeArbitrator
+        //    Accessory turnByTurn ownership AND wakes a dark screen via #1 WakeTrigger!
+        let active_update = GuidanceUpdate {
+            state: GuidanceState::Navigating,
+            tbt_owner: ResourceOwner::Native,
+            current_step_index: 0,
+            maneuver: Some(HudManeuver::Left),
+            road_name: Some("E Washington Ave".into()),
+            distance_to_maneuver_m: 150,
+            remaining_distance_m: 1_900,
+            eta_seconds: 240,
+            cross_track_error_m: 1.5,
+            hud_command: None,
+            wake_trigger: Some(WakeForNavTrigger {
+                reason: WakeReason::NavigationManeuver,
+                kind: NavWakeKind::ApproachThreshold { threshold_m: 150 },
+                maneuver: HudManeuver::Left,
+                distance_m: 150,
+                road_name: Some("E Washington Ave".into()),
+            }),
+        };
+        subsys.on_native_nav_guidance(&active_update, 500);
+        assert!(!subsys.is_carplay_tbt_active());
+
+        // While Native Offline Maps owns turnByTurn (even inside CarPlay!), Nav returns straight to Screen::Maps!
+        subsys.handle_button(CarKey::Nav, true, 600, &mut engine, 1.6);
+        pump(&mut subsys, &mut engine, 600, 1.6);
+        assert_eq!(
+            engine.frame().screen,
+            Screen::Maps,
+            "Nav key must return to Native Offline Maps while Native owns turnByTurn"
+        );
+
+        // 4. Hardware Reverse preempts Screen::Maps in 0 ms and restores Screen::Maps on exit!
+        subsys.on_reverse_changed(true, 700, &mut engine, 1.7);
+        assert_eq!(engine.frame().screen, Screen::Reverse);
+        assert_eq!(engine.frame().rev_w, 1.0);
+        subsys.handle_button(CarKey::Nav, true, 750, &mut engine, 1.75);
+        assert_eq!(engine.frame().screen, Screen::Reverse);
+        subsys.on_reverse_changed(false, 800, &mut engine, 1.8);
+        assert_eq!(engine.frame().screen, Screen::Maps);
+        assert_eq!(engine.frame().rev_w, 0.0);
+
+        // 5. Release native TBT (Arrived) -> ModeArbitrator releases Accessory turnByTurn cleanly
+        let arrived_update = GuidanceUpdate {
+            state: GuidanceState::Arrived,
+            tbt_owner: ResourceOwner::Native,
+            current_step_index: 1,
+            maneuver: Some(HudManeuver::Arrive),
+            road_name: None,
+            distance_to_maneuver_m: 0,
+            remaining_distance_m: 0,
+            eta_seconds: 0,
+            cross_track_error_m: 0.0,
+            hud_command: None,
+            wake_trigger: None,
+        };
+        subsys.on_native_nav_guidance(&arrived_update, 900);
+        subsys.handle_button(CarKey::Nav, true, 1_000, &mut engine, 2.0);
+        pump(&mut subsys, &mut engine, 1_000, 2.0);
+        assert_eq!(
+            engine.frame().screen,
+            Screen::CarPlay,
+            "After native TBT finishes, Nav key resumes routing to CarPlay Maps"
+        );
     }
 }

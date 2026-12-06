@@ -76,6 +76,20 @@ pub enum UiEvent {
     ClearPairings,
     /// Issue #3 / #31: Opt-in bench/HIL pre-wake control (`--enable-prewake --prewake-bench-ctl` only)
     PreWakeBench(crate::prewake::PreWakeBenchCommand),
+    /// Issue #24: Offline Vector Maps CLI/UDP controls (`map-zoom`, `map-orient`, `map-recenter`,
+    /// `map-gps`, `map-pack`, `map-demo madison|route|clear`)
+    MapZoom(f32),
+    MapOrientationNorthUp(bool),
+    MapRecenter,
+    MapGps {
+        lat_deg: f64,
+        lon_deg: f64,
+        heading_deg: f32,
+        speed_mps: f32,
+    },
+    MapGpsClear,
+    MapLoadPack(String),
+    MapDemo(String),
 }
 
 pub fn send_carplay_hid(sock: Option<&UdpSocket>, msg: &str) {
@@ -449,7 +463,7 @@ fn parse_control_command(line: &str) -> ControlAction {
             "carplay" => Some(UiEvent::SetView(ActiveView::CarPlay)),
             "camera" => Some(UiEvent::SetView(ActiveView::BackupCamera)),
             "entertainment" => Some(UiEvent::SetView(ActiveView::Entertainment)),
-            "navigation" => Some(UiEvent::SetView(ActiveView::Navigation)),
+            "navigation" | "maps" => Some(UiEvent::SetView(ActiveView::Navigation)),
             "settings" => Some(UiEvent::SetView(ActiveView::Settings(SettingsTab::Display))),
             _ => None,
         },
@@ -479,6 +493,41 @@ fn parse_control_command(line: &str) -> ControlAction {
             }
         }
         "clear-pairings" => Some(UiEvent::ClearPairings),
+        "map-zoom" if p.len() >= 2 => p[1].parse::<f32>().ok().map(UiEvent::MapZoom),
+        "map-orient" if p.len() >= 2 => match p[1] {
+            "north" | "north-up" | "n" => Some(UiEvent::MapOrientationNorthUp(true)),
+            "heading" | "heading-up" | "h" => Some(UiEvent::MapOrientationNorthUp(false)),
+            _ => None,
+        },
+        "map-recenter" => Some(UiEvent::MapRecenter),
+        "map-gps" if p.len() >= 2 => {
+            if p[1] == "clear" || p[1] == "off" {
+                Some(UiEvent::MapGpsClear)
+            } else if p.len() >= 3 {
+                if let (Ok(lat_deg), Ok(lon_deg)) = (p[1].parse::<f64>(), p[2].parse::<f64>()) {
+                    let heading_deg = p
+                        .get(3)
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.0);
+                    let speed_mps = p
+                        .get(4)
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.0);
+                    Some(UiEvent::MapGps {
+                        lat_deg,
+                        lon_deg,
+                        heading_deg,
+                        speed_mps,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        "map-pack" if p.len() >= 2 => Some(UiEvent::MapLoadPack(p[1..].join(" "))),
+        "map-demo" if p.len() >= 2 => Some(UiEvent::MapDemo(p[1].to_string())),
         _ => crate::prewake::parse_bench_control_line(line).map(UiEvent::PreWakeBench),
     };
     let auto_release = match p[0] {

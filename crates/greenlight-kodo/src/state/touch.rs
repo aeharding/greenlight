@@ -10,7 +10,7 @@
 //!   Home top-left CarPlay jump, 3-bead liquid-mercury tap, FM/USB tabs & presets/tracks).
 //! - FMVSS 111 safety rule: touch NEVER dismisses Reverse while hardware reverse is engaged.
 
-use super::data::{preset_center_x, settings_cat_index_at_x, FM_PRESETS};
+use super::data::{preset_center_x, settings_cat_index_at_x, FM_PRESETS, HOME_ITEMS, HOME_STOP_MAPS};
 use super::springs::rubber_band;
 use super::{
     AudioSource, AudioStream, FmMode, KodoAction, KodoEngine, Screen, SettingKind,
@@ -26,6 +26,7 @@ pub(crate) enum DragMode {
     SetScroll,
     SetSlider,
     FmWave,
+    MapPan,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -69,6 +70,11 @@ impl KodoEngine {
         }
         if self.screen == Screen::Settings && y >= 142.0 {
             self.springs.set_scroll_y.vel = 0.0;
+        }
+        if self.screen == Screen::Maps {
+            // Mid-glide inertial pan catch on touch-down
+            self.map_pan_vx_px = 0.0;
+            self.map_pan_vy_px = 0.0;
         }
 
         let mut drag = TouchDrag {
@@ -139,8 +145,10 @@ impl KodoEngine {
         };
 
         let dt_s = ((now_s - drag.last_t) as f32).max(0.004);
-        let inst_vx = (x - drag.last_x) / dt_s;
-        let inst_vy = (y - drag.last_y) / dt_s;
+        let step_dx = x - drag.last_x;
+        let step_dy = y - drag.last_y;
+        let inst_vx = step_dx / dt_s;
+        let inst_vy = step_dy / dt_s;
         drag.vx = drag.vx * 0.45 + inst_vx * 0.55;
         drag.vy = drag.vy * 0.45 + inst_vy * 0.55;
         drag.last_x = x;
@@ -180,9 +188,22 @@ impl KodoEngine {
             return;
         }
 
+        if drag.mode == DragMode::MapPan {
+            self.apply_map_pan_screen_delta(step_dx, step_dy);
+            self.drag = Some(drag);
+            return;
+        }
+
         // Detect gesture intent once past 8px threshold
         if drag.mode == DragMode::Tap && (dx.abs() > 8.0 || dy.abs() > 8.0) {
-            if self.screen == Screen::Home && dx.abs() > dy.abs() {
+            if self.screen == Screen::Maps && self.map_pack_loaded {
+                drag.mode = DragMode::MapPan;
+                drag.moved = true;
+                self.map_dragging = true;
+                self.apply_map_pan_screen_delta(dx, dy);
+                self.drag = Some(drag);
+                return;
+            } else if self.screen == Screen::Home && dx.abs() > dy.abs() {
                 drag.mode = DragMode::HomeSwipe;
                 drag.moved = true;
                 self.home_dragging = true;
@@ -220,22 +241,23 @@ impl KodoEngine {
 
         if drag.mode == DragMode::HomeSwipe {
             // 1:1 live finger-tracked Home Horizon with Apple iOS dampened rubber-band overscroll
+            let max_stop = (HOME_ITEMS.len() - 1) as f32;
             let raw = drag.home_start_scroll - dx / 260.0;
             let s = if raw < 0.0 {
                 rubber_band(raw, 0.72)
-            } else if raw > 2.0 {
-                2.0 + rubber_band(raw - 2.0, 0.72)
+            } else if raw > max_stop {
+                max_stop + rubber_band(raw - max_stop, 0.72)
             } else {
                 raw
             };
             self.springs.home_scroll.v = s;
             self.springs.home_scroll.target = s;
             self.springs.home_scroll.vel = ((-drag.vx / 260.0) * 0.35).clamp(-4.0, 4.0);
-            let dot_clamped = s.clamp(-0.22, 2.22);
+            let dot_clamped = s.clamp(-0.22, max_stop + 0.22);
             self.springs.dot_lead.v = dot_clamped;
             self.springs.dot_lead.target = dot_clamped;
             self.springs.dot_trail.target = dot_clamped;
-            let nearest = (s.round() as i32).clamp(0, 2) as usize;
+            let nearest = (s.round() as i32).clamp(0, (HOME_ITEMS.len() - 1) as i32) as usize;
             if nearest != self.home_idx {
                 self.home_idx = nearest;
                 if nearest != 0 {
@@ -272,6 +294,7 @@ impl KodoEngine {
             return;
         };
         self.home_dragging = false;
+        self.map_dragging = false;
 
         let idle_ms = (now_s - d.last_t) * 1000.0;
         let rel_vx = if is_cancel || idle_ms > 90.0 { 0.0 } else { d.vx };
@@ -279,11 +302,18 @@ impl KodoEngine {
 
         match d.mode {
             DragMode::Vol => return,
+            DragMode::MapPan => {
+                // Smooth iOS inertial deceleration on 1-finger map drag release (#24)
+                self.map_pan_vx_px = rel_vx.clamp(-2000.0, 2000.0);
+                self.map_pan_vy_px = rel_vy.clamp(-2000.0, 2000.0);
+                return;
+            }
             DragMode::HomeSwipe => {
                 // iOS inertial flick velocity projection + momentum handoff into spring
                 let vel_stops = (-rel_vx / 260.0).clamp(-10.0, 10.0);
                 let projected = self.springs.home_scroll.v + vel_stops * 0.22;
-                let target_idx = (projected.round() as i32).clamp(0, 2) as usize;
+                let target_idx =
+                    (projected.round() as i32).clamp(0, (HOME_ITEMS.len() - 1) as i32) as usize;
                 self.home_idx = target_idx;
                 if target_idx != 0 {
                     self.user_navigated_from_boot = true;
@@ -398,15 +428,50 @@ impl KodoEngine {
                     }
                 }
             }
+            Screen::Maps => {
+                // Unified top-left Touch Back chevron (<) (36,34; 68x64 hit)
+                if y < 68.0 && x < 72.0 {
+                    self.home_idx = HOME_STOP_MAPS;
+                    self.go_screen(Screen::Home);
+                    return;
+                }
+                // Top-right CarPlay quick-return dot / Wi-Fi
+                if y < 68.0 && (636.0..=724.0).contains(&x) && self.carplay_live {
+                    self.go_screen(Screen::CarPlay);
+                    return;
+                }
+                if !self.map_pack_loaded {
+                    return;
+                }
+                // Quiet right-margin single-finger touch zoom ("+" at 758,212; "-" at 758,268; 56x56 hit)
+                if x >= 730.0 && (184.0..=240.0).contains(&y) {
+                    self.nudge_map_zoom(1.0);
+                    return;
+                }
+                if x >= 730.0 && (240.0..=296.0).contains(&y) {
+                    self.nudge_map_zoom(-1.0);
+                    return;
+                }
+                // Bottom-right Compass (758,446; 72x68 hit) toggles Heading-Up <-> North-Up
+                if x >= 720.0 && y >= 412.0 {
+                    self.toggle_map_orientation();
+                    return;
+                }
+                // Bottom-center "Recenter" (400,446; 180x64 hit) when panned off vehicle
+                if self.map_panned && (310.0..=490.0).contains(&x) && y >= 414.0 {
+                    self.recenter_map();
+                }
+            }
             Screen::Home => {
                 // Top-left live CarPlay dot + Wi-Fi jumps straight back into CarPlay
                 if y < 64.0 && x < 104.0 && self.carplay_live {
                     self.go_screen(Screen::CarPlay);
                     return;
                 }
-                // Bottom 3-bead liquid-mercury indicator jumps straight to stop 0, 1, or 2
-                if (398.0..=454.0).contains(&y) && (332.0..=468.0).contains(&x) {
-                    let b = (((x - 366.0) / 34.0).round() as i32).clamp(0, 2) as usize;
+                // Bottom 4-bead liquid-mercury indicator jumps straight to stop 0..3
+                if (398.0..=454.0).contains(&y) && (315.0..=485.0).contains(&x) {
+                    let max_b = (HOME_ITEMS.len() - 1) as i32;
+                    let b = (((x - 349.0) / 34.0).round() as i32).clamp(0, max_b) as usize;
                     self.home_idx = b;
                     if b != 0 {
                         self.user_navigated_from_boot = true;

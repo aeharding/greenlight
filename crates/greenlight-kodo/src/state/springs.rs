@@ -81,6 +81,9 @@ pub struct KodoSprings {
     pub home_w: Spring,
     pub set_w: Spring,
     pub fm_w: Spring,
+    pub maps_w: Spring,
+    pub map_zoom: Spring,
+    pub map_recenter_w: Spring,
     pub standby_w: Spring,
     pub standby_row_y: Spring,
     pub confirm_w: Spring,
@@ -91,10 +94,11 @@ pub struct KodoSprings {
     pub day_w: Spring,
     pub steer: Spring,
 
-    // Home stop backdrop weights (CarPlay, FM/USB, Settings)
+    // Home stop backdrop weights (CarPlay, FM/USB, Maps, Settings)
     pub bg_w0: Spring,
     pub bg_w1: Spring,
     pub bg_w2: Spring,
+    pub bg_w3: Spring,
 
     // Settings
     pub row_y: Spring,
@@ -161,6 +165,9 @@ impl KodoSprings {
             home_w: Spring::new(1.0, 155.0, 24.2),
             set_w: Spring::new(0.0, 155.0, 24.2),
             fm_w: Spring::new(0.0, 155.0, 24.2),
+            maps_w: Spring::new(0.0, 155.0, 24.2),
+            map_zoom: Spring::new(15.0, 220.0, 29.6),
+            map_recenter_w: Spring::new(0.0, 180.0, 26.8),
             standby_w: Spring::new(0.0, 155.0, 24.2),
             standby_row_y: Spring::new(STANDBY_ROW_TOP, 210.0, 28.2),
             confirm_w: Spring::new(0.0, 210.0, 28.0),
@@ -174,6 +181,7 @@ impl KodoSprings {
             bg_w0: Spring::new(1.0, 135.0, 22.0),
             bg_w1: Spring::new(0.0, 135.0, 22.0),
             bg_w2: Spring::new(0.0, 135.0, 22.0),
+            bg_w3: Spring::new(0.0, 135.0, 22.0),
 
             row_y: Spring::new(SET_ROW_TOP, 210.0, 28.2),
             set_scroll_y: Spring::new(0.0, 210.0, 28.2),
@@ -235,6 +243,9 @@ impl KodoSprings {
         step_spring(&mut self.home_w, dt);
         step_spring(&mut self.set_w, dt);
         step_spring(&mut self.fm_w, dt);
+        step_spring(&mut self.maps_w, dt);
+        step_spring(&mut self.map_zoom, dt);
+        step_spring(&mut self.map_recenter_w, dt);
         step_spring(&mut self.standby_w, dt);
         step_spring(&mut self.standby_row_y, dt);
         step_spring(&mut self.confirm_w, dt);
@@ -248,6 +259,7 @@ impl KodoSprings {
         step_spring(&mut self.bg_w0, dt);
         step_spring(&mut self.bg_w1, dt);
         step_spring(&mut self.bg_w2, dt);
+        step_spring(&mut self.bg_w3, dt);
 
         step_spring(&mut self.row_y, dt);
         step_spring(&mut self.set_scroll_y, dt);

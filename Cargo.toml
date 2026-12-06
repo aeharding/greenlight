@@ -34,6 +34,7 @@ greenlight-compositor = { path = "crates/greenlight-compositor" }
 greenlight-kodo = { path = "crates/greenlight-kodo" }
 greenlight-carplay = { path = "crates/greenlight-carplay" }
 greenlight-aa = { path = "crates/greenlight-aa" }
+greenlight-maps = { path = "crates/greenlight-maps" }
 greenlight-media = { path = "crates/greenlight-media" }
 greenlight-persist = { path = "crates/greenlight-persist" }
 greenlight-recorder = { path = "crates/greenlight-recorder" }

@@ -11,6 +11,7 @@
 mod aa;
 mod health;
 mod kodo_host;
+mod maps;
 mod media;
 mod pairing;
 mod persistence;

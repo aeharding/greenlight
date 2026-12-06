@@ -7,6 +7,7 @@ description = "Greenlight OS Kodo Obsidian v1.3 60 FPS GLES2 UI compositor, phys
 
 [dependencies]
 greenlight-hal.workspace = true
+greenlight-maps.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true, optional = true }
