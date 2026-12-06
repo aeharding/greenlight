@@ -26,6 +26,7 @@ Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs
    - Bind zero-copy CODA960 DMABUF frames via `GL_TEXTURE_EXTERNAL_OES` + `samplerExternalOES` (never `GL_TEXTURE_2D` / `sampler2D`).
    - Zero heap allocations in hot frame/input loops (`step`, `handle_input`, `render`, text batching).
    - Pin/own state across async kernel/DRM callbacks (never pass stack pointers into `drmModePageFlip` or let raw EGL handles outlive their display).
+   - Never hardcode `/dev/dri/card0`: on i.MX6Q with `etnaviv` enabled, `etnaviv` probes first (`card0` + `renderD128`, 0 connectors) and `imx-drm` claims `card1`. Always scan `/dev/dri/card0..card7` for the KMS-capable node (`count_connectors > 0`, preferring connected LVDS).
    - Bound all IPC/file/parser reads explicitly on the 1 GiB CMU (no unbounded `read_line()`/`fs::read()`; verify frame checksums before draining parser buffers; reject non-finite `NaN`/`Inf` floats before wire serialization).
    - Gate unverified/provisional OEM VIP SPI or CAN IDs behind an explicit opt-in/sim flag until verified against stock NAND or live bench hardware, and never apply polite audio ducking to a shared master DAC stage carrying foreground Call/Nav prompts.
 5. **Licensing Hygiene:** Never vendor or commit proprietary/unlicensed CarPlay stacks (e.g., `catplay-eval`) or proprietary runtime blobs (NXP VPU / TI WL1285 firmware) into git.
