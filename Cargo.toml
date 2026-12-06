@@ -52,3 +52,4 @@ strip = true
 # is dominated by SHA-256 verification and DDR3 staging loops (#18, #32).
 [profile.release.package.greenlight-boot]
 opt-level = 3
+strip = true

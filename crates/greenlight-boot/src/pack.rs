@@ -171,6 +171,13 @@ pub fn discover_artifacts(
         None => pick_unique(&files, PayloadKind::Dtb, |name| name.ends_with(".dtb"))?,
     };
 
+    let is_initramfs_ext = |n: &str| {
+        n.ends_with(".cpio")
+            || n.ends_with(".cpio.lz4")
+            || n.ends_with(".cpio.zst")
+            || n.ends_with(".cpio.xz")
+            || n.ends_with(".cpio.gz")
+    };
     let initramfs = match initramfs_override {
         Some(p) => p,
         None => {
@@ -178,10 +185,7 @@ pub fn discover_artifacts(
                 .iter()
                 .filter(|p| {
                     file_name_str(p)
-                        .map(|n| {
-                            n.starts_with("initramfs")
-                                && (n.ends_with(".cpio.gz") || n.ends_with(".cpio.xz"))
-                        })
+                        .map(|n| n.starts_with("initramfs") && is_initramfs_ext(n))
                         .unwrap_or(false)
                 })
                 .collect();
@@ -190,13 +194,21 @@ pub fn discover_artifacts(
                     .iter()
                     .filter(|p| {
                         file_name_str(p)
-                            .map(|n| {
-                                (n.ends_with(".cpio.gz") || n.ends_with(".cpio.xz"))
-                                    && !n.contains("overlay")
-                            })
+                            .map(|n| is_initramfs_ext(n) && !n.contains("overlay"))
                             .unwrap_or(false)
                     })
                     .collect();
+            }
+            // Prefer uncompressed `.cpio` (single-pass LZ4 zImage companion) if present uniquely alongside legacy compressed archives.
+            if candidates.len() > 1 {
+                let raw_only: Vec<&PathBuf> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|p| file_name_str(p).map(|n| n.ends_with(".cpio")).unwrap_or(false))
+                    .collect();
+                if raw_only.len() == 1 {
+                    candidates = raw_only;
+                }
             }
             choose_one(candidates, PayloadKind::Initramfs, artifact_dir)?
         }

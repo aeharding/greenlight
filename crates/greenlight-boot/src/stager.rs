@@ -41,8 +41,21 @@ pub const STAGING_WORD_OFF: usize = STAGING_OFF / 4;
 /// Physical base of the DDR3 payload staging buffer.
 pub const PHYS_STAGING: u64 = PHYS_TRAMP + (STAGING_OFF as u64);
 
-/// Handoff header magic `"GLKX"` (`0x474c4b58` little-endian `u32`).
+/// Handoff header magic `"GLKX"` (`0x474c4b58` little-endian `u32`, legacy v1 pre-staged DDR3).
 pub const GLKX_MAGIC: u32 = 0x474c_4b58;
+/// Handoff header magic `"GLK2"` (`0x474c4b32` little-endian `u32`, v2 cached `__copy_from_user`).
+pub const GLK2_MAGIC: u32 = 0x474c_4b32;
+/// XOR mask mixed into `hdr[7]` to guard the 32-byte `GLK2` descriptor against torn writes.
+pub const GLK2_HDR_XOR_MASK: u32 = 0xa5a5_5a5a;
+/// `GLK2` header flag (bit 0): target Linux 7 kernel supports in-place boot at `0x38000000`
+/// (0 ms trampoline copy; detected from DTB `/chosen/greenlight,inplace-zreladdr`).
+pub const GLKX_FLAG_INPLACE_BOOT: u32 = 0x0000_0001;
+/// `.modinfo` capability marker embedded in `oc_kexec_jump.ko` when `GLK2` cached staging is supported.
+pub const GLKX_V2_ABI_MARKER: &[u8] = b"glkx_abi=v2_cached\0";
+/// Authoritative DTB boolean property under `/chosen` advertising zero-copy `0x38000000` zImage boot.
+pub const DTB_INPLACE_ZRELADDR_PROP: &str = "greenlight,inplace-zreladdr";
+/// Strict Stock Linux 3.0.35 `VMSPLIT_2G` userspace virtual address ceiling (`0x7f000000`).
+pub const USER_VADDR_LIMIT_32: u64 = 0x7f00_0000;
 /// ARM32 Linux `zImage` header magic (`0x016f2818` at byte offset `0x24`).
 pub const ZIMAGE_MAGIC: u32 = 0x016f_2818;
 /// Word index of `ZIMAGE_MAGIC` inside the staged payload (`0x24 / 4 = 9`).
@@ -152,6 +165,10 @@ pub struct StagedSummary {
     pub payload_aligned_bytes: usize,
     pub fnv1a: u32,
     pub replaced_embedded_dtb: bool,
+    /// `true` when v2 in-kernel `MT_DEVICE_CACHED` + `__copy_from_user` (`GLK2`) was armed.
+    pub cached_v2: bool,
+    /// `true` when DTB `/chosen/greenlight,inplace-zreladdr` armed 0 ms in-place `0x38000000` boot.
+    pub in_place_boot: bool,
 }
 
 /// Staging errors (always fail-closed; `hdr[0]` is invalidated before returning).
@@ -263,6 +280,20 @@ impl MockStagingRegion {
         ]
     }
 
+    /// Return the full 8-word (32-byte) `GLK2` handoff header at `0x37ff1000`.
+    pub fn header_v2(&self) -> [u32; 8] {
+        [
+            self.words[HDR_WORD_OFF],
+            self.words[HDR_WORD_OFF + 1],
+            self.words[HDR_WORD_OFF + 2],
+            self.words[HDR_WORD_OFF + 3],
+            self.words[HDR_WORD_OFF + 4],
+            self.words[HDR_WORD_OFF + 5],
+            self.words[HDR_WORD_OFF + 6],
+            self.words[HDR_WORD_OFF + 7],
+        ]
+    }
+
     /// Return the exact staged bytes `[0..pay_sz]` starting at `STAGING_OFF`.
     pub fn staged_bytes(&self, pay_sz: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(pay_sz);
@@ -315,19 +346,228 @@ impl StagingRegion for MockStagingRegion {
     }
 }
 
-/// Immediately invalidate `hdr[0]` (`GLKX_MAGIC = 0`) and scrub `hdr[1..4]` with barriers.
+/// Immediately invalidate `hdr[0]` (`GLKX`/`GLK2` magic = 0) and scrub `hdr[1..8]` with barriers.
 pub fn clear_handoff_header(region: &mut dyn StagingRegion) {
     if region.len_words() > HDR_WORD_OFF {
         region.memory_barrier();
         region.write_word(HDR_WORD_OFF, 0);
         region.memory_barrier();
-        if region.len_words() >= HDR_WORD_OFF + 4 {
-            region.write_word(HDR_WORD_OFF + 1, 0);
-            region.write_word(HDR_WORD_OFF + 2, 0);
-            region.write_word(HDR_WORD_OFF + 3, 0);
+        let clear_words = (region.len_words() - HDR_WORD_OFF).min(8);
+        for off in 1..clear_words {
+            region.write_word(HDR_WORD_OFF + off, 0);
+        }
+        if clear_words > 1 {
             region.memory_barrier();
         }
     }
+}
+
+/// Return `true` iff `module_bytes` advertises `glkx_abi=v2_cached\0` in `.modinfo`.
+pub fn module_supports_glk2_cached(module_bytes: &[u8]) -> bool {
+    module_bytes
+        .windows(GLKX_V2_ABI_MARKER.len())
+        .any(|w| w == GLKX_V2_ABI_MARKER)
+}
+
+/// Compute the `GLK2` header integrity check word (`hdr[7]`) matching `oc_kexec_jump.c`.
+pub const fn compute_glk2_header_check(hdr: [u32; 7]) -> u32 {
+    hdr[0] ^ hdr[1] ^ hdr[2] ^ hdr[3] ^ hdr[4] ^ hdr[5] ^ hdr[6] ^ GLK2_HDR_XOR_MASK
+}
+
+/// Guaranteed 4-byte-aligned, 32-byte-padded contiguous `zImage || dtb || zero_pad` buffer
+/// owned in userspace RAM for `GLK2` `oc_kexec_jump.ko` `__copy_from_user` staging (#45).
+#[derive(Debug)]
+pub enum AlignedStagePayload {
+    /// Zero-copy reuse of `kernel_bytes` when allocator address is already 4-byte aligned.
+    Bytes(Vec<u8>),
+    /// Fallback `Vec<u32>` guarantee when a tiny `Vec<u8>` happened not to be 4-byte aligned.
+    Words(Vec<u32>),
+}
+
+impl AlignedStagePayload {
+    pub fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Bytes(v) => v.as_ptr(),
+            Self::Words(v) => v.as_ptr().cast::<u8>(),
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Bytes(v) => v.len(),
+            Self::Words(v) => v.len() * 4,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Bytes(v) => v.as_slice(),
+            Self::Words(v) => unsafe {
+                std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4)
+            },
+        }
+    }
+}
+
+/// Result of assembling a cached `GLK2` userspace payload (zero extra multi-MiB copy).
+#[derive(Debug)]
+pub struct PreparedCachedPayload {
+    pub buffer: AlignedStagePayload,
+    pub fnv1a: u32,
+    pub in_place_boot: bool,
+}
+
+/// Assemble a single contiguous, 4-byte-aligned, 32-byte-padded `zImage || dtb || zero_pad`
+/// userspace buffer in-place from SHA-256-verified `kernel_bytes` + `dtb_bytes`, computing
+/// word-wise FNV-1a (4x unrolled) and detecting `/chosen/greenlight,inplace-zreladdr`.
+pub fn prepare_cached_stage_payload(
+    mut kernel_bytes: Vec<u8>,
+    dtb_bytes: &[u8],
+    plan: &StagedPayloadPlan,
+) -> Result<PreparedCachedPayload, StageError> {
+    if kernel_bytes.len() != plan.kernel_file_len
+        || dtb_bytes.len() != plan.dtb_len
+        || plan.kernel_staged_len < 48
+        || plan.kernel_staged_len > kernel_bytes.len()
+        || plan.kernel_staged_len.checked_add(dtb_bytes.len()) != Some(plan.payload_bytes)
+        || plan.payload_bytes < MIN_STAGED_PAYLOAD_BYTES
+        || plan.payload_bytes > MAX_STAGED_PAYLOAD_BYTES
+        || align_up_32(plan.payload_bytes) != Some(plan.payload_aligned_bytes)
+    {
+        return Err(StageError::IntegrityMismatch(
+            "cached stage payload plan does not match verified kernel/dtb buffers".to_string(),
+        ));
+    }
+    if kernel_bytes[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4] != ARM_ZIMAGE_MAGIC_LE {
+        return Err(StageError::InvalidZimageHeader(
+            "verified kernel slice missing ARM zImage magic 0x016f2818 at offset 0x24".to_string(),
+        ));
+    }
+    if dtb_bytes.len() < 4 || dtb_bytes[..4] != FDT_MAGIC {
+        return Err(StageError::InvalidZimageHeader(
+            "verified dtb slice missing FDT magic 0xd00dfeed".to_string(),
+        ));
+    }
+
+    let in_place_boot = dtb_has_chosen_property(dtb_bytes, DTB_INPLACE_ZRELADDR_PROP);
+
+    // Reuse `kernel_bytes` in-place (zero multi-MiB copy!): truncate any stale appended DTB,
+    // reserve exact room for authoritative `dtb_bytes` + <=31 bytes zero padding.
+    kernel_bytes.truncate(plan.kernel_staged_len);
+    let extra = plan.payload_aligned_bytes - plan.kernel_staged_len;
+    kernel_bytes
+        .try_reserve_exact(extra)
+        .map_err(|e| StageError::Io(format!("reserve {extra} bytes for cached staging: {e}")))?;
+    kernel_bytes.extend_from_slice(dtb_bytes);
+    kernel_bytes.resize(plan.payload_aligned_bytes, 0u8);
+
+    let buffer = if (kernel_bytes.as_ptr() as usize).is_multiple_of(4) {
+        AlignedStagePayload::Bytes(kernel_bytes)
+    } else {
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(plan.payload_aligned_bytes / 4)
+            .map_err(|e| StageError::Io(format!("reserve aligned words buffer: {e}")))?;
+        for chunk in kernel_bytes.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(*chunk));
+        }
+        AlignedStagePayload::Words(words)
+    };
+
+    // Fast 4x-unrolled word-wise FNV-1a over cached userspace RAM (matches oc_kexec_jump.c bit-for-bit).
+    let raw = buffer.as_bytes();
+    let mut hash = FNV1A_OFFSET_BASIS;
+    let (word_chunks, rem) = raw.as_chunks::<4>();
+    debug_assert!(rem.is_empty());
+    let (quads, tail) = word_chunks.as_chunks::<4>();
+    for q in quads {
+        hash ^= u32::from_le_bytes(q[0]);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+        hash ^= u32::from_le_bytes(q[1]);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+        hash ^= u32::from_le_bytes(q[2]);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+        hash ^= u32::from_le_bytes(q[3]);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    for w in tail {
+        hash ^= u32::from_le_bytes(*w);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+
+    Ok(PreparedCachedPayload {
+        buffer,
+        fnv1a: hash,
+        in_place_boot,
+    })
+}
+
+/// Publish the 32-byte `GLK2` handoff descriptor at `0x37ff1000` (writing `GLK2_MAGIC` LAST
+/// after a full memory barrier so partial writes can never appear valid).
+pub fn write_glk2_handoff_header(
+    region: &mut dyn StagingRegion,
+    plan: &StagedPayloadPlan,
+    fnv1a: u32,
+    user_vaddr: u32,
+    in_place_boot: bool,
+    caller_pid: u32,
+) -> Result<StagedSummary, StageError> {
+    if region.len_words() < HDR_WORD_OFF + 8 {
+        clear_handoff_header(region);
+        return Err(StageError::RegionTooSmall {
+            needed_words: HDR_WORD_OFF + 8,
+            available_words: region.len_words(),
+        });
+    }
+    if user_vaddr == 0
+        || !user_vaddr.is_multiple_of(4)
+        || u64::from(user_vaddr) >= USER_VADDR_LIMIT_32
+        || (plan.payload_aligned_bytes as u64) > (USER_VADDR_LIMIT_32 - u64::from(user_vaddr))
+    {
+        clear_handoff_header(region);
+        return Err(StageError::IntegrityMismatch(format!(
+            "invalid GLK2 user_vaddr 0x{user_vaddr:08x} for {} bytes (must be 4B-aligned below 0x{USER_VADDR_LIMIT_32:08x})",
+            plan.payload_aligned_bytes
+        )));
+    }
+
+    let flags = if in_place_boot {
+        GLKX_FLAG_INPLACE_BOOT
+    } else {
+        0u32
+    };
+    let hdr_words = [
+        GLK2_MAGIC,
+        plan.payload_bytes as u32,
+        fnv1a,
+        ZIMAGE_MAGIC,
+        user_vaddr,
+        flags,
+        caller_pid,
+    ];
+    let chk = compute_glk2_header_check(hdr_words);
+
+    clear_handoff_header(region);
+    region.write_word(HDR_WORD_OFF + 1, hdr_words[1]);
+    region.write_word(HDR_WORD_OFF + 2, hdr_words[2]);
+    region.write_word(HDR_WORD_OFF + 3, hdr_words[3]);
+    region.write_word(HDR_WORD_OFF + 4, hdr_words[4]);
+    region.write_word(HDR_WORD_OFF + 5, hdr_words[5]);
+    region.write_word(HDR_WORD_OFF + 6, hdr_words[6]);
+    region.write_word(HDR_WORD_OFF + 7, chk);
+    region.memory_barrier();
+    region.write_word(HDR_WORD_OFF, GLK2_MAGIC);
+    region.memory_barrier();
+
+    Ok(StagedSummary {
+        phys_addr: PHYS_STAGING,
+        payload_bytes: plan.payload_bytes,
+        payload_aligned_bytes: plan.payload_aligned_bytes,
+        fnv1a,
+        replaced_embedded_dtb: plan.replaced_embedded_dtb,
+        cached_v2: true,
+        in_place_boot,
+    })
 }
 
 /// Inspect `kernel` and `dtb` open file descriptors (already opened with `openat(O_NOFOLLOW)`)
@@ -836,6 +1076,8 @@ fn stage_slices_inner(
         payload_aligned_bytes: plan.payload_aligned_bytes,
         fnv1a: fnv_write,
         replaced_embedded_dtb: plan.replaced_embedded_dtb,
+        cached_v2: false,
+        in_place_boot: false,
     })
 }
 
@@ -1193,6 +1435,8 @@ fn stage_inner(
         payload_aligned_bytes: plan.payload_aligned_bytes,
         fnv1a: fnv_write,
         replaced_embedded_dtb: plan.replaced_embedded_dtb,
+        cached_v2: false,
+        in_place_boot: false,
     })
 }
 
@@ -1218,4 +1462,125 @@ pub fn stage_boot_dir_into_region(
         &plan,
         region,
     )
+}
+
+/// Strictly walk a Devicetree Blob (FDT v16/v17) and return `true` iff boolean/value property
+/// `prop_name` exists directly under `/chosen` (e.g. `greenlight,inplace-zreladdr`).
+///
+/// Pure Rust, zero external crates, strictly bounds-checked against malformed/truncated DTBs.
+pub fn dtb_has_chosen_property(dtb: &[u8], prop_name: &str) -> bool {
+    const FDT_HEADER_LEN: usize = 40;
+    const FDT_BEGIN_NODE: u32 = 1;
+    const FDT_END_NODE: u32 = 2;
+    const FDT_PROP: u32 = 3;
+    const FDT_NOP: u32 = 4;
+    const FDT_END: u32 = 9;
+
+    if dtb.len() < FDT_HEADER_LEN || dtb[0..4] != FDT_MAGIC {
+        return false;
+    }
+    let rd_be32 = |off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = dtb.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(bytes))
+    };
+
+    let Some(totalsize) = rd_be32(4).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(off_struct) = rd_be32(8).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(off_strings) = rd_be32(12).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(version) = rd_be32(20) else {
+        return false;
+    };
+    let Some(size_strings) = rd_be32(32).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(size_struct) = rd_be32(36).map(|v| v as usize) else {
+        return false;
+    };
+
+    if version < 16 || totalsize > dtb.len() || totalsize < FDT_HEADER_LEN {
+        return false;
+    }
+    let Some(struct_end) = off_struct.checked_add(size_struct) else {
+        return false;
+    };
+    let Some(strings_end) = off_strings.checked_add(size_strings) else {
+        return false;
+    };
+    if struct_end > totalsize || strings_end > totalsize || !off_struct.is_multiple_of(4) {
+        return false;
+    }
+    let strings = &dtb[off_strings..strings_end];
+
+    let mut pos = off_struct;
+    let mut depth = 0usize;
+    let mut in_chosen = false;
+
+    while pos + 4 <= struct_end {
+        let Some(token) = rd_be32(pos) else {
+            return false;
+        };
+        pos += 4;
+        match token {
+            FDT_BEGIN_NODE => {
+                let Some(rel_nul) = dtb[pos..struct_end].iter().position(|&b| b == 0) else {
+                    return false;
+                };
+                let name = std::str::from_utf8(&dtb[pos..pos + rel_nul]).unwrap_or("");
+                let name_padded = (rel_nul + 1 + 3) & !3;
+                pos = match pos.checked_add(name_padded) {
+                    Some(next) if next <= struct_end => next,
+                    _ => return false,
+                };
+                depth += 1;
+                if depth == 2 && name == "chosen" {
+                    in_chosen = true;
+                }
+            }
+            FDT_END_NODE => {
+                if depth == 0 {
+                    return false;
+                }
+                if depth == 2 {
+                    in_chosen = false;
+                }
+                depth -= 1;
+            }
+            FDT_PROP => {
+                let Some(prop_len) = rd_be32(pos).map(|v| v as usize) else {
+                    return false;
+                };
+                let Some(nameoff) = rd_be32(pos + 4).map(|v| v as usize) else {
+                    return false;
+                };
+                pos += 8;
+                let padded_len = match prop_len.checked_add(3) {
+                    Some(v) => v & !3,
+                    None => return false,
+                };
+                if pos.checked_add(padded_len).is_none_or(|e| e > struct_end) {
+                    return false;
+                }
+                if in_chosen
+                    && depth == 2
+                    && nameoff < strings.len()
+                    && let Some(nul) = strings[nameoff..].iter().position(|&b| b == 0)
+                    && let Ok(found) = std::str::from_utf8(&strings[nameoff..nameoff + nul])
+                    && found == prop_name
+                {
+                    return true;
+                }
+                pos += padded_len;
+            }
+            FDT_NOP => {}
+            FDT_END => break,
+            _ => return false,
+        }
+    }
+    false
 }

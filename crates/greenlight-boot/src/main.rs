@@ -6,13 +6,19 @@
 //!   boot     - Execute the chainload contract (interlocks -> verify -> decrement+fsync -> quiesce -> kexec)
 //!   settle    - Reset anti-bootloop attempt counter once Greenlight OS boots healthy
 //!   skip-once - Arm one-shot skip_next_boot=true to reboot once into stock Mazda (#29)
-//!   pack      - Pack a verified FAT32 `CMUBOOT` tree + `cmu-boot.toml` from build artifacts
+//!   pack         - Pack a verified FAT32 `CMUBOOT` tree + `cmu-boot.toml` from build artifacts
+//!   vault-pack   - Pack `<8 KiB` `GLV1` Wi-Fi/BlueZ/HomeKit/TZ RAM-handoff cache
+//!   vault-unpack - Unpack + optional zero-scrub `GLV1` RAM vault from `0x37ff2000`
 
 use greenlight_boot::manifest::{
     BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, SafetyPolicy,
 };
 use greenlight_boot::pack::{PackOptions, discover_artifacts, pack_boot_dir};
-use greenlight_boot::platform::{PlatformConfig, native_platform};
+use greenlight_boot::platform::{PlatformConfig, native_platform, read_vault_handoff_mem};
+use greenlight_boot::vault::{
+    PHYS_VAULT, VaultBundle, VaultHandoffError, VaultPackSources, VaultUnpackPaths,
+    atomic_write_nofollow, collect_vault_bundle, unpack_bundle_to_roots, zeroize_bytes,
+};
 use greenlight_boot::{
     BootOutcome, DryRunOutcome, dry_run, execute_boot, load_state, request_skip_once, settle_boot,
     verify_all_streaming,
@@ -38,6 +44,8 @@ fn main() -> ExitCode {
         "settle" => cmd_settle(&args[1..]),
         "skip-once" => cmd_skip_once(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
+        "vault-pack" => cmd_vault_pack(&args[1..]),
+        "vault-unpack" => cmd_vault_unpack(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`\n");
             print_usage();
@@ -60,6 +68,8 @@ USAGE:
   greenlight-boot settle    [--boot-dir <DIR>] [--manifest <PATH>]
   greenlight-boot skip-once [--boot-dir <DIR>] [--manifest <PATH>]
   greenlight-boot pack      --out-dir <DIR> [--artifact-dir <DIR>] [PAYLOAD & POLICY OPTIONS]
+  greenlight-boot vault-pack   --out <FILE> [--data-dir <DIR>] [--wifi-psk <FILE>] [--bluez-dir <DIR>] [--carplay-dir <DIR>]
+  greenlight-boot vault-unpack [--phys 0x37ff2000] [--dev <PATH>] [--scrub] [--run-dir <DIR>] [--bluez-dir <DIR>] [--carplay-dir <DIR>]
 
 PLATFORM OPTIONS (dry-run / boot):
   --reverse-gpio <PATH>     Override sysfs Reverse GPIO path (default: /sys/class/gpio/Reverse/value)
@@ -67,16 +77,18 @@ PLATFORM OPTIONS (dry-run / boot):
   --reverse-active-low      Treat GPIO '0' as Reverse engaged (Mazda Gen-1 default)
   --escape-flag <PATH>      Additional flag file path that triggers `hold-back` escape hatch
   --quiesce-mount <PATH>    Mountpoint to remount RO before kexec (default: /tmp/mnt/data_persist)
+  --vault-file <PATH>       Optional pre-packed <8 KiB GLV1 vault cache (default: <boot-dir>/greenlight-vault.bin)
+  --vault-dir <DIR>         Optional GL_DATA directory to pack into <8 KiB GLV1 RAM vault before kexec
 
 PACK OPTIONS:
   --out-dir <DIR>                 Destination FAT32 CMUBOOT directory (required)
-  --artifact-dir <DIR>            Auto-discover oc_kexec*.ko, zImage*, *.dtb, initramfs*.cpio.{{gz,xz}}
+  --artifact-dir <DIR>            Auto-discover oc_kexec*.ko, zImage*, *.dtb, initramfs*.cpio{{,.gz,.xz,.lz4,.zst}}
   --kexec-mode <auto|staged|embedded>
                                   Kexec handoff mode (default: auto -> staged for oc_kexec_jump*.ko)
   --kexec-module <PATH>           Explicit path to oc_kexec*.ko
   --kernel <PATH>                 Explicit path to zImage*
   --dtb <PATH>                    Explicit path to *.dtb
-  --initramfs <PATH>              Explicit path to initramfs*.cpio.{{gz,xz}}
+  --initramfs <PATH>              Explicit path to initramfs*.cpio{{,.gz,.xz,.lz4,.zst}}
   --name <STR>                    Human-readable OS name (default: \"Greenlight OS 0.1.0\")
   --board <STR>                   Target board ID (default: \"mazda-gen1-imx6q\")
   --cmdline <STR>                 Optional kernel cmdline override
@@ -154,6 +166,14 @@ fn parse_common_boot_args(args: &[String], allow_platform: bool, allow_params: b
             "--quiesce-mount" if allow_platform => {
                 let p = PathBuf::from(next_val(args, &mut i, "--quiesce-mount")?);
                 platform_cfg.quiesce_mount_path = p;
+            }
+            "--vault-file" if allow_platform => {
+                let p = PathBuf::from(next_val(args, &mut i, "--vault-file")?);
+                platform_cfg.vault_file = Some(p);
+            }
+            "--vault-dir" if allow_platform => {
+                let p = PathBuf::from(next_val(args, &mut i, "--vault-dir")?);
+                platform_cfg.vault_dir = Some(p);
             }
             "--module-params" if allow_params => {
                 module_params = next_val(args, &mut i, "--module-params")?;
@@ -339,12 +359,14 @@ fn cmd_boot(args: &[String]) -> i32 {
         } => {
             if let Some(st) = staged_summary {
                 println!(
-                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={} staged_phys=0x{:08x} staged_bytes={} fnv1a=0x{:08x} remaining={}/{} boot_count={}",
+                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={} staged_phys=0x{:08x} staged_bytes={} fnv1a=0x{:08x} cached_v2={} inplace={} remaining={}/{} boot_count={}",
                     manifest.name,
                     manifest.kexec_mode,
                     st.phys_addr,
                     st.payload_bytes,
                     st.fnv1a,
+                    usize::from(st.cached_v2),
+                    usize::from(st.in_place_boot),
                     persisted_state.remaining_attempts,
                     persisted_state.max_attempts,
                     persisted_state.boot_count
@@ -572,6 +594,178 @@ fn cmd_pack(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("PACK_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn parse_u64_hex_or_dec(raw: &str) -> Result<u64, String> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hex value `{raw}`"))
+    } else {
+        raw.parse::<u64>()
+            .map_err(|_| format!("invalid integer value `{raw}`"))
+    }
+}
+
+fn cmd_vault_pack(args: &[String]) -> i32 {
+    let mut out_path: Option<PathBuf> = None;
+    let mut sources = VaultPackSources::default();
+    let mut i = 0;
+    while i < args.len() {
+        let res: Result<(), String> = (|| {
+            match args[i].as_str() {
+                "--out" => out_path = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+                "--data-dir" => {
+                    sources.data_dir = Some(PathBuf::from(next_val(args, &mut i, "--data-dir")?));
+                }
+                "--wifi-psk" => {
+                    sources.wifi_psk_file =
+                        Some(PathBuf::from(next_val(args, &mut i, "--wifi-psk")?));
+                }
+                "--bluez-dir" => {
+                    sources.bluez_dir =
+                        Some(PathBuf::from(next_val(args, &mut i, "--bluez-dir")?));
+                }
+                "--carplay-dir" => {
+                    sources.carplay_dir =
+                        Some(PathBuf::from(next_val(args, &mut i, "--carplay-dir")?));
+                }
+                "--timezone" => {
+                    sources.timezone_file =
+                        Some(PathBuf::from(next_val(args, &mut i, "--timezone")?));
+                }
+                "--last-bt-mac" => {
+                    sources.last_bt_mac_file =
+                        Some(PathBuf::from(next_val(args, &mut i, "--last-bt-mac")?));
+                }
+                other => return Err(format!("unknown argument `{other}`")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            eprintln!("error: {e}");
+            return 1;
+        }
+        i += 1;
+    }
+
+    let Some(out_path) = out_path else {
+        eprintln!("error: `vault-pack` requires `--out <FILE>`");
+        return 1;
+    };
+    let bundle = match collect_vault_bundle(&sources) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("VAULT_PACK_FAIL: {e}");
+            return 1;
+        }
+    };
+    let mut encoded = match bundle.encode() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("VAULT_PACK_FAIL: {e}");
+            return 1;
+        }
+    };
+    let byte_len = encoded.len();
+    let entry_count = bundle.entries.len();
+    let write_res = atomic_write_nofollow(&out_path, &encoded, 0o600);
+    zeroize_bytes(&mut encoded);
+    match write_res {
+        Ok(()) => {
+            println!(
+                "VAULT_PACK_OK: out={} bytes={byte_len} entries={entry_count}",
+                out_path.display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("VAULT_PACK_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_vault_unpack(args: &[String]) -> i32 {
+    let mut phys_addr = PHYS_VAULT;
+    let mut dev_path: Option<PathBuf> = None;
+    let mut scrub = false;
+    let mut roots = VaultUnpackPaths::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        let res: Result<(), String> = (|| {
+            match args[i].as_str() {
+                "--phys" => {
+                    let raw = next_val(args, &mut i, "--phys")?;
+                    phys_addr = parse_u64_hex_or_dec(&raw)?;
+                }
+                "--dev" => dev_path = Some(PathBuf::from(next_val(args, &mut i, "--dev")?)),
+                "--scrub" => scrub = true,
+                "--run-dir" => roots.run_dir = PathBuf::from(next_val(args, &mut i, "--run-dir")?),
+                "--bluez-dir" => {
+                    roots.bluez_dir = PathBuf::from(next_val(args, &mut i, "--bluez-dir")?);
+                }
+                "--carplay-dir" => {
+                    roots.carplay_dir = PathBuf::from(next_val(args, &mut i, "--carplay-dir")?);
+                }
+                other => return Err(format!("unknown argument `{other}`")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            eprintln!("error: {e}");
+            return 1;
+        }
+        i += 1;
+    }
+
+    let mut raw = match read_vault_handoff_mem(dev_path.as_deref(), phys_addr, scrub) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("VAULT_UNPACK_FAIL: {e}");
+            return 1;
+        }
+    };
+
+    let decoded = VaultBundle::decode(&raw);
+    zeroize_bytes(&mut raw);
+
+    match decoded {
+        Ok(bundle) => match unpack_bundle_to_roots(&bundle, &roots) {
+            Ok(summary) => {
+                println!(
+                    "VAULT_UNPACKED: entries={} wifi_psk={} bluez_files={} carplay_files={} timezone={} last_bt_mac={} scrubbed={}",
+                    summary.entries,
+                    usize::from(summary.wifi_psk),
+                    summary.bluez_files,
+                    summary.carplay_files,
+                    usize::from(summary.timezone),
+                    usize::from(summary.last_bt_mac),
+                    usize::from(scrub)
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("VAULT_UNPACK_FAIL: {e}");
+                1
+            }
+        },
+        Err(
+            e @ (VaultHandoffError::EmptySlot
+            | VaultHandoffError::InvalidMagic(_)
+            | VaultHandoffError::UnsupportedVersion(_)
+            | VaultHandoffError::CrcMismatch { .. }
+            | VaultHandoffError::Truncated(_)
+            | VaultHandoffError::InvalidEntry(_)
+            | VaultHandoffError::Overflow { .. }),
+        ) => {
+            println!("VAULT_EMPTY: reason={e} scrubbed={}", usize::from(scrub));
+            0
+        }
+        Err(e) => {
+            eprintln!("VAULT_UNPACK_FAIL: {e}");
             1
         }
     }

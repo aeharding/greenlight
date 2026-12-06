@@ -47,7 +47,12 @@ oc_kexec_tramp_start:
 	mov	r3, #'B'
 	str	r3, [r7, #0x40]		/* UTXD */
 
-	/* Copy payload from r4 (0x38000000) to r5 (0x12000000), 32 bytes/iter */
+	/* Skip MMU-off payload copy (0 ms!) when src == dst (in-place 0x38000000 boot
+	 * for Linux 7 kernels with /chosen/greenlight,inplace-zreladdr + cacheable head.S). */
+	cmp	r4, r5
+	beq	3f
+
+	/* Legacy copy payload from r4 (0x38000000) to r5 (0x12000000), 32 bytes/iter */
 	mov	r0, r4
 	mov	r1, r5
 	add	r2, r4, r6

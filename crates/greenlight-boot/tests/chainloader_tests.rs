@@ -3096,3 +3096,815 @@ fn pu_client_quiesce_guard_stops_galcore_and_vpu_clients_and_resumes_on_drop() {
     assert!(empty_state.borrow().continued.is_empty());
     assert!(empty_state.borrow().slept_ms.is_empty());
 }
+
+// ── Milestone #2 Phase 1 (#45): GLK2 Cached Staging, FDT In-Place, & GLV1 Vault ──
+
+/// Build a spec-compliant FDT v17 binary for testing `dtb_has_chosen_property` and `GLK2`.
+fn build_synthetic_fdt_v17(
+    include_inplace_in_chosen: bool,
+    include_inplace_in_other_node: bool,
+    include_inplace_in_chosen_subnode: bool,
+) -> Vec<u8> {
+    const FDT_BEGIN_NODE: u32 = 1;
+    const FDT_END_NODE: u32 = 2;
+    const FDT_PROP: u32 = 3;
+    const FDT_END: u32 = 9;
+
+    let mut strings = Vec::<u8>::new();
+    let mut add_str = |s: &str| -> u32 {
+        let off = strings.len() as u32;
+        strings.extend_from_slice(s.as_bytes());
+        strings.push(0);
+        off
+    };
+    let bootargs_off = add_str("bootargs");
+    let inplace_off = add_str("greenlight,inplace-zreladdr");
+
+    let mut st = Vec::<u8>::new();
+    let push_be32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_be_bytes());
+    let push_begin = |v: &mut Vec<u8>, name: &str| {
+        push_be32(v, FDT_BEGIN_NODE);
+        v.extend_from_slice(name.as_bytes());
+        v.push(0);
+        while !v.len().is_multiple_of(4) {
+            v.push(0);
+        }
+    };
+    let push_prop = |v: &mut Vec<u8>, nameoff: u32, data: &[u8]| {
+        push_be32(v, FDT_PROP);
+        push_be32(v, data.len() as u32);
+        push_be32(v, nameoff);
+        v.extend_from_slice(data);
+        while !v.len().is_multiple_of(4) {
+            v.push(0);
+        }
+    };
+
+    // Root node "/"
+    push_begin(&mut st, "");
+    // Sibling node "/other"
+    push_begin(&mut st, "other");
+    if include_inplace_in_other_node {
+        push_prop(&mut st, inplace_off, &[]);
+    }
+    push_be32(&mut st, FDT_END_NODE);
+
+    // "/chosen"
+    push_begin(&mut st, "chosen");
+    push_prop(&mut st, bootargs_off, b"console=ttymxc1,115200\0");
+    if include_inplace_in_chosen {
+        push_prop(&mut st, inplace_off, &[]);
+    }
+    if include_inplace_in_chosen_subnode {
+        push_begin(&mut st, "sub");
+        push_prop(&mut st, inplace_off, &[]);
+        push_be32(&mut st, FDT_END_NODE);
+    }
+    push_be32(&mut st, FDT_END_NODE);
+
+    // End root + FDT_END
+    push_be32(&mut st, FDT_END_NODE);
+    push_be32(&mut st, FDT_END);
+
+    // Empty memreserve terminator (16 bytes of 0) right after 40-byte header
+    let off_mem_rsvmap: u32 = 40;
+    let off_struct: u32 = 40 + 16;
+    let size_struct: u32 = st.len() as u32;
+    let off_strings: u32 = off_struct + size_struct;
+    let size_strings: u32 = strings.len() as u32;
+    let totalsize: u32 = off_strings + size_strings;
+
+    let mut fdt = Vec::with_capacity(totalsize as usize);
+    fdt.extend_from_slice(&FDT_MAGIC);
+    push_be32(&mut fdt, totalsize);
+    push_be32(&mut fdt, off_struct);
+    push_be32(&mut fdt, off_strings);
+    push_be32(&mut fdt, off_mem_rsvmap);
+    push_be32(&mut fdt, 17); // version
+    push_be32(&mut fdt, 16); // last_comp_version
+    push_be32(&mut fdt, 0); // boot_cpuid_phys
+    push_be32(&mut fdt, size_strings);
+    push_be32(&mut fdt, size_struct);
+    fdt.extend_from_slice(&[0u8; 16]); // memreserve terminator
+    fdt.extend_from_slice(&st);
+    fdt.extend_from_slice(&strings);
+    fdt
+}
+
+fn synthetic_glk2_jump_module_bytes(tag: &[u8]) -> Vec<u8> {
+    let mut v = synthetic_kexec_bytes(tag);
+    v.extend_from_slice(greenlight_boot::GLKX_V2_ABI_MARKER);
+    v
+}
+
+fn encode_glp1_frame(json: &str, schema: u32, gen_num: u64, ts: u64) -> Vec<u8> {
+    let body = json.as_bytes();
+    let canonical = format!("GLP1 schema={schema} gen={gen_num} ts={ts} len={}\n", body.len());
+    let mut crc_buf = Vec::with_capacity(canonical.len() + body.len());
+    crc_buf.extend_from_slice(canonical.as_bytes());
+    crc_buf.extend_from_slice(body);
+    let crc = greenlight_boot::crc32_ieee(&crc_buf);
+    let mut out = format!(
+        "GLP1 crc32={crc:08x} schema={schema} gen={gen_num} ts={ts} len={}\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn b64_encode_test(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+#[test]
+fn dtb_chosen_property_walker_handles_valid_missing_wrong_node_and_malformed_fdt() {
+    use greenlight_boot::{DTB_INPLACE_ZRELADDR_PROP, dtb_has_chosen_property};
+
+    let with_chosen = build_synthetic_fdt_v17(true, false, false);
+    assert!(dtb_has_chosen_property(&with_chosen, DTB_INPLACE_ZRELADDR_PROP));
+    assert!(dtb_has_chosen_property(&with_chosen, "bootargs"));
+    assert!(!dtb_has_chosen_property(&with_chosen, "nonexistent,prop"));
+
+    let missing = build_synthetic_fdt_v17(false, false, false);
+    assert!(!dtb_has_chosen_property(&missing, DTB_INPLACE_ZRELADDR_PROP));
+
+    // Must NOT match property placed on a sibling node (/other) or deeper subnode (/chosen/sub)!
+    let wrong_node = build_synthetic_fdt_v17(false, true, false);
+    assert!(!dtb_has_chosen_property(&wrong_node, DTB_INPLACE_ZRELADDR_PROP));
+
+    let subnode_only = build_synthetic_fdt_v17(false, false, true);
+    assert!(!dtb_has_chosen_property(&subnode_only, DTB_INPLACE_ZRELADDR_PROP));
+
+    // Malformed / truncated / garbage DTBs must fail closed (false, never panic).
+    assert!(!dtb_has_chosen_property(&[], DTB_INPLACE_ZRELADDR_PROP));
+    assert!(!dtb_has_chosen_property(&with_chosen[..20], DTB_INPLACE_ZRELADDR_PROP));
+    assert!(!dtb_has_chosen_property(&with_chosen[..with_chosen.len() - 5], DTB_INPLACE_ZRELADDR_PROP));
+    let mut bad_magic = with_chosen.clone();
+    bad_magic[0] = 0x00;
+    assert!(!dtb_has_chosen_property(&bad_magic, DTB_INPLACE_ZRELADDR_PROP));
+}
+
+#[test]
+fn glk2_cached_staging_end_to_end_inplace_and_legacy_v1_fallback() {
+    use greenlight_boot::{
+        Fnv1a32Words, GLK2_MAGIC, GLKX_FLAG_INPLACE_BOOT, compute_glk2_header_check,
+        module_supports_glk2_cached,
+    };
+
+    // Build a realistic zImage with a stale appended DTB that MUST be spliced out!
+    let mut pure_zimage = synthetic_zimage_bytes(b"GLK2-ZIMAGE-7.3.7-");
+    let zsz = pure_zimage.len() as u32;
+    pure_zimage[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+    pure_zimage[0x2c..0x30].copy_from_slice(&zsz.to_le_bytes());
+    let mut kernel_with_stale_dtb = pure_zimage.clone();
+    kernel_with_stale_dtb.extend_from_slice(&synthetic_dtb_bytes(b"STALE-OLD-DTB"));
+
+    let dtb_inplace = build_synthetic_fdt_v17(true, false, false);
+    let dtb_legacy = build_synthetic_fdt_v17(false, false, false);
+    let initramfs = synthetic_initramfs_bytes(b"GLK2-INITRAMFS");
+
+    let ko_v2 = synthetic_glk2_jump_module_bytes(b"OC-KEXEC-JUMP-V2-");
+    let ko_v1 = synthetic_kexec_bytes(b"OC-KEXEC-JUMP-V1-LEGACY");
+    assert!(module_supports_glk2_cached(&ko_v2));
+    assert!(!module_supports_glk2_cached(&ko_v1));
+
+    // Compute independent expected FNV-1a over pure_zimage || dtb_inplace || zero_pad(32B)
+    let mut expected_buf = pure_zimage.clone();
+    expected_buf.extend_from_slice(&dtb_inplace);
+    let aligned_len = align_up_32(expected_buf.len()).unwrap();
+    expected_buf.resize(aligned_len, 0);
+    let mut expected_fnv = Fnv1a32Words::new();
+    for chunk in expected_buf.as_chunks::<4>().0 {
+        expected_fnv.update_word(u32::from_le_bytes(*chunk));
+    }
+    let expected_fnv = expected_fnv.finalize();
+
+    // Case 1: v2 GLK2 module + FDT with /chosen/greenlight,inplace-zreladdr -> cached_v2=true, inplace=true!
+    let run_case = |prefix: &str, ko: &[u8], dtb: &[u8]| -> (BootOutcome, MockPlatform) {
+        let out_dir = TempDir::new(prefix);
+        let src_dir = TempDir::new(&format!("{prefix}-src"));
+        let ko_path = src_dir.path().join("oc_kexec_jump.ko");
+        let k_path = src_dir.path().join("zImage-7.3.7-greenlight");
+        let d_path = src_dir.path().join("imx6q-mazda-cmu.dtb");
+        let i_path = src_dir.path().join("initramfs.cpio");
+        fs::write(&ko_path, ko).unwrap();
+        fs::write(&k_path, &kernel_with_stale_dtb).unwrap();
+        fs::write(&d_path, dtb).unwrap();
+        fs::write(&i_path, &initramfs).unwrap();
+
+        let packed = pack_boot_dir(&PackOptions {
+            out_dir: out_dir.path().to_path_buf(),
+            name: "Greenlight OS v1.1".to_string(),
+            board: "mazda-gen1-imx6q".to_string(),
+            cmdline: None,
+            kexec_mode: Some(KexecMode::Staged),
+            safety: SafetyPolicy::default(),
+            kexec_module_src: ko_path,
+            kernel_src: k_path,
+            dtb_src: d_path,
+            initramfs_src: i_path,
+            boot_subdir: "boot".to_string(),
+            in_place: false,
+        })
+        .unwrap();
+
+        let mut plat = MockPlatform::default();
+        let outcome = execute_boot(out_dir.path(), &packed.manifest_path, "", &mut plat);
+        (outcome, plat)
+    };
+
+    let (out1, plat1) = run_case("glk2-inplace", &ko_v2, &dtb_inplace);
+    let summary1 = match out1 {
+        BootOutcome::Chainloaded { staged_summary: Some(s), .. } => s,
+        other => panic!("expected Chainloaded with StagedSummary, got {other:?}"),
+    };
+    assert!(summary1.cached_v2);
+    assert!(summary1.in_place_boot);
+    assert!(summary1.replaced_embedded_dtb);
+    assert_eq!(summary1.fnv1a, expected_fnv);
+    assert_eq!(summary1.payload_bytes, pure_zimage.len() + dtb_inplace.len());
+    assert!(
+        plat1.v2_payload_live_at_kexec,
+        "pinned GLK2 userspace payload MUST remain alive across SYS_init_module!"
+    );
+    assert!(plat1.events.iter().any(|e| matches!(
+        e,
+        PlatformEvent::StageKernelCachedV2 {
+            in_place_boot: true,
+            ..
+        }
+    )));
+    let hdr1 = plat1.mock_ddr3.as_ref().unwrap().header_v2();
+    assert_eq!(hdr1[0], GLK2_MAGIC);
+    assert_eq!(hdr1[1], summary1.payload_bytes as u32);
+    assert_eq!(hdr1[2], expected_fnv);
+    assert_eq!(hdr1[3], ZIMAGE_MAGIC);
+    assert_ne!(hdr1[4], 0);
+    assert_eq!(hdr1[5], GLKX_FLAG_INPLACE_BOOT);
+    assert_eq!(hdr1[6], std::process::id());
+    assert_eq!(
+        hdr1[7],
+        compute_glk2_header_check([hdr1[0], hdr1[1], hdr1[2], hdr1[3], hdr1[4], hdr1[5], hdr1[6]])
+    );
+    // Exact spliced payload bytes live in pinned userspace buffer!
+    assert_eq!(
+        plat1.mock_pinned_v2_payload.as_ref().unwrap().as_bytes(),
+        expected_buf.as_slice()
+    );
+
+    // Case 2: v2 GLK2 module + older DTB without greenlight,inplace-zreladdr -> cached_v2=true, inplace=false!
+    let (out2, plat2) = run_case("glk2-no-inplace", &ko_v2, &dtb_legacy);
+    let summary2 = match out2 {
+        BootOutcome::Chainloaded { staged_summary: Some(s), .. } => s,
+        other => panic!("expected Chainloaded, got {other:?}"),
+    };
+    assert!(summary2.cached_v2);
+    assert!(!summary2.in_place_boot);
+    let hdr2 = plat2.mock_ddr3.as_ref().unwrap().header_v2();
+    assert_eq!(hdr2[0], GLK2_MAGIC);
+    assert_eq!(hdr2[5], 0, "GLKX_FLAG_INPLACE_BOOT must NOT be set on legacy DTB");
+
+    // Case 3: legacy v1 oc_kexec_jump.ko (lacking glkx_abi=v2_cached\0) -> automatic v1 GLKX fallback!
+    let (out3, plat3) = run_case("glk1-fallback", &ko_v1, &dtb_inplace);
+    let summary3 = match out3 {
+        BootOutcome::Chainloaded { staged_summary: Some(s), .. } => s,
+        other => panic!("expected Chainloaded, got {other:?}"),
+    };
+    assert!(!summary3.cached_v2);
+    assert!(!summary3.in_place_boot);
+    assert_eq!(plat3.mock_ddr3.as_ref().unwrap().header()[0], GLKX_MAGIC);
+    assert!(plat3.events.iter().any(|e| matches!(e, PlatformEvent::StageKernelToRam { .. })));
+    assert!(!plat3.events.iter().any(|e| matches!(e, PlatformEvent::StageKernelCachedV2 { .. })));
+}
+
+#[test]
+fn glk2_cached_staging_rollback_clears_header_unpins_payload_and_scrubs_vault() {
+    use greenlight_boot::{DEFAULT_VAULT_CACHE_FILENAME, VaultBundle, VaultEntry, VaultEntryKind};
+
+    let make_boot_dir = |prefix: &str| -> (TempDir, PathBuf) {
+        let out_dir = TempDir::new(prefix);
+        let src_dir = TempDir::new(&format!("{prefix}-src"));
+        let ko_path = src_dir.path().join("oc_kexec_jump.ko");
+        let k_path = src_dir.path().join("zImage-7.3.7-greenlight");
+        let d_path = src_dir.path().join("imx6q-mazda-cmu.dtb");
+        let i_path = src_dir.path().join("initramfs.cpio");
+        fs::write(&ko_path, synthetic_glk2_jump_module_bytes(b"GLK2-ROLLBACK")).unwrap();
+        fs::write(&k_path, synthetic_zimage_bytes(b"GLK2-ROLLBACK-K")).unwrap();
+        fs::write(&d_path, build_synthetic_fdt_v17(true, false, false)).unwrap();
+        fs::write(&i_path, synthetic_initramfs_bytes(b"GLK2-ROLLBACK-I")).unwrap();
+
+        let packed = pack_boot_dir(&PackOptions {
+            out_dir: out_dir.path().to_path_buf(),
+            name: "Greenlight Rollback".to_string(),
+            board: "mazda-gen1-imx6q".to_string(),
+            cmdline: None,
+            kexec_mode: Some(KexecMode::Staged),
+            safety: SafetyPolicy::default(),
+            kexec_module_src: ko_path,
+            kernel_src: k_path,
+            dtb_src: d_path,
+            initramfs_src: i_path,
+            boot_subdir: "boot".to_string(),
+            in_place: false,
+        })
+        .unwrap();
+
+        let vault = VaultBundle {
+            entries: vec![VaultEntry {
+                kind: VaultEntryKind::WiFiPsk,
+                mode: 0o600,
+                rel_path: String::new(),
+                data: b"GreenlightSecret1234!".to_vec(),
+            }],
+        };
+        fs::write(
+            out_dir.path().join(DEFAULT_VAULT_CACHE_FILENAME),
+            vault.encode().unwrap(),
+        )
+        .unwrap();
+        (out_dir, packed.manifest_path)
+    };
+
+    // 1. Late Reverse right after GLK2 staging & vault staging (Step 6b)
+    let (dir1, man1) = make_boot_dir("glk2-late-rev");
+    let mut plat1 = MockPlatform {
+        reverse_sequence: VecDeque::from([Ok(false), Ok(false), Ok(true)]),
+        ..MockPlatform::default()
+    };
+    let res1 = execute_boot(dir1.path(), &man1, "", &mut plat1);
+    assert!(matches!(
+        res1,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::ReverseEngaged
+        }
+    ));
+    assert_eq!(plat1.mock_ddr3.as_ref().unwrap().header_v2(), [0u32; 8]);
+    assert!(plat1.mock_pinned_v2_payload.is_none());
+    assert!(plat1.mock_vault_blob.is_none());
+    assert!(plat1.events.contains(&PlatformEvent::ClearStagedVault));
+    assert!(plat1.events.contains(&PlatformEvent::ClearStagedKernel));
+    assert!(plat1.events.contains(&PlatformEvent::RestoreStorage));
+
+    // 2. SYS_init_module failure at Step 7
+    let (dir2, man2) = make_boot_dir("glk2-kexec-err");
+    let mut plat2 = MockPlatform {
+        kexec_result: Err(PlatformError::KexecFailed("simulated EFAULT".to_string())),
+        ..MockPlatform::default()
+    };
+    let res2 = execute_boot(dir2.path(), &man2, "", &mut plat2);
+    assert!(matches!(
+        res2,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::KexecFailed(_)
+        }
+    ));
+    assert!(plat2.v2_payload_live_at_kexec);
+    assert_eq!(plat2.mock_ddr3.as_ref().unwrap().header_v2(), [0u32; 8]);
+    assert!(plat2.mock_pinned_v2_payload.is_none());
+    assert!(plat2.mock_vault_blob.is_none());
+    assert!(plat2.events.contains(&PlatformEvent::ClearStagedVault));
+    assert!(plat2.events.contains(&PlatformEvent::ClearStagedKernel));
+    assert!(plat2.events.contains(&PlatformEvent::RestoreStorage));
+}
+
+#[test]
+fn vault_glv1_roundtrip_crc_tamper_overflow_and_path_traversal() {
+    use greenlight_boot::{
+        MAX_VAULT_HANDOFF_BYTES, VaultBundle, VaultEntry, VaultEntryKind, VaultHandoffError,
+    };
+
+    let bundle = VaultBundle {
+        entries: vec![
+            VaultEntry {
+                kind: VaultEntryKind::WiFiPsk,
+                mode: 0o600,
+                rel_path: String::new(),
+                data: b"MazdaCarPlayPSK2026!".to_vec(),
+            },
+            VaultEntry {
+                kind: VaultEntryKind::Timezone,
+                mode: 0o644,
+                rel_path: String::new(),
+                data: b"CST6CDT,M3.2.0,M11.1.0".to_vec(),
+            },
+            VaultEntry {
+                kind: VaultEntryKind::LastBtMac,
+                mode: 0o644,
+                rel_path: String::new(),
+                data: b"AA:BB:CC:DD:EE:FF".to_vec(),
+            },
+            VaultEntry {
+                kind: VaultEntryKind::BluezFile,
+                mode: 0o600,
+                rel_path: "11:22:33:44:55:66/AA:BB:CC:DD:EE:FF/info".to_string(),
+                data: b"[LinkKey]\nKey=0123456789ABCDEF0123456789ABCDEF\n".to_vec(),
+            },
+            VaultEntry {
+                kind: VaultEntryKind::CarPlayHomeKitFile,
+                mode: 0o600,
+                rel_path: "pairings/controller-1.bin".to_string(),
+                data: vec![0x42; 64],
+            },
+        ],
+    };
+
+    let wire = bundle.encode().expect("valid bundle encodes within 8 KiB");
+    assert!(wire.len() <= MAX_VAULT_HANDOFF_BYTES);
+
+    // Padded 8 KiB RAM slot round-trips identically
+    let mut slot = vec![0u8; MAX_VAULT_HANDOFF_BYTES];
+    slot[..wire.len()].copy_from_slice(&wire);
+    let decoded = VaultBundle::decode(&slot).expect("decode valid GLV1 slot");
+    assert_eq!(decoded.entries.len(), 5);
+    assert_eq!(decoded.entries[0].data, b"MazdaCarPlayPSK2026!");
+    assert_eq!(decoded.entries[3].rel_path, "11:22:33:44:55:66/AA:BB:CC:DD:EE:FF/info");
+
+    // Empty all-zero slot -> EmptySlot
+    assert!(matches!(
+        VaultBundle::decode(&[0u8; MAX_VAULT_HANDOFF_BYTES]),
+        Err(VaultHandoffError::EmptySlot)
+    ));
+
+    // Single-bit flip in payload -> CrcMismatch
+    let mut flipped = wire.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0x01;
+    assert!(matches!(
+        VaultBundle::decode(&flipped),
+        Err(VaultHandoffError::CrcMismatch { .. })
+    ));
+
+    // Bad magic -> InvalidMagic
+    let mut bad_magic = wire.clone();
+    bad_magic[0] = b'X';
+    assert!(matches!(
+        VaultBundle::decode(&bad_magic),
+        Err(VaultHandoffError::InvalidMagic(_))
+    ));
+
+    // Bad version -> UnsupportedVersion
+    let mut bad_ver = wire.clone();
+    bad_ver[4] = 99;
+    assert!(matches!(
+        VaultBundle::decode(&bad_ver),
+        Err(VaultHandoffError::UnsupportedVersion(99))
+    ));
+
+    // >8 KiB overflow rejected cleanly
+    let huge = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::CarPlayHomeKitFile,
+            mode: 0o600,
+            rel_path: "huge.bin".to_string(),
+            data: vec![0xaa; MAX_VAULT_HANDOFF_BYTES],
+        }],
+    };
+    assert!(matches!(huge.encode(), Err(VaultHandoffError::Overflow { .. })));
+
+    // Path traversal & invalid PSK/MAC rejected
+    for bad_path in ["../escape", "/etc/passwd", "a/../b", ""] {
+        let bad = VaultBundle {
+            entries: vec![VaultEntry {
+                kind: VaultEntryKind::BluezFile,
+                mode: 0o600,
+                rel_path: bad_path.to_string(),
+                data: b"x".to_vec(),
+            }],
+        };
+        assert!(
+            matches!(bad.encode(), Err(VaultHandoffError::InvalidEntry(_))),
+            "bad path {bad_path:?} MUST be rejected"
+        );
+    }
+    let bad_psk = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::WiFiPsk,
+            mode: 0o600,
+            rel_path: String::new(),
+            data: b"short".to_vec(),
+        }],
+    };
+    assert!(matches!(bad_psk.encode(), Err(VaultHandoffError::InvalidEntry(_))));
+    let bad_mac = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::LastBtMac,
+            mode: 0o644,
+            rel_path: String::new(),
+            data: b"not-a-mac".to_vec(),
+        }],
+    };
+    assert!(matches!(bad_mac.encode(), Err(VaultHandoffError::InvalidEntry(_))));
+}
+
+#[cfg(unix)]
+#[test]
+fn vault_collect_from_gl_data_glp1_with_bak_fallback_and_cli_pack_unpack_scrub_e2e() {
+    use greenlight_boot::{MAX_VAULT_HANDOFF_BYTES, crc32_ieee, write_vault_handoff_mem};
+    use std::os::unix::fs::PermissionsExt;
+
+    let work = TempDir::new("vault-cli-e2e");
+    let data_dir = work.path().join("gl-data/greenlight-data");
+    let vaults_dir = data_dir.join("vaults");
+    fs::create_dir_all(&vaults_dir).unwrap();
+
+    // 1. settings.glp with timezone
+    let settings_json = r#"{"schema_version":1,"timezone":"CST6CDT,M3.2.0,M11.1.0","theme":"dark"}"#;
+    fs::write(
+        data_dir.join("settings.glp"),
+        encode_glp1_frame(settings_json, 1, 2, 1765000000),
+    )
+    .unwrap();
+
+    // 2. carplay_pairings.glp with wifi_wpa2_passphrase & bt_mac
+    let pairings_json = r#"{"wifi_wpa2_passphrase":"GreenlightFastBoot2026!","devices":[{"bt_mac":"aa:bb:cc:dd:ee:ff"}]}"#;
+    fs::write(
+        data_dir.join("carplay_pairings.glp"),
+        encode_glp1_frame(pairings_json, 1, 3, 1765000001),
+    )
+    .unwrap();
+
+    // 3. vaults/bluez.vault CORRUPTED primary -> MUST recover seamlessly from bluez.vault.bak!
+    let bz_bytes = b"[General]\nName=iPhone 17\n[LinkKey]\nKey=AABBCCDDEEFF00112233445566778899\n";
+    let bz_crc = crc32_ieee(bz_bytes);
+    let bz_json = format!(
+        r#"{{"vault_name":"bluez","content_crc32":0,"total_raw_bytes":{},"files":[{{"rel_path":"11:22:33:44:55:66/AA:BB:CC:DD:EE:FF/info","mode":384,"size_bytes":{},"crc32":{},"data_b64":"{}"}}]}}"#,
+        bz_bytes.len(),
+        bz_bytes.len(),
+        bz_crc,
+        b64_encode_test(bz_bytes)
+    );
+    fs::write(vaults_dir.join("bluez.vault"), b"CORRUPT-PRIMARY-TORN-WRITE").unwrap();
+    fs::write(
+        vaults_dir.join("bluez.vault.bak"),
+        encode_glp1_frame(&bz_json, 1, 4, 1765000002),
+    )
+    .unwrap();
+
+    // 4. vaults/carplay-homekit.vault
+    let hk_bytes = b"homekit-ltpk-ed25519-secret-material";
+    let hk_crc = crc32_ieee(hk_bytes);
+    let hk_json = format!(
+        r#"{{"vault_name":"carplay-homekit","content_crc32":0,"total_raw_bytes":{},"files":[{{"rel_path":"accessory.key","mode":384,"size_bytes":{},"crc32":{},"data_b64":"{}"}}]}}"#,
+        hk_bytes.len(),
+        hk_bytes.len(),
+        hk_crc,
+        b64_encode_test(hk_bytes)
+    );
+    fs::write(
+        vaults_dir.join("carplay-homekit.vault"),
+        encode_glp1_frame(&hk_json, 1, 5, 1765000003),
+    )
+    .unwrap();
+
+    // 5. Run real CLI `greenlight-boot vault-pack --data-dir ... --out ...`
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let vault_out = work.path().join("cmuboot/greenlight-vault.bin");
+    fs::create_dir_all(vault_out.parent().unwrap()).unwrap();
+    let pack_out = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            work.path().join("gl-data").to_str().unwrap(),
+            "--out",
+            vault_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run vault-pack");
+    assert!(
+        pack_out.status.success(),
+        "vault-pack failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pack_out.stdout),
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let pack_stdout = String::from_utf8_lossy(&pack_out.stdout);
+    assert!(pack_stdout.contains("VAULT_PACK_OK:"));
+    assert!(pack_stdout.contains("entries=5"));
+    let blob = fs::read(&vault_out).unwrap();
+    assert!(blob.len() <= MAX_VAULT_HANDOFF_BYTES);
+    assert_eq!(fs::metadata(&vault_out).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // 6. Stage blob into 8 KiB backing file (simulating physical DDR3 0x37ff2000)
+    let backing = work.path().join("ddr3-vault.bin");
+    fs::write(&backing, vec![0u8; MAX_VAULT_HANDOFF_BYTES]).unwrap();
+    write_vault_handoff_mem(&backing, 0, Some(&blob)).unwrap();
+
+    // 7. Run real CLI `greenlight-boot vault-unpack --dev <backing> --phys 0 --scrub ...`
+    let run_dir = work.path().join("run-greenlight");
+    let bluez_dir = work.path().join("var-lib-bluetooth");
+    let carplay_dir = work.path().join("var-lib-carplay");
+    let unpack_out = Command::new(bin)
+        .args([
+            "vault-unpack",
+            "--dev",
+            backing.to_str().unwrap(),
+            "--phys",
+            "0x0",
+            "--scrub",
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--bluez-dir",
+            bluez_dir.to_str().unwrap(),
+            "--carplay-dir",
+            carplay_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run vault-unpack");
+    assert!(
+        unpack_out.status.success(),
+        "vault-unpack failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&unpack_out.stdout),
+        String::from_utf8_lossy(&unpack_out.stderr)
+    );
+    let unpack_stdout = String::from_utf8_lossy(&unpack_out.stdout);
+    assert!(unpack_stdout.contains("VAULT_UNPACKED: entries=5 wifi_psk=1 bluez_files=1 carplay_files=1 timezone=1 last_bt_mac=1 scrubbed=1"));
+
+    // Verify all unpacked files, permissions, marker, and dual last-bt-mac paths!
+    assert_eq!(
+        fs::read_to_string(run_dir.join("wifi-psk")).unwrap(),
+        "GreenlightFastBoot2026!\n"
+    );
+    assert_eq!(
+        fs::metadata(run_dir.join("wifi-psk")).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read_to_string(run_dir.join("timezone")).unwrap(),
+        "CST6CDT,M3.2.0,M11.1.0\n"
+    );
+    assert_eq!(
+        fs::read_to_string(run_dir.join("last-bt-mac")).unwrap(),
+        "AA:BB:CC:DD:EE:FF\n"
+    );
+    assert_eq!(
+        fs::read_to_string(carplay_dir.join("bt-last.txt")).unwrap(),
+        "AA:BB:CC:DD:EE:FF\n"
+    );
+    assert!(run_dir.join("vault-unpacked").exists());
+    let bz_restored = bluez_dir.join("11:22:33:44:55:66/AA:BB:CC:DD:EE:FF/info");
+    assert_eq!(fs::read(&bz_restored).unwrap(), bz_bytes);
+    assert_eq!(fs::metadata(&bz_restored).unwrap().permissions().mode() & 0o777, 0o600);
+    let hk_restored = carplay_dir.join("accessory.key");
+    assert_eq!(fs::read(&hk_restored).unwrap(), hk_bytes);
+    assert_eq!(fs::metadata(&hk_restored).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // Backing RAM slot MUST be 100% zero-scrubbed!
+    assert!(
+        fs::read(&backing).unwrap().iter().all(|&b| b == 0),
+        "vault RAM slot MUST be zero-scrubbed after --scrub!"
+    );
+
+    // 8. Re-running vault-unpack on now-empty slot MUST print VAULT_EMPTY and exit 0!
+    let empty_out = Command::new(bin)
+        .args([
+            "vault-unpack",
+            "--dev",
+            backing.to_str().unwrap(),
+            "--phys",
+            "0",
+            "--scrub",
+            "--run-dir",
+            work.path().join("run-empty").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run vault-unpack on empty slot");
+    assert!(empty_out.status.success());
+    assert!(String::from_utf8_lossy(&empty_out.stdout).contains("VAULT_EMPTY:"));
+
+    // 9. Corrupt slot -> VAULT_EMPTY + exit 0 + slot scrubbed to zeros!
+    let mut corrupt = vec![0xdeu8; MAX_VAULT_HANDOFF_BYTES];
+    corrupt[0..4].copy_from_slice(b"GLV1");
+    fs::write(&backing, &corrupt).unwrap();
+    let corrupt_out = Command::new(bin)
+        .args([
+            "vault-unpack",
+            "--dev",
+            backing.to_str().unwrap(),
+            "--phys",
+            "0",
+            "--scrub",
+            "--run-dir",
+            work.path().join("run-corrupt").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run vault-unpack on corrupt slot");
+    assert!(corrupt_out.status.success());
+    assert!(String::from_utf8_lossy(&corrupt_out.stdout).contains("VAULT_EMPTY:"));
+    assert!(fs::read(&backing).unwrap().iter().all(|&b| b == 0));
+}
+
+#[test]
+fn discover_artifacts_supports_uncompressed_cpio_and_lz4_initramfs() {
+    // 1. Raw uncompressed `.cpio` preferred even when legacy `.cpio.gz` is present alongside it
+    let d1 = TempDir::new("discover-raw-cpio");
+    fs::write(d1.path().join("oc_kexec_jump.ko"), b"ko").unwrap();
+    fs::write(d1.path().join("zImage-7.3.7-greenlight"), b"z").unwrap();
+    fs::write(d1.path().join("imx6q-mazda-cmu.dtb"), b"dtb").unwrap();
+    fs::write(d1.path().join("initramfs-mazda.cpio"), b"cpio").unwrap();
+    fs::write(d1.path().join("initramfs-mazda.cpio.gz"), b"gz").unwrap();
+
+    let found1 = discover_artifacts(d1.path(), None, None, None, None).unwrap();
+    assert_eq!(
+        found1.initramfs.file_name().and_then(|n| n.to_str()),
+        Some("initramfs-mazda.cpio")
+    );
+
+    // 2. `.cpio.lz4` auto-discovered cleanly when it's the sole initramfs
+    let d2 = TempDir::new("discover-lz4-cpio");
+    fs::write(d2.path().join("oc_kexec_jump.ko"), b"ko").unwrap();
+    fs::write(d2.path().join("zImage-7.3.7-greenlight"), b"z").unwrap();
+    fs::write(d2.path().join("imx6q-mazda-cmu.dtb"), b"dtb").unwrap();
+    fs::write(d2.path().join("initramfs-mazda.cpio.lz4"), b"lz4").unwrap();
+
+    let found2 = discover_artifacts(d2.path(), None, None, None, None).unwrap();
+    assert_eq!(
+        found2.initramfs.file_name().and_then(|n| n.to_str()),
+        Some("initramfs-mazda.cpio.lz4")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn vault_handoff_mem_rejects_unaligned_symlink_and_oversized_inputs() {
+    use greenlight_boot::{MAX_VAULT_HANDOFF_BYTES, read_vault_handoff_mem, write_vault_handoff_mem};
+    use std::os::unix::fs::symlink;
+
+    let d = TempDir::new("vault-mem-safety");
+    let backing = d.path().join("mem.bin");
+    fs::write(&backing, vec![0u8; MAX_VAULT_HANDOFF_BYTES]).unwrap();
+
+    // Unaligned offset rejected
+    assert!(write_vault_handoff_mem(&backing, 128, None).is_err());
+    assert!(read_vault_handoff_mem(Some(&backing), 128, false).is_err());
+
+    // Oversized blob rejected
+    let too_big = vec![0u8; MAX_VAULT_HANDOFF_BYTES + 1];
+    assert!(write_vault_handoff_mem(&backing, 0, Some(&too_big)).is_err());
+
+    // Symlink target rejected (O_NOFOLLOW)
+    let link = d.path().join("mem-link");
+    symlink(&backing, &link).unwrap();
+    assert!(write_vault_handoff_mem(&link, 0, None).is_err());
+    assert!(read_vault_handoff_mem(Some(&link), 0, false).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_platform_stage_vault_and_clear_scrubs_backing_mem_cleanly() {
+    use greenlight_boot::{
+        ChainloadPlatform, DEFAULT_VAULT_CACHE_FILENAME, MAX_VAULT_HANDOFF_BYTES, PlatformConfig,
+        VaultBundle, VaultEntry, VaultEntryKind, platform::LinuxPlatform, read_vault_handoff_mem,
+    };
+
+    let d = TempDir::new("linux-plat-vault");
+    let backing = d.path().join("ddr3-vault.bin");
+    fs::write(&backing, vec![0u8; MAX_VAULT_HANDOFF_BYTES]).unwrap();
+
+    let bundle = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::WiFiPsk,
+            mode: 0o600,
+            rel_path: String::new(),
+            data: b"LinuxPlatformVaultTest2026".to_vec(),
+        }],
+    };
+    let wire = bundle.encode().unwrap();
+    fs::write(d.path().join(DEFAULT_VAULT_CACHE_FILENAME), &wire).unwrap();
+
+    let mut plat = LinuxPlatform::new(PlatformConfig {
+        dev_mem_path: backing.clone(),
+        vault_phys_offset: 0,
+        ..PlatformConfig::default()
+    });
+
+    let staged_len = plat.stage_vault_for_boot(d.path()).expect("stage vault");
+    assert_eq!(staged_len, wire.len());
+    let raw = read_vault_handoff_mem(Some(&backing), 0, false).unwrap();
+    let decoded = VaultBundle::decode(&raw).expect("decode staged vault");
+    assert_eq!(decoded.entries.len(), 1);
+    assert_eq!(decoded.entries[0].data, b"LinuxPlatformVaultTest2026");
+
+    plat.clear_staged_vault().expect("scrub vault");
+    assert!(fs::read(&backing).unwrap().iter().all(|&b| b == 0));
+}

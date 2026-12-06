@@ -16,6 +16,7 @@ pub mod platform;
 pub mod sha256;
 pub mod stager;
 pub mod state;
+pub mod vault;
 pub mod verify;
 
 pub use engine::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
@@ -28,21 +29,31 @@ pub use pack::{
 };
 pub use platform::{
     ChainloadPlatform, KexecRequest, MockPlatform, PlatformConfig, PlatformError, PlatformEvent,
-    PreloadedStagePayload, StageRequest,
+    PreloadedStagePayload, StageRequest, read_vault_handoff_mem, write_vault_handoff_mem,
 };
 pub use sha256::{Digest, DigestParseError, Sha256};
 pub use stager::{
-    Fnv1a32Words, GLKX_MAGIC, MAX_STAGED_JUMP_MODULE_BYTES, MAX_STAGED_PAYLOAD_BYTES,
-    MIN_STAGED_PAYLOAD_BYTES, MockStagingRegion, PHYS_STAGING, PHYS_TRAMP,
-    STOCK_3035_MODULES_CEILING_BYTES, StageError, StagedPayloadPlan, StagedSummary, StagingRegion,
-    ZIMAGE_MAGIC, clear_handoff_header, plan_staged_payload, plan_staged_payload_from_slices,
-    stage_boot_dir_into_region, stage_verified_files_into_region,
-    stage_verified_slices_into_region,
+    AlignedStagePayload, DTB_INPLACE_ZRELADDR_PROP, Fnv1a32Words, GLK2_HDR_XOR_MASK, GLK2_MAGIC,
+    GLKX_FLAG_INPLACE_BOOT, GLKX_MAGIC, GLKX_V2_ABI_MARKER, MAX_STAGED_JUMP_MODULE_BYTES,
+    MAX_STAGED_PAYLOAD_BYTES, MIN_STAGED_PAYLOAD_BYTES, MockStagingRegion, PHYS_STAGING,
+    PHYS_TRAMP, PreparedCachedPayload, STOCK_3035_MODULES_CEILING_BYTES, StageError,
+    StagedPayloadPlan, StagedSummary, StagingRegion, USER_VADDR_LIMIT_32, ZIMAGE_MAGIC,
+    clear_handoff_header, compute_glk2_header_check, dtb_has_chosen_property,
+    module_supports_glk2_cached, plan_staged_payload, plan_staged_payload_from_slices,
+    prepare_cached_stage_payload, stage_boot_dir_into_region, stage_verified_files_into_region,
+    stage_verified_slices_into_region, write_glk2_handoff_header,
 };
 pub use state::{
     AttemptPlan, BootState, BootStatus, DEFAULT_STATE_FILENAME, StateError, clear_skip_once,
     load_state, plan_next_attempt, request_skip_once, save_state_atomic, settle_boot,
     state_file_path,
+};
+pub use vault::{
+    DEFAULT_VAULT_CACHE_FILENAME, MAX_VAULT_ENTRY_COUNT, MAX_VAULT_HANDOFF_BYTES,
+    MAX_VAULT_PAYLOAD_BYTES, PHYS_VAULT, VAULT_HEADER_LEN, VAULT_MAGIC, VAULT_VERSION, VaultBundle,
+    VaultEntry, VaultEntryKind, VaultHandoffError, VaultPackSources, VaultUnpackPaths,
+    VaultUnpackSummary, atomic_write_nofollow, collect_vault_bundle, crc32_ieee,
+    load_vault_cache_file, unpack_bundle_to_roots, zeroize_bytes,
 };
 pub use verify::{
     MAX_DTB_BYTES, MAX_INITRAMFS_BYTES, MAX_KERNEL_BYTES, MAX_KEXEC_MODULE_BYTES,

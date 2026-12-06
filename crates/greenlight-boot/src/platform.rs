@@ -17,11 +17,19 @@ use crate::manifest::{EscapeHatch, PayloadKind, SafeRelPath};
 use crate::sha256::{Digest, Sha256};
 #[cfg(target_os = "linux")]
 use crate::stager::{
-    HDR_OFF, MAX_STAGED_PAYLOAD_BYTES, PHYS_STAGING, StagingRegion, required_map_bytes,
+    HDR_OFF, MAX_STAGED_PAYLOAD_BYTES, PHYS_STAGING, StagingRegion, USER_VADDR_LIMIT_32,
+    required_map_bytes,
 };
 use crate::stager::{
-    MockStagingRegion, PHYS_TRAMP, StagedPayloadPlan, StagedSummary, clear_handoff_header,
-    plan_staged_payload, stage_verified_files_into_region, stage_verified_slices_into_region,
+    AlignedStagePayload, MockStagingRegion, PHYS_TRAMP, PreparedCachedPayload, StagedPayloadPlan,
+    StagedSummary, clear_handoff_header, plan_staged_payload, stage_verified_files_into_region,
+    stage_verified_slices_into_region, write_glk2_handoff_header,
+};
+#[cfg(target_os = "linux")]
+use crate::vault::{VaultPackSources, collect_vault_bundle};
+use crate::vault::{
+    DEFAULT_VAULT_CACHE_FILENAME, MAX_VAULT_HANDOFF_BYTES, PHYS_VAULT, load_vault_cache_file,
+    zeroize_bytes,
 };
 use crate::state::state_file_path;
 use crate::verify::open_contained_file;
@@ -136,12 +144,38 @@ pub trait ChainloadPlatform {
 
     /// Stage verified `zImage || dtb` into physical DDR3 (`0x38000000`) with readback
     /// FNV-1a + SHA-256 verification and publish the `"GLKX"` header at `0x37ff1000`
-    /// for decoupled `oc_kexec_jump.ko`.
+    /// for legacy v1 `oc_kexec_jump.ko`.
     fn stage_kernel_to_ram(&mut self, req: &StageRequest<'_>) -> Result<StagedSummary, PlatformError>;
+
+    /// Fast v2 (`GLK2`) cached staging (#45): pins the assembled `zImage || dtb` payload in
+    /// userspace RAM (`mlock`) and writes only the 32-byte `"GLK2"` descriptor at `0x37ff1000`
+    /// so `oc_kexec_jump.ko` copies it into `MT_DEVICE_CACHED` DDR3 via `__copy_from_user`.
+    fn stage_kernel_cached_v2(
+        &mut self,
+        _prepared: PreparedCachedPayload,
+        _plan: &StagedPayloadPlan,
+    ) -> Result<StagedSummary, PlatformError> {
+        Err(PlatformError::UnsupportedHost(
+            "GLK2 cached staging requires Linux ARMv7".to_string(),
+        ))
+    }
 
     /// Best-effort rollback: invalidate `hdr[0] = 0` at `0x37ff1000` so no stale `"GLKX"`
     /// magic remains in DDR3 on a late Reverse abort or failed `SYS_init_module`.
     fn clear_staged_kernel(&mut self) -> Result<(), PlatformError>;
+
+    /// Best-effort stage `<8 KiB` `GLV1` RAM vault at `0x37ff2000` (or zero-scrub the slot
+    /// if no valid vault cache is present). Non-fatal by design (Linux 7 falls back to `/dev/sda4`).
+    /// Returns number of validated `GLV1` bytes staged (`0` if empty/scrubbed).
+    fn stage_vault_for_boot(&mut self, _boot_dir: &Path) -> Result<usize, PlatformError> {
+        Ok(0)
+    }
+
+    /// Best-effort rollback: zero-scrub the 8 KiB `GLV1` RAM vault slot (`0x37ff2000..0x37ff3fff`)
+    /// so secret pairing keys never remain in DDR3 when falling through to stock Mazda Connect.
+    fn clear_staged_vault(&mut self) -> Result<(), PlatformError> {
+        Ok(())
+    }
 
     /// Load and execute the verified kexec module via `SYS_init_module`.
     /// On real silicon, a successful jump does not return.
@@ -201,6 +235,14 @@ pub struct PlatformConfig {
     /// (`/dev/galcore`, `/dev/graphics/galcore`, `/dev/mxc_vpu`) userspace clients so GC2000/VPU
     /// AXI bursts drain idle before `oc_kexec_jump.ko` asserts PU reset & GPC power-gate.
     pub proc_dir: PathBuf,
+    /// Optional explicit pre-packed `<8 KiB` `GLV1` vault cache file (`greenlight-vault.bin`).
+    /// When `None`, `stage_vault_for_boot` auto-checks `<boot_dir>/greenlight-vault.bin`.
+    pub vault_file: Option<PathBuf>,
+    /// Optional `GL_DATA` directory to pack into `<8 KiB` `GLV1` RAM vault if no pre-packed
+    /// `vault_file` is present.
+    pub vault_dir: Option<PathBuf>,
+    /// Physical offset for the 8 KiB `GLV1` vault slot (default `PHYS_VAULT = 0x37ff2000`).
+    pub vault_phys_offset: u64,
 }
 
 impl Default for PlatformConfig {
@@ -228,6 +270,9 @@ impl Default for PlatformConfig {
             dev_mem_phys_offset: PHYS_TRAMP,
             cpu_sysfs_dir: PathBuf::from("/sys/devices/system/cpu"),
             proc_dir: PathBuf::from("/proc"),
+            vault_file: None,
+            vault_dir: None,
+            vault_phys_offset: PHYS_VAULT,
         }
     }
 }
@@ -1435,6 +1480,43 @@ impl QuiesceOps for LinuxQuiesceOps {
     }
 }
 
+/// RAII guard holding the contiguous `GLK2` userspace payload pinned in RAM (`mlock`) across
+/// Step 6b -> Step 7 `SYS_init_module(oc_kexec_jump.ko)`, automatically `munlock`ing on drop.
+#[cfg(target_os = "linux")]
+struct PinnedStagePayload {
+    buffer: AlignedStagePayload,
+    locked: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl PinnedStagePayload {
+    fn pin(buffer: AlignedStagePayload) -> Self {
+        let rc = unsafe { libc::mlock(buffer.as_ptr().cast::<libc::c_void>(), buffer.byte_len()) };
+        Self {
+            buffer,
+            locked: rc == 0,
+        }
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        self.buffer.as_ptr()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PinnedStagePayload {
+    fn drop(&mut self) {
+        if self.locked {
+            unsafe {
+                let _ = libc::munlock(
+                    self.buffer.as_ptr().cast::<libc::c_void>(),
+                    self.buffer.byte_len(),
+                );
+            }
+        }
+    }
+}
+
 /// Real Linux platform implementation (ARMv7 Linux 3.0.35 carrier & mainline Linux 7).
 #[cfg(target_os = "linux")]
 pub struct LinuxPlatform {
@@ -1443,6 +1525,10 @@ pub struct LinuxPlatform {
     quiesce_rollback: QuiesceRollbackState,
     /// Tracks whether `stage_kernel_to_ram()` mapped/touched the DDR3 handoff header.
     staged_in_ram: bool,
+    /// Tracks whether `stage_vault_for_boot()` wrote a `GLV1` vault into DDR3 `0x37ff2000`.
+    vault_staged_in_ram: bool,
+    /// Contiguous `mlock`ed userspace payload kept alive across `SYS_init_module` in `GLK2` mode.
+    pinned_v2_payload: Option<PinnedStagePayload>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1465,6 +1551,8 @@ impl LinuxPlatform {
             cfg,
             quiesce_rollback: QuiesceRollbackState::default(),
             staged_in_ram: false,
+            vault_staged_in_ram: false,
+            pinned_v2_payload: None,
         }
     }
 
@@ -1699,7 +1787,59 @@ impl ChainloadPlatform for LinuxPlatform {
         Ok(summary)
     }
 
+    fn stage_kernel_cached_v2(
+        &mut self,
+        prepared: PreparedCachedPayload,
+        plan: &StagedPayloadPlan,
+    ) -> Result<StagedSummary, PlatformError> {
+        let ptr_addr = prepared.buffer.as_ptr() as usize as u64;
+        if ptr_addr > 0
+            && ptr_addr.is_multiple_of(4)
+            && ptr_addr < USER_VADDR_LIMIT_32
+            && (plan.payload_aligned_bytes as u64) <= (USER_VADDR_LIMIT_32 - ptr_addr)
+        {
+            let pinned = PinnedStagePayload::pin(prepared.buffer);
+            let user_vaddr = pinned.as_ptr() as usize as u32;
+            // Map ONLY the 8 KiB trampoline + handoff header pages (0x37ff0000..0x37ff2000):
+            // ZERO bulk uncached /dev/mem writes!
+            let hdr_map_bytes = HDR_OFF + 4096;
+            let mut mapped = MappedDevMem::open_and_map(
+                &self.cfg.dev_mem_path,
+                self.cfg.dev_mem_phys_offset,
+                hdr_map_bytes,
+            )?;
+            self.staged_in_ram = true;
+            let summary = write_glk2_handoff_header(
+                &mut mapped,
+                plan,
+                prepared.fnv1a,
+                user_vaddr,
+                prepared.in_place_boot,
+                std::process::id(),
+            )
+            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
+            self.pinned_v2_payload = Some(pinned);
+            return Ok(summary);
+        }
+
+        // 64-bit host / high-address fallback: stage assembled bytes via legacy v1 GLKX.
+        let mut mapped = MappedDevMem::open_and_map(
+            &self.cfg.dev_mem_path,
+            self.cfg.dev_mem_phys_offset,
+            plan.map_bytes,
+        )?;
+        self.staged_in_ram = true;
+        let raw = prepared.buffer.as_bytes();
+        let kernel_staged = &raw[..plan.kernel_staged_len];
+        let dtb_slice = &raw[plan.kernel_staged_len..plan.payload_bytes];
+        let mut v1_plan = *plan;
+        v1_plan.kernel_file_len = plan.kernel_staged_len;
+        stage_verified_slices_into_region(kernel_staged, dtb_slice, &v1_plan, &mut mapped)
+            .map_err(|e| PlatformError::KernelStaging(e.to_string()))
+    }
+
     fn clear_staged_kernel(&mut self) -> Result<(), PlatformError> {
+        self.pinned_v2_payload = None;
         if !self.staged_in_ram {
             return Ok(());
         }
@@ -1712,6 +1852,75 @@ impl ChainloadPlatform for LinuxPlatform {
         )?;
         clear_handoff_header(&mut mapped);
         Ok(())
+    }
+
+    fn stage_vault_for_boot(&mut self, boot_dir: &Path) -> Result<usize, PlatformError> {
+        let mut resolved_blob: Option<Vec<u8>> = None;
+
+        // 1. Explicit `--vault-file` or `<boot_dir>/greenlight-vault.bin` on FAT32 CMUBOOT.
+        let file_cand = self
+            .cfg
+            .vault_file
+            .clone()
+            .unwrap_or_else(|| boot_dir.join(DEFAULT_VAULT_CACHE_FILENAME));
+        if file_cand.exists() {
+            match load_vault_cache_file(&file_cand) {
+                Ok(b) => resolved_blob = Some(b),
+                Err(e) => {
+                    eprintln!(
+                        "WARN: stage_vault_for_boot: ignoring invalid vault cache {} ({e}); Linux 7 will fall back to /dev/sda4",
+                        file_cand.display()
+                    );
+                }
+            }
+        }
+
+        // 2. Optional `--vault-dir` (`GL_DATA` directory) fallback when no pre-packed cache exists.
+        if resolved_blob.is_none()
+            && let Some(ref vdir) = self.cfg.vault_dir
+        {
+            let sources = VaultPackSources {
+                data_dir: Some(vdir.clone()),
+                ..VaultPackSources::default()
+            };
+            match collect_vault_bundle(&sources).and_then(|b| {
+                if b.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    b.encode()
+                }
+            }) {
+                Ok(b) if !b.is_empty() => resolved_blob = Some(b),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!(
+                        "WARN: stage_vault_for_boot: skipping vault dir {} ({e}); Linux 7 will fall back to /dev/sda4",
+                        vdir.display()
+                    );
+                }
+            }
+        }
+
+        let staged_len = resolved_blob.as_ref().map_or(0, Vec::len);
+        let write_res = write_vault_handoff_mem(
+            &self.cfg.dev_mem_path,
+            self.cfg.vault_phys_offset,
+            resolved_blob.as_deref(),
+        );
+        if let Some(ref mut b) = resolved_blob {
+            zeroize_bytes(b);
+        }
+        write_res?;
+        self.vault_staged_in_ram = staged_len > 0;
+        Ok(staged_len)
+    }
+
+    fn clear_staged_vault(&mut self) -> Result<(), PlatformError> {
+        if !self.vault_staged_in_ram {
+            return Ok(());
+        }
+        self.vault_staged_in_ram = false;
+        write_vault_handoff_mem(&self.cfg.dev_mem_path, self.cfg.vault_phys_offset, None)
     }
 
     fn kexec_load_module(&mut self, req: &KexecRequest<'_>) -> Result<(), PlatformError> {
@@ -1860,6 +2069,287 @@ impl ChainloadPlatform for HostStubPlatform {
     }
 }
 
+/// Read the 8 KiB `GLV1` RAM vault handoff slot from physical memory (default `/dev/mem` at
+/// `0x37ff2000`) or a regular backing file (for host tests), optionally zero-scrubbing the slot
+/// immediately after reading so secret pairing keys never linger in DDR3 (#45).
+///
+/// Safety invariants:
+/// - Opens with `O_NOFOLLOW | O_CLOEXEC` (and `O_SYNC` for char devices).
+/// - On a real char device (`/dev/mem`), strictly refuses any physical address other than
+///   `PHYS_VAULT` (`0x37ff2000`) so arbitrary RAM/MMIO reads or writes are impossible.
+/// - Rejects block devices, FIFOs, sockets, symlinks, and directories.
+pub fn read_vault_handoff_mem(
+    dev_path: Option<&Path>,
+    phys_addr: u64,
+    scrub: bool,
+) -> Result<Vec<u8>, PlatformError> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+    let path = dev_path.unwrap_or_else(|| Path::new("/dev/mem"));
+    if !phys_addr.is_multiple_of(4096) {
+        return Err(PlatformError::KernelStaging(format!(
+            "vault phys_addr 0x{phys_addr:x} is not 4 KiB page-aligned"
+        )));
+    }
+    let end_off = phys_addr
+        .checked_add(MAX_VAULT_HANDOFF_BYTES as u64)
+        .ok_or_else(|| PlatformError::KernelStaging("vault offset overflow".to_string()))?;
+
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true).write(scrub);
+    let mut flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    if dev_path.is_none() || path == Path::new("/dev/mem") {
+        flags |= libc::O_SYNC;
+    }
+    open_opts.custom_flags(flags);
+
+    let mut file = open_opts.open(path).map_err(|e| {
+        PlatformError::KernelStaging(format!("open {} for vault failed: {e}", path.display()))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        PlatformError::KernelStaging(format!("fstat {} for vault failed: {e}", path.display()))
+    })?;
+    let ft = meta.file_type();
+
+    if ft.is_char_device() {
+        if phys_addr != PHYS_VAULT {
+            return Err(PlatformError::KernelStaging(format!(
+                "refusing char device vault access at 0x{phys_addr:x} (strictly confined to PHYS_VAULT 0x{PHYS_VAULT:x})"
+            )));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            use std::sync::atomic::{Ordering, fence};
+
+            let off = libc::off_t::try_from(phys_addr).map_err(|_| {
+                PlatformError::KernelStaging(format!("phys_addr 0x{phys_addr:x} overflows off_t"))
+            })?;
+            let prot = if scrub {
+                libc::PROT_READ | libc::PROT_WRITE
+            } else {
+                libc::PROT_READ
+            };
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    MAX_VAULT_HANDOFF_BYTES,
+                    prot,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    off,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                let err = io::Error::last_os_error();
+                return Err(PlatformError::KernelStaging(format!(
+                    "mmap({}, 0x{phys_addr:x}, {MAX_VAULT_HANDOFF_BYTES}) failed: {err}",
+                    path.display()
+                )));
+            }
+            let ptr = raw.cast::<u32>();
+            let words = MAX_VAULT_HANDOFF_BYTES / 4;
+            let mut out = vec![0u8; MAX_VAULT_HANDOFF_BYTES];
+            fence(Ordering::SeqCst);
+            for i in 0..words {
+                let w = unsafe { std::ptr::read_volatile(ptr.add(i)) };
+                out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            if scrub {
+                fence(Ordering::SeqCst);
+                for i in 0..words {
+                    unsafe { std::ptr::write_volatile(ptr.add(i), 0u32) };
+                }
+                fence(Ordering::SeqCst);
+            }
+            unsafe {
+                libc::munmap(raw, MAX_VAULT_HANDOFF_BYTES);
+            }
+            return Ok(out);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err(PlatformError::UnsupportedHost(
+                "char device /dev/mem vault read requires Linux".to_string(),
+            ));
+        }
+    }
+
+    if ft.is_file() {
+        if meta.len() < end_off {
+            return Err(PlatformError::KernelStaging(format!(
+                "vault backing file {} too small ({} < {end_off} bytes)",
+                path.display(),
+                meta.len()
+            )));
+        }
+        file.seek(SeekFrom::Start(phys_addr)).map_err(|e| {
+            PlatformError::KernelStaging(format!("seek {} to 0x{phys_addr:x}: {e}", path.display()))
+        })?;
+        let mut out = vec![0u8; MAX_VAULT_HANDOFF_BYTES];
+        file.read_exact(&mut out).map_err(|e| {
+            PlatformError::KernelStaging(format!("read vault from {}: {e}", path.display()))
+        })?;
+        if scrub {
+            file.seek(SeekFrom::Start(phys_addr)).map_err(|e| {
+                PlatformError::KernelStaging(format!(
+                    "seek {} for scrub: {e}",
+                    path.display()
+                ))
+            })?;
+            let zeros = [0u8; MAX_VAULT_HANDOFF_BYTES];
+            file.write_all(&zeros).map_err(|e| {
+                PlatformError::KernelStaging(format!("scrub vault in {}: {e}", path.display()))
+            })?;
+            let _ = file.sync_data();
+        }
+        return Ok(out);
+    }
+
+    Err(PlatformError::KernelStaging(format!(
+        "refusing non-char/non-regular vault target {}",
+        path.display()
+    )))
+}
+
+/// Write a validated `<= 8 KiB` `GLV1` vault blob (or zero-scrub the 8 KiB slot when `blob` is
+/// `None`) into physical `0x37ff2000..0x37ff3fff` (or a regular test backing file) before kexec.
+///
+/// Safety: Strictly confined to `PHYS_VAULT` (`0x37ff2000`) on real `/dev/mem` char devices.
+pub fn write_vault_handoff_mem(
+    dev_path: &Path,
+    phys_addr: u64,
+    blob: Option<&[u8]>,
+) -> Result<(), PlatformError> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+    if !phys_addr.is_multiple_of(4096) {
+        return Err(PlatformError::KernelStaging(format!(
+            "vault phys_addr 0x{phys_addr:x} is not 4 KiB page-aligned"
+        )));
+    }
+    if let Some(b) = blob
+        && b.len() > MAX_VAULT_HANDOFF_BYTES
+    {
+        return Err(PlatformError::KernelStaging(format!(
+            "vault blob {} exceeds {MAX_VAULT_HANDOFF_BYTES} bytes",
+            b.len()
+        )));
+    }
+    let end_off = phys_addr
+        .checked_add(MAX_VAULT_HANDOFF_BYTES as u64)
+        .ok_or_else(|| PlatformError::KernelStaging("vault offset overflow".to_string()))?;
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_SYNC | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dev_path)
+        .map_err(|e| {
+            PlatformError::KernelStaging(format!("open {} for vault write: {e}", dev_path.display()))
+        })?;
+    let meta = file.metadata().map_err(|e| {
+        PlatformError::KernelStaging(format!("fstat {} for vault write: {e}", dev_path.display()))
+    })?;
+    let ft = meta.file_type();
+
+    let mut page = [0u8; MAX_VAULT_HANDOFF_BYTES];
+    if let Some(b) = blob {
+        page[..b.len()].copy_from_slice(b);
+    }
+
+    if ft.is_char_device() {
+        if phys_addr != PHYS_VAULT {
+            crate::vault::zeroize_bytes(&mut page);
+            return Err(PlatformError::KernelStaging(format!(
+                "refusing char device vault write at 0x{phys_addr:x} (strictly confined to PHYS_VAULT 0x{PHYS_VAULT:x})"
+            )));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            use std::sync::atomic::{Ordering, fence};
+
+            let off = libc::off_t::try_from(phys_addr).map_err(|_| {
+                PlatformError::KernelStaging(format!("phys_addr 0x{phys_addr:x} overflows off_t"))
+            })?;
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    MAX_VAULT_HANDOFF_BYTES,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    off,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                crate::vault::zeroize_bytes(&mut page);
+                let err = io::Error::last_os_error();
+                return Err(PlatformError::KernelStaging(format!(
+                    "mmap({}, 0x{phys_addr:x}, {MAX_VAULT_HANDOFF_BYTES}) failed: {err}",
+                    dev_path.display()
+                )));
+            }
+            let ptr = raw.cast::<u32>();
+            let words = MAX_VAULT_HANDOFF_BYTES / 4;
+            // Write magic word 0 LAST after barrier so a partial write can never look valid!
+            unsafe { std::ptr::write_volatile(ptr, 0u32) };
+            fence(Ordering::SeqCst);
+            for i in 1..words {
+                let w = u32::from_le_bytes(page[i * 4..i * 4 + 4].try_into().unwrap());
+                unsafe { std::ptr::write_volatile(ptr.add(i), w) };
+            }
+            fence(Ordering::SeqCst);
+            let w0 = u32::from_le_bytes(page[0..4].try_into().unwrap());
+            unsafe { std::ptr::write_volatile(ptr, w0) };
+            fence(Ordering::SeqCst);
+            unsafe {
+                libc::munmap(raw, MAX_VAULT_HANDOFF_BYTES);
+            }
+            crate::vault::zeroize_bytes(&mut page);
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            crate::vault::zeroize_bytes(&mut page);
+            return Err(PlatformError::UnsupportedHost(
+                "char device /dev/mem vault write requires Linux".to_string(),
+            ));
+        }
+    }
+
+    if ft.is_file() {
+        if meta.len() < end_off {
+            crate::vault::zeroize_bytes(&mut page);
+            return Err(PlatformError::KernelStaging(format!(
+                "vault backing file {} too small ({} < {end_off} bytes)",
+                dev_path.display(),
+                meta.len()
+            )));
+        }
+        file.seek(SeekFrom::Start(phys_addr)).map_err(|e| {
+            crate::vault::zeroize_bytes(&mut page);
+            PlatformError::KernelStaging(format!("seek {} for vault write: {e}", dev_path.display()))
+        })?;
+        let res = file.write_all(&page);
+        crate::vault::zeroize_bytes(&mut page);
+        res.map_err(|e| {
+            PlatformError::KernelStaging(format!("write vault to {}: {e}", dev_path.display()))
+        })?;
+        let _ = file.sync_data();
+        return Ok(());
+    }
+
+    crate::vault::zeroize_bytes(&mut page);
+    Err(PlatformError::KernelStaging(format!(
+        "refusing non-char/non-regular vault target {}",
+        dev_path.display()
+    )))
+}
+
 /// Construct the native platform implementation for the current OS.
 pub fn native_platform(cfg: PlatformConfig) -> Box<dyn ChainloadPlatform> {
     #[cfg(target_os = "linux")]
@@ -1883,7 +2373,16 @@ pub enum PlatformEvent {
         payload_bytes: usize,
         fnv1a: u32,
     },
+    StageKernelCachedV2 {
+        payload_bytes: usize,
+        fnv1a: u32,
+        in_place_boot: bool,
+    },
     ClearStagedKernel,
+    StageVaultForBoot {
+        vault_bytes: usize,
+    },
+    ClearStagedVault,
     KexecLoadModule {
         module_len: usize,
         module_sha256: Digest,
@@ -1916,6 +2415,12 @@ pub struct MockPlatform {
     pub last_kexec_bytes: Option<Vec<u8>>,
     pub last_kexec_cmdline: Option<String>,
     pub last_kexec_params: Option<String>,
+    /// Populated by `stage_vault_for_boot()` when `<boot_dir>/greenlight-vault.bin` is present.
+    pub mock_vault_blob: Option<Vec<u8>>,
+    /// Held alive across `kexec_load_module()` in `GLK2` v2 cached mode (dropped on `clear_staged_kernel`).
+    pub mock_pinned_v2_payload: Option<AlignedStagePayload>,
+    /// Records whether `mock_pinned_v2_payload` was still live when `kexec_load_module()` ran.
+    pub v2_payload_live_at_kexec: bool,
 }
 
 impl Default for MockPlatform {
@@ -1938,6 +2443,9 @@ impl Default for MockPlatform {
             last_kexec_bytes: None,
             last_kexec_cmdline: None,
             last_kexec_params: None,
+            mock_vault_blob: None,
+            mock_pinned_v2_payload: None,
+            v2_payload_live_at_kexec: false,
         }
     }
 }
@@ -2035,16 +2543,84 @@ impl ChainloadPlatform for MockPlatform {
         Ok(summary)
     }
 
+    fn stage_kernel_cached_v2(
+        &mut self,
+        prepared: PreparedCachedPayload,
+        plan: &StagedPayloadPlan,
+    ) -> Result<StagedSummary, PlatformError> {
+        if let Some(ref forced) = self.stage_result {
+            let res = forced.clone();
+            if let Ok(summary) = res {
+                self.events.push(PlatformEvent::StageKernelCachedV2 {
+                    payload_bytes: summary.payload_bytes,
+                    fnv1a: summary.fnv1a,
+                    in_place_boot: summary.in_place_boot,
+                });
+            }
+            return res;
+        }
+        // Only map header pages (8 KiB), never full payload DDR3!
+        let mut region = MockStagingRegion {
+            words: vec![0u32; (0x1000 + 4096) / 4],
+            inject_readback_flip_payload_word: None,
+        };
+        let synthetic_vaddr: u32 = 0x1000_4000;
+        let summary = write_glk2_handoff_header(
+            &mut region,
+            plan,
+            prepared.fnv1a,
+            synthetic_vaddr,
+            prepared.in_place_boot,
+            std::process::id(),
+        )
+        .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
+        self.mock_ddr3 = Some(region);
+        self.mock_pinned_v2_payload = Some(prepared.buffer);
+        self.events.push(PlatformEvent::StageKernelCachedV2 {
+            payload_bytes: summary.payload_bytes,
+            fnv1a: summary.fnv1a,
+            in_place_boot: summary.in_place_boot,
+        });
+        Ok(summary)
+    }
+
     fn clear_staged_kernel(&mut self) -> Result<(), PlatformError> {
         self.events.push(PlatformEvent::ClearStagedKernel);
+        self.mock_pinned_v2_payload = None;
         if let Some(ref mut region) = self.mock_ddr3 {
             clear_handoff_header(region);
         }
         Ok(())
     }
 
+    fn stage_vault_for_boot(&mut self, boot_dir: &Path) -> Result<usize, PlatformError> {
+        let cand = boot_dir.join(DEFAULT_VAULT_CACHE_FILENAME);
+        let blob = if cand.exists() {
+            load_vault_cache_file(&cand).ok()
+        } else {
+            None
+        };
+        let vault_bytes = blob.as_ref().map_or(0, Vec::len);
+        self.mock_vault_blob = blob;
+        if vault_bytes > 0 {
+            self.events
+                .push(PlatformEvent::StageVaultForBoot { vault_bytes });
+        }
+        Ok(vault_bytes)
+    }
+
+    fn clear_staged_vault(&mut self) -> Result<(), PlatformError> {
+        if let Some(ref mut b) = self.mock_vault_blob {
+            zeroize_bytes(b);
+            self.events.push(PlatformEvent::ClearStagedVault);
+        }
+        self.mock_vault_blob = None;
+        Ok(())
+    }
+
     fn kexec_load_module(&mut self, req: &KexecRequest<'_>) -> Result<(), PlatformError> {
         let digest = Sha256::hash_bytes(req.module_bytes);
+        self.v2_payload_live_at_kexec = self.mock_pinned_v2_payload.is_some();
         self.events.push(PlatformEvent::KexecLoadModule {
             module_len: req.module_bytes.len(),
             module_sha256: digest,

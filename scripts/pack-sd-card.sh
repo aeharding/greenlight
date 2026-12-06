@@ -173,6 +173,543 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
+run_artifact_hygiene_gates() {
+  local kernel_path="${1:-}"
+  local initramfs_path="${2:-}"
+  local carrier_bin="${3:-}"
+  local rootfs_a="${4:-}"
+  local kexec_mod="${5:-}"
+
+  python3 - "$kernel_path" "$initramfs_path" "$carrier_bin" "$rootfs_a" "$kexec_mod" <<'PY'
+import hashlib
+import lzma
+import os
+import pathlib
+import shutil
+import struct
+import subprocess
+import sys
+import zlib
+
+kernel_arg, initramfs_arg, carrier_arg, rootfs_arg, kexec_arg = sys.argv[1:6]
+
+CPIO_MAGICS = (b"070701", b"070702")
+HEX_BYTES = set(b"0123456789abcdefABCDEF")
+BIN_PREFIXES = ("bin/", "sbin/", "usr/bin/", "usr/sbin/", "usr/libexec/")
+FW_PREFIXES = ("lib/firmware/", "usr/lib/firmware/")
+
+
+def fail(msg: str) -> None:
+    print(f"ARTIFACT_GATE_ERROR: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def is_valid_cpio_header(buf: bytes, off: int = 0) -> bool:
+    if off + 110 > len(buf):
+        return False
+    if buf[off : off + 6] not in CPIO_MAGICS:
+        return False
+    return all(b in HEX_BYTES for b in buf[off + 6 : off + 110])
+
+
+def decode_lz4_block(src: bytes, max_out: int) -> bytes:
+    out = bytearray()
+    i = 0
+    n = len(src)
+    while i < n:
+        token = src[i]
+        i += 1
+        lit_len = token >> 4
+        if lit_len == 15:
+            while i < n:
+                b = src[i]
+                i += 1
+                lit_len += b
+                if b != 255:
+                    break
+        if i + lit_len > n:
+            raise ValueError("truncated LZ4 literals")
+        out.extend(src[i : i + lit_len])
+        i += lit_len
+        if len(out) >= max_out:
+            return bytes(out[:max_out])
+        if i >= n:
+            break
+        if i + 2 > n:
+            raise ValueError("truncated LZ4 offset")
+        offset = src[i] | (src[i + 1] << 8)
+        i += 2
+        if offset == 0 or offset > len(out):
+            raise ValueError("invalid LZ4 offset")
+        match_len = (token & 0x0F) + 4
+        if (token & 0x0F) == 15:
+            while i < n:
+                b = src[i]
+                i += 1
+                match_len += b
+                if b != 255:
+                    break
+        pos = len(out) - offset
+        for _ in range(match_len):
+            out.append(out[pos])
+            pos += 1
+            if len(out) >= max_out:
+                return bytes(out[:max_out])
+    return bytes(out)
+
+
+def decode_lz4_legacy(data: bytes, start: int = 0, max_out: int = 96 * 1024 * 1024) -> bytes:
+    if data[start : start + 4] != b"\x02\x21\x4c\x18":
+        raise ValueError("not legacy LZ4")
+    pos = start + 4
+    out = bytearray()
+    blocks = 0
+    while pos + 4 <= len(data) and len(out) < max_out:
+        blk_sz = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+        if blk_sz == 0 or blk_sz > 16 * 1024 * 1024 or pos + blk_sz > len(data):
+            break
+        out.extend(decode_lz4_block(data[pos : pos + blk_sz], max_out - len(out)))
+        pos += blk_sz
+        blocks += 1
+    if blocks == 0 or not out:
+        raise ValueError("empty legacy LZ4 stream")
+    return bytes(out)
+
+
+def try_decompress_prefix(data: bytes, start: int, max_out: int = 512):
+    head = data[start : start + 8]
+    if head[:3] == b"\x1f\x8b\x08":
+        try:
+            d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            out = d.decompress(data[start : min(len(data), start + 65536)], max_out)
+            if len(out) >= 16:
+                return ("gzip", out)
+        except Exception:
+            return None
+    elif head[:6] == b"\xfd7zXZ\x00":
+        try:
+            d = lzma.LZMADecompressor()
+            out = d.decompress(data[start : min(len(data), start + 65536)], max_out)
+            if len(out) >= 16:
+                return ("xz", out)
+        except Exception:
+            return None
+    elif head[:4] == b"\x02\x21\x4c\x18":
+        try:
+            out = decode_lz4_legacy(data, start, max_out)
+            if len(out) >= 16:
+                return ("lz4-legacy", out)
+        except Exception:
+            return None
+    elif head[:4] == b"\x04\x22\x4d\x18":
+        lz4_bin = shutil.which("lz4")
+        if lz4_bin:
+            p = subprocess.run(
+                [lz4_bin, "-dc"],
+                input=data[start : min(len(data), start + 262144)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            if len(p.stdout) >= 16:
+                return ("lz4", p.stdout[:max_out])
+    elif head[:4] == b"\x28\xb5\x2f\xfd":
+        zstd_bin = shutil.which("zstd")
+        if zstd_bin:
+            p = subprocess.run(
+                [zstd_bin, "-dc"],
+                input=data[start : min(len(data), start + 262144)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            if len(p.stdout) >= 16:
+                return ("zstd", p.stdout[:max_out])
+    return None
+
+
+def try_decompress_full(data: bytes, start: int = 0, max_out: int = 128 * 1024 * 1024):
+    head = data[start : start + 8]
+    if head[:3] == b"\x1f\x8b\x08":
+        try:
+            d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            out = d.decompress(data[start:], max_out)
+            if out:
+                return ("gzip", out)
+        except Exception:
+            return None
+    elif head[:6] == b"\xfd7zXZ\x00":
+        try:
+            d = lzma.LZMADecompressor()
+            out = d.decompress(data[start:], max_out)
+            if out:
+                return ("xz", out)
+        except Exception:
+            return None
+    elif head[:4] == b"\x02\x21\x4c\x18":
+        try:
+            out = decode_lz4_legacy(data, start, max_out)
+            if out:
+                return ("lz4-legacy", out)
+        except Exception:
+            return None
+    elif head[:4] == b"\x04\x22\x4d\x18":
+        lz4_bin = shutil.which("lz4")
+        if lz4_bin:
+            p = subprocess.run([lz4_bin, "-dc"], input=data[start:], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if p.returncode == 0 and p.stdout:
+                return ("lz4", p.stdout[:max_out])
+    elif head[:4] == b"\x28\xb5\x2f\xfd":
+        zstd_bin = shutil.which("zstd")
+        if zstd_bin:
+            p = subprocess.run([zstd_bin, "-dc"], input=data[start:], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if p.returncode == 0 and p.stdout:
+                return ("zstd", p.stdout[:max_out])
+    return None
+
+
+def inspect_elf_stripped(data: bytes, label: str, allow_symtab_for_rel: bool = True) -> None:
+    if len(data) < 52 or data[:4] != b"\x7fELF":
+        return
+    ei_class, ei_data, ei_ver = data[4], data[5], data[6]
+    if ei_class not in (1, 2) or ei_data not in (1, 2) or ei_ver != 1:
+        return
+    endian = "<" if ei_data == 1 else ">"
+    if ei_class == 1:
+        e_type, _, _, _, _, e_shoff, _, _, _, _, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+            endian + "HHIIIIIHHHHHH", data, 16
+        )
+        min_shent = 40
+    else:
+        if len(data) < 64:
+            return
+        e_type, _, _, _, _, e_shoff, _, _, _, _, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+            endian + "HHIQQQIHHHHHH", data, 16
+        )
+        min_shent = 64
+    if e_type not in (1, 2, 3):
+        return
+    if e_shoff == 0 or e_shnum == 0 or e_shentsize < min_shent:
+        return
+    if e_shoff + e_shnum * e_shentsize > len(data):
+        return
+
+    shstr = b""
+    if e_shstrndx < e_shnum:
+        off = e_shoff + e_shstrndx * e_shentsize
+        if ei_class == 1:
+            _, _, _, _, s_off, s_sz = struct.unpack_from(endian + "IIIIII", data, off)
+        else:
+            _, _, _, _, s_off, s_sz = struct.unpack_from(endian + "IIQQQQ", data, off)
+        if s_off + s_sz <= len(data):
+            shstr = data[s_off : s_off + s_sz]
+
+    has_symtab = False
+    debug_secs = []
+    for idx in range(e_shnum):
+        off = e_shoff + idx * e_shentsize
+        sh_name, sh_type = struct.unpack_from(endian + "II", data, off)
+        if sh_type == 2:  # SHT_SYMTAB
+            has_symtab = True
+        if sh_name < len(shstr):
+            end = shstr.find(b"\x00", sh_name)
+            name = shstr[sh_name : end if end != -1 else None].decode("latin1", errors="replace")
+            if name.startswith(".debug_") or name.startswith(".zdebug_"):
+                debug_secs.append(name)
+
+    if debug_secs:
+        fail(f"unstripped ELF with debug sections {debug_secs[:4]} in {label} (strip release ELFs before packing)")
+    if has_symtab and not (e_type == 1 and allow_symtab_for_rel):
+        fail(f"unstripped release ELF (SHT_SYMTAB present) in {label} (run strip --strip-unneeded before packing)")
+
+
+def parse_cpio_regular_entries(buf: bytes, start_off: int = 0):
+    """Parse SVR4 newc/crc cpio starting at start_off into list of (rel_path, mode, ino_key, data)."""
+    entries = []
+    pos = start_off
+    n = len(buf)
+    while pos + 110 <= n:
+        if not is_valid_cpio_header(buf, pos):
+            break
+        ino = int(buf[pos + 6 : pos + 14], 16)
+        mode = int(buf[pos + 14 : pos + 22], 16)
+        nlink = int(buf[pos + 38 : pos + 46], 16)
+        filesize = int(buf[pos + 54 : pos + 62], 16)
+        devmaj = int(buf[pos + 62 : pos + 70], 16)
+        devmin = int(buf[pos + 70 : pos + 78], 16)
+        namesize = int(buf[pos + 94 : pos + 102], 16)
+        name_start = pos + 110
+        name_end = name_start + namesize
+        if namesize == 0 or name_end > n:
+            break
+        raw_name = buf[name_start:name_end].rstrip(b"\x00").decode("utf-8", errors="replace")
+        data_start = (name_end + 3) & ~3
+        data_end = data_start + filesize
+        if data_end > n:
+            break
+        pos = (data_end + 3) & ~3
+        if raw_name == "TRAILER!!!":
+            break
+        rel = raw_name.lstrip("./")
+        if not rel:
+            continue
+        # Only inspect regular files (S_IFMT == 0o100000); skip symlinks/dirs/devs
+        if (mode & 0o170000) == 0o100000:
+            ino_key = (devmaj, devmin, ino) if nlink > 1 else None
+            # In newc cpio, non-final hardlink stubs carry filesize == 0; skip those stubs
+            if nlink > 1 and filesize == 0:
+                continue
+            entries.append((rel, mode, ino_key, buf[data_start:data_end]))
+    return entries
+
+
+def find_embedded_cpio_in_image(img: bytes):
+    """Locate an uncompressed newc/crc cpio archive embedded inside a decompressed Linux Image."""
+    for magic in CPIO_MAGICS:
+        off = 0
+        while True:
+            idx = img.find(magic, off)
+            if idx == -1:
+                break
+            if is_valid_cpio_header(img, idx):
+                ents = parse_cpio_regular_entries(img, idx)
+                if len(ents) >= 2:
+                    return ents
+            off = idx + 6
+    return None
+
+
+def scan_entries_set(scope_label: str, items):
+    """Validate stripped ELFs, zero duplicate firmware, and zero duplicate binaries across items.
+    Each item is (source_tag, rel_path, inode_key_or_none, data_bytes).
+    """
+    fw_by_base = {}
+    fw_by_sha = {}
+    bin_by_base = {}
+    bin_by_sha = {}
+    seen_inodes = set()
+
+    for src_tag, rel, ino_key, data in items:
+        norm_rel = rel.lstrip("/")
+        full_label = f"{src_tag}:{norm_rel}"
+        if ino_key is not None:
+            full_ino = (src_tag, ino_key)
+            if full_ino in seen_inodes:
+                continue
+            seen_inodes.add(full_ino)
+
+        # 1. Strip gate on every ELF (ET_EXEC / ET_DYN / debug sections on ET_REL)
+        if len(data) >= 52 and data[:4] == b"\x7fELF":
+            inspect_elf_stripped(data, full_label, allow_symtab_for_rel=True)
+
+        # 2. Duplicate firmware gate
+        if norm_rel.startswith(FW_PREFIXES):
+            base = os.path.basename(norm_rel)
+            if base in fw_by_base and fw_by_base[base] != full_label:
+                fail(
+                    f"duplicate firmware filename `{base}` in {scope_label}: "
+                    f"{fw_by_base[base]} vs {full_label} (remove or symlink duplicate)"
+                )
+            fw_by_base[base] = full_label
+            if len(data) >= 64:
+                digest = hashlib.sha256(data).hexdigest()
+                if digest in fw_by_sha and fw_by_sha[digest] != full_label:
+                    fail(
+                        f"duplicate firmware content (identical SHA-256) in {scope_label}: "
+                        f"{fw_by_sha[digest]} vs {full_label} (deduplicate or symlink)"
+                    )
+                fw_by_sha[digest] = full_label
+
+        # 3. Duplicate binary gate (regular ELF executables in bin/sbin/usr/bin/usr/sbin/usr/libexec)
+        if norm_rel.startswith(BIN_PREFIXES) and len(data) >= 52 and data[:4] == b"\x7fELF":
+            base = os.path.basename(norm_rel)
+            if base in bin_by_base and bin_by_base[base] != full_label:
+                fail(
+                    f"duplicate binary `{base}` in {scope_label}: "
+                    f"{bin_by_base[base]} vs {full_label} (remove duplicate copy)"
+                )
+            bin_by_base[base] = full_label
+            digest = hashlib.sha256(data).hexdigest()
+            if digest in bin_by_sha and bin_by_sha[digest] != full_label:
+                fail(
+                    f"duplicate binary content (identical SHA-256) in {scope_label}: "
+                    f"{bin_by_sha[digest]} vs {full_label} (hardlink/symlink or remove duplicate)"
+                )
+            bin_by_sha[digest] = full_label
+
+
+def collect_dir_entries(root_dir: pathlib.Path, src_tag: str):
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+        dirnames.sort()
+        # Never descend into symlinked subdirectories
+        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+        for fname in sorted(filenames):
+            full = os.path.join(dirpath, fname)
+            if os.path.islink(full):
+                continue
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if not (st.st_mode & 0o170000) == 0o100000:
+                continue
+            rel = pathlib.Path(full).relative_to(root_dir).as_posix()
+            out.append((src_tag, rel, (st.st_dev, st.st_ino), pathlib.Path(full).read_bytes()))
+    return out
+
+
+# ── A. Carrier binary & kexec module ELF strip gates ───────────────────────────
+if carrier_arg:
+    cp = pathlib.Path(carrier_arg)
+    if cp.is_file():
+        inspect_elf_stripped(cp.read_bytes(), f"carrier:{cp.name}", allow_symtab_for_rel=False)
+
+if kexec_arg:
+    kp = pathlib.Path(kexec_arg)
+    if kp.is_file():
+        inspect_elf_stripped(kp.read_bytes(), f"kexec:{kp.name}", allow_symtab_for_rel=True)
+
+# ── B. zImage double-compression + embedded initramfs inspection ─────────────
+embedded_cpio_items = []
+if kernel_arg:
+    kp = pathlib.Path(kernel_arg)
+    if kp.is_file():
+        zdata = kp.read_bytes()
+        # Strip any appended DTB at ARM zImage _end - _start
+        if len(zdata) >= 0x30 and zdata[0x24:0x28] == b"\x18\x28\x6f\x01":
+            z_start, z_end = struct.unpack_from("<II", zdata, 0x28)
+            if z_end > z_start and (z_end - z_start) < len(zdata):
+                zsz = z_end - z_start
+                if zdata[zsz : zsz + 4] == b"\xd0\x0d\xfe\xed":
+                    zdata = zdata[:zsz]
+
+        outer_fmt = None
+        decompressed_img = None
+        # Search for real ARM zImage piggy payload (gzip, xz, legacy LZ4, LZ4 frame, zstd)
+        piggy_magics = (
+            b"\x1f\x8b\x08",
+            b"\xfd7zXZ\x00",
+            b"\x02\x21\x4c\x18",
+            b"\x04\x22\x4d\x18",
+            b"\x28\xb5\x2f\xfd",
+        )
+        for magic in piggy_magics:
+            off = 0x30
+            while True:
+                idx = zdata.find(magic, off)
+                if idx == -1:
+                    break
+                res = try_decompress_full(zdata, idx)
+                if res is not None and len(res[1]) >= 64 * 1024:
+                    outer_fmt, decompressed_img = res
+                    break
+                off = idx + len(magic)
+            if decompressed_img is not None:
+                break
+
+        if decompressed_img is not None:
+            # Fail closed if decompressed Image embeds a compressed initramfs archive!
+            for inner_magic in piggy_magics:
+                off = 0
+                while True:
+                    idx = decompressed_img.find(inner_magic, off)
+                    if idx == -1:
+                        break
+                    probe = try_decompress_prefix(decompressed_img, idx, max_out=512)
+                    if probe is not None and is_valid_cpio_header(probe[1], 0):
+                        fail(
+                            f"double-compressed zImage detected ({kp.name}): outer={outer_fmt} wraps "
+                            f"nested inner={probe[0]} initramfs cpio at Image+0x{idx:x} "
+                            f"(embed uncompressed .cpio inside single-pass LZ4 zImage!)"
+                        )
+                    off = idx + len(inner_magic)
+
+            emb = find_embedded_cpio_in_image(decompressed_img)
+            if emb:
+                embedded_cpio_items = [
+                    ("zImage-initramfs", rel, ino_key, data) for (rel, _m, ino_key, data) in emb
+                ]
+
+# ── C. Standalone initramfs double-compression + cpio inspection ─────────────
+standalone_cpio_items = []
+if initramfs_arg:
+    ip = pathlib.Path(initramfs_arg)
+    if ip.is_file():
+        idata = ip.read_bytes()
+        raw_cpio = None
+        if is_valid_cpio_header(idata, 0):
+            raw_cpio = idata
+        else:
+            dec = try_decompress_full(idata, 0)
+            if dec is not None:
+                outer_fmt, inner = dec
+                # Reject double-compressed standalone initramfs (e.g. .cpio.gz.gz / .cpio.xz.gz)
+                nested = try_decompress_prefix(inner, 0, max_out=256)
+                if nested is not None and (
+                    is_valid_cpio_header(nested[1], 0)
+                    or nested[1][:4] in (b"\x1f\x8b\x08\x00", b"\x02\x21\x4c\x18", b"\x04\x22\x4d\x18", b"\x28\xb5\x2f\xfd")
+                    or nested[1][:6] == b"\xfd7zXZ\x00"
+                ):
+                    fail(
+                        f"double-compressed standalone initramfs ({ip.name}): "
+                        f"outer={outer_fmt} wraps inner={nested[0]}"
+                    )
+                if is_valid_cpio_header(inner, 0):
+                    raw_cpio = inner
+        if raw_cpio is not None:
+            ents = parse_cpio_regular_entries(raw_cpio, 0)
+            standalone_cpio_items = [
+                ("initramfs", rel, ino_key, data) for (rel, _m, ino_key, data) in ents
+            ]
+
+# ── D. Rootfs-A & cross-tree strip + dedup gates ─────────────────────────────
+rootfs_items = []
+if rootfs_arg:
+    rp = pathlib.Path(rootfs_arg)
+    if rp.is_dir():
+        rootfs_items = collect_dir_entries(rp, "rootfs-a")
+
+if embedded_cpio_items:
+    scan_entries_set("zImage-initramfs+rootfs-a", embedded_cpio_items + rootfs_items)
+if standalone_cpio_items:
+    scan_entries_set("initramfs+rootfs-a", standalone_cpio_items + rootfs_items)
+if rootfs_items and not embedded_cpio_items and not standalone_cpio_items:
+    scan_entries_set("rootfs-a", rootfs_items)
+
+print("  [OK] Artifact hygiene gates passed (stripped ELFs, single-pass compression, zero dup firmware/binaries)")
+PY
+}
+
+run_boot_dir_artifact_hygiene() {
+  local boot_dir="$1"
+  local carrier_override="${2:-}"
+  local rootfs_override="${3:-}"
+  local paths_out=""
+  paths_out="$(python3 - "$BUILDER_PY" "$boot_dir" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+boot_dir = pathlib.Path(sys.argv[2])
+doc = mod.parse_toml_document((boot_dir / "cmu-boot.toml").read_text(encoding="utf-8"))
+for key in ("kernel", "initramfs", "kexec_module"):
+    rel = doc.get(key, "")
+    print(str(boot_dir / rel) if isinstance(rel, str) and rel else "")
+PY
+)"
+  local k_path="" i_path="" m_path=""
+  {
+    IFS= read -r k_path || true
+    IFS= read -r i_path || true
+    IFS= read -r m_path || true
+  } <<< "$paths_out"
+  local c_path="$carrier_override"
+  if [[ -z "$c_path" && -f "${boot_dir}/greenlight-boot" && ! -L "${boot_dir}/greenlight-boot" ]]; then
+    c_path="${boot_dir}/greenlight-boot"
+  fi
+  run_artifact_hygiene_gates "$k_path" "$i_path" "$c_path" "$rootfs_override" "$m_path"
+}
+
 resolve_host_greenlight_boot() {
   local cargo_out="${CARGO_TARGET_DIR:-${REPO_DIR}/target}"
   if [[ -n "$GREENLIGHT_BOOT_BIN" ]]; then
@@ -335,6 +872,21 @@ if [[ -n "$VERIFY_ONLY" ]]; then
   VERIFY_ARGS=(verify --image "$VERIFY_ONLY" --greenlight-boot-bin "$GREENLIGHT_BOOT_BIN")
   [[ "$RUN_FSCK" -eq 0 ]] && VERIFY_ARGS+=(--no-fsck)
   python3 "$BUILDER_PY" "${VERIFY_ARGS[@]}"
+  VERIFY_EXTRACT="$(mktemp -d -t gl-verify-hygiene.XXXXXX)"
+  CLEANUP_DIRS+=("$VERIFY_EXTRACT")
+  python3 - "$BUILDER_PY" "$VERIFY_ONLY" "$VERIFY_EXTRACT" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+img_path = pathlib.Path(sys.argv[2])
+out_dir = pathlib.Path(sys.argv[3])
+with img_path.open("rb") as fh:
+    parts = mod.parse_mbr(fh.read(512))
+    p1 = parts[0]
+    mod._read_fat32_and_extract(fh, p1["start_lba"], p1["num_sectors"], out_dir)
+PY
+  run_boot_dir_artifact_hygiene "$VERIFY_EXTRACT" "" ""
   exit 0
 fi
 
@@ -463,6 +1015,11 @@ except mod.ImageError as exc:
 PY
   "$GREENLIGHT_BOOT_BIN" verify --boot-dir "$PRE_STAGE" >/dev/null
   run_boot_dir_dry_run_checks "$PRE_STAGE" 1
+  if [[ "$NO_CARRIER_BIN" -eq 0 ]]; then
+    run_boot_dir_artifact_hygiene "$PRE_STAGE" "$CARRIER_BIN" "$ROOTFS_A"
+  else
+    run_boot_dir_artifact_hygiene "$PRE_STAGE" "" "$ROOTFS_A"
+  fi
 
   echo "=== Packing & Verifying Mounted CMUBOOT Directory: $TARGET_DIR ==="
   "$GREENLIGHT_BOOT_BIN" "${PACK_ARGS[@]}" --out-dir "$TARGET_DIR"
@@ -534,6 +1091,12 @@ except mod.ImageError as exc:
     print(f"SD_IMAGE_ERROR: {exc}", file=sys.stderr)
     sys.exit(1)
 PY
+fi
+
+if [[ "$NO_CARRIER_BIN" -eq 0 ]]; then
+  run_boot_dir_artifact_hygiene "$STAGE_DIR" "$CARRIER_BIN" "$ROOTFS_A"
+else
+  run_boot_dir_artifact_hygiene "$STAGE_DIR" "" "$ROOTFS_A"
 fi
 
 # Allocate temp image in the SAME directory as $OUTPUT_IMAGE; publish ONLY after Step [3/3] passes!
