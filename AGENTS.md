@@ -31,7 +31,7 @@ Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs
 
 - **Isolated worktrees:** Keep `/Users/aeharding/greenlight` (`main`) clean. Do feature work in a dedicated git worktree (`../greenlight-wt-<slug>`, branch `feat/...` or `fix/...`). Prefer splitting kernel/DTS/platform changes into their own smaller PRs so bench bisecting stays fast.
 - **GitHub Issues (`aeharding/greenlight`):** Track active tracks, bench bugs, and review findings in issues; reference `#<id>` in commits and PRs.
-- **Independent Review Gate:** Every non-trivial branch gets an independent read-only review before merging to `main` (and before bench deploy for kernel/DTS/safety changes).
+- **Independent Review Gate & Autonomous Merge:** Every non-trivial branch gets an independent read-only review before merging to `main` (and before bench deploy for kernel/DTS/safety changes). Once reviewed with zero open P0s and aligned with the Orchestrator, peers are welcome to rebase/merge their own work onto `main`, push to `origin/main`, and schedule live bench deploy/E2E slots through the CMU Controller autonomously. The Orchestrator holds final call on project/architectural ties (overridden only by Alexander).
 
 ## Build, Verification & Preview Quickstart
 
