@@ -18,8 +18,9 @@ use crate::sha256::{Digest, Sha256};
 #[cfg(target_os = "linux")]
 use crate::stager::{HDR_MAP_BYTES, StagingRegion, USER_VADDR_LIMIT_32};
 use crate::stager::{
-    AlignedStagePayload, MockStagingRegion, PHYS_TRAMP, PreparedCachedPayload, StagedPayloadPlan,
-    StagedSummary, clear_handoff_header, write_glk2_handoff_header,
+    AlignedStagePayload, IbcEmuMode, MockStagingRegion, PHYS_TRAMP, PreparedCachedPayload,
+    StagedPayloadPlan, StagedSummary, clear_handoff_header, resolve_glk2_flags,
+    write_glk2_handoff_header_with_flags,
 };
 #[cfg(target_os = "linux")]
 use crate::vault::{VaultPackSources, collect_vault_bundle};
@@ -143,6 +144,11 @@ pub trait ChainloadPlatform {
     /// Load and execute the verified kexec module via `SYS_init_module`.
     /// On real silicon, a successful jump does not return.
     fn kexec_load_module(&mut self, req: &KexecRequest<'_>) -> Result<(), PlatformError>;
+
+    /// Return the active Gate 2A RAM-only IBC 1.68.21 emulation mode (default `Disabled`).
+    fn ibc_emu_mode(&self) -> IbcEmuMode {
+        IbcEmuMode::Disabled
+    }
 }
 
 /// Configuration for the platform hardware probe paths (used by both Linux and host stub).
@@ -206,6 +212,8 @@ pub struct PlatformConfig {
     pub vault_dir: Option<PathBuf>,
     /// Physical offset for the 8 KiB `GLV1` vault slot (default `PHYS_VAULT = 0x37ff2000`).
     pub vault_phys_offset: u64,
+    /// Opt-in Gate 2A RAM-only IBC 1.68.21 emulation mode (`Disabled` in normal boots).
+    pub ibc_emu_mode: IbcEmuMode,
 }
 
 impl Default for PlatformConfig {
@@ -236,6 +244,7 @@ impl Default for PlatformConfig {
             vault_file: None,
             vault_dir: None,
             vault_phys_offset: PHYS_VAULT,
+            ibc_emu_mode: IbcEmuMode::Disabled,
         }
     }
 }
@@ -1655,12 +1664,13 @@ impl ChainloadPlatform for LinuxPlatform {
             HDR_MAP_BYTES,
         )?;
         self.staged_in_ram = true;
-        let summary = write_glk2_handoff_header(
+        let flags = resolve_glk2_flags(prepared.in_place_boot, self.cfg.ibc_emu_mode);
+        let summary = write_glk2_handoff_header_with_flags(
             &mut mapped,
             plan,
             prepared.fnv1a,
             user_vaddr,
-            prepared.in_place_boot,
+            flags,
             std::process::id(),
         )
         .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
@@ -1808,6 +1818,10 @@ impl ChainloadPlatform for LinuxPlatform {
         }
         Ok(())
     }
+
+    fn ibc_emu_mode(&self) -> IbcEmuMode {
+        self.cfg.ibc_emu_mode
+    }
 }
 
 /// Non-Linux host stub (macOS/desktop): allows `dry-run` testing against local files
@@ -1889,6 +1903,10 @@ impl ChainloadPlatform for HostStubPlatform {
         Err(PlatformError::UnsupportedHost(
             "SYS_init_module kexec handoff requires Linux ARMv7".to_string(),
         ))
+    }
+
+    fn ibc_emu_mode(&self) -> IbcEmuMode {
+        self.cfg.ibc_emu_mode
     }
 }
 
@@ -2238,6 +2256,8 @@ pub struct MockPlatform {
     pub mock_pinned_v2_payload: Option<AlignedStagePayload>,
     /// Records whether `mock_pinned_v2_payload` was still live when `kexec_load_module()` ran.
     pub v2_payload_live_at_kexec: bool,
+    /// Opt-in Gate 2A RAM-only IBC 1.68.21 emulation mode for mock testing.
+    pub ibc_emu_mode: IbcEmuMode,
 }
 
 impl Default for MockPlatform {
@@ -2262,6 +2282,7 @@ impl Default for MockPlatform {
             mock_vault_blob: None,
             mock_pinned_v2_payload: None,
             v2_payload_live_at_kexec: false,
+            ibc_emu_mode: IbcEmuMode::Disabled,
         }
     }
 }
@@ -2324,12 +2345,13 @@ impl ChainloadPlatform for MockPlatform {
         // Only map header pages (8 KiB), never full payload DDR3!
         let mut region = MockStagingRegion::for_header();
         let synthetic_vaddr: u32 = 0x1000_4000;
-        let summary = write_glk2_handoff_header(
+        let flags = resolve_glk2_flags(prepared.in_place_boot, self.ibc_emu_mode);
+        let summary = write_glk2_handoff_header_with_flags(
             &mut region,
             plan,
             prepared.fnv1a,
             synthetic_vaddr,
-            prepared.in_place_boot,
+            flags,
             std::process::id(),
         )
         .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
@@ -2391,5 +2413,9 @@ impl ChainloadPlatform for MockPlatform {
         self.last_kexec_cmdline = req.cmdline.map(str::to_string);
         self.last_kexec_params = Some(req.module_params.to_string());
         self.kexec_result.clone()
+    }
+
+    fn ibc_emu_mode(&self) -> IbcEmuMode {
+        self.ibc_emu_mode
     }
 }

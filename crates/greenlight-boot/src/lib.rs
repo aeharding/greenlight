@@ -11,6 +11,7 @@
 
 pub mod bt_mgmt;
 pub mod engine;
+pub mod kexec_stock;
 pub mod manifest;
 pub mod pack;
 pub mod platform;
@@ -35,6 +36,19 @@ pub use bt_mgmt::{
     wait_for_controller,
 };
 pub use engine::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
+pub use kexec_stock::{
+    ARM_SHIM_BYTES, ATAG_CMDLINE, ATAG_CORE, ATAG_INITRD2, ATAG_MEM, ATAG_NONE, ATAG_RAMDISK,
+    ATAG_REVISION, ATAGS_PAGE_OFFSET, DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE,
+    DEFAULT_STOCK_MEM_SIZE_BYTES, ExtractedToobStock, KEXEC_ARCH_ARM, KEXEC_PAGE_SIZE,
+    KexecSegmentSpec, KexecStockError, KexecStockPlan, KexecTransport, LINUX_REBOOT_CMD_KEXEC,
+    LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, MAX_STOCK_CMDLINE_BYTES, MAX_STOCK_INITRD_BYTES,
+    MAX_STOCK_ZIMAGE_SOLO, MAX_STOCK_ZIMAGE_WITH_INITRD, MAX_TOOB_IMAGE_BYTES, MockKexecTransport,
+    PHYS_ATAGS_ADDR, PHYS_ATAGS_PAGE, PHYS_DRAM_BASE, PHYS_SHIM_PAGE, PHYS_STOCK_INITRD,
+    PHYS_STOCK_ZIMAGE, StockKexecInputs, align_up_page, build_arm_kexec_shim,
+    build_ibc_atags_page, execute_stock_kexec, extract_stock_from_toob_bytes,
+    extract_stock_from_toob_image, native_kexec_transport, plan_stock_kexec, read_regular_bounded,
+    validate_kexec_segments,
+};
 pub use manifest::{
     BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, MANIFEST_SCHEMA_V1,
     ManifestError, PayloadKind, SafeRelPath, SafetyPolicy, Sha256Manifest,
@@ -50,12 +64,15 @@ pub use platform::{
 pub use sha256::{Digest, DigestParseError, Sha256};
 pub use stager::{
     AlignedStagePayload, DTB_INPLACE_ZRELADDR_PROP, Fnv1a32Words, GLK2_HDR_XOR_MASK, GLK2_MAGIC,
-    GLKX_FLAG_INPLACE_BOOT, GLKX_V2_ABI_MARKER, HDR_MAP_BYTES, MAX_STAGED_JUMP_MODULE_BYTES,
-    MAX_STAGED_PAYLOAD_BYTES, MIN_STAGED_PAYLOAD_BYTES, MockStagingRegion, PHYS_STAGING,
-    PHYS_TRAMP, PreparedCachedPayload, StageError, StagedPayloadPlan, StagedSummary, StagingRegion,
-    USER_VADDR_LIMIT_32, ZIMAGE_MAGIC, clear_handoff_header, compute_glk2_header_check,
-    dtb_has_chosen_property, module_supports_glk2_cached, plan_staged_payload,
-    plan_staged_payload_from_slices, prepare_cached_stage_payload, write_glk2_handoff_header,
+    GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, GLKX_FLAG_INPLACE_BOOT, GLKX_FLAGS_ALLOWED,
+    GLKX_IBC_EMU_ABI_MARKER, GLKX_V2_ABI_MARKER, HDR_MAP_BYTES, IbcEmuMode,
+    MAX_IBC_EMU_PAYLOAD_BYTES, MAX_STAGED_JUMP_MODULE_BYTES, MAX_STAGED_PAYLOAD_BYTES,
+    MIN_STAGED_PAYLOAD_BYTES, MockStagingRegion, PHYS_STAGING, PHYS_TRAMP, PreparedCachedPayload,
+    StageError, StagedPayloadPlan, StagedSummary, StagingRegion, USER_VADDR_LIMIT_32, ZIMAGE_MAGIC,
+    clear_handoff_header, compute_glk2_header_check, dtb_has_chosen_property,
+    module_supports_glk2_cached, module_supports_ibc_emu, plan_staged_payload,
+    plan_staged_payload_from_slices, prepare_cached_stage_payload, resolve_glk2_flags,
+    validate_glk2_flags, write_glk2_handoff_header, write_glk2_handoff_header_with_flags,
 };
 pub use state::{
     AttemptPlan, BootState, BootStatus, DEFAULT_STATE_FILENAME, StateError, clear_skip_once,

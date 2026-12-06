@@ -16,7 +16,10 @@
 
 use crate::manifest::{BootManifest, EscapeHatch, ManifestError, PayloadKind};
 use crate::platform::{ChainloadPlatform, KexecRequest};
-use crate::stager::{StagedSummary, module_supports_glk2_cached, prepare_cached_stage_payload};
+use crate::stager::{
+    StagedSummary, module_supports_glk2_cached, module_supports_ibc_emu,
+    prepare_cached_stage_payload,
+};
 use crate::state::{self, BootState, StateError};
 use crate::verify::{self, VerificationReport, VerifyError};
 use std::fmt;
@@ -283,6 +286,17 @@ pub fn execute_boot(
     let module_bytes = loaded.module_bytes;
     let staged_buffers = loaded.staged_buffers;
     let initramfs_path = loaded.initramfs_path;
+
+    // 4a. Fail closed BEFORE burning an attempt or quiescing storage if --ibc-emu was requested
+    //     but the verified oc_kexec_jump.ko does not advertise glkx_ibc_emu=1.
+    if platform.ibc_emu_mode().is_enabled() && !module_supports_ibc_emu(&module_bytes) {
+        return BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::KernelStagingFailed(
+                "kexec_module does not advertise glkx_ibc_emu=1; refusing --ibc-emu boot"
+                    .to_string(),
+            ),
+        };
+    }
 
     // 4b. Re-check Reverse + Escape Hatch AFTER multi-second payload hashing and BEFORE
     //     burning an anti-bootloop attempt (closes FMVSS 111 Reverse TOCTOU race!).

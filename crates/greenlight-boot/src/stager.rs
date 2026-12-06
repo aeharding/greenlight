@@ -41,8 +41,22 @@ pub const GLK2_HDR_XOR_MASK: u32 = 0xa5a5_5a5a;
 /// `GLK2` header flag (bit 0): target Linux 7 kernel supports in-place boot at `0x38000000`
 /// (0 ms trampoline copy; detected from DTB `/chosen/greenlight,inplace-zreladdr`).
 pub const GLKX_FLAG_INPLACE_BOOT: u32 = 0x0000_0001;
+/// `GLK2` header flag (bit 1): Gate 2A RAM-only IBC 1.68.21 emulation (`0x10008000` load +
+/// exact 2-entry ATAGS @ `0x10000100` + `r0=0/r1=0x0efd/r2=0x10000100` + `SCTLR.M=0,I=1,C=1`).
+pub const GLKX_FLAG_IBC_EMU: u32 = 0x0000_0002;
+/// `GLK2` header flag (bit 2): Gate 2A Cold-IBC GPIO reset simulation (`DO_CODEC_RESET=0`,
+/// `DI_ACC_SENSE=out 0`, `DO_BT_EN=0`, `DO_WDI=0`, `DO_WDI_DISABLE=1`; requires `GLKX_FLAG_IBC_EMU`).
+pub const GLKX_FLAG_IBC_COLD_GPIO: u32 = 0x0000_0004;
+/// Union of all valid `GLK2` descriptor flag bits accepted by `oc_kexec_jump.ko`.
+pub const GLKX_FLAGS_ALLOWED: u32 =
+    GLKX_FLAG_INPLACE_BOOT | GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO;
 /// `.modinfo` capability marker embedded in `oc_kexec_jump.ko` when `GLK2` cached staging is supported.
 pub const GLKX_V2_ABI_MARKER: &[u8] = b"glkx_abi=v2_cached\0";
+/// `.modinfo` capability marker embedded in `oc_kexec_jump.ko` when `GLKX_FLAG_IBC_EMU` is supported.
+pub const GLKX_IBC_EMU_ABI_MARKER: &[u8] = b"glkx_ibc_emu=1\0";
+/// Maximum staged payload size permitted in `GLKX_FLAG_IBC_EMU` mode (`32 MiB`, keeping
+/// `0x10008000 + size << 0x37ff0000` trampoline!).
+pub const MAX_IBC_EMU_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 /// Authoritative DTB boolean property under `/chosen` advertising zero-copy `0x38000000` zImage boot.
 pub const DTB_INPLACE_ZRELADDR_PROP: &str = "greenlight,inplace-zreladdr";
 /// Strict Stock Linux 3.0.35 `VMSPLIT_2G` userspace virtual address ceiling (`0x7f000000`).
@@ -121,6 +135,37 @@ pub struct StagedPayloadPlan {
     pub payload_aligned_bytes: usize,
 }
 
+/// Opt-in Gate 2A RAM-only IBC 1.68.21 emulation mode for `oc_kexec_jump.ko` (#46).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IbcEmuMode {
+    /// Normal production soft-kexec (0 ms in-place `0x38000000` or legacy `0x12000000`).
+    #[default]
+    Disabled,
+    /// Emulate IBC 1.68.21 load/registers/ATAGS/SCTLR (`GLKX_FLAG_IBC_EMU`).
+    Standard,
+    /// Emulate IBC 1.68.21 load/registers/ATAGS/SCTLR + reset Stock-vs-IBC diff GPIOs
+    /// (`GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO`).
+    ColdGpio,
+}
+
+impl IbcEmuMode {
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub const fn is_cold_gpio(self) -> bool {
+        matches!(self, Self::ColdGpio)
+    }
+
+    pub const fn to_glk2_flags(self) -> u32 {
+        match self {
+            Self::Disabled => 0,
+            Self::Standard => GLKX_FLAG_IBC_EMU,
+            Self::ColdGpio => GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO,
+        }
+    }
+}
+
 /// Summary returned after `GLK2` handoff preparation succeeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StagedSummary {
@@ -133,6 +178,8 @@ pub struct StagedSummary {
     pub cached_v2: bool,
     /// `true` when DTB `/chosen/greenlight,inplace-zreladdr` armed 0 ms in-place `0x38000000` boot.
     pub in_place_boot: bool,
+    /// Exact `GLK2` descriptor flags word written into `hdr[5]`.
+    pub flags: u32,
 }
 
 /// Staging errors (always fail-closed; `hdr[0..8]` is invalidated before returning).
@@ -254,6 +301,54 @@ pub fn module_supports_glk2_cached(module_bytes: &[u8]) -> bool {
     module_bytes
         .windows(GLKX_V2_ABI_MARKER.len())
         .any(|w| w == GLKX_V2_ABI_MARKER)
+}
+
+/// Return `true` iff `module_bytes` advertises `glkx_ibc_emu=1\0` in `.modinfo`.
+pub fn module_supports_ibc_emu(module_bytes: &[u8]) -> bool {
+    module_bytes
+        .windows(GLKX_IBC_EMU_ABI_MARKER.len())
+        .any(|w| w == GLKX_IBC_EMU_ABI_MARKER)
+}
+
+/// Resolve the exact `GLK2` `hdr[5]` flags word from DTB in-place support and opt-in `IbcEmuMode`.
+///
+/// When `ibc_emu` is enabled, `GLKX_FLAG_INPLACE_BOOT` is strictly cleared (mutually exclusive:
+/// IBC emulation copies the payload to physical `0x10008000`!).
+pub const fn resolve_glk2_flags(in_place_boot: bool, ibc_emu: IbcEmuMode) -> u32 {
+    if ibc_emu.is_enabled() {
+        ibc_emu.to_glk2_flags()
+    } else if in_place_boot {
+        GLKX_FLAG_INPLACE_BOOT
+    } else {
+        0
+    }
+}
+
+/// Validate `GLK2` flags and size invariants matching `oc_kexec_jump.c` fail-closed checks.
+pub fn validate_glk2_flags(flags: u32, payload_aligned_bytes: usize) -> Result<(), StageError> {
+    if (flags & !GLKX_FLAGS_ALLOWED) != 0 {
+        return Err(StageError::IntegrityMismatch(format!(
+            "unknown GLK2 flag bits in 0x{flags:08x} (allowed mask 0x{GLKX_FLAGS_ALLOWED:08x})"
+        )));
+    }
+    if (flags & GLKX_FLAG_INPLACE_BOOT) != 0 && (flags & GLKX_FLAG_IBC_EMU) != 0 {
+        return Err(StageError::IntegrityMismatch(
+            "GLKX_FLAG_INPLACE_BOOT and GLKX_FLAG_IBC_EMU are mutually exclusive".to_string(),
+        ));
+    }
+    if (flags & GLKX_FLAG_IBC_COLD_GPIO) != 0 && (flags & GLKX_FLAG_IBC_EMU) == 0 {
+        return Err(StageError::IntegrityMismatch(
+            "GLKX_FLAG_IBC_COLD_GPIO requires GLKX_FLAG_IBC_EMU".to_string(),
+        ));
+    }
+    if (flags & GLKX_FLAG_IBC_EMU) != 0 && payload_aligned_bytes > MAX_IBC_EMU_PAYLOAD_BYTES {
+        return Err(StageError::InvalidSize {
+            payload_bytes: payload_aligned_bytes as u64,
+            min: MIN_STAGED_PAYLOAD_BYTES,
+            max: MAX_IBC_EMU_PAYLOAD_BYTES,
+        });
+    }
+    Ok(())
 }
 
 /// Compute the `GLK2` header integrity check word (`hdr[7]`) matching `oc_kexec_jump.c`.
@@ -399,12 +494,30 @@ pub fn write_glk2_handoff_header(
     in_place_boot: bool,
     caller_pid: u32,
 ) -> Result<StagedSummary, StageError> {
+    let flags = resolve_glk2_flags(in_place_boot, IbcEmuMode::Disabled);
+    write_glk2_handoff_header_with_flags(region, plan, fnv1a, user_vaddr, flags, caller_pid)
+}
+
+/// Publish the 32-byte `GLK2` handoff descriptor at `0x37ff1000` with explicit validated flags
+/// (`GLKX_FLAG_INPLACE_BOOT`, `GLKX_FLAG_IBC_EMU`, `GLKX_FLAG_IBC_COLD_GPIO`).
+pub fn write_glk2_handoff_header_with_flags(
+    region: &mut dyn StagingRegion,
+    plan: &StagedPayloadPlan,
+    fnv1a: u32,
+    user_vaddr: u32,
+    flags: u32,
+    caller_pid: u32,
+) -> Result<StagedSummary, StageError> {
     if region.len_words() < HDR_WORD_OFF + 8 {
         clear_handoff_header(region);
         return Err(StageError::RegionTooSmall {
             needed_words: HDR_WORD_OFF + 8,
             available_words: region.len_words(),
         });
+    }
+    if let Err(err) = validate_glk2_flags(flags, plan.payload_aligned_bytes) {
+        clear_handoff_header(region);
+        return Err(err);
     }
     if user_vaddr == 0
         || !user_vaddr.is_multiple_of(4)
@@ -418,11 +531,6 @@ pub fn write_glk2_handoff_header(
         )));
     }
 
-    let flags = if in_place_boot {
-        GLKX_FLAG_INPLACE_BOOT
-    } else {
-        0u32
-    };
     let hdr_words = [
         GLK2_MAGIC,
         plan.payload_bytes as u32,
@@ -453,7 +561,8 @@ pub fn write_glk2_handoff_header(
         fnv1a,
         replaced_embedded_dtb: plan.replaced_embedded_dtb,
         cached_v2: true,
-        in_place_boot,
+        in_place_boot: (flags & GLKX_FLAG_INPLACE_BOOT) != 0,
+        flags,
     })
 }
 

@@ -10,17 +10,25 @@
 //!   vault-pack   - Pack `<8 KiB` `GLV1` Wi-Fi/BlueZ/HomeKit/TZ RAM-handoff cache
 //!   vault-unpack - Unpack + optional zero-scrub `GLV1` RAM vault from `0x37ff2000`
 //!   bt-addr      - Native AF_BLUETOOTH MGMT BD_ADDR + radio config (replaces btmgmt)
+//!   kexec-stock  - Pure-Rust Linux 7 -> Stock 3.0.35 kexec software undo (#46)
 
 use greenlight_boot::bt_mgmt::{
     BdAddr, ControllerProbe, ControllerSettingsUpdate, DEFAULT_BT_TIMEOUT_MS, MAX_BT_TIMEOUT_MS,
     MGMT_SETTING_CONNECTABLE, MGMT_SETTING_FAST_CONNECTABLE, MGMT_SETTING_POWERED,
     apply_controller_settings, ensure_public_address, open_native_mgmt, wait_for_controller,
 };
+use greenlight_boot::kexec_stock::{
+    DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, MAX_STOCK_CMDLINE_BYTES,
+    MAX_STOCK_INITRD_BYTES, MAX_STOCK_ZIMAGE_SOLO, StockKexecInputs, execute_stock_kexec,
+    extract_stock_from_toob_image, native_kexec_transport, plan_stock_kexec, read_regular_bounded,
+};
 use greenlight_boot::manifest::{
     BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, SafetyPolicy,
 };
 use greenlight_boot::pack::{PackOptions, discover_artifacts_optional, pack_boot_dir};
 use greenlight_boot::platform::{PlatformConfig, native_platform, read_vault_handoff_mem};
+use greenlight_boot::sha256::Digest;
+use greenlight_boot::stager::{GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, IbcEmuMode};
 use greenlight_boot::vault::{
     PHYS_VAULT, VaultBundle, VaultHandoffError, VaultPackSources, VaultPackWriteOutcome,
     VaultUnpackPaths, collect_vault_bundle, unpack_bundle_to_roots, write_vault_cache_guarded,
@@ -54,6 +62,7 @@ fn main() -> ExitCode {
         "vault-pack" => cmd_vault_pack(&args[1..]),
         "vault-unpack" => cmd_vault_unpack(&args[1..]),
         "bt-addr" => cmd_bt_addr(&args[1..]),
+        "kexec-stock" => cmd_kexec_stock(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`\n");
             print_usage();
@@ -79,6 +88,7 @@ USAGE:
   greenlight-boot vault-pack   --out <FILE> [--data-dir <DIR>] [--wifi-psk <FILE>] [--bluez-dir <DIR>] [--carplay-dir <DIR>] [--allow-empty]
   greenlight-boot vault-unpack [--phys 0x37ff2000] [--dev <PATH>] [--scrub] [--run-dir <DIR>] [--bluez-dir <DIR>] [--carplay-dir <DIR>]
   greenlight-boot bt-addr      [--index 0] [--timeout-ms 3000] [--info | [--set] <XX:XX:XX:XX:XX:XX>] [--power on|off] [--connectable on|off] [--fast-conn on|off]
+  greenlight-boot kexec-stock  (--ffx00-image <FILE> | --zimage <FILE> [--initrd <FILE>]) [--cmdline <STR> | --cmdline-file <FILE>] [--zimage-sha256 <HEX>] [--initrd-sha256 <HEX>] [--mach-type 0x0efd] [--revision 0x63000] [--mem-size-mib 1024] [--dry-run | --load-only]
 
 PLATFORM OPTIONS (dry-run / boot):
   --reverse-gpio <PATH>     Override sysfs Reverse GPIO path (default: /sys/class/gpio/Reverse/value)
@@ -88,6 +98,8 @@ PLATFORM OPTIONS (dry-run / boot):
   --quiesce-mount <PATH>    Mountpoint to remount RO before kexec (default: /tmp/mnt/data_persist)
   --vault-file <PATH>       Optional pre-packed <8 KiB GLV1 vault cache (default: <boot-dir>/greenlight-vault.bin)
   --vault-dir <DIR>         Optional GL_DATA directory to pack into <8 KiB GLV1 RAM vault before kexec
+  --ibc-emu                 Gate 2A RAM emulation: emulate IBC 1.68.21 @ 0x10008000 + ATAGS + SCTLR
+  --ibc-cold-gpio           Gate 2A: with --ibc-emu, also reset Stock-vs-IBC diff GPIOs before jump
 
 PACK OPTIONS:
   --out-dir <DIR>                 Destination FAT32 CMUBOOT directory (required)
@@ -145,6 +157,8 @@ fn parse_common_boot_args(args: &[String], allow_platform: bool, allow_params: b
         platform_cfg.explicit_reverse_polarity = true;
     }
 
+    let mut ibc_emu = false;
+    let mut ibc_cold_gpio = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -184,6 +198,12 @@ fn parse_common_boot_args(args: &[String], allow_platform: bool, allow_params: b
                 let p = PathBuf::from(next_val(args, &mut i, "--vault-dir")?);
                 platform_cfg.vault_dir = Some(p);
             }
+            "--ibc-emu" if allow_platform => {
+                ibc_emu = true;
+            }
+            "--ibc-cold-gpio" if allow_platform => {
+                ibc_cold_gpio = true;
+            }
             "--module-params" if allow_params => {
                 module_params = next_val(args, &mut i, "--module-params")?;
             }
@@ -191,6 +211,16 @@ fn parse_common_boot_args(args: &[String], allow_platform: bool, allow_params: b
         }
         i += 1;
     }
+
+    if ibc_cold_gpio && !ibc_emu {
+        return Err("`--ibc-cold-gpio` requires `--ibc-emu`".to_string());
+    }
+    platform_cfg.ibc_emu_mode = match (ibc_emu, ibc_cold_gpio) {
+        (false, false) => IbcEmuMode::Disabled,
+        (true, false) => IbcEmuMode::Standard,
+        (true, true) => IbcEmuMode::ColdGpio,
+        (false, true) => unreachable!(),
+    };
 
     let (boot_dir, manifest_path) = resolve_boot_and_manifest(boot_dir, manifest_path);
     if allow_platform {
@@ -368,7 +398,7 @@ fn cmd_boot(args: &[String]) -> i32 {
         } => {
             if let Some(st) = staged_summary {
                 println!(
-                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={} staged_phys=0x{:08x} staged_bytes={} fnv1a=0x{:08x} cached_v2={} inplace={} remaining={}/{} boot_count={}",
+                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={} staged_phys=0x{:08x} staged_bytes={} fnv1a=0x{:08x} cached_v2={} inplace={} ibc_emu={} ibc_cold_gpio={} remaining={}/{} boot_count={}",
                     manifest.name,
                     manifest.kexec_mode,
                     st.phys_addr,
@@ -376,6 +406,8 @@ fn cmd_boot(args: &[String]) -> i32 {
                     st.fnv1a,
                     usize::from(st.cached_v2),
                     usize::from(st.in_place_boot),
+                    usize::from((st.flags & GLKX_FLAG_IBC_EMU) != 0),
+                    usize::from((st.flags & GLKX_FLAG_IBC_COLD_GPIO) != 0),
                     persisted_state.remaining_attempts,
                     persisted_state.max_attempts,
                     persisted_state.boot_count
@@ -980,6 +1012,267 @@ fn cmd_bt_addr(args: &[String]) -> i32 {
         Err(e) => {
             eprintln!("BT_ADDR_FAIL: {e}");
             1
+        }
+    }
+}
+
+fn parse_u32_hex_or_dec(raw: &str, flag: &str) -> Result<u32, String> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16)
+            .map_err(|_| format!("invalid hex value `{raw}` for `{flag}`"))
+    } else {
+        raw.parse::<u32>()
+            .map_err(|_| format!("invalid integer value `{raw}` for `{flag}`"))
+    }
+}
+
+fn cmd_kexec_stock(args: &[String]) -> i32 {
+    let mut ffx00_image: Option<PathBuf> = None;
+    let mut zimage_path: Option<PathBuf> = None;
+    let mut initrd_path: Option<PathBuf> = None;
+    let mut cmdline_arg: Option<String> = None;
+    let mut cmdline_file: Option<PathBuf> = None;
+    let mut expected_zimage_sha256: Option<Digest> = None;
+    let mut expected_initrd_sha256: Option<Digest> = None;
+    let mut mach_type: u32 = DEFAULT_STOCK_MACH_TYPE;
+    let mut revision: u32 = DEFAULT_STOCK_ATAG_REVISION;
+    let mut mem_size_mib: u32 = 1024;
+    let mut dry_run_only = false;
+    let mut load_only = false;
+    let mut reverse_gpio: Option<PathBuf> = None;
+    let mut reverse_active_low = false; // Linux 7 raw gpio43 is active-HIGH by default
+    let mut explicit_reverse_polarity = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let step: Result<(), String> = (|| {
+            match args[i].as_str() {
+                "--ffx00-image" => {
+                    ffx00_image = Some(PathBuf::from(next_val(args, &mut i, "--ffx00-image")?));
+                }
+                "--zimage" => {
+                    zimage_path = Some(PathBuf::from(next_val(args, &mut i, "--zimage")?));
+                }
+                "--initrd" => {
+                    initrd_path = Some(PathBuf::from(next_val(args, &mut i, "--initrd")?));
+                }
+                "--cmdline" => {
+                    cmdline_arg = Some(next_val(args, &mut i, "--cmdline")?);
+                }
+                "--cmdline-file" => {
+                    cmdline_file = Some(PathBuf::from(next_val(args, &mut i, "--cmdline-file")?));
+                }
+                "--zimage-sha256" => {
+                    let raw = next_val(args, &mut i, "--zimage-sha256")?;
+                    expected_zimage_sha256 = Some(
+                        Digest::from_hex(&raw)
+                            .map_err(|e| format!("invalid --zimage-sha256: {e}"))?,
+                    );
+                }
+                "--initrd-sha256" => {
+                    let raw = next_val(args, &mut i, "--initrd-sha256")?;
+                    expected_initrd_sha256 = Some(
+                        Digest::from_hex(&raw)
+                            .map_err(|e| format!("invalid --initrd-sha256: {e}"))?,
+                    );
+                }
+                "--mach-type" => {
+                    let raw = next_val(args, &mut i, "--mach-type")?;
+                    mach_type = parse_u32_hex_or_dec(&raw, "--mach-type")?;
+                }
+                "--revision" => {
+                    let raw = next_val(args, &mut i, "--revision")?;
+                    revision = parse_u32_hex_or_dec(&raw, "--revision")?;
+                }
+                "--mem-size-mib" => {
+                    let raw = next_val(args, &mut i, "--mem-size-mib")?;
+                    mem_size_mib = parse_u32_hex_or_dec(&raw, "--mem-size-mib")?;
+                }
+                "--reverse-gpio" => {
+                    reverse_gpio = Some(PathBuf::from(next_val(args, &mut i, "--reverse-gpio")?));
+                }
+                "--reverse-active-high" => {
+                    reverse_active_low = false;
+                    explicit_reverse_polarity = true;
+                }
+                "--reverse-active-low" => {
+                    reverse_active_low = true;
+                    explicit_reverse_polarity = true;
+                }
+                "--dry-run" => {
+                    dry_run_only = true;
+                }
+                "--load-only" => {
+                    load_only = true;
+                }
+                other => return Err(format!("unknown argument `{other}`")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = step {
+            eprintln!("KEXEC_STOCK_FAIL: {e}");
+            return 1;
+        }
+        i += 1;
+    }
+
+    if dry_run_only && load_only {
+        eprintln!("KEXEC_STOCK_FAIL: `--dry-run` and `--load-only` are mutually exclusive");
+        return 1;
+    }
+    if cmdline_arg.is_some() && cmdline_file.is_some() {
+        eprintln!("KEXEC_STOCK_FAIL: `--cmdline` and `--cmdline-file` are mutually exclusive");
+        return 1;
+    }
+    if ffx00_image.is_some() && (zimage_path.is_some() || initrd_path.is_some()) {
+        eprintln!(
+            "KEXEC_STOCK_FAIL: `--ffx00-image` cannot be combined with `--zimage` or `--initrd`"
+        );
+        return 1;
+    }
+    if ffx00_image.is_none() && zimage_path.is_none() {
+        eprintln!("KEXEC_STOCK_FAIL: must provide either `--ffx00-image <FILE>` or `--zimage <FILE>`");
+        return 1;
+    }
+    let Some(mem_size_bytes) = mem_size_mib.checked_mul(1024 * 1024) else {
+        eprintln!("KEXEC_STOCK_FAIL: `--mem-size-mib {mem_size_mib}` overflows 32-bit address space");
+        return 1;
+    };
+
+    // Optional FMVSS 111 Reverse check before loading/executing kexec.
+    if let Some(ref rev_path) = reverse_gpio {
+        let cfg = PlatformConfig {
+            reverse_gpio_paths: vec![rev_path.clone()],
+            explicit_reverse_gpio: true,
+            reverse_gpio_export_num: None,
+            reverse_active_low,
+            explicit_reverse_polarity,
+            ..PlatformConfig::default()
+        };
+        let mut plat = native_platform(cfg);
+        match plat.is_reverse_engaged() {
+            Ok(true) => {
+                eprintln!("KEXEC_STOCK_DEFERRED [REVERSE_ENGAGED]: FMVSS 111 Reverse GPIO asserted");
+                return 13;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("KEXEC_STOCK_DEFERRED [REVERSE_PROBE_FAILED]: {e}");
+                return 13;
+            }
+        }
+    }
+
+    let (zimage, initrd, mut cmdline) = if let Some(ref img_path) = ffx00_image {
+        match extract_stock_from_toob_image(img_path) {
+            Ok(ext) => (ext.zimage, ext.initrd, ext.cmdline),
+            Err(e) => {
+                eprintln!("KEXEC_STOCK_FAIL: {e}");
+                return 11;
+            }
+        }
+    } else {
+        let zpath = zimage_path.as_ref().unwrap();
+        let zbytes = match read_regular_bounded(zpath, MAX_STOCK_ZIMAGE_SOLO as u64) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("KEXEC_STOCK_FAIL: {e}");
+                return 11;
+            }
+        };
+        let ibytes = if let Some(ref ipath) = initrd_path {
+            match read_regular_bounded(ipath, MAX_STOCK_INITRD_BYTES as u64) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!("KEXEC_STOCK_FAIL: {e}");
+                    return 11;
+                }
+            }
+        } else {
+            None
+        };
+        (zbytes, ibytes, String::new())
+    };
+
+    if let Some(c) = cmdline_arg {
+        cmdline = c;
+    } else if let Some(ref cpath) = cmdline_file {
+        match read_regular_bounded(cpath, (MAX_STOCK_CMDLINE_BYTES + 512) as u64) {
+            Ok(raw) => {
+                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                match std::str::from_utf8(&raw[..end]) {
+                    Ok(s) => cmdline = s.trim_end_matches(['\r', '\n']).to_string(),
+                    Err(e) => {
+                        eprintln!("KEXEC_STOCK_FAIL: non-UTF-8 cmdline file: {e}");
+                        return 11;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("KEXEC_STOCK_FAIL: {e}");
+                return 11;
+            }
+        }
+    }
+
+    let plan = match plan_stock_kexec(StockKexecInputs {
+        zimage,
+        initrd,
+        cmdline,
+        mach_type,
+        revision,
+        mem_size_bytes,
+        expected_zimage_sha256,
+        expected_initrd_sha256,
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("KEXEC_STOCK_FAIL: {e}");
+            return 11;
+        }
+    };
+
+    if dry_run_only {
+        println!(
+            "KEXEC_STOCK_DRY_RUN: entry=0x{:08x} mach_type=0x{:04x} atags=0x{:08x} zimage=0x{:08x} segments={} zimage_sha256={}{}",
+            plan.entry_phys,
+            plan.mach_type,
+            plan.atags_phys,
+            plan.zimage_phys,
+            plan.segments.len(),
+            plan.zimage_sha256,
+            plan.initrd_sha256
+                .map(|d| format!(" initrd_sha256={d}"))
+                .unwrap_or_default()
+        );
+        for seg in &plan.segments {
+            println!(
+                "  segment {:14} phys=0x{:08x} bufsz={} memsz={}",
+                seg.name,
+                seg.phys_addr,
+                seg.data.len(),
+                seg.mem_size
+            );
+        }
+        return 0;
+    }
+
+    let mut transport = native_kexec_transport();
+    match execute_stock_kexec(&plan, transport.as_mut(), load_only) {
+        Ok(()) => {
+            println!(
+                "KEXEC_STOCK_OK: entry=0x{:08x} mach_type=0x{:04x} segments={} load_only={} zimage_sha256={}",
+                plan.entry_phys,
+                plan.mach_type,
+                plan.segments.len(),
+                usize::from(load_only),
+                plan.zimage_sha256
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("KEXEC_STOCK_FAIL: {e}");
+            15
         }
     }
 }

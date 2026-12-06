@@ -1,0 +1,412 @@
+//! Exhaustive offline tests for `option-a2-ffx00` against full 22.9 MiB (44,744-sector)
+//! synthetic `/dev/ffx00` images (ZERO flash writes!).
+
+use option_a2_ffx00::sha256::Sha256;
+use option_a2_ffx00::{
+    ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, FDT_MAGIC_BE, FFX_ERASED_FILL_BYTE,
+    FFX00_TOTAL_BYTES, FFX00_TOTAL_SECTORS, InstallOptions, LINUX7_CMDLINE_SECTOR,
+    LINUX7_KERNEL_START_SECTOR, LINUX7_MAX_END_SECTOR_EXCL, LINUX7_MAX_KERNEL_BYTES,
+    LINUX7_MAX_KERNEL_SECTORS, OptionA2Error, RevertOptions, SECTOR_SIZE,
+    STOCK_PROTECTED_FIRST_SECTOR, STOCK_PROTECTED_LAST_SECTOR_INCL, TOOB_ENTRIES_OFFSET,
+    TOOB_ENTRY_SIZE, TOOB_MAGIC, TOOB_TYPE_CMDLINE, TOOB_TYPE_INITRD, TOOB_TYPE_KERNEL,
+    WriteSafetyAuth, build_cmdline_sector, build_option_a2_toob_sector, inspect_target,
+    install_option_a2, parse_toob_sector, revert_to_factory, simulate_ibc_ffx_read_ok,
+    validate_target_path, validate_zimage_dtb, verify_option_a2,
+};
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "option-a2-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Build a valid synthetic ARM32 `zImage-dtb` (`zImage` header + appended FDT header).
+fn make_synthetic_zimage_dtb(zimage_len: usize, fdt_len: usize) -> Vec<u8> {
+    assert!(zimage_len >= 64 && fdt_len >= 40);
+    let mut buf = vec![0x5au8; zimage_len + fdt_len];
+    buf[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4]
+        .copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+    buf[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes()); // _start = 0
+    buf[0x2c..0x30].copy_from_slice(&(zimage_len as u32).to_le_bytes()); // _end = zimage_len
+    buf[zimage_len..zimage_len + 4].copy_from_slice(&FDT_MAGIC_BE);
+    buf[zimage_len + 4..zimage_len + 8].copy_from_slice(&(fdt_len as u32).to_be_bytes());
+    // Deterministic non-trivial bytes for strong SHA-256 verification
+    for (i, b) in buf[0x40..zimage_len].iter_mut().enumerate() {
+        *b = ((i * 37 + 13) & 0xff) as u8;
+    }
+    buf
+}
+
+/// Build a realistic 22,908,928-byte (44,744-sector) synthetic factory `/dev/ffx00` image
+/// matching the exact Mazda 74.00.324A sector map (sectors 1..7,788 populated, 7,789..44,743 pure 0xfe).
+fn make_synthetic_factory_ffx00() -> (Vec<u8>, [u8; SECTOR_SIZE]) {
+    let mut img = vec![FFX_ERASED_FILL_BYTE; FFX00_TOTAL_BYTES as usize];
+    let mut sec0 = [0u8; SECTOR_SIZE];
+    sec0[0..4].copy_from_slice(&TOOB_MAGIC.to_le_bytes());
+    sec0[4..8].copy_from_slice(&3u32.to_le_bytes());
+
+    let write_e = |buf: &mut [u8; SECTOR_SIZE], idx: usize, kind: u32, pbytes: u32, start: u32, nsec: u32| {
+        let off = TOOB_ENTRIES_OFFSET + idx * (TOOB_ENTRY_SIZE as usize);
+        buf[off..off + 4].copy_from_slice(&kind.to_le_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&TOOB_ENTRY_SIZE.to_le_bytes());
+        buf[off + 8..off + 12].copy_from_slice(&pbytes.to_le_bytes());
+        buf[off + 12..off + 16].copy_from_slice(&start.to_le_bytes());
+        buf[off + 16..off + 20].copy_from_slice(&nsec.to_le_bytes());
+    };
+    // Exact factory sector geometry: zImage 1..4698, cmdline 4698..4699, initrd 4699..7784
+    write_e(&mut sec0, 0, TOOB_TYPE_KERNEL, 2_404_776, 1, 4_697);
+    write_e(&mut sec0, 1, TOOB_TYPE_CMDLINE, 125, 4_698, 1);
+    write_e(&mut sec0, 2, TOOB_TYPE_INITRD, 1_579_277, 4_699, 3_085);
+
+    img[0..SECTOR_SIZE].copy_from_slice(&sec0);
+    // Populate deterministic Stock bytes across sectors 1..=7,788
+    let stock_start = (STOCK_PROTECTED_FIRST_SECTOR as usize) * SECTOR_SIZE;
+    let stock_end = ((STOCK_PROTECTED_LAST_SECTOR_INCL + 1) as usize) * SECTOR_SIZE;
+    for (i, b) in img[stock_start..stock_end].iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(17) ^ (i >> 8)) & 0xff) as u8;
+    }
+    (img, sec0)
+}
+
+#[test]
+fn sha256_nist_vectors() {
+    assert_eq!(
+        Sha256::hash_bytes(b"").to_string(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        Sha256::hash_bytes(b"abc").to_string(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn ibc_0x00912af8_bulk_read_off_by_one_simulator_catches_oob_and_accepts_safe_window() {
+    // 1. Exact device end (44,744) MUST FAIL due to IBC 0x00912af8 `mov r5, #1` +1-page OOB!
+    let full_to_end = FFX00_TOTAL_SECTORS - LINUX7_KERNEL_START_SECTOR;
+    assert!(matches!(
+        simulate_ibc_ffx_read_ok(LINUX7_KERNEL_START_SECTOR, full_to_end, FFX00_TOTAL_SECTORS),
+        Err(OptionA2Error::IbcReadBugRisk(_))
+    ));
+    // Exact spp=16 boundary (44,744 / 16 = 2,796 pages; 8,208 + 36,528 = 44,736 -> 513 + 2,283 + 1 = 2,797 > 2,796) MUST FAIL!
+    assert!(matches!(
+        simulate_ibc_ffx_read_ok(
+            LINUX7_KERNEL_START_SECTOR,
+            full_to_end - 8,
+            FFX00_TOTAL_SECTORS
+        ),
+        Err(OptionA2Error::IbcReadBugRisk(_))
+    ));
+
+    // 2. Maximum Option A2 ceiling (36,472 sectors -> end 44,680, 64 sectors headroom) MUST PASS!
+    assert!(
+        simulate_ibc_ffx_read_ok(
+            LINUX7_KERNEL_START_SECTOR,
+            LINUX7_MAX_KERNEL_SECTORS,
+            FFX00_TOTAL_SECTORS
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        LINUX7_KERNEL_START_SECTOR + LINUX7_MAX_KERNEL_SECTORS,
+        LINUX7_MAX_END_SECTOR_EXCL
+    );
+    // 3. Current 16.95 MiB Phase 1.5 unified zImage-dtb (34,715 sectors) MUST PASS!
+    assert!(simulate_ibc_ffx_read_ok(LINUX7_KERNEL_START_SECTOR, 34_715, FFX00_TOTAL_SECTORS).is_ok());
+    // 4. 1-sector cmdline @ 8,192 MUST PASS!
+    assert!(simulate_ibc_ffx_read_ok(LINUX7_CMDLINE_SECTOR, 1, FFX00_TOTAL_SECTORS).is_ok());
+}
+
+#[test]
+fn forbidden_targets_and_safety_interlocks_fail_closed() {
+    for bad in [
+        "/dev/mtd0",
+        "/dev/mtd2",
+        "/dev/mtdblock0",
+        "/sys/bus/nvmem/devices/imx-ocotp0/nvmem",
+        "/dev/mmcblk0",
+        "/dev/spidev0.0",
+        "/dev/kmem",
+        "/dev/sda",
+    ] {
+        assert!(
+            matches!(
+                validate_target_path(Path::new(bad)),
+                Err(OptionA2Error::ForbiddenTarget(_))
+            ),
+            "expected ForbiddenTarget for {bad}"
+        );
+    }
+    assert!(validate_target_path(Path::new("/dev/ffx00")).is_ok());
+    assert!(validate_target_path(Path::new("/tmp/mock-ffx00.bin")).is_ok());
+
+    // zImage without appended DTB must fail closed!
+    let mut raw_z = vec![0u8; 8192];
+    raw_z[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4]
+        .copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+    raw_z[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+    raw_z[0x2c..0x30].copy_from_slice(&8192u32.to_le_bytes());
+    assert!(matches!(
+        validate_zimage_dtb(&raw_z),
+        Err(OptionA2Error::InvalidInput(_))
+    ));
+
+    // Oversized zImage-dtb (> 17.808 MiB) must fail closed!
+    let oversized = make_synthetic_zimage_dtb(LINUX7_MAX_KERNEL_BYTES, 4096);
+    assert!(matches!(
+        validate_zimage_dtb(&oversized),
+        Err(OptionA2Error::InvalidInput(_))
+    ));
+
+    // Empty cmdline must fail closed (prevents IBC strlen(NULL) trap)!
+    assert!(matches!(
+        build_cmdline_sector(""),
+        Err(OptionA2Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn offline_22_9_mib_mock_install_verify_and_byte_identical_factory_revert() {
+    let dir = TempDir::new("full-22-9mib-roundtrip");
+    let target_path = dir.path().join("mock-ffx00.bin");
+    let factory_s0_path = dir.path().join("ffx00-sector0.bin");
+    let zimage_path = dir.path().join("zImage-7.3.7-dtb");
+
+    let (factory_img, factory_s0) = make_synthetic_factory_ffx00();
+    let factory_full_sha = Sha256::hash_bytes(&factory_img);
+    let factory_s0_sha = Sha256::hash_bytes(&factory_s0);
+    let stock_start = (STOCK_PROTECTED_FIRST_SECTOR as usize) * SECTOR_SIZE;
+    let stock_end = ((STOCK_PROTECTED_LAST_SECTOR_INCL + 1) as usize) * SECTOR_SIZE;
+    let factory_stock_sha = Sha256::hash_bytes(&factory_img[stock_start..stock_end]);
+
+    fs::write(&target_path, &factory_img).unwrap();
+    fs::write(&factory_s0_path, factory_s0).unwrap();
+
+    // Realistic multi-MiB synthetic pure-LZ4 Linux 7 zImage-dtb (16.95 MiB = 17,774,080 B -> 34,715 sectors!)
+    let zimage_dtb = make_synthetic_zimage_dtb(17_733_120, 40_960);
+    assert_eq!(zimage_dtb.len(), 17_774_080);
+    let zimage_sha = Sha256::hash_bytes(&zimage_dtb);
+    fs::write(&zimage_path, &zimage_dtb).unwrap();
+
+    // 1. Read-only inspect on fresh factory mock
+    let insp = inspect_target(&target_path).expect("inspect factory");
+    assert_eq!(insp.size_bytes, FFX00_TOTAL_BYTES);
+    assert_eq!(insp.sector0_sha256, factory_s0_sha);
+    assert_eq!(insp.stock_protected_sha256, factory_stock_sha);
+    assert!(insp.tail_is_erased_fe);
+    assert!(insp.ibc_sim_all_ok);
+
+    // 2. Refuse writing to regular file without --allow-regular-file!
+    let refused = install_option_a2(
+        &target_path,
+        &zimage_path,
+        &factory_s0_path,
+        &InstallOptions {
+            dry_run: false,
+            auth: WriteSafetyAuth::default(),
+            ..InstallOptions::default()
+        },
+    );
+    assert!(matches!(refused, Err(OptionA2Error::SafetyInterlock(_))));
+
+    // 3. Dry-run mutates 0 bytes!
+    let dry = install_option_a2(
+        &target_path,
+        &zimage_path,
+        &factory_s0_path,
+        &InstallOptions {
+            expected_stock_sha256: Some(factory_stock_sha),
+            expected_zimage_sha256: Some(zimage_sha),
+            dry_run: true,
+            ..InstallOptions::default()
+        },
+    )
+    .expect("dry run");
+    assert!(dry.dry_run && !dry.sector0_flipped);
+    assert_eq!(dry.zimage_sectors, 34_715);
+    assert_eq!(dry.tail_margin_sectors, 1_821);
+    assert_eq!(Sha256::hash_bytes(&fs::read(&target_path).unwrap()), factory_full_sha);
+
+    // 4. Stage-A-only writes Linux 7 payload while sector 0 STILL boots Stock 3.0.35!
+    let stage_a = install_option_a2(
+        &target_path,
+        &zimage_path,
+        &factory_s0_path,
+        &InstallOptions {
+            expected_stock_sha256: Some(factory_stock_sha),
+            expected_zimage_sha256: Some(zimage_sha),
+            stage_a_only: true,
+            dry_run: false,
+            auth: WriteSafetyAuth {
+                allow_regular_file: true,
+                ..WriteSafetyAuth::default()
+            },
+            ..InstallOptions::default()
+        },
+    )
+    .expect("stage-a-only");
+    assert!(!stage_a.sector0_flipped);
+    let after_a = fs::read(&target_path).unwrap();
+    assert_eq!(&after_a[0..SECTOR_SIZE], &factory_s0);
+    assert_eq!(Sha256::hash_bytes(&after_a[stock_start..stock_end]), factory_stock_sha);
+
+    // 5. Full Stage A + Stage B install -> verify exact 2-entry TOOB & intact Stock sectors!
+    let inst = install_option_a2(
+        &target_path,
+        &zimage_path,
+        &factory_s0_path,
+        &InstallOptions {
+            cmdline: "greenlight.direct_ibc=1".to_string(),
+            expected_stock_sha256: Some(factory_stock_sha),
+            expected_zimage_sha256: Some(zimage_sha),
+            stage_a_only: false,
+            dry_run: false,
+            auth: WriteSafetyAuth {
+                allow_regular_file: true,
+                ..WriteSafetyAuth::default()
+            },
+            ..InstallOptions::default()
+        },
+    )
+    .expect("full option-a2 install");
+    assert!(inst.sector0_flipped);
+    assert_eq!(inst.stock_protected_sha256, factory_stock_sha);
+
+    let installed_bytes = fs::read(&target_path).unwrap();
+    let parsed_s0 = parse_toob_sector(&installed_bytes[0..SECTOR_SIZE]).unwrap();
+    assert_eq!(parsed_s0.entries.len(), 2);
+    assert_eq!(parsed_s0.entries[0].kind, TOOB_TYPE_KERNEL);
+    assert_eq!(parsed_s0.entries[0].start_sector, LINUX7_KERNEL_START_SECTOR);
+    assert_eq!(parsed_s0.entries[0].num_sectors, 34_715);
+    assert_eq!(parsed_s0.entries[1].kind, TOOB_TYPE_CMDLINE);
+    assert_eq!(parsed_s0.entries[1].start_sector, LINUX7_CMDLINE_SECTOR);
+    assert_eq!(parsed_s0.entries[1].num_sectors, 1);
+
+    let ver = verify_option_a2(&target_path, &zimage_path, Some(factory_stock_sha))
+        .expect("verify installed Option A2");
+    assert_eq!(ver.zimage_sha256, zimage_sha);
+    assert_eq!(ver.stock_protected_sha256, factory_stock_sha);
+    assert_eq!(ver.cmdline, "greenlight.direct_ibc=1");
+    assert_eq!(ver.tail_margin_sectors, 1_821);
+
+    // Tail headroom sectors (42,923..44,744) must still be untouched 0xfe!
+    let tail_off = ((LINUX7_KERNEL_START_SECTOR + 34_715) as usize) * SECTOR_SIZE;
+    assert!(installed_bytes[tail_off..].iter().all(|&b| b == FFX_ERASED_FILL_BYTE));
+
+    // 6. 1-command revert WITH --restore-erased-fill -> BYTE-IDENTICAL 22.9 MiB FACTORY SHA-256!!
+    let rev = revert_to_factory(
+        &target_path,
+        &factory_s0_path,
+        &RevertOptions {
+            expected_stock_sha256: Some(factory_stock_sha),
+            restore_erased_fill: true,
+            dry_run: false,
+            auth: WriteSafetyAuth {
+                allow_regular_file: true,
+                ..WriteSafetyAuth::default()
+            },
+        },
+    )
+    .expect("byte-identical factory revert");
+    assert!(rev.restored_erased_fill);
+    assert_eq!(rev.factory_sector0_sha256, factory_s0_sha);
+    assert_eq!(rev.stock_protected_sha256, factory_stock_sha);
+    assert_eq!(
+        rev.full_image_sha256, factory_full_sha,
+        "Full 22,908,928-byte mock image MUST revert byte-for-byte identical to factory SHA-256!"
+    );
+
+    // 7. Symlink target must be rejected fail-closed
+    let link_path = dir.path().join("sneaky-link.bin");
+    symlink(&target_path, &link_path).unwrap();
+    assert!(matches!(
+        inspect_target(&link_path),
+        Err(OptionA2Error::ForbiddenTarget(_))
+    ));
+
+    // 8. CLI E2E smoke (inspect -> install -> verify -> revert --restore-erased-fill)
+    let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
+    let run_cli = |args: &[&str]| {
+        let out = Command::new(bin).args(args).output().expect("run cli");
+        assert!(
+            out.status.success(),
+            "CLI {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let s_t = target_path.to_str().unwrap();
+    let s_z = zimage_path.to_str().unwrap();
+    let s_f = factory_s0_path.to_str().unwrap();
+    let s_stk = factory_stock_sha.to_string();
+
+    let out_ins = run_cli(&[
+        "install",
+        "--target",
+        s_t,
+        "--zimage-dtb",
+        s_z,
+        "--factory-sector0",
+        s_f,
+        "--expected-stock-sha256",
+        &s_stk,
+        "--allow-regular-file",
+    ]);
+    assert!(out_ins.contains("INSTALL_OK:") && out_ins.contains("sector0_flipped=1"));
+
+    let out_ver = run_cli(&[
+        "verify",
+        "--target",
+        s_t,
+        "--zimage-dtb",
+        s_z,
+        "--expected-stock-sha256",
+        &s_stk,
+    ]);
+    assert!(out_ver.contains("VERIFY_OK:"));
+
+    let out_rev = run_cli(&[
+        "revert",
+        "--target",
+        s_t,
+        "--factory-sector0",
+        s_f,
+        "--expected-stock-sha256",
+        &s_stk,
+        "--restore-erased-fill",
+        "--allow-regular-file",
+    ]);
+    assert!(out_rev.contains(&format!("full_image_sha256={factory_full_sha}")));
+
+    // Verify helper self-check for build_option_a2_toob_sector
+    let built = build_option_a2_toob_sector(zimage_dtb.len() as u32, 34_715, 24).unwrap();
+    assert_eq!(parse_toob_sector(&built).unwrap().entries.len(), 2);
+}

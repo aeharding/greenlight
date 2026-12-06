@@ -4393,3 +4393,388 @@ fn linux_platform_stage_vault_and_clear_scrubs_backing_mem_cleanly() {
     plat.clear_staged_vault().expect("scrub vault");
     assert!(fs::read(&backing).unwrap().iter().all(|&b| b == 0));
 }
+
+#[test]
+fn ibc_emu_glk2_flags_validation_and_module_capability_gate() {
+    use greenlight_boot::{
+        BootOutcome, FallthroughReason, GLK2_MAGIC, GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU,
+        GLKX_FLAG_INPLACE_BOOT, GLKX_IBC_EMU_ABI_MARKER, GLKX_V2_ABI_MARKER, IbcEmuMode,
+        MAX_IBC_EMU_PAYLOAD_BYTES, MockPlatform, MockStagingRegion, StageError, StagedPayloadPlan,
+        compute_glk2_header_check, execute_boot, module_supports_ibc_emu, resolve_glk2_flags,
+        validate_glk2_flags, write_glk2_handoff_header_with_flags,
+    };
+
+    // 1. Flag resolution & validation fail-closed checks
+    assert_eq!(resolve_glk2_flags(true, IbcEmuMode::Disabled), GLKX_FLAG_INPLACE_BOOT);
+    assert_eq!(resolve_glk2_flags(false, IbcEmuMode::Disabled), 0);
+    // IBC emulation strictly clears INPLACE_BOOT even when DTB supports in-place!
+    assert_eq!(resolve_glk2_flags(true, IbcEmuMode::Standard), GLKX_FLAG_IBC_EMU);
+    assert_eq!(
+        resolve_glk2_flags(true, IbcEmuMode::ColdGpio),
+        GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO
+    );
+
+    assert!(validate_glk2_flags(GLKX_FLAG_IBC_EMU, 17 * 1024 * 1024).is_ok());
+    assert!(
+        validate_glk2_flags(GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO, 17 * 1024 * 1024).is_ok()
+    );
+    assert!(matches!(
+        validate_glk2_flags(GLKX_FLAG_INPLACE_BOOT | GLKX_FLAG_IBC_EMU, 4096),
+        Err(StageError::IntegrityMismatch(_))
+    ));
+    assert!(matches!(
+        validate_glk2_flags(GLKX_FLAG_IBC_COLD_GPIO, 4096),
+        Err(StageError::IntegrityMismatch(_))
+    ));
+    assert!(matches!(
+        validate_glk2_flags(0x80, 4096),
+        Err(StageError::IntegrityMismatch(_))
+    ));
+    assert!(matches!(
+        validate_glk2_flags(GLKX_FLAG_IBC_EMU, MAX_IBC_EMU_PAYLOAD_BYTES + 32),
+        Err(StageError::InvalidSize { .. })
+    ));
+
+    // Direct descriptor write with IBC_EMU | IBC_COLD_GPIO
+    let mut region = MockStagingRegion::for_header();
+    let plan = StagedPayloadPlan {
+        kernel_staged_len: 4096,
+        kernel_file_len: 4096,
+        replaced_embedded_dtb: false,
+        dtb_len: 64,
+        payload_bytes: 4160,
+        payload_aligned_bytes: 4160,
+    };
+    let summary = write_glk2_handoff_header_with_flags(
+        &mut region,
+        &plan,
+        0x1234_5678,
+        0x1000_4000,
+        GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO,
+        4242,
+    )
+    .expect("write IBC_EMU descriptor");
+    assert!(!summary.in_place_boot);
+    assert_eq!(summary.flags, GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
+    let hdr = region.header_v2();
+    assert_eq!(hdr[0], GLK2_MAGIC);
+    assert_eq!(hdr[5], GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
+    assert_eq!(
+        hdr[7],
+        compute_glk2_header_check([hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6]])
+    );
+
+    // 2. End-to-end execute_boot fail-closed when module lacks glkx_ibc_emu=1
+    let mut old_ko = b"\x7fELF\x01\x01\x01\x00".to_vec();
+    old_ko.extend_from_slice(GLKX_V2_ABI_MARKER);
+    assert!(!module_supports_ibc_emu(&old_ko));
+
+    let zimg = synthetic_zimage_with_end_header(4096, &[]);
+    let dtb = build_synthetic_fdt_v17(true, false, false);
+    let old_dir = TempDir::new("ibc-emu-old-ko");
+    let old_boot = old_dir.path().join("boot");
+    fs::create_dir_all(&old_boot).unwrap();
+    fs::write(old_boot.join("oc_kexec_jump.ko"), &old_ko).unwrap();
+    fs::write(old_boot.join("zImage"), &zimg).unwrap();
+    fs::write(old_boot.join("board.dtb"), &dtb).unwrap();
+    let old_manifest = old_dir.path().join("cmu-boot.toml");
+    let mut old_toml = format!(
+        "schema = 1\nname = \"IBC Emu Old KO\"\nboard = \"mazda-gen1-imx6q\"\nkexec_mode = \"staged\"\nkexec_module = \"boot/oc_kexec_jump.ko\"\nkernel = \"boot/zImage\"\ndtb = \"boot/board.dtb\"\n\n[sha256]\nkexec_module = \"{}\"\nkernel = \"{}\"\ndtb = \"{}\"\n",
+        Sha256::hash_bytes(&old_ko),
+        Sha256::hash_bytes(&zimg),
+        Sha256::hash_bytes(&dtb),
+    );
+    fs::write(&old_manifest, &old_toml).unwrap();
+
+    let mut plat_old = MockPlatform {
+        ibc_emu_mode: IbcEmuMode::Standard,
+        ..MockPlatform::default()
+    };
+    let out_old = execute_boot(old_dir.path(), &old_manifest, "", &mut plat_old);
+    assert!(matches!(
+        out_old,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::KernelStagingFailed(ref msg)
+        } if msg.contains("glkx_ibc_emu=1")
+    ));
+    // Must fail BEFORE burning an attempt or quiescing storage!
+    assert!(!old_dir.path().join("cmu-boot.state").exists());
+    assert!(plat_old.last_kexec_bytes.is_none());
+
+    // 3. End-to-end execute_boot succeeds with glkx_ibc_emu=1 & clears INPLACE_BOOT
+    let mut new_ko = old_ko;
+    new_ko.extend_from_slice(GLKX_IBC_EMU_ABI_MARKER);
+    assert!(module_supports_ibc_emu(&new_ko));
+    fs::write(old_boot.join("oc_kexec_jump.ko"), &new_ko).unwrap();
+    old_toml = format!(
+        "schema = 1\nname = \"IBC Emu New KO\"\nboard = \"mazda-gen1-imx6q\"\nkexec_mode = \"staged\"\nkexec_module = \"boot/oc_kexec_jump.ko\"\nkernel = \"boot/zImage\"\ndtb = \"boot/board.dtb\"\n\n[sha256]\nkexec_module = \"{}\"\nkernel = \"{}\"\ndtb = \"{}\"\n",
+        Sha256::hash_bytes(&new_ko),
+        Sha256::hash_bytes(&zimg),
+        Sha256::hash_bytes(&dtb),
+    );
+    fs::write(&old_manifest, &old_toml).unwrap();
+
+    let mut plat_new = MockPlatform {
+        ibc_emu_mode: IbcEmuMode::ColdGpio,
+        ..MockPlatform::default()
+    };
+    let out_new = execute_boot(old_dir.path(), &old_manifest, "", &mut plat_new);
+    match out_new {
+        BootOutcome::Chainloaded {
+            staged_summary: Some(st),
+            ..
+        } => {
+            assert!(!st.in_place_boot, "IBC_EMU must override INPLACE_BOOT");
+            assert_eq!(st.flags, GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
+        }
+        other => panic!("expected Chainloaded with IBC_EMU summary, got {other:?}"),
+    }
+    let ddr_hdr = plat_new.mock_ddr3.as_ref().unwrap().header_v2();
+    assert_eq!(ddr_hdr[5], GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
+
+    // 4. CLI rejects --ibc-cold-gpio without --ibc-emu
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let bad_cli = Command::new(bin)
+        .args(["dry-run", "--boot-dir", old_dir.path().to_str().unwrap(), "--ibc-cold-gpio"])
+        .output()
+        .expect("run cli");
+    assert_eq!(bad_cli.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_cli.stderr).contains("--ibc-emu"));
+}
+
+#[test]
+fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
+    use greenlight_boot::{
+        ARM_SHIM_BYTES, ATAG_CMDLINE, ATAG_CORE, ATAG_INITRD2, ATAG_MEM, ATAG_NONE, ATAG_RAMDISK,
+        ATAG_REVISION, ATAGS_PAGE_OFFSET, DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE,
+        DEFAULT_STOCK_MEM_SIZE_BYTES, KEXEC_ARCH_ARM, KEXEC_PAGE_SIZE, KexecSegmentSpec,
+        KexecStockError, MockKexecTransport, PHYS_ATAGS_ADDR, PHYS_ATAGS_PAGE, PHYS_DRAM_BASE,
+        PHYS_SHIM_PAGE, PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE, StockKexecInputs,
+        build_arm_kexec_shim, build_ibc_atags_page, execute_stock_kexec,
+        extract_stock_from_toob_bytes, plan_stock_kexec, validate_kexec_segments,
+    };
+
+    // 1. Verify exact 40-byte ARMv7 shim opcodes assembled by arm-linux-gnueabihf-gcc
+    let shim = build_arm_kexec_shim(DEFAULT_STOCK_MACH_TYPE, PHYS_ATAGS_ADDR, PHYS_STOCK_ZIMAGE);
+    assert_eq!(shim.len(), ARM_SHIM_BYTES);
+    let shim_words: Vec<u32> = shim
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(
+        shim_words,
+        vec![
+            0xe3a0_0000, // mov r0, #0
+            0xe59f_1010, // ldr r1, [pc, #16] -> 0x1c
+            0xe59f_2010, // ldr r2, [pc, #16] -> 0x20
+            0xee07_0f15, // mcr p15, 0, r0, cr7, cr5, {0} (ICIALLU)
+            0xf57f_f04f, // dsb sy
+            0xf57f_f06f, // isb sy
+            0xe59f_f004, // ldr pc, [pc, #4]  -> 0x24
+            0x0000_0efd, // MACH_TYPE_MX6Q_ARM2 (3837)
+            0x1000_0100, // IBC ATAGS physical base
+            0x1000_8000, // Stock zImage entry
+        ]
+    );
+
+    // 2. Verify exact IBC 1.68.21 ATAGS page layout (zeroed 0..0x100, exact tags @ 0x100)
+    let page = build_ibc_atags_page(
+        DEFAULT_STOCK_ATAG_REVISION,
+        DEFAULT_STOCK_MEM_SIZE_BYTES,
+        Some((PHYS_STOCK_INITRD, 1_579_277)),
+        "console=ttymxc1,115200",
+    )
+    .expect("build ATAGS page");
+    assert_eq!(page.len(), KEXEC_PAGE_SIZE);
+    assert!(page[..ATAGS_PAGE_OFFSET].iter().all(|&b| b == 0));
+
+    let rd = |off: usize| u32::from_le_bytes(page[off..off + 4].try_into().unwrap());
+    let mut off = ATAGS_PAGE_OFFSET;
+    // ATAG_CORE
+    assert_eq!((rd(off), rd(off + 4), rd(off + 12)), (5, ATAG_CORE, 4096));
+    off += 5 * 4;
+    // ATAG_REVISION
+    assert_eq!((rd(off), rd(off + 4), rd(off + 8)), (3, ATAG_REVISION, 0x0006_3000));
+    off += 3 * 4;
+    // ATAG_MEM
+    assert_eq!(
+        (rd(off), rd(off + 4), rd(off + 8), rd(off + 12)),
+        (4, ATAG_MEM, DEFAULT_STOCK_MEM_SIZE_BYTES, PHYS_DRAM_BASE)
+    );
+    off += 4 * 4;
+    // ATAG_RAMDISK
+    assert_eq!((rd(off), rd(off + 4), rd(off + 12)), (5, ATAG_RAMDISK, 4096));
+    off += 5 * 4;
+    // ATAG_INITRD2
+    assert_eq!(
+        (rd(off), rd(off + 4), rd(off + 8), rd(off + 12)),
+        (4, ATAG_INITRD2, PHYS_STOCK_INITRD, 1_579_277)
+    );
+    off += 4 * 4;
+    // ATAG_CMDLINE
+    let cmd_words = rd(off) as usize;
+    assert_eq!(rd(off + 4), ATAG_CMDLINE);
+    let cmd_slice = &page[off + 8..off + cmd_words * 4];
+    assert!(cmd_slice.starts_with(b"console=ttymxc1,115200\0"));
+    off += cmd_words * 4;
+    // ATAG_NONE
+    assert_eq!((rd(off), rd(off + 4)), (0, ATAG_NONE));
+
+    // 3. Build a synthetic factory TOOB image (sector 0 + Stock zImage + cmdline + initrd)
+    let stock_z = synthetic_zimage_with_end_header(8192, &[]);
+    let stock_cmd = b"console=ttymxc1,115200 mem=768M\0";
+    let stock_initrd = vec![0x1fu8, 0x8b, 0x08, 0x00, 0xaa, 0xbb, 0xcc, 0xdd];
+    let z_secs = stock_z.len().div_ceil(512);
+    let c_sec = 1 + z_secs;
+    let i_sec = c_sec + 1;
+    let i_secs = stock_initrd.len().div_ceil(512);
+    let total_secs = i_sec + i_secs + 4;
+    let mut toob_img = vec![0xfeu8; total_secs * 512];
+    toob_img[0..512].fill(0);
+    toob_img[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
+    toob_img[4..8].copy_from_slice(&3u32.to_le_bytes());
+    let write_entry = |buf: &mut [u8], idx: usize, kind: u32, pbytes: u32, start: u32, nsec: u32| {
+        let e = 0x40 + idx * 20;
+        buf[e..e + 4].copy_from_slice(&kind.to_le_bytes());
+        buf[e + 4..e + 8].copy_from_slice(&20u32.to_le_bytes());
+        buf[e + 8..e + 12].copy_from_slice(&pbytes.to_le_bytes());
+        buf[e + 12..e + 16].copy_from_slice(&start.to_le_bytes());
+        buf[e + 16..e + 20].copy_from_slice(&nsec.to_le_bytes());
+    };
+    write_entry(&mut toob_img, 0, 0, stock_z.len() as u32, 1, z_secs as u32);
+    write_entry(&mut toob_img, 1, 2, stock_cmd.len() as u32, c_sec as u32, 1);
+    write_entry(
+        &mut toob_img,
+        2,
+        1,
+        stock_initrd.len() as u32,
+        i_sec as u32,
+        i_secs as u32,
+    );
+    toob_img[512..512 + stock_z.len()].copy_from_slice(&stock_z);
+    toob_img[c_sec * 512..c_sec * 512 + stock_cmd.len()].copy_from_slice(stock_cmd);
+    toob_img[i_sec * 512..i_sec * 512 + stock_initrd.len()].copy_from_slice(&stock_initrd);
+
+    let extracted = extract_stock_from_toob_bytes(&toob_img).expect("extract TOOB stock");
+    assert_eq!(extracted.zimage, stock_z);
+    assert_eq!(extracted.initrd.as_deref(), Some(stock_initrd.as_slice()));
+    assert_eq!(extracted.cmdline, "console=ttymxc1,115200 mem=768M");
+
+    // 4. Plan + MockKexecTransport verification
+    let z_sha = Sha256::hash_bytes(&stock_z);
+    let i_sha = Sha256::hash_bytes(&stock_initrd);
+    let plan = plan_stock_kexec(StockKexecInputs {
+        zimage: extracted.zimage.clone(),
+        initrd: extracted.initrd.clone(),
+        cmdline: extracted.cmdline.clone(),
+        mach_type: DEFAULT_STOCK_MACH_TYPE,
+        revision: DEFAULT_STOCK_ATAG_REVISION,
+        mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
+        expected_zimage_sha256: Some(z_sha),
+        expected_initrd_sha256: Some(i_sha),
+    })
+    .expect("plan stock kexec");
+    assert_eq!(plan.entry_phys, PHYS_SHIM_PAGE);
+    assert_eq!(plan.arch_flags, KEXEC_ARCH_ARM);
+    assert_eq!(plan.segments.len(), 4);
+    assert_eq!(plan.segments[0].phys_addr, PHYS_ATAGS_PAGE);
+    assert_eq!(plan.segments[1].phys_addr, PHYS_SHIM_PAGE);
+    assert_eq!(plan.segments[2].phys_addr, PHYS_STOCK_ZIMAGE);
+    assert_eq!(plan.segments[3].phys_addr, PHYS_STOCK_INITRD);
+
+    let mut mock = MockKexecTransport::default();
+    execute_stock_kexec(&plan, &mut mock, false).expect("execute kexec");
+    assert_eq!(mock.calls, vec!["sync", "kexec_load", "sync", "reboot_kexec"]);
+    assert_eq!(mock.last_entry, Some(PHYS_SHIM_PAGE));
+    assert_eq!(mock.last_flags, Some(KEXEC_ARCH_ARM));
+
+    let mut mock_load_only = MockKexecTransport::default();
+    execute_stock_kexec(&plan, &mut mock_load_only, true).expect("load only");
+    assert_eq!(mock_load_only.calls, vec!["sync", "kexec_load"]);
+
+    // 5. Reject bad SHA-256 and segment misalignment / overlap
+    let wrong_sha = Sha256::hash_bytes(b"tampered");
+    assert!(matches!(
+        plan_stock_kexec(StockKexecInputs {
+            zimage: extracted.zimage,
+            initrd: extracted.initrd,
+            cmdline: extracted.cmdline,
+            mach_type: DEFAULT_STOCK_MACH_TYPE,
+            revision: DEFAULT_STOCK_ATAG_REVISION,
+            mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
+            expected_zimage_sha256: Some(wrong_sha),
+            expected_initrd_sha256: None,
+        }),
+        Err(KexecStockError::IntegrityMismatch(_))
+    ));
+    assert!(validate_kexec_segments(&[KexecSegmentSpec {
+        name: "unaligned",
+        phys_addr: 0x1000_0100,
+        mem_size: 4096,
+        data: vec![0; 16],
+    }])
+    .is_err());
+    assert!(validate_kexec_segments(&[
+        KexecSegmentSpec {
+            name: "a",
+            phys_addr: 0x1000_0000,
+            mem_size: 8192,
+            data: vec![0; 4096],
+        },
+        KexecSegmentSpec {
+            name: "b",
+            phys_addr: 0x1000_1000,
+            mem_size: 4096,
+            data: vec![0; 16],
+        },
+    ])
+    .is_err());
+
+    // 6. CLI E2E: `--ffx00-image --dry-run` and FMVSS 111 Reverse deferral (exit 13)
+    let work = TempDir::new("kexec-stock-cli");
+    let img_path = work.path().join("ffx00-factory.bin");
+    fs::write(&img_path, &toob_img).unwrap();
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let dry = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--ffx00-image",
+            img_path.to_str().unwrap(),
+            "--zimage-sha256",
+            &z_sha.to_string(),
+            "--initrd-sha256",
+            &i_sha.to_string(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run kexec-stock --dry-run");
+    assert!(
+        dry.status.success(),
+        "kexec-stock dry-run failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("KEXEC_STOCK_DRY_RUN: entry=0x10007000 mach_type=0x0efd"));
+    assert!(dry_out.contains("segments=4"));
+
+    // Reverse engaged (raw active-high gpio43 = '1') -> exit 13!
+    let rev_dir = work.path().join("gpio43");
+    fs::create_dir_all(&rev_dir).unwrap();
+    let rev_val = rev_dir.join("value");
+    fs::write(&rev_val, "1\n").unwrap();
+    let rev_out = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--ffx00-image",
+            img_path.to_str().unwrap(),
+            "--reverse-gpio",
+            rev_val.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run kexec-stock with Reverse");
+    assert_eq!(rev_out.status.code(), Some(13));
+    assert!(String::from_utf8_lossy(&rev_out.stderr).contains("REVERSE_ENGAGED"));
+}

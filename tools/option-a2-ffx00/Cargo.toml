@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "option-a2-ffx00"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Isolated opt-in fail-closed Option A2 /dev/ffx00 dual-slot writer, verifier, and 1-command revert tool (Gate 2A, #46)"
+
+[[bin]]
+name = "option-a2-ffx00"
+path = "src/main.rs"
+
+[dependencies]
+# Zero external dependencies: builds & tests offline on macOS, Linux x86_64,
+# ARMv7 glibc, and static ARMv7 musl without touching the root Cargo workspace.
+
+[profile.test]
+opt-level = 2
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
