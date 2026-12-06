@@ -562,3 +562,147 @@ fn p1_2_allow_upgrade_reverts_sector0_before_stage_a_and_pads_final_sector() {
     .expect("revert after v1->v2 upgrade");
     assert_eq!(rev.full_image_sha256, factory_full_sha);
 }
+
+#[test]
+fn stock_linux_3_0_35_128kib_stack_safety() {
+    // Stock Mazda Linux 3.0.35 defaults to `ulimit -s 128` (128 KiB RLIMIT_STACK).
+    // Verify inspect, install, verify, and revert (including 0xfe refill) all complete cleanly
+    // inside a 128 KiB thread stack (and under real `ulimit -s 128` CLI execution on Linux).
+    let dir = TempDir::new("stock-128kib-stack");
+    let target_path = dir.path().join("mock-ffx00.bin");
+    let factory_s0_path = dir.path().join("ffx00-sector0.bin");
+    let zimage_path = dir.path().join("zImage-dtb");
+
+    let (factory_img, factory_s0) = make_synthetic_factory_ffx00();
+    let factory_full_sha = Sha256::hash_bytes(&factory_img);
+    let stock_start = (STOCK_PROTECTED_FIRST_SECTOR as usize) * SECTOR_SIZE;
+    let stock_end = ((STOCK_PROTECTED_LAST_SECTOR_INCL + 1) as usize) * SECTOR_SIZE;
+    let factory_stock_sha = Sha256::hash_bytes(&factory_img[stock_start..stock_end]);
+
+    fs::write(&target_path, &factory_img).unwrap();
+    fs::write(&factory_s0_path, factory_s0).unwrap();
+    let zimage_dtb = make_synthetic_zimage_dtb(131_072, 4096);
+    let zimage_sha = Sha256::hash_bytes(&zimage_dtb);
+    fs::write(&zimage_path, &zimage_dtb).unwrap();
+
+    let t = target_path.clone();
+    let z = zimage_path.clone();
+    let f = factory_s0_path.clone();
+    let handle = std::thread::Builder::new()
+        .name("stock-128k-stack".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let insp = inspect_target(&t).expect("inspect under 128 KiB stack");
+            assert_eq!(insp.stock_protected_sha256, factory_stock_sha);
+
+            let auth = WriteSafetyAuth {
+                allow_regular_file: true,
+                ..WriteSafetyAuth::default()
+            };
+            let inst = install_option_a2(
+                &t,
+                &z,
+                &f,
+                &InstallOptions {
+                    expected_stock_sha256: Some(factory_stock_sha),
+                    expected_zimage_sha256: Some(zimage_sha),
+                    dry_run: false,
+                    auth,
+                    ..InstallOptions::default()
+                },
+            )
+            .expect("install under 128 KiB stack");
+            assert!(inst.sector0_flipped);
+
+            let ver = verify_option_a2(&t, &z, Some(factory_stock_sha))
+                .expect("verify under 128 KiB stack");
+            assert_eq!(ver.zimage_sha256, zimage_sha);
+
+            let rev = revert_to_factory(
+                &t,
+                &f,
+                &RevertOptions {
+                    expected_stock_sha256: Some(factory_stock_sha),
+                    restore_erased_fill: true,
+                    dry_run: false,
+                    auth,
+                },
+            )
+            .expect("revert under 128 KiB stack");
+            assert_eq!(rev.full_image_sha256, factory_full_sha);
+        })
+        .expect("spawn 128 KiB stack thread");
+    handle.join().expect("128 KiB stack thread panicked");
+
+    #[cfg(target_os = "linux")]
+    {
+        let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
+        let s_t = target_path.to_str().unwrap();
+        let s_z = zimage_path.to_str().unwrap();
+        let s_f = factory_s0_path.to_str().unwrap();
+        let s_stk = factory_stock_sha.to_string();
+
+        let run_ulimit_128 = |args: &[&str]| {
+            let out = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("ulimit -s 128 && exec \"$@\"")
+                .arg("--")
+                .arg(bin)
+                .args(args)
+                .output()
+                .expect("run cli under ulimit -s 128");
+            assert!(
+                out.status.success(),
+                "CLI under ulimit -s 128 {:?} failed ({:?}): stdout={} stderr={}",
+                args,
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        assert!(run_ulimit_128(&["inspect", "--target", s_t]).contains("INSPECT_OK:"));
+        assert!(
+            run_ulimit_128(&[
+                "install",
+                "--target",
+                s_t,
+                "--zimage-dtb",
+                s_z,
+                "--factory-sector0",
+                s_f,
+                "--expected-stock-sha256",
+                &s_stk,
+                "--allow-regular-file",
+            ])
+            .contains("INSTALL_OK:")
+        );
+        assert!(
+            run_ulimit_128(&[
+                "verify",
+                "--target",
+                s_t,
+                "--zimage-dtb",
+                s_z,
+                "--expected-stock-sha256",
+                &s_stk,
+            ])
+            .contains("VERIFY_OK:")
+        );
+        assert!(
+            run_ulimit_128(&[
+                "revert",
+                "--target",
+                s_t,
+                "--factory-sector0",
+                s_f,
+                "--expected-stock-sha256",
+                &s_stk,
+                "--restore-erased-fill",
+                "--allow-regular-file",
+            ])
+            .contains(&format!("full_image_sha256={factory_full_sha}"))
+        );
+    }
+}

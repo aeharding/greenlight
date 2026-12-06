@@ -2039,7 +2039,8 @@ pub fn read_vault_handoff_mem(
                     path.display()
                 ))
             })?;
-            let zeros = [0u8; MAX_VAULT_HANDOFF_BYTES];
+            // Heap-allocated to keep stack frames tiny under Stock Linux 3.0.35's 128 KiB stack.
+            let zeros = vec![0u8; MAX_VAULT_HANDOFF_BYTES];
             file.write_all(&zeros).map_err(|e| {
                 PlatformError::KernelStaging(format!("scrub vault in {}: {e}", path.display()))
             })?;
@@ -2096,7 +2097,8 @@ pub fn write_vault_handoff_mem(
     })?;
     let ft = meta.file_type();
 
-    let mut page = [0u8; MAX_VAULT_HANDOFF_BYTES];
+    // Heap-allocated to keep stack frames tiny under Stock Linux 3.0.35's 128 KiB stack.
+    let mut page = vec![0u8; MAX_VAULT_HANDOFF_BYTES];
     if let Some(b) = blob {
         page[..b.len()].copy_from_slice(b);
     }

@@ -778,7 +778,9 @@ fn write_all_at_offset(file: &File, mut buf: &[u8], mut off: u64) -> Result<(), 
 
 fn hash_range(file: &File, start_byte: u64, byte_len: u64) -> Result<Digest, OptionA2Error> {
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65_536];
+    // Heap-allocated: Stock Linux 3.0.35 defaults to `ulimit -s 128` (128 KiB stack), so
+    // inlining multiple 64 KiB stack buffers into `inspect_target`/`revert_to_factory` SIGSEGVs.
+    let mut buf = vec![0u8; 65_536];
     let mut remaining = byte_len;
     let mut off = start_byte;
     while remaining > 0 {
@@ -805,7 +807,8 @@ fn check_range_is_all_byte(
     byte_len: u64,
     expected: u8,
 ) -> Result<bool, OptionA2Error> {
-    let mut buf = [0u8; 65_536];
+    // Heap-allocated to stay well inside Stock Linux 3.0.35's 128 KiB `RLIMIT_STACK`.
+    let mut buf = vec![0u8; 65_536];
     let mut remaining = byte_len;
     let mut off = start_byte;
     while remaining > 0 {
@@ -1251,7 +1254,8 @@ pub fn revert_to_factory(
     if opts.restore_erased_fill {
         let fill_start = (LINUX7_CMDLINE_SECTOR as u64) * (SECTOR_SIZE as u64);
         let fill_end = (LINUX7_MAX_END_SECTOR_EXCL as u64) * (SECTOR_SIZE as u64);
-        let fill_buf = [FFX_ERASED_FILL_BYTE; 65_536];
+        // Heap-allocated to stay well inside Stock Linux 3.0.35's 128 KiB `RLIMIT_STACK`.
+        let fill_buf = vec![FFX_ERASED_FILL_BYTE; 65_536];
         let mut off = fill_start;
         while off < fill_end {
             let chunk = ((fill_end - off) as usize).min(fill_buf.len());

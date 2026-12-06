@@ -96,7 +96,8 @@ fn hash_reader_with_header<R: Read>(
     reader: &mut R,
 ) -> io::Result<(Digest, u64, [u8; 64], usize)> {
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    // Heap-allocated to stay well inside Stock Linux 3.0.35's 128 KiB `RLIMIT_STACK`.
+    let mut buf = vec![0u8; 64 * 1024];
     let mut header = [0u8; 64];
     let mut header_len = 0usize;
     let mut total = 0u64;

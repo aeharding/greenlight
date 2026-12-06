@@ -4815,3 +4815,66 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
     assert_eq!(rev_out.status.code(), Some(13));
     assert!(String::from_utf8_lossy(&rev_out.stderr).contains("REVERSE_ENGAGED"));
 }
+
+#[test]
+fn stock_linux_3_0_35_128kib_stack_safety_for_verify_and_vault() {
+    use greenlight_boot::{MAX_VAULT_HANDOFF_BYTES, read_vault_handoff_mem, write_vault_handoff_mem};
+
+    // Stock Mazda Linux 3.0.35 defaults to `ulimit -s 128` (128 KiB RLIMIT_STACK).
+    // Verify streaming payload hashing (`verify_all_streaming`) and 8 KiB vault handoff I/O
+    // (`write_vault_handoff_mem` / `read_vault_handoff_mem`) stay safely within a 128 KiB stack.
+    let fix = Fixture::create("stock-128kib-stack", SafetyPolicy::default());
+    let manifest_raw = fs::read_to_string(&fix.manifest_path).unwrap();
+    let manifest = BootManifest::parse(&manifest_raw).unwrap();
+    let boot_dir = fix.boot_dir().to_path_buf();
+    let vault_backing = fix.boot_dir().join("vault-backing.bin");
+    fs::write(&vault_backing, vec![0u8; MAX_VAULT_HANDOFF_BYTES]).unwrap();
+
+    let boot_dir_t = boot_dir.clone();
+    let vault_t = vault_backing.clone();
+    let handle = std::thread::Builder::new()
+        .name("gl-boot-128k-stack".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let verified = verify_all_streaming(&boot_dir_t, &manifest)
+                .expect("verify_all_streaming under 128 KiB stack");
+            assert!(verified.total_bytes > 0);
+
+            let blob = vec![0xA5u8; 512];
+            write_vault_handoff_mem(&vault_t, 0, Some(&blob))
+                .expect("write_vault_handoff_mem under 128 KiB stack");
+            let read = read_vault_handoff_mem(Some(&vault_t), 0, true)
+                .expect("read_vault_handoff_mem scrub under 128 KiB stack");
+            assert_eq!(&read[..blob.len()], blob.as_slice());
+            let after_scrub = read_vault_handoff_mem(Some(&vault_t), 0, false).unwrap();
+            assert!(after_scrub.iter().all(|&b| b == 0));
+        })
+        .expect("spawn 128 KiB stack thread");
+    handle.join().expect("128 KiB stack thread panicked");
+
+    #[cfg(target_os = "linux")]
+    {
+        let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("ulimit -s 128 && exec \"$@\"")
+            .arg("--")
+            .arg(bin)
+            .args([
+                "verify",
+                "--boot-dir",
+                boot_dir.to_str().unwrap(),
+                "--manifest",
+                fix.manifest_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run greenlight-boot verify under ulimit -s 128");
+        assert!(
+            out.status.success(),
+            "greenlight-boot verify under ulimit -s 128 failed ({:?}): stdout={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
