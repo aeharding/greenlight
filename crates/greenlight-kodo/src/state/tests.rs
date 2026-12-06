@@ -2352,3 +2352,148 @@ fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms
     assert_eq!(eng.frame().screen, Screen::Settings);
     assert_eq!(eng.frame().set_cat_idx, 1); // Vehicle tab restored!
 }
+
+#[test]
+fn issue_43_cold_boot_frame0_black_reveal_early_input_and_reverse_t0_snap() {
+    // 1. Frame 0 armed: wake stays strictly 0.0 across step() so pure-#000000 fast-path holds
+    let mut eng = KodoEngine::new_live();
+    eng.arm_cold_boot_reveal();
+    assert!(eng.is_cold_boot_reveal_armed());
+    assert!(eng.frame().awake);
+    assert_eq!(eng.frame().wake, 0.0);
+    assert_eq!(eng.frame().wake_text, 0.0);
+    let mut t = step_frames(&mut eng, 5, 1.0 / 60.0, 0.0);
+    assert_eq!(eng.frame().wake, 0.0, "armed cold boot must hold wake=0.0 until released");
+    assert_eq!(eng.frame().wake_text, 0.0);
+
+    // 2. begin_cold_boot_reveal(): critically damped (~280-320ms), zero overshoot
+    eng.begin_cold_boot_reveal();
+    assert!(!eng.is_cold_boot_reveal_armed());
+    let mut max_wake = 0.0f32;
+    let mut wake_at_320ms = 0.0f32;
+    for i in 1..=36 {
+        t += 1.0 / 60.0;
+        eng.step(1.0 / 60.0, t);
+        let w = eng.frame().wake;
+        max_wake = max_wake.max(w);
+        if i == 19 {
+            // 19 / 60s = 316.7 ms
+            wake_at_320ms = w;
+        }
+    }
+    assert!(
+        wake_at_320ms >= 0.94,
+        "First Breath reveal should settle >=94% by ~317ms: got {wake_at_320ms}"
+    );
+    assert!(
+        max_wake <= 1.001,
+        "First Breath reveal must be critically damped (zero overshoot): max={max_wake}"
+    );
+
+    // 3. Early interactive input during armed cold boot is NEVER swallowed & marks user navigation
+    let mut early = KodoEngine::new_live();
+    early.arm_cold_boot_reveal();
+    early.handle_input(KodoInput::CommanderRotate(1), 0.02);
+    assert!(!early.is_cold_boot_reveal_armed());
+    assert_eq!(early.frame().home_idx, HOME_STOP_FM);
+    // Subsequent First-IDR CarPlay attach MUST NOT hijack because user already navigated!
+    early.handle_input(KodoInput::CarPlayConnected(true), 0.04);
+    assert_eq!(early.frame().screen, Screen::Home);
+    assert_eq!(early.frame().home_idx, HOME_STOP_FM);
+
+    // 4. FMVSS 111 Reverse at t=0 (and mid-reveal) snaps wake=1.0 & rev_w=1.0 at 0 ms!
+    let mut rev_t0 = KodoEngine::new_live();
+    rev_t0.arm_cold_boot_reveal();
+    assert_eq!(rev_t0.frame().wake, 0.0);
+    rev_t0.handle_input(KodoInput::ReverseChanged { engaged: true }, 0.01);
+    assert!(!rev_t0.is_cold_boot_reveal_armed());
+    assert_eq!(rev_t0.frame().screen, Screen::Reverse);
+    assert_eq!(rev_t0.frame().rev_w, 1.0);
+    assert_eq!(rev_t0.frame().wake, 1.0);
+    assert_eq!(rev_t0.frame().wake_text, 1.0);
+
+    // arm_cold_boot_reveal() is a strict no-op while hardware Reverse is engaged!
+    rev_t0.arm_cold_boot_reveal();
+    assert!(!rev_t0.is_cold_boot_reveal_armed());
+    assert_eq!(rev_t0.frame().wake, 1.0);
+    assert_eq!(rev_t0.frame().rev_w, 1.0);
+
+    // Mid-reveal Reverse snap (e.g. wake=0.35 -> instant 1.0)
+    let mut rev_mid = KodoEngine::new_live();
+    rev_mid.arm_cold_boot_reveal();
+    rev_mid.begin_cold_boot_reveal();
+    let tm = step_frames(&mut rev_mid, 5, 1.0 / 60.0, 0.0);
+    assert!(rev_mid.frame().wake > 0.05 && rev_mid.frame().wake < 0.85);
+    rev_mid.handle_input(KodoInput::ReverseChanged { engaged: true }, tm);
+    assert_eq!(rev_mid.frame().wake, 1.0);
+    assert_eq!(rev_mid.frame().rev_w, 1.0);
+}
+
+#[test]
+fn issue_43_first_idr_carplay_attach_mid_reveal_non_hijack_and_cross_interrupts() {
+    // 1. Pre-IDR Stage 1 (paired phone, carplay_live=false): Connecting status, cp_bg_vis==0.0, stays Home
+    let mut eng = KodoEngine::new_live();
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, true)]);
+    eng.arm_cold_boot_reveal();
+    eng.begin_cold_boot_reveal();
+    let mut t = step_frames(&mut eng, 5, 1.0 / 60.0, 0.0);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().carplay_status, CarPlayLinkStatus::Connecting);
+    assert!(!eng.frame().carplay_live);
+    assert_eq!(eng.frame().cp_bg_vis, 0.0);
+
+    // 2. Mid-reveal First IDR bound -> overlaps wake->1.0 & cp_w->1.0 cleanly into Screen::CarPlay!
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(eng.frame().carplay_live);
+    let mut max_cp = 0.0f32;
+    let mut cp_at_267ms = 0.0f32;
+    for i in 1..=35 {
+        t += 1.0 / 60.0;
+        eng.step(1.0 / 60.0, t);
+        max_cp = max_cp.max(eng.frame().cp_w);
+        if i == 16 {
+            cp_at_267ms = eng.frame().cp_w;
+        }
+    }
+    assert!(cp_at_267ms >= 0.90, "CarPlay rack-focus should be >=90% by ~267ms: got {cp_at_267ms}");
+    assert!(max_cp <= 1.001, "CarPlay rack-focus must be critically damped: max={max_cp}");
+    assert!(eng.frame().wake >= 0.99);
+    assert!(eng.frame().cp_w >= 0.99);
+
+    // 3. Cross-interrupt matrix: SSP Confirm + Reverse 0ms + Sleep inhibit + CarPlay disconnect
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    eng.handle_input(
+        KodoInput::SspConfirmRequest {
+            device_name: StackStr::from_str_trunc("Guest iPhone"),
+            passkey: 482_913,
+        },
+        t + 0.02,
+    );
+    t = step_frames(&mut eng, 10, 1.0 / 60.0, t + 0.02);
+    assert!(eng.frame().confirm_active.is_some());
+    // HardKey::Right moves focus inside Confirm Overlay (does NOT rotate underlying Home!)
+    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t);
+    assert!(eng.frame().confirm_focus_right);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_CARPLAY);
+
+    // Reverse preempts Confirm Overlay at 0ms AND inhibits sleep!
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.01);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().rev_w, 1.0);
+    assert_eq!(eng.frame().confirm_w, 0.0);
+    assert!(eng.frame().confirm_active.is_none());
+    eng.handle_input(KodoInput::WakeSleep { awake: false }, t + 0.02);
+    assert!(eng.frame().awake, "FMVSS 111 must inhibit sleep during Reverse");
+    // Cancel pending sleep, exit Reverse, then disconnect CarPlay while on CarPlay
+    eng.handle_input(KodoInput::WakeSleep { awake: true }, t + 0.03);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.04);
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t + 0.05);
+    eng.handle_input(KodoInput::CarPlayConnected(false), t + 0.06);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_CARPLAY);
+    assert!(!eng.frame().carplay_live);
+    t = step_frames(&mut eng, 40, 1.0 / 60.0, t + 0.06);
+    assert!(eng.frame().cp_bg_vis < 0.02, "cp_bg_vis must decay to 0 on CarPlay disconnect");
+    let _ = t;
+}

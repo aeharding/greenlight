@@ -939,6 +939,43 @@ pub fn run() -> Result<(), String> {
     step_settled(&mut oem_full, 45, &mut ot);
     shot("32-settings-5tab-vehicle-bcm-cycles", &oem_full, &mut renderer)?;
 
+    // =========================================================================
+    // #43 Milestone #2: Zero-Flash Cold Boot & First-IDR CarPlay Attach Previews
+    // =========================================================================
+    let mut cb_eng = KodoEngine::new_live();
+    cb_eng.set_paired_devices(&[PairedDeviceUi::new("iPhone 17", false, true)]);
+    cb_eng.handle_input(
+        KodoInput::ClockSync {
+            hour_24: 10,
+            minute: 14,
+            date_label: StackStr::from_str_trunc("SUN · DEC 6"),
+            clock_valid: true,
+            outside_temp_f: Some(58),
+        },
+        0.0,
+    );
+    cb_eng.arm_cold_boot_reveal();
+    let mut ct = 0.0f64;
+    step_settled(&mut cb_eng, 1, &mut ct);
+    // 34. Frame-0 pure #000000 zero-shader obsidian scanout (0 draw calls!)
+    shot("34-cold-boot-frame0-black", &cb_eng, &mut renderer)?;
+    assert_eq!(renderer.last_stats().draw_calls, 0, "Frame 0 must issue 0 GL draws");
+
+    // 35. Cold-boot First Breath mid-reveal (~130 ms into ~300 ms bloom)
+    cb_eng.begin_cold_boot_reveal();
+    step_settled(&mut cb_eng, 8, &mut ct);
+    shot("35-cold-boot-wake-spark-mid-reveal", &cb_eng, &mut renderer)?;
+
+    // 36. Stage 1 Pre-IDR CarPlay Connecting on Home Stop 0 (breathing mint whisper + carrier arcs, cp_bg_vis=0)
+    step_settled(&mut cb_eng, 45, &mut ct);
+    shot("36-home-carplay-connecting-pre-idr", &cb_eng, &mut renderer)?;
+
+    // 37. Stage 2 First-IDR CarPlay Rack-Focus (~100 ms into ~250 ms smoked glass materialization)
+    renderer.seed_demo_textures(false);
+    cb_eng.handle_input(KodoInput::CarPlayConnected(true), ct);
+    step_settled(&mut cb_eng, 6, &mut ct);
+    shot("37-carplay-first-idr-rack-focus", &cb_eng, &mut renderer)?;
+
     // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
     let b0 = Instant::now();
     for _ in 0..120 {

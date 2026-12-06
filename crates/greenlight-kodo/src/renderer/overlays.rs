@@ -257,6 +257,15 @@ impl KodoRenderer {
                 );
                 self.ribbons
                     .push_disc(38.0, 34.0, 4.8, [0.133, 0.773, 0.369, a]);
+            } else if f.carplay_status == CarPlayLinkStatus::Connecting {
+                // Gentle breathing mint whisper while awaiting First IDR (NEVER solid emerald, #43)
+                let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
+                self.ribbons.push_disc(
+                    38.0,
+                    34.0,
+                    4.8,
+                    [0.655, 0.953, 0.816, (0.48 + 0.36 * conn_breath) * a],
+                );
             } else if f.carplay_status == CarPlayLinkStatus::Fault {
                 // Calm amber (#F59E0B) indicator on radio / MFi fault (#28)
                 self.ribbons
@@ -267,6 +276,9 @@ impl KodoRenderer {
             }
             let wifi_col = if f.carplay_live {
                 [0.945, 0.961, 0.976, 0.92 * a]
+            } else if f.carplay_status == CarPlayLinkStatus::Connecting {
+                let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
+                [0.655, 0.953, 0.816, (0.62 + 0.24 * conn_breath) * a]
             } else {
                 [0.580, 0.639, 0.722, day_mix(0.45, 0.68, f.day_w) * a]
             };
@@ -317,6 +329,9 @@ impl KodoRenderer {
             let a = vis * sub_non_standby_w;
             let dot_col = if f.carplay_live {
                 [0.133, 0.773, 0.369, a]
+            } else if f.carplay_status == CarPlayLinkStatus::Connecting {
+                let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
+                [0.655, 0.953, 0.816, (0.48 + 0.36 * conn_breath) * a]
             } else if f.carplay_status == CarPlayLinkStatus::Fault {
                 [0.961, 0.620, 0.043, a]
             } else {
@@ -325,6 +340,9 @@ impl KodoRenderer {
             self.ribbons.push_disc(654.0, 34.0, 4.6, dot_col);
             let wifi_col = if f.carplay_live {
                 [0.945, 0.961, 0.976, 0.90 * a]
+            } else if f.carplay_status == CarPlayLinkStatus::Connecting {
+                let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
+                [0.655, 0.953, 0.816, (0.62 + 0.24 * conn_breath) * a]
             } else {
                 [0.580, 0.639, 0.722, day_mix(0.45, 0.68, f.day_w) * a]
             };
@@ -416,19 +434,29 @@ impl KodoRenderer {
             return;
         }
         // 1. 112px progressive vertical Kawase blur + smoked-obsidian scrim (`y=368..480`)
-        let gl = &self.gl;
-        unsafe {
-            (gl.enable)(GL_BLEND);
-            (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            (gl.use_program)(self.vol_veil.prog);
-            (gl.active_texture)(GL_TEXTURE0);
-            (gl.bind_texture)(GL_TEXTURE_2D, self.fbo_blur_b.tex);
-            (gl.uniform_1i)(self.vol_veil.u_blur_tex, 0);
-            (gl.uniform_1f)(self.vol_veil.u_alpha, a);
-            (gl.uniform_1f)(self.vol_veil.u_use_blur, if use_video_blur { 1.0 } else { 0.0 });
-            self.draw_static_2d_strip(self.vbo_vol_strip);
+        if let Some(vol_veil) = self.ensure_vol_veil() {
+            let blur_tex = if use_video_blur {
+                self.fbo_blur_abc
+                    .get()
+                    .map(|(_, b, _)| b.tex)
+                    .unwrap_or(self.tex_carplay)
+            } else {
+                self.tex_carplay
+            };
+            let gl = &self.gl;
+            unsafe {
+                (gl.enable)(GL_BLEND);
+                (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                (gl.use_program)(vol_veil.prog);
+                (gl.active_texture)(GL_TEXTURE0);
+                (gl.bind_texture)(GL_TEXTURE_2D, blur_tex);
+                (gl.uniform_1i)(vol_veil.u_blur_tex, 0);
+                (gl.uniform_1f)(vol_veil.u_alpha, a);
+                (gl.uniform_1f)(vol_veil.u_use_blur, if use_video_blur { 1.0 } else { 0.0 });
+                self.draw_static_2d_strip(self.vbo_vol_strip);
+            }
+            self.last_stats.draw_calls += 1;
         }
-        self.last_stats.draw_calls += 1;
 
         // 2. Whisper-quiet bottom-edge filament + 2 low-amplitude silk threads + stream glyph + numeral
         self.ribbons.clear();

@@ -257,3 +257,116 @@ fn map_label_glyph_budget_preserves_hud_headroom_and_prevents_partial_halo() {
     assert!(hud_glyphs < MAP_HUD_TEXT_GLYPH_RESERVE);
     assert!((prior_vbo_verts + batch.vertices().len()) / 6 <= MAX_TEXT_GLYPHS);
 }
+
+#[test]
+fn issue_43_pure_black_frame0_predicate_respects_reverse_confirm_volume_and_carplay() {
+    let mut f = KodoFrameState {
+        wake: 0.0,
+        rev_w: 0.0,
+        cp_w: 0.0,
+        vol_alpha: 0.0,
+        confirm_w: 0.0,
+        confirm_active: None,
+        ..KodoFrameState::default()
+    };
+    assert!(
+        is_pure_black_frame(&f),
+        "cold-boot Frame 0 (wake=0, no overlays/Reverse/CarPlay) must hit zero-shader fast path"
+    );
+
+    // FMVSS 111 Reverse ALWAYS bypasses zero-shader pure-black fast path!
+    f.rev_w = 1.0;
+    assert!(!is_pure_black_frame(&f));
+    f.rev_w = 0.0;
+
+    // Wake spark (>0.001), CarPlay (>0.001), Volume (>0.015), or active Confirm must NOT bypass
+    f.wake = 0.01;
+    assert!(!is_pure_black_frame(&f));
+    f.wake = 0.0;
+
+    f.cp_w = 0.05;
+    assert!(!is_pure_black_frame(&f));
+    f.cp_w = 0.0;
+
+    f.vol_alpha = 0.5;
+    assert!(!is_pure_black_frame(&f));
+    f.vol_alpha = 0.0;
+
+    f.confirm_w = 0.5;
+    f.confirm_active = Some(crate::state::ConfirmKind::RebootToStock);
+    assert!(!is_pure_black_frame(&f));
+    // Inactive confirm (confirm_active == None) does not keep screen lit
+    f.confirm_active = None;
+    assert!(is_pure_black_frame(&f));
+}
+
+#[test]
+fn issue_43_worst_case_shared_vbo_crossfade_maps_and_confirm_zero_alloc() {
+    use crate::msdf::{FontWeight, MsdfAtlas, TextAlign, TextBatcher};
+
+    let atlas = MsdfAtlas::builtin();
+    let mut ribbons = RibbonBatcher::new(MAX_RIBBON_VERTS);
+    let mut text = TextBatcher::new(atlas, MAX_TEXT_GLYPHS);
+    let rib_ptr_before = ribbons.vertices().as_ptr();
+    let txt_ptr_before = text.vertices().as_ptr();
+
+    // Worst-case simultaneous crossfade: Home horizon + CarPlay carrier arcs + FM silk wave +
+    // Maps polygon burst + Volume filament + Confirm Overlay separator + 32x 5-pass OSM labels.
+    ribbons.push_home_horizon(0.5, [0.22, 0.56, 0.42], 0.3, 0.6, 1.0, 1.0);
+    ribbons.push_carplay_carrier_arcs([0.22, 0.56, 0.42], 1.2, 1.0, 1.0);
+    ribbons.push_woven_silk_wave(266.0, 400.0, 0.8, 1.2, [0.5, 0.7, 0.9], 0.2, 1.0);
+    let poly = [(40.0, 40.0), (260.0, 50.0), (240.0, 220.0), (60.0, 210.0)];
+    for _ in 0..80 {
+        ribbons.push_filled_polygon(&poly, [0.016, 0.043, 0.082, 1.0]);
+        ribbons.push_map_polyline(&poly, 4.0, None, [0.35, 0.48, 0.62, 1.0], true);
+    }
+    ribbons.push_volume_filament(0.75, 0.8, [0.96, 0.98, 1.0], 1.0, 1.2);
+    ribbons.push_tapered_h_beam(400.0, 388.0, 140.0, 1.0, 3.0, 1.0, [0.38, 0.65, 0.98, 0.9], 32);
+
+    assert!(ribbons.vertices().len() <= MAX_RIBBON_VERTS);
+    assert_eq!(
+        ribbons.vertices().as_ptr(),
+        rib_ptr_before,
+        "RibbonBatcher must never heap-reallocate under worst-case crossfade burst"
+    );
+
+    // Simulate 750 prior crossfade glyphs + 32x 5-pass OSM street labels + full Confirm + HUD
+    let prior_verts = 750 * 6;
+    let shadow = [0.0, 0.0, 0.0, 0.9];
+    let fg = [0.92, 0.95, 0.98, 0.95];
+    for i in 0..32 {
+        let label = format!("E Washington Ave #{i:02}");
+        let used = (prior_verts + text.vertices().len()) / 6;
+        if !map_label_fits_glyph_budget(used, &label, 5) {
+            continue;
+        }
+        let before = text.vertices().len();
+        for &(ox, oy) in &[(-1.2, -1.0), (1.2, -1.0), (-1.2, 1.3), (1.3, 1.3)] {
+            text.push_truncated(&label, 220.0, 200.0 + ox, 200.0 + oy, FontWeight::Regular, 18.0, TextAlign::Center, shadow);
+        }
+        text.push_truncated(&label, 220.0, 200.0, 200.0, FontWeight::Regular, 18.0, TextAlign::Center, fg);
+        assert_eq!((text.vertices().len() - before) / 6 % 5, 0);
+    }
+    let used_after_maps = (prior_verts + text.vertices().len()) / 6;
+    assert!(MAX_TEXT_GLYPHS - used_after_maps >= MAP_HUD_TEXT_GLYPH_RESERVE);
+
+    // Confirm Overlay + Top Bar + Volume + TBT still fit inside reserved headroom with 0 reallocs!
+    for s in [
+        "12:34",
+        "Pair iPhone?",
+        "482  913",
+        "Cancel",
+        "Pair",
+        "500 ft",
+        "S Blair St",
+        "Muted",
+    ] {
+        text.push_text(s, 400.0, 240.0, FontWeight::Medium, 24.0, TextAlign::Center, fg);
+    }
+    assert!((prior_verts + text.vertices().len()) / 6 <= MAX_TEXT_GLYPHS);
+    assert_eq!(
+        text.vertices().as_ptr(),
+        txt_ptr_before,
+        "TextBatcher must never heap-reallocate under worst-case crossfade burst"
+    );
+}

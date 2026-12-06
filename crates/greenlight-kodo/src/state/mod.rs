@@ -48,7 +48,10 @@ pub use pose::{
     compute_3d_poses, hinge_pose_x, pose_to_mvp_800x480, proj_plane_3d,
     project_plane_point_800x480, ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y,
 };
-pub use springs::{rubber_band, smoothstep, step_spring, KodoSprings, Spring};
+pub use springs::{
+    rubber_band, smoothstep, step_spring, KodoSprings, Spring, WAKE_REVEAL_D, WAKE_REVEAL_K,
+    WAKE_SLEEP_D, WAKE_SLEEP_K,
+};
 pub use types::*;
 
 use touch::TouchDrag;
@@ -67,6 +70,7 @@ pub struct KodoEngine {
     pub(crate) day_mode: bool,
     pub(crate) carplay_live: bool,
     pub(crate) awake: bool,
+    pub(crate) cold_boot_reveal_armed: bool,
     pub(crate) deep_sleep_requested: bool,
     pub(crate) pending_sleep_after_reverse: bool,
     pub(crate) screen: Screen,
@@ -197,6 +201,7 @@ impl KodoEngine {
             day_mode: false,
             carplay_live: true,
             awake: true,
+            cold_boot_reveal_armed: false,
             deep_sleep_requested: false,
             pending_sleep_after_reverse: false,
             screen: Screen::Home,
@@ -328,6 +333,43 @@ impl KodoEngine {
 
     pub fn is_live_mode(&self) -> bool {
         self.live_mode
+    }
+
+    /// Arm the zero-flash cold-boot obsidian state (`wake = 0.0`, pure `#000000` Frame 0 scanout
+    /// while the LVDS backlight is held off) for `#43` Milestone #2.
+    ///
+    /// Keeps `awake = true` so early Commander/touch input is never swallowed, and is an
+    /// unconditional no-op whenever FMVSS 111 Reverse is active (0 ms delay!).
+    pub fn arm_cold_boot_reveal(&mut self) {
+        if self.hw_reverse_engaged || self.screen == Screen::Reverse {
+            return;
+        }
+        self.cold_boot_reveal_armed = true;
+        self.awake = true;
+        self.springs.wake.snap(0.0);
+        self.sync_frame_immediate();
+    }
+
+    /// Release the cold-boot hold right after Frame-0 VSYNC (synchronized with backlight lift)
+    /// to run the fast ~280-320 ms critically-damped First Breath reveal (`wake: 0.0 -> 1.0`,
+    /// zero overshoot). Safe to call idempotently or when already revealed.
+    pub fn begin_cold_boot_reveal(&mut self) {
+        if self.hw_reverse_engaged || self.screen == Screen::Reverse {
+            self.cold_boot_reveal_armed = false;
+            self.springs.wake.snap(1.0);
+            self.sync_frame_immediate();
+            return;
+        }
+        self.cold_boot_reveal_armed = false;
+        self.awake = true;
+        self.springs.wake.k = WAKE_REVEAL_K;
+        self.springs.wake.d = WAKE_REVEAL_D;
+        self.springs.wake.target = 1.0;
+        self.sync_frame_immediate();
+    }
+
+    pub fn is_cold_boot_reveal_armed(&self) -> bool {
+        self.cold_boot_reveal_armed
     }
 
     pub fn paired_devices(&self) -> &[PairedDeviceUi] {
@@ -497,6 +539,22 @@ impl KodoEngine {
 
     /// Processes a single hardware Commander, Touch, or Car HAL input with zero heap allocations.
     pub fn handle_input(&mut self, input: KodoInput, now_s: f64) {
+        // Never swallow early driver interaction or First-IDR CarPlay attach while Frame-0 cold
+        // reveal is armed: begin the ~300 ms First Breath reveal immediately (#43).
+        if self.cold_boot_reveal_armed
+            && matches!(
+                input,
+                KodoInput::CommanderRotate(_)
+                    | KodoInput::KeyPress(_)
+                    | KodoInput::VolumeDelta(_)
+                    | KodoInput::Touch { .. }
+                    | KodoInput::GoScreen(_)
+                    | KodoInput::SspConfirmRequest { .. }
+                    | KodoInput::CarPlayConnected(true)
+            )
+        {
+            self.begin_cold_boot_reveal();
+        }
         match input {
             KodoInput::CommanderRotate(delta) => self.cmd_rotate(delta as i32),
             KodoInput::KeyPress(key) => self.handle_key(key),
@@ -775,7 +833,13 @@ impl KodoEngine {
             }
         }
 
-        self.springs.wake.target = if self.awake { 1.0 } else { 0.0 };
+        self.springs.wake.target = if self.cold_boot_reveal_armed {
+            0.0
+        } else if self.awake {
+            1.0
+        } else {
+            0.0
+        };
         if !self.home_dragging {
             let target_stop = self.home_idx as f32;
             self.springs.home_scroll.target = target_stop;
@@ -1164,7 +1228,12 @@ impl KodoEngine {
             self.springs.wake.target = 1.0;
             return;
         }
+        self.cold_boot_reveal_armed = false;
         self.awake = awake;
+        if !awake {
+            self.springs.wake.k = WAKE_SLEEP_K;
+            self.springs.wake.d = WAKE_SLEEP_D;
+        }
         self.springs.wake.target = if awake { 1.0 } else { 0.0 };
         if awake {
             self.pending_sleep_after_reverse = false;
@@ -1260,6 +1329,7 @@ impl KodoEngine {
     }
 
     fn enter_reverse(&mut self, hardware: bool) {
+        self.cold_boot_reveal_armed = false;
         if hardware {
             self.hw_reverse_engaged = true;
         }
@@ -1280,7 +1350,8 @@ impl KodoEngine {
         self.drag = None;
         self.home_dragging = false;
         self.clear_map_drag_inertia();
-        // FMVSS 111: 0 ms instant hardware cut!
+        // FMVSS 111: 0 ms instant hardware cut (including Reverse-at-t=0 / mid-reveal)!
+        self.springs.wake.snap(1.0);
         self.springs.rev_w.snap(1.0);
         self.springs.confirm_w.snap(0.0);
     }

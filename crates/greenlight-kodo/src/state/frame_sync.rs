@@ -54,6 +54,8 @@ impl KodoEngine {
     pub(super) fn sync_frame_immediate(&mut self) {
         let is_rev = self.screen == Screen::Reverse || self.hw_reverse_engaged;
         self.frame.awake = self.awake;
+        self.frame.wake = self.springs.wake.v;
+        self.frame.wake_text = ((self.springs.wake.v - 0.42) / 0.52).clamp(0.0, 1.0);
         self.frame.screen = self.screen;
         self.frame.prev_screen = self.prev_screen;
         self.frame.rev_w = self.springs.rev_w.v;

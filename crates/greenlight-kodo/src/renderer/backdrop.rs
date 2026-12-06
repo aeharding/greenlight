@@ -7,30 +7,36 @@ use crate::{SCREEN_H, SCREEN_W};
 
 impl KodoRenderer {
     pub(super) fn run_mist_pass(&mut self, f: &KodoFrameState) {
+        let Some(fbo_mist) = self.ensure_fbo_mist() else {
+            return;
+        };
+        let Some(mist) = self.ensure_mist() else {
+            return;
+        };
         let gl = &self.gl;
         unsafe {
-            (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo_mist.fbo);
-            (gl.viewport)(0, 0, self.fbo_mist.w, self.fbo_mist.h);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_mist.fbo);
+            (gl.viewport)(0, 0, fbo_mist.w, fbo_mist.h);
             (gl.disable)(GL_BLEND);
-            (gl.use_program)(self.mist.prog);
-            (gl.uniform_1f)(self.mist.u_time, f.time_s);
-            (gl.uniform_3f)(self.mist.u_col_a, f.col_a[0], f.col_a[1], f.col_a[2]);
-            (gl.uniform_3f)(self.mist.u_col_b, f.col_b[0], f.col_b[1], f.col_b[2]);
-            (gl.uniform_1f)(self.mist.u_set_w, f.screen_w[1]);
-            (gl.uniform_1f)(self.mist.u_wake, f.wake);
-            (gl.uniform_1f)(self.mist.u_cam_z, f.cam_z);
-            (gl.uniform_1f)(self.mist.u_cam_vel, f.cam_vel);
+            (gl.use_program)(mist.prog);
+            (gl.uniform_1f)(mist.u_time, f.time_s);
+            (gl.uniform_3f)(mist.u_col_a, f.col_a[0], f.col_a[1], f.col_a[2]);
+            (gl.uniform_3f)(mist.u_col_b, f.col_b[0], f.col_b[1], f.col_b[2]);
+            (gl.uniform_1f)(mist.u_set_w, f.screen_w[1]);
+            (gl.uniform_1f)(mist.u_wake, f.wake);
+            (gl.uniform_1f)(mist.u_cam_z, f.cam_z);
+            (gl.uniform_1f)(mist.u_cam_vel, f.cam_vel);
             (gl.uniform_4f)(
-                self.mist.u_cam_pose,
+                mist.u_cam_pose,
                 f.cam_pose[0],
                 f.cam_pose[1],
                 f.cam_pose[2],
                 f.cam_pose[3],
             );
-            (gl.uniform_2f)(self.mist.u_focus_pos, f.focus_pos[0], f.focus_pos[1]);
-            (gl.uniform_1f)(self.mist.u_home_shift, f.home_scroll);
-            (gl.uniform_1f)(self.mist.u_day_w, f.day_w);
-            (gl.uniform_1f)(self.mist.u_ripple, f.ripple);
+            (gl.uniform_2f)(mist.u_focus_pos, f.focus_pos[0], f.focus_pos[1]);
+            (gl.uniform_1f)(mist.u_home_shift, f.home_scroll);
+            (gl.uniform_1f)(mist.u_day_w, f.day_w);
+            (gl.uniform_1f)(mist.u_ripple, f.ripple);
             self.draw_static_2d_strip(self.vbo_fs_quad);
         }
         self.last_stats.draw_calls += 1;
@@ -44,12 +50,25 @@ impl KodoRenderer {
         sat_boost: f32,
         vib_gain: f32,
     ) {
+        let Some((fbo_blur_a, fbo_blur_b, fbo_blur_c)) = self.ensure_blur_fbos() else {
+            return;
+        };
+        let Some(kawase_2d) = self.ensure_kawase() else {
+            return;
+        };
+        let kawase_ext = if is_external {
+            self.ensure_kawase_ext()
+        } else {
+            None
+        };
         // K1: 800x480 (top-down texture) -> 200x120 (fbo_blur_a, flipped to bottom-up FBO orientation!)
         self.kawase_pass(
+            kawase_2d,
+            kawase_ext,
             src_tex,
             is_external,
             fallback_2d_tex,
-            &self.fbo_blur_a,
+            &fbo_blur_a,
             1.0 / SCREEN_W as f32,
             1.0 / SCREEN_H as f32,
             1.5,
@@ -59,10 +78,12 @@ impl KodoRenderer {
         );
         // K2: 200x120 -> 100x60 (fbo_blur_b)
         self.kawase_pass(
-            self.fbo_blur_a.tex,
+            kawase_2d,
+            None,
+            fbo_blur_a.tex,
             false,
-            self.fbo_blur_a.tex,
-            &self.fbo_blur_b,
+            fbo_blur_a.tex,
+            &fbo_blur_b,
             0.5 / BLUR_A_W as f32,
             0.5 / BLUR_A_H as f32,
             1.5,
@@ -72,10 +93,12 @@ impl KodoRenderer {
         );
         // K3: 100x60 -> 50x30 (fbo_blur_c)
         self.kawase_pass(
-            self.fbo_blur_b.tex,
+            kawase_2d,
+            None,
+            fbo_blur_b.tex,
             false,
-            self.fbo_blur_b.tex,
-            &self.fbo_blur_c,
+            fbo_blur_b.tex,
+            &fbo_blur_c,
             0.5 / BLUR_B_W as f32,
             0.5 / BLUR_B_H as f32,
             1.75,
@@ -85,10 +108,12 @@ impl KodoRenderer {
         );
         // K4: 50x30 -> 100x60 (fbo_blur_b, final smooth ~28px optical blur + optional Apple Dark Vibrancy!)
         self.kawase_pass(
-            self.fbo_blur_c.tex,
+            kawase_2d,
+            None,
+            fbo_blur_c.tex,
             false,
-            self.fbo_blur_c.tex,
-            &self.fbo_blur_b,
+            fbo_blur_c.tex,
+            &fbo_blur_b,
             0.5 / BLUR_C_W as f32,
             0.5 / BLUR_C_H as f32,
             1.25,
@@ -102,6 +127,8 @@ impl KodoRenderer {
     #[allow(clippy::too_many_arguments)]
     fn kawase_pass(
         &self,
+        kawase_2d: super::KawaseProgram,
+        kawase_ext: Option<super::KawaseProgram>,
         src_tex: GLuint,
         is_external: bool,
         fallback_2d_tex: GLuint,
@@ -117,13 +144,13 @@ impl KodoRenderer {
         // Strictly pair `GL_TEXTURE_EXTERNAL_OES` with `samplerExternalOES` (never bind an
         // external texture object to `GL_TEXTURE_2D`, which causes GL_INVALID_OPERATION on etnaviv!).
         let (prog_info, target, bound_tex, used_ext) = if is_external {
-            if let Some(ref ext) = self.kawase_ext {
+            if let Some(ext) = kawase_ext {
                 (ext, GL_TEXTURE_EXTERNAL_OES, src_tex, true)
             } else {
-                (&self.kawase, GL_TEXTURE_2D, fallback_2d_tex, false)
+                (kawase_2d, GL_TEXTURE_2D, fallback_2d_tex, false)
             }
         } else {
-            (&self.kawase, GL_TEXTURE_2D, src_tex, false)
+            (kawase_2d, GL_TEXTURE_2D, src_tex, false)
         };
         unsafe {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, dst.fbo);
@@ -148,12 +175,11 @@ impl KodoRenderer {
     }
 
     pub(super) fn draw_base_composite(&mut self, f: &KodoFrameState, target_fbo: GLuint) {
-        let gl = &self.gl;
-
         // FMVSS 111 external zero-copy ADV7180 CSI Reverse camera path (`GL_TEXTURE_EXTERNAL_OES`)
-        if let (true, Some((rev_tex, true)), Some(rev_ext)) =
-            (f.rev_w > 0.5, self.external_reverse_tex, &self.reverse_ext)
+        if let (true, Some((rev_tex, true))) = (f.rev_w > 0.5, self.external_reverse_tex)
+            && let Some(rev_ext) = self.ensure_reverse_ext()
         {
+            let gl = &self.gl;
             unsafe {
                 (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
                 (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
@@ -173,11 +199,12 @@ impl KodoRenderer {
         // (zero mist, zero blur, zero zoom) -> single-texture `REVERSE_EXT_FRAG` blit.
         // Eliminates 2 wasted full-screen DRAM fetches (`uMistTex` + `uCarPlayBlur`) and all
         // composite mix/zoom ALU while CODA960 decodes 12+ Mbps H.264 on shared LPDDR2.
-        if let (true, Some((cp_tex, true)), Some(direct_ext)) = (
+        if let (true, Some((cp_tex, true))) = (
             f.cp_w >= 0.999 && f.rev_w <= 0.001 && f.wake >= 0.999,
             self.external_carplay_tex,
-            &self.reverse_ext,
-        ) {
+        ) && let Some(direct_ext) = self.ensure_reverse_ext()
+        {
+            let gl = &self.gl;
             unsafe {
                 (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
                 (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
@@ -198,19 +225,44 @@ impl KodoRenderer {
         // is never sampled: select pure-2D `COMPOSITE_FRAG` so Vivante GC2000 avoids binding
         // `GL_TEXTURE_EXTERNAL_OES` / NV12 multi-plane shader lowering on Home/Settings/FM!
         let use_ext_sharp = f.cp_w > 0.001;
-        let (comp, cp_target, cp_tex, cp_used_ext) =
-            match (use_ext_sharp, self.external_carplay_tex, &self.composite_ext) {
-                (true, Some((tex, true)), Some(comp_ext)) => {
+        let (comp, cp_target, cp_tex, cp_used_ext) = match (use_ext_sharp, self.external_carplay_tex)
+        {
+            (true, Some((tex, true))) => {
+                if let Some(comp_ext) = self.ensure_composite_ext() {
                     (comp_ext, GL_TEXTURE_EXTERNAL_OES, tex, true)
+                } else if let Some(comp_2d) = self.ensure_composite() {
+                    (comp_2d, GL_TEXTURE_2D, self.tex_carplay, false)
+                } else {
+                    return;
                 }
-                (true, Some((tex, false)), _) => (&self.composite, GL_TEXTURE_2D, tex, false),
-                _ => (&self.composite, GL_TEXTURE_2D, self.tex_carplay, false),
-            };
+            }
+            (true, Some((tex, false))) => {
+                let Some(comp_2d) = self.ensure_composite() else {
+                    return;
+                };
+                (comp_2d, GL_TEXTURE_2D, tex, false)
+            }
+            _ => {
+                let Some(comp_2d) = self.ensure_composite() else {
+                    return;
+                };
+                (comp_2d, GL_TEXTURE_2D, self.tex_carplay, false)
+            }
+        };
         let rev_tex_2d = match self.external_reverse_tex {
             Some((tex, false)) => tex,
             _ => self.tex_reverse,
         };
+        // Bind valid 2D textures even when mist/blur FBOs haven't been allocated yet (e.g. cold
+        // Reverse-at-t=0 where COMPOSITE_FRAG returns early before sampling mist/blur).
+        let mist_tex_2d = self.fbo_mist.get().map(|t| t.tex).unwrap_or(self.tex_carplay);
+        let blur_tex_2d = self
+            .fbo_blur_abc
+            .get()
+            .map(|(_, b, _)| b.tex)
+            .unwrap_or(self.tex_carplay);
 
+        let gl = &self.gl;
         unsafe {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
             (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
@@ -218,7 +270,7 @@ impl KodoRenderer {
             (gl.use_program)(comp.prog);
 
             (gl.active_texture)(GL_TEXTURE0);
-            (gl.bind_texture)(GL_TEXTURE_2D, self.fbo_mist.tex);
+            (gl.bind_texture)(GL_TEXTURE_2D, mist_tex_2d);
             (gl.uniform_1i)(comp.u_mist_tex, 0);
 
             (gl.active_texture)(GL_TEXTURE1);
@@ -226,7 +278,7 @@ impl KodoRenderer {
             (gl.uniform_1i)(comp.u_cp_sharp, 1);
 
             (gl.active_texture)(GL_TEXTURE0 + 2);
-            (gl.bind_texture)(GL_TEXTURE_2D, self.fbo_blur_b.tex);
+            (gl.bind_texture)(GL_TEXTURE_2D, blur_tex_2d);
             (gl.uniform_1i)(comp.u_cp_blur, 2);
 
             (gl.active_texture)(GL_TEXTURE0 + 3);

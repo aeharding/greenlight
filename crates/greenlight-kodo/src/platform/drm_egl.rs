@@ -699,7 +699,16 @@ unsafe impl Send for DrmEglSurface {}
 
 const MAX_DRM_CARD_SCAN: usize = 8;
 const KMS_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1_000);
-const KMS_DISCOVERY_POLL: Duration = Duration::from_millis(25);
+const KMS_DISCOVERY_POLL: Duration = Duration::from_millis(5);
+
+struct DiscoveredCard {
+    file: File,
+    is_lvds: bool,
+    conn_id: u32,
+    crtc_id: u32,
+    crtc_index: usize,
+    mode: DrmModeModeInfo,
+}
 
 impl DrmEglSurface {
     /// Scan `/dev/dri/card0..=card7` for the KMS display node (`count_connectors > 0`,
@@ -708,14 +717,17 @@ impl DrmEglSurface {
     ///
     /// Retries up to 1000 ms if `imx-drm` binds asynchronously after `etnaviv` (~125 ms gap).
     pub fn open() -> Result<Self, String> {
+        let profile = std::env::var_os("GREENLIGHT_KODO_PROFILE_INIT").is_some();
+        let t_all = Instant::now();
         let libs = load_platform_libs()?;
+        let dlopen_ms = t_all.elapsed().as_secs_f64() * 1000.0;
         let t0 = Instant::now();
         let mut last_err = String::from("no /dev/dri/card0..card7 KMS node found");
 
         loop {
             let mut probes = Vec::with_capacity(MAX_DRM_CARD_SCAN);
-            let mut details: [Option<(bool, u32, u32, DrmModeModeInfo)>; MAX_DRM_CARD_SCAN] =
-                [None; MAX_DRM_CARD_SCAN];
+            let mut details: [Option<DiscoveredCard>; MAX_DRM_CARD_SCAN] =
+                std::array::from_fn(|_| None);
 
             for (idx, detail_slot) in details.iter_mut().enumerate() {
                 let path = format!("/dev/dri/card{idx}");
@@ -723,13 +735,20 @@ impl DrmEglSurface {
                     continue;
                 };
                 match Self::discover_lvds_mode(libs, file.as_raw_fd()) {
-                    Ok((is_lvds, conn_id, crtc_id, _, mode)) => {
+                    Ok((is_lvds, conn_id, crtc_id, crtc_index, mode)) => {
                         probes.push(super::DrmCardProbe {
                             card_index: idx,
                             has_kms: true,
                             is_lvds,
                         });
-                        *detail_slot = Some((is_lvds, conn_id, crtc_id, mode));
+                        *detail_slot = Some(DiscoveredCard {
+                            file,
+                            is_lvds,
+                            conn_id,
+                            crtc_id,
+                            crtc_index,
+                            mode,
+                        });
                     }
                     Err(e) => {
                         probes.push(super::DrmCardProbe {
@@ -743,11 +762,31 @@ impl DrmEglSurface {
             }
 
             if let Some(chosen_idx) = super::select_kms_card(&probes) {
+                let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let path = format!("/dev/dri/card{chosen_idx}");
-                if let Some((is_lvds, conn_id, crtc_id, mode)) = details[chosen_idx] {
+                if let Some(card) = details[chosen_idx].take() {
+                    // Close any other probed card fds BEFORE initializing GBM/EGL on the chosen card.
+                    drop(details);
                     eprintln!(
-                        "GREENLIGHT_DRM_CARD_SELECTED: {path} (lvds={is_lvds} conn={conn_id} crtc={crtc_id} mode={}x{}@{}Hz)",
-                        mode.hdisplay, mode.vdisplay, mode.vrefresh
+                        "GREENLIGHT_DRM_CARD_SELECTED: {path} (lvds={} conn={} crtc={} mode={}x{}@{}Hz)",
+                        card.is_lvds,
+                        card.conn_id,
+                        card.crtc_id,
+                        card.mode.hdisplay,
+                        card.mode.vdisplay,
+                        card.mode.vrefresh
+                    );
+                    if profile {
+                        println!(
+                            "KODO_PROFILE_DRM_SCAN: dlopen={dlopen_ms:.2}ms scan={scan_ms:.2}ms"
+                        );
+                    }
+                    return Self::open_discovered(
+                        libs,
+                        &path,
+                        card.file,
+                        (card.conn_id, card.crtc_id, card.crtc_index, card.mode),
+                        profile,
                     );
                 }
                 return Self::open_path(&path);
@@ -766,12 +805,33 @@ impl DrmEglSurface {
 
     /// Open an explicit DRM KMS device path (e.g., `/dev/dri/card1`) and initialize GBM+EGL.
     pub fn open_path(card_path: &str) -> Result<Self, String> {
+        let profile = std::env::var_os("GREENLIGHT_KODO_PROFILE_INIT").is_some();
         let libs = load_platform_libs()?;
         let drm_file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(card_path)
             .map_err(|e| format!("failed to open {card_path}: {e}"))?;
+        let (_is_lvds, connector_id, crtc_id, crtc_index, mode) =
+            Self::discover_lvds_mode(libs, drm_file.as_raw_fd())?;
+        Self::open_discovered(
+            libs,
+            card_path,
+            drm_file,
+            (connector_id, crtc_id, crtc_index, mode),
+            profile,
+        )
+    }
+
+    fn open_discovered(
+        libs: &'static PlatformLibs,
+        card_path: &str,
+        drm_file: File,
+        discovered: (u32, u32, usize, DrmModeModeInfo),
+        profile: bool,
+    ) -> Result<Self, String> {
+        let t_path = Instant::now();
+        let (connector_id, crtc_id, crtc_index, mode) = discovered;
         let fd = drm_file.as_raw_fd();
 
         // Expose all planes (PRIMARY + OVERLAY) for FMVSS 111 Reverse preemption discovery.
@@ -779,15 +839,15 @@ impl DrmEglSurface {
             let _ = (libs.drm.set_client_cap)(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
         }
 
-        let (_is_lvds, connector_id, crtc_id, crtc_index, mode) =
-            Self::discover_lvds_mode(libs, fd)?;
         let saved_crtc = unsafe { (libs.drm.get_crtc)(fd, crtc_id) };
         let overlay_plane_id = Self::find_yuv420_overlay_plane(libs, fd, crtc_index);
+        let drm_ms = t_path.elapsed().as_secs_f64() * 1000.0;
 
         let width = mode.hdisplay as u32;
         let height = mode.vdisplay as u32;
 
         // Create GBM device on imx-drm card0 fd (Mesa kmsro automatically pairs with etnaviv renderD128).
+        let t_gbm = Instant::now();
         let gbm_device = unsafe { (libs.gbm.create_device)(fd) };
         if gbm_device.is_null() {
             unsafe {
@@ -819,6 +879,8 @@ impl DrmEglSurface {
             ));
         }
 
+        let gbm_ms = t_gbm.elapsed().as_secs_f64() * 1000.0;
+        let t_egl = Instant::now();
         let init_egl = Self::init_egl_context(libs, gbm_device, gbm_surface);
         let (egl_display, egl_context, egl_surface, renderer_info) = match init_egl {
             Ok(v) => v,
@@ -833,6 +895,13 @@ impl DrmEglSurface {
                 return Err(err);
             }
         };
+        let egl_ms = t_egl.elapsed().as_secs_f64() * 1000.0;
+        if profile {
+            println!(
+                "KODO_PROFILE_DRM_OPEN: drm_probe={drm_ms:.2}ms gbm={gbm_ms:.2}ms egl={egl_ms:.2}ms total={:.2}ms",
+                t_path.elapsed().as_secs_f64() * 1000.0
+            );
+        }
 
         let display = Arc::new(EglDisplayOwner {
             libs,

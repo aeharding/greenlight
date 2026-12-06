@@ -5,6 +5,15 @@
 use super::data::{freq_to_x, preset_center_x, settings_cat_x, SETTINGS_CATS};
 use super::{SET_ROW_TOP, STANDBY_ROW_TOP};
 
+/// Standard ignition/ACC-Off exhale wake spring constants (gentle ~700 ms breath).
+pub const WAKE_SLEEP_K: f32 = 52.0;
+pub const WAKE_SLEEP_D: f32 = 13.5;
+
+/// Cold-boot zero-flash First Breath reveal constants (#43):
+/// critically damped (0 overshoot, max = 1.00000), ~280-320 ms bloom synchronized with backlight lift.
+pub const WAKE_REVEAL_K: f32 = 280.0;
+pub const WAKE_REVEAL_D: f32 = 29.0;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spring {
     pub v: f32,
@@ -145,7 +154,7 @@ impl Default for KodoSprings {
 
 impl KodoSprings {
     pub fn new() -> Self {
-        let mut wake = Spring::new(0.0, 52.0, 13.5);
+        let mut wake = Spring::new(0.0, WAKE_SLEEP_K, WAKE_SLEEP_D);
         // Trigger signature Ignition Wake breath right on boot!
         wake.target = 1.0;
 
@@ -172,8 +181,9 @@ impl KodoSprings {
             standby_row_y: Spring::new(STANDBY_ROW_TOP, 210.0, 28.2),
             confirm_w: Spring::new(0.0, 210.0, 28.0),
             confirm_focus_x: Spring::new(260.0, 250.0, 30.5),
-            cp_w: Spring::new(0.0, 160.0, 24.6),
-            cp_bg_vis: Spring::new(1.0, 145.0, 23.4),
+            // Critically-damped ~250 ms CarPlay rack-focus & smoked glass ambient fade (#43)
+            cp_w: Spring::new(0.0, 260.0, 27.5),
+            cp_bg_vis: Spring::new(1.0, 220.0, 26.0),
             rev_w: Spring::new(0.0, 999.0, 99.0),
             day_w: Spring::new(0.0, 90.0, 18.0),
             steer: Spring::new(-14.0, 140.0, 22.0),

@@ -42,10 +42,16 @@ impl KodoRenderer {
 
         // 2. Stop-specific organic light sculptures
         if f.bg_weights[HOME_STOP_CARPLAY] > 0.01 {
+            // Stage 1 pre-IDR Connecting whisper (~0.85 Hz soft sine 0.76..1.08x, #43)
+            let connecting_breath = if f.carplay_status == CarPlayLinkStatus::Connecting {
+                0.92 + 0.16 * (f.time_s * 5.3407).sin()
+            } else {
+                1.0
+            };
             self.ribbons.push_carplay_carrier_arcs(
                 f.col_a,
                 f.time_s,
-                f.bg_weights[HOME_STOP_CARPLAY] * home_vis,
+                f.bg_weights[HOME_STOP_CARPLAY] * home_vis * connecting_breath,
                 day_boost,
             );
         }
@@ -363,16 +369,19 @@ impl KodoRenderer {
         alpha: f32,
         day_boost: f32,
     ) {
+        let Some(mercury) = self.ensure_mercury() else {
+            return;
+        };
         let gl = &self.gl;
         unsafe {
             (gl.enable)(GL_BLEND);
             (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            (gl.use_program)(self.mercury.prog);
-            (gl.uniform_matrix_4fv)(self.mercury.u_mvp, 1, GL_FALSE, mvp.as_ptr());
-            (gl.uniform_2f)(self.mercury.u_dot_pos, f.dot_pos[0], f.dot_pos[1]);
-            (gl.uniform_3f)(self.mercury.u_col_a, f.col_a[0], f.col_a[1], f.col_a[2]);
-            (gl.uniform_1f)(self.mercury.u_alpha, alpha);
-            (gl.uniform_1f)(self.mercury.u_day_boost, day_boost);
+            (gl.use_program)(mercury.prog);
+            (gl.uniform_matrix_4fv)(mercury.u_mvp, 1, GL_FALSE, mvp.as_ptr());
+            (gl.uniform_2f)(mercury.u_dot_pos, f.dot_pos[0], f.dot_pos[1]);
+            (gl.uniform_3f)(mercury.u_col_a, f.col_a[0], f.col_a[1], f.col_a[2]);
+            (gl.uniform_1f)(mercury.u_alpha, alpha);
+            (gl.uniform_1f)(mercury.u_day_boost, day_boost);
             self.draw_static_2d_strip(self.vbo_mercury_quad);
         }
         self.last_stats.draw_calls += 1;

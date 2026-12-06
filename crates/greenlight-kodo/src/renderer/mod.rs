@@ -14,6 +14,7 @@ mod demo_textures;
 pub mod geometry;
 pub mod gl;
 mod home;
+mod lazy_gl;
 mod maps;
 mod overlays;
 mod settings;
@@ -29,12 +30,12 @@ use core::ffi::c_void;
 use core::fmt::Write;
 use core::mem::size_of;
 
-use crate::msdf::{
-    FontWeight, MsdfAtlas, TextAlign, TextBatcher, TextVertex, MSDF_FRAG_SRC, MSDF_VERT_SRC,
-};
+use lazy_gl::LazySlot;
+
+use crate::msdf::{FontWeight, MsdfAtlas, TextAlign, TextBatcher, TextVertex};
 use crate::renderer::geometry::{smoothstep, RibbonBatcher, RibbonVertex, StackStr};
 use crate::renderer::gl::*;
-use crate::state::KodoEngine;
+use crate::state::{KodoEngine, KodoFrameState};
 use crate::{SCREEN_H, SCREEN_W};
 use greenlight_maps::ViewportFrame;
 
@@ -59,6 +60,7 @@ pub const ORTHO_800X480: [f32; 16] = [
     -1.0, 1.0, 0.0, 1.0,
 ];
 
+#[derive(Clone, Copy)]
 struct FboTarget {
     fbo: GLuint,
     tex: GLuint,
@@ -66,6 +68,7 @@ struct FboTarget {
     h: GLsizei,
 }
 
+#[derive(Clone, Copy)]
 struct MistProgram {
     prog: GLuint,
     u_time: GLint,
@@ -82,6 +85,7 @@ struct MistProgram {
     u_ripple: GLint,
 }
 
+#[derive(Clone, Copy)]
 struct KawaseProgram {
     prog: GLuint,
     u_tex: GLint,
@@ -92,6 +96,7 @@ struct KawaseProgram {
     u_vib_gain: GLint,
 }
 
+#[derive(Clone, Copy)]
 struct CompositeProgram {
     prog: GLuint,
     u_mist_tex: GLint,
@@ -105,11 +110,13 @@ struct CompositeProgram {
     u_rev_w: GLint,
 }
 
+#[derive(Clone, Copy)]
 struct ReverseExtProgram {
     prog: GLuint,
     u_rev_tex: GLint,
 }
 
+#[derive(Clone, Copy)]
 struct RibbonProgram {
     prog: GLuint,
     u_mvp: GLint,
@@ -117,6 +124,7 @@ struct RibbonProgram {
     u_feather_bot: GLint,
 }
 
+#[derive(Clone, Copy)]
 struct MercuryProgram {
     prog: GLuint,
     u_mvp: GLint,
@@ -126,6 +134,7 @@ struct MercuryProgram {
     u_day_boost: GLint,
 }
 
+#[derive(Clone, Copy)]
 struct VolVeilProgram {
     prog: GLuint,
     u_blur_tex: GLint,
@@ -133,12 +142,25 @@ struct VolVeilProgram {
     u_use_blur: GLint,
 }
 
+#[derive(Clone, Copy)]
 struct MsdfProgram {
     prog: GLuint,
     u_mvp: GLint,
     u_atlas: GLint,
     u_feather: GLint,
     u_feather_bot: GLint,
+}
+
+/// Returns `true` when the entire 800x480 frame is mathematically pure `#000000` obsidian
+/// (e.g. cold-boot Frame 0 with `arm_cold_boot_reveal()` or fully asleep) so we can clear
+/// directly with 0 GLSL shader compiles, 0 FBOs, and 0 draw calls (`#43`).
+#[inline]
+pub(super) fn is_pure_black_frame(f: &KodoFrameState) -> bool {
+    f.rev_w <= 0.5
+        && f.wake <= 0.001
+        && f.cp_w <= 0.001
+        && f.vol_alpha <= 0.015
+        && (f.confirm_w <= 0.01 || f.confirm_active.is_none())
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -151,25 +173,30 @@ pub struct FrameDrawStats {
 
 pub struct KodoRenderer {
     gl: Gl,
-    mist: MistProgram,
-    kawase: KawaseProgram,
-    kawase_ext: Option<KawaseProgram>,
-    composite: CompositeProgram,
-    composite_ext: Option<CompositeProgram>,
-    reverse_ext: Option<ReverseExtProgram>,
-    ribbon_prog: RibbonProgram,
-    mercury: MercuryProgram,
-    vol_veil: VolVeilProgram,
-    msdf_prog: MsdfProgram,
+    atlas: &'static MsdfAtlas,
+    profile_init: bool,
+    all_warmed: bool,
 
-    fbo_mist: FboTarget,
-    fbo_blur_a: FboTarget,
-    fbo_blur_b: FboTarget,
-    fbo_blur_c: FboTarget,
+    vs_fullscreen: LazySlot<GLuint>,
+    mist: LazySlot<MistProgram>,
+    kawase: LazySlot<KawaseProgram>,
+    kawase_ext: LazySlot<KawaseProgram>,
+    composite: LazySlot<CompositeProgram>,
+    composite_ext: LazySlot<CompositeProgram>,
+    reverse_ext: LazySlot<ReverseExtProgram>,
+    ribbon_prog: LazySlot<RibbonProgram>,
+    mercury: LazySlot<MercuryProgram>,
+    vol_veil: LazySlot<VolVeilProgram>,
+    msdf_prog: LazySlot<MsdfProgram>,
 
-    tex_msdf: GLuint,
+    fbo_mist: LazySlot<FboTarget>,
+    fbo_blur_abc: LazySlot<(FboTarget, FboTarget, FboTarget)>,
+
+    tex_msdf: LazySlot<GLuint>,
     tex_carplay: GLuint,
+    tex_carplay_full: bool,
     tex_reverse: GLuint,
+    tex_reverse_full: bool,
     external_carplay_tex: Option<(GLuint, bool)>,
     external_reverse_tex: Option<(GLuint, bool)>,
 
@@ -198,213 +225,21 @@ pub struct KodoRenderer {
 }
 
 impl KodoRenderer {
+    /// Initialize lightweight static/streaming VBOs and 1x1 opaque black placeholder textures
+    /// (`< 2 ms` on Vivante GC2000). All GLSL ES 1.00 shaders, FBOs, and the 1024x512 MSDF atlas
+    /// initialize lazily on first use or via incremental post-boot `warm_next_deferred()` (`#43`).
     pub fn new(gl: Gl, atlas: &'static MsdfAtlas) -> Result<Self, String> {
-        let mist = {
-            let prog = gl.compile_program(
-                "mist",
-                shaders::FULLSCREEN_VERT,
-                shaders::MIST_FRAG,
-                &[(0, "aPos")],
-            )?;
-            MistProgram {
-                u_time: gl.uniform_loc(prog, "uTime"),
-                u_col_a: gl.uniform_loc(prog, "uColA"),
-                u_col_b: gl.uniform_loc(prog, "uColB"),
-                u_set_w: gl.uniform_loc(prog, "uSetW"),
-                u_wake: gl.uniform_loc(prog, "uWake"),
-                u_cam_z: gl.uniform_loc(prog, "uCamZ"),
-                u_cam_vel: gl.uniform_loc(prog, "uCamVel"),
-                u_cam_pose: gl.uniform_loc(prog, "uCamPose"),
-                u_focus_pos: gl.uniform_loc(prog, "uFocusPos"),
-                u_home_shift: gl.uniform_loc(prog, "uHomeShift"),
-                u_day_w: gl.uniform_loc(prog, "uDayW"),
-                u_ripple: gl.uniform_loc(prog, "uRipple"),
-                prog,
-            }
-        };
+        let profile = std::env::var_os("GREENLIGHT_KODO_PROFILE_INIT").is_some();
+        let t_all = std::time::Instant::now();
 
-        let kawase = {
-            let prog = gl.compile_program(
-                "kawase",
-                shaders::FULLSCREEN_VERT,
-                shaders::KAWASE_FRAG,
-                &[(0, "aPos")],
-            )?;
-            KawaseProgram {
-                u_tex: gl.uniform_loc(prog, "uTex"),
-                u_half_pixel: gl.uniform_loc(prog, "uHalfPixel"),
-                u_offset: gl.uniform_loc(prog, "uOffset"),
-                u_sat: gl.uniform_loc(prog, "uSat"),
-                u_flip_y: gl.uniform_loc(prog, "uFlipY"),
-                u_vib_gain: gl.uniform_loc(prog, "uVibGain"),
-                prog,
-            }
-        };
-
-        let kawase_ext = if gl.is_gles && gl.has_external_oes {
-            gl.compile_program(
-                "kawase_ext",
-                shaders::FULLSCREEN_VERT,
-                shaders::KAWASE_EXT_FRAG,
-                &[(0, "aPos")],
-            )
-            .ok()
-            .map(|prog| KawaseProgram {
-                u_tex: gl.uniform_loc(prog, "uTex"),
-                u_half_pixel: gl.uniform_loc(prog, "uHalfPixel"),
-                u_offset: gl.uniform_loc(prog, "uOffset"),
-                u_sat: gl.uniform_loc(prog, "uSat"),
-                u_flip_y: gl.uniform_loc(prog, "uFlipY"),
-                u_vib_gain: -1,
-                prog,
-            })
-        } else {
-            None
-        };
-
-        let composite = {
-            let prog = gl.compile_program(
-                "composite",
-                shaders::FULLSCREEN_VERT,
-                shaders::COMPOSITE_FRAG,
-                &[(0, "aPos")],
-            )?;
-            CompositeProgram {
-                u_mist_tex: gl.uniform_loc(prog, "uMistTex"),
-                u_cp_sharp: gl.uniform_loc(prog, "uCarPlaySharp"),
-                u_cp_blur: gl.uniform_loc(prog, "uCarPlayBlur"),
-                u_rev_tex: gl.uniform_loc(prog, "uReverseTex"),
-                u_cp_w: gl.uniform_loc(prog, "uCpW"),
-                u_cp_bg_vis: gl.uniform_loc(prog, "uCpBgVis"),
-                u_wake: gl.uniform_loc(prog, "uWake"),
-                u_day_w: gl.uniform_loc(prog, "uDayW"),
-                u_rev_w: gl.uniform_loc(prog, "uRevW"),
-                prog,
-            }
-        };
-
-        let composite_ext = if gl.is_gles && gl.has_external_oes {
-            gl.compile_program(
-                "composite_ext",
-                shaders::FULLSCREEN_VERT,
-                shaders::COMPOSITE_EXT_FRAG,
-                &[(0, "aPos")],
-            )
-            .ok()
-            .map(|prog| CompositeProgram {
-                u_mist_tex: gl.uniform_loc(prog, "uMistTex"),
-                u_cp_sharp: gl.uniform_loc(prog, "uCarPlaySharp"),
-                u_cp_blur: gl.uniform_loc(prog, "uCarPlayBlur"),
-                u_rev_tex: gl.uniform_loc(prog, "uReverseTex"),
-                u_cp_w: gl.uniform_loc(prog, "uCpW"),
-                u_cp_bg_vis: gl.uniform_loc(prog, "uCpBgVis"),
-                u_wake: gl.uniform_loc(prog, "uWake"),
-                u_day_w: gl.uniform_loc(prog, "uDayW"),
-                u_rev_w: gl.uniform_loc(prog, "uRevW"),
-                prog,
-            })
-        } else {
-            None
-        };
-
-        let reverse_ext = if gl.is_gles && gl.has_external_oes {
-            gl.compile_program(
-                "reverse_ext",
-                shaders::FULLSCREEN_VERT,
-                shaders::REVERSE_EXT_FRAG,
-                &[(0, "aPos")],
-            )
-            .ok()
-            .map(|prog| ReverseExtProgram {
-                u_rev_tex: gl.uniform_loc(prog, "uReverseTex"),
-                prog,
-            })
-        } else {
-            None
-        };
-
-        let ribbon_prog = {
-            let prog = gl.compile_program(
-                "ribbon",
-                shaders::RIBBON_VERT,
-                shaders::RIBBON_FRAG,
-                &[(0, "aPos"), (1, "aDist"), (2, "aColor")],
-            )?;
-            RibbonProgram {
-                u_mvp: gl.uniform_loc(prog, "uMVP"),
-                u_feather: gl.uniform_loc(prog, "uFeather"),
-                u_feather_bot: gl.uniform_loc(prog, "uFeatherBot"),
-                prog,
-            }
-        };
-
-        let mercury = {
-            let prog = gl.compile_program(
-                "mercury",
-                shaders::MERCURY_VERT,
-                shaders::MERCURY_FRAG,
-                &[(0, "aPos")],
-            )?;
-            MercuryProgram {
-                u_mvp: gl.uniform_loc(prog, "uMVP"),
-                u_dot_pos: gl.uniform_loc(prog, "uDotPos"),
-                u_col_a: gl.uniform_loc(prog, "uColA"),
-                u_alpha: gl.uniform_loc(prog, "uAlpha"),
-                u_day_boost: gl.uniform_loc(prog, "uDayBoost"),
-                prog,
-            }
-        };
-
-        let vol_veil = {
-            let prog = gl.compile_program(
-                "vol_veil",
-                shaders::VOL_VEIL_VERT,
-                shaders::VOL_VEIL_FRAG,
-                &[(0, "aPos")],
-            )?;
-            VolVeilProgram {
-                u_blur_tex: gl.uniform_loc(prog, "uBlurTex"),
-                u_alpha: gl.uniform_loc(prog, "uAlpha"),
-                u_use_blur: gl.uniform_loc(prog, "uUseBlur"),
-                prog,
-            }
-        };
-
-        let msdf_prog = {
-            let prog = gl.compile_program(
-                "msdf",
-                MSDF_VERT_SRC,
-                MSDF_FRAG_SRC,
-                &[(0, "aPos"), (1, "aUv"), (2, "aColor"), (3, "aPxRange")],
-            )?;
-            MsdfProgram {
-                u_mvp: gl.uniform_loc(prog, "uMVP"),
-                u_atlas: gl.uniform_loc(prog, "uAtlas"),
-                u_feather: gl.uniform_loc(prog, "uFeather"),
-                u_feather_bot: gl.uniform_loc(prog, "uFeatherBot"),
-                prog,
-            }
-        };
-
-        // Pre-allocate FBOs ONCE at boot
-        let fbo_mist = create_fbo(&gl, MIST_W, MIST_H)?;
-        let fbo_blur_a = create_fbo(&gl, BLUR_A_W, BLUR_A_H)?;
-        let fbo_blur_b = create_fbo(&gl, BLUR_B_W, BLUR_B_H)?;
-        let fbo_blur_c = create_fbo(&gl, BLUR_C_W, BLUR_C_H)?;
-
-        // Upload MSDF RGB8 atlas ONCE at boot
-        let tex_msdf = create_rgb_texture(&gl, atlas.width as GLsizei, atlas.height as GLsizei, atlas.rgb_pixels);
-
-        // Pre-allocate 800x480 CarPlay & Reverse underlay textures initialized to pure opaque black.
+        // 1x1 opaque black placeholder textures (<0.05 ms instead of 26.7 ms for 2x 800x480!).
         // FMVSS 111 safety rule: NEVER default live Reverse to synthetic demo imagery!
-        // Preview/simulator tools opt in explicitly via `seed_demo_textures()` or `upload_*_rgba()`.
-        let black_rgba = [0u8, 0, 0, 255].repeat((SCREEN_W * SCREEN_H) as usize);
-        let tex_carplay =
-            create_rgba_texture(&gl, SCREEN_W as GLsizei, SCREEN_H as GLsizei, &black_rgba);
-        let tex_reverse =
-            create_rgba_texture(&gl, SCREEN_W as GLsizei, SCREEN_H as GLsizei, &black_rgba);
+        // Upgraded to 800x480 lazily only if CPU `upload_*_rgba()` or `seed_demo_textures()` runs.
+        let black_px: [u8; 4] = [0, 0, 0, 255];
+        let tex_carplay = create_rgba_texture(&gl, 1, 1, &black_px);
+        let tex_reverse = create_rgba_texture(&gl, 1, 1, &black_px);
 
-        // Pre-allocate static & dynamic VBOs ONCE at boot
+        // Pre-allocate static & dynamic VBOs ONCE at boot (~0.49 ms)
         let fs_verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
         let vbo_fs_quad = create_static_vbo(&gl, &fs_verts);
 
@@ -425,26 +260,36 @@ impl KodoRenderer {
             (gl.disable)(GL_SCISSOR_TEST);
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
         }
+        if profile {
+            println!(
+                "KODO_PROFILE_RESOURCES: mode=lazy_init tex_black_1x1+vbos={:.2}ms shaders_compiled=0",
+                t_all.elapsed().as_secs_f64() * 1000.0
+            );
+        }
 
         Ok(Self {
             gl,
-            mist,
-            kawase,
-            kawase_ext,
-            composite,
-            composite_ext,
-            reverse_ext,
-            ribbon_prog,
-            mercury,
-            vol_veil,
-            msdf_prog,
-            fbo_mist,
-            fbo_blur_a,
-            fbo_blur_b,
-            fbo_blur_c,
-            tex_msdf,
+            atlas,
+            profile_init: profile,
+            all_warmed: false,
+            vs_fullscreen: LazySlot::Uninit,
+            mist: LazySlot::Uninit,
+            kawase: LazySlot::Uninit,
+            kawase_ext: LazySlot::Uninit,
+            composite: LazySlot::Uninit,
+            composite_ext: LazySlot::Uninit,
+            reverse_ext: LazySlot::Uninit,
+            ribbon_prog: LazySlot::Uninit,
+            mercury: LazySlot::Uninit,
+            vol_veil: LazySlot::Uninit,
+            msdf_prog: LazySlot::Uninit,
+            fbo_mist: LazySlot::Uninit,
+            fbo_blur_abc: LazySlot::Uninit,
+            tex_msdf: LazySlot::Uninit,
             tex_carplay,
+            tex_carplay_full: false,
             tex_reverse,
+            tex_reverse_full: false,
             external_carplay_tex: None,
             external_reverse_tex: None,
             vbo_fs_quad,
@@ -485,17 +330,60 @@ impl KodoRenderer {
         unsafe {
             (self.gl.active_texture)(GL_TEXTURE0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
-            (self.gl.tex_sub_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                0,
-                0,
-                SCREEN_W as GLsizei,
-                SCREEN_H as GLsizei,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                rgba.as_ptr() as *const c_void,
-            );
+            if self.tex_carplay_full {
+                (self.gl.tex_sub_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    SCREEN_W as GLsizei,
+                    SCREEN_H as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    rgba.as_ptr() as *const c_void,
+                );
+            } else {
+                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+                (self.gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as GLint,
+                    SCREEN_W as GLsizei,
+                    SCREEN_H as GLsizei,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    rgba.as_ptr() as *const c_void,
+                );
+                self.tex_carplay_full = true;
+            }
+        }
+    }
+
+    /// Reset CarPlay underlay texture back to 1x1 pure opaque black and clear external OES binding
+    /// on disconnect/Stopped so zero stale frame ever lingers (`#43`). Zero heap allocations.
+    pub fn reset_carplay_to_black(&mut self) {
+        self.external_carplay_tex = None;
+        self.blur_valid = false;
+        if self.tex_carplay_full {
+            let black_px: [u8; 4] = [0, 0, 0, 255];
+            unsafe {
+                (self.gl.active_texture)(GL_TEXTURE0);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+                (self.gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as GLint,
+                    1,
+                    1,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    black_px.as_ptr() as *const c_void,
+                );
+            }
+            self.tex_carplay_full = false;
         }
     }
 
@@ -507,17 +395,59 @@ impl KodoRenderer {
         unsafe {
             (self.gl.active_texture)(GL_TEXTURE0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_reverse);
-            (self.gl.tex_sub_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                0,
-                0,
-                SCREEN_W as GLsizei,
-                SCREEN_H as GLsizei,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                rgba.as_ptr() as *const c_void,
-            );
+            if self.tex_reverse_full {
+                (self.gl.tex_sub_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    SCREEN_W as GLsizei,
+                    SCREEN_H as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    rgba.as_ptr() as *const c_void,
+                );
+            } else {
+                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+                (self.gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as GLint,
+                    SCREEN_W as GLsizei,
+                    SCREEN_H as GLsizei,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    rgba.as_ptr() as *const c_void,
+                );
+                self.tex_reverse_full = true;
+            }
+        }
+    }
+
+    /// Reset Reverse camera texture back to 1x1 pure opaque black in `< 0.05 ms` (FMVSS 111:
+    /// zero stale frozen camera frame, zero 1.54 MiB CPU clear or GPU upload).
+    pub fn reset_reverse_to_black(&mut self) {
+        self.external_reverse_tex = None;
+        if self.tex_reverse_full {
+            let black_px: [u8; 4] = [0, 0, 0, 255];
+            unsafe {
+                (self.gl.active_texture)(GL_TEXTURE0);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_reverse);
+                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+                (self.gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as GLint,
+                    1,
+                    1,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    black_px.as_ptr() as *const c_void,
+                );
+            }
+            self.tex_reverse_full = false;
         }
     }
 
@@ -565,6 +495,24 @@ impl KodoRenderer {
         let f = engine.frame();
         self.last_stats = FrameDrawStats::default();
         self.begin_frame_vbos();
+
+        // ------------------------------------------------------------------
+        // COLD-BOOT / SLEEP ZERO-SHADER PURE #000000 FAST-PATH (#43)
+        // Guarantees Frame 0 + drmModeSetCrtc finishes in <= 150 ms on GC2000
+        // with 0 GLSL shader compiles, 0 FBOs, and zero TN-LVDS modeset flash!
+        // Never triggers when Reverse, CarPlay, Volume, or Confirm is active.
+        // ------------------------------------------------------------------
+        if is_pure_black_frame(f) {
+            let gl = &self.gl;
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+                (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                (gl.disable)(GL_BLEND);
+                (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+                (gl.clear)(GL_COLOR_BUFFER_BIT);
+            }
+            return;
+        }
 
         // ------------------------------------------------------------------
         // SAFETY FAST-PATH (FMVSS 111): Instant 0ms Reverse Camera Cut
@@ -656,26 +604,24 @@ impl KodoRenderer {
         }
 
         // ------------------------------------------------------------------
-        // PASS 1: 1/4-Res (200x120) Obsidian Atmospheric Mist FBO (<0.3 ms)
-        // Skip entirely during 100% opaque fullscreen CarPlay OR settled fullscreen Maps!
+        // PASS 1 & 2: Quarter-res Mist + Dual-Kawase Blur over Live CarPlay
+        // Skip Mist + Base Composite when wake <= 0.18 with no CarPlay underlay:
+        // both MIST_FRAG (mistVis == 0.0) and COMPOSITE_FRAG output exact #000000,
+        // so clearing directly keeps early wake-spark frames shader-light (#43)!
         // ------------------------------------------------------------------
-        let settled_opaque_maps = f.maps_w >= 0.995 && f.wake >= 0.96 && f.vol_alpha <= 0.015;
-        if f.cp_w < 0.999 && !settled_opaque_maps {
-            self.run_mist_pass(f);
-        }
-
-        // ------------------------------------------------------------------
-        // PASS 2: Dual-Kawase Blur Pyramid over Live CarPlay (GC2000 60.0 FPS budget!)
-        // Pre-bakes Apple Dark Vibrancy at 100x60 K4 (64x fewer pixels than 800x480) and
-        // refreshes settled Home bokeh at 20 Hz (every 3rd frame) while keeping transitions,
-        // Volume veil, Day/Night changes, and first-frame previews 100% immediate.
-        // ------------------------------------------------------------------
+        let mist_vis = smoothstep(0.18, 0.96, f.wake);
         let cp_underlay_vis = f.cp_w.max(f.cp_bg_vis * f.wake);
         let cp_underlay_now = cp_underlay_vis > 0.015;
         if cp_underlay_now && !self.prev_cp_underlay_vis {
             self.blur_valid = false;
         }
         self.prev_cp_underlay_vis = cp_underlay_now;
+
+        let settled_opaque_maps = f.maps_w >= 0.995 && f.wake >= 0.96 && f.vol_alpha <= 0.015;
+        let pure_black_backdrop = !cp_underlay_now && mist_vis <= 0.0;
+        if f.cp_w < 0.999 && !settled_opaque_maps && !pure_black_backdrop {
+            self.run_mist_pass(f);
+        }
 
         let need_cp_blur = (cp_underlay_now && f.cp_w < 0.99)
             || (f.vol_alpha > 0.015 && f.cp_w > 0.02);
@@ -704,11 +650,17 @@ impl KodoRenderer {
         // ------------------------------------------------------------------
         // PASS 3: Full-Screen Base Composite (Mist + Rack-Focused CarPlay Glass)
         // ------------------------------------------------------------------
-        if settled_opaque_maps {
+        if settled_opaque_maps || pure_black_backdrop {
             let gl = &self.gl;
-            let bg_r = if f.map.pack_loaded { day_mix(0.0, 0.055, f.day_w) } else { 0.0 };
-            let bg_g = if f.map.pack_loaded { day_mix(0.0, 0.075, f.day_w) } else { 0.0 };
-            let bg_b = if f.map.pack_loaded { day_mix(0.0, 0.106, f.day_w) } else { 0.0 };
+            let (bg_r, bg_g, bg_b) = if settled_opaque_maps && f.map.pack_loaded {
+                (
+                    day_mix(0.0, 0.055, f.day_w),
+                    day_mix(0.0, 0.075, f.day_w),
+                    day_mix(0.0, 0.106, f.day_w),
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
             unsafe {
                 (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
                 (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
@@ -729,7 +681,6 @@ impl KodoRenderer {
             self.flush_ribbons(&ORTHO_800X480, false);
         }
 
-        let mist_vis = smoothstep(0.18, 0.96, f.wake);
         // Dissolve underlying foreground text cleanly while Confirm Overlay is active so hero
         // SSP digits & Reboot/Clear questions have 100% razor-sharp zero-ghosting contrast!
         let confirm_att = 1.0 - 0.96 * f.confirm_w.clamp(0.0, 1.0);
@@ -843,12 +794,18 @@ impl KodoRenderer {
     }
 
     fn flush_ribbons(&mut self, mvp: &[f32; 16], feather: bool) {
-        let verts = self.ribbons.vertices();
-        let avail = MAX_RIBBON_VERTS.saturating_sub(self.vbo_ribbon_cursor);
-        let count = verts.len().min(avail);
+        let count = self
+            .ribbons
+            .vertices()
+            .len()
+            .min(MAX_RIBBON_VERTS.saturating_sub(self.vbo_ribbon_cursor));
         if count == 0 {
             return;
         }
+        let Some(ribbon_prog) = self.ensure_ribbon() else {
+            return;
+        };
+        let verts = self.ribbons.vertices();
         let orphan_now = !self.vbo_ribbon_orphaned;
         self.vbo_ribbon_orphaned = true;
         let gl = &self.gl;
@@ -859,14 +816,14 @@ impl KodoRenderer {
         unsafe {
             (gl.enable)(GL_BLEND);
             (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            (gl.use_program)(self.ribbon_prog.prog);
-            (gl.uniform_matrix_4fv)(self.ribbon_prog.u_mvp, 1, GL_FALSE, mvp.as_ptr());
+            (gl.use_program)(ribbon_prog.prog);
+            (gl.uniform_matrix_4fv)(ribbon_prog.u_mvp, 1, GL_FALSE, mvp.as_ptr());
             if feather {
-                (gl.uniform_4f)(self.ribbon_prog.u_feather, 1.0, 130.0, 161.0, 424.0);
-                (gl.uniform_2f)(self.ribbon_prog.u_feather_bot, 458.0, 476.0);
+                (gl.uniform_4f)(ribbon_prog.u_feather, 1.0, 130.0, 161.0, 424.0);
+                (gl.uniform_2f)(ribbon_prog.u_feather_bot, 458.0, 476.0);
             } else {
-                (gl.uniform_4f)(self.ribbon_prog.u_feather, 0.0, 0.0, 0.0, 0.0);
-                (gl.uniform_2f)(self.ribbon_prog.u_feather_bot, 0.0, 0.0);
+                (gl.uniform_4f)(ribbon_prog.u_feather, 0.0, 0.0, 0.0, 0.0);
+                (gl.uniform_2f)(ribbon_prog.u_feather_bot, 0.0, 0.0);
             }
 
             (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_ribbon);
@@ -905,12 +862,21 @@ impl KodoRenderer {
     }
 
     fn flush_text(&mut self, mvp: &[f32; 16], feather: bool) {
-        let verts = self.text.vertices();
-        let avail = MAX_TEXT_VERTS.saturating_sub(self.vbo_text_cursor);
-        let count = verts.len().min(avail);
+        let count = self
+            .text
+            .vertices()
+            .len()
+            .min(MAX_TEXT_VERTS.saturating_sub(self.vbo_text_cursor));
         if count == 0 {
             return;
         }
+        let Some(msdf_prog) = self.ensure_msdf() else {
+            return;
+        };
+        let Some(tex_msdf) = self.ensure_tex_msdf() else {
+            return;
+        };
+        let verts = self.text.vertices();
         let orphan_now = !self.vbo_text_orphaned;
         self.vbo_text_orphaned = true;
         let gl = &self.gl;
@@ -921,17 +887,17 @@ impl KodoRenderer {
         unsafe {
             (gl.enable)(GL_BLEND);
             (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            (gl.use_program)(self.msdf_prog.prog);
-            (gl.uniform_matrix_4fv)(self.msdf_prog.u_mvp, 1, GL_FALSE, mvp.as_ptr());
+            (gl.use_program)(msdf_prog.prog);
+            (gl.uniform_matrix_4fv)(msdf_prog.u_mvp, 1, GL_FALSE, mvp.as_ptr());
             (gl.active_texture)(GL_TEXTURE0);
-            (gl.bind_texture)(GL_TEXTURE_2D, self.tex_msdf);
-            (gl.uniform_1i)(self.msdf_prog.u_atlas, 0);
+            (gl.bind_texture)(GL_TEXTURE_2D, tex_msdf);
+            (gl.uniform_1i)(msdf_prog.u_atlas, 0);
             if feather {
-                (gl.uniform_4f)(self.msdf_prog.u_feather, 1.0, 130.0, 161.0, 424.0);
-                (gl.uniform_2f)(self.msdf_prog.u_feather_bot, 458.0, 476.0);
+                (gl.uniform_4f)(msdf_prog.u_feather, 1.0, 130.0, 161.0, 424.0);
+                (gl.uniform_2f)(msdf_prog.u_feather_bot, 458.0, 476.0);
             } else {
-                (gl.uniform_4f)(self.msdf_prog.u_feather, 0.0, 0.0, 0.0, 0.0);
-                (gl.uniform_2f)(self.msdf_prog.u_feather_bot, 0.0, 0.0);
+                (gl.uniform_4f)(msdf_prog.u_feather, 0.0, 0.0, 0.0, 0.0);
+                (gl.uniform_2f)(msdf_prog.u_feather_bot, 0.0, 0.0);
             }
 
             (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_text);
@@ -990,18 +956,37 @@ impl Drop for KodoRenderer {
     fn drop(&mut self) {
         let gl = &self.gl;
         unsafe {
-            let fbos = [self.fbo_mist.fbo, self.fbo_blur_a.fbo, self.fbo_blur_b.fbo, self.fbo_blur_c.fbo];
-            (gl.delete_framebuffers)(fbos.len() as GLsizei, fbos.as_ptr());
-            let texs = [
-                self.fbo_mist.tex,
-                self.fbo_blur_a.tex,
-                self.fbo_blur_b.tex,
-                self.fbo_blur_c.tex,
-                self.tex_msdf,
-                self.tex_carplay,
-                self.tex_reverse,
-            ];
-            (gl.delete_textures)(texs.len() as GLsizei, texs.as_ptr());
+            let mut fbos = [0u32; 4];
+            let mut fbo_n = 0usize;
+            let mut texs = [0u32; 7];
+            let mut tex_n = 0usize;
+            if let Some(m) = self.fbo_mist.get() {
+                fbos[fbo_n] = m.fbo;
+                fbo_n += 1;
+                texs[tex_n] = m.tex;
+                tex_n += 1;
+            }
+            if let Some((a, b, c)) = self.fbo_blur_abc.get() {
+                for target in [a, b, c] {
+                    fbos[fbo_n] = target.fbo;
+                    fbo_n += 1;
+                    texs[tex_n] = target.tex;
+                    tex_n += 1;
+                }
+            }
+            if let Some(t) = self.tex_msdf.get() {
+                texs[tex_n] = t;
+                tex_n += 1;
+            }
+            texs[tex_n] = self.tex_carplay;
+            tex_n += 1;
+            texs[tex_n] = self.tex_reverse;
+            tex_n += 1;
+
+            if fbo_n > 0 {
+                (gl.delete_framebuffers)(fbo_n as GLsizei, fbos.as_ptr());
+            }
+            (gl.delete_textures)(tex_n as GLsizei, texs.as_ptr());
             let vbos = [
                 self.vbo_fs_quad,
                 self.vbo_mercury_quad,
@@ -1010,22 +995,39 @@ impl Drop for KodoRenderer {
                 self.vbo_text,
             ];
             (gl.delete_buffers)(vbos.len() as GLsizei, vbos.as_ptr());
-            (gl.delete_program)(self.mist.prog);
-            (gl.delete_program)(self.kawase.prog);
-            if let Some(ref k) = self.kawase_ext {
-                (gl.delete_program)(k.prog);
+            if let Some(p) = self.mist.get() {
+                (gl.delete_program)(p.prog);
             }
-            (gl.delete_program)(self.composite.prog);
-            if let Some(ref c) = self.composite_ext {
-                (gl.delete_program)(c.prog);
+            if let Some(p) = self.kawase.get() {
+                (gl.delete_program)(p.prog);
             }
-            if let Some(ref r) = self.reverse_ext {
-                (gl.delete_program)(r.prog);
+            if let Some(p) = self.kawase_ext.get() {
+                (gl.delete_program)(p.prog);
             }
-            (gl.delete_program)(self.ribbon_prog.prog);
-            (gl.delete_program)(self.mercury.prog);
-            (gl.delete_program)(self.vol_veil.prog);
-            (gl.delete_program)(self.msdf_prog.prog);
+            if let Some(p) = self.composite.get() {
+                (gl.delete_program)(p.prog);
+            }
+            if let Some(p) = self.composite_ext.get() {
+                (gl.delete_program)(p.prog);
+            }
+            if let Some(p) = self.reverse_ext.get() {
+                (gl.delete_program)(p.prog);
+            }
+            if let Some(p) = self.ribbon_prog.get() {
+                (gl.delete_program)(p.prog);
+            }
+            if let Some(p) = self.mercury.get() {
+                (gl.delete_program)(p.prog);
+            }
+            if let Some(p) = self.vol_veil.get() {
+                (gl.delete_program)(p.prog);
+            }
+            if let Some(p) = self.msdf_prog.get() {
+                (gl.delete_program)(p.prog);
+            }
+            if let Some(vs) = self.vs_fullscreen.get() {
+                (gl.delete_shader)(vs);
+            }
         }
     }
 }

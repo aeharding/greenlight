@@ -96,6 +96,13 @@ impl DmabufVideoRing {
         self.geometry.is_some() && !self.fds.is_empty()
     }
 
+    /// Returns `true` strictly once the first decoded DMABUF IDR frame has been successfully
+    /// bound to an `EGLImage` (`displayed_idx.is_some()`), preventing zero-frame black blinks
+    /// between `VideoEvent::Registered` and the first decoded H.264 IDR frame (`#43`).
+    pub fn has_bound_frame(&self) -> bool {
+        self.is_live() && self.displayed_idx.is_some()
+    }
+
     pub fn registered_fds(&self) -> &[i32] {
         &self.fds
     }
@@ -432,6 +439,9 @@ pub mod linux_gles {
         dmabuf_ring: DmabufVideoRing,
         rgba_scratch: Vec<u8>,
         reverse_preempted: bool,
+        profile_init: bool,
+        profile_frames_logged: u8,
+        frames_swapped: u32,
     }
 
     impl KodoGlesHost {
@@ -441,6 +451,8 @@ pub mod linux_gles {
         /// Returns `Err(...)` if `GREENLIGHT_UI=legacy`, `/dev/dri/renderD128` never appears
         /// within 500 ms, or Mesa EGL/GLES2 libraries are not present (triggering clean CPU fallback).
         pub fn try_open() -> Result<Self, String> {
+            let profile = std::env::var_os("GREENLIGHT_KODO_PROFILE_INIT").is_some();
+            let t_open = Instant::now();
             if std::env::var("GREENLIGHT_UI")
                 .map(|v| v.eq_ignore_ascii_case("legacy") || v.eq_ignore_ascii_case("cpu"))
                 .unwrap_or(false)
@@ -453,7 +465,7 @@ pub mod linux_gles {
             while !Path::new(ETNAVIV_RENDER_NODE).exists()
                 && wait_t0.elapsed() < Duration::from_millis(500)
             {
-                thread::sleep(Duration::from_millis(25));
+                thread::sleep(Duration::from_millis(5));
             }
             if !Path::new(ETNAVIV_RENDER_NODE).exists() {
                 return Err(format!(
@@ -461,16 +473,26 @@ pub mod linux_gles {
                     wait_t0.elapsed().as_millis()
                 ));
             }
+            let wait_ms = wait_t0.elapsed().as_secs_f64() * 1000.0;
 
+            let t_surf = Instant::now();
             let surface = DrmEglSurface::open()?;
+            let surf_ms = t_surf.elapsed().as_secs_f64() * 1000.0;
+
+            let t_gl = Instant::now();
             let gl = Gl::load_with(|name| surface.get_proc_address(name))?;
+            let gl_ms = t_gl.elapsed().as_secs_f64() * 1000.0;
+
+            let t_ren = Instant::now();
             let renderer = KodoRenderer::new(gl, MsdfAtlas::builtin())?;
+            let ren_ms = t_ren.elapsed().as_secs_f64() * 1000.0;
 
             let mut tex_carplay_ext: GLuint = 0;
             unsafe {
                 (renderer.gl().gen_textures)(1, &mut tex_carplay_ext);
             }
 
+            let t_imp = Instant::now();
             let dmabuf_importer = match surface.create_dmabuf_importer() {
                 Ok(imp) => Some(imp),
                 Err(e) => {
@@ -478,6 +500,19 @@ pub mod linux_gles {
                     None
                 }
             };
+            let imp_ms = t_imp.elapsed().as_secs_f64() * 1000.0;
+
+            // Defer 1.54 MiB CPU scratch allocation until a legacy SHM CarPlay or camera frame
+            // actually arrives (zero boot cost when using zero-copy CODA960 DMABUF!).
+            let rgba_scratch = Vec::new();
+            let scr_ms = 0.0_f64;
+
+            if profile {
+                println!(
+                    "KODO_PROFILE_HOST: renderd_wait={wait_ms:.2}ms surface_open={surf_ms:.2}ms gl_load={gl_ms:.2}ms renderer_new={ren_ms:.2}ms dmabuf_imp={imp_ms:.2}ms scratch={scr_ms:.2}ms try_open_total={:.2}ms",
+                    t_open.elapsed().as_secs_f64() * 1000.0
+                );
+            }
 
             println!(
                 "GREENLIGHT_DRM_READY: {} {}x{}@60Hz (kodo-gles2: {})",
@@ -499,8 +534,11 @@ pub mod linux_gles {
                 surface,
                 tex_carplay_ext,
                 dmabuf_ring: DmabufVideoRing::default(),
-                rgba_scratch: vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize],
+                rgba_scratch,
                 reverse_preempted: false,
+                profile_init: profile,
+                profile_frames_logged: 0,
+                frames_swapped: 0,
             })
         }
 
@@ -508,8 +546,11 @@ pub mod linux_gles {
             self.dmabuf_importer.is_some()
         }
 
+        /// Returns `true` strictly once the first decoded CODA960 DMABUF IDR frame has been
+        /// successfully bound to `GL_TEXTURE_EXTERNAL_OES`, guaranteeing zero-blink CarPlay
+        /// rack-focus attach (`#43`).
         pub fn dmabuf_stream_live(&self) -> bool {
-            self.dmabuf_ring.is_live() && self.dmabuf_importer.is_some()
+            self.dmabuf_ring.has_bound_frame() && self.dmabuf_importer.is_some()
         }
 
         pub fn register_dmabufs(
@@ -518,7 +559,7 @@ pub mod linux_gles {
             fds: Vec<RawFd>,
             ipc: Option<&VideoIpcServer>,
         ) {
-            self.renderer.set_external_carplay_texture(None);
+            self.renderer.reset_carplay_to_black();
             if let Some(ref mut imp) = self.dmabuf_importer {
                 imp.clear();
             }
@@ -552,7 +593,7 @@ pub mod linux_gles {
         }
 
         pub fn clear_dmabufs(&mut self, ipc: Option<&VideoIpcServer>) {
-            self.renderer.set_external_carplay_texture(None);
+            self.renderer.reset_carplay_to_black();
             if let Some(ref mut imp) = self.dmabuf_importer {
                 imp.clear();
             }
@@ -605,28 +646,29 @@ pub mod linux_gles {
 
         /// Upload a fallback SW-decoded CarPlay BGRA frame (when CODA960 DMABUF is not active).
         pub fn upload_projection_bgra(&mut self, words: &[u32]) {
-            bgra_words_to_rgba_bytes(words, &mut self.rgba_scratch);
-            self.renderer.set_external_carplay_texture(None);
-            self.renderer.upload_carplay_rgba(&self.rgba_scratch);
-        }
-
-        /// Upload a live ADV7180 backup camera BGRA frame (zero heap allocation).
-        pub fn upload_camera_bgra(&mut self, words: &[u32]) {
-            bgra_words_to_rgba_bytes(words, &mut self.rgba_scratch);
-            self.renderer.upload_reverse_rgba(&self.rgba_scratch);
-        }
-
-        /// Clear the Reverse camera texture back to pure opaque black (FMVSS 111 P0-5: never show
-        /// a stale frozen frame from a previous Reverse session when `!cam_live`). Zero heap allocs.
-        #[allow(clippy::chunks_exact_to_as_chunks)]
-        pub fn clear_camera_to_black(&mut self) {
-            for px in self.rgba_scratch.chunks_exact_mut(4) {
-                px[0] = 0;
-                px[1] = 0;
-                px[2] = 0;
-                px[3] = 0xff;
+            let needed = (SCREEN_W * SCREEN_H * 4) as usize;
+            if self.rgba_scratch.len() < needed {
+                self.rgba_scratch.resize(needed, 0);
             }
-            self.renderer.upload_reverse_rgba(&self.rgba_scratch);
+            bgra_words_to_rgba_bytes(words, &mut self.rgba_scratch[..needed]);
+            self.renderer.set_external_carplay_texture(None);
+            self.renderer.upload_carplay_rgba(&self.rgba_scratch[..needed]);
+        }
+
+        /// Upload a live ADV7180 backup camera BGRA frame (zero hot-loop heap allocation once sized).
+        pub fn upload_camera_bgra(&mut self, words: &[u32]) {
+            let needed = (SCREEN_W * SCREEN_H * 4) as usize;
+            if self.rgba_scratch.len() < needed {
+                self.rgba_scratch.resize(needed, 0);
+            }
+            bgra_words_to_rgba_bytes(words, &mut self.rgba_scratch[..needed]);
+            self.renderer.upload_reverse_rgba(&self.rgba_scratch[..needed]);
+        }
+
+        /// Clear the Reverse camera texture back to 1x1 pure opaque black in `< 0.05 ms`
+        /// (FMVSS 111 P0-5: never show a stale frozen frame when `!cam_live`, zero heap allocs).
+        pub fn clear_camera_to_black(&mut self) {
+            self.renderer.reset_reverse_to_black();
         }
 
         /// Render one Kodo Obsidian v1.3 frame on Vivante GC2000 and swap on hardware LVDS VSYNC.
@@ -648,14 +690,37 @@ pub mod linux_gles {
                 self.reverse_preempted = false;
             }
 
+            let t_ren = Instant::now();
             self.renderer.render_frame_with_map(engine, 0, map_frame);
+            let t_swap = Instant::now();
             let telem = self.surface.swap_buffers()?;
+            if self.profile_init && self.profile_frames_logged < 3 {
+                let ren_ms = t_swap.duration_since(t_ren).as_secs_f64() * 1000.0;
+                let swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0;
+                let st = self.renderer.last_stats();
+                println!(
+                    "KODO_PROFILE_FRAME[{}]: render={ren_ms:.2}ms swap={swap_ms:.2}ms draws={} rib_v={} txt_v={} kawase={} rev={rev_hw}",
+                    self.profile_frames_logged, st.draw_calls, st.ribbon_verts, st.text_verts, st.kawase_ran
+                );
+                self.profile_frames_logged += 1;
+            }
 
             let (retired, count) = self.dmabuf_ring.on_post_vsync_swap();
             if let Some(ipc) = ipc {
                 for &released_idx in &retired[..count] {
                     ipc.send_release(released_idx);
                 }
+            }
+            self.frames_swapped = self.frames_swapped.saturating_add(1);
+            // Incrementally warm 1 deferred non-Home shader/FBO per settled idle Home frame so
+            // CarPlay attach & Volume veil never hitch on first use while Frame 0 stays <=150 ms (#43).
+            if !rev_hw
+                && self.frames_swapped >= 2
+                && !self.renderer.is_all_warmed()
+                && engine.frame().wake >= 0.96
+                && engine.frame().cp_w <= 0.001
+            {
+                self.renderer.warm_next_deferred();
             }
             Ok(telem)
         }
@@ -945,5 +1010,48 @@ mod tests {
         assert_eq!(eng.frame().steer_deg, 0.0);
         assert!(!eng.frame().usb_playing);
         assert_eq!(eng.frame().outside_temp_f, None);
+    }
+
+    #[test]
+    fn dmabuf_ring_gates_stream_live_strictly_on_first_bound_idr_and_clears_on_disconnect() {
+        let mut ring = DmabufVideoRing::default();
+        assert!(!ring.is_live());
+        assert!(!ring.has_bound_frame());
+
+        let nv12 = DmabufGeometry {
+            width: 800,
+            height: 480,
+            y_stride: 800,
+            u_offset: 384_000,
+            v_offset: 0,
+            uv_stride: 800,
+        };
+        // Registering an empty DMABUF pool MUST NOT mark stream live for CarPlay attach (#43)!
+        let _ = ring.register(nv12, vec![30, 31, 32]);
+        assert!(ring.is_live());
+        assert!(
+            !ring.has_bound_frame(),
+            "empty registered DMABUF pool must stay false until first decoded IDR binds"
+        );
+
+        // Enqueuing a frame that fails EGLImage bind still keeps has_bound_frame() == false!
+        assert_eq!(ring.enqueue_present(0), None);
+        assert!(!ring.has_bound_frame());
+        assert_eq!(ring.reject_pending(0), Some(0));
+        assert!(!ring.has_bound_frame());
+
+        // First successfully bound IDR flips has_bound_frame() -> true (0 black frames!)
+        assert_eq!(ring.enqueue_present(1), None);
+        let (idx, _, _) = ring.peek_pending().unwrap();
+        assert_eq!(idx, 1);
+        ring.commit_bound(idx);
+        assert!(ring.has_bound_frame());
+
+        // Disconnect / VideoEvent::Stopped clears has_bound_frame() immediately (zero stale frame)
+        let (old_fds, released) = ring.clear();
+        assert_eq!(old_fds, vec![30, 31, 32]);
+        assert_eq!(released, vec![1]);
+        assert!(!ring.is_live());
+        assert!(!ring.has_bound_frame());
     }
 }

@@ -72,10 +72,12 @@ pub const GL_EXTENSIONS: GLenum = 0x1F03;
 pub const GL_FRAMEBUFFER: GLenum = 0x8D40;
 pub const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
 pub const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
+pub const GL_NUM_PROGRAM_BINARY_FORMATS_OES: GLenum = 0x87FE;
 
 pub struct Gl {
     pub is_gles: bool,
     pub has_external_oes: bool,
+    pub has_program_binary: bool,
 
     pub active_texture: unsafe extern "C" fn(GLenum),
     pub attach_shader: unsafe extern "C" fn(GLuint, GLuint),
@@ -109,6 +111,7 @@ pub struct Gl {
     pub gen_textures: unsafe extern "C" fn(GLsizei, *mut GLuint),
     pub get_attrib_location: unsafe extern "C" fn(GLuint, *const GLchar) -> GLint,
     pub get_error: unsafe extern "C" fn() -> GLenum,
+    pub get_integer_v: unsafe extern "C" fn(GLenum, *mut GLint),
     pub get_program_info_log: unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut GLchar),
     pub get_program_iv: unsafe extern "C" fn(GLuint, GLenum, *mut GLint),
     pub get_shader_info_log: unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut GLchar),
@@ -172,10 +175,12 @@ impl Gl {
         let extensions = unsafe { cstr_to_string(get_string(GL_EXTENSIONS)) };
         let is_gles = version.contains("OpenGL ES");
         let has_external_oes = extensions.contains("GL_OES_EGL_image_external");
+        let has_program_binary = extensions.contains("GL_OES_get_program_binary");
 
         Ok(Self {
             is_gles,
             has_external_oes,
+            has_program_binary,
             active_texture: load!("glActiveTexture"),
             attach_shader: load!("glAttachShader"),
             bind_attrib_location: load!("glBindAttribLocation"),
@@ -214,6 +219,7 @@ impl Gl {
             gen_textures: load!("glGenTextures"),
             get_attrib_location: load!("glGetAttribLocation"),
             get_error: load!("glGetError"),
+            get_integer_v: load!("glGetIntegerv"),
             get_program_info_log: load!("glGetProgramInfoLog"),
             get_program_iv: load!("glGetProgramiv"),
             get_shader_info_log: load!("glGetShaderInfoLog"),
@@ -247,6 +253,28 @@ impl Gl {
         unsafe { cstr_to_string((self.get_string)(GL_RENDERER)) }
     }
 
+    /// Compile a standalone vertex shader handle for reuse across multiple programs
+    /// (caller owns `glDeleteShader` in `Drop`).
+    pub fn compile_vertex_shader(&self, label: &str, vert_src: &str) -> Result<GLuint, String> {
+        let vs_code = prepare_shader_source(vert_src, self.is_gles);
+        self.compile_shader_stage(label, GL_VERTEX_SHADER, &vs_code)
+    }
+
+    /// Link a pre-compiled shared vertex shader (`existing_vs`, NOT deleted here) with a newly
+    /// compiled fragment shader (`frag_src`). Eliminates redundant vertex-shader compilations
+    /// across fullscreen passes on Mesa/Vivante GC2000.
+    pub fn compile_program_with_vert(
+        &self,
+        label: &str,
+        existing_vs: GLuint,
+        frag_src: &str,
+        attribs: &[(GLuint, &str)],
+    ) -> Result<GLuint, String> {
+        let fs_code = prepare_shader_source(frag_src, self.is_gles);
+        let fs = self.compile_shader_stage(label, GL_FRAGMENT_SHADER, &fs_code)?;
+        self.link_shaders(label, existing_vs, fs, false, attribs)
+    }
+
     /// Compile and link a GLSL ES 1.00 vertex + fragment shader pair.
     /// On desktop OpenGL 2.1 (non-GLES, e.g., macOS CGL preview host), strips `precision ...;`
     /// qualifiers cleanly while preserving exact GLSL ES 1.00 source on ARMv7 GLES 2.0.
@@ -269,6 +297,17 @@ impl Gl {
             }
         };
 
+        self.link_shaders(label, vs, fs, true, attribs)
+    }
+
+    fn link_shaders(
+        &self,
+        label: &str,
+        vs: GLuint,
+        fs: GLuint,
+        delete_vs: bool,
+        attribs: &[(GLuint, &str)],
+    ) -> Result<GLuint, String> {
         unsafe {
             let prog = (self.create_program)();
             (self.attach_shader)(prog, vs);
@@ -280,7 +319,9 @@ impl Gl {
                 (self.bind_attrib_location)(prog, idx, cbuf.as_ptr() as *const GLchar);
             }
             (self.link_program)(prog);
-            (self.delete_shader)(vs);
+            if delete_vs {
+                (self.delete_shader)(vs);
+            }
             (self.delete_shader)(fs);
 
             let mut ok: GLint = 0;
