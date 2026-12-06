@@ -159,7 +159,7 @@ fn main() {
     }
     if args.iter().any(|a| a == "--probe-hw") {
         #[cfg(target_os = "linux")]
-        probe::run_hw_probe(None);
+        probe::run_hw_probe(None, None);
         #[cfg(not(target_os = "linux"))]
         eprintln!("--probe-hw is only supported on Linux CMU targets");
         return;

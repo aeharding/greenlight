@@ -23,8 +23,9 @@ use crate::pairing::{
 use crate::persistence::{local_hm_for_timezone, PersistRuntime, PersistRuntimeConfig};
 use crate::prewake::{
     load_atod_calibration_file, load_door_unlock_rule_file, probe_hw_acc_on,
-    resolve_initial_acc_on, LinuxPreWakeServiceHooks, PreWakeBenchCommand, PreWakeCoordinator,
-    PreWakeRuntimeConfig, PreWakeStepOutcome, PreWakeVipBridge, VipPowerdownDecision,
+    resolve_initial_acc_on, should_seed_vip_boot_acc_off, LinuxPreWakeServiceHooks,
+    PreWakeBenchCommand, PreWakeCoordinator, PreWakeRuntimeConfig, PreWakeStepOutcome,
+    PreWakeVipBridge, VipPowerdownDecision,
 };
 use crate::probe;
 use crate::reverse_gpio::{self, DualSourceReverse};
@@ -415,12 +416,17 @@ pub fn run_cmu_supervisor() {
     //    overlay loop's VSYNC / IPC poll wakeup, sharing `CarPlayHidState` with the UI loop!
     let cli_args: Vec<String> = std::env::args().collect();
     let prewake_cfg = PreWakeRuntimeConfig::from_env_and_args(&cli_args);
-    let prewake_init_acc_on = resolve_initial_acc_on(&prewake_cfg, probe_hw_acc_on());
+    let prewake_hw_acc_probe = probe_hw_acc_on();
+    let prewake_init_acc_on = resolve_initial_acc_on(&prewake_cfg, prewake_hw_acc_probe);
+    let prewake_seed_vip_acc_off =
+        should_seed_vip_boot_acc_off(&prewake_cfg, prewake_hw_acc_probe, prewake_init_acc_on);
     let prewake_bridge = Arc::new(PreWakeVipBridge::new(prewake_cfg.enabled));
     if prewake_cfg.enabled {
         println!(
-            "GREENLIGHT_PREWAKE_ENABLED: init_acc_on={} timeout_ms={} min_batt_mv={} bench_ctl={}",
+            "GREENLIGHT_PREWAKE_ENABLED: init_acc_on={} hw_acc={:?} seed_vip_acc_off={} timeout_ms={} min_batt_mv={} bench_ctl={}",
             prewake_init_acc_on,
+            prewake_hw_acc_probe,
+            prewake_seed_vip_acc_off,
             prewake_cfg.prewake_timeout_ms,
             prewake_cfg.min_battery_mv,
             prewake_cfg.allow_bench_control
@@ -461,6 +467,18 @@ pub fn run_cmu_supervisor() {
     let display_sleeping = Arc::new(AtomicBool::new(
         prewake_cfg.enabled && !prewake_init_acc_on && !dual_rev.is_effective_reverse(),
     ));
+    let init_brightness = if prewake_cfg.enabled && !prewake_init_acc_on {
+        if dual_rev.is_effective_reverse() {
+            prewake_cfg
+                .reverse_brightness
+                .max(PREWAKE_REVERSE_MIN_BRIGHTNESS)
+        } else {
+            0
+        }
+    } else {
+        5000
+    };
+    let desired_brightness = Arc::new(AtomicU16::new(init_brightness));
 
     let vip_telem_bg = Arc::clone(&vip_telem);
     let vip_dual_rev = Arc::clone(&dual_rev);
@@ -488,6 +506,7 @@ pub fn run_cmu_supervisor() {
                     &vip_tx_bg,
                     &vip_persist,
                     &vip_prewake_cfg,
+                    prewake_seed_vip_acc_off,
                     &vip_prewake_bridge,
                     direct_hid_sock.as_ref(),
                     &vip_rec,
@@ -500,10 +519,12 @@ pub fn run_cmu_supervisor() {
     });
 
     // 3. Probe silicon in background so 60 FPS animation starts with ZERO stall!
+    // Issue #3 P1-1: Share `desired_brightness` so LVDS probe writes 0 during stealth pre-wake!
     let probe_status = Arc::clone(&hw_status);
+    let probe_brightness = Arc::clone(&desired_brightness);
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(80));
-        probe::run_hw_probe(Some(&probe_status));
+        probe::run_hw_probe(Some(&probe_status), Some(&probe_brightness));
         println!("=== GREENLIGHT_CMU_SUPERVISOR_RUNNING ===");
         loop {
             thread::sleep(Duration::from_secs(2));
@@ -519,18 +540,6 @@ pub fn run_cmu_supervisor() {
     let mut proj_buf = vec![0u32; SCREEN_W * SCREEN_H];
     let mut cam_buf = vec![0u32; SCREEN_W * SCREEN_H];
 
-    let init_brightness = if prewake_cfg.enabled && !prewake_init_acc_on {
-        if dual_rev.is_effective_reverse() {
-            prewake_cfg
-                .reverse_brightness
-                .max(PREWAKE_REVERSE_MIN_BRIGHTNESS)
-        } else {
-            0
-        }
-    } else {
-        5000
-    };
-    let desired_brightness = Arc::new(AtomicU16::new(init_brightness));
     let ui_dual_rev = Arc::clone(&dual_rev);
 
     // 4a. Zero-flood LVDS UART1 Multi-Touch + Brightness thread (sleep-aware for Issue #1!)
@@ -1560,11 +1569,18 @@ fn run_daemon_vip_loop(
     vip_tx_queue: &Mutex<VecDeque<vip::VipMessage>>,
     persist_rt: &PersistRuntime,
     prewake_cfg: &PreWakeRuntimeConfig,
+    seed_vip_acc_off: bool,
     prewake_bridge: &PreWakeVipBridge,
     direct_hid_sock: Option<&UdpSocket>,
     vip_rec: &FlightEmitter,
 ) -> Result<(), greenlight_hal::HalError> {
     let mut state = vip::VipLinkState::new();
+    if seed_vip_acc_off {
+        // Issue #3 P1-2: Hardware DI_ACC_SENSE proved ACC is OFF at boot (VIP may not re-emit
+        // 0x0041/0x0044 [02,00]). Seed acc_off_seen & acc_off_since so the 95 s VIP ceiling and
+        // 6 s stray-wake timeout arm immediately (cleared automatically on VIP ACC ON / IGN RUN).
+        state.acc_off_seen = true;
+    }
     if prewake_cfg.enabled {
         if let Some(ref cal_path) = prewake_cfg.atod_calibration_path {
             match load_atod_calibration_file(cal_path) {
@@ -1606,7 +1622,11 @@ fn run_daemon_vip_loop(
     let mut last_hb = Instant::now();
     let mut last_wdi = Instant::now() - Duration::from_secs(1);
     let mut last_log = Instant::now();
-    let mut acc_off_since: Option<Instant> = None;
+    let mut acc_off_since: Option<Instant> = if seed_vip_acc_off {
+        Some(Instant::now())
+    } else {
+        None
+    };
     let mut prewake_hold_since: Option<Instant> = None;
     let mut bookmark_hold_start: Option<(CarKey, Instant)> = None;
     let mut irq_count: u64 = 0;
@@ -2058,6 +2078,14 @@ fn run_kodo_gles_compositor_loop(
         try_load_oem_icons(),
     )
     .with_persistence(Arc::clone(&persist_rt));
+    let mut prewake = PreWakeCoordinator::new(
+        prewake_cfg,
+        prewake_bridge,
+        LinuxPreWakeServiceHooks::new(),
+    );
+    // Issue #3 P1-1: Arm stealth backlight (0) & stealth audio mute BEFORE `subsys.init(0)` and
+    // `hydrate_from_settings()` so zero non-zero backlight writes or ALSA unmute->mute pops occur!
+    prewake.arm_boot_stealth_before_init(init_rev, prewake_init_acc_on, 0, &mut subsys);
     subsys.init(0);
     // Issue #27: Hydrate KodoEngine + DaemonSubsystems from persisted UserSettings at startup
     let initial_settings = persist_rt.settings_snapshot();
@@ -2069,11 +2097,6 @@ fn run_kodo_gles_compositor_loop(
         Arc::clone(&persist_rt),
     ));
     let mut audio_player = UsbAudioPlayer::new();
-    let mut prewake = PreWakeCoordinator::new(
-        prewake_cfg,
-        prewake_bridge,
-        LinuxPreWakeServiceHooks::new(),
-    );
     if prewake.is_enabled() {
         let init_out = prewake.initialize(
             init_rev,

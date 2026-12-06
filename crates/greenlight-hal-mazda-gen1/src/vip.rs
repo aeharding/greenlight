@@ -454,7 +454,8 @@ pub struct DoorUnlockRule {
     pub expected: u8,
 }
 
-/// True if `msg_id` belongs to a known/reserved VIP control, power, ATOD, Reverse, input, or radio stream.
+/// True if `msg_id` belongs to a known/reserved VIP control, power, ATOD, Reverse, input, radio,
+/// or provisional HUD/BCM stream.
 pub fn is_reserved_vip_rx_msg_id(msg_id: u16) -> bool {
     matches!(
         msg_id,
@@ -486,12 +487,29 @@ pub fn is_reserved_vip_rx_msg_id(msg_id: u16) -> bool {
             | MSG_VBS_READY
             | MSG_SPI_COMM_READY
             | 0x0175
+            | tuner::MSG_RADIO_TEST_CTRL
+            | tuner::MSG_RADIO_RDS_CTRL
+            | tuner::MSG_AM_VOLUME_MUTE
+            | tuner::MSG_AM_AUDIO_SETTINGS
+            | tuner::MSG_RADIO_TUNE_SEEK
             | tuner::MSG_TAU_STATUS
             | tuner::MSG_RADIO_STATUS
             | tuner::MSG_RDS_STATUS
             | tuner::MSG_PSN_STATUS
+            | tuner::MSG_HD_RADIO_STATUS
+            | tuner::MSG_AM_SOUND_SELECT
+            | tuner::MSG_RADIO_HD_PSD_REQ
+            | tuner::MSG_RADIO_DIRECT_CONTROL
+            | tuner::MSG_TAU_SOURCE_CHANGE
+            | tuner::MSG_AM_SOURCE_SELECT
             | tuner::MSG_TAU_TEST_MODE_RESP
+            | tuner::MSG_RADIO_TEXT_REQ
+            | tuner::MSG_RDS_TEXT_RESP
+            | tuner::MSG_RADIO_HD_SIS_REQ
+            | tuner::MSG_RADIO_TAU_STATUS_POLL
             | MSG_MAP_BOOT_FAIL
+            | 0x0380..=0x0383
+            | 0x0390
     )
 }
 
@@ -2315,6 +2333,36 @@ mod tests {
             DoorUnlockRule {
                 msg_id: MSG_REVERSE_LAMP,
                 byte_offset: 1,
+                mask: 0x01,
+                expected: 0x01,
+            },
+            DoorUnlockRule {
+                msg_id: tuner::MSG_HD_RADIO_STATUS,
+                byte_offset: 0,
+                mask: 0x01,
+                expected: 0x01,
+            },
+            DoorUnlockRule {
+                msg_id: tuner::MSG_AM_SOUND_SELECT,
+                byte_offset: 0,
+                mask: 0x01,
+                expected: 0x01,
+            },
+            DoorUnlockRule {
+                msg_id: tuner::MSG_TAU_SOURCE_CHANGE,
+                byte_offset: 0,
+                mask: 0x01,
+                expected: 0x01,
+            },
+            DoorUnlockRule {
+                msg_id: tuner::MSG_RDS_TEXT_RESP,
+                byte_offset: 0,
+                mask: 0x01,
+                expected: 0x01,
+            },
+            DoorUnlockRule {
+                msg_id: 0x0380,
+                byte_offset: 0,
                 mask: 0x01,
                 expected: 0x01,
             },

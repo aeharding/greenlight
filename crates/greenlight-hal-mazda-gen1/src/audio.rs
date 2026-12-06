@@ -658,6 +658,12 @@ impl<H: AudioHardware> AudioDspRouter<H> {
         self.set_music_mute(!self.music_muted, now_ms)
     }
 
+    /// Arm stealth audio mute BEFORE [`Self::init`] runs so initial codec bring-up writes
+    /// `set_output_mute(true)` directly with zero transient unmute→mute pop (Issue #3 P1-1).
+    pub fn set_initial_stealth_mute(&mut self, muted: bool) {
+        self.stealth_muted = muted;
+    }
+
     /// System-wide stealth audio mute for Issue #3 `HeadlessPreWake` / `ColdSleep` / `PoweringDown`.
     ///
     /// Unconditionally forces hardware DAC mute across **all** streams (including Navigation,

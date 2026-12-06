@@ -233,8 +233,23 @@ impl PreWakeRuntimeConfig {
 }
 
 fn read_bounded_regular_file(path: &Path) -> Result<Vec<u8>, String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("cannot stat '{}': {e}", path.display()))?;
+    use std::io::Read;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Single-syscall O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC eliminates lstat/open TOCTOU
+        // and prevents a FIFO or special device from ever stalling the VIP DO_WDI thread!
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("cannot safely open '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot fstat '{}': {e}", path.display()))?;
     if !meta.file_type().is_file() {
         return Err(format!(
             "refusing non-regular file or symlink '{}'",
@@ -249,7 +264,18 @@ fn read_bounded_regular_file(path: &Path) -> Result<Vec<u8>, String> {
             meta.len()
         ));
     }
-    std::fs::read(path).map_err(|e| format!("cannot read '{}': {e}", path.display()))
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_CONFIG_FILE_BYTES) as usize);
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+    if buf.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(format!(
+            "config file '{}' grew past {} byte limit during read",
+            path.display(),
+            MAX_CONFIG_FILE_BYTES
+        ));
+    }
+    Ok(buf)
 }
 
 /// Safely load and validate a bench-verified Layer-1 [`AtodCalibration`] JSON file.
@@ -315,6 +341,21 @@ pub fn resolve_initial_acc_on(cfg: &PreWakeRuntimeConfig, hw_acc_probe: Option<b
     // If hardware DI_ACC_SENSE is exported, trust it (1 => ACC OFF => stealth standby).
     // Otherwise default to ACC ON on bench setups unless --prewake-start-standby was requested.
     hw_acc_probe.unwrap_or(true)
+}
+
+/// Resolve whether `run_daemon_vip_loop()` must seed `state.acc_off_seen = true` and
+/// `acc_off_since = Some(Instant::now())` at startup (Issue #3 P1-2).
+///
+/// When booted with hardware ACC OFF (`DI_ACC_SENSE == 1`) — or in non-bench standby boot —
+/// the VIP MCU may not re-emit `0x0041`/`0x0044 [02, 00]` after startup. Seeding `acc_off_seen`
+/// guarantees the 95 s VIP defense-in-depth ceiling, 6 s stray-wake timeout, and ColdSleep ->
+/// Reverse -> AccOff sleep all arm immediately (and clear immediately on VIP ACC ON / IGN RUN).
+pub fn should_seed_vip_boot_acc_off(
+    cfg: &PreWakeRuntimeConfig,
+    hw_acc_probe: Option<bool>,
+    init_acc_on: bool,
+) -> bool {
+    cfg.enabled && (hw_acc_probe == Some(false) || (!init_acc_on && !cfg.allow_bench_control))
 }
 
 /// Powerdown decision evaluated on every iteration of `run_daemon_vip_loop()`.
@@ -476,19 +517,124 @@ pub trait PreWakeServiceHooks {
     fn start_radio_stack(&mut self);
     fn enable_bt_auto_page(&mut self);
     fn stop_prewake_services(&mut self);
+    /// Non-blocking periodic child reaper called from `PreWakeCoordinator::tick()`.
+    fn poll_reap(&mut self) {}
 }
 
+/// Primary CMU install path for `bt-fast-connect.sh` (`scripts/build-cmu-image.sh:841-844`).
+#[cfg(target_os = "linux")]
+pub const DEFAULT_BT_FAST_CONNECT_PATH: &str = "/etc/greenlight/init/bt-fast-connect.sh";
+/// Secondary fallback path for custom rootfs layouts.
+#[cfg(target_os = "linux")]
+const FALLBACK_BT_FAST_CONNECT_PATH: &str = "/usr/bin/bt-fast-connect.sh";
+
 /// Non-blocking Linux CMU service hooks (never stalls the 60 Hz Kodo render loop).
+///
+/// Tracks the spawned `bt-fast-connect.sh` child in its own process group (`setpgid(0, 0)`),
+/// reaps completed children non-blockingly via `try_wait()` (zero `<defunct>` zombies), and
+/// terminates the entire process group immediately on `stop_prewake_services()` or `Drop`
+/// so active 30 s BT paging never continues after a `LowVoltage` / `Thermal` / timeout abort.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
 pub struct LinuxPreWakeServiceHooks {
     services_active: bool,
+    bt_script_override: Option<PathBuf>,
+    bt_page_child: Option<std::process::Child>,
+    reaping_children: Vec<std::process::Child>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxPreWakeServiceHooks {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub fn with_bt_script(path: PathBuf) -> Self {
+        Self {
+            services_active: false,
+            bt_script_override: Some(path),
+            bt_page_child: None,
+            reaping_children: Vec::new(),
+        }
+    }
+
+    fn resolve_bt_script(&self) -> Option<PathBuf> {
+        let is_safe_regular = |p: &Path| {
+            std::fs::symlink_metadata(p)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        };
+        if let Some(ref custom) = self.bt_script_override {
+            return is_safe_regular(custom).then(|| custom.clone());
+        }
+        for cand in [DEFAULT_BT_FAST_CONNECT_PATH, FALLBACK_BT_FAST_CONNECT_PATH] {
+            let p = Path::new(cand);
+            if is_safe_regular(p) {
+                return Some(p.to_path_buf());
+            }
+        }
+        None
+    }
+
+    fn reap_finished_nonblocking(&mut self) {
+        if let Some(ref mut child) = self.bt_page_child
+            && matches!(child.try_wait(), Ok(Some(_)) | Err(_))
+        {
+            self.bt_page_child = None;
+        }
+        self.reaping_children
+            .retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_)) | Err(_)));
+    }
+
+    fn terminate_child_process_group(mut child: std::process::Child) -> Option<std::process::Child> {
+        let pid = child.id() as libc::pid_t;
+        if pid > 1 {
+            // Kill the entire process group (both /bin/sh and any spawned bluetoothctl/btmgmt).
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        // Give the kernel a tiny bounded non-blocking window (<= 5 ms) to reap SIGKILLed child
+        // immediately; if still tearing down, keep it in `reaping_children` for next 60 Hz tick.
+        for _ in 0..10 {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_micros(500));
+        }
+        Some(child)
+    }
+
+    #[cfg(test)]
+    pub fn has_active_bt_child(&self) -> bool {
+        self.bt_page_child.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn pending_reap_count(&self) -> usize {
+        self.reaping_children.len()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxPreWakeServiceHooks {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.bt_page_child.take() {
+            let pid = child.id() as libc::pid_t;
+            if pid > 1 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for mut child in self.reaping_children.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -506,24 +652,53 @@ impl PreWakeServiceHooks for LinuxPreWakeServiceHooks {
     }
 
     fn enable_bt_auto_page(&mut self) {
+        use std::os::unix::process::CommandExt;
+
         self.services_active = true;
-        println!("GREENLIGHT_PREWAKE_HOOK: enable_bt_auto_page");
-        // Best-effort non-blocking trigger of the existing boot BT fast-connect helper if staged.
-        if Path::new("/usr/bin/bt-fast-connect.sh").is_file() {
-            let _ = std::process::Command::new("/bin/sh")
-                .arg("/usr/bin/bt-fast-connect.sh")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+        self.reap_finished_nonblocking();
+        if self.bt_page_child.is_some() {
+            println!("GREENLIGHT_PREWAKE_HOOK: enable_bt_auto_page (already in-flight)");
+            return;
+        }
+        let Some(script) = self.resolve_bt_script() else {
+            println!("GREENLIGHT_PREWAKE_HOOK: enable_bt_auto_page (helper absent)");
+            return;
+        };
+        println!(
+            "GREENLIGHT_PREWAKE_HOOK: enable_bt_auto_page script={}",
+            script.display()
+        );
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg(&script)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+        match cmd.spawn() {
+            Ok(child) => {
+                self.bt_page_child = Some(child);
+            }
+            Err(e) => {
+                eprintln!("GREENLIGHT_PREWAKE_HOOK_WARN: bt-fast-connect spawn failed: {e}");
+            }
         }
     }
 
     fn stop_prewake_services(&mut self) {
+        if let Some(child) = self.bt_page_child.take()
+            && let Some(still_exiting) = Self::terminate_child_process_group(child)
+        {
+            self.reaping_children.push(still_exiting);
+        }
+        self.reap_finished_nonblocking();
         if self.services_active {
             self.services_active = false;
             println!("GREENLIGHT_PREWAKE_HOOK: stop_prewake_services");
         }
+    }
+
+    fn poll_reap(&mut self) {
+        self.reap_finished_nonblocking();
     }
 }
 
@@ -569,6 +744,10 @@ pub struct PreWakeCoordinator<H: PreWakeServiceHooks> {
     hooks: H,
     bridge: Arc<PreWakeVipBridge>,
     scratch_events: Vec<CarEvent>,
+    /// Tracks whether this session has ever reached `Revealing`/`Awake` (ACC/IGN ON).
+    /// Distinguishes an ACC-ON → ACC-OFF crank dip (uses 6 s VIP debounce) from a cold-boot
+    /// `ColdSleep` → `ReverseOverride` → `PoweringDown { AccOff }` exit (immediate deep sleep).
+    ever_awake: bool,
 }
 
 impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
@@ -580,6 +759,30 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
             hooks,
             bridge,
             scratch_events: Vec::with_capacity(16),
+            ever_awake: false,
+        }
+    }
+
+    /// Arm stealth backlight (`0`) and system-wide audio mute BEFORE `subsys.init(0)` and
+    /// `subsys.hydrate_from_settings()` execute (Issue #3 P1-1).
+    ///
+    /// Prevents any transient boot backlight `5000` write or ALSA unmute→mute audio pop when
+    /// booting in stealth pre-wake standby (`!init_acc_on`). When `init_rev == true` (FMVSS 111
+    /// boot-in-Reverse), arms audio stealth mute while leaving backlight ready for `>= 2500` cut.
+    pub fn arm_boot_stealth_before_init<A: AudioHardware, B: BacklightSink>(
+        &mut self,
+        init_rev: bool,
+        init_acc_on: bool,
+        now_ms: u64,
+        subsys: &mut DaemonSubsystems<A, B>,
+    ) {
+        if !self.cfg.enabled || init_acc_on {
+            return;
+        }
+        subsys.audio.set_initial_stealth_mute(true);
+        if !init_rev {
+            let _ = subsys.backlight.set_stealth_dark(true, 0, now_ms);
+            self.bridge.set_stealth_dark(true);
         }
     }
 
@@ -651,6 +854,7 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
             return outcome;
         }
         if init_acc_on {
+            self.ever_awake = true;
             let acts = self.ctrl.handle_event(
                 now_ms,
                 PreWakeEvent::Hal(CarEvent::Power(PowerEvent::AccChanged { on: true })),
@@ -802,12 +1006,16 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
         let acts = self.ctrl.handle_event(now_ms, PreWakeEvent::Tick);
         self.apply_actions(acts, now_ms, subsys, engine, now_s, &mut outcome);
         self.record_transition_flags(prev_state, &mut outcome);
+        self.hooks.poll_reap();
         self.sync_bridge_atomics();
         outcome
     }
 
-    fn record_transition_flags(&self, prev: PreWakeState, outcome: &mut PreWakeStepOutcome) {
+    fn record_transition_flags(&mut self, prev: PreWakeState, outcome: &mut PreWakeStepOutcome) {
         let cur = self.ctrl.state();
+        if matches!(cur, PreWakeState::Revealing { .. } | PreWakeState::Awake) {
+            self.ever_awake = true;
+        }
         if !matches!(prev, PreWakeState::HeadlessPreWake { .. })
             && matches!(cur, PreWakeState::HeadlessPreWake { .. })
         {
@@ -894,10 +1102,14 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
                         self.bridge.set_hold_power(hold);
                         if hold {
                             self.bridge.clear_powerdown_requested();
+                            outcome
+                                .vip_messages
+                                .push(VipMessage::ascii_bool(MSG_POWER_HOLD, true));
                         }
-                        outcome
-                            .vip_messages
-                            .push(VipMessage::ascii_bool(MSG_POWER_HOLD, hold));
+                        // Issue #3 P1-3: Never push `MSG_POWER_HOLD='0'` directly onto `vip_tx_queue`!
+                        // `state.enqueue_powerdown()` in `run_daemon_vip_loop()` is the SOLE
+                        // authoritative transmitter of `MSG_POWER_HOLD='0'`, strictly AFTER
+                        // GL_DATA quiesce, FMVSS 111 Reverse check, and 6 s ACC-OFF debounce.
                     }
                     PowerCommand::SignalNormalMode => {
                         self.bridge.clear_powerdown_requested();
@@ -912,18 +1124,20 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
                     PowerCommand::SignalPowerdownReady => {
                         // Never cut VIP power directly ahead of GL_DATA quiesce or Reverse guard:
                         // always release power hold and trigger GL_DATA quiesce.
-                        // For PreWakeTimedOut / LowVoltage / Thermal / UserRequested, request
-                        // immediate VIP deep sleep; for normal AccOff, defer to the VIP loop's
-                        // 6 s `NORMAL_ACC_OFF_DEBOUNCE` so brief engine-crank ACC dips recover
-                        // seamlessly without killing greenlightd!
+                        // - PreWakeTimedOut / LowVoltage / Thermal / UserRequested -> immediate VIP sleep.
+                        // - Cold-boot ColdSleep -> Reverse -> PoweringDown{AccOff} (never reached Awake)
+                        //   -> immediate VIP sleep (zero stuck-awake window!).
+                        // - Awake -> PoweringDown{AccOff} -> defer to VIP's 6 s NORMAL_ACC_OFF_DEBOUNCE
+                        //   so transient engine-crank ACC dips recover seamlessly without reboot!
                         self.bridge.set_hold_power(false);
-                        let immediate_sleep = !matches!(
-                            self.ctrl.state(),
-                            PreWakeState::PoweringDown {
-                                reason: ShutdownReason::AccOff
-                            }
-                        );
-                        if immediate_sleep {
+                        let is_post_awake_acc_off = self.ever_awake
+                            && matches!(
+                                self.ctrl.state(),
+                                PreWakeState::PoweringDown {
+                                    reason: ShutdownReason::AccOff
+                                }
+                            );
+                        if !is_post_awake_acc_off {
                             self.bridge.request_powerdown();
                         }
                         outcome.trigger_persist_quiesce = true;
@@ -1453,17 +1667,16 @@ mod tests {
                 .vip_powerdown_decision(true, true, Some(Duration::from_secs(999)), Some(Duration::from_secs(999))),
             VipPowerdownDecision::InhibitedByReverse
         );
-        // Release Reverse with ACC still OFF -> returns dark (AccOff defers to 6 s VIP debounce)
+        // Release Reverse with ACC still OFF (cold boot, never reached Awake) -> returns dark
+        // and immediately requests VIP deep sleep (zero stuck-awake window even without 0x0041)!
         coord.on_reverse_changed(800, false, ReverseSource::Gpio, &mut subsys, &mut engine, 0.8);
         assert_eq!(subsys.backlight.state().hardware_level, 0);
         assert!(!coord.bridge().is_holding_power());
+        assert!(coord.bridge().is_powerdown_requested());
         assert_eq!(
-            coord.bridge().vip_powerdown_decision(
-                false,
-                false,
-                Some(NORMAL_ACC_OFF_DEBOUNCE),
-                None,
-            ),
+            coord
+                .bridge()
+                .vip_powerdown_decision(false, false, None, None),
             VipPowerdownDecision::Execute
         );
 
@@ -1717,5 +1930,206 @@ mod tests {
         let exit_lv = c3.on_reverse_changed(3_000, false, ReverseSource::Gpio, &mut s3, &mut e3, 3.0);
         assert_eq!(exit_lv.powerdown_reason, Some(ShutdownReason::LowVoltage));
         assert!(c3.bridge().is_powerdown_requested());
+    }
+
+    #[test]
+    fn p1_1_boot_stealth_before_init_emits_zero_nonzero_backlight_and_zero_audio_unmutes() {
+        let cfg = PreWakeRuntimeConfig {
+            enabled: true,
+            start_in_standby: true,
+            ..Default::default()
+        };
+        let bridge = Arc::new(PreWakeVipBridge::new(true));
+        bridge.set_atod_calibrated(true);
+        let mut coord = PreWakeCoordinator::new(cfg, bridge, MockHooks::default());
+        let mut subsys = DaemonSubsystems::new(
+            MockAudioHardware::new(),
+            MockBacklightSink::new(),
+            ButtonRouterConfig::default(),
+            None,
+        );
+        let mut engine = KodoEngine::new_live();
+        let settings = greenlight_persist::UserSettings::default();
+        assert!(!settings.audio.muted);
+
+        // Exact boot sequence from supervisor.rs: arm stealth BEFORE init() and hydrate_from_settings()!
+        coord.arm_boot_stealth_before_init(false, false, 0, &mut subsys);
+        subsys.init(0);
+        subsys.hydrate_from_settings(&settings, 0, &mut engine, 0.0);
+        coord.initialize(false, false, 0, &mut subsys, &mut engine, 0.0);
+
+        // ZERO non-zero backlight writes and ZERO hardware audio unmute calls across entire boot!
+        assert!(
+            subsys.backlight.sink().writes.iter().all(|&lvl| lvl == 0),
+            "stealth boot emitted non-zero backlight write: {:?}",
+            subsys.backlight.sink().writes
+        );
+        assert_eq!(subsys.backlight.sink().last_level, Some(0));
+        assert!(
+            subsys.audio.hardware().mute_history.iter().all(|&m| m),
+            "stealth boot emitted transient audio unmute: {:?}",
+            subsys.audio.hardware().mute_history
+        );
+        assert!(subsys.audio.hardware().last_muted);
+    }
+
+    #[test]
+    fn p1_2_vip_boot_acc_off_seeding_and_clear_on_acc_on() {
+        let prod_cfg = PreWakeRuntimeConfig {
+            enabled: true,
+            start_in_standby: true,
+            allow_bench_control: false,
+            ..Default::default()
+        };
+        let bench_cfg = PreWakeRuntimeConfig {
+            enabled: true,
+            start_in_standby: true,
+            allow_bench_control: true,
+            ..Default::default()
+        };
+        let off_cfg = PreWakeRuntimeConfig::default();
+
+        assert!(!should_seed_vip_boot_acc_off(&off_cfg, Some(false), false));
+        assert!(should_seed_vip_boot_acc_off(&prod_cfg, Some(false), false));
+        assert!(should_seed_vip_boot_acc_off(&prod_cfg, None, false));
+        assert!(!should_seed_vip_boot_acc_off(&prod_cfg, Some(true), true));
+        // Hardware DI_ACC_SENSE == ACC OFF seeds even when bench_ctl is enabled;
+        // synthetic --prewake-start-standby + --prewake-bench-ctl without hw ACC OFF does not!
+        assert!(should_seed_vip_boot_acc_off(&bench_cfg, Some(false), false));
+        assert!(!should_seed_vip_boot_acc_off(&bench_cfg, None, false));
+
+        // Seeded VipLinkState clears acc_off_seen immediately when VIP emits ACC ON (0x0041 [01]).
+        let mut vip = VipLinkState::new();
+        vip.acc_off_seen = true;
+        let acc_on_frame = VipMessage {
+            msg_id: greenlight_hal_mazda_gen1::vip::MSG_SYS_POWER_STATE,
+            payload: vec![0x01, 0x00],
+        }
+        .encode();
+        let (_, evs) = vip.on_rx_frame(&acc_on_frame, false);
+        assert!(!vip.acc_off_seen);
+        assert_eq!(evs, vec![CarEvent::Power(PowerEvent::AccChanged { on: true })]);
+    }
+
+    #[test]
+    fn p1_3_never_emits_premature_msg_power_hold_zero_before_vip_quiesce() {
+        let power_hold_zero = VipMessage::ascii_bool(MSG_POWER_HOLD, false);
+        let power_hold_one = VipMessage::ascii_bool(MSG_POWER_HOLD, true);
+
+        // 1. PreWakeTimedOut must NOT emit MSG_POWER_HOLD='0' directly
+        let (mut c1, mut s1, mut e1) = make_test_harness(true, true);
+        c1.initialize(false, false, 0, &mut s1, &mut e1, 0.0);
+        c1.on_hal_event(
+            1_000,
+            CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 12_500 }),
+            &mut s1,
+            &mut e1,
+            1.0,
+        );
+        let wake = c1.on_hal_event(
+            1_050,
+            CarEvent::Power(PowerEvent::DoorUnlockWake),
+            &mut s1,
+            &mut e1,
+            1.05,
+        );
+        assert!(wake.vip_messages.contains(&power_hold_one));
+        let tout = c1.tick(46_050, &mut s1, &mut e1, 46.05);
+        assert!(tout.timed_out);
+        assert!(
+            !tout.vip_messages.contains(&power_hold_zero),
+            "PreWakeTimedOut must never emit premature MSG_POWER_HOLD='0': {:?}",
+            tout.vip_messages
+        );
+
+        // 2. LowVoltage abort must NOT emit MSG_POWER_HOLD='0' directly
+        let (mut c2, mut s2, mut e2) = make_test_harness(true, true);
+        c2.initialize(false, false, 0, &mut s2, &mut e2, 0.0);
+        let lv = c2.on_hal_event(
+            1_000,
+            CarEvent::Power(PowerEvent::DoorUnlockWake),
+            &mut s2,
+            &mut e2,
+            1.0,
+        );
+        assert_eq!(lv.powerdown_reason, Some(ShutdownReason::LowVoltage));
+        assert!(!lv.vip_messages.contains(&power_hold_zero));
+
+        // 3. Thermal shutdown & post-Awake AccOff must NOT emit MSG_POWER_HOLD='0' directly
+        let (mut c3, mut s3, mut e3) = make_test_harness(true, true);
+        c3.initialize(false, true, 0, &mut s3, &mut e3, 0.0);
+        let acc_off = c3.on_hal_event(
+            5_000,
+            CarEvent::Power(PowerEvent::AccChanged { on: false }),
+            &mut s3,
+            &mut e3,
+            5.0,
+        );
+        assert_eq!(acc_off.powerdown_reason, Some(ShutdownReason::AccOff));
+        assert!(!acc_off.vip_messages.contains(&power_hold_zero));
+        let thermal = c3.on_hal_event(
+            6_000,
+            CarEvent::Power(PowerEvent::ShutdownRequested {
+                reason: ShutdownReason::Thermal,
+                deadline_ms: 500,
+            }),
+            &mut s3,
+            &mut e3,
+            6.0,
+        );
+        assert!(!thermal.vip_messages.contains(&power_hold_zero));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn p1_4_linux_hooks_resolve_cmu_path_dedup_kill_and_reap_bt_child() {
+        assert_eq!(
+            DEFAULT_BT_FAST_CONNECT_PATH,
+            "/etc/greenlight/init/bt-fast-connect.sh"
+        );
+        let dir = std::env::temp_dir().join(format!("gl-prewake-p14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-bt-fast-connect.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+
+        let mut hooks = LinuxPreWakeServiceHooks::with_bt_script(script);
+        hooks.enable_bt_auto_page();
+        assert!(hooks.has_active_bt_child());
+        // Second call while still running MUST deduplicate cleanly without leaking another child
+        hooks.enable_bt_auto_page();
+        assert!(hooks.has_active_bt_child());
+
+        // Aborting services kills the process group and reaps the child with zero zombies!
+        hooks.stop_prewake_services();
+        assert!(!hooks.has_active_bt_child());
+        assert_eq!(hooks.pending_reap_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p2_1_config_loader_rejects_fifo_nonblocking_without_stalling_vip_wdi() {
+        use std::ffi::CString;
+
+        let dir = std::env::temp_dir().join(format!("gl-prewake-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo_path = dir.join("trap.fifo");
+        let c_fifo = CString::new(fifo_path.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        let t0 = std::time::Instant::now();
+        let res = load_atod_calibration_file(&fifo_path);
+        assert!(res.is_err(), "FIFO must be rejected fail-closed");
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "O_NONBLOCK FIFO rejection must not stall VIP DO_WDI thread (took {:?})",
+            t0.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

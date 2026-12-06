@@ -4,9 +4,13 @@ use crate::media;
 use greenlight_compositor::ui::HardwareStatus;
 use greenlight_hal_mazda_gen1::{adv7180, lvds_uart, mfi};
 use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub fn run_hw_probe(status: Option<&Arc<Mutex<HardwareStatus>>>) {
+pub fn run_hw_probe(
+    status: Option<&Arc<Mutex<HardwareStatus>>>,
+    desired_brightness: Option<&Arc<AtomicU16>>,
+) {
     println!("=== GREENLIGHT OS SILICON HARDWARE PROBE ===");
 
     // 1. ADV7180 Backup Camera Decoder on i2c-1 @ 0x20
@@ -59,10 +63,19 @@ pub fn run_hw_probe(status: Option<&Arc<Mutex<HardwareStatus>>>) {
     }
 
     // 3. LVDS Display MCU UART1 (/dev/ttymxc0, 230400 8E1)
+    // Issue #3 P1-1: respect `desired_brightness` (0 in stealth pre-wake, >=2500 in Reverse,
+    // 5000 in normal v1.0 boot) so background silicon probe never flashes the 7" LCD bright!
+    let probe_brightness = desired_brightness
+        .map(|b| b.load(Ordering::Acquire))
+        .unwrap_or(5000);
     let lvds_ok = match lvds_uart::linux::LvdsUart::open(lvds_uart::LVDS_UART_DEV) {
         Ok(mut lvds) => {
-            let _ = lvds.set_brightness(5000);
-            println!("LVDS_UART1_OK: {} brightness=5000", lvds_uart::LVDS_UART_DEV);
+            let _ = lvds.set_brightness(probe_brightness);
+            println!(
+                "LVDS_UART1_OK: {} brightness={}",
+                lvds_uart::LVDS_UART_DEV,
+                probe_brightness
+            );
             true
         }
         Err(e) => {
