@@ -734,10 +734,10 @@ if [ "$NEW_BOOTARGS" != "$BASE_BOOTARGS" ]; then
   fdtput -t s "$OUT_DTB" /chosen bootargs "$NEW_BOOTARGS"
 fi
 
-# Fail-closed Production DTB Security Gate: default production builds MUST NEVER enable telnetd, bench HTTP, or mock GPS!
+# Fail-closed Production DTB Security Gate: default production builds MUST NEVER enable telnetd, bench HTTP/overlay, or mock GPS!
 FINAL_BOOTARGS=$(fdtget -t s "$OUT_DTB" /chosen bootargs)
 if [ "${GREENLIGHT_BENCH_MODE:-0}" != "1" ]; then
-  for forbidden_tok in greenlight.bench=1 greenlight.telnet=1 greenlight.bench_gps=1; do
+  for forbidden_tok in greenlight.bench=1 greenlight.bench_overlay=1 greenlight.telnet=1 greenlight.bench_gps=1; do
     case " ${FINAL_BOOTARGS} " in
       *" ${forbidden_tok} "*)
         rm -f "$OUT_DTB"

@@ -1,8 +1,9 @@
 #!/bin/sh
 # Greenlight OS — One-Time Reversible Carrier Hook Installer for Stock Mazda Connect v70/v74
 #
-# Installs the minimal Greenlight carrier hook into /jci/scripts/stage_1.sh while preserving a
-# byte-identical factory backup at /jci/scripts/stage_1.sh.greenlight-orig.
+# Installs the minimal Greenlight carrier hook into /jci/scripts/stage_1.sh (immediately after the
+# shebang so any trailing `exit 0` never shadows it) while atomically preserving a byte-identical
+# factory backup at /jci/scripts/stage_1.sh.greenlight-orig.
 #
 # Usage (on stock CMU via Open Connect or one-time serial console):
 #   sh ./install-carrier-hook.sh
@@ -45,7 +46,6 @@ STAGE1="${ROOT_PREFIX}/jci/scripts/stage_1.sh"
 BACKUP="${ROOT_PREFIX}/jci/scripts/stage_1.sh.greenlight-orig"
 HOOK_DST="${ROOT_PREFIX}/jci/scripts/greenlight-carrier-hook.sh"
 MARKER_BEGIN="# BEGIN GREENLIGHT CARRIER HOOK"
-MARKER_END="# END GREENLIGHT CARRIER HOOK"
 
 if [ ! -f "$HOOK_SRC" ] || [ -L "$HOOK_SRC" ]; then
     echo "ERROR: Missing hook script source: $HOOK_SRC" >&2
@@ -68,9 +68,11 @@ if [ -L "$BACKUP" ] || [ -L "$HOOK_DST" ]; then
 fi
 
 REMOUNTED_RW=0
+TMP_BACKUP=""
 TMP_HOOK=""
 TMP_STAGE1=""
 cleanup() {
+    [ -n "$TMP_BACKUP" ] && rm -f "$TMP_BACKUP" 2>/dev/null || true
     [ -n "$TMP_HOOK" ] && rm -f "$TMP_HOOK" 2>/dev/null || true
     [ -n "$TMP_STAGE1" ] && rm -f "$TMP_STAGE1" 2>/dev/null || true
     if [ "$REMOUNTED_RW" -eq 1 ]; then
@@ -86,9 +88,13 @@ if [ "$DO_REMOUNT" -eq 1 ]; then
     REMOUNTED_RW=1
 fi
 
-# Preserve exact factory original ONLY if backup does not already exist
+# Atomically preserve exact factory original ONLY if backup does not already exist
 if [ ! -e "$BACKUP" ]; then
-    cp -p "$STAGE1" "$BACKUP"
+    TMP_BACKUP="${BACKUP}.tmp.$$"
+    cp -p "$STAGE1" "$TMP_BACKUP"
+    sync
+    mv -f "$TMP_BACKUP" "$BACKUP"
+    TMP_BACKUP=""
 fi
 
 # Install carrier hook script cleanly
@@ -99,15 +105,35 @@ sh -n "$TMP_HOOK"
 mv -f "$TMP_HOOK" "$HOOK_DST"
 TMP_HOOK=""
 
-# Build updated stage_1.sh atomically and validate shell syntax before replacing
+# Insert hook block immediately after the shebang line (line 1) so any trailing `exit 0` in stock
+# firmware never shadows it, and guard with `if ...; then ... || true; fi` so stage_1.sh never exits 1.
 TMP_STAGE1="${STAGE1}.tmp.$$"
-cat "$STAGE1" > "$TMP_STAGE1"
-cat >> "$TMP_STAGE1" << 'EOF'
-
-# BEGIN GREENLIGHT CARRIER HOOK
-[ -x /jci/scripts/greenlight-carrier-hook.sh ] && /jci/scripts/greenlight-carrier-hook.sh
-# END GREENLIGHT CARRIER HOOK
-EOF
+awk '
+    function emit_hook() {
+        print "# BEGIN GREENLIGHT CARRIER HOOK"
+        print "if [ -x /jci/scripts/greenlight-carrier-hook.sh ]; then /jci/scripts/greenlight-carrier-hook.sh || true; fi"
+        print "# END GREENLIGHT CARRIER HOOK"
+    }
+    NR == 1 && /^#!/ {
+        print
+        emit_hook()
+        inserted = 1
+        next
+    }
+    NR == 1 {
+        emit_hook()
+        print
+        inserted = 1
+        next
+    }
+    { print }
+    END {
+        if (!inserted) {
+            print "#!/bin/sh"
+            emit_hook()
+        }
+    }
+' "$STAGE1" > "$TMP_STAGE1"
 chmod 755 "$TMP_STAGE1"
 sh -n "$TMP_STAGE1"
 mv -f "$TMP_STAGE1" "$STAGE1"

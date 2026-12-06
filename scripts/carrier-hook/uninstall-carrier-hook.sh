@@ -42,7 +42,9 @@ BACKUP="${ROOT_PREFIX}/jci/scripts/stage_1.sh.greenlight-orig"
 HOOK_DST="${ROOT_PREFIX}/jci/scripts/greenlight-carrier-hook.sh"
 
 REMOUNTED_RW=0
+TMP_STAGE1=""
 cleanup() {
+    [ -n "$TMP_STAGE1" ] && rm -f "$TMP_STAGE1" 2>/dev/null || true
     if [ "$REMOUNTED_RW" -eq 1 ]; then
         sync
         mount -o remount,ro / 2>/dev/null || true
@@ -69,8 +71,10 @@ else
             /^# END GREENLIGHT CARRIER HOOK$/   { skip = 0; next }
             !skip { print }
         ' "$STAGE1" > "$TMP_STAGE1"
+        chmod 755 "$TMP_STAGE1"
         sh -n "$TMP_STAGE1"
         mv -f "$TMP_STAGE1" "$STAGE1"
+        TMP_STAGE1=""
     fi
 fi
 

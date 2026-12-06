@@ -67,19 +67,23 @@ if ! is_daemon_healthy; then
     exit 1
 fi
 
-# 2. Locate greenlight-boot binary
+# 2. Locate greenlight-boot binary (exec-capable regular files only; never execute from noexec CMUBOOT in mount mode)
 resolve_boot_bin() {
     dir="$1"
-    if [ -n "$BOOT_BIN_OVERRIDE" ] && [ -x "$BOOT_BIN_OVERRIDE" ]; then
+    if [ -n "$BOOT_BIN_OVERRIDE" ] && [ -f "$BOOT_BIN_OVERRIDE" ] && [ -x "$BOOT_BIN_OVERRIDE" ] && [ ! -L "$BOOT_BIN_OVERRIDE" ]; then
         printf '%s\n' "$BOOT_BIN_OVERRIDE"
         return 0
     fi
-    for cand in /bin/greenlight-boot /usr/bin/greenlight-boot "$dir/greenlight-boot"; do
-        if [ -x "$cand" ] && [ ! -L "$cand" ]; then
+    for cand in /bin/greenlight-boot /mnt/sys/usr/bin/greenlight-boot; do
+        if [ -f "$cand" ] && [ -x "$cand" ] && [ ! -L "$cand" ]; then
             printf '%s\n' "$cand"
             return 0
         fi
     done
+    if [ "$DIR_MODE" -eq 1 ] && [ -n "$dir" ] && [ -f "$dir/greenlight-boot" ] && [ -x "$dir/greenlight-boot" ] && [ ! -L "$dir/greenlight-boot" ]; then
+        printf '%s\n' "$dir/greenlight-boot"
+        return 0
+    fi
     return 1
 }
 

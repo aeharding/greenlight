@@ -133,11 +133,14 @@ boot_stage "greenlightd_spawned"
         if mount -t ext4 -o rw,noatime,sync,nosuid,nodev,noexec "$GL_DATA_DEV" /mnt/data 2>/dev/null; then
             echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data"
             # Re-resolve TZ from GL_DATA if cmdline did not override it
+            # (Note: multi-threaded greenlightd avoids unsafe runtime setenv(); /run/greenlight/timezone
+            # & /etc/TZ apply to all post-mount processes and restarts, while greenlight.tz= sets T=0 TZ.)
             NEW_TZ=$(resolve_timezone "$GL_TZ_CMDLINE" /mnt/data)
             if [ "$NEW_TZ" != "$TZ" ]; then
                 TZ="$NEW_TZ"
                 export TZ
-                printf '%s\n' "$TZ" > /run/greenlight/timezone
+                printf '%s\n' "$TZ" > /run/greenlight/timezone 2>/dev/null || true
+                printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
                 echo "TZ_UPDATED_FROM_DATA: tz=$TZ"
             fi
             # --- [Persist hook: #27] ---
@@ -154,8 +157,14 @@ boot_stage "greenlightd_spawned"
 
     # 5. Mount separate removable USB music stick RO at /mnt/usb (NEVER collides with CMUBOOT!)
     if [ -n "$GL_USB_MEDIA_DEV" ] && [ -b "$GL_USB_MEDIA_DEV" ]; then
-        if mount -o ro,noatime,nosuid,nodev,noexec "$GL_USB_MEDIA_DEV" /mnt/usb 2>/dev/null; then
-            echo "USB_MEDIA_MOUNTED_RO: dev=$GL_USB_MEDIA_DEV"
+        mount_ok=0
+        if [ -n "$GL_USB_MEDIA_FSTYPE" ]; then
+            mount -t "$GL_USB_MEDIA_FSTYPE" -o ro,noatime,nosuid,nodev,noexec "$GL_USB_MEDIA_DEV" /mnt/usb 2>/dev/null && mount_ok=1
+        else
+            mount -o ro,noatime,nosuid,nodev,noexec "$GL_USB_MEDIA_DEV" /mnt/usb 2>/dev/null && mount_ok=1
+        fi
+        if [ "$mount_ok" -eq 1 ]; then
+            echo "USB_MEDIA_MOUNTED_RO: dev=$GL_USB_MEDIA_DEV fstype=${GL_USB_MEDIA_FSTYPE:-auto}"
         fi
     fi
 
@@ -186,14 +195,14 @@ boot_stage "greenlightd_spawned"
     fi
 
     if [ "$GL_TELNET" = "1" ] && [ -x /bin/telnetd ]; then
-        # Bind telnetd strictly to bench eth0 address when possible (NEVER expose on wlan0)
+        # Fail-closed: bind telnetd strictly to bench eth0 IP ONLY (NEVER fall back to 0.0.0.0 / wlan0)
         BENCH_IP_ONLY="${GL_BENCH_IP%%/*}"
-        if [ -d /sys/class/net/eth0 ] && /bin/telnetd --help 2>&1 | grep -Fq -- "-b"; then
+        if [ -d /sys/class/net/eth0 ] && [ -n "$BENCH_IP_ONLY" ] && validate_ipv4_cidr "$GL_BENCH_IP" \
+            && /bin/telnetd --help 2>&1 | grep -Fq -- "-b"; then
             /bin/telnetd -b "$BENCH_IP_ONLY" -l /bin/sh -p 2323 2>/dev/null &
             echo "BENCH_TELNETD_ONLINE: bind=${BENCH_IP_ONLY}:2323"
-        elif [ -d /sys/class/net/eth0 ]; then
-            /bin/telnetd -l /bin/sh -p 2323 2>/dev/null &
-            echo "BENCH_TELNETD_ONLINE: port=2323"
+        else
+            echo "BENCH_TELNETD_SKIPPED: refusing wildcard bind (eth0, valid bench_ip, or telnetd -b unavailable)"
         fi
     fi
 

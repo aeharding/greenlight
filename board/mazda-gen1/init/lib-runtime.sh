@@ -24,6 +24,7 @@ GL_SYS_A_DEV=""
 GL_SYS_B_DEV=""
 GL_DATA_DEV=""
 GL_USB_MEDIA_DEV=""
+GL_USB_MEDIA_FSTYPE=""
 
 # Emit CLOCK_MONOTONIC microsecond milestone aligned with greenlight-boot-prof (#3).
 boot_stage() {
@@ -164,10 +165,10 @@ parse_cmdline() {
             greenlight.slot=b)
                 GL_SLOT="b"
                 ;;
-            root=/dev/sd[a-z]2|root=/dev/mmcblk0p2)
+            root=/dev/sd[a-z]2)
                 GL_SLOT="a"
                 ;;
-            root=/dev/sd[a-z]3|root=/dev/mmcblk0p3)
+            root=/dev/sd[a-z]3)
                 GL_SLOT="b"
                 ;;
             greenlight.tz=*)
@@ -251,41 +252,44 @@ find_last_paired_bt_mac() {
         fi
     fi
 
-    glp_file="$data_dir/greenlight-data/carplay_pairings.glp"
-    if [ -n "$data_dir" ] && [ -f "$glp_file" ] && [ ! -L "$glp_file" ] && [ -r "$glp_file" ]; then
-        # Strip non-printable binary GLP1 header bytes and extract bt_mac with max last_seen_epoch_s
-        cand=$(tr -cd '\040-\176\n' < "$glp_file" 2>/dev/null | awk '
-            BEGIN { best_ts = -1; best_mac = "" }
-            {
-                # Split JSON object chunks on "{"
-                n = split($0, parts, "{")
-                for (i = 1; i <= n; i++) {
-                    seg = parts[i]
-                    mac = ""
-                    ts = 0
-                    if (match(seg, /"bt_mac"[[:space:]]*:[[:space:]]*"[0-9A-Fa-f:]+"/)) {
-                        m = substr(seg, RSTART, RLENGTH)
-                        sub(/.*"bt_mac"[[:space:]]*:[[:space:]]*"/, "", m)
-                        sub(/".*/, "", m)
-                        mac = m
-                    }
-                    if (match(seg, /"last_seen_epoch_s"[[:space:]]*:[[:space:]]*[0-9]+/)) {
-                        t = substr(seg, RSTART, RLENGTH)
-                        sub(/.*"last_seen_epoch_s"[[:space:]]*:[[:space:]]*/, "", t)
-                        ts = t + 0
-                    }
-                    if (mac != "" && ts >= best_ts) {
-                        best_ts = ts
-                        best_mac = mac
+    if [ -n "$data_dir" ]; then
+        for glp_file in "$data_dir/greenlight-data/carplay_pairings.glp" "$data_dir/greenlight-data/carplay_pairings.glp.bak"; do
+            [ -f "$glp_file" ] && [ ! -L "$glp_file" ] && [ -r "$glp_file" ] || continue
+            # Strip binary GLP1 header bytes AND newlines (greenlight-persist writes pretty-printed
+            # multi-line JSON via serde_json::to_vec_pretty) so bt_mac and last_seen_epoch_s stay
+            # inside the same '{' object chunk.
+            cand=$( (LC_ALL=C tr -cd '\040-\176' < "$glp_file" 2>/dev/null; printf '\n') | awk '
+                BEGIN { best_ts = -1; best_mac = "" }
+                {
+                    n = split($0, parts, "{")
+                    for (i = 1; i <= n; i++) {
+                        seg = parts[i]
+                        mac = ""
+                        ts = 0
+                        if (match(seg, /"bt_mac"[[:space:]]*:[[:space:]]*"[0-9A-Fa-f:]+"/)) {
+                            m = substr(seg, RSTART, RLENGTH)
+                            sub(/.*"bt_mac"[[:space:]]*:[[:space:]]*"/, "", m)
+                            sub(/".*/, "", m)
+                            mac = m
+                        }
+                        if (match(seg, /"last_seen_epoch_s"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+                            t = substr(seg, RSTART, RLENGTH)
+                            sub(/.*"last_seen_epoch_s"[[:space:]]*:[[:space:]]*/, "", t)
+                            ts = t + 0
+                        }
+                        if (mac != "" && ts >= best_ts) {
+                            best_ts = ts
+                            best_mac = mac
+                        }
                     }
                 }
-            }
-            END { if (best_mac != "") print best_mac }
-        ' 2>/dev/null || true)
-        if validate_bt_mac "$cand"; then
-            printf '%s\n' "$(printf '%s' "$cand" | tr 'a-f' 'A-F')"
-            return 0
-        fi
+                END { if (best_mac != "") print best_mac }
+            ' 2>/dev/null || true)
+            if validate_bt_mac "$cand"; then
+                printf '%s\n' "$(printf '%s' "$cand" | tr 'a-f' 'A-F')"
+                return 0
+            fi
+        done
     fi
 
     if [ -d "$bluez_dir" ]; then
@@ -305,22 +309,16 @@ find_last_paired_bt_mac() {
     return 1
 }
 
-# Return parent disk basename for a removable partition path, rejecting internal flash devices.
-# Examples: /dev/sda1 -> sda, /dev/sdb12 -> sdb, /dev/mmcblk0p1 -> mmcblk0
-# Rejects:  mmcblk1*, mtd*, ubi*, loop*, ram*, zram*
+# Return parent disk basename for a removable USB-mass-storage partition path, strictly
+# rejecting ALL internal flash / MMC controllers (Zero-Brick defense-in-depth: on Mazda Gen-1,
+# internal eMMC usdhc3 IS mmcblk0 while removable SD & USB ports sit behind usbh1 as /dev/sd*).
+# Examples: /dev/sda1 -> sda, /dev/sdb12 -> sdb
+# Rejects:  mmcblk*, mtd*, ubi*, loop*, ram*, zram*
 disk_name_of_part() {
     base=$(basename "$1")
     case "$base" in
-        mmcblk1*|mtd*|ubi*|loop*|ram*|zram*)
+        mmcblk*|mtd*|ubi*|loop*|ram*|zram*)
             return 1
-            ;;
-        mmcblk0p[0-9]*)
-            printf 'mmcblk0\n'
-            return 0
-            ;;
-        mmcblk0)
-            printf 'mmcblk0\n'
-            return 0
             ;;
         sd[a-z][0-9]*)
             # Strip trailing digits (sd[a-z] is 3 chars)
@@ -338,13 +336,14 @@ disk_name_of_part() {
 }
 
 # Read ext4 volume label (s_volume_name[16]) using sector-aligned dd (zero blkid dependency).
+# Stops at the first NUL byte so stale bytes after '\0' in s_volume_name[16] never corrupt matching.
 # Prints label and returns 0 if ext4 superblock magic 0xEF53 (LE: 53 ef) matches; else returns 1.
 read_ext4_label() {
     dev="$1"
     [ -r "$dev" ] || return 1
     magic=$(dd if="$dev" bs=512 skip=2 count=1 2>/dev/null | dd bs=1 skip=56 count=2 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \t\n\r')
     [ "$magic" = "53ef" ] || return 1
-    lbl=$(dd if="$dev" bs=512 skip=2 count=1 2>/dev/null | dd bs=1 skip=120 count=16 2>/dev/null | tr -cd '\040-\176' | sed 's/[[:space:]]*$//')
+    lbl=$(dd if="$dev" bs=512 skip=2 count=1 2>/dev/null | dd bs=1 skip=120 count=16 2>/dev/null | LC_ALL=C tr '\000' '\n' | head -n 1 | LC_ALL=C tr -cd '\040-\176' | sed 's/[[:space:]]*$//')
     printf '%s\n' "$lbl"
     return 0
 }
@@ -356,15 +355,15 @@ read_fat_label() {
     [ -r "$dev" ] || return 1
     sig=$(dd if="$dev" bs=512 count=1 2>/dev/null | dd bs=1 skip=510 count=2 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \t\n\r')
     [ "$sig" = "55aa" ] || return 1
-    fs32=$(dd if="$dev" bs=512 count=1 2>/dev/null | dd bs=1 skip=82 count=5 2>/dev/null | tr -cd 'A-Z0-9')
+    fs32=$(dd if="$dev" bs=512 count=1 2>/dev/null | dd bs=1 skip=82 count=5 2>/dev/null | LC_ALL=C tr -cd 'A-Z0-9')
     if [ "$fs32" = "FAT32" ]; then
-        lbl=$(dd if="$dev" bs=512 count=1 2>/dev/null | dd bs=1 skip=71 count=11 2>/dev/null | tr -cd '\040-\176' | sed 's/[[:space:]]*$//')
+        lbl=$(dd if="$dev" bs=512 count=1 2>/dev/null | dd bs=1 skip=71 count=11 2>/dev/null | LC_ALL=C tr -cd '\040-\176' | sed 's/[[:space:]]*$//')
         printf '%s\n' "$lbl"
         return 0
     fi
-    fs16=$(dd if="$dev" bs=512 count=1 2>/dev/null | dd bs=1 skip=54 count=4 2>/dev/null | tr -cd 'A-Z0-9')
+    fs16=$(dd if="$dev" bs=512 count=1 2>/dev/null | dd bs=1 skip=54 count=4 2>/dev/null | LC_ALL=C tr -cd 'A-Z0-9')
     if [ "$fs16" = "FAT1" ]; then
-        lbl=$(dd if="$dev" bs=512 count=1 2>/dev/null | dd bs=1 skip=43 count=11 2>/dev/null | tr -cd '\040-\176' | sed 's/[[:space:]]*$//')
+        lbl=$(dd if="$dev" bs=512 count=1 2>/dev/null | dd bs=1 skip=43 count=11 2>/dev/null | LC_ALL=C tr -cd '\040-\176' | sed 's/[[:space:]]*$//')
         printf '%s\n' "$lbl"
         return 0
     fi
@@ -372,7 +371,8 @@ read_fat_label() {
 }
 
 # Discover Greenlight SD card partitions (CMUBOOT, GL_SYS_A, GL_SYS_B, GL_DATA) AND any separate
-# removable USB media partition (strictly excluding GL_BOOT_DISK so CMUBOOT never collides with /mnt/usb!).
+# removable USB media partition (strictly excluding GL_BOOT_DISK so CMUBOOT never collides with /mnt/usb,
+# and strictly scanning USB /dev/sd* so internal eMMC /dev/mmcblk* is NEVER touched).
 # Usage: discover_storage_partitions [/dev]
 discover_storage_partitions() {
     dev_dir="${1:-/dev}"
@@ -382,54 +382,58 @@ discover_storage_partitions() {
     GL_SYS_B_DEV=""
     GL_DATA_DEV=""
     GL_USB_MEDIA_DEV=""
+    GL_USB_MEDIA_FSTYPE=""
 
-    # Pass 1: Identify labeled Greenlight SD partitions across /dev/sd* and /dev/mmcblk0p*
-    for dev in "$dev_dir"/sd[a-z][0-9]* "$dev_dir"/mmcblk0p[0-9]*; do
+    # Pass 1a: Lock onto the primary CMUBOOT FAT32 partition first so all system/data partitions
+    # bind strictly to the same disk even if two Greenlight SD cards are attached simultaneously.
+    for dev in "$dev_dir"/sd[a-z][0-9]*; do
         [ -e "$dev" ] || continue
         disk=$(disk_name_of_part "$dev") || continue
+        if lbl=$(read_fat_label "$dev") && [ "$lbl" = "CMUBOOT" ]; then
+            GL_BOOT_DEV="$dev"
+            GL_BOOT_DISK="$disk"
+            break
+        fi
+    done
+
+    # Pass 1b: Identify GL_SYS_A, GL_SYS_B, GL_DATA bound to GL_BOOT_DISK (or lock GL_BOOT_DISK
+    # on first hit if p1 was hand-formatted without BPB CMUBOOT label).
+    for dev in "$dev_dir"/sd[a-z][0-9]*; do
+        [ -e "$dev" ] || continue
+        disk=$(disk_name_of_part "$dev") || continue
+        if [ -n "$GL_BOOT_DISK" ] && [ "$disk" != "$GL_BOOT_DISK" ]; then
+            continue
+        fi
 
         if lbl=$(read_ext4_label "$dev"); then
             case "$lbl" in
                 GL_SYS_A)
-                    GL_SYS_A_DEV="$dev"
                     [ -z "$GL_BOOT_DISK" ] && GL_BOOT_DISK="$disk"
+                    [ -z "$GL_SYS_A_DEV" ] && GL_SYS_A_DEV="$dev"
                     ;;
                 GL_SYS_B)
-                    GL_SYS_B_DEV="$dev"
                     [ -z "$GL_BOOT_DISK" ] && GL_BOOT_DISK="$disk"
+                    [ -z "$GL_SYS_B_DEV" ] && GL_SYS_B_DEV="$dev"
                     ;;
                 GL_DATA)
-                    GL_DATA_DEV="$dev"
                     [ -z "$GL_BOOT_DISK" ] && GL_BOOT_DISK="$disk"
-                    ;;
-            esac
-            continue
-        fi
-
-        if lbl=$(read_fat_label "$dev"); then
-            case "$lbl" in
-                CMUBOOT)
-                    GL_BOOT_DEV="$dev"
-                    GL_BOOT_DISK="$disk"
+                    [ -z "$GL_DATA_DEV" ] && GL_DATA_DEV="$dev"
                     ;;
             esac
         fi
     done
 
-    # Fallback: If GL_SYS_A/B/DATA identified GL_BOOT_DISK, check p1 on GL_BOOT_DISK as CMUBOOT
-    # (covers hand-formatted FAT32 partitions where BPB VolLab is "NO NAME").
+    # Fallback: If GL_SYS_A/B/DATA identified GL_BOOT_DISK without a BPB "CMUBOOT" label,
+    # check p1 on GL_BOOT_DISK (covers hand-formatted FAT32 partitions where BPB VolLab is "NO NAME").
     if [ -z "$GL_BOOT_DEV" ] && [ -n "$GL_BOOT_DISK" ]; then
-        case "$GL_BOOT_DISK" in
-            mmcblk0) p1="$dev_dir/mmcblk0p1" ;;
-            *) p1="$dev_dir/${GL_BOOT_DISK}1" ;;
-        esac
+        p1="$dev_dir/${GL_BOOT_DISK}1"
         if [ -e "$p1" ] && read_fat_label "$p1" >/dev/null 2>&1; then
             GL_BOOT_DEV="$p1"
         fi
     fi
 
     # Pass 2: Pick first non-boot removable USB media partition (NEVER on GL_BOOT_DISK!).
-    for dev in "$dev_dir"/sd[a-z][0-9]* "$dev_dir"/sd[a-z] "$dev_dir"/mmcblk0p[0-9]*; do
+    for dev in "$dev_dir"/sd[a-z][0-9]* "$dev_dir"/sd[a-z]; do
         [ -e "$dev" ] || continue
         disk=$(disk_name_of_part "$dev") || continue
 
@@ -451,6 +455,7 @@ discover_storage_partitions() {
                 CMUBOOT) continue ;;
             esac
             GL_USB_MEDIA_DEV="$dev"
+            GL_USB_MEDIA_FSTYPE="vfat"
             break
         fi
         if lbl=$(read_ext4_label "$dev"); then
@@ -458,6 +463,7 @@ discover_storage_partitions() {
                 GL_SYS_A|GL_SYS_B|GL_DATA) continue ;;
             esac
             GL_USB_MEDIA_DEV="$dev"
+            GL_USB_MEDIA_FSTYPE="ext4"
             break
         fi
     done
@@ -465,6 +471,7 @@ discover_storage_partitions() {
 
 # Recursive, non-destructive read-only symlink merger from src_dir -> dst_dir.
 # Never overwrites live initramfs files; creates O(1) dir symlinks for non-existent subtrees.
+# Runs recursive descent inside a subshell so POSIX function variables are never clobbered.
 _link_tree_merge() {
     src_dir="$1"
     dst_dir="$2"
@@ -485,7 +492,7 @@ _link_tree_merge() {
         if [ ! -e "$dst_entry" ] && [ ! -L "$dst_entry" ]; then
             ln -s "$entry" "$dst_entry"
         elif [ -d "$entry" ] && [ ! -L "$entry" ] && [ -d "$dst_entry" ] && [ ! -L "$dst_entry" ]; then
-            _link_tree_merge "$entry" "$dst_entry"
+            ( _link_tree_merge "$entry" "$dst_entry" )
         fi
     done
 }
