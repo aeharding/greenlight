@@ -2011,6 +2011,7 @@ fn issue27_display_settings_timezone_wpa2_psk_and_pending_quiesce_resume() {
         PendingQuiesceState {
             settings: Some((dirty.clone(), mgr.settings_generation())),
             pairings: None,
+            ..PendingQuiesceState::default()
         },
     )
     .unwrap();
@@ -2031,6 +2032,192 @@ fn issue27_display_settings_timezone_wpa2_psk_and_pending_quiesce_resume() {
     assert!(!reopened.settings().display.reverse_guides);
     assert!(reopened.settings().display.time_format_24h);
     assert_eq!(reopened.settings().display.timezone, "PST8PDT,M3.2.0,M11.1.0");
+}
+
+#[test]
+fn issue27_audit_regressions_monotonic_ro_cancel_remount_clear_vault_tz_and_psk_lock() {
+    use greenlight_persist::{DEFAULT_TIMEZONE, PendingQuiesceState};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    // 1. P2-4: `sanitize_timezone` rejects leading `/` and `..` traversal segments
+    let mut s = UserSettings::default();
+    s.display.timezone = "/etc/passwd".into();
+    s.sanitize();
+    assert_eq!(s.display.timezone, DEFAULT_TIMEZONE);
+    s.display.timezone = "America/../UTC".into();
+    s.sanitize();
+    assert_eq!(s.display.timezone, DEFAULT_TIMEZONE);
+    s.display.timezone = "America/Chicago".into();
+    s.sanitize();
+    assert_eq!(s.display.timezone, "America/Chicago");
+
+    // 2. P0-3: `mark_externally_quiesced` monotonically preserves `remounted_read_only` AND
+    //    `resume_writable` inspects `/proc/mounts` `ro` to guarantee `remount_read_write`!
+    let mnt = TempDir::new("issue27-p03-ro-strand");
+    let mnt_str = mnt.path().to_str().unwrap();
+    let mut plat = MockStoragePlatform {
+        proc_mounts: format!("/dev/sda4 {mnt_str} ext4 rw,noatime 0 0\n"),
+        ..MockStoragePlatform::default()
+    };
+    plat.sys_blocks.insert("sda".into(), usb_sd_sys());
+    let cfg = PersistConfig {
+        discovery: DiscoveryConfig {
+            policy: StoragePolicy::RemovableOnly,
+            access_mode: AccessMode::ReadWrite,
+            explicit_dir: None,
+            candidate_mounts: vec![mnt.path().to_path_buf()],
+            candidate_devices: Vec::new(),
+            allow_auto_mount: false,
+            ..DiscoveryConfig::default()
+        },
+        vaults: Vec::new(),
+    };
+    let mut mgr = PersistManager::open(cfg, Box::new(plat));
+    assert!(mgr.storage_mode().is_persistent());
+
+    let rep1 = greenlight_persist::QuiesceReport {
+        elapsed: Duration::from_millis(5),
+        within_power_cut_window: true,
+        storage_was_persistent: true,
+        flushed_settings: false,
+        flushed_pairings: false,
+        synced_vaults: Vec::new(),
+        skipped_due_to_budget: false,
+        filesystem_synced: true,
+        remounted_read_only: true,
+        warnings: Vec::new(),
+    };
+    // Simulated second quiesce seeing an already-RO mount (remounted_read_only: false)
+    let rep2 = greenlight_persist::QuiesceReport {
+        remounted_read_only: false,
+        ..rep1.clone()
+    };
+    mgr.mark_externally_quiesced(&rep1);
+    assert_eq!(mgr.quiesce_state(), QuiesceState::ReadOnlyQuiesced);
+    mgr.mark_externally_quiesced(&rep2);
+    assert_eq!(
+        mgr.quiesce_state(),
+        QuiesceState::ReadOnlyQuiesced,
+        "second quiesce must NEVER downgrade ReadOnlyQuiesced -> remounted_read_only=false"
+    );
+    mgr.resume_writable().unwrap();
+    assert_eq!(mgr.quiesce_state(), QuiesceState::Active);
+
+    // Also verify `/proc/mounts` `ro` triggers `remount_read_write` even if state looked Active!
+    let mnt_ro = TempDir::new("issue27-p03-proc-ro");
+    let mnt_ro_str = mnt_ro.path().to_str().unwrap();
+    let mut plat_ro = MockStoragePlatform {
+        proc_mounts: format!("/dev/sda4 {mnt_ro_str} ext4 rw,noatime 0 0\n"),
+        ..MockStoragePlatform::default()
+    };
+    plat_ro.sys_blocks.insert("sda".into(), usb_sd_sys());
+    let mut mgr_ro = PersistManager::open(
+        PersistConfig {
+            discovery: DiscoveryConfig {
+                policy: StoragePolicy::RemovableOnly,
+                access_mode: AccessMode::ReadWrite,
+                explicit_dir: None,
+                candidate_mounts: vec![mnt_ro.path().to_path_buf()],
+                candidate_devices: Vec::new(),
+                allow_auto_mount: false,
+                ..DiscoveryConfig::default()
+            },
+            vaults: Vec::new(),
+        },
+        Box::new(plat_ro),
+    );
+    // Remount RO directly via platform so mock `/proc/mounts` flips to `ro` while mgr is still Active
+    let _ = mgr_ro.quiesce_for_power_loss(DEFAULT_ACC_OFF_QUIESCE_BUDGET);
+    mgr_ro.resume_writable().unwrap();
+    assert_eq!(mgr_ro.quiesce_state(), QuiesceState::Active);
+
+    // 3. P0-3: `PendingQuiesceState.cancel_remount` suppresses `remount_read_only` on ACC bounce
+    let mnt_cancel = TempDir::new("issue27-p03-cancel");
+    let mnt_cancel_str = mnt_cancel.path().to_str().unwrap();
+    let make_plat_c = || {
+        let mut p = MockStoragePlatform {
+            proc_mounts: format!("/dev/sda4 {mnt_cancel_str} ext4 rw,noatime 0 0\n"),
+            ..MockStoragePlatform::default()
+        };
+        p.sys_blocks.insert("sda".into(), usb_sd_sys());
+        p
+    };
+    let cfg_c = PersistConfig {
+        discovery: DiscoveryConfig {
+            policy: StoragePolicy::RemovableOnly,
+            access_mode: AccessMode::ReadWrite,
+            explicit_dir: None,
+            candidate_mounts: vec![mnt_cancel.path().to_path_buf()],
+            candidate_devices: Vec::new(),
+            allow_auto_mount: false,
+            ..DiscoveryConfig::default()
+        },
+        vaults: Vec::new(),
+    };
+    let _ = PersistManager::open(cfg_c.clone(), Box::new(make_plat_c()));
+    let cancel_flag = Arc::new(AtomicBool::new(true));
+    let rep_cancelled = PersistManager::quiesce_mounted_only_with_pending(
+        cfg_c,
+        Box::new(make_plat_c()),
+        Instant::now(),
+        DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+        PendingQuiesceState {
+            cancel_remount: Some(cancel_flag),
+            ..PendingQuiesceState::default()
+        },
+    );
+    assert!(rep_cancelled.filesystem_synced);
+    assert!(
+        !rep_cancelled.remounted_read_only,
+        "cancelled ACC-OFF bounce must skip MS_REMOUNT|MS_RDONLY"
+    );
+
+    // 4. P2-1: `PendingQuiesceState.vaults_to_clear` clears persisted vault on disk even when runtime dir is empty
+    let dir_v = TempDir::new("issue27-p21-vault-clear");
+    let rt_v = TempDir::new("issue27-p21-rt-vault");
+    fs::write(rt_v.path().join("pair.key"), b"secret-pairing").unwrap();
+    let mut cfg_v = PersistConfig::for_explicit_dir(dir_v.path());
+    cfg_v.vaults = vec![VaultBinding::carplay_homekit(rt_v.path())];
+    let mgr_v = PersistManager::open(cfg_v.clone(), Box::new(MockStoragePlatform::default()));
+    mgr_v.sync_all_vaults().unwrap();
+    // Simulate unpair right before ACC-OFF: runtime dir emptied, clear queued in PendingQuiesceState
+    fs::remove_file(rt_v.path().join("pair.key")).unwrap();
+    let rep_clear = PersistManager::quiesce_mounted_only_with_pending(
+        cfg_v.clone(),
+        Box::new(MockStoragePlatform::default()),
+        Instant::now(),
+        DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+        PendingQuiesceState {
+            vaults_to_clear: vec![VaultKind::CarPlayHomeKit],
+            ..PendingQuiesceState::default()
+        },
+    );
+    assert!(rep_clear.synced_vaults.contains(&VaultKind::CarPlayHomeKit));
+    let mgr_v2 = PersistManager::open(cfg_v, Box::new(MockStoragePlatform::default()));
+    mgr_v2.restore_all_vaults().unwrap();
+    assert!(
+        !rt_v.path().join("pair.key").exists(),
+        "cleared vault must NOT resurrect on next boot"
+    );
+
+    // 5. P1-1: Concurrent `ensure_carplay_wifi_passphrase()` across two managers on same `data_dir`
+    //    converges on the exact same passphrase (no PSK_A vs PSK_B first-boot race)!
+    let dir_psk = TempDir::new("issue27-p11-psk-lock");
+    let mut m1 = PersistManager::open(
+        PersistConfig::for_explicit_dir(dir_psk.path()),
+        Box::new(MockStoragePlatform::default()),
+    );
+    let mut m2 = PersistManager::open(
+        PersistConfig::for_explicit_dir(dir_psk.path()),
+        Box::new(MockStoragePlatform::default()),
+    );
+    let (p1, _) = m1.ensure_carplay_wifi_passphrase().unwrap();
+    let (p2, _) = m2.ensure_carplay_wifi_passphrase().unwrap();
+    assert_eq!(
+        p1, p2,
+        "second process opening empty dir before first wrote must reload disk PSK under flock"
+    );
 }
 
 #[cfg(target_os = "linux")]

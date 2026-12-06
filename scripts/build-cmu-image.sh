@@ -339,7 +339,7 @@ if [ "$INCLUDE_ETNAVIV" = "1" ]; then
   DOCKER_EXTRA_ARGS+=(-v "$ETNAVIV_OVERLAY_DIR:/etnaviv:ro")
 fi
 
-echo "=== [1/3] Building ARMv7 Rust greenlightd + greenlight-boot + recorder + C++ greenlight-vpu ==="
+echo "=== [1/3] Building ARMv7 Rust greenlightd + greenlight-boot + greenlight-persist + recorder + C++ greenlight-vpu ==="
 docker run --rm \
   -v "$REPO_DIR:/work" \
   -v "$GREENLIGHT_SYSROOT_DIR:/scratch:ro" \
@@ -349,8 +349,9 @@ docker run --rm \
   -w /work \
   "$GREENLIGHT_RUST_IMAGE" bash -c '
 set -euo pipefail
-cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon -p greenlight-recorder -p greenlight-boot
+cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon -p greenlight-persist -p greenlight-recorder -p greenlight-boot
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlightd /preview/greenlightd-live
+cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-persist /preview/greenlight-persist
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-recorder /preview/greenlight-recorder
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-replay /preview/greenlight-replay
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-boot /preview/greenlight-boot-gnu
@@ -366,7 +367,7 @@ arm-linux-gnueabihf-g++ -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
   -o /preview/greenlight-h264-shm \
   -L/preview -l:libopenh264.so.7 -lpthread
 cp -f /preview/greenlight-h264-shm /preview/greenlight-vpu
-ls -lh /preview/greenlightd-live /preview/greenlight-boot-gnu /preview/greenlight-vpu /preview/greenlight-recorder /preview/greenlight-replay
+ls -lh /preview/greenlightd-live /preview/greenlight-persist /preview/greenlight-boot-gnu /preview/greenlight-vpu /preview/greenlight-recorder /preview/greenlight-replay
 '
 
 KEXEC_MOUNT_DIR="$REPO_DIR/board/mazda-gen1/kexec"
@@ -413,7 +414,7 @@ ln -sf /lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 "$OVL/lib/ld-linux-armhf.so.
 for lib in libopenh264.so.7 libstdc++.so.6 libssl.so.3; do
   [ -f "/preview/$lib" ] && cp -f "/preview/$lib" "$OVL/lib/arm-linux-gnueabihf/$lib" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$lib"
 done
-for tool in greenlight-h264-shm greenlight-vpu greenlight-v4l2-cam greenlight-recorder greenlight-replay glctl greenlight-carplay-rx; do
+for tool in greenlight-persist greenlight-h264-shm greenlight-vpu greenlight-v4l2-cam greenlight-recorder greenlight-replay glctl greenlight-carplay-rx; do
   [ -f "/preview/$tool" ] && cp -f "/preview/$tool" "$OVL/usr/bin/$tool" && chmod 755 "$OVL/usr/bin/$tool"
 done
 if [ -f /preview/greenlight-boot ]; then
@@ -522,6 +523,10 @@ done
 
 cp -f /preview/greenlightd-live "$STAGE/bin/greenlightd"
 chmod 755 "$STAGE/bin/greenlightd"
+if [ -f /preview/greenlight-persist ]; then
+  cp -f /preview/greenlight-persist "$STAGE/bin/greenlight-persist"
+  chmod 755 "$STAGE/bin/greenlight-persist"
+fi
 if [ -f /preview/greenlight-boot ]; then
   cp -f /preview/greenlight-boot "$STAGE/bin/greenlight-boot"
   chmod 755 "$STAGE/bin/greenlight-boot"
@@ -564,7 +569,7 @@ if [ "${INCLUDE_ETNAVIV:-1}" = "1" ]; then
     exit 1
   fi
   MISSING_LIBS=""
-  for elf in "$STAGE/bin/greenlightd" "$STAGE/bin/greenlight-boot" \
+  for elf in "$STAGE/bin/greenlightd" "$STAGE/bin/greenlight-persist" "$STAGE/bin/greenlight-boot" \
              $(find "$STAGE/usr/lib/arm-linux-gnueabihf" -type f -name "*.so*"); do
     [ -f "$elf" ] || continue
     for need in $(arm-linux-gnueabihf-readelf -d "$elf" 2>/dev/null | awk -F"[][]" "/NEEDED/{print \$2}"); do

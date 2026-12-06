@@ -335,6 +335,17 @@ fn cmd_wifi_psk(args: &[String]) -> i32 {
         }
     };
     let mut mgr = PersistManager::open(opts.cfg.clone(), native_storage_platform());
+    // P1-1: If concurrent boot auto-mount returned EBUSY because `greenlightd` just mounted
+    // `/mnt/data` milliseconds earlier, re-check already-mounted RW storage before RO fallback.
+    if !mgr.storage_mode().is_persistent() && opts.cfg.discovery.allow_auto_mount {
+        let mut rw_mounted_cfg = opts.cfg.clone();
+        rw_mounted_cfg.discovery.access_mode = AccessMode::ReadWrite;
+        rw_mounted_cfg.discovery.allow_auto_mount = false;
+        let rw_mgr = PersistManager::open(rw_mounted_cfg, native_storage_platform());
+        if rw_mgr.storage_mode().is_persistent() {
+            mgr = rw_mgr;
+        }
+    }
     // If RW discovery fell back to InMemory (e.g. write-protected SD card mounted RO),
     // check RO storage for an already-persisted per-car passphrase before generating ephemeral.
     if !mgr.storage_mode().is_persistent() {

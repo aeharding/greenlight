@@ -220,11 +220,14 @@ pub enum IlluminationMode {
 }
 
 /// Sanitize a POSIX/IANA timezone string, falling back to [`DEFAULT_TIMEZONE`] if invalid.
-/// Allows only safe ASCII `[A-Za-z0-9_/:,+-.]` with zero control/whitespace/shell metacharacters.
+/// Allows only safe ASCII `[A-Za-z0-9_/:,+-.]` with zero control/whitespace/shell metacharacters,
+/// rejecting leading `/` and `..` path traversal segments.
 pub fn sanitize_timezone(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_TIMEZONE_LEN
+        || trimmed.starts_with('/')
+        || trimmed.contains("..")
         || !trimmed.bytes().all(|b| {
             b.is_ascii_alphanumeric()
                 || matches!(b, b'_' | b'/' | b':' | b',' | b'+' | b'-' | b'.')
@@ -253,26 +256,20 @@ pub fn validate_wpa2_passphrase(psk: &str) -> Result<(), String> {
 }
 
 /// Generate a cryptographically random per-car CarPlay Wi-Fi WPA2-PSK passphrase from OS CSPRNG
-/// (`/dev/urandom`) using rejection sampling over an unambiguous 54-char alphanumeric alphabet
-/// (20 chars ≈ 115 bits of entropy; zero hardcoded fallback).
+/// (`getrandom(2)` on Linux with `/dev/urandom` fallback) using rejection sampling over an
+/// unambiguous 57-character alphanumeric alphabet (20 chars ≈ 116.7 bits of entropy; zero bias,
+/// zero hardcoded fallback, RAII-zeroized buffer on all return/error paths).
 pub fn generate_wpa2_passphrase() -> Result<String, String> {
-    use std::fs::File;
-    use std::io::Read;
-
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
     const TARGET_LEN: usize = 20;
-    // Largest multiple of ALPHABET.len() (54) <= 256 is 216 (4 * 54) for unbiased rejection sampling.
+    // Largest multiple of ALPHABET.len() (57) <= 256 is 228 (4 * 57) for unbiased rejection sampling.
     const LIMIT: u8 = ((256usize / ALPHABET.len()) * ALPHABET.len()) as u8;
 
-    let mut urandom = File::open("/dev/urandom")
-        .map_err(|e| format!("failed to open /dev/urandom for Wi-Fi PSK: {e}"))?;
     let mut out = String::with_capacity(TARGET_LEN);
-    let mut buf = [0u8; 64];
+    let mut buf = crate::integrity::ZeroizingBytes::from_vec(vec![0u8; 64]);
     while out.len() < TARGET_LEN {
-        urandom
-            .read_exact(&mut buf)
-            .map_err(|e| format!("failed reading /dev/urandom for Wi-Fi PSK: {e}"))?;
-        for &b in &buf {
+        fill_csprng_bytes(&mut buf)?;
+        for &b in buf.iter() {
             if b < LIMIT {
                 out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
                 if out.len() == TARGET_LEN {
@@ -281,9 +278,50 @@ pub fn generate_wpa2_passphrase() -> Result<String, String> {
             }
         }
     }
-    crate::integrity::zeroize_bytes(&mut buf);
     validate_wpa2_passphrase(&out)?;
     Ok(out)
+}
+
+fn fill_csprng_bytes(dst: &mut [u8]) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0usize;
+        let mut use_urandom = false;
+        while filled < dst.len() {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_getrandom,
+                    dst[filled..].as_mut_ptr(),
+                    dst.len() - filled,
+                    0u32,
+                )
+            };
+            if rc > 0 {
+                filled += rc as usize;
+                continue;
+            }
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ENOSYS) => {
+                    use_urandom = true;
+                    break;
+                }
+                _ => return Err(format!("getrandom(2) failed for Wi-Fi PSK: {err}")),
+            }
+        }
+        if !use_urandom {
+            return Ok(());
+        }
+    }
+
+    use std::fs::File;
+    use std::io::Read;
+    let mut urandom = File::open("/dev/urandom")
+        .map_err(|e| format!("failed to open /dev/urandom for Wi-Fi PSK: {e}"))?;
+    urandom
+        .read_exact(dst)
+        .map_err(|e| format!("failed reading /dev/urandom for Wi-Fi PSK: {e}"))
 }
 
 fn default_true() -> bool {

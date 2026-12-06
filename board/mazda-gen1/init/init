@@ -19,7 +19,7 @@ mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mkdir -p /dev/pts /dev/shm /run/greenlight /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/misc /mnt/cmuboot /mnt/sys /mnt/data /mnt/usb
 chmod 755 /run/greenlight /mnt/cmuboot /mnt/sys /mnt/data /mnt/usb 2>/dev/null || true
-chmod 700 /var/lib/bluetooth /var/lib/greenlight/carplay 2>/dev/null || true
+chmod 700 /var/lib/bluetooth /var/lib/greenlight /var/lib/greenlight/carplay 2>/dev/null || true
 touch /var/lib/misc/udhcpd.leases
 ln -sf /run/dbus /var/run/dbus 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
@@ -128,32 +128,48 @@ boot_stage "greenlightd_spawned"
         fi
     fi
 
-    # 4. Mount persistent GL_DATA (p4) at /mnt/data (#27 seam)
+    # 4. Mount persistent GL_DATA (p4) at /mnt/data (#27 seam) — strictly BEFORE `/mnt/usb`,
+    #    `hostapd`, `bluetoothd`, `bt-fast-connect.sh`, and `greenlight-carplay-rx`!
+    GL_DATA_MOUNTED=0
     if [ -n "$GL_DATA_DEV" ] && [ -b "$GL_DATA_DEV" ]; then
         if mount -t ext4 -o rw,noatime,sync,nosuid,nodev,noexec "$GL_DATA_DEV" /mnt/data 2>/dev/null; then
-            echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data"
-            # Re-resolve TZ from GL_DATA if cmdline did not override it
-            # (Note: multi-threaded greenlightd avoids unsafe runtime setenv(); /run/greenlight/timezone
-            # & /etc/TZ apply to all post-mount processes and restarts, while greenlight.tz= sets T=0 TZ.)
-            NEW_TZ=$(resolve_timezone "$GL_TZ_CMDLINE" /mnt/data)
-            if [ "$NEW_TZ" != "$TZ" ]; then
-                TZ="$NEW_TZ"
-                export TZ
-                printf '%s\n' "$TZ" > /run/greenlight/timezone 2>/dev/null || true
-                printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
-                echo "TZ_UPDATED_FROM_DATA: tz=$TZ"
-            fi
-            # --- [Persist hook: #27] ---
-            # Restores BlueZ (/var/lib/bluetooth) & CarPlay/HomeKit vaults BEFORE bluetoothd/carplay-rx start.
-            for pbin in /usr/bin/greenlight-persist /bin/greenlight-persist; do
-                if [ -x "$pbin" ]; then
-                    "$pbin" restore --data-dir /mnt/data/greenlight-data >/tmp/persist-restore.log 2>&1 || true
-                    echo "GL_PERSIST_RESTORE_DONE: bin=$pbin"
-                    break
-                fi
-            done
+            GL_DATA_MOUNTED=1
+            echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=rw"
+        elif mount -t ext4 -o ro,noatime,nosuid,nodev,noexec "$GL_DATA_DEV" /mnt/data 2>/dev/null; then
+            # Write-protected SD card: still restore persisted vaults & per-car Wi-Fi PSK read-only
+            GL_DATA_MOUNTED=1
+            echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=ro"
         fi
     fi
+
+    if [ "$GL_DATA_MOUNTED" -eq 1 ]; then
+        # Re-resolve TZ from GL_DATA if cmdline did not override it
+        # (Note: multi-threaded greenlightd avoids unsafe runtime setenv(); /run/greenlight/timezone
+        # & /etc/TZ apply to all post-mount processes and restarts, while greenlight.tz= sets T=0 TZ.)
+        NEW_TZ=$(resolve_timezone "$GL_TZ_CMDLINE" /mnt/data)
+        if [ "$NEW_TZ" != "$TZ" ]; then
+            TZ="$NEW_TZ"
+            export TZ
+            printf '%s\n' "$TZ" > /run/greenlight/timezone 2>/dev/null || true
+            printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
+            echo "TZ_UPDATED_FROM_DATA: tz=$TZ"
+        fi
+    fi
+
+    # --- [Persist hook: #27] ---
+    # Generate/load per-car CSPRNG CarPlay Wi-Fi WPA2-PSK (0600 -> /run/greenlight/wifi-psk)
+    # and restore BlueZ (/var/lib/bluetooth) & CarPlay/HomeKit vaults BEFORE hostapd/bluetoothd start.
+    # Runs BEFORE /mnt/usb mounts so a FAT32 USB music stick can NEVER shadow GL_DATA p4 (P1-1).
+    for pbin in /bin/greenlight-persist /usr/bin/greenlight-persist; do
+        if [ -x "$pbin" ]; then
+            "$pbin" wifi-psk --no-auto-mount --out /run/greenlight/wifi-psk >/tmp/persist-init.log 2>&1 || true
+            if [ "$GL_DATA_MOUNTED" -eq 1 ]; then
+                "$pbin" restore --no-auto-mount >>/tmp/persist-init.log 2>&1 || true
+                echo "GL_PERSIST_RESTORE_DONE: bin=$pbin"
+            fi
+            break
+        fi
+    done
 
     # 5. Mount separate removable USB music stick RO at /mnt/usb (NEVER collides with CMUBOOT!)
     if [ -n "$GL_USB_MEDIA_DEV" ] && [ -b "$GL_USB_MEDIA_DEV" ]; then
@@ -267,9 +283,11 @@ boot_stage "greenlightd_spawned"
             BT_LAST=$(printf "%02x" $(( (0x$LAST_HEX - 1) & 0xff )) 2>/dev/null || echo "$LAST_HEX")
             BMAC="$(printf '%s' "$WMAC" | cut -c1-10)$BT_LAST"
             CARPLAY_IE="dd4400a0400000020022010b477265656e6c6967687400020b477265656e6c6967687400030b477265656e6c69676874000403${OUI}0606${BMAC}0706${WMAC}"
-            (
-                umask 077
-                cat > /tmp/hostapd.conf << HEOF
+            if validate_wifi_psk "$WIFI_PSK"; then
+                rm -f /tmp/hostapd.conf 2>/dev/null || true
+                (
+                    umask 077
+                    cat > /tmp/hostapd.conf << HEOF
 interface=wlan0
 driver=nl80211
 ssid=${WIFI_SSID}
@@ -328,7 +346,8 @@ HEOF
             for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
                 [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
             done
-            /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
+                /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
+            fi
             /bin/udhcpd /etc/udhcpd.conf >/tmp/udhcpd.log 2>&1 || true
             /usr/bin/iw dev wlan0 set power_save off 2>/dev/null || true
             for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do

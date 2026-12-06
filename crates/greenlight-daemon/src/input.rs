@@ -66,10 +66,6 @@ pub enum UiEvent {
     UnpairCarPlay { controller_id: Option<String> },
     /// Issue #27: CLI/UDP Bluetooth bond count update (`bt-bonds <N>` / `unpair-bt all` -> 0 -> clear_vault)
     BluetoothBondCount(usize),
-    /// Issue #27: Forwarded VIP `PowerEvent::AccChanged { on }` (0.41 s ACC-OFF quiesce / ACC-ON resume)
-    PowerAccChanged { on: bool },
-    /// Issue #27: Forwarded VIP `PowerEvent::ShutdownRequested` (0.41 s quiesce trigger)
-    PowerShutdownRequested,
 }
 
 pub fn send_carplay_hid(sock: Option<&UdpSocket>, msg: &str) {

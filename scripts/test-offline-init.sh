@@ -140,7 +140,18 @@ assert_eq "$psk_ok" "MyCarSecretKey2026!" "valid persisted WPA2 PSK loaded"
 
 printf 'short\n' > "${DATA_MOCK}/greenlight-data/wifi_psk"
 psk_bad="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; read_wifi_psk '${DATA_MOCK}'")"
-assert_eq "$psk_bad" "greenlight2026" "too-short WPA2 PSK rejected cleanly"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; validate_wifi_psk \"\$1\"" -- "$psk_bad" \
+    && [ "$psk_bad" != "short" ] && [ "$psk_bad" != "greenlight2026" ]; then
+    pass "too-short WPA2 PSK rejected and replaced by CSPRNG fallback (${#psk_bad} chars)"
+else
+    fail "invalid fallback WPA2 PSK: '$psk_bad'"
+fi
+psk_bad_2="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; read_wifi_psk '${DATA_MOCK}'")"
+if [ "$psk_bad" != "$psk_bad_2" ]; then
+    pass "fallback CSPRNG WPA2 PSKs are unique per invocation"
+else
+    fail "fallback WPA2 PSK must not be static"
+fi
 
 # ---------------------------------------------------------------------------
 # 4. Bluetooth MAC validation & GL_DATA / BlueZ paired-device extraction

@@ -1923,8 +1923,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         true
     }
 
-    /// Remove a tuner preset slot from persisted `UserSettings` (#27).
-    pub fn remove_tuner_preset(&mut self, slot: u8) {
+    /// Remove a tuner preset slot from `FmTunerController` and persisted `UserSettings` (#27).
+    pub fn remove_tuner_preset(&mut self, slot: u8) -> bool {
+        let removed = self.tuner.remove_preset(usize::from(slot));
         if !self.hydrating
             && let Some(ref p) = self.persist
         {
@@ -1932,6 +1933,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 s.tuner.remove_preset(slot);
             });
         }
+        removed
     }
 
     /// Record or update a paired CarPlay/HomeKit controller and sync runtime vaults (#27).
@@ -1970,31 +1972,6 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     pub fn sync_vaults_now(&self) {
         if let Some(ref p) = self.persist {
             p.request_vault_sync();
-        }
-    }
-
-    /// Handle VIP `PowerEvent::AccChanged { on }` forwarded into `greenlight-daemon` (#27).
-    /// Non-blocking (`< 0.1 ms`): `on == false` triggers `spawn_quiesce_mounted_only` (`<= 250 ms`);
-    /// `on == true` triggers `resume_writable()` to restore RW persistence on ACC OFF -> ON bounces.
-    pub fn on_power_acc_changed(&mut self, on: bool) {
-        let Some(ref p) = self.persist else {
-            return;
-        };
-        if on {
-            if p.trigger_acc_on_resume() {
-                println!("GREENLIGHT_PERSIST_ACC_ON -> requesting resume_writable()");
-            }
-        } else if p.trigger_acc_off_quiesce() {
-            println!("GREENLIGHT_PERSIST_ACC_OFF -> spawned <=250ms GL_DATA quiesce worker");
-        }
-    }
-
-    /// Handle VIP `PowerEvent::ShutdownRequested` forwarded into `greenlight-daemon` (#27).
-    pub fn on_power_shutdown_requested(&mut self) {
-        if let Some(ref p) = self.persist
-            && p.trigger_acc_off_quiesce()
-        {
-            println!("GREENLIGHT_PERSIST_SHUTDOWN -> spawned <=250ms GL_DATA quiesce worker");
         }
     }
 
@@ -4038,6 +4015,12 @@ mod tests {
             assert!((engine2.frame().tuned_freq - 93.1).abs() < 0.01);
             assert_eq!(subsys2.tuner.freq_khz(), 93_100);
             assert_eq!(subsys2.tuner.presets()[0].freq_khz, 93_100);
+            // P2-6: Removing a preset updates in-memory `FmTunerController` AND persisted settings
+            let presets_before = subsys2.tuner.presets().len();
+            assert!(subsys2.remove_tuner_preset(0));
+            assert_eq!(subsys2.tuner.presets().len(), presets_before - 1);
+            assert!(rt2.wait_until_synced(Duration::from_secs(2)));
+            assert!(rt2.settings_snapshot().tuner.preset(0).is_none());
             assert_eq!(
                 subsys2.backlight.config().auto_screen_off,
                 AutoScreenOffTimeout::Sec30
@@ -4057,11 +4040,11 @@ mod tests {
             ));
 
             // ACC OFF quiesce must NEVER interfere with 0 ms FMVSS 111 Reverse preemption!
-            subsys2.on_power_acc_changed(false);
+            assert!(rt2.trigger_acc_off_quiesce());
             subsys2.on_reverse_changed(true, 100, &mut engine2, 0.1);
             assert_eq!(engine2.frame().screen, Screen::Reverse);
             assert!(subsys2.backlight_state().hardware_level >= REVERSE_MIN_BRIGHTNESS);
-            subsys2.on_power_acc_changed(true);
+            assert!(rt2.trigger_acc_on_resume());
             assert!(rt2.wait_until_synced(Duration::from_secs(2)));
         }
 
@@ -4074,8 +4057,8 @@ mod tests {
             subsys_mem.init(0);
             subsys_mem.hydrate_from_settings(&rt_mem.settings_snapshot(), 0, &mut engine_mem, 0.0);
             subsys_mem.set_timezone_pref("UTC");
-            subsys_mem.on_power_acc_changed(false);
-            subsys_mem.on_power_acc_changed(true);
+            assert!(rt_mem.trigger_acc_off_quiesce());
+            assert!(rt_mem.trigger_acc_on_resume());
             assert!(rt_mem.wait_until_synced(Duration::from_secs(2)));
             assert_eq!(rt_mem.settings_snapshot().display.timezone, "UTC");
         }

@@ -34,8 +34,8 @@ use greenlight_compositor::ui::{
 use greenlight_compositor::Canvas;
 use greenlight_hal::{
     CameraEvent, CarCommand, CarEvent, CarKey, DisplayCommand, HalEnvelope, HudCommand,
-    HudManeuver, InputEvent, PowerEvent, RotaryId, TouchPhase, TunerBand, TunerCommand,
-    VehicleEvent,
+    HudManeuver, IgnitionState, InputEvent, PowerEvent, RotaryId, TouchPhase, TunerBand,
+    TunerCommand, VehicleEvent,
 };
 use greenlight_hal_mazda_gen1::audio::{AmplifierProfile, ALSA_CARD_INDEX};
 use greenlight_hal_mazda_gen1::backlight::WakeTrigger;
@@ -390,8 +390,10 @@ pub fn run_cmu_supervisor() {
     health_gate.clear_stale();
     let hw_status = Arc::new(Mutex::new(HardwareStatus::default()));
     let vip_telem = Arc::new(vip::linux::VipLiveTelemetry::default());
-    // Issue #27: Start non-blocking persistence runtime (GL_DATA p4, or graceful InMemory fallback
-    // with background late-mount probe while USB hub enumerates; zero stall on DO_WDI or Reverse!)
+    // Issue #27 (P0-1): Start strictly O(1) non-blocking persistence runtime! On `RemovableOnly`,
+    // initial `PersistManager::open()` (auto-mount + write probe + JSON load) executes on
+    // `gl-persist-worker` so `vip_handle` (400 ms `DO_WDI`) and `_ui_thread` (0 ms FMVSS 111
+    // Reverse) spawn immediately at T=0 with ZERO blocking disk/USB I/O!
     let persist_rt = PersistRuntime::start_native(PersistRuntimeConfig::for_cmu_from_env());
 
     // 1. Start Renesas VIP SPI + DO_WDI hardware watchdog thread IMMEDIATELY (T=0)!
@@ -805,16 +807,6 @@ pub fn run_cmu_supervisor() {
                     | UiEvent::PairCarPlay { .. }
                     | UiEvent::UnpairCarPlay { .. }
                     | UiEvent::BluetoothBondCount(_) => {}
-                    UiEvent::PowerAccChanged { on } => {
-                        if on {
-                            let _ = ui_persist.trigger_acc_on_resume();
-                        } else {
-                            let _ = ui_persist.trigger_acc_off_quiesce();
-                        }
-                    }
-                    UiEvent::PowerShutdownRequested => {
-                        let _ = ui_persist.trigger_acc_off_quiesce();
-                    }
                     UiEvent::SetReverseOverride(on) => {
                         rev_hw = ui_dual_rev.set_override(on);
                         if let Some(eff_br) = legacy_backlight.on_reverse_changed(rev_hw) {
@@ -1254,11 +1246,20 @@ pub fn run_cmu_supervisor() {
             // Avoid per-frame heap/localtime overhead during fullscreen hardware-overlay CarPlay
             if !use_hw_overlay || elapsed != last_status_sec {
                 last_status_sec = elapsed;
-                let (clock_h, clock_m) = unsafe {
-                    let t = libc::time(std::ptr::null_mut());
-                    let mut tm: libc::tm = std::mem::zeroed();
-                    if t > 1_600_000_000 && !libc::localtime_r(&t, &mut tm).is_null() {
-                        (tm.tm_hour as u32, tm.tm_min as u32)
+                let (clock_h, clock_m) = {
+                    let t = unsafe { libc::time(std::ptr::null_mut()) };
+                    let tz = ui_persist.settings_snapshot().display.timezone;
+                    if t > 1_600_000_000 {
+                        if let Some((h, m)) = local_hm_for_timezone(t as i64, &tz) {
+                            (u32::from(h), u32::from(m))
+                        } else {
+                            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+                            if unsafe { !libc::localtime_r(&t, &mut tm).is_null() } {
+                                (tm.tm_hour as u32, tm.tm_min as u32)
+                            } else {
+                                (10, 10)
+                            }
+                        }
                     } else {
                         (10, 10)
                     }
@@ -1633,10 +1634,11 @@ fn run_daemon_vip_loop(
                         }
                     }
                     CarEvent::Power(PowerEvent::AccChanged { on }) => {
-                        // Issue #27: Non-blocking (<0.1 ms) 0.41 s ACC-OFF GL_DATA quiesce / ACC-ON resume!
-                        // Triggered directly on VIP edge so GL_DATA syncs & remounts MS_RDONLY
-                        // well before switched pin 1K cuts USB/SD power at 410 ms, without ever
-                        // stalling 500 ms DO_WDI or 0 ms FMVSS 111 Reverse.
+                        // Issue #27 (P0-3): `run_daemon_vip_loop` is the SOLE authoritative caller
+                        // of `PersistRuntime::trigger_acc_off_quiesce` / `trigger_acc_on_resume`
+                        // (no duplicate async `UiEvent` bounce race!). Non-blocking (<0.1 ms) so
+                        // `GL_DATA` syncs & remounts `MS_RDONLY` well inside the 410 ms ACC-OFF
+                        // window without ever stalling 400/500 ms `DO_WDI` or 0 ms Reverse.
                         if *on {
                             if persist_rt.trigger_acc_on_resume() {
                                 println!("VIP_ACC_ON -> queued GL_DATA resume_writable()");
@@ -1646,10 +1648,12 @@ fn run_daemon_vip_loop(
                                 "VIP_ACC_OFF -> spawned non-blocking <=250ms GL_DATA quiesce worker!"
                             );
                         }
-                        if let Ok(mut uq) = ui_events.lock()
-                            && uq.len() < 128
-                        {
-                            uq.push_back(UiEvent::PowerAccChanged { on: *on });
+                    }
+                    CarEvent::Power(PowerEvent::IgnitionChanged {
+                        state: IgnitionState::Run,
+                    }) => {
+                        if persist_rt.trigger_acc_on_resume() {
+                            println!("VIP_IGN_RUN -> queued GL_DATA resume_writable()");
                         }
                     }
                     CarEvent::Power(PowerEvent::ShutdownRequested { .. }) => {
@@ -1657,11 +1661,6 @@ fn run_daemon_vip_loop(
                             println!(
                                 "VIP_SHUTDOWN_REQ -> spawned non-blocking <=250ms GL_DATA quiesce worker!"
                             );
-                        }
-                        if let Ok(mut uq) = ui_events.lock()
-                            && uq.len() < 128
-                        {
-                            uq.push_back(UiEvent::PowerShutdownRequested);
                         }
                     }
                     CarEvent::Vehicle(VehicleEvent::IlluminationChanged {
@@ -1759,7 +1758,9 @@ fn run_daemon_vip_loop(
             let acc_debounce_expired = acc_off_since
                 .map(|t0| t0.elapsed() >= Duration::from_secs(6))
                 .unwrap_or(false);
-            let rev_now = dual_rev.is_hardware_reverse();
+            // P2-5 + #30: Match `vip.rs` Reverse bus-state parity + GPIO43 dual-source Reverse so
+            // FMVSS 111 shutdown inhibit checks live bus state AND hardware GPIO43/VIP Reverse.
+            let rev_now = state.is_bus_reverse_engaged() || dual_rev.is_hardware_reverse();
 
             // FMVSS 111: Never execute Safe_Shutdown / ACC-OFF powerdown while Reverse is engaged!
             if !rev_now && (state.safe_shutdown_seen || acc_debounce_expired) {
@@ -2174,12 +2175,6 @@ fn run_kodo_gles_compositor_loop(
                 UiEvent::BluetoothBondCount(remaining) => {
                     subsys.on_bluetooth_bond_change(remaining);
                     println!("GREENLIGHT_BT_BONDS: remaining={remaining}");
-                }
-                UiEvent::PowerAccChanged { on } => {
-                    subsys.on_power_acc_changed(on);
-                }
-                UiEvent::PowerShutdownRequested => {
-                    subsys.on_power_shutdown_requested();
                 }
                 UiEvent::SetBrightness(val) => {
                     if let Ok(eff) = subsys.set_manual_brightness(val, now_ms) {

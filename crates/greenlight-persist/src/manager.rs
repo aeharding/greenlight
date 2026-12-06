@@ -11,7 +11,7 @@
 
 use crate::integrity::{
     DoubleBufferLoad, IntegrityError, load_double_buffered, load_double_buffered_validated,
-    save_double_buffered_on_dev, verify_dir_st_dev,
+    open_dir_nofollow, save_double_buffered_on_dev, verify_dir_st_dev,
 };
 use crate::schema::{
     CARPLAY_PAIRINGS_SCHEMA_V1, CarPlayPairingRegistry, SETTINGS_SCHEMA_V1, UserSettings,
@@ -19,7 +19,7 @@ use crate::schema::{
 };
 use crate::storage::{
     AccessMode, DiscoveryConfig, StorageError, StorageMode, StoragePlatform, StoragePolicy,
-    discover_storage,
+    discover_storage, find_mount_for_path, parse_proc_mounts,
 };
 use crate::vault::{
     VaultBinding, VaultError, VaultKind, VaultRestoreOutcome, VaultSyncOutcome,
@@ -27,6 +27,8 @@ use crate::vault::{
 };
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -138,12 +140,18 @@ impl QuiesceTask {
 }
 
 /// Optional dirty in-memory state handed off to [`spawn_quiesce_mounted_only_with_pending`]
-/// so debounced volume/tuner/settings mutations are flushed inside the 250 ms ACC-OFF window
-/// right before `syncfs` + `MS_REMOUNT | MS_RDONLY`.
+/// so debounced volume/tuner/settings mutations & pending vault clears are flushed inside the
+/// 250 ms ACC-OFF window right before `syncfs` + `MS_REMOUNT | MS_RDONLY`.
 #[derive(Debug, Clone, Default)]
 pub struct PendingQuiesceState {
     pub settings: Option<(UserSettings, u64)>,
     pub pairings: Option<(CarPlayPairingRegistry, u64)>,
+    /// Vaults that must be explicitly cleared (e.g. last paired device removed right before ACC OFF)
+    /// so removed pairings cannot resurrect on the next boot.
+    pub vaults_to_clear: Vec<VaultKind>,
+    /// Optional cancellation flag checked immediately before `remount_read_only()` so an
+    /// ACC OFF -> ON bounce can never be raced by a late/in-flight RO remount.
+    pub cancel_remount: Option<Arc<AtomicBool>>,
 }
 
 /// Spawn a dedicated background worker thread (`gl-persist-quiesce`) to run
@@ -290,6 +298,8 @@ pub struct PersistManager {
     pairings_dirty: bool,
     pairings_load_status: LoadStatus,
     vaults: Vec<VaultBinding>,
+    pending_vaults_to_clear: Vec<VaultKind>,
+    cancel_remount: Option<Arc<AtomicBool>>,
 }
 
 impl PersistManager {
@@ -405,6 +415,8 @@ impl PersistManager {
             pairings_dirty: false,
             pairings_load_status,
             vaults: cfg.vaults,
+            pending_vaults_to_clear: Vec::new(),
+            cancel_remount: None,
         }
     }
 
@@ -470,6 +482,8 @@ impl PersistManager {
             pairings_dirty,
             pairings_load_status: LoadStatus::InMemoryDefaults,
             vaults: cfg.vaults,
+            pending_vaults_to_clear: pending.vaults_to_clear,
+            cancel_remount: pending.cancel_remount,
         };
         mgr.quiesce_with_start(started, budget)
     }
@@ -595,6 +609,11 @@ impl PersistManager {
     /// `CarPlayPairingRegistry`, generating and atomically persisting (`0600`) one on first boot
     /// (replacing hardcoded `greenlight2026`). On read-only or `InMemory` mounts, returns any
     /// already-persisted passphrase or generates a fresh ephemeral CSPRNG passphrase in memory.
+    ///
+    /// On writable persistent mounts, serializes first-boot creation across processes (`/init`'s
+    /// `greenlight-persist wifi-psk` vs `greenlightd`) via an exclusive advisory `flock` on
+    /// `<data_dir>/.wifi-psk.lock` and re-reads `carplay_pairings.glp` under the lock so both
+    /// processes always converge on the exact same passphrase (P1-1).
     pub fn ensure_carplay_wifi_passphrase(&mut self) -> Result<(String, WriteOutcome), PersistError> {
         if let Some(ref existing) = self.pairings.wifi_wpa2_passphrase
             && validate_wpa2_passphrase(existing).is_ok()
@@ -607,6 +626,51 @@ impl PersistManager {
                 WriteOutcome::InMemoryOnly
             };
             return Ok((existing.clone(), outcome));
+        }
+
+        // Hold an exclusive advisory lock on writable persistent storage and re-read
+        // `carplay_pairings.glp` before generating a new CSPRNG passphrase, eliminating any
+        // first-boot cross-process race between `/init` and `greenlightd`.
+        let _lock = match self.mode.data_dir() {
+            Some(dir) if !self.mode.is_read_only() && self.quiesce_state == QuiesceState::Active => {
+                acquire_wifi_psk_lock(dir, self.mode.expected_st_dev())
+            }
+            _ => None,
+        };
+
+        if let Some(dir) = self.mode.data_dir() {
+            let reloaded = load_double_buffered_validated::<CarPlayPairingRegistry, _>(
+                dir,
+                CARPLAY_PAIRINGS_FILENAME,
+                CARPLAY_PAIRINGS_SCHEMA_V1,
+                MAX_PAIRINGS_BYTES,
+                |reg| reg.validate(),
+            );
+            if let Ok(
+                DoubleBufferLoad::Primary { header, value }
+                | DoubleBufferLoad::RecoveredFromBackup { header, value, .. },
+            ) = reloaded
+            {
+                let mut disk_reg = value;
+                disk_reg.normalize();
+                if let Some(disk_psk) = disk_reg.wifi_wpa2_passphrase.clone()
+                    && validate_wpa2_passphrase(&disk_psk).is_ok()
+                {
+                    if !self.pairings_dirty && header.generation >= self.pairings_gen {
+                        self.pairings = disk_reg;
+                        self.pairings_gen = header.generation;
+                    } else {
+                        self.pairings.wifi_wpa2_passphrase = Some(disk_psk.clone());
+                        self.pairings_gen = self.pairings_gen.max(header.generation);
+                    }
+                    return Ok((
+                        disk_psk,
+                        WriteOutcome::Persisted {
+                            generation: self.pairings_gen,
+                        },
+                    ));
+                }
+            }
         }
 
         let fresh = generate_wpa2_passphrase().map_err(PersistError::Validation)?;
@@ -891,10 +955,31 @@ impl PersistManager {
                 }
             }
 
-            // 3. Sync changed runtime vaults (BlueZ / CarPlay) while write headroom remains
-            //    and data_dir actually exists on the expected device (never create new dirs on ACC-OFF).
+            // 3. Flush explicit vault clears (e.g. last paired device removed right before ACC OFF)
+            //    and sync changed runtime vaults while write headroom remains and data_dir exists.
             if data_dir_ready {
+                let to_clear = std::mem::take(&mut self.pending_vaults_to_clear);
+                let mut cleared_kinds = Vec::new();
+                for kind in &to_clear {
+                    if started.elapsed() >= write_deadline {
+                        skipped_due_to_budget = true;
+                        warnings.push(format!(
+                            "skipped vault `{kind}` clear: quiesce write headroom exhausted"
+                        ));
+                        continue;
+                    }
+                    match clear_vault_on_disk_on_dev(&data_dir, kind, expected_dev) {
+                        Ok(_) => {
+                            cleared_kinds.push(kind.clone());
+                            synced_vaults.push(kind.clone());
+                        }
+                        Err(e) => warnings.push(format!("vault `{kind}` clear failed: {e}")),
+                    }
+                }
                 for binding in &self.vaults {
+                    if cleared_kinds.contains(&binding.kind) {
+                        continue;
+                    }
                     if started.elapsed() >= write_deadline {
                         skipped_due_to_budget = true;
                         warnings.push(format!(
@@ -953,11 +1038,19 @@ impl PersistManager {
             }
         };
 
-        // 5. Remount backing removable mountpoint read-only (`MS_REMOUNT | MS_RDONLY`).
+        // 5. Remount backing removable mountpoint read-only (`MS_REMOUNT | MS_RDONLY`),
+        //    unless cancelled by an ACC OFF -> ON bounce right before remounting!
+        let remount_cancelled = self
+            .cancel_remount
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
         let remounted_read_only = match mount_point.as_ref() {
             Some(mp) => {
                 if prev_partial.is_some_and(|(_, ro)| ro) {
                     true
+                } else if remount_cancelled {
+                    warnings.push("skipped remount RO: cancelled by ACC ON bounce".to_string());
+                    false
                 } else {
                     match self.platform.remount_read_only(mp) {
                         Ok(()) => true,
@@ -1000,7 +1093,8 @@ impl PersistManager {
 
     /// Record that an isolated background quiesce thread (`spawn_quiesce_mounted_only*`)
     /// quiesced this manager's backing mount, synchronizing `quiesce_state` and generation
-    /// counters so a subsequent [`Self::resume_writable`] remounts the partition back RW cleanly.
+    /// counters monotonically so a subsequent [`Self::resume_writable`] ALWAYS remounts RW
+    /// cleanly (never downgrading an already-recorded `remounted_read_only = true` to `false`).
     pub fn mark_externally_quiesced(&mut self, report: &QuiesceReport) {
         if report.flushed_settings {
             self.settings_gen = self.settings_gen.saturating_add(1);
@@ -1014,26 +1108,58 @@ impl PersistManager {
             self.quiesce_state = QuiesceState::ReadOnlyQuiesced;
             return;
         }
+        let prev_synced = matches!(
+            self.quiesce_state,
+            QuiesceState::ReadOnlyQuiesced
+                | QuiesceState::QuiescedPartial {
+                    filesystem_synced: true,
+                    ..
+                }
+        );
+        let prev_ro = matches!(
+            self.quiesce_state,
+            QuiesceState::ReadOnlyQuiesced
+                | QuiesceState::QuiescedPartial {
+                    remounted_read_only: true,
+                    ..
+                }
+        );
+        let eff_synced = prev_synced || report.filesystem_synced;
+        let eff_ro = prev_ro || report.remounted_read_only;
         let mount_present = self.mode.mount_point().is_some();
-        let fully = report.filesystem_synced && (!mount_present || report.remounted_read_only);
+        let fully = eff_synced && (!mount_present || eff_ro);
         self.quiesce_state = if fully {
             QuiesceState::ReadOnlyQuiesced
         } else {
             QuiesceState::QuiescedPartial {
-                filesystem_synced: report.filesystem_synced,
-                remounted_read_only: report.remounted_read_only,
+                filesystem_synced: eff_synced,
+                remounted_read_only: eff_ro,
             }
         };
     }
 
     /// Re-enable writable persistence (e.g., if driver switches ACC back ON before VIP sleep).
+    /// Also checks `/proc/mounts` so an externally-remounted RO mount can NEVER be stranded `ro`!
     pub fn resume_writable(&mut self) -> Result<(), PersistError> {
         if self.mode.is_read_only() {
             return Err(PersistError::Storage(StorageError::MountFailed(
                 "cannot resume writable: storage opened read-only".to_string(),
             )));
         }
-        if self.quiesce_state == QuiesceState::Active {
+        let mp_opt = self.mode.mount_point().map(PathBuf::from);
+        let mount_currently_ro = mp_opt.as_ref().is_some_and(|mp| {
+            self.platform
+                .read_proc_mounts()
+                .ok()
+                .and_then(|raw| {
+                    let mounts = parse_proc_mounts(&raw);
+                    find_mount_for_path(&mounts, mp)
+                        .filter(|e| e.mount_point == *mp)
+                        .map(|e| e.read_only)
+                })
+                .unwrap_or(false)
+        });
+        if self.quiesce_state == QuiesceState::Active && !mount_currently_ro {
             return Ok(());
         }
         let was_remounted_ro = matches!(
@@ -1044,7 +1170,9 @@ impl PersistManager {
                     ..
                 }
         );
-        if was_remounted_ro && let Some(mp) = self.mode.mount_point().map(PathBuf::from) {
+        if (was_remounted_ro || mount_currently_ro)
+            && let Some(mp) = mp_opt
+        {
             self.platform.remount_read_write(&mp)?;
         }
         self.quiesce_state = QuiesceState::Active;
@@ -1054,5 +1182,61 @@ impl PersistManager {
     /// Access underlying platform (useful in tests to inspect recorded storage ops).
     pub fn platform(&self) -> &dyn StoragePlatform {
         self.platform.as_ref()
+    }
+}
+
+/// Exclusive advisory `flock` guard on `<data_dir>/.wifi-psk.lock` used to serialize
+/// first-boot CSPRNG CarPlay Wi-Fi WPA2-PSK generation across `/init` and `greenlightd` (P1-1).
+struct FileLockGuard {
+    fd: libc::c_int,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.fd, libc::LOCK_UN);
+            let _ = libc::close(self.fd);
+        }
+    }
+}
+
+fn acquire_wifi_psk_lock(dir: &std::path::Path, expected_dev: Option<u64>) -> Option<FileLockGuard> {
+    use std::os::unix::io::AsRawFd;
+
+    let (dir_file, actual_dev) = open_dir_nofollow(dir, expected_dev).ok()?;
+    let lock_name = b".wifi-psk.lock\0";
+    let fd = unsafe {
+        libc::openat(
+            dir_file.as_raw_fd(),
+            lock_name.as_ptr().cast::<libc::c_char>(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_ok = unsafe { libc::fstat(fd, &mut st) } == 0
+        && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && (st.st_dev as u64) == actual_dev;
+    if !stat_ok {
+        unsafe {
+            let _ = libc::close(fd);
+        }
+        return None;
+    }
+    loop {
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+        if rc == 0 {
+            return Some(FileLockGuard { fd });
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        unsafe {
+            let _ = libc::close(fd);
+        }
+        return None;
     }
 }

@@ -229,10 +229,11 @@ resolve_timezone() {
     printf 'UTC0\n'
 }
 
-# Read WPA2 PSK from GL_DATA or /run/greenlight/wifi.psk (#27 seam), fallback safe dev default.
+# Read per-car CSPRNG WPA2 PSK from /run/greenlight/wifi-psk or GL_DATA (#27), falling back
+# to a fresh BusyBox-universal CSPRNG passphrase (NEVER a hardcoded static passphrase!).
 read_wifi_psk() {
     data_dir="$1"
-    for cand in "/run/greenlight/wifi.psk" "$data_dir/greenlight-data/wifi_psk"; do
+    for cand in "/run/greenlight/wifi-psk" "/run/greenlight/wifi.psk" "$data_dir/greenlight-data/wifi_psk"; do
         if [ -f "$cand" ] && [ ! -L "$cand" ] && [ -r "$cand" ]; then
             val=$(head -n 1 "$cand" 2>/dev/null | tr -d '\r\n')
             if validate_wifi_psk "$val"; then
@@ -241,7 +242,13 @@ read_wifi_psk() {
             fi
         fi
     done
-    printf 'greenlight2026\n'
+    # BusyBox + POSIX-universal CSPRNG fallback (zero hardcoded PSK, works without GNU/DESKTOP od)
+    fallback=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 20 || true)
+    if validate_wifi_psk "$fallback"; then
+        printf '%s\n' "$fallback"
+        return 0
+    fi
+    return 1
 }
 
 # Discover the most recently paired iPhone Bluetooth MAC for Warm Fast-Connect (#3).

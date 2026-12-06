@@ -1737,6 +1737,16 @@ impl FmTunerController {
         self.sync_active_preset();
     }
 
+    /// Remove a preset slot from the in-memory preset table, returning `true` if removed.
+    pub fn remove_preset(&mut self, slot: usize) -> bool {
+        if slot >= self.presets.len() {
+            return false;
+        }
+        self.presets.remove(slot);
+        self.sync_active_preset();
+        true
+    }
+
     /// Recall preset at `slot`, returning the VIP SPI tune frame + `CarEvent::Tuner`.
     pub fn select_preset(&mut self, slot: usize) -> Option<(VipMessage, CarEvent)> {
         let preset = self.presets.get(slot)?.clone();
