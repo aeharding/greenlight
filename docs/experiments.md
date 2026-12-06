@@ -8,13 +8,10 @@
 
 ## 1. Proven Dead Ends & Hardware Traps
 
-### 1.1 Mesa 22.3.6 `etnaviv` Disk Shader Cache & `OES_get_program_binary` *(Build-Flag Dependent!)*
-- **Hypothesis:** Eliminate Kodo GC2000 shader compilation (`660.4 ms` across 10 shaders, `204.3 ms` for `mist`) via `MESA_SHADER_CACHE_DIR` or `GL_OES_get_program_binary`.
-- **Empirical Result on Live GC2000:**
-  - `GL_OES_get_program_binary` extension is advertised, **but `GL_NUM_PROGRAM_BINARY_FORMATS == 0`**.
-  - `MESA_SHADER_CACHE_DIR` wrote **`0 bytes`** after full shader compilation.
-- **Root Cause Found:** `scripts/build-etnaviv-userspace.sh` explicitly passes **`-Dshader-cache=disabled`** when cross-building Mesa 22.3.6. Additionally, `etnaviv` in Mesa 22.3.6 may still lack backend ISA binary serialization even if GLSL→NIR caching is enabled.
-- **Status / Re-Evaluation Trigger:** **Dead end against the current `-Dshader-cache=disabled` Mesa build** (do not add `glProgramBinary` / disk-cache boilerplate against it; lazy compilation + 0-draw Frame-0 already achieves `135 ms` cold TTFF). **Re-open only via an explicit A/B Mesa rebuild with `-Dshader-cache=enabled`** verified on real GC2000 silicon first.
+### 1.1 Mesa `etnaviv` Disk Shader Cache — Phase 1 False Dead End (`-Dshader-cache=disabled`) → **SOLVED (`10.1×` Win!)**
+- **Phase 1 Symptom:** Testing `MESA_SHADER_CACHE_DIR` against the initial Mesa 22.3.6 build wrote **`0 bytes`** and reported `GL_NUM_PROGRAM_BINARY_FORMATS == 0` (even though `GL_OES_get_program_binary` was advertised).
+- **Root Cause Found:** `scripts/build-etnaviv-userspace.sh` had explicitly passed **`-Dshader-cache=disabled`**! In actual Mesa source (`etnaviv_disk_cache.c`), `etnaviv` *does* implement full GLSL→NIR + Vivante GC2000 ISA disk caching for only `+20 KiB` raw.
+- **Live GC2000 Resolution (`EXP-4`, landed in `cb13016`):** Re-enabling `-Dshader-cache=enabled` on **Mesa 24.0.9** cut warm Kodo shader compilation **`10.1×` (`702.5 → 69.6 ms`; all 10 linked programs `639.6 → 25.6 ms` = `25.0×`; `mist` `170 → 5.21 ms`; Frame-2 render `578 → 81.2 ms`)** — proving why build flags must always be audited before declaring a driver dead end!
 
 ---
 
@@ -114,14 +111,39 @@
   - **Wi-Fi win confirmed:** `coex_off=+150 ms` slashed `bt_wifi_creds_sent → mdns_phone_found` from `3,618 ms` mean (`2,953–4,815 ms`) down to **`2,533 ms` (`-1,085 ms`)**, and `creds → RECORD` from `4,786 ms` down to **`3,327 ms` (`-1,459 ms`)**, with `0` `wlcore: down`. (`+50 ms` is too early and starved iAP2 cred delivery on 1/2 trials.)
   - **Hidden Trap Discovered:** Cutting `bt_coex_state=0` while the BT iAP2 ACL connection is still active drops WL1285Q's shared 2.4 GHz RF switch away from BT, causing the active BT iAP2 session to stall until **`IO error: Connection timed out (os error 110)` exactly `4.84–5.00 s` later** (the Bluetooth LMP Link Supervision Timeout). iOS stalls `ModesChanged` / `SETUP Screen` until that zombie BT link times out (`RECORD → first_idr_rx` jumped `+1,403 ms`, from `1,740 ms` to `3,143 ms`, canceling the Wi-Fi gain!).
   - **Watchdog Pitfall:** Any restore watchdog timer for early `bt_coex_state=0` MUST be cancelled immediately on `mdns_phone_found` and `rtsp_tcp_accepted` (never left running until `open_screen`, or it can fire mid-RTSP and flip `bt_coex_state` back to `1`).
-- **Next Path (`EXP-2b`):** Explicitly disconnect the BT iAP2 / ACL link cleanly (`LMP_DETACH`, ~20 ms while `bt_coex_state=1` is still active) `+150–200 ms` after sending Wi-Fi credentials, wait for disconnect completion, and *then* flip `bt_coex_state=0`.
+- **Next Path (`EXP-2b`):** Explicitly disconnect the BT iAP2 / ACL link cleanly (`LMP_DETACH`, ~20 ms while `bt_coex_state=1` is still active) `+200–250 ms` after sending Wi-Fi credentials, wait for disconnect completion, and *then* flip `bt_coex_state=0` (see §1.17 — **PROVEN `-3.20 s` WIN!**).
 
 ---
 
 ### 1.15 Linux `wlcore` Single-VIF AP & STA Both Load `wl128x-fw-5-sr.bin` (NOT `wl128x-fw-5-mr.bin`)
 - **Symptom:** Removing `wl128x-fw-5-sr.bin` (`364 KiB`) while keeping `wl128x-fw-5-mr.bin` (`361 KiB`) caused `hostapd` AP startup to fail with `wlcore: ERROR could not get firmware ti-connectivity/wl128x-fw-5-sr.bin: -2` across 3 retries.
 - **Root Cause Proven in Linux `7.3.7` (`drivers/net/wireless/ti/wlcore/main.c:828-834`):** `wl12xx_fetch_firmware()` selects `wl->mr_fw_name` (`wl128x-fw-5-mr.bin`) **only** when `wl->last_vif_count > 1` (concurrent multi-VIF). For all single-interface operations (`last_vif_count <= 1`, covering both `wlan0` CarPlay AP and sequential `wlan0` post-drive STA), `wlcore` strictly requests `wl->sr_fw_name` (`wl128x-fw-5-sr.bin`, Rev `7.3.10.0.142`).
-- **Working Fix:** Always stage `wl128x-fw-5-sr.bin` in T=0 initramfs and omit `wl128x-fw-5-mr.bin` (`-361 KiB` saved, zero multi-VIF usage).
+- **Working Fix:** Always stage `wl128x-fw-5-sr.bin` in T=0 initramfs and omit `wl128x-fw-5-mr.bin` (`-361 KiB` saved, zero multi-VIF usage; verified **8/8** full `wlan0` down/up slim `hostapd` restarts with `wl128x-fw-5-sr.bin` only, `0` `wlcore: down`, `tx_failed=0`).
+
+---
+
+### 1.16 Mesa 22.3.6 `-Dopengl=false` Rejected & GCC 12 ARMv7 LTO `+220 KiB` Bloat (`#49`)
+- **Dead End A (Mesa 22.3.6 `-Dopengl=false`):** Rejected at configure time by Mesa 22.3.6 `meson.build:164` (`building OpenGL ES without OpenGL is not supported`). Stripping `xmlconfig`/`libexpat.so.1` alone on 22.3.6 saved only `128 KiB` raw (`7.67 → 7.55 MiB`).
+- **Dead End B (GCC 12 ARMv7 `-Db_lto=true` on Mesa):** Enabling LTO + `-Os` on GCC 12 ARMv7 **bloated** `etnaviv_dri.so` by **`+220.1 KiB`** (`7,221.1 KiB` vs `7,001.0 KiB` non-LTO) due to aggressive LTO inlining and `-mcpu=cortex-a9`/`-march` conflict, while requiring ~10× more build RAM.
+- **Shipped Winner (Mesa 24.0.9 GLES2-only, landed in `cb13016`):** Non-LTO `-Os -ffunction-sections -fdata-sections -fmerge-all-constants -fno-exceptions -fno-rtti -Wl,--gc-sections -Wl,--build-id=sha1` with `-Dopengl=false -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=enabled` (Bookworm glibc 2.36 / libdrm 2.4.114 ABI, zero source patches):
+  - `etnaviv_dri.so`: `7,289.1 → 6,928.6 KiB` (`-360.5 KiB` raw, `.text -898 KiB`); full overlay **`2.72 MiB` LZ4-9 (`-460.3 KiB`) / `1.73 MiB` XZ-9e (`-309.3 KiB`)**, **`EXPAT_COUNT=0`**.
+  - Live GC2000: cold shaders `702.5 → 483.3 ms` (`-219 ms` faster cold), warm shaders `702.5 → 69.6 ms` (`10.1×`; 10 linked programs `639.6 → 25.6 ms` = `25.0×`; Frame-2 `578.3 → 81.2 ms`), steady `gpu_avg_us = 16,219 us` (60 Hz), crisp 7″ glass verified, `0` `etnaviv`/DRM errors.
+- **Do Not Retry:** Never enable `-Db_lto=true` on GCC 12 ARMv7 Mesa or `-Dopengl=false` on Mesa 22.3.6.
+
+---
+
+### 1.17 BlueZ `Device1.Disconnect()` 2-Second RFCOMM Wait & `+150 ms` Floor (`EXP-2b`, `#51`)
+- **Trap A (BlueZ `Device1.Disconnect()` Stall):** Calling BlueZ `Device1.Disconnect()` while the process still holds an open BT iAP2 RFCOMM socket fd stalled for **`~1.99 s`** (timing out an 800 ms wait with `ok=false` on 5/5 trials) because BlueZ waits for profile teardown before sending `HCI_Disconnect`.
+- **Trap B (`+150 ms` Cut Too Early):** Triggering BT disconnect at `+150 ms` after `carplay_bt_wifi_creds_sent` cut BT before iOS finished reading credentials on 1/2 trials (forcing a 6 s watchdog recovery to `16.2 s`).
+- **Working Fix (`v3.3` / locked `v3.3.1` with `250 ms` margin):** Drop the active RFCOMM task/fd FIRST (`< 1 ms`), then issue raw kernel `MGMT_OP_DISCONNECT` (`0x0014`) on `AF_BLUETOOTH` while `bt_coex_state=1` is still ON, wait `10 ms`, then flip `bt_coex_state=0` at **`>= +200 ms`** (`250 ms` production default for 2× RF safety margin):
+  - **Live Silicon Proof (8 pure `STA=0` trials):** Clean disconnect completed **`6/6 ok=true` in `86–138 ms`**, **`0/8` BT LMP timeouts** (`os error 110`).
+  - `+200 ms` vs v2 baseline: `creds → IDR` **`5.02 s` vs `8.95 s` (`-3.93 s`!)**, `TOTAL → IDR` **`7.85 s` vs `11.04 s` (`-3.20 s`**, best `7.39 s`)!
+
+---
+
+### 1.18 ARMv7 `panic="abort"` Still Requires `libgcc_s.so.1` (`#48`) & `CONFIG_ARM_APPENDED_DTB` `cmdline` Precedence (`#47`)
+- **ARMv7 ABI Note:** Enabling `opt-level = "z"` + `panic = "abort"` across the workspace (`4678190`, `-13,481` net LOC) cut 5 ARMv7 Rust binaries by **`-776.1 KiB` raw / `-462.5 KiB` LZ4-9** (`greenlightd` `4.12 → 3.52 MiB`, `.ARM.extab -87.2%`), **but `libgcc_s.so.1` remains `DT_NEEDED`** for ARM EABI division/softfp helpers (`__aeabi_*`). Never remove `libgcc_s.so.1` from initramfs.
+- **Appended DTB Note:** When booting `zImage-dtb` (`CONFIG_ARM_APPENDED_DTB=y`), the appended DTB's `/chosen/bootargs` overrides a standalone `dtb` / `cmu-boot.toml` `cmdline=` unless patched into the appended DTB directly.
 
 ---
 
@@ -146,11 +168,12 @@ Measured across 3 consecutive `0.000 A` cold power cycles on real silicon (`12.0
 |---|---|---|---|---|
 | **EXP-1** | CarPlay `RECORD → ModesChanged` `1.9–2.6 s` gap | Check `initialModes` (`controller`/`empty_perm`) & post-`RECORD` `requestUI` nudges | **DEAD END** | 14 trials: `controller` regressed `rec→setup` (`1.96–2.57 s`); even `392 ms` `rec→setup` held IDR `2,385 ms` (constant `2.22–2.79 s` iOS A9 bring-up; see §1.13) |
 | **EXP-2** | Early `bt_coex_state=0` (`+50/150/500 ms`) after Wi-Fi creds | Clamp `1.36–5.10 s` Wi-Fi assoc/mDNS tail on 2.4 GHz Ch 6 | **PARTIAL / TRAP** | `+150 ms` cut `creds→RECORD` **`-1.46 s`** (`3.33 s` vs `4.79 s`), `0` `wlcore: down`, but unclosed BT ACL caused 4.84–5.00 s LMP timeout (`+1.40 s` `rec→IDR`; see §1.14) |
-| **EXP-2b** | Clean BT ACL disconnect (`LMP_DETACH`) *before* `bt_coex_state=0` | Bank `-1.46 s` Wi-Fi join speedup without triggering 5.0 s BT LMP supervision timeout | **OPEN** | Pending |
-| **EXP-3** | Mesa `-Dopengl=false -Dxmlconfig=disabled -Db_lto=true` + `--gc-sections` | Shrink `imx-drm_dri.so` `7.3 MiB → ~3.5–4.5 MiB` + drop `libexpat.so.1` | **OPEN** | Pending |
-| **EXP-4** | Mesa `-Dshader-cache=enabled` on GC2000 | Check if Mesa 22.3.6 `etnaviv` caches GLSL→NIR or ISA on real GC2000 | **OPEN** | Pending |
+| **EXP-2b** | Clean RFCOMM drop (`< 1 ms`) + raw `MGMT_OP_DISCONNECT` (`0x0014`) *before* `bt_coex_state=0` | Bank `-1.46 s` Wi-Fi speedup without 5.0 s BT LMP timeout | **PASS (`250 ms` locked)** | `6/6 ok=true` in `86–138 ms`, `0/8` BT timeouts; `creds→IDR` **`5.02 s` vs `8.95 s` (`-3.93 s`)**, `TOTAL` **`7.85 s` vs `11.04 s` (`-3.20 s`)**! (`+150 ms` too early; locked `250 ms` default, §1.17) |
+| **EXP-3** | Mesa `-Dopengl=false -Dxmlconfig=disabled` + `--gc-sections` | Shrink `imx-drm_dri.so` + drop `libexpat.so.1` | **PASS (24.0.9)** | 22.3.6 rejected `-Dopengl=false` & GCC 12 LTO bloated `+220 KiB` (dead ends, §1.16); **Mesa 24.0.9** non-LTO `-fno-exceptions -fno-rtti`: **`-460.3 KiB` LZ4-9 / `-309.3 KiB` XZ-9e**, `EXPAT_COUNT=0` (`cb13016`) |
+| **EXP-4** | Mesa `-Dshader-cache=enabled` on Vivante GC2000 | Check if `etnaviv` caches GLSL→NIR + GC2000 ISA on real silicon | **PASS (`10.1×`)** | 22.3.6 warm `6.4×` (`702→109 ms`, `228 KiB`); **24.0.9 warm `10.1×` (`702→69.6 ms`, `25.0×` ex-`fs_vs`, `mist` `170→5.21 ms`, Frame-2 `578→81.2 ms`)**, `0` GPU errors (`cb13016`) |
 | **EXP-5** | Slim `dbus` (`--disable-systemd`) + slim `bluetoothd` (no `libdw`) | Eliminate `libsystemd`, `libgcrypt`, `libzstd`, `liblz4`, `libdw` (`-2.3 to -3.0 MiB`) | **PASS** | Live silicon PASS (`dbus-daemon` `119 KiB`, `libdbus-1` `171 KiB`, `bluetoothd` `421 KiB`): zero systemd/gcrypt/zstd/lz4/dw; paged iPhone SE & delivered BT iAP2 creds cleanly on cold boot |
 | **EXP-6** | Kernel config trim (`imx_v6_v7` bloat removal) | Shrink uncompressed kernel `11.0 MiB → ~8.9 MiB` (`-Os`, `FB=n/VT=n`, Mazda-only) | **PASS** | Live silicon PASS: `11.03 → 8.94 MiB` raw (`-2.09 MiB`); `init_start=0.640 s`, `kodo_first_frame=0.818 s`, `backlight=0.910 s`, `60.0 fps` Home / `59.6 fps` NV12 DMABUF CarPlay, all 13 Zero-Brick locks intact |
 | **EXP-7** | Slim `hostapd` (`CONFIG_TLS=internal`) + `ZSTD` vs `LZ4` `zImage` A/B | Eliminate OpenSSL in `hostapd` & test `< 17.0 MiB` `zImage-dtb` | **PASS** | Live silicon PASS: `hostapd` `376 KiB` (`0` `libssl`/`libcrypto` in `/proc/maps`), MCS 7 `65 MBit/s` CarPlay (`0` `wlcore: down`); ARM32 Linux 7.3.7 lacks `HAVE_KERNEL_ZSTD` upstream, and unified pure single-pass **LZ4 = `16.95 MiB`** (`-9.20 MiB` vs baseline; `-1.10 MiB` inside `/dev/ffx00` tail; reference `GZIP-9 = 15.11 MiB`, `XZ = 11.31 MiB`) |
 | **EXP-8** | Native Rust `AF_BLUETOOTH` MGMT public-addr (`greenlight-boot bt-addr` / `--mgmt-public-addr`) | `< 50 ms` zero-fork `public-addr`, delete `btmgmt` + `libreadline` + `libtinfo` (`-444 KiB`) | **PARTIAL PASS** | Live silicon PASS: `greenlight-boot bt-addr --info` `RC=0` in `10 ms` (`630 KiB` static musl) & `--mgmt-public-addr hci0 auto` `RC=0` in `40 ms`; pending unified cold `HCI_UNCONFIGURED` boot run |
-| **EXP-9** | OpenSSL-free `greenlight-carplay-rx` (pure-Rust crypto + ARM asm ChaCha) | Drop `libssl.so.3` + `libcrypto.so.3` (`-3.0 MiB`) + shrink binary (`4.66 → 2.80 MiB`) | **PASS** | Live silicon PASS: `2.80 MiB` (`-1.86 MiB`), `0` `libssl`/`libcrypto` in `/proc/maps`, `2 ms` Pair-Verify, `60 fps` NV12 DMABUF (`-4.86 MiB` total unlocked!) |
+| **EXP-9** | OpenSSL-free `greenlight-carplay-rx` (pure-Rust crypto + ARM asm ChaCha) | Drop `libssl.so.3` + `libcrypto.so.3` (`-3.0 MiB`) + shrink binary (`4.66 → 2.82 MiB`) | **PASS** | Live silicon PASS: `2.80–2.82 MiB`, `0` `libssl`/`libcrypto` in `/proc/maps`, `2 ms` Pair-Verify, `60 fps` NV12 DMABUF (`-4.86 MiB` total unlocked!) |
+| **EXP-10** | Rust workspace cuts (AA/fastconnect/lazy pairing) + `opt-level="z"` + `panic="abort"` (`#48`) | Shrink `greenlightd` + 4 Rust binaries (`-13,481` net LOC) | **PASS** | `-776.1 KiB` raw / `-462.5 KiB` LZ4-9 across 5 binaries (`greenlightd` `4.12→3.52 MiB`), `0` boot `bluetoothctl`, `60.0 fps` verified (`4678190`; keep `libgcc_s.so.1`, §1.18) |
