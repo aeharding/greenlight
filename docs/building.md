@@ -122,7 +122,9 @@ export GREENLIGHT_OUT_DIR="$PWD/dist"
 # 1. Verify all dependencies (exits 0 if ready, 1 with exact missing list otherwise)
 ./scripts/build-cmu-image.sh --check-deps
 
-# 2. Run the full reproducible build (runs --check-deps automatically first)
+# 2. Run the full reproducible build (runs --check-deps automatically first,
+#    merges board/mazda-gen1/kernel.fragment into .config, and enforces the
+#    Zero-Brick Kconfig gate asserting MTD/NVMEM/OCOTP/IMX_THERMAL stay disabled)
 ./scripts/build-cmu-image.sh
 ```
 

@@ -105,6 +105,15 @@ check_deps() {
     report_miss "docker volume: $GREENLIGHT_KERNEL_VOL (Linux 7.3.7 build volume)"
   fi
 
+  echo "-- Board DTS & Kconfig fragment (repo) --"
+  for rel in "board/mazda-gen1/imx6q-mazda-cmu.dts" "board/mazda-gen1/kernel.fragment"; do
+    if [ -f "$REPO_DIR/$rel" ]; then
+      report_ok "board: $rel"
+    else
+      report_miss "board: $REPO_DIR/$rel"
+    fi
+  done
+
   echo "-- Host sysroot & firmware (GREENLIGHT_SYSROOT_DIR) --"
   local rel
   for rel in \
@@ -600,7 +609,22 @@ ls -lh "/preview/initramfs-${IMAGE_TAG}.cpio.gz"
 # --- C. Build Linux 7.3.7 zImage + DTB + RAM-only oc_kexec module ---
 cp -f /gl/board/mazda-gen1/imx6q-mazda-cmu.dts /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts
 cd /build/linux
+if [ ! -f .config ]; then
+  make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- imx_v6_v7_defconfig
+fi
+scripts/kconfig/merge_config.sh -m .config /gl/board/mazda-gen1/kernel.fragment
 scripts/config --set-str CONFIG_INITRAMFS_SOURCE "/preview/initramfs-${IMAGE_TAG}.cpio.gz"
+make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
+
+# Zero-Brick Kconfig Hard Gate: internal flash/fuse drivers MUST stay disabled!
+for sym in CONFIG_MTD CONFIG_NVMEM CONFIG_NVMEM_IMX_OCOTP CONFIG_MTD_NAND_GPMI_NAND CONFIG_MTD_SPI_NOR CONFIG_IMX_THERMAL; do
+  st=$(scripts/config --state "$sym")
+  if [ "$st" = "y" ] || [ "$st" = "m" ]; then
+    echo "ZERO_BRICK_KCONFIG_VIOLATION: $sym=$st (must be disabled!)" >&2
+    exit 1
+  fi
+done
+
 make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- -j"$(nproc)" zImage nxp/imx/imx6q-mazda-cmu.dtb
 cp -f /build/linux/arch/arm/boot/zImage "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}"
 cp -f /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb "/preview/imx6q-mazda-cmu.dtb"
