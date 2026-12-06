@@ -6,3 +6,10 @@ license.workspace = true
 
 [dependencies]
 greenlight-hal.workspace = true
+
+[dev-dependencies]
+greenlight-compositor.workspace = true
+greenlight-hal-mazda-gen1.workspace = true
+greenlight-kodo = { path = "../greenlight-kodo" }
+greenlight-recorder.workspace = true
+serde_json.workspace = true

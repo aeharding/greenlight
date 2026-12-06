@@ -117,7 +117,12 @@ dependencies = [
 name = "greenlight-hal-sim"
 version = "0.1.0"
 dependencies = [
+ "greenlight-compositor",
  "greenlight-hal",
+ "greenlight-hal-mazda-gen1",
+ "greenlight-kodo",
+ "greenlight-recorder",
+ "serde_json",
 ]
 
 [[package]]

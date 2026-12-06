@@ -1,0 +1,116 @@
+name: Greenlight OS CI & Safety Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  safety-gate:
+    name: Static Safety & Zero-Brick Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Zero-Brick DTS/Kconfig, GLSL ES 1.00, DRM & Licensing Invariants
+        run: ./scripts/check-safety-invariants.sh
+
+  rust-linux:
+    name: Rust Workspace Tests & Clippy (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust Stable + Clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Full Workspace Test Suite (incl. Deterministic Driving Sim & Soak Harness)
+        run: cargo test --workspace
+
+      - name: Enforce Zero Clippy Warnings Across All Targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  rust-armv7-cross:
+    name: ARMv7 Cross-Compile & Clippy (i.MX6Q Target)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust Stable + ARMv7 Targets + Clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: armv7-unknown-linux-gnueabihf,armv7-unknown-linux-musleabihf
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: armv7-cross
+
+      - name: Check Full Workspace (armv7-unknown-linux-gnueabihf)
+        run: cargo check --target armv7-unknown-linux-gnueabihf --workspace
+
+      - name: Clippy Full Workspace (armv7-unknown-linux-gnueabihf)
+        run: cargo clippy --target armv7-unknown-linux-gnueabihf --workspace --all-targets -- -D warnings
+
+      - name: Check Layer-2 Pure-Rust Crates (armv7-unknown-linux-musleabihf)
+        run: |
+          cargo check --target armv7-unknown-linux-musleabihf --workspace \
+            --exclude greenlight-hal-mazda-gen1 \
+            --exclude greenlight-daemon
+
+  cpp-strict:
+    name: C++ Tools & ARMv7 VPU Strict Compile (-Wall -Wextra -Werror)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Host & ARMv7 C++ Toolchains + Headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ \
+            g++-arm-linux-gnueabihf \
+            libfreetype-dev \
+            libpng-dev \
+            libopenh264-dev \
+            pkg-config
+
+      - name: Check Kodo Offline Asset Bakers (Host C++17 -Wall -Wextra -Werror)
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsyntax-only \
+            tools/kodo-atlas-baker/msdf_baker.cpp \
+            $(pkg-config --cflags freetype2 libpng)
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsyntax-only \
+            tools/kodo-atlas-baker/mazda_icon.cpp \
+            $(pkg-config --cflags libpng)
+
+      - name: Check Hardware Video Decoder (ARMv7 NEON -Wall -Wextra -Werror)
+        run: |
+          mkdir -p /tmp/wels-inc
+          cp -r /usr/include/wels /tmp/wels-inc/wels
+          arm-linux-gnueabihf-g++ -std=c++17 -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+            -Wall -Wextra -Werror -fsyntax-only \
+            -I/tmp/wels-inc \
+            tools/greenlight-vpu/greenlight_vpu.cpp
