@@ -676,10 +676,11 @@ fn send_mode_cmd(
 ///
 /// Handles all Mazda Gen-1 WL1285Q states cleanly:
 /// 1. Already configured with `target` -> returns `changed = false` in a single `READ_INFO`.
-/// 2. `HCI_UNCONFIGURED` (missing public BD_ADDR) -> sends `SET_PUBLIC_ADDRESS`, waits on
-///    `MGMT_EV_INDEX_ADDED` via `poll()`, and confirms `READ_INFO` reports `target`.
-/// 3. Powered on or inside the 2 s `HCI_AUTO_OFF` window (`MGMT_STATUS_REJECTED`) -> toggles
-///    power cleanly off (`SET_POWERED(1)` -> `SET_POWERED(0)`) and retries `SET_PUBLIC_ADDRESS`.
+/// 2. `HCI_UNCONFIGURED` (missing public BD_ADDR) -> sends `SET_PUBLIC_ADDRESS` directly (kernel
+///    already closed `hci0`), waits on `MGMT_EV_INDEX_ADDED` via `poll()`, and confirms `READ_INFO`.
+/// 3. Configured with mismatched BD_ADDR -> powers off (`SET_POWERED(0)` if powered, or proactive
+///    `SET_POWERED(1)` -> `SET_POWERED(0)` when `!info.powered()` to defeat Linux 7.3.7's 2 s
+///    post-`HCI_SETUP` `HCI_AUTO_OFF` wedge in `hci_core.c:914-921`) before `SET_PUBLIC_ADDRESS`.
 pub fn ensure_public_address(
     transport: &mut dyn MgmtTransport,
     index: u16,
@@ -700,6 +701,15 @@ pub fn ensure_public_address(
             }
             if info.powered() {
                 let _ = send_mode_cmd(transport, index, MGMT_OP_SET_POWERED, false, deadline)?;
+            } else {
+                // Linux 7.3.7 2 s post-`HCI_SETUP` `HCI_AUTO_OFF` trap (`hci_core.h:1992` +
+                // `hci_core.c:914-921`): while `HCI_UP && HCI_AUTO_OFF`, `READ_INFO` reports
+                // `powered == false` and `set_public_address()` returns SUCCESS, but `hci_power_on()`
+                // returns early without calling `set_bdaddr()`, clearing `HCI_CONFIG`, or emitting
+                // `MGMT_EV_INDEX_ADDED`. Proactively toggle power on -> off first to cancel
+                // `HCI_AUTO_OFF` and close `hci0` cleanly before `SET_PUBLIC_ADDRESS`.
+                let _ = send_mode_cmd(transport, index, MGMT_OP_SET_POWERED, true, deadline)?;
+                let _ = send_mode_cmd(transport, index, MGMT_OP_SET_POWERED, false, deadline)?;
             }
         }
         ControllerProbe::Unconfigured { .. } => {}
@@ -711,9 +721,8 @@ pub fn ensure_public_address(
     let wire = target.to_wire_le();
     let mut set_rsp = transact(transport, index, MGMT_OP_SET_PUBLIC_ADDRESS, &wire, deadline)?;
 
-    // Linux 7.3.7 `set_public_address()` returns REJECTED while `hdev_is_powered(hdev)` is true
-    // (including the 2 s post-`HCI_SETUP` `HCI_AUTO_OFF` window). Cancel `HCI_AUTO_OFF` by
-    // asserting power on -> power off, then retry once.
+    // Defense-in-depth for concurrent power-on races between `READ_INFO` and `SET_PUBLIC_ADDRESS`:
+    // if another task powered `hdev` on in the meantime, `set_public_address()` returns REJECTED.
     if set_rsp.status == MGMT_STATUS_REJECTED {
         let _ = transact(transport, index, MGMT_OP_SET_POWERED, &[1], deadline)?;
         let off_rsp = transact(transport, index, MGMT_OP_SET_POWERED, &[0], deadline)?;

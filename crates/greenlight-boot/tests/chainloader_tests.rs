@@ -4161,8 +4161,8 @@ fn bt_mgmt_unconfigured_auto_off_settings_and_timeout_state_machine() {
     );
     assert_eq!(t2.sent[2].2, target.to_wire_le());
 
-    // 3. HCI_AUTO_OFF 2s window (SET_PUBLIC_ADDRESS returns REJECTED 0x0b) -> SET_POWERED(1) ->
-    //    SET_POWERED(0) -> retry SET_PUBLIC_ADDRESS -> confirm READ_INFO!
+    // 3a. Configured + !info.powered() + mismatched addr (Linux 7.3.7 2 s HCI_AUTO_OFF trap):
+    //     MUST proactively send SET_POWERED(1) -> SET_POWERED(0) BEFORE SET_PUBLIC_ADDRESS!
     let mut t3 = MockMgmtTransport::default();
     t3.push_cmd_complete(
         0,
@@ -4170,7 +4170,6 @@ fn bt_mgmt_unconfigured_auto_off_settings_and_timeout_state_machine() {
         MGMT_STATUS_SUCCESS,
         &MockMgmtTransport::read_info_payload(other, 0x07, 0),
     );
-    t3.push_cmd_status(0, MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_STATUS_REJECTED);
     t3.push_cmd_complete(
         0,
         MGMT_OP_SET_POWERED,
@@ -4188,9 +4187,48 @@ fn bt_mgmt_unconfigured_auto_off_settings_and_timeout_state_machine() {
     let r3 = ensure_public_address(&mut t3, 0, target, timeout).unwrap();
     assert!(r3.changed);
     assert_eq!(
-        t3.sent.iter().map(|c| c.0).collect::<Vec<_>>(),
+        t3.sent.iter().map(|c| (c.0, c.2.clone())).collect::<Vec<_>>(),
+        vec![
+            (MGMT_OP_READ_INFO, vec![]),
+            (MGMT_OP_SET_POWERED, vec![1]),
+            (MGMT_OP_SET_POWERED, vec![0]),
+            (MGMT_OP_SET_PUBLIC_ADDRESS, target.to_wire_le().to_vec()),
+            (MGMT_OP_READ_INFO, vec![]),
+        ]
+    );
+
+    // 3b. Configured + powered + mismatched addr -> single SET_POWERED(0); also test defense-in-depth
+    //     REJECTED retry if another process concurrently powered hci0 back on before SET_PUBLIC_ADDRESS!
+    let mut t3b = MockMgmtTransport::default();
+    t3b.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(other, 0x07, MGMT_SETTING_POWERED),
+    );
+    t3b.push_cmd_complete(0, MGMT_OP_SET_POWERED, MGMT_STATUS_SUCCESS, &0u32.to_le_bytes());
+    t3b.push_cmd_status(0, MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_STATUS_REJECTED);
+    t3b.push_cmd_complete(
+        0,
+        MGMT_OP_SET_POWERED,
+        MGMT_STATUS_SUCCESS,
+        &MGMT_SETTING_POWERED.to_le_bytes(),
+    );
+    t3b.push_cmd_complete(0, MGMT_OP_SET_POWERED, MGMT_STATUS_SUCCESS, &0u32.to_le_bytes());
+    t3b.push_cmd_complete(0, MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_STATUS_SUCCESS, &0u32.to_le_bytes());
+    t3b.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(target, 0x07, 0),
+    );
+    let r3b = ensure_public_address(&mut t3b, 0, target, timeout).unwrap();
+    assert!(r3b.changed);
+    assert_eq!(
+        t3b.sent.iter().map(|c| c.0).collect::<Vec<_>>(),
         vec![
             MGMT_OP_READ_INFO,
+            MGMT_OP_SET_POWERED,
             MGMT_OP_SET_PUBLIC_ADDRESS,
             MGMT_OP_SET_POWERED,
             MGMT_OP_SET_POWERED,
@@ -4271,6 +4309,13 @@ fn bt_mgmt_unconfigured_auto_off_settings_and_timeout_state_machine() {
         MGMT_STATUS_SUCCESS,
         &MockMgmtTransport::read_info_payload(other, 0x07, 0),
     );
+    t6.push_cmd_complete(
+        0,
+        MGMT_OP_SET_POWERED,
+        MGMT_STATUS_SUCCESS,
+        &MGMT_SETTING_POWERED.to_le_bytes(),
+    );
+    t6.push_cmd_complete(0, MGMT_OP_SET_POWERED, MGMT_STATUS_SUCCESS, &0u32.to_le_bytes());
     t6.push_cmd_complete(0, MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_STATUS_SUCCESS, &0u32.to_le_bytes());
     t6.push_cmd_complete(
         0,
