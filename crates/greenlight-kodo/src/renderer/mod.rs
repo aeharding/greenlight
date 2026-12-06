@@ -42,8 +42,21 @@ const BLUR_C_W: GLsizei = 50;
 const BLUR_C_H: GLsizei = 30;
 
 const MAX_RIBBON_VERTS: usize = 65_536;
-const MAX_TEXT_GLYPHS: usize = 1_365;
+const MAX_TEXT_GLYPHS: usize = 2_048;
 const MAX_TEXT_VERTS: usize = MAX_TEXT_GLYPHS * 6;
+/// Guaranteed per-frame MSDF glyph headroom reserved for TBT guidance, scale bar, ETA, Top Bar,
+/// Volume overlay, and SSP/Reboot Confirm Overlays so dense vector map packs can never starve HUD
+/// text or emit partial halo-only labels (`#24` P1-1).
+const MAP_HUD_TEXT_GLYPH_RESERVE: usize = 384;
+
+#[inline]
+fn map_label_fits_glyph_budget(used_glyphs: usize, text: &str, passes: usize) -> bool {
+    let needed = text.chars().count().max(1).saturating_mul(passes);
+    used_glyphs
+        .saturating_add(needed)
+        .saturating_add(MAP_HUD_TEXT_GLYPH_RESERVE)
+        <= MAX_TEXT_GLYPHS
+}
 
 /// Flat orthographic 800x480 column-major `mat4` (top-left origin `(0, 0)` -> `(-1, +1)`).
 pub const ORTHO_800X480: [f32; 16] = [
@@ -2924,6 +2937,12 @@ impl KodoRenderer {
                     if overlaps {
                         continue;
                     }
+                    // Atomic 5-pass (4 halo + 1 fg) glyph budget guard: never starve TBT/Top Bar/
+                    // Confirm Overlay text and never emit partial halo-only map labels (#24 P1-1).
+                    let used_glyphs = (self.vbo_text_cursor + self.text.vertices().len()) / 6;
+                    if !map_label_fits_glyph_budget(used_glyphs, text, 5) {
+                        continue;
+                    }
                     placed_boxes[placed_count] = (x0, y0, x1, y1);
                     placed_count += 1;
 
@@ -4479,5 +4498,98 @@ mod tests {
         }
         assert!(batch.vertices().len() > 100);
         assert!(batch.vertices().len() <= MAX_RIBBON_VERTS);
+    }
+
+    #[test]
+    fn map_label_glyph_budget_preserves_hud_headroom_and_prevents_partial_halo() {
+        use crate::msdf::{FontWeight, MsdfAtlas, TextAlign, TextBatcher};
+
+        let atlas = MsdfAtlas::builtin();
+        let mut batch = TextBatcher::new(atlas, MAX_TEXT_GLYPHS);
+        let shadow = [0.0, 0.0, 0.0, 0.90];
+        let fg = [0.85, 0.90, 0.95, 0.90];
+
+        // Simulate a heavy Settings/FM -> Maps crossfade where prior passes already consumed
+        // 600 glyphs (3_600 verts) of the shared per-frame vbo_text_cursor, followed by 32 dense
+        // 22-character OSM street labels.
+        let prior_vbo_verts = 600 * 6;
+        let mut labels_emitted = 0usize;
+        for i in 0..32 {
+            let label = format!("W Washington Ave #{i:02}");
+            let used_glyphs = (prior_vbo_verts + batch.vertices().len()) / 6;
+            if !map_label_fits_glyph_budget(used_glyphs, &label, 5) {
+                continue;
+            }
+            let before_verts = batch.vertices().len();
+            for &(ox, oy) in &[(-1.2, -1.0), (1.2, -1.0), (-1.2, 1.3), (1.3, 1.3)] {
+                batch.push_truncated(
+                    &label,
+                    220.0,
+                    200.0 + ox,
+                    200.0 + oy,
+                    FontWeight::Regular,
+                    18.0,
+                    TextAlign::Center,
+                    shadow,
+                );
+            }
+            batch.push_truncated(
+                &label,
+                220.0,
+                200.0,
+                200.0,
+                FontWeight::Regular,
+                18.0,
+                TextAlign::Center,
+                fg,
+            );
+            let added_glyphs = (batch.vertices().len() - before_verts) / 6;
+            // Every admitted label MUST emit all 5 passes completely (zero partial halo-only labels!)
+            assert_eq!(
+                added_glyphs % 5,
+                0,
+                "label '{label}' was truncated mid-halo (added_glyphs={added_glyphs})"
+            );
+            assert!(added_glyphs > 0);
+            labels_emitted += 1;
+        }
+        assert!(labels_emitted >= 8, "should still admit primary labels cleanly");
+        assert!(labels_emitted < 32, "dense 32-label burst must hit reserve guard");
+
+        let total_used_after_maps = (prior_vbo_verts + batch.vertices().len()) / 6;
+        assert!(
+            MAX_TEXT_GLYPHS - total_used_after_maps >= MAP_HUD_TEXT_GLYPH_RESERVE,
+            "HUD glyph reserve breached: remaining={} < {}",
+            MAX_TEXT_GLYPHS - total_used_after_maps,
+            MAP_HUD_TEXT_GLYPH_RESERVE
+        );
+
+        // Verify full TBT maneuver + ETA + scale bar + Top Bar + SSP 6-digit Confirm Overlay text
+        // fits completely inside the preserved HUD reserve with zero dropped glyphs!
+        let hud_before = batch.vertices().len();
+        for hud_line in [
+            "500 ft",
+            "E Washington Ave",
+            "4 min · 1.2 mi",
+            "0.2 mi",
+            "10:14",
+            "Pair iPhone?",
+            "482  913",
+            "Cancel",
+            "Pair",
+        ] {
+            batch.push_text(
+                hud_line,
+                400.0,
+                200.0,
+                FontWeight::Medium,
+                24.0,
+                TextAlign::Center,
+                fg,
+            );
+        }
+        let hud_glyphs = (batch.vertices().len() - hud_before) / 6;
+        assert!(hud_glyphs < MAP_HUD_TEXT_GLYPH_RESERVE);
+        assert!((prior_vbo_verts + batch.vertices().len()) / 6 <= MAX_TEXT_GLYPHS);
     }
 }
