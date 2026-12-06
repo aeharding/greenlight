@@ -960,10 +960,36 @@ pub mod linux {
             max_duration: Duration,
             handle_shutdown: bool,
             telemetry: Option<&VipLiveTelemetry>,
-            mut on_input: F,
+            on_input: F,
         ) -> Result<(), HalError>
         where
             F: FnMut(&InputEvent) -> bool,
+        {
+            self.run_keepalive_with_event_hooks(
+                state,
+                max_duration,
+                handle_shutdown,
+                telemetry,
+                on_input,
+                |_| {},
+            )
+        }
+
+        /// Run the live VIP keepalive loop while forwarding both input events AND `PowerEvent`s
+        /// (`AccChanged`, `ShutdownRequested`) immediately on the VIP edge (so callers can trigger
+        /// non-blocking `<= 250 ms` `GL_DATA` quiesce well inside the 0.41 s USB/SD power-cut window).
+        pub fn run_keepalive_with_event_hooks<FInput, FPower>(
+            &mut self,
+            state: &mut VipLinkState,
+            max_duration: Duration,
+            handle_shutdown: bool,
+            telemetry: Option<&VipLiveTelemetry>,
+            mut on_input: FInput,
+            mut on_power: FPower,
+        ) -> Result<(), HalError>
+        where
+            FInput: FnMut(&InputEvent) -> bool,
+            FPower: FnMut(&PowerEvent),
         {
             use std::sync::atomic::Ordering;
             state.enqueue_startup_handshake();
@@ -1065,6 +1091,9 @@ pub mod linux {
                                 {
                                     q.push_back(inp.clone());
                                 }
+                            }
+                            CarEvent::Power(pe) => {
+                                on_power(pe);
                             }
                             _ => {}
                         }

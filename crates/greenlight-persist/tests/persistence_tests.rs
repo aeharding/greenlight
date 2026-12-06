@@ -284,6 +284,7 @@ fn carplay_pairing_registry_validates_hex_keys_rejects_duplicates_and_normalizes
         accessory_id: Some("AA:BB:CC:DD:EE:FF".into()),
         accessory_ltsk_hex: Some("AB".repeat(32)),
         accessory_ltpk_hex: Some("CD".repeat(32)),
+        wifi_wpa2_passphrase: None,
         controllers: Vec::new(),
     };
     assert!(reg.validate().is_ok());
@@ -447,10 +448,15 @@ fn p1_1_debug_redacts_secrets_and_zeroize_wipes_buffers() {
         accessory_id: Some("AA:BB:CC:DD:EE:FF".into()),
         accessory_ltsk_hex: Some(ltsk.clone()),
         accessory_ltpk_hex: Some("11".repeat(32)),
+        wifi_wpa2_passphrase: Some("PerCarSecretPsk99".into()),
         controllers: Vec::new(),
     };
     let dbg = format!("{reg:?}");
     assert!(!dbg.contains(&ltsk), "LTSK leaked in Debug: {dbg}");
+    assert!(
+        !dbg.contains("PerCarSecretPsk99"),
+        "Wi-Fi PSK leaked in Debug: {dbg}"
+    );
     assert!(dbg.contains("<redacted>"));
 
     let secret_b64 = b64_encode(b"TOP-SECRET-BLUEZ-LINK-KEY");
@@ -505,6 +511,7 @@ fn p1_2_semantic_validation_errors_recover_from_bak_and_vault_checks_metadata_an
         accessory_id: Some("11:22:33:44:55:66".into()),
         accessory_ltsk_hex: Some("not-64-hex".into()),
         accessory_ltpk_hex: None,
+        wifi_wpa2_passphrase: None,
         controllers: Vec::new(),
     };
     save_double_buffered(
@@ -1909,6 +1916,121 @@ fn cli_end_to_end_status_sync_restore_settings_ro_and_quiesce() {
         .unwrap();
     assert!(q.status.success());
     assert!(String::from_utf8_lossy(&q.stdout).contains("within_410ms=true"));
+
+    // 6. wifi-psk --out writes 0600 CSPRNG passphrase, persists across runs, and never leaks PSK to stdout
+    let psk_out = data.path().join("run-wifi-psk");
+    let w1 = Command::new(bin)
+        .args([
+            "wifi-psk",
+            "--data-dir",
+            data.path().to_str().unwrap(),
+            "--explicit-dir",
+            "--out",
+            psk_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(w1.status.success(), "wifi-psk failed: {:?}", String::from_utf8_lossy(&w1.stderr));
+    let psk1 = fs::read_to_string(&psk_out).unwrap();
+    assert_ne!(psk1, "greenlight2026");
+    assert!(greenlight_persist::validate_wpa2_passphrase(&psk1).is_ok());
+    let w1_stdout = String::from_utf8_lossy(&w1.stdout);
+    assert!(w1_stdout.contains("WIFI_PSK_OK"));
+    assert!(!w1_stdout.contains(&psk1), "PSK must never be printed to stdout when --out is used!");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&psk_out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Re-running wifi-psk returns the EXACT same persisted per-car passphrase
+    let psk_out2 = data.path().join("run-wifi-psk-2");
+    let w2 = Command::new(bin)
+        .args([
+            "wifi-psk",
+            "--data-dir",
+            data.path().to_str().unwrap(),
+            "--explicit-dir",
+            "--out",
+            psk_out2.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(w2.status.success());
+    assert_eq!(fs::read_to_string(&psk_out2).unwrap(), psk1);
+}
+
+#[test]
+fn issue27_display_settings_timezone_wpa2_psk_and_pending_quiesce_resume() {
+    use greenlight_persist::{
+        DEFAULT_TIMEZONE, IlluminationMode, PendingQuiesceState, generate_wpa2_passphrase,
+        sanitize_timezone, spawn_quiesce_mounted_only_with_pending, validate_wpa2_passphrase,
+    };
+
+    // Timezone sanitization blocks injection & control characters
+    assert_eq!(sanitize_timezone("America/Chicago"), "America/Chicago");
+    assert_eq!(sanitize_timezone("CST6CDT,M3.2.0,M11.1.0"), "CST6CDT,M3.2.0,M11.1.0");
+    assert_eq!(sanitize_timezone("bad; rm -rf /"), DEFAULT_TIMEZONE);
+    assert_eq!(sanitize_timezone("UTC\nFOO=bar"), DEFAULT_TIMEZONE);
+    assert_eq!(sanitize_timezone(""), DEFAULT_TIMEZONE);
+
+    // WPA2 passphrase validation rejects hostapd.conf newline/space injection and invalid lengths
+    assert!(validate_wpa2_passphrase("short").is_err());
+    assert!(validate_wpa2_passphrase(&"a".repeat(64)).is_err());
+    assert!(validate_wpa2_passphrase("goodpass\nssid=evil").is_err());
+    assert!(validate_wpa2_passphrase("has space 123").is_err());
+    let psk_a = generate_wpa2_passphrase().unwrap();
+    let psk_b = generate_wpa2_passphrase().unwrap();
+    assert_ne!(psk_a, psk_b, "CSPRNG passphrases must be unique per car");
+    assert_ne!(psk_a, "greenlight2026");
+
+    // Legacy v1 DisplaySettings JSON missing new fields deserializes cleanly with safe defaults
+    let legacy_json = r#"{"day_brightness":4000,"night_brightness":1200}"#;
+    let ds: greenlight_persist::DisplaySettings = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(ds.illumination_mode, IlluminationMode::Auto);
+    assert!(ds.reverse_guides);
+    assert!(!ds.time_format_24h);
+    assert_eq!(ds.timezone, DEFAULT_TIMEZONE);
+
+    // PendingQuiesceState flushes dirty settings on isolated worker + mark_externally_quiesced -> resume_writable
+    let dir = TempDir::new("issue27-pending-quiesce");
+    let mut mgr = PersistManager::open(
+        PersistConfig::for_explicit_dir(dir.path()),
+        Box::new(MockStoragePlatform::default()),
+    );
+    let mut dirty = UserSettings::default();
+    dirty.display.illumination_mode = IlluminationMode::Day;
+    dirty.display.reverse_guides = false;
+    dirty.display.time_format_24h = true;
+    dirty.display.timezone = "PST8PDT,M3.2.0,M11.1.0".into();
+    let task = spawn_quiesce_mounted_only_with_pending(
+        PersistConfig::for_explicit_dir(dir.path()),
+        Box::new(MockStoragePlatform::default()),
+        DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+        PendingQuiesceState {
+            settings: Some((dirty.clone(), mgr.settings_generation())),
+            pairings: None,
+        },
+    )
+    .unwrap();
+    let rep = task.wait_timeout(Duration::from_secs(2)).unwrap();
+    assert!(rep.flushed_settings);
+    assert!(rep.within_power_cut_window);
+    mgr.mark_externally_quiesced(&rep);
+    assert_eq!(mgr.quiesce_state(), QuiesceState::ReadOnlyQuiesced);
+    mgr.resume_writable().unwrap();
+    assert_eq!(mgr.quiesce_state(), QuiesceState::Active);
+
+    // Reopen and verify pending dirty settings survived the ACC-OFF quiesce!
+    let reopened = PersistManager::open(
+        PersistConfig::for_explicit_dir(dir.path()),
+        Box::new(MockStoragePlatform::default()),
+    );
+    assert_eq!(reopened.settings().display.illumination_mode, IlluminationMode::Day);
+    assert!(!reopened.settings().display.reverse_guides);
+    assert!(reopened.settings().display.time_format_24h);
+    assert_eq!(reopened.settings().display.timezone, "PST8PDT,M3.2.0,M11.1.0");
 }
 
 #[cfg(target_os = "linux")]

@@ -16,6 +16,7 @@ greenlight-compositor.workspace = true
 greenlight-kodo.workspace = true
 greenlight-carplay.workspace = true
 greenlight-media.workspace = true
+greenlight-persist.workspace = true
 greenlight-recorder.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -19,6 +19,7 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use crate::persistence::PersistRuntime;
 use greenlight_carplay::modes::ResourceTransfer;
 use greenlight_carplay::{
     encode_nmea_bundle, BenchLocationFeed, BorrowReason, ButtonRouter, ButtonRouterConfig,
@@ -30,7 +31,8 @@ use greenlight_carplay::{
 };
 use greenlight_hal::{
     AudioStream as HalAudioStream, AutoScreenOffTimeout, BacklightState, CarCommand, CarKey,
-    DisplayCommand, HalError, HudCommand, TunerBand, VehicleEvent,
+    DisplayCommand, HalError, HudCommand, TunerBand, TunerPreset, VehicleEvent, VehicleSettingKey,
+    VehicleSettingValue,
 };
 use greenlight_hal_mazda_gen1::audio::{AudioDspRouter, AudioHardware, VOLUME_MAX};
 use greenlight_hal_mazda_gen1::backlight::{
@@ -41,10 +43,18 @@ use greenlight_hal_mazda_gen1::vip::{VipMessage, MSG_MIC_PWR_EN};
 use greenlight_kodo::state::{
     AudioSource, AudioStream as KodoAudioStream, HardKey, KodoAction, KodoEngine, KodoInput,
     Screen, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION, DISPLAY_ROW_NIGHT_TRIM,
-    DISPLAY_ROW_WAKE_FOR_NAV, VEHICLE_ROW_COMMANDER_HOME,
+    DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_WAKE_FOR_NAV, SYSTEM_ROW_REVERSE_GUIDES,
+    VEHICLE_ROW_COMMANDER_HOME,
+};
+use greenlight_persist::{
+    AudioSource as PersistAudioSource, AutoScreenOff, DEFAULT_TIMEZONE, FavoritesAction,
+    HomeButtonMode, IlluminationMode, PairedController, ScreenOffGate, UserSettings,
+    sanitize_timezone,
 };
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Mechanical switch debounce window for Commander/SWC presses (40 ms).
 pub const BUTTON_DEBOUNCE_MS: u64 = 40;
@@ -196,6 +206,10 @@ pub struct DaemonSubsystems<A: AudioHardware, B: BacklightSink> {
     pub call_timer: CallTimerTracker,
     pub oem_icons: Option<OemIconSet>,
 
+    persist: Option<Arc<PersistRuntime>>,
+    hydrating: bool,
+    timezone: String,
+
     nav_wake_threshold_m: u32,
     ac_home_release_at_ms: Option<u64>,
     last_key_press_ms: Option<(CarKey, u64)>,
@@ -254,6 +268,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             night_sync: NightModeSync::new(false),
             call_timer: CallTimerTracker::new(),
             oem_icons,
+            persist: None,
+            hydrating: false,
+            timezone: DEFAULT_TIMEZONE.to_string(),
             nav_wake_threshold_m: DEFAULT_NAV_WAKE_THRESHOLD_M,
             ac_home_release_at_ms: None,
             last_key_press_ms: None,
@@ -299,6 +316,207 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     #[cfg(test)]
     pub fn bench_gps_enabled(&self) -> bool {
         self.bench_gps_feed.is_some()
+    }
+
+    /// Attach a background [`PersistRuntime`] (Issue #27) so settings, tuner presets, debounced
+    /// volumes, CarPlay/Bluetooth pairings, and ACC-OFF quiesce are persisted atomically on `GL_DATA`.
+    pub fn with_persistence(mut self, persist: Arc<PersistRuntime>) -> Self {
+        self.persist = Some(persist);
+        self
+    }
+
+    pub fn timezone(&self) -> &str {
+        &self.timezone
+    }
+
+    /// Hydrate `DaemonSubsystems` and `KodoEngine` from persisted [`UserSettings`] at startup
+    /// (or after late `GL_DATA` mount) without triggering spurious write-backs to disk (#27).
+    pub fn hydrate_from_settings(
+        &mut self,
+        settings: &UserSettings,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        self.hydrating = true;
+
+        // 1. Display backlight config (day/night brightness, Night Trim, ramp, gate, wake-for-nav)
+        let mut bl_cfg = self.backlight.config();
+        bl_cfg.day_brightness = settings.display.day_brightness;
+        bl_cfg.night_brightness = settings.display.effective_night_brightness();
+        bl_cfg.allow_in_daylight = settings.display.auto_screen_off_gate == ScreenOffGate::Always;
+        bl_cfg.wake_for_nav = settings.display.wake_for_nav_guidance;
+        bl_cfg.fade_out_ms = u64::from(settings.display.backlight_ramp_ms);
+        bl_cfg.auto_screen_off = auto_screen_off_to_hal(settings.display.auto_screen_off);
+        let _ = self.backlight.set_config(bl_cfg, now_ms);
+
+        // Night Trim slider (-2..=2, each step = 350 LVDS units)
+        let trim_step = (i32::from(settings.display.night_trim_offset) / 350).clamp(-2, 2);
+        engine.set_setting_slider_silent(2, DISPLAY_ROW_NIGHT_TRIM, trim_step);
+
+        // Illumination override (Auto / Night / Day)
+        let night_override = match settings.display.illumination_mode {
+            IlluminationMode::Auto => NightModeOverride::AutoCarSync,
+            IlluminationMode::Night => NightModeOverride::ForceNight,
+            IlluminationMode::Day => NightModeOverride::ForceDay,
+        };
+        self.set_night_override_pref(night_override, now_ms, engine, now_s);
+
+        // Auto Screen-Off & Wake for Nav
+        self.set_auto_screen_off_pref(
+            auto_screen_off_to_hal(settings.display.auto_screen_off),
+            now_ms,
+            engine,
+        );
+        self.set_wake_for_nav_pref(settings.display.wake_for_nav_guidance, now_ms, engine);
+
+        // Reverse Guides, Time Format (12h/24h), Timezone
+        engine.set_setting_toggle_silent(
+            4,
+            SYSTEM_ROW_REVERSE_GUIDES,
+            settings.display.reverse_guides,
+        );
+        engine.set_setting_cycle_silent(
+            2,
+            DISPLAY_ROW_TIME_FORMAT,
+            usize::from(settings.display.time_format_24h),
+        );
+        self.timezone = sanitize_timezone(&settings.display.timezone);
+
+        // 2. Commander Home & Favorites mapping (explicit GREENLIGHT_HOME_MODE env still wins if set)
+        let env_home_override = std::env::var("GREENLIGHT_HOME_MODE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_some();
+        if !env_home_override {
+            let home_map = match settings.commander.home_button_mode {
+                HomeButtonMode::StockMazda => CommanderHomeMapping::StockMazda,
+                HomeButtonMode::ShortGreenlight => CommanderHomeMapping::ShortExitsToGreenlight,
+            };
+            let fav_map = match settings.commander.favorites_action {
+                FavoritesAction::ToggleCarPlayHome => FavoritesMapping::ToggleCarPlayGreenlight,
+                FavoritesAction::NativeFavorites
+                | FavoritesAction::ToggleScreenOff
+                | FavoritesAction::BookmarkFlightRecorder => FavoritesMapping::NativeFavorites,
+            };
+            let mut btn_cfg = self.buttons.config();
+            btn_cfg.long_press_ms = u64::from(settings.commander.long_press_ms);
+            self.buttons.set_config(btn_cfg);
+            self.set_commander_mapping_pref(home_map, fav_map, engine);
+        }
+
+        // 3. Vehicle preferences (HUD Height, Walk-Away Lock, 3-Blink Signal, Headlight Sensitivity)
+        if let Some(VehicleSettingValue::Int(h)) = settings.vehicle.get(VehicleSettingKey::HudHeight)
+        {
+            engine.set_setting_slider_silent(1, 0, *h);
+        }
+        if let Some(VehicleSettingValue::Bool(on)) =
+            settings.vehicle.get(VehicleSettingKey::WalkAwayLock)
+        {
+            engine.set_setting_toggle_silent(1, 2, *on);
+        }
+        if let Some(VehicleSettingValue::Bool(on)) =
+            settings.vehicle.get(VehicleSettingKey::ThreeBlinkTurnSignal)
+        {
+            engine.set_setting_toggle_silent(1, 4, *on);
+        }
+        if let Some(VehicleSettingValue::Int(sens)) =
+            settings.vehicle.get(VehicleSettingKey::AutoHeadlightSensitivity)
+        {
+            engine.set_setting_cycle_silent(1, 6, (*sens).clamp(0, 2) as usize);
+        }
+
+        // 4. FM/AM Tuner presets & last tuned frequency
+        for p in &settings.tuner.presets {
+            self.tuner.save_preset(
+                usize::from(p.slot),
+                TunerPreset {
+                    band: p.band,
+                    freq_khz: p.freq_khz,
+                    label: p.label.clone(),
+                },
+            );
+        }
+        let _ = self
+            .tuner
+            .tune(settings.tuner.active_band, settings.tuner.last_freq_khz);
+        if settings.tuner.active_band == TunerBand::Fm {
+            engine.set_tuned_freq_silent(settings.tuner.last_freq_khz);
+        }
+
+        // 5. Audio volumes, mute, and last native audio source (silent: no volume overlay flash at boot!)
+        let _ = self
+            .audio
+            .set_stream_volume(HalAudioStream::Media, settings.audio.media_volume, now_ms);
+        let _ = self.audio.set_stream_volume(
+            HalAudioStream::Navigation,
+            settings.audio.nav_volume,
+            now_ms,
+        );
+        let _ = self
+            .audio
+            .set_stream_volume(HalAudioStream::Voice, settings.audio.voice_volume, now_ms);
+        let _ = self.audio.set_stream_volume(
+            HalAudioStream::Telephony,
+            settings.audio.voice_volume,
+            now_ms,
+        );
+        let _ = self.audio.set_music_mute(settings.audio.muted, now_ms);
+
+        engine.handle_input(
+            KodoInput::AudioVolumeSync {
+                stream: KodoAudioStream::Nav,
+                level: mazda_vol_to_kodo(settings.audio.nav_volume, true),
+                muted: false,
+                show_overlay: false,
+            },
+            now_s,
+        );
+        engine.handle_input(
+            KodoInput::AudioVolumeSync {
+                stream: KodoAudioStream::Phone,
+                level: mazda_vol_to_kodo(settings.audio.voice_volume, true),
+                muted: false,
+                show_overlay: false,
+            },
+            now_s,
+        );
+        engine.handle_input(
+            KodoInput::AudioVolumeSync {
+                stream: KodoAudioStream::Music,
+                level: mazda_vol_to_kodo(settings.audio.media_volume, false),
+                muted: settings.audio.muted,
+                show_overlay: false,
+            },
+            now_s,
+        );
+        match settings.audio.last_source {
+            PersistAudioSource::UsbMedia => engine.set_audio_source_silent(AudioSource::Usb),
+            PersistAudioSource::FmRadio | PersistAudioSource::CarPlay => {
+                engine.set_audio_source_silent(AudioSource::Fm);
+            }
+        }
+
+        self.hydrating = false;
+    }
+
+    fn persist_audio_volumes_debounced(&self, now_ms: u64) {
+        if self.hydrating {
+            return;
+        }
+        let Some(ref p) = self.persist else {
+            return;
+        };
+        let media = self.audio.stream_volume(HalAudioStream::Media);
+        let nav = self.audio.stream_volume(HalAudioStream::Navigation);
+        let voice = self.audio.stream_volume(HalAudioStream::Telephony);
+        let muted = self.audio.state(now_ms).music_muted;
+        p.mutate_settings_debounced(move |s| {
+            s.audio.media_volume = media;
+            s.audio.nav_volume = nav;
+            s.audio.voice_volume = voice;
+            s.audio.muted = muted;
+        });
     }
 
     /// Initialize codec routing once at startup.
@@ -622,6 +840,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             eprintln!("GREENLIGHT_AUDIO_VOL_WARN: {e}");
         }
         self.sync_audio_to_kodo(now_ms, true, engine, now_s);
+        self.persist_audio_volumes_debounced(now_ms);
     }
 
     /// Handle physical Mute button (`CarKey::Mute`) via `AudioDspRouter` (Music-only Mute!).
@@ -636,6 +855,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             eprintln!("GREENLIGHT_AUDIO_MUTE_WARN: {e}");
         }
         self.sync_audio_to_kodo(now_ms, true, engine, now_s);
+        self.persist_audio_volumes_debounced(now_ms);
     }
 
     /// Handle a physical Mazda Commander / SWC button press/release edge (#1, #2, #9, #10).
@@ -884,6 +1104,13 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                     .take_resource(ResourceKind::Screen, Entity::Controller);
                 self.apply_mode_effects(&effects, now_ms, engine, now_s);
                 self.push_directive(DaemonDirective::StopNativeUsbAudio);
+                if !self.hydrating
+                    && let Some(ref p) = self.persist
+                {
+                    p.mutate_settings_immediate(|s| {
+                        s.audio.last_source = PersistAudioSource::CarPlay;
+                    });
+                }
                 if self.modes.carplay_connected() {
                     self.push_directive(DaemonDirective::SendLegacyKeyframe);
                     self.push_continuity(ContinuityCommand::RequestKeyframe);
@@ -907,10 +1134,29 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 if self.bench_rds_sim.is_some() {
                     self.last_sim_rds_ms = 0;
                 }
+                if !self.hydrating
+                    && let Some(ref p) = self.persist
+                {
+                    p.mutate_settings_debounced(move |s| {
+                        s.tuner.active_band = TunerBand::Fm;
+                        s.tuner.last_freq_khz = freq_khz;
+                    });
+                }
             }
             KodoAction::SetAudioSource(src) => {
                 if src == AudioSource::Fm {
                     self.push_directive(DaemonDirective::StopNativeUsbAudio);
+                }
+                if !self.hydrating
+                    && let Some(ref p) = self.persist
+                {
+                    let persist_src = match src {
+                        AudioSource::Fm => PersistAudioSource::FmRadio,
+                        AudioSource::Usb => PersistAudioSource::UsbMedia,
+                    };
+                    p.mutate_settings_immediate(move |s| {
+                        s.audio.last_source = persist_src;
+                    });
                 }
                 // User starting native FM/USB takes permanent MainAudio ownership (#2)
                 let effects = self
@@ -934,11 +1180,25 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 let _ = self.audio.set_stream_volume(hal_stream, mazda_level, now_ms);
                 if hal_stream == HalAudioStream::Media {
                     let _ = self.audio.set_music_mute(muted, now_ms);
+                } else if hal_stream == HalAudioStream::Telephony {
+                    let _ = self
+                        .audio
+                        .set_stream_volume(HalAudioStream::Voice, mazda_level, now_ms);
                 }
+                self.persist_audio_volumes_debounced(now_ms);
             }
             KodoAction::SetNightTrim(trim) => {
                 let night_level = (1200 + (trim as i32) * 350).clamp(350, 2600) as u16;
                 let _ = self.backlight.set_night_brightness(night_level, now_ms);
+                if !self.hydrating
+                    && let Some(ref p) = self.persist
+                {
+                    let trim_offset = (i16::from(trim) * 350).clamp(-1000, 1000);
+                    p.mutate_settings_debounced(move |s| {
+                        s.display.night_brightness = 1200;
+                        s.display.night_trim_offset = trim_offset;
+                    });
+                }
             }
             KodoAction::SettingChanged {
                 cat_idx: 2,
@@ -946,10 +1206,22 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 value,
             } => match row_idx {
                 DISPLAY_ROW_ILLUMINATION => {
-                    let (bl_override, cp_override) = match value {
-                        1 => (Some(true), NightModeOverride::ForceNight),
-                        2 => (Some(false), NightModeOverride::ForceDay),
-                        _ => (None, NightModeOverride::AutoCarSync),
+                    let (bl_override, cp_override, persist_mode) = match value {
+                        1 => (
+                            Some(true),
+                            NightModeOverride::ForceNight,
+                            IlluminationMode::Night,
+                        ),
+                        2 => (
+                            Some(false),
+                            NightModeOverride::ForceDay,
+                            IlluminationMode::Day,
+                        ),
+                        _ => (
+                            None,
+                            NightModeOverride::AutoCarSync,
+                            IlluminationMode::Auto,
+                        ),
                     };
                     let _ = self.backlight.set_manual_night_override(bl_override, now_ms);
                     if let Some(cmd) = self.night_sync.set_override(cp_override)
@@ -957,56 +1229,157 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                     {
                         self.push_continuity(cmd);
                     }
+                    if !self.hydrating
+                        && let Some(ref p) = self.persist
+                    {
+                        p.mutate_settings_immediate(move |s| {
+                            s.display.illumination_mode = persist_mode;
+                        });
+                    }
+                }
+                DISPLAY_ROW_TIME_FORMAT => {
+                    let is_24h = value != 0;
+                    if !self.hydrating
+                        && let Some(ref p) = self.persist
+                    {
+                        p.mutate_settings_immediate(move |s| {
+                            s.display.time_format_24h = is_24h;
+                        });
+                    }
                 }
                 DISPLAY_ROW_AUTO_SCREEN_OFF => {
-                    let timeout = match value {
-                        1 => AutoScreenOffTimeout::Sec15,
-                        2 => AutoScreenOffTimeout::Sec30,
-                        3 => AutoScreenOffTimeout::Sec60,
-                        4 => AutoScreenOffTimeout::Sec120,
-                        _ => AutoScreenOffTimeout::Off,
+                    let (timeout, persist_timeout) = match value {
+                        1 => (AutoScreenOffTimeout::Sec15, AutoScreenOff::Sec15),
+                        2 => (AutoScreenOffTimeout::Sec30, AutoScreenOff::Sec30),
+                        3 => (AutoScreenOffTimeout::Sec60, AutoScreenOff::Sec60),
+                        4 => (AutoScreenOffTimeout::Sec120, AutoScreenOff::Sec120),
+                        _ => (AutoScreenOffTimeout::Off, AutoScreenOff::Off),
                     };
                     self.backlight.set_auto_screen_off(timeout, now_ms);
+                    if !self.hydrating
+                        && let Some(ref p) = self.persist
+                    {
+                        p.mutate_settings_immediate(move |s| {
+                            s.display.auto_screen_off = persist_timeout;
+                        });
+                    }
                     println!("GREENLIGHT_NIGHT_SCREEN_OFF: {timeout:?}");
                 }
                 DISPLAY_ROW_WAKE_FOR_NAV => {
                     let mut cfg = self.backlight.config();
                     cfg.wake_for_nav = value != 0;
                     let _ = self.backlight.set_config(cfg, now_ms);
+                    if !self.hydrating
+                        && let Some(ref p) = self.persist
+                    {
+                        let enabled = cfg.wake_for_nav;
+                        p.mutate_settings_immediate(move |s| {
+                            s.display.wake_for_nav_guidance = enabled;
+                        });
+                    }
                     println!("GREENLIGHT_WAKE_FOR_NAV: {}", cfg.wake_for_nav);
                 }
                 DISPLAY_ROW_NIGHT_TRIM => {}
                 _ => {}
             },
             KodoAction::SettingChanged {
+                cat_idx: 4,
+                row_idx: SYSTEM_ROW_REVERSE_GUIDES,
+                value,
+            } => {
+                let on = value != 0;
+                if !self.hydrating
+                    && let Some(ref p) = self.persist
+                {
+                    p.mutate_settings_immediate(move |s| {
+                        s.display.reverse_guides = on;
+                    });
+                }
+            }
+            KodoAction::SettingChanged {
                 cat_idx: 1,
                 row_idx: VEHICLE_ROW_COMMANDER_HOME,
                 value,
             } => {
                 let mut cfg = self.buttons.config();
-                match value {
+                let (p_home, p_fav) = match value {
                     // 0 = "Stock + Fav" (ButtonRouterConfig::default())
                     0 => {
                         cfg.home_mapping = CommanderHomeMapping::StockMazda;
                         cfg.favorites_mapping = FavoritesMapping::ToggleCarPlayGreenlight;
+                        (
+                            HomeButtonMode::StockMazda,
+                            FavoritesAction::ToggleCarPlayHome,
+                        )
                     }
                     // 1 = "Stock Mazda" (pure Stock Mazda: Favorites stays native)
                     1 => {
                         cfg.home_mapping = CommanderHomeMapping::StockMazda;
                         cfg.favorites_mapping = FavoritesMapping::NativeFavorites;
+                        (HomeButtonMode::StockMazda, FavoritesAction::NativeFavorites)
                     }
                     // 2 = "Short Home" (short Home exits directly to Greenlight)
                     2 => {
                         cfg.home_mapping = CommanderHomeMapping::ShortExitsToGreenlight;
                         cfg.favorites_mapping = FavoritesMapping::NativeFavorites;
+                        (
+                            HomeButtonMode::ShortGreenlight,
+                            FavoritesAction::NativeFavorites,
+                        )
                     }
                     _ => {
                         cfg.home_mapping = CommanderHomeMapping::StockMazda;
                         cfg.favorites_mapping = FavoritesMapping::ToggleCarPlayGreenlight;
+                        (
+                            HomeButtonMode::StockMazda,
+                            FavoritesAction::ToggleCarPlayHome,
+                        )
+                    }
+                };
+                self.buttons.set_config(cfg);
+                if !self.hydrating
+                    && let Some(ref p) = self.persist
+                {
+                    p.mutate_settings_immediate(move |s| {
+                        s.commander.home_button_mode = p_home;
+                        s.commander.favorites_action = p_fav;
+                    });
+                }
+                println!("GREENLIGHT_COMMANDER_MAPPING: {:?}", cfg);
+            }
+            KodoAction::SettingChanged {
+                cat_idx: 1,
+                row_idx,
+                value,
+            } => {
+                if !self.hydrating
+                    && let Some(ref p) = self.persist
+                {
+                    let kv = match row_idx {
+                        0 => Some((
+                            VehicleSettingKey::HudHeight,
+                            VehicleSettingValue::Int(value),
+                        )),
+                        2 => Some((
+                            VehicleSettingKey::WalkAwayLock,
+                            VehicleSettingValue::Bool(value != 0),
+                        )),
+                        4 => Some((
+                            VehicleSettingKey::ThreeBlinkTurnSignal,
+                            VehicleSettingValue::Bool(value != 0),
+                        )),
+                        6 => Some((
+                            VehicleSettingKey::AutoHeadlightSensitivity,
+                            VehicleSettingValue::Int(value),
+                        )),
+                        _ => None,
+                    };
+                    if let Some((k, v)) = kv {
+                        p.mutate_settings_immediate(move |s| {
+                            s.vehicle.set(k, v);
+                        });
                     }
                 }
-                self.buttons.set_config(cfg);
-                println!("GREENLIGHT_COMMANDER_MAPPING: {:?}", cfg);
             }
             _ => {}
         }
@@ -1049,6 +1422,15 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 println!(
                     "GREENLIGHT_CARPLAY_SESSION: connected={connected} wireless={wireless} device={device_name:?}"
                 );
+                if connected
+                    && let Some(ref p) = self.persist
+                {
+                    let epoch_s = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    p.on_carplay_session_connected(device_name.as_deref(), epoch_s);
+                }
                 self.on_carplay_connected(connected, now_ms, engine, now_s);
             }
             ContinuityEvent::ModesChanged { snapshot } => {
@@ -1367,7 +1749,21 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     /// FMVSS 111 floor (`>= REVERSE_MIN_BRIGHTNESS`) is enforced inside `DayNightBacklightController`.
     pub fn set_manual_brightness(&mut self, level: u16, now_ms: u64) -> Result<u16, HalError> {
         self.backlight.set_manual_brightness(level, now_ms)?;
-        Ok(self.backlight.state().hardware_level)
+        let eff = self.backlight.state().hardware_level;
+        if !self.hydrating
+            && let Some(ref p) = self.persist
+        {
+            let is_night = self.backlight.is_night_mode();
+            p.mutate_settings_debounced(move |s| {
+                if is_night {
+                    s.display.night_brightness = level.min(5000);
+                    s.display.night_trim_offset = 0;
+                } else {
+                    s.display.day_brightness = level.min(5000);
+                }
+            });
+        }
+        Ok(eff)
     }
 
     /// Update Issue #1 auto screen-off timeout externally (CLI/UDP) and sync Kodo Settings UI.
@@ -1378,14 +1774,21 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         engine: &mut KodoEngine,
     ) {
         self.backlight.set_auto_screen_off(timeout, now_ms);
-        let idx = match timeout {
-            AutoScreenOffTimeout::Off => 0,
-            AutoScreenOffTimeout::Sec15 => 1,
-            AutoScreenOffTimeout::Sec30 => 2,
-            AutoScreenOffTimeout::Sec60 => 3,
-            AutoScreenOffTimeout::Sec120 => 4,
+        let (idx, persist_val) = match timeout {
+            AutoScreenOffTimeout::Off => (0, AutoScreenOff::Off),
+            AutoScreenOffTimeout::Sec15 => (1, AutoScreenOff::Sec15),
+            AutoScreenOffTimeout::Sec30 => (2, AutoScreenOff::Sec30),
+            AutoScreenOffTimeout::Sec60 => (3, AutoScreenOff::Sec60),
+            AutoScreenOffTimeout::Sec120 => (4, AutoScreenOff::Sec120),
         };
         engine.set_setting_cycle_silent(2, DISPLAY_ROW_AUTO_SCREEN_OFF, idx);
+        if !self.hydrating
+            && let Some(ref p) = self.persist
+        {
+            p.mutate_settings_immediate(move |s| {
+                s.display.auto_screen_off = persist_val;
+            });
+        }
     }
 
     /// Update Issue #1 `wake_for_nav` externally (CLI/UDP) and sync Kodo Settings UI.
@@ -1399,6 +1802,13 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         cfg.wake_for_nav = enabled;
         let _ = self.backlight.set_config(cfg, now_ms);
         engine.set_setting_toggle_silent(2, DISPLAY_ROW_WAKE_FOR_NAV, enabled);
+        if !self.hydrating
+            && let Some(ref p) = self.persist
+        {
+            p.mutate_settings_immediate(move |s| {
+                s.display.wake_for_nav_guidance = enabled;
+            });
+        }
     }
 
     /// Update Issue #1 manual Night override externally (CLI/UDP `night on|off|auto`) and sync Kodo + CarPlay.
@@ -1409,10 +1819,10 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         engine: &mut KodoEngine,
         _now_s: f64,
     ) {
-        let (bl_ov, row_idx) = match mode {
-            NightModeOverride::AutoCarSync => (None, 0),
-            NightModeOverride::ForceNight => (Some(true), 1),
-            NightModeOverride::ForceDay => (Some(false), 2),
+        let (bl_ov, row_idx, persist_mode) = match mode {
+            NightModeOverride::AutoCarSync => (None, 0, IlluminationMode::Auto),
+            NightModeOverride::ForceNight => (Some(true), 1, IlluminationMode::Night),
+            NightModeOverride::ForceDay => (Some(false), 2, IlluminationMode::Day),
         };
         let _ = self.backlight.set_manual_night_override(bl_ov, now_ms);
         // Update Settings -> Display -> Theme silently WITHOUT clobbering KodoEngine's cached CAN
@@ -1422,6 +1832,13 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             && self.modes.carplay_connected()
         {
             self.push_continuity(cmd);
+        }
+        if !self.hydrating
+            && let Some(ref p) = self.persist
+        {
+            p.mutate_settings_immediate(move |s| {
+                s.display.illumination_mode = persist_mode;
+            });
         }
     }
 
@@ -1436,12 +1853,149 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         cfg.home_mapping = home_mapping;
         cfg.favorites_mapping = favorites_mapping;
         self.buttons.set_config(cfg);
-        let idx = match (home_mapping, favorites_mapping) {
-            (CommanderHomeMapping::ShortExitsToGreenlight, _) => 2,
-            (CommanderHomeMapping::StockMazda, FavoritesMapping::NativeFavorites) => 1,
-            (CommanderHomeMapping::StockMazda, FavoritesMapping::ToggleCarPlayGreenlight) => 0,
+        let (idx, p_home, p_fav) = match (home_mapping, favorites_mapping) {
+            (CommanderHomeMapping::ShortExitsToGreenlight, _) => (
+                2,
+                HomeButtonMode::ShortGreenlight,
+                FavoritesAction::NativeFavorites,
+            ),
+            (CommanderHomeMapping::StockMazda, FavoritesMapping::NativeFavorites) => (
+                1,
+                HomeButtonMode::StockMazda,
+                FavoritesAction::NativeFavorites,
+            ),
+            (CommanderHomeMapping::StockMazda, FavoritesMapping::ToggleCarPlayGreenlight) => (
+                0,
+                HomeButtonMode::StockMazda,
+                FavoritesAction::ToggleCarPlayHome,
+            ),
         };
         engine.set_setting_cycle_silent(1, VEHICLE_ROW_COMMANDER_HOME, idx);
+        if !self.hydrating
+            && let Some(ref p) = self.persist
+        {
+            p.mutate_settings_immediate(move |s| {
+                s.commander.home_button_mode = p_home;
+                s.commander.favorites_action = p_fav;
+            });
+        }
+    }
+
+    /// Update persisted timezone string (`UserSettings.display.timezone`) cleanly (#27).
+    pub fn set_timezone_pref(&mut self, tz: &str) {
+        let clean = sanitize_timezone(tz);
+        self.timezone = clean.clone();
+        if !self.hydrating
+            && let Some(ref p) = self.persist
+        {
+            p.mutate_settings_immediate(move |s| {
+                s.display.timezone = clean;
+            });
+        }
+    }
+
+    /// Save a tuner preset slot in `FmTunerController` and persist atomically to `GL_DATA` (#27).
+    pub fn save_tuner_preset(
+        &mut self,
+        slot: u8,
+        band: TunerBand,
+        freq_khz: u32,
+        label: Option<String>,
+    ) -> bool {
+        if usize::from(slot) >= greenlight_persist::MAX_RADIO_PRESETS {
+            return false;
+        }
+        self.tuner.save_preset(
+            usize::from(slot),
+            TunerPreset {
+                band,
+                freq_khz,
+                label: label.clone(),
+            },
+        );
+        if !self.hydrating
+            && let Some(ref p) = self.persist
+        {
+            p.mutate_settings_immediate(move |s| {
+                s.tuner.set_preset(slot, band, freq_khz, label);
+            });
+        }
+        true
+    }
+
+    /// Remove a tuner preset slot from persisted `UserSettings` (#27).
+    pub fn remove_tuner_preset(&mut self, slot: u8) {
+        if !self.hydrating
+            && let Some(ref p) = self.persist
+        {
+            p.mutate_settings_immediate(move |s| {
+                s.tuner.remove_preset(slot);
+            });
+        }
+    }
+
+    /// Record or update a paired CarPlay/HomeKit controller and sync runtime vaults (#27).
+    pub fn record_carplay_pairing(&mut self, ctrl: PairedController) -> Result<(), String> {
+        if let Some(ref p) = self.persist {
+            p.record_carplay_pairing(ctrl)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Remove a paired CarPlay controller (calling `clear_vault` when the last device is removed).
+    pub fn remove_carplay_pairing(&mut self, controller_id: &str) -> bool {
+        if let Some(ref p) = self.persist {
+            p.remove_carplay_pairing(controller_id)
+        } else {
+            false
+        }
+    }
+
+    /// Clear all CarPlay pairings and invoke `clear_vault(CarPlayHomeKit)` (#27).
+    pub fn clear_all_carplay_pairings(&mut self) {
+        if let Some(ref p) = self.persist {
+            p.clear_all_carplay_pairings();
+        }
+    }
+
+    /// Persist Bluetooth bond change (invoking `clear_vault(Bluez)` when `remaining_bonded == 0`).
+    pub fn on_bluetooth_bond_change(&mut self, remaining_bonded: usize) {
+        if let Some(ref p) = self.persist {
+            p.on_bluetooth_bond_change(remaining_bonded);
+        }
+    }
+
+    /// Trigger a non-blocking runtime key vault sync (`bluez.vault` & `carplay-homekit.vault`).
+    pub fn sync_vaults_now(&self) {
+        if let Some(ref p) = self.persist {
+            p.request_vault_sync();
+        }
+    }
+
+    /// Handle VIP `PowerEvent::AccChanged { on }` forwarded into `greenlight-daemon` (#27).
+    /// Non-blocking (`< 0.1 ms`): `on == false` triggers `spawn_quiesce_mounted_only` (`<= 250 ms`);
+    /// `on == true` triggers `resume_writable()` to restore RW persistence on ACC OFF -> ON bounces.
+    pub fn on_power_acc_changed(&mut self, on: bool) {
+        let Some(ref p) = self.persist else {
+            return;
+        };
+        if on {
+            if p.trigger_acc_on_resume() {
+                println!("GREENLIGHT_PERSIST_ACC_ON -> requesting resume_writable()");
+            }
+        } else if p.trigger_acc_off_quiesce() {
+            println!("GREENLIGHT_PERSIST_ACC_OFF -> spawned <=250ms GL_DATA quiesce worker");
+        }
+    }
+
+    /// Handle VIP `PowerEvent::ShutdownRequested` forwarded into `greenlight-daemon` (#27).
+    pub fn on_power_shutdown_requested(&mut self) {
+        if let Some(ref p) = self.persist
+            && p.trigger_acc_off_quiesce()
+        {
+            println!("GREENLIGHT_PERSIST_SHUTDOWN -> spawned <=250ms GL_DATA quiesce worker");
+        }
     }
 
     // ── 6. Per-Frame 60 Hz Tick ──────────────────────────────────────────────
@@ -1519,6 +2073,15 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             }
         }
 
+        // 7. Late-mount hydration when GL_DATA (p4) finishes enumerating after T=0 daemon start (#27)
+        let late_hydrated = self
+            .persist
+            .as_ref()
+            .and_then(|p| p.take_late_hydrated_settings());
+        if let Some(hydrated) = late_hydrated {
+            self.hydrate_from_settings(&hydrated, now_ms, engine, now_s);
+        }
+
         // 8. Optional indoor bench GNSS pass-through (strictly opt-in via GREENLIGHT_BENCH_GPS=1;
         //    always None in-car so real driving Navigation never teleports to Madison, WI!).
         if self.location_active
@@ -1568,6 +2131,16 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         CarCommand::Display(DisplayCommand::SetBrightness {
             level: self.backlight.state().hardware_level,
         })
+    }
+}
+
+const fn auto_screen_off_to_hal(val: AutoScreenOff) -> AutoScreenOffTimeout {
+    match val {
+        AutoScreenOff::Off => AutoScreenOffTimeout::Off,
+        AutoScreenOff::Sec15 => AutoScreenOffTimeout::Sec15,
+        AutoScreenOff::Sec30 => AutoScreenOffTimeout::Sec30,
+        AutoScreenOff::Sec60 => AutoScreenOffTimeout::Sec60,
+        AutoScreenOff::Sec120 => AutoScreenOffTimeout::Sec120,
     }
 }
 
@@ -3309,5 +3882,204 @@ mod tests {
                 "LocationControl(active=false) must stop bench GPS updates"
             );
         }
+    }
+
+    #[test]
+    fn issue27_full_settings_hydration_debounced_volume_presets_pairings_and_in_memory_fallback() {
+        use crate::persistence::{PersistRuntime, PersistRuntimeConfig};
+        use greenlight_kodo::state::SettingKind;
+        use greenlight_persist::{
+            AutoScreenOff, IlluminationMode, PairedController, VaultBinding,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("gl-subsys-persist-{}-{n}", std::process::id()));
+        let data_dir = root.join("data");
+        let bt_dir = root.join("bt");
+        let cp_dir = root.join("cp");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&bt_dir).unwrap();
+        std::fs::create_dir_all(&cp_dir).unwrap();
+        std::fs::write(bt_dir.join("bonded"), b"BT-KEY").unwrap();
+        std::fs::write(cp_dir.join("hap"), b"CP-KEY").unwrap();
+
+        let mut cfg = PersistRuntimeConfig::for_explicit_dir(&data_dir);
+        cfg.persist = cfg
+            .persist
+            .with_vault(VaultBinding::bluez(&bt_dir))
+            .with_vault(VaultBinding::carplay_homekit(&cp_dir));
+        cfg.debounce = Duration::from_millis(30);
+
+        // Session 1: mutate ALL 10 preferences + pairing through DaemonSubsystems & KodoActions
+        {
+            let rt = PersistRuntime::start_native(cfg.clone());
+            let mut subsys = make_subsystems().with_persistence(Arc::clone(&rt));
+            let mut engine = KodoEngine::new_live();
+            subsys.init(0);
+
+            // Illumination = Night, Night Trim = -2, Auto Screen-Off = 30s, Wake for Nav = false
+            subsys.on_kodo_action(
+                KodoAction::SettingChanged {
+                    cat_idx: 2,
+                    row_idx: DISPLAY_ROW_ILLUMINATION,
+                    value: 1,
+                },
+                10,
+                &mut engine,
+                0.01,
+            );
+            subsys.on_kodo_action(KodoAction::SetNightTrim(-2), 20, &mut engine, 0.02);
+            subsys.on_kodo_action(
+                KodoAction::SettingChanged {
+                    cat_idx: 2,
+                    row_idx: DISPLAY_ROW_AUTO_SCREEN_OFF,
+                    value: 2,
+                },
+                30,
+                &mut engine,
+                0.03,
+            );
+            subsys.on_kodo_action(
+                KodoAction::SettingChanged {
+                    cat_idx: 2,
+                    row_idx: DISPLAY_ROW_WAKE_FOR_NAV,
+                    value: 0,
+                },
+                40,
+                &mut engine,
+                0.04,
+            );
+            // Commander Home = Short Home (2), Reverse Guides = false, Time Format = 24h, Timezone = LA
+            subsys.on_kodo_action(
+                KodoAction::SettingChanged {
+                    cat_idx: 1,
+                    row_idx: VEHICLE_ROW_COMMANDER_HOME,
+                    value: 2,
+                },
+                50,
+                &mut engine,
+                0.05,
+            );
+            subsys.on_kodo_action(
+                KodoAction::SettingChanged {
+                    cat_idx: 4,
+                    row_idx: SYSTEM_ROW_REVERSE_GUIDES,
+                    value: 0,
+                },
+                60,
+                &mut engine,
+                0.06,
+            );
+            subsys.on_kodo_action(
+                KodoAction::SettingChanged {
+                    cat_idx: 2,
+                    row_idx: DISPLAY_ROW_TIME_FORMAT,
+                    value: 1,
+                },
+                70,
+                &mut engine,
+                0.07,
+            );
+            subsys.set_timezone_pref("America/Los_Angeles");
+
+            // FM Preset + Tuned Frequency + Debounced Volume
+            assert!(subsys.save_tuner_preset(
+                0,
+                TunerBand::Fm,
+                93_100,
+                Some("KCBS".into()),
+            ));
+            subsys.on_kodo_action(KodoAction::SetFmFrequencyKhz(93_100), 80, &mut engine, 0.08);
+            subsys.on_volume_delta(6, 90, &mut engine, 0.09);
+
+            // CarPlay Pairing + Unpair last device -> clear_vault!
+            subsys
+                .record_carplay_pairing(PairedController {
+                    controller_id: "phone-a".into(),
+                    ltpk_hex: "cc".repeat(32),
+                    device_name: Some("iPhone 17".into()),
+                    bt_mac: None,
+                    is_admin: true,
+                    paired_epoch_s: 1_765_000_000,
+                    last_seen_epoch_s: 1_765_000_000,
+                })
+                .unwrap();
+            assert!(rt.wait_until_synced(Duration::from_secs(2)));
+            assert!(subsys.remove_carplay_pairing("phone-a"));
+            subsys.on_bluetooth_bond_change(0);
+            assert!(rt.wait_until_synced(Duration::from_secs(2)));
+        }
+
+        // Session 2 (cold reboot): load from GL_DATA and hydrate fresh KodoEngine + DaemonSubsystems!
+        {
+            let rt2 = PersistRuntime::start_native(cfg);
+            let loaded = rt2.settings_snapshot();
+            assert_eq!(loaded.display.illumination_mode, IlluminationMode::Night);
+            assert_eq!(loaded.display.auto_screen_off, AutoScreenOff::Sec30);
+            assert!(!loaded.display.wake_for_nav_guidance);
+            assert!(!loaded.display.reverse_guides);
+            assert!(loaded.display.time_format_24h);
+            assert_eq!(loaded.display.timezone, "America/Los_Angeles");
+            assert_eq!(loaded.tuner.last_freq_khz, 93_100);
+            assert_eq!(loaded.tuner.preset(0).map(|p| p.freq_khz), Some(93_100));
+
+            let mut subsys2 = make_subsystems().with_persistence(Arc::clone(&rt2));
+            let mut engine2 = KodoEngine::new_live();
+            subsys2.init(0);
+            subsys2.hydrate_from_settings(&loaded, 0, &mut engine2, 0.0);
+
+            // Verify KodoEngine + DaemonSubsystems reflect EVERY hydrated setting!
+            assert_eq!(subsys2.timezone(), "America/Los_Angeles");
+            assert!(!engine2.frame().reverse_guides_on);
+            assert!(engine2.frame().is_24h);
+            assert!((engine2.frame().tuned_freq - 93.1).abs() < 0.01);
+            assert_eq!(subsys2.tuner.freq_khz(), 93_100);
+            assert_eq!(subsys2.tuner.presets()[0].freq_khz, 93_100);
+            assert_eq!(
+                subsys2.backlight.config().auto_screen_off,
+                AutoScreenOffTimeout::Sec30
+            );
+            assert!(!subsys2.backlight.config().wake_for_nav);
+            assert_eq!(
+                subsys2.buttons.config().home_mapping,
+                CommanderHomeMapping::ShortExitsToGreenlight
+            );
+            assert_eq!(
+                subsys2.audio.stream_volume(HalAudioStream::Media),
+                loaded.audio.media_volume
+            );
+            assert!(matches!(
+                engine2.settings_cats()[2].rows[DISPLAY_ROW_NIGHT_TRIM].kind,
+                SettingKind::Slider { val: -2, .. }
+            ));
+
+            // ACC OFF quiesce must NEVER interfere with 0 ms FMVSS 111 Reverse preemption!
+            subsys2.on_power_acc_changed(false);
+            subsys2.on_reverse_changed(true, 100, &mut engine2, 0.1);
+            assert_eq!(engine2.frame().screen, Screen::Reverse);
+            assert!(subsys2.backlight_state().hardware_level >= REVERSE_MIN_BRIGHTNESS);
+            subsys2.on_power_acc_changed(true);
+            assert!(rt2.wait_until_synced(Duration::from_secs(2)));
+        }
+
+        // Graceful StorageMode::InMemory fallback (bench/sim without SD p4)
+        {
+            let rt_mem = PersistRuntime::start_native(PersistRuntimeConfig::in_memory());
+            assert!(!rt_mem.storage_mode().is_persistent());
+            let mut subsys_mem = make_subsystems().with_persistence(Arc::clone(&rt_mem));
+            let mut engine_mem = KodoEngine::new_live();
+            subsys_mem.init(0);
+            subsys_mem.hydrate_from_settings(&rt_mem.settings_snapshot(), 0, &mut engine_mem, 0.0);
+            subsys_mem.set_timezone_pref("UTC");
+            subsys_mem.on_power_acc_changed(false);
+            subsys_mem.on_power_acc_changed(true);
+            assert!(rt_mem.wait_until_synced(Duration::from_secs(2)));
+            assert_eq!(rt_mem.settings_snapshot().display.timezone, "UTC");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -11,6 +11,7 @@
 mod health;
 mod kodo_host;
 mod media;
+mod persistence;
 mod reverse_gpio;
 mod subsystems;
 #[cfg(target_os = "linux")]

@@ -16,9 +16,10 @@ pub use data::{
     default_settings_cats, format_mm_ss, format_slider_row, format_slider_val, freq_to_x,
     get_vol_stream_colors, preset_center_x, station_for_freq, tone_palette,
     CARPLAY_STANDBY_PALETTE, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
-    DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS, HOME_ITEMS, SETTINGS_CATS,
-    SettingCategorySpec, StackStr, TONES, TONE_OBSIDIAN, TONE_TAKUMI, TonePalette,
-    USB_AUDIO_PALETTE, USB_TRACKS, VEHICLE_ROW_COMMANDER_HOME,
+    DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS,
+    HOME_ITEMS, SETTINGS_CATS, SYSTEM_ROW_REVERSE_GUIDES, SettingCategorySpec, StackStr, TONES,
+    TONE_OBSIDIAN, TONE_TAKUMI, TonePalette, USB_AUDIO_PALETTE, USB_TRACKS,
+    VEHICLE_ROW_COMMANDER_HOME,
 };
 pub use glyph::{morph_glyph_into, sample_all_glyphs, sample_glyph, GlyphShape};
 pub use pose::{
@@ -1597,6 +1598,51 @@ impl KodoEngine {
             *on = new_on;
             self.sync_frame_immediate();
         }
+    }
+
+    /// Silently synchronize a Slider setting row without emitting `KodoAction::SettingChanged`
+    /// or `KodoAction::SetNightTrim` (used for boot hydration from `greenlight-persist`).
+    pub fn set_setting_slider_silent(&mut self, cat_idx: usize, row_idx: usize, new_val: i32) {
+        if let Some(SettingRow {
+            kind:
+                SettingKind::Slider {
+                    val, min, max, ..
+                },
+            ..
+        }) = self.settings.get_mut(cat_idx).and_then(|c| c.rows.get_mut(row_idx))
+        {
+            *val = new_val.clamp(*min, *max);
+            self.sync_frame_immediate();
+        }
+    }
+
+    /// Silently hydrate the last tuned FM frequency (kHz) and matching preset highlight
+    /// without emitting `KodoAction::SetFmFrequencyKhz` (used for boot hydration).
+    pub fn set_tuned_freq_silent(&mut self, freq_khz: u32) {
+        let freq_mhz = (freq_khz.clamp(87_500, 108_000) as f32) / 1000.0;
+        self.tuned_freq = freq_mhz;
+        if let Some((idx, _)) = FM_PRESETS
+            .iter()
+            .enumerate()
+            .find(|(_, p)| (p.freq - freq_mhz).abs() < 0.06)
+        {
+            self.preset_idx = idx;
+            self.springs.fm_preset_x.snap(preset_center_x(idx));
+        }
+        if self.audio_source == AudioSource::Fm {
+            self.springs.fm_needle_x.snap(freq_to_x(freq_mhz));
+        }
+        self.sync_frame_immediate();
+    }
+
+    /// Silently hydrate the active native audio source (`Fm` vs `Usb`) without emitting
+    /// `KodoAction::SetAudioSource` (used for boot hydration).
+    pub fn set_audio_source_silent(&mut self, src: AudioSource) {
+        self.audio_source = src;
+        self.springs
+            .usb_w
+            .snap(if src == AudioSource::Usb { 1.0 } else { 0.0 });
+        self.sync_frame_immediate();
     }
 
     pub(crate) fn set_setting_toggle(&mut self, cat_idx: usize, row_idx: usize, new_on: bool) {

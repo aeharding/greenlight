@@ -303,12 +303,14 @@ const VEHICLE_ROWS: &[SettingRow] = &[
     },
 ];
 
-/// Named Settings row indices for `greenlight-daemon` wiring (#1, #2).
+/// Named Settings row indices for `greenlight-daemon` wiring (#1, #2, #27).
 pub const VEHICLE_ROW_COMMANDER_HOME: usize = 8;
 pub const DISPLAY_ROW_ILLUMINATION: usize = 0;
 pub const DISPLAY_ROW_NIGHT_TRIM: usize = 1;
+pub const DISPLAY_ROW_TIME_FORMAT: usize = 3;
 pub const DISPLAY_ROW_AUTO_SCREEN_OFF: usize = 6;
 pub const DISPLAY_ROW_WAKE_FOR_NAV: usize = 7;
+pub const SYSTEM_ROW_REVERSE_GUIDES: usize = 1;
 
 const DISPLAY_ROWS: &[SettingRow] = &[
     SettingRow {

@@ -44,6 +44,32 @@ pub enum UiEvent {
         home: CommanderHomeMapping,
         favorites: FavoritesMapping,
     },
+    /// Issue #27: CLI/UDP timezone preference (`timezone <POSIX_OR_IANA_TZ>`)
+    SetTimezone(String),
+    /// Issue #27: CLI/UDP FM tuner preset save (`preset <slot> <freq_khz> [label]`)
+    SaveFmPreset {
+        slot: u8,
+        freq_khz: u32,
+        label: Option<String>,
+    },
+    /// Issue #27: CLI/UDP FM tuner preset clear (`preset-clear <slot>`)
+    RemoveFmPreset { slot: u8 },
+    /// Issue #27: CLI/UDP explicit runtime vault sync (`persist-sync`)
+    SyncPersistVaults,
+    /// Issue #27: CLI/UDP CarPlay controller pairing (`pair-carplay <id> <ltpk_hex> [name]`)
+    PairCarPlay {
+        controller_id: String,
+        ltpk_hex: String,
+        device_name: Option<String>,
+    },
+    /// Issue #27: CLI/UDP CarPlay controller unpair (`unpair-carplay <id|all>`)
+    UnpairCarPlay { controller_id: Option<String> },
+    /// Issue #27: CLI/UDP Bluetooth bond count update (`bt-bonds <N>` / `unpair-bt all` -> 0 -> clear_vault)
+    BluetoothBondCount(usize),
+    /// Issue #27: Forwarded VIP `PowerEvent::AccChanged { on }` (0.41 s ACC-OFF quiesce / ACC-ON resume)
+    PowerAccChanged { on: bool },
+    /// Issue #27: Forwarded VIP `PowerEvent::ShutdownRequested` (0.41 s quiesce trigger)
+    PowerShutdownRequested,
 }
 
 pub fn send_carplay_hid(sock: Option<&UdpSocket>, msg: &str) {
@@ -351,6 +377,52 @@ fn parse_control_command(line: &str) -> ControlAction {
             }),
             _ => None,
         },
+        "timezone" | "tz" if p.len() >= 2 => Some(UiEvent::SetTimezone(p[1].to_string())),
+        "preset" if p.len() >= 3 => {
+            if let (Ok(slot), Ok(freq_khz)) = (p[1].parse::<u8>(), p[2].parse::<u32>()) {
+                let label = if p.len() >= 4 {
+                    Some(p[3..].join(" "))
+                } else {
+                    None
+                };
+                Some(UiEvent::SaveFmPreset {
+                    slot,
+                    freq_khz,
+                    label,
+                })
+            } else {
+                None
+            }
+        }
+        "preset-clear" if p.len() >= 2 => p[1]
+            .parse::<u8>()
+            .ok()
+            .map(|slot| UiEvent::RemoveFmPreset { slot }),
+        "persist-sync" => Some(UiEvent::SyncPersistVaults),
+        "pair-carplay" if p.len() >= 3 => Some(UiEvent::PairCarPlay {
+            controller_id: p[1].to_string(),
+            ltpk_hex: p[2].to_string(),
+            device_name: if p.len() >= 4 {
+                Some(p[3..].join(" "))
+            } else {
+                None
+            },
+        }),
+        "unpair-carplay" if p.len() >= 2 => {
+            if p[1].eq_ignore_ascii_case("all") {
+                Some(UiEvent::UnpairCarPlay {
+                    controller_id: None,
+                })
+            } else {
+                Some(UiEvent::UnpairCarPlay {
+                    controller_id: Some(p[1].to_string()),
+                })
+            }
+        }
+        "unpair-bt" if p.len() >= 2 && p[1].eq_ignore_ascii_case("all") => {
+            Some(UiEvent::BluetoothBondCount(0))
+        }
+        "bt-bonds" if p.len() >= 2 => p[1].parse::<usize>().ok().map(UiEvent::BluetoothBondCount),
         "touch" if p.len() >= 4 => {
             let down = p[1] == "down" || p[1] == "1";
             let x = p[2].parse::<u16>().unwrap_or(400);
@@ -622,5 +694,48 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn control_parser_handles_issue27_timezone_preset_and_unpair_commands() {
+        assert!(matches!(
+            parse_control_command("timezone America/New_York"),
+            ControlAction::Event {
+                ev: UiEvent::SetTimezone(ref tz),
+                auto_release: None
+            } if tz == "America/New_York"
+        ));
+        assert!(matches!(
+            parse_control_command("preset 2 91500 KUSC Classical"),
+            ControlAction::Event {
+                ev: UiEvent::SaveFmPreset {
+                    slot: 2,
+                    freq_khz: 91_500,
+                    label: Some(ref lbl),
+                },
+                auto_release: None
+            } if lbl == "KUSC Classical"
+        ));
+        assert!(matches!(
+            parse_control_command("persist-sync"),
+            ControlAction::Event {
+                ev: UiEvent::SyncPersistVaults,
+                auto_release: None
+            }
+        ));
+        assert!(matches!(
+            parse_control_command("unpair-carplay all"),
+            ControlAction::Event {
+                ev: UiEvent::UnpairCarPlay { controller_id: None },
+                auto_release: None
+            }
+        ));
+        assert!(matches!(
+            parse_control_command("unpair-bt all"),
+            ControlAction::Event {
+                ev: UiEvent::BluetoothBondCount(0),
+                auto_release: None
+            }
+        ));
     }
 }

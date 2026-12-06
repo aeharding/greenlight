@@ -5,13 +5,15 @@
 //!   restore          Restore BlueZ & CarPlay/HomeKit key vaults into volatile runtime dirs (zero SD writes)
 //!   sync             Atomically sync changed BlueZ & CarPlay/HomeKit vaults to removable storage
 //!   quiesce          Flush dirty vaults + syncfs + MS_REMOUNT|MS_RDONLY for 0.41 s ACC-OFF cut
+//!   wifi-psk         Ensure/persist a per-car CSPRNG CarPlay Wi-Fi WPA2-PSK passphrase (`0600`)
 //!   settings show    Print current validated UserSettings JSON (zero writes)
 //!   settings reset   Reset UserSettings to clean defaults and persist atomically
 
 use greenlight_persist::{
     AccessMode, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DEFAULT_BLUEZ_RUNTIME_DIR,
     DEFAULT_CARPLAY_RUNTIME_DIR, DiscoveryConfig, PersistConfig, PersistManager, StorageMode,
-    StoragePolicy, VaultBinding, VaultRestoreOutcome, VaultSyncOutcome, native_storage_platform,
+    StoragePolicy, VaultBinding, VaultRestoreOutcome, VaultSyncOutcome, atomic_write_file,
+    native_storage_platform, zeroize_string,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -33,6 +35,7 @@ fn main() -> ExitCode {
         "restore" => cmd_restore(&args[1..]),
         "sync" => cmd_sync(&args[1..]),
         "quiesce" => cmd_quiesce(&args[1..]),
+        "wifi-psk" => cmd_wifi_psk(&args[1..]),
         "settings" => cmd_settings(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`\n");
@@ -53,6 +56,7 @@ USAGE:
   greenlight-persist restore  [OPTIONS]
   greenlight-persist sync     [OPTIONS]
   greenlight-persist quiesce  [OPTIONS] [--budget-ms <MS>]
+  greenlight-persist wifi-psk [OPTIONS] [--out <FILE>]
   greenlight-persist settings show|reset [OPTIONS]
 
 OPTIONS:
@@ -62,6 +66,7 @@ OPTIONS:
   --carplay-dir <DIR>    Live CarPlay/HomeKit key dir (default: {DEFAULT_CARPLAY_RUNTIME_DIR})
   --no-auto-mount        Do not auto-mount unmounted /dev/sd* removable partitions
   --budget-ms <MS>       ACC-OFF quiesce flush budget in ms (default: 250; power cut at 410 ms)
+  --out <FILE>           (wifi-psk) Atomically write 0600 passphrase file instead of stdout
 
 ENVIRONMENT:
   GREENLIGHT_DATA_DIR    Default for --data-dir if set",
@@ -72,11 +77,13 @@ ENVIRONMENT:
 struct CommonOpts {
     cfg: PersistConfig,
     budget: Duration,
+    out_file: Option<PathBuf>,
 }
 
 fn parse_common(
     args: &[String],
     allow_budget: bool,
+    allow_out: bool,
     access_mode: AccessMode,
     default_auto_mount: bool,
 ) -> Result<CommonOpts, String> {
@@ -89,6 +96,7 @@ fn parse_common(
     let mut carplay_dir = PathBuf::from(DEFAULT_CARPLAY_RUNTIME_DIR);
     let mut allow_auto_mount = default_auto_mount;
     let mut budget = DEFAULT_ACC_OFF_QUIESCE_BUDGET;
+    let mut out_file = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -106,6 +114,9 @@ fn parse_common(
                     .parse()
                     .map_err(|_| format!("invalid --budget-ms `{raw}`"))?;
                 budget = Duration::from_millis(ms);
+            }
+            "--out" if allow_out => {
+                out_file = Some(PathBuf::from(next_val(args, &mut i, "--out")?));
             }
             other => return Err(format!("unknown argument `{other}`")),
         }
@@ -132,7 +143,11 @@ fn parse_common(
         ],
     };
 
-    Ok(CommonOpts { cfg, budget })
+    Ok(CommonOpts {
+        cfg,
+        budget,
+        out_file,
+    })
 }
 
 fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
@@ -143,7 +158,7 @@ fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Stri
 }
 
 fn cmd_status(args: &[String]) -> i32 {
-    let opts = match parse_common(args, false, AccessMode::ReadOnly, false) {
+    let opts = match parse_common(args, false, false, AccessMode::ReadOnly, false) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -201,7 +216,7 @@ fn cmd_status(args: &[String]) -> i32 {
 }
 
 fn cmd_restore(args: &[String]) -> i32 {
-    let opts = match parse_common(args, false, AccessMode::ReadOnly, false) {
+    let opts = match parse_common(args, false, false, AccessMode::ReadOnly, false) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -236,7 +251,7 @@ fn cmd_restore(args: &[String]) -> i32 {
 }
 
 fn cmd_sync(args: &[String]) -> i32 {
-    let opts = match parse_common(args, false, AccessMode::ReadWrite, true) {
+    let opts = match parse_common(args, false, false, AccessMode::ReadWrite, true) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -283,7 +298,7 @@ fn cmd_sync(args: &[String]) -> i32 {
 fn cmd_quiesce(args: &[String]) -> i32 {
     // P0-4: Start ACC-OFF timer immediately at entry, disable auto-mount, skip write-probe & JSON load!
     let started = Instant::now();
-    let opts = match parse_common(args, true, AccessMode::QuiesceFast, false) {
+    let opts = match parse_common(args, true, false, AccessMode::QuiesceFast, false) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -311,6 +326,66 @@ fn cmd_quiesce(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_wifi_psk(args: &[String]) -> i32 {
+    let opts = match parse_common(args, false, true, AccessMode::ReadWrite, true) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let mut mgr = PersistManager::open(opts.cfg.clone(), native_storage_platform());
+    // If RW discovery fell back to InMemory (e.g. write-protected SD card mounted RO),
+    // check RO storage for an already-persisted per-car passphrase before generating ephemeral.
+    if !mgr.storage_mode().is_persistent() {
+        let mut ro_cfg = opts.cfg;
+        ro_cfg.discovery.access_mode = AccessMode::ReadOnly;
+        ro_cfg.discovery.allow_auto_mount = false;
+        let ro_mgr = PersistManager::open(ro_cfg, native_storage_platform());
+        if ro_mgr.storage_mode().is_persistent() {
+            mgr = ro_mgr;
+        }
+    }
+    let (mut psk, outcome) = match mgr.ensure_carplay_wifi_passphrase() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("WIFI_PSK_FAIL: {e}");
+            return 1;
+        }
+    };
+    if let Some(out_path) = opts.out_file {
+        let Some(fname) = out_path.file_name().and_then(|s| s.to_str()) else {
+            zeroize_string(&mut psk);
+            eprintln!("WIFI_PSK_FAIL: invalid --out path {}", out_path.display());
+            return 1;
+        };
+        let parent = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            zeroize_string(&mut psk);
+            eprintln!("WIFI_PSK_FAIL: mkdir {} failed: {e}", parent.display());
+            return 1;
+        }
+        let res = atomic_write_file(parent, fname, psk.as_bytes(), 0o600);
+        zeroize_string(&mut psk);
+        if let Err(e) = res {
+            eprintln!("WIFI_PSK_FAIL: write {} failed: {e}", out_path.display());
+            return 1;
+        }
+        println!(
+            "WIFI_PSK_OK: persistent={} outcome={outcome:?} out={}",
+            mgr.storage_mode().is_persistent(),
+            out_path.display()
+        );
+    } else {
+        println!("{psk}");
+        zeroize_string(&mut psk);
+    }
+    0
+}
+
 fn cmd_settings(args: &[String]) -> i32 {
     let Some(action) = args.first().map(String::as_str) else {
         eprintln!("error: `settings` requires subcommand `show` or `reset`");
@@ -324,7 +399,7 @@ fn cmd_settings(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let opts = match parse_common(&args[1..], false, access_mode, default_auto_mount) {
+    let opts = match parse_common(&args[1..], false, false, access_mode, default_auto_mount) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");

@@ -197,6 +197,103 @@ pub enum ScreenOffGate {
     Always,
 }
 
+/// Default POSIX timezone string for Greenlight OS (matches `/init` default).
+pub const DEFAULT_TIMEZONE: &str = "CST6CDT,M3.2.0,M11.1.0";
+
+/// Maximum byte/character length for a persisted `timezone` string.
+pub const MAX_TIMEZONE_LEN: usize = 64;
+
+/// WPA2-PSK legal ASCII passphrase bounds (IEEE 802.11i).
+pub const WPA2_PSK_MIN_LEN: usize = 8;
+pub const WPA2_PSK_MAX_LEN: usize = 63;
+
+/// Display illumination override mode (Issue #1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IlluminationMode {
+    /// Follow live VIP `MSG_CAN_DAY_MODE (0x00e0)` CAN headlight state.
+    #[default]
+    Auto,
+    /// Force Night Obsidian theme & night brightness.
+    Night,
+    /// Force Day Porcelain theme & day brightness.
+    Day,
+}
+
+/// Sanitize a POSIX/IANA timezone string, falling back to [`DEFAULT_TIMEZONE`] if invalid.
+/// Allows only safe ASCII `[A-Za-z0-9_/:,+-.]` with zero control/whitespace/shell metacharacters.
+pub fn sanitize_timezone(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_TIMEZONE_LEN
+        || !trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'/' | b':' | b',' | b'+' | b'-' | b'.')
+        })
+    {
+        return DEFAULT_TIMEZONE.to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Validate a WPA2-PSK passphrase (`8..=63` printable non-whitespace ASCII, zero control/newline chars
+/// so `hostapd.conf` line injection is impossible).
+pub fn validate_wpa2_passphrase(psk: &str) -> Result<(), String> {
+    if !(WPA2_PSK_MIN_LEN..=WPA2_PSK_MAX_LEN).contains(&psk.len()) {
+        return Err(format!(
+            "wifi_wpa2_passphrase must be {WPA2_PSK_MIN_LEN}..={WPA2_PSK_MAX_LEN} ASCII bytes"
+        ));
+    }
+    if !psk.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(
+            "wifi_wpa2_passphrase must contain only printable non-whitespace ASCII characters"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Generate a cryptographically random per-car CarPlay Wi-Fi WPA2-PSK passphrase from OS CSPRNG
+/// (`/dev/urandom`) using rejection sampling over an unambiguous 54-char alphanumeric alphabet
+/// (20 chars ≈ 115 bits of entropy; zero hardcoded fallback).
+pub fn generate_wpa2_passphrase() -> Result<String, String> {
+    use std::fs::File;
+    use std::io::Read;
+
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    const TARGET_LEN: usize = 20;
+    // Largest multiple of ALPHABET.len() (54) <= 256 is 216 (4 * 54) for unbiased rejection sampling.
+    const LIMIT: u8 = ((256usize / ALPHABET.len()) * ALPHABET.len()) as u8;
+
+    let mut urandom = File::open("/dev/urandom")
+        .map_err(|e| format!("failed to open /dev/urandom for Wi-Fi PSK: {e}"))?;
+    let mut out = String::with_capacity(TARGET_LEN);
+    let mut buf = [0u8; 64];
+    while out.len() < TARGET_LEN {
+        urandom
+            .read_exact(&mut buf)
+            .map_err(|e| format!("failed reading /dev/urandom for Wi-Fi PSK: {e}"))?;
+        for &b in &buf {
+            if b < LIMIT {
+                out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+                if out.len() == TARGET_LEN {
+                    break;
+                }
+            }
+        }
+    }
+    crate::integrity::zeroize_bytes(&mut buf);
+    validate_wpa2_passphrase(&out)?;
+    Ok(out)
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_timezone() -> String {
+    DEFAULT_TIMEZONE.to_string()
+}
+
 /// Display, Night Trim, and Auto Screen-Off preferences (Issue #1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -217,6 +314,18 @@ pub struct DisplaySettings {
     pub wake_on_audio_volume: bool,
     /// Hardware + compositor scrim ramp duration in milliseconds (`100..=3000`, default `800`).
     pub backlight_ramp_ms: u16,
+    /// Manual Day/Night illumination override (`Auto`, `Night`, `Day`).
+    #[serde(default)]
+    pub illumination_mode: IlluminationMode,
+    /// Render dynamic steering trajectory guide lines on the Backup Camera overlay.
+    #[serde(default = "default_true")]
+    pub reverse_guides: bool,
+    /// Top-bar clock format (`false` = 12-hour, `true` = 24-hour).
+    #[serde(default)]
+    pub time_format_24h: bool,
+    /// POSIX/IANA timezone string applied to the system clock (e.g. `"CST6CDT,M3.2.0,M11.1.0"`).
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
 }
 
 impl Default for DisplaySettings {
@@ -230,6 +339,10 @@ impl Default for DisplaySettings {
             wake_for_nav_guidance: true,
             wake_on_audio_volume: false,
             backlight_ramp_ms: 800,
+            illumination_mode: IlluminationMode::Auto,
+            reverse_guides: true,
+            time_format_24h: false,
+            timezone: default_timezone(),
         }
     }
 }
@@ -240,6 +353,7 @@ impl DisplaySettings {
         self.night_brightness = self.night_brightness.min(MAX_BACKLIGHT_LEVEL);
         self.night_trim_offset = self.night_trim_offset.clamp(-1000, 1000);
         self.backlight_ramp_ms = self.backlight_ramp_ms.clamp(100, 3000);
+        self.timezone = sanitize_timezone(&self.timezone);
     }
 
     /// Compute the effective night LVDS brightness after applying `night_trim_offset`.
@@ -420,6 +534,10 @@ pub struct CarPlayPairingRegistry {
     /// Accessory Ed25519 long-term public key (64 hex chars = 32 bytes).
     #[serde(default)]
     pub accessory_ltpk_hex: Option<String>,
+    /// Per-car CSPRNG-generated CarPlay Wi-Fi AP WPA2-PSK passphrase (redacted in `Debug`,
+    /// zeroized on `Drop`; replaces hardcoded `greenlight2026`).
+    #[serde(default)]
+    pub wifi_wpa2_passphrase: Option<String>,
     /// Paired iOS controllers sorted by `controller_id`.
     #[serde(default)]
     pub controllers: Vec<PairedController>,
@@ -434,6 +552,10 @@ impl fmt::Debug for CarPlayPairingRegistry {
                 &self.accessory_ltsk_hex.as_ref().map(|_| "<redacted>"),
             )
             .field("accessory_ltpk_hex", &self.accessory_ltpk_hex)
+            .field(
+                "wifi_wpa2_passphrase",
+                &self.wifi_wpa2_passphrase.as_ref().map(|_| "<redacted>"),
+            )
             .field("controllers", &self.controllers)
             .finish()
     }
@@ -444,17 +566,24 @@ impl Drop for CarPlayPairingRegistry {
         if let Some(ref mut secret) = self.accessory_ltsk_hex {
             zeroize_string(secret);
         }
+        if let Some(ref mut psk) = self.wifi_wpa2_passphrase {
+            zeroize_string(psk);
+        }
     }
 }
 
 impl CarPlayPairingRegistry {
-    /// Validate hex key lengths, controller count, non-empty IDs, and uniqueness of `controller_id`.
+    /// Validate hex key lengths, WPA2 passphrase safety, controller count, non-empty IDs,
+    /// and uniqueness of `controller_id`.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref k) = self.accessory_ltsk_hex {
             validate_hex_key("accessory_ltsk_hex", k, 64)?;
         }
         if let Some(ref k) = self.accessory_ltpk_hex {
             validate_hex_key("accessory_ltpk_hex", k, 64)?;
+        }
+        if let Some(ref psk) = self.wifi_wpa2_passphrase {
+            validate_wpa2_passphrase(psk)?;
         }
         if self.controllers.len() > MAX_PAIRED_CONTROLLERS {
             return Err(format!(

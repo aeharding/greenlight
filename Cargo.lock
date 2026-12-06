@@ -85,6 +85,7 @@ dependencies = [
  "greenlight-hal-sim",
  "greenlight-kodo",
  "greenlight-media",
+ "greenlight-persist",
  "greenlight-recorder",
  "libc",
 ]

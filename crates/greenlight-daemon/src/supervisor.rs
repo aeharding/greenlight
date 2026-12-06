@@ -15,6 +15,7 @@ use crate::kodo_host::{
     apply_daemon_view_to_kodo, apply_radio_mode_to_kodo, ReverseBacklightGuard,
 };
 use crate::media::{self, UsbAudioPlayer};
+use crate::persistence::{local_hm_for_timezone, PersistRuntime, PersistRuntimeConfig};
 use crate::probe;
 use crate::reverse_gpio::{self, DualSourceReverse};
 use crate::subsystems::linux_adapters::{
@@ -33,7 +34,8 @@ use greenlight_compositor::ui::{
 use greenlight_compositor::Canvas;
 use greenlight_hal::{
     CameraEvent, CarCommand, CarEvent, CarKey, DisplayCommand, HalEnvelope, HudCommand,
-    HudManeuver, InputEvent, RotaryId, TouchPhase, TunerBand, TunerCommand, VehicleEvent,
+    HudManeuver, InputEvent, PowerEvent, RotaryId, TouchPhase, TunerBand, TunerCommand,
+    VehicleEvent,
 };
 use greenlight_hal_mazda_gen1::audio::{AmplifierProfile, ALSA_CARD_INDEX};
 use greenlight_hal_mazda_gen1::backlight::WakeTrigger;
@@ -388,6 +390,9 @@ pub fn run_cmu_supervisor() {
     health_gate.clear_stale();
     let hw_status = Arc::new(Mutex::new(HardwareStatus::default()));
     let vip_telem = Arc::new(vip::linux::VipLiveTelemetry::default());
+    // Issue #27: Start non-blocking persistence runtime (GL_DATA p4, or graceful InMemory fallback
+    // with background late-mount probe while USB hub enumerates; zero stall on DO_WDI or Reverse!)
+    let persist_rt = PersistRuntime::start_native(PersistRuntimeConfig::for_cmu_from_env());
 
     // 1. Start Renesas VIP SPI + DO_WDI hardware watchdog thread IMMEDIATELY (T=0)!
     //    Display open (Kodo GLES2 DRM/GBM/EGL primary, or legacy CPU fallback) runs pinned
@@ -433,6 +438,7 @@ pub fn run_cmu_supervisor() {
     let vip_carplay_hid = Arc::clone(&carplay_hid);
     let vip_ui_events = Arc::clone(&ui_events);
     let vip_tx_bg = Arc::clone(&vip_tx_queue);
+    let vip_persist = Arc::clone(&persist_rt);
     let vip_handle = thread::spawn(move || {
         let direct_hid_sock = UdpSocket::bind("127.0.0.1:0").ok();
         let vip_rec = FlightEmitter::new("daemon");
@@ -447,6 +453,7 @@ pub fn run_cmu_supervisor() {
                     &vip_carplay_hid,
                     &vip_ui_events,
                     &vip_tx_bg,
+                    &vip_persist,
                     direct_hid_sock.as_ref(),
                     &vip_rec,
                 ) {
@@ -498,6 +505,7 @@ pub fn run_cmu_supervisor() {
     let mut fps_timer = Instant::now();
     let ui_status = Arc::clone(&hw_status);
     let ui_telem = Arc::clone(&vip_telem);
+    let ui_persist = Arc::clone(&persist_rt);
     let hid_sock = UdpSocket::bind("127.0.0.1:0").ok();
 
     let _ui_thread = thread::spawn(move || {
@@ -508,9 +516,20 @@ pub fn run_cmu_supervisor() {
         // cleanly to CPU `DrmDisplay::open()`.
         // P1-3: Sample `init_rev` inside `and_then()` AFTER `try_open()` completes so Reverse
         // engaged during DRM/EGL open is painted immediately on frame 0!
+        let init_settings_preview = ui_persist.settings_snapshot();
         let kodo_ready = KodoGlesHost::try_open().and_then(|mut host| {
             let init_rev = ui_dual_rev.is_effective_reverse();
             let mut engine = KodoEngine::new_live();
+            engine.set_setting_toggle_silent(
+                4,
+                greenlight_kodo::state::SYSTEM_ROW_REVERSE_GUIDES,
+                init_settings_preview.display.reverse_guides,
+            );
+            engine.set_setting_cycle_silent(
+                2,
+                greenlight_kodo::state::DISPLAY_ROW_TIME_FORMAT,
+                usize::from(init_settings_preview.display.time_format_24h),
+            );
             if init_rev {
                 engine.handle_input(KodoInput::ReverseChanged { engaged: true }, 0.0);
             }
@@ -544,6 +563,7 @@ pub fn run_cmu_supervisor() {
                     carplay_hid,
                     ui_status,
                     ui_telem,
+                    ui_persist,
                     hid_sock,
                     boot_t,
                 );
@@ -777,7 +797,24 @@ pub fn run_cmu_supervisor() {
                     | UiEvent::SetNightOverride(_)
                     | UiEvent::SetAutoScreenOff(_)
                     | UiEvent::SetWakeForNav(_)
-                    | UiEvent::SetCommanderMapping { .. } => {}
+                    | UiEvent::SetCommanderMapping { .. }
+                    | UiEvent::SetTimezone(_)
+                    | UiEvent::SaveFmPreset { .. }
+                    | UiEvent::RemoveFmPreset { .. }
+                    | UiEvent::SyncPersistVaults
+                    | UiEvent::PairCarPlay { .. }
+                    | UiEvent::UnpairCarPlay { .. }
+                    | UiEvent::BluetoothBondCount(_) => {}
+                    UiEvent::PowerAccChanged { on } => {
+                        if on {
+                            let _ = ui_persist.trigger_acc_on_resume();
+                        } else {
+                            let _ = ui_persist.trigger_acc_off_quiesce();
+                        }
+                    }
+                    UiEvent::PowerShutdownRequested => {
+                        let _ = ui_persist.trigger_acc_off_quiesce();
+                    }
                     UiEvent::SetReverseOverride(on) => {
                         rev_hw = ui_dual_rev.set_override(on);
                         if let Some(eff_br) = legacy_backlight.on_reverse_changed(rev_hw) {
@@ -1465,6 +1502,7 @@ fn run_daemon_vip_loop(
     carplay_hid: &Mutex<CarPlayHidState>,
     ui_events: &Mutex<VecDeque<UiEvent>>,
     vip_tx_queue: &Mutex<VecDeque<vip::VipMessage>>,
+    persist_rt: &PersistRuntime,
     direct_hid_sock: Option<&UdpSocket>,
     vip_rec: &FlightEmitter,
 ) -> Result<(), greenlight_hal::HalError> {
@@ -1512,6 +1550,24 @@ fn run_daemon_vip_loop(
                 telemetry.wdi_kicks.store(wdi_kicks, Ordering::Relaxed);
             }
             last_wdi = Instant::now();
+        }
+
+        // Issue #27: Non-blocking poll for completed <=250 ms GL_DATA ACC-OFF quiesce worker
+        while let Some(rep) = persist_rt.poll_quiesce_report() {
+            println!(
+                "GREENLIGHT_PERSIST_QUIESCE_DONE: elapsed_ms={} within_410ms={} persistent={} flushed_settings={} flushed_pairings={} synced_vaults={} synced_fs={} remounted_ro={}",
+                rep.elapsed.as_millis(),
+                rep.within_power_cut_window,
+                rep.storage_was_persistent,
+                rep.flushed_settings,
+                rep.flushed_pairings,
+                rep.synced_vaults.len(),
+                rep.filesystem_synced,
+                rep.remounted_read_only
+            );
+            for w in &rep.warnings {
+                eprintln!("GREENLIGHT_PERSIST_QUIESCE_WARN: {w}");
+            }
         }
 
         let got_irq = if initial_pending {
@@ -1574,6 +1630,38 @@ fn run_daemon_vip_loop(
                                 direct_hid_sock,
                                 vip_rec,
                             );
+                        }
+                    }
+                    CarEvent::Power(PowerEvent::AccChanged { on }) => {
+                        // Issue #27: Non-blocking (<0.1 ms) 0.41 s ACC-OFF GL_DATA quiesce / ACC-ON resume!
+                        // Triggered directly on VIP edge so GL_DATA syncs & remounts MS_RDONLY
+                        // well before switched pin 1K cuts USB/SD power at 410 ms, without ever
+                        // stalling 500 ms DO_WDI or 0 ms FMVSS 111 Reverse.
+                        if *on {
+                            if persist_rt.trigger_acc_on_resume() {
+                                println!("VIP_ACC_ON -> queued GL_DATA resume_writable()");
+                            }
+                        } else if persist_rt.trigger_acc_off_quiesce() {
+                            println!(
+                                "VIP_ACC_OFF -> spawned non-blocking <=250ms GL_DATA quiesce worker!"
+                            );
+                        }
+                        if let Ok(mut uq) = ui_events.lock()
+                            && uq.len() < 128
+                        {
+                            uq.push_back(UiEvent::PowerAccChanged { on: *on });
+                        }
+                    }
+                    CarEvent::Power(PowerEvent::ShutdownRequested { .. }) => {
+                        if persist_rt.trigger_acc_off_quiesce() {
+                            println!(
+                                "VIP_SHUTDOWN_REQ -> spawned non-blocking <=250ms GL_DATA quiesce worker!"
+                            );
+                        }
+                        if let Ok(mut uq) = ui_events.lock()
+                            && uq.len() < 128
+                        {
+                            uq.push_back(UiEvent::PowerShutdownRequested);
                         }
                     }
                     CarEvent::Vehicle(VehicleEvent::IlluminationChanged {
@@ -1675,6 +1763,32 @@ fn run_daemon_vip_loop(
 
             // FMVSS 111: Never execute Safe_Shutdown / ACC-OFF powerdown while Reverse is engaged!
             if !rev_now && (state.safe_shutdown_seen || acc_debounce_expired) {
+                // Ensure GL_DATA quiesce was triggered and allow up to 300 ms for completion
+                // while continuing to pet DO_WDI (takes 0 ms if already finished at ACC OFF!).
+                let _ = persist_rt.trigger_acc_off_quiesce();
+                let q_wait_t0 = Instant::now();
+                while !persist_rt.is_quiesce_idle()
+                    && q_wait_t0.elapsed() < Duration::from_millis(300)
+                {
+                    if last_wdi.elapsed() >= Duration::from_millis(400) {
+                        if vip::linux::kick_hw_wdi(vip::HW_WDI_GPIO).is_ok() {
+                            wdi_kicks += 1;
+                            telemetry.wdi_kicks.store(wdi_kicks, Ordering::Relaxed);
+                        }
+                        last_wdi = Instant::now();
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                while let Some(rep) = persist_rt.poll_quiesce_report() {
+                    println!(
+                        "GREENLIGHT_PERSIST_QUIESCE_DONE: elapsed_ms={} within_410ms={} persistent={} synced_fs={} remounted_ro={}",
+                        rep.elapsed.as_millis(),
+                        rep.within_power_cut_window,
+                        rep.storage_was_persistent,
+                        rep.filesystem_synced,
+                        rep.remounted_read_only
+                    );
+                }
                 println!(
                     "VIP_SAFE_SHUTDOWN_TRIGGERED (safe_shutdown={} acc_off={}) -> sending powerdown sequence!",
                     state.safe_shutdown_seen, state.acc_off_seen
@@ -1749,6 +1863,7 @@ fn run_kodo_gles_compositor_loop(
     carplay_hid: Arc<Mutex<CarPlayHidState>>,
     ui_status: Arc<Mutex<HardwareStatus>>,
     ui_telem: Arc<vip::linux::VipLiveTelemetry>,
+    persist_rt: Arc<PersistRuntime>,
     hid_sock: Option<UdpSocket>,
     boot_t: Instant,
 ) {
@@ -1774,11 +1889,16 @@ fn run_kodo_gles_compositor_loop(
         AtomicBacklightSink::new(Arc::clone(&desired_brightness)),
         button_router_config_from_env(),
         try_load_oem_icons(),
-    );
+    )
+    .with_persistence(Arc::clone(&persist_rt));
     subsys.init(0);
+    // Issue #27: Hydrate KodoEngine + DaemonSubsystems from persisted UserSettings at startup
+    let initial_settings = persist_rt.settings_snapshot();
+    subsys.hydrate_from_settings(&initial_settings, 0, &mut engine, 0.0);
     if init_rev {
         subsys.on_reverse_changed(true, 0, &mut engine, 0.0);
     }
+    ui_status.lock().unwrap().brightness = subsys.backlight_state().hardware_level;
 
     let mut continuity_ipc = ContinuityIpcBridge::bind_default();
     let mut audio_player = UsbAudioPlayer::new();
@@ -1997,6 +2117,69 @@ fn run_kodo_gles_compositor_loop(
                 }
                 UiEvent::SetCommanderMapping { home, favorites } => {
                     subsys.set_commander_mapping_pref(home, favorites, &mut engine);
+                }
+                UiEvent::SetTimezone(tz) => {
+                    subsys.set_timezone_pref(&tz);
+                    println!("GREENLIGHT_TIMEZONE: {}", subsys.timezone());
+                }
+                UiEvent::SaveFmPreset {
+                    slot,
+                    freq_khz,
+                    label,
+                } => {
+                    if subsys.save_tuner_preset(slot, TunerBand::Fm, freq_khz, label) {
+                        println!("GREENLIGHT_FM_PRESET_SAVED: slot={slot} freq_khz={freq_khz}");
+                    }
+                }
+                UiEvent::RemoveFmPreset { slot } => {
+                    subsys.remove_tuner_preset(slot);
+                    println!("GREENLIGHT_FM_PRESET_REMOVED: slot={slot}");
+                }
+                UiEvent::SyncPersistVaults => {
+                    subsys.sync_vaults_now();
+                }
+                UiEvent::PairCarPlay {
+                    controller_id,
+                    ltpk_hex,
+                    device_name,
+                } => {
+                    let epoch_s = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let res = subsys.record_carplay_pairing(greenlight_persist::PairedController {
+                        controller_id: controller_id.clone(),
+                        ltpk_hex,
+                        device_name,
+                        bt_mac: None,
+                        is_admin: true,
+                        paired_epoch_s: epoch_s,
+                        last_seen_epoch_s: epoch_s,
+                    });
+                    match res {
+                        Ok(()) => println!("GREENLIGHT_PAIR_CARPLAY_OK: id={controller_id}"),
+                        Err(e) => eprintln!("GREENLIGHT_PAIR_CARPLAY_ERR: {e}"),
+                    }
+                }
+                UiEvent::UnpairCarPlay { controller_id } => match controller_id {
+                    Some(id) => {
+                        let removed = subsys.remove_carplay_pairing(&id);
+                        println!("GREENLIGHT_UNPAIR_CARPLAY: id={id} removed={removed}");
+                    }
+                    None => {
+                        subsys.clear_all_carplay_pairings();
+                        println!("GREENLIGHT_UNPAIR_CARPLAY: cleared_all=true");
+                    }
+                },
+                UiEvent::BluetoothBondCount(remaining) => {
+                    subsys.on_bluetooth_bond_change(remaining);
+                    println!("GREENLIGHT_BT_BONDS: remaining={remaining}");
+                }
+                UiEvent::PowerAccChanged { on } => {
+                    subsys.on_power_acc_changed(on);
+                }
+                UiEvent::PowerShutdownRequested => {
+                    subsys.on_power_shutdown_requested();
                 }
                 UiEvent::SetBrightness(val) => {
                     if let Ok(eff) = subsys.set_manual_brightness(val, now_ms) {
@@ -2256,9 +2439,17 @@ fn run_kodo_gles_compositor_loop(
             last_status_sec = elapsed;
             let (clock_h, clock_m) = unsafe {
                 let t = libc::time(std::ptr::null_mut());
-                let mut tm: libc::tm = std::mem::zeroed();
-                if t > 1_600_000_000 && !libc::localtime_r(&t, &mut tm).is_null() {
-                    (tm.tm_hour as u8, tm.tm_min as u8)
+                if t > 1_600_000_000 {
+                    if let Some(hm) = local_hm_for_timezone(t as i64, subsys.timezone()) {
+                        hm
+                    } else {
+                        let mut tm: libc::tm = std::mem::zeroed();
+                        if !libc::localtime_r(&t, &mut tm).is_null() {
+                            (tm.tm_hour as u8, tm.tm_min as u8)
+                        } else {
+                            (10, 10)
+                        }
+                    }
                 } else {
                     (10, 10)
                 }
