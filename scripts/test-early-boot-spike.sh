@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# Greenlight OS — Issue #32 Track B Early-Boot Hook & Open Connect Co-Residency Test Suite
+#
+# Runs 100% unprivileged on macOS and Linux (zero root, zero loop devices, zero bench hardware).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+EARLY_DIR="${REPO_DIR}/scripts/early-boot"
+CARRIER_DIR="${REPO_DIR}/scripts/carrier-hook"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+pass() { printf '  [PASS] %s\n' "$1"; PASS_COUNT=$((PASS_COUNT + 1)); }
+fail() { printf '  [FAIL] %s\n' "$1" >&2; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+
+assert_eq() {
+    local actual="$1" expected="$2" label="$3"
+    if [ "$actual" = "$expected" ]; then
+        pass "$label"
+    else
+        fail "$label (expected='$expected', actual='$actual')"
+    fi
+}
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/gl-early-boot-test.XXXXXX")"
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+echo "=== Greenlight OS Early-Boot Spike & Open Connect Co-Residency Tests (#32 Track B) ==="
+
+# ---------------------------------------------------------------------------
+# 1. POSIX sh Syntax, Zero-Brick & Public-Repo Hygiene Audit
+# ---------------------------------------------------------------------------
+echo "[1/6] POSIX sh syntax, zero-brick mmcblk* exclusion & public hygiene"
+for f in "${EARLY_DIR}/greenlight-early-hook.sh" \
+         "${EARLY_DIR}/install-early-hook.sh" \
+         "${EARLY_DIR}/uninstall-early-hook.sh" \
+         "${EARLY_DIR}/bench-probe-early-boot.sh" \
+         "${CARRIER_DIR}/greenlight-carrier-hook.sh"; do
+    if sh -n "$f"; then
+        pass "sh -n $(basename "$f")"
+    else
+        fail "sh -n $(basename "$f")"
+    fi
+done
+
+if grep -Ev '^[[:space:]]*#' "${EARLY_DIR}/greenlight-early-hook.sh" | grep -Eq 'mmcblk|mtd'; then
+    fail "greenlight-early-hook.sh must never reference mmcblk or mtd in executable lines"
+else
+    pass "greenlight-early-hook.sh strictly excludes mmcblk*/mtd*"
+fi
+
+if grep -rnE '10\.94\.|home\.arpa|/Users/' "${EARLY_DIR}" "${REPO_DIR}/docs/early-boot-and-pnp-research.md" "${REPO_DIR}/scripts/test-early-boot-spike.sh" 2>/dev/null | grep -Fv 'grep -rnE' >/dev/null; then
+    fail "Track B artifacts contain private IP/hostname/home path!"
+else
+    pass "Track B artifacts contain zero private IP/hostname/path leaks"
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Mandatory Open Connect Protected-File Blocklist (Fail-Closed)
+# ---------------------------------------------------------------------------
+echo "[2/6] Open Connect protected-file blocklist (fail-closed)"
+OC_MOCK="${TMP_ROOT}/oc-cmu"
+mkdir -p "${OC_MOCK}"/{etc/init.d,etc/ssh,usr/bin,jci/sm,jci/scripts,jci/vui/plugins,tmp/mnt/data_persist/open-connect}
+printf '#!/bin/sh\n# /usr/bin/autostart comment line\nmount -t proc proc /proc\n/usr/bin/autostart\n' > "${OC_MOCK}/etc/init.d/rcS"
+printf '#!/bin/sh\necho OPEN_CONNECT_AUTOSTART\n' > "${OC_MOCK}/usr/bin/autostart"
+printf '#!/bin/sh\nexit 0\n' > "${OC_MOCK}/usr/bin/open-connect-boot-select"
+printf '<sm/>\n' > "${OC_MOCK}/jci/sm/sm.conf"
+printf '<sm/>\n' > "${OC_MOCK}/jci/sm/sm_WCP.conf"
+printf '#!/bin/sh\n' > "${OC_MOCK}/jci/scripts/start_wifi.sh"
+printf '#!/bin/sh\n' > "${OC_MOCK}/jci/scripts/jci-fw.sh"
+printf 'Port 36000\n' > "${OC_MOCK}/etc/ssh/sshd_config"
+chmod 755 "${OC_MOCK}/etc/init.d/rcS" "${OC_MOCK}/usr/bin/autostart" "${OC_MOCK}/usr/bin/open-connect-boot-select"
+
+for protected in \
+    "/usr/bin/autostart" \
+    "/usr/bin/autostart/" \
+    "/usr/bin/open-connect-boot-select" \
+    "/etc/ssh/sshd_config" \
+    "/jci/sm/sm.conf" \
+    "/jci/sm/sm_WCP.conf" \
+    "/jci/scripts/start_wifi.sh" \
+    "/jci/scripts/jci-fw.sh" \
+    "/jci/vui/plugins/test.so" \
+    "/etc/init.d/../../usr/bin/autostart"; do
+    if sh "${EARLY_DIR}/install-early-hook.sh" --root "$OC_MOCK" --target "$protected" >/dev/null 2>&1; then
+        fail "install-early-hook.sh MUST reject protected target '$protected'"
+    else
+        pass "install-early-hook.sh blocks protected target '$protected'"
+    fi
+    if sh "${EARLY_DIR}/uninstall-early-hook.sh" --root "$OC_MOCK" --target "$protected" >/dev/null 2>&1; then
+        fail "uninstall-early-hook.sh MUST reject protected target '$protected'"
+    else
+        pass "uninstall-early-hook.sh blocks protected target '$protected'"
+    fi
+done
+
+# ---------------------------------------------------------------------------
+# 3. Side-by-Side Open Connect Co-Residency (Install, Placement, Uninstall)
+# ---------------------------------------------------------------------------
+echo "[3/6] Side-by-side Open Connect co-residency (zero clobbering, pre-autostart placement)"
+RCS_ORIG_SHA="$(sha256_file "${OC_MOCK}/etc/init.d/rcS")"
+AUTOSTART_SHA="$(sha256_file "${OC_MOCK}/usr/bin/autostart")"
+OC_SEL_SHA="$(sha256_file "${OC_MOCK}/usr/bin/open-connect-boot-select")"
+SM_SHA="$(sha256_file "${OC_MOCK}/jci/sm/sm.conf")"
+
+install_out="$(sh "${EARLY_DIR}/install-early-hook.sh" --root "$OC_MOCK" --target /etc/init.d/rcS)"
+if printf '%s' "$install_out" | grep -Fq "open_connect_co_resident=1"; then
+    pass "install-early-hook.sh detected Open Connect co-residency read-only"
+else
+    fail "install-early-hook.sh did not report open_connect_co_resident=1: $install_out"
+fi
+
+# Idempotent 2nd install must not duplicate block
+sh "${EARLY_DIR}/install-early-hook.sh" --root "$OC_MOCK" --target /etc/init.d/rcS >/dev/null
+hits="$(grep -c '^# BEGIN GREENLIGHT EARLY BOOT HOOK$' "${OC_MOCK}/etc/init.d/rcS")"
+assert_eq "$hits" "1" "install-early-hook.sh is idempotent"
+
+# Hook MUST be placed AFTER mount/comment and BEFORE actual /usr/bin/autostart call!
+hook_ln="$(grep -n '^# BEGIN GREENLIGHT EARLY BOOT HOOK$' "${OC_MOCK}/etc/init.d/rcS" | cut -d: -f1)"
+mount_ln="$(grep -n '^mount -t proc proc /proc$' "${OC_MOCK}/etc/init.d/rcS" | cut -d: -f1)"
+auto_ln="$(grep -n '^/usr/bin/autostart$' "${OC_MOCK}/etc/init.d/rcS" | cut -d: -f1)"
+if [ "$hook_ln" -gt "$mount_ln" ] && [ "$hook_ln" -lt "$auto_ln" ]; then
+    pass "hook placed after proc mount & comment, strictly before /usr/bin/autostart (line $mount_ln < $hook_ln < $auto_ln)"
+else
+    fail "unexpected hook line placement (mount=$mount_ln hook=$hook_ln autostart=$auto_ln)"
+fi
+
+# Every Open Connect file MUST remain 100% byte-identical!
+assert_eq "$(sha256_file "${OC_MOCK}/usr/bin/autostart")" "$AUTOSTART_SHA" "Open Connect /usr/bin/autostart untouched after install"
+assert_eq "$(sha256_file "${OC_MOCK}/usr/bin/open-connect-boot-select")" "$OC_SEL_SHA" "Open Connect boot-select untouched after install"
+assert_eq "$(sha256_file "${OC_MOCK}/jci/sm/sm.conf")" "$SM_SHA" "Open Connect sm.conf untouched after install"
+
+# Clean uninstall restores rcS byte-identically and leaves Open Connect untouched
+sh "${EARLY_DIR}/uninstall-early-hook.sh" --root "$OC_MOCK" --target /etc/init.d/rcS >/dev/null
+assert_eq "$(sha256_file "${OC_MOCK}/etc/init.d/rcS")" "$RCS_ORIG_SHA" "uninstall-early-hook.sh restores byte-identical rcS"
+assert_eq "$(sha256_file "${OC_MOCK}/usr/bin/autostart")" "$AUTOSTART_SHA" "Open Connect /usr/bin/autostart untouched after uninstall"
+if [ ! -e "${OC_MOCK}/jci/scripts/greenlight-early-hook.sh" ] && [ ! -e "${OC_MOCK}/etc/init.d/rcS.greenlight-early-orig" ]; then
+    pass "uninstall-early-hook.sh removes only Greenlight hook & backup"
+else
+    fail "uninstall-early-hook.sh left residual Greenlight files"
+fi
+
+# Fallback uninstall without .greenlight-early-orig preserves 0755 executable bit!
+sh "${EARLY_DIR}/install-early-hook.sh" --root "$OC_MOCK" --target /etc/init.d/rcS >/dev/null
+rm -f "${OC_MOCK}/etc/init.d/rcS.greenlight-early-orig"
+sh "${EARLY_DIR}/uninstall-early-hook.sh" --root "$OC_MOCK" --target /etc/init.d/rcS >/dev/null
+if [ -x "${OC_MOCK}/etc/init.d/rcS" ] && ! grep -Fq 'GREENLIGHT EARLY BOOT HOOK' "${OC_MOCK}/etc/init.d/rcS"; then
+    pass "uninstall-early-hook.sh awk fallback strips block and preserves 0755 executable bit"
+else
+    fail "uninstall-early-hook.sh awk fallback failed"
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Double-Invocation Guard (Early Hook -> Secondary stage_1.sh Hook)
+# ---------------------------------------------------------------------------
+echo "[4/6] Double-invocation guard & deferred_no_usb handoff"
+CMUBOOT_MOCK="${TMP_ROOT}/cmuboot"
+HOOK_TMP="${TMP_ROOT}/hook-tmp"
+STATE_MOCK="${TMP_ROOT}/boot-state"
+RUN_COUNT="${TMP_ROOT}/run-count"
+mkdir -p "$CMUBOOT_MOCK" "$HOOK_TMP"
+printf 'schema = 1\n' > "${CMUBOOT_MOCK}/cmu-boot.toml"
+cat > "${CMUBOOT_MOCK}/greenlight-boot" << EOF
+#!/bin/sh
+c=0
+[ -f "${RUN_COUNT}" ] && c=\$(cat "${RUN_COUNT}")
+c=\$((c + 1))
+echo "\$c" > "${RUN_COUNT}"
+exit 13
+EOF
+# Non-executable (fmask=0133 FAT32 simulation)
+chmod 644 "${CMUBOOT_MOCK}/greenlight-boot"
+
+# Case A: Early hook finds CMUBOOT, executes greenlight-boot (exits 13 Reverse), writes `ran`.
+# Secondary stage_1.sh hook MUST skip and NOT invoke greenlight-boot a second time!
+GL_EARLY_MOUNT_CANDIDATES="$CMUBOOT_MOCK" GL_EARLY_TMP_DIR="$HOOK_TMP" GL_EARLY_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${EARLY_DIR}/greenlight-early-hook.sh"
+assert_eq "$(cat "$STATE_MOCK")" "ran" "early hook records state='ran' on fallthrough"
+assert_eq "$(cat "$RUN_COUNT")" "1" "early hook staged and invoked non-+x greenlight-boot once"
+if [ -z "$(ls -A "$HOOK_TMP")" ]; then
+    pass "early hook cleaned up temporary 0700 staged binary"
+else
+    fail "early hook left temp file in $HOOK_TMP"
+fi
+
+GL_HOOK_MOUNT_CANDIDATES="$CMUBOOT_MOCK" GL_HOOK_TMP_DIR="$HOOK_TMP" GL_HOOK_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${CARRIER_DIR}/greenlight-carrier-hook.sh"
+assert_eq "$(cat "$RUN_COUNT")" "1" "secondary stage_1.sh carrier hook skips when state='ran' (zero double-invoke)"
+
+# Case B: Early hook finds NO USB block devices -> records `deferred_no_usb` -> secondary stage_1.sh hook RUNS!
+rm -f "$STATE_MOCK" "$RUN_COUNT"
+GL_EARLY_MOUNT_CANDIDATES="${TMP_ROOT}/absent" GL_EARLY_TMP_DIR="$HOOK_TMP" GL_EARLY_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${EARLY_DIR}/greenlight-early-hook.sh"
+assert_eq "$(cat "$STATE_MOCK")" "deferred_no_usb" "early hook records state='deferred_no_usb' when USB not yet enumerated"
+if [ ! -e "$RUN_COUNT" ]; then
+    pass "early hook exits cleanly without invoking greenlight-boot when SD/USB absent"
+else
+    fail "early hook unexpectedly ran greenlight-boot"
+fi
+
+GL_HOOK_MOUNT_CANDIDATES="$CMUBOOT_MOCK" GL_HOOK_TMP_DIR="$HOOK_TMP" GL_HOOK_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${CARRIER_DIR}/greenlight-carrier-hook.sh"
+assert_eq "$(cat "$RUN_COUNT")" "1" "secondary stage_1.sh carrier hook runs after deferred_no_usb handoff"
+assert_eq "$(cat "$STATE_MOCK")" "ran" "secondary hook transitions state to 'ran'"
+
+# ---------------------------------------------------------------------------
+# 5. Symlink Rejection & Oversized Binary Fail-Closed Guard
+# ---------------------------------------------------------------------------
+echo "[5/6] Symlink rejection & oversized binary fail-closed guard"
+rm -f "$STATE_MOCK" "$RUN_COUNT"
+SYM_BOOT="${TMP_ROOT}/sym-cmuboot"
+mkdir -p "$SYM_BOOT"
+printf 'schema = 1\n' > "${SYM_BOOT}/cmu-boot.toml"
+ln -s "${CMUBOOT_MOCK}/greenlight-boot" "${SYM_BOOT}/greenlight-boot"
+GL_EARLY_MOUNT_CANDIDATES="$SYM_BOOT" GL_EARLY_TMP_DIR="$HOOK_TMP" GL_EARLY_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
+    sh "${EARLY_DIR}/greenlight-early-hook.sh"
+if [ ! -e "$RUN_COUNT" ]; then
+    pass "early hook rejects symlinked greenlight-boot binary"
+else
+    fail "early hook followed symlinked greenlight-boot binary"
+fi
+
+# ---------------------------------------------------------------------------
+# 6. Zero-Write Bench Probe Sanity Run
+# ---------------------------------------------------------------------------
+echo "[6/6] Zero-write bench-probe-early-boot.sh read-only smoke test"
+probe_out="$(sh "${EARLY_DIR}/bench-probe-early-boot.sh")"
+if printf '%s' "$probe_out" | grep -Fq "=== PROBE COMPLETE ==="; then
+    pass "bench-probe-early-boot.sh completes cleanly read-only"
+else
+    fail "bench-probe-early-boot.sh did not complete cleanly"
+fi
+
+echo ""
+echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
+if [ "$FAIL_COUNT" -ne 0 ]; then
+    exit 1
+fi

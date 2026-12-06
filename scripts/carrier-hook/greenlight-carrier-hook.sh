@@ -16,6 +16,7 @@
 MOUNT_DIR="${GL_HOOK_MOUNT_DIR:-/tmp/mnt/cmuboot}"
 MOUNT_CANDIDATES="${GL_HOOK_MOUNT_CANDIDATES:-/tmp/mnt/sd_nav /tmp/mnt/cmuboot /tmp/mnt/sda1}"
 TMP_EXEC_DIR="${GL_HOOK_TMP_DIR:-/tmp}"
+STATE_FILE="${GL_BOOT_STATE_FILE:-/tmp/.greenlight-boot-state}"
 WAIT_S="${GL_HOOK_WAIT_S:-4}"
 SKIP_DEV_SCAN="${GL_HOOK_SKIP_DEV_SCAN:-0}"
 MAX_BOOT_BIN_BYTES=8388608
@@ -42,6 +43,14 @@ cleanup() {
     fi
 }
 trap cleanup EXIT TERM INT HUP
+
+# Avoid double-invoking greenlight-boot if an early-boot hook already executed during this boot
+if [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+    prev_state=$(head -n 1 "$STATE_FILE" 2>/dev/null || true)
+    if [ "$prev_state" = "ran" ]; then
+        exit 0
+    fi
+fi
 
 has_valid_cmuboot() {
     d="$1"
@@ -137,6 +146,9 @@ if [ ! -x "$BOOT_SRC" ] || mount_has_opt "$BOOT_DIR" "noexec"; then
 fi
 
 # 6. Invoke verified static ARMv7 carrier chainloader (never returns on successful kexec handoff)
+if [ ! -L "$STATE_FILE" ]; then
+    ( umask 077 && printf 'ran\n' > "$STATE_FILE" ) 2>/dev/null || true
+fi
 "$EXEC_BIN" boot --boot-dir "$BOOT_DIR" >/tmp/greenlight-boot.log 2>&1 || true
 
 # Non-zero exit (10..15: Reverse engaged, hold-back escape, exhausted attempts, corrupt manifest, etc.):

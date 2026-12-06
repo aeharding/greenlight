@@ -550,7 +550,7 @@ mkdir -p "$REV_BOOT" "$HOOK_TMP"
 printf 'schema = 1\n' > "${REV_BOOT}/cmu-boot.toml"
 printf '#!/bin/sh\necho "ran:$*" > "%s"\nexit 13\n' "$HOOK_RAN" > "${REV_BOOT}/greenlight-boot"
 chmod 644 "${REV_BOOT}/greenlight-boot"
-if GL_HOOK_MOUNT_CANDIDATES="$REV_BOOT" GL_HOOK_TMP_DIR="$HOOK_TMP" GL_HOOK_SKIP_DEV_SCAN=1 \
+if GL_HOOK_MOUNT_CANDIDATES="$REV_BOOT" GL_HOOK_TMP_DIR="$HOOK_TMP" GL_HOOK_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="${TMP_ROOT}/carrier-boot-state" \
     sh "${CMU_MOCK}/jci/scripts/greenlight-carrier-hook.sh"; then
     pass "P1-2: carrier hook stages non-+x binary to 0700 tmp and falls through (exit 0) on Reverse exit 13"
 else
