@@ -636,6 +636,234 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 5b. Zero-Serial 74.00.324A+ jci-autoupdate + .up Trigger, run.sh & --zip
+# ---------------------------------------------------------------------------
+echo "[5b/6] Zero-serial 74.00.324A+ jci-autoupdate + .up trigger, run.sh, openssl fallback & --zip"
+V74_UP_TRIGGER='$(S=${HOME%root}; N=0; for D in sda1 sdb1 sdc1 sdd1; do P=${S}tmp${S}mnt${S}$D; I=$P${S}greenlight-bootstrap${S}run.sh; [ -f $I ] && { N=$((N+1)); F=$I; }; done; [ $N = 1 ] && sh $F).up'
+
+if [ -f "$USB_STAGE/jci-autoupdate" ] && [ ! -s "$USB_STAGE/jci-autoupdate" ] \
+    && [ -f "$USB_STAGE/$V74_UP_TRIGGER" ] && [ ! -s "$USB_STAGE/$V74_UP_TRIGGER" ] \
+    && [ -x "$USB_STAGE/greenlight-bootstrap/run.sh" ] \
+    && [ -f "$USB_STAGE/LICENSE-MIT-Kenatia.txt" ]; then
+    pass "build-usb-bootstrapper.sh emits 0-byte jci-autoupdate, 0-byte .up trigger, run.sh & LICENSE-MIT-Kenatia.txt"
+else
+    fail "Missing v74 zero-serial USB artifacts in $USB_STAGE"
+fi
+
+sh -n "$USB_STAGE/greenlight-bootstrap/run.sh" && pass "Generated greenlight-bootstrap/run.sh passes sh -n" || fail "run.sh failed sh -n"
+
+# Verify .up trigger filename is FAT32/Windows/Linux-safe (<= 255 chars, zero /\:*?"<>|) and valid sh!
+UP_LEN=${#V74_UP_TRIGGER}
+if [ "$UP_LEN" -le 255 ] && ! printf '%s' "$V74_UP_TRIGGER" | grep -Eq '[/\\:*?"<>|]'; then
+    pass ".up trigger filename is FAT32/Windows/Linux safe ($UP_LEN chars, zero illegal chars)"
+else
+    fail ".up trigger filename invalid for FAT32/Windows ($UP_LEN chars)"
+fi
+UP_BODY="${V74_UP_TRIGGER%.up}"
+UP_BODY="${UP_BODY#\$(}"
+UP_BODY="${UP_BODY%)}"
+if printf '%s\n' "$UP_BODY" | sh -n; then
+    pass ".up trigger payload passes POSIX sh -n syntax check"
+else
+    fail ".up trigger payload failed sh -n"
+fi
+
+# Test run.sh on mock 74.00.324A CMU (install -> verify -> double-run stamp suppression -> uninstall)
+V74_USB="$TMP_ROOT/usb-v74"
+sh "$USB_BUILDER" --out-dir "$V74_USB" >/dev/null
+V74_ROOT="$TMP_ROOT/root-v74"
+mkdir -p "$V74_ROOT/jci/scripts"
+cp -p "$TMP_ROOT/stock-orig-ref" "$V74_ROOT/jci/scripts/stage_1.sh"
+cat > "$V74_ROOT/jci/version.ini" << 'EOF'
+JCI_SW_FLAVOR="cmu150_NA"
+JCI_SW_VER="MAZ_CMU-150_74.00.324"
+JCI_SW_VER_PATCH="A"
+EOF
+
+# Non-CMU refusal on run.sh
+if GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-noncmu" sh "$V74_USB/greenlight-bootstrap/run.sh" --root "$NON_CMU" >/dev/null 2>&1; then
+    fail "run.sh must refuse rootfs missing /jci/version.ini"
+else
+    pass "run.sh refuses non-CMU rootfs missing /jci/version.ini"
+fi
+
+# Live-CMU location refusal (running without --root from non-/tmp/mnt/sd[a-d]1 must fail closed!)
+if GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-loc" sh "$V74_USB/greenlight-bootstrap/run.sh" >/dev/null 2>&1; then
+    fail "run.sh must refuse execution without --root outside /tmp/mnt/sd[a-d]1"
+else
+    pass "run.sh refuses execution without --root outside /tmp/mnt/sd[a-d]1"
+fi
+
+# Install via run.sh + stamp suppression
+V74_STAMP="$TMP_ROOT/v74-run-stamp"
+OUT_V74_INST="$(GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-1" GL_USB_RUN_STAMP="$V74_STAMP" sh "$V74_USB/greenlight-bootstrap/run.sh" --root "$V74_ROOT")"
+assert_contains "$OUT_V74_INST" "SHA256_VERIFY: PASS" "run.sh verifies SHA256SUMS fail-closed"
+assert_contains "$OUT_V74_INST" "VERIFY_OK" "run.sh runs post-install verify cleanly on 74.00.324A"
+assert_contains "$OUT_V74_INST" "USB_BOOTSTRAP_DONE: action=install status=ok" "run.sh completes install cleanly"
+if [ -f "$V74_STAMP" ]; then
+    OUT_V74_DUP="$(GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-dup" GL_USB_RUN_STAMP="$V74_STAMP" sh "$V74_USB/greenlight-bootstrap/run.sh" --root "$V74_ROOT")"
+    if [ -z "$OUT_V74_DUP" ]; then
+        pass "run.sh suppresses duplicate jci-autoupdate re-trigger in the same boot"
+    else
+        fail "run.sh unexpectedly re-ran despite per-boot stamp ($OUT_V74_DUP)"
+    fi
+else
+    fail "run.sh did not write per-boot completion stamp"
+fi
+
+# Open Connect co-residency via run.sh: defers cleanly without modifying Open Connect!
+V74_OC_ROOT="$TMP_ROOT/root-v74-oc"
+mkdir -p "$V74_OC_ROOT/jci/scripts" "$V74_OC_ROOT/usr/bin"
+cp -p "$TMP_ROOT/stock-orig-ref" "$V74_OC_ROOT/jci/scripts/stage_1.sh"
+cp -p "$V74_ROOT/jci/version.ini" "$V74_OC_ROOT/jci/version.ini"
+printf '\177ELF\001\001\001\000greenlight-boot\000' > "$V74_OC_ROOT/usr/bin/open-connect-boot-select"
+chmod 755 "$V74_OC_ROOT/usr/bin/open-connect-boot-select"
+OUT_V74_OC="$(GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-oc" sh "$V74_USB/greenlight-bootstrap/run.sh" --root "$V74_OC_ROOT")"
+assert_contains "$OUT_V74_OC" "OPEN_CONNECT_COEXIST_DEFER" "run.sh defers cleanly when Open Connect already dispatches greenlight-boot"
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$V74_OC_ROOT/jci/scripts/stage_1.sh"; then
+    pass "run.sh leaves stock & Open Connect files 100% untouched on defer"
+else
+    fail "run.sh modified stage_1.sh during Open Connect defer!"
+fi
+
+# OpenSSL fallback test (simulates Stock Mazda 74.00.324A without sha256sum in PATH!)
+if command -v openssl >/dev/null 2>&1; then
+    NO_SHA_BIN="$TMP_ROOT/no-sha256sum-bin"
+    mkdir -p "$NO_SHA_BIN"
+    for tool in sh awk cp rm mkdir rmdir chmod wc tr cat dirname sync cmp openssl head dd mv grep; do
+        tpath="$(command -v "$tool" 2>/dev/null || true)"
+        [ -n "$tpath" ] && ln -s "$tpath" "$NO_SHA_BIN/$tool"
+    done
+    V74_SSL_ROOT="$TMP_ROOT/root-v74-ssl"
+    mkdir -p "$V74_SSL_ROOT/jci/scripts"
+    cp -p "$TMP_ROOT/stock-orig-ref" "$V74_SSL_ROOT/jci/scripts/stage_1.sh"
+    cp -p "$V74_ROOT/jci/version.ini" "$V74_SSL_ROOT/jci/version.ini"
+    OUT_SSL="$(PATH="$NO_SHA_BIN" GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-ssl" sh "$V74_USB/greenlight-bootstrap/run.sh" --root "$V74_SSL_ROOT")"
+    assert_contains "$OUT_SSL" "SHA256_VERIFY: PASS" "run.sh verifies SHA256SUMS via openssl dgst -sha256 when sha256sum is absent"
+    assert_contains "$OUT_SSL" "USB_BOOTSTRAP_DONE: action=install status=ok" "run.sh installs cleanly with openssl SHA-256 fallback"
+fi
+
+# Tampered payload fails closed on SHA-256 mismatch (never modifies stage_1.sh!)
+V74_TAMP_USB="$TMP_ROOT/usb-v74-tampered"
+sh "$USB_BUILDER" --out-dir "$V74_TAMP_USB" >/dev/null
+printf '# TAMPERED\n' >> "$V74_TAMP_USB/greenlight-bootstrap/greenlight-bootstrap.sh"
+V74_TAMP_ROOT="$TMP_ROOT/root-v74-tampered"
+mkdir -p "$V74_TAMP_ROOT/jci/scripts"
+cp -p "$TMP_ROOT/stock-orig-ref" "$V74_TAMP_ROOT/jci/scripts/stage_1.sh"
+cp -p "$V74_ROOT/jci/version.ini" "$V74_TAMP_ROOT/jci/version.ini"
+if GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-tamp" sh "$V74_TAMP_USB/greenlight-bootstrap/run.sh" --root "$V74_TAMP_ROOT" >/dev/null 2>&1; then
+    fail "run.sh must fail closed on tampered greenlight-bootstrap.sh!"
+else
+    pass "run.sh fails closed on SHA-256 tamper"
+fi
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$V74_TAMP_ROOT/jci/scripts/stage_1.sh"; then
+    pass "Tampered USB leaves target stage_1.sh 100% untouched"
+else
+    fail "Tampered USB modified stage_1.sh!"
+fi
+
+# Plug-and-play uninstall via UNINSTALL_GREENLIGHT_BOOTSTRAP on run.sh
+: > "$V74_USB/UNINSTALL_GREENLIGHT_BOOTSTRAP"
+OUT_V74_UN="$(GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-un" sh "$V74_USB/greenlight-bootstrap/run.sh" --root "$V74_ROOT")"
+assert_contains "$OUT_V74_UN" "USB_BOOTSTRAP_DONE: action=uninstall status=ok" "run.sh UNINSTALL_GREENLIGHT_BOOTSTRAP cleanly uninstalls"
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$V74_ROOT/jci/scripts/stage_1.sh"; then
+    pass "run.sh uninstall restores byte-identical stock stage_1.sh"
+else
+    fail "run.sh uninstall did not restore factory stock stage_1.sh"
+fi
+
+# Optional --zip output (reproducible extract-to-USB-root archive + path/symlink guards)
+if command -v python3 >/dev/null 2>&1; then
+    ZIP_1="$TMP_ROOT/gl-usb-1.zip"
+    ZIP_2="$TMP_ROOT/gl-usb-2.zip"
+    sh "$USB_BUILDER" --zip "$ZIP_1" >/dev/null
+    sh "$USB_BUILDER" --zip "$ZIP_2" >/dev/null
+    if cmp -s "$ZIP_1" "$ZIP_2"; then
+        pass "build-usb-bootstrapper.sh --zip produces byte-for-byte reproducible archive"
+    else
+        fail "--zip archive was not byte-for-byte reproducible!"
+    fi
+    if python3 -B - "$ZIP_1" "$V74_UP_TRIGGER" <<'PY'
+import sys, zipfile
+zf = zipfile.ZipFile(sys.argv[1], "r")
+names = set(zf.namelist())
+required = {
+    "jci-autoupdate",
+    sys.argv[2],
+    "tweaks.sh",
+    "greenlight-bootstrap/run.sh",
+    "greenlight-bootstrap/greenlight-bootstrap.sh",
+    "greenlight-bootstrap/greenlight-bootstrap-hook.sh",
+    "greenlight-bootstrap/SHA256SUMS",
+    "LICENSE-MIT-Kenatia.txt",
+    "README.txt",
+}
+missing = required - names
+assert not missing, f"missing zip members: {missing}"
+assert zf.getinfo("jci-autoupdate").file_size == 0
+assert zf.getinfo(sys.argv[2]).file_size == 0
+PY
+    then
+        pass "--zip contains jci-autoupdate, 0-byte .up trigger, run.sh, tweaks.sh & LICENSE-MIT-Kenatia.txt"
+    else
+        fail "--zip missing required v74 zero-serial members!"
+    fi
+    if sh "$USB_BUILDER" --zip /etc/evil.zip >/dev/null 2>&1 || sh "$USB_BUILDER" --zip "$SYM_DIR/out.zip" >/dev/null 2>&1; then
+        fail "build-usb-bootstrapper.sh --zip must reject /etc and symlinked ancestors"
+    else
+        pass "build-usb-bootstrapper.sh --zip rejects protected paths & symlinked ancestors"
+    fi
+fi
+
+# Real /tmp/mnt/sd[a-d]1 live .up trigger evaluation (when running inside isolated container with GL_TEST_REAL_MNT=1!)
+if [ "${GL_TEST_REAL_MNT:-0}" = "1" ]; then
+    echo "  [INFO] Running live Stock 74.00.324A jci-autoupdate .up filename evaluation under real BusyBox..."
+    rm -rf /tmp/mnt/sda1 /tmp/mnt/sdb1 /tmp/mnt/sdc1 /tmp/mnt/sdd1
+    mkdir -p /tmp/mnt/sda1
+    sh "$USB_BUILDER" --out-dir /tmp/mnt/sda1 >/dev/null
+    LIVE_ROOT="$TMP_ROOT/root-live-up"
+    mkdir -p "$LIVE_ROOT/jci/scripts"
+    cp -p "$TMP_ROOT/stock-orig-ref" "$LIVE_ROOT/jci/scripts/stage_1.sh"
+    cp -p "$V74_ROOT/jci/version.ini" "$LIVE_ROOT/jci/version.ini"
+
+    # Case 1: N=1 single USB -> literal .up filename triggers run.sh and installs cleanly!
+    UP_FILE_ON_USB="$(cd /tmp/mnt/sda1 && ls *.up)"
+    OUT_UP1="$(HOME=/root GL_USB_ROOT_DIR="$LIVE_ROOT" GL_USB_LOCK_DIR="$TMP_ROOT/live-up-lock-1" sh -c "eval \"printf '%s\\n' \\\"${UP_FILE_ON_USB%.up}\\\"\"")"
+    assert_contains "$OUT_UP1" "USB_BOOTSTRAP_DONE: action=install status=ok" "Live BusyBox .up trigger (N=1) executed run.sh & installed cleanly"
+    if sh "$CLI" verify --root "$LIVE_ROOT" >/dev/null; then
+        pass "Live BusyBox .up trigger (N=1) passed post-install verify"
+    else
+        fail "Live BusyBox .up trigger (N=1) failed verify!"
+    fi
+
+    # Case 2: N=2 two USB sticks -> strict [ $N = 1 ] MUST refuse execution!
+    mkdir -p /tmp/mnt/sdb1
+    sh "$USB_BUILDER" --out-dir /tmp/mnt/sdb1 >/dev/null
+    LIVE_ROOT_N2="$TMP_ROOT/root-live-n2"
+    mkdir -p "$LIVE_ROOT_N2/jci/scripts"
+    cp -p "$TMP_ROOT/stock-orig-ref" "$LIVE_ROOT_N2/jci/scripts/stage_1.sh"
+    cp -p "$V74_ROOT/jci/version.ini" "$LIVE_ROOT_N2/jci/version.ini"
+    HOME=/root GL_USB_ROOT_DIR="$LIVE_ROOT_N2" GL_USB_LOCK_DIR="$TMP_ROOT/live-up-lock-2" sh -c "eval \"printf '%s\\n' \\\"${UP_FILE_ON_USB%.up}\\\"\" >/dev/null 2>&1 || true"
+    if cmp -s "$TMP_ROOT/stock-orig-ref" "$LIVE_ROOT_N2/jci/scripts/stage_1.sh"; then
+        pass "Live BusyBox .up trigger (N=2 ambiguous USBs) cleanly refused execution"
+    else
+        fail "Live BusyBox .up trigger executed despite N=2!"
+    fi
+
+    # Case 3: N=1 with UNINSTALL_GREENLIGHT_BOOTSTRAP -> cleanly restores byte-identical stock!
+    rm -rf /tmp/mnt/sdb1
+    : > /tmp/mnt/sda1/UNINSTALL_GREENLIGHT_BOOTSTRAP
+    OUT_UP_UN="$(HOME=/root GL_USB_ROOT_DIR="$LIVE_ROOT" GL_USB_LOCK_DIR="$TMP_ROOT/live-up-lock-3" sh -c "eval \"printf '%s\\n' \\\"${UP_FILE_ON_USB%.up}\\\"\"")"
+    assert_contains "$OUT_UP_UN" "USB_BOOTSTRAP_DONE: action=uninstall status=ok" "Live BusyBox .up trigger (N=1 uninstall) ran cleanly"
+    if cmp -s "$TMP_ROOT/stock-orig-ref" "$LIVE_ROOT/jci/scripts/stage_1.sh"; then
+        pass "Live BusyBox .up trigger (N=1 uninstall) restored exact stock stage_1.sh"
+    else
+        fail "Live BusyBox .up trigger uninstall did not restore stock!"
+    fi
+    rm -rf /tmp/mnt/sda1 /tmp/mnt/sdb1
+fi
+
+# ---------------------------------------------------------------------------
 # 6. Guided v70/v74 serial installer (serial-install.sh)
 # ---------------------------------------------------------------------------
 echo "[6/6] Guided v70/v74 serial installer & USB stager"

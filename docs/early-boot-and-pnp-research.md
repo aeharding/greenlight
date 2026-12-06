@@ -128,9 +128,9 @@ Bench acceptance criteria before considering enabling `GL_EARLY_USB_BRINGUP=1` b
      - It requires a **USB flash drive** (one-time hook install + restart), not a raw SD card alone.
      - It is verified on `74.00.324A NA` (and targeted for `74.00.324A EU` / `74.00.333A ADR`), while `v70` behavior is **unverified** in our records.
 
-3. **Honest Product Recommendation for Greenlight OS v1.0 (`#32`):**
-   - **Keep Greenlight OS's own installer strictly clean-room and honest:**
-     - **Path 1 (Pre-`59.00.502`):** First-party plug-and-play FAT32 USB bootstrapper (zero tools, zero serial).
-     - **Path 2 (Existing Open Connect / SSH / AIO — including `74.00.324A` users who installed Open Connect via USB):** One-command reversible, non-destructive co-resident hook install (never clobbers Open Connect!).
-     - **Path 3 (Bone-stock `v70` / `v74` without Open Connect):** Document honestly that stock `v70`/`v74` has **no** non-exploit plug-and-play OEM path; owners either (a) use Open Connect first as a compatible zero-serial co-resident carrier on supported `74.00.324A+` units, or (b) perform one-time 3-wire 3.3 V TTL UART access (noting `74.00.324A` locked `cmu login:` credentials require existing access or bootloader-level entry).
-   - **Forever after (all paths):** Zero internal flash writes — plug SD to drive Greenlight OS, pull SD to return to 100% stock Mazda Connect (or Open Connect).
+3. **Shipped Standard Zero-Serial USB Install (`#32` / `#38`):**
+   - Greenlight OS ships Kenatia's MIT-licensed `jci-autoupdate` + 0-byte `.up` trigger directly inside `scripts/bootstrap/build-usb-bootstrapper.sh` (full license text in [`LICENSES/MIT-Kenatia.txt`](../LICENSES/MIT-Kenatia.txt), attribution in [`NOTICE`](../NOTICE)) as the **single standard zero-serial install path**:
+     - One FAT32 USB bundle (`./scripts/bootstrap/build-usb-bootstrapper.sh --out-dir ...` or `--zip ...`, also shipped in `--public-release` archives) quietly includes both `jci-autoupdate` + the strict `N=1` `.up` trigger (invoking hardened `greenlight-bootstrap/run.sh` with TOCTOU-free RAM staging + fail-closed `SHA256SUMS` verification via `sha256sum` or `openssl dgst -sha256`) and legacy `tweaks.sh`.
+     - Plug USB in with ACC ON → wait ~15 s → unplug → reboot → plug Greenlight SD and drive, with **zero serial wires**, **zero Open Connect dependency**, **100% Open Connect co-residency** (auto-defers if Open Connect already dispatches `greenlight-boot`), and one-step `UNINSTALL_GREENLIGHT_BOOTSTRAP`!
+     - *(Bench/advanced fallback: `scripts/bootstrap/serial-install.sh` remains available for bench or intermediate `59.00.502`–`v70` units without updating to `74.00.324A`.)*
+   - **Forever after:** Zero internal flash writes — plug SD to drive Greenlight OS, pull SD to return to 100% stock Mazda Connect (or Open Connect).

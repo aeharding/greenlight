@@ -156,6 +156,45 @@ elif command -v shasum >/dev/null 2>&1; then
     || fail "External shasum -a 256 -c failed"
 fi
 
+# Verify zero-serial 74.00.324A+ jci-autoupdate + .up trigger + MIT attribution inside public archives!
+if python3 -B - "$PUB_1" <<'PY'
+import pathlib, sys, tarfile, zipfile
+pub = pathlib.Path(sys.argv[1])
+up_name = '$(S=${HOME%root}; N=0; for D in sda1 sdb1 sdc1 sdd1; do P=${S}tmp${S}mnt${S}$D; I=$P${S}greenlight-bootstrap${S}run.sh; [ -f $I ] && { N=$((N+1)); F=$I; }; done; [ $N = 1 ] && sh $F).up'
+for stem, extra in (("greenlight-usb-bootstrapper-v1.0.0", set()), ("greenlight-usb-uninstaller-v1.0.0", {"UNINSTALL_GREENLIGHT_BOOTSTRAP"})):
+    req = {
+        f"{stem}/jci-autoupdate",
+        f"{stem}/{up_name}",
+        f"{stem}/tweaks.sh",
+        f"{stem}/greenlight-bootstrap/run.sh",
+        f"{stem}/greenlight-bootstrap/greenlight-bootstrap.sh",
+        f"{stem}/greenlight-bootstrap/greenlight-bootstrap-hook.sh",
+        f"{stem}/greenlight-bootstrap/SHA256SUMS",
+        f"{stem}/LICENSE-MIT-Kenatia.txt",
+        f"{stem}/README.txt",
+    } | {f"{stem}/{e}" for e in extra}
+    with zipfile.ZipFile(pub / f"{stem}.zip", "r") as zf:
+        znames = set(zf.namelist())
+        assert req <= znames, f"{stem}.zip missing: {req - znames}"
+    with tarfile.open(pub / f"{stem}.tar.gz", "r:gz") as tf:
+        tnames = {m.name for m in tf.getmembers()}
+        assert req <= tnames, f"{stem}.tar.gz missing: {req - tnames}"
+
+with tarfile.open(pub / "greenlight-sd-packer-v1.0.0.tar.gz", "r:gz") as tf:
+    pnames = {m.name for m in tf.getmembers()}
+    for req_p in (
+        "greenlight-sd-packer-v1.0.0/LICENSE",
+        "greenlight-sd-packer-v1.0.0/NOTICE",
+        "greenlight-sd-packer-v1.0.0/LICENSES/MIT-Kenatia.txt",
+    ):
+        assert req_p in pnames, f"sd-packer missing {req_p}"
+PY
+then
+  pass "Public release USB & packer archives contain zero-serial v74 jci-autoupdate + .up trigger + MIT attribution"
+else
+  fail "Public release archives missing v74 zero-serial trigger or MIT attribution!"
+fi
+
 # ---------------------------------------------------------------------------
 # 3. Fail-closed GPL-3.0 proprietary blob gate (root files & inside archives!)
 # ---------------------------------------------------------------------------

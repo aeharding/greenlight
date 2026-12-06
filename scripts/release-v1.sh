@@ -3,11 +3,14 @@
 #
 # Strict Public-vs-Local Blob Separation (GPL-3.0 Hygiene):
 #   --public-release   Builds a 100% open-source, GitHub-Release-safe bundle containing ONLY:
-#                        - Pre-59.00.502 FAT32 USB bootstrapper & uninstaller (.tar.gz + .zip)
-#                        - Guided v70/v74 serial bootstrapper bundle (.tar.gz + .zip)
+#                        - Universal zero-serial FAT32 USB bootstrapper & uninstaller (.tar.gz + .zip)
+#                          covering BOTH bone-stock 74.00.324A+ (MIT Kenatia jci-autoupdate + .up)
+#                          and pre-59.00.502 (tweaks.sh)
+#                        - Guided v70/legacy serial bootstrapper bundle (.tar.gz + .zip)
 #                        - Static ARMv7 musl `greenlight-boot` carrier binary (Linux 3.0.35 ABI verified)
 #                        - Host SD-card packing toolkit (`pack-sd-card.sh`, `sd_image_builder.py`,
-#                          `scripts/bootstrap/*`, `docs/in-car-install.md`, `docs/boot-spec.md`, `LICENSE`)
+#                          `scripts/bootstrap/*`, `docs/in-car-install.md`, `docs/boot-spec.md`,
+#                          `LICENSE`, `NOTICE`, `LICENSES/MIT-Kenatia.txt`)
 #                        - `RELEASE-MANIFEST.json` + cryptographic `SHA256SUMS`
 #                      FAILS CLOSED if any proprietary firmware blob (wl128x*, wl18xx*, TI*.bts,
 #                      vpu_fw*, sdma*, catplay*, libMFi*, *.fw, *.bin), disk image (.img), kernel,
@@ -320,9 +323,9 @@ python3 -B "$HELPER_PY" archive \
   --zip "${STAGE_DIR}/greenlight-serial-bootstrap-${VERSION}.zip"
 echo "  [OK] greenlight-serial-bootstrap-${VERSION}.{tar.gz,zip}"
 
-# 3d. Host SD-card packing toolkit (pack-sd-card.sh, sd_image_builder.py, bootstrap/, docs/, LICENSE)
+# 3d. Host SD-card packing toolkit (pack-sd-card.sh, sd_image_builder.py, bootstrap/, docs/, LICENSE, NOTICE)
 PACKER_STAGE="${WORK_DIR}/sd-packer-toolkit"
-mkdir -p "${PACKER_STAGE}/scripts/bootstrap" "${PACKER_STAGE}/docs"
+mkdir -p "${PACKER_STAGE}/scripts/bootstrap" "${PACKER_STAGE}/docs" "${PACKER_STAGE}/LICENSES"
 cp -f "${REPO_DIR}/scripts/pack-sd-card.sh" "${PACKER_STAGE}/scripts/pack-sd-card.sh"
 cp -f "${REPO_DIR}/scripts/sd_image_builder.py" "${PACKER_STAGE}/scripts/sd_image_builder.py"
 chmod 755 "${PACKER_STAGE}/scripts/pack-sd-card.sh" "${PACKER_STAGE}/scripts/sd_image_builder.py"
@@ -333,6 +336,8 @@ done
 cp -f "${REPO_DIR}/docs/in-car-install.md" "${PACKER_STAGE}/docs/in-car-install.md"
 cp -f "${REPO_DIR}/docs/boot-spec.md" "${PACKER_STAGE}/docs/boot-spec.md"
 cp -f "${REPO_DIR}/LICENSE" "${PACKER_STAGE}/LICENSE"
+cp -f "${REPO_DIR}/NOTICE" "${PACKER_STAGE}/NOTICE"
+cp -f "${REPO_DIR}/LICENSES/MIT-Kenatia.txt" "${PACKER_STAGE}/LICENSES/MIT-Kenatia.txt"
 [[ -f "${REPO_DIR}/CHANGELOG.md" ]] && cp -f "${REPO_DIR}/CHANGELOG.md" "${PACKER_STAGE}/CHANGELOG.md"
 python3 -B "$HELPER_PY" archive \
   --src-dir "$PACKER_STAGE" \

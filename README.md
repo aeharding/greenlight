@@ -11,7 +11,8 @@
 > Greenlight OS is experimental, community-developed open-source software licensed
 > under the **GNU General Public License v3.0 or later ([`LICENSE`](LICENSE))**
 > (`GPL-2.0-only` for Linux kernel/kexec/DTS interfaces in `board/mazda-gen1/`,
-> `SIL OFL-1.1` for Inter font assets — see [`NOTICE`](NOTICE)) and provided
+> `SIL OFL-1.1` for Inter font assets, `MIT` for Kenatia's `jci-autoupdate`
+> zero-serial USB trigger — see [`NOTICE`](NOTICE)) and provided
 > **AS IS**, without warranty of any kind. It interacts with automotive
 > infotainment hardware; bench-test thoroughly and comply with all applicable
 > motor-vehicle safety regulations. **No proprietary or unlicensed CarPlay
@@ -56,17 +57,13 @@ cargo run -p greenlight-daemon -- --sim
 
 ---
 
-## Two-Phase In-Car Install Model (Honest `v70` / `v74` Positioning)
+## Zero-Serial In-Car Install (Plug USB → Reboot → Plug SD & Drive)
 
-Plugging a Greenlight SD card into an untouched factory Mazda Connect Gen-1 CMU will **not** auto-boot on its own — stock Linux `3.0.35` does not execute binaries from the SD slot, and locked `v70`/`v74` firmware disabled factory USB autorun. Installation follows a strict, reversible two-phase model (full steps in [`docs/in-car-install.md`](docs/in-car-install.md)):
+Plugging a Greenlight SD card into an untouched factory Mazda Connect Gen-1 CMU will **not** auto-boot on its own — stock Linux `3.0.35` does not execute binaries from the SD slot. Setup takes ~30 seconds with **one FAT32 USB stick, zero serial wires, and zero Open Connect dependency** (full steps in [`docs/in-car-install.md`](docs/in-car-install.md)):
 
-1. **Phase 1 — One-Time Reversible Carrier Hook (`greenlight-bootstrap`):**
-   Greenlight ships its own tiny, auditable POSIX `sh` bootstrapper ([`scripts/bootstrap/`](scripts/bootstrap)) with **zero bootloader, NOR, NAND, eMMC, or OCOTP eFuse writes** and **100% side-by-side compatibility with Open Connect** (both share the identical [`docs/boot-spec.md`](docs/boot-spec.md) `CMUBOOT` SD contract):
-   - **Pre-`59.00.502` (`v55`–`59.00.449`):** Plug-and-play FAT32 USB (`./scripts/bootstrap/build-usb-bootstrapper.sh`), zero serial required.
-   - **Existing Open Connect, SSH, or Mazda AIO:** One-command co-resident install (`greenlight-bootstrap.sh install`) — automatically defers without modifying Open Connect if Open Connect already dispatches `greenlight-boot`, and never clobbers `/usr/bin/autostart` or Open Connect files.
-   - **Bone-Stock Locked `v70` / `v74` (No Existing Shell):** Guided one-time serial installer (`./scripts/bootstrap/serial-install.sh`) — or install Open Connect first on supported `74.00.324A+` units as a 100% co-resident carrier.
-   - Completely reversible via `greenlight-bootstrap.sh uninstall`.
-2. **Phase 2 — Forever Plug-SD-and-Drive, Pull-SD-to-Stock:**
+1. **One-Time Reversible USB Bootstrap (`greenlight-bootstrap`):**
+   Extract the `greenlight-usb-bootstrapper.zip` release bundle onto a FAT32 USB flash drive (or build it via `./scripts/bootstrap/build-usb-bootstrapper.sh --out-dir /Volumes/USB` / `--zip ...`). The single USB stick includes Kenatia's MIT-licensed `jci-autoupdate` + strict `N=1` `.up` trigger (`74.00.324A+`, attributed in [`NOTICE`](NOTICE) & [`LICENSES/MIT-Kenatia.txt`](LICENSES/MIT-Kenatia.txt)) alongside `tweaks.sh` (pre-`59.00.502`) — **zero bootloader, NOR, NAND, eMMC, or OCOTP eFuse writes** and **100% side-by-side co-resident with Open Connect** (defers cleanly if Open Connect already dispatches `greenlight-boot`). Plug USB in with ignition **ACC ON**, wait ~15 seconds, unplug USB, and reboot. Completely reversible at any time via `UNINSTALL_GREENLIGHT_BOOTSTRAP` on USB. *(Bench/advanced fallback: `scripts/bootstrap/serial-install.sh`.)*
+2. **Forever Plug-SD-and-Drive, Pull-SD-to-Stock:**
    Eject your **factory Mazda Navigation SD card** and store it safely in the glovebox, then insert your Greenlight SD card. From that point on, all boots, updates, settings, and Bluetooth/CarPlay vaults live exclusively on the removable SD card — **zero internal flash writes**. Pull the SD card (or reinsert your factory Nav SD card, or select **Reboot to Stock Mazda**) at any time to boot 100% factory stock Mazda Connect.
 
 ---

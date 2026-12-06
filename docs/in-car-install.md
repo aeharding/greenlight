@@ -8,37 +8,28 @@ Greenlight OS runs **100% from a standard removable SD card** inserted into the 
 
 ## 0. Prerequisites: One-Time Reversible `greenlight-bootstrap` & Factory Nav SD Card
 
-### First-Party Standalone `greenlight-bootstrap` (Zero Open Connect Dependency, 100% Co-Resident)
-Plugging a Greenlight SD card into a completely untouched factory CMU will **not** auto-boot on its own — stock Mazda Connect Gen-1 Linux 3.0.35 does not execute binaries from the SD card slot. Greenlight OS ships its own tiny, auditable, **100% reversible** POSIX `sh` bootstrapper (`scripts/bootstrap/`) with **zero bootloader, NOR, NAND, eMMC, or OCOTP eFuse writes** and **100% side-by-side compatibility with Open Connect** (sharing the identical `docs/boot-spec.md` SD card contract):
+### One-Time Zero-Serial USB Setup (`greenlight-bootstrap`)
+Plugging a Greenlight SD card into a completely untouched factory CMU will **not** auto-boot on its own — stock Mazda Connect Gen-1 Linux 3.0.35 does not execute binaries from the SD card slot. Greenlight OS ships one universal, auditable, **100% reversible** FAT32 USB bootstrapper (`scripts/bootstrap/`) with **zero serial wires**, **zero Open Connect dependency**, and **zero bootloader, NOR, NAND, eMMC, or OCOTP eFuse writes**:
 
-Choose the **one-time** setup path that matches your Mazda Connect firmware:
-
-1. **Path 1 — Pre-`59.00.502` Firmware (`v55` – `59.00.449`, Plug-and-Play FAT32 USB, Zero Serial):**
-   Stock firmware before `59.00.502` supports Mazda's USB `tweaks.sh` autorun natively.
+1. **Prepare one FAT32 USB flash drive** — either extract the `greenlight-usb-bootstrapper-<version>.zip` from a Greenlight Release directly onto the root of a FAT32 USB stick, or build it directly from this repo:
    ```bash
+   # Stage directly onto a mounted FAT32 USB drive:
    ./scripts/bootstrap/build-usb-bootstrapper.sh --out-dir /Volumes/USB_STICK
-   ```
-   Copy the staged files to a FAT32 USB drive root, plug it into a center-console USB port with ignition **ACC ON**, wait ~15 seconds (audit log written to `greenlight-bootstrap-install.log`), unplug USB, and reboot. *(To uninstall plug-and-play later, pass `--uninstall-mode` or drop a 0-byte `UNINSTALL_GREENLIGHT_BOOTSTRAP` file on the USB root.)*
 
-2. **Path 2 — Existing Open Connect, SSH, or Mazda AIO (One-Command Co-Resident Install):**
-   Copy `scripts/bootstrap/` to `/tmp/greenlight-bootstrap/` on your CMU and run:
-   ```sh
-   sh /tmp/greenlight-bootstrap/greenlight-bootstrap.sh install
-   sh /tmp/greenlight-bootstrap/greenlight-bootstrap.sh verify
-   sh /tmp/greenlight-bootstrap/greenlight-bootstrap.sh status
+   # Or create an extract-to-USB-root .zip for Windows / macOS / Linux:
+   ./scripts/bootstrap/build-usb-bootstrapper.sh --zip ./dist/greenlight-usb-bootstrapper.zip
    ```
-   - **Automatic Open Connect co-residency:** If Open Connect is already installed and already dispatches `greenlight-boot`, `install` detects it and **defers cleanly without modifying Open Connect** — just insert your Greenlight SD card and drive! If Open Connect is installed without `greenlight-boot` dispatch, `install` inserts only an isolated `# BEGIN GREENLIGHT BOOTSTRAP` block in `/jci/scripts/stage_1.sh` (using the shared `/tmp/.greenlight-boot-state` single-invocation guard and atomic single-instance lock) and never overwrites or clobbers Open Connect.
-   - **Verified Stock `74.00.324A` BusyBox compatibility & detached 0 ms stock boot:** `greenlight-bootstrap.sh` uses portable POSIX `awk`/`dd` checks compatible with stock Linux `3.0.35` BusyBox (so `verify`, `status`, idempotent re-install / hook refresh, and `uninstall` all work reliably on-device). The installed `stage_1.sh` block launches `/jci/scripts/greenlight-bootstrap-hook.sh` detached via `setsid ... &` (`0 ms` delay to stock Mazda Connect boot when no Greenlight SD card is inserted), while waiting up to `25 s` (`GL_HOOK_WAIT_S=25`, clamped to `60 s`) for the `0424:4040` USB SD reader to enumerate (`/dev/sda1` typically appears at `T=17.9–23.4 s` after stock `stage_1.sh` runs). Re-running `install` cleanly upgrades older synchronous hook blocks or refreshes an outdated hook script without duplicating markers.
+   *(The USB root includes both Kenatia's MIT-licensed `jci-autoupdate` + strict `N=1` 0-byte `.up` trigger for `74.00.324A+` — attributed in [`NOTICE`](../NOTICE) & [`LICENSES/MIT-Kenatia.txt`](../LICENSES/MIT-Kenatia.txt) — and legacy `tweaks.sh` for pre-`59.00.502` units on the same stick; do not rename the 0-byte trigger files.)*
+2. **Plug USB in with ignition ACC ON:** Wait for the Mazda Connect home screen to finish loading, ensure no second Greenlight USB bootstrapper stick is plugged in, and insert the USB drive into a center-console USB port.
+3. **Wait ~15 seconds:** `greenlight-bootstrap/run.sh` copies the verified scripts into `0700` RAM `/tmp`, checks `SHA256SUMS` fail-closed (via `sha256sum` or stock `openssl dgst -sha256`), installs the isolated `/jci/scripts/stage_1.sh` hook, runs `verify`, displays an on-screen notification, and writes `greenlight-bootstrap-install.log` to the USB root.
+4. **Unplug USB → reboot → plug Greenlight SD and drive!** Turn ignition OFF, unplug the USB stick, eject your factory Nav SD card, insert your Greenlight SD card, and turn ignition ACC ON.
 
-3. **Path 3 — Bone-Stock `v70` / `v74` Without Open Connect (Guided One-Time Serial Install):**
-   Stock `v70` / `v74` locked factory USB `tweaks.sh` autorun (there is no non-exploit OEM USB/SD auto-exec on `v70`/`v74`). Use our guided host helper to stage `greenlight-bootstrap/` + `SHA256SUMS` onto a FAT32 USB drive and print the exact 3.3 V TTL UART (`115200 8N1`) steps:
-   ```bash
-   ./scripts/bootstrap/serial-install.sh --stage-usb /Volumes/USB_STICK --print-only
-   ```
-   *(Honest `74.00.324A` note: hardened `74.00.324A+` builds locked legacy `user`/`jci` serial credentials; owners without existing shell access can install Open Connect first as a 100% compatible co-resident carrier on supported `74.00.324A+` units, and never need serial.)*
-
-- **One-command clean uninstall (all paths):** Run `sh /tmp/greenlight-bootstrap/greenlight-bootstrap.sh uninstall`. It strips **only** Greenlight's isolated hook and marker block, restoring the byte-identical factory `/jci/scripts/stage_1.sh` when unmodified — or preserving Open Connect / Mazda AIO edits 100% intact if co-resident.
+**Co-Residency, Safety & Reversibility:**
+- **100% Open Connect co-resident:** Both share the identical `docs/boot-spec.md` `CMUBOOT` SD contract. If Open Connect is already installed and already dispatches `greenlight-boot`, the installer detects it and **defers cleanly without modifying Open Connect** — just insert your Greenlight SD card and drive! Otherwise it inserts only an isolated `# BEGIN GREENLIGHT BOOTSTRAP` block in `/jci/scripts/stage_1.sh` (never clobbering `/usr/bin/autostart` or Open Connect).
+- **Verified Stock `74.00.324A` BusyBox compatibility & `0 ms` stock delay:** `greenlight-bootstrap.sh` uses portable POSIX `awk`/`dd` checks compatible with stock Linux `3.0.35` BusyBox (`verify`, `status`, idempotent re-install / hook refresh, and `uninstall`). The installed `stage_1.sh` block launches `/jci/scripts/greenlight-bootstrap-hook.sh` detached via `setsid ... &` (`0 ms` delay to stock Mazda Connect when no Greenlight SD card is inserted), while waiting up to `25 s` (`GL_HOOK_WAIT_S=25`, clamped to `60 s`) for the `0424:4040` USB SD reader to enumerate (`T=17.9–23.4 s`).
+- **One-step plug-and-play uninstall:** Use the `greenlight-usb-uninstaller` bundle (or pass `--uninstall-mode` / drop a 0-byte `UNINSTALL_GREENLIGHT_BOOTSTRAP` file on the USB root) and plug in with ACC ON. It strips **only** Greenlight's isolated hook and marker block, restoring the byte-identical factory `/jci/scripts/stage_1.sh` (or leaving Open Connect / Mazda AIO edits 100% intact).
 - **Forever after (zero flash writes):** All Greenlight OS boots, updates, settings, Bluetooth/CarPlay vaults, and rollbacks happen strictly on the removable SD card. Plug SD to drive Greenlight; pull SD to boot stock Mazda Connect (or Open Connect).
+- *Advanced / bench footnote:* If you already have an SSH/UART shell (or are working on an intermediate `59.00.502`–`v70` bench unit without updating to `74.00.324A`), you can also run `sh /tmp/greenlight-bootstrap/greenlight-bootstrap.sh install && sh /tmp/greenlight-bootstrap/greenlight-bootstrap.sh verify` directly, or print the 3.3 V TTL UART helper via `./scripts/bootstrap/serial-install.sh --stage-usb /Volumes/USB_STICK --print-only`.
 
 ### Factory Mazda Navigation SD Card
 Your Mazda's center console has **one SD card slot**. Before inserting your Greenlight SD card:
@@ -119,7 +110,7 @@ Greenlight OS enforces strict **GPL-3.0 public-vs-local blob separation** via `s
 ./scripts/release-v1.sh --verify-only ./dist/release-v1.0.0 --public-release
 ```
 
-- `--public-release` packages deterministic `.tar.gz`/`.zip` archives for the pre-`59.00.502` USB bootstrapper & uninstaller, guided `v70`/`v74` serial bootstrap bundle, static ARMv7 musl `greenlight-boot` carrier binary, host SD-card packing toolkit, `RELEASE-MANIFEST.json`, and `SHA256SUMS`. It **fails closed** if any proprietary firmware blob, disk `.img`, kernel/initramfs payload, symlink, traversal entry, or private path/hostname is detected in the output or inside any archive.
+- `--public-release` packages deterministic `.tar.gz`/`.zip` archives for the universal zero-serial FAT32 USB bootstrapper & uninstaller (`74.00.324A+` `jci-autoupdate` + `.up` and pre-`59.00.502` `tweaks.sh`), guided legacy serial bootstrap bundle, static ARMv7 musl `greenlight-boot` carrier binary, host SD-card packing toolkit (with `LICENSE`, `NOTICE`, and `LICENSES/MIT-Kenatia.txt`), `RELEASE-MANIFEST.json`, and `SHA256SUMS`. It **fails closed** if any proprietary firmware blob, disk `.img`, kernel/initramfs payload, symlink, traversal entry, or private path/hostname is detected in the output or inside any archive.
 - `--local-sd-bundle` additionally packs and verifies the full 4-partition `greenlight-sd-<ver>.img` using your locally built artifacts and writes a mandatory `LOCAL-USER-BUILD-DO-NOT-REDISTRIBUTE.txt` guard marker (unconditionally rejected by `--verify-only --public-release`).
 
 ---
