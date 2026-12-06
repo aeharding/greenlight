@@ -10,7 +10,7 @@
 use crate::health::DaemonHealthGate;
 use crate::kodo_host::kodo_frame_to_active_view;
 use greenlight_compositor::ui::{
-    self, ActiveView, HardwareStatus, HomeTile, MotionState, SettingsTab, SCREEN_H, SCREEN_W,
+    self, ActiveView, HardwareStatus, SCREEN_H, SCREEN_W,
 };
 use greenlight_compositor::Canvas;
 use greenlight_kodo::state::KodoEngine;
@@ -529,7 +529,7 @@ impl Drop for DrmDisplay {
 pub struct CpuDrmDisplay {
     drm: Option<DrmDisplay>,
     renderer: ui::UiRenderer,
-    motion: MotionState,
+    measured_fps: f32,
     last_presented_view: Option<ActiveView>,
 }
 
@@ -557,7 +557,6 @@ impl CpuDrmDisplay {
     ) -> Self {
         let mut drm = DrmDisplay::open();
         let mut renderer = ui::UiRenderer::new();
-        let motion = MotionState::default();
         if let Some(ref mut disp) = drm {
             let init_view = kodo_frame_to_active_view(engine, init_rev);
             let snap = ui_status.lock().unwrap().clone();
@@ -566,7 +565,7 @@ impl CpuDrmDisplay {
                 height: SCREEN_H,
                 pixels: &mut disp.scratch,
             };
-            renderer.render(&mut canvas, init_view, &snap, &motion, None, None);
+            renderer.render(&mut canvas, init_view, &snap, 60.0, None, None);
             disp.present();
             health_gate.mark_drm_painted("cpu_drm");
             println!("GREENLIGHT_UI_PAINTED_800x480_DRM");
@@ -576,31 +575,22 @@ impl CpuDrmDisplay {
         Self {
             drm,
             renderer,
-            motion,
+            measured_fps: 60.0,
             last_presented_view: None,
         }
     }
 
     pub fn set_measured_fps(&mut self, fps: f32) {
-        self.motion.measured_fps = fps;
+        self.measured_fps = fps;
     }
 
     pub fn present_frame(&mut self, args: CpuPresentArgs<'_>) -> bool {
+        let _ = args.dt;
         let rendered_view = kodo_frame_to_active_view(args.engine, args.rev_hw);
-        let active_home = match rendered_view {
-            ActiveView::Home(t) => t,
-            _ => HomeTile::CarPlay,
-        };
-        let active_tab = match rendered_view {
-            ActiveView::Settings(t) => t,
-            _ => SettingsTab::Display,
-        };
-        self.motion.step(args.dt, active_home, active_tab);
 
         let mut presented = false;
         if let Some(ref mut d) = self.drm {
             if args.now_live_cp && args.shm_carplay_live {
-                self.renderer.note_active_view(ActiveView::CarPlay);
                 if args.proj_frame_updated || self.last_presented_view != Some(rendered_view) {
                     d.present_words(args.proj_buf.as_ptr());
                     self.last_presented_view = Some(rendered_view);
@@ -617,7 +607,7 @@ impl CpuDrmDisplay {
                     &mut canvas,
                     rendered_view,
                     &snap,
-                    &self.motion,
+                    self.measured_fps,
                     if args.carplay_live {
                         Some(args.proj_buf)
                     } else {

@@ -1,151 +1,156 @@
-//! Fast, pre-cached anti-aliased TrueType font renderer (`fontdue` + SIL OFL Inter Light/Regular).
+//! Zero-dependency, zero-allocation 5×7 ASCII bitmap font for the emergency CPU DRM fallback.
 //!
-//! Caches rasterized glyph coverage maps by `(weight, px_size, char)` so drawing crisp,
-//! Mazda Gen-2-grade automotive typography at 60 fps takes < 0.4 ms per frame on i.MX6Q.
+//! Covers printable ASCII (`0x20..=0x7E`) plus middle dot (`·`, U+00B7) in 475 bytes of static
+//! bitmap data so `greenlightd` requires zero TrueType crates or embedded `.ttf` blobs at runtime.
 
 use crate::Canvas;
-use fontdue::{Font, FontSettings, Metrics};
-use std::collections::HashMap;
 
-static INTER_LIGHT: &[u8] = include_bytes!("../assets/Inter-Light.ttf");
-static INTER_REGULAR: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");
+/// 5 columns × 7 rows (LSB = top row, bit 6 = bottom row) for ASCII 0x20 (' ') ..= 0x7E ('~').
+#[rustfmt::skip]
+const FONT_5X7: [[u8; 5]; 95] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00], // ' '
+    [0x00, 0x00, 0x5F, 0x00, 0x00], // '!'
+    [0x00, 0x07, 0x00, 0x07, 0x00], // '"'
+    [0x14, 0x7F, 0x14, 0x7F, 0x14], // '#'
+    [0x24, 0x2A, 0x7F, 0x2A, 0x12], // '$'
+    [0x23, 0x13, 0x08, 0x64, 0x62], // '%'
+    [0x36, 0x49, 0x55, 0x22, 0x50], // '&'
+    [0x00, 0x05, 0x03, 0x00, 0x00], // '\''
+    [0x00, 0x1C, 0x22, 0x41, 0x00], // '('
+    [0x00, 0x41, 0x22, 0x1C, 0x00], // ')'
+    [0x14, 0x08, 0x3E, 0x08, 0x14], // '*'
+    [0x08, 0x08, 0x3E, 0x08, 0x08], // '+'
+    [0x00, 0x50, 0x30, 0x00, 0x00], // ','
+    [0x08, 0x08, 0x08, 0x08, 0x08], // '-'
+    [0x00, 0x60, 0x60, 0x00, 0x00], // '.'
+    [0x20, 0x10, 0x08, 0x04, 0x02], // '/'
+    [0x3E, 0x51, 0x49, 0x45, 0x3E], // '0'
+    [0x00, 0x42, 0x7F, 0x40, 0x00], // '1'
+    [0x42, 0x61, 0x51, 0x49, 0x46], // '2'
+    [0x21, 0x41, 0x45, 0x4B, 0x31], // '3'
+    [0x18, 0x14, 0x12, 0x7F, 0x10], // '4'
+    [0x27, 0x45, 0x45, 0x45, 0x39], // '5'
+    [0x3C, 0x4A, 0x49, 0x49, 0x30], // '6'
+    [0x01, 0x71, 0x09, 0x05, 0x03], // '7'
+    [0x36, 0x49, 0x49, 0x49, 0x36], // '8'
+    [0x06, 0x49, 0x49, 0x29, 0x1E], // '9'
+    [0x00, 0x36, 0x36, 0x00, 0x00], // ':'
+    [0x00, 0x56, 0x36, 0x00, 0x00], // ';'
+    [0x08, 0x14, 0x22, 0x41, 0x00], // '<'
+    [0x14, 0x14, 0x14, 0x14, 0x14], // '='
+    [0x00, 0x41, 0x22, 0x14, 0x08], // '>'
+    [0x02, 0x01, 0x51, 0x09, 0x06], // '?'
+    [0x32, 0x49, 0x79, 0x41, 0x3E], // '@'
+    [0x7E, 0x11, 0x11, 0x11, 0x7E], // 'A'
+    [0x7F, 0x49, 0x49, 0x49, 0x36], // 'B'
+    [0x3E, 0x41, 0x41, 0x41, 0x22], // 'C'
+    [0x7F, 0x41, 0x41, 0x22, 0x1C], // 'D'
+    [0x7F, 0x49, 0x49, 0x49, 0x41], // 'E'
+    [0x7F, 0x09, 0x09, 0x09, 0x01], // 'F'
+    [0x3E, 0x41, 0x49, 0x49, 0x7A], // 'G'
+    [0x7F, 0x08, 0x08, 0x08, 0x7F], // 'H'
+    [0x00, 0x41, 0x7F, 0x41, 0x00], // 'I'
+    [0x20, 0x40, 0x41, 0x3F, 0x01], // 'J'
+    [0x7F, 0x08, 0x14, 0x22, 0x41], // 'K'
+    [0x7F, 0x40, 0x40, 0x40, 0x40], // 'L'
+    [0x7F, 0x02, 0x0C, 0x02, 0x7F], // 'M'
+    [0x7F, 0x04, 0x08, 0x10, 0x7F], // 'N'
+    [0x3E, 0x41, 0x41, 0x41, 0x3E], // 'O'
+    [0x7F, 0x09, 0x09, 0x09, 0x06], // 'P'
+    [0x3E, 0x41, 0x51, 0x21, 0x5E], // 'Q'
+    [0x7F, 0x09, 0x19, 0x29, 0x46], // 'R'
+    [0x46, 0x49, 0x49, 0x49, 0x31], // 'S'
+    [0x01, 0x01, 0x7F, 0x01, 0x01], // 'T'
+    [0x3F, 0x40, 0x40, 0x40, 0x3F], // 'U'
+    [0x1F, 0x20, 0x40, 0x20, 0x1F], // 'V'
+    [0x3F, 0x40, 0x38, 0x40, 0x3F], // 'W'
+    [0x63, 0x14, 0x08, 0x14, 0x63], // 'X'
+    [0x07, 0x08, 0x70, 0x08, 0x07], // 'Y'
+    [0x61, 0x51, 0x49, 0x45, 0x43], // 'Z'
+    [0x00, 0x7F, 0x41, 0x41, 0x00], // '['
+    [0x02, 0x04, 0x08, 0x10, 0x20], // '\\'
+    [0x00, 0x41, 0x41, 0x7F, 0x00], // ']'
+    [0x04, 0x02, 0x01, 0x02, 0x04], // '^'
+    [0x40, 0x40, 0x40, 0x40, 0x40], // '_'
+    [0x00, 0x01, 0x02, 0x04, 0x00], // '`'
+    [0x20, 0x54, 0x54, 0x54, 0x78], // 'a'
+    [0x7F, 0x48, 0x44, 0x44, 0x38], // 'b'
+    [0x38, 0x44, 0x44, 0x44, 0x20], // 'c'
+    [0x38, 0x44, 0x44, 0x48, 0x7F], // 'd'
+    [0x38, 0x54, 0x54, 0x54, 0x18], // 'e'
+    [0x08, 0x7E, 0x09, 0x01, 0x02], // 'f'
+    [0x0C, 0x52, 0x52, 0x52, 0x3E], // 'g'
+    [0x7F, 0x08, 0x04, 0x04, 0x78], // 'h'
+    [0x00, 0x44, 0x7D, 0x40, 0x00], // 'i'
+    [0x20, 0x40, 0x44, 0x3D, 0x00], // 'j'
+    [0x7F, 0x10, 0x28, 0x44, 0x00], // 'k'
+    [0x00, 0x41, 0x7F, 0x40, 0x00], // 'l'
+    [0x7C, 0x04, 0x18, 0x04, 0x78], // 'm'
+    [0x7C, 0x08, 0x04, 0x04, 0x78], // 'n'
+    [0x38, 0x44, 0x44, 0x44, 0x38], // 'o'
+    [0x7C, 0x14, 0x14, 0x14, 0x08], // 'p'
+    [0x08, 0x14, 0x14, 0x18, 0x7C], // 'q'
+    [0x7C, 0x08, 0x04, 0x04, 0x08], // 'r'
+    [0x48, 0x54, 0x54, 0x54, 0x20], // 's'
+    [0x04, 0x3F, 0x44, 0x40, 0x20], // 't'
+    [0x3C, 0x40, 0x40, 0x20, 0x7C], // 'u'
+    [0x1C, 0x20, 0x40, 0x20, 0x1C], // 'v'
+    [0x3C, 0x40, 0x30, 0x40, 0x3C], // 'w'
+    [0x44, 0x28, 0x10, 0x28, 0x44], // 'x'
+    [0x0C, 0x50, 0x50, 0x50, 0x3C], // 'y'
+    [0x44, 0x64, 0x54, 0x4C, 0x44], // 'z'
+    [0x00, 0x08, 0x36, 0x41, 0x00], // '{'
+    [0x00, 0x00, 0x7F, 0x00, 0x00], // '|'
+    [0x00, 0x41, 0x36, 0x08, 0x00], // '}'
+    [0x10, 0x08, 0x08, 0x10, 0x08], // '~'
+];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Weight {
-    Light,
-    Regular,
-}
+const MIDDLE_DOT: [u8; 5] = [0x00, 0x18, 0x18, 0x00, 0x00];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct GlyphKey {
-    weight: Weight,
-    px_tenths: u16,
-    ch: char,
-}
-
-struct CachedGlyph {
-    metrics: Metrics,
-    bitmap: Vec<u8>,
-}
-
-pub struct FontEngine {
-    light: Font,
-    regular: Font,
-    cache: HashMap<GlyphKey, CachedGlyph>,
-}
-
-impl Default for FontEngine {
-    fn default() -> Self {
-        Self::new()
+fn glyph_cols(ch: char) -> [u8; 5] {
+    match ch {
+        ' '..='~' => FONT_5X7[(ch as usize) - 0x20],
+        '\u{00B7}' | '\u{2022}' => MIDDLE_DOT,
+        '\u{203A}' => FONT_5X7[(b'>' - 0x20) as usize],
+        _ => FONT_5X7[(b'?' - 0x20) as usize],
     }
 }
 
-impl FontEngine {
-    pub fn new() -> Self {
-        let light = Font::from_bytes(INTER_LIGHT, FontSettings::default())
-            .expect("valid Inter-Light.ttf");
-        let regular = Font::from_bytes(INTER_REGULAR, FontSettings::default())
-            .expect("valid Inter-Regular.ttf");
-        Self {
-            light,
-            regular,
-            cache: HashMap::with_capacity(512),
-        }
+/// Width in pixels of `text` rendered at integer `scale` (`>= 1`).
+pub fn measure_width(scale: usize, text: &str) -> usize {
+    let s = scale.max(1);
+    let chars = text.chars().count();
+    if chars == 0 {
+        0
+    } else {
+        chars * 6 * s - s
     }
+}
 
-    fn get_glyph(&mut self, weight: Weight, px: f32, ch: char) -> &CachedGlyph {
-        let px_tenths = (px * 10.0).round().clamp(60.0, 1200.0) as u16;
-        let key = GlyphKey {
-            weight,
-            px_tenths,
-            ch,
-        };
-        if !self.cache.contains_key(&key) {
-            let font = match weight {
-                Weight::Light => &self.light,
-                Weight::Regular => &self.regular,
-            };
-            let (metrics, bitmap) = font.rasterize(ch, px_tenths as f32 / 10.0);
-            self.cache.insert(key, CachedGlyph { metrics, bitmap });
-        }
-        self.cache.get(&key).unwrap()
-    }
-
-    pub fn measure_width(&mut self, weight: Weight, px: f32, text: &str) -> f32 {
-        let mut w = 0.0f32;
-        for ch in text.chars() {
-            let g = self.get_glyph(weight, px, ch);
-            w += g.metrics.advance_width;
-        }
-        w
-    }
-
-    /// Draw anti-aliased text with baseline at `(x, baseline_y)`, RGB color `col`, and opacity `alpha` (`0..=255`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_text(
-        &mut self,
-        c: &mut Canvas<'_>,
-        x: f32,
-        baseline_y: f32,
-        weight: Weight,
-        px: f32,
-        col: u32,
-        alpha: u8,
-        text: &str,
-    ) {
-        if alpha == 0 {
-            return;
-        }
-        let sr = (col >> 16) & 0xff;
-        let sg = (col >> 8) & 0xff;
-        let sb = col & 0xff;
-        let a_scale = alpha as u32;
-
-        let mut pen_x = x;
-        for ch in text.chars() {
-            let g = self.get_glyph(weight, px, ch);
-            let gw = g.metrics.width;
-            let gh = g.metrics.height;
-            let gx = (pen_x + g.metrics.xmin as f32).round() as i32;
-            let gy = (baseline_y - g.metrics.ymin as f32 - gh as f32).round() as i32;
-
-            for row in 0..gh {
-                let py = gy + row as i32;
-                if py < 0 || py >= c.height as i32 {
-                    continue;
-                }
-                let row_off = (py as usize) * c.width;
-                let bmp_off = row * gw;
-                for col_i in 0..gw {
-                    let cov = g.bitmap[bmp_off + col_i] as u32;
-                    if cov == 0 {
-                        continue;
-                    }
-                    let px_i = gx + col_i as i32;
-                    if px_i < 0 || px_i >= c.width as i32 {
-                        continue;
-                    }
-                    let eff = (cov * a_scale) / 255;
-                    if eff == 0 {
-                        continue;
-                    }
-                    let idx = row_off + px_i as usize;
-                    if eff >= 254 {
-                        c.pixels[idx] = 0xff00_0000 | (sr << 16) | (sg << 8) | sb;
-                    } else {
-                        let dst = c.pixels[idx];
-                        let dr = (dst >> 16) & 0xff;
-                        let dg = (dst >> 8) & 0xff;
-                        let db = dst & 0xff;
-                        let inv = 255 - eff;
-                        let r = (sr * eff + dr * inv) / 255;
-                        let g_c = (sg * eff + dg * inv) / 255;
-                        let b = (sb * eff + db * inv) / 255;
-                        c.pixels[idx] = 0xff00_0000 | (r << 16) | (g_c << 8) | b;
+/// Draw crisp bitmap text with top-left corner at `(x, y)` at integer `scale` (`>= 1`).
+pub fn draw_text(c: &mut Canvas<'_>, x: usize, y: usize, scale: usize, color: u32, text: &str) {
+    let s = scale.max(1);
+    let col = color | 0xff00_0000;
+    let mut pen_x = x;
+    for ch in text.chars() {
+        let cols = glyph_cols(ch);
+        for (cx, &bits) in cols.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            for row in 0..7 {
+                if (bits & (1 << row)) != 0 {
+                    let px = pen_x + cx * s;
+                    let py = y + row * s;
+                    if px < c.width && py < c.height {
+                        c.fill_rect(px, py, s, s, col);
                     }
                 }
             }
-            pen_x += g.metrics.advance_width;
+        }
+        pen_x = pen_x.saturating_add(6 * s);
+        if pen_x >= c.width {
+            break;
         }
     }
 }

@@ -33,7 +33,7 @@ mod video_ipc;
 #[cfg(target_os = "linux")]
 mod vip_loop;
 
-use greenlight_compositor::ui::{self, ActiveView, HardwareStatus, HomeTile, MotionState, SettingsTab};
+use greenlight_compositor::ui::{self, ActiveView, HardwareStatus, HomeTile, SettingsTab};
 use greenlight_compositor::{ActiveSurface, Canvas, CompositorState};
 use greenlight_hal::{CarCommand, CarHal, PowerCommand, ProjectionKind};
 use greenlight_hal_sim::SimHal;
@@ -108,31 +108,23 @@ fn run_render_preview(dir: &str) {
         wdi_kicks: 256,
         ..Default::default()
     };
-    let mut motion = MotionState {
-        dial_pos: 0.0,
-        time_s: 14.2,
-        ..Default::default()
-    };
-
     let mut pixels = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
     let cases = [
-        ("home-carplay.ppm", ActiveView::Home(HomeTile::CarPlay), 0.0f32),
-        ("home-camera.ppm", ActiveView::Home(HomeTile::Camera), 2.0f32),
-        ("carplay.ppm", ActiveView::CarPlay, 0.0f32),
-        ("camera.ppm", ActiveView::BackupCamera, 2.0f32),
-        ("entertainment.ppm", ActiveView::Entertainment, 1.0f32),
-        ("navigation.ppm", ActiveView::Navigation, 3.0f32),
-        ("settings-mazda.ppm", ActiveView::Settings(SettingsTab::MazdaVehicle), 4.0f32),
+        ("home-carplay.ppm", ActiveView::Home(HomeTile::CarPlay)),
+        ("home-camera.ppm", ActiveView::Home(HomeTile::Camera)),
+        ("carplay.ppm", ActiveView::CarPlay),
+        ("camera.ppm", ActiveView::BackupCamera),
+        ("entertainment.ppm", ActiveView::Entertainment),
+        ("navigation.ppm", ActiveView::Navigation),
+        ("settings-mazda.ppm", ActiveView::Settings(SettingsTab::MazdaVehicle)),
     ];
-    for (name, view, dial) in cases {
-        motion.dial_pos = dial;
-        motion.settings_pos = 2.0;
+    for (name, view) in cases {
         let mut canvas = Canvas {
             width: ui::SCREEN_W,
             height: ui::SCREEN_H,
             pixels: &mut pixels,
         };
-        renderer.render(&mut canvas, view, &hw, &motion, None, None);
+        renderer.render(&mut canvas, view, &hw, 60.0, None, None);
         let full = format!("{dir}/{name}");
         write_ppm(&full, &pixels, ui::SCREEN_W, ui::SCREEN_H).unwrap();
     }
