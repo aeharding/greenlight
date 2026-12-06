@@ -60,23 +60,31 @@ fn data_tables_and_helpers_match_spec() {
     assert!((preset_center_x(0) - 68.0).abs() < 1e-4);
     assert!((preset_center_x(2) - 333.6).abs() < 1e-4);
 
-    // 4 USB tracks
+    // 4 USB sample tracks in desktop sim (new_live() boots with 0)
     assert_eq!(eng.usb_tracks().len(), 4);
     assert_eq!(eng.usb_tracks()[0].title, "Awake");
     assert_eq!(eng.usb_tracks()[3].title, "Instant Crush");
 
-    // 5 Settings categories with exact row counts
-    assert_eq!(eng.settings_cats().len(), 5);
-    assert_eq!(eng.settings_cats()[0].name, "Audio");
-    assert_eq!(eng.settings_cats()[0].rows.len(), 7);
-    assert_eq!(eng.settings_cats()[1].name, "Vehicle");
-    assert_eq!(eng.settings_cats()[1].rows.len(), 9);
-    assert_eq!(eng.settings_cats()[2].name, "Display");
-    assert_eq!(eng.settings_cats()[2].rows.len(), 8);
-    assert_eq!(eng.settings_cats()[3].name, "CarPlay");
-    assert_eq!(eng.settings_cats()[3].rows.len(), 5);
-    assert_eq!(eng.settings_cats()[4].name, "System");
-    assert_eq!(eng.settings_cats()[4].rows.len(), 6);
+    // Honest v1.0 4 Settings categories with exact row counts (#29)
+    assert_eq!(eng.settings_cats().len(), 4);
+    assert_eq!(eng.settings_cats()[CAT_AUDIO].name, "Audio");
+    assert_eq!(eng.settings_cats()[CAT_AUDIO].rows.len(), 2);
+    assert_eq!(eng.settings_cats()[CAT_DISPLAY].name, "Display");
+    assert_eq!(eng.settings_cats()[CAT_DISPLAY].rows.len(), 7);
+    assert_eq!(eng.settings_cats()[CAT_CARPLAY].name, "CarPlay");
+    assert_eq!(eng.settings_cats()[CAT_CARPLAY].rows.len(), 5); // 3 fixed + 1 default paired + Status
+    assert_eq!(eng.settings_cats()[CAT_SYSTEM].name, "System");
+    assert_eq!(eng.settings_cats()[CAT_SYSTEM].rows.len(), 6);
+
+    // Dynamic N-category Horizon Ridge spacing (#29: N=4 -> 130,310,490,670; N=5 -> 88,244,400,556,712)
+    assert!((settings_cat_x(0, 4) - 130.0).abs() < 1e-4);
+    assert!((settings_cat_x(1, 4) - 310.0).abs() < 1e-4);
+    assert!((settings_cat_x(2, 4) - 490.0).abs() < 1e-4);
+    assert!((settings_cat_x(3, 4) - 670.0).abs() < 1e-4);
+    assert!((settings_cat_x(0, 5) - 88.0).abs() < 1e-4);
+    assert!((settings_cat_x(2, 5) - 400.0).abs() < 1e-4);
+    assert_eq!(format_ssp_passkey(482_910), "482  910");
+    assert_eq!(format_ssp_passkey(7_042), "007  042");
 
     // Zero-alloc formatters
     assert_eq!(format_slider_val(2, " dB", true), "+2 dB");
@@ -343,8 +351,10 @@ fn morphing_glyph_48_points_endpoints_and_smoothstep_midpoint() {
 #[test]
 fn settings_1_row_lookahead_scroll_window() {
     let mut eng = wake_engine();
-    // Navigate to Settings -> Audio (7 rows, 4 visible, max_top = 3)
+    // Navigate to Settings -> Display (CAT_DISPLAY = 1, 7 rows, 4 visible, max_top = 3)
     eng.handle_input(KodoInput::GoScreen(Screen::Settings), 2.0);
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.01); // Audio -> Display
+    assert_eq!(eng.frame().set_cat_idx, CAT_DISPLAY);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.02); // Rail -> Pane (row 0)
     assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
     assert_eq!(eng.frame().set_row_idx, 0);
@@ -396,12 +406,16 @@ fn hard_keys_nav_home_back_music_and_clock_temp_omission() {
         KodoInput::ClockSync {
             hour_24: 17,
             minute: 8,
+            date_label: StackStr::from_str_trunc("MON · JUN 1"),
+            clock_valid: true,
             outside_temp_f: None,
         },
         2.0,
     );
     assert_eq!(eng.frame().clock_hour_24, 17);
     assert_eq!(eng.frame().clock_min, 8);
+    assert!(eng.frame().clock_valid);
+    assert_eq!(eng.frame().date_label, "MON · JUN 1");
     assert_eq!(eng.frame().outside_temp_f, None);
 
     // Back from Home steps to CarPlay (Z=1 -> Z=0)
@@ -730,11 +744,11 @@ fn touch_parity_1tap_cycle_back_chevron_carplay_jump_beads_sliders_and_fm() {
     );
     assert_eq!(eng.frame().screen, Screen::Settings);
 
-    // Tap Display category on Horizon Ridge (cat 2 -> x = 88 + 2*156 = 400, y = 95)
+    // Tap Display category on Horizon Ridge (N=4: Display = cat 1 -> x = 310, y = 95)
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
-            x: 400.0,
+            x: 310.0,
             y: 95.0,
         },
         2.2,
@@ -742,12 +756,12 @@ fn touch_parity_1tap_cycle_back_chevron_carplay_jump_beads_sliders_and_fm() {
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Up,
-            x: 400.0,
+            x: 310.0,
             y: 95.0,
         },
         2.25,
     );
-    assert_eq!(eng.frame().set_cat_idx, 2);
+    assert_eq!(eng.frame().set_cat_idx, CAT_DISPLAY);
 
     // 1-tap Cycle row (Display -> Illumination at row 0, y = 184): cycles Auto(0) -> Night(1) -> Day(2)
     eng.handle_input(
@@ -942,9 +956,9 @@ fn zero_reallocation_in_step_and_handle_input_hot_loop() {
 fn settings_vertical_touch_drag_rubber_band_and_inertial_flick() {
     let mut eng = wake_engine();
     eng.handle_input(KodoInput::GoScreen(Screen::Settings), 2.0);
-    // Select Vehicle category (cat 1, 8 rows -> max_top = 4, max_px = 272)
+    // Select Display category (cat 1, 7 rows -> max_top = 3, max_px = 204)
     eng.handle_input(KodoInput::CommanderRotate(1), 2.02);
-    assert_eq!(eng.frame().set_cat_idx, 1);
+    assert_eq!(eng.frame().set_cat_idx, CAT_DISPLAY);
 
     // Drag downward past top -> rubber-band overscroll (< 0, bounded by -220)
     eng.handle_input(
@@ -1261,13 +1275,18 @@ fn hard_key_music_fm_usb_toggle_and_home_z2_stop_mapping() {
     eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.40);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
 
-    // Music on FM when usb_tracks is empty is a no-op
+    // Music on FM when usb_tracks is empty still toggles cleanly to honest USB empty screen (#29)
     eng.handle_input(KodoInput::GoScreen(Screen::Fm), 2.45);
-    eng.usb_tracks.clear();
+    eng.set_usb_tracks(UsbDriveState::Unplugged, &[]);
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::Music), 2.50);
     assert_eq!(eng.frame().screen, Screen::Fm);
-    assert_eq!(eng.frame().audio_source, AudioSource::Fm);
+    assert_eq!(eng.frame().audio_source, AudioSource::Usb);
+    assert_eq!(eng.frame().usb_drive_state, UsbDriveState::Unplugged);
+    // Pushing play on empty USB never emits fake UsbSetPlaying(true)
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.55);
+    assert!(!eng.frame().usb_playing);
     assert!(eng.drain_actions().next().is_none());
 }
 
@@ -1378,4 +1397,247 @@ fn night_scrim_call_timer_sync_and_live_rds_respect_fmvss111_reverse() {
     assert_eq!(rds.rt.as_str(), "Morning Edition");
     eng.clear_live_rds();
     assert!(eng.live_rds().is_none());
+}
+
+#[test]
+fn issue_28_standby_modes_120s_expiry_ssp_confirm_and_0ms_reverse_preemption() {
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 75, 1.0 / 60.0, 0.0);
+    let _ = eng.drain_actions().count();
+
+    // Cold live boot: 0 paired phones, honest NoDevicesPaired, clock_valid=false, no steering/cam lock
+    assert_eq!(eng.frame().carplay_status, CarPlayLinkStatus::NoDevicesPaired);
+    assert!(!eng.frame().clock_valid);
+    assert!(!eng.frame().has_live_steering);
+    assert!(!eng.frame().camera_signal_live);
+    assert!(eng.usb_tracks().is_empty());
+    assert_eq!(eng.frame().usb_drive_state, UsbDriveState::Unplugged);
+
+    // Pushing CarPlay on Home Stop 0 when disconnected NEVER silently no-ops -> enters Mode 1 Pairing!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
+    assert_eq!(eng.frame().standby_mode, StandbyMode::Pairing);
+    assert!(eng.frame().pairing_active);
+    assert!(eng.drain_actions().any(|a| a == KodoAction::StartBtPairing));
+
+    // Incoming 6-digit SSP numeric comparison opens Zero-Box Confirm with default focus Right ("Pair")
+    eng.handle_input(
+        KodoInput::SspConfirmRequest {
+            device_name: StackStr::from_str_trunc("Sarah's iPhone"),
+            passkey: 482_910,
+        },
+        t + 0.1,
+    );
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::SspPasskey {
+            passkey: 482_910,
+            device_name: StackStr::from_str_trunc("Sarah's iPhone"),
+        })
+    );
+    assert!(eng.frame().confirm_focus_right, "SSP must default focus to Pair");
+
+    // FMVSS 111: Hardware Reverse preempts SSP overlay in 0 ms!
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.2);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().rev_w, 1.0);
+    assert_eq!(eng.frame().confirm_active, None);
+    assert_eq!(eng.frame().confirm_w, 0.0);
+
+    // Exiting Reverse restores Standby + SSP cleanly; CommanderPush accepts Pair
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.3);
+    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
+    assert!(eng.frame().confirm_active.is_some());
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.4);
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::RespondSspConfirm { accepted: true }));
+    assert!(eng.frame().confirm_active.is_none());
+
+    // 120 s timed discoverability auto-expires to CancelBtPairing (WL1285Q coex #11!)
+    eng.set_pairing_state(true, 0.15, false, "Mazda Greenlight");
+    let _ = eng.drain_actions().count();
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t + 0.5);
+    assert!(!eng.frame().pairing_active);
+    assert!(eng.frame().pairing_expired);
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::CancelBtPairing { expired: true }));
+
+    // Mode 2: With 1+ paired phones, Home Stop 0 transitions Connecting -> WaitingForPhone after 15 s
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
+    ]);
+    assert_eq!(eng.frame().carplay_status, CarPlayLinkStatus::Connecting);
+    assert_eq!(eng.frame().carplay_device_name, "Alex's iPhone");
+    // Step 16 seconds (960 frames @ 60Hz)
+    t = step_frames(&mut eng, 960, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().carplay_status, CarPlayLinkStatus::WaitingForPhone);
+
+    // Pushing Home Stop 0 now opens Mode 2 DeviceList; pushing row 0 emits ConnectPairedDevice(0)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
+    assert_eq!(eng.frame().standby_mode, StandbyMode::DeviceList);
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.05);
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::ConnectPairedDevice(0)));
+
+    // CarPlay connecting while on Standby seamlessly transitions straight into CarPlay!
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.1);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    // Mode 3: CarPlay fault displays amber Fault status and RetryCarPlay action
+    eng.handle_input(KodoInput::CarPlayConnected(false), t + 0.2);
+    eng.handle_input(
+        KodoInput::CarPlayFault(Some(StackStr::from_str_trunc("MFi Auth Chip Fault"))),
+        t + 0.25,
+    );
+    assert_eq!(eng.frame().carplay_status, CarPlayLinkStatus::Fault);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.3);
+    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
+    assert_eq!(eng.frame().standby_mode, StandbyMode::Fault);
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.35);
+    assert!(eng.drain_actions().any(|a| a == KodoAction::RetryCarPlay));
+}
+
+#[test]
+fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), 2.0);
+    // Navigate to System category (CAT_SYSTEM = 3)
+    for _ in 0..3 {
+        eng.handle_input(KodoInput::CommanderRotate(1), 2.05);
+    }
+    assert_eq!(eng.frame().set_cat_idx, CAT_SYSTEM);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.10); // Rail -> Pane (row 0 = Reverse Guides)
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.15); // row 1 = Reboot to Stock Mazda
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.20); // open confirm
+
+    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::RebootToStock));
+    assert!(!eng.frame().confirm_focus_right, "Reboot MUST default focus to Cancel!");
+
+    // Immediate Push cancels safely (zero reboot emitted!)
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.25);
+    assert!(eng.frame().confirm_active.is_none());
+    assert!(eng.drain_actions().next().is_none());
+
+    // Re-open, rotate Right to "Reboot", push -> emits RequestRebootToStock!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.30);
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.35);
+    assert!(eng.frame().confirm_focus_right);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.40);
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::RequestRebootToStock));
+
+    // Row 2 = Clear Pairings: default focus Cancel, touch right half confirms ClearPairings
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.45);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.50);
+    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::ClearPairings));
+    assert!(!eng.frame().confirm_focus_right, "Clear Pairings MUST default focus to Cancel!");
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 540.0,
+            y: 388.0,
+        },
+        2.55,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 540.0,
+            y: 388.0,
+        },
+        2.60,
+    );
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::RequestClearPairings));
+}
+
+#[test]
+fn p0_4_p2_2_p2_5_silent_goscreen_nav_ducking_default_live_call_tap_and_reverse_vol_drag() {
+    let mut eng = KodoEngine::new_live();
+    let _ = step_frames(&mut eng, 120, 1.0 / 60.0, 0.0);
+    let _ = eng.drain_actions().count();
+
+    // P2-2: Nav Ducking default is Balanced (idx=1, -12 dB matching AudioDspRouter::DEFAULT_NAV_DUCK_DB)
+    match eng.settings_cats()[CAT_AUDIO].rows[AUDIO_ROW_NAV_DUCKING].kind {
+        SettingKind::Cycle { options, idx } => {
+            assert_eq!(idx, 1);
+            assert_eq!(options[idx], "Balanced");
+        }
+        other => panic!("expected Cycle for Nav Ducking, got {other:?}"),
+    }
+
+    // P0-4: Programmatic KodoInput::GoScreen does NOT emit FocusCarPlay / ReturnFromCarPlay actions!
+    eng.handle_input(KodoInput::CarPlayConnected(true), 2.1);
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), 2.2);
+    assert!(eng.drain_actions().next().is_none());
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 2.3);
+    assert!(eng.drain_actions().next().is_none());
+
+    // P2-5(a): Live CallTimerSync(Some(42)) (with call_elapsed_s == None) enables top-center tap to CarPlay!
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), 2.4);
+    eng.handle_input(KodoInput::CallTimerSync(Some(42)), 2.45);
+    assert_eq!(eng.frame().active_call_secs, Some(42));
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 34.0,
+        },
+        2.5,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 34.0,
+        },
+        2.52,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    // P2-5(b): Volume drag during hardware Reverse works even when an SSP confirm overlay is hidden behind Reverse!
+    eng.handle_input(
+        KodoInput::SspConfirmRequest {
+            device_name: StackStr::from_str_trunc("iPhone"),
+            passkey: 482_910,
+        },
+        2.6,
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 2.65);
+    eng.handle_input(KodoInput::VolumeDelta(2), 2.68);
+    let _ = step_frames(&mut eng, 20, 1.0 / 60.0, 2.70);
+    let before_vol = eng.frame().vol_level;
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 680.0,
+            y: 455.0,
+        },
+        3.1,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 680.0,
+            y: 455.0,
+        },
+        3.12,
+    );
+    assert_ne!(
+        eng.frame().vol_level,
+        before_vol,
+        "volume filament drag during Reverse must still work when SSP confirm is hidden behind Reverse"
+    );
 }

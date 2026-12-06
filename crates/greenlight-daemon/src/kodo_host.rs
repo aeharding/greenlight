@@ -13,7 +13,9 @@
 
 use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
 use greenlight_kodo::platform::{ExternalVideoFrame, DRM_FORMAT_NV12, DRM_FORMAT_YUV420};
-use greenlight_kodo::state::{AudioSource, KodoEngine, KodoInput, Screen, SettingsZone};
+use greenlight_kodo::state::{
+    AudioSource, KodoEngine, KodoInput, Screen, SettingsZone, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM,
+};
 
 /// FMVSS 111 minimum LVDS backlight floor while hardware Reverse is engaged (`30%` of `5000`).
 /// Prevents `SetBrightness(0)` or night-mode screen-off from blanking the backup camera.
@@ -306,10 +308,10 @@ pub fn apply_daemon_view_to_kodo(engine: &mut KodoEngine, view: ActiveView, now_
                 return;
             }
             let target_cat = match tab {
-                SettingsTab::Display => 2,
-                SettingsTab::Connectivity => 3,
-                SettingsTab::MazdaVehicle => 1,
-                SettingsTab::System => 4,
+                SettingsTab::Display => CAT_DISPLAY,
+                SettingsTab::Connectivity => CAT_CARPLAY,
+                SettingsTab::MazdaVehicle => CAT_CARPLAY,
+                SettingsTab::System => CAT_SYSTEM,
             };
             let cur_cat = engine.frame().set_cat_idx;
             let step = if target_cat > cur_cat { 1 } else { -1 };
@@ -747,7 +749,7 @@ mod tests {
         eng.step(1.0 / 60.0, 0.1);
         apply_daemon_view_to_kodo(&mut eng, ActiveView::Settings(SettingsTab::Display), 0.2);
         assert_eq!(eng.frame().screen, Screen::Settings);
-        assert_eq!(eng.frame().set_cat_idx, 2);
+        assert_eq!(eng.frame().set_cat_idx, CAT_DISPLAY);
 
         apply_daemon_view_to_kodo(&mut eng, ActiveView::CarPlay, 0.3);
         assert_eq!(eng.frame().screen, Screen::CarPlay);
@@ -781,7 +783,7 @@ mod tests {
         eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 0.4);
         apply_daemon_view_to_kodo(&mut eng, ActiveView::Settings(SettingsTab::System), 0.5);
         assert_eq!(eng.frame().screen, Screen::Settings);
-        assert_eq!(eng.frame().set_cat_idx, 4);
+        assert_eq!(eng.frame().set_cat_idx, CAT_SYSTEM);
     }
 
     #[test]

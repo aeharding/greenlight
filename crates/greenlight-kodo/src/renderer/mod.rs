@@ -23,7 +23,9 @@ use crate::msdf::{
 use crate::renderer::geometry::{smoothstep, RibbonBatcher, RibbonVertex, StackStr};
 use crate::renderer::gl::*;
 use crate::state::{
-    AudioSource, AudioStream, FmMode, KodoEngine, KodoFrameState, SettingKind, SettingsZone,
+    format_ssp_passkey, settings_cat_x, settings_cat_y, AudioSource, AudioStream,
+    CarPlayLinkStatus, ConfirmKind, FmMode, KodoEngine, KodoFrameState, SettingKind, SettingsZone,
+    StandbyMode, UsbDriveState, PAIRING_WINDOW_SECS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP,
 };
 use crate::{SCREEN_H, SCREEN_W};
 
@@ -78,6 +80,7 @@ struct KawaseProgram {
     u_offset: GLint,
     u_sat: GLint,
     u_flip_y: GLint,
+    u_vib_gain: GLint,
 }
 
 struct CompositeProgram {
@@ -171,6 +174,13 @@ pub struct KodoRenderer {
     vbo_ribbon_orphaned: bool,
     vbo_text_orphaned: bool,
 
+    // GC2000 60.0 FPS Home bokeh cache: throttles 4-pass Kawase pyramid to 20 Hz on settled Home
+    // while refreshing immediately on transitions, Volume veil, Day/Night shifts, or fresh uploads.
+    blur_valid: bool,
+    blur_vib_q: i32,
+    blur_frame_skip: u8,
+    prev_cp_underlay_vis: bool,
+
     ribbons: RibbonBatcher,
     text: TextBatcher,
     str_buf: StackStr<128>,
@@ -216,6 +226,7 @@ impl KodoRenderer {
                 u_offset: gl.uniform_loc(prog, "uOffset"),
                 u_sat: gl.uniform_loc(prog, "uSat"),
                 u_flip_y: gl.uniform_loc(prog, "uFlipY"),
+                u_vib_gain: gl.uniform_loc(prog, "uVibGain"),
                 prog,
             }
         };
@@ -234,6 +245,7 @@ impl KodoRenderer {
                 u_offset: gl.uniform_loc(prog, "uOffset"),
                 u_sat: gl.uniform_loc(prog, "uSat"),
                 u_flip_y: gl.uniform_loc(prog, "uFlipY"),
+                u_vib_gain: -1,
                 prog,
             })
         } else {
@@ -434,6 +446,10 @@ impl KodoRenderer {
             vbo_text_cursor: 0,
             vbo_ribbon_orphaned: false,
             vbo_text_orphaned: false,
+            blur_valid: false,
+            blur_vib_q: -1,
+            blur_frame_skip: 0,
+            prev_cp_underlay_vis: false,
             ribbons: RibbonBatcher::new(MAX_RIBBON_VERTS),
             text: TextBatcher::new(atlas, MAX_TEXT_GLYPHS),
             str_buf: StackStr::new(),
@@ -454,6 +470,7 @@ impl KodoRenderer {
         if rgba.len() < (SCREEN_W * SCREEN_H * 4) as usize {
             return;
         }
+        self.blur_valid = false;
         unsafe {
             (self.gl.active_texture)(GL_TEXTURE0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
@@ -496,6 +513,9 @@ impl KodoRenderer {
     /// Bind a zero-copy CODA960 `EGLImage` CarPlay texture (ARMv7 Etnaviv path).
     /// Tuple is `(gl_tex_id, is_texture_external_oes)`.
     pub fn set_external_carplay_texture(&mut self, tex_id: Option<(GLuint, bool)>) {
+        if self.external_carplay_tex.is_some() != tex_id.is_some() {
+            self.blur_valid = false;
+        }
         self.external_carplay_tex = tex_id;
     }
 
@@ -526,28 +546,75 @@ impl KodoRenderer {
 
         // ------------------------------------------------------------------
         // SAFETY FAST-PATH (FMVSS 111): Instant 0ms Reverse Camera Cut
+        // Preempts CarPlay Standby, BT Pairing, and ALL Confirmation Overlays at 0 ms!
         // ------------------------------------------------------------------
         if f.rev_w > 0.5 {
-            if f.vol_alpha > 0.015 {
-                let (rev_src, rev_ext) = self.external_reverse_tex.unwrap_or((self.tex_reverse, false));
-                self.run_kawase_pyramid(rev_src, rev_ext, self.tex_reverse, 1.0);
-                self.last_stats.kawase_ran = true;
+            if f.camera_signal_live {
+                if f.vol_alpha > 0.015 {
+                    let (rev_src, rev_ext) = self.external_reverse_tex.unwrap_or((self.tex_reverse, false));
+                    self.run_kawase_pyramid(rev_src, rev_ext, self.tex_reverse, 1.0, 0.0);
+                    // Reverse overwrote fbo_blur_b — force immediate CarPlay re-blur on exit!
+                    self.blur_valid = false;
+                    self.last_stats.kawase_ran = true;
+                }
+                self.draw_base_composite(f, target_fbo);
+            } else {
+                // FMVSS 111 degraded no-signal path (P2-1): unconditionally clear target_fbo to
+                // pure #000000 black and skip draw_base_composite so a stale zero-copy external
+                // camera EGLImage can NEVER bleed behind "Camera Signal Unavailable"!
+                let gl = &self.gl;
+                unsafe {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                    (gl.disable)(GL_BLEND);
+                    (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+                    (gl.clear)(GL_COLOR_BUFFER_BIT);
+                }
             }
-            self.draw_base_composite(f, target_fbo);
 
-            // Dynamic curved optical silk steering ribbons + minimal "R · ±XX°" top-left readout
             self.ribbons.clear();
             self.text.clear();
-            if f.reverse_guides_on {
-                self.ribbons.push_reverse_silk_guides(f.steer_deg);
-            }
-            self.str_buf.clear();
-            let deg = f.steer_deg.round() as i32;
-            let _ = if deg > 0 {
-                write!(self.str_buf, "R  ·  +{deg}°")
+
+            if f.camera_signal_live {
+                // Live ADV7180 video: dynamic curved silk guides (straight center when CAN steer absent)
+                if f.reverse_guides_on {
+                    let eff_steer = if f.has_live_steering { f.steer_deg } else { 0.0 };
+                    self.ribbons.push_reverse_silk_guides(eff_steer);
+                }
             } else {
-                write!(self.str_buf, "R  ·  {deg}°")
-            };
+                // Degraded FMVSS 111 state: NO video lock -> pure black, ZERO guides, calm direct warning!
+                self.text.push_text(
+                    "Camera Signal Unavailable",
+                    400.0,
+                    224.0,
+                    FontWeight::Medium,
+                    28.0,
+                    TextAlign::Center,
+                    [1.0, 1.0, 1.0, 0.96],
+                );
+                self.text.push_text(
+                    "Check surroundings directly",
+                    400.0,
+                    264.0,
+                    FontWeight::Regular,
+                    20.0,
+                    TextAlign::Center,
+                    [0.796, 0.835, 0.882, 0.86],
+                );
+            }
+
+            // Minimal top-left gear readout: hide "· 0°" completely unless CAN steering is live (#29)
+            self.str_buf.clear();
+            if f.has_live_steering {
+                let deg = f.steer_deg.round() as i32;
+                let _ = if deg > 0 {
+                    write!(self.str_buf, "R  ·  +{deg}°")
+                } else {
+                    write!(self.str_buf, "R  ·  {deg}°")
+                };
+            } else {
+                let _ = write!(self.str_buf, "R");
+            }
             self.text.push_text(
                 self.str_buf.as_str(),
                 28.0,
@@ -561,7 +628,7 @@ impl KodoRenderer {
             self.flush_text(&ORTHO_800X480, false);
 
             if f.vol_alpha > 0.015 {
-                self.draw_volume_layer(f, true);
+                self.draw_volume_layer(f, f.camera_signal_live);
             }
             return;
         }
@@ -575,15 +642,40 @@ impl KodoRenderer {
         }
 
         // ------------------------------------------------------------------
-        // PASS 2: Dual-Kawase Blur Pyramid over Live CarPlay (<0.3 ms, only when needed)
+        // PASS 2: Dual-Kawase Blur Pyramid over Live CarPlay (GC2000 60.0 FPS budget!)
+        // Pre-bakes Apple Dark Vibrancy at 100x60 K4 (64x fewer pixels than 800x480) and
+        // refreshes settled Home bokeh at 20 Hz (every 3rd frame) while keeping transitions,
+        // Volume veil, Day/Night changes, and first-frame previews 100% immediate.
         // ------------------------------------------------------------------
         let cp_underlay_vis = f.cp_w.max(f.cp_bg_vis * f.wake);
-        let need_cp_blur = (cp_underlay_vis > 0.015 && f.cp_w < 0.99)
+        let cp_underlay_now = cp_underlay_vis > 0.015;
+        if cp_underlay_now && !self.prev_cp_underlay_vis {
+            self.blur_valid = false;
+        }
+        self.prev_cp_underlay_vis = cp_underlay_now;
+
+        let need_cp_blur = (cp_underlay_now && f.cp_w < 0.99)
             || (f.vol_alpha > 0.015 && f.cp_w > 0.02);
         if need_cp_blur {
-            let (src_tex, is_ext) = self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
-            self.run_kawase_pyramid(src_tex, is_ext, self.tex_carplay, 1.22);
-            self.last_stats.kawase_ran = true;
+            let vib_gain = if f.cp_w < 0.99 {
+                0.56 + (0.42 - 0.56) * f.day_w
+            } else {
+                0.0
+            };
+            let vib_q = (vib_gain * 100.0).round() as i32;
+            let settled_home = f.cp_w <= 0.001 && f.vol_alpha <= 0.015;
+            let must_refresh =
+                !self.blur_valid || !settled_home || vib_q != self.blur_vib_q || self.blur_frame_skip == 0;
+            if must_refresh {
+                let (src_tex, is_ext) = self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
+                self.run_kawase_pyramid(src_tex, is_ext, self.tex_carplay, 1.22, vib_gain);
+                self.blur_valid = true;
+                self.blur_vib_q = vib_q;
+                self.blur_frame_skip = 2;
+                self.last_stats.kawase_ran = true;
+            } else {
+                self.blur_frame_skip -= 1;
+            }
         }
 
         // ------------------------------------------------------------------
@@ -601,7 +693,11 @@ impl KodoRenderer {
         }
 
         let mist_vis = smoothstep(0.18, 0.96, f.wake);
-        let ui_vis = f.wake_text * (1.0 - f.rev_w);
+        // Dissolve underlying foreground text cleanly while Confirm Overlay is active so hero
+        // SSP digits & Reboot/Clear questions have 100% razor-sharp zero-ghosting contrast!
+        let confirm_att = 1.0 - 0.96 * f.confirm_w.clamp(0.0, 1.0);
+        let ui_vis = f.wake_text * (1.0 - f.rev_w) * confirm_att;
+        let top_bar_vis = f.wake_text * (1.0 - 0.65 * f.confirm_w.clamp(0.0, 1.0));
         let day_boost = 1.0 + 0.25 * f.day_w;
 
         // ------------------------------------------------------------------
@@ -629,11 +725,44 @@ impl KodoRenderer {
         }
 
         // ------------------------------------------------------------------
-        // PASS 8: FOREGROUND HUD (Rock-Steady Top Bar + Bottom-Edge Volume)
+        // PASS 7b: CARPLAY STANDBY / PAIRING 3D HORIZON PLANE (Z=2, #28)
         // ------------------------------------------------------------------
-        self.draw_top_bar(engine, f, f.wake_text);
+        let standby_vis = smoothstep(0.04, 0.58, f.standby_w)
+            * mist_vis
+            * (1.0 - 0.88 * f.confirm_w.clamp(0.0, 1.0));
+        if standby_vis > 0.015 {
+            self.draw_carplay_standby_plane(engine, f, standby_vis, ui_vis, day_boost);
+        }
+
+        // ------------------------------------------------------------------
+        // PASS 8: FOREGROUND HUD (Rock-Steady Top Bar + Status Notice + Volume)
+        // ------------------------------------------------------------------
+        self.draw_top_bar(engine, f, top_bar_vis);
+        if !f.status_notice.is_empty() && f.vol_alpha < 0.05 && f.confirm_w < 0.05 && f.cp_w < 0.5 {
+            self.ribbons.clear();
+            self.text.clear();
+            self.text.push_truncated(
+                f.status_notice.as_str(),
+                720.0,
+                400.0,
+                454.0,
+                FontWeight::Regular,
+                19.0,
+                TextAlign::Center,
+                [0.980, 0.860, 0.560, 0.90 * f.wake_text],
+            );
+            self.flush_text(&ORTHO_800X480, false);
+        }
         if f.vol_alpha * f.wake_text > 0.015 {
             self.draw_volume_layer(f, f.cp_w > 0.02);
+        }
+
+        // ------------------------------------------------------------------
+        // PASS 8b: REUSABLE ZERO-BOX FOCUS CONFIRMATION OVERLAY (#28 & #29)
+        // 0 draw calls when hidden or preempted by FMVSS 111 Reverse!
+        // ------------------------------------------------------------------
+        if f.confirm_w > 0.01 && f.confirm_active.is_some() && f.rev_w <= 0.0 {
+            self.draw_confirm_overlay(f, day_boost);
         }
 
         // ------------------------------------------------------------------
@@ -690,6 +819,7 @@ impl KodoRenderer {
         is_external: bool,
         fallback_2d_tex: GLuint,
         sat_boost: f32,
+        vib_gain: f32,
     ) {
         // K1: 800x480 (top-down texture) -> 200x120 (fbo_blur_a, flipped to bottom-up FBO orientation!)
         self.kawase_pass(
@@ -702,6 +832,7 @@ impl KodoRenderer {
             1.5,
             sat_boost,
             1.0,
+            0.0,
         );
         // K2: 200x120 -> 100x60 (fbo_blur_b)
         self.kawase_pass(
@@ -713,6 +844,7 @@ impl KodoRenderer {
             0.5 / BLUR_A_H as f32,
             1.5,
             1.0,
+            0.0,
             0.0,
         );
         // K3: 100x60 -> 50x30 (fbo_blur_c)
@@ -726,8 +858,9 @@ impl KodoRenderer {
             1.75,
             1.0,
             0.0,
+            0.0,
         );
-        // K4: 50x30 -> 100x60 (fbo_blur_b, final smooth ~28px optical blur!)
+        // K4: 50x30 -> 100x60 (fbo_blur_b, final smooth ~28px optical blur + optional Apple Dark Vibrancy!)
         self.kawase_pass(
             self.fbo_blur_c.tex,
             false,
@@ -738,6 +871,7 @@ impl KodoRenderer {
             1.25,
             1.0,
             0.0,
+            vib_gain,
         );
         self.last_stats.draw_calls += 4;
     }
@@ -754,6 +888,7 @@ impl KodoRenderer {
         offset: f32,
         sat: f32,
         flip_y: f32,
+        vib_gain: f32,
     ) {
         let gl = &self.gl;
         // Strictly pair `GL_TEXTURE_EXTERNAL_OES` with `samplerExternalOES` (never bind an
@@ -779,6 +914,9 @@ impl KodoRenderer {
             (gl.uniform_1f)(prog_info.u_offset, offset);
             (gl.uniform_1f)(prog_info.u_sat, sat);
             (gl.uniform_1f)(prog_info.u_flip_y, flip_y);
+            if prog_info.u_vib_gain >= 0 {
+                (gl.uniform_1f)(prog_info.u_vib_gain, vib_gain);
+            }
             self.draw_static_2d_strip(self.vbo_fs_quad);
             if used_ext {
                 (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
@@ -833,12 +971,18 @@ impl KodoRenderer {
         }
 
         // Pair `GL_TEXTURE_EXTERNAL_OES` strictly with `COMPOSITE_EXT_FRAG` (`samplerExternalOES`).
-        // Never bind an external OES texture to `GL_TEXTURE_2D` (avoids GL_INVALID_OPERATION on GC2000).
-        let (comp, cp_target, cp_tex, cp_used_ext) = match (self.external_carplay_tex, &self.composite_ext) {
-            (Some((tex, true)), Some(comp_ext)) => (comp_ext, GL_TEXTURE_EXTERNAL_OES, tex, true),
-            (Some((tex, false)), _) => (&self.composite, GL_TEXTURE_2D, tex, false),
-            _ => (&self.composite, GL_TEXTURE_2D, self.tex_carplay, false),
-        };
+        // When settled outside sharp CarPlay (`f.cp_w <= 0.001`), `blurMix == 1.0` so `uCarPlaySharp`
+        // is never sampled: select pure-2D `COMPOSITE_FRAG` so Vivante GC2000 avoids binding
+        // `GL_TEXTURE_EXTERNAL_OES` / NV12 multi-plane shader lowering on Home/Settings/FM!
+        let use_ext_sharp = f.cp_w > 0.001;
+        let (comp, cp_target, cp_tex, cp_used_ext) =
+            match (use_ext_sharp, self.external_carplay_tex, &self.composite_ext) {
+                (true, Some((tex, true)), Some(comp_ext)) => {
+                    (comp_ext, GL_TEXTURE_EXTERNAL_OES, tex, true)
+                }
+                (true, Some((tex, false)), _) => (&self.composite, GL_TEXTURE_2D, tex, false),
+                _ => (&self.composite, GL_TEXTURE_2D, self.tex_carplay, false),
+            };
         let rev_tex_2d = match self.external_reverse_tex {
             Some((tex, false)) => tex,
             _ => self.tex_reverse,
@@ -997,30 +1141,81 @@ impl KodoRenderer {
             );
         }
 
-        // 5. Dynamic context main + sub below horizon
+        // 5. Dynamic context main + sub below horizon (100% honest live state — zero fake fixtures!)
         let settle_frac = (f.home_scroll - f.home_idx as f32).abs();
         let ctx_alpha = (1.0 - settle_frac * 1.6).max(0.15) * text_alpha;
         let mut main_str = StackStr::<96>::new();
         let mut sub_str = StackStr::<96>::new();
         match f.home_idx {
-            0 => {
-                let _ = write!(main_str, "iPhone 17");
-                let _ = write!(sub_str, "{}", if f.carplay_live { "Connected" } else { "Searching…" });
-            }
+            0 => match f.carplay_status {
+                CarPlayLinkStatus::Connected => {
+                    let dev = if f.carplay_device_name.is_empty() {
+                        "Wireless CarPlay"
+                    } else {
+                        f.carplay_device_name.as_str()
+                    };
+                    let _ = write!(main_str, "{dev}");
+                    let _ = write!(sub_str, "Connected");
+                }
+                CarPlayLinkStatus::NoDevicesPaired => {
+                    let _ = write!(main_str, "No iPhone Paired");
+                    let _ = write!(sub_str, "Push to Pair");
+                }
+                CarPlayLinkStatus::Connecting => {
+                    let dev = if f.carplay_device_name.is_empty() {
+                        "Wireless CarPlay"
+                    } else {
+                        f.carplay_device_name.as_str()
+                    };
+                    let _ = write!(main_str, "{dev}");
+                    let _ = write!(sub_str, "Connecting…");
+                }
+                CarPlayLinkStatus::WaitingForPhone => {
+                    let dev = if f.carplay_device_name.is_empty() {
+                        "Wireless CarPlay"
+                    } else {
+                        f.carplay_device_name.as_str()
+                    };
+                    let _ = write!(main_str, "{dev}");
+                    let _ = write!(sub_str, "Waiting for iPhone");
+                }
+                CarPlayLinkStatus::Fault => {
+                    let _ = write!(main_str, "CarPlay Unavailable");
+                    let cause = if f.carplay_fault_reason.is_empty() {
+                        "Wi-Fi / MFi Fault"
+                    } else {
+                        f.carplay_fault_reason.as_str()
+                    };
+                    let _ = write!(sub_str, "{cause}");
+                }
+            },
             1 => {
                 if f.audio_source == AudioSource::Usb {
                     let tracks = engine.usb_tracks();
                     if let Some(trk) = tracks.get(f.usb_idx) {
-                        let _ = write!(main_str, "{} — {}", trk.artist, trk.title);
+                        if trk.artist.is_empty() {
+                            let _ = write!(main_str, "{}", trk.title.as_str());
+                        } else {
+                            let _ = write!(main_str, "{} — {}", trk.artist.as_str(), trk.title.as_str());
+                        }
                         let _ = write!(
                             sub_str,
                             "{} · {}",
-                            trk.fmt,
+                            if trk.fmt.is_empty() { "USB AUDIO" } else { trk.fmt.as_str() },
                             if f.usb_playing { "Playing" } else { "Paused" }
                         );
                     } else {
                         let _ = write!(main_str, "USB Audio");
-                        let _ = write!(sub_str, "24-BIT · FLAC");
+                        let _ = write!(
+                            sub_str,
+                            "{}",
+                            match f.usb_drive_state {
+                                UsbDriveState::Unplugged => "No USB Drive Connected",
+                                UsbDriveState::MountedEmpty | UsbDriveState::Ready => {
+                                    "No Audio Files Found"
+                                }
+                            }
+                        );
                     }
                 } else {
                     let live_rds = engine.live_rds().filter(|r| {
@@ -1043,23 +1238,13 @@ impl KodoRenderer {
                             let _ = write!(sub_str, "Live RDS");
                         }
                     } else {
-                        let presets = engine.fm_presets();
-                        let st = presets
-                            .iter()
-                            .find(|p| (p.freq - f.tuned_freq).abs() < 0.06);
-                        if let Some(st) = st {
-                            let _ = write!(main_str, "{:.1} · {}", st.freq, st.ps);
-                            let rt_short = st.rt.split('·').next().unwrap_or(st.rt).trim();
-                            let _ = write!(sub_str, "{rt_short}");
-                        } else {
-                            let _ = write!(main_str, "{:.1} · FM STEREO", f.tuned_freq);
-                            let _ = write!(sub_str, "Manual Tune");
-                        }
+                        let _ = write!(main_str, "{:.1} MHz", f.tuned_freq);
+                        let _ = write!(sub_str, "FM Stereo");
                     }
                 }
             }
             _ => {
-                let _ = write!(main_str, "Vehicle & Audio");
+                let _ = write!(main_str, "Display & CarPlay");
                 let _ = write!(
                     sub_str,
                     "{}",
@@ -1076,12 +1261,17 @@ impl KodoRenderer {
             let main_w = self.text.measure_width(main_str.as_str(), FontWeight::Medium, 25.0);
             let total_w = 30.0 + main_w;
             let start_x = 400.0 - total_w * 0.5;
-            let wifi_col = if f.carplay_live {
-                [0.886, 0.984, 0.910, ctx_alpha]
+            if f.carplay_status == CarPlayLinkStatus::Fault {
+                self.ribbons
+                    .push_disc(start_x + 10.0, 330.0, 5.2, [0.961, 0.620, 0.043, ctx_alpha]);
             } else {
-                [0.580, 0.639, 0.722, day_mix(0.55, 0.74, f.day_w) * ctx_alpha]
-            };
-            self.ribbons.push_wifi_icon(start_x + 10.0, 329.0, 1.0, wifi_col);
+                let wifi_col = match f.carplay_status {
+                    CarPlayLinkStatus::Connected => [0.886, 0.984, 0.910, ctx_alpha],
+                    CarPlayLinkStatus::Connecting => [0.655, 0.953, 0.816, 0.86 * ctx_alpha],
+                    _ => [0.580, 0.639, 0.722, day_mix(0.55, 0.74, f.day_w) * ctx_alpha],
+                };
+                self.ribbons.push_wifi_icon(start_x + 10.0, 329.0, 1.0, wifi_col);
+            }
             self.text.push_text(
                 main_str.as_str(),
                 start_x + 30.0,
@@ -1104,8 +1294,15 @@ impl KodoRenderer {
             );
         }
 
-        let sub_col = if f.home_idx == 0 && f.carplay_live {
-            [0.525, 0.937, 0.675, ctx_alpha]
+        let sub_col = if f.home_idx == 0 {
+            match f.carplay_status {
+                CarPlayLinkStatus::Connected => [0.525, 0.937, 0.675, ctx_alpha],
+                CarPlayLinkStatus::Connecting => [0.655, 0.953, 0.816, ctx_alpha],
+                CarPlayLinkStatus::Fault => [0.992, 0.902, 0.541, 0.92 * ctx_alpha],
+                CarPlayLinkStatus::NoDevicesPaired | CarPlayLinkStatus::WaitingForPhone => {
+                    [0.580, 0.639, 0.722, day_mix(0.84, 0.96, f.day_w) * ctx_alpha]
+                }
+            }
         } else {
             [0.800, 0.839, 0.886, day_mix(0.74, 0.90, f.day_w) * ctx_alpha]
         };
@@ -1183,10 +1380,10 @@ impl KodoRenderer {
 
             let dim_in = day_mix(0.68, 0.82, f.day_w);
             let dim_out = day_mix(0.52, 0.68, f.day_w);
+            let cat_count = cats.len();
             for (i, cat) in cats.iter().enumerate() {
-                let cx = 88.0 + i as f32 * 156.0;
-                let norm_x = (cx - 400.0) / 362.0;
-                let cy = 92.0 + norm_x * norm_x * 5.0;
+                let cx = settings_cat_x(i, cat_count);
+                let cy = settings_cat_y(cx);
                 let is_sel = i == f.set_cat_idx;
                 let is_foc = in_rail && is_sel;
                 let (w, sz, col) = if is_foc {
@@ -1323,8 +1520,16 @@ impl KodoRenderer {
                 };
                 (FontWeight::Regular, 22.0, [0.910, 0.941, 0.973, label_a])
             };
-            self.text
-                .push_text(row.label, 64.0, y, lw, lsz, TextAlign::Left, lcol);
+            self.text.push_truncated(
+                row.label_str(),
+                410.0,
+                64.0,
+                y,
+                lw,
+                lsz,
+                TextAlign::Left,
+                lcol,
+            );
 
             match row.kind {
                 SettingKind::Toggle { on } => {
@@ -1460,9 +1665,26 @@ impl KodoRenderer {
                         ccol,
                     );
                 }
-                SettingKind::Info { val } => {
+                SettingKind::Action { hint, .. } => {
+                    let hcol = if is_foc {
+                        [1.0, 1.0, 1.0, row_alpha]
+                    } else {
+                        [0.886, 0.910, 0.941, day_mix(0.80, 0.92, f.day_w) * row_alpha]
+                    };
                     self.text.push_text(
-                        val,
+                        hint.as_str(),
+                        736.0,
+                        y,
+                        if is_foc { FontWeight::Medium } else { FontWeight::Regular },
+                        21.0,
+                        TextAlign::Right,
+                        hcol,
+                    );
+                }
+                SettingKind::Info { val } => {
+                    self.text.push_truncated(
+                        val.as_str(),
+                        320.0,
                         736.0,
                         y,
                         FontWeight::Regular,
@@ -1496,52 +1718,73 @@ impl KodoRenderer {
         self.text.clear();
 
         // 1. 7-strand audio-breathing woven silk wave
-        let live_amp = f.fm_energy * (0.86 + 0.34 * f.audio_rms);
+        let usb_empty = is_usb && engine.usb_tracks().is_empty();
+        let live_amp = if usb_empty {
+            0.14
+        } else {
+            f.fm_energy * (0.86 + 0.34 * f.audio_rms)
+        };
         let fine_tint = (f.fm_fine_w * fm_only).clamp(0.0, 1.0);
-        let fm_rgb = [
-            0.95 + (0.72 - 0.95) * fine_tint,
-            0.95,
-            0.96 + (0.84 - 0.96) * fine_tint,
-        ];
+        let fm_rgb = if usb_empty {
+            [0.64, 0.78, 0.96]
+        } else {
+            [
+                0.95 + (0.72 - 0.95) * fine_tint,
+                0.95,
+                0.96 + (0.84 - 0.96) * fine_tint,
+            ]
+        };
         self.ribbons.push_woven_silk_wave(
             266.0,
-            f.fm_needle_x,
+            if usb_empty { 400.0 } else { f.fm_needle_x },
             live_amp,
             f.time_s,
             fm_rgb,
             f.cp_wave,
-            fm_vis * day_boost,
+            (if usb_empty { 0.85 } else { 1.0 }) * fm_vis * day_boost,
         );
 
-        // 2. Vertical optical needle + aura
-        self.ribbons.push_gaussian_aura(
-            f.fm_needle_x,
-            266.0,
-            80.0,
-            52.0,
-            [
-                (f.col_a[0] + 0.24).min(1.0),
-                (f.col_a[1] + 0.24).min(1.0),
-                (f.col_a[2] + 0.24).min(1.0),
-                (0.14 + 0.14 * f.fm_fine_w) * fm_vis * day_boost,
-            ],
-        );
-        self.ribbons.push_gradient_rect(
-            f.fm_needle_x - 1.2,
-            204.0,
-            f.fm_needle_x + 1.2,
-            266.0,
-            [fm_rgb[0], fm_rgb[1], fm_rgb[2], 0.0],
-            [fm_rgb[0], fm_rgb[1], fm_rgb[2], (0.78 + 0.22 * f.fm_fine_w) * fm_vis * day_boost],
-        );
-        self.ribbons.push_gradient_rect(
-            f.fm_needle_x - 1.2,
-            266.0,
-            f.fm_needle_x + 1.2,
-            328.0,
-            [fm_rgb[0], fm_rgb[1], fm_rgb[2], (0.78 + 0.22 * f.fm_fine_w) * fm_vis * day_boost],
-            [fm_rgb[0], fm_rgb[1], fm_rgb[2], 0.0],
-        );
+        // 2. Vertical optical needle + aura (suppressed on empty USB drive!)
+        if !usb_empty {
+            self.ribbons.push_gaussian_aura(
+                f.fm_needle_x,
+                266.0,
+                80.0,
+                52.0,
+                [
+                    (f.col_a[0] + 0.24).min(1.0),
+                    (f.col_a[1] + 0.24).min(1.0),
+                    (f.col_a[2] + 0.24).min(1.0),
+                    (0.14 + 0.14 * f.fm_fine_w) * fm_vis * day_boost,
+                ],
+            );
+            self.ribbons.push_gradient_rect(
+                f.fm_needle_x - 1.2,
+                204.0,
+                f.fm_needle_x + 1.2,
+                266.0,
+                [fm_rgb[0], fm_rgb[1], fm_rgb[2], 0.0],
+                [
+                    fm_rgb[0],
+                    fm_rgb[1],
+                    fm_rgb[2],
+                    (0.78 + 0.22 * f.fm_fine_w) * fm_vis * day_boost,
+                ],
+            );
+            self.ribbons.push_gradient_rect(
+                f.fm_needle_x - 1.2,
+                266.0,
+                f.fm_needle_x + 1.2,
+                328.0,
+                [
+                    fm_rgb[0],
+                    fm_rgb[1],
+                    fm_rgb[2],
+                    (0.78 + 0.22 * f.fm_fine_w) * fm_vis * day_boost,
+                ],
+                [fm_rgb[0], fm_rgb[1], fm_rgb[2], 0.0],
+            );
+        }
 
         // 3. 6 starlight preset nodes riding directly on the live wave (FM mode)
         let presets = engine.fm_presets();
@@ -1599,12 +1842,12 @@ impl KodoRenderer {
             }
         }
 
-        // 4. Typography (FM Radio OR USB Lossless Audio)
+        // 4. Typography (FM Radio OR USB Lossless Audio / Honest Empty USB State)
         if is_usb {
             let tracks = engine.usb_tracks();
             if let Some(trk) = tracks.get(f.usb_idx) {
                 self.text.push_truncated(
-                    trk.title,
+                    trk.title.as_str(),
                     560.0,
                     34.0,
                     118.0,
@@ -1614,17 +1857,25 @@ impl KodoRenderer {
                     [1.0, 1.0, 1.0, plane_alpha],
                 );
                 self.str_buf.clear();
-                let _ = write!(self.str_buf, "{}  ·  {}", trk.artist, trk.album);
-                self.text.push_truncated(
-                    self.str_buf.as_str(),
-                    680.0,
-                    34.0,
-                    162.0,
-                    FontWeight::Regular,
-                    24.0,
-                    TextAlign::Left,
-                    [0.824, 0.863, 0.918, day_mix(0.82, 0.94, f.day_w) * plane_alpha],
-                );
+                if !trk.artist.is_empty() && !trk.album.is_empty() {
+                    let _ = write!(self.str_buf, "{}  ·  {}", trk.artist.as_str(), trk.album.as_str());
+                } else if !trk.artist.is_empty() {
+                    let _ = write!(self.str_buf, "{}", trk.artist.as_str());
+                } else if !trk.album.is_empty() {
+                    let _ = write!(self.str_buf, "{}", trk.album.as_str());
+                }
+                if !self.str_buf.as_str().is_empty() {
+                    self.text.push_truncated(
+                        self.str_buf.as_str(),
+                        680.0,
+                        34.0,
+                        162.0,
+                        FontWeight::Regular,
+                        24.0,
+                        TextAlign::Left,
+                        [0.824, 0.863, 0.918, day_mix(0.82, 0.94, f.day_w) * plane_alpha],
+                    );
+                }
                 let play_col = if f.usb_playing {
                     [0.655, 0.953, 0.816, plane_alpha]
                 } else {
@@ -1663,7 +1914,7 @@ impl KodoRenderer {
                     tcol,
                 );
 
-                for (i, t_item) in tracks.iter().enumerate() {
+                for (i, t_item) in tracks.iter().take(4).enumerate() {
                     let cx = 115.0 + i as f32 * 190.0;
                     let is_cur = i == f.usb_idx;
                     let (tw, tsz, tc) = if is_cur {
@@ -1675,27 +1926,67 @@ impl KodoRenderer {
                             [0.784, 0.831, 0.886, day_mix(0.46, 0.68, f.day_w) * plane_alpha],
                         )
                     };
-                    self.text
-                        .push_truncated(t_item.title, 168.0, cx, 388.0, tw, tsz, TextAlign::Center, tc);
-                    let ac = if is_cur {
-                        [0.863, 0.902, 0.949, day_mix(0.82, 0.94, f.day_w) * plane_alpha]
-                    } else {
-                        [0.667, 0.722, 0.784, day_mix(0.42, 0.64, f.day_w) * plane_alpha]
-                    };
                     self.text.push_truncated(
-                        t_item.artist,
+                        t_item.title.as_str(),
                         168.0,
                         cx,
-                        416.0,
-                        FontWeight::Regular,
-                        18.0,
+                        388.0,
+                        tw,
+                        tsz,
                         TextAlign::Center,
-                        ac,
+                        tc,
                     );
+                    if !t_item.artist.is_empty() {
+                        let ac = if is_cur {
+                            [0.863, 0.902, 0.949, day_mix(0.82, 0.94, f.day_w) * plane_alpha]
+                        } else {
+                            [0.667, 0.722, 0.784, day_mix(0.42, 0.64, f.day_w) * plane_alpha]
+                        };
+                        self.text.push_truncated(
+                            t_item.artist.as_str(),
+                            168.0,
+                            cx,
+                            416.0,
+                            FontWeight::Regular,
+                            18.0,
+                            TextAlign::Center,
+                            ac,
+                        );
+                    }
                 }
+            } else {
+                // Honest calm USB Empty / Unplugged state (#29)
+                let (headline, hint) = match f.usb_drive_state {
+                    UsbDriveState::Unplugged => (
+                        "No USB Drive Connected",
+                        "Insert USB drive with FLAC, MP3, or WAV",
+                    ),
+                    UsbDriveState::MountedEmpty | UsbDriveState::Ready => (
+                        "No Audio Files Found",
+                        "Supported formats: FLAC, MP3, WAV, M4A",
+                    ),
+                };
+                self.text.push_text(
+                    headline,
+                    400.0,
+                    196.0,
+                    FontWeight::Medium,
+                    28.0,
+                    TextAlign::Center,
+                    [1.0, 1.0, 1.0, plane_alpha],
+                );
+                self.text.push_text(
+                    hint,
+                    400.0,
+                    326.0,
+                    FontWeight::Regular,
+                    20.0,
+                    TextAlign::Center,
+                    [0.580, 0.639, 0.722, day_mix(0.82, 0.94, f.day_w) * plane_alpha],
+                );
             }
         } else {
-            // FM Radio Hero & RDS
+            // FM Radio Hero & Honest Live RDS (never fabricates LA station names!)
             self.str_buf.clear();
             let _ = write!(self.str_buf, "{:.1}", f.tuned_freq);
             let freq_w = self.text.measure_width(self.str_buf.as_str(), FontWeight::Medium, 68.0);
@@ -1718,7 +2009,6 @@ impl KodoRenderer {
                 [0.745, 0.792, 0.847, day_mix(0.74, 0.90, f.day_w) * plane_alpha],
             );
 
-            let matched = presets.iter().find(|p| (p.freq - f.tuned_freq).abs() < 0.06);
             let live_rds = engine.live_rds().filter(|r| {
                 ((r.freq_khz as f32 / 1000.0) - f.tuned_freq).abs() < 0.06
                     && (!r.ps.as_str().is_empty()
@@ -1728,27 +2018,28 @@ impl KodoRenderer {
             let (ps, pty, rt) = if let Some(rds) = live_rds {
                 let ps = if !rds.ps.as_str().is_empty() {
                     rds.ps.as_str()
+                } else if rds.stereo {
+                    "FM STEREO"
                 } else {
-                    matched.map(|p| p.ps).unwrap_or("FM STEREO")
+                    "FM"
                 };
                 let pty = if !rds.pty.as_str().is_empty() {
                     rds.pty.as_str()
                 } else {
-                    matched.map(|p| p.pty).unwrap_or("RDS")
+                    "RDS"
                 };
                 let rt = if !rds.rt.as_str().is_empty() {
                     rds.rt.as_str()
                 } else {
-                    matched
-                        .map(|p| p.rt)
-                        .unwrap_or("Rotate ±0.2 MHz · Push for Presets")
+                    "Rotate ±0.2 MHz · Push for Presets"
                 };
                 (ps, pty, rt)
             } else {
-                match matched {
-                    Some(p) => (p.ps, p.pty, p.rt),
-                    None => ("FM STEREO", "MANUAL", "Rotate ±0.2 MHz · Push for Presets"),
-                }
+                (
+                    "FM STEREO",
+                    if is_fine { "FINE TUNE" } else { "PRESETS" },
+                    "Rotate ±0.2 MHz · Push for Presets",
+                )
             };
 
             let ps_w = self.text.measure_width(ps, FontWeight::Medium, 32.0);
@@ -1766,15 +2057,17 @@ impl KodoRenderer {
             } else {
                 [0.761, 0.808, 0.863, day_mix(0.70, 0.88, f.day_w) * plane_alpha]
             };
-            self.text.push_text(
-                pty,
-                764.0 - ps_w - 14.0,
-                110.0,
-                FontWeight::Regular,
-                18.0,
-                TextAlign::Right,
-                pty_col,
-            );
+            if !pty.is_empty() {
+                self.text.push_text(
+                    pty,
+                    764.0 - ps_w - 14.0,
+                    110.0,
+                    FontWeight::Regular,
+                    18.0,
+                    TextAlign::Right,
+                    pty_col,
+                );
+            }
             self.text.push_wrapped(
                 rt,
                 440.0,
@@ -1853,24 +2146,595 @@ impl KodoRenderer {
                         [0.808, 0.847, 0.894, day_mix(0.50, 0.72, f.day_w) * a],
                     )
                 };
+                let freq_y = if p.ps.is_empty() { 398.0 } else { 386.0 };
                 self.text
-                    .push_text(self.str_buf.as_str(), cx, 386.0, fw, fsz, TextAlign::Center, fcol);
+                    .push_text(self.str_buf.as_str(), cx, freq_y, fw, fsz, TextAlign::Center, fcol);
 
-                let (pw, pcol) = if is_foc {
-                    (FontWeight::Medium, [1.0, 1.0, 1.0, day_mix(0.90, 0.98, f.day_w) * a])
-                } else {
-                    (
-                        FontWeight::Regular,
-                        [0.690, 0.745, 0.808, day_mix(0.48, 0.70, f.day_w) * a],
-                    )
-                };
-                self.text
-                    .push_text(p.ps, cx, 414.0, pw, 18.0, TextAlign::Center, pcol);
+                if !p.ps.is_empty() {
+                    let (pw, pcol) = if is_foc {
+                        (FontWeight::Medium, [1.0, 1.0, 1.0, day_mix(0.90, 0.98, f.day_w) * a])
+                    } else {
+                        (
+                            FontWeight::Regular,
+                            [0.690, 0.745, 0.808, day_mix(0.48, 0.70, f.day_w) * a],
+                        )
+                    };
+                    self.text
+                        .push_text(p.ps, cx, 414.0, pw, 18.0, TextAlign::Center, pcol);
+                }
             }
         }
 
         self.flush_ribbons(&mvp, false);
         self.flush_text(&mvp, false);
+    }
+
+    /// PASS 7b: CarPlay Standby & First-Time Pairing 3D Plane (Z=2, #28).
+    /// Same 18 deg / 240 ms horizon unfold as FM & Settings; zero-box obsidian architecture.
+    fn draw_carplay_standby_plane(
+        &mut self,
+        engine: &KodoEngine,
+        f: &KodoFrameState,
+        standby_vis: f32,
+        ui_vis: f32,
+        day_boost: f32,
+    ) {
+        let mvp = f.pose_standby.to_mvp_800x480();
+        let alpha = ui_vis * smoothstep(0.04, 0.58, f.standby_w);
+
+        self.ribbons.clear();
+        self.text.clear();
+
+        match f.standby_mode {
+            StandbyMode::Pairing => {
+                // Mode 1: 120 s Timed Bluetooth Discoverability
+                let em_rgb = if f.pairing_active {
+                    [0.655, 0.953, 0.816]
+                } else {
+                    [0.745, 0.800, 0.870]
+                };
+                self.ribbons.push_pairing_emblem(
+                    400.0,
+                    148.0,
+                    1.0,
+                    f.time_s,
+                    f.pairing_active,
+                    em_rgb,
+                    standby_vis * day_boost,
+                );
+                self.text.push_text(
+                    "Pair iPhone",
+                    400.0,
+                    216.0,
+                    FontWeight::Medium,
+                    36.0,
+                    TextAlign::Center,
+                    [1.0, 1.0, 1.0, alpha],
+                );
+
+                // Curved Horizon Line (y=266) with draining 120 s emerald-silver progress whisper
+                let frac = if f.pairing_active {
+                    (f.pairing_remaining_s / PAIRING_WINDOW_SECS).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                self.ribbons.push_tinted_curved_horizon(
+                    266.0,
+                    19.0,
+                    [0.525, 0.937, 0.760],
+                    Some(frac),
+                    standby_vis,
+                    day_boost,
+                );
+
+                // Instructions below horizon (note: '›' U+203A is baked in Inter MSDF!)
+                self.text.push_text(
+                    "On iPhone: Settings  ›  Bluetooth",
+                    400.0,
+                    314.0,
+                    FontWeight::Regular,
+                    22.0,
+                    TextAlign::Center,
+                    [0.886, 0.910, 0.941, day_mix(0.90, 0.98, f.day_w) * alpha],
+                );
+                self.str_buf.clear();
+                let bt_name = if f.bt_adapter_name.is_empty() {
+                    "Mazda Greenlight"
+                } else {
+                    f.bt_adapter_name.as_str()
+                };
+                let _ = write!(self.str_buf, "Select \"{bt_name}\"");
+                self.text.push_truncated(
+                    self.str_buf.as_str(),
+                    720.0,
+                    400.0,
+                    348.0,
+                    FontWeight::Regular,
+                    20.0,
+                    TextAlign::Center,
+                    [0.580, 0.639, 0.722, day_mix(0.84, 0.96, f.day_w) * alpha],
+                );
+
+                // Bottom open-space action (zero box, tapered underline, optically centered on x=400)
+                if f.pairing_active {
+                    let rem = crate::state::format_mm_ss(f.pairing_remaining_s.ceil());
+                    self.text.push_text(
+                        rem.as_str(),
+                        346.0,
+                        416.0,
+                        FontWeight::Regular,
+                        20.0,
+                        TextAlign::Right,
+                        [0.580, 0.639, 0.722, day_mix(0.82, 0.94, f.day_w) * alpha],
+                    );
+                    self.text.push_text(
+                        "·",
+                        366.0,
+                        416.0,
+                        FontWeight::Regular,
+                        20.0,
+                        TextAlign::Center,
+                        [0.580, 0.639, 0.722, 0.60 * alpha],
+                    );
+                    self.text.push_text(
+                        "Cancel",
+                        434.0,
+                        416.0,
+                        FontWeight::Medium,
+                        24.0,
+                        TextAlign::Center,
+                        [1.0, 1.0, 1.0, alpha],
+                    );
+                    self.ribbons.push_tapered_h_beam(
+                        434.0,
+                        438.0,
+                        56.0,
+                        1.4,
+                        4.2,
+                        1.25,
+                        [0.95, 0.98, 1.0, 0.72 * standby_vis * day_boost],
+                        24,
+                    );
+                } else {
+                    self.text.push_text(
+                        "Discoverability Paused",
+                        400.0,
+                        384.0,
+                        FontWeight::Regular,
+                        19.0,
+                        TextAlign::Center,
+                        [0.796, 0.835, 0.882, 0.78 * alpha],
+                    );
+                    self.text.push_text(
+                        "Pair Again",
+                        400.0,
+                        424.0,
+                        FontWeight::Medium,
+                        25.0,
+                        TextAlign::Center,
+                        [0.655, 0.953, 0.816, alpha],
+                    );
+                    self.ribbons.push_tapered_h_beam(
+                        400.0,
+                        446.0,
+                        72.0,
+                        1.4,
+                        4.4,
+                        1.25,
+                        [0.525, 0.937, 0.760, 0.80 * standby_vis * day_boost],
+                        24,
+                    );
+                }
+            }
+            StandbyMode::DeviceList => {
+                // Mode 2: Standby with 1+ Paired Phones
+                let devices = engine.paired_devices();
+                let connecting_dev = devices.iter().find(|d| d.connecting);
+                self.ribbons.push_pairing_emblem(
+                    400.0,
+                    108.0,
+                    0.78,
+                    f.time_s,
+                    connecting_dev.is_some(),
+                    [0.655, 0.953, 0.816],
+                    0.85 * standby_vis * day_boost,
+                );
+                self.str_buf.clear();
+                if let Some(dev) = connecting_dev {
+                    let _ = write!(self.str_buf, "Connecting to {}…", dev.name.as_str());
+                } else if f.carplay_status == CarPlayLinkStatus::Connecting
+                    && !f.carplay_device_name.is_empty()
+                {
+                    let _ = write!(self.str_buf, "Connecting to {}…", f.carplay_device_name.as_str());
+                } else {
+                    let _ = write!(self.str_buf, "CarPlay Standby");
+                }
+                self.text.push_truncated(
+                    self.str_buf.as_str(),
+                    700.0,
+                    400.0,
+                    148.0,
+                    FontWeight::Medium,
+                    24.0,
+                    TextAlign::Center,
+                    [1.0, 1.0, 1.0, alpha],
+                );
+
+                // Curved Horizon Ridge at y=178
+                self.ribbons.push_tinted_curved_horizon(
+                    178.0,
+                    8.0,
+                    [0.92, 0.96, 1.0],
+                    None,
+                    standby_vis,
+                    day_boost,
+                );
+
+                // Focus beam + soft aura smoothly tracking f.standby_row_y
+                let total_rows = devices.len() + 1;
+                let max_visible = 4usize;
+                let scroll_top = f.standby_row_idx.saturating_sub(max_visible - 1);
+                let scroll_px = (scroll_top as f32) * STANDBY_ROW_PITCH;
+                let foc_y = f.standby_row_y - scroll_px;
+                self.ribbons.push_gaussian_aura(
+                    400.0,
+                    foc_y,
+                    320.0,
+                    36.0,
+                    [0.45, 0.72, 0.62, 0.14 * standby_vis * day_boost],
+                );
+                self.ribbons.push_tapered_h_beam(
+                    400.0,
+                    foc_y + 28.0,
+                    332.0,
+                    1.35,
+                    4.6,
+                    1.25,
+                    [0.94, 0.97, 1.0, 0.62 * standby_vis * day_boost],
+                    44,
+                );
+
+                for i in scroll_top..(scroll_top + max_visible).min(total_rows) {
+                    let y = STANDBY_ROW_TOP + ((i - scroll_top) as f32) * STANDBY_ROW_PITCH;
+                    let is_foc = i == f.standby_row_idx;
+                    if i + 1 < (scroll_top + max_visible).min(total_rows) {
+                        self.ribbons.push_tapered_h_beam(
+                            400.0,
+                            y + STANDBY_ROW_PITCH * 0.5,
+                            326.0,
+                            1.55,
+                            3.0,
+                            1.45,
+                            [0.88, 0.93, 1.0, 0.06 * standby_vis * day_boost],
+                            32,
+                        );
+                    }
+                    let (lw, lsz, lcol) = if is_foc {
+                        (FontWeight::Medium, 26.0, [1.0, 1.0, 1.0, alpha])
+                    } else {
+                        (
+                            FontWeight::Regular,
+                            22.0,
+                            [0.910, 0.941, 0.973, day_mix(0.78, 0.90, f.day_w) * alpha],
+                        )
+                    };
+                    if let Some(dev) = devices.get(i) {
+                        self.text.push_truncated(
+                            dev.name.as_str(),
+                            460.0,
+                            64.0,
+                            y,
+                            lw,
+                            lsz,
+                            TextAlign::Left,
+                            lcol,
+                        );
+                        let (st_txt, st_col) = if dev.connected {
+                            ("Connected", [0.525, 0.937, 0.675, alpha])
+                        } else if dev.connecting {
+                            ("Connecting…", [0.655, 0.953, 0.816, alpha])
+                        } else {
+                            (
+                                "Connect  ›",
+                                [0.804, 0.851, 0.902, day_mix(0.80, 0.92, f.day_w) * alpha],
+                            )
+                        };
+                        self.text.push_text(
+                            st_txt,
+                            736.0,
+                            y,
+                            if dev.connected || dev.connecting {
+                                FontWeight::Medium
+                            } else {
+                                FontWeight::Regular
+                            },
+                            20.0,
+                            TextAlign::Right,
+                            st_col,
+                        );
+                    } else {
+                        // Final row: "Pair New iPhone ›"
+                        let pair_col = if is_foc {
+                            [0.655, 0.953, 0.816, alpha]
+                        } else {
+                            [0.820, 0.920, 0.880, day_mix(0.78, 0.90, f.day_w) * alpha]
+                        };
+                        self.text.push_text(
+                            "Pair New iPhone",
+                            64.0,
+                            y,
+                            lw,
+                            lsz,
+                            TextAlign::Left,
+                            pair_col,
+                        );
+                        self.text.push_text(
+                            "›",
+                            736.0,
+                            y,
+                            FontWeight::Medium,
+                            24.0,
+                            TextAlign::Right,
+                            pair_col,
+                        );
+                    }
+                }
+            }
+            StandbyMode::Fault => {
+                // Mode 3: Calm Amber Hardware / Wi-Fi / MFi Fault
+                self.ribbons.push_radial_glow(
+                    400.0,
+                    134.0,
+                    34.0,
+                    0.10,
+                    [0.961, 0.620, 0.043, 0.24 * standby_vis * day_boost],
+                );
+                self.ribbons
+                    .push_disc(400.0, 134.0, 6.5, [0.961, 0.620, 0.043, alpha]);
+                self.text.push_text(
+                    "CarPlay Unavailable",
+                    400.0,
+                    186.0,
+                    FontWeight::Medium,
+                    34.0,
+                    TextAlign::Center,
+                    [1.0, 1.0, 1.0, alpha],
+                );
+                self.ribbons.push_tinted_curved_horizon(
+                    266.0,
+                    19.0,
+                    [0.980, 0.800, 0.440],
+                    None,
+                    standby_vis,
+                    day_boost,
+                );
+                let cause = if f.carplay_fault_reason.is_empty() {
+                    "Wi-Fi / MFi Fault"
+                } else {
+                    f.carplay_fault_reason.as_str()
+                };
+                self.text.push_truncated(
+                    cause,
+                    700.0,
+                    400.0,
+                    304.0,
+                    FontWeight::Regular,
+                    21.0,
+                    TextAlign::Center,
+                    [0.796, 0.835, 0.882, alpha],
+                );
+                self.text.push_text(
+                    "Retry CarPlay",
+                    400.0,
+                    378.0,
+                    FontWeight::Medium,
+                    26.0,
+                    TextAlign::Center,
+                    [0.992, 0.902, 0.541, alpha],
+                );
+                self.ribbons.push_tapered_h_beam(
+                    400.0,
+                    404.0,
+                    88.0,
+                    1.4,
+                    4.4,
+                    1.25,
+                    [0.992, 0.840, 0.480, 0.78 * standby_vis * day_boost],
+                    28,
+                );
+            }
+        }
+
+        self.flush_ribbons(&mvp, false);
+        self.flush_text(&mvp, false);
+    }
+
+    /// PASS 8b: Reusable Zero-Box Focus Confirmation Overlay (#28 & #29).
+    /// Used for 6-digit Bluetooth SSP comparison, Reboot to Stock Mazda, and Clear All Pairings.
+    /// Zero rounded cards/boxes; preempted unconditionally at 0 ms by FMVSS 111 Reverse!
+    fn draw_confirm_overlay(&mut self, f: &KodoFrameState, day_boost: f32) {
+        let Some(kind) = f.confirm_active else {
+            return;
+        };
+        let a = f.confirm_w.clamp(0.0, 1.0);
+        if a <= 0.01 {
+            return;
+        }
+
+        self.ribbons.clear();
+        self.text.clear();
+
+        // 1. 94% smoked obsidian full-screen veil (dims underlying screen cleanly — ZERO modal box!)
+        self.ribbons.push_gradient_rect(
+            0.0,
+            0.0,
+            SCREEN_W as f32,
+            SCREEN_H as f32,
+            [0.020, 0.026, 0.042, 0.94 * a],
+            [0.014, 0.018, 0.030, 0.95 * a],
+        );
+
+        let is_ssp = matches!(kind, ConfirmKind::SspPasskey { .. });
+        let horizon_rgb = if is_ssp {
+            [0.64, 0.96, 0.82] // subtle emerald-silver tint
+        } else {
+            [0.98, 0.84, 0.56] // warm amber-silver tint
+        };
+
+        // 2. Context label (y=118, 22px Regular #CBD5E1)
+        self.str_buf.clear();
+        match kind {
+            ConfirmKind::SspPasskey { device_name, .. } => {
+                if device_name.is_empty() {
+                    let _ = write!(self.str_buf, "Bluetooth Pairing");
+                } else {
+                    let _ = write!(self.str_buf, "Bluetooth Pairing  ·  {}", device_name.as_str());
+                }
+            }
+            ConfirmKind::RebootToStock => {
+                let _ = write!(self.str_buf, "System Recovery");
+            }
+            ConfirmKind::ClearPairings => {
+                let _ = write!(self.str_buf, "CarPlay  ·  Bluetooth");
+            }
+        }
+        self.text.push_truncated(
+            self.str_buf.as_str(),
+            720.0,
+            400.0,
+            118.0,
+            FontWeight::Regular,
+            22.0,
+            TextAlign::Center,
+            [0.796, 0.835, 0.882, a],
+        );
+
+        // 3. Hero focal (y=198): 68px Semibold 3+3 tabular digits for SSP; 34px Med question for Reboot/Clear
+        match kind {
+            ConfirmKind::SspPasskey { passkey, .. } => {
+                let formatted = format_ssp_passkey(passkey);
+                self.text.push_text(
+                    formatted.as_str(),
+                    400.0,
+                    198.0,
+                    FontWeight::Semibold,
+                    68.0,
+                    TextAlign::Center,
+                    [1.0, 1.0, 1.0, a],
+                );
+            }
+            ConfirmKind::RebootToStock => {
+                self.text.push_text(
+                    "Reboot to Stock Mazda?",
+                    400.0,
+                    198.0,
+                    FontWeight::Medium,
+                    34.0,
+                    TextAlign::Center,
+                    [1.0, 1.0, 1.0, a],
+                );
+            }
+            ConfirmKind::ClearPairings => {
+                self.text.push_text(
+                    "Clear All Pairings?",
+                    400.0,
+                    198.0,
+                    FontWeight::Medium,
+                    34.0,
+                    TextAlign::Center,
+                    [1.0, 1.0, 1.0, a],
+                );
+            }
+        }
+
+        // 4. Curved Horizon Line (y=266, 1.57 px FWHM)
+        self.ribbons
+            .push_tinted_curved_horizon(266.0, 19.0, horizon_rgb, None, a, day_boost);
+
+        // 5. Sub-prompt (y=310, 20px Regular #94A3B8)
+        let sub_prompt = match kind {
+            ConfirmKind::SspPasskey { .. } => "Verify code matches iPhone",
+            ConfirmKind::RebootToStock => "Factory Mazda Connect boots on restart",
+            ConfirmKind::ClearPairings => "Remove all paired iPhones",
+        };
+        self.text.push_text(
+            sub_prompt,
+            400.0,
+            310.0,
+            FontWeight::Regular,
+            20.0,
+            TextAlign::Center,
+            [0.580, 0.639, 0.722, a],
+        );
+
+        // 6. Two spacious open-space actions (y=388; Left x=260 "Cancel", Right x=540 "Pair"/"Reboot"/"Clear")
+        let right_label = match kind {
+            ConfirmKind::SspPasskey { .. } => "Pair",
+            ConfirmKind::RebootToStock => "Reboot",
+            ConfirmKind::ClearPairings => "Clear",
+        };
+        let foc_right = f.confirm_focus_right;
+        let focus_beam_rgb = if !foc_right {
+            [0.95, 0.97, 1.0]
+        } else if is_ssp {
+            [0.525, 0.937, 0.760]
+        } else {
+            [0.992, 0.840, 0.480]
+        };
+
+        // Soft focus aura + smoothly gliding tapered horizontal underline at y=414
+        self.ribbons.push_gaussian_aura(
+            f.confirm_focus_x,
+            390.0,
+            84.0,
+            34.0,
+            [focus_beam_rgb[0], focus_beam_rgb[1], focus_beam_rgb[2], 0.14 * a],
+        );
+        self.ribbons.push_tapered_h_beam(
+            f.confirm_focus_x,
+            414.0,
+            66.0,
+            1.4,
+            4.6,
+            1.25,
+            [
+                focus_beam_rgb[0],
+                focus_beam_rgb[1],
+                focus_beam_rgb[2],
+                0.86 * a * day_boost,
+            ],
+            28,
+        );
+
+        // Left action: "Cancel" (x=260, y=388)
+        let (lw, lsz, lcol) = if !foc_right {
+            (FontWeight::Medium, 26.0, [1.0, 1.0, 1.0, a])
+        } else {
+            (FontWeight::Regular, 24.0, [0.796, 0.835, 0.882, 0.65 * a])
+        };
+        self.text
+            .push_text("Cancel", 260.0, 388.0, lw, lsz, TextAlign::Center, lcol);
+
+        // Right action: "Pair" (mint #A7F3D0) OR "Reboot"/"Clear" (warm amber-white #FDE68A)
+        let right_rgb = if is_ssp {
+            [0.655, 0.953, 0.816]
+        } else {
+            [0.992, 0.902, 0.541]
+        };
+        let (rw, rsz, rcol) = if foc_right {
+            (FontWeight::Medium, 28.0, [right_rgb[0], right_rgb[1], right_rgb[2], a])
+        } else {
+            (
+                FontWeight::Regular,
+                25.0,
+                [right_rgb[0], right_rgb[1], right_rgb[2], 0.62 * a],
+            )
+        };
+        self.text
+            .push_text(right_label, 540.0, 388.0, rw, rsz, TextAlign::Center, rcol);
+
+        self.flush_ribbons(&ORTHO_800X480, false);
+        self.flush_text(&ORTHO_800X480, false);
     }
 
     fn draw_top_bar(&mut self, engine: &KodoEngine, f: &KodoFrameState, wake_text: f32) {
@@ -1881,34 +2745,38 @@ impl KodoRenderer {
         let hw = f.screen_w[0].clamp(0.0, 1.0);
         let sw = f.screen_w[1].clamp(0.0, 1.0);
         let fw = f.screen_w[2].clamp(0.0, 1.0);
-        let sub_w = (sw + fw).min(1.0);
+        let stw = f.standby_w.clamp(0.0, 1.0);
+        let sub_w = (sw + fw + stw).min(1.0);
+        let sub_non_standby_w = (sw + fw).min(1.0);
 
         self.ribbons.clear();
         self.text.clear();
 
-        // 1. Rock-steady top-right clock (calm horizon anchor)
-        self.str_buf.clear();
-        if f.is_24h {
-            let _ = write!(self.str_buf, "{:02}:{:02}", f.clock_hour_24, f.clock_min);
-        } else {
-            let hr12 = match f.clock_hour_24 % 12 {
-                0 => 12,
-                h => h,
-            };
-            let _ = write!(self.str_buf, "{}:{:02}", hr12, f.clock_min);
+        // 1. Rock-steady top-right clock (calm horizon anchor; cleanly omitted if time() < 2020-01-01!)
+        if f.clock_valid {
+            self.str_buf.clear();
+            if f.is_24h {
+                let _ = write!(self.str_buf, "{:02}:{:02}", f.clock_hour_24, f.clock_min);
+            } else {
+                let hr12 = match f.clock_hour_24 % 12 {
+                    0 => 12,
+                    h => h,
+                };
+                let _ = write!(self.str_buf, "{}:{:02}", hr12, f.clock_min);
+            }
+            let clk_size = (22.0 + hw * 4.0).round();
+            self.text.push_text(
+                self.str_buf.as_str(),
+                764.0,
+                34.0,
+                FontWeight::Medium,
+                clk_size,
+                TextAlign::Right,
+                [1.0, 1.0, 1.0, (0.94 + hw * 0.06) * vis],
+            );
         }
-        let clk_size = (22.0 + hw * 4.0).round();
-        self.text.push_text(
-            self.str_buf.as_str(),
-            764.0,
-            34.0,
-            FontWeight::Medium,
-            clk_size,
-            TextAlign::Right,
-            [1.0, 1.0, 1.0, (0.94 + hw * 0.06) * vis],
-        );
 
-        // 2. Home top-bar elements (breathing emerald CarPlay dot + Wi-Fi + date/temp)
+        // 2. Home top-bar elements (CarPlay dot [emerald / amber fault / slate] + Wi-Fi + real date/temp)
         if hw > 0.02 {
             let a = vis * hw;
             let breath = 0.5 + 0.5 * (f.time_s * 1.8).sin();
@@ -1921,6 +2789,10 @@ impl KodoRenderer {
                 );
                 self.ribbons
                     .push_disc(38.0, 34.0, 4.8, [0.133, 0.773, 0.369, a]);
+            } else if f.carplay_status == CarPlayLinkStatus::Fault {
+                // Calm amber (#F59E0B) indicator on radio / MFi fault (#28)
+                self.ribbons
+                    .push_disc(38.0, 34.0, 5.0, [0.961, 0.620, 0.043, a]);
             } else {
                 self.ribbons
                     .push_disc(38.0, 34.0, 4.8, [0.357, 0.396, 0.463, a]);
@@ -1932,31 +2804,49 @@ impl KodoRenderer {
             };
             self.ribbons.push_wifi_icon(66.0, 34.0, 1.0, wifi_col);
 
-            // Omit outside temp cleanly when None (never flash 0°F on cold boot!)
+            // Real local date (when clock_valid) + CAN ambient temp (when present); NEVER hardcoded "SAT · DEC 5"!
             self.str_buf.clear();
-            if let Some(temp) = f.outside_temp_f {
-                let _ = write!(self.str_buf, "SAT · DEC 5   ·   {temp}°F");
-            } else {
-                let _ = write!(self.str_buf, "SAT · DEC 5");
+            let has_date = f.clock_valid && !f.date_label.is_empty();
+            match (has_date, f.outside_temp_f) {
+                (true, Some(temp)) => {
+                    let _ = write!(self.str_buf, "{}   ·   {temp}°F", f.date_label.as_str());
+                }
+                (true, None) => {
+                    let _ = write!(self.str_buf, "{}", f.date_label.as_str());
+                }
+                (false, Some(temp)) => {
+                    let _ = write!(self.str_buf, "{temp}°F");
+                }
+                (false, None) => {}
             }
-            self.text.push_text(
-                self.str_buf.as_str(),
-                684.0,
-                35.0,
-                FontWeight::Regular,
-                19.0,
-                TextAlign::Right,
-                [0.769, 0.816, 0.871, day_mix(0.74, 0.90, f.day_w) * a],
-            );
+            if !self.str_buf.as_str().is_empty() {
+                let date_x = if f.clock_valid { 684.0 } else { 764.0 };
+                self.text.push_text(
+                    self.str_buf.as_str(),
+                    date_x,
+                    35.0,
+                    FontWeight::Regular,
+                    19.0,
+                    TextAlign::Right,
+                    [0.769, 0.816, 0.871, day_mix(0.74, 0.90, f.day_w) * a],
+                );
+            }
         }
 
-        // 3. Sub-screen unified top-left `<` chevron + top-right CarPlay dot/Wi-Fi + optional active call timer
+        // 3. Sub-screen unified top-left `<` chevron (Settings, FM/USB, CarPlayStandby)
         if sub_w > 0.02 {
             let a = vis * sub_w;
             self.ribbons
                 .push_back_chevron([1.0, 1.0, 1.0, day_mix(0.84, 0.95, f.day_w) * a]);
+        }
+
+        // 3b. Top-right CarPlay dot/Wi-Fi + optional active call timer (Settings & FM/USB)
+        if sub_non_standby_w > 0.02 {
+            let a = vis * sub_non_standby_w;
             let dot_col = if f.carplay_live {
                 [0.133, 0.773, 0.369, a]
+            } else if f.carplay_status == CarPlayLinkStatus::Fault {
+                [0.961, 0.620, 0.043, a]
             } else {
                 [0.357, 0.396, 0.463, a]
             };
@@ -1968,12 +2858,11 @@ impl KodoRenderer {
             };
             self.ribbons.push_wifi_icon(692.0, 34.0, 0.94, wifi_col);
 
-            // Quiet emerald active-call timer centered at (400, 34) when visiting FM/Settings mid-call (Designer v1.3 spec)
+            // Quiet emerald active-call timer centered at (400, 34) when visiting FM/Settings mid-call
             if let Some(call_secs) = f.active_call_secs {
                 let breath = 0.5 + 0.5 * (f.time_s * 1.8).sin();
                 format_mm_ss(&mut self.str_buf, call_secs as f32);
                 let txt_w = self.text.measure_width(self.str_buf.as_str(), FontWeight::Medium, 20.0);
-                // Center [dot(9px) + gap(10px) + MM:SS(txt_w)] cleanly on x=400
                 let total_w = 9.0 + 10.0 + txt_w;
                 let left_x = 400.0 - total_w * 0.5;
                 let dot_x = left_x + 4.5;
@@ -2025,20 +2914,24 @@ impl KodoRenderer {
                 engine
                     .usb_tracks()
                     .get(f.usb_idx)
-                    .map(|t| t.fmt)
-                    .unwrap_or("24-BIT · FLAC")
+                    .map(|t| t.fmt.as_str())
+                    .filter(|s| !s.is_empty())
+            } else if engine.live_rds().is_some() {
+                Some("STEREO · RDS")
             } else {
-                "STEREO · RDS"
+                Some("FM STEREO")
             };
-            self.text.push_text(
-                badge,
-                642.0,
-                34.0,
-                FontWeight::Regular,
-                18.0,
-                TextAlign::Right,
-                [0.769, 0.816, 0.871, day_mix(0.74, 0.90, f.day_w) * a],
-            );
+            if let Some(badge) = badge {
+                self.text.push_text(
+                    badge,
+                    642.0,
+                    34.0,
+                    FontWeight::Regular,
+                    18.0,
+                    TextAlign::Right,
+                    [0.769, 0.816, 0.871, day_mix(0.74, 0.90, f.day_w) * a],
+                );
+            }
         }
 
         self.flush_ribbons(&ORTHO_800X480, false);

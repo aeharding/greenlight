@@ -14,6 +14,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use greenlight_hal::CarCommand;
+use greenlight_kodo::state::{UsbDriveState, UsbTrack};
 use greenlight_media::metadata::{parse_metadata_from_reader, AudioFormat, TrackMetadata};
 use greenlight_media::pcm::PcmSourceFactory;
 use greenlight_media::player::{
@@ -59,6 +60,7 @@ pub fn lookup_fm_station(khz: u32) -> &'static str {
 #[derive(Default)]
 struct CachedUsbLibrary {
     generation: u64,
+    mounted_count: usize,
     library: MediaLibrary,
     display_pairs: Vec<(String, String)>,
 }
@@ -138,17 +140,18 @@ pub fn refresh_usb_music_cache() -> Vec<(String, String)> {
 
     let mut changed = false;
     for removed in &delta.unmounted {
-        if cache.library.remove_mount(&removed.mount_point) {
-            changed = true;
-        }
+        cache.mounted_count = cache.mounted_count.saturating_sub(1);
+        changed = true;
+        let _ = cache.library.remove_mount(&removed.mount_point);
     }
     for added in &delta.mounted {
+        cache.mounted_count = cache.mounted_count.saturating_add(1);
+        changed = true;
         match scan_mount_root(&added.mount_point, &cfg) {
             Ok(report) => {
                 cache
                     .library
                     .upsert_mount(added.mount_point.clone(), report.tracks);
-                changed = true;
             }
             Err(err) => {
                 eprintln!(
@@ -196,6 +199,53 @@ pub fn cached_usb_library_if_newer(seen_gen: u64) -> Option<(u64, Vec<TrackMetad
             None
         }
     })
+}
+
+/// Non-blocking Kodo UI snapshot of removable USB drive state & real `TrackMetadata` tracks (#29).
+/// Returns `Some(...)` ONLY when `generation` changed since `*last_gen` so Kodo never clobbers
+/// playback position on 1 Hz ticks and performs zero disk I/O on the 60 Hz compositor loop.
+pub fn cached_usb_kodo_snapshot(last_gen: &mut u64) -> Option<(UsbDriveState, Vec<UsbTrack>)> {
+    let g = usb_library_cache().try_lock().ok()?;
+    if g.generation == *last_gen {
+        return None;
+    }
+    *last_gen = g.generation;
+    let raw_tracks = g.library.tracks();
+    let state = if !raw_tracks.is_empty() {
+        UsbDriveState::Ready
+    } else if g.mounted_count > 0 {
+        UsbDriveState::MountedEmpty
+    } else {
+        UsbDriveState::Unplugged
+    };
+    let tracks = raw_tracks
+        .iter()
+        .map(|t| {
+            let title = if t.title.trim().is_empty() {
+                t.file_name.as_str()
+            } else {
+                t.title.trim()
+            };
+            let artist = if t.artist.trim().is_empty() {
+                "USB Audio"
+            } else {
+                t.artist.trim()
+            };
+            let album = if t.album.trim().is_empty() {
+                "USB Drive"
+            } else {
+                t.album.trim()
+            };
+            let fmt = match t.format {
+                AudioFormat::Wav => "WAV",
+                AudioFormat::Flac => "FLAC",
+                AudioFormat::Mp3 => "MP3",
+            };
+            let dur_s = ((t.duration_ms + 500) / 1000) as f32;
+            UsbTrack::new(title, artist, album, fmt, dur_s, 0.0, 0.55, 1.0)
+        })
+        .collect();
+    Some((state, tracks))
 }
 
 #[derive(Debug)]

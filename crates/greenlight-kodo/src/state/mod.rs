@@ -1,7 +1,6 @@
 //! Pure-Rust, zero-alloc Kodo Obsidian v1.3 physics, state machine, 3D pose math,
-//! 48-point morphing focal glyph, and 100% Commander + Touch direct-manipulation engine.
-//!
-//! Owned by the `Kodo Physics` specialist (`t6z`).
+//! 48-point morphing focal glyph, CarPlay Standby / SSP Pairing (#28), Honest v1.0 Settings IA (#29),
+//! and 100% Commander + Touch direct-manipulation engine.
 
 pub mod data;
 pub mod glyph;
@@ -13,13 +12,18 @@ mod touch;
 mod tests;
 
 pub use data::{
-    default_settings_cats, format_mm_ss, format_slider_row, format_slider_val, freq_to_x,
-    get_vol_stream_colors, preset_center_x, station_for_freq, tone_palette,
-    CARPLAY_STANDBY_PALETTE, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
-    DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS,
-    HOME_ITEMS, SETTINGS_CATS, SYSTEM_ROW_REVERSE_GUIDES, SettingCategorySpec, StackStr, TONES,
-    TONE_OBSIDIAN, TONE_TAKUMI, TonePalette, USB_AUDIO_PALETTE, USB_TRACKS,
-    VEHICLE_ROW_COMMANDER_HOME,
+    default_settings_cats, format_mm_ss, format_slider_row, format_slider_val, format_ssp_passkey,
+    freq_to_x, get_vol_stream_colors, preset_center_x, settings_cat_index_at_x, settings_cat_span,
+    settings_cat_x, settings_cat_y, station_for_freq, tone_palette, AUDIO_ROW_NAV_DUCKING,
+    AUDIO_ROW_STARTUP_VOL_CAP, CARPLAY_PAIRED_START, CARPLAY_ROW_AUTO_LAUNCH,
+    CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW, CARPLAY_STANDBY_PALETTE, CAT_AUDIO,
+    CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF,
+    DISPLAY_ROW_ILLUMINATION, DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIMEZONE,
+    DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS, HOME_ITEMS, SETTINGS_CATS,
+    SYSTEM_ROW_CLEAR_PAIRINGS, SYSTEM_ROW_OS_VERSION, SYSTEM_ROW_REBOOT_STOCK,
+    SYSTEM_ROW_REVERSE_GUIDES, SYSTEM_ROW_STORAGE, SYSTEM_ROW_VIP_LINK, SettingCategorySpec,
+    StackStr, TONES, TONE_OBSIDIAN, TONE_TAKUMI, TonePalette, USB_AUDIO_PALETTE, USB_TRACKS,
+    UsbTrackSpec,
 };
 pub use glyph::{morph_glyph_into, sample_all_glyphs, sample_glyph, GlyphShape};
 pub use pose::{
@@ -35,12 +39,20 @@ pub const SET_ROW_TOP: f32 = 184.0;
 pub const SET_ROW_PITCH: f32 = 68.0;
 pub const SET_VISIBLE_ROWS: usize = 4;
 
+pub const STANDBY_ROW_TOP: f32 = 224.0;
+pub const STANDBY_ROW_PITCH: f32 = 68.0;
+pub const PAIRING_WINDOW_SECS: f32 = 120.0;
+pub const MAX_PAIRED_DEVICES_UI: usize = 8;
+/// Seconds before disconnected Home Stop 0 transitions `"Connecting…"` -> `"Waiting for iPhone"`.
+pub const STANDBY_RECONNECT_HINT_SECS: f32 = 15.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     CarPlay,
     Home,
     Fm,
     Settings,
+    CarPlayStandby,
     Reverse,
 }
 
@@ -75,6 +87,108 @@ pub enum TonePreset {
     Adaptive,
     Obsidian,
     Takumi,
+}
+
+/// Active mode of the Z=2 CarPlay Standby / First-Time Pairing screen (#28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandbyMode {
+    /// Mode 1: 120 s timed Bluetooth discoverability & pairing instructions.
+    Pairing,
+    /// Mode 2: 1+ paired phones list + `"Pair New iPhone ›"` row.
+    DeviceList,
+    /// Mode 3: Calm amber hardware / Wi-Fi / MFi fault with `"Retry CarPlay"`.
+    Fault,
+}
+
+/// Honest live status of CarPlay on Home Stop 0 and Top Bar (#28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarPlayLinkStatus {
+    Connected,
+    NoDevicesPaired,
+    Connecting,
+    WaitingForPhone,
+    Fault,
+}
+
+/// Honest live state of the USB Audio drive (#29).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbDriveState {
+    Unplugged,
+    MountedEmpty,
+    Ready,
+}
+
+/// Reusable Zero-Box Focus Confirmation Overlay mode (#28 & #29).
+/// Always preempted unconditionally at 0 ms by FMVSS 111 Reverse!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmKind {
+    /// 6-digit Bluetooth SSP numeric comparison (`"482  910"`). Default focus: Right (`"Pair"`).
+    SspPasskey {
+        passkey: u32,
+        device_name: StackStr<32>,
+    },
+    /// 2-step safety confirmation for `Reboot to Stock Mazda`. Default focus: Left (`"Cancel"`).
+    RebootToStock,
+    /// 2-step safety confirmation for `Clear All Pairings`. Default focus: Left (`"Cancel"`).
+    ClearPairings,
+}
+
+impl ConfirmKind {
+    /// Default action focus when the overlay opens (`true` = Right action, `false` = Left Cancel).
+    pub const fn default_focus_right(self) -> bool {
+        matches!(self, Self::SspPasskey { .. })
+    }
+}
+
+/// Zero-allocation paired iPhone descriptor for Standby Mode 2 & Settings -> CarPlay (#28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairedDeviceUi {
+    pub name: StackStr<32>,
+    pub connected: bool,
+    pub connecting: bool,
+}
+
+impl PairedDeviceUi {
+    pub fn new(name: &str, connected: bool, connecting: bool) -> Self {
+        Self {
+            name: StackStr::from_str_trunc(name),
+            connected,
+            connecting,
+        }
+    }
+}
+
+/// Zero-allocation text slot for Settings rows (const static or stack-buffered dynamic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowText {
+    Static(&'static str),
+    Dynamic(StackStr<48>),
+}
+
+impl RowText {
+    pub const fn from_static(s: &'static str) -> Self {
+        Self::Static(s)
+    }
+
+    pub fn from_dynamic(s: &str) -> Self {
+        Self::Dynamic(StackStr::from_str_trunc(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Dynamic(s) => s.as_str(),
+        }
+    }
+}
+
+/// Action triggered when activating a `SettingKind::Action` row via Commander Push or 1-tap Touch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsRowAction {
+    PairNewIphone,
+    ConnectPairedDevice(usize),
+    RebootToStock,
+    ClearPairings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,17 +230,32 @@ pub enum KodoInput {
         day_mode: bool,
     },
     SteeringAngleDeg(f32),
+    /// Issue #29: Live ADV7180 backup camera video signal lock state (FMVSS 111 degraded UX).
+    CameraSignalChanged(bool),
     CarPlayConnected(bool),
+    /// Issue #28: Live connected or active CarPlay iPhone name (never hardcoded `"iPhone 17"`).
+    CarPlayDeviceName(StackStr<32>),
+    /// Issue #28: Calm hardware / Wi-Fi / MFi CarPlay fault (or `None` to clear).
+    CarPlayFault(Option<StackStr<64>>),
+    /// Issue #28: Incoming BlueZ SSP 6-digit numeric comparison passkey confirmation request.
+    SspConfirmRequest {
+        device_name: StackStr<32>,
+        passkey: u32,
+    },
+    /// Issue #28: Cancel/clear an active SSP confirmation overlay (e.g. phone cancelled or timed out).
+    SspConfirmCleared,
     WakeSleep {
         awake: bool,
     },
     ActiveAudioStreamChanged(AudioStream),
     /// Real hardware TLV320AIC310x low-pass RMS level (0.0..=1.0), or None for synthetic demo envelope.
     ExternalAudioRms(Option<f32>),
-    /// Clock & ambient CAN telemetry (temp omitted when None — never flash 0 deg!).
+    /// Clock, real date string, validity (`time() >= 2020-01-01`), & ambient CAN telemetry.
     ClockSync {
         hour_24: u8,
         minute: u8,
+        date_label: StackStr<24>,
+        clock_valid: bool,
         outside_temp_f: Option<i16>,
     },
     SetTone(TonePreset),
@@ -170,6 +299,21 @@ pub enum KodoAction {
     SetDayMode(bool),
     SetNightTrim(i8),
     SettingChanged { cat_idx: usize, row_idx: usize, value: i32 },
+    /// Issue #28: Begin bounded 120 s BlueZ Discoverable + Pairable window.
+    StartBtPairing,
+    /// Issue #28: Immediately turn BlueZ Discoverable + Pairable OFF (WL1285Q coex #11).
+    /// `expired == true` indicates the 120 s timed window elapsed naturally.
+    CancelBtPairing { expired: bool },
+    /// Issue #28: Request connection to paired iPhone index `idx`.
+    ConnectPairedDevice(usize),
+    /// Issue #28: Driver accepted or rejected 6-digit Bluetooth SSP confirmation.
+    RespondSspConfirm { accepted: bool },
+    /// Issue #28: Driver tapped `"Retry CarPlay"` on Mode 3 fault screen.
+    RetryCarPlay,
+    /// Issue #29: Driver confirmed 2-step `"Reboot to Stock Mazda"` (`greenlight-boot skip-once` + reboot).
+    RequestRebootToStock,
+    /// Issue #29: Driver confirmed 2-step `"Clear All Pairings"` (wipe BlueZ + HomeKit vaults).
+    RequestClearPairings,
     RequestDeepSleep,
 }
 
@@ -180,15 +324,10 @@ pub struct Pose3D {
 }
 
 impl Pose3D {
-    /// Column-major OpenGL `mat4` mapping 2D UI pixels `(0..800, 0..480)` (top-left origin)
-    /// into clip space with exact `perspective(900px)` around pivot `(400, 240, 0)`,
-    /// matching CSS `perspective(900px) translate3d(pos) rotateZ rotateY rotateX` and
-    /// GLSL `projPlane3D` identically.
     pub fn to_mvp_800x480(&self) -> [f32; 16] {
         pose_to_mvp_800x480(self)
     }
 
-    /// Projects a plane-local 2D pixel `(u, v)` into 800x480 screen space via `to_mvp_800x480`.
     pub fn project_point_800x480(&self, u: f32, v: f32) -> Option<[f32; 2]> {
         project_plane_point_800x480(self, u, v)
     }
@@ -214,30 +353,63 @@ pub struct FmPreset {
     pub tempo: f32,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Zero-allocation USB track metadata (populated from real mounted USB files in live mode).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UsbTrack {
-    pub title: &'static str,
-    pub artist: &'static str,
-    pub album: &'static str,
-    pub fmt: &'static str,
+    pub title: StackStr<48>,
+    pub artist: StackStr<40>,
+    pub album: StackStr<40>,
+    pub fmt: StackStr<24>,
     pub dur_s: f32,
     pub pos_s: f32,
     pub energy: f32,
     pub tempo: f32,
 }
 
-#[derive(Debug, Clone, Copy)]
+impl UsbTrack {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        title: &str,
+        artist: &str,
+        album: &str,
+        fmt: &str,
+        dur_s: f32,
+        pos_s: f32,
+        energy: f32,
+        tempo: f32,
+    ) -> Self {
+        Self {
+            title: StackStr::from_str_trunc(title),
+            artist: StackStr::from_str_trunc(artist),
+            album: StackStr::from_str_trunc(album),
+            fmt: StackStr::from_str_trunc(fmt),
+            dur_s,
+            pos_s,
+            energy,
+            tempo,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingKind {
     Toggle { on: bool },
     Slider { val: i32, step: i32, min: i32, max: i32, unit: &'static str, signed: bool },
     Cycle { options: &'static [&'static str], idx: usize },
-    Info { val: &'static str },
+    Action { hint: RowText, action: SettingsRowAction },
+    Info { val: RowText },
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct SettingRow {
-    pub label: &'static str,
+    pub label: RowText,
     pub kind: SettingKind,
+}
+
+impl SettingRow {
+    pub fn label_str(&self) -> &str {
+        self.label.as_str()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -259,12 +431,15 @@ pub struct KodoFrameState {
     pub prev_screen: Screen,
 
     pub screen_w: [f32; 3], // [home, settings, fm]
+    pub standby_w: f32,
     pub cp_w: f32,
     pub cp_bg_vis: f32,
     pub rev_w: f32, // Instant 0.0 or 1.0 (FMVSS 111 safety cut)
     pub day_w: f32,
     pub effective_day_mode: bool,
     pub steer_deg: f32,
+    pub has_live_steering: bool,
+    pub camera_signal_live: bool,
     pub reverse_guides_on: bool,
 
     pub cam_z: f32,
@@ -278,20 +453,41 @@ pub struct KodoFrameState {
     pub pose_set_rail: Pose3D,
     pub pose_set_pane: Pose3D,
     pub pose_fm: Pose3D,
+    pub pose_standby: Pose3D,
 
     pub focus_pos: [f32; 2],
     pub ripple: f32,
     pub cp_wave: f32,
 
-    // Home
+    // Home & CarPlay Status (#28)
     pub home_idx: usize,
     pub home_scroll: f32,
     pub home_scroll_vel: f32,
     pub dot_pos: [f32; 2],    // [lead, trail]
     pub bg_weights: [f32; 3], // [carplay, fm_usb, settings]
     pub carplay_live: bool,
+    pub carplay_status: CarPlayLinkStatus,
+    pub carplay_device_name: StackStr<32>,
+    pub carplay_fault_reason: StackStr<64>,
     pub glyph_a: [[f32; 2]; MORPH_N + 1],
     pub glyph_b: [[f32; 2]; MORPH_N + 1],
+
+    // CarPlay Standby / Pairing (Z=2, #28)
+    pub standby_mode: StandbyMode,
+    pub standby_row_idx: usize,
+    pub standby_row_y: f32,
+    pub pairing_active: bool,
+    pub pairing_remaining_s: f32,
+    pub pairing_expired: bool,
+    pub bt_adapter_name: StackStr<32>,
+
+    // Reusable Zero-Box Confirmation Overlay (#28 & #29; 0 ms Reverse preempted!)
+    pub confirm_active: Option<ConfirmKind>,
+    pub confirm_w: f32,
+    pub confirm_focus_right: bool,
+    pub confirm_focus_x: f32,
+    /// Brief calm status notice (e.g. if `CMUBOOT` unavailable in bench/sim), zero box.
+    pub status_notice: StackStr<64>,
 
     // Settings
     pub set_zone: SettingsZone,
@@ -309,6 +505,7 @@ pub struct KodoFrameState {
 
     // FM / USB
     pub audio_source: AudioSource,
+    pub usb_drive_state: UsbDriveState,
     pub usb_w: f32,
     pub fm_mode: FmMode,
     pub preset_idx: usize,
@@ -336,6 +533,8 @@ pub struct KodoFrameState {
     // Top bar telemetry
     pub clock_hour_24: u8,
     pub clock_min: u8,
+    pub clock_valid: bool,
+    pub date_label: StackStr<24>,
     pub is_24h: bool,
     pub outside_temp_f: Option<i16>,
 }
@@ -351,12 +550,15 @@ impl Default for KodoFrameState {
             screen: Screen::Home,
             prev_screen: Screen::Home,
             screen_w: [1.0, 0.0, 0.0],
+            standby_w: 0.0,
             cp_w: 0.0,
             cp_bg_vis: 1.0,
             rev_w: 0.0,
             day_w: 0.0,
             effective_day_mode: false,
             steer_deg: -14.0,
+            has_live_steering: true,
+            camera_signal_live: true,
             reverse_guides_on: true,
             cam_z: 1.0,
             cam_vel: 0.0,
@@ -368,6 +570,7 @@ impl Default for KodoFrameState {
             pose_set_rail: Pose3D::default(),
             pose_set_pane: Pose3D::default(),
             pose_fm: Pose3D::default(),
+            pose_standby: Pose3D::default(),
             focus_pos: [400.0, 236.0],
             ripple: 0.0,
             cp_wave: 2.0,
@@ -377,21 +580,37 @@ impl Default for KodoFrameState {
             dot_pos: [0.0, 0.0],
             bg_weights: [1.0, 0.0, 0.0],
             carplay_live: true,
+            carplay_status: CarPlayLinkStatus::Connected,
+            carplay_device_name: StackStr::from_str_trunc("Wireless CarPlay"),
+            carplay_fault_reason: StackStr::new(),
             glyph_a: [[0.0; 2]; MORPH_N + 1],
             glyph_b: [[0.0; 2]; MORPH_N + 1],
+            standby_mode: StandbyMode::Pairing,
+            standby_row_idx: 0,
+            standby_row_y: STANDBY_ROW_TOP,
+            pairing_active: false,
+            pairing_remaining_s: PAIRING_WINDOW_SECS,
+            pairing_expired: false,
+            bt_adapter_name: StackStr::from_str_trunc("Mazda Greenlight"),
+            confirm_active: None,
+            confirm_w: 0.0,
+            confirm_focus_right: false,
+            confirm_focus_x: 260.0,
+            status_notice: StackStr::new(),
             set_zone: SettingsZone::Rail,
             set_cat_idx: 0,
             set_row_idx: 0,
             set_scroll_y: 0.0,
-            cat_x: 88.0,
+            cat_x: settings_cat_x(0, SETTINGS_CATS.len()),
             row_screen_y: SET_ROW_TOP,
             set_scroll_meta: [0.0, 0.0, 166.0, 260.0],
             scroll_vis: 0.0,
             rail_act: 1.0,
             adjust_w: 0.0,
             takeover_w: 0.0,
-            slider_norm: 0.67,
+            slider_norm: 0.50,
             audio_source: AudioSource::Fm,
+            usb_drive_state: UsbDriveState::Ready,
             usb_w: 0.0,
             fm_mode: FmMode::Presets,
             preset_idx: 2,
@@ -415,6 +634,8 @@ impl Default for KodoFrameState {
             active_call_secs: None,
             clock_hour_24: 9,
             clock_min: 41,
+            clock_valid: true,
+            date_label: StackStr::from_str_trunc("SAT · DEC 5"),
             is_24h: false,
             outside_temp_f: Some(71),
         }
@@ -426,6 +647,7 @@ pub struct KodoEngine {
     actions: Vec<KodoAction>,
     settings: Vec<SettingCategory>,
     usb_tracks: Vec<UsbTrack>,
+    paired_devices: Vec<PairedDeviceUi>,
     glyph_shapes: [GlyphShape; 3],
     pub(crate) springs: KodoSprings,
 
@@ -441,18 +663,35 @@ pub struct KodoEngine {
     pub(crate) hw_reverse_engaged: bool,
     pub(crate) user_navigated_from_boot: bool,
 
-    // Home
+    // Home & CarPlay Standby / Pairing (#28)
     pub(crate) home_idx: usize,
     pub(crate) home_dragging: bool,
+    pub(crate) carplay_device_name: StackStr<32>,
+    pub(crate) carplay_fault: Option<StackStr<64>>,
+    pub(crate) standby_mode: StandbyMode,
+    pub(crate) standby_row_idx: usize,
+    pub(crate) standby_wait_elapsed_s: f32,
+    pub(crate) pairing_active: bool,
+    pub(crate) pairing_remaining_s: f32,
+    pub(crate) pairing_expired: bool,
+    pub(crate) bt_adapter_name: StackStr<32>,
+
+    // Reusable Zero-Box Focus Confirmation Overlay (#28 & #29)
+    pub(crate) confirm: Option<ConfirmKind>,
+    pub(crate) confirm_focus_right: bool,
+    pub(crate) status_notice: StackStr<64>,
+    pub(crate) status_notice_timer: f32,
 
     // Settings
     pub(crate) set_zone: SettingsZone,
     pub(crate) set_cat_idx: usize,
     pub(crate) set_row_idx: usize,
     pub(crate) set_scroll_idx: usize,
+    carplay_status_text: StackStr<48>,
 
     // FM / USB Audio
     pub(crate) audio_source: AudioSource,
+    pub(crate) usb_drive_state: UsbDriveState,
     pub(crate) fm_mode: FmMode,
     pub(crate) preset_idx: usize,
     pub(crate) tuned_freq: f32,
@@ -460,8 +699,10 @@ pub struct KodoEngine {
     pub(crate) usb_playing: bool,
     pub(crate) external_audio_rms: Option<f32>,
 
-    // Reverse steering & impulses
+    // Reverse steering, camera signal & impulses
     pub(crate) steer_deg: f32,
+    pub(crate) has_live_steering: bool,
+    pub(crate) camera_signal_live: bool,
     pub(crate) ripple_energy: f32,
     pub(crate) cp_wave: f32,
 
@@ -491,19 +732,23 @@ impl Default for KodoEngine {
 }
 
 impl KodoEngine {
-    /// Initializes the Kodo Obsidian v1.3 engine, pre-allocating all tables, action ring,
-    /// and 48-point focal glyph geometry so `step()` and `handle_input()` perform zero heap allocations.
+    /// Initializes the Kodo Obsidian v1.3 engine for desktop simulator/preview, pre-allocating
+    /// all tables, action ring, and 48-point focal glyph geometry so `step()` and `handle_input()`
+    /// perform zero heap allocations.
     pub fn new() -> Self {
         let glyph_shapes = sample_all_glyphs();
         let springs = KodoSprings::new();
         let settings = default_settings_cats();
-        let usb_tracks = USB_TRACKS.to_vec();
+        let usb_tracks: Vec<UsbTrack> = USB_TRACKS.iter().map(|s| s.to_track()).collect();
+        let mut paired_devices = Vec::with_capacity(MAX_PAIRED_DEVICES_UI);
+        paired_devices.push(PairedDeviceUi::new("Wireless CarPlay", true, false));
 
         let mut engine = Self {
             frame: KodoFrameState::default(),
             actions: Vec::with_capacity(64),
             settings,
             usb_tracks,
+            paired_devices,
             glyph_shapes,
             springs,
             tone: TonePreset::Adaptive,
@@ -518,11 +763,26 @@ impl KodoEngine {
             user_navigated_from_boot: false,
             home_idx: 0,
             home_dragging: false,
+            carplay_device_name: StackStr::from_str_trunc("Wireless CarPlay"),
+            carplay_fault: None,
+            standby_mode: StandbyMode::DeviceList,
+            standby_row_idx: 0,
+            standby_wait_elapsed_s: 0.0,
+            pairing_active: false,
+            pairing_remaining_s: PAIRING_WINDOW_SECS,
+            pairing_expired: false,
+            bt_adapter_name: StackStr::from_str_trunc("Mazda Greenlight"),
+            confirm: None,
+            confirm_focus_right: false,
+            status_notice: StackStr::new(),
+            status_notice_timer: 0.0,
             set_zone: SettingsZone::Rail,
             set_cat_idx: 0,
             set_row_idx: 0,
             set_scroll_idx: 0,
+            carplay_status_text: StackStr::from_str_trunc("Connected · 60 FPS"),
             audio_source: AudioSource::Fm,
+            usb_drive_state: UsbDriveState::Ready,
             fm_mode: FmMode::Presets,
             preset_idx: 2,
             tuned_freq: 91.5,
@@ -530,6 +790,8 @@ impl KodoEngine {
             usb_playing: true,
             external_audio_rms: None,
             steer_deg: -14.0,
+            has_live_steering: true,
+            camera_signal_live: true,
             ripple_energy: 0.0,
             cp_wave: 2.0,
             active_audio_stream: AudioStream::Music,
@@ -548,34 +810,266 @@ impl KodoEngine {
             drag: None,
         };
 
-        // Populate initial frame snapshot from initial springs, poses, and Stop 0 focal glyph.
+        engine.rebuild_carplay_settings_rows();
         let poses = compute_3d_poses(&engine.springs);
         engine.sync_frame_from_state(poses, 0.0);
         engine
     }
 
-    /// Initializes the Kodo Obsidian v1.3 engine with clean live automotive defaults (P0-5):
-    /// - `carplay_live = false` (no phantom CarPlay glass before an actual session connects)
-    /// - `steer_deg = 0.0` (straight Reverse trajectory guides until real CAN steering arrives)
-    /// - `usb_playing = false` (no phantom USB playback state at boot)
-    /// - `outside_temp_f = None` (omit temperature readout until real CAN/HAL telemetry arrives)
+    /// Initializes the Kodo Obsidian v1.3 engine with 100% honest live automotive defaults (#28 & #29):
+    /// - Zero hardcoded demo strings (`"iPhone 17"`, `"SAT · DEC 5"`, fake LA FM callsigns, fake USB tracks)
+    /// - `carplay_live = false`, `paired_devices = []` (first boot shows `"No iPhone Paired"` / `"Push to Pair"`)
+    /// - `usb_tracks = []`, `usb_drive_state = Unplugged`, `usb_playing = false`
+    /// - `clock_valid = false`, `outside_temp_f = None` (omits clock/date/temp until live RTC/CAN syncs)
+    /// - `has_live_steering = false`, `steer_deg = 0.0`, `camera_signal_live = false` (FMVSS 111 honest degraded states)
     pub fn new_live() -> Self {
         let mut engine = Self::new();
         engine.live_mode = true;
         engine.carplay_live = false;
         engine.springs.cp_bg_vis.snap(0.0);
-        engine.steer_deg = 0.0;
-        engine.springs.steer.snap(0.0);
+        engine.paired_devices.clear();
+        engine.carplay_device_name.clear();
+        engine.carplay_status_text.set_trunc("Standby · MFi Ready");
+        engine.standby_mode = StandbyMode::Pairing;
+        engine.usb_tracks.clear();
+        engine.usb_drive_state = UsbDriveState::Unplugged;
         engine.usb_playing = false;
+        engine.steer_deg = 0.0;
+        engine.has_live_steering = false;
+        engine.camera_signal_live = false;
+        engine.springs.steer.snap(0.0);
         engine.frame.carplay_live = false;
         engine.frame.cp_bg_vis = 0.0;
         engine.frame.steer_deg = 0.0;
+        engine.frame.has_live_steering = false;
+        engine.frame.camera_signal_live = false;
         engine.frame.usb_playing = false;
+        engine.frame.usb_drive_state = UsbDriveState::Unplugged;
         engine.frame.outside_temp_f = None;
+        engine.frame.clock_valid = false;
+        engine.frame.date_label.clear();
+        engine.rebuild_carplay_settings_rows();
         let poses = compute_3d_poses(&engine.springs);
         engine.sync_frame_from_state(poses, 0.0);
         engine.actions.clear();
         engine
+    }
+
+    pub fn is_live_mode(&self) -> bool {
+        self.live_mode
+    }
+
+    pub fn paired_devices(&self) -> &[PairedDeviceUi] {
+        &self.paired_devices
+    }
+
+    /// Update the real paired iPhone list from BlueZ / `greenlight-persist` (#28).
+    /// Rebuilds the dynamic `Settings -> CarPlay` paired rows in place with zero render-loop allocations.
+    pub fn set_paired_devices(&mut self, devices: &[PairedDeviceUi]) {
+        self.paired_devices.clear();
+        for d in devices.iter().take(MAX_PAIRED_DEVICES_UI) {
+            self.paired_devices.push(*d);
+        }
+        if !self.carplay_live {
+            if let Some(first) = self.paired_devices.first() {
+                self.carplay_device_name = first.name;
+            } else {
+                self.carplay_device_name.clear();
+            }
+        }
+        let max_standby_row = self.paired_devices.len();
+        if self.standby_row_idx > max_standby_row {
+            self.standby_row_idx = max_standby_row;
+        }
+        if self.screen == Screen::CarPlayStandby
+            && self.standby_mode == StandbyMode::DeviceList
+            && self.paired_devices.is_empty()
+            && self.carplay_fault.is_none()
+        {
+            self.standby_mode = StandbyMode::Pairing;
+        }
+        self.rebuild_carplay_settings_rows();
+        self.sync_frame_immediate();
+    }
+
+    /// Synchronize timed 120 s Bluetooth discoverability state & real advertised BT adapter name (#28).
+    pub fn set_pairing_state(
+        &mut self,
+        active: bool,
+        remaining_s: f32,
+        expired: bool,
+        bt_name: &str,
+    ) {
+        self.pairing_active = active;
+        self.pairing_remaining_s = remaining_s.clamp(0.0, PAIRING_WINDOW_SECS);
+        self.pairing_expired = expired;
+        if active && self.screen == Screen::CarPlayStandby {
+            self.standby_mode = StandbyMode::Pairing;
+        }
+        if !bt_name.is_empty() {
+            self.bt_adapter_name.set_trunc(bt_name);
+        }
+        self.sync_frame_immediate();
+    }
+
+    /// Update live hardware & persistence telemetry rows in `CarPlay` and `System` (#29).
+    pub fn set_system_telemetry(
+        &mut self,
+        storage: &str,
+        os_version: &str,
+        vip_link: &str,
+        carplay_status: &str,
+    ) {
+        self.carplay_status_text.set_trunc(carplay_status);
+        if let Some(cp_cat) = self.settings.get_mut(CAT_CARPLAY)
+            && let Some(last_row) = cp_cat.rows.last_mut()
+            && matches!(last_row.kind, SettingKind::Info { .. })
+        {
+            last_row.kind = SettingKind::Info {
+                val: RowText::from_dynamic(carplay_status),
+            };
+        }
+        if let Some(sys_cat) = self.settings.get_mut(CAT_SYSTEM) {
+            if let Some(r) = sys_cat.rows.get_mut(SYSTEM_ROW_STORAGE) {
+                r.kind = SettingKind::Info {
+                    val: RowText::from_dynamic(storage),
+                };
+            }
+            if let Some(r) = sys_cat.rows.get_mut(SYSTEM_ROW_OS_VERSION) {
+                r.kind = SettingKind::Info {
+                    val: RowText::from_dynamic(os_version),
+                };
+            }
+            if let Some(r) = sys_cat.rows.get_mut(SYSTEM_ROW_VIP_LINK) {
+                r.kind = SettingKind::Info {
+                    val: RowText::from_dynamic(vip_link),
+                };
+            }
+        }
+        self.sync_frame_immediate();
+    }
+
+    /// Update the real USB drive state and scanned track list (#29).
+    pub fn set_usb_tracks(&mut self, drive_state: UsbDriveState, tracks: &[UsbTrack]) {
+        self.usb_drive_state = drive_state;
+        self.usb_tracks.clear();
+        self.usb_tracks.extend_from_slice(tracks);
+        if self.usb_tracks.is_empty() {
+            self.usb_idx = 0;
+            self.usb_playing = false;
+        } else if self.usb_idx >= self.usb_tracks.len() {
+            self.usb_idx = 0;
+        }
+        self.sync_frame_immediate();
+    }
+
+    /// Display a brief, calm, zero-box status notice (e.g. if `CMUBOOT` is unavailable in bench/sim).
+    pub fn set_status_notice(&mut self, msg: Option<&str>) {
+        match msg {
+            Some(s) if !s.is_empty() => {
+                self.status_notice.set_trunc(s);
+                self.status_notice_timer = 3.5;
+            }
+            _ => {
+                self.status_notice.clear();
+                self.status_notice_timer = 0.0;
+            }
+        }
+        self.sync_frame_immediate();
+    }
+
+    /// Open the Reusable Zero-Box Focus Confirmation Overlay (0 ms preempted by hardware Reverse!).
+    pub fn open_confirm(&mut self, kind: ConfirmKind) {
+        if self.hw_reverse_engaged && !matches!(kind, ConfirmKind::SspPasskey { .. }) {
+            return;
+        }
+        let default_right = kind.default_focus_right();
+        self.confirm = Some(kind);
+        self.confirm_focus_right = default_right;
+        self.springs
+            .confirm_focus_x
+            .snap(if default_right { 540.0 } else { 260.0 });
+        self.sync_frame_immediate();
+    }
+
+    /// Close any open confirmation overlay cleanly (emitting `RespondSspConfirm { accepted: false }` if SSP).
+    pub fn cancel_confirm(&mut self) {
+        if let Some(kind) = self.confirm.take()
+            && matches!(kind, ConfirmKind::SspPasskey { .. })
+        {
+            self.push_action(KodoAction::RespondSspConfirm { accepted: false });
+        }
+        self.sync_frame_immediate();
+    }
+
+    fn confirm_focused_overlay(&mut self) {
+        let Some(kind) = self.confirm.take() else {
+            return;
+        };
+        let accepted = self.confirm_focus_right;
+        match kind {
+            ConfirmKind::SspPasskey { .. } => {
+                self.push_action(KodoAction::RespondSspConfirm { accepted });
+            }
+            ConfirmKind::RebootToStock => {
+                if accepted {
+                    self.push_action(KodoAction::RequestRebootToStock);
+                }
+            }
+            ConfirmKind::ClearPairings => {
+                if accepted {
+                    self.push_action(KodoAction::RequestClearPairings);
+                }
+            }
+        }
+        self.sync_frame_immediate();
+    }
+
+    fn rebuild_carplay_settings_rows(&mut self) {
+        let Some(cat) = self.settings.get_mut(CAT_CARPLAY) else {
+            return;
+        };
+        // Preserve current Auto-Launch & Commander Home states
+        let auto_launch_row = cat.rows.first().copied().unwrap_or(SETTINGS_CATS[CAT_CARPLAY].rows[0]);
+        let cmd_home_row = cat.rows.get(1).copied().unwrap_or(SETTINGS_CATS[CAT_CARPLAY].rows[1]);
+        let pair_new_row = SETTINGS_CATS[CAT_CARPLAY].rows[CARPLAY_ROW_PAIR_NEW];
+
+        cat.rows.clear();
+        cat.rows.push(auto_launch_row);
+        cat.rows.push(cmd_home_row);
+        cat.rows.push(pair_new_row);
+
+        for (i, dev) in self.paired_devices.iter().enumerate() {
+            let hint = if dev.connected {
+                RowText::Static("Connected")
+            } else if dev.connecting {
+                RowText::Static("Connecting…")
+            } else {
+                RowText::Static("Connect  ›")
+            };
+            cat.rows.push(SettingRow {
+                label: RowText::Dynamic(StackStr::from_str_trunc(dev.name.as_str())),
+                kind: SettingKind::Action {
+                    hint,
+                    action: SettingsRowAction::ConnectPairedDevice(i),
+                },
+            });
+        }
+
+        cat.rows.push(SettingRow {
+            label: RowText::Static("Status"),
+            kind: SettingKind::Info {
+                val: RowText::Dynamic(self.carplay_status_text),
+            },
+        });
+
+        if self.set_cat_idx == CAT_CARPLAY {
+            let max_idx = cat.rows.len().saturating_sub(1);
+            if self.set_row_idx > max_idx {
+                self.set_row_idx = max_idx;
+            }
+            self.sync_settings_scroll(false);
+        }
     }
 
     /// Processes a single hardware Commander, Touch, or Car HAL input with zero heap allocations.
@@ -597,16 +1091,45 @@ impl KodoEngine {
             KodoInput::SteeringAngleDeg(deg) => {
                 if deg.is_finite() {
                     self.steer_deg = deg.clamp(-32.0, 32.0);
+                    self.has_live_steering = true;
                 }
             }
+            KodoInput::CameraSignalChanged(live) => {
+                self.camera_signal_live = live;
+            }
             KodoInput::CarPlayConnected(connected) => self.handle_carplay_connected(connected),
+            KodoInput::CarPlayDeviceName(name) => {
+                if !name.is_empty() {
+                    self.carplay_device_name = name;
+                }
+            }
+            KodoInput::CarPlayFault(fault) => {
+                self.carplay_fault = fault.filter(|s| !s.is_empty());
+                if self.carplay_fault.is_some()
+                    && self.screen == Screen::CarPlayStandby
+                    && !self.carplay_live
+                {
+                    self.standby_mode = StandbyMode::Fault;
+                }
+            }
+            KodoInput::SspConfirmRequest {
+                device_name,
+                passkey,
+            } => {
+                self.open_confirm(ConfirmKind::SspPasskey {
+                    passkey,
+                    device_name,
+                });
+            }
+            KodoInput::SspConfirmCleared => {
+                if matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. })) {
+                    self.confirm = None;
+                }
+            }
             KodoInput::WakeSleep { awake } => self.set_awake(awake),
             KodoInput::ActiveAudioStreamChanged(stream) => {
                 let prev = self.active_audio_stream;
                 self.active_audio_stream = stream;
-                // In live automotive mode (`new_live()`), the green (400, 34) call timer is driven
-                // exclusively by `CallTimerSync` (from CarPlay `CallState`) so Siri (`Voice`) never
-                // spawns a phantom 0:00 phone-call timer (P1-2).
                 if !self.live_mode {
                     if stream == AudioStream::Phone && prev != AudioStream::Phone {
                         self.call_elapsed_s = Some(0.0);
@@ -616,15 +1139,20 @@ impl KodoEngine {
                 }
             }
             KodoInput::ExternalAudioRms(rms) => {
-                self.external_audio_rms = rms.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+                self.external_audio_rms =
+                    rms.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
             }
             KodoInput::ClockSync {
                 hour_24,
                 minute,
+                date_label,
+                clock_valid,
                 outside_temp_f,
             } => {
                 self.frame.clock_hour_24 = hour_24.min(23);
                 self.frame.clock_min = minute.min(59);
+                self.frame.date_label = date_label;
+                self.frame.clock_valid = clock_valid;
                 self.frame.outside_temp_f = outside_temp_f;
             }
             KodoInput::SetTone(tone) => {
@@ -640,7 +1168,9 @@ impl KodoEngine {
                     if scr != Screen::Home {
                         self.user_navigated_from_boot = true;
                     }
-                    self.go_screen(scr);
+                    // Host-driven programmatic screen sync (e.g. ModeArbitrator / glctl) MUST NOT
+                    // push FocusCarPlay / ReturnFromCarPlay actions back into DaemonSubsystems (P0-4).
+                    self.go_screen_silent(scr);
                 }
             }
             KodoInput::SetNightScrim(alpha) => {
@@ -685,7 +1215,7 @@ impl KodoEngine {
     }
 
     /// Advances all critically-damped springs, 3D projective poses, 48-point focal glyph morph,
-    /// audio breath, USB progress, and timers by `dt_s` with strictly zero heap allocations.
+    /// audio breath, USB progress, BT 120 s countdown, and timers by `dt_s` with strictly zero heap allocations.
     pub fn step(&mut self, dt_s: f32, now_s: f64) -> &KodoFrameState {
         let dt = if dt_s.is_finite() {
             dt_s.clamp(0.0, 0.035)
@@ -694,6 +1224,31 @@ impl KodoEngine {
         };
         let t_sec = now_s as f32;
         self.frame.time_s = t_sec;
+
+        // Track standby reconnect wait time (`"Connecting…"` -> `"Waiting for iPhone"` after ~15 s)
+        if !self.carplay_live && !self.paired_devices.is_empty() && self.carplay_fault.is_none() {
+            self.standby_wait_elapsed_s = (self.standby_wait_elapsed_s + dt).min(60.0);
+        } else {
+            self.standby_wait_elapsed_s = 0.0;
+        }
+
+        // Local 120 s timed BT discoverability countdown (daemon enforces authoritative expiry too!)
+        if self.pairing_active {
+            self.pairing_remaining_s = (self.pairing_remaining_s - dt).max(0.0);
+            if self.pairing_remaining_s <= 0.0 {
+                self.pairing_active = false;
+                self.pairing_expired = true;
+                self.push_action(KodoAction::CancelBtPairing { expired: true });
+            }
+        }
+
+        // Auto-expire calm status notice
+        if self.status_notice_timer > 0.0 {
+            self.status_notice_timer = (self.status_notice_timer - dt).max(0.0);
+            if self.status_notice_timer == 0.0 {
+                self.status_notice.clear();
+            }
+        }
 
         self.springs.wake.target = if self.awake { 1.0 } else { 0.0 };
         if !self.home_dragging {
@@ -709,23 +1264,45 @@ impl KodoEngine {
         self.springs.home_w.target = if base_screen == Screen::Home { 1.0 } else { 0.0 };
         self.springs.set_w.target = if base_screen == Screen::Settings { 1.0 } else { 0.0 };
         self.springs.fm_w.target = if base_screen == Screen::Fm { 1.0 } else { 0.0 };
+        self.springs.standby_w.target = if base_screen == Screen::CarPlayStandby {
+            1.0
+        } else {
+            0.0
+        };
+        self.springs.standby_row_y.target =
+            STANDBY_ROW_TOP + (self.standby_row_idx as f32) * STANDBY_ROW_PITCH;
         self.springs.cp_w.target = if base_screen == Screen::CarPlay { 1.0 } else { 0.0 };
         self.springs.day_w.target = if self.effective_day_mode() { 1.0 } else { 0.0 };
-        self.springs.steer.target = self.steer_deg;
+        self.springs.steer.target = if self.has_live_steering {
+            self.steer_deg
+        } else {
+            0.0
+        };
+
+        // Confirmation overlay spring (strictly 0.0 during FMVSS 111 Reverse!)
+        self.springs.confirm_w.target = if !is_rev && self.confirm.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        self.springs.confirm_focus_x.target = if self.confirm_focus_right { 540.0 } else { 260.0 };
 
         // Safety Rule (FMVSS 111): Reverse Camera is an INSTANT 0ms direct hardware cut — ZERO spring delay!
         self.springs.rev_w.snap(if is_rev { 1.0 } else { 0.0 });
+        if is_rev {
+            self.springs.confirm_w.snap(0.0);
+        }
 
         // Continuous live Home backdrop weights driven by home_scroll.v
         self.update_home_backdrop_targets(base_screen, is_rev);
 
-        // CarPlay-Primary 3-Level Z-Depth Hierarchy: 0 = CarPlay, 1 = Home, 2 = FM/USB or Settings
+        // CarPlay-Primary 3-Level Z-Depth Hierarchy: 0 = CarPlay, 1 = Home, 2 = FM/USB, Settings, or Standby
         self.springs.cam_z.target = match base_screen {
             Screen::CarPlay => 0.0,
             Screen::Home => 1.0,
-            Screen::Fm | Screen::Settings | Screen::Reverse => 2.0,
+            Screen::Fm | Screen::Settings | Screen::CarPlayStandby | Screen::Reverse => 2.0,
         };
-        self.springs.cat_x.target = 88.0 + (self.set_cat_idx as f32) * 156.0;
+        self.springs.cat_x.target = settings_cat_x(self.set_cat_idx, self.settings.len());
 
         self.springs.row_y.target = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH;
         let set_row_len = self.settings[self.set_cat_idx].rows.len();
@@ -763,7 +1340,12 @@ impl KodoEngine {
 
         // USB Lossless track playback progress tick
         let is_usb = self.audio_source == AudioSource::Usb;
-        if is_usb && self.usb_playing && !self.music_muted && self.awake && !self.usb_tracks.is_empty() {
+        if is_usb
+            && self.usb_playing
+            && !self.music_muted
+            && self.awake
+            && !self.usb_tracks.is_empty()
+        {
             let dur = self.usb_tracks[self.usb_idx].dur_s;
             let pos = self.usb_tracks[self.usb_idx].pos_s + dt;
             if pos >= dur {
@@ -793,7 +1375,9 @@ impl KodoEngine {
             0.0
         };
         self.springs.fm_energy.target = if is_usb {
-            if self.usb_playing {
+            if trk.is_none() {
+                0.14
+            } else if self.usb_playing {
                 trk.map(|t| t.energy).unwrap_or(0.25)
             } else {
                 0.25
@@ -875,6 +1459,14 @@ impl KodoEngine {
                 self.springs.focus_x.target = 400.0;
                 self.springs.focus_y.target = 236.0;
             }
+            Screen::CarPlayStandby => {
+                self.springs.focus_x.target = 400.0;
+                self.springs.focus_y.target = match self.standby_mode {
+                    StandbyMode::Pairing => 266.0,
+                    StandbyMode::DeviceList => self.springs.standby_row_y.target,
+                    StandbyMode::Fault => 266.0,
+                };
+            }
             Screen::Settings => {
                 if active_slider.is_some() {
                     self.springs.focus_x.target = 296.0 + self.springs.slider_norm.target * 330.0;
@@ -917,6 +1509,9 @@ impl KodoEngine {
 
         // Guarantee 0ms Reverse & 1:1 Home finger-drag backdrops stay exact after spring step
         self.springs.rev_w.snap(if is_rev { 1.0 } else { 0.0 });
+        if is_rev {
+            self.springs.confirm_w.snap(0.0);
+        }
         if self.home_dragging && base_screen == Screen::Home && !is_rev {
             self.sync_home_drag_backdrops();
         }
@@ -966,22 +1561,18 @@ impl KodoEngine {
         &self.usb_tracks
     }
 
-    /// Returns the currently tuned FM station metadata (matched preset or manual-tune fallback).
     pub fn current_station(&self) -> FmPreset {
         station_for_freq(self.tuned_freq)
     }
 
-    /// Returns the active tone preset (`Adaptive`, `Obsidian`, or `Takumi`).
     pub fn tone(&self) -> TonePreset {
         self.tone
     }
 
-    /// Returns the currently reported HAL audio stream.
     pub fn active_audio_stream(&self) -> AudioStream {
         self.active_audio_stream
     }
 
-    /// Returns whether hardware reverse gear is currently engaged.
     pub fn hw_reverse_engaged(&self) -> bool {
         self.hw_reverse_engaged
     }
@@ -995,8 +1586,7 @@ impl KodoEngine {
 
     pub(crate) fn set_awake(&mut self, awake: bool) {
         if !awake && self.hw_reverse_engaged {
-            // FMVSS 111 safety rule: NEVER sleep or emit RequestDeepSleep while hardware
-            // Reverse is engaged; defer sleep until ReverseChanged { engaged: false }.
+            // FMVSS 111 safety rule: NEVER sleep or emit RequestDeepSleep while hardware Reverse is engaged!
             self.pending_sleep_after_reverse = true;
             self.awake = true;
             self.springs.wake.target = 1.0;
@@ -1013,23 +1603,63 @@ impl KodoEngine {
         }
     }
 
+    pub(crate) fn enter_carplay_standby(&mut self, force_pairing: bool) {
+        self.user_navigated_from_boot = true;
+        if !force_pairing && self.carplay_fault.is_some() {
+            self.standby_mode = StandbyMode::Fault;
+        } else if force_pairing || self.paired_devices.is_empty() {
+            self.standby_mode = StandbyMode::Pairing;
+            self.pairing_active = true;
+            self.pairing_remaining_s = PAIRING_WINDOW_SECS;
+            self.pairing_expired = false;
+            self.push_action(KodoAction::StartBtPairing);
+        } else {
+            self.standby_mode = StandbyMode::DeviceList;
+            self.standby_row_idx = 0;
+            self.springs.standby_row_y.snap(STANDBY_ROW_TOP);
+        }
+        self.go_screen(Screen::CarPlayStandby);
+    }
+
+    pub(crate) fn stop_pairing_if_active(&mut self) {
+        if self.pairing_active {
+            self.pairing_active = false;
+            self.pairing_expired = false;
+            self.push_action(KodoAction::CancelBtPairing { expired: false });
+        }
+    }
+
     pub(crate) fn go_screen(&mut self, scr: Screen) {
+        self.go_screen_inner(scr, true);
+    }
+
+    pub(crate) fn go_screen_silent(&mut self, scr: Screen) {
+        self.go_screen_inner(scr, false);
+    }
+
+    fn go_screen_inner(&mut self, scr: Screen, emit_focus_actions: bool) {
         if !self.awake {
             self.set_awake(true);
         }
         let was_carplay = self.screen == Screen::CarPlay;
-        // Stepping back out of CarPlay into Home lands on Stop 0 (CarPlay) for seamless rack-focus.
-        if was_carplay && scr == Screen::Home {
+        let was_standby = self.screen == Screen::CarPlayStandby;
+        if was_standby && scr != Screen::CarPlayStandby && scr != Screen::Reverse {
+            self.stop_pairing_if_active();
+        }
+        // Stepping back out of CarPlay or Standby into Home lands on Stop 0 (CarPlay) for seamless rack-focus.
+        if (was_carplay || was_standby) && scr == Screen::Home {
             self.home_idx = 0;
         }
         self.screen = scr;
 
-        if scr == Screen::CarPlay && !was_carplay {
-            self.push_action(KodoAction::FocusCarPlay {
-                deep_link_maps: false,
-            });
-        } else if was_carplay && scr != Screen::CarPlay && scr != Screen::Reverse {
-            self.push_action(KodoAction::ReturnFromCarPlay);
+        if emit_focus_actions {
+            if scr == Screen::CarPlay && !was_carplay {
+                self.push_action(KodoAction::FocusCarPlay {
+                    deep_link_maps: false,
+                });
+            } else if was_carplay && scr != Screen::CarPlay && scr != Screen::Reverse {
+                self.push_action(KodoAction::ReturnFromCarPlay);
+            }
         }
     }
 
@@ -1056,6 +1686,13 @@ impl KodoEngine {
         if !self.awake {
             self.set_awake(true);
         }
+        // FMVSS 111: dismiss any non-SSP destructive action confirmation immediately!
+        if matches!(
+            self.confirm,
+            Some(ConfirmKind::RebootToStock | ConfirmKind::ClearPairings)
+        ) {
+            self.confirm = None;
+        }
         if self.screen != Screen::Reverse {
             self.prev_screen = self.screen;
         }
@@ -1064,6 +1701,7 @@ impl KodoEngine {
         self.home_dragging = false;
         // FMVSS 111: 0 ms instant hardware cut!
         self.springs.rev_w.snap(1.0);
+        self.springs.confirm_w.snap(0.0);
     }
 
     pub(crate) fn exit_reverse_to(&mut self, target: Screen) {
@@ -1074,23 +1712,33 @@ impl KodoEngine {
     fn handle_carplay_connected(&mut self, connected: bool) {
         self.carplay_live = connected;
         if connected {
-            // Non-Hijacking CarPlay Auto-Launch (v1.3):
-            // Auto-enter CarPlay ONLY if on Screen::Home with home_idx == 0,
-            // user has not navigated away since boot, Auto-Launch setting is enabled, and awake.
-            if self.awake
+            self.carplay_fault = None;
+            self.standby_wait_elapsed_s = 0.0;
+            if matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. })) {
+                self.confirm = None;
+            }
+            // If user explicitly opened CarPlay Standby / Pairing to connect, enter CarPlay seamlessly!
+            if self.awake && self.screen == Screen::CarPlayStandby {
+                self.stop_pairing_if_active();
+                self.go_screen(Screen::CarPlay);
+            } else if self.awake
                 && self.screen == Screen::Home
                 && self.home_idx == 0
                 && !self.user_navigated_from_boot
                 && self.carplay_auto_launch_enabled()
             {
+                // Non-Hijacking CarPlay Auto-Launch (v1.3):
+                // Auto-enter CarPlay ONLY if on Screen::Home with home_idx == 0,
+                // user has not navigated away since boot, Auto-Launch setting is enabled, and awake.
                 self.go_screen(Screen::CarPlay);
             } else {
                 // Whisper-quiet emerald arrival shimmer without hijacking the active screen!
                 self.cp_wave = -0.18;
             }
         } else {
+            self.standby_wait_elapsed_s = 0.0;
             if self.screen == Screen::CarPlay {
-                self.go_screen(Screen::Home);
+                self.go_screen_silent(Screen::Home);
             } else if self.screen == Screen::Reverse && self.prev_screen == Screen::CarPlay {
                 self.prev_screen = Screen::Home;
                 self.home_idx = 0;
@@ -1115,6 +1763,34 @@ impl KodoEngine {
         }
     }
 
+    pub(crate) fn activate_settings_action(&mut self, action: SettingsRowAction) {
+        match action {
+            SettingsRowAction::PairNewIphone => {
+                self.enter_carplay_standby(true);
+            }
+            SettingsRowAction::ConnectPairedDevice(idx) => {
+                if let Some(dev) = self.paired_devices.get_mut(idx)
+                    && !dev.connected
+                {
+                    for d in &mut self.paired_devices {
+                        d.connecting = false;
+                    }
+                    self.paired_devices[idx].connecting = true;
+                    self.carplay_device_name = self.paired_devices[idx].name;
+                    self.standby_wait_elapsed_s = 0.0;
+                    self.rebuild_carplay_settings_rows();
+                    self.push_action(KodoAction::ConnectPairedDevice(idx));
+                }
+            }
+            SettingsRowAction::RebootToStock => {
+                self.open_confirm(ConfirmKind::RebootToStock);
+            }
+            SettingsRowAction::ClearPairings => {
+                self.open_confirm(ConfirmKind::ClearPairings);
+            }
+        }
+    }
+
     pub(crate) fn cmd_rotate(&mut self, delta: i32) {
         if !self.awake {
             self.set_awake(true);
@@ -1125,16 +1801,23 @@ impl KodoEngine {
         }
         self.ripple_energy = 1.0;
 
-        match self.screen {
-            Screen::Reverse => {
-                // FMVSS 111 safety rule: during live hardware Reverse, trajectory guides MUST
-                // come exclusively from vehicle CAN `SteeringAngleDeg` — never let accidental
-                // Commander knob rotation falsify `steer_deg`.
-                if !self.hw_reverse_engaged {
-                    self.steer_deg = (self.steer_deg + (delta as f32) * 4.0).clamp(-32.0, 32.0);
-                }
+        // FMVSS 111: Reverse ALWAYS handles input before any overlay!
+        if self.screen == Screen::Reverse {
+            if !self.hw_reverse_engaged {
+                self.steer_deg = (self.steer_deg + (delta as f32) * 4.0).clamp(-32.0, 32.0);
+                self.has_live_steering = true;
             }
-            Screen::CarPlay => {}
+            return;
+        }
+
+        // Reusable Zero-Box Confirmation Overlay captures Commander Rotate smoothly (Cancel <-> Action)
+        if self.confirm.is_some() {
+            self.confirm_focus_right = delta > 0;
+            return;
+        }
+
+        match self.screen {
+            Screen::Reverse | Screen::CarPlay => {}
             Screen::Home => {
                 let next = (self.home_idx as i32) + delta;
                 if next < 0 || next >= HOME_ITEMS.len() as i32 {
@@ -1144,6 +1827,17 @@ impl KodoEngine {
                     self.home_idx = next as usize;
                     if self.home_idx != 0 {
                         self.user_navigated_from_boot = true;
+                    }
+                }
+            }
+            Screen::CarPlayStandby => {
+                if self.standby_mode == StandbyMode::DeviceList {
+                    let row_len = (self.paired_devices.len() + 1) as i32; // paired phones + "Pair New iPhone"
+                    let next = (self.standby_row_idx as i32) + delta;
+                    if next < 0 || next >= row_len {
+                        self.springs.standby_row_y.vel += (delta as f32) * 145.0;
+                    } else {
+                        self.standby_row_idx = next as usize;
                     }
                 }
             }
@@ -1163,7 +1857,6 @@ impl KodoEngine {
                     let row_len = self.settings[self.set_cat_idx].rows.len() as i32;
                     let next_row = (self.set_row_idx as i32) + delta;
                     if next_row < 0 || next_row >= row_len {
-                        // Crisp tactile elastic end-stop micro-nudge
                         self.springs.set_scroll_y.vel += (delta as f32) * 145.0;
                     } else {
                         self.set_row_idx = next_row as usize;
@@ -1229,6 +1922,15 @@ impl KodoEngine {
         }
         self.ripple_energy = 1.0;
 
+        if self.screen == Screen::Reverse {
+            return;
+        }
+
+        if self.confirm.is_some() {
+            self.confirm_focused_overlay();
+            return;
+        }
+
         match self.screen {
             Screen::Reverse => {}
             Screen::CarPlay => {
@@ -1239,6 +1941,9 @@ impl KodoEngine {
                 0 => {
                     if self.carplay_live {
                         self.go_screen(Screen::CarPlay);
+                    } else {
+                        // Issue #28: Pushing CarPlay when disconnected NEVER silently no-ops!
+                        self.enter_carplay_standby(false);
                     }
                 }
                 1 => {
@@ -1251,6 +1956,47 @@ impl KodoEngine {
                     self.go_screen(Screen::Settings);
                 }
                 _ => {}
+            },
+            Screen::CarPlayStandby => match self.standby_mode {
+                StandbyMode::Pairing => {
+                    if self.pairing_active {
+                        self.stop_pairing_if_active();
+                        if !self.paired_devices.is_empty() {
+                            self.standby_mode = StandbyMode::DeviceList;
+                            self.standby_row_idx = 0;
+                        } else {
+                            self.go_screen(Screen::Home);
+                        }
+                    } else {
+                        // Expired / paused -> "Pair Again"
+                        self.pairing_active = true;
+                        self.pairing_remaining_s = PAIRING_WINDOW_SECS;
+                        self.pairing_expired = false;
+                        self.push_action(KodoAction::StartBtPairing);
+                    }
+                }
+                StandbyMode::DeviceList => {
+                    let row_i = self.standby_row_idx;
+                    if row_i < self.paired_devices.len() {
+                        self.activate_settings_action(SettingsRowAction::ConnectPairedDevice(
+                            row_i,
+                        ));
+                    } else {
+                        // Bottom row: "Pair New iPhone ›"
+                        self.enter_carplay_standby(true);
+                    }
+                }
+                StandbyMode::Fault => {
+                    // Focused action: "Retry CarPlay"
+                    self.carplay_fault = None;
+                    self.push_action(KodoAction::RetryCarPlay);
+                    if self.paired_devices.is_empty() {
+                        self.enter_carplay_standby(true);
+                    } else {
+                        self.standby_mode = StandbyMode::DeviceList;
+                        self.standby_row_idx = 0;
+                    }
+                }
             },
             Screen::Settings => match self.set_zone {
                 SettingsZone::Rail => {
@@ -1269,6 +2015,9 @@ impl KodoEngine {
                         SettingKind::Slider { .. } | SettingKind::Cycle { .. } => {
                             self.set_zone = SettingsZone::Adjust;
                         }
+                        SettingKind::Action { action, .. } => {
+                            self.activate_settings_action(action);
+                        }
                         SettingKind::Info { .. } => {}
                     }
                 }
@@ -1278,8 +2027,10 @@ impl KodoEngine {
             },
             Screen::Fm => {
                 if self.audio_source == AudioSource::Usb {
-                    self.usb_playing = !self.usb_playing;
-                    self.push_action(KodoAction::UsbSetPlaying(self.usb_playing));
+                    if !self.usb_tracks.is_empty() {
+                        self.usb_playing = !self.usb_playing;
+                        self.push_action(KodoAction::UsbSetPlaying(self.usb_playing));
+                    }
                     return;
                 }
                 self.fm_mode = match self.fm_mode {
@@ -1304,12 +2055,22 @@ impl KodoEngine {
         if !self.awake {
             return;
         }
+        if self.screen == Screen::Reverse {
+            if !self.hw_reverse_engaged {
+                let target = self.prev_screen;
+                self.exit_reverse_to(target);
+            }
+            return;
+        }
+        if self.confirm.is_some() {
+            self.cancel_confirm();
+            return;
+        }
         match self.screen {
-            Screen::Reverse => {
-                if !self.hw_reverse_engaged {
-                    let target = self.prev_screen;
-                    self.exit_reverse_to(target);
-                }
+            Screen::Reverse => {}
+            Screen::CarPlayStandby => {
+                self.stop_pairing_if_active();
+                self.go_screen(Screen::Home);
             }
             Screen::Settings => match self.set_zone {
                 SettingsZone::Adjust => self.set_zone = SettingsZone::Pane,
@@ -1351,9 +2112,13 @@ impl KodoEngine {
                     }
                     return;
                 }
+                if self.confirm.is_some() {
+                    self.cancel_confirm();
+                    return;
+                }
                 self.user_navigated_from_boot = true;
                 match self.screen {
-                    Screen::CarPlay => {
+                    Screen::CarPlay | Screen::CarPlayStandby => {
                         self.home_idx = 0;
                         self.go_screen(Screen::Home);
                     }
@@ -1379,6 +2144,9 @@ impl KodoEngine {
                 }
                 if self.screen == Screen::Reverse && self.hw_reverse_engaged {
                     return;
+                }
+                if self.confirm.is_some() {
+                    self.cancel_confirm();
                 }
                 self.user_navigated_from_boot = true;
                 if self.carplay_live {
@@ -1407,15 +2175,16 @@ impl KodoEngine {
                 if self.screen == Screen::Reverse && self.hw_reverse_engaged {
                     return;
                 }
+                if self.confirm.is_some() {
+                    self.cancel_confirm();
+                }
                 self.user_navigated_from_boot = true;
                 if self.screen == Screen::Fm {
-                    if !self.usb_tracks.is_empty() {
-                        let next = match self.audio_source {
-                            AudioSource::Fm => AudioSource::Usb,
-                            AudioSource::Usb => AudioSource::Fm,
-                        };
-                        self.set_audio_source(next);
-                    }
+                    let next = match self.audio_source {
+                        AudioSource::Fm => AudioSource::Usb,
+                        AudioSource::Usb => AudioSource::Fm,
+                    };
+                    self.set_audio_source(next);
                 } else {
                     self.go_screen(Screen::Fm);
                 }
@@ -1440,6 +2209,10 @@ impl KodoEngine {
                     self.set_awake(true);
                     return;
                 }
+                if self.confirm.is_some() && self.screen != Screen::Reverse {
+                    self.confirm_focus_right = true;
+                    return;
+                }
                 if self.screen == Screen::Settings && self.set_zone == SettingsZone::Rail {
                     self.set_zone = SettingsZone::Pane;
                     self.set_row_idx = 0;
@@ -1452,6 +2225,10 @@ impl KodoEngine {
             HardKey::Up => {
                 if !self.awake {
                     self.set_awake(true);
+                    return;
+                }
+                if self.confirm.is_some() && self.screen != Screen::Reverse {
+                    self.confirm_focus_right = false;
                     return;
                 }
                 if self.screen == Screen::Settings
@@ -1470,8 +2247,6 @@ impl KodoEngine {
         if !self.awake {
             return;
         }
-        // Opportunistically bind to whichever stream is active when overlay opens;
-        // keep latched while open so a finishing Nav prompt never hijacks Music mid-turn!
         if self.latched_vol_stream.is_none() || self.vol_timer <= 0.0 {
             self.latched_vol_stream = Some(self.active_audio_stream);
         }
@@ -1508,7 +2283,7 @@ impl KodoEngine {
         }
     }
 
-    /// 1-Row Lookahead Settings scroll window (`index.html` lines 2713–2733).
+    /// 1-Row Lookahead Settings scroll window.
     pub(crate) fn sync_settings_scroll(&mut self, snap: bool) {
         let row_len = self.settings[self.set_cat_idx].rows.len();
         let max_top = row_len.saturating_sub(SET_VISIBLE_ROWS);
@@ -1542,18 +2317,17 @@ impl KodoEngine {
         rt: Option<&str>,
         stereo: bool,
     ) {
-        use core::fmt::Write as _;
         let mut ps_buf = StackStr::<16>::new();
         if let Some(s) = ps {
-            let _ = ps_buf.write_str(s.trim());
+            ps_buf.set_trunc(s.trim());
         }
         let mut pty_buf = StackStr::<24>::new();
         if let Some(s) = pty {
-            let _ = pty_buf.write_str(s.trim());
+            pty_buf.set_trunc(s.trim());
         }
         let mut rt_buf = StackStr::<80>::new();
         if let Some(s) = rt {
-            let _ = rt_buf.write_str(s.trim());
+            rt_buf.set_trunc(s.trim());
         }
         self.live_rds = Some(LiveRdsOverlay {
             freq_khz,
@@ -1564,18 +2338,14 @@ impl KodoEngine {
         });
     }
 
-    /// Clear any live RDS overlay (e.g. when tuning away to a fresh frequency).
     pub fn clear_live_rds(&mut self) {
         self.live_rds = None;
     }
 
-    /// Currently active live RDS overlay, if populated from UART5 RS-485.
     pub fn live_rds(&self) -> Option<&LiveRdsOverlay> {
         self.live_rds.as_ref()
     }
 
-    /// Silently synchronize a Cycle setting row without emitting `KodoAction::SettingChanged`
-    /// (used when external CLI/IPC updates preferences so Settings UI stays in sync).
     pub fn set_setting_cycle_silent(&mut self, cat_idx: usize, row_idx: usize, new_idx: usize) {
         if let Some(SettingRow {
             kind: SettingKind::Cycle { options, idx },
@@ -1588,7 +2358,6 @@ impl KodoEngine {
         }
     }
 
-    /// Silently synchronize a Toggle setting row without emitting `KodoAction::SettingChanged`.
     pub fn set_setting_toggle_silent(&mut self, cat_idx: usize, row_idx: usize, new_on: bool) {
         if let Some(SettingRow {
             kind: SettingKind::Toggle { on },
@@ -1684,8 +2453,8 @@ impl KodoEngine {
                 row_idx,
                 value: clamped,
             });
-            // Display -> Night Trim (cat 2, row 1)
-            if cat_idx == 2 && row_idx == 1 {
+            // Display -> Night Trim (CAT_DISPLAY, DISPLAY_ROW_NIGHT_TRIM)
+            if cat_idx == CAT_DISPLAY && row_idx == DISPLAY_ROW_NIGHT_TRIM {
                 self.push_action(KodoAction::SetNightTrim(clamped as i8));
             }
         }
@@ -1710,8 +2479,8 @@ impl KodoEngine {
                 row_idx,
                 value: new_idx as i32,
             });
-            // Display -> Illumination (cat 2, row 0)
-            if cat_idx == 2 && row_idx == 0 {
+            // Display -> Illumination (CAT_DISPLAY, DISPLAY_ROW_ILLUMINATION)
+            if cat_idx == CAT_DISPLAY && row_idx == DISPLAY_ROW_ILLUMINATION {
                 let new_day = self.effective_day_mode();
                 if new_day != prev_day {
                     self.push_action(KodoAction::SetDayMode(new_day));
@@ -1750,7 +2519,10 @@ impl KodoEngine {
         if let Some(SettingRow {
             kind: SettingKind::Cycle { idx, .. },
             ..
-        }) = self.settings.get(2).and_then(|c| c.rows.first())
+        }) = self
+            .settings
+            .get(CAT_DISPLAY)
+            .and_then(|c| c.rows.get(DISPLAY_ROW_ILLUMINATION))
         {
             match *idx {
                 1 => return false,
@@ -1763,7 +2535,9 @@ impl KodoEngine {
 
     fn audio_breath_enabled(&self) -> bool {
         matches!(
-            self.settings.get(2).and_then(|c| c.rows.get(2)),
+            self.settings
+                .get(CAT_DISPLAY)
+                .and_then(|c| c.rows.get(DISPLAY_ROW_AUDIO_BREATH)),
             Some(SettingRow {
                 kind: SettingKind::Toggle { on: true },
                 ..
@@ -1773,7 +2547,9 @@ impl KodoEngine {
 
     fn is_24h_enabled(&self) -> bool {
         matches!(
-            self.settings.get(2).and_then(|c| c.rows.get(3)),
+            self.settings
+                .get(CAT_DISPLAY)
+                .and_then(|c| c.rows.get(DISPLAY_ROW_TIME_FORMAT)),
             Some(SettingRow {
                 kind: SettingKind::Cycle { idx: 1, .. },
                 ..
@@ -1783,7 +2559,9 @@ impl KodoEngine {
 
     fn carplay_auto_launch_enabled(&self) -> bool {
         matches!(
-            self.settings.get(3).and_then(|c| c.rows.first()),
+            self.settings
+                .get(CAT_CARPLAY)
+                .and_then(|c| c.rows.get(CARPLAY_ROW_AUTO_LAUNCH)),
             Some(SettingRow {
                 kind: SettingKind::Toggle { on: true },
                 ..
@@ -1793,12 +2571,28 @@ impl KodoEngine {
 
     fn reverse_guides_enabled(&self) -> bool {
         matches!(
-            self.settings.get(4).and_then(|c| c.rows.get(1)),
+            self.settings
+                .get(CAT_SYSTEM)
+                .and_then(|c| c.rows.get(SYSTEM_ROW_REVERSE_GUIDES)),
             Some(SettingRow {
                 kind: SettingKind::Toggle { on: true },
                 ..
             })
         )
+    }
+
+    fn compute_carplay_link_status(&self) -> CarPlayLinkStatus {
+        if self.carplay_live {
+            CarPlayLinkStatus::Connected
+        } else if self.carplay_fault.is_some() {
+            CarPlayLinkStatus::Fault
+        } else if self.paired_devices.is_empty() {
+            CarPlayLinkStatus::NoDevicesPaired
+        } else if self.standby_wait_elapsed_s < STANDBY_RECONNECT_HINT_SECS {
+            CarPlayLinkStatus::Connecting
+        } else {
+            CarPlayLinkStatus::WaitingForPhone
+        }
     }
 
     fn target_colors(&self) -> TonePalette {
@@ -1822,6 +2616,16 @@ impl KodoEngine {
                         col_a: item.col_a,
                         col_b: item.col_b,
                     }
+                }
+            }
+            Screen::CarPlayStandby => {
+                if self.standby_mode == StandbyMode::Pairing && self.pairing_active {
+                    TonePalette {
+                        col_a: HOME_ITEMS[0].col_a,
+                        col_b: HOME_ITEMS[0].col_b,
+                    }
+                } else {
+                    CARPLAY_STANDBY_PALETTE
                 }
             }
             Screen::Fm => {
@@ -1877,12 +2681,15 @@ impl KodoEngine {
     /// Mirrors discrete and immediate fields into `self.frame` right after `handle_input()`
     /// so safety cuts (`rev_w = 1.0`) and 1:1 touch drag positions are observable with 0ms latency.
     fn sync_frame_immediate(&mut self) {
+        let is_rev = self.screen == Screen::Reverse || self.hw_reverse_engaged;
         self.frame.awake = self.awake;
         self.frame.screen = self.screen;
         self.frame.prev_screen = self.prev_screen;
         self.frame.rev_w = self.springs.rev_w.v;
         self.frame.effective_day_mode = self.effective_day_mode();
         self.frame.reverse_guides_on = self.reverse_guides_enabled();
+        self.frame.has_live_steering = self.has_live_steering;
+        self.frame.camera_signal_live = self.camera_signal_live;
         self.frame.is_24h = self.is_24h_enabled();
         self.frame.ripple = self.ripple_energy;
         self.frame.cp_wave = self.cp_wave;
@@ -1898,6 +2705,24 @@ impl KodoEngine {
         ];
         self.frame.cp_bg_vis = self.springs.cp_bg_vis.v;
         self.frame.carplay_live = self.carplay_live;
+        self.frame.carplay_status = self.compute_carplay_link_status();
+        self.frame.carplay_device_name = self.carplay_device_name;
+        self.frame.carplay_fault_reason = self.carplay_fault.unwrap_or_default();
+
+        self.frame.standby_mode = self.standby_mode;
+        self.frame.standby_row_idx = self.standby_row_idx;
+        self.frame.standby_row_y = self.springs.standby_row_y.v;
+        self.frame.pairing_active = self.pairing_active;
+        self.frame.pairing_remaining_s = self.pairing_remaining_s;
+        self.frame.pairing_expired = self.pairing_expired;
+        self.frame.bt_adapter_name = self.bt_adapter_name;
+
+        // FMVSS 111: Confirmation overlay is unconditionally suppressed during Reverse!
+        self.frame.confirm_active = if is_rev { None } else { self.confirm };
+        self.frame.confirm_w = if is_rev { 0.0 } else { self.springs.confirm_w.v };
+        self.frame.confirm_focus_right = self.confirm_focus_right;
+        self.frame.confirm_focus_x = self.springs.confirm_focus_x.v;
+        self.frame.status_notice = self.status_notice;
 
         if self.home_dragging {
             morph_glyph_into(
@@ -1915,6 +2740,7 @@ impl KodoEngine {
         self.frame.row_screen_y = self.springs.row_y.v - self.springs.set_scroll_y.v;
 
         self.frame.audio_source = self.audio_source;
+        self.frame.usb_drive_state = self.usb_drive_state;
         self.frame.fm_mode = self.fm_mode;
         self.frame.preset_idx = self.preset_idx;
         self.frame.tuned_freq = self.tuned_freq;
@@ -1944,12 +2770,7 @@ impl KodoEngine {
                 .or_else(|| self.call_elapsed_s.map(|s| s as u32))
         };
         // FMVSS 111: night-driving black scrim is unconditionally 0.0 during Reverse!
-        self.frame.night_scrim_alpha =
-            if self.screen == Screen::Reverse || self.hw_reverse_engaged {
-                0.0
-            } else {
-                self.night_scrim_alpha
-            };
+        self.frame.night_scrim_alpha = if is_rev { 0.0 } else { self.night_scrim_alpha };
     }
 
     fn sync_frame_from_state(&mut self, poses: ComputedPoses, audio_rms: f32) {
@@ -1963,6 +2784,7 @@ impl KodoEngine {
             self.springs.set_w.v,
             self.springs.fm_w.v,
         ];
+        self.frame.standby_w = self.springs.standby_w.v;
         self.frame.cp_w = self.springs.cp_w.v;
         self.frame.day_w = self.springs.day_w.v;
         self.frame.steer_deg = self.springs.steer.v;
@@ -1991,6 +2813,7 @@ impl KodoEngine {
         self.frame.pose_set_rail = poses.set_rail;
         self.frame.pose_set_pane = poses.set_pane;
         self.frame.pose_fm = poses.fm;
+        self.frame.pose_standby = poses.standby;
 
         self.frame.focus_pos = [self.springs.focus_x.v, self.springs.focus_y.v];
 
@@ -2002,7 +2825,7 @@ impl KodoEngine {
             &mut self.frame.glyph_b,
         );
 
-        // Settings scroll metadata (matches GLSL uSetScroll in index.html lines 2614–2621)
+        // Settings scroll metadata
         let row_count = self.settings[self.set_cat_idx].rows.len();
         let max_scroll_px = ((row_count.saturating_sub(SET_VISIBLE_ROWS) as f32) * SET_ROW_PITCH)
             .max(1.0);

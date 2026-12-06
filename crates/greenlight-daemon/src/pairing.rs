@@ -1,0 +1,2595 @@
+//! Greenlight OS Wireless CarPlay Pairing, BlueZ SSP Agent, Per-Car WPA2 Passphrase,
+//! Timezone Civil Date Formatter, & 1-Tap Stock Mazda Recovery (#28 & #29).
+//!
+//! Pure-Rust state machine (`PairingController`, `TimezoneChoice`, `format_local_clock_and_date`,
+//! `generate_wpa2_passphrase`, `parse_bluetoothctl_ssp_passkey`, `parse_bluetoothctl_device_event`,
+//! `PtyPromptScanner`, `is_valid_bt_mac`, `is_safe_removable_vfat_device`,
+//! `clear_dir_contents_nofollow`) compiles and unit-tests deterministically on both macOS host
+//! and ARMv7 Linux; non-blocking Linux PTY BlueZ + Stock Mazda recovery worker lives under
+//! `#[cfg(target_os = "linux")]` so the 60 Hz GLES2 VSYNC loop NEVER blocks!
+
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+use greenlight_kodo::state::{KodoEngine, KodoInput, PairedDeviceUi, StackStr};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Bounded Bluetooth Discoverable + Pairable window (120 s).
+/// Auto-expires to `discoverable off` / `pairable off` to preserve Issue #11 0% WL1285Q scan duty cycle!
+pub const PAIRING_WINDOW_MS: u64 = 120_000;
+/// Maximum lifetime of an unanswered 6-digit Bluetooth SSP confirmation prompt (30 s).
+pub const SSP_CONFIRM_TIMEOUT_MS: u64 = 30_000;
+/// Minimum Unix timestamp considered a valid wall clock (`2020-01-01 00:00:00 UTC`).
+/// Below this threshold, Kodo omits clock/date cleanly rather than flashing 1970 or demo strings (#29).
+pub const MIN_VALID_UNIX_SECS: i64 = 1_577_836_800;
+/// Maximum Unix timestamp formatted (`9999-12-31 23:59:59 UTC`) to prevent calendar i32 overflow (P2-3).
+pub const MAX_VALID_UNIX_SECS: i64 = 253_402_300_799;
+/// Default advertised Bluetooth adapter name for first-time pairing instructions.
+pub const DEFAULT_BT_ADAPTER_NAME: &str = "Mazda Greenlight";
+/// Single-source-of-truth runtime path for the unique per-car WPA2 passphrase (owned exclusively
+/// by `#27` `PersistRuntime::EnsureWifiPsk` & `/init` `greenlight-persist wifi-psk`).
+#[allow(dead_code)]
+pub const RUNTIME_WPA2_PASSPHRASE_PATH: &str = "/run/greenlight/wifi-psk";
+/// Persistent per-car WPA2 passphrase filename under `GL_DATA` (legacy/helper constant).
+#[allow(dead_code)]
+pub const PERSISTENT_WPA2_PASSPHRASE_FILENAME: &str = "wifi_psk";
+/// Forbidden legacy hardcoded passphrase that must always be rotated/rejected on boot.
+#[allow(dead_code)]
+pub const LEGACY_FORBIDDEN_WPA2_PASSPHRASE: &str = "greenlight2026";
+/// Default `GL_DATA` persistent root (exact match to `init:150` & `#27` `greenlight-persist`).
+pub const DEFAULT_GL_DATA_DIR: &str = "/mnt/data/greenlight-data";
+/// Maximum recursion depth for safe symlink-proof directory clearing (P1-2).
+const MAX_CLEAR_DEPTH: usize = 4;
+
+#[allow(dead_code)]
+static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Supported v1.0 Settings -> Display -> Timezone choices (#29).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TimezoneChoice {
+    Eastern = 0,
+    #[default]
+    Central = 1,
+    Mountain = 2,
+    Pacific = 3,
+    Utc = 4,
+}
+
+impl TimezoneChoice {
+    pub const fn from_index(idx: i32) -> Self {
+        match idx {
+            0 => Self::Eastern,
+            1 => Self::Central,
+            2 => Self::Mountain,
+            3 => Self::Pacific,
+            _ => Self::Utc,
+        }
+    }
+
+    pub const fn standard_offset_hours(self) -> i32 {
+        match self {
+            Self::Eastern => -5,
+            Self::Central => -6,
+            Self::Mountain => -7,
+            Self::Pacific => -8,
+            Self::Utc => 0,
+        }
+    }
+
+    pub const fn observes_us_dst(self) -> bool {
+        !matches!(self, Self::Utc)
+    }
+
+    pub const fn to_iana(self) -> &'static str {
+        match self {
+            Self::Eastern => "America/New_York",
+            Self::Central => "America/Chicago",
+            Self::Mountain => "America/Denver",
+            Self::Pacific => "America/Los_Angeles",
+            Self::Utc => "UTC",
+        }
+    }
+
+    pub fn from_iana(tz: &str) -> Self {
+        let lower = tz.trim().to_ascii_lowercase();
+        if lower.contains("new_york") || lower.contains("eastern") || lower.starts_with("est") || lower.starts_with("edt") {
+            Self::Eastern
+        } else if lower.contains("chicago") || lower.contains("central") || lower.starts_with("cst") || lower.starts_with("cdt") {
+            Self::Central
+        } else if lower.contains("denver") || lower.contains("mountain") || lower.contains("phoenix") || lower.starts_with("mst") || lower.starts_with("mdt") {
+            Self::Mountain
+        } else if lower.contains("los_angeles") || lower.contains("pacific") || lower.starts_with("pst") || lower.starts_with("pdt") {
+            Self::Pacific
+        } else if lower == "utc" || lower == "gmt" || lower.contains("utc") {
+            Self::Utc
+        } else {
+            Self::Central
+        }
+    }
+}
+
+/// Formatted local clock & civil date snapshot for `KodoInput::ClockSync`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalClockSnapshot {
+    pub hour_24: u8,
+    pub minute: u8,
+    pub date_label: StackStr<24>,
+    pub valid: bool,
+}
+
+/// Convert Unix epoch days (since 1970-01-01) into `(year, month 1..=12, day 1..=31)`
+/// using Howard Hinnant's exact civil-from-days algorithm (zero libc/TZ global mutation).
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = (y + if m <= 2 { 1 } else { 0 }).clamp(1970, 9999);
+    (year as i32, m as u32, d as u32)
+}
+
+/// Convert `(year, month 1..=12, day 1..=31)` to Unix epoch days (since 1970-01-01).
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m_adj = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Day-of-week (`0 = Sun, 1 = Mon, ..., 6 = Sat`) for Unix epoch days (`1970-01-01` = Thu = 4).
+fn weekday_from_days(days: i64) -> usize {
+    (days + 4).rem_euclid(7) as usize
+}
+
+/// Determine whether `unix_secs` falls inside US Daylight Saving Time for `tz`
+/// (2nd Sunday of March 02:00 standard time -> 1st Sunday of November 02:00 daylight time).
+fn is_us_dst(unix_secs: i64, std_offset_hours: i32) -> bool {
+    let std_secs = unix_secs.saturating_add((std_offset_hours as i64) * 3600);
+    let std_days = std_secs.div_euclid(86_400);
+    let (year, _, _) = civil_from_days(std_days);
+
+    // 2nd Sunday of March: first day of March (1..=7) -> first Sunday -> +7 days
+    let mar1 = days_from_civil(year, 3, 1);
+    let mar1_wd = weekday_from_days(mar1) as i64;
+    let mar_second_sun = mar1 + ((7 - mar1_wd) % 7) + 7;
+    // Transition at 02:00 local standard time
+    let dst_start_utc = mar_second_sun * 86_400 + 2 * 3600 - (std_offset_hours as i64) * 3600;
+
+    // 1st Sunday of November
+    let nov1 = days_from_civil(year, 11, 1);
+    let nov1_wd = weekday_from_days(nov1) as i64;
+    let nov_first_sun = nov1 + ((7 - nov1_wd) % 7);
+    // Transition at 02:00 local daylight time (std_offset + 1h)
+    let dst_end_utc = nov_first_sun * 86_400 + 2 * 3600 - ((std_offset_hours + 1) as i64) * 3600;
+
+    unix_secs >= dst_start_utc && unix_secs < dst_end_utc
+}
+
+/// Format wall-clock `unix_secs` in the driver's selected [`TimezoneChoice`] with zero allocation.
+/// Returns `valid = false` and empty `date_label` whenever `unix_secs < 2020-01-01` or `> 9999` (#29, P2-3).
+pub fn format_local_clock_and_date(unix_secs: i64, tz: TimezoneChoice) -> LocalClockSnapshot {
+    use core::fmt::Write as _;
+
+    if !(MIN_VALID_UNIX_SECS..=MAX_VALID_UNIX_SECS).contains(&unix_secs) {
+        return LocalClockSnapshot {
+            hour_24: 0,
+            minute: 0,
+            date_label: StackStr::new(),
+            valid: false,
+        };
+    }
+
+    let std_off = tz.standard_offset_hours();
+    let dst_bonus = if tz.observes_us_dst() && is_us_dst(unix_secs, std_off) {
+        1
+    } else {
+        0
+    };
+    let local_secs = unix_secs + ((std_off + dst_bonus) as i64) * 3600;
+    let days = local_secs.div_euclid(86_400);
+    let sec_of_day = local_secs.rem_euclid(86_400);
+    let hour_24 = (sec_of_day / 3600) as u8;
+    let minute = ((sec_of_day % 3600) / 60) as u8;
+
+    let (_year, month, day) = civil_from_days(days);
+    const WEEKDAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+    const MONTHS: [&str; 12] = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    let wd = WEEKDAYS[weekday_from_days(days)];
+    let mon = MONTHS[(month.saturating_sub(1) as usize).min(11)];
+
+    let mut date_label = StackStr::<24>::new();
+    let _ = write!(date_label, "{wd} · {mon} {day}");
+
+    LocalClockSnapshot {
+        hour_24,
+        minute,
+        date_label,
+        valid: true,
+    }
+}
+
+/// Unambiguous 57-character WPA2 passphrase alphabet (omits `0/O/1/l/I`).
+#[allow(dead_code)]
+const WPA2_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+/// Largest multiple of `WPA2_ALPHABET.len()` (57) strictly <= 256 (`57 * 4 = 228`) for zero-bias
+/// rejection sampling (P1-1).
+#[allow(dead_code)]
+const WPA2_REJECTION_LIMIT: u8 = 228;
+
+/// Generate a unique 16-character unbiased WPA2 passphrase from a CSPRNG byte stream using
+/// rejection sampling (`b < 228` -> exact uniform `1/57` over every symbol, P1-1).
+/// Fails closed if the entropy source errors or exhausts before yielding 16 unbiased symbols.
+#[allow(dead_code)]
+pub fn generate_wpa2_passphrase_from_reader<R: Read>(mut reader: R) -> Result<String, String> {
+    let mut out = String::with_capacity(16);
+    let mut buf = [0u8; 32];
+    for _ in 0..64 {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("CSPRNG read failed: {e}"))?;
+        if n == 0 {
+            return Err("CSPRNG returned EOF before generating 16-char passphrase".to_string());
+        }
+        for &b in &buf[..n] {
+            if b < WPA2_REJECTION_LIMIT {
+                out.push(WPA2_ALPHABET[(b % (WPA2_ALPHABET.len() as u8)) as usize] as char);
+                if out.len() == 16 {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Err("CSPRNG exceeded rejection sampling bound".to_string())
+}
+
+/// Generate a fresh per-car WPA2 passphrase strictly from `/dev/urandom` (fail-closed; zero LCG fallback, P1-1).
+#[allow(dead_code)]
+pub fn generate_wpa2_passphrase() -> Result<String, String> {
+    let urandom = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("open /dev/urandom failed: {e}"))?;
+    generate_wpa2_passphrase_from_reader(urandom)
+}
+
+/// Load or create a unique per-car WPA2 passphrase (standalone pure-Rust helper; at runtime `#27`
+/// `PersistRuntime::EnsureWifiPsk` + `/init` `greenlight-persist wifi-psk` are the sole owners of
+/// `/run/greenlight/wifi-psk` and `GL_DATA` so there is never a split-brain PSK race).
+#[allow(dead_code)]
+pub fn ensure_per_car_wpa2_passphrase(
+    persist_dir: Option<&Path>,
+    runtime_path: &Path,
+) -> Result<String, String> {
+    let persist_file = persist_dir.map(|d| d.join(PERSISTENT_WPA2_PASSPHRASE_FILENAME));
+    let legacy_persist_file = persist_dir.map(|d| d.join("wifi-passphrase"));
+    let is_valid = |s: &str| {
+        let t = s.trim();
+        (8..=63).contains(&t.len())
+            && t != LEGACY_FORBIDDEN_WPA2_PASSPHRASE
+            && t.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    };
+
+    if let Some(ref pf) = persist_file
+        && let Ok(existing) = read_regular_secret_file(pf)
+        && is_valid(&existing)
+    {
+        let pass = existing.trim().to_string();
+        write_secret_file(runtime_path, &pass)?;
+        return Ok(pass);
+    }
+
+    if let Some(ref legacy_pf) = legacy_persist_file
+        && let Ok(existing) = read_regular_secret_file(legacy_pf)
+        && is_valid(&existing)
+    {
+        let pass = existing.trim().to_string();
+        if let Some(ref pf) = persist_file {
+            let _ = write_secret_file(pf, &pass);
+        }
+        write_secret_file(runtime_path, &pass)?;
+        return Ok(pass);
+    }
+
+    if let Ok(existing) = read_regular_secret_file(runtime_path)
+        && is_valid(&existing)
+    {
+        let pass = existing.trim().to_string();
+        if let Some(ref pf) = persist_file {
+            let _ = write_secret_file(pf, &pass);
+        }
+        return Ok(pass);
+    }
+
+    let fresh = generate_wpa2_passphrase()?;
+    if let Some(ref pf) = persist_file {
+        let _ = write_secret_file(pf, &fresh);
+    }
+    write_secret_file(runtime_path, &fresh)?;
+    Ok(fresh)
+}
+
+#[allow(dead_code)]
+fn read_regular_secret_file(path: &Path) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("refusing non-regular secret file {}", path.display()));
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+/// Atomically write a secret file with `create_new(true)` + `0600` creation mode + `O_NOFOLLOW` +
+/// file `sync_all()` + atomic `rename()` + parent directory `fsync` (P1-1).
+#[allow(dead_code)]
+pub fn write_secret_file(path: &Path, secret: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("secret path {} has no parent directory", path.display()))?;
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing to overwrite symlink {}", path.display()));
+    }
+
+    let seq = SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let tmp = parent.join(format!(".{base_name}.tmp.{}.{seq}", std::process::id()));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(libc::O_NOFOLLOW);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100); // Darwin O_NOFOLLOW
+    }
+
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("create temp secret {}: {e}", tmp.display()))?;
+    if let Err(e) = file
+        .write_all(secret.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write/fsync {}: {e}", tmp.display()));
+    }
+    drop(file);
+
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename {} -> {}: {e}", tmp.display(), path.display()));
+    }
+
+    // Best-effort directory fsync so the atomic rename survives sudden ACC-OFF power loss
+    #[cfg(unix)]
+    if !parent.as_os_str().is_empty() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut dir_opts = std::fs::OpenOptions::new();
+        dir_opts.read(true);
+        #[cfg(target_os = "linux")]
+        dir_opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+        #[cfg(target_os = "macos")]
+        dir_opts.custom_flags(0x0010_0000 | 0x0100); // Darwin O_DIRECTORY | O_NOFOLLOW
+        if let Ok(dir_fd) = dir_opts.open(parent) {
+            let _ = dir_fd.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Detect whether removable persistent `GL_DATA` storage is mounted & writable (#27/#29 seam).
+pub fn detect_persistent_data_dir() -> Option<PathBuf> {
+    let dir = std::env::var("GREENLIGHT_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(DEFAULT_GL_DATA_DIR));
+    if let Ok(meta) = std::fs::symlink_metadata(&dir)
+        && meta.file_type().is_dir()
+    {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+/// Strictly validate a canonical 17-character Bluetooth MAC address (`AA:BB:CC:DD:EE:FF`).
+/// Prevents newline/whitespace command injection into `bluetoothctl` stdin (P1-2).
+pub fn is_valid_bt_mac(addr: &str) -> bool {
+    let b = addr.as_bytes();
+    if b.len() != 17 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 2 | 5 | 8 | 11 | 14) {
+            if ch != b':' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Zero-brick device guard for FAT32 `CMUBOOT` mount/remount (P0-1, P0-A):
+/// Accepts ONLY removable USB/SD `/dev/sd[a-z][0-9]+` partitions with `vfat`/`msdos` filesystem.
+/// Unconditionally rejects internal eMMC (`/dev/mmcblk*`), NOR flash (`/dev/mtd*`), `tmpfs`, etc.!
+pub fn is_safe_removable_vfat_device(dev: &str, fstype: &str) -> bool {
+    if !matches!(fstype, "vfat" | "msdos" | "fat32") {
+        return false;
+    }
+    let Some(rest) = dev.strip_prefix("/dev/sd") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    bytes[1..].iter().all(|b| b.is_ascii_digit())
+}
+
+/// Pure-Rust 512-byte FAT32 / FAT16 BPB volume-label parser (zero `blkid` dependency, matching
+/// `board/mazda-gen1/init/lib-runtime.sh:363-381`, P0-A).
+/// Returns `Some(trimmed_label)` when `sector` is a valid FAT boot sector (`0x55 0xAA` + `FAT32` or `FAT1`).
+pub fn parse_fat_bpb_volume_label(sector: &[u8; 512]) -> Option<String> {
+    if sector[510] != 0x55 || sector[511] != 0xAA {
+        return None;
+    }
+    let raw_label = if &sector[82..87] == b"FAT32" {
+        &sector[71..82]
+    } else if &sector[54..58] == b"FAT1" {
+        &sector[43..54]
+    } else {
+        return None;
+    };
+    let mut lbl = String::with_capacity(11);
+    for &b in raw_label {
+        if b == 0 {
+            break;
+        }
+        if (0x20..=0x7e).contains(&b) {
+            lbl.push(b as char);
+        }
+    }
+    Some(lbl.trim_end().to_string())
+}
+
+/// Zero-brick sysfs check for removable USB/SD `/dev/sd*` block devices (P0-A):
+/// Unconditionally rejects any internal CMU eMMC/NOR/uSDHC3/uSDHC4/ECSPI1/GPMI path, and accepts
+/// devices with `removable == 1` OR residing on a `/usb` bus (matching `greenlight-persist`!).
+pub fn is_safe_removable_sd_sysfs(removable_txt: Option<&str>, dev_realpath: Option<&str>) -> bool {
+    if let Some(rp) = dev_realpath {
+        const FORBIDDEN: [&str; 9] = [
+            "mmcblk",
+            "mtd",
+            "ecspi1",
+            "gpmi",
+            "usdhc3",
+            "usdhc4",
+            "2198000.usdhc",
+            "219c000.usdhc",
+            "2008000.ecspi",
+        ];
+        if FORBIDDEN.iter().any(|bad| rp.contains(bad)) {
+            return false;
+        }
+    }
+    let rem_flag = removable_txt.map(str::trim) == Some("1");
+    let on_usb = dev_realpath.is_some_and(|rp| rp.contains("/usb"));
+    rem_flag || on_usb
+}
+
+/// Safely wipe persisted CarPlay & BlueZ pairing artifacts inside `GL_DATA` (`/mnt/data/greenlight-data`)
+/// WITHOUT following symlinks and strictly PRESERVING `settings.glp*` and `wifi_psk` (P1-1).
+/// Remove only legacy `last_paired_iphone_mac` from persistent `GL_DATA` without following symlinks.
+/// `carplay_pairings.glp*` and `vaults/*.vault*` are owned exclusively by `PersistRuntime` so
+/// `gl-persist-worker` remains the single writer on `GL_DATA` (zero concurrent-writer races!).
+#[cfg(target_os = "linux")]
+fn clear_legacy_paired_mac_nofollow(persist_dir: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(persist_dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return;
+    }
+    let p = persist_dir.join("last_paired_iphone_mac");
+    if let Ok(cm) = std::fs::symlink_metadata(&p)
+        && cm.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[allow(dead_code)]
+pub fn clear_persisted_pairings_nofollow(persist_dir: &Path) -> Result<usize, String> {
+    let meta = match std::fs::symlink_metadata(persist_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("lstat {}: {e}", persist_dir.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing non-directory or symlink persist_dir {}",
+            persist_dir.display()
+        ));
+    }
+
+    let mut removed = 0usize;
+    let entries = std::fs::read_dir(persist_dir)
+        .map_err(|e| format!("read_dir {}: {e}", persist_dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("entry {}: {e}", persist_dir.display()))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let should_delete =
+            name_str.starts_with("carplay_pairings.glp") || name_str == "last_paired_iphone_mac";
+        if should_delete {
+            let p = entry.path();
+            if let Ok(cm) = std::fs::symlink_metadata(&p)
+                && cm.file_type().is_file()
+                && std::fs::remove_file(&p).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+
+    // Clear BlueZ / CarPlay encrypted vaults inside `persist_dir/vaults/*.vault*` without following symlinks
+    let vaults_dir = persist_dir.join("vaults");
+    if let Ok(vm) = std::fs::symlink_metadata(&vaults_dir)
+        && !vm.file_type().is_symlink()
+        && vm.file_type().is_dir()
+        && let Ok(ventries) = std::fs::read_dir(&vaults_dir)
+    {
+        for entry_res in ventries.flatten() {
+            let name = entry_res.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.contains(".vault") {
+                let p = entry_res.path();
+                if let Ok(cm) = std::fs::symlink_metadata(&p)
+                    && cm.file_type().is_file()
+                    && std::fs::remove_file(&p).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+    }
+
+    Ok(removed)
+}
+
+/// Parse `/proc/mounts` to find the top-most mount covering `target_dir`.
+/// Returns `(device, fstype, is_read_only)`.
+pub fn parse_proc_mounts_entry(proc_mounts: &str, target_dir: &str) -> Option<(String, String, bool)> {
+    let norm_target = target_dir.trim_end_matches('/');
+    let mut found = None;
+    for line in proc_mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(dev) = fields.next() else {
+            continue;
+        };
+        let Some(mnt_raw) = fields.next() else {
+            continue;
+        };
+        let Some(fstype) = fields.next() else {
+            continue;
+        };
+        let Some(opts) = fields.next() else {
+            continue;
+        };
+        let mnt = mnt_raw.replace("\\040", " ");
+        let norm_mnt = mnt.trim_end_matches('/');
+        if norm_mnt == norm_target {
+            let is_ro = opts.split(',').any(|o| o == "ro");
+            found = Some((dev.to_string(), fstype.to_string(), is_ro));
+        }
+    }
+    found
+}
+
+/// Safely remove all children inside `dir` WITHOUT following symlinks or deleting `dir` itself
+/// (so mountpoints are preserved and symlink escapes are impossible, P1-2).
+pub fn clear_dir_contents_nofollow(dir: &Path) -> Result<usize, String> {
+    clear_dir_contents_inner(dir, 0)
+}
+
+fn clear_dir_contents_inner(dir: &Path, depth: usize) -> Result<usize, String> {
+    if depth > MAX_CLEAR_DEPTH {
+        return Err(format!("max clear depth exceeded at {}", dir.display()));
+    }
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("lstat {}: {e}", dir.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing to traverse non-directory or symlink {}",
+            dir.display()
+        ));
+    }
+
+    let mut removed = 0usize;
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("dir entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let child_meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("lstat {}: {e}", path.display()))?;
+        let ft = child_meta.file_type();
+        if ft.is_symlink() || !ft.is_dir() {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("unlink {}: {e}", path.display()))?;
+            removed += 1;
+        } else {
+            removed += clear_dir_contents_inner(&path, depth + 1)?;
+            std::fs::remove_dir(&path)
+                .map_err(|e| format!("rmdir {}: {e}", path.display()))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Real paired iPhone record tracked by [`PairingController`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedDeviceRecord {
+    pub address: String,
+    pub name: String,
+    pub connected: bool,
+    pub connecting: bool,
+    pub last_seen_ms: u64,
+}
+
+/// Active 6-digit Bluetooth SSP numeric comparison prompt (#28).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SspRequest {
+    pub device_addr: String,
+    pub device_name: String,
+    pub passkey: u32,
+    pub received_at_ms: u64,
+}
+
+/// Asynchronous events returned by a [`BluetoothBackend`] implementation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BtBackendEvent {
+    AdapterName(String),
+    PairedDevices(Vec<(String, String)>),
+    SspConfirmRequest {
+        device_addr: String,
+        device_name: String,
+        passkey: u32,
+    },
+    SspConfirmCancelled,
+    #[allow(dead_code)] // Part of BluetoothBackend fault contract & unit tests
+    Fault(Option<String>),
+    Notice(String),
+}
+
+/// Hardware/OS abstraction for BlueZ SSP pairing, device connect, clear pairings, and stock reboot.
+pub trait BluetoothBackend: Send {
+    fn set_discoverable(&mut self, enabled: bool, timeout_s: u16);
+    fn set_pairable(&mut self, enabled: bool);
+    fn respond_ssp(&mut self, device_addr: &str, accepted: bool);
+    fn connect_device(&mut self, device_addr: &str);
+    fn clear_all_pairings(&mut self);
+    fn retry_carplay(&mut self);
+    fn request_reboot_to_stock(&mut self);
+    fn poll_events(&mut self) -> Vec<BtBackendEvent>;
+}
+
+/// Deterministic mock backend for macOS + Linux host unit tests.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub struct MockBluetoothBackend {
+    pub discoverable_calls: Vec<(bool, u16)>,
+    pub pairable_calls: Vec<bool>,
+    pub ssp_responses: Vec<(String, bool)>,
+    pub connect_calls: Vec<String>,
+    pub clear_pairings_calls: u32,
+    pub retry_carplay_calls: u32,
+    pub reboot_to_stock_calls: u32,
+    pub pending_events: Vec<BtBackendEvent>,
+}
+
+#[cfg(test)]
+impl BluetoothBackend for MockBluetoothBackend {
+    fn set_discoverable(&mut self, enabled: bool, timeout_s: u16) {
+        self.discoverable_calls.push((enabled, timeout_s));
+    }
+
+    fn set_pairable(&mut self, enabled: bool) {
+        self.pairable_calls.push(enabled);
+    }
+
+    fn respond_ssp(&mut self, device_addr: &str, accepted: bool) {
+        self.ssp_responses.push((device_addr.to_string(), accepted));
+    }
+
+    fn connect_device(&mut self, device_addr: &str) {
+        self.connect_calls.push(device_addr.to_string());
+    }
+
+    fn clear_all_pairings(&mut self) {
+        self.clear_pairings_calls += 1;
+    }
+
+    fn retry_carplay(&mut self) {
+        self.retry_carplay_calls += 1;
+    }
+
+    fn request_reboot_to_stock(&mut self) {
+        self.reboot_to_stock_calls += 1;
+    }
+
+    fn poll_events(&mut self) -> Vec<BtBackendEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// Pure-Rust Bluetooth SSP pairing & device coordinator (#28 & #29).
+///
+/// Guarantees:
+/// - 120 s bounded discoverability auto-expires to `discoverable off` + `pairable off` (#11 coex!).
+/// - Active CarPlay connection (Continuity OR legacy video-only, P1-3) immediately shuts off
+///   discoverability and enforces `discoverable = off` in `tick()`.
+/// - `clear_all_pairings()` wipes BlueZ + runtime + GL_DATA pairings cleanly and updates Kodo.
+pub struct PairingController<B: BluetoothBackend> {
+    backend: B,
+    bt_adapter_name: String,
+    paired_devices: Vec<PairedDeviceRecord>,
+    discoverable_until_ms: Option<u64>,
+    pairing_expired: bool,
+    carplay_live: bool,
+    active_ssp: Option<SspRequest>,
+    fault_reason: Option<String>,
+    last_pushed_remaining_s: i32,
+}
+
+impl<B: BluetoothBackend> PairingController<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend,
+            bt_adapter_name: DEFAULT_BT_ADAPTER_NAME.to_string(),
+            paired_devices: Vec::new(),
+            discoverable_until_ms: None,
+            pairing_expired: false,
+            carplay_live: false,
+            active_ssp: None,
+            fault_reason: None,
+            last_pushed_remaining_s: -1,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    #[cfg(test)]
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    #[cfg(test)]
+    pub fn is_discoverable(&self) -> bool {
+        self.discoverable_until_ms.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn paired_devices(&self) -> &[PairedDeviceRecord] {
+        &self.paired_devices
+    }
+
+    #[cfg(test)]
+    pub fn active_ssp(&self) -> Option<&SspRequest> {
+        self.active_ssp.as_ref()
+    }
+
+    pub fn fault_reason(&self) -> Option<&str> {
+        self.fault_reason.as_deref()
+    }
+
+    /// Begin bounded 120 s Bluetooth Discoverable + Pairable window.
+    pub fn start_pairing(&mut self, now_ms: u64, engine: &mut KodoEngine) {
+        if self.carplay_live {
+            // Preserve Issue #11 WL1285Q Wi-Fi coex whenever a live CarPlay session is active
+            self.cancel_pairing(false, engine);
+            return;
+        }
+        let until = now_ms.saturating_add(PAIRING_WINDOW_MS);
+        self.discoverable_until_ms = Some(until);
+        self.pairing_expired = false;
+        self.last_pushed_remaining_s = (PAIRING_WINDOW_MS / 1000) as i32;
+        self.backend.set_pairable(true);
+        self.backend
+            .set_discoverable(true, (PAIRING_WINDOW_MS / 1000) as u16);
+        engine.set_pairing_state(
+            true,
+            (PAIRING_WINDOW_MS / 1000) as f32,
+            false,
+            &self.bt_adapter_name,
+        );
+    }
+
+    /// Immediately disable Bluetooth Discoverable + Pairable (WL1285Q coex #11).
+    pub fn cancel_pairing(&mut self, expired: bool, engine: &mut KodoEngine) {
+        let was_active = self.discoverable_until_ms.take().is_some();
+        self.pairing_expired = expired;
+        self.last_pushed_remaining_s = -1;
+        if was_active {
+            self.backend.set_discoverable(false, 0);
+            self.backend.set_pairable(false);
+        }
+        engine.set_pairing_state(false, 0.0, expired, &self.bt_adapter_name);
+    }
+
+    /// Present a 6-digit Bluetooth SSP confirmation prompt on Kodo's Zero-Box Confirm overlay.
+    pub fn inject_ssp_request(
+        &mut self,
+        device_addr: String,
+        device_name: String,
+        passkey: u32,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        let clean_name = if device_name.trim().is_empty() {
+            "iPhone".to_string()
+        } else {
+            device_name.trim().to_string()
+        };
+        self.active_ssp = Some(SspRequest {
+            device_addr,
+            device_name: clean_name.clone(),
+            passkey: passkey % 1_000_000,
+            received_at_ms: now_ms,
+        });
+        engine.handle_input(
+            KodoInput::SspConfirmRequest {
+                device_name: StackStr::from_str_trunc(&clean_name),
+                passkey: passkey % 1_000_000,
+            },
+            now_s,
+        );
+    }
+
+    /// Deliver the driver's Pair / Cancel response to the BlueZ SSP agent.
+    pub fn respond_ssp(&mut self, accepted: bool, now_ms: u64, engine: &mut KodoEngine) {
+        if let Some(req) = self.active_ssp.take() {
+            self.backend.respond_ssp(&req.device_addr, accepted);
+            if accepted {
+                self.upsert_paired_device(&req.device_addr, &req.device_name, false, true, now_ms);
+                self.sync_devices_to_kodo(engine);
+                // Pairing accepted: immediately close discoverability to protect WL1285Q Wi-Fi (#11)!
+                self.cancel_pairing(false, engine);
+            }
+        }
+    }
+
+    /// Initiate connection to paired iPhone index `idx`.
+    pub fn connect_device(&mut self, idx: usize, engine: &mut KodoEngine) {
+        if let Some(dev) = self.paired_devices.get(idx).cloned() {
+            for d in &mut self.paired_devices {
+                d.connecting = d.address == dev.address;
+            }
+            if is_valid_bt_mac(&dev.address) {
+                self.backend.connect_device(&dev.address);
+            }
+            self.sync_devices_to_kodo(engine);
+        }
+    }
+
+    /// Wipe all paired iPhones from BlueZ + runtime + GL_DATA pairing list + Kodo UI.
+    pub fn clear_all_pairings(&mut self, engine: &mut KodoEngine, now_s: f64) {
+        self.cancel_pairing(false, engine);
+        self.active_ssp = None;
+        engine.handle_input(KodoInput::SspConfirmCleared, now_s);
+        self.paired_devices.clear();
+        self.backend.clear_all_pairings();
+        self.sync_devices_to_kodo(engine);
+    }
+
+    /// Trigger a CarPlay retry from Standby Mode 3 fault screen.
+    pub fn retry_carplay(&mut self, engine: &mut KodoEngine, now_s: f64) {
+        self.fault_reason = None;
+        engine.handle_input(KodoInput::CarPlayFault(None), now_s);
+        self.backend.retry_carplay();
+    }
+
+    /// Trigger non-blocking `greenlight-boot skip-once` + clean reboot (#29).
+    /// Caller (`supervisor.rs`) and Linux worker both enforce FMVSS 111 `!reverse_engaged` (P0-1).
+    pub fn request_reboot_to_stock(&mut self) {
+        self.backend.request_reboot_to_stock();
+    }
+
+    /// Record real CarPlay session connectivity & device name (from Continuity OR legacy video-only, P1-3).
+    pub fn on_carplay_session_state(
+        &mut self,
+        connected: bool,
+        device_name: Option<&str>,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        self.carplay_live = connected;
+        if connected {
+            self.fault_reason = None;
+            engine.handle_input(KodoInput::CarPlayFault(None), now_s);
+            if self.discoverable_until_ms.is_some() {
+                self.cancel_pairing(false, engine);
+            }
+            if let Some(name) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
+                engine.handle_input(
+                    KodoInput::CarPlayDeviceName(StackStr::from_str_trunc(name)),
+                    now_s,
+                );
+                let addr = self
+                    .paired_devices
+                    .iter()
+                    .find(|d| d.name == name)
+                    .map(|d| d.address.clone())
+                    .unwrap_or_else(|| format!("carplay:{name}"));
+                self.upsert_paired_device(&addr, name, true, false, now_ms);
+            } else {
+                for d in &mut self.paired_devices {
+                    d.connecting = false;
+                }
+            }
+        } else {
+            for d in &mut self.paired_devices {
+                d.connected = false;
+                d.connecting = false;
+            }
+        }
+        self.sync_devices_to_kodo(engine);
+    }
+
+    /// Set or clear a calm hardware / Wi-Fi / MFi fault reason.
+    pub fn set_fault(&mut self, reason: Option<String>, engine: &mut KodoEngine, now_s: f64) {
+        self.fault_reason = reason.filter(|s| !s.trim().is_empty());
+        let kodo_fault = self.fault_reason.as_deref().map(StackStr::from_str_trunc);
+        engine.handle_input(KodoInput::CarPlayFault(kodo_fault), now_s);
+    }
+
+    /// Non-blocking 60 Hz tick: drains backend events, enforces 120 s discoverability expiry +
+    /// WL1285Q CarPlay coex (`discoverable = off` whenever CarPlay is live, P1-3), and expires
+    /// stale unanswered 30 s SSP prompts.
+    pub fn tick(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
+        let events = self.backend.poll_events();
+        for ev in events {
+            match ev {
+                BtBackendEvent::AdapterName(name) => {
+                    if !name.trim().is_empty() {
+                        self.bt_adapter_name = name.trim().to_string();
+                        let active = self.discoverable_until_ms.is_some();
+                        let rem = self
+                            .discoverable_until_ms
+                            .map(|u| u.saturating_sub(now_ms) as f32 / 1000.0)
+                            .unwrap_or(0.0);
+                        engine.set_pairing_state(
+                            active,
+                            rem,
+                            self.pairing_expired,
+                            &self.bt_adapter_name,
+                        );
+                    }
+                }
+                BtBackendEvent::PairedDevices(devs) => {
+                    // Authoritative reconciliation from BlueZ: update/add valid MAC records and
+                    // drop stale BlueZ MAC records no longer present in the authoritative snapshot!
+                    let mut next: Vec<PairedDeviceRecord> = Vec::with_capacity(devs.len());
+                    for (addr, name) in devs {
+                        if !is_valid_bt_mac(&addr) {
+                            continue;
+                        }
+                        if let Some(existing) =
+                            self.paired_devices.iter().find(|d| d.address == addr)
+                        {
+                            let mut rec = existing.clone();
+                            rec.name = name;
+                            next.push(rec);
+                        } else {
+                            next.push(PairedDeviceRecord {
+                                address: addr,
+                                name,
+                                connected: false,
+                                connecting: false,
+                                last_seen_ms: now_ms,
+                            });
+                        }
+                    }
+                    // Preserve any live Continuity CarPlay pseudo-record (`carplay:*`) if not yet matched
+                    for rec in &self.paired_devices {
+                        if rec.address.starts_with("carplay:")
+                            && !next.iter().any(|d| d.name == rec.name)
+                        {
+                            next.push(rec.clone());
+                        }
+                    }
+                    self.paired_devices = next;
+                    self.sync_devices_to_kodo(engine);
+                }
+                BtBackendEvent::SspConfirmRequest {
+                    device_addr,
+                    device_name,
+                    passkey,
+                } => {
+                    self.inject_ssp_request(
+                        device_addr,
+                        device_name,
+                        passkey,
+                        now_ms,
+                        engine,
+                        now_s,
+                    );
+                }
+                BtBackendEvent::SspConfirmCancelled => {
+                    self.active_ssp = None;
+                    engine.handle_input(KodoInput::SspConfirmCleared, now_s);
+                }
+                BtBackendEvent::Fault(reason) => {
+                    self.set_fault(reason, engine, now_s);
+                }
+                BtBackendEvent::Notice(msg) => {
+                    engine.set_status_notice(Some(&msg));
+                }
+            }
+        }
+
+        // Enforce WL1285Q #11 coex: never leave BT discoverable while CarPlay is live (P1-3)
+        if self.carplay_live && self.discoverable_until_ms.is_some() {
+            self.cancel_pairing(false, engine);
+        }
+
+        // Authoritative 120 s discoverability expiry (#11 WL1285Q scan duty cycle!)
+        if let Some(until) = self.discoverable_until_ms {
+            if now_ms >= until {
+                self.cancel_pairing(true, engine);
+            } else {
+                let rem_s = ((until - now_ms).div_ceil(1000)) as i32;
+                if rem_s != self.last_pushed_remaining_s {
+                    self.last_pushed_remaining_s = rem_s;
+                    engine.set_pairing_state(true, rem_s as f32, false, &self.bt_adapter_name);
+                }
+            }
+        }
+
+        // Expire unanswered SSP confirmation after 30 s (fail-closed!)
+        if let Some(ref ssp) = self.active_ssp
+            && now_ms.saturating_sub(ssp.received_at_ms) >= SSP_CONFIRM_TIMEOUT_MS
+        {
+            let addr = ssp.device_addr.clone();
+            self.active_ssp = None;
+            self.backend.respond_ssp(&addr, false);
+            engine.handle_input(KodoInput::SspConfirmCleared, now_s);
+        }
+    }
+
+    fn upsert_paired_device(
+        &mut self,
+        address: &str,
+        name: &str,
+        connected: bool,
+        connecting: bool,
+        now_ms: u64,
+    ) {
+        if connected {
+            for d in &mut self.paired_devices {
+                d.connected = false;
+                d.connecting = false;
+            }
+        }
+        if let Some(pos) = self.paired_devices.iter().position(|d| d.address == address) {
+            let mut rec = self.paired_devices.remove(pos);
+            rec.name = name.to_string();
+            rec.connected = connected;
+            rec.connecting = connecting;
+            rec.last_seen_ms = now_ms;
+            self.paired_devices.insert(0, rec);
+        } else {
+            self.paired_devices.insert(
+                0,
+                PairedDeviceRecord {
+                    address: address.to_string(),
+                    name: name.to_string(),
+                    connected,
+                    connecting,
+                    last_seen_ms: now_ms,
+                },
+            );
+        }
+    }
+
+    fn sync_devices_to_kodo(&self, engine: &mut KodoEngine) {
+        let ui_list: Vec<PairedDeviceUi> = self
+            .paired_devices
+            .iter()
+            .map(|d| PairedDeviceUi::new(&d.name, d.connected, d.connecting))
+            .collect();
+        engine.set_paired_devices(&ui_list);
+    }
+}
+
+/// Strip ANSI CSI / OSC escape sequences from PTY `bluetoothctl` output and resolve terminal
+/// `\r` carriage-return readline redraws to the latest visible segment (P1-2).
+pub fn strip_ansi_escapes(s: &str) -> String {
+    let mut no_ansi = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+        } else if c != '\x01' && c != '\x02' {
+            no_ansi.push(c);
+        }
+    }
+    // P1-2: Resolve readline `\r` line resets (e.g. `[bluetooth]# \r\x1b[K[agent] Confirm passkey ...`)
+    // to the last non-empty visible segment while keeping CRLF lines (`...\r`) intact!
+    no_ansi
+        .rsplit('\r')
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Strip zero or more consecutive leading interactive `bluetoothctl` prompts (e.g.
+/// `"[bluetooth]# [bluetooth]# "` or `"[Alex's iPhone]# "`) ONLY when each bracketed token
+/// contains neither `'['` nor `']'` (P0-B anti-spoofing + P1-2 readline redraw safety!).
+/// Prevents `[NEW] Device AA:BB:CC:DD:EE:FF x]# [agent] Confirm passkey 123456 (yes/no):`
+/// from stripping across `']'` into a forged SSP confirmation!
+fn strip_leading_bt_prompt(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        let Some(rest) = trimmed.strip_prefix('[') else {
+            return trimmed;
+        };
+        let Some(end) = rest.find("]# ") else {
+            return trimmed;
+        };
+        let inside = &rest[..end];
+        if inside.contains(']') || inside.contains('[') {
+            return trimmed;
+        }
+        s = &rest[end + 3..];
+    }
+}
+
+/// Strictly parse a BlueZ `bluetoothctl` SSP numeric confirmation prompt into a 6-digit passkey
+/// (`0..=999_999`) without allowing device-name spoofing (P0-3a):
+/// - Requires exact prefix `"[agent] Confirm passkey "` (after stripping ANSI & optional leading
+///   `"[...]# "` prompt).
+/// - Requires strictly **6 contiguous ASCII digits** (`"482910"`), followed immediately by
+///   `" (yes/no)"` (with optional trailing `":"`).
+/// - Rejects `[NEW] Device ... Confirm passkey 123456 (yes/no)` and non-contiguous digit mixes!
+pub fn parse_bluetoothctl_ssp_passkey(line: &str) -> Option<u32> {
+    let clean = strip_ansi_escapes(line);
+    let body = strip_leading_bt_prompt(&clean).trim_end();
+    let rest = body.strip_prefix("[agent] Confirm passkey ")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() < 6 || !bytes[..6].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let after = &rest[6..];
+    if after != " (yes/no)" && after != " (yes/no):" {
+        return None;
+    }
+    rest[..6].parse::<u32>().ok()
+}
+
+/// Structured device lifecycle events parsed from `bluetoothctl` PTY output (P0-3b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BtDeviceEvent {
+    /// Static `devices Paired` listing: `"Device AA:BB:CC:DD:EE:FF Name"`
+    Listed { addr: String, name: String },
+    /// Live discovery / incoming pairing: `"[NEW] Device AA:BB:CC:DD:EE:FF Name"`
+    Added { addr: String, name: String },
+    /// Device removed: `"[DEL] Device AA:BB:CC:DD:EE:FF ..."`
+    Removed { addr: String },
+    /// Device renamed: `"[CHG] Device AA:BB:CC:DD:EE:FF Name: ..."` / `"Alias: ..."`
+    ChangedName { addr: String, name: String },
+    /// Device paired state changed: `"[CHG] Device AA:BB:CC:DD:EE:FF Paired: yes|no"`
+    PairedChanged { addr: String, paired: bool },
+}
+
+/// Parse structured BlueZ `bluetoothctl` device lines (`Device`, `[NEW]`, `[DEL]`, `[CHG]`) with
+/// strict 17-char hex MAC validation (P0-3b, P1-2).
+pub fn parse_bluetoothctl_device_event(line: &str) -> Option<BtDeviceEvent> {
+    let clean = strip_ansi_escapes(line);
+    let body = strip_leading_bt_prompt(&clean).trim();
+
+    if let Some(rest) = body.strip_prefix("Device ") {
+        let mut parts = rest.splitn(2, ' ');
+        let addr = parts.next()?.trim();
+        let name = parts.next()?.trim();
+        if is_valid_bt_mac(addr) && !name.is_empty() {
+            return Some(BtDeviceEvent::Listed {
+                addr: addr.to_string(),
+                name: name.to_string(),
+            });
+        }
+        return None;
+    }
+
+    if let Some(rest) = body.strip_prefix("[NEW] Device ") {
+        let mut parts = rest.splitn(2, ' ');
+        let addr = parts.next()?.trim();
+        let name = parts.next()?.trim();
+        if is_valid_bt_mac(addr) && !name.is_empty() {
+            return Some(BtDeviceEvent::Added {
+                addr: addr.to_string(),
+                name: name.to_string(),
+            });
+        }
+        return None;
+    }
+
+    if let Some(rest) = body.strip_prefix("[DEL] Device ") {
+        let addr = rest.split_whitespace().next()?;
+        if is_valid_bt_mac(addr) {
+            return Some(BtDeviceEvent::Removed {
+                addr: addr.to_string(),
+            });
+        }
+        return None;
+    }
+
+    if let Some(rest) = body.strip_prefix("[CHG] Device ") {
+        let mut parts = rest.splitn(2, ' ');
+        let addr = parts.next()?.trim();
+        let tail = parts.next()?.trim();
+        if !is_valid_bt_mac(addr) {
+            return None;
+        }
+        if let Some(val) = tail.strip_prefix("Paired:") {
+            let v = val.trim();
+            if v == "yes" {
+                return Some(BtDeviceEvent::PairedChanged {
+                    addr: addr.to_string(),
+                    paired: true,
+                });
+            } else if v == "no" {
+                return Some(BtDeviceEvent::PairedChanged {
+                    addr: addr.to_string(),
+                    paired: false,
+                });
+            }
+        } else if let Some(name) = tail
+            .strip_prefix("Alias:")
+            .or_else(|| tail.strip_prefix("Name:"))
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            return Some(BtDeviceEvent::ChangedName {
+                addr: addr.to_string(),
+                name: name.to_string(),
+            });
+        }
+    }
+
+    None
+}
+
+/// Incremental PTY byte-stream scanner (P0-2a): emits both `\n`-terminated lines AND interactive
+/// BlueZ SSP prompts (`"[agent] Confirm passkey XXXXXX (yes/no): "`) that arrive WITHOUT a
+/// trailing newline, preventing the `BufReader::read_line` deadlock!
+#[derive(Debug, Default)]
+pub struct PtyPromptScanner {
+    pending: String,
+}
+
+impl PtyPromptScanner {
+    const MAX_PENDING_BYTES: usize = 4096;
+
+    pub fn new() -> Self {
+        Self {
+            pending: String::with_capacity(256),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    pub fn feed_bytes(&mut self, chunk: &[u8]) -> Vec<String> {
+        let mut emitted = Vec::new();
+        let text = String::from_utf8_lossy(chunk);
+        self.pending.push_str(&text);
+
+        // Drain all complete '\n'-delimited lines first
+        while let Some(nl) = self.pending.find('\n') {
+            let line: String = self.pending.drain(..=nl).collect();
+            let clean = strip_ansi_escapes(&line);
+            let trimmed = clean.trim_end_matches('\n').trim();
+            if !trimmed.is_empty() {
+                emitted.push(trimmed.to_string());
+            }
+        }
+
+        // Check incomplete tail for a non-newline interactive SSP prompt (`(yes/no):`)!
+        // Require the trailing `:` so chunk boundaries splitting `(yes/no)` and `: ` never leave
+        // `: ` stranded in `self.pending` (P1-2).
+        if !self.pending.is_empty() {
+            let clean_tail = strip_ansi_escapes(&self.pending);
+            let trimmed_tail = clean_tail.trim();
+            if trimmed_tail.ends_with("(yes/no):")
+                && parse_bluetoothctl_ssp_passkey(trimmed_tail).is_some()
+            {
+                emitted.push(trimmed_tail.to_string());
+                self.pending.clear();
+            } else if self.pending.len() > Self::MAX_PENDING_BYTES {
+                // Bounded memory guard: keep only the newest 512 bytes on runaway prompt noise
+                let keep_from = self.pending.len() - 512;
+                let mut boundary = keep_from;
+                while boundary < self.pending.len() && !self.pending.is_char_boundary(boundary) {
+                    boundary += 1;
+                }
+                self.pending.drain(..boundary);
+            }
+        }
+
+        emitted
+    }
+}
+
+// ============================================================================
+// Linux Runtime Non-Blocking PTY BlueZ SSP + Safe Stock Mazda Recovery Worker
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+pub mod linux_bluez {
+    use super::*;
+    use crate::persistence::PersistRuntime;
+    use crate::reverse_gpio::DualSourceReverse;
+    use std::ffi::{CStr, CString};
+    use std::fs::File;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::{FromRawFd, RawFd};
+    use std::process::{Child, Command, ExitStatus, Output, Stdio};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(3);
+    const SKIP_ONCE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    enum WorkerCmd {
+        SetDiscoverable(bool, u16),
+        SetPairable(bool),
+        RespondSsp(bool),
+        Connect(String),
+        ClearAllPairings,
+        RetryCarPlay,
+        RebootToStock,
+    }
+
+    /// Non-blocking Linux BlueZ PTY `DisplayYesNo` SSP agent + FMVSS 111 Stock Mazda recovery worker.
+    /// Guarantees ZERO subprocess spawning or blocking I/O on the 60 Hz compositor thread!
+    pub struct LinuxBluezBackend {
+        cmd_tx: SyncSender<WorkerCmd>,
+        ev_rx: Receiver<BtBackendEvent>,
+    }
+
+    impl LinuxBluezBackend {
+        pub fn spawn(
+            reverse_guard: Arc<DualSourceReverse>,
+            persist_rt: Arc<PersistRuntime>,
+        ) -> Self {
+            let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerCmd>(32);
+            let (ev_tx, ev_rx) = mpsc::sync_channel::<BtBackendEvent>(32);
+
+            thread::spawn(move || {
+                // Note (#27): `/run/greenlight/wifi-psk` and `GL_DATA` PSK persistence are owned
+                // exclusively by `PersistRuntime::EnsureWifiPsk` + `/init` (`greenlight-persist
+                // wifi-psk` under `.wifi-psk.lock`), so this worker never writes PSK files!
+                run_bluez_worker(cmd_rx, ev_tx, reverse_guard, persist_rt);
+            });
+
+            Self { cmd_tx, ev_rx }
+        }
+    }
+
+    impl BluetoothBackend for LinuxBluezBackend {
+        fn set_discoverable(&mut self, enabled: bool, timeout_s: u16) {
+            let _ = self
+                .cmd_tx
+                .try_send(WorkerCmd::SetDiscoverable(enabled, timeout_s));
+        }
+
+        fn set_pairable(&mut self, enabled: bool) {
+            let _ = self.cmd_tx.try_send(WorkerCmd::SetPairable(enabled));
+        }
+
+        fn respond_ssp(&mut self, _device_addr: &str, accepted: bool) {
+            let _ = self.cmd_tx.try_send(WorkerCmd::RespondSsp(accepted));
+        }
+
+        fn connect_device(&mut self, device_addr: &str) {
+            if is_valid_bt_mac(device_addr) {
+                let _ = self
+                    .cmd_tx
+                    .try_send(WorkerCmd::Connect(device_addr.to_string()));
+            }
+        }
+
+        fn clear_all_pairings(&mut self) {
+            let _ = self.cmd_tx.try_send(WorkerCmd::ClearAllPairings);
+        }
+
+        fn retry_carplay(&mut self) {
+            let _ = self.cmd_tx.try_send(WorkerCmd::RetryCarPlay);
+        }
+
+        fn request_reboot_to_stock(&mut self) {
+            let _ = self.cmd_tx.try_send(WorkerCmd::RebootToStock);
+        }
+
+        fn poll_events(&mut self) -> Vec<BtBackendEvent> {
+            let mut out = Vec::new();
+            while let Ok(ev) = self.ev_rx.try_recv() {
+                out.push(ev);
+            }
+            out
+        }
+    }
+
+    fn find_binary(candidates: &[&str]) -> Option<String> {
+        for &path in candidates {
+            if Path::new(path).exists() {
+                return Some(path.to_string());
+            }
+        }
+        None
+    }
+
+    /// Run a subprocess with a strict wall-clock timeout; kills + reaps on expiry so the worker
+    /// thread NEVER hangs or leaks zombies (P1-2).
+    fn run_status_with_timeout(
+        cmd: &mut Command,
+        timeout: Duration,
+    ) -> Result<ExitStatus, String> {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => return Ok(st),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("subprocess timed out".to_string());
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("try_wait failed: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Run a subprocess capturing stdout with a bounded timeout (P1-2).
+    fn run_output_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, String> {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        let stdout_pipe = child.stdout.take();
+        let reader_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_pipe {
+                let mut tmp = [0u8; 512];
+                while buf.len() < 65_536 {
+                    match out.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = reader_handle.join();
+                        return Err("subprocess timed out".to_string());
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return Err(format!("try_wait failed: {e}"));
+                }
+            }
+        };
+        let stdout = reader_handle.join().unwrap_or_default();
+        Ok(Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        })
+    }
+
+    /// Locate a removable `/dev/sd[a-z][0-9]+` FAT32/FAT16 `CMUBOOT` partition using pure-Rust
+    /// 512-byte BPB sector inspection (ZERO `blkid` dependency, matching `lib-runtime.sh:363-381`,
+    /// never touching internal `mmcblk*`/`mtd*`/`ecspi1`/`gpmi`/`usdhc3`/`usdhc4`, P0-A).
+    fn find_cmuboot_removable_device() -> Option<String> {
+        let mut candidates: Vec<String> = Vec::new();
+        let entries = std::fs::read_dir("/dev").ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let dev = format!("/dev/{name_str}");
+            if is_safe_removable_vfat_device(&dev, "vfat") {
+                candidates.push(dev);
+            }
+        }
+        candidates.sort();
+
+        for dev in candidates {
+            if !is_removable_sd_block(&dev) {
+                continue;
+            }
+            let Ok(mut f) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&dev)
+            else {
+                continue;
+            };
+            let mut sector = [0u8; 512];
+            if f.read_exact(&mut sector).is_ok()
+                && parse_fat_bpb_volume_label(&sector).as_deref() == Some("CMUBOOT")
+            {
+                return Some(dev);
+            }
+        }
+        None
+    }
+
+    fn is_removable_sd_block(dev: &str) -> bool {
+        let Some(name) = dev.strip_prefix("/dev/") else {
+            return false;
+        };
+        let base: String = name.chars().take_while(|c| !c.is_ascii_digit()).collect();
+        if !base.starts_with("sd") || base.len() < 3 {
+            return false;
+        }
+        let rem_txt = std::fs::read_to_string(format!("/sys/block/{base}/removable")).ok();
+        let realpath = std::fs::canonicalize(format!("/sys/block/{base}"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        is_safe_removable_sd_sysfs(rem_txt.as_deref(), realpath.as_deref())
+    }
+
+    /// Execute safe 1-tap Reboot to Stock Mazda (P0-1, P0-A):
+    /// 1. Direct FMVSS 111 `DualSourceReverse` interlock check (refuses reboot while Reverse is engaged!).
+    /// 2. Verify/mount removable FAT32 `CMUBOOT` RW at `boot_dir` via pure-Rust BPB scan (zero `blkid`)
+    ///    and hardened mount flags (`rw,noatime,sync,nosuid,nodev,noexec`), verifying `cmu-boot.toml`!
+    /// 3. Run `greenlight-boot skip-once --boot-dir <boot_dir>` (bounded 5 s timeout).
+    /// 4. `sync()` + remount RO + `umount` (if we mounted) — aborts reboot on any failure!
+    /// 5. Run `greenlight-persist quiesce` if installed (flushes & RO-remounts `GL_DATA`).
+    /// 6. Final `sync()` + final FMVSS 111 `DualSourceReverse` check -> clean reboot (SysV or BusyBox).
+    fn execute_reboot_to_stock(
+        ev_tx: &SyncSender<BtBackendEvent>,
+        reverse_guard: &Arc<DualSourceReverse>,
+        persist_rt: &Arc<PersistRuntime>,
+    ) {
+        if reverse_guard.is_effective_reverse() {
+            eprintln!("GREENLIGHT_REBOOT_STOCK_BLOCKED: FMVSS 111 Reverse gear engaged");
+            let _ = ev_tx.try_send(BtBackendEvent::Notice(
+                "Cannot Reboot While in Reverse".to_string(),
+            ));
+            return;
+        }
+
+        let boot_bin = find_binary(&[
+            "/bin/greenlight-boot",
+            "/usr/bin/greenlight-boot",
+            "/sbin/greenlight-boot",
+            "/usr/local/bin/greenlight-boot",
+        ]);
+        let Some(bin) = boot_bin else {
+            eprintln!("GREENLIGHT_REBOOT_STOCK_UNAVAILABLE: greenlight-boot not installed");
+            let _ = ev_tx.try_send(BtBackendEvent::Notice(
+                "Stock Mazda Boot Unavailable".to_string(),
+            ));
+            return;
+        };
+
+        let mount_bin = find_binary(&["/bin/mount", "/sbin/mount", "/usr/bin/mount"]);
+        let umount_bin = find_binary(&["/bin/umount", "/sbin/umount", "/usr/bin/umount"]);
+        let (Some(mount_bin), Some(umount_bin)) = (mount_bin, umount_bin) else {
+            eprintln!("GREENLIGHT_REBOOT_STOCK_ERR: mount/umount missing");
+            let _ = ev_tx.try_send(BtBackendEvent::Notice(
+                "Stock Mazda Boot Unavailable".to_string(),
+            ));
+            return;
+        };
+
+        let boot_dir = std::env::var("GREENLIGHT_BOOT_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/mnt/cmuboot".to_string());
+
+        let proc_mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        let mut we_mounted = false;
+        let mut remounted_rw = false;
+
+        if let Some((dev, fstype, is_ro)) = parse_proc_mounts_entry(&proc_mounts, &boot_dir) {
+            if !is_safe_removable_vfat_device(&dev, &fstype) {
+                eprintln!(
+                    "GREENLIGHT_REBOOT_STOCK_REFUSED: {boot_dir} mounted on non-removable/non-vfat {dev} ({fstype})"
+                );
+                let _ = ev_tx.try_send(BtBackendEvent::Notice(
+                    "Stock Mazda Boot Unavailable".to_string(),
+                ));
+                return;
+            }
+            if is_ro {
+                let ok = run_status_with_timeout(
+                    Command::new(&mount_bin).args(["-o", "remount,rw", &boot_dir]),
+                    SUBPROCESS_TIMEOUT,
+                )
+                .map(|s| s.success())
+                .unwrap_or(false);
+                if !ok {
+                    eprintln!("GREENLIGHT_REBOOT_STOCK_ERR: remount RW failed for {boot_dir}");
+                    let _ = ev_tx.try_send(BtBackendEvent::Notice(
+                        "Stock Mazda Boot Unavailable".to_string(),
+                    ));
+                    return;
+                }
+                remounted_rw = true;
+            }
+        } else {
+            // Issue #26 settle-boot.sh unmounts /mnt/cmuboot after boot: locate & mount removable FAT32 CMUBOOT!
+            let Some(dev) = find_cmuboot_removable_device() else {
+                eprintln!("GREENLIGHT_REBOOT_STOCK_ERR: removable FAT32 CMUBOOT not found");
+                let _ = ev_tx.try_send(BtBackendEvent::Notice(
+                    "Stock Mazda Boot Unavailable".to_string(),
+                ));
+                return;
+            };
+            let _ = std::fs::create_dir_all(&boot_dir);
+            // P2-2: Hardened FAT32 mount flags matching settle-boot.sh:134
+            let ok = run_status_with_timeout(
+                Command::new(&mount_bin).args([
+                    "-t",
+                    "vfat",
+                    "-o",
+                    "rw,noatime,sync,nosuid,nodev,noexec",
+                    &dev,
+                    &boot_dir,
+                ]),
+                SUBPROCESS_TIMEOUT,
+            )
+            .map(|s| s.success())
+            .unwrap_or(false);
+            if !ok {
+                eprintln!("GREENLIGHT_REBOOT_STOCK_ERR: mount {dev} -> {boot_dir} failed");
+                let _ = ev_tx.try_send(BtBackendEvent::Notice(
+                    "Stock Mazda Boot Unavailable".to_string(),
+                ));
+                return;
+            }
+            we_mounted = true;
+        }
+
+        // P0-A: Verify cmu-boot.toml is a regular file on the mounted CMUBOOT partition before arming skip-once!
+        let toml_path = Path::new(&boot_dir).join("cmu-boot.toml");
+        let toml_ok = std::fs::symlink_metadata(&toml_path)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+
+        // Run greenlight-boot skip-once --boot-dir <boot_dir> only if cmu-boot.toml is verified
+        let skip_ok = if toml_ok {
+            println!("GREENLIGHT_REBOOT_STOCK: invoking {bin} skip-once --boot-dir {boot_dir}");
+            run_status_with_timeout(
+                Command::new(&bin).args(["skip-once", "--boot-dir", &boot_dir]),
+                SKIP_ONCE_TIMEOUT,
+            )
+            .map(|s| s.success())
+            .unwrap_or(false)
+        } else {
+            eprintln!(
+                "GREENLIGHT_REBOOT_STOCK_ERR: {} missing or not a regular file",
+                toml_path.display()
+            );
+            false
+        };
+
+        // Flush & restore CMUBOOT RO / unmount unconditionally before checking skip_ok
+        unsafe {
+            libc::sync();
+        }
+        let restore_ok = if we_mounted {
+            let _ = run_status_with_timeout(
+                Command::new(&mount_bin).args(["-o", "remount,ro", &boot_dir]),
+                SUBPROCESS_TIMEOUT,
+            );
+            run_status_with_timeout(Command::new(&umount_bin).arg(&boot_dir), SUBPROCESS_TIMEOUT)
+                .map(|s| s.success())
+                .unwrap_or(false)
+        } else if remounted_rw {
+            run_status_with_timeout(
+                Command::new(&mount_bin).args(["-o", "remount,ro", &boot_dir]),
+                SUBPROCESS_TIMEOUT,
+            )
+            .map(|s| s.success())
+            .unwrap_or(false)
+        } else {
+            true
+        };
+
+        if !skip_ok || !restore_ok {
+            eprintln!(
+                "GREENLIGHT_REBOOT_STOCK_ERR: skip_ok={skip_ok} restore_ok={restore_ok} — aborting reboot"
+            );
+            let _ = ev_tx.try_send(BtBackendEvent::Notice(
+                "Stock Mazda Boot Unavailable".to_string(),
+            ));
+            return;
+        }
+
+        // Issue #27: Flush & read-only quiesce live in-process PersistRuntime cleanly before reboot!
+        let we_quiesced = persist_rt.trigger_acc_off_quiesce();
+        let quiesce_deadline = Instant::now() + Duration::from_secs(2);
+        while !persist_rt.is_quiesce_idle() && Instant::now() < quiesce_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Also invoke standalone greenlight-persist quiesce CLI if installed (idempotent RO safety)
+        if let Some(persist_bin) = find_binary(&[
+            "/bin/greenlight-persist",
+            "/usr/bin/greenlight-persist",
+            "/usr/local/bin/greenlight-persist",
+        ]) {
+            println!("GREENLIGHT_REBOOT_STOCK: quiescing GL_DATA via {persist_bin}");
+            let _ = run_status_with_timeout(
+                Command::new(&persist_bin).arg("quiesce"),
+                SUBPROCESS_TIMEOUT,
+            );
+        }
+
+        unsafe {
+            libc::sync();
+        }
+
+        // Final FMVSS 111 DualSourceReverse interlock right before kernel reboot (P0-A)!
+        // If Reverse engaged right before reboot, resume PersistRuntime RW before aborting!
+        if reverse_guard.is_effective_reverse() {
+            if we_quiesced {
+                let _ = persist_rt.trigger_acc_on_resume();
+            }
+            eprintln!("GREENLIGHT_REBOOT_STOCK_BLOCKED: Reverse engaged prior to reboot");
+            let _ = ev_tx.try_send(BtBackendEvent::Notice(
+                "Cannot Reboot While in Reverse".to_string(),
+            ));
+            return;
+        }
+
+        println!("GREENLIGHT_REBOOT_STOCK: skip-once armed & quiesced -> rebooting to Stock Mazda");
+        // Try standard reboot paths (including BusyBox `/bin/reboot`), then `-f`, then `RB_AUTOBOOT`
+        // so reboot works even under BusyBox `/init` where PID 1 is `/bin/sh`!
+        if let Some(rb) = find_binary(&["/sbin/reboot", "/bin/reboot", "/usr/sbin/reboot"]) {
+            let _ = run_status_with_timeout(&mut Command::new(&rb), Duration::from_secs(2));
+            let _ = run_status_with_timeout(
+                Command::new(&rb).arg("-f"),
+                Duration::from_secs(2),
+            );
+        }
+        unsafe {
+            libc::sync();
+            libc::reboot(libc::RB_AUTOBOOT);
+        }
+    }
+
+    /// Spawn `bluetoothctl` attached to a POSIX 98 PTY (echo disabled, master `O_NONBLOCK`) so
+    /// glibc flushes interactive SSP prompts immediately with ZERO trailing newline deadlock (P0-2).
+    fn spawn_bluetoothctl_pty(bt_bin: &str) -> Result<(Child, File), String> {
+        let master_fd: RawFd =
+            unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if master_fd < 0 {
+            return Err(format!("posix_openpt failed: {}", std::io::Error::last_os_error()));
+        }
+        // Wrap immediately so any early error closes master_fd cleanly
+        let master_file = unsafe { File::from_raw_fd(master_fd) };
+
+        if unsafe { libc::grantpt(master_fd) } != 0 || unsafe { libc::unlockpt(master_fd) } != 0 {
+            return Err(format!("grantpt/unlockpt failed: {}", std::io::Error::last_os_error()));
+        }
+
+        let mut name_buf = [0 as libc::c_char; 128];
+        if unsafe { libc::ptsname_r(master_fd, name_buf.as_mut_ptr(), name_buf.len()) } != 0 {
+            return Err(format!("ptsname_r failed: {}", std::io::Error::last_os_error()));
+        }
+        let slave_cstr = unsafe { CStr::from_ptr(name_buf.as_ptr()) };
+        let slave_path = CString::new(slave_cstr.to_bytes())
+            .map_err(|_| "invalid PTY slave path".to_string())?;
+
+        // P2-1: Open PTY slave with O_CLOEXEC so concurrent Command::spawn calls cannot inherit it
+        let slave_fd: RawFd = unsafe {
+            libc::open(
+                slave_path.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            )
+        };
+        if slave_fd < 0 {
+            return Err(format!("open PTY slave failed: {}", std::io::Error::last_os_error()));
+        }
+        let slave_file = unsafe { File::from_raw_fd(slave_fd) };
+
+        // Disable PTY echo so commands written to master never loop back into stdout parser
+        unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(slave_fd, &mut term) == 0 {
+                term.c_lflag &= !(libc::ECHO | libc::ECHOE | libc::ECHOK | libc::ECHONL);
+                let _ = libc::tcsetattr(slave_fd, libc::TCSANOW, &term);
+            }
+            let flags = libc::fcntl(master_fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+
+        let slave_out = slave_file
+            .try_clone()
+            .map_err(|e| format!("clone PTY slave stdout failed: {e}"))?;
+        let child = Command::new(bt_bin)
+            .stdin(Stdio::from(slave_file))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn {bt_bin} failed: {e}"))?;
+
+        Ok((child, master_file))
+    }
+
+    fn dbus_system_bus_ready() -> bool {
+        Path::new("/run/dbus/system_bus_socket").exists()
+            || Path::new("/var/run/dbus/system_bus_socket").exists()
+    }
+
+    struct BluezSession {
+        child: Child,
+        pty: File,
+        scanner: PtyPromptScanner,
+    }
+
+    impl BluezSession {
+        fn write_cmd(&mut self, line: &str) -> bool {
+            self.pty.write_all(line.as_bytes()).is_ok()
+                && self.pty.write_all(b"\n").is_ok()
+                && self.pty.flush().is_ok()
+        }
+
+        fn close_and_reap(mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn run_bluez_worker(
+        cmd_rx: Receiver<WorkerCmd>,
+        ev_tx: SyncSender<BtBackendEvent>,
+        reverse_guard: Arc<DualSourceReverse>,
+        persist_rt: Arc<PersistRuntime>,
+    ) {
+        let mut session: Option<BluezSession> = None;
+        let mut next_spawn_at = Instant::now();
+        let mut backoff_s = 1u64;
+
+        let mut last_dev_addr = String::new();
+        let mut last_dev_name = String::from("iPhone");
+        let mut paired_accum: Vec<(String, String)> = Vec::new();
+        let mut last_emitted_paired: Vec<(String, String)> = Vec::new();
+
+        let ensure_session = |session: &mut Option<BluezSession>,
+                              next_spawn_at: &mut Instant,
+                              backoff_s: &mut u64| {
+            // Reap exited child immediately so we NEVER leak zombies (P0-2)
+            if let Some(ref mut s) = *session {
+                match s.child.try_wait() {
+                    Ok(Some(_)) | Err(_) => {
+                        *session = None;
+                        *next_spawn_at = Instant::now() + Duration::from_secs(*backoff_s);
+                        *backoff_s = (*backoff_s * 2).min(5);
+                    }
+                    Ok(None) => return,
+                }
+            }
+            if Instant::now() < *next_spawn_at {
+                return;
+            }
+            let Some(bt_bin) = find_binary(&[
+                "/usr/bin/bluetoothctl",
+                "/bin/bluetoothctl",
+                "/usr/sbin/bluetoothctl",
+            ]) else {
+                // T=0 boot race before GL_SYS_A overlay mounts: retry cleanly with backoff!
+                *next_spawn_at = Instant::now() + Duration::from_secs(*backoff_s);
+                *backoff_s = (*backoff_s * 2).min(5);
+                return;
+            };
+            if !dbus_system_bus_ready() {
+                *next_spawn_at = Instant::now() + Duration::from_secs(*backoff_s);
+                *backoff_s = (*backoff_s * 2).min(5);
+                return;
+            }
+            match spawn_bluetoothctl_pty(&bt_bin) {
+                Ok((child, pty)) => {
+                    let mut s = BluezSession {
+                        child,
+                        pty,
+                        scanner: PtyPromptScanner::new(),
+                    };
+                    let _ = s.write_cmd("agent DisplayYesNo");
+                    let _ = s.write_cmd("default-agent");
+                    let _ = s.write_cmd("discoverable off");
+                    let _ = s.write_cmd("pairable off");
+                    let _ = s.write_cmd("show");
+                    let _ = s.write_cmd("devices Paired");
+                    *session = Some(s);
+                    *backoff_s = 1;
+                }
+                Err(e) => {
+                    eprintln!("GREENLIGHT_BLUEZ_PTY_WARN: {e}");
+                    *next_spawn_at = Instant::now() + Duration::from_secs(*backoff_s);
+                    *backoff_s = (*backoff_s * 2).min(5);
+                }
+            }
+        };
+
+        let mut raw_buf = [0u8; 512];
+        loop {
+            ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s);
+
+            // Drain non-blocking PTY output & scan incrementally for SSP prompts (P0-2, P0-3)
+            let mut pty_broken = false;
+            if let Some(ref mut s) = session {
+                for _ in 0..16 {
+                    match s.pty.read(&mut raw_buf) {
+                        Ok(0) => {
+                            pty_broken = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            for line in s.scanner.feed_bytes(&raw_buf[..n]) {
+                                if let Some(passkey) = parse_bluetoothctl_ssp_passkey(&line) {
+                                    let _ = ev_tx.try_send(BtBackendEvent::SspConfirmRequest {
+                                        device_addr: last_dev_addr.clone(),
+                                        device_name: last_dev_name.clone(),
+                                        passkey,
+                                    });
+                                } else if line.contains("AuthenticationCanceled")
+                                    || line.contains("RequestCanceled")
+                                    || line.contains("[agent] Cancel")
+                                {
+                                    let _ = ev_tx.try_send(BtBackendEvent::SspConfirmCancelled);
+                                } else if let Some(dev_ev) = parse_bluetoothctl_device_event(&line) {
+                                    match dev_ev {
+                                        BtDeviceEvent::Listed { addr, name } => {
+                                            last_dev_addr = addr.clone();
+                                            last_dev_name = name.clone();
+                                            if let Some(slot) =
+                                                paired_accum.iter_mut().find(|(a, _)| a == &addr)
+                                            {
+                                                slot.1 = name;
+                                            } else {
+                                                paired_accum.push((addr, name));
+                                            }
+                                        }
+                                        BtDeviceEvent::Added { addr, name } => {
+                                            last_dev_addr = addr;
+                                            last_dev_name = name;
+                                        }
+                                        BtDeviceEvent::ChangedName { addr, name } => {
+                                            if last_dev_addr == addr {
+                                                last_dev_name = name.clone();
+                                            }
+                                            if let Some(slot) =
+                                                paired_accum.iter_mut().find(|(a, _)| a == &addr)
+                                            {
+                                                slot.1 = name;
+                                            }
+                                        }
+                                        BtDeviceEvent::PairedChanged { addr, paired } => {
+                                            if paired {
+                                                let name = if last_dev_addr == addr
+                                                    && !last_dev_name.is_empty()
+                                                {
+                                                    last_dev_name.clone()
+                                                } else {
+                                                    "iPhone".to_string()
+                                                };
+                                                if !paired_accum.iter().any(|(a, _)| a == &addr) {
+                                                    paired_accum.push((addr, name));
+                                                }
+                                            } else {
+                                                paired_accum.retain(|(a, _)| a != &addr);
+                                            }
+                                        }
+                                        BtDeviceEvent::Removed { addr } => {
+                                            paired_accum.retain(|(a, _)| a != &addr);
+                                            if last_dev_addr == addr {
+                                                last_dev_addr.clear();
+                                                last_dev_name = "iPhone".to_string();
+                                            }
+                                        }
+                                    }
+                                    // Only emit PairedDevices when the list actually changes (P0-3c),
+                                    // and notify PersistRuntime so bluez.vault stays in lockstep (#27)!
+                                    if paired_accum != last_emitted_paired {
+                                        last_emitted_paired = paired_accum.clone();
+                                        persist_rt.on_bluetooth_bond_change(last_emitted_paired.len());
+                                        let _ = ev_tx.try_send(BtBackendEvent::PairedDevices(
+                                            last_emitted_paired.clone(),
+                                        ));
+                                    }
+                                } else if let Some(alias) =
+                                    strip_leading_bt_prompt(&line).strip_prefix("Alias:")
+                                {
+                                    let alias = alias.trim();
+                                    if !alias.is_empty() {
+                                        let _ = ev_tx.try_send(BtBackendEvent::AdapterName(
+                                            alias.to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            pty_broken = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if pty_broken
+                && let Some(old) = session.take()
+            {
+                old.close_and_reap();
+                next_spawn_at = Instant::now() + Duration::from_secs(backoff_s);
+                backoff_s = (backoff_s * 2).min(5);
+            }
+
+            // Wait up to 25 ms for next command (keeps PTY prompt latency <= 25 ms at ~0% CPU)
+            match cmd_rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(cmd) => match cmd {
+                    WorkerCmd::SetDiscoverable(enabled, timeout_s) => {
+                        if enabled && session.is_none() {
+                            next_spawn_at = Instant::now();
+                            ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s);
+                        }
+                        if let Some(ref mut s) = session {
+                            let ok = if enabled {
+                                // P1-3: Assert pairable on alongside discoverable on so respawned
+                                // sessions never end up discoverable but non-pairable!
+                                s.write_cmd("pairable on")
+                                    && s.write_cmd(&format!("discoverable-timeout {timeout_s}"))
+                                    && s.write_cmd("discoverable on")
+                            } else {
+                                s.write_cmd("discoverable off")
+                            };
+                            if !ok && let Some(old) = session.take() {
+                                old.close_and_reap();
+                            }
+                        }
+                    }
+                    WorkerCmd::SetPairable(enabled) => {
+                        // P1-3: Ensure session is spawned/respawned before pairable on!
+                        if enabled && session.is_none() {
+                            next_spawn_at = Instant::now();
+                            ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s);
+                        }
+                        if let Some(ref mut s) = session {
+                            let ok =
+                                s.write_cmd(if enabled { "pairable on" } else { "pairable off" });
+                            if !ok && let Some(old) = session.take() {
+                                old.close_and_reap();
+                            }
+                        }
+                    }
+                    WorkerCmd::RespondSsp(accepted) => {
+                        if let Some(ref mut s) = session {
+                            let ok = s.write_cmd(if accepted { "yes" } else { "no" });
+                            if !ok && let Some(old) = session.take() {
+                                old.close_and_reap();
+                            }
+                        }
+                    }
+                    WorkerCmd::Connect(addr) => {
+                        // P1-2: Strict 17-char hex MAC validation prevents stdin injection!
+                        if is_valid_bt_mac(&addr) {
+                            if session.is_none() {
+                                next_spawn_at = Instant::now();
+                                ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s);
+                            }
+                            if let Some(ref mut s) = session
+                                && !s.write_cmd(&format!("connect {addr}"))
+                                && let Some(old) = session.take()
+                            {
+                                old.close_and_reap();
+                            }
+                        }
+                    }
+                    WorkerCmd::ClearAllPairings => {
+                        // P0-3c: Clear paired_accum immediately so deleted devices NEVER resurrect!
+                        paired_accum.clear();
+                        last_emitted_paired.clear();
+                        last_dev_addr.clear();
+                        last_dev_name = "iPhone".to_string();
+                        if let Some(ref mut s) = session {
+                            s.scanner.clear();
+                            let _ = s.write_cmd("discoverable off");
+                            let _ = s.write_cmd("pairable off");
+                        }
+                        if let Some(bt_bin) = find_binary(&[
+                            "/usr/bin/bluetoothctl",
+                            "/bin/bluetoothctl",
+                            "/usr/sbin/bluetoothctl",
+                        ]) && let Ok(out) = run_output_with_timeout(
+                            Command::new(&bt_bin).args(["devices", "Paired"]),
+                            SUBPROCESS_TIMEOUT,
+                        ) {
+                            let text = String::from_utf8_lossy(&out.stdout);
+                            for line in text.lines() {
+                                if let Some(BtDeviceEvent::Listed { addr, .. }) =
+                                    parse_bluetoothctl_device_event(line)
+                                {
+                                    let _ = run_status_with_timeout(
+                                        Command::new(&bt_bin).args(["remove", &addr]),
+                                        SUBPROCESS_TIMEOUT,
+                                    );
+                                }
+                            }
+                        }
+                        // P1-1 & P1-2: Clear real runtime CarPlay dirs safely without following symlinks,
+                        // remove any legacy `last_paired_iphone_mac` breadcrumb, then delegate
+                        // `carplay_pairings.glp*` + `vaults/*.vault*` clearing SOLELY to `PersistRuntime`
+                        // AFTER runtime dirs & BT bonds are gone (single-writer on `GL_DATA`, zero
+                        // resurrection, strictly preserving `settings.glp*` & `wifi_psk`!).
+                        for dir in [
+                            "/var/lib/greenlight/carplay",
+                            "/run/greenlight/pairings",
+                            "/var/lib/greenlight-carplay",
+                        ] {
+                            let _ = clear_dir_contents_nofollow(Path::new(dir));
+                        }
+                        if let Some(persist_dir) = detect_persistent_data_dir() {
+                            clear_legacy_paired_mac_nofollow(&persist_dir);
+                        }
+                        persist_rt.clear_all_carplay_pairings();
+                        persist_rt.on_bluetooth_bond_change(0);
+                        let _ = ev_tx.try_send(BtBackendEvent::PairedDevices(Vec::new()));
+                        let _ = ev_tx.try_send(BtBackendEvent::Notice(
+                            "All Pairings Cleared".to_string(),
+                        ));
+                    }
+                    WorkerCmd::RetryCarPlay => {
+                        println!("GREENLIGHT_CARPLAY_RETRY_REQUESTED");
+                    }
+                    WorkerCmd::RebootToStock => {
+                        execute_reboot_to_stock(&ev_tx, &reverse_guard, &persist_rt);
+                    }
+                },
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        if let Some(s) = session {
+            s.close_and_reap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timezone_clock_omits_pre_2020_and_overflow_and_formats_us_dst_accurately() {
+        let cold = format_local_clock_and_date(0, TimezoneChoice::Central);
+        assert!(!cold.valid);
+        assert!(cold.date_label.is_empty());
+
+        let pre_2020 = format_local_clock_and_date(MIN_VALID_UNIX_SECS - 1, TimezoneChoice::Eastern);
+        assert!(!pre_2020.valid);
+
+        // P2-3: extreme/malformed future timestamps fail closed without overflow
+        let absurd = format_local_clock_and_date(i64::MAX, TimezoneChoice::Central);
+        assert!(!absurd.valid);
+
+        // 2026-12-05 15:41:00 UTC (Winter: Central = UTC-6 -> 09:41 SAT · DEC 5)
+        let dec5_2026_utc = days_from_civil(2026, 12, 5) * 86_400 + 15 * 3600 + 41 * 60;
+        let cst = format_local_clock_and_date(dec5_2026_utc, TimezoneChoice::Central);
+        assert!(cst.valid);
+        assert_eq!(cst.hour_24, 9);
+        assert_eq!(cst.minute, 41);
+        assert_eq!(cst.date_label, "SAT · DEC 5");
+
+        let est = format_local_clock_and_date(dec5_2026_utc, TimezoneChoice::Eastern);
+        assert_eq!(est.hour_24, 10);
+
+        let utc = format_local_clock_and_date(dec5_2026_utc, TimezoneChoice::Utc);
+        assert_eq!(utc.hour_24, 15);
+
+        // 2026-07-04 18:30:00 UTC (Summer US DST: Central CDT = UTC-5 -> 13:30 SAT · JUL 4)
+        let jul4_2026_utc = days_from_civil(2026, 7, 4) * 86_400 + 18 * 3600 + 30 * 60;
+        let cdt = format_local_clock_and_date(jul4_2026_utc, TimezoneChoice::Central);
+        assert!(cdt.valid);
+        assert_eq!(cdt.hour_24, 13);
+        assert_eq!(cdt.minute, 30);
+        assert_eq!(cdt.date_label, "SAT · JUL 4");
+    }
+
+    #[test]
+    fn p1_1_unbiased_rejection_sampling_fail_closed_and_atomic_secret_file() {
+        // Rejection sampling skips >= 228 bytes cleanly without modulo bias
+        let mut entropy = vec![228u8, 255, 229, 240];
+        entropy.extend_from_slice(&[0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        let pass = generate_wpa2_passphrase_from_reader(&entropy[..]).unwrap();
+        assert_eq!(pass.len(), 16);
+        assert_eq!(pass, "ABCDEFGHJKLMNPQR");
+
+        // Fail-closed when entropy stream is empty (zero predictable LCG fallback!)
+        assert!(generate_wpa2_passphrase_from_reader(&[][..]).is_err());
+
+        // Atomic 0600 secret file write + legacy "greenlight2026" rotation + symlink refusal
+        let base = std::env::temp_dir().join(format!("gl_wpa2_p11_{}", std::process::id()));
+        let persist_dir = base.join("persist");
+        let runtime_file = base.join("run/wifi-psk");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&persist_dir).unwrap();
+
+        std::fs::write(
+            persist_dir.join(PERSISTENT_WPA2_PASSPHRASE_FILENAME),
+            "greenlight2026\n",
+        )
+        .unwrap();
+        let p1 = ensure_per_car_wpa2_passphrase(Some(&persist_dir), &runtime_file).unwrap();
+        assert_eq!(p1.len(), 16);
+        assert_ne!(p1, LEGACY_FORBIDDEN_WPA2_PASSPHRASE);
+        assert!(persist_dir.join(PERSISTENT_WPA2_PASSPHRASE_FILENAME).is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&runtime_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let p2 = ensure_per_car_wpa2_passphrase(Some(&persist_dir), &runtime_file).unwrap();
+        assert_eq!(p1, p2);
+
+        // Symlink destination must be rejected
+        #[cfg(unix)]
+        {
+            let sym = base.join("run/symlink-psk");
+            std::os::unix::fs::symlink(&runtime_file, &sym).unwrap();
+            assert!(write_secret_file(&sym, "AbCdEfGhJkMnPq23").is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p0_2_p0_3_strict_ssp_parser_anti_spoofing_pty_scanner_and_device_events() {
+        // Valid BlueZ prompts (with or without leading prompt / ANSI codes / trailing colon)
+        assert_eq!(
+            parse_bluetoothctl_ssp_passkey("[agent] Confirm passkey 482910 (yes/no):"),
+            Some(482_910)
+        );
+        assert_eq!(
+            parse_bluetoothctl_ssp_passkey("\x1b[0;94m[bluetooth]# \x1b[0m[agent] Confirm passkey 007042 (yes/no)"),
+            Some(7_042)
+        );
+
+        // P0-3a & P0-B Anti-spoofing: malicious BT device name (including `x]# ` bracket injection!)
+        // or non-contiguous digits MUST be rejected!
+        assert_eq!(
+            parse_bluetoothctl_ssp_passkey(
+                "[NEW] Device AA:BB:CC:DD:EE:FF Confirm passkey 123456 (yes/no):"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_bluetoothctl_ssp_passkey(
+                "[NEW] Device AA:BB:CC:DD:EE:FF x]# [agent] Confirm passkey 123456 (yes/no):"
+            ),
+            None,
+            "P0-B: device name containing ']# ' MUST NOT forge an SSP prompt!"
+        );
+        assert_eq!(
+            parse_bluetoothctl_ssp_passkey(
+                "[a[b]# [agent] Confirm passkey 123456 (yes/no):"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_bluetoothctl_ssp_passkey("Confirm passkey 482910 (yes/no):"),
+            None
+        );
+        assert_eq!(
+            parse_bluetoothctl_ssp_passkey("[agent] Confirm passkey a1b2c3d4e5f6 (yes/no):"),
+            None
+        );
+        assert_eq!(
+            parse_bluetoothctl_ssp_passkey("[agent] Confirm passkey 482910 extra"),
+            None
+        );
+
+        // P1-2: Repeated `[bluetooth]# ` prompts & `\r\x1b[K` readline redraws MUST parse cleanly!
+        assert_eq!(
+            parse_bluetoothctl_ssp_passkey(
+                "[bluetooth]# [bluetooth]# [agent] Confirm passkey 654321 (yes/no):"
+            ),
+            Some(654_321)
+        );
+        assert_eq!(
+            parse_bluetoothctl_ssp_passkey(
+                "[bluetooth]# \r\x1b[K[bluetooth]# \r\x1b[K[agent] Confirm passkey 012345 (yes/no): "
+            ),
+            Some(12_345)
+        );
+
+        // P0-2a & P1-2: PTY incremental scanner fires cleanly across split `(yes/no)` / `: ` boundary
+        // with ZERO stranded `: ` left in pending!
+        let mut scanner = PtyPromptScanner::new();
+        assert!(scanner.feed_bytes(b"[bluetooth]# \r\x1b[K[agent] Confirm passkey 482910 (yes/no)").is_empty());
+        let out = scanner.feed_bytes(b": ");
+        assert_eq!(out.len(), 1);
+        assert_eq!(parse_bluetoothctl_ssp_passkey(&out[0]), Some(482_910));
+        // Next line has zero leftover `: ` contamination
+        let next = scanner.feed_bytes(b"Device AA:BB:CC:DD:EE:FF Alex's iPhone\r\n");
+        assert_eq!(next, vec!["Device AA:BB:CC:DD:EE:FF Alex's iPhone"]);
+
+        // P0-3b Device lifecycle events ([NEW], [DEL], [CHG], Device) + P1-2 strict MAC validation
+        assert_eq!(
+            parse_bluetoothctl_device_event("Device AA:BB:CC:DD:EE:FF Alex's iPhone"),
+            Some(BtDeviceEvent::Listed {
+                addr: "AA:BB:CC:DD:EE:FF".into(),
+                name: "Alex's iPhone".into(),
+            })
+        );
+        assert_eq!(
+            parse_bluetoothctl_device_event("[NEW] Device 11:22:33:44:55:66 Sarah's iPhone"),
+            Some(BtDeviceEvent::Added {
+                addr: "11:22:33:44:55:66".into(),
+                name: "Sarah's iPhone".into(),
+            })
+        );
+        assert_eq!(
+            parse_bluetoothctl_device_event("[DEL] Device 11:22:33:44:55:66 Sarah's iPhone"),
+            Some(BtDeviceEvent::Removed {
+                addr: "11:22:33:44:55:66".into(),
+            })
+        );
+        assert_eq!(
+            parse_bluetoothctl_device_event("[CHG] Device 11:22:33:44:55:66 Paired: yes"),
+            Some(BtDeviceEvent::PairedChanged {
+                addr: "11:22:33:44:55:66".into(),
+                paired: true,
+            })
+        );
+        assert!(!is_valid_bt_mac("AA:BB:CC:DD:EE:FF\nremove all"));
+        assert!(!is_valid_bt_mac("GG:BB:CC:DD:EE:FF"));
+        assert!(is_valid_bt_mac("aa:BB:00:11:22:ff"));
+    }
+
+    #[test]
+    fn p0_1_p1_2_safe_vfat_device_guard_proc_mounts_and_nofollow_dir_clear() {
+        // P0-1 Zero-brick removable FAT32 CMUBOOT guard
+        assert!(is_safe_removable_vfat_device("/dev/sda1", "vfat"));
+        assert!(is_safe_removable_vfat_device("/dev/sdb2", "msdos"));
+        assert!(!is_safe_removable_vfat_device("/dev/mmcblk0p1", "vfat"));
+        assert!(!is_safe_removable_vfat_device("/dev/mtdblock0", "vfat"));
+        assert!(!is_safe_removable_vfat_device("tmpfs", "tmpfs"));
+        assert!(!is_safe_removable_vfat_device("/dev/sda1", "ext4"));
+        assert!(!is_safe_removable_vfat_device("/dev/sda", "vfat"));
+
+        let mounts = "tmpfs /mnt/cmuboot tmpfs rw,relatime 0 0\n\
+                      /dev/sda1 /mnt/cmuboot vfat ro,relatime 0 0\n";
+        assert_eq!(
+            parse_proc_mounts_entry(mounts, "/mnt/cmuboot"),
+            Some(("/dev/sda1".to_string(), "vfat".to_string(), true))
+        );
+
+        // P0-A: Pure-Rust 512-byte FAT32 & FAT16 BPB volume-label parser (zero blkid!)
+        let mut fat32 = [0u8; 512];
+        fat32[510] = 0x55;
+        fat32[511] = 0xAA;
+        fat32[82..87].copy_from_slice(b"FAT32");
+        fat32[71..82].copy_from_slice(b"CMUBOOT    ");
+        assert_eq!(parse_fat_bpb_volume_label(&fat32).as_deref(), Some("CMUBOOT"));
+
+        let mut fat16 = [0u8; 512];
+        fat16[510] = 0x55;
+        fat16[511] = 0xAA;
+        fat16[54..58].copy_from_slice(b"FAT1");
+        fat16[43..54].copy_from_slice(b"CMUBOOT    ");
+        assert_eq!(parse_fat_bpb_volume_label(&fat16).as_deref(), Some("CMUBOOT"));
+
+        fat32[511] = 0x00;
+        assert_eq!(parse_fat_bpb_volume_label(&fat32), None);
+
+        // P0-A: Zero-brick sysfs check accepts removable=1 or /usb bus, rejects internal flash buses
+        assert!(is_safe_removable_sd_sysfs(Some("1\n"), Some("/sys/devices/soc0/usb1/block/sda")));
+        assert!(is_safe_removable_sd_sysfs(Some("0\n"), Some("/sys/devices/soc0/2184200.usb/ci_hdrc.1/usb2/block/sda")));
+        assert!(!is_safe_removable_sd_sysfs(Some("1\n"), Some("/sys/devices/soc0/2198000.usdhc/mmc_host/mmcblk0")));
+        assert!(!is_safe_removable_sd_sysfs(Some("1\n"), Some("/sys/devices/soc0/ecspi1/mtd0")));
+        assert!(!is_safe_removable_sd_sysfs(Some("0\n"), Some("/sys/devices/soc0/other/block/sda")));
+
+        // P1-1: clear_persisted_pairings_nofollow wipes pairings & vaults while preserving settings & wifi_psk!
+        let gl_base = std::env::temp_dir().join(format!("gl_persist_p11_{}", std::process::id()));
+        let gl_data = gl_base.join("greenlight-data");
+        let _ = std::fs::remove_dir_all(&gl_base);
+        std::fs::create_dir_all(gl_data.join("vaults")).unwrap();
+        std::fs::write(gl_data.join("settings.glp"), "keep-settings").unwrap();
+        std::fs::write(gl_data.join("settings.glp.bak"), "keep-settings-bak").unwrap();
+        std::fs::write(gl_data.join("wifi_psk"), "KeepPerCarPsk234\n").unwrap();
+        std::fs::write(gl_data.join("carplay_pairings.glp"), "wipe").unwrap();
+        std::fs::write(gl_data.join("carplay_pairings.glp.bak"), "wipe").unwrap();
+        std::fs::write(gl_data.join("last_paired_iphone_mac"), "AA:BB:CC:DD:EE:FF").unwrap();
+        std::fs::write(gl_data.join("vaults/bluez.vault"), "wipe").unwrap();
+        std::fs::write(gl_data.join("vaults/carplay-homekit.vault.bak"), "wipe").unwrap();
+
+        let wiped = clear_persisted_pairings_nofollow(&gl_data).unwrap();
+        assert_eq!(wiped, 5);
+        assert!(gl_data.join("settings.glp").exists());
+        assert!(gl_data.join("settings.glp.bak").exists());
+        assert!(gl_data.join("wifi_psk").exists());
+        assert!(!gl_data.join("carplay_pairings.glp").exists());
+        assert!(!gl_data.join("carplay_pairings.glp.bak").exists());
+        assert!(!gl_data.join("last_paired_iphone_mac").exists());
+        assert!(!gl_data.join("vaults/bluez.vault").exists());
+        assert!(!gl_data.join("vaults/carplay-homekit.vault.bak").exists());
+        let _ = std::fs::remove_dir_all(&gl_base);
+
+        // P1-2 Symlink-proof directory clear deletes children + symlink itself WITHOUT touching target!
+        let base = std::env::temp_dir().join(format!("gl_clear_p12_{}", std::process::id()));
+        let victim_dir = base.join("victim");
+        let target_dir = base.join("pairings");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        std::fs::create_dir_all(target_dir.join("sub")).unwrap();
+        std::fs::write(victim_dir.join("keep.txt"), "precious").unwrap();
+        std::fs::write(target_dir.join("sub/bond.dat"), "old").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim_dir, target_dir.join("escape")).unwrap();
+
+        let count = clear_dir_contents_nofollow(&target_dir).unwrap();
+        assert!(count >= 2);
+        assert!(target_dir.is_dir(), "mountpoint/top dir itself must remain");
+        assert!(
+            victim_dir.join("keep.txt").exists(),
+            "symlink target MUST NOT be traversed or deleted!"
+        );
+        #[cfg(unix)]
+        {
+            let top_sym = base.join("top_sym");
+            std::os::unix::fs::symlink(&victim_dir, &top_sym).unwrap();
+            assert!(clear_dir_contents_nofollow(&top_sym).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pairing_controller_120s_expiry_ssp_accept_clear_and_p1_3_carplay_coex() {
+        let mut ctrl = PairingController::new(MockBluetoothBackend::default());
+        let mut engine = KodoEngine::new_live();
+
+        // Start 120 s discoverability window
+        ctrl.start_pairing(1_000, &mut engine);
+        assert!(ctrl.is_discoverable());
+        assert_eq!(ctrl.backend().discoverable_calls, vec![(true, 120)]);
+        assert_eq!(ctrl.backend().pairable_calls, vec![true]);
+
+        // At 120_999 ms still active; at 121_000 ms auto-expires to discov off / pairable off (#11)
+        ctrl.tick(120_999, &mut engine, 120.999);
+        assert!(ctrl.is_discoverable());
+        ctrl.tick(121_000, &mut engine, 121.0);
+        assert!(!ctrl.is_discoverable());
+        assert!(engine.frame().pairing_expired);
+        assert_eq!(
+            ctrl.backend().discoverable_calls.last().copied(),
+            Some((false, 0))
+        );
+        assert_eq!(ctrl.backend().pairable_calls.last().copied(), Some(false));
+
+        // P1-3: Legacy video-only CarPlay connect (device_name = None) immediately kills discoverability!
+        ctrl.start_pairing(125_000, &mut engine);
+        assert!(ctrl.is_discoverable());
+        ctrl.on_carplay_session_state(true, None, 126_000, &mut engine, 126.0);
+        assert!(!ctrl.is_discoverable());
+        // Attempting to start pairing while CarPlay is live stays off for WL1285Q coex!
+        ctrl.start_pairing(127_000, &mut engine);
+        assert!(!ctrl.is_discoverable());
+        ctrl.on_carplay_session_state(false, None, 128_000, &mut engine, 128.0);
+
+        // Restart pairing & receive BlueZ SSP 6-digit confirmation -> accept closes discoverability!
+        ctrl.start_pairing(130_000, &mut engine);
+        ctrl.backend_mut()
+            .pending_events
+            .push(BtBackendEvent::SspConfirmRequest {
+                device_addr: "AA:BB:CC:DD:EE:FF".into(),
+                device_name: "Sarah's iPhone".into(),
+                passkey: 482_910,
+            });
+        ctrl.tick(131_000, &mut engine, 131.0);
+        assert!(ctrl.active_ssp().is_some());
+        assert!(engine.frame().confirm_active.is_some());
+
+        ctrl.respond_ssp(true, 132_000, &mut engine);
+        assert_eq!(
+            ctrl.backend().ssp_responses,
+            vec![("AA:BB:CC:DD:EE:FF".to_string(), true)]
+        );
+        assert!(!ctrl.is_discoverable());
+        assert_eq!(ctrl.paired_devices().len(), 1);
+        assert_eq!(ctrl.paired_devices()[0].address, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(engine.paired_devices().len(), 1);
+        assert_eq!(engine.paired_devices()[0].name, "Sarah's iPhone");
+
+        // Clear all pairings empties list and notifies backend
+        ctrl.clear_all_pairings(&mut engine, 133.0);
+        assert!(engine.paired_devices().is_empty());
+        assert_eq!(ctrl.backend().clear_pairings_calls, 1);
+
+        // Authoritative empty PairedDevices snapshot from backend keeps list empty (zero resurrection!)
+        ctrl.backend_mut()
+            .pending_events
+            .push(BtBackendEvent::PairedDevices(Vec::new()));
+        ctrl.tick(134_000, &mut engine, 134.0);
+        assert!(engine.paired_devices().is_empty());
+    }
+}

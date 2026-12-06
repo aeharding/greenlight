@@ -606,7 +606,7 @@ impl PersistRuntime {
     }
 
     /// Snapshot of the current storage mode (`Persistent` vs `InMemory`).
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn storage_mode(&self) -> StorageMode {
         self.shared
             .lock()

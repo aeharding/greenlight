@@ -1085,6 +1085,156 @@ impl RibbonBatcher {
             self.extrude_scratch(w * 0.5 + 0.7, -0.35, false);
         }
     }
+
+    /// Tinted 1.57 px FWHM Curved Horizon Line for CarPlay Standby, 120 s BT Pairing Progress Whisper,
+    /// and Reusable Zero-Box Focus Confirmation Overlays (#28 & #29).
+    ///
+    /// When `progress_frac` is `Some(0.0..=1.0)`, draws a quiet full-span silver track underneath
+    /// a symmetrically draining emerald-silver luminous progress filament around `x = 400`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_tinted_curved_horizon(
+        &mut self,
+        base_y: f32,
+        curve_drop: f32,
+        rgb: [f32; 3],
+        progress_frac: Option<f32>,
+        vis: f32,
+        day_boost: f32,
+    ) {
+        if vis <= 0.005 {
+            return;
+        }
+        let steps = 64usize;
+
+        // 1. Soft atmospheric horizon mist ribbon
+        self.pts_scratch.clear();
+        for i in 0..=steps {
+            let x = 20.0 + (760.0 * i as f32) / steps as f32;
+            let hnx = (x - 400.0) / 350.0;
+            let y = base_y + hnx * hnx * curve_drop;
+            let taper = (-hnx * hnx * 1.85).exp();
+            let prog_m = match progress_frac {
+                Some(frac) => {
+                    let half = (355.0 * frac.clamp(0.0, 1.0)).max(2.0);
+                    0.28 + 0.72 * smoothstep(half + 18.0, half - 18.0, (x - 400.0).abs())
+                }
+                None => 1.0,
+            };
+            let a = taper * 0.13 * prog_m * day_boost * vis;
+            self.pts_scratch.push((x, y, [rgb[0], rgb[1], rgb[2], a]));
+        }
+        self.extrude_scratch(30.0, 0.075, false);
+
+        // 2. Razor-crisp 1.57 px FWHM curved core (same 0.88 falloff as Home horizon!)
+        if let Some(frac) = progress_frac {
+            let clamped = frac.clamp(0.0, 1.0);
+            // Quiet full-span silver track
+            self.pts_scratch.clear();
+            for i in 0..=steps {
+                let x = 20.0 + (760.0 * i as f32) / steps as f32;
+                let hnx = (x - 400.0) / 350.0;
+                let y = base_y + hnx * hnx * curve_drop;
+                let taper = (-hnx * hnx * 1.85).exp();
+                let a = taper * 0.24 * day_boost * vis;
+                self.pts_scratch.push((x, y, [0.92, 0.95, 1.0, a]));
+            }
+            self.extrude_scratch(6.0, 0.92, false);
+
+            // Draining emerald-silver progress whisper symmetric around x = 400
+            if clamped > 0.005 {
+                let half = 355.0 * clamped;
+                self.pts_scratch.clear();
+                for i in 0..=steps {
+                    let u = i as f32 / steps as f32;
+                    let x = (400.0 - half) + (2.0 * half) * u;
+                    let hnx = (x - 400.0) / 350.0;
+                    let y = base_y + hnx * hnx * curve_drop;
+                    let edge_taper = smoothstep(0.0, 0.10, u) * smoothstep(1.0, 0.90, u);
+                    let a = (0.86 * edge_taper * day_boost * vis).min(1.0);
+                    self.pts_scratch.push((x, y, [rgb[0], rgb[1], rgb[2], a]));
+                }
+                self.extrude_scratch(6.5, 0.88, false);
+            }
+        } else {
+            self.pts_scratch.clear();
+            for i in 0..=steps {
+                let x = 20.0 + (760.0 * i as f32) / steps as f32;
+                let hnx = (x - 400.0) / 350.0;
+                let y = base_y + hnx * hnx * curve_drop;
+                let taper = (-hnx * hnx * 1.85).exp();
+                let a = (taper * 0.66 * day_boost * vis).min(1.0);
+                self.pts_scratch.push((x, y, [rgb[0], rgb[1], rgb[2], a]));
+            }
+            self.extrude_scratch(6.5, 0.88, false);
+        }
+    }
+
+    /// Breathing 3-arc wireless pairing emblem centered at `(cx, cy)` for CarPlay Standby (#28).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_pairing_emblem(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        t_sec: f32,
+        active: bool,
+        rgb: [f32; 3],
+        alpha: f32,
+    ) {
+        if alpha <= 0.005 {
+            return;
+        }
+        let breath = if active {
+            0.5 + 0.5 * (t_sec * 1.9).sin()
+        } else {
+            0.2
+        };
+        let cy_arc = cy + 16.0 * scale;
+
+        // Soft ambient glow behind emblem
+        self.push_radial_glow(
+            cx,
+            cy,
+            46.0 * scale,
+            0.085,
+            [rgb[0], rgb[1], rgb[2], (0.14 + 0.12 * breath) * alpha],
+        );
+
+        let start_a = -PI * 0.78;
+        let end_a = -PI * 0.22;
+        let segs = 18usize;
+        for (k, &(base_r, base_mul)) in [(14.0f32, 0.96f32), (24.0, 0.74), (34.0, 0.48)]
+            .iter()
+            .enumerate()
+        {
+            let phase = if active {
+                0.65 + 0.35 * (t_sec * 2.1 - (k as f32) * 0.85).sin()
+            } else {
+                0.55
+            };
+            let rad = (base_r + if active { 1.4 * breath } else { 0.0 }) * scale;
+            let c = [rgb[0], rgb[1], rgb[2], base_mul * phase * alpha];
+            self.pts_scratch.clear();
+            for i in 0..=segs {
+                let u = i as f32 / segs as f32;
+                let ang = start_a + (end_a - start_a) * u;
+                let end_fade = smoothstep(0.0, 0.12, u) * smoothstep(1.0, 0.88, u);
+                self.pts_scratch.push((
+                    cx + ang.cos() * rad,
+                    cy_arc + ang.sin() * rad,
+                    [c[0], c[1], c[2], c[3] * end_fade],
+                ));
+            }
+            self.extrude_scratch(2.2 * scale, -0.30, false);
+        }
+        // Center beacon dot
+        self.push_disc(
+            cx,
+            cy_arc - 2.0 * scale,
+            3.4 * scale,
+            [rgb[0], rgb[1], rgb[2], (0.85 + 0.15 * breath) * alpha],
+        );
+    }
 }
 
 #[inline]

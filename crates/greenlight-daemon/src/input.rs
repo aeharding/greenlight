@@ -66,6 +66,14 @@ pub enum UiEvent {
     UnpairCarPlay { controller_id: Option<String> },
     /// Issue #27: CLI/UDP Bluetooth bond count update (`bt-bonds <N>` / `unpair-bt all` -> 0 -> clear_vault)
     BluetoothBondCount(usize),
+    /// Issue #28: CLI/UDP Bluetooth pairing control (`pair` / `pair-cancel`)
+    SetBtPairing(bool),
+    /// Issue #28: CLI/UDP bench simulation of incoming 6-digit SSP confirmation (`ssp 482910 [name]`)
+    SimulateSspConfirm { passkey: u32, device_name: String },
+    /// Issue #28: CLI/UDP CarPlay fault test/clear (`carplay-fault clear|<reason>`)
+    SetCarPlayFault(Option<String>),
+    /// Issue #29: CLI/UDP clear all paired iPhones (`clear-pairings`)
+    ClearPairings,
 }
 
 pub fn send_carplay_hid(sock: Option<&UdpSocket>, msg: &str) {
@@ -441,6 +449,32 @@ fn parse_control_command(line: &str) -> ControlAction {
             "settings" => Some(UiEvent::SetView(ActiveView::Settings(SettingsTab::Display))),
             _ => None,
         },
+        "pair" => Some(UiEvent::SetBtPairing(true)),
+        "pair-cancel" => Some(UiEvent::SetBtPairing(false)),
+        "ssp" if p.len() >= 2 => p[1].parse::<u32>().ok().map(|passkey| {
+            let device_name = if p.len() >= 3 {
+                p[2..].join(" ")
+            } else {
+                "iPhone".to_string()
+            };
+            UiEvent::SimulateSspConfirm {
+                passkey,
+                device_name,
+            }
+        }),
+        "carplay-fault" => {
+            if p.len() >= 2 && (p[1] == "clear" || p[1] == "off") {
+                Some(UiEvent::SetCarPlayFault(None))
+            } else {
+                let reason = if p.len() >= 2 {
+                    p[1..].join(" ")
+                } else {
+                    "Wi-Fi / MFi Fault".to_string()
+                };
+                Some(UiEvent::SetCarPlayFault(Some(reason)))
+            }
+        }
+        "clear-pairings" => Some(UiEvent::ClearPairings),
         _ => None,
     };
     let auto_release = match p[0] {

@@ -10,11 +10,12 @@
 //!   Home top-left CarPlay jump, 3-bead liquid-mercury tap, FM/USB tabs & presets/tracks).
 //! - FMVSS 111 safety rule: touch NEVER dismisses Reverse while hardware reverse is engaged.
 
-use super::data::{preset_center_x, FM_PRESETS};
+use super::data::{preset_center_x, settings_cat_index_at_x, FM_PRESETS};
 use super::springs::rubber_band;
 use super::{
-    AudioSource, AudioStream, FmMode, KodoAction, KodoEngine, Screen, SettingKind, SettingsZone,
-    TouchEventKind, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS,
+    AudioSource, AudioStream, FmMode, KodoAction, KodoEngine, Screen, SettingKind,
+    SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, SET_ROW_PITCH, SET_ROW_TOP,
+    SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,12 +89,22 @@ impl KodoEngine {
             slider_row_idx: 0,
         };
 
-        // Priority 1: Dragging along active bottom Volume filament if open
-        if self.springs.vol_alpha.v > 0.35 && y >= 434.0 {
+        // Priority 1: Dragging along active bottom Volume filament if open (allowed during Reverse
+        // even when a non-Reverse confirmation overlay is preempted & hidden behind Reverse, P2-5).
+        if self.springs.vol_alpha.v > 0.35
+            && y >= 434.0
+            && (self.screen == Screen::Reverse || self.confirm.is_none())
+        {
             drag.mode = DragMode::Vol;
             drag.moved = true;
             self.drag = Some(drag);
             self.apply_vol_touch_x(x);
+            return;
+        }
+
+        // If Confirmation Overlay is active (and not in Reverse), capture clean tap only
+        if self.screen != Screen::Reverse && self.confirm.is_some() {
+            self.drag = Some(drag);
             return;
         }
 
@@ -111,8 +122,11 @@ impl KodoEngine {
             }
         }
 
-        // Priority 3: Direct touch scrub/tune along FM/USB woven silk wave
-        if self.screen == Screen::Fm && (210.0..=332.0).contains(&y) {
+        // Priority 3: Direct touch scrub/tune along FM/USB woven silk wave (when USB has tracks or FM active)
+        if self.screen == Screen::Fm
+            && (210.0..=332.0).contains(&y)
+            && (self.audio_source == AudioSource::Fm || !self.usb_tracks.is_empty())
+        {
             drag.mode = DragMode::FmWave;
         }
 
@@ -313,18 +327,75 @@ impl KodoEngine {
         }
 
         // Clean TAP dispatch (100% Touch Parity!)
-        match self.screen {
-            Screen::Reverse => {
-                // FMVSS 111 safety rule: never dismiss Reverse via touchscreen while hardware reverse is active!
-                if !self.hw_reverse_engaged {
-                    let target = self.prev_screen;
-                    self.exit_reverse_to(target);
+        if self.screen == Screen::Reverse {
+            // FMVSS 111 safety rule: never dismiss Reverse via touchscreen while hardware reverse is active!
+            if !self.hw_reverse_engaged {
+                let target = self.prev_screen;
+                self.exit_reverse_to(target);
+            }
+            return;
+        }
+
+        // Reusable Zero-Box Focus Confirmation Overlay touch parity:
+        // Invisible spacious touch targets x=0..400 (Cancel) & x=400..800 (Confirm) for y>=330.
+        if self.confirm.is_some() {
+            if y >= 330.0 {
+                if x < 400.0 {
+                    self.confirm_focus_right = false;
+                    self.cancel_confirm();
+                } else {
+                    self.confirm_focus_right = true;
+                    self.confirm_focused_overlay();
                 }
             }
+            return;
+        }
+
+        match self.screen {
+            Screen::Reverse => {}
             Screen::CarPlay => {
                 if x < 84.0 && y > 395.0 {
                     self.user_navigated_from_boot = true;
                     self.go_screen(Screen::Home);
+                }
+            }
+            Screen::CarPlayStandby => {
+                // Unified top-left Touch Back chevron (<) returns cleanly to Home
+                if y < 64.0 && x < 72.0 {
+                    self.stop_pairing_if_active();
+                    self.go_screen(Screen::Home);
+                    return;
+                }
+                match self.standby_mode {
+                    StandbyMode::Pairing => {
+                        // Bottom open-space action ("Cancel" / "Pair Again")
+                        if y >= 360.0 {
+                            self.cmd_push();
+                        }
+                    }
+                    StandbyMode::DeviceList => {
+                        if y >= 178.0 {
+                            let row_count = self.paired_devices.len() + 1;
+                            let i = ((y - STANDBY_ROW_TOP) / STANDBY_ROW_PITCH).round() as isize;
+                            if i >= 0 && (i as usize) < row_count {
+                                let idx = i as usize;
+                                self.standby_row_idx = idx;
+                                if idx < self.paired_devices.len() {
+                                    self.activate_settings_action(
+                                        SettingsRowAction::ConnectPairedDevice(idx),
+                                    );
+                                } else {
+                                    self.enter_carplay_standby(true);
+                                }
+                            }
+                        }
+                    }
+                    StandbyMode::Fault => {
+                        // Centered "Retry CarPlay" action (y=382, touch target y>=330)
+                        if y >= 330.0 {
+                            self.cmd_push();
+                        }
+                    }
                 }
             }
             Screen::Home => {
@@ -360,7 +431,7 @@ impl KodoEngine {
                     return;
                 }
                 // Mid-call top-center timer tap target (140x64 centered at 400,34) jumps straight to CarPlay
-                if self.call_elapsed_s.is_some()
+                if self.frame.active_call_secs.is_some()
                     && self.carplay_live
                     && (330.0..=470.0).contains(&x)
                     && (0.0..=64.0).contains(&y)
@@ -391,9 +462,8 @@ impl KodoEngine {
                     return;
                 }
                 if (64.0..142.0).contains(&y) {
-                    let i = ((x - 88.0) / 156.0).round() as isize;
-                    if i >= 0 && (i as usize) < self.settings.len() {
-                        self.set_cat_idx = i as usize;
+                    if let Some(i) = settings_cat_index_at_x(x, self.settings.len()) {
+                        self.set_cat_idx = i;
                         self.set_row_idx = 0;
                         self.set_scroll_idx = 0;
                         self.set_zone = SettingsZone::Rail;
@@ -433,6 +503,9 @@ impl KodoEngine {
                                     self.set_setting_slider(cat_i, row_i, snapped);
                                 }
                             }
+                            SettingKind::Action { action, .. } => {
+                                self.activate_settings_action(action);
+                            }
                             SettingKind::Info { .. } => {}
                         }
                     }
@@ -445,7 +518,7 @@ impl KodoEngine {
                     return;
                 }
                 // Mid-call top-center timer tap target (140x64 centered at 400,34) jumps straight to CarPlay
-                if self.call_elapsed_s.is_some()
+                if self.frame.active_call_secs.is_some()
                     && self.carplay_live
                     && (330.0..=470.0).contains(&x)
                     && (0.0..=64.0).contains(&y)
@@ -468,6 +541,9 @@ impl KodoEngine {
                 }
 
                 if self.audio_source == AudioSource::Usb {
+                    if self.usb_tracks.is_empty() {
+                        return;
+                    }
                     if y > 345.0 {
                         let i = ((x - 115.0) / 190.0).round() as isize;
                         if i >= 0 && (i as usize) < self.usb_tracks.len() {

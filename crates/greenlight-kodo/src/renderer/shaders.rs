@@ -135,6 +135,7 @@ uniform vec2 uHalfPixel;
 uniform float uOffset;
 uniform float uSat;
 uniform float uFlipY;
+uniform float uVibGain;
 
 void main() {
     vec2 baseUv = vec2(vUv.x, mix(vUv.y, 1.0 - vUv.y, uFlipY));
@@ -147,6 +148,14 @@ void main() {
     if (uSat > 1.01) {
         float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
         c = clamp(mix(vec3(luma), c, uSat), 0.0, 1.0);
+    }
+    if (uVibGain > 0.01) {
+        // Apple UIVisualEffectView Dark Vibrancy grade pre-baked on the 100x60 K4 FBO
+        // (64x fewer pixels than 800x480 composite -> keeps GC2000 locked at 60.0 fps!).
+        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        vec3 vib = clamp(mix(vec3(luma), c, 1.55), 0.0, 1.0);
+        vec3 rich = vib * mix(vec3(1.0), vib, 0.38);
+        c = rich * uVibGain;
     }
     gl_FragColor = vec4(c, 1.0);
 }
@@ -232,20 +241,25 @@ void main() {
     if (cpUnderlayVis > 0.01) {
         // Optical rack-focus zoom: 1.18x when blurred on Home Stop 0 -> 1.00x razor-sharp in CarPlay!
         float zoom = mix(1.18, 1.0, clamp(uCpW, 0.0, 1.0));
-        vec2 zoomedTop = (uvTop - 0.5) / zoom + 0.5;
         vec2 zoomedFbo = (vUv - 0.5) / zoom + 0.5;
-
-        vec3 cpSharp = texture2D(uCarPlaySharp, zoomedTop).rgb;
-        vec3 cpBlur  = texture2D(uCarPlayBlur, zoomedFbo).rgb;
         float blurMix = clamp((1.0 - uCpW) * 1.15, 0.0, 1.0);
-        vec3 cpCol = mix(cpSharp, cpBlur, blurMix);
 
-        // Apple UIVisualEffectView Dark Vibrancy grade (active only as CarPlay blurs behind Home;
-        // 100% bit-exact untouched when uCpW == 1.0, zero extra fetches, pure multiply toe curve)
-        float cpLuma = dot(cpCol, vec3(0.2126, 0.7152, 0.0722));
-        vec3 cpVib = clamp(mix(vec3(cpLuma), cpCol, mix(1.0, 1.55, blurMix)), 0.0, 1.0);
-        vec3 cpRich = cpVib * mix(vec3(1.0), cpVib, 0.38 * blurMix);
-        cpCol = cpRich * mix(1.0, mix(0.56, 0.42, uDayW), blurMix);
+        // Skip uCarPlaySharp completely on settled Home (blurMix >= 0.999) and skip uCarPlayBlur
+        // completely on settled CarPlay (blurMix <= 0.001, 100% bit-exact untouched CarPlay!).
+        // Apple Dark Vibrancy is pre-baked in 100x60 Kawase K4 (64x fewer pixels than 800x480).
+        vec3 cpCol;
+        if (blurMix >= 0.999) {
+            cpCol = texture2D(uCarPlayBlur, zoomedFbo).rgb;
+        } else {
+            vec2 zoomedTop = (uvTop - 0.5) / zoom + 0.5;
+            vec3 cpSharp = texture2D(uCarPlaySharp, zoomedTop).rgb;
+            if (blurMix <= 0.001) {
+                cpCol = cpSharp;
+            } else {
+                vec3 cpBlur = texture2D(uCarPlayBlur, zoomedFbo).rgb;
+                cpCol = mix(cpSharp, cpBlur, blurMix);
+            }
+        }
 
         // Deeper smoked obsidian vignette + quieted mist over blurred CarPlay for jewel contrast
         float cpSmokeAlpha = mix(0.92, mix(0.58, 0.70, uDayW), vig);
@@ -304,20 +318,22 @@ void main() {
 
     if (cpUnderlayVis > 0.01) {
         float zoom = mix(1.18, 1.0, clamp(uCpW, 0.0, 1.0));
-        vec2 zoomedTop = clamp((uvTop - 0.5) / zoom + 0.5, 0.0, 1.0);
         vec2 zoomedFbo = clamp((vUv - 0.5) / zoom + 0.5, 0.0, 1.0);
-
-        vec3 cpSharp = texture2D(uCarPlaySharp, zoomedTop).rgb;
-        vec3 cpBlur  = texture2D(uCarPlayBlur, zoomedFbo).rgb;
         float blurMix = clamp((1.0 - uCpW) * 1.15, 0.0, 1.0);
-        vec3 cpCol = mix(cpSharp, cpBlur, blurMix);
 
-        // Apple UIVisualEffectView Dark Vibrancy grade (active only as CarPlay blurs behind Home;
-        // 100% bit-exact untouched when uCpW == 1.0, zero extra fetches, pure multiply toe curve)
-        float cpLuma = dot(cpCol, vec3(0.2126, 0.7152, 0.0722));
-        vec3 cpVib = clamp(mix(vec3(cpLuma), cpCol, mix(1.0, 1.55, blurMix)), 0.0, 1.0);
-        vec3 cpRich = cpVib * mix(vec3(1.0), cpVib, 0.38 * blurMix);
-        cpCol = cpRich * mix(1.0, mix(0.56, 0.42, uDayW), blurMix);
+        vec3 cpCol;
+        if (blurMix >= 0.999) {
+            cpCol = texture2D(uCarPlayBlur, zoomedFbo).rgb;
+        } else {
+            vec2 zoomedTop = clamp((uvTop - 0.5) / zoom + 0.5, 0.0, 1.0);
+            vec3 cpSharp = texture2D(uCarPlaySharp, zoomedTop).rgb;
+            if (blurMix <= 0.001) {
+                cpCol = cpSharp;
+            } else {
+                vec3 cpBlur = texture2D(uCarPlayBlur, zoomedFbo).rgb;
+                cpCol = mix(cpSharp, cpBlur, blurMix);
+            }
+        }
 
         float cpSmokeAlpha = mix(0.92, mix(0.58, 0.70, uDayW), vig);
         float baseAlpha = mix(1.0, cpSmokeAlpha, uCpBgVis * mistVis);

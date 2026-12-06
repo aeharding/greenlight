@@ -142,7 +142,7 @@ pub fn hinge_pose_x(
     }
 }
 
-/// All 5 plane poses + camera targets and motion energy computed from current spring states.
+/// All 6 plane poses + camera targets and motion energy computed from current spring states.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ComputedPoses {
     pub cp: Pose3D,
@@ -150,6 +150,7 @@ pub struct ComputedPoses {
     pub set_rail: Pose3D,
     pub set_pane: Pose3D,
     pub fm: Pose3D,
+    pub standby: Pose3D,
     pub cam_target_roll: f32,
     pub cam_target_yaw: f32,
     pub cam_target_pitch: f32,
@@ -161,6 +162,7 @@ pub fn compute_3d_poses(springs: &KodoSprings) -> ComputedPoses {
     let home_w = springs.home_w.v.clamp(0.0, 1.0);
     let set_w = springs.set_w.v.clamp(0.0, 1.0);
     let fm_w = springs.fm_w.v.clamp(0.0, 1.0);
+    let standby_w = springs.standby_w.v.clamp(0.0, 1.0);
     let cp_w = springs.cp_w.v.clamp(0.0, 1.0);
     let scroll_vel = springs.home_scroll.vel;
 
@@ -172,7 +174,7 @@ pub fn compute_3d_poses(springs: &KodoSprings) -> ComputedPoses {
     };
 
     // Home Horizon Crest (Z=1, hinged right on Home's horizon y=266)
-    let home_dive = (set_w + fm_w).min(1.0);
+    let home_dive = (set_w + fm_w + standby_w).min(1.0);
     let bank = (-scroll_vel * 0.022).clamp(-0.06, 0.06);
     let home = hinge_pose_x(
         266.0,
@@ -222,6 +224,18 @@ pub fn compute_3d_poses(springs: &KodoSprings) -> ComputedPoses {
         0.0,
     );
 
+    // CarPlay Standby / Pairing Beyond the Horizon (Z=2, exact 18 deg / 0.31 rad unfold around y=266)
+    let standby_dist = (1.0 - standby_w).max(0.0);
+    let standby = hinge_pose_x(
+        266.0,
+        0.0,
+        -standby_dist * 20.0,
+        -standby_dist * 260.0,
+        standby_dist * 0.31,
+        0.0,
+        0.0,
+    );
+
     let cam_target_roll = 0.0;
     let cam_target_yaw = bank * home_w + cat_bank * 0.45;
     let cam_target_pitch = (home_dive * 0.07 - cp_w * 0.06) + in_pane * set_w * 0.025;
@@ -236,6 +250,7 @@ pub fn compute_3d_poses(springs: &KodoSprings) -> ComputedPoses {
         set_rail,
         set_pane,
         fm,
+        standby,
         cam_target_roll,
         cam_target_yaw,
         cam_target_pitch,

@@ -11,6 +11,7 @@
 mod health;
 mod kodo_host;
 mod media;
+mod pairing;
 mod persistence;
 mod reverse_gpio;
 mod subsystems;

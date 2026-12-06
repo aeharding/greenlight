@@ -1,12 +1,12 @@
-//! Static real-Mazda data, tone palettes, FM presets, USB tracks, Settings categories,
-//! and zero-allocation formatting & coordinate helpers for Kodo Obsidian v1.3.
+//! Static real-Mazda data, tone palettes, FM presets, USB track specs, Honest v1.0 Settings IA,
+//! dynamic N-category Horizon Ridge math, and zero-allocation formatting helpers for Kodo Obsidian v1.3.
 
 use core::fmt::{self, Write as _};
 use core::ops::Deref;
 
 use super::{
-    AudioStream, FmPreset, HomeItemSpec, SettingCategory, SettingKind, SettingRow, TonePreset,
-    UsbTrack,
+    AudioStream, FmPreset, HomeItemSpec, RowText, SettingCategory, SettingKind, SettingRow,
+    SettingsRowAction, TonePreset, UsbTrack,
 };
 
 /// 3 honest real-car native Home destinations (`CarPlay` is primary `Z=0`).
@@ -14,23 +14,23 @@ pub const HOME_ITEMS: [HomeItemSpec; 3] = [
     HomeItemSpec {
         id: "carplay",
         name: "CarPlay",
-        default_main: "iPhone 17",
-        default_sub: "Connected",
+        default_main: "Wireless CarPlay",
+        default_sub: "Standby",
         col_a: [0.22, 0.56, 0.42],
         col_b: [0.12, 0.30, 0.28],
     },
     HomeItemSpec {
         id: "fm",
         name: "FM Radio",
-        default_main: "91.5 · KUSC",
-        default_sub: "Clair de Lune",
+        default_main: "88.7 MHz",
+        default_sub: "FM Stereo",
         col_a: [0.64, 0.46, 0.26],
         col_b: [0.34, 0.22, 0.16],
     },
     HomeItemSpec {
         id: "settings",
         name: "Settings",
-        default_main: "Vehicle & Audio",
+        default_main: "Display & CarPlay",
         default_sub: "Car-Synced Night",
         col_a: [0.46, 0.50, 0.58],
         col_b: [0.22, 0.26, 0.32],
@@ -80,61 +80,91 @@ pub const fn tone_palette(tone: TonePreset) -> Option<TonePalette> {
     }
 }
 
-/// 6 FM radio presets (exact frequencies, RDS callsigns, genres, radio text, and energy/tempo).
+/// 6 default FM radio preset slots (neutral in live automotive mode: no hardcoded regional callsigns;
+/// live RDS PS/PTY/RT from UART5 RS-485 `jciTds` populates station info when broadcast is decoded).
 pub const FM_PRESETS: [FmPreset; 6] = [
     FmPreset {
         freq: 88.5,
-        ps: "KCRW",
-        pty: "ECLECTIC",
-        rt: "Khruangbin — Time (You and I) · Morning Becomes Eclectic",
-        energy: 0.85,
-        tempo: 1.7,
+        ps: "",
+        pty: "",
+        rt: "",
+        energy: 0.72,
+        tempo: 1.4,
     },
     FmPreset {
         freq: 89.9,
-        ps: "KPCC",
-        pty: "NEWS/TALK",
-        rt: "LAist 89.9 — Pacific Coast Traffic & Evening Briefing",
-        energy: 0.52,
-        tempo: 1.1,
+        ps: "",
+        pty: "",
+        rt: "",
+        energy: 0.68,
+        tempo: 1.2,
     },
     FmPreset {
         freq: 91.5,
-        ps: "KUSC",
-        pty: "CLASSICAL",
-        rt: "Debussy — Clair de Lune · Los Angeles Philharmonic",
+        ps: "",
+        pty: "",
+        rt: "",
         energy: 0.74,
-        tempo: 0.8,
+        tempo: 1.1,
     },
     FmPreset {
         freq: 93.1,
-        ps: "KCBS",
-        pty: "HITS",
-        rt: "Fleetwood Mac — Dreams · Jack FM HD1 Stereo",
-        energy: 0.94,
-        tempo: 2.0,
+        ps: "",
+        pty: "",
+        rt: "",
+        energy: 0.78,
+        tempo: 1.6,
     },
     FmPreset {
         freq: 95.5,
-        ps: "KLOS",
-        pty: "ROCK",
-        rt: "Dire Straits — Sultans of Swing · SoCal Classic Rock",
-        energy: 1.05,
-        tempo: 2.3,
+        ps: "",
+        pty: "",
+        rt: "",
+        energy: 0.80,
+        tempo: 1.7,
     },
     FmPreset {
         freq: 102.7,
-        ps: "KIIS",
-        pty: "TOP 40",
-        rt: "Daft Punk — Instant Crush · Evening Drive Mix",
-        energy: 0.98,
-        tempo: 2.1,
+        ps: "",
+        pty: "",
+        rt: "",
+        energy: 0.76,
+        tempo: 1.5,
     },
 ];
 
-/// 4 default lossless USB audio tracks.
-pub const USB_TRACKS: [UsbTrack; 4] = [
-    UsbTrack {
+/// Static spec for desktop simulator / preview USB tracks (never loaded by `KodoEngine::new_live()`!).
+#[derive(Debug, Clone, Copy)]
+pub struct UsbTrackSpec {
+    pub title: &'static str,
+    pub artist: &'static str,
+    pub album: &'static str,
+    pub fmt: &'static str,
+    pub dur_s: f32,
+    pub pos_s: f32,
+    pub energy: f32,
+    pub tempo: f32,
+}
+
+impl UsbTrackSpec {
+    pub fn to_track(self) -> UsbTrack {
+        UsbTrack::new(
+            self.title,
+            self.artist,
+            self.album,
+            self.fmt,
+            self.dur_s,
+            self.pos_s,
+            self.energy,
+            self.tempo,
+        )
+    }
+}
+
+/// Optional preview/simulator sample tracks (used by `KodoEngine::new()` desktop sim;
+/// `KodoEngine::new_live()` strictly boots with 0 tracks until real mounted USB media is scanned).
+pub const USB_TRACKS: [UsbTrackSpec; 4] = [
+    UsbTrackSpec {
         title: "Awake",
         artist: "Tycho",
         album: "Awake (2014)",
@@ -144,7 +174,7 @@ pub const USB_TRACKS: [UsbTrack; 4] = [
         energy: 0.88,
         tempo: 1.65,
     },
-    UsbTrack {
+    UsbTrackSpec {
         title: "Midnight City",
         artist: "M83",
         album: "Hurry Up, We're Dreaming",
@@ -154,7 +184,7 @@ pub const USB_TRACKS: [UsbTrack; 4] = [
         energy: 1.02,
         tempo: 2.10,
     },
-    UsbTrack {
+    UsbTrackSpec {
         title: "Time",
         artist: "Hans Zimmer",
         album: "Inception OST",
@@ -164,7 +194,7 @@ pub const USB_TRACKS: [UsbTrack; 4] = [
         energy: 0.72,
         tempo: 0.95,
     },
-    UsbTrack {
+    UsbTrackSpec {
         title: "Instant Crush",
         artist: "Daft Punk",
         album: "Random Access Memories",
@@ -176,152 +206,71 @@ pub const USB_TRACKS: [UsbTrack; 4] = [
     },
 ];
 
-const AUDIO_ROWS: &[SettingRow] = &[
-    SettingRow {
-        label: "Bass",
-        kind: SettingKind::Slider {
-            val: 2,
-            step: 1,
-            min: -6,
-            max: 6,
-            unit: " dB",
-            signed: true,
-        },
-    },
-    SettingRow {
-        label: "Treble",
-        kind: SettingKind::Slider {
-            val: 1,
-            step: 1,
-            min: -6,
-            max: 6,
-            unit: " dB",
-            signed: true,
-        },
-    },
-    SettingRow {
-        label: "Fade",
-        kind: SettingKind::Slider {
-            val: 0,
-            step: 1,
-            min: -7,
-            max: 7,
-            unit: "",
-            signed: true,
-        },
-    },
-    SettingRow {
-        label: "Balance",
-        kind: SettingKind::Slider {
-            val: 0,
-            step: 1,
-            min: -7,
-            max: 7,
-            unit: "",
-            signed: true,
-        },
-    },
-    SettingRow {
-        label: "Centerpoint",
-        kind: SettingKind::Toggle { on: true },
-    },
-    SettingRow {
-        label: "AudioPilot",
-        kind: SettingKind::Toggle { on: true },
-    },
-    SettingRow {
-        label: "Speed Volume",
-        kind: SettingKind::Cycle {
-            options: &["Off", "Level 1", "Level 2", "Level 3"],
-            idx: 2,
-        },
-    },
-];
+// ============================================================================
+// HONEST v1.0 4-CATEGORY SETTINGS IA (#28 & #29 — 100% REAL WIRED CONTROLS)
+// ============================================================================
 
-const VEHICLE_ROWS: &[SettingRow] = &[
-    SettingRow {
-        label: "HUD Height",
-        kind: SettingKind::Slider {
-            val: 1,
-            step: 1,
-            min: -5,
-            max: 5,
-            unit: "",
-            signed: true,
-        },
-    },
-    SettingRow {
-        label: "HUD Brightness",
-        kind: SettingKind::Slider {
-            val: 0,
-            step: 1,
-            min: -3,
-            max: 3,
-            unit: "",
-            signed: true,
-        },
-    },
-    SettingRow {
-        label: "Walk-Away Lock",
-        kind: SettingKind::Toggle { on: true },
-    },
-    SettingRow {
-        label: "Auto Relock",
-        kind: SettingKind::Cycle {
-            options: &["30 sec", "60 sec", "90 sec"],
-            idx: 1,
-        },
-    },
-    SettingRow {
-        label: "3-Blink Signal",
-        kind: SettingKind::Toggle { on: true },
-    },
-    SettingRow {
-        label: "Rain Wipers",
-        kind: SettingKind::Toggle { on: true },
-    },
-    SettingRow {
-        label: "Headlight Sens.",
-        kind: SettingKind::Cycle {
-            options: &["Low", "Normal", "High"],
-            idx: 1,
-        },
-    },
-    SettingRow {
-        label: "Door Lock Mode",
-        kind: SettingKind::Cycle {
-            options: &["Shift from Park", "Driving Speed", "Off"],
-            idx: 0,
-        },
-    },
-    SettingRow {
-        label: "Commander Home",
-        kind: SettingKind::Cycle {
-            options: &["Stock + Fav", "Stock Mazda", "Short Home"],
-            idx: 0,
-        },
-    },
-];
+/// Named Settings category indices for `greenlight-daemon` wiring (#1, #2, #28, #29).
+pub const CAT_AUDIO: usize = 0;
+pub const CAT_DISPLAY: usize = 1;
+pub const CAT_CARPLAY: usize = 2;
+pub const CAT_SYSTEM: usize = 3;
 
-/// Named Settings row indices for `greenlight-daemon` wiring (#1, #2, #27).
-pub const VEHICLE_ROW_COMMANDER_HOME: usize = 8;
+/// Audio category row indices (`CAT_AUDIO = 0`).
+pub const AUDIO_ROW_NAV_DUCKING: usize = 0;
+pub const AUDIO_ROW_STARTUP_VOL_CAP: usize = 1;
+
+/// Display category row indices (`CAT_DISPLAY = 1`).
 pub const DISPLAY_ROW_ILLUMINATION: usize = 0;
 pub const DISPLAY_ROW_NIGHT_TRIM: usize = 1;
-pub const DISPLAY_ROW_TIME_FORMAT: usize = 3;
-pub const DISPLAY_ROW_AUTO_SCREEN_OFF: usize = 6;
-pub const DISPLAY_ROW_WAKE_FOR_NAV: usize = 7;
-pub const SYSTEM_ROW_REVERSE_GUIDES: usize = 1;
+pub const DISPLAY_ROW_AUTO_SCREEN_OFF: usize = 2;
+pub const DISPLAY_ROW_WAKE_FOR_NAV: usize = 3;
+pub const DISPLAY_ROW_AUDIO_BREATH: usize = 4;
+pub const DISPLAY_ROW_TIME_FORMAT: usize = 5;
+pub const DISPLAY_ROW_TIMEZONE: usize = 6;
+
+/// CarPlay category row indices (`CAT_CARPLAY = 2`).
+pub const CARPLAY_ROW_AUTO_LAUNCH: usize = 0;
+pub const CARPLAY_ROW_COMMANDER_HOME: usize = 1;
+pub const CARPLAY_ROW_PAIR_NEW: usize = 2;
+/// First index where dynamic real paired iPhone rows are inserted (trailing row is always `Status`).
+pub const CARPLAY_PAIRED_START: usize = 3;
+
+/// System category row indices (`CAT_SYSTEM = 3`).
+pub const SYSTEM_ROW_REVERSE_GUIDES: usize = 0;
+pub const SYSTEM_ROW_REBOOT_STOCK: usize = 1;
+pub const SYSTEM_ROW_CLEAR_PAIRINGS: usize = 2;
+pub const SYSTEM_ROW_STORAGE: usize = 3;
+pub const SYSTEM_ROW_OS_VERSION: usize = 4;
+pub const SYSTEM_ROW_VIP_LINK: usize = 5;
+
+const AUDIO_ROWS: &[SettingRow] = &[
+    SettingRow {
+        label: RowText::Static("Nav Ducking"),
+        kind: SettingKind::Cycle {
+            options: &["Gentle", "Balanced", "Strong", "Off"],
+            idx: 1,
+        },
+    },
+    SettingRow {
+        label: RowText::Static("Startup Vol Cap"),
+        kind: SettingKind::Cycle {
+            options: &["Last", "Quiet", "Medium"],
+            idx: 0,
+        },
+    },
+];
 
 const DISPLAY_ROWS: &[SettingRow] = &[
     SettingRow {
-        label: "Illumination",
+        label: RowText::Static("Illumination"),
         kind: SettingKind::Cycle {
             options: &["Auto · Car Sync", "Night", "Day"],
             idx: 0,
         },
     },
     SettingRow {
-        label: "Night Trim",
+        label: RowText::Static("Night Trim"),
         kind: SettingKind::Slider {
             val: 0,
             step: 1,
@@ -332,114 +281,113 @@ const DISPLAY_ROWS: &[SettingRow] = &[
         },
     },
     SettingRow {
-        label: "Audio Breath",
-        kind: SettingKind::Toggle { on: true },
-    },
-    SettingRow {
-        label: "Time Format",
-        kind: SettingKind::Cycle {
-            options: &["12-Hour", "24-Hour"],
-            idx: 0,
-        },
-    },
-    SettingRow {
-        label: "GPS Clock Sync",
-        kind: SettingKind::Toggle { on: true },
-    },
-    SettingRow {
-        label: "Day Contrast",
-        kind: SettingKind::Cycle {
-            options: &["Standard", "High Glare"],
-            idx: 1,
-        },
-    },
-    SettingRow {
-        label: "Auto Screen-Off",
+        label: RowText::Static("Auto Screen-Off"),
         kind: SettingKind::Cycle {
             options: &["Off", "15 sec", "30 sec", "60 sec", "2 min"],
             idx: 0,
         },
     },
     SettingRow {
-        label: "Wake for Nav",
+        label: RowText::Static("Wake for Nav"),
         kind: SettingKind::Toggle { on: true },
+    },
+    SettingRow {
+        label: RowText::Static("Audio Breath"),
+        kind: SettingKind::Toggle { on: true },
+    },
+    SettingRow {
+        label: RowText::Static("Time Format"),
+        kind: SettingKind::Cycle {
+            options: &["12-Hour", "24-Hour"],
+            idx: 0,
+        },
+    },
+    SettingRow {
+        label: RowText::Static("Timezone"),
+        kind: SettingKind::Cycle {
+            options: &["Eastern", "Central", "Mountain", "Pacific", "UTC"],
+            idx: 1,
+        },
     },
 ];
 
 const CARPLAY_ROWS: &[SettingRow] = &[
     SettingRow {
-        label: "Auto-Launch",
+        label: RowText::Static("Auto-Launch"),
         kind: SettingKind::Toggle { on: true },
     },
     SettingRow {
-        label: "5 GHz Direct",
-        kind: SettingKind::Toggle { on: true },
-    },
-    SettingRow {
-        label: "Home Wi-Fi Sync",
-        kind: SettingKind::Toggle { on: true },
-    },
-    SettingRow {
-        label: "Paired Device",
+        label: RowText::Static("Commander Home"),
         kind: SettingKind::Cycle {
-            options: &["iPhone 17", "Pair New…"],
+            options: &["Stock + Fav", "Stock Mazda", "Short Home"],
             idx: 0,
         },
     },
     SettingRow {
-        label: "Right-Hand Drive",
-        kind: SettingKind::Toggle { on: false },
+        label: RowText::Static("Pair New iPhone"),
+        kind: SettingKind::Action {
+            hint: RowText::Static("›"),
+            action: SettingsRowAction::PairNewIphone,
+        },
+    },
+    SettingRow {
+        label: RowText::Static("Status"),
+        kind: SettingKind::Info {
+            val: RowText::Static("Standby · MFi Ready"),
+        },
     },
 ];
 
 const SYSTEM_ROWS: &[SettingRow] = &[
     SettingRow {
-        label: "Hardware VPU",
+        label: RowText::Static("Reverse Guides"),
         kind: SettingKind::Toggle { on: true },
     },
     SettingRow {
-        label: "Reverse Guides",
-        kind: SettingKind::Toggle { on: true },
-    },
-    SettingRow {
-        label: "Auto Updates",
-        kind: SettingKind::Toggle { on: true },
-    },
-    SettingRow {
-        label: "Greenlight OS",
-        kind: SettingKind::Info {
-            val: "v0.9.4 · i.MX6Q",
+        label: RowText::Static("Reboot to Stock Mazda"),
+        kind: SettingKind::Action {
+            hint: RowText::Static("›"),
+            action: SettingsRowAction::RebootToStock,
         },
     },
     SettingRow {
-        label: "VIP / MCU Link",
-        kind: SettingKind::Info {
-            val: "Online · 0x00e0",
+        label: RowText::Static("Clear Pairings"),
+        kind: SettingKind::Action {
+            hint: RowText::Static("›"),
+            action: SettingsRowAction::ClearPairings,
         },
     },
     SettingRow {
-        label: "Audio Codec",
+        label: RowText::Static("Storage"),
         kind: SettingKind::Info {
-            val: "AIC310x · 48 kHz",
+            val: RowText::Static("Temporary · RAM Only"),
+        },
+    },
+    SettingRow {
+        label: RowText::Static("Greenlight OS"),
+        kind: SettingKind::Info {
+            val: RowText::Static("v1.0.0 · i.MX6Q"),
+        },
+    },
+    SettingRow {
+        label: RowText::Static("MCU / VIP Link"),
+        kind: SettingKind::Info {
+            val: RowText::Static("Offline"),
         },
     },
 ];
 
-/// Static specification of all 5 Settings categories (`Audio`, `Vehicle`, `Display`, `CarPlay`, `System`).
+/// Static specification of the 4 honest v1.0 Settings categories (`Audio`, `Display`, `CarPlay`, `System`).
 #[derive(Debug, Clone, Copy)]
 pub struct SettingCategorySpec {
     pub name: &'static str,
     pub rows: &'static [SettingRow],
 }
 
-pub const SETTINGS_CATS: [SettingCategorySpec; 5] = [
+pub const SETTINGS_CATS: [SettingCategorySpec; 4] = [
     SettingCategorySpec {
         name: "Audio",
         rows: AUDIO_ROWS,
-    },
-    SettingCategorySpec {
-        name: "Vehicle",
-        rows: VEHICLE_ROWS,
     },
     SettingCategorySpec {
         name: "Display",
@@ -459,12 +407,55 @@ pub const SETTINGS_CATS: [SettingCategorySpec; 5] = [
 pub fn default_settings_cats() -> Vec<SettingCategory> {
     let mut out = Vec::with_capacity(SETTINGS_CATS.len());
     for spec in &SETTINGS_CATS {
+        // Reserve modest extra capacity in CarPlay for up to 8 paired devices with zero reallocations.
+        let mut rows = Vec::with_capacity(spec.rows.len() + 8);
+        rows.extend_from_slice(spec.rows);
         out.push(SettingCategory {
             name: spec.name,
-            rows: spec.rows.to_vec(),
+            rows,
         });
     }
     out
+}
+
+/// Horizontal spacing between N categories on the Settings Horizon Ridge (`y = 126`):
+/// `180 px` for `N <= 4` (`130, 310, 490, 670`), `156 px` for `N >= 5` (seamless v1.1 expansion).
+pub const fn settings_cat_span(count: usize) -> f32 {
+    if count <= 4 {
+        180.0
+    } else {
+        156.0
+    }
+}
+
+/// Center X coordinate for category `idx` out of `count` on the curved Settings Horizon Ridge.
+pub fn settings_cat_x(idx: usize, count: usize) -> f32 {
+    if count == 0 {
+        return 400.0;
+    }
+    let span = settings_cat_span(count);
+    400.0 + (idx as f32 - (count as f32 - 1.0) * 0.5) * span
+}
+
+/// Curved baseline Y coordinate along the Settings Horizon Ridge for horizontal center `cx`.
+pub fn settings_cat_y(cx: f32) -> f32 {
+    let norm = (cx - 400.0) / 362.0;
+    92.0 + norm * norm * 5.0
+}
+
+/// Hit-test an X tap coordinate on the Settings Horizon Ridge back to category index `0..count`.
+pub fn settings_cat_index_at_x(x: f32, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let span = settings_cat_span(count);
+    let left_center = settings_cat_x(0, count);
+    let i = ((x - left_center) / span).round() as isize;
+    if i >= 0 && (i as usize) < count {
+        Some(i as usize)
+    } else {
+        None
+    }
 }
 
 /// Maps an FM frequency in MHz (`87.5..=108.5`) to its X coordinate along the 800px silk wave.
@@ -478,7 +469,7 @@ pub fn preset_center_x(idx: usize) -> f32 {
     68.0 + (idx as f32) * 132.8
 }
 
-/// Returns the matching preset station within `±0.06 MHz`, or a manual-tune fallback station.
+/// Returns the matching preset slot within `±0.06 MHz`, or a neutral manual-tune station.
 pub fn station_for_freq(freq: f32) -> FmPreset {
     for p in &FM_PRESETS {
         if (p.freq - freq).abs() < 0.06 {
@@ -487,9 +478,9 @@ pub fn station_for_freq(freq: f32) -> FmPreset {
     }
     FmPreset {
         freq,
-        ps: "FM STEREO",
-        pty: "MANUAL",
-        rt: "Rotate ±0.2 MHz · Push for Presets",
+        ps: "",
+        pty: "",
+        rt: "",
         energy: 0.65,
         tempo: 1.2,
     }
@@ -519,8 +510,34 @@ impl<const N: usize> StackStr<N> {
         }
     }
 
+    pub fn from_str_trunc(s: &str) -> Self {
+        let mut out = Self::new();
+        out.set_trunc(s);
+        out
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Replace contents with `s`, safely truncating on UTF-8 character boundaries if longer than `N`.
+    pub fn set_trunc(&mut self, s: &str) {
+        self.len = 0;
+        let bytes = s.as_bytes();
+        let mut take = bytes.len().min(N);
+        while take > 0 && core::str::from_utf8(&bytes[..take]).is_err() {
+            take -= 1;
+        }
+        self.buf[..take].copy_from_slice(&bytes[..take]);
+        self.len = take;
+    }
+
     pub fn as_str(&self) -> &str {
-        // Safety: only valid UTF-8 is ever written via `core::fmt::Write`.
+        // Safety: only valid UTF-8 is ever written via `core::fmt::Write` or `set_trunc`.
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
 }
@@ -591,12 +608,6 @@ impl<const N: usize> PartialEq<StackStr<N>> for StackStr<N> {
 impl<const N: usize> Eq for StackStr<N> {}
 
 /// Zero-allocation slider value formatter matching JS `formatSliderVal(row)`.
-///
-/// Examples:
-/// - `format_slider_val(2, " dB", true)` -> `"+2 dB"`
-/// - `format_slider_val(0, "", true)` -> `"0"`
-/// - `format_slider_val(-3, " dB", true)` -> `"-3 dB"`
-/// - `format_slider_val(80, "%", false)` -> `"80%"`
 pub fn format_slider_val(val: i32, unit: &str, signed: bool) -> StackStr<32> {
     let mut s = StackStr::<32>::new();
     if signed && val > 0 {
@@ -617,12 +628,22 @@ pub fn format_slider_row(row: &SettingRow) -> StackStr<32> {
     }
 }
 
-/// Zero-allocation `M:SS` duration formatter for USB audio elapsed/total time.
+/// Zero-allocation `M:SS` duration formatter for USB audio elapsed/total time and BT countdown.
 pub fn format_mm_ss(secs: f32) -> StackStr<16> {
     let total = secs.max(0.0).floor() as u32;
     let m = total / 60;
     let s = total % 60;
     let mut out = StackStr::<16>::new();
     let _ = write!(out, "{}:{:02}", m, s);
+    out
+}
+
+/// Zero-allocation 6-digit SSP numeric passkey formatter grouped 3+3 (`"482  910"`).
+pub fn format_ssp_passkey(passkey: u32) -> StackStr<16> {
+    let code = passkey % 1_000_000;
+    let hi = code / 1000;
+    let lo = code % 1000;
+    let mut out = StackStr::<16>::new();
+    let _ = write!(out, "{hi:03}  {lo:03}");
     out
 }

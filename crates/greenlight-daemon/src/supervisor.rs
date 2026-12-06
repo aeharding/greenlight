@@ -15,6 +15,10 @@ use crate::kodo_host::{
     apply_daemon_view_to_kodo, apply_radio_mode_to_kodo, ReverseBacklightGuard,
 };
 use crate::media::{self, UsbAudioPlayer};
+use crate::pairing::linux_bluez::LinuxBluezBackend;
+use crate::pairing::{
+    format_local_clock_and_date, PairingController, TimezoneChoice,
+};
 use crate::persistence::{local_hm_for_timezone, PersistRuntime, PersistRuntimeConfig};
 use crate::probe;
 use crate::reverse_gpio::{self, DualSourceReverse};
@@ -42,7 +46,8 @@ use greenlight_hal_mazda_gen1::backlight::WakeTrigger;
 use greenlight_hal_mazda_gen1::vip;
 use greenlight_kodo::hal_bridge::kodo_action_to_hal_commands;
 use greenlight_kodo::state::{
-    AudioSource, KodoAction, KodoEngine, KodoInput, Screen, TouchEventKind,
+    AudioSource, KodoAction, KodoEngine, KodoInput, Screen, TouchEventKind, CAT_DISPLAY,
+    DISPLAY_ROW_TIMEZONE,
 };
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use std::collections::VecDeque;
@@ -806,7 +811,11 @@ pub fn run_cmu_supervisor() {
                     | UiEvent::SyncPersistVaults
                     | UiEvent::PairCarPlay { .. }
                     | UiEvent::UnpairCarPlay { .. }
-                    | UiEvent::BluetoothBondCount(_) => {}
+                    | UiEvent::BluetoothBondCount(_)
+                    | UiEvent::SetBtPairing(_)
+                    | UiEvent::SimulateSspConfirm { .. }
+                    | UiEvent::SetCarPlayFault(_)
+                    | UiEvent::ClearPairings => {}
                     UiEvent::SetReverseOverride(on) => {
                         rev_hw = ui_dual_rev.set_override(on);
                         if let Some(eff_br) = legacy_backlight.on_reverse_changed(rev_hw) {
@@ -1485,6 +1494,7 @@ const fn screen_label(screen: Screen) -> &'static str {
         Screen::Home => "Home",
         Screen::Settings => "Settings",
         Screen::Fm => "Fm",
+        Screen::CarPlayStandby => "CarPlayStandby",
         Screen::CarPlay => "CarPlay",
         Screen::Reverse => "Reverse",
     }
@@ -1902,6 +1912,11 @@ fn run_kodo_gles_compositor_loop(
     ui_status.lock().unwrap().brightness = subsys.backlight_state().hardware_level;
 
     let mut continuity_ipc = ContinuityIpcBridge::bind_default();
+    // P0-A + #27: Share live DualSourceReverse & PersistRuntime directly with LinuxBluezBackend
+    let mut pairing = PairingController::new(LinuxBluezBackend::spawn(
+        Arc::clone(&ui_dual_rev),
+        Arc::clone(&persist_rt),
+    ));
     let mut audio_player = UsbAudioPlayer::new();
     let mut last_usb_lib_gen = 0u64;
     let mut last_usb_duck_db = u8::MAX;
@@ -1915,7 +1930,9 @@ fn run_kodo_gles_compositor_loop(
     let mut missed_vsync_count = 0u32;
     let mut dmabuf_frames_presented = 0u64;
     let mut last_status_sec = u32::MAX;
+    let mut last_usb_gen = 0u64;
     let mut last_rev_hw = init_rev;
+    let mut last_cam_live = false;
     let mut last_ui_brightness = u16::MAX;
     let mut last_proj_seq = 0u32;
     let mut last_cam_seq = 0u32;
@@ -2016,6 +2033,10 @@ fn run_kodo_gles_compositor_loop(
         let cam_live = cam_hdr
             .map(|h| h.magic == projection_shm::PROJECTION_MAGIC && h.active == 1 && h.frame_seq > 0)
             .unwrap_or(false);
+        if cam_live != last_cam_live {
+            last_cam_live = cam_live;
+            engine.handle_input(KodoInput::CameraSignalChanged(cam_live), now_s);
+        }
 
         if let Some((lib_gen, tracks)) = media::cached_usb_library_if_newer(last_usb_lib_gen) {
             last_usb_lib_gen = lib_gen;
@@ -2029,8 +2050,8 @@ fn run_kodo_gles_compositor_loop(
             engine.handle_input(KodoInput::ExternalAudioRms(usb_rms), now_s);
         }
 
-        // 4. Advance 60 Hz subsystem timers (2-stage 800 ms LVDS ramp + scrim, 600 ms Home long-press,
-        //    45 ms AC Home release, 1 Hz CallTimerTracker -> Kodo (400, 34), AudioDspRouter latch)
+        // 4. Advance 60 Hz subsystem & Bluetooth SSP pairing timers (zero blocking!)
+        pairing.tick(now_ms, &mut engine, now_s);
         let bl_state = subsys.tick(now_ms, &mut engine, now_s);
         let duck_db = subsys.audio.duck_attenuation_db();
         if duck_db != last_usb_duck_db {
@@ -2121,6 +2142,12 @@ fn run_kodo_gles_compositor_loop(
                 }
                 UiEvent::SetTimezone(tz) => {
                     subsys.set_timezone_pref(&tz);
+                    engine.set_setting_cycle_silent(
+                        CAT_DISPLAY,
+                        DISPLAY_ROW_TIMEZONE,
+                        TimezoneChoice::from_iana(subsys.timezone()) as usize,
+                    );
+                    last_status_sec = u32::MAX;
                     println!("GREENLIGHT_TIMEZONE: {}", subsys.timezone());
                 }
                 UiEvent::SaveFmPreset {
@@ -2175,6 +2202,35 @@ fn run_kodo_gles_compositor_loop(
                 UiEvent::BluetoothBondCount(remaining) => {
                     subsys.on_bluetooth_bond_change(remaining);
                     println!("GREENLIGHT_BT_BONDS: remaining={remaining}");
+                }
+                UiEvent::SetBtPairing(active) => {
+                    if active {
+                        engine.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), now_s);
+                        pairing.start_pairing(now_ms, &mut engine);
+                    } else {
+                        pairing.cancel_pairing(false, &mut engine);
+                    }
+                }
+                UiEvent::SimulateSspConfirm {
+                    passkey,
+                    device_name,
+                } => {
+                    pairing.inject_ssp_request(
+                        "00:00:00:00:00:00".to_string(),
+                        device_name,
+                        passkey,
+                        now_ms,
+                        &mut engine,
+                        now_s,
+                    );
+                }
+                UiEvent::SetCarPlayFault(reason) => {
+                    pairing.set_fault(reason, &mut engine, now_s);
+                }
+                UiEvent::ClearPairings => {
+                    pairing.clear_all_pairings(&mut engine, now_s);
+                    subsys.clear_all_carplay_pairings();
+                    subsys.on_bluetooth_bond_change(0);
                 }
                 UiEvent::SetBrightness(val) => {
                     if let Ok(eff) = subsys.set_manual_brightness(val, now_ms) {
@@ -2343,6 +2399,44 @@ fn run_kodo_gles_compositor_loop(
                 KodoAction::UsbSelectTrack(idx) if audio_player.is_playing() => {
                     audio_player.play_index(idx);
                 }
+                KodoAction::StartBtPairing => {
+                    pairing.start_pairing(now_ms, &mut engine);
+                }
+                KodoAction::CancelBtPairing { expired } => {
+                    pairing.cancel_pairing(expired, &mut engine);
+                }
+                KodoAction::ConnectPairedDevice(idx) => {
+                    pairing.connect_device(idx, &mut engine);
+                }
+                KodoAction::RespondSspConfirm { accepted } => {
+                    pairing.respond_ssp(accepted, now_ms, &mut engine);
+                }
+                KodoAction::RetryCarPlay => {
+                    pairing.retry_carplay(&mut engine, now_s);
+                }
+                KodoAction::RequestRebootToStock => {
+                    // P0-1 / P0-A FMVSS 111 Reverse interlock: check live DualSourceReverse directly!
+                    if rev_hw || ui_dual_rev.is_effective_reverse() {
+                        eprintln!("GREENLIGHT_REBOOT_STOCK_BLOCKED: FMVSS 111 Reverse active");
+                        engine.set_status_notice(Some("Cannot Reboot While in Reverse"));
+                    } else {
+                        pairing.request_reboot_to_stock();
+                    }
+                }
+                KodoAction::RequestClearPairings => {
+                    pairing.clear_all_pairings(&mut engine, now_s);
+                    // Issue #27: Keep in-process PersistRuntime CarPlay registry & BlueZ vault in lockstep!
+                    subsys.clear_all_carplay_pairings();
+                    subsys.on_bluetooth_bond_change(0);
+                }
+                KodoAction::SettingChanged {
+                    cat_idx: CAT_DISPLAY,
+                    row_idx: DISPLAY_ROW_TIMEZONE,
+                    ..
+                } => {
+                    // P2-3: Force immediate top-bar clock refresh on next tick after timezone change!
+                    last_status_sec = u32::MAX;
+                }
                 _ => {}
             }
             for cmd in kodo_action_to_hal_commands(action) {
@@ -2386,6 +2480,18 @@ fn run_kodo_gles_compositor_loop(
                 }
                 DaemonDirective::ForwardToKodo(hk) => {
                     engine.handle_input(KodoInput::KeyPress(hk), now_s);
+                }
+                DaemonDirective::CarPlaySessionUpdated {
+                    connected,
+                    device_name,
+                } => {
+                    pairing.on_carplay_session_state(
+                        connected,
+                        device_name.as_deref(),
+                        now_ms,
+                        &mut engine,
+                        now_s,
+                    );
                 }
             }
         }
@@ -2432,27 +2538,24 @@ fn run_kodo_gles_compositor_loop(
 
         if elapsed != last_status_sec {
             last_status_sec = elapsed;
-            let (clock_h, clock_m) = unsafe {
-                let t = libc::time(std::ptr::null_mut());
-                if t > 1_600_000_000 {
-                    if let Some(hm) = local_hm_for_timezone(t as i64, subsys.timezone()) {
-                        hm
-                    } else {
-                        let mut tm: libc::tm = std::mem::zeroed();
-                        if !libc::localtime_r(&t, &mut tm).is_null() {
-                            (tm.tm_hour as u8, tm.tm_min as u8)
-                        } else {
-                            (10, 10)
-                        }
-                    }
-                } else {
-                    (10, 10)
-                }
-            };
+            // P2-3 + #27: 64-bit SystemTime (Y2038-safe) + persisted timezone string
+            let unix_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let mut clk = format_local_clock_and_date(unix_secs, subsys.timezone_choice());
+            if clk.valid
+                && let Some((h, m)) = local_hm_for_timezone(unix_secs, subsys.timezone())
+            {
+                clk.hour_24 = h;
+                clk.minute = m;
+            }
             engine.handle_input(
                 KodoInput::ClockSync {
-                    hour_24: clock_h,
-                    minute: clock_m,
+                    hour_24: clk.hour_24,
+                    minute: clk.minute,
+                    date_label: clk.date_label,
+                    clock_valid: clk.valid,
                     outside_temp_f: None,
                 },
                 now_s,
@@ -2469,18 +2572,52 @@ fn run_kodo_gles_compositor_loop(
                     Err(e) => eprintln!("GREENLIGHT_DAEMON_HEALTHY_ERR: {e}"),
                 }
             }
-            let mut g = ui_status.lock().unwrap();
-            g.vip_uptime_s = elapsed;
-            g.vip_acks = vip_acks;
-            g.wdi_kicks = wdi_kicks;
-            g.carplay_connected = carplay_live;
-            g.camera_streaming = cam_live;
-            g.audio_playing = audio_playing;
-            g.audio_progress = audio_progress;
-            g.radio_mode = engine.frame().audio_source == AudioSource::Fm;
-            g.fm_freq_khz = (engine.frame().tuned_freq * 1000.0).round() as u32;
-            g.clock_hour = clock_h as u32;
-            g.clock_min = clock_m as u32;
+            // Sync cached non-blocking USB audio drive state & tracks into Kodo ONLY when changed (#29)
+            if let Some((usb_state, usb_tracks)) = media::cached_usb_kodo_snapshot(&mut last_usb_gen) {
+                engine.set_usb_tracks(usb_state, &usb_tracks);
+            }
+            let (mfi_ok, vip_online) = {
+                let mut g = ui_status.lock().unwrap();
+                let rx_valid = ui_telem.rx_valid.load(Ordering::Relaxed);
+                g.vip_uptime_s = elapsed;
+                g.vip_acks = vip_acks;
+                g.wdi_kicks = wdi_kicks;
+                g.carplay_connected = carplay_live;
+                g.camera_streaming = cam_live;
+                g.audio_playing = audio_playing;
+                g.audio_progress = audio_progress;
+                g.radio_mode = engine.frame().audio_source == AudioSource::Fm;
+                g.fm_freq_khz = (engine.frame().tuned_freq * 1000.0).round() as u32;
+                g.clock_hour = clk.hour_24 as u32;
+                g.clock_min = clk.minute as u32;
+                (g.mfi_ok, rx_valid > 0)
+            };
+            // P1-1 + #27: Reflect authoritative PersistRuntime storage mode (never fooled by empty tmpfs)
+            let storage_str = if persist_rt.storage_mode().is_persistent() {
+                "GL_DATA · Persistent"
+            } else {
+                "Temporary · RAM Only"
+            };
+            let vip_str = if vip_online {
+                "Online · 0x00e0"
+            } else {
+                "Offline"
+            };
+            let cp_status_str = if carplay_live {
+                "Connected · 60 FPS"
+            } else if pairing.fault_reason().is_some() {
+                "Wi-Fi / MFi Fault"
+            } else if mfi_ok {
+                "Standby · MFi Ready"
+            } else {
+                "Standby"
+            };
+            engine.set_system_telemetry(
+                storage_str,
+                concat!("v", env!("CARGO_PKG_VERSION"), " · i.MX6Q"),
+                vip_str,
+                cp_status_str,
+            );
         }
 
         if last_presented_screen != Some(screen_now) {

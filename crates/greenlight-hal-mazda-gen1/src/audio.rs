@@ -490,6 +490,18 @@ impl<H: AudioHardware> AudioDspRouter<H> {
         }
     }
 
+    /// Configured Navigation/Chime polite duck attenuation (dB).
+    pub fn nav_duck_db(&self) -> u8 {
+        self.cfg.nav_duck_db
+    }
+
+    /// Update Navigation/Chime polite duck attenuation (`0..=36` dB) and immediately
+    /// synchronize hardware/mixer ducking if a Navigation prompt is currently active (#29).
+    pub fn set_nav_duck_db(&mut self, duck_db: u8, now_ms: u64) -> Result<(), HalError> {
+        self.cfg.nav_duck_db = duck_db.min(36);
+        self.sync_hardware(now_ms)
+    }
+
     /// Volume level stored for a given stream category.
     pub fn stream_volume(&self, stream: AudioStream) -> u8 {
         match stream {

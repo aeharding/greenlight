@@ -19,7 +19,8 @@ use greenlight_kodo::msdf::MsdfAtlas;
 use greenlight_kodo::renderer::gl::*;
 use greenlight_kodo::renderer::{fill_demo_carplay_rgba, fill_demo_reverse_rgba, KodoRenderer};
 use greenlight_kodo::state::{
-    AudioSource, AudioStream, HardKey, KodoEngine, KodoInput, Screen, TouchEventKind,
+    AudioSource, AudioStream, ConfirmKind, HardKey, KodoEngine, KodoInput, PairedDeviceUi, Screen,
+    StackStr, TouchEventKind, UsbDriveState, CAT_DISPLAY,
 };
 use greenlight_kodo::{SCREEN_H, SCREEN_W};
 
@@ -326,6 +327,27 @@ pub fn run() -> Result<(), String> {
     // (live KodoRenderer::new() initializes both textures to pure opaque black per FMVSS 111!).
     renderer.seed_demo_textures(false);
     let mut engine = KodoEngine::new();
+    engine.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alex's iPhone")),
+        0.0,
+    );
+    engine.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", true, false),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
+    ]);
+    engine.set_system_telemetry(
+        "GL_DATA · Persistent",
+        "v1.0.0 · i.MX6Q",
+        "Online · 0x00e0",
+        "Connected · 60 FPS",
+    );
+    engine.set_live_rds(
+        91_500,
+        Some("WERN-FM"),
+        Some("PUBLIC"),
+        Some("Morning Edition · Wisconsin Public Radio"),
+        true,
+    );
     let mut t = 0.0f64;
 
     // Warm up wake breath to full awake
@@ -375,15 +397,20 @@ pub fn run() -> Result<(), String> {
     step_settled(&mut engine, 50, &mut t);
     shot("04-home-settings", &engine, &mut renderer)?;
 
-    // 5. Settings Horizon Ridge (Z=2, Valley recessed +8.5 deg)
+    // 5. Settings Horizon Ridge (Z=2, Honest 4-Category N=4 Ridge x=130,310,490,670 -> Display)
     engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    engine.handle_input(KodoInput::CommanderRotate(1), t); // Audio -> Display (cat 1)
+    assert_eq!(engine.frame().set_cat_idx, CAT_DISPLAY);
     step_settled(&mut engine, 50, &mut t);
     shot("05-settings-ridge", &engine, &mut renderer)?;
 
-    // 6. Settings Valley Upright + Inline 3-Strand Living Silk Slider (Bass)
-    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // enter pane
-    step_settled(&mut engine, 35, &mut t);
-    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // expand Bass slider inline
+    // 6. Settings Valley Upright + Inline 3-Strand Living Silk Slider (Display -> Night Trim)
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // enter Display pane (row 0 = Illumination)
+    step_settled(&mut engine, 20, &mut t);
+    engine.handle_input(KodoInput::CommanderRotate(1), t); // row 1 = Night Trim slider
+    step_settled(&mut engine, 20, &mut t);
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // expand Night Trim inline silk
+    engine.handle_input(KodoInput::CommanderRotate(1), t); // +1 trim
     step_settled(&mut engine, 40, &mut t);
     shot("06-settings-inline-slider", &engine, &mut renderer)?;
 
@@ -447,6 +474,96 @@ pub fn run() -> Result<(), String> {
     engine.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), t);
     engine.handle_input(KodoInput::GoScreen(Screen::Home), t);
     step_settled(&mut engine, 50, &mut t);
+
+    // =========================================================================
+    // NEW v1.0 #28 & #29 PREVIEW SHOTS (13..20)
+    // =========================================================================
+    let mut live_eng = KodoEngine::new_live();
+    let mut lt = 0.0f64;
+    step_settled(&mut live_eng, 90, &mut lt);
+
+    // 13. Cold First-Boot Home Stop 0: "No iPhone Paired" / "Push to Pair" (no hardcoded clock/date!)
+    shot("13-home-no-iphone-paired", &live_eng, &mut renderer)?;
+
+    // Give live_eng a real synced wall clock for the remaining Z=2 Standby & Overlay shots
+    live_eng.handle_input(
+        KodoInput::ClockSync {
+            hour_24: 9,
+            minute: 41,
+            date_label: StackStr::from_str_trunc("SAT · DEC 5"),
+            clock_valid: true,
+            outside_temp_f: None,
+        },
+        lt,
+    );
+
+    // 14. CarPlay Standby Mode 1: 120 s Timed BT Discoverability (1:48 remaining whisper)
+    live_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), lt);
+    live_eng.set_pairing_state(true, 108.0, false, "Mazda Greenlight");
+    step_settled(&mut live_eng, 55, &mut lt);
+    live_eng.set_pairing_state(true, 108.0, false, "Mazda Greenlight");
+    shot("14-carplay-pairing-120s", &live_eng, &mut renderer)?;
+
+    // 15. Reusable Zero-Box Focus Confirmation Overlay: 6-Digit SSP "482  910" (default Pair!)
+    live_eng.handle_input(
+        KodoInput::SspConfirmRequest {
+            device_name: StackStr::from_str_trunc("Sarah's iPhone"),
+            passkey: 482_910,
+        },
+        lt,
+    );
+    step_settled(&mut live_eng, 35, &mut lt);
+    shot("15-ssp-confirm-overlay", &live_eng, &mut renderer)?;
+    live_eng.handle_input(KodoInput::SspConfirmCleared, lt);
+    step_settled(&mut live_eng, 25, &mut lt);
+
+    // 16. CarPlay Standby Mode 2: 1+ Paired Devices List + "Pair New iPhone ›"
+    live_eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", false, true),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
+    ]);
+    live_eng.handle_input(KodoInput::GoScreen(Screen::Home), lt);
+    step_settled(&mut live_eng, 20, &mut lt);
+    live_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), lt);
+    step_settled(&mut live_eng, 55, &mut lt);
+    shot("16-carplay-standby-devices", &live_eng, &mut renderer)?;
+
+    // 17. CarPlay Standby Mode 3: Calm Amber Hardware / MFi Fault + "Retry CarPlay"
+    live_eng.handle_input(
+        KodoInput::CarPlayFault(Some(StackStr::from_str_trunc("Wi-Fi / MFi Auth Fault"))),
+        lt,
+    );
+    step_settled(&mut live_eng, 35, &mut lt);
+    shot("17-carplay-fault", &live_eng, &mut renderer)?;
+    live_eng.handle_input(KodoInput::CarPlayFault(None), lt);
+
+    // 18. Reusable Zero-Box Focus Confirmation Overlay: "Reboot to Stock Mazda?" (default Cancel!)
+    live_eng.handle_input(KodoInput::GoScreen(Screen::Settings), lt);
+    for _ in 0..3 {
+        live_eng.handle_input(KodoInput::CommanderRotate(1), lt);
+    }
+    step_settled(&mut live_eng, 35, &mut lt);
+    live_eng.open_confirm(ConfirmKind::RebootToStock);
+    step_settled(&mut live_eng, 35, &mut lt);
+    shot("18-reboot-confirm-overlay", &live_eng, &mut renderer)?;
+    live_eng.cancel_confirm();
+    step_settled(&mut live_eng, 20, &mut lt);
+
+    // 19. USB Audio Empty / Unplugged State ("No USB Drive Connected" + 0.14 sapphire silk)
+    live_eng.set_usb_tracks(UsbDriveState::Unplugged, &[]);
+    live_eng.handle_input(KodoInput::GoScreen(Screen::Fm), lt);
+    live_eng.handle_input(KodoInput::SetAudioSource(AudioSource::Usb), lt);
+    step_settled(&mut live_eng, 55, &mut lt);
+    shot("19-usb-empty-state", &live_eng, &mut renderer)?;
+
+    // 20. FMVSS 111 Degraded Reverse No-Signal State (pure black, ZERO guides, quiet "R" only)
+    let black_rev = [0u8, 0, 0, 255].repeat((SCREEN_W * SCREEN_H) as usize);
+    renderer.upload_reverse_rgba(&black_rev);
+    live_eng.handle_input(KodoInput::CameraSignalChanged(false), lt);
+    live_eng.handle_input(KodoInput::ReverseChanged { engaged: true }, lt);
+    step_settled(&mut live_eng, 1, &mut lt);
+    shot("20-reverse-no-signal", &live_eng, &mut renderer)?;
+    live_eng.handle_input(KodoInput::ReverseChanged { engaged: false }, lt);
 
     // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
     let b0 = Instant::now();

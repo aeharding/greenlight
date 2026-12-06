@@ -2,8 +2,8 @@
 //!
 //! Exact `k`/`d` constants and `step_spring` formula matching `index.html` lines 807–871.
 
-use super::data::{freq_to_x, preset_center_x};
-use super::SET_ROW_TOP;
+use super::data::{freq_to_x, preset_center_x, settings_cat_x, SETTINGS_CATS};
+use super::{SET_ROW_TOP, STANDBY_ROW_TOP};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spring {
@@ -81,6 +81,10 @@ pub struct KodoSprings {
     pub home_w: Spring,
     pub set_w: Spring,
     pub fm_w: Spring,
+    pub standby_w: Spring,
+    pub standby_row_y: Spring,
+    pub confirm_w: Spring,
+    pub confirm_focus_x: Spring,
     pub cp_w: Spring,
     pub cp_bg_vis: Spring,
     pub rev_w: Spring,
@@ -152,11 +156,15 @@ impl KodoSprings {
             cam_roll: Spring::new(0.0, 150.0, 23.5),
             cam_yaw: Spring::new(0.0, 150.0, 23.5),
             cam_pitch: Spring::new(0.0, 150.0, 23.5),
-            cat_x: Spring::new(88.0, 250.0, 30.5),
+            cat_x: Spring::new(settings_cat_x(0, SETTINGS_CATS.len()), 250.0, 30.5),
 
             home_w: Spring::new(1.0, 155.0, 24.2),
             set_w: Spring::new(0.0, 155.0, 24.2),
             fm_w: Spring::new(0.0, 155.0, 24.2),
+            standby_w: Spring::new(0.0, 155.0, 24.2),
+            standby_row_y: Spring::new(STANDBY_ROW_TOP, 210.0, 28.2),
+            confirm_w: Spring::new(0.0, 210.0, 28.0),
+            confirm_focus_x: Spring::new(260.0, 250.0, 30.5),
             cp_w: Spring::new(0.0, 160.0, 24.6),
             cp_bg_vis: Spring::new(1.0, 145.0, 23.4),
             rev_w: Spring::new(0.0, 999.0, 99.0),
@@ -227,6 +235,10 @@ impl KodoSprings {
         step_spring(&mut self.home_w, dt);
         step_spring(&mut self.set_w, dt);
         step_spring(&mut self.fm_w, dt);
+        step_spring(&mut self.standby_w, dt);
+        step_spring(&mut self.standby_row_y, dt);
+        step_spring(&mut self.confirm_w, dt);
+        step_spring(&mut self.confirm_focus_x, dt);
         step_spring(&mut self.cp_w, dt);
         step_spring(&mut self.cp_bg_vis, dt);
         // Note: rev_w is strictly instant 0ms hardware cut — never spring-delayed!

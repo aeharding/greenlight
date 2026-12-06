@@ -6,9 +6,8 @@
 //! into a stack-allocated `HalCommandBatch`).
 
 use greenlight_hal::{
-    AudioCommand, CameraEvent, CarCommand, CarEvent, CarKey, DisplayCommand, HudCommand,
-    InputEvent, PowerCommand, PowerEvent, RotaryId, TouchPhase, TunerBand, TunerCommand,
-    VehicleEvent, VehicleSettingCommand, VehicleSettingKey, VehicleSettingValue,
+    AudioCommand, CameraEvent, CarCommand, CarEvent, CarKey, DisplayCommand, InputEvent,
+    PowerCommand, PowerEvent, RotaryId, TouchPhase, TunerBand, TunerCommand, VehicleEvent,
 };
 
 use crate::state::{AudioStream, HardKey, KodoAction, KodoInput, TouchEventKind};
@@ -229,51 +228,26 @@ pub fn kodo_action_to_hal_commands(action: KodoAction) -> HalCommandBatch {
             HalCommandBatch::one(CarCommand::Display(DisplayCommand::SetBrightness { level }))
         }
 
-        // Vehicle settings category (cat_idx == 1) -> CAN/VIP body settings & Active Driving Display HUD
-        KodoAction::SettingChanged {
-            cat_idx: 1,
-            row_idx,
-            value,
-        } => match row_idx {
-            // Row 0: HUD Height (-5..=+5)
-            0 => HalCommandBatch::one(CarCommand::VehicleSetting(VehicleSettingCommand::Set {
-                key: VehicleSettingKey::HudHeight,
-                value: VehicleSettingValue::Int(value),
-            })),
-            // Row 1: HUD Brightness (-3..=+3 -> 0..=100%)
-            1 => {
-                let percent = (((value + 3) * 100) / 6).clamp(0, 100) as u8;
-                HalCommandBatch::one(CarCommand::Hud(HudCommand::SetHudBrightness { percent }))
-            }
-            // Row 2: Walk-Away Lock
-            2 => HalCommandBatch::one(CarCommand::VehicleSetting(VehicleSettingCommand::Set {
-                key: VehicleSettingKey::WalkAwayLock,
-                value: VehicleSettingValue::Bool(value != 0),
-            })),
-            // Row 4: 3-Blink Turn Signal
-            4 => HalCommandBatch::one(CarCommand::VehicleSetting(VehicleSettingCommand::Set {
-                key: VehicleSettingKey::ThreeBlinkTurnSignal,
-                value: VehicleSettingValue::Bool(value != 0),
-            })),
-            // Row 6: Auto Headlight Sensitivity (0=Low, 1=Normal, 2=High)
-            6 => HalCommandBatch::one(CarCommand::VehicleSetting(VehicleSettingCommand::Set {
-                key: VehicleSettingKey::AutoHeadlightSensitivity,
-                value: VehicleSettingValue::Int(value),
-            })),
-            _ => HalCommandBatch::empty(),
-        },
-
         KodoAction::RequestDeepSleep => {
             HalCommandBatch::one(CarCommand::Power(PowerCommand::SignalPowerdownReady))
         }
 
-        // Handled by CarPlay / USB / DSP services inside greenlight-daemon
+        // Handled by CarPlay / USB / DSP / Pairing / Recovery services inside greenlight-daemon.
+        // Note: unimplemented Mazda BCM body/HUD settings were intentionally pruned in v1.0 (#29)
+        // so zero dead HAL commands are emitted.
         KodoAction::FocusCarPlay { .. }
         | KodoAction::ReturnFromCarPlay
         | KodoAction::SetAudioSource(_)
         | KodoAction::UsbSetPlaying(_)
         | KodoAction::UsbSelectTrack(_)
-        | KodoAction::SettingChanged { .. } => HalCommandBatch::empty(),
+        | KodoAction::SettingChanged { .. }
+        | KodoAction::StartBtPairing
+        | KodoAction::CancelBtPairing { .. }
+        | KodoAction::ConnectPairedDevice(_)
+        | KodoAction::RespondSspConfirm { .. }
+        | KodoAction::RetryCarPlay
+        | KodoAction::RequestRebootToStock
+        | KodoAction::RequestClearPairings => HalCommandBatch::empty(),
     }
 }
 
@@ -393,16 +367,13 @@ mod tests {
             })]
         );
 
-        let hud: Vec<CarCommand> = kodo_action_to_hal_commands(KodoAction::SettingChanged {
-            cat_idx: 1,
-            row_idx: 1,
-            value: 3,
-        })
-        .into_iter()
-        .collect();
+        let night_trim: Vec<CarCommand> =
+            kodo_action_to_hal_commands(KodoAction::SetNightTrim(2))
+                .into_iter()
+                .collect();
         assert_eq!(
-            hud,
-            vec![CarCommand::Hud(HudCommand::SetHudBrightness { percent: 100 })]
+            night_trim,
+            vec![CarCommand::Display(DisplayCommand::SetBrightness { level: 3500 })]
         );
 
         let sleep: Vec<CarCommand> =
