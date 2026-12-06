@@ -15,7 +15,7 @@
 use crate::tuner;
 use greenlight_hal::{
     CameraEvent, CarEvent, CarKey, IgnitionState, InputEvent, PowerEvent, ReverseSource, RotaryId,
-    ShutdownReason, TunerEvent, VehicleEvent,
+    ShutdownReason, TunerBand, TunerEvent, VehicleEvent,
 };
 use std::collections::VecDeque;
 
@@ -25,8 +25,9 @@ pub const VIP_SPI_MODE: u8 = 3; // CPOL=1 | CPHA=1
 pub const VIP_IRQ_GPIO: u32 = 42; // GPIO2_IO10 (falling-edge)
 pub const HW_WDI_GPIO: u32 = 84; // GPIO3_IO20 (DO_WDI: pulse 1 -> 300us -> 0 every 500ms!)
 pub const HW_WDI_DISABLE_GPIO: u32 = 87; // GPIO3_IO23 (DO_WDI_DISABLE)
-pub const HW_REVERSE_GPIO: u32 = 43; // GPIO2_IO11 (DI_VIP_SHIFTR: direct SoC reverse sense)
-pub const HW_ACC_SENSE_GPIO: u32 = 106; // GPIO4_IO10 (DI_ACC_SENSE)
+pub const HW_REVERSE_GPIO: u32 = 43; // GPIO2_IO11 (DI_VIP_SHIFTR: raw active-HIGH on Linux 7; stock 3.0.35 sysfs inverted via active_low=1)
+pub const HW_RS485_BUF_EN_GPIO: u32 = 102; // GPIO4_IO06 (DO_RS485_BUF_EN: out lo = RS-485 RX enable, verified in /tmp/dbg/gpio)
+pub const HW_ACC_SENSE_GPIO: u32 = 106; // GPIO4_IO10 (DI_ACC_SENSE: raw active-LOW: 0=ACC ON, 1=ACC OFF)
 pub const VIP_FRAME_LEN: usize = 20;
 
 // ── Special 20-byte control frames (byte 19 is 0x00, NOT checksummed) ────────
@@ -54,9 +55,13 @@ pub const MSG_MAP_POWERDOWN_READY: u16 = 0x0051;
 pub const MSG_SPI_COMM_READY: u16 = 0x0160; // i.MX6 -> VIP (len 0, vim_app::iuc_sendSPICommReady)
 pub const MSG_MAP_BOOT_FAIL: u16 = 0x020a;
 
-// VIP -> i.MX6 Power / Input / Vehicle messages (binary payload)
+// VIP -> i.MX6 Power / ATOD / Input / Vehicle messages (binary payload)
 pub const MSG_SYS_POWER_STATE: u16 = 0x0041; // [02, 00] = ACC off / standby
 pub const MSG_POWER_MODE: u16 = 0x0044; // [02, 00] = ACC off
+/// Verified ATOD / Battery Monitor response 1 (`vim_app::iuc_Rx_Process_Request @ 0xda88, 0x1bdbc`).
+pub const MSG_ATOD_RESPONSE_1: u16 = 0x0081;
+/// Verified ATOD / Battery Monitor response 2 (`vim_app::iuc_Rx_Process_Request @ 0xda94, 0x1bdbc`).
+pub const MSG_ATOD_RESPONSE_2: u16 = 0x0083;
 pub const MSG_VOLUME_ROTARY_CW: u16 = 0x0084; // Encoder 1 CW (Volume Knob)
 pub const MSG_VOLUME_ROTARY_CCW: u16 = 0x0085; // Encoder 1 CCW (Volume Knob)
 pub const MSG_COMMANDER_ROTARY_CW: u16 = 0x0086; // Encoder 2 CW (Commander Knob — verified live!)
@@ -64,9 +69,18 @@ pub const MSG_COMMANDER_ROTARY_CCW: u16 = 0x0087; // Encoder 2 CCW (Commander Kn
 pub const MSG_ALL_BUTTONS_RELEASED: u16 = 0x008a; // vim_app keyapp_MsgHandler release
 pub const MSG_GPIO_STATUS: u16 = 0x00c0;
 pub const MSG_CAN_DAY_MODE: u16 = 0x00e0;
-pub const MSG_SAFE_SHUTDOWN: u16 = 0x00e1; // len 0
+pub const MSG_SAFE_SHUTDOWN: u16 = 0x00e1; // len 0 (also triggered by VIP on battery voltage OOB)
 pub const MSG_CAN_IGNITION: u16 = 0x00e2;
+/// Verified VBS Wheel Speed (`vim_app::iuc_Rx_Process_Request @ 0xdc34 -> iuc_SendWSMsg`).
+pub const MSG_WHEEL_SPEED: u16 = 0x0100;
+/// Verified VBS Yaw Rate (`vim_app::iuc_Rx_Process_Request @ 0xdc50/0xdef0 -> iuc_SendYRMsg`).
+pub const MSG_YAW_RATE: u16 = 0x0116;
+/// Verified VBS Lamp Control Status / Reverse Lamp (`vim_app @ 0xdc70 -> iuc_SendRvrseLmpMsg`, byte `[1]`).
 pub const MSG_REVERSE_LAMP: u16 = 0x0118;
+/// Verified VBS Engine Info 1 / Slope (`vim_app @ 0xdce0/0xdf04 -> iuc_SendEIMsg`).
+pub const MSG_ENGINE_INFO_1: u16 = 0x011e;
+/// Verified VBS Ready (`vim_app @ 0xdd00`, `"VBS Ready Received" @ 0x1be18`).
+pub const MSG_VBS_READY: u16 = 0x0144;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VipMessage {
@@ -137,6 +151,105 @@ pub fn decode_rx(raw: &[u8; VIP_FRAME_LEN]) -> RxFrame {
     })
 }
 
+/// Raw VIP ATOD / Battery Monitor response (`0x0081` or `0x0083`).
+///
+/// Verified in stock Mazda v74 `/jci/vim/vim_app::iuc_Rx_Process_Request @ 0xda84..0xdaf8`
+/// (`"ATOD or Batt Monitor response received." @ 0x1bdbc`). Stock `vim_app` forwards raw bytes
+/// verbatim over IPC without scaling; ADC-count-to-mV conversion therefore requires an explicit
+/// bench-verified [`AtodCalibration`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtodSample {
+    pub msg_id: u16,
+    pub payload: [u8; 16],
+    pub len: u8,
+}
+
+/// Explicit linear calibration converting a 16-bit ATOD ADC reading to millivolts:
+/// `mv = offset_mv + (raw_counts * numerator_mv) / denominator`.
+///
+/// Intentionally omits `Default` so unverified scaling constants can never silently ship.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtodCalibration {
+    /// Byte offset of the 16-bit ADC value within the ATOD payload (`0..=14`).
+    pub byte_offset: usize,
+    /// `true` for big-endian wire order, `false` for little-endian.
+    pub big_endian: bool,
+    /// Millivolt numerator (`> 0`).
+    pub numerator_mv: u32,
+    /// Millivolt denominator (`> 0`).
+    pub denominator: u32,
+    /// Signed millivolt offset (e.g. series protection diode drop).
+    pub offset_mv: i32,
+    /// Minimum plausible battery voltage in mV (e.g. `5_000`).
+    pub min_valid_mv: u16,
+    /// Maximum plausible battery voltage in mV (e.g. `20_000`).
+    pub max_valid_mv: u16,
+}
+
+impl AtodSample {
+    /// Decode a raw `0x0081` or `0x0083` VIP frame into an [`AtodSample`] (rejects empty payloads).
+    pub fn from_vip_message(msg: &VipMessage) -> Option<Self> {
+        if !matches!(msg.msg_id, MSG_ATOD_RESPONSE_1 | MSG_ATOD_RESPONSE_2) {
+            return None;
+        }
+        if msg.payload.is_empty() {
+            return None;
+        }
+        let len = msg.payload.len().min(16);
+        let mut payload = [0u8; 16];
+        payload[..len].copy_from_slice(&msg.payload[..len]);
+        Some(Self {
+            msg_id: msg.msg_id,
+            payload,
+            len: len as u8,
+        })
+    }
+
+    pub fn payload_bytes(&self) -> &[u8] {
+        &self.payload[..self.len as usize]
+    }
+
+    /// Extract a 16-bit raw ADC count at `byte_offset`, returning `None` if out of bounds.
+    pub fn raw_u16(&self, byte_offset: usize, big_endian: bool) -> Option<u16> {
+        let end = byte_offset.checked_add(2)?;
+        if end > self.len as usize {
+            return None;
+        }
+        let pair = [self.payload[byte_offset], self.payload[byte_offset + 1]];
+        Some(if big_endian {
+            u16::from_be_bytes(pair)
+        } else {
+            u16::from_le_bytes(pair)
+        })
+    }
+
+    /// Convert this raw ATOD sample to battery millivolts using a bench-verified [`AtodCalibration`].
+    /// Fail-closed: returns `None` on invalid calibration parameters, out-of-bounds offset, or
+    /// readings outside `[min_valid_mv, max_valid_mv]`.
+    pub fn to_millivolts(&self, cal: &AtodCalibration) -> Option<u16> {
+        if cal.denominator == 0 || cal.numerator_mv == 0 || cal.min_valid_mv > cal.max_valid_mv {
+            return None;
+        }
+        let raw = self.raw_u16(cal.byte_offset, cal.big_endian)? as i64;
+        let scaled = (raw * cal.numerator_mv as i64) / cal.denominator as i64;
+        let mv = scaled.checked_add(cal.offset_mv as i64)?;
+        if mv < cal.min_valid_mv as i64 || mv > cal.max_valid_mv as i64 {
+            return None;
+        }
+        u16::try_from(mv).ok()
+    }
+}
+
+/// FMVSS 111 powerdown eligibility check: never initiate VIP powerdown while Reverse is active.
+pub const fn should_trigger_powerdown(
+    handle_shutdown: bool,
+    safe_shutdown_seen: bool,
+    acc_debounce_expired: bool,
+    reverse_engaged: bool,
+) -> bool {
+    handle_shutdown && !reverse_engaged && (safe_shutdown_seen || acc_debounce_expired)
+}
+
 /// Maximum plausible rotary detents in a single VIP SPI frame (guards against corrupt count bytes).
 /// Aligned with `hardkeys::MAX_ROTARY_BURST_STEPS` so fast rotary spins never silently clip steps.
 pub const VIP_MAX_ROTARY_STEPS_PER_FRAME: i32 = 16;
@@ -172,9 +285,17 @@ pub struct VipLinkState {
     pub vip_hello_seen: bool,
     pub safe_shutdown_seen: bool,
     pub acc_off_seen: bool,
-    /// Explicit opt-in gate for provisional `VBS_RADIO` VIP SPI RX frames (`0x0110`/`0x0111`).
-    /// Defaults to `false` on real hardware until NAND-extracted IDs are verified (P0-4).
+    pub atod_frames_rx: u64,
+    last_atod_sample: Option<AtodSample>,
+    /// Explicit opt-in gate for verified stock Mazda v74 `VBS_RADIO` VIP SPI RX frames
+    /// (`0x0195`, `0x0196`, `0x0197`, `0x0198`, `0x01b5`). Defaults to `false` until live vehicle/TAU testing.
     vip_radio_rx_enabled: bool,
+    tau_connect_standby: Option<u8>,
+    tuner_band: Option<TunerBand>,
+    tuner_freq_khz: Option<u32>,
+    tuner_stereo: bool,
+    tuner_signal_strength: u8,
+    tuner_ps_name: Option<String>,
     pressed_buttons: Vec<CarKey>,
 }
 
@@ -201,19 +322,37 @@ impl VipLinkState {
             vip_hello_seen: false,
             safe_shutdown_seen: false,
             acc_off_seen: false,
+            atod_frames_rx: 0,
+            last_atod_sample: None,
             vip_radio_rx_enabled: false,
+            tau_connect_standby: None,
+            tuner_band: None,
+            tuner_freq_khz: None,
+            tuner_stereo: false,
+            tuner_signal_strength: 0,
+            tuner_ps_name: None,
             pressed_buttons: Vec::with_capacity(4),
         }
     }
 
-    /// Enable or disable decoding provisional `VBS_RADIO` RX frames (`0x0110`/`0x0111`).
-    /// Keep disabled (`false`) on live hardware until stock NAND MsgIDs are verified.
+    /// Most recent raw VIP ATOD / Battery Monitor response (`0x0081` or `0x0083`), if received.
+    pub fn last_atod_sample(&self) -> Option<AtodSample> {
+        self.last_atod_sample
+    }
+
+    /// Enable or disable decoding verified stock Mazda v74 `VBS_RADIO` RX frames
+    /// (`0x0195..=0x0198`, `0x01b5`). Defaults to `false` until live vehicle/TAU validation.
     pub fn set_vip_radio_rx_enabled(&mut self, enabled: bool) {
         self.vip_radio_rx_enabled = enabled;
     }
 
     pub fn is_vip_radio_rx_enabled(&self) -> bool {
         self.vip_radio_rx_enabled
+    }
+
+    /// Last received `0x0195` (`MSG_TAU_STATUS`) bit 3 `ConnectStandby` state (`0=Standby, 1=Connected, 2=Disconnected`).
+    pub fn tau_connect_standby(&self) -> Option<u8> {
+        self.tau_connect_standby
     }
 
     /// Currently held physical keys tracked across `0x008b..=0x00bb` and `0x008a`.
@@ -364,6 +503,12 @@ impl VipLinkState {
                     }
                 }
             }
+            MSG_ATOD_RESPONSE_1 | MSG_ATOD_RESPONSE_2 => {
+                if let Some(sample) = AtodSample::from_vip_message(msg) {
+                    self.atod_frames_rx = self.atod_frames_rx.saturating_add(1);
+                    self.last_atod_sample = Some(sample);
+                }
+            }
             MSG_COMMANDER_ROTARY_CW => {
                 let steps = decode_rotary_steps(&msg.payload);
                 if steps > 0 {
@@ -511,17 +656,103 @@ impl VipLinkState {
                     }));
                 }
             }
-            tuner::MSG_RADIO_STATUS | tuner::MSG_RADIO_SEEK_COMPLETE
+            tuner::MSG_TAU_STATUS
+            | tuner::MSG_RADIO_STATUS
+            | tuner::MSG_RDS_STATUS
+            | tuner::MSG_PSN_STATUS
+            | tuner::MSG_TAU_TEST_MODE_RESP
                 if self.vip_radio_rx_enabled =>
             {
-                if let Some(status) = tuner::decode_vip_radio_msg(msg) {
-                    events.push(CarEvent::Tuner(TunerEvent::Tuned {
-                        band: status.band,
-                        freq_khz: status.freq_khz,
-                        station_name: None,
-                        stereo: status.stereo,
-                        signal_strength: status.signal_strength,
-                    }));
+                if let Some(rx) = tuner::decode_vbs_radio_rx(msg) {
+                    match rx {
+                        tuner::VbsRadioRxMessage::TauStatus(st) => {
+                            if let Some(conn) = st.connect_standby {
+                                self.tau_connect_standby = Some(conn);
+                            }
+                        }
+                        tuner::VbsRadioRxMessage::PsnStatus(psn) => {
+                            // Fail-closed on unrecognized wire band byte.
+                            if psn.raw_band.is_some() && psn.band.is_none() {
+                                return;
+                            }
+                            let next_band = psn.band.or(self.tuner_band);
+                            let resolved_freq = match (psn.freq_step, next_band) {
+                                (Some(step), Some(b)) => {
+                                    let Some(f) = tuner::na_step_to_freq_khz(b, step) else {
+                                        // Out-of-range or step-0 frame: fail closed without emitting stale freq.
+                                        return;
+                                    };
+                                    Some(f)
+                                }
+                                (Some(_), None) => return,
+                                (None, _) => None,
+                            };
+                            let band_changed = next_band.is_some() && next_band != self.tuner_band;
+                            if band_changed {
+                                self.tuner_band = next_band;
+                                self.tuner_freq_khz = None;
+                                self.tuner_ps_name = None;
+                                self.tuner_stereo = false;
+                            }
+                            if let Some(f) = resolved_freq {
+                                if self.tuner_freq_khz != Some(f) {
+                                    self.tuner_ps_name = None;
+                                    self.tuner_stereo = false;
+                                }
+                                self.tuner_freq_khz = Some(f);
+                            }
+                            if psn.has_ps_field {
+                                self.tuner_ps_name = psn.ps_name;
+                            }
+                            if let (Some(band), Some(freq_khz)) =
+                                (self.tuner_band, self.tuner_freq_khz)
+                            {
+                                events.push(CarEvent::Tuner(TunerEvent::Tuned {
+                                    band,
+                                    freq_khz,
+                                    station_name: self.tuner_ps_name.clone(),
+                                    stereo: self.tuner_stereo,
+                                    signal_strength: self.tuner_signal_strength,
+                                }));
+                            }
+                        }
+                        tuner::VbsRadioRxMessage::RadioStatus(st) => {
+                            if let Some(stereo) = st.stereo {
+                                let changed = self.tuner_stereo != stereo;
+                                self.tuner_stereo = stereo;
+                                if changed
+                                    && let (Some(band), Some(freq_khz)) =
+                                        (self.tuner_band, self.tuner_freq_khz)
+                                {
+                                    events.push(CarEvent::Tuner(TunerEvent::Tuned {
+                                        band,
+                                        freq_khz,
+                                        station_name: self.tuner_ps_name.clone(),
+                                        stereo,
+                                        signal_strength: self.tuner_signal_strength,
+                                    }));
+                                }
+                            }
+                        }
+                        tuner::VbsRadioRxMessage::TestMode(metrics) => {
+                            let strength = metrics.electric_strength.min(100);
+                            let changed = self.tuner_signal_strength != strength;
+                            self.tuner_signal_strength = strength;
+                            if changed
+                                && let (Some(band), Some(freq_khz)) =
+                                    (self.tuner_band, self.tuner_freq_khz)
+                            {
+                                events.push(CarEvent::Tuner(TunerEvent::Tuned {
+                                    band,
+                                    freq_khz,
+                                    station_name: self.tuner_ps_name.clone(),
+                                    stereo: self.tuner_stereo,
+                                    signal_strength: strength,
+                                }));
+                            }
+                        }
+                        tuner::VbsRadioRxMessage::RdsStatus(_) => {}
+                    }
                 }
             }
             _ => {}
@@ -714,6 +945,8 @@ pub mod linux {
             let mut last_wdi = Instant::now() - Duration::from_secs(1);
             let mut last_log = Instant::now();
             let mut acc_off_since: Option<Instant> = None;
+            let mut reverse_active = false;
+            let mut reverse_shutdown_inhibit_logged = false;
             let mut irq_count: u64 = 0;
             let mut tx_data_count: u64 = 0;
             let mut wdi_kicks: u64 = 0;
@@ -789,6 +1022,10 @@ pub mod linux {
                         println!("HAL_EVENT [{:6.2}s]: {:?}", started.elapsed().as_secs_f64(), ev);
                         match ev {
                             CarEvent::Camera(CameraEvent::ReverseChanged { engaged, .. }) => {
+                                reverse_active = *engaged;
+                                if !*engaged {
+                                    reverse_shutdown_inhibit_logged = false;
+                                }
                                 if let Some(t) = telemetry {
                                     t.reverse_engaged.store(*engaged, Ordering::Relaxed);
                                 }
@@ -817,8 +1054,29 @@ pub mod linux {
                     let acc_debounce_expired = acc_off_since
                         .map(|t0| t0.elapsed() >= Duration::from_secs(6))
                         .unwrap_or(false);
+                    let reverse_engaged = reverse_active
+                        || telemetry
+                            .map(|t| t.reverse_engaged.load(Ordering::Relaxed))
+                            .unwrap_or(false);
 
-                    if handle_shutdown && (state.safe_shutdown_seen || acc_debounce_expired) {
+                    if handle_shutdown
+                        && reverse_engaged
+                        && (state.safe_shutdown_seen || acc_debounce_expired)
+                        && !reverse_shutdown_inhibit_logged
+                    {
+                        reverse_shutdown_inhibit_logged = true;
+                        println!(
+                            "VIP_SHUTDOWN_INHIBITED_FMVSS111 (reverse_engaged=true safe_shutdown={} acc_off={})",
+                            state.safe_shutdown_seen, state.acc_off_seen
+                        );
+                    }
+
+                    if should_trigger_powerdown(
+                        handle_shutdown,
+                        state.safe_shutdown_seen,
+                        acc_debounce_expired,
+                        reverse_engaged,
+                    ) {
                         println!(
                             "VIP_SAFE_SHUTDOWN_TRIGGERED (safe_shutdown={} acc_off={}) -> sending powerdown sequence!",
                             state.safe_shutdown_seen, state.acc_off_seen
@@ -1038,29 +1296,66 @@ mod tests {
             })]
         );
 
-        let radio = tuner::RadioVipStatus {
-            band: greenlight_hal::TunerBand::Fm,
-            freq_khz: 89_900,
-            stereo: true,
-            rds_locked: true,
-            seeking: false,
-            seek_complete: false,
-            signal_strength: 91,
+        let psn = tuner::TauPsnStatus::from_na_tuned(
+            greenlight_hal::TunerBand::Fm,
+            89_900,
+            tuner::RADIO_MODE_NORMAL,
+            Some("WORT    "),
+        )
+        .to_vip_message()
+        .encode();
+        let stereo = tuner::TauRadioStatus {
+            ant_b_status: None,
+            stereo: Some(true),
+            preset_channel: None,
         }
         .to_vip_message()
         .encode();
-        // Provisional VBS_RADIO 0x0110 is gated OFF by default on live VIP RX (P0-4).
-        let (_, evs6_gated) = st.on_rx_frame(&radio, false);
+        let rssi = tuner::TauTestModeMetrics {
+            electric_strength: 91,
+            offset: 0,
+            contiguity: 0,
+            multipath: 0,
+            quality: 91,
+            auto_gain: 0,
+            pilot: 1,
+        }
+        .to_vip_message()
+        .encode();
+        // Verified VBS_RADIO 0x0198/0x0196/0x01b5 stays gated OFF by default on live VIP RX until vehicle TAU test.
+        let (_, evs6_gated) = st.on_rx_frame(&psn, false);
         assert!(evs6_gated.is_empty());
 
         st.set_vip_radio_rx_enabled(true);
-        let (_, evs6) = st.on_rx_frame(&radio, false);
+        let (_, evs6_psn) = st.on_rx_frame(&psn, false);
         assert_eq!(
-            evs6,
+            evs6_psn,
             vec![CarEvent::Tuner(TunerEvent::Tuned {
                 band: greenlight_hal::TunerBand::Fm,
                 freq_khz: 89_900,
-                station_name: None,
+                station_name: Some("WORT".into()),
+                stereo: false,
+                signal_strength: 0,
+            })]
+        );
+        let (_, evs6_st) = st.on_rx_frame(&stereo, false);
+        assert_eq!(
+            evs6_st,
+            vec![CarEvent::Tuner(TunerEvent::Tuned {
+                band: greenlight_hal::TunerBand::Fm,
+                freq_khz: 89_900,
+                station_name: Some("WORT".into()),
+                stereo: true,
+                signal_strength: 0,
+            })]
+        );
+        let (_, evs6_rssi) = st.on_rx_frame(&rssi, false);
+        assert_eq!(
+            evs6_rssi,
+            vec![CarEvent::Tuner(TunerEvent::Tuned {
+                band: greenlight_hal::TunerBand::Fm,
+                freq_khz: 89_900,
+                station_name: Some("WORT".into()),
                 stereo: true,
                 signal_strength: 91,
             })]
@@ -1237,5 +1532,98 @@ mod tests {
         }
         .encode();
         assert!(st.on_rx_frame(&push_up, false).1.is_empty());
+    }
+
+    #[test]
+    fn fmvss111_powerdown_guard_inhibits_shutdown_while_reverse_engaged() {
+        // Never allow Safe_Shutdown or ACC-OFF powerdown while Reverse is active!
+        assert!(!should_trigger_powerdown(true, true, false, true));
+        assert!(!should_trigger_powerdown(true, false, true, true));
+        assert!(!should_trigger_powerdown(true, true, true, true));
+
+        // Proceeds immediately once Reverse disengages (and never if handle_shutdown == false)
+        assert!(should_trigger_powerdown(true, true, false, false));
+        assert!(should_trigger_powerdown(true, false, true, false));
+        assert!(!should_trigger_powerdown(true, false, false, false));
+        assert!(!should_trigger_powerdown(false, true, true, false));
+    }
+
+    #[test]
+    fn atod_0081_0083_capture_and_explicit_calibration_fail_closed() {
+        let mut st = VipLinkState::new();
+        assert_eq!(st.atod_frames_rx, 0);
+        assert!(st.last_atod_sample().is_none());
+
+        // Empty ATOD payload is rejected cleanly
+        let empty = VipMessage::empty(MSG_ATOD_RESPONSE_1).encode();
+        let (_, evs0) = st.on_rx_frame(&empty, false);
+        assert!(evs0.is_empty());
+        assert_eq!(st.atod_frames_rx, 0);
+        assert!(st.last_atod_sample().is_none());
+
+        // Valid 0x0081 LE 10-bit ADC sample: 768 counts * 16000 / 1024 + 300 = 12300 mV
+        let frame_81 = VipMessage {
+            msg_id: MSG_ATOD_RESPONSE_1,
+            payload: vec![0x00, 0x03, 0xaa],
+        }
+        .encode();
+        let (_, evs1) = st.on_rx_frame(&frame_81, false);
+        assert!(evs1.is_empty());
+        assert_eq!(st.atod_frames_rx, 1);
+        let s1 = st.last_atod_sample().expect("captured 0x0081 ATOD sample");
+        assert_eq!(s1.msg_id, MSG_ATOD_RESPONSE_1);
+        assert_eq!(s1.payload_bytes(), &[0x00, 0x03, 0xaa]);
+        assert_eq!(s1.raw_u16(0, false), Some(768));
+
+        let cal = AtodCalibration {
+            byte_offset: 0,
+            big_endian: false,
+            numerator_mv: 16_000,
+            denominator: 1024,
+            offset_mv: 300,
+            min_valid_mv: 5_000,
+            max_valid_mv: 20_000,
+        };
+        assert_eq!(s1.to_millivolts(&cal), Some(12_300));
+
+        // 0x0083 BE sample at offset 1: 0x0300 = 768 counts -> 12300 mV
+        let frame_83 = VipMessage {
+            msg_id: MSG_ATOD_RESPONSE_2,
+            payload: vec![0x01, 0x03, 0x00],
+        }
+        .encode();
+        let _ = st.on_rx_frame(&frame_83, false);
+        assert_eq!(st.atod_frames_rx, 2);
+        let s2 = st.last_atod_sample().expect("captured 0x0083 ATOD sample");
+        assert_eq!(s2.msg_id, MSG_ATOD_RESPONSE_2);
+        let cal_be = AtodCalibration {
+            byte_offset: 1,
+            big_endian: true,
+            ..cal
+        };
+        assert_eq!(s2.to_millivolts(&cal_be), Some(12_300));
+
+        // Fail-closed checks: zero denominator, out-of-bounds offset, and out-of-range mV
+        assert_eq!(
+            s2.to_millivolts(&AtodCalibration {
+                denominator: 0,
+                ..cal_be
+            }),
+            None
+        );
+        assert_eq!(
+            s2.to_millivolts(&AtodCalibration {
+                byte_offset: 2,
+                ..cal_be
+            }),
+            None
+        );
+        assert_eq!(
+            s2.to_millivolts(&AtodCalibration {
+                min_valid_mv: 13_000,
+                ..cal_be
+            }),
+            None
+        );
     }
 }

@@ -6,7 +6,7 @@
 //! - `i2c-2 @ 0x10`: Apple MFi 2.0C Auth Coprocessor (Reset GPIO1_IO16)
 //! - `spidev1.0` (`ecspi2 @ 0x0200c000`, 4 MHz, Mode 3): Renesas VIP MCU (IRQ GPIO2_IO10)
 //! - `uart1` (`/dev/ttymxc0`, 230400 8E1): 7" Mazda LVDS Display MCU (Touch + Backlight `0..=5000`)
-//! - `uart5` (`/dev/ttymxc4`, RS-485 `jciTds`): Live FM RDS/RBDS & HD Radio PAD metadata
+//! - `uart5` (`/dev/ttymxc4`, 500 kbps 8N1 `O_RDONLY`, `DO_RS485_BUF_EN` `gpio-102` LOW): RS-485 `jciTds`/`SDLP` FM RDS/RBDS & HD Radio metadata
 //! - `ecspi1` (`mx25l6405d` NOR flash), `gpmi` NAND, `usdhc3` eMMC, `ocotp` eFuses:
 //!   DISABLED for zero brick risk.
 
@@ -56,8 +56,8 @@ pub struct MazdaGen1Hal<A: AudioHardware = MockAudioHardware, B: BacklightSink =
     pub backlight: DayNightBacklightController<B>,
     pub hardkeys: SmartHardKeyDecoder,
     now_ms: u64,
-    /// Explicit opt-in gate for provisional `VBS_RADIO` VIP SPI TX frames (`0x0101..0x0105`).
-    /// Defaults to `false` on real hardware until exact Mazda NAND MsgIDs are bench-verified (P0-4).
+    /// Explicit opt-in gate for verified stock Mazda v74 `VBS_RADIO`/`VBS_AM` VIP SPI TX frames
+    /// (`0x0192`, `0x01a1`, `0x01b4`). Defaults to `false` until tested on a live vehicle/donor TAU.
     vip_radio_tx_enabled: bool,
     events: VecDeque<CarEvent>,
     vip_outbox: VecDeque<VipMessage>,
@@ -90,8 +90,8 @@ impl<A: AudioHardware, B: BacklightSink> MazdaGen1Hal<A, B> {
         }
     }
 
-    /// Enable or disable live VIP SPI transmission of provisional `VBS_RADIO` frames (`0x0101..0x0105`).
-    /// Must remain `false` on production hardware until NAND-extracted IDs are verified on bench.
+    /// Enable or disable live VIP SPI transmission of verified stock Mazda v74 `VBS_RADIO`/`VBS_AM`
+    /// frames (`0x0192`, `0x01a1`, `0x01b4`). Defaults to `false` until live vehicle/TAU testing.
     pub fn set_vip_radio_tx_enabled(&mut self, enabled: bool) {
         self.vip_radio_tx_enabled = enabled;
     }
@@ -173,8 +173,24 @@ impl<A: AudioHardware, B: BacklightSink> CarHal for MazdaGen1Hal<A, B> {
                 }
             }
             CarCommand::Tuner(tuner_cmd) => {
+                // If switching bands (FM <-> AM), stock Mazda VBS sends `0x01b4` SourceSelect
+                // before `0x01a1` DirectControl.
+                let band_switch_msg = match tuner_cmd {
+                    greenlight_hal::TunerCommand::SetFrequency { band, .. }
+                        if band != self.tuner.band() =>
+                    {
+                        Some(tuner::encode_band_cmd(
+                            band,
+                            tuner::band_to_audio_source(self.tuner.band()),
+                        ))
+                    }
+                    _ => None,
+                };
                 let (vip_msg, ev) = self.tuner.handle_command(tuner_cmd);
                 if self.vip_radio_tx_enabled {
+                    if let Some(sw) = band_switch_msg {
+                        self.vip_outbox.push_back(sw);
+                    }
                     self.vip_outbox.push_back(vip_msg);
                 }
                 if let Some(e) = ev {
@@ -239,7 +255,7 @@ mod tests {
             }))
         ));
 
-        // Explicit opt-in enables VIP SPI radio TX for bench/simulator validation.
+        // Explicit opt-in enables verified VIP SPI radio TX (0x01a1 DirectControl; 0x01b4 on band switch).
         hal.set_vip_radio_tx_enabled(true);
         hal.send_command(CarCommand::Tuner(TunerCommand::SetFrequency {
             band: TunerBand::Fm,
@@ -247,7 +263,22 @@ mod tests {
         }))
         .unwrap();
         let tx = hal.pop_vip_tx().expect("expected opt-in VIP radio tune frame");
-        assert_eq!(tx.msg_id, tuner::MSG_RADIO_TUNE_FREQ);
+        assert_eq!(tx.msg_id, tuner::MSG_RADIO_DIRECT_CONTROL);
+        assert_eq!(tx.payload, vec![0xA0, 0x09, 12, 0, 0, 0, 0, 0]);
+        let _ = hal.poll_event().unwrap();
+
+        // Band switch FM -> AM emits verified 0x01b4 SourceSelect BEFORE 0x01a1 DirectControl!
+        hal.send_command(CarCommand::Tuner(TunerCommand::SetFrequency {
+            band: TunerBand::Am,
+            freq_khz: 1_010,
+        }))
+        .unwrap();
+        let tx_sw = hal.pop_vip_tx().expect("expected 0x01b4 SourceSelect");
+        assert_eq!(tx_sw.msg_id, tuner::MSG_AM_SOURCE_SELECT);
+        assert_eq!(tx_sw.payload, vec![0xA0, 0x68, tuner::AUDIO_SRC_AM, tuner::AUDIO_SRC_FM]);
+        let tx_am = hal.pop_vip_tx().expect("expected 0x01a1 AM DirectControl");
+        assert_eq!(tx_am.msg_id, tuner::MSG_RADIO_DIRECT_CONTROL);
+        assert_eq!(tx_am.payload, vec![0xA0, 0x09, 49, 0, 0, 0, 0, 0]);
         let _ = hal.poll_event().unwrap();
 
         // Display brightness updates LVDS backlight sink cleanly

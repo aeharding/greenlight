@@ -175,6 +175,17 @@
 	status = "okay";
 };
 
+/* UART5 (0x021f4000, GIC IRQ 62): TAU RS-485 link (/dev/ttymxc4, 500 kbps 8N1 read-only jciTds/SDLP).
+ * Stock kernel sets IRTS+CTSC (no HW RTS/CTS), keeps DO_RS485_BUF_EN (KEY_COL0 / GPIO4_IO06 = gpio-102,
+ * devmem 0x020e01f8 = 0x15) LOW for receive-only mode, and muxes UART5 on KEY_COL1/KEY_ROW1 (CSI0_DAT14/15
+ * eliminated by devmem 0x020e0290/0x020e0294 = 0x15). Omit pinctrl-0 to preserve stock IOMUXC pinmux
+ * across kexec, and delete dmas/dma-names for deterministic PIO RX. */
+&uart5 {
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	status = "okay";
+};
+
 /* AUDMUX: exact verified Mazda Gen-1 routing SSI1 (port 0) <-> AUD4 (port 3) */
 &audmux {
 	status = "okay";

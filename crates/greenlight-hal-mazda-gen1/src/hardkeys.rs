@@ -130,9 +130,17 @@ impl ReverseGpioSource for MockReverseGpio {
 /// Holds an open file descriptor to `/sys/class/gpio/gpio<N>/value` so polling uses
 /// `seek(0) + read` on a stack buffer with zero heap allocations and zero open/close churn.
 ///
-/// **Hardware Polarity Note (P1-2):** `DI_ACC_SENSE` (`gpio-106`) on Mazda Gen-1 is active-LOW;
-/// verify `GPIO43` (`DI_VIP_SHIFTR`) live idle vs Reverse level on bench hardware (`t54`) and
-/// pass the verified `active_high` flag to [`Self::open`].
+/// **Verified Polarity (5-Way Double-Inversion Proof):**
+/// - Raw hardware pin in live stock `/tmp/dbg/gpio` at idle (not in Reverse): `gpio-43 in lo` (`0`).
+/// - Stock 3.0.35 sysfs `/sys/devices/virtual/gpio/Reverse/value` at idle: `'1'` (inverted by
+///   kernel `active_low = 1`).
+/// - All three stock Reverse consumers independently invert back:
+///   `/jci/lvds/lvds_service::lvds_reverse_thread @ 0x137f0..0x1382c`,
+///   `/jci/system/svcjciblmsystem.so::system_hsrm_ReverseGearPoller @ 0xf8590..0xf8750`, and
+///   `/usr/bin/v4lcapture::CV4LPortPinListener::process @ 0x1feec` (`eor r0, r0, #1`) all treat
+///   `'0'` as Reverse ON and `'1'` as Reverse OFF.
+/// - Therefore, on raw Mainline Linux 7 `/sys/class/gpio/gpio43/value` (`active_low = 0`), the
+///   double inversion cancels and **`GPIO43` is active-HIGH (`1` = Reverse ON, `0` = Normal)**.
 #[cfg(target_os = "linux")]
 pub struct LinuxReverseGpio {
     gpio: u32,
@@ -142,10 +150,7 @@ pub struct LinuxReverseGpio {
 
 #[cfg(target_os = "linux")]
 impl LinuxReverseGpio {
-    /// Open `HW_REVERSE_GPIO` (`GPIO43`) with explicit bench-verified polarity.
-    ///
-    /// Prefer passing explicit `active_high` via [`Self::open`] once `GPIO43` polarity is
-    /// confirmed on live bench hardware.
+    /// Open `HW_REVERSE_GPIO` (`GPIO43`) with verified raw Mainline Linux polarity (`active_high = true`).
     pub fn open_default() -> Result<Self, HalError> {
         Self::open(HW_REVERSE_GPIO, true)
     }

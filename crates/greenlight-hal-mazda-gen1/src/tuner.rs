@@ -1,53 +1,163 @@
 //! Mazda Gen-1 Dual-Bus FM/AM Tuner (TAU) & Live RDS/RBDS HAL
 //!
 //! Coordinates with GitHub Issues #4 & #9:
-//! - **Bus 1 (Control / Tuning / Audio Route):** Vehicle CAN ↔ Renesas VIP SPI
-//!   (`VBS_RADIO` message range `0x0100..=0x01ff`, excluding `0x0118` Reverse Lamp
-//!   and `0x0160` SPI Comm Ready).
-//! - **Bus 2 (Live RDS/RBDS & HD Radio PAD):** Dedicated RS-485 serial link on
-//!   i.MX6 `UART5` (`/dev/ttymxc4`, IRQ 62) + `DO_RS485_BUF_EN` (`jciTds`).
+//! - **Bus 1 (Control / Tuning / Audio Route / RDS Status):** Vehicle Private CAN ↔ Renesas VIP SPI
+//!   (`vim_app::iuc_Rx_Process_Request @ 0xdc2c..0xdd64` ↔ `libjcimod_can.so` ↔
+//!   `libjcimod_radio.so` / `libjcimod_am.so`).
+//!   All `VBS_RADIO` / `VBS_AM` TX & RX MsgIDs, payload layouts, PID-bitmask packing, audio source
+//!   indices, and North America (`region == 2`) FM/AM frequency-step formulas in this module are
+//!   extracted verbatim from stock Mazda Connect Gen-1 `74.00.324A NA` unstripped binaries:
+//!   - `/jci/vbs/modules/libjcimod_radio.so`
+//!   - `/jci/vbs/modules/libjcimod_am.so`
+//!   - `/jci/vbs/modules/libjcimod_can.so`
+//!   - `/jci/vim/vim_app`
+//! - **Bus 2 (Live RDS/RBDS & HD Radio PAD):** Dedicated receive-only RS-485 serial link on
+//!   i.MX6 `UART5` (`/dev/ttymxc4` @ `0x021f4000`, GIC IRQ 62, `500_000` bps `B500000` 8N1,
+//!   `O_RDONLY`, `16 KiB` RX buffer) + `DO_RS485_BUF_EN` (`GPIO4_IO06` / `gpio-102`, `out lo`),
+//!   verified from stock Mazda v74 `jciTds` / `SDLP` (`sdlp_serial_if.c:276,310,369`),
+//!   `/tmp/dbg/gpio`, and `sm.conf:514-515`. (Exact binary `SDLP` framing resides in
+//!   `/jci/tds/svcjcitds.so`, not yet pulled from stock NAND, so `JciTdsParser` framing remains
+//!   provisional bench/simulator framing.)
 //! - **Preset Table & Bench RDS Simulator:** Deterministic North American FM/AM
-//!   preset state and reproducible `jciTds` RS-485 packet generator for bench & CI testing.
+//!   preset state and reproducible `VBS_RADIO` + provisional RS-485 generators for bench & CI.
 
 use crate::vip::VipMessage;
 use greenlight_hal::{
     rbds_pty_name, CarEvent, RdsMetadata, TunerBand, TunerCommand, TunerEvent, TunerPreset,
 };
 
-// ── Bus 1: Provisional VBS_RADIO VIP SPI Message IDs (0x0100..=0x01ff) ───────
+// ── Bus 1: Verified Stock Mazda v74 VBS_RADIO & VBS_AM VIP SPI Protocol ──────
 //
-// SAFETY NOTE (P0-4 / Issue #4 Milestone 3): Exact Mazda OEM `VBS_RADIO` SPI MsgIDs
-// and binary payload layouts have NOT yet been extracted from stock NAND (`vim_app` /
-// `mod_radio_manage_svc`). Live VIP TX/RX handling of `0x0101..0x0111` is therefore
-// gated OFF by default (`MazdaGen1Hal::set_vip_radio_tx_enabled(false)` and
-// `VipLinkState::set_vip_radio_rx_enabled(false)`) until verified on bench hardware!
+// 1:1 MsgID pass-through verified across `libjcimod_can.so::VBS_BUS_CAN_SendHandler @ 0x89d8`
+// (`VIMC_SendMessage` -> `vim_app` -> 20-byte VIP SPI frame) and
+// `vim_app::iuc_Rx_Process_Request @ 0xdc2c..0xdd64` -> `libjcimod_can.so::MODCAN_DataReadyToParse_Private @ 0x19018`.
+//
+// Live TX/RX on real hardware stays explicitly opt-in (`MazdaGen1Hal::set_vip_radio_tx_enabled`,
+// `VipLinkState::set_vip_radio_rx_enabled`, both defaulting to `false`) until tested on a vehicle
+// or donor TAU (the standalone bench CMU has no physical TAU attached).
 
-/// Provisional i.MX6 -> VIP: Tune TAU to explicit band + frequency (`[band, freq_khz_le_u32]`).
-pub const MSG_RADIO_TUNE_FREQ: u16 = 0x0101;
-/// Provisional i.MX6 -> VIP: Auto-seek up (`1`) or down (`0`) (`[band, up]`).
-pub const MSG_RADIO_SEEK: u16 = 0x0102;
-/// Provisional i.MX6 -> VIP: Select tuner band (`[band: 0=FM, 1=AM]`).
-pub const MSG_RADIO_BAND: u16 = 0x0103;
-/// Provisional i.MX6 -> VIP: Enable/disable TAU analog audio route (`[enable, band]`).
-pub const MSG_RADIO_AUDIO_ROUTE: u16 = 0x0104;
-/// Provisional i.MX6 -> VIP: Recall stored TAU hardware preset (`[slot_idx]`).
-pub const MSG_RADIO_PRESET_RECALL: u16 = 0x0105;
+/// Common command prefix byte (`data[0]`) for stock `VBS_RADIO` / `VBS_AM` Private CAN TX frames.
+pub const VBS_CMD_PREFIX: u8 = 0xA0;
 
-/// Provisional VIP -> i.MX6: Live TAU tuner status (`[band, freq_khz_le_u32, flags, rssi_0_100]`).
-pub const MSG_RADIO_STATUS: u16 = 0x0110;
-/// Provisional VIP -> i.MX6: TAU seek completed status (`[band, freq_khz_le_u32, flags, rssi_0_100]`).
-pub const MSG_RADIO_SEEK_COMPLETE: u16 = 0x0111;
+// Verified TX MsgIDs (CMU -> VIP SPI -> Private CAN -> TAU/AMP)
 
-pub const RADIO_FLAG_STEREO: u8 = 1 << 0;
-pub const RADIO_FLAG_RDS_LOCK: u8 = 1 << 1;
-pub const RADIO_FLAG_SEEKING: u8 = 1 << 2;
+/// Verified TX (`libjcimod_radio.so`): Radio test / field strength (`0x0D` ElectricField, `0x0E` TestMode, `0x11` AutoStore, `0x12` Control1).
+pub const MSG_RADIO_TEST_CTRL: u16 = 0x0182;
+/// Verified TX (`libjcimod_radio.so`): RDS / HD toggles (`0x13` PTY, `0x14` AF, `0x15` REG, `0x16` HD On/Off, `0x17` TA).
+pub const MSG_RADIO_RDS_CTRL: u16 = 0x0183;
+/// Verified TX (`libjcimod_am.so` & `libjcimod_radio.so`): AMP/TAU Mute (`[0xA0, 0x24, 0x01|0x02, type]`) & Volume (`[0xA0, 0x25, 0..=64]`).
+pub const MSG_AM_VOLUME_MUTE: u16 = 0x0187;
+/// Verified TX (`libjcimod_am.so @ 0x4644`): AMP EQ/DSP (`[0xA0, param, val]`: `0x2C` Bass, `0x2E` Treble, `0x30` Fader, `0x32` Balance, `0x34` ASL, `0x83` Centerpoint, `0x84` AudioPilot).
+pub const MSG_AM_AUDIO_SETTINGS: u16 = 0x0189;
+/// Verified TX (`libjcimod_radio.so @ 0x163c8, 0x165d0, 0x166e8, 0x16808`): Manual tune, Seek, QuickSeek, Scan (len 3: `[0xA0, sub_cmd, arg]`).
+pub const MSG_RADIO_TUNE_SEEK: u16 = 0x0192;
+/// Verified TX (`libjcimod_radio.so`): HD Radio PSD request (`[0xA0, 0x53, arg]`).
+pub const MSG_RADIO_HD_PSD_REQ: u16 = 0x019f;
+/// Verified TX (`libjcimod_radio.so::VBS_RADIO_DirectControl_svc @ 0x1692c, 0x17de0`): Direct tune (len 8: `[0xA0, 0x09, step_lo, step_hi, pi_lo, pi_hi, sps_no, sub_band]`).
+pub const MSG_RADIO_DIRECT_CONTROL: u16 = 0x01a1;
+/// Verified TX (`libjcimod_am.so::VBS_AM_SourceSelect_svc @ 0x5d6c, 0x5f2c`): Audio source / band switch (len 4: `[0xA0, 0x68, new_src, old_src]`).
+pub const MSG_AM_SOURCE_SELECT: u16 = 0x01b4;
+/// Verified TX (`libjcimod_radio.so`): RDS RadioText request (`[0xA0, 0x45, arg]`).
+pub const MSG_RADIO_TEXT_REQ: u16 = 0x01bb;
+/// Verified TX (`libjcimod_radio.so`): HD Radio SIS request (`[0xA0, 0x4B, arg]`).
+pub const MSG_RADIO_HD_SIS_REQ: u16 = 0x01bd;
+/// Verified TX (`libjcimod_radio.so::vbs_radio_getTauStatus @ 0x14b18`): Poll TAU connection status (len 2: `[0x95, 0x01]` -> triggers `0x0195`).
+pub const MSG_RADIO_TAU_STATUS_POLL: u16 = 0x01d5;
 
-// ── Bus 2: UART5 RS-485 (`jciTds`) Constants ─────────────────────────────────
+// Verified TX subcommand bytes (`data[1]`)
+pub const SUBCMD_TUNE_UP: u8 = 0x01;
+pub const SUBCMD_TUNE_DOWN: u8 = 0x02;
+pub const SUBCMD_SEEK: u8 = 0x03;
+pub const SUBCMD_QUICK_SEEK: u8 = 0x05;
+pub const SUBCMD_SCAN: u8 = 0x06;
+pub const SUBCMD_DIRECT_CONTROL: u8 = 0x09;
+pub const SUBCMD_MUTE: u8 = 0x24;
+pub const SUBCMD_VOLUME: u8 = 0x25;
+pub const SUBCMD_SOURCE_SELECT: u8 = 0x68;
 
+/// Verified `0x0187` mute action bytes (`libjcimod_am.so @ 0x4f68, 0x5368`, `libjcimod_radio.so @ 0x19264`).
+pub const MUTE_ACTION_UNMUTE: u8 = 0x01;
+pub const MUTE_ACTION_MUTE: u8 = 0x02;
+
+/// `0x0192` (`SUBCMD_SEEK = 0x03`) direction argument convention (`1 = Up`, `2 = Down`,
+/// matching `VBS_RADIO_Tune_Request_svc @ 0x1645c`; confirm against live TAU since the UI D-Bus caller is not on disk).
+pub const SEEK_DIR_UP: u8 = 0x01;
+pub const SEEK_DIR_DOWN: u8 = 0x02;
+
+// Verified `VBS_AM` audio source indices (`libjcimod_am.so::VBS_AM_GetSourceString @ 0x8eb4..0x9060`)
+pub const AUDIO_SRC_NONE: u8 = 0x00;
+pub const AUDIO_SRC_AM: u8 = 0x02;
+pub const AUDIO_SRC_FM: u8 = 0x03;
+pub const AUDIO_SRC_DAB: u8 = 0x09;
+pub const AUDIO_SRC_CD: u8 = 0x0E;
+pub const AUDIO_SRC_AUX: u8 = 0x0F;
+/// CMU I2S/PCM audio routed through TAU/AMP (CarPlay, Nav, Bluetooth A2DP, USB media).
+pub const AUDIO_SRC_CMUMEDIA: u8 = 0x10;
+pub const AUDIO_SRC_BTHF: u8 = 0x13;
+pub const AUDIO_SRC_NAVI: u8 = 0x14;
+pub const AUDIO_SRC_XM: u8 = 0x17;
+
+// Verified RX MsgIDs (TAU/AMP -> Private CAN -> VIP SPI -> CMU)
+// All use packed LSB-first PID bitmasks (`libjcimod_can.so::MODCAN_GetDataOnePIDMask @ 0x9c88`,
+// `MODCAN_GetDataTwoPIDMask @ 0x9550`), with 16-bit fields encoded little-endian (`0x9310..0x9344`).
+
+/// Verified RX (`libjcimod_can.so @ 0x19e44 -> VBS_BUS_CAN_TAU_Status @ 0x147e0`): 1B PID mask, bits 0..=6 (1B each; bit 3 = ConnectStandby).
+pub const MSG_TAU_STATUS: u16 = 0x0195;
+/// Verified RX (`libjcimod_can.so @ 0x19c2c -> VBS_BUS_CAN_Radio_Status @ 0x144d0`): 1B PID mask (bit0 AntB 1B, bit1 Stereo 1B, bit2 PresetCh 1B).
+pub const MSG_RADIO_STATUS: u16 = 0x0196;
+/// Verified RX (`libjcimod_can.so @ 0x19b20 -> VBS_BUS_CAN_RDS_Status @ 0x13754`): 1B/2B PID mask (bit0 PTY 2B, bits 1..=10 1B each, bit11 PI u16_le).
+pub const MSG_RDS_STATUS: u16 = 0x0197;
+/// Verified RX (`libjcimod_can.so @ 0x198f8 -> VBS_BUS_CAN_PSN_Status @ 0x188b8`): 1B PID mask (bit0 `[mode, band]` 2B, bit1 `step` u16_le, bit2 `ps[8]` 8B).
+pub const MSG_PSN_STATUS: u16 = 0x0198;
+/// Verified RX (`libjcimod_can.so @ 0x19c84`): HD Radio status.
+pub const MSG_HD_RADIO_STATUS: u16 = 0x0199;
+/// Verified RX (`libjcimod_can.so @ 0x1a6f0`): AMP SoundSelect status (`sourceIndex`, `interruptIndex`, `duckingState`).
+pub const MSG_AM_SOUND_SELECT: u16 = 0x019d;
+/// Verified RX (`libjcimod_can.so @ 0x198c0`): TAU source change (`[source_on, source_off]`).
+pub const MSG_TAU_SOURCE_CHANGE: u16 = 0x01b3;
+/// Verified RX (`libjcimod_can.so @ 0x1a6b8 -> VBS_BUS_CAN_TAU_TestMode_Response`): 1B PID mask, bit0 = 7B RF metrics (`electric_strength` RSSI, offset, contiguity, multipath, quality, auto_gain, pilot).
+pub const MSG_TAU_TEST_MODE_RESP: u16 = 0x01b5;
+/// Verified RX (`libjcimod_can.so @ 0x1a680`): Multi-frame RDS RadioText response.
+pub const MSG_RDS_TEXT_RESP: u16 = 0x01bc;
+
+// Verified `0x0198` (`PID 0xa08e`) BandTypes & Mode constants (`libjcimod_radio.so @ 0x1a62c..0x1a7b0, 0x1ad34`)
+pub const RADIO_BAND_FM: u8 = 0x00;
+pub const RADIO_BAND_AM_MW: u8 = 0x10;
+pub const RADIO_BAND_AM_LW: u8 = 0x11;
+pub const RADIO_BAND_AM_ALT: u8 = 0x21;
+
+pub const RADIO_MODE_NORMAL: u8 = 0x00;
+/// Active scan/seek/autostore mode values recognized by `libjcimod_radio.so::VBS_RADIO_SendSignal_RadioControl @ 0x1a62c..0x1a648`.
+pub const fn is_radio_mode_seeking_or_scanning(mode: u8) -> bool {
+    matches!(mode, 0x06 | 0x07 | 0x08 | 0x0a)
+}
+
+/// Verified `0x0195` bit 3 (`ConnectStandby`) values.
+pub const TAU_CONNECT_STANDBY: u8 = 0;
+pub const TAU_CONNECT_CONNECTED: u8 = 1;
+pub const TAU_CONNECT_DISCONNECTED: u8 = 2;
+
+// ── Bus 2: Verified UART5 RS-485 (`jciTds` / `SDLP`) Hardware Constants ──────
+
+/// Verified i.MX6Q `UART5` device (`serial4 = &uart5 @ 0x021f4000`, GIC IRQ 62, major 207 minor 20).
 pub const RS485_UART_DEV: &str = "/dev/ttymxc4";
-pub const RS485_BAUD: u32 = 38_400;
+/// Verified stock Mazda v74 `jciTds` / `SDLP` RS-485 baud rate: **500,000 bps** (`libc::B500000`).
+///
+/// Proven from live stock boot logs (`uart-greenlight-hw10e.log:912`, `sdlp_serial_if.c:369`:
+/// `"Success in setting baud rate as 4101 kbps"`, where `4101 == 0o10005 == libc::B500000`).
+pub const RS485_BAUD: u32 = 500_000;
+/// Verified `DO_RS485_BUF_EN` SoC GPIO (`GPIO4_IO06` = `gpio-102`, `out lo` = RS-485 RX enable).
+///
+/// Proven from live bench stock `/tmp/dbg/gpio` (`gpio-102 (DO_RS485_BUF_EN) out lo`),
+/// `/sys/devices/virtual/gpio/DO_RS485_BUF_EN` (`dir=out, val=0`), and `devmem 0x020e01f8 = 0x15`
+/// (`MX6QDL_PAD_KEY_COL0__GPIO4_IO06`).
+pub const RS485_BUF_EN_GPIO: u32 = 102;
+/// Verified stock `SDLP` serial RX channel buffer size (`sdlp_serial_if.c:276`: `16384 bytes`).
+pub const RS485_RX_BUF_BYTES: usize = 16_384;
 
-/// Binary `jciTds` RS-485 sync magic (`[0xA5, 0x5A, payload_len, frame_type, payload..., csum]`).
+// Provisional bench/simulator framing (exact stock `SDLP` binary framing resides in
+// `/jci/tds/svcjcitds.so`, not yet pulled from stock NAND; bench has no physical TAU).
+/// Provisional binary `jciTds` bench-sim sync magic (`[0xA5, 0x5A, payload_len, frame_type, payload..., csum]`).
 pub const TDS_SYNC_0: u8 = 0xA5;
 pub const TDS_SYNC_1: u8 = 0x5A;
 /// Group 0A/0B: PI + PTY/TP/TA/Stereo + 2-char PS segment (`seg 0..=3`).
@@ -62,34 +172,54 @@ pub const TDS_MAX_PAYLOAD: usize = 128;
 pub const TDS_MAX_ASCII_LINE: usize = 160;
 /// Hard ceiling on streaming parser buffer bytes (bounds RAM even under hostile fuzz input).
 pub const TDS_MAX_BUF: usize = 1024;
-/// Maximum valid worldwide FM frequency (kHz) accepted by `decode_vip_radio_msg()`.
-pub const FM_VALID_MAX_KHZ: u32 = 108_000;
 
-// ── North American Band Limits & Step Sizes ──────────────────────────────────
+// ── Verified North America (`region == 2`) Band Limits & Step Conversion ─────
+//
+// Proven directly from `libjcimod_radio.so`:
+// - TX FM NA (`0x16a24..0x16a74`, doubles at `0x16d98 = 87.7`, `0x16da0 = 0.2`):
+//   `step = ((freq_mhz - 87.7) / 0.2) + 1` -> step `1` = 87.7 MHz, step `102` = 107.9 MHz!
+// - RX FM NA (`0x1a7e0..0x1a840`, doubles at `0x1abd8 = 87.7`, `0x1abe0 = 0.2`, `0x1abe8 = 107.9`):
+//   `freq_mhz = 87.7 + (step - 1) * 0.2` (clamped <= 107.9 MHz).
+// - TX AM NA (`0x16f94..0x16fd8`, `0x17258 = 530`, `mov r3, #10`, `sub_band = 0`):
+//   `step = ((freq_khz - 530) / 10) + 1` -> step `1` = 530 kHz, step `119` = 1710 kHz.
+// - RX AM NA (`0x1ad7c..0x1addc`, doubles at `0x1b104 = 530.0`, `0x1b108 = 10.0`, `0x1b10c = 1710.0`):
+//   `freq_khz = 530 + (step - 1) * 10` (clamped <= 1710 kHz).
 
-pub const FM_MIN_KHZ: u32 = 87_500;
+pub const FM_MIN_KHZ: u32 = 87_700;
 pub const FM_MAX_KHZ: u32 = 107_900;
 pub const FM_STEP_KHZ: u32 = 200;
+pub const FM_NA_MAX_STEP: u16 = 102;
 pub const AM_MIN_KHZ: u32 = 530;
 pub const AM_MAX_KHZ: u32 = 1_710;
 pub const AM_STEP_KHZ: u32 = 10;
+pub const AM_NA_MAX_STEP: u16 = 119;
 
-pub const fn band_to_wire(band: TunerBand) -> u8 {
+/// Map `TunerBand` to verified `VBS_AM` source index (`0x01b4` `SourceSelect`).
+pub const fn band_to_audio_source(band: TunerBand) -> u8 {
     match band {
-        TunerBand::Fm => 0,
-        TunerBand::Am => 1,
+        TunerBand::Fm => AUDIO_SRC_FM,
+        TunerBand::Am => AUDIO_SRC_AM,
     }
 }
 
-pub const fn band_from_wire(code: u8) -> Option<TunerBand> {
+/// Map `TunerBand` to verified `0x0198` (`PID 0xa08e`) `BandTypes` wire byte.
+pub const fn band_to_vbs_wire(band: TunerBand) -> u8 {
+    match band {
+        TunerBand::Fm => RADIO_BAND_FM,
+        TunerBand::Am => RADIO_BAND_AM_MW,
+    }
+}
+
+/// Decode a verified `0x0198` (`PID 0xa08e`) `BandTypes` wire byte (`libjcimod_radio.so @ 0x1a7ac, 0x1ad34`).
+pub const fn band_from_vbs_wire(code: u8) -> Option<TunerBand> {
     match code {
-        0 => Some(TunerBand::Fm),
-        1 => Some(TunerBand::Am),
+        RADIO_BAND_FM => Some(TunerBand::Fm),
+        RADIO_BAND_AM_MW | RADIO_BAND_AM_LW | RADIO_BAND_AM_ALT => Some(TunerBand::Am),
         _ => None,
     }
 }
 
-/// Clamp and snap a frequency to the valid North American channel grid for `band`.
+/// Clamp and snap a frequency to the verified North American channel grid for `band`.
 pub const fn clamp_band_freq_khz(band: TunerBand, freq_khz: u32) -> u32 {
     match band {
         TunerBand::Fm => {
@@ -100,7 +230,7 @@ pub const fn clamp_band_freq_khz(band: TunerBand, freq_khz: u32) -> u32 {
             } else {
                 freq_khz
             };
-            // Snap onto 200 kHz odd-100 kHz grid (87.5, 87.7, ..., 107.9 MHz)
+            // Snap onto verified NA 200 kHz odd-100 kHz grid (87.7, 87.9, ..., 107.9 MHz)
             let steps = (c - FM_MIN_KHZ + FM_STEP_KHZ / 2) / FM_STEP_KHZ;
             let snapped = FM_MIN_KHZ + steps * FM_STEP_KHZ;
             if snapped > FM_MAX_KHZ {
@@ -128,129 +258,593 @@ pub const fn clamp_band_freq_khz(band: TunerBand, freq_khz: u32) -> u32 {
     }
 }
 
-/// Encode a `VBS_RADIO` VIP SPI tune command (`MSG_RADIO_TUNE_FREQ = 0x0101`).
+/// Convert a North American frequency (kHz) into the 1-based Mazda TAU frequency step (`u16`),
+/// matching `libjcimod_radio.so::VBS_RADIO_{FM,AM}freqStepConversion @ 0x1597c, 0x15a50`.
+pub const fn freq_khz_to_na_step(band: TunerBand, freq_khz: u32) -> u16 {
+    let snapped = clamp_band_freq_khz(band, freq_khz);
+    match band {
+        TunerBand::Fm => ((snapped - FM_MIN_KHZ) / FM_STEP_KHZ + 1) as u16,
+        TunerBand::Am => ((snapped - AM_MIN_KHZ) / AM_STEP_KHZ + 1) as u16,
+    }
+}
+
+/// Convert a 1-based Mazda TAU North American frequency step (`u16`) back into kHz,
+/// matching `libjcimod_radio.so::VBS_RADIO_FreqConversion @ 0x12e00` (`0x1a7e0`, `0x1ad7c`).
+/// Fail-closed: returns `None` for step `0` or out-of-range steps (`> 102` FM / `> 119` AM).
+pub const fn na_step_to_freq_khz(band: TunerBand, step: u16) -> Option<u32> {
+    if step == 0 {
+        return None;
+    }
+    match band {
+        TunerBand::Fm => {
+            if step > FM_NA_MAX_STEP {
+                return None;
+            }
+            Some(FM_MIN_KHZ + (step as u32 - 1) * FM_STEP_KHZ)
+        }
+        TunerBand::Am => {
+            if step > AM_NA_MAX_STEP {
+                return None;
+            }
+            Some(AM_MIN_KHZ + (step as u32 - 1) * AM_STEP_KHZ)
+        }
+    }
+}
+
+// ── Verified TX Encoders (CMU -> VIP SPI -> Private CAN -> TAU/AMP) ──────────
+
+/// Encode a verified Mazda v74 `VBS_RADIO` Direct Tune frame (`MSG_RADIO_DIRECT_CONTROL = 0x01a1`, len 8):
+/// `[0xA0, 0x09, step_lo, step_hi, pi_lo, pi_hi, sps_no, sub_band]` (`libjcimod_radio.so @ 0x17de0`).
+pub fn encode_direct_control_cmd(
+    band: TunerBand,
+    freq_khz: u32,
+    pi_code: u16,
+    sps_no: u8,
+) -> VipMessage {
+    let step = freq_khz_to_na_step(band, freq_khz).to_le_bytes();
+    let pi = pi_code.to_le_bytes();
+    let sub_band = 0u8; // Verified `mov r4, #0` for NA FM (0x16a84) and NA AM (0x16fe8)
+    VipMessage {
+        msg_id: MSG_RADIO_DIRECT_CONTROL,
+        payload: vec![
+            VBS_CMD_PREFIX,
+            SUBCMD_DIRECT_CONTROL,
+            step[0],
+            step[1],
+            pi[0],
+            pi[1],
+            sps_no,
+            sub_band,
+        ],
+    }
+}
+
+/// Encode a verified Mazda v74 direct frequency tune (`0x01a1`, PI=0, HD SPS=0, NA `sub_band=0`).
 pub fn encode_tune_cmd(band: TunerBand, freq_khz: u32) -> VipMessage {
-    let freq = clamp_band_freq_khz(band, freq_khz);
-    let f = freq.to_le_bytes();
+    encode_direct_control_cmd(band, freq_khz, 0, 0)
+}
+
+/// Encode a verified Mazda v74 relative manual step tune (`MSG_RADIO_TUNE_SEEK = 0x0192`, len 3):
+/// `[0xA0, 0x01, steps]` (Up) or `[0xA0, 0x02, steps.wrapping_neg()]` (Down) (`libjcimod_radio.so @ 0x163c8`).
+pub fn encode_step_tune_cmd(up: bool, steps: u8) -> VipMessage {
+    let (sub_cmd, encoded_steps) = if up {
+        (SUBCMD_TUNE_UP, steps)
+    } else {
+        (SUBCMD_TUNE_DOWN, steps.wrapping_neg())
+    };
     VipMessage {
-        msg_id: MSG_RADIO_TUNE_FREQ,
-        payload: vec![band_to_wire(band), f[0], f[1], f[2], f[3]],
+        msg_id: MSG_RADIO_TUNE_SEEK,
+        payload: vec![VBS_CMD_PREFIX, sub_cmd, encoded_steps],
     }
 }
 
-/// Encode a `VBS_RADIO` VIP SPI seek command (`MSG_RADIO_SEEK = 0x0102`).
-pub fn encode_seek_cmd(band: TunerBand, up: bool) -> VipMessage {
+/// Encode a verified Mazda v74 TAU seek frame (`MSG_RADIO_TUNE_SEEK = 0x0192`, len 3):
+/// `[0xA0, 0x03, dir]` (`libjcimod_radio.so::VBS_RADIO_Seek_Request_svc @ 0x165d0`).
+pub fn encode_seek_cmd(up: bool) -> VipMessage {
     VipMessage {
-        msg_id: MSG_RADIO_SEEK,
-        payload: vec![band_to_wire(band), u8::from(up)],
+        msg_id: MSG_RADIO_TUNE_SEEK,
+        payload: vec![
+            VBS_CMD_PREFIX,
+            SUBCMD_SEEK,
+            if up { SEEK_DIR_UP } else { SEEK_DIR_DOWN },
+        ],
     }
 }
 
-/// Encode a `VBS_RADIO` VIP SPI band switch command (`MSG_RADIO_BAND = 0x0103`).
-pub fn encode_band_cmd(band: TunerBand) -> VipMessage {
+/// Encode a verified Mazda v74 `VBS_AM` source select frame (`MSG_AM_SOURCE_SELECT = 0x01b4`, len 4):
+/// `[0xA0, 0x68, new_src, old_src]` (`libjcimod_am.so::VBS_AM_SourceSelect_svc @ 0x5f2c`).
+pub fn encode_source_select_cmd(new_src: u8, old_src: u8) -> VipMessage {
     VipMessage {
-        msg_id: MSG_RADIO_BAND,
-        payload: vec![band_to_wire(band)],
+        msg_id: MSG_AM_SOURCE_SELECT,
+        payload: vec![VBS_CMD_PREFIX, SUBCMD_SOURCE_SELECT, new_src, old_src],
     }
 }
 
-/// Encode a `VBS_RADIO` VIP SPI audio route command (`MSG_RADIO_AUDIO_ROUTE = 0x0104`).
-pub fn encode_audio_route_cmd(enable: bool, band: TunerBand) -> VipMessage {
-    VipMessage {
-        msg_id: MSG_RADIO_AUDIO_ROUTE,
-        payload: vec![u8::from(enable), band_to_wire(band)],
+/// Switch TAU radio band (`FM` ↔ `AM`) via verified `0x01b4` `SourceSelect`.
+pub fn encode_band_cmd(new_band: TunerBand, prev_source: u8) -> VipMessage {
+    encode_source_select_cmd(band_to_audio_source(new_band), prev_source)
+}
+
+/// Route TAU analog audio between FM/AM tuner (`enable=true`) and `CMUMEDIA` (`0x10`, `enable=false`) via `0x01b4`.
+pub fn encode_audio_route_cmd(enable_tuner: bool, band: TunerBand) -> VipMessage {
+    let tuner_src = band_to_audio_source(band);
+    if enable_tuner {
+        encode_source_select_cmd(tuner_src, AUDIO_SRC_CMUMEDIA)
+    } else {
+        encode_source_select_cmd(AUDIO_SRC_CMUMEDIA, tuner_src)
     }
 }
 
-/// Encode a `VBS_RADIO` VIP SPI preset recall command (`MSG_RADIO_PRESET_RECALL = 0x0105`).
-pub fn encode_preset_recall_cmd(slot: u8) -> VipMessage {
+/// Encode a verified Mazda v74 TAU/AMP master volume command (`MSG_AM_VOLUME_MUTE = 0x0187`, len 3):
+/// `[0xA0, 0x25, volume]` (`0..=64`, `libjcimod_am.so @ 0x64bc`, `libjcimod_radio.so @ 0x19594`).
+pub fn encode_tau_volume_cmd(volume: u8) -> VipMessage {
     VipMessage {
-        msg_id: MSG_RADIO_PRESET_RECALL,
-        payload: vec![slot],
+        msg_id: MSG_AM_VOLUME_MUTE,
+        payload: vec![VBS_CMD_PREFIX, SUBCMD_VOLUME, volume.min(64)],
     }
 }
 
-/// Decoded `VBS_RADIO` VIP SPI status message (`0x0110` / `0x0111`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RadioVipStatus {
-    pub band: TunerBand,
-    pub freq_khz: u32,
-    pub stereo: bool,
-    pub rds_locked: bool,
-    pub seeking: bool,
-    pub seek_complete: bool,
-    pub signal_strength: u8,
-}
-
-impl RadioVipStatus {
-    /// Encode back into a VIP SPI status frame (useful for hardware-in-the-loop simulation & tests).
-    pub fn to_vip_message(self) -> VipMessage {
-        let f = self.freq_khz.to_le_bytes();
-        let mut flags = 0u8;
-        if self.stereo {
-            flags |= RADIO_FLAG_STEREO;
-        }
-        if self.rds_locked {
-            flags |= RADIO_FLAG_RDS_LOCK;
-        }
-        if self.seeking {
-            flags |= RADIO_FLAG_SEEKING;
-        }
-        VipMessage {
-            msg_id: if self.seek_complete {
-                MSG_RADIO_SEEK_COMPLETE
+/// Encode a verified Mazda v74 TAU/AMP mute/unmute command (`MSG_AM_VOLUME_MUTE = 0x0187`, len 4):
+/// `[0xA0, 0x24, 0x02(mute)|0x01(unmute), mute_type]` (`libjcimod_am.so @ 0x4f68, 0x5368`).
+pub fn encode_tau_mute_cmd(mute: bool, mute_type: u8) -> VipMessage {
+    VipMessage {
+        msg_id: MSG_AM_VOLUME_MUTE,
+        payload: vec![
+            VBS_CMD_PREFIX,
+            SUBCMD_MUTE,
+            if mute {
+                MUTE_ACTION_MUTE
             } else {
-                MSG_RADIO_STATUS
+                MUTE_ACTION_UNMUTE
             },
+            mute_type,
+        ],
+    }
+}
+
+/// Encode a verified Mazda v74 TAU connection status poll (`MSG_RADIO_TAU_STATUS_POLL = 0x01d5`, len 2):
+/// `[0x95, 0x01]` (`libjcimod_radio.so::vbs_radio_getTauStatus @ 0x14b18`).
+pub fn encode_tau_status_poll_cmd() -> VipMessage {
+    VipMessage {
+        msg_id: MSG_RADIO_TAU_STATUS_POLL,
+        payload: vec![0x95, 0x01],
+    }
+}
+
+// ── Verified RX Decoders (PID-Bitmask Unpackers matching `libjcimod_can.so`) ─
+
+/// Decoded `0x0195` (`VBS_BUS_CAN_TAU_Status @ 0x147e0`, 1-byte PID mask, bits 0..=6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TauConnectionStatus {
+    pub tau_type: Option<u8>,
+    pub dest_code: Option<u8>,
+    pub xm_config: Option<u8>,
+    /// `0` = Standby, `1` = Connected, `2` = Disconnected.
+    pub connect_standby: Option<u8>,
+    pub rses: Option<u8>,
+    pub aux: Option<u8>,
+    pub dab: Option<u8>,
+}
+
+/// Decoded `0x0196` (`VBS_BUS_CAN_Radio_Status @ 0x144d0`, 1-byte PID mask, bits 0..=2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TauRadioStatus {
+    pub ant_b_status: Option<u8>,
+    pub stereo: Option<bool>,
+    pub preset_channel: Option<u8>,
+}
+
+impl TauRadioStatus {
+    /// Encode back into a verified `0x0196` PID-masked VIP SPI frame (for HIL simulation & tests).
+    pub fn to_vip_message(self) -> VipMessage {
+        let mut mask = 0u8;
+        let mut payload = vec![0u8];
+        if let Some(v) = self.ant_b_status {
+            mask |= 1 << 0;
+            payload.push(v);
+        }
+        if let Some(st) = self.stereo {
+            mask |= 1 << 1;
+            payload.push(u8::from(st));
+        }
+        if let Some(ch) = self.preset_channel {
+            mask |= 1 << 2;
+            payload.push(ch);
+        }
+        payload[0] = mask;
+        VipMessage {
+            msg_id: MSG_RADIO_STATUS,
+            payload,
+        }
+    }
+}
+
+/// Decoded `0x0197` (`VBS_BUS_CAN_RDS_Status @ 0x13754`, 1-byte or 2-byte PID mask, bits 0..=11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TauRdsStatus {
+    pub received_pty: Option<u8>,
+    pub selected_pty: Option<u8>,
+    pub af: Option<u8>,
+    pub tp: Option<bool>,
+    pub reg: Option<u8>,
+    pub tpta: Option<u8>,
+    pub rcvd_psn: Option<u8>,
+    pub new_data: Option<u8>,
+    pub rds_msg: Option<u8>,
+    pub alarm: Option<bool>,
+    pub traffic_interrupt: Option<bool>,
+    pub rds_rx_status: Option<u8>,
+    pub pi_code: Option<u16>,
+}
+
+impl TauRdsStatus {
+    /// Encode back into a verified `0x0197` 1B/2B PID-masked VIP SPI frame (for HIL simulation & tests).
+    pub fn to_vip_message(self) -> VipMessage {
+        let mut mask16 = 0u16;
+        let mut fields = Vec::with_capacity(14);
+        if self.received_pty.is_some() || self.selected_pty.is_some() {
+            mask16 |= 1 << 0;
+            fields.push(self.received_pty.unwrap_or(0));
+            fields.push(self.selected_pty.unwrap_or(0));
+        }
+        if let Some(v) = self.af {
+            mask16 |= 1 << 1;
+            fields.push(v);
+        }
+        if let Some(v) = self.tp {
+            mask16 |= 1 << 2;
+            fields.push(u8::from(v));
+        }
+        if let Some(v) = self.reg {
+            mask16 |= 1 << 3;
+            fields.push(v);
+        }
+        if let Some(v) = self.tpta {
+            mask16 |= 1 << 4;
+            fields.push(v);
+        }
+        if let Some(v) = self.rcvd_psn {
+            mask16 |= 1 << 5;
+            fields.push(v);
+        }
+        if let Some(v) = self.new_data {
+            mask16 |= 1 << 6;
+            fields.push(v);
+        }
+        if let Some(v) = self.rds_msg {
+            mask16 |= 1 << 7;
+            fields.push(v);
+        }
+        if let Some(v) = self.alarm {
+            mask16 |= 1 << 8;
+            fields.push(u8::from(v));
+        }
+        if let Some(v) = self.traffic_interrupt {
+            mask16 |= 1 << 9;
+            fields.push(u8::from(v));
+        }
+        if let Some(v) = self.rds_rx_status {
+            mask16 |= 1 << 10;
+            fields.push(v);
+        }
+        if let Some(pi) = self.pi_code {
+            mask16 |= 1 << 11;
+            fields.extend_from_slice(&pi.to_le_bytes());
+        }
+        let mut payload = Vec::with_capacity(fields.len() + 2);
+        if mask16 >= (1 << 7) {
+            payload.push(((mask16 & 0x7f) as u8) | 0x80);
+            payload.push(((mask16 >> 7) & 0x7f) as u8);
+        } else {
+            payload.push((mask16 & 0x7f) as u8);
+        }
+        payload.extend_from_slice(&fields);
+        VipMessage {
+            msg_id: MSG_RDS_STATUS,
+            payload,
+        }
+    }
+}
+
+/// Decoded `0x0198` (`VBS_BUS_CAN_PSN_Status @ 0x188b8`, 1-byte PID mask, bits 0..=2).
+///
+/// Exact verified wire order (`libjcimod_can.so @ 0x198f8, 0x18914..0x18d98`):
+/// - `data[0]` = PID bitmask (`bit0` = `0xa08e` `[mode, band_type]`, `bit1` = `0xa050` `step u16_le`,
+///   `bit2` = `0xa0a3` 8-byte RDS PS station name).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TauPsnStatus {
+    pub mode: Option<u8>,
+    pub raw_band: Option<u8>,
+    pub band: Option<TunerBand>,
+    pub freq_step: Option<u16>,
+    /// Resolved North America frequency in kHz when both `band` and valid `freq_step` are present.
+    pub freq_khz: Option<u32>,
+    /// Sanitized 8-character RDS Program Service (PS) station name (if bit 2 was present).
+    pub ps_name: Option<String>,
+    /// True when bit 2 (`0xa0a3`) was present on the wire (distinguishes "PS cleared" vs "PS omitted").
+    pub has_ps_field: bool,
+}
+
+impl TauPsnStatus {
+    /// Construct a full North American `0x0198` PSN status snapshot (useful for HIL simulation & tests).
+    pub fn from_na_tuned(
+        band: TunerBand,
+        freq_khz: u32,
+        mode: u8,
+        ps_name: Option<&str>,
+    ) -> Self {
+        let snapped = clamp_band_freq_khz(band, freq_khz);
+        let step = freq_khz_to_na_step(band, snapped);
+        Self {
+            mode: Some(mode),
+            raw_band: Some(band_to_vbs_wire(band)),
+            band: Some(band),
+            freq_step: Some(step),
+            freq_khz: Some(snapped),
+            ps_name: ps_name.and_then(|s| sanitize_rds_str(s.as_bytes())),
+            has_ps_field: ps_name.is_some(),
+        }
+    }
+
+    /// Encode into a verified `0x0198` PID-masked VIP SPI frame (`len <= 13`, fits in 16-byte VIP payload).
+    pub fn to_vip_message(&self) -> VipMessage {
+        let mut mask = 0u8;
+        let mut payload = vec![0u8];
+        if self.mode.is_some() || self.raw_band.is_some() || self.band.is_some() {
+            mask |= 1 << 0;
+            payload.push(self.mode.unwrap_or(RADIO_MODE_NORMAL));
+            payload.push(
+                self.raw_band
+                    .or_else(|| self.band.map(band_to_vbs_wire))
+                    .unwrap_or(RADIO_BAND_FM),
+            );
+        }
+        if let Some(step) = self.freq_step {
+            mask |= 1 << 1;
+            payload.extend_from_slice(&step.to_le_bytes());
+        }
+        if self.has_ps_field || self.ps_name.is_some() {
+            mask |= 1 << 2;
+            let mut ps = [b' '; 8];
+            if let Some(ref name) = self.ps_name {
+                for (dst, &b) in ps.iter_mut().zip(name.as_bytes().iter()) {
+                    *dst = sanitize_rds_char(b);
+                }
+            }
+            payload.extend_from_slice(&ps);
+        }
+        payload[0] = mask;
+        VipMessage {
+            msg_id: MSG_PSN_STATUS,
+            payload,
+        }
+    }
+}
+
+/// Decoded `0x01b5` (`VBS_BUS_CAN_TAU_TestMode_Response @ 0x1a6b8`, 1-byte PID mask bit 0, 7 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TauTestModeMetrics {
+    pub electric_strength: u8,
+    pub offset: u8,
+    pub contiguity: u8,
+    pub multipath: u8,
+    pub quality: u8,
+    pub auto_gain: u8,
+    pub pilot: u8,
+}
+
+impl TauTestModeMetrics {
+    pub fn to_vip_message(self) -> VipMessage {
+        VipMessage {
+            msg_id: MSG_TAU_TEST_MODE_RESP,
             payload: vec![
-                band_to_wire(self.band),
-                f[0],
-                f[1],
-                f[2],
-                f[3],
-                flags,
-                self.signal_strength.min(100),
+                0x01,
+                self.electric_strength,
+                self.offset,
+                self.contiguity,
+                self.multipath,
+                self.quality,
+                self.auto_gain,
+                self.pilot,
             ],
         }
     }
 }
 
-/// Decode a provisional `VBS_RADIO` VIP SPI message (`0x0110` / `0x0111`) if recognized
-/// and within valid FM (`87_500..=108_000 kHz`) or AM (`530..=1_710 kHz`) frequency bounds.
-pub fn decode_vip_radio_msg(msg: &VipMessage) -> Option<RadioVipStatus> {
-    let seek_complete = match msg.msg_id {
-        MSG_RADIO_STATUS => false,
-        MSG_RADIO_SEEK_COMPLETE => true,
-        _ => return None,
-    };
-    if msg.payload.len() < 7 {
+/// Unified decoded RX message for verified stock Mazda v74 `VBS_RADIO` VIP SPI frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VbsRadioRxMessage {
+    TauStatus(TauConnectionStatus),
+    RadioStatus(TauRadioStatus),
+    RdsStatus(TauRdsStatus),
+    PsnStatus(TauPsnStatus),
+    TestMode(TauTestModeMetrics),
+}
+
+fn take_u8(buf: &[u8], cursor: &mut usize) -> Option<u8> {
+    let b = *buf.get(*cursor)?;
+    *cursor += 1;
+    Some(b)
+}
+
+fn take_u16_le(buf: &[u8], cursor: &mut usize) -> Option<u16> {
+    let b0 = *buf.get(*cursor)?;
+    let b1 = *buf.get(*cursor + 1)?;
+    *cursor += 2;
+    Some(u16::from_le_bytes([b0, b1]))
+}
+
+/// Decode a verified `0x0195` (`MSG_TAU_STATUS`) frame.
+pub fn decode_tau_status(payload: &[u8]) -> Option<TauConnectionStatus> {
+    let mask = *payload.first()?;
+    if mask == 0 || (mask & 0x80) != 0 {
         return None;
     }
-    let band = band_from_wire(msg.payload[0])?;
-    let freq_khz = u32::from_le_bytes([
-        msg.payload[1],
-        msg.payload[2],
-        msg.payload[3],
-        msg.payload[4],
-    ]);
-    let freq_valid = match band {
-        TunerBand::Fm => (FM_MIN_KHZ..=FM_VALID_MAX_KHZ).contains(&freq_khz),
-        TunerBand::Am => (AM_MIN_KHZ..=AM_MAX_KHZ).contains(&freq_khz),
-    };
-    if !freq_valid {
+    let mut cursor = 1usize;
+    let mut out = TauConnectionStatus::default();
+    if (mask & (1 << 0)) != 0 {
+        out.tau_type = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask & (1 << 1)) != 0 {
+        out.dest_code = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask & (1 << 2)) != 0 {
+        out.xm_config = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask & (1 << 3)) != 0 {
+        out.connect_standby = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask & (1 << 4)) != 0 {
+        out.rses = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask & (1 << 5)) != 0 {
+        out.aux = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask & (1 << 6)) != 0 {
+        out.dab = Some(take_u8(payload, &mut cursor)?);
+    }
+    Some(out)
+}
+
+/// Decode a verified `0x0196` (`MSG_RADIO_STATUS`) frame.
+pub fn decode_radio_status(payload: &[u8]) -> Option<TauRadioStatus> {
+    let mask = *payload.first()?;
+    if mask == 0 || (mask & 0xf8) != 0 {
         return None;
     }
-    let flags = msg.payload[5];
-    let signal_strength = msg.payload[6].min(100);
-    Some(RadioVipStatus {
-        band,
-        freq_khz,
-        stereo: (flags & RADIO_FLAG_STEREO) != 0,
-        rds_locked: (flags & RADIO_FLAG_RDS_LOCK) != 0,
-        seeking: (flags & RADIO_FLAG_SEEKING) != 0,
-        seek_complete,
-        signal_strength,
+    let mut cursor = 1usize;
+    let mut out = TauRadioStatus::default();
+    if (mask & (1 << 0)) != 0 {
+        out.ant_b_status = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask & (1 << 1)) != 0 {
+        out.stereo = Some(take_u8(payload, &mut cursor)? != 0);
+    }
+    if (mask & (1 << 2)) != 0 {
+        out.preset_channel = Some(take_u8(payload, &mut cursor)?);
+    }
+    Some(out)
+}
+
+/// Decode a verified `0x0197` (`MSG_RDS_STATUS`) 1-byte or 2-byte PID-masked frame.
+pub fn decode_rds_status(payload: &[u8]) -> Option<TauRdsStatus> {
+    let m0 = *payload.first()?;
+    let (mask16, mut cursor) = if (m0 & 0x80) != 0 {
+        let m1 = *payload.get(1)?;
+        if (m1 & 0x80) != 0 {
+            return None;
+        }
+        (u16::from(m0 & 0x7f) | (u16::from(m1 & 0x7f) << 7), 2usize)
+    } else {
+        (u16::from(m0 & 0x7f), 1usize)
+    };
+    if mask16 == 0 || (mask16 & !0x0fff) != 0 {
+        return None;
+    }
+    let mut out = TauRdsStatus::default();
+    if (mask16 & (1 << 0)) != 0 {
+        out.received_pty = Some(take_u8(payload, &mut cursor)? & 0x1f);
+        out.selected_pty = Some(take_u8(payload, &mut cursor)? & 0x1f);
+    }
+    if (mask16 & (1 << 1)) != 0 {
+        out.af = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask16 & (1 << 2)) != 0 {
+        out.tp = Some(take_u8(payload, &mut cursor)? != 0);
+    }
+    if (mask16 & (1 << 3)) != 0 {
+        out.reg = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask16 & (1 << 4)) != 0 {
+        out.tpta = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask16 & (1 << 5)) != 0 {
+        out.rcvd_psn = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask16 & (1 << 6)) != 0 {
+        out.new_data = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask16 & (1 << 7)) != 0 {
+        out.rds_msg = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask16 & (1 << 8)) != 0 {
+        out.alarm = Some(take_u8(payload, &mut cursor)? != 0);
+    }
+    if (mask16 & (1 << 9)) != 0 {
+        out.traffic_interrupt = Some(take_u8(payload, &mut cursor)? != 0);
+    }
+    if (mask16 & (1 << 10)) != 0 {
+        out.rds_rx_status = Some(take_u8(payload, &mut cursor)?);
+    }
+    if (mask16 & (1 << 11)) != 0 {
+        out.pi_code = Some(take_u16_le(payload, &mut cursor)?);
+    }
+    Some(out)
+}
+
+/// Decode a verified `0x0198` (`MSG_PSN_STATUS`) 1-byte PID-masked frame.
+pub fn decode_psn_status(payload: &[u8]) -> Option<TauPsnStatus> {
+    let mask = *payload.first()?;
+    if mask == 0 || (mask & 0xf8) != 0 {
+        return None;
+    }
+    let mut cursor = 1usize;
+    let mut out = TauPsnStatus::default();
+    if (mask & (1 << 0)) != 0 {
+        let mode = take_u8(payload, &mut cursor)?;
+        let raw_band = take_u8(payload, &mut cursor)?;
+        out.mode = Some(mode);
+        out.raw_band = Some(raw_band);
+        out.band = band_from_vbs_wire(raw_band);
+    }
+    if (mask & (1 << 1)) != 0 {
+        let step = take_u16_le(payload, &mut cursor)?;
+        out.freq_step = Some(step);
+        if let Some(band) = out.band {
+            out.freq_khz = na_step_to_freq_khz(band, step);
+        }
+    }
+    if (mask & (1 << 2)) != 0 {
+        let end = cursor.checked_add(8)?;
+        let raw_ps = payload.get(cursor..end)?;
+        cursor = end;
+        out.has_ps_field = true;
+        out.ps_name = sanitize_rds_str(raw_ps);
+    }
+    let _ = cursor;
+    Some(out)
+}
+
+/// Decode a verified `0x01b5` (`MSG_TAU_TEST_MODE_RESP`) frame.
+pub fn decode_tau_test_mode(payload: &[u8]) -> Option<TauTestModeMetrics> {
+    let mask = *payload.first()?;
+    if mask != 0x01 || payload.len() < 8 {
+        return None;
+    }
+    Some(TauTestModeMetrics {
+        electric_strength: payload[1],
+        offset: payload[2],
+        contiguity: payload[3],
+        multipath: payload[4],
+        quality: payload[5],
+        auto_gain: payload[6],
+        pilot: payload[7],
     })
+}
+
+/// Decode any verified stock Mazda v74 `VBS_RADIO` RX VIP SPI frame
+/// (`0x0195`, `0x0196`, `0x0197`, `0x0198`, `0x01b5`).
+pub fn decode_vbs_radio_rx(msg: &VipMessage) -> Option<VbsRadioRxMessage> {
+    match msg.msg_id {
+        MSG_TAU_STATUS => decode_tau_status(&msg.payload).map(VbsRadioRxMessage::TauStatus),
+        MSG_RADIO_STATUS => decode_radio_status(&msg.payload).map(VbsRadioRxMessage::RadioStatus),
+        MSG_RDS_STATUS => decode_rds_status(&msg.payload).map(VbsRadioRxMessage::RdsStatus),
+        MSG_PSN_STATUS => decode_psn_status(&msg.payload).map(VbsRadioRxMessage::PsnStatus),
+        MSG_TAU_TEST_MODE_RESP => {
+            decode_tau_test_mode(&msg.payload).map(VbsRadioRxMessage::TestMode)
+        }
+        _ => None,
+    }
 }
 
 // ── Bus 2: UART5 RS-485 `jciTds` RDS/RBDS Framing & Streaming Parser ─────────
@@ -396,6 +990,10 @@ impl JciTdsParser {
 
     pub fn metadata(&self) -> &RdsMetadata {
         &self.meta
+    }
+
+    pub(crate) fn metadata_mut(&mut self) -> &mut RdsMetadata {
+        &mut self.meta
     }
 
     /// Feed raw bytes from UART5 RS-485 in bounded chunks; returns `true` if `metadata()` changed.
@@ -915,29 +1513,62 @@ impl BenchRdsSimulator {
         out
     }
 
-    /// Build a simulated `RadioVipStatus` for `freq_khz` (matching VIP `0x0110` status).
-    pub fn simulate_vip_status(&self, band: TunerBand, freq_khz: u32) -> RadioVipStatus {
+    /// Build a simulated verified `0x0198` (`TauPsnStatus`) for `freq_khz`.
+    pub fn simulate_vip_psn_status(&self, band: TunerBand, freq_khz: u32) -> TauPsnStatus {
         if band == TunerBand::Fm
             && let Some(st) = self.lookup(freq_khz)
         {
-            return RadioVipStatus {
+            return TauPsnStatus::from_na_tuned(
                 band,
                 freq_khz,
-                stereo: st.stereo,
-                rds_locked: true,
-                seeking: false,
-                seek_complete: false,
-                signal_strength: st.signal_strength,
-            };
+                RADIO_MODE_NORMAL,
+                Some(st.ps_name),
+            );
         }
-        RadioVipStatus {
-            band,
-            freq_khz,
-            stereo: false,
-            rds_locked: false,
-            seeking: false,
-            seek_complete: false,
-            signal_strength: 18,
+        TauPsnStatus::from_na_tuned(band, freq_khz, RADIO_MODE_NORMAL, None)
+    }
+
+    /// Build a simulated verified `0x0196` (`TauRadioStatus`) stereo indicator for `freq_khz`.
+    pub fn simulate_vip_radio_status(&self, band: TunerBand, freq_khz: u32) -> TauRadioStatus {
+        let stereo = band == TunerBand::Fm
+            && self.lookup(freq_khz).is_some_and(|st| st.stereo);
+        TauRadioStatus {
+            ant_b_status: Some(0),
+            stereo: Some(stereo),
+            preset_channel: None,
+        }
+    }
+
+    /// Build a simulated verified `0x0197` (`TauRdsStatus`) PI/PTY/TP frame for `freq_khz`.
+    pub fn simulate_vip_rds_status(&self, band: TunerBand, freq_khz: u32) -> Option<TauRdsStatus> {
+        if band != TunerBand::Fm {
+            return None;
+        }
+        let st = self.lookup(freq_khz)?;
+        Some(TauRdsStatus {
+            received_pty: Some(st.pty_code),
+            selected_pty: Some(0),
+            tp: Some(true),
+            pi_code: Some(st.pi_code),
+            ..TauRdsStatus::default()
+        })
+    }
+
+    /// Build a simulated verified `0x01b5` (`TauTestModeMetrics`) RF signal-strength frame.
+    pub fn simulate_vip_test_mode(&self, band: TunerBand, freq_khz: u32) -> TauTestModeMetrics {
+        let strength = if band == TunerBand::Fm {
+            self.lookup(freq_khz).map_or(18, |st| st.signal_strength)
+        } else {
+            18
+        };
+        TauTestModeMetrics {
+            electric_strength: strength,
+            offset: 0,
+            contiguity: 0,
+            multipath: 0,
+            quality: strength,
+            auto_gain: 0,
+            pilot: u8::from(strength > 30),
         }
     }
 }
@@ -1064,11 +1695,28 @@ impl FmTunerController {
         self.tune(self.band, next_khz)
     }
 
-    /// Initiate a hardware TAU auto-seek via VIP SPI (`MSG_RADIO_SEEK = 0x0102`).
+    /// Initiate a hardware TAU auto-seek via verified VIP SPI (`MSG_RADIO_TUNE_SEEK = 0x0192`).
     pub fn seek(&mut self, up: bool) -> VipMessage {
         self.seeking = true;
         self.rds_parser.reset_station();
-        encode_seek_cmd(self.band, up)
+        encode_seek_cmd(up)
+    }
+
+    /// Switch tuner band (`FM` ↔ `AM`) via verified `0x01b4` `SourceSelect`, returning the VIP frame.
+    pub fn switch_band(&mut self, new_band: TunerBand) -> VipMessage {
+        let prev_src = band_to_audio_source(self.band);
+        if self.band != new_band {
+            self.band = new_band;
+            self.freq_khz = match new_band {
+                TunerBand::Fm => 89_900,
+                TunerBand::Am => AM_MIN_KHZ,
+            };
+            self.rds_parser.reset_station();
+            self.stereo = false;
+            self.seeking = false;
+            self.sync_active_preset();
+        }
+        encode_band_cmd(new_band, prev_src)
     }
 
     /// Store or overwrite a preset slot.
@@ -1111,18 +1759,94 @@ impl FmTunerController {
         }
     }
 
-    /// Ingest a VIP SPI `VBS_RADIO` status message (`0x0110` / `0x0111`).
-    pub fn on_vip_status(&mut self, status: RadioVipStatus) -> CarEvent {
-        if self.band != status.band || self.freq_khz != status.freq_khz {
-            self.rds_parser.reset_station();
+    /// Ingest a verified stock Mazda v74 `VBS_RADIO` VIP SPI RX message
+    /// (`0x0195`, `0x0196`, `0x0197`, `0x0198`, `0x01b5`).
+    pub fn on_vbs_radio_rx(&mut self, rx: VbsRadioRxMessage) -> Option<CarEvent> {
+        match rx {
+            VbsRadioRxMessage::TauStatus(_) => None,
+            VbsRadioRxMessage::PsnStatus(psn) => {
+                // Fail-closed on unrecognized wire band or out-of-range step.
+                if psn.raw_band.is_some() && psn.band.is_none() {
+                    return None;
+                }
+                let next_band = psn.band.unwrap_or(self.band);
+                let resolved_freq = match psn.freq_step {
+                    Some(step) => Some(na_step_to_freq_khz(next_band, step)?),
+                    None => None,
+                };
+                let band_changed = self.band != next_band;
+                let next_freq = resolved_freq.unwrap_or(if band_changed {
+                    match next_band {
+                        TunerBand::Fm => FM_MIN_KHZ,
+                        TunerBand::Am => AM_MIN_KHZ,
+                    }
+                } else {
+                    self.freq_khz
+                });
+                let station_changed = band_changed || self.freq_khz != next_freq;
+                if station_changed {
+                    self.rds_parser.reset_station();
+                    self.stereo = false;
+                }
+                self.band = next_band;
+                self.freq_khz = next_freq;
+                if let Some(mode) = psn.mode {
+                    self.seeking = is_radio_mode_seeking_or_scanning(mode);
+                }
+                if psn.has_ps_field {
+                    self.rds_parser.metadata_mut().ps_name = psn.ps_name;
+                }
+                self.sync_active_preset();
+                Some(self.tuned_event())
+            }
+            VbsRadioRxMessage::RadioStatus(st) => {
+                if let Some(stereo) = st.stereo {
+                    let changed = self.stereo != stereo;
+                    self.stereo = stereo;
+                    self.rds_parser.metadata_mut().stereo = stereo;
+                    if changed {
+                        return Some(self.tuned_event());
+                    }
+                }
+                None
+            }
+            VbsRadioRxMessage::RdsStatus(rds) => {
+                let meta = self.rds_parser.metadata_mut();
+                let before = meta.clone();
+                if let Some(pty) = rds.received_pty {
+                    meta.pty_code = pty;
+                    meta.pty_label = if pty == 0 {
+                        None
+                    } else {
+                        Some(rbds_pty_name(pty).into())
+                    };
+                }
+                if let Some(tp) = rds.tp {
+                    meta.tp = tp;
+                }
+                if let Some(ta) = rds.traffic_interrupt {
+                    meta.ta = ta;
+                }
+                if let Some(pi) = rds.pi_code {
+                    meta.pi_code = if pi != 0 { Some(pi) } else { None };
+                }
+                if *meta != before {
+                    Some(self.tuned_event())
+                } else {
+                    None
+                }
+            }
+            VbsRadioRxMessage::TestMode(metrics) => {
+                let strength = metrics.electric_strength.min(100);
+                let changed = self.signal_strength != strength;
+                self.signal_strength = strength;
+                if changed {
+                    Some(self.tuned_event())
+                } else {
+                    None
+                }
+            }
         }
-        self.band = status.band;
-        self.freq_khz = status.freq_khz;
-        self.stereo = status.stereo;
-        self.signal_strength = status.signal_strength;
-        self.seeking = status.seeking && !status.seek_complete;
-        self.sync_active_preset();
-        self.tuned_event()
     }
 
     /// Ingest raw UART5 RS-485 `jciTds` bytes; emits updated `CarEvent::Tuner` when metadata changes.
@@ -1165,52 +1889,117 @@ impl FmTunerController {
     }
 }
 
-/// Linux UART5 (`/dev/ttymxc4`) RS-485 reader for live Mazda `jciTds` RDS/RBDS frames.
+/// Linux UART5 (`/dev/ttymxc4`) receive-only RS-485 reader for Mazda `jciTds` / `SDLP` frames.
 ///
-/// Hardware prerequisites (tracked in Issue #4):
-/// - `&uart5` (`/dev/ttymxc4`) must be enabled in `board/mazda-gen1/imx6q-mazda-cmu.dts`.
-/// - `DO_RS485_BUF_EN` direction-enable GPIO must be configured for receive mode before reads.
+/// Verified Mazda Gen-1 (`74.00.324A NA`) hardware parameters (Issue #4 Milestone 3):
+/// - Controller: `&uart5` (`0x021f4000`, GIC IRQ 62, `/dev/ttymxc4`) enabled in
+///   `board/mazda-gen1/imx6q-mazda-cmu.dts` with PIO RX (`IRTS`+`CTSC`, no HW RTS/CTS).
+/// - Direction pin: `DO_RS485_BUF_EN` (`GPIO4_IO06` = `gpio-102`) kept `low` (`0` = RX enable).
+/// - Serial link: `O_RDONLY`, `500_000` bps (`libc::B500000` = `4101`), 8N1 raw, no HW flow control
+///   (matching stock `sdlp_serial_if.c:310,369`).
 #[cfg(target_os = "linux")]
 pub mod linux {
-    use super::RS485_UART_DEV;
+    use super::{RS485_BAUD, RS485_BUF_EN_GPIO, RS485_UART_DEV};
     use greenlight_hal::HalError;
     use std::fs::{File, OpenOptions};
     use std::io::{ErrorKind, Read};
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    /// Ensure `DO_RS485_BUF_EN` (`GPIO4_IO06` = `gpio-102`) is driven LOW (`0`) so the
+    /// RS-485 transceiver stays in receive-only mode for `UART5` (`/dev/ttymxc4`).
+    pub fn ensure_rs485_receive_mode(gpio: u32) -> Result<(), HalError> {
+        let dir_path = format!("/sys/class/gpio/gpio{gpio}/direction");
+        if !Path::new(&dir_path).exists()
+            && let Err(e) = std::fs::write("/sys/class/gpio/export", format!("{gpio}\n"))
+            && e.kind() != ErrorKind::ResourceBusy
+            && !Path::new(&dir_path).exists()
+        {
+            return Err(HalError(format!("export DO_RS485_BUF_EN gpio {gpio}: {e}")));
+        }
+        std::fs::write(&dir_path, "low\n")
+            .map_err(|e| HalError(format!("set DO_RS485_BUF_EN gpio {gpio} low: {e}")))
+    }
+
+    fn baud_to_speed_t(baud: u32) -> Result<libc::speed_t, HalError> {
+        match baud {
+            38_400 => Ok(libc::B38400),
+            57_600 => Ok(libc::B57600),
+            115_200 => Ok(libc::B115200),
+            230_400 => Ok(libc::B230400),
+            460_800 => Ok(libc::B460800),
+            500_000 => Ok(libc::B500000),
+            _ => Err(HalError(format!("unsupported RS-485 baud rate: {baud}"))),
+        }
+    }
 
     pub struct Rs485TdsPort {
         file: File,
+        baud: u32,
     }
 
     impl Rs485TdsPort {
+        /// Open Mazda Gen-1 `UART5` (`/dev/ttymxc4`) read-only at verified `500_000` bps (`B500000`),
+        /// best-effort asserting `DO_RS485_BUF_EN` (`gpio-102`) LOW for receive mode.
         pub fn open_default() -> Result<Self, HalError> {
-            Self::open(RS485_UART_DEV)
+            let _ = ensure_rs485_receive_mode(RS485_BUF_EN_GPIO);
+            Self::open_with_baud(RS485_UART_DEV, RS485_BAUD)
         }
 
+        /// Open `dev` read-only at the verified Mazda `RS485_BAUD` (`500_000` bps).
         pub fn open(dev: &str) -> Result<Self, HalError> {
+            Self::open_with_baud(dev, RS485_BAUD)
+        }
+
+        /// Open `dev` read-only (`O_RDONLY | O_NONBLOCK | O_NOCTTY`) at an explicit baud rate.
+        pub fn open_with_baud(dev: &str, baud: u32) -> Result<Self, HalError> {
+            let speed = baud_to_speed_t(baud)?;
+            // Stock `sdlp_serial_if.c:310` opens UART5 strictly read-only (`O_RDONLY`) so the CMU
+            // never drives the shared RS-485 bus while TAU transmits SDLP/RDS data.
             let file = OpenOptions::new()
                 .read(true)
-                .write(true)
                 .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
                 .open(dev)
                 .map_err(|e| HalError(format!("open RS-485 {dev}: {e}")))?;
 
-            let mut tio: libc::termios = unsafe { std::mem::zeroed() };
-            unsafe {
-                if libc::tcgetattr(file.as_raw_fd(), &mut tio) == 0 {
+            let fd = file.as_raw_fd();
+            if unsafe { libc::isatty(fd) } == 1 {
+                let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+                unsafe {
+                    if libc::tcgetattr(fd, &mut tio) != 0 {
+                        return Err(HalError(format!(
+                            "tcgetattr RS-485 {dev}: {}",
+                            std::io::Error::last_os_error()
+                        )));
+                    }
                     libc::cfmakeraw(&mut tio);
-                    libc::cfsetispeed(&mut tio, libc::B38400);
-                    libc::cfsetospeed(&mut tio, libc::B38400);
+                    if libc::cfsetispeed(&mut tio, speed) != 0
+                        || libc::cfsetospeed(&mut tio, speed) != 0
+                    {
+                        return Err(HalError(format!(
+                            "cfset[io]speed({baud}) RS-485 {dev}: {}",
+                            std::io::Error::last_os_error()
+                        )));
+                    }
                     tio.c_cflag |= libc::CS8 | libc::CLOCAL | libc::CREAD;
                     tio.c_cflag &= !(libc::PARENB | libc::CSTOPB | libc::CRTSCTS);
                     tio.c_cc[libc::VMIN] = 0;
                     tio.c_cc[libc::VTIME] = 0;
-                    let _ = libc::tcsetattr(file.as_raw_fd(), libc::TCSANOW, &tio);
-                    let _ = libc::tcflush(file.as_raw_fd(), libc::TCIFLUSH);
+                    if libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0 {
+                        return Err(HalError(format!(
+                            "tcsetattr RS-485 {dev}: {}",
+                            std::io::Error::last_os_error()
+                        )));
+                    }
+                    let _ = libc::tcflush(fd, libc::TCIFLUSH);
                 }
             }
-            Ok(Self { file })
+            Ok(Self { file, baud })
+        }
+
+        pub fn baud(&self) -> u32 {
+            self.baud
         }
 
         /// Non-blocking read of pending RS-485 bytes into `dst`.
@@ -1231,27 +2020,156 @@ mod tests {
     use crate::vip::{decode_rx, RxFrame};
 
     #[test]
-    fn vip_radio_encode_decode_roundtrip_over_20_byte_wire() {
+    fn verified_vbs_radio_tx_and_na_step_conversion_match_stock_binaries() {
+        // Exact NA FM step conversion (`libjcimod_radio.so @ 0x16a24, 0x16d98 = 87.7, 0x16da0 = 0.2`)
+        assert_eq!(freq_khz_to_na_step(TunerBand::Fm, 87_700), 1);
+        assert_eq!(freq_khz_to_na_step(TunerBand::Fm, 89_900), 12);
+        assert_eq!(freq_khz_to_na_step(TunerBand::Fm, 91_500), 20);
+        assert_eq!(freq_khz_to_na_step(TunerBand::Fm, 101_500), 70);
+        assert_eq!(freq_khz_to_na_step(TunerBand::Fm, 107_900), 102);
+        assert_eq!(na_step_to_freq_khz(TunerBand::Fm, 1), Some(87_700));
+        assert_eq!(na_step_to_freq_khz(TunerBand::Fm, 12), Some(89_900));
+        assert_eq!(na_step_to_freq_khz(TunerBand::Fm, 102), Some(107_900));
+        assert_eq!(na_step_to_freq_khz(TunerBand::Fm, 0), None);
+        assert_eq!(na_step_to_freq_khz(TunerBand::Fm, 103), None);
+
+        // Exact NA AM step conversion (`libjcimod_radio.so @ 0x16f94, 0x17258 = 530, step = 10`)
+        assert_eq!(freq_khz_to_na_step(TunerBand::Am, 530), 1);
+        assert_eq!(freq_khz_to_na_step(TunerBand::Am, 1_010), 49);
+        assert_eq!(freq_khz_to_na_step(TunerBand::Am, 1_710), 119);
+        assert_eq!(na_step_to_freq_khz(TunerBand::Am, 1), Some(530));
+        assert_eq!(na_step_to_freq_khz(TunerBand::Am, 119), Some(1_710));
+        assert_eq!(na_step_to_freq_khz(TunerBand::Am, 0), None);
+        assert_eq!(na_step_to_freq_khz(TunerBand::Am, 120), None);
+
+        // DirectControl 0x01a1 (`VBS_RADIO_DirectControl_svc @ 0x17de0`)
         let tune = encode_tune_cmd(TunerBand::Fm, 89_900);
-        assert_eq!(tune.msg_id, MSG_RADIO_TUNE_FREQ);
+        assert_eq!(tune.msg_id, MSG_RADIO_DIRECT_CONTROL);
+        assert_eq!(tune.payload, vec![0xA0, 0x09, 12, 0, 0, 0, 0, 0]);
         let wire = tune.encode();
         assert!(matches!(decode_rx(&wire), RxFrame::Data(ref m) if m == &tune));
 
-        let status = RadioVipStatus {
-            band: TunerBand::Fm,
-            freq_khz: 101_500,
-            stereo: true,
-            rds_locked: true,
-            seeking: false,
-            seek_complete: true,
-            signal_strength: 95,
+        // Manual step tune 0x0192 (`VBS_RADIO_Tune_Request_svc @ 0x163c8`)
+        let up = encode_step_tune_cmd(true, 1);
+        assert_eq!(up.msg_id, MSG_RADIO_TUNE_SEEK);
+        assert_eq!(up.payload, vec![0xA0, 0x01, 0x01]);
+        let down = encode_step_tune_cmd(false, 2);
+        assert_eq!(down.msg_id, MSG_RADIO_TUNE_SEEK);
+        assert_eq!(down.payload, vec![0xA0, 0x02, 0xFE]); // two's complement (-2 & 0xff)
+
+        // Seek 0x0192 (`VBS_RADIO_Seek_Request_svc @ 0x165d0`)
+        assert_eq!(
+            encode_seek_cmd(true),
+            VipMessage {
+                msg_id: MSG_RADIO_TUNE_SEEK,
+                payload: vec![0xA0, 0x03, 0x01],
+            }
+        );
+
+        // SourceSelect 0x01b4 (`libjcimod_am.so::VBS_AM_SourceSelect_svc @ 0x5f2c`)
+        assert_eq!(
+            encode_audio_route_cmd(true, TunerBand::Fm),
+            VipMessage {
+                msg_id: MSG_AM_SOURCE_SELECT,
+                payload: vec![0xA0, 0x68, AUDIO_SRC_FM, AUDIO_SRC_CMUMEDIA],
+            }
+        );
+        assert_eq!(
+            encode_audio_route_cmd(false, TunerBand::Fm),
+            VipMessage {
+                msg_id: MSG_AM_SOURCE_SELECT,
+                payload: vec![0xA0, 0x68, AUDIO_SRC_CMUMEDIA, AUDIO_SRC_FM],
+            }
+        );
+
+        // Volume / Mute 0x0187 & TAU Status Poll 0x01d5
+        assert_eq!(encode_tau_volume_cmd(40).payload, vec![0xA0, 0x25, 40]);
+        assert_eq!(encode_tau_volume_cmd(99).payload, vec![0xA0, 0x25, 64]);
+        assert_eq!(encode_tau_mute_cmd(true, 1).payload, vec![0xA0, 0x24, 0x02, 1]);
+        assert_eq!(encode_tau_mute_cmd(false, 1).payload, vec![0xA0, 0x24, 0x01, 1]);
+        assert_eq!(
+            encode_tau_status_poll_cmd(),
+            VipMessage {
+                msg_id: MSG_RADIO_TAU_STATUS_POLL,
+                payload: vec![0x95, 0x01],
+            }
+        );
+    }
+
+    #[test]
+    fn verified_vbs_radio_rx_pid_bitmask_unpackers_roundtrip_over_20_byte_wire() {
+        // 1. 0x0198 PSN_Status: bit0 [mode=0, band=FM(0)], bit1 step=70 (101.5 MHz), bit2 "WIBA-FM "
+        let psn = TauPsnStatus::from_na_tuned(TunerBand::Fm, 101_500, RADIO_MODE_NORMAL, Some("WIBA-FM "));
+        let psn_msg = psn.to_vip_message();
+        assert_eq!(psn_msg.msg_id, MSG_PSN_STATUS);
+        assert_eq!(psn_msg.payload[0], 0x07); // bits 0|1|2
+        assert_eq!(&psn_msg.payload[1..5], &[0x00, 0x00, 70, 0x00]); // mode, band, step_le
+        assert_eq!(&psn_msg.payload[5..13], b"WIBA-FM ");
+        let RxFrame::Data(wire_msg) = decode_rx(&psn_msg.encode()) else {
+            panic!("expected valid 20-byte VIP SPI frame");
         };
-        let status_wire = status.to_vip_message().encode();
-        let RxFrame::Data(msg) = decode_rx(&status_wire) else {
-            panic!("expected valid VIP data frame");
+        assert_eq!(
+            decode_vbs_radio_rx(&wire_msg),
+            Some(VbsRadioRxMessage::PsnStatus(psn))
+        );
+
+        // 2. 0x0196 Radio_Status: bit1 Stereo=1
+        let radio = TauRadioStatus {
+            ant_b_status: None,
+            stereo: Some(true),
+            preset_channel: Some(3),
         };
-        let decoded = decode_vip_radio_msg(&msg).expect("decoded radio status");
-        assert_eq!(decoded, status);
+        let rmsg = radio.to_vip_message();
+        assert_eq!(rmsg.payload, vec![0x06, 0x01, 0x03]); // bits 1|2 packed sequentially!
+        assert_eq!(
+            decode_vbs_radio_rx(&rmsg),
+            Some(VbsRadioRxMessage::RadioStatus(radio))
+        );
+
+        // 3. 0x0197 RDS_Status with 2-byte PID mask (bit0 PTY=14 Jazz + bit2 TP=1 + bit11 PI=0x8A12)
+        let rds = TauRdsStatus {
+            received_pty: Some(14),
+            selected_pty: Some(0),
+            tp: Some(true),
+            pi_code: Some(0x8A12),
+            ..TauRdsStatus::default()
+        };
+        let rds_msg = rds.to_vip_message();
+        assert_eq!(rds_msg.msg_id, MSG_RDS_STATUS);
+        // bit7 continuation set on byte 0 (0x80 | bit0 | bit2 = 0x85), byte 1 = bit4 (bit11 = 7+4 -> 0x10)
+        assert_eq!(rds_msg.payload, vec![0x85, 0x10, 14, 0, 1, 0x12, 0x8A]);
+        assert_eq!(
+            decode_vbs_radio_rx(&rds_msg),
+            Some(VbsRadioRxMessage::RdsStatus(rds))
+        );
+
+        // 4. 0x0195 TAU_Status: bit3 ConnectStandby = 1 (Connected)
+        let tau_msg = VipMessage {
+            msg_id: MSG_TAU_STATUS,
+            payload: vec![1 << 3, TAU_CONNECT_CONNECTED],
+        };
+        assert_eq!(
+            decode_vbs_radio_rx(&tau_msg),
+            Some(VbsRadioRxMessage::TauStatus(TauConnectionStatus {
+                connect_standby: Some(TAU_CONNECT_CONNECTED),
+                ..TauConnectionStatus::default()
+            }))
+        );
+
+        // 5. 0x01b5 TAU_TestMode_Response: bit0 7-byte RF metrics
+        let tm = TauTestModeMetrics {
+            electric_strength: 87,
+            offset: 1,
+            contiguity: 2,
+            multipath: 3,
+            quality: 90,
+            auto_gain: 4,
+            pilot: 1,
+        };
+        assert_eq!(
+            decode_vbs_radio_rx(&tm.to_vip_message()),
+            Some(VbsRadioRxMessage::TestMode(tm))
+        );
     }
 
     #[test]
@@ -1325,7 +2243,7 @@ mod tests {
 
         // Cycle preset -> 91.5 WERN; stale RDS clears cleanly!
         let (vip_cmd, tuned_ev) = ctrl.cycle_preset(1).unwrap();
-        assert_eq!(vip_cmd.msg_id, MSG_RADIO_TUNE_FREQ);
+        assert_eq!(vip_cmd.msg_id, MSG_RADIO_DIRECT_CONTROL);
         assert_eq!(ctrl.freq_khz(), 91_500);
         assert_eq!(ctrl.rds().radio_text, None);
         assert!(matches!(
@@ -1336,65 +2254,120 @@ mod tests {
             })
         ));
 
-        // Seek next simulated station up from 91.5 -> 94.1 WJJO
+        // Seek next simulated station up from 91.5 -> 94.1 WJJO via verified 0x0198 + 0x0196 + 0x0197 + 0x01b5
         let next_sim = sim.seek_next(ctrl.freq_khz(), true);
         assert_eq!(next_sim, 94_100);
-        let status = sim.simulate_vip_status(TunerBand::Fm, next_sim);
-        let ev2 = ctrl.on_vip_status(status);
+        let psn = sim.simulate_vip_psn_status(TunerBand::Fm, next_sim);
+        let radio = sim.simulate_vip_radio_status(TunerBand::Fm, next_sim);
+        let rds = sim.simulate_vip_rds_status(TunerBand::Fm, next_sim).unwrap();
+        let metrics = sim.simulate_vip_test_mode(TunerBand::Fm, next_sim);
+        assert!(ctrl.on_vbs_radio_rx(VbsRadioRxMessage::PsnStatus(psn)).is_some());
+        assert!(ctrl.on_vbs_radio_rx(VbsRadioRxMessage::RadioStatus(radio)).is_some());
+        assert!(ctrl.on_vbs_radio_rx(VbsRadioRxMessage::RdsStatus(rds)).is_some());
+        let ev2 = ctrl
+            .on_vbs_radio_rx(VbsRadioRxMessage::TestMode(metrics))
+            .expect("expected signal strength update");
         assert!(matches!(
             ev2,
             CarEvent::Tuner(TunerEvent::Tuned {
                 freq_khz: 94_100,
                 stereo: true,
                 signal_strength: 84,
+                station_name: Some(ref ps),
                 ..
-            })
+            }) if ps == "WJJO"
         ));
+        assert_eq!(ctrl.rds().pi_code, Some(0x71C0));
+        assert_eq!(ctrl.rds().pty_label.as_deref(), Some("Rock"));
     }
 
     #[test]
     fn p0_4_vip_radio_bounds_and_default_rx_gate() {
-        // Out-of-range frequencies (0 kHz, 4 GHz) must be rejected by decode_vip_radio_msg!
-        let bad_fm_zero = VipMessage {
-            msg_id: MSG_RADIO_STATUS,
-            payload: vec![0, 0, 0, 0, 0, RADIO_FLAG_STEREO, 80],
+        // Out-of-range steps (step=0, step=103 FM, step=120 AM) and truncated/corrupt masks fail closed!
+        let bad_fm_zero_step = VipMessage {
+            msg_id: MSG_PSN_STATUS,
+            payload: vec![0x03, RADIO_MODE_NORMAL, RADIO_BAND_FM, 0x00, 0x00],
         };
-        assert!(decode_vip_radio_msg(&bad_fm_zero).is_none());
+        let Some(VbsRadioRxMessage::PsnStatus(psn0)) = decode_vbs_radio_rx(&bad_fm_zero_step)
+        else {
+            panic!("expected PSN envelope with None freq_khz");
+        };
+        assert_eq!(psn0.freq_khz, None);
 
-        let bad_fm_huge = VipMessage {
-            msg_id: MSG_RADIO_STATUS,
-            payload: vec![0, 0x00, 0x08, 0xAF, 0x2F, RADIO_FLAG_STEREO, 80],
+        let bad_fm_oob_step = VipMessage {
+            msg_id: MSG_PSN_STATUS,
+            payload: vec![0x03, RADIO_MODE_NORMAL, RADIO_BAND_FM, 103, 0x00],
         };
-        assert!(decode_vip_radio_msg(&bad_fm_huge).is_none());
+        let Some(VbsRadioRxMessage::PsnStatus(psn_oob)) = decode_vbs_radio_rx(&bad_fm_oob_step)
+        else {
+            panic!("expected PSN envelope");
+        };
+        assert_eq!(psn_oob.freq_khz, None);
 
-        let bad_am = VipMessage {
-            msg_id: MSG_RADIO_STATUS,
-            payload: vec![1, 0x00, 0x00, 0x01, 0x00, 0, 50], // 65536 kHz out of AM range
+        let bad_am_oob_step = VipMessage {
+            msg_id: MSG_PSN_STATUS,
+            payload: vec![0x03, RADIO_MODE_NORMAL, RADIO_BAND_AM_MW, 120, 0x00],
         };
-        assert!(decode_vip_radio_msg(&bad_am).is_none());
+        let Some(VbsRadioRxMessage::PsnStatus(psn_am)) = decode_vbs_radio_rx(&bad_am_oob_step)
+        else {
+            panic!("expected AM PSN envelope");
+        };
+        assert_eq!(psn_am.freq_khz, None);
 
-        // VipLinkState ignores provisional 0x0110/0x0111 by default, and decodes only on opt-in!
-        let valid_status = RadioVipStatus {
-            band: TunerBand::Fm,
-            freq_khz: 91_500,
-            stereo: true,
-            rds_locked: true,
-            seeking: false,
-            seek_complete: false,
-            signal_strength: 90,
-        };
-        let wire = valid_status.to_vip_message().encode();
+        // Truncated PSN (bit2 PS set but missing 8 bytes) & unknown mask bits must return None
+        assert!(decode_psn_status(&[0x04, b'A', b'B']).is_none());
+        assert!(decode_psn_status(&[0x80, 0x00]).is_none());
+        assert!(decode_rds_status(&[0x80]).is_none());
+        assert!(decode_tau_test_mode(&[0x01, 50, 0]).is_none());
+
+        // VipLinkState ignores VBS_RADIO RX by default, and decodes 0x0198+0x0196+0x01b5 on opt-in!
+        let valid_psn = TauPsnStatus::from_na_tuned(
+            TunerBand::Fm,
+            91_500,
+            RADIO_MODE_NORMAL,
+            Some("WERN-FM "),
+        );
+        let wire_psn = valid_psn.to_vip_message().encode();
         let mut link = crate::vip::VipLinkState::new();
         assert!(!link.is_vip_radio_rx_enabled());
-        let (_, evs_gated) = link.on_rx_frame(&wire, false);
+        let (_, evs_gated) = link.on_rx_frame(&wire_psn, false);
         assert!(evs_gated.is_empty());
 
         link.set_vip_radio_rx_enabled(true);
-        let (_, evs_opt_in) = link.on_rx_frame(&wire, false);
+        let (_, evs_opt_in) = link.on_rx_frame(&wire_psn, false);
         assert!(matches!(
             evs_opt_in.as_slice(),
             [CarEvent::Tuner(TunerEvent::Tuned {
                 freq_khz: 91_500,
+                station_name: Some(ps),
+                ..
+            })] if ps == "WERN-FM"
+        ));
+
+        // Fail-closed: out-of-range FM step (step 103) and band-only AM switch never leak stale FM freq!
+        let (_, evs_oob) = link.on_rx_frame(&bad_fm_oob_step.encode(), false);
+        assert!(evs_oob.is_empty());
+        let band_only_am = VipMessage {
+            msg_id: MSG_PSN_STATUS,
+            payload: vec![0x01, RADIO_MODE_NORMAL, RADIO_BAND_AM_MW],
+        }
+        .encode();
+        let (_, evs_am_partial) = link.on_rx_frame(&band_only_am, false);
+        assert!(evs_am_partial.is_empty());
+        // Follow-up step-only AM frame (bit1, step=49 -> 1010 kHz) resolves against cached AM band!
+        let step_only_am = VipMessage {
+            msg_id: MSG_PSN_STATUS,
+            payload: vec![0x02, 49, 0x00],
+        }
+        .encode();
+        let (_, evs_am_tuned) = link.on_rx_frame(&step_only_am, false);
+        assert!(matches!(
+            evs_am_tuned.as_slice(),
+            [CarEvent::Tuner(TunerEvent::Tuned {
+                band: TunerBand::Am,
+                freq_khz: 1_010,
+                station_name: None,
+                stereo: false,
                 ..
             })]
         ));
@@ -1455,5 +2428,57 @@ mod tests {
         let _ = parser.feed_bytes(empty_line.as_bytes());
         assert_eq!(parser.metadata().ps_name, None);
         assert_eq!(parser.metadata().radio_text, None);
+    }
+
+    #[test]
+    fn verified_uart5_rs485_constants_and_non_colliding_vbs_ids() {
+        use crate::vip::{
+            HW_RS485_BUF_EN_GPIO, MSG_ENGINE_INFO_1, MSG_REVERSE_LAMP, MSG_SPI_COMM_READY,
+            MSG_VBS_READY, MSG_WHEEL_SPEED, MSG_YAW_RATE,
+        };
+
+        assert_eq!(RS485_UART_DEV, "/dev/ttymxc4");
+        assert_eq!(RS485_BAUD, 500_000);
+        assert_eq!(RS485_BUF_EN_GPIO, 102);
+        assert_eq!(RS485_BUF_EN_GPIO, HW_RS485_BUF_EN_GPIO);
+        assert_eq!(RS485_RX_BUF_BYTES, 16_384);
+
+        let verified_non_radio = [
+            MSG_WHEEL_SPEED,
+            MSG_YAW_RATE,
+            MSG_REVERSE_LAMP,
+            MSG_ENGINE_INFO_1,
+            MSG_VBS_READY,
+            MSG_SPI_COMM_READY,
+            0x0175,
+        ];
+        let verified_radio_and_am = [
+            MSG_RADIO_TEST_CTRL,
+            MSG_RADIO_RDS_CTRL,
+            MSG_AM_VOLUME_MUTE,
+            MSG_AM_AUDIO_SETTINGS,
+            MSG_RADIO_TUNE_SEEK,
+            MSG_TAU_STATUS,
+            MSG_RADIO_STATUS,
+            MSG_RDS_STATUS,
+            MSG_PSN_STATUS,
+            MSG_HD_RADIO_STATUS,
+            MSG_AM_SOUND_SELECT,
+            MSG_RADIO_HD_PSD_REQ,
+            MSG_RADIO_DIRECT_CONTROL,
+            MSG_TAU_SOURCE_CHANGE,
+            MSG_AM_SOURCE_SELECT,
+            MSG_TAU_TEST_MODE_RESP,
+            MSG_RADIO_TEXT_REQ,
+            MSG_RDS_TEXT_RESP,
+            MSG_RADIO_HD_SIS_REQ,
+            MSG_RADIO_TAU_STATUS_POLL,
+        ];
+        for id in verified_radio_and_am {
+            assert!(
+                !verified_non_radio.contains(&id),
+                "verified VBS_RADIO/VBS_AM id 0x{id:04x} collides with verified vim_app VBS ID"
+            );
+        }
     }
 }
