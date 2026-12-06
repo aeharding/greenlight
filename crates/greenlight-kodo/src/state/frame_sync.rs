@@ -1,0 +1,325 @@
+//! Home backdrop weight targets and 0 ms immediate / 60 Hz frame snapshot synchronization.
+
+use greenlight_maps::{geo_to_fractional_tile, GeoCoord, PIXELS_PER_TILE};
+
+use super::data::{compute_map_scale_bar, HOME_ITEMS};
+use super::glyph::morph_glyph_into;
+use super::pose::ComputedPoses;
+use super::{
+    AudioStream, KodoEngine, MapFrameState, MapOrientation, Screen, MAP_ZOOM_MAX, MAP_ZOOM_MIN,
+    SET_ROW_PITCH, SET_VISIBLE_ROWS,
+};
+
+impl KodoEngine {
+    pub(super) fn update_home_backdrop_targets(&mut self, base_screen: Screen, is_rev: bool) {
+        let max_s = (HOME_ITEMS.len() - 1) as f32;
+        let hs = self.springs.home_scroll.v.clamp(0.0, max_s);
+        self.springs.bg_w0.target = (1.0 - hs).max(0.0);
+        self.springs.bg_w1.target = (1.0 - (hs - 1.0).abs()).max(0.0);
+        self.springs.bg_w2.target = (1.0 - (hs - 2.0).abs()).max(0.0);
+        self.springs.bg_w3.target = (hs - 2.0).max(0.0);
+        let cp_live_scroll = (1.0 - hs).max(0.0);
+        self.springs.cp_bg_vis.target =
+            if base_screen == Screen::Home && self.carplay_live && !is_rev {
+                cp_live_scroll
+            } else {
+                0.0
+            };
+        if self.home_dragging && base_screen == Screen::Home && !is_rev {
+            self.sync_home_drag_backdrops();
+        }
+    }
+
+    pub(crate) fn sync_home_drag_backdrops(&mut self) {
+        let max_s = (HOME_ITEMS.len() - 1) as f32;
+        let hs = self.springs.home_scroll.v.clamp(0.0, max_s);
+        let w0 = (1.0 - hs).max(0.0);
+        let w1 = (1.0 - (hs - 1.0).abs()).max(0.0);
+        let w2 = (1.0 - (hs - 2.0).abs()).max(0.0);
+        let w3 = (hs - 2.0).max(0.0);
+        let cp_vis = if self.screen == Screen::Home && self.carplay_live {
+            w0
+        } else {
+            0.0
+        };
+        self.springs.bg_w0.snap(w0);
+        self.springs.bg_w1.snap(w1);
+        self.springs.bg_w2.snap(w2);
+        self.springs.bg_w3.snap(w3);
+        self.springs.cp_bg_vis.snap(cp_vis);
+    }
+
+    /// Mirrors discrete and immediate fields into `self.frame` right after `handle_input()`
+    /// so safety cuts (`rev_w = 1.0`) and 1:1 touch drag positions are observable with 0ms latency.
+    pub(super) fn sync_frame_immediate(&mut self) {
+        let is_rev = self.screen == Screen::Reverse || self.hw_reverse_engaged;
+        self.frame.awake = self.awake;
+        self.frame.screen = self.screen;
+        self.frame.prev_screen = self.prev_screen;
+        self.frame.rev_w = self.springs.rev_w.v;
+        self.frame.effective_day_mode = self.effective_day_mode();
+        self.frame.reverse_guides_on = self.reverse_guides_enabled();
+        self.frame.has_live_steering = self.has_live_steering;
+        self.frame.camera_signal_live = self.camera_signal_live;
+        self.frame.is_24h = self.is_24h_enabled();
+        self.frame.ripple = self.ripple_energy;
+        self.frame.cp_wave = self.cp_wave;
+
+        self.frame.home_idx = self.home_idx;
+        self.frame.home_scroll = self.springs.home_scroll.v;
+        self.frame.home_scroll_vel = self.springs.home_scroll.vel;
+        self.frame.dot_pos = [self.springs.dot_lead.v, self.springs.dot_trail.v];
+        self.frame.bg_weights = [
+            self.springs.bg_w0.v,
+            self.springs.bg_w1.v,
+            self.springs.bg_w2.v,
+            self.springs.bg_w3.v,
+        ];
+        self.frame.cp_bg_vis = self.springs.cp_bg_vis.v;
+        self.frame.carplay_live = self.carplay_live;
+        self.frame.carplay_status = self.compute_carplay_link_status();
+        self.frame.carplay_device_name = self.carplay_device_name;
+        self.frame.carplay_fault_reason = self.carplay_fault.unwrap_or_default();
+
+        self.frame.standby_mode = self.standby_mode;
+        self.frame.standby_row_idx = self.standby_row_idx;
+        self.frame.standby_row_y = self.springs.standby_row_y.v;
+        self.frame.pairing_active = self.pairing_active;
+        self.frame.pairing_remaining_s = self.pairing_remaining_s;
+        self.frame.pairing_expired = self.pairing_expired;
+        self.frame.bt_adapter_name = self.bt_adapter_name;
+
+        // FMVSS 111: Confirmation overlay is unconditionally suppressed during Reverse!
+        self.frame.confirm_active = if is_rev { None } else { self.confirm };
+        self.frame.confirm_w = if is_rev { 0.0 } else { self.springs.confirm_w.v };
+        self.frame.confirm_focus_right = self.confirm_focus_right;
+        self.frame.confirm_focus_x = self.springs.confirm_focus_x.v;
+        self.frame.status_notice = self.status_notice;
+
+        if self.home_dragging {
+            morph_glyph_into(
+                &self.glyph_shapes,
+                self.springs.home_scroll.v,
+                &mut self.frame.glyph_a,
+                &mut self.frame.glyph_b,
+            );
+        }
+
+        self.frame.set_zone = self.set_zone;
+        self.frame.set_cat_idx = self.set_cat_idx;
+        self.frame.set_row_idx = self.set_row_idx;
+        self.frame.set_scroll_y = self.springs.set_scroll_y.v;
+        self.frame.row_screen_y = self.springs.row_y.v - self.springs.set_scroll_y.v;
+
+        self.frame.audio_source = self.audio_source;
+        self.frame.usb_drive_state = self.usb_drive_state;
+        self.frame.fm_mode = self.fm_mode;
+        self.frame.preset_idx = self.preset_idx;
+        self.frame.tuned_freq = self.tuned_freq;
+        self.frame.usb_idx = self.usb_idx;
+        self.frame.usb_playing = self.usb_playing;
+        self.frame.usb_pos_s = self
+            .usb_tracks
+            .get(self.usb_idx)
+            .map(|t| t.pos_s)
+            .unwrap_or(0.0);
+
+        let cur_vol_stream = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
+        let is_muted = cur_vol_stream == AudioStream::Music
+            && (self.music_muted || self.vol_music == 0);
+        self.frame.vol_stream = cur_vol_stream;
+        self.frame.vol_muted = is_muted;
+        self.frame.vol_level = if is_muted {
+            0
+        } else {
+            self.stream_volume(cur_vol_stream)
+        };
+        self.frame.vol_impulse = self.vol_impulse;
+        self.frame.active_call_secs = if self.live_mode {
+            self.external_call_secs
+        } else {
+            self.external_call_secs
+                .or_else(|| self.call_elapsed_s.map(|s| s as u32))
+        };
+        // FMVSS 111: night-driving black scrim is unconditionally 0.0 during Reverse!
+        self.frame.night_scrim_alpha = if is_rev { 0.0 } else { self.night_scrim_alpha };
+
+        // Offline Vector Maps frame snapshot (#24, strictly zero-alloc)
+        let (cam_lat, cam_lon) = if self.map_panned {
+            (self.map_pan_lat, self.map_pan_lon)
+        } else if self.map_gps_valid {
+            (self.map_vehicle_lat, self.map_vehicle_lon)
+        } else {
+            (self.map_pack_center_lat, self.map_pack_center_lon)
+        };
+        let zoom_f32 = self.springs.map_zoom.v.clamp(MAP_ZOOM_MIN, MAP_ZOOM_MAX);
+        let cam_hdg = if self.map_gps_valid {
+            self.map_heading_smoothed_deg
+        } else {
+            0.0
+        };
+        let anchor_y_frac = if self.map_gps_valid
+            && !self.map_panned
+            && self.map_orientation == MapOrientation::HeadingUp
+        {
+            0.68
+        } else {
+            0.50
+        };
+        let (veh_sx, veh_sy) = if self.map_gps_valid {
+            if !self.map_panned {
+                (400.0f32, 480.0 * anchor_y_frac)
+            } else {
+                let z_u8 = zoom_f32.floor() as u8;
+                let px_per_tile =
+                    PIXELS_PER_TILE * 2.0_f64.powf(f64::from(zoom_f32) - f64::from(z_u8));
+                let cam_c = GeoCoord::new(cam_lat, cam_lon).unwrap_or(GeoCoord {
+                    lat_deg: 0.0,
+                    lon_deg: 0.0,
+                });
+                let veh_c =
+                    GeoCoord::new(self.map_vehicle_lat, self.map_vehicle_lon).unwrap_or(cam_c);
+                let (cfx, cfy) = geo_to_fractional_tile(cam_c, z_u8);
+                let (vfx, vfy) = geo_to_fractional_tile(veh_c, z_u8);
+                let wx = (vfx - cfx) * px_per_tile;
+                let wy = (vfy - cfy) * px_per_tile;
+                let theta = -f64::from(cam_hdg).to_radians();
+                let (st, ct) = theta.sin_cos();
+                let rx = wx * ct - wy * st;
+                let ry = wx * st + wy * ct;
+                (
+                    (400.0 + rx) as f32,
+                    (480.0 * f64::from(anchor_y_frac) + ry) as f32,
+                )
+            }
+        } else {
+            (400.0, 326.4)
+        };
+        let (scale_px, scale_lbl) = compute_map_scale_bar(cam_lat, zoom_f32);
+        self.frame.map = MapFrameState {
+            pack_loaded: self.map_pack_loaded,
+            pack_region: self.map_pack_region,
+            gps_valid: self.map_gps_valid,
+            panned: self.map_panned,
+            recenter_w: self.springs.map_recenter_w.v,
+            orientation: self.map_orientation,
+            camera_lat: cam_lat,
+            camera_lon: cam_lon,
+            camera_zoom_f32: zoom_f32,
+            camera_heading_deg: cam_hdg,
+            anchor_y_frac,
+            show_vehicle_cursor: self.map_pack_loaded && self.map_gps_valid,
+            vehicle_screen_x: veh_sx,
+            vehicle_screen_y: veh_sy,
+            vehicle_rel_heading_deg: (self.map_vehicle_heading_deg - cam_hdg).rem_euclid(360.0),
+            scale_bar_px: scale_px,
+            scale_bar_label: scale_lbl,
+            guidance_state: self.map_guidance_state,
+            maneuver: self.map_maneuver,
+            distance_to_maneuver_m: self.map_distance_to_maneuver_m,
+            remaining_distance_m: self.map_remaining_distance_m,
+            eta_seconds: self.map_eta_seconds,
+            road_name: self.map_road_name,
+            destination_name: self.map_destination_name,
+        };
+    }
+
+    pub(super) fn sync_frame_from_state(&mut self, poses: ComputedPoses, audio_rms: f32) {
+        self.sync_frame_immediate();
+
+        self.frame.wake = self.springs.wake.v;
+        self.frame.wake_text = ((self.springs.wake.v - 0.42) / 0.52).clamp(0.0, 1.0);
+
+        self.frame.screen_w = [
+            self.springs.home_w.v,
+            self.springs.set_w.v,
+            self.springs.fm_w.v,
+        ];
+        self.frame.maps_w = self.springs.maps_w.v;
+        self.frame.standby_w = self.springs.standby_w.v;
+        self.frame.cp_w = self.springs.cp_w.v;
+        self.frame.day_w = self.springs.day_w.v;
+        self.frame.steer_deg = self.springs.steer.v;
+
+        self.frame.cam_z = self.springs.cam_z.v;
+        self.frame.cam_vel = self.springs.cam_z.vel;
+        self.frame.cam_pose = [
+            self.springs.cam_roll.v,
+            self.springs.cam_yaw.v,
+            self.springs.cam_pitch.v,
+            poses.motion,
+        ];
+        self.frame.col_a = [
+            self.springs.c_ar.v,
+            self.springs.c_ag.v,
+            self.springs.c_ab.v,
+        ];
+        self.frame.col_b = [
+            self.springs.c_br.v,
+            self.springs.c_bg.v,
+            self.springs.c_bb.v,
+        ];
+
+        self.frame.pose_cp = poses.cp;
+        self.frame.pose_home = poses.home;
+        self.frame.pose_set_rail = poses.set_rail;
+        self.frame.pose_set_pane = poses.set_pane;
+        self.frame.pose_fm = poses.fm;
+        self.frame.pose_maps = poses.maps;
+        self.frame.pose_standby = poses.standby;
+
+        self.frame.focus_pos = [self.springs.focus_x.v, self.springs.focus_y.v];
+
+        // 48-point twin-contour morphing focal glyph (zero alloc)
+        morph_glyph_into(
+            &self.glyph_shapes,
+            self.springs.home_scroll.v,
+            &mut self.frame.glyph_a,
+            &mut self.frame.glyph_b,
+        );
+
+        // Settings scroll metadata
+        let row_count = self.settings[self.set_cat_idx].rows.len();
+        let max_scroll_px = ((row_count.saturating_sub(SET_VISIBLE_ROWS) as f32) * SET_ROW_PITCH)
+            .max(1.0);
+        let scroll_frac = (self.springs.set_scroll_y.v / max_scroll_px).clamp(0.0, 1.0);
+        let track_top = 166.0_f32;
+        let track_span = 248.0_f32;
+        let thumb_len = (track_span
+            * ((SET_VISIBLE_ROWS as f32) / (row_count.max(1) as f32)).min(1.0))
+            .max(40.0);
+        let thumb_top = track_top + scroll_frac * (track_span - thumb_len);
+        let last_sep_max_y = (((row_count as isize - 1) as f32) * SET_ROW_PITCH - 14.0).max(0.0);
+
+        self.frame.cat_x = self.springs.cat_x.v;
+        self.frame.set_scroll_meta = [
+            self.springs.set_scroll_y.v,
+            last_sep_max_y,
+            thumb_top,
+            thumb_top + thumb_len,
+        ];
+        self.frame.scroll_vis = self.springs.scroll_vis.v;
+        self.frame.rail_act = self.springs.rail_act.v;
+        self.frame.adjust_w = self.springs.adjust_w.v;
+        self.frame.takeover_w = self.springs.takeover_w.v;
+        self.frame.slider_norm = self.springs.slider_norm.v;
+
+        // FM / USB
+        self.frame.usb_w = self.springs.usb_w.v;
+        self.frame.fm_needle_x = self.springs.fm_needle_x.v;
+        self.frame.fm_preset_x = self.springs.fm_preset_x.v;
+        self.frame.fm_fine_w = self.springs.fm_fine_w.v;
+        self.frame.fm_energy = self.springs.fm_energy.v;
+        self.frame.audio_rms = audio_rms;
+
+        // Volume
+        self.frame.vol_alpha = self.springs.vol_alpha.v;
+        self.frame.vol_norm = self.springs.vol_norm.v;
+        self.frame.vol_label_w = self.springs.vol_label_w.v;
+        self.frame.vol_rgb = [
+            self.springs.vol_cr.v,
+            self.springs.vol_cg.v,
+            self.springs.vol_cb.v,
+        ];
+    }
+}

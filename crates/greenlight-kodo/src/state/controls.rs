@@ -1,0 +1,576 @@
+//! Commander rotary knob, hard-key routing, and audio stream volume controls.
+
+use super::{
+    AudioSource, AudioStream, FmMode, HardKey, KodoAction, KodoEngine, MapGuidanceUiState, Screen,
+    SettingKind, SettingsRowAction, SettingsZone, StandbyMode, FM_PRESETS, HOME_ITEMS,
+    HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, PAIRING_WINDOW_SECS,
+};
+
+impl KodoEngine {
+    pub(crate) fn cmd_rotate(&mut self, delta: i32) {
+        if !self.awake {
+            self.set_awake(true);
+            return;
+        }
+        if delta == 0 {
+            return;
+        }
+        self.ripple_energy = 1.0;
+
+        // FMVSS 111: Reverse ALWAYS handles input before any overlay!
+        if self.screen == Screen::Reverse {
+            if !self.hw_reverse_engaged {
+                self.steer_deg = (self.steer_deg + (delta as f32) * 4.0).clamp(-32.0, 32.0);
+                self.has_live_steering = true;
+            }
+            return;
+        }
+
+        // Reusable Zero-Box Confirmation Overlay captures Commander Rotate smoothly (Cancel <-> Action)
+        if self.confirm.is_some() {
+            self.confirm_focus_right = delta > 0;
+            return;
+        }
+
+        match self.screen {
+            Screen::Reverse | Screen::CarPlay => {}
+            Screen::Home => {
+                let next = (self.home_idx as i32) + delta;
+                if next < 0 || next >= HOME_ITEMS.len() as i32 {
+                    self.springs.home_scroll.vel += (delta as f32) * 2.4;
+                    self.springs.dot_lead.vel += (delta as f32) * 3.2;
+                } else {
+                    self.home_idx = next as usize;
+                    if self.home_idx != 0 {
+                        self.user_navigated_from_boot = true;
+                    }
+                }
+            }
+            Screen::Maps => {
+                if self.map_pack_loaded {
+                    self.nudge_map_zoom(delta as f32);
+                }
+            }
+            Screen::CarPlayStandby => {
+                if self.standby_mode == StandbyMode::DeviceList {
+                    let row_len = (self.paired_devices.len() + 1) as i32; // paired phones + "Pair New iPhone"
+                    let next = (self.standby_row_idx as i32) + delta;
+                    if next < 0 || next >= row_len {
+                        self.springs.standby_row_y.vel += (delta as f32) * 145.0;
+                    } else {
+                        self.standby_row_idx = next as usize;
+                    }
+                }
+            }
+            Screen::Settings => match self.set_zone {
+                SettingsZone::Rail => {
+                    let next_cat = (self.set_cat_idx as i32) + delta;
+                    if next_cat < 0 || next_cat >= self.settings.len() as i32 {
+                        self.springs.cat_x.vel += (delta as f32) * 320.0;
+                    } else {
+                        self.set_cat_idx = next_cat as usize;
+                        self.set_row_idx = 0;
+                        self.set_scroll_idx = 0;
+                        self.sync_settings_scroll(true);
+                    }
+                }
+                SettingsZone::Pane => {
+                    let row_len = self.settings[self.set_cat_idx].rows.len() as i32;
+                    let next_row = (self.set_row_idx as i32) + delta;
+                    if next_row < 0 || next_row >= row_len {
+                        self.springs.set_scroll_y.vel += (delta as f32) * 145.0;
+                    } else {
+                        self.set_row_idx = next_row as usize;
+                        self.sync_settings_scroll(false);
+                    }
+                }
+                SettingsZone::Adjust => {
+                    let cat_i = self.set_cat_idx;
+                    let row_i = self.set_row_idx;
+                    let kind = self.settings[cat_i].rows[row_i].kind;
+                    match kind {
+                        SettingKind::Slider {
+                            val,
+                            step,
+                            min,
+                            max,
+                            ..
+                        } => {
+                            let new_val = (val + delta * step).clamp(min, max);
+                            self.set_setting_slider(cat_i, row_i, new_val);
+                        }
+                        SettingKind::Cycle { options, idx } => {
+                            let len = options.len() as i32;
+                            let new_idx = ((idx as i32) + delta).rem_euclid(len) as usize;
+                            self.set_setting_cycle(cat_i, row_i, new_idx);
+                        }
+                        _ => {}
+                    }
+                }
+            },
+            Screen::Fm => {
+                if self.audio_source == AudioSource::Usb {
+                    if !self.usb_tracks.is_empty() {
+                        let len = self.usb_tracks.len() as i32;
+                        self.usb_idx = ((self.usb_idx as i32) + delta).rem_euclid(len) as usize;
+                        self.push_action(KodoAction::UsbSelectTrack(self.usb_idx));
+                    }
+                } else if self.fm_mode == FmMode::Presets {
+                    let len = FM_PRESETS.len() as i32;
+                    self.preset_idx = ((self.preset_idx as i32) + delta).rem_euclid(len) as usize;
+                    self.set_tuned_freq(FM_PRESETS[self.preset_idx].freq);
+                } else {
+                    let mut f = ((self.tuned_freq + (delta as f32) * 0.2) * 10.0).round() / 10.0;
+                    if f > 107.9 {
+                        f = 87.9;
+                    }
+                    if f < 87.9 {
+                        f = 107.9;
+                    }
+                    if let Some(m_idx) = FM_PRESETS.iter().position(|p| (p.freq - f).abs() < 0.06) {
+                        self.preset_idx = m_idx;
+                    }
+                    self.set_tuned_freq(f);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn cmd_push(&mut self) {
+        if !self.awake {
+            self.set_awake(true);
+            return;
+        }
+        self.ripple_energy = 1.0;
+
+        if self.screen == Screen::Reverse {
+            return;
+        }
+
+        if self.confirm.is_some() {
+            self.confirm_focused_overlay();
+            return;
+        }
+
+        match self.screen {
+            Screen::Reverse => {}
+            Screen::CarPlay => {
+                self.user_navigated_from_boot = true;
+                self.go_screen(Screen::Home);
+            }
+            Screen::Home => match self.home_idx {
+                HOME_STOP_CARPLAY => {
+                    if self.carplay_live {
+                        self.go_screen(Screen::CarPlay);
+                    } else {
+                        // Issue #28: Pushing CarPlay when disconnected NEVER silently no-ops!
+                        self.enter_carplay_standby(false);
+                    }
+                }
+                HOME_STOP_FM => {
+                    self.user_navigated_from_boot = true;
+                    self.go_screen(Screen::Fm);
+                }
+                HOME_STOP_MAPS => {
+                    self.user_navigated_from_boot = true;
+                    self.go_screen(Screen::Maps);
+                }
+                HOME_STOP_SETTINGS => {
+                    self.user_navigated_from_boot = true;
+                    self.set_zone = SettingsZone::Rail;
+                    self.go_screen(Screen::Settings);
+                }
+                _ => {}
+            },
+            Screen::Maps => {
+                if self.map_pack_loaded {
+                    if self.map_panned {
+                        self.recenter_map();
+                    } else {
+                        self.toggle_map_orientation();
+                    }
+                }
+            }
+            Screen::CarPlayStandby => match self.standby_mode {
+                StandbyMode::Pairing => {
+                    if self.pairing_active {
+                        self.stop_pairing_if_active();
+                        if !self.paired_devices.is_empty() {
+                            self.standby_mode = StandbyMode::DeviceList;
+                            self.standby_row_idx = 0;
+                        } else {
+                            self.go_screen(Screen::Home);
+                        }
+                    } else {
+                        // Expired / paused -> "Pair Again"
+                        self.pairing_active = true;
+                        self.pairing_remaining_s = PAIRING_WINDOW_SECS;
+                        self.pairing_expired = false;
+                        self.push_action(KodoAction::StartBtPairing);
+                    }
+                }
+                StandbyMode::DeviceList => {
+                    let row_i = self.standby_row_idx;
+                    if row_i < self.paired_devices.len() {
+                        self.activate_settings_action(SettingsRowAction::ConnectPairedDevice(
+                            row_i,
+                        ));
+                    } else {
+                        // Bottom row: "Pair New iPhone ›"
+                        self.enter_carplay_standby(true);
+                    }
+                }
+                StandbyMode::Fault => {
+                    // Focused action: "Retry CarPlay"
+                    self.carplay_fault = None;
+                    self.push_action(KodoAction::RetryCarPlay);
+                    if self.paired_devices.is_empty() {
+                        self.enter_carplay_standby(true);
+                    } else {
+                        self.standby_mode = StandbyMode::DeviceList;
+                        self.standby_row_idx = 0;
+                    }
+                }
+            },
+            Screen::Settings => match self.set_zone {
+                SettingsZone::Rail => {
+                    self.set_zone = SettingsZone::Pane;
+                    self.set_row_idx = 0;
+                    self.set_scroll_idx = 0;
+                    self.sync_settings_scroll(false);
+                }
+                SettingsZone::Pane => {
+                    let cat_i = self.set_cat_idx;
+                    let row_i = self.set_row_idx;
+                    match self.settings[cat_i].rows[row_i].kind {
+                        SettingKind::Toggle { on } => {
+                            self.set_setting_toggle(cat_i, row_i, !on);
+                        }
+                        SettingKind::Slider { .. } | SettingKind::Cycle { .. } => {
+                            self.set_zone = SettingsZone::Adjust;
+                        }
+                        SettingKind::Action { action, .. } => {
+                            self.activate_settings_action(action);
+                        }
+                        SettingKind::Info { .. } => {}
+                    }
+                }
+                SettingsZone::Adjust => {
+                    self.set_zone = SettingsZone::Pane;
+                }
+            },
+            Screen::Fm => {
+                if self.audio_source == AudioSource::Usb {
+                    if !self.usb_tracks.is_empty() {
+                        self.usb_playing = !self.usb_playing;
+                        self.push_action(KodoAction::UsbSetPlaying(self.usb_playing));
+                    }
+                    return;
+                }
+                self.fm_mode = match self.fm_mode {
+                    FmMode::Presets => FmMode::FineTune,
+                    FmMode::FineTune => {
+                        if let Some(m_idx) = FM_PRESETS
+                            .iter()
+                            .position(|p| (p.freq - self.tuned_freq).abs() < 0.06)
+                        {
+                            self.preset_idx = m_idx;
+                        } else {
+                            self.set_tuned_freq(FM_PRESETS[self.preset_idx].freq);
+                        }
+                        FmMode::Presets
+                    }
+                };
+            }
+        }
+    }
+
+    pub(super) fn cmd_back(&mut self) {
+        if !self.awake {
+            return;
+        }
+        if self.screen == Screen::Reverse {
+            if !self.hw_reverse_engaged {
+                let target = self.prev_screen;
+                self.exit_reverse_to(target);
+            }
+            return;
+        }
+        if self.confirm.is_some() {
+            self.cancel_confirm();
+            return;
+        }
+        match self.screen {
+            Screen::Reverse => {}
+            Screen::CarPlayStandby => {
+                self.stop_pairing_if_active();
+                self.go_screen(Screen::Home);
+            }
+            Screen::Settings => match self.set_zone {
+                SettingsZone::Adjust => self.set_zone = SettingsZone::Pane,
+                SettingsZone::Pane => self.set_zone = SettingsZone::Rail,
+                SettingsZone::Rail => self.go_screen(Screen::Home),
+            },
+            Screen::Maps => {
+                if self.map_pack_loaded && self.map_panned {
+                    self.recenter_map();
+                } else {
+                    self.home_idx = HOME_STOP_MAPS;
+                    self.go_screen(Screen::Home);
+                }
+            }
+            Screen::Fm => {
+                if self.audio_source == AudioSource::Fm && self.fm_mode == FmMode::FineTune {
+                    self.fm_mode = FmMode::Presets;
+                } else {
+                    self.go_screen(Screen::Home);
+                }
+            }
+            Screen::Home => {
+                // CarPlay-Primary Spatial Model: Backing out from Native Home returns directly to CarPlay.
+                if self.carplay_live {
+                    self.go_screen(Screen::CarPlay);
+                } else {
+                    self.springs.cam_z.vel -= 1.2;
+                }
+            }
+            Screen::CarPlay => {}
+        }
+    }
+
+    pub(super) fn handle_key(&mut self, key: HardKey) {
+        match key {
+            HardKey::CommanderPush => self.cmd_push(),
+            HardKey::Back => self.cmd_back(),
+            HardKey::Home => {
+                if !self.awake {
+                    self.set_awake(true);
+                    return;
+                }
+                if self.screen == Screen::Reverse {
+                    if !self.hw_reverse_engaged {
+                        let target = self.prev_screen;
+                        self.exit_reverse_to(target);
+                    }
+                    return;
+                }
+                if self.confirm.is_some() {
+                    self.cancel_confirm();
+                    return;
+                }
+                self.user_navigated_from_boot = true;
+                match self.screen {
+                    Screen::CarPlay | Screen::CarPlayStandby => {
+                        self.home_idx = HOME_STOP_CARPLAY;
+                        self.go_screen(Screen::Home);
+                    }
+                    Screen::Home => {
+                        if self.carplay_live {
+                            self.go_screen(Screen::CarPlay);
+                        }
+                    }
+                    Screen::Fm => {
+                        self.home_idx = HOME_STOP_FM;
+                        self.go_screen(Screen::Home);
+                    }
+                    Screen::Maps => {
+                        self.home_idx = HOME_STOP_MAPS;
+                        self.go_screen(Screen::Home);
+                    }
+                    Screen::Settings => {
+                        self.home_idx = HOME_STOP_SETTINGS;
+                        self.go_screen(Screen::Home);
+                    }
+                    Screen::Reverse => {}
+                }
+            }
+            HardKey::Nav => {
+                if !self.awake {
+                    self.set_awake(true);
+                }
+                if self.screen == Screen::Reverse && self.hw_reverse_engaged {
+                    return;
+                }
+                if self.confirm.is_some() {
+                    self.cancel_confirm();
+                }
+                self.user_navigated_from_boot = true;
+                let native_tbt_active = matches!(
+                    self.map_guidance_state,
+                    MapGuidanceUiState::Navigating | MapGuidanceUiState::OffRoute
+                );
+                if self.carplay_live && !native_tbt_active {
+                    if self.screen == Screen::Reverse {
+                        self.exit_reverse_to(Screen::CarPlay);
+                    } else {
+                        self.screen = Screen::CarPlay;
+                    }
+                    self.push_action(KodoAction::FocusCarPlay {
+                        deep_link_maps: true,
+                    });
+                } else {
+                    self.home_idx = HOME_STOP_MAPS;
+                    if self.screen == Screen::Reverse {
+                        self.exit_reverse_to(Screen::Maps);
+                    } else {
+                        self.go_screen(Screen::Maps);
+                    }
+                }
+            }
+            HardKey::Music => {
+                if !self.awake {
+                    self.set_awake(true);
+                }
+                if self.screen == Screen::Reverse && self.hw_reverse_engaged {
+                    return;
+                }
+                if self.confirm.is_some() {
+                    self.cancel_confirm();
+                }
+                self.user_navigated_from_boot = true;
+                if self.screen == Screen::Fm {
+                    let next = match self.audio_source {
+                        AudioSource::Fm => AudioSource::Usb,
+                        AudioSource::Usb => AudioSource::Fm,
+                    };
+                    self.set_audio_source(next);
+                } else {
+                    self.go_screen(Screen::Fm);
+                }
+            }
+            HardKey::Mute => {
+                if !self.awake {
+                    return;
+                }
+                // Real Mazda rule: Mute ALWAYS mutes/unmutes Music ONLY — never Nav or Phone!
+                self.music_muted = !self.music_muted;
+                self.latched_vol_stream = Some(AudioStream::Music);
+                self.vol_timer = 2.0;
+                self.vol_impulse = 0.6;
+                self.push_action(KodoAction::SetVolume {
+                    stream: AudioStream::Music,
+                    level: self.vol_music,
+                    muted: self.music_muted,
+                });
+            }
+            HardKey::Down => {
+                if !self.awake {
+                    self.set_awake(true);
+                    return;
+                }
+                if self.confirm.is_some() && self.screen != Screen::Reverse {
+                    self.confirm_focus_right = true;
+                    return;
+                }
+                if self.screen == Screen::Maps {
+                    if self.map_pack_loaded {
+                        self.apply_map_pan_screen_delta(0.0, -85.0);
+                    }
+                } else if self.screen == Screen::Settings && self.set_zone == SettingsZone::Rail {
+                    self.set_zone = SettingsZone::Pane;
+                    self.set_row_idx = 0;
+                    self.set_scroll_idx = 0;
+                    self.sync_settings_scroll(false);
+                } else {
+                    self.cmd_rotate(1);
+                }
+            }
+            HardKey::Up => {
+                if !self.awake {
+                    self.set_awake(true);
+                    return;
+                }
+                if self.confirm.is_some() && self.screen != Screen::Reverse {
+                    self.confirm_focus_right = false;
+                    return;
+                }
+                if self.screen == Screen::Maps {
+                    if self.map_pack_loaded {
+                        self.apply_map_pan_screen_delta(0.0, 85.0);
+                    }
+                } else if self.screen == Screen::Settings
+                    && self.set_zone == SettingsZone::Pane
+                    && self.set_row_idx == 0
+                {
+                    self.set_zone = SettingsZone::Rail;
+                } else {
+                    self.cmd_rotate(-1);
+                }
+            }
+            HardKey::Left => {
+                if !self.awake {
+                    self.set_awake(true);
+                    return;
+                }
+                if self.confirm.is_some() && self.screen != Screen::Reverse {
+                    self.confirm_focus_right = false;
+                    return;
+                }
+                if self.screen == Screen::Maps {
+                    if self.map_pack_loaded {
+                        self.apply_map_pan_screen_delta(85.0, 0.0);
+                    }
+                } else {
+                    self.cmd_rotate(-1);
+                }
+            }
+            HardKey::Right => {
+                if !self.awake {
+                    self.set_awake(true);
+                    return;
+                }
+                if self.confirm.is_some() && self.screen != Screen::Reverse {
+                    self.confirm_focus_right = true;
+                    return;
+                }
+                if self.screen == Screen::Maps {
+                    if self.map_pack_loaded {
+                        self.apply_map_pan_screen_delta(-85.0, 0.0);
+                    }
+                } else {
+                    self.cmd_rotate(1);
+                }
+            }
+        }
+    }
+
+    pub(super) fn adjust_volume(&mut self, delta: i32) {
+        if !self.awake {
+            return;
+        }
+        if self.latched_vol_stream.is_none() || self.vol_timer <= 0.0 {
+            self.latched_vol_stream = Some(self.active_audio_stream);
+        }
+        let s = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
+        if s == AudioStream::Music && self.music_muted && delta > 0 {
+            self.music_muted = false;
+        }
+        let min_vol: i32 = if s == AudioStream::Music { 0 } else { 4 };
+        let cur = self.stream_volume(s) as i32;
+        let next = (cur + delta).clamp(min_vol, 40) as u8;
+        self.set_stream_volume(s, next);
+        self.vol_timer = 2.0;
+        self.vol_impulse = 1.0;
+        self.push_action(KodoAction::SetVolume {
+            stream: s,
+            level: next,
+            muted: s == AudioStream::Music && self.music_muted,
+        });
+    }
+
+    pub(crate) fn stream_volume(&self, stream: AudioStream) -> u8 {
+        match stream {
+            AudioStream::Music => self.vol_music,
+            AudioStream::Nav => self.vol_nav,
+            AudioStream::Phone => self.vol_phone,
+        }
+    }
+
+    pub(crate) fn set_stream_volume(&mut self, stream: AudioStream, level: u8) {
+        match stream {
+            AudioStream::Music => self.vol_music = level,
+            AudioStream::Nav => self.vol_nav = level,
+            AudioStream::Phone => self.vol_phone = level,
+        }
+    }
+}

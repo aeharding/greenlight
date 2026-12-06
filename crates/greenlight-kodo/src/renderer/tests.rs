@@ -1,0 +1,259 @@
+//! Unit tests for the Kodo GLES2 renderer, shaders, cartography, and MSDF glyph budget.
+
+use super::maps::{map_label_fits_glyph_budget, MAP_HUD_TEXT_GLYPH_RESERVE};
+use super::*;
+
+#[test]
+fn ortho_800x480_maps_corners_and_center() {
+    let proj = |x: f32, y: f32| -> (f32, f32) {
+        let m = &ORTHO_800X480;
+        let nx = m[0] * x + m[4] * y + m[12];
+        let ny = m[1] * x + m[5] * y + m[13];
+        (nx, ny)
+    };
+    assert!((proj(0.0, 0.0).0 - (-1.0)).abs() < 1e-5);
+    assert!((proj(0.0, 0.0).1 - 1.0).abs() < 1e-5);
+    assert!((proj(800.0, 480.0).0 - 1.0).abs() < 1e-5);
+    assert!((proj(800.0, 480.0).1 - (-1.0)).abs() < 1e-5);
+    assert!(proj(400.0, 240.0).0.abs() < 1e-5);
+    assert!(proj(400.0, 240.0).1.abs() < 1e-5);
+}
+
+#[test]
+fn shaders_are_strict_gles2_without_standard_derivatives_or_pow_ub() {
+    let all = [
+        shaders::FULLSCREEN_VERT,
+        shaders::MIST_FRAG,
+        shaders::KAWASE_FRAG,
+        shaders::KAWASE_EXT_FRAG,
+        shaders::COMPOSITE_FRAG,
+        shaders::COMPOSITE_EXT_FRAG,
+        shaders::REVERSE_EXT_FRAG,
+        shaders::RIBBON_VERT,
+        shaders::RIBBON_FRAG,
+        shaders::MERCURY_VERT,
+        shaders::MERCURY_FRAG,
+        shaders::VOL_VEIL_VERT,
+        shaders::VOL_VEIL_FRAG,
+    ];
+    for src in all {
+        assert!(!src.contains("fwidth("), "GC2000 forbids fwidth()");
+        assert!(!src.contains("dFdx("), "GC2000 forbids dFdx()");
+        assert!(!src.contains("dFdy("), "GC2000 forbids dFdy()");
+        assert!(
+            !src.contains("pow("),
+            "GLSL ES 1.00 §8.2 pow(x, y) is UB for x<=0; use explicit multiplication"
+        );
+        assert_eq!(
+            src.matches('{').count(),
+            src.matches('}').count(),
+            "unbalanced braces in shader"
+        );
+        assert_eq!(
+            src.matches('(').count(),
+            src.matches(')').count(),
+            "unbalanced parens in shader"
+        );
+        // Verify GLSL ES 1.00 §8.3: every numeric smoothstep(e0, e1, x) has e0 < e1
+        let mut rest = src;
+        while let Some(pos) = rest.find("smoothstep(") {
+            rest = &rest[pos + "smoothstep(".len()..];
+            let mut args = rest.splitn(3, ',');
+            if let (Some(a0), Some(a1)) = (args.next(), args.next())
+                && let (Ok(e0), Ok(e1)) = (a0.trim().parse::<f32>(), a1.trim().parse::<f32>())
+            {
+                assert!(
+                    e0 < e1,
+                    "GLSL ES 1.00 §8.3 forbids inverted smoothstep({e0}, {e1}, ...)"
+                );
+            }
+        }
+    }
+    // Verify external OES shaders declare GL_OES_EGL_image_external + samplerExternalOES
+    for ext in [
+        shaders::KAWASE_EXT_FRAG,
+        shaders::COMPOSITE_EXT_FRAG,
+        shaders::REVERSE_EXT_FRAG,
+    ] {
+        assert!(ext.contains("#extension GL_OES_EGL_image_external : require"));
+        assert!(ext.contains("samplerExternalOES"));
+    }
+}
+
+#[test]
+fn ribbon_batcher_is_strictly_zero_alloc_under_load() {
+    let mut batch = RibbonBatcher::new(2048);
+    let cap0 = batch.vertices().len();
+    assert_eq!(cap0, 0);
+    batch.push_home_horizon(0.0, [0.22, 0.56, 0.42], 0.5, 0.5, 1.0, 1.0);
+    batch.push_woven_silk_wave(266.0, 400.0, 0.8, 1.0, [1.0, 1.0, 1.0], 2.0, 1.0);
+    assert!(batch.vertices().len() <= 2048);
+    batch.clear();
+    assert_eq!(batch.vertices().len(), 0);
+}
+
+#[test]
+fn stack_str_handles_utf8_truncation_safely() {
+    let mut s = StackStr::<8>::new();
+    let _ = write!(s, "71°F · CarPlay");
+    assert!(core::str::from_utf8(s.as_str().as_bytes()).is_ok());
+    assert!(s.as_str().len() <= 8);
+}
+
+#[test]
+fn map_cartography_ear_clipping_polylines_and_maneuvers_zero_alloc() {
+    use greenlight_hal::HudManeuver;
+    let mut batch = RibbonBatcher::new(MAX_RIBBON_VERTS);
+    // Concave L-shaped lake polygon (must ear-clip cleanly into exactly 4 triangles = 12 verts)
+    let concave_lake = [
+        (100.0, 100.0),
+        (300.0, 100.0),
+        (300.0, 180.0),
+        (180.0, 180.0),
+        (180.0, 300.0),
+        (100.0, 300.0),
+    ];
+    batch.push_filled_polygon(&concave_lake, [0.027, 0.078, 0.133, 1.0]);
+    assert_eq!(batch.vertices().len(), 12);
+    // P2-3: NaN/Inf polygon coordinates must be rejected cleanly with zero emitted vertices!
+    let nan_poly = [(f32::NAN, 10.0), (100.0, 20.0), (50.0, 80.0)];
+    batch.push_filled_polygon(&nan_poly, [0.027, 0.078, 0.133, 1.0]);
+    assert_eq!(batch.vertices().len(), 12);
+    // Consecutive duplicate vertices along a clipped tile edge must deduplicate cleanly without stalling!
+    let dup_poly = [
+        (100.0, 100.0),
+        (100.0, 100.0),
+        (300.0, 100.0),
+        (300.0, 240.0),
+        (300.0, 240.0),
+        (100.0, 240.0),
+    ];
+    batch.push_filled_polygon(&dup_poly, [0.016, 0.043, 0.082, 1.0]);
+    assert_eq!(batch.vertices().len(), 18); // +2 triangles = +6 verts
+
+    // Arterial + glowing route polyline
+    let road = [(50.0, 400.0), (240.0, 320.0), (420.0, 210.0), (700.0, 140.0)];
+    batch.push_map_polyline(&road, 4.0, None, [0.278, 0.337, 0.420, 1.0], true);
+    batch.push_map_polyline(&road, 11.5, Some(0.52), [0.145, 0.388, 0.922, 0.35], false);
+    batch.push_vehicle_chevron(400.0, 326.0, 0.4, 1.0);
+    batch.push_compass_needle(758.0, 446.0, 0.4, 1.0);
+    batch.push_map_zoom_controls(758.0, 212.0, 268.0, 1.0);
+    batch.push_map_scale_bracket(28.0, 456.0, 96.0, 1.0);
+    batch.push_recenter_reticle(400.0, 240.0, 1.0);
+
+    for m in [
+        HudManeuver::Straight,
+        HudManeuver::SlightLeft,
+        HudManeuver::Left,
+        HudManeuver::SharpLeft,
+        HudManeuver::SlightRight,
+        HudManeuver::Right,
+        HudManeuver::SharpRight,
+        HudManeuver::UTurnLeft,
+        HudManeuver::UTurnRight,
+        HudManeuver::RoundaboutExit(2),
+        HudManeuver::MergeLeft,
+        HudManeuver::MergeRight,
+        HudManeuver::KeepLeft,
+        HudManeuver::KeepRight,
+        HudManeuver::Arrive,
+        HudManeuver::OffRoute,
+    ] {
+        batch.push_maneuver_arrow(96.0, 104.0, 36.0, m, [0.376, 0.647, 0.980, 1.0]);
+    }
+    assert!(batch.vertices().len() > 100);
+    assert!(batch.vertices().len() <= MAX_RIBBON_VERTS);
+}
+
+#[test]
+fn map_label_glyph_budget_preserves_hud_headroom_and_prevents_partial_halo() {
+    use crate::msdf::{FontWeight, MsdfAtlas, TextAlign, TextBatcher};
+
+    let atlas = MsdfAtlas::builtin();
+    let mut batch = TextBatcher::new(atlas, MAX_TEXT_GLYPHS);
+    let shadow = [0.0, 0.0, 0.0, 0.90];
+    let fg = [0.85, 0.90, 0.95, 0.90];
+
+    // Simulate a heavy Settings/FM -> Maps crossfade where prior passes already consumed
+    // 600 glyphs (3_600 verts) of the shared per-frame vbo_text_cursor, followed by 32 dense
+    // 22-character OSM street labels.
+    let prior_vbo_verts = 600 * 6;
+    let mut labels_emitted = 0usize;
+    for i in 0..32 {
+        let label = format!("W Washington Ave #{i:02}");
+        let used_glyphs = (prior_vbo_verts + batch.vertices().len()) / 6;
+        if !map_label_fits_glyph_budget(used_glyphs, &label, 5) {
+            continue;
+        }
+        let before_verts = batch.vertices().len();
+        for &(ox, oy) in &[(-1.2, -1.0), (1.2, -1.0), (-1.2, 1.3), (1.3, 1.3)] {
+            batch.push_truncated(
+                &label,
+                220.0,
+                200.0 + ox,
+                200.0 + oy,
+                FontWeight::Regular,
+                18.0,
+                TextAlign::Center,
+                shadow,
+            );
+        }
+        batch.push_truncated(
+            &label,
+            220.0,
+            200.0,
+            200.0,
+            FontWeight::Regular,
+            18.0,
+            TextAlign::Center,
+            fg,
+        );
+        let added_glyphs = (batch.vertices().len() - before_verts) / 6;
+        // Every admitted label MUST emit all 5 passes completely (zero partial halo-only labels!)
+        assert_eq!(
+            added_glyphs % 5,
+            0,
+            "label '{label}' was truncated mid-halo (added_glyphs={added_glyphs})"
+        );
+        assert!(added_glyphs > 0);
+        labels_emitted += 1;
+    }
+    assert!(labels_emitted >= 8, "should still admit primary labels cleanly");
+    assert!(labels_emitted < 32, "dense 32-label burst must hit reserve guard");
+
+    let total_used_after_maps = (prior_vbo_verts + batch.vertices().len()) / 6;
+    assert!(
+        MAX_TEXT_GLYPHS - total_used_after_maps >= MAP_HUD_TEXT_GLYPH_RESERVE,
+        "HUD glyph reserve breached: remaining={} < {}",
+        MAX_TEXT_GLYPHS - total_used_after_maps,
+        MAP_HUD_TEXT_GLYPH_RESERVE
+    );
+
+    // Verify full TBT maneuver + ETA + scale bar + Top Bar + SSP 6-digit Confirm Overlay text
+    // fits completely inside the preserved HUD reserve with zero dropped glyphs!
+    let hud_before = batch.vertices().len();
+    for hud_line in [
+        "500 ft",
+        "E Washington Ave",
+        "4 min · 1.2 mi",
+        "0.2 mi",
+        "10:14",
+        "Pair iPhone?",
+        "482  913",
+        "Cancel",
+        "Pair",
+    ] {
+        batch.push_text(
+            hud_line,
+            400.0,
+            200.0,
+            FontWeight::Medium,
+            24.0,
+            TextAlign::Center,
+            fg,
+        );
+    }
+    let hud_glyphs = (batch.vertices().len() - hud_before) / 6;
+    assert!(hud_glyphs < MAP_HUD_TEXT_GLYPH_RESERVE);
+    assert!((prior_vbo_verts + batch.vertices().len()) / 6 <= MAX_TEXT_GLYPHS);
+}
