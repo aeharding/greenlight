@@ -674,6 +674,74 @@ pub fn run() -> Result<(), String> {
     }
     shot_map("21-maps-night-tbt", &maps_eng, &mut renderer, Some(&map_vf))?;
 
+    // 21b. Zoomed-in z=16 NorthUp at z=15 tile-corner seam (proves ZERO starburst/wedge after Sutherland-Hodgman clip!)
+    maps_eng.handle_input(
+        KodoInput::MapSetOrientation(greenlight_kodo::state::MapOrientation::NorthUp),
+        mt,
+    );
+    maps_eng.handle_input(KodoInput::MapSetZoom(16.0), mt);
+    maps_eng.handle_input(
+        KodoInput::MapGpsFix {
+            lat_deg: 43.0766,
+            lon_deg: -89.3735,
+            heading_deg: 180.0,
+            speed_mps: 0.0,
+        },
+        mt,
+    );
+    maps_eng.handle_input(
+        KodoInput::MapGuidanceUpdated {
+            state: MapGuidanceUiState::OffRoute,
+            maneuver: greenlight_kodo::state::HudManeuver::OffRoute,
+            distance_to_maneuver_m: 0,
+            remaining_distance_m: 1_900,
+            eta_seconds: 240,
+            road_name: StackStr::new(),
+            destination_name: StackStr::from_str_trunc("Wisconsin State Capitol"),
+        },
+        mt,
+    );
+    step_settled(&mut maps_eng, 65, &mut mt);
+    if let Some((cam, _)) = maps_eng.map_viewport_camera() {
+        cull_into_viewport(
+            &mut map_store,
+            &cam,
+            Some(&sample_route.polyline),
+            &mut map_vf,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    shot_map("21b-maps-northup-z16-offroute", &maps_eng, &mut renderer, Some(&map_vf))?;
+
+    // Restore z=14.6 HeadingUp Navigating for shots 22, 23, 26
+    maps_eng.handle_input(
+        KodoInput::MapSetOrientation(greenlight_kodo::state::MapOrientation::HeadingUp),
+        mt,
+    );
+    maps_eng.handle_input(KodoInput::MapSetZoom(14.6), mt);
+    maps_eng.handle_input(
+        KodoInput::MapGpsFix {
+            lat_deg: 43.0718,
+            lon_deg: -89.3792,
+            heading_deg: 34.0,
+            speed_mps: 11.2,
+        },
+        mt,
+    );
+    maps_eng.handle_input(
+        KodoInput::MapGuidanceUpdated {
+            state: MapGuidanceUiState::Navigating,
+            maneuver: greenlight_kodo::state::HudManeuver::Left,
+            distance_to_maneuver_m: 150,
+            remaining_distance_m: 1_900,
+            eta_seconds: 240,
+            road_name: StackStr::from_str_trunc("E Washington Ave"),
+            destination_name: StackStr::from_str_trunc("Wisconsin State Capitol"),
+        },
+        mt,
+    );
+    step_settled(&mut maps_eng, 65, &mut mt);
+
     // 22. Day Mode Active Vector Map (#0E131B smoked slate, high-contrast arterials & labels)
     maps_eng.handle_input(KodoInput::IlluminationChanged { day_mode: true }, mt);
     step_settled(&mut maps_eng, 65, &mut mt);

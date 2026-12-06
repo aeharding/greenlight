@@ -2749,10 +2749,11 @@ impl KodoRenderer {
             );
         }
 
+        // Deepened obsidian-indigo Night Water (#040B15) calibrated for backlit 133-PPI TN-LVDS glass
         let water_col = [
-            day_mix(0.027, 0.063, d),
-            day_mix(0.078, 0.145, d),
-            day_mix(0.133, 0.235, d),
+            day_mix(0.016, 0.063, d),
+            day_mix(0.043, 0.145, d),
+            day_mix(0.082, 0.235, d),
             maps_vis,
         ];
         let park_col = [
@@ -2863,9 +2864,10 @@ impl KodoRenderer {
                 }
             }
 
-            // 4. Layer 5: 18 px hard-floor MSDF street & landmark labels with #000000@0.85 backing shadow
-            //    + zero-alloc 2D MSDF bounding-box collision rejection so labels NEVER overlap at any zoom!
-            let label_shadow = [0.0, 0.0, 0.0, 0.85 * alpha];
+            // 4. Layer 5: 18 px hard-floor MSDF street & landmark labels with 4-corner obsidian halo
+            //    shadow (zero extra draw calls!) + 2D MSDF AABB de-overlap so labels stay razor-crisp
+            //    even over backlit water and bright cobalt route ribbons!
+            let label_shadow = [0.0, 0.0, 0.0, 0.90 * alpha];
             let mut placed_boxes = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 32];
             let mut placed_count = 0usize;
             // Two-pass priority: Arterials & Landmarks first, then local Roads/Parks/Water
@@ -2903,6 +2905,15 @@ impl KodoRenderer {
                     if x0 < 20.0 || x1 > 716.0 {
                         continue;
                     }
+                    // Keep the white vehicle chevron cleanly unobstructed by map labels
+                    if m.show_vehicle_cursor
+                        && x0 < m.vehicle_screen_x + 26.0
+                        && x1 > m.vehicle_screen_x - 26.0
+                        && y0 < m.vehicle_screen_y + 26.0
+                        && y1 > m.vehicle_screen_y - 26.0
+                    {
+                        continue;
+                    }
                     let mut overlaps = false;
                     for &(bx0, by0, bx1, by1) in &placed_boxes[..placed_count] {
                         if x0 < bx1 && x1 > bx0 && y0 < by1 && y1 > by0 {
@@ -2918,39 +2929,32 @@ impl KodoRenderer {
 
                     let fg_col = if is_primary {
                         [
-                            day_mix(0.796, 0.945, d),
-                            day_mix(0.835, 0.961, d),
-                            day_mix(0.882, 0.976, d),
-                            day_mix(0.86, 0.96, d) * alpha,
+                            day_mix(0.824, 0.945, d),
+                            day_mix(0.863, 0.961, d),
+                            day_mix(0.910, 0.976, d),
+                            day_mix(0.90, 0.96, d) * alpha,
                         ]
                     } else {
+                        // Backlit TN-LVDS calibrated landmark/water/park label (#8CA3BD @ 0.80 Night)
                         [
-                            day_mix(0.580, 0.796, d),
+                            day_mix(0.549, 0.796, d),
                             day_mix(0.639, 0.835, d),
-                            day_mix(0.722, 0.882, d),
-                            day_mix(0.72, 0.88, d) * alpha,
+                            day_mix(0.741, 0.882, d),
+                            day_mix(0.80, 0.90, d) * alpha,
                         ]
                     };
-                    self.text.push_truncated(
-                        text,
-                        220.0,
-                        lx + 1.2,
-                        ly + 1.2,
-                        FontWeight::Regular,
-                        18.0,
-                        TextAlign::Center,
-                        label_shadow,
-                    );
-                    self.text.push_truncated(
-                        text,
-                        220.0,
-                        lx - 1.0,
-                        ly + 1.0,
-                        FontWeight::Regular,
-                        18.0,
-                        TextAlign::Center,
-                        label_shadow,
-                    );
+                    for &(ox, oy) in &[(-1.2, -1.0), (1.2, -1.0), (-1.2, 1.3), (1.3, 1.3)] {
+                        self.text.push_truncated(
+                            text,
+                            220.0,
+                            lx + ox,
+                            ly + oy,
+                            FontWeight::Regular,
+                            18.0,
+                            TextAlign::Center,
+                            label_shadow,
+                        );
+                    }
                     self.text.push_truncated(
                         text,
                         220.0,
@@ -4431,6 +4435,17 @@ mod tests {
         let nan_poly = [(f32::NAN, 10.0), (100.0, 20.0), (50.0, 80.0)];
         batch.push_filled_polygon(&nan_poly, [0.027, 0.078, 0.133, 1.0]);
         assert_eq!(batch.vertices().len(), 12);
+        // Consecutive duplicate vertices along a clipped tile edge must deduplicate cleanly without stalling!
+        let dup_poly = [
+            (100.0, 100.0),
+            (100.0, 100.0),
+            (300.0, 100.0),
+            (300.0, 240.0),
+            (300.0, 240.0),
+            (100.0, 240.0),
+        ];
+        batch.push_filled_polygon(&dup_poly, [0.016, 0.043, 0.082, 1.0]);
+        assert_eq!(batch.vertices().len(), 18); // +2 triangles = +6 verts
 
         // Arterial + glowing route polyline
         let road = [(50.0, 400.0), (240.0, 320.0), (420.0, 210.0), (700.0, 140.0)];

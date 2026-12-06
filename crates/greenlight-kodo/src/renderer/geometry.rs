@@ -1282,17 +1282,32 @@ impl RibbonBatcher {
         if color[3] <= 0.002 || pts.len() < 3 {
             return;
         }
-        // Strip duplicate closing vertex if present & cap to scratch capacity
-        let mut n = pts.len().min(self.poly_idx_scratch.capacity());
-        while n >= 3 {
-            let first = pts[0];
-            let last = pts[n - 1];
+        // Build deduplicated vertex index ring in pre-allocated scratch (zero heap allocs)
+        // so consecutive quantized/tile-edge duplicate vertices never stall ear-clipping.
+        let cap = self.poly_idx_scratch.capacity();
+        self.poly_idx_scratch.clear();
+        for (i, &p) in pts.iter().take(cap).enumerate() {
+            if !p.0.is_finite() || !p.1.is_finite() {
+                return;
+            }
+            if let Some(&prev_idx) = self.poly_idx_scratch.last() {
+                let prev = pts[prev_idx as usize];
+                if (p.0 - prev.0).abs() < 0.05 && (p.1 - prev.1).abs() < 0.05 {
+                    continue;
+                }
+            }
+            self.poly_idx_scratch.push(i as u16);
+        }
+        while self.poly_idx_scratch.len() >= 3 {
+            let first = pts[self.poly_idx_scratch[0] as usize];
+            let last = pts[*self.poly_idx_scratch.last().unwrap() as usize];
             if (first.0 - last.0).abs() < 0.05 && (first.1 - last.1).abs() < 0.05 {
-                n -= 1;
+                self.poly_idx_scratch.pop();
             } else {
                 break;
             }
         }
+        let n = self.poly_idx_scratch.len();
         if n < 3 {
             return;
         }
@@ -1300,19 +1315,14 @@ impl RibbonBatcher {
         // Signed area in screen coordinates (+Y down) to determine polygon orientation
         let mut area2 = 0.0f32;
         for i in 0..n {
-            let p0 = pts[i];
-            let p1 = pts[(i + 1) % n];
+            let p0 = pts[self.poly_idx_scratch[i] as usize];
+            let p1 = pts[self.poly_idx_scratch[(i + 1) % n] as usize];
             area2 += p0.0 * p1.1 - p1.0 * p0.1;
         }
         if !area2.is_finite() || area2.abs() < 0.25 {
             return;
         }
         let winding_sign = if area2 > 0.0 { 1.0f32 } else { -1.0f32 };
-
-        self.poly_idx_scratch.clear();
-        for i in 0..n {
-            self.poly_idx_scratch.push(i as u16);
-        }
 
         let cross = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| -> f32 {
             (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)

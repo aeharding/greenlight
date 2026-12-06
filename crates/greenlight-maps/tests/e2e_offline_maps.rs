@@ -714,3 +714,75 @@ fn test_audit_regressions_p0_1_openat_p1_1_zoomed_out_center_tile_p1_2_nan_geoco
         assert!(v.x.is_finite() && v.y.is_finite());
     }
 }
+
+#[test]
+fn test_madison_tile_clipped_polygons_have_zero_folded_corners_or_self_intersections() {
+    fn orient(a: (u16, u16), b: (u16, u16), c: (u16, u16)) -> i64 {
+        (i64::from(b.0) - i64::from(a.0)) * (i64::from(c.1) - i64::from(a.1))
+            - (i64::from(b.1) - i64::from(a.1)) * (i64::from(c.0) - i64::from(a.0))
+    }
+    fn strict_cross(a: (u16, u16), b: (u16, u16), c: (u16, u16), d: (u16, u16)) -> bool {
+        let o1 = orient(a, b, c);
+        let o2 = orient(a, b, d);
+        let o3 = orient(c, d, a);
+        let o4 = orient(c, d, b);
+        ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
+    }
+
+    let pack = build_madison_isthmus_pack(1);
+    let mut polygon_count = 0usize;
+    let mut polyline_count = 0usize;
+    for (tile_id, tile) in &pack.tiles {
+        for feat in &tile.features {
+            match feat.kind {
+                GeometryKind::Polygon => {
+                    polygon_count += 1;
+                    let v = &feat.vertices;
+                    assert!(v.len() >= 3, "tile {tile_id:?} polygon has < 3 verts");
+                    // Zero consecutive duplicate vertices (and wrap-around duplicate)
+                    for i in 0..v.len() {
+                        assert_ne!(
+                            v[i],
+                            v[(i + 1) % v.len()],
+                            "tile {tile_id:?} polygon has consecutive duplicate vertex {:?}",
+                            v[i]
+                        );
+                    }
+                    // Strictly non-zero area
+                    let mut area2: i64 = 0;
+                    for i in 0..v.len() {
+                        let a = v[i];
+                        let b = v[(i + 1) % v.len()];
+                        area2 += i64::from(a.0) * i64::from(b.1) - i64::from(b.0) * i64::from(a.1);
+                    }
+                    assert!(area2.abs() >= 4, "tile {tile_id:?} polygon has zero area");
+                    // Zero strict self-intersections between non-adjacent edges!
+                    for i in 0..v.len() {
+                        let a = v[i];
+                        let b = v[(i + 1) % v.len()];
+                        for j in (i + 2)..v.len() {
+                            if i == 0 && j + 1 == v.len() {
+                                continue;
+                            }
+                            let c = v[j];
+                            let d = v[(j + 1) % v.len()];
+                            assert!(
+                                !strict_cross(a, b, c, d),
+                                "tile {tile_id:?} polygon self-intersects between ({a:?}->{b:?}) and ({c:?}->{d:?})"
+                            );
+                        }
+                    }
+                }
+                GeometryKind::Polyline => {
+                    polyline_count += 1;
+                    assert!(feat.vertices.len() >= 2);
+                }
+                GeometryKind::Point => {
+                    assert!(!feat.vertices.is_empty());
+                }
+            }
+        }
+    }
+    assert!(polygon_count >= 10, "expected clipped lake/park polygons across tiles");
+    assert!(polyline_count >= 20, "expected clipped road/arterial polylines across tiles");
+}
