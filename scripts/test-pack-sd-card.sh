@@ -571,6 +571,7 @@ assert len(mod._encode_lfn_entries(emoji_254, b"EMOJI~1    ")) == 20 * 32
 ci_dir = work / "ci_collision"
 ci_dir.mkdir()
 (ci_dir / "foo.txt").write_bytes(b"hello")
+(ci_dir / "FOO.TXT").write_bytes(b"world")
 orig_listdir = os.listdir
 try:
     os.listdir = lambda p: ["foo.txt", "FOO.TXT"] if pathlib.Path(p) == ci_dir else orig_listdir(p)

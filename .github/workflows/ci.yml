@@ -20,26 +20,29 @@ env:
 
 jobs:
   safety-gate:
-    name: Static Safety, Zero-Brick & Shell Syntax Gate
+    name: Static Safety, Privacy, Zero-Brick & Offline Init Gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Verify Shell Script Syntax (bash -n)
         run: bash -n scripts/*.sh
 
-      - name: Verify Zero-Brick DTS/Kconfig, GLSL ES 1.00, Strict DRM & Licensing Invariants
+      - name: Verify Zero-Brick, GLSL ES 1.00, DRM, HAL, Licensing & Privacy Invariants (7/7)
         run: ./scripts/check-safety-invariants.sh --strict
 
+      - name: Run Offline SD Init, Settle, Supervisor & Carrier Hook Suite (#26)
+        run: ./scripts/test-offline-init.sh
+
   rust-linux:
-    name: Rust Workspace Tests & Clippy (Linux, All Features)
+    name: Rust Workspace Tests, Clippy & v1.0 Offline Ship Gates (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Pinned Rust Toolchain + Clippy
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -48,13 +51,19 @@ jobs:
           components: clippy
 
       - name: Cache Cargo Build Artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run Full Workspace Test Suite (incl. Deterministic Driving Sim & Soak Harness)
-        run: cargo test --workspace --all-features
+        run: cargo test --locked --workspace --all-features
 
       - name: Enforce Zero Clippy Warnings Across All Features & Targets
-        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+
+      - name: Run Loop-Free 4-Partition SD Packer & Security Regression Suite (#25)
+        run: ./scripts/test-pack-sd-card.sh
+
+      - name: Run v1.0 Offline Daily-Driver Ship-Gate Acceptance Harness (#30)
+        run: ./scripts/v1-offline-acceptance.sh --mode sim --out /tmp/v1-ship-gate-report.json
 
   rust-armv7-cross:
     name: ARMv7 Cross-Compile & Clippy (i.MX6Q Target, All Features)
@@ -62,7 +71,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Pinned Rust Toolchain + ARMv7 Targets + Clippy
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -72,29 +81,29 @@ jobs:
           targets: armv7-unknown-linux-gnueabihf,armv7-unknown-linux-musleabihf
 
       - name: Cache Cargo Build Artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: armv7-cross
 
       - name: Check Full Workspace (armv7-unknown-linux-gnueabihf, --all-features)
-        run: cargo check --target armv7-unknown-linux-gnueabihf --workspace --all-features
+        run: cargo check --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features
 
       - name: Clippy Full Workspace (armv7-unknown-linux-gnueabihf, --all-features)
-        run: cargo clippy --target armv7-unknown-linux-gnueabihf --workspace --all-features --all-targets -- -D warnings
+        run: cargo clippy --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features --all-targets -- -D warnings
 
       - name: Check Layer-2 Pure-Rust Crates (armv7-unknown-linux-musleabihf)
         run: |
-          cargo check --target armv7-unknown-linux-musleabihf --workspace \
+          cargo check --locked --target armv7-unknown-linux-musleabihf --workspace \
             --exclude greenlight-hal-mazda-gen1 \
             --exclude greenlight-daemon
 
   cpp-strict:
-    name: C++ Tools & ARMv7 VPU Strict Compile (-Wall -Wextra -Werror)
+    name: C++ Tools, VPU SPS Policy Tests & ARMv7 VPU Strict Compile (-Werror)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Host & ARMv7 C++ Toolchains + Headers
         run: |
@@ -115,6 +124,13 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsyntax-only \
             tools/kodo-atlas-baker/mazda_icon.cpp \
             $(pkg-config --cflags libpng)
+
+      - name: Run CODA960 VPU SPS Policy Unit Tests (#22)
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            tools/greenlight-vpu/test_sps_policy.cpp \
+            -o /tmp/test_sps_policy
+          /tmp/test_sps_policy
 
       - name: Check Hardware Video Decoder (ARMv7 NEON -Wall -Wextra -Werror)
         run: |
