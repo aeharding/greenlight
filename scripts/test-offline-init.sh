@@ -93,23 +93,23 @@ run_parse() {
     local line="$1"
     local f="${TMP_ROOT}/cmdline"
     printf '%s\n' "$line" > "$f"
-    sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${f}'; printf '%s|%s|%s|%s|%s|%s|%s|%s\n' \"\$GL_BENCH\" \"\$GL_TELNET\" \"\$GL_BENCH_OVERLAY\" \"\$GL_BENCH_GPS\" \"\$GL_SLOT\" \"\$GL_TZ_CMDLINE\" \"\$GL_OVERLAY_URL\" \"\$GL_BENCH_IP\""
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${f}'; printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \"\$GL_BENCH\" \"\$GL_TELNET\" \"\$GL_BENCH_OVERLAY\" \"\$GL_BENCH_GPS\" \"\$GL_SLOT\" \"\$GL_TZ_CMDLINE\" \"\$GL_OVERLAY_URL\" \"\$GL_BENCH_IP\" \"\$GL_BENCH_GW\""
 }
 
 out="$(run_parse "console=ttymxc1,115200 cma=128M loglevel=3 clk_ignore_unused rdinit=/init")"
-assert_eq "$out" "0|0|0|0|a||http://10.94.70.10:8787/greenlight-overlay.cpio.gz|10.94.70.12/24" "production default cmdline disables bench, telnet, bench_gps"
+assert_eq "$out" "0|0|0|0|a||||" "production default cmdline disables bench, telnet, bench_gps and leaves lab endpoints empty"
 
 out="$(run_parse "console=ttymxc1,115200 greenlight.bench=1")"
-assert_eq "$out" "1|0|0|0|a||http://10.94.70.10:8787/greenlight-overlay.cpio.gz|10.94.70.12/24" "greenlight.bench=1 does NOT auto-enable telnet or bench_gps"
+assert_eq "$out" "1|0|0|0|a||||" "greenlight.bench=1 does NOT auto-enable telnet or bench_gps"
 
 out="$(run_parse "greenlight.bench=true greenlight.telnet=yes greenlight.bench_gps=true greenlight.slot=c")"
-assert_eq "$out" "0|0|0|0|a||http://10.94.70.10:8787/greenlight-overlay.cpio.gz|10.94.70.12/24" "non-'1' values fail closed"
+assert_eq "$out" "0|0|0|0|a||||" "non-'1' values fail closed"
 
-out="$(run_parse "greenlight.bench=1 greenlight.telnet=1 greenlight.bench_gps=1 greenlight.slot=b greenlight.tz=EST5EDT,M3.2.0,M11.1.0 greenlight.overlay_url=http://10.94.70.10:8787/test.cpio.gz greenlight.bench_ip=10.94.70.22/24")"
-assert_eq "$out" "1|1|0|1|b|EST5EDT,M3.2.0,M11.1.0|http://10.94.70.10:8787/test.cpio.gz|10.94.70.22/24" "explicit opt-in tokens parsed accurately"
+out="$(run_parse "greenlight.bench=1 greenlight.telnet=1 greenlight.bench_gps=1 greenlight.slot=b greenlight.tz=EST5EDT,M3.2.0,M11.1.0 greenlight.overlay_url=http://192.0.2.10:8787/test.cpio.gz greenlight.bench_ip=192.0.2.22/24 greenlight.bench_gw=192.0.2.1")"
+assert_eq "$out" "1|1|0|1|b|EST5EDT,M3.2.0,M11.1.0|http://192.0.2.10:8787/test.cpio.gz|192.0.2.22/24|192.0.2.1" "explicit opt-in tokens parsed accurately"
 
-out="$(run_parse "root=/dev/sda3 greenlight.tz=../../etc/passwd greenlight.overlay_url=file:///etc/shadow greenlight.bench_ip=999.0.0.1/24")"
-assert_eq "$out" "0|0|0|0|b||http://10.94.70.10:8787/greenlight-overlay.cpio.gz|10.94.70.12/24" "malicious tz/url/ip tokens rejected; root=/dev/sda3 selects slot b"
+out="$(run_parse "root=/dev/sda3 greenlight.tz=../../etc/passwd greenlight.overlay_url=file:///etc/shadow greenlight.bench_ip=999.0.0.1/24 greenlight.bench_gw=999.0.0.1")"
+assert_eq "$out" "0|0|0|0|b||||" "malicious tz/url/ip/gw tokens rejected; root=/dev/sda3 selects slot b"
 
 # ---------------------------------------------------------------------------
 # 3. resolve_timezone & read_wifi_psk (including symlink rejection)

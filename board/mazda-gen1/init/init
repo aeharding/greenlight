@@ -174,12 +174,14 @@ boot_stage "greenlightd_spawned"
             [ -d /sys/class/net/eth0 ] && break
             usleep 500000
         done
-        if [ -d /sys/class/net/eth0 ]; then
+        if [ -d /sys/class/net/eth0 ] && [ -n "$GL_BENCH_IP" ]; then
             ip addr add "$GL_BENCH_IP" dev eth0 2>/dev/null || true
             ip link set eth0 up 2>/dev/null || true
-            ip route add default via "$GL_BENCH_GW" 2>/dev/null || true
+            if [ -n "$GL_BENCH_GW" ]; then
+                ip route add default via "$GL_BENCH_GW" 2>/dev/null || true
+            fi
             echo "BENCH_ETH0_ONLINE: ip=$GL_BENCH_IP"
-            if [ "$GL_BENCH" = "1" ] && { [ "$RUNTIME_LOADED" -eq 0 ] || [ "$GL_BENCH_OVERLAY" = "1" ]; }; then
+            if [ "$GL_BENCH" = "1" ] && [ -n "$GL_OVERLAY_URL" ] && { [ "$RUNTIME_LOADED" -eq 0 ] || [ "$GL_BENCH_OVERLAY" = "1" ]; }; then
                 for i in 1 2 3 4 5; do
                     if wget -qO /tmp/overlay.cpio.gz "$GL_OVERLAY_URL" 2>/dev/null; then
                         gunzip -c /tmp/overlay.cpio.gz | (cd / && cpio -idmu >/dev/null 2>&1)

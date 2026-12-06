@@ -30,6 +30,9 @@ GREENLIGHT_OUT_DIR="${GREENLIGHT_OUT_DIR:-${OUT_DIR:-$REPO_DIR/dist}}"
 GREENLIGHT_BLOBS_DIR="${GREENLIGHT_BLOBS_DIR:-}"
 GREENLIGHT_CARPLAY_RX_BIN="${GREENLIGHT_CARPLAY_RX_BIN:-}"
 GREENLIGHT_BENCH_MODE="${GREENLIGHT_BENCH_MODE:-0}"
+GREENLIGHT_BENCH_ETH0_IP="${GREENLIGHT_BENCH_ETH0_IP:-}"
+GREENLIGHT_BENCH_ETH0_GW="${GREENLIGHT_BENCH_ETH0_GW:-}"
+GREENLIGHT_BENCH_OVERLAY_URL="${GREENLIGHT_BENCH_OVERLAY_URL:-}"
 GREENLIGHT_CMDLINE_EXTRA="${GREENLIGHT_CMDLINE_EXTRA:-}"
 GREENLIGHT_IMAGE_TAG="${GREENLIGHT_IMAGE_TAG:-${IMAGE_TAG:-hw11}}"
 IMAGE_TAG="$GREENLIGHT_IMAGE_TAG"
@@ -39,9 +42,6 @@ GREENLIGHT_KEXEC_MAX_BYTES="${GREENLIGHT_KEXEC_MAX_BYTES:-12435456}"
 INCLUDE_ETNAVIV="${INCLUDE_ETNAVIV:-1}"
 ETNAVIV_OVERLAY_DIR="${ETNAVIV_OVERLAY_DIR:-$REPO_DIR/build/etnaviv-overlay-lean}"
 
-GREENLIGHT_BENCH_ETH0_IP="${GREENLIGHT_BENCH_ETH0_IP:-}"
-GREENLIGHT_BENCH_ETH0_GW="${GREENLIGHT_BENCH_ETH0_GW:-}"
-GREENLIGHT_BENCH_OVERLAY_URL="${GREENLIGHT_BENCH_OVERLAY_URL:-}"
 GREENLIGHT_RUST_IMAGE="${GREENLIGHT_RUST_IMAGE:-greenlight-rust-armhf:latest}"
 GREENLIGHT_KERNEL_IMAGE="${GREENLIGHT_KERNEL_IMAGE:-mazda-linux6-builder:latest}"
 GREENLIGHT_KERNEL_VOL="${GREENLIGHT_KERNEL_VOL:-linux7-build}"
@@ -92,6 +92,9 @@ Environment variables (defaults contain zero personal/scratch paths):
   GREENLIGHT_BLOBS_DIR     Optional dir holding libopenh264.so.7, vpu_fw_imx6q_311.bin, & optional greenlight-carplay-rx
   GREENLIGHT_CARPLAY_RX_BIN  Optional path to external ARMv7 greenlight-carplay-rx binary
   GREENLIGHT_BENCH_MODE    0 (production offline, default) | 1 (opt-in bench eth0 + telnetd:2323)
+  GREENLIGHT_BENCH_ETH0_IP Optional opt-in bench eth0 CIDR       (e.g. 192.0.2.12/24; only used when BENCH_MODE=1)
+  GREENLIGHT_BENCH_ETH0_GW Optional opt-in bench eth0 gateway    (e.g. 192.0.2.1; only used when BENCH_MODE=1)
+  GREENLIGHT_BENCH_OVERLAY_URL Optional opt-in bench HTTP overlay URL (only used when BENCH_MODE=1)
   GREENLIGHT_CMDLINE_EXTRA Optional extra DTB bootargs tokens (rejected if containing control chars/quotes)
   GREENLIGHT_IMAGE_TAG     Output artifact tag                   (default: hw11)
   INCLUDE_ETNAVIV          Stage lean Mesa etnaviv GLES2 (1/0)   (default: 1)
@@ -147,6 +150,14 @@ check_deps() {
         ;;
     esac
   fi
+  for _bval in "$GREENLIGHT_BENCH_ETH0_IP" "$GREENLIGHT_BENCH_ETH0_GW" "$GREENLIGHT_BENCH_OVERLAY_URL"; do
+    [ -n "$_bval" ] || continue
+    case "$_bval" in
+      *[!A-Za-z0-9._:/+-]*)
+        report_miss "GREENLIGHT_BENCH_ETH0_*/OVERLAY_URL contains disallowed characters"
+        ;;
+    esac
+  done
   if [ -n "$GREENLIGHT_CARPLAY_RX_BIN" ]; then
     if [ -f "$GREENLIGHT_CARPLAY_RX_BIN" ] && [ ! -L "$GREENLIGHT_CARPLAY_RX_BIN" ]; then
       report_ok "carplay-rx: $GREENLIGHT_CARPLAY_RX_BIN"
@@ -377,10 +388,10 @@ docker run --rm \
   -e GREENLIGHT_INITRAMFS_COMPRESS="$GREENLIGHT_INITRAMFS_COMPRESS" \
   -e GREENLIGHT_KEXEC_MAX_BYTES="$GREENLIGHT_KEXEC_MAX_BYTES" \
   -e GREENLIGHT_BENCH_MODE="$GREENLIGHT_BENCH_MODE" \
-  -e GREENLIGHT_CMDLINE_EXTRA="$GREENLIGHT_CMDLINE_EXTRA" \
   -e GREENLIGHT_BENCH_ETH0_IP="$GREENLIGHT_BENCH_ETH0_IP" \
   -e GREENLIGHT_BENCH_ETH0_GW="$GREENLIGHT_BENCH_ETH0_GW" \
   -e GREENLIGHT_BENCH_OVERLAY_URL="$GREENLIGHT_BENCH_OVERLAY_URL" \
+  -e GREENLIGHT_CMDLINE_EXTRA="$GREENLIGHT_CMDLINE_EXTRA" \
   "$GREENLIGHT_KERNEL_IMAGE" bash -c '
 set -euo pipefail
 ROOT=/scratch/arm-tools/rootfs
@@ -726,6 +737,9 @@ BASE_BOOTARGS=$(fdtget -t s "$OUT_DTB" /chosen bootargs)
 NEW_BOOTARGS="$BASE_BOOTARGS"
 if [ "${GREENLIGHT_BENCH_MODE:-0}" = "1" ]; then
   NEW_BOOTARGS="${NEW_BOOTARGS} greenlight.bench=1 greenlight.telnet=1"
+  [ -n "${GREENLIGHT_BENCH_ETH0_IP:-}" ] && NEW_BOOTARGS="${NEW_BOOTARGS} greenlight.bench_ip=${GREENLIGHT_BENCH_ETH0_IP}"
+  [ -n "${GREENLIGHT_BENCH_ETH0_GW:-}" ] && NEW_BOOTARGS="${NEW_BOOTARGS} greenlight.bench_gw=${GREENLIGHT_BENCH_ETH0_GW}"
+  [ -n "${GREENLIGHT_BENCH_OVERLAY_URL:-}" ] && NEW_BOOTARGS="${NEW_BOOTARGS} greenlight.overlay_url=${GREENLIGHT_BENCH_OVERLAY_URL}"
 fi
 if [ -n "${GREENLIGHT_CMDLINE_EXTRA:-}" ]; then
   NEW_BOOTARGS="${NEW_BOOTARGS} ${GREENLIGHT_CMDLINE_EXTRA}"

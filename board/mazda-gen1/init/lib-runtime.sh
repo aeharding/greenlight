@@ -14,9 +14,9 @@ GL_BENCH_OVERLAY=0
 GL_BENCH_GPS=0
 GL_SLOT="a"
 GL_TZ_CMDLINE=""
-GL_OVERLAY_URL="http://10.94.70.10:8787/greenlight-overlay.cpio.gz"
-GL_BENCH_IP="10.94.70.12/24"
-GL_BENCH_GW="10.94.70.1"
+GL_OVERLAY_URL=""
+GL_BENCH_IP=""
+GL_BENCH_GW=""
 
 GL_BOOT_DEV=""
 GL_BOOT_DISK=""
@@ -49,6 +49,23 @@ validate_posix_tz() {
     return 0
 }
 
+validate_ipv4() {
+    ip_part="$1"
+    old_ifs="$IFS"
+    IFS="."
+    # shellcheck disable=SC2086
+    set -- $ip_part
+    IFS="$old_ifs"
+    [ "$#" -eq 4 ] || return 1
+    for oct in "$1" "$2" "$3" "$4"; do
+        case "$oct" in
+            ""|*[!0-9]*) return 1 ;;
+        esac
+        [ "$oct" -ge 0 ] && [ "$oct" -le 255 ] || return 1
+    done
+    return 0
+}
+
 validate_ipv4_cidr() {
     cidr="$1"
     case "$cidr" in
@@ -64,20 +81,7 @@ validate_ipv4_cidr() {
         ""|*[!0-9]*) return 1 ;;
     esac
     [ "$pfx" -ge 1 ] && [ "$pfx" -le 32 ] || return 1
-
-    old_ifs="$IFS"
-    IFS="."
-    # shellcheck disable=SC2086
-    set -- $ip_part
-    IFS="$old_ifs"
-    [ "$#" -eq 4 ] || return 1
-    for oct in "$1" "$2" "$3" "$4"; do
-        case "$oct" in
-            ""|*[!0-9]*) return 1 ;;
-        esac
-        [ "$oct" -ge 0 ] && [ "$oct" -le 255 ] || return 1
-    done
-    return 0
+    validate_ipv4 "$ip_part"
 }
 
 validate_http_url() {
@@ -138,9 +142,9 @@ parse_cmdline() {
     GL_BENCH_GPS=0
     GL_SLOT="a"
     GL_TZ_CMDLINE=""
-    GL_OVERLAY_URL="http://10.94.70.10:8787/greenlight-overlay.cpio.gz"
-    GL_BENCH_IP="10.94.70.12/24"
-    GL_BENCH_GW="10.94.70.1"
+    GL_OVERLAY_URL=""
+    GL_BENCH_IP=""
+    GL_BENCH_GW=""
 
     [ -r "$cmdline_file" ] || return 0
     raw_cmd=$(cat "$cmdline_file" 2>/dev/null || true)
@@ -187,6 +191,12 @@ parse_cmdline() {
                 val="${tok#greenlight.bench_ip=}"
                 if validate_ipv4_cidr "$val"; then
                     GL_BENCH_IP="$val"
+                fi
+                ;;
+            greenlight.bench_gw=*)
+                val="${tok#greenlight.bench_gw=}"
+                if validate_ipv4 "$val"; then
+                    GL_BENCH_GW="$val"
                 fi
                 ;;
         esac
