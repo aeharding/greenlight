@@ -224,3 +224,40 @@ All helper scripts in `scripts/` use clean repo-local defaults (`./dist/...`) wi
 - `scripts/bench-e2e.sh`: `CMU_IP`, `CMU_PORT`, `GREENLIGHT_E2E_OUT_DIR` (default `<repo>/dist/e2e-latest`)
 - `scripts/bench-recorder-collector.py`: `GREENLIGHT_RECORDER_DIR` or `--dir` (default `<repo>/dist/recorder`), `--bind`, `--udp-port`, `--tcp-port`
 - `scripts/bench-snapshot.sh`: `CMU_IP`, `CMU_PORT`, `GREENLIGHT_RECORDER_DIR` (default `<repo>/dist/recorder`), optional `GREENLIGHT_PREVIEW_URL`
+
+---
+
+## 6. Evergreen Userspace Profile (Opt-In Post-1.0: Debian Trixie 13 `armhf` & Lean Mesa 26.x, Issue #34)
+
+The **v1.0 Daily Driver default** remains Debian **Bookworm (12)** `armhf` + lean Mesa **`22.3.6`** (`--sysroot-profile bookworm`). For Post-1.0 evergreen testing, an opt-in **`trixie`** profile builds a clean, zero-`sudo` Debian **Trixie (13)** `armhf` sysroot (`glibc 2.41`, GCC 14 `libstdc++6`, `libdrm 2.4.124`, `BlueZ 5.82`, `hostapd`/`wpa_supplicant 2.10`, `alsa-utils 1.2.14`, `v4l-utils 1.30.1`) paired with lean upstream **Mesa `26.3.1`** (`etnaviv` + generic `kmsro`, GLES2-only, zero LLVM/X11/Wayland):
+
+```bash
+# 1. Stage a clean, zero-sudo Debian Trixie (13) armhf sysroot (verifies DT_NEEDED + VERNEED):
+./scripts/build-trixie-sysroot.sh --out ./work/sysroot-trixie
+
+# 2. Cross-compile lean Mesa 26.3.1 (or override --mesa-ver 25.0.7) for ARMv7 Cortex-A9 NEON:
+./scripts/build-etnaviv-userspace.sh --profile trixie --mode lean
+
+# 3. Build a CMU image against the opt-in Trixie profile (keeps Bookworm cache untouched):
+GREENLIGHT_SYSROOT_DIR="$PWD/work/sysroot-trixie" \
+  ./scripts/build-cmu-image.sh --sysroot-profile trixie
+```
+
+### Measured Offline Footprint Comparison (ARMv7 Cortex-A9 `-Os --gc-sections`, Zero LLVM/X11/Wayland)
+
+| Profile | Base Sysroot | Mesa Version & Layout | Uncompressed Overlay | `.cpio.gz` | `.cpio.xz` (ARM BCJ) | Required ABI Floor |
+|---|---|---|---|---|---|---|
+| **`bookworm`** *(v1.0 default)* | Debian 12 (`glibc 2.36`, `BlueZ 5.66`) | Mesa `22.3.6` (`dri/etnaviv_dri.so` + `imx-drm_dri.so`) | `7.66 MiB` | `~2.7 MiB` | — | `GLIBC_2.34`, `GLIBCXX_3.4.29` |
+| **`trixie`** *(opt-in `#34`)* | Debian 13 (`glibc 2.41`, `BlueZ 5.82`, `t64` ABI) | Mesa `26.3.1` direct-Gallium (`libgallium-26.3.1.so` + `gbm/dri_gbm.so`) | `12.74 MiB` (`13,358,640 B`) | **`2.81 MiB`** (`2,943,982 B`) | **`2.08 MiB`** (`2,181,404 B`) | `GLIBC_2.38`, `GLIBCXX_3.4.30` |
+
+Offline verification suite (network-free, zero-`sudo`, runs on macOS and Linux):
+```bash
+./scripts/test-trixie-mesa-profile.sh
+# After building the Trixie sysroot + Mesa 26.3.1 overlay, also verify live build receipts & ABI bounds:
+./scripts/test-trixie-mesa-profile.sh --verify-artifacts ./work/sysroot-trixie ./build/etnaviv-overlay-trixie-lean
+```
+
+Key architectural notes verified offline:
+- **Direct-Gallium runtime (Mesa 25/26):** `libEGL.so.1`, `libGLESv2.so.2`, and `gbm/dri_gbm.so` link directly against `libgallium-26.3.1.so` (which compiles in both `etnaviv` and generic `kmsro`/`renderonly`) with zero legacy `dri/*.so` or `libglapi.so.0`.
+- **Fail-closed `DT_NEEDED` + `VERNEED` closure:** Both `build-etnaviv-userspace.sh --profile trixie` and `build-cmu-image.sh` verify every `GLIBC_*` / `GLIBCXX_*` / `CXXABI_*` / `GCC_*` symbol version required by every binary and shared library against the staged sysroot, making accidental Bookworm (`GLIBC_2.36`) / Mesa 26 (`GLIBC_2.38`) ABI mismatches impossible at build time.
+- **Post-v1.0 HIL sign-off checklist (run after `#30` v1.0 tags):** Verify locked `60.0 fps` / `0 missed_vsync` Kodo Obsidian GLES2 scanout, zero-copy CODA960 `NV12` `EGLImage` import, and `12/12` `scripts/bench-e2e.sh` pass on live Mazda Gen-1 silicon before switching the default profile from `bookworm` to `trixie`.

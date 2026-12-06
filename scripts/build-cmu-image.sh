@@ -39,8 +39,9 @@ IMAGE_TAG="$GREENLIGHT_IMAGE_TAG"
 GREENLIGHT_KEXEC_MODE="${GREENLIGHT_KEXEC_MODE:-staged}"
 GREENLIGHT_INITRAMFS_COMPRESS="${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}"
 GREENLIGHT_KEXEC_MAX_BYTES="${GREENLIGHT_KEXEC_MAX_BYTES:-12435456}"
+GREENLIGHT_SYSROOT_PROFILE="${GREENLIGHT_SYSROOT_PROFILE:-bookworm}"
 INCLUDE_ETNAVIV="${INCLUDE_ETNAVIV:-1}"
-ETNAVIV_OVERLAY_DIR="${ETNAVIV_OVERLAY_DIR:-$REPO_DIR/build/etnaviv-overlay-lean}"
+ETNAVIV_OVERLAY_DIR="${ETNAVIV_OVERLAY_DIR:-}"
 
 GREENLIGHT_RUST_IMAGE="${GREENLIGHT_RUST_IMAGE:-greenlight-rust-armhf:latest}"
 GREENLIGHT_KERNEL_IMAGE="${GREENLIGHT_KERNEL_IMAGE:-mazda-linux6-builder:latest}"
@@ -69,21 +70,33 @@ while [ $# -gt 0 ]; do
       GREENLIGHT_CMDLINE_EXTRA="$2"
       shift
       ;;
+    --sysroot-profile)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "Error: --sysroot-profile requires 'bookworm' or 'trixie'" >&2
+        exit 2
+      fi
+      GREENLIGHT_SYSROOT_PROFILE="$2"
+      shift
+      ;;
     -h|--help)
       cat <<EOF
-Usage: $(basename "$0") [--check-deps] [--bench] [--carplay-rx-bin <PATH>] [--boot-cmdline-extra <STR>]
+Usage: $(basename "$0") [--check-deps] [--bench] [--sysroot-profile bookworm|trixie] [--carplay-rx-bin <PATH>] [--boot-cmdline-extra <STR>]
 
 Options:
   --check-deps                 Verify all required Docker images, volumes, and host blobs without building.
   --bench                      Opt-in lab/bench build: appends 'greenlight.bench=1 greenlight.telnet=1' to
                                built DTB /chosen/bootargs (NEVER set in default production builds!).
+  --sysroot-profile <PROFILE>  Userspace sysroot & Mesa profile: 'bookworm' (default, v1.0 baseline:
+                               Debian 12 + Mesa 22.3.6) or 'trixie' (opt-in Post-1.0 evergreen:
+                               Debian 13 armhf + lean Mesa 26.x/25.x direct-Gallium; Issue #34).
   --carplay-rx-bin <PATH>      Stage an external ARMv7 greenlight-carplay-rx binary into rootfs-a & overlay
                                (out-of-repo only; never vendored in git).
   --boot-cmdline-extra <STR>   Append extra validated tokens to built DTB /chosen/bootargs (e.g. greenlight.tz=...).
   -h, --help                   Show this help message.
 
 Environment variables (defaults contain zero personal/scratch paths):
-  GREENLIGHT_SYSROOT_DIR   Bookworm armhf sysroot + firmware root (default: \$REPO_DIR/work/sysroot)
+  GREENLIGHT_SYSROOT_PROFILE  bookworm (default v1.0) | trixie (opt-in Post-1.0 evergreen; #34)
+  GREENLIGHT_SYSROOT_DIR      ARMv7 armhf sysroot + firmware root (default: \$REPO_DIR/work/sysroot)
   GREENLIGHT_KEXEC_DIR     Optional external kexec source dir    (default: \$REPO_DIR/work/kexec; staged mode uses in-repo board/mazda-gen1/kexec/)
   GREENLIGHT_KEXEC_MODE    staged | embedded | both              (default: staged -> ~5.1 KiB oc_kexec_jump.ko, breaks 11.86 MiB ceiling)
   GREENLIGHT_INITRAMFS_COMPRESS  gzip | xz                       (default: gzip; xz saves ~2.5-3 MiB with CRC32 + ARM BCJ)
@@ -117,6 +130,14 @@ EOF
   shift
 done
 
+if [ -z "$ETNAVIV_OVERLAY_DIR" ]; then
+  if [ "$GREENLIGHT_SYSROOT_PROFILE" = "trixie" ]; then
+    ETNAVIV_OVERLAY_DIR="$REPO_DIR/build/etnaviv-overlay-trixie-lean"
+  else
+    ETNAVIV_OVERLAY_DIR="$REPO_DIR/build/etnaviv-overlay-lean"
+  fi
+fi
+
 check_deps() {
   local missing=0
   local ok_count=0
@@ -135,9 +156,16 @@ check_deps() {
   echo "  GREENLIGHT_INITRAMFS_COMPRESS = $GREENLIGHT_INITRAMFS_COMPRESS"
   echo "  GREENLIGHT_KEXEC_MAX_BYTES    = $GREENLIGHT_KEXEC_MAX_BYTES"
   echo "  GREENLIGHT_BENCH_MODE         = $GREENLIGHT_BENCH_MODE"
+  echo "  GREENLIGHT_SYSROOT_PROFILE    = $GREENLIGHT_SYSROOT_PROFILE"
   echo "  GREENLIGHT_CARPLAY_RX_BIN     = ${GREENLIGHT_CARPLAY_RX_BIN:-<optional; auto-probe BLOBS_DIR/OUT_DIR>}"
   echo "  INCLUDE_ETNAVIV               = $INCLUDE_ETNAVIV"
+  echo "  ETNAVIV_OVERLAY_DIR           = $ETNAVIV_OVERLAY_DIR"
   echo ""
+
+  case "$GREENLIGHT_SYSROOT_PROFILE" in
+    bookworm|trixie) ;;
+    *) report_miss "GREENLIGHT_SYSROOT_PROFILE=$GREENLIGHT_SYSROOT_PROFILE (expected bookworm or trixie)" ;;
+  esac
 
   case "$GREENLIGHT_BENCH_MODE" in
     0|1) ;;
@@ -222,6 +250,14 @@ check_deps() {
   done
 
   echo "-- Host sysroot & firmware (GREENLIGHT_SYSROOT_DIR) --"
+  if [ "$GREENLIGHT_SYSROOT_PROFILE" = "trixie" ]; then
+    if [ -f "$GREENLIGHT_SYSROOT_DIR/arm-tools/rootfs/etc/greenlight-sysroot-profile" ] && \
+       grep -Fq "suite=trixie" "$GREENLIGHT_SYSROOT_DIR/arm-tools/rootfs/etc/greenlight-sysroot-profile"; then
+      report_ok "sysroot profile: trixie ($GREENLIGHT_SYSROOT_DIR/arm-tools/rootfs/etc/greenlight-sysroot-profile)"
+    else
+      report_miss "sysroot profile: expected Debian Trixie sysroot at $GREENLIGHT_SYSROOT_DIR (run ./scripts/build-trixie-sysroot.sh --out \"$GREENLIGHT_SYSROOT_DIR\" first)"
+    fi
+  fi
   for rel in \
     "arm-tools/rootfs/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" \
     "arm-tools/rootfs/usr/sbin/hostapd" \
@@ -330,11 +366,22 @@ fi
 
 DOCKER_EXTRA_ARGS=()
 if [ "$INCLUDE_ETNAVIV" = "1" ]; then
-  if [ ! -f "$ETNAVIV_OVERLAY_DIR/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so" ]; then
-    echo "=== [0/3] Building lean Mesa 22.3.6 etnaviv+kmsro userspace (~7.7 MiB / ~2.7 MiB cpio.gz) ==="
-    "$REPO_DIR/scripts/build-etnaviv-userspace.sh" --mode lean --out "$ETNAVIV_OVERLAY_DIR"
+  ETNAVIV_CACHED=0
+  if [ "$GREENLIGHT_SYSROOT_PROFILE" = "trixie" ]; then
+    if [ -f "$ETNAVIV_OVERLAY_DIR/usr/lib/arm-linux-gnueabihf/gbm/dri_gbm.so" ] && \
+       [ -n "$(find "$ETNAVIV_OVERLAY_DIR/usr/lib/arm-linux-gnueabihf" -maxdepth 1 -type f -name 'libgallium-*.so' -print -quit 2>/dev/null)" ]; then
+      ETNAVIV_CACHED=1
+    fi
   else
-    echo "=== [0/3] Reusing cached lean Mesa etnaviv userspace at $ETNAVIV_OVERLAY_DIR ==="
+    if [ -f "$ETNAVIV_OVERLAY_DIR/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so" ]; then
+      ETNAVIV_CACHED=1
+    fi
+  fi
+  if [ "$ETNAVIV_CACHED" -eq 0 ]; then
+    echo "=== [0/3] Building lean Mesa etnaviv+kmsro userspace (profile: $GREENLIGHT_SYSROOT_PROFILE) ==="
+    "$REPO_DIR/scripts/build-etnaviv-userspace.sh" --profile "$GREENLIGHT_SYSROOT_PROFILE" --mode lean --out "$ETNAVIV_OVERLAY_DIR"
+  else
+    echo "=== [0/3] Reusing cached lean Mesa etnaviv userspace ($GREENLIGHT_SYSROOT_PROFILE) at $ETNAVIV_OVERLAY_DIR ==="
   fi
   DOCKER_EXTRA_ARGS+=(-v "$ETNAVIV_OVERLAY_DIR:/etnaviv:ro")
 fi
@@ -385,6 +432,7 @@ docker run --rm \
   "${DOCKER_EXTRA_ARGS[@]}" \
   -e IMAGE_TAG="$IMAGE_TAG" \
   -e INCLUDE_ETNAVIV="$INCLUDE_ETNAVIV" \
+  -e GREENLIGHT_SYSROOT_PROFILE="$GREENLIGHT_SYSROOT_PROFILE" \
   -e GREENLIGHT_KEXEC_MODE="$GREENLIGHT_KEXEC_MODE" \
   -e GREENLIGHT_INITRAMFS_COMPRESS="$GREENLIGHT_INITRAMFS_COMPRESS" \
   -e GREENLIGHT_KEXEC_MAX_BYTES="$GREENLIGHT_KEXEC_MAX_BYTES" \
@@ -404,16 +452,41 @@ mkdir -p "$OVL"/{usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share/greenlight/ass
 
 for b in usr/bin/amixer usr/bin/aplay usr/bin/bluetoothctl usr/bin/btmgmt usr/bin/btattach \
          usr/bin/media-ctl usr/bin/v4l2-ctl usr/bin/dbus-daemon usr/bin/iw \
-         usr/sbin/hostapd usr/libexec/bluetooth/bluetoothd; do
-  [ -f "$ROOT/$b" ] && cp -f "$ROOT/$b" "$OVL/$b" && chmod 755 "$OVL/$b"
+         usr/sbin/hostapd usr/sbin/wpa_supplicant usr/libexec/bluetooth/bluetoothd; do
+  [ -f "$ROOT/$b" ] && cp -L "$ROOT/$b" "$OVL/$b" && chmod 755 "$OVL/$b"
 done
 ln -sf /usr/libexec/bluetooth/bluetoothd "$OVL/usr/sbin/bluetoothd"
-cp -a "$ROOT/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" "$OVL/lib/arm-linux-gnueabihf/"
+LD_LINUX=""
+for d in "$ROOT/lib/arm-linux-gnueabihf" "$ROOT/usr/lib/arm-linux-gnueabihf"; do
+  if [ -e "$d/ld-linux-armhf.so.3" ]; then
+    LD_LINUX="$d/ld-linux-armhf.so.3"
+    break
+  fi
+done
+if [ -z "$LD_LINUX" ]; then
+  echo "ERROR: Missing ld-linux-armhf.so.3 in $ROOT" >&2
+  exit 1
+fi
+cp -L "$LD_LINUX" "$OVL/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
+chmod 755 "$OVL/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
 ln -sf /lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 "$OVL/lib/ld-linux-armhf.so.3"
 
-for lib in libopenh264.so.7 libstdc++.so.6 libssl.so.3; do
-  [ -f "/preview/$lib" ] && cp -f "/preview/$lib" "$OVL/lib/arm-linux-gnueabihf/$lib" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$lib"
-done
+if [ "${GREENLIGHT_SYSROOT_PROFILE:-bookworm}" = "trixie" ]; then
+  [ -f "/preview/libopenh264.so.7" ] && cp -f "/preview/libopenh264.so.7" "$OVL/lib/arm-linux-gnueabihf/libopenh264.so.7" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/libopenh264.so.7"
+  for lib in libstdc++.so.6 libssl.so.3; do
+    for d in "$ROOT/usr/lib/arm-linux-gnueabihf" "$ROOT/lib/arm-linux-gnueabihf" "/preview"; do
+      if [ -e "$d/$lib" ]; then
+        cp -L "$d/$lib" "$OVL/lib/arm-linux-gnueabihf/$lib" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$lib"
+        break
+      fi
+    done
+  done
+  [ -f "$ROOT/etc/greenlight-sysroot-profile" ] && mkdir -p "$OVL/etc" && cp -f "$ROOT/etc/greenlight-sysroot-profile" "$OVL/etc/greenlight-sysroot-profile"
+else
+  for lib in libopenh264.so.7 libstdc++.so.6 libssl.so.3; do
+    [ -f "/preview/$lib" ] && cp -f "/preview/$lib" "$OVL/lib/arm-linux-gnueabihf/$lib" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$lib"
+  done
+fi
 for tool in greenlight-persist greenlight-h264-shm greenlight-vpu greenlight-v4l2-cam greenlight-recorder greenlight-replay glctl greenlight-carplay-rx; do
   [ -f "/preview/$tool" ] && cp -f "/preview/$tool" "$OVL/usr/bin/$tool" && chmod 755 "$OVL/usr/bin/$tool"
 done
@@ -423,9 +496,10 @@ elif [ -f /preview/greenlight-boot-gnu ]; then
   cp -f /preview/greenlight-boot-gnu "$OVL/usr/bin/greenlight-boot" && chmod 755 "$OVL/usr/bin/greenlight-boot"
 fi
 
-python3 - "$OVL" "$ROOT" << "PYEOF"
-import os, shutil, subprocess, sys
-stage, root = sys.argv[1], sys.argv[2]
+python3 - "$OVL" "$ROOT" "${GREENLIGHT_SYSROOT_PROFILE:-bookworm}" << "PYEOF"
+import os, re, shutil, subprocess, sys
+stage, root, profile = sys.argv[1], sys.argv[2], sys.argv[3]
+root_real = os.path.realpath(root)
 search_dirs = [os.path.join(root, "lib/arm-linux-gnueabihf"), os.path.join(root, "usr/lib/arm-linux-gnueabihf")]
 bins = []
 for rel_dir in ("usr/bin", "usr/sbin", "usr/libexec/bluetooth"):
@@ -436,28 +510,89 @@ for rel_dir in ("usr/bin", "usr/sbin", "usr/libexec/bluetooth"):
         p = os.path.join(d, name)
         if os.path.isfile(p) and not os.path.islink(p):
             bins.append(p)
+def resolve_in_root(path):
+    cur = path
+    for _ in range(16):
+        if not os.path.islink(cur):
+            real_cur = os.path.realpath(cur)
+            if real_cur == root_real or real_cur.startswith(root_real + os.sep):
+                return cur if os.path.isfile(cur) else None
+            return None
+        target = os.readlink(cur)
+        if os.path.isabs(target):
+            cur = os.path.normpath(os.path.join(root, target.lstrip("/")))
+        else:
+            cur = os.path.normpath(os.path.join(os.path.dirname(cur), target))
+    return None
 def needed(path):
     try:
         out = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-d", path], text=True, stderr=subprocess.DEVNULL)
     except subprocess.CalledProcessError:
         return []
     return [line.split("[")[1].split("]")[0] for line in out.splitlines() if "(NEEDED)" in line and "[" in line]
-queue, copied = list(bins), set()
+stage_lib_dir = os.path.join(stage, "lib/arm-linux-gnueabihf")
+prestaged = [os.path.join(stage_lib_dir, f) for f in sorted(os.listdir(stage_lib_dir)) if os.path.isfile(os.path.join(stage_lib_dir, f))]
+queue, copied = list(bins) + prestaged, set(os.path.basename(p) for p in prestaged)
 while queue:
     cur = queue.pop()
     for lib in needed(cur):
         if lib in copied or lib.startswith("ld-linux"): continue
-        if os.path.exists(os.path.join(stage, "lib/arm-linux-gnueabihf", lib)):
+        dst = os.path.join(stage_lib_dir, lib)
+        if os.path.exists(dst):
             copied.add(lib)
+            queue.append(dst)
             continue
-        found = next((os.path.join(d, lib) for d in search_dirs if os.path.exists(os.path.join(d, lib)) or os.path.islink(os.path.join(d, lib))), None)
+        found = None
+        for d in search_dirs:
+            cand = os.path.join(d, lib)
+            if os.path.exists(cand) or os.path.islink(cand):
+                found = resolve_in_root(cand)
+                if found:
+                    break
         if not found: continue
-        dst = os.path.join(stage, "lib/arm-linux-gnueabihf", lib)
-        shutil.copy2(os.path.realpath(found), dst)
+        shutil.copy2(found, dst)
         os.chmod(dst, 0o755)
         copied.add(lib)
         queue.append(dst)
-print(f"Offline sysroot bins={len(bins)} libs={len(copied)}")
+if profile == "trixie":
+    def get_verdef(path):
+        out = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-W", "--version-info", path], text=True, stderr=subprocess.DEVNULL)
+        in_def, defs = False, set()
+        for line in out.splitlines():
+            if "Version definition section" in line: in_def = True; continue
+            if "Version needs section" in line or "Version symbols section" in line: in_def = False; continue
+            if in_def:
+                m = re.search(r"Name:\s+([A-Za-z0-9_.+-]+)", line)
+                if m: defs.add(m.group(1))
+        return defs
+    verdef_cache, miss_libs, miss_vers = {}, [], []
+    all_elfs = list(bins) + [os.path.join(stage_lib_dir, f) for f in sorted(os.listdir(stage_lib_dir)) if os.path.isfile(os.path.join(stage_lib_dir, f))]
+    for elf in all_elfs:
+        for lib in needed(elf):
+            if lib.startswith("ld-linux"): continue
+            if not os.path.exists(os.path.join(stage_lib_dir, lib)):
+                miss_libs.append(f"{lib}(by {os.path.basename(elf)})")
+        out_v = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-W", "--version-info", elf], text=True, stderr=subprocess.DEVNULL)
+        in_need, cur_file = False, None
+        for line in out_v.splitlines():
+            if "Version needs section" in line: in_need = True; continue
+            if "Version definition section" in line or "Version symbols section" in line: in_need = False; continue
+            if not in_need: continue
+            fm = re.search(r"File:\s+(\S+)", line)
+            if fm: cur_file = fm.group(1); continue
+            nm = re.search(r"Name:\s+([A-Za-z0-9_.+-]+)", line)
+            if nm and cur_file:
+                lp = os.path.join(stage_lib_dir, cur_file)
+                if os.path.isfile(lp):
+                    if cur_file not in verdef_cache:
+                        verdef_cache[cur_file] = get_verdef(lp)
+                    if nm.group(1) not in verdef_cache[cur_file]:
+                        miss_vers.append(f"{cur_file}:{nm.group(1)}(by {os.path.basename(elf)})")
+    if miss_libs:
+        raise SystemExit("ERROR: Unresolved DT_NEEDED in Trixie rootfs-a overlay: " + " ".join(sorted(set(miss_libs))))
+    if miss_vers:
+        raise SystemExit("ERROR: Unresolved VERNEED in Trixie rootfs-a overlay: " + " ".join(sorted(set(miss_vers))))
+print(f"Offline sysroot bins={len(bins)} libs={len(copied)} profile={profile}")
 PYEOF
 
 for extra in libnss_files.so.2 libnss_dns.so.2; do
@@ -508,8 +643,9 @@ for app in sh ash ls cat echo printf date mount umount mkdir rm cp mv chmod chow
 done
 ln -sf busybox "$STAGE/bin/["
 
-# Minimal glibc runtime for single-stage /bin/greenlightd & /bin/greenlight-boot
-cp -L "$ROOT/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" "$STAGE/lib/arm-linux-gnueabihf/"
+# Minimal glibc runtime for single-stage /bin/greenlightd & /bin/greenlight-boot (UsrMerge-safe!)
+cp -L "$LD_LINUX" "$STAGE/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
+chmod 755 "$STAGE/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
 ln -sf /lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 "$STAGE/lib/ld-linux-armhf.so.3"
 for lib in libc.so.6 libm.so.6 libgcc_s.so.1; do
   for d in "$ROOT/lib/arm-linux-gnueabihf" "$ROOT/usr/lib/arm-linux-gnueabihf"; do
@@ -535,23 +671,33 @@ elif [ -f /preview/greenlight-boot-gnu ]; then
   chmod 755 "$STAGE/bin/greenlight-boot"
 fi
 
-# Lean Mesa 22.3.6 etnaviv+kmsro GLES2 runtime (7.66 MiB / ~2.7 MiB compressed, ZERO LLVM/X11)
+# Lean Mesa etnaviv+kmsro GLES2 runtime (Bookworm Mesa 22.3.6 DRI OR Trixie Mesa 25/26 direct-Gallium!)
 # Packed straight into single-stage initramfs so greenlightd boots into 60 FPS Kodo GLES2 at T=0!
 if [ "${INCLUDE_ETNAVIV:-1}" = "1" ]; then
-  if [ ! -f /etnaviv/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so ] || \
-     [ ! -f /etnaviv/usr/lib/arm-linux-gnueabihf/dri/imx-drm_dri.so ]; then
-    echo "ERROR: INCLUDE_ETNAVIV=1 but lean Mesa DRI drivers missing from /etnaviv!" >&2
+  MESA_LAYOUT=""
+  if [ -f /etnaviv/usr/lib/arm-linux-gnueabihf/gbm/dri_gbm.so ] && \
+     [ -n "$(find /etnaviv/usr/lib/arm-linux-gnueabihf -maxdepth 1 -type f -name "libgallium-*.so" -print -quit 2>/dev/null)" ]; then
+    MESA_LAYOUT="direct-gallium"
+  elif [ -f /etnaviv/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so ] && \
+       [ -f /etnaviv/usr/lib/arm-linux-gnueabihf/dri/imx-drm_dri.so ]; then
+    MESA_LAYOUT="dri-megadriver"
+  else
+    echo "ERROR: INCLUDE_ETNAVIV=1 but neither Mesa 22 DRI (etnaviv_dri.so + imx-drm_dri.so) nor Mesa 25/26 direct-Gallium (libgallium-*.so + gbm/dri_gbm.so) found in /etnaviv!" >&2
     exit 1
   fi
-  mkdir -p "$STAGE/usr/lib/arm-linux-gnueabihf/dri"
+  mkdir -p "$STAGE/usr/lib/arm-linux-gnueabihf"
   cp -a /etnaviv/lib/arm-linux-gnueabihf/. "$STAGE/lib/arm-linux-gnueabihf/" 2>/dev/null || true
   cp -a /etnaviv/usr/lib/arm-linux-gnueabihf/. "$STAGE/usr/lib/arm-linux-gnueabihf/"
 
-  # P0-2: etnaviv_dri.so and imx-drm_dri.so have DT_NEEDED libstdc++.so.6 (GLIBCXX_3.4.29).
-  # Stage libstdc++.so.6 (and glibc compat stubs if present) into the single-stage initramfs
-  # so Mesa dlopen succeeds at T=0 even offline before the network overlay unpacks!
+  # Stage libstdc++.so.6 + glibc compat stubs into single-stage initramfs so Mesa loads at T=0!
+  # Under Trixie profile, prefer $ROOT armhf libs BEFORE /preview so stale Bookworm libstdc++ never shadows GCC 14!
+  if [ "${GREENLIGHT_SYSROOT_PROFILE:-bookworm}" = "trixie" ]; then
+    LIB_SEARCH_ORDER=("$ROOT/usr/lib/arm-linux-gnueabihf" "$ROOT/lib/arm-linux-gnueabihf" "/preview")
+  else
+    LIB_SEARCH_ORDER=("/preview" "$ROOT/lib/arm-linux-gnueabihf" "$ROOT/usr/lib/arm-linux-gnueabihf")
+  fi
   for lib in libstdc++.so.6 libdl.so.2 libpthread.so.0 librt.so.1; do
-    for d in /preview "$ROOT/lib/arm-linux-gnueabihf" "$ROOT/usr/lib/arm-linux-gnueabihf"; do
+    for d in "${LIB_SEARCH_ORDER[@]}"; do
       if [ -e "$d/$lib" ]; then
         cp -L "$d/$lib" "$STAGE/lib/arm-linux-gnueabihf/$lib"
         chmod 755 "$STAGE/lib/arm-linux-gnueabihf/$lib"
@@ -560,30 +706,84 @@ if [ "${INCLUDE_ETNAVIV:-1}" = "1" ]; then
     done
   done
 
-  # Fail-closed T=0 runtime library closure gate: verify libstdc++.so.6 (GLIBCXX_3.4.29+) and
-  # every DT_NEEDED shared library of greenlightd + Mesa etnaviv/kmsro exist inside $STAGE!
-  # Note: avoid `grep -q` on pipes under `set -o pipefail` (SIGPIPE 141 when strings exits early).
+  # Fail-closed T=0 runtime library + ELF VERNEED symbol-version closure gate:
+  # Verifies BOTH every DT_NEEDED library AND every required GLIBC_*/GLIBCXX_*/CXXABI_*/GCC_*
+  # symbol version against the actual staged base libraries inside $STAGE!
   if [ ! -f "$STAGE/lib/arm-linux-gnueabihf/libstdc++.so.6" ] || \
      ! strings "$STAGE/lib/arm-linux-gnueabihf/libstdc++.so.6" | grep -Fx "GLIBCXX_3.4.29" >/dev/null; then
-    echo "ERROR: Missing libstdc++.so.6 with GLIBCXX_3.4.29 in single-stage initramfs!" >&2
+    echo "ERROR: Missing libstdc++.so.6 with GLIBCXX_3.4.29+ in single-stage initramfs!" >&2
     exit 1
   fi
-  MISSING_LIBS=""
-  for elf in "$STAGE/bin/greenlightd" "$STAGE/bin/greenlight-persist" "$STAGE/bin/greenlight-boot" \
-             $(find "$STAGE/usr/lib/arm-linux-gnueabihf" -type f -name "*.so*"); do
-    [ -f "$elf" ] || continue
-    for need in $(arm-linux-gnueabihf-readelf -d "$elf" 2>/dev/null | awk -F"[][]" "/NEEDED/{print \$2}"); do
-      if [ ! -e "$STAGE/lib/arm-linux-gnueabihf/$need" ] && \
-         [ ! -e "$STAGE/usr/lib/arm-linux-gnueabihf/$need" ]; then
-        MISSING_LIBS="${MISSING_LIBS} ${need}(by $(basename "$elf"))"
-      fi
-    done
-  done
-  if [ -n "$MISSING_LIBS" ]; then
-    echo "ERROR: Unresolved DT_NEEDED in single-stage initramfs:${MISSING_LIBS}" >&2
-    exit 1
-  fi
-  echo "Staged lean Mesa etnaviv+kmsro GLES2 userspace + libstdc++.so.6 (DT_NEEDED closure PASS)"
+  python3 - "$STAGE" << "PYEOF"
+import os, re, subprocess, sys
+
+stage = sys.argv[1]
+lib_dirs = [os.path.join(stage, "lib/arm-linux-gnueabihf"), os.path.join(stage, "usr/lib/arm-linux-gnueabihf")]
+elfs = [p for p in (
+    os.path.join(stage, "bin/greenlightd"),
+    os.path.join(stage, "bin/greenlight-persist"),
+    os.path.join(stage, "bin/greenlight-boot"),
+) if os.path.isfile(p)]
+for d in lib_dirs:
+    for root, _, files in os.walk(d):
+        for name in sorted(files):
+            if ".so" in name:
+                p = os.path.join(root, name)
+                if os.path.isfile(p) and not os.path.islink(p):
+                    elfs.append(p)
+
+def find_lib(soname):
+    for d in lib_dirs:
+        p = os.path.join(d, soname)
+        if os.path.exists(p):
+            return p
+    return None
+
+def get_verdef(path):
+    out = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-W", "--version-info", path], text=True, stderr=subprocess.DEVNULL)
+    in_def, defs = False, set()
+    for line in out.splitlines():
+        if "Version definition section" in line: in_def = True; continue
+        if "Version needs section" in line or "Version symbols section" in line: in_def = False; continue
+        if in_def:
+            m = re.search(r"Name:\s+([A-Za-z0-9_.+-]+)", line)
+            if m: defs.add(m.group(1))
+    return defs
+
+verdef_cache = {}
+missing_libs = []
+missing_vers = []
+for elf in elfs:
+    out_d = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-d", elf], text=True, stderr=subprocess.DEVNULL)
+    for line in out_d.splitlines():
+        if "(NEEDED)" in line and "[" in line:
+            need = line.split("[")[1].split("]")[0]
+            if find_lib(need) is None:
+                missing_libs.append(f"{need}(by {os.path.basename(elf)})")
+    out_v = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-W", "--version-info", elf], text=True, stderr=subprocess.DEVNULL)
+    in_need, cur_file = False, None
+    for line in out_v.splitlines():
+        if "Version needs section" in line: in_need = True; continue
+        if "Version definition section" in line or "Version symbols section" in line: in_need = False; continue
+        if not in_need: continue
+        fm = re.search(r"File:\s+(\S+)", line)
+        if fm: cur_file = fm.group(1); continue
+        nm = re.search(r"Name:\s+([A-Za-z0-9_.+-]+)", line)
+        if nm and cur_file:
+            lp = find_lib(cur_file)
+            if lp is not None:
+                if cur_file not in verdef_cache:
+                    verdef_cache[cur_file] = get_verdef(lp)
+                if nm.group(1) not in verdef_cache[cur_file]:
+                    missing_vers.append(f"{cur_file}:{nm.group(1)}(by {os.path.basename(elf)})")
+
+if missing_libs:
+    raise SystemExit("ERROR: Unresolved DT_NEEDED in single-stage initramfs: " + " ".join(sorted(set(missing_libs))))
+if missing_vers:
+    raise SystemExit("ERROR: Unresolved ELF VERNEED symbol versions in single-stage initramfs: " + " ".join(sorted(set(missing_vers))))
+print(f"T=0 initramfs ELF closure PASS ({len(elfs)} ELFs, 0 missing DT_NEEDED, 0 VERNEED mismatches)")
+PYEOF
+  echo "Staged lean Mesa etnaviv+kmsro GLES2 userspace (layout=$MESA_LAYOUT, profile=${GREENLIGHT_SYSROOT_PROFILE:-bookworm}, DT_NEEDED + VERNEED closure PASS)"
 fi
 
 cat > "$STAGE/etc/passwd" << "EOF"
