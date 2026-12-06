@@ -193,8 +193,6 @@ interface wlan0
 start 192.168.100.100
 end 192.168.100.200
 opt subnet 255.255.255.0
-opt router 192.168.100.1
-opt dns 192.168.100.1
 opt lease 86400
 lease_file /var/lib/misc/udhcpd.leases
 EOF
@@ -308,6 +306,14 @@ rsn_pairwise=CCMP
 wpa_pairwise=CCMP
 max_num_sta=7
 dtim_period=1
+interworking=1
+internet=0
+asra=0
+esr=0
+uesa=0
+venue_group=10
+venue_type=1
+access_network_type=4
 beacon_int=40
 uapsd_advertisement_enabled=0
 rts_threshold=2347
@@ -349,6 +355,7 @@ HEOF
       for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
         [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
       done
+      echo 0 > /proc/sys/net/ipv4/tcp_ecn 2>/dev/null || true
       echo 0 > /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null || true
       echo 0 > /proc/sys/net/ipv4/tcp_autocorking 2>/dev/null || true
       echo 1 > /proc/sys/net/ipv4/tcp_thin_dupack 2>/dev/null || true

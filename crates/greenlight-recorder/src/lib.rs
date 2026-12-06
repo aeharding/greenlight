@@ -203,7 +203,7 @@ impl FlightRecord {
                 Some((format!("crash:{proc_name}:{detail}"), true))
             }
             FlightEvent::VpuErr { msg } => Some((format!("vpu_err:{msg}"), false)),
-            FlightEvent::CpStats { loss_x10000, .. } if *loss_x10000 >= 500 => Some((
+            FlightEvent::CpStats { loss_x10000, .. } if *loss_x10000 >= 2000 => Some((
                 format!("carplay_loss_{:.1}pct", f64::from(*loss_x10000) / 100.0),
                 false,
             )),
@@ -518,7 +518,22 @@ pub fn snapshot_h264_ring_bytes(buf: &[u8]) -> Option<GlvidClip> {
             clean.push(f);
         }
     }
-    // Trim leading non-IDR P-frames so replay always decodes cleanly from frame 0!
+    // Cap incident clips to the last ~20 seconds (or last IDR <= 20s) so SD dumps stay fast
+    // (~2-6 MiB) and never stall CarPlay I/O during real-car drives!
+    if let Some(last_ts) = clean.last().map(|f| f.mono_us) {
+        let cutoff = last_ts.saturating_sub(20_000_000);
+        if let Some(cut_idx) = clean.iter().position(|f| f.mono_us >= cutoff) {
+            // If an IDR exists at or right before cut_idx, start there for clean keyframe decode
+            let start_idx = clean[..=cut_idx]
+                .iter()
+                .rposition(|f| (f.flags & H264_FLAG_IDR) != 0)
+                .unwrap_or(cut_idx);
+            if start_idx > 0 {
+                clean.drain(..start_idx);
+            }
+        }
+    }
+    // Trim leading non-IDR P-frames only when an IDR exists within the window!
     if let Some(first_idr) = clean.iter().position(|f| (f.flags & H264_FLAG_IDR) != 0) {
         clean.drain(..first_idr);
     }
@@ -707,7 +722,7 @@ mod tests {
 
     #[test]
     fn anomaly_triggers_detect_hitches_and_crashes() {
-        let loss = FlightRecord {
+        let mild_loss = FlightRecord {
             ts_us: 100,
             src: "carplay".into(),
             ev: FlightEvent::CpStats {
@@ -715,10 +730,23 @@ mod tests {
                 enc_fps: 60,
                 sent_fps: 20,
                 queued_fps: 20,
-                loss_x10000: 1073,
+                loss_x10000: 850,
             },
         };
-        assert!(loss.anomaly_trigger().is_some());
+        assert!(mild_loss.anomaly_trigger().is_none());
+
+        let severe_loss = FlightRecord {
+            ts_us: 100,
+            src: "carplay".into(),
+            ev: FlightEvent::CpStats {
+                tx_bps: 350_000,
+                enc_fps: 60,
+                sent_fps: 20,
+                queued_fps: 20,
+                loss_x10000: 2500,
+            },
+        };
+        assert!(severe_loss.anomaly_trigger().is_some());
 
         let ok = FlightRecord {
             ts_us: 100,

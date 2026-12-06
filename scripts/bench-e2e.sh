@@ -3,7 +3,7 @@
 #
 # Verifies a live Mazda Connect Gen-1 bench CMU running Greenlight OS (10.94.70.12:2323):
 #   1. Kernel & Subsystem Health (Linux 7.3.7, imx-drm KMS, CODA960 VPU, VIP SPI ACKs, 0 panics)
-#   2. Wi-Fi & Radio Discipline (OFDM basic_rate_set=0x248, beacon_int=40, sleep_auth=0, bt_coex_state=0)
+#   2. Wi-Fi & Radio Discipline (OFDM basic_rate_set=0x248, beacon_int=40, sleep_auth=0, bt_coex_state=1 idle iAP2 ACL)
 #   3. Transition & Layered UI Verification (CarPlay -> Home -> Settings tabs -> Reverse -> CarPlay)
 #      with physical USB webcam frames saved to ~/.local/share/mini-preview/greenlight/e2e-latest/
 #   4. 10-Second Continuous 60 Hz CarPlay Icon-Grid Drag Stress Gate
@@ -116,7 +116,7 @@ gate("imx_drm_ready", drm_ready >= 1, f"drm_ready={drm_ready}")
 gate("vip_spi_alive", "nacks=0" in vip_last and "hello=true" in vip_last, vip_last or "missing")
 gate("wifi_ofdm_beacon", "basic_rate_set = 0x248" in vifs and "beacon_int = 40" in vifs, vifs)
 gate("wlcore_cam_mode", sleep_auth == "0", f"sleep_auth={sleep_auth}")
-gate("bt_coex_off_during_carplay", bt_coex == "0", f"bt_coex_state={bt_coex}")
+gate("bt_coex_idle_iap2_acl", bt_coex == "1", f"bt_coex_state={bt_coex}")
 
 print("\n=== [2/4] Layered UI & Transition Verification ===")
 # CarPlay -> Home -> Settings (cycle tabs) -> Reverse -> CarPlay

@@ -107,6 +107,8 @@ def extract_glvid_to_mp4(glvid_path: Path, out_dir: Path):
             [
                 ffmpeg_bin,
                 "-y",
+                "-flags2",
+                "+showall",
                 "-r",
                 f"{avg_fps:.3f}",
                 "-f",
@@ -128,7 +130,7 @@ def extract_glvid_to_mp4(glvid_path: Path, out_dir: Path):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        mp4_ok = r.returncode == 0 and mp4_path.exists()
+        mp4_ok = r.returncode == 0 and mp4_path.exists() and mp4_path.stat().st_size > 1024
     frame_times_ms = [round((fr[0] - frames[0][0]) / 1000.0, 2) for fr in frames]
     return {
         "width": w,
@@ -235,16 +237,18 @@ def generate_report(src_dir: Path, out_dir: Path):
         elif t == "touch_raw":
             hops["LVDS touch poll"].append(r.get("poll_us", 0))
             ph = r.get("phase", 1)
-            overlay_events.append({"s": round(rel_s, 4), "k": "T", "ph": ph, "x": r.get("x", 0), "y": r.get("y", 0)})
-            if ph == 0:
+            if cur_gest is None and ph in (0, 1):
+                overlay_events.append({"s": round(rel_s, 4), "k": "T", "ph": 0, "x": r.get("x", 0), "y": r.get("y", 0)})
                 cur_gest = {"start_s": rel_s, "start_ts": ts, "x0": r["x"], "y0": r["y"], "x1": r["x"], "y1": r["y"], "samples": 1, "first_ev_rtt_ms": None, "first_frame_ms": None}
-            elif cur_gest is not None:
-                cur_gest["samples"] += 1
-                cur_gest["x1"], cur_gest["y1"] = r["x"], r["y"]
-                if ph == 2:
-                    cur_gest["dur_ms"] = round((ts - cur_gest["start_ts"]) / 1000.0, 1)
-                    gestures.append(cur_gest)
-                    cur_gest = None
+            else:
+                overlay_events.append({"s": round(rel_s, 4), "k": "T", "ph": ph, "x": r.get("x", 0), "y": r.get("y", 0)})
+                if cur_gest is not None:
+                    cur_gest["samples"] += 1
+                    cur_gest["x1"], cur_gest["y1"] = r["x"], r["y"]
+                    if ph == 2:
+                        cur_gest["dur_ms"] = round((ts - cur_gest["start_ts"]) / 1000.0, 1)
+                        gestures.append(cur_gest)
+                        cur_gest = None
         elif t == "knob_hid":
             overlay_events.append({
                 "s": round(rel_s, 4),

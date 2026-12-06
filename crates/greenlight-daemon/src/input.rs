@@ -148,11 +148,15 @@ pub fn spawn_lvds_touch_thread(
                                 let cx = x.min(SCREEN_W as u16);
                                 let cy = y.min(SCREEN_H as u16);
                                 let edge = down != was_down;
-                                let phase_code = match phase {
-                                    TouchPhase::Down => 0,
-                                    TouchPhase::Move => 1,
-                                    TouchPhase::Up => 2,
-                                    TouchPhase::Cancel => 3,
+                                let phase_code = if down && !was_down {
+                                    0
+                                } else {
+                                    match phase {
+                                        TouchPhase::Down => 0,
+                                        TouchPhase::Move => 1,
+                                        TouchPhase::Up => 2,
+                                        TouchPhase::Cancel => 3,
+                                    }
                                 };
                                 rec.emit(FlightEvent::TouchRaw {
                                     slot,
@@ -294,10 +298,24 @@ pub fn spawn_control_udp_thread(ui_events: Arc<Mutex<VecDeque<UiEvent>>>) {
                 },
                 _ => None,
             };
+            let auto_release_key = match p[0] {
+                "select" => Some(CarKey::CommanderPush),
+                "back" => Some(CarKey::Back),
+                _ => None,
+            };
             if let Some(ev) = ev
                 && let Ok(mut g) = ui_events.lock()
             {
                 g.push_back(ev);
+            }
+            if let Some(key) = auto_release_key {
+                thread::sleep(Duration::from_millis(40));
+                if let Ok(mut g) = ui_events.lock() {
+                    g.push_back(UiEvent::Key {
+                        key,
+                        pressed: false,
+                    });
+                }
             }
         }
     });

@@ -267,6 +267,10 @@ pub fn run_cmu_supervisor() {
         let mut last_presented_view: Option<ActiveView> = None;
         let mut last_key_press: Option<(CarKey, Instant)> = None;
         let mut native_touch_down = false;
+        let mut cp_sel_held = false;
+        let mut cp_back_held = false;
+        let mut cp_dx_held: i8 = 0;
+        let mut cp_dy_held: i8 = 0;
 
         // Zero-copy CODA960 DMABUF overlay state (3-frame VSYNC-paced FIFO — preserves burst motion!)
         let mut dmabuf_stream_live = false;
@@ -470,7 +474,11 @@ pub fn run_cmu_supervisor() {
                             for _ in 0..count {
                                 input::send_carplay_hid(
                                     hid_sock.as_ref(),
-                                    &format!("K 0 0 0 0 0 {step}"),
+                                    &format!(
+                                        "K {} {} 0 {cp_dx_held} {cp_dy_held} {step}",
+                                        i32::from(cp_sel_held),
+                                        i32::from(cp_back_held)
+                                    ),
                                 );
                             }
                         } else {
@@ -533,31 +541,45 @@ pub fn run_cmu_supervisor() {
                             last_key_press = Some((key, Instant::now()));
                         }
                         if key == CarKey::Home && pressed {
+                            if cp_sel_held || cp_back_held || cp_dx_held != 0 || cp_dy_held != 0 {
+                                cp_sel_held = false;
+                                cp_back_held = false;
+                                cp_dx_held = 0;
+                                cp_dy_held = 0;
+                                if carplay_live {
+                                    input::send_carplay_hid(hid_sock.as_ref(), "K 0 0 0 0 0 0");
+                                }
+                            }
                             active_view = ActiveView::Home(HomeTile::ALL[home_idx]);
                             motion.trigger_transition();
                         } else if matches!(active_view, ActiveView::CarPlay) && carplay_live {
-                            let sel = i32::from(key == CarKey::CommanderPush && pressed);
-                            let back = i32::from(key == CarKey::Back && pressed);
-                            let dx = if key == CarKey::CommanderLeft && pressed {
-                                -1
-                            } else if key == CarKey::CommanderRight && pressed {
-                                1
-                            } else {
-                                0
-                            };
-                            let dy = if key == CarKey::CommanderUp && pressed {
-                                -1
-                            } else if key == CarKey::CommanderDown && pressed {
-                                1
-                            } else {
-                                0
-                            };
-                            input::send_carplay_hid(
-                                hid_sock.as_ref(),
-                                &format!("K {sel} {back} 0 {dx} {dy} 0"),
-                            );
-                            if pressed && (sel != 0 || back != 0 || dx != 0 || dy != 0) {
-                                input::send_carplay_hid(hid_sock.as_ref(), "K 0 0 0 0 0 0");
+                            let mut changed = true;
+                            match key {
+                                CarKey::CommanderPush => cp_sel_held = pressed,
+                                CarKey::Back => cp_back_held = pressed,
+                                CarKey::CommanderLeft => {
+                                    cp_dx_held = if pressed { -127 } else { 0 };
+                                }
+                                CarKey::CommanderRight => {
+                                    cp_dx_held = if pressed { 127 } else { 0 };
+                                }
+                                CarKey::CommanderUp => {
+                                    cp_dy_held = if pressed { -127 } else { 0 };
+                                }
+                                CarKey::CommanderDown => {
+                                    cp_dy_held = if pressed { 127 } else { 0 };
+                                }
+                                _ => changed = false,
+                            }
+                            if changed {
+                                input::send_carplay_hid(
+                                    hid_sock.as_ref(),
+                                    &format!(
+                                        "K {} {} 0 {cp_dx_held} {cp_dy_held} 0",
+                                        i32::from(cp_sel_held),
+                                        i32::from(cp_back_held)
+                                    ),
+                                );
                             }
                         } else if pressed {
                             match key {

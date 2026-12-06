@@ -44,7 +44,7 @@ mod linux_daemon {
     const MAX_RING_EVENTS: usize = 16_000;
     const SESSIONS_QUOTA_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB rolling drive sessions
     const INCIDENTS_QUOTA_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB pinned incidents
-    const AUTO_COOLDOWN_SECS: u64 = 15;
+    const AUTO_COOLDOWN_SECS: u64 = 60;
     const POST_TRIGGER_SECS: u64 = 4;
 
     static STOP_FLAG: AtomicBool = AtomicBool::new(false);
