@@ -2915,6 +2915,7 @@ fn linux_kexec_load_module_pins_cpu0_offlines_secondary_and_rolls_back_on_error(
 
     let mut plat = LinuxPlatform::new(PlatformConfig {
         cpu_sysfs_dir: sysfs.path().to_path_buf(),
+        proc_dir: sysfs.path().join("empty-proc"),
         ..PlatformConfig::default()
     });
     let dummy_path = sysfs.path().join("dummy.ko");
@@ -2948,4 +2949,150 @@ fn linux_kexec_load_module_pins_cpu0_offlines_secondary_and_rolls_back_on_error(
         let a = unsafe { libc::CPU_ISSET(cpu, &after_set) };
         assert_eq!(a, b, "CPU {cpu} affinity bit must be restored after kexec failure");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn pu_client_quiesce_guard_stops_galcore_and_vpu_clients_and_resumes_on_drop() {
+    use greenlight_boot::platform::{
+        ProcessQuiesceOps, PuClientQuiesceGuard, discover_pu_client_pids,
+        is_pid_fully_stopped_or_gone, is_pu_device_path, parse_proc_stat_state,
+    };
+    use std::cell::RefCell;
+    use std::os::unix::fs::symlink;
+    use std::rc::Rc;
+
+    // 1. Device path matcher accepts ONLY i.MX6 PU-domain devices (never fb0/spi/vim_app).
+    assert!(is_pu_device_path("/dev/galcore"));
+    assert!(is_pu_device_path("/dev/galcore0"));
+    assert!(is_pu_device_path("/dev/graphics/galcore"));
+    assert!(is_pu_device_path("/dev/mxc_vpu"));
+    assert!(is_pu_device_path("/dev/mxc_vpu (deleted)"));
+    assert!(!is_pu_device_path("/dev/galcore_fake"));
+    assert!(!is_pu_device_path("/dev/fb0"));
+    assert!(!is_pu_device_path("/dev/mxc_ipu"));
+    assert!(!is_pu_device_path("/dev/spidev0.0"));
+    assert!(!is_pu_device_path("/usr/lib/libGAL.so"));
+
+    // 2. /proc/<pid>/stat parser handles spaces and nested parentheses inside comm safely.
+    assert_eq!(parse_proc_stat_state("304 (jciNativegui) S 1 304 304 0 -1"), Some('S'));
+    assert_eq!(
+        parse_proc_stat_state("713 (opera (render) proc) R 1 713 713"),
+        Some('R')
+    );
+    assert_eq!(parse_proc_stat_state("900 (tranlogo) T 1 900"), Some('T'));
+    assert_eq!(parse_proc_stat_state("malformed"), None);
+
+    // 3. Mock /proc tree with diverse processes:
+    //    - pid 1 (init) holding /dev/galcore -> MUST NEVER be stopped!
+    //    - pid 50 (self) holding /dev/galcore -> excluded!
+    //    - pid 114 (vim_app) holding /dev/spidev0.0 -> MUST NEVER be stopped (DO_WDI)!
+    //    - pid 304 (jciNativegui) holding /dev/galcore -> MUST be stopped & resumed!
+    //    - pid 410 (already_stopped) in 'T' state holding /dev/galcore -> skipped!
+    //    - pid 520 (vpu_client) with /dev/mxc_vpu only in maps -> MUST be stopped & resumed!
+    //    - pid 600 (exiting_race) returns ESRCH on sigstop -> ignored, not in rollback!
+    let proc = TempDir::new("mock-proc-pu-quiesce");
+    let make_proc = |pid: u32, name: &str, state: char, fd_target: Option<&str>, maps: Option<&str>| {
+        let pdir = proc.path().join(pid.to_string());
+        fs::create_dir_all(pdir.join("fd")).unwrap();
+        fs::create_dir_all(pdir.join("task").join(pid.to_string())).unwrap();
+        let stat_line = format!("{pid} ({name}) {state} 1 {pid} {pid} 0 -1\n");
+        fs::write(pdir.join("stat"), &stat_line).unwrap();
+        fs::write(pdir.join("task").join(pid.to_string()).join("stat"), &stat_line).unwrap();
+        if let Some(target) = fd_target {
+            symlink(target, pdir.join("fd/3")).unwrap();
+        }
+        if let Some(m) = maps {
+            fs::write(pdir.join("maps"), m).unwrap();
+        }
+    };
+
+    make_proc(1, "init_cmu", 'S', Some("/dev/galcore"), None);
+    make_proc(50, "greenlight-boot", 'R', Some("/dev/galcore"), None);
+    make_proc(114, "vim_app", 'S', Some("/dev/spidev0.0"), None);
+    make_proc(304, "jciNativegui", 'R', Some("/dev/galcore"), None);
+    make_proc(410, "paused_ui", 'T', Some("/dev/galcore"), None);
+    make_proc(
+        520,
+        "vpu_dec",
+        'S',
+        Some("/dev/null"),
+        Some("70000000-70010000 rw-s 00000000 00:05 42                  /dev/mxc_vpu (deleted)\n"),
+    );
+    make_proc(600, "racy_logo", 'R', Some("/dev/graphics/galcore"), None);
+
+    assert_eq!(discover_pu_client_pids(proc.path(), &[50]), vec![304, 520, 600]);
+    assert!(!is_pid_fully_stopped_or_gone(proc.path(), 304));
+    assert!(is_pid_fully_stopped_or_gone(proc.path(), 410));
+
+    #[derive(Default)]
+    struct MockProcState {
+        stopped: Vec<u32>,
+        continued: Vec<u32>,
+        slept_ms: Vec<u64>,
+    }
+    struct MockProcOps {
+        proc_dir: PathBuf,
+        state: Rc<RefCell<MockProcState>>,
+    }
+    impl ProcessQuiesceOps for MockProcOps {
+        fn sigstop(&mut self, pid: u32) -> std::io::Result<bool> {
+            if pid == 600 {
+                // Simulate process exiting (ESRCH) right before SIGSTOP delivery.
+                return Ok(false);
+            }
+            self.state.borrow_mut().stopped.push(pid);
+            // Transition mock /proc/<pid>/stat + task/<pid>/stat into 'T' state.
+            let pdir = self.proc_dir.join(pid.to_string());
+            let stat_line = format!("{pid} (stopped) T 1 {pid} {pid} 0 -1\n");
+            let _ = fs::write(pdir.join("stat"), &stat_line);
+            let _ = fs::write(pdir.join("task").join(pid.to_string()).join("stat"), &stat_line);
+            Ok(true)
+        }
+        fn sigcont(&mut self, pid: u32) {
+            self.state.borrow_mut().continued.push(pid);
+        }
+        fn sleep_ms(&mut self, ms: u64) {
+            self.state.borrow_mut().slept_ms.push(ms);
+        }
+    }
+
+    let state = Rc::new(RefCell::new(MockProcState::default()));
+    {
+        let guard = PuClientQuiesceGuard::quiesce(
+            proc.path(),
+            &[50],
+            MockProcOps {
+                proc_dir: proc.path().to_path_buf(),
+                state: Rc::clone(&state),
+            },
+        );
+        assert_eq!(guard.stopped_pids(), &[304, 520]);
+        assert!(is_pid_fully_stopped_or_gone(proc.path(), 304));
+        assert!(is_pid_fully_stopped_or_gone(proc.path(), 520));
+        // Confirm drain sleep occurred once when PU clients were stopped.
+        assert_eq!(state.borrow().slept_ms, vec![150]);
+        assert!(state.borrow().continued.is_empty());
+    }
+    // On Drop: resumed in reverse order, never touched pid 1, 50, 114, 410, or 600!
+    assert_eq!(state.borrow().stopped, vec![304, 520]);
+    assert_eq!(state.borrow().continued, vec![520, 304]);
+
+    // 4. Fast path when NO PU clients exist: 0 signals, 0 ms sleep!
+    let empty_proc = TempDir::new("mock-proc-empty");
+    let empty_state = Rc::new(RefCell::new(MockProcState::default()));
+    {
+        let guard = PuClientQuiesceGuard::quiesce(
+            empty_proc.path(),
+            &[50],
+            MockProcOps {
+                proc_dir: empty_proc.path().to_path_buf(),
+                state: Rc::clone(&empty_state),
+            },
+        );
+        assert!(guard.stopped_pids().is_empty());
+    }
+    assert!(empty_state.borrow().stopped.is_empty());
+    assert!(empty_state.borrow().continued.is_empty());
+    assert!(empty_state.borrow().slept_ms.is_empty());
 }

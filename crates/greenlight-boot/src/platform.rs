@@ -197,6 +197,10 @@ pub struct PlatformConfig {
     /// prior to `SYS_init_module` so secondary cores exit Cortex-A9 SCU coherency cleanly before
     /// `oc_kexec_jump.ko` asserts `SRC_SCR.CORE1_ENABLE = 0`.
     pub cpu_sysfs_dir: PathBuf,
+    /// Procfs root scanned prior to `SYS_init_module` to `SIGSTOP` + drain active PU-domain
+    /// (`/dev/galcore`, `/dev/graphics/galcore`, `/dev/mxc_vpu`) userspace clients so GC2000/VPU
+    /// AXI bursts drain idle before `oc_kexec_jump.ko` asserts PU reset & GPC power-gate.
+    pub proc_dir: PathBuf,
 }
 
 impl Default for PlatformConfig {
@@ -223,6 +227,7 @@ impl Default for PlatformConfig {
             dev_mem_path: PathBuf::from("/dev/mem"),
             dev_mem_phys_offset: PHYS_TRAMP,
             cpu_sysfs_dir: PathBuf::from("/sys/devices/system/cpu"),
+            proc_dir: PathBuf::from("/proc"),
         }
     }
 }
@@ -798,6 +803,290 @@ impl Drop for SecondaryCpuOfflineGuard {
     fn drop(&mut self) {
         for path in self.offlined_paths.drain(..).rev() {
             let _ = write_sysfs_cpu_online(&path, true);
+        }
+    }
+}
+
+/// Return `true` if a `/proc/<pid>/fd/*` symlink target refers to an i.MX6 PU-domain device
+/// (Vivante GPU `/dev/galcore*` or CODA960 VPU `/dev/mxc_vpu*`).
+///
+/// Never matches display/VIP/watchdog devices (`/dev/fb*`, `/dev/spidev*`, `/dev/cmu_io`, etc.)
+/// so `lvds_service` and `vim_app` (`DO_WDI`) continue uninterrupted.
+pub fn is_pu_device_path(target: &str) -> bool {
+    let clean = target.strip_suffix(" (deleted)").unwrap_or(target);
+    clean == "/dev/galcore"
+        || clean == "/dev/graphics/galcore"
+        || clean == "/dev/mxc_vpu"
+        || clean
+            .strip_prefix("/dev/galcore")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        || clean
+            .strip_prefix("/dev/mxc_vpu")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Parse the single-character Linux process state from `/proc/<pid>/stat` (e.g. `'R'`, `'S'`,
+/// `'D'`, `'T'`, `'t'`, `'Z'`). Uses the last `')'` so process names containing spaces or
+/// parentheses are parsed unambiguously.
+pub fn parse_proc_stat_state(raw: &str) -> Option<char> {
+    let close_paren = raw.rfind(')')?;
+    raw[close_paren + 1..].trim_start().chars().next()
+}
+
+/// Read whether every thread of `pid` under `proc_dir` is already stopped (`'T'`/`'t'`) or exited.
+/// Returns `Ok(true)` if the process is gone or all threads are stopped, `Ok(false)` if any thread
+/// is still runnable/sleeping/in-syscall (`'R'`/`'S'`/`'D'`).
+pub fn is_pid_fully_stopped_or_gone(proc_dir: &Path, pid: u32) -> bool {
+    let pid_dir = proc_dir.join(pid.to_string());
+    if !pid_dir.exists() {
+        return true;
+    }
+    let task_dir = pid_dir.join("task");
+    if let Ok(tasks) = fs::read_dir(&task_dir) {
+        let mut saw_task = false;
+        for entry in tasks.flatten() {
+            saw_task = true;
+            let stat_path = entry.path().join("stat");
+            if let Ok(raw) = read_bounded_to_string(&stat_path, 4096)
+                && let Some(st) = parse_proc_stat_state(&raw)
+                && !matches!(st, 'T' | 't' | 'Z' | 'X')
+            {
+                return false;
+            }
+        }
+        if saw_task {
+            return true;
+        }
+    }
+    match read_bounded_to_string(&pid_dir.join("stat"), 4096) {
+        Ok(raw) => match parse_proc_stat_state(&raw) {
+            Some(st) => matches!(st, 'T' | 't' | 'Z' | 'X'),
+            None => false,
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Extract the optional pathname column from a Linux `/proc/<pid>/maps` line
+/// (`addr perms offset dev inode    pathname...`), resilient to arbitrary column padding
+/// while preserving trailing `" (deleted)"` markers.
+fn proc_maps_pathname(line: &str) -> Option<&str> {
+    let mut s = line.trim_start();
+    for _ in 0..5 {
+        let end = s.find(char::is_whitespace)?;
+        s = s[end..].trim_start();
+    }
+    let path = s.trim_end();
+    (!path.is_empty()).then_some(path)
+}
+
+/// Return `true` if `pid_dir` (`/proc/<pid>`) currently references a PU-domain device via either
+/// an open `/proc/<pid>/fd/*` descriptor or a `/proc/<pid>/maps` mapping.
+fn pid_dir_holds_pu_device(pid_dir: &Path) -> bool {
+    if let Ok(fds) = fs::read_dir(pid_dir.join("fd")) {
+        for fd_entry in fds.flatten() {
+            if let Ok(target) = fs::read_link(fd_entry.path())
+                && let Some(target_str) = target.to_str()
+                && is_pu_device_path(target_str)
+            {
+                return true;
+            }
+        }
+    }
+    if let Ok(maps) = read_bounded_to_string(&pid_dir.join("maps"), 256 * 1024) {
+        for line in maps.lines() {
+            if let Some(pathname) = proc_maps_pathname(line)
+                && is_pu_device_path(pathname)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Discover all live userspace PIDs (`pid > 1`, not in `exclude_pids`, not already stopped/zombie)
+/// under `proc_dir` holding an open fd or mapping to a PU-domain device (`/dev/galcore*` or `/dev/mxc_vpu*`).
+pub fn discover_pu_client_pids(proc_dir: &Path, exclude_pids: &[u32]) -> Vec<u32> {
+    let Ok(entries) = fs::read_dir(proc_dir) else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 || exclude_pids.contains(&pid) {
+            continue;
+        }
+        // Skip processes already stopped/zombie so we never spuriously SIGCONT them on rollback.
+        let pid_dir = entry.path();
+        if let Ok(raw_stat) = read_bounded_to_string(&pid_dir.join("stat"), 4096)
+            && let Some(st) = parse_proc_stat_state(&raw_stat)
+            && matches!(st, 'T' | 't' | 'Z' | 'X')
+        {
+            continue;
+        }
+        if pid_dir_holds_pu_device(&pid_dir) {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids
+}
+
+/// Signal/sleep abstraction for [`PuClientQuiesceGuard`] (enables deterministic host testing
+/// without signaling arbitrary OS processes).
+pub trait ProcessQuiesceOps {
+    /// Send `SIGSTOP` to `pid`; returns `Ok(true)` if delivered, `Ok(false)` if process exited (`ESRCH`).
+    fn sigstop(&mut self, pid: u32) -> io::Result<bool>;
+    /// Send `SIGCONT` to `pid` (best-effort rollback).
+    fn sigcont(&mut self, pid: u32);
+    /// Sleep for `ms` milliseconds.
+    fn sleep_ms(&mut self, ms: u64);
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxProcessQuiesceOps;
+
+#[cfg(target_os = "linux")]
+impl ProcessQuiesceOps for LinuxProcessQuiesceOps {
+    fn sigstop(&mut self, pid: u32) -> io::Result<bool> {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return Ok(false);
+        };
+        if raw_pid <= 1 {
+            return Ok(false);
+        }
+        let rc = unsafe { libc::kill(raw_pid, libc::SIGSTOP) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
+        }
+        Err(err)
+    }
+
+    fn sigcont(&mut self, pid: u32) {
+        if let Ok(raw_pid) = libc::pid_t::try_from(pid)
+            && raw_pid > 1
+        {
+            unsafe {
+                let _ = libc::kill(raw_pid, libc::SIGCONT);
+            }
+        }
+    }
+
+    fn sleep_ms(&mut self, ms: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
+/// RAII guard that pauses active userspace Vivante GC2000/GC320/GC355 (`/dev/galcore`) and
+/// CODA960 VPU (`/dev/mxc_vpu`) clients via `SIGSTOP` and waits for in-flight AXI GPU/VPU bursts
+/// to drain idle BEFORE `oc_kexec_jump.ko` asserts `SRC_SCR.pu_rst` + `GPC_CNTR.gpu_vpu_pdn_req`!
+///
+/// Asserting i.MX6Q PU reset / GPC power-gate mid-GC2000 AXI burst deadlocks the NIC-301 AXI
+/// interconnect permanently between breadcrumbs `'P'` and `'Q'`. On any kexec error rollback,
+/// `Drop` sends `SIGCONT` to every process we paused (that is still in stopped `'T'` state) so
+/// stock Mazda Connect UI resumes cleanly.
+pub struct PuClientQuiesceGuard<O: ProcessQuiesceOps> {
+    proc_dir: PathBuf,
+    stopped_pids: Vec<u32>,
+    ops: O,
+}
+
+impl<O: ProcessQuiesceOps> PuClientQuiesceGuard<O> {
+    const STOP_WAIT_POLL_MS: u64 = 5;
+    const STOP_WAIT_MAX_POLLS: usize = 30; // up to 150 ms for threads to exit ioctl -> T state
+    const HW_DRAIN_MS: u64 = 150; // allow in-flight GC2000/VPU command buffers to finish idle
+    const MAX_SCAN_PASSES: usize = 2;
+
+    /// Discover, `SIGSTOP`, and drain all active PU-domain clients under `proc_dir`.
+    pub fn quiesce(proc_dir: &Path, exclude_pids: &[u32], mut ops: O) -> Self {
+        let mut stopped_pids: Vec<u32> = Vec::new();
+
+        for _pass in 0..Self::MAX_SCAN_PASSES {
+            let candidates = discover_pu_client_pids(proc_dir, exclude_pids);
+            let mut newly_stopped = Vec::new();
+            for pid in candidates {
+                if stopped_pids.contains(&pid) {
+                    continue;
+                }
+                match ops.sigstop(pid) {
+                    Ok(true) => {
+                        stopped_pids.push(pid);
+                        newly_stopped.push(pid);
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "WARN: kexec_load_module: failed SIGSTOP on PU client pid {pid}: {e}"
+                        );
+                    }
+                }
+            }
+            if newly_stopped.is_empty() {
+                break;
+            }
+            // Wait until every newly signaled process reaches stopped ('T') state across all
+            // threads so no thread remains mid-ioctl(/dev/galcore) submitting a new GPU command.
+            for _ in 0..Self::STOP_WAIT_MAX_POLLS {
+                if newly_stopped
+                    .iter()
+                    .all(|&pid| is_pid_fully_stopped_or_gone(proc_dir, pid))
+                {
+                    break;
+                }
+                ops.sleep_ms(Self::STOP_WAIT_POLL_MS);
+            }
+            // Let any already-queued GC2000/GC320/VPU hardware command buffer drain 100% idle.
+            ops.sleep_ms(Self::HW_DRAIN_MS);
+        }
+
+        Self {
+            proc_dir: proc_dir.to_path_buf(),
+            stopped_pids,
+            ops,
+        }
+    }
+
+    pub fn stopped_pids(&self) -> &[u32] {
+        &self.stopped_pids
+    }
+
+    pub fn ops(&self) -> &O {
+        &self.ops
+    }
+}
+
+impl<O: ProcessQuiesceOps> Drop for PuClientQuiesceGuard<O> {
+    fn drop(&mut self) {
+        for pid in self.stopped_pids.drain(..).rev() {
+            // Only send SIGCONT if the PID still exists AND is either in stopped ('T'/'t') state
+            // or still holds a PU device fd/mapping (guards against signaling an unrelated reused
+            // PID while still resuming a client transiently in 'D' state at drop time).
+            let pid_dir = self.proc_dir.join(pid.to_string());
+            let still_ours = match read_bounded_to_string(&pid_dir.join("stat"), 4096) {
+                Ok(raw) => {
+                    matches!(parse_proc_stat_state(&raw), Some('T' | 't'))
+                        || pid_dir_holds_pu_device(&pid_dir)
+                }
+                Err(_) => false,
+            };
+            if still_ours {
+                self.ops.sigcont(pid);
+            }
         }
     }
 }
@@ -1437,18 +1726,30 @@ impl ChainloadPlatform for LinuxPlatform {
             PlatformError::KexecFailed("module_params contains interior NUL".to_string())
         })?;
 
-        // 1. Pin this thread strictly to CPU 0 BEFORE offlining secondary CPUs or invoking
-        //    SYS_init_module(oc_kexec_jump.ko). Declared BEFORE `_cpu_offline_guard` so on any
-        //    error rollback Rust drops `_cpu_offline_guard` first (re-onlining cpu1..N) and
-        //    restores the original multi-CPU affinity mask second!
+        // 1. Pause & drain active userspace Vivante GC2000/GC320/GC355 (/dev/galcore*) and
+        //    CODA960 VPU (/dev/mxc_vpu*) clients BEFORE offlining secondary CPUs or invoking
+        //    SYS_init_module(oc_kexec_jump.ko) so all in-flight GPU/VPU AXI bursts finish idle
+        //    before oc_kexec_jump.ko asserts SRC_SCR.pu_rst + GPC_CNTR.gpu_vpu_pdn_req ('P'->'Q')!
+        //    Declared FIRST so on any error rollback Rust drops guards in exact reverse order:
+        //      (a) `_cpu_offline_guard` re-onlines cpu[N..1]
+        //      (b) `_cpu0_guard` restores original multi-CPU affinity
+        //      (c) `_pu_quiesce_guard` sends SIGCONT so stock Mazda UI resumes cleanly!
+        let self_pid = std::process::id();
+        let parent_pid = u32::try_from(unsafe { libc::getppid() }).unwrap_or(0);
+        let exclude_pids = [self_pid, parent_pid];
+        let _pu_quiesce_guard =
+            PuClientQuiesceGuard::quiesce(&self.cfg.proc_dir, &exclude_pids, LinuxProcessQuiesceOps);
+
+        // 2. Pin this thread strictly to CPU 0 BEFORE offlining secondary CPUs or invoking
+        //    SYS_init_module(oc_kexec_jump.ko).
         let _cpu0_guard = Cpu0AffinityGuard::pin_current_thread_to_cpu0()?;
 
-        // 2. Cleanly offline secondary CPUs (/sys/devices/system/cpu/cpu[1..N]/online <- 0) so
+        // 3. Cleanly offline secondary CPUs (/sys/devices/system/cpu/cpu[1..N]/online <- 0) so
         //    stock Linux 3.0.35 runs imx_cpu_die() (L1 clean+invalidate, ACTLR.SMP=0, SCU
         //    coherency exit, WFI) BEFORE oc_kexec_jump.ko clears SRC_SCR.CORE1_ENABLE!
         let _cpu_offline_guard = SecondaryCpuOfflineGuard::offline_all(&self.cfg.cpu_sysfs_dir)?;
 
-        // 3. Use SYS_init_module (ARM EABI #128), NOT SYS_finit_module (added in Linux 3.8),
+        // 4. Use SYS_init_module (ARM EABI #128), NOT SYS_finit_module (added in Linux 3.8),
         //    for full compatibility with stock Mazda Connect Linux 3.0.35!
         //    Note: Mazda Gen-1 v1 `oc_kexec.ko` embeds `zImage+dtb` via `.incbin` and reads
         //    bootargs from DTB `chosen/bootargs`; `req.module_params` forwards any CLI overrides.
