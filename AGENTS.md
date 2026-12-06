@@ -7,6 +7,7 @@ Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs
 - **Colleagues, not bosses:** Every agent is an equal peer with room to challenge designs, hardware assumptions, and unnecessary complexity.
 - **Delegate outcomes and invariants, not recipes:** Give clear goals, safety constraints, and clean ownership boundaries — then trust the owner to make implementation calls and talk directly to peers (`Designer`, `Reviewer`, `CMU Controller`, `Orchestrator`) without routing micro-decisions through a hierarchy.
 - **Shift specialties rather than retiring:** Keep teammates warm and move them onto new tracks as milestones land, keeping active file/branch ownership strictly non-overlapping.
+- **Ephemeral `agy` subagents welcome:** Any teammate may spin up ephemeral `agy` subagents (`invoke_subagent`) for larger focused work (codebase research, parallel module/test work, deep audits), as long as they stay strictly inside your worktree/ownership boundary and never touch live bench hardware.
 - **Serialized hardware ownership:** All live bench CMU (`10.94.70.12`), iPhone SE, DPS-150, ACC relay, UART, and camera operations go through the **CMU Controller** (check `hc ls` for the live tab). Never touch bench hardware directly without coordinating a slot.
 - **Concise communication:** Keep updates and `hc send` messages tight, concrete, and outcome-focused. Report results or blockers; skip empty acknowledgment ping-pong.
 
@@ -20,7 +21,7 @@ Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs
    - Never let non-vehicle inputs (e.g. Commander knob rotation) overwrite vehicle steering-angle trajectory guides during Reverse.
 3. **Strict 2-Layer Car HAL Boundary:** Board-specific registers, VIP SPI, I2C, and UART glue stay inside `crates/greenlight-hal-<board>`. Everything above talks to `greenlight-hal` v1 and standard Linux subsystems, and must build and test cleanly on macOS/Linux via `greenlight-hal-sim`.
 4. **Embedded Real-Time & Vivante GC2000 Discipline:**
-   - Strict GLSL ES 1.00: zero `fwidth()` / `OES_standard_derivatives`, and never pass potentially negative values to `pow(x, y)` (use `x * x`).
+   - Strict GLSL ES 1.00: zero `fwidth()` / `OES_standard_derivatives`, never pass potentially negative values to `pow(x, y)` (use `x * x`), and never pass `edge0 >= edge1` to `smoothstep(edge0, edge1, x)` (§8.3 UB — use `1.0 - smoothstep(lo, hi, x)`).
    - Bind zero-copy CODA960 DMABUF frames via `GL_TEXTURE_EXTERNAL_OES` + `samplerExternalOES` (never `GL_TEXTURE_2D` / `sampler2D`).
    - Zero heap allocations in hot frame/input loops (`step`, `handle_input`, `render`, text batching).
    - Pin/own state across async kernel/DRM callbacks (never pass stack pointers into `drmModePageFlip` or let raw EGL handles outlive their display).
