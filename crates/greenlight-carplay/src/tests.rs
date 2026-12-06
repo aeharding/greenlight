@@ -1,5 +1,6 @@
 //! Exhaustive unit tests for `greenlight-carplay` (`modes`, `ipc`, `location`).
 
+use crate::hid::*;
 use crate::ipc::*;
 use crate::location::*;
 use crate::modes::*;
@@ -771,6 +772,7 @@ fn iap2_location_binary_framing_and_deterministic_bench_feed() {
         gpgga: true,
         gprmc: true,
         gpvtg: false,
+        gphdt: true,
     };
     let start_frame = encode_iap2_start_location(req_mask);
     assert_eq!(&start_frame[0..2], &[0x40, 0x40]);
@@ -780,15 +782,18 @@ fn iap2_location_binary_framing_and_deterministic_bench_feed() {
     );
     assert_eq!(decode_iap2_start_location(&start_frame).unwrap(), req_mask);
 
-    // LocationInformation (0xFFFB) binary framing roundtrip with NMEA sentences
+    // LocationInformation (0xFFFB) binary framing roundtrip with NUL-terminated UTF-8 NMEA sentences
     let sentences = encode_nmea_bundle(&f1, req_mask);
-    assert_eq!(sentences.len(), 2);
+    assert_eq!(sentences.len(), 3);
     let loc_frame = encode_iap2_location_information(&sentences).unwrap();
     assert_eq!(&loc_frame[0..2], &[0x40, 0x40]);
     assert_eq!(
         u16::from_be_bytes([loc_frame[4], loc_frame[5]]),
         IAP2_MSG_LOCATION_INFORMATION
     );
+    // Verify NUL termination byte inside first TLV param payload
+    let first_plen = u16::from_be_bytes([loc_frame[6], loc_frame[7]]) as usize;
+    assert_eq!(loc_frame[6 + first_plen - 1], 0x00);
     let decoded = decode_iap2_location_information(&loc_frame).unwrap();
     assert_eq!(decoded, sentences);
     for s in &decoded {
@@ -961,4 +966,132 @@ fn png_validator_handles_multi_chunk_png_with_idat() {
     let asset = OemIconAsset::from_png_bytes(png, Some(180), true, None).unwrap();
     assert_eq!(asset.width_px, 180);
     assert_eq!(asset.height_px, 180);
+}
+
+#[test]
+fn hid_descriptors_byte_alignment_and_mixed_touch_knob_focus_issue_12() {
+    // Both clean-room Commander descriptors MUST be exactly 4-byte aligned (32 input bits)
+    assert_eq!(
+        validate_hid_descriptor_byte_aligned(&CommanderKnobProfile::MazdaFull.hid_descriptor()),
+        Ok(4)
+    );
+    assert_eq!(
+        validate_hid_descriptor_byte_aligned(&CommanderKnobProfile::AppleSpecDial.hid_descriptor()),
+        Ok(4)
+    );
+
+    // Verify validator catches the 9-bit non-byte-aligned Report Count(3) bug (like KnobBasicReport)
+    let mut bad_desc = CommanderKnobProfile::MazdaFull.hid_descriptor();
+    // Corrupt Consumer Report Count (offset 28: 0x95, 0x02 -> 0x95, 0x03 => 33 bits!)
+    assert_eq!(bad_desc[28], 0x95);
+    assert_eq!(bad_desc[29], 0x02);
+    bad_desc[29] = 0x03;
+    assert_eq!(
+        validate_hid_descriptor_byte_aligned(&bad_desc),
+        Err(HidDescriptorError::NotByteAligned {
+            total_input_bits: 33
+        })
+    );
+
+    // PrimaryInputDevice & HidInputMode wire code roundtrips
+    assert_eq!(PrimaryInputDevice::default(), PrimaryInputDevice::Knob);
+    assert_eq!(PrimaryInputDevice::from_u8(3), Some(PrimaryInputDevice::Knob));
+    assert_eq!(HidInputMode::from_u8(2), Some(HidInputMode::Scrolling));
+
+    // MixedInputFocusTracker: full +-127 deflection, held button preservation, stale D-pad clear on rotate, neutral reset
+    let mut tracker = MixedInputFocusTracker::default();
+    assert_eq!(tracker.primary_input(), PrimaryInputDevice::Knob);
+
+    let left_down = tracker
+        .on_commander_key(CarKey::CommanderLeft, true)
+        .expect("dpad left down");
+    assert_eq!(left_down.dpad_x, -127);
+    assert_eq!(left_down.to_legacy_udp_line(), "K 0 0 0 -127 0 0");
+
+    // Duplicate down is suppressed
+    assert_eq!(tracker.on_commander_key(CarKey::CommanderLeft, true), None);
+
+    // Holding Select while rotating clears stale D-pad X/Y and preserves Select bit
+    tracker.on_commander_key(CarKey::CommanderPush, true);
+    let ticks = tracker.on_commander_rotate(2);
+    assert_eq!(ticks.len(), 2);
+    assert!(ticks[0].select);
+    assert_eq!(ticks[0].dpad_x, 0);
+    assert_eq!(ticks[0].dpad_y, 0);
+    assert_eq!(ticks[0].rotary, 1);
+    assert_eq!(ticks[0].to_bytes(), [0x01, 0x00, 0x00, 0x01]);
+
+    // Touch switches active source to Touch; HidSetInputMode tracks Scrolling mode
+    tracker.on_touch(true, 1_000);
+    assert_eq!(tracker.active_source(), ActiveInputSource::Touch);
+    assert!(tracker.recently_touched(1_050, 200));
+    tracker.on_touch(false, 1_050);
+    tracker.on_hid_set_input_mode(HidInputMode::Scrolling);
+    assert_eq!(tracker.knob_input_mode(), HidInputMode::Scrolling);
+
+    // Resetting held state (e.g. Reverse / screen switch) emits neutral K 0 0 0 0 0 0 once
+    let reset = tracker.reset_held_state().expect("must release held Select");
+    assert!(reset.is_neutral());
+    assert_eq!(reset.to_legacy_udp_line(), "K 0 0 0 0 0 0");
+    assert_eq!(tracker.reset_held_state(), None);
+
+    // AppleSpecDial profile uses zero-deadzone +-1 D-pad
+    let mut dial_tracker = MixedInputFocusTracker::new(
+        CommanderKnobProfile::AppleSpecDial,
+        PrimaryInputDevice::Knob,
+    );
+    let up = dial_tracker
+        .on_commander_key(CarKey::CommanderUp, true)
+        .unwrap();
+    assert_eq!(up.dpad_y, -1);
+}
+
+#[test]
+fn iap2_gphdt_min_interval_and_new_ipc_events() {
+    let fix = BenchLocationFeed::madison_bench(1_796_495_445_000).next_fix(0);
+    let hdt = encode_gphdt(&fix);
+    assert!(verify_nmea_sentence(&hdt));
+    assert!(hdt.starts_with("$GPHDT,0.0,T*"));
+
+    // StartLocationInformation with GPGGA + GPHDT + 1000ms GPGGA min-interval param (32769)
+    let mut frame = vec![
+        0x40, 0x40, 0x00, 0x16, // 22 bytes total
+        0xFF, 0xFA, // StartLocationInformation
+        0x00, 0x04, 0x00, 0x01, // Param 1: GPGGA
+        0x00, 0x04, 0x00, 0x07, // Param 7: GPHDT
+        0x00, 0x08, 0x80, 0x01, 0x00, 0x00, 0x03, 0xE8, // Param 32769: 1000ms
+    ];
+    let total = frame.len() as u16;
+    frame[2..4].copy_from_slice(&total.to_be_bytes());
+    let req = decode_iap2_start_location_request(&frame).unwrap();
+    assert!(req.mask.gpgga);
+    assert!(!req.mask.gprmc);
+    assert!(req.mask.gphdt);
+    assert_eq!(req.min_interval_ms, Some(1000));
+
+    let cfg = Iap2LocationComponentConfig::default();
+    assert_eq!(cfg.component_id, 4001);
+    assert_eq!(
+        Iap2LocationComponentConfig::sent_message_ids(),
+        &[IAP2_MSG_LOCATION_INFORMATION]
+    );
+
+    // ContinuityEvent HidSetInputMode & DisableBluetooth NDJSON roundtrip
+    let ev1 = ContinuityEnvelope::event(
+        500,
+        ContinuityEvent::HidSetInputMode {
+            uuid: "knob-uuid".into(),
+            mode: HidInputMode::Scrolling,
+        },
+    );
+    let ev2 = ContinuityEnvelope::event(
+        501,
+        ContinuityEvent::DisableBluetooth {
+            device_id: "0C:D9:C1:8D:89:37".into(),
+        },
+    );
+    for ev in [ev1, ev2] {
+        let line = ev.to_ndjson_line().unwrap();
+        assert_eq!(ContinuityEnvelope::from_ndjson_line(&line).unwrap(), ev);
+    }
 }

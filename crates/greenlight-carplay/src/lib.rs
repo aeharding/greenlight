@@ -17,6 +17,7 @@
 //!   and Apple iAP2 `LocationInformation` binary framing + deterministic bench mock
 //!   GNSS feed to suppress indoor iOS `locationd` Wi-Fi scans.
 
+pub mod hid;
 pub mod ipc;
 pub mod location;
 pub mod modes;
@@ -24,6 +25,11 @@ pub mod modes;
 #[cfg(test)]
 mod tests;
 
+pub use hid::{
+    validate_hid_descriptor_byte_aligned, ActiveInputSource, CommanderHidReport,
+    CommanderKnobProfile, HidDescriptorError, HidInputMode, MixedInputFocusTracker,
+    PrimaryInputDevice,
+};
 pub use ipc::{
     format_call_duration_mm_ss, png_crc32, validate_png_header, CallDirection, CallStatus,
     CallTimerTracker, CarPlayCallState, CarPlayManeuverType, CarPlayRouteGuidance,
@@ -36,12 +42,14 @@ pub use ipc::{
 #[cfg(unix)]
 pub use ipc::{ContinuityUnixConn, ContinuityUnixServer};
 pub use location::{
-    decode_iap2_location_information, decode_iap2_start_location, encode_gpgga, encode_gprmc,
-    encode_gpvtg, encode_iap2_location_information, encode_iap2_start_location,
-    encode_iap2_stop_location, encode_nmea_bundle, format_nmea_sentence, is_iap2_stop_location,
-    nmea_checksum, verify_nmea_sentence, BenchLocationFeed, BenchLocationProfile, GnssFix,
-    GnssFixQuality, LocationError, NmeaSentenceMask, IAP2_MSG_LOCATION_INFORMATION,
-    IAP2_MSG_START_LOCATION_INFORMATION, IAP2_MSG_STOP_LOCATION_INFORMATION,
+    decode_iap2_location_information, decode_iap2_start_location,
+    decode_iap2_start_location_request, encode_gpgga, encode_gphdt, encode_gprmc, encode_gpvtg,
+    encode_iap2_location_information, encode_iap2_start_location, encode_iap2_stop_location,
+    encode_nmea_bundle, format_nmea_sentence, is_iap2_stop_location, nmea_checksum,
+    verify_nmea_sentence, BenchLocationFeed, BenchLocationProfile, GnssFix, GnssFixQuality,
+    Iap2LocationComponentConfig, LocationError, NmeaSentenceMask, StartLocationRequest,
+    IAP2_MSG_LOCATION_INFORMATION, IAP2_MSG_START_LOCATION_INFORMATION,
+    IAP2_MSG_STOP_LOCATION_INFORMATION,
 };
 pub use modes::{
     AppStateKind, BorrowEntry, BorrowReason, ButtonRouter, ButtonRouterConfig, CarPlayHidAction,

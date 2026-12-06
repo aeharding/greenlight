@@ -11,6 +11,7 @@
 //! 5. Active phone-call state + monotonic start timestamp -> `MM:SS` duration feed for Kodo's
 //!    centered `(400, 34)` top-bar mid-call timer.
 
+use crate::hid::HidInputMode;
 use crate::location::{GnssFix, NmeaSentenceMask};
 use crate::modes::{CarPlayHidAction, ModeChangeRequest, ModeStateSnapshot};
 use greenlight_hal::{HudCommand, HudManeuver, VehicleEvent};
@@ -189,6 +190,13 @@ pub enum ContinuityEvent {
     },
     /// Acknowledgement that CarPlay applied `SetNightMode`.
     NightModeAck { enabled: bool },
+    /// iPhone sent AirPlay `/command hidSetInputMode` for a HID device UUID (Issue #12).
+    HidSetInputMode {
+        uuid: String,
+        mode: HidInputMode,
+    },
+    /// iPhone sent AirPlay `/command disableBluetooth` after Wi-Fi CarPlay + iAP2 came online (Issue #11).
+    DisableBluetooth { device_id: String },
 }
 
 // ── Transport Helpers (UDP + Unix Socket NDJSON) ──────────────────────────────

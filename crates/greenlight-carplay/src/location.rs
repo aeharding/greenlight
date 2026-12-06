@@ -32,7 +32,54 @@ pub const IAP2_START_PARAM_GPGSV: u16 = 0x0003;
 pub const IAP2_START_PARAM_PASCD: u16 = 0x0004;
 pub const IAP2_START_PARAM_PAGCD: u16 = 0x0005;
 pub const IAP2_START_PARAM_PAACD: u16 = 0x0006;
-pub const IAP2_START_PARAM_GPVTG: u16 = 0x0007;
+/// iAP2 `StartLocationInformation` Param 7 (`VehicleHeadingData` -> `$GPHDT`).
+pub const IAP2_START_PARAM_GPHDT: u16 = 0x0007;
+/// Legacy alias kept for callers checking param 7.
+pub const IAP2_START_PARAM_GPVTG: u16 = IAP2_START_PARAM_GPHDT;
+
+/// Optional iAP2 `StartLocationInformation` min-interval parameter range (`u32` ms, `32769..=32775`).
+pub const IAP2_START_PARAM_INTERVAL_GPGGA_MS: u16 = 32769;
+pub const IAP2_START_PARAM_INTERVAL_GPRMC_MS: u16 = 32770;
+pub const IAP2_START_PARAM_INTERVAL_GPHDT_MS: u16 = 32775;
+
+/// iAP2 `IdentificationInformation` declaration metadata for the Location component.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Iap2LocationComponentConfig {
+    pub component_id: u16,
+    pub name: String,
+    pub gpgga: bool,
+    pub gprmc: bool,
+    pub gphdt: bool,
+    pub pascd_vehicle_speed: bool,
+}
+
+impl Default for Iap2LocationComponentConfig {
+    fn default() -> Self {
+        Self {
+            component_id: 4001,
+            name: "LOC_USE".into(),
+            gpgga: true,
+            gprmc: true,
+            gphdt: true,
+            pascd_vehicle_speed: false,
+        }
+    }
+}
+
+impl Iap2LocationComponentConfig {
+    /// iAP2 Message IDs sent by the accessory (`LocationInformation 0xFFFB`).
+    pub const fn sent_message_ids() -> &'static [u16] {
+        &[IAP2_MSG_LOCATION_INFORMATION]
+    }
+
+    /// iAP2 Message IDs received from iPhone (`StartLocationInformation 0xFFFA`, `StopLocationInformation 0xFFFC`).
+    pub const fn received_message_ids() -> &'static [u16] {
+        &[
+            IAP2_MSG_START_LOCATION_INFORMATION,
+            IAP2_MSG_STOP_LOCATION_INFORMATION,
+        ]
+    }
+}
 
 /// Kilometers per hour per international knot (`1.852 km/h = 1 kt`).
 pub const KPH_PER_KNOT: f32 = 1.852;
@@ -110,6 +157,8 @@ pub struct NmeaSentenceMask {
     pub gpgga: bool,
     pub gprmc: bool,
     pub gpvtg: bool,
+    #[serde(default)]
+    pub gphdt: bool,
 }
 
 impl Default for NmeaSentenceMask {
@@ -124,6 +173,17 @@ impl NmeaSentenceMask {
             gpgga: true,
             gprmc: true,
             gpvtg: true,
+            gphdt: false,
+        }
+    }
+
+    /// Apple iAP2 Location spec bundle (`$GPGGA`, `$GPRMC`, `$GPHDT`).
+    pub const fn iap2_standard() -> Self {
+        Self {
+            gpgga: true,
+            gprmc: true,
+            gpvtg: false,
+            gphdt: true,
         }
     }
 
@@ -132,8 +192,17 @@ impl NmeaSentenceMask {
             gpgga: false,
             gprmc: false,
             gpvtg: false,
+            gphdt: false,
         }
     }
+}
+
+/// Decoded Apple iAP2 `StartLocationInformation` (`0xFFFA`) request including optional cadence hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartLocationRequest {
+    pub mask: NmeaSentenceMask,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_interval_ms: Option<u32>,
 }
 
 /// Vehicle/GNSS position, velocity, and quality fix used to generate NMEA 0183 + iAP2 frames.
@@ -302,9 +371,16 @@ pub fn encode_gpvtg(fix: &GnssFix) -> String {
     format_nmea_sentence(&body)
 }
 
-/// Generates the masked NMEA 0183 sentence bundle (`$GPGGA`, `$GPRMC`, `$GPVTG`).
+/// Encodes an NMEA 0183 `$GPHDT` True Heading sentence (iAP2 `StartLocationInformation` Param 7).
+pub fn encode_gphdt(fix: &GnssFix) -> String {
+    let course = fix.heading_deg.rem_euclid(360.0);
+    let body = format!("GPHDT,{course:.1},T");
+    format_nmea_sentence(&body)
+}
+
+/// Generates the masked NMEA 0183 sentence bundle (`$GPGGA`, `$GPRMC`, `$GPVTG`, `$GPHDT`).
 pub fn encode_nmea_bundle(fix: &GnssFix, mask: NmeaSentenceMask) -> Vec<String> {
-    let mut out = Vec::with_capacity(3);
+    let mut out = Vec::with_capacity(4);
     if mask.gpgga {
         out.push(encode_gpgga(fix));
     }
@@ -313,6 +389,9 @@ pub fn encode_nmea_bundle(fix: &GnssFix, mask: NmeaSentenceMask) -> Vec<String> 
     }
     if mask.gpvtg {
         out.push(encode_gpvtg(fix));
+    }
+    if mask.gphdt {
+        out.push(encode_gphdt(fix));
     }
     out
 }
@@ -337,12 +416,35 @@ fn write_iap2_param(buf: &mut Vec<u8>, param_id: u16, data: &[u8]) -> Result<(),
     Ok(())
 }
 
+fn write_iap2_nul_string_param(
+    buf: &mut Vec<u8>,
+    param_id: u16,
+    text: &str,
+) -> Result<(), LocationError> {
+    // Per Apple iAP2 Control Session specification, UTF-8 string parameters are NUL-terminated.
+    let bytes = text.as_bytes();
+    let has_nul = bytes.ends_with(&[0]);
+    let data_len = bytes.len() + usize::from(!has_nul);
+    let param_len = 4usize
+        .checked_add(data_len)
+        .ok_or(LocationError::FrameOverflow(usize::MAX))?;
+    let param_len_u16 =
+        u16::try_from(param_len).map_err(|_| LocationError::FrameOverflow(param_len))?;
+    buf.extend_from_slice(&param_len_u16.to_be_bytes());
+    buf.extend_from_slice(&param_id.to_be_bytes());
+    buf.extend_from_slice(bytes);
+    if !has_nul {
+        buf.push(0);
+    }
+    Ok(())
+}
+
 /// Frames one or more NMEA 0183 sentences into an Apple iAP2 `LocationInformation` (`0xFFFB`)
-/// Control Session binary message (one TLV parameter ID `0x0000` per NMEA sentence).
+/// Control Session binary message (one NUL-terminated UTF-8 TLV parameter ID `0x0000` per sentence).
 pub fn encode_iap2_location_information(sentences: &[String]) -> Result<Vec<u8>, LocationError> {
     let mut payload = Vec::new();
     for s in sentences {
-        write_iap2_param(&mut payload, IAP2_PARAM_NMEA_SENTENCE, s.as_bytes())?;
+        write_iap2_nul_string_param(&mut payload, IAP2_PARAM_NMEA_SENTENCE, s)?;
     }
     let total_len = 6usize
         .checked_add(payload.len())
@@ -355,13 +457,15 @@ pub fn encode_iap2_location_information(sentences: &[String]) -> Result<Vec<u8>,
     Ok(frame)
 }
 
-/// Decodes an iAP2 `LocationInformation` (`0xFFFB`) frame back into its UTF-8 NMEA sentences.
+/// Decodes an iAP2 `LocationInformation` (`0xFFFB`) frame back into its UTF-8 NMEA sentences
+/// (stripping the iAP2 NUL terminator byte cleanly).
 pub fn decode_iap2_location_information(frame: &[u8]) -> Result<Vec<String>, LocationError> {
     let params = parse_iap2_message(frame, IAP2_MSG_LOCATION_INFORMATION)?;
     let mut sentences = Vec::new();
     for (param_id, data) in params {
         if param_id == IAP2_PARAM_NMEA_SENTENCE {
-            let s = std::str::from_utf8(data)
+            let trimmed = data.strip_suffix(&[0]).unwrap_or(data);
+            let s = std::str::from_utf8(trimmed)
                 .map_err(|_| LocationError::InvalidUtf8)?
                 .to_string();
             sentences.push(s);
@@ -379,8 +483,8 @@ pub fn encode_iap2_start_location(mask: NmeaSentenceMask) -> Vec<u8> {
     if mask.gprmc {
         let _ = write_iap2_param(&mut payload, IAP2_START_PARAM_GPRMC, &[]);
     }
-    if mask.gpvtg {
-        let _ = write_iap2_param(&mut payload, IAP2_START_PARAM_GPVTG, &[]);
+    if mask.gphdt || mask.gpvtg {
+        let _ = write_iap2_param(&mut payload, IAP2_START_PARAM_GPHDT, &[]);
     }
     let total_len = (6 + payload.len()) as u16;
     let mut frame = Vec::with_capacity(total_len as usize);
@@ -390,22 +494,40 @@ pub fn encode_iap2_start_location(mask: NmeaSentenceMask) -> Vec<u8> {
 }
 
 /// Decodes an iAP2 `StartLocationInformation` (`0xFFFA`) frame into the requested [`NmeaSentenceMask`].
-/// If iOS sends an empty parameter list, defaults to [`NmeaSentenceMask::all()`].
+/// If iOS sends an empty parameter list, defaults to [`NmeaSentenceMask::iap2_standard()`].
 pub fn decode_iap2_start_location(frame: &[u8]) -> Result<NmeaSentenceMask, LocationError> {
+    Ok(decode_iap2_start_location_request(frame)?.mask)
+}
+
+/// Decodes an iAP2 `StartLocationInformation` (`0xFFFA`) frame including optional min-interval hints.
+pub fn decode_iap2_start_location_request(
+    frame: &[u8],
+) -> Result<StartLocationRequest, LocationError> {
     let params = parse_iap2_message(frame, IAP2_MSG_START_LOCATION_INFORMATION)?;
     if params.is_empty() {
-        return Ok(NmeaSentenceMask::all());
+        return Ok(StartLocationRequest {
+            mask: NmeaSentenceMask::iap2_standard(),
+            min_interval_ms: None,
+        });
     }
     let mut mask = NmeaSentenceMask::empty();
-    for (param_id, _data) in params {
+    let mut min_interval_ms: Option<u32> = None;
+    for (param_id, data) in params {
         match param_id {
             IAP2_START_PARAM_GPGGA => mask.gpgga = true,
             IAP2_START_PARAM_GPRMC => mask.gprmc = true,
-            IAP2_START_PARAM_GPVTG => mask.gpvtg = true,
+            IAP2_START_PARAM_GPHDT => mask.gphdt = true,
+            32768..=32775 if data.len() == 4 => {
+                let ms = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                min_interval_ms = Some(min_interval_ms.map_or(ms, |cur| cur.min(ms)));
+            }
             _ => {}
         }
     }
-    Ok(mask)
+    Ok(StartLocationRequest {
+        mask,
+        min_interval_ms,
+    })
 }
 
 /// Encodes an iAP2 `StopLocationInformation` (`0xFFFC`) control message.
