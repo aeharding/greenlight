@@ -137,11 +137,11 @@ pre_ui_cnt = int(kv(pre_ui_raw, "UI_CNT") or "0")
 telnet_cmd("glctl reverse 0; glctl view carplay", wait=1.2)
 snap_webcam("06_carplay_restored")
 
-# greenlightd logs UI_FPS on a 5 s cadence; poll up to 10 s for a fresh post-restore line
-# so we never evaluate a stale pre-restore Settings/Reverse UI_FPS entry.
+# greenlightd logs UI_FPS on a 10 s cadence; poll up to 13 s for a fresh post-restore line
+# so we never evaluate a stale pre-restore Settings/Reverse UI_FPS entry (even with --no-webcam).
 ui_last = "no UI_FPS line"
 ui_restored_ok = False
-poll_deadline = time.time() + 10.0
+poll_deadline = time.time() + 13.0
 while time.time() < poll_deadline:
     ui_check = telnet_cmd(
         "echo \"UI_CNT=$(grep -c '^UI_FPS:' /tmp/greenlightd.log 2>/dev/null || true)\"\n"
