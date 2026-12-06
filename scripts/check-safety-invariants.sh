@@ -4,16 +4,18 @@
 # Enforces AGENTS.md non-negotiable invariants locally and in CI (<1 second).
 #
 # Usage:
-#   ./scripts/check-safety-invariants.sh [--root <repo_dir>] [--strict]
+#   ./scripts/check-safety-invariants.sh [--root <repo_dir>] [--strict] [--zimage <path>]
 #
 # Flags:
-#   --root <dir>  Repository root to check (default: parent of scripts/)
-#   --strict      Accepted for compatibility (strict zero-/dev/dri/card0 enforcement is always on)
+#   --root <dir>     Repository root to check (default: parent of scripts/)
+#   --strict         Accepted for compatibility (strict zero-/dev/dri/card0 enforcement is always on)
+#   --zimage <path>  Optional ARM zImage binary to inspect for double-compressed initramfs
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ZIMAGE_PATH=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -25,11 +27,19 @@ while [[ $# -gt 0 ]]; do
       ROOT_DIR="$2"
       shift 2
       ;;
+    --zimage)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Error: --zimage requires a non-empty file path" >&2
+        exit 2
+      fi
+      ZIMAGE_PATH="$2"
+      shift 2
+      ;;
     --strict)
       shift
       ;;
     -h|--help)
-      sed -n '2,12p' "$0"
+      sed -n '2,13p' "$0"
       exit 0
       ;;
     *)
@@ -80,7 +90,7 @@ fi
 # ---------------------------------------------------------------------------
 # 1. Zero-Brick DTS Hardware Locks (ecspi1, gpmi, usdhc3, ocotp, gpu_vg)
 # ---------------------------------------------------------------------------
-echo "[1/7] Zero-Brick DTS hardware locks"
+echo "[1/11] Zero-Brick DTS hardware locks"
 DTS_FILE="${ROOT_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts"
 if [[ ! -f "${DTS_FILE}" ]]; then
   fail "Missing DTS file: ${DTS_FILE}"
@@ -255,7 +265,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2. Zero-Brick Kernel Config Locks (ALL 13 mandatory lock-offs in kernel.fragment)
 # ---------------------------------------------------------------------------
-echo "[2/7] Zero-Brick kernel.fragment locks (all 13 mandatory symbols)"
+echo "[2/11] Zero-Brick kernel.fragment locks (all 13 mandatory symbols)"
 KFRAG="${ROOT_DIR}/board/mazda-gen1/kernel.fragment"
 if [[ ! -f "${KFRAG}" ]]; then
   fail "Missing kernel fragment: ${KFRAG}"
@@ -300,7 +310,7 @@ fi
 # ---------------------------------------------------------------------------
 # 3. GLSL ES 1.00 / Vivante GC2000 Static Hygiene
 # ---------------------------------------------------------------------------
-echo "[3/7] GLSL ES 1.00 / Vivante GC2000 shader hygiene"
+echo "[3/11] GLSL ES 1.00 / Vivante GC2000 shader hygiene"
 SHADER_CANDIDATES=()
 SHADER_SCAN_DIRS=("${ROOT_DIR}/crates")
 [[ -d "${ROOT_DIR}/tools" ]] && SHADER_SCAN_DIRS+=("${ROOT_DIR}/tools")
@@ -619,7 +629,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Strict Zero Hardcoded /dev/dri/card0 & Zero Layer-2 /dev/mem
 # ---------------------------------------------------------------------------
-echo "[4/7] Strict DRM node discovery (zero /dev/dri/card0) & zero Layer-2 /dev/mem"
+echo "[4/11] Strict DRM node discovery (zero /dev/dri/card0) & zero Layer-2 /dev/mem"
 CARD0_HITS=0
 DEVMEM_HITS=0
 SRC_SCANNED=0
@@ -658,11 +668,21 @@ else
             idx = index(line, "*/")
             if (idx == 0) { line = "" } else { line = substr(line, idx + 2); in_bc = 0 }
           } else {
-            idx = index(line, "/*")
-            if (idx == 0) { out = out line; line = "" } else { out = out substr(line, 1, idx - 1); line = substr(line, idx + 2); in_bc = 1 }
+            idx_lc = index(line, "//")
+            idx_bc = index(line, "/*")
+            if (idx_lc > 0 && (idx_bc == 0 || idx_lc < idx_bc)) {
+              out = out substr(line, 1, idx_lc - 1)
+              line = ""
+            } else if (idx_bc > 0) {
+              out = out substr(line, 1, idx_bc - 1)
+              line = substr(line, idx_bc + 2)
+              in_bc = 1
+            } else {
+              out = out line
+              line = ""
+            }
           }
         }
-        sub(/\/\/.*/, "", out)
 
         if (is_rs == 1 && !in_test_block && match(out, /^[[:space:]]*#\[cfg\(test\)\]/)) {
           test_attr_pending = 1
@@ -745,7 +765,7 @@ else
   done <<< "${SRC_LIST}"
 
   if [[ ${SRC_SCANNED} -eq 0 ]]; then
-    fail "Fail-closed: 0 production source files scanned in [4/7]"
+    fail "Fail-closed: 0 production source files scanned in [4/11]"
   else
     if [[ ${CARD0_HITS} -eq 0 ]]; then
       pass "Zero hardcoded /dev/dri/card0 call sites across ${SRC_SCANNED} production source file(s)"
@@ -759,7 +779,7 @@ fi
 # ---------------------------------------------------------------------------
 # 5. Strict 2-Layer Car HAL Boundary (No Layer-2 Crate Depends on Any Board HAL)
 # ---------------------------------------------------------------------------
-echo "[5/7] Strict 2-layer HAL boundary"
+echo "[5/11] Strict 2-layer HAL boundary"
 HAL_BOUNDARY_BAD=0
 LAYER2_MANIFESTS_SCANNED=0
 
@@ -812,7 +832,7 @@ else
 fi
 
 if [[ ${LAYER2_MANIFESTS_SCANNED} -eq 0 ]]; then
-  fail "Fail-closed: 0 Layer-2 crate manifests scanned in [5/7]"
+  fail "Fail-closed: 0 Layer-2 crate manifests scanned in [5/11]"
 elif [[ ${HAL_BOUNDARY_BAD} -eq 0 ]]; then
   pass "All ${LAYER2_MANIFESTS_SCANNED} Layer-2 crate manifest(s) stay cleanly decoupled from board-specific HAL crates"
 fi
@@ -820,7 +840,7 @@ fi
 # ---------------------------------------------------------------------------
 # 6. Licensing & Clean-Room Hygiene (Zero Proprietary CarPlay / Firmware Blobs)
 # ---------------------------------------------------------------------------
-echo "[6/7] Licensing & clean-room hygiene"
+echo "[6/11] Licensing & clean-room hygiene"
 PROP_HITS=0
 
 BAD_FILES="$(find "${ROOT_DIR}" \
@@ -876,7 +896,7 @@ fi
 # ---------------------------------------------------------------------------
 # 7. Public-Repo Privacy Guard (Zero personal home paths, private lab hostnames/IPs)
 # ---------------------------------------------------------------------------
-echo "[7/7] Public-repo privacy guard (zero personal paths, private hostnames, or lab IPs)"
+echo "[7/11] Public-repo privacy guard (zero personal paths, private hostnames, or lab IPs)"
 PRIVACY_HITS=0
 PRIVACY_FILES_SCANNED=0
 
@@ -911,7 +931,7 @@ fi
 
 PRIVACY_FILES_SCANNED=${#PRIVACY_FILES[@]}
 if [[ ${PRIVACY_FILES_SCANNED} -eq 0 ]]; then
-  fail "Fail-closed: 0 repository files scanned in [7/7]"
+  fail "Fail-closed: 0 repository files scanned in [7/11]"
 else
   scan_privacy_batch() {
     local label="$1"
@@ -951,6 +971,578 @@ else
 
   if [[ ${PRIVACY_HITS} -eq 0 ]]; then
     pass "Zero personal home paths, private lab hostnames, or hardcoded lab IPs across ${PRIVACY_FILES_SCANNED} file(s)"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 8. Target BusyBox / POSIX `sh -n` & GNU-Flag Lint (#44)
+# ---------------------------------------------------------------------------
+echo "[8/11] Target BusyBox POSIX sh -n & GNU-flag lint"
+TARGET_SH_FILES=()
+TARGET_SH_DIRS_PRESENT=0
+
+if [[ -d "${ROOT_DIR}/board/mazda-gen1/init" ]]; then
+  TARGET_SH_DIRS_PRESENT=$((TARGET_SH_DIRS_PRESENT + 1))
+  while IFS= read -r f; do
+    [[ -n "${f}" ]] && TARGET_SH_FILES+=("${f}")
+  done < <(find "${ROOT_DIR}/board/mazda-gen1/init" -maxdepth 1 -type f | sort)
+fi
+for sh_dir in "scripts/carrier-hook" "scripts/early-boot" "scripts/bootstrap"; do
+  if [[ -d "${ROOT_DIR}/${sh_dir}" ]]; then
+    TARGET_SH_DIRS_PRESENT=$((TARGET_SH_DIRS_PRESENT + 1))
+    while IFS= read -r f; do
+      [[ -n "${f}" ]] && TARGET_SH_FILES+=("${f}")
+    done < <(find "${ROOT_DIR}/${sh_dir}" -maxdepth 1 -type f -name "*.sh" | sort)
+  fi
+done
+
+if [[ ${TARGET_SH_DIRS_PRESENT} -eq 0 ]]; then
+  pass "No target POSIX init/hook directories present in synthetic root (skipped)"
+elif [[ ${#TARGET_SH_FILES[@]} -eq 0 ]]; then
+  fail "Fail-closed: target POSIX script directory present but 0 scripts found in [8/11]"
+else
+  SH_LINT_ISSUES=0
+  SH_PARSER_LABEL="sh"
+  if command -v busybox >/dev/null 2>&1 && busybox sh -c 'exit 0' >/dev/null 2>&1; then
+    SH_PARSER_LABEL="busybox sh"
+  fi
+
+  for tsf in "${TARGET_SH_FILES[@]}"; do
+    rel="${tsf#"${ROOT_DIR}/"}"
+    first_line="$(head -n 1 "${tsf}" 2>/dev/null || true)"
+    if [[ "${first_line}" != "#!/bin/sh" ]]; then
+      fail "Target BusyBox script ${rel}:1 must start with '#!/bin/sh' (found: '${first_line}')"
+      SH_LINT_ISSUES=$((SH_LINT_ISSUES + 1))
+    fi
+
+    if [[ "${SH_PARSER_LABEL}" == "busybox sh" ]]; then
+      if ! busybox sh -n "${tsf}" 2>/dev/null; then
+        fail "BusyBox ash syntax error (busybox sh -n) in ${rel}"
+        SH_LINT_ISSUES=$((SH_LINT_ISSUES + 1))
+      fi
+    else
+      if ! sh -n "${tsf}" 2>/dev/null; then
+        fail "POSIX sh syntax error (sh -n) in ${rel}"
+        SH_LINT_ISSUES=$((SH_LINT_ISSUES + 1))
+      fi
+    fi
+
+    # Strip `#` comments and single/double-quoted literals (including multiline `awk '...'`)
+    # so we inspect only real shell commands/tokens for Bashisms and GNU-only BusyBox traps.
+    SH_HITS="$(awk '
+      BEGIN {
+        sq = sprintf("%c", 39)
+        in_sq = 0
+        in_dq = 0
+      }
+      {
+        line = $0
+        n = length(line)
+        code = ""
+        for (i = 1; i <= n; i++) {
+          ch = substr(line, i, 1)
+          if (in_sq) {
+            if (ch == sq) {
+              in_sq = 0
+            }
+            continue
+          }
+          if (in_dq) {
+            if (ch == "\\" && i < n) {
+              i++
+              continue
+            }
+            if (ch == "\"") {
+              in_dq = 0
+            }
+            continue
+          }
+          if (ch == "\\" && i < n) {
+            code = code ch substr(line, i + 1, 1)
+            i++
+            continue
+          }
+          if (ch == sq) {
+            in_sq = 1
+            code = code " "
+            continue
+          }
+          if (ch == "\"") {
+            in_dq = 1
+            code = code " "
+            continue
+          }
+          if (ch == "#") {
+            prev = (i > 1) ? substr(line, i - 1, 1) : ""
+            if (i == 1 || prev ~ /[[:space:];|&()]/) {
+              break
+            }
+          }
+          code = code ch
+        }
+
+        if (code ~ /(^|[[:space:];|&()!])\[\[([[:space:]]|$)/) {
+          printf "%d:Bashism [[ ... ]] (use POSIX [ ... ])\n", NR
+        }
+        if (code ~ /(^|[[:space:];|&()])(declare|typeset)[[:space:]]/) {
+          printf "%d:Bashism declare/typeset unsupported in BusyBox ash\n", NR
+        }
+        if (code ~ /(^|[[:space:];|&()])function[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/) {
+          printf "%d:Bashism function keyword (use POSIX name() { ... })\n", NR
+        }
+        if (code ~ /<<</) {
+          printf "%d:Bashism here-string <<< unsupported in BusyBox ash\n", NR
+        }
+        if (code ~ /(^|[^0-9])&>/) {
+          printf "%d:Bashism &> redirection (use >file 2>&1)\n", NR
+        }
+        if (code ~ /(^|[[:space:];|&()\/])ps[[:space:]]+(aux|-ef|-eo)([[:space:]]|$)/) {
+          printf "%d:BusyBox-incompatible GNU ps flag (use ps or ps w / /proc)\n", NR
+        }
+        if (code ~ /(^|[[:space:];|&()\/])date[[:space:]]+[^;|&]*%N/) {
+          printf "%d:BusyBox-incompatible GNU date %%N nanosecond specifier\n", NR
+        }
+        if (code ~ /(^|[[:space:];|&()\/])grep[[:space:]]+-[A-Za-z]*P([[:space:]]|$)/) {
+          printf "%d:BusyBox-incompatible GNU grep -P (PCRE)\n", NR
+        }
+        if (code ~ /(^|[[:space:];|&()\/])sed[[:space:]]+-[A-Za-z]*r([[:space:]]|$)/) {
+          printf "%d:GNU sed -r flag (use POSIX BRE or sed -E)\n", NR
+        }
+        if (code ~ /(^|[[:space:];|&()\/])find[[:space:]].*[[:space:]]-printf([[:space:]]|$)/) {
+          printf "%d:BusyBox-incompatible GNU find -printf\n", NR
+        }
+        if (code ~ /(^|[[:space:];|&()\/])sort[[:space:]]+-[A-Za-z]*V([[:space:]]|$)/) {
+          printf "%d:BusyBox-incompatible GNU sort -V\n", NR
+        }
+      }
+    ' "${tsf}")"
+
+    if [[ -n "${SH_HITS}" ]]; then
+      while IFS= read -r hit; do
+        [[ -z "${hit}" ]] && continue
+        ln="${hit%%:*}"
+        reason="${hit#*:}"
+        fail "BusyBox/POSIX lint violation in ${rel}:${ln}: ${reason}"
+        SH_LINT_ISSUES=$((SH_LINT_ISSUES + 1))
+      done <<< "${SH_HITS}"
+    fi
+  done
+
+  if [[ ${SH_LINT_ISSUES} -eq 0 ]]; then
+    pass "All ${#TARGET_SH_FILES[@]} target POSIX script(s) pass ${SH_PARSER_LABEL} -n and BusyBox GNU-flag lint"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 9. GL_* / GREENLIGHT_* Producer<->Consumer Env Cross-Check (#44)
+# ---------------------------------------------------------------------------
+echo "[9/11] GL_* / GREENLIGHT_* producer<->consumer env cross-check"
+INIT_DIR="${ROOT_DIR}/board/mazda-gen1/init"
+if [[ ! -d "${INIT_DIR}" ]]; then
+  pass "No board/mazda-gen1/init directory present in synthetic root (skipped)"
+else
+  INIT_SCRIPTS=()
+  while IFS= read -r isf; do
+    [[ -n "${isf}" ]] && INIT_SCRIPTS+=("${isf}")
+  done < <(find "${INIT_DIR}" -maxdepth 1 -type f | sort)
+
+  if [[ ${#INIT_SCRIPTS[@]} -eq 0 ]]; then
+    fail "Fail-closed: board/mazda-gen1/init exists with 0 scripts in [9/11]"
+  else
+    ENV_ISSUES=0
+    ENV_EXPORTS_CHECKED=0
+
+    # Documented external receiver (`greenlight-carplay-rx`) ABI environment contract.
+    EXTERNAL_RECEIVER_ENV_REGEX='^(GL_PRIMARY_INPUT|GL_IFACE|GL_SSID|GL_PASS|GL_DECODER|GL_OEM_ICON_DIR|GL_CONTINUITY_SOCK|GL_HOMEKIT|GL_BSSID|GL_BT_CACHE|GL_CHANNEL|GL_GPS_MOCK)$'
+    # Child-process env vars that MUST be exported (never left as bare shell-local assignments).
+    CHILD_CONTRACT_ENV_REGEX='^(GL_PRIMARY_INPUT|GL_IFACE|GL_SSID|GL_PASS|GL_DECODER|GL_OEM_ICON_DIR|GL_CONTINUITY_SOCK|GL_HOMEKIT|GL_BSSID|GL_BT_CACHE|GL_CHANNEL|GL_GPS_MOCK|GL_VPU_STREAM_SOCK|GL_VPU_VIDEO_SOCK|GL_COLLECTOR_HOST|GREENLIGHT_[A-Z0-9_]+)$'
+
+    CONSUMER_SCAN_DIRS=()
+    [[ -d "${ROOT_DIR}/crates" ]] && CONSUMER_SCAN_DIRS+=("${ROOT_DIR}/crates")
+    [[ -d "${ROOT_DIR}/tools" ]] && CONSUMER_SCAN_DIRS+=("${ROOT_DIR}/tools")
+
+    for isf in "${INIT_SCRIPTS[@]}"; do
+      rel="${isf#"${ROOT_DIR}/"}"
+      ENV_REPORT="$(awk -v child_re="${CHILD_CONTRACT_ENV_REGEX}" '
+        BEGIN {
+          sq = sprintf("%c", 39)
+          sq_inline_re = "^" sq "[^" sq "]*" sq "[[:space:]]+[^#[:space:]]"
+          bare_inline_re = "^[^\"" sq "[:space:]]+[[:space:]]+[^#[:space:]]"
+        }
+        {
+          line = $0
+          sub(/^[[:space:]]+/, "", line)
+          if (line == "" || substr(line, 1, 1) == "#") next
+
+          # Track explicit `export VAR` or `export VAR=...`
+          if (line ~ /^export[[:space:]]+/) {
+            rest = line
+            sub(/^export[[:space:]]+/, "", rest)
+            sub(/[[:space:]]+#.*/, "", rest)
+            n = split(rest, toks, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) {
+              tok = toks[i]
+              if (tok ~ /^(GL_|GREENLIGHT_)[A-Z0-9_]+(=.*)?$/) {
+                v = tok
+                sub(/=.*/, "", v)
+                exported[v] = 1
+                if (!(v in export_ln)) export_ln[v] = NR
+              }
+            }
+            next
+          }
+
+          # Detect standalone bare assignment `VAR=value` (ignoring inline `VAR=val cmd ...`)
+          if (match(line, /^(GL_|GREENLIGHT_)[A-Z0-9_]+=/)) {
+            v = substr(line, RSTART, RLENGTH - 1)
+            rhs = substr(line, RSTART + RLENGTH)
+            # Strip trailing comment and check whether a command token follows the assignment value
+            # (inline `FOO=1 /usr/bin/bar` passes FOO to bar directly without needing export).
+            inline_cmd = 0
+            if (rhs ~ /^"[^"]*"[[:space:]]+[^#[:space:]]/ || rhs ~ sq_inline_re || rhs ~ bare_inline_re) {
+              inline_cmd = 1
+            }
+            if (!inline_cmd && v ~ child_re) {
+              if (!(v in bare_ln)) bare_ln[v] = NR
+            }
+          }
+        }
+        END {
+          for (v in bare_ln) {
+            if (!(v in exported)) {
+              printf "UNEXPORTED:%d:%s\n", bare_ln[v], v
+            }
+          }
+          for (v in export_ln) {
+            printf "EXPORTED:%d:%s\n", export_ln[v], v
+          }
+        }
+      ' "${isf}")"
+
+      if [[ -n "${ENV_REPORT}" ]]; then
+        while IFS= read -r erow; do
+          [[ -z "${erow}" ]] && continue
+          case "${erow}" in
+            UNEXPORTED:*)
+              rest="${erow#UNEXPORTED:}"
+              ln="${rest%%:*}"
+              var="${rest#*:}"
+              fail "Unexported child env contract '${var}' in ${rel}:${ln} — must use 'export ${var}=...'"
+              ENV_ISSUES=$((ENV_ISSUES + 1))
+              ;;
+            EXPORTED:*)
+              rest="${erow#EXPORTED:}"
+              ln="${rest%%:*}"
+              var="${rest#*:}"
+              ENV_EXPORTS_CHECKED=$((ENV_EXPORTS_CHECKED + 1))
+              if [[ "${var}" =~ ${EXTERNAL_RECEIVER_ENV_REGEX} ]]; then
+                continue
+              fi
+              CONSUMER_FOUND=0
+              if [[ ${#CONSUMER_SCAN_DIRS[@]} -gt 0 ]] && grep -rqE "(^|[^A-Za-z0-9_])${var}([^A-Za-z0-9_]|$)" "${CONSUMER_SCAN_DIRS[@]}" 2>/dev/null; then
+                CONSUMER_FOUND=1
+              fi
+              if [[ ${CONSUMER_FOUND} -eq 0 ]]; then
+                fail "Orphaned/unknown exported env '${var}' in ${rel}:${ln} (no consumer in crates/, tools/, or receiver ABI allowlist)"
+                ENV_ISSUES=$((ENV_ISSUES + 1))
+              fi
+              ;;
+          esac
+        done <<< "${ENV_REPORT}"
+      fi
+    done
+
+    if [[ ${ENV_ISSUES} -eq 0 ]]; then
+      pass "All ${ENV_EXPORTS_CHECKED} exported GL_*/GREENLIGHT_* contract(s) across ${#INIT_SCRIPTS[@]} init script(s) verified (0 unexported, 0 orphans)"
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 10. No Double-Compressed zImage + Initramfs Check (#44)
+# ---------------------------------------------------------------------------
+echo "[10/11] No double-compressed zImage + initramfs check"
+DBL_COMP_ISSUES=0
+if [[ -f "${KFRAG}" ]]; then
+  BAD_INITRAMFS_COMP="$(grep -En '^CONFIG_INITRAMFS_COMPRESSION_(GZIP|BZIP2|LZMA|XZ|LZO|LZ4|ZSTD)=y' "${KFRAG}" || true)"
+  if [[ -n "${BAD_INITRAMFS_COMP}" ]]; then
+    while IFS= read -r badline; do
+      fail "Double-compressed initramfs config enabled in board/mazda-gen1/kernel.fragment: ${badline} (embed uncompressed .cpio into zImage!)"
+      DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+    done <<< "${BAD_INITRAMFS_COMP}"
+  fi
+fi
+
+if [[ -n "${ZIMAGE_PATH}" ]]; then
+  if [[ ! -f "${ZIMAGE_PATH}" || ! -s "${ZIMAGE_PATH}" ]]; then
+    fail "Missing or empty --zimage binary: ${ZIMAGE_PATH}"
+    DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+  elif ! command -v python3 >/dev/null 2>&1; then
+    fail "python3 is required for --zimage binary double-compression inspection"
+    DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+  else
+    ZIMG_OUT=""
+    ZIMG_RC=0
+    ZIMG_OUT="$(python3 -B - "${ZIMAGE_PATH}" << 'PYEOF'
+import gzip, lzma, subprocess, sys, zlib
+
+path = sys.argv[1]
+data = open(path, "rb").read()
+
+def try_decompress_piggy(blob):
+    # Search for gzip, xz, zstd, or legacy lz4 piggy payloads inside ARM zImage
+    idx = 0
+    while True:
+        pos = blob.find(b"\x1f\x8b\x08", idx)
+        if pos < 0:
+            break
+        try:
+            d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            out = d.decompress(blob[pos:])
+            if len(out) >= 64:
+                return ("gzip", pos, out)
+        except Exception:
+            pass
+        idx = pos + 1
+
+    idx = 0
+    while True:
+        pos = blob.find(b"\xfd7zXZ\x00", idx)
+        if pos < 0:
+            break
+        try:
+            out = lzma.decompress(blob[pos:])
+            if len(out) >= 64:
+                return ("xz", pos, out)
+        except Exception:
+            pass
+        idx = pos + 1
+
+    return None
+
+piggy = try_decompress_piggy(data)
+if piggy is None:
+    print("ERR:no_recognized_compressed_piggy_payload")
+    sys.exit(1)
+
+kind, off, image = piggy
+
+# Scan decompressed kernel Image for a nested compressed initramfs that decompresses to newc cpio (070701/070702)
+def find_nested_cpio(img):
+    # Check nested gzip
+    idx = 0
+    while True:
+        pos = img.find(b"\x1f\x8b\x08", idx)
+        if pos < 0:
+            break
+        try:
+            d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            head = d.decompress(img[pos:pos + 262144], 64)
+            if head.startswith(b"070701") or head.startswith(b"070702"):
+                return ("gzip", pos)
+        except Exception:
+            pass
+        idx = pos + 1
+
+    # Check nested xz
+    idx = 0
+    while True:
+        pos = img.find(b"\xfd7zXZ\x00", idx)
+        if pos < 0:
+            break
+        try:
+            dec = lzma.LZMADecompressor()
+            head = dec.decompress(img[pos:pos + 262144], max_length=64)
+            if head.startswith(b"070701") or head.startswith(b"070702"):
+                return ("xz", pos)
+        except Exception:
+            pass
+        idx = pos + 1
+
+    # Check nested zstd (via zstd CLI if present)
+    idx = 0
+    while True:
+        pos = img.find(b"\x28\xb5\x2f\xfd", idx)
+        if pos < 0:
+            break
+        try:
+            p = subprocess.run(["zstd", "-dc"], input=img[pos:pos + 262144], capture_output=True, timeout=2)
+            if p.stdout.startswith(b"070701") or p.stdout.startswith(b"070702"):
+                return ("zstd", pos)
+        except Exception:
+            pass
+        idx = pos + 1
+
+    return None
+
+nested = find_nested_cpio(image)
+if nested is not None:
+    print(f"DOUBLE_COMPRESSED:piggy={kind}@{off},nested_initramfs={nested[0]}@{nested[1]}")
+    sys.exit(2)
+
+has_raw_cpio = (b"070701" in image) or (b"070702" in image)
+print(f"OK:piggy={kind}@{off},image_bytes={len(image)},raw_cpio={has_raw_cpio}")
+PYEOF
+    )" || ZIMG_RC=$?
+    if [[ ${ZIMG_RC} -ne 0 ]]; then
+      fail "Double-compressed or invalid zImage (${ZIMAGE_PATH}): ${ZIMG_OUT}"
+      DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+    else
+      pass "zImage binary verified single-stage compressed (${ZIMG_OUT#OK:})"
+    fi
+  fi
+fi
+
+if [[ ${DBL_COMP_ISSUES} -eq 0 ]]; then
+  pass "Zero double-compressed initramfs Kconfig locks in kernel.fragment"
+fi
+
+# ---------------------------------------------------------------------------
+# 11. Unreaped Command::spawn() Guard Across Production Rust Crates (#44)
+# ---------------------------------------------------------------------------
+echo "[11/11] Unreaped Command::spawn() guard across crates/"
+SPAWN_ISSUES=0
+SPAWN_FILES_CHECKED=0
+
+RS_PROD_LIST="$(find "${ROOT_DIR}/crates" -type f -name "*.rs" \
+  ! -path "*/tests/*" ! -name "tests.rs" ! -name "*_tests.rs" | sort)"
+
+if [[ -z "${RS_PROD_LIST}" ]]; then
+  fail "Fail-closed: 0 production .rs files found under ${ROOT_DIR}/crates in [11/11]"
+else
+  while IFS= read -r rsf; do
+    [[ -z "${rsf}" ]] && continue
+    rel="${rsf#"${ROOT_DIR}/"}"
+
+    # Strip comments and #[cfg(test)] blocks; verify any file calling zero-arg `.spawn()` on a
+    # `Command` neither discards the `Child` (`let _ = ...spawn()`) nor omits `.wait`/`.try_wait`.
+    SPAWN_VERDICT="$(awk '
+      BEGIN {
+        in_bc = 0
+        test_attr_pending = 0
+        test_paren_depth = 0
+        in_test_block = 0
+        test_brace_depth = 0
+        has_cmd = 0
+        spawn_ln = 0
+        discarded_ln = 0
+        has_reaper = 0
+      }
+      {
+        line = $0
+        out = ""
+        while (length(line) > 0) {
+          if (in_bc) {
+            idx = index(line, "*/")
+            if (idx == 0) { line = "" } else { line = substr(line, idx + 2); in_bc = 0 }
+          } else {
+            idx_lc = index(line, "//")
+            idx_bc = index(line, "/*")
+            if (idx_lc > 0 && (idx_bc == 0 || idx_lc < idx_bc)) {
+              out = out substr(line, 1, idx_lc - 1)
+              line = ""
+            } else if (idx_bc > 0) {
+              out = out substr(line, 1, idx_bc - 1)
+              line = substr(line, idx_bc + 2)
+              in_bc = 1
+            } else {
+              out = out line
+              line = ""
+            }
+          }
+        }
+
+        if (!in_test_block && match(out, /^[[:space:]]*#\[cfg\(test\)\]/)) {
+          test_attr_pending = 1
+          test_paren_depth = 0
+          out = substr(out, RSTART + RLENGTH)
+        }
+
+        if (test_attr_pending || in_test_block) {
+          n = length(out)
+          in_q = 0
+          for (i = 1; i <= n; i++) {
+            ch = substr(out, i, 1)
+            if (in_q) {
+              if (ch == "\\" && i < n) { i++; continue }
+              if (ch == "\"") in_q = 0
+              continue
+            }
+            if (ch == "\"") { in_q = 1; continue }
+            if (test_attr_pending) {
+              if (ch == "(" || ch == "[" || ch == "<") {
+                test_paren_depth++
+              } else if ((ch == ")" || ch == "]" || ch == ">") && test_paren_depth > 0) {
+                test_paren_depth--
+              } else if (ch == "{") {
+                test_attr_pending = 0
+                test_paren_depth = 0
+                in_test_block = 1
+                test_brace_depth = 1
+              } else if (ch == ";" || (ch == "," && test_paren_depth == 0)) {
+                test_attr_pending = 0
+                test_paren_depth = 0
+              }
+            } else if (in_test_block) {
+              if (ch == "{") {
+                test_brace_depth++
+              } else if (ch == "}") {
+                test_brace_depth--
+                if (test_brace_depth <= 0) {
+                  in_test_block = 0
+                  test_brace_depth = 0
+                }
+              }
+            }
+          }
+          next
+        }
+
+        if (out ~ /Command::new[[:space:]]*\(/) {
+          has_cmd = 1
+        }
+        if (out ~ /\.spawn[[:space:]]*\([[:space:]]*\)/) {
+          if (spawn_ln == 0) spawn_ln = NR
+          if (out ~ /let[[:space:]]+_[[:space:]]*=.*\.spawn[[:space:]]*\([[:space:]]*\)/) {
+            if (discarded_ln == 0) discarded_ln = NR
+          }
+        }
+        if (out ~ /(\.wait[[:space:]]*\(|\.try_wait[[:space:]]*\(|\.wait_with_output[[:space:]]*\(|waitpid[[:space:]]*\()/) {
+          has_reaper = 1
+        }
+      }
+      END {
+        if (has_cmd && spawn_ln > 0) {
+          if (discarded_ln > 0) {
+            printf "DISCARD:%d\n", discarded_ln
+          } else if (!has_reaper) {
+            printf "UNREAPED:%d\n", spawn_ln
+          } else {
+            printf "OK:%d\n", spawn_ln
+          }
+        }
+      }
+    ' "${rsf}")"
+
+    case "${SPAWN_VERDICT}" in
+      OK:*)
+        SPAWN_FILES_CHECKED=$((SPAWN_FILES_CHECKED + 1))
+        ;;
+      DISCARD:*)
+        ln="${SPAWN_VERDICT#DISCARD:}"
+        fail "Discarded Command::spawn() Child handle in ${rel}:${ln} (causes zombie processes!)"
+        SPAWN_ISSUES=$((SPAWN_ISSUES + 1))
+        ;;
+      UNREAPED:*)
+        ln="${SPAWN_VERDICT#UNREAPED:}"
+        fail "Unreaped Command::spawn() in ${rel}:${ln} (file has no .wait()/.try_wait()/.wait_with_output()/waitpid)"
+        SPAWN_ISSUES=$((SPAWN_ISSUES + 1))
+        ;;
+    esac
+  done <<< "${RS_PROD_LIST}"
+
+  if [[ ${SPAWN_ISSUES} -eq 0 ]]; then
+    pass "All ${SPAWN_FILES_CHECKED} production file(s) using Command::spawn() explicitly reap children (0 unreaped/discarded)"
   fi
 fi
 

@@ -1187,4 +1187,143 @@ fn static_safety_gate_passes_repo_and_catches_every_forbidden_mutation() {
             "expected all 3 [7/7] public-repo privacy guard violations on stderr:\n{err}"
         );
     }
+
+    // Issue #44 [8/11]: Target BusyBox POSIX sh -n & GNU-flag lint MUST catch bashisms & GNU ps/date/grep flags!
+    {
+        let fx = make_clean_fixture("busybox-gnu-flags");
+        std::fs::create_dir_all(fx.path().join("board/mazda-gen1/init")).unwrap();
+        std::fs::write(
+            fx.path().join("board/mazda-gen1/init/init"),
+            "#!/bin/sh\n\
+             ps aux | grep -P 'foo'\n\
+             TS=$(date +%s%N)\n\
+             if [[ \"$TS\" != \"\" ]]; then echo ok; fi\n",
+        )
+        .unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("BusyBox-incompatible GNU ps")
+                && err.contains("BusyBox-incompatible GNU grep -P")
+                && err.contains("BusyBox-incompatible GNU date %N")
+                && err.contains("Bashism [[ ... ]]"),
+            "expected [8/11] BusyBox/GNU-flag violations on stderr:\n{err}"
+        );
+    }
+
+    // Issue #44 [9/11]: GL_* / GREENLIGHT_* producer<->consumer gate MUST catch unexported child vars & typos!
+    {
+        let fx = make_clean_fixture("env-contract-leaks");
+        std::fs::create_dir_all(fx.path().join("board/mazda-gen1/init")).unwrap();
+        std::fs::write(
+            fx.path().join("board/mazda-gen1/init/init"),
+            "#!/bin/sh\n\
+             GL_HOMEKIT=/var/lib/greenlight/carplay/homekit.json\n\
+             export GL_TYPO_ORPHAN=1\n\
+             export GL_BSSID=02:11:22:33:44:55\n",
+        )
+        .unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("Unexported child env contract 'GL_HOMEKIT'")
+                && err.contains("Orphaned/unknown exported env 'GL_TYPO_ORPHAN'")
+                && !err.contains("GL_BSSID"),
+            "expected [9/11] unexported GL_HOMEKIT + orphan GL_TYPO_ORPHAN on stderr:\n{err}"
+        );
+    }
+
+    // Issue #44 [10/11]: No double-compressed zImage + initramfs check (kernel.fragment + --zimage binary!)
+    {
+        let fx = make_clean_fixture("double-compressed-kfrag");
+        std::fs::write(
+            fx.path().join("board/mazda-gen1/kernel.fragment"),
+            format!("{CLEAN_KFRAG}CONFIG_INITRAMFS_COMPRESSION_GZIP=y\n"),
+        )
+        .unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("Double-compressed initramfs config enabled"),
+            "expected [10/11] kernel.fragment double-compression fail on stderr:\n{err}"
+        );
+    }
+    {
+        let fx = make_clean_fixture("zimage-binary-check");
+        let good_zimg = fx.path().join("zImage-single");
+        let bad_zimg = fx.path().join("zImage-double");
+        let py = Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                "import gzip, sys\n\
+                 raw_cpio = b'070701' + b'0'*104 + b'TRAILER!!!\\0' + b'\\0'*64\n\
+                 img_good = b'ARM_KERNEL_STUB' * 8 + raw_cpio\n\
+                 img_bad = b'ARM_KERNEL_STUB' * 8 + gzip.compress(raw_cpio)\n\
+                 open(sys.argv[1], 'wb').write(b'ZIMG_HDR' + gzip.compress(img_good))\n\
+                 open(sys.argv[2], 'wb').write(b'ZIMG_HDR' + gzip.compress(img_bad))\n",
+            ])
+            .arg(&good_zimg)
+            .arg(&bad_zimg)
+            .status()
+            .expect("generate synthetic zImage fixtures");
+        assert!(py.success());
+
+        let good_out = Command::new("bash")
+            .arg(&script)
+            .arg("--strict")
+            .arg("--root")
+            .arg(fx.path())
+            .arg("--zimage")
+            .arg(&good_zimg)
+            .output()
+            .expect("run gate on single-compressed zImage");
+        assert!(
+            good_out.status.success(),
+            "single-compressed zImage should pass:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&good_out.stdout),
+            String::from_utf8_lossy(&good_out.stderr)
+        );
+
+        let bad_out = Command::new("bash")
+            .arg(&script)
+            .arg("--strict")
+            .arg("--root")
+            .arg(fx.path())
+            .arg("--zimage")
+            .arg(&bad_zimg)
+            .output()
+            .expect("run gate on double-compressed zImage");
+        let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+        assert!(
+            !bad_out.status.success() && bad_err.contains("DOUBLE_COMPRESSED"),
+            "double-compressed zImage MUST FAIL:\nstderr:\n{bad_err}"
+        );
+    }
+
+    // Issue #44 [11/11]: Unreaped Command::spawn() guard MUST catch unreaped & discarded children!
+    {
+        let fx = make_clean_fixture("unreaped-command-spawn");
+        std::fs::write(
+            fx.path().join("crates/greenlight-demo/src/lib.rs"),
+            "use std::process::Command;\n\
+             pub fn leak_zombie() { let _c = Command::new(\"sleep\").arg(\"1\").spawn(); }\n",
+        )
+        .unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("Unreaped Command::spawn()"),
+            "expected [11/11] unreaped Command::spawn() failure on stderr:\n{err}"
+        );
+
+        std::fs::write(
+            fx.path().join("crates/greenlight-demo/src/lib.rs"),
+            "use std::process::Command;\n\
+             pub fn discard_child() { let _ = Command::new(\"btmgmt\").spawn(); }\n\
+             pub fn fake_wait(mut c: std::process::Child) { let _ = c.wait(); }\n",
+        )
+        .unwrap();
+        let (ok2, _out2, err2) = run_gate(&script, fx.path());
+        assert!(
+            !ok2 && err2.contains("Discarded Command::spawn() Child handle"),
+            "expected [11/11] discarded Child failure on stderr:\n{err2}"
+        );
+    }
 }

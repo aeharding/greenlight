@@ -27,7 +27,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Verify Shell & Python Script Syntax (bash -n, POSIX sh -n & py_compile)
+      - name: Install BusyBox ash for Target Init/Hook Syntax Validation (#44)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox-static
+
+      - name: Verify Shell & Python Script Syntax (bash -n, BusyBox sh -n & py_compile)
         run: |
           for f in scripts/*.sh; do
             [ -f "$f" ] || { echo "Expected shell script not found: $f" >&2; exit 1; }
@@ -35,7 +40,7 @@ jobs:
           done
           for f in board/mazda-gen1/init/* scripts/carrier-hook/*.sh scripts/early-boot/*.sh scripts/bootstrap/*.sh; do
             [ -f "$f" ] || { echo "Expected POSIX sh script not found: $f" >&2; exit 1; }
-            sh -n "$f"
+            busybox sh -n "$f"
           done
           PY_TMP="$(mktemp -d /tmp/gl-py-syntax.XXXXXX)"
           trap 'rm -rf "$PY_TMP"' EXIT
@@ -44,7 +49,7 @@ jobs:
             python3 -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$f" "$PY_TMP/$(basename "$f").pyc"
           done
 
-      - name: Verify Zero-Brick, GLSL ES 1.00, DRM, HAL, Licensing & Privacy Invariants (7/7)
+      - name: Verify Zero-Brick, GLSL, DRM, HAL, Privacy & Scar-Prevention Invariants (11/11)
         run: ./scripts/check-safety-invariants.sh --strict
 
       - name: Run Standalone greenlight-bootstrap, Zero-Serial v74 .up Trigger & Open Connect Co-Residency Suite (#32, #38)

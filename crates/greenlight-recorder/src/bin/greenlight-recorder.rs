@@ -31,12 +31,13 @@ mod linux_daemon {
     };
     use std::collections::VecDeque;
     use std::fs::{self, File, OpenOptions};
-    use std::io::{BufWriter, Read, Write};
+    use std::io::{self, BufWriter, ErrorKind, Read, Write};
     use std::net::{TcpStream, UdpSocket};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::UnixDatagram;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, SyncSender, TrySendError};
     use std::sync::{Arc, Mutex};
@@ -49,11 +50,133 @@ mod linux_daemon {
     const AUTO_COOLDOWN_SECS: u64 = 60;
     const POST_TRIGGER_SECS: u64 = 4;
     const FINALIZE_QUEUE_DEPTH: usize = 4;
+    const RAM_RECORDER_ROOT: &str = "/tmp/greenlight-recorder";
+    const MAX_CMD_STDOUT_BYTES: usize = 256 * 1024;
+    const RESERVED_SYSTEM_LABELS: &[&str] = &["CMUBOOT", "GL_SYS_A", "GL_SYS_B", "GL_DATA"];
 
     static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 
     extern "C" fn on_signal(_sig: libc::c_int) {
         STOP_FLAG.store(true, Ordering::SeqCst);
+    }
+
+    /// Exponential bounded backoff (`1s -> 2s -> 4s -> 8s -> 15s` cap) preventing tight crash/retry loops (#44).
+    struct BoundedBackoff {
+        current: Duration,
+        initial: Duration,
+        max: Duration,
+        healthy_reset: Duration,
+    }
+
+    impl BoundedBackoff {
+        fn new() -> Self {
+            Self {
+                current: Duration::from_secs(1),
+                initial: Duration::from_secs(1),
+                max: Duration::from_secs(15),
+                healthy_reset: Duration::from_secs(30),
+            }
+        }
+
+        fn next_delay(&mut self) -> Duration {
+            let d = self.current;
+            self.current = self.current.saturating_mul(2).min(self.max);
+            d
+        }
+
+        fn maybe_reset_after(&mut self, healthy_elapsed: Duration) {
+            if healthy_elapsed >= self.healthy_reset {
+                self.current = self.initial;
+            }
+        }
+    }
+
+    /// Sleep in short 50 ms slices so `SIGTERM`/`SIGINT` interrupts backoff or telemetry promptly.
+    fn sleep_interruptible(dur: Duration) {
+        let deadline = Instant::now() + dur;
+        while !STOP_FLAG.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let step = (deadline - now).min(Duration::from_millis(50));
+            thread::sleep(step);
+        }
+    }
+
+    struct CmdResult {
+        success: bool,
+        timed_out: bool,
+        stdout: Vec<u8>,
+    }
+
+    /// Run a short diagnostic/mount subprocess with a strict timeout, non-blocking stdout drain,
+    /// and guaranteed `.kill()` + `.wait()` reaping (zero zombies, zero pipe-buffer deadlocks).
+    fn run_cmd_bounded(prog: &str, args: &[&str], timeout: Duration) -> io::Result<CmdResult> {
+        let mut child = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+
+        let mut stdout = child.stdout.take();
+        if let Some(ref s) = stdout {
+            unsafe {
+                let fd = s.as_raw_fd();
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut drain_stdout = |stdout: &mut Option<std::process::ChildStdout>, out: &mut Vec<u8>| {
+            let Some(pipe) = stdout.as_mut() else {
+                return;
+            };
+            loop {
+                match pipe.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if out.len() < MAX_CMD_STDOUT_BYTES {
+                            let keep = (MAX_CMD_STDOUT_BYTES - out.len()).min(n);
+                            out.extend_from_slice(&tmp[..keep]);
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        };
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            drain_stdout(&mut stdout, &mut out);
+            match child.try_wait()? {
+                Some(status) => {
+                    drain_stdout(&mut stdout, &mut out);
+                    return Ok(CmdResult {
+                        success: status.success(),
+                        timed_out: false,
+                        stdout: out,
+                    });
+                }
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drain_stdout(&mut stdout, &mut out);
+                    return Ok(CmdResult {
+                        success: false,
+                        timed_out: true,
+                        stdout: out,
+                    });
+                }
+                None => thread::sleep(Duration::from_millis(10)),
+            }
+        }
     }
 
     struct PendingIncident {
@@ -77,16 +200,27 @@ mod linux_daemon {
         events: Vec<Arc<[u8]>>,
     }
 
+    fn is_forbidden_block_name(dev_name: &str) -> bool {
+        // Zero-Brick Invariant (#1): NEVER touch internal eMMC (`mmcblk*`), raw flash (`mtd*`/`ubi*`),
+        // virtual devices (`loop*`/`ram*`/`zram*`/`dm-*`), or anything other than USB mass storage (`sd*`).
+        if dev_name.starts_with("mmcblk")
+            || dev_name.starts_with("mtd")
+            || dev_name.starts_with("ubi")
+            || dev_name.starts_with("loop")
+            || dev_name.starts_with("ram")
+            || dev_name.starts_with("zram")
+            || dev_name.starts_with("dm-")
+        {
+            return true;
+        }
+        !dev_name.starts_with("sd")
+    }
+
     fn is_removable_block(dev_name: &str) -> bool {
-        // Strictly reject internal eMMC/NAND/MTD even if ever enabled; allow USB sd* or removable mmcblk0
-        if dev_name.starts_with("mtd") || dev_name.starts_with("mmcblk2") {
+        if is_forbidden_block_name(dev_name) {
             return false;
         }
-        let base = if dev_name.starts_with("mmcblk") {
-            dev_name.split('p').next().unwrap_or(dev_name)
-        } else {
-            dev_name.trim_end_matches(|c: char| c.is_ascii_digit())
-        };
+        let base = dev_name.trim_end_matches(|c: char| c.is_ascii_digit());
         let sys_rem = format!("/sys/block/{base}/removable");
         if let Ok(s) = fs::read_to_string(&sys_rem)
             && s.trim() == "1"
@@ -103,6 +237,82 @@ mod linux_daemon {
         false
     }
 
+    fn is_reserved_system_label(label: &str) -> bool {
+        let trimmed = label.trim().trim_end_matches('\0');
+        RESERVED_SYSTEM_LABELS
+            .iter()
+            .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
+    }
+
+    /// Inspect the first 2 KiB of a block device header to extract a FAT16/FAT32 or ext2/3/4 label
+    /// without invoking external tools (guards `CMUBOOT`, `GL_SYS_A`, `GL_SYS_B`, `GL_DATA`).
+    fn parse_fs_label_from_header(hdr: &[u8]) -> Option<String> {
+        // ext2/3/4 superblock sits at byte offset 1024: magic 0xEF53 at +0x38, volume name at +0x78 (16B)
+        if hdr.len() >= 1024 + 0x88 && hdr[1024 + 0x38] == 0x53 && hdr[1024 + 0x39] == 0xEF {
+            let raw = &hdr[1024 + 0x78..1024 + 0x88];
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let lbl = String::from_utf8_lossy(&raw[..end]).trim().to_string();
+            if !lbl.is_empty() {
+                return Some(lbl);
+            }
+        }
+        // FAT32 BPB signature 0x28/0x29 at offset 0x42, 11-byte ASCII volume label at 0x47
+        if hdr.len() >= 512 && hdr[510] == 0x55 && hdr[511] == 0xAA {
+            if matches!(hdr[0x42], 0x28 | 0x29) && &hdr[0x52..0x57] == b"FAT32" {
+                let lbl = String::from_utf8_lossy(&hdr[0x47..0x52]).trim().to_string();
+                if !lbl.is_empty() && lbl != "NO NAME" {
+                    return Some(lbl);
+                }
+            }
+            // FAT12/FAT16 BPB signature 0x28/0x29 at offset 0x26, 11-byte ASCII volume label at 0x2B
+            if matches!(hdr[0x26], 0x28 | 0x29) && &hdr[0x36..0x39] == b"FAT" {
+                let lbl = String::from_utf8_lossy(&hdr[0x2B..0x36]).trim().to_string();
+                if !lbl.is_empty() && lbl != "NO NAME" {
+                    return Some(lbl);
+                }
+            }
+        }
+        None
+    }
+
+    fn device_has_reserved_label(dev_path: &str) -> bool {
+        let Ok(mut f) = File::open(dev_path) else {
+            return false;
+        };
+        let mut buf = [0u8; 2048];
+        let mut read_total = 0usize;
+        while read_total < buf.len() {
+            match f.read(&mut buf[read_total..]) {
+                Ok(0) => break,
+                Ok(n) => read_total += n,
+                Err(_) => break,
+            }
+        }
+        parse_fs_label_from_header(&buf[..read_total])
+            .is_some_and(|lbl| is_reserved_system_label(&lbl))
+    }
+
+    fn device_is_mounted(dev_path: &str, mounts: &str) -> bool {
+        mounts
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(dev_path))
+    }
+
+    fn mountpoint_backing_is_safe(mp: &str, mounts: &str) -> bool {
+        for line in mounts.lines() {
+            let mut cols = line.split_whitespace();
+            let Some(src) = cols.next() else { continue };
+            let Some(target) = cols.next() else { continue };
+            if target == mp {
+                let dev_name = src.strip_prefix("/dev/").unwrap_or(src);
+                return !dev_name.starts_with("mmcblk")
+                    && !dev_name.starts_with("mtd")
+                    && !dev_name.starts_with("ubi");
+            }
+        }
+        false
+    }
+
     fn try_writable_root(mount_point: &Path) -> Option<PathBuf> {
         let root = mount_point.join("greenlight-recorder");
         fs::create_dir_all(&root).ok()?;
@@ -112,13 +322,13 @@ mod linux_daemon {
         Some(root)
     }
 
-    /// Safely use or mount the first writable removable USB flash drive or SD partition.
-    /// Checks `/mnt/recorder` and `/mnt/usb` (if already mounted rw), otherwise mounts removable
-    /// `/dev/sd*` or `/dev/mmcblk0*` `noatime` at `/mnt/recorder`. Falls back to RAM-only `/tmp`.
+    /// Safely use or mount the first writable removable USB flash drive (excluding internal eMMC/MTD
+    /// and Greenlight OS boot/system/data partitions `CMUBOOT`/`GL_SYS_A`/`GL_SYS_B`/`GL_DATA`).
+    /// Falls back cleanly to RAM-only `/tmp/greenlight-recorder` (never panics or touches boot SD!).
     fn mount_recorder_root() -> (PathBuf, bool) {
         let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
         for mp in ["/mnt/recorder", "/mnt/usb"] {
-            if mounts.lines().any(|l| l.split_whitespace().nth(1) == Some(mp))
+            if mountpoint_backing_is_safe(mp, &mounts)
                 && let Some(root) = try_writable_root(Path::new(mp))
             {
                 eprintln!("GLREC_STORAGE_EXISTING: {}", root.display());
@@ -128,10 +338,14 @@ mod linux_daemon {
 
         let mnt = Path::new("/mnt/recorder");
         let _ = fs::create_dir_all(mnt);
-        let candidates = ["sda1", "sda", "sdb1", "sdb", "mmcblk0p1", "mmcblk0"];
+        let candidates = ["sdb1", "sdb", "sdc1", "sdc", "sda1", "sda"];
         for dev in candidates {
             let dev_path = format!("/dev/{dev}");
-            if !Path::new(&dev_path).exists() || !is_removable_block(dev) {
+            if !Path::new(&dev_path).exists()
+                || !is_removable_block(dev)
+                || device_is_mounted(&dev_path, &mounts)
+                || device_has_reserved_label(&dev_path)
+            {
                 continue;
             }
             for fstype in ["vfat", "ext4"] {
@@ -140,25 +354,123 @@ mod linux_daemon {
                 } else {
                     "rw,noatime"
                 };
-                let ok = Command::new("/bin/mount")
-                    .args(["-t", fstype, "-o", opts, &dev_path, "/mnt/recorder"])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
+                let ok = run_cmd_bounded(
+                    "/bin/mount",
+                    &["-t", fstype, "-o", opts, &dev_path, "/mnt/recorder"],
+                    Duration::from_secs(3),
+                )
+                .map(|r| r.success)
+                .unwrap_or(false);
                 if ok {
                     if let Some(root) = try_writable_root(mnt) {
-                        eprintln!("GLREC_STORAGE_MOUNTED: {dev_path} ({fstype}) -> {}", root.display());
+                        eprintln!(
+                            "GLREC_STORAGE_MOUNTED: {dev_path} ({fstype}) -> {}",
+                            root.display()
+                        );
                         return (root, true);
                     }
-                    let _ = Command::new("/bin/umount").arg("/mnt/recorder").status();
+                    let _ = run_cmd_bounded("/bin/umount", &["/mnt/recorder"], Duration::from_secs(3));
                 }
             }
         }
 
-        let fallback = PathBuf::from("/tmp/greenlight-recorder");
+        let fallback = PathBuf::from(RAM_RECORDER_ROOT);
         let _ = fs::create_dir_all(&fallback);
         eprintln!("GLREC_STORAGE_RAM_ONLY: {}", fallback.display());
         (fallback, false)
+    }
+
+    struct ActiveSession {
+        root_dir: PathBuf,
+        incidents_dir: PathBuf,
+        session_dir: PathBuf,
+        boot_id: String,
+        writer: GlrecWriter<File>,
+        on_removable: bool,
+    }
+
+    fn open_session_at_root(root_dir: &Path, on_removable: bool) -> io::Result<ActiveSession> {
+        let sessions_dir = root_dir.join("sessions");
+        let incidents_dir = root_dir.join("incidents");
+        fs::create_dir_all(&sessions_dir)?;
+        fs::create_dir_all(&incidents_dir)?;
+
+        let boot_id = next_boot_id(&sessions_dir);
+        let session_dir = sessions_dir.join(&boot_id);
+        fs::create_dir_all(&session_dir)?;
+        prune_oldest_dirs(&sessions_dir, SESSIONS_QUOTA_BYTES, Some(&boot_id));
+        prune_oldest_dirs(&incidents_dir, INCIDENTS_QUOTA_BYTES, None);
+
+        let ev_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(session_dir.join("events.glrec"))?;
+
+        Ok(ActiveSession {
+            root_dir: root_dir.to_path_buf(),
+            incidents_dir,
+            session_dir,
+            boot_id,
+            writer: GlrecWriter::new(ev_file),
+            on_removable,
+        })
+    }
+
+    /// Open the active `.glrec` session on `preferred_root`, automatically falling back to
+    /// `ram_fallback_root` if removable storage disappears or turns read-only (zero crash-loops!).
+    fn open_session_with_fallback(
+        preferred_root: &Path,
+        on_removable: bool,
+        ram_fallback_root: &Path,
+    ) -> io::Result<ActiveSession> {
+        match open_session_at_root(preferred_root, on_removable) {
+            Ok(sess) => Ok(sess),
+            Err(primary_err) if on_removable && preferred_root != ram_fallback_root => {
+                eprintln!(
+                    "GLREC_STORAGE_FALLBACK_RAM: primary={} err={primary_err}",
+                    preferred_root.display()
+                );
+                open_session_at_root(ram_fallback_root, false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn bind_flightrec_socket_with_backoff(
+        path: &str,
+        backoff: &mut BoundedBackoff,
+    ) -> Option<UnixDatagram> {
+        while !STOP_FLAG.load(Ordering::Relaxed) {
+            if let Some(parent) = Path::new(path).parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::remove_file(path);
+            match UnixDatagram::bind(path) {
+                Ok(sock) => {
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+                    unsafe {
+                        let sz: libc::c_int = 2 * 1024 * 1024;
+                        libc::setsockopt(
+                            sock.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_RCVBUF,
+                            &sz as *const _ as *const libc::c_void,
+                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                        );
+                    }
+                    return Some(sock);
+                }
+                Err(e) => {
+                    let delay = backoff.next_delay();
+                    eprintln!(
+                        "GLREC_SOCK_BIND_RETRY: path={path} err={e} backoff_ms={}",
+                        delay.as_millis()
+                    );
+                    sleep_interruptible(delay);
+                }
+            }
+        }
+        None
     }
 
     fn dir_size_bytes(path: &Path) -> u64 {
@@ -253,11 +565,11 @@ mod linux_daemon {
             }
         };
         let run = |prog: &str, args: &[&str]| -> String {
-            Command::new(prog)
-                .args(args)
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_else(|e| format!("err: {e}\n"))
+            match run_cmd_bounded(prog, args, Duration::from_secs(2)) {
+                Ok(res) if !res.timed_out => String::from_utf8_lossy(&res.stdout).into_owned(),
+                Ok(_) => format!("err: timeout ({prog})\n"),
+                Err(e) => format!("err: {e}\n"),
+            }
         };
         let readf = |p: &str| fs::read_to_string(p).unwrap_or_else(|e| format!("err: {e}\n"));
 
@@ -415,12 +727,16 @@ mod linux_daemon {
         let _ = stream.flush();
     }
 
-    fn spawn_kmsg_thread(internal_tx: Arc<Mutex<VecDeque<Vec<u8>>>>) {
+    fn spawn_kmsg_thread(internal_tx: Arc<Mutex<VecDeque<Vec<u8>>>>) -> JoinHandle<()> {
         thread::spawn(move || {
-            let Ok(mut f) = OpenOptions::new().read(true).open("/dev/kmsg") else {
+            let Ok(mut f) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open("/dev/kmsg")
+            else {
                 return;
             };
-            // Seek to current end? No, read from boot so early kernel boot warnings are captured too!
+            // Read from boot so early kernel boot warnings are captured too, without blocking SIGTERM!
             let mut buf = [0u8; 2048];
             while !STOP_FLAG.load(Ordering::Relaxed) {
                 match f.read(&mut buf) {
@@ -429,9 +745,13 @@ mod linux_daemon {
                         // /dev/kmsg format: "<prio>,<seq>,<ts_us>,<flags>;<message>\n"
                         if let Some((hdr, body)) = raw.split_once(';') {
                             let parts: Vec<&str> = hdr.split(',').collect();
-                            let level = parts.first().and_then(|s| s.parse::<u8>().ok()).unwrap_or(6) & 7;
+                            let level =
+                                parts.first().and_then(|s| s.parse::<u8>().ok()).unwrap_or(6) & 7;
                             let seq = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                            let k_ts = parts.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or_else(mono_us);
+                            let k_ts = parts
+                                .get(2)
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or_else(mono_us);
                             let msg = body.trim().to_string();
                             let rec = FlightRecord {
                                 ts_us: k_ts,
@@ -446,10 +766,13 @@ mod linux_daemon {
                             }
                         }
                     }
-                    _ => thread::sleep(Duration::from_millis(50)),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        sleep_interruptible(Duration::from_millis(50));
+                    }
+                    _ => sleep_interruptible(Duration::from_millis(50)),
                 }
             }
-        });
+        })
     }
 
     fn parse_cpu_totals() -> Option<[(u64, u64); 2]> {
@@ -472,11 +795,14 @@ mod linux_daemon {
         Some(out)
     }
 
-    fn spawn_telemetry_thread(internal_tx: Arc<Mutex<VecDeque<Vec<u8>>>>) {
+    fn spawn_telemetry_thread(internal_tx: Arc<Mutex<VecDeque<Vec<u8>>>>) -> JoinHandle<()> {
         thread::spawn(move || {
             let mut prev_cpu = parse_cpu_totals().unwrap_or([(0, 0); 2]);
             while !STOP_FLAG.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_secs(1));
+                sleep_interruptible(Duration::from_secs(1));
+                if STOP_FLAG.load(Ordering::Relaxed) {
+                    break;
+                }
                 let cur_cpu = parse_cpu_totals().unwrap_or(prev_cpu);
                 let pct = |i: usize| -> u8 {
                     let di = cur_cpu[i].0.saturating_sub(prev_cpu[i].0);
@@ -524,11 +850,15 @@ mod linux_daemon {
                 }
 
                 let (mut rssi_dbm, mut rx_mbps_x10, mut tx_retries, mut tx_failed) = (0i32, 0u32, 0u64, 0u64);
-                if let Ok(out) = Command::new("/usr/bin/iw")
-                    .args(["dev", "wlan0", "station", "dump"])
-                    .output()
+                if Path::new("/sys/class/net/wlan0").exists()
+                    && let Ok(res) = run_cmd_bounded(
+                        "/usr/bin/iw",
+                        &["dev", "wlan0", "station", "dump"],
+                        Duration::from_millis(800),
+                    )
+                    && res.success
                 {
-                    let txt = String::from_utf8_lossy(&out.stdout);
+                    let txt = String::from_utf8_lossy(&res.stdout);
                     for line in txt.lines() {
                         let t = line.trim();
                         if let Some(rest) = t.strip_prefix("signal avg:") {
@@ -590,7 +920,7 @@ mod linux_daemon {
                     q.push_back(bytes);
                 }
             }
-        });
+        })
     }
 
     pub fn run() {
@@ -601,56 +931,50 @@ mod linux_daemon {
             libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         }
 
-        let _ = fs::create_dir_all("/run/greenlight");
-        let _ = fs::remove_file(FLIGHTREC_SOCK_PATH);
-        let sock = UnixDatagram::bind(FLIGHTREC_SOCK_PATH).expect("bind flightrec.sock");
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
-        unsafe {
-            let sz: libc::c_int = 2 * 1024 * 1024;
-            libc::setsockopt(
-                sock.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                &sz as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+        let mut backoff = BoundedBackoff::new();
+        let Some(sock) = bind_flightrec_socket_with_backoff(FLIGHTREC_SOCK_PATH, &mut backoff)
+        else {
+            eprintln!("GREENLIGHT_RECORDER_STOPPED_CLEANLY");
+            return;
+        };
 
-        let (root_dir, on_removable) = mount_recorder_root();
-        let sessions_dir = root_dir.join("sessions");
-        let incidents_dir = root_dir.join("incidents");
-        let _ = fs::create_dir_all(&sessions_dir);
-        let _ = fs::create_dir_all(&incidents_dir);
+        let ram_root = PathBuf::from(RAM_RECORDER_ROOT);
+        let mut session = loop {
+            if STOP_FLAG.load(Ordering::Relaxed) {
+                eprintln!("GREENLIGHT_RECORDER_STOPPED_CLEANLY");
+                return;
+            }
+            let (preferred_root, on_removable) = mount_recorder_root();
+            match open_session_with_fallback(&preferred_root, on_removable, &ram_root) {
+                Ok(s) => break s,
+                Err(e) => {
+                    let delay = backoff.next_delay();
+                    eprintln!(
+                        "GLREC_SESSION_OPEN_RETRY: err={e} backoff_ms={}",
+                        delay.as_millis()
+                    );
+                    sleep_interruptible(delay);
+                }
+            }
+        };
+        let started_healthy_at = Instant::now();
 
-        let boot_id = next_boot_id(&sessions_dir);
-        let session_dir = sessions_dir.join(&boot_id);
-        let _ = fs::create_dir_all(&session_dir);
-        prune_oldest_dirs(&sessions_dir, SESSIONS_QUOTA_BYTES, Some(&boot_id));
-        prune_oldest_dirs(&incidents_dir, INCIDENTS_QUOTA_BYTES, None);
-
-        let uname = Command::new("/bin/uname")
-            .arg("-a")
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        let uname = run_cmd_bounded("/bin/uname", &["-a"], Duration::from_secs(1))
+            .ok()
+            .filter(|r| r.success)
+            .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
             .unwrap_or_default();
         let meta = serde_json::json!({
-            "boot_id": boot_id,
+            "boot_id": session.boot_id,
             "uname": uname,
-            "removable_storage": on_removable,
-            "storage_root": root_dir.to_string_lossy(),
+            "removable_storage": session.on_removable,
+            "storage_root": session.root_dir.to_string_lossy(),
             "started_mono_us": mono_us(),
         });
         let _ = fs::write(
-            session_dir.join("session.json"),
+            session.session_dir.join("session.json"),
             serde_json::to_string_pretty(&meta).unwrap_or_default(),
         );
-
-        let ev_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(session_dir.join("events.glrec"))
-            .expect("open events.glrec");
-        let mut writer = GlrecWriter::new(ev_file);
 
         let collector_host: Option<String> = std::env::var("GL_COLLECTOR_HOST")
             .ok()
@@ -663,16 +987,17 @@ mod linux_daemon {
         });
         let udp_target = collector_host.as_ref().map(|h| format!("{h}:5514"));
 
-        let internal_q: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
-        spawn_kmsg_thread(Arc::clone(&internal_q));
-        spawn_telemetry_thread(Arc::clone(&internal_q));
+        let internal_q: Arc<Mutex<VecDeque<Vec<u8>>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(256)));
+        let kmsg_handle = spawn_kmsg_thread(Arc::clone(&internal_q));
+        let telem_handle = spawn_telemetry_thread(Arc::clone(&internal_q));
         let (finalize_tx, finalize_worker) = spawn_incident_worker();
 
         eprintln!(
             "GREENLIGHT_RECORDER_READY: sock={} dir={} removable={} collector={}",
             FLIGHTREC_SOCK_PATH,
-            session_dir.display(),
-            on_removable,
+            session.session_dir.display(),
+            session.on_removable,
             collector_host.as_deref().unwrap_or("disabled")
         );
 
@@ -682,17 +1007,23 @@ mod linux_daemon {
         let mut last_auto_incident = Instant::now() - Duration::from_secs(AUTO_COOLDOWN_SECS);
         let mut pending_inc: Option<PendingIncident> = None;
         let mut incident_seq = 0u32;
+        let mut consecutive_write_errs = 0u32;
 
         let ingest_line = |raw: &[u8],
-                               ring: &mut VecDeque<(u64, Arc<[u8]>)>,
-                               writer: &mut GlrecWriter<File>,
-                               pending_inc: &mut Option<PendingIncident>,
-                               last_auto_incident: &mut Instant,
-                               incident_seq: &mut u32| {
+                           ring: &mut VecDeque<(u64, Arc<[u8]>)>,
+                           session: &mut ActiveSession,
+                           pending_inc: &mut Option<PendingIncident>,
+                           last_auto_incident: &mut Instant,
+                           incident_seq: &mut u32,
+                           consecutive_write_errs: &mut u32| {
             if let (Some(u), Some(target)) = (udp_mirror.as_ref(), udp_target.as_deref()) {
                 let _ = u.send_to(raw, target);
             }
-            let _ = writer.push_raw_line(raw);
+            if session.writer.push_raw_line(raw).is_err() {
+                *consecutive_write_errs = consecutive_write_errs.saturating_add(1);
+            } else {
+                *consecutive_write_errs = 0;
+            }
             let parsed = serde_json::from_slice::<FlightRecord>(raw).ok();
             let ts = parsed.as_ref().map(|r| r.ts_us).unwrap_or_else(mono_us);
             if ring.len() >= MAX_RING_EVENTS {
@@ -704,7 +1035,8 @@ mod linux_daemon {
                 && let Some((reason, bypass)) = rec.anomaly_trigger()
             {
                 let can_start = pending_inc.is_none()
-                    && (bypass || last_auto_incident.elapsed() >= Duration::from_secs(AUTO_COOLDOWN_SECS));
+                    && (bypass
+                        || last_auto_incident.elapsed() >= Duration::from_secs(AUTO_COOLDOWN_SECS));
                 if can_start {
                     if !bypass {
                         *last_auto_incident = Instant::now();
@@ -712,7 +1044,7 @@ mod linux_daemon {
                     *incident_seq += 1;
                     let id = format!(
                         "{}-inc{:03}-{}",
-                        boot_id,
+                        session.boot_id,
                         *incident_seq,
                         sanitize_reason(&reason)
                     );
@@ -724,18 +1056,31 @@ mod linux_daemon {
                         trigger_ts_us: ts,
                         finalize_at: Instant::now() + Duration::from_secs(POST_TRIGGER_SECS),
                     });
-                } else if bypass && let Some(ref mut cur) = *pending_inc && !cur.manual {
+                } else if bypass
+                    && let Some(ref mut cur) = *pending_inc
+                    && !cur.manual
+                {
                     // Upgrade an in-flight auto-incident to the user's manual bookmark so it is never lost!
                     cur.manual = true;
                     cur.reason = reason.clone();
-                    cur.id = format!("{}-inc{:03}-{}", boot_id, *incident_seq, sanitize_reason(&reason));
+                    cur.id = format!(
+                        "{}-inc{:03}-{}",
+                        session.boot_id,
+                        *incident_seq,
+                        sanitize_reason(&reason)
+                    );
                     cur.finalize_at = Instant::now() + Duration::from_secs(POST_TRIGGER_SECS);
-                    eprintln!("GLREC_INCIDENT_UPGRADED_MANUAL: id={} reason={reason}", cur.id);
+                    eprintln!(
+                        "GLREC_INCIDENT_UPGRADED_MANUAL: id={} reason={reason}",
+                        cur.id
+                    );
                 }
             }
         };
 
         while !STOP_FLAG.load(Ordering::Relaxed) {
+            backoff.maybe_reset_after(started_healthy_at.elapsed());
+
             // 1. Drain Unix datagram socket events
             let mut drained = 0usize;
             while drained < 256 {
@@ -744,10 +1089,11 @@ mod linux_daemon {
                         ingest_line(
                             &rx_buf[..n],
                             &mut ring,
-                            &mut writer,
+                            &mut session,
                             &mut pending_inc,
                             &mut last_auto_incident,
                             &mut incident_seq,
+                            &mut consecutive_write_errs,
                         );
                         drained += 1;
                     }
@@ -761,19 +1107,37 @@ mod linux_daemon {
                     ingest_line(
                         &line,
                         &mut ring,
-                        &mut writer,
+                        &mut session,
                         &mut pending_inc,
                         &mut last_auto_incident,
                         &mut incident_seq,
+                        &mut consecutive_write_errs,
                     );
                 }
             }
 
-            // 3. Periodic power-loss-safe block flush + fdatasync every 2s
+            // 3. Periodic power-loss-safe block flush + fdatasync every 2s (with RAM fallback on I/O fail)
             if last_sync.elapsed() >= Duration::from_secs(2) {
-                let _ = writer.flush_block();
-                let _ = writer.inner_mut().sync_data();
+                if session.writer.flush_block().is_err()
+                    || session.writer.inner_mut().sync_data().is_err()
+                {
+                    consecutive_write_errs = consecutive_write_errs.saturating_add(1);
+                } else {
+                    consecutive_write_errs = 0;
+                }
                 last_sync = Instant::now();
+            }
+
+            if consecutive_write_errs >= 5 && session.on_removable {
+                eprintln!(
+                    "GLREC_STORAGE_IO_FALLBACK_RAM: errs={} switching to {}",
+                    consecutive_write_errs,
+                    ram_root.display()
+                );
+                if let Ok(ram_sess) = open_session_at_root(&ram_root, false) {
+                    session = ram_sess;
+                    consecutive_write_errs = 0;
+                }
             }
 
             // 4. Offload any ready incident to the single background worker thread!
@@ -791,11 +1155,11 @@ mod linux_daemon {
                     .collect();
                 let job = FinalizeJob {
                     id: inc.id.clone(),
-                    boot_id: boot_id.clone(),
+                    boot_id: session.boot_id.clone(),
                     reason: inc.reason,
                     manual: inc.manual,
                     trigger_ts_us: inc.trigger_ts_us,
-                    incidents_dir: incidents_dir.clone(),
+                    incidents_dir: session.incidents_dir.clone(),
                     ring_shm_path: PathBuf::from(H264_RING_SHM_PATH),
                     collector_host: collector_host.clone(),
                     capture_sys_snapshot: true,
@@ -808,12 +1172,15 @@ mod linux_daemon {
         }
 
         // Flush and durably sync the main session `.glrec` FIRST (<5ms) on SIGTERM / ACC_OFF
-        // before joining the background incident worker so the 3s powerdown window never drops
-        // the final session block even if an SD incident dump is in flight!
-        let _ = writer.flush_block();
-        let _ = writer.inner_mut().sync_all();
+        // before joining background threads so the 3s powerdown window never drops the final block
+        // and leaves zero detached threads or zombie children!
+        let _ = session.writer.flush_block();
+        let _ = session.writer.inner_mut().sync_all();
         drop(finalize_tx);
+        let _ = kmsg_handle.join();
+        let _ = telem_handle.join();
         let _ = finalize_worker.join();
+        let _ = fs::remove_file(FLIGHTREC_SOCK_PATH);
         eprintln!("GREENLIGHT_RECORDER_STOPPED_CLEANLY");
     }
 
@@ -914,6 +1281,96 @@ mod linux_daemon {
             assert_eq!(meta["video_frames"], 21);
 
             let _ = fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn bounded_backoff_caps_at_15s_and_resets_after_healthy_window() {
+            let mut b = BoundedBackoff::new();
+            assert_eq!(b.next_delay(), Duration::from_secs(1));
+            assert_eq!(b.next_delay(), Duration::from_secs(2));
+            assert_eq!(b.next_delay(), Duration::from_secs(4));
+            assert_eq!(b.next_delay(), Duration::from_secs(8));
+            assert_eq!(b.next_delay(), Duration::from_secs(15));
+            assert_eq!(b.next_delay(), Duration::from_secs(15));
+            b.maybe_reset_after(Duration::from_secs(10));
+            assert_eq!(b.next_delay(), Duration::from_secs(15));
+            b.maybe_reset_after(Duration::from_secs(30));
+            assert_eq!(b.next_delay(), Duration::from_secs(1));
+        }
+
+        #[test]
+        fn zero_brick_block_filter_rejects_emmc_mtd_and_reserved_boot_labels() {
+            assert!(is_forbidden_block_name("mmcblk0"));
+            assert!(is_forbidden_block_name("mmcblk0p1"));
+            assert!(is_forbidden_block_name("mmcblk2"));
+            assert!(is_forbidden_block_name("mtd0"));
+            assert!(is_forbidden_block_name("ubi0_0"));
+            assert!(is_forbidden_block_name("loop0"));
+            assert!(!is_forbidden_block_name("sdb1"));
+
+            assert!(is_reserved_system_label("CMUBOOT"));
+            assert!(is_reserved_system_label("gl_sys_a"));
+            assert!(is_reserved_system_label("GL_SYS_B"));
+            assert!(is_reserved_system_label("GL_DATA"));
+            assert!(!is_reserved_system_label("MY_USB_LOG"));
+
+            let mut fat32 = [0u8; 2048];
+            fat32[510] = 0x55;
+            fat32[511] = 0xAA;
+            fat32[0x42] = 0x29;
+            fat32[0x52..0x57].copy_from_slice(b"FAT32");
+            fat32[0x47..0x52].copy_from_slice(b"CMUBOOT    ");
+            assert_eq!(parse_fs_label_from_header(&fat32).as_deref(), Some("CMUBOOT"));
+
+            let mut ext4 = [0u8; 2048];
+            ext4[1024 + 0x38] = 0x53;
+            ext4[1024 + 0x39] = 0xEF;
+            ext4[1024 + 0x78..1024 + 0x7F].copy_from_slice(b"GL_DATA");
+            assert_eq!(parse_fs_label_from_header(&ext4).as_deref(), Some("GL_DATA"));
+
+            let mounts = "/dev/mmcblk0p1 /mnt/emmc ext4 ro 0 0\n/dev/sdb1 /mnt/usb vfat rw 0 0\n";
+            assert!(!mountpoint_backing_is_safe("/mnt/emmc", mounts));
+            assert!(mountpoint_backing_is_safe("/mnt/usb", mounts));
+            assert!(device_is_mounted("/dev/sdb1", mounts));
+            assert!(!device_is_mounted("/dev/sdc1", mounts));
+        }
+
+        #[test]
+        fn open_session_falls_back_to_ram_when_primary_path_fails() {
+            let tmp = std::env::temp_dir().join(format!(
+                "glrec-fallback-test-{}-{}",
+                std::process::id(),
+                mono_us()
+            ));
+            fs::create_dir_all(&tmp).unwrap();
+            // Create a regular file at `primary` so `create_dir_all(primary/sessions)` fails cleanly.
+            let bad_primary = tmp.join("blocked-primary");
+            fs::write(&bad_primary, b"not-a-dir").unwrap();
+            let ram_root = tmp.join("ram-fallback");
+
+            let sess = open_session_with_fallback(&bad_primary, true, &ram_root)
+                .expect("should fall back to RAM root without panicking");
+            assert!(!sess.on_removable);
+            assert_eq!(sess.root_dir, ram_root);
+            assert!(sess.session_dir.join("events.glrec").exists());
+
+            let _ = fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn run_cmd_bounded_captures_output_and_reaps_timed_out_child() {
+            let ok = run_cmd_bounded("/bin/sh", &["-c", "printf hello"], Duration::from_secs(2))
+                .expect("spawn sh");
+            assert!(ok.success);
+            assert!(!ok.timed_out);
+            assert_eq!(ok.stdout, b"hello");
+
+            let t0 = Instant::now();
+            let to = run_cmd_bounded("/bin/sh", &["-c", "sleep 5"], Duration::from_millis(120))
+                .expect("spawn sleep");
+            assert!(!to.success);
+            assert!(to.timed_out);
+            assert!(t0.elapsed() < Duration::from_secs(2));
         }
     }
 }

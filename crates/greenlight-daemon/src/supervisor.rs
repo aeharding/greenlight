@@ -48,6 +48,7 @@ use greenlight_carplay::ContinuityEvent;
 use greenlight_compositor::projection_shm::{self, PROJECTION_SHM_PATH};
 use greenlight_compositor::ui::{HardwareStatus, SCREEN_H, SCREEN_W};
 use greenlight_daemon::vehicle_hal_ipc::{HudGuidanceSource, VehicleHalIpcServer};
+use greenlight_fastconnect::profiler::{BootProfiler, BootStage};
 use greenlight_hal::{
     AudioCommand, AudioStream, CarCommand, CarEvent, CarKey, DisplayCommand, HalEnvelope,
     InputEvent, PowerEvent, ProjectionKind, ReverseSource, RotaryId, ShutdownReason, TouchPhase,
@@ -62,17 +63,143 @@ use greenlight_kodo::state::{
     TouchEventKind, CAT_DISPLAY, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
     SYSTEM_ROW_REVERSE_GUIDES,
 };
-use greenlight_persist::UserSettings;
+use greenlight_persist::{IlluminationMode, UserSettings};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::UdpSocket;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const CAMERA_SHM_PATH: &str = "/dev/shm/greenlight-camera.bgra";
+
+/// Thread-safe, idempotent monotonic `BOOT_STAGE` waterfall emitter (#44).
+///
+/// Emits each milestone at most once to both stdout (canonical `BOOT_STAGE stage=... ts_us=...`
+/// format parsed by `greenlight-boot-prof` / `scripts/bench-e2e.sh`) and the Flight Recorder
+/// (`FlightEvent::BootStage`).
+struct BootWaterfall {
+    seen: Mutex<HashSet<&'static str>>,
+    emitter: FlightEmitter,
+}
+
+impl BootWaterfall {
+    fn new(emitter: FlightEmitter) -> Self {
+        Self {
+            seen: Mutex::new(HashSet::new()),
+            emitter,
+        }
+    }
+
+    fn claim(&self, stage_name: &'static str) -> bool {
+        self.seen
+            .lock()
+            .map(|mut s| s.insert(stage_name))
+            .unwrap_or(false)
+    }
+
+    fn emit_stage(&self, stage: BootStage, detail: Option<&str>) -> bool {
+        if !self.claim(stage.as_str()) {
+            return false;
+        }
+        let ts_us = greenlight_recorder::mono_us();
+        println!("{}", BootProfiler::format_log_line(stage, ts_us, detail));
+        self.emitter.emit(FlightEvent::BootStage {
+            stage: stage.as_str().into(),
+            detail: detail.map(str::to_string),
+        });
+        true
+    }
+
+    fn emit_custom(&self, stage: &'static str, detail: Option<&str>) -> bool {
+        if !self.claim(stage) {
+            return false;
+        }
+        let ts_us = greenlight_recorder::mono_us();
+        let line = format_custom_boot_stage_line(stage, ts_us, detail);
+        println!("{line}");
+        self.emitter.emit(FlightEvent::BootStage {
+            stage: stage.into(),
+            detail: detail.map(str::to_string),
+        });
+        true
+    }
+}
+
+fn format_custom_boot_stage_line(stage: &str, ts_us: u64, detail: Option<&str>) -> String {
+    match detail {
+        Some(d) => {
+            let clean: String = d
+                .chars()
+                .map(|c| if c.is_ascii_graphic() { c } else { '_' })
+                .collect();
+            let trimmed = clean.trim_matches('_');
+            if trimmed.is_empty() {
+                format!("BOOT_STAGE stage={stage} ts_us={ts_us}")
+            } else {
+                format!("BOOT_STAGE stage={stage} ts_us={ts_us} detail={trimmed}")
+            }
+        }
+        None => format!("BOOT_STAGE stage={stage} ts_us={ts_us}"),
+    }
+}
+
+/// Cold-boot T=0 backlight & display-sleep policy (#43, #44).
+///
+/// - FMVSS 111 Reverse at boot: unconditional `0 ms` bright bypass (`>= PREWAKE_REVERSE_MIN_BRIGHTNESS`).
+/// - Door-unlock pre-wake (`ACC=OFF`): stealth-dark (`brightness=0`, `display_sleeping=true`).
+/// - Normal cold boot: gate backlight dark (`0`) until Frame 0 DRM swap completes (zero white flash).
+fn initial_cold_boot_brightness(
+    init_rev: bool,
+    prewake_cfg: &PreWakeRuntimeConfig,
+    prewake_init_acc_on: bool,
+) -> (u16, bool) {
+    let rev_min = POSTDRIVE_MIN_RESTORE_BRIGHTNESS.max(PREWAKE_REVERSE_MIN_BRIGHTNESS);
+    if init_rev {
+        let br = if prewake_cfg.enabled {
+            prewake_cfg.reverse_brightness.max(rev_min)
+        } else {
+            5000
+        };
+        return (br.min(5000), false);
+    }
+    if prewake_cfg.enabled && !prewake_init_acc_on {
+        return (0, true);
+    }
+    (0, false)
+}
+
+/// Target brightness and smooth-reveal flag once Frame 0 has swapped to DRM (#43, #44).
+fn post_first_frame_reveal_brightness(
+    preview: &UserSettings,
+    rev_now: bool,
+    prewake_cfg: &PreWakeRuntimeConfig,
+    prewake_init_acc_on: bool,
+    current_desired: u16,
+) -> (u16, bool) {
+    let rev_min = POSTDRIVE_MIN_RESTORE_BRIGHTNESS.max(PREWAKE_REVERSE_MIN_BRIGHTNESS);
+    if rev_now {
+        let br = if prewake_cfg.enabled {
+            prewake_cfg.reverse_brightness.max(rev_min)
+        } else {
+            5000
+        };
+        return (current_desired.max(br).min(5000), false);
+    }
+    if prewake_cfg.enabled && !prewake_init_acc_on {
+        return (0, false);
+    }
+    let hydrated = match preview.display.illumination_mode {
+        IlluminationMode::Night => {
+            (preview.display.night_brightness as i32 + preview.display.night_trim_offset as i32)
+                .clamp(1, 5000) as u16
+        }
+        _ => preview.display.day_brightness.clamp(1, 5000),
+    };
+    (current_desired.max(hydrated).min(5000), true)
+}
 
 fn emit_hal_command(ts_ms: u64, cmd: CarCommand) {
     if let Ok(line) = HalEnvelope::command(ts_ms, cmd).to_ndjson_line() {
@@ -177,10 +304,11 @@ impl DisplayBackend {
         matches!(self, Self::KodoGles(h) if h.dmabuf_stream_live())
     }
 
-    fn drain_video_ipc(&mut self, video_ipc: &mut Option<VideoIpcServer>) {
+    fn drain_video_ipc(&mut self, video_ipc: &mut Option<VideoIpcServer>) -> bool {
         let (Self::KodoGles(host), Some(ipc)) = (self, video_ipc) else {
-            return;
+            return false;
         };
+        let mut saw_registered = false;
         if ipc.accept_if_ready() {
             host.clear_dmabufs(None);
         }
@@ -188,6 +316,7 @@ impl DisplayBackend {
             match ev {
                 VideoEvent::Registered { info, fds } => {
                     host.register_dmabufs(info, fds, Some(ipc));
+                    saw_registered = true;
                 }
                 VideoEvent::Present { buf_idx } => {
                     host.enqueue_dmabuf_present(buf_idx, Some(ipc));
@@ -198,6 +327,7 @@ impl DisplayBackend {
                 }
             }
         }
+        saw_registered
     }
 }
 
@@ -218,6 +348,10 @@ struct SupervisorShared {
 }
 
 pub fn run_cmu_supervisor() {
+    let boot_t = Instant::now();
+    let waterfall = Arc::new(BootWaterfall::new(FlightEmitter::new("daemon")));
+    waterfall.emit_stage(BootStage::GreenlightdReady, Some("exec"));
+
     let mut health_gate = DaemonHealthGate::default();
     health_gate.clear_stale();
 
@@ -252,13 +386,16 @@ pub fn run_cmu_supervisor() {
         prewake_bridge: Arc::new(PreWakeVipBridge::new(prewake_cfg.enabled)),
         in_live_carplay_flag: Arc::new(AtomicBool::new(false)),
         display_sleeping: Arc::new(AtomicBool::new(false)),
-        desired_brightness: Arc::new(AtomicU16::new(5000)),
+        // Hold cold-boot backlight dark (0) until Frame 0 DRM swap completes (#43, #44).
+        desired_brightness: Arc::new(AtomicU16::new(0)),
         postdrive_darkened: Arc::new(AtomicBool::new(false)),
         carplay_hid: Arc::new(Mutex::new(CarPlayHidState::default())),
         dual_rev: Arc::new(DualSourceReverse::new()),
         ui_events: Arc::new(Mutex::new(VecDeque::new())),
         vip_tx_queue: Arc::new(Mutex::new(VecDeque::new())),
     };
+
+    let rev_min_bl = POSTDRIVE_MIN_RESTORE_BRIGHTNESS.max(PREWAKE_REVERSE_MIN_BRIGHTNESS);
 
     // 1. Direct SoC GPIO43 (DI_VIP_SHIFTR) synchronous T=0 sample + 5 ms poller (FMVSS 111).
     let _rev_gpio_handle = {
@@ -271,7 +408,6 @@ pub fn run_cmu_supervisor() {
         let rev_pd_dark_bg = Arc::clone(&shared.postdrive_darkened);
         let gpio_hid_sock = UdpSocket::bind("127.0.0.1:0").ok();
         let gpio_rec = FlightEmitter::new("daemon");
-        let rev_min_bl = POSTDRIVE_MIN_RESTORE_BRIGHTNESS.max(PREWAKE_REVERSE_MIN_BRIGHTNESS);
         reverse_gpio::linux::init_and_spawn_reverse_gpio(rev_bg, move |engaged| {
             if engaged || rev_edge.is_hardware_reverse() {
                 rev_pd_dark_bg.store(false, Ordering::Release);
@@ -291,21 +427,14 @@ pub fn run_cmu_supervisor() {
         })
     };
 
-    // Sample `dual_rev` AFTER synchronous T=0 GPIO43 init so Reverse at boot is never stealth-dark.
-    if prewake_cfg.enabled && !prewake_init_acc_on {
-        if shared.dual_rev.is_effective_reverse() {
-            shared.display_sleeping.store(false, Ordering::Release);
-            shared.desired_brightness.store(
-                prewake_cfg
-                    .reverse_brightness
-                    .max(PREWAKE_REVERSE_MIN_BRIGHTNESS),
-                Ordering::Release,
-            );
-        } else {
-            shared.display_sleeping.store(true, Ordering::Release);
-            shared.desired_brightness.store(0, Ordering::Release);
-        }
-    }
+    // Sample `dual_rev` AFTER synchronous T=0 GPIO43 init: Reverse bypasses cold-boot dark gate in 0 ms!
+    let init_rev_t0 = shared.dual_rev.is_effective_reverse();
+    let (init_br, init_sleeping) =
+        initial_cold_boot_brightness(init_rev_t0, &prewake_cfg, prewake_init_acc_on);
+    shared.desired_brightness.store(init_br, Ordering::Release);
+    shared
+        .display_sleeping
+        .store(init_sleeping, Ordering::Release);
 
     // 2. Start Renesas VIP SPI + 400 ms DO_WDI watchdog + Power/Sleep thread IMMEDIATELY (T=0).
     let vip_handle = spawn_vip_thread(VipThreadArgs {
@@ -326,40 +455,138 @@ pub fn run_cmu_supervisor() {
         prewake_bridge: Arc::clone(&shared.prewake_bridge),
     });
 
-    // 3. Background silicon probe (zero stall on frame-0 paint; stealth-brightness aware).
+    // Gate signaling `Option<bool>` (Some(smooth_reveal)) once Frame 0 DRM swap completes.
+    let first_frame_gate: Arc<(Mutex<Option<bool>>, Condvar)> =
+        Arc::new((Mutex::new(None), Condvar::new()));
+
+    // 3. Background LVDS reveal, touch handoff, deferred I2C probes & early-boot radio telemetry.
+    //    Runs strictly OFF the Frame-0 critical path (except 0 ms FMVSS 111 Reverse backlight wake).
     {
         let probe_status = Arc::clone(&shared.hw_status);
         let probe_brightness = Arc::clone(&shared.desired_brightness);
+        let probe_rev = Arc::clone(&shared.dual_rev);
+        let probe_ui_events = Arc::clone(&shared.ui_events);
+        let probe_cp_live = Arc::clone(&shared.in_live_carplay_flag);
+        let probe_sleeping = Arc::clone(&shared.display_sleeping);
+        let probe_gate = Arc::clone(&first_frame_gate);
+        let probe_wf = Arc::clone(&waterfall);
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(80));
-            probe::run_hw_probe(Some(&probe_status), Some(&probe_brightness));
+            let mut smooth_reveal = false;
+            if !init_rev_t0 {
+                // Wait for Frame 0 DRM swap while polling Reverse every 10 ms (0 ms FMVSS 111 bypass).
+                let (lock, cvar) = &*probe_gate;
+                let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(smooth) = *ready {
+                        smooth_reveal = smooth;
+                        break;
+                    }
+                    if probe_rev.is_effective_reverse() {
+                        smooth_reveal = false;
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(ready, Duration::from_millis(10))
+                        .unwrap_or_else(|e| e.into_inner());
+                    ready = guard;
+                }
+            }
+
+            let (_, applied_br) = probe::apply_initial_lvds_brightness(
+                Some(&probe_status),
+                &probe_brightness,
+                &probe_rev,
+                smooth_reveal && !probe_rev.is_effective_reverse(),
+            );
+            if applied_br > 0 {
+                probe_wf.emit_custom(
+                    "backlight_revealed",
+                    Some(&format!("brightness={applied_br}")),
+                );
+            }
+
+            // Spawn LVDS UART1 touch thread AFTER initial reveal closes `/dev/ttymxc0` (zero contention).
+            let lvds_spawn_t = Instant::now();
+            input::spawn_lvds_touch_thread(
+                probe_ui_events,
+                Arc::clone(&probe_brightness),
+                probe_cp_live,
+                probe_sleeping,
+            );
+
+            // If we started stealth-dark (applied_br < rev_min_bl), watch for Reverse edges during
+            // `input.rs`'s 600 ms open delay (stop at 450 ms -> >=135 ms UART1 safety margin!).
+            if applied_br < rev_min_bl {
+                while lvds_spawn_t.elapsed() < Duration::from_millis(450) {
+                    if probe_rev.is_effective_reverse() {
+                        let (_, rev_br) = probe::apply_initial_lvds_brightness(
+                            Some(&probe_status),
+                            &probe_brightness,
+                            &probe_rev,
+                            false,
+                        );
+                        probe_wf.emit_custom(
+                            "backlight_revealed",
+                            Some(&format!("brightness={rev_br},reason=reverse")),
+                        );
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+
+            // Ensure Frame 0 DRM/EGL init finished before running slow I2C probes (MFi GPIO16 + ADV7180).
+            {
+                let (lock, cvar) = &*probe_gate;
+                let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while ready.is_none() {
+                    ready = cvar.wait(ready).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+
+            // Live `--cmu`: read-only ADV7180 probe (NEVER force synthetic color bars in live mode!).
+            probe::run_deferred_i2c_probes(Some(&probe_status), false);
+            probe::refresh_subsystems(Some(&probe_status), None);
             println!("=== GREENLIGHT_CMU_SUPERVISOR_RUNNING ===");
+
+            let mut hostapd_seen = false;
+            let mut fe80_seen = false;
+            let mut last_full_refresh = Instant::now();
+            let early_poll_deadline = Instant::now() + Duration::from_secs(15);
             loop {
-                thread::sleep(Duration::from_secs(2));
-                probe::refresh_subsystems(Some(&probe_status), None);
+                if !hostapd_seen
+                    && (Path::new("/var/run/hostapd/wlan0").exists()
+                        || Path::new("/tmp/greenlight-ap-up").exists())
+                {
+                    hostapd_seen = true;
+                    probe_wf.emit_stage(BootStage::HostapdReady, Some("ap_up"));
+                }
+                if !fe80_seen && probe::has_ipv6_link_local("wlan0") {
+                    fe80_seen = true;
+                    probe_wf.emit_stage(BootStage::Wlan0Fe80Ready, Some("if_inet6"));
+                }
+
+                let fast_poll = (!hostapd_seen || !fe80_seen) && Instant::now() < early_poll_deadline;
+                if fast_poll {
+                    thread::sleep(Duration::from_millis(100));
+                    if last_full_refresh.elapsed() >= Duration::from_secs(2) {
+                        probe::refresh_subsystems(Some(&probe_status), None);
+                        last_full_refresh = Instant::now();
+                    }
+                } else {
+                    thread::sleep(Duration::from_secs(2));
+                    probe::refresh_subsystems(Some(&probe_status), None);
+                    last_full_refresh = Instant::now();
+                }
             }
         });
     }
 
-    // 4. Open CODA960 DMABUF video IPC, SHM projection/camera readers, UART5 RDS, touch & UDP ctl.
-    let video_ipc = VideoIpcServer::bind(VIDEO_SOCK_PATH);
-    let proj_reader =
-        projection_shm::linux::ProjectionShmReader::open_or_create(PROJECTION_SHM_PATH).ok();
-    let cam_reader =
-        projection_shm::linux::ProjectionShmReader::open_or_create(CAMERA_SHM_PATH).ok();
-    let uart5_rds_rx = spawn_uart5_rds_reader();
-
-    input::spawn_lvds_touch_thread(
-        Arc::clone(&shared.ui_events),
-        Arc::clone(&shared.desired_brightness),
-        Arc::clone(&shared.in_live_carplay_flag),
-        Arc::clone(&shared.display_sleeping),
-    );
-    input::spawn_control_udp_thread(Arc::clone(&shared.ui_events));
-
-    // 5. Single unified 60 FPS compositor thread (EGL context strictly single-thread local).
-    let boot_t = Instant::now();
-    let hid_sock = UdpSocket::bind("127.0.0.1:0").ok();
+    // 4. Single unified 60 FPS compositor thread (spawned IMMEDIATELY before SHM/IPC/UART5!).
+    //    EGL context stays strictly single-thread local; DRM Frame 0 paints FIRST so exec -> glass
+    //    stays <= 300 ms, then cold-boot backlight gate releases and non-critical IPC binds next.
+    let ui_gate = Arc::clone(&first_frame_gate);
+    let ui_wf = Arc::clone(&waterfall);
     let _ui_thread = thread::spawn(move || {
         let preview = shared.persist_rt.settings_snapshot();
         let (backend, engine, init_rev) = DisplayBackend::open(
@@ -370,6 +597,42 @@ pub fn run_cmu_supervisor() {
             &shared.hw_status,
             &mut health_gate,
         );
+        let backend_tag = if backend.is_kodo_gles() {
+            "kodo_gles2"
+        } else {
+            "cpu_drm"
+        };
+        let exec_ms = boot_t.elapsed().as_millis();
+        let frame_detail = format!("backend={backend_tag},exec_ms={exec_ms}");
+        ui_wf.emit_stage(BootStage::DrmReady, Some(&frame_detail));
+        ui_wf.emit_custom("kodo_first_frame", Some(&frame_detail));
+
+        // Release cold-boot backlight gate ONLY after Frame 0 has swapped to DRM!
+        let (reveal_br, smooth_reveal) = post_first_frame_reveal_brightness(
+            &preview,
+            shared.dual_rev.is_effective_reverse(),
+            &prewake_cfg,
+            prewake_init_acc_on,
+            shared.desired_brightness.load(Ordering::Acquire),
+        );
+        shared.desired_brightness.store(reveal_br, Ordering::Release);
+        {
+            let (lock, cvar) = &*ui_gate;
+            let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *ready = Some(smooth_reveal);
+            cvar.notify_all();
+        }
+
+        // Now bind CODA960 DMABUF video IPC, SHM buffers, UART5 RDS & UDP control off Frame-0 path.
+        let video_ipc = VideoIpcServer::bind(VIDEO_SOCK_PATH);
+        let proj_reader =
+            projection_shm::linux::ProjectionShmReader::open_or_create(PROJECTION_SHM_PATH).ok();
+        let cam_reader =
+            projection_shm::linux::ProjectionShmReader::open_or_create(CAMERA_SHM_PATH).ok();
+        let uart5_rds_rx = spawn_uart5_rds_reader();
+        input::spawn_control_udp_thread(Arc::clone(&shared.ui_events));
+        let hid_sock = UdpSocket::bind("127.0.0.1:0").ok();
+
         CompositorRuntime::new(CompositorBoot {
             backend,
             engine,
@@ -385,6 +648,7 @@ pub fn run_cmu_supervisor() {
             hid_sock,
             cli_args,
             boot_t,
+            waterfall: ui_wf,
         })
         .run();
     });
@@ -407,6 +671,7 @@ struct CompositorBoot {
     hid_sock: Option<UdpSocket>,
     cli_args: Vec<String>,
     boot_t: Instant,
+    waterfall: Arc<BootWaterfall>,
 }
 
 #[derive(Default)]
@@ -428,6 +693,7 @@ struct LoopCounters {
     last_cam_live: bool,
     last_ui_brightness: u16,
     last_proj_seq: u32,
+    shm_has_frame: bool,
     last_cam_seq: u32,
     cam_has_frame: bool,
     last_presented_screen: Option<Screen>,
@@ -507,6 +773,7 @@ struct CompositorRuntime {
     aa_runtime: Option<AaRuntime>,
     hid_sock: Option<UdpSocket>,
     ui_rec: FlightEmitter,
+    waterfall: Arc<BootWaterfall>,
     boot_t: Instant,
 
     // Hot-loop state & zero-alloc scratch buffers
@@ -539,6 +806,7 @@ impl CompositorRuntime {
             hid_sock,
             cli_args,
             boot_t,
+            waterfall,
         } = boot;
 
         if !backend.supports_video_ipc() && video_ipc.is_some() {
@@ -685,6 +953,7 @@ impl CompositorRuntime {
             aa_runtime,
             hid_sock,
             ui_rec: FlightEmitter::new("daemon"),
+            waterfall,
             boot_t,
             vhal_late_hydrated: is_persistent && initial_vhal_hydrated,
             vhal_late_eq_hydrated: is_persistent,
@@ -1597,7 +1866,10 @@ impl CompositorRuntime {
             }
 
             // 2. Drain CODA960 DMABUF video IPC, CarPlay Continuity IPC, UART5 RDS & VIP Tuner RX
-            self.backend.drain_video_ipc(&mut self.video_ipc);
+            if self.backend.drain_video_ipc(&mut self.video_ipc) {
+                self.waterfall
+                    .emit_stage(BootStage::VpuClientAttach, Some("dmabuf_registered"));
+            }
 
             self.continuity_events.clear();
             let poll_res = self
@@ -1607,6 +1879,19 @@ impl CompositorRuntime {
                 self.subsys.on_continuity_client_accepted();
             }
             for cev in self.continuity_events.drain(..) {
+                match &cev {
+                    ContinuityEvent::Hello { .. } => {
+                        self.waterfall
+                            .emit_stage(BootStage::MdnsAnnounced, Some("continuity_hello"));
+                    }
+                    ContinuityEvent::SessionState {
+                        connected: true, ..
+                    } => {
+                        self.waterfall
+                            .emit_stage(BootStage::RtspSetup, Some("session_connected"));
+                    }
+                    _ => {}
+                }
                 self.subsys
                     .on_continuity_event(cev, now_ms, &mut self.engine, now_s);
             }
@@ -1624,7 +1909,17 @@ impl CompositorRuntime {
                 }
             }
 
-            // 3. Projection (CarPlay + optional AA), Backup Camera & USB Audio liveness
+            // 2b. Bind pending CODA960 DMABUF & upload fallback SHM frame BEFORE CarPlay liveness
+            //     so `Screen::CarPlay` NEVER presents a black/unpopulated texture on attach (#43, #44).
+            let bound_dmabuf_idx = if !rev_hw {
+                if let DisplayBackend::KodoGles(ref mut host) = self.backend {
+                    host.bind_pending_dmabuf(self.video_ipc.as_ref())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let dmabuf_live = self.backend.dmabuf_stream_live();
             let proj_hdr = self.proj_reader.as_ref().map(|r| r.header());
             let shm_carplay_live = proj_hdr
@@ -1632,12 +1927,32 @@ impl CompositorRuntime {
                     h.magic == projection_shm::PROJECTION_MAGIC && h.active == 1 && h.frame_seq > 0
                 })
                 .unwrap_or(false);
+            let mut proj_frame_updated = false;
+            if !shm_carplay_live {
+                self.counters.shm_has_frame = false;
+                self.counters.last_proj_seq = 0;
+            } else if !rev_hw && !dmabuf_live {
+                let seq = proj_hdr.map(|h| h.frame_seq).unwrap_or(0);
+                if seq != self.counters.last_proj_seq
+                    && let Some(r) = self.proj_reader.as_ref()
+                    && let Some(copied_seq) = r.copy_frame_if_active(&mut self.proj_buf)
+                {
+                    self.counters.last_proj_seq = copied_seq;
+                    self.counters.shm_has_frame = true;
+                    proj_frame_updated = true;
+                    if let DisplayBackend::KodoGles(ref mut host) = self.backend {
+                        host.upload_projection_bgra(&self.proj_buf);
+                    }
+                }
+            }
+
+            // 3. Projection (CarPlay + optional AA), Backup Camera & USB Audio liveness
             let suppress_cp_video = self
                 .aa_runtime
                 .as_ref()
                 .is_some_and(|rt| rt.coordinator().suppresses_carplay_video_attribution(now_ms));
             if self.subsys.on_video_stream_live(
-                (dmabuf_live || shm_carplay_live) && !suppress_cp_video,
+                (dmabuf_live || self.counters.shm_has_frame) && !suppress_cp_video,
                 now_ms,
                 &mut self.engine,
                 now_s,
@@ -1832,21 +2147,7 @@ impl CompositorRuntime {
                 self.counters.last_presented_screen = Some(screen_now);
             }
 
-            // 9. Update SHM projection/camera buffers, poll Offline Maps, and present via backend
-            let mut proj_frame_updated = false;
-            if !rev_hw && !dmabuf_live && shm_carplay_live {
-                let seq = proj_hdr.map(|h| h.frame_seq).unwrap_or(0);
-                if seq != self.counters.last_proj_seq
-                    && let Some(r) = self.proj_reader.as_ref()
-                    && let Some(copied_seq) = r.copy_frame_if_active(&mut self.proj_buf)
-                {
-                    self.counters.last_proj_seq = copied_seq;
-                    proj_frame_updated = true;
-                    if let DisplayBackend::KodoGles(ref mut host) = self.backend {
-                        host.upload_projection_bgra(&self.proj_buf);
-                    }
-                }
-            }
+            // 9. Update SHM camera buffer, poll Offline Maps, and present via backend
             if !cam_live {
                 if self.counters.cam_has_frame {
                     if let DisplayBackend::KodoGles(ref mut host) = self.backend {
@@ -1879,11 +2180,6 @@ impl CompositorRuntime {
 
             match &mut self.backend {
                 DisplayBackend::KodoGles(host) => {
-                    let bound_dmabuf_idx = if !rev_hw {
-                        host.bind_pending_dmabuf(self.video_ipc.as_ref())
-                    } else {
-                        None
-                    };
                     let flip_t0 = Instant::now();
                     match host.render_and_swap(
                         &self.engine,
@@ -1899,6 +2195,10 @@ impl CompositorRuntime {
                             }
                             if let Some(buf_idx) = bound_dmabuf_idx {
                                 self.counters.dmabuf_frames_presented += 1;
+                                if !rev_hw {
+                                    self.waterfall
+                                        .emit_stage(BootStage::FirstIdrOnGlass, Some("dmabuf"));
+                                }
                                 let gap_us =
                                     flip_t0.duration_since(self.last_overlay_flip).as_micros()
                                         as u32;
@@ -1913,6 +2213,9 @@ impl CompositorRuntime {
                                     live: now_live_cp,
                                     dmabuf: true,
                                 });
+                            } else if proj_frame_updated && !rev_hw && now_live_cp {
+                                self.waterfall
+                                    .emit_stage(BootStage::FirstIdrOnGlass, Some("shm"));
                             }
                         }
                         Err(e) => {
@@ -1937,6 +2240,10 @@ impl CompositorRuntime {
                         frame_start: now,
                     }) {
                         self.counters.fps_frames += 1;
+                        if proj_frame_updated && !rev_hw && now_live_cp {
+                            self.waterfall
+                                .emit_stage(BootStage::FirstIdrOnGlass, Some("cpu_shm"));
+                        }
                     }
                 }
             }
@@ -1976,5 +2283,71 @@ impl CompositorRuntime {
                 self.fps_timer = Instant::now();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_boot_backlight_gate_holds_dark_normally_and_bypasses_on_reverse() {
+        let normal_pw = PreWakeRuntimeConfig::default();
+        assert_eq!(initial_cold_boot_brightness(false, &normal_pw, true), (0, false));
+        let (rev_br, rev_sleep) = initial_cold_boot_brightness(true, &normal_pw, true);
+        assert_eq!(rev_br, 5000);
+        assert!(!rev_sleep);
+
+        let enabled_pw = PreWakeRuntimeConfig {
+            enabled: true,
+            ..PreWakeRuntimeConfig::default()
+        };
+        assert_eq!(initial_cold_boot_brightness(false, &enabled_pw, false), (0, true));
+        let (pw_rev_br, pw_rev_sleep) = initial_cold_boot_brightness(true, &enabled_pw, false);
+        assert!(pw_rev_br >= PREWAKE_REVERSE_MIN_BRIGHTNESS);
+        assert!(!pw_rev_sleep);
+    }
+
+    #[test]
+    fn post_first_frame_reveal_respects_day_night_prewake_and_reverse() {
+        let mut settings = UserSettings::default();
+        settings.display.day_brightness = 4200;
+        settings.display.night_brightness = 1800;
+        let normal_pw = PreWakeRuntimeConfig::default();
+
+        assert_eq!(
+            post_first_frame_reveal_brightness(&settings, false, &normal_pw, true, 0),
+            (4200, true)
+        );
+        settings.display.illumination_mode = IlluminationMode::Night;
+        assert_eq!(
+            post_first_frame_reveal_brightness(&settings, false, &normal_pw, true, 0),
+            (1800, true)
+        );
+
+        let enabled_pw = PreWakeRuntimeConfig {
+            enabled: true,
+            ..PreWakeRuntimeConfig::default()
+        };
+        assert_eq!(
+            post_first_frame_reveal_brightness(&settings, false, &enabled_pw, false, 0),
+            (0, false)
+        );
+        let (rev_br, rev_smooth) =
+            post_first_frame_reveal_brightness(&settings, true, &enabled_pw, false, 0);
+        assert!(rev_br >= PREWAKE_REVERSE_MIN_BRIGHTNESS);
+        assert!(!rev_smooth);
+    }
+
+    #[test]
+    fn boot_waterfall_emits_each_stage_once_and_sanitizes_custom_lines() {
+        let wf = BootWaterfall::new(FlightEmitter::new("test"));
+        assert!(wf.emit_stage(BootStage::GreenlightdReady, Some("exec")));
+        assert!(!wf.emit_stage(BootStage::GreenlightdReady, Some("duplicate")));
+        assert!(wf.emit_custom("kodo_first_frame", Some("backend=kodo_gles2,exec_ms=112")));
+        assert!(!wf.emit_custom("kodo_first_frame", Some("dup")));
+
+        let line = format_custom_boot_stage_line("kodo_first_frame", 123_456, Some("a b\nc"));
+        assert_eq!(line, "BOOT_STAGE stage=kodo_first_frame ts_us=123456 detail=a_b_c");
     }
 }

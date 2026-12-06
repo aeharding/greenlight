@@ -82,6 +82,12 @@ pub struct FlightRecord {
 pub enum FlightEvent {
     /// Manual bookmark (`glctl mark` or Commander long-press Mute) or auto-incident trigger.
     Mark { reason: String, manual: bool },
+    /// Monotonic boot / fast-connect waterfall milestone (`greenlight-boot-prof` compatible).
+    BootStage {
+        stage: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
     /// Raw LVDS UART1 touch sample (`phase`: 0=Down, 1=Move, 2=Up).
     TouchRaw {
         slot: u8,
@@ -1114,5 +1120,23 @@ mod tests {
         let clip = snapshot_h264_ring_bytes(&buf).expect("should keep valid frame 1 cleanly");
         assert_eq!(clip.frames.len(), 1);
         assert_eq!(clip.frames[0].seq, 1);
+    }
+
+    #[test]
+    fn boot_stage_event_roundtrips_json_and_never_triggers_anomaly() {
+        let rec = FlightRecord {
+            ts_us: 420_000,
+            src: "daemon".into(),
+            ev: FlightEvent::BootStage {
+                stage: "drm_ready".into(),
+                detail: Some("backend=kodo_gles2,exec_ms=138".into()),
+            },
+        };
+        assert_eq!(rec.anomaly_trigger(), None);
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(json.contains("\"t\":\"boot_stage\""));
+        assert!(json.contains("\"stage\":\"drm_ready\""));
+        let decoded: FlightRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, rec);
     }
 }
