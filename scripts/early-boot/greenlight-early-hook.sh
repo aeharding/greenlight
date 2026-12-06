@@ -153,20 +153,8 @@ authorize_cmuboot_usb_chain() {
     done
 }
 
-# Opt-in early USB bring-up (GL_EARLY_USB_BRINGUP=1) verified against Stock 74.00.324A Probe #2:
-#   1. Load zero-dep usb-storage.ko if not yet loaded (harmless when usb_drivers.sh runs later).
-#   2. Assert DO_HOST1_PWR=1 and VIP DO_USB_PWR_EN=1 (stock steady state for 0424:2640 hub VBUS).
-#   3. Authorize strictly 0424:2640 + 0424:4040 on Bus 2 (never blanket authorized_default=1).
-run_early_usb_bringup() {
-    proc_mods="${SYSFS_ROOT}/proc/modules"
-    need_usb_storage=1
-    if [ -r "$proc_mods" ] && grep -Eq '^usb_storage[[:space:]]' "$proc_mods" 2>/dev/null; then
-        need_usb_storage=0
-    fi
-    if [ "$need_usb_storage" -eq 1 ] && [ -f "$USB_STORAGE_KO" ] && [ ! -L "$USB_STORAGE_KO" ]; then
-        "$INSMOD_BIN" "$USB_STORAGE_KO" >/dev/null 2>&1 || true
-    fi
-
+# Assert DO_HOST1_PWR=1 and VIP DO_USB_PWR_EN=1 idempotently (stock steady state for 0424:2640 VBUS).
+assert_early_usb_vbus() {
     for gname in DO_HOST1_PWR DO_USB_PWR_EN; do
         gval="${SYSFS_ROOT}/sys/class/gpio/${gname}/value"
         if [ -f "$gval" ] && [ ! -L "$gval" ] && [ -w "$gval" ]; then
@@ -176,7 +164,23 @@ run_early_usb_bringup() {
             fi
         fi
     done
+}
 
+# Opt-in early USB bring-up (GL_EARLY_USB_BRINGUP=1) verified against Stock 74.00.324A Probe #2:
+#   1. Load zero-dep usb-storage.ko if not yet loaded (harmless when usb_drivers.sh runs later).
+#   2. Assert DO_HOST1_PWR=1 and VIP DO_USB_PWR_EN=1 (stock steady state for 0424:2640 hub VBUS).
+#   3. Authorize strictly 0424:2640 + 0424:4040 on Bus 2 (never blanket authorized_default=1).
+run_early_usb_bringup() {
+    proc_mods="${SYSFS_ROOT}/proc/modules"
+    need_usb_storage=1
+    if [ -r "$proc_mods" ] && awk '$1 == "usb_storage" { found = 1; exit } END { exit(found ? 0 : 1) }' "$proc_mods" 2>/dev/null; then
+        need_usb_storage=0
+    fi
+    if [ "$need_usb_storage" -eq 1 ] && [ -f "$USB_STORAGE_KO" ] && [ ! -L "$USB_STORAGE_KO" ]; then
+        "$INSMOD_BIN" "$USB_STORAGE_KO" >/dev/null 2>&1 || true
+    fi
+
+    assert_early_usb_vbus
     authorize_cmuboot_usb_chain
 }
 
@@ -236,8 +240,10 @@ if [ -z "$BOOT_DIR" ] && [ "$SKIP_DEV_SCAN" != "1" ]; then
             write_state "ran"
             exit 0
         fi
-        # Re-check VID:PID allowlist on every tick so 2-1.1 (0424:4040) authorizes right after 2-1 (0424:2640)
+        # Re-check VBUS GPIOs (idempotent if already 1) & VID:PID allowlist on every tick so
+        # late-exported DO_USB_PWR_EN and 2-1.1 (0424:4040) after 2-1 (0424:2640) are caught cleanly
         if [ "$EARLY_USB_BRINGUP" = "1" ]; then
+            assert_early_usb_vbus
             authorize_cmuboot_usb_chain
         fi
         for cand in $MOUNT_CANDIDATES; do
