@@ -164,6 +164,9 @@ fn parse_common_boot_args(args: &[String], allow_platform: bool, allow_params: b
     }
 
     let (boot_dir, manifest_path) = resolve_boot_and_manifest(boot_dir, manifest_path);
+    if allow_platform {
+        platform_cfg.boot_mount_path = Some(boot_dir.clone());
+    }
     Ok(CommonBootArgs {
         boot_dir,
         manifest_path,

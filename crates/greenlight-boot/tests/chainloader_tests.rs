@@ -2231,3 +2231,183 @@ fn skip_once_arms_clears_on_next_boot_with_exit_14_and_never_burns_attempts() {
     let legacy = BootState::parse("schema=1\nstatus=settled\nremaining_attempts=2\nmax_attempts=2\nboot_count=3\n").unwrap();
     assert!(!legacy.skip_next_boot);
 }
+
+// ── 10. Real-Silicon Stock Mazda 74.00.324A Cold-Boot Regressions (#25/#32) ──
+
+#[test]
+fn pack_auto_kexec_mode_detects_jump_case_insensitively() {
+    let src = TempDir::new("auto-jump-case-src");
+    let out = TempDir::new("auto-jump-case-out");
+    let kexec_src = src.path().join("OC_KEXEC_JUMP-HW11.KO");
+    let kernel_src = src.path().join("zImage-7.3.7-greenlight-hw11");
+    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
+    let initramfs_src = src.path().join("initramfs-hw11.cpio.xz");
+    fs::write(&kexec_src, synthetic_kexec_bytes(b"JUMP-UPPER")).unwrap();
+    fs::write(&kernel_src, synthetic_zimage_with_end_header(8192, b"")).unwrap();
+    fs::write(&dtb_src, synthetic_dtb_bytes(b"DTB")).unwrap();
+    fs::write(&initramfs_src, b"\xfd7zXZ\x00XZ").unwrap();
+
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: out.path().to_path_buf(),
+        name: "Greenlight Case Test".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: None,
+        safety: SafetyPolicy::default(),
+        kexec_module_src: kexec_src,
+        kernel_src,
+        dtb_src,
+        initramfs_src,
+        boot_subdir: "boot".to_string(),
+        in_place: false,
+    })
+    .expect("pack uppercase jump module");
+
+    assert_eq!(packed.manifest.kexec_mode, KexecMode::Staged);
+    let raw_toml = fs::read_to_string(&packed.manifest_path).unwrap();
+    assert!(raw_toml.contains("kexec_mode = \"staged\""));
+}
+
+#[test]
+fn storage_quiesce_locks_cmuboot_strictly_and_tolerates_stock_data_persist_ebusy() {
+    use greenlight_boot::platform::{
+        MountState, QuiesceOps, QuiesceRollbackState, find_containing_mount, plan_quiesce_targets,
+        quiesce_mounts_with_ops, restore_mounts_with_ops,
+    };
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct MockQuiesceOps {
+        ro_results: BTreeMap<String, Result<(), i32>>,
+        freeze_results: BTreeMap<String, Result<(), i32>>,
+        log: Vec<String>,
+    }
+
+    impl QuiesceOps for MockQuiesceOps {
+        fn sync(&mut self) {
+            self.log.push("sync".to_string());
+        }
+        fn remount_ro(&mut self, mp: &str) -> Result<(), i32> {
+            self.log.push(format!("remount_ro:{mp}"));
+            self.ro_results.get(mp).copied().unwrap_or(Ok(()))
+        }
+        fn remount_rw(&mut self, mp: &str) -> Result<(), i32> {
+            self.log.push(format!("remount_rw:{mp}"));
+            Ok(())
+        }
+        fn freeze_fs(&mut self, mp: &str) -> Result<(), i32> {
+            self.log.push(format!("freeze:{mp}"));
+            self.freeze_results.get(mp).copied().unwrap_or(Err(libc::EOPNOTSUPP))
+        }
+        fn thaw_fs(&mut self, mp: &str) -> Result<(), i32> {
+            self.log.push(format!("thaw:{mp}"));
+            Ok(())
+        }
+    }
+
+    let proc_mounts = "\
+rootfs / rootfs rw 0 0
+/dev/mmcblk0p5 /tmp/mnt/data_persist relfs rw,noatime 0 0
+/dev/sda1 /tmp/mnt/cmuboot vfat rw,sync,noatime 0 0
+";
+
+    assert_eq!(
+        find_containing_mount(proc_mounts, "/tmp/mnt/cmuboot/boot"),
+        Some(("/tmp/mnt/cmuboot".to_string(), MountState::MountedReadWrite))
+    );
+    assert_eq!(
+        find_containing_mount(proc_mounts, "/tmp/unrelated"),
+        Some(("/".to_string(), MountState::MountedReadWrite))
+    );
+
+    // Case A: Real Stock Mazda 74.00.324A — CMUBOOT locks RO strictly, while /tmp/mnt/data_persist
+    // returns EBUSY (sm_svclauncher reflash.log fd) & relfs returns EOPNOTSUPP on FIFREEZE!
+    let targets = plan_quiesce_targets(
+        Some(proc_mounts),
+        Some("/tmp/mnt/cmuboot"),
+        "/tmp/mnt/data_persist",
+        true,
+    );
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].mount_point, "/tmp/mnt/cmuboot");
+    assert!(!targets[0].allow_ebusy);
+    assert_eq!(targets[1].mount_point, "/tmp/mnt/data_persist");
+    assert!(targets[1].allow_ebusy);
+
+    let mut ops_a = MockQuiesceOps::default();
+    ops_a.ro_results.insert("/tmp/mnt/data_persist".to_string(), Err(libc::EBUSY));
+    ops_a.freeze_results.insert("/tmp/mnt/data_persist".to_string(), Err(libc::EOPNOTSUPP));
+    let mut rb_a = QuiesceRollbackState::default();
+    quiesce_mounts_with_ops(&targets, &mut ops_a, &mut rb_a)
+        .expect("stock /tmp/mnt/data_persist EBUSY must succeed after double sync");
+    assert_eq!(rb_a.remounted_ro, vec!["/tmp/mnt/cmuboot"]);
+    assert!(rb_a.frozen.is_empty());
+    assert_eq!(
+        ops_a.log,
+        vec![
+            "sync",
+            "remount_ro:/tmp/mnt/cmuboot",
+            "remount_ro:/tmp/mnt/data_persist",
+            "freeze:/tmp/mnt/data_persist",
+            "sync",
+            "sync",
+        ]
+    );
+    restore_mounts_with_ops(&mut ops_a, &mut rb_a).unwrap();
+    assert_eq!(ops_a.log.last().map(String::as_str), Some("remount_rw:/tmp/mnt/cmuboot"));
+
+    // Case B: FIFREEZE succeeds on busy /tmp/mnt/data_persist -> restore_mounts_with_ops MUST call FITHAW!
+    let mut ops_b = MockQuiesceOps::default();
+    ops_b.ro_results.insert("/tmp/mnt/data_persist".to_string(), Err(libc::EBUSY));
+    ops_b.freeze_results.insert("/tmp/mnt/data_persist".to_string(), Ok(()));
+    let mut rb_b = QuiesceRollbackState::default();
+    quiesce_mounts_with_ops(&targets, &mut ops_b, &mut rb_b).unwrap();
+    assert_eq!(rb_b.frozen, vec!["/tmp/mnt/data_persist"]);
+    restore_mounts_with_ops(&mut ops_b, &mut rb_b).unwrap();
+    assert!(ops_b.log.contains(&"thaw:/tmp/mnt/data_persist".to_string()));
+    assert!(ops_b.log.contains(&"remount_rw:/tmp/mnt/cmuboot".to_string()));
+    assert!(rb_b.frozen.is_empty() && rb_b.remounted_ro.is_empty());
+
+    // Case C: CMUBOOT itself returning EBUSY MUST FAIL CLOSED (strict)!
+    let mut ops_c = MockQuiesceOps::default();
+    ops_c.ro_results.insert("/tmp/mnt/cmuboot".to_string(), Err(libc::EBUSY));
+    let mut rb_c = QuiesceRollbackState::default();
+    assert!(matches!(
+        quiesce_mounts_with_ops(&targets, &mut ops_c, &mut rb_c),
+        Err(PlatformError::StorageQuiesce(_))
+    ));
+
+    // Case D: Non-EBUSY error (EPERM) on /tmp/mnt/data_persist MUST FAIL CLOSED AND roll back CMUBOOT RW!
+    let mut ops_d = MockQuiesceOps::default();
+    ops_d.ro_results.insert("/tmp/mnt/data_persist".to_string(), Err(libc::EPERM));
+    let mut rb_d = QuiesceRollbackState::default();
+    assert!(matches!(
+        quiesce_mounts_with_ops(&targets, &mut ops_d, &mut rb_d),
+        Err(PlatformError::StorageQuiesce(_))
+    ));
+    assert!(
+        ops_d.log.contains(&"remount_rw:/tmp/mnt/cmuboot".to_string()),
+        "failed secondary quiesce must roll back already-RO CMUBOOT"
+    );
+    assert!(rb_d.remounted_ro.is_empty());
+
+    // Case E: Explicit `--quiesce-mount "$BOOT_DIR"` deduplicates into a single strict CMUBOOT entry!
+    let dedup = plan_quiesce_targets(
+        Some(proc_mounts),
+        Some("/tmp/mnt/cmuboot"),
+        "/tmp/mnt/cmuboot",
+        true,
+    );
+    assert_eq!(dedup.len(), 1);
+    assert_eq!(dedup[0].mount_point, "/tmp/mnt/cmuboot");
+    assert!(!dedup[0].allow_ebusy);
+
+    // Case F: boot_dir residing directly on rootfs `/` must never queue `/` for remount RO!
+    let root_only = plan_quiesce_targets(
+        Some("rootfs / rootfs rw 0 0\n"),
+        Some("/tmp/non-mount-boot-dir"),
+        "/tmp/mnt/data_persist",
+        true,
+    );
+    assert!(root_only.is_empty());
+}

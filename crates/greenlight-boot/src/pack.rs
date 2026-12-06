@@ -233,7 +233,7 @@ pub fn pack_boot_dir(opts: &PackOptions) -> Result<PackResult, PackError> {
             .kexec_module_src
             .file_name()
             .and_then(|n| n.to_str())
-            .map(|n| n.contains("jump"))
+            .map(|n| n.to_ascii_lowercase().contains("jump"))
             .unwrap_or(false);
         if is_jump {
             KexecMode::Staged

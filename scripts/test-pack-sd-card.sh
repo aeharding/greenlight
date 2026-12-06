@@ -791,7 +791,64 @@ echo "$TARGET_OUT"
 [[ -f "${MOUNTED_SIM}/greenlight-boot" ]]
 [[ "$TARGET_OUT" == *"WOULD_CHAINLOAD"* ]] || { echo "FAIL: --target-dir missing idle dry-run check!" >&2; exit 1; }
 [[ "$TARGET_OUT" == *"exit 13 REVERSE_ENGAGED"* ]] || { echo "FAIL: --target-dir missing FMVSS 111 Reverse exit-13 check!" >&2; exit 1; }
-echo "  [PASS] Symlinked input dirs rejected & --target-dir idle + FMVSS 111 Reverse exit-13 verified"
+grep -Fq 'kexec_mode = "staged"' "${MOUNTED_SIM}/cmu-boot.toml" || { echo "FAIL: auto --kexec-mode with oc_kexec_jump-hw11.ko failed to emit kexec_mode = \"staged\"!" >&2; exit 1; }
+echo "  [PASS] Symlinked input dirs rejected & --target-dir idle + FMVSS 111 Reverse exit-13 + auto staged kexec_mode verified"
+
+echo "=== [Test 16] Real-silicon Catch #1: stale pre-#18 greenlight-boot & jump+embedded mismatch rejected ==="
+FAKE_OLD_BIN="${WORK}/stale-greenlight-boot"
+cat > "$FAKE_OLD_BIN" << 'EOF'
+#!/bin/sh
+echo "greenlight-boot 0.1.0 (legacy pre-#18 without kexec-mode)"
+exit 0
+EOF
+chmod 755 "$FAKE_OLD_BIN"
+if "$PACKER" \
+  --artifact-dir "$ART_DIR" \
+  --output-image "${WORK}/stale-fail.img" \
+  --greenlight-boot-bin "$FAKE_OLD_BIN" \
+  --no-carrier-bin \
+  --boot-mib 36 --sys-mib 8 --data-mib 8 >/dev/null 2>&1; then
+  echo "FAIL: stale pre-#18 --greenlight-boot-bin was unexpectedly accepted!" >&2
+  exit 1
+fi
+[[ ! -e "${WORK}/stale-fail.img" ]] || { echo "FAIL: image left behind after stale binary rejection!" >&2; exit 1; }
+
+python3 - "$BUILDER" "$WORK" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+work = pathlib.Path(sys.argv[2])
+
+# Jump module with omitted kexec_mode (defaults to embedded) MUST FAIL!
+bad_omitted = work / "bad_jump_omitted.toml"
+bad_omitted.write_text('schema = 1\nkexec_module = "boot/oc_kexec_jump-hw11.ko"\n', encoding="utf-8")
+doc1 = mod.verify_no_internal_flash_refs(bad_omitted)
+try:
+    mod.verify_kexec_mode_consistency(doc1, bad_omitted)
+except mod.ImageError:
+    pass
+else:
+    raise AssertionError("expected ImageError for oc_kexec_jump with omitted kexec_mode")
+
+# Jump module with explicit kexec_mode = "embedded" MUST FAIL!
+bad_emb = work / "bad_jump_embedded.toml"
+bad_emb.write_text('schema = 1\nkexec_mode = "embedded"\nkexec_module = "boot/OC_KEXEC_JUMP.KO"\n', encoding="utf-8")
+doc2 = mod.verify_no_internal_flash_refs(bad_emb)
+try:
+    mod.verify_kexec_mode_consistency(doc2, bad_emb)
+except mod.ImageError:
+    pass
+else:
+    raise AssertionError("expected ImageError for OC_KEXEC_JUMP with embedded kexec_mode")
+
+# Jump module with kexec_mode = "staged" MUST PASS!
+ok_staged = work / "ok_jump_staged.toml"
+ok_staged.write_text('schema = 1\nkexec_mode = "staged"\nkexec_module = "boot/oc_kexec_jump-hw11.ko"\n', encoding="utf-8")
+doc3 = mod.verify_no_internal_flash_refs(ok_staged)
+mod.verify_kexec_mode_consistency(doc3, ok_staged)
+PY
+echo "  [PASS] Stale pre-#18 host binary & decoupled oc_kexec_jump + embedded mismatch rejected cleanly"
 
 echo "-------------------------------------------------------------------"
-echo "ALL_SD_PACKER_TESTS_PASSED (15/15)"
+echo "ALL_SD_PACKER_TESTS_PASSED (16/16)"

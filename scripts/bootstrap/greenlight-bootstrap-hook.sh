@@ -19,21 +19,26 @@
 #   Open Connect and Stock Mazda Connect boot normally with zero interference!
 
 MOUNT_DIR="${GL_HOOK_MOUNT_DIR:-/tmp/mnt/cmuboot}"
-MOUNT_CANDIDATES="${GL_HOOK_MOUNT_CANDIDATES:-/tmp/mnt/sd_nav /tmp/mnt/cmuboot /tmp/mnt/sda1}"
+MOUNT_CANDIDATES="${GL_HOOK_MOUNT_CANDIDATES:-/tmp/mnt/sd_nav /tmp/mnt/cmuboot /tmp/mnt/sda1 /tmp/mnt/sda}"
 TMP_EXEC_DIR="${GL_HOOK_TMP_DIR:-/tmp}"
 STATE_FILE="${GL_BOOT_STATE_FILE:-/tmp/.greenlight-boot-state}"
+LOCK_DIR="${GL_HOOK_LOCK_DIR:-/tmp/.greenlight-boot-hook.lock}"
 PROC_MOUNTS="${GL_HOOK_PROC_MOUNTS:-/proc/mounts}"
 DATA_PERSIST_MP="${GL_HOOK_DATA_PERSIST:-/tmp/mnt/data_persist}"
-WAIT_S="${GL_HOOK_WAIT_S:-4}"
+# Stock Mazda 74.00.324A stage_1.sh runs ~10s before the 0424:4040 USB SD reader enumerates
+# (`/dev/sda1` appears at T=17.9-23.4s in dmesg); launched detached via `setsid` so stock boot
+# incurs 0 ms delay while this wait loop catches `/dev/sda1` immediately on enumeration!
+WAIT_S="${GL_HOOK_WAIT_S:-25}"
 case "$WAIT_S" in
-    ""|*[!0-9]*) WAIT_S=4 ;;
+    ""|*[!0-9]*) WAIT_S=25 ;;
 esac
-if [ "$WAIT_S" -gt 30 ]; then
-    WAIT_S=30
+if [ "$WAIT_S" -gt 60 ]; then
+    WAIT_S=60
 fi
 SKIP_DEV_SCAN="${GL_HOOK_SKIP_DEV_SCAN:-0}"
 MAX_BOOT_BIN_BYTES=8388608
 
+LOCK_ACQUIRED=0
 MOUNTED_BY_HOOK=0
 REMOUNTED_RO_RESTORE=0
 BOOT_DIR=""
@@ -76,8 +81,20 @@ cleanup() {
         MOUNTED_BY_HOOK=0
     fi
     ensure_data_persist_rw
+    if [ "$LOCK_ACQUIRED" -eq 1 ]; then
+        rmdir "$LOCK_DIR" 2>/dev/null || true
+        LOCK_ACQUIRED=0
+    fi
 }
-trap cleanup EXIT TERM INT HUP
+# Ignore SIGHUP so detached async execution from `stage_1.sh` survives parent shell exit.
+trap '' HUP
+trap cleanup EXIT TERM INT
+
+# Atomic single-instance guard (prevents concurrent async hook invocations from racing on mount).
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    exit 0
+fi
+LOCK_ACQUIRED=1
 
 # Co-residency guard: never double-invoke `greenlight-boot` if an early-boot hook or
 # Open Connect carrier already ran during this ignition cycle.
@@ -104,12 +121,20 @@ for cand in $MOUNT_CANDIDATES; do
     fi
 done
 
-# 2. If not yet mounted, probe removable USB-hub SD partitions (/dev/sd[a-d]1 — NEVER mmcblk/mtd!)
+# 2. If not yet mounted, wait for removable USB-hub SD partitions (/dev/sd[a-d]1 — NEVER mmcblk/mtd!)
+#    and re-check auto-mounted candidates on every tick (catches stock mdev/udev mounts too).
 if [ -z "$BOOT_DIR" ] && [ "$SKIP_DEV_SCAN" != "1" ]; then
     mkdir -p "$MOUNT_DIR" 2>/dev/null || true
     ticks=0
     max_ticks=$((WAIT_S * 4))
     while [ "$ticks" -lt "$max_ticks" ] && [ -z "$BOOT_DIR" ]; do
+        for cand in $MOUNT_CANDIDATES; do
+            if has_valid_cmuboot "$cand"; then
+                BOOT_DIR="$cand"
+                break
+            fi
+        done
+        [ -n "$BOOT_DIR" ] && break
         for dev in /dev/sda1 /dev/sdb1 /dev/sdc1 /dev/sdd1; do
             [ -b "$dev" ] || continue
             # P2-2: Probe unknown removable USB/SD partitions READ-ONLY first so unrelated user
@@ -173,11 +198,13 @@ if [ ! -x "$BOOT_SRC" ] || mount_has_opt "$BOOT_DIR" "noexec"; then
     fi
 fi
 
-# 6. Mark single-invocation state and invoke verified static ARMv7 carrier chainloader
+# 6. Mark single-invocation state and invoke verified static ARMv7 carrier chainloader.
+#    Passing `--quiesce-mount "$BOOT_DIR"` locks CMUBOOT RO cleanly before kexec (compatible with
+#    both current and older carrier binaries while `greenlight-boot` syncs stock relfs globally).
 if [ ! -L "$STATE_FILE" ]; then
     ( umask 077 && printf 'ran\n' > "$STATE_FILE" ) 2>/dev/null || true
 fi
-"$EXEC_BIN" boot --boot-dir "$BOOT_DIR" >/tmp/greenlight-boot.log 2>&1 || true
+"$EXEC_BIN" boot --boot-dir "$BOOT_DIR" --quiesce-mount "$BOOT_DIR" >/tmp/greenlight-boot.log 2>&1 || true
 
 # Fall-through (exit 10..15: Reverse 13, hold-back / skip-once 14, exhausted 12, SHA mismatch 11):
 # restore mounts + ensure /tmp/mnt/data_persist RW and return 0 to Open Connect / Stock Mazda!

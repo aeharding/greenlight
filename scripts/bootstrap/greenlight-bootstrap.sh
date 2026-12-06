@@ -149,7 +149,7 @@ detect_open_connect() {
         "${ROOT_PREFIX}/jci/scripts/stage_1.sh"
     do
         [ -f "$f" ] && [ ! -L "$f" ] || continue
-        if grep -Eqi 'open[-_]?connect|boot[-_]select|startup-hook\.sh' "$f" 2>/dev/null; then
+        if awk '{ l = tolower($0); if (l ~ /open[-_]?connect|boot[-_]select|startup-hook\.sh/) { found = 1; exit } } END { exit(found ? 0 : 1) }' "$f" 2>/dev/null; then
             OC_PRESENT=1
             OC_EVIDENCE="${OC_EVIDENCE}${OC_EVIDENCE:+, }${f#${ROOT_PREFIX}}"
         fi
@@ -157,7 +157,7 @@ detect_open_connect() {
 
     # 3. Check if an Open Connect script or binary already dispatches `greenlight-boot` (docs/boot-spec.md):
     #    - For `.sh` scripts: ignore `#` comment lines so comments like `# no greenlight-boot` never false-defer.
-    #    - For non-`.sh` binaries/scripts (e.g. `/usr/bin/open-connect-boot-select`): use `LC_ALL=C grep -Fqa`.
+    #    - For non-`.sh` binaries/scripts (e.g. `/usr/bin/open-connect-boot-select`): BusyBox-safe literal probe.
     for f in \
         "${ROOT_PREFIX}/usr/bin/open-connect-boot-select" \
         "${ROOT_PREFIX}/usr/bin/boot-select" \
@@ -182,12 +182,12 @@ detect_open_connect() {
                 fi
                 ;;
             *)
-                # May be an ELF binary or shell wrapper without .sh suffix
-                if head -c 2 "$f" 2>/dev/null | grep -Fq '#!'; then
+                # May be an ELF binary or shell wrapper without .sh suffix (avoid `head -c` & `grep -F` for BusyBox 3.0.35!)
+                if dd if="$f" bs=2 count=1 2>/dev/null | awk '$0 == "#!" { found = 1; exit } END { exit(found ? 0 : 1) }'; then
                     if awk '!/^[[:space:]]*#/ && index($0, "greenlight-boot") > 0 { found = 1; exit } END { exit(found ? 0 : 1) }' "$f" 2>/dev/null; then
                         dispatches=1
                     fi
-                elif LC_ALL=C grep -Fqa 'greenlight-boot' "$f" 2>/dev/null; then
+                elif binary_contains_literal 'greenlight-boot' "$f"; then
                     dispatches=1
                 fi
                 ;;
@@ -214,6 +214,32 @@ detect_open_connect() {
     fi
 }
 
+# Portable exact-line match (works identically on Stock Mazda Linux 3.0.35 BusyBox,
+# macOS BSD, and GNU coreutils without relying on `grep -Fxq`!).
+file_has_exact_line() {
+    needle="$1"
+    target="$2"
+    [ -f "$target" ] && [ ! -L "$target" ] || return 1
+    awk -v n="$needle" '$0 == n { found = 1; exit } END { exit(found ? 0 : 1) }' "$target" 2>/dev/null
+}
+
+# BusyBox-safe literal byte-string search for non-.sh binaries (no BRE metacharacters in needle).
+binary_contains_literal() {
+    needle="$1"
+    target="$2"
+    if LC_ALL=C grep -a -q "$needle" "$target" 2>/dev/null; then
+        return 0
+    fi
+    if LC_ALL=C grep -q "$needle" "$target" 2>/dev/null; then
+        return 0
+    fi
+    if command -v strings >/dev/null 2>&1; then
+        strings "$target" 2>/dev/null | awk -v n="$needle" 'index($0, n) > 0 { found = 1; exit } END { exit(found ? 0 : 1) }'
+        return $?
+    fi
+    return 1
+}
+
 strip_block_to_file() {
     src="$1"
     dst="$2"
@@ -227,11 +253,60 @@ strip_block_to_file() {
 }
 
 has_bootstrap_marker() {
-    [ -f "$STAGE1" ] && [ ! -L "$STAGE1" ] && grep -Fxq "$MARKER_BEGIN" "$STAGE1" 2>/dev/null
+    file_has_exact_line "$MARKER_BEGIN" "$STAGE1"
 }
 
 has_legacy_marker() {
-    [ -f "$STAGE1" ] && [ ! -L "$STAGE1" ] && grep -Fxq "$LEGACY_BEGIN" "$STAGE1" 2>/dev/null
+    file_has_exact_line "$LEGACY_BEGIN" "$STAGE1"
+}
+
+bootstrap_block_is_async() {
+    [ -f "$STAGE1" ] && [ ! -L "$STAGE1" ] || return 1
+    awk -v b="$MARKER_BEGIN" -v e="$MARKER_END" '
+        $0 == b { inside = 1; next }
+        $0 == e { inside = 0; next }
+        inside && !/^[[:space:]]*#/ && index($0, "greenlight-bootstrap-hook.sh") > 0 && $0 ~ /&[[:space:]]*(\)|;|$)/ {
+            found = 1; exit
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$STAGE1" 2>/dev/null
+}
+
+insert_bootstrap_block() {
+    src_file="$1"
+    dst_file="$2"
+    awk -v mb="$MARKER_BEGIN" -v me="$MARKER_END" '
+        function emit_hook() {
+            print mb
+            print "if [ -x /jci/scripts/greenlight-bootstrap-hook.sh ]; then"
+            print "    if command -v setsid >/dev/null 2>&1; then"
+            print "        setsid /jci/scripts/greenlight-bootstrap-hook.sh </dev/null >/dev/null 2>&1 &"
+            print "    else"
+            print "        ( /jci/scripts/greenlight-bootstrap-hook.sh </dev/null >/dev/null 2>&1 & )"
+            print "    fi"
+            print "fi"
+            print me
+        }
+        NR == 1 && /^#!/ {
+            print
+            emit_hook()
+            inserted = 1
+            next
+        }
+        NR == 1 {
+            emit_hook()
+            print
+            inserted = 1
+            next
+        }
+        { print }
+        END {
+            if (!inserted) {
+                print "#!/bin/sh"
+                emit_hook()
+            }
+        }
+    ' "$src_file" > "$dst_file"
 }
 
 cmd_status() {
@@ -279,7 +354,7 @@ cmd_verify() {
     fi
 
     if has_bootstrap_marker; then
-        if ! grep -Fxq "$MARKER_END" "$STAGE1" 2>/dev/null; then
+        if ! file_has_exact_line "$MARKER_END" "$STAGE1"; then
             echo "VERIFY_FAIL: $STAGE1 has unbalanced $MARKER_BEGIN without $MARKER_END" >&2
             errs=$((errs + 1))
         fi
@@ -344,6 +419,37 @@ cmd_install() {
     fi
 
     if has_bootstrap_marker; then
+        # Upgrade any older synchronous `# BEGIN GREENLIGHT BOOTSTRAP` block to async detached
+        # launch (0 ms stock delay while catching 0424:4040 SD enumeration at T=17.9-23.4s!).
+        if ! bootstrap_block_is_async; then
+            if ! file_has_exact_line "$MARKER_END" "$STAGE1"; then
+                echo "ERROR: Unbalanced $MARKER_BEGIN without $MARKER_END in $STAGE1 (refusing destructive upgrade)" >&2
+                exit 1
+            fi
+            trap cleanup_rw EXIT TERM INT HUP
+            if [ "$DO_REMOUNT" -eq 1 ]; then
+                mount -o remount,rw /
+                REMOUNTED_RW=1
+            fi
+            TMP_HOOK="${HOOK_DST}.tmp.$$"
+            cp -f "$HOOK_SRC" "$TMP_HOOK"
+            chmod 755 "$TMP_HOOK"
+            sh -n "$TMP_HOOK"
+            mv -f "$TMP_HOOK" "$HOOK_DST"
+            TMP_HOOK=""
+            TMP_STRIP="${STAGE1}.strip.$$"
+            strip_block_to_file "$STAGE1" "$TMP_STRIP" "$MARKER_BEGIN" "$MARKER_END"
+            TMP_STAGE1="${STAGE1}.tmp.$$"
+            insert_bootstrap_block "$TMP_STRIP" "$TMP_STAGE1"
+            chmod 755 "$TMP_STAGE1"
+            sh -n "$TMP_STAGE1"
+            mv -f "$TMP_STAGE1" "$STAGE1"
+            TMP_STAGE1=""
+            sync
+            cleanup_rw
+            echo "GREENLIGHT_BOOTSTRAP_UPGRADED: migrated $STAGE1 hook to async detached launch & refreshed $HOOK_DST"
+            exit 0
+        fi
         # P2-3: Only report ALREADY_INSTALLED if HOOK_DST is healthy (+x regular non-symlink, valid sh)
         if [ -f "$HOOK_DST" ] && [ ! -L "$HOOK_DST" ] && [ -x "$HOOK_DST" ] && sh -n "$HOOK_DST" 2>/dev/null; then
             echo "ALREADY_INSTALLED: $STAGE1 already contains greenlight-bootstrap hook (no changes made)"
@@ -410,7 +516,7 @@ cmd_install() {
     # Prepare base stage_1.sh (strip legacy block cleanly only if --upgrade-legacy & markers balanced; P2-1)
     BASE_STAGE1="$STAGE1"
     if [ "$UPGRADE_LEGACY" -eq 1 ] && has_legacy_marker; then
-        if ! grep -Fxq "$LEGACY_END" "$STAGE1" 2>/dev/null; then
+        if ! file_has_exact_line "$LEGACY_END" "$STAGE1"; then
             echo "ERROR: Unbalanced $LEGACY_BEGIN without $LEGACY_END in $STAGE1 (refusing destructive strip)" >&2
             exit 1
         fi
@@ -419,35 +525,10 @@ cmd_install() {
         BASE_STAGE1="$TMP_STRIP"
     fi
 
-    # Insert isolated marker block right after shebang (so any trailing `exit 0` never shadows it
-    # and any existing Open Connect / AIO lines in stage_1.sh remain 100% untouched!).
+    # Insert isolated async marker block right after shebang (so any trailing `exit 0` never
+    # shadows it, stock boot incurs 0 ms delay, and existing Open Connect / AIO lines stay untouched!).
     TMP_STAGE1="${STAGE1}.tmp.$$"
-    awk -v mb="$MARKER_BEGIN" -v me="$MARKER_END" '
-        function emit_hook() {
-            print mb
-            print "if [ -x /jci/scripts/greenlight-bootstrap-hook.sh ]; then /jci/scripts/greenlight-bootstrap-hook.sh || true; fi"
-            print me
-        }
-        NR == 1 && /^#!/ {
-            print
-            emit_hook()
-            inserted = 1
-            next
-        }
-        NR == 1 {
-            emit_hook()
-            print
-            inserted = 1
-            next
-        }
-        { print }
-        END {
-            if (!inserted) {
-                print "#!/bin/sh"
-                emit_hook()
-            }
-        }
-    ' "$BASE_STAGE1" > "$TMP_STAGE1"
+    insert_bootstrap_block "$BASE_STAGE1" "$TMP_STAGE1"
     chmod 755 "$TMP_STAGE1"
     sh -n "$TMP_STAGE1"
     mv -f "$TMP_STAGE1" "$STAGE1"
@@ -481,8 +562,8 @@ cmd_uninstall() {
 
     if [ -f "$STAGE1" ]; then
         # Refuse destructive strip if markers are unbalanced (prevents truncating stage_1.sh!)
-        if grep -Fxq "$MARKER_BEGIN" "$STAGE1" 2>/dev/null \
-            && ! grep -Fxq "$MARKER_END" "$STAGE1" 2>/dev/null; then
+        if file_has_exact_line "$MARKER_BEGIN" "$STAGE1" \
+            && ! file_has_exact_line "$MARKER_END" "$STAGE1"; then
             if [ -f "$BACKUP" ]; then
                 sh -n "$BACKUP"
                 mv -f "$BACKUP" "$STAGE1"

@@ -31,7 +31,7 @@ KEXEC_MODULE=""
 KERNEL_PATH=""
 DTB_PATH=""
 INITRAMFS_PATH=""
-KEXEC_MODE=""
+KEXEC_MODE="auto"
 BOOT_SUBDIR="boot"
 
 OS_NAME="Greenlight OS 0.1.0"
@@ -179,12 +179,26 @@ resolve_host_greenlight_boot() {
       echo "error: --greenlight-boot-bin is not executable: $GREENLIGHT_BOOT_BIN" >&2
       exit 1
     fi
+    if ! "$GREENLIGHT_BOOT_BIN" --help 2>&1 | grep -q -- "--kexec-mode"; then
+      echo "error: --greenlight-boot-bin lacks decoupled stager (--kexec-mode) support (#18); rebuild greenlight-boot: $GREENLIGHT_BOOT_BIN" >&2
+      exit 1
+    fi
     return 0
   fi
+  local cand stale_file
   for cand in \
     "${REPO_DIR}/target/release/greenlight-boot" \
     "${REPO_DIR}/target/debug/greenlight-boot"; do
     if [[ -x "$cand" ]]; then
+      if ! "$cand" --help 2>&1 | grep -q -- "--kexec-mode"; then
+        echo "  [INFO] Ignoring pre-#18 host binary (missing --kexec-mode): $cand" >&2
+        continue
+      fi
+      stale_file="$(find "${REPO_DIR}/crates/greenlight-boot/Cargo.toml" "${REPO_DIR}/crates/greenlight-boot/src" -type f -newer "$cand" 2>/dev/null | head -n 1 || true)"
+      if [[ -n "$stale_file" ]]; then
+        echo "  [INFO] Host binary is older than ${stale_file#${REPO_DIR}/}; rebuilding fresh greenlight-boot..." >&2
+        continue
+      fi
       GREENLIGHT_BOOT_BIN="$cand"
       return 0
     fi
@@ -192,8 +206,10 @@ resolve_host_greenlight_boot() {
   if ! command -v cargo >/dev/null 2>&1; then
     if [[ -x "/opt/homebrew/opt/rustup/bin/cargo" ]]; then
       export PATH="/opt/homebrew/opt/rustup/bin:${PATH}"
+    elif [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+      export PATH="${HOME}/.cargo/bin:${PATH}"
     else
-      echo "error: cargo not found and no prebuilt --greenlight-boot-bin provided" >&2
+      echo "error: cargo not found and no up-to-date --greenlight-boot-bin provided" >&2
       exit 1
     fi
   fi
@@ -342,11 +358,20 @@ elif [[ -z "$CARRIER_BIN" ]]; then
   echo "  [WARN] /greenlight-boot carrier binary omitted (prebuilt ARMv7 binary not found; pass --build-carrier or --carrier-bin <BIN> to bundle it)" >&2
 fi
 
+case "$KEXEC_MODE" in
+  auto|staged|embedded) ;;
+  *)
+    echo "error: invalid --kexec-mode '$KEXEC_MODE' (expected auto|staged|embedded)" >&2
+    exit 2
+    ;;
+esac
+
 # Build greenlight-boot pack argument array
 PACK_ARGS=(
   pack
   --name "$OS_NAME"
   --board "$BOARD_ID"
+  --kexec-mode "$KEXEC_MODE"
   --max-unsettled-boots "$MAX_UNSETTLED_BOOTS"
   --defer-on-reverse "$DEFER_ON_REVERSE"
   --escape-hatch "$ESCAPE_HATCH"
@@ -358,14 +383,6 @@ PACK_ARGS=(
 [[ -n "$DTB_PATH" ]] && PACK_ARGS+=(--dtb "$DTB_PATH")
 [[ -n "$INITRAMFS_PATH" ]] && PACK_ARGS+=(--initramfs "$INITRAMFS_PATH")
 [[ -n "$CMDLINE" ]] && PACK_ARGS+=(--cmdline "$CMDLINE")
-if [[ -n "$KEXEC_MODE" ]]; then
-  if "$GREENLIGHT_BOOT_BIN" --help 2>&1 | grep -q -- "--kexec-mode"; then
-    PACK_ARGS+=(--kexec-mode "$KEXEC_MODE")
-  else
-    echo "error: --kexec-mode requires greenlight-boot with decoupled stager support (#18)" >&2
-    exit 1
-  fi
-fi
 
 # Pre-validate --cmdline and --carrier-bin upfront (fail closed before mutating anything!)
 if [[ -n "$CMDLINE" ]]; then
@@ -432,7 +449,8 @@ spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 try:
-    mod.verify_no_internal_flash_refs(pathlib.Path(sys.argv[2]))
+    doc = mod.verify_no_internal_flash_refs(pathlib.Path(sys.argv[2]))
+    mod.verify_kexec_mode_consistency(doc, pathlib.Path(sys.argv[2]))
 except mod.ImageError as exc:
     print(f"SD_IMAGE_ERROR: {exc}", file=sys.stderr)
     sys.exit(1)
@@ -466,8 +484,9 @@ spec = importlib.util.spec_from_file_location("sd_image_builder", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 try:
-    mod.verify_no_internal_flash_refs(pathlib.Path(sys.argv[2]))
-    print("  [OK] Zero internal-flash references in cmu-boot.toml")
+    doc = mod.verify_no_internal_flash_refs(pathlib.Path(sys.argv[2]))
+    mod.verify_kexec_mode_consistency(doc, pathlib.Path(sys.argv[2]))
+    print("  [OK] Zero internal-flash references & valid kexec_mode in cmu-boot.toml")
 except mod.ImageError as exc:
     print(f"SD_IMAGE_ERROR: {exc}", file=sys.stderr)
     sys.exit(1)

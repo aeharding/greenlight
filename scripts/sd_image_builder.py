@@ -1110,6 +1110,20 @@ def verify_no_internal_flash_refs(manifest_path: Path) -> Dict[str, Any]:
     return doc
 
 
+def verify_kexec_mode_consistency(doc: Dict[str, Any], manifest_path: Path) -> None:
+    """Fail closed if a decoupled `oc_kexec_jump*.ko` is packed without `kexec_mode = "staged"`."""
+    kexec_mod = doc.get("kexec_module")
+    if not isinstance(kexec_mod, str):
+        return
+    base_name = os.path.basename(kexec_mod).lower()
+    mode = doc.get("kexec_mode", "embedded")
+    if "jump" in base_name and mode != "staged":
+        raise ImageError(
+            f"kexec_mode mismatch in {manifest_path.name}: decoupled jump module {kexec_mod!r} "
+            f'requires kexec_mode = "staged" (got {mode!r}; pass --kexec-mode staged or rebuild host greenlight-boot)'
+        )
+
+
 # ── MBR Partition Table Builder & Parser ─────────────────────────────────────
 
 
@@ -2028,7 +2042,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         abi_desc = verify_armv7_static_carrier_elf(carrier_bin)
         print(f"  [OK] carrier binary verified: {abi_desc}")
 
-    verify_no_internal_flash_refs(manifest_path)
+    manifest_doc = verify_no_internal_flash_refs(manifest_path)
+    verify_kexec_mode_consistency(manifest_doc, manifest_path)
 
     mke2fs_bin = find_tool("mke2fs") or find_tool("mkfs.ext4")
     if not mke2fs_bin:
@@ -2204,7 +2219,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 if not manifest_p.is_file():
                     raise ImageError("p1 CMUBOOT missing cmu-boot.toml")
                 manifest_doc = verify_no_internal_flash_refs(manifest_p)
-                print("  [OK] Zero internal-flash references in extracted cmu-boot.toml")
+                verify_kexec_mode_consistency(manifest_doc, manifest_p)
+                print("  [OK] Zero internal-flash references & valid kexec_mode in extracted cmu-boot.toml")
 
                 carrier_p = extract_p1 / "greenlight-boot"
                 if carrier_p.exists() or carrier_p.is_symlink():

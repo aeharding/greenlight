@@ -142,12 +142,18 @@ EOF
         GL_HOOK_MOUNT_CANDIDATES="$MOCK_SD" \
         GL_HOOK_TMP_DIR="$MOCK_TMP" \
         GL_HOOK_PROC_MOUNTS="$MOCK_MOUNTS" \
+        GL_HOOK_LOCK_DIR="$TMP_ROOT/lock-rc-${code}" \
         GL_BOOT_STATE_FILE="$STATE_C" \
         sh "$HOOK"
-    if grep -Fq "CALL rc=${code} args=boot --boot-dir $MOCK_SD" "$BOOT_CALLS"; then
-        pass "Exit code ${code} invoked non-+x binary via 0700 /tmp & fell through cleanly (exit 0)"
+    if grep -Fq "CALL rc=${code} args=boot --boot-dir $MOCK_SD --quiesce-mount $MOCK_SD" "$BOOT_CALLS"; then
+        pass "Exit code ${code} invoked non-+x binary via 0700 /tmp with --quiesce-mount & fell through cleanly (exit 0)"
     else
-        fail "Hook did not invoke carrier for exit code ${code}"
+        fail "Hook did not invoke carrier with --quiesce-mount for exit code ${code} (got: $(cat "$BOOT_CALLS"))"
+    fi
+    if [ ! -e "$TMP_ROOT/lock-rc-${code}" ]; then
+        pass "Single-instance lock cleaned up on fall-through (rc=${code})"
+    else
+        fail "Stale single-instance lock left behind (rc=${code})"
     fi
 done
 
@@ -221,6 +227,30 @@ else
     fail "P2-2: device scan must probe RO first"
 fi
 
+# Real-silicon Catch #2: default WAIT_S=25 + single-instance lock guard prevents concurrent race
+if grep -Fq 'WAIT_S="${GL_HOOK_WAIT_S:-25}"' "$HOOK"; then
+    pass "Catch #2: default GL_HOOK_WAIT_S raised to 25s (catches 0424:4040 SD enumeration at T=17.9-23.4s)"
+else
+    fail "Catch #2: expected default GL_HOOK_WAIT_S=25 in hook"
+fi
+HELD_LOCK="$TMP_ROOT/lock-already-held"
+mkdir -p "$HELD_LOCK"
+: > "$BOOT_CALLS"
+PATH="$MOCK_BIN_DIR:$PATH" \
+    GL_HOOK_SKIP_DEV_SCAN=1 \
+    GL_HOOK_MOUNT_CANDIDATES="$MOCK_SD" \
+    GL_HOOK_TMP_DIR="$MOCK_TMP" \
+    GL_HOOK_PROC_MOUNTS="$MOCK_MOUNTS" \
+    GL_HOOK_LOCK_DIR="$HELD_LOCK" \
+    GL_BOOT_STATE_FILE="$TMP_ROOT/state-locked" \
+    sh "$HOOK"
+if [ ! -s "$BOOT_CALLS" ] && [ -d "$HELD_LOCK" ]; then
+    pass "Catch #2: pre-held single-instance lock prevents concurrent execution without removing holder lock"
+else
+    fail "Catch #2: concurrent lock guard failed"
+fi
+rmdir "$HELD_LOCK" 2>/dev/null || true
+
 # ---------------------------------------------------------------------------
 # 3. Standalone install / verify / status / uninstall (byte-identical restore!)
 # ---------------------------------------------------------------------------
@@ -239,7 +269,7 @@ cp -p "$ROOT_STOCK/jci/scripts/stage_1.sh" "$TMP_ROOT/stock-orig-ref"
 OUT_INST="$(sh "$CLI" install --root "$ROOT_STOCK")"
 assert_contains "$OUT_INST" "GREENLIGHT_BOOTSTRAP_INSTALLED" "Fresh install succeeds on stock root"
 
-# Hook must appear strictly BEFORE trailing `exit 0`
+# Hook must appear strictly BEFORE trailing `exit 0` AND launch asynchronously (0 ms stock delay!)
 HOOK_LINE=$(grep -n 'greenlight-bootstrap-hook.sh' "$ROOT_STOCK/jci/scripts/stage_1.sh" | head -n 1 | cut -d: -f1)
 EXIT_LINE=$(grep -n '^exit 0$' "$ROOT_STOCK/jci/scripts/stage_1.sh" | head -n 1 | cut -d: -f1)
 if [ "$HOOK_LINE" -lt "$EXIT_LINE" ]; then
@@ -247,6 +277,43 @@ if [ "$HOOK_LINE" -lt "$EXIT_LINE" ]; then
 else
     fail "Hook placed after exit 0 ($HOOK_LINE >= $EXIT_LINE)"
 fi
+if grep -Fq 'setsid /jci/scripts/greenlight-bootstrap-hook.sh </dev/null >/dev/null 2>&1 &' "$ROOT_STOCK/jci/scripts/stage_1.sh"; then
+    pass "Catch #2: stage_1.sh launches bootstrap hook detached via setsid & (0 ms stock delay)"
+else
+    fail "Catch #2: stage_1.sh hook is not detached async!"
+fi
+
+# Catch #4: zero BusyBox-incompatible `grep -Fxq` / `grep -Eqi` / `head -c` in greenlight-bootstrap.sh!
+if ! awk '!/^[[:space:]]*#/' "$CLI" | grep -Eq 'grep[[:space:]]+-[a-zA-Z]*[FxE]|head[[:space:]]+-c'; then
+    pass "Catch #4: zero BusyBox-incompatible grep -F/-x/-E or head -c calls in greenlight-bootstrap.sh"
+else
+    fail "Catch #4: BusyBox-incompatible grep/head flag still present in greenlight-bootstrap.sh!"
+fi
+
+# Catch #2 upgrade test: older synchronous `# BEGIN GREENLIGHT BOOTSTRAP` block upgrades cleanly to async!
+ROOT_SYNC_UP="$TMP_ROOT/root-sync-upgrade"
+mkdir -p "$ROOT_SYNC_UP/jci/scripts"
+cat > "$ROOT_SYNC_UP/jci/scripts/stage_1.sh" << 'EOF'
+#!/bin/sh
+# BEGIN GREENLIGHT BOOTSTRAP
+if [ -x /jci/scripts/greenlight-bootstrap-hook.sh ]; then /jci/scripts/greenlight-bootstrap-hook.sh || true; fi
+# END GREENLIGHT BOOTSTRAP
+echo "STOCK_STAGE_1_BODY"
+exit 0
+EOF
+cp -p "$TMP_ROOT/stock-orig-ref" "$ROOT_SYNC_UP/jci/scripts/stage_1.sh.greenlight-bootstrap-orig"
+cp -f "$HOOK" "$ROOT_SYNC_UP/jci/scripts/greenlight-bootstrap-hook.sh"
+chmod 755 "$ROOT_SYNC_UP/jci/scripts/stage_1.sh" "$ROOT_SYNC_UP/jci/scripts/greenlight-bootstrap-hook.sh"
+OUT_UP="$(sh "$CLI" install --root "$ROOT_SYNC_UP")"
+assert_contains "$OUT_UP" "GREENLIGHT_BOOTSTRAP_UPGRADED" "Catch #2: older synchronous bootstrap block upgrades cleanly to async"
+if grep -Fq 'setsid /jci/scripts/greenlight-bootstrap-hook.sh </dev/null >/dev/null 2>&1 &' "$ROOT_SYNC_UP/jci/scripts/stage_1.sh" \
+    && [ "$(grep -Fc '# BEGIN GREENLIGHT BOOTSTRAP' "$ROOT_SYNC_UP/jci/scripts/stage_1.sh")" -eq 1 ]; then
+    pass "Catch #2: upgraded stage_1.sh has single async detached block"
+else
+    fail "Catch #2: sync->async upgrade failed"
+fi
+OUT_UP_VER="$(sh "$CLI" verify --root "$ROOT_SYNC_UP")"
+assert_contains "$OUT_UP_VER" "VERIFY_OK" "Catch #2: verify passes after sync->async upgrade"
 
 OUT_IDEM="$(sh "$CLI" install --root "$ROOT_STOCK")"
 assert_contains "$OUT_IDEM" "ALREADY_INSTALLED" "Re-running install is idempotent"
