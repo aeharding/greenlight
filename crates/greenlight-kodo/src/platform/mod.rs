@@ -60,6 +60,28 @@ pub struct ExternalVideoFrame {
     pub uv_stride: u32,
 }
 
+/// Candidate probe result for `/dev/dri/card0..=card7` KMS selection (Issue #16).
+///
+/// On real Mazda i.MX6Q hardware with Vivante GC2000 enabled, `etnaviv` probes first and
+/// claims `/dev/dri/card0` (0 connectors) while `imx-drm` binds ~125 ms later on `/dev/dri/card1`.
+/// Always scan `card0..=card7`, skip render-only nodes (`!has_kms`), and prefer connected LVDS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrmCardProbe {
+    pub card_index: usize,
+    pub has_kms: bool,
+    pub is_lvds: bool,
+}
+
+/// Select the best KMS `/dev/dri/cardN` index from probed cards (prefer connected LVDS,
+/// else first connected KMS card; never select a 0-connector render node like `etnaviv`).
+pub fn select_kms_card(probes: &[DrmCardProbe]) -> Option<usize> {
+    probes
+        .iter()
+        .find(|p| p.has_kms && p.is_lvds)
+        .or_else(|| probes.iter().find(|p| p.has_kms))
+        .map(|p| p.card_index)
+}
+
 /// Pure-Rust scanout BO ownership state machine for `drmModePageFlip` VSYNC flips.
 ///
 /// Enforces the double-buffer safety invariant:
@@ -383,6 +405,41 @@ mod tests {
             self.swaps += 1;
             Ok(compute_swap_telemetry(16_664, 3_500))
         }
+    }
+
+    #[test]
+    fn select_kms_card_skips_etnaviv_card0_and_prefers_imx_drm_lvds() {
+        // Real Mazda GC2000 boot: etnaviv claims card0 (no connectors), imx-drm claims card1 (LVDS)
+        assert_eq!(
+            select_kms_card(&[
+                DrmCardProbe { card_index: 0, has_kms: false, is_lvds: false },
+                DrmCardProbe { card_index: 1, has_kms: true, is_lvds: true },
+            ]),
+            Some(1)
+        );
+        // Prefer LVDS card over non-LVDS KMS card even if non-LVDS comes earlier
+        assert_eq!(
+            select_kms_card(&[
+                DrmCardProbe { card_index: 0, has_kms: true, is_lvds: false },
+                DrmCardProbe { card_index: 2, has_kms: true, is_lvds: true },
+            ]),
+            Some(2)
+        );
+        // Fallback to non-LVDS KMS card when no LVDS connector exists
+        assert_eq!(
+            select_kms_card(&[
+                DrmCardProbe { card_index: 0, has_kms: false, is_lvds: false },
+                DrmCardProbe { card_index: 1, has_kms: true, is_lvds: false },
+            ]),
+            Some(1)
+        );
+        // Render-only etnaviv card0 alone -> None (triggers retry while waiting for imx-drm)
+        assert_eq!(
+            select_kms_card(&[
+                DrmCardProbe { card_index: 0, has_kms: false, is_lvds: false },
+            ]),
+            None
+        );
     }
 
     #[test]

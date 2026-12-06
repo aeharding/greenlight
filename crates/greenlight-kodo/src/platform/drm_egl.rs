@@ -33,7 +33,8 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // DRM / GBM / EGL / GLES2 C ABI Constants (verified against Bookworm armhf)
@@ -688,6 +689,7 @@ pub struct DrmEglSurface {
     last_swap_instant: Option<Instant>,
     width: u32,
     height: u32,
+    card_path: String,
     renderer_info: String,
 }
 
@@ -695,14 +697,74 @@ pub struct DrmEglSurface {
 // exclusively and is intended to stay pinned to the single UI compositor thread.
 unsafe impl Send for DrmEglSurface {}
 
+const MAX_DRM_CARD_SCAN: usize = 8;
+const KMS_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1_000);
+const KMS_DISCOVERY_POLL: Duration = Duration::from_millis(25);
+
 impl DrmEglSurface {
-    /// Open `/dev/dri/card0` (`imx-drm` LVDS 800x480@60) and initialize GBM + EGL + GLES2
-    /// (`etnaviv` kmsro on Vivante GC2000).
+    /// Scan `/dev/dri/card0..=card7` for the KMS display node (`count_connectors > 0`,
+    /// preferring connected LVDS — e.g. `imx-drm` on `card1` when `etnaviv` claims `card0`)
+    /// and initialize GBM + EGL + GLES2 (`etnaviv` kmsro on Vivante GC2000).
+    ///
+    /// Retries up to 1000 ms if `imx-drm` binds asynchronously after `etnaviv` (~125 ms gap).
     pub fn open() -> Result<Self, String> {
-        Self::open_path("/dev/dri/card0")
+        let libs = load_platform_libs()?;
+        let t0 = Instant::now();
+        let mut last_err = String::from("no /dev/dri/card0..card7 KMS node found");
+
+        loop {
+            let mut probes = Vec::with_capacity(MAX_DRM_CARD_SCAN);
+            let mut details: [Option<(bool, u32, u32, DrmModeModeInfo)>; MAX_DRM_CARD_SCAN] =
+                [None; MAX_DRM_CARD_SCAN];
+
+            for (idx, detail_slot) in details.iter_mut().enumerate() {
+                let path = format!("/dev/dri/card{idx}");
+                let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+                    continue;
+                };
+                match Self::discover_lvds_mode(libs, file.as_raw_fd()) {
+                    Ok((is_lvds, conn_id, crtc_id, _, mode)) => {
+                        probes.push(super::DrmCardProbe {
+                            card_index: idx,
+                            has_kms: true,
+                            is_lvds,
+                        });
+                        *detail_slot = Some((is_lvds, conn_id, crtc_id, mode));
+                    }
+                    Err(e) => {
+                        probes.push(super::DrmCardProbe {
+                            card_index: idx,
+                            has_kms: false,
+                            is_lvds: false,
+                        });
+                        last_err = format!("{path}: {e}");
+                    }
+                }
+            }
+
+            if let Some(chosen_idx) = super::select_kms_card(&probes) {
+                let path = format!("/dev/dri/card{chosen_idx}");
+                if let Some((is_lvds, conn_id, crtc_id, mode)) = details[chosen_idx] {
+                    eprintln!(
+                        "GREENLIGHT_DRM_CARD_SELECTED: {path} (lvds={is_lvds} conn={conn_id} crtc={crtc_id} mode={}x{}@{}Hz)",
+                        mode.hdisplay, mode.vdisplay, mode.vrefresh
+                    );
+                }
+                return Self::open_path(&path);
+            }
+
+            if t0.elapsed() >= KMS_DISCOVERY_TIMEOUT {
+                return Err(format!(
+                    "no KMS DRM card with connected display found in /dev/dri/card0..card{} after {} ms (last: {last_err})",
+                    MAX_DRM_CARD_SCAN - 1,
+                    t0.elapsed().as_millis()
+                ));
+            }
+            thread::sleep(KMS_DISCOVERY_POLL);
+        }
     }
 
-    /// Open an explicit DRM KMS device path (e.g., `/dev/dri/card0`) and initialize GBM+EGL.
+    /// Open an explicit DRM KMS device path (e.g., `/dev/dri/card1`) and initialize GBM+EGL.
     pub fn open_path(card_path: &str) -> Result<Self, String> {
         let libs = load_platform_libs()?;
         let drm_file = OpenOptions::new()
@@ -717,7 +779,8 @@ impl DrmEglSurface {
             let _ = (libs.drm.set_client_cap)(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
         }
 
-        let (connector_id, crtc_id, crtc_index, mode) = Self::discover_lvds_mode(libs, fd)?;
+        let (_is_lvds, connector_id, crtc_id, crtc_index, mode) =
+            Self::discover_lvds_mode(libs, fd)?;
         let saved_crtc = unsafe { (libs.drm.get_crtc)(fd, crtc_id) };
         let overlay_plane_id = Self::find_yuv420_overlay_plane(libs, fd, crtc_index);
 
@@ -796,6 +859,7 @@ impl DrmEglSurface {
             last_swap_instant: None,
             width,
             height,
+            card_path: card_path.to_string(),
             renderer_info,
         })
     }
@@ -803,7 +867,7 @@ impl DrmEglSurface {
     fn discover_lvds_mode(
         libs: &PlatformLibs,
         fd: RawFd,
-    ) -> Result<(u32, u32, usize, DrmModeModeInfo), String> {
+    ) -> Result<(bool, u32, u32, usize, DrmModeModeInfo), String> {
         unsafe {
             let res = (libs.drm.get_resources)(fd);
             if res.is_null() {
@@ -907,9 +971,9 @@ impl DrmEglSurface {
                 }
             }
 
-            let (_, cid, crtc_id, crtc_index, mode) =
+            let (is_lvds, cid, crtc_id, crtc_index, mode) =
                 best.ok_or_else(|| "no connected DRM display connector found".to_string())?;
-            Ok((cid, crtc_id, crtc_index, mode))
+            Ok((is_lvds, cid, crtc_id, crtc_index, mode))
         }
     }
 
@@ -1226,6 +1290,11 @@ impl DrmEglSurface {
     /// Discovered hardware YUV420 overlay plane ID (`IPU1 DP FG`), if present on this CRTC.
     pub fn overlay_plane_id(&self) -> Option<u32> {
         self.overlay_plane_id
+    }
+
+    /// Selected DRM KMS device node path (e.g. `/dev/dri/card1` when `etnaviv` claims `card0`).
+    pub fn card_path(&self) -> &str {
+        &self.card_path
     }
 
     /// EGL / GLES2 renderer identification string (e.g. `etnaviv | Vivante GC2000`).

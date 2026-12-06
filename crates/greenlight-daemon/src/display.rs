@@ -39,6 +39,7 @@ const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
 const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
 const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 const DRM_MODE_CONNECTED: u32 = 1;
+const DRM_MODE_CONNECTOR_LVDS: u32 = 7;
 
 pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'XR24'
 pub const DRM_FORMAT_YUV420: u32 = 0x3231_5559; // 'YU12'
@@ -388,12 +389,11 @@ pub struct DrmDisplay {
 unsafe impl Send for DrmDisplay {}
 
 impl DrmDisplay {
-    pub fn open() -> Option<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/dri/card0")
-            .ok()?;
+    /// Probe a single `/dev/dri/cardN` node for connected KMS display outputs, preferring LVDS.
+    fn probe_kms_node(
+        card_path: &str,
+    ) -> Option<(File, bool, u32, u32, usize, DrmModeModeInfo)> {
+        let file = OpenOptions::new().read(true).write(true).open(card_path).ok()?;
         let fd = file.as_raw_fd();
 
         // Expose all planes (PRIMARY + OVERLAY)
@@ -403,11 +403,14 @@ impl DrmDisplay {
         };
         let _ = drm_ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &mut cap);
 
-        // Query resources
+        // Query resources — skip render-only nodes (e.g. etnaviv card0 with 0 connectors/CRTCs!)
         let mut res = DrmModeCardRes::default();
         drm_ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res).ok()?;
-        let mut crtcs = vec![0u32; res.count_crtcs.max(1) as usize];
-        let mut connectors = vec![0u32; res.count_connectors.max(1) as usize];
+        if res.count_connectors == 0 || res.count_crtcs == 0 {
+            return None;
+        }
+        let mut crtcs = vec![0u32; res.count_crtcs as usize];
+        let mut connectors = vec![0u32; res.count_connectors as usize];
         let mut encoders = vec![0u32; res.count_encoders.max(1) as usize];
         let mut fbs = vec![0u32; res.count_fbs.max(1) as usize];
         res.crtc_id_ptr = crtcs.as_mut_ptr() as u64;
@@ -418,11 +421,8 @@ impl DrmDisplay {
         crtcs.truncate(res.count_crtcs as usize);
         connectors.truncate(res.count_connectors as usize);
 
-        // Find connected connector (LVDS-1) and its 800x480 mode
-        let mut chosen_conn = None;
-        let mut chosen_mode = DrmModeModeInfo::default();
-        let mut chosen_crtc = crtcs.first().copied().unwrap_or(0);
-        let mut crtc_index = 0usize;
+        // Find connected connector (preferring LVDS-1) and its 800x480 mode
+        let mut best: Option<(bool, u32, u32, usize, DrmModeModeInfo)> = None;
 
         for &cid in &connectors {
             let mut conn = DrmModeGetConnector {
@@ -446,8 +446,8 @@ impl DrmDisplay {
             if drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn).is_err() {
                 continue;
             }
-            chosen_conn = Some(cid);
-            chosen_mode = modes[0];
+
+            let mut chosen_crtc = crtcs.first().copied().unwrap_or(0);
             if conn.encoder_id != 0 {
                 let mut enc = DrmModeGetEncoder {
                     encoder_id: conn.encoder_id,
@@ -466,14 +466,51 @@ impl DrmDisplay {
                     }
                 }
             }
-            crtc_index = crtcs.iter().position(|&c| c == chosen_crtc).unwrap_or(0);
-            break;
+            if chosen_crtc == 0 {
+                continue;
+            }
+            let crtc_index = crtcs.iter().position(|&c| c == chosen_crtc).unwrap_or(0);
+            let is_lvds = conn.connector_type == DRM_MODE_CONNECTOR_LVDS;
+            let cand = (is_lvds, cid, chosen_crtc, crtc_index, modes[0]);
+            if is_lvds {
+                best = Some(cand);
+                break;
+            } else if best.is_none() {
+                best = Some(cand);
+            }
         }
 
-        let connector_id = chosen_conn?;
-        if chosen_crtc == 0 {
-            return None;
-        }
+        let (is_lvds, connector_id, chosen_crtc, crtc_index, chosen_mode) = best?;
+        Some((file, is_lvds, connector_id, chosen_crtc, crtc_index, chosen_mode))
+    }
+
+    /// Scan `/dev/dri/card0..=card7` for the KMS display node (skipping 0-connector `etnaviv`
+    /// `card0` and preferring connected LVDS `imx-drm`, retrying up to 1000 ms for async probe).
+    pub fn open() -> Option<Self> {
+        let t0 = std::time::Instant::now();
+        let (card_path, file, connector_id, chosen_crtc, crtc_index, chosen_mode) = loop {
+            let mut fallback = None;
+            let mut found_lvds = None;
+            for idx in 0..8usize {
+                let path = format!("/dev/dri/card{idx}");
+                if let Some((f, is_lvds, cid, crtc, cidx, mode)) = Self::probe_kms_node(&path) {
+                    if is_lvds {
+                        found_lvds = Some((path, f, cid, crtc, cidx, mode));
+                        break;
+                    } else if fallback.is_none() {
+                        fallback = Some((path, f, cid, crtc, cidx, mode));
+                    }
+                }
+            }
+            if let Some(hit) = found_lvds.or(fallback) {
+                break hit;
+            }
+            if t0.elapsed() >= std::time::Duration::from_millis(1_000) {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        let fd = file.as_raw_fd();
 
         // Discover hardware YUV420 OVERLAY plane on this CRTC (IPU1 DP FG = plane-1!)
         let overlay_plane_id = Self::find_yuv420_overlay_plane(fd, crtc_index);
@@ -505,7 +542,8 @@ impl DrmDisplay {
         }
 
         println!(
-            "GREENLIGHT_DRM_READY: /dev/dri/card0 crtc={} conn={} mode={}x{}@{}Hz overlay_plane={:?} fb=[{},{}]",
+            "GREENLIGHT_DRM_READY: {} crtc={} conn={} mode={}x{}@{}Hz overlay_plane={:?} fb=[{},{}]",
+            card_path,
             chosen_crtc,
             connector_id,
             chosen_mode.hdisplay,

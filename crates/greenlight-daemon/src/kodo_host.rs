@@ -482,7 +482,8 @@ pub mod linux_gles {
             };
 
             println!(
-                "GREENLIGHT_DRM_READY: {}x{}@60Hz (kodo-gles2: {})",
+                "GREENLIGHT_DRM_READY: {} {}x{}@60Hz (kodo-gles2: {})",
+                surface.card_path(),
                 surface.width(),
                 surface.height(),
                 surface.renderer_info()
