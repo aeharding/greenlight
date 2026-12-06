@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-Greenlight OS — Persistent Bench Flight-Recorder Collector Daemon (runs on mini.home.arpa).
+Greenlight OS — Persistent Bench Flight-Recorder Collector Daemon.
 
-- UDP :5514 — mirrors live CMU flight-recorder JSON lines into ~/.local/share/mini-preview/greenlight/recorder/live.ndjson
+- UDP :5514 — mirrors live CMU flight-recorder JSON lines into <data-dir>/live.ndjson
 - TCP :5515 — receives auto-triggered & manually bookmarked incident bundles (incident.json, events.glrec,
               snapshot.txt, video.glvid) from the CMU, immediately runs scripts/glrec-report.py to generate
-              the interactive HTML waterfall + touch-overlaid MP4, and updates the index page at:
-              http://mini.home.arpa:8787/greenlight/recorder/
+              the interactive HTML waterfall + touch-overlaid MP4, and updates <data-dir>/index.html.
+
+Configure output root via `GREENLIGHT_RECORDER_DIR` or `--dir` (default: `<repo>/dist/recorder`).
 """
 
+import argparse
 import json
 import os
 import socket
@@ -18,7 +20,13 @@ import threading
 import time
 from pathlib import Path
 
-ROOT = Path(os.path.expanduser("~/.local/share/mini-preview/greenlight/recorder"))
+REPO_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_ROOT = Path(
+    os.path.expanduser(
+        os.environ.get("GREENLIGHT_RECORDER_DIR", str(REPO_DIR / "dist" / "recorder"))
+    )
+)
+ROOT = DEFAULT_ROOT
 INCIDENTS = ROOT / "incidents"
 REPORT_SCRIPT = Path(__file__).resolve().parent / "glrec-report.py"
 
@@ -60,13 +68,13 @@ a {{ color:#60a5fa; }}
     (ROOT / "index.html").write_text(html)
 
 
-def udp_loop():
+def udp_loop(bind_host: str = "0.0.0.0", udp_port: int = 5514):
     ROOT.mkdir(parents=True, exist_ok=True)
     live_path = ROOT / "live.ndjson"
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("0.0.0.0", 5514))
-    print("GLREC_COLLECTOR_UDP_READY: 0.0.0.0:5514", flush=True)
+    sock.bind((bind_host, udp_port))
+    print(f"GLREC_COLLECTOR_UDP_READY: {bind_host}:{udp_port}", flush=True)
     f = open(live_path, "ab", buffering=0)
     written = 0
     while True:
@@ -146,20 +154,28 @@ def handle_tcp_client(conn: socket.socket):
         conn.close()
 
 
-def tcp_loop():
+def tcp_loop(bind_host: str = "0.0.0.0", tcp_port: int = 5515):
     INCIDENTS.mkdir(parents=True, exist_ok=True)
     rebuild_index()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("0.0.0.0", 5515))
+    srv.bind((bind_host, tcp_port))
     srv.listen(8)
-    print("GLREC_COLLECTOR_TCP_READY: 0.0.0.0:5515", flush=True)
+    print(f"GLREC_COLLECTOR_TCP_READY: {bind_host}:{tcp_port}", flush=True)
     while True:
         conn, _ = srv.accept()
         threading.Thread(target=handle_tcp_client, args=(conn,), daemon=True).start()
 
 
 if __name__ == "__main__":
-    t = threading.Thread(target=udp_loop, daemon=True)
+    ap = argparse.ArgumentParser(description="Greenlight OS Flight Recorder Collector Daemon")
+    ap.add_argument("--dir", type=Path, default=DEFAULT_ROOT, help="Output directory for live.ndjson & incidents/")
+    ap.add_argument("--bind", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
+    ap.add_argument("--udp-port", type=int, default=5514, help="UDP telemetry port (default: 5514)")
+    ap.add_argument("--tcp-port", type=int, default=5515, help="TCP incident bundle port (default: 5515)")
+    args = ap.parse_args()
+    ROOT = args.dir.expanduser().resolve()
+    INCIDENTS = ROOT / "incidents"
+    t = threading.Thread(target=udp_loop, args=(args.bind, args.udp_port), daemon=True)
     t.start()
-    tcp_loop()
+    tcp_loop(args.bind, args.tcp_port)

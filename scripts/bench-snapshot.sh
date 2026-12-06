@@ -9,10 +9,12 @@
 
 set -euo pipefail
 REASON="${1:-manual_snapshot}"
+REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 CMU_IP="${CMU_IP:-10.94.70.12}"
 CMU_PORT="${CMU_PORT:-2323}"
-INC_ROOT="$HOME/.local/share/mini-preview/greenlight/recorder/incidents"
-REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+GREENLIGHT_RECORDER_DIR="${GREENLIGHT_RECORDER_DIR:-$REPO_DIR/dist/recorder}"
+INC_ROOT="$GREENLIGHT_RECORDER_DIR/incidents"
+GREENLIGHT_PREVIEW_URL="${GREENLIGHT_PREVIEW_URL:-}"
 
 mkdir -p "$INC_ROOT"
 BEFORE=$(ls -1t "$INC_ROOT" 2>/dev/null | head -n 1 || true)
@@ -53,6 +55,9 @@ if [ -f "$TMP_CAM" ]; then
 fi
 
 echo "=== INCIDENT READY ==="
-echo "  URL:      http://mini.home.arpa:8787/greenlight/recorder/incidents/${NEW_INC}/"
-echo "  Fallback: http://10.94.70.10:8787/greenlight/recorder/incidents/${NEW_INC}/"
-echo "  All:      http://mini.home.arpa:8787/greenlight/recorder/"
+echo "  Path:     ${INC_ROOT}/${NEW_INC}/index.html"
+if [ -n "$GREENLIGHT_PREVIEW_URL" ]; then
+  BASE="${GREENLIGHT_PREVIEW_URL%/}"
+  echo "  URL:      ${BASE}/incidents/${NEW_INC}/"
+  echo "  All:      ${BASE}/"
+fi

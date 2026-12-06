@@ -11,24 +11,184 @@
 #
 # Runtime-only proprietary blobs (NXP VPU firmware, TI WL1285 firmware, Bookworm armhf sysroot)
 # are supplied from external host paths and NEVER committed to git.
+#
+# Usage:
+#   ./scripts/build-cmu-image.sh --check-deps   # Verify Docker images, volumes, and host blobs
+#   ./scripts/build-cmu-image.sh                # Preflight check + full CMU image build
+#
+# See docs/building.md for environment variables and FAT32 CMUBOOT SD-card packing.
 
 set -euo pipefail
 
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
-SCRATCH_DIR="${SCRATCH_DIR:-$HOME/.gemini/antigravity-cli/brain/3e5edaec-60c5-494a-8c76-db4c8f971f7d/scratch/greenlight-m0}"
-KEXEC_DIR="${KEXEC_DIR:-$HOME/.gemini/antigravity-cli/brain/3e5edaec-60c5-494a-8c76-db4c8f971f7d/scratch/linux6-exp}"
-OUT_DIR="${OUT_DIR:-$HOME/.local/share/mini-preview}"
-IMAGE_TAG="${IMAGE_TAG:-hw11}"
+GREENLIGHT_SYSROOT_DIR="${GREENLIGHT_SYSROOT_DIR:-${SCRATCH_DIR:-$REPO_DIR/work/sysroot}}"
+GREENLIGHT_KEXEC_DIR="${GREENLIGHT_KEXEC_DIR:-${KEXEC_DIR:-$REPO_DIR/work/kexec}}"
+GREENLIGHT_OUT_DIR="${GREENLIGHT_OUT_DIR:-${OUT_DIR:-$REPO_DIR/dist}}"
+GREENLIGHT_BLOBS_DIR="${GREENLIGHT_BLOBS_DIR:-}"
+GREENLIGHT_IMAGE_TAG="${GREENLIGHT_IMAGE_TAG:-${IMAGE_TAG:-hw11}}"
+IMAGE_TAG="$GREENLIGHT_IMAGE_TAG"
+
+GREENLIGHT_RUST_IMAGE="${GREENLIGHT_RUST_IMAGE:-greenlight-rust-armhf:latest}"
+GREENLIGHT_KERNEL_IMAGE="${GREENLIGHT_KERNEL_IMAGE:-mazda-linux6-builder:latest}"
+GREENLIGHT_KERNEL_VOL="${GREENLIGHT_KERNEL_VOL:-linux7-build}"
+GREENLIGHT_CARGO_REG_VOL="${GREENLIGHT_CARGO_REG_VOL:-greenlight-cargo-reg}"
+GREENLIGHT_CARGO_GIT_VOL="${GREENLIGHT_CARGO_GIT_VOL:-greenlight-cargo-git}"
+
+CHECK_DEPS_ONLY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check-deps) CHECK_DEPS_ONLY=1 ;;
+    -h|--help)
+      cat <<EOF
+Usage: $(basename "$0") [--check-deps]
+
+Options:
+  --check-deps   Verify all required Docker images, volumes, and host blobs without building.
+  -h, --help     Show this help message.
+
+Environment variables (defaults contain zero personal/scratch paths):
+  GREENLIGHT_SYSROOT_DIR   Bookworm armhf sysroot + firmware root (default: \$REPO_DIR/work/sysroot)
+  GREENLIGHT_KEXEC_DIR     oc_kexec.c + oc_kexec_tramp.S dir     (default: \$REPO_DIR/work/kexec)
+  GREENLIGHT_OUT_DIR       Build artifact output dir             (default: \$REPO_DIR/dist)
+  GREENLIGHT_BLOBS_DIR     Optional dir holding libopenh264.so.7 & vpu_fw_imx6q_311.bin
+  GREENLIGHT_IMAGE_TAG     Output artifact tag                   (default: hw11)
+  GREENLIGHT_RUST_IMAGE    ARMv7 Rust builder image              (default: greenlight-rust-armhf:latest)
+  GREENLIGHT_KERNEL_IMAGE  ARMv7 Linux kernel builder image      (default: mazda-linux6-builder:latest)
+  GREENLIGHT_KERNEL_VOL    Docker volume holding Linux 7 tree    (default: linux7-build)
+
+See docs/building.md for full setup instructions.
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1 (try --help)" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+check_deps() {
+  local missing=0
+  local ok_count=0
+
+  report_ok()   { printf '  [OK]      %s\n' "$1"; ok_count=$((ok_count + 1)); }
+  report_miss() { printf '  [MISSING] %s\n' "$1"; missing=$((missing + 1)); }
+
+  echo "=== Greenlight OS Build Preflight (--check-deps) ==="
+  echo "  REPO_DIR               = $REPO_DIR"
+  echo "  GREENLIGHT_SYSROOT_DIR = $GREENLIGHT_SYSROOT_DIR"
+  echo "  GREENLIGHT_KEXEC_DIR   = $GREENLIGHT_KEXEC_DIR"
+  echo "  GREENLIGHT_OUT_DIR     = $GREENLIGHT_OUT_DIR"
+  echo "  GREENLIGHT_BLOBS_DIR   = ${GREENLIGHT_BLOBS_DIR:-<unset; checking GREENLIGHT_OUT_DIR>}"
+  echo "  GREENLIGHT_IMAGE_TAG   = $IMAGE_TAG"
+  echo ""
+
+  echo "-- Docker runtime, images & volumes --"
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    report_ok "docker daemon reachable"
+  else
+    report_miss "docker CLI/daemon (install & start Docker before building)"
+  fi
+
+  for img in "$GREENLIGHT_RUST_IMAGE" "$GREENLIGHT_KERNEL_IMAGE"; do
+    if command -v docker >/dev/null 2>&1 && docker image inspect "$img" >/dev/null 2>&1; then
+      report_ok "docker image: $img"
+    else
+      report_miss "docker image: $img (see docs/building.md)"
+    fi
+  done
+
+  if command -v docker >/dev/null 2>&1 && docker volume inspect "$GREENLIGHT_KERNEL_VOL" >/dev/null 2>&1; then
+    report_ok "docker volume: $GREENLIGHT_KERNEL_VOL"
+  else
+    report_miss "docker volume: $GREENLIGHT_KERNEL_VOL (Linux 7.3.7 build volume)"
+  fi
+
+  echo "-- Host sysroot & firmware (GREENLIGHT_SYSROOT_DIR) --"
+  local rel
+  for rel in \
+    "arm-tools/rootfs/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" \
+    "arm-tools/rootfs/usr/sbin/hostapd" \
+    "initramfs.cpio.gz" \
+    "wl128x-fw5/wl128x-fw-5-mr.bin" \
+    "wl128x-fw5/wl128x-fw-5-sr.bin" \
+    "cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin" \
+    "cmu-bins/lib/firmware/TI128x_INIT.bts" \
+    "cmu-bins/lib/firmware/TIInit_10.6.15.bts" \
+    "sdma-imx6q.bin" \
+    "regulatory.db" \
+    "regulatory.db.p7s"; do
+    if [ -e "$GREENLIGHT_SYSROOT_DIR/$rel" ]; then
+      report_ok "sysroot: $rel"
+    else
+      report_miss "sysroot: $GREENLIGHT_SYSROOT_DIR/$rel"
+    fi
+  done
+
+  local codec_hdr=""
+  if [ -d "$GREENLIGHT_SYSROOT_DIR" ]; then
+    codec_hdr="$(find "$GREENLIGHT_SYSROOT_DIR" -maxdepth 6 -name codec_api.h 2>/dev/null | head -n 1 || true)"
+  fi
+  if [ -n "$codec_hdr" ]; then
+    report_ok "openh264 header: $codec_hdr"
+  else
+    report_miss "openh264 header: codec_api.h under $GREENLIGHT_SYSROOT_DIR (required for greenlight-vpu)"
+  fi
+
+  echo "-- Soft-kexec trampoline sources (GREENLIGHT_KEXEC_DIR) --"
+  for rel in "oc_kexec.c" "oc_kexec_tramp.S"; do
+    if [ -f "$GREENLIGHT_KEXEC_DIR/$rel" ]; then
+      report_ok "kexec: $rel"
+    else
+      report_miss "kexec: $GREENLIGHT_KEXEC_DIR/$rel"
+    fi
+  done
+
+  echo "-- Prebuilt runtime blobs (GREENLIGHT_BLOBS_DIR or GREENLIGHT_OUT_DIR) --"
+  local blob
+  for blob in "libopenh264.so.7" "vpu_fw_imx6q_311.bin"; do
+    if [ -n "$GREENLIGHT_BLOBS_DIR" ] && [ -f "$GREENLIGHT_BLOBS_DIR/$blob" ]; then
+      report_ok "blob: $GREENLIGHT_BLOBS_DIR/$blob"
+    elif [ -f "$GREENLIGHT_OUT_DIR/$blob" ]; then
+      report_ok "blob: $GREENLIGHT_OUT_DIR/$blob"
+    else
+      report_miss "blob: $blob (place in GREENLIGHT_BLOBS_DIR or GREENLIGHT_OUT_DIR)"
+    fi
+  done
+
+  echo ""
+  if [ "$missing" -gt 0 ]; then
+    echo "PREFLIGHT FAILED: $ok_count ok, $missing missing. See docs/building.md for setup instructions." >&2
+    return 1
+  fi
+  echo "PREFLIGHT OK: all $ok_count build dependencies verified."
+  return 0
+}
+
+check_deps
+if [ "$CHECK_DEPS_ONLY" -eq 1 ]; then
+  exit 0
+fi
+
+mkdir -p "$GREENLIGHT_OUT_DIR"
+if [ -n "$GREENLIGHT_BLOBS_DIR" ]; then
+  for blob in libopenh264.so.7 vpu_fw_imx6q_311.bin libstdc++.so.6 libssl.so.3; do
+    if [ -f "$GREENLIGHT_BLOBS_DIR/$blob" ] && [ ! -e "$GREENLIGHT_OUT_DIR/$blob" ]; then
+      cp -f "$GREENLIGHT_BLOBS_DIR/$blob" "$GREENLIGHT_OUT_DIR/$blob"
+    fi
+  done
+fi
 
 echo "=== [1/3] Building ARMv7 Rust greenlightd + C++ greenlight-vpu ==="
 docker run --rm \
   -v "$REPO_DIR:/work" \
-  -v "$SCRATCH_DIR:/scratch" \
-  -v "$OUT_DIR:/preview" \
-  -v greenlight-cargo-reg:/usr/local/cargo/registry \
-  -v greenlight-cargo-git:/usr/local/cargo/git \
+  -v "$GREENLIGHT_SYSROOT_DIR:/scratch:ro" \
+  -v "$GREENLIGHT_OUT_DIR:/preview" \
+  -v "$GREENLIGHT_CARGO_REG_VOL:/usr/local/cargo/registry" \
+  -v "$GREENLIGHT_CARGO_GIT_VOL:/usr/local/cargo/git" \
   -w /work \
-  greenlight-rust-armhf:latest bash -c '
+  "$GREENLIGHT_RUST_IMAGE" bash -c '
 set -euo pipefail
 cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon -p greenlight-recorder
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlightd /preview/greenlightd-live
@@ -47,13 +207,13 @@ ls -lh /preview/greenlightd-live /preview/greenlight-vpu /preview/greenlight-rec
 
 echo "=== [2/3] Packing single-stage initramfs + userspace overlay + Linux 7.3.7 zImage/DTB/kexec ==="
 docker run --rm \
-  -v linux7-build:/build \
-  -v "$REPO_DIR:/gl" \
-  -v "$SCRATCH_DIR:/scratch" \
-  -v "$KEXEC_DIR:/kexec" \
-  -v "$OUT_DIR:/preview" \
+  -v "$GREENLIGHT_KERNEL_VOL:/build" \
+  -v "$REPO_DIR:/gl:ro" \
+  -v "$GREENLIGHT_SYSROOT_DIR:/scratch:ro" \
+  -v "$GREENLIGHT_KEXEC_DIR:/kexec:ro" \
+  -v "$GREENLIGHT_OUT_DIR:/preview" \
   -e IMAGE_TAG="$IMAGE_TAG" \
-  mazda-linux6-builder:latest bash -c '
+  "$GREENLIGHT_KERNEL_IMAGE" bash -c '
 set -euo pipefail
 ROOT=/scratch/arm-tools/rootfs
 
@@ -434,22 +594,30 @@ chmod 755 "$STAGE/init"
 mknod -m 600 "$STAGE/dev/console" c 5 1 2>/dev/null || true
 mknod -m 666 "$STAGE/dev/null" c 1 3 2>/dev/null || true
 
-(cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "/scratch/initramfs-${IMAGE_TAG}.cpio.gz")
-ls -lh "/scratch/initramfs-${IMAGE_TAG}.cpio.gz"
+(cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "/preview/initramfs-${IMAGE_TAG}.cpio.gz")
+ls -lh "/preview/initramfs-${IMAGE_TAG}.cpio.gz"
 
 # --- C. Build Linux 7.3.7 zImage + DTB + RAM-only oc_kexec module ---
 cp -f /gl/board/mazda-gen1/imx6q-mazda-cmu.dts /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts
 cd /build/linux
-scripts/config --set-str CONFIG_INITRAMFS_SOURCE "/scratch/initramfs-${IMAGE_TAG}.cpio.gz"
+scripts/config --set-str CONFIG_INITRAMFS_SOURCE "/preview/initramfs-${IMAGE_TAG}.cpio.gz"
 make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- -j"$(nproc)" zImage nxp/imx/imx6q-mazda-cmu.dtb
-cat /build/linux/arch/arm/boot/zImage /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb > "/scratch/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb"
+cp -f /build/linux/arch/arm/boot/zImage "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}"
+cp -f /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb "/preview/imx6q-mazda-cmu.dtb"
+cat /build/linux/arch/arm/boot/zImage /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb > "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb"
 
 mkdir -p /host
-ln -sf "/scratch/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb" /host/zImage-7.3.7-mazda-dtb
+ln -sf "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb" /host/zImage-7.3.7-mazda-dtb
 arm-linux-gnueabihf-gcc -O2 -Wall -fno-PIC -fno-PIE -ffreestanding -nostdlib -march=armv7-a -marm -mfloat-abi=soft -c /kexec/oc_kexec.c -o /tmp/oc_kexec.o
 arm-linux-gnueabihf-gcc -march=armv7-a -marm -mfloat-abi=soft -c /kexec/oc_kexec_tramp.S -o /tmp/oc_kexec_tramp.o
 arm-linux-gnueabihf-ld -r /tmp/oc_kexec.o /tmp/oc_kexec_tramp.o -o "/preview/oc_kexec_greenlight-${IMAGE_TAG}.ko"
-ls -lh "/preview/oc_kexec_greenlight-${IMAGE_TAG}.ko"
+ls -lh \
+  "/preview/oc_kexec_greenlight-${IMAGE_TAG}.ko" \
+  "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}" \
+  "/preview/imx6q-mazda-cmu.dtb" \
+  "/preview/initramfs-${IMAGE_TAG}.cpio.gz"
 '
 
-echo "=== [3/3] DONE: $OUT_DIR/oc_kexec_greenlight-${IMAGE_TAG}.ko ==="
+echo "=== [3/3] DONE: $GREENLIGHT_OUT_DIR/oc_kexec_greenlight-${IMAGE_TAG}.ko ==="
+echo "Next: pack a verified FAT32 CMUBOOT SD card with:"
+echo "  cargo run -p greenlight-boot -- pack --artifact-dir \"$GREENLIGHT_OUT_DIR\" --out-dir /path/to/CMUBOOT"

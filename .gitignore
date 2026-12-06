@@ -1,4 +1,6 @@
 /target/
+/dist/
+/work/
 **/*.rs.bk
 *.ko
 *.dtb

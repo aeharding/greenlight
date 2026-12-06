@@ -5,7 +5,7 @@
 #   1. Kernel & Subsystem Health (Linux 7.3.7, imx-drm KMS, CODA960 VPU, VIP SPI ACKs, 0 panics)
 #   2. Wi-Fi & Radio Discipline (OFDM basic_rate_set=0x248, beacon_int=40, sleep_auth=0, bt_coex_state=1 idle iAP2 ACL)
 #   3. Transition & Layered UI Verification (CarPlay -> Home -> Settings tabs -> Reverse -> CarPlay)
-#      with physical USB webcam frames saved to ~/.local/share/mini-preview/greenlight/e2e-latest/
+#      with physical USB webcam frames saved to $GREENLIGHT_E2E_OUT_DIR (default: ./dist/e2e-latest)
 #   4. 10-Second Continuous 60 Hz CarPlay Icon-Grid Drag Stress Gate
 #      (HARD PASS GATES: sustained >= 8.0 Mbps, VPU fps >= 50.0, wlan0 tx_failed == 0)
 #
@@ -14,9 +14,10 @@
 
 set -euo pipefail
 
+REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 CMU_IP="${CMU_IP:-10.94.70.12}"
 CMU_PORT="${CMU_PORT:-2323}"
-OUT_DIR="${OUT_DIR:-$HOME/.local/share/mini-preview/greenlight/e2e-latest}"
+OUT_DIR="${GREENLIGHT_E2E_OUT_DIR:-${OUT_DIR:-$REPO_DIR/dist/e2e-latest}}"
 USE_WEBCAM=1
 MIN_MBPS="8.0"
 MIN_FPS="50.0"
