@@ -2962,9 +2962,8 @@ fn run_kodo_gles_compositor_loop(
                         Err(e) => eprintln!("GREENLIGHT_MAPS_DEMO_ROUTE_ERR: {e}"),
                     },
                     "clear" | "off" => {
-                        if let Some(cmd) = map_rt.clear_pack_and_route(&mut engine, now_s) {
-                            subsys.enqueue_hal_command(cmd);
-                        }
+                        let hud_clear = map_rt.clear_pack_and_route(&mut engine, now_s);
+                        subsys.on_native_nav_cancelled(hud_clear);
                     }
                     "rescan" => {
                         map_rt.request_rescan();

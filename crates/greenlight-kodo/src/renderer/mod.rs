@@ -4405,6 +4405,10 @@ mod tests {
         ];
         batch.push_filled_polygon(&concave_lake, [0.027, 0.078, 0.133, 1.0]);
         assert_eq!(batch.vertices().len(), 12);
+        // P2-3: NaN/Inf polygon coordinates must be rejected cleanly with zero emitted vertices!
+        let nan_poly = [(f32::NAN, 10.0), (100.0, 20.0), (50.0, 80.0)];
+        batch.push_filled_polygon(&nan_poly, [0.027, 0.078, 0.133, 1.0]);
+        assert_eq!(batch.vertices().len(), 12);
 
         // Arterial + glowing route polyline
         let road = [(50.0, 400.0), (240.0, 320.0), (420.0, 210.0), (700.0, 140.0)];

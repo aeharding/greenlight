@@ -25,20 +25,23 @@ use greenlight_maps::{
     MADISON_CAPITOL_COORD,
 };
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 const MAP_RESCAN_INTERVAL: Duration = Duration::from_secs(3);
 
 enum MapLoaderCmd {
-    Rescan,
-    LoadExplicitPath(PathBuf),
-    LoadBenchMadisonFixture,
-    UnloadPack,
+    Rescan(u64),
+    LoadExplicitPath(PathBuf, u64),
+    LoadBenchMadisonFixture(u64),
+    UnloadPack(u64),
 }
 
 struct LoadedPackPayload {
+    epoch: u64,
     store: Option<TileStore>,
     region: String,
     center: Option<GeoCoord>,
@@ -143,6 +146,7 @@ fn map_guidance_state_to_ui(st: GuidanceState) -> MapGuidanceUiState {
 pub struct MapRuntime {
     cmd_tx: Option<SyncSender<MapLoaderCmd>>,
     ev_rx: Option<Receiver<LoadedPackPayload>>,
+    loader_epoch: Arc<AtomicU64>,
     store: Option<TileStore>,
     viewport_frame: ViewportFrame,
     guidance: GuidanceEngine,
@@ -150,7 +154,7 @@ pub struct MapRuntime {
     carplay_owns_tbt: bool,
     pack_gen: u64,
     route_gen: u64,
-    last_cull_key: Option<(i32, i32, u8, i32, u64, u64)>,
+    last_cull_key: Option<(i32, i32, u8, i32, u16, u64, u64)>,
     has_valid_frame: bool,
 }
 
@@ -161,6 +165,7 @@ impl MapRuntime {
         Self {
             cmd_tx: None,
             ev_rx: None,
+            loader_epoch: Arc::new(AtomicU64::new(0)),
             store: None,
             viewport_frame: ViewportFrame::with_default_capacities(),
             guidance: GuidanceEngine::new(GuidanceConfig::default()),
@@ -179,14 +184,17 @@ impl MapRuntime {
         let cfg = build_map_store_config();
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<MapLoaderCmd>(8);
         let (ev_tx, ev_rx) = mpsc::sync_channel::<LoadedPackPayload>(4);
+        let loader_epoch = Arc::new(AtomicU64::new(0));
+        let worker_epoch = Arc::clone(&loader_epoch);
 
         let _ = thread::Builder::new()
             .name("gl-maps-loader".to_string())
-            .spawn(move || run_loader_worker(cfg, cmd_rx, ev_tx));
+            .spawn(move || run_loader_worker(cfg, worker_epoch, cmd_rx, ev_tx));
 
         Self {
             cmd_tx: Some(cmd_tx),
             ev_rx: Some(ev_rx),
+            loader_epoch,
             store: None,
             viewport_frame: ViewportFrame::with_default_capacities(),
             guidance: GuidanceEngine::new(GuidanceConfig::default()),
@@ -201,10 +209,13 @@ impl MapRuntime {
 
     /// Non-blocking poll on the 60 Hz compositor loop for newly loaded/unloaded `.glmap` packs.
     pub fn poll_loader(&mut self, engine: &mut KodoEngine, now_s: f64) {
+        let min_epoch = self.loader_epoch.load(Ordering::Acquire);
         let mut latest: Option<LoadedPackPayload> = None;
         if let Some(ref rx) = self.ev_rx {
             while let Ok(payload) = rx.try_recv() {
-                latest = Some(payload);
+                if payload.epoch >= min_epoch {
+                    latest = Some(payload);
+                }
             }
         }
         if let Some(payload) = latest {
@@ -267,8 +278,13 @@ impl MapRuntime {
         }
         let region = store.region_name().to_string();
         let center = store.pack_center();
+        let epoch = self.loader_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(ref rx) = self.ev_rx {
+            while rx.try_recv().is_ok() {}
+        }
         self.apply_loaded_pack(
             LoadedPackPayload {
+                epoch,
                 store: Some(store),
                 region,
                 center,
@@ -279,32 +295,42 @@ impl MapRuntime {
     }
 
     pub fn request_rescan(&self) {
+        let epoch = self.loader_epoch.load(Ordering::Acquire);
         if let Some(ref tx) = self.cmd_tx {
-            let _ = tx.try_send(MapLoaderCmd::Rescan);
+            let _ = tx.try_send(MapLoaderCmd::Rescan(epoch));
         }
     }
 
     pub fn request_load_pack_path(&self, path: PathBuf) {
+        let epoch = self.loader_epoch.load(Ordering::Acquire);
         if let Some(ref tx) = self.cmd_tx {
-            let _ = tx.try_send(MapLoaderCmd::LoadExplicitPath(path));
+            let _ = tx.try_send(MapLoaderCmd::LoadExplicitPath(path, epoch));
         }
     }
 
     /// Strictly opt-in HIL bench helper (`map-demo madison`); NEVER invoked automatically on boot!
     pub fn request_bench_madison_fixture(&self) {
+        let epoch = self.loader_epoch.load(Ordering::Acquire);
         if let Some(ref tx) = self.cmd_tx {
-            let _ = tx.try_send(MapLoaderCmd::LoadBenchMadisonFixture);
+            let _ = tx.try_send(MapLoaderCmd::LoadBenchMadisonFixture(epoch));
         }
     }
 
     /// Clear active pack & active route -> honest `"No Offline Map Installed"` empty state.
+    /// Bumps the loader epoch and drains `ev_rx` so any in-flight loader payload cannot reload
+    /// after clear (`#24` P2-3).
     pub fn clear_pack_and_route(&mut self, engine: &mut KodoEngine, now_s: f64) -> Option<CarCommand> {
+        let epoch = self.loader_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(ref rx) = self.ev_rx {
+            while rx.try_recv().is_ok() {}
+        }
         if let Some(ref tx) = self.cmd_tx {
-            let _ = tx.try_send(MapLoaderCmd::UnloadPack);
+            let _ = tx.try_send(MapLoaderCmd::UnloadPack(epoch));
         }
         let hud_clear = self.cancel_route(engine, now_s);
         self.apply_loaded_pack(
             LoadedPackPayload {
+                epoch,
                 store: None,
                 region: String::new(),
                 center: None,
@@ -497,7 +523,16 @@ impl MapRuntime {
         let (cam, _zoom_f32) = engine.map_viewport_camera()?;
         let (lat_e7, lon_e7) = cam.center.to_e7();
         let hdg_tenth = (cam.heading_deg * 10.0).round() as i32;
-        let key = (lat_e7, lon_e7, cam.zoom, hdg_tenth, self.pack_gen, self.route_gen);
+        let anchor_milli = (cam.vehicle_anchor_y_frac * 1000.0).round() as u16;
+        let key = (
+            lat_e7,
+            lon_e7,
+            cam.zoom,
+            hdg_tenth,
+            anchor_milli,
+            self.pack_gen,
+            self.route_gen,
+        );
 
         if self.has_valid_frame && self.last_cull_key == Some(key) {
             return Some(&self.viewport_frame);
@@ -516,15 +551,20 @@ impl MapRuntime {
 
 fn run_loader_worker(
     cfg: TileStoreConfig,
+    loader_epoch: Arc<AtomicU64>,
     cmd_rx: Receiver<MapLoaderCmd>,
     ev_tx: SyncSender<LoadedPackPayload>,
 ) {
     let mut loaded = false;
-    if let Some((path, store)) = discover_best_glmap_pack(&cfg) {
+    let init_epoch = loader_epoch.load(Ordering::Acquire);
+    if let Some((path, store)) = discover_best_glmap_pack(&cfg)
+        && loader_epoch.load(Ordering::Acquire) == init_epoch
+    {
         let region = store.region_name().to_string();
         let center = store.pack_center();
         println!("GREENLIGHT_MAPS_DISCOVERED: {}", path.display());
         let _ = ev_tx.try_send(LoadedPackPayload {
+            epoch: init_epoch,
             store: Some(store),
             region,
             center,
@@ -540,12 +580,15 @@ fn run_loader_worker(
             Duration::from_millis(500)
         };
         match cmd_rx.recv_timeout(wait) {
-            Ok(MapLoaderCmd::Rescan) => {
-                if let Some((path, store)) = discover_best_glmap_pack(&cfg) {
+            Ok(MapLoaderCmd::Rescan(epoch)) => {
+                if let Some((path, store)) = discover_best_glmap_pack(&cfg)
+                    && loader_epoch.load(Ordering::Acquire) <= epoch
+                {
                     let region = store.region_name().to_string();
                     let center = store.pack_center();
                     println!("GREENLIGHT_MAPS_DISCOVERED: {}", path.display());
                     let _ = ev_tx.try_send(LoadedPackPayload {
+                        epoch,
                         store: Some(store),
                         region,
                         center,
@@ -554,54 +597,64 @@ fn run_loader_worker(
                 }
                 next_rescan = Instant::now() + MAP_RESCAN_INTERVAL;
             }
-            Ok(MapLoaderCmd::LoadExplicitPath(path)) => match TileStore::from_file(&path, &cfg) {
+            Ok(MapLoaderCmd::LoadExplicitPath(path, epoch)) => match TileStore::from_file(&path, &cfg) {
                 Ok(mut store) => {
-                    if let Some(&hi_z) = store.available_zooms().last() {
-                        let _ = store.preload_zoom(hi_z);
+                    if loader_epoch.load(Ordering::Acquire) <= epoch {
+                        if let Some(&hi_z) = store.available_zooms().last() {
+                            let _ = store.preload_zoom(hi_z);
+                        }
+                        let region = store.region_name().to_string();
+                        let center = store.pack_center();
+                        let _ = ev_tx.try_send(LoadedPackPayload {
+                            epoch,
+                            store: Some(store),
+                            region,
+                            center,
+                        });
+                        loaded = true;
                     }
-                    let region = store.region_name().to_string();
-                    let center = store.pack_center();
-                    let _ = ev_tx.try_send(LoadedPackPayload {
-                        store: Some(store),
-                        region,
-                        center,
-                    });
-                    loaded = true;
                 }
                 Err(e) => {
                     eprintln!("GREENLIGHT_MAPS_LOAD_ERR: {} ({e})", path.display());
                 }
             },
-            Ok(MapLoaderCmd::LoadBenchMadisonFixture) => match build_madison_isthmus_store(1) {
+            Ok(MapLoaderCmd::LoadBenchMadisonFixture(epoch)) => match build_madison_isthmus_store(1) {
                 Ok(mut store) => {
-                    if let Some(&hi_z) = store.available_zooms().last() {
-                        let _ = store.preload_zoom(hi_z);
+                    if loader_epoch.load(Ordering::Acquire) <= epoch {
+                        if let Some(&hi_z) = store.available_zooms().last() {
+                            let _ = store.preload_zoom(hi_z);
+                        }
+                        let region = store.region_name().to_string();
+                        let center = store.pack_center().or(Some(MADISON_CAPITOL_COORD));
+                        let _ = ev_tx.try_send(LoadedPackPayload {
+                            epoch,
+                            store: Some(store),
+                            region,
+                            center,
+                        });
+                        loaded = true;
                     }
-                    let region = store.region_name().to_string();
-                    let center = store.pack_center().or(Some(MADISON_CAPITOL_COORD));
-                    let _ = ev_tx.try_send(LoadedPackPayload {
-                        store: Some(store),
-                        region,
-                        center,
-                    });
-                    loaded = true;
                 }
                 Err(e) => {
                     eprintln!("GREENLIGHT_MAPS_FIXTURE_ERR: {e}");
                 }
             },
-            Ok(MapLoaderCmd::UnloadPack) => {
+            Ok(MapLoaderCmd::UnloadPack(_epoch)) => {
                 loaded = false;
                 next_rescan = Instant::now() + Duration::from_secs(60);
             }
             Err(RecvTimeoutError::Timeout) => {
                 if !loaded && Instant::now() >= next_rescan {
                     next_rescan = Instant::now() + MAP_RESCAN_INTERVAL;
-                    if let Some((path, store)) = discover_best_glmap_pack(&cfg) {
+                    let scan_epoch = loader_epoch.load(Ordering::Acquire);
+                    if let Some((path, store)) = discover_best_glmap_pack(&cfg)
+                        && loader_epoch.load(Ordering::Acquire) == scan_epoch
+                    {
                         let region = store.region_name().to_string();
                         let center = store.pack_center();
                         println!("GREENLIGHT_MAPS_DISCOVERED: {}", path.display());
                         let _ = ev_tx.try_send(LoadedPackPayload {
+                            epoch: scan_epoch,
                             store: Some(store),
                             region,
                             center,
@@ -687,5 +740,78 @@ mod tests {
         assert_eq!(found_path, pack_path);
         assert_eq!(found_store.region_name(), "Madison WI Isthmus");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_1_cull_cache_key_includes_anchor_y_frac_and_p2_3_epoch_drops_stale_loader_payload() {
+        use greenlight_kodo::state::MapOrientation;
+
+        let mut eng = KodoEngine::new_live();
+        let mut rt = MapRuntime::new_headless();
+        eng.handle_input(KodoInput::GoScreen(Screen::Maps), 1.0);
+        for i in 0..45 {
+            eng.step(1.0 / 60.0, 1.0 + (i as f64) / 60.0);
+        }
+
+        // P1-1: HeadingUp -> NorthUp at heading=0.0 shifts vehicle_anchor_y_frac 0.68 -> 0.50
+        // (86.4 px) and MUST invalidate last_cull_key instead of returning a stale ViewportFrame!
+        let store = build_madison_isthmus_store(1).unwrap();
+        rt.install_store(store, &mut eng, 2.0);
+        eng.handle_input(
+            KodoInput::MapGpsFix {
+                lat_deg: MADISON_CAPITOL_COORD.lat_deg,
+                lon_deg: MADISON_CAPITOL_COORD.lon_deg,
+                heading_deg: 0.0,
+                speed_mps: 10.0,
+            },
+            2.1,
+        );
+        for i in 0..45 {
+            eng.step(1.0 / 60.0, 2.1 + (i as f64) / 60.0);
+        }
+        assert_eq!(eng.frame().map.orientation, MapOrientation::HeadingUp);
+        let y_heading_up = {
+            let vf = rt.prepare_viewport_frame(&eng).expect("heading-up frame");
+            vf.vertices[0].y
+        };
+
+        eng.handle_input(
+            KodoInput::MapSetOrientation(MapOrientation::NorthUp),
+            3.0,
+        );
+        eng.step(1.0 / 60.0, 3.02);
+        let y_north_up = {
+            let vf = rt.prepare_viewport_frame(&eng).expect("north-up frame");
+            vf.vertices[0].y
+        };
+        let dy = (y_heading_up - y_north_up).abs();
+        assert!(
+            (dy - 86.4).abs() < 1.5,
+            "HeadingUp (0.68) -> NorthUp (0.50) at heading=0 must re-cull and shift projected Y by ~86.4 px (got dy={dy:.2})"
+        );
+
+        // P2-3: Stale in-flight payload queued BEFORE clear_pack_and_route must be dropped by epoch guard!
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<LoadedPackPayload>(4);
+        rt.ev_rx = Some(ev_rx);
+        let stale_epoch = rt.loader_epoch.load(Ordering::Acquire);
+        let _ = rt.clear_pack_and_route(&mut eng, 3.5);
+        assert!(!rt.has_pack_loaded());
+        assert!(!eng.frame().map.pack_loaded);
+
+        // Simulate late worker delivering a payload stamped with the pre-clear epoch
+        let late_store = build_madison_isthmus_store(1).unwrap();
+        ev_tx
+            .try_send(LoadedPackPayload {
+                epoch: stale_epoch,
+                store: Some(late_store),
+                region: "Madison WI Isthmus".into(),
+                center: Some(MADISON_CAPITOL_COORD),
+            })
+            .unwrap();
+        rt.poll_loader(&mut eng, 3.6);
+        assert!(
+            !rt.has_pack_loaded() && !eng.frame().map.pack_loaded,
+            "stale pre-clear loader payload must be dropped by epoch guard"
+        );
     }
 }

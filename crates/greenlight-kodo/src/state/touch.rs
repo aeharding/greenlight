@@ -435,6 +435,15 @@ impl KodoEngine {
                     self.go_screen(Screen::Home);
                     return;
                 }
+                // Mid-call top-center timer tap target (140x64 centered at 400,34) jumps straight to CarPlay (P2-1)
+                if self.frame.active_call_secs.is_some()
+                    && self.carplay_live
+                    && (330.0..=470.0).contains(&x)
+                    && (0.0..=64.0).contains(&y)
+                {
+                    self.go_screen(Screen::CarPlay);
+                    return;
+                }
                 // Top-right CarPlay quick-return dot / Wi-Fi
                 if y < 68.0 && (636.0..=724.0).contains(&x) && self.carplay_live {
                     self.go_screen(Screen::CarPlay);

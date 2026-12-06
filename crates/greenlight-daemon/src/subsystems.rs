@@ -2237,16 +2237,30 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         if let Some(cmd) = update.hud_command.clone() {
             self.push_hal(cmd);
         }
-        if update.wake_trigger.is_some() && !self.modes.is_reverse_active() {
+        if update.wake_trigger.is_some()
+            && self.backlight.config().wake_for_nav
+            && !self.modes.is_reverse_active()
+        {
             let _ = self
                 .backlight
                 .trigger_wake(WakeTrigger::NavigationManeuver, now_ms);
         }
     }
 
-    /// Forward a native `CarCommand` (e.g. `HudCommand::ClearHud` on route cancel) onto `hal_outbox`.
-    pub fn enqueue_hal_command(&mut self, cmd: CarCommand) {
-        self.push_hal(cmd);
+    /// Release `ModeArbitrator` Accessory `turnByTurn` ownership and forward any `HudCommand::ClearHud`
+    /// when a native offline route or map pack is cancelled/cleared (`#24` P1-3).
+    pub fn on_native_nav_cancelled(&mut self, hud_clear: Option<CarCommand>) {
+        if self.modes.turn_by_turn_owner() == Some(Entity::Accessory) {
+            let effects = self.modes.set_turn_by_turn(None);
+            for eff in effects {
+                if let ModeEffect::SendModeChange(req) = eff {
+                    self.push_continuity(ContinuityCommand::ChangeModes { request: req });
+                }
+            }
+        }
+        if let Some(cmd) = hud_clear {
+            self.push_hal(cmd);
+        }
     }
 
     fn sync_audio_to_kodo(
@@ -4720,27 +4734,68 @@ mod tests {
         assert_eq!(engine.frame().screen, Screen::Maps);
         assert_eq!(engine.frame().rev_w, 0.0);
 
-        // 5. Release native TBT (Arrived) -> ModeArbitrator releases Accessory turnByTurn cleanly
-        let arrived_update = GuidanceUpdate {
-            state: GuidanceState::Arrived,
-            tbt_owner: ResourceOwner::Native,
-            current_step_index: 1,
-            maneuver: Some(HudManeuver::Arrive),
-            road_name: None,
-            distance_to_maneuver_m: 0,
-            remaining_distance_m: 0,
-            eta_seconds: 0,
-            cross_track_error_m: 0.0,
-            hud_command: None,
-            wake_trigger: None,
-        };
-        subsys.on_native_nav_guidance(&arrived_update, 900);
+        // 5. P1-3: Cancelling/clearing native route releases ModeArbitrator Accessory turnByTurn
+        //    and sends ChangeModes(None) + ClearHud so physical Nav stops hijacking out of CarPlay!
+        while subsys.pop_continuity_cmd().is_some() {}
+        while subsys.pop_hal_cmd().is_some() {}
+        subsys.on_native_nav_cancelled(Some(CarCommand::Hud(greenlight_hal::HudCommand::ClearHud)));
+        let mut saw_mode_release = false;
+        while let Some(cmd) = subsys.pop_continuity_cmd() {
+            if matches!(cmd, ContinuityCommand::ChangeModes { .. }) {
+                saw_mode_release = true;
+            }
+        }
+        assert!(
+            saw_mode_release,
+            "on_native_nav_cancelled must emit ChangeModes releasing Accessory turnByTurn"
+        );
+        assert!(
+            matches!(
+                subsys.pop_hal_cmd(),
+                Some(CarCommand::Hud(greenlight_hal::HudCommand::ClearHud))
+            ),
+            "on_native_nav_cancelled must forward HudCommand::ClearHud to HAL outbox"
+        );
         subsys.handle_button(CarKey::Nav, true, 1_000, &mut engine, 2.0);
         pump(&mut subsys, &mut engine, 1_000, 2.0);
         assert_eq!(
             engine.frame().screen,
             Screen::CarPlay,
-            "After native TBT finishes, Nav key resumes routing to CarPlay Maps"
+            "After native route cancel, Nav key must resume routing to CarPlay Maps"
+        );
+
+        // 6. P1-2: Display -> Wake for Nav = Off must prevent native nav wake_trigger from waking a sleeping night screen!
+        subsys.on_illumination_changed(true, 100, 2_000, &mut engine, 3.0);
+        let mut bl_cfg = subsys.backlight.config();
+        bl_cfg.auto_screen_off = AutoScreenOffTimeout::Sec15;
+        bl_cfg.wake_for_nav = false;
+        subsys.backlight.set_config(bl_cfg, 2_000).unwrap();
+        // Complete Day->Night ramp, then enter & complete 2-stage 800 ms auto-screen-off fade
+        let _ = subsys.tick(2_500, &mut engine, 3.5);
+        let _ = subsys.tick(17_100, &mut engine, 18.1);
+        let _ = subsys.tick(18_200, &mut engine, 19.2);
+        assert_eq!(
+            subsys.backlight_state().hardware_level,
+            0,
+            "night auto-screen-off should have slept backlight before P1-2 check"
+        );
+        subsys.on_native_nav_guidance(&active_update, 19_000);
+        assert_eq!(
+            subsys.backlight_state().hardware_level,
+            0,
+            "P1-2: Wake for Nav = Off must NOT wake sleeping night screen on native nav maneuver"
+        );
+        // Re-enable Wake for Nav and let display re-sleep if needed -> same maneuver now wakes the screen cleanly!
+        let mut bl_cfg2 = subsys.backlight.config();
+        bl_cfg2.wake_for_nav = true;
+        subsys.backlight.set_config(bl_cfg2, 20_000).unwrap();
+        let _ = subsys.tick(35_100, &mut engine, 36.1);
+        let _ = subsys.tick(36_200, &mut engine, 37.2);
+        assert_eq!(subsys.backlight_state().hardware_level, 0);
+        subsys.on_native_nav_guidance(&active_update, 37_000);
+        assert!(
+            subsys.backlight_state().hardware_level > 0,
+            "Wake for Nav = On must wake sleeping night screen on native nav maneuver"
         );
     }
 }

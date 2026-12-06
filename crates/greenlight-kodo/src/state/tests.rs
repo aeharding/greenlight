@@ -1883,3 +1883,163 @@ fn issue_24_nav_key_routing_respects_active_native_tbt_vs_carplay() {
     assert_eq!(eng.frame().screen, Screen::Maps);
     assert_eq!(eng.frame().home_idx, HOME_STOP_MAPS);
 }
+
+#[test]
+fn issue_24_audit_regressions_confirm_lr_reverse_drag_cleanup_call_tap_and_anchor_continuity() {
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 90, 1.0 / 60.0, 0.0);
+
+    // Load pack + Heading-Up GPS fix at heading 45 deg
+    eng.handle_input(KodoInput::GoScreen(Screen::Maps), t);
+    eng.handle_input(
+        KodoInput::MapPackChanged {
+            loaded: true,
+            region: StackStr::from_str_trunc("Great Lakes"),
+            center_lat: 43.0747,
+            center_lon: -89.3841,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::MapGpsFix {
+            lat_deg: 43.0700,
+            lon_deg: -89.3800,
+            heading_deg: 45.0,
+            speed_mps: 12.0,
+        },
+        t,
+    );
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().map.orientation, MapOrientation::HeadingUp);
+    assert!((eng.frame().map.vehicle_screen_x - 400.0).abs() < 0.5);
+    assert!((eng.frame().map.vehicle_screen_y - 326.4).abs() < 0.5);
+
+    // P2-2: Starting a touch pan from HeadingUp compensates the 0.68 -> 0.50 (86.4 px) anchor
+    // shift so the vehicle/ground moves 1:1 with the drag delta (ZERO 86.4 px upward jump)!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 240.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 420.0,
+            y: 250.0,
+        },
+        t + 0.016,
+    );
+    t = step_frames(&mut eng, 1, 1.0 / 60.0, t + 0.016);
+    assert!(eng.frame().map.panned);
+    assert!(
+        (eng.frame().map.vehicle_screen_x - 420.0).abs() < 2.5
+            && (eng.frame().map.vehicle_screen_y - 336.4).abs() < 2.5,
+        "P2-2: expected vehicle at ~(420.0, 336.4) after (+20,+10) pan from (400,326.4), got ({:.1}, {:.1})",
+        eng.frame().map.vehicle_screen_x,
+        eng.frame().map.vehicle_screen_y
+    );
+
+    // P1-4(b): Engaging hardware Reverse mid-drag clears map_dragging AND zeros inertial pan
+    // velocity so stepping inside Reverse never drifts camera coordinates!
+    let cam_lat_at_rev = eng.frame().map.camera_lat;
+    let cam_lon_at_rev = eng.frame().map.camera_lon;
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.01);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t + 0.01);
+    assert!(
+        (eng.frame().map.camera_lat - cam_lat_at_rev).abs() < 1e-7
+            && (eng.frame().map.camera_lon - cam_lon_at_rev).abs() < 1e-7,
+        "P1-4(b): map camera must not drift while in Reverse"
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    assert_eq!(eng.frame().screen, Screen::Maps);
+    // Also verify inertial flick velocity is killed cleanly when Reverse engages mid-glide
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 240.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 520.0,
+            y: 240.0,
+        },
+        t + 0.016,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 520.0,
+            y: 240.0,
+        },
+        t + 0.032,
+    );
+    let cam_lat_before_rev2 = eng.frame().map.camera_lat;
+    let cam_lon_before_rev2 = eng.frame().map.camera_lon;
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.033);
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t + 0.033);
+    assert!(
+        (eng.frame().map.camera_lat - cam_lat_before_rev2).abs() < 1e-7
+            && (eng.frame().map.camera_lon - cam_lon_before_rev2).abs() < 1e-7,
+        "P1-4(b): inertial pan velocity must be cleared immediately on Reverse entry"
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    eng.handle_input(KodoInput::MapRecenter, t);
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t);
+
+    // P1-4(a): SSP Confirm prompt over Screen::Maps captures HardKey::Left/Right without panning!
+    eng.handle_input(
+        KodoInput::SspConfirmRequest {
+            device_name: StackStr::from_str_trunc("iPhone"),
+            passkey: 482_913,
+        },
+        t,
+    );
+    let lat_before_confirm = eng.frame().map.camera_lat;
+    let lon_before_confirm = eng.frame().map.camera_lon;
+    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.02);
+    assert!(eng.frame().confirm_focus_right);
+    assert!(!eng.frame().map.panned);
+    assert!((eng.frame().map.camera_lat - lat_before_confirm).abs() < 1e-7);
+    assert!((eng.frame().map.camera_lon - lon_before_confirm).abs() < 1e-7);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Left), t + 0.04);
+    assert!(!eng.frame().confirm_focus_right);
+    assert!(!eng.frame().map.panned);
+    // Cancel SSP prompt cleanly
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.06);
+
+    // P2-1: Mid-call top-center timer tap (400, 34) on Screen::Maps jumps straight to CarPlay!
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.08);
+    eng.handle_input(KodoInput::GoScreen(Screen::Maps), t + 0.10);
+    eng.handle_input(KodoInput::CallTimerSync(Some(42)), t + 0.12);
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t + 0.12);
+    assert_eq!(eng.frame().screen, Screen::Maps);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 34.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 34.0,
+        },
+        t + 0.02,
+    );
+    assert_eq!(
+        eng.frame().screen,
+        Screen::CarPlay,
+        "P2-1: tapping top-center call timer on Screen::Maps must jump straight to CarPlay"
+    );
+}

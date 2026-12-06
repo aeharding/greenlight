@@ -1291,7 +1291,7 @@ impl RibbonBatcher {
             let p1 = pts[(i + 1) % n];
             area2 += p0.0 * p1.1 - p1.0 * p0.1;
         }
-        if area2.abs() < 0.25 {
+        if !area2.is_finite() || area2.abs() < 0.25 {
             return;
         }
         let winding_sign = if area2 > 0.0 { 1.0f32 } else { -1.0f32 };

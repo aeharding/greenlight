@@ -1559,7 +1559,8 @@ impl KodoEngine {
         self.map_heading_smoothed_deg =
             (self.map_heading_smoothed_deg + hdg_diff * hdg_alpha).rem_euclid(360.0);
 
-        if !self.map_dragging
+        if self.screen == Screen::Maps
+            && !self.map_dragging
             && self.map_pack_loaded
             && (self.map_pan_vx_px.abs() > 4.0 || self.map_pan_vy_px.abs() > 4.0)
         {
@@ -1569,7 +1570,8 @@ impl KodoEngine {
             let decay = (-5.5 * dt).exp();
             self.map_pan_vx_px *= decay;
             self.map_pan_vy_px *= decay;
-        } else if !self.map_dragging {
+        } else if !self.map_dragging || self.screen != Screen::Maps {
+            self.map_dragging = false;
             self.map_pan_vx_px = 0.0;
             self.map_pan_vy_px = 0.0;
         }
@@ -1912,7 +1914,15 @@ impl KodoEngine {
         } else {
             self.drag = None;
             self.home_dragging = false;
+            self.clear_map_drag_inertia();
         }
+    }
+
+    #[inline]
+    fn clear_map_drag_inertia(&mut self) {
+        self.map_dragging = false;
+        self.map_pan_vx_px = 0.0;
+        self.map_pan_vy_px = 0.0;
     }
 
     pub(crate) fn enter_carplay_standby(&mut self, force_pairing: bool) {
@@ -1955,8 +1965,12 @@ impl KodoEngine {
         }
         let was_carplay = self.screen == Screen::CarPlay;
         let was_standby = self.screen == Screen::CarPlayStandby;
+        let was_maps = self.screen == Screen::Maps;
         if was_standby && scr != Screen::CarPlayStandby && scr != Screen::Reverse {
             self.stop_pairing_if_active();
+        }
+        if was_maps && scr != Screen::Maps {
+            self.clear_map_drag_inertia();
         }
         // Stepping back out of CarPlay or Standby into Home lands on Stop 0 (CarPlay) for seamless rack-focus.
         if (was_carplay || was_standby) && scr == Screen::Home {
@@ -2014,6 +2028,7 @@ impl KodoEngine {
         self.screen = Screen::Reverse;
         self.drag = None;
         self.home_dragging = false;
+        self.clear_map_drag_inertia();
         // FMVSS 111: 0 ms instant hardware cut!
         self.springs.rev_w.snap(1.0);
         self.springs.confirm_w.snap(0.0);
@@ -2601,6 +2616,10 @@ impl KodoEngine {
                     self.set_awake(true);
                     return;
                 }
+                if self.confirm.is_some() && self.screen != Screen::Reverse {
+                    self.confirm_focus_right = false;
+                    return;
+                }
                 if self.screen == Screen::Maps {
                     if self.map_pack_loaded {
                         self.apply_map_pan_screen_delta(85.0, 0.0);
@@ -2612,6 +2631,10 @@ impl KodoEngine {
             HardKey::Right => {
                 if !self.awake {
                     self.set_awake(true);
+                    return;
+                }
+                if self.confirm.is_some() && self.screen != Screen::Reverse {
+                    self.confirm_focus_right = true;
                     return;
                 }
                 if self.screen == Screen::Maps {
@@ -3038,7 +3061,14 @@ impl KodoEngine {
         if !self.map_pack_loaded || (!dx_px.is_finite() || !dy_px.is_finite()) {
             return;
         }
+        let mut eff_dy_px = dy_px;
         if !self.map_panned {
+            // P2-2: When transitioning from centered Heading-Up (anchor_y_frac = 0.68) to panned
+            // free-explore (anchor_y_frac = 0.50), compensate the +86.4 px vertical anchor shift
+            // so the ground stays pixel-locked under the finger instead of jumping upward.
+            if self.map_gps_valid && self.map_orientation == MapOrientation::HeadingUp {
+                eff_dy_px += (0.68 - 0.50) * (crate::SCREEN_H as f32);
+            }
             let (base_lat, base_lon) = if self.map_gps_valid {
                 (self.map_vehicle_lat, self.map_vehicle_lon)
             } else {
@@ -3056,10 +3086,15 @@ impl KodoEngine {
             lon_deg: 0.0,
         });
         let (fx, fy) = geo_to_fractional_tile(center, zoom_u8);
-        let rad = f64::from(self.map_heading_smoothed_deg).to_radians();
+        let cam_hdg = if self.map_gps_valid {
+            self.map_heading_smoothed_deg
+        } else {
+            0.0
+        };
+        let rad = f64::from(cam_hdg).to_radians();
         let (sin_h, cos_h) = rad.sin_cos();
         let sx = -f64::from(dx_px);
-        let sy = -f64::from(dy_px);
+        let sy = -f64::from(eff_dy_px);
         let wx = sx * cos_h - sy * sin_h;
         let wy = sx * sin_h + sy * cos_h;
         let max_tile = f64::from(1u32 << zoom_u8);
