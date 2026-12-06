@@ -27,6 +27,9 @@ GREENLIGHT_OUT_DIR="${GREENLIGHT_OUT_DIR:-${OUT_DIR:-$REPO_DIR/dist}}"
 GREENLIGHT_BLOBS_DIR="${GREENLIGHT_BLOBS_DIR:-}"
 GREENLIGHT_IMAGE_TAG="${GREENLIGHT_IMAGE_TAG:-${IMAGE_TAG:-hw11}}"
 IMAGE_TAG="$GREENLIGHT_IMAGE_TAG"
+GREENLIGHT_KEXEC_MODE="${GREENLIGHT_KEXEC_MODE:-staged}"
+GREENLIGHT_INITRAMFS_COMPRESS="${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}"
+GREENLIGHT_KEXEC_MAX_BYTES="${GREENLIGHT_KEXEC_MAX_BYTES:-12435456}"
 INCLUDE_ETNAVIV="${INCLUDE_ETNAVIV:-1}"
 ETNAVIV_OVERLAY_DIR="${ETNAVIV_OVERLAY_DIR:-$REPO_DIR/build/etnaviv-overlay-lean}"
 
@@ -50,7 +53,10 @@ Options:
 
 Environment variables (defaults contain zero personal/scratch paths):
   GREENLIGHT_SYSROOT_DIR   Bookworm armhf sysroot + firmware root (default: \$REPO_DIR/work/sysroot)
-  GREENLIGHT_KEXEC_DIR     oc_kexec.c + oc_kexec_tramp.S dir     (default: \$REPO_DIR/work/kexec)
+  GREENLIGHT_KEXEC_DIR     Optional external kexec source dir    (default: \$REPO_DIR/work/kexec; staged mode uses in-repo board/mazda-gen1/kexec/)
+  GREENLIGHT_KEXEC_MODE    staged | embedded | both              (default: staged -> ~5.1 KiB oc_kexec_jump.ko, breaks 11.86 MiB ceiling)
+  GREENLIGHT_INITRAMFS_COMPRESS  gzip | xz                       (default: gzip; xz saves ~2.5-3 MiB with CRC32 + ARM BCJ)
+  GREENLIGHT_KEXEC_MAX_BYTES     Monolithic .ko hard ceiling     (default: 12435456 = 11.86 MiB stock Linux 3.0.35 MODULES_VADDR)
   GREENLIGHT_OUT_DIR       Build artifact output dir             (default: \$REPO_DIR/dist)
   GREENLIGHT_BLOBS_DIR     Optional dir holding libopenh264.so.7 & vpu_fw_imx6q_311.bin
   GREENLIGHT_IMAGE_TAG     Output artifact tag                   (default: hw11)
@@ -88,8 +94,28 @@ check_deps() {
   echo "  GREENLIGHT_OUT_DIR     = $GREENLIGHT_OUT_DIR"
   echo "  GREENLIGHT_BLOBS_DIR   = ${GREENLIGHT_BLOBS_DIR:-<unset; checking GREENLIGHT_OUT_DIR>}"
   echo "  GREENLIGHT_IMAGE_TAG   = $IMAGE_TAG"
+  echo "  GREENLIGHT_KEXEC_MODE  = $GREENLIGHT_KEXEC_MODE"
+  echo "  GREENLIGHT_INITRAMFS_COMPRESS = $GREENLIGHT_INITRAMFS_COMPRESS"
+  echo "  GREENLIGHT_KEXEC_MAX_BYTES    = $GREENLIGHT_KEXEC_MAX_BYTES"
   echo "  INCLUDE_ETNAVIV        = $INCLUDE_ETNAVIV"
   echo ""
+
+  case "$GREENLIGHT_KEXEC_MODE" in
+    staged|embedded|both) ;;
+    *) report_miss "GREENLIGHT_KEXEC_MODE=$GREENLIGHT_KEXEC_MODE (expected staged, embedded, or both)" ;;
+  esac
+  case "$GREENLIGHT_INITRAMFS_COMPRESS" in
+    gzip|xz) ;;
+    *) report_miss "GREENLIGHT_INITRAMFS_COMPRESS=$GREENLIGHT_INITRAMFS_COMPRESS (expected gzip or xz)" ;;
+  esac
+  case "$GREENLIGHT_KEXEC_MAX_BYTES" in
+    ''|*[!0-9]*) report_miss "GREENLIGHT_KEXEC_MAX_BYTES=$GREENLIGHT_KEXEC_MAX_BYTES (must be positive integer)" ;;
+    *)
+      if [ "$GREENLIGHT_KEXEC_MAX_BYTES" -le 0 ]; then
+        report_miss "GREENLIGHT_KEXEC_MAX_BYTES must be > 0"
+      fi
+      ;;
+  esac
 
   echo "-- Docker runtime, images & volumes --"
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
@@ -152,14 +178,27 @@ check_deps() {
     report_miss "openh264 header: codec_api.h under $GREENLIGHT_SYSROOT_DIR (required for greenlight-vpu)"
   fi
 
-  echo "-- Soft-kexec trampoline sources (GREENLIGHT_KEXEC_DIR) --"
-  for rel in "oc_kexec.c" "oc_kexec_tramp.S"; do
-    if [ -f "$GREENLIGHT_KEXEC_DIR/$rel" ]; then
-      report_ok "kexec: $rel"
-    else
-      report_miss "kexec: $GREENLIGHT_KEXEC_DIR/$rel"
-    fi
-  done
+  echo "-- Soft-kexec trampoline sources (mode: $GREENLIGHT_KEXEC_MODE) --"
+  if [ "$GREENLIGHT_KEXEC_MODE" = "staged" ] || [ "$GREENLIGHT_KEXEC_MODE" = "both" ]; then
+    for rel in "oc_kexec_jump.c" "oc_kexec_jump_tramp.S"; do
+      if [ -f "$GREENLIGHT_KEXEC_DIR/$rel" ]; then
+        report_ok "kexec(staged): $GREENLIGHT_KEXEC_DIR/$rel"
+      elif [ -f "$REPO_DIR/board/mazda-gen1/kexec/$rel" ]; then
+        report_ok "kexec(staged): board/mazda-gen1/kexec/$rel"
+      else
+        report_miss "kexec(staged): $rel (in GREENLIGHT_KEXEC_DIR or board/mazda-gen1/kexec/)"
+      fi
+    done
+  fi
+  if [ "$GREENLIGHT_KEXEC_MODE" = "embedded" ] || [ "$GREENLIGHT_KEXEC_MODE" = "both" ]; then
+    for rel in "oc_kexec.c" "oc_kexec_tramp.S"; do
+      if [ -f "$GREENLIGHT_KEXEC_DIR/$rel" ]; then
+        report_ok "kexec(embedded): $rel"
+      else
+        report_miss "kexec(embedded): $GREENLIGHT_KEXEC_DIR/$rel"
+      fi
+    done
+  fi
 
   echo "-- Prebuilt runtime blobs (GREENLIGHT_BLOBS_DIR or GREENLIGHT_OUT_DIR) --"
   local blob
@@ -234,16 +273,24 @@ cp -f /preview/greenlight-h264-shm /preview/greenlight-vpu
 ls -lh /preview/greenlightd-live /preview/greenlight-vpu /preview/greenlight-recorder /preview/greenlight-replay
 '
 
+KEXEC_MOUNT_DIR="$REPO_DIR/board/mazda-gen1/kexec"
+if [ -d "$GREENLIGHT_KEXEC_DIR" ]; then
+  KEXEC_MOUNT_DIR="$GREENLIGHT_KEXEC_DIR"
+fi
+
 echo "=== [2/3] Packing single-stage initramfs + userspace overlay + Linux 7.3.7 zImage/DTB/kexec ==="
 docker run --rm \
   -v "$GREENLIGHT_KERNEL_VOL:/build" \
   -v "$REPO_DIR:/gl:ro" \
   -v "$GREENLIGHT_SYSROOT_DIR:/scratch:ro" \
-  -v "$GREENLIGHT_KEXEC_DIR:/kexec:ro" \
+  -v "$KEXEC_MOUNT_DIR:/kexec:ro" \
   -v "$GREENLIGHT_OUT_DIR:/preview" \
   "${DOCKER_EXTRA_ARGS[@]}" \
   -e IMAGE_TAG="$IMAGE_TAG" \
   -e INCLUDE_ETNAVIV="$INCLUDE_ETNAVIV" \
+  -e GREENLIGHT_KEXEC_MODE="$GREENLIGHT_KEXEC_MODE" \
+  -e GREENLIGHT_INITRAMFS_COMPRESS="$GREENLIGHT_INITRAMFS_COMPRESS" \
+  -e GREENLIGHT_KEXEC_MAX_BYTES="$GREENLIGHT_KEXEC_MAX_BYTES" \
   "$GREENLIGHT_KERNEL_IMAGE" bash -c '
 set -euo pipefail
 ROOT=/scratch/arm-tools/rootfs
@@ -676,8 +723,15 @@ chmod 755 "$STAGE/init"
 mknod -m 600 "$STAGE/dev/console" c 5 1 2>/dev/null || true
 mknod -m 666 "$STAGE/dev/null" c 1 3 2>/dev/null || true
 
-(cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "/preview/initramfs-${IMAGE_TAG}.cpio.gz")
-ls -lh "/preview/initramfs-${IMAGE_TAG}.cpio.gz"
+if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}" = "xz" ]; then
+  INITRAMFS_OUT="/preview/initramfs-${IMAGE_TAG}.cpio.xz"
+  # Linux CONFIG_RD_XZ requires --check=crc32 (NOT default crc64); --arm enables ARM BCJ filter
+  (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz --check=crc32 --arm --lzma2=dict=1MiB -6 > "$INITRAMFS_OUT")
+else
+  INITRAMFS_OUT="/preview/initramfs-${IMAGE_TAG}.cpio.gz"
+  (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "$INITRAMFS_OUT")
+fi
+ls -lh "$INITRAMFS_OUT"
 
 # --- C. Build Linux 7.3.7 zImage + DTB + RAM-only oc_kexec module ---
 cp -f /gl/board/mazda-gen1/imx6q-mazda-cmu.dts /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts
@@ -701,7 +755,10 @@ if [ ! -f .config ]; then
   make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- imx_v6_v7_defconfig
 fi
 scripts/kconfig/merge_config.sh -m .config /gl/board/mazda-gen1/kernel.fragment
-scripts/config --set-str CONFIG_INITRAMFS_SOURCE "/preview/initramfs-${IMAGE_TAG}.cpio.gz"
+scripts/config --set-str CONFIG_INITRAMFS_SOURCE "$INITRAMFS_OUT"
+if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}" = "xz" ]; then
+  scripts/config --enable CONFIG_RD_XZ
+fi
 make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
 
 # Zero-Brick Kconfig Hard Gate (fail-closed: EVERY forbidden flash/fuse symbol MUST be `n` or `undef`!)
@@ -737,6 +794,11 @@ if [ "$atag_st" != "n" ] && [ "$atag_st" != "undef" ]; then
   restore_kconfig_on_err
   exit 1
 fi
+if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}" = "xz" ] && [ "$(scripts/config --state CONFIG_RD_XZ)" != "y" ]; then
+  echo "INITRAMFS_KCONFIG_VIOLATION: CONFIG_RD_XZ must be y when GREENLIGHT_INITRAMFS_COMPRESS=xz!" >&2
+  restore_kconfig_on_err
+  exit 1
+fi
 trap - ERR
 rm -f /tmp/gl-prev.config
 make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- -j"$(nproc)" zImage nxp/imx/imx6q-mazda-cmu.dtb
@@ -758,18 +820,58 @@ cp -f /build/linux/arch/arm/boot/zImage "/preview/zImage-7.3.7-greenlight-${IMAG
 cp -f /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb "/preview/imx6q-mazda-cmu.dtb"
 cat /build/linux/arch/arm/boot/zImage /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb > "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb"
 
-mkdir -p /host
-ln -sf "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb" /host/zImage-7.3.7-mazda-dtb
-arm-linux-gnueabihf-gcc -O2 -Wall -fno-PIC -fno-PIE -ffreestanding -nostdlib -march=armv7-a -marm -mfloat-abi=soft -c /kexec/oc_kexec.c -o /tmp/oc_kexec.o
-arm-linux-gnueabihf-gcc -march=armv7-a -marm -mfloat-abi=soft -c /kexec/oc_kexec_tramp.S -o /tmp/oc_kexec_tramp.o
-arm-linux-gnueabihf-ld -r /tmp/oc_kexec.o /tmp/oc_kexec_tramp.o -o "/preview/oc_kexec_greenlight-${IMAGE_TAG}.ko"
-ls -lh \
-  "/preview/oc_kexec_greenlight-${IMAGE_TAG}.ko" \
-  "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}" \
-  "/preview/imx6q-mazda-cmu.dtb" \
-  "/preview/initramfs-${IMAGE_TAG}.cpio.gz"
+ZIMAGE_DTB_SZ=$(stat -c %s "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb")
+if [ "$ZIMAGE_DTB_SZ" -gt 67108864 ]; then
+  echo "STAGING_CEILING_EXCEEDED: zImage+dtb is ${ZIMAGE_DTB_SZ} bytes (> 64 MiB DDR3 staging limit at 0x38000000)!" >&2
+  exit 1
+fi
+
+BUILT_ARTIFACTS=(
+  "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}"
+  "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb"
+  "/preview/imx6q-mazda-cmu.dtb"
+  "$INITRAMFS_OUT"
+)
+
+if [ "${GREENLIGHT_KEXEC_MODE:-staged}" = "staged" ] || [ "${GREENLIGHT_KEXEC_MODE:-staged}" = "both" ]; then
+  JUMP_C="/gl/board/mazda-gen1/kexec/oc_kexec_jump.c"
+  JUMP_S="/gl/board/mazda-gen1/kexec/oc_kexec_jump_tramp.S"
+  if [ -f /kexec/oc_kexec_jump.c ] && [ -f /kexec/oc_kexec_jump_tramp.S ]; then
+    JUMP_C="/kexec/oc_kexec_jump.c"
+    JUMP_S="/kexec/oc_kexec_jump_tramp.S"
+  fi
+  arm-linux-gnueabihf-gcc -O2 -Wall -fno-PIC -fno-PIE -ffreestanding -nostdlib -march=armv7-a -marm -mfloat-abi=soft -c "$JUMP_C" -o /tmp/oc_kexec_jump.o
+  arm-linux-gnueabihf-gcc -march=armv7-a -marm -mfloat-abi=soft -c "$JUMP_S" -o /tmp/oc_kexec_jump_tramp.o
+  arm-linux-gnueabihf-ld -r /tmp/oc_kexec_jump.o /tmp/oc_kexec_jump_tramp.o -o "/preview/oc_kexec_jump-${IMAGE_TAG}.ko"
+  JUMP_KO_SZ=$(stat -c %s "/preview/oc_kexec_jump-${IMAGE_TAG}.ko")
+  if [ "$JUMP_KO_SZ" -gt 65536 ]; then
+    rm -f "/preview/oc_kexec_jump-${IMAGE_TAG}.ko"
+    echo "JUMP_MODULE_SIZE_VIOLATION: oc_kexec_jump-${IMAGE_TAG}.ko is ${JUMP_KO_SZ} bytes (expected ~5 KiB, limit 64 KiB)!" >&2
+    exit 1
+  fi
+  BUILT_ARTIFACTS=("/preview/oc_kexec_jump-${IMAGE_TAG}.ko" "${BUILT_ARTIFACTS[@]}")
+fi
+
+if [ "${GREENLIGHT_KEXEC_MODE:-staged}" = "embedded" ] || [ "${GREENLIGHT_KEXEC_MODE:-staged}" = "both" ]; then
+  mkdir -p /host
+  ln -sf "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb" /host/zImage-7.3.7-mazda-dtb
+  arm-linux-gnueabihf-gcc -O2 -Wall -fno-PIC -fno-PIE -ffreestanding -nostdlib -march=armv7-a -marm -mfloat-abi=soft -c /kexec/oc_kexec.c -o /tmp/oc_kexec.o
+  arm-linux-gnueabihf-gcc -march=armv7-a -marm -mfloat-abi=soft -c /kexec/oc_kexec_tramp.S -o /tmp/oc_kexec_tramp.o
+  arm-linux-gnueabihf-ld -r /tmp/oc_kexec.o /tmp/oc_kexec_tramp.o -o "/preview/oc_kexec_greenlight-${IMAGE_TAG}.ko"
+  MONO_KO_SZ=$(stat -c %s "/preview/oc_kexec_greenlight-${IMAGE_TAG}.ko")
+  MAX_KO_SZ="${GREENLIGHT_KEXEC_MAX_BYTES:-12435456}"
+  if [ "$MONO_KO_SZ" -gt "$MAX_KO_SZ" ]; then
+    rm -f "/preview/oc_kexec_greenlight-${IMAGE_TAG}.ko"
+    echo "MODULES_VADDR_CEILING_EXCEEDED: monolithic oc_kexec_greenlight-${IMAGE_TAG}.ko is ${MONO_KO_SZ} bytes (> stock Linux 3.0.35 limit ${MAX_KO_SZ} bytes / 11.86 MiB)!" >&2
+    echo "Fix: use GREENLIGHT_KEXEC_MODE=staged (default, ~5.1 KiB oc_kexec_jump.ko + DDR3 stager up to 64 MiB) or GREENLIGHT_INITRAMFS_COMPRESS=xz." >&2
+    exit 1
+  fi
+  BUILT_ARTIFACTS=("/preview/oc_kexec_greenlight-${IMAGE_TAG}.ko" "${BUILT_ARTIFACTS[@]}")
+fi
+
+ls -lh "${BUILT_ARTIFACTS[@]}"
 '
 
-echo "=== [3/3] DONE: $GREENLIGHT_OUT_DIR/oc_kexec_greenlight-${IMAGE_TAG}.ko ==="
+echo "=== [3/3] DONE (kexec_mode=${GREENLIGHT_KEXEC_MODE}, initramfs=${GREENLIGHT_INITRAMFS_COMPRESS}): $GREENLIGHT_OUT_DIR ==="
 echo "Next: pack a verified FAT32 CMUBOOT SD card with:"
 echo "  cargo run -p greenlight-boot -- pack --artifact-dir \"$GREENLIGHT_OUT_DIR\" --out-dir /path/to/CMUBOOT"

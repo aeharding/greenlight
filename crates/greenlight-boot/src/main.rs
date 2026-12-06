@@ -8,7 +8,7 @@
 //!   pack     - Pack a verified FAT32 `CMUBOOT` tree + `cmu-boot.toml` from build artifacts
 
 use greenlight_boot::manifest::{
-    BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, SafetyPolicy,
+    BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, SafetyPolicy,
 };
 use greenlight_boot::pack::{PackOptions, discover_artifacts, pack_boot_dir};
 use greenlight_boot::platform::{PlatformConfig, native_platform};
@@ -64,11 +64,13 @@ PLATFORM OPTIONS (dry-run / boot):
 
 PACK OPTIONS:
   --out-dir <DIR>                 Destination FAT32 CMUBOOT directory (required)
-  --artifact-dir <DIR>            Auto-discover oc_kexec*.ko, zImage*, *.dtb, initramfs*.cpio.gz
+  --artifact-dir <DIR>            Auto-discover oc_kexec*.ko, zImage*, *.dtb, initramfs*.cpio.{{gz,xz}}
+  --kexec-mode <auto|staged|embedded>
+                                  Kexec handoff mode (default: auto -> staged for oc_kexec_jump*.ko)
   --kexec-module <PATH>           Explicit path to oc_kexec*.ko
   --kernel <PATH>                 Explicit path to zImage*
   --dtb <PATH>                    Explicit path to *.dtb
-  --initramfs <PATH>              Explicit path to initramfs*.cpio.gz
+  --initramfs <PATH>              Explicit path to initramfs*.cpio.{{gz,xz}}
   --name <STR>                    Human-readable OS name (default: \"Greenlight OS 0.1.0\")
   --board <STR>                   Target board ID (default: \"mazda-gen1-imx6q\")
   --cmdline <STR>                 Optional kernel cmdline override
@@ -113,6 +115,7 @@ fn parse_common_boot_args(args: &[String], allow_platform: bool, allow_params: b
     }
     if std::env::var("GREENLIGHT_BOOT_REVERSE_ACTIVE_HIGH").as_deref() == Ok("1") {
         platform_cfg.reverse_active_low = false;
+        platform_cfg.explicit_reverse_polarity = true;
     }
 
     let mut i = 0;
@@ -132,9 +135,11 @@ fn parse_common_boot_args(args: &[String], allow_platform: bool, allow_params: b
             }
             "--reverse-active-high" if allow_platform => {
                 platform_cfg.reverse_active_low = false;
+                platform_cfg.explicit_reverse_polarity = true;
             }
             "--reverse-active-low" if allow_platform => {
                 platform_cfg.reverse_active_low = true;
+                platform_cfg.explicit_reverse_polarity = true;
             }
             "--escape-flag" if allow_platform => {
                 let p = PathBuf::from(next_val(args, &mut i, "--escape-flag")?);
@@ -220,8 +225,8 @@ fn cmd_verify(args: &[String]) -> i32 {
     };
 
     println!(
-        "VERIFY_OK: name={:?} board={:?} schema={} total_bytes={}",
-        manifest.name, manifest.board, manifest.schema, report.total_bytes
+        "VERIFY_OK: name={:?} board={:?} schema={} kexec_mode={} total_bytes={}",
+        manifest.name, manifest.board, manifest.schema, manifest.kexec_mode, report.total_bytes
     );
     for p in &report.payloads {
         println!(
@@ -268,8 +273,8 @@ fn cmd_dry_run(args: &[String]) -> i32 {
             reset_for_new_manifest,
         } => {
             println!(
-                "DRY_RUN: WOULD_CHAINLOAD name={:?} board={:?} total_bytes={}",
-                manifest.name, manifest.board, report.total_bytes
+                "DRY_RUN: WOULD_CHAINLOAD name={:?} board={:?} kexec_mode={} total_bytes={}",
+                manifest.name, manifest.board, manifest.kexec_mode, report.total_bytes
             );
             for p in &report.payloads {
                 println!(
@@ -320,15 +325,31 @@ fn cmd_boot(args: &[String]) -> i32 {
         BootOutcome::Chainloaded {
             manifest,
             persisted_state,
+            staged_summary,
             ..
         } => {
-            println!(
-                "BOOT_HANDOFF_COMPLETE: name={:?} remaining={}/{} boot_count={}",
-                manifest.name,
-                persisted_state.remaining_attempts,
-                persisted_state.max_attempts,
-                persisted_state.boot_count
-            );
+            if let Some(st) = staged_summary {
+                println!(
+                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={} staged_phys=0x{:08x} staged_bytes={} fnv1a=0x{:08x} remaining={}/{} boot_count={}",
+                    manifest.name,
+                    manifest.kexec_mode,
+                    st.phys_addr,
+                    st.payload_bytes,
+                    st.fnv1a,
+                    persisted_state.remaining_attempts,
+                    persisted_state.max_attempts,
+                    persisted_state.boot_count
+                );
+            } else {
+                println!(
+                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={} remaining={}/{} boot_count={}",
+                    manifest.name,
+                    manifest.kexec_mode,
+                    persisted_state.remaining_attempts,
+                    persisted_state.max_attempts,
+                    persisted_state.boot_count
+                );
+            }
             0
         }
         BootOutcome::FallthroughToStock { reason } => {
@@ -383,6 +404,7 @@ fn cmd_pack(args: &[String]) -> i32 {
     let mut name = "Greenlight OS 0.1.0".to_string();
     let mut board = "mazda-gen1-imx6q".to_string();
     let mut cmdline: Option<String> = None;
+    let mut kexec_mode: Option<KexecMode> = None;
     let mut safety = SafetyPolicy::default();
     let mut boot_subdir = "boot".to_string();
     let mut in_place = false;
@@ -406,6 +428,13 @@ fn cmd_pack(args: &[String]) -> i32 {
                 "--name" => name = next_val(args, &mut i, "--name")?,
                 "--board" => board = next_val(args, &mut i, "--board")?,
                 "--cmdline" => cmdline = Some(next_val(args, &mut i, "--cmdline")?),
+                "--kexec-mode" => {
+                    let raw = next_val(args, &mut i, "--kexec-mode")?;
+                    kexec_mode = match raw.as_str() {
+                        "auto" => None,
+                        other => Some(KexecMode::parse(other).map_err(|e| e.to_string())?),
+                    };
+                }
                 "--max-unsettled-boots" => {
                     let raw = next_val(args, &mut i, "--max-unsettled-boots")?;
                     let v: u32 = raw
@@ -470,6 +499,7 @@ fn cmd_pack(args: &[String]) -> i32 {
         name,
         board,
         cmdline,
+        kexec_mode,
         safety,
         kexec_module_src,
         kernel_src,
@@ -482,8 +512,9 @@ fn cmd_pack(args: &[String]) -> i32 {
     match pack_boot_dir(&opts) {
         Ok(res) => {
             println!(
-                "PACK_OK: manifest={} total_bytes={} state={}",
+                "PACK_OK: manifest={} kexec_mode={} total_bytes={} state={}",
                 res.manifest_path.display(),
+                res.manifest.kexec_mode,
                 res.report.total_bytes,
                 res.state.status
             );

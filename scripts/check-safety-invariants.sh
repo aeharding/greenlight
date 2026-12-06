@@ -724,16 +724,17 @@ else
           DEVMEM:*)
             rest="${hit#DEVMEM:}"
             ln="${rest%%:*}"
-            # Only Layer-1 board HAL crates (greenlight-hal-*, excluding greenlight-hal-sim) may map SoC MMIO
+            # Only Layer-1 board HAL crates (greenlight-hal-*, excluding greenlight-hal-sim)
+            # and Layer-0 carrier DDR3 kexec stager (greenlight-boot/src/platform.rs) may map /dev/mem
             case "${rel}" in
               crates/greenlight-hal-sim/*)
                 fail "Forbidden /dev/mem direct access in Layer-2 simulator HAL ${rel}:${ln}"
                 DEVMEM_HITS=$((DEVMEM_HITS + 1))
                 ;;
-              crates/greenlight-hal-*/*)
+              crates/greenlight-hal-*/*|crates/greenlight-boot/src/platform.rs)
                 ;;
               *)
-                fail "Forbidden /dev/mem direct access outside Layer-1 board HAL in ${rel}:${ln}"
+                fail "Forbidden /dev/mem direct access outside Layer-1 board HAL / Layer-0 boot stager in ${rel}:${ln}"
                 DEVMEM_HITS=$((DEVMEM_HITS + 1))
                 ;;
             esac

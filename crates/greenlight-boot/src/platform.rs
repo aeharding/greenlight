@@ -13,9 +13,16 @@
 //! - [`MockPlatform`] provides a deterministic, inspectable mock (including multi-step
 //!   Reverse sequences for TOCTOU testing).
 
-use crate::manifest::EscapeHatch;
+use crate::manifest::{EscapeHatch, PayloadKind, SafeRelPath};
 use crate::sha256::{Digest, Sha256};
+#[cfg(target_os = "linux")]
+use crate::stager::{HDR_OFF, StagingRegion};
+use crate::stager::{
+    MockStagingRegion, PHYS_TRAMP, StagedSummary, clear_handoff_header, plan_staged_payload,
+    stage_verified_files_into_region,
+};
 use crate::state::state_file_path;
+use crate::verify::open_contained_file;
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
@@ -38,15 +45,19 @@ fn read_bounded_to_string(path: &Path, max_bytes: u64) -> io::Result<String> {
 
 /// Verified handoff payload passed to [`ChainloadPlatform::kexec_load_module`].
 ///
-/// Note on Mazda Gen-1 v1 embedded-payload `oc_kexec.ko`:
-/// The current freestanding ARMv7 soft-kexec module embeds the appended `zImage+dtb`
-/// via `.incbin` and reads kernel bootargs from the DTB `chosen/bootargs` node; only
-/// `module_bytes` and `module_params` are passed to `SYS_init_module`. The remaining
-/// fields (`kernel_path`, `dtb_path`, `initramfs_path`, `cmdline`) are verified and
-/// forwarded here for future non-embedded trampolines and audit logging.
+/// - In `KexecMode::Staged` (recommended for Mazda Gen-1 images > 11.86 MiB):
+///   `greenlight-boot` stages the verified `zImage || dtb` into physical DDR3 `0x38000000`
+///   via [`ChainloadPlatform::stage_kernel_to_ram`] (writing the FNV-1a-verified `"GLKX"`
+///   handoff header at `0x37ff1000`), and then passes the tiny ~5.1 KiB `oc_kexec_jump.ko`
+///   in `module_bytes` to `SYS_init_module`.
+/// - In `KexecMode::Embedded` (legacy monolithic `.incbin` `oc_kexec.ko`):
+///   `oc_kexec.ko` embeds the appended `zImage+dtb` internally and is bounded by stock
+///   Linux 3.0.35's 11.86 MiB `MODULES_VADDR` ceiling.
+///
+/// In both modes the target kernel consumes bootargs from DTB `chosen/bootargs`.
 #[derive(Debug)]
 pub struct KexecRequest<'a> {
-    /// Exact verified bytes of `oc_kexec.ko` (zero-TOCTOU).
+    /// Exact verified bytes of `oc_kexec*.ko` (zero-TOCTOU).
     pub module_bytes: &'a [u8],
     pub module_path: &'a Path,
     pub kernel_path: &'a Path,
@@ -56,12 +67,23 @@ pub struct KexecRequest<'a> {
     pub module_params: &'a str,
 }
 
-/// Errors produced by hardware interlock checks, storage quiesce, or `SYS_init_module`.
+/// Request passed to [`ChainloadPlatform::stage_kernel_to_ram`] in `KexecMode::Staged`.
+#[derive(Debug)]
+pub struct StageRequest<'a> {
+    pub boot_dir: &'a Path,
+    pub kernel_rel: &'a SafeRelPath,
+    pub kernel_sha256: Digest,
+    pub dtb_rel: &'a SafeRelPath,
+    pub dtb_sha256: Digest,
+}
+
+/// Errors produced by hardware interlock checks, storage quiesce, staging, or `SYS_init_module`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlatformError {
     ReverseProbe(String),
     EscapeProbe(String),
     StorageQuiesce(String),
+    KernelStaging(String),
     KexecFailed(String),
     UnsupportedHost(String),
 }
@@ -72,6 +94,7 @@ impl fmt::Display for PlatformError {
             Self::ReverseProbe(s) => write!(f, "reverse GPIO probe failed: {s}"),
             Self::EscapeProbe(s) => write!(f, "escape hatch probe failed: {s}"),
             Self::StorageQuiesce(s) => write!(f, "storage quiesce failed: {s}"),
+            Self::KernelStaging(s) => write!(f, "DDR3 kernel+dtb staging failed: {s}"),
             Self::KexecFailed(s) => write!(f, "kexec init_module failed: {s}"),
             Self::UnsupportedHost(s) => write!(f, "unsupported host platform: {s}"),
         }
@@ -97,6 +120,15 @@ pub trait ChainloadPlatform {
     /// returned an error or a late Reverse check aborted handoff).
     fn restore_storage(&mut self) -> Result<(), PlatformError>;
 
+    /// Stage verified `zImage || dtb` into physical DDR3 (`0x38000000`) with readback
+    /// FNV-1a + SHA-256 verification and publish the `"GLKX"` header at `0x37ff1000`
+    /// for decoupled `oc_kexec_jump.ko`.
+    fn stage_kernel_to_ram(&mut self, req: &StageRequest<'_>) -> Result<StagedSummary, PlatformError>;
+
+    /// Best-effort rollback: invalidate `hdr[0] = 0` at `0x37ff1000` so no stale `"GLKX"`
+    /// magic remains in DDR3 on a late Reverse abort or failed `SYS_init_module`.
+    fn clear_staged_kernel(&mut self) -> Result<(), PlatformError>;
+
     /// Load and execute the verified kexec module via `SYS_init_module`.
     /// On real silicon, a successful jump does not return.
     fn kexec_load_module(&mut self, req: &KexecRequest<'_>) -> Result<(), PlatformError>;
@@ -111,12 +143,21 @@ pub struct PlatformConfig {
     pub explicit_reverse_gpio: bool,
     /// Optional sysfs GPIO number to temporarily export if none of `reverse_gpio_paths` exist yet.
     pub reverse_gpio_export_num: Option<u32>,
-    /// Polarity of Reverse GPIO.
+    /// Polarity of Reverse GPIO when no sysfs `active_low` sibling attribute is present
+    /// (or when `explicit_reverse_polarity == true`).
     ///
-    /// Defaults to `true` (active-low: `'0'` = Reverse engaged, `'1'` = not in Reverse),
-    /// matching real-silicon Mazda Gen-1 `74.00.324A NA` Linux 3.0.35 where
-    /// `/sys/class/gpio/Reverse/value` reads `1` at rest in Park.
+    /// Hardware truth (`docs/mazda-gen1-hardware.md` §8.2 5-way double-inversion proof):
+    /// - Raw hardware `GPIO43` (`DI_VIP_SHIFTR`) is **active-HIGH** (`0` = Park, `1` = Reverse).
+    /// - Stock Mazda 3.0.35 exports `/sys/class/gpio/Reverse` with `active_low = 1`, inverting
+    ///   `/sys/class/gpio/Reverse/value` to **active-low** (`1` = Park, `0` = Reverse).
+    ///
+    /// When `explicit_reverse_polarity == false`, `LinuxPlatform` inspects the sibling sysfs
+    /// `active_low` attribute (`"1"` -> active-low, `"0"` -> raw active-HIGH) automatically so
+    /// BOTH `/sys/class/gpio/Reverse/value` AND raw `/sys/class/gpio/gpio43/value` stay accurate!
     pub reverse_active_low: bool,
+    /// True if caller explicitly passed `--reverse-active-low` / `--reverse-active-high`
+    /// (overrides automatic sibling sysfs `active_low` detection).
+    pub explicit_reverse_polarity: bool,
     /// Optional flag files that trigger the `hold-back` escape hatch if present.
     pub escape_flag_paths: Vec<PathBuf>,
     /// Input device directory scanned with `EVIOCGKEY` on Linux for `hold-back`.
@@ -127,6 +168,10 @@ pub struct PlatformConfig {
     pub quiesce_mount_path: PathBuf,
     /// Path to `/proc/mounts` for verifying whether `quiesce_mount_path` is mounted.
     pub proc_mounts_path: PathBuf,
+    /// Carrier physical-memory device used by `KexecMode::Staged` (`/dev/mem` on Mazda Linux 3.0.35).
+    pub dev_mem_path: PathBuf,
+    /// Physical base offset mapped in `dev_mem_path` (default `PHYS_TRAMP = 0x37ff0000`).
+    pub dev_mem_phys_offset: u64,
 }
 
 impl Default for PlatformConfig {
@@ -139,6 +184,7 @@ impl Default for PlatformConfig {
             explicit_reverse_gpio: false,
             reverse_gpio_export_num: Some(43),
             reverse_active_low: true,
+            explicit_reverse_polarity: false,
             escape_flag_paths: vec![
                 PathBuf::from("/tmp/greenlight-escape-hatch"),
                 PathBuf::from("/run/greenlight-escape-hatch"),
@@ -147,6 +193,8 @@ impl Default for PlatformConfig {
             escape_keycodes: vec![158, 14, 1], // KEY_BACK, KEY_BACKSPACE, KEY_ESC
             quiesce_mount_path: PathBuf::from("/tmp/mnt/data_persist"),
             proc_mounts_path: PathBuf::from("/proc/mounts"),
+            dev_mem_path: PathBuf::from("/dev/mem"),
+            dev_mem_phys_offset: PHYS_TRAMP,
         }
     }
 }
@@ -157,6 +205,38 @@ pub fn parse_gpio_value(raw: &str, active_low: bool) -> Result<bool, String> {
         "0" => Ok(active_low),
         "1" => Ok(!active_low),
         other => Err(format!("unexpected GPIO value {other:?} (expected '0' or '1')")),
+    }
+}
+
+/// Resolve the effective active-low polarity for a Mazda Gen-1 `DI_VIP_SHIFTR` (GPIO 43)
+/// sysfs `value` path by inspecting its sibling `active_low` file when `explicit_polarity`
+/// is `false`.
+///
+/// Raw `GPIO43` is active-HIGH (`0` = Park, `1` = Reverse):
+/// - If sibling `active_low` reads `"1"` (stock 3.0.35 `/sys/class/gpio/Reverse`), the kernel
+///   inverts `value`, so `effective_active_low = true` (`0` = Reverse, `1` = Park).
+/// - If sibling `active_low` reads `"0"` (raw `/sys/class/gpio/gpio43`), `value` is non-inverted,
+///   so `effective_active_low = false` (`1` = Reverse, `0` = Park).
+/// - If `explicit_polarity == true` or no sibling `active_low` exists, returns `default_active_low`.
+pub fn resolve_gpio_active_low(
+    value_path: &Path,
+    default_active_low: bool,
+    explicit_polarity: bool,
+) -> bool {
+    if explicit_polarity {
+        return default_active_low;
+    }
+    let Some(parent) = value_path.parent() else {
+        return default_active_low;
+    };
+    let active_low_path = parent.join("active_low");
+    let Ok(raw) = read_bounded_to_string(&active_low_path, 16) else {
+        return default_active_low;
+    };
+    match raw.trim() {
+        "1" => true,
+        "0" => false,
+        _ => default_active_low,
     }
 }
 
@@ -229,6 +309,88 @@ pub fn parse_proc_mounts_state(proc_mounts: &str, target: &str) -> MountState {
     state
 }
 
+/// RAII volatile `/dev/mem` mapping for Layer-0 carrier staging (`0x37ff0000..0x3c000000`).
+#[cfg(target_os = "linux")]
+struct MappedDevMem {
+    ptr: *mut u32,
+    byte_len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl MappedDevMem {
+    fn open_and_map(path: &Path, phys_offset: u64, map_bytes: usize) -> Result<Self, PlatformError> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        if !phys_offset.is_multiple_of(4096) || !map_bytes.is_multiple_of(4096) || map_bytes == 0 {
+            return Err(PlatformError::KernelStaging(format!(
+                "unaligned /dev/mem mapping request: offset=0x{phys_offset:x} len={map_bytes}"
+            )));
+        }
+        let off = libc::off_t::try_from(phys_offset).map_err(|_| {
+            PlatformError::KernelStaging(format!("phys_offset 0x{phys_offset:x} overflows off_t"))
+        })?;
+
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_SYNC | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| {
+                PlatformError::KernelStaging(format!("open {} failed: {e}", path.display()))
+            })?;
+
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                off,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            let err = io::Error::last_os_error();
+            return Err(PlatformError::KernelStaging(format!(
+                "mmap({}, offset=0x{phys_offset:x}, len={map_bytes}) failed: {err}",
+                path.display()
+            )));
+        }
+
+        Ok(Self {
+            ptr: raw.cast::<u32>(),
+            byte_len: map_bytes,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl StagingRegion for MappedDevMem {
+    fn len_words(&self) -> usize {
+        self.byte_len / 4
+    }
+
+    fn read_word(&self, word_idx: usize) -> u32 {
+        assert!(word_idx < self.len_words(), "MappedDevMem read OOB");
+        unsafe { std::ptr::read_volatile(self.ptr.add(word_idx)) }
+    }
+
+    fn write_word(&mut self, word_idx: usize, val: u32) {
+        assert!(word_idx < self.len_words(), "MappedDevMem write OOB");
+        unsafe { std::ptr::write_volatile(self.ptr.add(word_idx), val) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for MappedDevMem {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr.cast::<libc::c_void>(), self.byte_len);
+        }
+    }
+}
+
 /// Real Linux platform implementation (ARMv7 Linux 3.0.35 carrier & mainline Linux 7).
 #[cfg(target_os = "linux")]
 pub struct LinuxPlatform {
@@ -237,6 +399,8 @@ pub struct LinuxPlatform {
     quiesced_rw_to_ro: bool,
     /// Normalized mountpoint saved when `quiesced_rw_to_ro == true` for rollback in `restore_storage`.
     quiesced_target: Option<String>,
+    /// Tracks whether `stage_kernel_to_ram()` mapped/touched the DDR3 handoff header.
+    staged_in_ram: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -246,6 +410,7 @@ impl LinuxPlatform {
             cfg,
             quiesced_rw_to_ro: false,
             quiesced_target: None,
+            staged_in_ram: false,
         }
     }
 
@@ -256,7 +421,12 @@ impl LinuxPlatform {
                 let raw = read_bounded_to_string(path, 64).map_err(|e| {
                     PlatformError::ReverseProbe(format!("failed reading {}: {e}", path.display()))
                 })?;
-                return parse_gpio_value(&raw, self.cfg.reverse_active_low).map_err(|e| {
+                let eff_active_low = resolve_gpio_active_low(
+                    path,
+                    self.cfg.reverse_active_low,
+                    self.cfg.explicit_reverse_polarity,
+                );
+                return parse_gpio_value(&raw, eff_active_low).map_err(|e| {
                     PlatformError::ReverseProbe(format!("{}: {e}", path.display()))
                 });
             }
@@ -264,12 +434,18 @@ impl LinuxPlatform {
 
         // 2. Fallback: temporarily export GPIO 43 (DI_VIP_SHIFTR), read it, and ALWAYS
         //    unexport it afterward so stock Mazda `cmu_io`/`vim_app` never hits `-EBUSY`!
+        //    Freshly exported raw `gpio43` has `active_low = 0` (raw hardware active-HIGH!).
         if let Some(gpio_num) = self.cfg.reverse_gpio_export_num {
             let export_path = Path::new("/sys/class/gpio/export");
             let unexport_path = Path::new("/sys/class/gpio/unexport");
             let fallback = PathBuf::from(format!("/sys/class/gpio/gpio{gpio_num}/value"));
             if export_path.exists() && !fallback.exists() && fs::write(export_path, format!("{gpio_num}\n")).is_ok() {
                 let result = if fallback.exists() {
+                    let eff_active_low = resolve_gpio_active_low(
+                        &fallback,
+                        false, // raw GPIO43 fallback is active-HIGH unless overridden
+                        self.cfg.explicit_reverse_polarity,
+                    );
                     read_bounded_to_string(&fallback, 64)
                         .map_err(|e| {
                             PlatformError::ReverseProbe(format!(
@@ -278,7 +454,7 @@ impl LinuxPlatform {
                             ))
                         })
                         .and_then(|raw| {
-                            parse_gpio_value(&raw, self.cfg.reverse_active_low).map_err(|e| {
+                            parse_gpio_value(&raw, eff_active_low).map_err(|e| {
                                 PlatformError::ReverseProbe(format!("{}: {e}", fallback.display()))
                             })
                         })
@@ -479,6 +655,50 @@ impl ChainloadPlatform for LinuxPlatform {
         Ok(())
     }
 
+    fn stage_kernel_to_ram(&mut self, req: &StageRequest<'_>) -> Result<StagedSummary, PlatformError> {
+        let (mut kfile, _) = open_contained_file(req.boot_dir, PayloadKind::Kernel, req.kernel_rel)
+            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
+        let (mut dfile, _) = open_contained_file(req.boot_dir, PayloadKind::Dtb, req.dtb_rel)
+            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
+
+        let plan = plan_staged_payload(&mut kfile, &mut dfile)
+            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
+
+        let mut mapped = MappedDevMem::open_and_map(
+            &self.cfg.dev_mem_path,
+            self.cfg.dev_mem_phys_offset,
+            plan.map_bytes,
+        )?;
+        self.staged_in_ram = true;
+
+        let summary = stage_verified_files_into_region(
+            &mut kfile,
+            req.kernel_sha256,
+            &mut dfile,
+            req.dtb_sha256,
+            &plan,
+            &mut mapped,
+        )
+        .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
+
+        Ok(summary)
+    }
+
+    fn clear_staged_kernel(&mut self) -> Result<(), PlatformError> {
+        if !self.staged_in_ram {
+            return Ok(());
+        }
+        self.staged_in_ram = false;
+        let hdr_map_bytes = HDR_OFF + 4096;
+        let mut mapped = MappedDevMem::open_and_map(
+            &self.cfg.dev_mem_path,
+            self.cfg.dev_mem_phys_offset,
+            hdr_map_bytes,
+        )?;
+        clear_handoff_header(&mut mapped);
+        Ok(())
+    }
+
     fn kexec_load_module(&mut self, req: &KexecRequest<'_>) -> Result<(), PlatformError> {
         use std::ffi::CString;
 
@@ -536,7 +756,12 @@ impl ChainloadPlatform for HostStubPlatform {
                 let raw = read_bounded_to_string(path, 64).map_err(|e| {
                     PlatformError::ReverseProbe(format!("failed reading {}: {e}", path.display()))
                 })?;
-                return parse_gpio_value(&raw, self.cfg.reverse_active_low).map_err(|e| {
+                let eff_active_low = resolve_gpio_active_low(
+                    path,
+                    self.cfg.reverse_active_low,
+                    self.cfg.explicit_reverse_polarity,
+                );
+                return parse_gpio_value(&raw, eff_active_low).map_err(|e| {
                     PlatformError::ReverseProbe(format!("{}: {e}", path.display()))
                 });
             }
@@ -578,6 +803,16 @@ impl ChainloadPlatform for HostStubPlatform {
         Ok(())
     }
 
+    fn stage_kernel_to_ram(&mut self, _req: &StageRequest<'_>) -> Result<StagedSummary, PlatformError> {
+        Err(PlatformError::UnsupportedHost(
+            "DDR3 /dev/mem staging requires Linux ARMv7".to_string(),
+        ))
+    }
+
+    fn clear_staged_kernel(&mut self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
     fn kexec_load_module(&mut self, _req: &KexecRequest<'_>) -> Result<(), PlatformError> {
         Err(PlatformError::UnsupportedHost(
             "SYS_init_module kexec handoff requires Linux ARMv7".to_string(),
@@ -604,6 +839,11 @@ pub enum PlatformEvent {
     CheckEscapeHatch(EscapeHatch),
     QuiesceStorage,
     RestoreStorage,
+    StageKernelToRam {
+        payload_bytes: usize,
+        fnv1a: u32,
+    },
+    ClearStagedKernel,
     KexecLoadModule {
         module_len: usize,
         module_sha256: Digest,
@@ -620,6 +860,13 @@ pub struct MockPlatform {
     pub escape_result: Result<bool, PlatformError>,
     pub quiesce_result: Result<(), PlatformError>,
     pub restore_result: Result<(), PlatformError>,
+    /// Optional forced error/override for `stage_kernel_to_ram()`. When `None`, runs the real
+    /// streaming stager against `mock_ddr3` so tests inspect exact DDR3 words & `GLKX` header!
+    pub stage_result: Option<Result<StagedSummary, PlatformError>>,
+    /// Optional word index inside staged payload to flip during DDR3 readback (simulates RAM fault).
+    pub inject_stage_readback_flip_word: Option<usize>,
+    /// Populated by `stage_kernel_to_ram()` with exact `[PHYS_TRAMP..]` words (including `0x37ff1000` hdr).
+    pub mock_ddr3: Option<MockStagingRegion>,
     pub kexec_result: Result<(), PlatformError>,
     /// Optional boot dir whose `cmu-boot.state` is snapshotted right at quiesce & kexec!
     pub inspect_boot_dir: Option<PathBuf>,
@@ -640,6 +887,9 @@ impl Default for MockPlatform {
             escape_result: Ok(false),
             quiesce_result: Ok(()),
             restore_result: Ok(()),
+            stage_result: None,
+            inject_stage_readback_flip_word: None,
+            mock_ddr3: None,
             kexec_result: Ok(()),
             inspect_boot_dir: None,
             events: Vec::new(),
@@ -689,6 +939,51 @@ impl ChainloadPlatform for MockPlatform {
     fn restore_storage(&mut self) -> Result<(), PlatformError> {
         self.events.push(PlatformEvent::RestoreStorage);
         self.restore_result.clone()
+    }
+
+    fn stage_kernel_to_ram(&mut self, req: &StageRequest<'_>) -> Result<StagedSummary, PlatformError> {
+        if let Some(ref forced) = self.stage_result {
+            let res = forced.clone();
+            if let Ok(summary) = res {
+                self.events.push(PlatformEvent::StageKernelToRam {
+                    payload_bytes: summary.payload_bytes,
+                    fnv1a: summary.fnv1a,
+                });
+            }
+            return res;
+        }
+        let (mut kfile, _) = open_contained_file(req.boot_dir, PayloadKind::Kernel, req.kernel_rel)
+            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
+        let (mut dfile, _) = open_contained_file(req.boot_dir, PayloadKind::Dtb, req.dtb_rel)
+            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
+        let plan = plan_staged_payload(&mut kfile, &mut dfile)
+            .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
+
+        let mut region = MockStagingRegion::for_payload_bytes(plan.payload_bytes);
+        region.inject_readback_flip_payload_word = self.inject_stage_readback_flip_word;
+        let res = stage_verified_files_into_region(
+            &mut kfile,
+            req.kernel_sha256,
+            &mut dfile,
+            req.dtb_sha256,
+            &plan,
+            &mut region,
+        );
+        self.mock_ddr3 = Some(region);
+        let summary = res.map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
+        self.events.push(PlatformEvent::StageKernelToRam {
+            payload_bytes: summary.payload_bytes,
+            fnv1a: summary.fnv1a,
+        });
+        Ok(summary)
+    }
+
+    fn clear_staged_kernel(&mut self) -> Result<(), PlatformError> {
+        self.events.push(PlatformEvent::ClearStagedKernel);
+        if let Some(ref mut region) = self.mock_ddr3 {
+            clear_handoff_header(region);
+        }
+        Ok(())
     }
 
     fn kexec_load_module(&mut self, req: &KexecRequest<'_>) -> Result<(), PlatformError> {

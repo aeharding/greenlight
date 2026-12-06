@@ -6,8 +6,8 @@
 //! full disk verification pass to prove the packed directory is valid.
 
 use crate::manifest::{
-    BootManifest, DEFAULT_MANIFEST_FILENAME, MANIFEST_SCHEMA_V1, ManifestError, PayloadKind,
-    SafeRelPath, SafetyPolicy, Sha256Manifest,
+    BootManifest, DEFAULT_MANIFEST_FILENAME, KexecMode, MANIFEST_SCHEMA_V1, ManifestError,
+    PayloadKind, SafeRelPath, SafetyPolicy, Sha256Manifest,
 };
 use crate::sha256::{Digest, Sha256};
 use crate::state::{self, BootState, StateError};
@@ -37,6 +37,8 @@ pub struct PackOptions {
     pub name: String,
     pub board: String,
     pub cmdline: Option<String>,
+    /// Optional explicit kexec mode (`None` auto-selects `Staged` for `oc_kexec_jump*.ko`, else `Embedded`).
+    pub kexec_mode: Option<KexecMode>,
     pub safety: SafetyPolicy,
     pub kexec_module_src: PathBuf,
     pub kernel_src: PathBuf,
@@ -104,9 +106,33 @@ pub fn discover_artifacts(
 
     let kexec_module = match kexec_override {
         Some(p) => p,
-        None => pick_unique(&files, PayloadKind::KexecModule, |name| {
-            name.starts_with("oc_kexec") && name.ends_with(".ko")
-        })?,
+        None => {
+            let mut candidates: Vec<&PathBuf> = files
+                .iter()
+                .filter(|p| {
+                    file_name_str(p)
+                        .map(|n| n.starts_with("oc_kexec") && n.ends_with(".ko"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            // When both decoupled `oc_kexec_jump*.ko` and legacy monolithic `oc_kexec*.ko` exist,
+            // prefer the decoupled jump module (bypasses 11.86 MiB MODULES_VADDR ceiling).
+            if candidates.len() > 1 {
+                let jump_only: Vec<&PathBuf> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|p| {
+                        file_name_str(p)
+                            .map(|n| n.starts_with("oc_kexec_jump"))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if jump_only.len() == 1 {
+                    candidates = jump_only;
+                }
+            }
+            choose_one(candidates, PayloadKind::KexecModule, artifact_dir)?
+        }
     };
 
     let kernel = match kernel_override {
@@ -152,7 +178,10 @@ pub fn discover_artifacts(
                 .iter()
                 .filter(|p| {
                     file_name_str(p)
-                        .map(|n| n.starts_with("initramfs") && n.ends_with(".cpio.gz"))
+                        .map(|n| {
+                            n.starts_with("initramfs")
+                                && (n.ends_with(".cpio.gz") || n.ends_with(".cpio.xz"))
+                        })
                         .unwrap_or(false)
                 })
                 .collect();
@@ -161,7 +190,10 @@ pub fn discover_artifacts(
                     .iter()
                     .filter(|p| {
                         file_name_str(p)
-                            .map(|n| n.ends_with(".cpio.gz") && !n.contains("overlay"))
+                            .map(|n| {
+                                (n.ends_with(".cpio.gz") || n.ends_with(".cpio.xz"))
+                                    && !n.contains("overlay")
+                            })
                             .unwrap_or(false)
                     })
                     .collect();
@@ -196,10 +228,25 @@ pub fn pack_boot_dir(opts: &PackOptions) -> Result<PackResult, PackError> {
     let (initramfs_rel, initramfs_sha) =
         stage_payload(opts, PayloadKind::Initramfs, &opts.initramfs_src)?;
 
+    let resolved_mode = opts.kexec_mode.unwrap_or_else(|| {
+        let is_jump = opts
+            .kexec_module_src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.contains("jump"))
+            .unwrap_or(false);
+        if is_jump {
+            KexecMode::Staged
+        } else {
+            KexecMode::Embedded
+        }
+    });
+
     let manifest = BootManifest {
         schema: MANIFEST_SCHEMA_V1,
         name: opts.name.clone(),
         board: opts.board.clone(),
+        kexec_mode: resolved_mode,
         kexec_module: kexec_rel,
         kernel: kernel_rel,
         dtb: dtb_rel,

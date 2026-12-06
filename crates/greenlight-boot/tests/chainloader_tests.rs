@@ -9,7 +9,7 @@
 //! - End-to-end `pack` + `verify` + `dry-run` + `boot` + `settle` + CLI binary execution
 
 use greenlight_boot::manifest::{
-    BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, MAX_UNSETTLED_BOOTS_LIMIT,
+    BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, MAX_UNSETTLED_BOOTS_LIMIT,
     ManifestError, PayloadKind, SafeRelPath, SafetyPolicy,
 };
 use greenlight_boot::pack::{PackOptions, discover_artifacts, pack_boot_dir};
@@ -18,6 +18,10 @@ use greenlight_boot::platform::{
     parse_proc_mounts_state,
 };
 use greenlight_boot::sha256::{Digest, Sha256};
+use greenlight_boot::stager::{
+    GLKX_MAGIC, MAX_STAGED_JUMP_MODULE_BYTES, STOCK_3035_MODULES_CEILING_BYTES, ZIMAGE_MAGIC,
+    align_up_32,
+};
 use greenlight_boot::state::{
     BootState, BootStatus, StateError, load_state, plan_next_attempt, save_state_atomic,
     settle_boot, state_file_path,
@@ -121,6 +125,7 @@ impl Fixture {
             name: "Greenlight OS 0.1.0".to_string(),
             board: "mazda-gen1-imx6q".to_string(),
             cmdline: Some("console=ttymxc1,115200 quiet loglevel=4 root=/dev/sda2 ro".to_string()),
+            kexec_mode: None,
             safety,
             kexec_module_src: kexec_src,
             kernel_src,
@@ -1081,6 +1086,7 @@ fn pack_in_place_and_missing_manifest_fallthrough() {
         name: "Greenlight In-Place".to_string(),
         board: "mazda-gen1-imx6q".to_string(),
         cmdline: None,
+        kexec_mode: None,
         safety: SafetyPolicy::default(),
         kexec_module_src: kexec,
         kernel_src: kernel,
@@ -1179,6 +1185,7 @@ fn linux_platform_reads_reverse_gpio_escape_flag_and_quiesce_mounts() {
         escape_keycodes: vec![158, 14, 1],
         quiesce_mount_path: PathBuf::from("/tmp/mnt/data_persist/"),
         proc_mounts_path: mounts.clone(),
+        ..PlatformConfig::default()
     });
 
     assert_eq!(plat.is_reverse_engaged(), Ok(false));
@@ -1514,6 +1521,7 @@ initramfs = \"{h}\"
         name: "Greenlight Root".to_string(),
         board: "mazda-gen1-imx6q".to_string(),
         cmdline: None,
+        kexec_mode: None,
         safety: SafetyPolicy::default(),
         kexec_module_src: kexec,
         kernel_src: kernel,
@@ -1540,4 +1548,471 @@ initramfs = \"{h}\"
         .expect("run dry-run missing explicit reverse-gpio");
     assert_eq!(dry_missing.status.code(), Some(13));
     assert!(String::from_utf8_lossy(&dry_missing.stderr).contains("REVERSE_PROBE_FAILED"));
+}
+
+// ── 8. Issue #18 Decoupled oc_kexec_jump.ko + DDR3 Stager & 11.86 MiB Ceiling ─
+
+/// Reference implementation of `oc_kexec_jump.c`'s exact word-wise FNV-1a checksum.
+fn reference_c_fnv1a_words(payload: &[u8]) -> u32 {
+    let aligned = align_up_32(payload.len()).unwrap();
+    let mut padded = payload.to_vec();
+    padded.resize(aligned, 0u8);
+    let mut hash: u32 = 2_166_136_261;
+    for chunk in padded.as_chunks::<4>().0 {
+        let w = u32::from_le_bytes(*chunk);
+        hash ^= w;
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    hash
+}
+
+fn synthetic_zimage_with_end_header(body_len: usize, extra_tail: &[u8]) -> Vec<u8> {
+    assert!(body_len >= 48);
+    let mut v = vec![0u8; body_len];
+    v[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+    // ARM zImage header: 0x28 = _start (0), 0x2c = _end (body_len)
+    v[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+    v[0x2c..0x30].copy_from_slice(&(body_len as u32).to_le_bytes());
+    for (i, b) in v[0x30..].iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(37) ^ 0xa5) & 0xff) as u8;
+    }
+    v.extend_from_slice(extra_tail);
+    v
+}
+
+#[test]
+fn staged_kexec_end_to_end_verifies_glkx_header_fnv1a_and_appended_dtb() {
+    let src = TempDir::new("staged-e2e-src");
+    let out = TempDir::new("staged-e2e-out");
+
+    // Deliberately use non-4-byte-aligned zImage (len % 4 == 3) and dtb (len % 4 == 1)
+    // to exercise word-packer boundary stitching across kernel -> dtb -> 32B zero-pad!
+    let kexec_bytes = synthetic_kexec_bytes(b"JUMP5K");
+    let kernel_bytes = synthetic_zimage_with_end_header(8195, b"");
+    let mut dtb_bytes = FDT_MAGIC.to_vec();
+    dtb_bytes.extend_from_slice(&[0x5a; 1025]); // 1029 bytes (len % 4 == 1)
+    let initramfs_bytes = b"\xfd7zXZ\x00SYNTHETIC-XZ-INITRAMFS".repeat(128);
+
+    let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
+    let kernel_src = src.path().join("zImage-7.3.7-greenlight-hw11");
+    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
+    let initramfs_src = src.path().join("initramfs-hw11.cpio.xz");
+    fs::write(&kexec_src, &kexec_bytes).unwrap();
+    fs::write(&kernel_src, &kernel_bytes).unwrap();
+    fs::write(&dtb_src, &dtb_bytes).unwrap();
+    fs::write(&initramfs_src, &initramfs_bytes).unwrap();
+
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: out.path().to_path_buf(),
+        name: "Greenlight Staged Kodo".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: None, // auto -> Staged because filename contains "jump"!
+        safety: SafetyPolicy::default(),
+        kexec_module_src: kexec_src,
+        kernel_src,
+        dtb_src,
+        initramfs_src,
+        boot_subdir: "boot".to_string(),
+        in_place: false,
+    })
+    .expect("pack staged fixture");
+
+    assert_eq!(packed.manifest.kexec_mode, KexecMode::Staged);
+    let raw_toml = fs::read_to_string(&packed.manifest_path).unwrap();
+    assert!(raw_toml.contains("kexec_mode = \"staged\""));
+
+    let mut expected_combined = Vec::new();
+    expected_combined.extend_from_slice(&kernel_bytes);
+    expected_combined.extend_from_slice(&dtb_bytes);
+    let expected_fnv = reference_c_fnv1a_words(&expected_combined);
+
+    let mut mock = MockPlatform::with_state_inspection(out.path());
+    let outcome = execute_boot(out.path(), &packed.manifest_path, "", &mut mock);
+    match outcome {
+        BootOutcome::Chainloaded {
+            staged_summary: Some(st),
+            ..
+        } => {
+            assert_eq!(st.payload_bytes, expected_combined.len());
+            assert_eq!(st.fnv1a, expected_fnv);
+            assert!(!st.replaced_embedded_dtb);
+        }
+        other => panic!("expected Chainloaded with staged_summary, got {other:?}"),
+    }
+
+    let expected_kexec_sha = Sha256::hash_bytes(&kexec_bytes);
+    assert_eq!(
+        mock.events,
+        vec![
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::QuiesceStorage,
+            PlatformEvent::StageKernelToRam {
+                payload_bytes: expected_combined.len(),
+                fnv1a: expected_fnv,
+            },
+            PlatformEvent::CheckReverse,
+            PlatformEvent::KexecLoadModule {
+                module_len: kexec_bytes.len(),
+                module_sha256: expected_kexec_sha,
+            },
+        ]
+    );
+
+    // Inspect exact binary DDR3 layout matching oc_kexec_jump.c!
+    let ddr3 = mock.mock_ddr3.as_ref().expect("mock DDR3 populated");
+    assert_eq!(
+        ddr3.header(),
+        [
+            GLKX_MAGIC,
+            expected_combined.len() as u32,
+            expected_fnv,
+            ZIMAGE_MAGIC,
+        ]
+    );
+    assert_eq!(ddr3.staged_bytes(expected_combined.len()), expected_combined);
+}
+
+#[test]
+fn staged_kexec_splices_authoritative_dtb_when_kernel_has_old_appended_dtb() {
+    let src = TempDir::new("staged-splice-src");
+    let out = TempDir::new("staged-splice-out");
+
+    let mut old_dtb = FDT_MAGIC.to_vec();
+    old_dtb.extend_from_slice(b"STALE-OLD-DTB-PAYLOAD".repeat(32).as_slice());
+    let mut new_dtb = FDT_MAGIC.to_vec();
+    new_dtb.extend_from_slice(b"FRESH-MANIFEST-DTB-PAYLOAD".repeat(48).as_slice());
+
+    let pure_zimage_len = 8192;
+    let kernel_with_old_dtb = synthetic_zimage_with_end_header(pure_zimage_len, &old_dtb);
+
+    let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
+    let kernel_src = src.path().join("zImage-7.3.7-greenlight-hw11-dtb");
+    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
+    let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
+    fs::write(&kexec_src, synthetic_kexec_bytes(b"JUMP")).unwrap();
+    fs::write(&kernel_src, &kernel_with_old_dtb).unwrap();
+    fs::write(&dtb_src, &new_dtb).unwrap();
+    fs::write(&initramfs_src, synthetic_initramfs_bytes(b"INIT")).unwrap();
+
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: out.path().to_path_buf(),
+        name: "Splice Test".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: Some(KexecMode::Staged),
+        safety: SafetyPolicy::default(),
+        kexec_module_src: kexec_src,
+        kernel_src,
+        dtb_src,
+        initramfs_src,
+        boot_subdir: "boot".to_string(),
+        in_place: false,
+    })
+    .unwrap();
+
+    let mut mock = MockPlatform::default();
+    let out_boot = execute_boot(out.path(), &packed.manifest_path, "", &mut mock);
+    let st = match out_boot {
+        BootOutcome::Chainloaded {
+            staged_summary: Some(st),
+            ..
+        } => st,
+        other => panic!("expected staged chainload, got {other:?}"),
+    };
+    assert!(st.replaced_embedded_dtb);
+    assert_eq!(st.payload_bytes, pure_zimage_len + new_dtb.len());
+
+    let mut expected = kernel_with_old_dtb[..pure_zimage_len].to_vec();
+    expected.extend_from_slice(&new_dtb);
+    let ddr3 = mock.mock_ddr3.as_ref().unwrap();
+    assert_eq!(ddr3.staged_bytes(st.payload_bytes), expected);
+    assert_eq!(ddr3.header()[2], reference_c_fnv1a_words(&expected));
+}
+
+#[test]
+fn staged_kexec_readback_bitflip_late_reverse_and_kexec_err_clear_glkx_and_restore_storage() {
+    let make_staged = |tag: &str| {
+        let src = TempDir::new(&format!("{tag}-src"));
+        let out = TempDir::new(&format!("{tag}-out"));
+        let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
+        let kernel_src = src.path().join("zImage-7.3.7-hw11");
+        let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
+        let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
+        fs::write(&kexec_src, synthetic_kexec_bytes(b"JUMP")).unwrap();
+        fs::write(&kernel_src, synthetic_zimage_with_end_header(8192, b"")).unwrap();
+        fs::write(&dtb_src, synthetic_dtb_bytes(b"DTB")).unwrap();
+        fs::write(&initramfs_src, synthetic_initramfs_bytes(b"INIT")).unwrap();
+        let packed = pack_boot_dir(&PackOptions {
+            out_dir: out.path().to_path_buf(),
+            name: "Staged Fault Test".to_string(),
+            board: "mazda-gen1-imx6q".to_string(),
+            cmdline: None,
+            kexec_mode: Some(KexecMode::Staged),
+            safety: SafetyPolicy::default(),
+            kexec_module_src: kexec_src,
+            kernel_src,
+            dtb_src,
+            initramfs_src,
+            boot_subdir: "boot".to_string(),
+            in_place: false,
+        })
+        .unwrap();
+        (out, packed.manifest_path)
+    };
+
+    // 1. DDR3 readback bitflip -> KernelStagingFailed (exit 15), GLKX cleared, storage restored, no kexec!
+    let (out1, m1) = make_staged("rb-flip");
+    let mut mock1 = MockPlatform {
+        inject_stage_readback_flip_word: Some(25),
+        ..MockPlatform::default()
+    };
+    let r1 = execute_boot(out1.path(), &m1, "", &mut mock1);
+    assert!(matches!(
+        r1,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::KernelStagingFailed(_)
+        }
+    ));
+    assert_eq!(mock1.mock_ddr3.as_ref().unwrap().header()[0], 0);
+    assert!(mock1.events.contains(&PlatformEvent::ClearStagedKernel));
+    assert!(mock1.events.contains(&PlatformEvent::RestoreStorage));
+    assert!(mock1.last_kexec_bytes.is_none());
+
+    // 2. Late Reverse immediately AFTER staging -> GLKX wiped, storage restored, no kexec!
+    let (out2, m2) = make_staged("staged-late-rev");
+    let mut mock2 = MockPlatform {
+        reverse_sequence: VecDeque::from([Ok(false), Ok(false), Ok(true)]),
+        ..MockPlatform::default()
+    };
+    let r2 = execute_boot(out2.path(), &m2, "", &mut mock2);
+    assert!(matches!(
+        r2,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::ReverseEngaged
+        }
+    ));
+    assert_eq!(mock2.mock_ddr3.as_ref().unwrap().header()[0], 0);
+    assert_eq!(
+        mock2.events.iter().rev().take(3).cloned().collect::<Vec<_>>(),
+        vec![
+            PlatformEvent::RestoreStorage,
+            PlatformEvent::ClearStagedKernel,
+            PlatformEvent::CheckReverse,
+        ]
+    );
+    assert!(mock2.last_kexec_bytes.is_none());
+
+    // 3. SYS_init_module failure after staging -> GLKX wiped and storage restored!
+    let (out3, m3) = make_staged("staged-kexec-err");
+    let mut mock3 = MockPlatform {
+        kexec_result: Err(PlatformError::KexecFailed("EIO".into())),
+        ..MockPlatform::default()
+    };
+    let r3 = execute_boot(out3.path(), &m3, "", &mut mock3);
+    assert!(matches!(
+        r3,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::KexecFailed(_)
+        }
+    ));
+    assert_eq!(mock3.mock_ddr3.as_ref().unwrap().header()[0], 0);
+    assert_eq!(
+        mock3.events.iter().rev().take(2).cloned().collect::<Vec<_>>(),
+        vec![
+            PlatformEvent::RestoreStorage,
+            PlatformEvent::ClearStagedKernel,
+        ]
+    );
+}
+
+#[test]
+fn stock_3035_modules_vaddr_11_86_mib_ceiling_and_staged_jump_caps_enforced() {
+    // 1. Monolithic embedded .ko exceeding 11.86 MiB (12,435,456 B) is rejected BEFORE Step 5!
+    let fix = Fixture::create("ceiling-11-86", SafetyPolicy::default());
+    let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
+    let ko_path = manifest.kexec_module.join_under(fix.boot_dir());
+    let f = fs::File::create(&ko_path).unwrap();
+    f.set_len(STOCK_3035_MODULES_CEILING_BYTES + 1).unwrap();
+    assert!(matches!(
+        verify_all_streaming(fix.boot_dir(), &manifest),
+        Err(VerifyError::TooLarge {
+            kind: PayloadKind::KexecModule,
+            limit,
+            ..
+        }) if limit == STOCK_3035_MODULES_CEILING_BYTES
+    ));
+
+    // 2. Staged mode jump .ko exceeding 512 KiB is rejected BEFORE Step 5!
+    let mut staged_manifest = manifest.clone();
+    staged_manifest.kexec_mode = KexecMode::Staged;
+    let f2 = fs::File::create(&ko_path).unwrap();
+    f2.set_len(MAX_STAGED_JUMP_MODULE_BYTES + 1).unwrap();
+    assert!(matches!(
+        verify_all_streaming(fix.boot_dir(), &staged_manifest),
+        Err(VerifyError::TooLarge {
+            kind: PayloadKind::KexecModule,
+            limit,
+            ..
+        }) if limit == MAX_STAGED_JUMP_MODULE_BYTES
+    ));
+
+    // 3. Staged mode rejects U-Boot uImage (oc_kexec_jump.ko requires ARM zImage magic 0x016f2818)
+    let fix_uimg = Fixture::create("staged-uimage", SafetyPolicy::default());
+    let mut m_uimg = BootManifest::from_file(&fix_uimg.manifest_path).unwrap();
+    m_uimg.kexec_mode = KexecMode::Staged;
+    let mut uimage = UIMAGE_MAGIC_BE.to_vec();
+    uimage.extend_from_slice(&[0u8; 8192]);
+    fs::write(m_uimg.kernel.join_under(fix_uimg.boot_dir()), &uimage).unwrap();
+    m_uimg.sha256.kernel = Sha256::hash_bytes(&uimage);
+    assert!(matches!(
+        verify_all_streaming(fix_uimg.boot_dir(), &m_uimg),
+        Err(VerifyError::InvalidMagic {
+            kind: PayloadKind::Kernel,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn discover_artifacts_prefers_oc_kexec_jump_and_accepts_xz_initramfs() {
+    let dir = TempDir::new("discover-jump-xz");
+    fs::write(dir.path().join("oc_kexec_greenlight-hw11.ko"), b"old").unwrap();
+    fs::write(dir.path().join("oc_kexec_jump-hw11.ko"), b"jump").unwrap();
+    fs::write(dir.path().join("zImage-7.3.7-greenlight-hw11"), b"z").unwrap();
+    fs::write(dir.path().join("zImage-7.3.7-greenlight-hw11-dtb"), b"zd").unwrap();
+    fs::write(dir.path().join("imx6q-mazda-cmu.dtb"), b"dtb").unwrap();
+    fs::write(dir.path().join("initramfs-hw11.cpio.xz"), b"xz").unwrap();
+
+    let d = discover_artifacts(dir.path(), None, None, None, None).unwrap();
+    assert!(d.kexec_module.ends_with("oc_kexec_jump-hw11.ko"));
+    assert!(d.kernel.ends_with("zImage-7.3.7-greenlight-hw11"));
+    assert!(d.dtb.ends_with("imx6q-mazda-cmu.dtb"));
+    assert!(d.initramfs.ends_with("initramfs-hw11.cpio.xz"));
+}
+
+#[test]
+fn gpio43_reverse_polarity_handles_both_stock_inverted_and_raw_active_high() {
+    use greenlight_boot::platform::{PlatformConfig, native_platform, resolve_gpio_active_low};
+
+    let dir = TempDir::new("gpio43-polarity");
+    let stock_rev = dir.path().join("Reverse");
+    let raw_gpio43 = dir.path().join("gpio43");
+    fs::create_dir_all(&stock_rev).unwrap();
+    fs::create_dir_all(&raw_gpio43).unwrap();
+
+    // Case 1: Stock Mazda 3.0.35 /sys/class/gpio/Reverse (active_low=1 -> 1=Park, 0=Reverse)
+    fs::write(stock_rev.join("active_low"), "1\n").unwrap();
+    fs::write(stock_rev.join("value"), "1\n").unwrap();
+    assert!(resolve_gpio_active_low(&stock_rev.join("value"), true, false));
+    let mut p_stock = native_platform(PlatformConfig {
+        reverse_gpio_paths: vec![stock_rev.join("value")],
+        reverse_gpio_export_num: None,
+        ..PlatformConfig::default()
+    });
+    assert_eq!(p_stock.is_reverse_engaged(), Ok(false));
+    fs::write(stock_rev.join("value"), "0\n").unwrap();
+    assert_eq!(p_stock.is_reverse_engaged(), Ok(true));
+
+    // Case 2: Raw GPIO43 (DI_VIP_SHIFTR active_low=0 -> 0=Park, 1=Reverse)
+    fs::write(raw_gpio43.join("active_low"), "0\n").unwrap();
+    fs::write(raw_gpio43.join("value"), "0\n").unwrap();
+    assert!(!resolve_gpio_active_low(&raw_gpio43.join("value"), true, false));
+    let mut p_raw = native_platform(PlatformConfig {
+        reverse_gpio_paths: vec![raw_gpio43.join("value")],
+        reverse_gpio_export_num: None,
+        ..PlatformConfig::default()
+    });
+    assert_eq!(p_raw.is_reverse_engaged(), Ok(false));
+    fs::write(raw_gpio43.join("value"), "1\n").unwrap();
+    assert_eq!(p_raw.is_reverse_engaged(), Ok(true));
+
+    // Case 3: Explicit CLI override always wins over sibling active_low
+    assert!(resolve_gpio_active_low(&raw_gpio43.join("value"), true, true));
+    assert!(!resolve_gpio_active_low(&stock_rev.join("value"), false, true));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_platform_mmap_stager_writes_verifies_and_clears_backing_file() {
+    use greenlight_boot::platform::{ChainloadPlatform, LinuxPlatform, PlatformConfig, StageRequest};
+    use greenlight_boot::stager::{HDR_OFF, STAGING_OFF, required_map_bytes};
+
+    let src = TempDir::new("linux-mmap-src");
+    let out = TempDir::new("linux-mmap-out");
+    let backing = out.path().join("fake-dev-mem.bin");
+
+    let kexec_bytes = synthetic_kexec_bytes(b"JUMP");
+    let kernel_bytes = synthetic_zimage_with_end_header(8192, b"");
+    let dtb_bytes = synthetic_dtb_bytes(b"LINUX-MMAP-DTB");
+    let initramfs_bytes = synthetic_initramfs_bytes(b"INIT");
+
+    let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
+    let kernel_src = src.path().join("zImage-7.3.7-hw11");
+    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
+    let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
+    fs::write(&kexec_src, &kexec_bytes).unwrap();
+    fs::write(&kernel_src, &kernel_bytes).unwrap();
+    fs::write(&dtb_src, &dtb_bytes).unwrap();
+    fs::write(&initramfs_src, &initramfs_bytes).unwrap();
+
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: out.path().to_path_buf(),
+        name: "Linux Mmap Stager".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: Some(KexecMode::Staged),
+        safety: SafetyPolicy::default(),
+        kexec_module_src: kexec_src,
+        kernel_src,
+        dtb_src,
+        initramfs_src,
+        boot_subdir: "boot".to_string(),
+        in_place: false,
+    })
+    .unwrap();
+
+    let total_pay = kernel_bytes.len() + dtb_bytes.len();
+    let map_sz = required_map_bytes(total_pay).unwrap();
+    let f = fs::File::create(&backing).unwrap();
+    f.set_len(map_sz as u64).unwrap();
+    drop(f);
+
+    let mut plat = LinuxPlatform::new(PlatformConfig {
+        dev_mem_path: backing.clone(),
+        dev_mem_phys_offset: 0,
+        ..PlatformConfig::default()
+    });
+
+    let summary = plat
+        .stage_kernel_to_ram(&StageRequest {
+            boot_dir: out.path(),
+            kernel_rel: &packed.manifest.kernel,
+            kernel_sha256: packed.manifest.sha256.kernel,
+            dtb_rel: &packed.manifest.dtb,
+            dtb_sha256: packed.manifest.sha256.dtb,
+        })
+        .expect("Linux mmap stager should succeed on backing file");
+
+    let mut expected = kernel_bytes.clone();
+    expected.extend_from_slice(&dtb_bytes);
+    let expected_fnv = reference_c_fnv1a_words(&expected);
+    assert_eq!(summary.payload_bytes, expected.len());
+    assert_eq!(summary.fnv1a, expected_fnv);
+
+    let raw = fs::read(&backing).unwrap();
+    let hdr0 = u32::from_le_bytes(raw[HDR_OFF..HDR_OFF + 4].try_into().unwrap());
+    let hdr1 = u32::from_le_bytes(raw[HDR_OFF + 4..HDR_OFF + 8].try_into().unwrap());
+    let hdr2 = u32::from_le_bytes(raw[HDR_OFF + 8..HDR_OFF + 12].try_into().unwrap());
+    let hdr3 = u32::from_le_bytes(raw[HDR_OFF + 12..HDR_OFF + 16].try_into().unwrap());
+    assert_eq!([hdr0, hdr1, hdr2, hdr3], [GLKX_MAGIC, expected.len() as u32, expected_fnv, ZIMAGE_MAGIC]);
+    assert_eq!(&raw[STAGING_OFF..STAGING_OFF + expected.len()], expected.as_slice());
+
+    plat.clear_staged_kernel().expect("clear GLKX header");
+    let raw_after = fs::read(&backing).unwrap();
+    let hdr0_after = u32::from_le_bytes(raw_after[HDR_OFF..HDR_OFF + 4].try_into().unwrap());
+    assert_eq!(hdr0_after, 0, "clear_staged_kernel must zero GLKX magic");
 }

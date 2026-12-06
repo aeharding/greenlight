@@ -14,8 +14,9 @@
 //! Any failure at any stage falls through cleanly to stock Mazda Connect with a
 //! structured diagnostic and deterministic exit code.
 
-use crate::manifest::{BootManifest, EscapeHatch, ManifestError, PayloadKind};
-use crate::platform::{ChainloadPlatform, KexecRequest};
+use crate::manifest::{BootManifest, EscapeHatch, KexecMode, ManifestError, PayloadKind};
+use crate::platform::{ChainloadPlatform, KexecRequest, StageRequest};
+use crate::stager::StagedSummary;
 use crate::state::{self, BootState, StateError};
 use crate::verify::{self, VerificationReport, VerifyError};
 use std::fmt;
@@ -34,6 +35,7 @@ pub enum FallthroughReason {
     EscapeProbeFailed(String),
     StatePersistFailed(String),
     StorageQuiesceFailed(String),
+    KernelStagingFailed(String),
     KexecFailed(String),
 }
 
@@ -48,6 +50,7 @@ impl FallthroughReason {
             Self::EscapeHatchTriggered(_) | Self::EscapeProbeFailed(_) => 14,
             Self::StatePersistFailed(_)
             | Self::StorageQuiesceFailed(_)
+            | Self::KernelStagingFailed(_)
             | Self::KexecFailed(_) => 15,
         }
     }
@@ -64,6 +67,7 @@ impl FallthroughReason {
             Self::EscapeProbeFailed(_) => "ESCAPE_PROBE_FAILED",
             Self::StatePersistFailed(_) => "STATE_PERSIST_FAILED",
             Self::StorageQuiesceFailed(_) => "STORAGE_QUIESCE_FAILED",
+            Self::KernelStagingFailed(_) => "KERNEL_STAGING_FAILED",
             Self::KexecFailed(_) => "KEXEC_FAILED",
         }
     }
@@ -96,6 +100,7 @@ impl fmt::Display for FallthroughReason {
                 write!(f, "failed to persist/fsync decremented boot counter: {msg}")
             }
             Self::StorageQuiesceFailed(msg) => write!(f, "storage quiesce failed: {msg}"),
+            Self::KernelStagingFailed(msg) => write!(f, "DDR3 kernel staging failed: {msg}"),
             Self::KexecFailed(msg) => write!(f, "kexec module handoff failed: {msg}"),
         }
     }
@@ -125,6 +130,7 @@ pub enum BootOutcome {
         manifest: Box<BootManifest>,
         report: VerificationReport,
         persisted_state: BootState,
+        staged_summary: Option<StagedSummary>,
     },
     /// Safely declined kexec -> fall through to stock Mazda Connect.
     FallthroughToStock {
@@ -265,11 +271,39 @@ pub fn execute_boot(
         };
     }
 
+    // 6a. Decoupled `oc_kexec_jump.ko` mode: stream verified `zImage || dtb` into physical
+    //     DDR3 0x38000000 with readback FNV-1a + SHA-256 verification and publish GLKX header.
+    let staged_summary = if manifest.kexec_mode == KexecMode::Staged {
+        let stage_req = StageRequest {
+            boot_dir,
+            kernel_rel: &manifest.kernel,
+            kernel_sha256: manifest.sha256.kernel,
+            dtb_rel: &manifest.dtb,
+            dtb_sha256: manifest.sha256.dtb,
+        };
+        match platform.stage_kernel_to_ram(&stage_req) {
+            Ok(summary) => Some(summary),
+            Err(e) => {
+                let _ = platform.clear_staged_kernel();
+                let _ = platform.restore_storage();
+                return BootOutcome::FallthroughToStock {
+                    reason: FallthroughReason::KernelStagingFailed(e.to_string()),
+                };
+            }
+        }
+    } else {
+        None
+    };
+
     // 6b. Final FMVSS 111 Reverse check immediately BEFORE SYS_init_module!
-    //     If Reverse asserted during fsync/quiesce, restore stock storage RW and fall through.
+    //     If Reverse asserted during fsync/quiesce/staging, invalidate GLKX header (if staged),
+    //     restore stock storage RW, and fall through cleanly.
     if manifest.safety.defer_on_reverse {
         match platform.is_reverse_engaged() {
             Ok(true) => {
+                if staged_summary.is_some() {
+                    let _ = platform.clear_staged_kernel();
+                }
                 let _ = platform.restore_storage();
                 return BootOutcome::FallthroughToStock {
                     reason: FallthroughReason::ReverseEngaged,
@@ -277,6 +311,9 @@ pub fn execute_boot(
             }
             Ok(false) => {}
             Err(e) => {
+                if staged_summary.is_some() {
+                    let _ = platform.clear_staged_kernel();
+                }
                 let _ = platform.restore_storage();
                 return BootOutcome::FallthroughToStock {
                     reason: FallthroughReason::ReverseProbeFailed(e.to_string()),
@@ -285,7 +322,7 @@ pub fn execute_boot(
         }
     }
 
-    // 7. Invoke SYS_init_module(oc_kexec.ko) with exact verified module bytes.
+    // 7. Invoke SYS_init_module(oc_kexec*.ko) with exact verified module bytes.
     let module_path = payload_path(&report, PayloadKind::KexecModule);
     let kernel_path = payload_path(&report, PayloadKind::Kernel);
     let dtb_path = payload_path(&report, PayloadKind::Dtb);
@@ -302,7 +339,10 @@ pub fn execute_boot(
     };
 
     if let Err(e) = platform.kexec_load_module(&req) {
-        // Restore stock /tmp/mnt/data_persist back to RW so stock Mazda Connect isn't stuck RO!
+        // Invalidate GLKX header (if staged) and restore stock /tmp/mnt/data_persist back to RW!
+        if staged_summary.is_some() {
+            let _ = platform.clear_staged_kernel();
+        }
         let _ = platform.restore_storage();
         return BootOutcome::FallthroughToStock {
             reason: FallthroughReason::KexecFailed(e.to_string()),
@@ -313,6 +353,7 @@ pub fn execute_boot(
         manifest: Box::new(manifest),
         report,
         persisted_state: plan.next_state,
+        staged_summary,
     }
 }
 

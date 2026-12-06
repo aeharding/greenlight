@@ -10,8 +10,12 @@
 //! - Uses fallible `try_reserve_exact` when loading `kexec_module` into memory so OOM falls
 //!   through cleanly to stock Mazda Connect instead of aborting.
 
-use crate::manifest::{BootManifest, PayloadKind, SafeRelPath};
+use crate::manifest::{BootManifest, KexecMode, PayloadKind, SafeRelPath};
 use crate::sha256::{Digest, Sha256};
+use crate::stager::{
+    MAX_STAGED_JUMP_MODULE_BYTES, MAX_STAGED_PAYLOAD_BYTES, MIN_STAGED_PAYLOAD_BYTES,
+    STOCK_3035_MODULES_CEILING_BYTES, plan_staged_payload,
+};
 use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, File};
@@ -19,13 +23,15 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-/// Maximum `oc_kexec.ko` module size accepted into memory (64 MiB).
-pub const MAX_KEXEC_MODULE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum legacy monolithic `oc_kexec.ko` size accepted into memory:
+/// stock Mazda Connect ARMv7 Linux 3.0.35 `MODULES_VADDR..MODULES_END` ceiling (`11.86 MiB`).
+/// Payloads above this MUST use `kexec_mode = "staged"` (`oc_kexec_jump.ko` + DDR3 stager).
+pub const MAX_KEXEC_MODULE_BYTES: u64 = STOCK_3035_MODULES_CEILING_BYTES;
 /// Maximum `zImage` kernel size (64 MiB).
 pub const MAX_KERNEL_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum compiled Device Tree Blob size (4 MiB).
 pub const MAX_DTB_BYTES: u64 = 4 * 1024 * 1024;
-/// Maximum `initramfs.cpio.gz` size (256 MiB).
+/// Maximum `initramfs.cpio.gz` / `initramfs.cpio.xz` size (256 MiB).
 pub const MAX_INITRAMFS_BYTES: u64 = 256 * 1024 * 1024;
 
 /// ELF magic (`\x7fELF`) required at offset 0 for `kexec_module` (`oc_kexec.ko`).
@@ -112,10 +118,18 @@ fn hash_reader_with_header<R: Read>(
     Ok((hasher.finalize(), total, header, header_len))
 }
 
-/// Return the hard safety size cap for a given payload slot.
+/// Return the hard safety size cap for a given payload slot (legacy embedded ceiling).
 pub fn max_bytes_for_payload(kind: PayloadKind) -> u64 {
+    max_bytes_for_manifest_payload(kind, KexecMode::Embedded)
+}
+
+/// Return the hard safety size cap for a payload slot under a specific [`KexecMode`].
+pub fn max_bytes_for_manifest_payload(kind: PayloadKind, mode: KexecMode) -> u64 {
     match kind {
-        PayloadKind::KexecModule => MAX_KEXEC_MODULE_BYTES,
+        PayloadKind::KexecModule => match mode {
+            KexecMode::Embedded => STOCK_3035_MODULES_CEILING_BYTES,
+            KexecMode::Staged => MAX_STAGED_JUMP_MODULE_BYTES,
+        },
         PayloadKind::Kernel => MAX_KERNEL_BYTES,
         PayloadKind::Dtb => MAX_DTB_BYTES,
         PayloadKind::Initramfs => MAX_INITRAMFS_BYTES,
@@ -394,7 +408,7 @@ pub fn verify_all_streaming(
     let mut total_bytes = 0u64;
 
     for (kind, rel, expected) in manifest.payloads() {
-        let limit = max_bytes_for_payload(kind);
+        let limit = max_bytes_for_manifest_payload(kind, manifest.kexec_mode);
         let (file, resolved) = open_contained_file(boot_dir, kind, rel)?;
         let meta = file.metadata().map_err(|e| VerifyError::Io {
             kind,
@@ -453,10 +467,51 @@ pub fn verify_all_streaming(
         });
     }
 
+    if manifest.kexec_mode == KexecMode::Staged {
+        validate_staged_preflight(boot_dir, manifest)?;
+    }
+
     Ok(VerificationReport {
         payloads: verified,
         total_bytes,
     })
+}
+
+/// Validate `zImage` + `dtb` staging compatibility in `KexecMode::Staged` before Step 5
+/// (zero `/dev/mem` touches; catches non-ARM-zImage or >64 MiB / <4 KiB combined payload early).
+fn validate_staged_preflight(boot_dir: &Path, manifest: &BootManifest) -> Result<(), VerifyError> {
+    let (mut kfile, _) = open_contained_file(boot_dir, PayloadKind::Kernel, &manifest.kernel)?;
+    let (mut dfile, _) = open_contained_file(boot_dir, PayloadKind::Dtb, &manifest.dtb)?;
+    match plan_staged_payload(&mut kfile, &mut dfile) {
+        Ok(_) => Ok(()),
+        Err(crate::stager::StageError::InvalidSize { payload_bytes, .. }) => {
+            if payload_bytes > MAX_STAGED_PAYLOAD_BYTES as u64 {
+                Err(VerifyError::TooLarge {
+                    kind: PayloadKind::Kernel,
+                    size: payload_bytes,
+                    limit: MAX_STAGED_PAYLOAD_BYTES as u64,
+                })
+            } else {
+                Err(VerifyError::InvalidMagic {
+                    kind: PayloadKind::Kernel,
+                    rel_path: manifest.kernel.as_str().to_string(),
+                    expected: "staged zImage+dtb payload >= 4096 bytes",
+                })
+            }
+        }
+        Err(crate::stager::StageError::InvalidZimageHeader(_)) => Err(VerifyError::InvalidMagic {
+            kind: PayloadKind::Kernel,
+            rel_path: manifest.kernel.as_str().to_string(),
+            expected: "ARM zImage magic (0x016f2818 @ 0x24) required by oc_kexec_jump.ko",
+        }),
+        Err(other) => Err(VerifyError::Io {
+            kind: PayloadKind::Kernel,
+            path: manifest.kernel.join_under(boot_dir),
+            source: format!(
+                "{other} (staged payload must be {MIN_STAGED_PAYLOAD_BYTES}..={MAX_STAGED_PAYLOAD_BYTES} bytes)"
+            ),
+        }),
+    }
 }
 
 /// Verify all 4 payloads AND return the exact verified `kexec_module` byte buffer.
@@ -472,7 +527,7 @@ pub fn verify_and_load_kexec(
     let mut kexec_bytes: Option<Vec<u8>> = None;
 
     for (kind, rel, expected) in manifest.payloads() {
-        let limit = max_bytes_for_payload(kind);
+        let limit = max_bytes_for_manifest_payload(kind, manifest.kexec_mode);
         let (file, resolved) = open_contained_file(boot_dir, kind, rel)?;
         let meta = file.metadata().map_err(|e| VerifyError::Io {
             kind,
@@ -582,6 +637,9 @@ pub fn verify_and_load_kexec(
     }
 
     let module_bytes = kexec_bytes.expect("PayloadKind::KexecModule is always verified");
+    if manifest.kexec_mode == KexecMode::Staged {
+        validate_staged_preflight(boot_dir, manifest)?;
+    }
     Ok((
         VerificationReport {
             payloads: verified,

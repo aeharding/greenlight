@@ -14,23 +14,37 @@ pub mod manifest;
 pub mod pack;
 pub mod platform;
 pub mod sha256;
+pub mod stager;
 pub mod state;
 pub mod verify;
 
 pub use engine::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
 pub use manifest::{
-    BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, MANIFEST_SCHEMA_V1, ManifestError,
-    PayloadKind, SafeRelPath, SafetyPolicy, Sha256Manifest,
+    BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, MANIFEST_SCHEMA_V1,
+    ManifestError, PayloadKind, SafeRelPath, SafetyPolicy, Sha256Manifest,
 };
-pub use pack::{DiscoveredArtifacts, PackError, PackOptions, PackResult, discover_artifacts, pack_boot_dir};
-pub use platform::{ChainloadPlatform, KexecRequest, MockPlatform, PlatformConfig, PlatformError, PlatformEvent};
+pub use pack::{
+    DiscoveredArtifacts, PackError, PackOptions, PackResult, discover_artifacts, pack_boot_dir,
+};
+pub use platform::{
+    ChainloadPlatform, KexecRequest, MockPlatform, PlatformConfig, PlatformError, PlatformEvent,
+    StageRequest,
+};
 pub use sha256::{Digest, DigestParseError, Sha256};
+pub use stager::{
+    Fnv1a32Words, GLKX_MAGIC, MAX_STAGED_JUMP_MODULE_BYTES, MAX_STAGED_PAYLOAD_BYTES,
+    MIN_STAGED_PAYLOAD_BYTES, MockStagingRegion, PHYS_STAGING, PHYS_TRAMP,
+    STOCK_3035_MODULES_CEILING_BYTES, StageError, StagedPayloadPlan, StagedSummary, StagingRegion,
+    ZIMAGE_MAGIC, clear_handoff_header, plan_staged_payload, stage_boot_dir_into_region,
+    stage_verified_files_into_region,
+};
 pub use state::{
     AttemptPlan, BootState, BootStatus, DEFAULT_STATE_FILENAME, StateError, load_state,
     plan_next_attempt, save_state_atomic, settle_boot, state_file_path,
 };
 pub use verify::{
     MAX_DTB_BYTES, MAX_INITRAMFS_BYTES, MAX_KERNEL_BYTES, MAX_KEXEC_MODULE_BYTES,
-    VerificationReport, VerifiedPayload, VerifyError, max_bytes_for_payload, open_contained_file,
-    resolve_contained_file, verify_all_streaming, verify_and_load_kexec,
+    VerificationReport, VerifiedPayload, VerifyError, max_bytes_for_manifest_payload,
+    max_bytes_for_payload, open_contained_file, resolve_contained_file, verify_all_streaming,
+    verify_and_load_kexec,
 };

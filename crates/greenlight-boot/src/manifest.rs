@@ -160,6 +160,46 @@ impl fmt::Display for SafeRelPath {
     }
 }
 
+/// Chainload handoff mode for `kexec_module` in `cmu-boot.toml`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum KexecMode {
+    /// Legacy monolithic `.incbin` `oc_kexec.ko` (bounded by stock Linux 3.0.35's
+    /// 11.86 MiB `MODULES_VADDR` ceiling). Default when omitted in older v1 manifests.
+    #[default]
+    Embedded,
+    /// Decoupled ~5.1 KiB `oc_kexec_jump.ko` + `/dev/mem` (`0x38000000`) FNV-1a verified
+    /// DDR3 stager (`0x37ff1000` `"GLKX"` handoff header), supporting payloads up to 64 MiB.
+    Staged,
+}
+
+impl KexecMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Embedded => "embedded",
+            Self::Staged => "staged",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, ManifestError> {
+        match s {
+            "embedded" => Ok(Self::Embedded),
+            "staged" => Ok(Self::Staged),
+            other => Err(ManifestError::InvalidValue {
+                field: "kexec_mode".to_string(),
+                reason: format!(
+                    "unsupported kexec_mode {other:?} (expected \"staged\" or \"embedded\")"
+                ),
+            }),
+        }
+    }
+}
+
+impl fmt::Display for KexecMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Escape hatch policy during early boot.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum EscapeHatch {
@@ -241,6 +281,7 @@ pub struct BootManifest {
     pub schema: u32,
     pub name: String,
     pub board: String,
+    pub kexec_mode: KexecMode,
     pub kexec_module: SafeRelPath,
     pub kernel: SafeRelPath,
     pub dtb: SafeRelPath,
@@ -321,6 +362,7 @@ impl BootManifest {
         let mut schema: Option<u32> = None;
         let mut name: Option<String> = None;
         let mut board: Option<String> = None;
+        let mut kexec_mode = KexecMode::Embedded;
         let mut kexec_module: Option<SafeRelPath> = None;
         let mut kernel: Option<SafeRelPath> = None;
         let mut dtb: Option<SafeRelPath> = None;
@@ -418,6 +460,10 @@ impl BootManifest {
                     validate_non_empty_single_line(&s, "board")?;
                     board = Some(s);
                 }
+                (Section::Root, "kexec_mode") => {
+                    let s = parse_string(val_str, line_no, "kexec_mode")?;
+                    kexec_mode = KexecMode::parse(&s)?;
+                }
                 (Section::Root, "kexec_module") => {
                     let s = parse_string(val_str, line_no, "kexec_module")?;
                     kexec_module = Some(SafeRelPath::parse(&s)?);
@@ -505,6 +551,7 @@ impl BootManifest {
             schema,
             name,
             board,
+            kexec_mode,
             kexec_module,
             kernel,
             dtb,
@@ -553,6 +600,9 @@ impl BootManifest {
         } else {
             h.update(&[0]);
         }
+        if self.kexec_mode != KexecMode::Embedded {
+            hash_len_prefixed(&mut h, self.kexec_mode.as_str().as_bytes());
+        }
         h.finalize()
     }
 
@@ -563,6 +613,12 @@ impl BootManifest {
         out.push_str(&format!("schema = {}\n", self.schema));
         out.push_str(&format!("name = {}\n", toml_quote(&self.name)));
         out.push_str(&format!("board = {}\n", toml_quote(&self.board)));
+        if self.kexec_mode != KexecMode::Embedded {
+            out.push_str(&format!(
+                "kexec_mode = {}\n",
+                toml_quote(self.kexec_mode.as_str())
+            ));
+        }
         out.push('\n');
         out.push_str("# Files relative to the boot partition root\n");
         out.push_str(&format!(

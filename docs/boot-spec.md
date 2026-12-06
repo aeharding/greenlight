@@ -27,9 +27,12 @@ The Mazda CMU's SD card slot sits behind the USB 2.0 hub (`usbh1`, `0424:4040`).
 schema = 1
 name = "Greenlight OS 0.1.0"
 board = "mazda-gen1-imx6q"
+# Optional: "staged" (recommended — ~5.1 KiB oc_kexec_jump.ko + DDR3 0x38000000 stager, up to 64 MiB)
+# or "embedded" (legacy monolithic .incbin oc_kexec.ko, bounded by stock 3.0.35's 11.86 MiB MODULES_VADDR ceiling)
+kexec_mode = "staged"
 
 # Files relative to the boot partition root
-kexec_module = "boot/oc_kexec.ko"
+kexec_module = "boot/oc_kexec_jump-hw11.ko"
 kernel = "boot/zImage-7.3.7-greenlight"
 dtb = "boot/imx6q-mazda-cmu.dtb"
 initramfs = "boot/initramfs.cpio.gz"
@@ -72,8 +75,22 @@ Before calling `SYS_init_module(oc_kexec.ko)`, the chainloader MUST:
 
 ## Handoff State Guaranteed to the Target Kernel
 
-The ARMv7 soft-kexec trampoline (`oc_kexec.ko`) guarantees the incoming mainline kernel receives:
+The ARMv7 soft-kexec trampoline (`oc_kexec_jump.ko` in `kexec_mode = "staged"`, or legacy `oc_kexec.ko` in `kexec_mode = "embedded"`) guarantees the incoming mainline kernel receives:
 - CPU0 in `SVC` mode, IRQs/FIQs masked, MMU/L1/PL310 L2 caches flushed & disabled, CPU1 held in hardware reset (`SRC_SCR` bit 22 cleared so mainline SMP brings CPU1 up cleanly).
 - UART2 (`0x021e8000`) stale interrupts cleared (`UCR1=0x0001`, `UCR4=0`, `USR1/USR2` W1C cleared).
 - Live IPUv3 + LDB LVDS `800×480×32` scanout active at physical `0x18000000` (`PLL5_VIDEO` running at 60 Hz) for flicker-free splash handoff until `imx-drm` takes over.
 - `r0 = 0`, `r1 = 0xffffffff`, `r2 = 0` (DTB appended to `zImage` via `CONFIG_ARM_APPENDED_DTB=y`, `CONFIG_ARM_ATAG_DTB_COMPAT=n`).
+
+### Decoupled DDR3 Staging ABI (`kexec_mode = "staged"`, Issue #18)
+
+Stock Mazda Connect ARMv7 Linux 3.0.35 reserves only `16 MiB` for `MODULES_VADDR..MODULES_END` (`0x7f000000..0x80000000`), of which stock modules consume `4.14 MiB` — imposing an exact **`11.86 MiB` (`12,435,456 B`)** hard ceiling on any monolithic `.ko`.
+
+In `kexec_mode = "staged"`, `greenlight-boot` bypasses this ceiling forever (raising payload capacity to **64 MiB**) and achieves true decoupled `kernel` + `dtb` loading:
+1. After manifest/SHA-256 verification, anti-bootloop decrement+`fsync`, and storage quiesce, `greenlight-boot` maps physical `[0x37ff0000, 0x38000000 + pay_aligned)` inside stock Linux 3.0.35's `256 MiB` Vivante `galcore` carveout (`0x30000000..0x3fffffff` — outside Linux System RAM).
+2. `hdr[0]` at `0x37ff1000` is zeroed first; `zImage || dtb` (32-byte zero-padded; stripping any stale embedded DTB so `cmu-boot.toml`'s `dtb` is always authoritative) is streamed into `0x38000000` in 64 KiB chunks.
+3. `greenlight-boot` reads every word back straight from DDR3, verifying ARM `zImage` magic (`0x016f2818` at `+0x24`), word-wise FNV-1a checksum (`init=2166136261`, `prime=16777619`), and SHA-256 before publishing the 16-byte handoff header at `0x37ff1000`:
+   - `hdr[0]` (`+0x00`): `0x474c4b58` (`"GLKX"`, written last after `SeqCst` barrier; cleared to `0` on any late Reverse abort or failed `SYS_init_module`)
+   - `hdr[1]` (`+0x04`): exact `zImage || dtb` byte length (`4096..=67108864`)
+   - `hdr[2]` (`+0x08`): 32-bit word-wise FNV-1a checksum over `pay_aligned / 4` words
+   - `hdr[3]` (`+0x0c`): `0x016f2818` (ARM `zImage` magic)
+4. `greenlight-boot` performs a final FMVSS 111 Reverse check, then calls `SYS_init_module(oc_kexec_jump.ko)` (~5.1 KiB). `oc_kexec_jump.ko` independently re-verifies the header, `zImage` magic, and full DDR3 FNV-1a checksum via `ioremap(MT_DEVICE)` before stopping CPU1 and jumping to Linux 7.

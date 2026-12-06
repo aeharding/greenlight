@@ -40,7 +40,8 @@ The stock Mazda Connect Gen-1 CMU (`74.00.324A NA`) runs **Linux 3.0.35** on an 
 
 Key Linux 3.0.35 syscall & ABI invariants enforced in `crates/greenlight-boot`:
 - **Zero dynamic libraries & zero kernel-version ABI gate:** `.cargo/config.toml` configures `armv7-unknown-linux-musleabihf` with `linker = "rust-lld"` and `["-C", "target-feature=+crt-static", "-C", "link-arg=-static"]`, producing a single ~520 KiB stripped static ELF (`ARMv7-A`, `Thumb-2`, `VFPv3-D16`, hard-float EABI) that cross-compiles directly on macOS or Linux without an external C cross-linker.
-- **`SYS_init_module` (ARM EABI #128), NOT `SYS_finit_module`:** `finit_module` was introduced in Linux 3.8 and fails with `-ENOSYS` on 3.0.35. `greenlight-boot` reads `oc_kexec.ko` into a bounded buffer once (zero TOCTOU), verifies its SHA-256 in memory, and calls `SYS_init_module(ptr, len, params)`.
+- **`SYS_init_module` (ARM EABI #128), NOT `SYS_finit_module`:** `finit_module` was introduced in Linux 3.8 and fails with `-ENOSYS` on 3.0.35. `greenlight-boot` reads `oc_kexec*.ko` into a bounded buffer once (zero TOCTOU), verifies its SHA-256 in memory, enforces stock Linux 3.0.35's `11.86 MiB` (`12,435,456 B`) `MODULES_VADDR` ceiling, and calls `SYS_init_module(ptr, len, params)`.
+- **Decoupled DDR3 stager (`kexec_mode = "staged"`, recommended):** For images with lean Mesa `etnaviv` / GC2000 that exceed stock 3.0.35's `11.86 MiB` monolithic `.ko` ceiling, `greenlight-boot` streams verified `zImage || dtb` (up to `64 MiB`) via `/dev/mem` (`O_RDWR | O_SYNC | O_CLOEXEC | O_NOFOLLOW`, `mmap2`) into `0x38000000` inside the `galcore` carveout, verifies FNV-1a + SHA-256 directly on DDR3 readback, publishes the `"GLKX"` header at `0x37ff1000` (cleared on any late Reverse abort or kexec error), and invokes the ~5.1 KiB `oc_kexec_jump.ko`.
 - **Classic POSIX atomic persistence & `openat(O_NOFOLLOW)` containment on FAT32/VFAT:** State transitions unlink any stale `.tmp`, create a fresh file via `open(O_CREAT|O_EXCL|O_NOFOLLOW)` -> `write` -> `fsync(file_fd)` -> `rename(2)` -> `fsync(parent_dir_fd)` (deliberately avoiding `O_TMPFILE` [Linux 3.11] and `renameat2` [Linux 3.15]). Payload reads walk `boot_dir` step-by-step via `openat(O_NOFOLLOW|O_CLOEXEC)` (Linux 2.6.16+) and verify ELF/FDT/`zImage` binary magic and non-empty size bounds before burning an attempt.
 - **Classic `evdev` + `sysfs` interlocks (zero-TOCTOU FMVSS 111 Reverse):** Reverse gear sense reads `/sys/class/gpio/Reverse/value` (falling back to a temporary export/unexport of `/sys/class/gpio/gpio43/value`, `DI_VIP_SHIFTR`, so stock `cmu_io`/`vim_app` never sees `-EBUSY`) **three times**: before hashing, after hashing (before burning an attempt), and immediately before `SYS_init_module` (remounting `/tmp/mnt/data_persist` back RW if a late Reverse abort or failed `SYS_init_module` occurs). Escape-hatch polling checks `/tmp/greenlight-escape-hatch`, `/run/greenlight-escape-hatch`, and Linux 2.6+ `EVIOCGKEY` (`0x80604518`, opened `O_NONBLOCK|O_CLOEXEC`) across `/dev/input/event*`. *(Note: during very early stock 3.0.35 boot before `vim_app` spawns a uinput device, the physical Commander Back button is delivered over VIP SPI; carrier hooks running pre-`vim_app` should assert `/tmp/greenlight-escape-hatch` if VIP reports Back held.)*
 - **Lean, auditable dependency graph:** `crates/greenlight-boot` depends **only** on `libc` (pure-Rust FIPS 180-4 SHA-256 and strict TOML schema v1 parser with zero proc-macro or crypto supply-chain bloat).
@@ -70,7 +71,10 @@ Runtime-only proprietary blobs (Bookworm armhf sysroot, TI WL1285Q firmware, NXP
 | Variable | Default | Description |
 |---|---|---|
 | `GREENLIGHT_SYSROOT_DIR` | `<repo>/work/sysroot` | External host root containing `arm-tools/rootfs`, base `initramfs.cpio.gz`, `wl128x-fw5/`, `cmu-bins/lib/firmware/`, `sdma-imx6q.bin`, `regulatory.db*`, and OpenH264 `codec_api.h` |
-| `GREENLIGHT_KEXEC_DIR` | `<repo>/work/kexec` | Directory containing `oc_kexec.c` and `oc_kexec_tramp.S` |
+| `GREENLIGHT_KEXEC_DIR` | `<repo>/work/kexec` | Optional external kexec source dir (`staged` mode uses in-repo `board/mazda-gen1/kexec/{oc_kexec_jump.c,oc_kexec_jump_tramp.S}` automatically; `embedded`/`both` require `oc_kexec.c` + `oc_kexec_tramp.S`) |
+| `GREENLIGHT_KEXEC_MODE` | `staged` | `staged` (~5.1 KiB `oc_kexec_jump.ko`, 64 MiB DDR3 payload ceiling), `embedded` (legacy monolithic `.ko`, hard-gated at `11.86 MiB`), or `both` |
+| `GREENLIGHT_INITRAMFS_COMPRESS` | `gzip` | `gzip` (`initramfs-*.cpio.gz`) or `xz` (`initramfs-*.cpio.xz` using `xz --check=crc32 --arm --lzma2=dict=1MiB -6` + `CONFIG_RD_XZ=y`, saving ~2.5–3 MiB) |
+| `GREENLIGHT_KEXEC_MAX_BYTES` | `12435456` | Hard ceiling (`11.86 MiB`) enforced on monolithic `embedded` `.ko` builds to prevent stock 3.0.35 `vmap allocation failed` |
 | `GREENLIGHT_OUT_DIR` | `<repo>/dist` | Output directory for compiled artifacts (`oc_kexec_greenlight-*.ko`, `zImage-*`, `imx6q-mazda-cmu.dtb`, `initramfs-*.cpio.gz`, `greenlight-overlay.cpio.gz`) |
 | `GREENLIGHT_BLOBS_DIR` | *(unset; checks `GREENLIGHT_OUT_DIR`)* | Optional separate directory holding prebuilt `libopenh264.so.7` and `vpu_fw_imx6q_311.bin` (staged into `GREENLIGHT_OUT_DIR` automatically) |
 | `GREENLIGHT_IMAGE_TAG` | `hw11` | Artifact version tag |
@@ -133,10 +137,10 @@ export GREENLIGHT_OUT_DIR="$PWD/dist"
 ```
 
 On completion, `$GREENLIGHT_OUT_DIR` contains all four SD-card chainload payloads:
-- `oc_kexec_greenlight-<tag>.ko`
+- `oc_kexec_jump-<tag>.ko` (~5.1 KiB, default `GREENLIGHT_KEXEC_MODE=staged`; or `oc_kexec_greenlight-<tag>.ko` under `embedded`/`both`)
 - `zImage-7.3.7-greenlight-<tag>` (plus `zImage-7.3.7-greenlight-<tag>-dtb`)
 - `imx6q-mazda-cmu.dtb`
-- `initramfs-<tag>.cpio.gz`
+- `initramfs-<tag>.cpio.gz` (or `initramfs-<tag>.cpio.xz` when `GREENLIGHT_INITRAMFS_COMPRESS=xz`)
 
 ---
 
@@ -208,9 +212,9 @@ Once Greenlight OS boots cleanly in mainline Linux 7.3.7 (after `greenlightd` re
 | `14` | Skipped: `hold-back` escape hatch asserted | Fall through to stock Mazda Connect (attempt counter NOT decremented) |
 | `15` | Pre-kexec state `fsync`, storage quiesce (`MS_REMOUNT\|MS_RDONLY`), or `SYS_init_module` failed | Fall through to stock Mazda Connect |
 
-> **Reverse GPIO Polarity Note:** On stock Mazda Connect Gen-1 (`74.00.324A NA`, Linux 3.0.35), `/sys/class/gpio/Reverse/value` (`DI_VIP_SHIFTR`, `GPIO2_IO11` / GPIO 43) empirically reads `1` when idle in Park and `0` when Reverse is engaged (active-low). `greenlight-boot` defaults to `--reverse-active-low`; override with `--reverse-active-high` or `--reverse-gpio <PATH>` for alternate boards/harnesses.
+> **Reverse GPIO Polarity Note:** Raw hardware `GPIO43` (`DI_VIP_SHIFTR`, `GPIO2_IO11`) is **active-HIGH** (`0` = Park, `1` = Reverse), while stock Mazda Connect Gen-1 (`74.00.324A NA`, Linux 3.0.35) exports `/sys/class/gpio/Reverse` with `active_low = 1` so `/sys/class/gpio/Reverse/value` reads `1` in Park and `0` in Reverse (`docs/mazda-gen1-hardware.md` §8.2). `greenlight-boot` inspects the sibling sysfs `active_low` file automatically so BOTH `/sys/class/gpio/Reverse/value` (`active_low = 1`) and raw `/sys/class/gpio/gpio43/value` (`active_low = 0`) decode accurately; pass `--reverse-active-low` / `--reverse-active-high` or `--reverse-gpio <PATH>` to override explicitly.
 >
-> **v1 Embedded-Payload `oc_kexec.ko` & `cmdline` Note:** On Mazda Gen-1 v1 builds, `oc_kexec.ko` embeds the appended `zImage+dtb` via `.incbin` and the kernel consumes bootargs from the DTB `chosen/bootargs` node (`board/mazda-gen1/imx6q-mazda-cmu.dts`). `greenlight-boot` validates `cmdline` in `cmu-boot.toml` and passes it in `KexecRequest` for future non-embedded trampolines; `SYS_init_module` currently receives the verified `oc_kexec.ko` bytes plus any explicit `--module-params`.
+> **v1 `kexec_mode` (`staged` vs `embedded`) & `cmdline` Note:** In `kexec_mode = "staged"` (default for `oc_kexec_jump*.ko`), `greenlight-boot` composes the verified `kernel` (`zImage`) + `dtb` (`imx6q-mazda-cmu.dtb`) directly into physical DDR3 `0x38000000` (replacing any stale embedded DTB so `cmu-boot.toml`'s `dtb` entry is authoritative) and passes the ~5.1 KiB `oc_kexec_jump.ko` to `SYS_init_module`. In legacy `kexec_mode = "embedded"`, `oc_kexec.ko` embeds `zImage+dtb` via `.incbin` and is hard-capped at `11.86 MiB` (`12,435,456 B`). In both modes, Linux 7 consumes bootargs from DTB `chosen/bootargs` (`board/mazda-gen1/imx6q-mazda-cmu.dts`), while `greenlight-boot` validates `cmdline` in `cmu-boot.toml` and forwards `--module-params` to `SYS_init_module`.
 
 ---
 
