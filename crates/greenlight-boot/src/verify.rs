@@ -14,7 +14,8 @@ use crate::manifest::{BootManifest, KexecMode, PayloadKind, SafeRelPath};
 use crate::sha256::{Digest, Sha256};
 use crate::stager::{
     MAX_STAGED_JUMP_MODULE_BYTES, MAX_STAGED_PAYLOAD_BYTES, MIN_STAGED_PAYLOAD_BYTES,
-    STOCK_3035_MODULES_CEILING_BYTES, plan_staged_payload,
+    STOCK_3035_MODULES_CEILING_BYTES, StagedPayloadPlan, plan_staged_payload,
+    plan_staged_payload_from_slices,
 };
 use std::ffi::CString;
 use std::fmt;
@@ -477,41 +478,284 @@ pub fn verify_all_streaming(
     })
 }
 
-/// Validate `zImage` + `dtb` staging compatibility in `KexecMode::Staged` before Step 5
-/// (zero `/dev/mem` touches; catches non-ARM-zImage or >64 MiB / <4 KiB combined payload early).
-fn validate_staged_preflight(boot_dir: &Path, manifest: &BootManifest) -> Result<(), VerifyError> {
-    let (mut kfile, _) = open_contained_file(boot_dir, PayloadKind::Kernel, &manifest.kernel)?;
-    let (mut dfile, _) = open_contained_file(boot_dir, PayloadKind::Dtb, &manifest.dtb)?;
-    match plan_staged_payload(&mut kfile, &mut dfile) {
-        Ok(_) => Ok(()),
-        Err(crate::stager::StageError::InvalidSize { payload_bytes, .. }) => {
+fn map_staged_preflight_error(
+    boot_dir: &Path,
+    manifest: &BootManifest,
+    err: crate::stager::StageError,
+) -> VerifyError {
+    match err {
+        crate::stager::StageError::InvalidSize { payload_bytes, .. } => {
             if payload_bytes > MAX_STAGED_PAYLOAD_BYTES as u64 {
-                Err(VerifyError::TooLarge {
+                VerifyError::TooLarge {
                     kind: PayloadKind::Kernel,
                     size: payload_bytes,
                     limit: MAX_STAGED_PAYLOAD_BYTES as u64,
-                })
+                }
             } else {
-                Err(VerifyError::InvalidMagic {
+                VerifyError::InvalidMagic {
                     kind: PayloadKind::Kernel,
                     rel_path: manifest.kernel.as_str().to_string(),
                     expected: "staged zImage+dtb payload >= 4096 bytes",
-                })
+                }
             }
         }
-        Err(crate::stager::StageError::InvalidZimageHeader(_)) => Err(VerifyError::InvalidMagic {
+        crate::stager::StageError::InvalidZimageHeader(_) => VerifyError::InvalidMagic {
             kind: PayloadKind::Kernel,
             rel_path: manifest.kernel.as_str().to_string(),
             expected: "ARM zImage magic (0x016f2818 @ 0x24) required by oc_kexec_jump.ko",
-        }),
-        Err(other) => Err(VerifyError::Io {
+        },
+        other => VerifyError::Io {
             kind: PayloadKind::Kernel,
             path: manifest.kernel.join_under(boot_dir),
             source: format!(
                 "{other} (staged payload must be {MIN_STAGED_PAYLOAD_BYTES}..={MAX_STAGED_PAYLOAD_BYTES} bytes)"
             ),
-        }),
+        },
     }
+}
+
+/// Validate `zImage` + `dtb` staging compatibility in `KexecMode::Staged` before Step 5
+/// (zero `/dev/mem` touches; catches non-ARM-zImage or >64 MiB / <4 KiB combined payload early).
+fn validate_staged_preflight(boot_dir: &Path, manifest: &BootManifest) -> Result<(), VerifyError> {
+    let (mut kfile, _) = open_contained_file(boot_dir, PayloadKind::Kernel, &manifest.kernel)?;
+    let (mut dfile, _) = open_contained_file(boot_dir, PayloadKind::Dtb, &manifest.dtb)?;
+    plan_staged_payload(&mut kfile, &mut dfile)
+        .map(|_| ())
+        .map_err(|err| map_staged_preflight_error(boot_dir, manifest, err))
+}
+
+/// SHA-256-verified in-memory `kernel` + `dtb` buffers prepared for zero-TOCTOU,
+/// single-pass DDR3 staging in `KexecMode::Staged`.
+#[derive(Debug, Clone)]
+pub struct StagedBootBuffers {
+    pub kernel_bytes: Vec<u8>,
+    pub dtb_bytes: Vec<u8>,
+    pub plan: StagedPayloadPlan,
+}
+
+/// Result of [`verify_and_load_boot_payloads`] for live `execute_boot()`.
+#[derive(Debug)]
+pub struct VerifiedBootPayloads {
+    /// Payloads cryptographically verified with SHA-256 during this boot.
+    pub report: VerificationReport,
+    /// Exact verified bytes of `oc_kexec*.ko` (zero-TOCTOU).
+    pub module_bytes: Vec<u8>,
+    /// Pre-verified RAM buffers for `KexecMode::Staged` when fallible `try_reserve_exact`
+    /// succeeded (`None` in `KexecMode::Embedded` or on low-memory streaming fallback).
+    pub staged_buffers: Option<StagedBootBuffers>,
+    /// Contained canonical path of `manifest.initramfs` (verified via `openat(O_NOFOLLOW)`).
+    pub initramfs_path: PathBuf,
+}
+
+/// Verify and load payloads for live `execute_boot()`:
+/// - In `KexecMode::Embedded`: verifies all 4 payloads identically to [`verify_and_load_kexec`].
+/// - In `KexecMode::Staged`:
+///   - Verifies `kexec_module`, `kernel`, and `dtb` in a SINGLE pass into fallibly-reserved
+///     RAM buffers (eliminating redundant SD re-reads, duplicate SHA-256 passes, and any
+///     Step 4 -> Step 6a TOCTOU window; falls back cleanly to streaming if RAM allocation fails).
+///   - Validates `initramfs` containment/non-empty regular-file bounds via `openat(O_NOFOLLOW)`
+///     without hashing its contents, because `oc_kexec_jump.ko` executes only the staged
+///     `zImage || dtb` (where initramfs is embedded in `zImage` via `CONFIG_INITRAMFS_SOURCE`).
+///     `greenlight-boot verify` and `dry-run` continue to SHA-256-verify all 4 payloads.
+pub fn verify_and_load_boot_payloads(
+    boot_dir: &Path,
+    manifest: &BootManifest,
+) -> Result<VerifiedBootPayloads, VerifyError> {
+    if manifest.kexec_mode == KexecMode::Embedded {
+        let (report, module_bytes) = verify_and_load_kexec(boot_dir, manifest)?;
+        let initramfs_path = report
+            .payloads
+            .iter()
+            .find(|p| p.kind == PayloadKind::Initramfs)
+            .expect("Embedded report always includes Initramfs")
+            .resolved_path
+            .clone();
+        return Ok(VerifiedBootPayloads {
+            report,
+            module_bytes,
+            staged_buffers: None,
+            initramfs_path,
+        });
+    }
+
+    let mut verified = Vec::with_capacity(3);
+    let mut total_bytes = 0u64;
+    let mut kexec_bytes: Option<Vec<u8>> = None;
+    let mut kernel_bytes: Option<Vec<u8>> = None;
+    let mut dtb_bytes: Option<Vec<u8>> = None;
+    let mut initramfs_path: Option<PathBuf> = None;
+
+    for (kind, rel, expected) in manifest.payloads() {
+        let limit = max_bytes_for_manifest_payload(kind, manifest.kexec_mode);
+        let (file, resolved) = open_contained_file(boot_dir, kind, rel)?;
+        let meta = file.metadata().map_err(|e| VerifyError::Io {
+            kind,
+            path: resolved.clone(),
+            source: e.to_string(),
+        })?;
+        if meta.len() == 0 {
+            return Err(VerifyError::EmptyPayload {
+                kind,
+                rel_path: rel.as_str().to_string(),
+            });
+        }
+        if meta.len() > limit {
+            return Err(VerifyError::TooLarge {
+                kind,
+                size: meta.len(),
+                limit,
+            });
+        }
+
+        if kind == PayloadKind::Initramfs {
+            // Staged `oc_kexec_jump.ko` boots self-contained `zImage || dtb` directly from
+            // DDR3 0x38000000 and never reads `manifest.initramfs`. Containment + non-empty
+            // regular-file bounds are verified above without paying ~11 MiB of redundant I/O.
+            initramfs_path = Some(resolved);
+            continue;
+        }
+
+        let want_in_ram = match kind {
+            PayloadKind::KexecModule => true,
+            PayloadKind::Kernel => true,
+            PayloadKind::Dtb => kernel_bytes.is_some(),
+            PayloadKind::Initramfs => false,
+        };
+
+        let mut loaded_buf: Option<Vec<u8>> = None;
+        if want_in_ram {
+            let cap = usize::try_from(meta.len()).map_err(|_| VerifyError::TooLarge {
+                kind,
+                size: meta.len(),
+                limit,
+            })?;
+            let mut buf = Vec::new();
+            match buf.try_reserve_exact(cap) {
+                Ok(()) => loaded_buf = Some(buf),
+                Err(e) if kind == PayloadKind::KexecModule => {
+                    return Err(VerifyError::Io {
+                        kind,
+                        path: resolved.clone(),
+                        source: format!("fallible allocation of {cap} bytes failed: {e}"),
+                    });
+                }
+                Err(_) => {
+                    // Graceful low-memory fallback: stream-verify kernel/dtb and stage from file.
+                    kernel_bytes = None;
+                }
+            }
+        }
+
+        let (actual, size_bytes) = if let Some(mut buf) = loaded_buf {
+            file.take(limit + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| VerifyError::Io {
+                    kind,
+                    path: resolved.clone(),
+                    source: e.to_string(),
+                })?;
+            if buf.is_empty() {
+                return Err(VerifyError::EmptyPayload {
+                    kind,
+                    rel_path: rel.as_str().to_string(),
+                });
+            }
+            if buf.len() as u64 > limit {
+                return Err(VerifyError::TooLarge {
+                    kind,
+                    size: buf.len() as u64,
+                    limit,
+                });
+            }
+            let digest = Sha256::hash_bytes(&buf);
+            let len = buf.len() as u64;
+            if !digest.ct_eq(&expected) {
+                return Err(VerifyError::HashMismatch {
+                    kind,
+                    rel_path: rel.as_str().to_string(),
+                    expected,
+                    actual: digest,
+                });
+            }
+            validate_payload_magic(kind, rel, &buf)?;
+            match kind {
+                PayloadKind::KexecModule => kexec_bytes = Some(buf),
+                PayloadKind::Kernel => kernel_bytes = Some(buf),
+                PayloadKind::Dtb => dtb_bytes = Some(buf),
+                PayloadKind::Initramfs => unreachable!(),
+            }
+            (digest, len)
+        } else {
+            let mut bounded = file.take(limit + 1);
+            let (digest, len, header, header_len) =
+                hash_reader_with_header(&mut bounded).map_err(|e| VerifyError::Io {
+                    kind,
+                    path: resolved.clone(),
+                    source: e.to_string(),
+                })?;
+            if len == 0 {
+                return Err(VerifyError::EmptyPayload {
+                    kind,
+                    rel_path: rel.as_str().to_string(),
+                });
+            }
+            if len > limit {
+                return Err(VerifyError::TooLarge {
+                    kind,
+                    size: len,
+                    limit,
+                });
+            }
+            if !digest.ct_eq(&expected) {
+                return Err(VerifyError::HashMismatch {
+                    kind,
+                    rel_path: rel.as_str().to_string(),
+                    expected,
+                    actual: digest,
+                });
+            }
+            validate_payload_magic(kind, rel, &header[..header_len])?;
+            (digest, len)
+        };
+
+        total_bytes = total_bytes.saturating_add(size_bytes);
+        verified.push(VerifiedPayload {
+            kind,
+            rel_path: rel.clone(),
+            resolved_path: resolved,
+            size_bytes,
+            sha256: actual,
+        });
+    }
+
+    let module_bytes = kexec_bytes.expect("PayloadKind::KexecModule is always verified");
+    let initramfs_path = initramfs_path.expect("PayloadKind::Initramfs path is always checked");
+
+    let staged_buffers = match (kernel_bytes, dtb_bytes) {
+        (Some(kb), Some(db)) => {
+            let plan = plan_staged_payload_from_slices(&kb, &db)
+                .map_err(|err| map_staged_preflight_error(boot_dir, manifest, err))?;
+            Some(StagedBootBuffers {
+                kernel_bytes: kb,
+                dtb_bytes: db,
+                plan,
+            })
+        }
+        _ => {
+            validate_staged_preflight(boot_dir, manifest)?;
+            None
+        }
+    };
+
+    Ok(VerifiedBootPayloads {
+        report: VerificationReport {
+            payloads: verified,
+            total_bytes,
+        },
+        module_bytes,
+        staged_buffers,
+        initramfs_path,
+    })
 }
 
 /// Verify all 4 payloads AND return the exact verified `kexec_module` byte buffer.

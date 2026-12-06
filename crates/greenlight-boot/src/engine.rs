@@ -15,7 +15,7 @@
 //! structured diagnostic and deterministic exit code.
 
 use crate::manifest::{BootManifest, EscapeHatch, KexecMode, ManifestError, PayloadKind};
-use crate::platform::{ChainloadPlatform, KexecRequest, StageRequest};
+use crate::platform::{ChainloadPlatform, KexecRequest, PreloadedStagePayload, StageRequest};
 use crate::stager::StagedSummary;
 use crate::state::{self, BootState, StateError};
 use crate::verify::{self, VerificationReport, VerifyError};
@@ -268,8 +268,10 @@ pub fn execute_boot(
         }
     };
 
-    // 4. Verify SHA-256 of all 4 payloads (zero-TOCTOU for kexec_module, streaming for rest).
-    let (report, module_bytes) = match verify::verify_and_load_kexec(boot_dir, &manifest) {
+    // 4. Verify SHA-256 of active payloads (zero-TOCTOU in-memory for `kexec_module`, and in
+    //    `KexecMode::Staged` single-pass RAM-verified `kernel`+`dtb` while skipping unused
+    //    `initramfs` hashing because `oc_kexec_jump.ko` boots self-contained `zImage || dtb`).
+    let loaded = match verify::verify_and_load_boot_payloads(boot_dir, &manifest) {
         Ok(v) => v,
         Err(e) => {
             return BootOutcome::FallthroughToStock {
@@ -277,6 +279,10 @@ pub fn execute_boot(
             };
         }
     };
+    let report = loaded.report;
+    let module_bytes = loaded.module_bytes;
+    let staged_buffers = loaded.staged_buffers;
+    let initramfs_path = loaded.initramfs_path;
 
     // 4b. Re-check Reverse + Escape Hatch AFTER multi-second payload hashing and BEFORE
     //     burning an anti-bootloop attempt (closes FMVSS 111 Reverse TOCTOU race!).
@@ -298,8 +304,8 @@ pub fn execute_boot(
         };
     }
 
-    // 6a. Decoupled `oc_kexec_jump.ko` mode: stream verified `zImage || dtb` into physical
-    //     DDR3 0x38000000 with readback FNV-1a + SHA-256 verification and publish GLKX header.
+    // 6a. Decoupled `oc_kexec_jump.ko` mode: stage verified `zImage || dtb` into physical
+    //     DDR3 0x38000000 with bulk readback FNV-1a + bit-exact verify and publish GLKX header.
     let staged_summary = if manifest.kexec_mode == KexecMode::Staged {
         let stage_req = StageRequest {
             boot_dir,
@@ -307,6 +313,11 @@ pub fn execute_boot(
             kernel_sha256: manifest.sha256.kernel,
             dtb_rel: &manifest.dtb,
             dtb_sha256: manifest.sha256.dtb,
+            preloaded: staged_buffers.as_ref().map(|b| PreloadedStagePayload {
+                kernel_bytes: &b.kernel_bytes,
+                dtb_bytes: &b.dtb_bytes,
+                plan: b.plan,
+            }),
         };
         match platform.stage_kernel_to_ram(&stage_req) {
             Ok(summary) => Some(summary),
@@ -353,14 +364,13 @@ pub fn execute_boot(
     let module_path = payload_path(&report, PayloadKind::KexecModule);
     let kernel_path = payload_path(&report, PayloadKind::Kernel);
     let dtb_path = payload_path(&report, PayloadKind::Dtb);
-    let initramfs_path = payload_path(&report, PayloadKind::Initramfs);
 
     let req = KexecRequest {
         module_bytes: &module_bytes,
         module_path,
         kernel_path,
         dtb_path,
-        initramfs_path,
+        initramfs_path: initramfs_path.as_path(),
         cmdline: manifest.cmdline.as_deref(),
         module_params,
     };

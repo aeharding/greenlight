@@ -28,15 +28,16 @@ pub use pack::{
 };
 pub use platform::{
     ChainloadPlatform, KexecRequest, MockPlatform, PlatformConfig, PlatformError, PlatformEvent,
-    StageRequest,
+    PreloadedStagePayload, StageRequest,
 };
 pub use sha256::{Digest, DigestParseError, Sha256};
 pub use stager::{
     Fnv1a32Words, GLKX_MAGIC, MAX_STAGED_JUMP_MODULE_BYTES, MAX_STAGED_PAYLOAD_BYTES,
     MIN_STAGED_PAYLOAD_BYTES, MockStagingRegion, PHYS_STAGING, PHYS_TRAMP,
     STOCK_3035_MODULES_CEILING_BYTES, StageError, StagedPayloadPlan, StagedSummary, StagingRegion,
-    ZIMAGE_MAGIC, clear_handoff_header, plan_staged_payload, stage_boot_dir_into_region,
-    stage_verified_files_into_region,
+    ZIMAGE_MAGIC, clear_handoff_header, plan_staged_payload, plan_staged_payload_from_slices,
+    stage_boot_dir_into_region, stage_verified_files_into_region,
+    stage_verified_slices_into_region,
 };
 pub use state::{
     AttemptPlan, BootState, BootStatus, DEFAULT_STATE_FILENAME, StateError, clear_skip_once,
@@ -45,7 +46,8 @@ pub use state::{
 };
 pub use verify::{
     MAX_DTB_BYTES, MAX_INITRAMFS_BYTES, MAX_KERNEL_BYTES, MAX_KEXEC_MODULE_BYTES,
-    VerificationReport, VerifiedPayload, VerifyError, max_bytes_for_manifest_payload,
-    max_bytes_for_payload, open_contained_file, resolve_contained_file, verify_all_streaming,
+    StagedBootBuffers, VerificationReport, VerifiedBootPayloads, VerifiedPayload, VerifyError,
+    max_bytes_for_manifest_payload, max_bytes_for_payload, open_contained_file,
+    resolve_contained_file, verify_all_streaming, verify_and_load_boot_payloads,
     verify_and_load_kexec,
 };

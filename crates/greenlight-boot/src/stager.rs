@@ -73,6 +73,8 @@ pub const FNV1A_OFFSET_BASIS: u32 = 2_166_136_261;
 pub const FNV1A_PRIME: u32 = 16_777_619;
 
 const STREAM_BUF_LEN: usize = 64 * 1024;
+/// Bulk word chunk size (16,384 `u32` words = 64 KiB) for `/dev/mem` burst transfers.
+const BULK_WORDS_LEN: usize = STREAM_BUF_LEN / 4;
 
 /// Word-wise (`u32`) FNV-1a checksum matching `oc_kexec_jump.c` bit-for-bit.
 #[derive(Debug, Clone, Copy)]
@@ -212,6 +214,23 @@ pub trait StagingRegion {
     fn len_words(&self) -> usize;
     fn read_word(&self, word_idx: usize) -> u32;
     fn write_word(&mut self, word_idx: usize, val: u32);
+
+    /// Bulk-read `dst.len()` contiguous 32-bit words starting at `start_word`.
+    /// Platform implementations override this with aligned burst transfers (`ldmia` on ARMv7).
+    fn read_words(&self, start_word: usize, dst: &mut [u32]) {
+        for (i, slot) in dst.iter_mut().enumerate() {
+            *slot = self.read_word(start_word + i);
+        }
+    }
+
+    /// Bulk-write `src.len()` contiguous 32-bit words starting at `start_word`.
+    /// Platform implementations override this with aligned burst transfers (`stmia` on ARMv7).
+    fn write_words(&mut self, start_word: usize, src: &[u32]) {
+        for (i, &val) in src.iter().enumerate() {
+            self.write_word(start_word + i, val);
+        }
+    }
+
     fn memory_barrier(&self) {
         fence(Ordering::SeqCst);
     }
@@ -273,6 +292,26 @@ impl StagingRegion for MockStagingRegion {
 
     fn write_word(&mut self, word_idx: usize, val: u32) {
         self.words[word_idx] = val;
+    }
+
+    fn read_words(&self, start_word: usize, dst: &mut [u32]) {
+        let end = start_word
+            .checked_add(dst.len())
+            .expect("MockStagingRegion read range overflow");
+        dst.copy_from_slice(&self.words[start_word..end]);
+        if let Some(flip_rel) = self.inject_readback_flip_payload_word {
+            let flip_abs = STAGING_WORD_OFF + flip_rel;
+            if flip_abs >= start_word && flip_abs < end {
+                dst[flip_abs - start_word] ^= 0x0000_0001;
+            }
+        }
+    }
+
+    fn write_words(&mut self, start_word: usize, src: &[u32]) {
+        let end = start_word
+            .checked_add(src.len())
+            .expect("MockStagingRegion write range overflow");
+        self.words[start_word..end].copy_from_slice(src);
     }
 }
 
@@ -452,12 +491,361 @@ pub fn plan_staged_payload(
     })
 }
 
-/// Incremental LE `u32` word packer that writes streamed bytes directly into `region[STAGING_WORD_OFF..]`.
+/// Compute the exact DDR3 staging plan directly from in-memory `kernel` and `dtb` slices
+/// (already opened via `openat(O_NOFOLLOW)` and SHA-256-verified in RAM).
+pub fn plan_staged_payload_from_slices(
+    kernel: &[u8],
+    dtb: &[u8],
+) -> Result<StagedPayloadPlan, StageError> {
+    let kernel_len_u64 = kernel.len() as u64;
+    let dtb_len_u64 = dtb.len() as u64;
+
+    if kernel_len_u64 < 48 {
+        return Err(StageError::InvalidZimageHeader(format!(
+            "kernel too small ({kernel_len_u64} bytes; need >= 48 for ARM zImage header)"
+        )));
+    }
+    if kernel_len_u64 > MAX_KERNEL_BYTES {
+        return Err(StageError::InvalidSize {
+            payload_bytes: kernel_len_u64,
+            min: MIN_STAGED_PAYLOAD_BYTES,
+            max: MAX_KERNEL_BYTES as usize,
+        });
+    }
+    if dtb_len_u64 < 4 {
+        return Err(StageError::InvalidZimageHeader(format!(
+            "dtb too small ({dtb_len_u64} bytes)"
+        )));
+    }
+    if dtb_len_u64 > MAX_DTB_BYTES {
+        return Err(StageError::InvalidSize {
+            payload_bytes: dtb_len_u64,
+            min: 4,
+            max: MAX_DTB_BYTES as usize,
+        });
+    }
+    if dtb[..4] != FDT_MAGIC {
+        return Err(StageError::InvalidZimageHeader(
+            "dtb missing FDT magic 0xd00dfeed".to_string(),
+        ));
+    }
+    if kernel[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4] != ARM_ZIMAGE_MAGIC_LE {
+        return Err(StageError::InvalidZimageHeader(
+            "decoupled oc_kexec_jump.ko requires ARM zImage magic 0x016f2818 at offset 0x24"
+                .to_string(),
+        ));
+    }
+
+    let z_start = u32::from_le_bytes(kernel[0x28..0x2c].try_into().unwrap());
+    let z_end = u32::from_le_bytes(kernel[0x2c..0x30].try_into().unwrap());
+    let mut kernel_staged_len = kernel.len();
+    let mut replaced_embedded_dtb = false;
+
+    if z_end > z_start {
+        let zsz = (z_end - z_start) as usize;
+        if zsz >= 48 && zsz < kernel.len() && kernel.len() - zsz >= 4 && kernel[zsz..zsz + 4] == FDT_MAGIC {
+            kernel_staged_len = zsz;
+            replaced_embedded_dtb = true;
+        }
+    }
+
+    finalize_staged_plan(kernel.len(), kernel_staged_len, replaced_embedded_dtb, dtb.len())
+}
+
+fn finalize_staged_plan(
+    kernel_file_len: usize,
+    kernel_staged_len: usize,
+    replaced_embedded_dtb: bool,
+    dtb_len: usize,
+) -> Result<StagedPayloadPlan, StageError> {
+    let payload_bytes_u64 = (kernel_staged_len as u64).saturating_add(dtb_len as u64);
+    if payload_bytes_u64 < MIN_STAGED_PAYLOAD_BYTES as u64
+        || payload_bytes_u64 > MAX_STAGED_PAYLOAD_BYTES as u64
+    {
+        return Err(StageError::InvalidSize {
+            payload_bytes: payload_bytes_u64,
+            min: MIN_STAGED_PAYLOAD_BYTES,
+            max: MAX_STAGED_PAYLOAD_BYTES,
+        });
+    }
+
+    let payload_bytes = kernel_staged_len
+        .checked_add(dtb_len)
+        .ok_or(StageError::InvalidSize {
+            payload_bytes: payload_bytes_u64,
+            min: MIN_STAGED_PAYLOAD_BYTES,
+            max: MAX_STAGED_PAYLOAD_BYTES,
+        })?;
+    let payload_aligned_bytes =
+        align_up_32(payload_bytes).ok_or(StageError::InvalidSize {
+            payload_bytes: payload_bytes_u64,
+            min: MIN_STAGED_PAYLOAD_BYTES,
+            max: MAX_STAGED_PAYLOAD_BYTES,
+        })?;
+    let map_bytes =
+        required_map_bytes(payload_bytes).ok_or(StageError::InvalidSize {
+            payload_bytes: payload_bytes_u64,
+            min: MIN_STAGED_PAYLOAD_BYTES,
+            max: MAX_STAGED_PAYLOAD_BYTES,
+        })?;
+
+    Ok(StagedPayloadPlan {
+        kernel_staged_len,
+        kernel_file_len,
+        replaced_embedded_dtb,
+        dtb_len,
+        payload_bytes,
+        payload_aligned_bytes,
+        map_bytes,
+    })
+}
+
+/// Deterministic LE `u32` word generator for `kernel_staged || dtb || zero_pad` (zero allocations).
+struct StagedWordCursor<'a> {
+    kernel_staged: &'a [u8],
+    dtb: &'a [u8],
+    byte_off: usize,
+    payload_bytes: usize,
+    total_aligned_bytes: usize,
+}
+
+impl<'a> StagedWordCursor<'a> {
+    fn new(kernel_staged: &'a [u8], dtb: &'a [u8], total_aligned_bytes: usize) -> Self {
+        Self {
+            kernel_staged,
+            dtb,
+            byte_off: 0,
+            payload_bytes: kernel_staged.len() + dtb.len(),
+            total_aligned_bytes,
+        }
+    }
+
+    #[inline]
+    fn byte_at(&self, off: usize) -> u8 {
+        if off < self.kernel_staged.len() {
+            self.kernel_staged[off]
+        } else if off < self.payload_bytes {
+            self.dtb[off - self.kernel_staged.len()]
+        } else {
+            0
+        }
+    }
+
+    /// Fill up to `dst.len()` LE `u32` words from the virtual `kernel_staged || dtb || 0` stream.
+    fn fill_words(&mut self, dst: &mut [u32]) -> usize {
+        let mut produced = 0usize;
+        while produced < dst.len() && self.byte_off < self.total_aligned_bytes {
+            let klen = self.kernel_staged.len();
+            if self.byte_off + 4 <= klen {
+                // Fast bulk slice inside `kernel_staged`
+                let avail_words = (klen - self.byte_off) / 4;
+                let take = avail_words.min(dst.len() - produced);
+                let slice = &self.kernel_staged[self.byte_off..self.byte_off + take * 4];
+                for (slot, chunk) in dst[produced..produced + take]
+                    .iter_mut()
+                    .zip(slice.as_chunks::<4>().0)
+                {
+                    *slot = u32::from_le_bytes(*chunk);
+                }
+                self.byte_off += take * 4;
+                produced += take;
+            } else if self.byte_off >= klen && self.byte_off + 4 <= self.payload_bytes {
+                // Fast bulk slice inside `dtb`
+                let dtb_off = self.byte_off - klen;
+                let avail_words = (self.payload_bytes - self.byte_off) / 4;
+                let take = avail_words.min(dst.len() - produced);
+                let slice = &self.dtb[dtb_off..dtb_off + take * 4];
+                for (slot, chunk) in dst[produced..produced + take]
+                    .iter_mut()
+                    .zip(slice.as_chunks::<4>().0)
+                {
+                    *slot = u32::from_le_bytes(*chunk);
+                }
+                self.byte_off += take * 4;
+                produced += take;
+            } else if self.byte_off >= self.payload_bytes {
+                // Trailing 32-byte alignment zero-padding
+                let avail_words = (self.total_aligned_bytes - self.byte_off) / 4;
+                let take = avail_words.min(dst.len() - produced);
+                dst[produced..produced + take].fill(0);
+                self.byte_off += take * 4;
+                produced += take;
+            } else {
+                // Boundary word straddling `kernel_staged -> dtb` or `payload -> zero_pad`
+                let off = self.byte_off;
+                let b = [
+                    self.byte_at(off),
+                    self.byte_at(off + 1),
+                    self.byte_at(off + 2),
+                    self.byte_at(off + 3),
+                ];
+                dst[produced] = u32::from_le_bytes(b);
+                self.byte_off += 4;
+                produced += 1;
+            }
+        }
+        produced
+    }
+}
+
+/// Stage SHA-256-verified in-memory `kernel` and `dtb` slices into `region` using bulk
+/// burst transfers (`write_words`/`read_words`), verifying FNV-1a + ARM `zImage` magic +
+/// bit-for-bit DDR3 readback equivalence against the verified RAM buffers before publishing
+/// the `"GLKX"` header at `0x37ff1000`.
+///
+/// Precondition: caller has already verified `SHA-256(kernel)` and `SHA-256(dtb)` against
+/// `cmu-boot.toml`. Bit-exact readback equality against those verified RAM buffers guarantees
+/// `SHA-256(DDR3)` equals the manifest digest with zero redundant SD reads or extra SHA-256 passes.
+///
+/// Guarantees `hdr[0]` is zeroed on entry and on ANY error path.
+pub fn stage_verified_slices_into_region(
+    kernel: &[u8],
+    dtb: &[u8],
+    plan: &StagedPayloadPlan,
+    region: &mut dyn StagingRegion,
+) -> Result<StagedSummary, StageError> {
+    if kernel.len() != plan.kernel_file_len
+        || dtb.len() != plan.dtb_len
+        || plan.kernel_staged_len < 48
+        || plan.kernel_staged_len > kernel.len()
+        || plan.kernel_staged_len.checked_add(dtb.len()) != Some(plan.payload_bytes)
+        || plan.payload_bytes < MIN_STAGED_PAYLOAD_BYTES
+        || plan.payload_bytes > MAX_STAGED_PAYLOAD_BYTES
+        || align_up_32(plan.payload_bytes) != Some(plan.payload_aligned_bytes)
+    {
+        clear_handoff_header(region);
+        return Err(StageError::IntegrityMismatch(
+            "staged payload plan does not match verified kernel/dtb buffers".to_string(),
+        ));
+    }
+    if kernel[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4] != ARM_ZIMAGE_MAGIC_LE {
+        clear_handoff_header(region);
+        return Err(StageError::InvalidZimageHeader(
+            "verified kernel slice missing ARM zImage magic 0x016f2818 at offset 0x24".to_string(),
+        ));
+    }
+    if dtb.len() < 4 || dtb[..4] != FDT_MAGIC {
+        clear_handoff_header(region);
+        return Err(StageError::InvalidZimageHeader(
+            "verified dtb slice missing FDT magic 0xd00dfeed".to_string(),
+        ));
+    }
+
+    let pay_words = plan.payload_aligned_bytes / 4;
+    let needed_words = STAGING_WORD_OFF + pay_words;
+    if region.len_words() < needed_words {
+        clear_handoff_header(region);
+        return Err(StageError::RegionTooSmall {
+            needed_words,
+            available_words: region.len_words(),
+        });
+    }
+
+    // 1. Invalidate handoff header BEFORE touching staging words.
+    clear_handoff_header(region);
+
+    let res = stage_slices_inner(&kernel[..plan.kernel_staged_len], dtb, plan, region);
+    if res.is_err() {
+        clear_handoff_header(region);
+    }
+    res
+}
+
+fn stage_slices_inner(
+    kernel_staged: &[u8],
+    dtb: &[u8],
+    plan: &StagedPayloadPlan,
+    region: &mut dyn StagingRegion,
+) -> Result<StagedSummary, StageError> {
+    let pay_words = plan.payload_aligned_bytes / 4;
+    let mut tx_chunk = vec![0u32; BULK_WORDS_LEN.min(pay_words.max(1))];
+    let mut rx_chunk = vec![0u32; tx_chunk.len()];
+
+    // 1. Bulk-write staged payload into DDR3 while computing word-wise FNV-1a.
+    let mut fnv_write = Fnv1a32Words::new();
+    let mut tx_cursor = StagedWordCursor::new(kernel_staged, dtb, plan.payload_aligned_bytes);
+    let mut word_off = 0usize;
+    while word_off < pay_words {
+        let n = tx_cursor.fill_words(&mut tx_chunk);
+        debug_assert!(n > 0);
+        for &w in &tx_chunk[..n] {
+            fnv_write.update_word(w);
+        }
+        region.write_words(STAGING_WORD_OFF + word_off, &tx_chunk[..n]);
+        word_off += n;
+    }
+    let fnv_write = fnv_write.finalize();
+
+    region.memory_barrier();
+
+    // 2. Full DDR3 bulk readback: ARM zImage magic + FNV-1a + bit-exact compare vs RAM!
+    let rb_zmagic = region.read_word(STAGING_WORD_OFF + ZIMAGE_MAGIC_WORD_IDX);
+    if rb_zmagic != ZIMAGE_MAGIC {
+        return Err(StageError::InvalidZimageHeader(format!(
+            "DDR3 readback zImage magic mismatch: got 0x{rb_zmagic:08x}, expected 0x{ZIMAGE_MAGIC:08x}"
+        )));
+    }
+
+    let mut fnv_rb = Fnv1a32Words::new();
+    let mut exp_cursor = StagedWordCursor::new(kernel_staged, dtb, plan.payload_aligned_bytes);
+    let mut first_mismatch_word: Option<usize> = None;
+    let mut rb_off = 0usize;
+    while rb_off < pay_words {
+        let n = exp_cursor.fill_words(&mut tx_chunk);
+        debug_assert!(n > 0);
+        let rx_slice = &mut rx_chunk[..n];
+        region.read_words(STAGING_WORD_OFF + rb_off, rx_slice);
+        for &w in rx_slice.iter() {
+            fnv_rb.update_word(w);
+        }
+        if first_mismatch_word.is_none() && rx_slice != &tx_chunk[..n] {
+            for (idx, (&got, &exp)) in rx_slice.iter().zip(tx_chunk[..n].iter()).enumerate() {
+                if got != exp {
+                    first_mismatch_word = Some(rb_off + idx);
+                    break;
+                }
+            }
+        }
+        rb_off += n;
+    }
+
+    let fnv_rb_final = fnv_rb.finalize();
+    if fnv_rb_final != fnv_write {
+        return Err(StageError::ReadbackMismatch {
+            expected_fnv1a: fnv_write,
+            actual_fnv1a: fnv_rb_final,
+        });
+    }
+    if let Some(bad_word) = first_mismatch_word {
+        return Err(StageError::IntegrityMismatch(format!(
+            "DDR3 readback bit mismatch at payload word {bad_word} (caught by bit-exact compare)"
+        )));
+    }
+
+    // 3. Publish handoff header at 0x37ff1000 (GLKX_MAGIC MUST be written LAST after barrier!).
+    region.write_word(HDR_WORD_OFF + 1, plan.payload_bytes as u32);
+    region.write_word(HDR_WORD_OFF + 2, fnv_write);
+    region.write_word(HDR_WORD_OFF + 3, ZIMAGE_MAGIC);
+    region.memory_barrier();
+    region.write_word(HDR_WORD_OFF, GLKX_MAGIC);
+    region.memory_barrier();
+
+    Ok(StagedSummary {
+        phys_addr: PHYS_STAGING,
+        payload_bytes: plan.payload_bytes,
+        payload_aligned_bytes: plan.payload_aligned_bytes,
+        fnv1a: fnv_write,
+        replaced_embedded_dtb: plan.replaced_embedded_dtb,
+    })
+}
+
+/// Incremental LE `u32` word packer that writes streamed bytes in bulk chunks into `region[STAGING_WORD_OFF..]`.
 struct RegionWordWriter<'a> {
     region: &'a mut dyn StagingRegion,
     word_idx: usize,
     pending: [u8; 4],
     pending_len: usize,
+    batch: Vec<u32>,
     fnv: Fnv1a32Words,
     bytes_written: usize,
 }
@@ -469,8 +857,19 @@ impl<'a> RegionWordWriter<'a> {
             word_idx: 0,
             pending: [0u8; 4],
             pending_len: 0,
+            batch: Vec::with_capacity(BULK_WORDS_LEN),
             fnv: Fnv1a32Words::new(),
             bytes_written: 0,
+        }
+    }
+
+    fn flush_batch(&mut self) {
+        if !self.batch.is_empty() {
+            let n = self.batch.len();
+            self.region
+                .write_words(STAGING_WORD_OFF + self.word_idx, &self.batch);
+            self.word_idx += n;
+            self.batch.clear();
         }
     }
 
@@ -508,17 +907,20 @@ impl<'a> RegionWordWriter<'a> {
             self.pending_len = 0;
         }
         let total_words = pay_aligned_bytes / 4;
-        while self.word_idx < total_words {
+        while self.word_idx + self.batch.len() < total_words {
             self.emit_word(0);
         }
+        self.flush_batch();
         (self.fnv.finalize(), self.bytes_written)
     }
 
     #[inline]
     fn emit_word(&mut self, w: u32) {
-        self.region.write_word(STAGING_WORD_OFF + self.word_idx, w);
         self.fnv.update_word(w);
-        self.word_idx += 1;
+        self.batch.push(w);
+        if self.batch.len() == BULK_WORDS_LEN {
+            self.flush_batch();
+        }
     }
 }
 
@@ -680,62 +1082,69 @@ fn stage_inner(
     let mut fnv_rb = Fnv1a32Words::new();
     let mut sha_rb_kernel = Sha256::new();
     let mut sha_rb_dtb = Sha256::new();
+    let mut rb_words = vec![0u32; BULK_WORDS_LEN.min(pay_words.max(1))];
     let mut k_chunk = [0u8; 4096];
     let mut k_chunk_len = 0usize;
     let mut d_chunk = [0u8; 4096];
     let mut d_chunk_len = 0usize;
 
-    for i in 0..pay_words {
-        let w = region.read_word(STAGING_WORD_OFF + i);
-        fnv_rb.update_word(w);
+    let mut word_base = 0usize;
+    while word_base < pay_words {
+        let take = (pay_words - word_base).min(rb_words.len());
+        region.read_words(STAGING_WORD_OFF + word_base, &mut rb_words[..take]);
+        for (rel, &w) in rb_words[..take].iter().enumerate() {
+            let i = word_base + rel;
+            fnv_rb.update_word(w);
 
-        let bytes = w.to_le_bytes();
-        let base_off = i * 4;
-        if base_off + 4 <= plan.kernel_staged_len {
-            k_chunk[k_chunk_len..k_chunk_len + 4].copy_from_slice(&bytes);
-            k_chunk_len += 4;
-            if k_chunk_len == k_chunk.len() {
-                sha_rb_kernel.update(&k_chunk);
-                k_chunk_len = 0;
-            }
-        } else if base_off >= plan.kernel_staged_len && base_off + 4 <= plan.payload_bytes {
-            d_chunk[d_chunk_len..d_chunk_len + 4].copy_from_slice(&bytes);
-            d_chunk_len += 4;
-            if d_chunk_len == d_chunk.len() {
-                sha_rb_dtb.update(&d_chunk);
-                d_chunk_len = 0;
-            }
-        } else if base_off >= plan.payload_bytes {
-            if w != 0 {
-                return Err(StageError::ReadbackMismatch {
-                    expected_fnv1a: fnv_write,
-                    actual_fnv1a: fnv_rb.finalize(),
-                });
-            }
-        } else {
-            // Boundary word crossing `kernel_staged_len` or `payload_bytes`.
-            if k_chunk_len > 0 {
-                sha_rb_kernel.update(&k_chunk[..k_chunk_len]);
-                k_chunk_len = 0;
-            }
-            if d_chunk_len > 0 {
-                sha_rb_dtb.update(&d_chunk[..d_chunk_len]);
-                d_chunk_len = 0;
-            }
-            for (j, &b) in bytes.iter().enumerate() {
-                let off = base_off + j;
-                if off < plan.kernel_staged_len {
-                    sha_rb_kernel.update(&[b]);
-                } else if off < plan.payload_bytes {
-                    sha_rb_dtb.update(&[b]);
-                } else if b != 0 {
+            let bytes = w.to_le_bytes();
+            let base_off = i * 4;
+            if base_off + 4 <= plan.kernel_staged_len {
+                k_chunk[k_chunk_len..k_chunk_len + 4].copy_from_slice(&bytes);
+                k_chunk_len += 4;
+                if k_chunk_len == k_chunk.len() {
+                    sha_rb_kernel.update(&k_chunk);
+                    k_chunk_len = 0;
+                }
+            } else if base_off >= plan.kernel_staged_len && base_off + 4 <= plan.payload_bytes {
+                d_chunk[d_chunk_len..d_chunk_len + 4].copy_from_slice(&bytes);
+                d_chunk_len += 4;
+                if d_chunk_len == d_chunk.len() {
+                    sha_rb_dtb.update(&d_chunk);
+                    d_chunk_len = 0;
+                }
+            } else if base_off >= plan.payload_bytes {
+                if w != 0 {
                     return Err(StageError::ReadbackMismatch {
                         expected_fnv1a: fnv_write,
                         actual_fnv1a: fnv_rb.finalize(),
                     });
                 }
+            } else {
+                // Boundary word crossing `kernel_staged_len` or `payload_bytes`.
+                if k_chunk_len > 0 {
+                    sha_rb_kernel.update(&k_chunk[..k_chunk_len]);
+                    k_chunk_len = 0;
+                }
+                if d_chunk_len > 0 {
+                    sha_rb_dtb.update(&d_chunk[..d_chunk_len]);
+                    d_chunk_len = 0;
+                }
+                for (j, &b) in bytes.iter().enumerate() {
+                    let off = base_off + j;
+                    if off < plan.kernel_staged_len {
+                        sha_rb_kernel.update(&[b]);
+                    } else if off < plan.payload_bytes {
+                        sha_rb_dtb.update(&[b]);
+                    } else if b != 0 {
+                        return Err(StageError::ReadbackMismatch {
+                            expected_fnv1a: fnv_write,
+                            actual_fnv1a: fnv_rb.finalize(),
+                        });
+                    }
+                }
             }
         }
+        word_base += take;
     }
     if k_chunk_len > 0 {
         sha_rb_kernel.update(&k_chunk[..k_chunk_len]);

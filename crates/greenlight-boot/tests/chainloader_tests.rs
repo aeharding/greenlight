@@ -2084,6 +2084,7 @@ fn linux_platform_mmap_stager_writes_verifies_and_clears_backing_file() {
             kernel_sha256: packed.manifest.sha256.kernel,
             dtb_rel: &packed.manifest.dtb,
             dtb_sha256: packed.manifest.sha256.dtb,
+            preloaded: None,
         })
         .expect("Linux mmap stager should succeed on backing file");
 
@@ -2126,6 +2127,7 @@ fn linux_platform_mmap_stager_writes_verifies_and_clears_backing_file() {
             kernel_sha256: packed.manifest.sha256.kernel,
             dtb_rel: &packed.manifest.dtb,
             dtb_sha256: packed.manifest.sha256.dtb,
+            preloaded: None,
         }),
         Err(PlatformError::KernelStaging(_))
     ));
@@ -2410,4 +2412,352 @@ rootfs / rootfs rw 0 0
         true,
     );
     assert!(root_only.is_empty());
+}
+
+#[test]
+fn sha256_unrolled_matches_fips_180_4_million_a_and_arbitrary_chunks() {
+    // Official NIST FIPS 180-4 vector: 1,000,000 repetitions of 'a'
+    let million_a = vec![b'a'; 1_000_000];
+    let one_shot = Sha256::hash_bytes(&million_a);
+    assert_eq!(
+        one_shot.to_hex(),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+
+    // Prime and unaligned chunk boundaries must match single-shot bit-for-bit.
+    for step in [1usize, 7, 63, 64, 65, 1021, 65_537] {
+        let mut h = Sha256::new();
+        for chunk in million_a.chunks(step) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finalize(), one_shot, "mismatch for chunk size {step}");
+    }
+}
+
+#[test]
+fn staged_execute_boot_skips_unused_initramfs_hash_while_verify_and_dry_run_still_check_all_4() {
+    let src = TempDir::new("staged-skip-init-src");
+    let out = TempDir::new("staged-skip-init-out");
+
+    let kexec_bytes = synthetic_kexec_bytes(b"JUMP-MOD-5KB");
+    let kernel_bytes = synthetic_zimage_with_end_header(8192, b"");
+    let dtb_bytes = synthetic_dtb_bytes(b"DTB-STAGE-SKIP");
+    let initramfs_bytes = synthetic_initramfs_bytes(b"INITRAMFS-UNUSED-IN-STAGED");
+
+    let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
+    let kernel_src = src.path().join("zImage-hw11");
+    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
+    let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
+    fs::write(&kexec_src, &kexec_bytes).unwrap();
+    fs::write(&kernel_src, &kernel_bytes).unwrap();
+    fs::write(&dtb_src, &dtb_bytes).unwrap();
+    fs::write(&initramfs_src, &initramfs_bytes).unwrap();
+
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: out.path().to_path_buf(),
+        name: "Staged Fast Boot".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: Some(KexecMode::Staged),
+        safety: SafetyPolicy::default(),
+        kexec_module_src: kexec_src,
+        kernel_src,
+        dtb_src,
+        initramfs_src,
+        boot_subdir: "boot".to_string(),
+        in_place: false,
+    })
+    .unwrap();
+
+    // Tamper with initramfs bytes (same non-empty length)
+    let packed_initramfs = out.path().join(packed.manifest.initramfs.as_str());
+    let mut tampered = fs::read(&packed_initramfs).unwrap();
+    tampered[0] ^= 0xff;
+    fs::write(&packed_initramfs, &tampered).unwrap();
+
+    // 1. `verify_all_streaming` & `dry_run` MUST STILL catch initramfs SHA-256 mismatch!
+    assert!(matches!(
+        verify_all_streaming(out.path(), &packed.manifest),
+        Err(VerifyError::HashMismatch {
+            kind: PayloadKind::Initramfs,
+            ..
+        })
+    ));
+    let mut dry_mock = MockPlatform::default();
+    assert!(matches!(
+        dry_run(out.path(), &packed.manifest_path, &mut dry_mock),
+        DryRunOutcome::WouldFallthrough {
+            reason: FallthroughReason::Integrity(VerifyError::HashMismatch {
+                kind: PayloadKind::Initramfs,
+                ..
+            }),
+            ..
+        }
+    ));
+
+    // 2. Live `execute_boot` in KexecMode::Staged skips hashing unused initramfs, honestly
+    //    records ONLY the 3 verified payloads in report.payloads, and stages verified zImage||dtb!
+    let mut mock = MockPlatform::with_state_inspection(out.path());
+    match execute_boot(out.path(), &packed.manifest_path, "", &mut mock) {
+        BootOutcome::Chainloaded {
+            report,
+            staged_summary: Some(st),
+            ..
+        } => {
+            assert_eq!(report.payloads.len(), 3);
+            assert!(
+                !report
+                    .payloads
+                    .iter()
+                    .any(|p| p.kind == PayloadKind::Initramfs),
+                "VerificationReport must never fabricate an uncomputed Initramfs SHA-256"
+            );
+            assert_eq!(
+                report.total_bytes,
+                (kexec_bytes.len() + kernel_bytes.len() + dtb_bytes.len()) as u64
+            );
+            assert_eq!(st.payload_bytes, kernel_bytes.len() + dtb_bytes.len());
+        }
+        other => panic!("expected Staged Chainloaded, got {other:?}"),
+    }
+
+    // 3. Empty (0-byte), symlinked, or missing initramfs MUST STILL fail closed even in Staged!
+    fs::write(&packed_initramfs, b"").unwrap();
+    let mut mock_empty = MockPlatform::default();
+    assert!(matches!(
+        execute_boot(out.path(), &packed.manifest_path, "", &mut mock_empty),
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::Integrity(VerifyError::EmptyPayload {
+                kind: PayloadKind::Initramfs,
+                ..
+            })
+        }
+    ));
+
+    fs::remove_file(&packed_initramfs).unwrap();
+    let mut mock_missing = MockPlatform::default();
+    assert!(matches!(
+        execute_boot(out.path(), &packed.manifest_path, "", &mut mock_missing),
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::Integrity(VerifyError::Missing {
+                kind: PayloadKind::Initramfs,
+                ..
+            })
+        }
+    ));
+
+    // 4. In KexecMode::Embedded, tampered initramfs MUST STILL fail execute_boot!
+    let fix = Fixture::create("embedded-initramfs-still-checked", SafetyPolicy::default());
+    let emb_init = fix.boot_dir().join("boot/initramfs-hw11.cpio.gz");
+    let mut emb_raw = fs::read(&emb_init).unwrap();
+    emb_raw[0] ^= 0xff;
+    fs::write(&emb_init, &emb_raw).unwrap();
+    let mut emb_mock = MockPlatform::default();
+    assert!(matches!(
+        execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut emb_mock),
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::Integrity(VerifyError::HashMismatch {
+                kind: PayloadKind::Initramfs,
+                ..
+            })
+        }
+    ));
+}
+
+#[test]
+fn staged_slices_handles_all_unaligned_seams_splice_and_catches_fnv1a_collision() {
+    use greenlight_boot::{
+        MockStagingRegion, StageError, StagingRegion, plan_staged_payload_from_slices,
+        stage_verified_slices_into_region, stager::STAGING_WORD_OFF,
+    };
+
+    // Exercise every (kernel_staged_len % 4, dtb_len % 4) seam combination + appended DTB splice!
+    for k_mod in 0usize..4 {
+        for d_mod in 0usize..4 {
+            let pure_z_len = 4096 + k_mod;
+            let mut old_dtb = FDT_MAGIC.to_vec();
+            old_dtb.extend_from_slice(&[0xaa; 37]);
+            let kernel = synthetic_zimage_with_end_header(pure_z_len, &old_dtb);
+
+            let mut dtb = FDT_MAGIC.to_vec();
+            let extra = 200 + d_mod;
+            for i in 0..extra {
+                dtb.push((i.wrapping_mul(31) ^ 0x5a) as u8);
+            }
+
+            let plan = plan_staged_payload_from_slices(&kernel, &dtb).unwrap();
+            assert!(plan.replaced_embedded_dtb);
+            assert_eq!(plan.kernel_staged_len, pure_z_len);
+            assert_eq!(plan.payload_bytes, pure_z_len + dtb.len());
+
+            let mut region = MockStagingRegion::for_payload_bytes(plan.payload_bytes);
+            let summary = stage_verified_slices_into_region(&kernel, &dtb, &plan, &mut region)
+                .expect("unaligned seam slice staging must succeed");
+
+            let mut expected = kernel[..pure_z_len].to_vec();
+            expected.extend_from_slice(&dtb);
+            let expected_fnv = reference_c_fnv1a_words(&expected);
+            assert_eq!(summary.fnv1a, expected_fnv);
+            assert_eq!(region.staged_bytes(expected.len()), expected);
+            assert_eq!(
+                region.header(),
+                [GLKX_MAGIC, expected.len() as u32, expected_fnv, ZIMAGE_MAGIC]
+            );
+        }
+    }
+
+    // Adversarial test: craft a 2-word DDR3 readback corruption whose 32-bit FNV-1a checksum
+    // STILL EQUALS the written FNV-1a! Bit-exact readback comparison MUST STILL catch it and
+    // zero the GLKX handoff header!
+    let kernel = synthetic_zimage_with_end_header(8192, b"");
+    let dtb = synthetic_dtb_bytes(b"COLLISION-GUARD");
+    let plan = plan_staged_payload_from_slices(&kernel, &dtb).unwrap();
+
+    // Compute exact FNV-1a state right before word 20 and craft colliding words (20, 21).
+    let mut base_region = MockStagingRegion::for_payload_bytes(plan.payload_bytes);
+    let ok_summary = stage_verified_slices_into_region(&kernel, &dtb, &plan, &mut base_region)
+        .expect("baseline staging");
+
+    struct CollidingReadbackRegion {
+        inner: MockStagingRegion,
+        idx0: usize,
+        w0_bad: u32,
+        w1_bad: u32,
+    }
+    impl StagingRegion for CollidingReadbackRegion {
+        fn len_words(&self) -> usize {
+            self.inner.len_words()
+        }
+        fn read_word(&self, word_idx: usize) -> u32 {
+            if word_idx == STAGING_WORD_OFF + self.idx0 {
+                self.w0_bad
+            } else if word_idx == STAGING_WORD_OFF + self.idx0 + 1 {
+                self.w1_bad
+            } else {
+                self.inner.read_word(word_idx)
+            }
+        }
+        fn write_word(&mut self, word_idx: usize, val: u32) {
+            self.inner.write_word(word_idx, val);
+        }
+        fn read_words(&self, start_word: usize, dst: &mut [u32]) {
+            self.inner.read_words(start_word, dst);
+            let a0 = STAGING_WORD_OFF + self.idx0;
+            let a1 = a0 + 1;
+            if a0 >= start_word && a0 < start_word + dst.len() {
+                dst[a0 - start_word] = self.w0_bad;
+            }
+            if a1 >= start_word && a1 < start_word + dst.len() {
+                dst[a1 - start_word] = self.w1_bad;
+            }
+        }
+        fn write_words(&mut self, start_word: usize, src: &[u32]) {
+            self.inner.write_words(start_word, src);
+        }
+    }
+
+    const FNV_PRIME_INV: u32 = 0x359c_449b;
+    assert_eq!(16_777_619u32.wrapping_mul(FNV_PRIME_INV), 1);
+
+    let idx0 = 20usize;
+    let mut h_before = 2_166_136_261u32;
+    for i in 0..idx0 {
+        h_before ^= base_region.words[STAGING_WORD_OFF + i];
+        h_before = h_before.wrapping_mul(16_777_619u32);
+    }
+    let w0_orig = base_region.words[STAGING_WORD_OFF + idx0];
+    let w1_orig = base_region.words[STAGING_WORD_OFF + idx0 + 1];
+    let h_after_w0 = (h_before ^ w0_orig).wrapping_mul(16_777_619u32);
+    let h_after_w1 = (h_after_w0 ^ w1_orig).wrapping_mul(16_777_619u32);
+
+    let w0_bad = w0_orig ^ 0x0001_0001;
+    let h_after_w0_bad = (h_before ^ w0_bad).wrapping_mul(16_777_619u32);
+    let w1_bad = h_after_w0_bad ^ h_after_w1.wrapping_mul(FNV_PRIME_INV);
+    assert_ne!(w0_bad, w0_orig);
+    assert_ne!(w1_bad, w1_orig);
+    // Confirm crafted 2-word mutation produces the EXACT same post-w1 FNV-1a state!
+    assert_eq!(
+        (h_after_w0_bad ^ w1_bad).wrapping_mul(16_777_619u32),
+        h_after_w1
+    );
+
+    let mut colliding = CollidingReadbackRegion {
+        inner: MockStagingRegion::for_payload_bytes(plan.payload_bytes),
+        idx0,
+        w0_bad,
+        w1_bad,
+    };
+    let err = stage_verified_slices_into_region(&kernel, &dtb, &plan, &mut colliding)
+        .expect_err("bit-exact readback MUST catch crafted 32-bit FNV-1a collision");
+    assert!(
+        matches!(err, StageError::IntegrityMismatch(_)),
+        "expected IntegrityMismatch on colliding FNV-1a readback, got {err:?}"
+    );
+    assert_eq!(colliding.inner.header(), [0, 0, 0, 0]);
+    let _ = ok_summary;
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_dev_mem_preloaded_bulk_staging_matches_streaming_and_handles_tail_words() {
+    use greenlight_boot::{
+        ChainloadPlatform, PlatformConfig, PreloadedStagePayload, StageRequest,
+        plan_staged_payload_from_slices,
+        platform::LinuxPlatform,
+        stager::{HDR_OFF, STAGING_OFF, required_map_bytes},
+    };
+
+    let out = TempDir::new("linux-devmem-preloaded");
+    // Choose payload size where total_words % 4 != 0? payload_aligned_bytes is 32-byte aligned
+    // (8-word multiple), while payload_bytes itself is unaligned (+5 bytes)!
+    let kernel = synthetic_zimage_with_end_header(12_293, b"");
+    let dtb = synthetic_dtb_bytes(b"LINUX-PRELOADED-BULK-STAGER");
+    let plan = plan_staged_payload_from_slices(&kernel, &dtb).unwrap();
+
+    let backing = out.path().join("fake-dev-mem-preloaded.bin");
+    let f = fs::File::create(&backing).unwrap();
+    f.set_len(required_map_bytes(plan.payload_bytes).unwrap() as u64)
+        .unwrap();
+    drop(f);
+
+    let dummy_rel = SafeRelPath::parse("boot/unused.bin").unwrap();
+    let mut plat = LinuxPlatform::new(PlatformConfig {
+        dev_mem_path: backing.clone(),
+        dev_mem_phys_offset: 0,
+        ..PlatformConfig::default()
+    });
+    let summary = plat
+        .stage_kernel_to_ram(&StageRequest {
+            boot_dir: out.path(),
+            kernel_rel: &dummy_rel,
+            kernel_sha256: Sha256::hash_bytes(&kernel),
+            dtb_rel: &dummy_rel,
+            dtb_sha256: Sha256::hash_bytes(&dtb),
+            preloaded: Some(PreloadedStagePayload {
+                kernel_bytes: &kernel,
+                dtb_bytes: &dtb,
+                plan,
+            }),
+        })
+        .expect("Linux preloaded bulk stager must succeed without re-reading disk");
+
+    let mut expected = kernel.clone();
+    expected.extend_from_slice(&dtb);
+    let expected_fnv = reference_c_fnv1a_words(&expected);
+    assert_eq!(summary.payload_bytes, expected.len());
+    assert_eq!(summary.fnv1a, expected_fnv);
+
+    let raw = fs::read(&backing).unwrap();
+    let hdr0 = u32::from_le_bytes(raw[HDR_OFF..HDR_OFF + 4].try_into().unwrap());
+    let hdr1 = u32::from_le_bytes(raw[HDR_OFF + 4..HDR_OFF + 8].try_into().unwrap());
+    let hdr2 = u32::from_le_bytes(raw[HDR_OFF + 8..HDR_OFF + 12].try_into().unwrap());
+    let hdr3 = u32::from_le_bytes(raw[HDR_OFF + 12..HDR_OFF + 16].try_into().unwrap());
+    assert_eq!(
+        [hdr0, hdr1, hdr2, hdr3],
+        [GLKX_MAGIC, expected.len() as u32, expected_fnv, ZIMAGE_MAGIC]
+    );
+    assert_eq!(
+        &raw[STAGING_OFF..STAGING_OFF + expected.len()],
+        expected.as_slice()
+    );
 }

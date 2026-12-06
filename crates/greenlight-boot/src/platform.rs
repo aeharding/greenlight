@@ -20,8 +20,8 @@ use crate::stager::{
     HDR_OFF, MAX_STAGED_PAYLOAD_BYTES, PHYS_STAGING, StagingRegion, required_map_bytes,
 };
 use crate::stager::{
-    MockStagingRegion, PHYS_TRAMP, StagedSummary, clear_handoff_header, plan_staged_payload,
-    stage_verified_files_into_region,
+    MockStagingRegion, PHYS_TRAMP, StagedPayloadPlan, StagedSummary, clear_handoff_header,
+    plan_staged_payload, stage_verified_files_into_region, stage_verified_slices_into_region,
 };
 use crate::state::state_file_path;
 use crate::verify::open_contained_file;
@@ -69,6 +69,16 @@ pub struct KexecRequest<'a> {
     pub module_params: &'a str,
 }
 
+/// SHA-256-verified in-memory `kernel` + `dtb` slices and precomputed staging plan
+/// handed directly from Step 4 into Step 6a (eliminating duplicate SD reads, duplicate
+/// SHA-256 passes, and Step 4 -> Step 6a TOCTOU).
+#[derive(Debug, Copy, Clone)]
+pub struct PreloadedStagePayload<'a> {
+    pub kernel_bytes: &'a [u8],
+    pub dtb_bytes: &'a [u8],
+    pub plan: StagedPayloadPlan,
+}
+
 /// Request passed to [`ChainloadPlatform::stage_kernel_to_ram`] in `KexecMode::Staged`.
 #[derive(Debug)]
 pub struct StageRequest<'a> {
@@ -77,6 +87,8 @@ pub struct StageRequest<'a> {
     pub kernel_sha256: Digest,
     pub dtb_rel: &'a SafeRelPath,
     pub dtb_sha256: Digest,
+    /// Optional pre-verified in-memory buffers from Step 4 (`None` uses streaming file fallback).
+    pub preloaded: Option<PreloadedStagePayload<'a>>,
 }
 
 /// Errors produced by hardware interlock checks, storage quiesce, staging, or `SYS_init_module`.
@@ -655,6 +667,44 @@ impl MappedDevMem {
     }
 }
 
+/// Aligned 4-word (`16-byte`) ARMv7 burst copy for Strongly-Ordered (`O_SYNC`) `/dev/mem`
+/// staging and readback.
+///
+/// Safety invariants:
+/// - Caller guarantees `dst` and `src` are 4-byte aligned, non-overlapping, and valid for
+///   `words` contiguous `u32` elements.
+/// - Uses only `r0..=r3` in ascending order (valid in both ARM and Thumb-2; never touches
+///   frame pointer `r7`/`r11`, `r9`, `sp`, or `lr`) and avoids libc `memcpy` (which may emit
+///   unaligned/NEON ops that fault on Strongly-Ordered memory).
+#[cfg(all(target_os = "linux", target_arch = "arm"))]
+unsafe fn devmem_burst_copy_words(mut dst: *mut u32, mut src: *const u32, words: usize) {
+    let blocks = words / 4;
+    if blocks > 0 {
+        unsafe {
+            core::arch::asm!(
+                "2:",
+                "ldmia {src}!, {{r0, r1, r2, r3}}",
+                "stmia {dst}!, {{r0, r1, r2, r3}}",
+                "subs {blocks}, {blocks}, #1",
+                "bne 2b",
+                src = inout(reg) src,
+                dst = inout(reg) dst,
+                blocks = inout(reg) blocks => _,
+                out("r0") _,
+                out("r1") _,
+                out("r2") _,
+                out("r3") _,
+                options(nostack),
+            );
+        }
+    }
+    for i in 0..(words & 3) {
+        unsafe {
+            std::ptr::write_volatile(dst.add(i), std::ptr::read_volatile(src.add(i)));
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl StagingRegion for MappedDevMem {
     fn len_words(&self) -> usize {
@@ -669,6 +719,42 @@ impl StagingRegion for MappedDevMem {
     fn write_word(&mut self, word_idx: usize, val: u32) {
         assert!(word_idx < self.len_words(), "MappedDevMem write OOB");
         unsafe { std::ptr::write_volatile(self.ptr.add(word_idx), val) }
+    }
+
+    fn read_words(&self, start_word: usize, dst: &mut [u32]) {
+        let end = start_word
+            .checked_add(dst.len())
+            .expect("MappedDevMem read range overflow");
+        assert!(end <= self.len_words(), "MappedDevMem read OOB");
+        #[cfg(target_arch = "arm")]
+        unsafe {
+            devmem_burst_copy_words(dst.as_mut_ptr(), self.ptr.add(start_word), dst.len());
+        }
+        #[cfg(not(target_arch = "arm"))]
+        {
+            let base = unsafe { self.ptr.add(start_word) };
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = unsafe { std::ptr::read_volatile(base.add(i)) };
+            }
+        }
+    }
+
+    fn write_words(&mut self, start_word: usize, src: &[u32]) {
+        let end = start_word
+            .checked_add(src.len())
+            .expect("MappedDevMem write range overflow");
+        assert!(end <= self.len_words(), "MappedDevMem write OOB");
+        #[cfg(target_arch = "arm")]
+        unsafe {
+            devmem_burst_copy_words(self.ptr.add(start_word), src.as_ptr(), src.len());
+        }
+        #[cfg(not(target_arch = "arm"))]
+        {
+            let base = unsafe { self.ptr.add(start_word) };
+            for (i, &val) in src.iter().enumerate() {
+                unsafe { std::ptr::write_volatile(base.add(i), val) };
+            }
+        }
     }
 }
 
@@ -991,6 +1077,22 @@ impl ChainloadPlatform for LinuxPlatform {
     }
 
     fn stage_kernel_to_ram(&mut self, req: &StageRequest<'_>) -> Result<StagedSummary, PlatformError> {
+        if let Some(pre) = req.preloaded {
+            let mut mapped = MappedDevMem::open_and_map(
+                &self.cfg.dev_mem_path,
+                self.cfg.dev_mem_phys_offset,
+                pre.plan.map_bytes,
+            )?;
+            self.staged_in_ram = true;
+            return stage_verified_slices_into_region(
+                pre.kernel_bytes,
+                pre.dtb_bytes,
+                &pre.plan,
+                &mut mapped,
+            )
+            .map_err(|e| PlatformError::KernelStaging(e.to_string()));
+        }
+
         let (mut kfile, _) = open_contained_file(req.boot_dir, PayloadKind::Kernel, req.kernel_rel)
             .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
         let (mut dfile, _) = open_contained_file(req.boot_dir, PayloadKind::Dtb, req.dtb_rel)
@@ -1288,6 +1390,23 @@ impl ChainloadPlatform for MockPlatform {
                 });
             }
             return res;
+        }
+        if let Some(pre) = req.preloaded {
+            let mut region = MockStagingRegion::for_payload_bytes(pre.plan.payload_bytes);
+            region.inject_readback_flip_payload_word = self.inject_stage_readback_flip_word;
+            let res = stage_verified_slices_into_region(
+                pre.kernel_bytes,
+                pre.dtb_bytes,
+                &pre.plan,
+                &mut region,
+            );
+            self.mock_ddr3 = Some(region);
+            let summary = res.map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
+            self.events.push(PlatformEvent::StageKernelToRam {
+                payload_bytes: summary.payload_bytes,
+                fnv1a: summary.fnv1a,
+            });
+            return Ok(summary);
         }
         let (mut kfile, _) = open_contained_file(req.boot_dir, PayloadKind::Kernel, req.kernel_rel)
             .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;

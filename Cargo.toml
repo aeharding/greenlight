@@ -46,3 +46,9 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+# Optimize `greenlight-boot` for speed (not size): it is a tiny (~300 KiB)
+# standalone chainloader whose cold-boot wall time on Stock 3.0.35 Cortex-A9
+# is dominated by SHA-256 verification and DDR3 staging loops (#18, #32).
+[profile.release.package.greenlight-boot]
+opt-level = 3
