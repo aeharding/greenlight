@@ -1,0 +1,1878 @@
+use super::*;
+use greenlight_carplay::{
+    CallDirection, CallStatus, CarPlayCallState, CarPlayHidAction, CarPlayManeuverType,
+    CarPlayRouteGuidance, CarPlayRouteState, CommanderHomeMapping, ContinuityEvent, DistanceUnits,
+    FavoritesMapping, NightModeOverride,
+};
+use greenlight_hal::{AutoScreenOffTimeout, HalError, HudCommand, HudManeuver, TunerBand};
+use greenlight_hal_mazda_gen1::audio::{
+    MockAudioHardware, DEFAULT_CALL_DUCK_DB, DEFAULT_NAV_DUCK_DB, MIN_PROMPT_VOLUME_FLOOR,
+};
+use greenlight_hal_mazda_gen1::backlight::{
+    MockBacklightSink, DEFAULT_FADE_OUT_MS, DEFAULT_WAKE_RAMP_MS, REVERSE_MIN_BRIGHTNESS,
+};
+use greenlight_hal_mazda_gen1::vip::MSG_MIC_PWR_EN;
+use greenlight_kodo::state::{
+    AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP, CARPLAY_ROW_COMMANDER_HOME, CAT_AUDIO,
+    CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
+    DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
+    DISPLAY_ROW_WAKE_FOR_NAV, KodoAction, SYSTEM_ROW_REVERSE_GUIDES, Screen,
+};
+use std::path::Path;
+
+fn make_subsystems() -> DaemonSubsystems<MockAudioHardware, MockBacklightSink> {
+    let icons = OemIconSet::load_from_dir(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../greenlight-kodo/assets"
+    )))
+    .ok();
+    let mut s = DaemonSubsystems::new(
+        MockAudioHardware::new(),
+        MockBacklightSink::new(),
+        ButtonRouterConfig::default(),
+        icons,
+    );
+    s.init(0);
+    s
+}
+
+#[test]
+fn issue1_night_auto_screen_off_two_stage_ramp_and_first_blip_consumed_wake() {
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // VIP 0x00e0 reports headlights ON (night mode) and user selects Auto Screen-Off = 15s
+    subsys.on_illumination_changed(true, 30, 100, &mut engine, 0.1);
+    subsys.set_auto_screen_off_pref(AutoScreenOffTimeout::Sec15, 100, &mut engine);
+    // Complete the 350ms Day -> Night theme ramp first
+    let bl = subsys.tick(500, &mut engine, 0.5);
+    assert!(bl.night_mode);
+    assert!(!bl.screen_off);
+    assert_eq!(engine.frame().night_scrim_alpha, 0.0);
+
+    // Advance past 15s inactivity -> enters 2-stage 800ms fade-out ramp
+    let fade_start = 100 + 15_000;
+    let _ = subsys.tick(fade_start, &mut engine, fade_start as f64 / 1000.0);
+    let mid_t = fade_start + (DEFAULT_FADE_OUT_MS / 2) + 150;
+    let bl_mid = subsys.tick(mid_t, &mut engine, mid_t as f64 / 1000.0);
+    assert!(subsys.is_display_sleeping_or_fading());
+    assert!(bl_mid.scrim_alpha > 0 || bl_mid.hardware_level < 1200);
+
+    // Finish 800ms ramp -> true LED screen-off (0) + full black scrim (255 -> 1.0)
+    let off_t = fade_start + DEFAULT_FADE_OUT_MS + 50;
+    let bl_off = subsys.tick(off_t, &mut engine, off_t as f64 / 1000.0);
+    assert!(bl_off.screen_off);
+    assert_eq!(bl_off.hardware_level, 0);
+    assert_eq!(bl_off.scrim_alpha, 255);
+    assert!((engine.frame().night_scrim_alpha - 1.0).abs() < 1e-3);
+
+    // First Commander press wakes display in <30 ms and IS CONSUMED (no unintended selection!)
+    let wake_t = off_t + 1_000;
+    assert_eq!(
+        subsys.handle_button(
+            CarKey::CommanderPush,
+            true,
+            wake_t,
+            &mut engine,
+            wake_t as f64 / 1000.0
+        ),
+        InputWakeDisposition::ConsumedForWake
+    );
+    assert!(subsys.pop_directive().is_none());
+    // Matching release of that wake press is also swallowed
+    assert_eq!(
+        subsys.handle_button(
+            CarKey::CommanderPush,
+            false,
+            wake_t + 20,
+            &mut engine,
+            (wake_t + 20) as f64 / 1000.0
+        ),
+        InputWakeDisposition::ConsumedForWake
+    );
+
+    // Within <30ms (DEFAULT_WAKE_RAMP_MS = 25ms), backlight is fully awake and scrim is 0!
+    let awake_t = wake_t + DEFAULT_WAKE_RAMP_MS + 1;
+    let bl_awake = subsys.tick(awake_t, &mut engine, awake_t as f64 / 1000.0);
+    assert!(!bl_awake.screen_off);
+    assert_eq!(bl_awake.scrim_alpha, 0);
+    assert!(bl_awake.hardware_level >= 1000);
+    assert_eq!(engine.frame().night_scrim_alpha, 0.0);
+
+    // Now fade back to black and verify Touch wake swallows BOTH Down and Up!
+    let off_t2 = awake_t + 15_000 + DEFAULT_FADE_OUT_MS + 100;
+    let _ = subsys.tick(awake_t + 15_000, &mut engine, (awake_t + 15_000) as f64 / 1000.0);
+    let bl_off2 = subsys.tick(off_t2, &mut engine, off_t2 as f64 / 1000.0);
+    assert!(bl_off2.screen_off);
+    assert_eq!(
+        subsys.on_touch_wake(true, off_t2 + 10),
+        InputWakeDisposition::ConsumedForWake
+    );
+    assert_eq!(
+        subsys.on_touch_wake(true, off_t2 + 30),
+        InputWakeDisposition::ConsumedForWake
+    );
+    assert_eq!(
+        subsys.on_touch_wake(false, off_t2 + 60),
+        InputWakeDisposition::ConsumedForWake
+    );
+    // Subsequent tap once awake passes straight through!
+    let _ = subsys.tick(off_t2 + 100, &mut engine, (off_t2 + 100) as f64 / 1000.0);
+    assert_eq!(
+        subsys.on_touch_wake(true, off_t2 + 120),
+        InputWakeDisposition::Processed
+    );
+}
+
+#[test]
+fn issue1_wake_for_nav_and_fmvss111_0ms_reverse_override() {
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // Enter Night + ScreenOff
+    subsys.on_illumination_changed(true, 30, 0, &mut engine, 0.0);
+    subsys.set_auto_screen_off_pref(AutoScreenOffTimeout::Sec15, 0, &mut engine);
+    subsys.set_wake_for_nav_pref(true, 0, &mut engine);
+    let _ = subsys.tick(15_000, &mut engine, 15.0);
+    let bl_off = subsys.tick(15_900, &mut engine, 15.9);
+    assert!(bl_off.screen_off);
+
+    // CarPlay TBT maneuver within 500m -> wakes screen, emits car.hud, ducks music -12 dB!
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance {
+            guidance: CarPlayRouteGuidance {
+                route_state: CarPlayRouteState::Active,
+                maneuver: CarPlayManeuverType::Left,
+                distance_to_maneuver_m: Some(320),
+                distance_units: Some(DistanceUnits::Meters),
+                road_name: Some("W Gorham St".into()),
+                current_road_name: None,
+                destination_name: None,
+                speed_limit_kph: Some(50),
+                eta_seconds: Some(420),
+            },
+        },
+        16_000,
+        &mut engine,
+        16.0,
+    );
+    assert_eq!(
+        subsys.pop_hal_cmd(),
+        Some(CarCommand::Hud(HudCommand::SetNavGuidance {
+            active: true,
+            maneuver: HudManeuver::Left,
+            distance_m: 320,
+            road_name: Some("W Gorham St".into()),
+            speed_limit_kph: Some(50),
+        }))
+    );
+    assert_eq!(subsys.audio.hardware().last_duck_db, DEFAULT_NAV_DUCK_DB);
+    let bl_nav = subsys.tick(16_030, &mut engine, 16.03);
+    assert!(!bl_nav.screen_off);
+    assert_eq!(bl_nav.scrim_alpha, 0);
+
+    // Route cancels -> emits ClearHud, unducks music, and lets screen return to black cleanly
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance {
+            guidance: CarPlayRouteGuidance {
+                route_state: CarPlayRouteState::Cancelled,
+                maneuver: CarPlayManeuverType::NoTurn,
+                distance_to_maneuver_m: None,
+                distance_units: None,
+                road_name: None,
+                current_road_name: None,
+                destination_name: None,
+                speed_limit_kph: None,
+                eta_seconds: None,
+            },
+        },
+        17_000,
+        &mut engine,
+        17.0,
+    );
+    assert_eq!(
+        subsys.pop_hal_cmd(),
+        Some(CarCommand::Hud(HudCommand::ClearHud))
+    );
+    assert_eq!(subsys.audio.hardware().last_duck_db, 0);
+
+    // Re-enter ScreenOff, then engage FMVSS 111 Reverse -> 0 ms instant wake!
+    let _ = subsys.tick(32_000, &mut engine, 32.0);
+    let bl_off2 = subsys.tick(32_900, &mut engine, 32.9);
+    assert!(bl_off2.screen_off);
+
+    subsys.on_reverse_changed(true, 33_000, &mut engine, 33.0);
+    assert_eq!(engine.frame().screen, Screen::Reverse);
+    assert_eq!(engine.frame().night_scrim_alpha, 0.0);
+    assert!(subsys.backlight_state().hardware_level >= REVERSE_MIN_BRIGHTNESS);
+    assert!(!subsys.backlight_state().screen_off);
+
+    // Manual SetBrightness(0) during Reverse MUST NOT blank the backlight!
+    let eff = subsys.set_manual_brightness(0, 33_100).unwrap();
+    assert!(eff >= REVERSE_MIN_BRIGHTNESS);
+}
+
+#[test]
+fn issue2_issue10_mode_arbitrator_buttons_call_timer_night_sync_and_oem_icons() {
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // CarPlay connects over Continuity IPC -> receives SetNightMode + validated OEM icons!
+    subsys.on_continuity_event(
+        ContinuityEvent::Hello {
+            rx_version: "1.0.0".into(),
+            capabilities: vec!["modes".into(), "hud".into(), "call".into()],
+        },
+        100,
+        &mut engine,
+        0.1,
+    );
+    let mut cmds = Vec::new();
+    while let Some(c) = subsys.pop_continuity_cmd() {
+        cmds.push(c);
+    }
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, ContinuityCommand::SetNightMode { .. })));
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, ContinuityCommand::SetOemIcons { icons, .. } if icons.len() == 3)));
+
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alexander's iPhone 17".into()),
+            wireless: true,
+        },
+        200,
+        &mut engine,
+        0.2,
+    );
+    // Drain initial session sync commands
+    while subsys.pop_continuity_cmd().is_some() {}
+    while subsys.pop_directive().is_some() {}
+
+    // VIP 0x00e0 Night mode toggle pushes deduplicated SetNightMode(true) to CarPlay
+    subsys.on_illumination_changed(true, 30, 300, &mut engine, 0.3);
+    assert_eq!(
+        subsys.pop_continuity_cmd(),
+        Some(ContinuityCommand::SetNightMode { enabled: true })
+    );
+    // Duplicate same illumination produces zero redundant IPC traffic
+    subsys.on_illumination_changed(true, 30, 400, &mut engine, 0.4);
+    assert_eq!(subsys.pop_continuity_cmd(), None);
+
+    // Focus CarPlay, then verify Stock Mazda short Home -> single authoritative Continuity
+    // SendHid(AcHomePulse) with ZERO duplicate legacy UDP 49876 CarPlayHidHome directive (P0-2).
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    subsys.handle_button(CarKey::Home, true, 1_000, &mut engine, 1.0);
+    subsys.handle_button(CarKey::Home, false, 1_120, &mut engine, 1.12);
+    assert_eq!(subsys.pop_directive(), None);
+    assert!(matches!(
+        subsys.pop_continuity_cmd(),
+        Some(ContinuityCommand::SendHid {
+            action: CarPlayHidAction::AcHomePulse
+        })
+    ));
+    let _ = subsys.tick(1_170, &mut engine, 1.17);
+    assert_eq!(subsys.pop_directive(), None);
+
+    // Stock Mazda 600ms long Home -> exits CarPlay to Greenlight Home!
+    subsys.handle_button(CarKey::Home, true, 2_000, &mut engine, 2.0);
+    let _ = subsys.tick(2_600, &mut engine, 2.6);
+    assert_eq!(engine.frame().screen, Screen::Home);
+    subsys.handle_button(CarKey::Home, false, 2_700, &mut engine, 2.7);
+    assert_eq!(engine.frame().screen, Screen::Home);
+
+    // Favorites ★ short press-and-release toggles back into CarPlay; stray release ignored!
+    subsys.handle_button(CarKey::Favorites, false, 2_800, &mut engine, 2.8);
+    assert_eq!(engine.frame().screen, Screen::Home);
+    subsys.handle_button(CarKey::Favorites, true, 3_000, &mut engine, 3.0);
+    subsys.handle_button(CarKey::Favorites, false, 3_100, &mut engine, 3.1);
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+    // Active CarPlay phone call -> drives Kodo (400, 34) MM:SS timer, -36 dB duck, MIC power!
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Active,
+                call_uuid: Some("call-1".into()),
+                display_name: Some("Mom".into()),
+                started_mono_ms: Some(4_000),
+                direction: Some(CallDirection::Incoming),
+                muted: false,
+            },
+        },
+        4_000,
+        &mut engine,
+        4.0,
+    );
+    assert_eq!(subsys.audio.hardware().last_duck_db, DEFAULT_CALL_DUCK_DB);
+    assert_eq!(
+        subsys.pop_vip_tx().map(|m| m.msg_id),
+        Some(MSG_MIC_PWR_EN)
+    );
+    let _ = subsys.tick(91_000, &mut engine, 91.0);
+    assert_eq!(engine.frame().active_call_secs, Some(87));
+
+    // Ending call clears Kodo timer, unducks audio, and powers OFF hardware mic (P0-3)
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Idle,
+                call_uuid: None,
+                display_name: None,
+                started_mono_ms: None,
+                direction: None,
+                muted: false,
+            },
+        },
+        92_000,
+        &mut engine,
+        92.0,
+    );
+    assert_eq!(engine.frame().active_call_secs, None);
+    assert_eq!(subsys.audio.hardware().last_duck_db, 0);
+    assert!(!subsys.audio.hardware().last_mic);
+    let mic_off = subsys.pop_vip_tx().expect("MSG_MIC_PWR_EN(false) queued");
+    assert_eq!(mic_off.msg_id, MSG_MIC_PWR_EN);
+    assert_eq!(mic_off.payload, b"0");
+}
+
+#[test]
+fn issue9_audio_dsp_music_only_mute_prompt_floor_and_live_fm_rds() {
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // Music mute mutes hardware output during Music
+    subsys.on_mute_toggle(100, &mut engine, 0.1);
+    assert!(subsys.audio.hardware().last_muted);
+    assert!(engine.frame().vol_muted);
+
+    // Active Navigation prompt unmutes hardware output and enforces minimum floor 4!
+    let _ = subsys.audio.request_focus(HalAudioStream::Navigation, 200);
+    assert!(!subsys.audio.hardware().last_muted);
+    subsys.on_volume_delta(-50, 250, &mut engine, 0.25);
+    assert_eq!(
+        subsys.audio.stream_volume(HalAudioStream::Navigation),
+        MIN_PROMPT_VOLUME_FLOOR
+    );
+    // Pressing Mute during Navigation NEVER mutes the Nav prompt!
+    subsys.on_mute_toggle(300, &mut engine, 0.3);
+    assert!(!subsys.audio.hardware().last_muted);
+
+    // Live UART5 RS-485 jciTds RDS bytes populate Kodo's zero-alloc LiveRdsOverlay!
+    let _ = subsys.tuner.tune(TunerBand::Fm, 89_900);
+    let sim = BenchRdsSimulator::new();
+    let bytes = sim.generate_jcitds_bytes(89_900, 0);
+    subsys.on_rs485_rds_bytes(&bytes, &mut engine);
+    let rds = engine.live_rds().expect("live RDS populated");
+    assert_eq!(rds.freq_khz, 89_900);
+    assert_eq!(rds.ps.as_str(), "WORT");
+    assert_eq!(rds.pty.as_str(), "Jazz");
+    assert!(rds.rt.as_str().contains("Miles Davis"));
+}
+
+#[test]
+fn p0_1_coalescing_audio_hardware_never_drops_final_state_under_burst() {
+    struct SlowMockAudio {
+        inner: MockAudioHardware,
+        delay: std::time::Duration,
+    }
+    impl AudioHardware for SlowMockAudio {
+        fn init_codec_routing(&mut self) -> Result<(), HalError> {
+            std::thread::sleep(self.delay);
+            self.inner.init_codec_routing()
+        }
+        fn set_output_gain(
+            &mut self,
+            step: u8,
+            max_step: u8,
+            duck_db: u8,
+        ) -> Result<(), HalError> {
+            std::thread::sleep(self.delay);
+            self.inner.set_output_gain(step, max_step, duck_db)
+        }
+        fn set_background_music_duck_db(&mut self, duck_db: u8) -> Result<(), HalError> {
+            std::thread::sleep(self.delay);
+            self.inner.set_background_music_duck_db(duck_db)
+        }
+        fn set_output_mute(&mut self, muted: bool) -> Result<(), HalError> {
+            std::thread::sleep(self.delay);
+            self.inner.set_output_mute(muted)
+        }
+        fn set_mic_power(&mut self, enabled: bool) -> Result<(), HalError> {
+            std::thread::sleep(self.delay);
+            self.inner.set_mic_power(enabled)
+        }
+    }
+
+    let mut hw = CoalescingAudioHardware::spawn(SlowMockAudio {
+        inner: MockAudioHardware::new(),
+        delay: std::time::Duration::from_millis(2),
+    });
+    hw.init_codec_routing().unwrap();
+    // Rapid burst of 120 updates (> old 32-slot channel cap!) ending in unmuted, unducked, mic OFF, step 42
+    for i in 0..120u8 {
+        hw.set_output_mute(i % 2 == 0).unwrap();
+        hw.set_background_music_duck_db(if i % 2 == 0 { 36 } else { 12 })
+            .unwrap();
+        hw.set_mic_power(i % 2 == 0).unwrap();
+        hw.set_output_gain(i % 63, 63, 0).unwrap();
+    }
+    hw.set_output_mute(false).unwrap();
+    hw.set_background_music_duck_db(0).unwrap();
+    hw.set_mic_power(false).unwrap();
+    hw.set_output_gain(42, 63, 0).unwrap();
+
+    let final_hw = hw.shutdown_and_join().inner;
+    assert_eq!(final_hw.init_calls, 1);
+    assert_eq!(final_hw.last_step, Some(42));
+    assert!(!final_hw.last_muted);
+    assert_eq!(final_hw.last_duck_db, 0);
+    assert!(!final_hw.last_mic);
+    // Coalescing must execute far fewer calls than 120 raw detents
+    assert!(final_hw.gain_history.len() < 40);
+}
+
+#[cfg(unix)]
+#[test]
+fn p0_2_continuity_ipc_single_transport_and_nonblocking_partial_write_framing() {
+    use greenlight_carplay::{ContinuityEnvelope, ContinuityMessage};
+    use std::io::Read;
+    use std::net::UdpSocket;
+    use std::os::unix::net::UnixStream;
+    use unix_ipc::ContinuityIpcBridge;
+
+    // Use short `/tmp` path so macOS `SUN_LEN` (104 bytes) is never exceeded
+    let sock_path = std::path::PathBuf::from(format!("/tmp/gl_p02_{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock_path);
+
+    // Bind a UDP command receiver on an ephemeral port to catch any spurious UDP duplicates
+    let udp_cmd_rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_cmd_rx.set_nonblocking(true).unwrap();
+    let udp_cmd_addr = udp_cmd_rx.local_addr().unwrap().to_string();
+
+    let mut bridge = ContinuityIpcBridge::bind_at(&sock_path, false, "127.0.0.1:0", &udp_cmd_addr);
+    let mut client = UnixStream::connect(&sock_path).unwrap();
+    client.set_nonblocking(true).unwrap();
+
+    let mut events = Vec::new();
+    let poll = bridge.poll_events(&mut events, 16);
+    assert!(poll.accepted);
+    assert!(bridge.has_unix_client());
+
+    // 1. With Unix client connected, send_command MUST deliver ONLY on Unix (ZERO UDP duplicate!)
+    let dropped = bridge.send_command(
+        100,
+        ContinuityCommand::SendHid {
+            action: CarPlayHidAction::AcHomePulse,
+        },
+    );
+    assert!(!dropped);
+    let mut udp_buf = [0u8; 512];
+    assert_eq!(
+        udp_cmd_rx.recv(&mut udp_buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "UDP fallback MUST NOT fire when Unix client is connected"
+    );
+
+    let mut raw = vec![0u8; 512];
+    let n = client.read(&mut raw).unwrap();
+    let line = std::str::from_utf8(&raw[..n]).unwrap();
+    let env = ContinuityEnvelope::from_ndjson_line(line).unwrap();
+    assert!(matches!(
+        env.body,
+        ContinuityMessage::Command(ContinuityCommand::SendHid {
+            action: CarPlayHidAction::AcHomePulse
+        })
+    ));
+
+    // 2. Backpressure / partial-write test: push commands without reading until WouldBlock
+    //    buffers bytes in write_buf, then drain from peer and verify EVERY NDJSON line is intact!
+    let mut sent_count = 0usize;
+    for i in 0..400u64 {
+        let dropped = bridge.send_command(
+            1000 + i,
+            ContinuityCommand::RequestUi {
+                url: format!("maps://route/{i:04}/{}", "x".repeat(120)),
+            },
+        );
+        assert!(!dropped);
+        sent_count += 1;
+        if bridge.pending_tx_bytes() > 0 {
+            // Send 2 more lines while partially buffered to verify zero interleaving!
+            assert!(!bridge.send_command(
+                2000,
+                ContinuityCommand::SetNightMode { enabled: true }
+            ));
+            assert!(!bridge.send_command(
+                2001,
+                ContinuityCommand::SetNightMode { enabled: false }
+            ));
+            sent_count += 2;
+            break;
+        }
+    }
+    // Now read and flush until empty
+    let mut received = Vec::new();
+    let mut tmp = [0u8; 4096];
+    for _ in 0..500 {
+        let _ = bridge.poll_events(&mut events, 16);
+        match client.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => received.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if bridge.pending_tx_bytes() == 0 {
+                    let got_lines = received.iter().filter(|&&b| b == b'\n').count();
+                    if got_lines >= sent_count {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(e) => panic!("unexpected read err: {e}"),
+        }
+    }
+    let all_text = String::from_utf8(received).expect("valid UTF-8 stream");
+    let parsed_lines: Vec<_> = all_text
+        .lines()
+        .map(|l| ContinuityEnvelope::from_ndjson_line(l).expect("intact NDJSON framing"))
+        .collect();
+    assert_eq!(parsed_lines.len(), sent_count);
+
+    // 3. Reconnect a second wedged client that never reads -> exceeding 64 KiB TX cap drops cleanly!
+    drop(client);
+    let poll2 = bridge.poll_events(&mut events, 16);
+    assert!(poll2.unix_disconnected);
+    assert!(!bridge.has_unix_client());
+
+    // UDP fallback resumes cleanly once Unix client is gone!
+    udp_cmd_rx.set_nonblocking(false).unwrap();
+    udp_cmd_rx
+        .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+        .unwrap();
+    bridge.send_command(3000, ContinuityCommand::RequestKeyframe);
+    let n_udp = udp_cmd_rx.recv(&mut udp_buf).unwrap();
+    let udp_env =
+        ContinuityEnvelope::from_ndjson_line(std::str::from_utf8(&udp_buf[..n_udp]).unwrap())
+            .unwrap();
+    assert!(matches!(
+        udp_env.body,
+        ContinuityMessage::Command(ContinuityCommand::RequestKeyframe)
+    ));
+
+    let _wedged = UnixStream::connect(&sock_path).unwrap();
+    let poll3 = bridge.poll_events(&mut events, 16);
+    assert!(poll3.accepted);
+    let mut overflowed = false;
+    for i in 0..2000u64 {
+        if bridge.send_command(
+            4000 + i,
+            ContinuityCommand::RequestUi {
+                url: format!("maps://overflow/{i:04}/{}", "z".repeat(256)),
+            },
+        ) {
+            overflowed = true;
+            break;
+        }
+    }
+    assert!(overflowed, "stalled Unix client must be dropped on >64 KiB TX overflow");
+    assert!(!bridge.has_unix_client());
+
+    // 4. Legacy non-Continuity mode sends AcHomePulse ONLY via DaemonDirective (zero Continuity dup)
+    let mut legacy = make_subsystems();
+    let mut legacy_engine = KodoEngine::new_live();
+    legacy.on_video_stream_live(true, 100, &mut legacy_engine, 0.1);
+    while legacy.pop_continuity_cmd().is_some() {}
+    while legacy.pop_directive().is_some() {}
+    legacy.handle_button(CarKey::Home, true, 1_000, &mut legacy_engine, 1.0);
+    legacy.handle_button(CarKey::Home, false, 1_100, &mut legacy_engine, 1.1);
+    assert_eq!(
+        legacy.pop_directive(),
+        Some(DaemonDirective::CarPlayHidHome { pressed: true })
+    );
+    assert_eq!(legacy.pop_continuity_cmd(), None);
+    // Issue #23: 100 ms pulse stays held at 50 ms and releases cleanly at >= 100 ms
+    let _ = legacy.tick(1_150, &mut legacy_engine, 1.15);
+    assert_eq!(legacy.pop_directive(), None);
+    let _ = legacy.tick(1_200, &mut legacy_engine, 1.20);
+    assert_eq!(
+        legacy.pop_directive(),
+        Some(DaemonDirective::CarPlayHidHome { pressed: false })
+    );
+
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn p0_3_mic_power_lifecycle_call_siri_disconnect_and_modes_callstate_ordering() {
+    use greenlight_carplay::{SpeechMode, SpeechState};
+
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("iPhone 17".into()),
+            wireless: true,
+        },
+        100,
+        &mut engine,
+        0.1,
+    );
+    while subsys.pop_vip_tx().is_some() {}
+
+    // 1. Siri speech activates -> mic power turns ON (TLV320 + VIP MSG_MIC_PWR_EN(1))
+    let mut siri_snap = subsys.modes.snapshot();
+    siri_snap.speech = Some(SpeechState {
+        entity: Entity::Controller,
+        mode: SpeechMode::Speaking,
+    });
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged { snapshot: siri_snap },
+        200,
+        &mut engine,
+        0.2,
+    );
+    assert!(subsys.audio.hardware().last_mic);
+    let m_on = subsys.pop_vip_tx().expect("Siri mic ON");
+    assert_eq!(m_on.msg_id, MSG_MIC_PWR_EN);
+    assert_eq!(m_on.payload, b"1");
+    // P1-2: Siri MUST NOT spawn a phantom green 0:00 phone call timer in live mode!
+    assert_eq!(engine.frame().active_call_secs, None);
+
+    // Siri ends -> mic power turns OFF cleanly
+    let mut siri_off = subsys.modes.snapshot();
+    siri_off.speech = None;
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged { snapshot: siri_off },
+        300,
+        &mut engine,
+        0.3,
+    );
+    assert!(!subsys.audio.hardware().last_mic);
+    let m_off = subsys.pop_vip_tx().expect("Siri mic OFF");
+    assert_eq!(m_off.msg_id, MSG_MIC_PWR_EN);
+    assert_eq!(m_off.payload, b"0");
+
+    // 2. ModesChanged { phone_call: Some } arrives BEFORE CallState(Active); an intervening
+    //    CallState(Idle) snapshot MUST NOT clobber Telephony focus or drop mic power!
+    let mut call_snap = subsys.modes.snapshot();
+    call_snap.phone_call = Some(Entity::Controller);
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged { snapshot: call_snap },
+        400,
+        &mut engine,
+        0.4,
+    );
+    assert!(subsys.audio.hardware().last_mic);
+    assert_eq!(subsys.pop_vip_tx().map(|m| m.payload), Some(b"1".to_vec()));
+
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Idle,
+                call_uuid: None,
+                display_name: None,
+                started_mono_ms: None,
+                direction: None,
+                muted: false,
+            },
+        },
+        450,
+        &mut engine,
+        0.45,
+    );
+    assert!(subsys.audio.hardware().last_mic);
+    assert_eq!(subsys.modes.phone_call_owner(), Some(Entity::Controller));
+
+    // 3. Abrupt CarPlay disconnect mid-call MUST turn OFF mic power & emit MSG_MIC_PWR_EN(0)!
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+        },
+        500,
+        &mut engine,
+        0.5,
+    );
+    assert!(!subsys.audio.hardware().last_mic);
+    let disc_off = subsys.pop_vip_tx().expect("disconnect mic OFF");
+    assert_eq!(disc_off.msg_id, MSG_MIC_PWR_EN);
+    assert_eq!(disc_off.payload, b"0");
+}
+
+#[test]
+fn p0_4_reverse_exit_honors_mode_arbitrator_screen_transfer_during_reverse() {
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // Connect CarPlay, then user navigates to native Settings
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("iPhone 17".into()),
+            wireless: true,
+        },
+        100,
+        &mut engine,
+        0.1,
+    );
+    engine.handle_input(KodoInput::GoScreen(Screen::Settings), 0.2);
+    subsys.sync_local_screen_owner(Screen::Settings, 200, &mut engine, 0.2);
+    assert_eq!(engine.frame().screen, Screen::Settings);
+
+    // Engage hardware Reverse -> FMVSS 111 immediate cut
+    subsys.on_reverse_changed(true, 300, &mut engine, 0.3);
+    assert_eq!(engine.frame().screen, Screen::Reverse);
+
+    // While in Reverse, an incoming CarPlay phone call arrives (borrows Screen for Controller!)
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Active,
+                call_uuid: Some("rev-call".into()),
+                display_name: Some("Dispatch".into()),
+                started_mono_ms: Some(400),
+                direction: Some(CallDirection::Incoming),
+                muted: false,
+            },
+        },
+        400,
+        &mut engine,
+        0.4,
+    );
+    // Still locked on Reverse during hardware gear engagement!
+    assert_eq!(engine.frame().screen, Screen::Reverse);
+
+    // Disengage Reverse -> Kodo lifts lockout BEFORE ModeArbitrator applies FocusCarPlayScreen,
+    // landing directly on CarPlay instead of getting stuck on Settings!
+    subsys.on_reverse_changed(false, 500, &mut engine, 0.5);
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+}
+
+#[test]
+fn p0_5_transient_video_pause_preserves_continuity_session_call_timer_and_hud() {
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("iPhone 17".into()),
+            wireless: true,
+        },
+        100,
+        &mut engine,
+        0.1,
+    );
+    // SessionState(true) already connected & focused CarPlay -> video_live edge must NOT
+    // claim a fresh auto-focus into CarPlay!
+    assert!(!subsys.on_video_stream_live(true, 150, &mut engine, 0.15));
+
+    // Start active call + route guidance
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Active,
+                call_uuid: Some("c1".into()),
+                display_name: Some("Alex".into()),
+                started_mono_ms: Some(200),
+                direction: Some(CallDirection::Outgoing),
+                muted: false,
+            },
+        },
+        200,
+        &mut engine,
+        0.2,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance {
+            guidance: CarPlayRouteGuidance {
+                route_state: CarPlayRouteState::Active,
+                maneuver: CarPlayManeuverType::Right,
+                distance_to_maneuver_m: Some(250),
+                distance_units: Some(DistanceUnits::Meters),
+                road_name: Some("E Washington Ave".into()),
+                current_road_name: None,
+                destination_name: None,
+                speed_limit_kph: None,
+                eta_seconds: None,
+            },
+        },
+        300,
+        &mut engine,
+        0.3,
+    );
+    let _ = subsys.tick(5_200, &mut engine, 5.2);
+    assert_eq!(engine.frame().active_call_secs, Some(5));
+    while subsys.pop_hal_cmd().is_some() {}
+
+    // H.264 / VPU stream pauses while backgrounded -> MUST NOT tear down Continuity session!
+    subsys.on_video_stream_live(false, 6_000, &mut engine, 6.0);
+    assert!(subsys.modes.carplay_connected());
+    let _ = subsys.tick(7_200, &mut engine, 7.2);
+    assert_eq!(engine.frame().active_call_secs, Some(7));
+    assert!(subsys.pop_hal_cmd().is_none());
+
+    // Explicit SessionState(false) tears down cleanly EVEN IF video_live is still true!
+    subsys.on_video_stream_live(true, 7_500, &mut engine, 7.5);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+        },
+        8_000,
+        &mut engine,
+        8.0,
+    );
+    assert!(!subsys.modes.carplay_connected());
+    assert_eq!(engine.frame().active_call_secs, None);
+    // Repeated video_live=true with no edge does not spuriously reconnect
+    assert!(!subsys.on_video_stream_live(true, 8_100, &mut engine, 8.1));
+    assert!(!subsys.modes.carplay_connected());
+}
+
+#[test]
+fn p1_4_p1_5_p1_6_p2_2_p2_3_audit_regressions() {
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // P1-5: RouteGuidance syncs Nav audio stream to Kodo and restores Music on cancel
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance {
+            guidance: CarPlayRouteGuidance {
+                route_state: CarPlayRouteState::Active,
+                maneuver: CarPlayManeuverType::Left,
+                distance_to_maneuver_m: Some(200),
+                distance_units: Some(DistanceUnits::Meters),
+                road_name: Some("State St".into()),
+                current_road_name: None,
+                destination_name: None,
+                speed_limit_kph: None,
+                eta_seconds: None,
+            },
+        },
+        100,
+        &mut engine,
+        0.1,
+    );
+    assert_eq!(engine.frame().vol_stream, KodoAudioStream::Nav);
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance {
+            guidance: CarPlayRouteGuidance {
+                route_state: CarPlayRouteState::Cancelled,
+                maneuver: CarPlayManeuverType::NoTurn,
+                distance_to_maneuver_m: None,
+                distance_units: None,
+                road_name: None,
+                current_road_name: None,
+                destination_name: None,
+                speed_limit_kph: None,
+                eta_seconds: None,
+            },
+        },
+        200,
+        &mut engine,
+        0.2,
+    );
+    assert_eq!(engine.frame().vol_stream, KodoAudioStream::Music);
+
+    // P1-4: Remote transient mainAudio Borrow/Unborrow (without call/speech) pauses & resumes USB
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("iPhone 17".into()),
+            wireless: true,
+        },
+        300,
+        &mut engine,
+        0.3,
+    );
+    // Native USB owns mainAudio permanently
+    subsys.on_kodo_action(KodoAction::UsbSetPlaying(true), 310, &mut engine, 0.31);
+    while subsys.pop_directive().is_some() {}
+
+    let mut borrow_snap = subsys.modes.snapshot();
+    borrow_snap.main_audio_permanent_owner = Entity::Accessory;
+    borrow_snap.main_audio_owner = Entity::Controller;
+    borrow_snap.main_audio_borrowed = true;
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: borrow_snap.clone(),
+        },
+        350,
+        &mut engine,
+        0.35,
+    );
+    assert_eq!(
+        subsys.pop_directive(),
+        Some(DaemonDirective::PauseNativeUsbAudio)
+    );
+
+    borrow_snap.main_audio_owner = Entity::Accessory;
+    borrow_snap.main_audio_borrowed = false;
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: borrow_snap,
+        },
+        400,
+        &mut engine,
+        0.4,
+    );
+    assert_eq!(
+        subsys.pop_directive(),
+        Some(DaemonDirective::ResumeNativeUsbAudio)
+    );
+
+    // P2-2: Settings Commander Home options 0, 1, 2 are all distinct (moved to CAT_CARPLAY in #29)
+    subsys.on_kodo_action(
+        KodoAction::SettingChanged {
+            cat_idx: CAT_CARPLAY,
+            row_idx: CARPLAY_ROW_COMMANDER_HOME,
+            value: 0,
+        },
+        450,
+        &mut engine,
+        0.45,
+    );
+    assert_eq!(subsys.buttons.config().home_mapping, CommanderHomeMapping::StockMazda);
+    assert_eq!(
+        subsys.buttons.config().favorites_mapping,
+        FavoritesMapping::ToggleCarPlayGreenlight
+    );
+
+    subsys.on_kodo_action(
+        KodoAction::SettingChanged {
+            cat_idx: CAT_CARPLAY,
+            row_idx: CARPLAY_ROW_COMMANDER_HOME,
+            value: 1,
+        },
+        460,
+        &mut engine,
+        0.46,
+    );
+    assert_eq!(subsys.buttons.config().home_mapping, CommanderHomeMapping::StockMazda);
+    assert_eq!(
+        subsys.buttons.config().favorites_mapping,
+        FavoritesMapping::NativeFavorites
+    );
+
+    subsys.on_kodo_action(
+        KodoAction::SettingChanged {
+            cat_idx: CAT_CARPLAY,
+            row_idx: CARPLAY_ROW_COMMANDER_HOME,
+            value: 2,
+        },
+        470,
+        &mut engine,
+        0.47,
+    );
+    assert_eq!(
+        subsys.buttons.config().home_mapping,
+        CommanderHomeMapping::ShortExitsToGreenlight
+    );
+    assert_eq!(
+        subsys.buttons.config().favorites_mapping,
+        FavoritesMapping::NativeFavorites
+    );
+
+    // #29 + P2-2: Audio -> Nav Ducking wires straight to AudioDspRouter.nav_duck_db
+    // (-8 / -12 Balanced default / -16 / 0 dB)
+    assert_eq!(subsys.audio.nav_duck_db(), DEFAULT_NAV_DUCK_DB);
+    for (val, expected_db) in [(0, 8u8), (1, 12u8), (2, 16u8), (3, 0u8)] {
+        subsys.on_kodo_action(
+            KodoAction::SettingChanged {
+                cat_idx: CAT_AUDIO,
+                row_idx: AUDIO_ROW_NAV_DUCKING,
+                value: val,
+            },
+            475 + val as u64,
+            &mut engine,
+            0.475,
+        );
+        assert_eq!(subsys.audio.nav_duck_db(), expected_db);
+    }
+
+    // #29: Display -> Timezone updates TimezoneChoice cleanly
+    subsys.on_kodo_action(
+        KodoAction::SettingChanged {
+            cat_idx: CAT_DISPLAY,
+            row_idx: DISPLAY_ROW_TIMEZONE,
+            value: 3,
+        },
+        478,
+        &mut engine,
+        0.478,
+    );
+    assert_eq!(subsys.timezone_choice(), TimezoneChoice::Pacific);
+    assert_eq!(subsys.timezone(), "America/Los_Angeles");
+
+    // #29: Audio -> Startup Vol Cap updates accessor cleanly
+    subsys.on_kodo_action(
+        KodoAction::SettingChanged {
+            cat_idx: CAT_AUDIO,
+            row_idx: AUDIO_ROW_STARTUP_VOL_CAP,
+            value: 1,
+        },
+        479,
+        &mut engine,
+        0.479,
+    );
+    assert_eq!(subsys.startup_vol_cap(), Some(14));
+
+    // P2-3: Manual night override ForceDay -> AutoCarSync preserves cached CAN night mode!
+    subsys.on_illumination_changed(true, 30, 500, &mut engine, 0.5);
+    assert!(!engine.frame().effective_day_mode);
+    subsys.set_night_override_pref(NightModeOverride::ForceDay, 510, &mut engine, 0.51);
+    assert!(engine.frame().effective_day_mode);
+    subsys.set_night_override_pref(NightModeOverride::AutoCarSync, 520, &mut engine, 0.52);
+    assert!(
+        !engine.frame().effective_day_mode,
+        "returning to AutoCarSync must restore cached CAN night mode"
+    );
+
+    // P1-6: Stale swallowing_wake_key cleared on fresh press even if previous release bypassed UI
+    subsys.set_auto_screen_off_pref(AutoScreenOffTimeout::Sec15, 600, &mut engine);
+    let _ = subsys.tick(15_600, &mut engine, 15.6);
+    let _ = subsys.tick(16_500, &mut engine, 16.5);
+    assert_eq!(
+        subsys.handle_button(CarKey::CommanderPush, true, 17_000, &mut engine, 17.0),
+        InputWakeDisposition::ConsumedForWake
+    );
+    // Simulate release going via VIP fast-path (never reaches handle_button); next press clears stale key
+    let _ = subsys.tick(17_050, &mut engine, 17.05);
+    assert_eq!(
+        subsys.handle_button(CarKey::Music, true, 17_100, &mut engine, 17.1),
+        InputWakeDisposition::Processed
+    );
+    assert_eq!(
+        subsys.handle_button(CarKey::CommanderPush, false, 17_150, &mut engine, 17.15),
+        InputWakeDisposition::Processed
+    );
+}
+
+#[test]
+fn issue22_video_disconnect_750ms_grace_prevents_vpu_reconfigure_bounce() {
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // Legacy non-Continuity CarPlay video starts -> enters Screen::CarPlay
+    assert!(subsys.on_video_stream_live(true, 100, &mut engine, 0.1));
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+    // User navigates to Home then explicitly re-enters CarPlay (sets user_navigated_from_boot)
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), 0.5);
+    subsys.sync_local_screen_owner(Screen::Home, 500, &mut engine, 0.5);
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+    subsys.sync_local_screen_owner(Screen::CarPlay, 1_000, &mut engine, 1.0);
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+    // Simulate CODA960_VPU_RECONFIGURE_ON_SPS_CHANGE (~100 ms VideoEvent::Stopped blip!)
+    subsys.on_video_stream_live(false, 1_020, &mut engine, 1.02);
+    let _ = subsys.tick(1_120, &mut engine, 1.12);
+    assert!(
+        subsys.modes.carplay_connected(),
+        "100 ms VPU reconfigure MUST NOT disconnect CarPlay"
+    );
+    assert_eq!(
+        engine.frame().screen,
+        Screen::CarPlay,
+        "100 ms VPU reconfigure MUST NOT bounce CarPlay back to Home"
+    );
+
+    // VPU finishes re-registering DMABUFs -> grace window cancels cleanly (already connected, no spurious auto-focus!)
+    assert!(!subsys.on_video_stream_live(true, 1_140, &mut engine, 1.14));
+    let _ = subsys.tick(3_000, &mut engine, 3.0);
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+    // Genuine CarPlay unplug (video stays down >= 750 ms) disconnects cleanly after grace window
+    subsys.on_video_stream_live(false, 4_000, &mut engine, 4.0);
+    let _ = subsys.tick(4_749, &mut engine, 4.749);
+    assert!(subsys.modes.carplay_connected());
+    let _ = subsys.tick(4_750, &mut engine, 4.750);
+    assert!(!subsys.modes.carplay_connected());
+    assert_eq!(engine.frame().screen, Screen::Home);
+}
+
+#[test]
+fn real_silicon_focus_carplay_sends_request_ui_and_blocks_30hz_mode_oscillation() {
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // 1. Connect CarPlay & receive initial Controller screen ownership snapshot
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+        },
+        100,
+        &mut engine,
+        0.1,
+    );
+    let mut ctrl_snap = subsys.modes.snapshot();
+    ctrl_snap.carplay_connected = true;
+    ctrl_snap.screen_owner = Entity::Controller;
+    ctrl_snap.screen_permanent_owner = Entity::Controller;
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: ctrl_snap.clone(),
+        },
+        150,
+        &mut engine,
+        0.15,
+    );
+    while subsys.pop_continuity_cmd().is_some() {}
+
+    // 2. Driver taps Mazda OEM Return Icon -> remote Controller -> Accessory edge exits to Home!
+    let mut acc_snap = ctrl_snap.clone();
+    acc_snap.screen_owner = Entity::Accessory;
+    acc_snap.screen_permanent_owner = Entity::Accessory;
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: acc_snap.clone(),
+        },
+        500,
+        &mut engine,
+        0.5,
+    );
+    assert_eq!(engine.frame().screen, Screen::Home);
+    // Remote return MUST NOT echo a redundant ChangeModes back to iPhone!
+    assert_eq!(subsys.pop_continuity_cmd(), None);
+
+    // 3. Driver taps CarPlay on Kodo Home (FocusCarPlay) -> MUST send BOTH ChangeModes(Take(Controller))
+    //    AND RequestUi { url: "" }, and ignore stale in-flight AccessoryHas snapshots!
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+    subsys.on_kodo_action(
+        KodoAction::FocusCarPlay {
+            deep_link_maps: false,
+        },
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    let mut cmds = Vec::new();
+    while let Some(c) = subsys.pop_continuity_cmd() {
+        cmds.push(c);
+    }
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, ContinuityCommand::ChangeModes { .. })));
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, ContinuityCommand::RequestUi { url } if url.is_empty())));
+
+    // 17 ms later, stale in-flight ModesChanged(Accessory) arrives -> MUST NOT bounce to Home!
+    for dt in [17u64, 50, 120, 400] {
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: acc_snap.clone(),
+            },
+            1_000 + dt,
+            &mut engine,
+            (1_000 + dt) as f64 / 1000.0,
+        );
+        assert_eq!(
+            engine.frame().screen,
+            Screen::CarPlay,
+            "stale Accessory snapshot at +{dt} ms MUST NOT bounce CarPlay back to Home"
+        );
+        assert_eq!(
+            subsys.pop_continuity_cmd(),
+            None,
+            "stale Accessory snapshot MUST NOT spark 30 Hz Take/Untake oscillation"
+        );
+    }
+
+    // 4. iPhone confirms ModesChanged(Controller) -> grace clears IMMEDIATELY so a Mazda OEM
+    //    Return Icon tap even 100 ms later exits cleanly back to Home!
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: ctrl_snap.clone(),
+        },
+        1_450,
+        &mut engine,
+        1.45,
+    );
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: acc_snap.clone(),
+        },
+        1_550,
+        &mut engine,
+        1.55,
+    );
+    assert_eq!(
+        engine.frame().screen,
+        Screen::Home,
+        "Mazda OEM Return Icon after Controller confirmation must exit to Home immediately"
+    );
+    assert_eq!(subsys.pop_continuity_cmd(), None);
+
+    // 5. Reverse -> Off -> glctl/sync_local_screen_owner(CarPlay) sends RequestUi + resists stale Accessory!
+    subsys.on_reverse_changed(true, 2_000, &mut engine, 2.0);
+    assert_eq!(engine.frame().screen, Screen::Reverse);
+    subsys.on_reverse_changed(false, 2_500, &mut engine, 2.5);
+    assert_eq!(engine.frame().screen, Screen::Home);
+    while subsys.pop_continuity_cmd().is_some() {}
+
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), 2.6);
+    subsys.sync_local_screen_owner(Screen::CarPlay, 2_600, &mut engine, 2.6);
+    let mut cmds2 = Vec::new();
+    while let Some(c) = subsys.pop_continuity_cmd() {
+        cmds2.push(c);
+    }
+    assert!(cmds2
+        .iter()
+        .any(|c| matches!(c, ContinuityCommand::RequestUi { url } if url.is_empty())));
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: acc_snap,
+        },
+        2_620,
+        &mut engine,
+        2.62,
+    );
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+    // 6. Video stream resume while user intentionally stays on Home/Settings never auto-focuses CarPlay!
+    engine.handle_input(KodoInput::GoScreen(Screen::Settings), 3.0);
+    subsys.sync_local_screen_owner(Screen::Settings, 3_000, &mut engine, 3.0);
+    assert!(!subsys.on_video_stream_live(false, 3_100, &mut engine, 3.1));
+    assert!(!subsys.on_video_stream_live(true, 3_200, &mut engine, 3.2));
+    assert_eq!(engine.frame().screen, Screen::Settings);
+}
+
+#[test]
+fn p0_4_and_p1_3_action_feedback_loop_preserves_call_borrow_maps_deeplink_oem_return_and_bt_coex() {
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // Helper mirroring supervisor.rs:2084-2088: drains KodoEngine actions right back into DaemonSubsystems!
+    let pump_actions = |subsys: &mut DaemonSubsystems<MockAudioHardware, MockBacklightSink>,
+                        engine: &mut KodoEngine,
+                        now_ms: u64,
+                        now_s: f64| {
+        let actions: Vec<KodoAction> = engine.drain_actions().collect();
+        for act in actions {
+            subsys.on_kodo_action(act, now_ms, engine, now_s);
+        }
+    };
+
+    // 1. P1-3: Legacy video-only connect MUST emit CarPlaySessionUpdated so BT discoverability stops!
+    assert!(subsys.on_video_stream_live(true, 100, &mut engine, 0.1));
+    pump_actions(&mut subsys, &mut engine, 100, 0.1);
+    let mut saw_session_upd = false;
+    while let Some(dir) = subsys.pop_directive() {
+        if matches!(
+            dir,
+            DaemonDirective::CarPlaySessionUpdated {
+                connected: true,
+                device_name: None
+            }
+        ) {
+            saw_session_upd = true;
+        }
+    }
+    assert!(
+        saw_session_upd,
+        "legacy video-only CarPlay connect must notify PairingController to kill BT discoverability"
+    );
+    while subsys.pop_continuity_cmd().is_some() {}
+
+    // 2. Establish Continuity session + Controller snapshot, then simulate Mazda OEM Return Icon!
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+        },
+        150,
+        &mut engine,
+        0.15,
+    );
+    let mut ctrl_snap = subsys.modes.snapshot();
+    ctrl_snap.carplay_connected = true;
+    ctrl_snap.screen_owner = Entity::Controller;
+    ctrl_snap.screen_permanent_owner = Entity::Controller;
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: ctrl_snap.clone(),
+        },
+        200,
+        &mut engine,
+        0.2,
+    );
+    pump_actions(&mut subsys, &mut engine, 200, 0.2);
+    while subsys.pop_continuity_cmd().is_some() {}
+    while subsys.pop_directive().is_some() {}
+
+    // P0-4(2): Mazda OEM Return Icon (ModesChanged(Accessory)) + action feedback MUST emit ZERO ChangeModes!
+    let mut acc_snap = ctrl_snap.clone();
+    acc_snap.screen_owner = Entity::Accessory;
+    acc_snap.screen_permanent_owner = Entity::Accessory;
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: acc_snap.clone(),
+        },
+        500,
+        &mut engine,
+        0.5,
+    );
+    pump_actions(&mut subsys, &mut engine, 500, 0.5);
+    assert_eq!(engine.frame().screen, Screen::Home);
+    assert_eq!(
+        subsys.pop_continuity_cmd(),
+        None,
+        "remote OEM Return Icon must NOT echo ChangeModes(Take(Accessory))"
+    );
+
+    // 3. P0-4(1): User plays native USB audio on Home; incoming CarPlay Call borrows Screen & Audio!
+    subsys.on_kodo_action(KodoAction::UsbSetPlaying(true), 600, &mut engine, 0.6);
+    pump_actions(&mut subsys, &mut engine, 600, 0.6);
+    while subsys.pop_continuity_cmd().is_some() {}
+    while subsys.pop_directive().is_some() {}
+
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Active,
+                call_uuid: Some("borrow-call".into()),
+                display_name: Some("Alex".into()),
+                started_mono_ms: Some(700),
+                direction: Some(CallDirection::Incoming),
+                muted: false,
+            },
+        },
+        700,
+        &mut engine,
+        0.7,
+    );
+    pump_actions(&mut subsys, &mut engine, 700, 0.7);
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        subsys.modes.screen_permanent_owner(),
+        Entity::Accessory,
+        "transient Call borrow MUST NOT overwrite permanent_owner to Controller!"
+    );
+    let mut dirs = Vec::new();
+    while let Some(d) = subsys.pop_directive() {
+        dirs.push(d);
+    }
+    assert!(dirs.contains(&DaemonDirective::PauseNativeUsbAudio));
+    assert!(
+        !dirs.contains(&DaemonDirective::StopNativeUsbAudio),
+        "transient Call borrow MUST pause (not permanently stop) native USB audio!"
+    );
+    while subsys.pop_continuity_cmd().is_some() {}
+
+    // Hanging up restores Home & resumes USB audio cleanly!
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Idle,
+                call_uuid: None,
+                display_name: None,
+                started_mono_ms: None,
+                direction: None,
+                muted: false,
+            },
+        },
+        1_200,
+        &mut engine,
+        1.2,
+    );
+    pump_actions(&mut subsys, &mut engine, 1_200, 1.2);
+    assert_eq!(engine.frame().screen, Screen::Home);
+    let mut end_dirs = Vec::new();
+    while let Some(d) = subsys.pop_directive() {
+        end_dirs.push(d);
+    }
+    assert!(end_dirs.contains(&DaemonDirective::ResumeNativeUsbAudio));
+    while subsys.pop_continuity_cmd().is_some() {}
+
+    // 4. P0-4(3): Nav hard key sends RequestUi("maps:") and action feedback NEVER clobbers with RequestUi("")!
+    subsys.handle_button(CarKey::Nav, true, 2_000, &mut engine, 2.0);
+    pump_actions(&mut subsys, &mut engine, 2_000, 2.0);
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    let mut nav_urls = Vec::new();
+    while let Some(c) = subsys.pop_continuity_cmd() {
+        if let ContinuityCommand::RequestUi { url } = c {
+            nav_urls.push(url);
+        }
+    }
+    assert_eq!(
+        nav_urls,
+        vec!["maps:".to_string()],
+        "Nav hard key RequestUi(\"maps:\") must NOT be clobbered by a trailing RequestUi(\"\")"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uart5_rds_reader_uses_rs485_tds_port_b500000_and_exits_cleanly_on_eof() {
+    use greenlight_hal_mazda_gen1::tuner::linux::Rs485TdsPort;
+    use greenlight_hal_mazda_gen1::tuner::RS485_BAUD;
+
+    let path = format!("/tmp/gl_uart5_rds_test_{}.bin", std::process::id());
+    let sim = BenchRdsSimulator::new();
+    let bytes = sim.generate_jcitds_bytes(89_900, 0);
+    std::fs::write(&path, &bytes).unwrap();
+
+    let port = Rs485TdsPort::open(&path).expect("Rs485TdsPort::open");
+    assert_eq!(port.baud(), RS485_BAUD);
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
+    let handle = std::thread::spawn(move || {
+        linux_adapters::run_uart5_rds_reader_loop(port, tx);
+    });
+
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+    let _ = subsys.tuner.tune(TunerBand::Fm, 89_900);
+    while let Ok(chunk) = rx.recv() {
+        subsys.on_rs485_rds_bytes(&chunk, &mut engine);
+    }
+    handle.join().expect("reader thread exits cleanly on EOF");
+    let rds = engine.live_rds().expect("live RDS decoded from Rs485TdsPort");
+    assert_eq!(rds.ps.as_str(), "WORT");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn issue26_bench_gps_is_disabled_by_default_and_strictly_opt_in() {
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // Production default: bench GPS MUST be OFF (never teleport real cars to Madison!)
+    subsys.set_bench_gps_opt_in(false, 1_796_495_445_000);
+    assert!(!subsys.bench_gps_enabled());
+
+    subsys.on_continuity_event(
+        ContinuityEvent::LocationControl {
+            active: true,
+            mask: NmeaSentenceMask::iap2_standard(),
+        },
+        100,
+        &mut engine,
+        0.1,
+    );
+    let _ = subsys.tick(1_500, &mut engine, 1.5);
+    let mut sent_loc = 0;
+    while let Some(cmd) = subsys.pop_continuity_cmd() {
+        if matches!(cmd, ContinuityCommand::SendLocation { .. }) {
+            sent_loc += 1;
+        }
+    }
+    assert_eq!(
+        sent_loc, 0,
+        "default in-car mode must emit ZERO mock Madison GPS updates"
+    );
+
+    // Explicit GREENLIGHT_BENCH_GPS=1 opt-in: emits valid 1 Hz NMEA sentences when active
+    subsys.set_bench_gps_opt_in(true, 1_796_495_445_000);
+    assert!(subsys.bench_gps_enabled());
+    let _ = subsys.tick(2_000, &mut engine, 2.0);
+    let mut got_nmea = Vec::new();
+    while let Some(cmd) = subsys.pop_continuity_cmd() {
+        if let ContinuityCommand::SendLocation { nmea_sentences, .. } = cmd {
+            got_nmea = nmea_sentences;
+        }
+    }
+    assert_eq!(got_nmea.len(), 3, "expected $GPGGA, $GPRMC, $GPHDT bundle");
+    assert!(got_nmea[0].starts_with("$GPGGA,"));
+
+    // StopLocationInformation stops emissions immediately
+    subsys.on_continuity_event(
+        ContinuityEvent::LocationControl {
+            active: false,
+            mask: NmeaSentenceMask::iap2_standard(),
+        },
+        2_500,
+        &mut engine,
+        2.5,
+    );
+    let _ = subsys.tick(4_000, &mut engine, 4.0);
+    while let Some(cmd) = subsys.pop_continuity_cmd() {
+        assert!(
+            !matches!(cmd, ContinuityCommand::SendLocation { .. }),
+            "LocationControl(active=false) must stop bench GPS updates"
+        );
+    }
+}
+
+#[test]
+fn issue27_full_settings_hydration_debounced_volume_presets_pairings_and_in_memory_fallback() {
+    use crate::persistence::{PersistRuntime, PersistRuntimeConfig};
+    use greenlight_kodo::state::SettingKind;
+    use greenlight_persist::{
+        AutoScreenOff, IlluminationMode, PairedController, VaultBinding,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("gl-subsys-persist-{}-{n}", std::process::id()));
+    let data_dir = root.join("data");
+    let bt_dir = root.join("bt");
+    let cp_dir = root.join("cp");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&bt_dir).unwrap();
+    std::fs::create_dir_all(&cp_dir).unwrap();
+    std::fs::write(bt_dir.join("bonded"), b"BT-KEY").unwrap();
+    std::fs::write(cp_dir.join("hap"), b"CP-KEY").unwrap();
+
+    let mut cfg = PersistRuntimeConfig::for_explicit_dir(&data_dir);
+    cfg.persist = cfg
+        .persist
+        .with_vault(VaultBinding::bluez(&bt_dir))
+        .with_vault(VaultBinding::carplay_homekit(&cp_dir));
+    cfg.debounce = Duration::from_millis(30);
+
+    // Session 1: mutate ALL 10 preferences + pairing through DaemonSubsystems & KodoActions
+    {
+        let rt = PersistRuntime::start_native(cfg.clone());
+        let mut subsys = make_subsystems().with_persistence(Arc::clone(&rt));
+        let mut engine = KodoEngine::new_live();
+        subsys.init(0);
+
+        // Illumination = Night, Night Trim = -2, Auto Screen-Off = 30s, Wake for Nav = false
+        subsys.on_kodo_action(
+            KodoAction::SettingChanged {
+                cat_idx: CAT_DISPLAY,
+                row_idx: DISPLAY_ROW_ILLUMINATION,
+                value: 1,
+            },
+            10,
+            &mut engine,
+            0.01,
+        );
+        subsys.on_kodo_action(KodoAction::SetNightTrim(-2), 20, &mut engine, 0.02);
+        subsys.on_kodo_action(
+            KodoAction::SettingChanged {
+                cat_idx: CAT_DISPLAY,
+                row_idx: DISPLAY_ROW_AUTO_SCREEN_OFF,
+                value: 2,
+            },
+            30,
+            &mut engine,
+            0.03,
+        );
+        subsys.on_kodo_action(
+            KodoAction::SettingChanged {
+                cat_idx: CAT_DISPLAY,
+                row_idx: DISPLAY_ROW_WAKE_FOR_NAV,
+                value: 0,
+            },
+            40,
+            &mut engine,
+            0.04,
+        );
+        // Commander Home = Short Home (2), Reverse Guides = false, Time Format = 24h, Timezone = LA
+        subsys.on_kodo_action(
+            KodoAction::SettingChanged {
+                cat_idx: CAT_CARPLAY,
+                row_idx: CARPLAY_ROW_COMMANDER_HOME,
+                value: 2,
+            },
+            50,
+            &mut engine,
+            0.05,
+        );
+        subsys.on_kodo_action(
+            KodoAction::SettingChanged {
+                cat_idx: CAT_SYSTEM,
+                row_idx: SYSTEM_ROW_REVERSE_GUIDES,
+                value: 0,
+            },
+            60,
+            &mut engine,
+            0.06,
+        );
+        subsys.on_kodo_action(
+            KodoAction::SettingChanged {
+                cat_idx: CAT_DISPLAY,
+                row_idx: DISPLAY_ROW_TIME_FORMAT,
+                value: 1,
+            },
+            70,
+            &mut engine,
+            0.07,
+        );
+        subsys.set_timezone_pref("America/Los_Angeles");
+
+        // FM Preset + Tuned Frequency + Debounced Volume
+        assert!(subsys.save_tuner_preset(
+            0,
+            TunerBand::Fm,
+            93_100,
+            Some("KCBS".into()),
+        ));
+        subsys.on_kodo_action(KodoAction::SetFmFrequencyKhz(93_100), 80, &mut engine, 0.08);
+        subsys.on_volume_delta(6, 90, &mut engine, 0.09);
+
+        // CarPlay Pairing + Unpair last device -> clear_vault!
+        subsys
+            .record_carplay_pairing(PairedController {
+                controller_id: "phone-a".into(),
+                ltpk_hex: "cc".repeat(32),
+                device_name: Some("iPhone 17".into()),
+                bt_mac: None,
+                is_admin: true,
+                paired_epoch_s: 1_765_000_000,
+                last_seen_epoch_s: 1_765_000_000,
+            })
+            .unwrap();
+        assert!(rt.wait_until_synced(Duration::from_secs(2)));
+        assert!(subsys.remove_carplay_pairing("phone-a"));
+        subsys.on_bluetooth_bond_change(0);
+        assert!(rt.wait_until_synced(Duration::from_secs(2)));
+    }
+
+    // Session 2 (cold reboot): load from GL_DATA and hydrate fresh KodoEngine + DaemonSubsystems!
+    {
+        let rt2 = PersistRuntime::start_native(cfg);
+        let loaded = rt2.settings_snapshot();
+        assert_eq!(loaded.display.illumination_mode, IlluminationMode::Night);
+        assert_eq!(loaded.display.auto_screen_off, AutoScreenOff::Sec30);
+        assert!(!loaded.display.wake_for_nav_guidance);
+        assert!(!loaded.display.reverse_guides);
+        assert!(loaded.display.time_format_24h);
+        assert_eq!(loaded.display.timezone, "America/Los_Angeles");
+        assert_eq!(loaded.tuner.last_freq_khz, 93_100);
+        assert_eq!(loaded.tuner.preset(0).map(|p| p.freq_khz), Some(93_100));
+
+        let mut subsys2 = make_subsystems().with_persistence(Arc::clone(&rt2));
+        let mut engine2 = KodoEngine::new_live();
+        subsys2.init(0);
+        subsys2.hydrate_from_settings(&loaded, 0, &mut engine2, 0.0);
+
+        // Verify KodoEngine + DaemonSubsystems reflect EVERY hydrated setting!
+        assert_eq!(subsys2.timezone(), "America/Los_Angeles");
+        assert!(!engine2.frame().reverse_guides_on);
+        assert!(engine2.frame().is_24h);
+        assert!((engine2.frame().tuned_freq - 93.1).abs() < 0.01);
+        assert_eq!(subsys2.tuner.freq_khz(), 93_100);
+        assert_eq!(subsys2.tuner.presets()[0].freq_khz, 93_100);
+        // P2-6: Removing a preset updates in-memory `FmTunerController` AND persisted settings
+        let presets_before = subsys2.tuner.presets().len();
+        assert!(subsys2.remove_tuner_preset(0));
+        assert_eq!(subsys2.tuner.presets().len(), presets_before - 1);
+        assert!(rt2.wait_until_synced(Duration::from_secs(2)));
+        assert!(rt2.settings_snapshot().tuner.preset(0).is_none());
+        assert_eq!(
+            subsys2.backlight.config().auto_screen_off,
+            AutoScreenOffTimeout::Sec30
+        );
+        assert!(!subsys2.backlight.config().wake_for_nav);
+        assert_eq!(
+            subsys2.buttons.config().home_mapping,
+            CommanderHomeMapping::ShortExitsToGreenlight
+        );
+        assert_eq!(
+            subsys2.audio.stream_volume(HalAudioStream::Media),
+            loaded.audio.media_volume
+        );
+        assert!(matches!(
+            engine2.settings_cats()[CAT_DISPLAY].rows[DISPLAY_ROW_NIGHT_TRIM].kind,
+            SettingKind::Slider { val: -2, .. }
+        ));
+
+        // ACC OFF quiesce must NEVER interfere with 0 ms FMVSS 111 Reverse preemption!
+        assert!(rt2.trigger_acc_off_quiesce());
+        subsys2.on_reverse_changed(true, 100, &mut engine2, 0.1);
+        assert_eq!(engine2.frame().screen, Screen::Reverse);
+        assert!(subsys2.backlight_state().hardware_level >= REVERSE_MIN_BRIGHTNESS);
+        assert!(rt2.trigger_acc_on_resume());
+        assert!(rt2.wait_until_synced(Duration::from_secs(2)));
+    }
+
+    // Graceful StorageMode::InMemory fallback (bench/sim without SD p4)
+    {
+        let rt_mem = PersistRuntime::start_native(PersistRuntimeConfig::in_memory());
+        assert!(!rt_mem.storage_mode().is_persistent());
+        let mut subsys_mem = make_subsystems().with_persistence(Arc::clone(&rt_mem));
+        let mut engine_mem = KodoEngine::new_live();
+        subsys_mem.init(0);
+        subsys_mem.hydrate_from_settings(&rt_mem.settings_snapshot(), 0, &mut engine_mem, 0.0);
+        subsys_mem.set_timezone_pref("UTC");
+        assert!(rt_mem.trigger_acc_off_quiesce());
+        assert!(rt_mem.trigger_acc_on_resume());
+        assert!(rt_mem.wait_until_synced(Duration::from_secs(2)));
+        assert_eq!(rt_mem.settings_snapshot().display.timezone, "UTC");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn issue_24_native_maps_nav_key_tbt_arbitration_and_0ms_reverse_override() {
+    use greenlight_hal::{HudManeuver, ResourceOwner, WakeReason};
+    use greenlight_kodo::state::HOME_STOP_MAPS;
+    use greenlight_maps::{GuidanceState, GuidanceUpdate, NavWakeKind, WakeForNavTrigger};
+
+    fn pump<A: AudioHardware, B: BacklightSink>(
+        subsys: &mut DaemonSubsystems<A, B>,
+        engine: &mut KodoEngine,
+        now_ms: u64,
+        now_s: f64,
+    ) {
+        let actions: Vec<_> = engine.drain_actions().collect();
+        for action in actions {
+            subsys.on_kodo_action(action, now_ms, engine, now_s);
+        }
+    }
+
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+    subsys.init(0);
+    let _ = engine.step(1.0, 1.0);
+
+    // 1. CarPlay disconnected -> physical Nav opens Native Offline Maps directly!
+    subsys.handle_button(CarKey::Nav, true, 100, &mut engine, 1.1);
+    pump(&mut subsys, &mut engine, 100, 1.1);
+    assert_eq!(engine.frame().screen, Screen::Maps);
+    assert_eq!(engine.frame().home_idx, HOME_STOP_MAPS);
+
+    // 2. Connect CarPlay (idle TBT) -> physical Nav routes to CarPlay Maps ("maps:")
+    subsys.on_carplay_connected(true, 200, &mut engine, 1.2);
+    pump(&mut subsys, &mut engine, 200, 1.2);
+    while subsys.pop_continuity_cmd().is_some() {}
+
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), 1.3);
+    subsys.sync_local_screen_owner(Screen::Home, 300, &mut engine, 1.3);
+    while subsys.pop_continuity_cmd().is_some() {}
+
+    subsys.handle_button(CarKey::Nav, true, 400, &mut engine, 1.4);
+    pump(&mut subsys, &mut engine, 400, 1.4);
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    let mut saw_maps_url = false;
+    while let Some(cmd) = subsys.pop_continuity_cmd() {
+        if let ContinuityCommand::RequestUi { url } = cmd
+            && url == "maps:"
+        {
+            saw_maps_url = true;
+        }
+    }
+    assert!(
+        saw_maps_url,
+        "Nav key with CarPlay connected and idle native TBT must deep-link maps:"
+    );
+
+    // 3. Native Offline Maps claims active turn-by-turn guidance -> claims ModeArbitrator
+    //    Accessory turnByTurn ownership AND wakes a dark screen via #1 WakeTrigger!
+    let active_update = GuidanceUpdate {
+        state: GuidanceState::Navigating,
+        tbt_owner: ResourceOwner::Native,
+        current_step_index: 0,
+        maneuver: Some(HudManeuver::Left),
+        road_name: Some("E Washington Ave".into()),
+        distance_to_maneuver_m: 150,
+        remaining_distance_m: 1_900,
+        eta_seconds: 240,
+        cross_track_error_m: 1.5,
+        hud_command: None,
+        wake_trigger: Some(WakeForNavTrigger {
+            reason: WakeReason::NavigationManeuver,
+            kind: NavWakeKind::ApproachThreshold { threshold_m: 150 },
+            maneuver: HudManeuver::Left,
+            distance_m: 150,
+            road_name: Some("E Washington Ave".into()),
+        }),
+    };
+    subsys.on_native_nav_guidance(&active_update, 500);
+    assert!(!subsys.is_carplay_tbt_active());
+
+    // While Native Offline Maps owns turnByTurn (even inside CarPlay!), Nav returns straight to Screen::Maps!
+    subsys.handle_button(CarKey::Nav, true, 600, &mut engine, 1.6);
+    pump(&mut subsys, &mut engine, 600, 1.6);
+    assert_eq!(
+        engine.frame().screen,
+        Screen::Maps,
+        "Nav key must return to Native Offline Maps while Native owns turnByTurn"
+    );
+
+    // 4. Hardware Reverse preempts Screen::Maps in 0 ms and restores Screen::Maps on exit!
+    subsys.on_reverse_changed(true, 700, &mut engine, 1.7);
+    assert_eq!(engine.frame().screen, Screen::Reverse);
+    assert_eq!(engine.frame().rev_w, 1.0);
+    subsys.handle_button(CarKey::Nav, true, 750, &mut engine, 1.75);
+    assert_eq!(engine.frame().screen, Screen::Reverse);
+    subsys.on_reverse_changed(false, 800, &mut engine, 1.8);
+    assert_eq!(engine.frame().screen, Screen::Maps);
+    assert_eq!(engine.frame().rev_w, 0.0);
+
+    // 5. P1-3: Cancelling/clearing native route releases ModeArbitrator Accessory turnByTurn
+    //    and sends ChangeModes(None) + ClearHud so physical Nav stops hijacking out of CarPlay!
+    while subsys.pop_continuity_cmd().is_some() {}
+    while subsys.pop_hal_cmd().is_some() {}
+    subsys.on_native_nav_cancelled(Some(CarCommand::Hud(greenlight_hal::HudCommand::ClearHud)));
+    let mut saw_mode_release = false;
+    while let Some(cmd) = subsys.pop_continuity_cmd() {
+        if matches!(cmd, ContinuityCommand::ChangeModes { .. }) {
+            saw_mode_release = true;
+        }
+    }
+    assert!(
+        saw_mode_release,
+        "on_native_nav_cancelled must emit ChangeModes releasing Accessory turnByTurn"
+    );
+    assert!(
+        matches!(
+            subsys.pop_hal_cmd(),
+            Some(CarCommand::Hud(greenlight_hal::HudCommand::ClearHud))
+        ),
+        "on_native_nav_cancelled must forward HudCommand::ClearHud to HAL outbox"
+    );
+    subsys.handle_button(CarKey::Nav, true, 1_000, &mut engine, 2.0);
+    pump(&mut subsys, &mut engine, 1_000, 2.0);
+    assert_eq!(
+        engine.frame().screen,
+        Screen::CarPlay,
+        "After native route cancel, Nav key must resume routing to CarPlay Maps"
+    );
+
+    // 6. P1-2: Display -> Wake for Nav = Off must prevent native nav wake_trigger from waking a sleeping night screen!
+    subsys.on_illumination_changed(true, 100, 2_000, &mut engine, 3.0);
+    let mut bl_cfg = subsys.backlight.config();
+    bl_cfg.auto_screen_off = AutoScreenOffTimeout::Sec15;
+    bl_cfg.wake_for_nav = false;
+    subsys.backlight.set_config(bl_cfg, 2_000).unwrap();
+    // Complete Day->Night ramp, then enter & complete 2-stage 800 ms auto-screen-off fade
+    let _ = subsys.tick(2_500, &mut engine, 3.5);
+    let _ = subsys.tick(17_100, &mut engine, 18.1);
+    let _ = subsys.tick(18_200, &mut engine, 19.2);
+    assert_eq!(
+        subsys.backlight_state().hardware_level,
+        0,
+        "night auto-screen-off should have slept backlight before P1-2 check"
+    );
+    subsys.on_native_nav_guidance(&active_update, 19_000);
+    assert_eq!(
+        subsys.backlight_state().hardware_level,
+        0,
+        "P1-2: Wake for Nav = Off must NOT wake sleeping night screen on native nav maneuver"
+    );
+    // Re-enable Wake for Nav and let display re-sleep if needed -> same maneuver now wakes the screen cleanly!
+    let mut bl_cfg2 = subsys.backlight.config();
+    bl_cfg2.wake_for_nav = true;
+    subsys.backlight.set_config(bl_cfg2, 20_000).unwrap();
+    let _ = subsys.tick(35_100, &mut engine, 36.1);
+    let _ = subsys.tick(36_200, &mut engine, 37.2);
+    assert_eq!(subsys.backlight_state().hardware_level, 0);
+    subsys.on_native_nav_guidance(&active_update, 37_000);
+    assert!(
+        subsys.backlight_state().hardware_level > 0,
+        "Wake for Nav = On must wake sleeping night screen on native nav maneuver"
+    );
+}
