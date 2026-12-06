@@ -1851,6 +1851,22 @@ fn run_daemon_vip_loop(
     Ok(())
 }
 
+/// Apply every HAL command produced by `ProjectionCoordinator` consistently: yield playing
+/// native USB ALSA audio whenever projection acquires `AudioStream::Media`, then emit on HAL.
+fn apply_aa_hal_commands(ts_ms: u64, cmds: Vec<CarCommand>, audio_player: &mut UsbAudioPlayer) {
+    for cmd in cmds {
+        if matches!(
+            cmd,
+            CarCommand::Audio(AudioCommand::RequestFocus {
+                stream: AudioStream::Media
+            })
+        ) {
+            audio_player.yield_to_projection();
+        }
+        emit_hal_command(ts_ms, cmd);
+    }
+}
+
 /// Primary 60.0 FPS Hardware GLES2 Kodo Obsidian v1.3 Compositor Loop (Vivante GC2000 `etnaviv`)
 /// wired with Issues #1, #2, #9, and #10 (`DaemonSubsystems`, `ContinuityIpcBridge`,
 /// `AsyncAlsaAudioHardware`, `DayNightBacklightController`, `FmTunerController`).
@@ -1932,7 +1948,8 @@ fn run_kodo_gles_compositor_loop(
         match AaRuntime::start(&aa_cfg) {
             Ok(mut rt) => {
                 if init_rev {
-                    let _ = rt.coordinator_mut().on_reverse_changed(true);
+                    let step = rt.coordinator_mut().on_reverse_changed(true, 0);
+                    apply_aa_hal_commands(0, step.hal_commands, &mut audio_player);
                 }
                 Some(rt)
             }
@@ -1989,10 +2006,8 @@ fn run_kodo_gles_compositor_loop(
         if rev_hw != last_rev_hw {
             last_rev_hw = rev_hw;
             if let Some(ref mut aa_rt) = aa_runtime {
-                let step = aa_rt.coordinator_mut().on_reverse_changed(rev_hw);
-                for cmd in step.hal_commands {
-                    emit_hal_command(now_ms, cmd);
-                }
+                let step = aa_rt.coordinator_mut().on_reverse_changed(rev_hw, now_ms);
+                apply_aa_hal_commands(now_ms, step.hal_commands, &mut audio_player);
             }
             if rev_hw {
                 aa_touch_down = false;
@@ -2057,32 +2072,39 @@ fn run_kodo_gles_compositor_loop(
             .map(|h| h.magic == projection_shm::PROJECTION_MAGIC && h.active == 1 && h.frame_seq > 0)
             .unwrap_or(false);
         let video_live = dmabuf_live || shm_carplay_live;
-        let aa_active_pre = aa_runtime
+        // P1-2: Suppress raw DMABUF CarPlay attribution while AA owns VPU, is suspended for
+        // Reverse, or is within the 500 ms VPU drain grace window (prevents phantom CarPlay hijack).
+        let suppress_cp_video = aa_runtime
             .as_ref()
-            .is_some_and(|rt| rt.coordinator().is_android_auto_active());
-        if subsys.on_video_stream_live(video_live && !aa_active_pre, now_ms, &mut engine, now_s) {
+            .is_some_and(|rt| rt.coordinator().suppresses_carplay_video_attribution(now_ms));
+        if subsys.on_video_stream_live(video_live && !suppress_cp_video, now_ms, &mut engine, now_s) {
             println!("GREENLIGHT_UI_AUTO_FOCUS_CARPLAY! (dmabuf={dmabuf_live})");
         }
         let carplay_live = subsys.modes.carplay_connected();
         if let Some(ref mut aa_rt) = aa_runtime {
-            let sync_step = aa_rt.coordinator_mut().sync_connectivity(carplay_live);
-            for cmd in sync_step.hal_commands {
-                emit_hal_command(now_ms, cmd);
-            }
+            let sync_step = aa_rt
+                .coordinator_mut()
+                .sync_connectivity(carplay_live, now_ms);
+            apply_aa_hal_commands(now_ms, sync_step.hal_commands, &mut audio_player);
             let aa_conn = aa_rt.coordinator().is_android_auto_connected();
-            if aa_conn && !last_aa_connected && !carplay_live && !rev_hw {
-                if aa_rt
+            if aa_conn
+                && !last_aa_connected
+                && !carplay_live
+                && !rev_hw
+                && let Ok(step) = aa_rt
                     .coordinator_mut()
-                    .switch_to_projection(ProjectionKind::AndroidAuto)
-                    .is_ok()
-                {
-                    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
-                    println!("GREENLIGHT_UI_AUTO_FOCUS_ANDROID_AUTO!");
-                }
-            } else if carplay_live && aa_rt.coordinator().is_android_auto_active() {
-                let _ = aa_rt
+                    .switch_to_projection(ProjectionKind::AndroidAuto, now_ms)
+            {
+                apply_aa_hal_commands(now_ms, step.hal_commands, &mut audio_player);
+                engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
+                println!("GREENLIGHT_UI_AUTO_FOCUS_ANDROID_AUTO!");
+            } else if carplay_live
+                && aa_rt.coordinator().is_android_auto_active()
+                && let Ok(step) = aa_rt
                     .coordinator_mut()
-                    .switch_to_projection(ProjectionKind::CarPlay);
+                    .switch_to_projection(ProjectionKind::CarPlay, now_ms)
+            {
+                apply_aa_hal_commands(now_ms, step.hal_commands, &mut audio_player);
             }
             last_aa_connected = aa_conn;
         }
@@ -2325,10 +2347,8 @@ fn run_kodo_gles_compositor_loop(
                         rev_hw = next_rev;
                         last_rev_hw = rev_hw;
                         if let Some(ref mut aa_rt) = aa_runtime {
-                            let step = aa_rt.coordinator_mut().on_reverse_changed(rev_hw);
-                            for cmd in step.hal_commands {
-                                emit_hal_command(now_ms, cmd);
-                            }
+                            let step = aa_rt.coordinator_mut().on_reverse_changed(rev_hw, now_ms);
+                            apply_aa_hal_commands(now_ms, step.hal_commands, &mut audio_player);
                         }
                         if rev_hw {
                             aa_touch_down = false;
@@ -2435,10 +2455,8 @@ fn run_kodo_gles_compositor_loop(
                             aa_touch_down = false;
                             engine.handle_input(KodoInput::GoScreen(Screen::Home), now_s);
                             if let Some(ref mut aa_rt) = aa_runtime {
-                                let step = aa_rt.coordinator_mut().switch_to_native();
-                                for cmd in step.hal_commands {
-                                    emit_hal_command(now_ms, cmd);
-                                }
+                                let step = aa_rt.coordinator_mut().switch_to_native(now_ms);
+                                apply_aa_hal_commands(now_ms, step.hal_commands, &mut audio_player);
                             }
                         }
                     } else if in_live_aa {
@@ -2647,10 +2665,8 @@ fn run_kodo_gles_compositor_loop(
             let screen_post = engine.frame().screen;
             if screen_post != Screen::CarPlay && aa_rt.coordinator().is_android_auto_active() {
                 aa_touch_down = false;
-                let step = aa_rt.coordinator_mut().switch_to_native();
-                for cmd in step.hal_commands {
-                    emit_hal_command(ts_ms, cmd);
-                }
+                let step = aa_rt.coordinator_mut().switch_to_native(now_ms);
+                apply_aa_hal_commands(ts_ms, step.hal_commands, &mut audio_player);
             } else if screen_post == Screen::CarPlay
                 && !rev_hw
                 && !carplay_live
@@ -2658,24 +2674,12 @@ fn run_kodo_gles_compositor_loop(
                 && !aa_rt.coordinator().is_android_auto_active()
                 && let Ok(step) = aa_rt
                     .coordinator_mut()
-                    .switch_to_projection(ProjectionKind::AndroidAuto)
+                    .switch_to_projection(ProjectionKind::AndroidAuto, now_ms)
             {
-                for cmd in step.hal_commands {
-                    emit_hal_command(ts_ms, cmd);
-                }
+                apply_aa_hal_commands(ts_ms, step.hal_commands, &mut audio_player);
             }
             let (aa_hal_cmds, _) = aa_rt.coordinator().poll_background_events();
-            for cmd in aa_hal_cmds {
-                if matches!(
-                    cmd,
-                    CarCommand::Audio(AudioCommand::RequestFocus {
-                        stream: AudioStream::Media
-                    })
-                ) {
-                    audio_player.yield_to_projection();
-                }
-                emit_hal_command(ts_ms, cmd);
-            }
+            apply_aa_hal_commands(ts_ms, aa_hal_cmds, &mut audio_player);
         }
         let aa_active_now = aa_runtime
             .as_ref()

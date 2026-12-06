@@ -290,12 +290,22 @@ impl<C: AapCipher, V: VideoSink, A: AudioSink> AaSession<C, V, A> {
     }
 
     /// Send an encrypted AAP `CTRL_PING_REQUEST` keepalive probe and record `now_ms`.
+    ///
+    /// Preserves the timestamp of the *first* unacknowledged ping so repeated periodic probes
+    /// cannot reset [`Self::is_keepalive_timed_out`] while a silent peer is dropping packets.
     pub fn send_ping(&mut self, now_ms: u64) -> Result<(), AaError> {
         if self.state != AaSessionState::Running {
             return Ok(());
         }
         self.ping_seq = self.ping_seq.saturating_add(1);
-        self.last_ping_sent_ms = Some(now_ms);
+        let has_unacked_ping = match (self.last_ping_sent_ms, self.last_pong_rx_ms) {
+            (Some(sent), Some(rx)) => rx < sent,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if !has_unacked_ping {
+            self.last_ping_sent_ms = Some(now_ms);
+        }
         self.enqueue_msg(
             CH_CONTROL,
             true,

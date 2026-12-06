@@ -33,6 +33,8 @@ pub const MAX_PEM_FILE_BYTES: usize = 64 * 1024;
 const MAX_HANDSHAKE_OUTPUT_BYTES: usize = 64 * 1024;
 /// Hard cap for decrypted bytes returned by one `AapCipher::decrypt` call (`64 KiB`).
 const MAX_DECRYPTED_OUTPUT_BYTES: usize = 64 * 1024;
+/// Hard cap on queued unread bytes inside OpenSSL `rbio` (`128 KiB`, P2-1 defense-in-depth).
+const MAX_RBIO_PENDING_BYTES: usize = 128 * 1024;
 
 // OpenSSL 3.x ABI constants verified against `/usr/include/openssl/ssl.h` & `tls1.h`
 const SSL_VERIFY_NONE: c_int = 0x00;
@@ -609,6 +611,13 @@ impl OpenSslBioCipher {
     fn write_rbio(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
         if bytes.is_empty() {
             return Ok(());
+        }
+        let pending = unsafe { (self.api.bio_ctrl_pending)(self.rbio) };
+        if pending.saturating_add(bytes.len()) > MAX_RBIO_PENDING_BYTES {
+            return Err(FrameError::CipherError(format!(
+                "OpenSSL rbio pending ({pending} + {} B) exceeds {MAX_RBIO_PENDING_BYTES} B cap",
+                bytes.len()
+            )));
         }
         let mut written = 0usize;
         while written < bytes.len() {

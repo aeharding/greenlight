@@ -49,10 +49,34 @@ const TCP_TX_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum RX `read()` iterations per poll tick so a full-rate TCP flood never starves
 /// supervisor FMVSS 111 Reverse / focus-swap mailbox commands.
 const MAX_RX_CHUNKS_PER_TICK: usize = 8;
+/// Default pre-Running handshake timeout (`15 s`) so a stalled pre-TLS peer cannot DoS `:5277`.
+pub const AAP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Interval between AAP `CTRL_PING_REQUEST` keepalive probes (`3 s`).
-const AAP_KEEPALIVE_INTERVAL_MS: u64 = 3_000;
+pub const AAP_KEEPALIVE_INTERVAL_MS: u64 = 3_000;
 /// Unanswered keepalive timeout before disconnecting a silent peer (`10 s`).
-const AAP_KEEPALIVE_TIMEOUT_MS: u64 = 10_000;
+pub const AAP_KEEPALIVE_TIMEOUT_MS: u64 = 10_000;
+/// Default per-channel `aplay` spawn cooldown after a launch/pipe failure (`500 ms`, P1-3).
+pub const DEFAULT_ALSA_SPAWN_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Configurable timing bounds for the TCP `:5277` AAP session loop.
+#[derive(Debug, Clone, Copy)]
+pub struct AaTcpTimeouts {
+    pub handshake_timeout: Duration,
+    pub keepalive_interval_ms: u64,
+    pub keepalive_timeout_ms: u64,
+    pub tx_stall_timeout: Duration,
+}
+
+impl Default for AaTcpTimeouts {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: AAP_HANDSHAKE_TIMEOUT,
+            keepalive_interval_ms: AAP_KEEPALIVE_INTERVAL_MS,
+            keepalive_timeout_ms: AAP_KEEPALIVE_TIMEOUT_MS,
+            tx_stall_timeout: TCP_TX_STALL_TIMEOUT,
+        }
+    }
+}
 
 /// Suppress `SIGPIPE` on a Unix/TCP stream socket (`SO_NOSIGPIPE` on macOS; Linux uses `MSG_NOSIGNAL`).
 fn configure_no_sigpipe(fd: libc::c_int) {
@@ -283,14 +307,29 @@ pub fn is_valid_alsa_device(dev: &str) -> bool {
 /// and System (16 kHz mono) streams.
 ///
 /// Releases `aplay` child processes immediately on `on_audio_stop()` and `Drop` (kill + wait)
-/// so ALSA `hw:0,0` is never held across CarPlay/FM/USB switches or disconnects.
+/// so ALSA `hw:0,0` is never held across CarPlay/FM/USB switches or disconnects, and enforces
+/// a per-channel spawn cooldown (`DEFAULT_ALSA_SPAWN_BACKOFF`, P1-3) so a busy/failing ALSA
+/// device cannot trigger a 50 fork+exec/sec storm inside `gl-aa-tcp`.
 pub struct AlsaAaAudioSink {
     device: String,
+    aplay_bin: PathBuf,
+    spawn_backoff: Duration,
     pipes: BTreeMap<u8, Child>,
+    backoff_until: BTreeMap<u8, Instant>,
+    #[cfg(test)]
+    spawn_attempts: u64,
 }
 
 impl AlsaAaAudioSink {
     pub fn new(device: impl Into<String>) -> Self {
+        Self::with_binary_and_backoff(device, "/usr/bin/aplay", DEFAULT_ALSA_SPAWN_BACKOFF)
+    }
+
+    pub fn with_binary_and_backoff(
+        device: impl Into<String>,
+        aplay_bin: impl Into<PathBuf>,
+        spawn_backoff: Duration,
+    ) -> Self {
         let dev = device.into();
         let safe_dev = if is_valid_alsa_device(&dev) {
             dev
@@ -299,8 +338,18 @@ impl AlsaAaAudioSink {
         };
         Self {
             device: safe_dev,
+            aplay_bin: aplay_bin.into(),
+            spawn_backoff,
             pipes: BTreeMap::new(),
+            backoff_until: BTreeMap::new(),
+            #[cfg(test)]
+            spawn_attempts: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub fn spawn_attempts(&self) -> u64 {
+        self.spawn_attempts
     }
 
     fn channel_format(channel: u8) -> Option<(&'static str, &'static str)> {
@@ -318,23 +367,49 @@ impl AlsaAaAudioSink {
         }
     }
 
+    fn mark_channel_failed(&mut self, channel: u8) {
+        self.stop_channel(channel);
+        self.backoff_until
+            .insert(channel, Instant::now() + self.spawn_backoff);
+    }
+
     pub fn stop_all(&mut self) {
         let keys: Vec<u8> = self.pipes.keys().copied().collect();
         for ch in keys {
             self.stop_channel(ch);
         }
+        self.backoff_until.clear();
     }
 
     fn ensure_pipe(&mut self, channel: u8) -> Option<&mut Child> {
-        if self.pipes.contains_key(&channel) {
-            return self.pipes.get_mut(&channel);
+        let existing_exited = self
+            .pipes
+            .get_mut(&channel)
+            .map(|child| !matches!(child.try_wait(), Ok(None)));
+        match existing_exited {
+            Some(false) => return self.pipes.get_mut(&channel),
+            Some(true) => {
+                self.mark_channel_failed(channel);
+                return None;
+            }
+            None => {}
         }
-        let (rate, chans) = Self::channel_format(channel)?;
-        let aplay = Path::new("/usr/bin/aplay");
-        if !aplay.is_file() {
+        if let Some(until) = self.backoff_until.get(&channel)
+            && Instant::now() < *until
+        {
             return None;
         }
-        let child = Command::new(aplay)
+        let (rate, chans) = Self::channel_format(channel)?;
+        if !self.aplay_bin.is_file() {
+            self.backoff_until
+                .insert(channel, Instant::now() + self.spawn_backoff);
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.spawn_attempts = self.spawn_attempts.saturating_add(1);
+        }
+        let child = match Command::new(&self.aplay_bin)
             .args([
                 "-q",
                 "-D",
@@ -352,7 +427,14 @@ impl AlsaAaAudioSink {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .ok()?;
+        {
+            Ok(c) => c,
+            Err(_) => {
+                self.backoff_until
+                    .insert(channel, Instant::now() + self.spawn_backoff);
+                return None;
+            }
+        };
         // Set `O_NONBLOCK` on child stdin pipe so a stalled ALSA device can never block
         // `gl-aa-tcp` from processing FMVSS 111 Reverse or focus-swap commands.
         if let Some(ref stdin) = child.stdin {
@@ -372,9 +454,11 @@ impl AlsaAaAudioSink {
 impl AudioSink for AlsaAaAudioSink {
     fn on_audio_setup(&mut self, channel: u8) {
         self.stop_channel(channel);
+        self.backoff_until.remove(&channel);
     }
 
     fn on_audio_start(&mut self, channel: u8, _session_id: i32) {
+        self.backoff_until.remove(&channel);
         let _ = self.ensure_pipe(channel);
     }
 
@@ -404,7 +488,7 @@ impl AudioSink for AlsaAaAudioSink {
             false
         };
         if write_failed {
-            self.stop_channel(channel);
+            self.mark_channel_failed(channel);
         }
     }
 
@@ -591,10 +675,8 @@ fn flush_tx_nonblocking(fd: libc::c_int, tx_buf: &mut VecDeque<u8>) -> io::Resul
     Ok(total)
 }
 
-/// Run the non-blocking TCP `:5277` Wireless Android Auto server loop until `shared.shutdown`.
-///
-/// Handles reconnects cleanly, enforces `configure_aap_tcp_stream`, pre-TLS `>= 2020` wall-clock
-/// validation, one-shot `TCP_QUICKACK` flushing, bounded TX stall detection, and keepalive pings.
+/// Run the non-blocking TCP `:5277` Wireless Android Auto server loop with production timeouts
+/// (`15 s` pre-Running handshake deadline, `3 s` ping interval, `10 s` keepalive timeout, `5 s` TX stall).
 pub fn run_aa_tcp_server<C, V, A>(
     listener: TcpListener,
     profile: HeadUnitProfile,
@@ -603,6 +685,35 @@ pub fn run_aa_tcp_server<C, V, A>(
     audio_sink: A,
     clock_fn: WallClockFn,
     shared: Arc<AaWorkerShared>,
+) -> io::Result<()>
+where
+    C: AapCipher,
+    V: VideoSink,
+    A: AudioSink,
+{
+    run_aa_tcp_server_with_timeouts(
+        listener,
+        profile,
+        cipher,
+        video_sink,
+        audio_sink,
+        clock_fn,
+        shared,
+        AaTcpTimeouts::default(),
+    )
+}
+
+/// Run the non-blocking TCP `:5277` Wireless Android Auto server loop with explicit `timeouts`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_aa_tcp_server_with_timeouts<C, V, A>(
+    listener: TcpListener,
+    profile: HeadUnitProfile,
+    cipher: C,
+    video_sink: V,
+    audio_sink: A,
+    clock_fn: WallClockFn,
+    shared: Arc<AaWorkerShared>,
+    timeouts: AaTcpTimeouts,
 ) -> io::Result<()>
 where
     C: AapCipher,
@@ -697,6 +808,7 @@ where
             &mut current_focus,
             &shared,
             boot_t,
+            timeouts,
         );
 
         let _ = session.on_tcp_disconnected();
@@ -714,6 +826,7 @@ fn drive_active_tcp_session<C, V, A>(
     current_focus: &mut ProjectionFocusMode,
     shared: &Arc<AaWorkerShared>,
     boot_t: Instant,
+    timeouts: AaTcpTimeouts,
 ) where
     C: AapCipher,
     V: VideoSink,
@@ -722,8 +835,9 @@ fn drive_active_tcp_session<C, V, A>(
     let fd = stream.as_raw_fd();
     let mut tx_buf: VecDeque<u8> = VecDeque::with_capacity(8192);
     let mut rx_chunk = [0u8; 16 * 1024];
+    let conn_started = Instant::now();
     let mut tx_stall_since: Option<Instant> = None;
-    let mut last_ping_ms: u64 = boot_t.elapsed().as_millis() as u64;
+    let mut last_ping_probe_ms: u64 = boot_t.elapsed().as_millis() as u64;
 
     if push_tx_bounded(&mut tx_buf, session.take_tx_bytes()).is_err() {
         return;
@@ -777,7 +891,7 @@ fn drive_active_tcp_session<C, V, A>(
                 }
                 Ok(_) => {
                     let stall = tx_stall_since.get_or_insert_with(Instant::now);
-                    if stall.elapsed() >= TCP_TX_STALL_TIMEOUT {
+                    if stall.elapsed() >= timeouts.tx_stall_timeout {
                         eprintln!("GREENLIGHT_AA_TCP_TX_STALL: dropping wedged peer");
                         return;
                     }
@@ -791,15 +905,26 @@ fn drive_active_tcp_session<C, V, A>(
             tx_stall_since = None;
         }
 
-        // 3. Periodic keepalive ping & unanswered timeout check once Running.
+        // 3. Enforce pre-Running handshake deadline (P1-1) & Running keepalive timeout.
         let now_ms = boot_t.elapsed().as_millis() as u64;
-        if session.is_running() {
-            if session.is_keepalive_timed_out(now_ms, AAP_KEEPALIVE_TIMEOUT_MS) {
-                eprintln!("GREENLIGHT_AA_KEEPALIVE_TIMEOUT: peer silent > {AAP_KEEPALIVE_TIMEOUT_MS} ms");
+        if !session.is_running() {
+            if conn_started.elapsed() >= timeouts.handshake_timeout {
+                eprintln!(
+                    "GREENLIGHT_AA_HANDSHAKE_TIMEOUT: peer did not reach Running within {} ms",
+                    timeouts.handshake_timeout.as_millis()
+                );
                 return;
             }
-            if now_ms.saturating_sub(last_ping_ms) >= AAP_KEEPALIVE_INTERVAL_MS {
-                last_ping_ms = now_ms;
+        } else {
+            if session.is_keepalive_timed_out(now_ms, timeouts.keepalive_timeout_ms) {
+                eprintln!(
+                    "GREENLIGHT_AA_KEEPALIVE_TIMEOUT: peer silent > {} ms",
+                    timeouts.keepalive_timeout_ms
+                );
+                return;
+            }
+            if now_ms.saturating_sub(last_ping_probe_ms) >= timeouts.keepalive_interval_ms {
+                last_ping_probe_ms = now_ms;
                 if session.send_ping(now_ms).is_err()
                     || push_tx_bounded(&mut tx_buf, session.take_tx_bytes()).is_err()
                 {

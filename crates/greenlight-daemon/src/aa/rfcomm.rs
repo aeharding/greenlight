@@ -126,18 +126,29 @@ pub trait BtCoexExecutor: Send + Sync {
 
     /// Apply `WppAction::ConfigureBtCoex` directives for an incoming RFCOMM peer.
     ///
-    /// MUST preserve Bluetooth HFP (eSCO) for calls when `keep_hfp_alive == true`.
+    /// MUST preserve Bluetooth HFP (eSCO) for calls when `keep_hfp_alive == true` and observe
+    /// `shutdown` promptly between external CLI calls.
     fn configure_bt_coex(
         &self,
         peer_mac: Option<&str>,
         block_a2dp_avdtp: bool,
         keep_hfp_alive: bool,
+        shutdown: &AtomicBool,
     ) -> Result<(), String>;
 }
 
-/// Run an external BlueZ CLI tool with a strict wall-clock timeout (kills & reaps on timeout
-/// so a wedged `bluetoothd` never hangs `gl-aa-rfcomm` or leaks zombie child processes).
-fn run_cmd_bounded(bin: &Path, args: &[&str], timeout: Duration) -> Result<bool, String> {
+/// Run an external BlueZ CLI tool with a strict wall-clock timeout and shutdown cancellation
+/// (kills & reaps on timeout or shutdown so a wedged `bluetoothd` never hangs `gl-aa-rfcomm`
+/// or `AaRuntime::drop` or leaks zombie child processes).
+fn run_cmd_bounded(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+    shutdown: &AtomicBool,
+) -> Result<bool, String> {
+    if shutdown.load(Ordering::Acquire) {
+        return Ok(false);
+    }
     let mut child = Command::new(bin)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -150,6 +161,11 @@ fn run_cmd_bounded(bin: &Path, args: &[&str], timeout: Duration) -> Result<bool,
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status.success()),
             Ok(None) => {
+                if shutdown.load(Ordering::Acquire) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(false);
+                }
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -167,7 +183,7 @@ fn run_cmd_bounded(bin: &Path, args: &[&str], timeout: Duration) -> Result<bool,
 }
 
 /// Production BlueZ coexistence executor (`sdptool` + profile-scoped `bluetoothctl` commands,
-/// zero shell interpolation, strict Bluetooth MAC validation, bounded 2 s command timeouts).
+/// zero shell interpolation, strict Bluetooth MAC validation, bounded command timeouts).
 #[derive(Debug, Default)]
 pub struct LinuxBluezCoexExecutor;
 
@@ -186,7 +202,13 @@ impl BtCoexExecutor for LinuxBluezCoexExecutor {
         }
         let ch_arg = format!("--channel={channel}");
         let uuid_arg = format!("--uuid={WPP_RFCOMM_UUID}");
-        if run_cmd_bounded(sdptool, &["add", &ch_arg, &uuid_arg, "SP"], Duration::from_secs(2))? {
+        let no_cancel = AtomicBool::new(false);
+        if run_cmd_bounded(
+            sdptool,
+            &["add", &ch_arg, &uuid_arg, "SP"],
+            Duration::from_secs(2),
+            &no_cancel,
+        )? {
             println!("GREENLIGHT_AA_SDP_REGISTERED: ch={channel} uuid={WPP_RFCOMM_UUID}");
             Ok(())
         } else {
@@ -199,6 +221,7 @@ impl BtCoexExecutor for LinuxBluezCoexExecutor {
         peer_mac: Option<&str>,
         block_a2dp_avdtp: bool,
         keep_hfp_alive: bool,
+        shutdown: &AtomicBool,
     ) -> Result<(), String> {
         if let Some(mac) = peer_mac
             && !is_valid_bt_mac(mac)
@@ -209,7 +232,7 @@ impl BtCoexExecutor for LinuxBluezCoexExecutor {
             "GREENLIGHT_AA_BT_COEX: peer={} block_a2dp_avdtp={block_a2dp_avdtp} keep_hfp_alive={keep_hfp_alive}",
             peer_mac.unwrap_or("unknown")
         );
-        if !block_a2dp_avdtp {
+        if !block_a2dp_avdtp || shutdown.load(Ordering::Acquire) {
             return Ok(());
         }
         let Some(mac) = peer_mac else {
@@ -221,8 +244,17 @@ impl BtCoexExecutor for LinuxBluezCoexExecutor {
         }
         // Selectively disconnect ONLY A2DP Audio Source/Sink UUIDs so HFP (eSCO) stays untouched!
         // Never issue a blanket `bluetoothctl disconnect <mac>` when `keep_hfp_alive == true`.
+        // Re-check `shutdown` before each call so `AaRuntime::drop` stays fast if `bluetoothd` stalls.
         for uuid in [BT_UUID_A2DP_SOURCE, BT_UUID_A2DP_SINK] {
-            let _ = run_cmd_bounded(btctl, &["disconnect", mac, uuid], Duration::from_secs(2));
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = run_cmd_bounded(
+                btctl,
+                &["disconnect", mac, uuid],
+                Duration::from_secs(1),
+                shutdown,
+            );
         }
         Ok(())
     }
@@ -286,6 +318,7 @@ pub fn drive_wpp_stream<S: Read + Write>(
                             outcome.peer_mac.as_deref(),
                             block_a2dp_avdtp,
                             keep_hfp_alive,
+                            shutdown,
                         )?;
                         outcome.coex_applied = true;
                     }

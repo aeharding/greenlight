@@ -1765,3 +1765,26 @@ fn p0_6_and_p1_rotary_i32_min_wpp_redaction_validation_proto_tags_and_separate_s
     vch.on_message(MEDIA_DATA, &sps_plus_p, &mut vsink).unwrap();
     assert_eq!(vsink.frames_written(), 1);
 }
+
+#[test]
+fn p1_1_repeated_send_ping_never_resets_unacked_keepalive_timeout() {
+    let (mut hu, _phone) = establish_full_aa_session();
+
+    // Send repeated 3 s keepalive probes without any CTRL_PING_RESPONSE:
+    // the FIRST unacked timestamp (1_000 ms) must be preserved so 10 s timeout fires at 11_000 ms!
+    hu.send_ping(1_000).unwrap();
+    let _ = hu.take_tx_bytes();
+    assert!(!hu.is_keepalive_timed_out(4_000, 10_000));
+
+    hu.send_ping(4_000).unwrap();
+    let _ = hu.take_tx_bytes();
+    hu.send_ping(7_000).unwrap();
+    let _ = hu.take_tx_bytes();
+    hu.send_ping(10_000).unwrap();
+    let _ = hu.take_tx_bytes();
+
+    assert!(
+        hu.is_keepalive_timed_out(11_000, 10_000),
+        "repeated send_ping without pong must NOT postpone keepalive timeout!"
+    );
+}

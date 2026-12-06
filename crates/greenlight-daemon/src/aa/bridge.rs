@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_CARPLAY_DIRECTIVES: usize = 64;
+/// VPU DMABUF drain grace window (`500 ms`, P1-2) after Android Auto leaves active video
+/// ownership so draining CODA960 frames cannot falsely trigger phantom CarPlay attribution.
+pub const AA_VPU_DRAIN_GRACE_MS: u64 = 500;
 
 /// Directives emitted by `CarPlayProjectionAdapter` for `supervisor.rs` to apply to the
 /// existing CarPlay HID UDP / Continuity IPC path.
@@ -216,6 +219,7 @@ pub struct ProjectionCoordinator {
     switcher: ProjectionSwitcher,
     carplay_shared: Arc<CarPlayBridgeShared>,
     aa_shared: Arc<AaWorkerShared>,
+    aa_vpu_grace_until_ms: Option<u64>,
 }
 
 impl ProjectionCoordinator {
@@ -230,6 +234,7 @@ impl ProjectionCoordinator {
             switcher,
             carplay_shared,
             aa_shared,
+            aa_vpu_grace_until_ms: None,
         }
     }
 
@@ -244,6 +249,22 @@ impl ProjectionCoordinator {
         self.aa_shared.connected.load(Ordering::Acquire)
     }
 
+    /// Returns `true` when raw VPU DMABUF liveness (`video_live`) belongs to Android Auto —
+    /// either because AA is actively projecting, AA is suspended for FMVSS 111 Reverse, or
+    /// `greenlight-vpu` is still draining AA's last frame inside `AA_VPU_DRAIN_GRACE_MS` (P1-2).
+    pub fn suppresses_carplay_video_attribution(&self, now_ms: u64) -> bool {
+        if self.is_android_auto_active() {
+            return true;
+        }
+        if self.switcher.is_reverse_engaged()
+            && self.switcher.suspended_projection() == Some(ProjectionKind::AndroidAuto)
+        {
+            return true;
+        }
+        self.aa_vpu_grace_until_ms
+            .is_some_and(|until| now_ms < until)
+    }
+
     #[cfg(test)]
     pub fn is_carplay_connected(&self) -> bool {
         self.carplay_shared.is_connected()
@@ -251,6 +272,10 @@ impl ProjectionCoordinator {
 
     pub fn request_aa_disconnect(&self) {
         self.aa_shared.send_cmd(AaWorkerCmd::Disconnect);
+    }
+
+    fn arm_vpu_drain_grace(&mut self, now_ms: u64) {
+        self.aa_vpu_grace_until_ms = Some(now_ms.saturating_add(AA_VPU_DRAIN_GRACE_MS));
     }
 
     fn wrap_outcome(&self, outcome: SwitchOutcome) -> CoordinatorStep {
@@ -265,7 +290,8 @@ impl ProjectionCoordinator {
     }
 
     /// FMVSS 111 `0 ms` Reverse transition (never fails; always forces `BackupCamera` when `true`).
-    pub fn on_reverse_changed(&mut self, engaged: bool) -> CoordinatorStep {
+    pub fn on_reverse_changed(&mut self, engaged: bool, now_ms: u64) -> CoordinatorStep {
+        let was_aa_active = self.is_android_auto_active();
         let outcome = self
             .switcher
             .on_reverse_changed(engaged)
@@ -284,11 +310,16 @@ impl ProjectionCoordinator {
                 },
                 hal_commands: Vec::new(),
             });
+        if engaged && was_aa_active {
+            self.arm_vpu_drain_grace(now_ms);
+        }
         self.wrap_outcome(outcome)
     }
 
     /// Update live connectivity flags for both CarPlay and Android Auto and reconcile surface fallback.
-    pub fn sync_connectivity(&mut self, carplay_live: bool) -> CoordinatorStep {
+    pub fn sync_connectivity(&mut self, carplay_live: bool, now_ms: u64) -> CoordinatorStep {
+        let was_aa_surface = self.switcher.active_surface()
+            == ProjectionSurface::Projection(ProjectionKind::AndroidAuto);
         self.carplay_shared.set_connected(carplay_live);
         let outcome = self
             .switcher
@@ -298,22 +329,42 @@ impl ProjectionCoordinator {
                 plane_action: PlaneSwapAction::Unchanged,
                 hal_commands: Vec::new(),
             });
+        if was_aa_surface
+            && outcome.active_surface
+                != ProjectionSurface::Projection(ProjectionKind::AndroidAuto)
+        {
+            self.arm_vpu_drain_grace(now_ms);
+        }
         self.wrap_outcome(outcome)
     }
 
     /// Atomically swap to Wireless CarPlay or Wireless Android Auto (`< 50 ms`, warm handoff).
-    pub fn switch_to_projection(&mut self, kind: ProjectionKind) -> Result<CoordinatorStep, HalError> {
+    pub fn switch_to_projection(
+        &mut self,
+        kind: ProjectionKind,
+        now_ms: u64,
+    ) -> Result<CoordinatorStep, HalError> {
+        let was_aa_active = self.is_android_auto_active();
         let outcome = self.switcher.switch_to_projection(kind)?;
+        if was_aa_active && kind != ProjectionKind::AndroidAuto {
+            self.arm_vpu_drain_grace(now_ms);
+        } else if kind == ProjectionKind::AndroidAuto {
+            self.aa_vpu_grace_until_ms = None;
+        }
         Ok(self.wrap_outcome(outcome))
     }
 
     /// Return to Native Greenlight OS UI while keeping connected projections warm in background.
-    pub fn switch_to_native(&mut self) -> CoordinatorStep {
+    pub fn switch_to_native(&mut self, now_ms: u64) -> CoordinatorStep {
+        let was_aa_active = self.is_android_auto_active();
         let outcome = self.switcher.switch_to_native().unwrap_or(SwitchOutcome {
             active_surface: self.switcher.active_surface(),
             plane_action: PlaneSwapAction::Unchanged,
             hal_commands: Vec::new(),
         });
+        if was_aa_active {
+            self.arm_vpu_drain_grace(now_ms);
+        }
         self.wrap_outcome(outcome)
     }
 

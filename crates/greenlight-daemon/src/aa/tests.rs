@@ -1,18 +1,19 @@
-use super::bridge::{CarPlayDirective, ProjectionCoordinator};
+use super::bridge::{AA_VPU_DRAIN_GRACE_MS, CarPlayDirective, ProjectionCoordinator};
 use super::rfcomm::{
     BtCoexExecutor, drive_wpp_stream, format_bt_bdaddr_le, load_runtime_wifi_ap_config,
 };
 use super::tls::{MAX_PEM_FILE_BYTES, OpenSslBioCipher, TlsRole, read_pem_file_secure};
 use super::transport::{
-    AaWorkerCmd, AaWorkerMailbox, AaWorkerShared, MAX_AA_CTRL_CMDS, VpuStreamVideoSink,
-    is_valid_alsa_device, run_aa_tcp_server,
+    AaTcpTimeouts, AaWorkerCmd, AaWorkerMailbox, AaWorkerShared, AlsaAaAudioSink,
+    MAX_AA_CTRL_CMDS, VpuStreamVideoSink, is_valid_alsa_device, run_aa_tcp_server,
+    run_aa_tcp_server_with_timeouts,
 };
 use super::AaRuntimeConfig;
 use greenlight_aa::channels::{
-    AAP_VERSION_MAJOR, AAP_VERSION_MINOR, CH_CONTROL, CH_INPUT, CH_SENSOR, CH_VIDEO,
-    CTRL_AUTH_COMPLETE, CTRL_CHANNEL_OPEN_REQUEST, CTRL_CHANNEL_OPEN_RESPONSE,
-    CTRL_SERVICE_DISCOVERY_REQUEST, CTRL_SERVICE_DISCOVERY_RESPONSE, CTRL_SSL_HANDSHAKE,
-    CTRL_VERSION_REQUEST, CTRL_VERSION_RESPONSE,
+    AAP_VERSION_MAJOR, AAP_VERSION_MINOR, CH_AUDIO_MEDIA, CH_CONTROL, CH_INPUT, CH_SENSOR,
+    CH_VIDEO, CTRL_AUTH_COMPLETE, CTRL_CHANNEL_OPEN_REQUEST, CTRL_CHANNEL_OPEN_RESPONSE,
+    CTRL_PING_REQUEST, CTRL_SERVICE_DISCOVERY_REQUEST, CTRL_SERVICE_DISCOVERY_RESPONSE,
+    CTRL_SSL_HANDSHAKE, CTRL_VERSION_REQUEST, CTRL_VERSION_RESPONSE,
 };
 use greenlight_aa::frame::{AapDeframer, AapMessage, MAX_FRAME_PAYLOAD, TlsFramePolicy};
 use greenlight_aa::input::INPUT_EVENT_INDICATION;
@@ -24,11 +25,12 @@ use greenlight_aa::video::{
 };
 use greenlight_aa::wpp::{WppFrameDecoder, WppMessage};
 use greenlight_aa::{
-    AapCipher, HeadUnitProfile, LoopbackTestCipher, NullAudioSink, PlaneSwapAction,
+    AapCipher, AudioSink, HeadUnitProfile, LoopbackTestCipher, NullAudioSink, PlaneSwapAction,
     ProjectionFocusMode, ProjectionSurface,
 };
 use greenlight_hal::{
-    CarKey, InputEvent, ProjectionKind, RotaryId, TouchPhase, VehicleEvent,
+    AudioCommand, AudioStream, CarCommand, CarKey, InputEvent, ProjectionKind, RotaryId,
+    TouchPhase, VehicleEvent,
 };
 use std::fs;
 use std::io::{Read, Write};
@@ -171,6 +173,7 @@ impl BtCoexExecutor for RecordingCoex {
         peer_mac: Option<&str>,
         block_a2dp_avdtp: bool,
         keep_hfp_alive: bool,
+        _shutdown: &AtomicBool,
     ) -> Result<(), String> {
         self.coex_calls
             .lock()
@@ -543,7 +546,7 @@ fn e2e_real_openssl_tls_over_loopback_tcp_to_vpu_unix_socket_and_reverse_preempt
 
     // 5. Activate AndroidAuto via ProjectionCoordinator -> HU emits VideoFocusNotification(Projected)
     let step = coord
-        .switch_to_projection(ProjectionKind::AndroidAuto)
+        .switch_to_projection(ProjectionKind::AndroidAuto, 1_000)
         .unwrap();
     assert_eq!(
         step.active_surface,
@@ -671,7 +674,7 @@ fn e2e_real_openssl_tls_over_loopback_tcp_to_vpu_unix_socket_and_reverse_preempt
     assert_eq!((touch_msg.channel, touch_msg.msg_type), (CH_INPUT, INPUT_EVENT_INDICATION));
 
     // 8. Engage FMVSS 111 Reverse -> unconditional BackupCamera, releases held touch + drops VPU socket!
-    let rev_step = coord.on_reverse_changed(true);
+    let rev_step = coord.on_reverse_changed(true, 2_000);
     assert_eq!(rev_step.active_surface, ProjectionSurface::BackupCamera);
     assert!(matches!(
         rev_step.plane_action,
@@ -710,7 +713,7 @@ fn e2e_real_openssl_tls_over_loopback_tcp_to_vpu_unix_socket_and_reverse_preempt
     assert_eq!(vpu_stream.read(&mut eof_buf).unwrap_or(0), 0);
 
     // 9. Disengage Reverse -> restores warm Android Auto surface cleanly!
-    let exit_step = coord.on_reverse_changed(false);
+    let exit_step = coord.on_reverse_changed(false, 2_500);
     assert_eq!(
         exit_step.active_surface,
         ProjectionSurface::Projection(ProjectionKind::AndroidAuto)
@@ -795,12 +798,14 @@ fn projection_coordinator_warm_carplay_aa_swap_and_vehicle_fanout() {
 
     // Both Wireless CarPlay and Wireless Android Auto are warm & connected concurrently.
     aa_shared.connected.store(true, Ordering::Release);
-    let _ = coord.sync_connectivity(true);
+    let _ = coord.sync_connectivity(true, 100);
     assert!(coord.is_carplay_connected());
     assert!(coord.is_android_auto_connected());
 
     // Activate CarPlay first
-    let s1 = coord.switch_to_projection(ProjectionKind::CarPlay).unwrap();
+    let s1 = coord
+        .switch_to_projection(ProjectionKind::CarPlay, 200)
+        .unwrap();
     assert_eq!(
         s1.active_surface,
         ProjectionSurface::Projection(ProjectionKind::CarPlay)
@@ -811,7 +816,7 @@ fn projection_coordinator_warm_carplay_aa_swap_and_vehicle_fanout() {
 
     // Warm `< 50 ms` swap from CarPlay -> Android Auto
     let s2 = coord
-        .switch_to_projection(ProjectionKind::AndroidAuto)
+        .switch_to_projection(ProjectionKind::AndroidAuto, 300)
         .unwrap();
     assert_eq!(
         s2.plane_action,
@@ -852,7 +857,7 @@ fn projection_coordinator_warm_carplay_aa_swap_and_vehicle_fanout() {
 
     // If Android Auto disconnects unexpectedly, coordinator falls back cleanly to warm CarPlay!
     aa_shared.connected.store(false, Ordering::Release);
-    let s3 = coord.sync_connectivity(true);
+    let s3 = coord.sync_connectivity(true, 400);
     assert_eq!(
         s3.active_surface,
         ProjectionSurface::Projection(ProjectionKind::CarPlay)
@@ -916,4 +921,263 @@ fn aa_runtime_config_is_strictly_opt_in_and_validates_alsa_device() {
     assert_eq!(parsed.cert_path, PathBuf::from("/tmp/custom-cert.pem"));
     assert_eq!(parsed.key_path, PathBuf::from("/tmp/custom-key.pem"));
     let _ = CarKey::Back;
+}
+
+#[test]
+fn p1_1_stalled_pre_tls_peer_hits_handshake_timeout_and_allows_reconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(AaWorkerShared::new(Arc::clone(&shutdown)));
+    let shared_bg = Arc::clone(&shared);
+
+    let timeouts = AaTcpTimeouts {
+        handshake_timeout: Duration::from_millis(120),
+        keepalive_interval_ms: 40,
+        keepalive_timeout_ms: 150,
+        tx_stall_timeout: Duration::from_secs(1),
+    };
+    let srv = thread::spawn(move || {
+        run_aa_tcp_server_with_timeouts(
+            listener,
+            HeadUnitProfile::mazda_gen1(),
+            LoopbackTestCipher::default(),
+            VpuStreamVideoSink::new("/nonexistent/vpu.sock"),
+            NullAudioSink,
+            Arc::new(|| Ok(1_765_000_000u64)),
+            shared_bg,
+            timeouts,
+        )
+        .unwrap();
+    });
+
+    // Stalled peer connects, reads CTRL_VERSION_REQUEST, then sends nothing -> server must close!
+    let mut stalled = TcpStream::connect(addr).unwrap();
+    stalled
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let first_n = stalled.read(&mut buf).unwrap();
+    assert!(first_n > 0, "HU should send CTRL_VERSION_REQUEST");
+    // Next read must observe EOF once handshake_timeout (120 ms) fires.
+    let eof_n = stalled.read(&mut buf).unwrap_or(0);
+    assert_eq!(eof_n, 0, "stalled pre-TLS peer must be disconnected on handshake timeout");
+
+    // A legitimate 2nd peer immediately connects and receives CTRL_VERSION_REQUEST (no DoS!).
+    let mut peer2 = TcpStream::connect(addr).unwrap();
+    peer2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let second_n = peer2.read(&mut buf).unwrap();
+    assert!(second_n > 0, "2nd peer must be accepted cleanly after stalled peer drops");
+
+    drop(peer2);
+    drop(stalled);
+    shutdown.store(true, Ordering::Release);
+    srv.join().unwrap();
+}
+
+#[test]
+fn p1_1_silent_running_peer_triggers_keepalive_timeout_despite_repeated_pings() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(AaWorkerShared::new(Arc::clone(&shutdown)));
+    let shared_bg = Arc::clone(&shared);
+
+    // Crucial ratio: keepalive_interval (35 ms) << keepalive_timeout (140 ms) matching 3 s << 10 s!
+    let timeouts = AaTcpTimeouts {
+        handshake_timeout: Duration::from_secs(3),
+        keepalive_interval_ms: 35,
+        keepalive_timeout_ms: 140,
+        tx_stall_timeout: Duration::from_secs(1),
+    };
+    let srv = thread::spawn(move || {
+        run_aa_tcp_server_with_timeouts(
+            listener,
+            HeadUnitProfile::mazda_gen1(),
+            LoopbackTestCipher::new(0x5A),
+            VpuStreamVideoSink::new("/nonexistent/vpu.sock"),
+            NullAudioSink,
+            Arc::new(|| Ok(1_765_000_000u64)),
+            shared_bg,
+            timeouts,
+        )
+        .unwrap();
+    });
+
+    let mut phone = TcpStream::connect(addr).unwrap();
+    phone.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut deframer = AapDeframer::new();
+    deframer.set_tls_policy(TlsFramePolicy::PreTlsControlOnly);
+    let mut phone_cipher = LoopbackTestCipher::new(0x5A);
+
+    // Reach Running state cleanly
+    let ver = read_aap_msg_from_stream(&mut phone, &mut deframer, None, Duration::from_secs(2));
+    assert_eq!(ver.msg_type, CTRL_VERSION_REQUEST);
+    let mut vr = Vec::with_capacity(6);
+    vr.extend_from_slice(&AAP_VERSION_MAJOR.to_be_bytes());
+    vr.extend_from_slice(&AAP_VERSION_MINOR.to_be_bytes());
+    vr.extend_from_slice(&0u16.to_be_bytes());
+    write_aap_msg(&mut phone, CH_CONTROL, true, false, CTRL_VERSION_RESPONSE, vr, None);
+
+    let hello = read_aap_msg_from_stream(&mut phone, &mut deframer, None, Duration::from_secs(2));
+    assert_eq!(hello.msg_type, CTRL_SSL_HANDSHAKE);
+    let reply = phone_cipher.step_handshake(&hello.payload).unwrap();
+    write_aap_msg(&mut phone, CH_CONTROL, true, false, CTRL_SSL_HANDSHAKE, reply, None);
+    let auth = read_aap_msg_from_stream(&mut phone, &mut deframer, None, Duration::from_secs(2));
+    assert_eq!(auth.msg_type, CTRL_AUTH_COMPLETE);
+    deframer.set_tls_policy(TlsFramePolicy::PostTlsEncryptedOnly);
+
+    write_aap_msg(
+        &mut phone,
+        CH_CONTROL,
+        true,
+        true,
+        CTRL_SERVICE_DISCOVERY_REQUEST,
+        Vec::new(),
+        Some(&mut phone_cipher),
+    );
+    let sdr = read_aap_msg_from_stream(
+        &mut phone,
+        &mut deframer,
+        Some(&mut phone_cipher),
+        Duration::from_secs(2),
+    );
+    assert_eq!(sdr.msg_type, CTRL_SERVICE_DISCOVERY_RESPONSE);
+    assert!(wait_until(500, || shared.connected.load(Ordering::Acquire)));
+
+    // Stay completely silent (never reply CTRL_PING_RESPONSE): HU must emit multiple pings
+    // AND disconnect cleanly once 140 ms elapses from the FIRST unacknowledged ping!
+    let mut pings_seen = 0u32;
+    let mut chunk = [0u8; 2048];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        assert!(Instant::now() < deadline, "keepalive timeout never fired!");
+        match phone.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                deframer.push_bytes(&chunk[..n]).unwrap();
+                while let Some(msg) = deframer.next_message(Some(&mut phone_cipher)).unwrap() {
+                    if msg.channel == CH_CONTROL && msg.msg_type == CTRL_PING_REQUEST {
+                        pings_seen += 1;
+                    }
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(pings_seen >= 2, "expected >= 2 periodic pings before timeout, got {pings_seen}");
+    assert!(
+        wait_until(500, || !shared.connected.load(Ordering::Acquire)),
+        "shared.connected must clear after keepalive timeout"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    srv.join().unwrap();
+}
+
+#[test]
+fn p1_2_reverse_and_home_suppress_phantom_carplay_video_and_drain_hal_focus() {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let aa_shared = Arc::new(AaWorkerShared::new(Arc::clone(&shutdown)));
+    let mut coord = ProjectionCoordinator::new(Arc::clone(&aa_shared));
+
+    // Only Android Auto is connected (no iPhone / CarPlay!).
+    aa_shared.connected.store(true, Ordering::Release);
+    let _ = coord.sync_connectivity(false, 100);
+    assert!(!coord.suppresses_carplay_video_attribution(100));
+
+    // Queue Media RequestFocus from AA worker to prove switch_to_projection drains HAL commands!
+    aa_shared.push_hal_cmds(vec![CarCommand::Audio(AudioCommand::RequestFocus {
+        stream: AudioStream::Media,
+    })]);
+    let activate = coord
+        .switch_to_projection(ProjectionKind::AndroidAuto, 200)
+        .unwrap();
+    assert!(
+        activate.hal_commands.contains(&CarCommand::Audio(
+            AudioCommand::RequestFocus {
+                stream: AudioStream::Media
+            }
+        )),
+        "switch_to_projection(AndroidAuto) must drain queued HAL focus commands"
+    );
+    assert!(coord.suppresses_carplay_video_attribution(200));
+
+    // Engage Reverse while AA is streaming -> DMABUF CarPlay attribution MUST stay suppressed
+    // for the ENTIRE duration of Reverse (not just 16 ms!) so phantom CarPlay never fires.
+    let rev = coord.on_reverse_changed(true, 1_000);
+    assert_eq!(rev.active_surface, ProjectionSurface::BackupCamera);
+    assert!(!coord.is_android_auto_active());
+    assert!(
+        coord.suppresses_carplay_video_attribution(1_016),
+        "must suppress CarPlay attribution on tick 1 of Reverse while AA DMABUF drains"
+    );
+    assert!(
+        coord.suppresses_carplay_video_attribution(5_000),
+        "must keep suppressing CarPlay attribution throughout long Reverse hold"
+    );
+
+    // Exit Reverse -> AA resumes cleanly (still suppressed for raw CarPlay DMABUF!)
+    let exit_rev = coord.on_reverse_changed(false, 5_000);
+    assert_eq!(
+        exit_rev.active_surface,
+        ProjectionSurface::Projection(ProjectionKind::AndroidAuto)
+    );
+    assert!(coord.is_android_auto_active());
+    assert!(coord.suppresses_carplay_video_attribution(5_016));
+
+    // Press Home -> AA steps to Native; VPU drain grace window holds for 500 ms then expires!
+    let home = coord.switch_to_native(6_000);
+    assert_eq!(home.active_surface, ProjectionSurface::Native);
+    assert!(coord.suppresses_carplay_video_attribution(6_016));
+    assert!(coord.suppresses_carplay_video_attribution(6_000 + AA_VPU_DRAIN_GRACE_MS - 1));
+    assert!(!coord.suppresses_carplay_video_attribution(6_000 + AA_VPU_DRAIN_GRACE_MS));
+}
+
+#[test]
+fn p1_3_alsa_audio_sink_throttles_spawn_attempts_on_failing_aplay_burst() {
+    // Pick standard OS `false` binary present on both macOS (/usr/bin/false) and Linux (/bin/false).
+    let false_bin = if std::path::Path::new("/usr/bin/false").is_file() {
+        "/usr/bin/false"
+    } else {
+        "/bin/false"
+    };
+    let mut sink = AlsaAaAudioSink::with_binary_and_backoff(
+        "plughw:0,0",
+        false_bin,
+        Duration::from_millis(500),
+    );
+    let pcm = [0u8; 3840]; // 20 ms of 48 kHz stereo S16_LE
+
+    // Burst 50 consecutive 20 ms PCM packets against immediately-exiting child process:
+    // backoff MUST throttle fork+exec to <= 2 attempts (not 50!).
+    sink.on_audio_pcm(CH_AUDIO_MEDIA, Some(1), &pcm);
+    thread::sleep(Duration::from_millis(20)); // allow first `false` child to exit cleanly
+    for i in 2..=50 {
+        sink.on_audio_pcm(CH_AUDIO_MEDIA, Some(i), &pcm);
+    }
+    assert!(
+        sink.spawn_attempts() <= 2,
+        "expected spawn backoff to cap attempts <= 2 under 50-packet burst, got {}",
+        sink.spawn_attempts()
+    );
+
+    // Starting a new audio session clears backoff cleanly so next track can open ALSA immediately.
+    let before = sink.spawn_attempts();
+    sink.on_audio_start(CH_AUDIO_MEDIA, 99);
+    assert_eq!(
+        sink.spawn_attempts(),
+        before + 1,
+        "on_audio_start must clear stale backoff cleanly"
+    );
 }
