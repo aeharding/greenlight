@@ -17,10 +17,14 @@ use crate::modes::{CarPlayHidAction, ModeChangeRequest, ModeStateSnapshot};
 use greenlight_hal::{HudCommand, HudManeuver, VehicleEvent};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
+use std::time::Duration;
 
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -35,8 +39,25 @@ pub const DEFAULT_CARPLAY_EVT_UDP_ADDR: &str = "127.0.0.1:49878";
 /// Existing ultra-low-latency HID UDP socket (`T`, `K`, `M`) in `greenlight-carplay-rx`.
 pub const LEGACY_CARPLAY_HID_UDP_ADDR: &str = "127.0.0.1:49876";
 
+/// Hard upper bound on a single NDJSON Continuity IPC frame (prevents OOM DoS on 1 GiB CMU).
+pub const MAX_IPC_LINE_BYTES: usize = 16 * 1024;
+/// Hard upper bound on a single UDP NDJSON Continuity IPC datagram.
+pub const MAX_UDP_DATAGRAM_BYTES: usize = 8 * 1024;
+/// Hard upper bound on a CarPlay OEM return icon PNG file (`512 KiB`).
+pub const MAX_OEM_ICON_BYTES: usize = 512 * 1024;
+/// Maximum sanitized `RequestUi` URL length.
+pub const MAX_REQUEST_UI_URL_BYTES: usize = 256;
+/// Maximum sanitized `OemIconDescriptor.path` length.
+pub const MAX_OEM_ICON_PATH_BYTES: usize = 256;
+/// Maximum sanitized `SetOemIcons.label` length.
+pub const MAX_OEM_ICON_LABEL_BYTES: usize = 64;
+/// Maximum number of OEM icons per `SetOemIcons` command.
+pub const MAX_OEM_ICONS_PER_CMD: usize = 8;
+
 /// Maximum sanitized road-name length forwarded to Mazda's pop-up HUD.
 pub const MAX_HUD_ROAD_NAME_CHARS: usize = 48;
+/// Maximum sanitized caller display-name length stored by `CallTimerTracker`.
+pub const MAX_CALL_DISPLAY_NAME_CHARS: usize = 64;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -45,6 +66,8 @@ pub enum ContinuityIpcError {
     Io(io::Error),
     Json(serde_json::Error),
     UnsupportedVersion { expected: u16, actual: u16 },
+    MessageTooLarge { max: usize, actual: usize },
+    InvalidField { field: &'static str, reason: &'static str },
     EmptyMessage,
 }
 
@@ -55,6 +78,12 @@ impl fmt::Display for ContinuityIpcError {
             Self::Json(e) => write!(f, "continuity IPC JSON error: {e}"),
             Self::UnsupportedVersion { expected, actual } => {
                 write!(f, "unsupported continuity IPC version {actual} (expected {expected})")
+            }
+            Self::MessageTooLarge { max, actual } => {
+                write!(f, "continuity IPC message too large ({actual} bytes > max {max})")
+            }
+            Self::InvalidField { field, reason } => {
+                write!(f, "invalid continuity IPC field '{field}': {reason}")
             }
             Self::EmptyMessage => f.write_str("empty continuity IPC message"),
         }
@@ -106,23 +135,111 @@ impl ContinuityEnvelope {
     pub fn to_ndjson_line(&self) -> Result<String, ContinuityIpcError> {
         let mut s = serde_json::to_string(self)?;
         s.push('\n');
+        if s.len() > MAX_IPC_LINE_BYTES {
+            return Err(ContinuityIpcError::MessageTooLarge {
+                max: MAX_IPC_LINE_BYTES,
+                actual: s.len(),
+            });
+        }
         Ok(s)
     }
 
     pub fn from_ndjson_line(line: &str) -> Result<Self, ContinuityIpcError> {
+        if line.len() > MAX_IPC_LINE_BYTES {
+            return Err(ContinuityIpcError::MessageTooLarge {
+                max: MAX_IPC_LINE_BYTES,
+                actual: line.len(),
+            });
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return Err(ContinuityIpcError::EmptyMessage);
         }
-        let env: Self = serde_json::from_str(trimmed)?;
-        if env.v != CONTINUITY_API_VERSION {
+        // Check protocol version before full body deserialization so future v2 variants
+        // report `UnsupportedVersion` rather than a generic JSON parse failure.
+        #[derive(Deserialize)]
+        struct VersionProbe {
+            v: u16,
+        }
+        let probe: VersionProbe = serde_json::from_str(trimmed)?;
+        if probe.v != CONTINUITY_API_VERSION {
             return Err(ContinuityIpcError::UnsupportedVersion {
                 expected: CONTINUITY_API_VERSION,
-                actual: env.v,
+                actual: probe.v,
             });
         }
+        let env: Self = serde_json::from_str(trimmed)?;
+        env.validate_fields()?;
         Ok(env)
     }
+
+    fn validate_fields(&self) -> Result<(), ContinuityIpcError> {
+        if let ContinuityMessage::Command(cmd) = &self.body {
+            match cmd {
+                ContinuityCommand::RequestUi { url } => {
+                    if url.len() > MAX_REQUEST_UI_URL_BYTES {
+                        return Err(ContinuityIpcError::InvalidField {
+                            field: "url",
+                            reason: "exceeds maximum length",
+                        });
+                    }
+                    if url.chars().any(char::is_control) {
+                        return Err(ContinuityIpcError::InvalidField {
+                            field: "url",
+                            reason: "contains control characters",
+                        });
+                    }
+                }
+                ContinuityCommand::SetOemIcons { label, icons } => {
+                    if label.len() > MAX_OEM_ICON_LABEL_BYTES
+                        || label.chars().any(char::is_control)
+                    {
+                        return Err(ContinuityIpcError::InvalidField {
+                            field: "label",
+                            reason: "invalid OEM icon label",
+                        });
+                    }
+                    if icons.len() > MAX_OEM_ICONS_PER_CMD {
+                        return Err(ContinuityIpcError::InvalidField {
+                            field: "icons",
+                            reason: "too many OEM icon descriptors",
+                        });
+                    }
+                    for icon in icons {
+                        if let Some(path) = icon.path.as_deref() {
+                            validate_ipc_icon_path(path)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_ipc_icon_path(path: &str) -> Result<(), ContinuityIpcError> {
+    if path.is_empty() || path.len() > MAX_OEM_ICON_PATH_BYTES {
+        return Err(ContinuityIpcError::InvalidField {
+            field: "icons.path",
+            reason: "empty or exceeds maximum path length",
+        });
+    }
+    if path.chars().any(char::is_control) {
+        return Err(ContinuityIpcError::InvalidField {
+            field: "icons.path",
+            reason: "contains control characters",
+        });
+    }
+    for comp in Path::new(path).components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(ContinuityIpcError::InvalidField {
+                field: "icons.path",
+                reason: "parent directory traversal ('..') forbidden",
+            });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -220,17 +337,31 @@ impl ContinuityUdpEndpoint {
         self.sock.set_nonblocking(nonblocking)
     }
 
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.sock.set_read_timeout(dur)
+    }
+
+    pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.sock.set_write_timeout(dur)
+    }
+
     pub fn send_to(
         &self,
         env: &ContinuityEnvelope,
         target: SocketAddr,
     ) -> Result<usize, ContinuityIpcError> {
         let line = env.to_ndjson_line()?;
+        if line.len() > MAX_UDP_DATAGRAM_BYTES {
+            return Err(ContinuityIpcError::MessageTooLarge {
+                max: MAX_UDP_DATAGRAM_BYTES,
+                actual: line.len(),
+            });
+        }
         Ok(self.sock.send_to(line.as_bytes(), target)?)
     }
 
     pub fn recv_from(&self) -> Result<(ContinuityEnvelope, SocketAddr), ContinuityIpcError> {
-        let mut buf = [0u8; 8192];
+        let mut buf = [0u8; MAX_UDP_DATAGRAM_BYTES];
         let (n, peer) = self.sock.recv_from(&mut buf)?;
         let line = std::str::from_utf8(&buf[..n])
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -248,11 +379,26 @@ pub struct ContinuityUnixServer {
 #[cfg(unix)]
 impl ContinuityUnixServer {
     pub fn bind(path: &Path) -> Result<Self, ContinuityIpcError> {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if !meta.file_type().is_socket() {
+                    return Err(ContinuityIpcError::Io(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("refusing to unlink non-socket path: {}", path.display()),
+                    )));
+                }
+                std::fs::remove_file(path)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ContinuityIpcError::Io(e)),
         }
         let listener = UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         Ok(Self { listener })
+    }
+
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.listener.set_nonblocking(nonblocking)
     }
 
     pub fn accept(&self) -> Result<ContinuityUnixConn, ContinuityIpcError> {
@@ -261,9 +407,14 @@ impl ContinuityUnixServer {
     }
 }
 
+/// Bounded, non-blocking-safe streaming NDJSON connection over a Unix domain socket.
+///
+/// Preserves partial lines across `WouldBlock` polls in a persistent internal buffer and
+/// fails closed if any line exceeds [`MAX_IPC_LINE_BYTES`].
 #[cfg(unix)]
 pub struct ContinuityUnixConn {
-    reader: BufReader<UnixStream>,
+    stream: UnixStream,
+    read_buf: Vec<u8>,
 }
 
 #[cfg(unix)]
@@ -275,25 +426,93 @@ impl ContinuityUnixConn {
 
     pub fn new(stream: UnixStream) -> Self {
         Self {
-            reader: BufReader::new(stream),
+            stream,
+            read_buf: Vec::new(),
         }
+    }
+
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.stream.set_nonblocking(nonblocking)
+    }
+
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(dur)
+    }
+
+    pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.stream.set_write_timeout(dur)
     }
 
     pub fn send(&mut self, env: &ContinuityEnvelope) -> Result<(), ContinuityIpcError> {
         let line = env.to_ndjson_line()?;
-        let stream = self.reader.get_mut();
-        stream.write_all(line.as_bytes())?;
-        stream.flush()?;
+        self.stream.write_all(line.as_bytes())?;
+        self.stream.flush()?;
         Ok(())
     }
 
     pub fn recv(&mut self) -> Result<Option<ContinuityEnvelope>, ContinuityIpcError> {
-        let mut line = String::new();
-        let n = self.reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None);
+        loop {
+            if let Some(nl_pos) = self.read_buf.iter().position(|&b| b == b'\n') {
+                let line_len = nl_pos + 1;
+                if line_len > MAX_IPC_LINE_BYTES {
+                    self.read_buf.clear();
+                    return Err(ContinuityIpcError::MessageTooLarge {
+                        max: MAX_IPC_LINE_BYTES,
+                        actual: line_len,
+                    });
+                }
+                let raw: Vec<u8> = self.read_buf.drain(..line_len).collect();
+                let line = std::str::from_utf8(&raw)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                return Ok(Some(ContinuityEnvelope::from_ndjson_line(line)?));
+            }
+
+            if self.read_buf.len() >= MAX_IPC_LINE_BYTES {
+                let actual = self.read_buf.len();
+                self.read_buf.clear();
+                return Err(ContinuityIpcError::MessageTooLarge {
+                    max: MAX_IPC_LINE_BYTES,
+                    actual,
+                });
+            }
+
+            let mut tmp = [0u8; 4096];
+            match self.stream.read(&mut tmp) {
+                Ok(0) => {
+                    if self.read_buf.is_empty() {
+                        return Ok(None);
+                    }
+                    let raw = std::mem::take(&mut self.read_buf);
+                    if raw.len() > MAX_IPC_LINE_BYTES {
+                        return Err(ContinuityIpcError::MessageTooLarge {
+                            max: MAX_IPC_LINE_BYTES,
+                            actual: raw.len(),
+                        });
+                    }
+                    let line = std::str::from_utf8(&raw)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    return Ok(Some(ContinuityEnvelope::from_ndjson_line(line)?));
+                }
+                Ok(n) => {
+                    let chunk = &tmp[..n];
+                    let nl_in_chunk = chunk.iter().position(|&b| b == b'\n');
+                    let candidate_line_len = match nl_in_chunk {
+                        Some(pos) => self.read_buf.len() + pos + 1,
+                        None => self.read_buf.len() + n,
+                    };
+                    if candidate_line_len > MAX_IPC_LINE_BYTES {
+                        self.read_buf.clear();
+                        return Err(ContinuityIpcError::MessageTooLarge {
+                            max: MAX_IPC_LINE_BYTES,
+                            actual: candidate_line_len,
+                        });
+                    }
+                    self.read_buf.extend_from_slice(chunk);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(ContinuityIpcError::Io(e)),
+            }
         }
-        Ok(Some(ContinuityEnvelope::from_ndjson_line(&line)?))
     }
 }
 
@@ -403,16 +622,33 @@ pub struct PngInfo {
     pub height: u32,
     pub bit_depth: u8,
     pub color_type: u8,
+    pub interlace: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OemIconError {
     TooShort(usize),
+    FileTooLarge { max: usize, actual: usize },
+    NotRegularFile(String),
     InvalidSignature,
     MissingIhdr,
     InvalidIhdrLength(u32),
+    InvalidIhdrField(&'static str),
     InvalidIhdrCrc { expected: u32, actual: u32 },
+    InvalidChunkCrc {
+        chunk: [u8; 4],
+        expected: u32,
+        actual: u32,
+    },
+    MissingIdat,
     MissingIend,
+    InvalidIendLength(u32),
+    TrailingBytes(usize),
+    UnsupportedColorFormat {
+        color_type: u8,
+        bit_depth: u8,
+        interlace: u8,
+    },
     NonSquare { width: u32, height: u32 },
     UnsupportedSize(u32),
     DimensionMismatch { expected: u16, actual: u32 },
@@ -423,13 +659,38 @@ impl fmt::Display for OemIconError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooShort(n) => write!(f, "PNG too short ({n} bytes)"),
+            Self::FileTooLarge { max, actual } => {
+                write!(f, "PNG exceeds maximum size ({actual} bytes > max {max})")
+            }
+            Self::NotRegularFile(p) => write!(f, "OEM icon path is not a regular file: {p}"),
             Self::InvalidSignature => f.write_str("invalid 8-byte PNG signature"),
             Self::MissingIhdr => f.write_str("first PNG chunk is not IHDR"),
             Self::InvalidIhdrLength(n) => write!(f, "invalid IHDR length {n} (expected 13)"),
+            Self::InvalidIhdrField(field) => write!(f, "invalid PNG IHDR field: {field}"),
             Self::InvalidIhdrCrc { expected, actual } => {
                 write!(f, "IHDR CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}")
             }
+            Self::InvalidChunkCrc {
+                chunk,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "PNG chunk {:?} CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}",
+                String::from_utf8_lossy(chunk)
+            ),
+            Self::MissingIdat => f.write_str("PNG contains no non-empty IDAT pixel data chunk"),
             Self::MissingIend => f.write_str("PNG missing terminating IEND chunk"),
+            Self::InvalidIendLength(n) => write!(f, "invalid IEND chunk length {n} (expected 0)"),
+            Self::TrailingBytes(n) => write!(f, "PNG has {n} unexpected trailing bytes after IEND"),
+            Self::UnsupportedColorFormat {
+                color_type,
+                bit_depth,
+                interlace,
+            } => write!(
+                f,
+                "unsupported CarPlay OEM icon PNG format (color_type={color_type}, bit_depth={bit_depth}, interlace={interlace}; expected 8-bit non-interlaced RGB/RGBA)"
+            ),
             Self::NonSquare { width, height } => {
                 write!(f, "CarPlay OEM icon must be square, got {width}x{height}")
             }
@@ -462,9 +723,26 @@ pub fn png_crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Validates PNG signature, `IHDR` length & CRC-32, dimensions, and `IEND` terminator.
+fn is_valid_png_color_depth(color_type: u8, bit_depth: u8) -> bool {
+    match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        4 => matches!(bit_depth, 8 | 16),
+        6 => matches!(bit_depth, 8 | 16),
+        _ => false,
+    }
+}
+
+/// Validates PNG signature, `IHDR` fields & CRC-32, every chunk's CRC-32, presence of at least
+/// one non-empty `IDAT` chunk, zero-length `IEND` terminator, and absence of trailing garbage.
 pub fn validate_png_header(bytes: &[u8]) -> Result<PngInfo, OemIconError> {
-    // Minimum valid PNG: 8 (sig) + 25 (IHDR chunk) + 12 (IEND chunk) = 45 bytes
+    if bytes.len() > MAX_OEM_ICON_BYTES {
+        return Err(OemIconError::FileTooLarge {
+            max: MAX_OEM_ICON_BYTES,
+            actual: bytes.len(),
+        });
+    }
     if bytes.len() < 45 {
         return Err(OemIconError::TooShort(bytes.len()));
     }
@@ -491,29 +769,82 @@ pub fn validate_png_header(bytes: &[u8]) -> Result<PngInfo, OemIconError> {
     let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
     let bit_depth = bytes[24];
     let color_type = bytes[25];
+    let compression = bytes[26];
+    let filter = bytes[27];
+    let interlace = bytes[28];
 
-    // Walk chunk headers cleanly to verify a complete, non-truncated IEND chunk exists.
-    let mut off = 8usize;
+    if width == 0 || height == 0 {
+        return Err(OemIconError::InvalidIhdrField("zero width or height"));
+    }
+    if !is_valid_png_color_depth(color_type, bit_depth) {
+        return Err(OemIconError::InvalidIhdrField(
+            "invalid (color_type, bit_depth) pair",
+        ));
+    }
+    if compression != 0 {
+        return Err(OemIconError::InvalidIhdrField("compression must be 0"));
+    }
+    if filter != 0 {
+        return Err(OemIconError::InvalidIhdrField("filter must be 0"));
+    }
+    if interlace > 1 {
+        return Err(OemIconError::InvalidIhdrField("interlace must be 0 or 1"));
+    }
+
+    // Walk every chunk after IHDR: verify every chunk CRC-32, require >= 1 non-empty IDAT,
+    // require zero-length IEND, and reject trailing garbage after IEND.
+    let mut off = 33usize; // 8 (sig) + 25 (IHDR)
+    let mut saw_non_empty_idat = false;
     let mut saw_iend = false;
     while off + 12 <= bytes.len() {
-        let clen = u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-            as usize;
-        let ctype = &bytes[off + 4..off + 8];
-        let next = off
-            .checked_add(12)
+        let clen_u32 = u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        let clen = clen_u32 as usize;
+        let ctype: [u8; 4] = [bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]];
+        let crc_start = off
+            .checked_add(8)
             .and_then(|v| v.checked_add(clen))
             .ok_or(OemIconError::MissingIend)?;
+        let next = crc_start.checked_add(4).ok_or(OemIconError::MissingIend)?;
         if next > bytes.len() {
             return Err(OemIconError::MissingIend);
         }
-        if ctype == b"IEND" {
+
+        let calc_crc = png_crc32(&bytes[off + 4..crc_start]);
+        let stored_crc = u32::from_be_bytes([
+            bytes[crc_start],
+            bytes[crc_start + 1],
+            bytes[crc_start + 2],
+            bytes[crc_start + 3],
+        ]);
+        if calc_crc != stored_crc {
+            return Err(OemIconError::InvalidChunkCrc {
+                chunk: ctype,
+                expected: calc_crc,
+                actual: stored_crc,
+            });
+        }
+
+        if &ctype == b"IDAT" && clen > 0 {
+            saw_non_empty_idat = true;
+        }
+        if &ctype == b"IEND" {
+            if clen_u32 != 0 {
+                return Err(OemIconError::InvalidIendLength(clen_u32));
+            }
+            if next != bytes.len() {
+                return Err(OemIconError::TrailingBytes(bytes.len() - next));
+            }
             saw_iend = true;
             break;
         }
         off = next;
     }
+
     if !saw_iend {
         return Err(OemIconError::MissingIend);
+    }
+    if !saw_non_empty_idat {
+        return Err(OemIconError::MissingIdat);
     }
 
     Ok(PngInfo {
@@ -521,6 +852,7 @@ pub fn validate_png_header(bytes: &[u8]) -> Result<PngInfo, OemIconError> {
         height,
         bit_depth,
         color_type,
+        interlace,
     })
 }
 
@@ -546,14 +878,28 @@ pub struct OemIconAsset {
 }
 
 impl OemIconAsset {
-    /// Validates `png_bytes` as a square 120/180/256px CarPlay OEM icon PNG.
+    /// Validates `png_bytes` as a bounded, square 120/180/256px 8-bit non-interlaced RGB/RGBA
+    /// CarPlay OEM icon PNG.
     pub fn from_png_bytes(
         png_bytes: Vec<u8>,
         expected_size_px: Option<u16>,
         prerendered: bool,
         path: Option<String>,
     ) -> Result<Self, OemIconError> {
+        if png_bytes.len() > MAX_OEM_ICON_BYTES {
+            return Err(OemIconError::FileTooLarge {
+                max: MAX_OEM_ICON_BYTES,
+                actual: png_bytes.len(),
+            });
+        }
         let info = validate_png_header(&png_bytes)?;
+        if !matches!(info.color_type, 2 | 6) || info.bit_depth != 8 || info.interlace != 0 {
+            return Err(OemIconError::UnsupportedColorFormat {
+                color_type: info.color_type,
+                bit_depth: info.bit_depth,
+                interlace: info.interlace,
+            });
+        }
         if info.width != info.height {
             return Err(OemIconError::NonSquare {
                 width: info.width,
@@ -599,14 +945,41 @@ pub struct OemIconSet {
     pub icons: [OemIconAsset; 3],
 }
 
+fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, OemIconError> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| OemIconError::Io(format!("{}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(OemIconError::NotRegularFile(path.display().to_string()));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(OemIconError::FileTooLarge {
+            max: max_bytes,
+            actual: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+        });
+    }
+    let file =
+        File::open(path).map_err(|e| OemIconError::Io(format!("{}: {e}", path.display())))?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take((max_bytes as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| OemIconError::Io(format!("{}: {e}", path.display())))?;
+    if bytes.len() > max_bytes {
+        return Err(OemIconError::FileTooLarge {
+            max: max_bytes,
+            actual: bytes.len(),
+        });
+    }
+    Ok(bytes)
+}
+
 impl OemIconSet {
-    /// Loads and validates `carplay-mazda-oem-{120,180,256}.png` from `assets_dir`.
+    /// Loads and validates `carplay-mazda-oem-{120,180,256}.png` from `assets_dir`
+    /// with regular-file and `MAX_OEM_ICON_BYTES` (`512 KiB`) bounds checks.
     pub fn load_from_dir(assets_dir: &Path) -> Result<Self, OemIconError> {
         let mut loaded = Vec::with_capacity(3);
         for (size_px, fname) in OEM_ICON_FILENAMES {
             let p = assets_dir.join(fname);
-            let bytes = std::fs::read(&p)
-                .map_err(|e| OemIconError::Io(format!("{}: {e}", p.display())))?;
+            let bytes = read_regular_file_bounded(&p, MAX_OEM_ICON_BYTES)?;
             let asset = OemIconAsset::from_png_bytes(
                 bytes,
                 Some(size_px),
@@ -707,33 +1080,38 @@ pub enum CarPlayManeuverType {
 }
 
 impl CarPlayManeuverType {
-    /// Decodes an Apple iAP2 RouteGuidance `ManeuverType` numeric code (AIS R29+ Table).
+    /// Decodes an Apple iAP2 `RouteGuidanceManeuverInformation` (`0x5202`) `ManeuverType` numeric
+    /// code (`0..=53`, Apple iAP2 AIS specification).
+    ///
+    /// Note: Confirm specific iOS version nuances against live iAP2 `0x5202` bench captures before
+    /// enabling production HUD rendering.
     pub fn from_iap2_code(code: u16, exit_number: Option<u8>) -> Self {
         match code {
             0 => Self::NoTurn,
-            1 | 10 | 44 => Self::Left,
-            2 | 11 | 45 => Self::Right,
-            3 | 12 | 25 | 26 | 46 => Self::Straight,
-            4 | 27 | 28 => Self::UTurnLeft,
-            5 | 14 | 15 | 29 | 30 => Self::Straight,
+            1 | 20 => Self::Left,
+            2 | 21 => Self::Right,
+            3 | 5 | 11 | 15 | 16 | 17 | 51 => Self::Straight,
+            4 | 18 | 19 | 26 => Self::UTurnLeft,
             6 | 7 => Self::RoundaboutExit {
                 exit_number: exit_number.unwrap_or(1).max(1),
             },
-            8 | 49 => Self::OffRampLeft,
-            9 | 50 => Self::OffRampRight,
-            13 | 47 => Self::UTurnRight,
-            16 | 41 => Self::Arrive,
-            17 | 42 => Self::ArriveLeft,
-            18 | 43 => Self::ArriveRight,
-            19 | 37 => Self::SlightLeft,
-            20 | 38 => Self::SlightRight,
-            21 | 39 => Self::SharpLeft,
-            22 | 40 => Self::SharpRight,
-            23 | 51 => Self::KeepLeft,
-            24 | 52 => Self::KeepRight,
-            31 | 33 => Self::MergeLeft,
-            32 | 34 => Self::MergeRight,
-            35 | 36 | 48 | 53 => Self::OffRoute,
+            8 | 22 => Self::OffRampLeft,
+            9 => Self::MergeRight,
+            10 | 12 | 27 => Self::Arrive,
+            13 => Self::KeepLeft,
+            14 => Self::KeepRight,
+            23 => Self::OffRampRight,
+            24 => Self::ArriveLeft,
+            25 => Self::ArriveRight,
+            28..=46 => Self::RoundaboutExit {
+                exit_number: exit_number.unwrap_or((code - 27) as u8).max(1),
+            },
+            47 => Self::SharpLeft,
+            48 => Self::SharpRight,
+            49 => Self::SlightLeft,
+            50 => Self::SlightRight,
+            52 => Self::MergeLeft,
+            53 => Self::MergeRight,
             _ => Self::Straight,
         }
     }
@@ -832,21 +1210,18 @@ impl CarPlayRouteGuidance {
     }
 }
 
-fn sanitize_hud_text(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
+fn sanitize_bounded_text(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    let filtered: String = raw?.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = filtered.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let clean: String = trimmed
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_HUD_ROAD_NAME_CHARS)
-        .collect();
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean)
-    }
+    let clean: String = trimmed.chars().take(max_chars).collect();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn sanitize_hud_text(raw: Option<&str>) -> Option<String> {
+    sanitize_bounded_text(raw, MAX_HUD_ROAD_NAME_CHARS)
 }
 
 // ── 4. Active Phone-Call State & Monotonic MM:SS Timer for Kodo (400, 34) ─────
@@ -935,39 +1310,55 @@ impl CallTimerTracker {
 
     /// Updates call state from Continuity IPC at local monotonic timestamp `now_mono_ms`.
     pub fn update(&mut self, state: &CarPlayCallState, now_mono_ms: u64) {
-        let is_new_call = match (&self.call_uuid, &state.call_uuid) {
+        let uuid_changed = match (&self.call_uuid, &state.call_uuid) {
             (Some(old), Some(new)) => old != new,
+            (None, Some(_)) => self.is_in_call(),
             _ => false,
         };
+        let returning_to_ringing = matches!(self.status, CallStatus::Active | CallStatus::Holding)
+            && matches!(state.status, CallStatus::Dialing | CallStatus::Incoming);
+        let starting_from_idle =
+            matches!(self.status, CallStatus::Idle | CallStatus::Disconnecting)
+                && !matches!(state.status, CallStatus::Idle | CallStatus::Disconnecting);
+        let is_new_call = uuid_changed || returning_to_ringing || starting_from_idle;
+
         self.status = state.status;
-        self.muted = state.muted;
 
         match state.status {
             CallStatus::Idle | CallStatus::Disconnecting => {
                 self.call_uuid = None;
                 self.display_name = None;
                 self.started_mono_ms = None;
+                self.muted = false;
             }
             CallStatus::Dialing | CallStatus::Incoming => {
+                self.muted = state.muted;
                 if is_new_call {
                     self.started_mono_ms = None;
-                }
-                if state.call_uuid.is_some() {
+                    self.display_name = None;
+                    self.call_uuid = state.call_uuid.clone();
+                } else if state.call_uuid.is_some() {
                     self.call_uuid = state.call_uuid.clone();
                 }
-                if state.display_name.is_some() {
-                    self.display_name = state.display_name.clone();
+                if let Some(clean_name) =
+                    sanitize_bounded_text(state.display_name.as_deref(), MAX_CALL_DISPLAY_NAME_CHARS)
+                {
+                    self.display_name = Some(clean_name);
                 }
             }
             CallStatus::Active | CallStatus::Holding => {
+                self.muted = state.muted;
                 if is_new_call {
                     self.started_mono_ms = None;
-                }
-                if state.call_uuid.is_some() {
+                    self.display_name = None;
+                    self.call_uuid = state.call_uuid.clone();
+                } else if state.call_uuid.is_some() {
                     self.call_uuid = state.call_uuid.clone();
                 }
-                if state.display_name.is_some() {
-                    self.display_name = state.display_name.clone();
+                if let Some(clean_name) =
+                    sanitize_bounded_text(state.display_name.as_deref(), MAX_CALL_DISPLAY_NAME_CHARS)
+                {
+                    self.display_name = Some(clean_name);
                 }
                 if let Some(explicit_start) = state.started_mono_ms {
                     self.started_mono_ms = Some(explicit_start);
@@ -993,7 +1384,8 @@ impl CallTimerTracker {
             return None;
         }
         let start = self.started_mono_ms?;
-        Some((now_mono_ms.saturating_sub(start) / 1_000) as u32)
+        let secs = now_mono_ms.saturating_sub(start) / 1_000;
+        Some(u32::try_from(secs).unwrap_or(u32::MAX))
     }
 
     /// Formatted `M:SS` / `MM:SS` duration string for Kodo's centered `(400, 34)` top-bar timer.

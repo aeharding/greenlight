@@ -1,8 +1,14 @@
 //! Apple iAP2 GPS / Location Pass-Through Encoder & Strict NMEA 0183 Generator.
 //!
 //! Encodes vehicle GNSS fixes (or a deterministic bench mock feed) into strict NMEA 0183
-//! sentences (`$GPGGA`, `$GPRMC`, `$GPVTG` with exact XOR checksums) and frames them into
-//! Apple iAP2 Control Session `LocationInformation` (`0xFFFB`) binary packets.
+//! sentences (`$GPGGA`, `$GPRMC`, `$GPVTG`, `$GPHDT` with exact XOR checksums) and frames them
+//! into Apple iAP2 **Control Session Message (CSM)** (`0x40 0x40`) binary packets
+//! (`StartLocationInformation 0xFFFA`, `LocationInformation 0xFFFB`,
+//! `StopLocationInformation 0xFFFC`).
+//!
+//! **Layer boundary:** This module intentionally implements the iAP2 Control Session Message
+//! layer only; iAP2 Link Layer framing (`0xFF 0x5A` SYN/ACK/retransmission) and AirPlay
+//! `iAPSendMessage` transport belong to the CarPlay receiver process (`greenlight-carplay-rx`).
 //!
 //! Providing continuous 1 Hz vehicle location over iAP2 prevents iOS `locationd` from
 //! firing periodic ~6-second indoor Wi-Fi scans over the CarPlay Wi-Fi radio.
@@ -93,6 +99,7 @@ pub enum LocationError {
     UnexpectedMessageId { expected: u16, actual: u16 },
     InvalidParamLength { offset: usize, len: usize },
     InvalidUtf8,
+    EmbeddedNulByte,
     FrameOverflow(usize),
 }
 
@@ -113,6 +120,7 @@ impl fmt::Display for LocationError {
                 write!(f, "invalid iAP2 TLV param length {len} at offset {offset}")
             }
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 inside iAP2 NMEA parameter"),
+            Self::EmbeddedNulByte => f.write_str("embedded NUL byte inside iAP2 string parameter"),
             Self::FrameOverflow(n) => write!(f, "iAP2 frame exceeds u16 maximum ({n} bytes)"),
         }
     }
@@ -163,7 +171,7 @@ pub struct NmeaSentenceMask {
 
 impl Default for NmeaSentenceMask {
     fn default() -> Self {
-        Self::all()
+        Self::iap2_standard()
     }
 }
 
@@ -238,9 +246,22 @@ impl GnssFix {
         self
     }
 
-    /// Ground speed in knots (`speed_kph / 1.852`).
+    /// Ground speed in knots (`speed_kph / 1.852`), clamped to `0.0` for non-finite/negative speeds.
     pub fn speed_knots(&self) -> f32 {
-        self.speed_kph.max(0.0) / KPH_PER_KNOT
+        if self.speed_kph.is_finite() && self.speed_kph > 0.0 {
+            (self.speed_kph / KPH_PER_KNOT).min(999.99)
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns `true` when coordinates and fix quality represent a valid, finite WGS84 fix.
+    pub fn has_valid_finite_position(&self) -> bool {
+        self.latitude_deg.is_finite()
+            && self.longitude_deg.is_finite()
+            && (-90.0..=90.0).contains(&self.latitude_deg)
+            && (-180.0..=180.0).contains(&self.longitude_deg)
+            && self.fix_quality != GnssFixQuality::Invalid
     }
 }
 
@@ -258,6 +279,7 @@ pub fn format_nmea_sentence(body: &str) -> String {
 }
 
 /// Verifies that an NMEA 0183 sentence begins with `$`, ends with `*HH` (plus optional `\r\n`),
+/// contains no disallowed framing characters (`$`, `*`, `\r`, `\n`, `\0`) in its body,
 /// and matches its exact XOR checksum.
 pub fn verify_nmea_sentence(sentence: &str) -> bool {
     let trimmed = sentence.trim_end_matches(['\r', '\n']);
@@ -267,6 +289,13 @@ pub fn verify_nmea_sentence(sentence: &str) -> bool {
     let Some((body, hex)) = rest.rsplit_once('*') else {
         return false;
     };
+    if body.is_empty()
+        || body
+            .bytes()
+            .any(|b| matches!(b, b'$' | b'*' | b'\r' | b'\n' | 0))
+    {
+        return false;
+    }
     if hex.len() != 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
@@ -276,9 +305,53 @@ pub fn verify_nmea_sentence(sentence: &str) -> bool {
     nmea_checksum(body) == expected
 }
 
+fn sanitize_coords_and_quality(fix: &GnssFix) -> (f64, f64, GnssFixQuality) {
+    if !fix.latitude_deg.is_finite()
+        || !fix.longitude_deg.is_finite()
+        || !(-90.0..=90.0).contains(&fix.latitude_deg)
+        || !(-180.0..=180.0).contains(&fix.longitude_deg)
+    {
+        (0.0, 0.0, GnssFixQuality::Invalid)
+    } else {
+        (fix.latitude_deg, fix.longitude_deg, fix.fix_quality)
+    }
+}
+
+fn sanitize_f32(v: f32, default: f32, min: f32, max: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+/// Formats heading in `[0.00, 359.99]` using integer-scaled modulo rounding so `-1e-7` and
+/// `359.996` wrap cleanly to `"0.00"` (never `"360.00"`), and non-finite inputs become `"0.00"`.
+fn format_heading_hundredths(heading_deg: f32) -> String {
+    if !heading_deg.is_finite() {
+        return "0.00".to_string();
+    }
+    let rem = f64::from(heading_deg).rem_euclid(360.0);
+    let h100 = ((rem * 100.0).round() as u64) % 36_000;
+    format!("{}.{:02}", h100 / 100, h100 % 100)
+}
+
+/// Formats heading in `[0.0, 359.9]` for `$GPHDT` using integer-scaled modulo rounding.
+fn format_heading_tenths(heading_deg: f32) -> String {
+    if !heading_deg.is_finite() {
+        return "0.0".to_string();
+    }
+    let rem = f64::from(heading_deg).rem_euclid(360.0);
+    let h10 = ((rem * 10.0).round() as u64) % 3_600;
+    format!("{}.{}", h10 / 10, h10 % 10)
+}
+
 /// Formats decimal degrees into `(whole_deg, minutes_ten_thousandths)` with safe carry so
 /// `59.99999` never produces `60.0000` minutes.
 fn deg_to_dm_scaled(abs_deg: f64, max_deg: u32) -> (u32, u32) {
+    if !abs_deg.is_finite() {
+        return (0, 0);
+    }
     let clamped = abs_deg.abs().clamp(0.0, max_deg as f64);
     let mut deg = clamped.floor() as u32;
     let frac = clamped - (deg as f64);
@@ -291,7 +364,11 @@ fn deg_to_dm_scaled(abs_deg: f64, max_deg: u32) -> (u32, u32) {
 }
 
 fn format_lat(lat_deg: f64) -> (String, char) {
-    let hemi = if lat_deg < 0.0 { 'S' } else { 'N' };
+    let hemi = if lat_deg.is_finite() && lat_deg < 0.0 {
+        'S'
+    } else {
+        'N'
+    };
     let (deg, min_10k) = deg_to_dm_scaled(lat_deg, 90);
     let min_whole = min_10k / 10_000;
     let min_frac = min_10k % 10_000;
@@ -299,7 +376,11 @@ fn format_lat(lat_deg: f64) -> (String, char) {
 }
 
 fn format_lon(lon_deg: f64) -> (String, char) {
-    let hemi = if lon_deg < 0.0 { 'W' } else { 'E' };
+    let hemi = if lon_deg.is_finite() && lon_deg < 0.0 {
+        'W'
+    } else {
+        'E'
+    };
     let (deg, min_10k) = deg_to_dm_scaled(lon_deg, 180);
     let min_whole = min_10k / 10_000;
     let min_frac = min_10k % 10_000;
@@ -331,16 +412,26 @@ fn utc_parts_from_ms(epoch_ms: u64) -> (i32, u8, u8, u8, u8, u8, u8) {
 }
 
 /// Encodes an NMEA 0183 `$GPGGA` Global Positioning System Fix Data sentence.
+///
+/// Non-finite or out-of-range coordinates automatically downgrade `fix_quality` to `Invalid` (`0`),
+/// and non-finite scalar fields (`hdop`, `altitude_m`, `geoid_separation_m`) are sanitized so
+/// verbatim `NaN` or `inf` is never emitted on the wire.
 pub fn encode_gpgga(fix: &GnssFix) -> String {
     let (_year, _month, _day, hh, mm, ss, cs) = utc_parts_from_ms(fix.timestamp_utc_ms);
-    let (lat_s, ns) = format_lat(fix.latitude_deg);
-    let (lon_s, ew) = format_lon(fix.longitude_deg);
-    let q = fix.fix_quality.nmea_digit();
-    let sats = fix.satellites.min(99);
-    let hdop = fix.hdop.clamp(0.0, 99.9);
+    let (lat, lon, quality) = sanitize_coords_and_quality(fix);
+    let (lat_s, ns) = format_lat(lat);
+    let (lon_s, ew) = format_lon(lon);
+    let q = quality.nmea_digit();
+    let sats = if quality == GnssFixQuality::Invalid {
+        0
+    } else {
+        fix.satellites.min(99)
+    };
+    let hdop = sanitize_f32(fix.hdop, 99.9, 0.0, 99.9);
+    let alt_m = sanitize_f32(fix.altitude_m, 0.0, -1_000.0, 50_000.0);
+    let geoid_m = sanitize_f32(fix.geoid_separation_m, 0.0, -500.0, 500.0);
     let body = format!(
-        "GPGGA,{hh:02}{mm:02}{ss:02}.{cs:02},{lat_s},{ns},{lon_s},{ew},{q},{sats:02},{hdop:.1},{:.1},M,{:.1},M,,",
-        fix.altitude_m, fix.geoid_separation_m
+        "GPGGA,{hh:02}{mm:02}{ss:02}.{cs:02},{lat_s},{ns},{lon_s},{ew},{q},{sats:02},{hdop:.1},{alt_m:.1},M,{geoid_m:.1},M,,"
     );
     format_nmea_sentence(&body)
 }
@@ -349,32 +440,34 @@ pub fn encode_gpgga(fix: &GnssFix) -> String {
 pub fn encode_gprmc(fix: &GnssFix) -> String {
     let (year, month, day, hh, mm, ss, cs) = utc_parts_from_ms(fix.timestamp_utc_ms);
     let yy = year.rem_euclid(100);
-    let (lat_s, ns) = format_lat(fix.latitude_deg);
-    let (lon_s, ew) = format_lon(fix.longitude_deg);
-    let status = fix.fix_quality.rmc_status();
+    let (lat, lon, quality) = sanitize_coords_and_quality(fix);
+    let (lat_s, ns) = format_lat(lat);
+    let (lon_s, ew) = format_lon(lon);
+    let status = quality.rmc_status();
     let speed_kts = fix.speed_knots();
-    let course = fix.heading_deg.rem_euclid(360.0);
-    let mode = fix.fix_quality.mode_indicator();
+    let course = format_heading_hundredths(fix.heading_deg);
+    let mode = quality.mode_indicator();
     let body = format!(
-        "GPRMC,{hh:02}{mm:02}{ss:02}.{cs:02},{status},{lat_s},{ns},{lon_s},{ew},{speed_kts:.2},{course:.2},{day:02}{month:02}{yy:02},,,{mode}"
+        "GPRMC,{hh:02}{mm:02}{ss:02}.{cs:02},{status},{lat_s},{ns},{lon_s},{ew},{speed_kts:.2},{course},{day:02}{month:02}{yy:02},,,{mode}"
     );
     format_nmea_sentence(&body)
 }
 
 /// Encodes an NMEA 0183 `$GPVTG` Track Made Good and Ground Speed sentence.
 pub fn encode_gpvtg(fix: &GnssFix) -> String {
-    let course = fix.heading_deg.rem_euclid(360.0);
+    let (_lat, _lon, quality) = sanitize_coords_and_quality(fix);
+    let course = format_heading_hundredths(fix.heading_deg);
     let speed_kts = fix.speed_knots();
-    let speed_kph = fix.speed_kph.max(0.0);
-    let mode = fix.fix_quality.mode_indicator();
-    let body = format!("GPVTG,{course:.2},T,,M,{speed_kts:.2},N,{speed_kph:.2},K,{mode}");
+    let speed_kph = sanitize_f32(fix.speed_kph, 0.0, 0.0, 999.99);
+    let mode = quality.mode_indicator();
+    let body = format!("GPVTG,{course},T,,M,{speed_kts:.2},N,{speed_kph:.2},K,{mode}");
     format_nmea_sentence(&body)
 }
 
 /// Encodes an NMEA 0183 `$GPHDT` True Heading sentence (iAP2 `StartLocationInformation` Param 7).
 pub fn encode_gphdt(fix: &GnssFix) -> String {
-    let course = fix.heading_deg.rem_euclid(360.0);
-    let body = format!("GPHDT,{course:.1},T");
+    let course = format_heading_tenths(fix.heading_deg);
+    let body = format!("GPHDT,{course},T");
     format_nmea_sentence(&body)
 }
 
@@ -423,8 +516,11 @@ fn write_iap2_nul_string_param(
 ) -> Result<(), LocationError> {
     // Per Apple iAP2 Control Session specification, UTF-8 string parameters are NUL-terminated.
     let bytes = text.as_bytes();
-    let has_nul = bytes.ends_with(&[0]);
-    let data_len = bytes.len() + usize::from(!has_nul);
+    let content = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    if content.contains(&0) {
+        return Err(LocationError::EmbeddedNulByte);
+    }
+    let data_len = content.len() + 1;
     let param_len = 4usize
         .checked_add(data_len)
         .ok_or(LocationError::FrameOverflow(usize::MAX))?;
@@ -432,10 +528,8 @@ fn write_iap2_nul_string_param(
         u16::try_from(param_len).map_err(|_| LocationError::FrameOverflow(param_len))?;
     buf.extend_from_slice(&param_len_u16.to_be_bytes());
     buf.extend_from_slice(&param_id.to_be_bytes());
-    buf.extend_from_slice(bytes);
-    if !has_nul {
-        buf.push(0);
-    }
+    buf.extend_from_slice(content);
+    buf.push(0);
     Ok(())
 }
 
@@ -483,7 +577,7 @@ pub fn encode_iap2_start_location(mask: NmeaSentenceMask) -> Vec<u8> {
     if mask.gprmc {
         let _ = write_iap2_param(&mut payload, IAP2_START_PARAM_GPRMC, &[]);
     }
-    if mask.gphdt || mask.gpvtg {
+    if mask.gphdt {
         let _ = write_iap2_param(&mut payload, IAP2_START_PARAM_GPHDT, &[]);
     }
     let total_len = (6 + payload.len()) as u16;

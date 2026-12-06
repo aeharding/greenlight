@@ -6,8 +6,8 @@ use crate::location::*;
 use crate::modes::*;
 use greenlight_hal::{CarKey, HudCommand, HudManeuver, VehicleEvent};
 
-/// Builds a structurally valid minimal PNG (valid signature + IHDR with CRC-32 + IEND with CRC-32).
-fn make_minimal_png(width: u32, height: u32) -> Vec<u8> {
+/// Builds a 45-byte IHDR+IEND stub with ZERO IDAT chunks (must be rejected by strict validator).
+fn make_ihdr_iend_stub(width: u32, height: u32) -> Vec<u8> {
     let mut out = Vec::new();
     // 8-byte PNG signature
     out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
@@ -32,6 +32,21 @@ fn make_minimal_png(width: u32, height: u32) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(b"IEND");
     out.extend_from_slice(&iend_crc.to_be_bytes());
+    out
+}
+
+/// Builds a structurally valid minimal PNG (signature + IHDR + non-empty IDAT + IEND, all CRC-32 valid).
+fn make_minimal_png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = make_ihdr_iend_stub(width, height);
+    let iend = out.split_off(out.len() - 12);
+    let mut idat = Vec::new();
+    idat.extend_from_slice(b"IDAT");
+    idat.extend_from_slice(&[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    let crc = png_crc32(&idat);
+    out.extend_from_slice(&8u32.to_be_bytes());
+    out.extend_from_slice(&idat);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&iend);
     out
 }
 
@@ -119,7 +134,11 @@ fn modes_reverse_call_and_nav_borrow_unborrow_overlap_race() {
     assert!(unrev_fx.contains(&ModeEffect::RequestCarPlayKeyframe));
 
     // 5. Nav prompt finishes while still on call
-    arb.unborrow_resource(ResourceKind::Screen, BorrowReason::NavPrompt);
+    arb.unborrow_resource(
+        ResourceKind::Screen,
+        Entity::Controller,
+        BorrowReason::NavPrompt,
+    );
     assert_eq!(arb.screen_owner(), Entity::Controller);
 
     // 6. Phone call ends -> cleanly unborrows MainAudio back to Native FM (ResumeNativeAudio)!
@@ -551,7 +570,7 @@ fn oem_return_icon_png_validation_and_loader() {
 
 #[test]
 fn hud_turn_by_turn_maneuver_mapping_and_night_wake() {
-    // Check key iAP2 numeric maneuver codes -> HudManeuver
+    // Check key Apple iAP2 0x5202 numeric maneuver codes -> HudManeuver
     assert_eq!(
         CarPlayManeuverType::from_iap2_code(1, None).to_hud_maneuver(),
         HudManeuver::Left
@@ -565,20 +584,32 @@ fn hud_turn_by_turn_maneuver_mapping_and_night_wake() {
         HudManeuver::RoundaboutExit(3)
     );
     assert_eq!(
-        CarPlayManeuverType::from_iap2_code(19, None).to_hud_maneuver(),
+        CarPlayManeuverType::from_iap2_code(29, None).to_hud_maneuver(),
+        HudManeuver::RoundaboutExit(2)
+    );
+    assert_eq!(
+        CarPlayManeuverType::from_iap2_code(49, None).to_hud_maneuver(),
         HudManeuver::SlightLeft
     );
     assert_eq!(
-        CarPlayManeuverType::from_iap2_code(22, None).to_hud_maneuver(),
+        CarPlayManeuverType::from_iap2_code(48, None).to_hud_maneuver(),
         HudManeuver::SharpRight
     );
     assert_eq!(
-        CarPlayManeuverType::from_iap2_code(31, None).to_hud_maneuver(),
+        CarPlayManeuverType::from_iap2_code(52, None).to_hud_maneuver(),
         HudManeuver::MergeLeft
     );
     assert_eq!(
-        CarPlayManeuverType::from_iap2_code(16, None).to_hud_maneuver(),
+        CarPlayManeuverType::from_iap2_code(12, None).to_hud_maneuver(),
         HudManeuver::Arrive
+    );
+    assert_eq!(
+        CarPlayManeuverType::from_iap2_code(13, None).to_hud_maneuver(),
+        HudManeuver::KeepLeft
+    );
+    assert_eq!(
+        CarPlayManeuverType::from_iap2_code(22, None).to_hud_maneuver(),
+        HudManeuver::SlightLeft
     );
 
     // Active maneuver maps to SetNavGuidance with sanitized road name and wakes night screen <= 500m
@@ -870,7 +901,11 @@ fn modes_remote_change_and_idempotent_borrows_and_swc_routing() {
 
     // Stale unborrow of an inactive reason is a safe no-op
     assert!(arb
-        .unborrow_resource(ResourceKind::Screen, BorrowReason::NavPrompt)
+        .unborrow_resource(
+            ResourceKind::Screen,
+            Entity::Controller,
+            BorrowReason::NavPrompt,
+        )
         .is_empty());
 
     // Alternate button configs: ShortExitsToGreenlight + NativeFavorites + SWC media/telephony
@@ -1094,4 +1129,419 @@ fn iap2_gphdt_min_interval_and_new_ipc_events() {
         let line = ev.to_ndjson_line().unwrap();
         assert_eq!(ContinuityEnvelope::from_ndjson_line(&line).unwrap(), ev);
     }
+}
+
+// ============================================================================
+// 5. AUDIT P0 & P1 SAFETY / BOUNDED-IPC / PNG / NMEA / HID REGRESSION TESTS
+// ============================================================================
+
+#[test]
+fn p0_1_fmvss111_reverse_cannot_be_cancelled_or_hijacked_by_remote_or_borrow_apis() {
+    let mut arb = ModeArbitrator::new();
+    arb.on_carplay_connected();
+    arb.take_resource(ResourceKind::Screen, Entity::Controller);
+    arb.set_reverse_engaged(true);
+    assert!(arb.is_reverse_active());
+    assert_eq!(arb.screen_owner(), Entity::Accessory);
+
+    // 1. Remote Unborrow(ReverseCamera) MUST NOT cancel hardware Reverse!
+    let evil_unborrow = ModeChangeRequest {
+        screen: Some(ResourceTransfer {
+            transfer: ModeTransferType::Unborrow,
+            entity: Entity::Controller,
+            reason: Some(BorrowReason::ReverseCamera),
+            take_constraint: None,
+            borrow_constraint: None,
+        }),
+        ..Default::default()
+    };
+    assert!(arb.apply_remote_mode_change(&evil_unborrow).is_empty());
+    assert!(arb.is_reverse_active());
+    assert_eq!(arb.screen_owner(), Entity::Accessory);
+
+    // 2. Remote Borrow(Controller, ReverseCamera) MUST NOT hijack Reverse or emit FocusCarPlayScreen!
+    let evil_borrow = ModeChangeRequest {
+        screen: Some(ResourceTransfer {
+            transfer: ModeTransferType::Borrow,
+            entity: Entity::Controller,
+            reason: Some(BorrowReason::ReverseCamera),
+            take_constraint: None,
+            borrow_constraint: None,
+        }),
+        ..Default::default()
+    };
+    let hijack_fx = arb.apply_remote_mode_change(&evil_borrow);
+    assert!(hijack_fx.is_empty());
+    assert!(arb.is_reverse_active());
+    assert_eq!(arb.screen_owner(), Entity::Accessory);
+
+    // 3. Direct borrow/unborrow API calls targeting ReverseCamera are rejected even when !reverse
+    assert!(arb
+        .borrow_resource(
+            ResourceKind::Screen,
+            Entity::Controller,
+            BorrowReason::ReverseCamera
+        )
+        .is_empty());
+    assert!(arb
+        .unborrow_resource(
+            ResourceKind::Screen,
+            Entity::Accessory,
+            BorrowReason::ReverseCamera
+        )
+        .is_empty());
+    assert!(arb.is_reverse_active());
+
+    // 4. Keying borrows by (entity, reason) prevents cross-entity overwrite/removal
+    arb.set_reverse_engaged(false);
+    arb.borrow_resource(
+        ResourceKind::Screen,
+        Entity::Accessory,
+        BorrowReason::TransientUi,
+    );
+    arb.borrow_resource(
+        ResourceKind::Screen,
+        Entity::Controller,
+        BorrowReason::TransientUi,
+    );
+    assert_eq!(arb.active_borrows(ResourceKind::Screen).len(), 2);
+    arb.unborrow_resource(
+        ResourceKind::Screen,
+        Entity::Controller,
+        BorrowReason::TransientUi,
+    );
+    assert_eq!(arb.active_borrows(ResourceKind::Screen).len(), 1);
+    assert_eq!(arb.screen_owner(), Entity::Accessory);
+}
+
+#[test]
+fn p1_2_and_p1_3_modes_no_echo_stop_native_audio_during_borrow_and_orphan_home_keyup() {
+    let mut arb = ModeArbitrator::new();
+    arb.on_carplay_connected();
+
+    // Remote ModeChangeRequest must NEVER echo SendModeChange back!
+    let remote = ModeChangeRequest {
+        screen: Some(ResourceTransfer {
+            transfer: ModeTransferType::Take,
+            entity: Entity::Accessory,
+            reason: None,
+            take_constraint: None,
+            borrow_constraint: None,
+        }),
+        main_audio: Some(ResourceTransfer {
+            transfer: ModeTransferType::Take,
+            entity: Entity::Accessory,
+            reason: None,
+            take_constraint: None,
+            borrow_constraint: None,
+        }),
+        turn_by_turn: Some(Some(Entity::Accessory)),
+        ..Default::default()
+    };
+    let fx = arb.apply_remote_mode_change(&remote);
+    assert!(
+        !fx.iter().any(|e| matches!(e, ModeEffect::SendModeChange(_))),
+        "remote mode change echoed SendModeChange: {fx:?}"
+    );
+
+    // Native FM is paused by Siri borrow (eff = Controller, perm = Accessory).
+    // When CarPlay permanently takes MainAudio during the borrow, StopNativeAudio MUST fire!
+    arb.set_speech(Some(SpeechState {
+        entity: Entity::Controller,
+        mode: SpeechMode::Speaking,
+    }));
+    assert_eq!(arb.main_audio_owner(), Entity::Controller);
+    let perm_fx = arb.take_resource(ResourceKind::MainAudio, Entity::Controller);
+    assert!(perm_fx.contains(&ModeEffect::StopNativeAudio));
+    // Ending Siri afterwards must NOT resume native FM!
+    let siri_end = arb.set_speech(None);
+    assert!(!siri_end.contains(&ModeEffect::ResumeNativeAudio));
+    assert_eq!(arb.main_audio_owner(), Entity::Controller);
+
+    // P1-3: Orphan Home key-up after Reverse lockout MUST NOT fire short-press!
+    let mut router = ButtonRouter::default();
+    arb.take_resource(ResourceKind::Screen, Entity::Controller);
+    arb.set_reverse_engaged(true);
+    assert_eq!(
+        router.handle_button(CarKey::Home, true, 1_000, &arb),
+        RouteAction::BlockedByReverse
+    );
+    arb.set_reverse_engaged(false);
+    assert_eq!(
+        router.handle_button(CarKey::Home, false, 1_100, &arb),
+        RouteAction::None
+    );
+}
+
+#[test]
+fn p0_2_and_p1_4_bounded_ipc_partial_wouldblock_socket_perms_and_field_hygiene() {
+    // Oversized NDJSON line rejected before parsing
+    let huge = "x".repeat(MAX_IPC_LINE_BYTES + 1);
+    assert!(matches!(
+        ContinuityEnvelope::from_ndjson_line(&huge),
+        Err(ContinuityIpcError::MessageTooLarge { .. })
+    ));
+
+    // P2-3: v2 unknown variant returns UnsupportedVersion (not Json)
+    let future_v2 = r#"{"v":2,"ts_ms":1,"cmd":{"type":"future_v2_command","foo":1}}"#;
+    assert!(matches!(
+        ContinuityEnvelope::from_ndjson_line(future_v2),
+        Err(ContinuityIpcError::UnsupportedVersion {
+            expected: 1,
+            actual: 2
+        })
+    ));
+
+    // P1-4: RequestUi CRLF injection & OemIconDescriptor '..' path traversal rejected
+    let bad_url = r#"{"v":1,"ts_ms":1,"cmd":{"type":"request_ui","url":"maps:\r\nINJECT"}}"#;
+    assert!(matches!(
+        ContinuityEnvelope::from_ndjson_line(bad_url),
+        Err(ContinuityIpcError::InvalidField { field: "url", .. })
+    ));
+    let bad_path = r#"{"v":1,"ts_ms":1,"cmd":{"type":"set_oem_icons","label":"Mazda","icons":[{"width_px":120,"height_px":120,"prerendered":true,"byte_len":100,"path":"../../etc/passwd"}]}}"#;
+    assert!(matches!(
+        ContinuityEnvelope::from_ndjson_line(bad_path),
+        Err(ContinuityIpcError::InvalidField {
+            field: "icons.path",
+            ..
+        })
+    ));
+
+    // Non-blocking partial read over Unix socket preserves prefix across WouldBlock,
+    // and oversized stream without '\n' fails closed with MessageTooLarge.
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+
+        let base = std::env::temp_dir().join(format!("gl-ipc-p02-{}", std::process::id()));
+        // Refuse to unlink a regular file at socket path
+        let reg_file = base.with_extension("regular");
+        std::fs::write(&reg_file, b"keep-me").unwrap();
+        assert!(ContinuityUnixServer::bind(&reg_file).is_err());
+        assert_eq!(std::fs::read(&reg_file).unwrap(), b"keep-me");
+        let _ = std::fs::remove_file(&reg_file);
+
+        // Bind socket and verify mode 0o600
+        let sock = base.with_extension("sock");
+        let server = ContinuityUnixServer::bind(&sock).unwrap();
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let mut raw_client = UnixStream::connect(&sock).unwrap();
+        let mut srv_conn = server.accept().unwrap();
+        srv_conn.set_nonblocking(true).unwrap();
+
+        let env = ContinuityEnvelope::command(777, ContinuityCommand::RequestKeyframe);
+        let full = env.to_ndjson_line().unwrap();
+        let mid = full.len() / 2;
+
+        // Send first half -> non-blocking recv returns WouldBlock while preserving prefix
+        raw_client.write_all(&full.as_bytes()[..mid]).unwrap();
+        let err = srv_conn.recv().unwrap_err();
+        assert!(matches!(
+            err,
+            ContinuityIpcError::Io(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+
+        // Send second half -> recv reassembles exact envelope!
+        raw_client.write_all(&full.as_bytes()[mid..]).unwrap();
+        let got = srv_conn.recv().unwrap().unwrap();
+        assert_eq!(got, env);
+
+        // Oversized stream without newline fails closed (written in 4 KiB chunks so macOS
+        // 8 KiB Unix socket buffers never deadlock a single-threaded test).
+        let chunk = [b'A'; 4096];
+        let mut got_too_large = false;
+        for _ in 0..((MAX_IPC_LINE_BYTES / 4096) + 2) {
+            raw_client.write_all(&chunk).unwrap();
+            match srv_conn.recv() {
+                Err(ContinuityIpcError::MessageTooLarge { .. }) => {
+                    got_too_large = true;
+                    break;
+                }
+                Err(ContinuityIpcError::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                other => panic!("unexpected recv result during flood: {other:?}"),
+            }
+        }
+        assert!(got_too_large, "expected MessageTooLarge on oversized line");
+
+        let _ = std::fs::remove_file(&sock);
+    }
+}
+
+#[test]
+fn p0_3_strict_png_validation_and_real_mazda_kodo_assets() {
+    // 1. 45-byte IHDR+IEND stub with zero IDAT is REJECTED
+    let stub = make_ihdr_iend_stub(120, 120);
+    assert_eq!(validate_png_header(&stub), Err(OemIconError::MissingIdat));
+
+    // 2. Trailing bytes after IEND are REJECTED
+    let mut trailing = make_minimal_png(120, 120);
+    trailing.extend_from_slice(b"junk");
+    assert_eq!(
+        validate_png_header(&trailing),
+        Err(OemIconError::TrailingBytes(4))
+    );
+
+    // 3. Corrupted IDAT CRC is REJECTED
+    let mut bad_idat_crc = make_minimal_png(120, 120);
+    let iend_start = bad_idat_crc.len() - 12;
+    bad_idat_crc[iend_start - 1] ^= 0x01;
+    assert!(matches!(
+        validate_png_header(&bad_idat_crc),
+        Err(OemIconError::InvalidChunkCrc {
+            chunk: [b'I', b'D', b'A', b'T'],
+            ..
+        })
+    ));
+
+    // 4. Zero dimensions & oversized files are REJECTED
+    let zero_dim = make_minimal_png(0, 120);
+    assert!(matches!(
+        validate_png_header(&zero_dim),
+        Err(OemIconError::InvalidIhdrField(_))
+    ));
+    let oversized = vec![0u8; MAX_OEM_ICON_BYTES + 1];
+    assert!(matches!(
+        OemIconAsset::from_png_bytes(oversized, None, true, None),
+        Err(OemIconError::FileTooLarge { .. })
+    ));
+
+    // 5. Real brushed-silver Mazda OEM return icons in crates/greenlight-kodo/assets/ MUST PASS!
+    let kodo_assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../greenlight-kodo/assets");
+    let real_set = OemIconSet::load_from_dir(&kodo_assets)
+        .expect("real brushed-silver Mazda OEM PNGs must pass strict validation");
+    assert_eq!(real_set.get(120).unwrap().width_px, 120);
+    assert_eq!(real_set.get(180).unwrap().width_px, 180);
+    assert_eq!(real_set.get(256).unwrap().width_px, 256);
+}
+
+#[test]
+fn p0_4_and_p1_6_nmea_nan_inf_heading_wrap_and_mask_roundtrip() {
+    let bad_fix = GnssFix {
+        timestamp_utc_ms: 1_796_495_445_000,
+        latitude_deg: f64::NAN,
+        longitude_deg: f64::INFINITY,
+        altitude_m: f32::NEG_INFINITY,
+        geoid_separation_m: f32::NAN,
+        speed_kph: f32::INFINITY,
+        heading_deg: f32::NAN,
+        satellites: 12,
+        hdop: f32::NAN,
+        fix_quality: GnssFixQuality::GpsFix,
+    };
+    assert!(!bad_fix.has_valid_finite_position());
+    for s in [
+        encode_gpgga(&bad_fix),
+        encode_gprmc(&bad_fix),
+        encode_gpvtg(&bad_fix),
+        encode_gphdt(&bad_fix),
+    ] {
+        assert!(verify_nmea_sentence(&s), "invalid checksum: {s}");
+        assert!(!s.contains("NaN") && !s.contains("inf"), "non-finite emitted: {s}");
+    }
+    // Non-finite coords MUST downgrade fix quality to Invalid (0 / V / N)
+    assert!(encode_gpgga(&bad_fix).contains(",0,00,99.9,"));
+    assert!(encode_gprmc(&bad_fix).contains(",V,"));
+
+    // Heading 359.996 and -1e-7 MUST wrap to 0.00 / 0.0, NEVER 360.00 / 360.0!
+    for h in [359.996_f32, -1e-7_f32, 360.0_f32, -360.0_f32] {
+        let mut fix = BenchLocationFeed::madison_bench(1_796_495_445_000).next_fix(0);
+        fix.heading_deg = h;
+        let rmc = encode_gprmc(&fix);
+        let vtg = encode_gpvtg(&fix);
+        let hdt = encode_gphdt(&fix);
+        assert!(!rmc.contains("360.00"), "RMC emitted 360.00 for h={h}: {rmc}");
+        assert!(!vtg.contains("360.00"), "VTG emitted 360.00 for h={h}: {vtg}");
+        assert!(!hdt.contains("360.0"), "HDT emitted 360.0 for h={h}: {hdt}");
+        assert!(hdt.starts_with("$GPHDT,0.0,T*"), "unexpected HDT for h={h}: {hdt}");
+    }
+
+    // P1-6: NmeaSentenceMask::default() == iap2_standard() and gpvtg does NOT map onto param 7
+    assert_eq!(NmeaSentenceMask::default(), NmeaSentenceMask::iap2_standard());
+    let vtg_only = NmeaSentenceMask {
+        gpgga: true,
+        gprmc: true,
+        gpvtg: true,
+        gphdt: false,
+    };
+    let encoded = encode_iap2_start_location(vtg_only);
+    let decoded = decode_iap2_start_location(&encoded).unwrap();
+    assert!(!decoded.gphdt, "gpvtg must not alias onto iAP2 param 7 (GPHDT)");
+
+    // P2-6: Embedded NUL rejected by iAP2 encoder; '$'/'*' in body rejected by verify_nmea_sentence
+    assert_eq!(
+        encode_iap2_location_information(&["$GPGGA\0evil".to_string()]),
+        Err(LocationError::EmbeddedNulByte)
+    );
+    assert!(!verify_nmea_sentence("$GPGGA$evil*00\r\n"));
+}
+
+#[test]
+fn p1_5_and_p1_8_call_timer_hygiene_and_hid_touch_and_opposite_dpad_reset() {
+    // P1-5: CallTimerTracker clears stale caller name, started_mono_ms, muted, and clamps elapsed_secs
+    let mut t = CallTimerTracker::new();
+    t.update(
+        &CarPlayCallState {
+            status: CallStatus::Active,
+            call_uuid: Some("c1".into()),
+            display_name: Some("Alice \x07".into()),
+            started_mono_ms: Some(1_000),
+            direction: Some(CallDirection::Incoming),
+            muted: true,
+        },
+        2_000,
+    );
+    assert_eq!(t.display_name(), Some("Alice"));
+    assert!(t.muted());
+    // u32 overflow protection on elapsed_secs
+    assert_eq!(t.elapsed_secs(u64::MAX), Some(u32::MAX));
+
+    // New call with call_uuid: None & display_name: None transitioning Active -> Incoming clears stale state
+    t.update(
+        &CarPlayCallState {
+            status: CallStatus::Incoming,
+            call_uuid: None,
+            display_name: None,
+            started_mono_ms: None,
+            direction: Some(CallDirection::Incoming),
+            muted: false,
+        },
+        5_000,
+    );
+    assert_eq!(t.display_name(), None);
+    assert_eq!(t.started_mono_ms(), None);
+
+    // Disconnecting clears muted even if payload has muted: true
+    t.update(
+        &CarPlayCallState {
+            status: CallStatus::Disconnecting,
+            call_uuid: None,
+            display_name: None,
+            started_mono_ms: None,
+            direction: None,
+            muted: true,
+        },
+        6_000,
+    );
+    assert!(!t.muted());
+
+    // P1-8 & P2-2: reset_held_state clears touch_down; opposite D-pad release preserves held direction
+    let mut hid = MixedInputFocusTracker::default();
+    hid.on_touch(true, 100);
+    assert!(hid.touch_down());
+    assert_eq!(hid.reset_held_state(), None);
+    assert!(!hid.touch_down(), "reset_held_state must clear touch_down");
+
+    hid.on_commander_key(CarKey::CommanderLeft, true);
+    hid.on_commander_key(CarKey::CommanderRight, true);
+    // Releasing Left while Right is still held MUST resolve dpad_x to +127!
+    let rep = hid
+        .on_commander_key(CarKey::CommanderLeft, false)
+        .expect("releasing Left while Right held emits +127");
+    assert_eq!(rep.dpad_x, 127);
 }

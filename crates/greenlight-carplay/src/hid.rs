@@ -162,6 +162,7 @@ pub enum HidDescriptorError {
     UnexpectedEndCollection { offset: usize },
     NotByteAligned { total_input_bits: usize },
     ZeroInputBits,
+    UnsupportedItem { offset: usize, tag: u8 },
 }
 
 impl fmt::Display for HidDescriptorError {
@@ -181,14 +182,19 @@ impl fmt::Display for HidDescriptorError {
                 write!(f, "HID input report size ({total_input_bits} bits) is not byte-aligned")
             }
             Self::ZeroInputBits => f.write_str("HID descriptor declares 0 input bits"),
+            Self::UnsupportedItem { offset, tag } => write!(
+                f,
+                "unsupported HID global item tag {tag:#04x} at offset {offset} (single-report descriptors only)"
+            ),
         }
     }
 }
 
 impl std::error::Error for HidDescriptorError {}
 
-/// Parses USB HID 1.11 short items to verify balanced `Collection`/`End Collection` nesting
-/// and exact byte alignment of all declared `Input` fields, returning the input report byte length.
+/// Parses USB HID 1.11 short items for single-report CarPlay descriptors to verify balanced
+/// `Collection`/`End Collection` nesting and exact byte alignment of all declared `Input` fields,
+/// returning the input report byte length.
 pub fn validate_hid_descriptor_byte_aligned(desc: &[u8]) -> Result<usize, HidDescriptorError> {
     if desc.is_empty() {
         return Err(HidDescriptorError::Empty);
@@ -256,6 +262,13 @@ pub fn validate_hid_descriptor_byte_aligned(desc: &[u8]) -> Result<usize, HidDes
             }
             (1, 0x07) => report_size = val,  // Report Size
             (1, 0x09) => report_count = val, // Report Count
+            (1, 0x08) | (1, 0x0A) | (1, 0x0B) => {
+                // Report ID / Push / Pop require multi-report state tracking; reject explicitly.
+                return Err(HidDescriptorError::UnsupportedItem {
+                    offset: off,
+                    tag: prefix,
+                });
+            }
             _ => {}
         }
 
@@ -359,6 +372,10 @@ pub struct MixedInputFocusTracker {
     select_held: bool,
     home_held: bool,
     back_held: bool,
+    left_held: bool,
+    right_held: bool,
+    up_held: bool,
+    down_held: bool,
     dpad_x: i8,
     dpad_y: i8,
     touch_down: bool,
@@ -381,6 +398,10 @@ impl MixedInputFocusTracker {
             select_held: false,
             home_held: false,
             back_held: false,
+            left_held: false,
+            right_held: false,
+            up_held: false,
+            down_held: false,
             dpad_x: 0,
             dpad_y: 0,
             touch_down: false,
@@ -440,16 +461,41 @@ impl MixedInputFocusTracker {
             CarKey::CommanderPush => self.select_held = pressed,
             CarKey::Back => self.back_held = pressed,
             CarKey::Home => self.home_held = pressed,
-            CarKey::CommanderLeft => self.dpad_x = if pressed { -defl } else { 0 },
-            CarKey::CommanderRight => self.dpad_x = if pressed { defl } else { 0 },
-            CarKey::CommanderUp => self.dpad_y = if pressed { -defl } else { 0 },
-            CarKey::CommanderDown => self.dpad_y = if pressed { defl } else { 0 },
+            CarKey::CommanderLeft => {
+                self.left_held = pressed;
+                self.recompute_dpad(defl);
+            }
+            CarKey::CommanderRight => {
+                self.right_held = pressed;
+                self.recompute_dpad(defl);
+            }
+            CarKey::CommanderUp => {
+                self.up_held = pressed;
+                self.recompute_dpad(defl);
+            }
+            CarKey::CommanderDown => {
+                self.down_held = pressed;
+                self.recompute_dpad(defl);
+            }
             _ => return None,
         }
 
         self.active_source = ActiveInputSource::Knob;
         let next = self.snapshot_report(0);
         if next == prev { None } else { Some(next) }
+    }
+
+    fn recompute_dpad(&mut self, defl: i8) {
+        self.dpad_x = match (self.left_held, self.right_held) {
+            (true, false) => -defl,
+            (false, true) => defl,
+            _ => 0,
+        };
+        self.dpad_y = match (self.up_held, self.down_held) {
+            (true, false) => -defl,
+            (false, true) => defl,
+            _ => 0,
+        };
     }
 
     /// Emits 1-detent-per-report relative rotary HID reports (clamped to `±8` per burst)
@@ -461,6 +507,10 @@ impl MixedInputFocusTracker {
         }
         self.active_source = ActiveInputSource::Knob;
         // Clear any stale D-pad deflection when explicitly rotating the knob.
+        self.left_held = false;
+        self.right_held = false;
+        self.up_held = false;
+        self.down_held = false;
         self.dpad_x = 0;
         self.dpad_y = 0;
 
@@ -470,15 +520,21 @@ impl MixedInputFocusTracker {
         vec![report; count]
     }
 
-    /// Releases all held Commander state (call on Reverse, view switch, or CarPlay disconnect).
-    /// Returns `Some(CommanderHidReport::neutral())` if any button or D-pad axis was held.
+    /// Releases all held Commander & touch state (call on Reverse, view switch, or CarPlay
+    /// disconnect). Returns `Some(CommanderHidReport::neutral())` if any Commander button or
+    /// D-pad axis was held.
     pub fn reset_held_state(&mut self) -> Option<CommanderHidReport> {
+        self.touch_down = false;
         if !self.has_held_commander_state() {
             return None;
         }
         self.select_held = false;
         self.home_held = false;
         self.back_held = false;
+        self.left_held = false;
+        self.right_held = false;
+        self.up_held = false;
+        self.down_held = false;
         self.dpad_x = 0;
         self.dpad_y = 0;
         Some(CommanderHidReport::neutral())

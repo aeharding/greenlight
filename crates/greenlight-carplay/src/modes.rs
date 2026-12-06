@@ -231,21 +231,22 @@ impl ResourceSlot {
             .unwrap_or(self.permanent_owner)
     }
 
-    fn has_reason(&self, reason: BorrowReason) -> bool {
-        self.borrows.iter().any(|b| b.reason == reason)
-    }
-
     fn upsert_borrow(&mut self, entry: BorrowEntry) {
-        if let Some(existing) = self.borrows.iter_mut().find(|b| b.reason == entry.reason) {
+        if let Some(existing) = self
+            .borrows
+            .iter_mut()
+            .find(|b| b.entity == entry.entity && b.reason == entry.reason)
+        {
             *existing = entry;
         } else {
             self.borrows.push(entry);
         }
     }
 
-    fn remove_borrow(&mut self, reason: BorrowReason) -> bool {
+    fn remove_borrow(&mut self, entity: Entity, reason: BorrowReason) -> bool {
         let before = self.borrows.len();
-        self.borrows.retain(|b| b.reason != reason);
+        self.borrows
+            .retain(|b| !(b.entity == entity && b.reason == reason));
         self.borrows.len() != before
     }
 
@@ -259,13 +260,19 @@ impl ResourceSlot {
 /// Deterministic CarPlay Modes & Resource Arbitration state machine.
 ///
 /// Enforces:
+/// - **FMVSS 111 Unconditional Reverse Lockout:** hardware Reverse is held in a private
+///   `reverse_engaged` flag exclusively controlled by [`ModeArbitrator::set_reverse_engaged`];
+///   remote or local `Borrow`/`Unborrow` transfers targeting `ReverseCamera` are unconditionally
+///   rejected so CarPlay can never cancel or hijack the backup camera.
 /// - **Last-started wins** for permanent `Take` on `screen` and `mainAudio`.
-/// - **Priority borrow stack** for transient `Borrow`/`Unborrow` so overlapping Reverse (100),
-///   Phone Call (70), Siri (60), and Nav prompts (40) always resolve and restore cleanly.
+/// - **Priority borrow stack** keyed by `(Entity, BorrowReason)` so overlapping Phone Call (70),
+///   Siri (60), and Nav prompts (40) always resolve and restore cleanly without cross-entity clashes.
 /// - **Mutual exclusion** on `turnByTurn` so CarPlay Maps and Native OSM never speak simultaneously.
 #[derive(Debug, Clone)]
 pub struct ModeArbitrator {
     carplay_connected: bool,
+    reverse_engaged: bool,
+    pending_screen_take_sync: bool,
     screen: ResourceSlot,
     main_audio: ResourceSlot,
     turn_by_turn: Option<Entity>,
@@ -285,6 +292,8 @@ impl ModeArbitrator {
     pub fn new() -> Self {
         Self {
             carplay_connected: false,
+            reverse_engaged: false,
+            pending_screen_take_sync: false,
             screen: ResourceSlot::new(Entity::Accessory),
             main_audio: ResourceSlot::new(Entity::Accessory),
             turn_by_turn: None,
@@ -300,7 +309,11 @@ impl ModeArbitrator {
     }
 
     pub fn screen_owner(&self) -> Entity {
-        self.screen.effective_owner()
+        if self.reverse_engaged {
+            Entity::Accessory
+        } else {
+            self.screen.effective_owner()
+        }
     }
 
     pub fn screen_permanent_owner(&self) -> Entity {
@@ -328,12 +341,12 @@ impl ModeArbitrator {
     }
 
     pub fn is_reverse_active(&self) -> bool {
-        self.screen.has_reason(BorrowReason::ReverseCamera)
+        self.reverse_engaged
     }
 
     pub fn is_borrowed(&self, resource: ResourceKind) -> bool {
         match resource {
-            ResourceKind::Screen => !self.screen.borrows.is_empty(),
+            ResourceKind::Screen => self.reverse_engaged || !self.screen.borrows.is_empty(),
             ResourceKind::MainAudio => !self.main_audio.borrows.is_empty(),
         }
     }
@@ -350,14 +363,14 @@ impl ModeArbitrator {
             carplay_connected: self.carplay_connected,
             screen_owner: self.screen_owner(),
             screen_permanent_owner: self.screen.permanent_owner,
-            screen_borrowed: !self.screen.borrows.is_empty(),
+            screen_borrowed: self.is_borrowed(ResourceKind::Screen),
             main_audio_owner: self.main_audio_owner(),
             main_audio_permanent_owner: self.main_audio.permanent_owner,
-            main_audio_borrowed: !self.main_audio.borrows.is_empty(),
+            main_audio_borrowed: self.is_borrowed(ResourceKind::MainAudio),
             turn_by_turn: self.turn_by_turn,
             phone_call: self.phone_call,
             speech: self.speech,
-            reverse_active: self.is_reverse_active(),
+            reverse_active: self.reverse_engaged,
         }
     }
 
@@ -376,9 +389,10 @@ impl ModeArbitrator {
     /// Cleanly tears down all `Controller`-owned resources, borrows, call state, and TBT guidance.
     pub fn on_carplay_disconnected(&mut self) -> Vec<ModeEffect> {
         self.carplay_connected = false;
+        self.pending_screen_take_sync = false;
         let mut effects = Vec::new();
 
-        let prev_screen = self.screen.effective_owner();
+        let prev_screen = self.screen_owner();
         let prev_audio = self.main_audio.effective_owner();
 
         self.screen.remove_entity_borrows(Entity::Controller);
@@ -402,12 +416,14 @@ impl ModeArbitrator {
             self.speech = None;
         }
 
-        if prev_screen == Entity::Controller && !self.is_reverse_active() {
+        if prev_screen == Entity::Controller && !self.reverse_engaged {
             effects.push(ModeEffect::ReturnToNativeHome);
         }
-        if prev_audio == Entity::Controller && self.native_audio_paused_by_borrow {
+        if self.native_audio_paused_by_borrow {
             self.native_audio_paused_by_borrow = false;
-            effects.push(ModeEffect::ResumeNativeAudio);
+            if prev_audio == Entity::Controller && self.main_audio_owner() == Entity::Accessory {
+                effects.push(ModeEffect::ResumeNativeAudio);
+            }
         }
 
         effects
@@ -415,44 +431,81 @@ impl ModeArbitrator {
 
     /// Permanent resource takeover (`Take`): last-started wins for the base owner.
     ///
-    /// If a higher-priority transient borrow (such as `ReverseCamera` or an active `PhoneCall`)
-    /// is currently held on `resource`, `permanent_owner` is updated immediately so unborrowing
-    /// lands on the new owner without preempting the active safety/call borrow.
+    /// If hardware Reverse or a higher-priority transient borrow (such as `PhoneCall`) is active
+    /// on `resource`, `permanent_owner` is updated immediately so unborrowing lands on the new
+    /// owner without preempting the active safety/call borrow.
     pub fn take_resource(&mut self, resource: ResourceKind, entity: Entity) -> Vec<ModeEffect> {
+        self.take_resource_inner(resource, entity, false)
+    }
+
+    fn take_resource_inner(
+        &mut self,
+        resource: ResourceKind,
+        entity: Entity,
+        from_remote: bool,
+    ) -> Vec<ModeEffect> {
         if entity == Entity::Controller && !self.carplay_connected {
             return Vec::new();
         }
         let mut effects = Vec::new();
         match resource {
             ResourceKind::Screen => {
-                let prev_eff = self.screen.effective_owner();
+                let prev_eff = self.screen_owner();
                 self.screen.permanent_owner = entity;
-                let new_eff = self.screen.effective_owner();
+                let new_eff = self.screen_owner();
                 self.push_screen_transition_effects(prev_eff, new_eff, &mut effects);
-                if self.carplay_connected && !self.is_reverse_active() {
-                    effects.push(ModeEffect::SendModeChange(ModeChangeRequest {
-                        screen: Some(ResourceTransfer {
-                            transfer: ModeTransferType::Take,
-                            entity,
-                            reason: None,
-                            take_constraint: Some(ResourceConstraint::Anytime),
-                            borrow_constraint: Some(ResourceConstraint::Anytime),
-                        }),
-                        ..Default::default()
-                    }));
+                if !from_remote && self.carplay_connected {
+                    if self.reverse_engaged {
+                        self.pending_screen_take_sync = true;
+                    } else {
+                        self.pending_screen_take_sync = false;
+                        effects.push(ModeEffect::SendModeChange(ModeChangeRequest {
+                            screen: Some(ResourceTransfer {
+                                transfer: ModeTransferType::Take,
+                                entity,
+                                reason: None,
+                                take_constraint: Some(ResourceConstraint::Anytime),
+                                borrow_constraint: Some(ResourceConstraint::Anytime),
+                            }),
+                            ..Default::default()
+                        }));
+                    }
                 }
             }
             ResourceKind::MainAudio => {
+                let prev_perm = self.main_audio.permanent_owner;
                 let prev_eff = self.main_audio.effective_owner();
                 self.main_audio.permanent_owner = entity;
-                if entity == Entity::Controller {
-                    // Permanent Take by CarPlay stops native FM/USB permanently (never auto-resumed).
-                    self.native_audio_paused_by_borrow = false;
-                }
                 let new_eff = self.main_audio.effective_owner();
-                if prev_eff == Entity::Accessory && new_eff == Entity::Controller {
+
+                if prev_perm == Entity::Accessory && entity == Entity::Controller {
+                    // Permanent Take by CarPlay stops native FM/USB permanently (never auto-resumed),
+                    // even if a transient borrow (Siri/Call) was already holding effective MainAudio.
+                    self.native_audio_paused_by_borrow = false;
                     effects.push(ModeEffect::StopNativeAudio);
-                } else if prev_eff == Entity::Controller
+                } else if entity == Entity::Controller {
+                    self.native_audio_paused_by_borrow = false;
+                    if prev_eff == Entity::Accessory && new_eff == Entity::Controller {
+                        effects.push(ModeEffect::StopNativeAudio);
+                    }
+                } else if prev_perm == Entity::Controller && entity == Entity::Accessory {
+                    // Permanent MainAudio returned to native Accessory. If a Controller borrow still
+                    // holds effective audio (e.g., active Siri/Call), mark paused so unborrow resumes.
+                    self.native_audio_paused_by_borrow = new_eff == Entity::Controller;
+                    if !from_remote && self.carplay_connected {
+                        effects.push(ModeEffect::SendModeChange(ModeChangeRequest {
+                            main_audio: Some(ResourceTransfer {
+                                transfer: ModeTransferType::Take,
+                                entity: Entity::Accessory,
+                                reason: None,
+                                take_constraint: Some(ResourceConstraint::Anytime),
+                                borrow_constraint: Some(ResourceConstraint::Anytime),
+                            }),
+                            ..Default::default()
+                        }));
+                    }
+                } else if !from_remote
+                    && prev_eff == Entity::Controller
                     && new_eff == Entity::Accessory
                     && self.carplay_connected
                 {
@@ -472,13 +525,30 @@ impl ModeArbitrator {
         effects
     }
 
-    /// Acquires a transient resource borrow tagged with `reason`.
+    /// Acquires a transient resource borrow tagged with `(entity, reason)`.
+    ///
+    /// Rejects `BorrowReason::ReverseCamera` (FMVSS 111: Reverse is hardware-owned exclusively
+    /// through [`Self::set_reverse_engaged`]).
     pub fn borrow_resource(
         &mut self,
         resource: ResourceKind,
         entity: Entity,
         reason: BorrowReason,
     ) -> Vec<ModeEffect> {
+        self.borrow_resource_inner(resource, entity, reason, false)
+    }
+
+    fn borrow_resource_inner(
+        &mut self,
+        resource: ResourceKind,
+        entity: Entity,
+        reason: BorrowReason,
+        from_remote: bool,
+    ) -> Vec<ModeEffect> {
+        // FMVSS 111 lockout: ReverseCamera can ONLY be controlled by hardware set_reverse_engaged.
+        if reason == BorrowReason::ReverseCamera {
+            return Vec::new();
+        }
         if entity == Entity::Controller && !self.carplay_connected {
             return Vec::new();
         }
@@ -491,27 +561,26 @@ impl ModeArbitrator {
         let mut effects = Vec::new();
         match resource {
             ResourceKind::Screen => {
-                let prev_eff = self.screen.effective_owner();
-                let was_rev = self.is_reverse_active();
+                let prev_eff = self.screen_owner();
                 self.screen.upsert_borrow(entry);
-                let new_eff = self.screen.effective_owner();
-
-                if reason == BorrowReason::ReverseCamera && !was_rev {
-                    effects.push(ModeEffect::ShowReverseCamera);
-                    if self.carplay_connected {
-                        effects.push(ModeEffect::SendModeChange(ModeChangeRequest {
-                            screen: Some(ResourceTransfer {
-                                transfer: ModeTransferType::Borrow,
-                                entity: Entity::Accessory,
-                                reason: Some(BorrowReason::ReverseCamera),
-                                take_constraint: Some(ResourceConstraint::Never),
-                                borrow_constraint: Some(ResourceConstraint::Never),
-                            }),
-                            ..Default::default()
-                        }));
-                    }
-                } else {
-                    self.push_screen_transition_effects(prev_eff, new_eff, &mut effects);
+                let new_eff = self.screen_owner();
+                self.push_screen_transition_effects(prev_eff, new_eff, &mut effects);
+                if !from_remote
+                    && entity == Entity::Accessory
+                    && prev_eff == Entity::Controller
+                    && new_eff == Entity::Accessory
+                    && self.carplay_connected
+                {
+                    effects.push(ModeEffect::SendModeChange(ModeChangeRequest {
+                        screen: Some(ResourceTransfer {
+                            transfer: ModeTransferType::Borrow,
+                            entity: Entity::Accessory,
+                            reason: Some(reason),
+                            take_constraint: None,
+                            borrow_constraint: None,
+                        }),
+                        ..Default::default()
+                    }));
                 }
             }
             ResourceKind::MainAudio => {
@@ -521,7 +590,8 @@ impl ModeArbitrator {
                 if prev_eff == Entity::Accessory && new_eff == Entity::Controller {
                     self.native_audio_paused_by_borrow = true;
                     effects.push(ModeEffect::PauseNativeAudio);
-                } else if prev_eff == Entity::Controller
+                } else if !from_remote
+                    && prev_eff == Entity::Controller
                     && new_eff == Entity::Accessory
                     && self.carplay_connected
                 {
@@ -541,47 +611,57 @@ impl ModeArbitrator {
         effects
     }
 
-    /// Releases a prior transient borrow for `reason`, restoring the next-highest borrow
-    /// or permanent owner cleanly.
+    /// Releases a prior transient borrow for `(entity, reason)`, restoring the next-highest borrow
+    /// or permanent owner cleanly. Rejects `BorrowReason::ReverseCamera` (FMVSS 111).
     pub fn unborrow_resource(
         &mut self,
         resource: ResourceKind,
+        entity: Entity,
         reason: BorrowReason,
     ) -> Vec<ModeEffect> {
+        self.unborrow_resource_inner(resource, entity, reason, false)
+    }
+
+    fn unborrow_resource_inner(
+        &mut self,
+        resource: ResourceKind,
+        entity: Entity,
+        reason: BorrowReason,
+        from_remote: bool,
+    ) -> Vec<ModeEffect> {
+        if reason == BorrowReason::ReverseCamera {
+            return Vec::new();
+        }
         let mut effects = Vec::new();
         match resource {
             ResourceKind::Screen => {
-                let prev_eff = self.screen.effective_owner();
-                let was_rev = reason == BorrowReason::ReverseCamera && self.is_reverse_active();
-                if !self.screen.remove_borrow(reason) {
+                let prev_eff = self.screen_owner();
+                if !self.screen.remove_borrow(entity, reason) {
                     return effects;
                 }
-                let new_eff = self.screen.effective_owner();
-
-                if was_rev && self.carplay_connected {
+                let new_eff = self.screen_owner();
+                self.push_screen_transition_effects(prev_eff, new_eff, &mut effects);
+                if !from_remote
+                    && entity == Entity::Accessory
+                    && prev_eff == Entity::Accessory
+                    && new_eff == Entity::Controller
+                    && self.carplay_connected
+                {
                     effects.push(ModeEffect::SendModeChange(ModeChangeRequest {
                         screen: Some(ResourceTransfer {
                             transfer: ModeTransferType::Unborrow,
                             entity: Entity::Accessory,
-                            reason: Some(BorrowReason::ReverseCamera),
+                            reason: Some(reason),
                             take_constraint: None,
                             borrow_constraint: None,
                         }),
                         ..Default::default()
                     }));
                 }
-
-                if was_rev && new_eff == Entity::Accessory {
-                    // Leaving Reverse back into native UI (effective entity stayed Accessory,
-                    // but display surface transitions from camera overlay back to native UI).
-                    effects.push(ModeEffect::ShowNativeScreen);
-                } else {
-                    self.push_screen_transition_effects(prev_eff, new_eff, &mut effects);
-                }
             }
             ResourceKind::MainAudio => {
                 let prev_eff = self.main_audio.effective_owner();
-                if !self.main_audio.remove_borrow(reason) {
+                if !self.main_audio.remove_borrow(entity, reason) {
                     return effects;
                 }
                 let new_eff = self.main_audio.effective_owner();
@@ -591,7 +671,8 @@ impl ModeArbitrator {
                 {
                     self.native_audio_paused_by_borrow = false;
                     effects.push(ModeEffect::ResumeNativeAudio);
-                } else if prev_eff == Entity::Accessory
+                } else if !from_remote
+                    && prev_eff == Entity::Accessory
                     && new_eff == Entity::Controller
                     && self.carplay_connected
                 {
@@ -611,21 +692,81 @@ impl ModeArbitrator {
         effects
     }
 
-    /// FMVSS 111 Reverse gear borrow/unborrow on `Screen` (priority 100 — never preempted).
+    /// FMVSS 111 hardware Reverse gear preemption on `Screen` (unconditional — never preempted or
+    /// cancelled by remote `ModeChangeRequest` or non-hardware callers).
     pub fn set_reverse_engaged(&mut self, engaged: bool) -> Vec<ModeEffect> {
-        if engaged {
-            self.borrow_resource(
-                ResourceKind::Screen,
-                Entity::Accessory,
-                BorrowReason::ReverseCamera,
-            )
-        } else {
-            self.unborrow_resource(ResourceKind::Screen, BorrowReason::ReverseCamera)
+        if engaged == self.reverse_engaged {
+            return Vec::new();
         }
+        let mut effects = Vec::new();
+        if engaged {
+            self.reverse_engaged = true;
+            effects.push(ModeEffect::ShowReverseCamera);
+            if self.carplay_connected {
+                effects.push(ModeEffect::SendModeChange(ModeChangeRequest {
+                    screen: Some(ResourceTransfer {
+                        transfer: ModeTransferType::Borrow,
+                        entity: Entity::Accessory,
+                        reason: Some(BorrowReason::ReverseCamera),
+                        take_constraint: Some(ResourceConstraint::Never),
+                        borrow_constraint: Some(ResourceConstraint::Never),
+                    }),
+                    ..Default::default()
+                }));
+            }
+        } else {
+            self.reverse_engaged = false;
+            let new_eff = self.screen_owner();
+            if self.carplay_connected {
+                effects.push(ModeEffect::SendModeChange(ModeChangeRequest {
+                    screen: Some(ResourceTransfer {
+                        transfer: ModeTransferType::Unborrow,
+                        entity: Entity::Accessory,
+                        reason: Some(BorrowReason::ReverseCamera),
+                        take_constraint: None,
+                        borrow_constraint: None,
+                    }),
+                    ..Default::default()
+                }));
+                if self.pending_screen_take_sync {
+                    self.pending_screen_take_sync = false;
+                    effects.push(ModeEffect::SendModeChange(ModeChangeRequest {
+                        screen: Some(ResourceTransfer {
+                            transfer: ModeTransferType::Take,
+                            entity: self.screen.permanent_owner,
+                            reason: None,
+                            take_constraint: Some(ResourceConstraint::Anytime),
+                            borrow_constraint: Some(ResourceConstraint::Anytime),
+                        }),
+                        ..Default::default()
+                    }));
+                }
+            } else {
+                self.pending_screen_take_sync = false;
+            }
+            match new_eff {
+                Entity::Controller => {
+                    effects.push(ModeEffect::FocusCarPlayScreen);
+                    effects.push(ModeEffect::RequestCarPlayKeyframe);
+                }
+                Entity::Accessory => {
+                    effects.push(ModeEffect::ShowNativeScreen);
+                }
+            }
+        }
+        effects
     }
 
     /// Mutual-exclusion ownership of `turnByTurn` navigation guidance.
     pub fn set_turn_by_turn(&mut self, owner: Option<Entity>) -> Vec<ModeEffect> {
+        self.set_turn_by_turn_inner(owner, false)
+    }
+
+    fn set_turn_by_turn_inner(
+        &mut self,
+        owner: Option<Entity>,
+        from_remote: bool,
+    ) -> Vec<ModeEffect> {
         if owner == Some(Entity::Controller) && !self.carplay_connected {
             return Vec::new();
         }
@@ -641,17 +782,17 @@ impl ModeArbitrator {
             }
             (Some(Entity::Controller), Some(Entity::Accessory)) => {
                 effects.push(ModeEffect::ClearHudGuidance);
-                if self.carplay_connected {
-                    effects.push(ModeEffect::SendModeChange(ModeChangeRequest {
-                        turn_by_turn: Some(Some(Entity::Accessory)),
-                        ..Default::default()
-                    }));
-                }
             }
             (Some(Entity::Controller), None) => {
                 effects.push(ModeEffect::ClearHudGuidance);
             }
             _ => {}
+        }
+        if !from_remote && self.carplay_connected {
+            effects.push(ModeEffect::SendModeChange(ModeChangeRequest {
+                turn_by_turn: Some(owner),
+                ..Default::default()
+            }));
         }
         effects
     }
@@ -659,6 +800,14 @@ impl ModeArbitrator {
     /// Transient `phoneCall` state: borrows `Screen` and `MainAudio` (priority 70) while active,
     /// and cleanly unborrows both when the call ends.
     pub fn set_phone_call(&mut self, owner: Option<Entity>) -> Vec<ModeEffect> {
+        self.set_phone_call_inner(owner, false)
+    }
+
+    fn set_phone_call_inner(
+        &mut self,
+        owner: Option<Entity>,
+        from_remote: bool,
+    ) -> Vec<ModeEffect> {
         if owner == Some(Entity::Controller) && !self.carplay_connected {
             return Vec::new();
         }
@@ -668,29 +817,35 @@ impl ModeArbitrator {
         }
         self.phone_call = owner;
         let mut effects = Vec::new();
-        match owner {
-            Some(ent) => {
-                effects.extend(self.borrow_resource(
-                    ResourceKind::Screen,
-                    ent,
-                    BorrowReason::PhoneCall,
-                ));
-                effects.extend(self.borrow_resource(
-                    ResourceKind::MainAudio,
-                    ent,
-                    BorrowReason::PhoneCall,
-                ));
-            }
-            None => {
-                effects.extend(self.unborrow_resource(
-                    ResourceKind::Screen,
-                    BorrowReason::PhoneCall,
-                ));
-                effects.extend(self.unborrow_resource(
-                    ResourceKind::MainAudio,
-                    BorrowReason::PhoneCall,
-                ));
-            }
+        if let Some(prev_ent) = prev
+            && owner != Some(prev_ent)
+        {
+            effects.extend(self.unborrow_resource_inner(
+                ResourceKind::Screen,
+                prev_ent,
+                BorrowReason::PhoneCall,
+                from_remote,
+            ));
+            effects.extend(self.unborrow_resource_inner(
+                ResourceKind::MainAudio,
+                prev_ent,
+                BorrowReason::PhoneCall,
+                from_remote,
+            ));
+        }
+        if let Some(ent) = owner {
+            effects.extend(self.borrow_resource_inner(
+                ResourceKind::Screen,
+                ent,
+                BorrowReason::PhoneCall,
+                from_remote,
+            ));
+            effects.extend(self.borrow_resource_inner(
+                ResourceKind::MainAudio,
+                ent,
+                BorrowReason::PhoneCall,
+                from_remote,
+            ));
         }
         effects
     }
@@ -698,6 +853,14 @@ impl ModeArbitrator {
     /// Transient `speech` (Siri / Voice) state: borrows `Screen` and `MainAudio` (priority 60)
     /// while active, and cleanly unborrows both when finished.
     pub fn set_speech(&mut self, state: Option<SpeechState>) -> Vec<ModeEffect> {
+        self.set_speech_inner(state, false)
+    }
+
+    fn set_speech_inner(
+        &mut self,
+        state: Option<SpeechState>,
+        from_remote: bool,
+    ) -> Vec<ModeEffect> {
         if state.map(|s| s.entity) == Some(Entity::Controller) && !self.carplay_connected {
             return Vec::new();
         }
@@ -707,66 +870,82 @@ impl ModeArbitrator {
         }
         self.speech = state;
         let mut effects = Vec::new();
-        match state {
-            Some(st) => {
-                effects.extend(self.borrow_resource(
-                    ResourceKind::Screen,
-                    st.entity,
-                    BorrowReason::Speech,
-                ));
-                effects.extend(self.borrow_resource(
-                    ResourceKind::MainAudio,
-                    st.entity,
-                    BorrowReason::Speech,
-                ));
-            }
-            None => {
-                effects.extend(self.unborrow_resource(ResourceKind::Screen, BorrowReason::Speech));
-                effects
-                    .extend(self.unborrow_resource(ResourceKind::MainAudio, BorrowReason::Speech));
-            }
+        if let Some(prev_st) = prev
+            && state.map(|s| s.entity) != Some(prev_st.entity)
+        {
+            effects.extend(self.unborrow_resource_inner(
+                ResourceKind::Screen,
+                prev_st.entity,
+                BorrowReason::Speech,
+                from_remote,
+            ));
+            effects.extend(self.unborrow_resource_inner(
+                ResourceKind::MainAudio,
+                prev_st.entity,
+                BorrowReason::Speech,
+                from_remote,
+            ));
+        }
+        if let Some(st) = state {
+            effects.extend(self.borrow_resource_inner(
+                ResourceKind::Screen,
+                st.entity,
+                BorrowReason::Speech,
+                from_remote,
+            ));
+            effects.extend(self.borrow_resource_inner(
+                ResourceKind::MainAudio,
+                st.entity,
+                BorrowReason::Speech,
+                from_remote,
+            ));
         }
         effects
     }
 
     /// Applies an incoming `/command changeModes` request received from `greenlight-carplay-rx`.
+    /// Never echoes `SendModeChange` back to the remote peer and never allows cancelling/borrowing
+    /// hardware `ReverseCamera`.
     pub fn apply_remote_mode_change(&mut self, req: &ModeChangeRequest) -> Vec<ModeEffect> {
         let mut effects = Vec::new();
 
         if let Some(tbt) = req.turn_by_turn {
-            effects.extend(self.set_turn_by_turn(tbt));
+            effects.extend(self.set_turn_by_turn_inner(tbt, true));
         }
         if let Some(call) = req.phone_call {
-            effects.extend(self.set_phone_call(call));
+            effects.extend(self.set_phone_call_inner(call, true));
         }
         if let Some(speech) = req.speech {
-            effects.extend(self.set_speech(speech));
+            effects.extend(self.set_speech_inner(speech, true));
         }
         if let Some(scr) = req.screen {
-            effects.extend(self.apply_resource_transfer(ResourceKind::Screen, scr));
+            effects.extend(self.apply_resource_transfer_remote(ResourceKind::Screen, scr));
         }
         if let Some(aud) = req.main_audio {
-            effects.extend(self.apply_resource_transfer(ResourceKind::MainAudio, aud));
+            effects.extend(self.apply_resource_transfer_remote(ResourceKind::MainAudio, aud));
         }
 
         effects
     }
 
-    fn apply_resource_transfer(
+    fn apply_resource_transfer_remote(
         &mut self,
         resource: ResourceKind,
         tr: ResourceTransfer,
     ) -> Vec<ModeEffect> {
         match tr.transfer {
-            ModeTransferType::Take => self.take_resource(resource, tr.entity),
-            ModeTransferType::Borrow => self.borrow_resource(
+            ModeTransferType::Take => self.take_resource_inner(resource, tr.entity, true),
+            ModeTransferType::Borrow => self.borrow_resource_inner(
                 resource,
                 tr.entity,
                 tr.reason.unwrap_or(BorrowReason::TransientUi),
+                true,
             ),
-            ModeTransferType::Unborrow => self.unborrow_resource(
+            ModeTransferType::Unborrow => self.unborrow_resource_inner(
                 resource,
+                tr.entity,
                 tr.reason.unwrap_or(BorrowReason::TransientUi),
+                true,
             ),
         }
     }
@@ -786,7 +965,7 @@ impl ModeArbitrator {
                 effects.push(ModeEffect::RequestCarPlayKeyframe);
             }
             Entity::Accessory => {
-                if self.is_reverse_active() {
+                if self.reverse_engaged {
                     effects.push(ModeEffect::ShowReverseCamera);
                 } else {
                     effects.push(ModeEffect::ShowNativeScreen);
@@ -1014,7 +1193,7 @@ impl ButtonRouter {
     ) -> RouteAction {
         // FMVSS 111 safety rule: never navigate away from Reverse camera via Commander keys.
         if modes.is_reverse_active() {
-            if key == CarKey::Home && !pressed {
+            if key == CarKey::Home {
                 self.home_down_at_ms = None;
                 self.home_long_fired = false;
             }
@@ -1043,13 +1222,16 @@ impl ButtonRouter {
                     self.home_long_fired = false;
                     RouteAction::None
                 } else {
-                    let down_at = self.home_down_at_ms.take();
                     let already_fired = self.home_long_fired;
                     self.home_long_fired = false;
+                    let Some(down_at) = self.home_down_at_ms.take() else {
+                        // Ignore orphan key-up (e.g., key-down occurred during Reverse lockout).
+                        return RouteAction::None;
+                    };
                     if already_fired {
                         return RouteAction::None;
                     }
-                    let held_ms = down_at.map(|t| now_ms.saturating_sub(t)).unwrap_or(0);
+                    let held_ms = now_ms.saturating_sub(down_at);
                     if held_ms >= self.config.long_press_ms {
                         self.resolve_home_long_press(modes)
                     } else {
