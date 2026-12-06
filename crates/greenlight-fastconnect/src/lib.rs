@@ -346,9 +346,12 @@ impl FastConnectOrchestrator {
     }
 
     fn maybe_publish_mdns(&mut self, now_ms: u64, out: &mut Vec<OrchestratorAction>) {
+        // P2-3: Never publish mDNS from ColdSleep, PreWakeTimedOut, or PoweringDown!
         if matches!(
             self.prewake.state(),
-            PreWakeState::PreWakeTimedOut { .. } | PreWakeState::PoweringDown { .. }
+            PreWakeState::ColdSleep
+                | PreWakeState::PreWakeTimedOut { .. }
+                | PreWakeState::PoweringDown { .. }
         ) {
             return;
         }

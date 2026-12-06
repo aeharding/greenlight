@@ -26,17 +26,18 @@ When `catplay` spawns `greenlight-vpu` on RTSP `SETUP`, cold initialization prev
 
 ### Boot Pre-Warm + Transparent `<1 ms` Relay
 - **Boot daemon:** Start `greenlight-vpu --daemon` concurrently with `greenlightd` at boot/pre-wake.
-  - Injects an embedded 1,185-byte 800×480 Constrained Baseline Level 3.1 H.264 Annex-B SPS+PPS+studio-black IDR (`tools/greenlight-vpu/prewarm_h264.h`, `max_num_ref_frames=4`, `max_num_reorder_frames=0`, `frame_cropping_flag=0`).
+  - Injects an embedded 161-byte 800×480 **H.264 High Profile (`profile_idc=100`, CABAC, 8×8 transform) Level 3.1** Annex-B SPS+PPS+studio-black IDR (`tools/greenlight-vpu/prewarm_h264.h`, `max_num_ref_frames=4`, `max_num_reorder_frames=0`, `frame_cropping_flag=0`, padded with `filler_nal` `> 512 B` for immediate DMA fetch — matching live Apple CarPlay VideoToolbox streams; queues 2 dummy frames when `disable_reorder=0` so pre-warm never stalls 250 ms).
   - Completes `CODA_COMMAND_SEQ_INIT`, DPB allocation, 8× `CAPTURE` CMA allocation, `VIDIOC_EXPBUF` × 8, and `VIDIOC_STREAMON(CAPTURE)` during boot.
-  - Tags the synthetic buffer with sentinel `PREWARM_TAG_SEQ = 0x7FFFFFFE`; `drain_captures()` detects the sentinel and immediately re-queues the buffer to CODA960 **without sending `CMD_PRESENT` or touching SHM** (zero black flash on screen).
-  - Listens on `/run/greenlight/vpu-stream.sock` (`AF_UNIX`, `SOCK_STREAM`, 1 MiB socket buffer) at ~0% CPU until a CarPlay stream arrives.
+  - Subscribes to `V4L2_EVENT_SOURCE_CHANGE` (`POLLPRI` + `VIDIOC_DQEVENT`), monitors `V4L2_BUF_FLAG_ERROR`, and compares incoming SPS bytes against `active_sps`: matching High Profile CarPlay streams hit the zero-`SEQ_INIT` fast path, while any SPS/profile/geometry change cleanly reconfigures CODA960 while preserving cached SPS/PPS.
+  - Tags synthetic frames with sentinel `PREWARM_TAG_SEQ = 0x7FFFFFFE` and advances `session_min_seq` per client so neither synthetic frames nor stale previous-session captures can ever present on screen.
+  - Listens on owner-only (`0600`) `/run/greenlight/vpu-stream.sock` (`lstat(S_ISSOCK)` + live-daemon guard before unlink; `O_NOFOLLOW | O_CLOEXEC` on SHM/ring; `pending_hdr <= 64 KiB`; oversized `> 512 KiB` frames dropped safely without disabling CODA960).
 - **Backward-compatible `supervisor.rs` handoff:**
   - By default (`--daemon` without `--eager-drm-register`), `greenlight-vpu` holds `CMD_REGISTER_BUFFERS` until the first real CarPlay VCL frame arrives (sending the already-exported `cap_dmabuf[0..cap_count]` fds in `<1 ms`), so unmodified `supervisor.rs` (which sets `dmabuf_stream_live = true` on `VideoEvent::Registered`) never spuriously switches to CarPlay view at boot.
-  - Once `supervisor.rs` activates `dmabuf_stream_live` on first `VideoEvent::Present`, pass `--eager-drm-register` to also pre-import DRM PRIME + `ADDFB2` at boot.
+  - Only pass `--eager-drm-register` after `supervisor.rs` gates `dmabuf_stream_live` on first `VideoEvent::Present` rather than `VideoEvent::Registered`.
 - **Zero-change `catplay` compatibility:**
   - When `catplay` spawns `greenlight-vpu` in legacy stdin-pipe mode, `main()` probes `/run/greenlight/vpu-stream.sock` before opening SHM/VPU/OpenH264. If the daemon is live, it attaches as a lightweight `<1 ms` non-blocking byte relay; if absent (or `--standalone` is passed), it falls back cleanly to the original standalone decoder.
-- **Warm reconnect reuse:**
-  - On stream client disconnect (`EOF`), `greenlight-vpu --daemon` drains late in-flight frames silently (`allow_present = false`), sends `CMD_STOP` to hide the overlay, re-queues all 8 capture buffers to CODA960, and keeps CODA960 + all 8 exported DMABUF fds warm for the next session.
+- **Warm reconnect reuse & live-scanout safety:**
+  - On stream client disconnect (`EOF`), `greenlight-vpu --daemon` closes `ipc.fd` (delivering `CMD_STOP` + `EOF` so `greenlightd` unconditionally disables the overlay and stale Session 1 `CMD_RELEASE` messages are discarded by the kernel), waits ~2 VSYNCs (`40 ms`) while draining in-flight CODA960 captures so `cap_in_display` buffers are never overwritten on live scanout, and keeps CODA960 + all 8 exported DMABUF fds warm for the next session.
 
 ---
 
@@ -60,8 +61,11 @@ stateDiagram-v2
 
 ### Hard Automotive Safety Invariants
 1. **Stealth Pre-Wake:** In `HeadlessPreWake`, backlight brightness is strictly forced to `0` regardless of CarPlay stream readiness. Repeated door-unlock/ajar CAN frames are idempotent and **never** extend the 12V battery timeout deadline.
-2. **FMVSS 111 0 ms Reverse Override:** Engaging Reverse from *any* state (`ColdSleep`, `HeadlessPreWake`, `PreWakeTimedOut`, `PoweringDown`) immediately commands `SetBacklight { brightness >= 2500, ramp_ms: 0 }`, `EnterReverseCameraImmediate`, and `SetPowerHold { hold: true }`, and defers all timeouts/shutdowns until Reverse disengages.
-3. **12V Battery Protection:** Pre-wake duration is hard-clamped to `[5 s, 90 s]` (default `45 s`), and any battery reading `< 11,800 mV` refuses or immediately aborts headless pre-wake and emits `StopPreWakeServices` + `SetPowerHold(false)` + `SignalPowerdownReady`.
+2. **FMVSS 111 0 ms Reverse Override:** Engaging Reverse from *any* state (`ColdSleep`, `HeadlessPreWake`, `PreWakeTimedOut`, `PoweringDown`) immediately commands `SetBacklight { brightness >= 2500, ramp_ms: 0 }`, `EnterReverseCameraImmediate`, and `SetPowerHold { hold: true }`, and defers all timeouts/shutdowns until Reverse disengages. Any active `Thermal` or `LowVoltage` shutdown is preserved across Reverse and resumes immediately on Reverse exit.
+3. **12V Battery Fail-Safe Protection:**
+   - Pre-wake fails **closed** if battery telemetry is missing (`None`), stale (`> 10 s`), or implausible (outside `6_000..=16_500 mV`, rejecting CAN SNA `0xFFFF`). Cached alternator voltage is cleared on `AccOff`.
+   - `min_battery_mv` is hard-floored at `>= 11_500 mV` (default `11_800 mV`), with `1.5 s` transient debounce for door-lock solenoid dips and `+400 mV` hysteresis on re-entry.
+   - Unattended pre-wake is bounded both per attempt (`<= 90 s`, default `45 s`) AND cumulatively per ignition-off cycle (`<= 90 s` total, max 2 attempts with `30 s` cooldown), resetting only when ACC/IGN turns ON.
 
 ---
 
@@ -87,7 +91,7 @@ stateDiagram-v2
 
 ## 5. Bench Profiling Workflow (`greenlight-boot-prof`)
 
-`greenlight-boot-prof` (built in `crates/greenlight-fastconnect` for both macOS host and ARMv7 CMU) parses mixed `BOOT_STAGE`, `.glrec` NDJSON, kernel `dmesg`, and `greenlight-vpu`/`hostapd` logs into a stage-by-stage latency waterfall and Issue #3 budget check.
+`greenlight-boot-prof` (built in `crates/greenlight-fastconnect` for both macOS host and ARMv7 CMU) streams mixed `BOOT_STAGE`, plain-text NDJSON (e.g., from `greenlight-replay` — note raw `.glrec` files use binary `GLR1` CRC32 framing), kernel `dmesg`, and `greenlight-vpu`/`hostapd` logs under strict memory caps (`64 KiB/line`, `32 MiB/input`) into a stage-by-stage latency waterfall and Issue #3 budget check (`--strict` requires at least one evaluated budget gate).
 
 ### Stamping Shell Init Stages on the Bench CMU
 ```sh

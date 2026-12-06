@@ -8,7 +8,8 @@
 //! Designed for both:
 //! - Live in-process recording inside `greenlightd` / `FastConnectOrchestrator`, and
 //! - Offline/post-boot bench log analysis via `greenlight-boot-prof` (parsing `BOOT_STAGE`
-//!   lines, Flight Recorder `.glrec` NDJSON, kernel `dmesg`, and `greenlight-vpu`/`hostapd` logs).
+//!   lines, plain-text Flight Recorder NDJSON e.g. from `greenlight-replay`, kernel `dmesg`,
+//!   and `greenlight-vpu`/`hostapd` logs).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -262,13 +263,34 @@ impl BootProfiler {
         self.record_us(stage, ts_ms.saturating_mul(1_000), detail);
     }
 
-    /// Format a canonical `BOOT_STAGE` log line parseable by [`Self::ingest_line`].
+    /// Format a canonical single-line `BOOT_STAGE` log line parseable by [`Self::ingest_line`].
+    /// Sanitizes whitespace/newlines/control characters in `detail` so tokenization stays exact (P2-4).
     pub fn format_log_line(stage: BootStage, ts_us: u64, detail: Option<&str>) -> String {
         match detail {
-            Some(d) if !d.is_empty() => {
-                format!("BOOT_STAGE stage={} ts_us={} detail={}", stage.as_str(), ts_us, d)
+            Some(d) => {
+                let clean: String = d
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_graphic() {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let trimmed = clean.trim_matches('_');
+                if trimmed.is_empty() {
+                    format!("BOOT_STAGE stage={} ts_us={}", stage.as_str(), ts_us)
+                } else {
+                    format!(
+                        "BOOT_STAGE stage={} ts_us={} detail={}",
+                        stage.as_str(),
+                        ts_us,
+                        trimmed
+                    )
+                }
             }
-            _ => format!("BOOT_STAGE stage={} ts_us={}", stage.as_str(), ts_us),
+            None => format!("BOOT_STAGE stage={} ts_us={}", stage.as_str(), ts_us),
         }
     }
 
@@ -310,7 +332,7 @@ impl BootProfiler {
         None
     }
 
-    /// Ingest an entire multi-line log buffer. Returns count of lines that yielded milestones.
+    /// Ingest an in-memory multi-line log buffer. Returns count of lines that yielded milestones.
     pub fn ingest_text(&mut self, text: &str) -> usize {
         let mut count = 0;
         for line in text.lines() {
@@ -319,6 +341,68 @@ impl BootProfiler {
             }
         }
         count
+    }
+
+    /// Stream-ingest lines from any `BufRead` with strict per-line (`max_line_bytes`) and
+    /// total input (`max_total_bytes`) ceilings (AGENTS.md §4 bounded read safety, P0-5).
+    pub fn ingest_reader<R: std::io::BufRead>(
+        &mut self,
+        reader: &mut R,
+        max_line_bytes: usize,
+        max_total_bytes: u64,
+    ) -> std::io::Result<usize> {
+        let mut matched = 0usize;
+        let mut total_read: u64 = 0;
+        let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+        let mut discarding_long_line = false;
+
+        while total_read < max_total_bytes {
+            let avail = reader.fill_buf()?;
+            if avail.is_empty() {
+                break;
+            }
+            let remaining = (max_total_bytes - total_read) as usize;
+            let chunk = &avail[..avail.len().min(remaining)];
+            let (consumed, hit_nl) = match chunk.iter().position(|&b| b == b'\n') {
+                Some(nl) => (nl + 1, true),
+                None => (chunk.len(), false),
+            };
+            if !discarding_long_line {
+                let slice = if hit_nl {
+                    &chunk[..consumed - 1]
+                } else {
+                    &chunk[..consumed]
+                };
+                if line_buf.len().saturating_add(slice.len()) <= max_line_bytes {
+                    line_buf.extend_from_slice(slice);
+                } else {
+                    line_buf.clear();
+                    discarding_long_line = true;
+                }
+            }
+            reader.consume(consumed);
+            total_read += consumed as u64;
+
+            if hit_nl {
+                if !discarding_long_line
+                    && !line_buf.is_empty()
+                    && let Ok(line) = std::str::from_utf8(&line_buf)
+                    && self.ingest_line(line).is_some()
+                {
+                    matched += 1;
+                }
+                line_buf.clear();
+                discarding_long_line = false;
+            }
+        }
+        if !discarding_long_line
+            && !line_buf.is_empty()
+            && let Ok(line) = std::str::from_utf8(&line_buf)
+            && self.ingest_line(line).is_some()
+        {
+            matched += 1;
+        }
+        Ok(matched)
     }
 
     fn parse_boot_stage_kv(&mut self, rest: &str) -> Option<BootStage> {
@@ -402,8 +486,10 @@ impl BootProfiler {
         }?;
 
         let snippet = msg.trim();
-        let detail = if snippet.len() > 48 {
-            Some(format!("{}...", &snippet[..45]))
+        // P0-5: char-boundary-safe truncation (never panics on multi-byte UTF-8 like iOS curly apostrophe!).
+        let detail = if snippet.chars().count() > 48 {
+            let truncated: String = snippet.chars().take(45).collect();
+            Some(format!("{truncated}..."))
         } else {
             Some(snippet.to_string())
         };
@@ -631,5 +717,34 @@ BOOT_STAGE stage=hostapd_ready ts_ms=9999
         assert_eq!(report.vpu_first_frame_ms, Some(15.0));
         assert_eq!(report.mdns_after_hostapd_ms, Some(80.0));
         assert!(report.all_budgets_passed);
+    }
+
+    #[test]
+    fn p0_5_and_p2_4_multibyte_utf8_snippet_bounded_reader_and_detail_sanitization() {
+        // Multi-byte iOS curly apostrophe U+2019 straddling byte index 45 must NEVER panic!
+        let ios_line = "[    4.200000] wlan0: AP-STA-CONNECTED dev='Alexander\u{2019}s iPhone 17 Pro Max'\n";
+        let mut prof = BootProfiler::new();
+        assert_eq!(prof.ingest_line(ios_line), Some(BootStage::WifiAssociated));
+
+        // Bounded streaming reader drops lines exceeding max_line_bytes without OOM and keeps valid lines!
+        let mut stream = vec![b'X'; 200];
+        stream.push(b'\n');
+        stream.extend_from_slice(b"BOOT_STAGE stage=hostapd_ready ts_ms=1500\n");
+        let mut cursor = std::io::Cursor::new(stream);
+        let mut prof2 = BootProfiler::new();
+        let matched = prof2.ingest_reader(&mut cursor, 128, 4096).unwrap();
+        assert_eq!(matched, 1);
+        assert_eq!(prof2.stage_ts_us(BootStage::HostapdReady), Some(1_500_000));
+
+        // format_log_line sanitizes embedded newlines/whitespace in detail!
+        let formatted = BootProfiler::format_log_line(
+            BootStage::HostapdReady,
+            1_234_000,
+            Some("wlan0\nFAKE stage=acc_on ts_us=0"),
+        );
+        assert!(!formatted.contains('\n'));
+        let mut prof3 = BootProfiler::new();
+        assert_eq!(prof3.ingest_line(&formatted), Some(BootStage::HostapdReady));
+        assert_eq!(prof3.len(), 1);
     }
 }

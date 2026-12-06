@@ -12,21 +12,44 @@
 //! 2. **FMVSS 111 0 ms Reverse Override:** Engaging Reverse from *any* state (including
 //!    `HeadlessPreWake`, `PreWakeTimedOut`, or `PoweringDown`) unconditionally wakes the
 //!    display at `ramp_ms = 0`, asserts power hold, and inhibits sleep/powerdown for the
-//!    entire duration Reverse remains active.
-//! 3. **12V Battery Protection:** Pre-wake is strictly bounded by `prewake_timeout_ms`
-//!    (hard-capped at [`MAX_PREWAKE_TIMEOUT_MS`]) and low-voltage protection
-//!    (`min_battery_mv`). If the driver unlocks the door and walks away without starting
-//!    the vehicle, pre-wake tears down cleanly and releases `PowerHold(false)`.
+//!    entire duration Reverse remains active. Any active `Thermal`/`LowVoltage` shutdown is
+//!    preserved across Reverse and resumes immediately when Reverse disengages.
+//! 3. **12V Battery Fail-Safe Protection:**
+//!    - Pre-wake fails **closed** if battery voltage is missing (`None`), stale (`> ttl`),
+//!      or implausible (outside `6_000..=16_500 mV`, catching CAN SNA `0xFFFF`).
+//!    - `min_battery_mv` is hard-floored at [`HARD_MIN_BATTERY_MV`] (`11_500 mV`).
+//!    - Brief solenoid voltage dips during active pre-wake are debounced
+//!      (`low_voltage_debounce_ms`), and recovery after a low-voltage trip requires
+//!      `+battery_hysteresis_mv` (`+400 mV` default).
+//!    - Unattended pre-wake is strictly bounded by BOTH per-wake deadline AND a cumulative
+//!      per-ignition-off budget (`<= 90 s`, max 2 attempts, with cooldown) that ONLY resets
+//!      when ACC/IGN actually turns ON — preventing infinite ajar-door battery drain loops.
 
 use greenlight_hal::{
     CameraEvent, CarEvent, IgnitionState, PowerCommand, PowerEvent, ShutdownReason,
 };
 use serde::{Deserialize, Serialize};
 
-/// Hard safety ceiling (90 s) on unattended headless pre-wake to protect the 12V battery.
+/// Hard safety ceiling (90 s) on unattended headless pre-wake (per wake & cumulative per off-cycle).
 pub const MAX_PREWAKE_TIMEOUT_MS: u64 = 90_000;
 /// Minimum valid pre-wake timeout (5 s).
 pub const MIN_PREWAKE_TIMEOUT_MS: u64 = 5_000;
+/// Hard non-overridable minimum 12V battery floor (mV) — config can never disable low-V protection.
+pub const HARD_MIN_BATTERY_MV: u16 = 11_500;
+/// Minimum plausible automotive 12V rail reading (mV).
+pub const MIN_PLAUSIBLE_BATTERY_MV: u16 = 6_000;
+/// Maximum plausible automotive 12V rail reading (mV); rejects CAN SNA (`0xFFFF` = 65_535 mV).
+pub const MAX_PLAUSIBLE_BATTERY_MV: u16 = 16_500;
+/// Default battery telemetry freshness TTL (ms) required to authorize pre-wake entry.
+pub const DEFAULT_BATTERY_TTL_MS: u64 = 10_000;
+/// Default low-voltage transient debounce window (ms) during active pre-wake (solenoid dips).
+pub const DEFAULT_LOW_VOLTAGE_DEBOUNCE_MS: u64 = 1_500;
+/// Default re-entry hysteresis (mV) required after a low-voltage trip.
+pub const DEFAULT_BATTERY_HYSTERESIS_MV: u16 = 400;
+/// Default cooldown (ms) after a timed-out pre-wake before a second attempt may start.
+pub const DEFAULT_REWAKE_COOLDOWN_MS: u64 = 30_000;
+/// Hard cap on unattended pre-wake attempts per ignition-off cycle.
+pub const MAX_PREWAKE_ATTEMPTS_PER_OFF_CYCLE: u8 = 2;
 /// Minimum safe brightness for FMVSS 111 reverse camera visibility (0..=5000 hardware scale).
 pub const MIN_REVERSE_BRIGHTNESS: u16 = 2500;
 /// Maximum LVDS hardware backlight value on Mazda Gen-1 CMU.
@@ -36,11 +59,23 @@ pub const MAX_HARDWARE_BRIGHTNESS: u16 = 5000;
 pub struct PreWakeConfig {
     /// Whether door-unlock headless pre-wake is enabled.
     pub enabled: bool,
-    /// Maximum unattended headless pre-wake duration before battery-safe powerdown (ms).
+    /// Maximum single unattended headless pre-wake duration before powerdown (ms).
     /// Clamped to `[MIN_PREWAKE_TIMEOUT_MS, MAX_PREWAKE_TIMEOUT_MS]`.
     pub prewake_timeout_ms: u64,
-    /// Minimum 12V rail voltage (mV) required to enter or remain in headless pre-wake.
+    /// Cumulative pre-wake budget across an entire ignition-off cycle (ms, clamped `<= 90_000`).
+    pub cumulative_prewake_budget_ms: u64,
+    /// Maximum unattended pre-wake attempts per ignition-off cycle (clamped `1..=2`).
+    pub max_attempts_per_off_cycle: u8,
+    /// Minimum cooldown (ms) between a timed-out pre-wake and any subsequent attempt.
+    pub rewake_cooldown_ms: u64,
+    /// Minimum 12V rail voltage (mV) required to enter/remain in pre-wake (floored `>= 11_500 mV`).
     pub min_battery_mv: u16,
+    /// Hysteresis margin (mV) above `min_battery_mv` required to re-enter after a low-voltage trip.
+    pub battery_hysteresis_mv: u16,
+    /// Maximum age (ms) of a battery voltage sample still considered fresh for pre-wake entry.
+    pub battery_ttl_ms: u64,
+    /// Debounce duration (ms) for brief low-voltage transients during active pre-wake.
+    pub low_voltage_debounce_ms: u64,
     /// Smooth backlight reveal ramp duration (ms) when transitioning from pre-wake to ACC ON.
     pub reveal_ramp_ms: u32,
     /// Target normal daytime backlight brightness (0..=5000) when revealing on ACC ON.
@@ -54,7 +89,13 @@ impl Default for PreWakeConfig {
         Self {
             enabled: true,
             prewake_timeout_ms: 45_000,
+            cumulative_prewake_budget_ms: MAX_PREWAKE_TIMEOUT_MS,
+            max_attempts_per_off_cycle: MAX_PREWAKE_ATTEMPTS_PER_OFF_CYCLE,
+            rewake_cooldown_ms: DEFAULT_REWAKE_COOLDOWN_MS,
             min_battery_mv: 11_800,
+            battery_hysteresis_mv: DEFAULT_BATTERY_HYSTERESIS_MV,
+            battery_ttl_ms: DEFAULT_BATTERY_TTL_MS,
+            low_voltage_debounce_ms: DEFAULT_LOW_VOLTAGE_DEBOUNCE_MS,
             reveal_ramp_ms: 250,
             normal_brightness: 3800,
             reverse_brightness: 4200,
@@ -63,10 +104,27 @@ impl Default for PreWakeConfig {
 }
 
 impl PreWakeConfig {
-    /// Returns the battery-safe clamped pre-wake timeout in milliseconds.
+    /// Returns the battery-safe clamped single pre-wake timeout in milliseconds.
     pub fn effective_timeout_ms(&self) -> u64 {
         self.prewake_timeout_ms
             .clamp(MIN_PREWAKE_TIMEOUT_MS, MAX_PREWAKE_TIMEOUT_MS)
+    }
+
+    /// Returns the clamped cumulative ignition-off pre-wake budget in milliseconds.
+    pub fn effective_cumulative_budget_ms(&self) -> u64 {
+        self.cumulative_prewake_budget_ms
+            .clamp(MIN_PREWAKE_TIMEOUT_MS, MAX_PREWAKE_TIMEOUT_MS)
+    }
+
+    /// Returns the clamped max unattended pre-wake attempts per ignition-off cycle (`1..=2`).
+    pub fn effective_max_attempts(&self) -> u8 {
+        self.max_attempts_per_off_cycle
+            .clamp(1, MAX_PREWAKE_ATTEMPTS_PER_OFF_CYCLE)
+    }
+
+    /// Returns the hard-floored minimum 12V battery threshold (`>= HARD_MIN_BATTERY_MV`).
+    pub fn effective_min_battery_mv(&self) -> u16 {
+        self.min_battery_mv.clamp(HARD_MIN_BATTERY_MV, 13_500)
     }
 
     /// Returns the FMVSS 111 safe reverse brightness (`>= MIN_REVERSE_BRIGHTNESS`).
@@ -79,6 +137,11 @@ impl PreWakeConfig {
     pub fn effective_normal_brightness(&self) -> u16 {
         self.normal_brightness.clamp(1, MAX_HARDWARE_BRIGHTNESS)
     }
+}
+
+/// True if `mv` is within plausible automotive 12V rail bounds (rejects `0` and CAN SNA `0xFFFF`).
+pub fn is_plausible_battery_mv(mv: u16) -> bool {
+    (MIN_PLAUSIBLE_BATTERY_MV..=MAX_PLAUSIBLE_BATTERY_MV).contains(&mv)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,7 +190,7 @@ pub enum PreWakeEvent {
     CarPlayStreamReady { first_frame_ready: bool },
     /// Smooth ACC reveal ramp completed.
     RevealCompleted,
-    /// Periodic monotonic clock tick (drives bounded pre-wake deadline).
+    /// Periodic monotonic clock tick (drives bounded pre-wake deadline & voltage debounce).
     Tick,
 }
 
@@ -164,10 +227,19 @@ pub struct PreWakeController {
     ignition: IgnitionState,
     reverse_engaged: bool,
     carplay_ready: bool,
-    last_battery_mv: Option<u16>,
+    /// Latest plausible battery sample `(mv, sampled_ms)`; cleared on `AccOff`/powerdown.
+    last_battery_sample: Option<(u16, u64)>,
+    /// Monotonic timestamp when an active low-voltage transient began (for solenoid dip debounce).
+    low_voltage_since_ms: Option<u64>,
+    /// Latched after a low-voltage abort; requires `+battery_hysteresis_mv` to clear.
+    low_voltage_tripped: bool,
     prewake_services_started: bool,
     prewake_entered_ms: Option<u64>,
     prewake_deadline_ms: Option<u64>,
+    /// Cumulative pre-wake tracking across an ignition-off cycle (resets ONLY on ACC/IGN ON!).
+    prewake_attempts_since_acc: u8,
+    cumulative_prewake_ms: u64,
+    last_prewake_end_ms: Option<u64>,
     pending_shutdown_reason: Option<ShutdownReason>,
     current_backlight: u16,
 }
@@ -181,10 +253,15 @@ impl PreWakeController {
             ignition: IgnitionState::Off,
             reverse_engaged: false,
             carplay_ready: false,
-            last_battery_mv: None,
+            last_battery_sample: None,
+            low_voltage_since_ms: None,
+            low_voltage_tripped: false,
             prewake_services_started: false,
             prewake_entered_ms: None,
             prewake_deadline_ms: None,
+            prewake_attempts_since_acc: 0,
+            cumulative_prewake_ms: 0,
+            last_prewake_end_ms: None,
             pending_shutdown_reason: None,
             current_backlight: 0,
         }
@@ -230,18 +307,13 @@ impl PreWakeController {
         match event {
             PreWakeEvent::CanDoorUnlockWake { battery_mv } => {
                 if let Some(mv) = battery_mv {
-                    self.last_battery_mv = Some(mv);
+                    self.record_battery_sample(mv, now_ms);
                 }
                 self.handle_door_unlock(now_ms, &mut actions);
             }
             PreWakeEvent::BatteryVoltageMv(mv) => {
-                self.last_battery_mv = Some(mv);
-                if mv < self.config.min_battery_mv
-                    && matches!(self.state, PreWakeState::HeadlessPreWake { .. })
-                    && !self.reverse_engaged
-                {
-                    self.begin_powerdown(ShutdownReason::LowVoltage, &mut actions);
-                }
+                self.record_battery_sample(mv, now_ms);
+                self.evaluate_active_prewake_voltage(now_ms, &mut actions);
             }
             PreWakeEvent::CarPlayStreamReady { first_frame_ready } => {
                 self.carplay_ready = first_frame_ready;
@@ -274,7 +346,7 @@ impl PreWakeController {
                     self.handle_power_state_change(now_ms, &mut actions);
                 }
                 CarEvent::Power(PowerEvent::ShutdownRequested { reason, .. }) => {
-                    self.handle_shutdown_request(reason, &mut actions);
+                    self.handle_shutdown_request(now_ms, reason, &mut actions);
                 }
                 _ => {}
             },
@@ -282,10 +354,81 @@ impl PreWakeController {
         actions
     }
 
-    fn is_battery_low(&self) -> bool {
-        self.last_battery_mv
-            .map(|mv| mv < self.config.min_battery_mv)
-            .unwrap_or(false)
+    fn record_battery_sample(&mut self, mv: u16, now_ms: u64) {
+        if !is_plausible_battery_mv(mv) {
+            // Reject implausible / CAN SNA (e.g. 0xFFFF = 65_535 mV) and fail closed!
+            self.last_battery_sample = None;
+            return;
+        }
+        self.last_battery_sample = Some((mv, now_ms));
+        let min_mv = self.config.effective_min_battery_mv();
+        let recovery_mv = min_mv.saturating_add(self.config.battery_hysteresis_mv);
+        if mv >= recovery_mv {
+            self.low_voltage_tripped = false;
+            self.low_voltage_since_ms = None;
+        } else if mv >= min_mv {
+            // Recovered above cutoff before debounce expired -> cancel transient timer.
+            self.low_voltage_since_ms = None;
+        } else if self.low_voltage_since_ms.is_none() {
+            self.low_voltage_since_ms = Some(now_ms);
+        }
+    }
+
+    /// Strict fail-closed check for ENTERING headless pre-wake (P0-4 + P1-8):
+    /// requires a fresh, plausible battery sample above threshold (+ hysteresis if previously tripped).
+    fn is_battery_healthy_for_entry(&self, now_ms: u64) -> bool {
+        let Some((mv, sampled_ms)) = self.last_battery_sample else {
+            return false;
+        };
+        if !is_plausible_battery_mv(mv) {
+            return false;
+        }
+        if now_ms.saturating_sub(sampled_ms) > self.config.battery_ttl_ms {
+            return false;
+        }
+        let min_mv = self.config.effective_min_battery_mv();
+        let required_mv = if self.low_voltage_tripped {
+            min_mv.saturating_add(self.config.battery_hysteresis_mv)
+        } else {
+            min_mv
+        };
+        mv >= required_mv
+    }
+
+    /// Check sustained low voltage during active `HeadlessPreWake` with solenoid-dip debounce (P1-8).
+    fn evaluate_active_prewake_voltage(
+        &mut self,
+        now_ms: u64,
+        actions: &mut Vec<PreWakeAction>,
+    ) -> bool {
+        if !matches!(self.state, PreWakeState::HeadlessPreWake { .. }) || self.reverse_engaged {
+            return false;
+        }
+        let min_mv = self.config.effective_min_battery_mv();
+        let is_low_or_invalid = match self.last_battery_sample {
+            None => true,
+            Some((mv, _)) => !is_plausible_battery_mv(mv) || mv < min_mv,
+        };
+        if is_low_or_invalid {
+            let since = *self.low_voltage_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= self.config.low_voltage_debounce_ms {
+                self.low_voltage_tripped = true;
+                self.begin_powerdown(now_ms, ShutdownReason::LowVoltage, actions);
+                return true;
+            }
+        } else {
+            self.low_voltage_since_ms = None;
+        }
+        false
+    }
+
+    fn accumulate_prewake_elapsed(&mut self, now_ms: u64) {
+        if let Some(entered) = self.prewake_entered_ms.take() {
+            let elapsed = now_ms.saturating_sub(entered);
+            self.cumulative_prewake_ms = self.cumulative_prewake_ms.saturating_add(elapsed);
+            self.last_prewake_end_ms = Some(now_ms);
+        }
+        self.prewake_deadline_ms = None;
     }
 
     fn emit_backlight(
@@ -321,50 +464,103 @@ impl PreWakeController {
             // Already active in Reverse or ACC/IGN ON; never darken the screen!
             return;
         }
-        if self.is_battery_low() {
-            self.begin_powerdown(ShutdownReason::LowVoltage, actions);
+        // Never pre-wake during Thermal shutdown.
+        if matches!(
+            self.state,
+            PreWakeState::PoweringDown {
+                reason: ShutdownReason::Thermal
+            }
+        ) {
             return;
         }
 
         match self.state {
-            PreWakeState::ColdSleep
-            | PreWakeState::PreWakeTimedOut { .. }
-            | PreWakeState::PoweringDown {
-                reason: ShutdownReason::AccOff,
-            } => {
-                let deadline_ms = now_ms.saturating_add(self.config.effective_timeout_ms());
-                self.prewake_entered_ms = Some(now_ms);
-                self.prewake_deadline_ms = Some(deadline_ms);
-                self.pending_shutdown_reason = None;
-                self.state = PreWakeState::HeadlessPreWake {
-                    entered_ms: now_ms,
-                    deadline_ms,
-                    carplay_ready: self.carplay_ready,
-                };
-                // Force backlight strictly to 0 BEFORE bringing up VPU/radio!
-                self.emit_backlight(0, 0, BacklightReason::HeadlessPreWakeDark, actions);
-                actions.push(PreWakeAction::HalPower(PowerCommand::SetPowerHold {
-                    hold: true,
-                }));
-                self.ensure_services_started(actions);
-            }
             PreWakeState::HeadlessPreWake { .. } => {
-                // Idempotent: do NOT extend the 12V battery deadline infinitely on repeated
-                // CAN door-unlock / ajar frames; keep backlight strictly 0.
+                // Idempotent: do NOT extend the 12V battery deadline on repeated CAN door-unlock
+                // or door-ajar frames; keep backlight strictly 0.
                 if self.current_backlight != 0 {
                     self.emit_backlight(0, 0, BacklightReason::HeadlessPreWakeDark, actions);
                 }
+                return;
             }
             PreWakeState::Revealing { .. }
             | PreWakeState::Awake
-            | PreWakeState::ReverseOverride
+            | PreWakeState::ReverseOverride => return,
+            PreWakeState::ColdSleep
+            | PreWakeState::PreWakeTimedOut { .. }
             | PreWakeState::PoweringDown { .. } => {}
         }
+
+        // P0-4: Enforce cumulative per-ignition-off pre-wake budget, attempt cap, & cooldown
+        // so ajar doors or periodic CAN wakes can NEVER drain the 12V battery in an endless loop!
+        if self.prewake_attempts_since_acc >= self.config.effective_max_attempts() {
+            return;
+        }
+        let budget = self.config.effective_cumulative_budget_ms();
+        let remaining_budget = budget.saturating_sub(self.cumulative_prewake_ms);
+        if remaining_budget < MIN_PREWAKE_TIMEOUT_MS {
+            return;
+        }
+        if let Some(last_end) = self.last_prewake_end_ms
+            && now_ms.saturating_sub(last_end) < self.config.rewake_cooldown_ms
+        {
+            return;
+        }
+
+        // P0-4: Fail CLOSED on missing, stale, implausible (0xFFFF), or low battery voltage!
+        if !self.is_battery_healthy_for_entry(now_ms) {
+            if let Some((mv, _)) = self.last_battery_sample
+                && mv < self.config.effective_min_battery_mv()
+            {
+                self.low_voltage_tripped = true;
+            }
+            self.begin_powerdown(now_ms, ShutdownReason::LowVoltage, actions);
+            return;
+        }
+
+        let allowed_window = self.config.effective_timeout_ms().min(remaining_budget);
+        let deadline_ms = now_ms.saturating_add(allowed_window);
+        self.prewake_attempts_since_acc = self.prewake_attempts_since_acc.saturating_add(1);
+        self.prewake_entered_ms = Some(now_ms);
+        self.prewake_deadline_ms = Some(deadline_ms);
+        self.low_voltage_since_ms = None;
+        self.pending_shutdown_reason = None;
+        self.state = PreWakeState::HeadlessPreWake {
+            entered_ms: now_ms,
+            deadline_ms,
+            carplay_ready: self.carplay_ready,
+        };
+        // Force backlight strictly to 0 BEFORE bringing up VPU/radio!
+        self.emit_backlight(0, 0, BacklightReason::HeadlessPreWakeDark, actions);
+        actions.push(PreWakeAction::HalPower(PowerCommand::SetPowerHold {
+            hold: true,
+        }));
+        self.ensure_services_started(actions);
     }
 
     fn handle_power_state_change(&mut self, now_ms: u64, actions: &mut Vec<PreWakeAction>) {
         if self.is_acc_or_ign_on() {
-            self.pending_shutdown_reason = None;
+            // Driver actually started the car -> reset ignition-off cumulative pre-wake budget!
+            self.prewake_attempts_since_acc = 0;
+            self.cumulative_prewake_ms = 0;
+            self.last_prewake_end_ms = None;
+            self.prewake_entered_ms = None;
+            self.prewake_deadline_ms = None;
+
+            // P1-1: Only clear AccOff shutdown on ACC ON; NEVER discard an active Thermal shutdown!
+            if self.pending_shutdown_reason == Some(ShutdownReason::AccOff) {
+                self.pending_shutdown_reason = None;
+            }
+            if matches!(
+                self.state,
+                PreWakeState::PoweringDown {
+                    reason: ShutdownReason::Thermal
+                }
+            ) || self.pending_shutdown_reason == Some(ShutdownReason::Thermal)
+            {
+                return;
+            }
+
             if self.reverse_engaged {
                 // Reverse holds screen priority while engaged; services can still warm up.
                 self.ensure_services_started(actions);
@@ -393,17 +589,22 @@ impl PreWakeController {
                 }
             }
         } else {
-            // ACC & IGN both OFF.
+            // ACC & IGN both OFF: clear cached running-alternator voltage so stale 14.2 V
+            // readings can NEVER authorize future headless pre-wake (P0-4)!
+            self.last_battery_sample = None;
             if self.reverse_engaged {
-                // FMVSS 111: remember AccOff, but NEVER darken or power down while in Reverse!
-                self.pending_shutdown_reason = Some(ShutdownReason::AccOff);
+                // FMVSS 111: remember AccOff (without downgrading Thermal/LowVoltage!),
+                // and NEVER darken or power down while in Reverse!
+                if self.pending_shutdown_reason.is_none() {
+                    self.pending_shutdown_reason = Some(ShutdownReason::AccOff);
+                }
                 return;
             }
             if matches!(
                 self.state,
                 PreWakeState::Awake | PreWakeState::Revealing { .. }
             ) {
-                self.begin_powerdown(ShutdownReason::AccOff, actions);
+                self.begin_powerdown(now_ms, ShutdownReason::AccOff, actions);
             }
         }
     }
@@ -414,6 +615,15 @@ impl PreWakeController {
         }
         self.reverse_engaged = engaged;
         if engaged {
+            // P1-1: Preserve any active Thermal/LowVoltage/AccOff shutdown reason across Reverse
+            // so a brief Reverse shift can never drop an active safety shutdown!
+            if let PreWakeState::PoweringDown { reason } = self.state {
+                self.pending_shutdown_reason = Some(reason);
+            } else if matches!(self.state, PreWakeState::PreWakeTimedOut { .. })
+                && self.pending_shutdown_reason.is_none()
+            {
+                self.pending_shutdown_reason = Some(ShutdownReason::AccOff);
+            }
             // FMVSS 111 unconditional 0 ms wake & sleep-inhibit from ANY state!
             self.state = PreWakeState::ReverseOverride;
             actions.push(PreWakeAction::HalPower(PowerCommand::SetPowerHold {
@@ -428,18 +638,25 @@ impl PreWakeController {
             );
         } else {
             actions.push(PreWakeAction::ExitReverseCamera);
-            if self.is_acc_or_ign_on() {
+            // P1-1: Thermal shutdown takes precedence over normal Awake once Reverse disengages!
+            if self.pending_shutdown_reason == Some(ShutdownReason::Thermal) {
+                let reason = self.pending_shutdown_reason.take().unwrap();
+                self.begin_powerdown(now_ms, reason, actions);
+            } else if self.is_acc_or_ign_on() {
+                if self.pending_shutdown_reason == Some(ShutdownReason::AccOff) {
+                    self.pending_shutdown_reason = None;
+                }
                 let target = self.config.effective_normal_brightness();
                 self.state = PreWakeState::Awake;
                 actions.push(PreWakeAction::HalPower(PowerCommand::SignalNormalMode));
                 self.ensure_services_started(actions);
                 self.emit_backlight(target, 0, BacklightReason::AccReveal, actions);
             } else if let Some(reason) = self.pending_shutdown_reason.take() {
-                self.begin_powerdown(reason, actions);
+                self.begin_powerdown(now_ms, reason, actions);
             } else if let (Some(entered_ms), Some(deadline_ms)) =
                 (self.prewake_entered_ms, self.prewake_deadline_ms)
             {
-                if now_ms < deadline_ms && !self.is_battery_low() {
+                if now_ms < deadline_ms && self.is_battery_healthy_for_entry(now_ms) {
                     // Return to stealth headless pre-wake (screen dark again!).
                     self.state = PreWakeState::HeadlessPreWake {
                         entered_ms,
@@ -451,26 +668,37 @@ impl PreWakeController {
                     self.timeout_prewake(now_ms, actions);
                 }
             } else {
-                self.begin_powerdown(ShutdownReason::AccOff, actions);
+                self.begin_powerdown(now_ms, ShutdownReason::AccOff, actions);
             }
         }
     }
 
-    fn handle_shutdown_request(&mut self, reason: ShutdownReason, actions: &mut Vec<PreWakeAction>) {
+    fn handle_shutdown_request(
+        &mut self,
+        now_ms: u64,
+        reason: ShutdownReason,
+        actions: &mut Vec<PreWakeAction>,
+    ) {
+        if reason == ShutdownReason::LowVoltage {
+            self.low_voltage_tripped = true;
+        }
         if self.reverse_engaged {
-            // FMVSS 111: defer shutdown until Reverse disengages!
-            self.pending_shutdown_reason = Some(reason);
+            // FMVSS 111: defer shutdown until Reverse disengages (never downgrade Thermal!).
+            if self.pending_shutdown_reason != Some(ShutdownReason::Thermal) {
+                self.pending_shutdown_reason = Some(reason);
+            }
             return;
         }
-        self.begin_powerdown(reason, actions);
+        self.begin_powerdown(now_ms, reason, actions);
     }
 
     fn handle_tick(&mut self, now_ms: u64, actions: &mut Vec<PreWakeAction>) {
         match self.state {
             PreWakeState::HeadlessPreWake { deadline_ms, .. } => {
-                if self.is_battery_low() {
-                    self.begin_powerdown(ShutdownReason::LowVoltage, actions);
-                } else if now_ms >= deadline_ms {
+                if self.evaluate_active_prewake_voltage(now_ms, actions) {
+                    return;
+                }
+                if now_ms >= deadline_ms {
                     self.timeout_prewake(now_ms, actions);
                 }
             }
@@ -484,13 +712,25 @@ impl PreWakeController {
     }
 
     fn timeout_prewake(&mut self, now_ms: u64, actions: &mut Vec<PreWakeAction>) {
+        self.accumulate_prewake_elapsed(now_ms);
+        self.last_battery_sample = None;
+        self.low_voltage_since_ms = None;
         self.state = PreWakeState::PreWakeTimedOut {
             timed_out_ms: now_ms,
         };
         self.stop_services_and_release_power(actions);
     }
 
-    fn begin_powerdown(&mut self, reason: ShutdownReason, actions: &mut Vec<PreWakeAction>) {
+    fn begin_powerdown(
+        &mut self,
+        now_ms: u64,
+        reason: ShutdownReason,
+        actions: &mut Vec<PreWakeAction>,
+    ) {
+        // P1-1 & P0-4: Clear pre-wake window & cached voltage cleanly on powerdown.
+        self.accumulate_prewake_elapsed(now_ms);
+        self.last_battery_sample = None;
+        self.low_voltage_since_ms = None;
         self.state = PreWakeState::PoweringDown { reason };
         self.stop_services_and_release_power(actions);
     }
@@ -578,56 +818,36 @@ mod tests {
     }
 
     #[test]
-    fn walk_away_timeout_protects_12v_battery_and_does_not_extend_on_spam() {
+    fn p0_4_cumulative_budget_prevents_infinite_drain_loop_and_fails_closed_on_missing_or_sna_voltage()
+    {
+        // Try setting 5-minute timeout & 0 mV floor -> MUST clamp to 90s and 11_500 mV!
         let cfg = PreWakeConfig {
-            prewake_timeout_ms: 300_000, // Try setting 5 minutes -> must clamp to 90s!
+            prewake_timeout_ms: 300_000,
+            min_battery_mv: 0,
             ..Default::default()
         };
         assert_eq!(cfg.effective_timeout_ms(), MAX_PREWAKE_TIMEOUT_MS);
+        assert_eq!(cfg.effective_min_battery_mv(), HARD_MIN_BATTERY_MV);
 
+        // Missing battery telemetry (None) -> FAILS CLOSED!
         let mut ctrl = PreWakeController::new(cfg);
-        ctrl.handle_event(
-            10_000,
-            PreWakeEvent::CanDoorUnlockWake {
-                battery_mv: Some(12_500),
-            },
+        let missing_acts = ctrl.handle_event(
+            1_000,
+            PreWakeEvent::CanDoorUnlockWake { battery_mv: None },
         );
-        assert_eq!(ctrl.remaining_prewake_ms(10_000), Some(90_000));
-
-        // Repeated CAN door-ajar frames at t=60s MUST NOT reset deadline!
-        ctrl.handle_event(
-            60_000,
-            PreWakeEvent::CanDoorUnlockWake {
-                battery_mv: Some(12_500),
-            },
-        );
-        assert_eq!(ctrl.remaining_prewake_ms(60_000), Some(40_000));
-
-        // Deadline expires at t=100_000ms -> stops services & releases PowerHold(false)!
-        let acts = ctrl.handle_event(100_000, PreWakeEvent::Tick);
         assert_eq!(
             ctrl.state(),
-            PreWakeState::PreWakeTimedOut {
-                timed_out_ms: 100_000
+            PreWakeState::PoweringDown {
+                reason: ShutdownReason::LowVoltage
             }
         );
-        assert_eq!(ctrl.current_backlight(), 0);
-        assert!(acts.contains(&PreWakeAction::StopPreWakeServices));
-        assert!(acts.contains(&PreWakeAction::HalPower(PowerCommand::SetPowerHold {
-            hold: false
-        })));
-        assert!(acts.contains(&PreWakeAction::HalPower(
-            PowerCommand::SignalPowerdownReady
-        )));
-    }
+        assert!(!missing_acts.contains(&PreWakeAction::StartRadioStack));
 
-    #[test]
-    fn low_battery_voltage_aborts_prewake_immediately() {
-        let mut ctrl = PreWakeController::new(PreWakeConfig::default());
-        let acts = ctrl.handle_event(
-            1_000,
+        // CAN SNA 0xFFFF (65_535 mV) -> FAILS CLOSED!
+        let sna_acts = ctrl.handle_event(
+            2_000,
             PreWakeEvent::CanDoorUnlockWake {
-                battery_mv: Some(11_400),
+                battery_mv: Some(0xFFFF),
             },
         );
         assert_eq!(
@@ -636,11 +856,216 @@ mod tests {
                 reason: ShutdownReason::LowVoltage
             }
         );
-        assert_eq!(ctrl.current_backlight(), 0);
-        assert!(!acts.contains(&PreWakeAction::StartRadioStack));
-        assert!(acts.contains(&PreWakeAction::HalPower(PowerCommand::SetPowerHold {
-            hold: false
-        })));
+        assert!(!sna_acts.contains(&PreWakeAction::StartRadioStack));
+
+        // Stale voltage (> battery_ttl_ms old) -> FAILS CLOSED!
+        let mut ctrl2 = PreWakeController::new(PreWakeConfig::default());
+        ctrl2.handle_event(1_000, PreWakeEvent::BatteryVoltageMv(14_200));
+        let stale_acts = ctrl2.handle_event(
+            20_000,
+            PreWakeEvent::CanDoorUnlockWake { battery_mv: None },
+        );
+        assert_eq!(
+            ctrl2.state(),
+            PreWakeState::PoweringDown {
+                reason: ShutdownReason::LowVoltage
+            }
+        );
+        assert!(!stale_acts.contains(&PreWakeAction::StartRadioStack));
+
+        // Cumulative 90 s off-cycle budget prevents infinite ajar-door re-entry!
+        let mut ctrl3 = PreWakeController::new(PreWakeConfig::default());
+        // Attempt 1 (45 s)
+        ctrl3.handle_event(
+            10_000,
+            PreWakeEvent::CanDoorUnlockWake {
+                battery_mv: Some(12_500),
+            },
+        );
+        assert_eq!(ctrl3.remaining_prewake_ms(10_000), Some(45_000));
+        // Repeated CAN spam during attempt 1 does NOT extend deadline!
+        ctrl3.handle_event(
+            30_000,
+            PreWakeEvent::CanDoorUnlockWake {
+                battery_mv: Some(12_500),
+            },
+        );
+        assert_eq!(ctrl3.remaining_prewake_ms(30_000), Some(25_000));
+        ctrl3.handle_event(55_000, PreWakeEvent::Tick);
+        assert_eq!(
+            ctrl3.state(),
+            PreWakeState::PreWakeTimedOut {
+                timed_out_ms: 55_000
+            }
+        );
+
+        // Inside 30 s cooldown -> blocked!
+        assert!(
+            ctrl3
+                .handle_event(
+                    60_000,
+                    PreWakeEvent::CanDoorUnlockWake {
+                        battery_mv: Some(12_500),
+                    },
+                )
+                .is_empty()
+        );
+
+        // Attempt 2 after cooldown (45 s, consuming remaining 45 s of 90 s cumulative budget)
+        ctrl3.handle_event(
+            90_000,
+            PreWakeEvent::CanDoorUnlockWake {
+                battery_mv: Some(12_500),
+            },
+        );
+        assert!(matches!(
+            ctrl3.state(),
+            PreWakeState::HeadlessPreWake { .. }
+        ));
+        ctrl3.handle_event(135_000, PreWakeEvent::Tick);
+        assert_eq!(
+            ctrl3.state(),
+            PreWakeState::PreWakeTimedOut {
+                timed_out_ms: 135_000
+            }
+        );
+
+        // Attempt 3 (even hours later!) MUST BE BLOCKED until ACC/IGN turns ON!
+        assert!(
+            ctrl3
+                .handle_event(
+                    500_000,
+                    PreWakeEvent::CanDoorUnlockWake {
+                        battery_mv: Some(12_500),
+                    },
+                )
+                .is_empty()
+        );
+        assert_eq!(
+            ctrl3.state(),
+            PreWakeState::PreWakeTimedOut {
+                timed_out_ms: 135_000
+            }
+        );
+    }
+
+    #[test]
+    fn p1_8_solenoid_dip_debounce_and_hysteresis_on_low_voltage_recovery() {
+        let mut ctrl = PreWakeController::new(PreWakeConfig::default());
+        ctrl.handle_event(
+            1_000,
+            PreWakeEvent::CanDoorUnlockWake {
+                battery_mv: Some(12_400),
+            },
+        );
+
+        // Brief 500 ms door-lock solenoid dip to 11_400 mV (< 1_500 ms debounce) -> survives!
+        assert!(
+            ctrl.handle_event(2_000, PreWakeEvent::BatteryVoltageMv(11_400))
+                .is_empty()
+        );
+        assert!(ctrl.handle_event(2_500, PreWakeEvent::Tick).is_empty());
+        assert!(matches!(ctrl.state(), PreWakeState::HeadlessPreWake { .. }));
+
+        // Recovers to 12_200 mV -> cancels debounce cleanly!
+        ctrl.handle_event(2_600, PreWakeEvent::BatteryVoltageMv(12_200));
+        assert!(ctrl.handle_event(5_000, PreWakeEvent::Tick).is_empty());
+        assert!(matches!(ctrl.state(), PreWakeState::HeadlessPreWake { .. }));
+
+        // Sustained sag >= 1_500 ms -> aborts pre-wake and latches hysteresis (+400 mV -> 12_200 mV)!
+        ctrl.handle_event(6_000, PreWakeEvent::BatteryVoltageMv(11_500));
+        let sag_acts = ctrl.handle_event(7_500, PreWakeEvent::Tick);
+        assert_eq!(
+            ctrl.state(),
+            PreWakeState::PoweringDown {
+                reason: ShutdownReason::LowVoltage
+            }
+        );
+        assert!(sag_acts.contains(&PreWakeAction::StopPreWakeServices));
+
+        // After cooldown, 11_900 mV (below 11_800 + 400 = 12_200 mV hysteresis!) still rejected!
+        ctrl.handle_event(
+            40_000,
+            PreWakeEvent::CanDoorUnlockWake {
+                battery_mv: Some(11_900),
+            },
+        );
+        assert_eq!(
+            ctrl.state(),
+            PreWakeState::PoweringDown {
+                reason: ShutdownReason::LowVoltage
+            }
+        );
+
+        // At 12_300 mV (>= 12_200 mV hysteresis), pre-wake is permitted again!
+        ctrl.handle_event(
+            45_000,
+            PreWakeEvent::CanDoorUnlockWake {
+                battery_mv: Some(12_300),
+            },
+        );
+        assert!(matches!(ctrl.state(), PreWakeState::HeadlessPreWake { .. }));
+    }
+
+    #[test]
+    fn p1_1_reverse_preserves_thermal_and_low_voltage_shutdown_across_shift() {
+        let mut ctrl = PreWakeController::new(PreWakeConfig::default());
+        ctrl.handle_event(
+            1_000,
+            PreWakeEvent::CanDoorUnlockWake {
+                battery_mv: Some(12_300),
+            },
+        );
+        // Thermal shutdown triggers during pre-wake!
+        ctrl.handle_event(
+            2_000,
+            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::ShutdownRequested {
+                reason: ShutdownReason::Thermal,
+                deadline_ms: 500,
+            })),
+        );
+        assert_eq!(
+            ctrl.state(),
+            PreWakeState::PoweringDown {
+                reason: ShutdownReason::Thermal
+            }
+        );
+
+        // FMVSS 111: Reverse still wakes camera immediately at 0 ms even during Thermal shutdown!
+        let rev_on = ctrl.handle_event(
+            2_100,
+            PreWakeEvent::Hal(CarEvent::Camera(CameraEvent::ReverseChanged {
+                engaged: true,
+                source: ReverseSource::Gpio,
+            })),
+        );
+        assert_eq!(ctrl.state(), PreWakeState::ReverseOverride);
+        assert!(rev_on.contains(&PreWakeAction::EnterReverseCameraImmediate));
+
+        // Even if ACC turns ON during Reverse, Thermal shutdown is NOT lost!
+        ctrl.handle_event(
+            2_200,
+            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::AccChanged { on: true })),
+        );
+        assert_eq!(ctrl.state(), PreWakeState::ReverseOverride);
+
+        // When Reverse disengages, Thermal shutdown resumes immediately instead of pre-waking!
+        let rev_off = ctrl.handle_event(
+            2_500,
+            PreWakeEvent::Hal(CarEvent::Camera(CameraEvent::ReverseChanged {
+                engaged: false,
+                source: ReverseSource::Gpio,
+            })),
+        );
+        assert_eq!(
+            ctrl.state(),
+            PreWakeState::PoweringDown {
+                reason: ShutdownReason::Thermal
+            }
+        );
+        assert!(rev_off.contains(&PreWakeAction::HalPower(
+            PowerCommand::SignalPowerdownReady
+        )));
     }
 
     #[test]
@@ -672,8 +1097,7 @@ mod tests {
         }));
 
         // Even if pre-wake timeout elapses AND a shutdown request arrives, Reverse stays ON!
-        let tick_acts = ctrl.handle_event(999_000, PreWakeEvent::Tick);
-        assert!(tick_acts.is_empty());
+        assert!(ctrl.handle_event(999_000, PreWakeEvent::Tick).is_empty());
         assert_eq!(ctrl.state(), PreWakeState::ReverseOverride);
 
         let shut_acts = ctrl.handle_event(
@@ -707,45 +1131,6 @@ mod tests {
     }
 
     #[test]
-    fn battery_sag_mid_prewake_aborts_cleanly_and_reverse_recovers_from_powerdown() {
-        let mut ctrl = PreWakeController::new(PreWakeConfig::default());
-        ctrl.handle_event(
-            1_000,
-            PreWakeEvent::CanDoorUnlockWake {
-                battery_mv: Some(12_400),
-            },
-        );
-        assert!(matches!(ctrl.state(), PreWakeState::HeadlessPreWake { .. }));
-
-        // Battery sags mid-prewake -> immediately aborts and releases power hold.
-        let sag_acts = ctrl.handle_event(5_000, PreWakeEvent::BatteryVoltageMv(11_500));
-        assert_eq!(
-            ctrl.state(),
-            PreWakeState::PoweringDown {
-                reason: ShutdownReason::LowVoltage
-            }
-        );
-        assert!(sag_acts.contains(&PreWakeAction::StopPreWakeServices));
-        assert!(sag_acts.contains(&PreWakeAction::HalPower(PowerCommand::SetPowerHold {
-            hold: false
-        })));
-
-        // FMVSS 111: Even from PoweringDown, Reverse wakes screen in 0ms!
-        let rev_acts = ctrl.handle_event(
-            5_100,
-            PreWakeEvent::Hal(CarEvent::Camera(CameraEvent::ReverseChanged {
-                engaged: true,
-                source: ReverseSource::Gpio,
-            })),
-        );
-        assert_eq!(ctrl.state(), PreWakeState::ReverseOverride);
-        assert!(rev_acts.contains(&PreWakeAction::EnterReverseCameraImmediate));
-        assert!(rev_acts.contains(&PreWakeAction::HalPower(PowerCommand::SetPowerHold {
-            hold: true
-        })));
-    }
-
-    #[test]
     fn reverse_release_before_prewake_deadline_returns_to_stealth_dark() {
         let mut ctrl = PreWakeController::new(PreWakeConfig::default());
         ctrl.handle_event(
@@ -763,7 +1148,7 @@ mod tests {
         );
         assert!(ctrl.current_backlight() >= MIN_REVERSE_BRIGHTNESS);
 
-        // Reverse disengages at t=4s (well before 46s deadline) with ACC still OFF -> dark again!
+        // Reverse disengages at t=4s (well before 46s deadline, voltage fresh) -> dark again!
         let acts = ctrl.handle_event(
             4_000,
             PreWakeEvent::Hal(CarEvent::Camera(CameraEvent::ReverseChanged {

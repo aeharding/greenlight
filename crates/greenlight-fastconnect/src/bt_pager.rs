@@ -25,11 +25,18 @@ impl MacAddr {
     /// Parse a colon- or hyphen-separated MAC address string (case-insensitive).
     pub fn parse(input: &str) -> Result<Self, String> {
         let trimmed = input.trim();
-        let parts: Vec<&str> = if trimmed.contains(':') {
-            trimmed.split(':').collect()
+        // P2-2: fast length & ASCII pre-check before splitting/allocating.
+        if trimmed.len() != 17 || !trimmed.is_ascii() {
+            return Err(format!("invalid Bluetooth MAC address: '{trimmed}'"));
+        }
+        let sep = if trimmed.as_bytes()[2] == b':' {
+            ':'
+        } else if trimmed.as_bytes()[2] == b'-' {
+            '-'
         } else {
-            trimmed.split('-').collect()
+            return Err(format!("invalid Bluetooth MAC address: '{trimmed}'"));
         };
+        let parts: Vec<&str> = trimmed.split(sep).collect();
         if parts.len() != 6 {
             return Err(format!("invalid Bluetooth MAC address: '{trimmed}'"));
         }
@@ -258,6 +265,10 @@ impl BtPageScheduler {
         let mut actions = Vec::new();
         match event {
             BtPageEvent::Start { target } => {
+                // P2-2: If already connected inbound/outbound/Wi-Fi to this target, do not reset!
+                if self.is_connected_or_yielded() && self.target.as_ref() == Some(&target) {
+                    return actions;
+                }
                 self.target = Some(target);
                 self.attempts_issued = 0;
                 self.busy_yields = 0;
@@ -395,8 +406,9 @@ impl BtPageScheduler {
                 self.disable_coex_if_active(actions);
             }
             BtPageOutcome::BusyOrInProgress => {
-                self.busy_yields = self.busy_yields.saturating_add(1);
-                if self.busy_yields <= self.config.max_busy_yields {
+                // P2-2: check before saturating_add so max_busy_yields == u32::MAX stays safe.
+                if self.busy_yields < self.config.max_busy_yields {
+                    self.busy_yields += 1;
                     // Yield cleanly without advancing the main failure attempt counter!
                     let retry_idx = self.attempts_issued.saturating_sub(1);
                     self.state = BtPageState::Backoff {

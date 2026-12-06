@@ -1,18 +1,26 @@
 //! Standalone boot-stage latency profiler & timestamp emitter for Greenlight OS (Issue #3).
 //!
+//! Streams log files or stdin line-by-line under strict memory bounds (`64 KiB/line`,
+//! `32 MiB/input`, AGENTS.md §4) — safe on the 1 GiB i.MX6Q CMU.
+//!
 //! Usage on bench CMU or host:
 //!   # Stamp a shell milestone with exact CLOCK_MONOTONIC microseconds:
-//!   greenlight-boot-prof --emit-stage hostapd_ready --detail ap0
+//!   greenlight-boot-prof --emit-stage hostapd_ready --detail wlan0
 //!
-//!   # Analyze one or more bench logs (dmesg, vpu.log, greenlightd.log, hostapd.log, .glrec):
+//!   # Analyze one or more bench logs (dmesg, vpu.log, greenlightd.log, hostapd.log, NDJSON):
 //!   greenlight-boot-prof /tmp/dmesg.log /tmp/vpu.log /tmp/greenlightd.log
 //!   greenlight-boot-prof --json --strict /tmp/boot-capture.log
 
 use greenlight_fastconnect::profiler::{BootProfiler, BootStage, LatencyBudget};
 use std::env;
-use std::fs;
-use std::io::{self, Read};
+use std::fs::File;
+use std::io::{self, BufReader};
 use std::process::ExitCode;
+
+/// Maximum bytes buffered for any single log line (AGENTS.md §4 bounded read).
+const MAX_LINE_BYTES: usize = 64 * 1024;
+/// Maximum bytes streamed from any single file or stdin input (32 MiB).
+const MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
 
 #[cfg(unix)]
 fn monotonic_now_us() -> u64 {
@@ -43,9 +51,9 @@ fn print_usage() {
          \x20 --emit-stage <stage>       Print a CLOCK_MONOTONIC BOOT_STAGE line and exit\n\
          \x20 --detail <text>            Optional detail token for --emit-stage\n\
          \n\
-         Analysis Options (reads stdin if no log_files are given):\n\
+         Analysis Options (streams stdin if no log_files are given):\n\
          \x20 --json                     Output structured JSON report\n\
-         \x20 --strict                   Exit 1 if any Issue #3 latency budget fails\n\
+         \x20 --strict                   Exit 1 if any Issue #3 budget fails or no budgets evaluated\n\
          \x20 --warm-budget-ms <u64>     Warm connect budget in ms (default: 6000)\n\
          \x20 --perceived-budget-ms <u64> Perceived ACC->IDR budget in ms (default: 2000)\n\
          \x20 --vpu-budget-ms <u64>      Pre-warmed VPU attach->IDR budget in ms (default: 40)\n\
@@ -144,28 +152,36 @@ fn main() -> ExitCode {
 
     let mut profiler = BootProfiler::new();
     if files.is_empty() {
-        let mut buf = String::new();
-        if let Err(e) = io::stdin().read_to_string(&mut buf) {
-            eprintln!("error: failed to read stdin: {e}");
+        let stdin = io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        if let Err(e) = profiler.ingest_reader(&mut reader, MAX_LINE_BYTES, MAX_INPUT_BYTES) {
+            eprintln!("error: failed to stream stdin: {e}");
             return ExitCode::from(1);
         }
-        profiler.ingest_text(&buf);
     } else {
         for path in &files {
             if path == "-" {
-                let mut buf = String::new();
-                if let Err(e) = io::stdin().read_to_string(&mut buf) {
-                    eprintln!("error: failed to read stdin: {e}");
+                let stdin = io::stdin();
+                let mut reader = BufReader::new(stdin.lock());
+                if let Err(e) =
+                    profiler.ingest_reader(&mut reader, MAX_LINE_BYTES, MAX_INPUT_BYTES)
+                {
+                    eprintln!("error: failed to stream stdin: {e}");
                     return ExitCode::from(1);
                 }
-                profiler.ingest_text(&buf);
             } else {
-                match fs::read_to_string(path) {
-                    Ok(content) => {
-                        profiler.ingest_text(&content);
+                match File::open(path) {
+                    Ok(file) => {
+                        let mut reader = BufReader::new(file);
+                        if let Err(e) =
+                            profiler.ingest_reader(&mut reader, MAX_LINE_BYTES, MAX_INPUT_BYTES)
+                        {
+                            eprintln!("error: failed to stream '{path}': {e}");
+                            return ExitCode::from(1);
+                        }
                     }
                     Err(e) => {
-                        eprintln!("error: failed to read '{path}': {e}");
+                        eprintln!("error: failed to open '{path}': {e}");
                         return ExitCode::from(1);
                     }
                 }
@@ -186,7 +202,12 @@ fn main() -> ExitCode {
         print!("{}", report.render_table());
     }
 
-    if strict && (report.waterfall.is_empty() || !report.all_budgets_passed) {
+    // P1-3: `--strict` must fail if NO budgets were evaluated (never vacuously PASS!).
+    if strict
+        && (report.waterfall.is_empty()
+            || report.budget_checks.is_empty()
+            || !report.all_budgets_passed)
+    {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS

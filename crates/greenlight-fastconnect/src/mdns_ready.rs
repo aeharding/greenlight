@@ -25,7 +25,17 @@ pub const IFA_F_DADFAILED: u8 = 0x08;
 /// Recommended Linux sysctls for the CarPlay AP interface (`wlan0`) to eliminate the 1,000 ms
 /// IPv6 Duplicate Address Detection wait on a point-to-point AP interface where the CMU owns
 /// its locally-administered MAC.
+///
+/// Validates `iface` (`1..=15` ASCII `[A-Za-z0-9_-]`) to prevent sysctl key injection (P2-1).
 pub fn recommended_ap_ipv6_sysctls(iface: &str) -> Vec<(String, &'static str)> {
+    if iface.is_empty()
+        || iface.len() > 15
+        || !iface
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Vec::new();
+    }
     vec![
         (format!("net.ipv6.conf.{iface}.disable_ipv6"), "0"),
         (format!("net.ipv6.conf.{iface}.accept_dad"), "0"),
@@ -73,12 +83,15 @@ pub fn parse_proc_if_inet6(content: &str, iface: &str) -> Option<Ipv6LinkLocal> 
         if cols.len() < 6 || cols[5] != iface {
             continue;
         }
-        let scope = u8::from_str_radix(cols[3], 16).ok()?;
+        let Ok(scope) = u8::from_str_radix(cols[3], 16) else {
+            continue;
+        };
         if scope != IPV6_ADDR_LINKLOCAL_SCOPE {
             continue;
         }
         let hex = cols[0];
-        if hex.len() != 32 {
+        // P0-5: verify ASCII before byte-index slicing so multi-byte UTF-8 can never panic!
+        if hex.len() != 32 || !hex.is_ascii() {
             continue;
         }
         let mut octets = [0u8; 16];
@@ -117,9 +130,18 @@ pub fn parse_proc_if_inet6(content: &str, iface: &str) -> Option<Ipv6LinkLocal> 
     tentative_fallback
 }
 
-/// Read `/proc/net/if_inet6` from the running Linux kernel (returns `None` on non-Linux hosts).
+/// Maximum bytes read from `/proc/net/if_inet6` (AGENTS.md §4 bounded read cap).
+pub const MAX_PROC_IF_INET6_BYTES: u64 = 64 * 1024;
+
+/// Read `/proc/net/if_inet6` from the running Linux kernel with a hard 64 KiB read cap
+/// (returns `None` on non-Linux hosts).
 pub fn read_system_link_local(iface: &str) -> Option<Ipv6LinkLocal> {
-    let content = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
+    use std::io::Read;
+    let file = std::fs::File::open("/proc/net/if_inet6").ok()?;
+    let mut content = String::new();
+    file.take(MAX_PROC_IF_INET6_BYTES)
+        .read_to_string(&mut content)
+        .ok()?;
     parse_proc_if_inet6(&content, iface)
 }
 
@@ -337,5 +359,20 @@ fe80000000000000021122fffe334455 03 40 20 c0    wlan0
                 .iter()
                 .any(|(k, v)| k == "net.ipv6.conf.wlan0.dad_transmits" && *v == "0")
         );
+        // P2-1: invalid / injected iface names rejected cleanly.
+        assert!(recommended_ap_ipv6_sysctls("../all").is_empty());
+        assert!(recommended_ap_ipv6_sysctls("wlan0;reboot").is_empty());
+    }
+
+    #[test]
+    fn p0_5_and_p2_1_multibyte_utf8_and_malformed_lines_never_panic_or_abort_scan() {
+        // 32-byte non-ASCII UTF-8 token (16 x 2-byte 'é') + malformed scope line BEFORE valid wlan0!
+        let hostile = "\
+badhex 01 80 ZZZ 80 wlan0
+éééééééééééééééé 03 40 20 80 wlan0
+fe80000000000000021122fffe334455 03 40 20 80 wlan0
+";
+        let parsed = parse_proc_if_inet6(hostile, "wlan0").unwrap();
+        assert_eq!(parsed.scoped_literal(), "fe80::211:22ff:fe33:4455%wlan0");
     }
 }
