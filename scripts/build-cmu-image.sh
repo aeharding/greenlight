@@ -708,9 +708,10 @@ else
     [ -f "/preview/$lib" ] && cp -f "/preview/$lib" "$OVL/lib/arm-linux-gnueabihf/$lib" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$lib"
   done
 fi
-for tool in greenlight-persist greenlight-h264-shm greenlight-vpu greenlight-v4l2-cam greenlight-recorder greenlight-replay glctl greenlight-carplay-rx; do
+for tool in greenlight-persist greenlight-vpu greenlight-v4l2-cam greenlight-recorder greenlight-replay glctl greenlight-carplay-rx; do
   [ -f "/preview/$tool" ] && cp -f "/preview/$tool" "$OVL/usr/bin/$tool" && chmod 755 "$OVL/usr/bin/$tool"
 done
+[ -f "$OVL/usr/bin/greenlight-vpu" ] && ln -sf greenlight-vpu "$OVL/usr/bin/greenlight-h264-shm"
 if [ -f /preview/greenlight-boot ]; then
   cp -f /preview/greenlight-boot "$OVL/usr/bin/greenlight-boot" && chmod 755 "$OVL/usr/bin/greenlight-boot"
 elif [ -f /preview/greenlight-boot-gnu ]; then
@@ -947,12 +948,7 @@ fi
 printf "schema=1\nimage_tag=%s\n" "$IMAGE_TAG" > "$OVL/etc/greenlight-sysroot"
 chmod -R a+rX "$OVL/usr/share" "$OVL/etc/dbus-1" "$OVL/etc/greenlight-sysroot"
 
-# Emit ready-to-pack GL_SYS_A directory (consumed by scripts/pack-sd-card.sh --rootfs-a)
-rm -rf /preview/rootfs-a
-mkdir -p /preview/rootfs-a
-cp -a "$OVL/." /preview/rootfs-a/
-
-# Also emit greenlight-overlay.cpio.gz (offline CMUBOOT fallback & opt-in bench HTTP workflow)
+# Emit backwards-compatible complete greenlight-overlay.cpio.gz (offline CMUBOOT fallback & opt-in bench HTTP)
 (cd "$OVL" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > /preview/greenlight-overlay.cpio.gz)
 ls -lh /preview/greenlight-overlay.cpio.gz
 
@@ -1319,8 +1315,8 @@ fi
 # Runtime firmware (WL1285Q Wi-Fi/BT, CODA960 v3.1.1 VPU, SDMA, regdb)
 cp -f /scratch/wl128x-fw5/wl128x-fw-5-mr.bin "$STAGE/lib/firmware/ti-connectivity/"
 cp -f /scratch/wl128x-fw5/wl128x-fw-5-sr.bin "$STAGE/lib/firmware/ti-connectivity/"
-cp -f /scratch/cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl128x-nvs.bin"
 cp -f /scratch/cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl1271-nvs.bin"
+ln -sf wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl128x-nvs.bin"
 cp -f /scratch/cmu-bins/lib/firmware/TI128x_INIT.bts "$STAGE/lib/firmware/ti-connectivity/TI128x_INIT.bts"
 cp -f /scratch/cmu-bins/lib/firmware/TIInit_10.6.15.bts "$STAGE/lib/firmware/ti-connectivity/TIInit_10.6.15.bts"
 for sym in TIInit_7.6.15.bts TIInit_7.2.31.bts TIInit_6.0.15.bts TIInit_11.8.32.bts; do
@@ -1372,6 +1368,114 @@ else
   (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "$INITRAMFS_OUT")
 fi
 ls -lh "$INITRAMFS_OUT"
+
+# Emit stripped, deduplicated GL_SYS_A directory (/preview/rootfs-a) for scripts/pack-sd-card.sh --rootfs-a (#41 P1-4):
+# Prunes executables already resident in RAM initramfs ($STAGE) and strips all remaining ELFs so
+# zImage-initramfs + rootfs-a have ZERO duplicate binaries, ZERO duplicate firmware, and ZERO unstripped ELFs!
+rm -rf /preview/rootfs-a
+mkdir -p /preview/rootfs-a
+cp -a "$OVL/." /preview/rootfs-a/
+python3 - "$STAGE" /preview/rootfs-a << "ROOTFS_HYGIENE_PYEOF"
+import hashlib, os, struct, subprocess, sys
+
+stage, rootfs = sys.argv[1], sys.argv[2]
+bin_prefixes = ("bin", "sbin", "usr/bin", "usr/sbin", "usr/libexec")
+
+def is_elf(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def has_symtab(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1:
+        return False
+    endian = "<" if data[5] == 1 else ">"
+    e_type, _, _, _, _, e_shoff, _, _, _, _, e_shentsize, e_shnum, _ = struct.unpack_from(endian + "HHIIIIIHHHHHH", data, 16)
+    if e_type == 1 or e_shoff == 0:
+        return False
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        if off + 8 > len(data):
+            break
+        _, sh_type = struct.unpack_from(endian + "II", data, off)
+        if sh_type == 2:
+            return True
+    return False
+
+stage_bin_names = set()
+stage_bin_shas = set()
+stage_bin_links = set()
+for pfx in bin_prefixes:
+    d = os.path.join(stage, pfx)
+    if not os.path.isdir(d):
+        continue
+    for dp, _, files in os.walk(d):
+        for fn in files:
+            p = os.path.join(dp, fn)
+            rel = os.path.relpath(p, stage)
+            if os.path.islink(p):
+                stage_bin_links.add(rel)
+            elif os.path.isfile(p) and is_elf(p):
+                stage_bin_names.add(fn)
+                stage_bin_shas.add(file_sha256(p))
+
+pruned_bins = 0
+pruned_links = 0
+for pfx in bin_prefixes:
+    d = os.path.join(rootfs, pfx)
+    if not os.path.isdir(d):
+        continue
+    for dp, _, files in os.walk(d):
+        for fn in sorted(files):
+            p = os.path.join(dp, fn)
+            rel = os.path.relpath(p, rootfs)
+            if os.path.islink(p):
+                if rel in stage_bin_links:
+                    os.unlink(p)
+                    pruned_links += 1
+            elif os.path.isfile(p) and is_elf(p):
+                if fn in stage_bin_names or file_sha256(p) in stage_bin_shas:
+                    os.unlink(p)
+                    pruned_bins += 1
+
+stripped = 0
+saved = 0
+seen_inodes = set()
+unstripped = []
+for dp, _, files in os.walk(rootfs):
+    for fn in sorted(files):
+        p = os.path.join(dp, fn)
+        if os.path.islink(p) or not os.path.isfile(p) or not is_elf(p):
+            continue
+        st = os.stat(p)
+        ino = (st.st_dev, st.st_ino)
+        if ino in seen_inodes:
+            continue
+        seen_inodes.add(ino)
+        if not fn.startswith("ld-linux"):
+            before = st.st_size
+            rc = subprocess.run(["arm-linux-gnueabihf-strip", "--strip-unneeded", p], stderr=subprocess.DEVNULL).returncode
+            if rc == 0:
+                stripped += 1
+                saved += max(0, before - os.path.getsize(p))
+        if has_symtab(p):
+            unstripped.append(os.path.relpath(p, rootfs))
+
+if unstripped:
+    raise SystemExit("ERROR: Unstripped ELFs remain in rootfs-a: " + " ".join(unstripped))
+print(f"GL_SYS_A rootfs-a hygiene PASS (pruned_initramfs_bins={pruned_bins}, pruned_links={pruned_links}, stripped_elfs={stripped}, saved={saved // 1024} KiB, 0 unstripped ELFs)")
+ROOTFS_HYGIENE_PYEOF
 
 # --- C. Build Linux 7.3.7 LZ4 zImage + DTB + RAM-only oc_kexec module ---
 cp -f /gl/board/mazda-gen1/imx6q-mazda-cmu.dts /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts

@@ -746,6 +746,84 @@ else
     fail "#41: bt-fast-connect.sh invoked btmgmt/btctl despite GL_CARPLAY_RX_OWNS_HCI=1"
 fi
 
+# #41 P1-1 regression: stateful Linux 7.3.7 HCI_SETUP -> HCI_AUTO_OFF -> power on -> power off -> public-addr
+BT_ADDR_LOG="${TMP_ROOT}/bt-pubaddr-calls.log"
+BT_ADDR_STATE="${TMP_ROOT}/bt-pubaddr-state"
+mkdir -p "$BT_ADDR_STATE"
+printf '0\n' > "${BT_ADDR_STATE}/info_calls"
+printf '1\n' > "${BT_ADDR_STATE}/hci_up"
+printf '1\n' > "${BT_ADDR_STATE}/auto_off"
+printf '7C:66:9D:B1:08:C8\n' > "${BT_ADDR_STATE}/addr"
+cat > "${TMP_ROOT}/mock-btmgmt-stateful.sh" << EOF
+#!/bin/sh
+echo "btmgmt \$*" >> "$BT_ADDR_LOG"
+# Strip --index 0
+if [ "\$1" = "--index" ]; then shift 2; fi
+cmd="\$1"; shift || true
+case "\$cmd" in
+  info)
+    n=\$(cat "${BT_ADDR_STATE}/info_calls")
+    n=\$((n + 1))
+    echo "\$n" > "${BT_ADDR_STATE}/info_calls"
+    # Simulate pre-HCI_SETUP Invalid Index on 1st poll, and mid-HCI_CONFIG gap on 1st post-public-addr poll
+    if [ "\$n" -eq 1 ] || [ -f "${BT_ADDR_STATE}/config_pending" ]; then
+      rm -f "${BT_ADDR_STATE}/config_pending"
+      echo "Invalid Index" >&2
+      exit 1
+    fi
+    addr=\$(cat "${BT_ADDR_STATE}/addr")
+    echo "hci0: Primary controller"
+    echo "	addr \$addr version 6 manufacturer 13 class 0x000000"
+    ;;
+  power)
+    val="\$1"
+    up=\$(cat "${BT_ADDR_STATE}/hci_up")
+    aoff=\$(cat "${BT_ADDR_STATE}/auto_off")
+    if [ "\$val" = "on" ]; then
+      # Clears HCI_AUTO_OFF so hdev_is_powered() becomes true
+      echo "0" > "${BT_ADDR_STATE}/auto_off"
+      echo "1" > "${BT_ADDR_STATE}/hci_up"
+    elif [ "\$val" = "off" ]; then
+      # Mirror net/bluetooth/mgmt.c:1429: no-op if HCI_AUTO_OFF is still set!
+      if [ "\$up" = "1" ] && [ "\$aoff" = "0" ]; then
+        echo "0" > "${BT_ADDR_STATE}/hci_up"
+      fi
+    fi
+    ;;
+  public-addr)
+    new_addr="\$1"
+    up=\$(cat "${BT_ADDR_STATE}/hci_up")
+    if [ "\$up" != "0" ]; then
+      echo "ERROR_EALREADY_HCI_UP_STILL_1" >> "$BT_ADDR_LOG"
+      exit 1
+    fi
+    echo "\$new_addr" > "${BT_ADDR_STATE}/addr"
+    touch "${BT_ADDR_STATE}/config_pending"
+    ;;
+esac
+EOF
+chmod +x "${TMP_ROOT}/mock-btmgmt-stateful.sh"
+sync_out="$(GL_HCI_SYSFS="$BT_HCI" GL_BTMGMT_BIN="${TMP_ROOT}/mock-btmgmt-stateful.sh" GL_BT_TEST_NO_SLEEP=1 \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'")"
+assert_eq "$sync_out" "BT_BDADDR_PROGRAMMED: hci0 addr=11:22:33:44:55:66 target=11:22:33:44:55:66" "#41 P1-1: sync_bt_public_addr clears HCI_AUTO_OFF (power on->off) before public-addr and verifies addr"
+if grep -Fq "btmgmt --index 0 power on" "$BT_ADDR_LOG" \
+    && grep -Fq "btmgmt --index 0 power off" "$BT_ADDR_LOG" \
+    && grep -Fq "btmgmt --index 0 public-addr 11:22:33:44:55:66" "$BT_ADDR_LOG" \
+    && ! grep -Fq "ERROR_EALREADY" "$BT_ADDR_LOG"; then
+    pass "#41 P1-1: exact MGMT sequence (info retry -> power on -> power off -> public-addr -> info verify) verified"
+else
+    fail "#41 P1-1: unexpected btmgmt sequence: $(cat "$BT_ADDR_LOG")"
+fi
+# Warm boot (addr already matches): must be a no-op with zero power/public-addr calls
+: > "$BT_ADDR_LOG"
+warm_out="$(GL_HCI_SYSFS="$BT_HCI" GL_BTMGMT_BIN="${TMP_ROOT}/mock-btmgmt-stateful.sh" GL_BT_TEST_NO_SLEEP=1 \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'")"
+if [ -z "$warm_out" ] && ! grep -Eq "power|public-addr" "$BT_ADDR_LOG"; then
+    pass "#41 P1-1: warm boot matching BD_ADDR skips power on/off/public-addr (0 ms no-op)"
+else
+    fail "#41 P1-1: warm boot unexpectedly modified hci0: out='$warm_out' log='$(cat "$BT_ADDR_LOG")'"
+fi
+
 # ---------------------------------------------------------------------------
 # 10. Carrier Hook Reversible Install / Fallback / Factory Uninstall (P1-2 & P1-3)
 # ---------------------------------------------------------------------------

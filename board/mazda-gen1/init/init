@@ -159,14 +159,27 @@ launch_carplay_rx() {
         fi
     fi
 
+    # Bounded wait for wlan0 MAC (<= 3.0 s) so GL_VAULT_PRESTAGED=1 cold boots never beat
+    # SDIO wl12xx probe and launch greenlight-carplay-rx without GL_BSSID (#41 P1-2).
+    cp_bssid=""
+    b_i=0
+    while [ "$b_i" -lt 150 ]; do
+        if [ -r /sys/class/net/wlan0/address ]; then
+            cand_bssid=$(tr -d '\r\n ' < /sys/class/net/wlan0/address 2>/dev/null || true)
+            if [ -n "$cand_bssid" ] && validate_bt_mac "$cand_bssid"; then
+                cp_bssid="$cand_bssid"
+                break
+            fi
+        fi
+        usleep 20000
+        b_i=$((b_i + 1))
+    done
+
     cp_psk=$(ensure_shared_wifi_psk || true)
     (
         export GL_HOMEKIT=/var/lib/greenlight/carplay/homekit.bin
         export GL_BT_CACHE=/var/lib/greenlight/carplay/bt-last.txt
-        if [ -r /sys/class/net/wlan0/address ]; then
-            cp_bssid=$(tr -d '\r\n' < /sys/class/net/wlan0/address 2>/dev/null || true)
-            [ -n "$cp_bssid" ] && export GL_BSSID="$cp_bssid"
-        fi
+        [ -n "$cp_bssid" ] && export GL_BSSID="$cp_bssid"
         export GL_CHANNEL=6
         export GL_PRIMARY_INPUT=knob
         export GL_IFACE=wlan0
@@ -236,6 +249,16 @@ if [ -x /bin/greenlight-boot ] && [ -c /dev/mem ]; then
     if [ "$GL_VAULT_PRESTAGED" -eq 1 ]; then
         boot_stage "vault_unpacked"
         echo "GL_VAULT_PRESTAGED_OK: phys=0x37ff2000"
+        # Apply unpacked vault timezone immediately at T=0 unless cmdline explicitly overrode TZ (#41 P2-2)
+        if [ -z "$GL_TZ_CMDLINE" ] && [ -f /run/greenlight/timezone ] && [ ! -L /run/greenlight/timezone ] && [ -r /run/greenlight/timezone ]; then
+            vault_tz=$(head -n 1 /run/greenlight/timezone 2>/dev/null | tr -d '\r\n ')
+            if validate_posix_tz "$vault_tz" && [ "$vault_tz" != "$TZ" ]; then
+                TZ="$vault_tz"
+                export TZ
+                printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
+                echo "TZ_UPDATED_FROM_VAULT: tz=$TZ"
+            fi
+        fi
     fi
 fi
 
@@ -392,46 +415,10 @@ HEOF
     (
         launch_btattach_and_dbus
 
-        # Cold-boot / Option A2 deterministic BD_ADDR (#41 / #42 P0):
-        # Fast kexec beats Stock 3.0.35 BT MAC init, so WL1285Q can boot with raw TI OTP MAC instead
-        # of Mazda's paired BD_ADDR (wlan0 MAC - 1 / /var/lib/bluetooth/<MAC>). Program via kernel
-        # TI 0xFC06 set_bdaddr (`btmgmt public-addr`) BEFORE bluetoothd loads /var/lib/bluetooth!
-        if [ -x /usr/bin/btmgmt ]; then
-            i=0
-            while [ "$i" -lt 150 ]; do
-                [ -d /sys/class/bluetooth/hci0 ] && break
-                usleep 20000
-                i=$((i + 1))
-            done
-            if [ -d /sys/class/bluetooth/hci0 ]; then
-                target_bt=$(find_expected_bt_adapter_mac /var/lib/bluetooth /sys/class/net/wlan0/address 2>/dev/null || true)
-                if [ -z "$target_bt" ]; then
-                    j=0
-                    while [ "$j" -lt 75 ]; do
-                        [ -r /sys/class/net/wlan0/address ] && break
-                        usleep 20000
-                        j=$((j + 1))
-                    done
-                    target_bt=$(find_expected_bt_adapter_mac /var/lib/bluetooth /sys/class/net/wlan0/address 2>/dev/null || true)
-                fi
-                if [ -n "$target_bt" ] && validate_bt_mac "$target_bt"; then
-                    cur_bt=$(/usr/bin/btmgmt --index 0 info 2>/dev/null | awk '/addr /{print toupper($2); exit}' || true)
-                    if [ "$cur_bt" != "$target_bt" ]; then
-                        /usr/bin/btmgmt --index 0 power off >/dev/null 2>&1 || true
-                        if /usr/bin/btmgmt --index 0 public-addr "$target_bt" >/dev/null 2>&1; then
-                            k=0
-                            while [ "$k" -lt 50 ]; do
-                                cur_bt=$(/usr/bin/btmgmt --index 0 info 2>/dev/null | awk '/addr /{print toupper($2); exit}' || true)
-                                [ "$cur_bt" = "$target_bt" ] && break
-                                usleep 20000
-                                k=$((k + 1))
-                            done
-                            echo "BT_BDADDR_PROGRAMMED: hci0 addr=${cur_bt:-unknown} target=${target_bt}"
-                        fi
-                    fi
-                fi
-            fi
-        fi
+        # Cold-boot / Option A2 deterministic BD_ADDR (#41 / #42 P0 / P1-1):
+        # Clears Linux 7's 2 s post-HCI_SETUP HCI_AUTO_OFF window before calling btmgmt public-addr
+        # so WL1285Q adopts Mazda's paired BD_ADDR BEFORE bluetoothd loads /var/lib/bluetooth.
+        sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
 
         if [ -x /usr/libexec/bluetooth/bluetoothd ]; then
             if [ ! -S /run/dbus/system_bus_socket ] && [ -x /usr/bin/dbus-daemon ]; then

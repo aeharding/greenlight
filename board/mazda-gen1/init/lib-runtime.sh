@@ -429,6 +429,92 @@ find_expected_bt_adapter_mac() {
     return 1
 }
 
+# Deterministically program TI WL1285Q BD_ADDR via kernel MGMT public-addr (#41/#42 P0/P1-1):
+#   1. Wait for hci0 sysfs AND MGMT index readiness (`btmgmt --index 0 info` returning a valid addr,
+#      proving HCI_SETUP completed and mgmt_index_added() fired).
+#   2. Resolve expected Mazda adapter BD_ADDR (/var/lib/bluetooth bonded dir or wlan0 MAC - 1).
+#   3. When mismatched, run `power on` -> `power off` BEFORE `public-addr` to clear Linux 7's 2 s
+#      post-HCI_SETUP HCI_AUTO_OFF window and synchronously clear HCI_UP=0 via hci_dev_close_sync()
+#      so MGMT_OP_SET_PUBLIC_ADDRESS triggers hdev->set_bdaddr() and mgmt_index_added().
+#   4. Poll `btmgmt --index 0 info` until the programmed BD_ADDR is active.
+sync_bt_public_addr() {
+    s_bluez_dir="${1:-/var/lib/bluetooth}"
+    s_wlan_addr="${2:-/sys/class/net/wlan0/address}"
+    s_hci_sysfs="${GL_HCI_SYSFS:-/sys/class/bluetooth/hci0}"
+    s_btmgmt="${GL_BTMGMT_BIN:-/usr/bin/btmgmt}"
+    s_no_sleep="${GL_BT_TEST_NO_SLEEP:-0}"
+
+    [ -x "$s_btmgmt" ] || return 0
+
+    s_i=0
+    while [ "$s_i" -lt 150 ]; do
+        [ -d "$s_hci_sysfs" ] && break
+        [ "$s_no_sleep" = "1" ] && break
+        usleep 20000
+        s_i=$((s_i + 1))
+    done
+    [ -d "$s_hci_sysfs" ] || return 0
+
+    s_cur_bt=""
+    s_i=0
+    while [ "$s_i" -lt 75 ]; do
+        s_cand=$("$s_btmgmt" --index 0 info 2>/dev/null | awk '/addr /{print toupper($2); exit}' || true)
+        if [ -n "$s_cand" ] && validate_bt_mac "$s_cand"; then
+            s_cur_bt="$s_cand"
+            break
+        fi
+        if [ "$s_no_sleep" = "1" ]; then
+            s_i=$((s_i + 1))
+            [ "$s_i" -ge 5 ] && break
+            continue
+        fi
+        usleep 20000
+        s_i=$((s_i + 1))
+    done
+    [ -n "$s_cur_bt" ] || return 0
+
+    s_target_bt=$(find_expected_bt_adapter_mac "$s_bluez_dir" "$s_wlan_addr" 2>/dev/null || true)
+    if [ -z "$s_target_bt" ]; then
+        s_j=0
+        while [ "$s_j" -lt 75 ]; do
+            [ -r "$s_wlan_addr" ] && break
+            [ "$s_no_sleep" = "1" ] && break
+            usleep 20000
+            s_j=$((s_j + 1))
+        done
+        s_target_bt=$(find_expected_bt_adapter_mac "$s_bluez_dir" "$s_wlan_addr" 2>/dev/null || true)
+    fi
+
+    if [ -z "$s_target_bt" ] || ! validate_bt_mac "$s_target_bt"; then
+        return 0
+    fi
+    if [ "$s_cur_bt" = "$s_target_bt" ]; then
+        return 0
+    fi
+
+    "$s_btmgmt" --index 0 power on >/dev/null 2>&1 || true
+    "$s_btmgmt" --index 0 power off >/dev/null 2>&1 || true
+    if "$s_btmgmt" --index 0 public-addr "$s_target_bt" >/dev/null 2>&1; then
+        s_k=0
+        while [ "$s_k" -lt 75 ]; do
+            s_cand=$("$s_btmgmt" --index 0 info 2>/dev/null | awk '/addr /{print toupper($2); exit}' || true)
+            if [ "$s_cand" = "$s_target_bt" ]; then
+                s_cur_bt="$s_cand"
+                break
+            fi
+            if [ "$s_no_sleep" = "1" ]; then
+                s_k=$((s_k + 1))
+                [ "$s_k" -ge 5 ] && break
+                continue
+            fi
+            usleep 20000
+            s_k=$((s_k + 1))
+        done
+        echo "BT_BDADDR_PROGRAMMED: hci0 addr=${s_cur_bt:-unknown} target=${s_target_bt}"
+    fi
+    return 0
+}
+
 # Return parent disk basename for a removable USB-mass-storage partition path, strictly
 # rejecting ALL internal flash / MMC controllers (Zero-Brick defense-in-depth: on Mazda Gen-1,
 # internal eMMC usdhc3 IS mmcblk0 while removable SD & USB ports sit behind usbh1 as /dev/sd*).
