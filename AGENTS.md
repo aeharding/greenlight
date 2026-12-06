@@ -17,14 +17,17 @@ Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs
 2. **FMVSS 111 Unconditional Reverse (`0 ms`):**
    - Rearview backup camera preemption always wins over every UI, compositor, and projection layer.
    - Never default live Reverse buffers/textures to synthetic or demo imagery (default black; keep demo fixtures explicitly opt-in for offline previews/tests).
-   - Inhibit sleep/powerdown requests while hardware Reverse is engaged.
+   - Inhibit sleep/powerdown requests while hardware Reverse is engaged, never let brightness controls blank the backlight to `0` during Reverse, and never allow remote/CarPlay mode requests to cancel or borrow hardware Reverse (`reverse_engaged` is strictly hardware-owned).
    - Never let non-vehicle inputs (e.g. Commander knob rotation) overwrite vehicle steering-angle trajectory guides during Reverse.
+   - Re-check hardware Reverse right before destructive handoffs (e.g. `SYS_init_module`) — never rely on a check made seconds earlier before payload hashing.
 3. **Strict 2-Layer Car HAL Boundary:** Board-specific registers, VIP SPI, I2C, and UART glue stay inside `crates/greenlight-hal-<board>`. Everything above talks to `greenlight-hal` v1 and standard Linux subsystems, and must build and test cleanly on macOS/Linux via `greenlight-hal-sim`.
 4. **Embedded Real-Time & Vivante GC2000 Discipline:**
    - Strict GLSL ES 1.00: zero `fwidth()` / `OES_standard_derivatives`, never pass potentially negative values to `pow(x, y)` (use `x * x`), and never pass `edge0 >= edge1` to `smoothstep(edge0, edge1, x)` (§8.3 UB — use `1.0 - smoothstep(lo, hi, x)`).
    - Bind zero-copy CODA960 DMABUF frames via `GL_TEXTURE_EXTERNAL_OES` + `samplerExternalOES` (never `GL_TEXTURE_2D` / `sampler2D`).
    - Zero heap allocations in hot frame/input loops (`step`, `handle_input`, `render`, text batching).
    - Pin/own state across async kernel/DRM callbacks (never pass stack pointers into `drmModePageFlip` or let raw EGL handles outlive their display).
+   - Bound all IPC/file/parser reads explicitly on the 1 GiB CMU (no unbounded `read_line()`/`fs::read()`; verify frame checksums before draining parser buffers; reject non-finite `NaN`/`Inf` floats before wire serialization).
+   - Gate unverified/provisional OEM VIP SPI or CAN IDs behind an explicit opt-in/sim flag until verified against stock NAND or live bench hardware, and never apply polite audio ducking to a shared master DAC stage carrying foreground Call/Nav prompts.
 5. **Licensing Hygiene:** Never vendor or commit proprietary/unlicensed CarPlay stacks (e.g., `catplay-eval`) or proprietary runtime blobs (NXP VPU / TI WL1285 firmware) into git.
 
 ## Repo, Worktrees, Issues & Review Workflow
