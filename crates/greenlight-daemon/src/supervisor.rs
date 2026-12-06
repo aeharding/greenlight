@@ -2266,7 +2266,7 @@ fn run_kodo_gles_compositor_loop(
                 }
                 UiEvent::SetRadioMode(on) => {
                     if on && audio_player.is_playing() {
-                        audio_player.yield_to_projection();
+                        audio_player.stop();
                     }
                     apply_radio_mode_to_kodo(&mut engine, on, now_s);
                     subsys.sync_local_screen_owner(engine.frame().screen, now_ms, &mut engine, now_s);

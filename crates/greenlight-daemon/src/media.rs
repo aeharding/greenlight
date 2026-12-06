@@ -272,11 +272,56 @@ impl MediaCmd {
             Self::Stop | Self::Pause | Self::TransientFocusLost | Self::YieldToProjection
         )
     }
+
+    fn is_protected(&self) -> bool {
+        matches!(self, Self::LoadTracks(_)) || self.is_preemption()
+    }
 }
 
 struct MediaMailbox {
     queue: VecDeque<MediaCmd>,
     shutdown: bool,
+}
+
+impl MediaMailbox {
+    fn push(&mut self, cmd: MediaCmd) {
+        if self.shutdown {
+            return;
+        }
+        if cmd.is_preemption() {
+            // High-priority stop/pause/yield supersedes stale pending transport requests
+            // and can never be dropped even under a rapid knob burst.
+            self.queue
+                .retain(|pending| matches!(pending, MediaCmd::LoadTracks(_)));
+            self.queue.push_back(cmd);
+            return;
+        }
+        if matches!(cmd, MediaCmd::LoadTracks(_)) {
+            // Newer library snapshots supersede older queued LoadTracks commands so hot-plug
+            // bursts cannot fill the queue or evict pending preemption commands.
+            self.queue
+                .retain(|pending| !matches!(pending, MediaCmd::LoadTracks(_)));
+            if self.queue.len() >= MAX_PENDING_MEDIA_CMDS {
+                if let Some(pos) = self.queue.iter().position(|p| !p.is_protected()) {
+                    self.queue.remove(pos);
+                } else {
+                    self.queue.pop_front();
+                }
+            }
+            self.queue.push_back(cmd);
+            return;
+        }
+        if self.queue.len() >= MAX_PENDING_MEDIA_CMDS {
+            // Evict only the oldest non-protected transport command so queued LoadTracks
+            // or preemption commands are never silently lost under a rapid knob burst.
+            if let Some(pos) = self.queue.iter().position(|p| !p.is_protected()) {
+                self.queue.remove(pos);
+            } else {
+                return;
+            }
+        }
+        self.queue.push_back(cmd);
+    }
 }
 
 struct SharedPlayerState {
@@ -402,14 +447,7 @@ impl UsbAudioPlayer {
             if mb.shutdown {
                 return;
             }
-            if cmd.is_preemption() {
-                // High-priority stop/pause/yield supersedes stale pending transport requests
-                // and can never be dropped even under a rapid knob burst!
-                mb.queue.retain(|pending| matches!(pending, MediaCmd::LoadTracks(_)));
-            } else if mb.queue.len() >= MAX_PENDING_MEDIA_CMDS {
-                mb.queue.pop_front();
-            }
-            mb.queue.push_back(cmd);
+            mb.push(cmd);
             cvar.notify_one();
         }
     }
@@ -993,5 +1031,57 @@ mod tests {
         assert!(wait_until(500, || !player.is_playing()));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mailbox_eviction_preserves_load_tracks_and_preemption_under_transport_burst() {
+        let mut mb = MediaMailbox {
+            queue: VecDeque::with_capacity(MAX_PENDING_MEDIA_CMDS),
+            shutdown: false,
+        };
+        mb.push(MediaCmd::LoadTracks(vec![make_track(1, "Alpha", 10_000)]));
+        mb.push(MediaCmd::YieldToProjection);
+
+        // Flood with more than MAX_PENDING_MEDIA_CMDS transport commands before worker wakes
+        for i in 0..(MAX_PENDING_MEDIA_CMDS + 40) {
+            mb.push(MediaCmd::SeekMs(i as u64 * 100));
+        }
+
+        assert_eq!(mb.queue.len(), MAX_PENDING_MEDIA_CMDS);
+        assert!(
+            matches!(mb.queue.front(), Some(MediaCmd::LoadTracks(v)) if v.len() == 1 && v[0].title == "Alpha"),
+            "LoadTracks must never be evicted by transport bursts"
+        );
+        assert!(
+            matches!(mb.queue.get(1), Some(MediaCmd::YieldToProjection)),
+            "queued preemption must never be evicted by transport bursts"
+        );
+        // Most recent SeekMs is retained at the tail
+        assert!(matches!(
+            mb.queue.back(),
+            Some(MediaCmd::SeekMs(ms)) if *ms == ((MAX_PENDING_MEDIA_CMDS + 39) as u64) * 100
+        ));
+
+        // A newer LoadTracks coalesces the stale one while keeping YieldToProjection intact
+        mb.push(MediaCmd::LoadTracks(vec![make_track(2, "Beta", 12_000)]));
+        assert_eq!(mb.queue.len(), MAX_PENDING_MEDIA_CMDS);
+        assert_eq!(
+            mb.queue
+                .iter()
+                .filter(|c| matches!(c, MediaCmd::LoadTracks(_)))
+                .count(),
+            1
+        );
+        assert!(mb.queue.iter().any(|c| matches!(c, MediaCmd::YieldToProjection)));
+        assert!(matches!(
+            mb.queue.back(),
+            Some(MediaCmd::LoadTracks(v)) if v.len() == 1 && v[0].title == "Beta"
+        ));
+
+        // Stop preemption clears stale transport/prior preemptions while preserving latest LoadTracks
+        mb.push(MediaCmd::Stop);
+        assert_eq!(mb.queue.len(), 2);
+        assert!(matches!(mb.queue.front(), Some(MediaCmd::LoadTracks(_))));
+        assert!(matches!(mb.queue.back(), Some(MediaCmd::Stop)));
     }
 }
