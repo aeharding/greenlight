@@ -406,6 +406,7 @@ pub struct KodoEngine {
     pub(crate) carplay_live: bool,
     pub(crate) awake: bool,
     pub(crate) deep_sleep_requested: bool,
+    pub(crate) pending_sleep_after_reverse: bool,
     pub(crate) screen: Screen,
     pub(crate) prev_screen: Screen,
     pub(crate) hw_reverse_engaged: bool,
@@ -477,6 +478,7 @@ impl KodoEngine {
             carplay_live: true,
             awake: true,
             deep_sleep_requested: false,
+            pending_sleep_after_reverse: false,
             screen: Screen::Home,
             prev_screen: Screen::Home,
             hw_reverse_engaged: false,
@@ -825,8 +827,12 @@ impl KodoEngine {
         self.springs.cam_pitch.target = poses.cam_target_pitch;
         self.ripple_energy = (self.ripple_energy - dt * 2.8).max(0.0);
 
-        // Emit RequestDeepSleep once ACC-Off sleep exhale completes
-        if !self.awake && self.springs.wake.v < 0.015 && !self.deep_sleep_requested {
+        // Emit RequestDeepSleep once ACC-Off sleep exhale completes (NEVER during hardware Reverse!)
+        if !self.awake
+            && !self.hw_reverse_engaged
+            && self.springs.wake.v < 0.015
+            && !self.deep_sleep_requested
+        {
             self.deep_sleep_requested = true;
             self.push_action(KodoAction::RequestDeepSleep);
         }
@@ -887,9 +893,18 @@ impl KodoEngine {
     }
 
     pub(crate) fn set_awake(&mut self, awake: bool) {
+        if !awake && self.hw_reverse_engaged {
+            // FMVSS 111 safety rule: NEVER sleep or emit RequestDeepSleep while hardware
+            // Reverse is engaged; defer sleep until ReverseChanged { engaged: false }.
+            self.pending_sleep_after_reverse = true;
+            self.awake = true;
+            self.springs.wake.target = 1.0;
+            return;
+        }
         self.awake = awake;
         self.springs.wake.target = if awake { 1.0 } else { 0.0 };
         if awake {
+            self.pending_sleep_after_reverse = false;
             self.deep_sleep_requested = false;
         } else {
             self.drag = None;
@@ -925,6 +940,10 @@ impl KodoEngine {
             if self.screen == Screen::Reverse {
                 let target = self.prev_screen;
                 self.exit_reverse_to(target);
+            }
+            if self.pending_sleep_after_reverse {
+                self.pending_sleep_after_reverse = false;
+                self.set_awake(false);
             }
         }
     }
@@ -1007,7 +1026,12 @@ impl KodoEngine {
 
         match self.screen {
             Screen::Reverse => {
-                self.steer_deg = (self.steer_deg + (delta as f32) * 4.0).clamp(-32.0, 32.0);
+                // FMVSS 111 safety rule: during live hardware Reverse, trajectory guides MUST
+                // come exclusively from vehicle CAN `SteeringAngleDeg` — never let accidental
+                // Commander knob rotation falsify `steer_deg`.
+                if !self.hw_reverse_engaged {
+                    self.steer_deg = (self.steer_deg + (delta as f32) * 4.0).clamp(-32.0, 32.0);
+                }
             }
             Screen::CarPlay => {}
             Screen::Home => {
@@ -1257,13 +1281,21 @@ impl KodoEngine {
                 }
                 self.user_navigated_from_boot = true;
                 if self.carplay_live {
-                    self.screen = Screen::CarPlay;
+                    if self.screen == Screen::Reverse {
+                        self.exit_reverse_to(Screen::CarPlay);
+                    } else {
+                        self.screen = Screen::CarPlay;
+                    }
                     self.push_action(KodoAction::FocusCarPlay {
                         deep_link_maps: true,
                     });
                 } else {
                     self.home_idx = 0;
-                    self.go_screen(Screen::Home);
+                    if self.screen == Screen::Reverse {
+                        self.exit_reverse_to(Screen::Home);
+                    } else {
+                        self.go_screen(Screen::Home);
+                    }
                     self.springs.cam_z.vel -= 1.2;
                 }
             }

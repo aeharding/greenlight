@@ -322,6 +322,9 @@ pub fn run() -> Result<(), String> {
     );
 
     let mut renderer = KodoRenderer::new(gl, atlas)?;
+    // Explicitly opt in to synthetic demo CarPlay & Reverse backdrops for this offline preview harness
+    // (live KodoRenderer::new() initializes both textures to pure opaque black per FMVSS 111!).
+    renderer.seed_demo_textures(false);
     let mut engine = KodoEngine::new();
     let mut t = 0.0f64;
 

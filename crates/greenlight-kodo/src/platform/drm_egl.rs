@@ -22,16 +22,16 @@
 //!   `crates/greenlight-daemon/src/display.rs`.
 
 use crate::platform::{
-    build_dmabuf_egl_attribs, compute_swap_telemetry, ExternalVideoFrame, GlSurface, SwapTelemetry,
-    DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12, DRM_FORMAT_XRGB8888, DRM_FORMAT_YUV420,
-    EGL_LINUX_DMA_BUF_EXT, EGL_NONE,
+    build_dmabuf_egl_attribs, compute_swap_telemetry, ExternalVideoFrame, GlSurface,
+    PageFlipTracker, SwapTelemetry, DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12, DRM_FORMAT_XRGB8888,
+    DRM_FORMAT_YUV420, EGL_LINUX_DMA_BUF_EXT, EGL_NONE,
 };
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -71,6 +71,8 @@ const GL_VENDOR: u32 = 0x1F00;
 const GL_RENDERER: u32 = 0x1F01;
 const GL_VERSION: u32 = 0x1F02;
 const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
+const GL_TEXTURE0: u32 = 0x84C0;
+const GL_ACTIVE_TEXTURE: u32 = 0x84E0;
 const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 const GL_TEXTURE_WRAP_S: u32 = 0x2802;
@@ -430,6 +432,8 @@ struct EglFns {
 struct Gles2Fns {
     handle: *mut c_void,
     get_string: unsafe extern "C" fn(name: u32) -> *const u8,
+    get_integerv: unsafe extern "C" fn(pname: u32, data: *mut i32),
+    active_texture: unsafe extern "C" fn(texture: u32),
     bind_texture: unsafe extern "C" fn(target: u32, texture: u32),
     tex_parameteri: unsafe extern "C" fn(target: u32, pname: u32, param: i32),
 }
@@ -563,6 +567,8 @@ fn load_platform_libs() -> Result<&'static PlatformLibs, String> {
         let gles2 = Gles2Fns {
             handle: gles2_h,
             get_string: dlsym_req(gles2_h, "glGetString")?,
+            get_integerv: dlsym_req(gles2_h, "glGetIntegerv")?,
+            active_texture: dlsym_req(gles2_h, "glActiveTexture")?,
             bind_texture: dlsym_req(gles2_h, "glBindTexture")?,
             tex_parameteri: dlsym_req(gles2_h, "glTexParameteri")?,
         };
@@ -603,9 +609,43 @@ unsafe extern "C" fn drm_fb_destroy_callback(_bo: *mut GbmBo, data: *mut c_void)
     }
 }
 
+/// Heap-pinned VSYNC flip completion state owned by `DrmEglSurface`.
+///
+/// Passed by stable heap pointer (`Box<PageFlipState>`) as `user_data` to `drmModePageFlip`
+/// so a delayed kernel `DRM_EVENT_FLIP_COMPLETE` after a `poll()` timeout NEVER dereferences
+/// a popped stack frame.
+#[derive(Default)]
 struct PageFlipState {
     waiting: bool,
     vsync_us: u64,
+}
+
+/// Shared refcounted owner of the DRM master fd, GBM device, and initialized `EGLDisplay`.
+///
+/// Both `DrmEglSurface` and every `EglDmabufImporter` created from it hold an `Arc` clone,
+/// guaranteeing `eglTerminate`, `gbm_device_destroy`, and closing `drm_file` happen ONLY
+/// after all EGLImages, EGL contexts/surfaces, and GBM surfaces have been destroyed —
+/// regardless of Rust struct field drop order.
+struct EglDisplayOwner {
+    libs: &'static PlatformLibs,
+    drm_file: File,
+    gbm_device: *mut GbmDevice,
+    egl_display: EglDisplay,
+}
+
+// SAFETY: `EglDisplayOwner` encapsulates immutable process-wide handles whose teardown runs
+// exactly once when the last `Arc` drops (after all surface/importer handles are gone).
+unsafe impl Send for EglDisplayOwner {}
+unsafe impl Sync for EglDisplayOwner {}
+
+impl Drop for EglDisplayOwner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.libs.egl.terminate)(self.egl_display);
+            (self.libs.gbm.device_destroy)(self.gbm_device);
+        }
+        // `self.drm_file` closes immediately after `gbm_device` is destroyed.
+    }
 }
 
 unsafe extern "C" fn page_flip_handler(
@@ -630,18 +670,17 @@ unsafe extern "C" fn page_flip_handler(
 
 pub struct DrmEglSurface {
     libs: &'static PlatformLibs,
-    drm_file: File,
+    display: Arc<EglDisplayOwner>,
     crtc_id: u32,
     connector_id: u32,
     mode: DrmModeModeInfo,
     saved_crtc: *mut DrmModeCrtc,
     overlay_plane_id: Option<u32>,
-    gbm_device: *mut GbmDevice,
     gbm_surface: *mut GbmSurface,
-    egl_display: EglDisplay,
     egl_context: EglContext,
     egl_surface: EglSurface,
-    front_bo: Option<*mut GbmBo>,
+    flip_state: Box<PageFlipState>,
+    flip_tracker: PageFlipTracker<*mut GbmBo>,
     modeset_done: bool,
     last_vsync_us: Option<u64>,
     last_swap_instant: Option<Instant>,
@@ -730,20 +769,26 @@ impl DrmEglSurface {
             }
         };
 
-        Ok(Self {
+        let display = Arc::new(EglDisplayOwner {
             libs,
             drm_file,
+            gbm_device,
+            egl_display,
+        });
+
+        Ok(Self {
+            libs,
+            display,
             crtc_id,
             connector_id,
             mode,
             saved_crtc,
             overlay_plane_id,
-            gbm_device,
             gbm_surface,
-            egl_display,
             egl_context,
             egl_surface,
-            front_bo: None,
+            flip_state: Box::new(PageFlipState::default()),
+            flip_tracker: PageFlipTracker::new(),
             modeset_done: false,
             last_vsync_us: None,
             last_swap_instant: None,
@@ -1007,7 +1052,7 @@ impl DrmEglSurface {
                 EGL_NONE,
             ];
 
-            let mut configs: [EglConfig; 64] = [ptr::null_mut(); 64];
+            let mut configs: [EglConfig; 128] = [ptr::null_mut(); 128];
             let mut num_configs: i32 = 0;
             if (libs.egl.choose_config)(
                 egl_display,
@@ -1129,7 +1174,7 @@ impl DrmEglSurface {
             let h = (self.libs.gbm.bo_get_height)(bo);
             let stride = (self.libs.gbm.bo_get_stride)(bo);
             let handle = (self.libs.gbm.bo_get_handle)(bo).u32_;
-            let fd = self.drm_file.as_raw_fd();
+            let fd = self.display.drm_file.as_raw_fd();
 
             let handles = [handle, 0, 0, 0];
             let pitches = [stride, 0, 0, 0];
@@ -1173,7 +1218,7 @@ impl DrmEglSurface {
 
     /// Raw DRM master file descriptor (`/dev/dri/card0`).
     pub fn drm_fd(&self) -> RawFd {
-        self.drm_file.as_raw_fd()
+        self.display.drm_file.as_raw_fd()
     }
 
     /// Discovered hardware YUV420 overlay plane ID (`IPU1 DP FG`), if present on this CRTC.
@@ -1186,9 +1231,57 @@ impl DrmEglSurface {
         &self.renderer_info
     }
 
-    /// Create a zero-copy `EGL_EXT_image_dma_buf_import` importer bound to this EGL display.
+    /// Create a zero-copy `EGL_EXT_image_dma_buf_import` importer sharing ownership of this EGL display.
     pub fn create_dmabuf_importer(&self) -> Result<EglDmabufImporter, String> {
-        EglDmabufImporter::new(self.libs, self.egl_display)
+        EglDmabufImporter::new(Arc::clone(&self.display))
+    }
+
+    /// Wait up to `timeout_ms` for an in-flight kernel `DRM_EVENT_FLIP_COMPLETE`.
+    /// Releases the previous scanout `front_bo` ONLY once `page_flip_handler` confirms VSYNC latch.
+    fn wait_pending_flip(&mut self, timeout_ms: i32) -> Option<u64> {
+        if !self.flip_state.waiting {
+            return None;
+        }
+        let fd = self.display.drm_file.as_raw_fd();
+        let mut evctx = DrmEventContext {
+            version: DRM_EVENT_CONTEXT_VERSION,
+            vblank_handler: None,
+            page_flip_handler: Some(page_flip_handler),
+        };
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        while self.flip_state.waiting {
+            let prc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if prc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if prc == 0 {
+                // VSYNC watchdog timeout — never deadlock compositor loop; keep both BOs held
+                // until the delayed flip event is drained on a subsequent call or teardown.
+                break;
+            }
+            if (pfd.revents & libc::POLLIN) != 0 {
+                let _ = unsafe { (self.libs.drm.handle_event)(fd, &mut evctx) };
+            }
+        }
+        if !self.flip_state.waiting {
+            if let Some(old_front) = self.flip_tracker.on_flip_completed() {
+                unsafe {
+                    (self.libs.gbm.surface_release_buffer)(self.gbm_surface, old_front);
+                }
+            }
+            if self.flip_state.vsync_us != 0 {
+                return Some(self.flip_state.vsync_us);
+            }
+        }
+        None
     }
 
     /// Instant 1-ioctl disable of the hardware YUV420 overlay plane (`IPU1 DP FG`),
@@ -1199,7 +1292,7 @@ impl DrmEglSurface {
         };
         let rc = unsafe {
             (self.libs.drm.set_plane)(
-                self.drm_file.as_raw_fd(),
+                self.display.drm_file.as_raw_fd(),
                 plane_id,
                 0,
                 0,
@@ -1256,7 +1349,7 @@ impl GlSurface for DrmEglSurface {
     fn make_current(&mut self) -> Result<(), String> {
         let ok = unsafe {
             (self.libs.egl.make_current)(
-                self.egl_display,
+                self.display.egl_display,
                 self.egl_surface,
                 self.egl_surface,
                 self.egl_context,
@@ -1274,7 +1367,23 @@ impl GlSurface for DrmEglSurface {
 
     fn swap_buffers(&mut self) -> Result<SwapTelemetry, String> {
         let t_swap_start = Instant::now();
-        let ok = unsafe { (self.libs.egl.swap_buffers)(self.egl_display, self.egl_surface) };
+
+        // If a previous frame's page flip timed out, drain it BEFORE locking another GBM BO
+        // or issuing a new flip so we never release an active scanout BO or overlap flips.
+        if self.flip_state.waiting {
+            if let Some(ts) = self.wait_pending_flip(100) {
+                self.last_vsync_us = Some(ts);
+            }
+            if self.flip_state.waiting {
+                return Err(
+                    "previous DRM page flip still pending; skipping overlapping swap".to_string(),
+                );
+            }
+        }
+
+        let ok = unsafe {
+            (self.libs.egl.swap_buffers)(self.display.egl_display, self.egl_surface)
+        };
         if ok == EGL_FALSE {
             return Err(format!(
                 "eglSwapBuffers failed (eglError=0x{:x})",
@@ -1297,7 +1406,7 @@ impl GlSurface for DrmEglSurface {
             }
         };
 
-        let fd = self.drm_file.as_raw_fd();
+        let fd = self.display.drm_file.as_raw_fd();
         let mut kernel_vsync_us: Option<u64> = None;
 
         if !self.modeset_done {
@@ -1325,57 +1434,34 @@ impl GlSurface for DrmEglSurface {
                     std::io::Error::last_os_error()
                 ));
             }
+            if let Some(old_front) = self.flip_tracker.on_initial_modeset(next_bo) {
+                unsafe {
+                    (self.libs.gbm.surface_release_buffer)(self.gbm_surface, old_front);
+                }
+            }
             self.modeset_done = true;
         } else {
-            let mut flip_state = PageFlipState {
-                waiting: true,
-                vsync_us: 0,
-            };
+            self.flip_state.waiting = true;
+            self.flip_state.vsync_us = 0;
+            let state_ptr = (&mut *self.flip_state) as *mut PageFlipState as *mut c_void;
             let flip_rc = unsafe {
                 (self.libs.drm.page_flip)(
                     fd,
                     self.crtc_id,
                     fb_id,
                     DRM_MODE_PAGE_FLIP_EVENT,
-                    &mut flip_state as *mut PageFlipState as *mut c_void,
+                    state_ptr,
                 )
             };
 
             if flip_rc == 0 {
-                let mut evctx = DrmEventContext {
-                    version: DRM_EVENT_CONTEXT_VERSION,
-                    vblank_handler: None,
-                    page_flip_handler: Some(page_flip_handler),
-                };
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                while flip_state.waiting {
-                    let prc = unsafe { libc::poll(&mut pfd, 1, 100) };
-                    if prc < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.raw_os_error() == Some(libc::EINTR) {
-                            continue;
-                        }
-                        break;
-                    }
-                    if prc == 0 {
-                        // 100 ms VSYNC watchdog timeout — never deadlock compositor loop.
-                        break;
-                    }
-                    if (pfd.revents & libc::POLLIN) != 0 {
-                        let _ = unsafe { (self.libs.drm.handle_event)(fd, &mut evctx) };
-                    }
-                }
-                if !flip_state.waiting && flip_state.vsync_us != 0 {
-                    kernel_vsync_us = Some(flip_state.vsync_us);
-                }
+                self.flip_tracker.on_flip_submitted(next_bo);
+                kernel_vsync_us = self.wait_pending_flip(100);
             } else {
+                self.flip_state.waiting = false;
                 // CRTC lost mode (e.g., external preemption) — recover cleanly via SetCrtc.
                 let mut conn_id = self.connector_id;
-                let _ = unsafe {
+                let set_rc = unsafe {
                     (self.libs.drm.set_crtc)(
                         fd,
                         self.crtc_id,
@@ -1387,13 +1473,23 @@ impl GlSurface for DrmEglSurface {
                         &mut self.mode,
                     )
                 };
-            }
-        }
-
-        // Release previous scanout BO only AFTER the new BO is latched on VSYNC.
-        if let Some(prev_bo) = self.front_bo.replace(next_bo) {
-            unsafe {
-                (self.libs.gbm.surface_release_buffer)(self.gbm_surface, prev_bo);
+                if set_rc == 0 {
+                    if let Some(old_front) = self.flip_tracker.on_set_crtc_recovery(next_bo) {
+                        unsafe {
+                            (self.libs.gbm.surface_release_buffer)(self.gbm_surface, old_front);
+                        }
+                    }
+                } else {
+                    unsafe {
+                        (self.libs.gbm.surface_release_buffer)(self.gbm_surface, next_bo);
+                    }
+                    return Err(format!(
+                        "drmModePageFlip and fallback SetCrtc both failed (crtc={}, fb={}): {}",
+                        self.crtc_id,
+                        fb_id,
+                        std::io::Error::last_os_error()
+                    ));
+                }
             }
         }
 
@@ -1419,8 +1515,12 @@ impl GlSurface for DrmEglSurface {
 
 impl Drop for DrmEglSurface {
     fn drop(&mut self) {
+        // Drain any in-flight kernel page flip before restoring CRTC or releasing GBM BOs.
+        if self.flip_state.waiting {
+            let _ = self.wait_pending_flip(250);
+        }
         let _ = self.disable_overlay_plane();
-        let fd = self.drm_file.as_raw_fd();
+        let fd = self.display.drm_file.as_raw_fd();
 
         unsafe {
             if !self.saved_crtc.is_null() {
@@ -1439,22 +1539,33 @@ impl Drop for DrmEglSurface {
                 self.saved_crtc = ptr::null_mut();
             }
 
-            if let Some(bo) = self.front_bo.take() {
+            let (front_bo, pending_bo) = self.flip_tracker.take_all();
+            if let Some(bo) = front_bo {
+                (self.libs.gbm.surface_release_buffer)(self.gbm_surface, bo);
+            }
+            if let Some(bo) = pending_bo {
                 (self.libs.gbm.surface_release_buffer)(self.gbm_surface, bo);
             }
 
             let _ = (self.libs.egl.make_current)(
-                self.egl_display,
+                self.display.egl_display,
                 EGL_NO_SURFACE,
                 EGL_NO_SURFACE,
                 EGL_NO_CONTEXT,
             );
-            let _ = (self.libs.egl.destroy_surface)(self.egl_display, self.egl_surface);
-            let _ = (self.libs.egl.destroy_context)(self.egl_display, self.egl_context);
-            let _ = (self.libs.egl.terminate)(self.egl_display);
+            let _ = (self.libs.egl.destroy_surface)(self.display.egl_display, self.egl_surface);
+            let _ = (self.libs.egl.destroy_context)(self.display.egl_display, self.egl_context);
             (self.libs.gbm.surface_destroy)(self.gbm_surface);
-            (self.libs.gbm.device_destroy)(self.gbm_device);
         }
+
+        // If a wedged kernel still holds a pending flip pointer even after 250ms drain + SetCrtc,
+        // intentionally keep that 16-byte PageFlipState heap allocation alive rather than risk UAF.
+        if self.flip_state.waiting {
+            let leaked = core::mem::replace(&mut self.flip_state, Box::new(PageFlipState::default()));
+            let _ = Box::into_raw(leaked);
+        }
+        // `self.display` (`Arc<EglDisplayOwner>`) drops last; `eglTerminate` / `gbm_device_destroy`
+        // / `drm_file` close happen ONLY after every `EglDmabufImporter` clone also drops.
     }
 }
 
@@ -1477,19 +1588,21 @@ struct DmabufCacheKey {
 const MAX_CACHED_IMAGES: usize = 16;
 
 pub struct EglDmabufImporter {
-    libs: &'static PlatformLibs,
-    egl_display: EglDisplay,
+    display: Arc<EglDisplayOwner>,
     create_image_khr: EglCreateImageKhrFn,
     destroy_image_khr: EglDestroyImageKhrFn,
     egl_image_target_tex2d: GlEglImageTargetTexture2DOesFn,
     cache: Vec<(DmabufCacheKey, EglImageKhr)>,
 }
 
-// SAFETY: `EglDmabufImporter` is bound to the single EGL compositor thread owning `egl_display`.
+// SAFETY: `EglDmabufImporter` is bound to the single EGL compositor thread and keeps
+// `EGLDisplay` alive via `Arc<EglDisplayOwner>` until after all cached images are destroyed.
 unsafe impl Send for EglDmabufImporter {}
 
 impl EglDmabufImporter {
-    fn new(libs: &'static PlatformLibs, egl_display: EglDisplay) -> Result<Self, String> {
+    fn new(display: Arc<EglDisplayOwner>) -> Result<Self, String> {
+        let libs = display.libs;
+        let egl_display = display.egl_display;
         unsafe {
             let ext_ptr = (libs.egl.query_string)(egl_display, EGL_EXTENSIONS);
             let exts = if ext_ptr.is_null() {
@@ -1519,8 +1632,7 @@ impl EglDmabufImporter {
                 core::mem::transmute(resolve("glEGLImageTargetTexture2DOES")?);
 
             Ok(Self {
-                libs,
-                egl_display,
+                display,
                 create_image_khr,
                 destroy_image_khr,
                 egl_image_target_tex2d,
@@ -1568,10 +1680,12 @@ impl EglDmabufImporter {
         let image = if let Some(&(_, img)) = self.cache.iter().find(|(k, _)| *k == key) {
             img
         } else {
+            // Evict any stale EGLImage previously cached for a recycled fd with different geometry/fourcc.
+            self.evict_fd(frame.dmabuf_fd);
             let (attribs, _len) = build_dmabuf_egl_attribs(frame, explicit_v_offset)?;
             let img = unsafe {
                 (self.create_image_khr)(
-                    self.egl_display,
+                    self.display.egl_display,
                     EGL_NO_CONTEXT,
                     EGL_LINUX_DMA_BUF_EXT,
                     ptr::null_mut(),
@@ -1585,43 +1699,42 @@ impl EglDmabufImporter {
                     frame.width,
                     frame.height,
                     frame.fourcc,
-                    unsafe { (self.libs.egl.get_error)() }
+                    unsafe { (self.display.libs.egl.get_error)() }
                 ));
             }
             if self.cache.len() >= MAX_CACHED_IMAGES {
                 let (_, evicted) = self.cache.remove(0);
                 unsafe {
-                    let _ = (self.destroy_image_khr)(self.egl_display, evicted);
+                    let _ = (self.destroy_image_khr)(self.display.egl_display, evicted);
                 }
             }
             self.cache.push((key, img));
             img
         };
 
+        let gles2 = &self.display.libs.gles2;
         unsafe {
-            (self.libs.gles2.bind_texture)(GL_TEXTURE_EXTERNAL_OES, texture_id);
+            // Save and restore GL_ACTIVE_TEXTURE so binding does not silently clobber caller units.
+            let mut prev_unit: i32 = GL_TEXTURE0 as i32;
+            (gles2.get_integerv)(GL_ACTIVE_TEXTURE, &mut prev_unit);
+            (gles2.active_texture)(GL_TEXTURE0);
+            (gles2.bind_texture)(GL_TEXTURE_EXTERNAL_OES, texture_id);
             // OES_EGL_image_external requires LINEAR/NEAREST min/mag + CLAMP_TO_EDGE wrap.
-            (self.libs.gles2.tex_parameteri)(
-                GL_TEXTURE_EXTERNAL_OES,
-                GL_TEXTURE_MIN_FILTER,
-                GL_LINEAR,
-            );
-            (self.libs.gles2.tex_parameteri)(
-                GL_TEXTURE_EXTERNAL_OES,
-                GL_TEXTURE_MAG_FILTER,
-                GL_LINEAR,
-            );
-            (self.libs.gles2.tex_parameteri)(
+            (gles2.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (gles2.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (gles2.tex_parameteri)(
                 GL_TEXTURE_EXTERNAL_OES,
                 GL_TEXTURE_WRAP_S,
                 GL_CLAMP_TO_EDGE,
             );
-            (self.libs.gles2.tex_parameteri)(
+            (gles2.tex_parameteri)(
                 GL_TEXTURE_EXTERNAL_OES,
                 GL_TEXTURE_WRAP_T,
                 GL_CLAMP_TO_EDGE,
             );
             (self.egl_image_target_tex2d)(GL_TEXTURE_EXTERNAL_OES, image);
+            (gles2.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
+            (gles2.active_texture)(prev_unit as u32);
         }
         Ok(())
     }
@@ -1633,7 +1746,7 @@ impl EglDmabufImporter {
             if self.cache[idx].0.dmabuf_fd == dmabuf_fd {
                 let (_, img) = self.cache.swap_remove(idx);
                 unsafe {
-                    let _ = (self.destroy_image_khr)(self.egl_display, img);
+                    let _ = (self.destroy_image_khr)(self.display.egl_display, img);
                 }
             } else {
                 idx += 1;
@@ -1645,7 +1758,7 @@ impl EglDmabufImporter {
     pub fn clear(&mut self) {
         for (_, img) in self.cache.drain(..) {
             unsafe {
-                let _ = (self.destroy_image_khr)(self.egl_display, img);
+                let _ = (self.destroy_image_khr)(self.display.egl_display, img);
             }
         }
     }

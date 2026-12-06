@@ -61,7 +61,7 @@ float starLayer(vec2 suv, float scale, float seed) {
     vec2 off = (h - 0.5) * 0.66;
     float d = length(f - off);
     float rad = 0.024 + 0.022 * h.x;
-    return smoothstep(rad, 0.0, d) * smoothstep(0.64, 0.98, h.y);
+    return (1.0 - smoothstep(0.0, rad, d)) * smoothstep(0.64, 0.98, h.y);
 }
 
 void main() {
@@ -71,7 +71,7 @@ void main() {
     float mistVis = smoothstep(0.18, 0.96, uWake);
 
     vec2 cDist = (uv - vec2(0.5, 0.52)) * vec2(1.14, 1.38);
-    float vig = smoothstep(0.98, 0.14, length(cDist));
+    float vig = 1.0 - smoothstep(0.14, 0.98, length(cDist));
 
     float zDepth = max(0.0, uCamZ - 0.5);
     float zScale = 1.0 / (1.0 + zDepth * 0.15);
@@ -85,8 +85,10 @@ void main() {
     float w2 = cos(pUv.x * 2.1 - t * 0.7 + phase * 0.5 + cos(pUv.y * 2.8 + t * 0.4) * 0.55);
 
     float spread = mix(1.0, 0.64, uSetW);
-    float veil1 = exp(-pow((pUv.y - (0.54 + 0.12 * w1)) * (2.6 * spread), 2.0));
-    float veil2 = exp(-pow((pUv.y - (0.45 + 0.14 * w2)) * (2.3 * spread), 2.0));
+    float v1d = (pUv.y - (0.54 + 0.12 * w1)) * (2.6 * spread);
+    float veil1 = exp(-(v1d * v1d));
+    float v2d = (pUv.y - (0.45 + 0.14 * w2)) * (2.3 * spread);
+    float veil2 = exp(-(v2d * v2d));
 
     vec2 dustA = rotUv * (1.0 / (1.0 + zDepth * 0.14)) + vec2(uHomeShift * 0.055 + uCamPose.y * 0.30 + t * 0.014, uCamPose.z * 0.26);
     vec2 dustB = rotUv * (1.0 / (1.0 + zDepth * 0.32)) + vec2(uHomeShift * 0.12  + uCamPose.y * 0.62 - t * 0.010, uCamPose.z * 0.52);
@@ -94,9 +96,10 @@ void main() {
     float starBright = (0.11 + 0.24 * clamp(uCamPose.w, 0.0, 1.0)) * (1.0 - uDayW * 0.72);
 
     float zMotion = clamp(uCamPose.w * 0.55 + abs(uCamVel) * 0.36, 0.0, 1.0);
-    float belowCrest = smoothstep(198.0, 275.0, p.y) * smoothstep(480.0, 395.0, p.y);
+    float belowCrest = smoothstep(198.0, 275.0, p.y) * (1.0 - smoothstep(395.0, 480.0, p.y));
     float perspRoad = 440.0 / max(16.0, p.y - 182.0);
-    float roadArch = exp(-pow((uv.x - 0.5) * 1.95, 2.0));
+    float rx = (uv.x - 0.5) * 1.95;
+    float roadArch = exp(-(rx * rx));
     float roadRibs = exp(-abs(fract(perspRoad * 0.36 - uCamZ * 1.15) - 0.5) * 24.0) * belowCrest * roadArch * zMotion * 0.22;
 
     vec2 fp = (p - uFocusPos) / vec2(230.0, 130.0);
@@ -152,7 +155,11 @@ void main() {
 pub const KAWASE_EXT_FRAG: &str = r#"
 #extension GL_OES_EGL_image_external : require
 #ifdef GL_ES
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 #endif
 
 varying vec2 vUv;
@@ -165,13 +172,15 @@ uniform float uFlipY;
 void main() {
     vec2 baseUv = vec2(vUv.x, mix(vUv.y, 1.0 - vUv.y, uFlipY));
     vec2 d = uHalfPixel * uOffset;
-    vec3 c = texture2D(uTex, baseUv + vec2(-d.x, -d.y)).rgb
-           + texture2D(uTex, baseUv + vec2( d.x, -d.y)).rgb
-           + texture2D(uTex, baseUv + vec2(-d.x,  d.y)).rgb
-           + texture2D(uTex, baseUv + vec2( d.x,  d.y)).rgb;
+    vec3 c = texture2D(uTex, clamp(baseUv + vec2(-d.x, -d.y), 0.0, 1.0)).rgb
+           + texture2D(uTex, clamp(baseUv + vec2( d.x, -d.y), 0.0, 1.0)).rgb
+           + texture2D(uTex, clamp(baseUv + vec2(-d.x,  d.y), 0.0, 1.0)).rgb
+           + texture2D(uTex, clamp(baseUv + vec2( d.x,  d.y), 0.0, 1.0)).rgb;
     c *= 0.25;
-    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    c = clamp(mix(vec3(luma), c, uSat), 0.0, 1.0);
+    if (uSat > 1.01) {
+        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        c = clamp(mix(vec3(luma), c, uSat), 0.0, 1.0);
+    }
     gl_FragColor = vec4(c, 1.0);
 }
 "#;
@@ -242,6 +251,90 @@ void main() {
 }
 "#;
 
+/// Pass 3b (ARMv7 Etnaviv zero-copy CODA960 EGLImage): Base screen composite sampling sharp
+/// live CarPlay via `GL_OES_EGL_image_external` (`samplerExternalOES`).
+pub const COMPOSITE_EXT_FRAG: &str = r#"
+#extension GL_OES_EGL_image_external : require
+#ifdef GL_ES
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#endif
+
+varying vec2 vUv;
+
+uniform sampler2D uMistTex;
+uniform samplerExternalOES uCarPlaySharp;
+uniform sampler2D uCarPlayBlur;
+uniform sampler2D uReverseTex;
+
+uniform float uCpW;
+uniform float uCpBgVis;
+uniform float uWake;
+uniform float uDayW;
+uniform float uRevW;
+
+void main() {
+    vec2 uvTop = vec2(vUv.x, 1.0 - vUv.y);
+
+    if (uRevW > 0.5) {
+        vec3 revCol = texture2D(uReverseTex, uvTop).rgb;
+        gl_FragColor = vec4(revCol, 1.0);
+        return;
+    }
+
+    vec4 mistSample = texture2D(uMistTex, vUv);
+    vec3 mistCol = mistSample.rgb;
+    float vig = mistSample.a;
+    float mistVis = smoothstep(0.18, 0.96, uWake);
+
+    float cpUnderlayVis = max(uCpW, uCpBgVis * uWake);
+    vec3 outCol = mistCol;
+
+    if (cpUnderlayVis > 0.01) {
+        float zoom = mix(1.18, 1.0, clamp(uCpW, 0.0, 1.0));
+        vec2 zoomedTop = clamp((uvTop - 0.5) / zoom + 0.5, 0.0, 1.0);
+        vec2 zoomedFbo = clamp((vUv - 0.5) / zoom + 0.5, 0.0, 1.0);
+
+        vec3 cpSharp = texture2D(uCarPlaySharp, zoomedTop).rgb;
+        vec3 cpBlur  = texture2D(uCarPlayBlur, zoomedFbo).rgb;
+        float blurMix = clamp((1.0 - uCpW) * 1.15, 0.0, 1.0);
+        vec3 cpCol = mix(cpSharp, cpBlur, blurMix);
+
+        float cpSmokeAlpha = mix(0.88, mix(0.54, 0.66, uDayW), vig);
+        float baseAlpha = mix(1.0, cpSmokeAlpha, uCpBgVis * mistVis);
+        float overlayAlpha = clamp(baseAlpha * (1.0 - uCpW), 0.0, 1.0);
+
+        outCol = mix(cpCol, mistCol, overlayAlpha);
+    }
+
+    gl_FragColor = vec4(outCol, 1.0);
+}
+"#;
+
+/// Pass 3c (ARMv7 Etnaviv zero-copy ADV7180 CSI EGLImage): Direct 0ms FMVSS 111 Reverse cut
+/// sampling live camera feed via `GL_OES_EGL_image_external` (`samplerExternalOES`).
+pub const REVERSE_EXT_FRAG: &str = r#"
+#extension GL_OES_EGL_image_external : require
+#ifdef GL_ES
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#endif
+
+varying vec2 vUv;
+uniform samplerExternalOES uReverseTex;
+
+void main() {
+    vec2 uvTop = vec2(vUv.x, 1.0 - vUv.y);
+    gl_FragColor = vec4(texture2D(uReverseTex, uvTop).rgb, 1.0);
+}
+"#;
+
 /// Pass 4: Geometry-tight luminous silk ribbon, polyline, radial glow, elliptical Gaussian aura,
 /// anti-aliased disc, and gradient-quad shader.
 /// Vertex layout (36 bytes = 9 floats):
@@ -293,10 +386,12 @@ void main() {
         float r = length(vDist.xy);
         profile = exp(-r * vDist.z) * (1.0 - smoothstep(0.68, 1.0, r));
     } else if (vDist.z < -0.5) {
-        float edge = smoothstep(2.70, 1.95, abs(vDist.x)) * smoothstep(2.70, 1.95, abs(vDist.y));
+        float edge = (1.0 - smoothstep(1.95, 2.70, abs(vDist.x)))
+                   * (1.0 - smoothstep(1.95, 2.70, abs(vDist.y)));
         profile = exp(-dot(vDist.xy, vDist.xy) * (-vDist.z - 1.0)) * edge;
     } else if (vDist.z < 0.0) {
-        profile = smoothstep(1.0, max(0.0, 1.0 + vDist.z * 2.0), length(vDist.xy));
+        float inner = min(0.999, max(0.0, 1.0 + vDist.z * 2.0));
+        profile = 1.0 - smoothstep(inner, 1.0, length(vDist.xy));
     } else {
         profile = 1.0;
     }
@@ -359,7 +454,7 @@ float sdCapsule(vec2 p, vec2 a, vec2 b, float r) {
 void main() {
     vec2 p = vPlanePos;
     float indY = 426.0;
-    float threadSpan = smoothstep(344.0, 364.0, p.x) * smoothstep(456.0, 436.0, p.x);
+    float threadSpan = smoothstep(344.0, 364.0, p.x) * (1.0 - smoothstep(436.0, 456.0, p.x));
     float thread = exp(-abs(p.y - indY) * 2.2) * 0.15 * threadSpan * uDayBoost;
 
     float leadX  = 366.0 + uDotPos.x * 34.0;
@@ -372,8 +467,8 @@ void main() {
     float dBeads = min(dB0, min(dB1, dB2));
     float dMorph = smin(dDrop, dBeads, 6.4);
 
-    float activeGlow = smoothstep(1.8, -0.6, dDrop) * 0.88 + exp(-max(dDrop, 0.0) * 0.24) * 0.28;
-    float morphSkin  = smoothstep(1.4, -0.5, dMorph) * 0.36;
+    float activeGlow = (1.0 - smoothstep(-0.6, 1.8, dDrop)) * 0.88 + exp(-max(dDrop, 0.0) * 0.24) * 0.28;
+    float morphSkin  = (1.0 - smoothstep(-0.5, 1.4, dMorph)) * 0.36;
     vec3 rgb = (vec3(0.96, 0.98, 1.0) * (thread + activeGlow + morphSkin)
               + (uColA + vec3(0.30)) * exp(-max(dDrop, 0.0) * 0.16) * 0.22) * uAlpha * uDayBoost;
     float a = clamp(max(rgb.r, max(rgb.g, rgb.b)), 0.0, 1.0);

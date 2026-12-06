@@ -326,6 +326,7 @@ impl RibbonBatcher {
         color: [f32; 4],
         steps: usize,
     ) {
+        let steps = steps.min(self.pts_scratch.capacity().saturating_sub(1));
         if color[3] <= 0.002 || steps < 2 {
             return;
         }

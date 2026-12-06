@@ -60,6 +60,70 @@ pub struct ExternalVideoFrame {
     pub uv_stride: u32,
 }
 
+/// Pure-Rust scanout BO ownership state machine for `drmModePageFlip` VSYNC flips.
+///
+/// Enforces the double-buffer safety invariant:
+/// - `front_bo` (currently scanning out) is NEVER released when a page flip times out.
+/// - `pending_bo` (submitted to `drmModePageFlip`) is promoted to `front_bo` and the old
+///   `front_bo` is returned for `gbm_surface_release_buffer` ONLY when the kernel page-flip
+///   completion handler actually fires.
+#[derive(Debug, Clone, Copy)]
+pub struct PageFlipTracker<B: Copy> {
+    front_bo: Option<B>,
+    pending_bo: Option<B>,
+}
+
+impl<B: Copy> Default for PageFlipTracker<B> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<B: Copy> PageFlipTracker<B> {
+    pub const fn new() -> Self {
+        Self {
+            front_bo: None,
+            pending_bo: None,
+        }
+    }
+
+    pub const fn has_pending_flip(&self) -> bool {
+        self.pending_bo.is_some()
+    }
+
+    /// Record the initial `drmModeSetCrtc` scanout buffer.
+    pub fn on_initial_modeset(&mut self, bo: B) -> Option<B> {
+        self.front_bo.replace(bo)
+    }
+
+    /// Record a BO submitted to `drmModePageFlip` (prior `front_bo` stays alive until VSYNC!).
+    pub fn on_flip_submitted(&mut self, next_bo: B) {
+        debug_assert!(self.pending_bo.is_none(), "overlapping page flip submitted");
+        self.pending_bo = Some(next_bo);
+    }
+
+    /// Called ONLY after `drmHandleEvent` / `page_flip_handler` confirms VSYNC latch.
+    /// Promotes `pending_bo` to `front_bo` and returns the superseded `front_bo` to release.
+    pub fn on_flip_completed(&mut self) -> Option<B> {
+        if let Some(next_bo) = self.pending_bo.take() {
+            self.front_bo.replace(next_bo)
+        } else {
+            None
+        }
+    }
+
+    /// Recovery path when `drmModePageFlip` fails immediately and `drmModeSetCrtc` takes over.
+    /// Returns any superseded `front_bo` to release.
+    pub fn on_set_crtc_recovery(&mut self, next_bo: B) -> Option<B> {
+        self.front_bo.replace(next_bo)
+    }
+
+    /// Take both BOs during surface teardown so each locked GBM BO is released cleanly.
+    pub fn take_all(&mut self) -> (Option<B>, Option<B>) {
+        (self.front_bo.take(), self.pending_bo.take())
+    }
+}
+
 pub trait GlSurface {
     fn width(&self) -> u32;
     fn height(&self) -> u32;
@@ -319,6 +383,33 @@ mod tests {
             self.swaps += 1;
             Ok(compute_swap_telemetry(16_664, 3_500))
         }
+    }
+
+    #[test]
+    fn page_flip_tracker_preserves_front_bo_on_timeout_until_completion() {
+        let mut tracker = PageFlipTracker::<u32>::new();
+        assert!(!tracker.has_pending_flip());
+
+        // Frame 0: initial SetCrtc
+        assert_eq!(tracker.on_initial_modeset(101), None);
+        assert!(!tracker.has_pending_flip());
+
+        // Frame 1: submit flip to BO 102; simulate poll timeout -> NO BO released yet!
+        tracker.on_flip_submitted(102);
+        assert!(tracker.has_pending_flip());
+
+        // Delayed VSYNC completion arrives later -> promotes 102 and releases ONLY old front 101
+        assert_eq!(tracker.on_flip_completed(), Some(101));
+        assert!(!tracker.has_pending_flip());
+
+        // Frame 2: normal flip to BO 103 completes -> releases 102
+        tracker.on_flip_submitted(103);
+        assert_eq!(tracker.on_flip_completed(), Some(102));
+
+        // Teardown with a pending flip still in flight returns both locked BOs cleanly
+        tracker.on_flip_submitted(104);
+        assert_eq!(tracker.take_all(), (Some(103), Some(104)));
+        assert!(!tracker.has_pending_flip());
     }
 
     #[test]

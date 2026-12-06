@@ -38,6 +38,7 @@ const BLUR_C_H: GLsizei = 30;
 
 const MAX_RIBBON_VERTS: usize = 32_768;
 const MAX_TEXT_GLYPHS: usize = 1_365;
+const MAX_TEXT_VERTS: usize = MAX_TEXT_GLYPHS * 6;
 
 /// Flat orthographic 800x480 column-major `mat4` (top-left origin `(0, 0)` -> `(-1, +1)`).
 pub const ORTHO_800X480: [f32; 16] = [
@@ -92,6 +93,11 @@ struct CompositeProgram {
     u_rev_w: GLint,
 }
 
+struct ReverseExtProgram {
+    prog: GLuint,
+    u_rev_tex: GLint,
+}
+
 struct RibbonProgram {
     prog: GLuint,
     u_mvp: GLint,
@@ -137,6 +143,8 @@ pub struct KodoRenderer {
     kawase: KawaseProgram,
     kawase_ext: Option<KawaseProgram>,
     composite: CompositeProgram,
+    composite_ext: Option<CompositeProgram>,
+    reverse_ext: Option<ReverseExtProgram>,
     ribbon_prog: RibbonProgram,
     mercury: MercuryProgram,
     vol_veil: VolVeilProgram,
@@ -151,12 +159,15 @@ pub struct KodoRenderer {
     tex_carplay: GLuint,
     tex_reverse: GLuint,
     external_carplay_tex: Option<(GLuint, bool)>,
+    external_reverse_tex: Option<(GLuint, bool)>,
 
     vbo_fs_quad: GLuint,
     vbo_mercury_quad: GLuint,
     vbo_vol_strip: GLuint,
     vbo_ribbon: GLuint,
     vbo_text: GLuint,
+    vbo_ribbon_cursor: usize,
+    vbo_text_cursor: usize,
 
     ribbons: RibbonBatcher,
     text: TextBatcher,
@@ -248,6 +259,46 @@ impl KodoRenderer {
             }
         };
 
+        let composite_ext = if gl.is_gles && gl.has_external_oes {
+            gl.compile_program(
+                "composite_ext",
+                shaders::FULLSCREEN_VERT,
+                shaders::COMPOSITE_EXT_FRAG,
+                &[(0, "aPos")],
+            )
+            .ok()
+            .map(|prog| CompositeProgram {
+                u_mist_tex: gl.uniform_loc(prog, "uMistTex"),
+                u_cp_sharp: gl.uniform_loc(prog, "uCarPlaySharp"),
+                u_cp_blur: gl.uniform_loc(prog, "uCarPlayBlur"),
+                u_rev_tex: gl.uniform_loc(prog, "uReverseTex"),
+                u_cp_w: gl.uniform_loc(prog, "uCpW"),
+                u_cp_bg_vis: gl.uniform_loc(prog, "uCpBgVis"),
+                u_wake: gl.uniform_loc(prog, "uWake"),
+                u_day_w: gl.uniform_loc(prog, "uDayW"),
+                u_rev_w: gl.uniform_loc(prog, "uRevW"),
+                prog,
+            })
+        } else {
+            None
+        };
+
+        let reverse_ext = if gl.is_gles && gl.has_external_oes {
+            gl.compile_program(
+                "reverse_ext",
+                shaders::FULLSCREEN_VERT,
+                shaders::REVERSE_EXT_FRAG,
+                &[(0, "aPos")],
+            )
+            .ok()
+            .map(|prog| ReverseExtProgram {
+                u_rev_tex: gl.uniform_loc(prog, "uReverseTex"),
+                prog,
+            })
+        } else {
+            None
+        };
+
         let ribbon_prog = {
             let prog = gl.compile_program(
                 "ribbon",
@@ -320,14 +371,14 @@ impl KodoRenderer {
         // Upload MSDF RGB8 atlas ONCE at boot
         let tex_msdf = create_rgb_texture(&gl, atlas.width as GLsizei, atlas.height as GLsizei, atlas.rgb_pixels);
 
-        // Pre-allocate 800x480 CarPlay & Reverse underlay textures (seeded with demo frames)
-        let mut demo_cp = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
-        fill_demo_carplay_rgba(&mut demo_cp, false);
-        let tex_carplay = create_rgba_texture(&gl, SCREEN_W as GLsizei, SCREEN_H as GLsizei, &demo_cp);
-
-        let mut demo_rev = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
-        fill_demo_reverse_rgba(&mut demo_rev, false);
-        let tex_reverse = create_rgba_texture(&gl, SCREEN_W as GLsizei, SCREEN_H as GLsizei, &demo_rev);
+        // Pre-allocate 800x480 CarPlay & Reverse underlay textures initialized to pure opaque black.
+        // FMVSS 111 safety rule: NEVER default live Reverse to synthetic demo imagery!
+        // Preview/simulator tools opt in explicitly via `seed_demo_textures()` or `upload_*_rgba()`.
+        let black_rgba = [0u8, 0, 0, 255].repeat((SCREEN_W * SCREEN_H) as usize);
+        let tex_carplay =
+            create_rgba_texture(&gl, SCREEN_W as GLsizei, SCREEN_H as GLsizei, &black_rgba);
+        let tex_reverse =
+            create_rgba_texture(&gl, SCREEN_W as GLsizei, SCREEN_H as GLsizei, &black_rgba);
 
         // Pre-allocate static & dynamic VBOs ONCE at boot
         let fs_verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
@@ -357,6 +408,8 @@ impl KodoRenderer {
             kawase,
             kawase_ext,
             composite,
+            composite_ext,
+            reverse_ext,
             ribbon_prog,
             mercury,
             vol_veil,
@@ -369,11 +422,14 @@ impl KodoRenderer {
             tex_carplay,
             tex_reverse,
             external_carplay_tex: None,
+            external_reverse_tex: None,
             vbo_fs_quad,
             vbo_mercury_quad,
             vbo_vol_strip,
             vbo_ribbon,
             vbo_text,
+            vbo_ribbon_cursor: 0,
+            vbo_text_cursor: 0,
             ribbons: RibbonBatcher::new(MAX_RIBBON_VERTS),
             text: TextBatcher::new(atlas, MAX_TEXT_GLYPHS),
             str_buf: StackStr::new(),
@@ -434,8 +490,27 @@ impl KodoRenderer {
     }
 
     /// Bind a zero-copy CODA960 `EGLImage` CarPlay texture (ARMv7 Etnaviv path).
+    /// Tuple is `(gl_tex_id, is_texture_external_oes)`.
     pub fn set_external_carplay_texture(&mut self, tex_id: Option<(GLuint, bool)>) {
         self.external_carplay_tex = tex_id;
+    }
+
+    /// Bind a zero-copy ADV7180 CSI `EGLImage` Reverse Camera texture (ARMv7 Etnaviv path).
+    /// Tuple is `(gl_tex_id, is_texture_external_oes)`.
+    pub fn set_external_reverse_texture(&mut self, tex_id: Option<(GLuint, bool)>) {
+        self.external_reverse_tex = tex_id;
+    }
+
+    /// Explicitly opt in to synthetic demo CarPlay & Reverse textures for desktop preview/sim harnesses.
+    /// Never called by `KodoRenderer::new()` so live automotive builds never display fake camera imagery.
+    pub fn seed_demo_textures(&mut self, day_mode: bool) {
+        let mut demo_cp = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
+        fill_demo_carplay_rgba(&mut demo_cp, day_mode);
+        self.upload_carplay_rgba(&demo_cp);
+
+        let mut demo_rev = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
+        fill_demo_reverse_rgba(&mut demo_rev, day_mode);
+        self.upload_reverse_rgba(&demo_rev);
     }
 
     /// Render one complete Kodo Obsidian v1.3 frame into `target_fbo` (0 for default window/GBM surface).
@@ -443,13 +518,15 @@ impl KodoRenderer {
     pub fn render_frame(&mut self, engine: &KodoEngine, target_fbo: GLuint) {
         let f = engine.frame();
         self.last_stats = FrameDrawStats::default();
+        self.begin_frame_vbos();
 
         // ------------------------------------------------------------------
         // SAFETY FAST-PATH (FMVSS 111): Instant 0ms Reverse Camera Cut
         // ------------------------------------------------------------------
         if f.rev_w > 0.5 {
             if f.vol_alpha > 0.015 {
-                self.run_kawase_pyramid(self.tex_reverse, false, 1.0);
+                let (rev_src, rev_ext) = self.external_reverse_tex.unwrap_or((self.tex_reverse, false));
+                self.run_kawase_pyramid(rev_src, rev_ext, self.tex_reverse, 1.0);
                 self.last_stats.kawase_ran = true;
             }
             self.draw_base_composite(f, target_fbo);
@@ -498,7 +575,7 @@ impl KodoRenderer {
             || (f.vol_alpha > 0.015 && f.cp_w > 0.02);
         if need_cp_blur {
             let (src_tex, is_ext) = self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
-            self.run_kawase_pyramid(src_tex, is_ext, 1.22);
+            self.run_kawase_pyramid(src_tex, is_ext, self.tex_carplay, 1.22);
             self.last_stats.kawase_ran = true;
         }
 
@@ -583,11 +660,18 @@ impl KodoRenderer {
         self.last_stats.draw_calls += 1;
     }
 
-    fn run_kawase_pyramid(&mut self, src_tex: GLuint, is_external: bool, sat_boost: f32) {
+    fn run_kawase_pyramid(
+        &mut self,
+        src_tex: GLuint,
+        is_external: bool,
+        fallback_2d_tex: GLuint,
+        sat_boost: f32,
+    ) {
         // K1: 800x480 (top-down texture) -> 200x120 (fbo_blur_a, flipped to bottom-up FBO orientation!)
         self.kawase_pass(
             src_tex,
             is_external,
+            fallback_2d_tex,
             &self.fbo_blur_a,
             1.0 / SCREEN_W as f32,
             1.0 / SCREEN_H as f32,
@@ -599,6 +683,7 @@ impl KodoRenderer {
         self.kawase_pass(
             self.fbo_blur_a.tex,
             false,
+            self.fbo_blur_a.tex,
             &self.fbo_blur_b,
             0.5 / BLUR_A_W as f32,
             0.5 / BLUR_A_H as f32,
@@ -610,6 +695,7 @@ impl KodoRenderer {
         self.kawase_pass(
             self.fbo_blur_b.tex,
             false,
+            self.fbo_blur_b.tex,
             &self.fbo_blur_c,
             0.5 / BLUR_B_W as f32,
             0.5 / BLUR_B_H as f32,
@@ -621,6 +707,7 @@ impl KodoRenderer {
         self.kawase_pass(
             self.fbo_blur_c.tex,
             false,
+            self.fbo_blur_c.tex,
             &self.fbo_blur_b,
             0.5 / BLUR_C_W as f32,
             0.5 / BLUR_C_H as f32,
@@ -636,6 +723,7 @@ impl KodoRenderer {
         &self,
         src_tex: GLuint,
         is_external: bool,
+        fallback_2d_tex: GLuint,
         dst: &FboTarget,
         half_px_x: f32,
         half_px_y: f32,
@@ -644,15 +732,16 @@ impl KodoRenderer {
         flip_y: f32,
     ) {
         let gl = &self.gl;
-        let prog_info = if is_external {
-            self.kawase_ext.as_ref().unwrap_or(&self.kawase)
+        // Strictly pair `GL_TEXTURE_EXTERNAL_OES` with `samplerExternalOES` (never bind an
+        // external texture object to `GL_TEXTURE_2D`, which causes GL_INVALID_OPERATION on etnaviv!).
+        let (prog_info, target, bound_tex, used_ext) = if is_external {
+            if let Some(ref ext) = self.kawase_ext {
+                (ext, GL_TEXTURE_EXTERNAL_OES, src_tex, true)
+            } else {
+                (&self.kawase, GL_TEXTURE_2D, fallback_2d_tex, false)
+            }
         } else {
-            &self.kawase
-        };
-        let target = if is_external && self.kawase_ext.is_some() {
-            GL_TEXTURE_EXTERNAL_OES
-        } else {
-            GL_TEXTURE_2D
+            (&self.kawase, GL_TEXTURE_2D, src_tex, false)
         };
         unsafe {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, dst.fbo);
@@ -660,48 +749,87 @@ impl KodoRenderer {
             (gl.disable)(GL_BLEND);
             (gl.use_program)(prog_info.prog);
             (gl.active_texture)(GL_TEXTURE0);
-            (gl.bind_texture)(target, src_tex);
+            (gl.bind_texture)(target, bound_tex);
             (gl.uniform_1i)(prog_info.u_tex, 0);
             (gl.uniform_2f)(prog_info.u_half_pixel, half_px_x, half_px_y);
             (gl.uniform_1f)(prog_info.u_offset, offset);
             (gl.uniform_1f)(prog_info.u_sat, sat);
             (gl.uniform_1f)(prog_info.u_flip_y, flip_y);
             self.draw_static_2d_strip(self.vbo_fs_quad);
+            if used_ext {
+                (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
+            }
         }
     }
 
     fn draw_base_composite(&mut self, f: &KodoFrameState, target_fbo: GLuint) {
         let gl = &self.gl;
-        let (cp_tex, _) = self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
+
+        // FMVSS 111 external zero-copy ADV7180 CSI Reverse camera path (`GL_TEXTURE_EXTERNAL_OES`)
+        if let (true, Some((rev_tex, true)), Some(rev_ext)) =
+            (f.rev_w > 0.5, self.external_reverse_tex, &self.reverse_ext)
+        {
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+                (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                (gl.disable)(GL_BLEND);
+                (gl.use_program)(rev_ext.prog);
+                (gl.active_texture)(GL_TEXTURE0);
+                (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, rev_tex);
+                (gl.uniform_1i)(rev_ext.u_rev_tex, 0);
+                self.draw_static_2d_strip(self.vbo_fs_quad);
+                (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
+            }
+            self.last_stats.draw_calls += 1;
+            return;
+        }
+
+        // Pair `GL_TEXTURE_EXTERNAL_OES` strictly with `COMPOSITE_EXT_FRAG` (`samplerExternalOES`).
+        // Never bind an external OES texture to `GL_TEXTURE_2D` (avoids GL_INVALID_OPERATION on GC2000).
+        let (comp, cp_target, cp_tex, cp_used_ext) = match (self.external_carplay_tex, &self.composite_ext) {
+            (Some((tex, true)), Some(comp_ext)) => (comp_ext, GL_TEXTURE_EXTERNAL_OES, tex, true),
+            (Some((tex, false)), _) => (&self.composite, GL_TEXTURE_2D, tex, false),
+            _ => (&self.composite, GL_TEXTURE_2D, self.tex_carplay, false),
+        };
+        let rev_tex_2d = match self.external_reverse_tex {
+            Some((tex, false)) => tex,
+            _ => self.tex_reverse,
+        };
+
         unsafe {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
             (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
             (gl.disable)(GL_BLEND);
-            (gl.use_program)(self.composite.prog);
+            (gl.use_program)(comp.prog);
 
             (gl.active_texture)(GL_TEXTURE0);
             (gl.bind_texture)(GL_TEXTURE_2D, self.fbo_mist.tex);
-            (gl.uniform_1i)(self.composite.u_mist_tex, 0);
+            (gl.uniform_1i)(comp.u_mist_tex, 0);
 
             (gl.active_texture)(GL_TEXTURE1);
-            (gl.bind_texture)(GL_TEXTURE_2D, cp_tex);
-            (gl.uniform_1i)(self.composite.u_cp_sharp, 1);
+            (gl.bind_texture)(cp_target, cp_tex);
+            (gl.uniform_1i)(comp.u_cp_sharp, 1);
 
             (gl.active_texture)(GL_TEXTURE0 + 2);
             (gl.bind_texture)(GL_TEXTURE_2D, self.fbo_blur_b.tex);
-            (gl.uniform_1i)(self.composite.u_cp_blur, 2);
+            (gl.uniform_1i)(comp.u_cp_blur, 2);
 
             (gl.active_texture)(GL_TEXTURE0 + 3);
-            (gl.bind_texture)(GL_TEXTURE_2D, self.tex_reverse);
-            (gl.uniform_1i)(self.composite.u_rev_tex, 3);
+            (gl.bind_texture)(GL_TEXTURE_2D, rev_tex_2d);
+            (gl.uniform_1i)(comp.u_rev_tex, 3);
 
-            (gl.uniform_1f)(self.composite.u_cp_w, f.cp_w);
-            (gl.uniform_1f)(self.composite.u_cp_bg_vis, f.cp_bg_vis);
-            (gl.uniform_1f)(self.composite.u_wake, f.wake);
-            (gl.uniform_1f)(self.composite.u_day_w, f.day_w);
-            (gl.uniform_1f)(self.composite.u_rev_w, f.rev_w);
+            (gl.uniform_1f)(comp.u_cp_w, f.cp_w);
+            (gl.uniform_1f)(comp.u_cp_bg_vis, f.cp_bg_vis);
+            (gl.uniform_1f)(comp.u_wake, f.wake);
+            (gl.uniform_1f)(comp.u_day_w, f.day_w);
+            (gl.uniform_1f)(comp.u_rev_w, f.rev_w);
 
             self.draw_static_2d_strip(self.vbo_fs_quad);
+
+            if cp_used_ext {
+                (gl.active_texture)(GL_TEXTURE1);
+                (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
+            }
             (gl.active_texture)(GL_TEXTURE0);
         }
         self.last_stats.draw_calls += 1;
@@ -1897,14 +2025,43 @@ impl KodoRenderer {
         self.flush_text(&ORTHO_800X480, false);
     }
 
+    /// Orphan both dynamic streaming VBOs once at frame start and reset monotonic append cursors.
+    /// Prevents Vivante GC2000 / Mesa etnaviv mid-frame pipeline stalls from overwriting offset 0
+    /// while earlier draws in the same frame's command buffer still reference the VBO.
+    fn begin_frame_vbos(&mut self) {
+        self.vbo_ribbon_cursor = 0;
+        self.vbo_text_cursor = 0;
+        let gl = &self.gl;
+        unsafe {
+            (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_ribbon);
+            (gl.buffer_data)(
+                GL_ARRAY_BUFFER,
+                (MAX_RIBBON_VERTS * size_of::<RibbonVertex>()) as GLsizeiptr,
+                core::ptr::null(),
+                GL_STREAM_DRAW,
+            );
+            (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_text);
+            (gl.buffer_data)(
+                GL_ARRAY_BUFFER,
+                (MAX_TEXT_VERTS * size_of::<TextVertex>()) as GLsizeiptr,
+                core::ptr::null(),
+                GL_STREAM_DRAW,
+            );
+        }
+    }
+
     fn flush_ribbons(&mut self, mvp: &[f32; 16], feather: bool) {
         let verts = self.ribbons.vertices();
-        if verts.is_empty() {
+        let avail = MAX_RIBBON_VERTS.saturating_sub(self.vbo_ribbon_cursor);
+        let count = verts.len().min(avail);
+        if count == 0 {
             return;
         }
         let gl = &self.gl;
         let stride = size_of::<RibbonVertex>() as GLsizei;
-        let byte_len = core::mem::size_of_val(verts) as GLsizeiptr;
+        let first_vert = self.vbo_ribbon_cursor;
+        let byte_offset = (first_vert * size_of::<RibbonVertex>()) as GLintptr;
+        let byte_len = (count * size_of::<RibbonVertex>()) as GLsizeiptr;
         unsafe {
             (gl.enable)(GL_BLEND);
             (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -1919,7 +2076,12 @@ impl KodoRenderer {
             }
 
             (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_ribbon);
-            (gl.buffer_sub_data)(GL_ARRAY_BUFFER, 0, byte_len, verts.as_ptr() as *const c_void);
+            (gl.buffer_sub_data)(
+                GL_ARRAY_BUFFER,
+                byte_offset,
+                byte_len,
+                verts.as_ptr() as *const c_void,
+            );
 
             (gl.enable_vertex_attrib_array)(0);
             (gl.enable_vertex_attrib_array)(1);
@@ -1929,24 +2091,29 @@ impl KodoRenderer {
             (gl.vertex_attrib_pointer)(1, 3, GL_FLOAT, GL_FALSE, stride, (2 * 4) as *const c_void);
             (gl.vertex_attrib_pointer)(2, 4, GL_FLOAT, GL_FALSE, stride, (5 * 4) as *const c_void);
 
-            (gl.draw_arrays)(GL_TRIANGLES, 0, verts.len() as GLsizei);
+            (gl.draw_arrays)(GL_TRIANGLES, first_vert as GLint, count as GLsizei);
 
             (gl.disable_vertex_attrib_array)(2);
             (gl.disable_vertex_attrib_array)(1);
             (gl.disable_vertex_attrib_array)(0);
         }
+        self.vbo_ribbon_cursor += count;
         self.last_stats.draw_calls += 1;
-        self.last_stats.ribbon_verts += verts.len();
+        self.last_stats.ribbon_verts += count;
     }
 
     fn flush_text(&mut self, mvp: &[f32; 16], feather: bool) {
         let verts = self.text.vertices();
-        if verts.is_empty() {
+        let avail = MAX_TEXT_VERTS.saturating_sub(self.vbo_text_cursor);
+        let count = verts.len().min(avail);
+        if count == 0 {
             return;
         }
         let gl = &self.gl;
         let stride = size_of::<TextVertex>() as GLsizei;
-        let byte_len = core::mem::size_of_val(verts) as GLsizeiptr;
+        let first_vert = self.vbo_text_cursor;
+        let byte_offset = (first_vert * size_of::<TextVertex>()) as GLintptr;
+        let byte_len = (count * size_of::<TextVertex>()) as GLsizeiptr;
         unsafe {
             (gl.enable)(GL_BLEND);
             (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -1964,7 +2131,12 @@ impl KodoRenderer {
             }
 
             (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_text);
-            (gl.buffer_sub_data)(GL_ARRAY_BUFFER, 0, byte_len, verts.as_ptr() as *const c_void);
+            (gl.buffer_sub_data)(
+                GL_ARRAY_BUFFER,
+                byte_offset,
+                byte_len,
+                verts.as_ptr() as *const c_void,
+            );
 
             (gl.enable_vertex_attrib_array)(0);
             (gl.enable_vertex_attrib_array)(1);
@@ -1975,15 +2147,16 @@ impl KodoRenderer {
             (gl.vertex_attrib_pointer)(2, 4, GL_FLOAT, GL_FALSE, stride, (4 * 4) as *const c_void);
             (gl.vertex_attrib_pointer)(3, 1, GL_FLOAT, GL_FALSE, stride, (8 * 4) as *const c_void);
 
-            (gl.draw_arrays)(GL_TRIANGLES, 0, verts.len() as GLsizei);
+            (gl.draw_arrays)(GL_TRIANGLES, first_vert as GLint, count as GLsizei);
 
             (gl.disable_vertex_attrib_array)(3);
             (gl.disable_vertex_attrib_array)(2);
             (gl.disable_vertex_attrib_array)(1);
             (gl.disable_vertex_attrib_array)(0);
         }
+        self.vbo_text_cursor += count;
         self.last_stats.draw_calls += 1;
-        self.last_stats.text_verts += verts.len();
+        self.last_stats.text_verts += count;
     }
 
     unsafe fn draw_static_2d_strip(&self, vbo: GLuint) {
@@ -2031,6 +2204,12 @@ impl Drop for KodoRenderer {
                 (gl.delete_program)(k.prog);
             }
             (gl.delete_program)(self.composite.prog);
+            if let Some(ref c) = self.composite_ext {
+                (gl.delete_program)(c.prog);
+            }
+            if let Some(ref r) = self.reverse_ext {
+                (gl.delete_program)(r.prog);
+            }
             (gl.delete_program)(self.ribbon_prog.prog);
             (gl.delete_program)(self.mercury.prog);
             (gl.delete_program)(self.vol_veil.prog);
@@ -2078,6 +2257,8 @@ fn create_fbo(gl: &Gl, w: GLsizei, h: GLsizei) -> Result<FboTarget, String> {
         let status = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
         (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
         if status != GL_FRAMEBUFFER_COMPLETE {
+            (gl.delete_framebuffers)(1, &fbo);
+            (gl.delete_textures)(1, &tex);
             return Err(format!("FBO {w}x{h} incomplete: 0x{status:x}"));
         }
     }
@@ -2338,13 +2519,15 @@ mod tests {
     }
 
     #[test]
-    fn shaders_are_strict_gles2_without_standard_derivatives() {
+    fn shaders_are_strict_gles2_without_standard_derivatives_or_pow_ub() {
         let all = [
             shaders::FULLSCREEN_VERT,
             shaders::MIST_FRAG,
             shaders::KAWASE_FRAG,
             shaders::KAWASE_EXT_FRAG,
             shaders::COMPOSITE_FRAG,
+            shaders::COMPOSITE_EXT_FRAG,
+            shaders::REVERSE_EXT_FRAG,
             shaders::RIBBON_VERT,
             shaders::RIBBON_FRAG,
             shaders::MERCURY_VERT,
@@ -2356,6 +2539,10 @@ mod tests {
             assert!(!src.contains("fwidth("), "GC2000 forbids fwidth()");
             assert!(!src.contains("dFdx("), "GC2000 forbids dFdx()");
             assert!(!src.contains("dFdy("), "GC2000 forbids dFdy()");
+            assert!(
+                !src.contains("pow("),
+                "GLSL ES 1.00 §8.2 pow(x, y) is UB for x<=0; use explicit multiplication"
+            );
             assert_eq!(
                 src.matches('{').count(),
                 src.matches('}').count(),
@@ -2366,6 +2553,29 @@ mod tests {
                 src.matches(')').count(),
                 "unbalanced parens in shader"
             );
+            // Verify GLSL ES 1.00 §8.3: every numeric smoothstep(e0, e1, x) has e0 < e1
+            let mut rest = src;
+            while let Some(pos) = rest.find("smoothstep(") {
+                rest = &rest[pos + "smoothstep(".len()..];
+                let mut args = rest.splitn(3, ',');
+                if let (Some(a0), Some(a1)) = (args.next(), args.next())
+                    && let (Ok(e0), Ok(e1)) = (a0.trim().parse::<f32>(), a1.trim().parse::<f32>())
+                {
+                    assert!(
+                        e0 < e1,
+                        "GLSL ES 1.00 §8.3 forbids inverted smoothstep({e0}, {e1}, ...)"
+                    );
+                }
+            }
+        }
+        // Verify external OES shaders declare GL_OES_EGL_image_external + samplerExternalOES
+        for ext in [
+            shaders::KAWASE_EXT_FRAG,
+            shaders::COMPOSITE_EXT_FRAG,
+            shaders::REVERSE_EXT_FRAG,
+        ] {
+            assert!(ext.contains("#extension GL_OES_EGL_image_external : require"));
+            assert!(ext.contains("samplerExternalOES"));
         }
     }
 

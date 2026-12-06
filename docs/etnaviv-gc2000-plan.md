@@ -136,7 +136,7 @@ How `DrmEglSurface` + Mesa `kmsro` bridge them transparently:
    ```sh
    export LD_LIBRARY_PATH=/lib/arm-linux-gnueabihf:/usr/lib/arm-linux-gnueabihf
    export LIBGL_DRIVERS_PATH=/usr/lib/arm-linux-gnueabihf/dri
-   export GBM_BACKENDS_PATH=/usr/lib/arm-linux-gnueabihf/gbm
+   # Note: Mesa 22.3.6 compiles gbm_dri directly into libgbm.so.1 (no separate gbm/ dir required).
    ```
    *(Verify `/dev/dri/card0` and `/dev/dri/renderD128` both exist via `devtmpfs` before launching the GLES2 compositor; if `etnaviv` probe deferred behind `pd_pu`, wait up to 500 ms for `/dev/dri/renderD128`.)*
 

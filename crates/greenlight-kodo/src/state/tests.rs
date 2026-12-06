@@ -1270,3 +1270,75 @@ fn hard_key_music_fm_usb_toggle_and_home_z2_stop_mapping() {
     assert_eq!(eng.frame().audio_source, AudioSource::Fm);
     assert!(eng.drain_actions().next().is_none());
 }
+
+#[test]
+fn fmvss_111_inhibits_sleep_and_commander_steering_during_hw_reverse() {
+    let mut eng = wake_engine();
+    let mut t = 1.5;
+    let _ = eng.drain_actions().count();
+
+    // Engage hardware Reverse and set real CAN steering angle
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    eng.handle_input(KodoInput::SteeringAngleDeg(-18.5), t);
+    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().rev_w, 1.0);
+    assert!((eng.steer_deg - (-18.5)).abs() < 1e-4);
+    assert!((eng.frame().steer_deg - (-18.5)).abs() < 0.15);
+
+    // 1. CommanderRotate MUST NOT falsify steer_deg during hardware Reverse
+    eng.handle_input(KodoInput::CommanderRotate(3), t);
+    eng.handle_input(KodoInput::CommanderRotate(-2), t);
+    t = step_frames(&mut eng, 30, 1.0 / 60.0, t);
+    assert!(
+        (eng.steer_deg - (-18.5)).abs() < 1e-4 && (eng.frame().steer_deg - (-18.5)).abs() < 0.1,
+        "Commander knob must never overwrite vehicle steering angle in hw Reverse"
+    );
+
+    // Real CAN SteeringAngleDeg still updates guides normally
+    eng.handle_input(KodoInput::SteeringAngleDeg(12.0), t);
+    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
+    assert!((eng.steer_deg - 12.0).abs() < 1e-4);
+    assert!((eng.frame().steer_deg - 12.0).abs() < 0.15);
+
+    // 2. WakeSleep { awake: false } MUST be inhibited while hw_reverse_engaged (zero RequestDeepSleep!)
+    eng.handle_input(KodoInput::WakeSleep { awake: false }, t);
+    t = step_frames(&mut eng, 180, 1.0 / 60.0, t);
+    assert!(eng.frame().awake, "must stay awake while hw Reverse is active");
+    assert_eq!(eng.frame().rev_w, 1.0);
+    assert!(
+        !eng.drain_actions()
+            .any(|a| a == KodoAction::RequestDeepSleep),
+        "RequestDeepSleep must never be emitted during live hardware Reverse"
+    );
+
+    // 3. Releasing hw Reverse allows the deferred sleep exhale to proceed -> RequestDeepSleep
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    assert_eq!(eng.frame().rev_w, 0.0);
+    assert!(!eng.frame().awake, "deferred sleep should begin once hw Reverse disengages");
+    t = step_frames(&mut eng, 180, 1.0 / 60.0, t);
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::RequestDeepSleep),
+        "RequestDeepSleep must fire cleanly once deferred exhale finishes after Reverse"
+    );
+
+    // 4. WakeSleep { awake: true } before Reverse exits cancels pending deferred sleep
+    eng.handle_input(KodoInput::WakeSleep { awake: true }, t);
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    eng.handle_input(KodoInput::WakeSleep { awake: false }, t);
+    eng.handle_input(KodoInput::WakeSleep { awake: true }, t);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    assert!(eng.frame().awake);
+
+    // 5. Simulated Reverse (non-hardware GoScreen) still permits knob demo + instant Nav snap
+    eng.handle_input(KodoInput::GoScreen(Screen::Reverse), t);
+    assert!(!eng.hw_reverse_engaged());
+    let before = eng.steer_deg;
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    assert!((eng.steer_deg - (before + 4.0)).abs() < 1e-4);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Nav), t);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(eng.frame().rev_w, 0.0);
+}

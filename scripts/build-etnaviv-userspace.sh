@@ -30,8 +30,7 @@ OUT_DIR=""
 CPIO_OUT=""
 DOCKER_IMAGE="${DOCKER_IMAGE:-mazda-linux6-builder:latest}"
 MESA_VER="${MESA_VER:-22.3.6}"
-MESA_TARBALL_URL="${MESA_TARBALL_URL:-http://deb.debian.org/debian/pool/main/m/mesa/mesa_${MESA_VER}.orig.tar.gz}"
-SCRATCH_ROOTFS="${SCRATCH_ROOTFS:-$HOME/.gemini/antigravity-cli/brain/3e5edaec-60c5-494a-8c76-db4c8f971f7d/scratch/greenlight-m0/arm-tools/rootfs}"
+MESA_TARBALL_URL="${MESA_TARBALL_URL:-https://deb.debian.org/debian/pool/main/m/mesa/mesa_${MESA_VER}.orig.tar.gz}"
 JOBS="${JOBS:-}"
 
 usage() {
@@ -295,7 +294,7 @@ if missing:
 print("CLOSURE CHECK: 100% SATISFIED (ZERO LLVM / Z3 / ICU / X11 / Wayland deps!)")
 PYEOF
 
-(cd /out && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 > "/cpio_out/${CPIO_NAME}")
+(cd /out && find . -mindepth 1 -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 > "/cpio_out/${CPIO_NAME}")
 ls -lh "/cpio_out/${CPIO_NAME}"
 '
 else
@@ -392,7 +391,7 @@ if missing:
     raise SystemExit(1)
 PYEOF
 
-(cd /out && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 > "/cpio_out/${CPIO_NAME}")
+(cd /out && find . -mindepth 1 -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 > "/cpio_out/${CPIO_NAME}")
 ls -lh "/cpio_out/${CPIO_NAME}"
 '
 fi

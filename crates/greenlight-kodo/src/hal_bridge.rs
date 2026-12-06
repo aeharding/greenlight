@@ -11,7 +11,7 @@ use greenlight_hal::{
     VehicleEvent, VehicleSettingCommand, VehicleSettingKey, VehicleSettingValue,
 };
 
-use crate::state::{HardKey, KodoAction, KodoInput, TouchEventKind};
+use crate::state::{AudioStream, HardKey, KodoAction, KodoInput, TouchEventKind};
 
 /// Zero-allocation fixed-capacity container for 0..=2 `CarCommand`s emitted from a single `KodoAction`.
 #[derive(Debug, Default)]
@@ -200,10 +200,22 @@ pub fn kodo_action_to_hal_commands(action: KodoAction) -> HalCommandBatch {
             }))
         }
 
-        KodoAction::SetVolume { level, muted, .. } => HalCommandBatch::two(
+        // Mazda safety/UX invariant: only Music can be muted; adjusting Nav or Phone volume
+        // MUST NEVER emit `SetMute { muted: false }` and accidentally unmute muted Music!
+        KodoAction::SetVolume {
+            stream: AudioStream::Music,
+            level,
+            muted,
+        } => HalCommandBatch::two(
             CarCommand::Audio(AudioCommand::SetVolume { level }),
             CarCommand::Audio(AudioCommand::SetMute { muted }),
         ),
+
+        KodoAction::SetVolume {
+            stream: AudioStream::Nav | AudioStream::Phone,
+            level,
+            ..
+        } => HalCommandBatch::one(CarCommand::Audio(AudioCommand::SetVolume { level })),
 
         KodoAction::SetDayMode(day_mode) => {
             HalCommandBatch::one(CarCommand::Display(DisplayCommand::SetNightMode {
@@ -353,6 +365,21 @@ mod tests {
                 CarCommand::Audio(AudioCommand::SetMute { muted: false }),
             ]
         );
+
+        // Nav and Phone volume changes MUST NOT emit SetMute (never unmute muted Music!)
+        for stream in [AudioStream::Nav, AudioStream::Phone] {
+            let stream_cmds: Vec<CarCommand> = kodo_action_to_hal_commands(KodoAction::SetVolume {
+                stream,
+                level: 30,
+                muted: false,
+            })
+            .into_iter()
+            .collect();
+            assert_eq!(
+                stream_cmds,
+                vec![CarCommand::Audio(AudioCommand::SetVolume { level: 30 })]
+            );
+        }
 
         let tune: Vec<CarCommand> =
             kodo_action_to_hal_commands(KodoAction::SetFmFrequencyKhz(91_500))
