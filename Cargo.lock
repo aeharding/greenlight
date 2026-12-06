@@ -40,6 +40,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "greenlight-boot"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "greenlight-carplay"
 version = "0.1.0"
 dependencies = [

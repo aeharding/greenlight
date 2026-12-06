@@ -1,0 +1,504 @@
+//! `greenlight-boot` CLI — Generic Zero-Brick SD-Card Chainloader (schema v1).
+//!
+//! Subcommands:
+//!   verify   - Validate `cmu-boot.toml` and stream-verify SHA-256 of all 4 payloads
+//!   dry-run  - Run full preflight (manifest + interlocks + state + SHA-256) with zero writes
+//!   boot     - Execute the chainload contract (interlocks -> verify -> decrement+fsync -> quiesce -> kexec)
+//!   settle   - Reset anti-bootloop attempt counter once Greenlight OS boots healthy
+//!   pack     - Pack a verified FAT32 `CMUBOOT` tree + `cmu-boot.toml` from build artifacts
+
+use greenlight_boot::manifest::{
+    BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, SafetyPolicy,
+};
+use greenlight_boot::pack::{PackOptions, discover_artifacts, pack_boot_dir};
+use greenlight_boot::platform::{PlatformConfig, native_platform};
+use greenlight_boot::{BootOutcome, DryRunOutcome, dry_run, execute_boot, load_state, settle_boot, verify_all_streaming};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version") {
+        println!("greenlight-boot {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    let code = match args[0].as_str() {
+        "verify" => cmd_verify(&args[1..]),
+        "dry-run" => cmd_dry_run(&args[1..]),
+        "boot" => cmd_boot(&args[1..]),
+        "settle" => cmd_settle(&args[1..]),
+        "pack" => cmd_pack(&args[1..]),
+        other => {
+            eprintln!("error: unknown subcommand `{other}`\n");
+            print_usage();
+            1
+        }
+    };
+
+    ExitCode::from(code as u8)
+}
+
+fn print_usage() {
+    println!(
+        "\
+greenlight-boot {} — Zero-Brick SD-Card Chainloader (schema v1)
+
+USAGE:
+  greenlight-boot verify   [--boot-dir <DIR>] [--manifest <PATH>]
+  greenlight-boot dry-run  [--boot-dir <DIR>] [--manifest <PATH>] [PLATFORM OPTIONS]
+  greenlight-boot boot     [--boot-dir <DIR>] [--manifest <PATH>] [PLATFORM OPTIONS] [--module-params <STR>]
+  greenlight-boot settle   [--boot-dir <DIR>] [--manifest <PATH>]
+  greenlight-boot pack     --out-dir <DIR> [--artifact-dir <DIR>] [PAYLOAD & POLICY OPTIONS]
+
+PLATFORM OPTIONS (dry-run / boot):
+  --reverse-gpio <PATH>     Override sysfs Reverse GPIO path (default: /sys/class/gpio/Reverse/value)
+  --reverse-active-high     Treat GPIO '1' as Reverse engaged (default: active-low, '0' = Reverse)
+  --reverse-active-low      Treat GPIO '0' as Reverse engaged (Mazda Gen-1 default)
+  --escape-flag <PATH>      Additional flag file path that triggers `hold-back` escape hatch
+  --quiesce-mount <PATH>    Mountpoint to remount RO before kexec (default: /tmp/mnt/data_persist)
+
+PACK OPTIONS:
+  --out-dir <DIR>                 Destination FAT32 CMUBOOT directory (required)
+  --artifact-dir <DIR>            Auto-discover oc_kexec*.ko, zImage*, *.dtb, initramfs*.cpio.gz
+  --kexec-module <PATH>           Explicit path to oc_kexec*.ko
+  --kernel <PATH>                 Explicit path to zImage*
+  --dtb <PATH>                    Explicit path to *.dtb
+  --initramfs <PATH>              Explicit path to initramfs*.cpio.gz
+  --name <STR>                    Human-readable OS name (default: \"Greenlight OS 0.1.0\")
+  --board <STR>                   Target board ID (default: \"mazda-gen1-imx6q\")
+  --cmdline <STR>                 Optional kernel cmdline override
+  --max-unsettled-boots <1..64>   Anti-bootloop budget (default: 2)
+  --defer-on-reverse <true|false> Defer kexec when Reverse GPIO asserted (default: true)
+  --escape-hatch <hold-back|none> Early-boot escape hatch policy (default: hold-back)
+  --boot-subdir <DIR>             Subdirectory under --out-dir for payloads (default: boot)
+  --in-place                      Hash payloads already located inside --out-dir without copying
+
+FALLTHROUGH EXIT CODES (boot / dry-run):
+  0   Success (or WOULD_CHAINLOAD for dry-run)
+  1   CLI usage or general error
+  10  Manifest missing or schema/path validation failed
+  11  Payload missing, symlink rejected, or SHA-256 mismatch
+  12  Anti-bootloop attempts exhausted or corrupt state file
+  13  Deferred: Reverse gear GPIO asserted or unreadable (FMVSS 111)
+  14  Skipped: Escape hatch (`hold-back`) asserted
+  15  Pre-kexec state persist, storage quiesce, or SYS_init_module failed",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+struct CommonBootArgs {
+    boot_dir: PathBuf,
+    manifest_path: PathBuf,
+    platform_cfg: PlatformConfig,
+    module_params: String,
+}
+
+fn parse_common_boot_args(args: &[String], allow_platform: bool, allow_params: bool) -> Result<CommonBootArgs, String> {
+    let mut boot_dir: Option<PathBuf> = None;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut platform_cfg = PlatformConfig::default();
+    let mut module_params = String::new();
+
+    if let Ok(p) = std::env::var("GREENLIGHT_BOOT_REVERSE_GPIO_PATH")
+        && !p.is_empty()
+    {
+        platform_cfg.reverse_gpio_paths = vec![PathBuf::from(p)];
+        platform_cfg.reverse_gpio_export_num = None;
+    }
+    if std::env::var("GREENLIGHT_BOOT_REVERSE_ACTIVE_HIGH").as_deref() == Ok("1") {
+        platform_cfg.reverse_active_low = false;
+    }
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--boot-dir" => {
+                boot_dir = Some(PathBuf::from(next_val(args, &mut i, "--boot-dir")?));
+            }
+            "--manifest" => {
+                manifest_path = Some(PathBuf::from(next_val(args, &mut i, "--manifest")?));
+            }
+            "--reverse-gpio" if allow_platform => {
+                let p = PathBuf::from(next_val(args, &mut i, "--reverse-gpio")?);
+                platform_cfg.reverse_gpio_paths = vec![p];
+                platform_cfg.reverse_gpio_export_num = None;
+            }
+            "--reverse-active-high" if allow_platform => {
+                platform_cfg.reverse_active_low = false;
+            }
+            "--reverse-active-low" if allow_platform => {
+                platform_cfg.reverse_active_low = true;
+            }
+            "--escape-flag" if allow_platform => {
+                let p = PathBuf::from(next_val(args, &mut i, "--escape-flag")?);
+                platform_cfg.escape_flag_paths.insert(0, p);
+            }
+            "--quiesce-mount" if allow_platform => {
+                let p = PathBuf::from(next_val(args, &mut i, "--quiesce-mount")?);
+                platform_cfg.quiesce_mount_path = p;
+            }
+            "--module-params" if allow_params => {
+                module_params = next_val(args, &mut i, "--module-params")?;
+            }
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+        i += 1;
+    }
+
+    let (boot_dir, manifest_path) = resolve_boot_and_manifest(boot_dir, manifest_path);
+    Ok(CommonBootArgs {
+        boot_dir,
+        manifest_path,
+        platform_cfg,
+        module_params,
+    })
+}
+
+fn resolve_boot_and_manifest(
+    boot_dir: Option<PathBuf>,
+    manifest_path: Option<PathBuf>,
+) -> (PathBuf, PathBuf) {
+    match (boot_dir, manifest_path) {
+        (Some(d), Some(m)) => (d, m),
+        (Some(d), None) => {
+            let m = d.join(DEFAULT_MANIFEST_FILENAME);
+            (d, m)
+        }
+        (None, Some(m)) => {
+            let d = m
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            (d, m)
+        }
+        (None, None) => {
+            let d = PathBuf::from(".");
+            let m = d.join(DEFAULT_MANIFEST_FILENAME);
+            (d, m)
+        }
+    }
+}
+
+fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+    *idx += 1;
+    args.get(*idx)
+        .cloned()
+        .ok_or_else(|| format!("missing value for `{flag}`"))
+}
+
+fn cmd_verify(args: &[String]) -> i32 {
+    let parsed = match parse_common_boot_args(args, false, false) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    let manifest = match BootManifest::from_file(&parsed.manifest_path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("VERIFY_FAIL [MANIFEST_INVALID]: {e}");
+            return 10;
+        }
+    };
+
+    let report = match verify_all_streaming(&parsed.boot_dir, &manifest) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("VERIFY_FAIL [INTEGRITY_FAILED]: {e}");
+            return 11;
+        }
+    };
+
+    println!(
+        "VERIFY_OK: name={:?} board={:?} schema={} total_bytes={}",
+        manifest.name, manifest.board, manifest.schema, report.total_bytes
+    );
+    for p in &report.payloads {
+        println!(
+            "  [{:12}] {} ({} bytes) sha256={}",
+            p.kind.as_key(),
+            p.rel_path,
+            p.size_bytes,
+            p.sha256
+        );
+    }
+    println!(
+        "  safety: max_unsettled_boots={} defer_on_reverse={} escape_hatch={}",
+        manifest.safety.max_unsettled_boots,
+        manifest.safety.defer_on_reverse,
+        manifest.safety.escape_hatch
+    );
+    match load_state(&parsed.boot_dir) {
+        Ok(Some(st)) => println!(
+            "  state: status={} remaining={}/{} boot_count={}",
+            st.status, st.remaining_attempts, st.max_attempts, st.boot_count
+        ),
+        Ok(None) => println!("  state: fresh (no cmu-boot.state yet)"),
+        Err(e) => println!("  state: WARNING ({e})"),
+    }
+    0
+}
+
+fn cmd_dry_run(args: &[String]) -> i32 {
+    let parsed = match parse_common_boot_args(args, true, false) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    let mut platform = native_platform(parsed.platform_cfg);
+    match dry_run(&parsed.boot_dir, &parsed.manifest_path, platform.as_mut()) {
+        DryRunOutcome::WouldChainload {
+            manifest,
+            report,
+            existing_state,
+            planned_state,
+            reset_for_new_manifest,
+        } => {
+            println!(
+                "DRY_RUN: WOULD_CHAINLOAD name={:?} board={:?} total_bytes={}",
+                manifest.name, manifest.board, report.total_bytes
+            );
+            for p in &report.payloads {
+                println!(
+                    "  verified {:12} {} ({} bytes) sha256={}",
+                    p.kind.as_key(),
+                    p.rel_path,
+                    p.size_bytes,
+                    p.sha256
+                );
+            }
+            println!(
+                "  attempt_plan: next_status={} next_remaining={}/{} next_boot_count={} reset_for_new_manifest={} had_prior_state={}",
+                planned_state.status,
+                planned_state.remaining_attempts,
+                planned_state.max_attempts,
+                planned_state.boot_count,
+                reset_for_new_manifest,
+                existing_state.is_some()
+            );
+            0
+        }
+        DryRunOutcome::WouldFallthrough { reason, .. } => {
+            eprintln!(
+                "DRY_RUN: WOULD_FALLTHROUGH_TO_STOCK [{}]: {reason}",
+                reason.code_label()
+            );
+            reason.exit_code()
+        }
+    }
+}
+
+fn cmd_boot(args: &[String]) -> i32 {
+    let parsed = match parse_common_boot_args(args, true, true) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    let mut platform = native_platform(parsed.platform_cfg);
+    match execute_boot(
+        &parsed.boot_dir,
+        &parsed.manifest_path,
+        &parsed.module_params,
+        platform.as_mut(),
+    ) {
+        BootOutcome::Chainloaded {
+            manifest,
+            persisted_state,
+            ..
+        } => {
+            println!(
+                "BOOT_HANDOFF_COMPLETE: name={:?} remaining={}/{} boot_count={}",
+                manifest.name,
+                persisted_state.remaining_attempts,
+                persisted_state.max_attempts,
+                persisted_state.boot_count
+            );
+            0
+        }
+        BootOutcome::FallthroughToStock { reason } => {
+            eprintln!(
+                "FALLTHROUGH_TO_STOCK [{}]: {reason}",
+                reason.code_label()
+            );
+            reason.exit_code()
+        }
+    }
+}
+
+fn cmd_settle(args: &[String]) -> i32 {
+    let parsed = match parse_common_boot_args(args, false, false) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    let manifest = match BootManifest::from_file(&parsed.manifest_path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("SETTLE_FAIL [MANIFEST_INVALID]: {e}");
+            return 10;
+        }
+    };
+
+    match settle_boot(&parsed.boot_dir, &manifest) {
+        Ok(st) => {
+            println!(
+                "SETTLE_OK: status={} remaining={}/{} boot_count={}",
+                st.status, st.remaining_attempts, st.max_attempts, st.boot_count
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("SETTLE_FAIL: {e}");
+            15
+        }
+    }
+}
+
+fn cmd_pack(args: &[String]) -> i32 {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut artifact_dir: Option<PathBuf> = None;
+    let mut kexec_src: Option<PathBuf> = None;
+    let mut kernel_src: Option<PathBuf> = None;
+    let mut dtb_src: Option<PathBuf> = None;
+    let mut initramfs_src: Option<PathBuf> = None;
+    let mut name = "Greenlight OS 0.1.0".to_string();
+    let mut board = "mazda-gen1-imx6q".to_string();
+    let mut cmdline: Option<String> = None;
+    let mut safety = SafetyPolicy::default();
+    let mut boot_subdir = "boot".to_string();
+    let mut in_place = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let res: Result<(), String> = (|| {
+            match args[i].as_str() {
+                "--out-dir" => out_dir = Some(PathBuf::from(next_val(args, &mut i, "--out-dir")?)),
+                "--artifact-dir" => {
+                    artifact_dir = Some(PathBuf::from(next_val(args, &mut i, "--artifact-dir")?));
+                }
+                "--kexec-module" => {
+                    kexec_src = Some(PathBuf::from(next_val(args, &mut i, "--kexec-module")?));
+                }
+                "--kernel" => kernel_src = Some(PathBuf::from(next_val(args, &mut i, "--kernel")?)),
+                "--dtb" => dtb_src = Some(PathBuf::from(next_val(args, &mut i, "--dtb")?)),
+                "--initramfs" => {
+                    initramfs_src = Some(PathBuf::from(next_val(args, &mut i, "--initramfs")?));
+                }
+                "--name" => name = next_val(args, &mut i, "--name")?,
+                "--board" => board = next_val(args, &mut i, "--board")?,
+                "--cmdline" => cmdline = Some(next_val(args, &mut i, "--cmdline")?),
+                "--max-unsettled-boots" => {
+                    let raw = next_val(args, &mut i, "--max-unsettled-boots")?;
+                    let v: u32 = raw
+                        .parse()
+                        .map_err(|_| format!("invalid --max-unsettled-boots `{raw}`"))?;
+                    safety.max_unsettled_boots = v;
+                }
+                "--defer-on-reverse" => {
+                    let raw = next_val(args, &mut i, "--defer-on-reverse")?;
+                    safety.defer_on_reverse = match raw.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(format!("invalid --defer-on-reverse `{raw}` (use true/false)")),
+                    };
+                }
+                "--escape-hatch" => {
+                    let raw = next_val(args, &mut i, "--escape-hatch")?;
+                    safety.escape_hatch = EscapeHatch::parse(&raw).map_err(|e| e.to_string())?;
+                }
+                "--boot-subdir" => boot_subdir = next_val(args, &mut i, "--boot-subdir")?,
+                "--in-place" => in_place = true,
+                other => return Err(format!("unknown argument `{other}`")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            eprintln!("error: {e}");
+            return 1;
+        }
+        i += 1;
+    }
+
+    let Some(out_dir) = out_dir else {
+        eprintln!("error: `pack` requires `--out-dir <DIR>`");
+        return 1;
+    };
+
+    let search_dir = artifact_dir.or_else(|| if in_place { Some(out_dir.clone()) } else { None });
+    let (kexec_module_src, kernel_src, dtb_src, initramfs_src) =
+        if let Some(dir) = search_dir {
+            match discover_artifacts(&dir, kexec_src, kernel_src, dtb_src, initramfs_src) {
+                Ok(d) => (d.kexec_module, d.kernel, d.dtb, d.initramfs),
+                Err(e) => {
+                    eprintln!("PACK_FAIL: {e}");
+                    return 1;
+                }
+            }
+        } else {
+            match (kexec_src, kernel_src, dtb_src, initramfs_src) {
+                (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+                _ => {
+                    eprintln!(
+                        "error: `pack` requires either `--artifact-dir <DIR>` or all four of --kexec-module, --kernel, --dtb, --initramfs"
+                    );
+                    return 1;
+                }
+            }
+        };
+
+    let opts = PackOptions {
+        out_dir,
+        name,
+        board,
+        cmdline,
+        safety,
+        kexec_module_src,
+        kernel_src,
+        dtb_src,
+        initramfs_src,
+        boot_subdir,
+        in_place,
+    };
+
+    match pack_boot_dir(&opts) {
+        Ok(res) => {
+            println!(
+                "PACK_OK: manifest={} total_bytes={} state={}",
+                res.manifest_path.display(),
+                res.report.total_bytes,
+                res.state.status
+            );
+            for p in &res.report.payloads {
+                println!(
+                    "  [{:12}] {} ({} bytes) sha256={}",
+                    p.kind.as_key(),
+                    p.rel_path,
+                    p.size_bytes,
+                    p.sha256
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("PACK_FAIL: {e}");
+            1
+        }
+    }
+}

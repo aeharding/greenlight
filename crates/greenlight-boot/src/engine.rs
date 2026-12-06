@@ -1,0 +1,344 @@
+//! Zero-brick chainload orchestrator (`dry_run` and `execute_boot`).
+//!
+//! Enforces the strict contract from `docs/boot-spec.md`:
+//! 1. Parse and strictly validate `cmu-boot.toml` (schema v1).
+//! 2. Check FMVSS 111 Reverse GPIO interlock (`defer_on_reverse`) and early-boot
+//!    escape hatch (`hold-back`) BEFORE burning an attempt or hashing payloads.
+//! 3. Check persisted anti-bootloop attempt budget (fail closed if exhausted or corrupt).
+//! 4. Verify SHA-256 of all 4 payloads (`kexec_module` zero-TOCTOU in-memory,
+//!    `kernel`/`dtb`/`initramfs` streaming 64 KiB).
+//! 5. Atomically decrement & `fsync` (file + parent dir) `cmu-boot.state` BEFORE quiesce/kexec.
+//! 6. Quiesce storage (`sync()` + `MS_REMOUNT | MS_RDONLY` on `/tmp/mnt/data_persist`).
+//! 7. Execute `SYS_init_module(oc_kexec.ko)`.
+//!
+//! Any failure at any stage falls through cleanly to stock Mazda Connect with a
+//! structured diagnostic and deterministic exit code.
+
+use crate::manifest::{BootManifest, EscapeHatch, ManifestError, PayloadKind};
+use crate::platform::{ChainloadPlatform, KexecRequest};
+use crate::state::{self, BootState, StateError};
+use crate::verify::{self, VerificationReport, VerifyError};
+use std::fmt;
+use std::path::Path;
+
+/// Structured reason why the chainloader chose to fall through to stock Mazda Connect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FallthroughReason {
+    Manifest(ManifestError),
+    Integrity(VerifyError),
+    AttemptsExhausted { max_attempts: u32, boot_count: u64 },
+    CorruptState(String),
+    ReverseEngaged,
+    ReverseProbeFailed(String),
+    EscapeHatchTriggered(EscapeHatch),
+    EscapeProbeFailed(String),
+    StatePersistFailed(String),
+    StorageQuiesceFailed(String),
+    KexecFailed(String),
+}
+
+impl FallthroughReason {
+    /// Deterministic process exit code for carrier hook integration (`/usr/bin/autostart`).
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Manifest(_) => 10,
+            Self::Integrity(_) => 11,
+            Self::AttemptsExhausted { .. } | Self::CorruptState(_) => 12,
+            Self::ReverseEngaged | Self::ReverseProbeFailed(_) => 13,
+            Self::EscapeHatchTriggered(_) | Self::EscapeProbeFailed(_) => 14,
+            Self::StatePersistFailed(_)
+            | Self::StorageQuiesceFailed(_)
+            | Self::KexecFailed(_) => 15,
+        }
+    }
+
+    pub fn code_label(&self) -> &'static str {
+        match self {
+            Self::Manifest(_) => "MANIFEST_INVALID",
+            Self::Integrity(_) => "INTEGRITY_FAILED",
+            Self::AttemptsExhausted { .. } => "ATTEMPTS_EXHAUSTED",
+            Self::CorruptState(_) => "STATE_CORRUPT",
+            Self::ReverseEngaged => "REVERSE_ENGAGED",
+            Self::ReverseProbeFailed(_) => "REVERSE_PROBE_FAILED",
+            Self::EscapeHatchTriggered(_) => "ESCAPE_HATCH_TRIGGERED",
+            Self::EscapeProbeFailed(_) => "ESCAPE_PROBE_FAILED",
+            Self::StatePersistFailed(_) => "STATE_PERSIST_FAILED",
+            Self::StorageQuiesceFailed(_) => "STORAGE_QUIESCE_FAILED",
+            Self::KexecFailed(_) => "KEXEC_FAILED",
+        }
+    }
+}
+
+impl fmt::Display for FallthroughReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Manifest(e) => write!(f, "manifest validation failed: {e}"),
+            Self::Integrity(e) => write!(f, "payload integrity check failed: {e}"),
+            Self::AttemptsExhausted {
+                max_attempts,
+                boot_count,
+            } => write!(
+                f,
+                "anti-bootloop attempts exhausted (0/{max_attempts} remaining after {boot_count} boot(s))"
+            ),
+            Self::CorruptState(msg) => write!(f, "corrupt boot state: {msg}"),
+            Self::ReverseEngaged => {
+                write!(f, "Reverse gear GPIO asserted (FMVSS 111 defer_on_reverse)")
+            }
+            Self::ReverseProbeFailed(msg) => {
+                write!(f, "Reverse gear GPIO unreadable (FMVSS 111 fail-closed): {msg}")
+            }
+            Self::EscapeHatchTriggered(h) => {
+                write!(f, "escape hatch `{h}` asserted by user")
+            }
+            Self::EscapeProbeFailed(msg) => write!(f, "escape hatch probe failed: {msg}"),
+            Self::StatePersistFailed(msg) => {
+                write!(f, "failed to persist/fsync decremented boot counter: {msg}")
+            }
+            Self::StorageQuiesceFailed(msg) => write!(f, "storage quiesce failed: {msg}"),
+            Self::KexecFailed(msg) => write!(f, "kexec module handoff failed: {msg}"),
+        }
+    }
+}
+
+/// Result of `dry-run` (zero side effects on disk or hardware).
+#[derive(Debug)]
+pub enum DryRunOutcome {
+    WouldChainload {
+        manifest: Box<BootManifest>,
+        report: VerificationReport,
+        existing_state: Option<BootState>,
+        planned_state: BootState,
+        reset_for_new_manifest: bool,
+    },
+    WouldFallthrough {
+        reason: FallthroughReason,
+        manifest: Option<Box<BootManifest>>,
+    },
+}
+
+/// Result of `execute_boot`.
+#[derive(Debug)]
+pub enum BootOutcome {
+    /// `SYS_init_module` returned `Ok(())` (in production on ARMv7, jump never returns).
+    Chainloaded {
+        manifest: Box<BootManifest>,
+        report: VerificationReport,
+        persisted_state: BootState,
+    },
+    /// Safely declined kexec -> fall through to stock Mazda Connect.
+    FallthroughToStock {
+        reason: FallthroughReason,
+    },
+}
+
+/// Evaluate the full chainload policy without mutating `cmu-boot.state`, remounting
+/// storage, or invoking `SYS_init_module`.
+pub fn dry_run(
+    boot_dir: &Path,
+    manifest_path: &Path,
+    platform: &mut dyn ChainloadPlatform,
+) -> DryRunOutcome {
+    let manifest = match BootManifest::from_file(manifest_path) {
+        Ok(m) => m,
+        Err(e) => {
+            return DryRunOutcome::WouldFallthrough {
+                reason: FallthroughReason::Manifest(e),
+                manifest: None,
+            };
+        }
+    };
+
+    if let Some(reason) = check_safety_interlocks(&manifest, platform) {
+        return DryRunOutcome::WouldFallthrough {
+            reason,
+            manifest: Some(Box::new(manifest)),
+        };
+    }
+
+    let existing_state = match state::load_state(boot_dir) {
+        Ok(st) => st,
+        Err(e) => {
+            return DryRunOutcome::WouldFallthrough {
+                reason: map_state_error(e),
+                manifest: Some(Box::new(manifest)),
+            };
+        }
+    };
+
+    let plan = match state::plan_next_attempt(existing_state.as_ref(), &manifest) {
+        Ok(p) => p,
+        Err(e) => {
+            return DryRunOutcome::WouldFallthrough {
+                reason: map_state_error(e),
+                manifest: Some(Box::new(manifest)),
+            };
+        }
+    };
+
+    let report = match verify::verify_all_streaming(boot_dir, &manifest) {
+        Ok(r) => r,
+        Err(e) => {
+            return DryRunOutcome::WouldFallthrough {
+                reason: FallthroughReason::Integrity(e),
+                manifest: Some(Box::new(manifest)),
+            };
+        }
+    };
+
+    DryRunOutcome::WouldChainload {
+        manifest: Box::new(manifest),
+        report,
+        existing_state,
+        planned_state: plan.next_state,
+        reset_for_new_manifest: plan.reset_for_new_manifest,
+    }
+}
+
+/// Execute the complete zero-brick chainload contract.
+pub fn execute_boot(
+    boot_dir: &Path,
+    manifest_path: &Path,
+    module_params: &str,
+    platform: &mut dyn ChainloadPlatform,
+) -> BootOutcome {
+    // 1. Parse & strictly validate manifest.
+    let manifest = match BootManifest::from_file(manifest_path) {
+        Ok(m) => m,
+        Err(e) => {
+            return BootOutcome::FallthroughToStock {
+                reason: FallthroughReason::Manifest(e),
+            };
+        }
+    };
+
+    // 2. Check Reverse GPIO (FMVSS 111) & Escape Hatch BEFORE burning an attempt or hashing.
+    if let Some(reason) = check_safety_interlocks(&manifest, platform) {
+        return BootOutcome::FallthroughToStock { reason };
+    }
+
+    // 3. Check persisted anti-bootloop attempt budget (fail closed if exhausted or corrupt).
+    let existing_state = match state::load_state(boot_dir) {
+        Ok(st) => st,
+        Err(e) => {
+            return BootOutcome::FallthroughToStock {
+                reason: map_state_error(e),
+            };
+        }
+    };
+    let plan = match state::plan_next_attempt(existing_state.as_ref(), &manifest) {
+        Ok(p) => p,
+        Err(e) => {
+            return BootOutcome::FallthroughToStock {
+                reason: map_state_error(e),
+            };
+        }
+    };
+
+    // 4. Verify SHA-256 of all 4 payloads (zero-TOCTOU for kexec_module, streaming for rest).
+    let (report, module_bytes) = match verify::verify_and_load_kexec(boot_dir, &manifest) {
+        Ok(v) => v,
+        Err(e) => {
+            return BootOutcome::FallthroughToStock {
+                reason: FallthroughReason::Integrity(e),
+            };
+        }
+    };
+
+    // 5. ATOMIC COMMIT POINT: decrement & fsync (file + parent dir) BEFORE quiesce & kexec!
+    if let Err(e) = state::save_state_atomic(boot_dir, &plan.next_state) {
+        return BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::StatePersistFailed(e.to_string()),
+        };
+    }
+
+    // 6. Clean storage quiesce: sync() + remount /tmp/mnt/data_persist RO.
+    if let Err(e) = platform.quiesce_storage() {
+        return BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::StorageQuiesceFailed(e.to_string()),
+        };
+    }
+
+    // 7. Invoke SYS_init_module(oc_kexec.ko) with exact verified module bytes.
+    let module_path = payload_path(&report, PayloadKind::KexecModule);
+    let kernel_path = payload_path(&report, PayloadKind::Kernel);
+    let dtb_path = payload_path(&report, PayloadKind::Dtb);
+    let initramfs_path = payload_path(&report, PayloadKind::Initramfs);
+
+    let req = KexecRequest {
+        module_bytes: &module_bytes,
+        module_path,
+        kernel_path,
+        dtb_path,
+        initramfs_path,
+        cmdline: manifest.cmdline.as_deref(),
+        module_params,
+    };
+
+    if let Err(e) = platform.kexec_load_module(&req) {
+        return BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::KexecFailed(e.to_string()),
+        };
+    }
+
+    BootOutcome::Chainloaded {
+        manifest: Box::new(manifest),
+        report,
+        persisted_state: plan.next_state,
+    }
+}
+
+fn check_safety_interlocks(
+    manifest: &BootManifest,
+    platform: &mut dyn ChainloadPlatform,
+) -> Option<FallthroughReason> {
+    if manifest.safety.defer_on_reverse {
+        match platform.is_reverse_engaged() {
+            Ok(true) => return Some(FallthroughReason::ReverseEngaged),
+            Ok(false) => {}
+            Err(e) => return Some(FallthroughReason::ReverseProbeFailed(e.to_string())),
+        }
+    }
+
+    if manifest.safety.escape_hatch != EscapeHatch::None {
+        match platform.is_escape_hatch_triggered(manifest.safety.escape_hatch) {
+            Ok(true) => {
+                return Some(FallthroughReason::EscapeHatchTriggered(
+                    manifest.safety.escape_hatch,
+                ));
+            }
+            Ok(false) => {}
+            Err(e) => return Some(FallthroughReason::EscapeProbeFailed(e.to_string())),
+        }
+    }
+
+    None
+}
+
+fn map_state_error(err: StateError) -> FallthroughReason {
+    match err {
+        StateError::Exhausted {
+            max_attempts,
+            boot_count,
+        } => FallthroughReason::AttemptsExhausted {
+            max_attempts,
+            boot_count,
+        },
+        StateError::Corrupt { path, reason } => {
+            FallthroughReason::CorruptState(format!("{}: {reason}", path.display()))
+        }
+        StateError::Io { path, source } => {
+            FallthroughReason::CorruptState(format!("{}: {source}", path.display()))
+        }
+    }
+}
+
+fn payload_path(report: &VerificationReport, kind: PayloadKind) -> &Path {
+    report
+        .payloads
+        .iter()
+        .find(|p| p.kind == kind)
+        .expect("VerificationReport always includes all 4 payloads")
+        .resolved_path
+        .as_path()
+}

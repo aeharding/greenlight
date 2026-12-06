@@ -9,6 +9,7 @@ members = [
     "crates/greenlight-carplay",
     "crates/greenlight-recorder",
     "crates/greenlight-daemon",
+    "crates/greenlight-boot",
 ]
 
 [workspace.package]

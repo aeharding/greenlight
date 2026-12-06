@@ -1,0 +1,35 @@
+//! `greenlight-boot` v1 — Generic Zero-Brick SD-Card Chainloader for Mazda Connect Gen-1 CMUs.
+//!
+//! Implements the full `docs/boot-spec.md` v1 specification:
+//! - Strict `cmu-boot.toml` schema v1 parser & path-traversal validator (`manifest`)
+//! - Streaming FIPS 180-4 SHA-256 verifier with symlink/containment checks (`sha256`, `verify`)
+//! - Crash-safe anti-bootloop attempt counter (`state`) + healthy `settle` API
+//! - Testable hardware/OS safety interlock boundary (`platform`) for Reverse GPIO (FMVSS 111),
+//!   `hold-back` escape hatch, storage quiesce (`sync()` + `MS_REMOUNT | MS_RDONLY`), and
+//!   `SYS_init_module(oc_kexec.ko)` compatible with stock Mazda Linux 3.0.35 ARMv7
+//! - Chainload orchestrator (`engine`) and FAT32 `CMUBOOT` SD-card packer (`pack`)
+
+pub mod engine;
+pub mod manifest;
+pub mod pack;
+pub mod platform;
+pub mod sha256;
+pub mod state;
+pub mod verify;
+
+pub use engine::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
+pub use manifest::{
+    BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, MANIFEST_SCHEMA_V1, ManifestError,
+    PayloadKind, SafeRelPath, SafetyPolicy, Sha256Manifest,
+};
+pub use pack::{DiscoveredArtifacts, PackError, PackOptions, PackResult, discover_artifacts, pack_boot_dir};
+pub use platform::{ChainloadPlatform, KexecRequest, MockPlatform, PlatformConfig, PlatformError, PlatformEvent};
+pub use sha256::{Digest, DigestParseError, Sha256};
+pub use state::{
+    AttemptPlan, BootState, BootStatus, DEFAULT_STATE_FILENAME, StateError, load_state,
+    plan_next_attempt, save_state_atomic, settle_boot, state_file_path,
+};
+pub use verify::{
+    MAX_KEXEC_MODULE_BYTES, VerificationReport, VerifiedPayload, VerifyError,
+    resolve_contained_file, verify_all_streaming, verify_and_load_kexec,
+};
