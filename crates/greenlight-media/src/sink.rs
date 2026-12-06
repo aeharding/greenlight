@@ -1,0 +1,420 @@
+//! Testable 48 kHz Stereo ALSA Audio Output Sink Trait, `aplay` Pipe Sink & Mock Sink.
+//!
+//! Safety & Embedded CMU Invariants:
+//! - Strictly validates ALSA device names (no leading `-` or shell metacharacters, `<= 64`
+//!   ASCII chars) to prevent `aplay` argument injection.
+//! - Uses direct `Command::args` (never invokes a shell).
+//! - Cleanly closes stdin and reaps child processes in `flush()`, `close()`, and `Drop` so
+//!   zero zombie `aplay` processes can accumulate across track switches or USB hot-unmounts.
+//! - `MockAudioSink` provides bounded sample capture + fault injection for deterministic testing.
+
+use crate::pcm::{TARGET_CHANNELS, TARGET_SAMPLE_RATE_HZ};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+
+/// Hard cap on ALSA device identifier length.
+pub const MAX_ALSA_DEVICE_LEN: usize = 64;
+/// Default bounded capture ring size in [`MockAudioSink`] (2 seconds @ 48 kHz stereo = 192k samples).
+pub const DEFAULT_MOCK_CAPTURE_CAPACITY: usize = 48_000 * 2 * 2;
+
+/// Output PCM stream sink abstraction (48 kHz stereo signed 16-bit LE).
+pub trait AudioOutSink: Send {
+    fn open(&mut self, sample_rate_hz: u32, channels: u8) -> io::Result<()>;
+    /// Write interleaved stereo `i16` samples, returning the number of stereo frames written.
+    fn write_interleaved_i16(&mut self, samples: &[i16]) -> io::Result<usize>;
+    fn pause(&mut self) -> io::Result<()>;
+    fn flush(&mut self) -> io::Result<()>;
+    fn close(&mut self) -> io::Result<()>;
+    fn is_open(&self) -> bool;
+}
+
+/// Configuration for [`AlsaPipeSink`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlsaConfig {
+    pub device: String,
+    pub period_time_us: u32,
+    pub buffer_time_us: u32,
+}
+
+impl Default for AlsaConfig {
+    fn default() -> Self {
+        Self::mazda_tlv320()
+    }
+}
+
+impl AlsaConfig {
+    /// Default Mazda Gen-1 TLV320AIC3106 direct hardware PCM device (`hw:0,0`) matching
+    /// Greenlight OS's 48 kHz S16_LE stereo pipeline.
+    pub fn mazda_tlv320() -> Self {
+        Self {
+            device: "hw:0,0".into(),
+            period_time_us: 20_000,
+            buffer_time_us: 120_000,
+        }
+    }
+
+    pub fn new(device: impl Into<String>) -> Self {
+        Self {
+            device: device.into(),
+            ..Self::mazda_tlv320()
+        }
+    }
+
+    /// Validate ALSA device identifier against argument injection and illegal characters.
+    pub fn validate_device(device: &str) -> io::Result<()> {
+        if device.is_empty() || device.len() > MAX_ALSA_DEVICE_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ALSA device name must be 1..=64 ASCII characters",
+            ));
+        }
+        if device.starts_with('-') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ALSA device name must not start with '-'",
+            ));
+        }
+        let valid = device.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b':' | b',' | b'_' | b'.' | b'=' | b'-')
+        });
+        if !valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ALSA device name contains disallowed characters",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Production ALSA raw PCM pipe sink streaming 48 kHz S16_LE stereo into `aplay`.
+pub struct AlsaPipeSink {
+    config: AlsaConfig,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    byte_buf: Vec<u8>,
+}
+
+impl AlsaPipeSink {
+    pub fn new(config: AlsaConfig) -> io::Result<Self> {
+        AlsaConfig::validate_device(&config.device)?;
+        Ok(Self {
+            config,
+            child: None,
+            stdin: None,
+            byte_buf: Vec::with_capacity(960 * 4),
+        })
+    }
+
+    pub fn config(&self) -> &AlsaConfig {
+        &self.config
+    }
+
+    fn terminate_child(&mut self, force_kill: bool) {
+        // Close stdin first so `aplay` sees EOF immediately.
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            if force_kill {
+                let _ = child.kill();
+            } else if child.try_wait().ok().flatten().is_none() {
+                // Avoid hanging shutdown/pause if ALSA driver is stalled.
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+
+    fn spawn_aplay(&self, sample_rate_hz: u32, channels: u8) -> io::Result<Child> {
+        let rate_str = sample_rate_hz.to_string();
+        let ch_str = channels.to_string();
+        let period_str = self.config.period_time_us.clamp(5_000, 200_000).to_string();
+        let buffer_str = self.config.buffer_time_us.clamp(20_000, 500_000).to_string();
+
+        let args = [
+            "-q",
+            "-D",
+            self.config.device.as_str(),
+            "-t",
+            "raw",
+            "-f",
+            "S16_LE",
+            "-c",
+            ch_str.as_str(),
+            "-r",
+            rate_str.as_str(),
+            "--period-time",
+            period_str.as_str(),
+            "--buffer-time",
+            buffer_str.as_str(),
+        ];
+
+        Command::new("/usr/bin/aplay")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .or_else(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    Command::new("aplay")
+                        .args(args)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                } else {
+                    Err(err)
+                }
+            })
+    }
+}
+
+impl AudioOutSink for AlsaPipeSink {
+    fn open(&mut self, sample_rate_hz: u32, channels: u8) -> io::Result<()> {
+        AlsaConfig::validate_device(&self.config.device)?;
+        if sample_rate_hz != TARGET_SAMPLE_RATE_HZ || channels != TARGET_CHANNELS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "AlsaPipeSink requires {TARGET_SAMPLE_RATE_HZ} Hz / {TARGET_CHANNELS} ch, got {sample_rate_hz} Hz / {channels} ch"
+                ),
+            ));
+        }
+        self.terminate_child(true);
+        let mut child = self.spawn_aplay(sample_rate_hz, channels)?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            io::Error::other("aplay stdin pipe unavailable")
+        })?;
+        self.child = Some(child);
+        self.stdin = Some(stdin);
+        Ok(())
+    }
+
+    fn write_interleaved_i16(&mut self, samples: &[i16]) -> io::Result<usize> {
+        if !samples.len().is_multiple_of(2) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "interleaved stereo PCM slice must have an even number of samples",
+            ));
+        }
+        let Some(ref mut stdin) = self.stdin else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "AlsaPipeSink is not open",
+            ));
+        };
+
+        // Stream in bounded chunks (<= 4,096 samples = 8 KiB) so byte_buf stays tiny on 1 GiB CMU.
+        for chunk in samples.chunks(4_096) {
+            self.byte_buf.clear();
+            for &s in chunk {
+                self.byte_buf.extend_from_slice(&s.to_le_bytes());
+            }
+            if let Err(err) = stdin.write_all(&self.byte_buf) {
+                self.terminate_child(true);
+                return Err(err);
+            }
+        }
+        Ok(samples.len() / 2)
+    }
+
+    fn pause(&mut self) -> io::Result<()> {
+        // Release the hardware ALSA device promptly when paused so CarPlay/Nav/BT never stall.
+        self.terminate_child(true);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.terminate_child(true);
+        Ok(())
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        self.terminate_child(false);
+        Ok(())
+    }
+
+    fn is_open(&self) -> bool {
+        self.stdin.is_some()
+    }
+}
+
+impl Drop for AlsaPipeSink {
+    fn drop(&mut self) {
+        self.terminate_child(true);
+    }
+}
+
+/// Deterministic, in-memory ALSA sink double with bounded capture ring and fault injection.
+#[derive(Debug)]
+pub struct MockAudioSink {
+    is_open: bool,
+    sample_rate_hz: u32,
+    channels: u8,
+    open_count: usize,
+    pause_count: usize,
+    flush_count: usize,
+    close_count: usize,
+    total_frames_written: u64,
+    peak_abs_sample: u16,
+    capture_capacity: usize,
+    captured: VecDeque<i16>,
+    inject_open_error: Option<io::ErrorKind>,
+    inject_write_error: Option<io::ErrorKind>,
+}
+
+impl Default for MockAudioSink {
+    fn default() -> Self {
+        Self::new(DEFAULT_MOCK_CAPTURE_CAPACITY)
+    }
+}
+
+impl MockAudioSink {
+    pub fn new(capture_capacity: usize) -> Self {
+        Self {
+            is_open: false,
+            sample_rate_hz: 0,
+            channels: 0,
+            open_count: 0,
+            pause_count: 0,
+            flush_count: 0,
+            close_count: 0,
+            total_frames_written: 0,
+            peak_abs_sample: 0,
+            capture_capacity,
+            captured: VecDeque::new(),
+            inject_open_error: None,
+            inject_write_error: None,
+        }
+    }
+
+    pub fn inject_next_open_error(&mut self, kind: io::ErrorKind) {
+        self.inject_open_error = Some(kind);
+    }
+
+    pub fn inject_next_write_error(&mut self, kind: io::ErrorKind) {
+        self.inject_write_error = Some(kind);
+    }
+
+    pub fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
+    pub fn channels(&self) -> u8 {
+        self.channels
+    }
+
+    pub fn open_count(&self) -> usize {
+        self.open_count
+    }
+
+    pub fn pause_count(&self) -> usize {
+        self.pause_count
+    }
+
+    pub fn flush_count(&self) -> usize {
+        self.flush_count
+    }
+
+    pub fn close_count(&self) -> usize {
+        self.close_count
+    }
+
+    pub fn total_frames_written(&self) -> u64 {
+        self.total_frames_written
+    }
+
+    pub fn peak_abs_sample(&self) -> u16 {
+        self.peak_abs_sample
+    }
+
+    pub fn captured_samples(&self) -> &VecDeque<i16> {
+        &self.captured
+    }
+
+    pub fn clear_captured(&mut self) {
+        self.captured.clear();
+        self.peak_abs_sample = 0;
+    }
+}
+
+impl AudioOutSink for MockAudioSink {
+    fn open(&mut self, sample_rate_hz: u32, channels: u8) -> io::Result<()> {
+        if let Some(kind) = self.inject_open_error.take() {
+            return Err(io::Error::new(kind, "injected mock sink open error"));
+        }
+        if sample_rate_hz != TARGET_SAMPLE_RATE_HZ || channels != TARGET_CHANNELS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MockAudioSink requires 48 kHz stereo",
+            ));
+        }
+        self.is_open = true;
+        self.sample_rate_hz = sample_rate_hz;
+        self.channels = channels;
+        self.open_count += 1;
+        Ok(())
+    }
+
+    fn write_interleaved_i16(&mut self, samples: &[i16]) -> io::Result<usize> {
+        if !self.is_open {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "MockAudioSink is not open",
+            ));
+        }
+        if !samples.len().is_multiple_of(2) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "odd sample count for stereo stream",
+            ));
+        }
+        if let Some(kind) = self.inject_write_error.take() {
+            self.is_open = false;
+            return Err(io::Error::new(kind, "injected mock sink write error"));
+        }
+
+        for &s in samples {
+            let abs = s.unsigned_abs();
+            if abs > self.peak_abs_sample {
+                self.peak_abs_sample = abs;
+            }
+            if self.capture_capacity > 0 {
+                if self.captured.len() == self.capture_capacity {
+                    self.captured.pop_front();
+                }
+                self.captured.push_back(s);
+            }
+        }
+
+        let frames = samples.len() / 2;
+        self.total_frames_written += frames as u64;
+        Ok(frames)
+    }
+
+    fn pause(&mut self) -> io::Result<()> {
+        self.is_open = false;
+        self.pause_count += 1;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_count += 1;
+        Ok(())
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        self.is_open = false;
+        self.close_count += 1;
+        Ok(())
+    }
+
+    fn is_open(&self) -> bool {
+        self.is_open
+    }
+}
