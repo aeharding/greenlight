@@ -963,7 +963,8 @@ impl MockCarPlayReceiver {
         Ok(count)
     }
 
-    /// Cleanly disconnect Continuity + VPU sockets (emits `SessionState { connected: false }`).
+    /// Cleanly disconnect Continuity + VPU sockets (emits `SessionState { connected: false }`
+    /// and closes VPU stream cleanly so no frozen stale H.264 frame remains on screen).
     #[cfg(unix)]
     pub fn disconnect(&mut self, ts_ms: u64) {
         if self.connected {
@@ -976,6 +977,22 @@ impl MockCarPlayReceiver {
                     wireless: self.wireless,
                 },
             );
+        }
+        self.close_sockets_and_reset_local_state();
+    }
+
+    /// Simulate an abrupt mid-drive receiver crash (closes Continuity + VPU sockets immediately
+    /// WITHOUT sending `SessionState { connected: false }`) to test crash-restart idempotency.
+    #[cfg(unix)]
+    pub fn simulate_abrupt_crash(&mut self) {
+        self.connected = false;
+        self.close_sockets_and_reset_local_state();
+    }
+
+    #[cfg(unix)]
+    fn close_sockets_and_reset_local_state(&mut self) {
+        if let Some(ref vpu) = self.vpu_stream {
+            let _ = vpu.shutdown(std::net::Shutdown::Both);
         }
         self.continuity_conn = None;
         self.vpu_stream = None;
@@ -1017,6 +1034,7 @@ pub struct ConformanceHost {
     pub redundant_mode_echoes: u32,
     pub sent_commands: VecDeque<ContinuityCommand>,
     pub received_events: VecDeque<ContinuityEvent>,
+    oem_icons_config: Option<(String, Vec<OemIconDescriptor>)>,
     last_remote_screen_owner: Option<Entity>,
     carplay_focus_grace_until_ms: Option<u64>,
 }
@@ -1066,9 +1084,16 @@ impl ConformanceHost {
             redundant_mode_echoes: 0,
             sent_commands: VecDeque::new(),
             received_events: VecDeque::new(),
+            oem_icons_config: None,
             last_remote_screen_owner: None,
             carplay_focus_grace_until_ms: None,
         })
+    }
+
+    /// Configure `OemIconSet` metadata advertised automatically on every receiver `Hello`
+    /// (including mid-drive crash-restarts, mirroring `subsystems.rs:1501-1503`).
+    pub fn set_oem_icons(&mut self, label: impl Into<String>, icons: Vec<OemIconDescriptor>) {
+        self.oem_icons_config = Some((label.into(), icons));
     }
 
     pub fn continuity_sock_path(&self) -> &Path {
@@ -1244,6 +1269,9 @@ impl ConformanceHost {
                 self.continuity_hid_peer = true;
                 let cmd = self.night_sync.on_carplay_connected();
                 self.send_command(now_ms, cmd)?;
+                if let Some((label, icons)) = self.oem_icons_config.clone() {
+                    self.send_command(now_ms, ContinuityCommand::SetOemIcons { label, icons })?;
+                }
             }
             ContinuityEvent::SessionState { connected, .. } => {
                 if *connected {

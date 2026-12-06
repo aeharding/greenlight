@@ -503,18 +503,65 @@ fn abi_05_bounded_frames_fail_closed_continuity_vpu_and_legacy_hid() {
 }
 
 #[test]
-fn abi_06_clean_disconnect_and_immediate_reconnect_without_host_restart() {
+fn abi_06_walk_away_vpu_close_and_mid_drive_crash_restart_idempotency() {
     let tmp = TempSocketDir::new("reconnect");
     let mut host = ConformanceHost::bind_in_dir(tmp.path(), true).unwrap();
+    host.set_oem_icons(
+        "Greenlight",
+        vec![
+            OemIconDescriptor {
+                width_px: 120,
+                height_px: 120,
+                prerendered: true,
+                byte_len: 1024,
+                path: Some("/usr/share/greenlight/assets/return-120.png".into()),
+            },
+            OemIconDescriptor {
+                width_px: 180,
+                height_px: 180,
+                prerendered: true,
+                byte_len: 2048,
+                path: Some("/usr/share/greenlight/assets/return-180.png".into()),
+            },
+        ],
+    );
 
-    // Session 1: connect, stream, start call, then disconnect cleanly.
+    // 1. Walk-away / graceful disconnect hygiene:
+    //    SessionState(connected=true, device_name=Some) -> SessionState(connected=false) + VPU EOF
+    //    (verifies no frozen stale last H.264 frame can linger on screen).
     let mut rx1 = MockCarPlayReceiver::new("cleanroom-rx-v1");
-    complete_handshake_and_connect(&mut host, &mut rx1, "Phone One");
+    let hid1 = rx1
+        .connect(host.continuity_sock_path(), host.vpu_sock_path())
+        .unwrap();
+    host.set_hid_udp_target(hid1);
+    host.accept_receiver().unwrap();
+
+    rx1.send_hello(100).unwrap();
+    let _ = host.recv_and_reconcile_event(100).unwrap().unwrap();
+    assert!(rx1.pump_one_command(105).unwrap()); // SetNightMode(true)
+    assert!(rx1.pump_one_command(108).unwrap()); // SetOemIcons
+    assert_eq!(rx1.oem_icons.as_ref().unwrap().1.len(), 2);
+    let _ = host.recv_and_reconcile_event(110).unwrap().unwrap(); // NightModeAck(true)
+
+    rx1.connect_phone(200, "Phone One").unwrap();
+    let sess_up = host.recv_and_reconcile_event(200).unwrap().unwrap();
+    assert!(matches!(
+        sess_up,
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some(ref name),
+            wireless: true,
+        } if name == "Phone One"
+    ));
+    let _ = host.recv_and_reconcile_event(205).unwrap().unwrap(); // ModesChanged(Controller)
+    assert!(contains_sps_pps_idr(&host.recv_vpu_frame().unwrap().unwrap()));
+    assert!(rx1.pump_one_command(210).unwrap()); // RequestKeyframe
+    assert!(contains_sps_pps_idr(&host.recv_vpu_frame().unwrap().unwrap()));
     rx1.simulate_phone_call(300, true).unwrap();
-    let _ = host.recv_and_reconcile_event(300).unwrap();
+    let _ = host.recv_and_reconcile_event(300).unwrap().unwrap();
     assert!(host.showing_carplay);
 
-    // Clean disconnect: SessionState(false) followed by EOF resets host state completely.
+    // Walk-away disconnect: SessionState(false) + VPU stream EOF + Continuity EOF.
     rx1.disconnect(400);
     let disc = host.recv_and_reconcile_event(400).unwrap().unwrap();
     assert!(matches!(
@@ -524,31 +571,74 @@ fn abi_06_clean_disconnect_and_immediate_reconnect_without_host_restart() {
             ..
         }
     ));
-    assert_eq!(host.recv_and_reconcile_event(410).unwrap(), None); // EOF
+    assert_eq!(
+        host.recv_vpu_frame().unwrap(),
+        None,
+        "walk-away disconnect MUST close VPU stream (EOF) so no frozen frame remains"
+    );
+    assert_eq!(host.recv_and_reconcile_event(410).unwrap(), None); // Continuity EOF
     assert!(!host.modes.carplay_connected());
     assert!(!host.showing_carplay);
     assert!(!host.continuity_hid_peer);
     assert_eq!(host.modes.phone_call_owner(), None);
 
-    // Session 2: new receiver instance reconnects to the SAME host sockets!
-    let mut rx2 = MockCarPlayReceiver::new("cleanroom-rx-v2");
+    // 2. Mid-drive crash-restart idempotency:
+    //    rx2 connects, streams mid-drive, then CRASHES abruptly (NO SessionState(false)!).
+    let mut rx2 = MockCarPlayReceiver::new("cleanroom-rx-v2-crash");
     let hid2 = rx2
         .connect(host.continuity_sock_path(), host.vpu_sock_path())
         .unwrap();
     host.set_hid_udp_target(hid2);
     host.accept_receiver().unwrap();
-
     rx2.send_hello(1_000).unwrap();
-    let _ = host.recv_and_reconcile_event(1_000).unwrap();
-    assert!(rx2.pump_one_command(1_005).unwrap());
-    let ack = host.recv_and_reconcile_event(1_010).unwrap().unwrap();
+    let _ = host.recv_and_reconcile_event(1_000).unwrap().unwrap();
+    assert!(rx2.pump_one_command(1_005).unwrap()); // SetNightMode(true)
+    assert!(rx2.pump_one_command(1_008).unwrap()); // SetOemIcons
+    let _ = host.recv_and_reconcile_event(1_010).unwrap().unwrap();
+    rx2.connect_phone(1_100, "Phone Two").unwrap();
+    let _ = host.recv_and_reconcile_event(1_100).unwrap().unwrap();
+    let _ = host.recv_and_reconcile_event(1_105).unwrap().unwrap();
+    let _ = host.recv_vpu_frame().unwrap().unwrap();
+    assert!(rx2.pump_one_command(1_110).unwrap());
+    let _ = host.recv_vpu_frame().unwrap().unwrap();
+    assert!(host.showing_carplay);
+
+    // Abrupt crash (zero SessionState(false)) -> VPU EOF + Continuity EOF cleanly reset host!
+    rx2.simulate_abrupt_crash();
+    assert_eq!(
+        host.recv_vpu_frame().unwrap(),
+        None,
+        "abrupt receiver crash MUST close VPU stream cleanly"
+    );
+    assert_eq!(host.recv_and_reconcile_event(1_200).unwrap(), None);
+    assert!(!host.modes.carplay_connected());
+    assert!(!host.showing_carplay);
+    assert!(!host.continuity_hid_peer);
+
+    // 3. Supervised restart (rx3) re-attaches to the SAME sockets without restarting host,
+    //    and automatically re-syncs BOTH current SetNightMode AND OemIconSet!
+    let mut rx3 = MockCarPlayReceiver::new("cleanroom-rx-v3-restarted");
+    let hid3 = rx3
+        .connect(host.continuity_sock_path(), host.vpu_sock_path())
+        .unwrap();
+    host.set_hid_udp_target(hid3);
+    host.accept_receiver().unwrap();
+
+    rx3.send_hello(2_000).unwrap();
+    let _ = host.recv_and_reconcile_event(2_000).unwrap().unwrap();
+    assert!(rx3.pump_one_command(2_005).unwrap()); // Re-synced SetNightMode(true)
+    assert!(rx3.pump_one_command(2_008).unwrap()); // Re-synced SetOemIcons (OemIconSet)
+    assert_eq!(rx3.oem_icons.as_ref().unwrap().0, "Greenlight");
+    assert_eq!(rx3.oem_icons.as_ref().unwrap().1.len(), 2);
+    let ack = host.recv_and_reconcile_event(2_010).unwrap().unwrap();
     assert_eq!(ack, ContinuityEvent::NightModeAck { enabled: true });
 
-    rx2.connect_phone(1_100, "Phone Two").unwrap();
-    let _ = host.recv_and_reconcile_event(1_100).unwrap();
-    let _ = host.recv_and_reconcile_event(1_105).unwrap();
-    let frame2 = host.recv_vpu_frame().unwrap().unwrap();
-    assert!(contains_sps_pps_idr(&frame2));
+    rx3.connect_phone(2_100, "Phone Two").unwrap();
+    let _ = host.recv_and_reconcile_event(2_100).unwrap().unwrap();
+    let _ = host.recv_and_reconcile_event(2_105).unwrap().unwrap();
+    assert!(contains_sps_pps_idr(&host.recv_vpu_frame().unwrap().unwrap()));
+    assert!(rx3.pump_one_command(2_110).unwrap());
+    assert!(contains_sps_pps_idr(&host.recv_vpu_frame().unwrap().unwrap()));
     assert!(host.modes.carplay_connected());
     assert!(host.showing_carplay);
 }
@@ -623,4 +713,12 @@ fn abi_07_take_vs_borrow_audio_arbitration_and_iap2_location_and_oem_icons() {
     .unwrap();
     assert!(rx.pump_one_command(605).unwrap());
     assert_eq!(rx.location_fixes_received, 1);
+
+    // 4. In-car GNSS contract (#11/#26): synthetic bench GNSS MUST fail closed unless GREENLIGHT_BENCH_GPS=1!
+    assert!(!greenlight_carplay::bench_gps_enabled_from(None));
+    assert!(!greenlight_carplay::bench_gps_enabled_from(Some("")));
+    assert!(!greenlight_carplay::bench_gps_enabled_from(Some("0")));
+    assert!(!greenlight_carplay::bench_gps_enabled_from(Some("false")));
+    assert!(!greenlight_carplay::bench_gps_enabled_from(Some("true")));
+    assert!(greenlight_carplay::bench_gps_enabled_from(Some("1")));
 }
