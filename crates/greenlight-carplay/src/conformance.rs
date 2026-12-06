@@ -121,8 +121,8 @@ impl ReceiverEnvSpec {
                 self.gl_primary_input
             ));
         }
-        if self.gl_pass.len() < 8 {
-            return Err("GL_PASS must be at least 8 characters (WPA2-PSK)".into());
+        if !(8..=63).contains(&self.gl_pass.len()) {
+            return Err("GL_PASS must be 8..=63 characters (WPA2-PSK)".into());
         }
         Ok(())
     }

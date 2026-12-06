@@ -150,7 +150,7 @@ For sub-millisecond touch/knob latency (and backward compatibility with receiver
 
 ## 6. Mandatory Behavioral & Safety Invariants (Verified in CI)
 
-Every compliant `--carplay-rx-bin` implementation MUST satisfy all eight invariants below, verified automatically by `crates/greenlight-carplay/src/conformance.rs` and `crates/greenlight-carplay/tests/receiver_conformance.rs`:
+Every compliant `--carplay-rx-bin` implementation MUST satisfy all nine invariants below, verified automatically by `crates/greenlight-carplay/src/conformance.rs` and `crates/greenlight-carplay/tests/receiver_conformance.rs`:
 
 1. **Handshake & Night-Mode Sync:** Connect to `GL_CONTINUITY_SOCK`, emit `Hello`, handle immediate `SetNightMode { enabled }`, and reply `NightModeAck { enabled }`. Subsequent Day/Night transitions MUST track accurately with zero spurious echoes.
 2. **Take/Untake Focus Race Resistance (`1500 ms` Focus Grace):** When `greenlightd` focuses CarPlay (`ChangeModes(Take Screen=Controller)` + `RequestUi { url: "" }`), stale in-flight `ModesChanged { screen_permanent_owner: Accessory }` echoes arriving during the `1,500 ms` `CARPLAY_FOCUS_GRACE_MS` window MUST NOT bounce Kodo back to Home or trigger a 30 Hz Take/Untake oscillation loop. Once the receiver confirms `ModesChanged { screen_permanent_owner: Controller }`, the grace window clears immediately.

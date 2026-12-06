@@ -103,6 +103,10 @@ fn abi_01_handshake_night_mode_sync_dedup_and_env_contract() {
     bad_env.gl_primary_input = "joystick".into();
     assert!(bad_env.validate().is_err());
 
+    let mut long_psk = env_spec.clone();
+    long_psk.gl_pass = "a".repeat(64);
+    assert!(long_psk.validate().is_err(), "WPA2-PSK > 63 chars must fail");
+
     // 2. Live Unix Continuity handshake -> immediate SetNightMode -> NightModeAck.
     let tmp = TempSocketDir::new("night");
     let mut host = ConformanceHost::bind_in_dir(tmp.path(), true).unwrap();
