@@ -17,6 +17,7 @@
 //!   and Apple iAP2 `LocationInformation` binary framing + deterministic bench mock
 //!   GNSS feed to suppress indoor iOS `locationd` Wi-Fi scans.
 
+pub mod conformance;
 pub mod hid;
 pub mod ipc;
 pub mod location;
@@ -25,6 +26,16 @@ pub mod modes;
 #[cfg(test)]
 mod tests;
 
+pub use conformance::{
+    contains_sps_pps_idr, encode_vpu_frame, has_annex_b_start_code, read_vpu_frame,
+    synthetic_sps_pps_idr_frame, write_vpu_frame, LegacyHidDatagram, LegacyHidError,
+    MockCarPlayReceiver, ReceiverEnvSpec, SoftHomePulseRecord, VpuStreamError,
+    AC_HOME_PULSE_MIN_MS, CARPLAY_DISPLAY_HEIGHT, CARPLAY_DISPLAY_WIDTH, CARPLAY_FOCUS_GRACE_MS,
+    DEFAULT_VPU_STREAM_SOCK, MAX_LEGACY_HID_LINE_BYTES, MAX_VPU_FRAME_BYTES,
+    REQUIRED_RECEIVER_ENV_VARS, VIDEO_DISCONNECT_GRACE_MS,
+};
+#[cfg(unix)]
+pub use conformance::ConformanceHost;
 pub use hid::{
     validate_hid_descriptor_byte_aligned, ActiveInputSource, CommanderHidReport,
     CommanderKnobProfile, HidDescriptorError, HidInputMode, MixedInputFocusTracker,
@@ -55,7 +66,7 @@ pub use modes::{
     AppStateKind, BorrowEntry, BorrowReason, ButtonRouter, ButtonRouterConfig, CarPlayHidAction,
     CarPlayUiUrl, CommanderHomeMapping, Entity, FavoritesMapping, ModeArbitrator,
     ModeChangeRequest, ModeEffect, ModeStateSnapshot, ModeTransferType, NativeDestination,
-    ResourceConstraint, ResourceKind, RouteAction, SpeechMode, SpeechState,
+    ResourceConstraint, ResourceKind, ResourceTransfer, RouteAction, SpeechMode, SpeechState,
     DEFAULT_LONG_PRESS_MS, HID_CONSUMER_PAGE, HID_TELEPHONY_PAGE, HID_USAGE_AC_BACK,
     HID_USAGE_AC_HOME, HID_USAGE_DROP_CALL, HID_USAGE_HOOK_SWITCH, HID_USAGE_PLAY_PAUSE,
     HID_USAGE_SCAN_NEXT_TRACK, HID_USAGE_SCAN_PREV_TRACK, HID_USAGE_VOICE_COMMAND,
