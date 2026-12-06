@@ -15,10 +15,13 @@ greenlight-hal-mazda-gen1.workspace = true
 greenlight-compositor.workspace = true
 greenlight-kodo.workspace = true
 greenlight-carplay.workspace = true
+greenlight-aa.workspace = true
 greenlight-media.workspace = true
 greenlight-persist.workspace = true
 greenlight-recorder.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 greenlight-kodo = { workspace = true, features = ["drm-egl"] }

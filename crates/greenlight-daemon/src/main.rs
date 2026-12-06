@@ -8,6 +8,7 @@
 //!   zero-flood LVDS UART1 multi-touch + brightness, zero-copy CODA960 DMABUF YUV420 CarPlay
 //!   hardware overlay, and unconditional FMVSS 111 Backup Camera preemption.
 
+mod aa;
 mod health;
 mod kodo_host;
 mod media;

@@ -7,6 +7,7 @@
 //! - Unconditional FMVSS 111 Backup Camera preemption (1-ioctl overlay disable!)
 //! - Zero-flood LVDS UART1 Multi-Touch + Smart CarPlay HID coalescing
 
+use crate::aa::{AaRuntime, AaRuntimeConfig};
 use crate::display::DrmDisplay;
 use crate::health::DaemonHealthGate;
 use crate::input::{self, UiEvent};
@@ -37,9 +38,9 @@ use greenlight_compositor::ui::{
 };
 use greenlight_compositor::Canvas;
 use greenlight_hal::{
-    CameraEvent, CarCommand, CarEvent, CarKey, DisplayCommand, HalEnvelope, HudCommand,
-    HudManeuver, IgnitionState, InputEvent, PowerEvent, RotaryId, TouchPhase, TunerBand,
-    TunerCommand, VehicleEvent,
+    AudioCommand, AudioStream, CameraEvent, CarCommand, CarEvent, CarKey, DisplayCommand,
+    HalEnvelope, HudCommand, HudManeuver, IgnitionState, InputEvent, PowerEvent, ProjectionKind,
+    RotaryId, TouchPhase, TunerBand, TunerCommand, VehicleEvent,
 };
 use greenlight_hal_mazda_gen1::audio::{AmplifierProfile, ALSA_CARD_INDEX};
 use greenlight_hal_mazda_gen1::backlight::WakeTrigger;
@@ -1923,6 +1924,29 @@ fn run_kodo_gles_compositor_loop(
     let mut last_usb_rms_bits: Option<u32> = None;
     let ui_rec = FlightEmitter::new("daemon");
 
+    // Issue #15 / #31: Strictly opt-in Wireless Android Auto runtime (`--aa-enable` or `GREENLIGHT_AA_ENABLE=1`).
+    // Disabled by default for v1.0 CarPlay/Kodo daily driver (zero overhead when off).
+    let cli_args: Vec<String> = std::env::args().collect();
+    let aa_cfg = AaRuntimeConfig::from_env_and_args(&cli_args);
+    let mut aa_runtime: Option<AaRuntime> = if aa_cfg.enabled {
+        match AaRuntime::start(&aa_cfg) {
+            Ok(mut rt) => {
+                if init_rev {
+                    let _ = rt.coordinator_mut().on_reverse_changed(true);
+                }
+                Some(rt)
+            }
+            Err(e) => {
+                eprintln!("GREENLIGHT_AA_INIT_ERR: continuing without Android Auto ({e})");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut last_aa_connected = false;
+    let mut aa_touch_down = false;
+
     let mut last_frame = Instant::now();
     let mut fps_frames = 0u32;
     let mut fps_timer = Instant::now();
@@ -1964,6 +1988,15 @@ fn run_kodo_gles_compositor_loop(
         let mut rev_hw = ui_dual_rev.is_effective_reverse();
         if rev_hw != last_rev_hw {
             last_rev_hw = rev_hw;
+            if let Some(ref mut aa_rt) = aa_runtime {
+                let step = aa_rt.coordinator_mut().on_reverse_changed(rev_hw);
+                for cmd in step.hal_commands {
+                    emit_hal_command(now_ms, cmd);
+                }
+            }
+            if rev_hw {
+                aa_touch_down = false;
+            }
             subsys.on_reverse_changed(rev_hw, now_ms, &mut engine, now_s);
             ui_status.lock().unwrap().brightness = subsys.backlight_state().hardware_level;
             if rev_hw {
@@ -2017,17 +2050,45 @@ fn run_kodo_gles_compositor_loop(
             subsys.on_rs485_rds_bytes(&rds_chunk, &mut engine);
         }
 
-        // 3. Check CarPlay & Backup Camera liveness (P0-5: Continuity session decoupled from transient video pause)
+        // 3. Check CarPlay, optional Wireless Android Auto, & Backup Camera liveness
         let dmabuf_live = host.dmabuf_stream_live();
         let proj_hdr = proj_reader.as_ref().map(|r| r.header());
         let shm_carplay_live = proj_hdr
             .map(|h| h.magic == projection_shm::PROJECTION_MAGIC && h.active == 1 && h.frame_seq > 0)
             .unwrap_or(false);
         let video_live = dmabuf_live || shm_carplay_live;
-        if subsys.on_video_stream_live(video_live, now_ms, &mut engine, now_s) {
+        let aa_active_pre = aa_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.coordinator().is_android_auto_active());
+        if subsys.on_video_stream_live(video_live && !aa_active_pre, now_ms, &mut engine, now_s) {
             println!("GREENLIGHT_UI_AUTO_FOCUS_CARPLAY! (dmabuf={dmabuf_live})");
         }
         let carplay_live = subsys.modes.carplay_connected();
+        if let Some(ref mut aa_rt) = aa_runtime {
+            let sync_step = aa_rt.coordinator_mut().sync_connectivity(carplay_live);
+            for cmd in sync_step.hal_commands {
+                emit_hal_command(now_ms, cmd);
+            }
+            let aa_conn = aa_rt.coordinator().is_android_auto_connected();
+            if aa_conn && !last_aa_connected && !carplay_live && !rev_hw {
+                if aa_rt
+                    .coordinator_mut()
+                    .switch_to_projection(ProjectionKind::AndroidAuto)
+                    .is_ok()
+                {
+                    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
+                    println!("GREENLIGHT_UI_AUTO_FOCUS_ANDROID_AUTO!");
+                }
+            } else if carplay_live && aa_rt.coordinator().is_android_auto_active() {
+                let _ = aa_rt
+                    .coordinator_mut()
+                    .switch_to_projection(ProjectionKind::CarPlay);
+            }
+            last_aa_connected = aa_conn;
+        }
+        let mut aa_active = aa_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.coordinator().is_android_auto_active());
 
         let cam_hdr = cam_reader.as_ref().map(|r| r.header());
         let cam_live = cam_hdr
@@ -2067,7 +2128,8 @@ fn run_kodo_gles_compositor_loop(
         // 5. Synchronize CarPlay HID live gate BEFORE draining interactive events
         let mut in_live_carplay = !ui_dual_rev.is_effective_reverse()
             && engine.frame().screen == Screen::CarPlay
-            && carplay_live;
+            && carplay_live
+            && !aa_active;
         sync_carplay_hid_live(
             in_live_carplay && !subsys.is_display_sleeping_or_fading(),
             &ui_dual_rev,
@@ -2112,14 +2174,30 @@ fn run_kodo_gles_compositor_loop(
         }
 
         for ev in pending_events.drain(..) {
+            aa_active = aa_runtime
+                .as_ref()
+                .is_some_and(|rt| rt.coordinator().is_android_auto_active());
             in_live_carplay = !ui_dual_rev.is_effective_reverse()
                 && engine.frame().screen == Screen::CarPlay
-                && carplay_live;
+                && carplay_live
+                && !aa_active;
+            let in_live_aa = !ui_dual_rev.is_effective_reverse()
+                && engine.frame().screen == Screen::CarPlay
+                && aa_active
+                && !subsys.is_display_sleeping_or_fading();
             match ev {
                 UiEvent::CanIllumination {
                     night_mode,
                     dimmer_level,
                 } => {
+                    if let Some(ref mut aa_rt) = aa_runtime {
+                        aa_rt
+                            .coordinator_mut()
+                            .broadcast_vehicle_event(&VehicleEvent::IlluminationChanged {
+                                night_mode,
+                                dimmer_level,
+                            });
+                    }
                     subsys.on_illumination_changed(
                         night_mode,
                         dimmer_level,
@@ -2246,6 +2324,15 @@ fn run_kodo_gles_compositor_loop(
                     if next_rev != rev_hw {
                         rev_hw = next_rev;
                         last_rev_hw = rev_hw;
+                        if let Some(ref mut aa_rt) = aa_runtime {
+                            let step = aa_rt.coordinator_mut().on_reverse_changed(rev_hw);
+                            for cmd in step.hal_commands {
+                                emit_hal_command(now_ms, cmd);
+                            }
+                        }
+                        if rev_hw {
+                            aa_touch_down = false;
+                        }
                         subsys.on_reverse_changed(rev_hw, now_ms, &mut engine, now_s);
                         let eff_bl = subsys.backlight_state().hardware_level;
                         if eff_bl != last_ui_brightness {
@@ -2320,6 +2407,13 @@ fn run_kodo_gles_compositor_loop(
                                 emit_carplay_hid_report(hid_sock.as_ref(), &ui_rec, report);
                             }
                         }
+                    } else if in_live_aa {
+                        if let Some(ref mut aa_rt) = aa_runtime {
+                            let _ = aa_rt.coordinator_mut().route_input(&InputEvent::Rotary {
+                                id: RotaryId::Commander,
+                                delta: delta as i32,
+                            });
+                        }
                     } else {
                         engine.handle_input(KodoInput::CommanderRotate(delta), now_s);
                     }
@@ -2335,6 +2429,25 @@ fn run_kodo_gles_compositor_loop(
                         {
                             emit_carplay_hid_report(hid_sock.as_ref(), &ui_rec, report);
                         }
+                    } else if in_live_aa && key == CarKey::Home {
+                        let _ = subsys.on_wake_trigger(WakeTrigger::Commander, now_ms);
+                        if pressed {
+                            aa_touch_down = false;
+                            engine.handle_input(KodoInput::GoScreen(Screen::Home), now_s);
+                            if let Some(ref mut aa_rt) = aa_runtime {
+                                let step = aa_rt.coordinator_mut().switch_to_native();
+                                for cmd in step.hal_commands {
+                                    emit_hal_command(now_ms, cmd);
+                                }
+                            }
+                        }
+                    } else if in_live_aa {
+                        let _ = subsys.on_wake_trigger(WakeTrigger::Commander, now_ms);
+                        if let Some(ref mut aa_rt) = aa_runtime {
+                            let _ = aa_rt
+                                .coordinator_mut()
+                                .route_input(&InputEvent::Button { key, pressed });
+                        }
                     } else {
                         let _ = subsys.handle_button(key, pressed, now_ms, &mut engine, now_s);
                     }
@@ -2344,14 +2457,38 @@ fn run_kodo_gles_compositor_loop(
                     if subsys.on_touch_wake(down, now_ms) == InputWakeDisposition::ConsumedForWake {
                         display_sleeping.store(false, Ordering::Release);
                         native_touch_down = false;
+                        aa_touch_down = false;
                         continue;
                     }
                     if in_live_carplay {
                         native_touch_down = false;
+                        aa_touch_down = false;
                         input::send_carplay_hid(
                             hid_sock.as_ref(),
                             &format!("T {} {} {}", i32::from(down), x, y),
                         );
+                    } else if in_live_aa {
+                        native_touch_down = false;
+                        let phase = if down && !aa_touch_down {
+                            Some(TouchPhase::Down)
+                        } else if down {
+                            Some(TouchPhase::Move)
+                        } else if aa_touch_down {
+                            Some(TouchPhase::Up)
+                        } else {
+                            None
+                        };
+                        aa_touch_down = down;
+                        if let Some(phase) = phase
+                            && let Some(ref mut aa_rt) = aa_runtime
+                        {
+                            let _ = aa_rt.coordinator_mut().route_input(&InputEvent::Touch {
+                                slot: 0,
+                                x,
+                                y,
+                                phase,
+                            });
+                        }
                     } else {
                         let kind = if down && !native_touch_down {
                             Some(TouchEventKind::Down)
@@ -2506,6 +2643,43 @@ fn run_kodo_gles_compositor_loop(
         for cmd in audio_player.drain_hal_commands() {
             emit_hal_command(ts_ms, cmd);
         }
+        if let Some(ref mut aa_rt) = aa_runtime {
+            let screen_post = engine.frame().screen;
+            if screen_post != Screen::CarPlay && aa_rt.coordinator().is_android_auto_active() {
+                aa_touch_down = false;
+                let step = aa_rt.coordinator_mut().switch_to_native();
+                for cmd in step.hal_commands {
+                    emit_hal_command(ts_ms, cmd);
+                }
+            } else if screen_post == Screen::CarPlay
+                && !rev_hw
+                && !carplay_live
+                && aa_rt.coordinator().is_android_auto_connected()
+                && !aa_rt.coordinator().is_android_auto_active()
+                && let Ok(step) = aa_rt
+                    .coordinator_mut()
+                    .switch_to_projection(ProjectionKind::AndroidAuto)
+            {
+                for cmd in step.hal_commands {
+                    emit_hal_command(ts_ms, cmd);
+                }
+            }
+            let (aa_hal_cmds, _) = aa_rt.coordinator().poll_background_events();
+            for cmd in aa_hal_cmds {
+                if matches!(
+                    cmd,
+                    CarCommand::Audio(AudioCommand::RequestFocus {
+                        stream: AudioStream::Media
+                    })
+                ) {
+                    audio_player.yield_to_projection();
+                }
+                emit_hal_command(ts_ms, cmd);
+            }
+        }
+        let aa_active_now = aa_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.coordinator().is_android_auto_active());
         if let Ok(mut txq) = vip_tx_queue.lock() {
             while let Some(msg) = subsys.pop_vip_tx() {
                 if txq.len() < 32 {
@@ -2525,7 +2699,8 @@ fn run_kodo_gles_compositor_loop(
         }
         let now_live_cp = !ui_dual_rev.is_effective_reverse()
             && screen_now == Screen::CarPlay
-            && carplay_live;
+            && carplay_live
+            && !aa_active_now;
         display_sleeping.store(subsys.is_display_sleeping_or_fading(), Ordering::Release);
         sync_carplay_hid_live(
             now_live_cp && !subsys.is_display_sleeping_or_fading(),

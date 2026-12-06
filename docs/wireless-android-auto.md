@@ -154,23 +154,23 @@ Additional video invariants enforced by `AaVideoChannel`:
 
 ---
 
-## 7. Live Hardware Bring-Up Checklist (Next Step in `greenlight-daemon`)
+## 7. Daemon OS Glue Adapters & Live Hardware Bring-Up (`crates/greenlight-daemon/src/aa/`)
 
-`crates/greenlight-aa` intentionally stays decoupled from `greenlight-daemon` and `greenlight-hal-mazda-gen1`. Wiring live Wireless Android Auto on the Mazda Gen-1 bench CMU (`<CMU_IP>`) + Pixel 7a requires only four thin OS glue adapters in `greenlight-daemon`:
+`crates/greenlight-aa` stays cleanly decoupled from `greenlight-daemon` and `greenlight-hal-mazda-gen1`. All four thin OS glue adapters live inside `crates/greenlight-daemon/src/aa/` behind an explicit opt-in flag (`--aa-enable` or `GREENLIGHT_AA_ENABLE=1`; disabled by default for v1.0 so the CarPlay + Kodo path incurs zero overhead):
 
-1. **TLS Cipher Adapter:** Implement `AapCipher` using OpenSSL `BIO_s_mem()` (already present on the CMU image) or pure-Rust `rustls` with an AA-compatible head-unit certificate/key pair.
-2. **BlueZ RFCOMM SDP Listener:** Register SDP UUID `4de17a00-52cb-11e6-bdf4-0800200c9a66`, bind an `AF_BLUETOOTH` / `BTPROTO_RFCOMM` listener, and pipe bytes into `WppBootstrapSession::feed_rfcomm()` while executing `WppAction::ConfigureBtCoex { block_a2dp_avdtp, keep_hfp_alive }`.
-3. **TCP `:5277` Event Loop:** Accept connections on `192.168.100.1:5277`, call `configure_aap_tcp_stream()`, verify system clock (`check_system_clock_for_tls`), and drive `AaSession::feed_tcp()` + `flush_tcp_quickack_oneshot()`.
-4. **VPU & Switcher Wiring:** Pass `VpuPipeVideoSink::new(vpu_stdin)` to `AaSession`, register both the CarPlay `ProjectionProvider` and `AaSession` into `ProjectionSwitcher`, and apply each returned `PlaneSwapAction` to `greenlight-compositor` / DRM KMS.
+1. **TLS Cipher Adapter (`aa/tls.rs` — `OpenSslBioCipher`):** Dynamically loads OpenSSL 3.x (`libssl.so.3` / `libcrypto.so.3`, zero external Rust C-binding crates) via `BIO_s_mem()`, enforces TLS 1.2 (`0x0303`) with `SSL_OP_NO_COMPRESSION`, loads head-unit PEM cert chains and keys via `O_NOFOLLOW | O_NONBLOCK` (`<= 64 KiB`), checks key match, and volatile-zeroizes key buffers after load. Configure paths via `--aa-cert` / `--aa-key` (or `GREENLIGHT_AA_CERT` / `GREENLIGHT_AA_KEY`, defaulting to `/var/lib/greenlight/aa/hu-{cert,key}.pem`).
+2. **BlueZ RFCOMM SDP Listener & Coex (`aa/rfcomm.rs`):** Binds a Linux `AF_BLUETOOTH` / `BTPROTO_RFCOMM` non-blocking listener (default channel `8`, `GREENLIGHT_AA_RFCOMM_CHANNEL`), advertises SDP UUID `4de17a00-52cb-11e6-bdf4-0800200c9a66`, loads live per-car AP credentials (rejecting symlinks and legacy hardcoded passphrases), drives `WppBootstrapSession::feed_rfcomm()`, and executes `WppAction::ConfigureBtCoex` (selectively disconnecting A2DP profiles while preserving BT HFP eSCO calls).
+3. **TCP `:5277` Loop, VPU Stream & ALSA Sinks (`aa/transport.rs`):** Accepts connections on `192.168.100.1:5277` (`--aa-tcp-bind` / `GREENLIGHT_AA_TCP_BIND`), calls `configure_aap_tcp_stream()`, rejects pre-2020 wall clocks via `check_system_clock_for_tls()` before TLS, drives `AaSession::feed_tcp()` + `flush_tcp_quickack_oneshot()` + 3 s/10 s keepalive probes, streams H.264 Annex-B via `VpuStreamVideoSink` (`VpuPipeVideoSink` over `MSG_NOSIGNAL` `/run/greenlight/vpu-stream.sock` with automatic SPS/PPS re-injection on VPU restart), and routes PCM streams through bounded `AlsaAaAudioSink`.
+4. **Switcher & Supervisor Wiring (`aa/bridge.rs` + `supervisor.rs`):** `ProjectionCoordinator` registers `CarPlayProjectionAdapter` and `AaProjectionProxy` into `ProjectionSwitcher`, routing foreground Touch/Commander inputs, fanning out vehicle illumination events to both providers, releasing `/run/greenlight/vpu-stream.sock` when inactive, and enforcing unconditional `0 ms` FMVSS 111 Reverse preemption.
 
 ### Verification Suite
 
 ```bash
-# Host macOS / Linux tests + strict clippy
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+# Host macOS / Linux tests (incl. real OpenSSL 3.x TLS 1.2 loopback TCP -> VPU Unix socket E2E)
+cargo test --locked -p greenlight-aa -p greenlight-daemon --all-features
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
 # ARMv7 cross-compile check (Mazda Gen-1 i.MX6 target)
-cargo check --target armv7-unknown-linux-gnueabihf --workspace
-cargo clippy --target armv7-unknown-linux-gnueabihf --workspace --all-targets -- -D warnings
+cargo check --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features
+cargo clippy --locked --target armv7-unknown-linux-gnueabihf --workspace --all-targets --all-features -- -D warnings
 ```
