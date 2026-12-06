@@ -273,19 +273,22 @@ def get_needed(path):
     out = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-d", path], text=True, stderr=subprocess.DEVNULL)
     return [line.split("[")[1].split("]")[0] for line in out.splitlines() if "(NEEDED)" in line and "[" in line]
 
+root_real = os.path.realpath(root)
+
 def resolve_lib(name):
     for d in search_dirs:
         cand = os.path.join(d, name)
         if os.path.exists(cand) or os.path.islink(cand):
-            # Resolve symlink staying strictly inside root!
+            # Resolve symlink staying strictly confined inside root_real!
             cur = cand
-            for _ in range(10):
+            for _ in range(16):
                 if not os.path.islink(cur):
-                    break
+                    real_cur = os.path.realpath(cur)
+                    if real_cur == root_real or real_cur.startswith(root_real + os.sep):
+                        return cur if os.path.isfile(cur) else None
+                    return None
                 tgt = os.readlink(cur)
-                cur = os.path.join(root, tgt.lstrip("/")) if tgt.startswith("/") else os.path.normpath(os.path.join(os.path.dirname(cur), tgt))
-            if os.path.exists(cur):
-                return cur
+                cur = os.path.normpath(os.path.join(root, tgt.lstrip("/"))) if tgt.startswith("/") else os.path.normpath(os.path.join(os.path.dirname(cur), tgt))
     return None
 
 def get_verdef(path):

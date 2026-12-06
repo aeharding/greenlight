@@ -289,7 +289,7 @@ apt-get install -y -qq --no-install-recommends \
 
 echo "[2/4] Downloading Mesa ${MESA_VER} source tarball..."
 mkdir -p /tmp/mesa-src /tmp/mesa-build /tmp/mesa-install
-curl -fsSL "${MESA_TARBALL_URL}" -o /tmp/mesa.tar
+curl -fsSL --proto "=https,http" --proto-redir "=https,http" "${MESA_TARBALL_URL}" -o /tmp/mesa.tar
 if [ -n "${MESA_TARBALL_SHA256}" ]; then
   printf "%s  /tmp/mesa.tar\n" "${MESA_TARBALL_SHA256}" | sha256sum -c -
 fi
@@ -485,7 +485,7 @@ apt-get install -y -qq --no-install-recommends \
 
 echo "[2/4] Downloading Mesa ${MESA_VER} source tarball (${MESA_TARBALL_URL})..."
 mkdir -p /tmp/mesa-src /tmp/mesa-build /tmp/mesa-install
-curl -fsSL "${MESA_TARBALL_URL}" -o /tmp/mesa.tar
+curl -fsSL --proto "=https,http" --proto-redir "=https,http" "${MESA_TARBALL_URL}" -o /tmp/mesa.tar
 if [ -n "${MESA_TARBALL_SHA256}" ]; then
   printf "%s  /tmp/mesa.tar\n" "${MESA_TARBALL_SHA256}" | sha256sum -c -
 fi

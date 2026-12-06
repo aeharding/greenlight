@@ -688,6 +688,14 @@ if [ "${INCLUDE_ETNAVIV:-1}" = "1" ]; then
   mkdir -p "$STAGE/usr/lib/arm-linux-gnueabihf"
   cp -a /etnaviv/lib/arm-linux-gnueabihf/. "$STAGE/lib/arm-linux-gnueabihf/" 2>/dev/null || true
   cp -a /etnaviv/usr/lib/arm-linux-gnueabihf/. "$STAGE/usr/lib/arm-linux-gnueabihf/"
+  if [ -f /etnaviv/usr/share/greenlight/mesa-profile.txt ]; then
+    mkdir -p "$STAGE/usr/share/greenlight"
+    cp -f /etnaviv/usr/share/greenlight/mesa-profile.txt "$STAGE/usr/share/greenlight/mesa-profile.txt"
+  fi
+  if [ -d /etnaviv/usr/share/drirc.d ]; then
+    mkdir -p "$STAGE/usr/share/drirc.d"
+    cp -a /etnaviv/usr/share/drirc.d/. "$STAGE/usr/share/drirc.d/"
+  fi
 
   # Stage libstdc++.so.6 + glibc compat stubs into single-stage initramfs so Mesa loads at T=0!
   # Under Trixie profile, prefer $ROOT armhf libs BEFORE /preview so stale Bookworm libstdc++ never shadows GCC 14!
