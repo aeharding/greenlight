@@ -27,7 +27,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Verify Shell Script Syntax (bash -n & POSIX sh -n)
+      - name: Verify Shell & Python Script Syntax (bash -n, POSIX sh -n & py_compile)
         run: |
           for f in scripts/*.sh; do
             [ -f "$f" ] || { echo "Expected shell script not found: $f" >&2; exit 1; }
@@ -37,12 +37,18 @@ jobs:
             [ -f "$f" ] || { echo "Expected POSIX sh script not found: $f" >&2; exit 1; }
             sh -n "$f"
           done
+          PY_TMP="$(mktemp -d /tmp/gl-py-syntax.XXXXXX)"
+          trap 'rm -rf "$PY_TMP"' EXIT
+          for f in scripts/*.py; do
+            [ -f "$f" ] || { echo "Expected Python script not found: $f" >&2; exit 1; }
+            python3 -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$f" "$PY_TMP/$(basename "$f").pyc"
+          done
 
       - name: Verify Zero-Brick, GLSL ES 1.00, DRM, HAL, Licensing & Privacy Invariants (7/7)
         run: ./scripts/check-safety-invariants.sh --strict
 
-      - name: Run Standalone greenlight-bootstrap & Open Connect Co-Residency Suite (#32 Track A)
-        run: ./scripts/test-greenlight-bootstrap.sh
+      - name: Run Standalone greenlight-bootstrap, Zero-Serial v74 .up Trigger & Open Connect Co-Residency Suite (#32, #38)
+        run: GL_TEST_REAL_MNT=1 ./scripts/test-greenlight-bootstrap.sh
 
       - name: Run Early-Boot Hook & Open Connect Co-Residency Suite (#32 Track B)
         run: ./scripts/test-early-boot-spike.sh
@@ -81,6 +87,9 @@ jobs:
       - name: Run Loop-Free 4-Partition SD Packer & Security Regression Suite (#25)
         run: ./scripts/test-pack-sd-card.sh
 
+      - name: Run v1.0 GA Release Packager & GPL-3.0 Public-vs-Local Blob Gate (#25, #38)
+        run: ./scripts/test-release-v1.sh
+
       - name: Run Offline SD Init, Settle, Supervisor & Carrier Hook Suite (#26)
         run: ./scripts/test-offline-init.sh
 
@@ -118,6 +127,18 @@ jobs:
           cargo check --locked --target armv7-unknown-linux-musleabihf --workspace \
             --exclude greenlight-hal-mazda-gen1 \
             --exclude greenlight-daemon
+
+      - name: Build Static ARMv7 musl greenlight-boot & Verify --public-release Bundle (#25, #38)
+        run: |
+          cargo build --locked --release --target armv7-unknown-linux-musleabihf -p greenlight-boot
+          REL_DIR="$(mktemp -d /tmp/gl-ci-public-release.XXXXXX)"
+          trap 'rm -rf "$REL_DIR"' EXIT
+          ./scripts/release-v1.sh \
+            --public-release \
+            --version v1.0.0-ci \
+            --out-dir "$REL_DIR" \
+            --carrier-bin target/armv7-unknown-linux-musleabihf/release/greenlight-boot
+          ./scripts/release-v1.sh --verify-only "$REL_DIR" --public-release
 
   cpp-strict:
     name: C++ Tools, VPU SPS Policy Tests & ARMv7 VPU Strict Compile (-Werror)
