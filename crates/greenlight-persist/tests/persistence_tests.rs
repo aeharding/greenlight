@@ -21,7 +21,8 @@ use greenlight_hal::{TunerBand, VehicleSettingKey, VehicleSettingValue};
 use greenlight_persist::{
     ACC_OFF_USB_POWER_CUT_WINDOW, AccessMode, AudioSource, AutoScreenOff, CMUBOOT_MARKER_FILE,
     CarPlayPairingRegistry, DATA_SUBDIR_NAME, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DeviceSafety,
-    DiscoveryConfig, FavoritesAction, HomeButtonMode, IntegrityError, LoadStatus,
+    DiscoveryConfig, FavoritesAction, GL_DATA_VOLUME_LABEL, HomeButtonMode, IntegrityError,
+    LoadStatus,
     MAX_BACKLIGHT_LEVEL, MAX_RADIO_PRESETS, MAX_VAULT_RECURSION_DEPTH, MAX_VEHICLE_PREF_KEY_LEN,
     MAX_VEHICLE_PREFERENCES, MockStoragePlatform, PairedController, PersistConfig, PersistError,
     PersistManager, PreservedMountFlags, QUIESCE_SYNC_REMOUNT_HEADROOM, QuiesceState,
@@ -31,7 +32,8 @@ use greenlight_persist::{
     VaultRestoreOutcome, VaultSnapshot, VaultSyncOutcome, WriteOutcome, atomic_write_file,
     atomic_write_file_on_dev, b64_decode, b64_encode, base_block_device, clamp_vault_file_mode,
     classify_device, compute_frame_crc32, crc32, decode_framed, discover_storage, encode_framed,
-    find_mount_for_path, mount_options_for_fstype, parse_proc_mounts, read_regular_bounded,
+    find_mount_for_path, mount_options_for_fstype, parse_ext4_volume_label, parse_proc_mounts,
+    read_regular_bounded,
     restore_vault_from_disk, save_double_buffered, save_double_buffered_on_dev,
     spawn_quiesce_mounted_only, sync_vault_to_disk, validate_vault_rel_path,
     verify_mount_boundary_stat, verify_removable_dir, zeroize_bytes, zeroize_string,
@@ -964,7 +966,8 @@ fn p0_2_device_symlink_canonicalization_cmuboot_skip_and_automount_umount_cleanu
     assert!(!discover_storage(&cfg_boot, &mut plat_boot).is_persistent());
     assert!(!boot_mnt.path().join(DATA_SUBDIR_NAME).exists());
 
-    // Case C: Auto-mount of a partition containing `cmu-boot.toml` MUST call `umount` immediately!
+    // Case C: Auto-mount of a partition containing `cmu-boot.toml` MUST call `umount` immediately
+    // even if a spoofed ext4 header carried the `GL_DATA` label!
     let auto_boot = TempDir::new("p0-2-auto-cmuboot");
     fs::write(auto_boot.path().join(CMUBOOT_MARKER_FILE), b"boot=true\n").unwrap();
     let mut plat_auto_boot = MockStoragePlatform {
@@ -973,6 +976,9 @@ fn p0_2_device_symlink_canonicalization_cmuboot_skip_and_automount_umount_cleanu
         ..MockStoragePlatform::default()
     };
     plat_auto_boot.sys_blocks.insert("sda".into(), usb_sd_sys());
+    plat_auto_boot
+        .ext4_labels
+        .insert(PathBuf::from("/dev/sda1"), GL_DATA_VOLUME_LABEL.into());
     let cfg_auto_boot = DiscoveryConfig {
         policy: StoragePolicy::RemovableOnly,
         access_mode: AccessMode::ReadWrite,
@@ -1004,6 +1010,9 @@ fn p0_2_device_symlink_canonicalization_cmuboot_skip_and_automount_umount_cleanu
         ..MockStoragePlatform::default()
     };
     plat_fail.sys_blocks.insert("sda".into(), usb_sd_sys());
+    plat_fail
+        .ext4_labels
+        .insert(PathBuf::from("/dev/sda4"), GL_DATA_VOLUME_LABEL.into());
     plat_fail
         .unmounted_mount_points
         .insert(auto_fail.path().to_path_buf());
@@ -1081,7 +1090,7 @@ fn discovery_rejects_internal_emmc_prefers_p4_removable_and_falls_back_to_in_mem
             && mount_point.as_deref() == Some(fake_mnt.path())
     ));
 
-    // Case C: Auto-mount prefers p4 (`sda4`) over `sda1`!
+    // Case C: Auto-mount strictly requires ext4 label `GL_DATA` and prefers `sda4`!
     let auto_mp = TempDir::new("auto-mnt-p4");
     let mut plat_auto = MockStoragePlatform {
         proc_mounts: "rootfs / rootfs rw 0 0\n".into(),
@@ -1089,6 +1098,9 @@ fn discovery_rejects_internal_emmc_prefers_p4_removable_and_falls_back_to_in_mem
         ..MockStoragePlatform::default()
     };
     plat_auto.sys_blocks.insert("sda".into(), usb_sd_sys());
+    plat_auto
+        .ext4_labels
+        .insert(PathBuf::from("/dev/sda4"), GL_DATA_VOLUME_LABEL.into());
     let cfg_auto = DiscoveryConfig {
         policy: StoragePolicy::RemovableOnly,
         access_mode: AccessMode::ReadWrite,
@@ -1108,6 +1120,55 @@ fn discovery_rejects_internal_emmc_prefers_p4_removable_and_falls_back_to_in_mem
             fstype: "ext4".into(),
         }]
     );
+
+    // Case D (P0-2 live-bench regression): Unlabeled / vfat USB stick (`/dev/sdb1`) or non-`GL_DATA`
+    // ext4 partition (`/dev/sda2` `GL_SYS_A`) MUST NEVER be auto-mounted onto `/mnt/data`!
+    let hijacked_mp = TempDir::new("p0-2-no-vfat-hijack");
+    let mut plat_usb_stick = MockStoragePlatform {
+        proc_mounts: "rootfs / rootfs rw 0 0\n".into(),
+        existing_devices: vec![PathBuf::from("/dev/sdb1"), PathBuf::from("/dev/sda2")],
+        ..MockStoragePlatform::default()
+    };
+    plat_usb_stick.sys_blocks.insert("sdb".into(), usb_sd_sys());
+    plat_usb_stick.sys_blocks.insert("sda".into(), usb_sd_sys());
+    plat_usb_stick
+        .ext4_labels
+        .insert(PathBuf::from("/dev/sda2"), "GL_SYS_A".into());
+    let cfg_no_hijack = DiscoveryConfig {
+        policy: StoragePolicy::RemovableOnly,
+        access_mode: AccessMode::ReadWrite,
+        explicit_dir: None,
+        candidate_mounts: Vec::new(),
+        candidate_devices: vec!["sdb1".into(), "sda2".into()],
+        auto_mount_target: hijacked_mp.path().to_path_buf(),
+        allow_auto_mount: true,
+    };
+    assert!(!discover_storage(&cfg_no_hijack, &mut plat_usb_stick).is_persistent());
+    assert!(
+        plat_usb_stick.ops.is_empty(),
+        "must never call mount(2) on non-GL_DATA devices, got {:?}",
+        plat_usb_stick.ops
+    );
+
+    // Verify pure-Rust ext4 superblock label parser matches `GL_DATA` and rejects FAT32/vfat headers
+    let mut ext4_hdr = [0u8; 2048];
+    ext4_hdr[1024 + 0x38] = 0x53;
+    ext4_hdr[1024 + 0x39] = 0xEF;
+    ext4_hdr[1024 + 0x78..1024 + 0x7F].copy_from_slice(b"GL_DATA");
+    assert_eq!(parse_ext4_volume_label(&ext4_hdr).as_deref(), Some("GL_DATA"));
+
+    let mut fat32_hdr = [0u8; 2048];
+    fat32_hdr[510] = 0x55;
+    fat32_hdr[511] = 0xAA;
+    fat32_hdr[0x42] = 0x29;
+    fat32_hdr[0x52..0x57].copy_from_slice(b"FAT32");
+    fat32_hdr[0x47..0x52].copy_from_slice(b"USB_MUSIC  ");
+    assert_eq!(parse_ext4_volume_label(&fat32_hdr), None);
+
+    // Default DiscoveryConfig must never include `/mnt/usb` or `sdb1`/`sda1` vfat candidates!
+    let def_cfg = DiscoveryConfig::default();
+    assert!(!def_cfg.candidate_mounts.iter().any(|p| p == Path::new("/mnt/usb")));
+    assert!(!def_cfg.candidate_devices.iter().any(|d| d == "sdb1" || d == "sda1"));
 
     // P2-3: Mount path lookup & `/proc/mounts` unescaping (spaces, tabs, newlines, backslashes)
     let parsed = parse_proc_mounts(

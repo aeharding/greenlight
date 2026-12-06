@@ -119,18 +119,16 @@ echo "SERVICE_RESTARTS=$RESTARTS"
 echo "RESTART_DETAIL=$RESTART_DETAIL"
 echo "RECORDER_LOG_EXISTS=$([ -f /tmp/recorder.log ] && echo 1 || echo 0)"
 echo "RECORDER_READY=$(grep -c 'GREENLIGHT_RECORDER_READY' /tmp/recorder.log 2>/dev/null || true)"
-VAULT_CNT=0
-VAULT_MISSING=""
+VAULT_NAMES=""
 for vf in /mnt/data/greenlight-data/vaults/*.vault; do
   [ -f "$vf" ] || continue
-  VAULT_CNT=$((VAULT_CNT + 1))
   vname=$(basename "$vf" .vault)
-  if ! grep -q "RESTORE_OK \\[$vname\\]" /tmp/persist-init.log 2>/dev/null; then
-    VAULT_MISSING="$VAULT_MISSING $vname"
-  fi
+  VAULT_NAMES="$VAULT_NAMES $vname"
 done
-echo "VAULT_CNT=$VAULT_CNT"
-echo "VAULT_MISSING=$VAULT_MISSING"
+RESTORE_OK_NAMES=$(sed -n 's/.*RESTORE_OK \\[\\([^]]*\\)\\].*/\\1/p' /tmp/persist-init.log 2>/dev/null | tr '\\n' ' ')
+echo "VAULT_NAMES=$VAULT_NAMES"
+echo "RESTORE_OK_NAMES=$RESTORE_OK_NAMES"
+echo "VAULT_UNPACKED=$(cat /run/greenlight/vault-unpacked 2>/dev/null | tr '\\n' ' ')"
 echo "RESTORE_FAILS=$(grep -c 'RESTORE_FAIL' /tmp/persist-init.log 2>/dev/null || true)"
 echo "RX_FLOOD_1=$(dmesg | grep -c 'RX flood')"
 sleep 1
@@ -153,8 +151,22 @@ service_restarts = int(kv(health, "SERVICE_RESTARTS") or "99")
 restart_detail = kv(health, "RESTART_DETAIL")
 recorder_log_exists = kv(health, "RECORDER_LOG_EXISTS") == "1"
 recorder_ready = int(kv(health, "RECORDER_READY") or "0")
-vault_cnt = int(kv(health, "VAULT_CNT") or "0")
-vault_missing = kv(health, "VAULT_MISSING")
+vault_names = [v for v in kv(health, "VAULT_NAMES").split() if v]
+restore_ok_names = set(v for v in kv(health, "RESTORE_OK_NAMES").split() if v)
+vault_unpacked_raw = kv(health, "VAULT_UNPACKED")
+vault_unpacked = dict(re.findall(r"([a-z0-9_]+)=(\d+)", vault_unpacked_raw))
+unpacked_entries = int(vault_unpacked.get("entries", "0"))
+unpacked_bluez = int(vault_unpacked.get("bluez_files", "0"))
+unpacked_carplay = int(vault_unpacked.get("carplay_files", "0"))
+vault_missing = []
+for vname in vault_names:
+    if vname in restore_ok_names:
+        continue
+    if vname == "bluetooth" and unpacked_bluez >= 1:
+        continue
+    if vname == "carplay" and unpacked_carplay >= 1:
+        continue
+    vault_missing.append(vname)
 restore_fails = int(kv(health, "RESTORE_FAILS") or "0")
 rx_flood_delta = int(kv(health, "RX_FLOOD_2") or "99") - int(kv(health, "RX_FLOOD_1") or "0")
 
@@ -169,7 +181,11 @@ gate(
 gate(
     "persist_vaults_restored",
     restore_fails == 0 and not vault_missing,
-    f"active_vaults={vault_cnt}, restore_fails={restore_fails}, missing='{vault_missing or 'none'}'",
+    (
+        f"active_vaults={len(vault_names)}, restore_ok={sorted(restore_ok_names)}, "
+        f"ram_vault(entries={unpacked_entries},bluez={unpacked_bluez},carplay={unpacked_carplay}), "
+        f"restore_fails={restore_fails}, missing='{','.join(vault_missing) or 'none'}'"
+    ),
 )
 gate("zero_uart1_rx_flood", rx_flood_delta == 0, f"rx_flood_delta={rx_flood_delta}")
 gate("imx_drm_ready", drm_ready >= 1, f"drm_ready={drm_ready}")

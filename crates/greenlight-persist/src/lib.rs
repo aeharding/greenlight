@@ -44,11 +44,11 @@ pub use schema::{
 };
 pub use storage::{
     AccessMode, CMUBOOT_MARKER_FILE, DATA_SUBDIR_NAME, DEFAULT_DATA_MOUNT, DeviceSafety,
-    DiscoveryConfig, MockStoragePlatform, MountEntry, PreservedMountFlags, StorageError,
-    StorageMode, StorageOp, StoragePlatform, StoragePolicy, SysBlockInfo,
+    DiscoveryConfig, GL_DATA_VOLUME_LABEL, MockStoragePlatform, MountEntry, PreservedMountFlags,
+    StorageError, StorageMode, StorageOp, StoragePlatform, StoragePolicy, SysBlockInfo,
     VFAT_SECRET_MOUNT_OPTIONS, base_block_device, classify_device, discover_storage,
     find_mount_for_path, is_cmu_boot_partition, mount_options_for_fstype, native_storage_platform,
-    parse_proc_mounts, verify_mount_boundary_stat, verify_removable_dir,
+    parse_ext4_volume_label, parse_proc_mounts, verify_mount_boundary_stat, verify_removable_dir,
     verify_removable_dir_with_mode,
 };
 pub use vault::{

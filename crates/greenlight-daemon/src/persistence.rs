@@ -194,7 +194,10 @@ impl PersistRuntimeConfig {
                     policy,
                     access_mode: AccessMode::ReadWrite,
                     explicit_dir,
-                    allow_auto_mount: policy == StoragePolicy::RemovableOnly,
+                    // P0-2: `/init` owns mounting the exact `GL_DATA` ext4 partition onto
+                    // `/mnt/data`; `greenlightd` must NEVER race `/init` with auto-mount!
+                    // `ProbeLateMount` polls `/proc/mounts` and attaches once `/mnt/data` is ready.
+                    allow_auto_mount: false,
                     ..DiscoveryConfig::default()
                 },
                 vaults: vec![
@@ -2757,5 +2760,26 @@ mod tests {
             },
         );
         assert!(!rep.remounted_read_only);
+    }
+
+    #[test]
+    fn p0_2_cmu_persist_config_disables_auto_mount_and_keeps_late_mount_probe() {
+        let cfg = PersistRuntimeConfig::for_cmu_from_env();
+        assert!(
+            !cfg.persist.discovery.allow_auto_mount,
+            "greenlightd --cmu must never race /init by auto-mounting onto /mnt/data"
+        );
+        assert!(
+            cfg.enable_late_mount_probe,
+            "greenlightd --cmu must still attach once /init mounts GL_DATA at /mnt/data"
+        );
+        assert!(
+            !cfg.persist
+                .discovery
+                .candidate_mounts
+                .iter()
+                .any(|p| p == Path::new("/mnt/usb")),
+            "persistence must never treat /mnt/usb music sticks as GL_DATA"
+        );
     }
 }
