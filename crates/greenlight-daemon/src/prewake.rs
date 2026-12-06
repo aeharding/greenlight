@@ -7,10 +7,11 @@
 //! ## Safety & Automotive Invariants
 //! 1. **Fail-Closed Opt-In & Calibration:** Defaults OFF. Even when enabled, ATOD
 //!    `BatteryVoltageMv` readings are ignored unless a validated Layer-1 [`AtodCalibration`]
-//!    is loaded (`--atod-calibration` / `GREENLIGHT_ATOD_CALIBRATION`), and pre-wake refuses
-//!    entry whenever battery telemetry is missing, stale (`> 10 s`), implausible (`0xFFFF`),
-//!    or `< 11_800 mV` (floored `>= 11_500 mV`, `1.5 s` solenoid-dip debounce, `+400 mV`
-//!    re-entry hysteresis, hard `<= 90 s` cumulative cap per ignition-off cycle).
+//!    is loaded (auto-defaulting to RAM-staged `/etc/greenlight/atod-calibration.json` or explicit
+//!    `--atod-calibration` / `GREENLIGHT_ATOD_CALIBRATION`), and pre-wake refuses entry whenever
+//!    battery telemetry is missing, stale (`> 10 s`), implausible (`0xFFFF`), or `< 11_800 mV`
+//!    (floored `>= 11_500 mV`, `1.5 s` solenoid-dip debounce, `+400 mV` re-entry hysteresis,
+//!    hard `<= 50 s` Mazda Gen-1 empirical ceiling per ignition-off cycle).
 //! 2. **Stealth Pre-Wake:** Locks LVDS hardware backlight to `0`, Kodo scrim to `255`, and
 //!    system-wide audio mute (`AudioDspRouter::set_stealth_mute(true)`) across ALL streams
 //!    (Media, Navigation, Chime, Voice, Telephony) throughout `HeadlessPreWake`.
@@ -20,17 +21,20 @@
 //!    inhibits sleep/powerdown until Reverse disengages — while preserving any pending
 //!    `LowVoltage` or `Thermal` shutdown to resume immediately on Reverse exit.
 //! 4. **VIP Defense-in-Depth Ceiling:** Even if the UI thread ever stalls while holding
-//!    `prewake_hold_power`, the VIP loop enforces an independent `95 s` ceiling (`MAX_PREWAKE_TIMEOUT_MS + 5 s`)
-//!    while ACC is OFF and Reverse is disengaged so the 12V battery can never drain.
+//!    `prewake_hold_power`, the VIP loop enforces an independent `53 s` ceiling
+//!    (`MAZDA_GEN1_MAX_PREWAKE_TIMEOUT_MS + 3 s`) while ACC is OFF and Reverse is disengaged —
+//!    finishing cleanly inside Mazda Gen-1's empirical `60.0 s` post-`0x0041` (`63.82 s` post-ACC-OFF)
+//!    Renesas VIP hard-cut so the 12V battery can never drain and clean powerdown completes first.
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::persistence::{MAX_CONFIG_FILE_BYTES, read_bounded_regular_file};
 #[cfg(any(target_os = "linux", test))]
 pub use crate::persistence::load_atod_calibration_file;
+use crate::postdrive::DEFAULT_MAZDA_GEN1_ATOD_CALIBRATION_PATH;
 use crate::subsystems::DaemonSubsystems;
 use greenlight_fastconnect::prewake::{
-    BacklightReason, MAX_PREWAKE_TIMEOUT_MS, MIN_REVERSE_BRIGHTNESS, PreWakeAction, PreWakeConfig,
+    BacklightReason, MIN_PREWAKE_TIMEOUT_MS, MIN_REVERSE_BRIGHTNESS, PreWakeAction, PreWakeConfig,
     PreWakeController, PreWakeEvent, PreWakeState,
 };
 use greenlight_hal::{
@@ -52,9 +56,13 @@ use std::time::Duration;
 const MAX_VIP_PREWAKE_QUEUE: usize = 128;
 /// Normal v1.0 ACC-OFF debounce duration before VIP deep-sleep powerdown (6 s).
 pub const NORMAL_ACC_OFF_DEBOUNCE: Duration = Duration::from_secs(6);
-/// Independent VIP-thread hardware ceiling (95 s) on pre-wake `PowerHold` while ACC is OFF.
+/// Empirical Mazda Gen-1 pre-wake hard timeout ceiling (50 s), finishing with `>= 10 s` margin
+/// before the Renesas VIP hard-cut at `60.0 s` post-`0x0041` (`63.82 s` post-ACC-OFF).
+pub const MAZDA_GEN1_MAX_PREWAKE_TIMEOUT_MS: u64 = 50_000;
+/// Independent VIP-thread hardware ceiling (53 s) on pre-wake `PowerHold` while ACC is OFF,
+/// sitting strictly inside the empirical `53.8 s` safe hold max / `60.0 s` VIP hard-cut.
 pub const VIP_PREWAKE_HARD_CEILING: Duration =
-    Duration::from_millis(MAX_PREWAKE_TIMEOUT_MS + 5_000);
+    Duration::from_millis(MAZDA_GEN1_MAX_PREWAKE_TIMEOUT_MS + 3_000);
 
 /// Runtime configuration parsed from CLI flags and environment variables.
 ///
@@ -67,7 +75,7 @@ pub struct PreWakeRuntimeConfig {
     pub atod_calibration_path: Option<PathBuf>,
     /// Optional path to in-car verified `DoorUnlockRule` JSON (`--prewake-door-rule`).
     pub door_unlock_rule_path: Option<PathBuf>,
-    /// Single pre-wake attempt timeout in ms (`--prewake-timeout-ms`, clamped `5_000..=90_000`).
+    /// Single pre-wake attempt timeout in ms (`--prewake-timeout-ms`, clamped `5_000..=50_000`).
     pub prewake_timeout_ms: u64,
     /// Minimum 12V battery threshold in mV (`--prewake-min-battery-mv`, floored `>= 11_500`).
     pub min_battery_mv: u16,
@@ -212,6 +220,15 @@ impl PreWakeRuntimeConfig {
             i += 1;
         }
 
+        cfg.prewake_timeout_ms = cfg
+            .prewake_timeout_ms
+            .clamp(MIN_PREWAKE_TIMEOUT_MS, MAZDA_GEN1_MAX_PREWAKE_TIMEOUT_MS);
+
+        // Auto-default RAM-staged Mazda Gen-1 ATOD calibration strictly when pre-wake is opted in.
+        if cfg.enabled && cfg.atod_calibration_path.is_none() {
+            cfg.atod_calibration_path = Some(PathBuf::from(DEFAULT_MAZDA_GEN1_ATOD_CALIBRATION_PATH));
+        }
+
         // Fail-closed: bench control is never active if pre-wake itself is disabled.
         if !cfg.enabled {
             cfg.allow_bench_control = false;
@@ -219,11 +236,16 @@ impl PreWakeRuntimeConfig {
         cfg
     }
 
-    /// Build the pure [`PreWakeConfig`] passed into [`PreWakeController`].
+    /// Build the pure [`PreWakeConfig`] passed into [`PreWakeController`], clamped to Mazda Gen-1's
+    /// empirical `<= 50 s` VIP hard-cut margin (`prewake_timeout_ms` & `cumulative_prewake_budget_ms`).
     pub fn to_controller_config(&self) -> PreWakeConfig {
+        let clamped_timeout_ms = self
+            .prewake_timeout_ms
+            .clamp(MIN_PREWAKE_TIMEOUT_MS, MAZDA_GEN1_MAX_PREWAKE_TIMEOUT_MS);
         PreWakeConfig {
             enabled: self.enabled,
-            prewake_timeout_ms: self.prewake_timeout_ms,
+            prewake_timeout_ms: clamped_timeout_ms,
+            cumulative_prewake_budget_ms: MAZDA_GEN1_MAX_PREWAKE_TIMEOUT_MS,
             min_battery_mv: self.min_battery_mv,
             reveal_ramp_ms: self.reveal_ramp_ms.min(2_000),
             reverse_brightness: self.reverse_brightness.max(MIN_REVERSE_BRIGHTNESS),
@@ -1694,17 +1716,19 @@ mod tests {
             ),
             VipPowerdownDecision::DeferredByPreWake
         );
-        // At 95 s hold (UI thread stalled!): VIP defense-in-depth ceiling forces Execute!
+        // At 53 s hold (UI thread stalled!): VIP defense-in-depth ceiling forces Execute inside
+        // Mazda Gen-1's empirical 60.0 s post-0x0041 (63.82 s post-ACC-OFF) VIP hard-cut!
+        assert_eq!(VIP_PREWAKE_HARD_CEILING, Duration::from_secs(53));
         assert_eq!(
             bridge.vip_powerdown_decision(
                 false,
                 false,
-                Some(Duration::from_secs(95)),
+                Some(VIP_PREWAKE_HARD_CEILING),
                 Some(VIP_PREWAKE_HARD_CEILING),
             ),
             VipPowerdownDecision::Execute
         );
-        // Even past 95 s, FMVSS 111 Reverse STILL wins unconditionally!
+        // Even past ceiling, FMVSS 111 Reverse STILL wins unconditionally!
         assert_eq!(
             bridge.vip_powerdown_decision(
                 true,
@@ -2068,5 +2092,46 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mazda_gen1_prewake_clamps_timeout_to_50s_and_defaults_ram_atod_path_when_enabled() {
+        // Default OFF keeps atod_calibration_path = None (zero v1.0 disk I/O).
+        let off = PreWakeRuntimeConfig::from_env_slice_and_args(&[], &[]);
+        assert!(!off.enabled);
+        assert!(off.atod_calibration_path.is_none());
+
+        // Opt-in clamps 90 s requests down to Mazda Gen-1 empirical 50 s ceiling & defaults RAM ATOD path.
+        let on = PreWakeRuntimeConfig::from_env_slice_and_args(
+            &[],
+            &[
+                "--enable-prewake".into(),
+                "--prewake-timeout-ms".into(),
+                "90000".into(),
+            ],
+        );
+        assert!(on.enabled);
+        assert_eq!(on.prewake_timeout_ms, MAZDA_GEN1_MAX_PREWAKE_TIMEOUT_MS);
+        assert_eq!(
+            on.atod_calibration_path,
+            Some(PathBuf::from(DEFAULT_MAZDA_GEN1_ATOD_CALIBRATION_PATH))
+        );
+        let ctrl_cfg = on.to_controller_config();
+        assert_eq!(ctrl_cfg.prewake_timeout_ms, 50_000);
+        assert_eq!(ctrl_cfg.cumulative_prewake_budget_ms, 50_000);
+
+        // Explicit --atod-calibration overrides the RAM default path.
+        let explicit = PreWakeRuntimeConfig::from_env_slice_and_args(
+            &[],
+            &[
+                "--enable-prewake".into(),
+                "--atod-calibration".into(),
+                "/mnt/data/custom-atod.json".into(),
+            ],
+        );
+        assert_eq!(
+            explicit.atod_calibration_path,
+            Some(PathBuf::from("/mnt/data/custom-atod.json"))
+        );
     }
 }

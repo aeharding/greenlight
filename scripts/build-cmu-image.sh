@@ -242,6 +242,7 @@ check_deps() {
   for rel in \
     "board/mazda-gen1/imx6q-mazda-cmu.dts" \
     "board/mazda-gen1/kernel.fragment" \
+    "board/mazda-gen1/atod-calibration.json" \
     "board/mazda-gen1/init/init" \
     "board/mazda-gen1/init/lib-runtime.sh" \
     "board/mazda-gen1/init/supervise.sh" \
@@ -1188,6 +1189,12 @@ for helper in lib-runtime.sh supervise.sh settle-boot.sh bt-fast-connect.sh; do
   cp -f "/gl/board/mazda-gen1/init/$helper" "$STAGE/etc/greenlight/init/$helper"
   chmod 755 "$STAGE/etc/greenlight/init/$helper"
 done
+if [ ! -f /gl/board/mazda-gen1/atod-calibration.json ]; then
+  echo "ERROR: missing /gl/board/mazda-gen1/atod-calibration.json" >&2
+  exit 1
+fi
+cp -f /gl/board/mazda-gen1/atod-calibration.json "$STAGE/etc/greenlight/atod-calibration.json"
+chmod 644 "$STAGE/etc/greenlight/atod-calibration.json"
 mknod -m 600 "$STAGE/dev/console" c 5 1 2>/dev/null || true
 mknod -m 666 "$STAGE/dev/null" c 1 3 2>/dev/null || true
 

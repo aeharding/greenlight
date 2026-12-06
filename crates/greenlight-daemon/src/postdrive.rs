@@ -14,10 +14,14 @@
 //!   unpowered removable `CMUBOOT` during ACC-OFF (RAM-only `/dev/shm/greenlight-ota-stage`).
 //! - **FMVSS 111 unconditional Reverse inhibit:** Engaging Reverse immediately aborts post-drive
 //!   sleep/darkening, restores LVDS backlight (`>= 1_500`), asserts VIP power hold, and cancels STA.
-//! - **Hard 12 V battery protection:** Consumes Layer-2 `PowerEvent::BatteryVoltageMv` emitted by
-//!   Layer-1 `VipLinkState::set_atod_calibration(...)`, failing closed to uncalibrated `45 s` cap
-//!   if calibration is absent/invalid, yielding on `< 11.9 V` (debounced + `150 mV` hysteresis),
-//!   `<= 11.5 V` (single-sample instant), stale `> 15 s`, `ShutdownRequested`, or `<= 180 s` ceiling.
+//! - **Hard 12 V battery protection & empirical VIP hard-cut margin:** Consumes Layer-2
+//!   `PowerEvent::BatteryVoltageMv` emitted by Layer-1 `VipLinkState::set_atod_calibration(...)`
+//!   (auto-defaulting to bench-verified `/etc/greenlight/atod-calibration.json` + active `0x0080 [0x03]`
+//!   polling every `2 s` strictly when `--enable-postdrive-sync` or `--enable-prewake` is opted in),
+//!   clamping Mazda Gen-1 holds to `<= 50 s` (`45 s` calibrated default / `35 s` uncalibrated fail-closed
+//!   cap) to finish cleanly with `>= 10 s` margin ahead of the empirical `60.0 s` post-`0x0041`
+//!   (`63.82 s` post-ACC-OFF) Renesas VIP hard-cut, and yielding on `< 11.9 V` (debounced + `150 mV`
+//!   hysteresis), `<= 11.5 V` (single-sample instant), stale `> 15 s`, or `ShutdownRequested`.
 //! - **PSK & IPv6 CarPlay hygiene:** Profile files require `0600`/`0400` non-symlink permissions
 //!   and RAM zeroization; teardown always zeroizes & unlinks `/run/greenlight/sta-wpa.conf` and
 //!   restores `disable_ipv6=0` + CarPlay AP mode on `ACC ON`.
@@ -49,6 +53,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Default RAM-staged Mazda Gen-1 bench-verified VIP ATOD calibration JSON (initramfs `tmpfs`).
+pub const DEFAULT_MAZDA_GEN1_ATOD_CALIBRATION_PATH: &str = "/etc/greenlight/atod-calibration.json";
+
 /// Default location of the owner-only (`0600`/`0400`) post-drive Wi-Fi STA + OTA profile JSON.
 pub const DEFAULT_POSTDRIVE_PROFILE_PATH: &str = "/mnt/data/greenlight-data/postdrive-sync.json";
 
@@ -58,9 +65,19 @@ pub const DEFAULT_RAM_STAGE_DIR: &str = "/dev/shm/greenlight-ota-stage";
 /// Hard minimum LVDS backlight restored on FMVSS 111 Reverse preemption or ACC ON return.
 pub const POSTDRIVE_MIN_RESTORE_BRIGHTNESS: u16 = 1_500;
 
+/// Empirical Mazda Gen-1 Renesas VIP hard-cut ceiling margin: real silicon cuts power at
+/// `T + 63.82 s` (`60.0 s` post-`0x0041` with zero `0x00e1` warning). Clamping the Mazda Gen-1
+/// daemon hold policy to `<= 50 s` (`45 s` calibrated / `35 s` uncalibrated) guarantees `>= 10 s`
+/// margin for Wi-Fi STA teardown, zeroized PSK wipe, `0x0051`, and `0x0043='0'` before hard-cut.
+pub const MAZDA_GEN1_MAX_HOLD_MS: u64 = 50_000;
+pub const MAZDA_GEN1_DEFAULT_CALIBRATED_HOLD_MS: u64 = 45_000;
+pub const MAZDA_GEN1_UNCALIBRATED_MAX_HOLD_MS: u64 = 35_000;
+
 /// Allowlisted Mazda Gen-1 VIP ATOD request MsgIDs paired with RX responses `0x0081`/`0x0083`.
 pub const MSG_ATOD_REQUEST_1: u16 = 0x0080;
 pub const MSG_ATOD_REQUEST_2: u16 = 0x0082;
+/// Bench-verified Mazda3 Gen-1 12 V battery ADC channel payload for `0x0080` (`[0x03]` -> `0x0081 u16le`).
+pub const MAZDA_GEN1_ATOD_BATTERY_CHANNEL: u8 = 0x03;
 /// Default/min/max active VIP ATOD poll cadence (ms) when `--vip-atod-poll` is opted in.
 pub const DEFAULT_VIP_ATOD_POLL_INTERVAL_MS: u64 = 2_000;
 pub const MIN_VIP_ATOD_POLL_INTERVAL_MS: u64 = 500;
@@ -97,7 +114,11 @@ pub struct PostDrivePolicyOverrides {
 
 impl PostDrivePolicyOverrides {
     pub fn apply_sanitized(&self) -> PostDrivePolicy {
-        let mut p = PostDrivePolicy::default();
+        let mut p = PostDrivePolicy {
+            max_hold_ms: MAZDA_GEN1_DEFAULT_CALIBRATED_HOLD_MS,
+            restore_brightness: DEFAULT_RESTORE_BRIGHTNESS,
+            ..PostDrivePolicy::default()
+        };
         if let Some(v) = self.max_hold_ms {
             p.max_hold_ms = v;
         }
@@ -129,13 +150,27 @@ impl PostDrivePolicyOverrides {
     }
 }
 
-/// Clamp a [`PostDrivePolicy`] with all `greenlight-sync` safety bounds PLUS the daemon's
-/// `>= 1_500` LVDS restore brightness floor for FMVSS 111 Reverse visibility.
+/// Clamp a [`PostDrivePolicy`] with all `greenlight-sync` safety bounds PLUS Mazda Gen-1's
+/// empirical `<= 50 s` VIP hard-cut ceiling and `>= 1_500` LVDS restore brightness floor.
 pub fn sanitize_daemon_policy(policy: PostDrivePolicy) -> PostDrivePolicy {
     let mut san = policy.sanitized();
+    san.max_hold_ms = san.max_hold_ms.min(MAZDA_GEN1_MAX_HOLD_MS);
     san.restore_brightness = san
         .restore_brightness
         .max(POSTDRIVE_MIN_RESTORE_BRIGHTNESS);
+    san
+}
+
+/// Compute the effective Mazda Gen-1 [`PostDrivePolicy`] for the current ATOD calibration state,
+/// enforcing `<= 50 s` when calibrated and fail-closed `<= 35 s` when uncalibrated.
+pub fn effective_daemon_policy(
+    policy: &PostDrivePolicy,
+    mode: BatteryTelemetryMode,
+) -> PostDrivePolicy {
+    let mut san = sanitize_daemon_policy(policy.clone());
+    if !mode.is_calibrated() {
+        san.max_hold_ms = san.max_hold_ms.min(MAZDA_GEN1_UNCALIBRATED_MAX_HOLD_MS);
+    }
     san
 }
 
@@ -212,7 +247,24 @@ pub struct VipAtodPollConfig {
 }
 
 impl VipAtodPollConfig {
-    /// Parse `<MSG_ID>` or `<MSG_ID>:<HEX_PAYLOAD>` (e.g. `0x0080` or `0x0080:0100`).
+    /// Verified Mazda3 Gen-1 12 V battery ADC channel poll (`msg_id=0x0080`, `payload=[0x03]`,
+    /// response `0x0081 u16le` at offset 0). Strictly opt-in via `--enable-postdrive-sync` or
+    /// `--enable-prewake` (never emitted on default v1.0 daily-driver boots).
+    pub fn mazda_gen1_battery_default(interval_ms: Option<u64>) -> Self {
+        let mut payload = [0u8; MAX_VIP_ATOD_PAYLOAD_BYTES];
+        payload[0] = MAZDA_GEN1_ATOD_BATTERY_CHANNEL;
+        let clamped_ms = interval_ms
+            .unwrap_or(DEFAULT_VIP_ATOD_POLL_INTERVAL_MS)
+            .clamp(MIN_VIP_ATOD_POLL_INTERVAL_MS, MAX_VIP_ATOD_POLL_INTERVAL_MS);
+        Self {
+            msg_id: MSG_ATOD_REQUEST_1,
+            payload,
+            payload_len: 1,
+            interval_ms: clamped_ms,
+        }
+    }
+
+    /// Parse `<MSG_ID>` or `<MSG_ID>:<HEX_PAYLOAD>` (e.g. `0x0080:03` or `0x0080`).
     pub fn parse_spec(spec: &str, interval_ms: Option<u64>) -> Result<Self, String> {
         let trimmed = spec.trim();
         let (id_part, payload_part) = match trimmed.split_once(':') {
@@ -297,26 +349,38 @@ impl VipAtodPollConfig {
     }
 }
 
+/// Resolution policy for active VIP ATOD polling across `--enable-postdrive-sync`,
+/// `--enable-prewake`, and explicit `--vip-atod-poll` overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VipAtodPollSelection {
+    Auto { interval_ms: Option<u64> },
+    Explicit(VipAtodPollConfig),
+    Disabled,
+}
+
 /// Strictly opt-in configuration for [`PostDriveRuntime`].
 #[derive(Debug, Clone)]
 pub struct PostDriveDaemonConfig {
     /// Default `false`: post-drive STA sync is strictly opt-in (`--enable-postdrive-sync`).
     pub enabled: bool,
     /// Optional path to the bench-verified Layer-1 Mazda Gen-1 VIP ATOD calibration JSON
-    /// (retained for lazy hydration once USB SD `GL_DATA` mounts at `/mnt/data`).
+    /// (defaults to RAM-staged `/etc/greenlight/atod-calibration.json` when opted in).
     pub atod_calibration_path: Option<PathBuf>,
     /// Optional path to the owner-only (`0600`/`0400`) Home Wi-Fi STA + OTA profile JSON
     /// (retained for lazy hydration once USB SD `GL_DATA` mounts at `/mnt/data`).
     pub profile_path: Option<PathBuf>,
     /// Optional bench-verified Layer-1 Mazda Gen-1 VIP ATOD (`0x0081`/`0x0083`) calibration.
-    /// When `None`, `PostDriveController` runs in `Uncalibrated` mode (conservative `45 s` cap).
+    /// When `None`, `PostDriveController` runs in `Uncalibrated` mode (conservative `35 s` cap).
     pub atod_calibration: Option<AtodCalibration>,
     /// Optional validated Home Wi-Fi STA + Ed25519 OTA profile.
     pub profile: Option<PostDriveSyncProfile>,
     /// Strictly opt-in active VIP ATOD TX poll (`--vip-atod-poll` / `GREENLIGHT_VIP_ATOD_POLL`).
-    /// Usable both with `--enable-postdrive-sync` and standalone during bench calibration sweeps.
+    /// Auto-defaults to `0x0080 [0x03]` every `2 s` when `--enable-postdrive-sync` (or
+    /// `--enable-prewake` via [`Self::effective_vip_atod_poll`]) is active; stays `None` on
+    /// default v1.0 daily-driver boots.
     pub vip_atod_poll: Option<VipAtodPollConfig>,
-    /// Sanitized power-hold policy (`restore_brightness >= 1_500`).
+    vip_atod_poll_selection: VipAtodPollSelection,
+    /// Sanitized Mazda Gen-1 power-hold policy (`max_hold_ms <= 50 s`, `restore_brightness >= 1_500`).
     pub policy: PostDrivePolicy,
     /// Path to the `0600` temporary `wpa_supplicant.conf` file (zeroized & unlinked on teardown).
     pub wpa_conf_path: PathBuf,
@@ -333,7 +397,9 @@ impl Default for PostDriveDaemonConfig {
             atod_calibration: None,
             profile: None,
             vip_atod_poll: None,
+            vip_atod_poll_selection: VipAtodPollSelection::Auto { interval_ms: None },
             policy: sanitize_daemon_policy(PostDrivePolicy {
+                max_hold_ms: MAZDA_GEN1_DEFAULT_CALIBRATED_HOLD_MS,
                 restore_brightness: DEFAULT_RESTORE_BRIGHTNESS,
                 ..PostDrivePolicy::default()
             }),
@@ -400,33 +466,53 @@ impl PostDriveDaemonConfig {
         let poll_interval_ms = cli_flag_value(args, "--vip-atod-poll-ms")
             .or_else(|| get_env("GREENLIGHT_VIP_ATOD_POLL_MS"))
             .and_then(|v| v.trim().parse::<u64>().ok());
-        let vip_atod_poll = cli_flag_value(args, "--vip-atod-poll")
+        let vip_atod_poll_selection = match cli_flag_value(args, "--vip-atod-poll")
             .or_else(|| get_env("GREENLIGHT_VIP_ATOD_POLL"))
             .filter(|s| !s.trim().is_empty())
-            .and_then(|spec| match VipAtodPollConfig::parse_spec(&spec, poll_interval_ms) {
-                Ok(cfg) => Some(cfg),
+        {
+            None => VipAtodPollSelection::Auto {
+                interval_ms: poll_interval_ms,
+            },
+            Some(spec)
+                if spec.trim().eq_ignore_ascii_case("off")
+                    || spec.trim().eq_ignore_ascii_case("none") =>
+            {
+                VipAtodPollSelection::Disabled
+            }
+            Some(spec) => match VipAtodPollConfig::parse_spec(&spec, poll_interval_ms) {
+                Ok(cfg) => VipAtodPollSelection::Explicit(cfg),
                 Err(e) => {
-                    eprintln!("VIP_ATOD_POLL_CONFIG_WARN: {e} (ignoring invalid ATOD poll spec)");
-                    None
+                    eprintln!("VIP_ATOD_POLL_CONFIG_WARN: {e} (failing closed with ATOD poll disabled)");
+                    VipAtodPollSelection::Disabled
                 }
-            });
+            },
+        };
 
         let enabled = args.iter().any(|a| a == "--enable-postdrive-sync")
             || env_truthy_lookup(&get_env, "GREENLIGHT_ENABLE_POSTDRIVE_SYNC");
+        let vip_atod_poll = match vip_atod_poll_selection {
+            VipAtodPollSelection::Explicit(cfg) => Some(cfg),
+            VipAtodPollSelection::Disabled => None,
+            VipAtodPollSelection::Auto { interval_ms } => {
+                enabled.then(|| VipAtodPollConfig::mazda_gen1_battery_default(interval_ms))
+            }
+        };
         if !enabled {
             return Self {
                 vip_atod_poll,
+                vip_atod_poll_selection,
                 ..Self::default()
             };
         }
 
         // Accept `--atod-calibration`, `GREENLIGHT_ATOD_CALIBRATION_PATH`, and `#3`-harmonized
-        // `GREENLIGHT_ATOD_CALIBRATION` fallback.
+        // `GREENLIGHT_ATOD_CALIBRATION`, defaulting to RAM-staged Mazda Gen-1 calibration JSON.
         let atod_calibration_path = cli_flag_value(args, "--atod-calibration")
             .or_else(|| get_env("GREENLIGHT_ATOD_CALIBRATION_PATH"))
             .or_else(|| get_env("GREENLIGHT_ATOD_CALIBRATION"))
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_MAZDA_GEN1_ATOD_CALIBRATION_PATH));
 
         let profile_path = cli_flag_value(args, "--postdrive-profile")
             .or_else(|| get_env("GREENLIGHT_POSTDRIVE_PROFILE_PATH"))
@@ -436,10 +522,26 @@ impl PostDriveDaemonConfig {
 
         Self {
             enabled: true,
-            atod_calibration_path,
+            atod_calibration_path: Some(atod_calibration_path),
             profile_path: Some(profile_path),
             vip_atod_poll,
+            vip_atod_poll_selection,
             ..Self::default()
+        }
+    }
+
+    /// Resolve the active VIP SPI ATOD TX poll config across `--enable-postdrive-sync` and
+    /// `--enable-prewake`. Guarantees **ZERO** unsolicited VIP TX frames on default v1.0 boots
+    /// while auto-enabling verified `0x0080 [0x03]` battery polling when either feature opts in.
+    pub fn effective_vip_atod_poll(&self, prewake_enabled: bool) -> Option<VipAtodPollConfig> {
+        if self.vip_atod_poll.is_some() {
+            return self.vip_atod_poll;
+        }
+        match self.vip_atod_poll_selection {
+            VipAtodPollSelection::Explicit(cfg) => Some(cfg),
+            VipAtodPollSelection::Disabled => None,
+            VipAtodPollSelection::Auto { interval_ms } => (self.enabled || prewake_enabled)
+                .then(|| VipAtodPollConfig::mazda_gen1_battery_default(interval_ms)),
         }
     }
 
@@ -462,7 +564,7 @@ impl PostDriveDaemonConfig {
                 }
                 Err(e) => {
                     eprintln!(
-                        "GREENLIGHT_POSTDRIVE_ATOD_WARN: {e} (failing closed to 45s uncalibrated cap)"
+                        "GREENLIGHT_POSTDRIVE_ATOD_WARN: {e} (failing closed to 35s uncalibrated cap)"
                     );
                 }
             }
@@ -865,7 +967,8 @@ impl PostDriveRuntime {
         R: CarPlayApRestorer,
     {
         let policy = sanitize_daemon_policy(cfg.policy.clone());
-        let controller = PostDriveController::new(policy.clone(), cfg.telemetry_mode());
+        let mode = cfg.telemetry_mode();
+        let controller = PostDriveController::new(effective_daemon_policy(&policy, mode), mode);
         let default_iface = cfg
             .profile
             .as_ref()
@@ -1092,7 +1195,7 @@ impl PostDriveRuntime {
                     self.atod_loaded = true;
                     self.last_atod_err = None;
                     let _ = self.controller.reconfigure_while_driving(
-                        self.policy.clone(),
+                        effective_daemon_policy(&self.policy, BatteryTelemetryMode::Calibrated),
                         BatteryTelemetryMode::Calibrated,
                     );
                     println!(
@@ -1106,7 +1209,7 @@ impl PostDriveRuntime {
                         && self.last_atod_err.as_deref() != Some(e.as_str())
                     {
                         eprintln!(
-                            "GREENLIGHT_POSTDRIVE_ATOD_WARN: {e} (failing closed to 45s uncalibrated cap)"
+                            "GREENLIGHT_POSTDRIVE_ATOD_WARN: {e} (failing closed to 35s uncalibrated cap)"
                         );
                         self.last_atod_err = Some(e);
                     }
@@ -1121,9 +1224,10 @@ impl PostDriveRuntime {
                         self.policy = overrides.apply_sanitized();
                     }
                     self.default_iface = profile.wifi.iface.clone();
+                    let mode = self.controller.telemetry_mode();
                     let _ = self.controller.reconfigure_while_driving(
-                        self.policy.clone(),
-                        self.controller.telemetry_mode(),
+                        effective_daemon_policy(&self.policy, mode),
+                        mode,
                     );
                     println!(
                         "GREENLIGHT_POSTDRIVE_PROFILE_LOADED: ssid={:?} iface={} ota_configured={}",
@@ -2540,5 +2644,150 @@ mod tests {
             |k| (k == "GREENLIGHT_VIP_ATOD_POLL").then(|| "0x0051".into()),
         );
         assert!(env_bad.vip_atod_poll.is_none());
+        assert!(env_bad.effective_vip_atod_poll(true).is_none());
+    }
+
+    #[test]
+    fn mazda_gen1_empirical_50s_ceiling_atod_json_and_opt_in_0x0080_ch3_default() {
+        // 1. Committed bench-verified board/mazda-gen1/atod-calibration.json loads cleanly and
+        //    decodes all 7 real-silicon DPS-150 sweep points (11.50 V..14.20 V) inside ±35 mV!
+        let repo_cal_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../board/mazda-gen1/atod-calibration.json");
+        let cal = load_atod_calibration_file(&repo_cal_path)
+            .expect("board/mazda-gen1/atod-calibration.json must load cleanly");
+        assert_eq!(cal.msg_id, MSG_ATOD_RESPONSE_1);
+        assert_eq!(cal.byte_offset, 0);
+        assert_eq!(cal.width, AtodSampleWidth::U16(AtodByteOrder::LittleEndian));
+
+        let mut vip_state = VipLinkState::new();
+        vip_state.set_atod_calibration(Some(cal));
+        for &(raw, expected_mv) in &[
+            (763u16, 14_200u32),
+            (708, 13_200),
+            (675, 12_600),
+            (654, 12_200),
+            (646, 12_020),
+            (638, 11_900),
+            (616, 11_500),
+        ] {
+            let frame = VipMessage {
+                msg_id: MSG_ATOD_RESPONSE_1,
+                payload: raw.to_le_bytes().to_vec(),
+            }
+            .encode();
+            let (_, evs) = vip_state.on_rx_frame(&frame, false);
+            assert_eq!(evs.len(), 1);
+            match evs[0] {
+                CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv }) => {
+                    let residual = (voltage_mv as i64 - expected_mv as i64).abs();
+                    assert!(
+                        residual <= 35,
+                        "raw={raw} decoded {voltage_mv} mV vs {expected_mv} mV (residual {residual} mV > 35 mV)"
+                    );
+                }
+                ref other => panic!("expected BatteryVoltageMv, got {other:?}"),
+            }
+        }
+
+        // 2. Mazda Gen-1 hold ceiling clamps cleanly inside empirical 60.0 s post-0x0041 VIP hard-cut:
+        //    <= 50 s hard cap, 45 s calibrated default, 35 s uncalibrated fail-closed cap.
+        let def_cfg = PostDriveDaemonConfig::default();
+        assert_eq!(
+            def_cfg.policy.max_hold_ms,
+            MAZDA_GEN1_DEFAULT_CALIBRATED_HOLD_MS
+        );
+        let over_policy = PostDrivePolicyOverrides {
+            max_hold_ms: Some(120_000),
+            ..PostDrivePolicyOverrides::default()
+        }
+        .apply_sanitized();
+        assert_eq!(over_policy.max_hold_ms, MAZDA_GEN1_MAX_HOLD_MS);
+        assert_eq!(
+            effective_daemon_policy(&over_policy, BatteryTelemetryMode::Calibrated).max_hold_ms,
+            MAZDA_GEN1_MAX_HOLD_MS
+        );
+        assert_eq!(
+            effective_daemon_policy(&over_policy, BatteryTelemetryMode::Uncalibrated).max_hold_ms,
+            MAZDA_GEN1_UNCALIBRATED_MAX_HOLD_MS
+        );
+        let short_policy = PostDrivePolicyOverrides {
+            max_hold_ms: Some(20_000),
+            ..PostDrivePolicyOverrides::default()
+        }
+        .apply_sanitized();
+        assert_eq!(
+            effective_daemon_policy(&short_policy, BatteryTelemetryMode::Uncalibrated).max_hold_ms,
+            20_000
+        );
+
+        // 3. Strictly opt-in active VIP ATOD 0x0080 [0x03] default & RAM calibration path:
+        //    - Default v1.0 daily driver (both OFF): ZERO extra VIP TX, no default cal path.
+        let v1 = PostDriveDaemonConfig::parse_flags_with_env(&["greenlightd".into()], |_| None);
+        assert!(!v1.enabled);
+        assert!(v1.atod_calibration_path.is_none());
+        assert!(v1.vip_atod_poll.is_none());
+        assert!(v1.effective_vip_atod_poll(false).is_none());
+
+        //    - --enable-prewake alone auto-defaults to 0x0080 [0x03] @ 2 s (or --vip-atod-poll-ms).
+        let prewake_poll = v1
+            .effective_vip_atod_poll(true)
+            .expect("prewake must auto-enable verified 0x0080 [0x03] poll");
+        assert_eq!(prewake_poll.msg_id, MSG_ATOD_REQUEST_1);
+        assert_eq!(prewake_poll.payload_bytes(), &[MAZDA_GEN1_ATOD_BATTERY_CHANNEL]);
+        assert_eq!(prewake_poll.interval_ms, DEFAULT_VIP_ATOD_POLL_INTERVAL_MS);
+
+        let prewake_fast = PostDriveDaemonConfig::parse_flags_with_env(
+            &[
+                "greenlightd".into(),
+                "--vip-atod-poll-ms".into(),
+                "1000".into(),
+            ],
+            |_| None,
+        );
+        assert!(prewake_fast.effective_vip_atod_poll(false).is_none());
+        assert_eq!(
+            prewake_fast.effective_vip_atod_poll(true).unwrap().interval_ms,
+            1_000
+        );
+
+        //    - --enable-postdrive-sync auto-defaults to 0x0080 [0x03] @ 2 s + RAM /etc/greenlight/atod-calibration.json.
+        let pd = PostDriveDaemonConfig::parse_flags_with_env(
+            &["greenlightd".into(), "--enable-postdrive-sync".into()],
+            |_| None,
+        );
+        assert!(pd.enabled);
+        assert_eq!(
+            pd.atod_calibration_path,
+            Some(PathBuf::from(DEFAULT_MAZDA_GEN1_ATOD_CALIBRATION_PATH))
+        );
+        let pd_poll = pd.vip_atod_poll.expect("postdrive auto-default ATOD poll");
+        assert_eq!(pd_poll.msg_id, MSG_ATOD_REQUEST_1);
+        assert_eq!(pd_poll.payload_bytes(), &[0x03]);
+        assert_eq!(pd_poll.interval_ms, DEFAULT_VIP_ATOD_POLL_INTERVAL_MS);
+
+        //    - Explicit `--vip-atod-poll off` or invalid MsgID fails closed to None even when opted in!
+        let pd_off = PostDriveDaemonConfig::parse_flags_with_env(
+            &[
+                "greenlightd".into(),
+                "--enable-postdrive-sync".into(),
+                "--vip-atod-poll".into(),
+                "off".into(),
+            ],
+            |_| None,
+        );
+        assert!(pd_off.vip_atod_poll.is_none());
+        assert!(pd_off.effective_vip_atod_poll(true).is_none());
+
+        let pd_bad = PostDriveDaemonConfig::parse_flags_with_env(
+            &[
+                "greenlightd".into(),
+                "--enable-postdrive-sync".into(),
+                "--vip-atod-poll".into(),
+                "0x0051".into(),
+            ],
+            |_| None,
+        );
+        assert!(pd_bad.vip_atod_poll.is_none());
+        assert!(pd_bad.effective_vip_atod_poll(true).is_none());
     }
 }

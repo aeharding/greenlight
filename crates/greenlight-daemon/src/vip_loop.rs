@@ -615,7 +615,10 @@ fn run_daemon_vip_loop(
     let mut irq_count: u64 = 0;
     let mut tx_data_count: u64 = 0;
 
-    if let Some(ref poll_cfg) = args.postdrive_cfg.vip_atod_poll {
+    let active_atod_poll = args
+        .postdrive_cfg
+        .effective_vip_atod_poll(args.prewake_cfg.enabled);
+    if let Some(ref poll_cfg) = active_atod_poll {
         println!(
             "VIP_ATOD_POLL_ENABLED: msg_id=0x{:04x} payload={:02x?} interval_ms={}",
             poll_cfg.msg_id,
@@ -1023,7 +1026,7 @@ fn run_daemon_vip_loop(
             last_hb = Instant::now();
         }
 
-        if let Some(ref poll_cfg) = args.postdrive_cfg.vip_atod_poll {
+        if let Some(ref poll_cfg) = active_atod_poll {
             let now_ms = started.elapsed().as_millis() as u64;
             if poll_cfg.is_poll_due(
                 now_ms,

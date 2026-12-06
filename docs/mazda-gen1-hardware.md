@@ -185,10 +185,12 @@ All RX messages use **LSB-first packed PID bitmasks** (`libjcimod_can.so::MODCAN
      - `sdlp_serial_if.c:369`: `Success in setting baud rate as 4101 kbps` — **`4101` decimal == `0o10005` == `libc::B500000` (`500,000 bps`)** in Linux `<asm-generic/termbits.h>` (JCI printed the `speed_t` enum constant verbatim).
      - `sdlp_protocol.c:454`: `RX Memory: Allocated 100 x 16 blocks of data memory`; `sm.conf:514-515` pins `jciTds` to CPU1 (`affinity_mask="0x02"`) matching IRQ 62 (`SW00126089`).
 
-2. **`ATOD 0x0081` / `0x0083` Battery Monitor (`vim_app` + `libjcivim_api.so` + `svcjciblmsystem.so` + `libjcimod_can.so`):**
-   - Disassembly of `/jci/vim/vim_app::iuc_Rx_Process_Request @ 0xda84..0xdaf8` confirms exact RX MsgIDs **`0x0081`** (`0xda88`) and **`0x0083`** (`0xda94`), both forwarded verbatim via `iuc_queueMessage @ 0xdaa0` and logged at `0x1bdbc` as `"ATOD or Batt Monitor response received."`.
-   - `/jci/lib/libjcivim_api.so` defines `VIM_CMD_ATOD_SEND_MESSAGE` for outbound ATOD commands.
-   - Neither `vim_app`, `libjcivim_api.so`, `svcjciblmsystem.so` (which reacts to battery OOB via VIP `Safe_Shutdown` `0x00e1`, `"Voltage out of bounds detected!" @ 0x136be4`), nor `libjcimod_can.so` (`VBS_BUS_CAN_BatteryVoltage` is a 1-byte Public CAN flag) performs ADC-count-to-mV scaling. `vip.rs` therefore captures raw `0x0081`/`0x0083` frames into `AtodSample` and requires an explicit bench-verified `AtodCalibration` (fail-closed; no fabricated default mV scale).
+2. **`ATOD 0x0080 [0x03]` → `0x0081` Battery Monitor & VIP Hard-Cut Ceiling *(Bench-Calibrated on Real Silicon!)*:**
+   - Disassembly of `/jci/vim/vim_app::iuc_Rx_Process_Request @ 0xda84..0xdaf8` and stock `libjcitaplgatodl.so` plus live 16-channel sweep (`12.02 V` vs `13.20 V`) verified the exact request/response protocol:
+     - **Host TX request:** `msg_id = 0x0080`, `len = 1`, `payload = [0x03]` (ADC channel 3; responds live throughout ACC-OFF power-hold; `0x0082` returns empty `0x0083 len=0`).
+     - **VIP RX response:** `msg_id = 0x0081`, `len = 2`, `byte_offset = 0`, `width = U16 LittleEndian` (10-bit ADC count).
+   - **7-point PSU calibration (`11.50 V`..`14.20 V`):** `14.20 V → 763`, `13.20 V → 708`, `12.60 V → 675`, `12.20 V → 654`, `12.02 V → 646`, `11.90 V → 638`, `11.50 V → 616` → **`18.367 mV/LSB + 186 mV`** (`board/mazda-gen1/atod-calibration.json`, all 5 intermediate residuals within `±31 mV`). Staged into initramfs RAM `/etc/greenlight/atod-calibration.json`; Layer-1 `vip.rs` remains fail-closed unless an explicit `AtodCalibration` is loaded.
+   - **Empirical VIP Power-Hold Hard-Cut Ceiling (`MSG_POWER_HOLD 0x0043='1'`):** With ACC OFF at `T = 0.000 s`, USB/SD rail drops at `T + 0.130 s`, `gpio106` rises at `T + 0.238 s`, VIP sends `0x0044 [02, 00]` at `T + 1.032 s` and `0x0041 [02, 00]` at `T + 3.716 s`, secondary rail drops at `T + 18–20 s` (`0.52 A → 0.336 A`), and VIP **hard-cuts power at `T + 63.82 s` (exact `60.0 s` post-`0x0041`, zero `0x00e1` warning)** → `0.002 A` deep sleep at `64.58 s`. Mazda Gen-1 daemon post-drive/pre-wake holds are clamped to `<= 50 s` (`45 s` calibrated / `35 s` uncalibrated; `53 s` Pre-Wake VIP ceiling) to guarantee `>= 10 s` clean-teardown margin.
 
 3. **`GPIO43` (`GPIO2_IO11` / `DI_VIP_SHIFTR`) Active-HIGH 5-Way Double-Inversion Proof:**
    - Raw hardware pin in live stock `/tmp/dbg/gpio` at idle (not in Reverse): `gpio-43 (DI_VIP_SHIFTR) in lo` (`0`).
@@ -199,12 +201,11 @@ All RX messages use **LSB-first packed PID bitmasks** (`libjcimod_can.so::MODCAN
      - `/usr/bin/v4lcapture::CV4LPortPinListener::process @ 0x1feec`: `eor r0, r0, #1` (`'0'` → Reverse active, `'1'` → inactive).
    - Therefore, on raw Mainline Linux 7 `/sys/class/gpio/gpio43/value` (`active_low = 0`), **`GPIO43` is active-HIGH (`1` = Reverse ON, `0` = Normal)**.
 
-### 8.3 Remaining Stock-NAND & Live-Bench Verification Items (`t54`)
+### 8.3 Remaining Stock-NAND & Live-Bench Verification Items
 
 | Item | Why Still Gated / Deferred | Exact Target to Pull / Measure |
 |---|---|---|
 | **Live vehicle / donor TAU validation of `VBS_RADIO` (`0x0192`, `0x01a1`, `0x01b4`, `0x0195..0x0198`, `0x01b5`)** | Wire framing & NA step math are 100% binary-verified from `74.00.324A NA` `libjcimod_{radio,am,can}.so`, but bench lacks a physical TAU so `vip_radio_tx_enabled` / `vip_radio_rx_enabled` stay opt-in (`false`) by default. | Enable opt-in flags on vehicle / donor TAU; also confirm `0x0192` `SUBCMD_SEEK (0x03)` `arg` (`0x01`=Up / `0x02`=Down) live. |
 | **Exact `SDLP` binary packet framing on `UART5`** | `RS485_BAUD = 500_000`, `O_RDONLY`, and `gpio-102` `LOW` are verified, while `JciTdsParser` `0xA5 0x5A` / `$TDS,...` framing remains provisional bench/sim framing. | Pull `/jci/tds/svcjcitds.so` (`sdlp_protocol.c`) from stock NAND rootfs (read-only) + capture live `/dev/ttymxc4` bytes with a TAU attached. |
 | **Explicit `pinctrl_uart5` DTS node (optional)** | Omitting `pinctrl-0` works safely across soft-kexec, preserving stock `KEY_COL1`/`KEY_ROW1` muxing. | Read 5 IOMUXC registers via `devmem` on stock boot (`0x020e0200`, `0x020e0204`, `0x020e05d0`, `0x020e05d4`, `0x020e0940`) if explicit `pinctrl_uart5` is ever desired for cold boot. |
-| **ATOD TX poll MsgID & ADC-to-mV scaling** | `0x0081`/`0x0083` RX IDs are verified, but scaling lives outside `vim_app` / `svcjciblmsystem.so` / `libjcimod_can.so`. | Pull `/jci/testdiag/svcjcitestdiag.so` (or `ATODIFM` owner) from stock NAND and sweep DPS-150 (`11.0 V` → `14.4 V`) while logging raw `0x0081`/`0x0083` bytes via `VipLinkState::last_atod_sample()`. |
 | **`GPIO43` live Reverse transition edge** | 5-way double-inversion proof establishes raw active-HIGH (`0` idle → `1` Reverse). | Confirm `0 -> 1` transition on `/sys/class/gpio/gpio43/value` when asserting bench Reverse trigger before enabling `LinuxReverseGpio` live. |
