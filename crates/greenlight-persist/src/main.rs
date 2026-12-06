@@ -1,0 +1,336 @@
+//! `greenlight-persist` CLI — Removable SD/USB Persistent State & Key Vault Tool.
+//!
+//! Subcommands:
+//!   status           Show detected storage mode (Removable vs InMemory), settings & vaults
+//!   restore          Restore BlueZ & CarPlay/HomeKit key vaults into volatile runtime dirs
+//!   sync             Atomically sync changed BlueZ & CarPlay/HomeKit vaults to removable storage
+//!   quiesce          Flush dirty state + syncfs + MS_REMOUNT|MS_RDONLY for 0.41 s ACC-OFF cut
+//!   settings show    Print current validated UserSettings JSON
+//!   settings reset   Reset UserSettings to clean defaults and persist atomically
+
+use greenlight_persist::{
+    DEFAULT_ACC_OFF_QUIESCE_BUDGET, DEFAULT_BLUEZ_RUNTIME_DIR, DEFAULT_CARPLAY_RUNTIME_DIR,
+    DiscoveryConfig, PersistConfig, PersistManager, StorageMode, StoragePolicy, VaultBinding,
+    VaultRestoreOutcome, VaultSyncOutcome, native_storage_platform,
+};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version") {
+        println!("greenlight-persist {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    let code = match args[0].as_str() {
+        "status" => cmd_status(&args[1..]),
+        "restore" => cmd_restore(&args[1..]),
+        "sync" => cmd_sync(&args[1..]),
+        "quiesce" => cmd_quiesce(&args[1..]),
+        "settings" => cmd_settings(&args[1..]),
+        other => {
+            eprintln!("error: unknown subcommand `{other}`\n");
+            print_usage();
+            1
+        }
+    };
+    ExitCode::from(code as u8)
+}
+
+fn print_usage() {
+    println!(
+        "\
+greenlight-persist {} — Crash-Safe Removable SD/USB Persistence (Zero Internal Flash Writes)
+
+USAGE:
+  greenlight-persist status   [OPTIONS]
+  greenlight-persist restore  [OPTIONS]
+  greenlight-persist sync     [OPTIONS]
+  greenlight-persist quiesce  [OPTIONS] [--budget-ms <MS>]
+  greenlight-persist settings show|reset [OPTIONS]
+
+OPTIONS:
+  --data-dir <DIR>       Explicit data directory (validated removable unless --explicit-dir)
+  --explicit-dir         Allow non-removable/desktop directory (for dev/sim/tests)
+  --bluez-dir <DIR>      Live BlueZ runtime dir (default: {DEFAULT_BLUEZ_RUNTIME_DIR})
+  --carplay-dir <DIR>    Live CarPlay/HomeKit key dir (default: {DEFAULT_CARPLAY_RUNTIME_DIR})
+  --no-auto-mount        Do not auto-mount unmounted /dev/sd* removable partitions
+  --budget-ms <MS>       ACC-OFF quiesce flush budget in ms (default: 250; power cut at 410 ms)
+
+ENVIRONMENT:
+  GREENLIGHT_DATA_DIR    Default for --data-dir if set",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+struct CommonOpts {
+    cfg: PersistConfig,
+    budget: Duration,
+}
+
+fn parse_common(args: &[String], allow_budget: bool) -> Result<CommonOpts, String> {
+    let mut data_dir = std::env::var("GREENLIGHT_DATA_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut explicit_dir = false;
+    let mut bluez_dir = PathBuf::from(DEFAULT_BLUEZ_RUNTIME_DIR);
+    let mut carplay_dir = PathBuf::from(DEFAULT_CARPLAY_RUNTIME_DIR);
+    let mut allow_auto_mount = true;
+    let mut budget = DEFAULT_ACC_OFF_QUIESCE_BUDGET;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => data_dir = Some(PathBuf::from(next_val(args, &mut i, "--data-dir")?)),
+            "--explicit-dir" => explicit_dir = true,
+            "--bluez-dir" => bluez_dir = PathBuf::from(next_val(args, &mut i, "--bluez-dir")?),
+            "--carplay-dir" => {
+                carplay_dir = PathBuf::from(next_val(args, &mut i, "--carplay-dir")?)
+            }
+            "--no-auto-mount" => allow_auto_mount = false,
+            "--budget-ms" if allow_budget => {
+                let raw = next_val(args, &mut i, "--budget-ms")?;
+                let ms: u64 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --budget-ms `{raw}`"))?;
+                budget = Duration::from_millis(ms);
+            }
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+        i += 1;
+    }
+
+    let policy = if explicit_dir {
+        StoragePolicy::ExplicitDirectory
+    } else {
+        StoragePolicy::RemovableOnly
+    };
+
+    let cfg = PersistConfig {
+        discovery: DiscoveryConfig {
+            policy,
+            explicit_dir: data_dir,
+            allow_auto_mount,
+            ..DiscoveryConfig::default()
+        },
+        vaults: vec![
+            VaultBinding::bluez(bluez_dir),
+            VaultBinding::carplay_homekit(carplay_dir),
+        ],
+    };
+
+    Ok(CommonOpts { cfg, budget })
+}
+
+fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+    *idx += 1;
+    args.get(*idx)
+        .cloned()
+        .ok_or_else(|| format!("missing value for `{flag}`"))
+}
+
+fn cmd_status(args: &[String]) -> i32 {
+    let opts = match parse_common(args, false) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let mgr = PersistManager::open(opts.cfg, native_storage_platform());
+    match mgr.storage_mode() {
+        StorageMode::Persistent {
+            data_dir,
+            mount_point,
+            backing_device,
+            fstype,
+        } => {
+            println!("STORAGE_MODE: Persistent");
+            println!("  data_dir:       {}", data_dir.display());
+            println!(
+                "  mount_point:    {}",
+                mount_point
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<none>".to_string())
+            );
+            println!(
+                "  backing_device: {}",
+                backing_device.as_deref().unwrap_or("<unknown>")
+            );
+            println!("  fstype:         {}", fstype.as_deref().unwrap_or("<unknown>"));
+        }
+        StorageMode::InMemory { reason } => {
+            println!("STORAGE_MODE: InMemory ({reason})");
+        }
+    }
+    println!(
+        "SETTINGS: gen={} status={:?} presets={} night_auto_off={:?} home_mode={:?}",
+        mgr.settings_generation(),
+        mgr.settings_load_status(),
+        mgr.settings().tuner.presets.len(),
+        mgr.settings().display.auto_screen_off,
+        mgr.settings().commander.home_button_mode
+    );
+    println!(
+        "CARPLAY_PAIRINGS: gen={} status={:?} controllers={}",
+        mgr.pairings_generation(),
+        mgr.pairings_load_status(),
+        mgr.carplay_pairings().controllers.len()
+    );
+    0
+}
+
+fn cmd_restore(args: &[String]) -> i32 {
+    let opts = match parse_common(args, false) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let mgr = PersistManager::open(opts.cfg, native_storage_platform());
+    match mgr.restore_all_vaults() {
+        Ok(outcomes) => {
+            for o in outcomes {
+                match o {
+                    VaultRestoreOutcome::Restored {
+                        vault,
+                        file_count,
+                        raw_bytes,
+                        recovered_from_backup,
+                    } => println!(
+                        "RESTORE_OK [{vault}]: files={file_count} bytes={raw_bytes} recovered_from_backup={recovered_from_backup}"
+                    ),
+                    VaultRestoreOutcome::NoPersistedVault { vault } => {
+                        println!("RESTORE_SKIP [{vault}]: no persisted vault yet")
+                    }
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("RESTORE_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_sync(args: &[String]) -> i32 {
+    let opts = match parse_common(args, false) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let mgr = PersistManager::open(opts.cfg, native_storage_platform());
+    if !mgr.storage_mode().is_persistent() {
+        println!("SYNC_SKIP: storage is InMemory (no removable partition mounted)");
+        return 0;
+    }
+    match mgr.sync_all_vaults() {
+        Ok(outcomes) => {
+            for o in outcomes {
+                match o {
+                    VaultSyncOutcome::Synced {
+                        vault,
+                        file_count,
+                        raw_bytes,
+                        generation,
+                    } => println!(
+                        "SYNC_OK [{vault}]: files={file_count} bytes={raw_bytes} gen={generation}"
+                    ),
+                    VaultSyncOutcome::Unchanged { vault, file_count } => {
+                        println!("SYNC_UNCHANGED [{vault}]: files={file_count}")
+                    }
+                    VaultSyncOutcome::RuntimeEmpty { vault } => {
+                        println!("SYNC_EMPTY [{vault}]: runtime directory empty")
+                    }
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("SYNC_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_quiesce(args: &[String]) -> i32 {
+    let opts = match parse_common(args, true) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let mut mgr = PersistManager::open(opts.cfg, native_storage_platform());
+    let rep = mgr.quiesce_for_power_loss(opts.budget);
+    println!(
+        "QUIESCE_DONE: elapsed_ms={} within_410ms={} persistent={} synced_fs={} remounted_ro={} synced_vaults={}",
+        rep.elapsed.as_millis(),
+        rep.within_power_cut_window,
+        rep.storage_was_persistent,
+        rep.filesystem_synced,
+        rep.remounted_read_only,
+        rep.synced_vaults.len()
+    );
+    for w in &rep.warnings {
+        eprintln!("QUIESCE_WARN: {w}");
+    }
+    if rep.storage_was_persistent && !rep.filesystem_synced {
+        1
+    } else {
+        0
+    }
+}
+
+fn cmd_settings(args: &[String]) -> i32 {
+    let Some(action) = args.first().map(String::as_str) else {
+        eprintln!("error: `settings` requires subcommand `show` or `reset`");
+        return 1;
+    };
+    let opts = match parse_common(&args[1..], false) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let mut mgr = PersistManager::open(opts.cfg, native_storage_platform());
+    match action {
+        "show" => match serde_json::to_string_pretty(mgr.settings()) {
+            Ok(json) => {
+                println!("{json}");
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
+        "reset" => match mgr.reset_settings() {
+            Ok(out) => {
+                println!("SETTINGS_RESET_OK: {out:?}");
+                0
+            }
+            Err(e) => {
+                eprintln!("SETTINGS_RESET_FAIL: {e}");
+                1
+            }
+        },
+        other => {
+            eprintln!("error: unknown settings action `{other}` (use `show` or `reset`)");
+            1
+        }
+    }
+}

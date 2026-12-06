@@ -12,6 +12,7 @@ members = [
     "crates/greenlight-fastconnect",
     "crates/greenlight-daemon",
     "crates/greenlight-boot",
+    "crates/greenlight-persist",
 ]
 
 [workspace.package]
