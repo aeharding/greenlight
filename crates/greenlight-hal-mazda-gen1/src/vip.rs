@@ -575,6 +575,7 @@ pub struct VipLinkState {
     /// OR'd together so a lagging `0` on one message cannot cancel an active `1` on the other (FMVSS 111).
     gpio_status_reverse: bool,
     reverse_lamp_active: bool,
+    hw_reverse_engaged: bool,
     bus_reverse_announced: Option<bool>,
     pub atod_frames_rx: u64,
     last_atod_sample: Option<AtodSample>,
@@ -617,6 +618,7 @@ impl VipLinkState {
             acc_off_seen: false,
             gpio_status_reverse: false,
             reverse_lamp_active: false,
+            hw_reverse_engaged: false,
             bus_reverse_announced: None,
             atod_frames_rx: 0,
             last_atod_sample: None,
@@ -636,6 +638,17 @@ impl VipLinkState {
     /// True if either VehicleBus Reverse indicator (`0x00c0[3]` or `0x0118[1]`) is currently active.
     pub fn is_bus_reverse_engaged(&self) -> bool {
         self.gpio_status_reverse || self.reverse_lamp_active
+    }
+
+    /// Mirror direct SoC `GPIO43` (`DI_VIP_SHIFTR`) Reverse state into the VIP link state so
+    /// cold-boot `MSG_SYS_HELLO` (`0x0002`) never disables `MSG_CAM_PWR_EN` while Reverse is active.
+    pub fn set_hw_reverse_engaged(&mut self, engaged: bool) {
+        self.hw_reverse_engaged = engaged;
+    }
+
+    /// True if either VehicleBus Reverse or direct hardware `GPIO43` Reverse is active.
+    pub fn is_any_reverse_engaged(&self) -> bool {
+        self.is_bus_reverse_engaged() || self.hw_reverse_engaged
     }
 
     fn emit_bus_reverse_edge(&mut self, events: &mut Vec<CarEvent>) {
@@ -837,10 +850,14 @@ impl VipLinkState {
         match msg.msg_id {
             MSG_SYS_HELLO => {
                 self.vip_hello_seen = true;
-                // Mirror vim_app: send SPI Comm Ready (0x0160) + sync MIC/CAM defaults!
+                // Mirror vim_app: send SPI Comm Ready (0x0160) + sync MIC/CAM defaults,
+                // never disabling camera power if VehicleBus or GPIO43 Reverse is already active!
                 self.enqueue(VipMessage::empty(MSG_SPI_COMM_READY));
                 self.enqueue(VipMessage::ascii_bool(MSG_MIC_PWR_EN, true));
-                self.enqueue(VipMessage::ascii_bool(MSG_CAM_PWR_EN, false));
+                self.enqueue(VipMessage::ascii_bool(
+                    MSG_CAM_PWR_EN,
+                    self.is_any_reverse_engaged(),
+                ));
             }
             MSG_HB_REQ => {
                 self.hb_requests += 1;
@@ -1194,6 +1211,9 @@ pub mod linux {
         }
 
         /// Wait for VIP falling-edge IRQ on GPIO 42 (or timeout in ms).
+        ///
+        /// On a poll timeout, checks `is_irq_low()` so a cold-boot IRQ asserted before
+        /// `edge="falling"` was armed (or held low across a missed edge) recovers immediately.
         pub fn wait_irq(&mut self, timeout_ms: i32) -> bool {
             let Some(ref mut f) = self.irq_gpio else {
                 std::thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
@@ -1210,6 +1230,9 @@ pub mod linux {
                 let _ = f.seek(SeekFrom::Start(0));
                 let _ = f.read(&mut buf);
                 return true;
+            }
+            if rc == 0 {
+                return self.is_irq_low();
             }
             false
         }
@@ -1242,10 +1265,16 @@ pub mod linux {
         Ok(())
     }
 
+    /// Control `DO_WDI_DISABLE` (`gpio87`: `false` = ARMED / `SM_WD_Start`, `true` = DISABLED / `SM_WD_Disable`).
+    pub fn set_hw_wdi_disabled(disabled: bool) -> std::io::Result<()> {
+        setup_sysfs_gpio_out(HW_WDI_DISABLE_GPIO, disabled)
+    }
+
     fn setup_sysfs_gpio_falling_irq(gpio: u32) -> std::io::Result<File> {
         let _ = std::fs::write("/sys/class/gpio/export", format!("{gpio}\n"));
         let base = format!("/sys/class/gpio/gpio{gpio}");
         std::fs::write(format!("{base}/direction"), "in\n")?;
+        let _ = std::fs::write(format!("{base}/active_low"), "0\n");
         std::fs::write(format!("{base}/edge"), "falling\n")?;
         let mut f = File::open(format!("{base}/value"))?;
         let mut dummy = [0u8; 8];

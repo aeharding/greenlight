@@ -12,9 +12,57 @@ use greenlight_hal::{InputEvent, TouchPhase};
 
 pub const LVDS_UART_DEV: &str = "/dev/ttymxc0";
 pub const LVDS_INT_GPIO: u32 = 164; // GPIO6_IO04 (DI_LVDS_INT)
+
+/// MAX9265 serializer (`0x80`) register `0x95` (`HDCP_CTRL`) = `0x00` (HDCP off).
+/// Verified in stock `lvds_service::LVDS_SerializerEncrypt` (`0x1ff88`) and live cold
+/// `gpio-148` (`DO_LVDS_PWRDWN` `0 -> 1`) wake: clears power-on `0x95 = 0x02` white screen.
+pub const LVDS_SER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x80, 0x95, 0x01, 0x00];
+
+/// MAX9268 deserializer (`0x90`) register `0x95` (`HDCP_CTRL`) = `0x00` (HDCP off).
+/// Verified in stock `lvds_service::LVDS_DeserializerEncrypt` (`0x1fd94`) and live cold wake.
+pub const LVDS_DESER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x90, 0x95, 0x01, 0x00];
+
+/// MAX9268 deserializer (`0x90`) register `0x06` = `0x4f` (`AUTO_RESET` + `DISINT = 0`).
+/// Verified in stock `lvds_service::LVDS_EnableAutoReset` (`0x271d8`) and live cold wake;
+/// bit 5 (`0x20`, `DISINT`) is cleared, matching `lvds_service::LVDS_EnableINT(1)`.
+pub const LVDS_DESER_AUTO_RESET_CMD: [u8; 5] = [0x79, 0x90, 0x06, 0x01, 0x4f];
+
+/// Display MCU `NormalMode` command (`sum[0..10] & 0xff == 0x88`).
+/// Verified in stock `lvds_service::LVDS_SendNormalMode` (`0x37b80`).
+pub const LVDS_NORMAL_MODE_CMD: [u8; 11] = [
+    0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, 0x88,
+];
+
+/// Ordered, idempotent cold-wake UART1 sequence bringing MAX9265/MAX9268 + Display MCU
+/// from `DO_LVDS_PWRDWN` (`gpio-148`) `0 -> 1` power-on to live 60 fps video + touch.
+pub const LVDS_COLD_WAKE_FRAMES: [&[u8]; 4] = [
+    &LVDS_SER_HDCP_OFF_CMD,
+    &LVDS_DESER_HDCP_OFF_CMD,
+    &LVDS_DESER_AUTO_RESET_CMD,
+    &LVDS_NORMAL_MODE_CMD,
+];
+
 pub const LVDS_TOUCH_POLL_CMD: [u8; 11] = [
     0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x03, 0x00, 0x00, 0x00, 0x88,
 ];
+
+/// Compute any remaining cold-boot settle delay (ms) so MAX9265/MAX9268 link-lock has at least
+/// `150 ms` of kernel uptime after DTS `reg_lvds_ser` (`gpio-148 = 1`) before UART1 wake frames
+/// are transmitted. Returns `0` on any boot already past `150 ms` (zero normal-boot overhead).
+pub fn cold_link_settle_delay_ms(proc_uptime: &str) -> u64 {
+    let Some(secs) = proc_uptime
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+    else {
+        return 0;
+    };
+    if !secs.is_finite() || secs < 0.0 {
+        return 0;
+    }
+    let elapsed_ms = (secs * 1000.0) as u64;
+    150u64.saturating_sub(elapsed_ms)
+}
 
 /// Build the exact 11-byte Mazda LVDS backlight brightness frame (`level` in `0..=5000`).
 pub fn encode_brightness_cmd(level: u16) -> [u8; 11] {
@@ -401,13 +449,10 @@ pub mod linux {
             }
         }
 
-        /// Set 7" Mazda display backlight brightness (`0..=5000`, e.g., `5000` = full bright, `1200` = night).
-        ///
-        /// Guards the shared half-duplex UART1 line against active 49.94 Hz display heartbeat pulses
-        /// (`read_rx_pin() == false`) before transmitting and waits for hardware `UART1_USR2.TXDC == 1`
-        /// instead of an unconditional blind sleep. Callers on live hardware should serialize calls
-        /// inside the phase-locked touch polling thread (`wait_next_tx_slot()`).
-        pub fn set_brightness(&mut self, level: u16) -> Result<(), HalError> {
+        /// Transmit a single UART1 frame while RX is parked at ALT5 (`UCR2_RXEN=0`), guarding
+        /// against any active 49.94 Hz display reverse-channel pulse and waiting for hardware
+        /// `UART1_USR2.TXDC == 1` before flushing RX.
+        fn write_guarded_frame(&mut self, frame: &[u8], label: &str) -> Result<(), HalError> {
             self.set_rx_enable(false);
             self.set_rx_mux(5);
             // Wait up to 4 ms for any in-progress 49.94 Hz display pulse on CSI0_DAT11 to go idle HIGH.
@@ -415,16 +460,17 @@ pub mod linux {
             while !self.read_rx_pin() && bus_wait.elapsed() < std::time::Duration::from_millis(4) {
                 std::thread::sleep(std::time::Duration::from_micros(100));
             }
-            let cmd = encode_brightness_cmd(level);
             let tx_start = std::time::Instant::now();
             self.file
-                .write_all(&cmd)
-                .map_err(|e| HalError(format!("lvds brightness write: {e}")))?;
-            // 11 bytes @ 230400 8E1 = ~525 us wire time; wait for TXDC == 1 (bounded 1.5 ms).
-            std::thread::sleep(std::time::Duration::from_micros(450));
+                .write_all(frame)
+                .map_err(|e| HalError(format!("lvds {label} write: {e}")))?;
+            // Each 8E1 byte takes ~47.7 us @ 230400 baud; yield for ~85% of wire time then poll TXDC.
+            let wire_yield_us = (frame.len() as u64).saturating_mul(41).max(160);
+            std::thread::sleep(std::time::Duration::from_micros(wire_yield_us));
             if !self.uart1_page.is_null() {
+                let bound_us = wire_yield_us.saturating_add(1_100);
                 while !self.tx_complete()
-                    && tx_start.elapsed() < std::time::Duration::from_micros(1500)
+                    && tx_start.elapsed() < std::time::Duration::from_micros(bound_us)
                 {
                     std::hint::spin_loop();
                 }
@@ -435,6 +481,54 @@ pub mod linux {
                 let _ = libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
             }
             Ok(())
+        }
+
+        /// Bring MAX9265 serializer, MAX9268 deserializer, and Visteon Display MCU out of cold
+        /// `DO_LVDS_PWRDWN` (`gpio-148`) `0 -> 1` reset into active unencrypted 60 fps video and
+        /// normal operating mode without Stock `lvds_service`.
+        ///
+        /// Safe and idempotent on an already-awake display (legacy soft-kexec or daemon restart):
+        /// each frame waits for idle bus while RX is parked at ALT5 and writes steady-state values
+        /// (`HDCP_CTRL = 0x00`, `MAX9268[0x06] = 0x4f`, `NormalMode`).
+        pub fn cold_wake(&mut self) -> Result<(), HalError> {
+            // Do NOT touch sysfs gpio-148/gpio-160 (claimed by kernel reg_lvds_ser / gpio-hog);
+            // only ensure >= 150 ms kernel uptime for MAX9265/MAX9268 link-lock if called at T~0.
+            if let Ok(uptime) = std::fs::read_to_string("/proc/uptime") {
+                let wait_ms = cold_link_settle_delay_ms(&uptime);
+                if wait_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                }
+            }
+            for (idx, frame) in LVDS_COLD_WAKE_FRAMES.iter().enumerate() {
+                self.write_guarded_frame(frame, "cold_wake")?;
+                // Match live-verified cold gpio-148 0->1 settle cadence: 8 ms after each 5-byte
+                // MAX9265/MAX9268 register write, 12 ms after Display MCU NormalMode (while RX
+                // stays parked at ALT5 so replies never trigger UART1 RX flood).
+                let settle_ms = if idx + 1 < LVDS_COLD_WAKE_FRAMES.len() {
+                    8
+                } else {
+                    12
+                };
+                std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+            }
+            unsafe {
+                let _ = libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
+            }
+            if self.pulse_anchor.is_none() {
+                let _ = self.detect_display_pulse(std::time::Duration::from_millis(24));
+            }
+            Ok(())
+        }
+
+        /// Set 7" Mazda display backlight brightness (`0..=5000`, e.g., `5000` = full bright, `1200` = night).
+        ///
+        /// Guards the shared half-duplex UART1 line against active 49.94 Hz display heartbeat pulses
+        /// (`read_rx_pin() == false`) before transmitting and waits for hardware `UART1_USR2.TXDC == 1`
+        /// instead of an unconditional blind sleep. Callers on live hardware should serialize calls
+        /// inside the phase-locked touch polling thread (`wait_next_tx_slot()`).
+        pub fn set_brightness(&mut self, level: u16) -> Result<(), HalError> {
+            let cmd = encode_brightness_cmd(level);
+            self.write_guarded_frame(&cmd, "brightness")
         }
 
         /// Poll multi-touch coordinates over `/dev/ttymxc0` with zero RX flood / zero parity storms.
@@ -571,5 +665,38 @@ mod tests {
         // Valid idle frame (no fingers) returns Some(empty)
         let idle = [0x79, 0x02, 0x00, 0x08, 0x03, 0, 0, 0, 0, 0, 0, 0, 0x86, 0xff, 0xff];
         assert_eq!(decode_touch_frame(&idle), Some(vec![]));
+    }
+
+    #[test]
+    fn cold_wake_sequence_matches_lvds_service_and_bench_max9265_max9268_frames() {
+        assert_eq!(LVDS_COLD_WAKE_FRAMES.len(), 4);
+        assert_eq!(LVDS_COLD_WAKE_FRAMES[0], &[0x79, 0x80, 0x95, 0x01, 0x00]);
+        assert_eq!(LVDS_COLD_WAKE_FRAMES[1], &[0x79, 0x90, 0x95, 0x01, 0x00]);
+        assert_eq!(LVDS_COLD_WAKE_FRAMES[2], &[0x79, 0x90, 0x06, 0x01, 0x4f]);
+        assert_eq!(
+            LVDS_COLD_WAKE_FRAMES[3],
+            &[0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, 0x88]
+        );
+        // MAX9268 reg 0x06 = 0x4f clears DISINT bit 5 (0x20), subsuming LVDS_EnableINT(1).
+        assert_eq!(LVDS_DESER_AUTO_RESET_CMD[4] & 0x20, 0);
+        // Display MCU NormalMode and TouchPoll frames carry exact additive 8-bit checksums.
+        let normal_sum = LVDS_NORMAL_MODE_CMD[..10]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        assert_eq!(LVDS_NORMAL_MODE_CMD[10], normal_sum);
+        let touch_sum = LVDS_TOUCH_POLL_CMD[..10]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        assert_eq!(LVDS_TOUCH_POLL_CMD[10], touch_sum);
+    }
+
+    #[test]
+    fn cold_link_settle_delay_only_waits_when_uptime_under_150ms() {
+        assert_eq!(cold_link_settle_delay_ms("0.09 0.12\n"), 60);
+        assert_eq!(cold_link_settle_delay_ms("0.15 0.20\n"), 0);
+        assert_eq!(cold_link_settle_delay_ms("1.42 2.10\n"), 0);
+        assert_eq!(cold_link_settle_delay_ms(""), 0);
+        assert_eq!(cold_link_settle_delay_ms("NaN 0.0"), 0);
+        assert_eq!(cold_link_settle_delay_ms("-0.5 0.0"), 0);
     }
 }

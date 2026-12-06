@@ -343,27 +343,158 @@ pub(crate) struct VipThreadArgs {
     pub prewake_bridge: Arc<PreWakeVipBridge>,
 }
 
+const WDI_ARM_MAX_FAILURES: u8 = 3;
+
+/// Check whether arming `DO_WDI_DISABLE` (`gpio87 = 0`) is explicitly disabled for UART2
+/// recovery / debug shells via kernel cmdline token `greenlight.no_wdi_arm=1` or
+/// environment variable `GREENLIGHT_NO_WDI_ARM=1`.
+fn is_wdi_arm_opted_out(cmdline: &str, env_val: Option<&str>) -> bool {
+    if env_val.is_some_and(|v| v.trim() == "1") {
+        return true;
+    }
+    cmdline
+        .split_whitespace()
+        .any(|tok| tok == "greenlight.no_wdi_arm=1")
+}
+
+fn detect_wdi_arm_opted_out() -> bool {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let env_val = std::env::var("GREENLIGHT_NO_WDI_ARM").ok();
+    is_wdi_arm_opted_out(&cmdline, env_val.as_deref())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WdiArmAction {
+    None,
+    Armed,
+    SkippedOptOut,
+    Failed,
+}
+
 struct WdiTracker {
     last_kick: Instant,
     kicks: u64,
+    arm_opted_out: bool,
+    arm_done: bool,
+    arm_failures: u8,
 }
 
 impl WdiTracker {
     fn new() -> Self {
+        Self::with_opt_out(detect_wdi_arm_opted_out())
+    }
+
+    fn with_opt_out(arm_opted_out: bool) -> Self {
         Self {
             last_kick: Instant::now() - Duration::from_secs(1),
             kicks: 0,
+            arm_opted_out,
+            arm_done: false,
+            arm_failures: 0,
         }
     }
 
-    fn kick_if_due(&mut self, telemetry: &vip::linux::VipLiveTelemetry) {
-        if self.last_kick.elapsed() >= Duration::from_millis(400) {
-            if vip::linux::kick_hw_wdi(vip::HW_WDI_GPIO).is_ok() {
+    fn kick_and_arm_with<FK, FA>(
+        &mut self,
+        now: Instant,
+        mut kick_fn: FK,
+        mut arm_fn: FA,
+    ) -> (bool, WdiArmAction)
+    where
+        FK: FnMut() -> std::io::Result<()>,
+        FA: FnMut() -> std::io::Result<()>,
+    {
+        let mut kicked = false;
+        if now.saturating_duration_since(self.last_kick) >= Duration::from_millis(400) {
+            if kick_fn().is_ok() {
                 self.kicks += 1;
-                telemetry.wdi_kicks.store(self.kicks, Ordering::Relaxed);
+                kicked = true;
             }
-            self.last_kick = Instant::now();
+            self.last_kick = now;
         }
+
+        // Fail-closed safety gate: NEVER clear `DO_WDI_DISABLE` (`gpio87 = 0`) until at least
+        // one real `DO_WDI` (`gpio84`) kick has succeeded!
+        let arm_action = if self.kicks >= 1 && !self.arm_done {
+            if self.arm_opted_out {
+                self.arm_done = true;
+                WdiArmAction::SkippedOptOut
+            } else if self.arm_failures < WDI_ARM_MAX_FAILURES {
+                match arm_fn() {
+                    Ok(()) => {
+                        self.arm_done = true;
+                        WdiArmAction::Armed
+                    }
+                    Err(_) => {
+                        self.arm_failures = self.arm_failures.saturating_add(1);
+                        WdiArmAction::Failed
+                    }
+                }
+            } else {
+                WdiArmAction::None
+            }
+        } else {
+            WdiArmAction::None
+        };
+
+        (kicked, arm_action)
+    }
+
+    fn kick_if_due(&mut self, telemetry: &vip::linux::VipLiveTelemetry) {
+        let (kicked, arm_action) = self.kick_and_arm_with(
+            Instant::now(),
+            || vip::linux::kick_hw_wdi(vip::HW_WDI_GPIO),
+            || vip::linux::set_hw_wdi_disabled(false),
+        );
+        if kicked {
+            telemetry.wdi_kicks.store(self.kicks, Ordering::Relaxed);
+        }
+        match arm_action {
+            WdiArmAction::Armed => println!(
+                "VIP_WDI_ARMED: gpio={} disabled=false",
+                vip::HW_WDI_DISABLE_GPIO
+            ),
+            WdiArmAction::SkippedOptOut => println!(
+                "VIP_WDI_ARM_SKIPPED: gpio={} reason=recovery_opt_out (greenlight.no_wdi_arm=1)",
+                vip::HW_WDI_DISABLE_GPIO
+            ),
+            WdiArmAction::Failed => eprintln!(
+                "VIP_WDI_ARM_WARN: failed to clear DO_WDI_DISABLE gpio={} (attempt {}/{})",
+                vip::HW_WDI_DISABLE_GPIO, self.arm_failures, WDI_ARM_MAX_FAILURES
+            ),
+            WdiArmAction::None => {}
+        }
+    }
+}
+
+/// Synchronize VIP `MSG_CAM_PWR_EN` (`0x004b`) with effective Reverse state (OR of hardware
+/// `GPIO43` `DI_VIP_SHIFTR`, VIP bus `0x00c0[3]`/`0x0118[1]`, and bench Reverse override).
+///
+/// Mirrors `rev_now` into `VipLinkState::set_hw_reverse_engaged` so cold-boot `MSG_SYS_HELLO`
+/// (`0x0002`) never emits `MSG_CAM_PWR_EN='0'` while Reverse is active. Returns `Some(enabled)`
+/// whenever a new `0x004b` frame was enqueued.
+fn sync_camera_power_for_reverse(
+    state: &mut vip::VipLinkState,
+    rev_now: bool,
+    last_cam_pwr_en: &mut Option<bool>,
+) -> Option<bool> {
+    state.set_hw_reverse_engaged(rev_now);
+    match *last_cam_pwr_en {
+        None => {
+            *last_cam_pwr_en = Some(rev_now);
+            if rev_now {
+                state.enqueue(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, true));
+                Some(true)
+            } else {
+                None
+            }
+        }
+        Some(prev) if prev != rev_now => {
+            *last_cam_pwr_en = Some(rev_now);
+            state.enqueue(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, rev_now));
+            Some(rev_now)
+        }
+        Some(_) => None,
     }
 }
 
@@ -576,6 +707,12 @@ fn run_daemon_vip_loop(
         }
     }
     state.enqueue_startup_handshake();
+    let mut last_cam_pwr_en: Option<bool> = None;
+    let init_rev_now = state.is_bus_reverse_engaged() || args.dual_rev.is_effective_reverse();
+    if let Some(en) = sync_camera_power_for_reverse(&mut state, init_rev_now, &mut last_cam_pwr_en)
+    {
+        println!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued at startup)");
+    }
 
     let mut last_postdrive_rev =
         state.is_bus_reverse_engaged() || args.dual_rev.is_hardware_reverse();
@@ -647,6 +784,12 @@ fn run_daemon_vip_loop(
         }
 
         wdi.kick_if_due(&args.telemetry);
+        let loop_rev_now = state.is_bus_reverse_engaged() || args.dual_rev.is_effective_reverse();
+        if let Some(en) =
+            sync_camera_power_for_reverse(&mut state, loop_rev_now, &mut last_cam_pwr_en)
+        {
+            println!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued)");
+        }
         drain_persist_quiesce_reports(&args.persist_rt);
         if let Some(ref mut pd) = postdrive_rt
             && pd.is_quiescing_storage()
@@ -732,6 +875,13 @@ fn run_daemon_vip_loop(
                                 direct_hid_sock,
                                 vip_rec,
                             );
+                        }
+                        let rev_edge =
+                            state.is_bus_reverse_engaged() || args.dual_rev.is_effective_reverse();
+                        if let Some(en) =
+                            sync_camera_power_for_reverse(&mut state, rev_edge, &mut last_cam_pwr_en)
+                        {
+                            println!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued on vip edge)");
                         }
                     }
                     CarEvent::Power(PowerEvent::AccChanged { on }) => {
@@ -1453,5 +1603,154 @@ mod tests {
         sync_carplay_hid_live(true, &dual_rev, &live_flag, &hid_state, None, &rec);
         assert!(live_flag.load(Ordering::Acquire));
         assert!(hid_state.lock().unwrap().live);
+    }
+
+    #[test]
+    fn wdi_arm_opt_out_parses_exact_cmdline_token_and_env() {
+        assert!(!is_wdi_arm_opted_out("console=ttymxc1,115200 rdinit=/init", None));
+        assert!(!is_wdi_arm_opted_out("greenlight.no_wdi_arm=0", Some("0")));
+        assert!(!is_wdi_arm_opted_out("foo_greenlight.no_wdi_arm=1", None));
+        assert!(!is_wdi_arm_opted_out("greenlight.no_wdi_arm=10", None));
+        assert!(is_wdi_arm_opted_out(
+            "console=ttymxc1,115200 greenlight.no_wdi_arm=1 rdinit=/init",
+            None
+        ));
+        assert!(is_wdi_arm_opted_out("console=ttymxc1,115200", Some("1")));
+    }
+
+    #[test]
+    fn wdi_tracker_arms_gpio87_once_only_after_live_kick_and_respects_recovery_opt_out() {
+        let mut t = WdiTracker::with_opt_out(false);
+        let t0 = Instant::now();
+        let mut arm_calls = 0usize;
+
+        // Fail-closed: if DO_WDI kick fails, DO_WDI_DISABLE MUST NOT be cleared!
+        let (k0, a0) = t.kick_and_arm_with(
+            t0,
+            || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no gpio84")),
+            || {
+                arm_calls += 1;
+                Ok(())
+            },
+        );
+        assert!(!k0);
+        assert_eq!(a0, WdiArmAction::None);
+        assert_eq!(arm_calls, 0);
+
+        // Once DO_WDI kicks successfully, DO_WDI_DISABLE is armed exactly once.
+        let t1 = t0 + Duration::from_millis(450);
+        let (k1, a1) = t.kick_and_arm_with(
+            t1,
+            || Ok(()),
+            || {
+                arm_calls += 1;
+                Ok(())
+            },
+        );
+        assert!(k1);
+        assert_eq!(a1, WdiArmAction::Armed);
+        assert_eq!(arm_calls, 1);
+
+        // Subsequent kicks never re-write gpio87.
+        let t2 = t1 + Duration::from_millis(450);
+        let (k2, a2) = t.kick_and_arm_with(
+            t2,
+            || Ok(()),
+            || {
+                arm_calls += 1;
+                Ok(())
+            },
+        );
+        assert!(k2);
+        assert_eq!(a2, WdiArmAction::None);
+        assert_eq!(arm_calls, 1);
+
+        // Recovery opt-out skips arming even after live kicks.
+        let mut rec_t = WdiTracker::with_opt_out(true);
+        let mut rec_arm_calls = 0usize;
+        let (rk1, ra1) = rec_t.kick_and_arm_with(
+            t0,
+            || Ok(()),
+            || {
+                rec_arm_calls += 1;
+                Ok(())
+            },
+        );
+        assert!(rk1);
+        assert_eq!(ra1, WdiArmAction::SkippedOptOut);
+        assert_eq!(rec_arm_calls, 0);
+    }
+
+    #[test]
+    fn sync_camera_power_for_reverse_gates_cold_and_live_edges_and_protects_sys_hello() {
+        // 1. Normal Park cold boot: no extra startup frame, live Reverse toggles 0x004b '1' / '0'.
+        let mut st = vip::VipLinkState::new();
+        let mut last = None;
+        assert_eq!(sync_camera_power_for_reverse(&mut st, false, &mut last), None);
+        assert_eq!(st.tx_queue_len(), 0);
+
+        assert_eq!(sync_camera_power_for_reverse(&mut st, true, &mut last), Some(true));
+        let (tx_on, sd_on) = st.next_tx_frame();
+        assert!(sd_on);
+        assert_eq!(
+            vip::decode_rx(&tx_on),
+            vip::RxFrame::Data(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, true))
+        );
+        let _ = st.on_rx_frame(&vip::FRAME_IDLE, sd_on);
+        let (_, sd_ack) = st.next_tx_frame();
+        let _ = st.on_rx_frame(&vip::FRAME_ACK, sd_ack);
+
+        // Duplicate Reverse=true does not spam VIP TX queue.
+        assert_eq!(sync_camera_power_for_reverse(&mut st, true, &mut last), None);
+        assert_eq!(st.tx_queue_len(), 0);
+
+        // Disengaging Reverse queues 0x004b '0'.
+        assert_eq!(sync_camera_power_for_reverse(&mut st, false, &mut last), Some(false));
+        let (tx_off, _) = st.next_tx_frame();
+        assert_eq!(
+            vip::decode_rx(&tx_off),
+            vip::RxFrame::Data(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, false))
+        );
+
+        // 2. Cold boot IN Reverse (GPIO43=1 before 0x00c0): queues '1' immediately AND keeps '1'
+        //    even if MSG_SYS_HELLO (0x0002) arrives before VIP sends 0x00c0!
+        let mut rev_st = vip::VipLinkState::new();
+        let mut rev_last = None;
+        assert_eq!(
+            sync_camera_power_for_reverse(&mut rev_st, true, &mut rev_last),
+            Some(true)
+        );
+        let (tx0, sd0) = rev_st.next_tx_frame();
+        assert_eq!(
+            vip::decode_rx(&tx0),
+            vip::RxFrame::Data(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, true))
+        );
+        let _ = rev_st.on_rx_frame(&vip::FRAME_IDLE, sd0);
+        let (_, sd_a) = rev_st.next_tx_frame();
+        let _ = rev_st.on_rx_frame(&vip::FRAME_ACK, sd_a);
+
+        let hello = vip::VipMessage::empty(vip::MSG_SYS_HELLO).encode();
+        let _ = rev_st.on_rx_frame(&hello, false);
+        let (_, ack_sd) = rev_st.next_tx_frame();
+        let _ = rev_st.on_rx_frame(&vip::FRAME_IDLE, ack_sd);
+
+        let mut replies = Vec::new();
+        for _ in 0..3 {
+            let (tx, sd) = rev_st.next_tx_frame();
+            if let vip::RxFrame::Data(m) = vip::decode_rx(&tx) {
+                replies.push((m.msg_id, m.payload));
+            }
+            let _ = rev_st.on_rx_frame(&vip::FRAME_IDLE, sd);
+            let (_, sd2) = rev_st.next_tx_frame();
+            let _ = rev_st.on_rx_frame(&vip::FRAME_ACK, sd2);
+        }
+        assert_eq!(
+            replies,
+            vec![
+                (vip::MSG_SPI_COMM_READY, vec![]),
+                (vip::MSG_MIC_PWR_EN, vec![b'1']),
+                (vip::MSG_CAM_PWR_EN, vec![b'1']),
+            ]
+        );
     }
 }

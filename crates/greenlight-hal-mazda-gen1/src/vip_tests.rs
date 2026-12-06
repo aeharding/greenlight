@@ -847,3 +847,101 @@ fn door_unlock_rule_validates_strictly_and_emits_power_event_on_match() {
     let (_, evs1) = st.on_rx_frame(&matched, false);
     assert_eq!(evs1, vec![CarEvent::Power(PowerEvent::DoorUnlockWake)]);
 }
+
+#[test]
+fn cold_boot_startup_handshake_drains_all_six_frames_and_respects_reverse_on_sys_hello() {
+    let mut st = VipLinkState::new();
+    st.enqueue_startup_handshake();
+
+    // Drain exact 6-frame cold startup sequence via alternating TX + VIP ACK IRQs.
+    let mut sent = Vec::new();
+    for _ in 0..6 {
+        let (tx, sd) = st.next_tx_frame();
+        assert!(sd);
+        if let RxFrame::Data(msg) = decode_rx(&tx) {
+            sent.push((msg.msg_id, msg.payload));
+        } else {
+            panic!("expected data frame in startup handshake");
+        }
+        let _ = st.on_rx_frame(&FRAME_IDLE, sd);
+        let (tx_idle, sd_idle) = st.next_tx_frame();
+        assert_eq!(tx_idle, FRAME_IDLE);
+        assert!(!sd_idle);
+        let (rx_ack, _) = st.on_rx_frame(&FRAME_ACK, sd_idle);
+        assert_eq!(rx_ack, RxFrame::Ack);
+    }
+    assert_eq!(st.tx_queue_len(), 0);
+    assert_eq!(
+        sent,
+        vec![
+            (MSG_HB_RESP, vec![]),
+            (MSG_POWER_HOLD, vec![b'1']),
+            (MSG_MAP_NORMAL_MODE, vec![b'1']),
+            (MSG_MAP_POWERDOWN_READY, vec![b'0']),
+            (MSG_SYS_HELLO, vec![]),
+            (MSG_SPI_COMM_READY, vec![]),
+        ]
+    );
+
+    // Park cold MSG_SYS_HELLO -> 0x0160, MIC='1', CAM='0' (matching Stock vim_app).
+    let hello = VipMessage::empty(MSG_SYS_HELLO).encode();
+    let _ = st.on_rx_frame(&hello, false);
+    assert!(st.vip_hello_seen);
+    let (ack_tx, ack_sd) = st.next_tx_frame();
+    assert_eq!(ack_tx, FRAME_ACK);
+    assert!(!ack_sd);
+    let _ = st.on_rx_frame(&FRAME_IDLE, ack_sd);
+
+    let mut hello_replies = Vec::new();
+    for _ in 0..3 {
+        let (tx, sd) = st.next_tx_frame();
+        assert!(sd);
+        if let RxFrame::Data(msg) = decode_rx(&tx) {
+            hello_replies.push((msg.msg_id, msg.payload));
+        }
+        let _ = st.on_rx_frame(&FRAME_IDLE, sd);
+        let (_, sd2) = st.next_tx_frame();
+        let _ = st.on_rx_frame(&FRAME_ACK, sd2);
+    }
+    assert_eq!(
+        hello_replies,
+        vec![
+            (MSG_SPI_COMM_READY, vec![]),
+            (MSG_MIC_PWR_EN, vec![b'1']),
+            (MSG_CAM_PWR_EN, vec![b'0']),
+        ]
+    );
+
+    // FMVSS 111 cold Reverse: if VehicleBus Reverse is already active when MSG_SYS_HELLO arrives,
+    // MSG_CAM_PWR_EN MUST stay '1' (never turn off backup camera power!).
+    let mut rev_st = VipLinkState::new();
+    let rev_gpio = VipMessage {
+        msg_id: MSG_GPIO_STATUS,
+        payload: vec![1, 1, 1, 1, 0, 0, 1, 0],
+    }
+    .encode();
+    let _ = rev_st.on_rx_frame(&rev_gpio, false);
+    assert!(rev_st.is_bus_reverse_engaged());
+    let _ = rev_st.on_rx_frame(&hello, false);
+    let (_, ack_sd) = rev_st.next_tx_frame();
+    let _ = rev_st.on_rx_frame(&FRAME_IDLE, ack_sd);
+
+    let mut rev_replies = Vec::new();
+    for _ in 0..3 {
+        let (tx, sd) = rev_st.next_tx_frame();
+        if let RxFrame::Data(msg) = decode_rx(&tx) {
+            rev_replies.push((msg.msg_id, msg.payload));
+        }
+        let _ = rev_st.on_rx_frame(&FRAME_IDLE, sd);
+        let (_, sd2) = rev_st.next_tx_frame();
+        let _ = rev_st.on_rx_frame(&FRAME_ACK, sd2);
+    }
+    assert_eq!(
+        rev_replies,
+        vec![
+            (MSG_SPI_COMM_READY, vec![]),
+            (MSG_MIC_PWR_EN, vec![b'1']),
+            (MSG_CAM_PWR_EN, vec![b'1']),
+        ]
+    );
+}

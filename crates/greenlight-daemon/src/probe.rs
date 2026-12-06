@@ -6,10 +6,14 @@ use greenlight_compositor::ui::HardwareStatus;
 use greenlight_hal_mazda_gen1::backlight::{DEFAULT_MIN_HW_DUTY, PREWAKE_REVERSE_MIN_BRIGHTNESS};
 use greenlight_hal_mazda_gen1::{adv7180, lvds_uart, mfi};
 use std::path::Path;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+/// Tracks whether the idempotent MAX9265/MAX9268 + Display MCU cold wake sequence has
+/// completed once since daemon startup so secondary Reverse wakes and `input.rs` never resend it.
+static LVDS_COLD_WAKE_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Check `/proc/net/if_inet6` for a link-local `fe80::` address on `iface` (zero subprocesses).
 pub fn has_ipv6_link_local(iface: &str) -> bool {
@@ -70,6 +74,20 @@ pub fn apply_initial_lvds_brightness(
 
     let (lvds_ok, final_br) = match lvds_uart::linux::LvdsUart::open(lvds_uart::LVDS_UART_DEV) {
         Ok(mut lvds) => {
+            let cold_wake_ran = if !LVDS_COLD_WAKE_DONE.load(Ordering::Acquire) {
+                match lvds.cold_wake() {
+                    Ok(()) => {
+                        LVDS_COLD_WAKE_DONE.store(true, Ordering::Release);
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("LVDS_COLD_WAKE_WARN: {e}");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
             let mut applied = effective_target;
             for (idx, &step_br) in steps.iter().enumerate() {
                 if dual_rev.is_effective_reverse() {
@@ -93,10 +111,11 @@ pub fn apply_initial_lvds_brightness(
                 }
             }
             println!(
-                "LVDS_UART1_OK: {} brightness={} steps={}",
+                "LVDS_UART1_OK: {} brightness={} steps={} cold_wake={}",
                 lvds_uart::LVDS_UART_DEV,
                 applied,
-                steps.len()
+                steps.len(),
+                cold_wake_ran
             );
             (true, applied)
         }
@@ -194,11 +213,13 @@ pub fn run_hw_probe(
         .unwrap_or(5000);
     let lvds_ok = match lvds_uart::linux::LvdsUart::open(lvds_uart::LVDS_UART_DEV) {
         Ok(mut lvds) => {
+            let cold_wake_ok = lvds.cold_wake().is_ok();
             let _ = lvds.set_brightness(probe_brightness);
             println!(
-                "LVDS_UART1_OK: {} brightness={}",
+                "LVDS_UART1_OK: {} brightness={} cold_wake={}",
                 lvds_uart::LVDS_UART_DEV,
-                probe_brightness
+                probe_brightness,
+                cold_wake_ok
             );
             true
         }

@@ -273,19 +273,71 @@ pub fn load_door_unlock_rule_file(path: &Path) -> Result<DoorUnlockRule, String>
 }
 
 /// Read Mazda Gen-1 hardware `DI_ACC_SENSE` (`gpio106`, active-LOW: `0` = ACC ON, `1` = ACC OFF)
-/// if exported in sysfs. Returns `None` if unreadable/unexported.
-#[cfg(target_os = "linux")]
-pub fn probe_hw_acc_on() -> Option<bool> {
-    let path = format!(
-        "/sys/class/gpio/gpio{}/value",
-        greenlight_hal_mazda_gen1::vip::HW_ACC_SENSE_GPIO
-    );
-    let raw = std::fs::read_to_string(path).ok()?;
+/// from sysfs, explicitly exporting the pin and enforcing `direction = "in"` and `active_low = "0"`
+/// so a cold Direct-IBC boot (where IBC leaves `GPIO4_GDIR[10] = 1, DR = 0` driving the line LOW)
+/// releases the output driver before sampling and never reports a stuck false ACC-ON.
+///
+/// Fails closed (`None`) if the pin cannot be verified as an uninverted input.
+#[cfg(any(target_os = "linux", test))]
+fn probe_sysfs_acc_on(gpio_root: &Path, gpio: u32) -> Option<bool> {
+    use std::io::ErrorKind;
+
+    let gpio_dir = gpio_root.join(format!("gpio{gpio}"));
+    let val_path = gpio_dir.join("value");
+    if !val_path.exists() {
+        let export_path = gpio_root.join("export");
+        if let Err(e) = std::fs::write(&export_path, format!("{gpio}\n"))
+            && e.kind() != ErrorKind::ResourceBusy
+            && !val_path.exists()
+        {
+            return None;
+        }
+        if !val_path.exists() {
+            return None;
+        }
+    }
+
+    let dir_path = gpio_dir.join("direction");
+    let was_in = std::fs::read_to_string(&dir_path)
+        .ok()
+        .is_some_and(|s| s.trim() == "in");
+    if std::fs::write(&dir_path, "in\n").is_ok() {
+        if !was_in {
+            // Release IBC's OUT-LOW driver and let external pull-up / comparator settle before sampling.
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    } else if !was_in {
+        // Never trust `value` from an output or unverifiable direction!
+        return None;
+    }
+
+    let active_low_path = gpio_dir.join("active_low");
+    if active_low_path.exists() {
+        let was_raw_polarity = std::fs::read_to_string(&active_low_path)
+            .ok()
+            .is_some_and(|s| s.trim() == "0");
+        if std::fs::write(&active_low_path, "0\n").is_err() && !was_raw_polarity {
+            return None;
+        }
+    }
+
+    let raw = std::fs::read_to_string(&val_path).ok()?;
     match raw.trim() {
         "0" => Some(true),  // active-LOW: 0 = ACC ON
         "1" => Some(false), // active-LOW: 1 = ACC OFF
         _ => None,
     }
+}
+
+/// Read Mazda Gen-1 hardware `DI_ACC_SENSE` (`gpio106`, active-LOW: `0` = ACC ON, `1` = ACC OFF)
+/// via `/sys/class/gpio`, exporting and forcing `direction = "in"` + `active_low = "0"` first.
+/// Returns `None` if unreadable/unexported or if input direction cannot be ensured.
+#[cfg(target_os = "linux")]
+pub fn probe_hw_acc_on() -> Option<bool> {
+    probe_sysfs_acc_on(
+        Path::new("/sys/class/gpio"),
+        greenlight_hal_mazda_gen1::vip::HW_ACC_SENSE_GPIO,
+    )
 }
 
 /// Resolve whether the daemon should initialize in dark stealth standby (`acc_on == false`).
@@ -2133,5 +2185,50 @@ mod tests {
             explicit.atod_calibration_path,
             Some(PathBuf::from("/mnt/data/custom-atod.json"))
         );
+    }
+
+    #[test]
+    fn cold_ibc_probe_hw_acc_forces_direction_in_and_raw_polarity() {
+        let root = std::env::temp_dir().join(format!("gl-prewake-gpio106-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Unexported pin triggers sysfs export of gpio106 and fails closed if node doesn't materialize.
+        std::fs::write(root.join("export"), "").unwrap();
+        assert_eq!(probe_sysfs_acc_on(&root, 106), None);
+        assert_eq!(std::fs::read_to_string(root.join("export")).unwrap(), "106\n");
+
+        // 2. Cold IBC state (direction=out, active_low=1, value=1 -> ACC OFF): forces in + active_low=0.
+        let g106 = root.join("gpio106");
+        std::fs::create_dir_all(&g106).unwrap();
+        std::fs::write(g106.join("direction"), "out\n").unwrap();
+        std::fs::write(g106.join("active_low"), "1\n").unwrap();
+        std::fs::write(g106.join("value"), "1\n").unwrap();
+
+        assert_eq!(probe_sysfs_acc_on(&root, 106), Some(false));
+        assert_eq!(std::fs::read_to_string(g106.join("direction")).unwrap(), "in\n");
+        assert_eq!(std::fs::read_to_string(g106.join("active_low")).unwrap(), "0\n");
+
+        // 3. Active-LOW 0 = ACC ON; malformed value fails closed.
+        std::fs::write(g106.join("value"), "0\n").unwrap();
+        assert_eq!(probe_sysfs_acc_on(&root, 106), Some(true));
+        std::fs::write(g106.join("value"), "garbage\n").unwrap();
+        assert_eq!(probe_sysfs_acc_on(&root, 106), None);
+
+        // 4. Missing direction file (cannot verify input) fails closed even if value == "0"!
+        std::fs::write(g106.join("value"), "0\n").unwrap();
+        std::fs::remove_file(g106.join("direction")).unwrap();
+        // Create directory at `direction` so write() fails cleanly without root/chmod fragility.
+        std::fs::create_dir(g106.join("direction")).unwrap();
+        assert_eq!(probe_sysfs_acc_on(&root, 106), None);
+
+        // 5. Unwritable active_low with non-zero polarity fails closed (never flips ACC polarity).
+        std::fs::remove_dir(g106.join("direction")).unwrap();
+        std::fs::write(g106.join("direction"), "in\n").unwrap();
+        std::fs::remove_file(g106.join("active_low")).unwrap();
+        std::fs::create_dir(g106.join("active_low")).unwrap();
+        assert_eq!(probe_sysfs_acc_on(&root, 106), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
