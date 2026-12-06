@@ -1,13 +1,14 @@
 use greenlight_hal::{CarCommand, HudCommand, HudManeuver, ResourceOwner, WakeReason};
 use greenlight_maps::{
     build_madison_isthmus_pack, build_madison_isthmus_store, crc32_ieee, cull_into_viewport,
-    decode_pack, encode_pack, fractional_tile_to_geo, geo_to_fractional_tile, geo_to_tile,
-    geo_to_tile_local_u16, haversine_distance_m, initial_bearing_deg,
-    madison_isthmus_sample_route, project_point_to_segment_m, read_pack_file_secure,
-    signed_angle_delta_deg, tile_local_to_geo, FeatureLayer, GeoCoord, GeometryKind, GpsFix,
-    GuidanceConfig, GuidanceEngine, GuidanceState, MapError, MapPack, NavWakeKind, OtaSwapPolicy,
-    RoutePlan, RouteStep, TileId, TileStore, TileStoreConfig, VectorFeature, VectorTile,
-    ViewportCamera, ViewportFrame, MADISON_CAPITOL_COORD, MAX_TILES_PER_PACK, TILE_EXTENT,
+    decode_pack, encode_pack, enumerate_visible_tiles, fractional_tile_to_geo,
+    geo_to_fractional_tile, geo_to_tile, geo_to_tile_local_u16, haversine_distance_m,
+    initial_bearing_deg, madison_isthmus_sample_route, project_point_to_segment_m,
+    read_pack_file_secure, signed_angle_delta_deg, tile_local_to_geo, FeatureLayer, GeoCoord,
+    GeometryKind, GpsFix, GuidanceConfig, GuidanceEngine, GuidanceState, MapError, MapPack,
+    NavWakeKind, OtaSwapPolicy, RoutePlan, RouteStep, TileId, TileStore, TileStoreConfig,
+    VectorFeature, VectorTile, ViewportCamera, ViewportFrame, MADISON_CAPITOL_COORD,
+    MAX_TILES_PER_PACK, MAX_VISIBLE_TILES_PER_FRAME, TILE_EXTENT,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -589,8 +590,21 @@ fn test_carplay_turn_by_turn_mutual_exclusion_and_fmvss111_reverse_wake_suppress
         "FMVSS 111 Reverse must suppress display wake triggers"
     );
 
-    // Disengage Reverse and cross 40 m threshold -> Wake-for-Nav fires cleanly!
+    // Disengage Reverse while STILL inside 150 m threshold -> P2-1 verifies the unlatched 150 m
+    // Wake-for-Nav trigger is immediately delivered rather than silently swallowed!
     engine.set_reverse_engaged(false);
+    let after_rev = engine
+        .on_gps_fix(GpsFix::new(mid_rev, 5.0, 15.0, 3.0, 5_500).unwrap())
+        .unwrap();
+    assert_eq!(
+        after_rev.wake_trigger.as_ref().map(|w| (w.reason, w.kind)),
+        Some((
+            WakeReason::NavigationManeuver,
+            NavWakeKind::ApproachThreshold { threshold_m: 150 }
+        ))
+    );
+
+    // Crossing 40 m threshold next fires cleanly!
     let near_turn = lerp_coord(short_poly[0], short_poly[1], 0.90); // ~36 m from turn (< 40 m)
     let upd_fwd = engine
         .on_gps_fix(GpsFix::new(near_turn, 5.0, 15.0, 3.0, 6_000).unwrap())
@@ -602,4 +616,101 @@ fn test_carplay_turn_by_turn_mutual_exclusion_and_fmvss111_reverse_wake_suppress
             NavWakeKind::ApproachThreshold { threshold_m: 40 }
         ))
     );
+}
+
+// ── 7. Audit Regressions: P0-1 CurDir/Nested openat, P1-1 Chebyshev Rings, P1-2 NaN GeoCoord ──
+
+#[test]
+fn test_audit_regressions_p0_1_openat_p1_1_zoomed_out_center_tile_p1_2_nan_geocoord() {
+    // 1) P0-1: nested subdirectories open cleanly via openat while '.' (CurDir) is rejected
+    let tmp = TempDir::new("openat_nested");
+    let maps_dir = tmp.path().join("maps");
+    let nested = maps_dir.join("us/wi");
+    fs::create_dir_all(&nested).unwrap();
+    let pack_bytes = encode_pack(&build_madison_isthmus_pack(1)).unwrap();
+    let pack_path = nested.join("madison.glmap");
+    fs::write(&pack_path, &pack_bytes).unwrap();
+
+    let cfg = TileStoreConfig::for_test_root(&maps_dir);
+    assert_eq!(
+        read_pack_file_secure(&pack_path, &cfg).expect("nested valid pack"),
+        pack_bytes
+    );
+    let curdir_path = PathBuf::from(format!("{}/./us/wi/madison.glmap", maps_dir.display()));
+    assert!(matches!(
+        read_pack_file_secure(&curdir_path, &cfg),
+        Err(MapError::PermissionDenied(_))
+    ));
+
+    // 2) P1-1: zoomed-out fallback (z11, z12, z13 against z14/z15 Madison pack) MUST ALWAYS put
+    // the vehicle's own center tile FIRST and render Madison Isthmus features without starving!
+    let mut store = build_madison_isthmus_store(1).unwrap();
+    let mut frame = ViewportFrame::with_default_capacities();
+    let expected_z14_center = geo_to_tile(MADISON_CAPITOL_COORD, 14);
+    let mut tile_list = Vec::with_capacity(MAX_VISIBLE_TILES_PER_FRAME);
+
+    for zoom in [11u8, 12u8, 13u8] {
+        let cam = ViewportCamera::automotive_800x480(MADISON_CAPITOL_COORD, zoom, 45.0);
+        enumerate_visible_tiles(&cam, 14, &mut tile_list);
+        assert_eq!(
+            tile_list.first().copied(),
+            Some(expected_z14_center),
+            "zoom {zoom} must enumerate vehicle center tile first"
+        );
+        // Verify uniqueness (no duplicate tiles in Chebyshev ring enumeration)
+        let unique: std::collections::BTreeSet<TileId> = tile_list.iter().copied().collect();
+        assert_eq!(unique.len(), tile_list.len(), "Chebyshev ring produced duplicate tiles");
+        assert!(tile_list.len() <= MAX_VISIBLE_TILES_PER_FRAME);
+
+        cull_into_viewport(&mut store, &cam, None, &mut frame).unwrap();
+        assert_eq!(frame.stats.tile_zoom_used, 14);
+        assert!(frame.stats.tiles_hit > 0, "zoom {zoom} must hit Madison tiles");
+        assert!(
+            frame.stats.features_emitted > 0,
+            "zoom {zoom} must render features around Capitol Square"
+        );
+    }
+
+    // 3) P1-2: Unsanitized NaN/Inf GeoCoord (pub fields / Deserialize) safely guarded everywhere
+    let nan_coord = GeoCoord {
+        lat_deg: f64::NAN,
+        lon_deg: f64::INFINITY,
+    };
+    let (fx, fy) = geo_to_fractional_tile(nan_coord, 15);
+    assert!(fx.is_finite() && fy.is_finite());
+    assert!(haversine_distance_m(nan_coord, MADISON_CAPITOL_COORD).is_finite());
+    let bad_proj = project_point_to_segment_m(nan_coord, MADISON_CAPITOL_COORD, MADISON_CAPITOL_COORD);
+    assert!(bad_proj.distance_m.is_finite());
+
+    let nan_cam = ViewportCamera {
+        center: nan_coord,
+        zoom: 15,
+        heading_deg: 0.0,
+        width_px: 800,
+        height_px: 480,
+        vehicle_anchor_y_frac: 0.68,
+        night_mode: true,
+    };
+    assert!(matches!(
+        cull_into_viewport(&mut store, &nan_cam, None, &mut frame),
+        Err(MapError::InvalidRoute(_))
+    ));
+
+    // Route overlay with embedded NaN point skips bad points without corrupting valid vertices
+    let good_cam = ViewportCamera::automotive_800x480(MADISON_CAPITOL_COORD, 15, 0.0);
+    let dirty_route = [
+        MADISON_CAPITOL_COORD,
+        nan_coord,
+        GeoCoord::new(43.0764, -89.3798).unwrap(),
+    ];
+    cull_into_viewport(&mut store, &good_cam, Some(&dirty_route), &mut frame).unwrap();
+    let route_prim = frame
+        .primitives
+        .iter()
+        .find(|p| p.layer == FeatureLayer::RouteOverlay)
+        .expect("valid points of dirty route still project cleanly");
+    assert_eq!(route_prim.vertex_len, 2);
+    for v in frame.primitive_vertices(route_prim) {
+        assert!(v.x.is_finite() && v.y.is_finite());
+    }
 }

@@ -119,20 +119,34 @@ impl TileId {
 }
 
 /// Convert WGS84 coordinate into fractional Web Mercator tile coordinates `(fx, fy)` at `zoom`.
+/// Non-finite inputs safely map to `(0.0, 0.0)` so `NaN` can never propagate into rasterizers.
 pub fn geo_to_fractional_tile(coord: GeoCoord, zoom: u8) -> (f64, f64) {
+    if !coord.lat_deg.is_finite() || !coord.lon_deg.is_finite() {
+        return (0.0, 0.0);
+    }
     let z = zoom.min(MAX_TILE_ZOOM);
     let n = f64::from(1u32 << z);
     let lat_rad = coord
         .lat_deg
         .clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG)
         .to_radians();
-    let fx = ((coord.lon_deg + 180.0) / 360.0) * n;
+    let lon_deg = coord.lon_deg.clamp(-180.0, 180.0);
+    let fx = ((lon_deg + 180.0) / 360.0) * n;
     let fy = (1.0 - (lat_rad.tan() + (1.0 / lat_rad.cos())).ln() / PI) * 0.5 * n;
-    (fx.clamp(0.0, n), fy.clamp(0.0, n))
+    (
+        if fx.is_finite() { fx.clamp(0.0, n) } else { 0.0 },
+        if fy.is_finite() { fy.clamp(0.0, n) } else { 0.0 },
+    )
 }
 
 /// Convert fractional Web Mercator tile coordinates `(fx, fy)` at `zoom` back to WGS84.
 pub fn fractional_tile_to_geo(fx: f64, fy: f64, zoom: u8) -> GeoCoord {
+    if !fx.is_finite() || !fy.is_finite() {
+        return GeoCoord {
+            lat_deg: 0.0,
+            lon_deg: 0.0,
+        };
+    }
     let z = zoom.min(MAX_TILE_ZOOM);
     let n = f64::from(1u32 << z);
     let lon_deg = ((fx / n) * 360.0 - 180.0).clamp(-180.0, 180.0);
@@ -190,6 +204,13 @@ pub fn tile_local_to_geo(tile: TileId, lx: u16, ly: u16) -> GeoCoord {
 
 /// Great-circle Haversine distance in meters between two WGS84 points.
 pub fn haversine_distance_m(a: GeoCoord, b: GeoCoord) -> f64 {
+    if !a.lat_deg.is_finite()
+        || !a.lon_deg.is_finite()
+        || !b.lat_deg.is_finite()
+        || !b.lon_deg.is_finite()
+    {
+        return 0.0;
+    }
     let lat1 = a.lat_deg.to_radians();
     let lat2 = b.lat_deg.to_radians();
     let dlat = (b.lat_deg - a.lat_deg).to_radians();
@@ -202,13 +223,24 @@ pub fn haversine_distance_m(a: GeoCoord, b: GeoCoord) -> f64 {
 
 /// Initial forward azimuth from `a` to `b` in degrees (`0.0..360.0`, 0 = North, 90 = East).
 pub fn initial_bearing_deg(a: GeoCoord, b: GeoCoord) -> f64 {
+    if !a.lat_deg.is_finite()
+        || !a.lon_deg.is_finite()
+        || !b.lat_deg.is_finite()
+        || !b.lon_deg.is_finite()
+    {
+        return 0.0;
+    }
     let lat1 = a.lat_deg.to_radians();
     let lat2 = b.lat_deg.to_radians();
     let dlon = (b.lon_deg - a.lon_deg).to_radians();
     let y = dlon.sin() * lat2.cos();
     let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * dlon.cos();
     let deg = y.atan2(x).to_degrees();
-    (deg + 360.0) % 360.0
+    if deg.is_finite() {
+        (deg + 360.0) % 360.0
+    } else {
+        0.0
+    }
 }
 
 /// Signed shortest angular difference `to - from` in degrees (`-180.0..=180.0`).
@@ -235,6 +267,22 @@ pub struct SegmentProjection {
 
 /// Project `p` onto geographic line segment `a -> b` using a local equirectangular tangent plane.
 pub fn project_point_to_segment_m(p: GeoCoord, a: GeoCoord, b: GeoCoord) -> SegmentProjection {
+    if !p.lat_deg.is_finite()
+        || !p.lon_deg.is_finite()
+        || !a.lat_deg.is_finite()
+        || !a.lon_deg.is_finite()
+        || !b.lat_deg.is_finite()
+        || !b.lon_deg.is_finite()
+    {
+        return SegmentProjection {
+            distance_m: 0.0,
+            along_fraction: 0.0,
+            closest_point: GeoCoord {
+                lat_deg: 0.0,
+                lon_deg: 0.0,
+            },
+        };
+    }
     let ref_lat_rad = ((a.lat_deg + b.lat_deg) * 0.5).to_radians();
     let m_per_deg_lat = 111_132.954;
     let m_per_deg_lon = (111_319.491 * ref_lat_rad.cos()).max(1.0);

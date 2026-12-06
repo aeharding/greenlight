@@ -57,7 +57,7 @@ Each regional tile pack is a compact little-endian binary container with **doubl
 
 ## 3. Symlink-Safe Tile Store & Atomic OTA Hot-Swap (`store.rs`)
 
-- **`read_pack_file_secure`:** Enforces absolute paths without `..`, validates membership under `DEFAULT_ALLOWED_MAP_ROOTS` (`/data/maps`, `/var/lib/greenlight/maps`, `/mnt/usb/maps`, `/run/greenlight/maps`), walks every intermediate component beneath the matched root rejecting directory symlinks, opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` `S_IFREG` (rejecting leaf symlinks, FIFOs, and device nodes without blocking), and caps reads with `File::take(max_pack_bytes + 1)`.
+- **`read_pack_file_secure`:** Enforces absolute paths without `.` or `..`, validates membership under `DEFAULT_ALLOWED_MAP_ROOTS` (`/data/maps`, `/var/lib/greenlight/maps`, `/mnt/usb/maps`, `/run/greenlight/maps`), traverses step-by-step via `libc::openat(dir_fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` anchored at the allowed root FD (zero check-then-open symlink TOCTOU, matching `greenlight-boot`), verifies `fstat` `S_IFREG` + `st_dev == root_dev` on every directory and the `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` leaf, uses fallible `try_reserve_exact`, and caps reads with `File::take(max_pack_bytes + 1)`.
 - **Bounded LRU Cache:** `TileStore` keeps at most `max_cached_tiles` (`DEFAULT_MAX_CACHED_TILES = 64`, hard cap `512`) decoded `VectorTile` entries in RAM, verifying per-tile `tile_crc32` on every cache miss.
 - **Atomic OTA Update (`apply_ota_pack_bytes` / `apply_ota_pack_file`):** Verifies whole-pack CRC32, monotonic anti-rollback `pack_version` (`OtaSwapPolicy`), and **every** tile's individual CRC32 + schema BEFORE replacing active state. Any verification failure leaves the live map 100% untouched.
 
@@ -68,7 +68,8 @@ Each regional tile pack is a compact little-endian binary container with **doubl
 - **`ViewportFrame::with_default_capacities()`** pre-allocates reusable `vertices` (`8,192`), `primitives` (`1,024`), inline-buffer `labels` (`64`, fixed `[u8; 64]` with zero `String` heap allocations), and `tile_scratch` (`25`).
 - **`cull_into_viewport`:**
   - Projects heading-up rotated automotive cameras (`ViewportCamera::automotive_800x480`, lower-third `vehicle_anchor_y_frac = 0.68`) with automatic multi-zoom fallback scaling (`2^(camera.zoom - tile.z)`).
-  - Performs fast 4-corner rotated AABB culling, screen-space label de-overlapping (`>= 48 px`), active route polyline AABB projection (`FeatureLayer::RouteOverlay`), and zero-alloc `sort_unstable_by_key` back-to-front painter's ordering.
+  - Enumerates visible tiles outward from the vehicle's own center tile via zero-allocation expanding Chebyshev rings (`r = 0, 1, 2, ...`) so zoomed-out fallback or wide viewports never starve the map around the vehicle cursor.
+  - Performs fast 4-corner rotated AABB culling, rejects non-finite `NaN`/`Inf` camera centers, skips non-finite route vertices, de-overlaps screen-space labels (`>= 48 px`), projects active route polylines (`FeatureLayer::RouteOverlay`), and sorts back-to-front via zero-alloc `sort_unstable_by_key`.
 - **Madison, WI Isthmus Fixture (`madison.rs`):**
   - `build_madison_isthmus_pack` / `build_madison_isthmus_store` encodes real WGS84 coordinates around the Wisconsin State Capitol (`MADISON_CAPITOL_COORD`), Lakes Mendota & Monona, Capitol Square / James Madison / Tenney / Law parks, E Washington Ave, John Nolen Dr, University Ave, Gorham/Johnson/Blair/State/Williamson streets, and landmarks across z14 + z15 tiles.
   - `madison_isthmus_sample_route()` provides a realistic 4-maneuver drive from John Nolen Dr -> S Blair St -> E Washington Ave -> N Pinckney St -> Wisconsin State Capitol.

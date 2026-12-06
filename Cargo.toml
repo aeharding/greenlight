@@ -8,6 +8,7 @@ members = [
     "crates/greenlight-kodo",
     "crates/greenlight-carplay",
     "crates/greenlight-aa",
+    "crates/greenlight-media",
     "crates/greenlight-maps",
     "crates/greenlight-recorder",
     "crates/greenlight-fastconnect",

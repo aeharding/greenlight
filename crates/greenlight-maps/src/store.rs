@@ -18,12 +18,20 @@ use crate::format::{
 use crate::geo::TileId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::ffi::CString;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 
 /// Default allowed offline map pack directories on Greenlight OS (zero internal flash touches).
 pub const DEFAULT_ALLOWED_MAP_ROOTS: &[&str] = &[
@@ -94,77 +102,202 @@ pub struct OtaSwapPolicy {
     pub require_strictly_newer: bool,
 }
 
-fn path_has_parent_traversal(path: &Path) -> bool {
+fn path_has_dot_or_parent_traversal(path: &Path) -> bool {
     path.components()
-        .any(|c| matches!(c, Component::ParentDir))
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || path
+            .as_os_str()
+            .as_encoded_bytes()
+            .split(|&b| b == b'/')
+            .any(|seg| seg == b"." || seg == b"..")
 }
 
-/// Securely read a `.glmap` file enforcing allowed root prefixes, intermediate symlink checks,
-/// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `fstat` regular-file verification, and bounded read cap.
+/// Securely read a `.glmap` file enforcing allowed root prefixes, step-by-step
+/// `openat(O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` anchored at the root FD (zero check-then-open
+/// symlink TOCTOU), `fstat` regular-file + `st_dev` verification, fallible buffer reservation,
+/// and bounded read cap.
 pub fn read_pack_file_secure(path: &Path, cfg: &TileStoreConfig) -> Result<Vec<u8>, MapError> {
-    if !path.is_absolute() || path_has_parent_traversal(path) {
+    if !path.is_absolute() || path_has_dot_or_parent_traversal(path) {
         return Err(MapError::PermissionDenied(
-            "map pack path must be absolute and contain no '..' components",
+            "map pack path must be absolute and contain no '.' or '..' components",
         ));
     }
 
-    let mut expected_root_dev: Option<u64> = None;
+    let max_bytes = cfg.effective_max_pack_bytes();
 
-    if cfg.enforce_allowed_roots {
+    #[cfg(unix)]
+    let file: File = if cfg.enforce_allowed_roots {
         let matched_root = cfg
             .allowed_pack_roots
             .iter()
-            .filter(|r| r.is_absolute() && !path_has_parent_traversal(r))
+            .filter(|r| r.is_absolute() && !path_has_dot_or_parent_traversal(r))
             .find(|root| path.starts_with(root))
             .ok_or(MapError::PermissionDenied(
                 "map pack path is outside allowed map directories",
             ))?;
 
-        let root_meta = fs::symlink_metadata(matched_root)
-            .map_err(|e| MapError::Io(format!("stat allowed root: {e}")))?;
-        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-            return Err(MapError::PermissionDenied(
-                "allowed map root must be a real directory (not a symlink)",
-            ));
-        }
-        #[cfg(unix)]
-        {
-            expected_root_dev = Some(root_meta.dev());
-        }
-
-        // Walk intermediate components beneath matched_root so no directory symlink can escape.
-        if let Ok(rel) = path.strip_prefix(matched_root) {
-            let mut cur = matched_root.to_path_buf();
-            let comps: Vec<_> = rel.components().collect();
-            for comp in comps.iter().take(comps.len().saturating_sub(1)) {
-                cur.push(comp);
-                let meta = fs::symlink_metadata(&cur)
-                    .map_err(|e| MapError::Io(format!("stat intermediate dir: {e}")))?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+        let rel = path.strip_prefix(matched_root).map_err(|_| {
+            MapError::PermissionDenied("map pack path could not be anchored under allowed root")
+        })?;
+        let mut segments = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(s) => segments.push(s),
+                _ => {
                     return Err(MapError::PermissionDenied(
-                        "map pack path traverses a symlink beneath allowed root",
+                        "map pack path contains non-normal segment",
                     ));
                 }
             }
         }
-    }
-
-    let max_bytes = cfg.effective_max_pack_bytes();
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-
-    #[cfg(unix)]
-    {
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(MapError::PermissionDenied("refusing to open symlink map pack"));
+        if segments.is_empty() {
+            return Err(MapError::PermissionDenied(
+                "map pack path must name a file inside allowed map directory",
+            ));
         }
-        Err(e) => return Err(MapError::Io(e.to_string())),
+
+        let c_root = CString::new(matched_root.as_os_str().as_bytes())
+            .map_err(|_| MapError::PermissionDenied("allowed map root contains NUL"))?;
+        let root_raw = unsafe {
+            libc::open(
+                c_root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP)
+                || (err.raw_os_error() == Some(libc::ENOTDIR)
+                    && fs::symlink_metadata(matched_root)
+                        .is_ok_and(|m| m.file_type().is_symlink()))
+            {
+                return Err(MapError::PermissionDenied(
+                    "allowed map root must be a real directory (not a symlink)",
+                ));
+            }
+            return Err(MapError::Io(err.to_string()));
+        }
+        let mut dir_file = File::from(unsafe { OwnedFd::from_raw_fd(root_raw) });
+        let root_meta = dir_file
+            .metadata()
+            .map_err(|e| MapError::Io(e.to_string()))?;
+        if !root_meta.is_dir() {
+            return Err(MapError::PermissionDenied(
+                "allowed map root must be a real directory",
+            ));
+        }
+        let root_dev = root_meta.dev();
+
+        let mut cur_path = matched_root.to_path_buf();
+        let mut leaf_file: Option<File> = None;
+
+        for (idx, seg) in segments.iter().enumerate() {
+            cur_path.push(seg);
+            let is_last = idx + 1 == segments.len();
+            let c_seg = CString::new(seg.as_bytes())
+                .map_err(|_| MapError::PermissionDenied("map pack segment contains NUL"))?;
+            let flags = if is_last {
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
+            } else {
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            };
+            let next_raw = unsafe { libc::openat(dir_file.as_raw_fd(), c_seg.as_ptr(), flags) };
+            if next_raw < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(MapError::PermissionDenied(
+                        "refusing to traverse or open symlink map pack path",
+                    ));
+                }
+                if !is_last && err.raw_os_error() == Some(libc::ENOTDIR) {
+                    if fs::symlink_metadata(&cur_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                        return Err(MapError::PermissionDenied(
+                            "map pack path traverses a symlink beneath allowed root",
+                        ));
+                    }
+                    return Err(MapError::PermissionDenied(
+                        "intermediate map pack component is not a directory",
+                    ));
+                }
+                return Err(MapError::Io(err.to_string()));
+            }
+
+            let next_file = File::from(unsafe { OwnedFd::from_raw_fd(next_raw) });
+            let meta = next_file
+                .metadata()
+                .map_err(|e| MapError::Io(e.to_string()))?;
+            if meta.dev() != root_dev {
+                return Err(MapError::PermissionDenied(
+                    "map pack crossed filesystem boundary",
+                ));
+            }
+            if is_last {
+                if !meta.is_file() {
+                    return Err(MapError::PermissionDenied(
+                        "map pack must be a regular file (rejected FIFO/device/directory)",
+                    ));
+                }
+                leaf_file = Some(next_file);
+            } else {
+                if !meta.is_dir() {
+                    return Err(MapError::PermissionDenied(
+                        "intermediate map pack component is not a directory",
+                    ));
+                }
+                dir_file = next_file;
+            }
+        }
+
+        leaf_file.ok_or(MapError::PermissionDenied("missing map pack filename"))?
+    } else {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| MapError::PermissionDenied("map pack path contains NUL"))?;
+        let raw = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(MapError::PermissionDenied("refusing to open symlink map pack"));
+            }
+            return Err(MapError::Io(err.to_string()));
+        }
+        File::from(unsafe { OwnedFd::from_raw_fd(raw) })
+    };
+
+    #[cfg(not(unix))]
+    let file: File = {
+        if cfg.enforce_allowed_roots {
+            let matched_root = cfg
+                .allowed_pack_roots
+                .iter()
+                .filter(|r| r.is_absolute() && !path_has_dot_or_parent_traversal(r))
+                .find(|root| path.starts_with(root))
+                .ok_or(MapError::PermissionDenied(
+                    "map pack path is outside allowed map directories",
+                ))?;
+            if let Ok(rel) = path.strip_prefix(matched_root) {
+                let mut cur = matched_root.to_path_buf();
+                let comps: Vec<_> = rel.components().collect();
+                for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+                    cur.push(comp);
+                    let meta = fs::symlink_metadata(&cur)
+                        .map_err(|e| MapError::Io(format!("stat intermediate dir: {e}")))?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(MapError::PermissionDenied(
+                            "map pack path traverses a symlink beneath allowed root",
+                        ));
+                    }
+                }
+            }
+        }
+        OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|e| MapError::Io(e.to_string()))?
     };
 
     let meta = file.metadata().map_err(|e| MapError::Io(e.to_string()))?;
@@ -173,16 +306,6 @@ pub fn read_pack_file_secure(path: &Path, cfg: &TileStoreConfig) -> Result<Vec<u
             "map pack must be a regular file (rejected FIFO/device/directory)",
         ));
     }
-    #[cfg(unix)]
-    if let Some(root_dev) = expected_root_dev
-        && meta.dev() != root_dev
-    {
-        return Err(MapError::PermissionDenied(
-            "map pack crossed filesystem boundary",
-        ));
-    }
-    #[cfg(not(unix))]
-    let _ = expected_root_dev;
     let file_len = meta.len();
     if file_len == 0 {
         return Err(MapError::Truncated);
@@ -194,8 +317,10 @@ pub fn read_pack_file_secure(path: &Path, cfg: &TileStoreConfig) -> Result<Vec<u
         });
     }
 
-    // Read strictly capped at max_bytes + 1 so a racing writer cannot trigger OOM.
-    let mut buf = Vec::with_capacity((file_len as usize).min(max_bytes));
+    // Fallible reservation protects the 1 GiB CMU against OOM abort under memory pressure.
+    let mut buf = Vec::new();
+    buf.try_reserve_exact((file_len as usize).min(max_bytes))
+        .map_err(|_| MapError::LimitExceeded("insufficient memory to reserve map pack buffer"))?;
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| MapError::Io(e.to_string()))?;

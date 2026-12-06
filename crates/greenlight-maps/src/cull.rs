@@ -58,15 +58,19 @@ impl ViewportCamera {
         }
     }
 
-    /// Return a sanitized camera with guaranteed finite, bounded dimensions and heading.
+    /// Return a sanitized camera with guaranteed finite, bounded dimensions, center, and heading.
     pub fn sanitized(self) -> Self {
         let anchor = if self.vehicle_anchor_y_frac.is_finite() {
             self.vehicle_anchor_y_frac.clamp(0.2, 0.85)
         } else {
             0.5
         };
+        let center = GeoCoord::new(self.center.lat_deg, self.center.lon_deg).unwrap_or(GeoCoord {
+            lat_deg: 0.0,
+            lon_deg: 0.0,
+        });
         Self {
-            center: self.center,
+            center,
             zoom: self.zoom.clamp(1, MAX_TILE_ZOOM),
             heading_deg: sanitize_heading(self.heading_deg),
             width_px: self.width_px.clamp(64, 4096),
@@ -267,14 +271,21 @@ impl Projector {
     }
 }
 
-/// Enumerate all tile coordinates at `tile_zoom` intersecting the rotated camera viewport,
-/// writing into caller-provided `out_tiles` with zero heap allocations.
+/// Enumerate visible tiles at `tile_zoom` expanding outward from the camera's center tile
+/// `(center_tx, center_ty)` in zero-allocation Chebyshev rings `r = 0, 1, 2, ...` clipped to
+/// `[min_x..=max_x] × [min_y..=max_y]` until [`MAX_VISIBLE_TILES_PER_FRAME`] is reached.
+///
+/// Always prioritizes the vehicle's own center tile first so zoomed-out fallback or wide
+/// viewports never starve the region around the vehicle cursor.
 pub fn enumerate_visible_tiles(
     camera: &ViewportCamera,
     tile_zoom: u8,
     out_tiles: &mut Vec<TileId>,
 ) {
     out_tiles.clear();
+    if GeoCoord::new(camera.center.lat_deg, camera.center.lon_deg).is_none() {
+        return;
+    }
     let cam = camera.sanitized();
     let tz = tile_zoom.min(MAX_TILE_ZOOM);
     let (cx, cy) = geo_to_fractional_tile(cam.center, tz);
@@ -290,18 +301,80 @@ pub fn enumerate_visible_tiles(
     let radius_tiles = max_dx.hypot(max_dy) / px_per_tile_at_tz + 0.05;
 
     let dim = TileId::grid_dim(tz);
-    let max_idx = f64::from(dim - 1);
+    let max_idx_u32 = dim - 1;
+    let max_idx = f64::from(max_idx_u32);
     let min_x = (cx - radius_tiles).floor().clamp(0.0, max_idx) as u32;
     let max_x = (cx + radius_tiles).floor().clamp(0.0, max_idx) as u32;
     let min_y = (cy - radius_tiles).floor().clamp(0.0, max_idx) as u32;
     let max_y = (cy + radius_tiles).floor().clamp(0.0, max_idx) as u32;
 
-    for ty in min_y..=max_y {
-        for tx in min_x..=max_x {
-            if out_tiles.len() >= MAX_VISIBLE_TILES_PER_FRAME {
-                return;
+    let center_tx = (cx.floor().clamp(0.0, max_idx) as u32).clamp(min_x, max_x);
+    let center_ty = (cy.floor().clamp(0.0, max_idx) as u32).clamp(min_y, max_y);
+
+    let max_ring = center_tx
+        .abs_diff(min_x)
+        .max(max_x.abs_diff(center_tx))
+        .max(center_ty.abs_diff(min_y))
+        .max(max_y.abs_diff(center_ty));
+
+    let mut push_if_room = |tx: u32, ty: u32| -> bool {
+        if out_tiles.len() >= MAX_VISIBLE_TILES_PER_FRAME {
+            return false;
+        }
+        out_tiles.push(TileId { z: tz, x: tx, y: ty });
+        out_tiles.len() < MAX_VISIBLE_TILES_PER_FRAME
+    };
+
+    // Ring 0: vehicle's own center tile is ALWAYS emitted first.
+    if !push_if_room(center_tx, center_ty) {
+        return;
+    }
+
+    for r in 1..=max_ring {
+        let left = center_tx.saturating_sub(r);
+        let right = center_tx.saturating_add(r).min(max_idx_u32);
+        let top = center_ty.saturating_sub(r);
+        let bottom = center_ty.saturating_add(r).min(max_idx_u32);
+
+        let x_lo = left.max(min_x);
+        let x_hi = right.min(max_x);
+        let y_lo = top.max(min_y);
+        let y_hi = bottom.min(max_y);
+
+        // Top horizontal edge of ring `r` (when top == center_ty - r and inside [min_y..=max_y])
+        if center_ty >= r && top >= min_y && top <= max_y {
+            for tx in x_lo..=x_hi {
+                if !push_if_room(tx, top) {
+                    return;
+                }
             }
-            out_tiles.push(TileId { z: tz, x: tx, y: ty });
+        }
+        // Bottom horizontal edge of ring `r`
+        if center_ty.checked_add(r).is_some_and(|b| b == bottom) && bottom >= min_y && bottom <= max_y {
+            for tx in x_lo..=x_hi {
+                if !push_if_room(tx, bottom) {
+                    return;
+                }
+            }
+        }
+        // Left & right vertical edges excluding corners already emitted above
+        let inner_y_lo = y_lo.max(top.saturating_add(1));
+        let inner_y_hi = y_hi.min(bottom.saturating_sub(1));
+        if inner_y_lo <= inner_y_hi {
+            if center_tx >= r && left >= min_x && left <= max_x {
+                for ty in inner_y_lo..=inner_y_hi {
+                    if !push_if_room(left, ty) {
+                        return;
+                    }
+                }
+            }
+            if center_tx.checked_add(r).is_some_and(|rt| rt == right) && right >= min_x && right <= max_x {
+                for ty in inner_y_lo..=inner_y_hi {
+                    if !push_if_room(right, ty) {
+                        return;
+                    }
+                }
+            }
         }
     }
 }
@@ -317,6 +390,11 @@ pub fn cull_into_viewport(
     out: &mut ViewportFrame,
 ) -> Result<(), MapError> {
     out.clear();
+    if GeoCoord::new(camera.center.lat_deg, camera.center.lon_deg).is_none() {
+        return Err(MapError::InvalidRoute(
+            "camera center coordinate is non-finite or out of range",
+        ));
+    }
     let cam = camera.sanitized();
     let proj = Projector::new(cam);
 
@@ -440,24 +518,32 @@ fn project_route_overlay(route_pts: &[GeoCoord], proj: &Projector, out: &mut Vie
     let mut max_x = f32::NEG_INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
+    let mut emitted = 0usize;
     for &pt in &route_pts[..take_n] {
+        if GeoCoord::new(pt.lat_deg, pt.lon_deg).is_none() {
+            continue;
+        }
         let sv = proj.project_geo(pt);
         min_x = min_x.min(sv.x);
         max_x = max_x.max(sv.x);
         min_y = min_y.min(sv.y);
         max_y = max_y.max(sv.y);
         out.vertices.push(sv);
+        emitted += 1;
     }
 
-    let route_intersects =
-        max_x >= -24.0 && min_x <= proj.width + 24.0 && max_y >= -24.0 && min_y <= proj.height + 24.0;
+    let route_intersects = emitted >= 2
+        && max_x >= -24.0
+        && min_x <= proj.width + 24.0
+        && max_y >= -24.0
+        && min_y <= proj.height + 24.0;
     if route_intersects {
         out.primitives.push(CulledPrimitive {
             layer: FeatureLayer::RouteOverlay,
             kind: GeometryKind::Polyline,
             width_px: 6.0,
             vertex_start: vstart,
-            vertex_len: take_n as u16,
+            vertex_len: emitted as u16,
             label_index: None,
         });
     } else {

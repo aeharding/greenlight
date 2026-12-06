@@ -511,7 +511,6 @@ impl GuidanceEngine {
                         road_name: None,
                     })
                 } else {
-                    self.off_route_woke = true;
                     None
                 };
 
@@ -614,13 +613,17 @@ impl GuidanceEngine {
         }
 
         // 5. Evaluate one-shot-per-step Wake-for-Nav threshold hysteresis (#1).
+        // Only latch threshold bits when `!reverse_engaged` (when a wake trigger is actually
+        // emitted) so shifting out of Reverse while inside a threshold still wakes the screen!
         let mut crossed_threshold: Option<u32> = None;
-        for (bit_idx, &threshold_m) in self.config.wake_thresholds_m.iter().enumerate() {
-            let bit = 1u8 << bit_idx;
-            if dist_to_maneuver_m <= threshold_m && (self.step_wake_mask & bit) == 0 {
-                self.step_wake_mask |= bit;
-                // Pick the most urgent (smallest) newly crossed threshold in this fix.
-                crossed_threshold = Some(threshold_m);
+        if !self.reverse_engaged {
+            for (bit_idx, &threshold_m) in self.config.wake_thresholds_m.iter().enumerate() {
+                let bit = 1u8 << bit_idx;
+                if dist_to_maneuver_m <= threshold_m && (self.step_wake_mask & bit) == 0 {
+                    self.step_wake_mask |= bit;
+                    // Pick the most urgent (smallest) newly crossed threshold in this fix.
+                    crossed_threshold = Some(threshold_m);
+                }
             }
         }
 

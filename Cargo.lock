@@ -145,6 +145,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "greenlight-media"
+version = "0.1.0"
+dependencies = [
+ "greenlight-hal",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "greenlight-persist"
 version = "0.1.0"
 dependencies = [

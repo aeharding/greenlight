@@ -9,7 +9,7 @@
 //!   - `created_epoch_s: u64`
 //!   - `tile_count: u32` (`<= MAX_TILES_PER_PACK`)
 //!   - `region_len: u16` (`<= MAX_LABEL_BYTES`) + sanitized UTF-8 region name
-//! - Tile Directory (`tile_count * 20` bytes):
+//! - Tile Directory (`tile_count * 24` bytes):
 //!   - `z: u8`, `reserved: [u8; 3]` (must be 0), `x: u32`, `y: u32`,
 //!     `offset: u32`, `payload_len: u32`, `tile_crc32: u32`
 //! - Tile Payloads (contiguous, non-overlapping, verified individually via `tile_crc32`):
@@ -374,7 +374,7 @@ pub fn decode_tile_payload(id: TileId, bytes: &[u8]) -> Result<VectorTile, MapEr
     }
 
     let mut pos = 2usize;
-    let mut features = Vec::with_capacity(feature_count);
+    let mut features = Vec::with_capacity(feature_count.min(bytes.len() / 16));
     let mut total_verts = 0usize;
 
     for _ in 0..feature_count {
