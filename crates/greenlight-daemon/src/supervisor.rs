@@ -2341,8 +2341,15 @@ fn run_daemon_vip_loop(
 }
 
 /// Apply every HAL command produced by `ProjectionCoordinator` consistently: yield playing
-/// native USB ALSA audio whenever projection acquires `AudioStream::Media`, then emit on HAL.
-fn apply_aa_hal_commands(ts_ms: u64, cmds: Vec<CarCommand>, audio_player: &mut UsbAudioPlayer) {
+/// native USB ALSA audio whenever projection acquires `AudioStream::Media`, forward
+/// `CarCommand::Hud` through `VehicleHalCoordinator` (enforcing TBT mutual exclusion, FMVSS 111
+/// Reverse interlock, and opt-in ADD HUD TX gate), then emit on HAL.
+fn apply_aa_hal_commands(
+    ts_ms: u64,
+    cmds: Vec<CarCommand>,
+    audio_player: &mut UsbAudioPlayer,
+    vehicle_hal: &mut VehicleHalCoordinator,
+) {
     for cmd in cmds {
         if matches!(
             cmd,
@@ -2351,6 +2358,9 @@ fn apply_aa_hal_commands(ts_ms: u64, cmds: Vec<CarCommand>, audio_player: &mut U
             })
         ) {
             audio_player.yield_to_projection();
+        }
+        if let CarCommand::Hud(ref hud_cmd) = cmd {
+            let _ = vehicle_hal.apply_hud_command(HudGuidanceSource::AndroidAuto, hud_cmd.clone());
         }
         emit_hal_command(ts_ms, cmd);
     }
@@ -2485,21 +2495,26 @@ fn run_kodo_gles_compositor_loop(
 
     // Issue #31 Track 3: Isolated OEM Vehicle HAL coordinator & non-blocking Unix IPC server.
     let mut vehicle_hal = VehicleHalCoordinator::new(vhal_cfg.clone(), Some(Arc::clone(&persist_rt)));
-    vehicle_hal.hydrate_from_settings(&initial_settings);
     if init_rev {
         vehicle_hal.set_reverse_active(true);
     }
-    let mut vhal_late_hydrated = persist_rt.storage_mode().is_persistent();
-    let mut vehicle_hal_ipc = match VehicleHalIpcServer::bind(&vhal_cfg.ipc_socket_path, true) {
-        Ok(srv) => {
-            println!("GREENLIGHT_VEHICLE_HAL_IPC_READY: {}", srv.path().display());
-            Some(srv)
-        }
-        Err(e) => {
-            eprintln!("GREENLIGHT_VEHICLE_HAL_IPC_WARN: {e}");
-            None
-        }
-    };
+    let initial_vhal_hydrated = vehicle_hal.hydrate_from_settings(&initial_settings);
+    let mut vhal_late_hydrated =
+        persist_rt.storage_mode().is_persistent() && initial_vhal_hydrated;
+    let mut vhal_late_eq_hydrated = persist_rt.storage_mode().is_persistent();
+    let restrict_vhal_dir =
+        vhal_cfg.ipc_socket_path.parent() == Some(std::path::Path::new("/run/greenlight"));
+    let mut vehicle_hal_ipc =
+        match VehicleHalIpcServer::bind(&vhal_cfg.ipc_socket_path, restrict_vhal_dir) {
+            Ok(srv) => {
+                println!("GREENLIGHT_VEHICLE_HAL_IPC_READY: {}", srv.path().display());
+                Some(srv)
+            }
+            Err(e) => {
+                eprintln!("GREENLIGHT_VEHICLE_HAL_IPC_WARN: {e}");
+                None
+            }
+        };
 
     // Issue #15 / #31: Strictly opt-in Wireless Android Auto runtime (`--aa-enable` or `GREENLIGHT_AA_ENABLE=1`).
     // Disabled by default for v1.0 CarPlay/Kodo daily driver (zero overhead when off).
@@ -2509,7 +2524,7 @@ fn run_kodo_gles_compositor_loop(
             Ok(mut rt) => {
                 if init_rev {
                     let step = rt.coordinator_mut().on_reverse_changed(true, 0);
-                    apply_aa_hal_commands(0, step.hal_commands, &mut audio_player);
+                    apply_aa_hal_commands(0, step.hal_commands, &mut audio_player, &mut vehicle_hal);
                 }
                 Some(rt)
             }
@@ -2572,7 +2587,12 @@ fn run_kodo_gles_compositor_loop(
             vehicle_hal.set_reverse_active(rev_hw);
             if let Some(ref mut aa_rt) = aa_runtime {
                 let step = aa_rt.coordinator_mut().on_reverse_changed(rev_hw, now_ms);
-                apply_aa_hal_commands(now_ms, step.hal_commands, &mut audio_player);
+                apply_aa_hal_commands(
+                    now_ms,
+                    step.hal_commands,
+                    &mut audio_player,
+                    &mut vehicle_hal,
+                );
             }
             if rev_hw {
                 aa_touch_down = false;
@@ -2674,7 +2694,12 @@ fn run_kodo_gles_compositor_loop(
             let sync_step = aa_rt
                 .coordinator_mut()
                 .sync_connectivity(carplay_live, now_ms);
-            apply_aa_hal_commands(now_ms, sync_step.hal_commands, &mut audio_player);
+            apply_aa_hal_commands(
+                now_ms,
+                sync_step.hal_commands,
+                &mut audio_player,
+                &mut vehicle_hal,
+            );
             let aa_conn = aa_rt.coordinator().is_android_auto_connected();
             if aa_conn
                 && !last_aa_connected
@@ -2684,7 +2709,12 @@ fn run_kodo_gles_compositor_loop(
                     .coordinator_mut()
                     .switch_to_projection(ProjectionKind::AndroidAuto, now_ms)
             {
-                apply_aa_hal_commands(now_ms, step.hal_commands, &mut audio_player);
+                apply_aa_hal_commands(
+                    now_ms,
+                    step.hal_commands,
+                    &mut audio_player,
+                    &mut vehicle_hal,
+                );
                 engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
                 println!("GREENLIGHT_UI_AUTO_FOCUS_ANDROID_AUTO!");
             } else if carplay_live
@@ -2693,7 +2723,12 @@ fn run_kodo_gles_compositor_loop(
                     .coordinator_mut()
                     .switch_to_projection(ProjectionKind::CarPlay, now_ms)
             {
-                apply_aa_hal_commands(now_ms, step.hal_commands, &mut audio_player);
+                apply_aa_hal_commands(
+                    now_ms,
+                    step.hal_commands,
+                    &mut audio_player,
+                    &mut vehicle_hal,
+                );
             }
             last_aa_connected = aa_conn;
         }
@@ -3003,9 +3038,15 @@ fn run_kodo_gles_compositor_loop(
                         if rev_hw {
                             postdrive_darkened.store(false, Ordering::Release);
                         }
+                        vehicle_hal.set_reverse_active(rev_hw);
                         if let Some(ref mut aa_rt) = aa_runtime {
                             let step = aa_rt.coordinator_mut().on_reverse_changed(rev_hw, now_ms);
-                            apply_aa_hal_commands(now_ms, step.hal_commands, &mut audio_player);
+                            apply_aa_hal_commands(
+                                now_ms,
+                                step.hal_commands,
+                                &mut audio_player,
+                                &mut vehicle_hal,
+                            );
                         }
                         if rev_hw {
                             aa_touch_down = false;
@@ -3135,7 +3176,12 @@ fn run_kodo_gles_compositor_loop(
                             engine.handle_input(KodoInput::GoScreen(Screen::Home), now_s);
                             if let Some(ref mut aa_rt) = aa_runtime {
                                 let step = aa_rt.coordinator_mut().switch_to_native(now_ms);
-                                apply_aa_hal_commands(now_ms, step.hal_commands, &mut audio_player);
+                                apply_aa_hal_commands(
+                                    now_ms,
+                                    step.hal_commands,
+                                    &mut audio_player,
+                                    &mut vehicle_hal,
+                                );
                             }
                         }
                     } else if in_live_aa {
@@ -3370,9 +3416,12 @@ fn run_kodo_gles_compositor_loop(
                 subsys.on_continuity_client_disconnected(now_ms, &mut engine, now_s);
             }
         }
-        if !vhal_late_hydrated && persist_rt.storage_mode().is_persistent() {
-            vehicle_hal.hydrate_from_settings(&persist_rt.settings_snapshot());
-            vhal_late_hydrated = true;
+        if !vhal_late_hydrated
+            && persist_rt.storage_mode().is_persistent()
+            && (!vhal_late_eq_hydrated || !rev_hw)
+        {
+            vhal_late_hydrated = vehicle_hal.hydrate_from_settings(&persist_rt.settings_snapshot());
+            vhal_late_eq_hydrated = true;
         }
         vehicle_hal.sync_tbt_owner_from_modes(subsys.modes.turn_by_turn_owner());
         if let Some(ref mut vhal_srv) = vehicle_hal_ipc {
@@ -3393,7 +3442,12 @@ fn run_kodo_gles_compositor_loop(
             if screen_post != Screen::CarPlay && aa_rt.coordinator().is_android_auto_active() {
                 aa_touch_down = false;
                 let step = aa_rt.coordinator_mut().switch_to_native(now_ms);
-                apply_aa_hal_commands(ts_ms, step.hal_commands, &mut audio_player);
+                apply_aa_hal_commands(
+                    ts_ms,
+                    step.hal_commands,
+                    &mut audio_player,
+                    &mut vehicle_hal,
+                );
             } else if screen_post == Screen::CarPlay
                 && !rev_hw
                 && !carplay_live
@@ -3403,10 +3457,15 @@ fn run_kodo_gles_compositor_loop(
                     .coordinator_mut()
                     .switch_to_projection(ProjectionKind::AndroidAuto, now_ms)
             {
-                apply_aa_hal_commands(ts_ms, step.hal_commands, &mut audio_player);
+                apply_aa_hal_commands(
+                    ts_ms,
+                    step.hal_commands,
+                    &mut audio_player,
+                    &mut vehicle_hal,
+                );
             }
             let (aa_hal_cmds, _) = aa_rt.coordinator().poll_background_events();
-            apply_aa_hal_commands(ts_ms, aa_hal_cmds, &mut audio_player);
+            apply_aa_hal_commands(ts_ms, aa_hal_cmds, &mut audio_player, &mut vehicle_hal);
         }
         let aa_active_now = aa_runtime
             .as_ref()

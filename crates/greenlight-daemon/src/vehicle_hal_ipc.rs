@@ -400,11 +400,88 @@ pub struct VehicleHalIpcServer {
 }
 
 #[cfg(unix)]
+fn is_known_shared_system_dir(dir: &Path) -> bool {
+    matches!(
+        dir,
+        p if p == Path::new("/")
+            || p == Path::new("/tmp")
+            || p == Path::new("/private/tmp")
+            || p == Path::new("/var")
+            || p == Path::new("/private/var")
+            || p == Path::new("/var/tmp")
+            || p == Path::new("/private/var/tmp")
+            || p == Path::new("/run")
+            || p == Path::new("/var/run")
+            || p == Path::new("/private/var/run")
+            || p == Path::new("/dev")
+            || p == Path::new("/dev/shm")
+    )
+}
+
+/// Returns `true` for shared OS directories (`/`, `/tmp`, `/var/tmp`, `/run`, `std::env::temp_dir()`,
+/// or any sticky-bit directory) whose permissions must never be overwritten with `0700`.
+#[cfg(unix)]
+pub fn is_shared_system_dir(dir: &Path) -> bool {
+    let temp_dir = std::env::temp_dir();
+    if is_known_shared_system_dir(dir) || dir == temp_dir.as_path() {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        if is_known_shared_system_dir(&canon) {
+            return true;
+        }
+        if let Ok(canon_tmp) = std::fs::canonicalize(&temp_dir)
+            && canon == canon_tmp
+        {
+            return true;
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && (meta.permissions().mode() & 0o1000) != 0
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
 impl VehicleHalIpcServer {
     pub fn bind(path: &Path, restrict_parent_dir: bool) -> Result<Self, IpcError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            if restrict_parent_dir {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(IpcError::Io(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing to bind socket inside symlink directory: {}",
+                                parent.display()
+                            ),
+                        )));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(IpcError::Io(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("socket parent is not a directory: {}", parent.display()),
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(parent)?;
+                    let meta = std::fs::symlink_metadata(parent)?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(IpcError::Io(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing to bind socket inside non-directory/symlink parent: {}",
+                                parent.display()
+                            ),
+                        )));
+                    }
+                }
+                Err(e) => return Err(IpcError::Io(e)),
+            }
+            if restrict_parent_dir && !is_shared_system_dir(parent) {
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
@@ -558,7 +635,11 @@ impl VehicleHalIpcServer {
 #[cfg(unix)]
 impl Drop for VehicleHalIpcServer {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && meta.file_type().is_socket()
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -619,4 +700,105 @@ pub fn send_vehicle_hal_request(
     let text = std::str::from_utf8(&resp_buf)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     VehicleHalResponse::from_ndjson_line(text)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static IPC_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let seq = IPC_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            // Keep Unix socket paths well below macOS's 104-byte SUN_LEN limit.
+            let dir = std::env::temp_dir().join(format!(
+                "glv-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn bind_never_chmods_shared_or_sticky_dirs_but_locks_dedicated_dirs_and_rejects_symlinks() {
+        // Known shared OS dirs must always be protected, while `/run/greenlight` is dedicated.
+        assert!(is_shared_system_dir(Path::new("/")));
+        assert!(is_shared_system_dir(Path::new("/tmp")));
+        assert!(is_shared_system_dir(Path::new("/var/tmp")));
+        assert!(is_shared_system_dir(Path::new("/run")));
+        assert!(is_shared_system_dir(&std::env::temp_dir()));
+        assert!(!is_shared_system_dir(Path::new("/run/greenlight")));
+
+        let root = TempDir::new("p");
+
+        // 1. Sticky-bit shared directory keeps its mode untouched even when restrict_parent_dir=true.
+        let sticky_dir = root.0.join("s");
+        std::fs::create_dir_all(&sticky_dir).unwrap();
+        std::fs::set_permissions(&sticky_dir, std::fs::Permissions::from_mode(0o1755)).unwrap();
+        let sticky_sock = sticky_dir.join("v.sock");
+        {
+            let _srv = VehicleHalIpcServer::bind(&sticky_sock, true).unwrap();
+            let dir_mode = std::fs::symlink_metadata(&sticky_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(dir_mode, 0o1755, "sticky-bit shared dir mode must not be clobbered");
+            let sock_mode = std::fs::symlink_metadata(&sticky_sock)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(sock_mode, 0o600);
+        }
+        assert!(!sticky_sock.exists(), "Drop must unlink bound socket");
+
+        // 2. Dedicated non-sticky subdirectory gets locked down to 0700 when restrict_parent_dir=true.
+        let dedicated_dir = root.0.join("d");
+        std::fs::create_dir_all(&dedicated_dir).unwrap();
+        std::fs::set_permissions(&dedicated_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dedicated_sock = dedicated_dir.join("v.sock");
+        {
+            let _srv = VehicleHalIpcServer::bind(&dedicated_sock, true).unwrap();
+            let dir_mode = std::fs::symlink_metadata(&dedicated_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        // 3. Symlink parent directory must be rejected fail-closed.
+        let link_parent = root.0.join("l");
+        symlink(&dedicated_dir, &link_parent).unwrap();
+        let err = VehicleHalIpcServer::bind(&link_parent.join("v.sock"), true)
+            .err()
+            .expect("symlink parent must fail");
+        assert!(
+            matches!(err, IpcError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied for symlink parent, got {err}"
+        );
+
+        // 4. Existing non-socket file at socket path must fail closed without unlinking it.
+        let regular = dedicated_dir.join("reg");
+        std::fs::write(&regular, b"keep-me").unwrap();
+        let err2 = VehicleHalIpcServer::bind(&regular, false)
+            .err()
+            .expect("non-socket target must fail");
+        assert!(matches!(err2, IpcError::Io(ref e) if e.kind() == io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&regular).unwrap(), b"keep-me");
+    }
 }

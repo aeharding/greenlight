@@ -61,8 +61,8 @@ fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| "--sock requires a Unix socket path".to_string())?;
-                if val.trim().is_empty() {
-                    return Err("--sock path cannot be empty".to_string());
+                if val.trim().is_empty() || val.starts_with('-') {
+                    return Err("--sock requires a valid Unix socket path".to_string());
                 }
                 sock = PathBuf::from(val);
                 i += 2;
@@ -79,11 +79,16 @@ fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
     }
 
     match rest[0] {
-        "capabilities" | "caps" => Ok(ParsedCli::VehicleHal {
-            sock,
-            json,
-            req: VehicleHalRequest::GetCapabilities,
-        }),
+        "capabilities" | "caps" => {
+            if rest.len() != 1 {
+                return Err("expected: glctl capabilities".to_string());
+            }
+            Ok(ParsedCli::VehicleHal {
+                sock,
+                json,
+                req: VehicleHalRequest::GetCapabilities,
+            })
+        }
         "eq" => {
             if rest.len() != 4 || rest[1] != "set" {
                 return Err("expected: glctl eq set <param> <i8>".to_string());
@@ -131,13 +136,18 @@ fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
                     req: VehicleHalRequest::SetHudBrightness { percent },
                 })
             }
-            Some("clear") => Ok(ParsedCli::VehicleHal {
-                sock,
-                json,
-                req: VehicleHalRequest::ClearHud {
-                    source: HudGuidanceSource::Manual,
-                },
-            }),
+            Some("clear") => {
+                if rest.len() != 2 {
+                    return Err("expected: glctl hud clear".to_string());
+                }
+                Ok(ParsedCli::VehicleHal {
+                    sock,
+                    json,
+                    req: VehicleHalRequest::ClearHud {
+                        source: HudGuidanceSource::Manual,
+                    },
+                })
+            }
             _ => Err("expected: glctl hud <brightness 0..=100 | clear>".to_string()),
         },
         _ => Ok(ParsedCli::LegacyUdp {
@@ -335,6 +345,9 @@ mod tests {
 
         assert!(parse_cli(&["eq".into(), "set".into(), "bogus".into(), "1".into()]).is_err());
         assert!(parse_cli(&["setting".into(), "set".into(), "nope".into(), "1".into()]).is_err());
+        assert!(parse_cli(&["capabilities".into(), "extra".into()]).is_err());
+        assert!(parse_cli(&["hud".into(), "clear".into(), "extra".into()]).is_err());
+        assert!(parse_cli(&["--sock".into(), "--json".into(), "capabilities".into()]).is_err());
     }
 
     #[test]

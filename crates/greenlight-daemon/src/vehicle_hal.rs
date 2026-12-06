@@ -102,6 +102,7 @@ impl VehicleHalConfig {
         if let Some(pos) = args.iter().position(|a| a == "--vehicle-hal-sock")
             && let Some(val) = args.get(pos + 1)
             && !val.trim().is_empty()
+            && !val.starts_with('-')
         {
             ipc_socket_path = PathBuf::from(val);
         }
@@ -159,7 +160,11 @@ impl VehicleHalCoordinator {
     /// Hydrate local cached EQ & BCM state from persisted `UserSettings` at boot or late `GL_DATA`
     /// mount. Never emits unsolicited VIP SPI frames when TX policy flags are `false` (default),
     /// and skips any value that is unsupported on this trim or fails validation.
-    pub fn hydrate_from_settings(&mut self, settings: &UserSettings) {
+    ///
+    /// Returns `true` when full hydration (including BCM settings) completed, or `false` if BCM
+    /// hydration was deferred because FMVSS 111 Reverse is currently engaged (so the caller can
+    /// re-hydrate cleanly once Reverse disengages).
+    pub fn hydrate_from_settings(&mut self, settings: &UserSettings) -> bool {
         let saved_policy = self.hal.oem_tx_policy();
         // Temporarily silence wire TX during state hydration so boot never bursts unrequested bus writes.
         self.hal.set_oem_tx_policy(OemBusTxPolicy::default());
@@ -185,7 +190,8 @@ impl VehicleHalCoordinator {
             }
         }
 
-        if !self.reverse_active {
+        let bcm_hydrated = !self.reverse_active;
+        if bcm_hydrated {
             for &key in &VehicleSettingKey::ALL {
                 if key.requires_hud() && !self.hal.is_add_hud_present() {
                     continue;
@@ -205,6 +211,7 @@ impl VehicleHalCoordinator {
         }
 
         self.hal.set_oem_tx_policy(saved_policy);
+        bcm_hydrated
     }
 
     /// Build a Kodo Rule 05 [`CapabilitiesSnapshot`] reflecting real hardware trim & opt-in gates.
@@ -693,7 +700,7 @@ mod tests {
             Some(&VehicleSettingValue::Int(1))
         );
         let mut hydrated = VehicleHalCoordinator::new(cfg, None);
-        hydrated.hydrate_from_settings(&saved);
+        assert!(hydrated.hydrate_from_settings(&saved));
         assert_eq!(hydrated.pending_vip_tx_len(), 0);
         let h_caps = hydrated.capabilities_snapshot();
         assert_eq!(h_caps.audio_eq_values.get("centerpoint"), Some(&1));
@@ -701,6 +708,149 @@ mod tests {
             h_caps.vehicle_setting_values.get("walk_away_lock"),
             Some(&VehicleSettingValue::Bool(true))
         );
+    }
+
+    #[test]
+    fn late_hydration_during_reverse_defers_bcm_and_restores_cleanly_after_reverse_disengages() {
+        let mut settings = UserSettings::default();
+        settings
+            .vehicle
+            .entries
+            .insert("eq.bass".to_string(), VehicleSettingValue::Int(4));
+        settings
+            .vehicle
+            .set(VehicleSettingKey::WalkAwayLock, VehicleSettingValue::Bool(true));
+        settings
+            .vehicle
+            .set(VehicleSettingKey::DoorLockMode, VehicleSettingValue::Int(3));
+
+        let cfg = VehicleHalConfig {
+            amp_profile: AmplifierProfile::BoseExternalAmp,
+            has_add_hud_hw: true,
+            tx_policy: OemBusTxPolicy {
+                vbs_am_eq_tx_enabled: true,
+                add_hud_tx_enabled: true,
+                bcm_settings_tx_enabled: true,
+            },
+            ..VehicleHalConfig::default()
+        };
+        let mut coord = VehicleHalCoordinator::new(cfg, None);
+        coord.set_reverse_active(true);
+
+        // Hydrating while Reverse is engaged restores EQ immediately, defers BCM (returns false),
+        // and emits ZERO unsolicited VIP SPI TX frames.
+        assert!(!coord.hydrate_from_settings(&settings));
+        assert_eq!(coord.pending_vip_tx_len(), 0);
+        let rev_caps = coord.capabilities_snapshot();
+        assert!(rev_caps.reverse_active);
+        assert_eq!(rev_caps.audio_eq_values.get("bass"), Some(&4));
+        assert_eq!(
+            rev_caps.vehicle_setting_values.get("walk_away_lock"),
+            Some(&VehicleSettingValue::Bool(false))
+        );
+
+        // Once Reverse disengages, re-hydrating completes BCM restoration (returns true) with 0 TX.
+        coord.set_reverse_active(false);
+        assert!(coord.hydrate_from_settings(&settings));
+        assert_eq!(coord.pending_vip_tx_len(), 0);
+        let drive_caps = coord.capabilities_snapshot();
+        assert!(!drive_caps.reverse_active);
+        assert_eq!(drive_caps.audio_eq_values.get("bass"), Some(&4));
+        assert_eq!(
+            drive_caps.vehicle_setting_values.get("walk_away_lock"),
+            Some(&VehicleSettingValue::Bool(true))
+        );
+        assert_eq!(
+            drive_caps.vehicle_setting_values.get("door_lock_mode"),
+            Some(&VehicleSettingValue::Int(3))
+        );
+    }
+
+    #[test]
+    fn android_auto_hud_obeys_tbt_mutual_exclusion_and_reverse_interlock() {
+        let cfg = VehicleHalConfig {
+            amp_profile: AmplifierProfile::StandardLine,
+            has_add_hud_hw: true,
+            tx_policy: OemBusTxPolicy {
+                vbs_am_eq_tx_enabled: false,
+                add_hud_tx_enabled: true,
+                bcm_settings_tx_enabled: false,
+            },
+            ..VehicleHalConfig::default()
+        };
+        let mut coord = VehicleHalCoordinator::new(cfg, None);
+
+        // When no CarPlay/Native TBT owner is active, Android Auto HUD guidance publishes cleanly.
+        let aa_ok = coord.apply_hud_command(
+            HudGuidanceSource::AndroidAuto,
+            HudCommand::SetNavGuidance {
+                active: true,
+                maneuver: HudManeuver::Left,
+                distance_m: 150,
+                road_name: Some("Lamar Blvd".into()),
+                speed_limit_kph: Some(65),
+            },
+        );
+        assert_eq!(aa_ok.status, VehicleHalStatus::Ok);
+        assert_eq!(aa_ok.vip_frames_queued, 2);
+        assert_eq!(
+            coord.pop_vip_tx().unwrap().msg_id,
+            PROVISIONAL_MSG_ADD_HUD_GUIDANCE
+        );
+        assert_eq!(
+            coord.pop_vip_tx().unwrap().msg_id,
+            PROVISIONAL_MSG_ADD_HUD_TEXT
+        );
+
+        // During FMVSS 111 Reverse, AA guidance is inhibited while AA ClearHud remains fail-safe.
+        coord.set_reverse_active(true);
+        let aa_rev = coord.apply_hud_command(
+            HudGuidanceSource::AndroidAuto,
+            HudCommand::SetNavGuidance {
+                active: true,
+                maneuver: HudManeuver::Right,
+                distance_m: 50,
+                road_name: None,
+                speed_limit_kph: None,
+            },
+        );
+        assert_eq!(aa_rev.status, VehicleHalStatus::InhibitedByReverse);
+        assert_eq!(coord.pending_vip_tx_len(), 0);
+        let aa_clear =
+            coord.apply_hud_command(HudGuidanceSource::AndroidAuto, HudCommand::ClearHud);
+        assert_eq!(aa_clear.status, VehicleHalStatus::Ok);
+        assert_eq!(
+            coord.pop_vip_tx().unwrap().msg_id,
+            PROVISIONAL_MSG_ADD_HUD_CLEAR
+        );
+        coord.set_reverse_active(false);
+
+        // While CarPlay owns Turn-by-Turn, Android Auto HUD guidance is inhibited.
+        coord.sync_tbt_owner_from_modes(Some(Entity::Controller));
+        let aa_blocked = coord.apply_hud_command(
+            HudGuidanceSource::AndroidAuto,
+            HudCommand::SetNavGuidance {
+                active: true,
+                maneuver: HudManeuver::Straight,
+                distance_m: 200,
+                road_name: None,
+                speed_limit_kph: None,
+            },
+        );
+        assert_eq!(aa_blocked.status, VehicleHalStatus::InhibitedByTbtOwner);
+        assert_eq!(coord.pending_vip_tx_len(), 0);
+    }
+
+    #[test]
+    fn cli_vehicle_hal_sock_rejects_flag_like_values() {
+        let args = vec![
+            "greenlightd".to_string(),
+            "--vehicle-hal-sock".to_string(),
+            "--amp-bose".to_string(),
+        ];
+        let cfg = VehicleHalConfig::from_env_and_args(&args);
+        assert_eq!(cfg.amp_profile, AmplifierProfile::BoseExternalAmp);
+        assert_eq!(cfg.ipc_socket_path, default_socket_path());
     }
 
     #[test]
