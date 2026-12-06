@@ -870,6 +870,40 @@ fn e2e_10min_60hz_deterministic_driving_soak_and_bit_exact_reproducibility() {
 
 #[test]
 fn static_safety_gate_passes_repo_and_catches_every_forbidden_mutation() {
+    struct TempFixtureDir(PathBuf);
+    impl TempFixtureDir {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempFixtureDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const CLEAN_KFRAG: &str = "\
+# CONFIG_IMX_THERMAL is not set\n\
+# CONFIG_MTD is not set\n\
+# CONFIG_MTD_BLOCK is not set\n\
+# CONFIG_MTD_SPI_NOR is not set\n\
+# CONFIG_MTD_RAW_NAND is not set\n\
+# CONFIG_MTD_NAND_GPMI_NAND is not set\n\
+# CONFIG_SPI_FSL_QUADSPI is not set\n\
+# CONFIG_DRM_MSM is not set\n\
+# CONFIG_RTC_NVMEM is not set\n\
+# CONFIG_NVMEM is not set\n\
+# CONFIG_NVMEM_IMX_OCOTP is not set\n\
+# CONFIG_NVMEM_IMX_IIM is not set\n\
+# CONFIG_NVMEM_SNVS_LPGPR is not set\n";
+
+    const CLEAN_DTS: &str = "\
+&ecspi1 { status = \"disabled\"; };\n\
+&gpmi { status = \"disabled\"; };\n\
+&usdhc3 { status = \"disabled\"; };\n\
+&ocotp { status = \"disabled\"; };\n\
+&gpu_vg { status = \"disabled\"; };\n";
+
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -879,9 +913,10 @@ fn static_safety_gate_passes_repo_and_catches_every_forbidden_mutation() {
     let script = repo_root.join("scripts/check-safety-invariants.sh");
     assert!(script.is_file(), "missing {}", script.display());
 
-    // 1. Live repository MUST pass cleanly!
+    // 1. Live repository MUST pass cleanly in strict mode (zero warnings, zero failures)!
     let live = Command::new("bash")
         .arg(&script)
+        .arg("--strict")
         .arg("--root")
         .arg(&repo_root)
         .output()
@@ -893,8 +928,8 @@ fn static_safety_gate_passes_repo_and_catches_every_forbidden_mutation() {
         String::from_utf8_lossy(&live.stderr)
     );
 
-    // Helper: create a minimal clean synthetic repo fixture that passes the gate, then mutate it.
-    fn make_clean_fixture(tag: &str) -> PathBuf {
+    // Helper: create a minimal clean synthetic repo fixture (RAII-cleaned on Drop).
+    fn make_clean_fixture(tag: &str) -> TempFixtureDir {
         let dir = std::env::temp_dir().join(format!(
             "gl-safety-gate-test-{}-{}",
             std::process::id(),
@@ -903,10 +938,11 @@ fn static_safety_gate_passes_repo_and_catches_every_forbidden_mutation() {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("board/mazda-gen1")).unwrap();
         std::fs::create_dir_all(dir.join("crates/greenlight-demo/src")).unwrap();
+        std::fs::create_dir_all(dir.join("crates/greenlight-hal-sim/src")).unwrap();
 
         std::fs::write(
             dir.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"crates/greenlight-demo\"]\n",
+            "[workspace]\nmembers = [\"crates/greenlight-demo\", \"crates/greenlight-hal-sim\"]\n",
         )
         .unwrap();
         std::fs::write(
@@ -915,22 +951,14 @@ fn static_safety_gate_passes_repo_and_catches_every_forbidden_mutation() {
         )
         .unwrap();
         std::fs::write(
-            dir.join("board/mazda-gen1/imx6q-mazda-cmu.dts"),
-            "&ecspi1 { status = \"disabled\"; };\n\
-             &gpmi { status = \"disabled\"; };\n\
-             &usdhc3 { status = \"disabled\"; };\n\
-             &ocotp { status = \"disabled\"; };\n\
-             &gpu_vg { status = \"disabled\"; };\n",
+            dir.join("crates/greenlight-hal-sim/Cargo.toml"),
+            "[package]\nname = \"greenlight-hal-sim\"\nversion = \"0.1.0\"\n[dependencies]\n",
         )
         .unwrap();
-        std::fs::write(
-            dir.join("board/mazda-gen1/kernel.fragment"),
-            "# CONFIG_MTD is not set\n\
-             # CONFIG_NVMEM is not set\n\
-             # CONFIG_NVMEM_IMX_OCOTP is not set\n\
-             # CONFIG_IMX_THERMAL is not set\n",
-        )
-        .unwrap();
+        std::fs::write(dir.join("crates/greenlight-hal-sim/src/lib.rs"), "pub fn ok() {}\n")
+            .unwrap();
+        std::fs::write(dir.join("board/mazda-gen1/imx6q-mazda-cmu.dts"), CLEAN_DTS).unwrap();
+        std::fs::write(dir.join("board/mazda-gen1/kernel.fragment"), CLEAN_KFRAG).unwrap();
         std::fs::write(
             dir.join("crates/greenlight-demo/src/shaders.rs"),
             "pub const OK_FRAG: &str = r#\"\n\
@@ -943,110 +971,197 @@ fn static_safety_gate_passes_repo_and_catches_every_forbidden_mutation() {
              \"#;\n",
         )
         .unwrap();
-        dir
+        TempFixtureDir(dir)
     }
 
-    fn run_gate(script: &Path, root: &Path) -> (bool, String) {
+    fn run_gate(script: &Path, root: &Path) -> (bool, String, String) {
         let out = Command::new("bash")
             .arg(script)
+            .arg("--strict")
             .arg("--root")
             .arg(root)
             .output()
             .expect("run gate on fixture");
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        (out.status.success(), combined)
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
     }
 
     // Baseline fixture MUST pass
-    let base = make_clean_fixture("baseline");
-    let (ok, msg) = run_gate(&script, &base);
-    assert!(ok, "clean fixture failed unexpectedly:\n{msg}");
-    let _ = std::fs::remove_dir_all(&base);
+    {
+        let base = make_clean_fixture("baseline");
+        let (ok, stdout, stderr) = run_gate(&script, base.path());
+        assert!(ok, "clean fixture failed unexpectedly:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    }
 
-    // Mutation A: Unlocking ecspi1 NOR flash in DTS MUST FAIL
-    let dts_bad = make_clean_fixture("dts-ecspi1");
-    std::fs::write(
-        dts_bad.join("board/mazda-gen1/imx6q-mazda-cmu.dts"),
-        "&ecspi1 { status = \"okay\"; };\n\
-         &gpmi { status = \"disabled\"; };\n\
-         &usdhc3 { status = \"disabled\"; };\n\
-         &ocotp { status = \"disabled\"; };\n\
-         &gpu_vg { status = \"disabled\"; };\n",
-    )
-    .unwrap();
-    let (ok, msg) = run_gate(&script, &dts_bad);
-    assert!(!ok && msg.contains("ecspi1"), "expected ecspi1 DTS fail:\n{msg}");
-    let _ = std::fs::remove_dir_all(&dts_bad);
+    // P0-1a: DTS `/delete-property/ status;` bypass MUST FAIL on stderr
+    {
+        let fx = make_clean_fixture("dts-delete-status");
+        std::fs::write(
+            fx.path().join("board/mazda-gen1/imx6q-mazda-cmu.dts"),
+            format!("{CLEAN_DTS}&ecspi1 {{ /delete-property/ status; }};\n"),
+        )
+        .unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("[FAIL]") && err.contains("ecspi1"),
+            "expected /delete-property/ status fail on stderr:\n{err}"
+        );
+    }
 
-    // Mutation B: Enabling CONFIG_MTD=y in kernel.fragment MUST FAIL
-    let kfrag_bad = make_clean_fixture("kfrag-mtd");
-    std::fs::write(
-        kfrag_bad.join("board/mazda-gen1/kernel.fragment"),
-        "CONFIG_MTD=y\n\
-         # CONFIG_NVMEM is not set\n\
-         # CONFIG_NVMEM_IMX_OCOTP is not set\n\
-         # CONFIG_IMX_THERMAL is not set\n",
-    )
-    .unwrap();
-    let (ok, msg) = run_gate(&script, &kfrag_bad);
-    assert!(!ok && msg.contains("CONFIG_MTD"), "expected CONFIG_MTD fail:\n{msg}");
-    let _ = std::fs::remove_dir_all(&kfrag_bad);
+    // P0-1b: DTS multiline `&ecspi1\n{\n status = "okay";\n};` bypass MUST FAIL on stderr
+    {
+        let fx = make_clean_fixture("dts-multiline");
+        std::fs::write(
+            fx.path().join("board/mazda-gen1/imx6q-mazda-cmu.dts"),
+            format!("{CLEAN_DTS}&ecspi1\n{{\n  status = \"okay\";\n}};\n"),
+        )
+        .unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("[FAIL]") && err.contains("ecspi1"),
+            "expected multiline &ecspi1 fail on stderr:\n{err}"
+        );
+    }
 
-    // Mutation C: GLSL fwidth(), pow(), and inverted smoothstep(1.0, 0.0, x) MUST ALL FAIL
-    let glsl_bad = make_clean_fixture("glsl-ub");
-    std::fs::write(
-        glsl_bad.join("crates/greenlight-demo/src/shaders.rs"),
-        "pub const BAD_FRAG: &str = r#\"\n\
-         void main() {\n\
-             float w = fwidth(0.5);\n\
-             float p = pow(-1.0, 2.0);\n\
-             float s = smoothstep(1.0, 0.0, w);\n\
-             gl_FragColor = vec4(p, s, 0.0, 1.0);\n\
-         }\n\
-         \"#;\n",
-    )
-    .unwrap();
-    let (ok, msg) = run_gate(&script, &glsl_bad);
-    assert!(
-        !ok && msg.contains("fwidth") && msg.contains("pow()") && msg.contains("inverted smoothstep"),
-        "expected GLSL fwidth+pow+smoothstep failure:\n{msg}"
-    );
-    let _ = std::fs::remove_dir_all(&glsl_bad);
+    // P0-1c: DTS child-node status spoofing (`&ecspi1 { flash@0 { status = "disabled"; }; };`) MUST FAIL
+    {
+        let fx = make_clean_fixture("dts-child-spoof");
+        std::fs::write(
+            fx.path().join("board/mazda-gen1/imx6q-mazda-cmu.dts"),
+            "&ecspi1 { flash@0 { status = \"disabled\"; }; };\n\
+             &gpmi { status = \"disabled\"; };\n\
+             &usdhc3 { status = \"disabled\"; };\n\
+             &ocotp { status = \"disabled\"; };\n\
+             &gpu_vg { status = \"disabled\"; };\n",
+        )
+        .unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("[FAIL]") && err.contains("ecspi1"),
+            "expected child-node spoof fail on stderr:\n{err}"
+        );
+    }
 
-    // Mutation D: Hardcoding "/dev/dri/card0" in a new crate MUST FAIL
-    let dri_bad = make_clean_fixture("dri-card0");
-    std::fs::write(
-        dri_bad.join("crates/greenlight-demo/src/lib.rs"),
-        "pub fn open_gpu() -> &'static str { \"/dev/dri/card0\" }\n",
-    )
-    .unwrap();
-    let (ok, msg) = run_gate(&script, &dri_bad);
-    assert!(!ok && msg.contains("/dev/dri/card0"), "expected /dev/dri/card0 fail:\n{msg}");
-    let _ = std::fs::remove_dir_all(&dri_bad);
+    // P0-1d: DTS unit-address override (`ecspi@2008000`) MUST FAIL on stderr
+    {
+        let fx = make_clean_fixture("dts-unit-addr");
+        std::fs::write(
+            fx.path().join("board/mazda-gen1/imx6q-mazda-cmu.dts"),
+            format!("{CLEAN_DTS}ecspi@2008000 {{ status = \"okay\"; }};\n"),
+        )
+        .unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("[FAIL]") && err.contains("unit-address"),
+            "expected unit-address override fail on stderr:\n{err}"
+        );
+    }
 
-    // Mutation E: Vendoring a proprietary firmware blob MUST FAIL
-    let blob_bad = make_clean_fixture("prop-blob");
-    std::fs::write(blob_bad.join("vpu_fw_imx6q.bin"), b"proprietary").unwrap();
-    let (ok, msg) = run_gate(&script, &blob_bad);
-    assert!(!ok && msg.contains("vpu_fw_imx6q.bin"), "expected proprietary blob fail:\n{msg}");
-    let _ = std::fs::remove_dir_all(&blob_bad);
+    // P0-2: Enabling transitive NVMEM (`CONFIG_DRM_MSM=y`, `CONFIG_SPI_FSL_QUADSPI=y`, `CONFIG_RTC_NVMEM=y`) MUST FAIL
+    {
+        let fx = make_clean_fixture("kfrag-transitive");
+        std::fs::write(
+            fx.path().join("board/mazda-gen1/kernel.fragment"),
+            format!("{CLEAN_KFRAG}CONFIG_DRM_MSM=y\nCONFIG_SPI_FSL_QUADSPI=y\nCONFIG_RTC_NVMEM=y\n"),
+        )
+        .unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("CONFIG_DRM_MSM=y")
+                && err.contains("CONFIG_SPI_FSL_QUADSPI=y")
+                && err.contains("CONFIG_RTC_NVMEM=y"),
+            "expected transitive NVMEM/QuadSPI Kconfig fails on stderr:\n{err}"
+        );
+    }
 
-    // Mutation F: Layer-2 crate depending on board HAL greenlight-hal-mazda-gen1 MUST FAIL
-    let hal_bad = make_clean_fixture("hal-layer-leak");
-    std::fs::write(
-        hal_bad.join("crates/greenlight-demo/Cargo.toml"),
-        "[package]\nname = \"greenlight-demo\"\nversion = \"0.1.0\"\n\
-         [dependencies]\ngreenlight-hal-mazda-gen1 = { path = \"../greenlight-hal-mazda-gen1\" }\n",
-    )
-    .unwrap();
-    let (ok, msg) = run_gate(&script, &hal_bad);
-    assert!(
-        !ok && msg.contains("greenlight-hal-mazda-gen1"),
-        "expected Layer-2 HAL boundary fail:\n{msg}"
-    );
-    let _ = std::fs::remove_dir_all(&hal_bad);
+    // P0-3: Fail-CLOSED when `crates/` is missing (must exit non-zero, never warn/PASS!)
+    {
+        let fx = make_clean_fixture("missing-crates");
+        std::fs::remove_dir_all(fx.path().join("crates")).unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("[FAIL]") && err.contains("crates"),
+            "expected fail-closed missing crates/ error on stderr:\n{err}"
+        );
+    }
+
+    // P0-4a: GLSL multi-hash `r##"..."##` + `.9`/`.1` smoothstep + missing external sampler pragma
+    //        placed AFTER a `#[cfg(test)] mod tests { ... }` block MUST ALL FAIL on stderr!
+    {
+        let fx = make_clean_fixture("glsl-multihash-after-test");
+        std::fs::write(
+            fx.path().join("crates/greenlight-demo/src/shaders.rs"),
+            "#[cfg(test)]\nmod tests {\n    fn ignored() { let _ = \"fwidth(\"; }\n}\n\
+             pub const BAD_FRAG: &str = r##\"\n\
+             uniform samplerExternalOES uCam;\n\
+             void main() {\n\
+                 float w = fwidth(0.5);\n\
+                 float p = pow(-1.0, 2.0);\n\
+                 float s = smoothstep(.9, .1, w);\n\
+                 gl_FragColor = vec4(p, s, 0.0, 1.0);\n\
+             }\n\
+             \"##;\n",
+        )
+        .unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("samplerExternalOES")
+                && err.contains("fwidth")
+                && err.contains("pow()")
+                && err.contains("inverted smoothstep"),
+            "expected GLSL multi-hash + post-test failure on stderr:\n{err}"
+        );
+    }
+
+    // P0-4b: Hardcoded `/dev/dri/card0` AND `/dev/mem` placed AFTER a `#[cfg(test)]` block MUST FAIL!
+    {
+        let fx = make_clean_fixture("dri-and-devmem-after-test");
+        std::fs::write(
+            fx.path().join("crates/greenlight-demo/src/lib.rs"),
+            "#[cfg(test)] fn helper() { let _ = \"{\"; }\n\
+             pub fn open_gpu() -> (&'static str, &'static str) { (\"/dev/dri/card0\", \"/dev/mem\") }\n",
+        )
+        .unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("/dev/dri/card0") && err.contains("/dev/mem"),
+            "expected /dev/dri/card0 + /dev/mem failure after #[cfg(test)] on stderr:\n{err}"
+        );
+    }
+
+    // P0-5a: Table-header `[dependencies.greenlight-hal-mazda-gen1]` in `greenlight-hal-sim` MUST FAIL!
+    {
+        let fx = make_clean_fixture("hal-sim-table-dep");
+        std::fs::write(
+            fx.path().join("crates/greenlight-hal-sim/Cargo.toml"),
+            "[package]\nname = \"greenlight-hal-sim\"\nversion = \"0.1.0\"\n\
+             [dependencies.greenlight-hal-mazda-gen1]\npath = \"../greenlight-hal-mazda-gen1\"\n",
+        )
+        .unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("[FAIL]") && err.contains("greenlight-hal-mazda-gen1"),
+            "expected table-header HAL boundary fail on greenlight-hal-sim:\n{err}"
+        );
+    }
+
+    // P0-5b: Per-crate `catplay-eval` dependency + proprietary firmware blob MUST BOTH FAIL on stderr!
+    {
+        let fx = make_clean_fixture("crate-catplay-and-blob");
+        std::fs::write(
+            fx.path().join("crates/greenlight-demo/Cargo.toml"),
+            "[package]\nname = \"greenlight-demo\"\nversion = \"0.1.0\"\n\
+             [dependencies]\ncatplay-eval = \"0.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(fx.path().join("vpu_fw_imx6q.bin"), b"proprietary").unwrap();
+        let (ok, _out, err) = run_gate(&script, fx.path());
+        assert!(
+            !ok && err.contains("catplay-eval") && err.contains("vpu_fw_imx6q.bin"),
+            "expected per-crate catplay-eval + firmware blob fails on stderr:\n{err}"
+        );
+    }
 }

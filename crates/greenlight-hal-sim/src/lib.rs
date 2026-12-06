@@ -150,13 +150,14 @@ pub struct SimHal {
     pub audio_focus: Option<AudioStream>,
     pub mic_power: bool,
     pub brightness: u16,
+    saved_brightness_before_reverse: Option<u16>,
     pub night_mode: bool,
     pub tuner_band: TunerBand,
     pub tuner_freq_khz: u32,
     pub vehicle_settings: HashMap<VehicleSettingKey, VehicleSettingValue>,
     pub last_hud: Option<HudCommand>,
-    pub hud_history: Vec<HudCommand>,
-    pub command_log: Vec<CarCommand>,
+    pub hud_history: VecDeque<HudCommand>,
+    pub command_log: VecDeque<CarCommand>,
 }
 
 impl Default for SimHal {
@@ -170,6 +171,8 @@ impl SimHal {
     pub const REVERSE_MIN_BRIGHTNESS: u16 = 1200;
     /// Maximum command history entries retained to prevent unbounded growth in long soak tests.
     pub const MAX_COMMAND_LOG: usize = 4096;
+    /// Maximum HUD history entries retained to prevent unbounded growth in long soak tests.
+    pub const MAX_HUD_HISTORY: usize = 1024;
 
     pub fn new() -> Self {
         Self {
@@ -195,13 +198,14 @@ impl SimHal {
             audio_focus: Some(AudioStream::Media),
             mic_power: false,
             brightness: 5000,
+            saved_brightness_before_reverse: None,
             night_mode: false,
             tuner_band: TunerBand::Fm,
             tuner_freq_khz: 88700,
             vehicle_settings: HashMap::new(),
             last_hud: None,
-            hud_history: Vec::new(),
-            command_log: Vec::new(),
+            hud_history: VecDeque::new(),
+            command_log: VecDeque::new(),
         }
     }
 
@@ -214,9 +218,18 @@ impl SimHal {
     }
 
     pub fn set_reverse_with_source(&mut self, engaged: bool, source: ReverseSource) {
+        let was_engaged = self.reverse_engaged;
         self.reverse_engaged = engaged;
-        if engaged && self.brightness < Self::REVERSE_MIN_BRIGHTNESS {
-            self.brightness = Self::REVERSE_MIN_BRIGHTNESS;
+        if engaged && !was_engaged {
+            self.saved_brightness_before_reverse = Some(self.brightness);
+            if self.brightness < Self::REVERSE_MIN_BRIGHTNESS {
+                self.brightness = Self::REVERSE_MIN_BRIGHTNESS;
+            }
+        } else if !engaged
+            && was_engaged
+            && let Some(prev) = self.saved_brightness_before_reverse.take()
+        {
+            self.brightness = prev;
         }
         self.inject(CarEvent::Camera(CameraEvent::ReverseChanged {
             engaged,
@@ -277,9 +290,9 @@ impl SimHal {
 
     fn record_command(&mut self, cmd: CarCommand) {
         if self.command_log.len() >= Self::MAX_COMMAND_LOG {
-            self.command_log.remove(0);
+            self.command_log.pop_front();
         }
-        self.command_log.push(cmd);
+        self.command_log.push_back(cmd);
     }
 }
 
@@ -322,7 +335,10 @@ impl CarHal for SimHal {
                 self.test_pattern = enabled;
             }
             CarCommand::Hud(hud) => {
-                self.hud_history.push(hud.clone());
+                if self.hud_history.len() >= Self::MAX_HUD_HISTORY {
+                    self.hud_history.pop_front();
+                }
+                self.hud_history.push_back(hud.clone());
                 self.last_hud = Some(hud);
             }
             CarCommand::Audio(AudioCommand::SetVolume { level }) => {
@@ -364,24 +380,33 @@ impl CarHal for SimHal {
                 }));
             }
             CarCommand::Tuner(TunerCommand::Seek { up }) => {
-                let delta = if up { 200 } else { -200 };
-                let next = (self.tuner_freq_khz as i32 + delta).clamp(88100, 107900) as u32;
+                let next = match self.tuner_band {
+                    TunerBand::Fm => {
+                        let delta = if up { 200 } else { -200 };
+                        (self.tuner_freq_khz as i32 + delta).clamp(88100, 107900) as u32
+                    }
+                    TunerBand::Am => {
+                        let delta = if up { 10 } else { -10 };
+                        (self.tuner_freq_khz as i32 + delta).clamp(530, 1710) as u32
+                    }
+                };
                 self.tuner_freq_khz = next;
                 self.inject(CarEvent::Tuner(TunerEvent::Tuned {
                     band: self.tuner_band,
                     freq_khz: next,
                     station_name: None,
-                    stereo: true,
+                    stereo: self.tuner_band == TunerBand::Fm,
                     signal_strength: 80,
                 }));
             }
             CarCommand::Display(DisplayCommand::SetBrightness { level }) => {
                 let clamped = level.min(5000);
-                self.brightness = if self.reverse_engaged {
-                    clamped.max(Self::REVERSE_MIN_BRIGHTNESS)
+                if self.reverse_engaged {
+                    self.saved_brightness_before_reverse = Some(clamped);
+                    self.brightness = clamped.max(Self::REVERSE_MIN_BRIGHTNESS);
                 } else {
-                    clamped
-                };
+                    self.brightness = clamped;
+                }
             }
             CarCommand::Display(DisplayCommand::SetNightMode { enabled }) => {
                 self.night_mode = enabled;
@@ -450,13 +475,33 @@ mod tests {
         assert!(sim.power_hold);
         assert!(!sim.powerdown_ready);
 
-        // Once Reverse disengages, powerdown proceeds cleanly!
+        // Once Reverse disengages, pre-Reverse brightness restores and powerdown proceeds cleanly!
         sim.set_reverse(false);
         let _ = sim.poll_event().unwrap();
+        assert_eq!(sim.brightness, 0);
         sim.send_command(CarCommand::Power(PowerCommand::SignalPowerdownReady))
             .unwrap();
         assert!(sim.powerdown_ready);
         assert!(!sim.power_hold);
+    }
+
+    #[test]
+    fn sim_am_band_seek_and_bounded_histories() {
+        let mut sim = SimHal::new();
+        sim.send_command(CarCommand::Tuner(TunerCommand::SetFrequency {
+            band: TunerBand::Am,
+            freq_khz: 1000,
+        }))
+        .unwrap();
+        sim.send_command(CarCommand::Tuner(TunerCommand::Seek { up: true }))
+            .unwrap();
+        assert_eq!(sim.tuner_freq_khz, 1010);
+
+        for _ in 0..(SimHal::MAX_HUD_HISTORY + 16) {
+            sim.send_command(CarCommand::Hud(HudCommand::ClearHud))
+                .unwrap();
+        }
+        assert_eq!(sim.hud_history.len(), SimHal::MAX_HUD_HISTORY);
     }
 
     #[test]

@@ -16,62 +16,71 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN_VERSION: "1.100.1"
 
 jobs:
   safety-gate:
-    name: Static Safety & Zero-Brick Gate
+    name: Static Safety, Zero-Brick & Shell Syntax Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Verify Zero-Brick DTS/Kconfig, GLSL ES 1.00, DRM & Licensing Invariants
-        run: ./scripts/check-safety-invariants.sh
+      - name: Verify Shell Script Syntax (bash -n)
+        run: bash -n scripts/*.sh
+
+      - name: Verify Zero-Brick DTS/Kconfig, GLSL ES 1.00, Strict DRM & Licensing Invariants
+        run: ./scripts/check-safety-invariants.sh --strict
 
   rust-linux:
-    name: Rust Workspace Tests & Clippy (Linux)
+    name: Rust Workspace Tests & Clippy (Linux, All Features)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Rust Stable + Clippy
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Pinned Rust Toolchain + Clippy
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
           components: clippy
 
       - name: Cache Cargo Build Artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run Full Workspace Test Suite (incl. Deterministic Driving Sim & Soak Harness)
-        run: cargo test --workspace
+        run: cargo test --workspace --all-features
 
-      - name: Enforce Zero Clippy Warnings Across All Targets
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Enforce Zero Clippy Warnings Across All Features & Targets
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   rust-armv7-cross:
-    name: ARMv7 Cross-Compile & Clippy (i.MX6Q Target)
+    name: ARMv7 Cross-Compile & Clippy (i.MX6Q Target, All Features)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Rust Stable + ARMv7 Targets + Clippy
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Pinned Rust Toolchain + ARMv7 Targets + Clippy
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
           components: clippy
           targets: armv7-unknown-linux-gnueabihf,armv7-unknown-linux-musleabihf
 
       - name: Cache Cargo Build Artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: armv7-cross
 
-      - name: Check Full Workspace (armv7-unknown-linux-gnueabihf)
-        run: cargo check --target armv7-unknown-linux-gnueabihf --workspace
+      - name: Check Full Workspace (armv7-unknown-linux-gnueabihf, --all-features)
+        run: cargo check --target armv7-unknown-linux-gnueabihf --workspace --all-features
 
-      - name: Clippy Full Workspace (armv7-unknown-linux-gnueabihf)
-        run: cargo clippy --target armv7-unknown-linux-gnueabihf --workspace --all-targets -- -D warnings
+      - name: Clippy Full Workspace (armv7-unknown-linux-gnueabihf, --all-features)
+        run: cargo clippy --target armv7-unknown-linux-gnueabihf --workspace --all-features --all-targets -- -D warnings
 
       - name: Check Layer-2 Pure-Rust Crates (armv7-unknown-linux-musleabihf)
         run: |
@@ -82,9 +91,10 @@ jobs:
   cpp-strict:
     name: C++ Tools & ARMv7 VPU Strict Compile (-Wall -Wextra -Werror)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Host & ARMv7 C++ Toolchains + Headers
         run: |
