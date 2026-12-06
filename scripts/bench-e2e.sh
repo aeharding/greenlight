@@ -162,9 +162,9 @@ vault_missing = []
 for vname in vault_names:
     if vname in restore_ok_names:
         continue
-    if vname == "bluetooth" and unpacked_bluez >= 1:
+    if vname in ("bluez", "bluetooth") and unpacked_bluez >= 1:
         continue
-    if vname == "carplay" and unpacked_carplay >= 1:
+    if vname in ("carplay-homekit", "carplay") and unpacked_carplay >= 1:
         continue
     vault_missing.append(vname)
 restore_fails = int(kv(health, "RESTORE_FAILS") or "0")
