@@ -30,6 +30,7 @@ ip link set lo up 2>/dev/null || true
 export LD_LIBRARY_PATH=/lib/arm-linux-gnueabihf:/usr/lib/arm-linux-gnueabihf
 export LIBGL_DRIVERS_PATH=/usr/lib/arm-linux-gnueabihf/dri
 export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache
+export MESA_SHADER_CACHE_MAX_SIZE=32M
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
 INIT_DIR=/etc/greenlight/init
@@ -644,14 +645,21 @@ HEOF
 ) &
 
 # PID 1 must NEVER exit (exiting PID 1 causes a kernel panic if /dev/console returns EOF in-car).
-# Keep an always-alive physical UART2 (/dev/console, ttymxc1) recovery shell so Direct-IBC boots
-# always retain local serial access for diagnostics & `greenlight-boot kexec-stock` undo (0% CPU
-# when idle; network eth0 & telnetd:2323 remain strictly fail-closed behind greenlight.bench/telnet=1).
+# Run the always-alive physical UART2 (/dev/console, ttymxc1) recovery shell in a background
+# subshell so Direct-IBC boots always retain local serial recovery & `greenlight-boot kexec-stock`
+# undo access while PID 1 periodically wakes and reaps exited one-shot boot subshells (ZOMBIES=0;
+# network eth0 & telnetd:2323 remain strictly fail-closed behind greenlight.bench/telnet=1).
+(
+    while true; do
+        if [ -c /dev/console ]; then
+            /bin/sh </dev/console >/dev/console 2>&1
+        else
+            sleep 60
+        fi
+        sleep 1
+    done
+) &
+
 while true; do
-    if [ -c /dev/console ]; then
-        /bin/sh </dev/console >/dev/console 2>&1
-    else
-        sleep 60
-    fi
-    sleep 1
+    sleep 15
 done

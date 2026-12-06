@@ -1016,6 +1016,7 @@ else
 fi
 
 if grep -Fq 'export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache' "${INIT_DIR}/init" \
+    && grep -Fq 'export MESA_SHADER_CACHE_MAX_SIZE=32M' "${INIT_DIR}/init" \
     && grep -Fq 'init_cold_gpio_safety /sys/class/gpio' "${INIT_DIR}/init" \
     && grep -Fq 'run_early_wdi_kicker /sys/class/gpio /run/greenlight/healthy' "${INIT_DIR}/init" \
     && grep -Fq 'while [ "$i" -lt 400 ]; do' "${INIT_DIR}/init" \
