@@ -39,8 +39,9 @@ pub use stager::{
     stage_verified_files_into_region,
 };
 pub use state::{
-    AttemptPlan, BootState, BootStatus, DEFAULT_STATE_FILENAME, StateError, load_state,
-    plan_next_attempt, save_state_atomic, settle_boot, state_file_path,
+    AttemptPlan, BootState, BootStatus, DEFAULT_STATE_FILENAME, StateError, clear_skip_once,
+    load_state, plan_next_attempt, request_skip_once, save_state_atomic, settle_boot,
+    state_file_path,
 };
 pub use verify::{
     MAX_DTB_BYTES, MAX_INITRAMFS_BYTES, MAX_KERNEL_BYTES, MAX_KEXEC_MODULE_BYTES,

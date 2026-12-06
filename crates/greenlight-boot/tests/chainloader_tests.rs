@@ -633,6 +633,7 @@ fn newly_packed_manifest_resets_exhausted_counter_from_prior_broken_build() {
             max_attempts: 2,
             boot_count: 2,
             manifest_sha256: Some(old_manifest.fingerprint()),
+            skip_next_boot: false,
         },
     )
     .unwrap();
@@ -1139,6 +1140,7 @@ fn lowering_max_unsettled_boots_clamps_remaining_attempts() {
             max_attempts: 5,
             boot_count: 1,
             manifest_sha256: Some(manifest.fingerprint()),
+            skip_next_boot: false,
         },
     )
     .unwrap();
@@ -1449,6 +1451,7 @@ fn symlink_state_stale_tmp_symlink_and_intermediate_dir_symlink_are_handled_safe
         max_attempts: 2,
         boot_count: 0,
         manifest_sha256: None,
+        skip_next_boot: false,
     };
     save_state_atomic(dir.path(), &sample_state).unwrap();
     assert_eq!(
@@ -2126,4 +2129,105 @@ fn linux_platform_mmap_stager_writes_verifies_and_clears_backing_file() {
         }),
         Err(PlatformError::KernelStaging(_))
     ));
+}
+
+#[test]
+fn skip_once_arms_clears_on_next_boot_with_exit_14_and_never_burns_attempts() {
+    use greenlight_boot::request_skip_once;
+
+    let fix = Fixture::create("skip-once-flow", SafetyPolicy::default());
+    let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
+
+    // Start from a settled state with 1 prior boot and 2/2 remaining attempts
+    let settled = settle_boot(fix.boot_dir(), &manifest).unwrap();
+    assert_eq!(settled.remaining_attempts, 2);
+    assert!(!settled.skip_next_boot);
+
+    // 1. Arm skip-once (Settings -> System -> Reboot to Stock Mazda, #29)
+    let armed = request_skip_once(fix.boot_dir(), &manifest).unwrap();
+    assert!(armed.skip_next_boot);
+    assert_eq!(armed.remaining_attempts, 2);
+    assert_eq!(armed.status, BootStatus::Settled);
+
+    // 2. dry-run observes skip_next_boot -> WouldFallthrough(SkipOnceRequested, exit 14) with ZERO disk writes!
+    let mut mock_dry = MockPlatform::default();
+    let dry = dry_run(fix.boot_dir(), &fix.manifest_path, &mut mock_dry);
+    assert!(matches!(
+        dry,
+        DryRunOutcome::WouldFallthrough {
+            reason: FallthroughReason::SkipOnceRequested,
+            ..
+        }
+    ));
+    assert_eq!(FallthroughReason::SkipOnceRequested.exit_code(), 14);
+    assert!(
+        load_state(fix.boot_dir()).unwrap().unwrap().skip_next_boot,
+        "dry-run must NEVER mutate skip_next_boot on disk"
+    );
+
+    // 3. Real boot consumes skip_next_boot, clears it atomically, exits 14, burns ZERO attempts, never kexecs!
+    let mut mock_skip = MockPlatform::default();
+    let out1 = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock_skip);
+    assert!(matches!(
+        out1,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::SkipOnceRequested
+        }
+    ));
+    assert!(
+        !mock_skip.events.iter().any(|e| matches!(
+            e,
+            PlatformEvent::QuiesceStorage | PlatformEvent::KexecLoadModule { .. }
+        )),
+        "skip-once must fall through cleanly without quiesce or kexec"
+    );
+    let after_skip = load_state(fix.boot_dir()).unwrap().unwrap();
+    assert!(!after_skip.skip_next_boot, "skip_next_boot must auto-clear");
+    assert_eq!(
+        after_skip.remaining_attempts, 2,
+        "skip-once must NOT burn remaining_attempts"
+    );
+    assert_eq!(after_skip.status, BootStatus::Settled);
+
+    // 4. Next ignition boots Greenlight OS automatically!
+    let mut mock_next = MockPlatform::default();
+    let out2 = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock_next);
+    assert!(matches!(out2, BootOutcome::Chainloaded { .. }));
+
+    // 5. CLI `greenlight-boot skip-once --boot-dir <DIR>` end-to-end check
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let skip_cmd = std::process::Command::new(bin)
+        .args(["skip-once", "--boot-dir", fix.boot_dir().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        skip_cmd.status.success(),
+        "skip-once CLI failed: {}",
+        String::from_utf8_lossy(&skip_cmd.stderr)
+    );
+    assert!(String::from_utf8_lossy(&skip_cmd.stdout).contains("SKIP_ONCE_OK: skip_next_boot=true"));
+
+    // CLI dry-run exits 14 while skip-once is armed
+    let gpio = TempDir::new("skip-once-gpio");
+    let rev_gpio = gpio.path().join("reverse");
+    fs::write(&rev_gpio, "1\n").unwrap();
+    let dry_cmd = std::process::Command::new(bin)
+        .args([
+            "dry-run",
+            "--boot-dir",
+            fix.boot_dir().to_str().unwrap(),
+            "--reverse-gpio",
+            rev_gpio.to_str().unwrap(),
+            "--reverse-active-low",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dry_cmd.status.code(), Some(14));
+    assert!(String::from_utf8_lossy(&dry_cmd.stderr).contains("SKIP_ONCE_REQUESTED"));
+
+    // Invalid skip_next_boot value in cmu-boot.state fails closed as Corrupt
+    assert!(BootState::parse("schema=1\nstatus=settled\nremaining_attempts=2\nmax_attempts=2\nboot_count=0\nskip_next_boot=maybe\n").is_err());
+    // Legacy state file without skip_next_boot still parses with skip_next_boot == false
+    let legacy = BootState::parse("schema=1\nstatus=settled\nremaining_attempts=2\nmax_attempts=2\nboot_count=3\n").unwrap();
+    assert!(!legacy.skip_next_boot);
 }

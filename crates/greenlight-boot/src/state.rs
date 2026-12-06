@@ -74,6 +74,10 @@ pub struct BootState {
     pub max_attempts: u32,
     pub boot_count: u64,
     pub manifest_sha256: Option<Digest>,
+    /// One-shot "Reboot to Stock Mazda" flag (`greenlight-boot skip-once`, Issue #29).
+    /// Cleared automatically on the next ignition while exiting code `14` without burning
+    /// `remaining_attempts`.
+    pub skip_next_boot: bool,
 }
 
 /// Computed pre-kexec state transition (before persisting to disk).
@@ -145,6 +149,9 @@ impl BootState {
         if let Some(ref fp) = self.manifest_sha256 {
             out.push_str(&format!("manifest_sha256={}\n", fp.to_hex()));
         }
+        if self.skip_next_boot {
+            out.push_str("skip_next_boot=true\n");
+        }
         out
     }
 
@@ -156,6 +163,7 @@ impl BootState {
         let mut max_attempts: Option<u32> = None;
         let mut boot_count: Option<u64> = None;
         let mut manifest_sha256: Option<Digest> = None;
+        let mut skip_next_boot = false;
 
         for (idx, raw) in input.lines().enumerate() {
             let line = raw.trim();
@@ -207,6 +215,18 @@ impl BootState {
                             .map_err(|e| format!("line {}: invalid manifest_sha256: {e}", idx + 1))?,
                     );
                 }
+                "skip_next_boot" => {
+                    skip_next_boot = match v {
+                        "true" => true,
+                        "false" => false,
+                        other => {
+                            return Err(format!(
+                                "line {}: invalid skip_next_boot {other:?} (expected true/false)",
+                                idx + 1
+                            ));
+                        }
+                    };
+                }
                 other => return Err(format!("line {}: unknown state key {other:?}", idx + 1)),
             }
         }
@@ -233,6 +253,7 @@ impl BootState {
             max_attempts,
             boot_count,
             manifest_sha256,
+            skip_next_boot,
         })
     }
 }
@@ -331,6 +352,7 @@ pub fn plan_next_attempt(
                 max_attempts,
                 boot_count: 1,
                 manifest_sha256: Some(fp),
+                skip_next_boot: false,
             },
             reset_for_new_manifest: false,
         }),
@@ -350,6 +372,7 @@ pub fn plan_next_attempt(
                         max_attempts,
                         boot_count: prev.boot_count.saturating_add(1),
                         manifest_sha256: Some(fp),
+                        skip_next_boot: false,
                     },
                     reset_for_new_manifest: true,
                 });
@@ -365,6 +388,7 @@ pub fn plan_next_attempt(
                         max_attempts,
                         boot_count: prev.boot_count.saturating_add(1),
                         manifest_sha256: Some(fp),
+                        skip_next_boot: false,
                     },
                     reset_for_new_manifest: false,
                 });
@@ -388,6 +412,7 @@ pub fn plan_next_attempt(
                     max_attempts,
                     boot_count: prev.boot_count.saturating_add(1),
                     manifest_sha256: Some(fp),
+                    skip_next_boot: false,
                 },
                 reset_for_new_manifest: false,
             })
@@ -425,9 +450,43 @@ pub fn settle_boot(boot_dir: &Path, manifest: &BootManifest) -> Result<BootState
         max_attempts: manifest.safety.max_unsettled_boots,
         boot_count: prev_boot_count,
         manifest_sha256: Some(manifest.fingerprint()),
+        skip_next_boot: false,
     };
     save_state_atomic(boot_dir, &settled)?;
     Ok(settled)
+}
+
+/// Atomically arm the one-shot `skip_next_boot = true` escape hatch in `cmu-boot.state`
+/// (`Settings -> System -> Reboot to Stock Mazda`, Issue #29) without burning `remaining_attempts`.
+///
+/// Fails closed if an existing `cmu-boot.state` is corrupt or a symlink.
+pub fn request_skip_once(boot_dir: &Path, manifest: &BootManifest) -> Result<BootState, StateError> {
+    let next = match load_state(boot_dir)? {
+        Some(mut prev) => {
+            prev.skip_next_boot = true;
+            prev
+        }
+        None => BootState {
+            schema: STATE_SCHEMA_V1,
+            status: BootStatus::Settled,
+            remaining_attempts: manifest.safety.max_unsettled_boots,
+            max_attempts: manifest.safety.max_unsettled_boots,
+            boot_count: 0,
+            manifest_sha256: Some(manifest.fingerprint()),
+            skip_next_boot: true,
+        },
+    };
+    save_state_atomic(boot_dir, &next)?;
+    Ok(next)
+}
+
+/// Atomically clear `skip_next_boot` after consuming the one-shot skip on boot,
+/// preserving `status`, `remaining_attempts`, `max_attempts`, `boot_count`, and `manifest_sha256`.
+pub fn clear_skip_once(boot_dir: &Path, state: &BootState) -> Result<BootState, StateError> {
+    let mut cleared = state.clone();
+    cleared.skip_next_boot = false;
+    save_state_atomic(boot_dir, &cleared)?;
+    Ok(cleared)
 }
 
 /// Shared crash-safe atomic write helper (`write -> fsync(file) -> rename -> fsync(parent_dir)`).

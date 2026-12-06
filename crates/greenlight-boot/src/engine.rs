@@ -33,6 +33,7 @@ pub enum FallthroughReason {
     ReverseProbeFailed(String),
     EscapeHatchTriggered(EscapeHatch),
     EscapeProbeFailed(String),
+    SkipOnceRequested,
     StatePersistFailed(String),
     StorageQuiesceFailed(String),
     KernelStagingFailed(String),
@@ -47,7 +48,9 @@ impl FallthroughReason {
             Self::Integrity(_) => 11,
             Self::AttemptsExhausted { .. } | Self::CorruptState(_) => 12,
             Self::ReverseEngaged | Self::ReverseProbeFailed(_) => 13,
-            Self::EscapeHatchTriggered(_) | Self::EscapeProbeFailed(_) => 14,
+            Self::EscapeHatchTriggered(_)
+            | Self::EscapeProbeFailed(_)
+            | Self::SkipOnceRequested => 14,
             Self::StatePersistFailed(_)
             | Self::StorageQuiesceFailed(_)
             | Self::KernelStagingFailed(_)
@@ -65,6 +68,7 @@ impl FallthroughReason {
             Self::ReverseProbeFailed(_) => "REVERSE_PROBE_FAILED",
             Self::EscapeHatchTriggered(_) => "ESCAPE_HATCH_TRIGGERED",
             Self::EscapeProbeFailed(_) => "ESCAPE_PROBE_FAILED",
+            Self::SkipOnceRequested => "SKIP_ONCE_REQUESTED",
             Self::StatePersistFailed(_) => "STATE_PERSIST_FAILED",
             Self::StorageQuiesceFailed(_) => "STORAGE_QUIESCE_FAILED",
             Self::KernelStagingFailed(_) => "KERNEL_STAGING_FAILED",
@@ -96,6 +100,10 @@ impl fmt::Display for FallthroughReason {
                 write!(f, "escape hatch `{h}` asserted by user")
             }
             Self::EscapeProbeFailed(msg) => write!(f, "escape hatch probe failed: {msg}"),
+            Self::SkipOnceRequested => write!(
+                f,
+                "one-shot skip_next_boot requested (Reboot to Stock Mazda); cleared for next ignition"
+            ),
             Self::StatePersistFailed(msg) => {
                 write!(f, "failed to persist/fsync decremented boot counter: {msg}")
             }
@@ -172,6 +180,13 @@ pub fn dry_run(
         }
     };
 
+    if existing_state.as_ref().is_some_and(|st| st.skip_next_boot) {
+        return DryRunOutcome::WouldFallthrough {
+            reason: FallthroughReason::SkipOnceRequested,
+            manifest: Some(Box::new(manifest)),
+        };
+    }
+
     let plan = match state::plan_next_attempt(existing_state.as_ref(), &manifest) {
         Ok(p) => p,
         Err(e) => {
@@ -223,7 +238,7 @@ pub fn execute_boot(
         return BootOutcome::FallthroughToStock { reason };
     }
 
-    // 3. Check persisted anti-bootloop attempt budget (fail closed if exhausted or corrupt).
+    // 3. Check persisted anti-bootloop attempt budget & one-shot `skip_next_boot` flag (#29).
     let existing_state = match state::load_state(boot_dir) {
         Ok(st) => st,
         Err(e) => {
@@ -232,6 +247,18 @@ pub fn execute_boot(
             };
         }
     };
+    if let Some(ref st) = existing_state
+        && st.skip_next_boot
+    {
+        if let Err(e) = state::clear_skip_once(boot_dir, st) {
+            return BootOutcome::FallthroughToStock {
+                reason: FallthroughReason::StatePersistFailed(e.to_string()),
+            };
+        }
+        return BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::SkipOnceRequested,
+        };
+    }
     let plan = match state::plan_next_attempt(existing_state.as_ref(), &manifest) {
         Ok(p) => p,
         Err(e) => {

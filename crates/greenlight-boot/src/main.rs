@@ -4,15 +4,19 @@
 //!   verify   - Validate `cmu-boot.toml` and stream-verify SHA-256 of all 4 payloads
 //!   dry-run  - Run full preflight (manifest + interlocks + state + SHA-256) with zero writes
 //!   boot     - Execute the chainload contract (interlocks -> verify -> decrement+fsync -> quiesce -> kexec)
-//!   settle   - Reset anti-bootloop attempt counter once Greenlight OS boots healthy
-//!   pack     - Pack a verified FAT32 `CMUBOOT` tree + `cmu-boot.toml` from build artifacts
+//!   settle    - Reset anti-bootloop attempt counter once Greenlight OS boots healthy
+//!   skip-once - Arm one-shot skip_next_boot=true to reboot once into stock Mazda (#29)
+//!   pack      - Pack a verified FAT32 `CMUBOOT` tree + `cmu-boot.toml` from build artifacts
 
 use greenlight_boot::manifest::{
     BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, SafetyPolicy,
 };
 use greenlight_boot::pack::{PackOptions, discover_artifacts, pack_boot_dir};
 use greenlight_boot::platform::{PlatformConfig, native_platform};
-use greenlight_boot::{BootOutcome, DryRunOutcome, dry_run, execute_boot, load_state, settle_boot, verify_all_streaming};
+use greenlight_boot::{
+    BootOutcome, DryRunOutcome, dry_run, execute_boot, load_state, request_skip_once, settle_boot,
+    verify_all_streaming,
+};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -32,6 +36,7 @@ fn main() -> ExitCode {
         "dry-run" => cmd_dry_run(&args[1..]),
         "boot" => cmd_boot(&args[1..]),
         "settle" => cmd_settle(&args[1..]),
+        "skip-once" => cmd_skip_once(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`\n");
@@ -52,8 +57,9 @@ USAGE:
   greenlight-boot verify   [--boot-dir <DIR>] [--manifest <PATH>]
   greenlight-boot dry-run  [--boot-dir <DIR>] [--manifest <PATH>] [PLATFORM OPTIONS]
   greenlight-boot boot     [--boot-dir <DIR>] [--manifest <PATH>] [PLATFORM OPTIONS] [--module-params <STR>]
-  greenlight-boot settle   [--boot-dir <DIR>] [--manifest <PATH>]
-  greenlight-boot pack     --out-dir <DIR> [--artifact-dir <DIR>] [PAYLOAD & POLICY OPTIONS]
+  greenlight-boot settle    [--boot-dir <DIR>] [--manifest <PATH>]
+  greenlight-boot skip-once [--boot-dir <DIR>] [--manifest <PATH>]
+  greenlight-boot pack      --out-dir <DIR> [--artifact-dir <DIR>] [PAYLOAD & POLICY OPTIONS]
 
 PLATFORM OPTIONS (dry-run / boot):
   --reverse-gpio <PATH>     Override sysfs Reverse GPIO path (default: /sys/class/gpio/Reverse/value)
@@ -87,7 +93,7 @@ FALLTHROUGH EXIT CODES (boot / dry-run):
   11  Payload missing, symlink rejected, or SHA-256 mismatch
   12  Anti-bootloop attempts exhausted or corrupt state file
   13  Deferred: Reverse gear GPIO asserted or unreadable (FMVSS 111)
-  14  Skipped: Escape hatch (`hold-back`) asserted
+  14  Skipped: Escape hatch (`hold-back`) or one-shot `skip-once` asserted
   15  Pre-kexec state persist, storage quiesce, or SYS_init_module failed",
         env!("CARGO_PKG_VERSION")
     );
@@ -245,8 +251,8 @@ fn cmd_verify(args: &[String]) -> i32 {
     );
     match load_state(&parsed.boot_dir) {
         Ok(Some(st)) => println!(
-            "  state: status={} remaining={}/{} boot_count={}",
-            st.status, st.remaining_attempts, st.max_attempts, st.boot_count
+            "  state: status={} remaining={}/{} boot_count={} skip_next_boot={}",
+            st.status, st.remaining_attempts, st.max_attempts, st.boot_count, st.skip_next_boot
         ),
         Ok(None) => println!("  state: fresh (no cmu-boot.state yet)"),
         Err(e) => println!("  state: WARNING ({e})"),
@@ -389,6 +395,38 @@ fn cmd_settle(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("SETTLE_FAIL: {e}");
+            15
+        }
+    }
+}
+
+fn cmd_skip_once(args: &[String]) -> i32 {
+    let parsed = match parse_common_boot_args(args, false, false) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    let manifest = match BootManifest::from_file(&parsed.manifest_path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("SKIP_ONCE_FAIL [MANIFEST_INVALID]: {e}");
+            return 10;
+        }
+    };
+
+    match request_skip_once(&parsed.boot_dir, &manifest) {
+        Ok(st) => {
+            println!(
+                "SKIP_ONCE_OK: skip_next_boot={} status={} remaining={}/{} boot_count={}",
+                st.skip_next_boot, st.status, st.remaining_attempts, st.max_attempts, st.boot_count
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("SKIP_ONCE_FAIL: {e}");
             15
         }
     }
