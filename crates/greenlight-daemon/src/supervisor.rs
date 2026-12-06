@@ -244,6 +244,10 @@ fn prepare_boot_engine(
         engine.handle_input(KodoInput::ReverseChanged { engaged: true }, 0.0);
     } else if prewake_cfg.enabled && !prewake_init_acc_on {
         engine.handle_input(KodoInput::SetNightScrim(1.0), 0.0);
+    } else {
+        // Hold Frame 0 at pure #000000 (`wake = 0.0`) while cold-boot backlight is dark ->
+        // unlocks 0-draw-call / 0-shader ~85 ms Frame 0 on Vivante GC2000 (#43, #44).
+        engine.arm_cold_boot_reveal();
     }
     engine.step(1.0 / 60.0, 0.0);
     engine
@@ -589,7 +593,7 @@ pub fn run_cmu_supervisor() {
     let ui_wf = Arc::clone(&waterfall);
     let _ui_thread = thread::spawn(move || {
         let preview = shared.persist_rt.settings_snapshot();
-        let (backend, engine, init_rev) = DisplayBackend::open(
+        let (backend, mut engine, init_rev) = DisplayBackend::open(
             &preview,
             &shared.dual_rev,
             &prewake_cfg,
@@ -607,7 +611,8 @@ pub fn run_cmu_supervisor() {
         ui_wf.emit_stage(BootStage::DrmReady, Some(&frame_detail));
         ui_wf.emit_custom("kodo_first_frame", Some(&frame_detail));
 
-        // Release cold-boot backlight gate ONLY after Frame 0 has swapped to DRM!
+        // Release cold-boot backlight gate & start Kodo First Breath reveal ONLY after Frame 0
+        // has swapped to DRM (#43, #44).
         let (reveal_br, smooth_reveal) = post_first_frame_reveal_brightness(
             &preview,
             shared.dual_rev.is_effective_reverse(),
@@ -621,6 +626,9 @@ pub fn run_cmu_supervisor() {
             let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
             *ready = Some(smooth_reveal);
             cvar.notify_all();
+        }
+        if engine.is_cold_boot_reveal_armed() {
+            engine.begin_cold_boot_reveal();
         }
 
         // Now bind CODA960 DMABUF video IPC, SHM buffers, UART5 RDS & UDP control off Frame-0 path.
@@ -2349,5 +2357,24 @@ mod tests {
 
         let line = format_custom_boot_stage_line("kodo_first_frame", 123_456, Some("a b\nc"));
         assert_eq!(line, "BOOT_STAGE stage=kodo_first_frame ts_us=123456 detail=a_b_c");
+    }
+
+    #[test]
+    fn prepare_boot_engine_arms_cold_boot_reveal_normally_and_bypasses_on_reverse() {
+        let settings = UserSettings::default();
+        let normal_pw = PreWakeRuntimeConfig::default();
+
+        let mut normal = prepare_boot_engine(&settings, false, &normal_pw, true);
+        assert!(normal.is_cold_boot_reveal_armed());
+        assert_eq!(normal.frame().wake, 0.0);
+        normal.begin_cold_boot_reveal();
+        assert!(!normal.is_cold_boot_reveal_armed());
+        normal.step(1.0 / 60.0, 0.016);
+        assert!(normal.frame().wake > 0.0);
+
+        let rev = prepare_boot_engine(&settings, true, &normal_pw, true);
+        assert!(!rev.is_cold_boot_reveal_armed());
+        assert_eq!(rev.frame().screen, Screen::Reverse);
+        assert_eq!(rev.frame().wake, 1.0);
     }
 }
