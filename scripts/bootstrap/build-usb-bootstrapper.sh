@@ -330,11 +330,50 @@ SUMS_FILE="${BOOTSTRAP_DIR}/SHA256SUMS"
 LOCK_DIR="${GL_USB_LOCK_DIR:-/tmp/.greenlight-usb-bootstrap.lock}"
 LOCK_ACQUIRED=0
 RUN_TMP=""
+RAM_LOG=""
 
 log_msg() {
     printf '%s\n' "$1"
+    if [ -n "$RAM_LOG" ] && [ ! -L "$RAM_LOG" ]; then
+        printf '%s\n' "$1" >> "$RAM_LOG" 2>/dev/null || true
+    fi
+}
+
+# Flush buffered RAM log to USB stick. On Stock 74.00.324A, FAT32 USB drives automount
+# read-only (`/tmp/mnt/sd[a-d]1`, `ro,noatime`), so briefly remount rw -> flush -> sync -> ro
+# strictly on verified `/tmp/mnt/sd[a-d]1` when USE_ROOT=0 && NO_REMOUNT=0.
+flush_usb_log() {
+    [ -n "$RAM_LOG" ] && [ -s "$RAM_LOG" ] && [ ! -L "$RAM_LOG" ] || return 0
+    [ -d "$USB_DIR" ] && [ ! -L "$USB_DIR" ] || return 0
+    [ ! -L "$LOG_FILE" ] && [ ! -d "$LOG_FILE" ] || return 0
+
+    usb_remounted=0
+    usb_is_ro=0
+    if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && [ -r /proc/mounts ]; then
+        case "$USB_DIR" in
+            /tmp/mnt/sd[a-d]1)
+                usb_opts=$(awk -v mp="$USB_DIR" '$2 == mp { opts = $4 } END { print opts }' /proc/mounts 2>/dev/null || true)
+                case ",$usb_opts," in
+                    *,ro,*) usb_is_ro=1 ;;
+                esac
+                ;;
+        esac
+    fi
+
+    if [ "$usb_is_ro" -eq 1 ]; then
+        if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
+            usb_remounted=1
+        fi
+    fi
+
     if [ ! -L "$LOG_FILE" ] && [ ! -d "$LOG_FILE" ]; then
-        printf '%s\n' "$1" >> "$LOG_FILE" 2>/dev/null || true
+        { cat "$RAM_LOG" >> "$LOG_FILE"; } 2>/dev/null || true
+    fi
+    if [ "$USE_ROOT" -eq 0 ]; then
+        sync 2>/dev/null || true
+    fi
+    if [ "$usb_remounted" -eq 1 ]; then
+        mount -o remount,ro "$USB_DIR" 2>/dev/null || true
     fi
 }
 
@@ -348,6 +387,12 @@ notify_cmu() {
 }
 
 cleanup_run() {
+    trap '' EXIT TERM INT HUP
+    flush_usb_log
+    if [ -n "$RAM_LOG" ]; then
+        rm -f "$RAM_LOG" 2>/dev/null || true
+        RAM_LOG=""
+    fi
     [ -n "$RUN_TMP" ] && rm -rf "$RUN_TMP" 2>/dev/null || true
     RUN_TMP=""
     if [ "$LOCK_ACQUIRED" -eq 1 ]; then
@@ -377,6 +422,10 @@ fi
 if [ -n "$STAMP_FILE" ] && [ -f "$STAMP_FILE" ] && [ ! -L "$STAMP_FILE" ]; then
     exit 0
 fi
+
+# Initialize private 0600 RAM log inside the atomic 0700 LOCK_DIR only after double-trigger check passes
+RAM_LOG="${LOCK_DIR}/run.log"
+: > "$RAM_LOG" 2>/dev/null || RAM_LOG=""
 
 log_msg "=== Greenlight OS Zero-Serial USB Bootstrapper (jci-autoupdate) ==="
 

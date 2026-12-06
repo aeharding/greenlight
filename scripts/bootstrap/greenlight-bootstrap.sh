@@ -319,7 +319,9 @@ cmd_status() {
     [ -f "$BACKUP" ] && [ ! -L "$BACKUP" ] && backup_state="present"
     root_mode="unknown"
     if [ "$ROOT_DIR" = "/" ] && [ -r /proc/mounts ]; then
-        root_mode=$(awk '$2 == "/" { print $4; exit }' /proc/mounts 2>/dev/null || echo "unknown")
+        root_mode=$(awk '$2 == "/" && $3 != "rootfs" { opts = $4 } END { if (opts != "") print opts; else print "unknown" }' /proc/mounts 2>/dev/null || echo "unknown")
+    elif [ "$ROOT_DIR" != "/" ] && [ -n "${GL_BOOTSTRAP_TEST_PROC_MOUNTS:-}" ] && [ -r "$GL_BOOTSTRAP_TEST_PROC_MOUNTS" ]; then
+        root_mode=$(awk '$2 == "/" && $3 != "rootfs" { opts = $4 } END { if (opts != "") print opts; else print "unknown" }' "$GL_BOOTSTRAP_TEST_PROC_MOUNTS" 2>/dev/null || echo "unknown")
     else
         root_mode="mock-root"
     fi

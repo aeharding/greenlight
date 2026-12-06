@@ -903,6 +903,113 @@ else
     pass "P1-3: serial-install.sh rejects trailing-slash symlinked --stage-usb"
 fi
 
+# ---------------------------------------------------------------------------
+# 7. Real-silicon 74.00.324A polish catches (rootfs filter & ro-USB log flush)
+# ---------------------------------------------------------------------------
+echo "[7/7] Real-silicon 74.00.324A polish (rootfs status filter & ro-USB buffered log)"
+
+# Catch 2: /proc/mounts has `rootfs / rootfs rw 0 0` before `/dev/ffx01p1 / relfs ro,noatime 0 0`
+MOCK_PROC_MOUNTS="$TMP_ROOT/stock-74-proc-mounts"
+cat > "$MOCK_PROC_MOUNTS" << 'EOF'
+rootfs / rootfs rw 0 0
+/dev/ffx01p1 / relfs ro,noatime 0 0
+proc /proc proc rw,relatime 0 0
+/dev/sdb1 /tmp/mnt/sdb1 vfat ro,noatime,fmask=0022,dmask=0022 0 0
+EOF
+STATUS_REAL_MOUNTS="$(GL_BOOTSTRAP_TEST_PROC_MOUNTS="$MOCK_PROC_MOUNTS" sh "$CLI" status --root "$V74_ROOT")"
+assert_contains "$STATUS_REAL_MOUNTS" "root_mount_opts:          ro,noatime" "Catch 2: status ignores rootfs and reports /dev/ffx01p1 ro,noatime"
+STATUS_MOCK_DEFAULT="$(sh "$CLI" status --root "$V74_ROOT")"
+assert_contains "$STATUS_MOCK_DEFAULT" "root_mount_opts:          mock-root" "Catch 2: status still reports mock-root when test fixture unset"
+
+# Catch 1: buffered RAM log flush, ro-USB remount logic, symlink guard, RO-dir resilience & zero-write stamp skip
+POLISH_USB="$TMP_ROOT/polish-usb"
+POLISH_ROOT="$TMP_ROOT/polish-root"
+mkdir -p "$POLISH_ROOT/jci/scripts"
+cp -p "$TMP_ROOT/stock-orig-ref" "$POLISH_ROOT/jci/scripts/stage_1.sh"
+cp -p "$V74_ROOT/jci/version.ini" "$POLISH_ROOT/jci/version.ini"
+sh "$USB_BUILDER" --out-dir "$POLISH_USB" >/dev/null
+
+RUN_SCRIPT="$POLISH_USB/greenlight-bootstrap/run.sh"
+if grep -Fq 'mount -o remount,rw "$USB_DIR"' "$RUN_SCRIPT" \
+    && grep -Fq 'mount -o remount,ro "$USB_DIR"' "$RUN_SCRIPT" \
+    && grep -Fq '/tmp/mnt/sd[a-d]1)' "$RUN_SCRIPT"; then
+    pass "Catch 1: run.sh buffers RAM log & scopes ro->rw->sync->ro log flush strictly to /tmp/mnt/sd[a-d]1"
+else
+    fail "Catch 1: run.sh missing scoped ro->rw->sync->ro USB log flush!"
+fi
+
+# Test exact awk ro-detection parser on Stock 74.00.324A /proc/mounts
+USB_RO_OPTS="$(awk -v mp="/tmp/mnt/sdb1" '$2 == mp { opts = $4 } END { print opts }' "$MOCK_PROC_MOUNTS")"
+case ",$USB_RO_OPTS," in
+    *,ro,*) pass "Catch 1: /proc/mounts parser detects ro-automounted /tmp/mnt/sdb1" ;;
+    *) fail "Catch 1: failed to detect ro on /tmp/mnt/sdb1 ($USB_RO_OPTS)" ;;
+esac
+
+# Writable USB: install flushes full RAM log cleanly & cleans lock dir
+POLISH_LOCK="$TMP_ROOT/polish-lock"
+POLISH_STAMP="$TMP_ROOT/polish-install.done"
+rm -f "$POLISH_STAMP"
+GL_USB_LOCK_DIR="$POLISH_LOCK" GL_USB_RUN_STAMP="$POLISH_STAMP" sh "$RUN_SCRIPT" --root "$POLISH_ROOT" >/dev/null
+if [ -f "$POLISH_USB/greenlight-bootstrap-install.log" ] \
+    && grep -Fq "SHA256_VERIFY: PASS" "$POLISH_USB/greenlight-bootstrap-install.log" \
+    && grep -Fq "USB_BOOTSTRAP_DONE: action=install status=ok" "$POLISH_USB/greenlight-bootstrap-install.log" \
+    && [ ! -d "$POLISH_LOCK" ]; then
+    pass "Catch 1: buffered RAM log flushed complete install log & cleaned lock dir"
+else
+    fail "Catch 1: buffered install log incomplete or lock dir leaked!"
+fi
+
+# Double-trigger suppression: stamp present -> ZERO writes to greenlight-bootstrap-install.log!
+SZ_BEFORE="$(wc -c < "$POLISH_USB/greenlight-bootstrap-install.log" | tr -d ' \t\r\n')"
+GL_USB_LOCK_DIR="$POLISH_LOCK" GL_USB_RUN_STAMP="$POLISH_STAMP" sh "$RUN_SCRIPT" --root "$POLISH_ROOT" >/dev/null
+SZ_AFTER="$(wc -c < "$POLISH_USB/greenlight-bootstrap-install.log" | tr -d ' \t\r\n')"
+if [ "$SZ_BEFORE" = "$SZ_AFTER" ] && [ ! -d "$POLISH_LOCK" ]; then
+    pass "Catch 1: suppressed double-trigger leaves USB log completely untouched ($SZ_BEFORE bytes)"
+else
+    fail "Catch 1: suppressed double-trigger mutated USB log ($SZ_BEFORE -> $SZ_AFTER)!"
+fi
+
+# Symlinked greenlight-bootstrap-install.log MUST NOT be followed!
+POLISH_VICTIM="$TMP_ROOT/polish-victim.txt"
+printf 'UNTOUCHED\n' > "$POLISH_VICTIM"
+rm -f "$POLISH_USB/greenlight-bootstrap-install.log" "$POLISH_STAMP"
+ln -s "$POLISH_VICTIM" "$POLISH_USB/greenlight-bootstrap-install.log"
+GL_USB_LOCK_DIR="$POLISH_LOCK" GL_USB_RUN_STAMP="$POLISH_STAMP" sh "$RUN_SCRIPT" --root "$POLISH_ROOT" >/dev/null
+if [ "$(cat "$POLISH_VICTIM")" = "UNTOUCHED" ]; then
+    pass "Catch 1: flush_usb_log refuses pre-existing symlink at greenlight-bootstrap-install.log"
+else
+    fail "Catch 1: flush_usb_log wrote through symlink!"
+fi
+rm -f "$POLISH_USB/greenlight-bootstrap-install.log"
+
+# Read-only USB dir (chmod 555 when non-root / simulated write failure): install still succeeds rc=0!
+POLISH_RO_ROOT="$TMP_ROOT/polish-ro-root"
+mkdir -p "$POLISH_RO_ROOT/jci/scripts"
+cp -p "$TMP_ROOT/stock-orig-ref" "$POLISH_RO_ROOT/jci/scripts/stage_1.sh"
+cp -p "$V74_ROOT/jci/version.ini" "$POLISH_RO_ROOT/jci/version.ini"
+rm -f "$POLISH_STAMP"
+chmod 555 "$POLISH_USB"
+if GL_USB_LOCK_DIR="$POLISH_LOCK" GL_USB_RUN_STAMP="$POLISH_STAMP" sh "$RUN_SCRIPT" --root "$POLISH_RO_ROOT" >/dev/null; then
+    pass "Catch 1: run.sh still completes rc=0 when USB dir is read-only"
+else
+    fail "Catch 1: run.sh failed when USB dir was read-only!"
+fi
+chmod 755 "$POLISH_USB"
+
+# Abort path MUST preserve non-zero rc AND still flush diagnostic ABORT line to USB log!
+rm -f "$POLISH_USB/greenlight-bootstrap-install.log" "$POLISH_STAMP"
+POLISH_BAD_ROOT="$TMP_ROOT/polish-bad-root"
+mkdir -p "$POLISH_BAD_ROOT"
+if GL_USB_LOCK_DIR="$POLISH_LOCK" GL_USB_RUN_STAMP="$POLISH_STAMP" sh "$RUN_SCRIPT" --root "$POLISH_BAD_ROOT" >/dev/null 2>&1; then
+    fail "Catch 1: run.sh must return non-zero on non-CMU rootfs!"
+else
+    if grep -Fq "ABORT: Not a Mazda Connect CMU rootfs" "$POLISH_USB/greenlight-bootstrap-install.log"; then
+        pass "Catch 1: abort path preserves non-zero rc and flushes ABORT diagnostic to USB log"
+    else
+        fail "Catch 1: abort path failed to flush diagnostic to USB log!"
+    fi
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 [ "$FAIL_COUNT" -eq 0 ]
