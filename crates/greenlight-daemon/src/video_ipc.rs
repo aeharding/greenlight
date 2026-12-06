@@ -113,26 +113,6 @@ impl VideoIpcServer {
         })
     }
 
-    /// Wait up to `timeout_ms` for either a new client connection or a video frame event.
-    pub fn wait_readable(&self, timeout_ms: i32) {
-        let mut pfds = [
-            libc::pollfd {
-                fd: self.listen_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.client_fd.unwrap_or(-1),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let nfds = if self.client_fd.is_some() { 2 } else { 1 };
-        unsafe {
-            let _ = libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms);
-        }
-    }
-
     /// Accept any newly connected `greenlight-vpu` client (replacing any stale client).
     pub fn accept_if_ready(&mut self) -> bool {
         let cfd = unsafe {

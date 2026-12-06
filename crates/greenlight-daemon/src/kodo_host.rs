@@ -11,64 +11,18 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use greenlight_carplay::Entity;
 use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
+use greenlight_daemon::vehicle_hal_ipc::HudGuidanceSource;
+use greenlight_hal::{TunerBand, TunerEvent};
 use greenlight_kodo::platform::{ExternalVideoFrame, DRM_FORMAT_NV12, DRM_FORMAT_YUV420};
 use greenlight_kodo::state::{
     AudioSource, KodoEngine, KodoInput, Screen, SettingCategoryId, SettingsZone, CAT_CARPLAY,
     CAT_DISPLAY, CAT_SYSTEM, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
 };
 
-/// FMVSS 111 minimum LVDS backlight floor while hardware Reverse is engaged (`30%` of `5000`).
-/// Prevents `SetBrightness(0)` or night-mode screen-off from blanking the backup camera.
-pub const MIN_REVERSE_BRIGHTNESS: u16 = 1500;
-
 /// Fixed capacity of the zero-alloc post-VSYNC DMABUF retirement queue (CODA960 uses 8 buffers).
 pub const MAX_RETIRING_DMABUFS: usize = 16;
-
-/// FMVSS 111 backlight floor guard (P0-5): ensures hardware Reverse can never show on a blanked
-/// (`0`) LVDS panel, while remembering and restoring the user's desired brightness on Reverse exit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReverseBacklightGuard {
-    user_brightness: u16,
-    reverse_active: bool,
-}
-
-impl ReverseBacklightGuard {
-    pub fn new(initial: u16) -> Self {
-        Self {
-            user_brightness: initial.min(5000),
-            reverse_active: false,
-        }
-    }
-
-    pub fn effective_brightness(&self) -> u16 {
-        if self.reverse_active {
-            self.user_brightness.max(MIN_REVERSE_BRIGHTNESS)
-        } else {
-            self.user_brightness
-        }
-    }
-
-    /// Record a requested user/UI brightness and return the safe effective hardware level.
-    pub fn on_set_brightness(&mut self, level: u16) -> u16 {
-        self.user_brightness = level.min(5000);
-        self.effective_brightness()
-    }
-
-    /// Update hardware Reverse state. Returns `Some(new_effective)` whenever the safe hardware
-    /// backlight level changes (e.g. raising from `0` -> `MIN_REVERSE_BRIGHTNESS` on entry, or
-    /// restoring the user's dim/off setting on exit).
-    pub fn on_reverse_changed(&mut self, engaged: bool) -> Option<u16> {
-        let before = self.effective_brightness();
-        self.reverse_active = engaged;
-        let after = self.effective_brightness();
-        if after != before {
-            Some(after)
-        } else {
-            None
-        }
-    }
-}
 
 /// Geometry descriptor for registered CODA960 `video_ipc` DMABUF capture ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,6 +309,89 @@ pub fn apply_radio_mode_to_kodo(engine: &mut KodoEngine, radio_on: bool, now_s: 
         }),
         now_s,
     );
+}
+
+/// Map live `KodoEngine` state onto the CPU fallback `UiRenderer` view so both GLES2 and CPU
+/// DRM backends share one unified supervisor/event loop with zero duplicated view state.
+pub fn kodo_frame_to_active_view(engine: &KodoEngine, rev_hw: bool) -> ActiveView {
+    let frame = engine.frame();
+    if rev_hw || frame.screen == Screen::Reverse {
+        return ActiveView::BackupCamera;
+    }
+    match frame.screen {
+        Screen::Home => ActiveView::Home(match frame.home_idx {
+            HOME_STOP_CARPLAY => HomeTile::CarPlay,
+            HOME_STOP_FM => HomeTile::Entertainment,
+            HOME_STOP_MAPS => HomeTile::Navigation,
+            HOME_STOP_SETTINGS => HomeTile::Settings,
+            _ => HomeTile::CarPlay,
+        }),
+        Screen::CarPlay | Screen::CarPlayStandby => ActiveView::CarPlay,
+        Screen::Fm => ActiveView::Entertainment,
+        Screen::Maps => ActiveView::Navigation,
+        Screen::Settings => {
+            let tab = match engine.settings_cats().get(frame.set_cat_idx).map(|c| c.id) {
+                Some(SettingCategoryId::Display) => SettingsTab::Display,
+                Some(SettingCategoryId::CarPlay) => SettingsTab::Connectivity,
+                Some(SettingCategoryId::System) => SettingsTab::System,
+                Some(SettingCategoryId::Vehicle | SettingCategoryId::Audio) | None => {
+                    SettingsTab::MazdaVehicle
+                }
+            };
+            ActiveView::Settings(tab)
+        }
+        Screen::Reverse => ActiveView::BackupCamera,
+    }
+}
+
+/// Select the authoritative [`HudGuidanceSource`] for a `CarCommand::Hud` drained from
+/// `DaemonSubsystems` based on `ModeArbitrator::turn_by_turn_owner()` (ensures Native Offline Maps
+/// HUD updates are never misattributed to CarPlay when `Entity::Accessory` owns TBT).
+pub fn subsys_hud_source_for_tbt_owner(owner: Option<Entity>) -> HudGuidanceSource {
+    match owner {
+        Some(Entity::Accessory) => HudGuidanceSource::NativeMaps,
+        _ => HudGuidanceSource::CarPlay,
+    }
+}
+
+/// Apply a live VIP SPI `VBS_RADIO` [`TunerEvent`] onto `KodoEngine`, preserving any existing
+/// UART5 RS-485 `pty`/`rt` fields on the same frequency and clearing stale RDS on station change.
+pub fn apply_vip_tuner_event(ev: &TunerEvent, engine: &mut KodoEngine) {
+    let TunerEvent::Tuned {
+        band: TunerBand::Fm,
+        freq_khz,
+        stereo,
+        station_name,
+        ..
+    } = ev
+    else {
+        return;
+    };
+    let prev_freq = (engine.frame().tuned_freq * 1000.0).round() as u32;
+    if prev_freq != *freq_khz {
+        engine.set_tuned_freq_silent(*freq_khz);
+        engine.clear_live_rds();
+    }
+    if station_name.is_some() || engine.live_rds().is_some_and(|r| r.freq_khz == *freq_khz) {
+        let (prev_ps, prev_pty, prev_rt) = engine
+            .live_rds()
+            .filter(|r| r.freq_khz == *freq_khz)
+            .map(|r| {
+                (
+                    (!r.ps.as_str().is_empty()).then(|| r.ps.as_str().to_string()),
+                    (!r.pty.as_str().is_empty()).then(|| r.pty.as_str().to_string()),
+                    (!r.rt.as_str().is_empty()).then(|| r.rt.as_str().to_string()),
+                )
+            })
+            .unwrap_or((None, None, None));
+        engine.set_live_rds(
+            *freq_khz,
+            station_name.as_deref().or(prev_ps.as_deref()),
+            prev_pty.as_deref(),
+            prev_rt.as_deref(),
+            *stereo,
+        );
+    }
 }
 
 // ============================================================================
@@ -809,26 +846,95 @@ mod tests {
     }
 
     #[test]
-    fn reverse_backlight_guard_prevents_blanking_and_restores_user_level() {
-        // P0-5: dimmed/off screen before Reverse raises to MIN_REVERSE_BRIGHTNESS, then restores 0
-        let mut guard = ReverseBacklightGuard::new(0);
-        assert_eq!(guard.effective_brightness(), 0);
-        assert_eq!(guard.on_reverse_changed(true), Some(MIN_REVERSE_BRIGHTNESS));
-        assert_eq!(guard.effective_brightness(), MIN_REVERSE_BRIGHTNESS);
+    fn kodo_frame_maps_cleanly_to_cpu_fallback_views_and_reverse_wins() {
+        let mut eng = KodoEngine::new_live();
+        eng.step(1.0 / 60.0, 0.1);
+        assert_eq!(
+            kodo_frame_to_active_view(&eng, false),
+            ActiveView::Home(HomeTile::CarPlay)
+        );
+        assert_eq!(
+            kodo_frame_to_active_view(&eng, true),
+            ActiveView::BackupCamera
+        );
 
-        // Requesting 0 during Reverse stays clamped at MIN_REVERSE_BRIGHTNESS
-        assert_eq!(guard.on_set_brightness(0), MIN_REVERSE_BRIGHTNESS);
-        assert_eq!(guard.on_set_brightness(4200), 4200);
-        assert_eq!(guard.on_set_brightness(0), MIN_REVERSE_BRIGHTNESS);
+        apply_daemon_view_to_kodo(&mut eng, ActiveView::Entertainment, 0.2);
+        assert_eq!(
+            kodo_frame_to_active_view(&eng, false),
+            ActiveView::Entertainment
+        );
+        apply_daemon_view_to_kodo(&mut eng, ActiveView::Navigation, 0.3);
+        assert_eq!(
+            kodo_frame_to_active_view(&eng, false),
+            ActiveView::Navigation
+        );
+        apply_daemon_view_to_kodo(&mut eng, ActiveView::Settings(SettingsTab::Display), 0.4);
+        assert_eq!(
+            kodo_frame_to_active_view(&eng, false),
+            ActiveView::Settings(SettingsTab::Display)
+        );
+        apply_daemon_view_to_kodo(&mut eng, ActiveView::Settings(SettingsTab::System), 0.5);
+        assert_eq!(
+            kodo_frame_to_active_view(&eng, false),
+            ActiveView::Settings(SettingsTab::System)
+        );
+    }
 
-        // Exiting Reverse restores user's requested 0
-        assert_eq!(guard.on_reverse_changed(false), Some(0));
-        assert_eq!(guard.effective_brightness(), 0);
+    #[test]
+    fn vip_tuner_event_updates_kodo_and_preserves_same_freq_uart5_rds() {
+        let mut eng = KodoEngine::new_live();
+        eng.set_tuned_freq_silent(89_900);
+        eng.set_live_rds(89_900, None, Some("Public"), Some("Jazz Night"), true);
 
-        // Bright daylight panel stays unchanged across Reverse entry/exit
-        assert_eq!(guard.on_set_brightness(4800), 4800);
-        assert_eq!(guard.on_reverse_changed(true), None);
-        assert_eq!(guard.on_reverse_changed(false), None);
+        // Same-frequency VIP VBS_RADIO PSN preserves UART5 PTY + RadioText
+        apply_vip_tuner_event(
+            &TunerEvent::Tuned {
+                band: TunerBand::Fm,
+                freq_khz: 89_900,
+                signal_strength: 80,
+                stereo: true,
+                station_name: Some("WORT".into()),
+            },
+            &mut eng,
+        );
+        let rds = eng.live_rds().expect("live rds retained");
+        assert_eq!(rds.freq_khz, 89_900);
+        assert_eq!(rds.ps.as_str(), "WORT");
+        assert_eq!(rds.pty.as_str(), "Public");
+        assert_eq!(rds.rt.as_str(), "Jazz Night");
+
+        // Tuning to a new frequency clears stale RDS before applying the new station's PSN
+        apply_vip_tuner_event(
+            &TunerEvent::Tuned {
+                band: TunerBand::Fm,
+                freq_khz: 93_100,
+                signal_strength: 70,
+                stereo: false,
+                station_name: Some("WZEE".into()),
+            },
+            &mut eng,
+        );
+        assert_eq!((eng.frame().tuned_freq * 1000.0).round() as u32, 93_100);
+        let rds2 = eng.live_rds().expect("new station psn");
+        assert_eq!(rds2.ps.as_str(), "WZEE");
+        assert!(rds2.rt.as_str().is_empty());
+        assert!(!rds2.stereo);
+    }
+
+    #[test]
+    fn subsys_hud_source_matches_tbt_owner_for_native_maps_vs_carplay() {
+        assert_eq!(
+            subsys_hud_source_for_tbt_owner(Some(Entity::Accessory)),
+            HudGuidanceSource::NativeMaps
+        );
+        assert_eq!(
+            subsys_hud_source_for_tbt_owner(Some(Entity::Controller)),
+            HudGuidanceSource::CarPlay
+        );
+        assert_eq!(
+            subsys_hud_source_for_tbt_owner(None),
+            HudGuidanceSource::CarPlay
+        );
     }
 
     #[test]

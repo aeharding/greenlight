@@ -15,20 +15,19 @@
 
 use greenlight_hal::CarCommand;
 use greenlight_kodo::state::{UsbDriveState, UsbTrack};
-use greenlight_media::metadata::{parse_metadata_from_reader, AudioFormat, TrackMetadata};
+use greenlight_media::metadata::{AudioFormat, TrackMetadata};
 use greenlight_media::pcm::PcmSourceFactory;
 use greenlight_media::player::{
     MediaFocusState, MediaLibrary, PlaybackController, PlaybackState, PumpOutcome,
     MAX_HAL_COMMAND_QUEUE,
 };
-use greenlight_media::scanner::{open_audio_file_within_config, ScannerConfig};
+use greenlight_media::scanner::ScannerConfig;
 #[cfg(any(target_os = "linux", test))]
 use greenlight_media::scanner::scan_mount_root;
 #[cfg(target_os = "linux")]
 use greenlight_media::scanner::UsbMountWatcher;
 use greenlight_media::sink::{AlsaConfig, AlsaPipeSink, AudioOutSink};
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -41,8 +40,7 @@ const MAX_PENDING_MEDIA_CMDS: usize = 64;
 /// Sentinel `u32` bit pattern representing `live_rms() == None` (idle / yielded).
 const RMS_NONE_SENTINEL: u32 = u32::MAX;
 
-pub const FM_PRESETS: &[u32] = &[88700, 89900, 91700, 94100, 101500, 105500];
-
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn lookup_fm_station(khz: u32) -> &'static str {
     match khz {
         88700 => "WERN · Wisconsin Public Radio",
@@ -164,13 +162,6 @@ fn cached_display_pairs() -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// Legacy compatibility entry point returning `(display_label, full_path)` pairs from the
-/// zero-brick `greenlight-media` scanner cache.
-#[cfg(target_os = "linux")]
-pub fn scan_usb_music() -> Vec<(String, String)> {
-    refresh_usb_music_cache()
-}
-
 /// Return `(generation, tracks)` ONLY when the cached USB library generation advanced past
 /// `seen_gen` (O(1) non-blocking `try_lock` safe for the 60 Hz compositor loop).
 pub fn cached_usb_library_if_newer(seen_gen: u64) -> Option<(u64, Vec<TrackMetadata>)> {
@@ -234,7 +225,6 @@ pub fn cached_usb_kodo_snapshot(last_gen: &mut u64) -> Option<(UsbDriveState, Ve
 enum MediaCmd {
     LoadTracks(Vec<TrackMetadata>),
     PlayIndex(usize),
-    PlayPath(PathBuf),
     Pause,
     Stop,
     TransientFocusLost,
@@ -366,18 +356,14 @@ impl UsbAudioPlayer {
     pub fn new() -> Self {
         let sink = AlsaPipeSink::new(AlsaConfig::mazda_tlv320())
             .expect("static AlsaConfig::mazda_tlv320 is valid");
-        let scanner_cfg = ScannerConfig::mazda_default();
-        let ctrl = PlaybackController::with_builtin_wav_config(sink, scanner_cfg.clone());
-        Self::with_controller_and_config(ctrl, scanner_cfg, DEFAULT_PUMP_INTERVAL)
+        let ctrl =
+            PlaybackController::with_builtin_wav_config(sink, ScannerConfig::mazda_default());
+        Self::with_controller(ctrl, DEFAULT_PUMP_INTERVAL)
     }
 
     /// Spawn a player around any `PlaybackController<S, F>` (used by deterministic unit tests
     /// with `MockAudioSink` + `StaticPcmSource` / `BuiltinWavDecoder`).
-    pub fn with_controller_and_config<S, F>(
-        ctrl: PlaybackController<S, F>,
-        scanner_cfg: ScannerConfig,
-        pump_interval: Duration,
-    ) -> Self
+    pub fn with_controller<S, F>(ctrl: PlaybackController<S, F>, pump_interval: Duration) -> Self
     where
         S: AudioOutSink + 'static,
         F: PcmSourceFactory + 'static,
@@ -396,7 +382,7 @@ impl UsbAudioPlayer {
         let worker = thread::Builder::new()
             .name("gl-usb-media".to_string())
             .spawn(move || {
-                run_media_worker(ctrl, scanner_cfg, pump_interval, mb_bg, sh_bg);
+                run_media_worker(ctrl, pump_interval, mb_bg, sh_bg);
             })
             .ok();
 
@@ -427,12 +413,6 @@ impl UsbAudioPlayer {
     /// Start or resume playback of track `index` in the current library.
     pub fn play_index(&self, index: usize) {
         self.enqueue(MediaCmd::PlayIndex(index));
-    }
-
-    /// Backward-compatible path-based play helper (verifies path via `ScannerConfig` and
-    /// `open_audio_file_within_config` before opening).
-    pub fn play(&mut self, path: &str) {
-        self.enqueue(MediaCmd::PlayPath(PathBuf::from(path)));
     }
 
     /// Pause playback while retaining exact millisecond track position and smoothly decaying
@@ -545,15 +525,8 @@ impl Drop for UsbAudioPlayer {
     }
 }
 
-fn probe_single_track_secure(path: &Path, cfg: &ScannerConfig) -> Option<TrackMetadata> {
-    AudioFormat::from_extension(path)?;
-    let (mut file, file_len) = open_audio_file_within_config(path, cfg).ok()?.ok()?;
-    parse_metadata_from_reader(&mut file, path, file_len).ok()
-}
-
 fn handle_media_cmd<S: AudioOutSink, F: PcmSourceFactory>(
     ctrl: &mut PlaybackController<S, F>,
-    scanner_cfg: &ScannerConfig,
     cmd: MediaCmd,
 ) {
     match cmd {
@@ -580,35 +553,6 @@ fn handle_media_cmd<S: AudioOutSink, F: PcmSourceFactory>(
                 );
             }
         }
-        MediaCmd::PlayPath(path) => {
-            let existing_idx = ctrl.library().find_by_path(&path);
-            let target_idx = if let Some(i) = existing_idx {
-                Some(i)
-            } else if let Some(meta) = probe_single_track_secure(&path, scanner_cfg) {
-                let mut tracks = ctrl.library().tracks().to_vec();
-                tracks.push(meta);
-                ctrl.load_tracks(tracks);
-                ctrl.library().find_by_path(&path)
-            } else {
-                eprintln!(
-                    "GREENLIGHT_MEDIA_REJECT: refused unsafe or unreadable path {}",
-                    path.display()
-                );
-                None
-            };
-            if let Some(idx) = target_idx {
-                if let Err(err) = ctrl.select_track(idx, true) {
-                    eprintln!("GREENLIGHT_MEDIA_PLAY_ERR({}): {err}", path.display());
-                } else if let Some(track) = ctrl.snapshot().track {
-                    println!(
-                        "GREENLIGHT_AUDIO_PLAY: {} ({:.1}s, {})",
-                        track.path.display(),
-                        track.duration_ms as f32 / 1000.0,
-                        track.format_badge
-                    );
-                }
-            }
-        }
         MediaCmd::Pause => {
             ctrl.pause();
         }
@@ -631,7 +575,6 @@ fn handle_media_cmd<S: AudioOutSink, F: PcmSourceFactory>(
 
 fn run_media_worker<S: AudioOutSink, F: PcmSourceFactory>(
     mut ctrl: PlaybackController<S, F>,
-    scanner_cfg: ScannerConfig,
     pump_interval: Duration,
     mailbox: Arc<(Mutex<MediaMailbox>, Condvar)>,
     shared: Arc<SharedPlayerState>,
@@ -657,7 +600,7 @@ fn run_media_worker<S: AudioOutSink, F: PcmSourceFactory>(
             drained.extend(mb.queue.drain(..));
         }
         for cmd in drained {
-            handle_media_cmd(&mut ctrl, &scanner_cfg, cmd);
+            handle_media_cmd(&mut ctrl, cmd);
             next_deadline = Instant::now();
         }
 
@@ -726,6 +669,7 @@ mod tests {
     use greenlight_media::rms::RmsConfig;
     use greenlight_media::sink::MockAudioSink;
     use std::io;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicU64;
 
     static MEDIA_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -808,11 +752,7 @@ mod tests {
             SineTrackFactory,
             RmsConfig::default(),
         );
-        let mut player = UsbAudioPlayer::with_controller_and_config(
-            ctrl,
-            ScannerConfig::default(),
-            Duration::from_millis(2),
-        );
+        let mut player = UsbAudioPlayer::with_controller(ctrl, Duration::from_millis(2));
         player.load_tracks(vec![
             make_track(1, "Track One", 20_000),
             make_track(2, "Track Two", 20_000),
@@ -860,11 +800,7 @@ mod tests {
             SineTrackFactory,
             RmsConfig::default(),
         );
-        let mut player = UsbAudioPlayer::with_controller_and_config(
-            ctrl,
-            ScannerConfig::default(),
-            Duration::from_millis(2),
-        );
+        let mut player = UsbAudioPlayer::with_controller(ctrl, Duration::from_millis(2));
         player.load_tracks(vec![make_track(1, "Roadtrip", 2_000)]);
         player.play_index(0);
         assert!(wait_until(500, || {
@@ -923,15 +859,8 @@ mod tests {
         assert_eq!(tracks[0].format, AudioFormat::Wav);
         assert_eq!(tracks[0].sample_rate_hz, 48_000);
 
-        let ctrl = PlaybackController::with_builtin_wav_config(
-            MockAudioSink::default(),
-            cfg.clone(),
-        );
-        let mut player = UsbAudioPlayer::with_controller_and_config(
-            ctrl,
-            cfg,
-            Duration::from_millis(2),
-        );
+        let ctrl = PlaybackController::with_builtin_wav_config(MockAudioSink::default(), cfg);
+        let mut player = UsbAudioPlayer::with_controller(ctrl, Duration::from_millis(2));
         player.load_tracks(tracks);
         player.play_index(0);
 

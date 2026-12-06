@@ -1280,6 +1280,7 @@ pub mod linux {
         pub reverse_engaged: std::sync::atomic::AtomicBool,
         pub acc_off: std::sync::atomic::AtomicBool,
         pub input_queue: std::sync::Mutex<std::collections::VecDeque<InputEvent>>,
+        pub tuner_queue: std::sync::Mutex<std::collections::VecDeque<TunerEvent>>,
     }
 
     impl VipSpiBus {
@@ -1443,6 +1444,14 @@ pub mod linux {
                             }
                             CarEvent::Power(pe) => {
                                 on_power(pe);
+                            }
+                            CarEvent::Tuner(tev) => {
+                                if let Some(t) = telemetry
+                                    && let Ok(mut q) = t.tuner_queue.lock()
+                                    && q.len() < 32
+                                {
+                                    q.push_back(tev.clone());
+                                }
                             }
                             _ => {}
                         }

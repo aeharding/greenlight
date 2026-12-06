@@ -30,6 +30,8 @@ mod probe;
 mod supervisor;
 #[cfg(target_os = "linux")]
 mod video_ipc;
+#[cfg(target_os = "linux")]
+mod vip_loop;
 
 use greenlight_compositor::ui::{self, ActiveView, HardwareStatus, HomeTile, MotionState, SettingsTab};
 use greenlight_compositor::{ActiveSurface, Canvas, CompositorState};
