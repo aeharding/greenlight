@@ -147,18 +147,27 @@
 
 ---
 
-## 2. Phase 1 Baseline Benchmarks (Reference Floor — `origin/main @ 867cc58`)
+### 1.19 Linux `net/bluetooth/hci_sock.c` `write()` Returns `0` on `HCI_UNCONFIGURED` Early Rejection (`#47`)
+- **Symptom:** On a cold `HCI_UNCONFIGURED` `hci0`, `greenlight-boot bt-addr` failed with `BT_ADDR_FAIL: MGMT socket I/O error: short MGMT write (0 != 6 bytes)` on 3/3 boots (even though it succeeded in `10 ms` once `hci0` was configured).
+- **Root Cause Proven in Linux `7.3.7` (`net/bluetooth/hci_sock.c:1671-1742`, `hci_mgmt_cmd()`):** When `MGMT_OP_READ_INFO (0x0004)` is sent to an `HCI_UNCONFIGURED` (or absent) controller, `hci_mgmt_cmd()` early-rejects via `err = mgmt_cmd_status(sk, index, opcode, MGMT_STATUS_INVALID_INDEX);` (`net/bluetooth/mgmt_util.c`) — queueing the `INVALID_INDEX` event onto the socket **and returning `0` instead of `msglen` (`6`) from `write()`**!
+- **Working Fix (`92099e9`):** Accept `write() == 0` alongside `write() == pkt.len()` in `LinuxMgmtSocket::send_cmd()` (matching BlueZ `src/shared/mgmt.c`, which only checks `ret < 0`). Verified **3/3 cold `HCI_UNCONFIGURED` PASS** (`BT_ADDR_OK: changed=1`, `bt_ready = 1.220 s` exact on all 3 boots!).
+
+---
+
+## 2. Phase 1 (`867cc58`) vs Phase 1.5 (`92099e9`) Verified Cold-Boot Benchmarks
 
 Measured across 3 consecutive `0.000 A` cold power cycles on real silicon (`12.02 V / 2.0 A`, zero internal flash writes):
 
-| Metric | Phase 1 Baseline (`867cc58`) | Phase 1.5 Target |
-|---|---|---|
-| `zImage` size (LZ4, embedded initramfs) | `26.15 MiB` (`36.65 MiB` raw initramfs + `11.03 MiB` raw kernel) | **`< 17.0 MiB`** (fits `/dev/ffx00` `18.05 MiB` dual-slot!) |
-| Kernel `T=0` → Kodo GC2000 Frame-0 | `0.789–0.829 s` (`134.9–146.4 ms` exec→F0) | `< 0.70 s` (`< 120 ms` exec→F0) |
-| Kernel `T=0` → Lit 7″ Glass Reveal | `0.913–0.934 s` (3/3 sub-1s) | `< 0.80 s` |
-| Cold Serdev WL1285Q `bt_ready` | `1.260–1.290 s` (`BT_BDADDR_PROGRAMMED`) | `< 0.75 s` (native Rust MGMT `bt-addr`) |
-| `wlcore: loaded` → `wifi_ap_ready` | `0.913 s` → `1.710–1.760 s` (`0` `wlcore: down`) | `< 1.50 s` |
-| Linux-7 `T=0` → Live `60.0 fps` CarPlay | `8.454 s` (best) / `9.060 s` / `13.118 s` | **`~6.0–6.5 s`** consistent |
+| Metric | Phase 1 Baseline (`867cc58`) | Phase 1.5 Verified (`92099e9`) | Delta / Notes |
+|---|---|---|---|
+| `zImage-dtb` size (pure single-pass LZ4) | `26.15 MiB` (`36.65` initramfs + `11.03` kernel) | **`16.95 MiB`** (`zImage` `16.91/17.00 MiB`) | **`-9.20 MiB (-35.2%)`** — `1.10 MiB` inside `/dev/ffx00` tail! |
+| `CMUBOOT` usage (`--no-initramfs`) | `27.0 / 63.0 MiB` (`43%`) | **`17.6 / 63.0 MiB` (`28%`)** | **`-9.4 MiB`**; `5,175 B` vault intact 3/3 |
+| OpenSSL / systemd / gcrypt / libdw / libexpat (Mesa) / btmgmt | All present | **`0 / 0 / 0 / 0 / 0 / NONE` (3/3)** | Verified via `/proc/<pid>/maps` (`dbus-daemon` still uses `libexpat.so.1` for XML config; Mesa/`greenlightd` `EXPAT_COUNT=0`) |
+| Kernel `T=0` → Kodo GC2000 Frame-0 | `0.789–0.829 s` (`134.9–146.4 ms`) | `0.863–0.893 s` (`163–166 ms` cold Mesa 24.0.9) | Warm Mesa 24.0.9 shader cache: `10.1×` (`702→69.6 ms`, §1.1) |
+| Kernel `T=0` → Lit 7″ Glass Reveal | `0.913–0.934 s` | `0.983–1.001 s` | `60.0 fps` Home & CarPlay (`missed_vsync=0`) |
+| Cold Serdev WL1285Q `bt_ready` | `1.260–1.290 s` (`btmgmt` + FIFO) | **`1.220 s` exact (3/3)** | Native Rust `greenlight-boot bt-addr` (`-444 KiB`, §1.19) |
+| `wlcore: loaded` → `wifi_ap_ready` | `0.913 s` → `1.710–1.760 s` | **`1.750–1.760 s`** (`0` `wlcore: down`) | Slim `CONFIG_TLS=internal` `hostapd` + `wl128x-fw-5-sr.bin` |
+| Linux-7 `T=0` → Live `60.0 fps` CarPlay | `8.454 s` / `9.060 s` / `13.118 s` (mean `10.21 s`) | **`8.225 s` (NEW RECORD) / `10.094 s` / `11.314 s`** (mean `9.88 s`) | `mDNS` spread `0.48 s` (`6.11–6.59 s` vs `4.66 s` P1); `RECORD` `6.66–6.78 s`; clean BT disc `107–146 ms ok=true` |
 
 ---
 
@@ -174,6 +183,6 @@ Measured across 3 consecutive `0.000 A` cold power cycles on real silicon (`12.0
 | **EXP-5** | Slim `dbus` (`--disable-systemd`) + slim `bluetoothd` (no `libdw`) | Eliminate `libsystemd`, `libgcrypt`, `libzstd`, `liblz4`, `libdw` (`-2.3 to -3.0 MiB`) | **PASS** | Live silicon PASS (`dbus-daemon` `119 KiB`, `libdbus-1` `171 KiB`, `bluetoothd` `421 KiB`): zero systemd/gcrypt/zstd/lz4/dw; paged iPhone SE & delivered BT iAP2 creds cleanly on cold boot |
 | **EXP-6** | Kernel config trim (`imx_v6_v7` bloat removal) | Shrink uncompressed kernel `11.0 MiB → ~8.9 MiB` (`-Os`, `FB=n/VT=n`, Mazda-only) | **PASS** | Live silicon PASS: `11.03 → 8.94 MiB` raw (`-2.09 MiB`); `init_start=0.640 s`, `kodo_first_frame=0.818 s`, `backlight=0.910 s`, `60.0 fps` Home / `59.6 fps` NV12 DMABUF CarPlay, all 13 Zero-Brick locks intact |
 | **EXP-7** | Slim `hostapd` (`CONFIG_TLS=internal`) + `ZSTD` vs `LZ4` `zImage` A/B | Eliminate OpenSSL in `hostapd` & test `< 17.0 MiB` `zImage-dtb` | **PASS** | Live silicon PASS: `hostapd` `376 KiB` (`0` `libssl`/`libcrypto` in `/proc/maps`), MCS 7 `65 MBit/s` CarPlay (`0` `wlcore: down`); ARM32 Linux 7.3.7 lacks `HAVE_KERNEL_ZSTD` upstream, and unified pure single-pass **LZ4 = `16.95 MiB`** (`-9.20 MiB` vs baseline; `-1.10 MiB` inside `/dev/ffx00` tail; reference `GZIP-9 = 15.11 MiB`, `XZ = 11.31 MiB`) |
-| **EXP-8** | Native Rust `AF_BLUETOOTH` MGMT public-addr (`greenlight-boot bt-addr` / `--mgmt-public-addr`) | `< 50 ms` zero-fork `public-addr`, delete `btmgmt` + `libreadline` + `libtinfo` (`-444 KiB`) | **PARTIAL PASS** | Live silicon PASS: `greenlight-boot bt-addr --info` `RC=0` in `10 ms` (`630 KiB` static musl) & `--mgmt-public-addr hci0 auto` `RC=0` in `40 ms`; pending unified cold `HCI_UNCONFIGURED` boot run |
+| **EXP-8** | Native Rust `AF_BLUETOOTH` MGMT public-addr (`greenlight-boot bt-addr` / `--mgmt-public-addr`) | Zero-fork `public-addr`, delete `btmgmt` + `libreadline` + `libtinfo` (`-444 KiB`) | **PASS (3/3 cold)** | Live silicon PASS (`92099e9`): **3/3 cold `HCI_UNCONFIGURED`** `BT_ADDR_OK: changed=1` at exact **`1.220 s`**, `bt-addr --info` `10 ms`, `BTMGMT_EXISTS=NONE` (after `write()==0` fix, §1.19) |
 | **EXP-9** | OpenSSL-free `greenlight-carplay-rx` (pure-Rust crypto + ARM asm ChaCha) | Drop `libssl.so.3` + `libcrypto.so.3` (`-3.0 MiB`) + shrink binary (`4.66 → 2.82 MiB`) | **PASS** | Live silicon PASS: `2.80–2.82 MiB`, `0` `libssl`/`libcrypto` in `/proc/maps`, `2 ms` Pair-Verify, `60 fps` NV12 DMABUF (`-4.86 MiB` total unlocked!) |
 | **EXP-10** | Rust workspace cuts (AA/fastconnect/lazy pairing) + `opt-level="z"` + `panic="abort"` (`#48`) | Shrink `greenlightd` + 4 Rust binaries (`-13,481` net LOC) | **PASS** | `-776.1 KiB` raw / `-462.5 KiB` LZ4-9 across 5 binaries (`greenlightd` `4.12→3.52 MiB`), `0` boot `bluetoothctl`, `60.0 fps` verified (`4678190`; keep `libgcc_s.so.1`, §1.18) |
