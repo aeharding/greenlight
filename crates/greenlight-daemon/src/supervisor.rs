@@ -22,7 +22,7 @@ use crate::pairing::{
 };
 use crate::persistence::{local_hm_for_timezone, PersistRuntime, PersistRuntimeConfig};
 use crate::postdrive::{
-    PostDriveDaemonConfig, PostDriveRuntime, PostDriveStepEffects,
+    PostDriveDaemonConfig, PostDriveRuntime, PostDriveStepEffects, VipPowerModeArbiter,
     POSTDRIVE_MIN_RESTORE_BRIGHTNESS,
 };
 use crate::prewake::{
@@ -531,6 +531,7 @@ pub fn run_cmu_supervisor() {
                     &vip_tx_bg,
                     &vip_persist,
                     &vip_prewake_cfg,
+                    prewake_init_acc_on,
                     prewake_seed_vip_acc_off,
                     &vip_prewake_bridge,
                     direct_hid_sock.as_ref(),
@@ -1733,6 +1734,7 @@ fn run_daemon_vip_loop(
     vip_tx_queue: &Mutex<VecDeque<vip::VipMessage>>,
     persist_rt: &PersistRuntime,
     prewake_cfg: &PreWakeRuntimeConfig,
+    prewake_init_acc_on: bool,
     seed_vip_acc_off: bool,
     prewake_bridge: &PreWakeVipBridge,
     direct_hid_sock: Option<&UdpSocket>,
@@ -1807,6 +1809,8 @@ fn run_daemon_vip_loop(
     } else {
         None
     };
+    let mut power_arbiter =
+        VipPowerModeArbiter::new(postdrive_rt.is_some(), prewake_bridge.is_enabled(), prewake_init_acc_on);
     let started = Instant::now();
     let mut last_hb = Instant::now();
     let mut last_wdi = Instant::now() - Duration::from_secs(1);
@@ -1936,6 +1940,10 @@ fn run_daemon_vip_loop(
                     started.elapsed().as_secs_f64(),
                     ev
                 );
+                let postdrive_acc_off_active = postdrive_rt
+                    .as_ref()
+                    .is_some_and(PostDriveRuntime::is_acc_off_active);
+                let routing = power_arbiter.route_vip_event(ev, postdrive_acc_off_active);
                 match ev {
                     CarEvent::Camera(CameraEvent::ReverseChanged { engaged, .. }) => {
                         let hw_rev = dual_rev.update_vip(*engaged);
@@ -1951,10 +1959,10 @@ fn run_daemon_vip_loop(
                         }
                     }
                     CarEvent::Power(PowerEvent::AccChanged { on }) => {
-                        if prewake_bridge.is_enabled() {
+                        if routing.forward_to_prewake {
                             prewake_bridge.push_event(ev.clone());
                         }
-                        if postdrive_rt.is_none() {
+                        if routing.run_legacy_acc_persist {
                             // Issue #27 (P0-3): `run_daemon_vip_loop` is the SOLE authoritative caller
                             // of `PersistRuntime::trigger_acc_off_quiesce` / `trigger_acc_on_resume`
                             // (no duplicate async `UiEvent` bounce race!). Non-blocking (<0.1 ms) so
@@ -1972,7 +1980,7 @@ fn run_daemon_vip_loop(
                         }
                     }
                     CarEvent::Power(PowerEvent::IgnitionChanged { state }) => {
-                        if prewake_bridge.is_enabled() {
+                        if routing.forward_to_prewake {
                             prewake_bridge.push_event(ev.clone());
                         }
                         if *state == IgnitionState::Run && persist_rt.trigger_acc_on_resume() {
@@ -1980,7 +1988,7 @@ fn run_daemon_vip_loop(
                         }
                     }
                     CarEvent::Power(PowerEvent::ShutdownRequested { .. }) => {
-                        if prewake_bridge.is_enabled() {
+                        if routing.forward_to_prewake {
                             prewake_bridge.push_event(ev.clone());
                         }
                         if persist_rt.trigger_acc_off_quiesce() {
@@ -1992,7 +2000,7 @@ fn run_daemon_vip_loop(
                     CarEvent::Power(
                         PowerEvent::BatteryVoltageMv { .. } | PowerEvent::DoorUnlockWake,
                     ) => {
-                        if prewake_bridge.is_enabled() {
+                        if routing.forward_to_prewake {
                             prewake_bridge.push_event(ev.clone());
                         }
                     }
@@ -2112,10 +2120,7 @@ fn run_daemon_vip_loop(
                             return Ok(());
                         }
                     }
-                    if !matches!(ev, CarEvent::Camera(CameraEvent::ReverseChanged { .. }))
-                        && !(matches!(ev, CarEvent::Power(PowerEvent::AccChanged { on: false }))
-                            && prewake_bridge.is_holding_power())
-                    {
+                    if routing.forward_to_postdrive {
                         if matches!(ev, CarEvent::Power(PowerEvent::AccChanged { on: false }))
                             && let Some(cal) = pd.try_hydrate_from_disk(
                                 now_ms,
@@ -2278,8 +2283,10 @@ fn run_daemon_vip_loop(
         let postdrive_holding_acc_off = postdrive_rt
             .as_ref()
             .is_some_and(PostDriveRuntime::is_acc_off_active);
-        let allow_legacy_or_prewake_sleep =
-            !postdrive_holding_acc_off || prewake_bridge.is_powerdown_requested();
+        let allow_legacy_or_prewake_sleep = power_arbiter.allow_legacy_or_prewake_powerdown(
+            postdrive_holding_acc_off,
+            prewake_bridge.is_powerdown_requested(),
+        );
         if pwr_decision == VipPowerdownDecision::Execute && allow_legacy_or_prewake_sleep {
             execute_vip_powerdown_sleep(
                 bus,

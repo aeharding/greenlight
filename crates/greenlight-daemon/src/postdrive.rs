@@ -24,7 +24,7 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use greenlight_hal::{CarEvent, DisplayCommand, PowerCommand};
+use greenlight_hal::{CameraEvent, CarEvent, DisplayCommand, IgnitionState, PowerCommand, PowerEvent};
 use greenlight_hal_mazda_gen1::vip::{
     AtodCalibration, MSG_MAP_NORMAL_MODE, MSG_POWER_HOLD, VipMessage,
 };
@@ -553,6 +553,122 @@ pub fn production_curl_ota_factory_with_cancel(cancel: Arc<AtomicBool>) -> OtaTr
             CurlOtaConfig::new(&profile.ca_bundle_path).with_interface(profile.iface.clone());
         Box::new(CurlOtaTransport::new(cfg).with_cancel_flag(Arc::clone(&cancel)))
     })
+}
+
+/// Routing decisions produced synchronously on the VIP SPI thread by [`VipPowerModeArbiter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VipEventRouting {
+    /// Forward the HAL event into `#3` [`crate::prewake::PreWakeVipBridge`].
+    pub forward_to_prewake: bool,
+    /// Forward the HAL event into `#4` [`PostDriveRuntime::on_hal_event`].
+    pub forward_to_postdrive: bool,
+    /// Run the legacy `PersistRuntime` `AccChanged` quiesce/resume directly in `run_daemon_vip_loop`.
+    pub run_legacy_acc_persist: bool,
+}
+
+/// Deterministic, zero-race `#3` Pre-Wake <-> `#4` Post-Drive VIP event router & powerdown arbiter.
+///
+/// Tracks `ever_saw_acc_on` synchronously on the VIP SPI thread (seeded from `prewake_init_acc_on`,
+/// which defaults to `true` whenever `#3` is disabled) so co-enabled `#3 + #4` never races with
+/// the asynchronous 60 Hz UI `PreWakeCoordinator`:
+/// - **Pre-drive (`ever_saw_acc_on == false`):** `#3` owns cold-boot ACC-OFF stray wakes (6 s sleep)
+///   and Door-Unlock Pre-Wake (preserving CarPlay AP on `wlan0` and honoring 90 s/low-V sleep).
+/// - **Drive & post-drive (`ever_saw_acc_on == true`):** once ACC/IGN has been ON, `#4` owns
+///   `AccChanged { on: false }` post-drive STA/OTA sync without being dropped by `#3`'s `Awake`
+///   `hold_power=true` or preempted by `#3`'s `Awake -> AccOff -> request_powerdown()`, and
+///   suppresses mid-sync `DoorUnlockWake` so `#3` cannot hijack active STA for BT auto-page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VipPowerModeArbiter {
+    postdrive_enabled: bool,
+    prewake_enabled: bool,
+    ever_saw_acc_on: bool,
+}
+
+impl VipPowerModeArbiter {
+    pub fn new(postdrive_enabled: bool, prewake_enabled: bool, prewake_init_acc_on: bool) -> Self {
+        Self {
+            postdrive_enabled,
+            prewake_enabled,
+            ever_saw_acc_on: if prewake_enabled {
+                prewake_init_acc_on
+            } else {
+                true
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ever_saw_acc_on(&self) -> bool {
+        self.ever_saw_acc_on
+    }
+
+    /// Route an incoming VIP SPI [`CarEvent`] synchronously on the VIP thread.
+    pub fn route_vip_event(
+        &mut self,
+        ev: &CarEvent,
+        postdrive_acc_off_active: bool,
+    ) -> VipEventRouting {
+        let was_acc_on = self.ever_saw_acc_on;
+        if matches!(
+            ev,
+            CarEvent::Power(
+                PowerEvent::AccChanged { on: true }
+                    | PowerEvent::IgnitionChanged {
+                        state: IgnitionState::Acc | IgnitionState::Run | IgnitionState::Start,
+                    }
+            )
+        ) {
+            self.ever_saw_acc_on = true;
+        }
+
+        let is_prewake_power_ev = matches!(
+            ev,
+            CarEvent::Power(
+                PowerEvent::AccChanged { .. }
+                    | PowerEvent::IgnitionChanged { .. }
+                    | PowerEvent::ShutdownRequested { .. }
+                    | PowerEvent::BatteryVoltageMv { .. }
+                    | PowerEvent::DoorUnlockWake
+            )
+        );
+        let suppress_prewake_acc_off = matches!(
+            ev,
+            CarEvent::Power(PowerEvent::AccChanged { on: false })
+        ) && self.postdrive_enabled
+            && self.ever_saw_acc_on;
+        let suppress_prewake_door_unlock =
+            matches!(ev, CarEvent::Power(PowerEvent::DoorUnlockWake)) && postdrive_acc_off_active;
+        let forward_to_prewake = self.prewake_enabled
+            && is_prewake_power_ev
+            && !suppress_prewake_acc_off
+            && !suppress_prewake_door_unlock;
+
+        // Dual-source `state.is_bus_reverse_engaged() || dual_rev.is_hardware_reverse()` drives
+        // `PostDriveRuntime::on_reverse_changed` authoritatively so bus-only `engaged: false`
+        // can never override GPIO43. And cold-boot ACC-OFF (`!ever_saw_acc_on`) belongs to `#3`.
+        let forward_to_postdrive = self.postdrive_enabled
+            && !matches!(ev, CarEvent::Camera(CameraEvent::ReverseChanged { .. }))
+            && !(matches!(ev, CarEvent::Power(PowerEvent::AccChanged { on: false }))
+                && !self.ever_saw_acc_on);
+
+        let run_legacy_acc_persist = !self.postdrive_enabled || !was_acc_on;
+
+        VipEventRouting {
+            forward_to_prewake,
+            forward_to_postdrive,
+            run_legacy_acc_persist,
+        }
+    }
+
+    /// Returns `true` when legacy 6 s ACC-OFF debounce or `#3` Pre-Wake `VipPowerdownDecision::Execute`
+    /// is permitted to trigger `execute_vip_powerdown_sleep`.
+    pub fn allow_legacy_or_prewake_powerdown(
+        &self,
+        postdrive_acc_off_active: bool,
+        prewake_powerdown_requested: bool,
+    ) -> bool {
+        !postdrive_acc_off_active || (!self.ever_saw_acc_on && prewake_powerdown_requested)
+    }
 }
 
 /// Ordered side-effects returned synchronously in O(1) to `run_daemon_vip_loop`.
@@ -2095,5 +2211,185 @@ mod tests {
         });
         assert!(sleep_eff.enter_powerdown_sleep);
         assert!(log.ops.lock().unwrap().iter().any(|s| s == "dhcp:wlan0"));
+    }
+
+    #[test]
+    fn postdrive_prewake_arbiter_handles_drive_park_stray_wake_door_unlock_and_mid_sync_unlock() {
+        use crate::prewake::{PreWakeVipBridge, VipPowerdownDecision};
+
+        let dir = TestDir::new("seam-arbiter");
+        let sk = Ed25519SigningKey::from_seed([0x88u8; 32]);
+        let mut prof = sample_profile(&sk);
+        prof.manifest_url = None;
+        let cfg = PostDriveDaemonConfig {
+            enabled: true,
+            atod_calibration: None,
+            profile: Some(prof),
+            policy: sanitize_daemon_policy(PostDrivePolicy::default()),
+            wpa_conf_path: dir.path().join("run/sta-wpa.conf"),
+            ram_stage_dir: dir.path().join("shm/stage"),
+            ..PostDriveDaemonConfig::default()
+        };
+
+        // --- Case (a) P1-1: Normal drive Awake (prewake hold_power=true) -> park AccChanged{false}
+        //     MUST enter #4 PostDriveRuntime & block legacy 6 s sleep without triggering #3 powerdown! ---
+        {
+            let log = SharedOps::default();
+            let mut rt = PostDriveRuntime::start_with_backends(
+                &cfg,
+                RecordingWifi {
+                    inner: MockWifiPlatform::default(),
+                    log: log.clone(),
+                    connect_delay_ms: 80,
+                },
+                Box::new(|_| Box::new(MockOtaTransport::default())),
+                RecordingApRestorer { log: log.clone() },
+            );
+            let bridge = PreWakeVipBridge::new(true);
+            bridge.set_hold_power(true); // PreWakeState::Awake keeps hold_power = true!
+            let mut arbiter = VipPowerModeArbiter::new(true, true, true);
+            assert!(arbiter.ever_saw_acc_on());
+
+            let acc_off = CarEvent::Power(PowerEvent::AccChanged { on: false });
+            let r = arbiter.route_vip_event(&acc_off, rt.is_acc_off_active());
+            assert!(r.forward_to_postdrive, "P1-1: park MUST enter #4 despite Awake hold_power=true");
+            assert!(
+                !r.forward_to_prewake,
+                "park when #4 active MUST NOT push AccOff to #3 Awake->request_powerdown()"
+            );
+            assert!(!r.run_legacy_acc_persist);
+
+            let eff = rt.on_hal_event(1_000, &acc_off);
+            assert!(eff.quiesce_storage);
+            assert!(rt.is_acc_off_active());
+            assert!(
+                !arbiter.allow_legacy_or_prewake_powerdown(
+                    rt.is_acc_off_active(),
+                    bridge.is_powerdown_requested()
+                ),
+                "6 s legacy debounce MUST be blocked while #4 holds ACC-OFF"
+            );
+
+            // P2-1: DoorUnlockWake mid-post-drive-sync MUST NOT be pushed to #3 PreWake!
+            let unlock = CarEvent::Power(PowerEvent::DoorUnlockWake);
+            let r_unlock = arbiter.route_vip_event(&unlock, rt.is_acc_off_active());
+            assert!(
+                !r_unlock.forward_to_prewake,
+                "P2-1: DoorUnlockWake mid-#4 sync must not enter HeadlessPreWake"
+            );
+            // BatteryVoltageMv still forwards to both #3 and #4
+            let batt = CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 12_400 });
+            let r_batt = arbiter.route_vip_event(&batt, rt.is_acc_off_active());
+            assert!(r_batt.forward_to_prewake && r_batt.forward_to_postdrive);
+        }
+
+        // --- Case (b) P1-2: Cold-boot ACC-OFF stray wake (init_acc_on=false) -> AccChanged{false}
+        //     MUST be ignored by #4 so #3's 6 s stray-wake sleep executes cleanly! ---
+        {
+            let log = SharedOps::default();
+            let rt = PostDriveRuntime::start_with_backends(
+                &cfg,
+                RecordingWifi {
+                    inner: MockWifiPlatform::default(),
+                    log: log.clone(),
+                    connect_delay_ms: 0,
+                },
+                Box::new(|_| Box::new(MockOtaTransport::default())),
+                RecordingApRestorer { log: log.clone() },
+            );
+            let bridge = PreWakeVipBridge::new(true); // ColdSleep: hold_power=false
+            let mut arbiter = VipPowerModeArbiter::new(true, true, false);
+            assert!(!arbiter.ever_saw_acc_on());
+
+            let acc_off = CarEvent::Power(PowerEvent::AccChanged { on: false });
+            let r = arbiter.route_vip_event(&acc_off, rt.is_acc_off_active());
+            assert!(!r.forward_to_postdrive, "P1-2: stray wake must NOT start #4 STA sync");
+            assert!(r.forward_to_prewake);
+            assert!(r.run_legacy_acc_persist);
+            assert!(!rt.is_acc_off_active());
+
+            let dec = bridge.vip_powerdown_decision(
+                false,
+                false,
+                Some(Duration::from_secs(6)),
+                None,
+            );
+            assert_eq!(dec, VipPowerdownDecision::Execute);
+            assert!(arbiter.allow_legacy_or_prewake_powerdown(
+                rt.is_acc_off_active(),
+                bridge.is_powerdown_requested()
+            ));
+            assert!(log.ops.lock().unwrap().is_empty());
+        }
+
+        // --- Case (c) P1-2: Cold-boot Door-Unlock Pre-Wake (init_acc_on=false) -> AccChanged{false}
+        //     preserves CarPlay AP -> later AccChanged{true} latches ever_saw_acc_on -> subsequent
+        //     park AccChanged{false} runs #4 end-to-end! ---
+        {
+            let log = SharedOps::default();
+            let mut rt = PostDriveRuntime::start_with_backends(
+                &cfg,
+                RecordingWifi {
+                    inner: MockWifiPlatform::default(),
+                    log: log.clone(),
+                    connect_delay_ms: 0,
+                },
+                Box::new(|_| Box::new(MockOtaTransport::default())),
+                RecordingApRestorer { log: log.clone() },
+            );
+            let bridge = PreWakeVipBridge::new(true);
+            let mut arbiter = VipPowerModeArbiter::new(true, true, false);
+
+            // 1. DoorUnlockWake -> forwards to #3 (CarPlay AP warm-up)
+            let unlock = CarEvent::Power(PowerEvent::DoorUnlockWake);
+            let r1 = arbiter.route_vip_event(&unlock, rt.is_acc_off_active());
+            assert!(r1.forward_to_prewake);
+            assert!(!arbiter.ever_saw_acc_on());
+
+            // 2. Redundant VIP AccChanged{false} during pre-wake -> MUST NOT touch #4 or CarPlay AP!
+            let acc_off = CarEvent::Power(PowerEvent::AccChanged { on: false });
+            let r2 = arbiter.route_vip_event(&acc_off, rt.is_acc_off_active());
+            assert!(!r2.forward_to_postdrive);
+            assert!(r2.forward_to_prewake);
+            assert!(!rt.is_acc_off_active());
+
+            // If pre-wake times out before ACC ON -> #3 powerdown is permitted!
+            bridge.request_powerdown();
+            assert!(arbiter.allow_legacy_or_prewake_powerdown(
+                rt.is_acc_off_active(),
+                bridge.is_powerdown_requested()
+            ));
+            bridge.clear_powerdown_requested();
+
+            // 3. Driver arrives & turns ACC ON -> latches ever_saw_acc_on, routes to BOTH #3 & #4
+            let acc_on = CarEvent::Power(PowerEvent::AccChanged { on: true });
+            let r3 = arbiter.route_vip_event(&acc_on, rt.is_acc_off_active());
+            assert!(arbiter.ever_saw_acc_on());
+            assert!(r3.forward_to_prewake);
+            assert!(r3.forward_to_postdrive);
+            assert!(r3.run_legacy_acc_persist); // Resumes GL_DATA if pre-wake quiesced it
+
+            // 4. Later driver parks home -> AccChanged{false} triggers #4 STA sync & blocks 6 s sleep!
+            let r4 = arbiter.route_vip_event(&acc_off, rt.is_acc_off_active());
+            assert!(r4.forward_to_postdrive);
+            assert!(!r4.forward_to_prewake);
+            let _ = rt.on_hal_event(20_000, &acc_off);
+            let _ = rt.on_storage_quiesced(20_050);
+            assert!(rt.is_acc_off_active());
+            assert!(!arbiter.allow_legacy_or_prewake_powerdown(rt.is_acc_off_active(), false));
+
+            let mut now_ms = 20_100;
+            let sleep_eff = wait_for_tick_predicate(&mut rt, &mut now_ms, |r, eff| {
+                eff.enter_powerdown_sleep
+                    && matches!(
+                        r.state(),
+                        PostDriveState::Sleeping {
+                            reason: YieldReason::SyncCompleted
+                        }
+                    )
+            });
+            assert!(sleep_eff.enter_powerdown_sleep);
+            assert!(log.ops.lock().unwrap().iter().any(|s| s == "dhcp:wlan0"));
+        }
     }
 }
