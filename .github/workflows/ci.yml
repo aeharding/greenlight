@@ -47,6 +47,9 @@ jobs:
       - name: Run Early-Boot Hook & Open Connect Co-Residency Suite (#32 Track B)
         run: ./scripts/test-early-boot-spike.sh
 
+      - name: Run Evergreen Debian Trixie & Mesa 25/26 Profile Suite (#34)
+        run: ./scripts/test-trixie-mesa-profile.sh
+
   rust-linux:
     name: Rust Workspace Tests, Clippy & v1.0 Offline Ship Gates (Linux)
     runs-on: ubuntu-latest
