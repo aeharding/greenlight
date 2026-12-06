@@ -89,7 +89,9 @@ dependencies = [
  "greenlight-media",
  "greenlight-persist",
  "greenlight-recorder",
+ "greenlight-sync",
  "libc",
+ "serde",
  "serde_json",
 ]
 

@@ -21,6 +21,10 @@ use crate::pairing::{
     format_local_clock_and_date, PairingController, TimezoneChoice,
 };
 use crate::persistence::{local_hm_for_timezone, PersistRuntime, PersistRuntimeConfig};
+use crate::postdrive::{
+    PostDriveDaemonConfig, PostDriveRuntime, PostDriveStepEffects,
+    POSTDRIVE_MIN_RESTORE_BRIGHTNESS,
+};
 use crate::prewake::{
     load_atod_calibration_file, load_door_unlock_rule_file, probe_hw_acc_on,
     resolve_initial_acc_on, should_seed_vip_boot_acc_off, LinuxPreWakeServiceHooks,
@@ -434,6 +438,11 @@ pub fn run_cmu_supervisor() {
     }
 
     let in_live_carplay_flag = Arc::new(AtomicBool::new(false));
+    let display_sleeping = Arc::new(AtomicBool::new(false));
+    let desired_brightness = Arc::new(AtomicU16::new(5000));
+    let postdrive_darkened = Arc::new(AtomicBool::new(false));
+    // P1-1: Zero disk I/O at T=0 before DO_WDI/GPIO43 spawn; paths hydrate lazily once /mnt/data mounts.
+    let postdrive_cfg = PostDriveDaemonConfig::parse_flags(&cli_args);
     let carplay_hid = Arc::new(Mutex::new(CarPlayHidState::default()));
     let dual_rev = Arc::new(DualSourceReverse::new());
     let ui_events: Arc<Mutex<VecDeque<UiEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -447,10 +456,20 @@ pub fn run_cmu_supervisor() {
         let rev_edge = Arc::clone(&dual_rev);
         let cp_live_bg = Arc::clone(&in_live_carplay_flag);
         let cp_hid_bg = Arc::clone(&carplay_hid);
+        let rev_bl_bg = Arc::clone(&desired_brightness);
+        let rev_sleep_bg = Arc::clone(&display_sleeping);
+        let rev_pd_dark_bg = Arc::clone(&postdrive_darkened);
         let gpio_hid_sock = UdpSocket::bind("127.0.0.1:0").ok();
         let gpio_rec = FlightEmitter::new("daemon");
+        let rev_min_bl = POSTDRIVE_MIN_RESTORE_BRIGHTNESS.max(PREWAKE_REVERSE_MIN_BRIGHTNESS);
         reverse_gpio::linux::init_and_spawn_reverse_gpio(rev_bg, move |engaged| {
             if engaged || rev_edge.is_hardware_reverse() {
+                // FMVSS 111: Immediately un-darken backlight (>= 1500) on 0 ms hardware Reverse!
+                rev_pd_dark_bg.store(false, Ordering::Release);
+                rev_sleep_bg.store(false, Ordering::Release);
+                if rev_bl_bg.load(Ordering::Acquire) < rev_min_bl {
+                    rev_bl_bg.store(5000, Ordering::Release);
+                }
                 sync_carplay_hid_live(
                     false,
                     &rev_edge,
@@ -464,26 +483,29 @@ pub fn run_cmu_supervisor() {
     };
 
     // Sample `dual_rev` AFTER synchronous T=0 GPIO43 init so Reverse at boot is never marked sleeping!
-    let display_sleeping = Arc::new(AtomicBool::new(
-        prewake_cfg.enabled && !prewake_init_acc_on && !dual_rev.is_effective_reverse(),
-    ));
-    let init_brightness = if prewake_cfg.enabled && !prewake_init_acc_on {
+    // Update the shared atomics in-place (no shadowing) so the GPIO43 callback and UI/VIP threads
+    // observe the exact same `display_sleeping` & `desired_brightness` instances.
+    if prewake_cfg.enabled && !prewake_init_acc_on {
         if dual_rev.is_effective_reverse() {
-            prewake_cfg
-                .reverse_brightness
-                .max(PREWAKE_REVERSE_MIN_BRIGHTNESS)
+            display_sleeping.store(false, Ordering::Release);
+            desired_brightness.store(
+                prewake_cfg
+                    .reverse_brightness
+                    .max(PREWAKE_REVERSE_MIN_BRIGHTNESS),
+                Ordering::Release,
+            );
         } else {
-            0
+            display_sleeping.store(true, Ordering::Release);
+            desired_brightness.store(0, Ordering::Release);
         }
-    } else {
-        5000
-    };
-    let desired_brightness = Arc::new(AtomicU16::new(init_brightness));
+    }
 
     let vip_telem_bg = Arc::clone(&vip_telem);
     let vip_dual_rev = Arc::clone(&dual_rev);
     let vip_carplay_flag = Arc::clone(&in_live_carplay_flag);
     let vip_sleeping_flag = Arc::clone(&display_sleeping);
+    let vip_brightness = Arc::clone(&desired_brightness);
+    let vip_pd_dark = Arc::clone(&postdrive_darkened);
     let vip_carplay_hid = Arc::clone(&carplay_hid);
     let vip_ui_events = Arc::clone(&ui_events);
     let vip_tx_bg = Arc::clone(&vip_tx_queue);
@@ -501,6 +523,9 @@ pub fn run_cmu_supervisor() {
                     &vip_dual_rev,
                     &vip_carplay_flag,
                     &vip_sleeping_flag,
+                    &vip_brightness,
+                    &vip_pd_dark,
+                    &postdrive_cfg,
                     &vip_carplay_hid,
                     &vip_ui_events,
                     &vip_tx_bg,
@@ -541,6 +566,7 @@ pub fn run_cmu_supervisor() {
     let mut cam_buf = vec![0u32; SCREEN_W * SCREEN_H];
 
     let ui_dual_rev = Arc::clone(&dual_rev);
+    let ui_postdrive_darkened = Arc::clone(&postdrive_darkened);
 
     // 4a. Zero-flood LVDS UART1 Multi-Touch + Brightness thread (sleep-aware for Issue #1!)
     input::spawn_lvds_touch_thread(
@@ -615,6 +641,7 @@ pub fn run_cmu_supervisor() {
                     vip_tx_queue,
                     desired_brightness,
                     display_sleeping,
+                    ui_postdrive_darkened,
                     ui_dual_rev,
                     in_live_carplay_flag,
                     carplay_hid,
@@ -1554,9 +1581,143 @@ const fn screen_label(screen: Screen) -> &'static str {
     }
 }
 
+fn drain_persist_quiesce_reports(persist_rt: &PersistRuntime) {
+    while let Some(rep) = persist_rt.poll_quiesce_report() {
+        println!(
+            "GREENLIGHT_PERSIST_QUIESCE_DONE: elapsed_ms={} within_410ms={} persistent={} flushed_settings={} flushed_pairings={} synced_vaults={} synced_fs={} remounted_ro={}",
+            rep.elapsed.as_millis(),
+            rep.within_power_cut_window,
+            rep.storage_was_persistent,
+            rep.flushed_settings,
+            rep.flushed_pairings,
+            rep.synced_vaults.len(),
+            rep.filesystem_synced,
+            rep.remounted_read_only
+        );
+        for w in &rep.warnings {
+            eprintln!("GREENLIGHT_PERSIST_QUIESCE_WARN: {w}");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_postdrive_effects(
+    eff: &PostDriveStepEffects,
+    state: &mut vip::VipLinkState,
+    persist_rt: &PersistRuntime,
+    desired_brightness: &AtomicU16,
+    display_sleeping: &AtomicBool,
+    postdrive_darkened: &AtomicBool,
+    rev_now: bool,
+) -> bool {
+    if rev_now {
+        // FMVSS 111 defense-in-depth: Reverse unconditionally un-darkens and wakes LVDS >= 1500.
+        postdrive_darkened.store(false, Ordering::Release);
+        display_sleeping.store(false, Ordering::Release);
+        if desired_brightness.load(Ordering::Acquire) < POSTDRIVE_MIN_RESTORE_BRIGHTNESS {
+            desired_brightness.store(5000, Ordering::Release);
+        }
+    } else {
+        postdrive_darkened.store(eff.display_darkened, Ordering::Release);
+    }
+
+    if let Some(level) = eff.display_brightness {
+        if level == 0 && !rev_now {
+            display_sleeping.store(true, Ordering::Release);
+            desired_brightness.store(0, Ordering::Release);
+        } else if level > 0 {
+            display_sleeping.store(false, Ordering::Release);
+            desired_brightness.store(
+                level.clamp(POSTDRIVE_MIN_RESTORE_BRIGHTNESS, 5000),
+                Ordering::Release,
+            );
+        }
+    }
+
+    for msg in &eff.vip_tx {
+        state.enqueue(msg.clone());
+    }
+
+    if eff.quiesce_storage && persist_rt.trigger_acc_off_quiesce() {
+        println!("VIP_POSTDRIVE_ACC_OFF -> spawned non-blocking <=250ms GL_DATA quiesce worker!");
+    }
+    if eff.resume_storage && persist_rt.trigger_acc_on_resume() {
+        println!("VIP_POSTDRIVE_ACC_ON -> queued GL_DATA resume_writable()");
+    }
+
+    eff.enter_powerdown_sleep && !rev_now
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_vip_powerdown_sleep(
+    bus: &mut vip::linux::VipSpiBus,
+    state: &mut vip::VipLinkState,
+    telemetry: &vip::linux::VipLiveTelemetry,
+    persist_rt: &PersistRuntime,
+    postdrive_rt: Option<&mut PostDriveRuntime>,
+    last_wdi: &mut Instant,
+    wdi_kicks: &mut u64,
+    reason_label: &str,
+) {
+    if let Some(pd) = postdrive_rt.as_deref() {
+        pd.abort_for_powerdown_now();
+    }
+    let _ = persist_rt.trigger_acc_off_quiesce();
+    let q_wait_t0 = Instant::now();
+    while !persist_rt.is_quiesce_idle() && q_wait_t0.elapsed() < Duration::from_millis(300) {
+        if last_wdi.elapsed() >= Duration::from_millis(400) {
+            if vip::linux::kick_hw_wdi(vip::HW_WDI_GPIO).is_ok() {
+                *wdi_kicks += 1;
+                telemetry.wdi_kicks.store(*wdi_kicks, Ordering::Relaxed);
+            }
+            *last_wdi = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    while let Some(rep) = persist_rt.poll_quiesce_report() {
+        println!(
+            "GREENLIGHT_PERSIST_QUIESCE_DONE: elapsed_ms={} within_410ms={} persistent={} synced_fs={} remounted_ro={}",
+            rep.elapsed.as_millis(),
+            rep.within_power_cut_window,
+            rep.storage_was_persistent,
+            rep.filesystem_synced,
+            rep.remounted_read_only
+        );
+    }
+    println!(
+        "VIP_SAFE_SHUTDOWN_TRIGGERED ({reason_label} safe_shutdown={} acc_off={}) -> sending powerdown sequence!",
+        state.safe_shutdown_seen, state.acc_off_seen
+    );
+    state.enqueue_powerdown();
+    let drain_start = Instant::now();
+    while drain_start.elapsed() < Duration::from_secs(2) && state.tx_queue_len() > 0 {
+        if last_wdi.elapsed() >= Duration::from_millis(400) {
+            if vip::linux::kick_hw_wdi(vip::HW_WDI_GPIO).is_ok() {
+                *wdi_kicks += 1;
+                telemetry.wdi_kicks.store(*wdi_kicks, Ordering::Relaxed);
+            }
+            *last_wdi = Instant::now();
+        }
+        if bus.wait_irq(50) {
+            let (tx2, sd2) = state.next_tx_frame();
+            if let Ok(rx2) = bus.transfer(&tx2) {
+                let _ = state.on_rx_frame(&rx2, sd2);
+            }
+        }
+    }
+    println!("VIP_POWERDOWN_ACKED -> syncing and halting for 0.001A sleep!");
+    unsafe {
+        libc::sync();
+    }
+    if let Some(pd) = postdrive_rt {
+        pd.mark_powerdown_halting();
+    }
+}
+
 /// Daemon VIP SPI loop driving Renesas keepalive, 400 ms `DO_WDI`, 900 ms heartbeat,
 /// live VIP `MSG_CAN_DAY_MODE (0x00e0)` illumination forwarding, sleep-aware `<50 us` CarPlay
-/// HID fast-path, outbound HAL VIP TX queue, and FMVSS 111 Reverse-gated `Safe_Shutdown`.
+/// HID fast-path, outbound HAL VIP TX queue, opt-in `#4` post-drive STA/OTA supervisor, and
+/// FMVSS 111 Reverse-gated `Safe_Shutdown`.
 #[allow(clippy::too_many_arguments)]
 fn run_daemon_vip_loop(
     bus: &mut vip::linux::VipSpiBus,
@@ -1564,6 +1725,9 @@ fn run_daemon_vip_loop(
     dual_rev: &DualSourceReverse,
     carplay_flag: &AtomicBool,
     display_sleeping: &AtomicBool,
+    desired_brightness: &AtomicU16,
+    postdrive_darkened: &AtomicBool,
+    postdrive_cfg: &PostDriveDaemonConfig,
     carplay_hid: &Mutex<CarPlayHidState>,
     ui_events: &Mutex<VecDeque<UiEvent>>,
     vip_tx_queue: &Mutex<VecDeque<vip::VipMessage>>,
@@ -1618,6 +1782,31 @@ fn run_daemon_vip_loop(
         }
     }
     state.enqueue_startup_handshake();
+    let mut last_postdrive_rev = state.is_bus_reverse_engaged() || dual_rev.is_hardware_reverse();
+    let mut postdrive_rt: Option<PostDriveRuntime> = if postdrive_cfg.enabled {
+        let mut rt = PostDriveRuntime::start_native(postdrive_cfg);
+        if let Some(cal) = rt
+            .try_hydrate_from_disk(0, persist_rt.storage_mode().is_persistent(), true)
+            .or(postdrive_cfg.atod_calibration)
+        {
+            state.set_atod_calibration(Some(cal));
+            if prewake_bridge.is_enabled() {
+                prewake_bridge.set_atod_calibrated(true);
+            }
+        }
+        if last_postdrive_rev {
+            let _ = rt.on_reverse_changed(0, true);
+        }
+        println!(
+            "GREENLIGHT_POSTDRIVE_SUPERVISOR_ENABLED: telemetry={:?} profile_loaded={} init_rev={}",
+            rt.telemetry_mode(),
+            rt.is_profile_loaded(),
+            last_postdrive_rev
+        );
+        Some(rt)
+    } else {
+        None
+    };
     let started = Instant::now();
     let mut last_hb = Instant::now();
     let mut last_wdi = Instant::now() - Duration::from_secs(1);
@@ -1668,20 +1857,34 @@ fn run_daemon_vip_loop(
         }
 
         // Issue #27: Non-blocking poll for completed <=250 ms GL_DATA ACC-OFF quiesce worker
-        while let Some(rep) = persist_rt.poll_quiesce_report() {
-            println!(
-                "GREENLIGHT_PERSIST_QUIESCE_DONE: elapsed_ms={} within_410ms={} persistent={} flushed_settings={} flushed_pairings={} synced_vaults={} synced_fs={} remounted_ro={}",
-                rep.elapsed.as_millis(),
-                rep.within_power_cut_window,
-                rep.storage_was_persistent,
-                rep.flushed_settings,
-                rep.flushed_pairings,
-                rep.synced_vaults.len(),
-                rep.filesystem_synced,
-                rep.remounted_read_only
-            );
-            for w in &rep.warnings {
-                eprintln!("GREENLIGHT_PERSIST_QUIESCE_WARN: {w}");
+        drain_persist_quiesce_reports(persist_rt);
+        if let Some(ref mut pd) = postdrive_rt
+            && pd.is_quiescing_storage()
+            && persist_rt.is_quiesce_idle()
+        {
+            let now_ms = started.elapsed().as_millis() as u64;
+            let rev_now = state.is_bus_reverse_engaged() || dual_rev.is_hardware_reverse();
+            let eff = pd.on_storage_quiesced(now_ms);
+            if apply_postdrive_effects(
+                &eff,
+                &mut state,
+                persist_rt,
+                desired_brightness,
+                display_sleeping,
+                postdrive_darkened,
+                rev_now,
+            ) {
+                execute_vip_powerdown_sleep(
+                    bus,
+                    &mut state,
+                    telemetry,
+                    persist_rt,
+                    Some(pd),
+                    &mut last_wdi,
+                    &mut wdi_kicks,
+                    &format!("postdrive={:?}", eff.sleep_reason),
+                );
+                return Ok(());
             }
         }
 
@@ -1751,19 +1954,21 @@ fn run_daemon_vip_loop(
                         if prewake_bridge.is_enabled() {
                             prewake_bridge.push_event(ev.clone());
                         }
-                        // Issue #27 (P0-3): `run_daemon_vip_loop` is the SOLE authoritative caller
-                        // of `PersistRuntime::trigger_acc_off_quiesce` / `trigger_acc_on_resume`
-                        // (no duplicate async `UiEvent` bounce race!). Non-blocking (<0.1 ms) so
-                        // `GL_DATA` syncs & remounts `MS_RDONLY` well inside the 410 ms ACC-OFF
-                        // window without ever stalling 400/500 ms `DO_WDI` or 0 ms Reverse.
-                        if *on {
-                            if persist_rt.trigger_acc_on_resume() {
-                                println!("VIP_ACC_ON -> queued GL_DATA resume_writable()");
+                        if postdrive_rt.is_none() {
+                            // Issue #27 (P0-3): `run_daemon_vip_loop` is the SOLE authoritative caller
+                            // of `PersistRuntime::trigger_acc_off_quiesce` / `trigger_acc_on_resume`
+                            // (no duplicate async `UiEvent` bounce race!). Non-blocking (<0.1 ms) so
+                            // `GL_DATA` syncs & remounts `MS_RDONLY` well inside the 410 ms ACC-OFF
+                            // window without ever stalling 400/500 ms `DO_WDI` or 0 ms Reverse.
+                            if *on {
+                                if persist_rt.trigger_acc_on_resume() {
+                                    println!("VIP_ACC_ON -> queued GL_DATA resume_writable()");
+                                }
+                            } else if persist_rt.trigger_acc_off_quiesce() {
+                                println!(
+                                    "VIP_ACC_OFF -> spawned non-blocking <=250ms GL_DATA quiesce worker!"
+                                );
                             }
-                        } else if persist_rt.trigger_acc_off_quiesce() {
-                            println!(
-                                "VIP_ACC_OFF -> spawned non-blocking <=250ms GL_DATA quiesce worker!"
-                            );
                         }
                     }
                     CarEvent::Power(PowerEvent::IgnitionChanged { state }) => {
@@ -1873,6 +2078,80 @@ fn run_daemon_vip_loop(
                     }
                     _ => {}
                 }
+
+                // Issue #4: Opt-in Layer-2 post-drive supervisor consumes HAL events directly
+                // (PowerEvent::AccChanged, BatteryVoltageMv, ShutdownRequested). Reverse is driven
+                // authoritatively by dual-source `state.is_bus_reverse_engaged() || dual_rev.is_hardware_reverse()`
+                // so a bus-only `ReverseChanged { engaged: false }` can never override GPIO43.
+                if let Some(ref mut pd) = postdrive_rt {
+                    let now_ms = started.elapsed().as_millis() as u64;
+                    let rev_now =
+                        state.is_bus_reverse_engaged() || dual_rev.is_hardware_reverse();
+                    if rev_now != last_postdrive_rev {
+                        last_postdrive_rev = rev_now;
+                        let pre_rev_eff = pd.on_reverse_changed(now_ms, rev_now);
+                        if apply_postdrive_effects(
+                            &pre_rev_eff,
+                            &mut state,
+                            persist_rt,
+                            desired_brightness,
+                            display_sleeping,
+                            postdrive_darkened,
+                            rev_now,
+                        ) {
+                            execute_vip_powerdown_sleep(
+                                bus,
+                                &mut state,
+                                telemetry,
+                                persist_rt,
+                                Some(pd),
+                                &mut last_wdi,
+                                &mut wdi_kicks,
+                                &format!("postdrive_rev={:?}", pre_rev_eff.sleep_reason),
+                            );
+                            return Ok(());
+                        }
+                    }
+                    if !matches!(ev, CarEvent::Camera(CameraEvent::ReverseChanged { .. }))
+                        && !(matches!(ev, CarEvent::Power(PowerEvent::AccChanged { on: false }))
+                            && prewake_bridge.is_holding_power())
+                    {
+                        if matches!(ev, CarEvent::Power(PowerEvent::AccChanged { on: false }))
+                            && let Some(cal) = pd.try_hydrate_from_disk(
+                                now_ms,
+                                persist_rt.storage_mode().is_persistent(),
+                                true,
+                            )
+                        {
+                            state.set_atod_calibration(Some(cal));
+                            if prewake_bridge.is_enabled() {
+                                prewake_bridge.set_atod_calibrated(true);
+                            }
+                        }
+                        let eff = pd.on_hal_event(now_ms, ev);
+                        if apply_postdrive_effects(
+                            &eff,
+                            &mut state,
+                            persist_rt,
+                            desired_brightness,
+                            display_sleeping,
+                            postdrive_darkened,
+                            rev_now,
+                        ) {
+                            execute_vip_powerdown_sleep(
+                                bus,
+                                &mut state,
+                                telemetry,
+                                persist_rt,
+                                Some(pd),
+                                &mut last_wdi,
+                                &mut wdi_kicks,
+                                &format!("postdrive={:?}", eff.sleep_reason),
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
             }
 
             if state.acc_off_seen {
@@ -1892,6 +2171,95 @@ fn run_daemon_vip_loop(
             prewake_hold_since = None;
         }
 
+        // Issue #4: Non-blocking <=50 ms post-drive lazy /mnt/data hydration + reverse edge +
+        // storage-quiesce idle handoff + worker drain + timer tick.
+        if let Some(ref mut pd) = postdrive_rt {
+            let now_ms = started.elapsed().as_millis() as u64;
+            if let Some(cal) =
+                pd.try_hydrate_from_disk(now_ms, persist_rt.storage_mode().is_persistent(), false)
+            {
+                state.set_atod_calibration(Some(cal));
+                if prewake_bridge.is_enabled() {
+                    prewake_bridge.set_atod_calibrated(true);
+                }
+            }
+            let rev_now = state.is_bus_reverse_engaged() || dual_rev.is_hardware_reverse();
+            if rev_now != last_postdrive_rev {
+                last_postdrive_rev = rev_now;
+                let rev_eff = pd.on_reverse_changed(now_ms, rev_now);
+                if apply_postdrive_effects(
+                    &rev_eff,
+                    &mut state,
+                    persist_rt,
+                    desired_brightness,
+                    display_sleeping,
+                    postdrive_darkened,
+                    rev_now,
+                ) {
+                    execute_vip_powerdown_sleep(
+                        bus,
+                        &mut state,
+                        telemetry,
+                        persist_rt,
+                        Some(pd),
+                        &mut last_wdi,
+                        &mut wdi_kicks,
+                        &format!("postdrive_rev={:?}", rev_eff.sleep_reason),
+                    );
+                    return Ok(());
+                }
+            }
+
+            drain_persist_quiesce_reports(persist_rt);
+            if pd.is_quiescing_storage() && persist_rt.is_quiesce_idle() {
+                let q_eff = pd.on_storage_quiesced(now_ms);
+                if apply_postdrive_effects(
+                    &q_eff,
+                    &mut state,
+                    persist_rt,
+                    desired_brightness,
+                    display_sleeping,
+                    postdrive_darkened,
+                    rev_now,
+                ) {
+                    execute_vip_powerdown_sleep(
+                        bus,
+                        &mut state,
+                        telemetry,
+                        persist_rt,
+                        Some(pd),
+                        &mut last_wdi,
+                        &mut wdi_kicks,
+                        &format!("postdrive_quiesce={:?}", q_eff.sleep_reason),
+                    );
+                    return Ok(());
+                }
+            }
+
+            let tick_eff = pd.tick(now_ms);
+            if apply_postdrive_effects(
+                &tick_eff,
+                &mut state,
+                persist_rt,
+                desired_brightness,
+                display_sleeping,
+                postdrive_darkened,
+                rev_now,
+            ) {
+                execute_vip_powerdown_sleep(
+                    bus,
+                    &mut state,
+                    telemetry,
+                    persist_rt,
+                    Some(pd),
+                    &mut last_wdi,
+                    &mut wdi_kicks,
+                    &format!("postdrive_tick={:?}", tick_eff.sleep_reason),
+                );
+                return Ok(());
+            }
+        }
+
         // P2-5 + #30 + #3: Match `vip.rs` Reverse bus-state parity + GPIO43 dual-source Reverse so
         // FMVSS 111 shutdown inhibit checks live bus state AND hardware GPIO43/VIP Reverse.
         let rev_now = state.is_bus_reverse_engaged() || dual_rev.is_hardware_reverse();
@@ -1903,53 +2271,26 @@ fn run_daemon_vip_loop(
         );
 
         // FMVSS 111: Never execute Safe_Shutdown / ACC-OFF / PreWake powerdown while Reverse is engaged!
-        if pwr_decision == VipPowerdownDecision::Execute {
-            // Ensure GL_DATA quiesce was triggered and allow up to 300 ms for completion
-            // while continuing to pet DO_WDI (takes 0 ms if already finished at ACC OFF!).
-            let _ = persist_rt.trigger_acc_off_quiesce();
-            let q_wait_t0 = Instant::now();
-            while !persist_rt.is_quiesce_idle()
-                && q_wait_t0.elapsed() < Duration::from_millis(300)
-            {
-                if last_wdi.elapsed() >= Duration::from_millis(400) {
-                    if vip::linux::kick_hw_wdi(vip::HW_WDI_GPIO).is_ok() {
-                        wdi_kicks += 1;
-                        telemetry.wdi_kicks.store(wdi_kicks, Ordering::Relaxed);
-                    }
-                    last_wdi = Instant::now();
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            while let Some(rep) = persist_rt.poll_quiesce_report() {
-                println!(
-                    "GREENLIGHT_PERSIST_QUIESCE_DONE: elapsed_ms={} within_410ms={} persistent={} synced_fs={} remounted_ro={}",
-                    rep.elapsed.as_millis(),
-                    rep.within_power_cut_window,
-                    rep.storage_was_persistent,
-                    rep.filesystem_synced,
-                    rep.remounted_read_only
-                );
-            }
-            println!(
-                "VIP_SAFE_SHUTDOWN_TRIGGERED (safe_shutdown={} acc_off={} prewake_pd={}) -> sending powerdown sequence!",
-                state.safe_shutdown_seen,
-                state.acc_off_seen,
-                prewake_bridge.is_powerdown_requested()
+        // When `postdrive_rt` is NOT actively holding an ACC-OFF cycle (including when `--enable-postdrive-sync`
+        // is OFF or during a `#3` stray-wake at boot), `#3` / legacy `VipPowerdownDecision::Execute` owns sleep.
+        // When `postdrive_rt` IS holding an ACC-OFF cycle, it owns sleep while still honoring explicit `#3`
+        // Pre-Wake powerdown (`prewake_bridge.is_powerdown_requested()`).
+        let postdrive_holding_acc_off = postdrive_rt
+            .as_ref()
+            .is_some_and(PostDriveRuntime::is_acc_off_active);
+        let allow_legacy_or_prewake_sleep =
+            !postdrive_holding_acc_off || prewake_bridge.is_powerdown_requested();
+        if pwr_decision == VipPowerdownDecision::Execute && allow_legacy_or_prewake_sleep {
+            execute_vip_powerdown_sleep(
+                bus,
+                &mut state,
+                telemetry,
+                persist_rt,
+                postdrive_rt.as_mut(),
+                &mut last_wdi,
+                &mut wdi_kicks,
+                &format!("prewake_pd={}", prewake_bridge.is_powerdown_requested()),
             );
-            state.enqueue_powerdown();
-            let drain_start = Instant::now();
-            while drain_start.elapsed() < Duration::from_secs(2) && state.tx_queue_len() > 0 {
-                if bus.wait_irq(50) {
-                    let (tx2, sd2) = state.next_tx_frame();
-                    if let Ok(rx2) = bus.transfer(&tx2) {
-                        let _ = state.on_rx_frame(&rx2, sd2);
-                    }
-                }
-            }
-            println!("VIP_POWERDOWN_ACKED -> syncing and halting for 0.001A sleep!");
-            unsafe {
-                libc::sync();
-            }
             return Ok(());
         }
 
@@ -2042,6 +2383,7 @@ fn run_kodo_gles_compositor_loop(
     vip_tx_queue: Arc<Mutex<VecDeque<vip::VipMessage>>>,
     desired_brightness: Arc<AtomicU16>,
     display_sleeping: Arc<AtomicBool>,
+    postdrive_darkened: Arc<AtomicBool>,
     ui_dual_rev: Arc<DualSourceReverse>,
     in_live_carplay_flag: Arc<AtomicBool>,
     carplay_hid: Arc<Mutex<CarPlayHidState>>,
@@ -2073,7 +2415,8 @@ fn run_kodo_gles_compositor_loop(
     };
     let mut subsys = DaemonSubsystems::new(
         AsyncAlsaAudioHardware::spawn(ALSA_CARD_INDEX, amp_profile),
-        AtomicBacklightSink::new(Arc::clone(&desired_brightness)),
+        AtomicBacklightSink::new(Arc::clone(&desired_brightness))
+            .with_dark_override(Arc::clone(&postdrive_darkened)),
         button_router_config_from_env(),
         try_load_oem_icons(),
     )
@@ -2107,7 +2450,10 @@ fn run_kodo_gles_compositor_loop(
             0.0,
         );
         apply_prewake_outcome(init_out, &vip_tx_queue, &persist_rt, &mut audio_player);
-        display_sleeping.store(subsys.is_display_sleeping_or_fading(), Ordering::Release);
+        display_sleeping.store(
+            subsys.is_display_sleeping_or_fading() || postdrive_darkened.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         ui_status.lock().unwrap().brightness = subsys.backlight_state().hardware_level;
     } else {
         if init_rev {
@@ -2186,6 +2532,10 @@ fn run_kodo_gles_compositor_loop(
         let mut rev_hw = ui_dual_rev.is_effective_reverse();
         if rev_hw != last_rev_hw {
             last_rev_hw = rev_hw;
+            if rev_hw {
+                // FMVSS 111: Clear any post-drive darkening override before applying Reverse brightness!
+                postdrive_darkened.store(false, Ordering::Release);
+            }
             if let Some(ref mut aa_rt) = aa_runtime {
                 let step = aa_rt.coordinator_mut().on_reverse_changed(rev_hw, now_ms);
                 apply_aa_hal_commands(now_ms, step.hal_commands, &mut audio_player);
@@ -2349,7 +2699,9 @@ fn run_kodo_gles_compositor_loop(
             last_usb_duck_db = duck_db;
             audio_player.set_polite_duck_db(duck_db);
         }
-        display_sleeping.store(subsys.is_display_sleeping_or_fading(), Ordering::Release);
+        let eff_display_sleeping =
+            subsys.is_display_sleeping_or_fading() || postdrive_darkened.load(Ordering::Acquire);
+        display_sleeping.store(eff_display_sleeping, Ordering::Release);
         if bl_state.hardware_level != last_ui_brightness {
             last_ui_brightness = bl_state.hardware_level;
             ui_status.lock().unwrap().brightness = bl_state.hardware_level;
@@ -2361,7 +2713,7 @@ fn run_kodo_gles_compositor_loop(
             && carplay_live
             && !aa_active;
         sync_carplay_hid_live(
-            in_live_carplay && !subsys.is_display_sleeping_or_fading(),
+            in_live_carplay && !eff_display_sleeping,
             &ui_dual_rev,
             &in_live_carplay_flag,
             &carplay_hid,
@@ -2554,6 +2906,9 @@ fn run_kodo_gles_compositor_loop(
                     if next_rev != rev_hw {
                         rev_hw = next_rev;
                         last_rev_hw = rev_hw;
+                        if rev_hw {
+                            postdrive_darkened.store(false, Ordering::Release);
+                        }
                         if let Some(ref mut aa_rt) = aa_runtime {
                             let step = aa_rt.coordinator_mut().on_reverse_changed(rev_hw, now_ms);
                             apply_aa_hal_commands(now_ms, step.hal_commands, &mut audio_player);
@@ -2642,7 +2997,8 @@ fn run_kodo_gles_compositor_loop(
                             == InputWakeDisposition::ConsumedForWake
                     {
                         display_sleeping.store(
-                            subsys.is_display_sleeping_or_fading(),
+                            subsys.is_display_sleeping_or_fading()
+                                || postdrive_darkened.load(Ordering::Acquire),
                             Ordering::Release,
                         );
                         continue;
@@ -2702,7 +3058,8 @@ fn run_kodo_gles_compositor_loop(
                     // Issue #1: First touch tap on dark screen wakes display & swallows whole gesture!
                     if subsys.on_touch_wake(down, now_ms) == InputWakeDisposition::ConsumedForWake {
                         display_sleeping.store(
-                            subsys.is_display_sleeping_or_fading(),
+                            subsys.is_display_sleeping_or_fading()
+                                || postdrive_darkened.load(Ordering::Acquire),
                             Ordering::Release,
                         );
                         native_touch_down = false;
@@ -2968,9 +3325,11 @@ fn run_kodo_gles_compositor_loop(
             && screen_now == Screen::CarPlay
             && carplay_live
             && !aa_active_now;
-        display_sleeping.store(subsys.is_display_sleeping_or_fading(), Ordering::Release);
+        let eff_display_sleeping_end =
+            subsys.is_display_sleeping_or_fading() || postdrive_darkened.load(Ordering::Acquire);
+        display_sleeping.store(eff_display_sleeping_end, Ordering::Release);
         sync_carplay_hid_live(
-            now_live_cp && !subsys.is_display_sleeping_or_fading(),
+            now_live_cp && !eff_display_sleeping_end,
             &ui_dual_rev,
             &in_live_carplay_flag,
             &carplay_hid,

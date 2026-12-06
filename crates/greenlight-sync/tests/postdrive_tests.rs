@@ -1701,7 +1701,8 @@ fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_vali
     write_exec_script(
         &mock_curl,
         &format!(
-            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\n# Verify scrubbed env vars\nif [ -n \"${{HTTPS_PROXY:-}}\" ] || [ -n \"${{CURL_CA_BUNDLE:-}}\" ] || [ -n \"${{SSLKEYLOGFILE:-}}\" ]; then\n  echo \"ENV_NOT_SCRUBBED\" >&2\n  exit 99\nfi\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  */manifest.json) cat \"{}\" ;;\n  */test-region.mvt) cat \"{}\" ;;\n  */oversize.bin) dd if=/dev/zero bs=4096 count=64 2>/dev/null ;;\n  */filesize63.bin) echo \"Maximum file size exceeded\" >&2; exit 63 ;;\n  */tls-fail.bin) echo \"curl: (60) SSL certificate problem\" >&2; exit 60 ;;\n  */loud-err.bin)\n    i=0\n    while [ \"$i\" -lt 256 ]; do\n      printf 'ERR_LINE_%03d_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\\n' \"$i\" >&2\n      i=$((i + 1))\n    done\n    exit 22\n    ;;\n  *) echo \"unknown url $last\" >&2; exit 22 ;;\nesac\n",
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\n# Verify scrubbed env vars\nif [ -n \"${{HTTPS_PROXY:-}}\" ] || [ -n \"${{CURL_CA_BUNDLE:-}}\" ] || [ -n \"${{SSLKEYLOGFILE:-}}\" ]; then\n  echo \"ENV_NOT_SCRUBBED\" >&2\n  exit 99\nfi\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  */manifest.json) cat \"{}\" ;;\n  */test-region.mvt) cat \"{}\" ;;\n  */oversize.bin) dd if=/dev/zero bs=4096 count=64 2>/dev/null ;;\n  */filesize63.bin) echo \"Maximum file size exceeded\" >&2; exit 63 ;;\n  */tls-fail.bin) echo \"curl: (60) SSL certificate problem\" >&2; exit 60 ;;\n  */loud-err.bin)\n    i=0\n    while [ \"$i\" -lt 256 ]; do\n      printf 'ERR_LINE_%03d_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\\n' \"$i\" >&2\n      i=$((i + 1))\n    done\n    exit 22\n    ;;\n  */stall.bin) exec sleep 10 ;;
+  *) echo \"unknown url $last\" >&2; exit 22 ;;\nesac\n",
             argv_log.display(),
             manifest_path.display(),
             asset_path.display(),
@@ -1780,4 +1781,32 @@ fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_vali
         }
         other => panic!("expected Transport error, got {other:?}"),
     }
+
+    // 8. Cooperative cancel_flag aborts a stalled download within < 1.5 s (vs 10 s sleep)!
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut cancel_tr = CurlOtaTransport::new(
+        CurlOtaConfig::new(&ca_bundle)
+            .with_curl_bin(&mock_curl)
+            .with_interface("wlan0"),
+    )
+    .with_cancel_flag(Arc::clone(&cancel_flag));
+    let bg_cancel = Arc::clone(&cancel_flag);
+    let flipper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        bg_cancel.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let t0 = std::time::Instant::now();
+    let cancel_err = cancel_tr
+        .fetch_bytes("https://ota.example.com/v3/stall.bin", 4_096)
+        .unwrap_err();
+    let elapsed = t0.elapsed();
+    flipper.join().unwrap();
+    assert!(
+        matches!(cancel_err, OtaError::Transport(ref m) if m.contains("cancelled")),
+        "expected cancelled Transport error, got {cancel_err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancel_flag must abort stalled curl promptly, took {elapsed:?}"
+    );
 }

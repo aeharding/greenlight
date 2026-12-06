@@ -40,6 +40,7 @@ GREENLIGHT_KEXEC_MODE="${GREENLIGHT_KEXEC_MODE:-staged}"
 GREENLIGHT_INITRAMFS_COMPRESS="${GREENLIGHT_INITRAMFS_COMPRESS:-gzip}"
 GREENLIGHT_KEXEC_MAX_BYTES="${GREENLIGHT_KEXEC_MAX_BYTES:-12435456}"
 GREENLIGHT_SYSROOT_PROFILE="${GREENLIGHT_SYSROOT_PROFILE:-bookworm}"
+GREENLIGHT_STAGE_POSTDRIVE_STA="${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}"
 INCLUDE_ETNAVIV="${INCLUDE_ETNAVIV:-1}"
 ETNAVIV_OVERLAY_DIR="${ETNAVIV_OVERLAY_DIR:-}"
 
@@ -78,9 +79,10 @@ while [ $# -gt 0 ]; do
       GREENLIGHT_SYSROOT_PROFILE="$2"
       shift
       ;;
+    --with-postdrive-sta) GREENLIGHT_STAGE_POSTDRIVE_STA=1 ;;
     -h|--help)
       cat <<EOF
-Usage: $(basename "$0") [--check-deps] [--bench] [--sysroot-profile bookworm|trixie] [--carplay-rx-bin <PATH>] [--boot-cmdline-extra <STR>]
+Usage: $(basename "$0") [--check-deps] [--bench] [--sysroot-profile bookworm|trixie] [--with-postdrive-sta] [--carplay-rx-bin <PATH>] [--boot-cmdline-extra <STR>]
 
 Options:
   --check-deps                 Verify all required Docker images, volumes, and host blobs without building.
@@ -89,6 +91,9 @@ Options:
   --sysroot-profile <PROFILE>  Userspace sysroot & Mesa profile: 'bookworm' (default, v1.0 baseline:
                                Debian 12 + Mesa 22.3.6) or 'trixie' (opt-in Post-1.0 evergreen:
                                Debian 13 armhf + lean Mesa 26.x/25.x direct-Gallium; Issue #34).
+  --with-postdrive-sta         Opt-in Post-1.0 (#4) STA/OTA overlay staging: stages wpa_supplicant,
+                               iptables (+ xtables conntrack/state plugins), curl, ca-certificates.crt,
+                               greenlight-sync, and greenlight-mazda-atod (default OFF for v1.0 baseline).
   --carplay-rx-bin <PATH>      Stage an external ARMv7 greenlight-carplay-rx binary into rootfs-a & overlay
                                (out-of-repo only; never vendored in git).
   --boot-cmdline-extra <STR>   Append extra validated tokens to built DTB /chosen/bootargs (e.g. greenlight.tz=...).
@@ -393,6 +398,7 @@ docker run --rm \
   -v "$GREENLIGHT_OUT_DIR:/preview" \
   -v "$GREENLIGHT_CARGO_REG_VOL:/usr/local/cargo/registry" \
   -v "$GREENLIGHT_CARGO_GIT_VOL:/usr/local/cargo/git" \
+  -e GREENLIGHT_STAGE_POSTDRIVE_STA="$GREENLIGHT_STAGE_POSTDRIVE_STA" \
   -w /work \
   "$GREENLIGHT_RUST_IMAGE" bash -c '
 set -euo pipefail
@@ -402,6 +408,12 @@ cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-persist /preview/g
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-recorder /preview/greenlight-recorder
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-replay /preview/greenlight-replay
 cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-boot /preview/greenlight-boot-gnu
+if [ "${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}" = "1" ]; then
+  cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-sync --bin greenlight-sync
+  cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-hal-mazda-gen1 --bin greenlight-mazda-atod
+  cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-sync /preview/greenlight-sync
+  cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-mazda-atod /preview/greenlight-mazda-atod
+fi
 if rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
   cargo build --release --target armv7-unknown-linux-musleabihf -p greenlight-boot
   cp -f target/armv7-unknown-linux-musleabihf/release/greenlight-boot /preview/greenlight-boot
@@ -433,6 +445,7 @@ docker run --rm \
   -e IMAGE_TAG="$IMAGE_TAG" \
   -e INCLUDE_ETNAVIV="$INCLUDE_ETNAVIV" \
   -e GREENLIGHT_SYSROOT_PROFILE="$GREENLIGHT_SYSROOT_PROFILE" \
+  -e GREENLIGHT_STAGE_POSTDRIVE_STA="$GREENLIGHT_STAGE_POSTDRIVE_STA" \
   -e GREENLIGHT_KEXEC_MODE="$GREENLIGHT_KEXEC_MODE" \
   -e GREENLIGHT_INITRAMFS_COMPRESS="$GREENLIGHT_INITRAMFS_COMPRESS" \
   -e GREENLIGHT_KEXEC_MAX_BYTES="$GREENLIGHT_KEXEC_MAX_BYTES" \
@@ -455,6 +468,202 @@ for b in usr/bin/amixer usr/bin/aplay usr/bin/bluetoothctl usr/bin/btmgmt usr/bi
          usr/sbin/hostapd usr/sbin/wpa_supplicant usr/libexec/bluetooth/bluetoothd; do
   [ -f "$ROOT/$b" ] && cp -L "$ROOT/$b" "$OVL/$b" && chmod 755 "$OVL/$b"
 done
+
+# Optional Post-1.0 (#4) STA Firewall + HTTPS OTA userspace staging (strictly opt-in; default OFF!)
+# Uses jailed sysroot symlink resolution in Python so absolute symlinks inside $ROOT
+# (e.g. Debian /etc/alternatives/iptables -> /usr/sbin/iptables-nft) NEVER escape to the host OS!
+if [ "${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}" = "1" ]; then
+  python3 - "$OVL" "$ROOT" << "STA_PYEOF"
+import os, shutil, sys
+
+stage, root = sys.argv[1], sys.argv[2]
+root_real = os.path.realpath(root)
+
+def resolve_jailed(rel_path):
+    cur = os.path.normpath(os.path.join(root_real, rel_path.lstrip("/")))
+    for _ in range(16):
+        if not (cur == root_real or cur.startswith(root_real + os.sep)):
+            return None
+        if not os.path.islink(cur):
+            real_cur = os.path.realpath(cur)
+            if (real_cur == root_real or real_cur.startswith(root_real + os.sep)) and os.path.isfile(real_cur):
+                return real_cur
+            return None
+        target = os.readlink(cur)
+        if os.path.isabs(target):
+            cur = os.path.normpath(os.path.join(root_real, target.lstrip("/")))
+        else:
+            cur = os.path.normpath(os.path.join(os.path.dirname(cur), target))
+    return None
+
+def stage_file(rel_src, rel_dst, mode):
+    resolved = resolve_jailed(rel_src)
+    if not resolved:
+        return False
+    dst = os.path.join(stage, rel_dst.lstrip("/"))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.lexists(dst):
+        os.unlink(dst)
+    shutil.copy2(resolved, dst)
+    os.chmod(dst, mode)
+    return True
+
+# 1. Required wpa_supplicant & curl binaries
+if not stage_file("usr/sbin/wpa_supplicant", "usr/sbin/wpa_supplicant", 0o755):
+    raise SystemExit(f"ERROR: --with-postdrive-sta requires usr/sbin/wpa_supplicant in {root}")
+if not stage_file("usr/bin/curl", "usr/bin/curl", 0o755):
+    raise SystemExit(f"ERROR: --with-postdrive-sta requires usr/bin/curl in {root}")
+
+# 2. iptables / xtables multi-call binaries (strictly jailed to ARMv7 sysroot)
+have_nft = stage_file("usr/sbin/xtables-nft-multi", "usr/sbin/xtables-nft-multi", 0o755)
+have_leg = stage_file("usr/sbin/xtables-legacy-multi", "usr/sbin/xtables-legacy-multi", 0o755)
+sbin_dir = os.path.join(stage, "usr/sbin")
+os.makedirs(sbin_dir, exist_ok=True)
+if have_nft:
+    for link_name in ("iptables-nft",):
+        lp = os.path.join(sbin_dir, link_name)
+        if os.path.lexists(lp): os.unlink(lp)
+        os.symlink("xtables-nft-multi", lp)
+if have_leg:
+    for link_name in ("iptables-legacy",):
+        lp = os.path.join(sbin_dir, link_name)
+        if os.path.lexists(lp): os.unlink(lp)
+        os.symlink("xtables-legacy-multi", lp)
+ipt_link = os.path.join(sbin_dir, "iptables")
+if have_nft or have_leg:
+    if os.path.lexists(ipt_link): os.unlink(ipt_link)
+    os.symlink("xtables-nft-multi" if have_nft else "xtables-legacy-multi", ipt_link)
+elif not (stage_file("usr/sbin/iptables", "usr/sbin/iptables", 0o755) or stage_file("sbin/iptables", "usr/sbin/iptables", 0o755)):
+    raise SystemExit(f"ERROR: --with-postdrive-sta requires iptables/xtables binaries in {root}")
+
+# 3. xtables match plugins (conntrack, state, udp, tcp, standard, etc.)
+xt_dst_dir = os.path.join(stage, "usr/lib/arm-linux-gnueabihf/xtables")
+os.makedirs(xt_dst_dir, exist_ok=True)
+seen_xt = set()
+for xt_rel_dir in ("usr/lib/arm-linux-gnueabihf/xtables", "lib/arm-linux-gnueabihf/xtables"):
+    xt_src_dir = os.path.join(root_real, xt_rel_dir)
+    if not os.path.isdir(xt_src_dir):
+        continue
+    for fname in sorted(os.listdir(xt_src_dir)):
+        if fname in seen_xt:
+            continue
+        if (fname.startswith("libxt_") or fname.startswith("libipt_")) and fname.endswith(".so"):
+            if stage_file(os.path.join(xt_rel_dir, fname), os.path.join("usr/lib/arm-linux-gnueabihf/xtables", fname), 0o755):
+                seen_xt.add(fname)
+if not seen_xt:
+    raise SystemExit(f"ERROR: --with-postdrive-sta requires xtables match plugins (libxt_*.so/libipt_*.so) in {root}")
+
+# 4. /etc/ssl/certs/ca-certificates.crt staged as a non-empty regular file (O_NOFOLLOW compatible)
+ca_resolved = resolve_jailed("etc/ssl/certs/ca-certificates.crt")
+if not ca_resolved or os.path.getsize(ca_resolved) == 0:
+    raise SystemExit(f"ERROR: --with-postdrive-sta requires non-empty etc/ssl/certs/ca-certificates.crt in {root}")
+stage_file("etc/ssl/certs/ca-certificates.crt", "etc/ssl/certs/ca-certificates.crt", 0o644)
+
+# 5. Optional fallback standalone ARMv7 udhcpc binary (if initramfs busybox omits udhcpc applet)
+have_sysroot_udhcpc = False
+for udh_rel in ("usr/sbin/udhcpc", "sbin/udhcpc", "usr/bin/udhcpc", "bin/udhcpc"):
+    if stage_file(udh_rel, "usr/sbin/udhcpc", 0o755):
+        have_sysroot_udhcpc = True
+        break
+
+print(f"Staged opt-in #4 Post-Drive STA/OTA tools (nft={have_nft} legacy={have_leg} xtables_plugins={len(seen_xt)} sysroot_udhcpc={have_sysroot_udhcpc})")
+STA_PYEOF
+
+  mkdir -p "$OVL/usr/share/udhcpc"
+  cat > "$OVL/usr/share/udhcpc/default.script" << "UDHCPC_SCRIPT_EOF"
+#!/bin/sh
+# Minimal hardened POSIX BusyBox udhcpc hook for Greenlight OS post-drive STA (#4).
+set -u
+[ -n "${1:-}" ] && [ -n "${interface:-}" ] || exit 0
+case "$interface" in
+  *[!A-Za-z0-9_.-]*) exit 1 ;;
+esac
+
+case "$1" in
+  deconfig)
+    del_i=0
+    while [ "$del_i" -lt 8 ] && ip -4 route del default dev "$interface" 2>/dev/null; do
+      del_i=$((del_i + 1))
+    done
+    ip -4 addr flush dev "$interface" 2>/dev/null || true
+    ip link set dev "$interface" up 2>/dev/null || true
+    ;;
+  bound|renew)
+    [ -n "${ip:-}" ] || exit 1
+    case "$ip" in
+      *[!0-9.]*) exit 1 ;;
+    esac
+    ip -4 addr flush dev "$interface" 2>/dev/null || true
+    cidr="${mask:-}"
+    case "$cidr" in
+      *[!0-9]*) cidr="" ;;
+    esac
+    bcast_val="${broadcast:-}"
+    case "$bcast_val" in
+      *[!0-9.]*) bcast_val="" ;;
+    esac
+    if [ -n "$cidr" ]; then
+      if [ -n "$bcast_val" ]; then
+        ip -4 addr add "${ip}/${cidr}" broadcast "$bcast_val" dev "$interface"
+      else
+        ip -4 addr add "${ip}/${cidr}" dev "$interface"
+      fi
+    elif [ -n "${subnet:-}" ]; then
+      case "$subnet" in
+        *[!0-9.]*) exit 1 ;;
+      esac
+      if [ -n "$bcast_val" ]; then
+        ifconfig "$interface" "$ip" netmask "$subnet" broadcast "$bcast_val" up
+      else
+        ifconfig "$interface" "$ip" netmask "$subnet" up
+      fi
+    else
+      ip -4 addr add "${ip}/24" dev "$interface"
+    fi
+    if [ -n "${router:-}" ]; then
+      del_i=0
+      while [ "$del_i" -lt 8 ] && ip -4 route del default dev "$interface" 2>/dev/null; do
+        del_i=$((del_i + 1))
+      done
+      for r in $router; do
+        case "$r" in
+          *[!0-9.]*) continue ;;
+        esac
+        if ip -4 route add default via "$r" dev "$interface" 2>/dev/null; then
+          break
+        fi
+      done
+    fi
+    if [ -n "${dns:-}" ]; then
+      tmp_rc="/etc/resolv.conf.udhcpc.$$"
+      : > "$tmp_rc"
+      cnt=0
+      for ns in $dns; do
+        case "$ns" in
+          *[!0-9.]*) continue ;;
+        esac
+        printf "nameserver %s\n" "$ns" >> "$tmp_rc"
+        cnt=$((cnt + 1))
+        [ "$cnt" -ge 3 ] && break
+      done
+      if [ "$cnt" -gt 0 ]; then
+        chmod 644 "$tmp_rc" 2>/dev/null || true
+        mv -f "$tmp_rc" /etc/resolv.conf
+      else
+        rm -f "$tmp_rc"
+      fi
+    fi
+    ;;
+esac
+exit 0
+UDHCPC_SCRIPT_EOF
+  chmod 755 "$OVL/usr/share/udhcpc/default.script"
+
+  for post_bin in greenlight-sync greenlight-mazda-atod; do
+    cp -f "/preview/$post_bin" "$OVL/usr/bin/$post_bin"
+    chmod 755 "$OVL/usr/bin/$post_bin"
+  done
+fi
 ln -sf /usr/libexec/bluetooth/bluetoothd "$OVL/usr/sbin/bluetoothd"
 LD_LINUX=""
 for d in "$ROOT/lib/arm-linux-gnueabihf" "$ROOT/usr/lib/arm-linux-gnueabihf"; do
@@ -502,7 +711,7 @@ stage, root, profile = sys.argv[1], sys.argv[2], sys.argv[3]
 root_real = os.path.realpath(root)
 search_dirs = [os.path.join(root, "lib/arm-linux-gnueabihf"), os.path.join(root, "usr/lib/arm-linux-gnueabihf")]
 bins = []
-for rel_dir in ("usr/bin", "usr/sbin", "usr/libexec/bluetooth"):
+for rel_dir in ("usr/bin", "usr/sbin", "usr/libexec/bluetooth", "usr/lib/arm-linux-gnueabihf/xtables"):
     d = os.path.join(stage, rel_dir)
     if not os.path.isdir(d):
         continue
@@ -642,6 +851,18 @@ for app in sh ash ls cat echo printf date mount umount mkdir rm cp mv chmod chow
   ln -sf busybox "$STAGE/bin/$app"
 done
 ln -sf busybox "$STAGE/bin/["
+# Issue #4 P1-3: Link BusyBox udhcpc applet when present; fail closed under --with-postdrive-sta if unavailable.
+if python3 - "$STAGE/bin/busybox" << "UDHCPC_PYEOF"
+import sys
+data = open(sys.argv[1], "rb").read()
+sys.exit(0 if b"\x00udhcpc\x00" in data else 1)
+UDHCPC_PYEOF
+then
+  ln -sf busybox "$STAGE/bin/udhcpc"
+elif [ "${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}" = "1" ] && [ ! -x "$OVL/usr/sbin/udhcpc" ]; then
+  echo "ERROR: --with-postdrive-sta requires udhcpc (absent from initramfs busybox and ARMv7 sysroot)" >&2
+  exit 1
+fi
 
 # Minimal glibc runtime for single-stage /bin/greenlightd & /bin/greenlight-boot (UsrMerge-safe!)
 cp -L "$LD_LINUX" "$STAGE/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"

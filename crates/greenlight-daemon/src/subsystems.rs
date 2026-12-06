@@ -2249,18 +2249,38 @@ const fn auto_screen_off_to_hal(val: AutoScreenOff) -> AutoScreenOffTimeout {
 /// consumed by the phase-locked 100 Hz LVDS UART1 (`/dev/ttymxc0`) thread!
 pub struct AtomicBacklightSink {
     target: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    dark_override: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AtomicBacklightSink {
     pub fn new(target: std::sync::Arc<std::sync::atomic::AtomicU16>) -> Self {
-        Self { target }
+        Self {
+            target,
+            dark_override: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub fn with_dark_override(
+        mut self,
+        dark_override: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.dark_override = dark_override;
+        self
     }
 }
 
 impl BacklightSink for AtomicBacklightSink {
     fn apply_brightness(&mut self, level: u16) -> Result<(), HalError> {
+        let eff = if self
+            .dark_override
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            0
+        } else {
+            level.min(5000)
+        };
         self.target
-            .store(level.min(5000), std::sync::atomic::Ordering::Release);
+            .store(eff, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 }

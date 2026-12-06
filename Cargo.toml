@@ -38,6 +38,7 @@ greenlight-media = { path = "crates/greenlight-media" }
 greenlight-persist = { path = "crates/greenlight-persist" }
 greenlight-recorder = { path = "crates/greenlight-recorder" }
 greenlight-fastconnect = { path = "crates/greenlight-fastconnect" }
+greenlight-sync = { path = "crates/greenlight-sync" }
 
 [profile.release]
 opt-level = "s"

@@ -312,11 +312,13 @@ done
 echo "[6/10] link_sysroot_overlay non-destructive RO linking & P0-1 recursion isolation"
 SYS_MOCK="${TMP_ROOT}/mnt_sys"
 ROOT_MOCK="${TMP_ROOT}/mock_root"
-mkdir -p "${SYS_MOCK}"/{usr/bin,usr/libexec/bluetooth,usr/share/alsa,usr/lib/arm-linux-gnueabihf,lib/arm-linux-gnueabihf,etc}
+mkdir -p "${SYS_MOCK}"/{usr/bin,usr/libexec/bluetooth,usr/share/alsa,usr/share/udhcpc,usr/lib/arm-linux-gnueabihf,lib/arm-linux-gnueabihf,etc/ssl/certs}
 mkdir -p "${ROOT_MOCK}"/{usr/lib/arm-linux-gnueabihf,lib/arm-linux-gnueabihf,etc}
 printf 'vpu-bin\n' > "${SYS_MOCK}/usr/bin/greenlight-vpu"
 printf 'bluez-bin\n' > "${SYS_MOCK}/usr/libexec/bluetooth/bluetoothd"
 printf 'alsa-cfg\n' > "${SYS_MOCK}/usr/share/alsa/alsa.conf"
+printf '#!/bin/sh\nexit 0\n' > "${SYS_MOCK}/usr/share/udhcpc/default.script"
+printf 'pem-ca-bundle\n' > "${SYS_MOCK}/etc/ssl/certs/ca-certificates.crt"
 printf 'sysroot-libc\n' > "${SYS_MOCK}/lib/arm-linux-gnueabihf/libc.so.6"
 printf 'openh264-lib\n' > "${SYS_MOCK}/lib/arm-linux-gnueabihf/libopenh264.so.7"
 printf 'sub-lib\n' > "${SYS_MOCK}/usr/lib/arm-linux-gnueabihf/libsub.so"
@@ -342,6 +344,25 @@ if [ ! -e "${ROOT_MOCK}/usr/lib/arm-linux-gnueabihf/libzzz_sibling.so" ] && [ ! 
     pass "P0-1: sibling libzzz_sibling.so NOT misplaced inside arm-linux-gnueabihf/"
 else
     fail "P0-1: sibling libzzz_sibling.so was misplaced inside arm-linux-gnueabihf/"
+fi
+# Issue #4 P1-2 & P1-3: ca-certificates.crt MUST be materialized as a regular non-symlink file (O_NOFOLLOW safe)
+if [ -f "${ROOT_MOCK}/etc/ssl/certs/ca-certificates.crt" ] && [ ! -L "${ROOT_MOCK}/etc/ssl/certs/ca-certificates.crt" ]; then
+    pass "P1-2: link_sysroot_overlay materializes /etc/ssl/certs/ca-certificates.crt as regular non-symlink file"
+else
+    fail "P1-2: /etc/ssl/certs/ca-certificates.crt missing or symlinked in overlay root"
+fi
+assert_eq "$(cat "${ROOT_MOCK}/etc/ssl/certs/ca-certificates.crt")" "pem-ca-bundle" "P1-2: ca-certificates.crt contents match sysroot"
+assert_eq "$(cat "${ROOT_MOCK}/usr/share/udhcpc/default.script")" "$(printf '#!/bin/sh\nexit 0')" "P1-3: links /usr/share/udhcpc/default.script via usr/share"
+# Issue #4 P1-2 adversarial: symlinked ca-certificates.crt in sysroot MUST NOT be copied
+SYS_SYM_CA="${TMP_ROOT}/mnt_sys_sym_ca"
+ROOT_SYM_CA="${TMP_ROOT}/mock_root_sym_ca"
+mkdir -p "${SYS_SYM_CA}/etc/ssl/certs" "${ROOT_SYM_CA}"
+ln -s /etc/hosts "${SYS_SYM_CA}/etc/ssl/certs/ca-certificates.crt"
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; link_sysroot_overlay '${SYS_SYM_CA}' '${ROOT_SYM_CA}'"
+if [ ! -e "${ROOT_SYM_CA}/etc/ssl/certs/ca-certificates.crt" ] && [ ! -L "${ROOT_SYM_CA}/etc/ssl/certs/ca-certificates.crt" ]; then
+    pass "P1-2: symlinked ca-certificates.crt in sysroot is rejected fail-closed"
+else
+    fail "P1-2: symlinked ca-certificates.crt was copied into target root"
 fi
 
 # ---------------------------------------------------------------------------

@@ -338,6 +338,22 @@ impl PostDriveController {
         self.telemetry_mode
     }
 
+    /// Reconfigure sanitized policy and battery telemetry mode strictly while in
+    /// [`PostDriveState::Driving`] (e.g. after asynchronous `/mnt/data` mount hydrates late
+    /// ATOD calibration and profile overrides). Refuses mutation during any ACC-OFF state.
+    pub fn reconfigure_while_driving(
+        &mut self,
+        policy: PostDrivePolicy,
+        telemetry_mode: BatteryTelemetryMode,
+    ) -> bool {
+        if !matches!(self.state, PostDriveState::Driving) {
+            return false;
+        }
+        self.policy = policy.sanitized();
+        self.telemetry_mode = telemetry_mode;
+        true
+    }
+
     /// Consume a vehicle-agnostic Layer-2 [`CarEvent`] directly from `greenlight-hal`.
     /// Unrelated or implausible HAL events return an empty action vector.
     pub fn on_hal_event(&mut self, now_ms: u64, event: &CarEvent) -> Vec<PowerHoldAction> {

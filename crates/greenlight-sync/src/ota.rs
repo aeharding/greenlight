@@ -15,7 +15,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Supported signed OTA manifest schema version.
 pub const OTA_SCHEMA_V1: u32 = 1;
@@ -1289,6 +1290,7 @@ fn validate_ca_bundle_path(path: &Path) -> Result<&str, OtaError> {
 #[derive(Debug, Clone)]
 pub struct CurlOtaTransport {
     config: CurlOtaConfig,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for CurlOtaTransport {
@@ -1299,7 +1301,23 @@ impl Default for CurlOtaTransport {
 
 impl CurlOtaTransport {
     pub fn new(config: CurlOtaConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            cancel: None,
+        }
+    }
+
+    /// Attach a cooperative cancellation flag polled every `<= 50 ms` via `poll(2)` during
+    /// `curl` streaming/handshake so `ACC ON` / Reverse / low-voltage yield kills `curl` promptly.
+    pub fn with_cancel_flag(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
     }
 
     pub fn config(&self) -> &CurlOtaConfig {
@@ -1393,6 +1411,9 @@ impl OtaTransport for CurlOtaTransport {
         max_bytes: u64,
         writer: &mut dyn Write,
     ) -> Result<u64, OtaError> {
+        if self.is_cancelled() {
+            return Err(OtaError::Transport("OTA fetch cancelled".to_string()));
+        }
         let args = self.build_curl_args(url, max_bytes)?;
 
         let mut cmd = Command::new(&self.config.curl_bin);
@@ -1456,6 +1477,28 @@ impl OtaTransport for CurlOtaTransport {
             let mut total: u64 = 0;
 
             let res: Result<u64, OtaError> = loop {
+                if self.is_cancelled() {
+                    child_guard.kill_and_wait();
+                    break Err(OtaError::Transport("OTA fetch cancelled".to_string()));
+                }
+                if self.cancel.is_some() {
+                    let mut pfd = libc::pollfd {
+                        fd: stdout.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` points to a valid single `libc::pollfd` for the live stdout fd.
+                    let prc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if prc == 0 {
+                        continue;
+                    }
+                    if prc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                    }
+                }
                 match stdout.read(&mut buf) {
                     Ok(0) => break Ok(total),
                     Ok(n) => {

@@ -642,6 +642,7 @@ impl<P: WifiPlatform> WifiStaController<P> {
 #[derive(Debug, Clone)]
 pub struct LinuxWifiPlatform {
     runtime_dir: PathBuf,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -649,6 +650,7 @@ impl Default for LinuxWifiPlatform {
     fn default() -> Self {
         Self {
             runtime_dir: PathBuf::from(DEFAULT_RUNTIME_DIR),
+            cancel: None,
         }
     }
 }
@@ -658,7 +660,24 @@ impl LinuxWifiPlatform {
     pub fn with_runtime_dir(runtime_dir: impl Into<PathBuf>) -> Self {
         Self {
             runtime_dir: runtime_dir.into(),
+            cancel: None,
         }
+    }
+
+    /// Attach a cooperative cancellation flag polled during `wait_sta_associated` and
+    /// `acquire_dhcp_v4` so `ACC ON` / FMVSS 111 Reverse / emergency sleep aborts within `<= 200 ms`.
+    pub fn with_cancel_flag(
+        mut self,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn wpa_pid_path(&self, iface: &str) -> PathBuf {
@@ -893,12 +912,17 @@ impl WifiPlatform for LinuxWifiPlatform {
     fn wait_sta_associated(&mut self, iface: &str, timeout: Duration) -> Result<(), WifiError> {
         let start = std::time::Instant::now();
         while start.elapsed() < timeout {
+            if self.is_cancelled() {
+                return Err(WifiError::AssociationTimeout(format!(
+                    "association cancelled on {iface}"
+                )));
+            }
             if let Ok(out) = Self::run_cmd("iw", &["dev", iface, "link"])
                 && out.contains("Connected to")
             {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(100));
         }
         Err(WifiError::AssociationTimeout(format!(
             "timed out waiting for {iface} association after {} ms",
@@ -907,28 +931,67 @@ impl WifiPlatform for LinuxWifiPlatform {
     }
 
     fn acquire_dhcp_v4(&mut self, iface: &str, timeout: Duration) -> Result<StaLease, WifiError> {
+        if self.is_cancelled() {
+            return Err(WifiError::DhcpFailed(format!("DHCP cancelled on {iface}")));
+        }
         ensure_secure_dir(&self.runtime_dir)?;
         let pid_path = self.udhcpc_pid_path(iface);
         let _ = fs::remove_file(&pid_path);
-        let pid_arg = pid_path.to_string_lossy();
+        let pid_arg = pid_path.to_string_lossy().into_owned();
         let tries = (timeout.as_secs() / 2).clamp(2, 10).to_string();
-        let dhcp_res = Self::run_cmd(
-            "udhcpc",
-            &[
-                "-i",
-                iface,
-                "-p",
-                &pid_arg,
-                "-n",
-                "-q",
-                "-t",
-                &tries,
-                "-T",
-                "2",
-            ],
-        );
+        let args = [
+            "-i", iface, "-p", &pid_arg, "-n", "-q", "-t", &tries, "-T", "2",
+        ];
+        let mut child = std::process::Command::new("udhcpc")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| WifiError::DhcpFailed(format!("udhcpc: {e}")))?;
+
+        let deadline = std::time::Instant::now() + timeout + Duration::from_secs(5);
+        let status = loop {
+            if self.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&pid_path);
+                return Err(WifiError::DhcpFailed(format!("DHCP cancelled on {iface}")));
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = fs::remove_file(&pid_path);
+                        return Err(WifiError::DhcpFailed(format!(
+                            "udhcpc timed out on {iface}"
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_file(&pid_path);
+                    return Err(WifiError::DhcpFailed(format!("wait udhcpc: {e}")));
+                }
+            }
+        };
         let _ = fs::remove_file(&pid_path);
-        dhcp_res.map_err(WifiError::DhcpFailed)?;
+        if !status.success() {
+            let mut stderr_buf = Vec::new();
+            if let Some(se) = child.stderr.take() {
+                let _ = se.take(2048).read_to_end(&mut stderr_buf);
+            }
+            return Err(WifiError::DhcpFailed(format!(
+                "udhcpc {:?} exited {:?}: {}",
+                args,
+                status.code(),
+                String::from_utf8_lossy(&stderr_buf).trim()
+            )));
+        }
 
         let out = Self::run_cmd("ip", &["-4", "addr", "show", "dev", iface])
             .map_err(WifiError::DhcpFailed)?;

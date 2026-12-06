@@ -526,4 +526,16 @@ link_sysroot_overlay() {
             _link_tree_merge "$sys_root/$rel" "${target_root}/${rel}"
         fi
     done
+
+    # Issue #4: Materialize /etc/ssl/certs/ca-certificates.crt as a regular 0644 file
+    # (never a symlink) when staged in GL_SYS_A/B so CurlOtaTransport's O_NOFOLLOW check passes.
+    if [ -f "$sys_root/etc/ssl/certs/ca-certificates.crt" ] && [ ! -L "$sys_root/etc/ssl/certs/ca-certificates.crt" ]; then
+        mkdir -p "${target_root}/etc/ssl/certs"
+        if [ -d "${target_root}/etc/ssl/certs" ] && [ ! -L "${target_root}/etc/ssl/certs" ] \
+            && [ ! -e "${target_root}/etc/ssl/certs/ca-certificates.crt" ] \
+            && [ ! -L "${target_root}/etc/ssl/certs/ca-certificates.crt" ]; then
+            cp "$sys_root/etc/ssl/certs/ca-certificates.crt" "${target_root}/etc/ssl/certs/ca-certificates.crt"
+            chmod 644 "${target_root}/etc/ssl/certs/ca-certificates.crt"
+        fi
+    fi
 }

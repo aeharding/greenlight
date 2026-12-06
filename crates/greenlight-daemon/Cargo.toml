@@ -20,6 +20,8 @@ greenlight-media.workspace = true
 greenlight-persist.workspace = true
 greenlight-recorder.workspace = true
 greenlight-fastconnect.workspace = true
+greenlight-sync.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
