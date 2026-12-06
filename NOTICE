@@ -1,0 +1,20 @@
+# Greenlight OS — Licensing Notice
+
+Unless otherwise stated in a specific file or subdirectory, the Greenlight OS
+workspace crates, scripts, and documentation in this repository are licensed
+under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**.
+See [LICENSE](LICENSE) for the full text.
+
+## Component License Boundaries
+
+| Path | License | License Text |
+|---|---|---|
+| `crates/**`, `tools/**`, `scripts/**`, `docs/**` | `GPL-3.0-or-later` | [LICENSE](LICENSE) |
+| `board/mazda-gen1/patches/**`, `board/mazda-gen1/kexec/**`, `board/mazda-gen1/*.dts` | `GPL-2.0-only` (Linux kernel interfaces & modules) | [LICENSES/GPL-2.0-only.txt](LICENSES/GPL-2.0-only.txt) |
+| `crates/greenlight-compositor/assets/Inter-*.ttf`, `crates/greenlight-kodo/assets/kodo-msdf-atlas.rgb` (derived from Inter) | `OFL-1.1` (SIL Open Font License 1.1) | [LICENSES/OFL-1.1.txt](LICENSES/OFL-1.1.txt) |
+
+## Non-Included Third-Party Software & Firmware
+
+- No proprietary vendor firmware blobs (e.g. NXP VPU firmware, TI WL1285 firmware)
+  are distributed in this repository.
+- No proprietary or unlicensed CarPlay receiver binary is included in this repository.

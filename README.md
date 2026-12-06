@@ -4,6 +4,15 @@
 
 > Turn the key → green light → go.
 
+> **Experimental Software — No Warranty / Use at Your Own Risk:**
+> Greenlight OS is experimental open-source software licensed under the
+> **GNU General Public License v3.0 or later ([`LICENSE`](LICENSE))** and
+> provided **AS IS**, without warranty of any kind. It interacts with automotive
+> infotainment hardware; bench-test thoroughly and comply with all applicable
+> motor-vehicle safety regulations. **No proprietary CarPlay receiver binary or
+> vendor firmware blobs are included in this repository** (see [`NOTICE`](NOTICE)
+> and [`SECURITY.md`](SECURITY.md)).
+
 Greenlight OS replaces legacy OEM infotainment stacks (starting with Mazda Connect Gen-1 i.MX6 CMUs) with a modern, memory-safe **Mainline Linux 7 + Rust** appliance built from the ground up for speed, safety, and hackability — with **zero flash writes and zero brick risk** via RAM soft-kexec from an SD card or bootloader hook.
 
 ---

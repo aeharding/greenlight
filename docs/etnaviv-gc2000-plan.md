@@ -162,7 +162,7 @@ How `DrmEglSurface` + Mesa `kmsro` bridge them transparently:
 
 ## 6. Bench Kernel, DTB & Userspace Verification Checklist (For `t54` Live Hardware Deploy)
 
-*Note: All commands below are intended for `t54` when deploying the rebuilt Linux 7.3.7 image + `greenlight-etnaviv-overlay-lean.cpio.gz` to the bench CMU (`10.94.70.12`).*
+*Note: All commands below are intended for `t54` when deploying the rebuilt Linux 7.3.7 image + `greenlight-etnaviv-overlay-lean.cpio.gz` to the bench CMU (`<CMU_IP>`).*
 
 ### 6.1 Host-Side Pre-Deploy Sanity Checks (Before Touching Bench CMU)
 ```sh

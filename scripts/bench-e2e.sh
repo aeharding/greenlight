@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Greenlight OS — Tier-2 Hardware-in-the-Loop (HIL) Bench E2E Regression Suite
 #
-# Verifies a live Mazda Connect Gen-1 bench CMU running Greenlight OS (10.94.70.12:2323):
+# Verifies a live Mazda Connect Gen-1 bench CMU running Greenlight OS (<CMU_IP>:2323):
 #   1. Kernel & Subsystem Health (Linux 7.3.7, imx-drm KMS, CODA960 VPU, VIP SPI ACKs, 0 panics)
 #   2. Wi-Fi & Radio Discipline (OFDM basic_rate_set=0x248, beacon_int=40, sleep_auth=0, bt_coex_state=1 idle iAP2 ACL)
 #   3. Transition & Layered UI Verification (CarPlay -> Home -> Settings tabs -> Reverse -> CarPlay)
@@ -15,7 +15,7 @@
 set -euo pipefail
 
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
-CMU_IP="${CMU_IP:-10.94.70.12}"
+CMU_IP="${CMU_IP:?Set CMU_IP=<bench-cmu-ip> before running bench-e2e.sh}"
 CMU_PORT="${CMU_PORT:-2323}"
 OUT_DIR="${GREENLIGHT_E2E_OUT_DIR:-${OUT_DIR:-$REPO_DIR/dist/e2e-latest}}"
 USE_WEBCAM=1

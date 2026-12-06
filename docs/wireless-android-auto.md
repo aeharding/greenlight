@@ -156,7 +156,7 @@ Additional video invariants enforced by `AaVideoChannel`:
 
 ## 7. Live Hardware Bring-Up Checklist (Next Step in `greenlight-daemon`)
 
-`crates/greenlight-aa` intentionally stays decoupled from `greenlight-daemon` and `greenlight-hal-mazda-gen1`. Wiring live Wireless Android Auto on the Mazda Gen-1 bench CMU (`10.94.70.12`) + Pixel 7a requires only four thin OS glue adapters in `greenlight-daemon`:
+`crates/greenlight-aa` intentionally stays decoupled from `greenlight-daemon` and `greenlight-hal-mazda-gen1`. Wiring live Wireless Android Auto on the Mazda Gen-1 bench CMU (`<CMU_IP>`) + Pixel 7a requires only four thin OS glue adapters in `greenlight-daemon`:
 
 1. **TLS Cipher Adapter:** Implement `AapCipher` using OpenSSL `BIO_s_mem()` (already present on the CMU image) or pure-Rust `rustls` with an AA-compatible head-unit certificate/key pair.
 2. **BlueZ RFCOMM SDP Listener:** Register SDP UUID `4de17a00-52cb-11e6-bdf4-0800200c9a66`, bind an `AF_BLUETOOTH` / `BTPROTO_RFCOMM` listener, and pipe bytes into `WppBootstrapSession::feed_rfcomm()` while executing `WppAction::ConfigureBtCoex { block_a2dp_avdtp, keep_hfp_alive }`.

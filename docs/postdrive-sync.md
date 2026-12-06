@@ -69,7 +69,7 @@ Because external USB/SD loses power `0.41 s` after ACC OFF while internal NOR/NA
 
 ## 4. Bench Measurement Checklist for CMU Controller (`t54`)
 
-Execute on the live DPS-150 bench CMU (`10.94.70.12`) before enabling calibrated post-drive hold in production:
+Execute on the live DPS-150 bench CMU (`<CMU_IP>`) before enabling calibrated post-drive hold in production:
 
 ### Test 1 — Renesas VIP Hard-Cut Failsafe Ceiling
 - [ ] Boot Greenlight OS with `MSG_POWER_HOLD=1`, `MSG_MAP_POWERDOWN_READY=0`, `DO_WDI` + `0x0030` heartbeats active, and LVDS backlight set to `0`.

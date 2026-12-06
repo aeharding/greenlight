@@ -33,6 +33,9 @@ GREENLIGHT_KEXEC_MAX_BYTES="${GREENLIGHT_KEXEC_MAX_BYTES:-12435456}"
 INCLUDE_ETNAVIV="${INCLUDE_ETNAVIV:-1}"
 ETNAVIV_OVERLAY_DIR="${ETNAVIV_OVERLAY_DIR:-$REPO_DIR/build/etnaviv-overlay-lean}"
 
+GREENLIGHT_BENCH_ETH0_IP="${GREENLIGHT_BENCH_ETH0_IP:-}"
+GREENLIGHT_BENCH_ETH0_GW="${GREENLIGHT_BENCH_ETH0_GW:-}"
+GREENLIGHT_BENCH_OVERLAY_URL="${GREENLIGHT_BENCH_OVERLAY_URL:-}"
 GREENLIGHT_RUST_IMAGE="${GREENLIGHT_RUST_IMAGE:-greenlight-rust-armhf:latest}"
 GREENLIGHT_KERNEL_IMAGE="${GREENLIGHT_KERNEL_IMAGE:-mazda-linux6-builder:latest}"
 GREENLIGHT_KERNEL_VOL="${GREENLIGHT_KERNEL_VOL:-linux7-build}"
@@ -291,6 +294,9 @@ docker run --rm \
   -e GREENLIGHT_KEXEC_MODE="$GREENLIGHT_KEXEC_MODE" \
   -e GREENLIGHT_INITRAMFS_COMPRESS="$GREENLIGHT_INITRAMFS_COMPRESS" \
   -e GREENLIGHT_KEXEC_MAX_BYTES="$GREENLIGHT_KEXEC_MAX_BYTES" \
+  -e GREENLIGHT_BENCH_ETH0_IP="$GREENLIGHT_BENCH_ETH0_IP" \
+  -e GREENLIGHT_BENCH_ETH0_GW="$GREENLIGHT_BENCH_ETH0_GW" \
+  -e GREENLIGHT_BENCH_OVERLAY_URL="$GREENLIGHT_BENCH_OVERLAY_URL" \
   "$GREENLIGHT_KERNEL_IMAGE" bash -c '
 set -euo pipefail
 ROOT=/scratch/arm-tools/rootfs
@@ -515,24 +521,28 @@ echo "=== GREENLIGHT OS SINGLE-STAGE INIT (Mainline Linux $(uname -r)) ==="
     usleep 500000
   done
 
-  if [ -d /sys/class/net/eth0 ]; then
-    ip addr add 10.94.70.12/24 dev eth0 2>/dev/null || true
+  if [ -d /sys/class/net/eth0 ] && [ -n "@@BENCH_ETH0_IP@@" ]; then
+    ip addr add "@@BENCH_ETH0_IP@@" dev eth0 2>/dev/null || true
     ip link set eth0 up 2>/dev/null || true
-    ip route add default via 10.94.70.1 2>/dev/null || true
+    if [ -n "@@BENCH_ETH0_GW@@" ]; then
+      ip route add default via "@@BENCH_ETH0_GW@@" 2>/dev/null || true
+    fi
     /bin/telnetd -l /bin/sh -p 2323 2>/dev/null &
-    echo "ETH0_ONLINE: 10.94.70.12 telnet:2323"
-    for i in 1 2 3 4 5; do
-      if wget -qO /tmp/overlay.cpio.gz http://10.94.70.10:8787/greenlight-overlay.cpio.gz 2>/dev/null; then
-        gunzip -c /tmp/overlay.cpio.gz | (cd / && cpio -idmu >/dev/null 2>&1)
-        rm -f /tmp/overlay.cpio.gz
-        ln -sf /usr/bin/greenlight-h264-shm /tmp/greenlight-h264-shm 2>/dev/null || true
-        ln -sf /usr/bin/greenlight-v4l2-cam /tmp/greenlight-v4l2-cam 2>/dev/null || true
-        ln -sf /usr/bin/glctl /tmp/glctl 2>/dev/null || true
-        echo "OVERLAY_UNPACK_OK"
-        break
-      fi
-      sleep 1
-    done
+    echo "ETH0_ONLINE: @@BENCH_ETH0_IP@@ telnet:2323"
+    if [ -n "@@BENCH_OVERLAY_URL@@" ]; then
+      for i in 1 2 3 4 5; do
+        if wget -qO /tmp/overlay.cpio.gz "@@BENCH_OVERLAY_URL@@" 2>/dev/null; then
+          gunzip -c /tmp/overlay.cpio.gz | (cd / && cpio -idmu >/dev/null 2>&1)
+          rm -f /tmp/overlay.cpio.gz
+          ln -sf /usr/bin/greenlight-h264-shm /tmp/greenlight-h264-shm 2>/dev/null || true
+          ln -sf /usr/bin/greenlight-v4l2-cam /tmp/greenlight-v4l2-cam 2>/dev/null || true
+          ln -sf /usr/bin/glctl /tmp/glctl 2>/dev/null || true
+          echo "OVERLAY_UNPACK_OK"
+          break
+        fi
+        sleep 1
+      done
+    fi
   fi
 
   # Pin IRQs cleanly: wl12xx & UART1 on CPU0, CODA960 VPU on CPU1
@@ -719,6 +729,18 @@ HEOF
 
 exec /bin/sh
 EOF
+python3 - "$STAGE/init" << "PYEOF"
+import os, sys
+p = sys.argv[1]
+txt = open(p, "r", encoding="utf-8").read()
+for k, env_k in [
+    ("@@BENCH_ETH0_IP@@", "GREENLIGHT_BENCH_ETH0_IP"),
+    ("@@BENCH_ETH0_GW@@", "GREENLIGHT_BENCH_ETH0_GW"),
+    ("@@BENCH_OVERLAY_URL@@", "GREENLIGHT_BENCH_OVERLAY_URL"),
+]:
+    txt = txt.replace(k, os.environ.get(env_k, ""))
+open(p, "w", encoding="utf-8").write(txt)
+PYEOF
 chmod 755 "$STAGE/init"
 mknod -m 600 "$STAGE/dev/console" c 5 1 2>/dev/null || true
 mknod -m 666 "$STAGE/dev/null" c 1 3 2>/dev/null || true

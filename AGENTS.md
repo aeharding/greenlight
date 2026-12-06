@@ -8,7 +8,7 @@ Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs
 - **Delegate outcomes and invariants, not recipes:** Give clear goals, safety constraints, and clean ownership boundaries — then trust the owner to make implementation calls and talk directly to peers (`Designer`, `Reviewer`, `CMU Controller`, `Orchestrator`) without routing micro-decisions through a hierarchy.
 - **Shift specialties rather than retiring:** Keep teammates warm and move them onto new tracks as milestones land, keeping active file/branch ownership strictly non-overlapping.
 - **Ephemeral `agy` subagents welcome:** Any teammate may spin up ephemeral `agy` subagents (`invoke_subagent`) for larger focused work (codebase research, parallel module/test work, deep audits), as long as they stay strictly inside your worktree/ownership boundary and never touch live bench hardware.
-- **Serialized hardware ownership:** All live bench CMU (`10.94.70.12`), iPhone SE, DPS-150, ACC relay, UART, and camera operations go through the **CMU Controller** (check `hc ls` for the live tab). Never touch bench hardware directly without coordinating a slot.
+- **Serialized hardware ownership:** All live bench CMU (`$CMU_IP`), iPhone SE, DPS-150, ACC relay, UART, and camera operations go through the **CMU Controller** (check `hc ls` for the live tab). Never touch bench hardware directly without coordinating a slot.
 - **Concise communication:** Keep updates and `hc send` messages tight, concrete, and outcome-focused. Report results or blockers; skip empty acknowledgment ping-pong.
 
 ## Non-Negotiable Safety & Architecture Invariants
@@ -33,7 +33,7 @@ Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs
 
 ## Repo, Worktrees, Issues & Review Workflow
 
-- **Isolated worktrees:** Keep `/Users/aeharding/greenlight` (`main`) clean. Do feature work in a dedicated git worktree (`../greenlight-wt-<slug>`, branch `feat/...` or `fix/...`). Prefer splitting kernel/DTS/platform changes into their own smaller PRs so bench bisecting stays fast.
+- **Isolated worktrees:** Keep the primary `main` checkout clean. Do feature work in a dedicated git worktree (`../greenlight-wt-<slug>`, branch `feat/...` or `fix/...`). Prefer splitting kernel/DTS/platform changes into their own smaller PRs so bench bisecting stays fast.
 - **GitHub Issues (`aeharding/greenlight`):** Track active tracks, bench bugs, and review findings in issues; reference `#<id>` in commits and PRs.
 - **Independent Review Gate & Autonomous Merge:** Every non-trivial branch gets an independent read-only review before merging to `main` (and before bench deploy for kernel/DTS/safety changes). Once reviewed with zero open P0s and aligned with the Orchestrator, peers are welcome to rebase/merge their own work onto `main`, push to `origin/main`, and schedule live bench deploy/E2E slots through the CMU Controller autonomously. The Orchestrator holds final call on project/architectural ties (overridden only by Alexander).
 
@@ -54,4 +54,4 @@ docker run --rm \
   cargo check --target armv7-unknown-linux-gnueabihf --workspace
 ```
 
-- **Sharing visual previews / reports with Alexander:** He works from his laptop without direct access to `mini`'s filesystem. Write previews/reports under `~/.local/share/mini-preview/greenlight/<slug>/` and link `http://mini.home.arpa:8787/greenlight/<slug>/` (IP fallback `http://10.94.70.10:8787/greenlight/<slug>/`).
+- **Sharing visual previews / reports:** Write previews/reports under `~/.local/share/mini-preview/greenlight/<slug>/` (or `$GREENLIGHT_PREVIEW_DIR/<slug>/`) and share via your local preview server URL (`http://<PREVIEW_HOST>:8787/greenlight/<slug>/`) rather than raw `file://` links when reviewing remotely.

@@ -10,7 +10,7 @@
 //! - Automatically pins ±30s incident bundles (events + raw H.264 `.glvid` from `/dev/shm/greenlight-h264-ring`
 //!   + full system snapshot) on any hitch/crash/anomaly OR manual `glctl mark` / Commander hold-Mute!
 //! - Optionally mirrors events & pinned incident bundles to a bench collector (`GL_COLLECTOR_HOST`,
-//!   default `10.94.70.10:5514` UDP + `:5515` TCP) whenever bench Ethernet is reachable.
+//!   unset/disabled by default; UDP `:5514` + TCP `:5515` when explicitly configured).
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -364,7 +364,7 @@ mod linux_daemon {
 
         prune_oldest_dirs(&job.incidents_dir, INCIDENTS_QUOTA_BYTES, Some(&job.id));
 
-        // Async mirror incident bundle to bench collector on mini.home.arpa if reachable
+        // Async mirror incident bundle to optional bench collector if configured and reachable
         if let Some(ch) = job.collector_host {
             let idir = inc_dir.clone();
             let iid = job.id.clone();
@@ -382,7 +382,7 @@ mod linux_daemon {
         (tx, handle)
     }
 
-    /// Push a finalized incident folder to the bench collector (`10.94.70.10:5515` TCP) if reachable.
+    /// Push a finalized incident folder to an optional bench collector (`<host>:5515` TCP) if reachable.
     /// Simple length-prefixed framing: `GLINC1\n` + `<incident_id>\n` + repeated (`<filename>\n<u64_le_len><bytes>`) + `END\n`.
     fn push_incident_to_bench(collector_host: &str, incident_dir: &Path, incident_id: &str) {
         let addr = format!("{collector_host}:5515");
@@ -652,12 +652,16 @@ mod linux_daemon {
             .expect("open events.glrec");
         let mut writer = GlrecWriter::new(ev_file);
 
-        let collector_host = std::env::var("GL_COLLECTOR_HOST").unwrap_or_else(|_| "10.94.70.10".into());
-        let udp_mirror = UdpSocket::bind("0.0.0.0:0").ok();
-        if let Some(ref u) = udp_mirror {
-            let _ = u.set_nonblocking(true);
-        }
-        let udp_target = format!("{collector_host}:5514");
+        let collector_host: Option<String> = std::env::var("GL_COLLECTOR_HOST")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let udp_mirror = collector_host.as_ref().and_then(|_| {
+            let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+            let _ = sock.set_nonblocking(true);
+            Some(sock)
+        });
+        let udp_target = collector_host.as_ref().map(|h| format!("{h}:5514"));
 
         let internal_q: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
         spawn_kmsg_thread(Arc::clone(&internal_q));
@@ -669,7 +673,7 @@ mod linux_daemon {
             FLIGHTREC_SOCK_PATH,
             session_dir.display(),
             on_removable,
-            collector_host
+            collector_host.as_deref().unwrap_or("disabled")
         );
 
         let mut ring: VecDeque<(u64, Arc<[u8]>)> = VecDeque::with_capacity(MAX_RING_EVENTS);
@@ -685,8 +689,8 @@ mod linux_daemon {
                                pending_inc: &mut Option<PendingIncident>,
                                last_auto_incident: &mut Instant,
                                incident_seq: &mut u32| {
-            if let Some(ref u) = udp_mirror {
-                let _ = u.send_to(raw, &udp_target);
+            if let (Some(u), Some(target)) = (udp_mirror.as_ref(), udp_target.as_deref()) {
+                let _ = u.send_to(raw, target);
             }
             let _ = writer.push_raw_line(raw);
             let parsed = serde_json::from_slice::<FlightRecord>(raw).ok();
@@ -793,7 +797,7 @@ mod linux_daemon {
                     trigger_ts_us: inc.trigger_ts_us,
                     incidents_dir: incidents_dir.clone(),
                     ring_shm_path: PathBuf::from(H264_RING_SHM_PATH),
-                    collector_host: Some(collector_host.clone()),
+                    collector_host: collector_host.clone(),
                     capture_sys_snapshot: true,
                     events,
                 };
