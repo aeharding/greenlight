@@ -20,21 +20,24 @@ env:
 
 jobs:
   safety-gate:
-    name: Static Safety, Privacy, Zero-Brick & Offline Init Gate
+    name: Static Safety, Privacy, Zero-Brick & Shell Syntax Gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Verify Shell Script Syntax (bash -n)
-        run: bash -n scripts/*.sh
+      - name: Verify Shell Script Syntax (bash -n & POSIX sh -n)
+        run: |
+          for f in scripts/*.sh; do
+            bash -n "$f"
+          done
+          for f in board/mazda-gen1/init/* scripts/carrier-hook/*.sh; do
+            [ -f "$f" ] && sh -n "$f"
+          done
 
       - name: Verify Zero-Brick, GLSL ES 1.00, DRM, HAL, Licensing & Privacy Invariants (7/7)
         run: ./scripts/check-safety-invariants.sh --strict
-
-      - name: Run Offline SD Init, Settle, Supervisor & Carrier Hook Suite (#26)
-        run: ./scripts/test-offline-init.sh
 
   rust-linux:
     name: Rust Workspace Tests, Clippy & v1.0 Offline Ship Gates (Linux)
@@ -53,6 +56,11 @@ jobs:
       - name: Cache Cargo Build Artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Install FAT32 Verification Tool (dosfstools / fsck.fat)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dosfstools
+
       - name: Run Full Workspace Test Suite (incl. Deterministic Driving Sim & Soak Harness)
         run: cargo test --locked --workspace --all-features
 
@@ -61,6 +69,9 @@ jobs:
 
       - name: Run Loop-Free 4-Partition SD Packer & Security Regression Suite (#25)
         run: ./scripts/test-pack-sd-card.sh
+
+      - name: Run Offline SD Init, Settle, Supervisor & Carrier Hook Suite (#26)
+        run: ./scripts/test-offline-init.sh
 
       - name: Run v1.0 Offline Daily-Driver Ship-Gate Acceptance Harness (#30)
         run: ./scripts/v1-offline-acceptance.sh --mode sim --out /tmp/v1-ship-gate-report.json
