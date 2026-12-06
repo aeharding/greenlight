@@ -131,13 +131,37 @@ telnet_cmd("glctl knob 1", wait=0.8)
 snap_webcam("04_settings_vehicle")
 telnet_cmd("glctl reverse 1", wait=0.8)
 snap_webcam("05_reverse_preempt")
+pre_ui_raw = telnet_cmd("echo \"UI_CNT=$(grep -c '^UI_FPS:' /tmp/greenlightd.log 2>/dev/null || true)\"", wait=1.0)
+pre_ui_cnt = int(kv(pre_ui_raw, "UI_CNT") or "0")
+
 telnet_cmd("glctl reverse 0; glctl view carplay", wait=1.2)
 snap_webcam("06_carplay_restored")
 
-ui_check = telnet_cmd("grep 'UI_FPS' /tmp/greenlightd.log | tail -n 2", wait=1.5)
-ui_fps_lines = [ln.strip() for ln in ui_check.splitlines() if ln.strip().startswith("UI_FPS:")]
-ui_last = ui_fps_lines[-1] if ui_fps_lines else "no UI_FPS line"
-gate("carplay_restored_live", "carplay_live=true" in ui_last and "dmabuf=true" in ui_last, ui_last)
+# greenlightd logs UI_FPS on a 5 s cadence; poll up to 10 s for a fresh post-restore line
+# so we never evaluate a stale pre-restore Settings/Reverse UI_FPS entry.
+ui_last = "no UI_FPS line"
+ui_restored_ok = False
+poll_deadline = time.time() + 10.0
+while time.time() < poll_deadline:
+    ui_check = telnet_cmd(
+        "echo \"UI_CNT=$(grep -c '^UI_FPS:' /tmp/greenlightd.log 2>/dev/null || true)\"\n"
+        "grep '^UI_FPS:' /tmp/greenlightd.log 2>/dev/null | tail -n 1",
+        wait=1.0,
+    )
+    cur_cnt = int(kv(ui_check, "UI_CNT") or "0")
+    ui_fps_lines = [ln.strip() for ln in ui_check.splitlines() if ln.strip().startswith("UI_FPS:")]
+    if ui_fps_lines:
+        ui_last = ui_fps_lines[-1]
+    if (
+        cur_cnt > pre_ui_cnt
+        and "view=CarPlay" in ui_last
+        and "carplay_live=true" in ui_last
+        and "dmabuf=true" in ui_last
+    ):
+        ui_restored_ok = True
+        break
+    time.sleep(0.5)
+gate("carplay_restored_live", ui_restored_ok, ui_last)
 
 print("\n=== [3/4] 10-Second Continuous 60 Hz CarPlay Drag Stress Gate ===")
 # Tap CarPlay Home button twice if needed to land on colorful icon grid? Keep current screen or tap bottom-left once if on dashboard.
@@ -164,7 +188,7 @@ R2=$(/usr/bin/iw dev wlan0 station dump | awk '/tx retries:/{print $3}')
 echo "DRAG_MBPS=$(awk -v b=$((B2-B1)) 'BEGIN{printf "%.2f", (b*8.0)/(10.3*1000000.0)}')"
 echo "TX_FAILED=$(( ${F2:-0} - ${F1:-0} ))"
 echo "TX_RETRIES=$(( ${R2:-0} - ${R1:-0} ))"
-echo "VPU_FPS=$(grep 'GREENLIGHT_VPU_FRAME' /tmp/cp_*.log 2>/dev/null | tail -n 5 | awk -F'fps=' '{if ($2+0 > m) m=$2+0} END{printf "%.1f", m}')"
+echo "VPU_FPS=$( (grep 'GREENLIGHT_VPU_FRAME' /tmp/vpu-daemon.log 2>/dev/null | grep . || grep 'GREENLIGHT_VPU_FRAME' /tmp/cp_*.log 2>/dev/null) | tail -n 5 | awk -F'fps=' '{if ($2+0 > m) m=$2+0} END{printf "%.1f", m}' )"
 """, wait=14.0)
 if ff:
     ff.wait()

@@ -34,6 +34,12 @@ INIT_DIR=/etc/greenlight/init
 # shellcheck source=board/mazda-gen1/init/lib-runtime.sh
 . "$INIT_DIR/lib-runtime.sh"
 
+# Guarded sysfs/sysctl writer: checks `[ -w ]` BEFORE redirecting so BusyBox sh
+# never prints `can't create ...: nonexistent directory` on absent kernel knobs.
+write_sysctl() {
+    [ -w "$1" ] && printf '%s\n' "$2" > "$1" 2>/dev/null || true
+}
+
 boot_stage "init_start"
 parse_cmdline /proc/cmdline
 
@@ -251,8 +257,8 @@ boot_stage "greenlightd_spawned"
             echo 1 > "$irq_dir/smp_affinity" 2>/dev/null || true
         fi
     done
-    echo "2 4 1 3" > /proc/sys/kernel/printk 2>/dev/null || true
-    echo 1 > /sys/module/coda_vpu/parameters/disable_reorder 2>/dev/null || true
+    write_sysctl /proc/sys/kernel/printk "2 4 1 3"
+    write_sysctl /sys/module/coda_vpu/parameters/disable_reorder 1
 
     # 9. Supervised Pre-Warmed CODA960 VPU Daemon (#3 / #26 AC #3) & Black-Box Flight Recorder
     if [ -x /usr/bin/greenlight-vpu ]; then
@@ -280,10 +286,10 @@ boot_stage "greenlightd_spawned"
         done
         if [ -d /sys/class/net/wlan0 ] && [ -x /usr/sbin/hostapd ]; then
             # Warm Fast-Connect (#3 / #26 AC #4): skip 1-2s IPv6 DAD delay for instant fe80:: mDNS/CarPlay!
-            echo 0 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 2>/dev/null || true
-            echo 0 > /proc/sys/net/ipv6/conf/wlan0/accept_dad 2>/dev/null || true
-            echo 0 > /proc/sys/net/ipv6/conf/wlan0/dad_transmits 2>/dev/null || true
-            echo 0 > /proc/sys/net/ipv6/conf/wlan0/autoconf 2>/dev/null || true
+            write_sysctl /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 0
+            write_sysctl /proc/sys/net/ipv6/conf/wlan0/accept_dad 0
+            write_sysctl /proc/sys/net/ipv6/conf/wlan0/dad_transmits 0
+            write_sysctl /proc/sys/net/ipv6/conf/wlan0/autoconf 0
 
             ip link set wlan0 up 2>/dev/null || true
             ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
@@ -363,16 +369,15 @@ HEOF
             for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
                 [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
             done
-            echo 0 > /proc/sys/net/ipv4/tcp_ecn 2>/dev/null || true
-            echo 0 > /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null || true
-            echo 0 > /proc/sys/net/ipv4/tcp_autocorking 2>/dev/null || true
-            echo 1 > /proc/sys/net/ipv4/tcp_thin_dupack 2>/dev/null || true
-            echo 1 > /proc/sys/net/ipv4/tcp_thin_linear_timeouts 2>/dev/null || true
-            echo 1 > /proc/sys/net/ipv4/tcp_no_metrics_save 2>/dev/null || true
-            echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || true
-            echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true
-            echo 4194304 > /proc/sys/net/core/rmem_max 2>/dev/null || true
-            echo 4194304 > /proc/sys/net/core/wmem_max 2>/dev/null || true
+            write_sysctl /proc/sys/net/ipv4/tcp_ecn 0
+            write_sysctl /proc/sys/net/ipv4/tcp_slow_start_after_idle 0
+            write_sysctl /proc/sys/net/ipv4/tcp_autocorking 0
+            write_sysctl /proc/sys/net/ipv4/tcp_thin_linear_timeouts 1
+            write_sysctl /proc/sys/net/ipv4/tcp_no_metrics_save 1
+            write_sysctl /proc/sys/net/ipv4/tcp_rmem "4096 262144 4194304"
+            write_sysctl /proc/sys/net/ipv4/tcp_wmem "4096 262144 4194304"
+            write_sysctl /proc/sys/net/core/rmem_max 4194304
+            write_sysctl /proc/sys/net/core/wmem_max 4194304
             boot_stage "wifi_ap_ready"
         fi
     ) &

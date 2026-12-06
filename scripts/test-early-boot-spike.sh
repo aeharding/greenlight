@@ -291,14 +291,76 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 6. Zero-Write Bench Probe Sanity Run
+# 6. Zero-Write Bench Probe v2 Sanity, ELF Filter & VBUS/Init Discovery Tests
 # ---------------------------------------------------------------------------
-echo "[6/6] Zero-write bench-probe-early-boot.sh read-only smoke test"
+echo "[6/6] Zero-write bench-probe-early-boot.sh v2 smoke, ELF-skip & VBUS/init tests"
 probe_out="$(sh "${EARLY_DIR}/bench-probe-early-boot.sh")"
 if printf '%s' "$probe_out" | grep -Fq "=== PROBE COMPLETE ==="; then
     pass "bench-probe-early-boot.sh completes cleanly read-only"
 else
     fail "bench-probe-early-boot.sh did not complete cleanly"
+fi
+
+# Hermetic Probe #2 mock rootfs test: verifies NUL-safe /proc/1/cmdline, ELF skip, USB sysfs/GPIO/regulator
+PROBE_ROOT="${TMP_ROOT}/probe-root"
+mkdir -p \
+    "${PROBE_ROOT}/proc/1" \
+    "${PROBE_ROOT}/usr/bin" \
+    "${PROBE_ROOT}/jci/scripts" \
+    "${PROBE_ROOT}/jci/sm" \
+    "${PROBE_ROOT}/sys/bus/usb/devices/2-1/power" \
+    "${PROBE_ROOT}/sys/class/gpio/USB_VBUS" \
+    "${PROBE_ROOT}/sys/class/gpio/Reverse" \
+    "${PROBE_ROOT}/sys/class/regulator/regulator.1"
+
+printf '/sbin/init\000--stock-boot\000' > "${PROBE_ROOT}/proc/1/cmdline"
+printf 'init\n' > "${PROBE_ROOT}/proc/1/comm"
+printf '40.12 9.50\n' > "${PROBE_ROOT}/proc/uptime"
+printf 'usbcore.authorized_default=0\n' > "${PROBE_ROOT}/proc/cmdline"
+printf '\177ELF\001\001\001\000BINARY_SECRET_PAYLOAD_SHOULD_NOT_DUMP' > "${PROBE_ROOT}/usr/bin/lsusb"
+printf '#!/bin/sh\ninsmod /lib/modules/3.0.35/kernel/drivers/usb/storage/usb-storage.ko\n' > "${PROBE_ROOT}/jci/scripts/usb_drivers.sh"
+printf 'service jciUSBMGR depends=usb_drivers\n' > "${PROBE_ROOT}/jci/sm/sm.conf"
+printf '0424\n' > "${PROBE_ROOT}/sys/bus/usb/devices/2-1/idVendor"
+printf '2640\n' > "${PROBE_ROOT}/sys/bus/usb/devices/2-1/idProduct"
+printf '1\n' > "${PROBE_ROOT}/sys/bus/usb/devices/2-1/authorized"
+printf '0\n' > "${PROBE_ROOT}/sys/bus/usb/devices/2-1/authorized_default"
+printf 'on\n' > "${PROBE_ROOT}/sys/bus/usb/devices/2-1/power/control"
+printf 'out\n' > "${PROBE_ROOT}/sys/class/gpio/USB_VBUS/direction"
+printf '1\n' > "${PROBE_ROOT}/sys/class/gpio/USB_VBUS/value"
+printf '0\n' > "${PROBE_ROOT}/sys/class/gpio/USB_VBUS/active_low"
+printf '1\n' > "${PROBE_ROOT}/sys/class/gpio/Reverse/value"
+printf '1\n' > "${PROBE_ROOT}/sys/class/gpio/Reverse/active_low"
+printf 'usb_h1_vbus\n' > "${PROBE_ROOT}/sys/class/regulator/regulator.1/name"
+printf 'enabled\n' > "${PROBE_ROOT}/sys/class/regulator/regulator.1/state"
+printf '5000000\n' > "${PROBE_ROOT}/sys/class/regulator/regulator.1/microvolts"
+
+PROBE_FILE="${TMP_ROOT}/probe2.out"
+GL_PROBE_ROOT="$PROBE_ROOT" sh "${EARLY_DIR}/bench-probe-early-boot.sh" > "$PROBE_FILE"
+
+if grep -Fq "pid1_cmdline: /sbin/init --stock-boot" "$PROBE_FILE"; then
+    pass "Probe #2 extracts NUL-sanitized /proc/1/cmdline"
+else
+    fail "Probe #2 missing NUL-sanitized /proc/1/cmdline"
+fi
+raw_bytes="$(wc -c < "$PROBE_FILE" | tr -d ' ')"
+clean_bytes="$(LC_ALL=C tr -d '\0' < "$PROBE_FILE" | wc -c | tr -d ' ')"
+assert_eq "$raw_bytes" "$clean_bytes" "Probe #2 output contains zero NUL bytes"
+
+if grep -Fq "lsusb (skipped binary/unreadable)" "$PROBE_FILE" && ! grep -Fq "BINARY_SECRET_PAYLOAD_SHOULD_NOT_DUMP" "$PROBE_FILE"; then
+    pass "Probe #2 skips ELF binary /usr/bin/lsusb cleanly"
+else
+    fail "Probe #2 failed to skip ELF binary /usr/bin/lsusb"
+fi
+
+if grep -Fq "usb-storage.ko" "$PROBE_FILE" \
+    && grep -Fq "jciUSBMGR depends=usb_drivers" "$PROBE_FILE" \
+    && grep -Fq "usb_dev=2-1 vid_pid=0424:2640 auth=1 auth_default=0" "$PROBE_FILE" \
+    && grep -Fq "gpio=USB_VBUS dir=out val=1 active_low=0" "$PROBE_FILE" \
+    && grep -Fq "regulator=usb_h1_vbus state=enabled uV=5000000" "$PROBE_FILE" \
+    && grep -Fq "Reverse/value=1 active_low=1" "$PROBE_FILE"; then
+    pass "Probe #2 captures text USB scripts, sm.conf, 0424:2640 auth, GPIO VBUS, regulator & Reverse"
+else
+    fail "Probe #2 missing expected USB/GPIO/regulator/sm.conf discovery fields"
 fi
 
 echo ""

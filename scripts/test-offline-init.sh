@@ -85,6 +85,21 @@ else
     fail "P2-4: production DTB security gate missing greenlight.bench_overlay=1"
 fi
 
+# Real-silicon HIL polish guards: no obsolete Linux 6.x tcp_thin_dupack & bench-e2e.sh VPU/UI_FPS checks
+if grep -Fq 'tcp_thin_dupack' "${INIT_DIR}/init"; then
+    fail "/init must not write obsolete Linux 6.x-removed tcp_thin_dupack sysctl"
+else
+    pass "/init omits obsolete tcp_thin_dupack sysctl and guards sysctl writes"
+fi
+
+if bash -n "${REPO_DIR}/scripts/bench-e2e.sh" \
+    && grep -Fq '/tmp/vpu-daemon.log' "${REPO_DIR}/scripts/bench-e2e.sh" \
+    && grep -Fq 'view=CarPlay' "${REPO_DIR}/scripts/bench-e2e.sh"; then
+    pass "bench-e2e.sh passes bash -n, checks /tmp/vpu-daemon.log, and polls fresh view=CarPlay UI_FPS"
+else
+    fail "bench-e2e.sh missing syntax validity, /tmp/vpu-daemon.log, or fresh view=CarPlay UI_FPS poll"
+fi
+
 # ---------------------------------------------------------------------------
 # 2. parse_cmdline Fail-Closed Production Defaults & Injection Rejection
 # ---------------------------------------------------------------------------
