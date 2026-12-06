@@ -1,0 +1,435 @@
+//! Strict GLSL ES 1.00 Shaders for Kodo Obsidian v1.3 (Vivante GC2000 60.0 FPS Budget).
+//!
+//! Architecture (Rule 06 — NEVER a monolithic full-screen fragment SDF):
+//! 1. `MIST_FRAG`: runs ONLY on a 200x120 (1/4-res = 24k px, <0.3 ms) FBO for obsidian
+//!    atmospheric veils, 3D starlight dust, focus aura, perspective road ribs, and daylight lift.
+//! 2. `KAWASE_FRAG`: 4-tap Dual-Kawase blur pyramid (`200x120 -> 100x60 -> 50x30 -> 100x60`,
+//!    <0.3 ms total) over live CarPlay video (supports both `GL_TEXTURE_2D` and `GL_TEXTURE_EXTERNAL_OES`).
+//! 3. `COMPOSITE_FRAG`: single full-screen pass blending `fbo_mist` + live/blurred CarPlay glass
+//!    (rack-focusing `28px/1.18x` <-> razor-sharp `1.0x`) + smoked vignette.
+//! 4. `RIBBON_VERT/FRAG`: geometry-tight pre-allocated triangle-strip ribbons (<12% screen fill)
+//!    with vertex-shader `mat4 uMVP` 3D projective hinges and analytic smooth glow falloff.
+//! 5. `MERCURY_VERT/FRAG`: tight 136x52 quad (<1.8% screen fill) for the `smin()` liquid-mercury
+//!    3-stop page indicator on Home's 3D plane.
+//! 6. `VOL_VEIL_VERT/FRAG`: tight 800x112 bottom strip for Volume's progressive vertical Kawase
+//!    blur + smoked-obsidian readability scrim (0% -> 88%).
+
+/// Full-screen / FBO quad vertex shader (aPos in NDC `-1..1`).
+pub const FULLSCREEN_VERT: &str = r#"
+attribute vec2 aPos;
+varying vec2 vUv;
+void main() {
+    vUv = aPos * 0.5 + 0.5;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"#;
+
+/// Pass 1 (200x120 1/4-res FBO = 24,000 px): Obsidian atmospheric mist, 2-layer 3D starlight dust,
+/// subtle perspective horizon road ribs while cruising in Z-depth, focus aura, and daylight floor.
+pub const MIST_FRAG: &str = r#"
+#ifdef GL_ES
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#endif
+
+varying vec2 vUv;
+
+uniform float uTime;
+uniform vec3  uColA;
+uniform vec3  uColB;
+uniform float uSetW;
+uniform float uWake;
+uniform float uCamZ;
+uniform float uCamVel;
+uniform vec4  uCamPose;   // x=roll, y=yaw, z=pitch, w=motionEnergy
+uniform vec2  uFocusPos;
+uniform float uHomeShift;
+uniform float uDayW;
+uniform float uRipple;
+
+float starLayer(vec2 suv, float scale, float seed) {
+    vec2 g = suv * scale;
+    vec2 id = floor(g);
+    vec2 f = fract(g) - 0.5;
+    vec2 h = fract(sin(vec2(
+        dot(id, vec2(127.1, 311.7)) + seed,
+        dot(id, vec2(269.5, 183.3)) + seed
+    )) * 43758.5453);
+    vec2 off = (h - 0.5) * 0.66;
+    float d = length(f - off);
+    float rad = 0.024 + 0.022 * h.x;
+    return smoothstep(rad, 0.0, d) * smoothstep(0.64, 0.98, h.y);
+}
+
+void main() {
+    vec2 p = vec2(vUv.x * 800.0, (1.0 - vUv.y) * 480.0);
+    vec2 uv = p / vec2(800.0, 480.0);
+    float t = uTime * 0.24;
+    float mistVis = smoothstep(0.18, 0.96, uWake);
+
+    vec2 cDist = (uv - vec2(0.5, 0.52)) * vec2(1.14, 1.38);
+    float vig = smoothstep(0.98, 0.14, length(cDist));
+
+    float zDepth = max(0.0, uCamZ - 0.5);
+    float zScale = 1.0 / (1.0 + zDepth * 0.15);
+    vec2 centered = (uv - 0.5) * vec2(1.6667, 1.0);
+    float cR = cos(uCamPose.x), sR = sin(uCamPose.x);
+    vec2 rotUv = vec2(centered.x * cR + centered.y * sR, -centered.x * sR + centered.y * cR);
+    vec2 pUv = (rotUv * zScale + vec2(uCamPose.y * 0.26, uCamPose.z * 0.22)) / vec2(1.6667, 1.0) + 0.5;
+
+    float phase = uHomeShift * 0.72;
+    float w1 = sin(pUv.x * 3.0 + t + phase + sin(pUv.y * 2.2 - t * 0.5) * 0.65);
+    float w2 = cos(pUv.x * 2.1 - t * 0.7 + phase * 0.5 + cos(pUv.y * 2.8 + t * 0.4) * 0.55);
+
+    float spread = mix(1.0, 0.64, uSetW);
+    float veil1 = exp(-pow((pUv.y - (0.54 + 0.12 * w1)) * (2.6 * spread), 2.0));
+    float veil2 = exp(-pow((pUv.y - (0.45 + 0.14 * w2)) * (2.3 * spread), 2.0));
+
+    vec2 dustA = rotUv * (1.0 / (1.0 + zDepth * 0.14)) + vec2(uHomeShift * 0.055 + uCamPose.y * 0.30 + t * 0.014, uCamPose.z * 0.26);
+    vec2 dustB = rotUv * (1.0 / (1.0 + zDepth * 0.32)) + vec2(uHomeShift * 0.12  + uCamPose.y * 0.62 - t * 0.010, uCamPose.z * 0.52);
+    float stars = starLayer(dustA, 4.6, 1.7) * 0.45 + starLayer(dustB, 3.2, 9.3) * 0.65;
+    float starBright = (0.11 + 0.24 * clamp(uCamPose.w, 0.0, 1.0)) * (1.0 - uDayW * 0.72);
+
+    float zMotion = clamp(uCamPose.w * 0.55 + abs(uCamVel) * 0.36, 0.0, 1.0);
+    float belowCrest = smoothstep(198.0, 275.0, p.y) * smoothstep(480.0, 395.0, p.y);
+    float perspRoad = 440.0 / max(16.0, p.y - 182.0);
+    float roadArch = exp(-pow((uv.x - 0.5) * 1.95, 2.0));
+    float roadRibs = exp(-abs(fract(perspRoad * 0.36 - uCamZ * 1.15) - 0.5) * 24.0) * belowCrest * roadArch * zMotion * 0.22;
+
+    vec2 fp = (p - uFocusPos) / vec2(230.0, 130.0);
+    float focusAura = exp(-dot(fp, fp)) * (0.17 + 0.07 * uRipple);
+
+    vec3 baseFloor = mix(vec3(0.0), vec3(0.028, 0.033, 0.044), uDayW);
+    vec3 col = baseFloor * mistVis;
+    col += uColA * (veil1 * (0.14 + 0.08 * uDayW) + focusAura * (1.0 + 0.22 * uDayW)) * mistVis;
+    col += uColB * (veil2 * (0.12 + 0.06 * uDayW)) * mistVis;
+    col += mix(vec3(0.86, 0.92, 1.0), uColA + vec3(0.45), 0.35) * (stars * starBright + roadRibs) * mistVis;
+    col *= (0.16 + 0.84 * vig) * mix(1.0, 0.72, uSetW);
+
+    // Pack vignette into alpha so the composite pass reuses it for zero extra ALU!
+    gl_FragColor = vec4(col, vig);
+}
+"#;
+
+/// Pass 2: 4-tap Dual-Kawase blur kernel (runs on 200x120 -> 100x60 -> 50x30 -> 100x60 FBOs).
+/// `uSat` = 1.22 on first CarPlay downsample pass (matches `saturate(1.22)`), 1.0 on subsequent passes.
+pub const KAWASE_FRAG: &str = r#"
+#ifdef GL_ES
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#endif
+
+varying vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uHalfPixel;
+uniform float uOffset;
+uniform float uSat;
+uniform float uFlipY;
+
+void main() {
+    vec2 baseUv = vec2(vUv.x, mix(vUv.y, 1.0 - vUv.y, uFlipY));
+    vec2 d = uHalfPixel * uOffset;
+    vec3 c = texture2D(uTex, baseUv + vec2(-d.x, -d.y)).rgb
+           + texture2D(uTex, baseUv + vec2( d.x, -d.y)).rgb
+           + texture2D(uTex, baseUv + vec2(-d.x,  d.y)).rgb
+           + texture2D(uTex, baseUv + vec2( d.x,  d.y)).rgb;
+    c *= 0.25;
+    if (uSat > 1.01) {
+        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        c = clamp(mix(vec3(luma), c, uSat), 0.0, 1.0);
+    }
+    gl_FragColor = vec4(c, 1.0);
+}
+"#;
+
+/// Pass 2b (ARMv7 Etnaviv zero-copy CODA960 EGLImage): same first Kawase downsample over `samplerExternalOES`.
+pub const KAWASE_EXT_FRAG: &str = r#"
+#extension GL_OES_EGL_image_external : require
+#ifdef GL_ES
+precision mediump float;
+#endif
+
+varying vec2 vUv;
+uniform samplerExternalOES uTex;
+uniform vec2 uHalfPixel;
+uniform float uOffset;
+uniform float uSat;
+uniform float uFlipY;
+
+void main() {
+    vec2 baseUv = vec2(vUv.x, mix(vUv.y, 1.0 - vUv.y, uFlipY));
+    vec2 d = uHalfPixel * uOffset;
+    vec3 c = texture2D(uTex, baseUv + vec2(-d.x, -d.y)).rgb
+           + texture2D(uTex, baseUv + vec2( d.x, -d.y)).rgb
+           + texture2D(uTex, baseUv + vec2(-d.x,  d.y)).rgb
+           + texture2D(uTex, baseUv + vec2( d.x,  d.y)).rgb;
+    c *= 0.25;
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = clamp(mix(vec3(luma), c, uSat), 0.0, 1.0);
+    gl_FragColor = vec4(c, 1.0);
+}
+"#;
+
+/// Pass 3: Base screen composite (1/4-res `fbo_mist` + live/blurred CarPlay glass with rack-focus zoom,
+/// OR instant 0ms Reverse Camera cut when `uRevW > 0.5`).
+pub const COMPOSITE_FRAG: &str = r#"
+#ifdef GL_ES
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#endif
+
+varying vec2 vUv;
+
+uniform sampler2D uMistTex;
+uniform sampler2D uCarPlaySharp;
+uniform sampler2D uCarPlayBlur;
+uniform sampler2D uReverseTex;
+
+uniform float uCpW;
+uniform float uCpBgVis;
+uniform float uWake;
+uniform float uDayW;
+uniform float uRevW;
+
+void main() {
+    // Flip V for top-down 2D texture uploads (`uCarPlaySharp` / `uReverseTex`) vs bottom-up GL FBOs (`uMistTex` / `uCarPlayBlur`).
+    vec2 uvTop = vec2(vUv.x, 1.0 - vUv.y);
+
+    // Safety Rule (FMVSS 111): 0ms direct hardware Reverse cut — zero obsidian tint, zero animation!
+    if (uRevW > 0.5) {
+        vec3 revCol = texture2D(uReverseTex, uvTop).rgb;
+        gl_FragColor = vec4(revCol, 1.0);
+        return;
+    }
+
+    vec4 mistSample = texture2D(uMistTex, vUv);
+    vec3 mistCol = mistSample.rgb;
+    float vig = mistSample.a;
+    float mistVis = smoothstep(0.18, 0.96, uWake);
+
+    float cpUnderlayVis = max(uCpW, uCpBgVis * uWake);
+    vec3 outCol = mistCol;
+
+    if (cpUnderlayVis > 0.01) {
+        // Optical rack-focus zoom: 1.18x when blurred on Home Stop 0 -> 1.00x razor-sharp in CarPlay!
+        float zoom = mix(1.18, 1.0, clamp(uCpW, 0.0, 1.0));
+        vec2 zoomedTop = (uvTop - 0.5) / zoom + 0.5;
+        vec2 zoomedFbo = (vUv - 0.5) / zoom + 0.5;
+
+        vec3 cpSharp = texture2D(uCarPlaySharp, zoomedTop).rgb;
+        vec3 cpBlur  = texture2D(uCarPlayBlur, zoomedFbo).rgb;
+        float blurMix = clamp((1.0 - uCpW) * 1.15, 0.0, 1.0);
+        vec3 cpCol = mix(cpSharp, cpBlur, blurMix);
+
+        // Smoked obsidian glass alpha over blurred CarPlay on Home Stop 0
+        float cpSmokeAlpha = mix(0.88, mix(0.54, 0.66, uDayW), vig);
+        float baseAlpha = mix(1.0, cpSmokeAlpha, uCpBgVis * mistVis);
+        float overlayAlpha = clamp(baseAlpha * (1.0 - uCpW), 0.0, 1.0);
+
+        outCol = mix(cpCol, mistCol, overlayAlpha);
+    }
+
+    gl_FragColor = vec4(outCol, 1.0);
+}
+"#;
+
+/// Pass 4: Geometry-tight luminous silk ribbon, polyline, radial glow, elliptical Gaussian aura,
+/// anti-aliased disc, and gradient-quad shader.
+/// Vertex layout (36 bytes = 9 floats):
+///   loc 0 `aPos`:    vec2 (pixel space 0..800, 0..480)
+///   loc 1 `aDist`:   vec3 (xy = local offset/distance, z = falloff mode:
+///                          z > 0.0:   exp(-length(xy) * z)       [luminous ribbon or radial glow]
+///                          z < -0.5:  exp(-dot(xy, xy) * (-z-1)) [elliptical Gaussian aura]
+///                          z < 0.0:   smoothstep(1.0, 1+z*2, length(xy)) [crisp AA disc/capsule]
+///                          z == 0.0:  1.0                        [solid / vertex-gradient quad])
+///   loc 2 `aColor`:  vec4 (RGB + alpha; premultiplied in fragment)
+pub const RIBBON_VERT: &str = r#"
+attribute vec2 aPos;
+attribute vec3 aDist;
+attribute vec4 aColor;
+
+uniform mat4 uMVP;
+
+varying vec3 vDist;
+varying vec4 vColor;
+varying float vPlaneY;
+
+void main() {
+    vDist = aDist;
+    vColor = aColor;
+    vPlaneY = aPos.y;
+    gl_Position = uMVP * vec4(aPos, 0.0, 1.0);
+}
+"#;
+
+pub const RIBBON_FRAG: &str = r#"
+#ifdef GL_ES
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#endif
+
+uniform vec4 uFeather;    // (enable, top0=130, top1=161, bot0=424)
+uniform vec2 uFeatherBot; // (botMid=458, botEnd=476)
+
+varying vec3 vDist;
+varying vec4 vColor;
+varying float vPlaneY;
+
+void main() {
+    float profile;
+    if (vDist.z > 0.0) {
+        profile = exp(-length(vDist.xy) * vDist.z);
+    } else if (vDist.z < -0.5) {
+        profile = exp(-dot(vDist.xy, vDist.xy) * (-vDist.z - 1.0));
+    } else if (vDist.z < 0.0) {
+        profile = smoothstep(1.0, max(0.0, 1.0 + vDist.z * 2.0), length(vDist.xy));
+    } else {
+        profile = 1.0;
+    }
+
+    if (uFeather.x > 0.5) {
+        float topM = smoothstep(uFeather.y, uFeather.z, vPlaneY);
+        float botM = mix(
+            1.0,
+            mix(0.36, 0.0, smoothstep(uFeatherBot.x, uFeatherBot.y, vPlaneY)),
+            smoothstep(uFeather.w, uFeatherBot.x, vPlaneY)
+        );
+        profile *= topM * botM;
+    }
+
+    float a = profile * vColor.a;
+    if (a < 0.003) discard;
+    gl_FragColor = vec4(vColor.rgb * a, a);
+}
+"#;
+
+/// Pass 5: Morphic `smin()` liquid-mercury 3-stop indicator rendered on a tight 136x52 quad
+/// projected by Home's exact 3D `uMVP` (<1.8% screen fill!).
+pub const MERCURY_VERT: &str = r#"
+attribute vec2 aPos;
+uniform mat4 uMVP;
+varying vec2 vPlanePos;
+void main() {
+    vPlanePos = aPos;
+    gl_Position = uMVP * vec4(aPos, 0.0, 1.0);
+}
+"#;
+
+pub const MERCURY_FRAG: &str = r#"
+#ifdef GL_ES
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#endif
+
+varying vec2 vPlanePos;
+
+uniform vec2  uDotPos;   // (lead, trail) in [0..2]
+uniform vec3  uColA;
+uniform float uAlpha;
+uniform float uDayBoost;
+
+float smin(float a, float b, float k) {
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+float sdCapsule(vec2 p, vec2 a, vec2 b, float r) {
+    vec2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-4), 0.0, 1.0);
+    return length(pa - ba * h) - r;
+}
+
+void main() {
+    vec2 p = vPlanePos;
+    float indY = 426.0;
+    float threadSpan = smoothstep(344.0, 364.0, p.x) * smoothstep(456.0, 436.0, p.x);
+    float thread = exp(-abs(p.y - indY) * 2.2) * 0.15 * threadSpan * uDayBoost;
+
+    float leadX  = 366.0 + uDotPos.x * 34.0;
+    float trailX = 366.0 + uDotPos.y * 34.0;
+    float dDrop = sdCapsule(p, vec2(min(leadX, trailX) - 5.8, indY), vec2(max(leadX, trailX) + 5.8, indY), 2.4);
+
+    float dB0 = length(p - vec2(366.0, indY)) - 2.0;
+    float dB1 = length(p - vec2(400.0, indY)) - 2.0;
+    float dB2 = length(p - vec2(434.0, indY)) - 2.0;
+    float dBeads = min(dB0, min(dB1, dB2));
+    float dMorph = smin(dDrop, dBeads, 6.4);
+
+    float activeGlow = smoothstep(1.8, -0.6, dDrop) * 0.88 + exp(-max(dDrop, 0.0) * 0.24) * 0.28;
+    float morphSkin  = smoothstep(1.4, -0.5, dMorph) * 0.36;
+    vec3 rgb = (vec3(0.96, 0.98, 1.0) * (thread + activeGlow + morphSkin)
+              + (uColA + vec3(0.30)) * exp(-max(dDrop, 0.0) * 0.16) * 0.22) * uAlpha * uDayBoost;
+    float a = clamp(max(rgb.r, max(rgb.g, rgb.b)), 0.0, 1.0);
+    if (a < 0.003) discard;
+    gl_FragColor = vec4(rgb, a);
+}
+"#;
+
+/// Pass 6: Volume 112px progressive vertical Kawase blur + smoked-obsidian scrim (`y = 368..480`).
+/// Runs ONLY on the bottom 112px strip when `vol_alpha > 0.015`.
+pub const VOL_VEIL_VERT: &str = r#"
+attribute vec2 aPos;
+varying vec2 vScreenUv;
+varying float vStripT;
+void main() {
+    // aPos.x in [0..800], aPos.y in [368..480]
+    vScreenUv = vec2(aPos.x / 800.0, 1.0 - aPos.y / 480.0);
+    vStripT = clamp((aPos.y - 368.0) / 112.0, 0.0, 1.0);
+    float ndcX = (aPos.x / 400.0) - 1.0;
+    float ndcY = 1.0 - (aPos.y / 240.0);
+    gl_Position = vec4(ndcX, ndcY, 0.0, 1.0);
+}
+"#;
+
+pub const VOL_VEIL_FRAG: &str = r#"
+#ifdef GL_ES
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#endif
+
+varying vec2 vScreenUv;
+varying float vStripT;
+
+uniform sampler2D uBlurTex;
+uniform float uAlpha;
+uniform float uUseBlur;
+
+void main() {
+    // Progressive vertical blur reveal (0.0 -> 0.44 -> 0.94 -> 1.0)
+    float blurMask = smoothstep(0.0, 0.68, vStripT);
+    // Smoked-obsidian readability scrim (0.0 -> 0.22 -> 0.64 -> 0.88)
+    float scrimA = mix(
+        mix(0.0, 0.22, smoothstep(0.0, 0.38, vStripT)),
+        mix(0.64, 0.88, smoothstep(0.72, 1.0, vStripT)),
+        smoothstep(0.38, 0.72, vStripT)
+    );
+
+    vec3 blurRgb = texture2D(uBlurTex, vScreenUv).rgb;
+    float blurA = blurMask * uUseBlur * uAlpha;
+    float finalScrim = scrimA * uAlpha;
+
+    // Premultiplied composite: blurred video beneath smoked obsidian scrim
+    vec3 rgb = blurRgb * blurA * (1.0 - finalScrim);
+    float a = clamp(blurA + finalScrim * (1.0 - blurA), 0.0, 1.0);
+    if (a < 0.003) discard;
+    gl_FragColor = vec4(rgb, a);
+}
+"#;

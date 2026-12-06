@@ -40,6 +40,33 @@ CONFIG_DRM_FBDEV_EMULATION=y
 # CONFIG_FRAMEBUFFER_CONSOLE is not set
 # CONFIG_LOGO is not set
 
+# 3D/2D GPU Stack: Mainline Vivante GC2000 (3D) + GC320 (2D) via etnaviv
+# Paired with imx-drm via Mesa kmsro (/dev/dri/card0 KMS + /dev/dri/renderD128 GPU).
+# Note: etnaviv uses internal VIVS_HI_CLOCK_CONTROL FSCALE thermal throttling
+# (not PM_DEVFREQ). CONFIG_IMX_THERMAL remains disabled because tempmon calibration
+# requires OCOTP eFuses, which stay disabled under the zero-brick policy.
+CONFIG_REGULATOR=y
+CONFIG_REGULATOR_ANATOP=y
+CONFIG_REGULATOR_FIXED_VOLTAGE=y
+CONFIG_RESET_CONTROLLER=y
+CONFIG_SHMEM=y
+CONFIG_TMPFS=y
+CONFIG_SYNC_FILE=y
+CONFIG_DRM_SCHED=y
+CONFIG_DRM_ETNAVIV=y
+CONFIG_DRM_ETNAVIV_THERMAL=y
+CONFIG_THERMAL=y
+CONFIG_THERMAL_OF=y
+CONFIG_THERMAL_GOV_STEP_WISE=y
+CONFIG_THERMAL_DEFAULT_GOV_STEP_WISE=y
+# CONFIG_IMX_THERMAL is not set
+# CONFIG_PM_DEVFREQ is not set
+
+# ZERO-BRICK LOCKS (Internal NOR/NAND/eMMC/eFuse drivers strictly disabled!)
+# CONFIG_MTD is not set
+# CONFIG_NVMEM is not set
+# CONFIG_NVMEM_IMX_OCOTP is not set
+
 # Hardware Video Decode (CODA960 VPU) & Backup Camera (ADV7180 -> IPU2 CSI1)
 CONFIG_MEDIA_SUPPORT=y
 CONFIG_V4L_MEM2MEM_DRIVERS=y

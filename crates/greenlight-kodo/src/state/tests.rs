@@ -1,0 +1,1272 @@
+//! Exhaustive unit test suite for the Kodo Obsidian v1.3 pure-Rust physics, 3D pose math,
+//! 48-point morphing glyph, Commander/HardKey/HAL state machine, and iOS touch parity engine.
+
+use super::*;
+
+fn step_frames(eng: &mut KodoEngine, frames: usize, dt: f32, start_t: f64) -> f64 {
+    let mut t = start_t;
+    for _ in 0..frames {
+        t += dt as f64;
+        eng.step(dt, t);
+    }
+    t
+}
+
+fn wake_engine() -> KodoEngine {
+    let mut eng = KodoEngine::new();
+    // Settle ~1.2s ignition wake breath so engine is fully awake (wake ~ 1.0)
+    step_frames(&mut eng, 75, 1.0 / 60.0, 0.0);
+    eng
+}
+
+// ============================================================================
+// 1. DATA & HELPERS
+// ============================================================================
+
+#[test]
+fn data_tables_and_helpers_match_spec() {
+    let eng = KodoEngine::new();
+
+    // 3 honest Home destinations
+    assert_eq!(eng.home_items().len(), 3);
+    assert_eq!(eng.home_items()[0].id, "carplay");
+    assert_eq!(eng.home_items()[1].id, "fm");
+    assert_eq!(eng.home_items()[2].id, "settings");
+
+    // 3 tones
+    assert_eq!(TONES.len(), 3);
+    assert!(tone_palette(TonePreset::Adaptive).is_none());
+    assert_eq!(
+        tone_palette(TonePreset::Obsidian).unwrap().col_a,
+        [0.44, 0.50, 0.58]
+    );
+    assert_eq!(
+        tone_palette(TonePreset::Takumi).unwrap().col_a,
+        [0.56, 0.18, 0.24]
+    );
+
+    // 6 FM presets & exact X coords matching GLSL shader lines 1254-1255
+    assert_eq!(eng.fm_presets().len(), 6);
+    let expected_nx = [70.7, 119.2, 174.7, 230.1, 313.3, 562.9];
+    for (p, exp_x) in eng.fm_presets().iter().zip(expected_nx.iter()) {
+        assert!(
+            (freq_to_x(p.freq) - exp_x).abs() < 0.08,
+            "freq {} -> {} (expected ~{})",
+            p.freq,
+            freq_to_x(p.freq),
+            exp_x
+        );
+    }
+    assert!((preset_center_x(0) - 68.0).abs() < 1e-4);
+    assert!((preset_center_x(2) - 333.6).abs() < 1e-4);
+
+    // 4 USB tracks
+    assert_eq!(eng.usb_tracks().len(), 4);
+    assert_eq!(eng.usb_tracks()[0].title, "Awake");
+    assert_eq!(eng.usb_tracks()[3].title, "Instant Crush");
+
+    // 5 Settings categories with exact row counts
+    assert_eq!(eng.settings_cats().len(), 5);
+    assert_eq!(eng.settings_cats()[0].name, "Audio");
+    assert_eq!(eng.settings_cats()[0].rows.len(), 7);
+    assert_eq!(eng.settings_cats()[1].name, "Vehicle");
+    assert_eq!(eng.settings_cats()[1].rows.len(), 8);
+    assert_eq!(eng.settings_cats()[2].name, "Display");
+    assert_eq!(eng.settings_cats()[2].rows.len(), 6);
+    assert_eq!(eng.settings_cats()[3].name, "CarPlay");
+    assert_eq!(eng.settings_cats()[3].rows.len(), 5);
+    assert_eq!(eng.settings_cats()[4].name, "System");
+    assert_eq!(eng.settings_cats()[4].rows.len(), 6);
+
+    // Zero-alloc formatters
+    assert_eq!(format_slider_val(2, " dB", true), "+2 dB");
+    assert_eq!(format_slider_val(0, " dB", true), "0 dB");
+    assert_eq!(format_slider_val(-4, " dB", true), "-4 dB");
+    assert_eq!(format_slider_val(80, "%", false), "80%");
+    assert_eq!(format_mm_ss(134.0), "2:14");
+    assert_eq!(format_mm_ss(65.0), "1:05");
+
+    // Volume stream RGB colors
+    assert_eq!(get_vol_stream_colors(AudioStream::Music), [0.96, 0.98, 1.0]);
+    assert_eq!(get_vol_stream_colors(AudioStream::Nav), [0.36, 0.72, 0.98]);
+    assert_eq!(
+        get_vol_stream_colors(AudioStream::Phone),
+        [0.34, 0.86, 0.58]
+    );
+}
+
+// ============================================================================
+// 2. CRITICALLY-DAMPED SPRINGS, WAKE/SLEEP BREATH, AUDIO RMS & CP SHIMMER
+// ============================================================================
+
+#[test]
+fn springs_critically_damped_and_fast_settle() {
+    // Verify exact step_spring formula on a single step
+    let mut s = Spring::new(0.0, 155.0, 24.2);
+    s.target = 1.0;
+    let dt = 1.0_f32 / 60.0;
+    let expected_vel = (155.0_f32 * dt) * (-24.2_f32 * dt).exp();
+    let expected_v = expected_vel * dt;
+    step_spring(&mut s, dt);
+    assert!((s.vel - expected_vel).abs() < 1e-6);
+    assert!((s.v - expected_v).abs() < 1e-6);
+
+    // Verify monotonic critically-damped settle (zero bounce)
+    let mut max_v = s.v;
+    for _ in 0..30 {
+        step_spring(&mut s, dt);
+        max_v = max_v.max(s.v);
+    }
+    assert!(s.v > 0.95, "screen spring should reach >95% by 500ms: v={}", s.v);
+    for _ in 0..15 {
+        step_spring(&mut s, dt);
+        max_v = max_v.max(s.v);
+    }
+    assert!(s.v > 0.99, "screen spring should reach >99% by 750ms: v={}", s.v);
+    assert!(
+        max_v < 1.01,
+        "critically-damped spring should not bounce: max_v={}",
+        max_v
+    );
+
+    // smoothstep boundaries
+    assert_eq!(smoothstep(0.0, 1.0, -0.5), 0.0);
+    assert_eq!(smoothstep(0.0, 1.0, 0.5), 0.5);
+    assert_eq!(smoothstep(0.0, 1.0, 1.5), 1.0);
+}
+
+#[test]
+fn wake_sleep_breath_and_deep_sleep_action() {
+    let mut eng = KodoEngine::new();
+    // Boots at wake = 0.0 targeting 1.0
+    assert!(eng.frame().wake < 0.01);
+    assert_eq!(eng.frame().wake_text, 0.0);
+
+    // After ~1.0s at 60Hz, ignition wake completes smoothly
+    let t = step_frames(&mut eng, 65, 1.0 / 60.0, 0.0);
+    assert!(eng.frame().wake > 0.95);
+    assert!(eng.frame().wake_text > 0.95);
+
+    // ACC OFF -> exhales smoothly back to 0 and emits RequestDeepSleep once settled
+    eng.handle_input(KodoInput::WakeSleep { awake: false }, t);
+    assert!(!eng.frame().awake);
+    let t = step_frames(&mut eng, 120, 1.0 / 60.0, t);
+    assert!(eng.frame().wake < 0.015);
+    assert_eq!(eng.frame().wake_text, 0.0);
+    let actions: Vec<_> = eng.drain_actions().collect();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| matches!(a, KodoAction::RequestDeepSleep))
+            .count(),
+        1
+    );
+
+    // Additional sleep frames do NOT re-emit RequestDeepSleep
+    step_frames(&mut eng, 30, 1.0 / 60.0, t);
+    assert!(eng.drain_actions().next().is_none());
+}
+
+#[test]
+fn audio_rms_external_and_synthetic_fallback() {
+    let mut eng = wake_engine();
+
+    // Synthetic fallback when ExternalAudioRms is None
+    eng.step(1.0 / 60.0, 2.5);
+    assert!(eng.frame().audio_rms > 0.0 && eng.frame().audio_rms <= 1.0);
+
+    // Real TLV320AIC310x external RMS feed overrides synthetic envelope
+    eng.handle_input(KodoInput::ExternalAudioRms(Some(0.42)), 2.52);
+    eng.step(1.0 / 60.0, 2.54);
+    assert!((eng.frame().audio_rms - 0.42).abs() < 1e-6);
+
+    // Music muted silences audio_rms even with external feed
+    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), 2.55);
+    eng.step(1.0 / 60.0, 2.57);
+    assert_eq!(eng.frame().audio_rms, 0.0);
+
+    // Unmute restores external RMS
+    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), 2.58);
+    eng.step(1.0 / 60.0, 2.60);
+    assert!((eng.frame().audio_rms - 0.42).abs() < 1e-6);
+}
+
+// ============================================================================
+// 3. EXACT 3D PROJECTIVE HINGE POSES & MAT4 VS GLSL projPlane3D (< 1e-3 px!)
+// ============================================================================
+
+#[test]
+fn pose3d_mat4_agrees_with_proj_plane_3d_under_1e_3_px() {
+    let sample_points: &[[f32; 2]] = &[
+        // 4 screen corners
+        [0.0, 0.0],
+        [800.0, 0.0],
+        [0.0, 480.0],
+        [800.0, 480.0],
+        // Pivot center
+        [400.0, 240.0],
+        // Home / FM hinge line y = 266
+        [0.0, 266.0],
+        [200.0, 266.0],
+        [400.0, 266.0],
+        [600.0, 266.0],
+        [800.0, 266.0],
+        // Settings Horizon Ridge hinge line y = 126
+        [0.0, 126.0],
+        [200.0, 126.0],
+        [400.0, 126.0],
+        [600.0, 126.0],
+        [800.0, 126.0],
+    ];
+
+    // Collect diverse real transition poses + general 3-axis rotations
+    let mut poses = vec![
+        Pose3D::default(),
+        hinge_pose_x(266.0, 0.0, -10.0, 110.0, -0.26, 0.06, 0.0),
+        hinge_pose_x(266.0, 0.0, 10.0, -130.0, 0.14, -0.05, 0.0),
+        hinge_pose_x(126.0, 0.0, -24.0, -298.0, 0.47, 0.0, 0.0),
+        hinge_pose_x(126.0, 0.0, -8.0, -336.0, 0.49, -0.045, 0.0),
+        Pose3D {
+            pos: [0.0, 0.0, 140.0],
+            rot: [0.0, 0.0, 0.0],
+        },
+        Pose3D {
+            pos: [25.0, -18.0, -180.0],
+            rot: [0.31, -0.22, 0.17],
+        },
+    ];
+
+    // Also include live computed engine poses mid-transition
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.0);
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.02);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.04); // enter Settings
+    step_frames(&mut eng, 5, 1.0 / 60.0, 2.04);
+    let f = eng.frame().clone();
+    poses.extend_from_slice(&[f.pose_cp, f.pose_home, f.pose_set_rail, f.pose_set_pane, f.pose_fm]);
+
+    for pose in &poses {
+        let m = pose.to_mvp_800x480();
+        for &[u, v] in sample_points {
+            // Explicit column-major OpenGL vertex transform: gl_Position = uMVP * vec4(u, v, 0.0, 1.0)
+            let x_c = m[0] * u + m[4] * v + m[12];
+            let y_c = m[1] * u + m[5] * v + m[13];
+            let z_c = m[2] * u + m[6] * v + m[14];
+            let w_c = m[3] * u + m[7] * v + m[15];
+
+            assert!(w_c > 0.05, "w_c must be in front of camera: w_c={w_c}");
+            assert!(
+                z_c >= -w_c && z_c <= w_c,
+                "vertex ({u},{v}) clipped by depth frustum: z_c={z_c}, w_c={w_c}"
+            );
+
+            let ndc_x = x_c / w_c;
+            let ndc_y = y_c / w_c;
+            let screen_p = [(ndc_x + 1.0) * 400.0, (1.0 - ndc_y) * 240.0];
+
+            // Round-trip back through exact GLSL projPlane3D
+            let recovered = proj_plane_3d(screen_p, pose.pos, pose.rot)
+                .expect("proj_plane_3d must intersect valid projected point");
+
+            let err_x = (recovered[0] - u).abs();
+            let err_y = (recovered[1] - v).abs();
+            assert!(
+                err_x < 1e-3 && err_y < 1e-3,
+                "mat4 vs projPlane3D mismatch > 1e-3 px for pose {:?} at ({u},{v}): err=({err_x}, {err_y})",
+                pose
+            );
+        }
+    }
+}
+
+#[test]
+fn hinge_lines_y266_and_y126_remain_pinned_under_pitch() {
+    for &(hinge_y, rx) in &[(266.0_f32, -0.26_f32), (266.0, 0.31), (126.0, 0.47), (126.0, -0.18)] {
+        let pose = hinge_pose_x(hinge_y, 0.0, 0.0, 0.0, rx, 0.0, 0.0);
+        for &x in &[0.0_f32, 200.0, 400.0, 600.0, 800.0] {
+            let p = pose
+                .project_point_800x480(x, hinge_y)
+                .expect("hinge point visible");
+            assert!(
+                (p[0] - x).abs() < 1e-3 && (p[1] - hinge_y).abs() < 1e-3,
+                "hinge y={hinge_y} rx={rx} drifted at x={x}: got {:?}",
+                p
+            );
+        }
+    }
+}
+
+// ============================================================================
+// 4. 48-POINT TWIN-CONTOUR MORPHING FOCAL GLYPH
+// ============================================================================
+
+#[test]
+fn morphing_glyph_48_points_endpoints_and_smoothstep_midpoint() {
+    let shapes = sample_all_glyphs();
+    assert_eq!(shapes[0].a.len(), MORPH_N + 1);
+    assert_eq!(shapes[0].b.len(), MORPH_N + 1);
+
+    // Stop 0 CarPlay superellipse starts at (+16, 0) and closes smoothly
+    assert!((shapes[0].a[0][0] - 16.0).abs() < 1e-4);
+    assert!(shapes[0].a[0][1].abs() < 1e-4);
+    assert!((shapes[0].a[MORPH_N][0] - 16.0).abs() < 1e-4);
+
+    // Stop 1 FM/USB wave spans x = -19..+19 and zeroes at ends via sin(u*pi) envelope
+    assert!((shapes[1].a[0][0] - (-19.0)).abs() < 1e-4);
+    assert!(shapes[1].a[0][1].abs() < 1e-4);
+    assert!((shapes[1].a[MORPH_N][0] - 19.0).abs() < 1e-4);
+    assert!(shapes[1].a[MORPH_N][1].abs() < 1e-4);
+
+    // Midpoint scroll_pos = 0.5 has smoothstep(0.5) = 0.5 (exact average of stop 0 and stop 1)
+    let mut out_a = [[0.0f32; 2]; MORPH_N + 1];
+    let mut out_b = [[0.0f32; 2]; MORPH_N + 1];
+    morph_glyph_into(&shapes, 0.5, &mut out_a, &mut out_b);
+    for k in 0..=MORPH_N {
+        assert!((out_a[k][0] - 0.5 * (shapes[0].a[k][0] + shapes[1].a[k][0])).abs() < 1e-5);
+        assert!((out_b[k][1] - 0.5 * (shapes[0].b[k][1] + shapes[1].b[k][1])).abs() < 1e-5);
+    }
+
+    // Smoothstep at 0.25 -> f = 0.25^2 * (3 - 0.5) = 0.15625
+    morph_glyph_into(&shapes, 1.25, &mut out_a, &mut out_b);
+    let f_q = 0.25_f32 * 0.25 * (3.0 - 0.5);
+    assert!(
+        (out_a[12][0] - (shapes[1].a[12][0] + (shapes[2].a[12][0] - shapes[1].a[12][0]) * f_q))
+            .abs()
+            < 1e-5
+    );
+}
+
+// ============================================================================
+// 5. COMMANDER, HARD KEYS, NON-HIJACKING AUTO-LAUNCH, 0ms REVERSE, CLOCK/TEMP
+// ============================================================================
+
+#[test]
+fn settings_1_row_lookahead_scroll_window() {
+    let mut eng = wake_engine();
+    // Navigate to Settings -> Audio (7 rows, 4 visible, max_top = 3)
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), 2.0);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.02); // Rail -> Pane (row 0)
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+    assert_eq!(eng.frame().set_row_idx, 0);
+    assert_eq!(eng.springs.set_scroll_y.target, 0.0);
+
+    // Row 1 & 2 keep top = 0 (at least 1 row visible ahead)
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.04);
+    assert_eq!(eng.frame().set_row_idx, 1);
+    assert_eq!(eng.springs.set_scroll_y.target, 0.0);
+
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.06);
+    assert_eq!(eng.frame().set_row_idx, 2);
+    assert_eq!(eng.springs.set_scroll_y.target, 0.0);
+
+    // Row 3 triggers 1-row lookahead: top advances to 1 (y = 68) so row 4 peeks ahead!
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.08);
+    assert_eq!(eng.frame().set_row_idx, 3);
+    assert_eq!(eng.springs.set_scroll_y.target, SET_ROW_PITCH);
+
+    // Row 4 -> top = 2; Row 5 -> top = 3; Row 6 -> clamped at top = 3
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.10);
+    assert_eq!(eng.springs.set_scroll_y.target, 2.0 * SET_ROW_PITCH);
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.12);
+    assert_eq!(eng.springs.set_scroll_y.target, 3.0 * SET_ROW_PITCH);
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.14);
+    assert_eq!(eng.frame().set_row_idx, 6);
+    assert_eq!(eng.springs.set_scroll_y.target, 3.0 * SET_ROW_PITCH);
+
+    // Elastic end-stop nudge past last row
+    let prev_vel = eng.springs.set_scroll_y.vel;
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.16);
+    assert_eq!(eng.frame().set_row_idx, 6);
+    assert!(eng.springs.set_scroll_y.vel > prev_vel + 100.0);
+
+    // Scrolling back up: rows 5, 4 stay at top = 3; row 3 pulls top back to 2 (1-row lookahead behind!)
+    eng.handle_input(KodoInput::CommanderRotate(-1), 2.18); // row 5
+    eng.handle_input(KodoInput::CommanderRotate(-1), 2.20); // row 4
+    assert_eq!(eng.springs.set_scroll_y.target, 3.0 * SET_ROW_PITCH);
+    eng.handle_input(KodoInput::CommanderRotate(-1), 2.22); // row 3 -> top = 2
+    assert_eq!(eng.springs.set_scroll_y.target, 2.0 * SET_ROW_PITCH);
+}
+
+#[test]
+fn hard_keys_nav_home_back_music_and_clock_temp_omission() {
+    let mut eng = wake_engine();
+
+    // ClockSync with None omits outside_temp_f cleanly (never flashes 0 deg!)
+    eng.handle_input(
+        KodoInput::ClockSync {
+            hour_24: 17,
+            minute: 8,
+            outside_temp_f: None,
+        },
+        2.0,
+    );
+    assert_eq!(eng.frame().clock_hour_24, 17);
+    assert_eq!(eng.frame().clock_min, 8);
+    assert_eq!(eng.frame().outside_temp_f, None);
+
+    // Back from Home steps to CarPlay (Z=1 -> Z=0)
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.05);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::FocusCarPlay { deep_link_maps: false }));
+
+    // Home toggles CarPlay <-> Home
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.10);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(eng.drain_actions().any(|a| a == KodoAction::ReturnFromCarPlay));
+
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.15);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    let _ = eng.drain_actions().count();
+
+    // Music jumps to active audio (FM/USB)
+    eng.handle_input(KodoInput::KeyPress(HardKey::Music), 2.20);
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    let _ = eng.drain_actions().count();
+
+    // Nav jumps to CarPlay with deep_link_maps: true
+    eng.handle_input(KodoInput::KeyPress(HardKey::Nav), 2.25);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::FocusCarPlay { deep_link_maps: true }));
+}
+
+#[test]
+fn non_hijacking_carplay_auto_launch_v1_3() {
+    // Case 1: Fresh boot on Home stop 0, user hasn't navigated away -> auto-enters CarPlay!
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::CarPlayConnected(false), 1.5);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, 0);
+
+    eng.handle_input(KodoInput::CarPlayConnected(true), 2.0);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::FocusCarPlay { deep_link_maps: false }));
+
+    // Case 2: User navigated to FM Radio before CarPlay connects -> NO hijack, triggers cp_wave = -0.18 shimmer!
+    let mut eng2 = wake_engine();
+    eng2.handle_input(KodoInput::CarPlayConnected(false), 1.5);
+    eng2.handle_input(KodoInput::CommanderRotate(1), 1.6); // Stop 1 (FM)
+    eng2.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.7); // Enter FM
+    assert_eq!(eng2.frame().screen, Screen::Fm);
+    let _ = eng2.drain_actions().count();
+
+    eng2.handle_input(KodoInput::CarPlayConnected(true), 2.0);
+    assert_eq!(eng2.frame().screen, Screen::Fm); // Did NOT hijack!
+    assert!((eng2.frame().cp_wave - (-0.18)).abs() < 1e-5);
+    assert!(eng2.drain_actions().next().is_none());
+
+    // Shimmer advances across horizon on subsequent step() ticks
+    step_frames(&mut eng2, 30, 1.0 / 60.0, 2.0);
+    assert!(eng2.frame().cp_wave > 0.35);
+
+    // Case 3: User rotated away from stop 0 and returned to stop 0 -> STILL no hijack!
+    let mut eng3 = wake_engine();
+    eng3.handle_input(KodoInput::CarPlayConnected(false), 1.5);
+    eng3.handle_input(KodoInput::CommanderRotate(1), 1.6);
+    eng3.handle_input(KodoInput::CommanderRotate(-1), 1.7);
+    assert_eq!(eng3.frame().screen, Screen::Home);
+    assert_eq!(eng3.frame().home_idx, 0);
+
+    eng3.handle_input(KodoInput::CarPlayConnected(true), 2.0);
+    assert_eq!(eng3.frame().screen, Screen::Home); // Did NOT hijack!
+    assert!((eng3.frame().cp_wave - (-0.18)).abs() < 1e-5);
+}
+
+#[test]
+fn reverse_fmvss_111_0ms_preemption_and_touch_lockout() {
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::GoScreen(Screen::Fm), 2.0);
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    assert_eq!(eng.frame().rev_w, 0.0);
+
+    // Hardware reverse engages -> rev_w == 1.0 IMMEDIATELY (0ms, zero spring delay, before step()!)
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 2.1);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().prev_screen, Screen::Fm);
+    assert_eq!(eng.frame().rev_w, 1.0);
+
+    // Touch tap MUST NOT dismiss hardware reverse!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 240.0,
+        },
+        2.2,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 240.0,
+        },
+        2.25,
+    );
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().rev_w, 1.0);
+
+    // Back / Home / Nav / Music keys also cannot dismiss active hardware reverse
+    for k in [HardKey::Back, HardKey::Home, HardKey::Nav, HardKey::Music] {
+        eng.handle_input(KodoInput::KeyPress(k), 2.3);
+        assert_eq!(eng.frame().screen, Screen::Reverse);
+        assert_eq!(eng.frame().rev_w, 1.0);
+    }
+
+    // Hardware reverse disengages -> instant 0ms return to prev_screen (FM)
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 2.5);
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    assert_eq!(eng.frame().rev_w, 0.0);
+}
+
+// ============================================================================
+// 6. OPPORTUNISTIC VOLUME LATCH & MUSIC-ONLY MUTE
+// ============================================================================
+
+#[test]
+fn volume_opportunistic_latch_sticky_min4_and_music_only_mute() {
+    let mut eng = wake_engine();
+
+    // Nav prompt starts -> VolumeDelta latches Nav
+    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Nav), 2.0);
+    eng.handle_input(KodoInput::VolumeDelta(-2), 2.05);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
+    assert_eq!(eng.frame().vol_level, 26);
+
+    // Nav finishes mid-turn (HAL switches back to Music), while vol_timer > 0 it stays STICKY on Nav!
+    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), 2.2);
+    eng.handle_input(KodoInput::VolumeDelta(-50), 2.25);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
+    assert_eq!(eng.frame().vol_level, 4); // Minimum 4 for Nav!
+
+    // Let volume overlay fully dismiss (> 2.5s) -> unlatches!
+    let t = step_frames(&mut eng, 180, 1.0 / 60.0, 2.25);
+    assert!(eng.frame().vol_alpha < 0.05);
+
+    // Now Phone call starts -> VolumeDelta latches Phone with min 4
+    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Phone), t);
+    eng.handle_input(KodoInput::VolumeDelta(-100), t + 0.02);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
+    assert_eq!(eng.frame().vol_level, 4); // Minimum 4 for Phone!
+
+    // Mute button ALWAYS mutes Music ONLY — NEVER Phone or Nav!
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t + 0.10);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
+    assert!(eng.frame().vol_muted);
+    assert_eq!(eng.frame().vol_level, 0);
+    let mute_acts: Vec<_> = eng.drain_actions().collect();
+    assert_eq!(
+        mute_acts,
+        vec![KodoAction::SetVolume {
+            stream: AudioStream::Music,
+            level: 24,
+            muted: true,
+        }]
+    );
+
+    // After overlay dismisses, Phone stream is STILL unmuted at level 4
+    let t2 = step_frames(&mut eng, 180, 1.0 / 60.0, t + 0.10);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
+    assert!(!eng.frame().vol_muted);
+    assert_eq!(eng.frame().vol_level, 4);
+    assert!(eng.frame().active_call_secs.is_some());
+
+    // Turning Music volume UP unmutes Music cleanly
+    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), t2);
+    eng.handle_input(KodoInput::VolumeDelta(2), t2 + 0.02);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
+    assert!(!eng.frame().vol_muted);
+    assert_eq!(eng.frame().vol_level, 26);
+}
+
+// ============================================================================
+// 7. iOS DIRECT-MANIPULATION TOUCH PARITY (RUBBER-BAND, FLICK, CATCH, TAPS)
+// ============================================================================
+
+#[test]
+fn ios_rubber_band_curve_and_home_live_swipe_inertial_flick() {
+    // Verify Apple UIScrollView formula (0.55 * |over| * dim) / (dim + 0.55 * |over|)
+    let rb = rubber_band(-1.0, 0.72);
+    let expected = -((0.55 * 1.0 * 0.72) / (0.72 + 0.55 * 1.0));
+    assert!((rb - expected).abs() < 1e-6);
+    assert!(rb.abs() < 0.72);
+
+    // 1:1 live drag + rubber-band overscroll past Stop 0 (dragging right from x=400 -> x=660)
+    let mut eng = wake_engine();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 220.0,
+        },
+        2.0,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 660.0,
+            y: 220.0,
+        },
+        2.05,
+    );
+    // raw = 0 - 260/260 = -1.0 -> rubber-banded to `expected`!
+    assert!((eng.frame().home_scroll - expected).abs() < 1e-4);
+
+    // Release bounces smoothly back to Stop 0
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 660.0,
+            y: 220.0,
+        },
+        2.06,
+    );
+    let t = step_frames(&mut eng, 45, 1.0 / 60.0, 2.06);
+    assert_eq!(eng.frame().home_idx, 0);
+    assert!(eng.frame().home_scroll.abs() < 0.02);
+
+    // Fast leftward inertial flick from Stop 0 -> projects past Stop 1 straight to Stop 2!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 600.0,
+            y: 220.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 520.0,
+            y: 220.0,
+        },
+        t + 0.016,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 400.0,
+            y: 220.0,
+        },
+        t + 0.032,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 220.0,
+        },
+        t + 0.035,
+    );
+    assert_eq!(eng.frame().home_idx, 2);
+    assert!(eng.springs.home_scroll.vel > 3.0);
+
+    // Mid-glide touch catch zeros velocity immediately!
+    let t2 = step_frames(&mut eng, 2, 1.0 / 60.0, t + 0.035);
+    assert!(eng.springs.home_scroll.vel.abs() > 0.5);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 220.0,
+        },
+        t2,
+    );
+    assert_eq!(eng.springs.home_scroll.vel, 0.0);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Cancel,
+            x: 400.0,
+            y: 220.0,
+        },
+        t2 + 0.01,
+    );
+}
+
+#[test]
+fn touch_parity_1tap_cycle_back_chevron_carplay_jump_beads_sliders_and_fm() {
+    let mut eng = wake_engine();
+
+    // 3-bead mercury tap to Stop 2 (Settings): bead 2 is at x = 366 + 2*34 = 434, y = 426
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 434.0,
+            y: 426.0,
+        },
+        2.0,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 434.0,
+            y: 426.0,
+        },
+        2.05,
+    );
+    assert_eq!(eng.frame().home_idx, 2);
+
+    // Tap center of Home to enter Settings
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 220.0,
+        },
+        2.1,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 220.0,
+        },
+        2.15,
+    );
+    assert_eq!(eng.frame().screen, Screen::Settings);
+
+    // Tap Display category on Horizon Ridge (cat 2 -> x = 88 + 2*156 = 400, y = 95)
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 95.0,
+        },
+        2.2,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 95.0,
+        },
+        2.25,
+    );
+    assert_eq!(eng.frame().set_cat_idx, 2);
+
+    // 1-tap Cycle row (Display -> Illumination at row 0, y = 184): cycles Auto(0) -> Night(1) -> Day(2)
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 500.0,
+            y: 184.0,
+        },
+        2.3,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 500.0,
+            y: 184.0,
+        },
+        2.35,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 500.0,
+            y: 184.0,
+        },
+        2.4,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 500.0,
+            y: 184.0,
+        },
+        2.45,
+    );
+    assert!(eng.frame().effective_day_mode);
+    assert!(eng.drain_actions().any(|a| a == KodoAction::SetDayMode(true)));
+
+    // Direct horizontal drag on Night Trim slider (row 1, y = 252) without tapping first!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 461.0,
+            y: 252.0,
+        },
+        2.5,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 626.0,
+            y: 252.0,
+        },
+        2.55,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 626.0,
+            y: 252.0,
+        },
+        2.58,
+    );
+    assert_eq!(eng.frame().set_zone, SettingsZone::Adjust);
+    assert!(eng.drain_actions().any(|a| a == KodoAction::SetNightTrim(2)));
+
+    // Top-left '<' back chevron (36, 34) exits straight to Home
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 36.0,
+            y: 34.0,
+        },
+        2.6,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 36.0,
+            y: 34.0,
+        },
+        2.65,
+    );
+    assert_eq!(eng.frame().screen, Screen::Home);
+
+    // Enter FM, drag along silk wave to fine-tune, then tap top-right CarPlay dot (675, 34)
+    eng.handle_input(KodoInput::GoScreen(Screen::Fm), 2.7);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 200.0,
+            y: 266.0,
+        },
+        2.75,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 420.0,
+            y: 266.0,
+        },
+        2.80,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 420.0,
+            y: 266.0,
+        },
+        2.85,
+    );
+    assert_eq!(eng.frame().fm_mode, FmMode::FineTune);
+    assert!(eng.frame().tuned_freq > 96.0);
+
+    // Tap top-right CarPlay indicator -> jumps straight to CarPlay
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 675.0,
+            y: 34.0,
+        },
+        2.9,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 675.0,
+            y: 34.0,
+        },
+        2.95,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+}
+
+#[test]
+fn zero_reallocation_in_step_and_handle_input_hot_loop() {
+    let mut eng = KodoEngine::new();
+    let act_cap = eng.actions.capacity();
+    let act_ptr = eng.actions.as_ptr();
+    let set_ptr = eng.settings.as_ptr();
+    let usb_ptr = eng.usb_tracks.as_ptr();
+
+    // Hammer handle_input + step across every mode for 600 frames (10 simulated seconds)
+    let mut t = 0.0;
+    for i in 0..600 {
+        t += 1.0 / 60.0;
+        match i % 10 {
+            0 => eng.handle_input(KodoInput::CommanderRotate(1), t),
+            1 => eng.handle_input(KodoInput::VolumeDelta(1), t),
+            2 => eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t),
+            3 => eng.handle_input(KodoInput::KeyPress(HardKey::Back), t),
+            4 => eng.handle_input(
+                KodoInput::Touch {
+                    kind: TouchEventKind::Down,
+                    x: 400.0,
+                    y: 240.0,
+                },
+                t,
+            ),
+            5 => eng.handle_input(
+                KodoInput::Touch {
+                    kind: TouchEventKind::Move,
+                    x: 340.0,
+                    y: 240.0,
+                },
+                t,
+            ),
+            6 => eng.handle_input(
+                KodoInput::Touch {
+                    kind: TouchEventKind::Up,
+                    x: 340.0,
+                    y: 240.0,
+                },
+                t,
+            ),
+            7 => eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t),
+            8 => eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t),
+            _ => eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t),
+        }
+        eng.step(1.0 / 60.0, t);
+        if i % 40 == 0 {
+            let _ = eng.drain_actions().count();
+        }
+    }
+
+    assert_eq!(eng.actions.capacity(), act_cap);
+    assert_eq!(eng.actions.as_ptr(), act_ptr);
+    assert_eq!(eng.settings.as_ptr(), set_ptr);
+    assert_eq!(eng.usb_tracks.as_ptr(), usb_ptr);
+}
+
+#[test]
+fn settings_vertical_touch_drag_rubber_band_and_inertial_flick() {
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), 2.0);
+    // Select Vehicle category (cat 1, 8 rows -> max_top = 4, max_px = 272)
+    eng.handle_input(KodoInput::CommanderRotate(1), 2.02);
+    assert_eq!(eng.frame().set_cat_idx, 1);
+
+    // Drag downward past top -> rubber-band overscroll (< 0, bounded by -220)
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 200.0,
+            y: 220.0,
+        },
+        2.10,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 200.0,
+            y: 340.0,
+        },
+        2.14,
+    );
+    let expected_rb = rubber_band(-120.0, 220.0);
+    assert!((eng.frame().set_scroll_y - expected_rb).abs() < 1e-3);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+
+    // Cancel touch bounces smoothly back to y = 0 without firing a tap
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Cancel,
+            x: 200.0,
+            y: 340.0,
+        },
+        2.15,
+    );
+    let t = step_frames(&mut eng, 50, 1.0 / 60.0, 2.15);
+    assert!(eng.frame().set_scroll_y.abs() < 1.0);
+
+    // Fast upward inertial flick scrolls past multiple rows and snaps cleanly to a valid slot
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 200.0,
+            y: 380.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 200.0,
+            y: 320.0,
+        },
+        t + 0.016,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 200.0,
+            y: 230.0,
+        },
+        t + 0.032,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 200.0,
+            y: 230.0,
+        },
+        t + 0.035,
+    );
+    assert!(eng.springs.set_scroll_y.target >= 2.0 * SET_ROW_PITCH);
+    assert!(eng.springs.set_scroll_y.vel > 300.0);
+}
+
+#[test]
+fn volume_touch_drag_usb_scrub_wrap_and_tone_presets() {
+    let mut eng = wake_engine();
+
+    // Open Volume overlay via VolumeDelta so vol_alpha rises above 0.35
+    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Nav), 2.0);
+    eng.handle_input(KodoInput::VolumeDelta(1), 2.0);
+    let t = step_frames(&mut eng, 25, 1.0 / 60.0, 2.0);
+    assert!(eng.frame().vol_alpha > 0.35);
+
+    // Touch drag along bottom edge (y >= 434) adjusts latched Nav stream and enforces min 4
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 10.0,
+            y: 455.0,
+        },
+        t,
+    );
+    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
+    assert_eq!(eng.frame().vol_level, 4);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 790.0,
+            y: 455.0,
+        },
+        t + 0.02,
+    );
+    assert_eq!(eng.frame().vol_level, 40);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 790.0,
+            y: 455.0,
+        },
+        t + 0.03,
+    );
+
+    // Switch to FM -> tap USB header tab (x=140, y=34) -> scrub wave near end -> auto-advances track
+    eng.handle_input(KodoInput::GoScreen(Screen::Fm), t + 0.05);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 140.0,
+            y: 34.0,
+        },
+        t + 0.06,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 140.0,
+            y: 34.0,
+        },
+        t + 0.08,
+    );
+    assert_eq!(eng.frame().audio_source, AudioSource::Usb);
+
+    // Scrub near track end (x = 764 -> pos = dur_s - 1.0) then step > 1.0s to wrap to track 1
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 764.0,
+            y: 266.0,
+        },
+        t + 0.10,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 764.0,
+            y: 266.0,
+        },
+        t + 0.12,
+    );
+    let _ = eng.drain_actions().count();
+    step_frames(&mut eng, 70, 1.0 / 60.0, t + 0.12);
+    assert_eq!(eng.frame().usb_idx, 1);
+    assert!(eng.drain_actions().any(|a| a == KodoAction::UsbSelectTrack(1)));
+
+    // TonePreset::Takumi converges col_a toward Takumi crimson
+    eng.handle_input(KodoInput::SetTone(TonePreset::Takumi), t + 2.0);
+    step_frames(&mut eng, 120, 1.0 / 60.0, t + 2.0);
+    assert!((eng.frame().col_a[0] - TONE_TAKUMI.col_a[0]).abs() < 0.02);
+    assert!((eng.frame().col_a[1] - TONE_TAKUMI.col_a[1]).abs() < 0.02);
+    assert!((eng.frame().col_a[2] - TONE_TAKUMI.col_a[2]).abs() < 0.02);
+}
+
+#[test]
+fn carplay_disconnect_during_reverse_restores_home_safely() {
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 2.0);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 2.05);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().prev_screen, Screen::CarPlay);
+
+    // CarPlay disconnects while reversing
+    eng.handle_input(KodoInput::CarPlayConnected(false), 2.10);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().prev_screen, Screen::Home);
+
+    // Exiting reverse lands safely on Home Stop 0 instead of dead CarPlay
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 2.20);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, 0);
+}
+
+#[test]
+fn mid_call_top_center_timer_tap_on_z2_jumps_to_carplay() {
+    let mut eng = wake_engine();
+
+    // Without active call: tapping (400, 34) on Settings or FM does NOT jump to CarPlay
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), 2.0);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 34.0,
+        },
+        2.02,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 34.0,
+        },
+        2.05,
+    );
+    assert_eq!(eng.frame().screen, Screen::Settings);
+
+    // Start active Phone call -> active_call_secs becomes Some
+    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Phone), 2.10);
+    assert_eq!(eng.frame().active_call_secs, Some(0));
+
+    // Tapping inside top-center 140x64 zone (330..=470, 0..=64) on Settings jumps straight to CarPlay
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 330.0,
+            y: 64.0,
+        },
+        2.12,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 330.0,
+            y: 64.0,
+        },
+        2.15,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    // Same on FM/USB (Z=2)
+    eng.handle_input(KodoInput::GoScreen(Screen::Fm), 2.20);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 470.0,
+            y: 0.0,
+        },
+        2.22,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 470.0,
+            y: 0.0,
+        },
+        2.25,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    // When carplay_live is false, tapping mid-call timer on FM does NOT enter CarPlay
+    eng.handle_input(KodoInput::GoScreen(Screen::Fm), 2.30);
+    eng.handle_input(KodoInput::CarPlayConnected(false), 2.32);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 34.0,
+        },
+        2.34,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 34.0,
+        },
+        2.36,
+    );
+    assert_eq!(eng.frame().screen, Screen::Fm);
+}
+
+#[test]
+fn hard_key_music_fm_usb_toggle_and_home_z2_stop_mapping() {
+    let mut eng = wake_engine();
+
+    // Music from Home enters FM; pressing Music again on FM toggles FM <-> USB
+    eng.handle_input(KodoInput::KeyPress(HardKey::Music), 2.0);
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    assert_eq!(eng.frame().audio_source, AudioSource::Fm);
+    let _ = eng.drain_actions().count();
+
+    eng.handle_input(KodoInput::KeyPress(HardKey::Music), 2.05);
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    assert_eq!(eng.frame().audio_source, AudioSource::Usb);
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::SetAudioSource(AudioSource::Usb)));
+
+    eng.handle_input(KodoInput::KeyPress(HardKey::Music), 2.10);
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    assert_eq!(eng.frame().audio_source, AudioSource::Fm);
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::SetAudioSource(AudioSource::Fm)));
+
+    // Home from Fm (Z=2) keeps matching Home stop (home_idx = 1)
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.15);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, 1);
+
+    // Home from any Home stop (stop 1) -> CarPlay when carplay_live
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.20);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    // Home from CarPlay always lands on home_idx = 0 for blurred rack-focus
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.25);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, 0);
+
+    // Home from Settings (Z=2) keeps matching Home stop (home_idx = 2)
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), 2.30);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.35);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, 2);
+
+    // Back from any Home stop (stop 2) -> CarPlay when carplay_live
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.40);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    // Music on FM when usb_tracks is empty is a no-op
+    eng.handle_input(KodoInput::GoScreen(Screen::Fm), 2.45);
+    eng.usb_tracks.clear();
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::Music), 2.50);
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    assert_eq!(eng.frame().audio_source, AudioSource::Fm);
+    assert!(eng.drain_actions().next().is_none());
+}

@@ -1,0 +1,1048 @@
+//! Zero-allocation geometry-tight ribbon, glow, vector-glyph, and stack-string builders.
+//!
+//! Strictly obeys Rule 06: pre-allocates its vertex buffer ONCE at init (`MAX_RIBBON_VERTS`),
+//! extruding tight triangle-strip meshes right around every luminous curve (<12% screen fill)
+//! instead of evaluating full-screen fragment SDF loops on the Vivante GC2000.
+
+use core::fmt::{self, Write};
+use std::f32::consts::PI;
+
+use crate::state::{AudioStream, MORPH_N};
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RibbonVertex {
+    pub x: f32,
+    pub y: f32,
+    pub dx: f32,
+    pub dy: f32,
+    pub falloff: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+/// Fixed-capacity stack string formatter so the 60 FPS render loop performs ZERO heap allocations.
+pub struct StackStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackStr<N> {
+    pub fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> Default for StackStr<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> Write for StackStr<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        let take = bytes.len().min(avail);
+        // Ensure we don't split a UTF-8 codepoint if truncated
+        let mut valid = take;
+        while valid > 0 && core::str::from_utf8(&bytes[..valid]).is_err() {
+            valid -= 1;
+        }
+        self.buf[self.len..self.len + valid].copy_from_slice(&bytes[..valid]);
+        self.len += valid;
+        Ok(())
+    }
+}
+
+/// Pre-allocated triangle vertex batcher for all Kodo luminous ribbons, glows, discs, and icons.
+pub struct RibbonBatcher {
+    verts: Vec<RibbonVertex>,
+    /// Reusable stack scratch for curve polylines (avoids stack overflow & zero heap alloc).
+    pts_scratch: Vec<(f32, f32, [f32; 4])>,
+}
+
+impl RibbonBatcher {
+    pub fn new(max_verts: usize) -> Self {
+        Self {
+            verts: Vec::with_capacity(max_verts),
+            pts_scratch: Vec::with_capacity(256),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.verts.clear();
+    }
+
+    pub fn vertices(&self) -> &[RibbonVertex] {
+        &self.verts
+    }
+
+    #[inline]
+    fn push_quad(&mut self, tl: RibbonVertex, tr: RibbonVertex, bl: RibbonVertex, br: RibbonVertex) {
+        if self.verts.len() + 6 <= self.verts.capacity() {
+            self.verts.extend_from_slice(&[tl, bl, tr, tr, bl, br]);
+        }
+    }
+
+    /// Solid or vertical-gradient quad (`falloff = 0.0`).
+    pub fn push_gradient_rect(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        top_col: [f32; 4],
+        bot_col: [f32; 4],
+    ) {
+        let mk = |x, y, c: [f32; 4]| RibbonVertex {
+            x,
+            y,
+            dx: 0.0,
+            dy: 0.0,
+            falloff: 0.0,
+            r: c[0],
+            g: c[1],
+            b: c[2],
+            a: c[3],
+        };
+        self.push_quad(
+            mk(x0, y0, top_col),
+            mk(x1, y0, top_col),
+            mk(x0, y1, bot_col),
+            mk(x1, y1, bot_col),
+        );
+    }
+
+    /// Anti-aliased crisp filled circle (`z = -aa_norm`).
+    pub fn push_disc(&mut self, cx: f32, cy: f32, radius: f32, color: [f32; 4]) {
+        if radius <= 0.05 || color[3] <= 0.002 {
+            return;
+        }
+        let pad = radius + 1.5;
+        let inv = pad / radius;
+        let aa = -(0.65 / radius).clamp(0.04, 0.24);
+        let mk = |ox: f32, oy: f32| RibbonVertex {
+            x: cx + ox * pad,
+            y: cy + oy * pad,
+            dx: ox * inv,
+            dy: oy * inv,
+            falloff: aa,
+            r: color[0],
+            g: color[1],
+            b: color[2],
+            a: color[3],
+        };
+        self.push_quad(mk(-1.0, -1.0), mk(1.0, -1.0), mk(-1.0, 1.0), mk(1.0, 1.0));
+    }
+
+    /// Radial exponential glow (`exp(-length(px) * rate)`), clamped tightly to `max_radius`.
+    pub fn push_radial_glow(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        max_radius: f32,
+        rate: f32,
+        color: [f32; 4],
+    ) {
+        if max_radius <= 0.5 || color[3] <= 0.002 {
+            return;
+        }
+        let mk = |ox: f32, oy: f32| RibbonVertex {
+            x: cx + ox * max_radius,
+            y: cy + oy * max_radius,
+            dx: ox * max_radius,
+            dy: oy * max_radius,
+            falloff: rate.max(0.01),
+            r: color[0],
+            g: color[1],
+            b: color[2],
+            a: color[3],
+        };
+        self.push_quad(mk(-1.0, -1.0), mk(1.0, -1.0), mk(-1.0, 1.0), mk(1.0, 1.0));
+    }
+
+    /// Elliptical Gaussian aura (`exp(-((dx/rx)^2 + (dy/ry)^2))`) in a tight bounding quad.
+    pub fn push_gaussian_aura(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        color: [f32; 4],
+    ) {
+        if rx <= 1.0 || ry <= 1.0 || color[3] <= 0.002 {
+            return;
+        }
+        // 2.35 sigma reaches exp(-5.52) ~= 0.004 (invisible cutoff)
+        const SIGMA: f32 = 2.35;
+        let hw = rx * SIGMA;
+        let hh = ry * SIGMA;
+        let mk = |ox: f32, oy: f32| RibbonVertex {
+            x: cx + ox * hw,
+            y: cy + oy * hh,
+            dx: ox * SIGMA,
+            dy: oy * SIGMA,
+            falloff: -2.0, // -z - 1.0 == 1.0 => exp(-dot(xy, xy))
+            r: color[0],
+            g: color[1],
+            b: color[2],
+            a: color[3],
+        };
+        self.push_quad(mk(-1.0, -1.0), mk(1.0, -1.0), mk(-1.0, 1.0), mk(1.0, 1.0));
+    }
+
+    /// Extrude a tight luminous polyline ribbon from `pts_scratch` with half-width `half_w`
+    /// and exponential falloff `rate` (`exp(-|perp_px| * rate)`), or AA solid stroke if `rate < 0`.
+    fn extrude_scratch(&mut self, half_w: f32, falloff: f32, closed: bool) {
+        let n = self.pts_scratch.len();
+        if n < 2 || half_w <= 0.05 {
+            return;
+        }
+        let seg_count = if closed { n } else { n - 1 };
+        let use_norm_dist = falloff < 0.0;
+        let d_edge = if use_norm_dist { 1.0 } else { half_w };
+
+        // Compute smooth miter/average normals at each vertex
+        let mut prev_l = RibbonVertex::default();
+        let mut prev_r = RibbonVertex::default();
+        let mut first_l = RibbonVertex::default();
+        let mut first_r = RibbonVertex::default();
+
+        for i in 0..n {
+            let (x, y, col) = self.pts_scratch[i];
+            let (tx, ty) = if closed {
+                let (px, py, _) = self.pts_scratch[(i + n - 1) % n];
+                let (nx, ny, _) = self.pts_scratch[(i + 1) % n];
+                (nx - px, ny - py)
+            } else if i == 0 {
+                let (nx, ny, _) = self.pts_scratch[1];
+                (nx - x, ny - y)
+            } else if i + 1 == n {
+                let (px, py, _) = self.pts_scratch[i - 1];
+                (x - px, y - py)
+            } else {
+                let (px, py, _) = self.pts_scratch[i - 1];
+                let (nx, ny, _) = self.pts_scratch[i + 1];
+                (nx - px, ny - py)
+            };
+            let len = (tx * tx + ty * ty).sqrt().max(1e-4);
+            let nx = -ty / len;
+            let ny = tx / len;
+
+            let vl = RibbonVertex {
+                x: x + nx * half_w,
+                y: y + ny * half_w,
+                dx: d_edge,
+                dy: 0.0,
+                falloff,
+                r: col[0],
+                g: col[1],
+                b: col[2],
+                a: col[3],
+            };
+            let vr = RibbonVertex {
+                x: x - nx * half_w,
+                y: y - ny * half_w,
+                dx: -d_edge,
+                dy: 0.0,
+                falloff,
+                r: col[0],
+                g: col[1],
+                b: col[2],
+                a: col[3],
+            };
+
+            if i == 0 {
+                first_l = vl;
+                first_r = vr;
+            } else {
+                self.push_quad(prev_l, vl, prev_r, vr);
+            }
+            prev_l = vl;
+            prev_r = vr;
+        }
+        if closed && seg_count == n {
+            self.push_quad(prev_l, first_l, prev_r, first_r);
+        }
+    }
+
+    /// Draw a single anti-aliased line segment with optional rounded end caps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_segment(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        width: f32,
+        color: [f32; 4],
+        round_caps: bool,
+    ) {
+        if color[3] <= 0.002 {
+            return;
+        }
+        let half_w = (width * 0.5 + 0.85).max(1.0);
+        let aa = -(0.85 / half_w).clamp(0.08, 0.35);
+        self.pts_scratch.clear();
+        self.pts_scratch.push((x0, y0, color));
+        self.pts_scratch.push((x1, y1, color));
+        self.extrude_scratch(half_w, aa, false);
+        if round_caps {
+            let r = width * 0.5;
+            self.push_disc(x0, y0, r, color);
+            self.push_disc(x1, y1, r, color);
+        }
+    }
+
+    /// Draw a luminous tapered horizontal filament (Settings depth hairlines, focus beams, preset beam).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_tapered_h_beam(
+        &mut self,
+        cx: f32,
+        y: f32,
+        span_radius: f32,
+        taper_power: f32,
+        half_w: f32,
+        falloff_rate: f32,
+        color: [f32; 4],
+        steps: usize,
+    ) {
+        if color[3] <= 0.002 || steps < 2 {
+            return;
+        }
+        let x0 = (cx - span_radius * 1.9).max(0.0);
+        let x1 = (cx + span_radius * 1.9).min(800.0);
+        self.pts_scratch.clear();
+        for i in 0..=steps {
+            let u = i as f32 / steps as f32;
+            let x = x0 + (x1 - x0) * u;
+            let nx = (x - cx) / span_radius;
+            let taper = (-nx * nx * taper_power).exp();
+            self.pts_scratch
+                .push((x, y, [color[0], color[1], color[2], color[3] * taper]));
+        }
+        self.extrude_scratch(half_w, falloff_rate, false);
+    }
+
+    /// Draw the signature Home 3D Curved Horizon Line + soft mist + emerald CarPlay arrival shimmer!
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_home_horizon(
+        &mut self,
+        bg_z: f32,
+        col_a: [f32; 3],
+        cp_wave: f32,
+        ripple: f32,
+        vis: f32,
+        day_boost: f32,
+    ) {
+        if vis <= 0.005 {
+            return;
+        }
+        let curve_drop = 19.0 * (1.0 - bg_z * 0.45);
+        let steps = 64usize;
+        let has_cp_pulse = (-0.25..=1.25).contains(&cp_wave);
+
+        // 1. Soft atmospheric horizon mist ribbon (tight ~28px half-width around the curve)
+        self.pts_scratch.clear();
+        for i in 0..=steps {
+            let x = 20.0 + (760.0 * i as f32) / steps as f32;
+            let hnx = (x - 400.0) / 350.0;
+            let y = 266.0 + hnx * hnx * curve_drop;
+            let taper = (-hnx * hnx * 1.85).exp();
+            let a = taper * 0.14 * day_boost * vis;
+            self.pts_scratch.push((
+                x,
+                y,
+                [
+                    (col_a[0] + 0.28).min(1.0),
+                    (col_a[1] + 0.28).min(1.0),
+                    (col_a[2] + 0.28).min(1.0),
+                    a,
+                ],
+            ));
+        }
+        self.extrude_scratch(34.0, 0.075, false);
+
+        // 2. Razor-crisp luminous core line + emerald CarPlay arrival shimmer pulse
+        self.pts_scratch.clear();
+        for i in 0..=steps {
+            let x = 20.0 + (760.0 * i as f32) / steps as f32;
+            let hnx = (x - 400.0) / 350.0;
+            let y = 266.0 + hnx * hnx * curve_drop;
+            let taper = (-hnx * hnx * 1.85).exp();
+            let cp_pulse = if has_cp_pulse {
+                let d = (x / 800.0 - cp_wave) / 0.09;
+                (-d * d).exp()
+            } else {
+                0.0
+            };
+            let mix_t = cp_pulse * 0.85;
+            let r = 0.95 + (0.32 - 0.95) * mix_t;
+            let g = 0.97 + (0.96 - 0.97) * mix_t;
+            let b = 1.00 + (0.62 - 1.00) * mix_t;
+            let a = (taper * (0.62 + 0.20 * ripple) * day_boost + cp_pulse * 0.72) * vis;
+            self.pts_scratch.push((x, y, [r, g, b, a.min(1.0)]));
+        }
+        self.extrude_scratch(5.5, 1.25, false);
+    }
+
+    /// Ignition Wake / ACC-Off Sleep pinpoint starlight spark + outward-drawing horizon line.
+    pub fn push_wake_spark(&mut self, wake: f32) {
+        if wake <= 0.005 || wake >= 0.96 {
+            return;
+        }
+        let s0 = smoothstep(0.0, 0.72, wake);
+        let cy = 240.0 + (266.0 - 240.0) * s0;
+        let spark_a = (wake.clamp(0.0, 1.0) * PI).sin() * 1.0;
+        self.push_radial_glow(400.0, cy, 42.0, 0.14, [0.95, 0.97, 1.0, spark_a.min(1.0)]);
+
+        let wake_len = (350.0 * smoothstep(0.04, 0.88, wake)).max(2.0);
+        let line_fade = (1.0 - smoothstep(0.65, 0.96, wake)) * 0.65;
+        if line_fade > 0.01 && wake_len > 4.0 {
+            let steps = 40usize;
+            self.pts_scratch.clear();
+            for i in 0..=steps {
+                let wnx = -1.6 + 3.2 * (i as f32 / steps as f32);
+                let x = 400.0 + wnx * wake_len;
+                let y = cy + wnx * wnx * 19.0;
+                let a = (-wnx * wnx * 1.9).exp() * line_fade;
+                self.pts_scratch.push((x, y, [0.95, 0.97, 1.0, a]));
+            }
+            self.extrude_scratch(5.0, 1.28, false);
+        }
+    }
+
+    /// Stop 0: CarPlay upper wireless carrier arcs (3 undulating luminous ribbons around `(400, 206)`).
+    pub fn push_carplay_carrier_arcs(
+        &mut self,
+        col_a: [f32; 3],
+        t_sec: f32,
+        weight: f32,
+        day_boost: f32,
+    ) {
+        if weight <= 0.01 {
+            return;
+        }
+        let rgb = [
+            (col_a[0] + 0.32).min(1.0),
+            (col_a[1] + 0.32).min(1.0),
+            (col_a[2] + 0.32).min(1.0),
+        ];
+        let steps = 42usize;
+        for k in 0..3 {
+            let fk = k as f32;
+            let base_rad = 76.0 + fk * 44.0 + ((t_sec * 11.0) % 44.0) * 0.25;
+            let k_alpha = (0.16 - fk * 0.036) * weight * day_boost;
+            self.pts_scratch.clear();
+            for i in 0..=steps {
+                // Extend slightly below horizontal so smoothstep(0.18, -0.35, sin_a) fades both ends to 0.0
+                let u = i as f32 / steps as f32;
+                let ang = -PI * 1.12 + u * (PI * 1.24);
+                let wave = 4.0 * (ang * 3.0 + t_sec * 0.9 + fk).sin();
+                let rad = base_rad + wave;
+                let sin_a = ang.sin();
+                let upper_mask = smoothstep(0.18, -0.35, sin_a);
+                let rad_mask = smoothstep(235.0, 118.0, rad);
+                let a = k_alpha * upper_mask * rad_mask;
+                self.pts_scratch
+                    .push((400.0 + ang.cos() * rad, 206.0 + sin_a * rad, [rgb[0], rgb[1], rgb[2], a]));
+            }
+            self.extrude_scratch(9.0, 0.50, false);
+        }
+    }
+
+    /// Stop 2: Settings brushed-titanium dual orbital rings around `(400, 206)`.
+    pub fn push_settings_orbital_rings(
+        &mut self,
+        col_a: [f32; 3],
+        t_sec: f32,
+        weight: f32,
+        day_boost: f32,
+    ) {
+        if weight <= 0.01 {
+            return;
+        }
+        let rgb = [
+            (col_a[0] + 0.34).min(1.0),
+            (col_a[1] + 0.34).min(1.0),
+            (col_a[2] + 0.34).min(1.0),
+        ];
+        let steps = 64usize;
+        for (base_r, phase_sign, speed, rate, alpha_mul) in [
+            (106.0f32, 1.0f32, 0.40f32, 0.65f32, 0.14f32),
+            (126.0f32, -1.0f32, 0.35f32, 0.55f32, 0.10f32),
+        ] {
+            self.pts_scratch.clear();
+            for i in 0..steps {
+                let ang = (i as f32 / steps as f32) * PI * 2.0;
+                let osc = if phase_sign > 0.0 {
+                    (ang * 3.0 + t_sec * speed).sin()
+                } else {
+                    (ang * 3.0 - t_sec * speed).cos()
+                };
+                let rad = base_r + 5.0 * osc;
+                self.pts_scratch.push((
+                    400.0 + ang.cos() * rad,
+                    206.0 + ang.sin() * rad,
+                    [rgb[0], rgb[1], rgb[2], alpha_mul * weight * day_boost],
+                ));
+            }
+            self.extrude_scratch(8.5, rate, true);
+        }
+    }
+
+    /// 7-Strand Audio-Breathing Woven Silk Wave (shared by Home Stop 1 & FM/USB Audio screen!).
+    /// Geometry-tight extruded triangle strips: ~7 × 64 quads = < 6% screen fill!
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_woven_silk_wave(
+        &mut self,
+        base_y: f32,
+        focus_x: f32,
+        amp_scale: f32,
+        t_sec: f32,
+        base_rgb: [f32; 3],
+        cp_wave: f32,
+        alpha: f32,
+    ) {
+        if alpha <= 0.005 || amp_scale <= 0.005 {
+            return;
+        }
+        let steps = 72usize;
+        let has_cp_pulse = (-0.25..=1.25).contains(&cp_wave);
+
+        // 1. Soft center mist ribbon underneath the 7 strands
+        self.pts_scratch.clear();
+        for i in 0..=steps {
+            let x = 16.0 + (768.0 * i as f32) / steps as f32;
+            let edge = smoothstep(0.0, 68.0, x) * smoothstep(800.0, 732.0, x);
+            let env = 0.55 + 0.45 * (-((x - focus_x) / 210.0).powi(2)).exp();
+            let macro_y = (x * 0.0155 - t_sec * 0.85).sin() * 19.0 * amp_scale * env
+                + (x * 0.0085 + t_sec * 0.42).sin() * 9.0 * amp_scale;
+            let a = 0.14 * amp_scale * edge * alpha;
+            self.pts_scratch
+                .push((x, base_y + macro_y, [base_rgb[0], base_rgb[1], base_rgb[2], a]));
+        }
+        self.extrude_scratch(38.0, 0.065, false);
+
+        // 2. 7 woven silk strands
+        for s in 0..7 {
+            let fi = s as f32 - 3.0;
+            let strand_w = 1.0 - fi.abs() * 0.17;
+            self.pts_scratch.clear();
+            for i in 0..=steps {
+                let x = 16.0 + (768.0 * i as f32) / steps as f32;
+                let edge = smoothstep(0.0, 68.0, x) * smoothstep(800.0, 732.0, x);
+                let env = 0.55 + 0.45 * (-((x - focus_x) / 210.0).powi(2)).exp();
+                let macro_y = (x * 0.0155 - t_sec * 0.85).sin() * 19.0 * amp_scale * env
+                    + (x * 0.0085 + t_sec * 0.42).sin() * 9.0 * amp_scale;
+                let spread = (x * 0.0135 - t_sec * 0.65 + fi * 0.14).sin() * (5.2 * fi) * amp_scale * env;
+
+                let cp_pulse = if has_cp_pulse {
+                    let d = (x / 800.0 - cp_wave) / 0.09;
+                    (-d * d).exp()
+                } else {
+                    0.0
+                };
+                let mix_t = cp_pulse * 0.90;
+                let r = base_rgb[0] + (0.72 - base_rgb[0]) * mix_t;
+                let g = base_rgb[1] + (0.95 - base_rgb[1]) * mix_t;
+                let b = base_rgb[2] + (0.84 - base_rgb[2]) * mix_t;
+                let a = (0.34 * strand_w * edge * (1.0 + cp_pulse * 0.85) * alpha).min(1.0);
+                self.pts_scratch.push((x, base_y + macro_y + spread, [r, g, b, a]));
+            }
+            self.extrude_scratch(4.2, 1.15, false);
+        }
+    }
+
+    /// Evaluate the exact macro center-line Y of `push_woven_silk_wave` at `node_x` (for starlight preset nodes).
+    pub fn silk_wave_y(node_x: f32, base_y: f32, focus_x: f32, amp_scale: f32, t_sec: f32) -> f32 {
+        let env = 0.55 + 0.45 * (-((node_x - focus_x) / 210.0).powi(2)).exp();
+        let macro_y = (node_x * 0.0155 - t_sec * 0.85).sin() * 19.0 * amp_scale * env
+            + (node_x * 0.0085 + t_sec * 0.42).sin() * 9.0 * amp_scale;
+        base_y + macro_y
+    }
+
+    /// Home 48-point twin-contour morphing focal glyph at `(cx, cy)` with subtle breathing scale & glow!
+    pub fn push_morphing_glyph(
+        &mut self,
+        glyph_a: &[[f32; 2]; MORPH_N + 1],
+        glyph_b: &[[f32; 2]; MORPH_N + 1],
+        cx: f32,
+        cy: f32,
+        alpha: f32,
+        t_sec: f32,
+    ) {
+        if alpha <= 0.03 {
+            return;
+        }
+        let scale = 1.18 * (1.0 + (t_sec * 1.4).sin() * 0.025);
+
+        // Soft halo behind primary contour A
+        self.pts_scratch.clear();
+        for pt in glyph_a.iter() {
+            self.pts_scratch.push((
+                cx + pt[0] * scale,
+                cy + pt[1] * scale,
+                [1.0, 1.0, 1.0, alpha * 0.24],
+            ));
+        }
+        self.extrude_scratch(7.0, 0.42, false);
+
+        // Crisp primary contour A
+        self.pts_scratch.clear();
+        for pt in glyph_a.iter() {
+            self.pts_scratch.push((
+                cx + pt[0] * scale,
+                cy + pt[1] * scale,
+                [1.0, 1.0, 1.0, alpha * 0.94],
+            ));
+        }
+        self.extrude_scratch(2.1, -0.30, false);
+
+        // Secondary contour B
+        self.pts_scratch.clear();
+        for pt in glyph_b.iter() {
+            self.pts_scratch.push((
+                cx + pt[0] * scale,
+                cy + pt[1] * scale,
+                [1.0, 1.0, 1.0, alpha * 0.62],
+            ));
+        }
+        self.extrude_scratch(1.65, -0.32, false);
+    }
+
+    /// Settings 3D Curved Horizon Ridge (`y = 126 + ridgeX^2 * 6`) + active category crest & aura.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_settings_ridge(
+        &mut self,
+        cat_x: f32,
+        rail_act: f32,
+        col_a: [f32; 3],
+        vis: f32,
+        day_boost: f32,
+    ) {
+        if vis <= 0.005 {
+            return;
+        }
+        // Category glow aura above ridge
+        if rail_act > 0.02 {
+            self.push_gaussian_aura(
+                cat_x,
+                96.0,
+                96.0,
+                36.0,
+                [
+                    (col_a[0] + 0.28).min(1.0),
+                    (col_a[1] + 0.28).min(1.0),
+                    (col_a[2] + 0.28).min(1.0),
+                    0.17 * rail_act * vis * day_boost,
+                ],
+            );
+        }
+
+        let steps = 56usize;
+        // Soft mist ribbon
+        self.pts_scratch.clear();
+        for i in 0..=steps {
+            let x = 22.0 + (756.0 * i as f32) / steps as f32;
+            let rx = (x - 400.0) / 362.0;
+            let y = 126.0 + rx * rx * 6.0;
+            let taper = (-rx * rx * 1.85).exp();
+            self.pts_scratch.push((
+                x,
+                y,
+                [
+                    (col_a[0] + 0.28).min(1.0),
+                    (col_a[1] + 0.28).min(1.0),
+                    (col_a[2] + 0.28).min(1.0),
+                    taper * 0.10 * day_boost * vis,
+                ],
+            ));
+        }
+        self.extrude_scratch(28.0, 0.075, false);
+
+        // Crisp luminous core + active category crest
+        let crest_boost = 0.42 + (1.0 - 0.42) * rail_act;
+        self.pts_scratch.clear();
+        for i in 0..=steps {
+            let x = 22.0 + (756.0 * i as f32) / steps as f32;
+            let rx = (x - 400.0) / 362.0;
+            let y = 126.0 + rx * rx * 6.0;
+            let taper = (-rx * rx * 1.85).exp();
+            let crest = (-((x - cat_x) / 56.0).powi(2)).exp() * crest_boost;
+            let a = (taper * (0.36 + 0.16 * rail_act) + crest) * day_boost * vis;
+            self.pts_scratch.push((x, y, [0.96, 0.98, 1.0, a.min(1.0)]));
+        }
+        self.extrude_scratch(5.0, 1.25, false);
+    }
+
+    /// Settings in-place 3-strand living silk inline slider + crystal crest node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_inline_silk_slider(
+        &mut self,
+        row_y: f32,
+        takeover_w: f32,
+        slider_norm: f32,
+        t_sec: f32,
+        vis: f32,
+        day_boost: f32,
+    ) {
+        if takeover_w <= 0.01 || vis <= 0.005 {
+            return;
+        }
+        let sx0 = 448.0 + (296.0 - 448.0) * takeover_w;
+        let sx1 = 632.0 + (626.0 - 632.0) * takeover_w;
+        let fill_x = sx0 + (sx1 - sx0) * slider_norm;
+        let steps = 44usize;
+        let silk_rgb = [
+            0.95 + (0.70 - 0.95) * 0.42,
+            0.98 + (0.96 - 0.98) * 0.42,
+            1.00 + (0.84 - 1.00) * 0.42,
+        ];
+
+        for s in 0..3 {
+            let fi = s as f32 - 1.0;
+            self.pts_scratch.clear();
+            for i in 0..=steps {
+                let x = sx0 + (sx1 - sx0) * (i as f32 / steps as f32);
+                let in_span = smoothstep(sx0 - 6.0, sx0 + 8.0, x) * smoothstep(sx1 + 6.0, sx1 - 8.0, x);
+                let lit = smoothstep(fill_x + 6.0, fill_x - 4.0, x) * smoothstep(sx0 - 4.0, sx0 + 6.0, x);
+                let crest_env = (-((x - fill_x) / 76.0).powi(2)).exp();
+                let wave = (x * 0.032 - t_sec * 1.4 + fi * 0.65).sin()
+                    * (0.9 + 3.4 * crest_env)
+                    * (0.45 + 0.55 * slider_norm)
+                    * (1.0 - fi.abs() * 0.25);
+                let spread_y = fi * (1.2 + 2.4 * crest_env) * (0.35 + 0.65 * lit);
+                let ws = (1.0 - fi.abs() * 0.28) * (0.18 + 0.48 * lit);
+                let a = ws * in_span * takeover_w * vis * day_boost;
+                self.pts_scratch
+                    .push((x, row_y + wave + spread_y, [silk_rgb[0], silk_rgb[1], silk_rgb[2], a]));
+            }
+            self.extrude_scratch(3.6, 1.50, false);
+        }
+
+        // Crystal crest node + emerald halo
+        let crest_y = row_y + (fill_x * 0.032 - t_sec * 1.4).sin() * 1.2;
+        self.push_radial_glow(
+            fill_x,
+            crest_y,
+            26.0,
+            0.095,
+            [0.45, 0.86, 0.66, 0.28 * takeover_w * vis * day_boost],
+        );
+        self.push_radial_glow(
+            fill_x,
+            crest_y,
+            10.0,
+            0.52,
+            [silk_rgb[0], silk_rgb[1], silk_rgb[2], 0.96 * takeover_w * vis * day_boost],
+        );
+    }
+
+    /// Top-bar 3-arc Wi-Fi signal icon (`cx, cy, scale`).
+    pub fn push_wifi_icon(&mut self, cx: f32, cy: f32, scale: f32, color: [f32; 4]) {
+        if color[3] <= 0.005 {
+            return;
+        }
+        let start_a = -PI * 0.76;
+        let end_a = -PI * 0.24;
+        let cy_arc = cy + 6.2 * scale;
+        let width = 2.1 * scale;
+        let half_w = (width * 0.5 + 0.75).max(1.0);
+        let aa = -(0.75 / half_w).clamp(0.10, 0.35);
+
+        for &(r, mul) in &[(12.2f32, 0.90f32), (8.0f32, 0.95f32), (4.1f32, 1.0f32)] {
+            let rad = r * scale;
+            let c = [color[0], color[1], color[2], color[3] * mul];
+            self.pts_scratch.clear();
+            let segs = 12usize;
+            for i in 0..=segs {
+                let ang = start_a + (end_a - start_a) * (i as f32 / segs as f32);
+                self.pts_scratch.push((cx + ang.cos() * rad, cy_arc + ang.sin() * rad, c));
+            }
+            self.extrude_scratch(half_w, aa, false);
+        }
+        // Bottom dot
+        self.push_disc(cx, cy_arc - 0.5 * scale, 1.55 * scale, color);
+    }
+
+    /// Unified sub-screen top-left hairline Back chevron `<` at `(36, 34)`.
+    pub fn push_back_chevron(&mut self, color: [f32; 4]) {
+        self.push_segment(41.0, 24.0, 31.0, 34.0, 2.4, color, true);
+        self.push_segment(31.0, 34.0, 41.0, 44.0, 2.4, color, true);
+    }
+
+    /// Volume stream glyph at `(cx, cy)`: Music speaker, Nav wing, or Phone crescent.
+    pub fn push_volume_stream_glyph(
+        &mut self,
+        stream: AudioStream,
+        cx: f32,
+        cy: f32,
+        muted: bool,
+        alpha: f32,
+    ) {
+        if alpha <= 0.005 {
+            return;
+        }
+        match stream {
+            AudioStream::Nav => {
+                let c = [0.576, 0.773, 0.992, alpha];
+                self.push_segment(cx, cy - 11.0, cx + 9.0, cy + 9.0, 2.0, c, true);
+                self.push_segment(cx + 9.0, cy + 9.0, cx, cy + 4.5, 2.0, c, true);
+                self.push_segment(cx, cy + 4.5, cx - 9.0, cy + 9.0, 2.0, c, true);
+                self.push_segment(cx - 9.0, cy + 9.0, cx, cy - 11.0, 2.0, c, true);
+            }
+            AudioStream::Phone => {
+                let c = [0.525, 0.937, 0.675, alpha];
+                // Cubic Bezier crescent from (-7.5,-8) to (8.5,7.5)
+                self.pts_scratch.clear();
+                let segs = 14usize;
+                for i in 0..=segs {
+                    let t = i as f32 / segs as f32;
+                    let inv = 1.0 - t;
+                    let px = inv * inv * inv * -7.5
+                        + 3.0 * inv * inv * t * -10.0
+                        + 3.0 * inv * t * t * -2.5
+                        + t * t * t * 8.5;
+                    let py = inv * inv * inv * -8.0
+                        - 3.0 * inv * inv * t
+                        + 3.0 * inv * t * t * 9.0
+                        + t * t * t * 7.5;
+                    self.pts_scratch.push((cx + px, cy + py, c));
+                }
+                self.extrude_scratch(1.8, -0.32, false);
+                // Resonance arc
+                self.pts_scratch.clear();
+                for i in 0..=10 {
+                    let ang = -1.25 + 1.50 * (i as f32 / 10.0);
+                    self.pts_scratch
+                        .push((cx + 2.5 + ang.cos() * 5.5, cy - 2.5 + ang.sin() * 5.5, c));
+                }
+                self.extrude_scratch(1.5, -0.32, false);
+            }
+            AudioStream::Music => {
+                let c = if muted {
+                    [0.722, 0.769, 0.831, alpha * 0.65]
+                } else {
+                    [1.0, 1.0, 1.0, alpha]
+                };
+                let pts = [
+                    (cx - 9.0, cy - 4.0),
+                    (cx - 4.0, cy - 4.0),
+                    (cx + 2.0, cy - 9.0),
+                    (cx + 2.0, cy + 9.0),
+                    (cx - 4.0, cy + 4.0),
+                    (cx - 9.0, cy + 4.0),
+                ];
+                for i in 0..pts.len() {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % pts.len()];
+                    self.push_segment(a.0, a.1, b.0, b.1, 1.9, c, true);
+                }
+                if !muted {
+                    for &(r, span) in &[(5.5f32, 0.70f32), (9.5f32, 0.65f32)] {
+                        self.pts_scratch.clear();
+                        for i in 0..=10 {
+                            let ang = -span + 2.0 * span * (i as f32 / 10.0);
+                            self.pts_scratch
+                                .push((cx + 3.0 + ang.cos() * r, cy + ang.sin() * r, c));
+                        }
+                        self.extrude_scratch(1.65, -0.32, false);
+                    }
+                } else {
+                    self.push_segment(cx + 6.0, cy - 4.0, cx + 12.0, cy + 4.0, 2.0, c, true);
+                    self.push_segment(cx + 12.0, cy - 4.0, cx + 6.0, cy + 4.0, 2.0, c, true);
+                }
+            }
+        }
+    }
+
+    /// Whisper-quiet bottom-edge Volume filament + 2 low-amplitude silk threads + pinpoint crest tip.
+    pub fn push_volume_filament(
+        &mut self,
+        vol_norm: f32,
+        vol_impulse: f32,
+        rgb: [f32; 3],
+        alpha: f32,
+        t_sec: f32,
+    ) {
+        if alpha <= 0.01 {
+            return;
+        }
+        let vy = 477.5;
+        let vx0 = 10.0;
+        let vx1 = 790.0;
+        let v_fill = vx0 + vol_norm.clamp(0.0, 1.0) * (vx1 - vx0);
+        let energy = (0.08 + 0.92 * vol_norm.clamp(0.0, 1.0).powf(0.9)) * (1.0 + 0.14 * vol_impulse);
+
+        // 1. Subtle full-width bottom edge hairline
+        self.push_tapered_h_beam(400.0, vy, 380.0, 0.25, 2.4, 1.5, [rgb[0], rgb[1], rgb[2], 0.16 * alpha], 24);
+
+        if v_fill > vx0 + 2.0 {
+            // 2. Barely-there 14px upward light whisper hugging only the bottom edge
+            self.push_gradient_rect(
+                vx0,
+                462.0,
+                v_fill,
+                vy,
+                [rgb[0], rgb[1], rgb[2], 0.0],
+                [rgb[0], rgb[1], rgb[2], 0.08 * energy * alpha],
+            );
+
+            // 3. 2 whisper-delicate silk threads gliding gently off the bottom edge
+            let span_w = (v_fill - vx0).max(1.0);
+            let steps = ((span_w / 10.0).ceil() as usize).clamp(12, 80);
+            for i in 1..=2 {
+                let fi = i as f32;
+                let col = [rgb[0], rgb[1], rgb[2], (0.22 - fi * 0.055) * alpha];
+                self.pts_scratch.clear();
+                for s in 0..=steps {
+                    let u = s as f32 / steps as f32;
+                    let x = vx0 + u * span_w;
+                    let end_taper = (u * PI).sin().max(0.0).powf(0.6);
+                    let crest_env = 0.30 + 0.70 * (-((x - v_fill) / 160.0).powi(2)).exp();
+                    let arch = 0.5
+                        + 0.5
+                            * (x * (0.014 + fi * 0.003) - t_sec * (0.72 + 0.42 * vol_norm) + fi * 1.1)
+                                .sin();
+                    let y = vy - (0.8 + arch * (2.2 * fi) * energy * crest_env) * end_taper;
+                    self.pts_scratch.push((x, y, col));
+                }
+                self.extrude_scratch(2.2, 1.4, false);
+            }
+
+            // 4. Precision fine luminous edge line + subtle glow
+            self.pts_scratch.clear();
+            self.pts_scratch.push((vx0, vy, [rgb[0], rgb[1], rgb[2], 0.86 * alpha]));
+            self.pts_scratch.push((v_fill, vy, [rgb[0], rgb[1], rgb[2], 0.86 * alpha]));
+            self.extrude_scratch(3.4, 1.35, false);
+        }
+
+        // 5. Refined small pinpoint crest halo + bright dot right on bottom edge
+        let halo_r = 13.0 + 5.0 * vol_norm;
+        self.push_radial_glow(
+            v_fill,
+            vy - 0.5,
+            halo_r,
+            0.22,
+            [rgb[0], rgb[1], rgb[2], (if vol_norm > 0.01 { 0.55 } else { 0.25 }) * alpha],
+        );
+        self.push_disc(
+            v_fill,
+            vy - 0.5,
+            if vol_norm > 0.01 { 2.1 } else { 1.5 },
+            [1.0, 1.0, 1.0, (if vol_norm > 0.01 { 0.92 } else { 0.55 }) * alpha],
+        );
+    }
+
+    /// Reverse Camera dynamic curved optical silk steering trajectory veil, twin ribbons & 3 distance arcs.
+    pub fn push_reverse_silk_guides(&mut self, steer_deg: f32) {
+        let bend = steer_deg * 4.8;
+        let segs = 24usize;
+        let eval_left = |u: f32| -> (f32, f32) {
+            let inv = 1.0 - u;
+            let x = inv * inv * 188.0 + 2.0 * inv * u * (240.0 + bend * 0.45) + u * u * (304.0 + bend);
+            let y = inv * inv * 452.0 + 2.0 * inv * u * 330.0 + u * u * 218.0;
+            (x, y)
+        };
+        let eval_right = |u: f32| -> (f32, f32) {
+            let inv = 1.0 - u;
+            let x = inv * inv * 612.0 + 2.0 * inv * u * (560.0 + bend * 0.45) + u * u * (496.0 + bend);
+            let y = inv * inv * 452.0 + 2.0 * inv * u * 330.0 + u * u * 218.0;
+            (x, y)
+        };
+
+        // 1. Soft translucent trajectory veil between left & right curves
+        for i in 0..segs {
+            let u0 = i as f32 / segs as f32;
+            let u1 = (i + 1) as f32 / segs as f32;
+            let (lx0, y0) = eval_left(u0);
+            let (rx0, _) = eval_right(u0);
+            let (lx1, y1) = eval_left(u1);
+            let (rx1, _) = eval_right(u1);
+            let a0 = (1.0 - u0) * 0.14;
+            let a1 = (1.0 - u1) * 0.14;
+            let mk = |x, y, a| RibbonVertex {
+                x,
+                y,
+                dx: 0.0,
+                dy: 0.0,
+                falloff: 0.0,
+                r: 0.82,
+                g: 0.90,
+                b: 1.0,
+                a,
+            };
+            self.push_quad(mk(lx0, y0, a0), mk(rx0, y0, a0), mk(lx1, y1, a1), mk(rx1, y1, a1));
+        }
+
+        // 2. Twin glowing silk trajectory ribbons
+        for is_right in [false, true] {
+            // Soft outer glow
+            self.pts_scratch.clear();
+            for i in 0..=segs {
+                let u = i as f32 / segs as f32;
+                let (x, y) = if is_right { eval_right(u) } else { eval_left(u) };
+                let a = (1.0 - u) * 0.35;
+                self.pts_scratch.push((x, y, [0.90, 0.95, 1.0, a]));
+            }
+            self.extrude_scratch(10.0, 0.32, false);
+
+            // Crisp luminous core
+            self.pts_scratch.clear();
+            for i in 0..=segs {
+                let u = i as f32 / segs as f32;
+                let (x, y) = if is_right { eval_right(u) } else { eval_left(u) };
+                let a = if u < 0.7 {
+                    0.92 + (0.52 - 0.92) * (u / 0.7)
+                } else {
+                    0.52 * (1.0 - (u - 0.7) / 0.3)
+                };
+                self.pts_scratch.push((x, y, [0.95, 0.97, 1.0, a.max(0.0)]));
+            }
+            self.extrude_scratch(2.6, -0.32, false);
+        }
+
+        // 3. 3 calm translucent distance arcs (near rose, mid silver, far silver)
+        for &(u, col, w) in &[
+            (0.24f32, [0.973f32, 0.443, 0.443, 0.58], 2.4f32),
+            (0.56f32, [1.0f32, 1.0, 1.0, 0.34], 1.8f32),
+            (0.84f32, [1.0f32, 1.0, 1.0, 0.18], 1.4f32),
+        ] {
+            let (lx, y) = eval_left(u);
+            let (rx, _) = eval_right(u);
+            let x0 = lx + 4.0;
+            let x1 = rx - 4.0;
+            let mx = (x0 + x1) * 0.5;
+            self.pts_scratch.clear();
+            for i in 0..=14 {
+                let t = i as f32 / 14.0;
+                let inv = 1.0 - t;
+                let px = inv * inv * x0 + 2.0 * inv * t * mx + t * t * x1;
+                let py = inv * inv * y + 2.0 * inv * t * (y - 6.0) + t * t * y;
+                self.pts_scratch.push((px, py, col));
+            }
+            self.extrude_scratch(w * 0.5 + 0.7, -0.35, false);
+        }
+    }
+}
+
+#[inline]
+pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}

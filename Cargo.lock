@@ -84,6 +84,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "greenlight-kodo"
+version = "0.1.0"
+dependencies = [
+ "greenlight-hal",
+ "libc",
+]
+
+[[package]]
 name = "greenlight-recorder"
 version = "0.1.0"
 dependencies = [

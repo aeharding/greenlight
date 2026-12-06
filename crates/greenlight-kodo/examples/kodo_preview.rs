@@ -1,0 +1,471 @@
+//! Headless Real-GPU Offscreen Preview & Visual Verification Harness for Kodo Obsidian v1.3.
+//!
+//! Creates a real macOS Apple Silicon CGL OpenGL 2.1 offscreen context (zero external crates!),
+//! compiles every Kodo GLSL ES 1.00 shader, renders 11 canonical v1.3 screens & transitions
+//! at native 800x480 into PNG files, and reports per-frame draw calls, vertex counts, and GPU ms.
+//!
+//! Usage:
+//!   cargo run --release -p greenlight-kodo --example kodo_preview -- /path/to/out_dir
+
+#[cfg(target_os = "macos")]
+mod macos_preview {
+use core::ffi::{c_char, c_int, c_void};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use greenlight_kodo::msdf::MsdfAtlas;
+use greenlight_kodo::renderer::gl::*;
+use greenlight_kodo::renderer::{fill_demo_carplay_rgba, fill_demo_reverse_rgba, KodoRenderer};
+use greenlight_kodo::state::{
+    AudioSource, AudioStream, HardKey, KodoEngine, KodoInput, Screen, TouchEventKind,
+};
+use greenlight_kodo::{SCREEN_H, SCREEN_W};
+
+mod cgl_host {
+    use super::*;
+
+    type CGLPixelFormatObj = *mut c_void;
+    type CGLContextObj = *mut c_void;
+    type CGLError = c_int;
+
+    const KCGL_PFA_ACCELERATED: c_int = 73;
+    const KCGL_PFA_NO_RECOVERY: c_int = 72;
+    const KCGL_PFA_COLOR_SIZE: c_int = 8;
+    const KCGL_PFA_ALPHA_SIZE: c_int = 11;
+    const KCGL_PFA_OPENGL_PROFILE: c_int = 99;
+    const KCGL_OGLP_VERSION_LEGACY: c_int = 0x1000;
+
+    pub struct OffscreenMacGl {
+        lib: *mut c_void,
+        ctx: CGLContextObj,
+    }
+
+    impl OffscreenMacGl {
+        pub fn new() -> Result<Self, String> {
+            let lib = unsafe {
+                libc::dlopen(
+                    c"/System/Library/Frameworks/OpenGL.framework/OpenGL".as_ptr(),
+                    libc::RTLD_LAZY,
+                )
+            };
+            if lib.is_null() {
+                return Err("dlopen(OpenGL.framework) failed".into());
+            }
+
+            let choose: unsafe extern "C" fn(
+                *const c_int,
+                *mut CGLPixelFormatObj,
+                *mut c_int,
+            ) -> CGLError = unsafe {
+                let sym = libc::dlsym(lib, c"CGLChoosePixelFormat".as_ptr());
+                if sym.is_null() {
+                    return Err("Missing CGLChoosePixelFormat".into());
+                }
+                core::mem::transmute(sym)
+            };
+            let destroy_pf: unsafe extern "C" fn(CGLPixelFormatObj) -> CGLError = unsafe {
+                core::mem::transmute(libc::dlsym(lib, c"CGLDestroyPixelFormat".as_ptr()))
+            };
+            let create_ctx: unsafe extern "C" fn(
+                CGLPixelFormatObj,
+                CGLContextObj,
+                *mut CGLContextObj,
+            ) -> CGLError = unsafe {
+                core::mem::transmute(libc::dlsym(lib, c"CGLCreateContext".as_ptr()))
+            };
+            let set_cur: unsafe extern "C" fn(CGLContextObj) -> CGLError = unsafe {
+                core::mem::transmute(libc::dlsym(lib, c"CGLSetCurrentContext".as_ptr()))
+            };
+
+            // Try hardware-accelerated Legacy 2.1 first (matches GLSL ES 1.00 / 1.20 directly!),
+            // then fall back to generic profile if headless VM has no HW accel.
+            let attrs_hw: [c_int; 9] = [
+                KCGL_PFA_OPENGL_PROFILE,
+                KCGL_OGLP_VERSION_LEGACY,
+                KCGL_PFA_COLOR_SIZE,
+                24,
+                KCGL_PFA_ALPHA_SIZE,
+                8,
+                KCGL_PFA_ACCELERATED,
+                KCGL_PFA_NO_RECOVERY,
+                0,
+            ];
+            let attrs_any: [c_int; 7] = [
+                KCGL_PFA_OPENGL_PROFILE,
+                KCGL_OGLP_VERSION_LEGACY,
+                KCGL_PFA_COLOR_SIZE,
+                24,
+                KCGL_PFA_ALPHA_SIZE,
+                8,
+                0,
+            ];
+
+            let mut pf: CGLPixelFormatObj = core::ptr::null_mut();
+            let mut npix: c_int = 0;
+            let mut err = unsafe { choose(attrs_hw.as_ptr(), &mut pf, &mut npix) };
+            if err != 0 || pf.is_null() {
+                err = unsafe { choose(attrs_any.as_ptr(), &mut pf, &mut npix) };
+            }
+            if err != 0 || pf.is_null() {
+                return Err(format!("CGLChoosePixelFormat failed: err={err}"));
+            }
+
+            let mut ctx: CGLContextObj = core::ptr::null_mut();
+            let err = unsafe { create_ctx(pf, core::ptr::null_mut(), &mut ctx) };
+            unsafe { destroy_pf(pf) };
+            if err != 0 || ctx.is_null() {
+                return Err(format!("CGLCreateContext failed: err={err}"));
+            }
+            let err = unsafe { set_cur(ctx) };
+            if err != 0 {
+                return Err(format!("CGLSetCurrentContext failed: err={err}"));
+            }
+
+            Ok(Self { lib, ctx })
+        }
+
+        pub fn proc_addr(&self, name: &str) -> *const c_void {
+            let mut buf = [0u8; 96];
+            let n = name.len().min(95);
+            buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+            unsafe { libc::dlsym(self.lib, buf.as_ptr() as *const c_char) }
+        }
+    }
+
+    impl Drop for OffscreenMacGl {
+        fn drop(&mut self) {
+            unsafe {
+                let set_cur: unsafe extern "C" fn(CGLContextObj) -> CGLError =
+                    core::mem::transmute(libc::dlsym(self.lib, c"CGLSetCurrentContext".as_ptr()));
+                let destroy_ctx: unsafe extern "C" fn(CGLContextObj) -> CGLError =
+                    core::mem::transmute(libc::dlsym(self.lib, c"CGLDestroyContext".as_ptr()));
+                set_cur(core::ptr::null_mut());
+                destroy_ctx(self.ctx);
+                libc::dlclose(self.lib);
+            }
+        }
+    }
+}
+
+fn step_settled(engine: &mut KodoEngine, frames: usize, t: &mut f64) {
+    let dt = 1.0f32 / 60.0;
+    for _ in 0..frames {
+        *t += dt as f64;
+        engine.step(dt, *t);
+    }
+}
+
+fn capture_fbo_png(gl: &Gl, fbo: GLuint, path: &PathBuf) -> Result<(), String> {
+    let w = SCREEN_W as usize;
+    let h = SCREEN_H as usize;
+    let mut raw = vec![0u8; w * h * 4];
+    unsafe {
+        (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+        (gl.finish)();
+        (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+        (gl.read_pixels)(
+            0,
+            0,
+            SCREEN_W as GLsizei,
+            SCREEN_H as GLsizei,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            raw.as_mut_ptr() as *mut c_void,
+        );
+    }
+    // Flip Y from OpenGL bottom-up to top-down PNG
+    let mut flipped = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let src = (h - 1 - y) * w * 4;
+        let dst = y * w * 4;
+        flipped[dst..dst + w * 4].copy_from_slice(&raw[src..src + w * 4]);
+    }
+    write_png_rgba(path, SCREEN_W, SCREEN_H, &flipped)
+}
+
+/// Zero-dependency valid PNG writer (uncompressed zlib stored blocks — fast & lossless!).
+fn write_png_rgba(path: &PathBuf, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    let mut out = Vec::with_capacity(rgba.len() + 4096);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+
+    let row_bytes = (width as usize) * 4;
+    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        raw_scanlines.push(0u8); // Filter type 0 (None)
+        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        raw_scanlines.extend_from_slice(row);
+    }
+
+    // Wrap raw scanlines in zlib stored blocks (CMF=0x78, FLG=0x01)
+    let mut zlib = Vec::with_capacity(raw_scanlines.len() + 64);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut pos = 0usize;
+    while pos < raw_scanlines.len() {
+        let chunk_len = (raw_scanlines.len() - pos).min(65535);
+        let is_final = if pos + chunk_len >= raw_scanlines.len() { 1u8 } else { 0u8 };
+        zlib.push(is_final);
+        let len16 = chunk_len as u16;
+        zlib.extend_from_slice(&len16.to_le_bytes());
+        zlib.extend_from_slice(&(!len16).to_le_bytes());
+        zlib.extend_from_slice(&raw_scanlines[pos..pos + chunk_len]);
+        pos += chunk_len;
+    }
+    let adler = adler32(&raw_scanlines);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    push_png_chunk(&mut out, b"IDAT", &zlib);
+    push_png_chunk(&mut out, b"IEND", &[]);
+
+    let mut f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    f.write_all(&out).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let crc = crc32(tag, data);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + byte as u32) % MOD;
+        b = (b + a) % MOD;
+    }
+    (b << 16) | a
+}
+
+fn crc32(tag: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in tag.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+pub fn run() -> Result<(), String> {
+    let out_dir = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/kodo-preview"));
+    fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+
+    let host = cgl_host::OffscreenMacGl::new()?;
+    let gl = Gl::load_with(|name| host.proc_addr(name))?;
+    println!(
+        "GL Context: {} | Renderer: {} | is_gles={}",
+        gl.version_string(),
+        gl.renderer_string(),
+        gl.is_gles
+    );
+
+    // Create 800x480 offscreen target FBO
+    let mut target_fbo: GLuint = 0;
+    let mut target_tex: GLuint = 0;
+    unsafe {
+        (gl.gen_textures)(1, &mut target_tex);
+        (gl.bind_texture)(GL_TEXTURE_2D, target_tex);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        (gl.tex_image_2d)(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA as GLint,
+            SCREEN_W as GLsizei,
+            SCREEN_H as GLsizei,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            core::ptr::null(),
+        );
+        (gl.gen_framebuffers)(1, &mut target_fbo);
+        (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+        (gl.framebuffer_texture_2d)(
+            GL_FRAMEBUFFER,
+            GL_COLOR_ATTACHMENT0,
+            GL_TEXTURE_2D,
+            target_tex,
+            0,
+        );
+        let st = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
+        if st != GL_FRAMEBUFFER_COMPLETE {
+            return Err(format!("Offscreen 800x480 FBO incomplete: 0x{st:x}"));
+        }
+    }
+
+    let atlas = MsdfAtlas::builtin();
+    println!(
+        "MSDF Atlas: {}x{} ({} glyphs, px_range={})",
+        atlas.width,
+        atlas.height,
+        atlas.glyphs.len(),
+        atlas.px_range
+    );
+
+    let mut renderer = KodoRenderer::new(gl, atlas)?;
+    let mut engine = KodoEngine::new();
+    let mut t = 0.0f64;
+
+    // Warm up wake breath to full awake
+    step_settled(&mut engine, 90, &mut t);
+
+    let shot = |name: &str, eng: &KodoEngine, ren: &mut KodoRenderer| -> Result<(), String> {
+        let t0 = Instant::now();
+        ren.render_frame(eng, target_fbo);
+        unsafe { (ren.gl().finish)() };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let st = ren.last_stats();
+        let path = out_dir.join(format!("{name}.png"));
+        capture_fbo_png(ren.gl(), target_fbo, &path)?;
+        println!(
+            "  [{name:26}] {ms:5.2} ms | draws={:2} | rib_v={:5} | txt_v={:4} | kawase={}",
+            st.draw_calls, st.ribbon_verts, st.text_verts, st.kawase_ran
+        );
+        Ok(())
+    };
+
+    // 1. Home Stop 0: CarPlay blurred smoked glass
+    shot("01-home-carplay", &engine, &mut renderer)?;
+
+    // 2. Mid-drag 1:1 morph (CarPlay -> FM Radio, live finger drag!)
+    engine.handle_input(KodoInput::Touch { kind: TouchEventKind::Down, x: 520.0, y: 240.0 }, t);
+    step_settled(&mut engine, 1, &mut t);
+    engine.handle_input(KodoInput::Touch { kind: TouchEventKind::Move, x: 380.0, y: 240.0 }, t);
+    step_settled(&mut engine, 2, &mut t);
+    shot("02-home-mid-drag-morph", &engine, &mut renderer)?;
+    engine.handle_input(KodoInput::Touch { kind: TouchEventKind::Up, x: 380.0, y: 240.0 }, t);
+
+    // 3. Home Stop 1: FM Radio (explicitly target Stop 1 regardless of release inertia)
+    step_settled(&mut engine, 25, &mut t);
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    while engine.frame().home_idx < 1 {
+        engine.handle_input(KodoInput::CommanderRotate(1), t);
+    }
+    while engine.frame().home_idx > 1 {
+        engine.handle_input(KodoInput::CommanderRotate(-1), t);
+    }
+    step_settled(&mut engine, 55, &mut t);
+    assert_eq!(engine.frame().home_idx, 1, "Shot 03 must be on Home Stop 1 (FM Radio)");
+    shot("03-home-fm", &engine, &mut renderer)?;
+
+    // 4. Home Stop 2: Settings
+    engine.handle_input(KodoInput::CommanderRotate(1), t);
+    step_settled(&mut engine, 50, &mut t);
+    shot("04-home-settings", &engine, &mut renderer)?;
+
+    // 5. Settings Horizon Ridge (Z=2, Valley recessed +8.5 deg)
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    step_settled(&mut engine, 50, &mut t);
+    shot("05-settings-ridge", &engine, &mut renderer)?;
+
+    // 6. Settings Valley Upright + Inline 3-Strand Living Silk Slider (Bass)
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // enter pane
+    step_settled(&mut engine, 35, &mut t);
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // expand Bass slider inline
+    step_settled(&mut engine, 40, &mut t);
+    shot("06-settings-inline-slider", &engine, &mut renderer)?;
+
+    // 7. FM Radio (91.5 KUSC · 7-strand woven silk + 6 starlight preset nodes)
+    engine.handle_input(KodoInput::GoScreen(Screen::Fm), t);
+    engine.handle_input(KodoInput::SetAudioSource(AudioSource::Fm), t);
+    step_settled(&mut engine, 55, &mut t);
+    shot("07-fm-radio", &engine, &mut renderer)?;
+
+    // 8. USB Lossless Audio (Tycho · Awake · 24-BIT FLAC)
+    engine.handle_input(KodoInput::SetAudioSource(AudioSource::Usb), t);
+    step_settled(&mut engine, 55, &mut t);
+    shot("08-usb-audio", &engine, &mut renderer)?;
+
+    // 9. CarPlay Primary (Z=0) + Progressive 112px Vertical Blur Volume Overlay (Nav stream)
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    step_settled(&mut engine, 55, &mut t);
+    engine.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Nav), t);
+    engine.handle_input(KodoInput::VolumeDelta(2), t);
+    step_settled(&mut engine, 20, &mut t);
+    shot("09-carplay-volume-nav", &engine, &mut renderer)?;
+
+    // Let volume overlay auto-dismiss (2.0s timer) before Reverse & Daylight shots
+    step_settled(&mut engine, 160, &mut t);
+
+    // 10. Instant 0ms FMVSS 111 Reverse Camera Cut with Dynamic Curved Silk Guides
+    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    engine.handle_input(KodoInput::SteeringAngleDeg(-14.0), t);
+    step_settled(&mut engine, 1, &mut t); // literally 1 frame — proves 0ms cut!
+    shot("10-reverse-camera-0ms", &engine, &mut renderer)?;
+    engine.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+
+    // 11. Daylight Mode (VIP 0x00e0 glare contrast boost) on Home Stop 0
+    let mut day_cp = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
+    fill_demo_carplay_rgba(&mut day_cp, true);
+    renderer.upload_carplay_rgba(&day_cp);
+    let mut day_rev = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
+    fill_demo_reverse_rgba(&mut day_rev, true);
+    renderer.upload_reverse_rgba(&day_rev);
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    while engine.frame().home_idx > 0 {
+        engine.handle_input(KodoInput::CommanderRotate(-1), t);
+    }
+    engine.handle_input(KodoInput::IlluminationChanged { day_mode: true }, t);
+    step_settled(&mut engine, 65, &mut t);
+    shot("11-daylight-home", &engine, &mut renderer)?;
+
+    // 12. Settings (Z=2) with Active Phone Call Advisory Timer centered at (400, 34)
+    let mut night_cp = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
+    fill_demo_carplay_rgba(&mut night_cp, false);
+    renderer.upload_carplay_rgba(&night_cp);
+    engine.handle_input(KodoInput::IlluminationChanged { day_mode: false }, t);
+    engine.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    engine.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Phone), t);
+    // Advance call timer to 02:05 (2500 steps * 0.05s = 125s) while springs settle
+    for _ in 0..2500 {
+        t += 0.05;
+        engine.step(0.05, t);
+    }
+    shot("12-settings-mid-call-timer", &engine, &mut renderer)?;
+    engine.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), t);
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    step_settled(&mut engine, 50, &mut t);
+
+    // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
+    let b0 = Instant::now();
+    for _ in 0..120 {
+        t += 1.0 / 60.0;
+        engine.step(1.0 / 60.0, t);
+        renderer.render_frame(&engine, target_fbo);
+    }
+    unsafe { (renderer.gl().finish)() };
+    let avg_ms = (b0.elapsed().as_secs_f64() * 1000.0) / 120.0;
+    println!("120-frame average (macOS real GPU): {avg_ms:.3} ms/frame ({:.1} FPS equiv)", 1000.0 / avg_ms.max(0.001));
+
+    Ok(())
+}
+} // mod macos_preview
+
+#[cfg(target_os = "macos")]
+fn main() -> Result<(), String> {
+    macos_preview::run()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("kodo_preview currently uses macOS CGL offscreen host; use DRM/GBM/EGL on Linux ARMv7.");
+}

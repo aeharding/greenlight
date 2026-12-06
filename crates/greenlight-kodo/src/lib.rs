@@ -14,6 +14,7 @@ pub const SCREEN_H: u32 = 480;
 pub const SCREEN_W_F: f32 = 800.0;
 pub const SCREEN_H_F: f32 = 480.0;
 
+pub mod hal_bridge;
 pub mod msdf;
 pub mod platform;
 pub mod renderer;

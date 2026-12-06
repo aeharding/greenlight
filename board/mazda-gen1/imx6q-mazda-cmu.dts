@@ -18,7 +18,8 @@
 
 	chosen {
 		stdout-path = &uart2;
-		bootargs = "console=ttymxc1,115200 cma=96M loglevel=3 clk_ignore_unused rdinit=/init";
+		/* 128M CMA covers concurrent CODA960 DPB/DMABUFs (~24M) + imx-drm/kmsro scanout (~6M) + ADV7180 CSI (~6M) + etnaviv cmdbuf/MMU headroom */
+		bootargs = "console=ttymxc1,115200 cma=128M loglevel=3 clk_ignore_unused rdinit=/init";
 	};
 
 	memory@10000000 {
@@ -343,20 +344,34 @@
 	};
 };
 
-/* Keep VPU/PU power domain supplied for CODA960 hardware H.264 decoder */
+/* Keep VPU/PU power domain supplied for shared CODA960 VPU + Vivante GC2000/GC320 GPUs.
+ * &pd_pu (imx6qdl.dtsi) refcounts vpu, gpu_3d, and gpu_2d through a single genpd with
+ * all 6 PU reset clocks and reg_pu always-on, preventing inter-block power-gate glitches. */
 &reg_pu {
 	regulator-always-on;
 };
 
-/* Hardware H.264 VPU (CODA960 @ 0x02040000) */
+/* Hardware H.264 VPU (CODA960 @ 0x02040000, shares &pd_pu) */
 &vpu {
 	status = "okay";
 };
 
-/* Vivante GPUs: keep disabled until GPC PU power-domain reset handoff is added */
-&gpu_3d { status = "disabled"; };
-&gpu_2d { status = "disabled"; };
-&gpu_vg { status = "disabled"; };
+/* Vivante GC2000 3D GPU (@ 0x00130000, IRQ 9) + GC320 2D blitter (@ 0x00134000, IRQ 10):
+ * - Both attach to &pd_pu (GPC PU domain) and use etnaviv's internal VIVS_HI_CLOCK_CONTROL
+ *   soft-reset + isolation loop (do NOT add resets = <&src 0>: imx-src lacks .assert ops).
+ * - &gpu_vg (GC355 OpenVG FE2.0 @ 0x02204000) stays disabled because etnaviv rejects
+ *   PIPE_VG + FE20 cores with -ENXIO. */
+&gpu_3d {
+	status = "okay";
+};
+
+&gpu_2d {
+	status = "okay";
+};
+
+&gpu_vg {
+	status = "disabled";
+};
 
 /* Explicitly keep all internal flash/fuse controllers disabled! */
 &ecspi1 { status = "disabled"; };

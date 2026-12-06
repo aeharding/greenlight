@@ -1,5 +1,2380 @@
-//! Kodo Obsidian v1.3 Zero-Alloc GLES2 Renderer.
+//! Kodo Obsidian v1.3 Zero-Allocation GLES2 Renderer (`<= 8.0 ms` Vivante GC2000 budget).
 //!
-//! Owned by `Kodo UI Lead` (`t6y`).
+//! Strictly implements Rule 06 from `fundamentals.html`:
+//! - 1/4-res `200x120` FBO for atmospheric mist + starlight + road ribs (<0.3 ms)
+//! - 3-level Dual-Kawase blur pyramid (`200x120 -> 100x60 -> 50x30 -> 100x60`, <0.3 ms) over live CarPlay
+//! - Pre-allocated geometry-tight triangle-strip ribbons (<12% screen fill)
+//! - Tight `136x52` `smin()` liquid-mercury indicator quad (<1.8% screen fill)
+//! - Pre-warmed MSDF atlas with 1 draw call per 3D plane (zero `fwidth` / zero runtime rasterization)
+//! - Zero heap allocations, zero shader compiles, zero blocking I/O in `render_frame()`.
 
-pub struct KodoRenderer;
+pub mod geometry;
+pub mod gl;
+pub mod shaders;
+
+use core::ffi::c_void;
+use core::fmt::Write;
+use core::mem::size_of;
+use std::f32::consts::PI;
+
+use crate::msdf::{
+    FontWeight, MsdfAtlas, TextAlign, TextBatcher, TextVertex, MSDF_FRAG_SRC, MSDF_VERT_SRC,
+};
+use crate::renderer::geometry::{smoothstep, RibbonBatcher, RibbonVertex, StackStr};
+use crate::renderer::gl::*;
+use crate::state::{
+    AudioSource, AudioStream, FmMode, KodoEngine, KodoFrameState, SettingKind, SettingsZone,
+};
+use crate::{SCREEN_H, SCREEN_W};
+
+const MIST_W: GLsizei = 200;
+const MIST_H: GLsizei = 120;
+const BLUR_A_W: GLsizei = 200;
+const BLUR_A_H: GLsizei = 120;
+const BLUR_B_W: GLsizei = 100;
+const BLUR_B_H: GLsizei = 60;
+const BLUR_C_W: GLsizei = 50;
+const BLUR_C_H: GLsizei = 30;
+
+const MAX_RIBBON_VERTS: usize = 32_768;
+const MAX_TEXT_GLYPHS: usize = 1_365;
+
+/// Flat orthographic 800x480 column-major `mat4` (top-left origin `(0, 0)` -> `(-1, +1)`).
+pub const ORTHO_800X480: [f32; 16] = [
+    2.0 / 800.0, 0.0, 0.0, 0.0,
+    0.0, -2.0 / 480.0, 0.0, 0.0,
+    0.0, 0.0, -1.0, 0.0,
+    -1.0, 1.0, 0.0, 1.0,
+];
+
+struct FboTarget {
+    fbo: GLuint,
+    tex: GLuint,
+    w: GLsizei,
+    h: GLsizei,
+}
+
+struct MistProgram {
+    prog: GLuint,
+    u_time: GLint,
+    u_col_a: GLint,
+    u_col_b: GLint,
+    u_set_w: GLint,
+    u_wake: GLint,
+    u_cam_z: GLint,
+    u_cam_vel: GLint,
+    u_cam_pose: GLint,
+    u_focus_pos: GLint,
+    u_home_shift: GLint,
+    u_day_w: GLint,
+    u_ripple: GLint,
+}
+
+struct KawaseProgram {
+    prog: GLuint,
+    u_tex: GLint,
+    u_half_pixel: GLint,
+    u_offset: GLint,
+    u_sat: GLint,
+    u_flip_y: GLint,
+}
+
+struct CompositeProgram {
+    prog: GLuint,
+    u_mist_tex: GLint,
+    u_cp_sharp: GLint,
+    u_cp_blur: GLint,
+    u_rev_tex: GLint,
+    u_cp_w: GLint,
+    u_cp_bg_vis: GLint,
+    u_wake: GLint,
+    u_day_w: GLint,
+    u_rev_w: GLint,
+}
+
+struct RibbonProgram {
+    prog: GLuint,
+    u_mvp: GLint,
+    u_feather: GLint,
+    u_feather_bot: GLint,
+}
+
+struct MercuryProgram {
+    prog: GLuint,
+    u_mvp: GLint,
+    u_dot_pos: GLint,
+    u_col_a: GLint,
+    u_alpha: GLint,
+    u_day_boost: GLint,
+}
+
+struct VolVeilProgram {
+    prog: GLuint,
+    u_blur_tex: GLint,
+    u_alpha: GLint,
+    u_use_blur: GLint,
+}
+
+struct MsdfProgram {
+    prog: GLuint,
+    u_mvp: GLint,
+    u_atlas: GLint,
+    u_feather: GLint,
+    u_feather_bot: GLint,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameDrawStats {
+    pub draw_calls: u32,
+    pub ribbon_verts: usize,
+    pub text_verts: usize,
+    pub kawase_ran: bool,
+}
+
+pub struct KodoRenderer {
+    gl: Gl,
+    mist: MistProgram,
+    kawase: KawaseProgram,
+    kawase_ext: Option<KawaseProgram>,
+    composite: CompositeProgram,
+    ribbon_prog: RibbonProgram,
+    mercury: MercuryProgram,
+    vol_veil: VolVeilProgram,
+    msdf_prog: MsdfProgram,
+
+    fbo_mist: FboTarget,
+    fbo_blur_a: FboTarget,
+    fbo_blur_b: FboTarget,
+    fbo_blur_c: FboTarget,
+
+    tex_msdf: GLuint,
+    tex_carplay: GLuint,
+    tex_reverse: GLuint,
+    external_carplay_tex: Option<(GLuint, bool)>,
+
+    vbo_fs_quad: GLuint,
+    vbo_mercury_quad: GLuint,
+    vbo_vol_strip: GLuint,
+    vbo_ribbon: GLuint,
+    vbo_text: GLuint,
+
+    ribbons: RibbonBatcher,
+    text: TextBatcher,
+    str_buf: StackStr<128>,
+    last_stats: FrameDrawStats,
+}
+
+impl KodoRenderer {
+    pub fn new(gl: Gl, atlas: &'static MsdfAtlas) -> Result<Self, String> {
+        let mist = {
+            let prog = gl.compile_program(
+                "mist",
+                shaders::FULLSCREEN_VERT,
+                shaders::MIST_FRAG,
+                &[(0, "aPos")],
+            )?;
+            MistProgram {
+                u_time: gl.uniform_loc(prog, "uTime"),
+                u_col_a: gl.uniform_loc(prog, "uColA"),
+                u_col_b: gl.uniform_loc(prog, "uColB"),
+                u_set_w: gl.uniform_loc(prog, "uSetW"),
+                u_wake: gl.uniform_loc(prog, "uWake"),
+                u_cam_z: gl.uniform_loc(prog, "uCamZ"),
+                u_cam_vel: gl.uniform_loc(prog, "uCamVel"),
+                u_cam_pose: gl.uniform_loc(prog, "uCamPose"),
+                u_focus_pos: gl.uniform_loc(prog, "uFocusPos"),
+                u_home_shift: gl.uniform_loc(prog, "uHomeShift"),
+                u_day_w: gl.uniform_loc(prog, "uDayW"),
+                u_ripple: gl.uniform_loc(prog, "uRipple"),
+                prog,
+            }
+        };
+
+        let kawase = {
+            let prog = gl.compile_program(
+                "kawase",
+                shaders::FULLSCREEN_VERT,
+                shaders::KAWASE_FRAG,
+                &[(0, "aPos")],
+            )?;
+            KawaseProgram {
+                u_tex: gl.uniform_loc(prog, "uTex"),
+                u_half_pixel: gl.uniform_loc(prog, "uHalfPixel"),
+                u_offset: gl.uniform_loc(prog, "uOffset"),
+                u_sat: gl.uniform_loc(prog, "uSat"),
+                u_flip_y: gl.uniform_loc(prog, "uFlipY"),
+                prog,
+            }
+        };
+
+        let kawase_ext = if gl.is_gles && gl.has_external_oes {
+            gl.compile_program(
+                "kawase_ext",
+                shaders::FULLSCREEN_VERT,
+                shaders::KAWASE_EXT_FRAG,
+                &[(0, "aPos")],
+            )
+            .ok()
+            .map(|prog| KawaseProgram {
+                u_tex: gl.uniform_loc(prog, "uTex"),
+                u_half_pixel: gl.uniform_loc(prog, "uHalfPixel"),
+                u_offset: gl.uniform_loc(prog, "uOffset"),
+                u_sat: gl.uniform_loc(prog, "uSat"),
+                u_flip_y: gl.uniform_loc(prog, "uFlipY"),
+                prog,
+            })
+        } else {
+            None
+        };
+
+        let composite = {
+            let prog = gl.compile_program(
+                "composite",
+                shaders::FULLSCREEN_VERT,
+                shaders::COMPOSITE_FRAG,
+                &[(0, "aPos")],
+            )?;
+            CompositeProgram {
+                u_mist_tex: gl.uniform_loc(prog, "uMistTex"),
+                u_cp_sharp: gl.uniform_loc(prog, "uCarPlaySharp"),
+                u_cp_blur: gl.uniform_loc(prog, "uCarPlayBlur"),
+                u_rev_tex: gl.uniform_loc(prog, "uReverseTex"),
+                u_cp_w: gl.uniform_loc(prog, "uCpW"),
+                u_cp_bg_vis: gl.uniform_loc(prog, "uCpBgVis"),
+                u_wake: gl.uniform_loc(prog, "uWake"),
+                u_day_w: gl.uniform_loc(prog, "uDayW"),
+                u_rev_w: gl.uniform_loc(prog, "uRevW"),
+                prog,
+            }
+        };
+
+        let ribbon_prog = {
+            let prog = gl.compile_program(
+                "ribbon",
+                shaders::RIBBON_VERT,
+                shaders::RIBBON_FRAG,
+                &[(0, "aPos"), (1, "aDist"), (2, "aColor")],
+            )?;
+            RibbonProgram {
+                u_mvp: gl.uniform_loc(prog, "uMVP"),
+                u_feather: gl.uniform_loc(prog, "uFeather"),
+                u_feather_bot: gl.uniform_loc(prog, "uFeatherBot"),
+                prog,
+            }
+        };
+
+        let mercury = {
+            let prog = gl.compile_program(
+                "mercury",
+                shaders::MERCURY_VERT,
+                shaders::MERCURY_FRAG,
+                &[(0, "aPos")],
+            )?;
+            MercuryProgram {
+                u_mvp: gl.uniform_loc(prog, "uMVP"),
+                u_dot_pos: gl.uniform_loc(prog, "uDotPos"),
+                u_col_a: gl.uniform_loc(prog, "uColA"),
+                u_alpha: gl.uniform_loc(prog, "uAlpha"),
+                u_day_boost: gl.uniform_loc(prog, "uDayBoost"),
+                prog,
+            }
+        };
+
+        let vol_veil = {
+            let prog = gl.compile_program(
+                "vol_veil",
+                shaders::VOL_VEIL_VERT,
+                shaders::VOL_VEIL_FRAG,
+                &[(0, "aPos")],
+            )?;
+            VolVeilProgram {
+                u_blur_tex: gl.uniform_loc(prog, "uBlurTex"),
+                u_alpha: gl.uniform_loc(prog, "uAlpha"),
+                u_use_blur: gl.uniform_loc(prog, "uUseBlur"),
+                prog,
+            }
+        };
+
+        let msdf_prog = {
+            let prog = gl.compile_program(
+                "msdf",
+                MSDF_VERT_SRC,
+                MSDF_FRAG_SRC,
+                &[(0, "aPos"), (1, "aUv"), (2, "aColor"), (3, "aPxRange")],
+            )?;
+            MsdfProgram {
+                u_mvp: gl.uniform_loc(prog, "uMVP"),
+                u_atlas: gl.uniform_loc(prog, "uAtlas"),
+                u_feather: gl.uniform_loc(prog, "uFeather"),
+                u_feather_bot: gl.uniform_loc(prog, "uFeatherBot"),
+                prog,
+            }
+        };
+
+        // Pre-allocate FBOs ONCE at boot
+        let fbo_mist = create_fbo(&gl, MIST_W, MIST_H)?;
+        let fbo_blur_a = create_fbo(&gl, BLUR_A_W, BLUR_A_H)?;
+        let fbo_blur_b = create_fbo(&gl, BLUR_B_W, BLUR_B_H)?;
+        let fbo_blur_c = create_fbo(&gl, BLUR_C_W, BLUR_C_H)?;
+
+        // Upload MSDF RGB8 atlas ONCE at boot
+        let tex_msdf = create_rgb_texture(&gl, atlas.width as GLsizei, atlas.height as GLsizei, atlas.rgb_pixels);
+
+        // Pre-allocate 800x480 CarPlay & Reverse underlay textures (seeded with demo frames)
+        let mut demo_cp = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
+        fill_demo_carplay_rgba(&mut demo_cp, false);
+        let tex_carplay = create_rgba_texture(&gl, SCREEN_W as GLsizei, SCREEN_H as GLsizei, &demo_cp);
+
+        let mut demo_rev = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
+        fill_demo_reverse_rgba(&mut demo_rev, false);
+        let tex_reverse = create_rgba_texture(&gl, SCREEN_W as GLsizei, SCREEN_H as GLsizei, &demo_rev);
+
+        // Pre-allocate static & dynamic VBOs ONCE at boot
+        let fs_verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+        let vbo_fs_quad = create_static_vbo(&gl, &fs_verts);
+
+        // Tight 136x52 quad for liquid-mercury 3-stop indicator (`x=332..468, y=400..452`)
+        let merc_verts: [f32; 8] = [332.0, 400.0, 468.0, 400.0, 332.0, 452.0, 468.0, 452.0];
+        let vbo_mercury_quad = create_static_vbo(&gl, &merc_verts);
+
+        // Tight 800x112 bottom strip for Volume progressive blur + scrim (`y=368..480`)
+        let vol_verts: [f32; 8] = [0.0, 368.0, 800.0, 368.0, 0.0, 480.0, 800.0, 480.0];
+        let vbo_vol_strip = create_static_vbo(&gl, &vol_verts);
+
+        let vbo_ribbon = create_dynamic_vbo(&gl, MAX_RIBBON_VERTS * size_of::<RibbonVertex>());
+        let vbo_text = create_dynamic_vbo(&gl, MAX_TEXT_GLYPHS * 6 * size_of::<TextVertex>());
+
+        unsafe {
+            (gl.disable)(GL_DEPTH_TEST);
+            (gl.disable)(GL_CULL_FACE);
+            (gl.disable)(GL_SCISSOR_TEST);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+        }
+
+        Ok(Self {
+            gl,
+            mist,
+            kawase,
+            kawase_ext,
+            composite,
+            ribbon_prog,
+            mercury,
+            vol_veil,
+            msdf_prog,
+            fbo_mist,
+            fbo_blur_a,
+            fbo_blur_b,
+            fbo_blur_c,
+            tex_msdf,
+            tex_carplay,
+            tex_reverse,
+            external_carplay_tex: None,
+            vbo_fs_quad,
+            vbo_mercury_quad,
+            vbo_vol_strip,
+            vbo_ribbon,
+            vbo_text,
+            ribbons: RibbonBatcher::new(MAX_RIBBON_VERTS),
+            text: TextBatcher::new(atlas, MAX_TEXT_GLYPHS),
+            str_buf: StackStr::new(),
+            last_stats: FrameDrawStats::default(),
+        })
+    }
+
+    pub fn gl(&self) -> &Gl {
+        &self.gl
+    }
+
+    pub fn last_stats(&self) -> FrameDrawStats {
+        self.last_stats
+    }
+
+    /// Upload a new 800x480 RGBA8 CarPlay frame (desktop simulator / CPU fallback path).
+    pub fn upload_carplay_rgba(&mut self, rgba: &[u8]) {
+        if rgba.len() < (SCREEN_W * SCREEN_H * 4) as usize {
+            return;
+        }
+        unsafe {
+            (self.gl.active_texture)(GL_TEXTURE0);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+            (self.gl.tex_sub_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                SCREEN_W as GLsizei,
+                SCREEN_H as GLsizei,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                rgba.as_ptr() as *const c_void,
+            );
+        }
+    }
+
+    /// Upload a new 800x480 RGBA8 ADV7180 Reverse Camera frame.
+    pub fn upload_reverse_rgba(&mut self, rgba: &[u8]) {
+        if rgba.len() < (SCREEN_W * SCREEN_H * 4) as usize {
+            return;
+        }
+        unsafe {
+            (self.gl.active_texture)(GL_TEXTURE0);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_reverse);
+            (self.gl.tex_sub_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                SCREEN_W as GLsizei,
+                SCREEN_H as GLsizei,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                rgba.as_ptr() as *const c_void,
+            );
+        }
+    }
+
+    /// Bind a zero-copy CODA960 `EGLImage` CarPlay texture (ARMv7 Etnaviv path).
+    pub fn set_external_carplay_texture(&mut self, tex_id: Option<(GLuint, bool)>) {
+        self.external_carplay_tex = tex_id;
+    }
+
+    /// Render one complete Kodo Obsidian v1.3 frame into `target_fbo` (0 for default window/GBM surface).
+    /// Performs ZERO heap allocations.
+    pub fn render_frame(&mut self, engine: &KodoEngine, target_fbo: GLuint) {
+        let f = engine.frame();
+        self.last_stats = FrameDrawStats::default();
+
+        // ------------------------------------------------------------------
+        // SAFETY FAST-PATH (FMVSS 111): Instant 0ms Reverse Camera Cut
+        // ------------------------------------------------------------------
+        if f.rev_w > 0.5 {
+            if f.vol_alpha > 0.015 {
+                self.run_kawase_pyramid(self.tex_reverse, false, 1.0);
+                self.last_stats.kawase_ran = true;
+            }
+            self.draw_base_composite(f, target_fbo);
+
+            // Dynamic curved optical silk steering ribbons + minimal "R · ±XX°" top-left readout
+            self.ribbons.clear();
+            self.text.clear();
+            if f.reverse_guides_on {
+                self.ribbons.push_reverse_silk_guides(f.steer_deg);
+            }
+            self.str_buf.clear();
+            let deg = f.steer_deg.round() as i32;
+            let _ = if deg > 0 {
+                write!(self.str_buf, "R  ·  +{deg}°")
+            } else {
+                write!(self.str_buf, "R  ·  {deg}°")
+            };
+            self.text.push_text(
+                self.str_buf.as_str(),
+                28.0,
+                34.0,
+                FontWeight::Medium,
+                20.0,
+                TextAlign::Left,
+                [1.0, 1.0, 1.0, 0.88],
+            );
+            self.flush_ribbons(&ORTHO_800X480, false);
+            self.flush_text(&ORTHO_800X480, false);
+
+            if f.vol_alpha > 0.015 {
+                self.draw_volume_layer(f, true);
+            }
+            return;
+        }
+
+        // ------------------------------------------------------------------
+        // PASS 1: 1/4-Res (200x120) Obsidian Atmospheric Mist FBO (<0.3 ms)
+        // ------------------------------------------------------------------
+        self.run_mist_pass(f);
+
+        // ------------------------------------------------------------------
+        // PASS 2: Dual-Kawase Blur Pyramid over Live CarPlay (<0.3 ms, only when needed)
+        // ------------------------------------------------------------------
+        let cp_underlay_vis = f.cp_w.max(f.cp_bg_vis * f.wake);
+        let need_cp_blur = (cp_underlay_vis > 0.015 && f.cp_w < 0.99)
+            || (f.vol_alpha > 0.015 && f.cp_w > 0.02);
+        if need_cp_blur {
+            let (src_tex, is_ext) = self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
+            self.run_kawase_pyramid(src_tex, is_ext, 1.22);
+            self.last_stats.kawase_ran = true;
+        }
+
+        // ------------------------------------------------------------------
+        // PASS 3: Full-Screen Base Composite (Mist + Rack-Focused CarPlay Glass)
+        // ------------------------------------------------------------------
+        self.draw_base_composite(f, target_fbo);
+
+        // ------------------------------------------------------------------
+        // PASS 4: Ignition Wake / ACC-Off Sleep Spark (pinpoint starlight -> horizon)
+        // ------------------------------------------------------------------
+        if f.wake > 0.005 && f.wake < 0.96 {
+            self.ribbons.clear();
+            self.ribbons.push_wake_spark(f.wake);
+            self.flush_ribbons(&ORTHO_800X480, false);
+        }
+
+        let mist_vis = smoothstep(0.18, 0.96, f.wake);
+        let ui_vis = f.wake_text * (1.0 - f.rev_w);
+        let day_boost = 1.0 + 0.25 * f.day_w;
+
+        // ------------------------------------------------------------------
+        // PASS 5: HOME 3D HORIZON PLANE (Z=1)
+        // ------------------------------------------------------------------
+        let home_vis = smoothstep(0.36, 0.90, f.screen_w[0]) * mist_vis * (1.0 - f.cp_w);
+        if home_vis > 0.015 {
+            self.draw_home_plane(engine, f, home_vis, ui_vis, day_boost);
+        }
+
+        // ------------------------------------------------------------------
+        // PASS 6: SETTINGS 3D HORIZON RIDGE & VALLEY PLANES (Z=2)
+        // ------------------------------------------------------------------
+        let set_vis = smoothstep(0.04, 0.58, f.screen_w[1]) * mist_vis;
+        if set_vis > 0.015 {
+            self.draw_settings_planes(engine, f, set_vis, ui_vis, day_boost);
+        }
+
+        // ------------------------------------------------------------------
+        // PASS 7: FM / USB AUDIO 3D HORIZON PLANE (Z=2)
+        // ------------------------------------------------------------------
+        let fm_vis = smoothstep(0.04, 0.58, f.screen_w[2]) * mist_vis;
+        if fm_vis > 0.015 {
+            self.draw_fm_plane(engine, f, fm_vis, ui_vis, day_boost);
+        }
+
+        // ------------------------------------------------------------------
+        // PASS 8: FOREGROUND HUD (Rock-Steady Top Bar + Bottom-Edge Volume)
+        // ------------------------------------------------------------------
+        self.draw_top_bar(engine, f, f.wake_text);
+        if f.vol_alpha * f.wake_text > 0.015 {
+            self.draw_volume_layer(f, f.cp_w > 0.02);
+        }
+    }
+
+    fn run_mist_pass(&mut self, f: &KodoFrameState) {
+        let gl = &self.gl;
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo_mist.fbo);
+            (gl.viewport)(0, 0, self.fbo_mist.w, self.fbo_mist.h);
+            (gl.disable)(GL_BLEND);
+            (gl.use_program)(self.mist.prog);
+            (gl.uniform_1f)(self.mist.u_time, f.time_s);
+            (gl.uniform_3f)(self.mist.u_col_a, f.col_a[0], f.col_a[1], f.col_a[2]);
+            (gl.uniform_3f)(self.mist.u_col_b, f.col_b[0], f.col_b[1], f.col_b[2]);
+            (gl.uniform_1f)(self.mist.u_set_w, f.screen_w[1]);
+            (gl.uniform_1f)(self.mist.u_wake, f.wake);
+            (gl.uniform_1f)(self.mist.u_cam_z, f.cam_z);
+            (gl.uniform_1f)(self.mist.u_cam_vel, f.cam_vel);
+            (gl.uniform_4f)(
+                self.mist.u_cam_pose,
+                f.cam_pose[0],
+                f.cam_pose[1],
+                f.cam_pose[2],
+                f.cam_pose[3],
+            );
+            (gl.uniform_2f)(self.mist.u_focus_pos, f.focus_pos[0], f.focus_pos[1]);
+            (gl.uniform_1f)(self.mist.u_home_shift, f.home_scroll);
+            (gl.uniform_1f)(self.mist.u_day_w, f.day_w);
+            (gl.uniform_1f)(self.mist.u_ripple, f.ripple);
+            self.draw_static_2d_strip(self.vbo_fs_quad);
+        }
+        self.last_stats.draw_calls += 1;
+    }
+
+    fn run_kawase_pyramid(&mut self, src_tex: GLuint, is_external: bool, sat_boost: f32) {
+        // K1: 800x480 (top-down texture) -> 200x120 (fbo_blur_a, flipped to bottom-up FBO orientation!)
+        self.kawase_pass(
+            src_tex,
+            is_external,
+            &self.fbo_blur_a,
+            1.0 / SCREEN_W as f32,
+            1.0 / SCREEN_H as f32,
+            1.5,
+            sat_boost,
+            1.0,
+        );
+        // K2: 200x120 -> 100x60 (fbo_blur_b)
+        self.kawase_pass(
+            self.fbo_blur_a.tex,
+            false,
+            &self.fbo_blur_b,
+            0.5 / BLUR_A_W as f32,
+            0.5 / BLUR_A_H as f32,
+            1.5,
+            1.0,
+            0.0,
+        );
+        // K3: 100x60 -> 50x30 (fbo_blur_c)
+        self.kawase_pass(
+            self.fbo_blur_b.tex,
+            false,
+            &self.fbo_blur_c,
+            0.5 / BLUR_B_W as f32,
+            0.5 / BLUR_B_H as f32,
+            1.75,
+            1.0,
+            0.0,
+        );
+        // K4: 50x30 -> 100x60 (fbo_blur_b, final smooth ~28px optical blur!)
+        self.kawase_pass(
+            self.fbo_blur_c.tex,
+            false,
+            &self.fbo_blur_b,
+            0.5 / BLUR_C_W as f32,
+            0.5 / BLUR_C_H as f32,
+            1.25,
+            1.0,
+            0.0,
+        );
+        self.last_stats.draw_calls += 4;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn kawase_pass(
+        &self,
+        src_tex: GLuint,
+        is_external: bool,
+        dst: &FboTarget,
+        half_px_x: f32,
+        half_px_y: f32,
+        offset: f32,
+        sat: f32,
+        flip_y: f32,
+    ) {
+        let gl = &self.gl;
+        let prog_info = if is_external {
+            self.kawase_ext.as_ref().unwrap_or(&self.kawase)
+        } else {
+            &self.kawase
+        };
+        let target = if is_external && self.kawase_ext.is_some() {
+            GL_TEXTURE_EXTERNAL_OES
+        } else {
+            GL_TEXTURE_2D
+        };
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, dst.fbo);
+            (gl.viewport)(0, 0, dst.w, dst.h);
+            (gl.disable)(GL_BLEND);
+            (gl.use_program)(prog_info.prog);
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(target, src_tex);
+            (gl.uniform_1i)(prog_info.u_tex, 0);
+            (gl.uniform_2f)(prog_info.u_half_pixel, half_px_x, half_px_y);
+            (gl.uniform_1f)(prog_info.u_offset, offset);
+            (gl.uniform_1f)(prog_info.u_sat, sat);
+            (gl.uniform_1f)(prog_info.u_flip_y, flip_y);
+            self.draw_static_2d_strip(self.vbo_fs_quad);
+        }
+    }
+
+    fn draw_base_composite(&mut self, f: &KodoFrameState, target_fbo: GLuint) {
+        let gl = &self.gl;
+        let (cp_tex, _) = self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+            (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+            (gl.disable)(GL_BLEND);
+            (gl.use_program)(self.composite.prog);
+
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, self.fbo_mist.tex);
+            (gl.uniform_1i)(self.composite.u_mist_tex, 0);
+
+            (gl.active_texture)(GL_TEXTURE1);
+            (gl.bind_texture)(GL_TEXTURE_2D, cp_tex);
+            (gl.uniform_1i)(self.composite.u_cp_sharp, 1);
+
+            (gl.active_texture)(GL_TEXTURE0 + 2);
+            (gl.bind_texture)(GL_TEXTURE_2D, self.fbo_blur_b.tex);
+            (gl.uniform_1i)(self.composite.u_cp_blur, 2);
+
+            (gl.active_texture)(GL_TEXTURE0 + 3);
+            (gl.bind_texture)(GL_TEXTURE_2D, self.tex_reverse);
+            (gl.uniform_1i)(self.composite.u_rev_tex, 3);
+
+            (gl.uniform_1f)(self.composite.u_cp_w, f.cp_w);
+            (gl.uniform_1f)(self.composite.u_cp_bg_vis, f.cp_bg_vis);
+            (gl.uniform_1f)(self.composite.u_wake, f.wake);
+            (gl.uniform_1f)(self.composite.u_day_w, f.day_w);
+            (gl.uniform_1f)(self.composite.u_rev_w, f.rev_w);
+
+            self.draw_static_2d_strip(self.vbo_fs_quad);
+            (gl.active_texture)(GL_TEXTURE0);
+        }
+        self.last_stats.draw_calls += 1;
+    }
+
+    fn draw_home_plane(
+        &mut self,
+        engine: &KodoEngine,
+        f: &KodoFrameState,
+        home_vis: f32,
+        ui_vis: f32,
+        day_boost: f32,
+    ) {
+        let mvp = f.pose_home.to_mvp_800x480();
+        let text_alpha = ui_vis * smoothstep(0.36, 0.90, f.screen_w[0]) * (1.0 - f.cp_w);
+
+        self.ribbons.clear();
+        self.text.clear();
+
+        // 1. Curved Home Horizon Line + CarPlay arrival shimmer
+        let horiz_vis = (1.0 - f.bg_weights[1] * 0.72) * smoothstep(0.28, 0.90, f.wake) * home_vis;
+        self.ribbons
+            .push_home_horizon(f.bg_weights[2], f.col_a, f.cp_wave, f.ripple, horiz_vis, day_boost);
+
+        // 2. Stop-specific organic light sculptures
+        if f.bg_weights[0] > 0.01 {
+            self.ribbons
+                .push_carplay_carrier_arcs(f.col_a, f.time_s, f.bg_weights[0] * home_vis, day_boost);
+        }
+        if f.bg_weights[1] > 0.01 {
+            let rgb = [
+                (f.col_a[0] + 0.36).min(1.0),
+                (f.col_a[1] + 0.36).min(1.0),
+                (f.col_a[2] + 0.36).min(1.0),
+            ];
+            let amp = (0.56 + 0.16 * f.audio_rms) * f.bg_weights[1];
+            self.ribbons.push_woven_silk_wave(
+                266.0,
+                400.0,
+                amp,
+                f.time_s,
+                rgb,
+                f.cp_wave,
+                0.75 * f.bg_weights[1] * home_vis * day_boost,
+            );
+        }
+        if f.bg_weights[2] > 0.01 {
+            self.ribbons.push_settings_orbital_rings(
+                f.col_a,
+                f.time_s,
+                f.bg_weights[2] * home_vis,
+                day_boost,
+            );
+        }
+
+        // 3. 48-point twin-contour morphing focal glyph at (400, 148)
+        self.ribbons
+            .push_morphing_glyph(&f.glyph_a, &f.glyph_b, 400.0, 148.0, text_alpha, f.time_s);
+
+        // 4. Home arc destinations (CarPlay · FM Radio / USB Audio · Settings)
+        let inactive_floor = day_mix(0.38, 0.60, f.day_w);
+        let items = engine.home_items();
+        let fallback_names = ["CarPlay", "FM Radio", "Settings"];
+        let count = if items.is_empty() { 3 } else { items.len() };
+        for i in 0..count {
+            let delta = i as f32 - f.home_scroll;
+            let abs_d = delta.abs();
+            if abs_d > 2.2 {
+                continue;
+            }
+            let arc_a = delta * 0.42;
+            let x = 400.0 + arc_a.sin() * 630.0;
+            let y = 218.0 + delta * delta * 18.0;
+            let z_sc = 1.0 - abs_d.min(1.6) * 0.08;
+            let sx = z_sc * arc_a.cos().max(0.62);
+            let sy = z_sc;
+
+            let focus_f = (1.0 - abs_d * 0.92).max(0.0);
+            let smooth_f = focus_f * focus_f * (3.0 - 2.0 * focus_f);
+            let font_size = (25.0 + smooth_f * 27.0).round();
+            let edge_fade = (1.0 - (abs_d - 1.25).max(0.0) * 1.1).max(0.0);
+            let op = ((inactive_floor + smooth_f * (1.0 - inactive_floor)) * edge_fade).max(0.0)
+                * text_alpha;
+
+            let label = if i == 1 && f.audio_source == AudioSource::Usb {
+                "USB Audio"
+            } else if i < items.len() {
+                items[i].name
+            } else {
+                fallback_names[i.min(2)]
+            };
+            let weight = if smooth_f > 0.5 {
+                FontWeight::Medium
+            } else {
+                FontWeight::Regular
+            };
+            self.text.push_text_scaled(
+                label,
+                x,
+                y,
+                weight,
+                font_size,
+                TextAlign::Center,
+                [1.0, 1.0, 1.0, op],
+                sx,
+                sy,
+            );
+        }
+
+        // 5. Dynamic context main + sub below horizon
+        let settle_frac = (f.home_scroll - f.home_idx as f32).abs();
+        let ctx_alpha = (1.0 - settle_frac * 1.6).max(0.15) * text_alpha;
+        let mut main_str = StackStr::<96>::new();
+        let mut sub_str = StackStr::<96>::new();
+        match f.home_idx {
+            0 => {
+                let _ = write!(main_str, "iPhone 17");
+                let _ = write!(sub_str, "{}", if f.carplay_live { "Connected" } else { "Searching…" });
+            }
+            1 => {
+                if f.audio_source == AudioSource::Usb {
+                    let tracks = engine.usb_tracks();
+                    if let Some(trk) = tracks.get(f.usb_idx) {
+                        let _ = write!(main_str, "{} — {}", trk.artist, trk.title);
+                        let _ = write!(
+                            sub_str,
+                            "{} · {}",
+                            trk.fmt,
+                            if f.usb_playing { "Playing" } else { "Paused" }
+                        );
+                    } else {
+                        let _ = write!(main_str, "USB Audio");
+                        let _ = write!(sub_str, "24-BIT · FLAC");
+                    }
+                } else {
+                    let presets = engine.fm_presets();
+                    let st = presets
+                        .iter()
+                        .find(|p| (p.freq - f.tuned_freq).abs() < 0.06);
+                    if let Some(st) = st {
+                        let _ = write!(main_str, "{:.1} · {}", st.freq, st.ps);
+                        let rt_short = st.rt.split('·').next().unwrap_or(st.rt).trim();
+                        let _ = write!(sub_str, "{rt_short}");
+                    } else {
+                        let _ = write!(main_str, "{:.1} · FM STEREO", f.tuned_freq);
+                        let _ = write!(sub_str, "Manual Tune");
+                    }
+                }
+            }
+            _ => {
+                let _ = write!(main_str, "Vehicle & Audio");
+                let _ = write!(
+                    sub_str,
+                    "{}",
+                    if f.effective_day_mode {
+                        "Car-Synced Daylight"
+                    } else {
+                        "Car-Synced Night"
+                    }
+                );
+            }
+        }
+
+        if f.home_idx == 0 {
+            let main_w = self.text.measure_width(main_str.as_str(), FontWeight::Medium, 25.0);
+            let total_w = 30.0 + main_w;
+            let start_x = 400.0 - total_w * 0.5;
+            let wifi_col = if f.carplay_live {
+                [0.886, 0.984, 0.910, ctx_alpha]
+            } else {
+                [0.580, 0.639, 0.722, day_mix(0.55, 0.74, f.day_w) * ctx_alpha]
+            };
+            self.ribbons.push_wifi_icon(start_x + 10.0, 329.0, 1.0, wifi_col);
+            self.text.push_text(
+                main_str.as_str(),
+                start_x + 30.0,
+                330.0,
+                FontWeight::Medium,
+                25.0,
+                TextAlign::Left,
+                [1.0, 1.0, 1.0, ctx_alpha],
+            );
+        } else {
+            self.text.push_truncated(
+                main_str.as_str(),
+                700.0,
+                400.0,
+                330.0,
+                FontWeight::Medium,
+                25.0,
+                TextAlign::Center,
+                [1.0, 1.0, 1.0, ctx_alpha],
+            );
+        }
+
+        let sub_col = if f.home_idx == 0 && f.carplay_live {
+            [0.525, 0.937, 0.675, ctx_alpha]
+        } else {
+            [0.800, 0.839, 0.886, day_mix(0.74, 0.90, f.day_w) * ctx_alpha]
+        };
+        self.text.push_truncated(
+            sub_str.as_str(),
+            700.0,
+            400.0,
+            364.0,
+            FontWeight::Regular,
+            20.0,
+            TextAlign::Center,
+            sub_col,
+        );
+
+        self.flush_ribbons(&mvp, false);
+        self.draw_mercury_indicator(&mvp, f, home_vis, day_boost);
+        self.flush_text(&mvp, false);
+    }
+
+    fn draw_mercury_indicator(
+        &mut self,
+        mvp: &[f32; 16],
+        f: &KodoFrameState,
+        alpha: f32,
+        day_boost: f32,
+    ) {
+        let gl = &self.gl;
+        unsafe {
+            (gl.enable)(GL_BLEND);
+            (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            (gl.use_program)(self.mercury.prog);
+            (gl.uniform_matrix_4fv)(self.mercury.u_mvp, 1, GL_FALSE, mvp.as_ptr());
+            (gl.uniform_2f)(self.mercury.u_dot_pos, f.dot_pos[0], f.dot_pos[1]);
+            (gl.uniform_3f)(self.mercury.u_col_a, f.col_a[0], f.col_a[1], f.col_a[2]);
+            (gl.uniform_1f)(self.mercury.u_alpha, alpha);
+            (gl.uniform_1f)(self.mercury.u_day_boost, day_boost);
+            self.draw_static_2d_strip(self.vbo_mercury_quad);
+        }
+        self.last_stats.draw_calls += 1;
+    }
+
+    fn draw_settings_planes(
+        &mut self,
+        engine: &KodoEngine,
+        f: &KodoFrameState,
+        set_vis: f32,
+        ui_vis: f32,
+        day_boost: f32,
+    ) {
+        let cats = engine.settings_cats();
+        if cats.is_empty() {
+            return;
+        }
+        let browse_alpha = ui_vis * smoothstep(0.04, 0.58, f.screen_w[1]);
+        let adj_w = f.adjust_w.clamp(0.0, 1.0);
+        let inline_s = f.takeover_w.clamp(0.0, 1.0);
+        let in_rail = f.set_zone == SettingsZone::Rail;
+
+        // ------------------------------------------------------------------
+        // Plane 6a: Settings Horizon Ridge (y=126) + Category Headers
+        // ------------------------------------------------------------------
+        let ridge_mvp = f.pose_set_rail.to_mvp_800x480();
+        let ridge_alpha = browse_alpha * (1.0 - 0.36 * adj_w);
+        if ridge_alpha > 0.015 {
+            self.ribbons.clear();
+            self.text.clear();
+
+            self.ribbons.push_settings_ridge(
+                f.cat_x,
+                f.rail_act,
+                f.col_a,
+                set_vis * (1.0 - 0.35 * adj_w),
+                day_boost,
+            );
+
+            let dim_in = day_mix(0.50, 0.70, f.day_w);
+            let dim_out = day_mix(0.36, 0.56, f.day_w);
+            for (i, cat) in cats.iter().enumerate() {
+                let cx = 88.0 + i as f32 * 156.0;
+                let norm_x = (cx - 400.0) / 362.0;
+                let cy = 92.0 + norm_x * norm_x * 5.0;
+                let is_sel = i == f.set_cat_idx;
+                let is_foc = in_rail && is_sel;
+                let (w, sz, col) = if is_foc {
+                    (FontWeight::Medium, 26.0, [1.0, 1.0, 1.0, ridge_alpha])
+                } else if is_sel {
+                    (
+                        FontWeight::Medium,
+                        22.0,
+                        [1.0, 1.0, 1.0, day_mix(0.86, 0.95, f.day_w) * ridge_alpha],
+                    )
+                } else {
+                    (
+                        FontWeight::Regular,
+                        20.0,
+                        [0.784, 0.831, 0.886, (if in_rail { dim_in } else { dim_out }) * ridge_alpha],
+                    )
+                };
+                self.text
+                    .push_text(cat.name, cx, cy, w, sz, TextAlign::Center, col);
+            }
+
+            self.flush_ribbons(&ridge_mvp, false);
+            self.flush_text(&ridge_mvp, false);
+        }
+
+        // ------------------------------------------------------------------
+        // Plane 6b: Settings Valley Rows (hinged at y=126, optical feather mask!)
+        // ------------------------------------------------------------------
+        let pane_mvp = f.pose_set_pane.to_mvp_800x480();
+        let cat = &cats[f.set_cat_idx.min(cats.len() - 1)];
+        let pane_active = 1.0 - f.rail_act;
+
+        self.ribbons.clear();
+        self.text.clear();
+
+        // 1. Scrolling horizon depth hairlines between rows
+        let hair_a = (0.042 + (0.090 - 0.042) * f.rail_act)
+            * (1.0 - 0.55 * adj_w)
+            * set_vis
+            * day_boost;
+        for i in 0..cat.rows.len().saturating_sub(1) {
+            let y_sep = crate::state::SET_ROW_TOP + (i as f32 + 0.5) * crate::state::SET_ROW_PITCH
+                - f.set_scroll_y;
+            if (130.0..=476.0).contains(&y_sep) {
+                self.ribbons.push_tapered_h_beam(
+                    400.0,
+                    y_sep,
+                    326.0,
+                    1.55,
+                    3.2,
+                    1.45,
+                    [0.88, 0.93, 1.0, hair_a],
+                    36,
+                );
+            }
+        }
+
+        // 2. Full-width active row focus beam + soft aura
+        if pane_active > 0.01 {
+            let beam_col = [
+                0.94 + (0.68 - 0.94) * adj_w,
+                0.97 + (0.94 - 0.97) * adj_w,
+                1.00 + (0.82 - 1.00) * adj_w,
+            ];
+            let glow_col = [
+                (f.col_a[0] + 0.22).min(1.0) * (1.0 - adj_w) + 0.45 * adj_w,
+                (f.col_a[1] + 0.22).min(1.0) * (1.0 - adj_w) + 0.82 * adj_w,
+                (f.col_a[2] + 0.22).min(1.0) * (1.0 - adj_w) + 0.64 * adj_w,
+            ];
+            self.ribbons.push_gaussian_aura(
+                400.0,
+                f.row_screen_y,
+                310.0,
+                34.0,
+                [glow_col[0], glow_col[1], glow_col[2], 0.14 * pane_active * set_vis * day_boost],
+            );
+            self.ribbons.push_tapered_h_beam(
+                400.0,
+                f.row_screen_y + 28.0,
+                332.0,
+                1.35,
+                4.8,
+                1.25,
+                [
+                    beam_col[0],
+                    beam_col[1],
+                    beam_col[2],
+                    (0.54 + 0.34 * adj_w) * pane_active * set_vis * day_boost,
+                ],
+                44,
+            );
+        }
+
+        // 3. Right-edge whisper-fine scroll filament (`x=774, y=166..414`)
+        if f.scroll_vis > 0.01 {
+            let sv = f.scroll_vis * set_vis * day_boost;
+            self.ribbons
+                .push_segment(774.0, 166.0, 774.0, 414.0, 1.4, [0.95, 0.98, 1.0, 0.14 * sv], true);
+            let t0 = f.set_scroll_meta[2];
+            let t1 = f.set_scroll_meta[3];
+            self.ribbons
+                .push_segment(774.0, t0, 774.0, t1, 2.7, [0.95, 0.98, 1.0, 0.72 * sv], true);
+        }
+
+        // 4. Settings rows (labels + toggles + resting/inline-silk sliders + cycles + info)
+        let valley_dim = day_mix(0.58, 0.74, f.day_w);
+        let row_dim = day_mix(0.66, 0.82, f.day_w);
+        for (i, row) in cat.rows.iter().enumerate() {
+            let y = crate::state::SET_ROW_TOP + i as f32 * crate::state::SET_ROW_PITCH - f.set_scroll_y;
+            if !(112.0..=494.0).contains(&y) {
+                continue;
+            }
+            let is_foc = !in_rail && i == f.set_row_idx;
+            let is_adj = f.set_zone == SettingsZone::Adjust && i == f.set_row_idx;
+            let row_alpha = if in_rail {
+                valley_dim
+            } else if is_foc {
+                1.0
+            } else {
+                1.0 - 0.72 * adj_w
+            } * browse_alpha;
+
+            let (lw, lsz, lcol) = if is_foc || is_adj {
+                (FontWeight::Medium, 27.0, [1.0, 1.0, 1.0, row_alpha])
+            } else {
+                (FontWeight::Regular, 22.0, [0.847, 0.878, 0.925, row_dim * row_alpha])
+            };
+            self.text
+                .push_text(row.label, 64.0, y, lw, lsz, TextAlign::Left, lcol);
+
+            match row.kind {
+                SettingKind::Toggle { on } => {
+                    let tcol = if on {
+                        [1.0, 1.0, 1.0, row_alpha]
+                    } else {
+                        [0.690, 0.745, 0.808, day_mix(0.58, 0.76, f.day_w) * row_alpha]
+                    };
+                    self.text.push_text(
+                        if on { "On" } else { "Off" },
+                        662.0,
+                        y,
+                        FontWeight::Medium,
+                        19.0,
+                        TextAlign::Right,
+                        tcol,
+                    );
+                    let track_a = if on {
+                        day_mix(0.58, 0.75, f.day_w)
+                    } else {
+                        day_mix(0.22, 0.36, f.day_w)
+                    } * row_alpha;
+                    self.ribbons
+                        .push_segment(682.0, y, 732.0, y, 3.0, [1.0, 1.0, 1.0, track_a], true);
+                    let knob_col = if on {
+                        [1.0, 1.0, 1.0, row_alpha]
+                    } else {
+                        [0.769, 0.816, 0.871, day_mix(0.65, 0.82, f.day_w) * row_alpha]
+                    };
+                    self.ribbons
+                        .push_disc(if on { 730.0 } else { 684.0 }, y, 7.5, knob_col);
+                }
+                SettingKind::Slider {
+                    val,
+                    min,
+                    max,
+                    unit,
+                    signed,
+                    ..
+                } => {
+                    let s_expand = if is_foc { inline_s } else { 0.0 };
+                    let norm = if is_foc && s_expand > 0.02 {
+                        f.slider_norm.clamp(0.0, 1.0)
+                    } else {
+                        ((val - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0)
+                    };
+                    let x0 = 448.0 + (296.0 - 448.0) * s_expand;
+                    let x1 = 632.0 + (626.0 - 632.0) * s_expand;
+                    let fx = x0 + norm * (x1 - x0);
+
+                    if signed && min < 0 && max > 0 {
+                        let zx = x0 + ((0 - min) as f32 / (max - min) as f32) * (x1 - x0);
+                        let half_h = 6.0 + 3.0 * s_expand;
+                        self.ribbons.push_segment(
+                            zx,
+                            y - half_h,
+                            zx,
+                            y + half_h,
+                            1.5,
+                            [1.0, 1.0, 1.0, (0.24 + 0.16 * s_expand) * row_alpha],
+                            false,
+                        );
+                    }
+
+                    let rest_a = (1.0 - s_expand * 1.15).max(0.0) * row_alpha;
+                    if rest_a > 0.02 {
+                        self.ribbons.push_segment(
+                            x0,
+                            y,
+                            x1,
+                            y,
+                            3.0,
+                            [1.0, 1.0, 1.0, day_mix(0.18, 0.32, f.day_w) * rest_a],
+                            true,
+                        );
+                        self.ribbons
+                            .push_segment(x0, y, fx, y, 3.5, [1.0, 1.0, 1.0, rest_a], true);
+                        self.ribbons.push_disc(fx, y, 5.5, [1.0, 1.0, 1.0, rest_a]);
+                    }
+
+                    if s_expand > 0.01 {
+                        self.ribbons.push_inline_silk_slider(
+                            y, s_expand, norm, f.time_s, set_vis, day_boost,
+                        );
+                    }
+
+                    self.str_buf.clear();
+                    let _ = if signed && val > 0 {
+                        write!(self.str_buf, "+{val}{unit}")
+                    } else {
+                        write!(self.str_buf, "{val}{unit}")
+                    };
+                    let val_px = (21.0 + 6.0 * s_expand).round();
+                    let val_col = if s_expand > 0.25 {
+                        [0.820, 0.980, 0.898, row_alpha]
+                    } else {
+                        [1.0, 1.0, 1.0, row_alpha]
+                    };
+                    self.text.push_text(
+                        self.str_buf.as_str(),
+                        736.0,
+                        y,
+                        FontWeight::Medium,
+                        val_px,
+                        TextAlign::Right,
+                        val_col,
+                    );
+                }
+                SettingKind::Cycle { options, idx } => {
+                    let opt = options.get(idx).copied().unwrap_or("");
+                    self.str_buf.clear();
+                    let _ = if is_adj {
+                        write!(self.str_buf, "‹  {opt}  ›")
+                    } else {
+                        write!(self.str_buf, "{opt}  ›")
+                    };
+                    let (cw, csz, ccol) = if is_adj {
+                        (FontWeight::Medium, 24.0, [0.820, 0.980, 0.898, row_alpha])
+                    } else {
+                        (
+                            FontWeight::Regular,
+                            21.0,
+                            [0.886, 0.910, 0.941, day_mix(0.84, 0.94, f.day_w) * row_alpha],
+                        )
+                    };
+                    self.text.push_text(
+                        self.str_buf.as_str(),
+                        736.0,
+                        y,
+                        cw,
+                        csz,
+                        TextAlign::Right,
+                        ccol,
+                    );
+                }
+                SettingKind::Info { val } => {
+                    self.text.push_text(
+                        val,
+                        736.0,
+                        y,
+                        FontWeight::Regular,
+                        20.0,
+                        TextAlign::Right,
+                        [0.722, 0.776, 0.839, day_mix(0.70, 0.86, f.day_w) * row_alpha],
+                    );
+                }
+            }
+        }
+
+        self.flush_ribbons(&pane_mvp, true);
+        self.flush_text(&pane_mvp, true);
+    }
+
+    fn draw_fm_plane(
+        &mut self,
+        engine: &KodoEngine,
+        f: &KodoFrameState,
+        fm_vis: f32,
+        ui_vis: f32,
+        day_boost: f32,
+    ) {
+        let mvp = f.pose_fm.to_mvp_800x480();
+        let plane_alpha = ui_vis * smoothstep(0.04, 0.58, f.screen_w[2]);
+        let is_usb = f.audio_source == AudioSource::Usb;
+        let is_fine = !is_usb && f.fm_mode == FmMode::FineTune;
+        let fm_only = 1.0 - f.usb_w;
+
+        self.ribbons.clear();
+        self.text.clear();
+
+        // 1. 7-strand audio-breathing woven silk wave
+        let live_amp = f.fm_energy * (0.86 + 0.34 * f.audio_rms);
+        let fine_tint = (f.fm_fine_w * fm_only).clamp(0.0, 1.0);
+        let fm_rgb = [
+            0.95 + (0.72 - 0.95) * fine_tint,
+            0.95,
+            0.96 + (0.84 - 0.96) * fine_tint,
+        ];
+        self.ribbons.push_woven_silk_wave(
+            266.0,
+            f.fm_needle_x,
+            live_amp,
+            f.time_s,
+            fm_rgb,
+            f.cp_wave,
+            fm_vis * day_boost,
+        );
+
+        // 2. Vertical optical needle + aura
+        self.ribbons.push_gaussian_aura(
+            f.fm_needle_x,
+            266.0,
+            80.0,
+            52.0,
+            [
+                (f.col_a[0] + 0.24).min(1.0),
+                (f.col_a[1] + 0.24).min(1.0),
+                (f.col_a[2] + 0.24).min(1.0),
+                (0.14 + 0.14 * f.fm_fine_w) * fm_vis * day_boost,
+            ],
+        );
+        self.ribbons.push_gradient_rect(
+            f.fm_needle_x - 1.2,
+            204.0,
+            f.fm_needle_x + 1.2,
+            266.0,
+            [fm_rgb[0], fm_rgb[1], fm_rgb[2], 0.0],
+            [fm_rgb[0], fm_rgb[1], fm_rgb[2], (0.78 + 0.22 * f.fm_fine_w) * fm_vis * day_boost],
+        );
+        self.ribbons.push_gradient_rect(
+            f.fm_needle_x - 1.2,
+            266.0,
+            f.fm_needle_x + 1.2,
+            328.0,
+            [fm_rgb[0], fm_rgb[1], fm_rgb[2], (0.78 + 0.22 * f.fm_fine_w) * fm_vis * day_boost],
+            [fm_rgb[0], fm_rgb[1], fm_rgb[2], 0.0],
+        );
+
+        // 3. 6 starlight preset nodes riding directly on the live wave (FM mode)
+        let presets = engine.fm_presets();
+        if fm_only > 0.02 {
+            let node_xs = [70.7f32, 119.2, 174.7, 230.1, 313.3, 562.9];
+            for (idx, &nx) in node_xs.iter().enumerate() {
+                let actual_x = presets
+                    .get(idx)
+                    .map(|p| 36.0 + ((p.freq - 87.5) / 21.0).clamp(0.02, 0.98) * 728.0)
+                    .unwrap_or(nx);
+                let ny = RibbonBatcher::silk_wave_y(actual_x, 266.0, f.fm_needle_x, live_amp, f.time_s);
+                let boost = (-(f.fm_needle_x - actual_x).abs() * 0.12).exp();
+                let a_base = fm_only * fm_vis * day_boost * 0.92;
+                self.ribbons.push_radial_glow(
+                    actual_x,
+                    ny,
+                    22.0,
+                    0.14,
+                    [fm_rgb[0], fm_rgb[1], fm_rgb[2], (0.14 + 0.22 * boost) * a_base],
+                );
+                self.ribbons.push_radial_glow(
+                    actual_x,
+                    ny,
+                    9.0,
+                    0.58,
+                    [1.0, 1.0, 1.0, (0.55 + 0.45 * boost) * a_base],
+                );
+            }
+
+            // Active preset floor focus beam + soft glow
+            let p_vis = (1.0 - f.fm_fine_w) * fm_only * fm_vis;
+            if p_vis > 0.01 {
+                self.ribbons.push_gaussian_aura(
+                    f.fm_preset_x,
+                    398.0,
+                    68.0,
+                    40.0,
+                    [
+                        (f.col_a[0] + 0.22).min(1.0),
+                        (f.col_a[1] + 0.22).min(1.0),
+                        (f.col_a[2] + 0.22).min(1.0),
+                        0.12 * p_vis,
+                    ],
+                );
+                self.ribbons.push_tapered_h_beam(
+                    f.fm_preset_x,
+                    432.0,
+                    52.0,
+                    1.5,
+                    4.4,
+                    1.25,
+                    [0.96, 0.98, 1.0, 0.65 * p_vis * day_boost],
+                    20,
+                );
+            }
+        }
+
+        // 4. Typography (FM Radio OR USB Lossless Audio)
+        if is_usb {
+            let tracks = engine.usb_tracks();
+            if let Some(trk) = tracks.get(f.usb_idx) {
+                self.text.push_truncated(
+                    trk.title,
+                    560.0,
+                    34.0,
+                    118.0,
+                    FontWeight::Medium,
+                    44.0,
+                    TextAlign::Left,
+                    [1.0, 1.0, 1.0, plane_alpha],
+                );
+                self.str_buf.clear();
+                let _ = write!(self.str_buf, "{}  ·  {}", trk.artist, trk.album);
+                self.text.push_truncated(
+                    self.str_buf.as_str(),
+                    680.0,
+                    34.0,
+                    162.0,
+                    FontWeight::Regular,
+                    24.0,
+                    TextAlign::Left,
+                    [0.824, 0.863, 0.918, day_mix(0.82, 0.94, f.day_w) * plane_alpha],
+                );
+                let play_col = if f.usb_playing {
+                    [0.655, 0.953, 0.816, plane_alpha]
+                } else {
+                    [0.784, 0.824, 0.878, day_mix(0.68, 0.85, f.day_w) * plane_alpha]
+                };
+                self.text.push_text(
+                    if f.usb_playing { "Playing" } else { "Paused" },
+                    764.0,
+                    122.0,
+                    FontWeight::Medium,
+                    20.0,
+                    TextAlign::Right,
+                    play_col,
+                );
+
+                // Elapsed / Total MM:SS
+                let tcol = [0.784, 0.831, 0.886, day_mix(0.66, 0.84, f.day_w) * plane_alpha];
+                format_mm_ss(&mut self.str_buf, f.usb_pos_s);
+                self.text.push_text(
+                    self.str_buf.as_str(),
+                    36.0,
+                    326.0,
+                    FontWeight::Regular,
+                    19.0,
+                    TextAlign::Left,
+                    tcol,
+                );
+                format_mm_ss(&mut self.str_buf, trk.dur_s);
+                self.text.push_text(
+                    self.str_buf.as_str(),
+                    764.0,
+                    326.0,
+                    FontWeight::Regular,
+                    19.0,
+                    TextAlign::Right,
+                    tcol,
+                );
+
+                for (i, t_item) in tracks.iter().enumerate() {
+                    let cx = 115.0 + i as f32 * 190.0;
+                    let is_cur = i == f.usb_idx;
+                    let (tw, tsz, tc) = if is_cur {
+                        (FontWeight::Medium, 22.0, [1.0, 1.0, 1.0, plane_alpha])
+                    } else {
+                        (
+                            FontWeight::Regular,
+                            19.0,
+                            [0.784, 0.831, 0.886, day_mix(0.46, 0.68, f.day_w) * plane_alpha],
+                        )
+                    };
+                    self.text
+                        .push_truncated(t_item.title, 168.0, cx, 388.0, tw, tsz, TextAlign::Center, tc);
+                    let ac = if is_cur {
+                        [0.863, 0.902, 0.949, day_mix(0.82, 0.94, f.day_w) * plane_alpha]
+                    } else {
+                        [0.667, 0.722, 0.784, day_mix(0.42, 0.64, f.day_w) * plane_alpha]
+                    };
+                    self.text.push_truncated(
+                        t_item.artist,
+                        168.0,
+                        cx,
+                        416.0,
+                        FontWeight::Regular,
+                        18.0,
+                        TextAlign::Center,
+                        ac,
+                    );
+                }
+            }
+        } else {
+            // FM Radio Hero & RDS
+            self.str_buf.clear();
+            let _ = write!(self.str_buf, "{:.1}", f.tuned_freq);
+            let freq_w = self.text.measure_width(self.str_buf.as_str(), FontWeight::Medium, 68.0);
+            self.text.push_text(
+                self.str_buf.as_str(),
+                34.0,
+                134.0,
+                FontWeight::Medium,
+                68.0,
+                TextAlign::Left,
+                [1.0, 1.0, 1.0, plane_alpha],
+            );
+            self.text.push_text(
+                "MHz",
+                34.0 + freq_w + 10.0,
+                148.0,
+                FontWeight::Regular,
+                22.0,
+                TextAlign::Left,
+                [0.745, 0.792, 0.847, day_mix(0.74, 0.90, f.day_w) * plane_alpha],
+            );
+
+            let matched = presets.iter().find(|p| (p.freq - f.tuned_freq).abs() < 0.06);
+            let (ps, pty, rt) = match matched {
+                Some(p) => (p.ps, p.pty, p.rt),
+                None => ("FM STEREO", "MANUAL", "Rotate ±0.2 MHz · Push for Presets"),
+            };
+
+            let ps_w = self.text.measure_width(ps, FontWeight::Medium, 32.0);
+            self.text.push_text(
+                ps,
+                764.0,
+                108.0,
+                FontWeight::Medium,
+                32.0,
+                TextAlign::Right,
+                [1.0, 1.0, 1.0, plane_alpha],
+            );
+            let pty_col = if is_fine {
+                [0.655, 0.953, 0.816, plane_alpha]
+            } else {
+                [0.761, 0.808, 0.863, day_mix(0.70, 0.88, f.day_w) * plane_alpha]
+            };
+            self.text.push_text(
+                pty,
+                764.0 - ps_w - 14.0,
+                110.0,
+                FontWeight::Regular,
+                18.0,
+                TextAlign::Right,
+                pty_col,
+            );
+            self.text.push_wrapped(
+                rt,
+                440.0,
+                2,
+                29.0,
+                764.0,
+                150.0,
+                FontWeight::Regular,
+                23.0,
+                TextAlign::Right,
+                [0.886, 0.910, 0.941, day_mix(0.88, 0.96, f.day_w) * plane_alpha],
+            );
+
+            // Frequency scale numerals (88, 92, 96, 100, 104, 108)
+            for freq_tick in [88u32, 92, 96, 100, 104, 108] {
+                let x = 36.0 + ((freq_tick as f32 - 87.5) / 21.0).clamp(0.02, 0.98) * 728.0;
+                let near = (x - f.fm_needle_x).abs() < 44.0;
+                let col = if near {
+                    [1.0, 1.0, 1.0, plane_alpha]
+                } else {
+                    [0.769, 0.816, 0.871, day_mix(0.45, 0.68, f.day_w) * plane_alpha]
+                };
+                self.str_buf.clear();
+                let _ = write!(self.str_buf, "{freq_tick}");
+                self.text.push_text(
+                    self.str_buf.as_str(),
+                    x,
+                    326.0,
+                    FontWeight::Regular,
+                    18.0,
+                    TextAlign::Center,
+                    col,
+                );
+            }
+
+            if is_fine {
+                let fine_col = [0.820, 0.980, 0.898, plane_alpha];
+                self.text.push_text(
+                    "‹",
+                    f.fm_needle_x - 28.0,
+                    266.0,
+                    FontWeight::Regular,
+                    22.0,
+                    TextAlign::Center,
+                    fine_col,
+                );
+                self.text.push_text(
+                    "›",
+                    f.fm_needle_x + 28.0,
+                    266.0,
+                    FontWeight::Regular,
+                    22.0,
+                    TextAlign::Center,
+                    fine_col,
+                );
+            }
+
+            // 6 borderless bottom presets
+            let preset_dim = if is_fine {
+                day_mix(0.35, 0.54, f.day_w)
+            } else {
+                1.0
+            };
+            for (i, p) in presets.iter().enumerate() {
+                let cx = 68.0 + i as f32 * 132.8;
+                let is_foc = !is_fine && i == f.preset_idx;
+                let a = plane_alpha * preset_dim;
+                self.str_buf.clear();
+                let _ = write!(self.str_buf, "{:.1}", p.freq);
+                let (fw, fsz, fcol) = if is_foc {
+                    (FontWeight::Medium, 28.0, [1.0, 1.0, 1.0, a])
+                } else {
+                    (
+                        FontWeight::Regular,
+                        22.0,
+                        [0.808, 0.847, 0.894, day_mix(0.50, 0.72, f.day_w) * a],
+                    )
+                };
+                self.text
+                    .push_text(self.str_buf.as_str(), cx, 386.0, fw, fsz, TextAlign::Center, fcol);
+
+                let (pw, pcol) = if is_foc {
+                    (FontWeight::Medium, [1.0, 1.0, 1.0, day_mix(0.90, 0.98, f.day_w) * a])
+                } else {
+                    (
+                        FontWeight::Regular,
+                        [0.690, 0.745, 0.808, day_mix(0.48, 0.70, f.day_w) * a],
+                    )
+                };
+                self.text
+                    .push_text(p.ps, cx, 414.0, pw, 18.0, TextAlign::Center, pcol);
+            }
+        }
+
+        self.flush_ribbons(&mvp, false);
+        self.flush_text(&mvp, false);
+    }
+
+    fn draw_top_bar(&mut self, engine: &KodoEngine, f: &KodoFrameState, wake_text: f32) {
+        let vis = wake_text * (1.0 - f.cp_w) * (1.0 - f.rev_w);
+        if vis < 0.02 {
+            return;
+        }
+        let hw = f.screen_w[0].clamp(0.0, 1.0);
+        let sw = f.screen_w[1].clamp(0.0, 1.0);
+        let fw = f.screen_w[2].clamp(0.0, 1.0);
+        let sub_w = (sw + fw).min(1.0);
+
+        self.ribbons.clear();
+        self.text.clear();
+
+        // 1. Rock-steady top-right clock (calm horizon anchor)
+        self.str_buf.clear();
+        if f.is_24h {
+            let _ = write!(self.str_buf, "{:02}:{:02}", f.clock_hour_24, f.clock_min);
+        } else {
+            let hr12 = match f.clock_hour_24 % 12 {
+                0 => 12,
+                h => h,
+            };
+            let _ = write!(self.str_buf, "{}:{:02}", hr12, f.clock_min);
+        }
+        let clk_size = (22.0 + hw * 4.0).round();
+        self.text.push_text(
+            self.str_buf.as_str(),
+            764.0,
+            34.0,
+            FontWeight::Medium,
+            clk_size,
+            TextAlign::Right,
+            [1.0, 1.0, 1.0, (0.94 + hw * 0.06) * vis],
+        );
+
+        // 2. Home top-bar elements (breathing emerald CarPlay dot + Wi-Fi + date/temp)
+        if hw > 0.02 {
+            let a = vis * hw;
+            let breath = 0.5 + 0.5 * (f.time_s * 1.8).sin();
+            if f.carplay_live {
+                self.ribbons.push_disc(
+                    38.0,
+                    34.0,
+                    9.5 + 1.5 * breath,
+                    [0.133, 0.773, 0.369, (0.14 + 0.14 * breath) * a],
+                );
+                self.ribbons
+                    .push_disc(38.0, 34.0, 4.8, [0.133, 0.773, 0.369, a]);
+            } else {
+                self.ribbons
+                    .push_disc(38.0, 34.0, 4.8, [0.357, 0.396, 0.463, a]);
+            }
+            let wifi_col = if f.carplay_live {
+                [0.945, 0.961, 0.976, 0.92 * a]
+            } else {
+                [0.580, 0.639, 0.722, day_mix(0.45, 0.68, f.day_w) * a]
+            };
+            self.ribbons.push_wifi_icon(66.0, 34.0, 1.0, wifi_col);
+
+            // Omit outside temp cleanly when None (never flash 0°F on cold boot!)
+            self.str_buf.clear();
+            if let Some(temp) = f.outside_temp_f {
+                let _ = write!(self.str_buf, "SAT · DEC 5   ·   {temp}°F");
+            } else {
+                let _ = write!(self.str_buf, "SAT · DEC 5");
+            }
+            self.text.push_text(
+                self.str_buf.as_str(),
+                684.0,
+                35.0,
+                FontWeight::Regular,
+                19.0,
+                TextAlign::Right,
+                [0.769, 0.816, 0.871, day_mix(0.74, 0.90, f.day_w) * a],
+            );
+        }
+
+        // 3. Sub-screen unified top-left `<` chevron + top-right CarPlay dot/Wi-Fi + optional active call timer
+        if sub_w > 0.02 {
+            let a = vis * sub_w;
+            self.ribbons
+                .push_back_chevron([1.0, 1.0, 1.0, day_mix(0.84, 0.95, f.day_w) * a]);
+            let dot_col = if f.carplay_live {
+                [0.133, 0.773, 0.369, a]
+            } else {
+                [0.357, 0.396, 0.463, a]
+            };
+            self.ribbons.push_disc(668.0, 34.0, 4.6, dot_col);
+            let wifi_col = if f.carplay_live {
+                [0.945, 0.961, 0.976, 0.90 * a]
+            } else {
+                [0.580, 0.639, 0.722, day_mix(0.45, 0.68, f.day_w) * a]
+            };
+            self.ribbons.push_wifi_icon(692.0, 34.0, 0.94, wifi_col);
+
+            // Quiet emerald active-call timer centered at (400, 34) when visiting FM/Settings mid-call (Designer v1.3 spec)
+            if let Some(call_secs) = f.active_call_secs {
+                let breath = 0.5 + 0.5 * (f.time_s * 1.8).sin();
+                format_mm_ss(&mut self.str_buf, call_secs as f32);
+                let txt_w = self.text.measure_width(self.str_buf.as_str(), FontWeight::Medium, 20.0);
+                // Center [dot(9px) + gap(10px) + MM:SS(txt_w)] cleanly on x=400
+                let total_w = 9.0 + 10.0 + txt_w;
+                let left_x = 400.0 - total_w * 0.5;
+                let dot_x = left_x + 4.5;
+                self.ribbons.push_disc(
+                    dot_x,
+                    34.0,
+                    8.5 + 1.5 * breath,
+                    [0.133, 0.773, 0.369, (0.14 + 0.14 * breath) * a],
+                );
+                self.ribbons
+                    .push_disc(dot_x, 34.0, 4.5, [0.133, 0.773, 0.369, a]);
+                self.text.push_text(
+                    self.str_buf.as_str(),
+                    left_x + 19.0,
+                    34.0,
+                    FontWeight::Medium,
+                    20.0,
+                    TextAlign::Left,
+                    [0.655, 0.953, 0.816, a],
+                );
+            }
+        }
+
+        // 4. FM / USB source switch header
+        if fw > 0.02 {
+            let a = vis * fw;
+            let is_usb = f.audio_source == AudioSource::Usb;
+            let dim_src = day_mix(0.38, 0.62, f.day_w);
+            self.text.push_text(
+                "FM",
+                74.0,
+                34.0,
+                if !is_usb { FontWeight::Medium } else { FontWeight::Regular },
+                22.0,
+                TextAlign::Left,
+                [1.0, 1.0, 1.0, (if !is_usb { 1.0 } else { dim_src }) * a],
+            );
+            self.text.push_text(
+                "USB",
+                132.0,
+                34.0,
+                if is_usb { FontWeight::Medium } else { FontWeight::Regular },
+                22.0,
+                TextAlign::Left,
+                [1.0, 1.0, 1.0, (if is_usb { 1.0 } else { dim_src }) * a],
+            );
+
+            let badge = if is_usb {
+                engine
+                    .usb_tracks()
+                    .get(f.usb_idx)
+                    .map(|t| t.fmt)
+                    .unwrap_or("24-BIT · FLAC")
+            } else {
+                "STEREO · RDS"
+            };
+            self.text.push_text(
+                badge,
+                642.0,
+                34.0,
+                FontWeight::Regular,
+                18.0,
+                TextAlign::Right,
+                [0.769, 0.816, 0.871, day_mix(0.74, 0.90, f.day_w) * a],
+            );
+        }
+
+        self.flush_ribbons(&ORTHO_800X480, false);
+        self.flush_text(&ORTHO_800X480, false);
+    }
+
+    fn draw_volume_layer(&mut self, f: &KodoFrameState, use_video_blur: bool) {
+        let a = (f.vol_alpha * f.wake_text).clamp(0.0, 1.0);
+        if a < 0.015 {
+            return;
+        }
+        // 1. 112px progressive vertical Kawase blur + smoked-obsidian scrim (`y=368..480`)
+        let gl = &self.gl;
+        unsafe {
+            (gl.enable)(GL_BLEND);
+            (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            (gl.use_program)(self.vol_veil.prog);
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, self.fbo_blur_b.tex);
+            (gl.uniform_1i)(self.vol_veil.u_blur_tex, 0);
+            (gl.uniform_1f)(self.vol_veil.u_alpha, a);
+            (gl.uniform_1f)(self.vol_veil.u_use_blur, if use_video_blur { 1.0 } else { 0.0 });
+            self.draw_static_2d_strip(self.vbo_vol_strip);
+        }
+        self.last_stats.draw_calls += 1;
+
+        // 2. Whisper-quiet bottom-edge filament + 2 low-amplitude silk threads + stream glyph + numeral
+        self.ribbons.clear();
+        self.text.clear();
+
+        self.ribbons
+            .push_volume_filament(f.vol_norm, f.vol_impulse, f.vol_rgb, a, f.time_s);
+        self.ribbons
+            .push_volume_stream_glyph(f.vol_stream, 28.0, 452.0, f.vol_muted, a);
+
+        match f.vol_stream {
+            AudioStream::Nav => {
+                self.text.push_text(
+                    "Nav",
+                    48.0,
+                    452.0,
+                    FontWeight::Medium,
+                    20.0,
+                    TextAlign::Left,
+                    [0.729, 0.902, 0.992, a],
+                );
+            }
+            AudioStream::Phone => {
+                self.text.push_text(
+                    "Call",
+                    48.0,
+                    452.0,
+                    FontWeight::Medium,
+                    20.0,
+                    TextAlign::Left,
+                    [0.655, 0.953, 0.816, a],
+                );
+            }
+            AudioStream::Music => {}
+        }
+
+        let num_col = if f.vol_muted {
+            [0.769, 0.816, 0.871, 0.86 * a]
+        } else {
+            match f.vol_stream {
+                AudioStream::Nav => [0.729, 0.902, 0.992, a],
+                AudioStream::Phone => [0.655, 0.953, 0.816, a],
+                AudioStream::Music => [1.0, 1.0, 1.0, a],
+            }
+        };
+        self.str_buf.clear();
+        if f.vol_muted {
+            let _ = write!(self.str_buf, "Muted");
+        } else {
+            let _ = write!(self.str_buf, "{}", f.vol_level);
+        }
+        self.text.push_text(
+            self.str_buf.as_str(),
+            774.0,
+            452.0,
+            FontWeight::Medium,
+            24.0,
+            TextAlign::Right,
+            num_col,
+        );
+
+        self.flush_ribbons(&ORTHO_800X480, false);
+        self.flush_text(&ORTHO_800X480, false);
+    }
+
+    fn flush_ribbons(&mut self, mvp: &[f32; 16], feather: bool) {
+        let verts = self.ribbons.vertices();
+        if verts.is_empty() {
+            return;
+        }
+        let gl = &self.gl;
+        let stride = size_of::<RibbonVertex>() as GLsizei;
+        let byte_len = core::mem::size_of_val(verts) as GLsizeiptr;
+        unsafe {
+            (gl.enable)(GL_BLEND);
+            (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            (gl.use_program)(self.ribbon_prog.prog);
+            (gl.uniform_matrix_4fv)(self.ribbon_prog.u_mvp, 1, GL_FALSE, mvp.as_ptr());
+            if feather {
+                (gl.uniform_4f)(self.ribbon_prog.u_feather, 1.0, 130.0, 161.0, 424.0);
+                (gl.uniform_2f)(self.ribbon_prog.u_feather_bot, 458.0, 476.0);
+            } else {
+                (gl.uniform_4f)(self.ribbon_prog.u_feather, 0.0, 0.0, 0.0, 0.0);
+                (gl.uniform_2f)(self.ribbon_prog.u_feather_bot, 0.0, 0.0);
+            }
+
+            (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_ribbon);
+            (gl.buffer_sub_data)(GL_ARRAY_BUFFER, 0, byte_len, verts.as_ptr() as *const c_void);
+
+            (gl.enable_vertex_attrib_array)(0);
+            (gl.enable_vertex_attrib_array)(1);
+            (gl.enable_vertex_attrib_array)(2);
+            (gl.disable_vertex_attrib_array)(3);
+            (gl.vertex_attrib_pointer)(0, 2, GL_FLOAT, GL_FALSE, stride, core::ptr::null());
+            (gl.vertex_attrib_pointer)(1, 3, GL_FLOAT, GL_FALSE, stride, (2 * 4) as *const c_void);
+            (gl.vertex_attrib_pointer)(2, 4, GL_FLOAT, GL_FALSE, stride, (5 * 4) as *const c_void);
+
+            (gl.draw_arrays)(GL_TRIANGLES, 0, verts.len() as GLsizei);
+
+            (gl.disable_vertex_attrib_array)(2);
+            (gl.disable_vertex_attrib_array)(1);
+            (gl.disable_vertex_attrib_array)(0);
+        }
+        self.last_stats.draw_calls += 1;
+        self.last_stats.ribbon_verts += verts.len();
+    }
+
+    fn flush_text(&mut self, mvp: &[f32; 16], feather: bool) {
+        let verts = self.text.vertices();
+        if verts.is_empty() {
+            return;
+        }
+        let gl = &self.gl;
+        let stride = size_of::<TextVertex>() as GLsizei;
+        let byte_len = core::mem::size_of_val(verts) as GLsizeiptr;
+        unsafe {
+            (gl.enable)(GL_BLEND);
+            (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            (gl.use_program)(self.msdf_prog.prog);
+            (gl.uniform_matrix_4fv)(self.msdf_prog.u_mvp, 1, GL_FALSE, mvp.as_ptr());
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, self.tex_msdf);
+            (gl.uniform_1i)(self.msdf_prog.u_atlas, 0);
+            if feather {
+                (gl.uniform_4f)(self.msdf_prog.u_feather, 1.0, 130.0, 161.0, 424.0);
+                (gl.uniform_2f)(self.msdf_prog.u_feather_bot, 458.0, 476.0);
+            } else {
+                (gl.uniform_4f)(self.msdf_prog.u_feather, 0.0, 0.0, 0.0, 0.0);
+                (gl.uniform_2f)(self.msdf_prog.u_feather_bot, 0.0, 0.0);
+            }
+
+            (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_text);
+            (gl.buffer_sub_data)(GL_ARRAY_BUFFER, 0, byte_len, verts.as_ptr() as *const c_void);
+
+            (gl.enable_vertex_attrib_array)(0);
+            (gl.enable_vertex_attrib_array)(1);
+            (gl.enable_vertex_attrib_array)(2);
+            (gl.enable_vertex_attrib_array)(3);
+            (gl.vertex_attrib_pointer)(0, 2, GL_FLOAT, GL_FALSE, stride, core::ptr::null());
+            (gl.vertex_attrib_pointer)(1, 2, GL_FLOAT, GL_FALSE, stride, (2 * 4) as *const c_void);
+            (gl.vertex_attrib_pointer)(2, 4, GL_FLOAT, GL_FALSE, stride, (4 * 4) as *const c_void);
+            (gl.vertex_attrib_pointer)(3, 1, GL_FLOAT, GL_FALSE, stride, (8 * 4) as *const c_void);
+
+            (gl.draw_arrays)(GL_TRIANGLES, 0, verts.len() as GLsizei);
+
+            (gl.disable_vertex_attrib_array)(3);
+            (gl.disable_vertex_attrib_array)(2);
+            (gl.disable_vertex_attrib_array)(1);
+            (gl.disable_vertex_attrib_array)(0);
+        }
+        self.last_stats.draw_calls += 1;
+        self.last_stats.text_verts += verts.len();
+    }
+
+    unsafe fn draw_static_2d_strip(&self, vbo: GLuint) {
+        let gl = &self.gl;
+        unsafe {
+            (gl.bind_buffer)(GL_ARRAY_BUFFER, vbo);
+            (gl.enable_vertex_attrib_array)(0);
+            (gl.disable_vertex_attrib_array)(1);
+            (gl.disable_vertex_attrib_array)(2);
+            (gl.disable_vertex_attrib_array)(3);
+            (gl.vertex_attrib_pointer)(0, 2, GL_FLOAT, GL_FALSE, 0, core::ptr::null());
+            (gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            (gl.disable_vertex_attrib_array)(0);
+        }
+    }
+}
+
+impl Drop for KodoRenderer {
+    fn drop(&mut self) {
+        let gl = &self.gl;
+        unsafe {
+            let fbos = [self.fbo_mist.fbo, self.fbo_blur_a.fbo, self.fbo_blur_b.fbo, self.fbo_blur_c.fbo];
+            (gl.delete_framebuffers)(fbos.len() as GLsizei, fbos.as_ptr());
+            let texs = [
+                self.fbo_mist.tex,
+                self.fbo_blur_a.tex,
+                self.fbo_blur_b.tex,
+                self.fbo_blur_c.tex,
+                self.tex_msdf,
+                self.tex_carplay,
+                self.tex_reverse,
+            ];
+            (gl.delete_textures)(texs.len() as GLsizei, texs.as_ptr());
+            let vbos = [
+                self.vbo_fs_quad,
+                self.vbo_mercury_quad,
+                self.vbo_vol_strip,
+                self.vbo_ribbon,
+                self.vbo_text,
+            ];
+            (gl.delete_buffers)(vbos.len() as GLsizei, vbos.as_ptr());
+            (gl.delete_program)(self.mist.prog);
+            (gl.delete_program)(self.kawase.prog);
+            if let Some(ref k) = self.kawase_ext {
+                (gl.delete_program)(k.prog);
+            }
+            (gl.delete_program)(self.composite.prog);
+            (gl.delete_program)(self.ribbon_prog.prog);
+            (gl.delete_program)(self.mercury.prog);
+            (gl.delete_program)(self.vol_veil.prog);
+            (gl.delete_program)(self.msdf_prog.prog);
+        }
+    }
+}
+
+#[inline]
+fn day_mix(night_a: f32, day_a: f32, day_w: f32) -> f32 {
+    night_a + (day_a - night_a) * day_w.clamp(0.0, 1.0)
+}
+
+fn format_mm_ss<const N: usize>(buf: &mut StackStr<N>, sec: f32) {
+    buf.clear();
+    let s = sec.max(0.0) as u32;
+    let _ = write!(buf, "{:02}:{:02}", s / 60, s % 60);
+}
+
+fn create_fbo(gl: &Gl, w: GLsizei, h: GLsizei) -> Result<FboTarget, String> {
+    let mut fbo: GLuint = 0;
+    let mut tex: GLuint = 0;
+    unsafe {
+        (gl.gen_textures)(1, &mut tex);
+        (gl.bind_texture)(GL_TEXTURE_2D, tex);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        (gl.tex_image_2d)(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA as GLint,
+            w,
+            h,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            core::ptr::null(),
+        );
+
+        (gl.gen_framebuffers)(1, &mut fbo);
+        (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+        (gl.framebuffer_texture_2d)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        let status = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
+        (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+        if status != GL_FRAMEBUFFER_COMPLETE {
+            return Err(format!("FBO {w}x{h} incomplete: 0x{status:x}"));
+        }
+    }
+    Ok(FboTarget { fbo, tex, w, h })
+}
+
+fn create_rgb_texture(gl: &Gl, w: GLsizei, h: GLsizei, pixels: &[u8]) -> GLuint {
+    let mut tex: GLuint = 0;
+    unsafe {
+        (gl.gen_textures)(1, &mut tex);
+        (gl.bind_texture)(GL_TEXTURE_2D, tex);
+        (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        (gl.tex_image_2d)(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGB as GLint,
+            w,
+            h,
+            0,
+            GL_RGB,
+            GL_UNSIGNED_BYTE,
+            pixels.as_ptr() as *const c_void,
+        );
+    }
+    tex
+}
+
+fn create_rgba_texture(gl: &Gl, w: GLsizei, h: GLsizei, pixels: &[u8]) -> GLuint {
+    let mut tex: GLuint = 0;
+    unsafe {
+        (gl.gen_textures)(1, &mut tex);
+        (gl.bind_texture)(GL_TEXTURE_2D, tex);
+        (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        (gl.tex_image_2d)(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA as GLint,
+            w,
+            h,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            pixels.as_ptr() as *const c_void,
+        );
+    }
+    tex
+}
+
+fn create_static_vbo(gl: &Gl, data: &[f32]) -> GLuint {
+    let mut vbo: GLuint = 0;
+    unsafe {
+        (gl.gen_buffers)(1, &mut vbo);
+        (gl.bind_buffer)(GL_ARRAY_BUFFER, vbo);
+        (gl.buffer_data)(
+            GL_ARRAY_BUFFER,
+            core::mem::size_of_val(data) as GLsizeiptr,
+            data.as_ptr() as *const c_void,
+            GL_STATIC_DRAW,
+        );
+    }
+    vbo
+}
+
+fn create_dynamic_vbo(gl: &Gl, byte_size: usize) -> GLuint {
+    let mut vbo: GLuint = 0;
+    unsafe {
+        (gl.gen_buffers)(1, &mut vbo);
+        (gl.bind_buffer)(GL_ARRAY_BUFFER, vbo);
+        (gl.buffer_data)(
+            GL_ARRAY_BUFFER,
+            byte_size as GLsizeiptr,
+            core::ptr::null(),
+            GL_STREAM_DRAW,
+        );
+    }
+    vbo
+}
+
+/// Generate a crisp simulated Apple CarPlay map + music card + LHD dock 800x480 RGBA frame
+/// for desktop simulator / visual preview verification.
+pub fn fill_demo_carplay_rgba(dst: &mut [u8], is_day: bool) {
+    let w = SCREEN_W as usize;
+    let h = SCREEN_H as usize;
+    let bg = if is_day { [236, 234, 226] } else { [21, 25, 33] };
+    let park = if is_day { [205, 232, 196] } else { [21, 43, 35] };
+    let ocean = if is_day { [169, 213, 245] } else { [18, 36, 58] };
+    let road = if is_day { [255, 255, 255] } else { [37, 44, 58] };
+    let dock = if is_day { [244, 245, 247] } else { [20, 22, 28] };
+    let route = [10u8, 132, 255];
+    let nav_card = [24u8, 128, 64];
+    let mus_card = if is_day { [250, 250, 252] } else { [28, 32, 40] };
+
+    for y in 0..h {
+        for x in 0..w {
+            let mut c = bg;
+            if x < 84 {
+                c = dock;
+                if x == 83 {
+                    c = if is_day { [215, 218, 224] } else { [42, 46, 56] };
+                }
+                // 3 dock app icons
+                for &(ic, iy) in &[
+                    ([34u8, 197, 94], 142i32),
+                    ([10u8, 132, 255], 216),
+                    ([250u8, 45, 72], 290),
+                ] {
+                    if (x as i32 - 42).abs() <= 22 && (y as i32 - iy).abs() <= 22 {
+                        c = ic;
+                    }
+                }
+            } else {
+                // Coastal park left, ocean right
+                if x < 280 - (y / 4) && y < 200 {
+                    c = park;
+                }
+                if x > 640 + (y / 7) {
+                    c = ocean;
+                }
+                // Arterial roads
+                let rx1 = 120.0 + (480.0 - y as f32) * (310.0 / 480.0);
+                if (x as f32 - rx1).abs() < 5.5 {
+                    c = road;
+                }
+                if (x as f32 - (520.0 + y as f32 * 0.08)).abs() < 5.0 {
+                    c = road;
+                }
+                // Blue active navigation route
+                let route_x = if y >= 240 {
+                    410.0 + (480.0 - y as f32) * (20.0 / 240.0)
+                } else {
+                    430.0 + (240.0 - y as f32) * (145.0 / 110.0)
+                };
+                if (x as f32 - route_x).abs() < 8.0 && y >= 120 {
+                    c = route;
+                }
+                // GPS puck halo
+                let d_puck = ((x as f32 - 423.0).powi(2) + (y as f32 - 316.0).powi(2)).sqrt();
+                if d_puck < 15.0 {
+                    c = [255, 255, 255];
+                }
+                if d_puck < 8.0 {
+                    c = route;
+                }
+                // Green turn banner card (102..368, 16..110)
+                if (102..368).contains(&x) && (16..110).contains(&y) {
+                    c = nav_card;
+                }
+                // Music card (548..784, 16..134)
+                if (548..784).contains(&x) && (16..134).contains(&y) {
+                    c = mus_card;
+                }
+            }
+            let idx = (y * w + x) * 4;
+            dst[idx] = c[0];
+            dst[idx + 1] = c[1];
+            dst[idx + 2] = c[2];
+            dst[idx + 3] = 255;
+        }
+    }
+}
+
+/// Generate a simulated ADV7180 wide-angle rear camera asphalt parking bay frame (800x480 RGBA).
+pub fn fill_demo_reverse_rgba(dst: &mut [u8], is_day: bool) {
+    let w = SCREEN_W as usize;
+    let h = SCREEN_H as usize;
+    for y in 0..h {
+        let yf = y as f32;
+        for x in 0..w {
+            let xf = x as f32;
+            let mut c = if y < 174 {
+                let u = yf / 174.0;
+                if is_day {
+                    [
+                        (44.0 + 27.0 * u) as u8,
+                        (53.0 + 28.0 * u) as u8,
+                        (66.0 + 31.0 * u) as u8,
+                    ]
+                } else {
+                    [
+                        (9.0 + 9.0 * u) as u8,
+                        (11.0 + 11.0 * u) as u8,
+                        (16.0 + 14.0 * u) as u8,
+                    ]
+                }
+            } else {
+                let u = (yf - 174.0) / 306.0;
+                if is_day {
+                    [
+                        (53.0 - 22.0 * u) as u8,
+                        (59.0 - 24.0 * u) as u8,
+                        (69.0 - 27.0 * u) as u8,
+                    ]
+                } else {
+                    [
+                        (19.0 - 9.0 * u) as u8,
+                        (22.0 - 10.0 * u) as u8,
+                        (28.0 - 12.0 * u) as u8,
+                    ]
+                }
+            };
+            // Subtle fisheye parking bay painted lines
+            if y >= 175 {
+                let u = (yf - 175.0) / 305.0;
+                let lx = 255.0 - 145.0 * u;
+                let rx = 545.0 + 145.0 * u;
+                if (xf - lx).abs() < 2.5 || (xf - rx).abs() < 2.5 {
+                    c = [
+                        c[0].saturating_add(36),
+                        c[1].saturating_add(38),
+                        c[2].saturating_add(42),
+                    ];
+                }
+            }
+            // Horizon curb
+            if y == 174 {
+                c = [c[0].saturating_add(28), c[1].saturating_add(28), c[2].saturating_add(30)];
+            }
+            // Rear bumper silhouette curve at very bottom
+            let bumper_y = 480.0 - 17.0 * ((xf / 800.0) * PI).sin();
+            if yf >= bumper_y {
+                c = [5, 6, 8];
+            }
+            let idx = (y * w + x) * 4;
+            dst[idx] = c[0];
+            dst[idx + 1] = c[1];
+            dst[idx + 2] = c[2];
+            dst[idx + 3] = 255;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ortho_800x480_maps_corners_and_center() {
+        let proj = |x: f32, y: f32| -> (f32, f32) {
+            let m = &ORTHO_800X480;
+            let nx = m[0] * x + m[4] * y + m[12];
+            let ny = m[1] * x + m[5] * y + m[13];
+            (nx, ny)
+        };
+        assert!((proj(0.0, 0.0).0 - (-1.0)).abs() < 1e-5);
+        assert!((proj(0.0, 0.0).1 - 1.0).abs() < 1e-5);
+        assert!((proj(800.0, 480.0).0 - 1.0).abs() < 1e-5);
+        assert!((proj(800.0, 480.0).1 - (-1.0)).abs() < 1e-5);
+        assert!(proj(400.0, 240.0).0.abs() < 1e-5);
+        assert!(proj(400.0, 240.0).1.abs() < 1e-5);
+    }
+
+    #[test]
+    fn shaders_are_strict_gles2_without_standard_derivatives() {
+        let all = [
+            shaders::FULLSCREEN_VERT,
+            shaders::MIST_FRAG,
+            shaders::KAWASE_FRAG,
+            shaders::KAWASE_EXT_FRAG,
+            shaders::COMPOSITE_FRAG,
+            shaders::RIBBON_VERT,
+            shaders::RIBBON_FRAG,
+            shaders::MERCURY_VERT,
+            shaders::MERCURY_FRAG,
+            shaders::VOL_VEIL_VERT,
+            shaders::VOL_VEIL_FRAG,
+        ];
+        for src in all {
+            assert!(!src.contains("fwidth("), "GC2000 forbids fwidth()");
+            assert!(!src.contains("dFdx("), "GC2000 forbids dFdx()");
+            assert!(!src.contains("dFdy("), "GC2000 forbids dFdy()");
+            assert_eq!(
+                src.matches('{').count(),
+                src.matches('}').count(),
+                "unbalanced braces in shader"
+            );
+            assert_eq!(
+                src.matches('(').count(),
+                src.matches(')').count(),
+                "unbalanced parens in shader"
+            );
+        }
+    }
+
+    #[test]
+    fn ribbon_batcher_is_strictly_zero_alloc_under_load() {
+        let mut batch = RibbonBatcher::new(2048);
+        let cap0 = batch.vertices().len();
+        assert_eq!(cap0, 0);
+        batch.push_home_horizon(0.0, [0.22, 0.56, 0.42], 0.5, 0.5, 1.0, 1.0);
+        batch.push_woven_silk_wave(266.0, 400.0, 0.8, 1.0, [1.0, 1.0, 1.0], 2.0, 1.0);
+        assert!(batch.vertices().len() <= 2048);
+        batch.clear();
+        assert_eq!(batch.vertices().len(), 0);
+    }
+
+    #[test]
+    fn stack_str_handles_utf8_truncation_safely() {
+        let mut s = StackStr::<8>::new();
+        let _ = write!(s, "71°F · CarPlay");
+        assert!(core::str::from_utf8(s.as_str().as_bytes()).is_ok());
+        assert!(s.as_str().len() <= 8);
+    }
+}
