@@ -168,35 +168,45 @@ pub fn run_deferred_i2c_probes(
         Err(e) => println!("ADV7180_OPEN_ERR: {e}"),
     }
 
-    // 2. Apple MFi 2.0C Auth Coprocessor on i2c-2 @ 0x10 (40 kHz + GPIO1_IO16 pulse)
-    mfi::linux::MfiI2c::reset_gpio_pulse(mfi::MFI_RESET_GPIO);
+    // 2. Apple MFi 2.0C Auth Coprocessor on i2c-2 @ 0x10 (40 kHz + GPIO1_IO16 wake fallback).
+    //    Probe non-destructively FIRST so when /init has already released gpio16 HIGH at T=0,
+    //    we never pulse GPIO1_IO16 LOW mid-session while greenlight-carplay-rx is authenticating!
     match mfi::linux::MfiI2c::open(mfi::MFI_I2C_DEV, mfi::MFI_I2C_ADDR) {
-        Ok(mut chip) => match chip.probe_info() {
-            Ok(info) => {
-                println!(
-                    "MFI_OK: dev_ver=0x{:02x} proto={}.{} cert_len={}",
-                    info.device_version, info.proto_major, info.proto_minor, info.cert_len
-                );
-                if let Some(s) = status
-                    && let Ok(mut g) = s.lock()
-                {
-                    g.mfi_ok = true;
-                    g.mfi_cert_bytes = info.cert_len;
+        Ok(mut chip) => {
+            let probe_res = match chip.probe_info() {
+                Ok(info) => Ok(info),
+                Err(_) => {
+                    mfi::linux::MfiI2c::reset_gpio_pulse(mfi::MFI_RESET_GPIO);
+                    chip.probe_info()
                 }
-                if let Ok(cert) = chip.read_certificate(info.cert_len) {
-                    println!("MFI_CERT_OK: bytes={}", cert.len());
-                }
-                if let Ok(sig) = chip.sign_challenge(b"GREENLIGHT_CARPLAY20") {
-                    println!("MFI_SIGN_OK: bytes={}", sig.len());
+            };
+            match probe_res {
+                Ok(info) => {
+                    println!(
+                        "MFI_OK: dev_ver=0x{:02x} proto={}.{} cert_len={}",
+                        info.device_version, info.proto_major, info.proto_minor, info.cert_len
+                    );
                     if let Some(s) = status
                         && let Ok(mut g) = s.lock()
                     {
-                        g.mfi_signed_ok = true;
+                        g.mfi_ok = true;
+                        g.mfi_cert_bytes = info.cert_len;
+                    }
+                    if let Ok(cert) = chip.read_certificate(info.cert_len) {
+                        println!("MFI_CERT_OK: bytes={}", cert.len());
+                    }
+                    if let Ok(sig) = chip.sign_challenge(b"GREENLIGHT_CARPLAY20") {
+                        println!("MFI_SIGN_OK: bytes={}", sig.len());
+                        if let Some(s) = status
+                            && let Ok(mut g) = s.lock()
+                        {
+                            g.mfi_signed_ok = true;
+                        }
                     }
                 }
+                Err(e) => println!("MFI_PROBE_ERR: {e}"),
             }
-            Err(e) => println!("MFI_PROBE_ERR: {e}"),
-        },
+        }
         Err(e) => println!("MFI_OPEN_ERR: {e}"),
     }
 }

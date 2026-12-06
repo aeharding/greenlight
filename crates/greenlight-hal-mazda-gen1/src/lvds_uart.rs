@@ -514,9 +514,6 @@ pub mod linux {
             unsafe {
                 let _ = libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
             }
-            if self.pulse_anchor.is_none() {
-                let _ = self.detect_display_pulse(std::time::Duration::from_millis(24));
-            }
             Ok(())
         }
 
