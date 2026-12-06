@@ -15,6 +15,7 @@ use crate::kodo_host::{
 };
 use crate::media::{self, UsbAudioPlayer};
 use crate::probe;
+use crate::reverse_gpio::{self, DualSourceReverse};
 use crate::subsystems::linux_adapters::{
     spawn_uart5_rds_reader, AsyncAlsaAudioHardware, ContinuityIpcBridge,
 };
@@ -355,16 +356,23 @@ fn emit_carplay_hid_report(
 
 fn sync_carplay_hid_live(
     now_live: bool,
+    dual_rev: &DualSourceReverse,
     live_flag: &AtomicBool,
     hid_state: &Mutex<CarPlayHidState>,
     sock: Option<&UdpSocket>,
     rec: &FlightEmitter,
 ) {
-    live_flag.store(now_live, Ordering::Release);
-    if let Ok(mut st) = hid_state.lock()
-        && let Some(release_report) = st.set_live(now_live)
-    {
-        emit_carplay_hid_report(sock, rec, release_report);
+    // Lock `hid_state` FIRST and re-check `dual_rev.is_effective_reverse()` inside the mutex
+    // so a UI thread with a stale top-of-frame `rev_hw == false` can NEVER clobber a mid-frame
+    // GPIO43/VIP Reverse lockout or desynchronize `live_flag` from `hid_state.live` (P1-1).
+    if let Ok(mut st) = hid_state.lock() {
+        let effective_live = now_live && !dual_rev.is_effective_reverse();
+        live_flag.store(effective_live, Ordering::Release);
+        if let Some(release_report) = st.set_live(effective_live) {
+            emit_carplay_hid_report(sock, rec, release_report);
+        }
+    } else {
+        live_flag.store(false, Ordering::Release);
     }
 }
 
@@ -387,10 +395,36 @@ pub fn run_cmu_supervisor() {
     let in_live_carplay_flag = Arc::new(AtomicBool::new(false));
     let display_sleeping = Arc::new(AtomicBool::new(false));
     let carplay_hid = Arc::new(Mutex::new(CarPlayHidState::default()));
+    let dual_rev = Arc::new(DualSourceReverse::new());
     let ui_events: Arc<Mutex<VecDeque<UiEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
     let vip_tx_queue: Arc<Mutex<VecDeque<vip::VipMessage>>> =
         Arc::new(Mutex::new(VecDeque::new()));
+
+    // 1a. Issue #30: Direct SoC GPIO43 (DI_VIP_SHIFTR) synchronous T=0 sample + 5 ms poller
+    //     for sub-frame FMVSS 111 dual-source Reverse redundancy alongside Renesas VIP SPI!
+    let _rev_gpio_handle = {
+        let rev_bg = Arc::clone(&dual_rev);
+        let rev_edge = Arc::clone(&dual_rev);
+        let cp_live_bg = Arc::clone(&in_live_carplay_flag);
+        let cp_hid_bg = Arc::clone(&carplay_hid);
+        let gpio_hid_sock = UdpSocket::bind("127.0.0.1:0").ok();
+        let gpio_rec = FlightEmitter::new("daemon");
+        reverse_gpio::linux::init_and_spawn_reverse_gpio(rev_bg, move |engaged| {
+            if engaged || rev_edge.is_hardware_reverse() {
+                sync_carplay_hid_live(
+                    false,
+                    &rev_edge,
+                    &cp_live_bg,
+                    &cp_hid_bg,
+                    gpio_hid_sock.as_ref(),
+                    &gpio_rec,
+                );
+            }
+        })
+    };
+
     let vip_telem_bg = Arc::clone(&vip_telem);
+    let vip_dual_rev = Arc::clone(&dual_rev);
     let vip_carplay_flag = Arc::clone(&in_live_carplay_flag);
     let vip_sleeping_flag = Arc::clone(&display_sleeping);
     let vip_carplay_hid = Arc::clone(&carplay_hid);
@@ -404,6 +438,7 @@ pub fn run_cmu_supervisor() {
                 if let Err(e) = run_daemon_vip_loop(
                     &mut bus,
                     &vip_telem_bg,
+                    &vip_dual_rev,
                     &vip_carplay_flag,
                     &vip_sleeping_flag,
                     &vip_carplay_hid,
@@ -440,7 +475,7 @@ pub fn run_cmu_supervisor() {
     let mut cam_buf = vec![0u32; SCREEN_W * SCREEN_H];
 
     let desired_brightness = Arc::new(AtomicU16::new(5000));
-    let rev_override = Arc::new(AtomicBool::new(false));
+    let ui_dual_rev = Arc::clone(&dual_rev);
 
     // 4a. Zero-flood LVDS UART1 Multi-Touch + Brightness thread (sleep-aware for Issue #1!)
     input::spawn_lvds_touch_thread(
@@ -468,9 +503,10 @@ pub fn run_cmu_supervisor() {
         // P0-3: Validate initial modeset `render_and_swap()` BEFORE committing to the Kodo loop so
         // any GBM/AddFB2/SetCrtc error drops `KodoGlesHost` (releasing DRM master) and falls back
         // cleanly to CPU `DrmDisplay::open()`.
-        let init_rev = ui_telem.reverse_engaged.load(Ordering::Relaxed)
-            || rev_override.load(Ordering::Relaxed);
+        // P1-3: Sample `init_rev` inside `and_then()` AFTER `try_open()` completes so Reverse
+        // engaged during DRM/EGL open is painted immediately on frame 0!
         let kodo_ready = KodoGlesHost::try_open().and_then(|mut host| {
+            let init_rev = ui_dual_rev.is_effective_reverse();
             let mut engine = KodoEngine::new_live();
             if init_rev {
                 engine.handle_input(KodoInput::ReverseChanged { engaged: true }, 0.0);
@@ -479,11 +515,11 @@ pub fn run_cmu_supervisor() {
             host.render_and_swap(&engine, init_rev, None)
                 .map_err(|e| format!("initial modeset swap failed: {e}"))?;
             println!("GREENLIGHT_UI_PAINTED_800x480_DRM");
-            Ok((host, engine))
+            Ok((host, engine, init_rev))
         });
 
         match kodo_ready {
-            Ok((kodo_host, kodo_engine)) => {
+            Ok((kodo_host, kodo_engine, init_rev)) => {
                 run_kodo_gles_compositor_loop(
                     kodo_host,
                     kodo_engine,
@@ -498,7 +534,7 @@ pub fn run_cmu_supervisor() {
                     vip_tx_queue,
                     desired_brightness,
                     display_sleeping,
-                    rev_override,
+                    ui_dual_rev,
                     in_live_carplay_flag,
                     carplay_hid,
                     ui_status,
@@ -517,21 +553,26 @@ pub fn run_cmu_supervisor() {
         let mut drm = DrmDisplay::open();
         let mut renderer = ui::UiRenderer::new();
         let mut motion = MotionState::default();
+        let mut legacy_backlight =
+            ReverseBacklightGuard::new(desired_brightness.load(Ordering::Relaxed));
         if let Some(ref mut disp) = drm {
+            let init_rev = ui_dual_rev.is_effective_reverse();
+            if let Some(eff_br) = legacy_backlight.on_reverse_changed(init_rev) {
+                desired_brightness.store(eff_br, Ordering::Relaxed);
+                ui_status.lock().unwrap().brightness = eff_br;
+            }
+            let init_view = if init_rev {
+                ActiveView::BackupCamera
+            } else {
+                ActiveView::Home(HomeTile::CarPlay)
+            };
             let snap = ui_status.lock().unwrap().clone();
             let mut canvas = Canvas {
                 width: SCREEN_W,
                 height: SCREEN_H,
                 pixels: &mut disp.scratch,
             };
-            renderer.render(
-                &mut canvas,
-                ActiveView::Home(HomeTile::CarPlay),
-                &snap,
-                &motion,
-                None,
-                None,
-            );
+            renderer.render(&mut canvas, init_view, &snap, &motion, None, None);
             disp.present();
             println!("GREENLIGHT_UI_PAINTED_800x480_DRM");
         } else {
@@ -560,8 +601,6 @@ pub fn run_cmu_supervisor() {
         let mut last_status_sec = u32::MAX;
         let ui_rec = FlightEmitter::new("daemon");
         let mut last_overlay_flip = Instant::now();
-        let mut legacy_backlight =
-            ReverseBacklightGuard::new(desired_brightness.load(Ordering::Relaxed));
 
         loop {
             let now = Instant::now();
@@ -569,8 +608,7 @@ pub fn run_cmu_supervisor() {
             last_frame = now;
 
             let elapsed = boot_t.elapsed().as_secs() as u32;
-            let mut rev_hw = ui_telem.reverse_engaged.load(Ordering::Relaxed)
-                || rev_override.load(Ordering::Relaxed);
+            let mut rev_hw = ui_dual_rev.is_effective_reverse();
             if let Some(eff_br) = legacy_backlight.on_reverse_changed(rev_hw) {
                 desired_brightness.store(eff_br, Ordering::Relaxed);
                 ui_status.lock().unwrap().brightness = eff_br;
@@ -679,7 +717,8 @@ pub fn run_cmu_supervisor() {
             // Synchronize live CarPlay gate BEFORE draining interactive events so hardware
             // Reverse preemption or CarPlay disconnect immediately releases any held keys!
             sync_carplay_hid_live(
-                !rev_hw && matches!(active_view, ActiveView::CarPlay) && carplay_live,
+                matches!(active_view, ActiveView::CarPlay) && carplay_live,
+                &ui_dual_rev,
                 &in_live_carplay_flag,
                 &carplay_hid,
                 hid_sock.as_ref(),
@@ -734,14 +773,14 @@ pub fn run_cmu_supervisor() {
                     | UiEvent::SetWakeForNav(_)
                     | UiEvent::SetCommanderMapping { .. } => {}
                     UiEvent::SetReverseOverride(on) => {
-                        rev_override.store(on, Ordering::Relaxed);
-                        rev_hw = ui_telem.reverse_engaged.load(Ordering::Relaxed) || on;
+                        rev_hw = ui_dual_rev.set_override(on);
                         if let Some(eff_br) = legacy_backlight.on_reverse_changed(rev_hw) {
                             desired_brightness.store(eff_br, Ordering::Relaxed);
                             ui_status.lock().unwrap().brightness = eff_br;
                         }
                         sync_carplay_hid_live(
-                            !rev_hw && matches!(active_view, ActiveView::CarPlay) && carplay_live,
+                            matches!(active_view, ActiveView::CarPlay) && carplay_live,
+                            &ui_dual_rev,
                             &in_live_carplay_flag,
                             &carplay_hid,
                             hid_sock.as_ref(),
@@ -756,6 +795,7 @@ pub fn run_cmu_supervisor() {
                         active_view = ActiveView::Entertainment;
                         sync_carplay_hid_live(
                             false,
+                            &ui_dual_rev,
                             &in_live_carplay_flag,
                             &carplay_hid,
                             hid_sock.as_ref(),
@@ -781,7 +821,8 @@ pub fn run_cmu_supervisor() {
                         }
                         active_view = v;
                         sync_carplay_hid_live(
-                            !rev_hw && matches!(active_view, ActiveView::CarPlay) && carplay_live,
+                            matches!(active_view, ActiveView::CarPlay) && carplay_live,
+                            &ui_dual_rev,
                             &in_live_carplay_flag,
                             &carplay_hid,
                             hid_sock.as_ref(),
@@ -799,7 +840,10 @@ pub fn run_cmu_supervisor() {
                     }
                     UiEvent::Volume(_) => {}
                     UiEvent::Knob(delta) => {
-                        if !rev_hw && matches!(active_view, ActiveView::CarPlay) && carplay_live {
+                        if !ui_dual_rev.is_effective_reverse()
+                            && matches!(active_view, ActiveView::CarPlay)
+                            && carplay_live
+                        {
                             if let Ok(st) = carplay_hid.lock()
                                 && let Some((report, count)) = st.handle_rotary(i32::from(delta))
                             {
@@ -868,13 +912,14 @@ pub fn run_cmu_supervisor() {
                             active_view = ActiveView::Home(HomeTile::ALL[home_idx]);
                             sync_carplay_hid_live(
                                 false,
+                                &ui_dual_rev,
                                 &in_live_carplay_flag,
                                 &carplay_hid,
                                 hid_sock.as_ref(),
                                 &ui_rec,
                             );
                             motion.trigger_transition();
-                        } else if !rev_hw
+                        } else if !ui_dual_rev.is_effective_reverse()
                             && matches!(active_view, ActiveView::CarPlay)
                             && carplay_live
                         {
@@ -909,9 +954,9 @@ pub fn run_cmu_supervisor() {
                                             }
                                         };
                                         sync_carplay_hid_live(
-                                            !rev_hw
-                                                && matches!(active_view, ActiveView::CarPlay)
+                                            matches!(active_view, ActiveView::CarPlay)
                                                 && carplay_live,
+                                            &ui_dual_rev,
                                             &in_live_carplay_flag,
                                             &carplay_hid,
                                             hid_sock.as_ref(),
@@ -992,7 +1037,10 @@ pub fn run_cmu_supervisor() {
                         }
                     }
                     UiEvent::Touch { down, x, y } => {
-                        if !rev_hw && matches!(active_view, ActiveView::CarPlay) && carplay_live {
+                        if !ui_dual_rev.is_effective_reverse()
+                            && matches!(active_view, ActiveView::CarPlay)
+                            && carplay_live
+                        {
                             native_touch_down = false;
                             input::send_carplay_hid(
                                 hid_sock.as_ref(),
@@ -1049,9 +1097,9 @@ pub fn run_cmu_supervisor() {
                                         };
                                         motion.trigger_transition();
                                         sync_carplay_hid_live(
-                                            !rev_hw
-                                                && matches!(active_view, ActiveView::CarPlay)
+                                            matches!(active_view, ActiveView::CarPlay)
                                                 && carplay_live,
+                                            &ui_dual_rev,
                                             &in_live_carplay_flag,
                                             &carplay_hid,
                                             hid_sock.as_ref(),
@@ -1126,6 +1174,7 @@ pub fn run_cmu_supervisor() {
             }
 
             // FMVSS 111: Hardware Reverse Gear ALWAYS wins unconditionally!
+            rev_hw = ui_dual_rev.is_effective_reverse();
             let rendered_view = if rev_hw {
                 ActiveView::BackupCamera
             } else {
@@ -1137,9 +1186,12 @@ pub fn run_cmu_supervisor() {
                 r.set_demand(cam_visible);
             }
 
-            let in_live_carplay = matches!(rendered_view, ActiveView::CarPlay) && carplay_live;
+            let in_live_carplay = !ui_dual_rev.is_effective_reverse()
+                && matches!(rendered_view, ActiveView::CarPlay)
+                && carplay_live;
             sync_carplay_hid_live(
                 in_live_carplay,
+                &ui_dual_rev,
                 &in_live_carplay_flag,
                 &carplay_hid,
                 hid_sock.as_ref(),
@@ -1389,6 +1441,7 @@ const fn screen_label(screen: Screen) -> &'static str {
 fn run_daemon_vip_loop(
     bus: &mut vip::linux::VipSpiBus,
     telemetry: &vip::linux::VipLiveTelemetry,
+    dual_rev: &DualSourceReverse,
     carplay_flag: &AtomicBool,
     display_sleeping: &AtomicBool,
     carplay_hid: &Mutex<CarPlayHidState>,
@@ -1493,7 +1546,17 @@ fn run_daemon_vip_loop(
                 );
                 match ev {
                     CarEvent::Camera(CameraEvent::ReverseChanged { engaged, .. }) => {
-                        telemetry.reverse_engaged.store(*engaged, Ordering::Relaxed);
+                        let hw_rev = dual_rev.update_vip(*engaged);
+                        if hw_rev {
+                            sync_carplay_hid_live(
+                                false,
+                                dual_rev,
+                                carplay_flag,
+                                carplay_hid,
+                                direct_hid_sock,
+                                vip_rec,
+                            );
+                        }
                     }
                     CarEvent::Vehicle(VehicleEvent::IlluminationChanged {
                         night_mode,
@@ -1542,7 +1605,7 @@ fn run_daemon_vip_loop(
                             _ => {}
                         }
 
-                        let rev_now = telemetry.reverse_engaged.load(Ordering::Relaxed);
+                        let rev_now = dual_rev.is_hardware_reverse();
                         let sleeping_now = display_sleeping.load(Ordering::Acquire);
                         // Issue #1: While sleeping/fading at night, bypass CarPlay HID fast-path so
                         // the UI thread wakes the display cleanly and swallows that first wake blip!
@@ -1590,7 +1653,7 @@ fn run_daemon_vip_loop(
             let acc_debounce_expired = acc_off_since
                 .map(|t0| t0.elapsed() >= Duration::from_secs(6))
                 .unwrap_or(false);
-            let rev_now = telemetry.reverse_engaged.load(Ordering::Relaxed);
+            let rev_now = dual_rev.is_hardware_reverse();
 
             // FMVSS 111: Never execute Safe_Shutdown / ACC-OFF powerdown while Reverse is engaged!
             if !rev_now && (state.safe_shutdown_seen || acc_debounce_expired) {
@@ -1662,7 +1725,7 @@ fn run_kodo_gles_compositor_loop(
     vip_tx_queue: Arc<Mutex<VecDeque<vip::VipMessage>>>,
     desired_brightness: Arc<AtomicU16>,
     display_sleeping: Arc<AtomicBool>,
-    rev_override: Arc<AtomicBool>,
+    ui_dual_rev: Arc<DualSourceReverse>,
     in_live_carplay_flag: Arc<AtomicBool>,
     carplay_hid: Arc<Mutex<CarPlayHidState>>,
     ui_status: Arc<Mutex<HardwareStatus>>,
@@ -1739,12 +1802,21 @@ fn run_kodo_gles_compositor_loop(
         let elapsed = now_s as u32;
 
         // 1. FMVSS 111 Hardware Reverse preemption (checked first on every tick!)
-        let mut rev_hw = ui_telem.reverse_engaged.load(Ordering::Relaxed)
-            || rev_override.load(Ordering::Relaxed);
+        let mut rev_hw = ui_dual_rev.is_effective_reverse();
         if rev_hw != last_rev_hw {
             last_rev_hw = rev_hw;
             subsys.on_reverse_changed(rev_hw, now_ms, &mut engine, now_s);
             ui_status.lock().unwrap().brightness = subsys.backlight_state().hardware_level;
+            if rev_hw {
+                sync_carplay_hid_live(
+                    false,
+                    &ui_dual_rev,
+                    &in_live_carplay_flag,
+                    &carplay_hid,
+                    hid_sock.as_ref(),
+                    &ui_rec,
+                );
+            }
         }
 
         // 2. Drain zero-copy CODA960 DMABUF video IPC messages
@@ -1815,10 +1887,12 @@ fn run_kodo_gles_compositor_loop(
         }
 
         // 5. Synchronize CarPlay HID live gate BEFORE draining interactive events
-        let mut in_live_carplay =
-            !rev_hw && engine.frame().screen == Screen::CarPlay && carplay_live;
+        let mut in_live_carplay = !ui_dual_rev.is_effective_reverse()
+            && engine.frame().screen == Screen::CarPlay
+            && carplay_live;
         sync_carplay_hid_live(
             in_live_carplay && !subsys.is_display_sleeping_or_fading(),
+            &ui_dual_rev,
             &in_live_carplay_flag,
             &carplay_hid,
             hid_sock.as_ref(),
@@ -1860,7 +1934,9 @@ fn run_kodo_gles_compositor_loop(
         }
 
         for ev in pending_events.drain(..) {
-            in_live_carplay = !rev_hw && engine.frame().screen == Screen::CarPlay && carplay_live;
+            in_live_carplay = !ui_dual_rev.is_effective_reverse()
+                && engine.frame().screen == Screen::CarPlay
+                && carplay_live;
             match ev {
                 UiEvent::CanIllumination {
                     night_mode,
@@ -1896,8 +1972,7 @@ fn run_kodo_gles_compositor_loop(
                     }
                 }
                 UiEvent::SetReverseOverride(on) => {
-                    rev_override.store(on, Ordering::Relaxed);
-                    let next_rev = ui_telem.reverse_engaged.load(Ordering::Relaxed) || on;
+                    let next_rev = ui_dual_rev.set_override(on);
                     if next_rev != rev_hw {
                         rev_hw = next_rev;
                         last_rev_hw = rev_hw;
@@ -1909,10 +1984,10 @@ fn run_kodo_gles_compositor_loop(
                         }
                     }
                     sync_carplay_hid_live(
-                        !rev_hw
-                            && engine.frame().screen == Screen::CarPlay
+                        engine.frame().screen == Screen::CarPlay
                             && carplay_live
                             && !subsys.is_display_sleeping_or_fading(),
+                        &ui_dual_rev,
                         &in_live_carplay_flag,
                         &carplay_hid,
                         hid_sock.as_ref(),
@@ -1928,6 +2003,7 @@ fn run_kodo_gles_compositor_loop(
                     subsys.sync_local_screen_owner(engine.frame().screen, now_ms, &mut engine, now_s);
                     sync_carplay_hid_live(
                         false,
+                        &ui_dual_rev,
                         &in_live_carplay_flag,
                         &carplay_hid,
                         hid_sock.as_ref(),
@@ -1937,10 +2013,12 @@ fn run_kodo_gles_compositor_loop(
                 UiEvent::SetView(v) => {
                     apply_daemon_view_to_kodo(&mut engine, v, now_s);
                     subsys.sync_local_screen_owner(engine.frame().screen, now_ms, &mut engine, now_s);
-                    let now_cp =
-                        !rev_hw && engine.frame().screen == Screen::CarPlay && carplay_live;
+                    let now_cp = !ui_dual_rev.is_effective_reverse()
+                        && engine.frame().screen == Screen::CarPlay
+                        && carplay_live;
                     sync_carplay_hid_live(
                         now_cp && !subsys.is_display_sleeping_or_fading(),
+                        &ui_dual_rev,
                         &in_live_carplay_flag,
                         &carplay_hid,
                         hid_sock.as_ref(),
@@ -2135,17 +2213,20 @@ fn run_kodo_gles_compositor_loop(
 
         // 10. Sync live CarPlay flag, camera demand, 1 Hz clock telemetry, and UiState recording
         let screen_now = engine.frame().screen;
-        let cam_visible = rev_hw || screen_now == Screen::Reverse;
+        let cam_visible = ui_dual_rev.is_effective_reverse() || screen_now == Screen::Reverse;
         if let Some(r) = cam_reader.as_ref() {
             r.set_demand(cam_visible);
         }
         if let Some(r) = proj_reader.as_ref() {
             r.set_direct_fb(false);
         }
-        let now_live_cp = !rev_hw && screen_now == Screen::CarPlay && carplay_live;
+        let now_live_cp = !ui_dual_rev.is_effective_reverse()
+            && screen_now == Screen::CarPlay
+            && carplay_live;
         display_sleeping.store(subsys.is_display_sleeping_or_fading(), Ordering::Release);
         sync_carplay_hid_live(
             now_live_cp && !subsys.is_display_sleeping_or_fading(),
+            &ui_dual_rev,
             &in_live_carplay_flag,
             &carplay_hid,
             hid_sock.as_ref(),
@@ -2675,5 +2756,41 @@ mod tests {
         assert_eq!(st.set_live(false), Some(CarPlayHidReport::ALL_RELEASED));
         // Subsequent stale pulse release at +45ms is cleanly suppressed (None)
         assert_eq!(st.set_home(false), None);
+    }
+
+    #[test]
+    fn sync_carplay_hid_live_never_reenables_carplay_while_reverse_is_active() {
+        let dual_rev = DualSourceReverse::new();
+        let live_flag = AtomicBool::new(false);
+        let hid_state = Mutex::new(CarPlayHidState::default());
+        let rec = FlightEmitter::new("test");
+
+        // CarPlay live while not in Reverse
+        sync_carplay_hid_live(true, &dual_rev, &live_flag, &hid_state, None, &rec);
+        assert!(live_flag.load(Ordering::Acquire));
+        assert!(hid_state.lock().unwrap().live);
+
+        // Hold CommanderPush inside CarPlay
+        assert!(matches!(
+            hid_state
+                .lock()
+                .unwrap()
+                .handle_key(CarKey::CommanderPush, true, Instant::now()),
+            CarPlayKeyResult::Send(CarPlayHidReport { sel: true, .. })
+        ));
+
+        // Mid-frame GPIO43/VIP Reverse asserts -> stale UI thread passing `now_live = true`
+        // MUST still lock out both `live_flag` and `hid_state` atomically under the mutex (P1-1)!
+        assert!(dual_rev.update_vip(true));
+        sync_carplay_hid_live(true, &dual_rev, &live_flag, &hid_state, None, &rec);
+        assert!(!live_flag.load(Ordering::Acquire));
+        assert!(!hid_state.lock().unwrap().live);
+        assert!(!hid_state.lock().unwrap().any_held());
+
+        // Clearing Reverse allows CarPlay to re-enable cleanly on the next sync
+        assert!(!dual_rev.update_vip(false));
+        sync_carplay_hid_live(true, &dual_rev, &live_flag, &hid_state, None, &rec);
+        assert!(live_flag.load(Ordering::Acquire));
+        assert!(hid_state.lock().unwrap().live);
     }
 }

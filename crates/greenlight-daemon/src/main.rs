@@ -9,6 +9,7 @@
 //!   hardware overlay, and unconditional FMVSS 111 Backup Camera preemption.
 
 mod kodo_host;
+mod reverse_gpio;
 mod subsystems;
 #[cfg(target_os = "linux")]
 mod display;

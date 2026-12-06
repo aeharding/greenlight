@@ -8,8 +8,11 @@ license.workspace = true
 greenlight-hal.workspace = true
 
 [dev-dependencies]
+greenlight-boot = { path = "../greenlight-boot" }
 greenlight-compositor.workspace = true
 greenlight-hal-mazda-gen1.workspace = true
 greenlight-kodo = { path = "../greenlight-kodo" }
+greenlight-media = { path = "../greenlight-media" }
+greenlight-persist = { path = "../greenlight-persist" }
 greenlight-recorder.workspace = true
 serde_json.workspace = true
