@@ -8,6 +8,8 @@ description = "Greenlight OS Black-Box Flight Recorder & Deterministic Replay Ha
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
 [[bin]]

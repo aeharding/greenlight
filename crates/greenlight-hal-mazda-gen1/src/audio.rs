@@ -65,38 +65,6 @@ pub const fn volume_step_to_tlv320_pcm(step: u8) -> u8 {
     }
 }
 
-/// Map Mazda `0..=63` volume step onto `TLV320AIC310x` `"Line DAC"` register (`0..=max_line_dac`).
-pub const fn volume_step_to_line_dac(step: u8, profile: AmplifierProfile) -> u8 {
-    let clamped = if step > VOLUME_MAX { VOLUME_MAX } else { step };
-    if clamped == 0 {
-        0
-    } else {
-        let max_dac = profile.max_line_dac() as u32;
-        ((clamped as u32 * max_dac + 31) / VOLUME_MAX as u32) as u8
-    }
-}
-
-/// Apply `attenuation_db` onto a `TLV320AIC310x` `"PCM"` gain (`0.5 dB/step`), floored safely.
-pub const fn apply_pcm_duck_db(pcm_level: u8, attenuation_db: u8) -> u8 {
-    let steps = attenuation_db.saturating_mul(2);
-    pcm_level.saturating_sub(steps)
-}
-
-/// Exact `amixer` argument vectors for initializing Mazda Gen-1 `TLV320AIC310x` DAC/Line routing.
-pub fn build_amixer_init_commands(card: u32, profile: AmplifierProfile) -> Vec<Vec<String>> {
-    let c = card.to_string();
-    let line_dac = profile.max_line_dac().to_string();
-    vec![
-        vec!["-c".into(), c.clone(), "sset".into(), "Left DAC Mux".into(), "DAC_L1".into()],
-        vec!["-c".into(), c.clone(), "sset".into(), "Right DAC Mux".into(), "DAC_R1".into()],
-        vec!["-c".into(), c.clone(), "sset".into(), "Left Line Mixer DACL1".into(), "on".into()],
-        vec!["-c".into(), c.clone(), "sset".into(), "Right Line Mixer DACR1".into(), "on".into()],
-        vec!["-c".into(), c.clone(), "sset".into(), "Line DAC".into(), line_dac, "unmute".into()],
-        vec!["-c".into(), c.clone(), "sset".into(), "Line".into(), "127".into(), "unmute".into()],
-        vec!["-c".into(), c, "sset".into(), "PCM".into(), "127".into(), "unmute".into()],
-    ]
-}
-
 /// Build the `amixer` stdin script (`amixer -c <card> -s`) for one-shot codec routing init.
 pub fn build_amixer_init_script(profile: AmplifierProfile) -> String {
     let line_dac = profile.max_line_dac();
@@ -133,27 +101,6 @@ pub fn build_amixer_master_pcm_mute_command(card: u32, muted: bool) -> Vec<Strin
         "sset".into(),
         "PCM".into(),
         if muted { "mute" } else { "unmute" }.into(),
-    ]
-}
-
-/// Build an `amixer` command for a dedicated background-only channel (e.g., separate analog
-/// line-in path) where `duck_db` attenuates background music without affecting foreground prompts.
-pub fn build_amixer_pcm_command(
-    card: u32,
-    step: u8,
-    duck_db: u8,
-    muted: bool,
-) -> Vec<String> {
-    let base_pcm = volume_step_to_tlv320_pcm(step);
-    let effective_pcm = apply_pcm_duck_db(base_pcm, duck_db);
-    let mute_str = if muted { "mute" } else { "unmute" };
-    vec![
-        "-c".into(),
-        card.to_string(),
-        "sset".into(),
-        "PCM".into(),
-        effective_pcm.to_string(),
-        mute_str.into(),
     ]
 }
 
@@ -769,18 +716,23 @@ mod tests {
         assert_eq!(volume_step_to_tlv320_pcm(0), 0);
         assert_eq!(volume_step_to_tlv320_pcm(63), 127);
         assert_eq!(volume_step_to_tlv320_pcm(99), 127);
-        assert_eq!(volume_step_to_line_dac(63, AmplifierProfile::StandardLine), 118);
-        assert_eq!(volume_step_to_line_dac(63, AmplifierProfile::BoseExternalAmp), 114);
-        assert_eq!(apply_pcm_duck_db(100, 12), 76);
-        assert_eq!(apply_pcm_duck_db(10, 36), 0);
+        assert_eq!(AmplifierProfile::StandardLine.max_line_dac(), 118);
+        assert_eq!(AmplifierProfile::BoseExternalAmp.max_line_dac(), 114);
 
-        let init_cmds = build_amixer_init_commands(0, AmplifierProfile::BoseExternalAmp);
-        assert_eq!(init_cmds.len(), 7);
-        assert!(init_cmds.iter().any(|c| c.contains(&"DAC_L1".to_string())));
-        assert!(init_cmds.iter().any(|c| c.contains(&"114".to_string())));
+        let std_script = build_amixer_init_script(AmplifierProfile::StandardLine);
+        assert!(std_script.contains("DAC_L1"));
+        assert!(std_script.contains("sset 'Line DAC' 118 unmute"));
+        let bose_script = build_amixer_init_script(AmplifierProfile::BoseExternalAmp);
+        assert!(bose_script.contains("sset 'Line DAC' 114 unmute"));
 
-        let pcm_cmd = build_amixer_pcm_command(0, 63, 12, false);
-        assert_eq!(pcm_cmd, vec!["-c", "0", "sset", "PCM", "103", "unmute"]);
+        assert_eq!(
+            build_amixer_master_pcm_gain_command(0, 63),
+            vec!["-c", "0", "sset", "PCM", "127"]
+        );
+        assert_eq!(
+            build_amixer_master_pcm_mute_command(0, true),
+            vec!["-c", "0", "sset", "PCM", "mute"]
+        );
     }
 
     #[test]

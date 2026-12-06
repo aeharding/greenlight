@@ -1,0 +1,849 @@
+use super::*;
+
+#[test]
+fn exact_wire_frames_match_vim_app_disassembly() {
+    let hb = VipMessage::empty(MSG_HB_RESP).encode();
+    assert_eq!(hb[0], 0x30);
+    assert_eq!(hb[1], 0x00);
+    assert_eq!(hb[2], 0x00);
+    assert_eq!(hb[19], 0x30);
+
+    let ph_on = VipMessage::ascii_bool(MSG_POWER_HOLD, true).encode();
+    assert_eq!(&ph_on[0..4], &[0x43, 0x00, 0x01, 0x31]);
+    assert_eq!(ph_on[19], 0x75);
+
+    let pdr_on = VipMessage::ascii_bool(MSG_MAP_POWERDOWN_READY, true).encode();
+    assert_eq!(&pdr_on[0..4], &[0x51, 0x00, 0x01, 0x31]);
+    assert_eq!(pdr_on[19], 0x83);
+
+    let cam_on = VipMessage::ascii_bool(MSG_CAM_PWR_EN, true).encode();
+    assert_eq!(&cam_on[0..4], &[0x4b, 0x00, 0x01, 0x31]);
+    assert_eq!(cam_on[19], 0x7d);
+}
+
+#[test]
+fn heartbeat_and_ack_state_machine() {
+    let mut st = VipLinkState::new();
+    let req = VipMessage::empty(MSG_HB_REQ).encode();
+
+    let (tx1, sd1) = st.next_tx_frame();
+    assert_eq!(tx1, FRAME_IDLE);
+    assert!(!sd1);
+
+    let (rx1, _) = st.on_rx_frame(&req, sd1);
+    assert!(matches!(rx1, RxFrame::Data(ref m) if m.msg_id == MSG_HB_REQ));
+    assert_eq!(st.hb_requests, 1);
+
+    // Next IRQ must send ACK for VIP's HB request
+    let (tx2, sd2) = st.next_tx_frame();
+    assert_eq!(tx2, FRAME_ACK);
+    assert!(!sd2);
+    let _ = st.on_rx_frame(&FRAME_IDLE, sd2);
+
+    // Following IRQ sends our queued HB response (0x0030)
+    let (tx3, sd3) = st.next_tx_frame();
+    assert_eq!(tx3[0], 0x30);
+    assert_eq!(tx3[19], 0x30);
+    assert!(sd3);
+    let _ = st.on_rx_frame(&FRAME_IDLE, sd3);
+
+    // Next IRQ clocks in VIP's ACK and pops our HB response
+    let (tx4, sd4) = st.next_tx_frame();
+    assert_eq!(tx4, FRAME_IDLE);
+    assert!(!sd4);
+    let (rx4, _) = st.on_rx_frame(&FRAME_ACK, sd4);
+    assert_eq!(rx4, RxFrame::Ack);
+    assert_eq!(st.tx_queue_len(), 0);
+}
+
+#[test]
+fn safe_shutdown_and_reverse_events_decode() {
+    let mut st = VipLinkState::new();
+    let sd = VipMessage::empty(MSG_SAFE_SHUTDOWN).encode();
+    let (_, evs) = st.on_rx_frame(&sd, false);
+    assert!(st.safe_shutdown_seen);
+    assert_eq!(
+        evs,
+        vec![CarEvent::Power(PowerEvent::ShutdownRequested {
+            reason: ShutdownReason::AccOff,
+            deadline_ms: 3000
+        })]
+    );
+
+    let rev = VipMessage {
+        msg_id: MSG_GPIO_STATUS,
+        payload: vec![1, 1, 1, 1, 0, 0, 1, 0],
+    }
+    .encode();
+    let (_, evs2) = st.on_rx_frame(&rev, false);
+    assert_eq!(
+        evs2,
+        vec![
+            CarEvent::Camera(CameraEvent::CameraPowerGood { ok: true }),
+            CarEvent::Camera(CameraEvent::ReverseChanged {
+                engaged: true,
+                source: ReverseSource::VehicleBus
+            }),
+        ]
+    );
+
+    let acc_off = VipMessage {
+        msg_id: MSG_POWER_MODE,
+        payload: vec![0x02, 0x00],
+    }
+    .encode();
+    let (_, evs3) = st.on_rx_frame(&acc_off, false);
+    assert!(st.acc_off_seen);
+    assert_eq!(evs3, vec![CarEvent::Power(PowerEvent::AccChanged { on: false })]);
+
+    let rot = VipMessage {
+        msg_id: MSG_COMMANDER_ROTARY_CW,
+        payload: vec![2],
+    }
+    .encode();
+    let (_, evs4) = st.on_rx_frame(&rot, false);
+    assert_eq!(
+        evs4,
+        vec![CarEvent::Input(InputEvent::Rotary {
+            id: RotaryId::Commander,
+            delta: 2
+        })]
+    );
+
+    // SWC Voice / Siri key (0x008f) + VBS_RADIO status (0x0110) decode cleanly
+    let voice = VipMessage {
+        msg_id: 0x008f,
+        payload: vec![1],
+    }
+    .encode();
+    let (_, evs5) = st.on_rx_frame(&voice, false);
+    assert_eq!(
+        evs5,
+        vec![CarEvent::Input(InputEvent::Button {
+            key: CarKey::SwcVoice,
+            pressed: true,
+        })]
+    );
+
+    let psn = tuner::TauPsnStatus::from_na_tuned(
+        greenlight_hal::TunerBand::Fm,
+        89_900,
+        tuner::RADIO_MODE_NORMAL,
+        Some("WORT    "),
+    )
+    .to_vip_message()
+    .encode();
+    let stereo = tuner::TauRadioStatus {
+        ant_b_status: None,
+        stereo: Some(true),
+        preset_channel: None,
+    }
+    .to_vip_message()
+    .encode();
+    let rssi = tuner::TauTestModeMetrics {
+        electric_strength: 91,
+        offset: 0,
+        contiguity: 0,
+        multipath: 0,
+        quality: 91,
+        auto_gain: 0,
+        pilot: 1,
+    }
+    .to_vip_message()
+    .encode();
+    // Verified VBS_RADIO 0x0198/0x0196/0x01b5 stays gated OFF by default on live VIP RX until vehicle TAU test.
+    let (_, evs6_gated) = st.on_rx_frame(&psn, false);
+    assert!(evs6_gated.is_empty());
+
+    st.set_vip_radio_rx_enabled(true);
+    let (_, evs6_psn) = st.on_rx_frame(&psn, false);
+    assert_eq!(
+        evs6_psn,
+        vec![CarEvent::Tuner(TunerEvent::Tuned {
+            band: greenlight_hal::TunerBand::Fm,
+            freq_khz: 89_900,
+            station_name: Some("WORT".into()),
+            stereo: false,
+            signal_strength: 0,
+        })]
+    );
+    let (_, evs6_st) = st.on_rx_frame(&stereo, false);
+    assert_eq!(
+        evs6_st,
+        vec![CarEvent::Tuner(TunerEvent::Tuned {
+            band: greenlight_hal::TunerBand::Fm,
+            freq_khz: 89_900,
+            station_name: Some("WORT".into()),
+            stereo: true,
+            signal_strength: 0,
+        })]
+    );
+    let (_, evs6_rssi) = st.on_rx_frame(&rssi, false);
+    assert_eq!(
+        evs6_rssi,
+        vec![CarEvent::Tuner(TunerEvent::Tuned {
+            band: greenlight_hal::TunerBand::Fm,
+            freq_khz: 89_900,
+            station_name: Some("WORT".into()),
+            stereo: true,
+            signal_strength: 91,
+        })]
+    );
+}
+
+#[test]
+fn rotary_zero_step_empty_clamping_and_full_duplex_burst_no_dropped_ticks() {
+    let mut st = VipLinkState::new();
+
+    // Explicit zero-step payload [0x00] MUST NOT emit a phantom rotary tick!
+    let zero_cw = VipMessage {
+        msg_id: MSG_COMMANDER_ROTARY_CW,
+        payload: vec![0],
+    }
+    .encode();
+    let (_, evs_zero) = st.on_rx_frame(&zero_cw, false);
+    assert!(evs_zero.is_empty());
+
+    let zero_ccw = VipMessage {
+        msg_id: MSG_COMMANDER_ROTARY_CCW,
+        payload: vec![0],
+    }
+    .encode();
+    assert!(st.on_rx_frame(&zero_ccw, false).1.is_empty());
+
+    // Empty payload (len 0) -> 1 detent tick; corrupt high byte -> clamped to 16
+    let empty_cw = VipMessage::empty(MSG_COMMANDER_ROTARY_CW).encode();
+    assert_eq!(
+        st.on_rx_frame(&empty_cw, false).1,
+        vec![CarEvent::Input(InputEvent::Rotary {
+            id: RotaryId::Commander,
+            delta: 1
+        })]
+    );
+    let huge_ccw = VipMessage {
+        msg_id: MSG_COMMANDER_ROTARY_CCW,
+        payload: vec![250],
+    }
+    .encode();
+    assert_eq!(
+        st.on_rx_frame(&huge_ccw, false).1,
+        vec![CarEvent::Input(InputEvent::Rotary {
+            id: RotaryId::Commander,
+            delta: -VIP_MAX_ROTARY_STEPS_PER_FRAME
+        })]
+    );
+
+    // Full-duplex fast rotation burst interleaved with outbound TX heartbeat + bad-checksum NACK retry:
+    // verify ZERO rotary ticks are dropped!
+    let mut st2 = VipLinkState::new();
+    st2.enqueue_heartbeat();
+
+    // IRQ 1: i.MX6 transmits HB_RESP while VIP simultaneously sends CW [1]
+    let (tx1, sd1) = st2.next_tx_frame();
+    assert!(sd1);
+    assert_eq!(tx1[0], MSG_HB_RESP as u8);
+    let cw1 = VipMessage {
+        msg_id: MSG_COMMANDER_ROTARY_CW,
+        payload: vec![1],
+    }
+    .encode();
+    let (_, e1) = st2.on_rx_frame(&cw1, sd1);
+    assert_eq!(
+        e1,
+        vec![CarEvent::Input(InputEvent::Rotary {
+            id: RotaryId::Commander,
+            delta: 1
+        })]
+    );
+
+    // IRQ 2: i.MX6 sends FRAME_ACK for CW [1] while VIP simultaneously sends CW [2]
+    let (tx2, sd2) = st2.next_tx_frame();
+    assert_eq!(tx2, FRAME_ACK);
+    assert!(!sd2);
+    let cw2 = VipMessage {
+        msg_id: MSG_COMMANDER_ROTARY_CW,
+        payload: vec![2],
+    }
+    .encode();
+    let (_, e2) = st2.on_rx_frame(&cw2, sd2);
+    assert_eq!(
+        e2,
+        vec![CarEvent::Input(InputEvent::Rotary {
+            id: RotaryId::Commander,
+            delta: 2
+        })]
+    );
+
+    // IRQ 3: i.MX6 sends FRAME_ACK for CW [2], VIP sends corrupted CW [1] -> triggers NACK
+    let (tx3, sd3) = st2.next_tx_frame();
+    assert_eq!(tx3, FRAME_ACK);
+    let mut bad_cw = cw1;
+    bad_cw[19] ^= 0xff;
+    let (rx3, e3) = st2.on_rx_frame(&bad_cw, sd3);
+    assert!(matches!(rx3, RxFrame::BadChecksum { .. }));
+    assert!(e3.is_empty());
+
+    // IRQ 4: i.MX6 sends FRAME_NACK and VIP retransmits valid CW [1] -> tick recovered!
+    let (tx4, sd4) = st2.next_tx_frame();
+    assert_eq!(tx4, FRAME_NACK);
+    let (_, e4) = st2.on_rx_frame(&cw1, sd4);
+    assert_eq!(
+        e4,
+        vec![CarEvent::Input(InputEvent::Rotary {
+            id: RotaryId::Commander,
+            delta: 1
+        })]
+    );
+}
+
+#[test]
+fn overlapping_buttons_and_spurious_release_frames_handled_cleanly() {
+    let mut st = VipLinkState::new();
+
+    // Stray MSG_ALL_BUTTONS_RELEASED (0x008a) during idle/rotation emits ZERO events
+    let all_rel = VipMessage::empty(MSG_ALL_BUTTONS_RELEASED).encode();
+    assert!(st.on_rx_frame(&all_rel, false).1.is_empty());
+
+    // Overlapping presses: CommanderPush (0x009e) + CommanderRight (0x00a1)
+    let push_dn = VipMessage {
+        msg_id: 0x009e,
+        payload: vec![1],
+    }
+    .encode();
+    let right_dn = VipMessage {
+        msg_id: 0x00a1,
+        payload: vec![1],
+    }
+    .encode();
+    assert_eq!(
+        st.on_rx_frame(&push_dn, false).1,
+        vec![CarEvent::Input(InputEvent::Button {
+            key: CarKey::CommanderPush,
+            pressed: true
+        })]
+    );
+    // Duplicate key-down bounce while already pressed is deduplicated!
+    assert!(st.on_rx_frame(&push_dn, false).1.is_empty());
+
+    assert_eq!(
+        st.on_rx_frame(&right_dn, false).1,
+        vec![CarEvent::Input(InputEvent::Button {
+            key: CarKey::CommanderRight,
+            pressed: true
+        })]
+    );
+    assert_eq!(
+        st.pressed_buttons(),
+        &[CarKey::CommanderPush, CarKey::CommanderRight]
+    );
+
+    // MSG_ALL_BUTTONS_RELEASED releases BOTH keys cleanly (no stuck Push!)
+    let (_, rel_evs) = st.on_rx_frame(&all_rel, false);
+    assert_eq!(
+        rel_evs,
+        vec![
+            CarEvent::Input(InputEvent::Button {
+                key: CarKey::CommanderPush,
+                pressed: false
+            }),
+            CarEvent::Input(InputEvent::Button {
+                key: CarKey::CommanderRight,
+                pressed: false
+            }),
+        ]
+    );
+    assert!(st.pressed_buttons().is_empty());
+
+    // Subsequent redundant explicit release [0x00] emits ZERO spurious release frames!
+    let push_up = VipMessage {
+        msg_id: 0x009e,
+        payload: vec![0],
+    }
+    .encode();
+    assert!(st.on_rx_frame(&push_up, false).1.is_empty());
+}
+
+#[test]
+fn fmvss111_powerdown_guard_inhibits_shutdown_while_reverse_engaged() {
+    // Never allow Safe_Shutdown or ACC-OFF powerdown while Reverse is active!
+    assert!(!should_trigger_powerdown(true, true, false, true));
+    assert!(!should_trigger_powerdown(true, false, true, true));
+    assert!(!should_trigger_powerdown(true, true, true, true));
+
+    // Proceeds immediately once Reverse disengages (and never if handle_shutdown == false)
+    assert!(should_trigger_powerdown(true, true, false, false));
+    assert!(should_trigger_powerdown(true, false, true, false));
+    assert!(!should_trigger_powerdown(true, false, false, false));
+    assert!(!should_trigger_powerdown(false, true, true, false));
+}
+
+#[test]
+fn p0_1_fmvss111_acc_recovery_clears_safe_shutdown_and_reverse_sources_or_independently() {
+    let mut st = VipLinkState::new();
+
+    // 1. Safe_Shutdown during Reverse -> ACC ON (0x0044=[0x01]) -> shift out of Reverse:
+    //    MUST clear safe_shutdown_seen so exiting Reverse does NOT shut down while driving!
+    let gpio_rev_on = VipMessage {
+        msg_id: MSG_GPIO_STATUS,
+        payload: vec![0, 1, 0, 1],
+    }
+    .encode();
+    let _ = st.on_rx_frame(&gpio_rev_on, false);
+    assert!(st.is_bus_reverse_engaged());
+
+    let sd = VipMessage::empty(MSG_SAFE_SHUTDOWN).encode();
+    let _ = st.on_rx_frame(&sd, false);
+    assert!(st.safe_shutdown_seen);
+    assert!(!should_trigger_powerdown(
+        true,
+        st.safe_shutdown_seen,
+        false,
+        st.is_bus_reverse_engaged()
+    ));
+
+    let acc_on = VipMessage {
+        msg_id: MSG_POWER_MODE,
+        payload: vec![0x01, 0x00],
+    }
+    .encode();
+    let _ = st.on_rx_frame(&acc_on, false);
+    assert!(!st.safe_shutdown_seen);
+    assert!(!st.acc_off_seen);
+
+    // 2. Lagging 0x0118[1]=0 while 0x00c0[3]=1 MUST NOT cancel Reverse!
+    let lamp_off = VipMessage {
+        msg_id: MSG_REVERSE_LAMP,
+        payload: vec![0x00, 0x00],
+    }
+    .encode();
+    let (_, evs_lag) = st.on_rx_frame(&lamp_off, false);
+    assert!(evs_lag.is_empty());
+    assert!(st.is_bus_reverse_engaged());
+
+    // Shifting out of Reverse (0x00c0[3]=0) emits ReverseChanged(false) and does NOT trigger powerdown!
+    let gpio_rev_off = VipMessage {
+        msg_id: MSG_GPIO_STATUS,
+        payload: vec![0, 1, 0, 0],
+    }
+    .encode();
+    let (_, evs_exit) = st.on_rx_frame(&gpio_rev_off, false);
+    assert!(!st.is_bus_reverse_engaged());
+    assert!(evs_exit.contains(&CarEvent::Camera(CameraEvent::ReverseChanged {
+        engaged: false,
+        source: ReverseSource::VehicleBus,
+    })));
+    assert!(!should_trigger_powerdown(
+        true,
+        st.safe_shutdown_seen,
+        false,
+        st.is_bus_reverse_engaged()
+    ));
+
+    // 3. Symmetric check: 0x0118[1]=1 stays active across 0x00c0[3]=0, and Ignition Run (0x00e2=[1])
+    //    also clears latched safe_shutdown_seen & acc_off_seen.
+    let lamp_on = VipMessage {
+        msg_id: MSG_REVERSE_LAMP,
+        payload: vec![0x00, 0x01],
+    }
+    .encode();
+    let (_, evs_lamp_on) = st.on_rx_frame(&lamp_on, false);
+    assert_eq!(
+        evs_lamp_on,
+        vec![CarEvent::Camera(CameraEvent::ReverseChanged {
+            engaged: true,
+            source: ReverseSource::VehicleBus,
+        })]
+    );
+    let (_, evs_gpio_zero) = st.on_rx_frame(&gpio_rev_off, false);
+    assert!(!evs_gpio_zero.iter().any(|e| matches!(
+        e,
+        CarEvent::Camera(CameraEvent::ReverseChanged { engaged: false, .. })
+    )));
+    assert!(st.is_bus_reverse_engaged());
+
+    let acc_off = VipMessage {
+        msg_id: MSG_SYS_POWER_STATE,
+        payload: vec![0x02, 0x00],
+    }
+    .encode();
+    let _ = st.on_rx_frame(&acc_off, false);
+    let _ = st.on_rx_frame(&sd, false);
+    assert!(st.acc_off_seen && st.safe_shutdown_seen);
+
+    let ign_run = VipMessage {
+        msg_id: MSG_CAN_IGNITION,
+        payload: vec![0x01],
+    }
+    .encode();
+    let _ = st.on_rx_frame(&ign_run, false);
+    assert!(!st.safe_shutdown_seen);
+    assert!(!st.acc_off_seen);
+}
+
+#[test]
+fn atod_0081_0083_capture_and_explicit_calibration_fail_closed() {
+    let mut st = VipLinkState::new();
+    assert_eq!(st.atod_frames_rx, 0);
+    assert!(st.last_atod_sample().is_none());
+    assert!(!st.is_atod_calibrated());
+
+    // Empty ATOD payload is rejected cleanly
+    let empty = VipMessage::empty(MSG_ATOD_RESPONSE_1).encode();
+    let (_, evs0) = st.on_rx_frame(&empty, false);
+    assert!(evs0.is_empty());
+    assert_eq!(st.atod_frames_rx, 0);
+    assert!(st.last_atod_sample().is_none());
+
+    // Valid 0x0081 LE 10-bit ADC sample while uncalibrated: captured raw, ZERO HAL event!
+    let frame_81 = VipMessage {
+        msg_id: MSG_ATOD_RESPONSE_1,
+        payload: vec![0x00, 0x03, 0xaa],
+    }
+    .encode();
+    let (_, evs1) = st.on_rx_frame(&frame_81, false);
+    assert!(evs1.is_empty());
+    assert_eq!(st.atod_frames_rx, 1);
+    let s1 = st.last_atod_sample().expect("captured 0x0081 ATOD sample");
+    assert_eq!(s1.msg_id, MSG_ATOD_RESPONSE_1);
+    assert_eq!(s1.payload_bytes(), &[0x00, 0x03, 0xaa]);
+    assert_eq!(s1.raw_u16(0, false), Some(768));
+
+    let cal = AtodCalibration {
+        msg_id: MSG_ATOD_RESPONSE_1,
+        byte_offset: 0,
+        width: AtodSampleWidth::U16(AtodByteOrder::LittleEndian),
+        numerator_mv: 16_000,
+        denominator: 1024,
+        offset_mv: 300,
+        min_valid_mv: 5_000,
+        max_valid_mv: 20_000,
+    };
+    assert_eq!(s1.to_millivolts(&cal), Some(12_300));
+
+    // 0x0083 BE sample at offset 1: 0x0300 = 768 counts -> 12300 mV
+    let frame_83 = VipMessage {
+        msg_id: MSG_ATOD_RESPONSE_2,
+        payload: vec![0x01, 0x03, 0x00],
+    }
+    .encode();
+    let _ = st.on_rx_frame(&frame_83, false);
+    assert_eq!(st.atod_frames_rx, 2);
+    let s2 = st.last_atod_sample().expect("captured 0x0083 ATOD sample");
+    assert_eq!(s2.msg_id, MSG_ATOD_RESPONSE_2);
+    // Mismatched msg_id (0x0081 cal applied to 0x0083 sample) MUST fail closed!
+    assert_eq!(s2.to_millivolts(&cal), None);
+
+    let cal_be = AtodCalibration {
+        msg_id: MSG_ATOD_RESPONSE_2,
+        byte_offset: 1,
+        width: AtodSampleWidth::U16(AtodByteOrder::BigEndian),
+        ..cal
+    };
+    assert_eq!(s2.to_millivolts(&cal_be), Some(12_300));
+
+    // Fail-closed checks: zero denominator, out-of-bounds offset, and out-of-range mV
+    assert_eq!(
+        s2.to_millivolts(&AtodCalibration {
+            denominator: 0,
+            ..cal_be
+        }),
+        None
+    );
+    assert_eq!(
+        s2.to_millivolts(&AtodCalibration {
+            byte_offset: 2,
+            ..cal_be
+        }),
+        None
+    );
+    assert_eq!(
+        s2.to_millivolts(&AtodCalibration {
+            min_valid_mv: 13_000,
+            ..cal_be
+        }),
+        None
+    );
+}
+
+#[test]
+fn atod_two_point_calibration_emits_hal_battery_voltage_mv_and_rejects_faults() {
+    // DPS-150 two-point calibration: 11.500 V -> raw 652, 14.200 V -> raw 805 (~17.647 mV/LSB)
+    let cal = AtodCalibration::from_two_points(
+        MSG_ATOD_RESPONSE_1,
+        2,
+        AtodSampleWidth::U16(AtodByteOrder::LittleEndian),
+        652,
+        11_500,
+        805,
+        14_200,
+    )
+    .unwrap();
+    assert!(cal.is_valid());
+    assert!((cal.raw_to_mv(652).unwrap() as i32 - 11_500).abs() <= 5);
+    assert!((cal.raw_to_mv(805).unwrap() as i32 - 14_200).abs() <= 5);
+    let mid_mv = cal.raw_to_mv(714).unwrap();
+    assert!((mid_mv as i32 - 12_594).abs() <= 15);
+
+    // JSON roundtrip for Layer-1 bench calibration config persistence
+    let json = serde_json::to_string(&cal).unwrap();
+    let back: AtodCalibration = serde_json::from_str(&json).unwrap();
+    assert_eq!(cal, back);
+
+    // Pegged 0xFFFF ADC fault (> 20_000 mV) returns None fail-closed
+    assert_eq!(cal.raw_to_mv(0xffff), None);
+    let fault_payload = [0x00, 0x01, 0xff, 0xff];
+    let fault_reading = decode_atod_frame(MSG_ATOD_RESPONSE_1, &fault_payload, Some(&cal)).unwrap();
+    assert_eq!(fault_reading.raw_adc, 0xffff);
+    assert_eq!(fault_reading.voltage_mv, None);
+
+    // Negative decoded voltage returns None
+    let neg_cal = AtodCalibration {
+        msg_id: MSG_ATOD_RESPONSE_1,
+        byte_offset: 0,
+        width: AtodSampleWidth::U16(AtodByteOrder::LittleEndian),
+        numerator_mv: 10_000,
+        denominator: 1_000,
+        offset_mv: -5_000,
+        min_valid_mv: 0,
+        max_valid_mv: MAX_PLAUSIBLE_BATTERY_MV,
+    };
+    assert_eq!(neg_cal.raw_to_mv(0), None);
+
+    // Zero scale rejected
+    let zero_scale = AtodCalibration {
+        numerator_mv: 0,
+        ..neg_cal
+    };
+    assert!(!zero_scale.is_valid());
+    assert_eq!(zero_scale.raw_to_mv(500), None);
+
+    // byte_offset = usize::MAX does not panic/overflow
+    let overflow_cal = AtodCalibration {
+        byte_offset: usize::MAX,
+        ..cal
+    };
+    assert!(!overflow_cal.is_valid());
+    assert_eq!(
+        decode_atod_frame(MSG_ATOD_RESPONSE_1, &[0x01, 0x02, 0x03, 0x04], Some(&overflow_cal)),
+        None
+    );
+
+    // Reject non-ATOD msg_id, U8 raw_high > 255, and out-of-bounds offset
+    assert!(
+        AtodCalibration::from_two_points(
+            MSG_POWER_HOLD,
+            0,
+            AtodSampleWidth::U16(AtodByteOrder::LittleEndian),
+            650,
+            11_500,
+            800,
+            14_200,
+        )
+        .is_err()
+    );
+    assert!(
+        AtodCalibration::from_two_points(
+            MSG_ATOD_RESPONSE_1,
+            0,
+            AtodSampleWidth::U8,
+            100,
+            11_500,
+            300,
+            14_200,
+        )
+        .is_err()
+    );
+    assert!(
+        AtodCalibration::from_two_points(
+            MSG_ATOD_RESPONSE_1,
+            15,
+            AtodSampleWidth::U16(AtodByteOrder::LittleEndian),
+            650,
+            11_500,
+            800,
+            14_200,
+        )
+        .is_err()
+    );
+
+    // Uncalibrated decode_atod_frame preserves raw ADC count without guessing mV
+    let uncal = decode_atod_frame(MSG_ATOD_RESPONSE_2, &[0x2a, 0x02], None).unwrap();
+    assert_eq!(uncal.raw_adc, 0x022a);
+    assert_eq!(uncal.voltage_mv, None);
+
+    // Wire into VipLinkState: calibrated 0x0081 emits CarEvent::Power(PowerEvent::BatteryVoltageMv)!
+    let mut st = VipLinkState::new();
+    // Attempting to install an invalid calibration is ignored fail-closed
+    st.set_atod_calibration(Some(zero_scale));
+    assert!(!st.is_atod_calibrated());
+
+    st.set_atod_calibration(Some(cal));
+    assert!(st.is_atod_calibrated());
+
+    let good_frame = VipMessage {
+        msg_id: MSG_ATOD_RESPONSE_1,
+        payload: vec![0x00, 0x01, (714u16 & 0xff) as u8, (714u16 >> 8) as u8],
+    }
+    .encode();
+    let (_, evs_good) = st.on_rx_frame(&good_frame, false);
+    assert_eq!(
+        evs_good,
+        vec![CarEvent::Power(PowerEvent::BatteryVoltageMv {
+            voltage_mv: mid_mv
+        })]
+    );
+
+    // Wrong MsgID (0x0083) emits zero BatteryVoltageMv events when calibrated to 0x0081
+    let other_frame = VipMessage {
+        msg_id: MSG_ATOD_RESPONSE_2,
+        payload: vec![0x00, 0x01, (714u16 & 0xff) as u8, (714u16 >> 8) as u8],
+    }
+    .encode();
+    let (_, evs_other) = st.on_rx_frame(&other_frame, false);
+    assert!(evs_other.is_empty());
+
+    // Pegged 0xFFFF fault frame on 0x0081 emits zero BatteryVoltageMv events (fail-closed!)
+    let fault_frame = VipMessage {
+        msg_id: MSG_ATOD_RESPONSE_1,
+        payload: fault_payload.to_vec(),
+    }
+    .encode();
+    let (_, evs_fault) = st.on_rx_frame(&fault_frame, false);
+    assert!(evs_fault.is_empty());
+
+    // U8 calibration works end-to-end through VipLinkState too
+    let cal_u8 = AtodCalibration::from_two_points(
+        MSG_ATOD_RESPONSE_2,
+        3,
+        AtodSampleWidth::U8,
+        115,
+        11_500,
+        142,
+        14_200,
+    )
+    .unwrap();
+    st.set_atod_calibration(Some(cal_u8));
+    let u8_frame = VipMessage {
+        msg_id: MSG_ATOD_RESPONSE_2,
+        payload: vec![0xaa, 0xbb, 0xcc, 126],
+    }
+    .encode();
+    let (_, evs_u8) = st.on_rx_frame(&u8_frame, false);
+    assert_eq!(
+        evs_u8,
+        vec![CarEvent::Power(PowerEvent::BatteryVoltageMv {
+            voltage_mv: 12_600
+        })]
+    );
+}
+
+#[test]
+fn door_unlock_rule_validates_strictly_and_emits_power_event_on_match() {
+    // Reserved MsgIDs, zero mask, out-of-range offset, or unmasked expected bits fail closed.
+    for bad in [
+        DoorUnlockRule {
+            msg_id: MSG_ATOD_RESPONSE_1,
+            byte_offset: 0,
+            mask: 0x01,
+            expected: 0x01,
+        },
+        DoorUnlockRule {
+            msg_id: MSG_SAFE_SHUTDOWN,
+            byte_offset: 0,
+            mask: 0x01,
+            expected: 0x01,
+        },
+        DoorUnlockRule {
+            msg_id: MSG_REVERSE_LAMP,
+            byte_offset: 1,
+            mask: 0x01,
+            expected: 0x01,
+        },
+        DoorUnlockRule {
+            msg_id: tuner::MSG_HD_RADIO_STATUS,
+            byte_offset: 0,
+            mask: 0x01,
+            expected: 0x01,
+        },
+        DoorUnlockRule {
+            msg_id: tuner::MSG_AM_SOUND_SELECT,
+            byte_offset: 0,
+            mask: 0x01,
+            expected: 0x01,
+        },
+        DoorUnlockRule {
+            msg_id: tuner::MSG_TAU_SOURCE_CHANGE,
+            byte_offset: 0,
+            mask: 0x01,
+            expected: 0x01,
+        },
+        DoorUnlockRule {
+            msg_id: tuner::MSG_RDS_TEXT_RESP,
+            byte_offset: 0,
+            mask: 0x01,
+            expected: 0x01,
+        },
+        DoorUnlockRule {
+            msg_id: 0x0380,
+            byte_offset: 0,
+            mask: 0x01,
+            expected: 0x01,
+        },
+        DoorUnlockRule {
+            msg_id: 0x02a0,
+            byte_offset: 16,
+            mask: 0x01,
+            expected: 0x01,
+        },
+        DoorUnlockRule {
+            msg_id: 0x02a0,
+            byte_offset: 0,
+            mask: 0x00,
+            expected: 0x00,
+        },
+        DoorUnlockRule {
+            msg_id: 0x02a0,
+            byte_offset: 0,
+            mask: 0x01,
+            expected: 0x02,
+        },
+        DoorUnlockRule {
+            msg_id: 0x0400,
+            byte_offset: 0,
+            mask: 0x01,
+            expected: 0x01,
+        },
+    ] {
+        assert!(!bad.is_valid(), "invalid rule must fail closed: {bad:?}");
+        let mut st = VipLinkState::new();
+        st.set_door_unlock_rule(Some(bad));
+        assert!(st.door_unlock_rule().is_none());
+    }
+
+    // Valid custom BCM MsgID matches only when (payload[offset] & mask) == expected.
+    let rule = DoorUnlockRule {
+        msg_id: 0x02a0,
+        byte_offset: 2,
+        mask: 0x04,
+        expected: 0x04,
+    };
+    assert!(rule.is_valid());
+    let mut st = VipLinkState::new();
+    st.set_door_unlock_rule(Some(rule));
+
+    let non_match = VipMessage {
+        msg_id: 0x02a0,
+        payload: vec![0x00, 0x00, 0x01],
+    }
+    .encode();
+    let (_, evs0) = st.on_rx_frame(&non_match, false);
+    assert!(evs0.is_empty());
+
+    let matched = VipMessage {
+        msg_id: 0x02a0,
+        payload: vec![0x00, 0x00, 0x05],
+    }
+    .encode();
+    let (_, evs1) = st.on_rx_frame(&matched, false);
+    assert_eq!(evs1, vec![CarEvent::Power(PowerEvent::DoorUnlockWake)]);
+}
