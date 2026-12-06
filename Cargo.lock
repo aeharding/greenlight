@@ -153,6 +153,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "greenlight-sync"
+version = "0.1.0"
+dependencies = [
+ "greenlight-hal",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

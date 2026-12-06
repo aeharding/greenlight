@@ -1,0 +1,16 @@
+[package]
+name = "greenlight-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounded post-drive VIP power-hold, WL1285Q Home Wi-Fi STA sync, and Ed25519-signed OTA staging for Greenlight OS"
+
+[[bin]]
+name = "greenlight-sync"
+path = "src/main.rs"
+
+[dependencies]
+greenlight-hal.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
