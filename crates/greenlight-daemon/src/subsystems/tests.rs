@@ -362,9 +362,27 @@ fn issue9_audio_dsp_music_only_mute_prompt_floor_and_live_fm_rds() {
         subsys.audio.stream_volume(HalAudioStream::Navigation),
         MIN_PROMPT_VOLUME_FLOOR
     );
-    // Pressing Mute during Navigation NEVER mutes the Nav prompt!
+    // Pressing Mute during Navigation NEVER mutes the Nav prompt, shows Music mute toggle honestly
+    // on the HUD, AND preserves the Navigation volume latch for the very next volume turn!
     subsys.on_mute_toggle(300, &mut engine, 0.3);
     assert!(!subsys.audio.hardware().last_muted);
+    assert_eq!(engine.frame().vol_stream, greenlight_kodo::state::AudioStream::Music);
+    assert!(!engine.frame().vol_muted); // toggled from muted -> unmuted!
+    subsys.on_mute_toggle(320, &mut engine, 0.32);
+    assert!(!subsys.audio.hardware().last_muted);
+    assert_eq!(engine.frame().vol_stream, greenlight_kodo::state::AudioStream::Music);
+    assert!(engine.frame().vol_muted); // toggled back to muted!
+    subsys.on_volume_delta(2, 340, &mut engine, 0.34);
+    assert_eq!(
+        subsys.audio.stream_volume(HalAudioStream::Navigation),
+        MIN_PROMPT_VOLUME_FLOOR + 2,
+        "turning volume immediately after Mute MUST continue modifying latched Navigation!"
+    );
+    assert_eq!(engine.frame().vol_stream, greenlight_kodo::state::AudioStream::Nav);
+    assert!(
+        subsys.audio.state(340).music_muted,
+        "adjusting latched Navigation volume MUST NOT unmute Music!"
+    );
 
     // Live UART5 RS-485 jciTds RDS bytes populate Kodo's zero-alloc LiveRdsOverlay!
     let _ = subsys.tuner.tune(TunerBand::Fm, 89_900);
