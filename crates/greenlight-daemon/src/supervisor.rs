@@ -1173,7 +1173,7 @@ struct LoopCounters {
     dmabuf_frames_presented: u64,
     last_status_sec: u32,
     last_usb_gen: u64,
-    last_cam_live: bool,
+    last_cam_signal: Option<(bool, bool)>,
     last_ui_brightness: u16,
     last_proj_seq: u32,
     shm_has_frame: bool,
@@ -1181,6 +1181,23 @@ struct LoopCounters {
     cam_has_frame: bool,
     last_presented_screen: Option<Screen>,
     last_lifecycle_sync_ms: u64,
+}
+
+/// Map backup camera SHM header (`ProjectionHeader::reserved[2]`) onto Kodo's
+/// `(locked, warming_up)` signal tuple for the 150 ms hardware-lock fade-in & 1.5 s warm-up grace.
+fn decode_reverse_camera_signal(hdr: Option<projection_shm::ProjectionHeader>) -> (bool, bool) {
+    let Some(h) = hdr else {
+        return (false, false);
+    };
+    if h.magic != projection_shm::PROJECTION_MAGIC || h.active != 1 || h.frame_seq == 0 {
+        return (false, false);
+    }
+    match h.camera_signal_state() {
+        projection_shm::CameraSignalState::WarmingUp => (false, true),
+        projection_shm::CameraSignalState::Locked | projection_shm::CameraSignalState::Legacy => {
+            (true, false)
+        }
+    }
 }
 
 fn apply_prewake_outcome(
@@ -2409,15 +2426,17 @@ impl CompositorRuntime {
             }
 
             let cam_hdr = self.cam_reader.as_ref().map(|r| r.header());
-            let cam_live = cam_hdr
-                .map(|h| {
-                    h.magic == projection_shm::PROJECTION_MAGIC && h.active == 1 && h.frame_seq > 0
-                })
-                .unwrap_or(false);
-            if cam_live != self.counters.last_cam_live {
-                self.counters.last_cam_live = cam_live;
-                self.engine
-                    .handle_input(KodoInput::CameraSignalChanged(cam_live), now_s);
+            let cam_signal = decode_reverse_camera_signal(cam_hdr);
+            let cam_live = cam_signal.0;
+            if Some(cam_signal) != self.counters.last_cam_signal {
+                self.counters.last_cam_signal = Some(cam_signal);
+                self.engine.handle_input(
+                    KodoInput::ReverseCameraSignal {
+                        locked: cam_signal.0,
+                        warming_up: cam_signal.1,
+                    },
+                    now_s,
+                );
             }
 
             if let Some((lib_gen, tracks)) =
@@ -2756,5 +2775,30 @@ mod tests {
         assert!(!rev.is_cold_boot_reveal_armed());
         assert_eq!(rev.frame().screen, Screen::Reverse);
         assert_eq!(rev.frame().wake, 1.0);
+    }
+
+    #[test]
+    fn decode_reverse_camera_signal_maps_shm_states_for_kodo_fade() {
+        let mk = |active: u32, seq: u32, state: u32| {
+            let mut reserved = [0u32; 9];
+            reserved[2] = state;
+            projection_shm::ProjectionHeader {
+                magic: projection_shm::PROJECTION_MAGIC,
+                active,
+                frame_seq: seq,
+                width: 800,
+                height: 480,
+                fps_x10: 300,
+                provider_kind: 3,
+                reserved,
+            }
+        };
+
+        assert_eq!(decode_reverse_camera_signal(None), (false, false));
+        assert_eq!(decode_reverse_camera_signal(Some(mk(0, 1, 2))), (false, false));
+        assert_eq!(decode_reverse_camera_signal(Some(mk(1, 0, 2))), (false, false));
+        assert_eq!(decode_reverse_camera_signal(Some(mk(1, 5, 0))), (true, false));
+        assert_eq!(decode_reverse_camera_signal(Some(mk(1, 5, 1))), (false, true));
+        assert_eq!(decode_reverse_camera_signal(Some(mk(1, 5, 2))), (true, false));
     }
 }
