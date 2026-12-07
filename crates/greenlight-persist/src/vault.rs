@@ -1082,8 +1082,28 @@ pub fn restore_vault_from_disk_on_dev(
         Err(e) => return Err(VaultError::from(e)),
     };
 
+    let (file_count, total_bytes) = restore_snapshot_to_runtime_dir(&snapshot, binding)?;
+
+    Ok(VaultRestoreOutcome::Restored {
+        vault: binding.kind.clone(),
+        file_count,
+        raw_bytes: total_bytes,
+        recovered_from_backup,
+    })
+}
+
+/// Validate and restore an in-memory [`VaultSnapshot`] atomically into `binding.runtime_dir`
+/// with symlink rejection and `0700`/`0600` POSIX permissions preserved (shared by both SD
+/// `.vault` files and raw `/dev/mmcblk0boot1` `GLB1` A/B slots).
+pub fn restore_snapshot_to_runtime_dir(
+    snapshot: &VaultSnapshot,
+    binding: &VaultBinding,
+) -> Result<(usize, u64), VaultError> {
+    binding.kind.validate()?;
+    validate_snapshot_metadata(snapshot, binding)?;
+
     // Decode and re-verify completely BEFORE touching `binding.runtime_dir`.
-    let (decoded_files, total_bytes) = decode_and_validate_snapshot(&snapshot, binding)?;
+    let (decoded_files, total_bytes) = decode_and_validate_snapshot(snapshot, binding)?;
 
     ensure_runtime_dir_0700(&binding.runtime_dir)?;
 
@@ -1140,12 +1160,7 @@ pub fn restore_vault_from_disk_on_dev(
         atomic_write_file(&target, file_name, &file.bytes, file.mode)?;
     }
 
-    Ok(VaultRestoreOutcome::Restored {
-        vault: binding.kind.clone(),
-        file_count: decoded_files.len(),
-        raw_bytes: total_bytes,
-        recovered_from_backup,
-    })
+    Ok((decoded_files.len(), total_bytes))
 }
 
 fn compute_snapshot_fingerprint(files: &[VaultFileEntry]) -> u32 {

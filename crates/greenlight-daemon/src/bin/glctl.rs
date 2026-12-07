@@ -38,6 +38,7 @@ enum ParsedCli {
 fn usage() -> &'static str {
     "Usage:
   glctl [--sock <PATH>] [--json] capabilities
+  glctl [--sock <PATH>] [--json] system <status|reboot-stock|uninstall|usb-update|dismiss-first-boot|dismiss-blocked>
   glctl [--sock <PATH>] [--json] eq set <bass|treble|fade|balance|speed_volume|centerpoint|audiopilot> <value>
   glctl [--sock <PATH>] [--json] setting set <key> <true|false|int>
   glctl [--sock <PATH>] [--json] hud brightness <0..=100>
@@ -88,6 +89,28 @@ fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
                 json,
                 req: VehicleHalRequest::GetCapabilities,
             })
+        }
+        "system" => {
+            if rest.len() != 2 {
+                return Err(
+                    "expected: glctl system <status|reboot-stock|uninstall|usb-update|dismiss-first-boot|dismiss-blocked>"
+                        .to_string(),
+                );
+            }
+            let req = match rest[1] {
+                "status" => VehicleHalRequest::GetSystemLifecycle,
+                "reboot-stock" => VehicleHalRequest::RebootToStock,
+                "uninstall" => VehicleHalRequest::UninstallGreenlight,
+                "usb-update" => VehicleHalRequest::UsbUpdate,
+                "dismiss-first-boot" => VehicleHalRequest::DismissFirstBootNotice,
+                "dismiss-blocked" => VehicleHalRequest::DismissTransitionBlocked,
+                other => {
+                    return Err(format!(
+                        "unknown system subcommand '{other}' (expected status|reboot-stock|uninstall|usb-update|dismiss-first-boot|dismiss-blocked)"
+                    ));
+                }
+            };
+            Ok(ParsedCli::VehicleHal { sock, json, req })
         }
         "eq" => {
             if rest.len() != 4 || rest[1] != "set" {
@@ -163,13 +186,50 @@ fn status_exit_code(status: VehicleHalStatus) -> ExitCode {
         | VehicleHalStatus::DisabledByPolicy
         | VehicleHalStatus::InhibitedByReverse
         | VehicleHalStatus::InhibitedByTbtOwner
+        | VehicleHalStatus::BlockedByInterlock
         | VehicleHalStatus::InvalidValue
         | VehicleHalStatus::BadRequest => ExitCode::from(2),
     }
 }
 
 fn format_response_human(resp: &VehicleHalResponse) -> String {
-    if let Some(ref caps) = resp.capabilities {
+    if let Some(ref sys) = resp.system_lifecycle {
+        let usb_summary = match sys.usb_key {
+            Some(ref k) => format!("{:?} v{} ({})", k.kind, k.version, k.layout),
+            None => "none".to_string(),
+        };
+        let blocks: Vec<String> = sys
+            .interlocks
+            .block_reasons
+            .iter()
+            .map(|b| format!("{b:?}"))
+            .collect();
+        format!(
+            "STATUS: {} — {}\n\
+             install_mode={:?} storage={} ({:?}) sd_inserted={} sd_maps={} first_boot_usb={}\n\
+             interlocks: ready={} reverse={} acc_on={} speed_kph_x10={:?} parked={:?} batt_mv={:?} bench={} backup_ok={} blocks=[{}]\n\
+             usb_key={} transition={:?}",
+            resp.status.as_code(),
+            resp.detail,
+            sys.install_mode,
+            sys.storage_label,
+            sys.storage_mode,
+            sys.sd_card_inserted,
+            sys.optional_sd_maps_present,
+            sys.first_boot_usb_present,
+            sys.interlocks.ready_for_flash,
+            sys.interlocks.reverse_active,
+            sys.interlocks.acc_on,
+            sys.interlocks.speed_kph_x10,
+            sys.interlocks.parked,
+            sys.interlocks.battery_mv,
+            sys.interlocks.bench_override,
+            sys.interlocks.stock_backup_verified,
+            blocks.join(","),
+            usb_summary,
+            sys.transition,
+        )
+    } else if let Some(ref caps) = resp.capabilities {
         let eq_list: Vec<&str> = caps.bose_eq_verified.iter().map(|p| p.as_str()).collect();
         let bcm_list: Vec<&str> = caps
             .bcm_settings_verified
@@ -348,6 +408,50 @@ mod tests {
         assert!(parse_cli(&["capabilities".into(), "extra".into()]).is_err());
         assert!(parse_cli(&["hud".into(), "clear".into(), "extra".into()]).is_err());
         assert!(parse_cli(&["--sock".into(), "--json".into(), "capabilities".into()]).is_err());
+
+        assert!(matches!(
+            parse_cli(&["system".into(), "status".into()]).unwrap(),
+            ParsedCli::VehicleHal {
+                req: VehicleHalRequest::GetSystemLifecycle,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["system".into(), "reboot-stock".into()]).unwrap(),
+            ParsedCli::VehicleHal {
+                req: VehicleHalRequest::RebootToStock,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["system".into(), "uninstall".into()]).unwrap(),
+            ParsedCli::VehicleHal {
+                req: VehicleHalRequest::UninstallGreenlight,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["system".into(), "usb-update".into()]).unwrap(),
+            ParsedCli::VehicleHal {
+                req: VehicleHalRequest::UsbUpdate,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["system".into(), "dismiss-first-boot".into()]).unwrap(),
+            ParsedCli::VehicleHal {
+                req: VehicleHalRequest::DismissFirstBootNotice,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["system".into(), "dismiss-blocked".into()]).unwrap(),
+            ParsedCli::VehicleHal {
+                req: VehicleHalRequest::DismissTransitionBlocked,
+                ..
+            }
+        ));
+        assert!(parse_cli(&["system".into(), "bogus".into()]).is_err());
     }
 
     #[test]
@@ -363,6 +467,10 @@ mod tests {
         );
         assert_ne!(
             status_exit_code(VehicleHalStatus::InhibitedByReverse),
+            ExitCode::SUCCESS
+        );
+        assert_ne!(
+            status_exit_code(VehicleHalStatus::BlockedByInterlock),
             ExitCode::SUCCESS
         );
         assert_ne!(

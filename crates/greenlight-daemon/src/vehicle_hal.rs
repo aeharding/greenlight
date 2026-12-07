@@ -18,6 +18,9 @@
 
 use crate::persistence::PersistRuntime;
 use greenlight_carplay::Entity;
+use greenlight_daemon::system_lifecycle::{
+    SafetyInterlockBlock, SystemLifecycleController, SystemTransitionKind, monotonic_now_ms,
+};
 use greenlight_daemon::vehicle_hal_ipc::{
     CapabilitiesSnapshot, HudGuidanceSource, VehicleHalRequest, VehicleHalResponse,
     VehicleHalStatus, default_socket_path,
@@ -34,7 +37,7 @@ use greenlight_kodo::state::{KodoAction, KodoVehicleState};
 use greenlight_persist::UserSettings;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 
 /// Hard upper bound on queued outbound VIP SPI frames emitted by OEM controls.
 const MAX_PENDING_VIP_TX: usize = 64;
@@ -123,6 +126,8 @@ impl VehicleHalConfig {
 pub struct VehicleHalCoordinator {
     hal: MazdaGen1Hal,
     persist: Option<Arc<PersistRuntime>>,
+    lifecycle: Option<Arc<Mutex<SystemLifecycleController>>>,
+    transition_tx: Option<mpsc::SyncSender<SystemTransitionKind>>,
     reverse_active: bool,
     active_tbt_owner: Option<ResourceOwner>,
     pending_vip_tx: VecDeque<VipMessage>,
@@ -139,11 +144,24 @@ impl VehicleHalCoordinator {
         Self {
             hal,
             persist,
+            lifecycle: None,
+            transition_tx: None,
             reverse_active: false,
             active_tbt_owner: None,
             pending_vip_tx: VecDeque::new(),
             state_revision: 1,
         }
+    }
+
+    /// Attach the shared Phase 2B [`SystemLifecycleController`] and single-flight non-blocking
+    /// transition dispatch channel (so IPC/UI requests NEVER block the 60 Hz compositor thread).
+    pub fn attach_system_lifecycle(
+        &mut self,
+        lifecycle: Arc<Mutex<SystemLifecycleController>>,
+        transition_tx: Option<mpsc::SyncSender<SystemTransitionKind>>,
+    ) {
+        self.lifecycle = Some(lifecycle);
+        self.transition_tx = transition_tx;
     }
 
     /// Monotonic revision bumped whenever hydrated or mutated EQ/BCM/HUD state changes
@@ -332,6 +350,105 @@ impl VehicleHalCoordinator {
             }
             VehicleHalRequest::ClearHud { source } => {
                 self.handle_hud_command(source, HudCommand::ClearHud)
+            }
+            VehicleHalRequest::GetSystemLifecycle => self.handle_get_system_lifecycle(),
+            VehicleHalRequest::RebootToStock => {
+                self.handle_system_transition(SystemTransitionKind::RebootToStock)
+            }
+            VehicleHalRequest::UninstallGreenlight => {
+                self.handle_system_transition(SystemTransitionKind::Uninstall)
+            }
+            VehicleHalRequest::UsbUpdate => {
+                self.handle_system_transition(SystemTransitionKind::Update)
+            }
+            VehicleHalRequest::DismissFirstBootNotice => self.handle_dismiss_first_boot(),
+            VehicleHalRequest::DismissTransitionBlocked => self.handle_dismiss_transition_blocked(),
+        }
+    }
+
+    fn handle_get_system_lifecycle(&self) -> VehicleHalResponse {
+        let Some(ref lc_arc) = self.lifecycle else {
+            return VehicleHalResponse::rejected(
+                VehicleHalStatus::Unsupported,
+                "system lifecycle controller is not attached",
+            );
+        };
+        let now_ms = monotonic_now_ms();
+        let snap = lc_arc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot(now_ms);
+        VehicleHalResponse::ok_system_lifecycle("system lifecycle snapshot", snap)
+    }
+
+    fn handle_dismiss_first_boot(&self) -> VehicleHalResponse {
+        let Some(ref lc_arc) = self.lifecycle else {
+            return VehicleHalResponse::rejected(
+                VehicleHalStatus::Unsupported,
+                "system lifecycle controller is not attached",
+            );
+        };
+        let now_ms = monotonic_now_ms();
+        let mut lc = lc_arc.lock().unwrap_or_else(|e| e.into_inner());
+        lc.dismiss_first_boot_notice();
+        VehicleHalResponse::ok_system_lifecycle("dismissed first-boot USB notice", lc.snapshot(now_ms))
+    }
+
+    fn handle_dismiss_transition_blocked(&self) -> VehicleHalResponse {
+        let Some(ref lc_arc) = self.lifecycle else {
+            return VehicleHalResponse::rejected(
+                VehicleHalStatus::Unsupported,
+                "system lifecycle controller is not attached",
+            );
+        };
+        let now_ms = monotonic_now_ms();
+        let mut lc = lc_arc.lock().unwrap_or_else(|e| e.into_inner());
+        lc.dismiss_transition_blocked();
+        VehicleHalResponse::ok_system_lifecycle(
+            "dismissed blocked transition notice",
+            lc.snapshot(now_ms),
+        )
+    }
+
+    fn handle_system_transition(&self, kind: SystemTransitionKind) -> VehicleHalResponse {
+        let Some(ref lc_arc) = self.lifecycle else {
+            return VehicleHalResponse::rejected(
+                VehicleHalStatus::Unsupported,
+                "system lifecycle controller is not attached",
+            );
+        };
+        let now_ms = monotonic_now_ms();
+        let mut lc = lc_arc.lock().unwrap_or_else(|e| e.into_inner());
+        // Mirror live Reverse directly into lifecycle telemetry before Check #1.
+        if self.reverse_active {
+            lc.telemetry_mut().reverse_active = true;
+        }
+        if let Err(reason) = lc.begin_transition(kind, now_ms) {
+            let snap = lc.snapshot(now_ms);
+            return VehicleHalResponse::blocked_system_lifecycle(reason.user_message(), snap);
+        }
+        let Some(ref tx) = self.transition_tx else {
+            lc.abort_unstarted_transition();
+            return VehicleHalResponse::rejected(
+                VehicleHalStatus::DisabledByPolicy,
+                "system lifecycle executor is not enabled in this runtime",
+            );
+        };
+        match tx.try_send(kind) {
+            Ok(()) => {
+                let snap = lc.snapshot(now_ms);
+                VehicleHalResponse::ok_system_lifecycle(
+                    format!("queued {kind:?} transition (Check #1 passed; Check #2 runs pre-kexec)"),
+                    snap,
+                )
+            }
+            Err(_) => {
+                lc.finish_transition(kind, Err(SafetyInterlockBlock::Busy));
+                let snap = lc.snapshot(now_ms);
+                VehicleHalResponse::blocked_system_lifecycle(
+                    SafetyInterlockBlock::Busy.user_message(),
+                    snap,
+                )
             }
         }
     }
@@ -1140,5 +1257,83 @@ mod tests {
             .expect("handled OEM action");
         assert_eq!(rej.status, VehicleHalStatus::InhibitedByReverse);
         assert_eq!(rej.vip_frames_queued, 0);
+    }
+
+    #[test]
+    fn system_lifecycle_ipc_enforces_interlocks_and_single_flight_dispatch() {
+        use greenlight_daemon::system_lifecycle::{
+            InstallMode, STOCK_FFX00_BACKUP_BYTES, SafetyInterlockBlock, SystemTransitionKind,
+            SystemTransitionState, UsbKeyVerifier,
+        };
+
+        let dir = TempSockDir::new("syslife-ipc");
+        let backup = dir.0.join("ffx00-stock.bin");
+        let mut raw_backup = vec![0u8; STOCK_FFX00_BACKUP_BYTES as usize];
+        raw_backup[0..4].copy_from_slice(b"TOOB");
+        std::fs::write(&backup, raw_backup).unwrap();
+
+        let lc = Arc::new(Mutex::new(SystemLifecycleController::new(
+            InstallMode::DirectIbc,
+            false,
+            backup,
+            None,
+            UsbKeyVerifier::production_default(),
+        )));
+        let (tx, rx) = mpsc::sync_channel::<SystemTransitionKind>(1);
+        let mut coord = VehicleHalCoordinator::new(VehicleHalConfig::default(), None);
+        coord.attach_system_lifecycle(Arc::clone(&lc), Some(tx));
+
+        // 1. Absent VIP telemetry -> Uninstall fails closed with BLOCKED_BY_INTERLOCK!
+        let r_blocked = coord.handle_request(VehicleHalRequest::UninstallGreenlight);
+        assert_eq!(r_blocked.status, VehicleHalStatus::BlockedByInterlock);
+        assert!(rx.try_recv().is_err(), "blocked transition must not enqueue");
+        let snap_b = r_blocked.system_lifecycle.expect("lifecycle snapshot");
+        assert_eq!(
+            snap_b.transition,
+            SystemTransitionState::Blocked {
+                kind: SystemTransitionKind::Uninstall,
+                reason: SafetyInterlockBlock::TelemetryUnavailable,
+            }
+        );
+
+        // 2. Dismiss blocked banner -> returns to Idle.
+        let r_dismiss = coord.handle_request(VehicleHalRequest::DismissTransitionBlocked);
+        assert_eq!(r_dismiss.status, VehicleHalStatus::Ok);
+        assert_eq!(
+            r_dismiss.system_lifecycle.unwrap().transition,
+            SystemTransitionState::Idle
+        );
+
+        // 3. Populate fresh passing VIP telemetry -> Check #1 passes, queues single-flight Uninstall!
+        {
+            let now_ms = monotonic_now_ms();
+            let mut g = lc.lock().unwrap();
+            g.telemetry_mut().acc_on = true;
+            g.telemetry_mut().reverse_active = false;
+            g.telemetry_mut().update_speed(0, now_ms);
+            g.telemetry_mut().update_parked(true, now_ms);
+            g.telemetry_mut().update_battery_mv(12_400, now_ms);
+        }
+        let r_ok = coord.handle_request(VehicleHalRequest::UninstallGreenlight);
+        assert_eq!(r_ok.status, VehicleHalStatus::Ok);
+        assert_eq!(rx.try_recv().unwrap(), SystemTransitionKind::Uninstall);
+        assert!(matches!(
+            r_ok.system_lifecycle.unwrap().transition,
+            SystemTransitionState::InProgress {
+                kind: SystemTransitionKind::Uninstall,
+                ..
+            }
+        ));
+
+        // 4. Duplicate request while InProgress -> Busy (single-flight protection!).
+        let r_busy = coord.handle_request(VehicleHalRequest::RebootToStock);
+        assert_eq!(r_busy.status, VehicleHalStatus::BlockedByInterlock);
+        assert_eq!(
+            r_busy.system_lifecycle.unwrap().transition,
+            SystemTransitionState::Blocked {
+                kind: SystemTransitionKind::RebootToStock,
+                reason: SafetyInterlockBlock::Busy,
+            }
+        );
     }
 }

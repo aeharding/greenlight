@@ -12,6 +12,7 @@
 //!   [`VehicleHalStatus::InhibitedByTbtOwner`] / [`VehicleHalStatus::InvalidValue`] — NEVER
 //!   silently reports `Ok` on a gated no-op (`AGENTS.md` §4).
 
+use crate::system_lifecycle::SystemLifecycleSnapshot;
 use greenlight_hal::{
     AudioEqParam, HalCapabilities, HudCommand, ResourceOwner, VehicleSettingKey,
     VehicleSettingValue,
@@ -77,6 +78,9 @@ pub enum VehicleHalStatus {
     InhibitedByReverse,
     /// Rejected because another navigation engine currently owns Turn-by-Turn HUD guidance.
     InhibitedByTbtOwner,
+    /// Fail-closed vehicle safety interlock blocked a flash/kexec lifecycle transition
+    /// (Reverse, NotParked, ACC OFF, Battery < 11.8 V, stale/absent VIP telemetry, or unverified backup).
+    BlockedByInterlock,
     /// Value out of allowed range or Bool/Int type mismatch.
     InvalidValue,
     /// Malformed JSON, unsupported protocol version, or oversized payload.
@@ -95,6 +99,7 @@ impl VehicleHalStatus {
             Self::DisabledByPolicy => "DISABLED_BY_POLICY",
             Self::InhibitedByReverse => "INHIBITED_BY_REVERSE",
             Self::InhibitedByTbtOwner => "INHIBITED_BY_TBT_OWNER",
+            Self::BlockedByInterlock => "BLOCKED_BY_INTERLOCK",
             Self::InvalidValue => "INVALID_VALUE",
             Self::BadRequest => "BAD_REQUEST",
         }
@@ -146,6 +151,18 @@ pub enum VehicleHalRequest {
     ClearHud {
         source: HudGuidanceSource,
     },
+    /// Query Phase 2B Zero-SD system lifecycle, storage mode, USB Key, and safety interlocks.
+    GetSystemLifecycle,
+    /// Initiate one-shot reboot to Stock Mazda OS (double-checked safety interlocks).
+    RebootToStock,
+    /// Initiate clean-room ~4 s Uninstall restoring factory Sector 0 (double-checked interlocks).
+    UninstallGreenlight,
+    /// Initiate Stage-0 safe signed USB Key Update/Reinstall (double-checked interlocks + Ed25519).
+    UsbUpdate,
+    /// Dismiss the first-boot "Remove USB drive" banner and clear the `GLC1` notice flag.
+    DismissFirstBootNotice,
+    /// Dismiss a `SystemTransitionState::Blocked` notice back to `Idle`.
+    DismissTransitionBlocked,
 }
 
 /// Versioned request envelope (`v: 1`).
@@ -214,6 +231,8 @@ pub struct VehicleHalResponse {
     pub persisted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<CapabilitiesSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_lifecycle: Option<SystemLifecycleSnapshot>,
 }
 
 impl VehicleHalResponse {
@@ -225,6 +244,7 @@ impl VehicleHalResponse {
             vip_frames_queued,
             persisted,
             capabilities: None,
+            system_lifecycle: None,
         }
     }
 
@@ -236,6 +256,37 @@ impl VehicleHalResponse {
             vip_frames_queued: 0,
             persisted: false,
             capabilities: Some(caps),
+            system_lifecycle: None,
+        }
+    }
+
+    pub fn ok_system_lifecycle(
+        detail: impl Into<String>,
+        lifecycle: SystemLifecycleSnapshot,
+    ) -> Self {
+        Self {
+            v: VEHICLE_HAL_IPC_VERSION,
+            status: VehicleHalStatus::Ok,
+            detail: detail.into(),
+            vip_frames_queued: 0,
+            persisted: false,
+            capabilities: None,
+            system_lifecycle: Some(lifecycle),
+        }
+    }
+
+    pub fn blocked_system_lifecycle(
+        detail: impl Into<String>,
+        lifecycle: SystemLifecycleSnapshot,
+    ) -> Self {
+        Self {
+            v: VEHICLE_HAL_IPC_VERSION,
+            status: VehicleHalStatus::BlockedByInterlock,
+            detail: detail.into(),
+            vip_frames_queued: 0,
+            persisted: false,
+            capabilities: None,
+            system_lifecycle: Some(lifecycle),
         }
     }
 
@@ -247,6 +298,7 @@ impl VehicleHalResponse {
             vip_frames_queued: 0,
             persisted: false,
             capabilities: None,
+            system_lifecycle: None,
         }
     }
 

@@ -15,8 +15,10 @@ use crate::prewake::{
     PreWakeVipBridge, VipPowerdownDecision,
 };
 use crate::reverse_gpio::DualSourceReverse;
+use greenlight_daemon::system_lifecycle::{SystemLifecycleController, monotonic_now_ms};
 use greenlight_hal::{
-    CameraEvent, CarEvent, CarKey, IgnitionState, InputEvent, PowerEvent, RotaryId, VehicleEvent,
+    CameraEvent, CarEvent, CarKey, Gear, IgnitionState, InputEvent, PowerEvent, RotaryId,
+    VehicleEvent,
 };
 use greenlight_hal_mazda_gen1::vip;
 use greenlight_recorder::{FlightEmitter, FlightEvent};
@@ -341,6 +343,7 @@ pub(crate) struct VipThreadArgs {
     pub prewake_init_acc_on: bool,
     pub seed_vip_acc_off: bool,
     pub prewake_bridge: Arc<PreWakeVipBridge>,
+    pub lifecycle: Arc<Mutex<SystemLifecycleController>>,
 }
 
 const WDI_ARM_MAX_FAILURES: u8 = 3;
@@ -709,6 +712,12 @@ fn run_daemon_vip_loop(
     state.enqueue_startup_handshake();
     let mut last_cam_pwr_en: Option<bool> = None;
     let init_rev_now = state.is_bus_reverse_engaged() || args.dual_rev.is_effective_reverse();
+    if let Ok(mut lc) = args.lifecycle.lock() {
+        let t = lc.telemetry_mut();
+        t.reverse_active = init_rev_now;
+        t.acc_on = !args.seed_vip_acc_off && args.prewake_init_acc_on;
+    }
+    let mut last_lc_rev = init_rev_now;
     if let Some(en) = sync_camera_power_for_reverse(&mut state, init_rev_now, &mut last_cam_pwr_en)
     {
         println!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued at startup)");
@@ -785,6 +794,12 @@ fn run_daemon_vip_loop(
 
         wdi.kick_if_due(&args.telemetry);
         let loop_rev_now = state.is_bus_reverse_engaged() || args.dual_rev.is_effective_reverse();
+        if loop_rev_now != last_lc_rev {
+            last_lc_rev = loop_rev_now;
+            if let Ok(mut lc) = args.lifecycle.lock() {
+                lc.telemetry_mut().reverse_active = loop_rev_now;
+            }
+        }
         if let Some(en) =
             sync_camera_power_for_reverse(&mut state, loop_rev_now, &mut last_cam_pwr_en)
         {
@@ -837,6 +852,12 @@ fn run_daemon_vip_loop(
                 .store(state.acc_off_seen, Ordering::Relaxed);
 
             if let vip::RxFrame::Data(ref msg) = decoded {
+                if msg.msg_id == vip::MSG_WHEEL_SPEED
+                    && let Ok(mut lc) = args.lifecycle.lock()
+                {
+                    lc.telemetry_mut()
+                        .record_vip_wheel_speed_raw(&msg.payload, monotonic_now_ms());
+                }
                 if msg.msg_id == vip::MSG_HB_REQ {
                     println!(
                         "VIP_HB_REQ [{:6.2}s] count={} -> queued 0x0030!",
@@ -878,6 +899,10 @@ fn run_daemon_vip_loop(
                         }
                         let rev_edge =
                             state.is_bus_reverse_engaged() || args.dual_rev.is_effective_reverse();
+                        if let Ok(mut lc) = args.lifecycle.lock() {
+                            lc.telemetry_mut().reverse_active = rev_edge;
+                        }
+                        last_lc_rev = rev_edge;
                         if let Some(en) =
                             sync_camera_power_for_reverse(&mut state, rev_edge, &mut last_cam_pwr_en)
                         {
@@ -885,6 +910,9 @@ fn run_daemon_vip_loop(
                         }
                     }
                     CarEvent::Power(PowerEvent::AccChanged { on }) => {
+                        if let Ok(mut lc) = args.lifecycle.lock() {
+                            lc.telemetry_mut().acc_on = *on;
+                        }
                         if routing.forward_to_prewake {
                             args.prewake_bridge.push_event(ev.clone());
                         }
@@ -901,6 +929,9 @@ fn run_daemon_vip_loop(
                         }
                     }
                     CarEvent::Power(PowerEvent::IgnitionChanged { state }) => {
+                        if let Ok(mut lc) = args.lifecycle.lock() {
+                            lc.telemetry_mut().acc_on = *state != IgnitionState::Off;
+                        }
                         if routing.forward_to_prewake {
                             args.prewake_bridge.push_event(ev.clone());
                         }
@@ -909,6 +940,9 @@ fn run_daemon_vip_loop(
                         }
                     }
                     CarEvent::Power(PowerEvent::ShutdownRequested { .. }) => {
+                        if let Ok(mut lc) = args.lifecycle.lock() {
+                            lc.telemetry_mut().acc_on = false;
+                        }
                         if routing.forward_to_prewake {
                             args.prewake_bridge.push_event(ev.clone());
                         }
@@ -918,11 +952,42 @@ fn run_daemon_vip_loop(
                             );
                         }
                     }
-                    CarEvent::Power(
-                        PowerEvent::BatteryVoltageMv { .. } | PowerEvent::DoorUnlockWake,
-                    ) => {
+                    CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv }) => {
+                        if let Ok(mut lc) = args.lifecycle.lock() {
+                            lc.telemetry_mut()
+                                .update_battery_mv(*voltage_mv, monotonic_now_ms());
+                        }
                         if routing.forward_to_prewake {
                             args.prewake_bridge.push_event(ev.clone());
+                        }
+                    }
+                    CarEvent::Power(PowerEvent::DoorUnlockWake) => {
+                        if routing.forward_to_prewake {
+                            args.prewake_bridge.push_event(ev.clone());
+                        }
+                    }
+                    CarEvent::Vehicle(VehicleEvent::SpeedChanged { kph_x10 }) => {
+                        if let Ok(mut lc) = args.lifecycle.lock() {
+                            lc.telemetry_mut()
+                                .update_speed(*kph_x10, monotonic_now_ms());
+                        }
+                    }
+                    CarEvent::Vehicle(VehicleEvent::GearChanged { gear }) => {
+                        if let Ok(mut lc) = args.lifecycle.lock() {
+                            lc.telemetry_mut()
+                                .update_parked(*gear == Gear::Park, monotonic_now_ms());
+                        }
+                    }
+                    CarEvent::Vehicle(VehicleEvent::ParkingBrakeChanged { engaged }) => {
+                        if let Ok(mut lc) = args.lifecycle.lock() {
+                            let now_ms = monotonic_now_ms();
+                            let t = lc.telemetry_mut();
+                            if *engaged && t.speed_kph_x10.unwrap_or(0) == 0 {
+                                t.update_parked(true, now_ms);
+                            } else if !*engaged && t.parked == Some(true) {
+                                // Only clear if no active Gear::Park; conservative fail-closed!
+                                t.update_parked(false, now_ms);
+                            }
                         }
                     }
                     CarEvent::Vehicle(VehicleEvent::IlluminationChanged {

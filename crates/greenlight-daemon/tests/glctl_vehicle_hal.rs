@@ -159,3 +159,86 @@ fn glctl_binary_reports_capabilities_and_exits_nonzero_on_disabled_by_policy_and
     stop.store(true, Ordering::Relaxed);
     srv_handle.join().unwrap();
 }
+
+#[test]
+fn glctl_binary_system_status_and_interlock_blocked_uninstall_over_ipc() {
+    use greenlight_daemon::system_lifecycle::{
+        InstallMode, SafetyInterlockBlock, SystemLifecycleController, UsbKeyVerifier,
+    };
+    use std::sync::Mutex;
+
+    let tmp = TempDir::new("syslife");
+    let sock_path = tmp.0.join("vehicle-hal.sock");
+    let mut server = VehicleHalIpcServer::bind(&sock_path, true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let ctrl = Arc::new(Mutex::new(SystemLifecycleController::new(
+        InstallMode::DirectIbc,
+        false,
+        tmp.0.join("missing-backup.bin"),
+        None,
+        UsbKeyVerifier::production_default(),
+    )));
+    let ctrl_bg = Arc::clone(&ctrl);
+
+    let srv_handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            server.poll_and_serve(4, |req| {
+                let mut lc = ctrl_bg.lock().unwrap();
+                match req {
+                    VehicleHalRequest::GetSystemLifecycle => {
+                        VehicleHalResponse::ok_system_lifecycle("lifecycle", lc.snapshot(1_000))
+                    }
+                    VehicleHalRequest::UninstallGreenlight => {
+                        match lc.begin_transition(
+                            greenlight_daemon::system_lifecycle::SystemTransitionKind::Uninstall,
+                            1_000,
+                        ) {
+                            Ok(()) => {
+                                VehicleHalResponse::ok_system_lifecycle("started", lc.snapshot(1_000))
+                            }
+                            Err(reason) => VehicleHalResponse::blocked_system_lifecycle(
+                                reason.user_message(),
+                                lc.snapshot(1_000),
+                            ),
+                        }
+                    }
+                    _ => VehicleHalResponse::rejected(VehicleHalStatus::BadRequest, "unexpected"),
+                }
+            });
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    let glctl = env!("CARGO_BIN_EXE_glctl");
+    let sock_str = sock_path.to_str().unwrap();
+
+    // 1. `glctl system status --json` exits 0 and exposes InstallMode::DirectIbc + TelemetryUnavailable.
+    let out_status = Command::new(glctl)
+        .args(["--sock", sock_str, "--json", "system", "status"])
+        .output()
+        .expect("run glctl system status");
+    assert!(out_status.status.success());
+    let resp: VehicleHalResponse = serde_json::from_slice(&out_status.stdout).unwrap();
+    assert_eq!(resp.status, VehicleHalStatus::Ok);
+    let snap = resp.system_lifecycle.expect("system_lifecycle snapshot");
+    assert_eq!(snap.install_mode, InstallMode::DirectIbc);
+    assert_eq!(
+        snap.uninstall_block,
+        Some(SafetyInterlockBlock::TelemetryUnavailable)
+    );
+
+    // 2. `glctl system uninstall` fails closed with BLOCKED_BY_INTERLOCK + exit code 2!
+    let out_uninst = Command::new(glctl)
+        .args(["--sock", sock_str, "system", "uninstall"])
+        .output()
+        .expect("run glctl system uninstall");
+    assert_eq!(out_uninst.status.code(), Some(2));
+    let stdout_text = String::from_utf8_lossy(&out_uninst.stdout);
+    assert!(stdout_text.contains("BLOCKED_BY_INTERLOCK"));
+    assert!(!stdout_text.contains("STATUS: OK"));
+
+    stop.store(true, Ordering::Relaxed);
+    srv_handle.join().unwrap();
+}

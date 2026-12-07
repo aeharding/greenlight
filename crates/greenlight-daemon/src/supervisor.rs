@@ -46,7 +46,13 @@ use crate::vip_loop::{
 use greenlight_carplay::ContinuityEvent;
 use greenlight_compositor::projection_shm::{self, PROJECTION_SHM_PATH};
 use greenlight_compositor::ui::{HardwareStatus, SCREEN_H, SCREEN_W};
-use greenlight_daemon::vehicle_hal_ipc::VehicleHalIpcServer;
+use greenlight_daemon::system_lifecycle::{
+    InstallMode, SafetyInterlockBlock, SystemLifecycleController, SystemTransitionKind,
+    UsbKeyVerifier, export_diagnostic_snapshot, has_valid_dump_logs_marker,
+    is_safe_ro_noexec_usb_mount, monotonic_now_ms, reverify_live_usb_key_mount,
+    scan_mounted_usb_state,
+};
+use greenlight_daemon::vehicle_hal_ipc::{VehicleHalIpcServer, VehicleHalRequest};
 use greenlight_fastconnect::profiler::{BootProfiler, BootStage};
 use greenlight_hal::{
     CarCommand, CarEvent, DisplayCommand, HalEnvelope, InputEvent, PowerEvent, ReverseSource,
@@ -61,13 +67,17 @@ use greenlight_kodo::state::{
     TouchEventKind, CAT_DISPLAY, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
     SYSTEM_ROW_REVERSE_GUIDES,
 };
-use greenlight_persist::{IlluminationMode, UserSettings};
+use greenlight_persist::{
+    Boot1Policy, Boot1Store, DEFAULT_BOOT1_DEVICE, IlluminationMode, UserSettings,
+    native_storage_platform, parse_proc_mounts,
+};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::net::UdpSocket;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -338,6 +348,8 @@ struct SupervisorShared {
     hw_status: Arc<Mutex<HardwareStatus>>,
     vip_telem: Arc<vip::linux::VipLiveTelemetry>,
     persist_rt: Arc<PersistRuntime>,
+    lifecycle: Arc<Mutex<SystemLifecycleController>>,
+    lifecycle_tx: mpsc::SyncSender<SystemTransitionKind>,
     prewake_bridge: Arc<PreWakeVipBridge>,
     in_live_carplay_flag: Arc<AtomicBool>,
     display_sleeping: Arc<AtomicBool>,
@@ -347,6 +359,444 @@ struct SupervisorShared {
     dual_rev: Arc<DualSourceReverse>,
     ui_events: Arc<Mutex<VecDeque<UiEvent>>>,
     vip_tx_queue: Arc<Mutex<VecDeque<vip::VipMessage>>>,
+}
+
+fn dir_has_glmap(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .path()
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("glmap"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_kernel_dmesg_bounded() -> Option<Vec<u8>> {
+    // Non-destructive Linux SYSLOG_ACTION_READ_ALL (3) capped at 256 KiB (zero subprocess!).
+    const SYSLOG_ACTION_READ_ALL: libc::c_int = 3;
+    let mut buf = vec![0u8; 256 * 1024];
+    let n = unsafe {
+        libc::syscall(
+            libc::SYS_syslog,
+            SYSLOG_ACTION_READ_ALL,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len() as libc::c_int,
+        )
+    };
+    if n > 0 {
+        let len = (n as usize).min(buf.len());
+        buf.truncate(len);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+struct UsbRemountRoGuard {
+    mount_cstr: std::ffi::CString,
+}
+
+impl Drop for UsbRemountRoGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::sync();
+            let _ = libc::mount(
+                std::ptr::null(),
+                self.mount_cstr.as_ptr(),
+                std::ptr::null(),
+                libc::MS_REMOUNT
+                    | libc::MS_RDONLY
+                    | libc::MS_NOSUID
+                    | libc::MS_NODEV
+                    | libc::MS_NOEXEC
+                    | libc::MS_NOATIME,
+                std::ptr::null(),
+            );
+        }
+    }
+}
+
+fn remount_usb_rw_noexec(mount_dir: &Path) -> Result<UsbRemountRoGuard, String> {
+    let mp_str = mount_dir
+        .to_str()
+        .ok_or_else(|| format!("non-UTF8 mount path {}", mount_dir.display()))?;
+    let cstr = std::ffi::CString::new(mp_str).map_err(|e| format!("mount cstr: {e}"))?;
+    let rc = unsafe {
+        libc::mount(
+            std::ptr::null(),
+            cstr.as_ptr(),
+            std::ptr::null(),
+            libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOATIME,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "remount rw,noexec {} failed: {}",
+            mount_dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(UsbRemountRoGuard { mount_cstr: cstr })
+}
+
+fn read_proc_uptime_secs() -> u64 {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().map(str::to_string))
+        .and_then(|s| s.split('.').next().and_then(|v| v.parse::<u64>().ok()))
+        .unwrap_or_else(|| monotonic_now_ms() / 1000)
+}
+
+fn find_system_binary(candidates: &[&str]) -> Option<&'static str> {
+    candidates.iter().copied().find(|p| Path::new(p).exists()).and_then(|found| {
+        match found {
+            "/bin/greenlight-boot" => Some("/bin/greenlight-boot"),
+            "/usr/bin/greenlight-boot" => Some("/usr/bin/greenlight-boot"),
+            "/sbin/greenlight-boot" => Some("/sbin/greenlight-boot"),
+            "/sbin/reboot" => Some("/sbin/reboot"),
+            "/bin/reboot" => Some("/bin/reboot"),
+            "/usr/sbin/reboot" => Some("/usr/sbin/reboot"),
+            _ => None,
+        }
+    })
+}
+
+fn run_bounded_lifecycle_cmd(bin: &str, args: &[String], timeout: Duration) -> Result<(), String> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn {bin}: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!("{bin} exited with {status}"));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{bin} timed out after {:?}", timeout));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait {bin}: {e}"));
+            }
+        }
+    }
+}
+
+fn spawn_lifecycle_background_workers(
+    lifecycle: Arc<Mutex<SystemLifecycleController>>,
+    lifecycle_rx: mpsc::Receiver<SystemTransitionKind>,
+    persist_rt: Arc<PersistRuntime>,
+    dual_rev: Arc<DualSourceReverse>,
+) {
+    // Worker 1: Passive Ed25519 USB Key Watcher (`ro,noexec`, ZERO auto-exec) + boot1 attach
+    // + one-shot warm Mesa shader cache persistence (`T ~ 25 s`). Strictly off 60 Hz thread!
+    {
+        let lc_watch = Arc::clone(&lifecycle);
+        let persist_watch = Arc::clone(&persist_rt);
+        let _ = thread::Builder::new()
+            .name("gl-lifecycle-usb-watch".to_string())
+            .spawn(move || {
+                if let Ok(store) = Boot1Store::open(DEFAULT_BOOT1_DEVICE, Boot1Policy::HardwareBoot1Only)
+                    && let Ok(mut lc) = lc_watch.lock()
+                {
+                    lc.attach_boot1_store(store);
+                }
+                let platform = native_storage_platform();
+                let verifier = UsbKeyVerifier::production_default();
+                let mut initial_mounts: Option<BTreeSet<String>> = None;
+                let mut dumped_log_mounts: BTreeSet<String> = BTreeSet::new();
+                let mut last_usb_manifest: Option<String> = None;
+                let mut shader_flushed = false;
+                let started = Instant::now();
+
+                loop {
+                    if !shader_flushed && started.elapsed() >= Duration::from_secs(25) {
+                        shader_flushed = true;
+                        persist_watch.request_shader_cache_sync();
+                    }
+
+                    let proc_mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+                    let init_set = initial_mounts.get_or_insert_with(|| {
+                        let first = scan_mounted_usb_state(
+                            &proc_mounts,
+                            platform.as_ref(),
+                            &verifier,
+                            &BTreeSet::new(),
+                        );
+                        first.safe_mount_paths
+                    });
+                    let scan = scan_mounted_usb_state(
+                        &proc_mounts,
+                        platform.as_ref(),
+                        &verifier,
+                        init_set,
+                    );
+
+                    let cur_manifest = scan.verified_key.as_ref().map(|k| k.manifest_sha256.clone());
+                    if cur_manifest != last_usb_manifest {
+                        match scan.verified_key {
+                            Some(ref key) => println!(
+                                "GREENLIGHT_USB_KEY_VERIFIED: kind={:?} version={} layout={} mount={} after_boot={}",
+                                key.kind, key.version, key.layout, key.mount_path, key.inserted_after_boot
+                            ),
+                            None => println!("GREENLIGHT_USB_KEY_CLEARED"),
+                        }
+                        last_usb_manifest = cur_manifest;
+                    }
+
+                    let sd_gl_data = persist_watch.is_sd_data_persistent();
+                    let boot1_active = persist_watch.is_boot1_active();
+                    let sd_inserted = sd_gl_data
+                        || parse_proc_mounts(&proc_mounts).iter().any(|m| {
+                            matches!(
+                                m.mount_point.to_str(),
+                                Some("/mnt/data" | "/mnt/sd" | "/mnt/maps")
+                            )
+                        });
+                    let sd_maps = dir_has_glmap(Path::new("/mnt/data/maps"))
+                        || dir_has_glmap(Path::new("/mnt/maps"))
+                        || dir_has_glmap(Path::new("/mnt/sd/maps"));
+
+                    if let Ok(mut lc) = lc_watch.lock() {
+                        lc.set_storage_state_with_boot1(sd_gl_data, boot1_active, sd_inserted, sd_maps);
+                        lc.set_usb_key(scan.verified_key, scan.any_removable_usb_mounted);
+                    }
+
+                    // Passive one-shot diagnostic export (`greenlight-dump-logs` marker on safe
+                    // removable FAT32 USB): briefly remounts rw,nosuid,nodev,noexec, writes bounded
+                    // zero-secret snapshot, syncs, and ALWAYS remounts ro via RAII Drop guard.
+                    dumped_log_mounts.retain(|p| scan.safe_mount_paths.contains(p));
+                    for dump_mp in &scan.dump_log_mounts {
+                        let mp_str = dump_mp.display().to_string();
+                        if !dumped_log_mounts.insert(mp_str) {
+                            continue;
+                        }
+                        let fresh_mounts =
+                            std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+                        let still_safe = parse_proc_mounts(&fresh_mounts).into_iter().any(|e| {
+                            e.mount_point == *dump_mp
+                                && is_safe_ro_noexec_usb_mount(&e, platform.as_ref()).is_ok()
+                        });
+                        if !still_safe || !has_valid_dump_logs_marker(dump_mp) {
+                            continue;
+                        }
+                        let snap = lc_watch
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .snapshot(monotonic_now_ms());
+                        let dmesg = read_kernel_dmesg_bounded();
+                        let uptime_s = read_proc_uptime_secs();
+                        match remount_usb_rw_noexec(dump_mp) {
+                            Ok(_ro_guard) => {
+                                let log_dirs = [
+                                    Path::new("/tmp"),
+                                    Path::new("/run/greenlight"),
+                                    Path::new("/tmp/greenlight-recorder"),
+                                ];
+                                let proc_files = [
+                                    ("cmdline", Path::new("/proc/cmdline")),
+                                    ("uptime", Path::new("/proc/uptime")),
+                                    ("meminfo", Path::new("/proc/meminfo")),
+                                    ("mounts", Path::new("/proc/mounts")),
+                                    ("healthy", Path::new("/tmp/greenlight-healthy")),
+                                ];
+                                match export_diagnostic_snapshot(
+                                    dump_mp,
+                                    uptime_s,
+                                    &snap,
+                                    dmesg.as_deref(),
+                                    &log_dirs,
+                                    &proc_files,
+                                ) {
+                                    Ok(rep) => println!(
+                                        "GREENLIGHT_USB_LOG_DUMP_OK: dir={} files={} bytes={} warnings={}",
+                                        rep.output_dir.display(),
+                                        rep.files_written,
+                                        rep.bytes_written,
+                                        rep.warnings.len()
+                                    ),
+                                    Err(e) => eprintln!("GREENLIGHT_USB_LOG_DUMP_WARN: {e}"),
+                                }
+                            }
+                            Err(e) => eprintln!("GREENLIGHT_USB_LOG_DUMP_REMOUNT_WARN: {e}"),
+                        }
+                    }
+
+                    thread::sleep(Duration::from_secs(2));
+                }
+            });
+    }
+
+    // Worker 2: Single-flight double-checked lifecycle transition executor (Check #2 pre-kexec).
+    {
+        let lc_exec = Arc::clone(&lifecycle);
+        let persist_exec = Arc::clone(&persist_rt);
+        let rev_exec = Arc::clone(&dual_rev);
+        let _ = thread::Builder::new()
+            .name("gl-lifecycle-exec".to_string())
+            .spawn(move || {
+                let platform = native_storage_platform();
+                while let Ok(kind) = lifecycle_rx.recv() {
+                    if let Ok(mut lc) = lc_exec.lock() {
+                        lc.set_transition_progress(kind, 25);
+                    }
+
+                    // 1. Durable pre-transition quiesce (settings, pairings, vaults, warm shaders).
+                    let _ = persist_exec.flush_for_lifecycle_transition(Duration::from_millis(1_500));
+
+                    let (install_mode, expected_key, verifier) = {
+                        let Ok(mut lc) = lc_exec.lock() else {
+                            continue;
+                        };
+                        lc.set_transition_progress(kind, 55);
+                        (
+                            lc.install_mode(),
+                            lc.current_usb_key(),
+                            lc.usb_verifier().clone(),
+                        )
+                    };
+
+                    // 2. For USB Update: re-verify live /proc/mounts ro,noexec + Ed25519 + SHA-256
+                    //    OUTSIDE the mutex immediately prior to Check #2 (closes TOCTOU!).
+                    let reverified_key = if kind == SystemTransitionKind::Update {
+                        let proc_mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+                        match expected_key.as_ref().and_then(|exp| {
+                            reverify_live_usb_key_mount(
+                                &proc_mounts,
+                                platform.as_ref(),
+                                &verifier,
+                                exp,
+                            )
+                            .ok()
+                        }) {
+                            Some(fresh) => Some(fresh),
+                            None => {
+                                eprintln!(
+                                    "GREENLIGHT_LIFECYCLE_CHECK2_BLOCKED: kind={kind:?} reason=UsbKeyReverifyFailed"
+                                );
+                                if let Ok(mut lc) = lc_exec.lock() {
+                                    lc.finish_transition(
+                                        kind,
+                                        Err(SafetyInterlockBlock::BackupUnverified),
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    // 3. Check #2 immediately prior to kexec-stock / skip-once!
+                    let check2_args = {
+                        let Ok(mut lc) = lc_exec.lock() else {
+                            continue;
+                        };
+                        lc.telemetry_mut().reverse_active = rev_exec.is_effective_reverse();
+                        let now_ms = monotonic_now_ms();
+                        if install_mode == InstallMode::SdOnly
+                            && kind == SystemTransitionKind::RebootToStock
+                        {
+                            // SD-only reboot-to-stock still enforces Check #2 hardware interlocks!
+                            if let Some(block) = lc
+                                .telemetry()
+                                .evaluate_blocks(now_ms, false, true, false)
+                                .into_iter()
+                                .next()
+                            {
+                                lc.finish_transition(kind, Err(block));
+                                Err(block)
+                            } else {
+                                lc.set_transition_progress(kind, 90);
+                                Ok(vec!["skip-once".to_string()])
+                            }
+                        } else {
+                            lc.check2_and_build_kexec_args(kind, now_ms, reverified_key.as_ref())
+                        }
+                    };
+
+                    let args = match check2_args {
+                        Ok(a) => a,
+                        Err(block) => {
+                            eprintln!(
+                                "GREENLIGHT_LIFECYCLE_CHECK2_BLOCKED: kind={kind:?} reason={block:?}"
+                            );
+                            continue;
+                        }
+                    };
+
+                    let Some(boot_bin) = find_system_binary(&[
+                        "/bin/greenlight-boot",
+                        "/usr/bin/greenlight-boot",
+                        "/sbin/greenlight-boot",
+                    ]) else {
+                        eprintln!("GREENLIGHT_LIFECYCLE_EXEC_ERR: greenlight-boot not found");
+                        if let Ok(mut lc) = lc_exec.lock() {
+                            lc.finish_transition(kind, Err(SafetyInterlockBlock::BackupUnverified));
+                        }
+                        continue;
+                    };
+
+                    println!("GREENLIGHT_LIFECYCLE_EXEC: bin={boot_bin} kind={kind:?} args={args:?}");
+                    unsafe {
+                        libc::sync();
+                    }
+                    let exec_res =
+                        run_bounded_lifecycle_cmd(boot_bin, &args, Duration::from_secs(30));
+                    match exec_res {
+                        Ok(()) => {
+                            if install_mode == InstallMode::SdOnly
+                                && kind == SystemTransitionKind::RebootToStock
+                            {
+                                unsafe {
+                                    libc::sync();
+                                }
+                                if let Some(reboot_bin) =
+                                    find_system_binary(&["/sbin/reboot", "/bin/reboot", "/usr/sbin/reboot"])
+                                {
+                                    let _ = run_bounded_lifecycle_cmd(
+                                        reboot_bin,
+                                        &["-f".to_string()],
+                                        Duration::from_secs(5),
+                                    );
+                                }
+                            }
+                            if let Ok(mut lc) = lc_exec.lock() {
+                                lc.finish_transition(kind, Ok(()));
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("GREENLIGHT_LIFECYCLE_EXEC_ERR: {e}");
+                            if let Ok(mut lc) = lc_exec.lock() {
+                                lc.finish_transition(
+                                    kind,
+                                    Err(SafetyInterlockBlock::BackupUnverified),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+    }
 }
 
 pub fn run_cmu_supervisor() {
@@ -378,13 +828,17 @@ pub fn run_cmu_supervisor() {
         );
     }
 
-    // Zero disk I/O at T=0 before DO_WDI/GPIO43 spawn; post-drive paths hydrate lazily on /mnt/data.
+    // Zero disk I/O at T=0 before DO_WDI/GPIO43 spawn; post-drive & boot1 hydrate on background threads.
     let postdrive_cfg = PostDriveDaemonConfig::parse_flags(&cli_args);
+    let lifecycle = Arc::new(Mutex::new(SystemLifecycleController::from_cmdline_only()));
+    let (lifecycle_tx, lifecycle_rx) = mpsc::sync_channel::<SystemTransitionKind>(1);
 
     let shared = SupervisorShared {
         hw_status: Arc::new(Mutex::new(HardwareStatus::default())),
         vip_telem: Arc::new(vip::linux::VipLiveTelemetry::default()),
         persist_rt,
+        lifecycle,
+        lifecycle_tx,
         prewake_bridge: Arc::new(PreWakeVipBridge::new(prewake_cfg.enabled)),
         in_live_carplay_flag: Arc::new(AtomicBool::new(false)),
         display_sleeping: Arc::new(AtomicBool::new(false)),
@@ -455,7 +909,17 @@ pub fn run_cmu_supervisor() {
         prewake_init_acc_on,
         seed_vip_acc_off: prewake_seed_vip_acc_off,
         prewake_bridge: Arc::clone(&shared.prewake_bridge),
+        lifecycle: Arc::clone(&shared.lifecycle),
     });
+
+    // 2b. Start passive Ed25519 USB Key watcher + double-checked kexec-stock lifecycle runner
+    //     STRICTLY after GPIO43 & VIP DO_WDI are live!
+    spawn_lifecycle_background_workers(
+        Arc::clone(&shared.lifecycle),
+        lifecycle_rx,
+        Arc::clone(&shared.persist_rt),
+        Arc::clone(&shared.dual_rev),
+    );
 
     // Gate signaling `Option<bool>` (Some(smooth_reveal)) once Frame 0 DRM swap completes.
     let first_frame_gate: Arc<(Mutex<Option<bool>>, Condvar)> =
@@ -851,9 +1315,13 @@ impl CompositorRuntime {
         }
         shared.hw_status.lock().unwrap().brightness = subsys.backlight_state().hardware_level;
 
-        // Isolated OEM Vehicle HAL coordinator & non-blocking Unix IPC server (#31 Track 3).
+        // Isolated OEM Vehicle HAL coordinator & non-blocking Unix IPC server (#31 Track 3 + #54).
         let mut vehicle_hal =
             VehicleHalCoordinator::new(vhal_cfg.clone(), Some(Arc::clone(&shared.persist_rt)));
+        vehicle_hal.attach_system_lifecycle(
+            Arc::clone(&shared.lifecycle),
+            Some(shared.lifecycle_tx.clone()),
+        );
         if init_rev {
             vehicle_hal.set_reverse_active(true);
         }
@@ -863,7 +1331,8 @@ impl CompositorRuntime {
             0.0,
         );
         let initial_vhal_rev = vehicle_hal.state_revision();
-        let is_persistent = shared.persist_rt.storage_mode().is_persistent();
+        let is_persistent = shared.persist_rt.storage_mode().is_persistent()
+            || shared.persist_rt.is_boot1_active();
         let restrict_vhal_dir =
             vhal_cfg.ipc_socket_path.parent() == Some(Path::new("/run/greenlight"));
         let vehicle_hal_ipc =
@@ -1437,7 +1906,27 @@ impl CompositorRuntime {
                         self.engine
                             .set_status_notice(Some("Cannot Reboot While in Reverse"));
                     } else {
-                        self.pairing.request_reboot_to_stock();
+                        let direct_ibc = self
+                            .shared
+                            .lifecycle
+                            .lock()
+                            .map(|lc| lc.install_mode() == InstallMode::DirectIbc)
+                            .unwrap_or(false);
+                        if direct_ibc {
+                            let resp = self
+                                .vehicle_hal
+                                .handle_request(VehicleHalRequest::RebootToStock);
+                            if !resp.status.is_ok() {
+                                eprintln!(
+                                    "GREENLIGHT_REBOOT_STOCK_BLOCKED: status={} detail={}",
+                                    resp.status.as_code(),
+                                    resp.detail
+                                );
+                                self.engine.set_status_notice(Some(&resp.detail));
+                            }
+                        } else {
+                            self.pairing.request_reboot_to_stock();
+                        }
                     }
                 }
                 KodoAction::RequestClearPairings => {
@@ -1536,7 +2025,8 @@ impl CompositorRuntime {
         }
 
         if !self.vhal_late_hydrated
-            && self.shared.persist_rt.storage_mode().is_persistent()
+            && (self.shared.persist_rt.storage_mode().is_persistent()
+                || self.shared.persist_rt.is_boot1_active())
             && (!self.vhal_late_eq_hydrated || !rev_hw)
         {
             self.vhal_late_hydrated = self
@@ -1666,11 +2156,7 @@ impl CompositorRuntime {
             (g.mfi_ok, rx_valid > 0)
         };
 
-        let storage_str = if self.shared.persist_rt.storage_mode().is_persistent() {
-            "GL_DATA · Persistent"
-        } else {
-            "Temporary · RAM Only"
-        };
+        let storage_str = self.shared.persist_rt.storage_display_label();
         let vip_str = if vip_online {
             "Online · 0x00e0"
         } else {

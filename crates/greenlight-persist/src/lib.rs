@@ -13,11 +13,26 @@
 //!   power-drop window (#4)
 //! - Clean `InMemory` fallback for bench/simulator runs with no removable media attached
 
+pub mod boot1;
 pub mod integrity;
 pub mod manager;
 pub mod schema;
 pub mod storage;
 pub mod vault;
+
+pub use boot1::{
+    BOOT1_CTRL_A_OFFSET, BOOT1_CTRL_B_OFFSET, BOOT1_CTRL_REGION_LEN, BOOT1_SHADER_OFFSET,
+    BOOT1_VAULT_A_OFFSET, BOOT1_VAULT_B_OFFSET, BOOT1_VAULT_SLOT_LEN, Boot1ControlBlock,
+    Boot1ControlLoad, Boot1Error, Boot1Policy, Boot1RestoreSummary, Boot1ShaderHeader, Boot1Slot,
+    Boot1Store, Boot1VaultBundle, Boot1VaultHeader, Boot1VaultLoad, DEFAULT_BOOT1_DEVICE,
+    DEFAULT_MESA_BUILD_ID, DEFAULT_MESA_SHADER_CACHE_DIR, GLB1_BUNDLE_SCHEMA_V1, GLB1_HEADER_LEN,
+    GLB1_MAGIC, GLB1_MAX_PAYLOAD_LEN, GLB1_VERSION, GLC1_FLAG_FIRST_BOOT_USB_NOTICE,
+    GLC1_FLAG_REBOOT_STOCK_ONCE, GLC1_FLAG_UNINSTALL_ONCE, GLC1_FLAG_USB_UPDATE, GLC1_HEADER_LEN,
+    GLC1_MAGIC, GLC1_VERSION, GLM1_HEADER_LEN, GLM1_MAGIC, GLM1_MAX_PAYLOAD_CAP, GLM1_VERSION,
+    MAX_BOOT1_DEVICE_BYTES, MIN_BOOT1_DEVICE_BYTES, ShaderCacheOutcome, encode_shader_cache_dir,
+    restore_shader_cache_archive, shader_build_id_hash, shader_payload_capacity,
+    validate_boot1_device_path,
+};
 
 pub use integrity::{
     DoubleBufferLoad, FRAME_MAGIC, FrameHeader, IntegrityError, ZeroizingBytes, atomic_write_file,
@@ -56,7 +71,7 @@ pub use vault::{
     MAX_VAULT_ENCODED_BYTES, MAX_VAULT_ENTRIES, MAX_VAULT_RECURSION_DEPTH, VAULT_SCHEMA_V1,
     VAULTS_SUBDIR, VaultBinding, VaultError, VaultFileEntry, VaultKind, VaultRestoreOutcome,
     VaultSnapshot, VaultSyncOutcome, capture_runtime_dir, clamp_vault_file_mode,
-    clear_vault_on_disk, clear_vault_on_disk_on_dev, restore_vault_from_disk,
-    restore_vault_from_disk_on_dev, sync_vault_to_disk, sync_vault_to_disk_on_dev,
-    validate_vault_rel_path,
+    clear_vault_on_disk, clear_vault_on_disk_on_dev, restore_snapshot_to_runtime_dir,
+    restore_vault_from_disk, restore_vault_from_disk_on_dev, sync_vault_to_disk,
+    sync_vault_to_disk_on_dev, validate_vault_rel_path,
 };

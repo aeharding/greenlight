@@ -25,13 +25,16 @@
 use greenlight_hal::{TunerBand, VehicleSettingValue};
 use greenlight_hal_mazda_gen1::vip::AtodCalibration;
 use greenlight_persist::{
-    AccessMode, AudioSource, AutoScreenOff, CarPlayPairingRegistry,
-    DEFAULT_ACC_OFF_QUIESCE_BUDGET, DEFAULT_BLUEZ_RUNTIME_DIR, DEFAULT_CARPLAY_RUNTIME_DIR,
-    DiscoveryConfig, FavoritesAction, HomeButtonMode, IlluminationMode, PairedController,
-    PendingQuiesceState, PersistConfig, PersistManager, QuiesceReport, QuiesceState, QuiesceTask,
-    RadioPreset, ScreenOffGate, StorageMode, StoragePlatform, StoragePolicy, UserSettings,
-    VaultBinding, VaultKind, WriteOutcome, atomic_write_file, native_storage_platform,
-    sanitize_timezone, spawn_quiesce_mounted_only_with_pending, zeroize_bytes, zeroize_string,
+    AccessMode, AudioSource, AutoScreenOff, Boot1Policy, Boot1Store, Boot1VaultBundle,
+    CarPlayPairingRegistry, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DEFAULT_BLUEZ_RUNTIME_DIR,
+    DEFAULT_BOOT1_DEVICE, DEFAULT_CARPLAY_RUNTIME_DIR, DEFAULT_MESA_BUILD_ID,
+    DEFAULT_MESA_SHADER_CACHE_DIR, DiscoveryConfig, FavoritesAction, HomeButtonMode,
+    IlluminationMode, PairedController, PendingQuiesceState, PersistConfig, PersistManager,
+    QuiesceReport, QuiesceState, QuiesceTask, RadioPreset, ScreenOffGate, StorageMode,
+    StoragePlatform, StoragePolicy, UserSettings, VaultBinding, VaultKind, WriteOutcome,
+    atomic_write_file, capture_runtime_dir, generate_wpa2_passphrase, native_storage_platform,
+    sanitize_timezone, spawn_quiesce_mounted_only_with_pending, validate_wpa2_passphrase,
+    zeroize_bytes, zeroize_string,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -154,6 +157,13 @@ pub struct PersistRuntimeConfig {
     pub quiesce_budget: Duration,
     pub wifi_psk_out_path: Option<PathBuf>,
     pub enable_late_mount_probe: bool,
+    /// Optional raw A/B `/dev/mmcblk0boot1` store for Zero-SD persistence (`HardwareBoot1Only`
+    /// in production CMU mode; `ExplicitImageFile` in unit tests).
+    pub boot1_target: Option<(PathBuf, Boot1Policy)>,
+    /// Optional Mesa 24.0.9 shader cache directory persisted into `GLM1` dynamic tail on `boot1`.
+    pub shader_cache_dir: Option<PathBuf>,
+    /// Build fingerprint hashed into `GLM1.build_id_hash` (matches `/init` restore).
+    pub mesa_build_id: String,
 }
 
 impl Default for PersistRuntimeConfig {
@@ -187,6 +197,11 @@ impl PersistRuntimeConfig {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_CARPLAY_RUNTIME_DIR));
+        let shader_cache_dir = std::env::var("MESA_SHADER_CACHE_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_MESA_SHADER_CACHE_DIR));
 
         Self {
             persist: PersistConfig {
@@ -209,6 +224,14 @@ impl PersistRuntimeConfig {
             quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
             wifi_psk_out_path: Some(PathBuf::from(DEFAULT_WIFI_PSK_RUNTIME_PATH)),
             enable_late_mount_probe: policy == StoragePolicy::RemovableOnly,
+            boot1_target: (policy == StoragePolicy::RemovableOnly).then(|| {
+                (
+                    PathBuf::from(DEFAULT_BOOT1_DEVICE),
+                    Boot1Policy::HardwareBoot1Only,
+                )
+            }),
+            shader_cache_dir: Some(shader_cache_dir),
+            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         }
     }
 
@@ -221,6 +244,9 @@ impl PersistRuntimeConfig {
             quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
             wifi_psk_out_path: None,
             enable_late_mount_probe: false,
+            boot1_target: None,
+            shader_cache_dir: None,
+            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         }
     }
 
@@ -233,6 +259,39 @@ impl PersistRuntimeConfig {
             quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
             wifi_psk_out_path: None,
             enable_late_mount_probe: false,
+            boot1_target: None,
+            shader_cache_dir: None,
+            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
+        }
+    }
+
+    /// Zero-SD `mmcblk0boot1` image configuration for deterministic unit tests.
+    #[cfg(test)]
+    pub fn for_boot1_image(
+        image_path: impl Into<PathBuf>,
+        wifi_psk_out: Option<PathBuf>,
+        shader_cache_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            persist: PersistConfig {
+                discovery: DiscoveryConfig {
+                    policy: StoragePolicy::RemovableOnly,
+                    access_mode: AccessMode::ReadWrite,
+                    explicit_dir: None,
+                    candidate_mounts: Vec::new(),
+                    candidate_devices: Vec::new(),
+                    auto_mount_target: PathBuf::new(),
+                    allow_auto_mount: false,
+                },
+                vaults: Vec::new(),
+            },
+            debounce: Duration::from_millis(30),
+            quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+            wifi_psk_out_path: wifi_psk_out,
+            enable_late_mount_probe: false,
+            boot1_target: Some((image_path.into(), Boot1Policy::ExplicitImageFile)),
+            shader_cache_dir,
+            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         }
     }
 }
@@ -532,8 +591,11 @@ struct PersistShared {
     vault_sync_pending: bool,
     vaults_to_clear: VecDeque<VaultKind>,
     ensure_wifi_psk_pending: bool,
+    shader_sync_pending: bool,
 
     storage_mode: StorageMode,
+    boot1_active: bool,
+    boot1_quiesce_pending: bool,
     initial_open_pending: bool,
     quiesced: bool,
     quiesce_gen: u64,
@@ -585,7 +647,8 @@ impl PersistRuntime {
         let async_open = cfg.persist.discovery.policy == StoragePolicy::RemovableOnly
             && (!cfg.persist.discovery.candidate_mounts.is_empty()
                 || !cfg.persist.discovery.candidate_devices.is_empty()
-                || cfg.persist.discovery.explicit_dir.is_some());
+                || cfg.persist.discovery.explicit_dir.is_some()
+                || cfg.boot1_target.is_some());
 
         let (initial_mgr, initial_mode, initial_settings, initial_settings_gen, initial_pairings, initial_pairings_gen) =
             if async_open {
@@ -633,7 +696,10 @@ impl PersistRuntime {
             vault_sync_pending: false,
             vaults_to_clear: VecDeque::new(),
             ensure_wifi_psk_pending: cfg.wifi_psk_out_path.is_some() && initial_mode.is_persistent(),
+            shader_sync_pending: false,
             storage_mode: initial_mode,
+            boot1_active: false,
+            boot1_quiesce_pending: false,
             initial_open_pending: async_open,
             quiesced: false,
             quiesce_gen: 0,
@@ -708,6 +774,66 @@ impl PersistRuntime {
             })
     }
 
+    /// Returns `true` when Zero-SD internal `/dev/mmcblk0boot1` A/B persistence is the active store.
+    pub fn is_boot1_active(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|g| g.boot1_active && !g.storage_mode.is_persistent())
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` when removable SD `GL_DATA` is mounted and active.
+    pub fn is_sd_data_persistent(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|g| g.storage_mode.is_persistent())
+            .unwrap_or(false)
+    }
+
+    /// Human-readable storage badge for `Settings -> System -> Storage` (Zero-SD UX contract).
+    pub fn storage_display_label(&self) -> &'static str {
+        self.shared
+            .lock()
+            .map(|g| {
+                if g.storage_mode.is_persistent() {
+                    "SD Card · GL_DATA"
+                } else if g.boot1_active {
+                    "Internal · Persistent"
+                } else {
+                    "Temporary · RAM Only"
+                }
+            })
+            .unwrap_or("Temporary · RAM Only")
+    }
+
+    /// Schedule a non-blocking flush of Mesa 24.0.9 warm shaders into `/dev/mmcblk0boot1` `GLM1`.
+    pub fn request_shader_cache_sync(&self) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.shader_sync_pending = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Pull all pending debounced settings, pairings, vaults, and Mesa shaders forward and wait
+    /// up to `timeout` for durable commit prior to `kexec-stock` / `Uninstall` / `UsbUpdate`.
+    pub fn flush_for_lifecycle_transition(&self, timeout: Duration) -> bool {
+        let now = Instant::now();
+        if let Ok(mut g) = self.shared.lock() {
+            if g.settings_dirty {
+                g.settings_flush_at = Some(now);
+            }
+            if g.pairings_dirty {
+                g.pairings_retry_at = None;
+            }
+            g.vault_sync_pending = true;
+            if self.cfg.shader_cache_dir.is_some() && self.cfg.boot1_target.is_some() {
+                g.shader_sync_pending = true;
+            }
+            self.cvar.notify_all();
+        }
+        self.wait_until_settled(timeout)
+    }
+
     /// Take late-hydrated `UserSettings` after background/late `GL_DATA` (`p4`) mount attaches
     /// (O(1), zero-alloc on `None`).
     pub fn take_late_hydrated_settings(&self) -> Option<UserSettings> {
@@ -751,7 +877,7 @@ impl PersistRuntime {
         }
         // P1-2: Before persistent storage attaches, record per-field diff so late-mount
         // merges these edits cleanly on top of full disk settings instead of wiping them!
-        if !g.storage_mode.is_persistent() {
+        if !g.storage_mode.is_persistent() && !g.boot1_active {
             let shared = &mut *g;
             shared
                 .pre_mount_settings_patch
@@ -781,7 +907,9 @@ impl PersistRuntime {
         candidate.upsert_controller(ctrl.clone())?;
         candidate.validate()?;
         candidate.normalize();
-        if !g.storage_mode.is_persistent() && g.pre_mount_pairing_ops.len() < MAX_PRE_MOUNT_PAIRING_OPS
+        if !g.storage_mode.is_persistent()
+            && !g.boot1_active
+            && g.pre_mount_pairing_ops.len() < MAX_PRE_MOUNT_PAIRING_OPS
         {
             g.pre_mount_pairing_ops.push(PreMountPairingOp::Upsert(ctrl));
         }
@@ -804,6 +932,7 @@ impl PersistRuntime {
             && !name.trim().is_empty()
         {
             if !g.storage_mode.is_persistent()
+                && !g.boot1_active
                 && g.pre_mount_pairing_ops.len() < MAX_PRE_MOUNT_PAIRING_OPS
             {
                 g.pre_mount_pairing_ops.push(PreMountPairingOp::Touch {
@@ -838,7 +967,9 @@ impl PersistRuntime {
         if !removed {
             return false;
         }
-        if !g.storage_mode.is_persistent() && g.pre_mount_pairing_ops.len() < MAX_PRE_MOUNT_PAIRING_OPS
+        if !g.storage_mode.is_persistent()
+            && !g.boot1_active
+            && g.pre_mount_pairing_ops.len() < MAX_PRE_MOUNT_PAIRING_OPS
         {
             g.pre_mount_pairing_ops
                 .push(PreMountPairingOp::Remove(controller_id.to_string()));
@@ -860,7 +991,9 @@ impl PersistRuntime {
         let Ok(mut g) = self.shared.lock() else {
             return;
         };
-        if !g.storage_mode.is_persistent() && g.pre_mount_pairing_ops.len() < MAX_PRE_MOUNT_PAIRING_OPS
+        if !g.storage_mode.is_persistent()
+            && !g.boot1_active
+            && g.pre_mount_pairing_ops.len() < MAX_PRE_MOUNT_PAIRING_OPS
         {
             g.pre_mount_pairing_ops.push(PreMountPairingOp::ClearAll);
         }
@@ -928,6 +1061,11 @@ impl PersistRuntime {
             g.quiesce_gen = g.quiesce_gen.saturating_add(1);
             let started = Instant::now();
             g.quiesce_started_at = Some(started);
+            if g.boot1_active && !g.storage_mode.is_persistent() {
+                g.boot1_quiesce_pending = true;
+                self.cvar.notify_all();
+                return true;
+            }
 
             // P0-3 / P1-1: Single-flight enforcement! If a prior quiesce task is still finishing
             // (including while `gl-persist-worker` is draining it via `wait_timeout`), never spawn
@@ -1026,6 +1164,7 @@ impl PersistRuntime {
         g.quiesced = false;
         g.resume_requested = true;
         g.quiesce_retrigger_needed = false;
+        g.boot1_quiesce_pending = false;
         g.quiesce_gen = g.quiesce_gen.saturating_add(1);
         if let Some(ref active) = g.active_quiesce {
             active.cancel_remount.store(true, Ordering::Release);
@@ -1074,6 +1213,7 @@ impl PersistRuntime {
                     && !g.worker_draining_quiesce
                     && g.pending_worker_quiesce_sync.is_none()
                     && !g.quiesce_retrigger_needed
+                    && !g.boot1_quiesce_pending
             })
             .unwrap_or(true)
     }
@@ -1143,9 +1283,8 @@ impl PersistRuntime {
         g.completed_quiesce_reports.push_back(report);
     }
 
-    /// Wait until background worker completes all currently queued writes & resumes (test helper).
-    #[cfg(test)]
-    pub fn wait_until_synced(&self, timeout: Duration) -> bool {
+    /// Wait until background worker completes all currently queued writes & resumes.
+    fn wait_until_settled(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let Ok(mut g) = self.shared.lock() else {
             return false;
@@ -1173,13 +1312,14 @@ impl PersistRuntime {
                     && (g.settings_dirty
                         || g.pairings_dirty
                         || g.vault_sync_pending
+                        || g.shader_sync_pending
                         || !g.vaults_to_clear.is_empty()
                         || g.ensure_wifi_psk_pending
                         || g.resume_requested))
                 || g.active_quiesce.is_some()
                 || g.worker_draining_quiesce
                 || g.pending_worker_quiesce_sync.is_some()
-                || (g.quiesced && g.quiesce_retrigger_needed);
+                || (g.quiesced && (g.quiesce_retrigger_needed || g.boot1_quiesce_pending));
             if !work_left {
                 return true;
             }
@@ -1192,6 +1332,12 @@ impl PersistRuntime {
             };
         }
         false
+    }
+
+    /// Wait until background worker completes all currently queued writes & resumes (test helper).
+    #[cfg(test)]
+    pub fn wait_until_synced(&self, timeout: Duration) -> bool {
+        self.wait_until_settled(timeout)
     }
 
     #[cfg(test)]
@@ -1213,6 +1359,8 @@ impl PersistRuntime {
         if !mgr.storage_mode().is_persistent() {
             return;
         }
+        g.boot1_active = false;
+        g.boot1_quiesce_pending = false;
         // P1-2: Start from FULL persisted settings on disk and replay ONLY pre-mount changed fields!
         let mut merged_settings = mgr.settings().clone();
         let had_pre_mount_settings = g.pre_mount_settings_patch.has_any();
@@ -1279,9 +1427,80 @@ impl PersistRuntime {
         }
     }
 
+    fn merge_attached_boot1(&self, bundle: &Boot1VaultBundle, g: &mut PersistShared) {
+        g.boot1_active = true;
+        let mut merged_settings = bundle.settings.clone();
+        merged_settings.sanitize();
+        let had_pre_mount_settings = g.pre_mount_settings_patch.has_any();
+        if had_pre_mount_settings {
+            g.pre_mount_settings_patch.apply_to(&mut merged_settings);
+            g.pre_mount_settings_patch.clear();
+        }
+        g.settings = merged_settings.clone();
+        g.late_hydrated_settings = Some(merged_settings);
+        if had_pre_mount_settings {
+            g.settings_dirty = true;
+            g.settings_flush_at = Some(Instant::now());
+        } else {
+            g.settings_dirty = false;
+            g.settings_flush_at = None;
+        }
+
+        let mut merged_pairings = bundle.pairings.clone();
+        if merged_pairings.wifi_wpa2_passphrase.is_none() {
+            merged_pairings.wifi_wpa2_passphrase = bundle.wifi_psk.clone();
+        }
+        let had_pre_mount_pairings = !g.pre_mount_pairing_ops.is_empty();
+        for op in g.pre_mount_pairing_ops.drain(..) {
+            match op {
+                PreMountPairingOp::Upsert(ctrl) => {
+                    let _ = merged_pairings.upsert_controller(ctrl);
+                }
+                PreMountPairingOp::Touch {
+                    device_name,
+                    epoch_s,
+                } => {
+                    if let Some(c) = merged_pairings
+                        .controllers
+                        .iter_mut()
+                        .find(|c| c.device_name.as_deref() == Some(device_name.as_str()))
+                    {
+                        c.last_seen_epoch_s = epoch_s;
+                    }
+                }
+                PreMountPairingOp::Remove(id) => {
+                    let _ = merged_pairings.remove_controller(&id);
+                }
+                PreMountPairingOp::ClearAll => {
+                    merged_pairings.controllers.clear();
+                }
+            }
+        }
+        merged_pairings.normalize();
+        g.pairings = merged_pairings;
+        if had_pre_mount_pairings {
+            g.pairings_dirty = true;
+            g.pairings_retry_at = None;
+        } else {
+            g.pairings_dirty = false;
+            g.pairings_retry_at = None;
+        }
+        g.ensure_wifi_psk_pending = self.cfg.wifi_psk_out_path.is_some();
+        if g.quiesced {
+            g.boot1_quiesce_pending = true;
+        }
+    }
+
     fn worker_loop(self: Arc<Self>, initial_mgr: Option<PersistManager>) {
-        // P0-1: Perform initial RemovableOnly PersistManager::open() inside worker thread so
-        // start_native() NEVER blocks DO_WDI or FMVSS 111 Reverse at T=0!
+        let boot1_store: Option<Boot1Store> = self
+            .cfg
+            .boot1_target
+            .as_ref()
+            .and_then(|(path, policy)| Boot1Store::open(path, *policy).ok());
+        let mut boot1_bundle = Boot1VaultBundle::default();
+
+        // P0-1: Perform initial RemovableOnly PersistManager::open() & Boot1Store::load_vault()
+        // inside worker thread so start_native() NEVER blocks DO_WDI or FMVSS 111 Reverse at T=0!
         let mut mgr = match initial_mgr {
             Some(m) => m,
             None => {
@@ -1294,7 +1513,35 @@ impl PersistRuntime {
                     opened.pairings_load_status(),
                     opened.carplay_pairings().controllers.len()
                 );
-                if let Ok(mut g) = self.shared.lock() {
+                let boot1_loaded = if !opened.storage_mode().is_persistent() {
+                    boot1_store.as_ref().and_then(|b1| match b1.load_vault() {
+                        Ok(v) => {
+                            println!(
+                                "GREENLIGHT_PERSIST_BOOT1_INIT: bytes={} slot={:?} seq={} controllers={} fallback={}",
+                                b1.device_bytes(),
+                                v.active_slot,
+                                v.seq,
+                                v.bundle.pairings.controllers.len(),
+                                v.recovered_from_fallback
+                            );
+                            Some(v.bundle)
+                        }
+                        Err(e) => {
+                            eprintln!("GREENLIGHT_PERSIST_BOOT1_LOAD_WARN: {e}");
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(bundle) = boot1_loaded {
+                    boot1_bundle = bundle;
+                    if let Ok(mut g) = self.shared.lock() {
+                        self.merge_attached_boot1(&boot1_bundle, &mut g);
+                        g.initial_open_pending = false;
+                        self.cvar.notify_all();
+                    }
+                } else if let Ok(mut g) = self.shared.lock() {
                     self.merge_attached_manager(&opened, &mut g);
                     g.initial_open_pending = false;
                     self.cvar.notify_all();
@@ -1314,6 +1561,14 @@ impl PersistRuntime {
                     inflight: Option<ActiveQuiesce>,
                     started: Instant,
                 },
+                Boot1Quiesce {
+                    settings: Option<(UserSettings, u64)>,
+                    pairings: Option<(CarPlayPairingRegistry, u64)>,
+                    vaults_to_clear: Vec<VaultKind>,
+                    sync_vaults: bool,
+                    sync_shader: bool,
+                    started: Instant,
+                },
                 ResumeWritable(Option<ActiveQuiesce>),
                 EnsureWifiPsk,
                 FlushSettings {
@@ -1326,8 +1581,13 @@ impl PersistRuntime {
                 },
                 ClearVault(VaultKind),
                 SyncVaults,
+                SyncShaderCache,
                 ProbeLateMount,
             }
+
+            let sd_persistent = mgr.storage_mode().is_persistent();
+            let boot1_fallback = !sd_persistent && boot1_store.is_some();
+            let any_persistent = sd_persistent || boot1_fallback;
 
             let action = {
                 let Ok(mut g) = self.shared.lock() else {
@@ -1367,9 +1627,32 @@ impl PersistRuntime {
                     if let Some(rep) = g.pending_worker_quiesce_sync.take() {
                         break WorkerAction::ApplyQuiesceSync(rep);
                     }
-                    // 2. While quiesced for ACC OFF: retry partial/EBUSY or retriggered quiesce
-                    //    immediately now that worker has ZERO open write FDs (P0-2 & P0-3)!
+                    // 2. While quiesced for ACC OFF: flush boot1 atomically OR retry partial/EBUSY SD quiesce!
                     if g.quiesced {
+                        if g.boot1_quiesce_pending && boot1_fallback {
+                            g.boot1_quiesce_pending = false;
+                            let settings = g
+                                .settings_dirty
+                                .then(|| (g.settings.clone(), g.settings_rev));
+                            let pairings = g
+                                .pairings_dirty
+                                .then(|| (g.pairings.clone(), g.pairings_rev));
+                            let vaults_to_clear: Vec<VaultKind> =
+                                g.vaults_to_clear.drain(..).collect();
+                            let sync_vaults = g.vault_sync_pending;
+                            g.vault_sync_pending = false;
+                            let sync_shader = g.shader_sync_pending;
+                            g.shader_sync_pending = false;
+                            let started = g.quiesce_started_at.unwrap_or_else(Instant::now);
+                            break WorkerAction::Boot1Quiesce {
+                                settings,
+                                pairings,
+                                vaults_to_clear,
+                                sync_vaults,
+                                sync_shader,
+                                started,
+                            };
+                        }
                         if g.quiesce_retrigger_needed {
                             g.quiesce_retrigger_needed = false;
                             let inflight = g.active_quiesce.take();
@@ -1396,13 +1679,13 @@ impl PersistRuntime {
                         break WorkerAction::ResumeWritable(inflight);
                     }
                     // 4. Ensure per-car CSPRNG Wi-Fi WPA2-PSK & 0600 file ONLY when persistent (P1-1, P2-3)
-                    if g.ensure_wifi_psk_pending && mgr.storage_mode().is_persistent() {
+                    if g.ensure_wifi_psk_pending && any_persistent {
                         g.ensure_wifi_psk_pending = false;
                         g.worker_writing_pairings = true;
                         break WorkerAction::EnsureWifiPsk;
                     }
                     // 5. Explicit vault clears ONLY when persistent (P2-1: retain across late mount!)
-                    if mgr.storage_mode().is_persistent()
+                    if any_persistent
                         && let Some(kind) = g.vaults_to_clear.pop_front()
                     {
                         break WorkerAction::ClearVault(kind);
@@ -1410,7 +1693,7 @@ impl PersistRuntime {
                     // 6. CarPlay pairings flush (immediate or retry backoff after EROFS/I/O error)
                     let now = Instant::now();
                     let pairings_due = g.pairings_dirty
-                        && mgr.storage_mode().is_persistent()
+                        && any_persistent
                         && g.pairings_retry_at.map(|t| now >= t).unwrap_or(true);
                     if pairings_due {
                         g.worker_writing_pairings = true;
@@ -1421,7 +1704,7 @@ impl PersistRuntime {
                     }
                     // 7. Settings flush (immediate or debounce deadline reached)
                     let settings_due = g.settings_dirty
-                        && mgr.storage_mode().is_persistent()
+                        && any_persistent
                         && g.settings_flush_at.map(|t| now >= t).unwrap_or(true);
                     if settings_due {
                         g.worker_writing_settings = true;
@@ -1431,7 +1714,7 @@ impl PersistRuntime {
                         };
                     }
                     // If purely in-memory with no late-mount probe, mark RAM writes settled cleanly
-                    if !mgr.storage_mode().is_persistent() && !self.cfg.enable_late_mount_probe {
+                    if !any_persistent && !self.cfg.enable_late_mount_probe {
                         if g.settings_dirty
                             && g.settings_flush_at.map(|t| now >= t).unwrap_or(true)
                         {
@@ -1443,18 +1726,27 @@ impl PersistRuntime {
                             g.pairings_retry_at = None;
                         }
                         g.vault_sync_pending = false;
+                        g.shader_sync_pending = false;
                         g.vaults_to_clear.clear();
                         g.ensure_wifi_psk_pending = false;
                         self.cvar.notify_all();
                     }
                     // 8. Runtime BlueZ & CarPlay key vault sync
-                    if g.vault_sync_pending && mgr.storage_mode().is_persistent() {
+                    if g.vault_sync_pending && any_persistent {
                         g.vault_sync_pending = false;
                         break WorkerAction::SyncVaults;
                     }
-                    // 9. Late-mount probe if T=0 started in InMemory while USB sda4 was enumerating
+                    // 8b. Mesa 24.0.9 warm shader cache flush to mmcblk0boot1 GLM1 tail
+                    if g.shader_sync_pending {
+                        g.shader_sync_pending = false;
+                        if boot1_store.is_some() && self.cfg.shader_cache_dir.is_some() {
+                            break WorkerAction::SyncShaderCache;
+                        }
+                        self.cvar.notify_all();
+                    }
+                    // 9. Late-mount probe if T=0 started without SD GL_DATA (optional-SD hot-expand!)
                     if self.cfg.enable_late_mount_probe
-                        && !mgr.storage_mode().is_persistent()
+                        && !sd_persistent
                         && late_mount_attempts < LATE_MOUNT_MAX_ATTEMPTS
                         && now >= next_late_probe
                     {
@@ -1476,7 +1768,7 @@ impl PersistRuntime {
                         wait_dur = wait_dur.min(due.saturating_duration_since(now));
                     }
                     if self.cfg.enable_late_mount_probe
-                        && !mgr.storage_mode().is_persistent()
+                        && !sd_persistent
                         && late_mount_attempts < LATE_MOUNT_MAX_ATTEMPTS
                     {
                         wait_dur = wait_dur.min(next_late_probe.saturating_duration_since(now));
@@ -1498,6 +1790,124 @@ impl PersistRuntime {
                 WorkerAction::Shutdown => break,
                 WorkerAction::ApplyQuiesceSync(rep) => {
                     mgr.mark_externally_quiesced(&rep);
+                }
+                WorkerAction::Boot1Quiesce {
+                    settings,
+                    pairings,
+                    vaults_to_clear,
+                    sync_vaults,
+                    sync_shader,
+                    started,
+                } => {
+                    let mut flushed_settings = false;
+                    let mut flushed_pairings = false;
+                    let mut synced_vaults = Vec::new();
+                    let mut warnings = Vec::new();
+                    if let Some(ref b1) = boot1_store {
+                        let mut dirty_bundle = false;
+                        let s_rev = settings.as_ref().map(|(_, r)| *r);
+                        let p_rev = pairings.as_ref().map(|(_, r)| *r);
+                        if let Some((s, _)) = settings {
+                            boot1_bundle.settings = s;
+                            dirty_bundle = true;
+                        }
+                        if let Some((p, _)) = pairings {
+                            if let Some(ref psk) = p.wifi_wpa2_passphrase {
+                                boot1_bundle.wifi_psk = Some(psk.clone());
+                            }
+                            boot1_bundle.pairings = p;
+                            dirty_bundle = true;
+                        }
+                        for kind in &vaults_to_clear {
+                            match kind {
+                                VaultKind::Bluez => {
+                                    boot1_bundle.bluez_vault = None;
+                                    synced_vaults.push(kind.clone());
+                                    dirty_bundle = true;
+                                }
+                                VaultKind::CarPlayHomeKit => {
+                                    boot1_bundle.carplay_vault = None;
+                                    synced_vaults.push(kind.clone());
+                                    dirty_bundle = true;
+                                }
+                                VaultKind::Custom(_) => {}
+                            }
+                        }
+                        if sync_vaults {
+                            for binding in &self.cfg.persist.vaults {
+                                if let Ok(Some(snap)) = capture_runtime_dir(
+                                    &binding.kind,
+                                    &binding.runtime_dir,
+                                    binding.max_raw_bytes,
+                                ) {
+                                    match binding.kind {
+                                        VaultKind::Bluez => {
+                                            boot1_bundle.bluez_vault = Some(snap);
+                                            if !synced_vaults.contains(&binding.kind) {
+                                                synced_vaults.push(binding.kind.clone());
+                                            }
+                                            dirty_bundle = true;
+                                        }
+                                        VaultKind::CarPlayHomeKit => {
+                                            boot1_bundle.carplay_vault = Some(snap);
+                                            if !synced_vaults.contains(&binding.kind) {
+                                                synced_vaults.push(binding.kind.clone());
+                                            }
+                                            dirty_bundle = true;
+                                        }
+                                        VaultKind::Custom(_) => {}
+                                    }
+                                }
+                            }
+                        }
+                        if dirty_bundle {
+                            match b1.save_vault(&boot1_bundle, 0) {
+                                Ok(_) => {
+                                    flushed_settings = s_rev.is_some();
+                                    flushed_pairings = p_rev.is_some();
+                                    if let Ok(mut g) = self.shared.lock() {
+                                        if s_rev == Some(g.settings_rev) {
+                                            g.settings_dirty = false;
+                                            g.settings_flush_at = None;
+                                        }
+                                        if p_rev == Some(g.pairings_rev) {
+                                            g.pairings_dirty = false;
+                                            g.pairings_retry_at = None;
+                                        }
+                                        g.worker_writes_completed += 1;
+                                    }
+                                }
+                                Err(e) => warnings.push(format!("boot1 quiesce save: {e}")),
+                            }
+                        }
+                        if sync_shader
+                            && started.elapsed() < Duration::from_millis(150)
+                            && let Some(ref sdir) = self.cfg.shader_cache_dir
+                            && let Err(e) = b1.save_shader_cache(sdir, &self.cfg.mesa_build_id)
+                        {
+                            warnings.push(format!("boot1 quiesce shader: {e}"));
+                        }
+                    }
+                    let elapsed = started.elapsed();
+                    let rep = QuiesceReport {
+                        elapsed,
+                        within_power_cut_window: elapsed <= self.cfg.quiesce_budget,
+                        storage_was_persistent: boot1_store.is_some(),
+                        flushed_settings,
+                        flushed_pairings,
+                        synced_vaults,
+                        skipped_due_to_budget: false,
+                        filesystem_synced: warnings.is_empty(),
+                        remounted_read_only: true,
+                        warnings,
+                    };
+                    if let Ok(mut g) = self.shared.lock() {
+                        if g.completed_quiesce_reports.len() >= 8 {
+                            let _ = g.completed_quiesce_reports.pop_front();
+                        }
+                        g.completed_quiesce_reports.push_back(rep);
+                        self.cvar.notify_all();
+                    }
                 }
                 WorkerAction::WorkerQuiesceRetry { inflight, started } => {
                     // Drain any single-flight quiesce task first (never drop or double-spawn!)
@@ -1631,136 +2041,318 @@ impl PersistRuntime {
                 }
                 WorkerAction::EnsureWifiPsk => {
                     // P1-1: Never write ephemeral Wi-Fi PSK in InMemory mode; sync file when persistent!
-                    if !mgr.storage_mode().is_persistent() {
-                        continue;
-                    }
-                    match mgr.ensure_carplay_wifi_passphrase() {
-                        Ok((mut psk, outcome)) => {
-                            if let Some(ref out_path) = self.cfg.wifi_psk_out_path {
-                                let needs_sync = match read_bounded_regular_file(out_path, 256, false) {
-                                    Ok(mut cur) => {
-                                        let matches = std::str::from_utf8(&cur)
-                                            .is_ok_and(|s| s.trim() == psk);
-                                        zeroize_bytes(&mut cur);
-                                        !matches
+                    if mgr.storage_mode().is_persistent() {
+                        match mgr.ensure_carplay_wifi_passphrase() {
+                            Ok((mut psk, outcome)) => {
+                                if let Some(ref out_path) = self.cfg.wifi_psk_out_path {
+                                    let needs_sync = match read_bounded_regular_file(out_path, 256, false) {
+                                        Ok(mut cur) => {
+                                            let matches = std::str::from_utf8(&cur)
+                                                .is_ok_and(|s| s.trim() == psk);
+                                            zeroize_bytes(&mut cur);
+                                            !matches
+                                        }
+                                        Err(_) => true,
+                                    };
+                                    if needs_sync {
+                                        write_wifi_psk_file_0600(out_path, &psk);
                                     }
-                                    Err(_) => true,
-                                };
-                                if needs_sync {
-                                    write_wifi_psk_file_0600(out_path, &psk);
                                 }
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.pairings.wifi_wpa2_passphrase = Some(psk.clone());
+                                    g.pairings_gen = mgr.pairings_generation();
+                                }
+                                zeroize_string(&mut psk);
+                                println!(
+                                    "GREENLIGHT_PERSIST_WIFI_PSK_READY: persistent=true outcome={outcome:?}"
+                                );
                             }
-                            if let Ok(mut g) = self.shared.lock() {
-                                g.pairings.wifi_wpa2_passphrase = Some(psk.clone());
-                                g.pairings_gen = mgr.pairings_generation();
+                            Err(e) => {
+                                eprintln!("GREENLIGHT_PERSIST_WIFI_PSK_WARN: {e}");
                             }
-                            zeroize_string(&mut psk);
-                            println!(
-                                "GREENLIGHT_PERSIST_WIFI_PSK_READY: persistent=true outcome={outcome:?}"
-                            );
                         }
-                        Err(e) => {
-                            eprintln!("GREENLIGHT_PERSIST_WIFI_PSK_WARN: {e}");
+                    } else if let Some(ref b1) = boot1_store {
+                        let existing = boot1_bundle
+                            .wifi_psk
+                            .as_deref()
+                            .or(boot1_bundle.pairings.wifi_wpa2_passphrase.as_deref())
+                            .filter(|s| validate_wpa2_passphrase(s).is_ok())
+                            .map(str::to_string);
+                        let (mut psk, needs_save) = match existing {
+                            Some(s) => (s, false),
+                            None => match generate_wpa2_passphrase() {
+                                Ok(s) => (s, true),
+                                Err(e) => {
+                                    eprintln!("GREENLIGHT_PERSIST_BOOT1_WIFI_PSK_GEN_WARN: {e}");
+                                    continue;
+                                }
+                            },
+                        };
+                        if needs_save {
+                            boot1_bundle.wifi_psk = Some(psk.clone());
+                            boot1_bundle.pairings.wifi_wpa2_passphrase = Some(psk.clone());
+                            if let Err(e) = b1.save_vault(&boot1_bundle, 0) {
+                                eprintln!("GREENLIGHT_PERSIST_BOOT1_WIFI_PSK_WARN: {e}");
+                                zeroize_string(&mut psk);
+                                continue;
+                            }
                         }
+                        if let Some(ref out_path) = self.cfg.wifi_psk_out_path {
+                            let needs_sync = match read_bounded_regular_file(out_path, 256, false) {
+                                Ok(mut cur) => {
+                                    let matches = std::str::from_utf8(&cur)
+                                        .is_ok_and(|s| s.trim() == psk);
+                                    zeroize_bytes(&mut cur);
+                                    !matches
+                                }
+                                Err(_) => true,
+                            };
+                            if needs_sync {
+                                write_wifi_psk_file_0600(out_path, &psk);
+                            }
+                        }
+                        if let Ok(mut g) = self.shared.lock() {
+                            g.pairings.wifi_wpa2_passphrase = Some(psk.clone());
+                            if needs_save {
+                                g.worker_writes_completed += 1;
+                            }
+                        }
+                        zeroize_string(&mut psk);
+                        println!(
+                            "GREENLIGHT_PERSIST_WIFI_PSK_READY: backend=boot1 generated={needs_save}"
+                        );
                     }
                 }
                 WorkerAction::FlushSettings { settings, rev } => {
-                    match mgr.update_settings(|dst| *dst = settings) {
-                        Ok(outcome) => {
-                            let new_gen = mgr.settings_generation();
-                            if let Ok(mut g) = self.shared.lock() {
-                                g.settings_gen = new_gen;
-                                match outcome {
-                                    WriteOutcome::Persisted { .. } => {
-                                        if g.settings_rev == rev {
-                                            g.settings_dirty = false;
-                                            g.settings_flush_at = None;
+                    if mgr.storage_mode().is_persistent() {
+                        match mgr.update_settings(|dst| *dst = settings) {
+                            Ok(outcome) => {
+                                let new_gen = mgr.settings_generation();
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.settings_gen = new_gen;
+                                    match outcome {
+                                        WriteOutcome::Persisted { .. } => {
+                                            if g.settings_rev == rev {
+                                                g.settings_dirty = false;
+                                                g.settings_flush_at = None;
+                                            }
+                                            g.worker_writes_completed += 1;
                                         }
-                                        g.worker_writes_completed += 1;
-                                    }
-                                    WriteOutcome::DeferredQuiesced => {}
-                                    WriteOutcome::InMemoryOnly => {
-                                        if !self.cfg.enable_late_mount_probe && g.settings_rev == rev {
-                                            g.settings_dirty = false;
-                                            g.settings_flush_at = None;
+                                        WriteOutcome::DeferredQuiesced => {}
+                                        WriteOutcome::InMemoryOnly => {
+                                            if !self.cfg.enable_late_mount_probe && g.settings_rev == rev {
+                                                g.settings_dirty = false;
+                                                g.settings_flush_at = None;
+                                            }
                                         }
                                     }
                                 }
                             }
+                            Err(e) => {
+                                eprintln!("GREENLIGHT_PERSIST_SETTINGS_SAVE_WARN: {e}");
+                                if let Ok(mut g) = self.shared.lock()
+                                    && g.settings_rev == rev
+                                {
+                                    g.settings_flush_at = Some(Instant::now() + Duration::from_secs(5));
+                                }
+                            }
                         }
-                        Err(e) => {
-                            eprintln!("GREENLIGHT_PERSIST_SETTINGS_SAVE_WARN: {e}");
-                            if let Ok(mut g) = self.shared.lock()
-                                && g.settings_rev == rev
-                            {
-                                g.settings_flush_at = Some(Instant::now() + Duration::from_secs(5));
+                    } else if let Some(ref b1) = boot1_store {
+                        boot1_bundle.settings = settings;
+                        match b1.save_vault(&boot1_bundle, 0) {
+                            Ok((_slot, seq)) => {
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.settings_gen = seq;
+                                    if g.settings_rev == rev {
+                                        g.settings_dirty = false;
+                                        g.settings_flush_at = None;
+                                    }
+                                    g.worker_writes_completed += 1;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("GREENLIGHT_PERSIST_BOOT1_SETTINGS_SAVE_WARN: {e}");
+                                if let Ok(mut g) = self.shared.lock()
+                                    && g.settings_rev == rev
+                                {
+                                    g.settings_flush_at = Some(Instant::now() + Duration::from_secs(5));
+                                }
                             }
                         }
                     }
                 }
                 WorkerAction::FlushPairings { pairings, rev } => {
-                    match mgr.update_carplay_pairings(|dst| {
-                        *dst = pairings;
-                        Ok(())
-                    }) {
-                        Ok(outcome) => {
-                            let new_gen = mgr.pairings_generation();
-                            if let Ok(mut g) = self.shared.lock() {
-                                g.pairings_gen = new_gen;
-                                match outcome {
-                                    WriteOutcome::Persisted { .. } => {
-                                        if g.pairings_rev == rev {
-                                            g.pairings_dirty = false;
-                                            g.pairings_retry_at = None;
+                    if mgr.storage_mode().is_persistent() {
+                        match mgr.update_carplay_pairings(|dst| {
+                            *dst = pairings;
+                            Ok(())
+                        }) {
+                            Ok(outcome) => {
+                                let new_gen = mgr.pairings_generation();
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.pairings_gen = new_gen;
+                                    match outcome {
+                                        WriteOutcome::Persisted { .. } => {
+                                            if g.pairings_rev == rev {
+                                                g.pairings_dirty = false;
+                                                g.pairings_retry_at = None;
+                                            }
+                                            g.worker_writes_completed += 1;
                                         }
-                                        g.worker_writes_completed += 1;
-                                    }
-                                    WriteOutcome::DeferredQuiesced => {}
-                                    WriteOutcome::InMemoryOnly => {
-                                        if !self.cfg.enable_late_mount_probe && g.pairings_rev == rev {
-                                            g.pairings_dirty = false;
-                                            g.pairings_retry_at = None;
+                                        WriteOutcome::DeferredQuiesced => {}
+                                        WriteOutcome::InMemoryOnly => {
+                                            if !self.cfg.enable_late_mount_probe && g.pairings_rev == rev {
+                                                g.pairings_dirty = false;
+                                                g.pairings_retry_at = None;
+                                            }
                                         }
                                     }
                                 }
                             }
+                            Err(e) => {
+                                // P0-2: NEVER clear pairings_dirty=false on write error (e.g. EROFS)!
+                                // Keep dirty with retry backoff; cleared immediately on ResumeWritable.
+                                eprintln!("GREENLIGHT_PERSIST_PAIRINGS_SAVE_WARN: {e}");
+                                if let Ok(mut g) = self.shared.lock()
+                                    && g.pairings_rev == rev
+                                {
+                                    g.pairings_retry_at = Some(Instant::now() + Duration::from_secs(5));
+                                }
+                            }
                         }
-                        Err(e) => {
-                            // P0-2: NEVER clear pairings_dirty=false on write error (e.g. EROFS)!
-                            // Keep dirty with retry backoff; cleared immediately on ResumeWritable.
-                            eprintln!("GREENLIGHT_PERSIST_PAIRINGS_SAVE_WARN: {e}");
-                            if let Ok(mut g) = self.shared.lock()
-                                && g.pairings_rev == rev
-                            {
-                                g.pairings_retry_at = Some(Instant::now() + Duration::from_secs(5));
+                    } else if let Some(ref b1) = boot1_store {
+                        if let Some(ref psk) = pairings.wifi_wpa2_passphrase {
+                            boot1_bundle.wifi_psk = Some(psk.clone());
+                        }
+                        boot1_bundle.pairings = pairings;
+                        match b1.save_vault(&boot1_bundle, 0) {
+                            Ok((_slot, seq)) => {
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.pairings_gen = seq;
+                                    if g.pairings_rev == rev {
+                                        g.pairings_dirty = false;
+                                        g.pairings_retry_at = None;
+                                    }
+                                    g.worker_writes_completed += 1;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("GREENLIGHT_PERSIST_BOOT1_PAIRINGS_SAVE_WARN: {e}");
+                                if let Ok(mut g) = self.shared.lock()
+                                    && g.pairings_rev == rev
+                                {
+                                    g.pairings_retry_at = Some(Instant::now() + Duration::from_secs(5));
+                                }
                             }
                         }
                     }
                 }
-                WorkerAction::ClearVault(kind) => match mgr.clear_vault(&kind) {
-                    Ok(out) => {
-                        println!("GREENLIGHT_PERSIST_VAULT_CLEARED: {out:?}");
-                        if let Ok(mut g) = self.shared.lock() {
-                            g.worker_writes_completed += 1;
+                WorkerAction::ClearVault(kind) => {
+                    if mgr.storage_mode().is_persistent() {
+                        match mgr.clear_vault(&kind) {
+                            Ok(out) => {
+                                println!("GREENLIGHT_PERSIST_VAULT_CLEARED: {out:?}");
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.worker_writes_completed += 1;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("GREENLIGHT_PERSIST_VAULT_CLEAR_WARN({kind}): {e}");
+                            }
+                        }
+                    } else if let Some(ref b1) = boot1_store {
+                        let cleared = match kind {
+                            VaultKind::Bluez => {
+                                boot1_bundle.bluez_vault = None;
+                                true
+                            }
+                            VaultKind::CarPlayHomeKit => {
+                                boot1_bundle.carplay_vault = None;
+                                true
+                            }
+                            VaultKind::Custom(_) => false,
+                        };
+                        if cleared {
+                            match b1.save_vault(&boot1_bundle, 0) {
+                                Ok((slot, seq)) => {
+                                    println!("GREENLIGHT_PERSIST_BOOT1_VAULT_CLEARED: {kind} slot={slot:?} seq={seq}");
+                                    if let Ok(mut g) = self.shared.lock() {
+                                        g.worker_writes_completed += 1;
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("GREENLIGHT_PERSIST_BOOT1_VAULT_CLEAR_WARN({kind}): {e}");
+                                }
+                            }
                         }
                     }
-                    Err(e) => {
-                        eprintln!("GREENLIGHT_PERSIST_VAULT_CLEAR_WARN({kind}): {e}");
-                    }
-                },
-                WorkerAction::SyncVaults => match mgr.sync_all_vaults() {
-                    Ok(outcomes) => {
-                        for out in outcomes {
-                            println!("GREENLIGHT_PERSIST_VAULT_SYNC: {out:?}");
+                }
+                WorkerAction::SyncVaults => {
+                    if mgr.storage_mode().is_persistent() {
+                        match mgr.sync_all_vaults() {
+                            Ok(outcomes) => {
+                                for out in outcomes {
+                                    println!("GREENLIGHT_PERSIST_VAULT_SYNC: {out:?}");
+                                }
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.worker_writes_completed += 1;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("GREENLIGHT_PERSIST_VAULT_SYNC_WARN: {e}");
+                            }
                         }
-                        if let Ok(mut g) = self.shared.lock() {
-                            g.worker_writes_completed += 1;
+                    } else if let Some(ref b1) = boot1_store {
+                        let mut changed = false;
+                        for binding in &self.cfg.persist.vaults {
+                            if let Ok(Some(snap)) = capture_runtime_dir(
+                                &binding.kind,
+                                &binding.runtime_dir,
+                                binding.max_raw_bytes,
+                            ) {
+                                match binding.kind {
+                                    VaultKind::Bluez => {
+                                        boot1_bundle.bluez_vault = Some(snap);
+                                        changed = true;
+                                    }
+                                    VaultKind::CarPlayHomeKit => {
+                                        boot1_bundle.carplay_vault = Some(snap);
+                                        changed = true;
+                                    }
+                                    VaultKind::Custom(_) => {}
+                                }
+                            }
+                        }
+                        if changed {
+                            match b1.save_vault(&boot1_bundle, 0) {
+                                Ok((slot, seq)) => {
+                                    println!("GREENLIGHT_PERSIST_BOOT1_VAULT_SYNC: slot={slot:?} seq={seq}");
+                                    if let Ok(mut g) = self.shared.lock() {
+                                        g.worker_writes_completed += 1;
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("GREENLIGHT_PERSIST_BOOT1_VAULT_SYNC_WARN: {e}");
+                                }
+                            }
                         }
                     }
-                    Err(e) => {
-                        eprintln!("GREENLIGHT_PERSIST_VAULT_SYNC_WARN: {e}");
+                }
+                WorkerAction::SyncShaderCache => {
+                    if let (Some(b1), Some(sdir)) = (&boot1_store, &self.cfg.shader_cache_dir) {
+                        match b1.save_shader_cache(sdir, &self.cfg.mesa_build_id) {
+                            Ok(out) => {
+                                println!("GREENLIGHT_PERSIST_BOOT1_SHADER_SYNC: {out:?}");
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.worker_writes_completed += 1;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("GREENLIGHT_PERSIST_BOOT1_SHADER_SYNC_WARN: {e}");
+                            }
+                        }
                     }
-                },
+                }
                 WorkerAction::ProbeLateMount => {
                     let candidate =
                         PersistManager::open(self.cfg.persist.clone(), (self.platform_factory)());
@@ -2326,6 +2918,9 @@ mod tests {
             quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
             wifi_psk_out_path: None,
             enable_late_mount_probe: true,
+            boot1_target: None,
+            shader_cache_dir: None,
+            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         };
 
         // P0-1: start_with_factory MUST return in < 20 ms even when SD discovery takes 250 ms!
@@ -2407,6 +3002,9 @@ mod tests {
             quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
             wifi_psk_out_path: Some(psk_out.clone()),
             enable_late_mount_probe: true,
+            boot1_target: None,
+            shader_cache_dir: None,
+            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         };
 
         let rt = PersistRuntime::start_with_factory(cfg, factory);
@@ -2496,6 +3094,9 @@ mod tests {
             quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
             wifi_psk_out_path: None,
             enable_late_mount_probe: false,
+            boot1_target: None,
+            shader_cache_dir: None,
+            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         };
         let rt = PersistRuntime::start_with_factory(cfg.clone(), Arc::clone(&factory));
         assert!(rt.wait_until_synced(Duration::from_secs(2)));
@@ -2693,6 +3294,9 @@ mod tests {
             quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
             wifi_psk_out_path: None,
             enable_late_mount_probe: false,
+            boot1_target: None,
+            shader_cache_dir: None,
+            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         };
         let rt = PersistRuntime::start_with_factory(cfg.clone(), Arc::clone(&factory));
         assert!(rt.wait_until_synced(Duration::from_secs(2)));
@@ -2780,6 +3384,104 @@ mod tests {
                 .iter()
                 .any(|p| p == Path::new("/mnt/usb")),
             "persistence must never treat /mnt/usb music sticks as GL_DATA"
+        );
+        assert_eq!(
+            cfg.boot1_target,
+            Some((
+                PathBuf::from(DEFAULT_BOOT1_DEVICE),
+                Boot1Policy::HardwareBoot1Only
+            )),
+            "production CMU config must bind Zero-SD fallback strictly to HardwareBoot1Only"
+        );
+    }
+
+    #[test]
+    fn phase2b_zero_sd_boot1_persists_settings_pairings_psk_shaders_and_acc_off_quiesce() {
+        let dir = TempDir::new("p2b-boot1-zero-sd");
+        let boot1_img = dir.path().join("mmcblk0boot1.img");
+        fs::write(&boot1_img, vec![0xFFu8; 512 * 1024]).unwrap(); // 512 KiB minimum dynamic size!
+        let psk_out = dir.path().join("run-wifi-psk");
+        let shader_dir = dir.path().join("mesa-shaders");
+        fs::create_dir_all(shader_dir.join("ab")).unwrap();
+        fs::write(shader_dir.join("ab/shader0.bin"), b"GC2000_SHADER_BIN_V1").unwrap();
+
+        let cfg = PersistRuntimeConfig::for_boot1_image(
+            &boot1_img,
+            Some(psk_out.clone()),
+            Some(shader_dir.clone()),
+        );
+        let factory: PlatformFactory = Arc::new(|| Box::new(MockStoragePlatform::default()));
+        let rt = PersistRuntime::start_with_factory(cfg.clone(), Arc::clone(&factory));
+        assert!(rt.wait_until_synced(Duration::from_secs(2)));
+        assert!(rt.is_boot1_active());
+        assert!(!rt.is_sd_data_persistent());
+        assert_eq!(rt.storage_display_label(), "Internal · Persistent");
+
+        // Per-car CSPRNG Wi-Fi PSK generated & written 0600 on Zero-SD boot1!
+        let generated_psk = fs::read_to_string(&psk_out).unwrap();
+        assert!(validate_wpa2_passphrase(&generated_psk).is_ok());
+
+        // Mutate settings + pairings + flush shaders via lifecycle barrier!
+        rt.mutate_settings_immediate(|s| {
+            s.display.timezone = "America/Chicago".to_string();
+            s.audio.media_volume = 33;
+        });
+        rt.record_carplay_pairing(PairedController {
+            controller_id: "AA:BB:CC:DD:EE:01".to_string(),
+            ltpk_hex: "aa".repeat(32),
+            device_name: Some("Driver iPhone".to_string()),
+            bt_mac: None,
+            is_admin: true,
+            paired_epoch_s: 1_700_000_000,
+            last_seen_epoch_s: 1_700_000_000,
+        })
+        .unwrap();
+        assert!(rt.flush_for_lifecycle_transition(Duration::from_secs(2)));
+
+        // Debounced mutation flushed atomically by ACC-OFF quiesce on Zero-SD boot1!
+        rt.mutate_settings_debounced(|s| {
+            s.audio.media_volume = 44;
+        });
+        assert!(rt.trigger_acc_off_quiesce());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let rep = loop {
+            if let Some(r) = rt.poll_quiesce_report() {
+                break r;
+            }
+            assert!(Instant::now() < deadline, "boot1 ACC-OFF quiesce timed out");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(rep.within_power_cut_window);
+        assert!(rep.storage_was_persistent);
+        assert!(rep.flushed_settings);
+        assert!(rep.filesystem_synced);
+        drop(rt);
+
+        // Cold reboot onto a fresh PersistRuntime using the SAME 512 KiB boot1 image:
+        // settings, pairing, Wi-Fi PSK, and GLM1 Mesa shader cache all survive 100%!
+        let rt2 = PersistRuntime::start_with_factory(cfg, factory);
+        assert!(rt2.wait_until_synced(Duration::from_secs(2)));
+        assert!(rt2.is_boot1_active());
+        let s2 = rt2.settings_snapshot();
+        assert_eq!(s2.display.timezone, "America/Chicago");
+        assert_eq!(s2.audio.media_volume, 44);
+        let p2 = rt2.pairings_snapshot();
+        assert_eq!(p2.controllers.len(), 1);
+        assert_eq!(p2.controllers[0].device_name.as_deref(), Some("Driver iPhone"));
+        assert_eq!(p2.wifi_wpa2_passphrase.as_deref(), Some(generated_psk.as_str()));
+
+        let restored_shaders = dir.path().join("restored-shaders");
+        let b1 = Boot1Store::open(&boot1_img, Boot1Policy::ExplicitImageFile).unwrap();
+        let out = b1
+            .restore_shader_cache(&restored_shaders, DEFAULT_MESA_BUILD_ID)
+            .unwrap();
+        assert!(matches!(
+            out,
+            greenlight_persist::ShaderCacheOutcome::Restored { file_count: 1, .. }
+        ));
+        assert_eq!(
+            fs::read(restored_shaders.join("ab/shader0.bin")).unwrap(),
+            b"GC2000_SHADER_BIN_V1"
         );
     }
 }

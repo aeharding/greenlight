@@ -1,3 +1,5 @@
-//! Shared IPC wire types and client/server helpers for `greenlightd` and `glctl`.
+//! Shared IPC wire types, system lifecycle safety interlocks, and client/server helpers
+//! for `greenlightd` and `glctl`.
 
+pub mod system_lifecycle;
 pub mod vehicle_hal_ipc;
