@@ -322,7 +322,9 @@ impl DmabufVideoRing {
 }
 
 /// Zero-allocation BGRA/XRGB `u32` (`0xAARRGGBB` little-endian `[B, G, R, A]`) -> opaque RGBA8
-/// byte conversion for ADV7180 `CAMERA_SHM_PATH` and SW `PROJECTION_SHM_PATH`.
+/// byte conversion helper (retained for unit tests; production ARMv7 GLES2 uploads BGRA directly
+/// via `KodoRenderer::upload_*_bgra_words` / `GL_EXT_texture_format_BGRA8888`).
+#[cfg(test)]
 #[allow(clippy::chunks_exact_to_as_chunks)]
 pub fn bgra_words_to_rgba_bytes(src: &[u32], dst: &mut [u8]) {
     let n = src.len().min(dst.len() / 4);
@@ -518,7 +520,6 @@ pub mod linux_gles {
     use greenlight_kodo::platform::{GlSurface, SwapTelemetry};
     use greenlight_kodo::renderer::gl::{GLuint, Gl};
     use greenlight_kodo::renderer::KodoRenderer;
-    use greenlight_kodo::{SCREEN_H, SCREEN_W};
     use std::os::unix::io::RawFd;
     use std::path::Path;
     use std::thread;
@@ -541,7 +542,6 @@ pub mod linux_gles {
         surface: DrmEglSurface,
         tex_carplay_ext: GLuint,
         dmabuf_ring: DmabufVideoRing,
-        rgba_scratch: Vec<u8>,
         reverse_preempted: bool,
         profile_init: bool,
         profile_frames_logged: u8,
@@ -606,14 +606,9 @@ pub mod linux_gles {
             };
             let imp_ms = t_imp.elapsed().as_secs_f64() * 1000.0;
 
-            // Defer 1.54 MiB CPU scratch allocation until a legacy SHM CarPlay or camera frame
-            // actually arrives (zero boot cost when using zero-copy CODA960 DMABUF!).
-            let rgba_scratch = Vec::new();
-            let scr_ms = 0.0_f64;
-
             if profile {
                 println!(
-                    "KODO_PROFILE_HOST: renderd_wait={wait_ms:.2}ms surface_open={surf_ms:.2}ms gl_load={gl_ms:.2}ms renderer_new={ren_ms:.2}ms dmabuf_imp={imp_ms:.2}ms scratch={scr_ms:.2}ms try_open_total={:.2}ms",
+                    "KODO_PROFILE_HOST: renderd_wait={wait_ms:.2}ms surface_open={surf_ms:.2}ms gl_load={gl_ms:.2}ms renderer_new={ren_ms:.2}ms dmabuf_imp={imp_ms:.2}ms scratch=0.00ms try_open_total={:.2}ms",
                     t_open.elapsed().as_secs_f64() * 1000.0
                 );
             }
@@ -626,9 +621,10 @@ pub mod linux_gles {
                 surface.renderer_info()
             );
             println!(
-                "GREENLIGHT_KODO_GLES2_READY: {} | oes_ext={} | dmabuf_importer={}",
+                "GREENLIGHT_KODO_GLES2_READY: {} | oes_ext={} | bgra_ext={} | dmabuf_importer={}",
                 surface.renderer_info(),
                 renderer.gl().has_external_oes,
+                renderer.gl().has_bgra_ext,
                 dmabuf_importer.is_some()
             );
 
@@ -638,7 +634,6 @@ pub mod linux_gles {
                 surface,
                 tex_carplay_ext,
                 dmabuf_ring: DmabufVideoRing::default(),
-                rgba_scratch,
                 reverse_preempted: false,
                 profile_init: profile,
                 profile_frames_logged: 0,
@@ -748,25 +743,18 @@ pub mod linux_gles {
             }
         }
 
-        /// Upload a fallback SW-decoded CarPlay BGRA frame (when CODA960 DMABUF is not active).
+        /// Upload a fallback SW-decoded CarPlay BGRA frame (when CODA960 DMABUF is not active)
+        /// directly via `GL_EXT_texture_format_BGRA8888` (zero CPU swizzle on Vivante GC2000;
+        /// automatic safe `GL_RGBA` fallback if the extension is absent).
         pub fn upload_projection_bgra(&mut self, words: &[u32]) {
-            let needed = (SCREEN_W * SCREEN_H * 4) as usize;
-            if self.rgba_scratch.len() < needed {
-                self.rgba_scratch.resize(needed, 0);
-            }
-            bgra_words_to_rgba_bytes(words, &mut self.rgba_scratch[..needed]);
             self.renderer.set_external_carplay_texture(None);
-            self.renderer.upload_carplay_rgba(&self.rgba_scratch[..needed]);
+            self.renderer.upload_carplay_bgra_words(words);
         }
 
-        /// Upload a live ADV7180 backup camera BGRA frame (zero hot-loop heap allocation once sized).
+        /// Upload a live ADV7180/ADV7182 backup camera BGRA frame directly via
+        /// `GL_EXT_texture_format_BGRA8888`, eliminating the 1.54 MiB scalar BGRA->RGBA CPU swizzle.
         pub fn upload_camera_bgra(&mut self, words: &[u32]) {
-            let needed = (SCREEN_W * SCREEN_H * 4) as usize;
-            if self.rgba_scratch.len() < needed {
-                self.rgba_scratch.resize(needed, 0);
-            }
-            bgra_words_to_rgba_bytes(words, &mut self.rgba_scratch[..needed]);
-            self.renderer.upload_reverse_rgba(&self.rgba_scratch[..needed]);
+            self.renderer.upload_reverse_bgra_words(words);
         }
 
         /// Clear the Reverse camera texture back to 1x1 pure opaque black in `< 0.05 ms`
