@@ -268,7 +268,8 @@ cat > "$STAGE_DIR/greenlight-bootstrap/run.sh" << 'RUN_EOF'
 #
 # Invoked automatically by stock Mazda Connect 74.00.324A+ via the MIT-licensed Kenatia
 # `jci-autoupdate` + 0-byte `.up` trigger (strict N=1 USB partition match).
-# Also supports `--root <DIR>` (or `GL_USB_ROOT_DIR`) and `--no-remount` for offline testing.
+# Also supports `--root <DIR>` (or `GL_USB_ROOT_DIR`), `--no-remount`, and `--no-reboot`
+# (or `GL_USB_NO_REBOOT=1`) for offline testing.
 #
 # Safety & co-residency guarantees:
 # - Refuses execution on non-CMU hosts (requires `/jci/scripts/stage_1.sh` & `/jci/version.ini`).
@@ -291,6 +292,7 @@ USB_DIR="$(dirname "$BOOTSTRAP_DIR")"
 ROOT_DIR="${GL_USB_ROOT_DIR:-/}"
 USE_ROOT=0
 NO_REMOUNT=0
+NO_REBOOT="${GL_USB_NO_REBOOT:-0}"
 
 if [ "$ROOT_DIR" != "/" ]; then
     USE_ROOT=1
@@ -310,17 +312,34 @@ while [ $# -gt 0 ]; do
             NO_REMOUNT=1
             shift
             ;;
+        --no-reboot)
+            NO_REBOOT=1
+            shift
+            ;;
         *)
             shift
             ;;
     esac
 done
 
-# Lock down PATH strictly on live CMU (`/`), while preserving caller PATH in offline `--root` tests.
+# Lock down PATH & system binaries strictly on live CMU (`/`), while allowing isolated
+# mock hooks ONLY in offline `--root` tests (zero env-injection surface on live CMU).
 if [ "$USE_ROOT" -eq 0 ]; then
     PATH="/sbin:/bin:/usr/sbin:/usr/bin"
     export PATH
+    JCI_DIALOG_BIN="/jci/tools/jci-dialog"
+    BOOT_STATE_FILE="/tmp/.greenlight-boot-state"
+    REBOOT_SLEEP_S=2
+    REBOOT_CMD=""
+else
+    JCI_DIALOG_BIN="${GL_USB_JCI_DIALOG:-}"
+    BOOT_STATE_FILE="${GL_USB_BOOT_STATE_FILE:-${ROOT_DIR%/}/tmp/.greenlight-boot-state}"
+    REBOOT_SLEEP_S="${GL_USB_REBOOT_SLEEP_S:-0}"
+    REBOOT_CMD="${GL_USB_REBOOT_CMD:-}"
 fi
+case "$REBOOT_SLEEP_S" in
+    ""|*[!0-9]*) REBOOT_SLEEP_S=0 ;;
+esac
 
 ROOT_PREFIX="${ROOT_DIR%/}"
 LOG_FILE="${USB_DIR}/greenlight-bootstrap-install.log"
@@ -379,10 +398,54 @@ flush_usb_log() {
 
 notify_cmu() {
     msg="$1"
-    if [ "$ROOT_DIR" = "/" ] && command -v dbus-send >/dev/null 2>&1; then
-        dbus-send --system --type=method_call \
-            --dest=com.jci.aapa /com/jci/aapa \
-            com.jci.aapa.Notify string:"$msg" >/dev/null 2>&1 || true
+    [ -n "$JCI_DIALOG_BIN" ] && [ -x "$JCI_DIALOG_BIN" ] && [ ! -L "$JCI_DIALOG_BIN" ] || return 0
+    if [ "$USE_ROOT" -eq 0 ]; then
+        killall jci-dialog >/dev/null 2>&1 || true
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" \
+            "$JCI_DIALOG_BIN" --info --title="Greenlight OS" --text="$msg" --no-cancel </dev/null >/dev/null 2>&1 &
+    else
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" \
+            "$JCI_DIALOG_BIN" --info --title="Greenlight OS" --text="$msg" --no-cancel </dev/null >/dev/null 2>&1 || true
+    fi
+}
+
+has_live_cd_payloads() {
+    [ -f "${USB_DIR}/cmu-boot.toml" ] && [ ! -L "${USB_DIR}/cmu-boot.toml" ] \
+        && [ -f "${USB_DIR}/greenlight-boot" ] && [ ! -L "${USB_DIR}/greenlight-boot" ]
+}
+
+is_fresh_install_output() {
+    case "$1" in
+        *GREENLIGHT_BOOTSTRAP_INSTALLED*|*GREENLIGHT_BOOTSTRAP_UPGRADED*|*GREENLIGHT_BOOTSTRAP_REPAIRED*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+is_already_installed_output() {
+    case "$1" in
+        *ALREADY_INSTALLED*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+boot_state_absent() {
+    [ ! -f "$BOOT_STATE_FILE" ] && [ ! -L "$BOOT_STATE_FILE" ]
+}
+
+do_cmu_reboot() {
+    if [ "$USE_ROOT" -eq 0 ]; then
+        sync 2>/dev/null || true
+        reboot 2>/dev/null || resetboard 2>/dev/null || true
+    elif [ -n "$REBOOT_CMD" ] && [ -x "$REBOOT_CMD" ] && [ ! -L "$REBOOT_CMD" ]; then
+        "$REBOOT_CMD" >/dev/null 2>&1 || true
     fi
 }
 
@@ -552,10 +615,38 @@ run_bootstrap() {
 
 if OUT=$(run_bootstrap "$ACTION"); then
     log_msg "$OUT"
+    SHOULD_REBOOT=0
     if [ "$ACTION" = "install" ]; then
         if VERIFY_OUT=$(run_bootstrap verify); then
             log_msg "$VERIFY_OUT"
-            notify_cmu "Greenlight bootstrap installed! Unplug USB, turn ignition OFF, insert Greenlight SD card & restart."
+            if has_live_cd_payloads; then
+                if is_fresh_install_output "$OUT"; then
+                    if boot_state_absent && [ "$NO_REBOOT" != "1" ]; then
+                        SHOULD_REBOOT=1
+                    else
+                        if ! boot_state_absent; then
+                            log_msg "AUTO_REBOOT_SKIPPED: boot_state_present"
+                        else
+                            log_msg "AUTO_REBOOT_SKIPPED: no_reboot_flag"
+                        fi
+                        notify_cmu "Greenlight is ready. Hold Back+Nav+Mute for 10s, or restart after 60s off, to boot Greenlight OS."
+                    fi
+                elif is_already_installed_output "$OUT"; then
+                    if boot_state_absent; then
+                        notify_cmu "Greenlight is ready. Hold Back+Nav+Mute for 10s, or restart after 60s off, to boot Greenlight OS."
+                    else
+                        log_msg "NOTIFY_SKIPPED: already_installed and boot_state_present"
+                    fi
+                else
+                    if boot_state_absent; then
+                        notify_cmu "Greenlight is ready. Hold Back+Nav+Mute for 10s, or restart after 60s off, to boot Greenlight OS."
+                    fi
+                fi
+            else
+                if boot_state_absent; then
+                    notify_cmu "Greenlight bootstrap installed! Unplug USB, insert Greenlight SD card & restart after 60s off."
+                fi
+            fi
         else
             VRC=$?
             log_msg "$VERIFY_OUT"
@@ -568,6 +659,22 @@ if OUT=$(run_bootstrap "$ACTION"); then
     fi
     if [ -n "$STAMP_FILE" ] && [ ! -L "$STAMP_FILE" ]; then
         printf '%s\n' "$ACTION" > "$STAMP_FILE" 2>/dev/null || true
+    fi
+    if [ "$SHOULD_REBOOT" -eq 1 ]; then
+        log_msg "AUTO_REBOOT: fresh_install=1 live_cd=1 -> rebooting into Greenlight OS"
+        log_msg "USB_BOOTSTRAP_DONE: action=$ACTION status=ok"
+        notify_cmu "Greenlight OS installed! Rebooting into Greenlight OS..."
+        flush_usb_log
+        if [ -n "$RAM_LOG" ]; then
+            rm -f "$RAM_LOG" 2>/dev/null || true
+            RAM_LOG=""
+        fi
+        if [ "$REBOOT_SLEEP_S" -gt 0 ] && command -v sleep >/dev/null 2>&1; then
+            sleep "$REBOOT_SLEEP_S"
+        fi
+        sync 2>/dev/null || true
+        do_cmu_reboot
+        exit 0
     fi
     sync
     log_msg "USB_BOOTSTRAP_DONE: action=$ACTION status=ok"
@@ -640,10 +747,10 @@ log_msg() {
 
 notify_cmu() {
     msg="$1"
-    if [ "$ROOT_DIR" = "/" ] && command -v dbus-send >/dev/null 2>&1; then
-        dbus-send --system --type=method_call \
-            --dest=com.jci.aapa /com/jci/aapa \
-            com.jci.aapa.Notify string:"$msg" >/dev/null 2>&1 || true
+    if [ "$ROOT_DIR" = "/" ] && [ -x /jci/tools/jci-dialog ] && [ ! -L /jci/tools/jci-dialog ]; then
+        killall jci-dialog >/dev/null 2>&1 || true
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" \
+            /jci/tools/jci-dialog --info --title="Greenlight OS" --text="$msg" --no-cancel </dev/null >/dev/null 2>&1 &
     fi
 }
 
@@ -802,9 +909,12 @@ One-Time Setup (~30 seconds):
    loading.
 4. Plug this USB drive into a center-console USB port and wait ~15 seconds
    (an on-screen notification appears and `greenlight-bootstrap-install.log` is
-   written to the USB root).
-5. Unplug the USB drive, turn ignition OFF, eject your factory Nav SD card,
-   insert your Greenlight SD card into the SD slot, and turn ignition ACC ON!
+   written to the USB root). If this USB also contains Live-CD payloads
+   (`cmu-boot.toml` + `greenlight-boot`), the CMU automatically reboots straight
+   into Greenlight OS on fresh install.
+5. For bootstrap-only USB drives: unplug the USB drive, turn ignition OFF for
+   >60 seconds (or hold Back+Nav+Mute for 10s), insert your Greenlight SD card,
+   and restart!
 
 Pull-SD-to-Stock Guarantee:
 - Ejecting your Greenlight SD card always boots 100% stock Mazda Connect
