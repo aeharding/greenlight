@@ -747,13 +747,28 @@ impl<B: BluetoothBackend> PairingController<B> {
         self.sync_devices_to_kodo(engine);
     }
 
-    /// Forget paired iPhone index `idx`: cancels active SSP/pairing/connect for that device,
-    /// validates strict MAC before sending `disconnect`+`untrust`+`remove` to BlueZ + syncing
-    /// persistent vaults, removes immediately from the list, and updates Kodo UI cleanly.
-    pub fn forget_device(&mut self, idx: usize, engine: &mut KodoEngine, now_s: f64) {
+    /// Forget paired iPhone index `idx` (verified against `expected_name` to fail closed on
+    /// same-frame reorder races): cancels active SSP/pairing/connect for that device, validates
+    /// strict MAC before sending `disconnect`+`untrust`+`remove` to BlueZ + syncing persistent
+    /// vaults, removes immediately from the list, and updates Kodo UI cleanly.
+    pub fn forget_device(
+        &mut self,
+        idx: usize,
+        expected_name: &str,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
         let Some(dev) = self.paired_devices.get(idx).cloned() else {
             return;
         };
+        if !expected_name.is_empty()
+            && StackStr::<32>::from_str_trunc(&dev.name).as_str() != expected_name
+        {
+            // Same-frame reorder race (e.g. CarPlay Continuity upsert promoted another device to
+            // index 0 before ForgetPairedDevice drained): resync Kodo and NEVER delete wrong phone!
+            self.sync_devices_to_kodo(engine);
+            return;
+        }
         if let Some(ref ssp) = self.active_ssp
             && ssp.device_addr.eq_ignore_ascii_case(&dev.address)
         {
@@ -3956,8 +3971,14 @@ mod tests {
         assert!(ctrl.backend().discoverable_calls.last() == Some(&(false, 0)));
 
         // Out-of-bounds forget is safe no-op.
-        ctrl.forget_device(99, &mut engine, 2.5);
+        ctrl.forget_device(99, "Nobody", &mut engine, 2.5);
         assert_eq!(ctrl.paired_devices().len(), 2);
+        assert!(ctrl.backend().forget_calls.is_empty());
+
+        // P1 same-frame reorder guard: mismatched expected_name fails closed (NEVER deletes wrong phone!).
+        ctrl.forget_device(0, "Sarah's iPhone", &mut engine, 2.6);
+        assert_eq!(ctrl.paired_devices().len(), 2);
+        assert_eq!(ctrl.paired_devices()[0].address, "AA:BB:CC:DD:EE:01");
         assert!(ctrl.backend().forget_calls.is_empty());
 
         // Forget device 0 while an SSP request for it is active cancels SSP FIRST!
@@ -3970,7 +3991,7 @@ mod tests {
             3.0,
         );
         assert!(ctrl.active_ssp().is_some());
-        ctrl.forget_device(0, &mut engine, 3.1);
+        ctrl.forget_device(0, "Alex's iPhone", &mut engine, 3.1);
         assert!(ctrl.active_ssp().is_none());
         assert_eq!(
             ctrl.backend().ssp_responses,
@@ -3995,7 +4016,7 @@ mod tests {
         assert_eq!(ctrl.paired_devices().len(), 1);
 
         // Forget last remaining device -> stays empty with zero auto-discoverable!
-        ctrl.forget_device(0, &mut engine, 4.0);
+        ctrl.forget_device(0, "Sarah's iPhone", &mut engine, 4.0);
         assert!(ctrl.paired_devices().is_empty());
         assert!(engine.paired_devices().is_empty());
         assert!(!ctrl.is_discoverable());

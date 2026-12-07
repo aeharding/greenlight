@@ -1990,8 +1990,9 @@ impl CompositorRuntime {
                 KodoAction::CancelBtConnect => {
                     self.pairing.cancel_connect(&mut self.engine);
                 }
-                KodoAction::ForgetPairedDevice(idx) => {
-                    self.pairing.forget_device(idx, &mut self.engine, now_s);
+                KodoAction::ForgetPairedDevice { index, name } => {
+                    self.pairing
+                        .forget_device(index, name.as_str(), &mut self.engine, now_s);
                 }
                 KodoAction::RespondSspConfirm { accepted } => {
                     self.pairing

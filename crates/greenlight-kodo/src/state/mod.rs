@@ -422,8 +422,11 @@ impl KodoEngine {
         if self.row_forget_focus && self.is_paired_device_row_focused_and_forgettable().is_none() {
             self.row_forget_focus = false;
         }
-        if let Some(ConfirmKind::ForgetPairedDevice { index, .. }) = self.confirm
-            && index >= self.paired_devices.len()
+        if let Some(ConfirmKind::ForgetPairedDevice { index, name, .. }) = self.confirm
+            && self
+                .paired_devices
+                .get(index)
+                .is_none_or(|d| d.name != name)
         {
             self.confirm = None;
         }
@@ -823,8 +826,13 @@ impl KodoEngine {
                     self.push_action(KodoAction::RequestClearPairings);
                 }
             }
-            ConfirmKind::ForgetPairedDevice { index, .. } => {
-                if accepted && index < self.paired_devices.len() {
+            ConfirmKind::ForgetPairedDevice { index, name, .. } => {
+                if accepted
+                    && self
+                        .paired_devices
+                        .get(index)
+                        .is_some_and(|d| d.name == name)
+                {
                     self.paired_devices.remove(index);
                     self.row_forget_focus = false;
                     if !self.carplay_live {
@@ -839,7 +847,7 @@ impl KodoEngine {
                         self.standby_row_idx = max_standby_row;
                     }
                     self.rebuild_carplay_settings_rows();
-                    self.push_action(KodoAction::ForgetPairedDevice(index));
+                    self.push_action(KodoAction::ForgetPairedDevice { index, name });
                 }
             }
             ConfirmKind::UninstallStep1 => {

@@ -668,8 +668,9 @@ pub enum KodoAction {
     ConnectPairedDevice(usize),
     /// Drive #5: Cancel an in-flight Bluetooth/CarPlay connection attempt from the paired list.
     CancelBtConnect,
-    /// Drive #5: Driver confirmed 2-step removal of paired iPhone index `idx`.
-    ForgetPairedDevice(usize),
+    /// Drive #5: Driver confirmed 2-step removal of paired iPhone index `idx` (with target `name`
+    /// guard so async / same-frame list reorders fail closed and never delete the wrong device).
+    ForgetPairedDevice { index: usize, name: StackStr<32> },
     /// Issue #28: Driver accepted or rejected 6-digit Bluetooth SSP confirmation.
     RespondSspConfirm { accepted: bool },
     /// Issue #28: Driver tapped `"Retry CarPlay"` on Mode 3 fault screen.

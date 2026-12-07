@@ -3693,9 +3693,11 @@ fn drive5_bt_forget_paired_device_commander_touch_empty_state_and_reverse_preemp
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(eng.paired_devices().len(), 1);
     assert_eq!(eng.paired_devices()[0].name.as_str(), "Sarah's iPhone");
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::ForgetPairedDevice(0)));
+    assert!(eng.drain_actions().any(|a| a
+        == KodoAction::ForgetPairedDevice {
+            index: 0,
+            name: StackStr::from_str_trunc("Alex's iPhone"),
+        }));
 
     // 6. Forget the LAST device -> stays calmly on DeviceList with "Pair New iPhone ›" focused
     //    (row 0) and does NOT auto-start BT advertising!
@@ -3709,7 +3711,10 @@ fn drive5_bt_forget_paired_device_commander_touch_empty_state_and_reverse_preemp
     assert_eq!(eng.frame().standby_row_idx, 0);
     assert!(!eng.frame().pairing_active);
     let actions: Vec<KodoAction> = eng.drain_actions().collect();
-    assert!(actions.contains(&KodoAction::ForgetPairedDevice(0)));
+    assert!(actions.contains(&KodoAction::ForgetPairedDevice {
+        index: 0,
+        name: StackStr::from_str_trunc("Sarah's iPhone"),
+    }));
     assert!(!actions.contains(&KodoAction::StartBtPairing));
     // Subsequent authoritative empty snapshot keeps DeviceList calmly without auto-advertising.
     eng.set_paired_devices(&[]);
@@ -3735,7 +3740,44 @@ fn drive5_bt_forget_paired_device_commander_touch_empty_state_and_reverse_preemp
             connected: false,
         })
     );
-    t = step_frames(&mut eng, 2, 1.0 / 60.0, t + 0.54);
+    // 8. P1 regression: async paired_devices reorder while Forget confirm is open MUST dismiss
+    //    the modal fail-closed instead of deleting the newly promoted phone at index 0!
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Work iPhone", false, false),
+        PairedDeviceUi::new("Personal iPhone", false, false),
+    ]);
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.56);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.58); // -> Standby DeviceList
+    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.60);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.62); // Open Forget "Work iPhone" @ idx 0
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::ForgetPairedDevice {
+            index: 0,
+            name: StackStr::from_str_trunc("Work iPhone"),
+            connected: false,
+        })
+    );
+    // Async Continuity auto-connect promotes "Personal iPhone" to index 0!
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Personal iPhone", true, false),
+        PairedDeviceUi::new("Work iPhone", false, false),
+    ]);
+    assert!(
+        eng.frame().confirm_active.is_none(),
+        "async reorder moving another device into index 0 MUST dismiss Forget confirm fail-closed!"
+    );
+    let _ = eng.drain_actions().count();
+    // Even if driver immediately pushes right after reorder, ZERO ForgetPairedDevice is emitted!
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.64);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.66);
+    assert_eq!(eng.paired_devices().len(), 2);
+    assert_eq!(eng.paired_devices()[0].name.as_str(), "Personal iPhone");
+    assert!(!eng
+        .drain_actions()
+        .any(|a| matches!(a, KodoAction::ForgetPairedDevice { .. })));
+
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t + 0.66);
     let _ = t;
 }
 
