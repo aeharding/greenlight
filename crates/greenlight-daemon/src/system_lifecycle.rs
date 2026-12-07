@@ -25,21 +25,23 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use greenlight_persist::{
-    Boot1Policy, Boot1Store, DEFAULT_BOOT1_DEVICE, DeviceSafety, GLC1_FLAG_FIRST_BOOT_USB_NOTICE,
-    MountEntry, StoragePlatform, base_block_device, classify_device, parse_proc_mounts,
+    Boot1Policy, Boot1Store, DEFAULT_BOOT1_DEVICE, DeviceSafety, MountEntry, StoragePlatform,
+    base_block_device, classify_device, parse_proc_mounts,
 };
-use greenlight_sync::crypto::{Ed25519PublicKey, Ed25519Signature, Sha256, Sha256Digest};
+use greenlight_sync::crypto::{
+    CryptoError, Ed25519PublicKey, Ed25519Signature, Sha256, Sha256Digest,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 /// Monotonic process-uptime millisecond clock for fail-closed VIP telemetry freshness checks
 /// (immune to wall-clock/RTC jumps).
@@ -85,11 +87,35 @@ pub const MAX_DUMP_LOG_FILE_BYTES: u64 = 512 * 1024;
 pub const MAX_DUMP_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_DUMP_FILES_PER_DIR: usize = 16;
 
-/// Pinned Greenlight OS release Ed25519 public key (matches `greenlight-sync::ota`).
-/// Tests inject deterministic test keys explicitly via [`UsbKeyVerifier::new`]; production
-/// NEVER reads a public key from the untrusted USB drive!
-pub const DEFAULT_USB_KEY_PUBKEY_HEX: &str =
-    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+/// Root-owned initramfs path holding the pinned release Ed25519 public key (NEVER read from USB!).
+/// May also be compiled in via `GREENLIGHT_USB_KEY_PUBKEY_HEX`. When neither is configured,
+/// [`UsbKeyVerifier::production_default`] fails closed on any USB key manifest/signature while
+/// keeping ordinary MP3/FLAC sticks untouched (`Ok(None)`).
+pub const DEFAULT_USB_KEY_PUBKEY_PATH: &str = "/etc/greenlight/usb-key.pub";
+
+/// Well-known public test vectors (RFC 8032 TV#1..#3) and all-zero key that MUST NEVER be
+/// accepted as a trusted release verification key.
+const FORBIDDEN_USB_PUBKEYS: [[u8; 32]; 4] = [
+    [0u8; 32],
+    // RFC 8032 Section 7.1 Test Vector #1 (public seed 9d61b19d...)
+    [
+        0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07,
+        0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07,
+        0x51, 0x1a,
+    ],
+    // RFC 8032 Section 7.1 Test Vector #2 (public seed 4ccd089b...)
+    [
+        0x3d, 0x40, 0x17, 0xc3, 0xe8, 0x43, 0x89, 0x5a, 0x92, 0xb7, 0x0a, 0xa7, 0x4d, 0x1b, 0x7e,
+        0xbc, 0x9c, 0x98, 0x2c, 0xcf, 0x2e, 0xc4, 0x96, 0x8c, 0xc0, 0xcd, 0x55, 0xf1, 0x2a, 0xf4,
+        0x66, 0x0c,
+    ],
+    // RFC 8032 Section 7.1 Test Vector #3 (public seed c5aa8df4...)
+    [
+        0xfc, 0x51, 0xcd, 0x8e, 0x62, 0x18, 0xa1, 0xa3, 0x8d, 0xa4, 0x7e, 0xd0, 0x02, 0x30, 0xf0,
+        0x58, 0x08, 0x16, 0xed, 0x13, 0xba, 0x33, 0x03, 0xac, 0x5d, 0xeb, 0x91, 0x15, 0x48, 0x90,
+        0x80, 0x25,
+    ],
+];
 
 // ── Shared Track 3 <-> Track 4 Schema (1:1 aligned with Kodo ZeroSdSystemState) ─
 
@@ -355,14 +381,18 @@ impl VehicleSafetyTelemetry {
         self.is_speed_fresh(now_ms) && self.speed_kph_x10.is_some_and(|v| v > 0)
     }
 
-    /// Evaluate all 4 hardware safety interlocks plus optional embedded Stock backup verification.
+    /// Evaluate vehicle hardware safety interlocks plus optional embedded Stock backup check.
     ///
-    /// Returns every active block reason in deterministic priority order (empty vec = ALL CLEAR).
-    /// Even under `bench_override == true` (`greenlight.bench=1`), FMVSS 111 `InReverse`,
-    /// live `AccOff`, live motion/`!parked`, and live `< 11.8 V` battery STILL fail closed!
+    /// - `require_battery`: `true` for flash operations (`Uninstall`, `Update`, `ready_for_flash`),
+    ///   `false` for `RebootToStock` (writes 0 flash bytes so a parked driver at 11.5 V with ACC ON
+    ///   is never locked out of Stock Mazda — aligned 1:1 with `#55` Kodo UI!).
+    /// - Even under `bench_override == true` (`greenlight.bench=1`), FMVSS 111 `InReverse`,
+    ///   live `AccOff`, live motion/`!parked`, and (when `require_battery`) live `< 11.8 V` battery
+    ///   STILL fail closed!
     pub fn evaluate_blocks(
         &self,
         now_ms: u64,
+        require_battery: bool,
         require_stock_backup: bool,
         stock_backup_verified: bool,
         busy: bool,
@@ -386,16 +416,18 @@ impl VehicleSafetyTelemetry {
             blocks.push(SafetyInterlockBlock::TelemetryUnavailable);
         }
 
-        // ATOD Battery >= 11.8 V (fail-closed if absent/stale unless bench_override).
-        let batt_fresh = self.is_battery_fresh(now_ms);
-        if batt_fresh {
-            if self.battery_mv.is_some_and(|mv| mv < MIN_FLASH_BATTERY_MV) {
-                blocks.push(SafetyInterlockBlock::LowBattery);
+        // ATOD Battery >= 11.8 V for flash operations only (fail-closed if absent/stale unless bench_override).
+        if require_battery {
+            let batt_fresh = self.is_battery_fresh(now_ms);
+            if batt_fresh {
+                if self.battery_mv.is_some_and(|mv| mv < MIN_FLASH_BATTERY_MV) {
+                    blocks.push(SafetyInterlockBlock::LowBattery);
+                }
+            } else if !self.bench_override
+                && !blocks.contains(&SafetyInterlockBlock::TelemetryUnavailable)
+            {
+                blocks.push(SafetyInterlockBlock::TelemetryUnavailable);
             }
-        } else if !self.bench_override
-            && !blocks.contains(&SafetyInterlockBlock::TelemetryUnavailable)
-        {
-            blocks.push(SafetyInterlockBlock::TelemetryUnavailable);
         }
 
         if require_stock_backup && !stock_backup_verified {
@@ -413,7 +445,7 @@ impl VehicleSafetyTelemetry {
         stock_backup_verified: bool,
         busy: bool,
     ) -> VehicleSafetyInterlockSnapshot {
-        let block_reasons = self.evaluate_blocks(now_ms, true, stock_backup_verified, busy);
+        let block_reasons = self.evaluate_blocks(now_ms, true, true, stock_backup_verified, busy);
         let vip_telemetry_fresh = self.is_speed_fresh(now_ms)
             && self.is_parked_fresh(now_ms)
             && self.is_battery_fresh(now_ms);
@@ -433,8 +465,16 @@ impl VehicleSafetyTelemetry {
 }
 
 /// Verify `/lib/stock/ffx00-stock.bin` is a non-symlink regular file of exact expected size
-/// (`7,784 * 512 B = 3,985,408 B`) carrying valid `"TOOB"` magic at offset 0.
+/// (`7,784 * 512 B = 3,985,408 B`) with a structurally valid `"TOOB"` Sector 0 entry table
+/// AND valid ARM Linux `zImage` magic (`0x016f2818` LE at offset `0x24` of the `type=0` kernel).
 pub fn verify_embedded_stock_backup(path: &Path) -> bool {
+    const TOOB_SECTOR_SIZE: usize = 512;
+    const TOOB_ENTRIES_OFF: usize = 0x40;
+    const TOOB_ENTRY_SIZE: usize = 20;
+    const MAX_TOOB_ENTRIES: usize = (TOOB_SECTOR_SIZE - TOOB_ENTRIES_OFF) / TOOB_ENTRY_SIZE;
+    const ARM_ZIMAGE_MAGIC_OFF: u64 = 0x24;
+    const ARM_ZIMAGE_MAGIC_LE: [u8; 4] = 0x016f_2818u32.to_le_bytes();
+
     let Ok(lmeta) = fs::symlink_metadata(path) else {
         return false;
     };
@@ -454,8 +494,59 @@ pub fn verify_embedded_stock_backup(path: &Path) -> bool {
     if !meta.file_type().is_file() || meta.len() != STOCK_FFX00_BACKUP_BYTES {
         return false;
     }
-    let mut magic = [0u8; 4];
-    f.read_exact(&mut magic).is_ok() && &magic == b"TOOB"
+    let mut sec0 = [0u8; TOOB_SECTOR_SIZE];
+    if f.read_exact(&mut sec0).is_err() || &sec0[0..4] != b"TOOB" {
+        return false;
+    }
+    let count = u32::from_le_bytes(sec0[4..8].try_into().unwrap()) as usize;
+    if count == 0 || count > MAX_TOOB_ENTRIES {
+        return false;
+    }
+    let total_sectors = (STOCK_FFX00_BACKUP_BYTES as usize) / TOOB_SECTOR_SIZE;
+    let mut kernel_loc: Option<(usize, usize)> = None;
+    for i in 0..count {
+        let off = TOOB_ENTRIES_OFF + i * TOOB_ENTRY_SIZE;
+        let kind = u32::from_le_bytes(sec0[off..off + 4].try_into().unwrap());
+        let entry_sz = u32::from_le_bytes(sec0[off + 4..off + 8].try_into().unwrap()) as usize;
+        let payload_bytes =
+            u32::from_le_bytes(sec0[off + 8..off + 12].try_into().unwrap()) as usize;
+        let start_sector =
+            u32::from_le_bytes(sec0[off + 12..off + 16].try_into().unwrap()) as usize;
+        let num_sectors =
+            u32::from_le_bytes(sec0[off + 16..off + 20].try_into().unwrap()) as usize;
+
+        if entry_sz != TOOB_ENTRY_SIZE {
+            return false;
+        }
+        let Some(end_sector) = start_sector.checked_add(num_sectors) else {
+            return false;
+        };
+        if start_sector == 0 || num_sectors == 0 || end_sector > total_sectors {
+            return false;
+        }
+        let max_bytes = num_sectors * TOOB_SECTOR_SIZE;
+        if payload_bytes == 0 || payload_bytes > max_bytes {
+            return false;
+        }
+        if kind == 0 {
+            if kernel_loc.is_some() {
+                return false;
+            }
+            kernel_loc = Some((start_sector, payload_bytes));
+        }
+    }
+    let Some((k_start_sec, k_len)) = kernel_loc else {
+        return false;
+    };
+    if k_len < 0x30 {
+        return false;
+    }
+    let magic_off = (k_start_sec as u64) * (TOOB_SECTOR_SIZE as u64) + ARM_ZIMAGE_MAGIC_OFF;
+    if f.seek(SeekFrom::Start(magic_off)).is_err() {
+        return false;
+    }
+    let mut zmagic = [0u8; 4];
+    f.read_exact(&mut zmagic).is_ok() && zmagic == ARM_ZIMAGE_MAGIC_LE
 }
 
 // ── Passive Ed25519 USB Key Verifier (`ro,noexec`, Zero Auto-Exec) ───────────
@@ -909,32 +1000,174 @@ fn verify_safe_usb_payload_sha256(
     Ok(())
 }
 
-/// Passive Ed25519 USB Key verifier with pinned public key.
+/// Validate that an Ed25519 public key is canonical, non-small-order, non-zero, and NOT a
+/// well-known public RFC 8032 test vector whose private seed is publicly documented.
+pub fn validate_trusted_usb_pubkey(pk: &Ed25519PublicKey) -> Result<(), UsbKeyError> {
+    if FORBIDDEN_USB_PUBKEYS.iter().any(|bad| bad == &pk.0) {
+        return Err(UsbKeyError::InvalidSignature(
+            "refusing forbidden all-zero or RFC 8032 test-vector Ed25519 public key".to_string(),
+        ));
+    }
+    // Ed25519PublicKey::verify decodes the point and rejects non-canonical & small-order keys
+    // with CryptoError::InvalidPublicKey before signature math.
+    if matches!(
+        pk.verify(&[], &Ed25519Signature([0u8; 64])),
+        Err(CryptoError::InvalidPublicKey)
+    ) {
+        return Err(UsbKeyError::InvalidSignature(
+            "refusing invalid or small-order Ed25519 public key".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Load a pinned Ed25519 release public key from a trusted initramfs/rootfs file (NEVER USB!).
+/// Enforces non-symlink parent/file, `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `<= 256 B`,
+/// non-group/world-writable mode (`(mode & 0o022) == 0`), and (in production) `uid == 0`.
+pub fn load_trusted_pubkey_from_file(
+    path: &Path,
+    require_root_owner: bool,
+) -> Result<Ed25519PublicKey, UsbKeyError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let pmeta = fs::symlink_metadata(parent).map_err(|e| UsbKeyError::Io {
+            path: parent.to_path_buf(),
+            source: e.to_string(),
+        })?;
+        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+            return Err(UsbKeyError::SymlinkRejected(parent.to_path_buf()));
+        }
+    }
+    let lmeta = fs::symlink_metadata(path).map_err(|e| UsbKeyError::Io {
+        path: path.to_path_buf(),
+        source: e.to_string(),
+    })?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err(UsbKeyError::SymlinkRejected(path.to_path_buf()));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let file = opts.open(path).map_err(|e| UsbKeyError::Io {
+        path: path.to_path_buf(),
+        source: e.to_string(),
+    })?;
+    let meta = file.metadata().map_err(|e| UsbKeyError::Io {
+        path: path.to_path_buf(),
+        source: e.to_string(),
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(UsbKeyError::SymlinkRejected(path.to_path_buf()));
+    }
+    #[cfg(unix)]
+    {
+        if require_root_owner && meta.uid() != 0 {
+            return Err(UsbKeyError::InvalidSignature(format!(
+                "trusted USB pubkey {} not owned by root (uid={})",
+                path.display(),
+                meta.uid()
+            )));
+        }
+        let mode = meta.mode() & 0o777;
+        if (mode & 0o022) != 0 {
+            return Err(UsbKeyError::InvalidSignature(format!(
+                "trusted USB pubkey {} is group/world-writable (0{mode:03o})",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_root_owner;
+
+    if meta.len() > MAX_USB_SIG_BYTES {
+        return Err(UsbKeyError::FileTooLarge {
+            path: path.to_path_buf(),
+            max: MAX_USB_SIG_BYTES,
+        });
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_USB_SIG_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| UsbKeyError::Io {
+            path: path.to_path_buf(),
+            source: e.to_string(),
+        })?;
+    if raw.len() as u64 > MAX_USB_SIG_BYTES {
+        return Err(UsbKeyError::FileTooLarge {
+            path: path.to_path_buf(),
+            max: MAX_USB_SIG_BYTES,
+        });
+    }
+    let pk = if raw.len() == 32 {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&raw);
+        Ed25519PublicKey(arr)
+    } else {
+        let text = std::str::from_utf8(&raw)
+            .map_err(|_| UsbKeyError::InvalidSignature("pubkey file is not UTF-8 hex".to_string()))?
+            .trim();
+        Ed25519PublicKey::from_hex(text)
+            .map_err(|e| UsbKeyError::InvalidSignature(e.to_string()))?
+    };
+    validate_trusted_usb_pubkey(&pk)?;
+    Ok(pk)
+}
+
+/// Passive Ed25519 USB Key verifier with pinned (optional, fail-closed) release public key.
 #[derive(Debug, Clone)]
 pub struct UsbKeyVerifier {
-    public_key: Ed25519PublicKey,
+    public_key: Option<Ed25519PublicKey>,
     current_os_version: String,
 }
 
 impl UsbKeyVerifier {
+    /// Construct a verifier with an explicit Ed25519 public key (fails closed if the key is
+    /// all-zero, small-order, or a public RFC 8032 test vector).
     pub fn new(public_key: Ed25519PublicKey, current_os_version: impl Into<String>) -> Self {
+        let valid_pk = validate_trusted_usb_pubkey(&public_key).ok().map(|()| public_key);
         Self {
-            public_key,
+            public_key: valid_pk,
             current_os_version: current_os_version.into(),
         }
     }
 
+    /// Construct an unconfigured fail-closed verifier (returns `Ok(None)` for ordinary MP3/FLAC
+    /// drives and `Err(InvalidSignature)` for any USB key manifest/signature).
+    pub fn unconfigured(current_os_version: impl Into<String>) -> Self {
+        Self {
+            public_key: None,
+            current_os_version: current_os_version.into(),
+        }
+    }
+
+    pub fn has_trusted_key(&self) -> bool {
+        self.public_key.is_some()
+    }
+
+    /// Production verifier: loads a real release Ed25519 key ONLY from compile-time
+    /// `GREENLIGHT_USB_KEY_PUBKEY_HEX` or root-owned initramfs `/etc/greenlight/usb-key.pub`
+    /// (NEVER from USB and NEVER from an RFC 8032 test vector). Fails closed when unconfigured.
     pub fn production_default() -> Self {
-        let pk = Ed25519PublicKey::from_hex(DEFAULT_USB_KEY_PUBKEY_HEX)
-            .expect("pinned default USB key Ed25519 public key hex must be valid");
-        Self::new(pk, env!("CARGO_PKG_VERSION"))
+        let from_env = option_env!("GREENLIGHT_USB_KEY_PUBKEY_HEX").and_then(|hex| {
+            let pk = Ed25519PublicKey::from_hex(hex.trim()).ok()?;
+            validate_trusted_usb_pubkey(&pk).ok()?;
+            Some(pk)
+        });
+        let public_key = from_env.or_else(|| {
+            load_trusted_pubkey_from_file(Path::new(DEFAULT_USB_KEY_PUBKEY_PATH), true).ok()
+        });
+        Self {
+            public_key,
+            current_os_version: env!("CARGO_PKG_VERSION").to_string(),
+        }
     }
 
     /// Passively inspect `mount_dir` for a signed Greenlight USB Key.
     ///
     /// - Returns `Ok(None)` immediately if neither `greenlight-usb.toml` nor `greenlight-usb.sig`
     ///   exists (ordinary MP3/FLAC sticks remain pure USB Audio devices with zero error!).
-    /// - Returns `Err(...)` fail-closed on any partial, unsigned, tampered, oversized, or symlinked key.
+    /// - Returns `Err(...)` fail-closed if no trusted release key is configured, or on any partial,
+    ///   unsigned, tampered, oversized, or symlinked key.
     pub fn verify_mount(
         &self,
         mount_dir: &Path,
@@ -948,6 +1181,11 @@ impl UsbKeyVerifier {
         if !has_manifest && !has_sig {
             return Ok(None);
         }
+        let Some(ref public_key) = self.public_key else {
+            return Err(UsbKeyError::InvalidSignature(
+                "no trusted USB release public key configured (failing closed)".to_string(),
+            ));
+        };
         if !has_manifest || !has_sig {
             return Err(UsbKeyError::InvalidSignature(
                 "USB key missing paired manifest or signature".to_string(),
@@ -960,7 +1198,8 @@ impl UsbKeyVerifier {
         let sig = parse_usb_key_signature(&sig_bytes)?;
 
         // 1. Verify pinned Ed25519 signature over raw manifest bytes FIRST (before trusting any fields!).
-        self.public_key
+        validate_trusted_usb_pubkey(public_key)?;
+        public_key
             .verify(&manifest_bytes, &sig)
             .map_err(|e| UsbKeyError::InvalidSignature(e.to_string()))?;
 
@@ -1458,14 +1697,15 @@ pub fn build_kexec_stock_args(
 pub struct SystemLifecycleController {
     install_mode: InstallMode,
     storage_mode: SystemStorageMode,
+    boot1_available: bool,
     sd_card_inserted: bool,
     optional_sd_maps_present: bool,
     first_boot_usb_present: bool,
+    pending_clear_first_boot_flag: bool,
     usb_key: Option<VerifiedUsbKeyInfo>,
     transition: SystemTransitionState,
     telemetry: VehicleSafetyTelemetry,
     stock_backup_path: PathBuf,
-    boot1_store: Option<Boot1Store>,
     usb_verifier: UsbKeyVerifier,
 }
 
@@ -1478,6 +1718,7 @@ impl SystemLifecycleController {
         usb_verifier: UsbKeyVerifier,
     ) -> Self {
         let mut first_boot_usb_present = false;
+        let boot1_available = boot1_store.is_some();
         let storage_mode = if let Some(ref b1) = boot1_store {
             if let Ok(ctrl) = b1.load_control() {
                 first_boot_usb_present = ctrl.block.first_boot_usb_notice_pending();
@@ -1493,21 +1734,22 @@ impl SystemLifecycleController {
         Self {
             install_mode,
             storage_mode,
+            boot1_available,
             sd_card_inserted: false,
             optional_sd_maps_present: false,
             first_boot_usb_present,
+            pending_clear_first_boot_flag: false,
             usb_key: None,
             transition: SystemTransitionState::Idle,
             telemetry,
             stock_backup_path,
-            boot1_store,
             usb_verifier,
         }
     }
 
     /// T=0 zero-block-I/O constructor reading only in-memory `/proc/cmdline` so `DO_WDI` and
-    /// FMVSS 111 `GPIO43` never stall on storage discovery. Call [`Self::attach_boot1_store`]
-    /// from the background lifecycle watcher thread once hardware threads are live.
+    /// FMVSS 111 `GPIO43` never stall on storage discovery. Call [`Self::attach_boot1_status`]
+    /// from the background lifecycle watcher thread (after reading `load_control()` OFF-LOCK!).
     pub fn from_cmdline_only() -> Self {
         let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
         let install_mode = detect_install_mode_from_cmdline(&cmdline);
@@ -1521,16 +1763,16 @@ impl SystemLifecycleController {
         )
     }
 
-    /// Attach an opened [`Boot1Store`] on the background lifecycle watcher thread and hydrate
-    /// `first_boot_usb_present` from `GLC1` control flags.
-    pub fn attach_boot1_store(&mut self, store: Boot1Store) {
-        if let Ok(ctrl) = store.load_control() {
-            self.first_boot_usb_present = ctrl.block.first_boot_usb_notice_pending();
+    /// Pure O(1) in-memory boot1 status hydration (zero disk/eMMC I/O under `lifecycle.lock()`!).
+    /// Caller reads `Boot1Store::load_control()` OFF-LOCK before invoking this method.
+    pub fn attach_boot1_status(&mut self, available: bool, first_boot_usb_notice: bool) {
+        self.boot1_available = available;
+        if available {
+            self.first_boot_usb_present = first_boot_usb_notice;
+            if self.storage_mode == SystemStorageMode::TemporaryRam {
+                self.storage_mode = SystemStorageMode::InternalPersistent;
+            }
         }
-        if self.storage_mode == SystemStorageMode::TemporaryRam {
-            self.storage_mode = SystemStorageMode::InternalPersistent;
-        }
-        self.boot1_store = Some(store);
     }
 
     pub fn from_live_cmu_env() -> Self {
@@ -1582,7 +1824,7 @@ impl SystemLifecycleController {
         self.optional_sd_maps_present = optional_sd_maps_present;
         self.storage_mode = if sd_gl_data_mounted {
             SystemStorageMode::SdCardData
-        } else if boot1_active || self.boot1_store.is_some() {
+        } else if boot1_active || self.boot1_available {
             SystemStorageMode::InternalPersistent
         } else {
             SystemStorageMode::TemporaryRam
@@ -1591,11 +1833,17 @@ impl SystemLifecycleController {
 
     /// Check #1 entry gate for non-blocking IPC/UI dispatch: verifies all interlocks and marks
     /// the transition `InProgress { progress_pct: Some(10) }` so duplicate triggers get `Busy`.
+    ///
+    /// When a transition is ALREADY `InProgress`, returns `Err(Busy)` WITHOUT mutating
+    /// `self.transition` so live progress stays intact and single-flight cannot be bypassed!
     pub fn begin_transition(
         &mut self,
         kind: SystemTransitionKind,
         now_ms: u64,
     ) -> Result<(), SafetyInterlockBlock> {
+        if matches!(self.transition, SystemTransitionState::InProgress { .. }) {
+            return Err(SafetyInterlockBlock::Busy);
+        }
         if let Some(block) = self.first_block_for(kind, now_ms) {
             self.transition = SystemTransitionState::Blocked {
                 kind,
@@ -1630,6 +1878,7 @@ impl SystemLifecycleController {
         now_ms: u64,
         reverified_usb_key: Option<&VerifiedUsbKeyInfo>,
     ) -> Result<Vec<String>, SafetyInterlockBlock> {
+        let require_battery = !matches!(kind, SystemTransitionKind::RebootToStock);
         let require_backup = match kind {
             SystemTransitionKind::Uninstall | SystemTransitionKind::Update => true,
             SystemTransitionKind::RebootToStock => self.install_mode == InstallMode::DirectIbc,
@@ -1637,7 +1886,7 @@ impl SystemLifecycleController {
         let backup_ok = verify_embedded_stock_backup(&self.stock_backup_path);
         if let Some(block) = self
             .telemetry
-            .evaluate_blocks(now_ms, require_backup, backup_ok, false)
+            .evaluate_blocks(now_ms, require_battery, require_backup, backup_ok, false)
             .into_iter()
             .next()
         {
@@ -1701,17 +1950,20 @@ impl SystemLifecycleController {
         self.optional_sd_maps_present = optional_sd_maps_present;
         self.storage_mode = if sd_gl_data_mounted {
             SystemStorageMode::SdCardData
-        } else if self.boot1_store.is_some() {
+        } else if self.boot1_available {
             SystemStorageMode::InternalPersistent
         } else {
             SystemStorageMode::TemporaryRam
         };
     }
 
+    /// Pure O(1) in-memory update; sets `pending_clear_first_boot_flag` for asynchronous
+    /// off-lock persistence on `gl-persist-worker` (NEVER performs eMMC I/O under lock!).
     pub fn set_first_boot_usb_present(&mut self, present: bool) {
+        let was_present = self.first_boot_usb_present;
         self.first_boot_usb_present = present;
-        if !present {
-            self.clear_boot1_first_boot_flag();
+        if !present && (was_present || self.boot1_available) {
+            self.pending_clear_first_boot_flag = true;
         }
     }
 
@@ -1719,13 +1971,11 @@ impl SystemLifecycleController {
         self.set_first_boot_usb_present(false);
     }
 
-    fn clear_boot1_first_boot_flag(&self) {
-        if let Some(ref b1) = self.boot1_store
-            && let Ok(ctrl) = b1.load_control()
-            && ctrl.block.first_boot_usb_notice_pending()
-        {
-            let _ = b1.save_control_flags(ctrl.block.flags & !GLC1_FLAG_FIRST_BOOT_USB_NOTICE);
-        }
+    /// Take pending `GLC1_FLAG_FIRST_BOOT_USB_NOTICE` clear request for background persistence.
+    pub fn take_pending_clear_first_boot_flag(&mut self) -> bool {
+        let pending = self.pending_clear_first_boot_flag;
+        self.pending_clear_first_boot_flag = false;
+        pending
     }
 
     /// Update verified USB Key presence (and auto-clear `first_boot_usb_present` when USB unplugs).
@@ -1742,12 +1992,14 @@ impl SystemLifecycleController {
         }
     }
 
-    pub fn first_block_for(
+    fn first_block_for_with_backup(
         &self,
         kind: SystemTransitionKind,
         now_ms: u64,
+        backup_ok: bool,
     ) -> Option<SafetyInterlockBlock> {
         let busy = matches!(self.transition, SystemTransitionState::InProgress { .. });
+        let require_battery = !matches!(kind, SystemTransitionKind::RebootToStock);
         let require_backup = match kind {
             SystemTransitionKind::Uninstall | SystemTransitionKind::Update => true,
             SystemTransitionKind::RebootToStock => self.install_mode == InstallMode::DirectIbc,
@@ -1758,14 +2010,23 @@ impl SystemLifecycleController {
         if kind == SystemTransitionKind::Update && self.usb_key.is_none() {
             return Some(SafetyInterlockBlock::BackupUnverified);
         }
-        let backup_ok = verify_embedded_stock_backup(&self.stock_backup_path);
         self.telemetry
-            .evaluate_blocks(now_ms, require_backup, backup_ok, busy)
+            .evaluate_blocks(now_ms, require_battery, require_backup, backup_ok, busy)
             .into_iter()
             .next()
     }
 
+    pub fn first_block_for(
+        &self,
+        kind: SystemTransitionKind,
+        now_ms: u64,
+    ) -> Option<SafetyInterlockBlock> {
+        let backup_ok = verify_embedded_stock_backup(&self.stock_backup_path);
+        self.first_block_for_with_backup(kind, now_ms, backup_ok)
+    }
+
     pub fn snapshot(&self, now_ms: u64) -> SystemLifecycleSnapshot {
+        // Compute embedded Stock backup validity ONCE per snapshot (not 4x file opens!).
         let backup_ok = verify_embedded_stock_backup(&self.stock_backup_path);
         let busy = matches!(self.transition, SystemTransitionState::InProgress { .. });
         let interlocks = self.telemetry.snapshot(now_ms, backup_ok, busy);
@@ -1777,9 +2038,21 @@ impl SystemLifecycleController {
             optional_sd_maps_present: self.optional_sd_maps_present,
             first_boot_usb_present: self.first_boot_usb_present,
             vehicle_moving: self.telemetry.is_vehicle_moving(now_ms),
-            uninstall_block: self.first_block_for(SystemTransitionKind::Uninstall, now_ms),
-            update_block: self.first_block_for(SystemTransitionKind::Update, now_ms),
-            reboot_stock_block: self.first_block_for(SystemTransitionKind::RebootToStock, now_ms),
+            uninstall_block: self.first_block_for_with_backup(
+                SystemTransitionKind::Uninstall,
+                now_ms,
+                backup_ok,
+            ),
+            update_block: self.first_block_for_with_backup(
+                SystemTransitionKind::Update,
+                now_ms,
+                backup_ok,
+            ),
+            reboot_stock_block: self.first_block_for_with_backup(
+                SystemTransitionKind::RebootToStock,
+                now_ms,
+                backup_ok,
+            ),
             usb_key: self.usb_key.clone(),
             transition: self.transition,
             interlocks,
@@ -1787,11 +2060,11 @@ impl SystemLifecycleController {
     }
 
     /// Execute a double-checked fail-closed lifecycle transition:
-    /// 1. **Interlock Check #1 (UI/IPC request entry):** verifies all 4 hardware interlocks +
+    /// 1. **Interlock Check #1 (UI/IPC request entry):** verifies all hardware interlocks +
     ///    embedded Stock backup (+ verified USB Key for Update).
     /// 2. Transitions state to `InProgress { kind, progress_pct: Some(25) }` and runs `pre_quiesce`.
     /// 3. **Interlock Check #2 (Immediately prior to `kexec-stock`!):** refreshes live telemetry via
-    ///    `refresh_telemetry`, re-verifies all 4 hardware interlocks + Stock backup + (for Update)
+    ///    `refresh_telemetry`, re-verifies all hardware interlocks + Stock backup + (for Update)
     ///    re-verifies the USB Key's Ed25519 signature & payload SHA-256 on disk!
     /// 4. ONLY if Check #2 passes 100%, invokes `exec_kexec(args)`. Otherwise aborts cleanly,
     ///    sets `SystemTransitionState::Blocked { kind, reason }`, and NEVER invokes `kexec-stock`!
@@ -1808,6 +2081,9 @@ impl SystemLifecycleController {
         FR: FnMut(&mut VehicleSafetyTelemetry) -> u64,
         FE: FnMut(&[String]) -> Result<(), SafetyInterlockBlock>,
     {
+        if matches!(self.transition, SystemTransitionState::InProgress { .. }) {
+            return Err(SafetyInterlockBlock::Busy);
+        }
         // CHECK #1 — Request-time gate
         if let Some(block) = self.first_block_for(kind, t_check1_ms) {
             self.transition = SystemTransitionState::Blocked {
@@ -1825,6 +2101,7 @@ impl SystemLifecycleController {
 
         // CHECK #2 — Pre-kexec re-verification right before handing off to kernel!
         let t_check2_ms = refresh_telemetry(&mut self.telemetry);
+        let require_battery = !matches!(kind, SystemTransitionKind::RebootToStock);
         let require_backup = match kind {
             SystemTransitionKind::Uninstall | SystemTransitionKind::Update => true,
             SystemTransitionKind::RebootToStock => self.install_mode == InstallMode::DirectIbc,
@@ -1832,7 +2109,7 @@ impl SystemLifecycleController {
         let backup_ok = verify_embedded_stock_backup(&self.stock_backup_path);
         if let Some(block) = self
             .telemetry
-            .evaluate_blocks(t_check2_ms, require_backup, backup_ok, false)
+            .evaluate_blocks(t_check2_ms, require_battery, require_backup, backup_ok, false)
             .into_iter()
             .next()
         {
@@ -1918,7 +2195,17 @@ mod tests {
 
     fn make_valid_stock_backup(path: &Path) {
         let mut buf = vec![0u8; STOCK_FFX00_BACKUP_BYTES as usize];
+        // Valid TOOB Sector 0 with 1 kernel (type=0) entry at sector 1 + valid ARM zImage magic!
         buf[0..4].copy_from_slice(b"TOOB");
+        buf[4..8].copy_from_slice(&1u32.to_le_bytes()); // count = 1
+        let off = 0x40;
+        buf[off..off + 4].copy_from_slice(&0u32.to_le_bytes()); // kind = 0 (kernel)
+        buf[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes()); // entry_size = 20
+        buf[off + 8..off + 12].copy_from_slice(&4096u32.to_le_bytes()); // payload_bytes
+        buf[off + 12..off + 16].copy_from_slice(&1u32.to_le_bytes()); // start_sector = 1
+        buf[off + 16..off + 20].copy_from_slice(&8u32.to_le_bytes()); // num_sectors = 8
+        let zmagic_off = 512 + 0x24;
+        buf[zmagic_off..zmagic_off + 4].copy_from_slice(&0x016f_2818u32.to_le_bytes());
         fs::write(path, buf).unwrap();
     }
 
@@ -1969,7 +2256,7 @@ mod tests {
         let mut t = VehicleSafetyTelemetry::default();
 
         // Absent VIP telemetry fails closed with TelemetryUnavailable!
-        let b0 = t.evaluate_blocks(10_000, true, true, false);
+        let b0 = t.evaluate_blocks(10_000, true, true, true, false);
         assert_eq!(b0, vec![SafetyInterlockBlock::TelemetryUnavailable]);
 
         // Populate all 4 live passing signals -> ALL CLEAR.
@@ -1978,35 +2265,42 @@ mod tests {
         t.update_speed(0, 10_000);
         t.update_parked(true, 10_000);
         t.update_battery_mv(12_400, 10_000);
-        assert!(t.evaluate_blocks(10_500, true, true, false).is_empty());
+        assert!(t.evaluate_blocks(10_500, true, true, true, false).is_empty());
 
         // Stale speed/park (> 5 s) fails closed!
         assert_eq!(
-            t.evaluate_blocks(16_000, true, true, false),
+            t.evaluate_blocks(16_000, true, true, true, false),
             vec![SafetyInterlockBlock::TelemetryUnavailable]
         );
 
-        // Refresh speed/park, let battery go stale (> 10 s) -> fails closed!
+        // Refresh speed/park, let battery go stale (> 10 s) -> fails closed for flash ops,
+        // while non-flash RebootToStock (require_battery=false) remains allowed!
         t.update_speed(0, 21_000);
         t.update_parked(true, 21_000);
         assert_eq!(
-            t.evaluate_blocks(21_000, true, true, false),
+            t.evaluate_blocks(21_000, true, true, true, false),
             vec![SafetyInterlockBlock::TelemetryUnavailable]
         );
+        assert!(t.evaluate_blocks(21_000, false, true, true, false).is_empty());
 
-        // Low battery (< 11.8 V) -> LowBattery!
-        t.update_battery_mv(11_799, 21_000);
+        // Low battery (< 11.8 V) -> blocks flash ops (LowBattery), allows RebootToStock (#55 parity)!
+        t.update_battery_mv(11_500, 21_000);
         assert_eq!(
-            t.evaluate_blocks(21_000, true, true, false),
+            t.evaluate_blocks(21_000, true, true, true, false),
             vec![SafetyInterlockBlock::LowBattery]
         );
+        assert!(
+            t.evaluate_blocks(21_000, false, true, true, false)
+                .is_empty(),
+            "RebootToStock writes 0 flash bytes and must stay allowed at 11.5 V when parked & ACC ON"
+        );
         t.update_battery_mv(11_800, 21_000);
-        assert!(t.evaluate_blocks(21_000, true, true, false).is_empty());
+        assert!(t.evaluate_blocks(21_000, true, true, true, false).is_empty());
 
         // Moving (VIP speed > 0) -> NotParked!
         t.record_vip_wheel_speed_raw(&[0x05, 0x00], 21_500);
         assert_eq!(
-            t.evaluate_blocks(21_500, true, true, false),
+            t.evaluate_blocks(21_500, true, true, true, false),
             vec![SafetyInterlockBlock::NotParked]
         );
         t.record_vip_wheel_speed_raw(&[0x00, 0x00], 22_000);
@@ -2015,18 +2309,18 @@ mod tests {
         // Reverse GPIO43 -> InReverse; ACC OFF -> AccOff; Missing backup -> BackupUnverified.
         t.reverse_active = true;
         assert!(
-            t.evaluate_blocks(22_000, true, true, false)
+            t.evaluate_blocks(22_000, true, true, true, false)
                 .contains(&SafetyInterlockBlock::InReverse)
         );
         t.reverse_active = false;
         t.acc_on = false;
         assert!(
-            t.evaluate_blocks(22_000, true, true, false)
+            t.evaluate_blocks(22_000, true, true, true, false)
                 .contains(&SafetyInterlockBlock::AccOff)
         );
         t.acc_on = true;
         assert_eq!(
-            t.evaluate_blocks(22_000, true, false, false),
+            t.evaluate_blocks(22_000, true, true, false, false),
             vec![SafetyInterlockBlock::BackupUnverified]
         );
 
@@ -2036,16 +2330,16 @@ mod tests {
             bench_override: true,
             ..VehicleSafetyTelemetry::default()
         };
-        assert!(bench.evaluate_blocks(5_000, true, true, false).is_empty());
+        assert!(bench.evaluate_blocks(5_000, true, true, true, false).is_empty());
         bench.reverse_active = true;
         assert_eq!(
-            bench.evaluate_blocks(5_000, true, true, false),
+            bench.evaluate_blocks(5_000, true, true, true, false),
             vec![SafetyInterlockBlock::InReverse]
         );
         bench.reverse_active = false;
         bench.update_battery_mv(11_200, 5_000);
         assert_eq!(
-            bench.evaluate_blocks(5_000, true, true, false),
+            bench.evaluate_blocks(5_000, true, true, true, false),
             vec![SafetyInterlockBlock::LowBattery]
         );
 
@@ -2393,6 +2687,114 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(exported_names, vec!["00-greenlightd.log".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_p0_1_p1_3_p2_1_rfc8032_tv1_rejected_low_batt_allows_reboot_stock_and_full_toob_verified() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("audit-fixes");
+
+        // P0-1: RFC 8032 Test Vector #1 (public private seed 9d61b19d...) MUST be rejected by
+        // production_default(), UsbKeyVerifier::new(), AND load_trusted_pubkey_from_file()!
+        let tv1_seed: [u8; 32] = [
+            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
+            0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03,
+            0x1c, 0xae, 0x7f, 0x60,
+        ];
+        let tv1_usb = dir.join("tv1-forged-usb");
+        let tv1_pk = make_signed_usb_key(&tv1_usb, &tv1_seed, "9.9.9", "split-toob", false);
+        assert!(validate_trusted_usb_pubkey(&tv1_pk).is_err());
+
+        // production_default() has no trusted key on dev host -> fails closed on TV#1 key
+        // while keeping ordinary MP3 sticks untouched (Ok(None))!
+        let prod = UsbKeyVerifier::production_default();
+        assert!(!prod.has_trusted_key());
+        assert!(matches!(
+            prod.verify_mount(&tv1_usb, true),
+            Err(UsbKeyError::InvalidSignature(_))
+        ));
+        let mp3_dir = dir.join("plain-mp3");
+        fs::create_dir_all(&mp3_dir).unwrap();
+        fs::write(mp3_dir.join("song.mp3"), b"ID3").unwrap();
+        assert_eq!(prod.verify_mount(&mp3_dir, true).unwrap(), None);
+
+        // Even explicit UsbKeyVerifier::new(tv1_pk) rejects RFC 8032 TV#1 fail-closed!
+        let tv1_verifier = UsbKeyVerifier::new(tv1_pk, "2.0.0");
+        assert!(!tv1_verifier.has_trusted_key());
+        assert!(matches!(
+            tv1_verifier.verify_mount(&tv1_usb, true),
+            Err(UsbKeyError::InvalidSignature(_))
+        ));
+
+        // load_trusted_pubkey_from_file: rejects TV#1, world-writable 0666, symlinks; accepts valid 0644!
+        let tv1_pub_file = dir.join("tv1.pub");
+        fs::write(&tv1_pub_file, format!("{}\n", tv1_pk.to_hex())).unwrap();
+        fs::set_permissions(&tv1_pub_file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_trusted_pubkey_from_file(&tv1_pub_file, false).is_err());
+
+        let good_pk = Ed25519SigningKey::from_seed([0x55u8; 32]).public_key();
+        let good_pub_file = dir.join("good.pub");
+        fs::write(&good_pub_file, format!("{}\n", good_pk.to_hex())).unwrap();
+        fs::set_permissions(&good_pub_file, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            load_trusted_pubkey_from_file(&good_pub_file, false).is_err(),
+            "world-writable pubkey file must fail closed"
+        );
+        fs::set_permissions(&good_pub_file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            load_trusted_pubkey_from_file(&good_pub_file, false).unwrap(),
+            good_pk
+        );
+        let sym_pub = dir.join("sym.pub");
+        symlink(&good_pub_file, &sym_pub).unwrap();
+        assert!(matches!(
+            load_trusted_pubkey_from_file(&sym_pub, false),
+            Err(UsbKeyError::SymlinkRejected(_))
+        ));
+
+        // P2-1: Full TOOB Sector 0 + ARM zImage magic check rejects stub-only TOOB headers!
+        let stub_backup = dir.join("stub-toob.bin");
+        let mut stub = vec![0u8; STOCK_FFX00_BACKUP_BYTES as usize];
+        stub[0..4].copy_from_slice(b"TOOB");
+        fs::write(&stub_backup, &stub).unwrap();
+        assert!(
+            !verify_embedded_stock_backup(&stub_backup),
+            "TOOB header with count=0 and no zImage magic must fail closed"
+        );
+
+        let valid_backup = dir.join("valid-toob.bin");
+        make_valid_stock_backup(&valid_backup);
+        assert!(verify_embedded_stock_backup(&valid_backup));
+
+        // Corrupt zImage magic -> fails closed!
+        let mut bad_zmagic = fs::read(&valid_backup).unwrap();
+        bad_zmagic[512 + 0x24] ^= 0xff;
+        let bad_zmagic_path = dir.join("bad-zmagic.bin");
+        fs::write(&bad_zmagic_path, bad_zmagic).unwrap();
+        assert!(!verify_embedded_stock_backup(&bad_zmagic_path));
+
+        // P1-3: Parked driver at 11.5 V with ACC ON -> Uninstall blocked (LowBattery),
+        // RebootToStock ALLOWED (writes 0 flash bytes, aligned 1:1 with #55)!
+        let mut ctrl = SystemLifecycleController::new(
+            InstallMode::DirectIbc,
+            false,
+            valid_backup,
+            None,
+            UsbKeyVerifier::new(good_pk, "2.0.0"),
+        );
+        ctrl.telemetry_mut().acc_on = true;
+        ctrl.telemetry_mut().reverse_active = false;
+        ctrl.telemetry_mut().update_speed(0, 1_000);
+        ctrl.telemetry_mut().update_parked(true, 1_000);
+        ctrl.telemetry_mut().update_battery_mv(11_500, 1_000);
+
+        let snap = ctrl.snapshot(1_200);
+        assert_eq!(snap.uninstall_block, Some(SafetyInterlockBlock::LowBattery));
+        assert_eq!(snap.reboot_stock_block, None);
+        assert!(ctrl.begin_transition(SystemTransitionKind::RebootToStock, 1_200).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }

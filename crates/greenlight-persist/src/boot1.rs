@@ -626,6 +626,73 @@ pub struct Boot1Store {
     device_bytes: u64,
 }
 
+#[cfg(target_os = "linux")]
+fn verify_linux_boot1_rdev(path: &Path, meta: &fs::Metadata) -> Result<(), Boot1Error> {
+    let sys_dev = Path::new("/sys/block/mmcblk0boot1/dev");
+    let raw = fs::read_to_string(sys_dev).map_err(|e| {
+        Boot1Error::ForbiddenDevice(format!(
+            "cannot verify {} against {}: {e}",
+            path.display(),
+            sys_dev.display()
+        ))
+    })?;
+    let (maj_s, min_s) = raw.trim().split_once(':').ok_or_else(|| {
+        Boot1Error::ForbiddenDevice(format!(
+            "malformed {} content `{}`",
+            sys_dev.display(),
+            raw.trim()
+        ))
+    })?;
+    let exp_maj: u32 = maj_s.parse().map_err(|_| {
+        Boot1Error::ForbiddenDevice(format!("invalid major in {}", sys_dev.display()))
+    })?;
+    let exp_min: u32 = min_s.parse().map_err(|_| {
+        Boot1Error::ForbiddenDevice(format!("invalid minor in {}", sys_dev.display()))
+    })?;
+    let rdev = meta.rdev();
+    let act_maj = libc::major(rdev) as u32;
+    let act_min = libc::minor(rdev) as u32;
+    if act_maj != exp_maj || act_min != exp_min {
+        return Err(Boot1Error::ForbiddenDevice(format!(
+            "rdev mismatch on {} (got {act_maj}:{act_min}, expected /sys/block/mmcblk0boot1/dev {exp_maj}:{exp_min})",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_linux_boot1_rdev(_path: &Path, _meta: &fs::Metadata) -> Result<(), Boot1Error> {
+    Ok(())
+}
+
+fn verify_opened_fd_for(policy: Boot1Policy, path: &Path, file: &File) -> Result<(), Boot1Error> {
+    let meta = file.metadata().map_err(|e| Boot1Error::Io {
+        path: path.to_path_buf(),
+        source: e.to_string(),
+    })?;
+    match policy {
+        Boot1Policy::HardwareBoot1Only => {
+            if !meta.file_type().is_block_device() {
+                return Err(Boot1Error::ForbiddenDevice(format!(
+                    "opened fd for {} is not a block device",
+                    path.display()
+                )));
+            }
+            verify_linux_boot1_rdev(path, &meta)?;
+        }
+        Boot1Policy::ExplicitImageFile => {
+            if !meta.file_type().is_file() {
+                return Err(Boot1Error::ForbiddenDevice(format!(
+                    "opened fd for {} is not a regular file",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Boot1Store {
     /// Open and validate a `mmcblk0boot1` store strictly read-only (zero writes, never touches `force_ro`).
     pub fn open(path: impl Into<PathBuf>, policy: Boot1Policy) -> Result<Self, Boot1Error> {
@@ -639,6 +706,7 @@ impl Boot1Store {
                 path: path.clone(),
                 source: e.to_string(),
             })?;
+        verify_opened_fd_for(policy, &path, &f)?;
         let device_bytes = query_device_bytes(&mut f, &path)?;
         let _ = shader_payload_capacity(device_bytes)?;
         Ok(Self {
@@ -669,29 +737,7 @@ impl Boot1Store {
     }
 
     fn verify_opened_fd(&self, file: &File) -> Result<(), Boot1Error> {
-        let meta = file.metadata().map_err(|e| Boot1Error::Io {
-            path: self.path.clone(),
-            source: e.to_string(),
-        })?;
-        match self.policy {
-            Boot1Policy::HardwareBoot1Only => {
-                if !meta.file_type().is_block_device() {
-                    return Err(Boot1Error::ForbiddenDevice(format!(
-                        "opened fd for {} is not a block device",
-                        self.path.display()
-                    )));
-                }
-            }
-            Boot1Policy::ExplicitImageFile => {
-                if !meta.file_type().is_file() {
-                    return Err(Boot1Error::ForbiddenDevice(format!(
-                        "opened fd for {} is not a regular file",
-                        self.path.display()
-                    )));
-                }
-            }
-        }
-        Ok(())
+        verify_opened_fd_for(self.policy, &self.path, file)
     }
 
     fn open_ro(&self) -> Result<File, Boot1Error> {
@@ -1131,7 +1177,12 @@ impl Boot1Store {
         }
 
         let mut wifi_psk_restored = false;
-        if let (Some(out), Some(psk)) = (wifi_psk_out, vault.bundle.wifi_psk.as_deref())
+        let effective_wifi_psk = vault
+            .bundle
+            .wifi_psk
+            .as_deref()
+            .or(vault.bundle.pairings.wifi_wpa2_passphrase.as_deref());
+        if let (Some(out), Some(psk)) = (wifi_psk_out, effective_wifi_psk)
             && validate_wpa2_passphrase(psk).is_ok()
             && let (Some(parent), Some(fname)) = (out.parent(), out.file_name().and_then(|s| s.to_str()))
         {
@@ -1846,6 +1897,22 @@ mod tests {
             b"HAP_ACCESSORY_KEYS"
         );
         assert_eq!(fs::read(dst_sh.join("f0.bin")).unwrap(), b"SHDR");
+
+        // P2-2: restore_runtime falls back to pairings.wifi_wpa2_passphrase when bundle.wifi_psk is None.
+        let mut fallback_bundle = Boot1VaultBundle::default();
+        fallback_bundle.wifi_psk = None;
+        fallback_bundle.pairings.wifi_wpa2_passphrase =
+            Some("FallbackPairingsPsk2026!".to_string());
+        store.save_vault(&fallback_bundle, 0).unwrap();
+        let dst_psk_fb = dir.join("dst_psk_fallback");
+        let fb_summary = store
+            .restore_runtime(None, None, Some(&dst_psk_fb), None, None, DEFAULT_MESA_BUILD_ID)
+            .unwrap();
+        assert!(fb_summary.wifi_psk_restored);
+        assert_eq!(
+            fs::read_to_string(&dst_psk_fb).unwrap().trim(),
+            "FallbackPairingsPsk2026!"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

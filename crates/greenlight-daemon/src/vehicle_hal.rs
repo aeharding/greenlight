@@ -389,9 +389,19 @@ impl VehicleHalCoordinator {
             );
         };
         let now_ms = monotonic_now_ms();
-        let mut lc = lc_arc.lock().unwrap_or_else(|e| e.into_inner());
-        lc.dismiss_first_boot_notice();
-        VehicleHalResponse::ok_system_lifecycle("dismissed first-boot USB notice", lc.snapshot(now_ms))
+        let (snap, clear_boot1) = {
+            let mut lc = lc_arc.lock().unwrap_or_else(|e| e.into_inner());
+            lc.dismiss_first_boot_notice();
+            let pending = lc.take_pending_clear_first_boot_flag();
+            (lc.snapshot(now_ms), pending)
+        };
+        // Off-lock single-writer clear on gl-persist-worker (zero eMMC I/O on 60 Hz compositor!).
+        if clear_boot1
+            && let Some(ref persist) = self.persist
+        {
+            persist.request_clear_first_boot_usb_notice();
+        }
+        VehicleHalResponse::ok_system_lifecycle("dismissed first-boot USB notice", snap)
     }
 
     fn handle_dismiss_transition_blocked(&self) -> VehicleHalResponse {
@@ -1270,6 +1280,14 @@ mod tests {
         let backup = dir.0.join("ffx00-stock.bin");
         let mut raw_backup = vec![0u8; STOCK_FFX00_BACKUP_BYTES as usize];
         raw_backup[0..4].copy_from_slice(b"TOOB");
+        raw_backup[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let off = 0x40;
+        raw_backup[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+        raw_backup[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
+        raw_backup[off + 8..off + 12].copy_from_slice(&4096u32.to_le_bytes());
+        raw_backup[off + 12..off + 16].copy_from_slice(&1u32.to_le_bytes());
+        raw_backup[off + 16..off + 20].copy_from_slice(&8u32.to_le_bytes());
+        raw_backup[512 + 0x24..512 + 0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
         std::fs::write(&backup, raw_backup).unwrap();
 
         let lc = Arc::new(Mutex::new(SystemLifecycleController::new(
@@ -1325,15 +1343,31 @@ mod tests {
             }
         ));
 
-        // 4. Duplicate request while InProgress -> Busy (single-flight protection!).
+        // 4. Duplicate request #2 while InProgress -> Busy WITHOUT corrupting live InProgress!
         let r_busy = coord.handle_request(VehicleHalRequest::RebootToStock);
         assert_eq!(r_busy.status, VehicleHalStatus::BlockedByInterlock);
-        assert_eq!(
-            r_busy.system_lifecycle.unwrap().transition,
-            SystemTransitionState::Blocked {
-                kind: SystemTransitionKind::RebootToStock,
-                reason: SafetyInterlockBlock::Busy,
-            }
+        assert!(rx.try_recv().is_err(), "duplicate request #2 must not enqueue");
+        assert!(
+            matches!(
+                r_busy.system_lifecycle.unwrap().transition,
+                SystemTransitionState::InProgress {
+                    kind: SystemTransitionKind::Uninstall,
+                    ..
+                }
+            ),
+            "Busy rejection MUST preserve active InProgress state instead of overwriting it"
         );
+
+        // 5. Request #3 STILL gets Busy (proves single-flight cannot be bypassed after request #2)!
+        let r_busy_3 = coord.handle_request(VehicleHalRequest::RebootToStock);
+        assert_eq!(r_busy_3.status, VehicleHalStatus::BlockedByInterlock);
+        assert!(rx.try_recv().is_err(), "duplicate request #3 must not enqueue");
+        assert!(matches!(
+            r_busy_3.system_lifecycle.unwrap().transition,
+            SystemTransitionState::InProgress {
+                kind: SystemTransitionKind::Uninstall,
+                ..
+            }
+        ));
     }
 }

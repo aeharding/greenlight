@@ -515,10 +515,15 @@ fn spawn_lifecycle_background_workers(
         let _ = thread::Builder::new()
             .name("gl-lifecycle-usb-watch".to_string())
             .spawn(move || {
-                if let Ok(store) = Boot1Store::open(DEFAULT_BOOT1_DEVICE, Boot1Policy::HardwareBoot1Only)
-                    && let Ok(mut lc) = lc_watch.lock()
-                {
-                    lc.attach_boot1_store(store);
+                // Read boot1 GLC1 control block OFF-LOCK before touching lifecycle mutex (P1-2)!
+                if let Ok(store) = Boot1Store::open(DEFAULT_BOOT1_DEVICE, Boot1Policy::HardwareBoot1Only) {
+                    let first_boot_notice = store
+                        .load_control()
+                        .ok()
+                        .is_some_and(|c| c.block.first_boot_usb_notice_pending());
+                    if let Ok(mut lc) = lc_watch.lock() {
+                        lc.attach_boot1_status(true, first_boot_notice);
+                    }
                 }
                 let platform = native_storage_platform();
                 let verifier = UsbKeyVerifier::production_default();
@@ -576,9 +581,15 @@ fn spawn_lifecycle_background_workers(
                         || dir_has_glmap(Path::new("/mnt/maps"))
                         || dir_has_glmap(Path::new("/mnt/sd/maps"));
 
-                    if let Ok(mut lc) = lc_watch.lock() {
+                    let clear_first_boot_flag = if let Ok(mut lc) = lc_watch.lock() {
                         lc.set_storage_state_with_boot1(sd_gl_data, boot1_active, sd_inserted, sd_maps);
                         lc.set_usb_key(scan.verified_key, scan.any_removable_usb_mounted);
+                        lc.take_pending_clear_first_boot_flag()
+                    } else {
+                        false
+                    };
+                    if clear_first_boot_flag {
+                        persist_watch.request_clear_first_boot_usb_notice();
                     }
 
                     // Passive one-shot diagnostic export (`greenlight-dump-logs` marker on safe
@@ -716,10 +727,11 @@ fn spawn_lifecycle_background_workers(
                         if install_mode == InstallMode::SdOnly
                             && kind == SystemTransitionKind::RebootToStock
                         {
-                            // SD-only reboot-to-stock still enforces Check #2 hardware interlocks!
+                            // SD-only reboot-to-stock enforces Check #2 hardware interlocks
+                            // (require_battery=false: writes 0 flash bytes, aligned 1:1 with #55!).
                             if let Some(block) = lc
                                 .telemetry()
-                                .evaluate_blocks(now_ms, false, true, false)
+                                .evaluate_blocks(now_ms, false, false, true, false)
                                 .into_iter()
                                 .next()
                             {

@@ -28,7 +28,8 @@ use greenlight_persist::{
     AccessMode, AudioSource, AutoScreenOff, Boot1Policy, Boot1Store, Boot1VaultBundle,
     CarPlayPairingRegistry, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DEFAULT_BLUEZ_RUNTIME_DIR,
     DEFAULT_BOOT1_DEVICE, DEFAULT_CARPLAY_RUNTIME_DIR, DEFAULT_MESA_BUILD_ID,
-    DEFAULT_MESA_SHADER_CACHE_DIR, DiscoveryConfig, FavoritesAction, HomeButtonMode,
+    DEFAULT_MESA_SHADER_CACHE_DIR, DiscoveryConfig, FavoritesAction,
+    GLC1_FLAG_FIRST_BOOT_USB_NOTICE, HomeButtonMode,
     IlluminationMode, PairedController, PendingQuiesceState, PersistConfig, PersistManager,
     QuiesceReport, QuiesceState, QuiesceTask, RadioPreset, ScreenOffGate, StorageMode,
     StoragePlatform, StoragePolicy, UserSettings, VaultBinding, VaultKind, WriteOutcome,
@@ -592,6 +593,7 @@ struct PersistShared {
     vaults_to_clear: VecDeque<VaultKind>,
     ensure_wifi_psk_pending: bool,
     shader_sync_pending: bool,
+    clear_first_boot_usb_notice_pending: bool,
 
     storage_mode: StorageMode,
     boot1_active: bool,
@@ -697,6 +699,7 @@ impl PersistRuntime {
             vaults_to_clear: VecDeque::new(),
             ensure_wifi_psk_pending: cfg.wifi_psk_out_path.is_some() && initial_mode.is_persistent(),
             shader_sync_pending: false,
+            clear_first_boot_usb_notice_pending: false,
             storage_mode: initial_mode,
             boot1_active: false,
             boot1_quiesce_pending: false,
@@ -810,6 +813,15 @@ impl PersistRuntime {
     pub fn request_shader_cache_sync(&self) {
         if let Ok(mut g) = self.shared.lock() {
             g.shader_sync_pending = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Schedule a non-blocking, single-writer clear of `GLC1_FLAG_FIRST_BOOT_USB_NOTICE` on
+    /// `gl-persist-worker` (zero eMMC I/O on the 60 Hz compositor thread or under `lifecycle.lock()`!).
+    pub fn request_clear_first_boot_usb_notice(&self) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.clear_first_boot_usb_notice_pending = true;
             self.cvar.notify_all();
         }
     }
@@ -1313,6 +1325,7 @@ impl PersistRuntime {
                         || g.pairings_dirty
                         || g.vault_sync_pending
                         || g.shader_sync_pending
+                        || g.clear_first_boot_usb_notice_pending
                         || !g.vaults_to_clear.is_empty()
                         || g.ensure_wifi_psk_pending
                         || g.resume_requested))
@@ -1582,6 +1595,7 @@ impl PersistRuntime {
                 ClearVault(VaultKind),
                 SyncVaults,
                 SyncShaderCache,
+                ClearFirstBootUsbNotice,
                 ProbeLateMount,
             }
 
@@ -1727,6 +1741,7 @@ impl PersistRuntime {
                         }
                         g.vault_sync_pending = false;
                         g.shader_sync_pending = false;
+                        g.clear_first_boot_usb_notice_pending = false;
                         g.vaults_to_clear.clear();
                         g.ensure_wifi_psk_pending = false;
                         self.cvar.notify_all();
@@ -1741,6 +1756,14 @@ impl PersistRuntime {
                         g.shader_sync_pending = false;
                         if boot1_store.is_some() && self.cfg.shader_cache_dir.is_some() {
                             break WorkerAction::SyncShaderCache;
+                        }
+                        self.cvar.notify_all();
+                    }
+                    // 8c. Single-writer serialized GLC1_FLAG_FIRST_BOOT_USB_NOTICE clear on boot1
+                    if g.clear_first_boot_usb_notice_pending {
+                        g.clear_first_boot_usb_notice_pending = false;
+                        if boot1_store.is_some() {
+                            break WorkerAction::ClearFirstBootUsbNotice;
                         }
                         self.cvar.notify_all();
                     }
@@ -2349,6 +2372,28 @@ impl PersistRuntime {
                             }
                             Err(e) => {
                                 eprintln!("GREENLIGHT_PERSIST_BOOT1_SHADER_SYNC_WARN: {e}");
+                            }
+                        }
+                    }
+                }
+                WorkerAction::ClearFirstBootUsbNotice => {
+                    if let Some(ref b1) = boot1_store
+                        && let Ok(ctrl) = b1.load_control()
+                        && ctrl.block.first_boot_usb_notice_pending()
+                    {
+                        match b1.save_control_flags(ctrl.block.flags & !GLC1_FLAG_FIRST_BOOT_USB_NOTICE)
+                        {
+                            Ok((slot, blk)) => {
+                                println!(
+                                    "GREENLIGHT_PERSIST_BOOT1_FIRST_BOOT_CLEARED: slot={slot:?} seq={}",
+                                    blk.seq
+                                );
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.worker_writes_completed += 1;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("GREENLIGHT_PERSIST_BOOT1_FIRST_BOOT_CLEAR_WARN: {e}");
                             }
                         }
                     }
@@ -3400,6 +3445,12 @@ mod tests {
         let dir = TempDir::new("p2b-boot1-zero-sd");
         let boot1_img = dir.path().join("mmcblk0boot1.img");
         fs::write(&boot1_img, vec![0xFFu8; 512 * 1024]).unwrap(); // 512 KiB minimum dynamic size!
+        // Seed first-boot USB notice flag in GLC1 so we verify off-lock single-writer clear!
+        {
+            let b1_seed = Boot1Store::open(&boot1_img, Boot1Policy::ExplicitImageFile).unwrap();
+            b1_seed.save_control_flags(GLC1_FLAG_FIRST_BOOT_USB_NOTICE).unwrap();
+            assert!(b1_seed.load_control().unwrap().block.first_boot_usb_notice_pending());
+        }
         let psk_out = dir.path().join("run-wifi-psk");
         let shader_dir = dir.path().join("mesa-shaders");
         fs::create_dir_all(shader_dir.join("ab")).unwrap();
@@ -3416,6 +3467,14 @@ mod tests {
         assert!(rt.is_boot1_active());
         assert!(!rt.is_sd_data_persistent());
         assert_eq!(rt.storage_display_label(), "Internal · Persistent");
+
+        // Off-lock single-writer clear of GLC1_FLAG_FIRST_BOOT_USB_NOTICE on gl-persist-worker!
+        rt.request_clear_first_boot_usb_notice();
+        assert!(rt.wait_until_synced(Duration::from_secs(2)));
+        {
+            let b1_chk = Boot1Store::open(&boot1_img, Boot1Policy::ExplicitImageFile).unwrap();
+            assert!(!b1_chk.load_control().unwrap().block.first_boot_usb_notice_pending());
+        }
 
         // Per-car CSPRNG Wi-Fi PSK generated & written 0600 on Zero-SD boot1!
         let generated_psk = fs::read_to_string(&psk_out).unwrap();
