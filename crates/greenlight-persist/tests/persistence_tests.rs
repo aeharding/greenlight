@@ -2046,13 +2046,21 @@ fn issue27_display_settings_timezone_wpa2_psk_and_pending_quiesce_resume() {
     assert_ne!(psk_a, psk_b, "CSPRNG passphrases must be unique per car");
     assert_ne!(psk_a, "greenlight2026");
 
-    // Legacy v1 DisplaySettings JSON missing new fields deserializes cleanly with safe defaults
+    // Legacy v1 DisplaySettings JSON missing new fields (and older vaults containing removed
+    // `"reverse_guides"` key) deserialize cleanly with safe defaults!
     let legacy_json = r#"{"day_brightness":4000,"night_brightness":1200}"#;
     let ds: greenlight_persist::DisplaySettings = serde_json::from_str(legacy_json).unwrap();
     assert_eq!(ds.illumination_mode, IlluminationMode::Auto);
-    assert!(ds.reverse_guides);
     assert!(!ds.time_format_24h);
     assert_eq!(ds.timezone, DEFAULT_TIMEZONE);
+
+    let legacy_with_rev_guides = r#"{"day_brightness":4000,"night_brightness":1200,"reverse_guides":false,"time_format_24h":true}"#;
+    let ds_compat: greenlight_persist::DisplaySettings =
+        serde_json::from_str(legacy_with_rev_guides).unwrap();
+    assert_eq!(ds_compat.day_brightness, 4000);
+    assert_eq!(ds_compat.night_brightness, 1200);
+    assert!(ds_compat.time_format_24h);
+    assert_eq!(ds_compat.timezone, DEFAULT_TIMEZONE);
 
     // PendingQuiesceState flushes dirty settings on isolated worker + mark_externally_quiesced -> resume_writable
     let dir = TempDir::new("issue27-pending-quiesce");
@@ -2062,7 +2070,6 @@ fn issue27_display_settings_timezone_wpa2_psk_and_pending_quiesce_resume() {
     );
     let mut dirty = UserSettings::default();
     dirty.display.illumination_mode = IlluminationMode::Day;
-    dirty.display.reverse_guides = false;
     dirty.display.time_format_24h = true;
     dirty.display.timezone = "PST8PDT,M3.2.0,M11.1.0".into();
     let task = spawn_quiesce_mounted_only_with_pending(
@@ -2090,7 +2097,6 @@ fn issue27_display_settings_timezone_wpa2_psk_and_pending_quiesce_resume() {
         Box::new(MockStoragePlatform::default()),
     );
     assert_eq!(reopened.settings().display.illumination_mode, IlluminationMode::Day);
-    assert!(!reopened.settings().display.reverse_guides);
     assert!(reopened.settings().display.time_format_24h);
     assert_eq!(reopened.settings().display.timezone, "PST8PDT,M3.2.0,M11.1.0");
 }

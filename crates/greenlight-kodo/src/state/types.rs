@@ -827,7 +827,6 @@ pub struct KodoFrameState {
     pub reverse_video_alpha: f32,
     /// True when Reverse should display the FMVSS 111 `"Camera Signal Unavailable"` notice.
     pub reverse_signal_unavailable: bool,
-    pub reverse_guides_on: bool,
 
     pub cam_z: f32,
     pub cam_vel: f32,
@@ -964,7 +963,6 @@ impl Default for KodoFrameState {
             camera_warming_up: false,
             reverse_video_alpha: 0.0,
             reverse_signal_unavailable: false,
-            reverse_guides_on: true,
             cam_z: 1.0,
             cam_vel: 0.0,
             cam_pose: [0.0; 4],

@@ -315,7 +315,6 @@ struct PreMountSettingsPatch {
     wake_on_audio_volume: Option<bool>,
     backlight_ramp_ms: Option<u16>,
     illumination_mode: Option<IlluminationMode>,
-    reverse_guides: Option<bool>,
     time_format_24h: Option<bool>,
     timezone: Option<String>,
 
@@ -348,7 +347,6 @@ impl PreMountSettingsPatch {
             || self.wake_on_audio_volume.is_some()
             || self.backlight_ramp_ms.is_some()
             || self.illumination_mode.is_some()
-            || self.reverse_guides.is_some()
             || self.time_format_24h.is_some()
             || self.timezone.is_some()
             || self.home_button_mode.is_some()
@@ -411,9 +409,6 @@ impl PreMountSettingsPatch {
         }
         if before.display.illumination_mode != after.display.illumination_mode {
             self.illumination_mode = Some(after.display.illumination_mode);
-        }
-        if before.display.reverse_guides != after.display.reverse_guides {
-            self.reverse_guides = Some(after.display.reverse_guides);
         }
         if before.display.time_format_24h != after.display.time_format_24h {
             self.time_format_24h = Some(after.display.time_format_24h);
@@ -505,9 +500,6 @@ impl PreMountSettingsPatch {
         }
         if let Some(v) = self.illumination_mode {
             dst.display.illumination_mode = v;
-        }
-        if let Some(v) = self.reverse_guides {
-            dst.display.reverse_guides = v;
         }
         if let Some(v) = self.time_format_24h {
             dst.display.time_format_24h = v;
@@ -2996,7 +2988,6 @@ mod tests {
                 s.display.illumination_mode = IlluminationMode::Night;
                 s.display.timezone = "America/New_York".into();
                 s.display.time_format_24h = true;
-                s.display.reverse_guides = false;
                 s.tuner.set_preset(0, TunerBand::Fm, 91_500, Some("KUSC".into()));
                 s.audio.media_volume = 22;
             })
@@ -3085,7 +3076,6 @@ mod tests {
         assert_eq!(merged.display.illumination_mode, IlluminationMode::Night);
         assert_eq!(merged.display.timezone, "America/New_York");
         assert!(merged.display.time_format_24h);
-        assert!(!merged.display.reverse_guides);
         assert_eq!(merged.tuner.preset(0).map(|p| p.freq_khz), Some(91_500));
         assert_eq!(merged.audio.media_volume, 35);
 
@@ -3203,7 +3193,6 @@ mod tests {
 
         rt.mutate_settings_immediate(|s| {
             s.display.illumination_mode = IlluminationMode::Night;
-            s.display.reverse_guides = false;
             s.display.time_format_24h = true;
             s.display.timezone = "America/New_York".into();
         });
@@ -3234,7 +3223,6 @@ mod tests {
         let rt2 = PersistRuntime::start_native(cfg);
         let s2 = rt2.settings_snapshot();
         assert_eq!(s2.display.illumination_mode, IlluminationMode::Night);
-        assert!(!s2.display.reverse_guides);
         assert!(s2.display.time_format_24h);
         assert_eq!(s2.display.timezone, "America/New_York");
         assert_eq!(s2.audio.media_volume, 32);

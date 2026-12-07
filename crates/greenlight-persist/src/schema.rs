@@ -324,15 +324,13 @@ fn fill_csprng_bytes(dst: &mut [u8]) -> Result<(), String> {
         .map_err(|e| format!("failed reading /dev/urandom for Wi-Fi PSK: {e}"))
 }
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_timezone() -> String {
     DEFAULT_TIMEZONE.to_string()
 }
 
 /// Display, Night Trim, and Auto Screen-Off preferences (Issue #1).
+/// Note: `#[serde(default)]` without `deny_unknown_fields` preserves backward compatibility
+/// with older vaults that still contain removed legacy keys (such as `"reverse_guides"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplaySettings {
@@ -355,9 +353,6 @@ pub struct DisplaySettings {
     /// Manual Day/Night illumination override (`Auto`, `Night`, `Day`).
     #[serde(default)]
     pub illumination_mode: IlluminationMode,
-    /// Render dynamic steering trajectory guide lines on the Backup Camera overlay.
-    #[serde(default = "default_true")]
-    pub reverse_guides: bool,
     /// Top-bar clock format (`false` = 12-hour, `true` = 24-hour).
     #[serde(default)]
     pub time_format_24h: bool,
@@ -378,7 +373,6 @@ impl Default for DisplaySettings {
             wake_on_audio_volume: false,
             backlight_ramp_ms: 800,
             illumination_mode: IlluminationMode::Auto,
-            reverse_guides: true,
             time_format_24h: false,
             timezone: default_timezone(),
         }

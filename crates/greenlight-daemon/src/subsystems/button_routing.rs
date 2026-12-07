@@ -18,10 +18,9 @@ use greenlight_hal_mazda_gen1::audio::{AudioHardware, VOLUME_MAX};
 use greenlight_hal_mazda_gen1::backlight::{BacklightSink, WakeOutcome, WakeTrigger};
 use greenlight_kodo::state::{
     AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP, AudioSource, CARPLAY_ROW_COMMANDER_HOME,
-    CAT_AUDIO, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, DISPLAY_ROW_AUTO_SCREEN_OFF,
-    DISPLAY_ROW_ILLUMINATION, DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT,
-    DISPLAY_ROW_TIMEZONE, DISPLAY_ROW_WAKE_FOR_NAV, HardKey, KodoAction, KodoEngine, KodoInput,
-    SYSTEM_ROW_REVERSE_GUIDES, Screen,
+    CAT_AUDIO, CAT_CARPLAY, CAT_DISPLAY, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
+    DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
+    DISPLAY_ROW_WAKE_FOR_NAV, HardKey, KodoAction, KodoEngine, KodoInput, Screen,
 };
 use greenlight_persist::AudioSource as PersistAudioSource;
 use std::path::Path;
@@ -628,16 +627,6 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 DISPLAY_ROW_NIGHT_TRIM => {}
                 _ => {}
             },
-            KodoAction::SettingChanged {
-                cat_idx: CAT_SYSTEM,
-                row_idx: SYSTEM_ROW_REVERSE_GUIDES,
-                value,
-            } => {
-                let on = value != 0;
-                self.persist_settings_immediate(move |s| {
-                    s.display.reverse_guides = on;
-                });
-            }
             KodoAction::SettingChanged {
                 cat_idx: CAT_CARPLAY,
                 row_idx: CARPLAY_ROW_COMMANDER_HOME,

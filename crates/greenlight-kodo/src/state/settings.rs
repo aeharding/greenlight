@@ -7,9 +7,8 @@ use super::data::{
     vehicle_setting_key_slot, AUDIO_EQ_UI_ORDER, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP,
     CARPLAY_ROW_AUTO_LAUNCH, CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW,
     CARPLAY_STANDBY_PALETTE, CAT_AUDIO, CAT_CARPLAY, CAT_SYSTEM, HOME_ITEMS, KodoVehicleState,
-    SETTINGS_CATS, SYSTEM_ROW_CLEAR_PAIRINGS, SYSTEM_ROW_REBOOT_STOCK, SYSTEM_ROW_REVERSE_GUIDES,
-    SettingCategoryId, SettingRowId, StackStr, TonePalette, USB_AUDIO_PALETTE,
-    VEHICLE_BCM_UI_ORDER,
+    SETTINGS_CATS, SYSTEM_ROW_CLEAR_PAIRINGS, SYSTEM_ROW_REBOOT_STOCK, SettingCategoryId,
+    SettingRowId, StackStr, TonePalette, USB_AUDIO_PALETTE, VEHICLE_BCM_UI_ORDER,
 };
 use super::{
     AudioSource, CarPlayLinkStatus, ConfirmKind, KodoAction, KodoEngine, KodoSettingValue,
@@ -250,20 +249,15 @@ impl KodoEngine {
     }
 
     /// Rebuild `Settings -> System` in exact capability-gated order (#31, #55) with zero heap alloc:
-    /// 1. Reverse Guides (Toggle)
-    /// 2. [if verified Ed25519 USB Key] Update Greenlight (`vX.Y · USB ›`) / Reinstall from USB (`›`)
-    /// 3. Reboot to Stock Mazda (`›`) — one-shot only
-    /// 4. Clear Pairings (`›`)
-    /// 5. [if internal Direct-IBC install] Uninstall Greenlight (`›` or 0.46 alpha `Park Required`)
-    /// 6. [if VBS_AM verified] Amplifier (Info)
-    /// 7. Storage (Info)
-    /// 8. Greenlight OS (Info)
-    /// 9. MCU / VIP Link (Info)
+    /// 1. [if verified Ed25519 USB Key] Update Greenlight (`vX.Y · USB ›`) / Reinstall from USB (`›`)
+    /// 2. Reboot to Stock Mazda (`›`) — one-shot only
+    /// 3. Clear Pairings (`›`)
+    /// 4. [if internal Direct-IBC install] Uninstall Greenlight (`›` or 0.46 alpha `Park Required`)
+    /// 5. [if VBS_AM verified] Amplifier (Info)
+    /// 6. Storage (Info)
+    /// 7. Greenlight OS (Info)
+    /// 8. MCU / VIP Link (Info)
     pub(super) fn rebuild_system_settings_rows_inner(&mut self) {
-        let rev_guides_row = self
-            .find_setting_row(SettingRowId::SystemReverseGuides)
-            .copied()
-            .unwrap_or(SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_REVERSE_GUIDES]);
         let reboot_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_REBOOT_STOCK];
         let clear_pairings_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_CLEAR_PAIRINGS];
         let Some(sys_idx) = self.category_index(SettingCategoryId::System) else {
@@ -271,7 +265,6 @@ impl KodoEngine {
         };
         let rows = &mut self.settings[sys_idx].rows;
         rows.clear();
-        rows.push(rev_guides_row);
 
         if let Some(usb) = self.lifecycle.usb_key {
             let (label, hint) = match usb.kind {
@@ -721,16 +714,6 @@ impl KodoEngine {
     pub(super) fn carplay_auto_launch_enabled(&self) -> bool {
         matches!(
             self.find_setting_row(SettingRowId::CarPlayAutoLaunch),
-            Some(SettingRow {
-                kind: SettingKind::Toggle { on: true },
-                ..
-            })
-        )
-    }
-
-    pub(super) fn reverse_guides_enabled(&self) -> bool {
-        matches!(
-            self.find_setting_row(SettingRowId::SystemReverseGuides),
             Some(SettingRow {
                 kind: SettingKind::Toggle { on: true },
                 ..

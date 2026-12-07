@@ -10,9 +10,8 @@ use greenlight_hal_mazda_gen1::audio::AudioHardware;
 use greenlight_hal_mazda_gen1::backlight::BacklightSink;
 use greenlight_kodo::state::{
     AudioSource, AudioStream as KodoAudioStream, CARPLAY_ROW_COMMANDER_HOME, CAT_CARPLAY,
-    CAT_DISPLAY, CAT_SYSTEM, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
-    DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
-    DISPLAY_ROW_WAKE_FOR_NAV, KodoEngine, KodoInput, SYSTEM_ROW_REVERSE_GUIDES,
+    CAT_DISPLAY, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION, DISPLAY_ROW_NIGHT_TRIM,
+    DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE, DISPLAY_ROW_WAKE_FOR_NAV, KodoEngine, KodoInput,
 };
 use greenlight_persist::{
     AudioSource as PersistAudioSource, AutoScreenOff, FavoritesAction, HomeButtonMode,
@@ -61,12 +60,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         );
         self.set_wake_for_nav_pref(settings.display.wake_for_nav_guidance, now_ms, engine);
 
-        // Reverse Guides, Time Format (12h/24h), Timezone
-        engine.set_setting_toggle_silent(
-            CAT_SYSTEM,
-            SYSTEM_ROW_REVERSE_GUIDES,
-            settings.display.reverse_guides,
-        );
+        // Time Format (12h/24h), Timezone
         engine.set_setting_cycle_silent(
             CAT_DISPLAY,
             DISPLAY_ROW_TIME_FORMAT,

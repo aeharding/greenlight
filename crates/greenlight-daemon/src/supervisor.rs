@@ -65,7 +65,7 @@ use greenlight_kodo::hal_bridge::kodo_action_to_hal_commands;
 use greenlight_kodo::state::{
     AudioSource, KodoAction, KodoEngine, KodoInput, MapOrientation, Screen, SettingCategoryId,
     SystemLifecycleUiState, TouchEventKind, CAT_DISPLAY, DISPLAY_ROW_TIME_FORMAT,
-    DISPLAY_ROW_TIMEZONE, SYSTEM_ROW_REVERSE_GUIDES,
+    DISPLAY_ROW_TIMEZONE,
 };
 use greenlight_persist::{
     Boot1Policy, Boot1Store, DEFAULT_BOOT1_DEVICE, IlluminationMode, UserSettings,
@@ -234,13 +234,6 @@ fn prepare_boot_engine(
     prewake_init_acc_on: bool,
 ) -> KodoEngine {
     let mut engine = KodoEngine::new_live();
-    if let Some(sys_cat) = engine.category_index(SettingCategoryId::System) {
-        engine.set_setting_toggle_silent(
-            sys_cat,
-            SYSTEM_ROW_REVERSE_GUIDES,
-            preview.display.reverse_guides,
-        );
-    }
     if let Some(disp_cat) = engine.category_index(SettingCategoryId::Display) {
         engine.set_setting_cycle_silent(
             disp_cat,

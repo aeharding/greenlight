@@ -1023,7 +1023,7 @@ impl KodoRenderer {
             match rev_mode {
                 ReverseVisualMode::LiveVideo { alpha } => {
                     // Crisp 150 ms ease-out fade-in using a single zero-shader obsidian veil
-                    // beneath the silk guides (0 extra geometry once settled at alpha >= 0.999!).
+                    // over the OEM CVBS feed (0 extra geometry once settled at alpha >= 0.999!).
                     if alpha < 0.999 {
                         let veil_a = (1.0 - alpha).clamp(0.0, 1.0);
                         self.ribbons.push_gradient_rect(
@@ -1035,21 +1035,13 @@ impl KodoRenderer {
                             [0.0, 0.0, 0.0, veil_a],
                         );
                     }
-                    if f.reverse_guides_on {
-                        let eff_steer = if f.has_live_steering { f.steer_deg } else { 0.0 };
-                        self.ribbons.push_reverse_silk_guides(eff_steer);
-                    }
                 }
                 ReverseVisualMode::WarmingUpBlack => {
-                    // OEM camera power-up (<= 1.5 s): pure #000000 obsidian + calm silk guides & 'R'
-                    // badge; suppress the harsh "Camera Signal Unavailable" banner while locking!
-                    if f.reverse_guides_on {
-                        let eff_steer = if f.has_live_steering { f.steer_deg } else { 0.0 };
-                        self.ribbons.push_reverse_silk_guides(eff_steer);
-                    }
+                    // OEM camera power-up (<= 1.5 s): pure #000000 obsidian;
+                    // suppress the harsh "Camera Signal Unavailable" banner while locking!
                 }
                 ReverseVisualMode::SignalUnavailable => {
-                    // Degraded FMVSS 111 state: NO video lock -> pure black, ZERO guides, calm direct warning!
+                    // Degraded FMVSS 111 state: NO video lock -> pure black, calm direct warning!
                     self.text.push_text(
                         "Camera Signal Unavailable",
                         400.0,
@@ -1071,27 +1063,6 @@ impl KodoRenderer {
                 }
             }
 
-            // Minimal top-left gear readout: hide "· 0°" completely unless CAN steering is live (#29)
-            self.str_buf.clear();
-            if f.has_live_steering {
-                let deg = f.steer_deg.round() as i32;
-                let _ = if deg > 0 {
-                    write!(self.str_buf, "R  ·  +{deg}°")
-                } else {
-                    write!(self.str_buf, "R  ·  {deg}°")
-                };
-            } else {
-                let _ = write!(self.str_buf, "R");
-            }
-            self.text.push_text(
-                self.str_buf.as_str(),
-                28.0,
-                34.0,
-                FontWeight::Medium,
-                20.0,
-                TextAlign::Left,
-                [1.0, 1.0, 1.0, 0.88],
-            );
             self.flush_ribbons(&ORTHO_800X480, false);
             self.flush_text(&ORTHO_800X480, false);
 

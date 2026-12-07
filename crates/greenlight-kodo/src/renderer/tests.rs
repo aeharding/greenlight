@@ -431,7 +431,7 @@ fn issue_55_tn_lvds_inhibited_settings_row_avoids_double_dimming() {
 
 #[test]
 fn drive3_reverse_renderer_fade_scrim_and_warmup_suppression() {
-    // 1. Warm-up grace (<= 1.5 s): pure obsidian + guides/badge, NO "Camera Signal Unavailable" banner!
+    // 1. Warm-up grace (<= 1.5 s): pure obsidian, NO "Camera Signal Unavailable" banner!
     let warmup_f = KodoFrameState {
         rev_w: 1.0,
         camera_signal_live: false,
@@ -487,7 +487,7 @@ fn drive3_reverse_renderer_fade_scrim_and_warmup_suppression() {
         ReverseVisualMode::LiveVideo { alpha: 1.0 }
     );
 
-    // 5. Fail-safe unavailable (> 1.5 s timeout or capture absent): pure black + error banner, zero guides
+    // 5. Fail-safe unavailable (> 1.5 s timeout or capture absent): pure black + calm direct warning
     let unavail = KodoFrameState {
         rev_w: 1.0,
         camera_signal_live: false,
@@ -1571,4 +1571,107 @@ fn drive5_upload_reverse_rgb565_720x480_ping_pong_and_bounds() {
     renderer.upload_reverse_bgra_words(&bgra_800);
     assert_eq!(mock_gl::LAST_UNPACK_ALIGN.load(Ordering::SeqCst), 4);
     assert_eq!(mock_gl::LAST_TEX_W.load(Ordering::SeqCst), SCREEN_W as usize);
+}
+
+#[test]
+fn drive5_reverse_is_unobstructed_camera_feed_preserving_fade_and_failsafe() {
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let mut engine = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // 1. WarmingUpBlack (<= 1.5 s): pure obsidian — ZERO ribbons, ZERO text (no guidelines, no 'R' badge, no banner).
+    engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: false,
+            warming_up: true,
+        },
+        now,
+    );
+    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    let warmup_stats = renderer.last_stats();
+    assert_eq!(
+        warmup_stats.ribbon_verts, 0,
+        "WarmingUpBlack must draw ZERO parking guideline ribbons"
+    );
+    assert_eq!(
+        warmup_stats.text_verts, 0,
+        "WarmingUpBlack must render ZERO overlay text (no 'R' badge or unavailable banner)"
+    );
+
+    // 2. LiveVideo mid-fade (0 < alpha < 0.999): ONLY the 6-vert 150 ms obsidian fade-in veil, ZERO text!
+    engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        now,
+    );
+    for _ in 0..3 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    assert!(
+        engine.frame().reverse_video_alpha > 0.1 && engine.frame().reverse_video_alpha < 0.99,
+        "expected mid-fade alpha, got {}",
+        engine.frame().reverse_video_alpha
+    );
+    renderer.render_frame(&engine, 0);
+    let mid_fade_stats = renderer.last_stats();
+    assert_eq!(
+        mid_fade_stats.ribbon_verts, 6,
+        "LiveVideo mid-fade must draw ONLY the 6-vert obsidian veil (zero parking guidelines)"
+    );
+    assert_eq!(mid_fade_stats.text_verts, 0);
+
+    // 3. Settled LiveVideo (alpha >= 0.999, even with live CAN steering!): pure full-bleed camera feed (0 ribbons, 0 text)!
+    engine.handle_input(KodoInput::SteeringAngleDeg(14.0), now);
+    for _ in 0..15 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    assert!(engine.frame().reverse_video_alpha >= 0.999);
+    renderer.render_frame(&engine, 0);
+    let settled_stats = renderer.last_stats();
+    assert_eq!(
+        settled_stats.ribbon_verts, 0,
+        "settled LiveVideo must emit ZERO ribbon vertices (OEM camera provides calibrated guidelines)"
+    );
+    assert_eq!(
+        settled_stats.text_verts, 0,
+        "settled LiveVideo must emit ZERO text vertices (no 'R' badge)"
+    );
+    assert_eq!(
+        settled_stats.draw_calls, 1,
+        "settled LiveVideo must be a single full-bleed camera composite draw call"
+    );
+
+    // 4. SignalUnavailable (> 1.5 s timeout / signal loss): ZERO ribbons + FMVSS 111 unavailable banner!
+    engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: false,
+            warming_up: false,
+        },
+        now,
+    );
+    now += dt as f64;
+    engine.step(dt, now);
+    assert!(engine.frame().reverse_signal_unavailable);
+    renderer.render_frame(&engine, 0);
+    let unavail_stats = renderer.last_stats();
+    assert_eq!(unavail_stats.ribbon_verts, 0);
+    assert!(
+        unavail_stats.text_verts > 100,
+        "SignalUnavailable must render full FMVSS 111 'Camera Signal Unavailable / Check surroundings directly' notice"
+    );
 }

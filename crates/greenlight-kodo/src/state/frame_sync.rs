@@ -61,7 +61,6 @@ impl KodoEngine {
         self.frame.prev_screen = self.prev_screen;
         self.frame.rev_w = self.springs.rev_w.v;
         self.frame.effective_day_mode = self.effective_day_mode();
-        self.frame.reverse_guides_on = self.reverse_guides_enabled();
         self.frame.has_live_steering = self.has_live_steering;
         let warmup_active = is_rev
             && !self.camera_signal_live

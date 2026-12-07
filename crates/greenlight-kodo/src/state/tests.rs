@@ -75,7 +75,7 @@ fn data_tables_and_helpers_match_spec() {
     assert_eq!(eng.settings_cats()[CAT_CARPLAY].name, "CarPlay");
     assert_eq!(eng.settings_cats()[CAT_CARPLAY].rows.len(), 5); // 3 fixed + 1 default paired + Status
     assert_eq!(eng.settings_cats()[CAT_SYSTEM].name, "System");
-    assert_eq!(eng.settings_cats()[CAT_SYSTEM].rows.len(), 6);
+    assert_eq!(eng.settings_cats()[CAT_SYSTEM].rows.len(), 5);
 
     // Dynamic N-category Horizon Ridge spacing (#29: N=4 -> 130,310,490,670; N=5 -> 88,244,400,556,712)
     assert!((settings_cat_x(0, 4) - 130.0).abs() < 1e-4);
@@ -1521,8 +1521,7 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
         eng.handle_input(KodoInput::CommanderRotate(1), 2.05);
     }
     assert_eq!(eng.frame().set_cat_idx, CAT_SYSTEM);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.10); // Rail -> Pane (row 0 = Reverse Guides)
-    eng.handle_input(KodoInput::CommanderRotate(1), 2.15); // row 1 = Reboot to Stock Mazda
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.10); // Rail -> Pane (row 0 = Reboot to Stock Mazda)
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.20); // open confirm
 
     assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::RebootToStock));
@@ -1543,7 +1542,7 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
         .drain_actions()
         .any(|a| a == KodoAction::RequestRebootToStock));
 
-    // Row 2 = Clear Pairings: default focus Cancel, touch right half confirms ClearPairings
+    // Row 1 = Clear Pairings: default focus Cancel, touch right half confirms ClearPairings
     eng.handle_input(KodoInput::CommanderRotate(1), 2.45);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.50);
     assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::ClearPairings));
@@ -2593,7 +2592,6 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     assert_eq!(
         sd_ids,
         vec![
-            SettingRowId::SystemReverseGuides,
             SettingRowId::SystemRebootStock,
             SettingRowId::SystemClearPairings,
             SettingRowId::SystemStorage,
@@ -2603,7 +2601,7 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     );
     assert!(eng.find_setting_row(SettingRowId::SystemUninstall).is_none());
 
-    // 2. Direct-IBC + verified Update USB Key + Bose VBS_AM verified -> exact 9-row capability order!
+    // 2. Direct-IBC + verified Update USB Key + Bose VBS_AM verified -> exact 8-row capability order!
     let mut veh = KodoVehicleState {
         bose_amp_present: true,
         ..KodoVehicleState::default()
@@ -2627,7 +2625,6 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     assert_eq!(
         ids,
         vec![
-            SettingRowId::SystemReverseGuides,
             SettingRowId::SystemUsbKey,
             SettingRowId::SystemRebootStock,
             SettingRowId::SystemClearPairings,
@@ -2638,12 +2635,12 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
             SettingRowId::SystemVipLink,
         ]
     );
-    assert_eq!(rows[1].label_str(), "Update Greenlight");
+    assert_eq!(rows[0].label_str(), "Update Greenlight");
     assert!(matches!(
-        rows[1].kind,
+        rows[0].kind,
         SettingKind::Action { hint, .. } if hint.as_str() == "v2.1 · USB  ›"
     ));
-    assert_eq!(rows[4].label_str(), "Uninstall Greenlight");
+    assert_eq!(rows[3].label_str(), "Uninstall Greenlight");
     assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemUninstall), None);
     assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemUsbKey), None);
 
@@ -2680,16 +2677,16 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         Some("Park Required")
     );
 
-    // Push Uninstall row while moving -> ZERO confirm overlay + "Shift to Park to Uninstall"
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08); // Rail -> Pane row 0
-    for _ in 0..4 {
+    // Push Uninstall row while moving (row 3: UsbKey, Reboot, Clear, Uninstall) -> ZERO confirm overlay
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08); // Rail -> Pane row 0 (UsbKey)
+    for _ in 0..3 {
         eng.handle_input(KodoInput::CommanderRotate(1), t + 0.09);
     }
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(eng.frame().status_notice.as_str(), "Shift to Park to Uninstall");
 
-    // Push USB Update row while moving -> ZERO confirm overlay + "Shift to Park to Update"
+    // Push USB Update row while moving (back to row 0) -> ZERO confirm overlay + "Shift to Park to Update"
     for _ in 0..3 {
         eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.11);
     }
@@ -2771,9 +2768,9 @@ fn issue_55_four_layer_2s_hold_to_uninstall_commander_and_touch_parity() {
     eng.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::System), t);
     t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
 
-    // Navigate to Uninstall Greenlight (row 3 when no USB Key: RevGuides, Reboot, Clear, Uninstall)
+    // Navigate to Uninstall Greenlight (row 2 when no USB Key: Reboot, Clear, Uninstall)
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
-    for _ in 0..3 {
+    for _ in 0..2 {
         eng.handle_input(KodoInput::CommanderRotate(1), t);
     }
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
@@ -3255,9 +3252,8 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
         eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
         Some("Park Required")
     );
-    // Navigate to Reboot to Stock Mazda (row 1 when no USB Key) & push while moving -> ZERO overlay!
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02); // Rail -> Pane row 0
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.03); // row 1 = Reboot to Stock Mazda
+    // Navigate to Reboot to Stock Mazda (row 0 when no USB Key) & push while moving -> ZERO overlay!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02); // Rail -> Pane row 0 (Reboot to Stock Mazda)
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(eng.frame().status_notice.as_str(), "Shift to Park to Reboot");

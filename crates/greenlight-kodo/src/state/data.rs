@@ -281,7 +281,6 @@ pub enum SettingRowId {
     CarPlayPairedDevice(usize),
     CarPlayStatus,
     // System (core v1.0 + capability-gated USB Key, Uninstall & Amplifier rows, #31/#55)
-    SystemReverseGuides,
     SystemUsbKey,
     SystemRebootStock,
     SystemClearPairings,
@@ -308,7 +307,6 @@ impl SettingRowId {
             (CAT_CARPLAY, CARPLAY_ROW_AUTO_LAUNCH) => Some(Self::CarPlayAutoLaunch),
             (CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME) => Some(Self::CarPlayCommanderHome),
             (CAT_CARPLAY, CARPLAY_ROW_PAIR_NEW) => Some(Self::CarPlayPairNew),
-            (CAT_SYSTEM, SYSTEM_ROW_REVERSE_GUIDES) => Some(Self::SystemReverseGuides),
             (CAT_SYSTEM, SYSTEM_ROW_REBOOT_STOCK) => Some(Self::SystemRebootStock),
             (CAT_SYSTEM, SYSTEM_ROW_CLEAR_PAIRINGS) => Some(Self::SystemClearPairings),
             (CAT_SYSTEM, SYSTEM_ROW_STORAGE) => Some(Self::SystemStorage),
@@ -334,7 +332,6 @@ impl SettingRowId {
             Self::CarPlayAutoLaunch => Some((CAT_CARPLAY, CARPLAY_ROW_AUTO_LAUNCH)),
             Self::CarPlayCommanderHome => Some((CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME)),
             Self::CarPlayPairNew => Some((CAT_CARPLAY, CARPLAY_ROW_PAIR_NEW)),
-            Self::SystemReverseGuides => Some((CAT_SYSTEM, SYSTEM_ROW_REVERSE_GUIDES)),
             Self::SystemRebootStock => Some((CAT_SYSTEM, SYSTEM_ROW_REBOOT_STOCK)),
             Self::SystemClearPairings => Some((CAT_SYSTEM, SYSTEM_ROW_CLEAR_PAIRINGS)),
             Self::SystemStorage => Some((CAT_SYSTEM, SYSTEM_ROW_STORAGE)),
@@ -712,12 +709,11 @@ pub const CARPLAY_ROW_PAIR_NEW: usize = 2;
 pub const CARPLAY_PAIRED_START: usize = 3;
 
 /// System category row indices (`CAT_SYSTEM = 3`).
-pub const SYSTEM_ROW_REVERSE_GUIDES: usize = 0;
-pub const SYSTEM_ROW_REBOOT_STOCK: usize = 1;
-pub const SYSTEM_ROW_CLEAR_PAIRINGS: usize = 2;
-pub const SYSTEM_ROW_STORAGE: usize = 3;
-pub const SYSTEM_ROW_OS_VERSION: usize = 4;
-pub const SYSTEM_ROW_VIP_LINK: usize = 5;
+pub const SYSTEM_ROW_REBOOT_STOCK: usize = 0;
+pub const SYSTEM_ROW_CLEAR_PAIRINGS: usize = 1;
+pub const SYSTEM_ROW_STORAGE: usize = 2;
+pub const SYSTEM_ROW_OS_VERSION: usize = 3;
+pub const SYSTEM_ROW_VIP_LINK: usize = 4;
 
 const AUDIO_ROWS: &[SettingRow] = &[
     SettingRow {
@@ -827,11 +823,6 @@ const CARPLAY_ROWS: &[SettingRow] = &[
 ];
 
 const SYSTEM_ROWS: &[SettingRow] = &[
-    SettingRow {
-        id: SettingRowId::SystemReverseGuides,
-        label: RowText::Static("Reverse Guides"),
-        kind: SettingKind::Toggle { on: true },
-    },
     SettingRow {
         id: SettingRowId::SystemRebootStock,
         label: RowText::Static("Reboot to Stock Mazda"),

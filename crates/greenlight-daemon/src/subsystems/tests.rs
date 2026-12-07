@@ -14,9 +14,9 @@ use greenlight_hal_mazda_gen1::backlight::{
 use greenlight_hal_mazda_gen1::vip::MSG_MIC_PWR_EN;
 use greenlight_kodo::state::{
     AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP, CARPLAY_ROW_COMMANDER_HOME, CAT_AUDIO,
-    CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
+    CAT_CARPLAY, CAT_DISPLAY, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
     DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
-    DISPLAY_ROW_WAKE_FOR_NAV, KodoAction, SYSTEM_ROW_REVERSE_GUIDES, Screen,
+    DISPLAY_ROW_WAKE_FOR_NAV, KodoAction, Screen,
 };
 use std::path::Path;
 
@@ -1578,7 +1578,7 @@ fn issue27_full_settings_hydration_debounced_volume_presets_pairings_and_in_memo
             &mut engine,
             0.04,
         );
-        // Commander Home = Short Home (2), Reverse Guides = false, Time Format = 24h, Timezone = LA
+        // Commander Home = Short Home (2), Time Format = 24h, Timezone = LA
         subsys.on_kodo_action(
             KodoAction::SettingChanged {
                 cat_idx: CAT_CARPLAY,
@@ -1588,16 +1588,6 @@ fn issue27_full_settings_hydration_debounced_volume_presets_pairings_and_in_memo
             50,
             &mut engine,
             0.05,
-        );
-        subsys.on_kodo_action(
-            KodoAction::SettingChanged {
-                cat_idx: CAT_SYSTEM,
-                row_idx: SYSTEM_ROW_REVERSE_GUIDES,
-                value: 0,
-            },
-            60,
-            &mut engine,
-            0.06,
         );
         subsys.on_kodo_action(
             KodoAction::SettingChanged {
@@ -1646,7 +1636,6 @@ fn issue27_full_settings_hydration_debounced_volume_presets_pairings_and_in_memo
         assert_eq!(loaded.display.illumination_mode, IlluminationMode::Night);
         assert_eq!(loaded.display.auto_screen_off, AutoScreenOff::Sec30);
         assert!(!loaded.display.wake_for_nav_guidance);
-        assert!(!loaded.display.reverse_guides);
         assert!(loaded.display.time_format_24h);
         assert_eq!(loaded.display.timezone, "America/Los_Angeles");
         assert_eq!(loaded.tuner.last_freq_khz, 93_100);
@@ -1659,7 +1648,6 @@ fn issue27_full_settings_hydration_debounced_volume_presets_pairings_and_in_memo
 
         // Verify KodoEngine + DaemonSubsystems reflect EVERY hydrated setting!
         assert_eq!(subsys2.timezone(), "America/Los_Angeles");
-        assert!(!engine2.frame().reverse_guides_on);
         assert!(engine2.frame().is_24h);
         assert!((engine2.frame().tuned_freq - 93.1).abs() < 0.01);
         assert_eq!(subsys2.tuner.freq_khz(), 93_100);
