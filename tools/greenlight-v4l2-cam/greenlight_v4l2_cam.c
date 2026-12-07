@@ -262,20 +262,37 @@ static int set_v4l2_ctrl(int fd, uint32_t id, int32_t value, const char *name) {
     return 0;
 }
 
-static int drain_fim_events(int fd) {
-    int saw_fim = 0;
+static int v4l2_poll_pri_ready(void *ctx) {
+    int fd = *(const int *)ctx;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLPRI;
+    pfd.revents = 0;
+    int pr;
+    do {
+        pr = poll(&pfd, 1, 0);
+    } while (pr < 0 && errno == EINTR);
+    return (pr > 0 && (pfd.revents & POLLPRI) != 0) ? 1 : 0;
+}
+
+static int v4l2_dqevent_once(void *ctx, uint32_t *out_type, uint32_t *out_pending) {
+    int fd = *(const int *)ctx;
     struct v4l2_event ev;
     memset(&ev, 0, sizeof(ev));
-    while (xioctl(fd, VIDIOC_DQEVENT, &ev) == 0) {
-        if (ev.type == GL_V4L2_EVENT_IMX_FIM_ERR) {
-            saw_fim = 1;
+    if (xioctl(fd, VIDIOC_DQEVENT, &ev) < 0) {
+        if (errno == ENOENT || errno == EAGAIN || errno == EWOULDBLOCK) {
+            return -1;
         }
-        if (ev.pending == 0) {
-            break;
-        }
-        memset(&ev, 0, sizeof(ev));
+        return -1;
     }
-    return saw_fim;
+    *out_type = ev.type;
+    *out_pending = ev.pending;
+    return 0;
+}
+
+static int drain_fim_events(int fd) {
+    return cam_drain_events_nonblocking(
+        v4l2_poll_pri_ready, v4l2_dqevent_once, &fd, GL_V4L2_EVENT_IMX_FIM_ERR);
 }
 
 /* Returns 1 if ADV7182 has live locked video (IN_LOCK=1 && FREE_RUN_ACT=0), 0 if unlocked/free-run, -1 on I2C err */
@@ -354,7 +371,7 @@ int main(int argc, char **argv) {
     ProjectionHeader *hdr = (ProjectionHeader *)shm;
     uint32_t *out_px = (uint32_t *)(shm + HDR_BYTES);
 
-    int fd = open(dev, O_RDWR);
+    int fd = open(dev, O_RDWR | O_NONBLOCK);
     if (fd < 0) {
         fprintf(stderr, "V4L2_CAM_ERR: open %s failed: %s\n", dev, strerror(errno));
         munmap(shm, SHM_BYTES);
@@ -595,7 +612,7 @@ int main(int argc, char **argv) {
         b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         b.memory = V4L2_MEMORY_MMAP;
         if (xioctl(fd, VIDIOC_DQBUF, &b) < 0) {
-            if (errno == EAGAIN) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
             fprintf(stderr, "V4L2_CAM_ERR: VIDIOC_DQBUF failed: %s\n", strerror(errno));

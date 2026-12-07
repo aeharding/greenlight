@@ -19,6 +19,37 @@
 
 #define FIM_RESYNC_COOLDOWN_MS      3000u
 #define MAX_FIM_RESYNCS_PER_REVERSE 2u
+#define CAM_FIM_DRAIN_MAX_EVENTS    64
+
+typedef int (*CamPollPriFn)(void *ctx);
+typedef int (*CamDqEventFn)(void *ctx, uint32_t *out_type, uint32_t *out_pending);
+
+/* Non-blocking, bounded V4L2 event drain:
+ * ALWAYS checks poll(POLLPRI, timeout=0) BEFORE invoking VIDIOC_DQEVENT so kernel
+ * v4l2_event_dequeue() can NEVER sleep/deadlock on an empty queue, stops immediately
+ * on ENOENT/EAGAIN (dq_fn < 0) or pending == 0, and caps iterations at CAM_FIM_DRAIN_MAX_EVENTS. */
+static inline int cam_drain_events_nonblocking(
+    CamPollPriFn poll_pri_fn, CamDqEventFn dq_fn, void *ctx, uint32_t target_type)
+{
+    int saw_target = 0;
+    for (int i = 0; i < CAM_FIM_DRAIN_MAX_EVENTS; i++) {
+        if (!poll_pri_fn(ctx)) {
+            break;
+        }
+        uint32_t ev_type = 0;
+        uint32_t pending = 0;
+        if (dq_fn(ctx, &ev_type, &pending) < 0) {
+            break;
+        }
+        if (ev_type == target_type) {
+            saw_target = 1;
+        }
+        if (pending == 0u) {
+            break;
+        }
+    }
+    return saw_target;
+}
 
 typedef struct {
     int prev_demand;

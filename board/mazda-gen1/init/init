@@ -88,13 +88,13 @@ launch_dbus() {
 # Idempotent ALSA unmute + backup camera pipeline (runs async, NEVER blocks Wi-Fi/CarPlay!).
 launch_alsa_and_camera() {
     if [ -e /dev/snd/controlC0 ] && [ -x /usr/bin/amixer ] && mkdir /run/greenlight/alsa.lock 2>/dev/null; then
-        /usr/bin/amixer -c 0 sset "PCM" 127 unmute >/dev/null 2>&1 || true
-        /usr/bin/amixer -c 0 sset "Left DAC Mux" "DAC_L1" >/dev/null 2>&1 || true
-        /usr/bin/amixer -c 0 sset "Right DAC Mux" "DAC_R1" >/dev/null 2>&1 || true
-        /usr/bin/amixer -c 0 sset "Left Line Mixer DACL1" on >/dev/null 2>&1 || true
-        /usr/bin/amixer -c 0 sset "Right Line Mixer DACR1" on >/dev/null 2>&1 || true
-        /usr/bin/amixer -c 0 sset "Line DAC" 118 unmute >/dev/null 2>&1 || true
-        /usr/bin/amixer -c 0 sset "Line" 127 unmute >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 sset "PCM" 127 >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 sset "Left DAC Mux" "DAC_L1" >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 sset "Right DAC Mux" "DAC_R1" >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 sset "Left Line Mixer DACL1" on >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 sset "Right Line Mixer DACR1" on >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 sset "Line DAC" 118 unmute >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 sset "Line" 4 unmute >/dev/null 2>&1 || true
     fi
 
     if [ -x /usr/bin/media-ctl ] && [ -x /usr/bin/greenlight-v4l2-cam ] && [ -c /dev/video7 ] \

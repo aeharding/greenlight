@@ -1,10 +1,49 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Host unit tests for backup camera FIM / IN_LOCK resync state machine (Drive #3/#4). */
+/* Host unit tests for backup camera FIM / IN_LOCK resync state machine & non-blocking event drain (Drive #3/#4). */
 
 #include "cam_resync_policy.h"
 
 #include <assert.h>
 #include <stdio.h>
+
+typedef struct {
+    int pri_ready;
+    int poll_calls;
+    int dq_calls;
+    int storm_mode;
+    int return_eagain;
+    int queue_idx;
+    int queue_len;
+    uint32_t types[4];
+} MockDrainCtx;
+
+static int mock_poll_pri(void *ctx_ptr) {
+    MockDrainCtx *c = (MockDrainCtx *)ctx_ptr;
+    c->poll_calls++;
+    if (c->storm_mode) {
+        return 1;
+    }
+    return c->pri_ready && (c->queue_idx < c->queue_len || c->return_eagain);
+}
+
+static int mock_dqevent(void *ctx_ptr, uint32_t *out_type, uint32_t *out_pending) {
+    MockDrainCtx *c = (MockDrainCtx *)ctx_ptr;
+    c->dq_calls++;
+    if (c->return_eagain) {
+        return -1;
+    }
+    if (c->storm_mode) {
+        *out_type = 0x08000001u;
+        *out_pending = 1u;
+        return 0;
+    }
+    if (c->queue_idx >= c->queue_len) {
+        return -1;
+    }
+    *out_type = c->types[c->queue_idx++];
+    *out_pending = (uint32_t)(c->queue_len - c->queue_idx);
+    return 0;
+}
 
 int main(void) {
     CamResyncState st;
@@ -72,6 +111,35 @@ int main(void) {
     assert(cam_resync_should_fim(&st, 1, 0, -1, 4000) == 1);
     cam_resync_record_fim(&st, 4000);
     assert(cam_resync_should_fim(&st, 1, 0, -1, 9000) == 0); /* capped */
+
+    /* 9. Drive #4 bench P0 catch: drain MUST poll POLLPRI first (0 dqevent calls when queue empty ->
+     *    never blocks in kernel v4l2_event_dequeue!), handle EAGAIN/ENOENT, drain mixed queues,
+     *    and bound runaway storms to CAM_FIM_DRAIN_MAX_EVENTS (64)! */
+    {
+        MockDrainCtx empty = {0};
+        assert(cam_drain_events_nonblocking(mock_poll_pri, mock_dqevent, &empty, 0x08000001u) == 0);
+        assert(empty.poll_calls == 1);
+        assert(empty.dq_calls == 0); /* MUST NOT call VIDIOC_DQEVENT when POLLPRI not ready! */
+
+        MockDrainCtx eagain = {0};
+        eagain.pri_ready = 1;
+        eagain.return_eagain = 1;
+        assert(cam_drain_events_nonblocking(mock_poll_pri, mock_dqevent, &eagain, 0x08000001u) == 0);
+        assert(eagain.dq_calls == 1);
+
+        MockDrainCtx mixed = {0};
+        mixed.pri_ready = 1;
+        mixed.queue_len = 2;
+        mixed.types[0] = 0x12345678u;
+        mixed.types[1] = 0x08000001u;
+        assert(cam_drain_events_nonblocking(mock_poll_pri, mock_dqevent, &mixed, 0x08000001u) == 1);
+        assert(mixed.dq_calls == 2);
+
+        MockDrainCtx storm = {0};
+        storm.storm_mode = 1;
+        assert(cam_drain_events_nonblocking(mock_poll_pri, mock_dqevent, &storm, 0x08000001u) == 1);
+        assert(storm.dq_calls == CAM_FIM_DRAIN_MAX_EVENTS);
+    }
 
     printf("test_cam_resync_policy: ALL PASS\n");
     return 0;

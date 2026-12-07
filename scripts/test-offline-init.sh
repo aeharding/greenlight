@@ -1693,6 +1693,24 @@ else
     fail "Drive #4: build-cmu-image.sh missing usr/bin/arecord -> aplay symlink or fail-closed STAGE gate"
 fi
 
+if grep -Fq 'open(dev, O_RDWR | O_NONBLOCK)' "$CAM_SRC" \
+    && grep -Fq 'cam_drain_events_nonblocking' "$CAM_SRC" \
+    && grep -Fq 'poll(&pfd, 1, 0)' "$CAM_SRC" \
+    && grep -Fq 'POLLPRI' "$CAM_SRC"; then
+    pass "Drive #4 benchfix: greenlight_v4l2_cam.c opens /dev/video7 O_NONBLOCK & guards VIDIOC_DQEVENT behind non-blocking poll(POLLPRI, 0)"
+else
+    fail "Drive #4 benchfix: greenlight_v4l2_cam.c missing O_NONBLOCK open or non-blocking poll(POLLPRI, 0) guard in drain_fim_events"
+fi
+
+if grep -Fq '/usr/bin/amixer -D hw:0 sset "PCM" 127' "${INIT_DIR}/init" \
+    && grep -Fq '/usr/bin/amixer -D hw:0 sset "Line" 4 unmute' "${INIT_DIR}/init" \
+    && ! grep -Fq 'sset "Line" 127' "${INIT_DIR}/init" \
+    && ! grep -Fq 'sset "PCM" 127 unmute' "${INIT_DIR}/init"; then
+    pass "Drive #4 benchfix: /init configures TLV320 via -D hw:0 with PCM 127 (no invalid unmute) & Stock Line 4 (+4 dB, never Line 127)"
+else
+    fail "Drive #4 benchfix: /init still uses -c 0 / PCM unmute / Line 127 (+9 dB) instead of -D hw:0 PCM 127 + Line 4 unmute"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then
