@@ -538,6 +538,83 @@ else
       fi
     fi
   fi
+
+  # Audit PID-1 Stock-3.0.35 flash-helper (when present, or mandatory under --fastboot-emmc-boot1):
+  # MUST NEVER touch SPI-NOR (spidev0.0 / ecspi1 / mtd*); only VIP MCU spidev1.0 (ecspi2) is allowed!
+  PID1_HELPER="${ROOT_DIR}/tools/option-a2-ffx00/src/pid1_helper.rs"
+  if [[ ${FASTBOOT_EMMC_BOOT1} -eq 1 && ! -f "${PID1_HELPER}" ]]; then
+    fail "Missing mandatory Phase 2B PID-1 flash-helper: ${PID1_HELPER}"
+  elif [[ -f "${PID1_HELPER}" ]]; then
+    PID1_BAD="$(awk '
+      BEGIN {
+        in_bc = 0
+        test_attr_pending = 0
+        in_test_block = 0
+        test_brace_depth = 0
+      }
+      {
+        line = $0
+        out = ""
+        while (length(line) > 0) {
+          if (in_bc) {
+            idx = index(line, "*/")
+            if (idx == 0) { line = "" } else { line = substr(line, idx + 2); in_bc = 0 }
+          } else {
+            idx_lc = index(line, "//")
+            idx_bc = index(line, "/*")
+            if (idx_lc > 0 && (idx_bc == 0 || idx_lc < idx_bc)) {
+              out = out substr(line, 1, idx_lc - 1)
+              line = ""
+            } else if (idx_bc > 0) {
+              out = out substr(line, 1, idx_bc - 1)
+              line = substr(line, idx_bc + 2)
+              in_bc = 1
+            } else {
+              out = out line
+              line = ""
+            }
+          }
+        }
+        if (!in_test_block && match(out, /^[[:space:]]*#\[cfg\(test\)\]/)) {
+          test_attr_pending = 1
+          out = substr(out, RSTART + RLENGTH)
+        }
+        if (test_attr_pending || in_test_block) {
+          n = length(out)
+          in_q = 0
+          for (i = 1; i <= n; i++) {
+            ch = substr(out, i, 1)
+            if (in_q) {
+              if (ch == "\\" && i < n) { i++; continue }
+              if (ch == "\"") in_q = 0
+              continue
+            }
+            if (ch == "\"") { in_q = 1; continue }
+            if (test_attr_pending) {
+              if (ch == "{") { test_attr_pending = 0; in_test_block = 1; test_brace_depth = 1 }
+              else if (ch == ";") { test_attr_pending = 0 }
+            } else if (in_test_block) {
+              if (ch == "{") { test_brace_depth++ }
+              else if (ch == "}") { test_brace_depth--; if (test_brace_depth <= 0) { in_test_block = 0; test_brace_depth = 0 } }
+            }
+          }
+          next
+        }
+        low = tolower(out)
+        if (low ~ /(spidev0(\.[0-9]+)?|ecspi1|\/dev\/mtd|\/sys\/class\/mtd|(^|[^a-z0-9_])mtd([0-9]+|block)?([^a-z0-9_]|$))/) {
+          printf "%d:%s\n", NR, out
+        }
+      }
+    ' "${PID1_HELPER}")"
+    if [[ -n "${PID1_BAD}" ]]; then
+      while IFS= read -r bad_pid1; do
+        [[ -z "${bad_pid1}" ]] && continue
+        fail "Zero-Brick violation in tools/option-a2-ffx00/src/pid1_helper.rs:${bad_pid1%%:*} — forbidden SPI-NOR/MTD reference (only VIP /dev/spidev1.0 allowed!)"
+      done <<< "${PID1_BAD}"
+    else
+      pass "PID-1 flash-helper (pid1_helper.rs) references zero SPI-NOR spidev0.0 / ecspi1 / mtd paths (VIP spidev1.0 only)"
+    fi
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -952,11 +1029,12 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Strict Zero Hardcoded /dev/dri/card0 & Zero Layer-2 /dev/mem
+# 4. Strict Zero Hardcoded /dev/dri/card0, Zero Layer-2 /dev/mem & Zero RFC 8032 Test Keys
 # ---------------------------------------------------------------------------
-echo "[4/11] Strict DRM node discovery (zero /dev/dri/card0) & zero Layer-2 /dev/mem"
+echo "[4/11] Strict DRM node discovery (zero /dev/dri/card0), zero Layer-2 /dev/mem & zero RFC 8032 prod keys"
 CARD0_HITS=0
 DEVMEM_HITS=0
+RFC8032_HITS=0
 SRC_SCANNED=0
 
 SCAN_DIRS=("${ROOT_DIR}/crates")
@@ -964,7 +1042,7 @@ SCAN_DIRS=("${ROOT_DIR}/crates")
 
 SRC_LIST="$(find "${SCAN_DIRS[@]}" -type f \
   \( -name "*.rs" -o -name "*.c" -o -name "*.cpp" -o -name "*.h" \) \
-  ! -path "*/tests/*" ! -name "tests.rs" | sort)"
+  ! -path "*/tests/*" ! -name "tests.rs" ! -name "*_tests.rs" | sort)"
 
 if [[ -z "${SRC_LIST}" ]]; then
   fail "Fail-closed: 0 production source files found under ${ROOT_DIR}/crates"
@@ -1054,6 +1132,11 @@ else
         if (out ~ /"\/dev\/mem"/) {
           printf "DEVMEM:%d:%s\n", NR, out
         }
+        # Static ban on RFC 8032 §7.1 Test Vector #1..#3 hex seeds/pubkeys in production src/
+        low = tolower(out)
+        if (low ~ /(9d61b19deffd5a60|d75a980182b10ab7|4ccd089b28ff96da|3d4017c3e843895a|c5aa8df43f9f837b|fc51cd8e6218a1a3)/) {
+          printf "RFC8032:%d:%s\n", NR, out
+        }
       }
     ' "${src}")"
 
@@ -1084,6 +1167,12 @@ else
                 ;;
             esac
             ;;
+          RFC8032:*)
+            rest="${hit#RFC8032:}"
+            ln="${rest%%:*}"
+            fail "Forbidden RFC 8032 TV#1..#3 public test seed/pubkey hex in production source ${rel}:${ln}!"
+            RFC8032_HITS=$((RFC8032_HITS + 1))
+            ;;
         esac
       done <<< "${HITS}"
     fi
@@ -1097,6 +1186,9 @@ else
     fi
     if [[ ${DEVMEM_HITS} -eq 0 ]]; then
       pass "Zero /dev/mem accesses in Layer-2 crates and tools"
+    fi
+    if [[ ${RFC8032_HITS} -eq 0 ]]; then
+      pass "Zero RFC 8032 TV#1..#3 hex seeds/pubkeys across ${SRC_SCANNED} production source file(s)"
     fi
   fi
 fi
@@ -1312,7 +1404,7 @@ if [[ -d "${ROOT_DIR}/board/mazda-gen1/init" ]]; then
     [[ -n "${f}" ]] && TARGET_SH_FILES+=("${f}")
   done < <(find "${ROOT_DIR}/board/mazda-gen1/init" -maxdepth 1 -type f | sort)
 fi
-for sh_dir in "scripts/carrier-hook" "scripts/early-boot" "scripts/bootstrap"; do
+for sh_dir in "scripts/carrier-hook" "scripts/early-boot" "scripts/bootstrap" "scripts/usb-key"; do
   if [[ -d "${ROOT_DIR}/${sh_dir}" ]]; then
     TARGET_SH_DIRS_PRESENT=$((TARGET_SH_DIRS_PRESENT + 1))
     while IFS= read -r f; do
