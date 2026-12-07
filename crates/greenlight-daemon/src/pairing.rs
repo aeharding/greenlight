@@ -27,6 +27,18 @@ pub const MIN_VALID_UNIX_SECS: i64 = 1_577_836_800;
 pub const MAX_VALID_UNIX_SECS: i64 = 253_402_300_799;
 /// Default advertised Bluetooth adapter name for first-time pairing instructions.
 pub const DEFAULT_BT_ADAPTER_NAME: &str = "Mazda Greenlight";
+/// User-facing status notice emitted when `bluetoothctl` is absent from the system image.
+pub const BT_PAIRING_UNAVAILABLE_NOTICE: &str = "Bluetooth Pairing Unavailable";
+/// Interactive `bluetoothctl` startup sequence run before pairing/discovery commands so the
+/// WL1285Q adapter is always powered ON and named `Mazda Greenlight` before registering the agent.
+const BLUEZ_SESSION_INIT_CMDS: &[&str] = &[
+    "power on",
+    "system-alias \"Mazda Greenlight\"",
+    "agent DisplayYesNo",
+    "default-agent",
+    "show",
+    "devices Paired",
+];
 /// Default `GL_DATA` persistent root (exact match to `init:150` & `#27` `greenlight-persist`).
 pub const DEFAULT_GL_DATA_DIR: &str = "/mnt/data/greenlight-data";
 /// Maximum recursion depth for safe symlink-proof directory clearing (P1-2).
@@ -424,6 +436,11 @@ pub struct SspRequest {
 pub enum BtBackendEvent {
     AdapterName(String),
     PairedDevices(Vec<(String, String)>),
+    /// Emitted once after BlueZ + D-Bus come up at startup with the bonded device count so
+    /// zero-paired vehicles can auto-arm one bounded 120 s Discoverable+Pairable window.
+    BluezReady {
+        paired_count: usize,
+    },
     SspConfirmRequest {
         device_addr: String,
         device_name: String,
@@ -511,6 +528,7 @@ pub struct PairingController<B: BluetoothBackend> {
     active_ssp: Option<SspRequest>,
     fault_reason: Option<String>,
     last_pushed_remaining_s: i32,
+    startup_auto_pairing_checked: bool,
 }
 
 impl<B: BluetoothBackend> PairingController<B> {
@@ -525,6 +543,7 @@ impl<B: BluetoothBackend> PairingController<B> {
             active_ssp: None,
             fault_reason: None,
             last_pushed_remaining_s: -1,
+            startup_auto_pairing_checked: false,
         }
     }
 
@@ -559,6 +578,7 @@ impl<B: BluetoothBackend> PairingController<B> {
 
     /// Begin bounded 120 s Bluetooth Discoverable + Pairable window.
     pub fn start_pairing(&mut self, now_ms: u64, engine: &mut KodoEngine) {
+        self.startup_auto_pairing_checked = true;
         if self.carplay_live {
             // Preserve Issue #11 WL1285Q Wi-Fi coex whenever a live CarPlay session is active
             self.cancel_pairing(false, engine);
@@ -649,6 +669,7 @@ impl<B: BluetoothBackend> PairingController<B> {
 
     /// Wipe all paired iPhones from BlueZ + runtime + GL_DATA pairing list + Kodo UI.
     pub fn clear_all_pairings(&mut self, engine: &mut KodoEngine, now_s: f64) {
+        self.startup_auto_pairing_checked = true;
         self.cancel_pairing(false, engine);
         self.active_ssp = None;
         engine.handle_input(KodoInput::SspConfirmCleared, now_s);
@@ -777,6 +798,18 @@ impl<B: BluetoothBackend> PairingController<B> {
                     self.paired_devices = next;
                     self.sync_devices_to_kodo(engine);
                 }
+                BtBackendEvent::BluezReady { paired_count } => {
+                    if !self.startup_auto_pairing_checked {
+                        self.startup_auto_pairing_checked = true;
+                        if paired_count == 0
+                            && self.paired_devices.is_empty()
+                            && !self.carplay_live
+                            && self.discoverable_until_ms.is_none()
+                        {
+                            self.start_pairing(now_ms, engine);
+                        }
+                    }
+                }
                 BtBackendEvent::SspConfirmRequest {
                     device_addr,
                     device_name,
@@ -796,6 +829,13 @@ impl<B: BluetoothBackend> PairingController<B> {
                     engine.handle_input(KodoInput::SspConfirmCleared, now_s);
                 }
                 BtBackendEvent::Notice(msg) => {
+                    if msg == BT_PAIRING_UNAVAILABLE_NOTICE && self.discoverable_until_ms.is_some()
+                    {
+                        self.discoverable_until_ms = None;
+                        self.pairing_expired = false;
+                        self.last_pushed_remaining_s = -1;
+                        engine.set_pairing_state(false, 0.0, false, &self.bt_adapter_name);
+                    }
                     engine.set_status_notice(Some(&msg));
                 }
             }
@@ -1801,6 +1841,14 @@ pub mod linux_bluez {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum EnsureSessionOutcome {
+        AlreadyActive,
+        Spawned,
+        RetryLater,
+        BinaryMissing,
+    }
+
     fn run_bluez_worker(
         cmd_rx: Receiver<WorkerCmd>,
         ev_tx: SyncSender<BtBackendEvent>,
@@ -1811,6 +1859,14 @@ pub mod linux_bluez {
         const CONNECT_SESSION_GRACE: Duration = Duration::from_secs(15);
         const FS_SCAN_INTERVAL_INITIAL: Duration = Duration::from_secs(2);
         const FS_SCAN_INTERVAL_SETTLED: Duration = Duration::from_secs(10);
+        const BLUEZ_STARTUP_SETTLE: Duration = Duration::from_millis(1_200);
+        const BLUEZ_PERSIST_FALLBACK_WAIT: Duration = Duration::from_secs(8);
+
+        let worker_started = Instant::now();
+        let mut bluez_up_since: Option<Instant> = None;
+        let mut startup_ready_emitted = false;
+        let mut last_missing_bin_at: Option<Instant> = None;
+        let mut session_rearmed_on_controller = false;
 
         let mut session: Option<BluezSession> = None;
         let mut next_spawn_at = Instant::now();
@@ -1827,11 +1883,12 @@ pub mod linux_bluez {
         let mut last_emitted_alias: Option<String> = None;
         let mut next_fs_scan_at = Instant::now();
 
-        // Returns `true` if a fresh `bluetoothctl` PTY session was spawned on this call.
         let ensure_session = |session: &mut Option<BluezSession>,
                               next_spawn_at: &mut Instant,
-                              backoff_s: &mut u64|
-         -> bool {
+                              backoff_s: &mut u64,
+                              last_missing_bin_at: &mut Option<Instant>,
+                              session_rearmed_on_controller: &mut bool|
+         -> EnsureSessionOutcome {
             // Reap exited child immediately so we NEVER leak zombies (P0-2)
             if let Some(ref mut s) = *session {
                 match s.child.try_wait() {
@@ -1840,26 +1897,39 @@ pub mod linux_bluez {
                         *next_spawn_at = Instant::now() + Duration::from_secs(*backoff_s);
                         *backoff_s = (*backoff_s * 2).min(5);
                     }
-                    Ok(None) => return false,
+                    Ok(None) => return EnsureSessionOutcome::AlreadyActive,
                 }
             }
             if Instant::now() < *next_spawn_at {
-                return false;
+                return EnsureSessionOutcome::RetryLater;
             }
             let Some(bt_bin) = find_binary(&[
                 "/usr/bin/bluetoothctl",
                 "/bin/bluetoothctl",
                 "/usr/sbin/bluetoothctl",
             ]) else {
-                // T=0 boot race before GL_SYS_A overlay mounts: retry cleanly with backoff!
-                *next_spawn_at = Instant::now() + Duration::from_secs(*backoff_s);
-                *backoff_s = (*backoff_s * 2).min(5);
-                return false;
+                // Stop silent ENOENT spinning: emit an explicit diagnostic log + UI notice once per
+                // attempt (deduping the paired SetPairable + SetDiscoverable burst within 2 s).
+                let now_miss = Instant::now();
+                let should_report = last_missing_bin_at
+                    .is_none_or(|prev| now_miss.duration_since(prev) >= Duration::from_secs(2));
+                if should_report {
+                    *last_missing_bin_at = Some(now_miss);
+                    eprintln!(
+                        "GREENLIGHT_BLUEZ_BIN_MISSING: bluetoothctl not found in /usr/bin, /bin, or /usr/sbin"
+                    );
+                    let _ = ev_tx.try_send(BtBackendEvent::Notice(
+                        BT_PAIRING_UNAVAILABLE_NOTICE.to_string(),
+                    ));
+                }
+                *next_spawn_at = now_miss + Duration::from_secs(30);
+                return EnsureSessionOutcome::BinaryMissing;
             };
+            *last_missing_bin_at = None;
             if !dbus_system_bus_ready() {
                 *next_spawn_at = Instant::now() + Duration::from_secs(*backoff_s);
                 *backoff_s = (*backoff_s * 2).min(5);
-                return false;
+                return EnsureSessionOutcome::RetryLater;
             }
             match spawn_bluetoothctl_pty(&bt_bin) {
                 Ok((child, pty)) => {
@@ -1868,19 +1938,19 @@ pub mod linux_bluez {
                         pty,
                         scanner: PtyPromptScanner::new(),
                     };
-                    let _ = s.write_cmd("agent DisplayYesNo");
-                    let _ = s.write_cmd("default-agent");
-                    let _ = s.write_cmd("show");
-                    let _ = s.write_cmd("devices Paired");
+                    for init_cmd in BLUEZ_SESSION_INIT_CMDS {
+                        let _ = s.write_cmd(init_cmd);
+                    }
                     *session = Some(s);
                     *backoff_s = 1;
-                    true
+                    *session_rearmed_on_controller = false;
+                    EnsureSessionOutcome::Spawned
                 }
                 Err(e) => {
                     eprintln!("GREENLIGHT_BLUEZ_PTY_WARN: {e}");
                     *next_spawn_at = Instant::now() + Duration::from_secs(*backoff_s);
                     *backoff_s = (*backoff_s * 2).min(5);
-                    false
+                    EnsureSessionOutcome::RetryLater
                 }
             }
         };
@@ -1888,6 +1958,43 @@ pub mod linux_bluez {
         let mut raw_buf = [0u8; 512];
         loop {
             let now = Instant::now();
+
+            // Detect once when BlueZ + hci0 + D-Bus + persist hydration have come up at startup so
+            // zero-paired vehicles auto-arm a single bounded 120 s Discoverable+Pairable window.
+            if !startup_ready_emitted {
+                let persist_settled = Path::new("/run/greenlight/persist-ready").exists()
+                    || worker_started.elapsed() >= BLUEZ_PERSIST_FALLBACK_WAIT;
+                let bluez_daemon_seen = Path::new("/tmp/bluetoothd.log").exists()
+                    || worker_started.elapsed() >= BLUEZ_PERSIST_FALLBACK_WAIT;
+                if dbus_system_bus_ready()
+                    && Path::new("/sys/class/bluetooth/hci0").exists()
+                    && persist_settled
+                    && bluez_daemon_seen
+                {
+                    let up_at = *bluez_up_since.get_or_insert(now);
+                    if now.duration_since(up_at) >= BLUEZ_STARTUP_SETTLE {
+                        let (fs_alias, fs_paired) =
+                            scan_bluez_paired_devices_dir(Path::new("/var/lib/bluetooth"));
+                        if let Some(alias) = fs_alias
+                            && last_emitted_alias.as_deref() != Some(alias.as_str())
+                        {
+                            last_emitted_alias = Some(alias.clone());
+                            let _ = ev_tx.try_send(BtBackendEvent::AdapterName(alias));
+                        }
+                        if fs_paired != last_emitted_paired {
+                            paired_accum = fs_paired.clone();
+                            last_emitted_paired = fs_paired;
+                            let _ = ev_tx.try_send(BtBackendEvent::PairedDevices(
+                                last_emitted_paired.clone(),
+                            ));
+                        }
+                        startup_ready_emitted = true;
+                        let paired_count = last_emitted_paired.len();
+                        println!("GREENLIGHT_BLUEZ_STARTUP_READY: paired_count={paired_count}");
+                        let _ = ev_tx.try_send(BtBackendEvent::BluezReady { paired_count });
+                    }
+                }
+            }
 
             // Strictly lazy PTY lifecycle: NEVER spawn `bluetoothctl` at boot or while idle!
             // Hydrate paired devices & adapter alias natively from `/var/lib/bluetooth/*/*/info`.
@@ -1916,21 +2023,36 @@ pub mod linux_bluez {
                         };
                 }
             } else if discoverable_on || pairable_on {
-                if ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s)
-                    && let Some(ref mut s) = session
-                {
-                    let ok = if discoverable_on {
-                        s.write_cmd("pairable on")
-                            && s.write_cmd(&format!(
-                                "discoverable-timeout {last_discoverable_timeout_s}"
-                            ))
-                            && s.write_cmd("discoverable on")
-                    } else {
-                        s.write_cmd("pairable on")
-                    };
-                    if !ok && let Some(old) = session.take() {
-                        old.close_and_reap();
+                match ensure_session(
+                    &mut session,
+                    &mut next_spawn_at,
+                    &mut backoff_s,
+                    &mut last_missing_bin_at,
+                    &mut session_rearmed_on_controller,
+                ) {
+                    EnsureSessionOutcome::Spawned => {
+                        if let Some(ref mut s) = session {
+                            let ok = if discoverable_on {
+                                s.write_cmd("pairable on")
+                                    && s.write_cmd(&format!(
+                                        "discoverable-timeout {last_discoverable_timeout_s}"
+                                    ))
+                                    && s.write_cmd("discoverable on")
+                            } else {
+                                s.write_cmd("pairable on")
+                            };
+                            if !ok && let Some(old) = session.take() {
+                                old.close_and_reap();
+                            }
+                        }
                     }
+                    EnsureSessionOutcome::BinaryMissing => {
+                        // Do not spin retrying when `bluetoothctl` is absent from the image.
+                        discoverable_on = false;
+                        pairable_on = false;
+                        session_idle_deadline = None;
+                    }
+                    EnsureSessionOutcome::AlreadyActive | EnsureSessionOutcome::RetryLater => {}
                 }
             } else if let Some(ref mut s) = session {
                 // Idle grace period after pairing/connect finishes: reap exited child or close on deadline.
@@ -2027,6 +2149,26 @@ pub mod linux_bluez {
                                             last_emitted_paired.clone(),
                                         ));
                                     }
+                                } else if strip_leading_bt_prompt(&line)
+                                    .starts_with("[NEW] Controller ")
+                                {
+                                    if !session_rearmed_on_controller
+                                        && (discoverable_on || pairable_on)
+                                    {
+                                        session_rearmed_on_controller = true;
+                                        let mut ok = s.write_cmd("power on")
+                                            && s.write_cmd("system-alias \"Mazda Greenlight\"")
+                                            && s.write_cmd("pairable on");
+                                        if ok && discoverable_on {
+                                            ok = s.write_cmd(&format!(
+                                                "discoverable-timeout {last_discoverable_timeout_s}"
+                                            )) && s.write_cmd("discoverable on");
+                                        }
+                                        if !ok {
+                                            pty_broken = true;
+                                            break;
+                                        }
+                                    }
                                 } else if let Some(alias) =
                                     strip_leading_bt_prompt(&line).strip_prefix("Alias:")
                                 {
@@ -2074,7 +2216,19 @@ pub mod linux_bluez {
                             session_idle_deadline = None;
                             if session.is_none() {
                                 next_spawn_at = Instant::now();
-                                ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s);
+                                if matches!(
+                                    ensure_session(
+                                        &mut session,
+                                        &mut next_spawn_at,
+                                        &mut backoff_s,
+                                        &mut last_missing_bin_at,
+                                        &mut session_rearmed_on_controller,
+                                    ),
+                                    EnsureSessionOutcome::BinaryMissing
+                                ) {
+                                    discoverable_on = false;
+                                    pairable_on = false;
+                                }
                             }
                         } else if !pairable_on && session.is_some() {
                             session_idle_deadline = Some(Instant::now() + IDLE_SESSION_GRACE);
@@ -2100,7 +2254,18 @@ pub mod linux_bluez {
                             session_idle_deadline = None;
                             if session.is_none() {
                                 next_spawn_at = Instant::now();
-                                ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s);
+                                if matches!(
+                                    ensure_session(
+                                        &mut session,
+                                        &mut next_spawn_at,
+                                        &mut backoff_s,
+                                        &mut last_missing_bin_at,
+                                        &mut session_rearmed_on_controller,
+                                    ),
+                                    EnsureSessionOutcome::BinaryMissing
+                                ) {
+                                    pairable_on = false;
+                                }
                             }
                         } else if !discoverable_on && session.is_some() {
                             session_idle_deadline = Some(Instant::now() + IDLE_SESSION_GRACE);
@@ -2128,7 +2293,13 @@ pub mod linux_bluez {
                         if is_valid_bt_mac(&addr) {
                             if session.is_none() {
                                 next_spawn_at = Instant::now();
-                                ensure_session(&mut session, &mut next_spawn_at, &mut backoff_s);
+                                let _ = ensure_session(
+                                    &mut session,
+                                    &mut next_spawn_at,
+                                    &mut backoff_s,
+                                    &mut last_missing_bin_at,
+                                    &mut session_rearmed_on_controller,
+                                );
                             }
                             if let Some(ref mut s) = session {
                                 if !s.write_cmd(&format!("connect {addr}")) {
@@ -2572,5 +2743,93 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bluez_session_init_cmds_power_on_and_alias_before_agent() {
+        let power_idx = BLUEZ_SESSION_INIT_CMDS
+            .iter()
+            .position(|&c| c == "power on")
+            .expect("power on must be present");
+        let alias_idx = BLUEZ_SESSION_INIT_CMDS
+            .iter()
+            .position(|&c| c == "system-alias \"Mazda Greenlight\"")
+            .expect("system-alias Mazda Greenlight must be present");
+        let agent_idx = BLUEZ_SESSION_INIT_CMDS
+            .iter()
+            .position(|&c| c == "agent DisplayYesNo")
+            .expect("agent DisplayYesNo must be present");
+        assert!(power_idx < agent_idx);
+        assert!(alias_idx < agent_idx);
+    }
+
+    #[test]
+    fn startup_zero_bonded_auto_arms_120s_window_respects_coex_and_unavailable_notice() {
+        // 1. Fresh zero-bonded startup auto-arms ONE bounded 120 s Discoverable+Pairable window.
+        let mut ctrl = PairingController::new(MockBluetoothBackend::default());
+        let mut engine = KodoEngine::new_live();
+        ctrl.backend_mut()
+            .pending_events
+            .push(BtBackendEvent::BluezReady { paired_count: 0 });
+        ctrl.tick(2_000, &mut engine, 2.0);
+        assert!(ctrl.is_discoverable());
+        assert_eq!(ctrl.backend().discoverable_calls, vec![(true, 120)]);
+        assert_eq!(ctrl.backend().pairable_calls, vec![true]);
+
+        // CarPlay connect immediately shuts off discoverability (WL1285Q coex #11).
+        ctrl.on_carplay_session_state(true, Some("Driver iPhone"), 5_000, &mut engine, 5.0);
+        assert!(!ctrl.is_discoverable());
+        assert_eq!(
+            ctrl.backend().discoverable_calls.last().copied(),
+            Some((false, 0))
+        );
+        assert_eq!(ctrl.backend().pairable_calls.last().copied(), Some(false));
+
+        // Duplicate BluezReady never re-arms auto-pairing; explicit Pair iPhone still works after disconnect.
+        ctrl.on_carplay_session_state(false, None, 6_000, &mut engine, 6.0);
+        ctrl.backend_mut()
+            .pending_events
+            .push(BtBackendEvent::BluezReady { paired_count: 0 });
+        ctrl.tick(7_000, &mut engine, 7.0);
+        assert!(!ctrl.is_discoverable());
+
+        ctrl.start_pairing(8_000, &mut engine);
+        assert!(ctrl.is_discoverable());
+
+        // Missing bluetoothctl Notice clears active countdown and displays status notice.
+        ctrl.backend_mut()
+            .pending_events
+            .push(BtBackendEvent::Notice(
+                BT_PAIRING_UNAVAILABLE_NOTICE.to_string(),
+            ));
+        ctrl.tick(9_000, &mut engine, 9.0);
+        assert!(!ctrl.is_discoverable());
+        assert_eq!(
+            engine.frame().status_notice.as_str(),
+            BT_PAIRING_UNAVAILABLE_NOTICE
+        );
+
+        // 2. Startup with >= 1 bonded iPhone does NOT auto-arm discoverability (0% scan duty cycle!).
+        let mut bonded_ctrl = PairingController::new(MockBluetoothBackend::default());
+        let mut engine2 = KodoEngine::new_live();
+        bonded_ctrl
+            .backend_mut()
+            .pending_events
+            .push(BtBackendEvent::BluezReady { paired_count: 1 });
+        bonded_ctrl.tick(2_000, &mut engine2, 2.0);
+        assert!(!bonded_ctrl.is_discoverable());
+        assert!(bonded_ctrl.backend().discoverable_calls.is_empty());
+
+        // 3. Zero-bonded startup when CarPlay is already live does NOT arm discoverability.
+        let mut live_ctrl = PairingController::new(MockBluetoothBackend::default());
+        let mut engine3 = KodoEngine::new_live();
+        live_ctrl.on_carplay_session_state(true, None, 1_000, &mut engine3, 1.0);
+        live_ctrl
+            .backend_mut()
+            .pending_events
+            .push(BtBackendEvent::BluezReady { paired_count: 0 });
+        live_ctrl.tick(2_000, &mut engine3, 2.0);
+        assert!(!live_ctrl.is_discoverable());
+        assert!(live_ctrl.backend().discoverable_calls.is_empty());
     }
 }

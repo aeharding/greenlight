@@ -23,12 +23,14 @@ use greenlight_hal::{
     CameraEvent, CarEvent, CarKey, Gear, IgnitionState, InputEvent, PowerEvent, RotaryId,
     VehicleEvent,
 };
-use greenlight_hal_mazda_gen1::vip;
+use greenlight_hal_mazda_gen1::{tuner, vip};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::net::UdpSocket;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,6 +40,16 @@ const CARPLAY_DPAD_DEFLECTION: i8 = 127;
 /// Lightweight VIP ATOD battery poll cadence (`0x0080 [0x03]` -> `0x0081`) for real `>= 11.8 V`
 /// lifecycle flash-safety interlocks when neither pre-wake nor post-drive already set a poll rate.
 const LIFECYCLE_ATOD_POLL_INTERVAL_MS: u64 = 5_000;
+/// Bounded rotating JSONL capture of live VIP SPI TX/RX frames, ACK/NACK outcomes, unknown
+/// MsgIDs, and `GPIO43` Reverse edges (`1 MiB` active + `1 MiB` `.prev` <= `2 MiB` total).
+pub(crate) const VIP_FRAME_LOG_PATH: &str = "/tmp/greenlight-vip-frames.jsonl";
+pub(crate) const VIP_FRAME_LOG_ROTATE_BYTES: u64 = 1_048_576;
+/// Atomic runtime Reverse state marker (`"1\n"` or `"0\n"`) consumed by diagnostic collectors to
+/// trigger immediate BEFORE/DURING/AFTER Reverse ADV7180 I2C register snapshots.
+pub(crate) const REVERSE_ACTIVE_MARKER_PATH: &str = "/run/greenlight/reverse-active";
+/// Maximum periodic logging rate for continuous CAN broadcast MsgIDs (`<= 1 Hz` unless payload changes).
+const CONTINUOUS_CAN_LOG_INTERVAL_MS: u64 = 1_000;
+static REVERSE_MARKER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // ── Shared CarPlay Commander HID State (<50 us VIP Fast-Path + UI Loop) ──────
 
@@ -508,6 +520,331 @@ fn sync_camera_power_for_reverse(
     }
 }
 
+/// True for high-rate continuous CAN broadcast frames (`0x0100` Wheel Speed, `0x0116` Yaw Rate,
+/// `0x011e` Engine Info 1, and periodic `0x0175`) that must be rate-limited to `<= 1 Hz` (plus
+/// immediate logging on payload change) so neither `/tmp/greenlightd.log` nor
+/// `/tmp/greenlight-vip-frames.jsonl` wraps during live driving.
+pub(crate) fn is_noisy_continuous_can_id(msg_id: u16) -> bool {
+    matches!(
+        msg_id,
+        vip::MSG_WHEEL_SPEED | vip::MSG_YAW_RATE | vip::MSG_ENGINE_INFO_1 | 0x0175
+    )
+}
+
+#[derive(Debug, Clone)]
+struct CanThrottleEntry {
+    last_logged_ms: u64,
+    last_payload: Vec<u8>,
+    suppressed: u32,
+}
+
+/// Shared `<= 1 Hz` (+ immediate on payload change) throttle for continuous CAN broadcast IDs.
+/// Non-continuous IDs (knobs/buttons `0x0084..=0x00bb`, power/reverse/`cam_pg` `0x0041..=0x00e2`,
+/// `0x0118`, TAU/audio/radio `0x0180..=0x01df`, and ALL unmapped MsgIDs) always log 100%.
+#[derive(Debug, Default)]
+pub(crate) struct ContinuousCanThrottle {
+    entries: HashMap<u16, CanThrottleEntry>,
+}
+
+impl ContinuousCanThrottle {
+    pub(crate) fn should_log(&mut self, msg_id: u16, payload: &[u8], now_ms: u64) -> Option<u32> {
+        if !is_noisy_continuous_can_id(msg_id) {
+            return Some(0);
+        }
+        if let Some(entry) = self.entries.get_mut(&msg_id) {
+            if entry.last_payload.as_slice() != payload
+                || now_ms.saturating_sub(entry.last_logged_ms) >= CONTINUOUS_CAN_LOG_INTERVAL_MS
+            {
+                let suppressed = std::mem::take(&mut entry.suppressed);
+                entry.last_logged_ms = now_ms;
+                entry.last_payload.clear();
+                entry.last_payload.extend_from_slice(payload);
+                Some(suppressed)
+            } else {
+                entry.suppressed = entry.suppressed.saturating_add(1);
+                None
+            }
+        } else {
+            self.entries.insert(
+                msg_id,
+                CanThrottleEntry {
+                    last_logged_ms: now_ms,
+                    last_payload: payload.to_vec(),
+                    suppressed: 0,
+                },
+            );
+            Some(0)
+        }
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn rx_outcome_label(decoded: &vip::RxFrame) -> &'static str {
+    match decoded {
+        vip::RxFrame::Ack => "Ack",
+        vip::RxFrame::Nack => "Nack",
+        vip::RxFrame::BadChecksum { .. } => "BadChecksum",
+        vip::RxFrame::Idle => "Idle",
+        vip::RxFrame::Data(_) => "Data",
+    }
+}
+
+fn prev_rotation_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".prev");
+    PathBuf::from(os)
+}
+
+fn open_log_file_nofollow(path: &Path, truncate: bool) -> std::io::Result<File> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    opts.open(path)
+}
+
+/// Bounded single-rotation JSONL wire logger for real-car VIP SPI & `GPIO43` capture.
+/// Rotates `path -> path.prev` once `rotate_bytes` is reached (`1 MiB` -> `<= 2 MiB` on disk).
+pub(crate) struct VipFrameLogger {
+    path: PathBuf,
+    prev_path: PathBuf,
+    rotate_bytes: u64,
+    bytes_written: u64,
+    file: Option<File>,
+    pending_tx_msg_id: Option<u16>,
+    throttle: ContinuousCanThrottle,
+}
+
+impl VipFrameLogger {
+    pub(crate) fn new(path: PathBuf, rotate_bytes: u64) -> Self {
+        let prev_path = prev_rotation_path(&path);
+        let bytes_written = fs::symlink_metadata(&path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        Self {
+            path,
+            prev_path,
+            rotate_bytes: rotate_bytes.max(128),
+            bytes_written,
+            file: None,
+            pending_tx_msg_id: None,
+            throttle: ContinuousCanThrottle::default(),
+        }
+    }
+
+    fn write_jsonl_line(&mut self, line: &str) {
+        let line_bytes = (line.len() + 1) as u64;
+        if self.bytes_written > 0
+            && self.bytes_written.saturating_add(line_bytes) > self.rotate_bytes
+        {
+            self.file = None;
+            let _ = fs::rename(&self.path, &self.prev_path);
+            self.bytes_written = 0;
+            self.file = open_log_file_nofollow(&self.path, true).ok();
+        }
+        if self.file.is_none() {
+            self.file = open_log_file_nofollow(&self.path, false).ok();
+        }
+        if let Some(ref mut f) = self.file {
+            if f.write_all(line.as_bytes()).is_ok() && f.write_all(b"\n").is_ok() {
+                self.bytes_written = self.bytes_written.saturating_add(line_bytes);
+            } else {
+                self.file = None;
+            }
+        }
+    }
+
+    /// Record one full-duplex VIP SPI transfer (TX frame + simultaneous RX outcome, ACK/NACK/
+    /// BadChecksum tracking, and throttled/unthrottled RX data frames).
+    ///
+    /// Returns `Some((unmapped, suppressed))` when `decoded` is an `RxFrame::Data` that passed
+    /// the continuous-CAN throttle so stdout logging stays 1:1 aligned with the JSONL capture.
+    pub(crate) fn record_spi_exchange(
+        &mut self,
+        ts_ms: u64,
+        tx: &[u8; vip::VIP_FRAME_LEN],
+        sent_data: bool,
+        decoded: &vip::RxFrame,
+        events: &[CarEvent],
+    ) -> Option<(bool, u32)> {
+        let prev_pending = self.pending_tx_msg_id;
+        let rx_label = rx_outcome_label(decoded);
+
+        if sent_data {
+            let tx_msg_id = u16::from_le_bytes([tx[0], tx[1]]);
+            let tx_len = (tx[2] as usize).min(16);
+            let tx_hex = hex_encode(&tx[3..3 + tx_len]);
+            let line = format!(
+                "{{\"ts_ms\":{ts_ms},\"dir\":\"TX\",\"msg_id\":\"0x{tx_msg_id:04x}\",\"len\":{tx_len},\"hex\":\"{tx_hex}\",\"rx\":\"{rx_label}\"}}"
+            );
+            self.write_jsonl_line(&line);
+            self.pending_tx_msg_id = Some(tx_msg_id);
+        }
+
+        match decoded {
+            vip::RxFrame::Ack => {
+                if let Some(for_tx) = prev_pending {
+                    let line = format!(
+                        "{{\"ts_ms\":{ts_ms},\"dir\":\"RX_CTRL\",\"rx\":\"Ack\",\"for_tx\":\"0x{for_tx:04x}\"}}"
+                    );
+                    self.write_jsonl_line(&line);
+                }
+                if !sent_data {
+                    self.pending_tx_msg_id = None;
+                }
+            }
+            vip::RxFrame::Nack => {
+                let for_tx = prev_pending
+                    .map(|id| format!("0x{id:04x}"))
+                    .unwrap_or_else(|| "none".to_string());
+                let line = format!(
+                    "{{\"ts_ms\":{ts_ms},\"dir\":\"RX_CTRL\",\"rx\":\"Nack\",\"for_tx\":\"{for_tx}\"}}"
+                );
+                self.write_jsonl_line(&line);
+                if !sent_data {
+                    self.pending_tx_msg_id = None;
+                }
+            }
+            vip::RxFrame::BadChecksum { raw } => {
+                let raw_hex = hex_encode(raw);
+                let line = format!(
+                    "{{\"ts_ms\":{ts_ms},\"dir\":\"RX_CTRL\",\"rx\":\"BadChecksum\",\"raw\":\"{raw_hex}\"}}"
+                );
+                self.write_jsonl_line(&line);
+            }
+            vip::RxFrame::Idle => {}
+            vip::RxFrame::Data(msg) => {
+                let unmapped = events.is_empty()
+                    && !matches!(
+                        msg.msg_id,
+                        vip::MSG_SYS_HELLO | vip::MSG_HB_REQ | vip::MSG_VBS_READY
+                    );
+                if let Some(suppressed) = self.throttle.should_log(msg.msg_id, &msg.payload, ts_ms)
+                {
+                    let rx_hex = hex_encode(&msg.payload);
+                    let line = if suppressed > 0 {
+                        format!(
+                            "{{\"ts_ms\":{ts_ms},\"dir\":\"RX\",\"msg_id\":\"0x{:04x}\",\"len\":{},\"hex\":\"{rx_hex}\",\"events\":{},\"unmapped\":{unmapped},\"suppressed\":{suppressed}}}",
+                            msg.msg_id,
+                            msg.payload.len(),
+                            events.len()
+                        )
+                    } else {
+                        format!(
+                            "{{\"ts_ms\":{ts_ms},\"dir\":\"RX\",\"msg_id\":\"0x{:04x}\",\"len\":{},\"hex\":\"{rx_hex}\",\"events\":{},\"unmapped\":{unmapped}}}",
+                            msg.msg_id,
+                            msg.payload.len(),
+                            events.len()
+                        )
+                    };
+                    self.write_jsonl_line(&line);
+                    return Some((unmapped, suppressed));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn record_gpio43_edge(
+        &mut self,
+        ts_ms: u64,
+        effective_rev: bool,
+        hw_rev: bool,
+        gpio_edges: u64,
+    ) {
+        let line = format!(
+            "{{\"ts_ms\":{ts_ms},\"dir\":\"GPIO43\",\"reverse\":{effective_rev},\"hw_reverse\":{hw_rev},\"edges\":{gpio_edges}}}"
+        );
+        self.write_jsonl_line(&line);
+    }
+}
+
+/// Atomically write `"1\n"` or `"0\n"` to `path` (e.g. `/run/greenlight/reverse-active`) via
+/// sibling temp file + rename so concurrent diagnostic collectors never observe partial writes.
+pub(crate) fn write_reverse_active_marker(path: &Path, active: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = REVERSE_MARKER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("reverse-active");
+    let tmp_path = path.with_file_name(format!(".{fname}.tmp.{pid}.{seq}"));
+
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(if active { b"1\n" } else { b"0\n" })?;
+        f.flush()?;
+        drop(f);
+        fs::rename(&tmp_path, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+/// Queue ONE `MSG_VBS_READY` (`0x0144 [0x01]`, verified in stock `libjcimod_can.so`) followed by
+/// ONE read-only Mazda v74 TAU connection status poll (`0x01d5 [0x95, 0x01]`) once after VIP Hello
+/// (`0x0002` -> `0x0160`), or once after warm-attach VIP readiness (`>= 3 s`), so VIP releases
+/// Private CAN / TAU frames (`0x0144`, `0x0195`/`0x019d`) without mutating car audio (`0x01b4`/
+/// `0x0187` untouched).
+fn maybe_queue_initial_vbs_and_tau_probe(
+    state: &mut vip::VipLinkState,
+    elapsed_ms: u64,
+    already_queued: &mut bool,
+) -> bool {
+    if *already_queued {
+        return false;
+    }
+    if state.vip_hello_seen || (is_vip_link_ready(state) && elapsed_ms >= 3_000) {
+        *already_queued = true;
+        state.enqueue(vip::VipMessage {
+            msg_id: vip::MSG_VBS_READY,
+            payload: vec![0x01],
+        });
+        state.enqueue(tuner::encode_tau_status_poll_cmd());
+        true
+    } else {
+        false
+    }
+}
+
 fn drain_persist_quiesce_reports(persist_rt: &PersistRuntime) {
     while let Some(rep) = persist_rt.poll_quiesce_report() {
         println!(
@@ -810,6 +1147,21 @@ fn run_daemon_vip_loop(
         t.acc_on = !args.seed_vip_acc_off && args.prewake_init_acc_on;
     }
     let mut last_lc_rev = init_rev_now;
+    let mut last_gpio_edges = args.dual_rev.gpio_edges();
+    let mut frame_logger =
+        VipFrameLogger::new(PathBuf::from(VIP_FRAME_LOG_PATH), VIP_FRAME_LOG_ROTATE_BYTES);
+    let mut tau_status_poll_queued = false;
+    if let Err(e) =
+        write_reverse_active_marker(Path::new(REVERSE_ACTIVE_MARKER_PATH), init_rev_now)
+    {
+        eprintln!("VIP_REVERSE_MARKER_WARN: {e}");
+    }
+    frame_logger.record_gpio43_edge(
+        0,
+        init_rev_now,
+        state.is_bus_reverse_engaged() || args.dual_rev.is_hardware_reverse(),
+        last_gpio_edges,
+    );
     if let Some(en) = sync_camera_power_for_reverse(&mut state, init_rev_now, &mut last_cam_pwr_en)
     {
         println!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued at startup)");
@@ -922,10 +1274,25 @@ fn run_daemon_vip_loop(
 
         wdi.kick_if_due(&args.telemetry);
         let loop_rev_now = state.is_bus_reverse_engaged() || args.dual_rev.is_effective_reverse();
+        let cur_gpio_edges = args.dual_rev.gpio_edges();
+        if cur_gpio_edges != last_gpio_edges {
+            last_gpio_edges = cur_gpio_edges;
+            frame_logger.record_gpio43_edge(
+                started.elapsed().as_millis() as u64,
+                loop_rev_now,
+                state.is_bus_reverse_engaged() || args.dual_rev.is_hardware_reverse(),
+                cur_gpio_edges,
+            );
+        }
         if loop_rev_now != last_lc_rev {
             last_lc_rev = loop_rev_now;
             if let Ok(mut lc) = args.lifecycle.lock() {
                 lc.telemetry_mut().reverse_active = loop_rev_now;
+            }
+            if let Err(e) =
+                write_reverse_active_marker(Path::new(REVERSE_ACTIVE_MARKER_PATH), loop_rev_now)
+            {
+                eprintln!("VIP_REVERSE_MARKER_WARN: {e}");
             }
         }
         if let Some(en) =
@@ -1002,6 +1369,27 @@ fn run_daemon_vip_loop(
                 }
             }
 
+            let ts_ms = started.elapsed().as_millis() as u64;
+            let logged_rx =
+                frame_logger.record_spi_exchange(ts_ms, &tx, sent_data, &decoded, &events);
+            if matches!(decoded, vip::RxFrame::Nack) {
+                println!(
+                    "VIP_RX_NACK [{:6.2}s] total_nacks={}",
+                    started.elapsed().as_secs_f64(),
+                    state.rx_nacks
+                );
+            }
+            if maybe_queue_initial_vbs_and_tau_probe(
+                &mut state,
+                ts_ms,
+                &mut tau_status_poll_queued,
+            ) {
+                println!(
+                    "VIP_VBS_TAU_PROBE_QUEUED [{:6.2}s]: 0x0144 [01] + 0x01d5 [95, 01] (read-only observe)",
+                    started.elapsed().as_secs_f64()
+                );
+            }
+
             if let vip::RxFrame::Data(ref msg) = decoded {
                 if msg.msg_id == vip::MSG_HB_REQ {
                     println!(
@@ -1009,14 +1397,32 @@ fn run_daemon_vip_loop(
                         started.elapsed().as_secs_f64(),
                         state.hb_requests
                     );
-                } else if msg.msg_id != 0x0175 {
-                    println!(
-                        "VIP_RX [{:6.2}s] id=0x{:04x} len={} data={:02x?}",
-                        started.elapsed().as_secs_f64(),
-                        msg.msg_id,
-                        msg.payload.len(),
-                        msg.payload
-                    );
+                } else if let Some((unmapped, suppressed)) = logged_rx {
+                    if unmapped {
+                        println!(
+                            "VIP_RX [{:6.2}s] id=0x{:04x} len={} data={:02x?} unmapped=1",
+                            started.elapsed().as_secs_f64(),
+                            msg.msg_id,
+                            msg.payload.len(),
+                            msg.payload
+                        );
+                    } else if suppressed > 0 {
+                        println!(
+                            "VIP_RX [{:6.2}s] id=0x{:04x} len={} data={:02x?} suppressed={suppressed}",
+                            started.elapsed().as_secs_f64(),
+                            msg.msg_id,
+                            msg.payload.len(),
+                            msg.payload
+                        );
+                    } else {
+                        println!(
+                            "VIP_RX [{:6.2}s] id=0x{:04x} len={} data={:02x?}",
+                            started.elapsed().as_secs_f64(),
+                            msg.msg_id,
+                            msg.payload.len(),
+                            msg.payload
+                        );
+                    }
                 }
             }
 
@@ -1047,7 +1453,15 @@ fn run_daemon_vip_loop(
                         if let Ok(mut lc) = args.lifecycle.lock() {
                             lc.telemetry_mut().reverse_active = rev_edge;
                         }
-                        last_lc_rev = rev_edge;
+                        if rev_edge != last_lc_rev {
+                            last_lc_rev = rev_edge;
+                            if let Err(e) = write_reverse_active_marker(
+                                Path::new(REVERSE_ACTIVE_MARKER_PATH),
+                                rev_edge,
+                            ) {
+                                eprintln!("VIP_REVERSE_MARKER_WARN: {e}");
+                            }
+                        }
                         if let Some(en) =
                             sync_camera_power_for_reverse(&mut state, rev_edge, &mut last_cam_pwr_en)
                         {
@@ -2123,5 +2537,236 @@ mod tests {
         ]);
         assert!(off_cfg.is_vip_atod_poll_disabled());
         assert!(resolve_effective_atod_poll(&off_cfg, false, true).is_none());
+    }
+
+    #[test]
+    fn vip_frame_logger_throttles_continuous_can_logs_all_tx_rx_unmapped_and_rotates() {
+        let dir = std::env::temp_dir().join(format!(
+            "greenlight-vip-frame-log-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("greenlight-vip-frames.jsonl");
+        let prev_path = dir.join("greenlight-vip-frames.jsonl.prev");
+
+        let mut logger = VipFrameLogger::new(log_path.clone(), 780);
+
+        // 1. TX data frame (0x01d5 TAU poll) + simultaneous Idle + next IRQ Ack; also Nack & BadChecksum.
+        let tx_poll = tuner::encode_tau_status_poll_cmd().encode();
+        assert_eq!(
+            logger.record_spi_exchange(100, &tx_poll, true, &vip::RxFrame::Idle, &[]),
+            None
+        );
+        assert_eq!(
+            logger.record_spi_exchange(110, &vip::FRAME_IDLE, false, &vip::RxFrame::Ack, &[]),
+            None
+        );
+        let tx_hb = vip::VipMessage::empty(vip::MSG_HB_RESP).encode();
+        assert_eq!(
+            logger.record_spi_exchange(120, &tx_hb, true, &vip::RxFrame::Idle, &[]),
+            None
+        );
+        assert_eq!(
+            logger.record_spi_exchange(130, &vip::FRAME_IDLE, false, &vip::RxFrame::Nack, &[]),
+            None
+        );
+        assert_eq!(
+            logger.record_spi_exchange(
+                140,
+                &vip::FRAME_IDLE,
+                false,
+                &vip::RxFrame::BadChecksum { raw: [0xaa; 20] },
+                &[]
+            ),
+            None
+        );
+
+        // 2. Continuous CAN 0x0100: logs first, suppresses identical within 1s, logs immediately on
+        // payload change, logs again at >= 1s with suppressed count!
+        let ws_a = vip::RxFrame::Data(vip::VipMessage {
+            msg_id: vip::MSG_WHEEL_SPEED,
+            payload: vec![0x00, 0x00, 0x00, 0x00],
+        });
+        let ws_b = vip::RxFrame::Data(vip::VipMessage {
+            msg_id: vip::MSG_WHEEL_SPEED,
+            payload: vec![0x01, 0x20, 0x00, 0x00],
+        });
+        assert_eq!(
+            logger.record_spi_exchange(200, &vip::FRAME_IDLE, false, &ws_a, &[]),
+            Some((true, 0))
+        );
+        assert_eq!(
+            logger.record_spi_exchange(300, &vip::FRAME_IDLE, false, &ws_a, &[]),
+            None
+        );
+        assert_eq!(
+            logger.record_spi_exchange(400, &vip::FRAME_IDLE, false, &ws_a, &[]),
+            None
+        );
+        // Immediate log on payload change (carrying 2 suppressed frames):
+        assert_eq!(
+            logger.record_spi_exchange(450, &vip::FRAME_IDLE, false, &ws_b, &[]),
+            Some((true, 2))
+        );
+        // Suppressed within 1s, then logged at +1000ms:
+        assert_eq!(
+            logger.record_spi_exchange(900, &vip::FRAME_IDLE, false, &ws_b, &[]),
+            None
+        );
+        assert_eq!(
+            logger.record_spi_exchange(1_450, &vip::FRAME_IDLE, false, &ws_b, &[]),
+            Some((true, 1))
+        );
+
+        // 3. RX 0x0144 VBS Ready, TAU 0x0195, unmapped SW* press 0x009c, and GPIO43 edge ALWAYS log!
+        let vbs_rx = vip::RxFrame::Data(vip::VipMessage {
+            msg_id: vip::MSG_VBS_READY,
+            payload: vec![0x01],
+        });
+        assert_eq!(
+            logger.record_spi_exchange(1_490, &vip::FRAME_IDLE, false, &vbs_rx, &[]),
+            Some((false, 0))
+        );
+        let sw_unmapped_rx = vip::RxFrame::Data(vip::VipMessage {
+            msg_id: 0x009c,
+            payload: vec![0x01],
+        });
+        assert_eq!(
+            logger.record_spi_exchange(1_495, &vip::FRAME_IDLE, false, &sw_unmapped_rx, &[]),
+            Some((true, 0))
+        );
+        let tau_rx = vip::RxFrame::Data(vip::VipMessage {
+            msg_id: 0x0195,
+            payload: vec![0x7f, 0x01, 0x02],
+        });
+        assert_eq!(
+            logger.record_spi_exchange(1_500, &vip::FRAME_IDLE, false, &tau_rx, &[]),
+            Some((true, 0))
+        );
+        assert_eq!(
+            logger.record_spi_exchange(1_505, &vip::FRAME_IDLE, false, &tau_rx, &[]),
+            Some((true, 0))
+        );
+        logger.record_gpio43_edge(1_510, true, true, 1);
+
+        // Verify rotation occurred cleanly and combined output contains TX, Ack, Nack, BadChecksum,
+        // VBS 0x0144, unmapped SW* 0x009c, TAU 0x0195, and GPIO43!
+        assert!(prev_path.exists(), "expected .prev rotation under small cap");
+        let prev_txt = fs::read_to_string(&prev_path).unwrap();
+        let cur_txt = fs::read_to_string(&log_path).unwrap();
+        let combined = format!("{prev_txt}{cur_txt}");
+        assert!(combined.contains("\"dir\":\"TX\",\"msg_id\":\"0x01d5\",\"len\":2,\"hex\":\"9501\""));
+        assert!(combined.contains("\"dir\":\"RX_CTRL\",\"rx\":\"Ack\",\"for_tx\":\"0x01d5\""));
+        assert!(combined.contains("\"dir\":\"RX_CTRL\",\"rx\":\"Nack\",\"for_tx\":\"0x0030\""));
+        assert!(combined.contains("\"dir\":\"RX_CTRL\",\"rx\":\"BadChecksum\""));
+        assert!(combined.contains("\"msg_id\":\"0x0144\",\"len\":1,\"hex\":\"01\",\"events\":0,\"unmapped\":false"));
+        assert!(combined.contains("\"msg_id\":\"0x009c\",\"len\":1,\"hex\":\"01\",\"events\":0,\"unmapped\":true"));
+        assert!(combined.contains("\"msg_id\":\"0x0195\",\"len\":3,\"hex\":\"7f0102\",\"events\":0,\"unmapped\":true"));
+        assert!(combined.contains("\"dir\":\"GPIO43\",\"reverse\":true,\"hw_reverse\":true,\"edges\":1"));
+        assert!(fs::metadata(&log_path).unwrap().len() <= 780);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initial_vbs_ready_and_tau_status_poll_fire_once_after_vip_hello_without_mutating_audio() {
+        let mut state = vip::VipLinkState::new();
+        let mut queued = false;
+
+        // Before VIP Hello or link readiness: does not queue anything.
+        assert!(!maybe_queue_initial_vbs_and_tau_probe(
+            &mut state,
+            500,
+            &mut queued
+        ));
+        assert_eq!(state.tx_queue_len(), 0);
+
+        // Simulate VIP Hello (0x0002): queues 0x0160, 0x004a, 0x004b first, then ONE 0x0144 [01]
+        // followed by ONE read-only 0x01d5 [95, 01].
+        let hello = vip::VipMessage::empty(vip::MSG_SYS_HELLO).encode();
+        let _ = state.on_rx_frame(&hello, false);
+        assert!(maybe_queue_initial_vbs_and_tau_probe(
+            &mut state,
+            600,
+            &mut queued
+        ));
+        assert!(!maybe_queue_initial_vbs_and_tau_probe(
+            &mut state,
+            5_000,
+            &mut queued
+        ));
+
+        let mut sent_ids = Vec::new();
+        let mut vbs_ready_payload = None;
+        let mut tau_payload = None;
+        for _ in 0..16 {
+            let (tx, sent_data) = state.next_tx_frame();
+            if !sent_data {
+                // First transfer after RxFrame::Data(MSG_SYS_HELLO) clocks out FRAME_ACK!
+                let _ = state.on_rx_frame(&vip::FRAME_IDLE, false);
+                if state.tx_queue_len() == 0 {
+                    break;
+                }
+                continue;
+            }
+            let id = u16::from_le_bytes([tx[0], tx[1]]);
+            let len = (tx[2] as usize).min(16);
+            sent_ids.push(id);
+            if id == vip::MSG_VBS_READY {
+                vbs_ready_payload = Some(tx[3..3 + len].to_vec());
+            } else if id == tuner::MSG_RADIO_TAU_STATUS_POLL {
+                tau_payload = Some(tx[3..3 + len].to_vec());
+            }
+            let _ = state.on_rx_frame(&vip::FRAME_IDLE, true);
+            let _ = state.on_rx_frame(&vip::FRAME_ACK, false);
+        }
+        let comm_ready_pos = sent_ids
+            .iter()
+            .position(|&id| id == vip::MSG_SPI_COMM_READY)
+            .expect("0x0160 SPI Comm Ready sent");
+        let vbs_ready_pos = sent_ids
+            .iter()
+            .position(|&id| id == vip::MSG_VBS_READY)
+            .expect("0x0144 VBS Ready sent");
+        let tau_poll_pos = sent_ids
+            .iter()
+            .position(|&id| id == tuner::MSG_RADIO_TAU_STATUS_POLL)
+            .expect("0x01d5 TAU poll sent");
+        assert!(comm_ready_pos < vbs_ready_pos);
+        assert!(vbs_ready_pos < tau_poll_pos);
+        assert_eq!(vbs_ready_payload, Some(vec![0x01]));
+        assert_eq!(tau_payload, Some(vec![0x95, 0x01]));
+        // Strict observe-only guarantee: NEVER emits 0x01b4 SourceSelect or 0x0187 Volume/Mute!
+        assert!(!sent_ids.contains(&tuner::MSG_AM_SOURCE_SELECT));
+        assert!(!sent_ids.contains(&tuner::MSG_AM_VOLUME_MUTE));
+    }
+
+    #[test]
+    fn write_reverse_active_marker_atomically_writes_one_or_zero() {
+        let dir = std::env::temp_dir().join(format!(
+            "greenlight-rev-marker-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let marker = dir.join("reverse-active");
+
+        write_reverse_active_marker(&marker, false).unwrap();
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "0\n");
+
+        write_reverse_active_marker(&marker, true).unwrap();
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "1\n");
+
+        write_reverse_active_marker(&marker, false).unwrap();
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "0\n");
+
+        // Zero stray tmp files left behind in directory.
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["reverse-active".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

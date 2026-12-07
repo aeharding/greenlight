@@ -94,9 +94,9 @@ pub const MAX_USB_PAYLOAD_BYTES: u64 = 20 * 1024 * 1024;
 /// (`greenlight-logs-<uptime>/`) — NEVER executes anything from USB and NEVER exports secrets.
 pub const USB_DUMP_LOGS_MARKER: &str = "greenlight-dump-logs";
 pub const MAX_DUMP_MARKER_BYTES: u64 = 64;
-pub const MAX_DUMP_LOG_FILE_BYTES: u64 = 512 * 1024;
-pub const MAX_DUMP_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
-pub const MAX_DUMP_FILES_PER_DIR: usize = 16;
+pub const MAX_DUMP_LOG_FILE_BYTES: u64 = 1024 * 1024;
+pub const MAX_DUMP_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_DUMP_FILES_PER_DIR: usize = 32;
 
 /// Root-owned initramfs path holding the pinned release Ed25519 public key (NEVER read from USB!).
 /// May also be compiled in via `GREENLIGHT_USB_KEY_PUBKEY_HEX`. When neither is configured,
@@ -1366,6 +1366,22 @@ pub struct DiagnosticExportReport {
     pub warnings: Vec<String>,
 }
 
+/// Exact zero-secret service & wire-telemetry logs exported alongside `greenlight*.{log,txt,jsonl,glrec}`.
+const EXTRA_ALLOWED_DIAGNOSTIC_LOG_NAMES: &[&str] = &[
+    "greenlight-vip-frames.jsonl",
+    "greenlight-vip-frames.jsonl.prev",
+    "bluetoothd.log",
+    "carplay-rx.log",
+    "v4l2_cam.log",
+    "hostapd.log",
+    "udhcpd.log",
+    "dbus.log",
+    "bt-addr.log",
+    "boot-settle.log",
+    "vpu-daemon.log",
+    "persist-init.log",
+];
+
 fn is_allowed_diagnostic_log_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     // Defense-in-depth zero-secret-leak guard: never export PSKs, keys, pairings, or vaults.
@@ -1375,6 +1391,9 @@ fn is_allowed_diagnostic_log_name(name: &str) -> bool {
         if lower.contains(forbidden) {
             return false;
         }
+    }
+    if EXTRA_ALLOWED_DIAGNOSTIC_LOG_NAMES.contains(&lower.as_str()) {
+        return true;
     }
     if !lower.starts_with("greenlight") {
         return false;
@@ -2768,6 +2787,52 @@ mod tests {
         assert_eq!(exported_names, vec!["00-greenlightd.log".to_string()]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostic_log_allowlist_accepts_drive2_service_logs_and_blocks_all_secrets() {
+        for allowed in [
+            "greenlightd.log",
+            "greenlight-vip-frames.jsonl",
+            "greenlight-vip-frames.jsonl.prev",
+            "bluetoothd.log",
+            "carplay-rx.log",
+            "v4l2_cam.log",
+            "hostapd.log",
+            "udhcpd.log",
+            "dbus.log",
+            "bt-addr.log",
+            "boot-settle.log",
+            "vpu-daemon.log",
+            "persist-init.log",
+        ] {
+            assert!(
+                is_allowed_diagnostic_log_name(allowed),
+                "expected allowlisted zero-secret log: {allowed}"
+            );
+        }
+
+        for rejected in [
+            "hostapd.conf",
+            "wifi-psk",
+            "greenlight-wifi-psk.log",
+            "greenlight-key.jsonl",
+            "greenlight-secret.log",
+            "greenlight-pairings.txt",
+            "bluez.vault",
+            "homekit.bin",
+            "ltpk.log",
+            "ltsk.log",
+            "shadow",
+            "passwd",
+            "auth-token.log",
+            "random-other.log",
+        ] {
+            assert!(
+                !is_allowed_diagnostic_log_name(rejected),
+                "expected forbidden/non-allowlisted file to be rejected: {rejected}"
+            );
+        }
     }
 
     #[test]
