@@ -384,6 +384,62 @@ pub fn should_auto_run_pid1(argv0: Option<&str>) -> bool {
     }
 }
 
+/// Relative paths of Stock Mazda Connect's FlashFX block modules in exact dependency order:
+/// `ffxos.ko` (`depends=`) -> `flashfx.ko` (`depends=ffxos`) -> `ffxblk.ko` (`depends=flashfx`).
+pub const FLASHFX_MODULE_REL_PATHS: [&str; 3] = [
+    "kernel/datalight/ffxos/ffxos.ko",
+    "kernel/datalight/flashfx/flashfx.ko",
+    "kernel/datalight/ffxblk/ffxblk.ko",
+];
+
+/// Resolve Stock's 3 FlashFX `.ko` module paths under `modules_root` (`/lib/modules`), checking:
+/// 1. `<modules_root>/<osrelease>/kernel/datalight/...`
+/// 2. `<modules_root>/3.0.35/kernel/datalight/...` (handles `-localversion` kernel suffixes)
+/// 3. Deterministic sorted scan of `<modules_root>/*` for any firmware revision directory that
+///    contains all 3 non-symlink regular `.ko` files.
+pub fn resolve_flashfx_module_paths(modules_root: &Path, osrelease: &str) -> Vec<PathBuf> {
+    let has_all_mods = |base: &Path| -> Option<Vec<PathBuf>> {
+        let mut paths = Vec::with_capacity(FLASHFX_MODULE_REL_PATHS.len());
+        for rel in FLASHFX_MODULE_REL_PATHS {
+            let p = base.join(rel);
+            let meta = std::fs::symlink_metadata(&p).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            paths.push(p);
+        }
+        Some(paths)
+    };
+
+    let primary = modules_root.join(osrelease);
+    if let Some(found) = has_all_mods(&primary) {
+        return found;
+    }
+    if osrelease != "3.0.35" {
+        let fallback_3035 = modules_root.join("3.0.35");
+        if let Some(found) = has_all_mods(&fallback_3035) {
+            return found;
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(modules_root) {
+        let mut entries: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        for dir in entries {
+            if let Some(found) = has_all_mods(&dir) {
+                return found;
+            }
+        }
+    }
+    FLASHFX_MODULE_REL_PATHS
+        .iter()
+        .map(|rel| primary.join(rel))
+        .collect()
+}
+
 /// Execute the full Stock 3.0.35 PID-1 clean-room Flash-Helper sequence on Linux.
 #[cfg(target_os = "linux")]
 pub fn run_as_pid1() -> ! {
@@ -413,18 +469,14 @@ pub fn run_as_pid1() -> ! {
 
     // Exact verified dependency order from Stock 74.00.324A initrd `/init`:
     // ffxos.ko (depends=) -> flashfx.ko (depends=ffxos) -> ffxblk.ko (depends=flashfx).
-    let mods = [
-        format!("/lib/modules/{release}/kernel/datalight/ffxos/ffxos.ko"),
-        format!("/lib/modules/{release}/kernel/datalight/flashfx/flashfx.ko"),
-        format!("/lib/modules/{release}/kernel/datalight/ffxblk/ffxblk.ko"),
-    ];
+    let mods = resolve_flashfx_module_paths(Path::new("/lib/modules"), &release);
     let mut mod_err: Option<String> = None;
     for mpath in &mods {
-        if let Err(e) = linux_sys::insmod_file(Path::new(mpath)) {
-            mod_err = Some(format!("insmod {mpath}: {e}"));
+        if let Err(e) = linux_sys::insmod_file(mpath) {
+            mod_err = Some(format!("insmod {}: {e}", mpath.display()));
             break;
         }
-        println!("GL_FLASH_HELPER_INSMOD_OK: {mpath}");
+        println!("GL_FLASH_HELPER_INSMOD_OK: {}", mpath.display());
     }
 
     if let Some(err) = mod_err {

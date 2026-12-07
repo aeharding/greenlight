@@ -370,47 +370,47 @@ cp -f "$A2_SRC" "$RUN_TMP/option-a2-ffx00"
 chmod 700 "$RUN_TMP/option-a2-ffx00"
 A2_BIN="$RUN_TMP/option-a2-ffx00"
 
-if [ -z "$OPTION_A2_OVERRIDE" ] && [ -f "$SUMS_FILE" ] && [ ! -L "$SUMS_FILE" ]; then
-    exp_a2="$(awk '$2 == "greenlight-installer/option-a2-ffx00" { print $1; exit }' "$SUMS_FILE")"
-    if ! is_hex64 "$exp_a2"; then
-        log_msg "ABORT: Missing valid option-a2-ffx00 digest in SHA256SUMS"
+HAS_RAM_SUMS=0
+require_sums_entry() {
+    rel_key="$1"
+    staged_file="$2"
+    exp_dig="$(awk -v k="$rel_key" '$2 == k && NF == 2 { print $1; exit }' "$RUN_TMP/SHA256SUMS")"
+    if ! is_hex64 "$exp_dig"; then
+        log_msg "ABORT: Missing or malformed SHA256SUMS entry for ${rel_key}"
         exit 1
     fi
-    got_a2="$(compute_sha256 "$A2_BIN")"
-    if [ "$got_a2" != "$exp_a2" ]; then
-        log_msg "ABORT: option-a2-ffx00 SHA-256 mismatch (expected=${exp_a2} got=${got_a2})"
+    got_dig="$(compute_sha256 "$staged_file")" || {
+        log_msg "ABORT: No SHA-256 verifier available while checking ${rel_key}"
         exit 1
-    fi
-    if [ "$ACTION" != "uninstall" ] && [ -f "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
-        exp_m="$(awk '$2 == "greenlight-usb.toml" { print $1; exit }' "$SUMS_FILE")"
-        if is_hex64 "$exp_m"; then
-            got_m="$(compute_sha256 "$MANIFEST_FILE")"
-            if [ "$got_m" != "$exp_m" ]; then
-                log_msg "ABORT: greenlight-usb.toml SHA-256 mismatch against SHA256SUMS"
-                exit 1
-            fi
-        fi
-    fi
-    if [ -z "$ALLOWLIST_OVERRIDE" ] && [ -f "$ALLOWLIST_FILE" ] && [ ! -L "$ALLOWLIST_FILE" ]; then
-        exp_al="$(awk '$2 == "greenlight-installer/bootloader-allowlist.env" { print $1; exit }' "$SUMS_FILE")"
-        if is_hex64 "$exp_al"; then
-            got_al="$(compute_sha256 "$ALLOWLIST_FILE")"
-            if [ "$got_al" != "$exp_al" ]; then
-                log_msg "ABORT: bootloader-allowlist.env SHA-256 mismatch against SHA256SUMS"
-                exit 1
-            fi
-        fi
-    fi
-fi
-
-# Helper: build write-auth flags for option-a2-ffx00
-write_auth_mode() {
-    if [ "$ALLOW_REGULAR_FILE" -eq 1 ]; then
-        printf '%s\n' "--allow-regular-file"
-    else
-        printf '%s\n' "--i-have-human-signoff-and-backup --confirm-device-size 22908928"
+    }
+    if [ "$got_dig" != "$exp_dig" ]; then
+        log_msg "ABORT: ${rel_key} SHA-256 mismatch (expected=${exp_dig} got=${got_dig})"
+        exit 1
     fi
 }
+
+if [ -z "$OPTION_A2_OVERRIDE" ]; then
+    # Fail closed: normal USB Key execution MUST have a valid, bounded, non-symlink SHA256SUMS!
+    if [ ! -f "$SUMS_FILE" ] || [ -L "$SUMS_FILE" ]; then
+        log_msg "ABORT: Missing or symlinked SHA256SUMS: $SUMS_FILE"
+        exit 1
+    fi
+    SUMS_SZ="$(wc -c < "$SUMS_FILE" | tr -d ' \t\r\n')"
+    case "$SUMS_SZ" in
+        ""|*[!0-9]*) log_msg "ABORT: Unreadable SHA256SUMS size"; exit 1 ;;
+    esac
+    if [ "$SUMS_SZ" -le 0 ] || [ "$SUMS_SZ" -gt 65536 ]; then
+        log_msg "ABORT: Invalid SHA256SUMS size (${SUMS_SZ} bytes)"
+        exit 1
+    fi
+    cp -f "$SUMS_FILE" "$RUN_TMP/SHA256SUMS"
+    HAS_RAM_SUMS=1
+    require_sums_entry "greenlight-installer/option-a2-ffx00" "$A2_BIN"
+    if [ -f "${INSTALLER_DIR}/usb-key-install.sh" ] && [ ! -L "${INSTALLER_DIR}/usb-key-install.sh" ]; then
+        cp -f "${INSTALLER_DIR}/usb-key-install.sh" "$RUN_TMP/usb-key-install.sh.check"
+        require_sums_entry "greenlight-installer/usb-key-install.sh" "$RUN_TMP/usb-key-install.sh.check"
+    fi
+fi
 
 # ===========================================================================
 # UNINSTALL MODE (restores byte-exact factory Sector 0 + 0xfe tail from USB)
@@ -422,22 +422,23 @@ if [ "$ACTION" = "uninstall" ]; then
         exit 1
     fi
     cp -f "$FACTORY_S0" "$RUN_TMP/factory-sector0.bin"
-    STOCK_SHA_ARG=""
+    set -- "$A2_BIN" revert \
+        --target "$TARGET_DEV" \
+        --factory-sector0 "$RUN_TMP/factory-sector0.bin" \
+        --restore-erased-fill
     if [ -f "${BACKUP_DIR}/stock-1-7788.sha256" ] && [ ! -L "${BACKUP_DIR}/stock-1-7788.sha256" ]; then
         saved_stk="$(tr -d ' \t\r\n' < "${BACKUP_DIR}/stock-1-7788.sha256")"
         if is_hex64 "$saved_stk"; then
-            STOCK_SHA_ARG="--expected-stock-sha256 ${saved_stk}"
+            set -- "$@" --expected-stock-sha256 "$saved_stk"
         fi
     fi
-    AUTH_FLAGS="$(write_auth_mode)"
+    if [ "$ALLOW_REGULAR_FILE" -eq 1 ]; then
+        set -- "$@" --allow-regular-file
+    else
+        set -- "$@" --i-have-human-signoff-and-backup --confirm-device-size 22908928
+    fi
     log_msg "UNINSTALL: reverting ${TARGET_DEV} to factory Sector 0 with --restore-erased-fill"
-    # shellcheck disable=SC2086
-    REV_OUT="$("$A2_BIN" revert \
-        --target "$TARGET_DEV" \
-        --factory-sector0 "$RUN_TMP/factory-sector0.bin" \
-        $STOCK_SHA_ARG \
-        --restore-erased-fill \
-        $AUTH_FLAGS 2>&1)" || {
+    REV_OUT="$("$@" 2>&1)" || {
         log_msg "UNINSTALL_FAIL: $REV_OUT"
         notify_cmu "Greenlight Uninstall Failed"
         exit 1
@@ -479,6 +480,9 @@ if [ "$SIG_SZ" -ne 64 ] && [ "$SIG_SZ" -ne 128 ] && [ "$SIG_SZ" -ne 129 ]; then
     exit 1
 fi
 cp -f "$MANIFEST_FILE" "$RUN_TMP/greenlight-usb.toml"
+if [ "$HAS_RAM_SUMS" -eq 1 ]; then
+    require_sums_entry "greenlight-usb.toml" "$RUN_TMP/greenlight-usb.toml"
+fi
 
 # Parse strict schema=1 greenlight-usb.toml (matches Track 3 passive watcher schema!)
 eval_manifest_field() {
@@ -582,21 +586,31 @@ if [ ! -f "$ALLOWLIST_FILE" ] || [ -L "$ALLOWLIST_FILE" ]; then
     exit 1
 fi
 cp -f "$ALLOWLIST_FILE" "$RUN_TMP/bootloader-allowlist.env"
+if [ "$HAS_RAM_SUMS" -eq 1 ] && [ -z "$ALLOWLIST_OVERRIDE" ]; then
+    require_sums_entry "greenlight-installer/bootloader-allowlist.env" "$RUN_TMP/bootloader-allowlist.env"
+fi
 
-MTD0_ALLOW_ARGS=""
-MTD2_ALLOW_ARGS=""
+set -- "$A2_BIN" preflight --target "$TARGET_DEV"
+if [ -n "$BOOT1_DEV" ]; then
+    set -- "$@" --boot1 "$BOOT1_DEV"
+fi
+set -- "$@" --mtd0 "$MTD0_DEV" --mtd1 "$MTD1_DEV" --mtd2 "$MTD2_DEV"
+MTD0_COUNT=0
+MTD2_COUNT=0
 while IFS= read -r aline || [ -n "$aline" ]; do
     case "$aline" in
         ""|\#*) continue ;;
         ALLOW_MTD0_SHA256=*)
             h="${aline#ALLOW_MTD0_SHA256=}"
             is_hex64 "$h" || { log_msg "ABORT [LAYER 1]: invalid ALLOW_MTD0_SHA256 entry"; exit 1; }
-            MTD0_ALLOW_ARGS="${MTD0_ALLOW_ARGS} --allow-mtd0-sha256 ${h}"
+            set -- "$@" --allow-mtd0-sha256 "$h"
+            MTD0_COUNT=$((MTD0_COUNT + 1))
             ;;
         ALLOW_MTD2_SHA256=*)
             h="${aline#ALLOW_MTD2_SHA256=}"
             is_hex64 "$h" || { log_msg "ABORT [LAYER 1]: invalid ALLOW_MTD2_SHA256 entry"; exit 1; }
-            MTD2_ALLOW_ARGS="${MTD2_ALLOW_ARGS} --allow-mtd2-sha256 ${h}"
+            set -- "$@" --allow-mtd2-sha256 "$h"
+            MTD2_COUNT=$((MTD2_COUNT + 1))
             ;;
         *)
             log_msg "ABORT [LAYER 1]: unrecognized line in bootloader-allowlist.env"
@@ -605,28 +619,15 @@ while IFS= read -r aline || [ -n "$aline" ]; do
     esac
 done < "$RUN_TMP/bootloader-allowlist.env"
 
-if [ -z "$MTD0_ALLOW_ARGS" ] || [ -z "$MTD2_ALLOW_ARGS" ]; then
+if [ "$MTD0_COUNT" -eq 0 ] || [ "$MTD2_COUNT" -eq 0 ]; then
     log_msg "ABORT [LAYER 1]: Bootloader allowlist must specify at least one mtd0 and mtd2 SHA-256"
     exit 1
 fi
-
-BOOT1_ARG=""
-if [ -n "$BOOT1_DEV" ]; then
-    BOOT1_ARG="--boot1 ${BOOT1_DEV}"
+if [ "$ALLOW_UPGRADE" -eq 1 ]; then
+    set -- "$@" --allow-upgrade
 fi
-UPGRADE_ARG=""
-[ "$ALLOW_UPGRADE" -eq 1 ] && UPGRADE_ARG="--allow-upgrade"
 
-# shellcheck disable=SC2086
-PREFLIGHT_OUT="$("$A2_BIN" preflight \
-    --target "$TARGET_DEV" \
-    $BOOT1_ARG \
-    --mtd0 "$MTD0_DEV" \
-    --mtd1 "$MTD1_DEV" \
-    --mtd2 "$MTD2_DEV" \
-    $MTD0_ALLOW_ARGS \
-    $MTD2_ALLOW_ARGS \
-    $UPGRADE_ARG 2>&1)" || {
+PREFLIGHT_OUT="$("$@" 2>&1)" || {
     log_msg "ABORT [LAYER 1/2 PREFLIGHT_FAIL]: $PREFLIGHT_OUT"
     notify_cmu "Greenlight Pre-Flight Blocked (0 bytes written)"
     exit 1
@@ -648,6 +649,9 @@ if [ "$TRY_BEFORE_FLASH" -eq 1 ]; then
         exit 1
     fi
     cp -f "$GL_BOOT_SRC" "$RUN_TMP/greenlight-boot"
+    if [ -z "$GREENLIGHT_BOOT_OVERRIDE" ] && [ "$HAS_RAM_SUMS" -eq 1 ]; then
+        require_sums_entry "greenlight-installer/greenlight-boot" "$RUN_TMP/greenlight-boot"
+    fi
     chmod 700 "$RUN_TMP/greenlight-boot"
     TRY_BOOT_DIR="${USB_DIR}/greenlight-try-ram"
     if [ ! -f "${TRY_BOOT_DIR}/cmu-boot.toml" ] || [ -L "${TRY_BOOT_DIR}/cmu-boot.toml" ]; then
@@ -707,15 +711,41 @@ else
     S0_SHA="$(compute_sha256 "$RUN_TMP/factory-sector0.bin")"
     STK0_SHA="$(compute_sha256 "$RUN_TMP/stock-toob-0-7783.bin")"
 
+    # Refuse symlinks or unexpected directories at USB backup destination BEFORE remounting/writing!
+    if [ -L "$BACKUP_DIR" ] || { [ -e "$BACKUP_DIR" ] && [ ! -d "$BACKUP_DIR" ]; }; then
+        log_msg "ABORT [LAYER 4]: Refusing symlink or non-directory at ${BACKUP_DIR}"
+        exit 1
+    fi
+    BACKUP_STK_SHA_FILE="${BACKUP_DIR}/stock-1-7788.sha256"
+    BACKUP_SUMS_FILE="${BACKUP_DIR}/SHA256SUMS"
+    for bdst in \
+        "$BACKUP_S0" "${BACKUP_S0}.tmp.$$" \
+        "$BACKUP_STOCK_IMG" "${BACKUP_STOCK_IMG}.tmp.$$" \
+        "$BACKUP_STK_SHA_FILE" "${BACKUP_STK_SHA_FILE}.tmp.$$" \
+        "$BACKUP_SUMS_FILE" "${BACKUP_SUMS_FILE}.tmp.$$"; do
+        if [ -L "$bdst" ] || [ -d "$bdst" ]; then
+            log_msg "ABORT [LAYER 4]: Refusing symlink or directory at backup path ${bdst}"
+            exit 1
+        fi
+    done
+
     remount_usb_rw
     mkdir -p "$BACKUP_DIR"
-    cp -f "$RUN_TMP/factory-sector0.bin" "$BACKUP_S0"
-    cp -f "$RUN_TMP/stock-toob-0-7783.bin" "$BACKUP_STOCK_IMG"
-    printf '%s\n' "$STOCK_1_7788_SHA" > "${BACKUP_DIR}/stock-1-7788.sha256"
-    printf '%s  ffx00-sector0.bin\n%s  stock-toob-0-7783.bin\n' "$S0_SHA" "$STK0_SHA" > "${BACKUP_DIR}/SHA256SUMS"
+    cp "$RUN_TMP/factory-sector0.bin" "${BACKUP_S0}.tmp.$$"
+    mv -f "${BACKUP_S0}.tmp.$$" "$BACKUP_S0"
+    cp "$RUN_TMP/stock-toob-0-7783.bin" "${BACKUP_STOCK_IMG}.tmp.$$"
+    mv -f "${BACKUP_STOCK_IMG}.tmp.$$" "$BACKUP_STOCK_IMG"
+    printf '%s\n' "$STOCK_1_7788_SHA" > "${BACKUP_STK_SHA_FILE}.tmp.$$"
+    mv -f "${BACKUP_STK_SHA_FILE}.tmp.$$" "$BACKUP_STK_SHA_FILE"
+    printf '%s  ffx00-sector0.bin\n%s  stock-toob-0-7783.bin\n' "$S0_SHA" "$STK0_SHA" > "${BACKUP_SUMS_FILE}.tmp.$$"
+    mv -f "${BACKUP_SUMS_FILE}.tmp.$$" "$BACKUP_SUMS_FILE"
     remount_usb_ro
 
     # Verify USB readback of saved factory backup before any flash write!
+    if [ -L "$BACKUP_S0" ] || [ -L "$BACKUP_STOCK_IMG" ]; then
+        log_msg "ABORT [LAYER 4]: Backup path became symlink after write!"
+        exit 1
+    fi
     USB_S0_CHECK="$(compute_sha256 "$BACKUP_S0")"
     USB_STK_CHECK="$(compute_sha256 "$BACKUP_STOCK_IMG")"
     if [ "$USB_S0_CHECK" != "$S0_SHA" ] || [ "$USB_STK_CHECK" != "$STK0_SHA" ]; then
@@ -728,25 +758,26 @@ fi
 # ---------------------------------------------------------------------------
 # LAYER 5 & LAYER 6: Atomic 2-Stage Commit (with Stage-0 Safe Update when upgrading)
 # ---------------------------------------------------------------------------
-AUTH_FLAGS="$(write_auth_mode)"
-INITRD_INSTALL_ARGS=""
-INITRD_VERIFY_ARGS=""
-if [ -n "$STAGED_INITRAMFS" ]; then
-    INITRD_INSTALL_ARGS="--initramfs ${STAGED_INITRAMFS} --expected-initramfs-sha256 ${M_INITRAMFS_SHA}"
-    INITRD_VERIFY_ARGS="--initramfs ${STAGED_INITRAMFS}"
-fi
-
-# shellcheck disable=SC2086
-INST_OUT="$("$A2_BIN" install \
+set -- "$A2_BIN" install \
     --target "$TARGET_DEV" \
     --zimage-dtb "$RUN_TMP/kernel.dtb" \
-    $INITRD_INSTALL_ARGS \
     --factory-sector0 "$RUN_TMP/factory-sector0.bin" \
     --cmdline "$M_CMDLINE" \
     --expected-zimage-sha256 "$M_KERNEL_SHA" \
-    --expected-stock-sha256 "$STOCK_1_7788_SHA" \
-    $UPGRADE_ARG \
-    $AUTH_FLAGS 2>&1)" || {
+    --expected-stock-sha256 "$STOCK_1_7788_SHA"
+if [ -n "$STAGED_INITRAMFS" ]; then
+    set -- "$@" --initramfs "$STAGED_INITRAMFS" --expected-initramfs-sha256 "$M_INITRAMFS_SHA"
+fi
+if [ "$ALLOW_UPGRADE" -eq 1 ]; then
+    set -- "$@" --allow-upgrade
+fi
+if [ "$ALLOW_REGULAR_FILE" -eq 1 ]; then
+    set -- "$@" --allow-regular-file
+else
+    set -- "$@" --i-have-human-signoff-and-backup --confirm-device-size 22908928
+fi
+
+INST_OUT="$("$@" 2>&1)" || {
     log_msg "ABORT [LAYER 5/6 INSTALL_FAIL]: $INST_OUT"
     notify_cmu "Greenlight Install Aborted Safely"
     exit 1
@@ -754,13 +785,15 @@ INST_OUT="$("$A2_BIN" install \
 log_msg "LAYER_5_6_INSTALL_OK: $INST_OUT"
 
 # Post-install readback verification directly from /dev/ffx00
-# shellcheck disable=SC2086
-VER_OUT="$("$A2_BIN" verify \
+set -- "$A2_BIN" verify \
     --target "$TARGET_DEV" \
     --zimage-dtb "$RUN_TMP/kernel.dtb" \
-    $INITRD_VERIFY_ARGS \
     --factory-sector0 "$RUN_TMP/factory-sector0.bin" \
-    --expected-stock-sha256 "$STOCK_1_7788_SHA" 2>&1)" || {
+    --expected-stock-sha256 "$STOCK_1_7788_SHA"
+if [ -n "$STAGED_INITRAMFS" ]; then
+    set -- "$@" --initramfs "$STAGED_INITRAMFS"
+fi
+VER_OUT="$("$@" 2>&1)" || {
     log_msg "ABORT [POST_VERIFY_FAIL]: $VER_OUT"
     notify_cmu "Greenlight Verify Failed — Keeping Safe State"
     exit 1

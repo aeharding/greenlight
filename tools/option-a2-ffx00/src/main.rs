@@ -7,11 +7,12 @@ use option_a2_ffx00::preflight::{
     Boot1CanvasState, DEFAULT_GREENLIGHT_BOOT1_MAGICS, verify_bootloader_allowlist,
     verify_clean_canvas,
 };
-use option_a2_ffx00::sha256::{Digest, Sha256};
+use option_a2_ffx00::sha256::Digest;
 use option_a2_ffx00::{
     DEFAULT_LINUX7_CMDLINE, FFX00_TOTAL_BYTES, InstallOptions, RevertOptions, SplitInstallOptions,
     WriteSafetyAuth, extract_stock_toob_image, inspect_target, install_option_a2,
     install_split_toob, revert_to_factory, verify_option_a2, verify_split_toob,
+    write_atomic_regular_backup,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -270,11 +271,13 @@ fn cmd_backup_stock(args: &[String]) -> i32 {
 
     match extract_stock_toob_image(&target, &factory_s0) {
         Ok((bytes, stock_1_7788_sha)) => {
-            let stock_0_7783_sha = Sha256::hash_bytes(&bytes);
-            if let Err(e) = std::fs::write(&out_path, &bytes) {
-                eprintln!("BACKUP_STOCK_FAIL: write {}: {e}", out_path.display());
-                return 2;
-            }
+            let stock_0_7783_sha = match write_atomic_regular_backup(&out_path, &bytes) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("BACKUP_STOCK_FAIL: {e}");
+                    return 2;
+                }
+            };
             println!(
                 "BACKUP_STOCK_OK: bytes={} stock_0_7783_sha256={} stock_1_7788_sha256={}",
                 bytes.len(),

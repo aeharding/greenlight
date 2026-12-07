@@ -274,9 +274,48 @@ if [ "$PASSIVE_ONLY" -eq 0 ]; then
     fi
 fi
 
+# Resolve canonical path (even if leaf does not exist yet) to enforce strict containment checks.
+canonicalize_path() {
+    target="$1"
+    while [ "$target" != "/" ] && [ "${target%/}" != "$target" ]; do
+        target="${target%/}"
+    done
+    tail=""
+    probe="$target"
+    while [ ! -e "$probe" ]; do
+        base="$(basename "$probe")"
+        parent="$(dirname "$probe")"
+        [ "$parent" = "$probe" ] && break
+        if [ -z "$tail" ]; then
+            tail="$base"
+        else
+            tail="${base}/${tail}"
+        fi
+        probe="$parent"
+    done
+    if [ -d "$probe" ]; then
+        base_canon="$(cd -- "$probe" && pwd -P)"
+    else
+        base_canon="$(cd -- "$(dirname "$probe")" && pwd -P)/$(basename "$probe")"
+    fi
+    if [ -n "$tail" ]; then
+        printf '%s/%s\n' "${base_canon%/}" "$tail"
+    else
+        printf '%s\n' "$base_canon"
+    fi
+}
+
 # Resolve or generate Ed25519 signing key (refuse placing private key inside STAGE_DIR!)
+STAGE_CANON="$(canonicalize_path "$STAGE_DIR")"
 if [ -n "$GEN_DEV_KEY" ]; then
     check_safe_target_path "$GEN_DEV_KEY" "--generate-dev-key"
+    KEY_CANON="$(canonicalize_path "$GEN_DEV_KEY")"
+    case "$KEY_CANON" in
+        "$STAGE_CANON"|"$STAGE_CANON"/*)
+            echo "ERROR: Refusing to place private Ed25519 key inside USB output dir ($STAGE_DIR): $GEN_DEV_KEY" >&2
+            exit 1
+            ;;
+    esac
     mkdir -p "$(dirname "$GEN_DEV_KEY")"
     umask 077
     openssl genpkey -algorithm ED25519 -out "$GEN_DEV_KEY" 2>/dev/null
@@ -287,6 +326,13 @@ else
         echo "ERROR: Missing or symlinked --signing-key: $SIGNING_KEY" >&2
         exit 1
     fi
+    KEY_CANON="$(canonicalize_path "$SIGNING_KEY")"
+    case "$KEY_CANON" in
+        "$STAGE_CANON"|"$STAGE_CANON"/*)
+            echo "ERROR: Refusing private Ed25519 key located inside USB output dir ($STAGE_DIR): $SIGNING_KEY" >&2
+            exit 1
+            ;;
+    esac
 fi
 
 # Derive Ed25519 public key PEM + exact 32-byte raw hex

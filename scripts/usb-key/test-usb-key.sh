@@ -182,10 +182,68 @@ if GL_USB_KEY_LOCK_DIR="$TMP/lock" sh "$TMP/usb-v1/greenlight-installer/usb-key-
 fi
 cmp -s "$TMP/factory-ffx00.bin" "$TMP/mock-ffx00.bin"
 
-echo "[6/10] Layers 1+2+4+5 fresh Split-TOOB install + USB factory backup + SPLIT_VERIFY_OK"
+echo "[6/10] Layers 1+2+4+5 fresh Split-TOOB install (with space in boot1 path) + negative SHA256SUMS/symlink/key-path guards"
+# [P2-2] Refuse private Ed25519 key inside --out-dir!
+if "$BUILDER" \
+    --out-dir "$TMP/usb-bad-key" \
+    --kernel "$TMP/zImage-v1-dtb" \
+    --option-a2-bin "$A2_BIN" \
+    --generate-dev-key "$TMP/usb-bad-key/private.pem" >/dev/null 2>&1; then
+    echo "FAIL: Builder must refuse placing private key inside --out-dir!" >&2
+    exit 1
+fi
+
+# [P1-1] Missing SHA256SUMS and truncated SHA256SUMS MUST fail closed (0 bytes written)!
+cp -R "$TMP/usb-v1" "$TMP/usb-missing-sums"
+rm -f "$TMP/usb-missing-sums/greenlight-installer/SHA256SUMS"
+if GL_USB_KEY_LOCK_DIR="$TMP/lock" sh "$TMP/usb-missing-sums/greenlight-installer/usb-key-install.sh" \
+    --usb-dir "$TMP/usb-missing-sums" --root "$TMP/cmu-root" --target "$TMP/mock-ffx00.bin" \
+    --boot1 "$TMP/boot1-blank.bin" --mtd0 "$TMP/mtd0.bin" --mtd1 "$TMP/mtd1-ok.bin" --mtd2 "$TMP/mtd2.bin" \
+    --allow-regular-file >/dev/null 2>&1; then
+    echo "FAIL: Missing SHA256SUMS must fail closed!" >&2
+    exit 1
+fi
+
+cp -R "$TMP/usb-v1" "$TMP/usb-trunc-sums"
+grep -v 'greenlight-usb.toml' "$TMP/usb-v1/greenlight-installer/SHA256SUMS" > "$TMP/usb-trunc-sums/greenlight-installer/SHA256SUMS"
+if GL_USB_KEY_LOCK_DIR="$TMP/lock" sh "$TMP/usb-trunc-sums/greenlight-installer/usb-key-install.sh" \
+    --usb-dir "$TMP/usb-trunc-sums" --root "$TMP/cmu-root" --target "$TMP/mock-ffx00.bin" \
+    --boot1 "$TMP/boot1-blank.bin" --mtd0 "$TMP/mtd0.bin" --mtd1 "$TMP/mtd1-ok.bin" --mtd2 "$TMP/mtd2.bin" \
+    --allow-regular-file >/dev/null 2>&1; then
+    echo "FAIL: Truncated SHA256SUMS missing greenlight-usb.toml must fail closed!" >&2
+    exit 1
+fi
+
+cp -R "$TMP/usb-v1" "$TMP/usb-trunc-allow"
+grep -v 'bootloader-allowlist.env' "$TMP/usb-v1/greenlight-installer/SHA256SUMS" > "$TMP/usb-trunc-allow/greenlight-installer/SHA256SUMS"
+if GL_USB_KEY_LOCK_DIR="$TMP/lock" sh "$TMP/usb-trunc-allow/greenlight-installer/usb-key-install.sh" \
+    --usb-dir "$TMP/usb-trunc-allow" --root "$TMP/cmu-root" --target "$TMP/mock-ffx00.bin" \
+    --boot1 "$TMP/boot1-blank.bin" --mtd0 "$TMP/mtd0.bin" --mtd1 "$TMP/mtd1-ok.bin" --mtd2 "$TMP/mtd2.bin" \
+    --allow-regular-file >/dev/null 2>&1; then
+    echo "FAIL: Truncated SHA256SUMS missing bootloader-allowlist.env must fail closed!" >&2
+    exit 1
+fi
+
+# [P1-2] Symlinked greenlight-backup dir / file MUST fail closed without clobbering sentinel!
+cp -R "$TMP/usb-v1" "$TMP/usb-sym-bkp"
+printf 'SAFE-SENTINEL' > "$TMP/sentinel-bkp.txt"
+mkdir -p "$TMP/usb-sym-bkp/greenlight-backup"
+ln -s "$TMP/sentinel-bkp.txt" "$TMP/usb-sym-bkp/greenlight-backup/ffx00-sector0.bin"
+if GL_USB_KEY_LOCK_DIR="$TMP/lock" sh "$TMP/usb-sym-bkp/greenlight-installer/usb-key-install.sh" \
+    --usb-dir "$TMP/usb-sym-bkp" --root "$TMP/cmu-root" --target "$TMP/mock-ffx00.bin" \
+    --boot1 "$TMP/boot1-blank.bin" --mtd0 "$TMP/mtd0.bin" --mtd1 "$TMP/mtd1-ok.bin" --mtd2 "$TMP/mtd2.bin" \
+    --allow-regular-file >/dev/null 2>&1; then
+    echo "FAIL: Symlinked backup output must fail closed!" >&2
+    exit 1
+fi
+[ "$(cat "$TMP/sentinel-bkp.txt")" = "SAFE-SENTINEL" ]
+cmp -s "$TMP/factory-ffx00.bin" "$TMP/mock-ffx00.bin"
+
+# [P2-3] Fresh Split-TOOB install with whitespace in --boot1 path!
+cp "$TMP/boot1-blank.bin" "$TMP/boot1 with space.bin"
 INST1_OUT="$(GL_USB_KEY_LOCK_DIR="$TMP/lock" sh "$TMP/usb-v1/greenlight-installer/usb-key-install.sh" \
     --usb-dir "$TMP/usb-v1" --root "$TMP/cmu-root" --target "$TMP/mock-ffx00.bin" \
-    --boot1 "$TMP/boot1-blank.bin" --mtd0 "$TMP/mtd0.bin" --mtd1 "$TMP/mtd1-ok.bin" --mtd2 "$TMP/mtd2.bin" \
+    --boot1 "$TMP/boot1 with space.bin" --mtd0 "$TMP/mtd0.bin" --mtd1 "$TMP/mtd1-ok.bin" --mtd2 "$TMP/mtd2.bin" \
     --allow-regular-file)"
 case "$INST1_OUT" in
     *"LAYER_1_2_OK:"*"LAYER_4_BACKUP_OK:"*"LAYER_5_6_INSTALL_OK:"*"POST_VERIFY_OK:"*"SPLIT_VERIFY_OK:"*) ;;

@@ -1217,4 +1217,73 @@ fn phase2b_pid1_flash_helper_update_and_uninstall_round_trip() {
         restored_sha, factory_full_sha,
         "flash-helper uninstall must restore byte-exact 22.9 MiB factory image (cmp=0)!"
     );
+
+    // 3. [P1-2] Verify `backup-stock --out <SYMLINK>` fails closed and does NOT clobber target!
+    let sentinel = dir.path().join("sentinel.bin");
+    fs::write(&sentinel, b"DO-NOT-CLOBBER").unwrap();
+    let sym_out = dir.path().join("symlink-backup.bin");
+    std::os::unix::fs::symlink(&sentinel, &sym_out).unwrap();
+    let bkp_sym = Command::new(bin)
+        .args([
+            "backup-stock",
+            "--target",
+            ffx.to_str().unwrap(),
+            "--factory-sector0",
+            factory_s0_path.to_str().unwrap(),
+            "--out",
+            sym_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run backup-stock onto symlink");
+    assert!(
+        !bkp_sym.status.success(),
+        "backup-stock must refuse symlink --out!"
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"DO-NOT-CLOBBER");
+
+    // Valid atomic backup-stock succeeds and verifies SHA-256 readback!
+    let real_bkp = dir.path().join("stock-0-7783.bin");
+    let bkp_ok = Command::new(bin)
+        .args([
+            "backup-stock",
+            "--target",
+            ffx.to_str().unwrap(),
+            "--factory-sector0",
+            factory_s0_path.to_str().unwrap(),
+            "--out",
+            real_bkp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run backup-stock atomic");
+    assert!(
+        bkp_ok.status.success(),
+        "backup-stock failed: {}",
+        String::from_utf8_lossy(&bkp_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&bkp_ok.stdout).contains("BACKUP_STOCK_OK: bytes=3985408"));
+
+    // 4. [P2-1] Verify resolve_flashfx_module_paths fallback for -localversion & directory scan!
+    use option_a2_ffx00::pid1_helper::{FLASHFX_MODULE_REL_PATHS, resolve_flashfx_module_paths};
+    let mods_root = dir.path().join("lib-modules");
+    for rel in FLASHFX_MODULE_REL_PATHS {
+        let p = mods_root.join("3.0.35").join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"\x7fELF").unwrap();
+    }
+    let resolved_fallback = resolve_flashfx_module_paths(&mods_root, "3.0.35-mazda-dirty");
+    assert_eq!(
+        resolved_fallback[0],
+        mods_root.join("3.0.35/kernel/datalight/ffxos/ffxos.ko")
+    );
+    let mods_alt = dir.path().join("lib-modules-alt");
+    for rel in FLASHFX_MODULE_REL_PATHS {
+        let p = mods_alt.join("3.0.35-eu-rev2").join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"\x7fELF").unwrap();
+    }
+    let resolved_scan = resolve_flashfx_module_paths(&mods_alt, "3.0.35-other");
+    assert_eq!(
+        resolved_scan[2],
+        mods_alt.join("3.0.35-eu-rev2/kernel/datalight/ffxblk/ffxblk.ko")
+    );
 }

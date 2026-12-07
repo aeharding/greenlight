@@ -1192,24 +1192,26 @@ pub fn extract_stock_toob_image(
     Ok((out, stock_protected_sha))
 }
 
-fn write_atomic_regular_backup(path: &Path, bytes: &[u8]) -> Result<Digest, OptionA2Error> {
+/// Atomically write a regular backup file (`O_NOFOLLOW | O_CLOEXEC`, `fsync`, rename, and full
+/// SHA-256 readback verification), refusing symlinks and directories at destination or temp path.
+pub fn write_atomic_regular_backup(path: &Path, bytes: &[u8]) -> Result<Digest, OptionA2Error> {
     use std::io::Write;
 
     if let Ok(sym) = std::fs::symlink_metadata(path)
-        && sym.file_type().is_symlink()
+        && (sym.file_type().is_symlink() || sym.file_type().is_dir())
     {
         return Err(OptionA2Error::ForbiddenTarget(format!(
-            "refusing symlink backup output: {}",
+            "refusing symlink or directory backup output: {}",
             path.display()
         )));
     }
     let expected = Sha256::hash_bytes(bytes);
     let tmp_path = path.with_extension("tmp-a2");
     if let Ok(sym) = std::fs::symlink_metadata(&tmp_path)
-        && sym.file_type().is_symlink()
+        && (sym.file_type().is_symlink() || sym.file_type().is_dir())
     {
         return Err(OptionA2Error::ForbiddenTarget(format!(
-            "refusing symlink temp backup path: {}",
+            "refusing symlink or directory temp backup path: {}",
             tmp_path.display()
         )));
     }
