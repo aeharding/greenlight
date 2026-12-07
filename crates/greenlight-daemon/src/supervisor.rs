@@ -15,7 +15,7 @@ use crate::input::{self, UiEvent};
 use crate::kodo_host::linux_gles::KodoGlesHost;
 use crate::kodo_host::{
     apply_daemon_view_to_kodo, apply_radio_mode_to_kodo, apply_vip_tuner_event,
-    subsys_hud_source_for_tbt_owner,
+    lifecycle_snapshot_to_kodo_ui, subsys_hud_source_for_tbt_owner,
 };
 use crate::maps::MapRuntime;
 use crate::media::{self, UsbAudioPlayer};
@@ -64,8 +64,8 @@ use greenlight_hal_mazda_gen1::vip;
 use greenlight_kodo::hal_bridge::kodo_action_to_hal_commands;
 use greenlight_kodo::state::{
     AudioSource, KodoAction, KodoEngine, KodoInput, MapOrientation, Screen, SettingCategoryId,
-    TouchEventKind, CAT_DISPLAY, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
-    SYSTEM_ROW_REVERSE_GUIDES,
+    SystemLifecycleUiState, TouchEventKind, CAT_DISPLAY, DISPLAY_ROW_TIME_FORMAT,
+    DISPLAY_ROW_TIMEZONE, SYSTEM_ROW_REVERSE_GUIDES,
 };
 use greenlight_persist::{
     Boot1Policy, Boot1Store, DEFAULT_BOOT1_DEVICE, IlluminationMode, UserSettings,
@@ -1177,6 +1177,7 @@ struct LoopCounters {
     last_cam_seq: u32,
     cam_has_frame: bool,
     last_presented_screen: Option<Screen>,
+    last_lifecycle_sync_ms: u64,
 }
 
 fn apply_prewake_outcome(
@@ -1234,6 +1235,7 @@ struct CompositorRuntime {
     // Hot-loop state & zero-alloc scratch buffers
     vhal_late_hydrated: bool,
     vhal_late_eq_hydrated: bool,
+    last_kodo_lifecycle: SystemLifecycleUiState,
     last_rev_hw: bool,
     last_frame: Instant,
     fps_timer: Instant,
@@ -1342,6 +1344,8 @@ impl CompositorRuntime {
             KodoInput::VehicleCapabilitiesUpdated(vehicle_hal.kodo_vehicle_state()),
             0.0,
         );
+        let init_kodo_lifecycle = SystemLifecycleUiState::fail_closed();
+        engine.set_system_lifecycle(init_kodo_lifecycle);
         let initial_vhal_rev = vehicle_hal.state_revision();
         let is_persistent = shared.persist_rt.storage_mode().is_persistent()
             || shared.persist_rt.is_boot1_active();
@@ -1396,6 +1400,7 @@ impl CompositorRuntime {
             boot_t,
             vhal_late_hydrated: is_persistent && initial_vhal_hydrated,
             vhal_late_eq_hydrated: is_persistent,
+            last_kodo_lifecycle: init_kodo_lifecycle,
             last_rev_hw: init_rev,
             last_frame: now,
             fps_timer: now,
@@ -1928,6 +1933,12 @@ impl CompositorRuntime {
                             let resp = self
                                 .vehicle_hal
                                 .handle_request(VehicleHalRequest::RebootToStock);
+                            if let Some(ref snap) = resp.system_lifecycle {
+                                let ui = lifecycle_snapshot_to_kodo_ui(snap);
+                                self.last_kodo_lifecycle = ui;
+                                self.engine
+                                    .handle_input(KodoInput::SystemLifecycleUpdated(ui), now_s);
+                            }
                             if !resp.status.is_ok() {
                                 eprintln!(
                                     "GREENLIGHT_REBOOT_STOCK_BLOCKED: status={} detail={}",
@@ -1939,6 +1950,64 @@ impl CompositorRuntime {
                         } else {
                             self.pairing.request_reboot_to_stock();
                         }
+                    }
+                }
+                KodoAction::RequestUninstall => {
+                    let resp = self
+                        .vehicle_hal
+                        .handle_request(VehicleHalRequest::UninstallGreenlight);
+                    if let Some(ref snap) = resp.system_lifecycle {
+                        let ui = lifecycle_snapshot_to_kodo_ui(snap);
+                        self.last_kodo_lifecycle = ui;
+                        self.engine
+                            .handle_input(KodoInput::SystemLifecycleUpdated(ui), now_s);
+                    }
+                    if !resp.status.is_ok() {
+                        eprintln!(
+                            "GREENLIGHT_UNINSTALL_BLOCKED: status={} detail={}",
+                            resp.status.as_code(),
+                            resp.detail
+                        );
+                    }
+                }
+                KodoAction::RequestUsbUpdate => {
+                    let resp = self
+                        .vehicle_hal
+                        .handle_request(VehicleHalRequest::UsbUpdate);
+                    if let Some(ref snap) = resp.system_lifecycle {
+                        let ui = lifecycle_snapshot_to_kodo_ui(snap);
+                        self.last_kodo_lifecycle = ui;
+                        self.engine
+                            .handle_input(KodoInput::SystemLifecycleUpdated(ui), now_s);
+                    }
+                    if !resp.status.is_ok() {
+                        eprintln!(
+                            "GREENLIGHT_USB_UPDATE_BLOCKED: status={} detail={}",
+                            resp.status.as_code(),
+                            resp.detail
+                        );
+                    }
+                }
+                KodoAction::DismissFirstBootNotice => {
+                    let resp = self
+                        .vehicle_hal
+                        .handle_request(VehicleHalRequest::DismissFirstBootNotice);
+                    if let Some(ref snap) = resp.system_lifecycle {
+                        let ui = lifecycle_snapshot_to_kodo_ui(snap);
+                        self.last_kodo_lifecycle = ui;
+                        self.engine
+                            .handle_input(KodoInput::SystemLifecycleUpdated(ui), now_s);
+                    }
+                }
+                KodoAction::DismissLifecycleFailure => {
+                    let resp = self
+                        .vehicle_hal
+                        .handle_request(VehicleHalRequest::DismissTransitionBlocked);
+                    if let Some(ref snap) = resp.system_lifecycle {
+                        let ui = lifecycle_snapshot_to_kodo_ui(snap);
+                        self.last_kodo_lifecycle = ui;
+                        self.engine
+                            .handle_input(KodoInput::SystemLifecycleUpdated(ui), now_s);
                     }
                 }
                 KodoAction::RequestClearPairings => {
@@ -2014,6 +2083,9 @@ impl CompositorRuntime {
                 DaemonDirective::ForwardToKodo(hk) => {
                     self.engine.handle_input(KodoInput::KeyPress(hk), now_s);
                 }
+                DaemonDirective::ForwardKeyReleaseToKodo(hk) => {
+                    self.engine.handle_input(KodoInput::KeyRelease(hk), now_s);
+                }
                 DaemonDirective::CarPlaySessionUpdated {
                     connected,
                     device_name,
@@ -2048,8 +2120,22 @@ impl CompositorRuntime {
         }
         let tbt_owner = self.subsys.modes.turn_by_turn_owner();
         self.vehicle_hal.sync_tbt_owner_from_modes(tbt_owner);
+        let mut ipc_served = 0usize;
         if let Some(ref mut vhal_srv) = self.vehicle_hal_ipc {
-            vhal_srv.poll_and_serve(4, |req| self.vehicle_hal.handle_request(req));
+            ipc_served = vhal_srv.poll_and_serve(4, |req| self.vehicle_hal.handle_request(req));
+        }
+        // Non-blocking 4 Hz (or immediate post-IPC) sync of Track 3 SystemLifecycleSnapshot ->
+        // Track 4 KodoEngine::SystemLifecycleUpdated (strictly try_lock, zero 60 Hz stalls!).
+        if (ipc_served > 0 || now_ms.saturating_sub(self.counters.last_lifecycle_sync_ms) >= 250)
+            && let Ok(lc) = self.shared.lifecycle.try_lock()
+        {
+            self.counters.last_lifecycle_sync_ms = now_ms;
+            let next_ui = lifecycle_snapshot_to_kodo_ui(&lc.snapshot(monotonic_now_ms()));
+            if next_ui != self.last_kodo_lifecycle {
+                self.last_kodo_lifecycle = next_ui;
+                self.engine
+                    .handle_input(KodoInput::SystemLifecycleUpdated(next_ui), now_s);
+            }
         }
         let vhal_rev_now = self.vehicle_hal.state_revision();
         if vhal_rev_now != self.counters.last_vhal_rev {

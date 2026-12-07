@@ -285,6 +285,10 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 }
                 _ => {}
             }
+        } else if key == CarKey::CommanderPush {
+            self.push_directive(DaemonDirective::ForwardKeyReleaseToKodo(
+                HardKey::CommanderPush,
+            ));
         }
         InputWakeDisposition::Processed
     }

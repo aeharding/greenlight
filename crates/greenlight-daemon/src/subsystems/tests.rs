@@ -1876,3 +1876,26 @@ fn issue_24_native_maps_nav_key_tbt_arbitration_and_0ms_reverse_override() {
         "Wake for Nav = On must wake sleeping night screen on native nav maneuver"
     );
 }
+
+#[test]
+fn phase2b_commander_push_press_and_release_forward_to_kodo_for_2s_hold() {
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+    subsys.init(0);
+
+    let d1 = subsys.handle_button(CarKey::CommanderPush, true, 100, &mut engine, 0.1);
+    assert_eq!(d1, InputWakeDisposition::Processed);
+    assert_eq!(
+        subsys.pop_directive(),
+        Some(DaemonDirective::ForwardToKodo(HardKey::CommanderPush))
+    );
+
+    let d2 = subsys.handle_button(CarKey::CommanderPush, false, 900, &mut engine, 0.9);
+    assert_eq!(d2, InputWakeDisposition::Processed);
+    assert_eq!(
+        subsys.pop_directive(),
+        Some(DaemonDirective::ForwardKeyReleaseToKodo(
+            HardKey::CommanderPush
+        ))
+    );
+}

@@ -144,8 +144,10 @@ pub enum DaemonDirective {
     PauseNativeUsbAudio,
     /// Resume native USB audio playback after transient borrow ends.
     ResumeNativeUsbAudio,
-    /// Forward a raw key event to `KodoEngine` (e.g. `CommanderPush`, `Back`, `Music`, `Nav`).
+    /// Forward a raw key press event to `KodoEngine` (e.g. `CommanderPush`, `Back`, `Music`, `Nav`).
     ForwardToKodo(HardKey),
+    /// Forward a physical key release event to `KodoEngine` (e.g. `CommanderPush` 2.0 s hold cancel).
+    ForwardKeyReleaseToKodo(HardKey),
     /// Notify `PairingController` of real CarPlay session connectivity & iPhone device name (#28).
     CarPlaySessionUpdated {
         connected: bool,

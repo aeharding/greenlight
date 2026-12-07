@@ -13,11 +13,17 @@
 
 use greenlight_carplay::Entity;
 use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
+use greenlight_daemon::system_lifecycle::{
+    InstallMode, SafetyInterlockBlock, SystemLifecycleSnapshot, SystemStorageMode,
+    SystemTransitionKind, SystemTransitionState, UsbKeyKind as DaemonUsbKeyKind,
+};
 use greenlight_daemon::vehicle_hal_ipc::HudGuidanceSource;
 use greenlight_hal::{TunerBand, TunerEvent};
 use greenlight_kodo::platform::{ExternalVideoFrame, DRM_FORMAT_NV12, DRM_FORMAT_YUV420};
 use greenlight_kodo::state::{
-    AudioSource, KodoEngine, KodoInput, Screen, SettingCategoryId, SettingsZone, CAT_CARPLAY,
+    AudioSource, InterlockBlockReason, KodoEngine, KodoInput, LifecycleOpKind, LifecycleOpState,
+    Screen, SettingCategoryId, SettingsZone, StackStr, StorageMode as KodoStorageMode,
+    SystemLifecycleUiState, UsbKeyKind as KodoUsbKeyKind, VerifiedUsbKeyUi, CAT_CARPLAY,
     CAT_DISPLAY, CAT_SYSTEM, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
 };
 
@@ -65,6 +71,100 @@ impl DmabufGeometry {
                 Some(self.v_offset),
             )
         }
+    }
+}
+
+/// Map a daemon [`SafetyInterlockBlock`] + live motion state 1:1 onto Kodo's zero-alloc
+/// [`InterlockBlockReason`] (`#54` <-> `#55`).
+fn map_interlock_block(block: SafetyInterlockBlock, vehicle_moving: bool) -> InterlockBlockReason {
+    match block {
+        SafetyInterlockBlock::InReverse => InterlockBlockReason::ReverseEngaged,
+        SafetyInterlockBlock::NotParked => {
+            if vehicle_moving {
+                InterlockBlockReason::VehicleMoving
+            } else {
+                InterlockBlockReason::NotParked
+            }
+        }
+        SafetyInterlockBlock::TelemetryUnavailable => InterlockBlockReason::VipTelemetryStale,
+        SafetyInterlockBlock::AccOff => InterlockBlockReason::AccOff,
+        SafetyInterlockBlock::LowBattery => InterlockBlockReason::LowBattery,
+        SafetyInterlockBlock::BackupUnverified => InterlockBlockReason::BackupUnverified,
+        SafetyInterlockBlock::Busy => InterlockBlockReason::Busy,
+    }
+}
+
+fn map_transition_kind(kind: SystemTransitionKind) -> LifecycleOpKind {
+    match kind {
+        SystemTransitionKind::RebootToStock => LifecycleOpKind::RebootToStock,
+        SystemTransitionKind::Uninstall => LifecycleOpKind::Uninstall,
+        SystemTransitionKind::Update => LifecycleOpKind::UsbUpdate,
+    }
+}
+
+/// Convert Track 3's authoritative [`SystemLifecycleSnapshot`] into Track 4's zero-allocation
+/// `Copy` [`SystemLifecycleUiState`] with strict fail-closed semantics (`#54` <-> `#55`).
+pub fn lifecycle_snapshot_to_kodo_ui(snap: &SystemLifecycleSnapshot) -> SystemLifecycleUiState {
+    let storage_mode = match snap.storage_mode {
+        SystemStorageMode::InternalPersistent => KodoStorageMode::InternalPersistent,
+        SystemStorageMode::SdCardData => KodoStorageMode::SdCardGlData,
+        SystemStorageMode::TemporaryRam => KodoStorageMode::RamOnly,
+    };
+
+    // Fail-closed Park determination: only true when confirmed stationary+parked (or bench HIL
+    // override with no live Reverse/motion/unparked signal).
+    let vehicle_parked = if snap.interlocks.reverse_active
+        || snap.vehicle_moving
+        || snap.interlocks.parked == Some(false)
+    {
+        false
+    } else if snap.interlocks.parked == Some(true) && snap.interlocks.speed_kph_x10 == Some(0) {
+        true
+    } else {
+        snap.interlocks.bench_override
+    };
+
+    let interlock_block = snap
+        .interlocks
+        .block_reasons
+        .first()
+        .copied()
+        .map(|b| map_interlock_block(b, snap.vehicle_moving));
+
+    let usb_key = snap.usb_key.as_ref().map(|k| {
+        let kind = match k.kind {
+            DaemonUsbKeyKind::Update => KodoUsbKeyKind::Update,
+            DaemonUsbKeyKind::Reinstall => KodoUsbKeyKind::Reinstall,
+        };
+        VerifiedUsbKeyUi::new(kind, &k.version, k.inserted_after_boot)
+    });
+
+    let op_state = match snap.transition {
+        SystemTransitionState::Idle => LifecycleOpState::Idle,
+        SystemTransitionState::InProgress { kind, progress_pct } => LifecycleOpState::InProgress {
+            op: map_transition_kind(kind),
+            progress_pct,
+        },
+        SystemTransitionState::Complete { kind } => LifecycleOpState::Complete {
+            op: map_transition_kind(kind),
+        },
+        SystemTransitionState::Blocked { kind, reason } => LifecycleOpState::Failed {
+            op: map_transition_kind(kind),
+            reason: Some(map_interlock_block(reason, snap.vehicle_moving)),
+            detail: StackStr::from_str_trunc(reason.user_message()),
+        },
+    };
+
+    SystemLifecycleUiState {
+        storage_mode,
+        sd_card_present: snap.sd_card_inserted,
+        direct_ibc_installed: snap.install_mode == InstallMode::DirectIbc,
+        first_boot_usb_notice: snap.first_boot_usb_present,
+        vehicle_parked,
+        speed_kph_x10: snap.interlocks.speed_kph_x10.unwrap_or(0),
+        interlock_block,
+        usb_key,
+        op_state,
     }
 }
 
@@ -1053,5 +1153,128 @@ mod tests {
         assert_eq!(released, vec![1]);
         assert!(!ring.is_live());
         assert!(!ring.has_bound_frame());
+    }
+
+    #[test]
+    fn phase2b_lifecycle_snapshot_maps_all_interlocks_usb_keys_and_transitions_1_to_1() {
+        use greenlight_daemon::system_lifecycle::{
+            VehicleSafetyInterlockSnapshot, VerifiedUsbKeyInfo,
+        };
+        use greenlight_kodo::state::HardKey;
+
+        let base_interlocks = VehicleSafetyInterlockSnapshot {
+            ready_for_flash: false,
+            reverse_active: false,
+            acc_on: true,
+            speed_kph_x10: None,
+            parked: None,
+            vip_telemetry_fresh: false,
+            battery_mv: None,
+            bench_override: false,
+            stock_backup_verified: false,
+            block_reasons: vec![SafetyInterlockBlock::TelemetryUnavailable],
+        };
+        let mut snap = SystemLifecycleSnapshot {
+            install_mode: InstallMode::DirectIbc,
+            storage_mode: SystemStorageMode::InternalPersistent,
+            storage_label: "Internal · Persistent".to_string(),
+            sd_card_inserted: false,
+            optional_sd_maps_present: false,
+            first_boot_usb_present: true,
+            vehicle_moving: false,
+            uninstall_block: Some(SafetyInterlockBlock::TelemetryUnavailable),
+            update_block: Some(SafetyInterlockBlock::TelemetryUnavailable),
+            reboot_stock_block: Some(SafetyInterlockBlock::TelemetryUnavailable),
+            usb_key: None,
+            transition: SystemTransitionState::Idle,
+            interlocks: base_interlocks,
+        };
+
+        // 1. Fail-closed startup with absent VIP telemetry -> vehicle_parked=false & VipTelemetryStale.
+        let ui0 = lifecycle_snapshot_to_kodo_ui(&snap);
+        assert_eq!(ui0.storage_mode, KodoStorageMode::InternalPersistent);
+        assert!(ui0.direct_ibc_installed);
+        assert!(ui0.first_boot_usb_notice);
+        assert!(!ui0.vehicle_parked);
+        assert_eq!(
+            ui0.interlock_block,
+            Some(InterlockBlockReason::VipTelemetryStale)
+        );
+
+        // 2. Parked @ 11.5 V with ACC ON & valid backup + verified USB key ->
+        //    Kodo allows RebootToStock while showing LowBattery for Uninstall/Update!
+        snap.interlocks.speed_kph_x10 = Some(0);
+        snap.interlocks.parked = Some(true);
+        snap.interlocks.battery_mv = Some(11_500);
+        snap.interlocks.vip_telemetry_fresh = true;
+        snap.interlocks.stock_backup_verified = true;
+        snap.interlocks.block_reasons = vec![SafetyInterlockBlock::LowBattery];
+        snap.usb_key = Some(VerifiedUsbKeyInfo {
+            kind: DaemonUsbKeyKind::Update,
+            version: "2.1.0".to_string(),
+            is_newer: true,
+            inserted_after_boot: true,
+            board: "mazda-gen1-imx6q".to_string(),
+            layout: "split-toob".to_string(),
+            mount_path: "/mnt/usb".to_string(),
+            manifest_sha256: "aa".repeat(32),
+            kernel_rel_path: "greenlight/zImage".to_string(),
+            kernel_sha256: "bb".repeat(32),
+            initramfs_rel_path: None,
+            initramfs_sha256: None,
+            cmdline: None,
+        });
+        let ui_low_batt = lifecycle_snapshot_to_kodo_ui(&snap);
+        assert!(ui_low_batt.vehicle_parked);
+        assert_eq!(
+            ui_low_batt.interlock_block,
+            Some(InterlockBlockReason::LowBattery)
+        );
+        let usb = ui_low_batt.usb_key.expect("verified USB key");
+        assert_eq!(usb.kind, KodoUsbKeyKind::Update);
+        assert_eq!(usb.version.as_str(), "2.1.0");
+        assert!(usb.inserted_after_boot);
+
+        let mut eng = KodoEngine::new_live();
+        eng.handle_input(KodoInput::SystemLifecycleUpdated(ui_low_batt), 1.0);
+        assert_eq!(
+            eng.effective_interlock_block(LifecycleOpKind::RebootToStock),
+            None
+        );
+        assert_eq!(
+            eng.effective_interlock_block(LifecycleOpKind::Uninstall),
+            Some(InterlockBlockReason::LowBattery)
+        );
+        assert_eq!(
+            eng.effective_interlock_block(LifecycleOpKind::UsbUpdate),
+            Some(InterlockBlockReason::LowBattery)
+        );
+
+        // 3. Moving vehicle maps NotParked -> VehicleMoving, Busy -> Busy, Blocked -> Failed.
+        snap.vehicle_moving = true;
+        snap.interlocks.speed_kph_x10 = Some(250);
+        snap.interlocks.parked = Some(false);
+        snap.interlocks.block_reasons = vec![SafetyInterlockBlock::NotParked];
+        snap.transition = SystemTransitionState::Blocked {
+            kind: SystemTransitionKind::Uninstall,
+            reason: SafetyInterlockBlock::Busy,
+        };
+        let ui_moving = lifecycle_snapshot_to_kodo_ui(&snap);
+        assert!(!ui_moving.vehicle_parked);
+        assert_eq!(
+            ui_moving.interlock_block,
+            Some(InterlockBlockReason::VehicleMoving)
+        );
+        assert!(matches!(
+            ui_moving.op_state,
+            LifecycleOpState::Failed {
+                op: LifecycleOpKind::Uninstall,
+                reason: Some(InterlockBlockReason::Busy),
+                ..
+            }
+        ));
+
+        // 4. KeyRelease(CommanderPush) cleanly feeds into KodoEngine without panicking.
+        eng.handle_input(KodoInput::KeyRelease(HardKey::CommanderPush), 1.1);
     }
 }
