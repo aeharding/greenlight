@@ -4554,11 +4554,11 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
         extract_stock_from_toob_bytes, plan_stock_kexec, validate_kexec_segments,
     };
 
-    // 1. Verify exact 936-byte ARMv7 hardware-quiesce + register-fixup shim assembled from
+    // 1. Verify exact 1036-byte ARMv7 hardware-quiesce + register-fixup shim assembled from
     //    board/mazda-gen1/kexec/kexec_stock_shim.S (fits easily in 4 KiB page @ 0x10003000)
     let shim = build_arm_kexec_shim(DEFAULT_STOCK_MACH_TYPE, PHYS_ATAGS_ADDR, PHYS_STOCK_ZIMAGE);
     assert_eq!(shim.len(), ARM_SHIM_BYTES);
-    assert_eq!(shim.len(), 936);
+    assert_eq!(shim.len(), 1036);
     assert!(shim.len() <= KEXEC_PAGE_SIZE);
     let shim_words: Vec<u32> = shim
         .as_chunks::<4>()
@@ -4567,18 +4567,18 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
         .map(|c| u32::from_le_bytes(*c))
         .collect();
     assert_eq!(shim_words[0], 0xf10c_00c0, "must start with cpsid if");
-    // Final jump sequence before uart_tag/literal pool (words 201..209)
+    // Final jump sequence before uart_tag/literal pool (words 225..233)
     assert_eq!(
-        &shim_words[201..209],
+        &shim_words[225..233],
         &[
             0xe3a0_0000, // mov r0, #0
             0xee07_0f15, // mcr p15, 0, r0, cr7, cr5, {0} (ICIALLU)
             0xee07_0fd5, // mcr p15, 0, r0, cr7, cr5, {6} (BPIALL)
             0xf57f_f04f, // dsb sy
             0xf57f_f06f, // isb sy
-            0xe59f_105c, // ldr r1, [pc, #92] -> lit_mach
-            0xe59f_205c, // ldr r2, [pc, #92] -> lit_atags
-            0xe59f_f05c, // ldr pc, [pc, #92] -> lit_entry
+            0xe59f_1060, // ldr r1, [pc, #96] -> lit_mach
+            0xe59f_2060, // ldr r2, [pc, #96] -> lit_atags
+            0xe59f_f060, // ldr pc, [pc, #96] -> lit_entry
         ]
     );
     // All critical i.MX6Q quiesce MMIO bases & masks present in literal pool
@@ -4586,7 +4586,8 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
         0x020a_4000u32, // GPIO3 (DO_WDI_DISABLE=1, DO_HOST1_PWR=0)
         0x020a_8000,    // GPIO4 (DO_OTG_PWR=0)
         0x020c_4000,    // CCM (CCGR1/3/5/6)
-        0x0218_4000,    // USB OTG/H1 + USBNC
+        0x0218_4000,    // USB OTG/H1 (PORTSC1.PHCD=0, USBCMD, USBNC)
+        0x020c_8000,    // ANATOP (PLL_USB1/PLL_USB2 lock = 0x3040 -> 0x80003040)
         0x020c_9000,    // USBPHY1 (+0x1000 = USBPHY2)
         0x020e_c000,    // SDMA
         0x020d_8000,    // SRC_SCR (IPU1/2 + GPU/VPU reset)

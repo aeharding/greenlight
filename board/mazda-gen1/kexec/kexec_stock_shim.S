@@ -19,17 +19,19 @@
  *      `GPC_IMR1..4 = 0`; masked bits starve WFI wakeups in `ffxblk.ko` / `v4lcapture`.
  *   3. Mainline Linux 7.3.7 leaves `GPIO5_IO20` HIGH (MAX9259 LVDS powered), `UART1` active,
  *      `CSI0_DAT11` (`0x020e0284`) parked at `ALT5` by `greenlightd`'s RX-guard, USB 5V VBUS
- *      HOT (`GPIO3_IO31=1`, `GPIO4_IO15=1`), and `USBPHY1/2` + `USBNC` with stale IRQ/burst
- *      bits; restoring exact cold-IBC state lets Stock `lvds_service` bring up MAX9259 + HDCP
- *      and Stock `fsl-ehci.0/.1` cleanly enumerate downstream USB hubs, SD reader, and Ethernet.
+ *      HOT (`GPIO3_IO31=1`, `GPIO4_IO15=1`), `PORTSC1.PHCD=1` + `PLL_USB2` powered down during
+ *      `ci_hdrc` shutdown, and `USBPHY1/2` + `USBNC` with stale IRQ/IP/burst bits; restoring
+ *      exact cold-IBC state lets Stock `lvds_service` bring up MAX9259 + HDCP and Stock
+ *      `fsl-ehci.0/.1` cleanly enumerate downstream USB hubs, SD reader, and Ethernet.
  *
  * Sequence (every poll loop strictly bounded; every gated block ungated in CCM before access):
  *   1. Disable external HW watchdog (`GPIO3_IO23 = 1`, matches IBC 0x913708) and drop USB 5V
  *      VBUS (`GPIO3_IO31 = 0`, `GPIO4_IO15 = 0`) so downstream hubs/dongles power-cycle cleanly.
  *   2. Ungate CCM_CCGR1/3/5/6 clocks for USB, SDMA, IPU1/2, UART1/2 before touching MMIO.
- *   3. Quiesce USB OTG (0x02184140) & Host1 (0x02184340) DMA controllers (RS=0 -> RST=1),
- *      restore USBNC_OTG/UH1_CTRL (0x02184800/804 = 0x1280), and soft-reset USBPHY1/2
- *      (0x020c9034/020ca034 SFTRST=1) to cold IBC state (0xC0200000).
+ *   3. Clear PORTSC1.PHCD (bit 23) on OTG (+0x184) & H1 (+0x384), lock PLL_USB1/2 (0x020c8010/20
+ *      = 0x3040 -> LOCK=1), quiesce USB OTG (+0x140) & H1 (+0x340) (RS=0 -> RST=1), restore
+ *      USBNC_OTG/UH1_CTRL (+0x800/+0x804 = 0x1280), clear USBPHY1/2 CLKGATE + IP bit 18
+ *      (0x020c9098/020ca098), and soft-reset USBPHY1/2 (SFTRST=1) to cold IBC state (0xC0200000).
  *   4. Quiesce SDMA (0x020ec000) channels & assert SDMA soft reset.
  *   5. Reset IPU1 & IPU2 via SRC_SCR (SW_IPU1_RST | SW_IPU2_RST = 0x1008).
  *   6. If VDDPU (ANATOP_REG_CORE[13:9]) != 0, ungate GPU/VPU clocks and assert SRC_SCR
@@ -97,8 +99,31 @@ kexec_stock_shim_start:
 	dsb
 	isb
 
-	/* ── 3. Quiesce USB OTG (+0x140) & Host1 (+0x340) DMA controllers ── */
+	/* ── 3. Unsuspend USB PHYs (PHCD=0, lock PLL_USB1/2), quiesce OTG/H1, reset USBNC & USBPHY1/2 ── */
 	ldr	r5, =0x02184000		/* USB base */
+	/* Clear PORTSC1.PHCD (bit 23 = 0x00800000) so PHY 480 MHz clock can run for reset & Stock */
+	ldr	r3, [r5, #0x184]	/* OTG PORTSC1 */
+	bic	r3, r3, #(1 << 23)
+	str	r3, [r5, #0x184]
+	ldr	r3, [r5, #0x384]	/* H1 PORTSC1 */
+	bic	r3, r3, #(1 << 23)
+	str	r3, [r5, #0x384]
+	dsb
+	/* Power ON & lock PLL_USB1 (0x020c8010) & PLL_USB2 (0x020c8020) = 0x00003040 -> 0x80003040 */
+	ldr	r6, =0x020c8000		/* ANATOP base */
+	movw	r3, #0x3040		/* ENABLE | POWER | EN_USB_CLKS, BYPASS=0 */
+	str	r3, [r6, #0x10]		/* PLL_USB1 */
+	str	r3, [r6, #0x20]		/* PLL_USB2 */
+	dsb
+	ldr	r2, =200000
+17:	ldr	r3, [r6, #0x10]
+	ldr	r1, [r6, #0x20]
+	and	r3, r3, r1
+	tst	r3, #(1 << 31)		/* Both PLL_USB1 & PLL_USB2 LOCK=1? */
+	bne	18f
+	subs	r2, r2, #1
+	bne	17b
+18:
 	ldr	r3, [r5, #0x140]
 	bic	r3, r3, #1		/* OTG USBCMD.RS = 0 */
 	str	r3, [r5, #0x140]
@@ -126,12 +151,16 @@ kexec_stock_shim_start:
 	movw	r3, #0x1280
 	str	r3, [r5, #0x800]
 	str	r3, [r5, #0x804]
-	/* Soft-reset USBPHY1 (0x020c9000) & USBPHY2 (0x020ca000) to cold IBC state (0xC0200000) */
-	ldr	r6, =0x020c9000		/* USBPHY1 base (+0x34 CTRL_SET, +0x38 CTRL_CLR) */
+	/* Clear USBPHY1/2 CLKGATE=0 (+0x38) & stale Linux 7 IP bit 18 (+0x98), then SFTRST=1 (+0x34) */
+	ldr	r6, =0x020c9000		/* USBPHY1 base (+0x34 CTRL_SET, +0x38 CTRL_CLR, +0x98 IP_CLR) */
 	add	r7, r6, #0x1000		/* USBPHY2 base (0x020ca000) */
 	mov	r3, #(1 << 30)		/* BM_USBPHY_CTRL_CLKGATE */
-	str	r3, [r6, #0x38]		/* USBPHY1 CLKGATE = 0 so SFTRST latches */
-	str	r3, [r7, #0x38]		/* USBPHY2 CLKGATE = 0 so SFTRST latches */
+	str	r3, [r6, #0x38]		/* USBPHY1 CLKGATE = 0 so IP_CLR & SFTRST latch */
+	str	r3, [r7, #0x38]		/* USBPHY2 CLKGATE = 0 so IP_CLR & SFTRST latch */
+	dsb
+	mov	r3, #(1 << 18)		/* Clear Linux 7 stale USBPHY_IP bit 18 (0x00040000) */
+	str	r3, [r6, #0x98]		/* USBPHY1_IP_CLR = 0x00040000 */
+	str	r3, [r7, #0x98]		/* USBPHY2_IP_CLR = 0x00040000 */
 	dsb
 	mov	r3, #(1 << 31)		/* BM_USBPHY_CTRL_SFTRST */
 	str	r3, [r6, #0x34]		/* USBPHY1 SFTRST = 1 */
