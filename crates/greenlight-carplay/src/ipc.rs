@@ -58,6 +58,10 @@ pub const MAX_OEM_ICONS_PER_CMD: usize = 8;
 pub const MAX_HUD_ROAD_NAME_CHARS: usize = 48;
 /// Maximum sanitized caller display-name length stored by `CallTimerTracker`.
 pub const MAX_CALL_DISPLAY_NAME_CHARS: usize = 64;
+/// Minimum CarPlay spoken navigation (`AltAudio`) software gain offset in dB.
+pub const MIN_NAV_GAIN_DB: f32 = -24.0;
+/// Maximum CarPlay spoken navigation (`AltAudio`) software gain offset in dB.
+pub const MAX_NAV_GAIN_DB: f32 = 12.0;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -211,6 +215,15 @@ impl ContinuityEnvelope {
                         }
                     }
                 }
+                ContinuityCommand::SetNavGain { gain_db }
+                    if !gain_db.is_finite()
+                        || !(MIN_NAV_GAIN_DB..=MAX_NAV_GAIN_DB).contains(gain_db) =>
+                {
+                    return Err(ContinuityIpcError::InvalidField {
+                        field: "gain_db",
+                        reason: "must be finite and within -24.0..=+12.0 dB",
+                    });
+                }
                 _ => {}
             }
         }
@@ -274,6 +287,8 @@ pub enum ContinuityCommand {
         fix: GnssFix,
         nmea_sentences: Vec<String>,
     },
+    /// Adjust independent CarPlay spoken navigation (`AltAudio`) software gain (`-24.0..=+12.0` dB).
+    SetNavGain { gain_db: f32 },
 }
 
 /// Events sent from `greenlight-carplay-rx` -> `greenlightd`.
@@ -314,6 +329,8 @@ pub enum ContinuityEvent {
     },
     /// iPhone sent AirPlay `/command disableBluetooth` after Wi-Fi CarPlay + iAP2 came online (Issue #11).
     DisableBluetooth { device_id: String },
+    /// Spoken CarPlay `AltAudio` stream liveness edge (true ONLY while a spoken prompt is playing).
+    AltAudioState { active: bool },
 }
 
 // ── Transport Helpers (UDP + Unix Socket NDJSON) ──────────────────────────────

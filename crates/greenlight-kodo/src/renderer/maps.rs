@@ -53,18 +53,12 @@ impl KodoRenderer {
         self.ribbons.clear();
         self.text.clear();
 
-        // 1. Honest Empty State: No `.glmap` pack installed (exact sibling to USB empty state!)
+        // 1. Honest Empty State: No `.glmap` pack installed (#60b: living cobalt mist + weaving
+        //    perspective road ribbons below y=266, zero opaque black void!)
         if !m.pack_loaded {
-            if !already_cleared_canvas {
-                self.ribbons.push_gradient_rect(
-                    0.0,
-                    0.0,
-                    SCREEN_W as f32,
-                    SCREEN_H as f32,
-                    [0.0, 0.0, 0.0, maps_vis],
-                    [0.0, 0.0, 0.0, maps_vis],
-                );
-            }
+            // Weaving cobalt-silver perspective road ribbons below the horizon
+            self.ribbons
+                .push_maps_empty_perspective_roads(f.time_s, maps_vis, day_boost);
             // Calm low-amp (0.14) cobalt-silver horizon silk arc at y=266
             self.ribbons.push_woven_silk_wave(
                 266.0,
@@ -74,6 +68,14 @@ impl KodoRenderer {
                 [0.52, 0.72, 0.96],
                 f.cp_wave,
                 0.62 * maps_vis * day_boost,
+            );
+            // Soft dark obsidian cushion behind subtitle so text stays razor-crisp over dashes
+            self.ribbons.push_gaussian_aura(
+                400.0,
+                326.0,
+                300.0,
+                32.0,
+                [0.0, 0.0, 0.0, 0.52 * maps_vis],
             );
             let (empty_title, empty_sub) = if f.lifecycle.sd_card_present {
                 (

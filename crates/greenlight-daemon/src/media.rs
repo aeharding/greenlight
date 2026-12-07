@@ -138,7 +138,7 @@ pub fn refresh_usb_music_cache() -> Vec<(String, String)> {
                     .upsert_mount(added.mount_point.clone(), report.tracks);
             }
             Err(err) => {
-                eprintln!(
+                gl_warn!(
                     "GREENLIGHT_MEDIA_SCAN_ERR: {}: {err}",
                     added.mount_point.display()
                 );
@@ -543,9 +543,9 @@ fn handle_media_cmd<S: AudioOutSink, F: PcmSourceFactory>(
                 ctrl.select_track(idx, true)
             };
             if let Err(err) = res {
-                eprintln!("GREENLIGHT_MEDIA_PLAY_ERR(idx={idx}): {err}");
+                gl_warn!("GREENLIGHT_MEDIA_PLAY_ERR(idx={idx}): {err}");
             } else if let Some(track) = ctrl.snapshot().track {
-                println!(
+                gl_log!(
                     "GREENLIGHT_AUDIO_PLAY: {} ({:.1}s, {})",
                     track.path.display(),
                     track.duration_ms as f32 / 1000.0,
@@ -564,7 +564,7 @@ fn handle_media_cmd<S: AudioOutSink, F: PcmSourceFactory>(
         }
         MediaCmd::TransientFocusRegained => {
             if let Err(err) = ctrl.on_transient_focus_regained() {
-                eprintln!("GREENLIGHT_MEDIA_REGAIN_ERR: {err}");
+                gl_warn!("GREENLIGHT_MEDIA_REGAIN_ERR: {err}");
             }
         }
         MediaCmd::YieldToProjection => {
@@ -616,7 +616,7 @@ fn run_media_worker<S: AudioOutSink, F: PcmSourceFactory>(
                 false
             }
             Err(err) => {
-                eprintln!("GREENLIGHT_MEDIA_PUMP_ERR: {err}");
+                gl_warn!("GREENLIGHT_MEDIA_PUMP_ERR: {err}");
                 false
             }
         };

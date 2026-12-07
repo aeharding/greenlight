@@ -151,11 +151,11 @@ impl ContinuityIpcBridge {
             Ok(srv) => {
                 let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600));
                 let _ = srv.set_nonblocking(true);
-                println!("GREENLIGHT_CONTINUITY_IPC_READY: {}", sock_path.display());
+                gl_log!("GREENLIGHT_CONTINUITY_IPC_READY: {}", sock_path.display());
                 Some(srv)
             }
             Err(e) => {
-                eprintln!("GREENLIGHT_CONTINUITY_UNIX_WARN: {e}");
+                gl_warn!("GREENLIGHT_CONTINUITY_UNIX_WARN: {e}");
                 None
             }
         };
@@ -165,7 +165,7 @@ impl ContinuityIpcBridge {
                 Some(ep)
             }
             Err(e) => {
-                eprintln!("GREENLIGHT_CONTINUITY_UDP_WARN: {e}");
+                gl_warn!("GREENLIGHT_CONTINUITY_UDP_WARN: {e}");
                 None
             }
         };
@@ -203,12 +203,12 @@ impl ContinuityIpcBridge {
             match srv.accept() {
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(true);
-                    println!("GREENLIGHT_CONTINUITY_CLIENT_CONNECTED");
+                    gl_log!("GREENLIGHT_CONTINUITY_CLIENT_CONNECTED");
                     self.unix_client = Some(NonBlockingUnixClient::new(stream));
                     result.accepted = true;
                 }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(e) => eprintln!("GREENLIGHT_CONTINUITY_ACCEPT_WARN: {e}"),
+                Err(e) => gl_warn!("GREENLIGHT_CONTINUITY_ACCEPT_WARN: {e}"),
             }
         }
 
@@ -216,7 +216,7 @@ impl ContinuityIpcBridge {
         if let Some(ref mut client) = self.unix_client
             && let Err(e) = client.flush_tx()
         {
-            eprintln!("GREENLIGHT_CONTINUITY_FLUSH_ERR: {e}");
+            gl_warn!("GREENLIGHT_CONTINUITY_FLUSH_ERR: {e}");
             drop_client = true;
         }
         if !drop_client
@@ -230,7 +230,7 @@ impl ContinuityIpcBridge {
                         }
                     }
                     Ok(None) => {
-                        println!("GREENLIGHT_CONTINUITY_CLIENT_DISCONNECTED");
+                        gl_log!("GREENLIGHT_CONTINUITY_CLIENT_DISCONNECTED");
                         drop_client = true;
                         break;
                     }
@@ -238,7 +238,7 @@ impl ContinuityIpcBridge {
                         break;
                     }
                     Err(e) => {
-                        eprintln!("GREENLIGHT_CONTINUITY_RECV_ERR: {e}");
+                        gl_warn!("GREENLIGHT_CONTINUITY_RECV_ERR: {e}");
                         drop_client = true;
                         break;
                     }
@@ -262,7 +262,7 @@ impl ContinuityIpcBridge {
                         break;
                     }
                     Err(e) => {
-                        eprintln!("GREENLIGHT_CONTINUITY_UDP_RECV_WARN: {e}");
+                        gl_warn!("GREENLIGHT_CONTINUITY_UDP_RECV_WARN: {e}");
                         break;
                     }
                 }
@@ -279,7 +279,7 @@ impl ContinuityIpcBridge {
         let env = ContinuityEnvelope::command(ts_ms, cmd);
         if let Some(ref mut client) = self.unix_client {
             if let Err(e) = client.queue_send(&env) {
-                eprintln!("GREENLIGHT_CONTINUITY_SEND_ERR: {e}");
+                gl_warn!("GREENLIGHT_CONTINUITY_SEND_ERR: {e}");
                 self.unix_client = None;
                 return true;
             }

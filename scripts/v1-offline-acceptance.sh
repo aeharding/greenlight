@@ -132,7 +132,7 @@ printf '__GL_UNAME=%s\\n' "$(uname -r)"
 printf '__GL_PANICS=%s\\n' "$(dmesg | grep -cE 'Oops:|Kernel panic|BUG:')"
 printf '__GL_GPIO43_VAL=%s\\n' "$(cat /sys/class/gpio/gpio43/value 2>/dev/null || echo MISSING)"
 printf '__GL_GPIO43_ALOW=%s\\n' "$(cat /sys/class/gpio/gpio43/active_low 2>/dev/null || echo MISSING)"
-printf '__GL_REV_READY=%s\\n' "$(grep -E '^REVERSE_GPIO_READY:' /tmp/greenlightd.log 2>/dev/null | tail -n 1)"
+printf '__GL_REV_READY=%s\\n' "$(grep -E '^(\[[0-9]+\.[0-9]+\] )?REVERSE_GPIO_READY:' /tmp/greenlightd.log 2>/dev/null | tail -n 1)"
 printf '__GL_VIP_ALIVE=%s\\n' "$(grep 'VIP_ALIVE' /tmp/greenlightd.log 2>/dev/null | tail -n 1)"
 printf '__GL_UI_FPS=%s\\n' "$(grep 'UI_FPS:' /tmp/greenlightd.log 2>/dev/null | tail -n 1)"
 BS=MISSING
@@ -206,7 +206,7 @@ else:
     boot_ok, boot_detail = parse_boot_state_lines(boot_state_raw.split(";"), min_remaining=2)
 
 rev_ready_line = kv("REV_READY")
-rev_ready_ok = bool(re.match(r"^REVERSE_GPIO_READY:.*\bhealthy=true\b", rev_ready_line, re.ASCII))
+rev_ready_ok = bool(re.match(r"^(?:\[\d+\.\d+\]\s+)?REVERSE_GPIO_READY:.*\bhealthy=true\b", rev_ready_line, re.ASCII))
 
 check("kernel_mainline_7", "7.3.7-greenlight" in kv("UNAME"), kv("UNAME") or "missing")
 check("zero_kernel_panics", kv("PANICS") == "0", f"panics={kv('PANICS') or 'missing'}")
@@ -380,9 +380,9 @@ if log is None:
     panic_ok, panic_detail = False, log_err
 else:
     lines = log.splitlines()
-    ready_ok = any(re.match(r"^REVERSE_GPIO_READY:.*\bhealthy=true\b", ln, re.ASCII) for ln in lines)
-    last_fault = max((i for i, ln in enumerate(lines) if ln.startswith("REVERSE_GPIO_FAULT:")), default=-1)
-    last_recov = max((i for i, ln in enumerate(lines) if ln.startswith("REVERSE_GPIO_RECOVERED:")), default=-1)
+    ready_ok = any(re.match(r"^(?:\[\d+\.\d+\]\s+)?REVERSE_GPIO_READY:.*\bhealthy=true\b", ln, re.ASCII) for ln in lines)
+    last_fault = max((i for i, ln in enumerate(lines) if re.match(r"^(?:\[\d+\.\d+\]\s+)?REVERSE_GPIO_FAULT:", ln, re.ASCII)), default=-1)
+    last_recov = max((i for i, ln in enumerate(lines) if re.match(r"^(?:\[\d+\.\d+\]\s+)?REVERSE_GPIO_RECOVERED:", ln, re.ASCII)), default=-1)
     unrecovered_fault = last_fault > last_recov
     if not ready_ok:
         gpio_ok, gpio_detail = False, "missing single-line 'REVERSE_GPIO_READY: ... healthy=true' in greenlightd.log"

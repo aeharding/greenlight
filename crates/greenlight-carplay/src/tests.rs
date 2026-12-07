@@ -1567,3 +1567,42 @@ fn bench_gps_opt_in_fails_closed_for_incar_safety() {
     let fix = feed.next_fix(0);
     assert!((fix.latitude_deg - 43.0731).abs() < 1e-4);
 }
+
+#[test]
+fn drive7_alt_audio_state_and_set_nav_gain_wire_contract() {
+    // Exact JSON wire contract shared with greenlight-carplay-rx v3.6.0
+    let rx_alt_on = r#"{"v":1,"ts_ms":1234,"event":{"type":"alt_audio_state","active":true}}"#;
+    let parsed_on = ContinuityEnvelope::from_ndjson_line(rx_alt_on).unwrap();
+    assert_eq!(
+        parsed_on,
+        ContinuityEnvelope::event(1234, ContinuityEvent::AltAudioState { active: true })
+    );
+
+    let rx_alt_off = r#"{"v":1,"ts_ms":1235,"event":{"type":"alt_audio_state","active":false}}"#;
+    let parsed_off = ContinuityEnvelope::from_ndjson_line(rx_alt_off).unwrap();
+    assert_eq!(
+        parsed_off,
+        ContinuityEnvelope::event(1235, ContinuityEvent::AltAudioState { active: false })
+    );
+
+    let cmd = ContinuityEnvelope::command(5000, ContinuityCommand::SetNavGain { gain_db: -3.0 });
+    let wire = cmd.to_ndjson_line().unwrap();
+    assert_eq!(
+        wire.trim(),
+        r#"{"v":1,"ts_ms":5000,"cmd":{"type":"set_nav_gain","gain_db":-3.0}}"#
+    );
+    assert_eq!(ContinuityEnvelope::from_ndjson_line(&wire).unwrap(), cmd);
+
+    // Out-of-range gain_db fails closed!
+    let too_low = r#"{"v":1,"ts_ms":1,"cmd":{"type":"set_nav_gain","gain_db":-24.5}}"#;
+    let too_high = r#"{"v":1,"ts_ms":1,"cmd":{"type":"set_nav_gain","gain_db":12.5}}"#;
+    for bad in [too_low, too_high] {
+        assert!(matches!(
+            ContinuityEnvelope::from_ndjson_line(bad),
+            Err(ContinuityIpcError::InvalidField {
+                field: "gain_db",
+                ..
+            })
+        ));
+    }
+}

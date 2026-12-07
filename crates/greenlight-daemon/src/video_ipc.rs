@@ -106,7 +106,7 @@ impl VideoIpcServer {
             unsafe { libc::close(fd) };
             return None;
         }
-        println!("GREENLIGHT_VIDEO_IPC_READY: unix://{path}");
+        gl_log!("GREENLIGHT_VIDEO_IPC_READY: unix://{path}");
         Some(Self {
             listen_fd: fd,
             client_fd: None,
@@ -128,7 +128,7 @@ impl VideoIpcServer {
                 unsafe { libc::close(old) };
             }
             self.client_fd = Some(cfd);
-            println!("GREENLIGHT_VIDEO_IPC_CONNECTED: fd={cfd}");
+            gl_log!("GREENLIGHT_VIDEO_IPC_CONNECTED: fd={cfd}");
             return true;
         }
         false

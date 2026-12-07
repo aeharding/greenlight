@@ -2033,7 +2033,7 @@ pub mod linux_bluez {
         persist_rt: &Arc<PersistRuntime>,
     ) {
         if reverse_guard.is_effective_reverse() {
-            eprintln!("GREENLIGHT_REBOOT_STOCK_BLOCKED: FMVSS 111 Reverse gear engaged");
+            gl_warn!("GREENLIGHT_REBOOT_STOCK_BLOCKED: FMVSS 111 Reverse gear engaged");
             let _ = ev_tx.try_send(BtBackendEvent::Notice(
                 "Cannot Reboot While in Reverse".to_string(),
             ));
@@ -2047,7 +2047,7 @@ pub mod linux_bluez {
             "/usr/local/bin/greenlight-boot",
         ]);
         let Some(bin) = boot_bin else {
-            eprintln!("GREENLIGHT_REBOOT_STOCK_UNAVAILABLE: greenlight-boot not installed");
+            gl_warn!("GREENLIGHT_REBOOT_STOCK_UNAVAILABLE: greenlight-boot not installed");
             let _ = ev_tx.try_send(BtBackendEvent::Notice(
                 "Stock Mazda Boot Unavailable".to_string(),
             ));
@@ -2057,7 +2057,7 @@ pub mod linux_bluez {
         let mount_bin = find_binary(&["/bin/mount", "/sbin/mount", "/usr/bin/mount"]);
         let umount_bin = find_binary(&["/bin/umount", "/sbin/umount", "/usr/bin/umount"]);
         let (Some(mount_bin), Some(umount_bin)) = (mount_bin, umount_bin) else {
-            eprintln!("GREENLIGHT_REBOOT_STOCK_ERR: mount/umount missing");
+            gl_warn!("GREENLIGHT_REBOOT_STOCK_ERR: mount/umount missing");
             let _ = ev_tx.try_send(BtBackendEvent::Notice(
                 "Stock Mazda Boot Unavailable".to_string(),
             ));
@@ -2075,7 +2075,7 @@ pub mod linux_bluez {
 
         if let Some((dev, fstype, is_ro)) = parse_proc_mounts_entry(&proc_mounts, &boot_dir) {
             if !is_safe_removable_vfat_device(&dev, &fstype) {
-                eprintln!(
+                gl_warn!(
                     "GREENLIGHT_REBOOT_STOCK_REFUSED: {boot_dir} mounted on non-removable/non-vfat {dev} ({fstype})"
                 );
                 let _ = ev_tx.try_send(BtBackendEvent::Notice(
@@ -2091,7 +2091,7 @@ pub mod linux_bluez {
                 .map(|s| s.success())
                 .unwrap_or(false);
                 if !ok {
-                    eprintln!("GREENLIGHT_REBOOT_STOCK_ERR: remount RW failed for {boot_dir}");
+                    gl_warn!("GREENLIGHT_REBOOT_STOCK_ERR: remount RW failed for {boot_dir}");
                     let _ = ev_tx.try_send(BtBackendEvent::Notice(
                         "Stock Mazda Boot Unavailable".to_string(),
                     ));
@@ -2102,7 +2102,7 @@ pub mod linux_bluez {
         } else {
             // Issue #26 settle-boot.sh unmounts /mnt/cmuboot after boot: locate & mount removable FAT32 CMUBOOT!
             let Some(dev) = find_cmuboot_removable_device() else {
-                eprintln!("GREENLIGHT_REBOOT_STOCK_ERR: removable FAT32 CMUBOOT not found");
+                gl_warn!("GREENLIGHT_REBOOT_STOCK_ERR: removable FAT32 CMUBOOT not found");
                 let _ = ev_tx.try_send(BtBackendEvent::Notice(
                     "Stock Mazda Boot Unavailable".to_string(),
                 ));
@@ -2124,7 +2124,7 @@ pub mod linux_bluez {
             .map(|s| s.success())
             .unwrap_or(false);
             if !ok {
-                eprintln!("GREENLIGHT_REBOOT_STOCK_ERR: mount {dev} -> {boot_dir} failed");
+                gl_warn!("GREENLIGHT_REBOOT_STOCK_ERR: mount {dev} -> {boot_dir} failed");
                 let _ = ev_tx.try_send(BtBackendEvent::Notice(
                     "Stock Mazda Boot Unavailable".to_string(),
                 ));
@@ -2141,7 +2141,7 @@ pub mod linux_bluez {
 
         // Run greenlight-boot skip-once --boot-dir <boot_dir> only if cmu-boot.toml is verified
         let skip_ok = if toml_ok {
-            println!("GREENLIGHT_REBOOT_STOCK: invoking {bin} skip-once --boot-dir {boot_dir}");
+            gl_log!("GREENLIGHT_REBOOT_STOCK: invoking {bin} skip-once --boot-dir {boot_dir}");
             run_status_with_timeout(
                 Command::new(&bin).args(["skip-once", "--boot-dir", &boot_dir]),
                 SKIP_ONCE_TIMEOUT,
@@ -2149,7 +2149,7 @@ pub mod linux_bluez {
             .map(|s| s.success())
             .unwrap_or(false)
         } else {
-            eprintln!(
+            gl_warn!(
                 "GREENLIGHT_REBOOT_STOCK_ERR: {} missing or not a regular file",
                 toml_path.display()
             );
@@ -2180,7 +2180,7 @@ pub mod linux_bluez {
         };
 
         if !skip_ok || !restore_ok {
-            eprintln!(
+            gl_warn!(
                 "GREENLIGHT_REBOOT_STOCK_ERR: skip_ok={skip_ok} restore_ok={restore_ok} — aborting reboot"
             );
             let _ = ev_tx.try_send(BtBackendEvent::Notice(
@@ -2202,7 +2202,7 @@ pub mod linux_bluez {
             "/usr/bin/greenlight-persist",
             "/usr/local/bin/greenlight-persist",
         ]) {
-            println!("GREENLIGHT_REBOOT_STOCK: quiescing GL_DATA via {persist_bin}");
+            gl_log!("GREENLIGHT_REBOOT_STOCK: quiescing GL_DATA via {persist_bin}");
             let _ = run_status_with_timeout(
                 Command::new(&persist_bin).arg("quiesce"),
                 SUBPROCESS_TIMEOUT,
@@ -2219,14 +2219,14 @@ pub mod linux_bluez {
             if we_quiesced {
                 let _ = persist_rt.trigger_acc_on_resume();
             }
-            eprintln!("GREENLIGHT_REBOOT_STOCK_BLOCKED: Reverse engaged prior to reboot");
+            gl_warn!("GREENLIGHT_REBOOT_STOCK_BLOCKED: Reverse engaged prior to reboot");
             let _ = ev_tx.try_send(BtBackendEvent::Notice(
                 "Cannot Reboot While in Reverse".to_string(),
             ));
             return;
         }
 
-        println!("GREENLIGHT_REBOOT_STOCK: skip-once armed & quiesced -> rebooting to Stock Mazda");
+        gl_log!("GREENLIGHT_REBOOT_STOCK: skip-once armed & quiesced -> rebooting to Stock Mazda");
         // Try standard reboot paths (including BusyBox `/bin/reboot`), then `-f`, then `RB_AUTOBOOT`
         // so reboot works even under BusyBox `/init` where PID 1 is `/bin/sh`!
         if let Some(rb) = find_binary(&["/sbin/reboot", "/bin/reboot", "/usr/sbin/reboot"]) {
@@ -2405,7 +2405,7 @@ pub mod linux_bluez {
                     .is_none_or(|prev| now_miss.duration_since(prev) >= Duration::from_secs(2));
                 if should_report {
                     *last_missing_bin_at = Some(now_miss);
-                    eprintln!(
+                    gl_warn!(
                         "GREENLIGHT_BLUEZ_BIN_MISSING: bluetoothctl not found in /usr/bin, /bin, or /usr/sbin"
                     );
                     let _ = ev_tx.try_send(BtBackendEvent::Notice(
@@ -2439,7 +2439,7 @@ pub mod linux_bluez {
                     EnsureSessionOutcome::Spawned
                 }
                 Err(e) => {
-                    eprintln!("GREENLIGHT_BLUEZ_PTY_WARN: {e}");
+                    gl_warn!("GREENLIGHT_BLUEZ_PTY_WARN: {e}");
                     *next_spawn_at = Instant::now() + Duration::from_secs(*backoff_s);
                     *backoff_s = (*backoff_s * 2).min(5);
                     EnsureSessionOutcome::RetryLater
@@ -2482,7 +2482,7 @@ pub mod linux_bluez {
                         }
                         startup_ready_emitted = true;
                         let paired_count = last_emitted_paired.len();
-                        println!("GREENLIGHT_BLUEZ_STARTUP_READY: paired_count={paired_count}");
+                        gl_log!("GREENLIGHT_BLUEZ_STARTUP_READY: paired_count={paired_count}");
                         let _ = ev_tx.try_send(BtBackendEvent::BluezReady { paired_count });
                     }
                 }
@@ -2556,7 +2556,7 @@ pub mod linux_bluez {
                         Ok(n) => {
                             for line in s.scanner.feed_bytes(&raw_buf[..n]) {
                                 if should_log_bluez_pty_line(&line) {
-                                    println!("GREENLIGHT_BLUEZ_PTY: {line}");
+                                    gl_log!("GREENLIGHT_BLUEZ_PTY: {line}");
                                 }
                                 let was_failed = s.init_gate.agent_failed();
                                 let elapsed_ms = s.spawned_at.elapsed().as_millis() as u64;
@@ -2568,7 +2568,7 @@ pub mod linux_bluez {
                                     last_discoverable_timeout_s,
                                 );
                                 if !was_failed && s.init_gate.agent_failed() {
-                                    eprintln!("GREENLIGHT_BLUEZ_AGENT_REGISTER_ERR: {line}");
+                                    gl_warn!("GREENLIGHT_BLUEZ_AGENT_REGISTER_ERR: {line}");
                                 }
                                 if !gate_cmds.is_empty() {
                                     let mut ok = true;
@@ -2596,7 +2596,7 @@ pub mod linux_bluez {
                                         passkey,
                                     });
                                 } else if is_bluetoothctl_authorize_prompt(&line) {
-                                    println!("GREENLIGHT_BLUEZ_AUTH_AUTO_ACCEPT: {line}");
+                                    gl_log!("GREENLIGHT_BLUEZ_AUTH_AUTO_ACCEPT: {line}");
                                     if !s.write_cmd("yes") {
                                         pty_broken = true;
                                         break;
@@ -2643,7 +2643,7 @@ pub mod linux_bluez {
                                                 if let Some(trust_cmd) =
                                                     format_bluetoothctl_trust_cmd(&addr)
                                                 {
-                                                    println!(
+                                                    gl_log!(
                                                         "GREENLIGHT_BLUEZ_PAIRED_TRUST: {trust_cmd}"
                                                     );
                                                     if !s.write_cmd(&trust_cmd) {
@@ -2726,19 +2726,19 @@ pub mod linux_bluez {
                 );
                 if !tick_cmds.is_empty() {
                     if !prev_ready && s.init_gate.is_ready() {
-                        println!(
+                        gl_log!(
                             "GREENLIGHT_BLUEZ_AGENT_FALLBACK_FLUSH: elapsed_ms={elapsed_ms}"
                         );
                     }
                     if s.init_gate.discoverable_retries_used() > prev_disc_retries {
-                        println!(
+                        gl_log!(
                             "GREENLIGHT_BLUEZ_DISCOVERABLE_RETRY: attempt={}/{} elapsed_ms={elapsed_ms}",
                             s.init_gate.discoverable_retries_used(),
                             BLUEZ_MODE_MAX_RETRIES
                         );
                     }
                     if s.init_gate.pairable_retries_used() > prev_pair_retries {
-                        println!(
+                        gl_log!(
                             "GREENLIGHT_BLUEZ_PAIRABLE_RETRY: attempt={}/{} elapsed_ms={elapsed_ms}",
                             s.init_gate.pairable_retries_used(),
                             BLUEZ_MODE_MAX_RETRIES
@@ -2874,7 +2874,7 @@ pub mod linux_bluez {
                                     last_dev_addr.as_str()
                                 };
                                 let cmds = build_post_ssp_accept_cmds(target_mac);
-                                println!(
+                                gl_log!(
                                     "GREENLIGHT_BLUEZ_SSP_ACCEPT: addr={} cmds={:?}",
                                     target_mac, cmds
                                 );
@@ -3079,7 +3079,7 @@ pub mod linux_bluez {
                         ));
                     }
                     WorkerCmd::RetryCarPlay => {
-                        println!("GREENLIGHT_CARPLAY_RETRY_REQUESTED");
+                        gl_log!("GREENLIGHT_CARPLAY_RETRY_REQUESTED");
                     }
                     WorkerCmd::RebootToStock => {
                         execute_reboot_to_stock(&ev_tx, &reverse_guard, &persist_rt);

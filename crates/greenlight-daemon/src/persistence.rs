@@ -664,7 +664,7 @@ impl PersistRuntime {
                 let s_gen = mgr.settings_generation();
                 let pairings = mgr.carplay_pairings().clone();
                 let p_gen = mgr.pairings_generation();
-                println!(
+                gl_log!(
                     "GREENLIGHT_PERSIST_INIT: mode={:?} settings_load={:?} pairings_load={:?} controllers={}",
                     mode,
                     mgr.settings_load_status(),
@@ -735,7 +735,7 @@ impl PersistRuntime {
                 }
             }
             Err(e) => {
-                eprintln!("GREENLIGHT_PERSIST_WORKER_SPAWN_ERR: {e}");
+                gl_warn!("GREENLIGHT_PERSIST_WORKER_SPAWN_ERR: {e}");
             }
         }
 
@@ -1177,7 +1177,7 @@ impl PersistRuntime {
                 true
             }
             Err(e) => {
-                eprintln!("GREENLIGHT_PERSIST_QUIESCE_SPAWN_ERR: {e}");
+                gl_warn!("GREENLIGHT_PERSIST_QUIESCE_SPAWN_ERR: {e}");
                 if let Ok(mut g) = self.shared.lock() {
                     g.quiesce_retrigger_needed = true;
                     self.cvar.notify_all();
@@ -1544,7 +1544,7 @@ impl PersistRuntime {
             None => {
                 let opened =
                     PersistManager::open(self.cfg.persist.clone(), (self.platform_factory)());
-                println!(
+                gl_log!(
                     "GREENLIGHT_PERSIST_INIT: mode={:?} settings_load={:?} pairings_load={:?} controllers={}",
                     opened.storage_mode(),
                     opened.settings_load_status(),
@@ -1554,7 +1554,7 @@ impl PersistRuntime {
                 let boot1_loaded = if !opened.storage_mode().is_persistent() {
                     boot1_store.as_ref().and_then(|b1| match b1.load_vault() {
                         Ok(v) => {
-                            println!(
+                            gl_log!(
                                 "GREENLIGHT_PERSIST_BOOT1_INIT: bytes={} slot={:?} seq={} controllers={} fallback={}",
                                 b1.device_bytes(),
                                 v.active_slot,
@@ -1565,7 +1565,7 @@ impl PersistRuntime {
                             Some(v.bundle)
                         }
                         Err(e) => {
-                            eprintln!("GREENLIGHT_PERSIST_BOOT1_LOAD_WARN: {e}");
+                            gl_warn!("GREENLIGHT_PERSIST_BOOT1_LOAD_WARN: {e}");
                             None
                         }
                     })
@@ -1650,7 +1650,7 @@ impl PersistRuntime {
                                 Self::record_quiesce_completion_locked(&mut g, active, report);
                             }
                             Err(TryRecvError::Disconnected) => {
-                                eprintln!(
+                                gl_warn!(
                                     "GREENLIGHT_PERSIST_QUIESCE_WARN: quiesce worker disconnected without report"
                                 );
                                 g.active_quiesce = None;
@@ -1984,7 +1984,7 @@ impl PersistRuntime {
                             Err(RecvTimeoutError::Disconnected) => {
                                 // Quiesce thread exited without sending report: never spin; proceed to
                                 // direct worker quiesce if ACC is still OFF.
-                                eprintln!(
+                                gl_warn!(
                                     "GREENLIGHT_PERSIST_QUIESCE_WARN: quiesce task disconnected during retry"
                                 );
                                 if let Ok(mut g) = self.shared.lock() {
@@ -2029,7 +2029,7 @@ impl PersistRuntime {
                             }
                             Err(RecvTimeoutError::Timeout) => {
                                 // Never prematurely mark Active while a quiesce thread is still running!
-                                eprintln!(
+                                gl_warn!(
                                     "GREENLIGHT_PERSIST_RESUME_WAIT_WARN: quiesce task still running (timeout)"
                                 );
                                 if let Ok(mut g) = self.shared.lock() {
@@ -2045,7 +2045,7 @@ impl PersistRuntime {
                             Err(RecvTimeoutError::Disconnected) => {
                                 // Quiesce thread exited without sending report: never spin; proceed
                                 // to resume_writable() (which checks /proc/mounts for RO).
-                                eprintln!(
+                                gl_warn!(
                                     "GREENLIGHT_PERSIST_RESUME_WAIT_WARN: quiesce task disconnected"
                                 );
                                 if let Ok(mut g) = self.shared.lock() {
@@ -2066,7 +2066,7 @@ impl PersistRuntime {
                     }
                     match mgr.resume_writable() {
                         Ok(()) => {
-                            println!("GREENLIGHT_PERSIST_RESUME_RW_OK");
+                            gl_log!("GREENLIGHT_PERSIST_RESUME_RW_OK");
                             if let Ok(mut g) = self.shared.lock() {
                                 g.last_resume_error = None;
                                 g.worker_resumes_completed += 1;
@@ -2080,7 +2080,7 @@ impl PersistRuntime {
                             }
                         }
                         Err(e) => {
-                            eprintln!("GREENLIGHT_PERSIST_RESUME_RW_WARN: {e}");
+                            gl_warn!("GREENLIGHT_PERSIST_RESUME_RW_WARN: {e}");
                             if let Ok(mut g) = self.shared.lock() {
                                 g.last_resume_error = Some(e.to_string());
                             }
@@ -2111,12 +2111,12 @@ impl PersistRuntime {
                                     g.pairings_gen = mgr.pairings_generation();
                                 }
                                 zeroize_string(&mut psk);
-                                println!(
+                                gl_log!(
                                     "GREENLIGHT_PERSIST_WIFI_PSK_READY: persistent=true outcome={outcome:?}"
                                 );
                             }
                             Err(e) => {
-                                eprintln!("GREENLIGHT_PERSIST_WIFI_PSK_WARN: {e}");
+                                gl_warn!("GREENLIGHT_PERSIST_WIFI_PSK_WARN: {e}");
                             }
                         }
                     } else if let Some(ref b1) = boot1_store {
@@ -2131,7 +2131,7 @@ impl PersistRuntime {
                             None => match generate_wpa2_passphrase() {
                                 Ok(s) => (s, true),
                                 Err(e) => {
-                                    eprintln!("GREENLIGHT_PERSIST_BOOT1_WIFI_PSK_GEN_WARN: {e}");
+                                    gl_warn!("GREENLIGHT_PERSIST_BOOT1_WIFI_PSK_GEN_WARN: {e}");
                                     continue;
                                 }
                             },
@@ -2140,7 +2140,7 @@ impl PersistRuntime {
                             boot1_bundle.wifi_psk = Some(psk.clone());
                             boot1_bundle.pairings.wifi_wpa2_passphrase = Some(psk.clone());
                             if let Err(e) = b1.save_vault(&boot1_bundle, 0) {
-                                eprintln!("GREENLIGHT_PERSIST_BOOT1_WIFI_PSK_WARN: {e}");
+                                gl_warn!("GREENLIGHT_PERSIST_BOOT1_WIFI_PSK_WARN: {e}");
                                 zeroize_string(&mut psk);
                                 continue;
                             }
@@ -2166,7 +2166,7 @@ impl PersistRuntime {
                             }
                         }
                         zeroize_string(&mut psk);
-                        println!(
+                        gl_log!(
                             "GREENLIGHT_PERSIST_WIFI_PSK_READY: backend=boot1 generated={needs_save}"
                         );
                     }
@@ -2197,7 +2197,7 @@ impl PersistRuntime {
                                 }
                             }
                             Err(e) => {
-                                eprintln!("GREENLIGHT_PERSIST_SETTINGS_SAVE_WARN: {e}");
+                                gl_warn!("GREENLIGHT_PERSIST_SETTINGS_SAVE_WARN: {e}");
                                 if let Ok(mut g) = self.shared.lock()
                                     && g.settings_rev == rev
                                 {
@@ -2219,7 +2219,7 @@ impl PersistRuntime {
                                 }
                             }
                             Err(e) => {
-                                eprintln!("GREENLIGHT_PERSIST_BOOT1_SETTINGS_SAVE_WARN: {e}");
+                                gl_warn!("GREENLIGHT_PERSIST_BOOT1_SETTINGS_SAVE_WARN: {e}");
                                 if let Ok(mut g) = self.shared.lock()
                                     && g.settings_rev == rev
                                 {
@@ -2260,7 +2260,7 @@ impl PersistRuntime {
                             Err(e) => {
                                 // P0-2: NEVER clear pairings_dirty=false on write error (e.g. EROFS)!
                                 // Keep dirty with retry backoff; cleared immediately on ResumeWritable.
-                                eprintln!("GREENLIGHT_PERSIST_PAIRINGS_SAVE_WARN: {e}");
+                                gl_warn!("GREENLIGHT_PERSIST_PAIRINGS_SAVE_WARN: {e}");
                                 if let Ok(mut g) = self.shared.lock()
                                     && g.pairings_rev == rev
                                 {
@@ -2285,7 +2285,7 @@ impl PersistRuntime {
                                 }
                             }
                             Err(e) => {
-                                eprintln!("GREENLIGHT_PERSIST_BOOT1_PAIRINGS_SAVE_WARN: {e}");
+                                gl_warn!("GREENLIGHT_PERSIST_BOOT1_PAIRINGS_SAVE_WARN: {e}");
                                 if let Ok(mut g) = self.shared.lock()
                                     && g.pairings_rev == rev
                                 {
@@ -2299,13 +2299,13 @@ impl PersistRuntime {
                     if mgr.storage_mode().is_persistent() {
                         match mgr.clear_vault(&kind) {
                             Ok(out) => {
-                                println!("GREENLIGHT_PERSIST_VAULT_CLEARED: {out:?}");
+                                gl_log!("GREENLIGHT_PERSIST_VAULT_CLEARED: {out:?}");
                                 if let Ok(mut g) = self.shared.lock() {
                                     g.worker_writes_completed += 1;
                                 }
                             }
                             Err(e) => {
-                                eprintln!("GREENLIGHT_PERSIST_VAULT_CLEAR_WARN({kind}): {e}");
+                                gl_warn!("GREENLIGHT_PERSIST_VAULT_CLEAR_WARN({kind}): {e}");
                             }
                         }
                     } else if let Some(ref b1) = boot1_store {
@@ -2323,13 +2323,13 @@ impl PersistRuntime {
                         if cleared {
                             match b1.save_vault(&boot1_bundle, 0) {
                                 Ok((slot, seq)) => {
-                                    println!("GREENLIGHT_PERSIST_BOOT1_VAULT_CLEARED: {kind} slot={slot:?} seq={seq}");
+                                    gl_log!("GREENLIGHT_PERSIST_BOOT1_VAULT_CLEARED: {kind} slot={slot:?} seq={seq}");
                                     if let Ok(mut g) = self.shared.lock() {
                                         g.worker_writes_completed += 1;
                                     }
                                 }
                                 Err(e) => {
-                                    eprintln!("GREENLIGHT_PERSIST_BOOT1_VAULT_CLEAR_WARN({kind}): {e}");
+                                    gl_warn!("GREENLIGHT_PERSIST_BOOT1_VAULT_CLEAR_WARN({kind}): {e}");
                                 }
                             }
                         }
@@ -2340,14 +2340,14 @@ impl PersistRuntime {
                         match mgr.sync_all_vaults() {
                             Ok(outcomes) => {
                                 for out in outcomes {
-                                    println!("GREENLIGHT_PERSIST_VAULT_SYNC: {out:?}");
+                                    gl_log!("GREENLIGHT_PERSIST_VAULT_SYNC: {out:?}");
                                 }
                                 if let Ok(mut g) = self.shared.lock() {
                                     g.worker_writes_completed += 1;
                                 }
                             }
                             Err(e) => {
-                                eprintln!("GREENLIGHT_PERSIST_VAULT_SYNC_WARN: {e}");
+                                gl_warn!("GREENLIGHT_PERSIST_VAULT_SYNC_WARN: {e}");
                             }
                         }
                     } else if let Some(ref b1) = boot1_store {
@@ -2374,13 +2374,13 @@ impl PersistRuntime {
                         if changed {
                             match b1.save_vault(&boot1_bundle, 0) {
                                 Ok((slot, seq)) => {
-                                    println!("GREENLIGHT_PERSIST_BOOT1_VAULT_SYNC: slot={slot:?} seq={seq}");
+                                    gl_log!("GREENLIGHT_PERSIST_BOOT1_VAULT_SYNC: slot={slot:?} seq={seq}");
                                     if let Ok(mut g) = self.shared.lock() {
                                         g.worker_writes_completed += 1;
                                     }
                                 }
                                 Err(e) => {
-                                    eprintln!("GREENLIGHT_PERSIST_BOOT1_VAULT_SYNC_WARN: {e}");
+                                    gl_warn!("GREENLIGHT_PERSIST_BOOT1_VAULT_SYNC_WARN: {e}");
                                 }
                             }
                         }
@@ -2390,13 +2390,13 @@ impl PersistRuntime {
                     if let (Some(b1), Some(sdir)) = (&boot1_store, &self.cfg.shader_cache_dir) {
                         match b1.save_shader_cache(sdir, &self.cfg.mesa_build_id) {
                             Ok(out) => {
-                                println!("GREENLIGHT_PERSIST_BOOT1_SHADER_SYNC: {out:?}");
+                                gl_log!("GREENLIGHT_PERSIST_BOOT1_SHADER_SYNC: {out:?}");
                                 if let Ok(mut g) = self.shared.lock() {
                                     g.worker_writes_completed += 1;
                                 }
                             }
                             Err(e) => {
-                                eprintln!("GREENLIGHT_PERSIST_BOOT1_SHADER_SYNC_WARN: {e}");
+                                gl_warn!("GREENLIGHT_PERSIST_BOOT1_SHADER_SYNC_WARN: {e}");
                             }
                         }
                     }
@@ -2409,7 +2409,7 @@ impl PersistRuntime {
                         match b1.save_control_flags(ctrl.block.flags & !GLC1_FLAG_FIRST_BOOT_USB_NOTICE)
                         {
                             Ok((slot, blk)) => {
-                                println!(
+                                gl_log!(
                                     "GREENLIGHT_PERSIST_BOOT1_FIRST_BOOT_CLEARED: slot={slot:?} seq={}",
                                     blk.seq
                                 );
@@ -2418,7 +2418,7 @@ impl PersistRuntime {
                                 }
                             }
                             Err(e) => {
-                                eprintln!("GREENLIGHT_PERSIST_BOOT1_FIRST_BOOT_CLEAR_WARN: {e}");
+                                gl_warn!("GREENLIGHT_PERSIST_BOOT1_FIRST_BOOT_CLEAR_WARN: {e}");
                             }
                         }
                     }
@@ -2428,7 +2428,7 @@ impl PersistRuntime {
                         PersistManager::open(self.cfg.persist.clone(), (self.platform_factory)());
                     if candidate.storage_mode().is_persistent() {
                         mgr = candidate;
-                        println!(
+                        gl_log!(
                             "GREENLIGHT_PERSIST_LATE_MOUNT_ATTACHED: mode={:?}",
                             mgr.storage_mode()
                         );
@@ -2468,14 +2468,14 @@ fn write_wifi_psk_file_0600(out_path: &Path, psk: &str) {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     if let Err(e) = std::fs::create_dir_all(parent) {
-        eprintln!(
+        gl_warn!(
             "GREENLIGHT_PERSIST_WIFI_PSK_MKDIR_WARN({}): {e}",
             parent.display()
         );
         return;
     }
     if let Err(e) = atomic_write_file(parent, fname, psk.as_bytes(), 0o600) {
-        eprintln!(
+        gl_warn!(
             "GREENLIGHT_PERSIST_WIFI_PSK_WRITE_WARN({}): {e}",
             out_path.display()
         );

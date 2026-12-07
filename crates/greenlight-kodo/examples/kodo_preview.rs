@@ -1214,6 +1214,124 @@ pub fn run() -> Result<(), String> {
     step_settled(&mut bt_eng, 45, &mut bt_t);
     shot("54-bt-standby-empty-after-forget", &bt_eng, &mut renderer)?;
 
+    // =========================================================================
+    // 55..66: Drive #7 Polish Bundle (Home Live Blur, #60a/b/c, Reverse Veil/Fade, #58 Exhale)
+    // =========================================================================
+    let mut d7_t = 200.0f64;
+    let mut d7 = KodoEngine::new_live();
+    d7.handle_input(
+        KodoInput::ClockSync {
+            hour_24: 10,
+            minute: 14,
+            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+            clock_valid: true,
+            outside_temp_f: Some(46),
+        },
+        d7_t,
+    );
+    d7.handle_input(KodoInput::CarPlayConnected(true), d7_t);
+    d7.handle_input(KodoInput::GoScreen(Screen::Home), d7_t);
+    renderer.seed_demo_textures(false);
+    step_settled(&mut d7, 60, &mut d7_t);
+    // 55. Lush Home blurred CarPlay (Night, vib=0.78, smokedMist=0.22)
+    shot("55-drive7-home-blur-night", &d7, &mut renderer)?;
+
+    // 56. Lush Home blurred CarPlay (Day, vib=0.68)
+    renderer.seed_demo_textures(true);
+    d7.handle_input(KodoInput::IlluminationChanged { day_mode: true }, d7_t);
+    step_settled(&mut d7, 60, &mut d7_t);
+    shot("56-drive7-home-blur-day", &d7, &mut renderer)?;
+
+    // 57. Retained Home CarPlay blur across transient DMABUF detach (Night)
+    renderer.seed_demo_textures(false);
+    d7.handle_input(KodoInput::IlluminationChanged { day_mode: false }, d7_t);
+    step_settled(&mut d7, 60, &mut d7_t);
+    renderer.snapshot_carplay_blur_before_detach(d7.frame().day_w);
+    renderer.set_external_carplay_texture(None);
+    shot("57-drive7-home-blur-retained", &d7, &mut renderer)?;
+
+    // 58. #60a StandbyMode::Pairing active Bluetooth rune emblem (#7DD3FC + side arcs)
+    let mut d7_pair = KodoEngine::new_live();
+    d7_pair.handle_input(
+        KodoInput::ClockSync {
+            hour_24: 10,
+            minute: 14,
+            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+            clock_valid: true,
+            outside_temp_f: Some(46),
+        },
+        d7_t,
+    );
+    step_settled(&mut d7_pair, 20, &mut d7_t);
+    d7_pair.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), d7_t); // -> StandbyMode::Pairing
+    step_settled(&mut d7_pair, 60, &mut d7_t);
+    shot("58-drive7-standby-bt-pairing-rune", &d7_pair, &mut renderer)?;
+
+    // 59. #60a StandbyMode::Pairing paused titanium Bluetooth rune
+    d7_pair.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
+    step_settled(&mut d7_pair, 20, &mut d7_t);
+    shot("59-drive7-standby-bt-paused", &d7_pair, &mut renderer)?;
+
+    // 60. #60b Maps optional-SD empty state (Night: living cobalt mist + weaving perspective roads)
+    renderer.reset_carplay_to_black();
+    let mut d7_maps = KodoEngine::new_live();
+    d7_maps.handle_input(
+        KodoInput::ClockSync {
+            hour_24: 10,
+            minute: 14,
+            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+            clock_valid: true,
+            outside_temp_f: Some(46),
+        },
+        d7_t,
+    );
+    d7_maps.handle_input(KodoInput::GoScreen(Screen::Maps), d7_t);
+    step_settled(&mut d7_maps, 65, &mut d7_t);
+    shot_map("60-drive7-maps-empty-roads-night", &d7_maps, &mut renderer, None)?;
+
+    // 61. #60b Maps optional-SD empty state (Day)
+    d7_maps.handle_input(KodoInput::IlluminationChanged { day_mode: true }, d7_t);
+    step_settled(&mut d7_maps, 65, &mut d7_t);
+    shot_map("61-drive7-maps-empty-roads-day", &d7_maps, &mut renderer, None)?;
+
+    // 62..64. Reverse entry 140 ms dimming veil -> 160 ms fade-in -> 220 ms exit crossfade
+    renderer.seed_demo_textures(false);
+    d7.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: false,
+            warming_up: true,
+        },
+        d7_t,
+    );
+    d7.handle_input(KodoInput::ReverseChanged { engaged: true }, d7_t);
+    step_settled(&mut d7, 5, &mut d7_t); // ~83 ms into 140 ms entry veil
+    shot("62-drive7-reverse-entry-veil", &d7, &mut renderer)?;
+
+    // 63. Reverse LiveVideo mid fade-in (~50 ms into 160 ms)
+    d7.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        d7_t,
+    );
+    step_settled(&mut d7, 3, &mut d7_t);
+    shot("63-drive7-reverse-fadein-50ms", &d7, &mut renderer)?;
+
+    // Settle Reverse then exit -> 64. Mid 220 ms exit crossfade (~83 ms into 220 ms)
+    step_settled(&mut d7, 15, &mut d7_t);
+    d7.handle_input(KodoInput::ReverseChanged { engaged: false }, d7_t);
+    step_settled(&mut d7, 5, &mut d7_t);
+    shot("64-drive7-reverse-exit-crossfade", &d7, &mut renderer)?;
+
+    // 65..66. #58 ACC-OFF Horizon Exhale (t=83 ms collapsing horizon + t=166 ms starlight ember)
+    step_settled(&mut d7, 20, &mut d7_t);
+    d7.handle_input(KodoInput::WakeSleep { awake: false }, d7_t);
+    step_settled(&mut d7, 5, &mut d7_t); // ~83 ms into 220 ms exhale
+    shot("65-drive7-acc-off-exhale-83ms", &d7, &mut renderer)?;
+    step_settled(&mut d7, 5, &mut d7_t); // ~166 ms into 220 ms exhale (pinpoint starlight ember!)
+    shot("66-drive7-acc-off-exhale-166ms", &d7, &mut renderer)?;
+
     // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
     let b0 = Instant::now();
     for _ in 0..120 {

@@ -48,7 +48,8 @@ pub use ipc::{
     ContinuityMessage, ContinuityUdpEndpoint, DistanceUnits, NightModeOverride, NightModeSync,
     OemIconAsset, OemIconDescriptor, OemIconError, OemIconSet, PngInfo, CONTINUITY_API_VERSION,
     DEFAULT_CARPLAY_CMD_UDP_ADDR, DEFAULT_CARPLAY_EVT_UDP_ADDR, DEFAULT_CONTINUITY_SOCKET_PATH,
-    DEFAULT_OEM_ICON_LABEL, LEGACY_CARPLAY_HID_UDP_ADDR, OEM_ICON_FILENAMES, OEM_ICON_SIZES_PX,
+    DEFAULT_OEM_ICON_LABEL, LEGACY_CARPLAY_HID_UDP_ADDR, MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB,
+    OEM_ICON_FILENAMES, OEM_ICON_SIZES_PX,
 };
 #[cfg(unix)]
 pub use ipc::{ContinuityUnixConn, ContinuityUnixServer};

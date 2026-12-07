@@ -482,7 +482,7 @@ impl PostDriveDaemonConfig {
             Some(spec) => match VipAtodPollConfig::parse_spec(&spec, poll_interval_ms) {
                 Ok(cfg) => VipAtodPollSelection::Explicit(cfg),
                 Err(e) => {
-                    eprintln!("VIP_ATOD_POLL_CONFIG_WARN: {e} (failing closed with ATOD poll disabled)");
+                    gl_warn!("VIP_ATOD_POLL_CONFIG_WARN: {e} (failing closed with ATOD poll disabled)");
                     VipAtodPollSelection::Disabled
                 }
             },
@@ -562,14 +562,14 @@ impl PostDriveDaemonConfig {
         {
             match load_atod_calibration_file(path) {
                 Ok(cal) => {
-                    println!(
+                    gl_log!(
                         "GREENLIGHT_POSTDRIVE_ATOD_CALIBRATED: msg_id=0x{:04x} offset={} width={:?}",
                         cal.msg_id, cal.byte_offset, cal.width
                     );
                     self.atod_calibration = Some(cal);
                 }
                 Err(e) => {
-                    eprintln!(
+                    gl_warn!(
                         "GREENLIGHT_POSTDRIVE_ATOD_WARN: {e} (failing closed to 35s uncalibrated cap)"
                     );
                 }
@@ -584,7 +584,7 @@ impl PostDriveDaemonConfig {
                     if let Some(ref overrides) = profile.policy {
                         self.policy = overrides.apply_sanitized();
                     }
-                    println!(
+                    gl_log!(
                         "GREENLIGHT_POSTDRIVE_PROFILE_LOADED: ssid={:?} iface={} ota_configured={}",
                         profile.wifi.ssid,
                         profile.wifi.iface,
@@ -593,7 +593,7 @@ impl PostDriveDaemonConfig {
                     self.profile = Some(profile);
                 }
                 Err(e) => {
-                    eprintln!(
+                    gl_warn!(
                         "GREENLIGHT_POSTDRIVE_PROFILE_WARN: {e} (post-drive STA sync will fail closed)"
                     );
                 }
@@ -1204,7 +1204,7 @@ impl PostDriveRuntime {
                         effective_daemon_policy(&self.policy, BatteryTelemetryMode::Calibrated),
                         BatteryTelemetryMode::Calibrated,
                     );
-                    println!(
+                    gl_log!(
                         "GREENLIGHT_POSTDRIVE_ATOD_CALIBRATED: msg_id=0x{:04x} offset={} width={:?}",
                         cal.msg_id, cal.byte_offset, cal.width
                     );
@@ -1214,7 +1214,7 @@ impl PostDriveRuntime {
                     if !(is_not_found_open_err(path) && !storage_persistent)
                         && self.last_atod_err.as_deref() != Some(e.as_str())
                     {
-                        eprintln!(
+                        gl_warn!(
                             "GREENLIGHT_POSTDRIVE_ATOD_WARN: {e} (failing closed to 35s uncalibrated cap)"
                         );
                         self.last_atod_err = Some(e);
@@ -1235,7 +1235,7 @@ impl PostDriveRuntime {
                         effective_daemon_policy(&self.policy, mode),
                         mode,
                     );
-                    println!(
+                    gl_log!(
                         "GREENLIGHT_POSTDRIVE_PROFILE_LOADED: ssid={:?} iface={} ota_configured={}",
                         profile.wifi.ssid,
                         profile.wifi.iface,
@@ -1251,7 +1251,7 @@ impl PostDriveRuntime {
                     if !(is_not_found_open_err(path) && !storage_persistent)
                         && self.last_profile_err.as_deref() != Some(e.as_str())
                     {
-                        eprintln!(
+                        gl_warn!(
                             "GREENLIGHT_POSTDRIVE_PROFILE_WARN: {e} (post-drive STA sync will fail closed)"
                         );
                         self.last_profile_err = Some(e);
@@ -1356,7 +1356,7 @@ impl PostDriveRuntime {
                     if sync_gen != self.sync_gen {
                         continue;
                     }
-                    println!(
+                    gl_log!(
                         "GREENLIGHT_POSTDRIVE_SYNC_OK: gen={sync_gen} staged_release={staged_release_id:?} assets={staged_assets}"
                     );
                     self.last_staged_release_id = staged_release_id;
@@ -1370,7 +1370,7 @@ impl PostDriveRuntime {
                     if sync_gen != self.sync_gen {
                         continue;
                     }
-                    eprintln!("GREENLIGHT_POSTDRIVE_SYNC_FAIL: gen={sync_gen} reason={reason}");
+                    gl_warn!("GREENLIGHT_POSTDRIVE_SYNC_FAIL: gen={sync_gen} reason={reason}");
                     let acts = self
                         .controller
                         .on_event(now_ms, PowerHoldEvent::SyncFailed { reason });
@@ -1381,7 +1381,7 @@ impl PostDriveRuntime {
                     if sync_gen != self.sync_gen {
                         continue;
                     }
-                    println!("GREENLIGHT_POSTDRIVE_TEARDOWN_DONE: gen={sync_gen}");
+                    gl_log!("GREENLIGHT_POSTDRIVE_TEARDOWN_DONE: gen={sync_gen}");
                     let acts = self
                         .controller
                         .on_event(now_ms, PowerHoldEvent::WifiTeardownComplete);
@@ -1390,9 +1390,9 @@ impl PostDriveRuntime {
                 }
                 WorkerEvent::ApRestored { iface, ok, detail } => {
                     if ok {
-                        println!("GREENLIGHT_POSTDRIVE_AP_RESTORED: iface={iface}");
+                        gl_log!("GREENLIGHT_POSTDRIVE_AP_RESTORED: iface={iface}");
                     } else {
-                        eprintln!(
+                        gl_warn!(
                             "GREENLIGHT_POSTDRIVE_AP_RESTORE_WARN: iface={iface} detail={detail:?}"
                         );
                     }

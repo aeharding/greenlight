@@ -160,6 +160,13 @@ pub struct ComputedPoses {
 
 /// Unified "Driving Past the Horizon" 3D spatial choreography (`index.html` lines 1726–1801).
 pub fn compute_3d_poses(springs: &KodoSprings) -> ComputedPoses {
+    compute_3d_poses_with_recede(springs, 0.0)
+}
+
+/// Same unified 3D spatial choreography with optional Issue #58 ACC-OFF subtle `-3%` Z-recede
+/// (`recede` in `0.0..=1.0`, `tz = -28.0 * recede` at `perspective = 900 px` -> `0.97x` scale).
+pub fn compute_3d_poses_with_recede(springs: &KodoSprings, recede: f32) -> ComputedPoses {
+    let z_recede = -28.0 * recede.clamp(0.0, 1.0);
     let home_w = springs.home_w.v.clamp(0.0, 1.0);
     let set_w = springs.set_w.v.clamp(0.0, 1.0);
     let fm_w = springs.fm_w.v.clamp(0.0, 1.0);
@@ -171,7 +178,7 @@ pub fn compute_3d_poses(springs: &KodoSprings) -> ComputedPoses {
     // CarPlay Primary (Z=0) <-> Blurred Zoomed Ambient Backdrop on Home CarPlay Stop (Z=1)
     let cp_zoom = 1.0 - cp_w;
     let cp = Pose3D {
-        pos: [0.0, 0.0, cp_zoom * 140.0],
+        pos: [0.0, 0.0, cp_zoom * 140.0 + z_recede],
         rot: [0.0, 0.0, 0.0],
     };
 
@@ -182,7 +189,7 @@ pub fn compute_3d_poses(springs: &KodoSprings) -> ComputedPoses {
         266.0,
         0.0,
         cp_w * 10.0 - home_dive * 10.0,
-        -cp_w * 130.0 + home_dive * 110.0,
+        -cp_w * 130.0 + home_dive * 110.0 + z_recede,
         cp_w * 0.14 - home_dive * 0.26,
         bank,
         0.0,
@@ -198,7 +205,7 @@ pub fn compute_3d_poses(springs: &KodoSprings) -> ComputedPoses {
         126.0,
         0.0,
         -set_dist * 20.0 - in_pane * 4.0,
-        -set_dist * 260.0 - in_pane * 38.0,
+        -set_dist * 260.0 - in_pane * 38.0 + z_recede,
         set_dist * 0.31 + in_pane * 0.16,
         0.0,
         0.0,
@@ -208,7 +215,7 @@ pub fn compute_3d_poses(springs: &KodoSprings) -> ComputedPoses {
         126.0,
         0.0,
         -set_dist * 14.0 + in_rail * 6.0,
-        -set_dist * 280.0 - in_rail * 56.0,
+        -set_dist * 280.0 - in_rail * 56.0 + z_recede,
         set_dist * 0.34 + in_rail * 0.15,
         cat_bank,
         0.0,
@@ -220,7 +227,7 @@ pub fn compute_3d_poses(springs: &KodoSprings) -> ComputedPoses {
         266.0,
         0.0,
         -fm_dist * 20.0,
-        -fm_dist * 260.0,
+        -fm_dist * 260.0 + z_recede,
         fm_dist * 0.31,
         0.0,
         0.0,
@@ -232,7 +239,7 @@ pub fn compute_3d_poses(springs: &KodoSprings) -> ComputedPoses {
         266.0,
         0.0,
         -maps_dist * 20.0,
-        -maps_dist * 260.0,
+        -maps_dist * 260.0 + z_recede,
         maps_dist * 0.31,
         0.0,
         0.0,
@@ -244,7 +251,7 @@ pub fn compute_3d_poses(springs: &KodoSprings) -> ComputedPoses {
         266.0,
         0.0,
         -standby_dist * 20.0,
-        -standby_dist * 260.0,
+        -standby_dist * 260.0 + z_recede,
         standby_dist * 0.31,
         0.0,
         0.0,

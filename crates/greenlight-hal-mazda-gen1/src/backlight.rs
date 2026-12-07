@@ -30,6 +30,8 @@ pub const DEFAULT_FADE_OUT_MS: u64 = 800;
 pub const DEFAULT_WAKE_RAMP_MS: u64 = 25;
 /// Smooth Day <-> Night transition duration while display is awake.
 pub const DEFAULT_THEME_RAMP_MS: u64 = 350;
+/// Issue #58 ACC-OFF Horizon Exhale LVDS backlight ramp duration (fits inside `<= 250 ms` quiesce).
+pub const DEFAULT_ACC_OFF_EXHALE_MS: u64 = 240;
 /// Intermediate ramp step quantization threshold (reduces half-duplex UART1 traffic).
 pub const RAMP_WRITE_MIN_DELTA: u16 = 10;
 /// Minimum interval (ms) between intermediate ramp UART1 writes (`<= 25 Hz`; endpoints flush immediately).
@@ -144,6 +146,11 @@ enum RampPhase {
         start_ms: u64,
         from_hw: u16,
     },
+    AccOffExhale {
+        start_ms: u64,
+        from_hw: u16,
+        duration_ms: u64,
+    },
     ScreenOff,
     Waking {
         start_ms: u64,
@@ -215,6 +222,66 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
 
     pub fn is_stealth_dark(&self) -> bool {
         self.stealth_dark
+    }
+
+    pub fn is_acc_off_exhaling(&self) -> bool {
+        matches!(self.phase, RampPhase::AccOffExhale { .. })
+    }
+
+    /// Begin Issue #58 ACC-OFF Horizon Exhale: smoothly ramp LVDS backlight from current level to
+    /// true `0` over `duration_ms` (default `240 ms`) using perceptual `pow(wake, 1.8)` curve while
+    /// keeping `scrim_alpha = 0` so Kodo's pinpoint starlight collapse stays luminous until `0`.
+    ///
+    /// FMVSS 111 safety rule: ignored while hardware Reverse is engaged!
+    pub fn start_acc_off_exhale(
+        &mut self,
+        duration_ms: u64,
+        now_ms: u64,
+    ) -> Result<BacklightState, HalError> {
+        if self.reverse_engaged {
+            return Ok(self.state());
+        }
+        if matches!(self.phase, RampPhase::ScreenOff) || self.hw_level == 0 {
+            self.phase = RampPhase::ScreenOff;
+            self.hw_level = 0;
+            self.scrim_alpha = 255;
+            self.write_if_changed(now_ms, true)?;
+            return Ok(self.state());
+        }
+        if duration_ms == 0 {
+            self.phase = RampPhase::ScreenOff;
+            self.hw_level = 0;
+            self.scrim_alpha = 255;
+            self.write_if_changed(now_ms, true)?;
+            return Ok(self.state());
+        }
+        self.scrim_alpha = 0;
+        self.phase = RampPhase::AccOffExhale {
+            start_ms: now_ms,
+            from_hw: self.hw_level,
+            duration_ms,
+        };
+        Ok(self.state())
+    }
+
+    /// Cancel an active or completed Issue #58 ACC-OFF Horizon Exhale at `0 ms` (e.g. driver turns
+    /// ACC back ON before powerdown finishes), immediately restoring active Day/Night brightness.
+    pub fn cancel_acc_off_exhale(&mut self, now_ms: u64) -> Result<BacklightState, HalError> {
+        if self.stealth_dark && !self.reverse_engaged {
+            return Ok(self.state());
+        }
+        if matches!(
+            self.phase,
+            RampPhase::AccOffExhale { .. } | RampPhase::ScreenOff | RampPhase::Waking { .. }
+        ) {
+            self.phase = RampPhase::Awake;
+            self.scrim_alpha = 0;
+            self.hw_level = self.effective_target_brightness();
+            self.last_activity_ms = Some(now_ms);
+            self.last_wake = Some(WakeReason::Manual);
+            self.write_if_changed(now_ms, true)?;
+        }
+        Ok(self.state())
     }
 
     /// Enforce an immediate `0 ms` FMVSS 111 minimum visible hardware brightness during active
@@ -494,7 +561,9 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
                 // P1-4: keep an active wake ramp targeting the updated Day/Night brightness!
                 *to_hw = target;
             }
-            RampPhase::FadingOut { .. } | RampPhase::ScreenOff => {}
+            RampPhase::FadingOut { .. }
+            | RampPhase::AccOffExhale { .. }
+            | RampPhase::ScreenOff => {}
         }
         if now_night {
             self.last_activity_ms = Some(now_ms);
@@ -708,6 +777,34 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
                         self.hw_level = floor_hw;
                         self.scrim_alpha = lerp_u8_q16(0, 255, t);
                     }
+                }
+            }
+            RampPhase::AccOffExhale {
+                start_ms,
+                from_hw,
+                duration_ms,
+            } => {
+                if self.reverse_engaged {
+                    let _ = self.trigger_wake(WakeTrigger::ReverseGpio43, now_ms)?;
+                    return Ok(self.state());
+                }
+                let dur = duration_ms.max(1);
+                let elapsed = now_ms.saturating_sub(start_ms);
+                if elapsed >= dur {
+                    self.hw_level = 0;
+                    self.scrim_alpha = 255;
+                    self.phase = RampPhase::ScreenOff;
+                    force_flush = true;
+                } else {
+                    let t = (elapsed as f32 / dur as f32).clamp(0.0, 1.0);
+                    let ease = t * t * (3.0 - 2.0 * t);
+                    let wake = (1.0 - ease).clamp(0.0, 1.0);
+                    let gamma = wake.powf(1.8);
+                    let lvl = ((from_hw as f32) * gamma)
+                        .round()
+                        .clamp(0.0, LVDS_BRIGHTNESS_MAX as f32) as u16;
+                    self.hw_level = lvl;
+                    self.scrim_alpha = 0;
                 }
             }
             RampPhase::ScreenOff => {
@@ -1038,5 +1135,61 @@ mod tests {
         let reveal_done = ctrl.tick(1_250).unwrap();
         assert_eq!(reveal_done.hardware_level, 1200);
         assert_eq!(reveal_done.scrim_alpha, 0);
+    }
+
+    #[test]
+    fn issue_58_acc_off_exhale_pow18_ramp_0ms_reverse_and_acc_on_cancel() {
+        let mut ctrl = DayNightBacklightController::new(MockBacklightSink::new());
+        ctrl.tick(1_000).unwrap();
+        assert_eq!(ctrl.state().hardware_level, DEFAULT_DAY_BRIGHTNESS);
+
+        // Start 240 ms ACC-OFF exhale: keeps scrim=0 while ramping pow(wake, 1.8) -> 0
+        ctrl.start_acc_off_exhale(DEFAULT_ACC_OFF_EXHALE_MS, 2_000)
+            .unwrap();
+        assert!(ctrl.is_acc_off_exhaling());
+
+        // Mid-exhale (+120 ms, t=0.5 -> wake=0.5 -> 0.5^1.8 ~= 0.2872 * 5000 ~= 1436)
+        let mid = ctrl.tick(2_120).unwrap();
+        assert!(!mid.screen_off);
+        assert_eq!(mid.scrim_alpha, 0);
+        assert!(
+            mid.hardware_level > 1200 && mid.hardware_level < 1700,
+            "expected ~1436 at 120 ms pow(0.5, 1.8), got {}",
+            mid.hardware_level
+        );
+
+        // Headlight CAN glitch during ACC-OFF exhale MUST NOT abort shutdown exhale!
+        ctrl.on_vip_can_day_mode(0, 2_140).unwrap();
+        assert!(ctrl.is_acc_off_exhaling());
+
+        // Completion at +240 ms: exact hardware 0 + ScreenOff flushed to UART1!
+        let done = ctrl.tick(2_240).unwrap();
+        assert!(done.screen_off);
+        assert_eq!(done.hardware_level, 0);
+        assert_eq!(ctrl.sink().last_level, Some(0));
+
+        // 0 ms cancel on ACC-ON restores brightness immediately
+        ctrl.on_vip_can_day_mode(1, 2_500).unwrap();
+        let awake = ctrl.cancel_acc_off_exhale(2_500).unwrap();
+        assert!(!awake.screen_off);
+        assert_eq!(awake.scrim_alpha, 0);
+        assert_eq!(awake.hardware_level, DEFAULT_DAY_BRIGHTNESS);
+        assert_eq!(ctrl.sink().last_level, Some(DEFAULT_DAY_BRIGHTNESS));
+
+        // FMVSS 111: 0 ms Reverse override mid-exhale snaps immediately to full visible level!
+        ctrl.start_acc_off_exhale(DEFAULT_ACC_OFF_EXHALE_MS, 3_000)
+            .unwrap();
+        ctrl.tick(3_160).unwrap();
+        assert!(ctrl.state().hardware_level < 1000);
+        let rev = ctrl.set_reverse_engaged(true, 3_170).unwrap();
+        assert!(!ctrl.is_acc_off_exhaling());
+        assert_eq!(rev.hardware_level, DEFAULT_DAY_BRIGHTNESS);
+        assert_eq!(rev.scrim_alpha, 0);
+
+        // Starting ACC-OFF exhale while Reverse is engaged is strictly ignored!
+        ctrl.start_acc_off_exhale(DEFAULT_ACC_OFF_EXHALE_MS, 3_200)
+            .unwrap();
+        assert!(!ctrl.is_acc_off_exhaling());
+        assert_eq!(ctrl.state().hardware_level, DEFAULT_DAY_BRIGHTNESS);
     }
 }

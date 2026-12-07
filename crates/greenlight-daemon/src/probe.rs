@@ -81,7 +81,7 @@ pub fn apply_initial_lvds_brightness(
                         true
                     }
                     Err(e) => {
-                        eprintln!("LVDS_COLD_WAKE_WARN: {e}");
+                        gl_warn!("LVDS_COLD_WAKE_WARN: {e}");
                         false
                     }
                 }
@@ -110,7 +110,7 @@ pub fn apply_initial_lvds_brightness(
                     }
                 }
             }
-            println!(
+            gl_log!(
                 "LVDS_UART1_OK: {} brightness={} steps={} cold_wake={}",
                 lvds_uart::LVDS_UART_DEV,
                 applied,
@@ -120,7 +120,7 @@ pub fn apply_initial_lvds_brightness(
             (true, applied)
         }
         Err(e) => {
-            println!("LVDS_UART1_ERR: {e}");
+            gl_log!("LVDS_UART1_ERR: {e}");
             (false, effective_target)
         }
     };
@@ -143,13 +143,13 @@ pub fn run_deferred_i2c_probes(
     status: Option<&Arc<Mutex<HardwareStatus>>>,
     enable_adv7180_color_bars: bool,
 ) {
-    println!("=== GREENLIGHT OS SILICON HARDWARE PROBE ===");
+    gl_log!("=== GREENLIGHT OS SILICON HARDWARE PROBE ===");
 
     // 1. ADV7180 Backup Camera Decoder on i2c-1 @ 0x20
     match adv7180::linux::Adv7180I2c::open(adv7180::ADV7180_I2C_DEV, adv7180::ADV7180_I2C_ADDR) {
         Ok(mut cam) => match cam.status() {
             Ok(st) => {
-                println!(
+                gl_log!(
                     "ADV7180_OK: ident=0x{:02x} status1=0x{:02x} status3=0x{:02x} in_lock={} free_run={}",
                     st.ident, st.status1, st.status3, st.in_lock, st.free_run_active
                 );
@@ -163,9 +163,9 @@ pub fn run_deferred_i2c_probes(
                     let _ = cam.set_color_bars(true);
                 }
             }
-            Err(e) => println!("ADV7180_ERR: {e}"),
+            Err(e) => gl_log!("ADV7180_ERR: {e}"),
         },
-        Err(e) => println!("ADV7180_OPEN_ERR: {e}"),
+        Err(e) => gl_log!("ADV7180_OPEN_ERR: {e}"),
     }
 
     // 2. Apple MFi 2.0C Auth Coprocessor on i2c-2 @ 0x10 (40 kHz + GPIO1_IO16 wake fallback).
@@ -182,7 +182,7 @@ pub fn run_deferred_i2c_probes(
             };
             match probe_res {
                 Ok(info) => {
-                    println!(
+                    gl_log!(
                         "MFI_OK: dev_ver=0x{:02x} proto={}.{} cert_len={}",
                         info.device_version, info.proto_major, info.proto_minor, info.cert_len
                     );
@@ -193,10 +193,10 @@ pub fn run_deferred_i2c_probes(
                         g.mfi_cert_bytes = info.cert_len;
                     }
                     if let Ok(cert) = chip.read_certificate(info.cert_len) {
-                        println!("MFI_CERT_OK: bytes={}", cert.len());
+                        gl_log!("MFI_CERT_OK: bytes={}", cert.len());
                     }
                     if let Ok(sig) = chip.sign_challenge(b"GREENLIGHT_CARPLAY20") {
-                        println!("MFI_SIGN_OK: bytes={}", sig.len());
+                        gl_log!("MFI_SIGN_OK: bytes={}", sig.len());
                         if let Some(s) = status
                             && let Ok(mut g) = s.lock()
                         {
@@ -204,10 +204,10 @@ pub fn run_deferred_i2c_probes(
                         }
                     }
                 }
-                Err(e) => println!("MFI_PROBE_ERR: {e}"),
+                Err(e) => gl_log!("MFI_PROBE_ERR: {e}"),
             }
         }
-        Err(e) => println!("MFI_OPEN_ERR: {e}"),
+        Err(e) => gl_log!("MFI_OPEN_ERR: {e}"),
     }
 }
 
@@ -225,7 +225,7 @@ pub fn run_hw_probe(
         Ok(mut lvds) => {
             let cold_wake_ok = lvds.cold_wake().is_ok();
             let _ = lvds.set_brightness(probe_brightness);
-            println!(
+            gl_log!(
                 "LVDS_UART1_OK: {} brightness={} cold_wake={}",
                 lvds_uart::LVDS_UART_DEV,
                 probe_brightness,
@@ -234,7 +234,7 @@ pub fn run_hw_probe(
             true
         }
         Err(e) => {
-            println!("LVDS_UART1_ERR: {e}");
+            gl_log!("LVDS_UART1_ERR: {e}");
             false
         }
     };

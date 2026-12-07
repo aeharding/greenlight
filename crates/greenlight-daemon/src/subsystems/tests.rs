@@ -137,7 +137,8 @@ fn issue1_wake_for_nav_and_fmvss111_0ms_reverse_override() {
     let bl_off = subsys.tick(15_900, &mut engine, 15.9);
     assert!(bl_off.screen_off);
 
-    // CarPlay TBT maneuver within 500m -> wakes screen, emits car.hud, ducks music -12 dB!
+    // CarPlay visual TBT maneuver within 500m -> wakes screen & emits car.hud, WITHOUT stealing
+    // AudioDspRouter focus or pinning the Bose volume HUD to Nav Vol (Drive #7)!
     subsys.on_continuity_event(
         ContinuityEvent::RouteGuidance {
             guidance: CarPlayRouteGuidance {
@@ -166,7 +167,11 @@ fn issue1_wake_for_nav_and_fmvss111_0ms_reverse_override() {
             speed_limit_kph: Some(50),
         }))
     );
-    assert_eq!(subsys.audio.hardware().last_duck_db, DEFAULT_NAV_DUCK_DB);
+    assert_eq!(
+        subsys.audio.hardware().last_duck_db,
+        0,
+        "visual RouteGuidance must not lock AudioDspRouter into Navigation focus"
+    );
     let bl_nav = subsys.tick(16_030, &mut engine, 16.03);
     assert!(!bl_nav.screen_off);
     assert_eq!(bl_nav.scrim_alpha, 0);
@@ -841,7 +846,8 @@ fn p1_4_p1_5_p1_6_p2_2_p2_3_audit_regressions() {
     let mut subsys = make_subsystems();
     let mut engine = KodoEngine::new_live();
 
-    // P1-5: RouteGuidance syncs Nav audio stream to Kodo and restores Music on cancel
+    // Drive #7: Visual RouteGuidance wakes night screen (`wake_for_nav`) + updates HUD,
+    // but MUST NOT hijack `AudioDspRouter` onto `AudioStream::Nav` (prevents stuck "Nav Vol 4"!).
     subsys.on_continuity_event(
         ContinuityEvent::RouteGuidance {
             guidance: CarPlayRouteGuidance {
@@ -860,7 +866,7 @@ fn p1_4_p1_5_p1_6_p2_2_p2_3_audit_regressions() {
         &mut engine,
         0.1,
     );
-    assert_eq!(engine.frame().vol_stream, KodoAudioStream::Nav);
+    assert_eq!(engine.frame().vol_stream, KodoAudioStream::Music);
     subsys.on_continuity_event(
         ContinuityEvent::RouteGuidance {
             guidance: CarPlayRouteGuidance {
@@ -2070,4 +2076,83 @@ fn drive3_vip_0x0098_push_to_speak_routes_to_carplay_siri_voice_pulse_short_and_
     );
     let (k8fr, _) = feed_vip(&mut vip, &mut subsys, &mut engine, 0x008f, &[0x00], 79_150);
     assert_eq!(k8fr, vec![CarKey::Music]);
+}
+
+#[test]
+fn drive7_alt_audio_state_acquires_nav_focus_and_emits_independent_set_nav_gain() {
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // Default Mazda nav step 28 maps cleanly to 0.0 dB unity; extremes map to -24.0..=+12.0 dB
+    assert_eq!(mazda_nav_step_to_gain_db(28), 0.0);
+    assert_eq!(mazda_nav_step_to_gain_db(4), -24.0);
+    assert_eq!(mazda_nav_step_to_gain_db(63), 12.0);
+    assert_eq!(mazda_nav_step_to_gain_db(25), -3.0);
+
+    // Continuity Hello bootstrap pushes SetNavGain(0.0) alongside NightMode & OEM icons
+    subsys.on_continuity_event(
+        ContinuityEvent::Hello {
+            rx_version: "3.6.0".into(),
+            capabilities: vec!["alt_audio_state".into(), "set_nav_gain".into()],
+        },
+        100,
+        &mut engine,
+        0.1,
+    );
+    let mut boot_cmds = Vec::new();
+    while let Some(c) = subsys.pop_continuity_cmd() {
+        boot_cmds.push(c);
+    }
+    assert!(boot_cmds.contains(&ContinuityCommand::SetNavGain { gain_db: 0.0 }));
+
+    // Spoken AltAudio active edge acquires Navigation focus (ducks native USB -12 dB)
+    subsys.on_continuity_event(
+        ContinuityEvent::AltAudioState { active: true },
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    assert_eq!(subsys.audio.hardware().last_duck_db, DEFAULT_NAV_DUCK_DB);
+    assert_eq!(
+        subsys.audio.state(1_000).active_stream,
+        HalAudioStream::Navigation
+    );
+
+    // Adjusting Nav volume via Kodo UI emits SetNavGain without fighting Bose amp over VIP!
+    subsys.on_kodo_action(
+        KodoAction::SetVolume {
+            stream: KodoAudioStream::Nav,
+            level: 16,
+            muted: false,
+        },
+        1_200,
+        &mut engine,
+        1.2,
+    );
+    let expected_db = mazda_nav_step_to_gain_db(kodo_vol_to_mazda(16));
+    assert_eq!(
+        subsys.pop_continuity_cmd(),
+        Some(ContinuityCommand::SetNavGain {
+            gain_db: expected_db
+        })
+    );
+    assert!(subsys.pop_vip_tx().is_none(), "never echo VIP 0x0187");
+
+    // Spoken AltAudio ends -> immediately unducks native USB music and returns to Music after latch
+    subsys.on_continuity_event(
+        ContinuityEvent::AltAudioState { active: false },
+        3_000,
+        &mut engine,
+        3.0,
+    );
+    assert_eq!(subsys.audio.hardware().last_duck_db, 0);
+    assert_eq!(
+        subsys.audio.state(3_000).active_stream,
+        HalAudioStream::Media
+    );
+    // After 2 s sticky latch expires, Bose amp knob maps cleanly to Music!
+    let _ = subsys.tick(6_000, &mut engine, 6.0);
+    subsys.on_external_amp_volume(5, 63, false, 6_050, &mut engine, 6.05);
+    assert_eq!(engine.frame().vol_stream, KodoAudioStream::Music);
+    assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(5, false));
 }

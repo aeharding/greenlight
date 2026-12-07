@@ -29,13 +29,13 @@ impl KodoRenderer {
 
         match f.standby_mode {
             StandbyMode::Pairing => {
-                // Mode 1: 120 s Timed Bluetooth Discoverability
+                // Mode 1: 120 s Timed Bluetooth Discoverability (#60a: Bluetooth rune in #7DD3FC)
                 let em_rgb = if f.pairing_active {
-                    [0.655, 0.953, 0.816]
+                    [0.490, 0.827, 0.988]
                 } else {
                     [0.745, 0.800, 0.870]
                 };
-                self.ribbons.push_pairing_emblem(
+                self.ribbons.push_bt_pairing_emblem(
                     400.0,
                     148.0,
                     1.0,

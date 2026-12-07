@@ -725,7 +725,7 @@ impl KodoRenderer {
     }
 
     pub(super) fn draw_top_bar(&mut self, engine: &KodoEngine, f: &KodoFrameState, wake_text: f32) {
-        let vis = wake_text * (1.0 - f.cp_w) * (1.0 - f.rev_w);
+        let vis = wake_text * (1.0 - f.cp_w);
         if vis < 0.02 {
             return;
         }

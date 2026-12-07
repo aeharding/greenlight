@@ -8,10 +8,13 @@
 //!   zero-flood LVDS UART1 multi-touch + brightness, zero-copy CODA960 DMABUF YUV420 CarPlay
 //!   hardware overlay, and unconditional FMVSS 111 Backup Camera preemption.
 
+#[macro_use]
+mod log_ts;
 mod health;
 mod kodo_host;
 mod maps;
 mod media;
+mod multitouch;
 mod pairing;
 mod persistence;
 mod postdrive;
@@ -138,7 +141,7 @@ fn run_render_preview(dir: &str) {
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         let msg = info.to_string();
-        eprintln!("GREENLIGHTD_PANIC: {msg}");
+        gl_warn!("GREENLIGHTD_PANIC: {msg}");
         let em = greenlight_recorder::FlightEmitter::new("daemon");
         em.emit(greenlight_recorder::FlightEvent::Crash {
             proc_name: "greenlightd".into(),

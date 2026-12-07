@@ -113,27 +113,27 @@ impl<B: AudioHardware + Send + 'static> CoalescingAudioHardware<B> {
                 if batch.init_pending
                     && let Err(e) = backend.init_codec_routing()
                 {
-                    eprintln!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
+                    gl_warn!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
                 }
                 if let Some(enabled) = batch.mic_power
                     && let Err(e) = backend.set_mic_power(enabled)
                 {
-                    eprintln!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
+                    gl_warn!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
                 }
                 if let Some(muted) = batch.mute
                     && let Err(e) = backend.set_output_mute(muted)
                 {
-                    eprintln!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
+                    gl_warn!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
                 }
                 if let Some((step, max_step, duck_db)) = batch.gain
                     && let Err(e) = backend.set_output_gain(step, max_step, duck_db)
                 {
-                    eprintln!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
+                    gl_warn!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
                 }
                 if let Some(duck_db) = batch.bg_duck_db
                     && let Err(e) = backend.set_background_music_duck_db(duck_db)
                 {
-                    eprintln!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
+                    gl_warn!("GREENLIGHT_ALSA_WORKER_WARN: {e}");
                 }
             }
             backend
@@ -267,7 +267,7 @@ pub mod linux_adapters {
             let Ok(port) = Rs485TdsPort::open_default() else {
                 return;
             };
-            println!(
+            gl_log!(
                 "GREENLIGHT_UART5_RDS_READY: {RS485_UART_DEV} {} 8N1",
                 port.baud()
             );
@@ -294,12 +294,12 @@ pub mod linux_adapters {
                         }
                     }
                     Err(e) => {
-                        eprintln!("GREENLIGHT_UART5_RDS_STOP: {e}");
+                        gl_warn!("GREENLIGHT_UART5_RDS_STOP: {e}");
                         break;
                     }
                 },
                 Err(e) => {
-                    eprintln!("GREENLIGHT_UART5_RDS_STOP: {e}");
+                    gl_warn!("GREENLIGHT_UART5_RDS_STOP: {e}");
                     break;
                 }
             }

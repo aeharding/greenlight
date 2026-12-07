@@ -157,6 +157,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 engine.set_audio_source_silent(AudioSource::Fm);
             }
         }
+        if self.continuity_hid_peer || self.modes.carplay_connected() {
+            self.push_nav_gain_to_carplay();
+        }
 
         self.hydrating = false;
     }

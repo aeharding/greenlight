@@ -322,6 +322,7 @@ impl KodoRenderer {
                     Ok(prog) => {
                         let p = ReverseExtProgram {
                             u_rev_tex: self.gl.uniform_loc(prog, "uReverseTex"),
+                            u_rev_alpha: self.gl.uniform_loc(prog, "uRevAlpha"),
                             prog,
                         };
                         self.log_lazy_ms("reverse_ext", t0);

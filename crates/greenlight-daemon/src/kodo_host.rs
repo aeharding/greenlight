@@ -600,27 +600,27 @@ pub mod linux_gles {
             let dmabuf_importer = match surface.create_dmabuf_importer() {
                 Ok(imp) => Some(imp),
                 Err(e) => {
-                    eprintln!("GREENLIGHT_KODO_DMABUF_INIT_WARN: {e} (falling back to SHM CarPlay)");
+                    gl_warn!("GREENLIGHT_KODO_DMABUF_INIT_WARN: {e} (falling back to SHM CarPlay)");
                     None
                 }
             };
             let imp_ms = t_imp.elapsed().as_secs_f64() * 1000.0;
 
             if profile {
-                println!(
+                gl_log!(
                     "KODO_PROFILE_HOST: renderd_wait={wait_ms:.2}ms surface_open={surf_ms:.2}ms gl_load={gl_ms:.2}ms renderer_new={ren_ms:.2}ms dmabuf_imp={imp_ms:.2}ms scratch=0.00ms try_open_total={:.2}ms",
                     t_open.elapsed().as_secs_f64() * 1000.0
                 );
             }
 
-            println!(
+            gl_log!(
                 "GREENLIGHT_DRM_READY: {} {}x{}@60Hz (kodo-gles2: {})",
                 surface.card_path(),
                 surface.width(),
                 surface.height(),
                 surface.renderer_info()
             );
-            println!(
+            gl_log!(
                 "GREENLIGHT_KODO_GLES2_READY: {} | oes_ext={} | bgra_ext={} | dmabuf_importer={}",
                 surface.renderer_info(),
                 renderer.gl().has_external_oes,
@@ -658,7 +658,9 @@ pub mod linux_gles {
             fds: Vec<RawFd>,
             ipc: Option<&VideoIpcServer>,
         ) {
-            self.renderer.reset_carplay_to_black();
+            // Detach external OES binding without wiping any retained Home blur so re-attaching
+            // CarPlay after Home/Reverse never flashes black before the first fresh IDR binds!
+            self.renderer.set_external_carplay_texture(None);
             if let Some(ref mut imp) = self.dmabuf_importer {
                 imp.clear();
             }
@@ -681,7 +683,7 @@ pub mod linux_gles {
                     libc::close(fd);
                 }
             }
-            println!(
+            gl_log!(
                 "GREENLIGHT_KODO_DMABUF_REGISTERED: count={} {}x{} stride={} format={}",
                 self.dmabuf_ring.registered_fds().len(),
                 info.width,
@@ -693,6 +695,25 @@ pub mod linux_gles {
 
         pub fn clear_dmabufs(&mut self, ipc: Option<&VideoIpcServer>) {
             self.renderer.reset_carplay_to_black();
+            self.detach_dmabuf_ring(ipc);
+        }
+
+        /// Snapshot the active CarPlay frame into the renderer-owned 100x60 Kawase blur FBO
+        /// BEFORE closing DMABUF FDs on a transient stream stop (CarPlay -> Home / Reverse while
+        /// the session stays connected). Keeps Home's frosted-glass CarPlay backdrop lush and
+        /// vibrant with ZERO black cut and ZERO leaked DMABUF FDs!
+        pub fn clear_dmabufs_preserving_blur(&mut self, ipc: Option<&VideoIpcServer>, day_w: f32) {
+            self.renderer.snapshot_carplay_blur_before_detach(day_w);
+            self.renderer.set_external_carplay_texture(None);
+            self.detach_dmabuf_ring(ipc);
+        }
+
+        /// Explicitly wipe CarPlay underlay & retained Home blur back to black on true disconnect.
+        pub fn reset_carplay_to_black(&mut self) {
+            self.renderer.reset_carplay_to_black();
+        }
+
+        fn detach_dmabuf_ring(&mut self, ipc: Option<&VideoIpcServer>) {
             if let Some(ref mut imp) = self.dmabuf_importer {
                 imp.clear();
             }
@@ -732,7 +753,7 @@ pub mod linux_gles {
                     Some(idx)
                 }
                 Err(e) => {
-                    eprintln!("GREENLIGHT_KODO_DMABUF_BIND_ERR(idx={idx}): {e}");
+                    gl_warn!("GREENLIGHT_KODO_DMABUF_BIND_ERR(idx={idx}): {e}");
                     if let Some(bad_idx) = self.dmabuf_ring.reject_pending(idx)
                         && let Some(ipc) = ipc
                     {
@@ -798,7 +819,7 @@ pub mod linux_gles {
                 let ren_ms = t_swap.duration_since(t_ren).as_secs_f64() * 1000.0;
                 let swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0;
                 let st = self.renderer.last_stats();
-                println!(
+                gl_log!(
                     "KODO_PROFILE_FRAME[{}]: render={ren_ms:.2}ms swap={swap_ms:.2}ms draws={} rib_v={} txt_v={} kawase={} rev={rev_hw}",
                     self.profile_frames_logged, st.draw_calls, st.ribbon_verts, st.text_verts, st.kawase_ran
                 );

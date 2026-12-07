@@ -22,6 +22,7 @@
 #include <arm_neon.h>
 #include <climits>
 #include <csignal>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -107,6 +108,21 @@ static inline uint64_t now_us() {
 
 static inline double now_ms() {
     return static_cast<double>(now_us()) / 1000.0;
+}
+
+// Unified CLOCK_MONOTONIC timestamped diagnostic logger (`[<mono_s>.<ms>] ...`),
+// matching dmesg, /proc/uptime, greenlightd, carplay-rx, and telemetry.jsonl 1:1.
+// NOTE: `BOOT_STAGE` lines stay unprefixed at column 0 for `grep '^BOOT_STAGE '`.
+static void vpu_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void vpu_log(const char* fmt, ...) {
+    uint64_t ms = now_us() / 1000ULL;
+    fprintf(stderr, "[%llu.%03llu] ",
+            static_cast<unsigned long long>(ms / 1000ULL),
+            static_cast<unsigned long long>(ms % 1000ULL));
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
 }
 
 // Non-blocking Flight Recorder Unix datagram emitter (zero hot-path stalls!)
@@ -673,6 +689,8 @@ struct Coda960AsyncDecoder {
     bool active_sps_is_synthetic = false;
     uint32_t decode_error_streak = 0;
     uint32_t session_min_seq = 1;
+    uint32_t last_frame_log_seq = 0;
+    uint64_t last_frame_log_us = 0;
     std::vector<uint8_t> pending_hdr;
     std::vector<uint8_t> last_sps_pps;
     std::vector<uint8_t> active_sps;
@@ -730,6 +748,8 @@ struct Coda960AsyncDecoder {
         needs_reconfigure = false;
         active_sps_is_synthetic = false;
         decode_error_streak = 0;
+        last_frame_log_seq = 0;
+        last_frame_log_us = 0;
         cap_count = 0;
         pending_hdr.clear();
         active_sps.clear();
@@ -760,7 +780,7 @@ struct Coda960AsyncDecoder {
                     if (fdsc.pixelformat == V4L2_PIX_FMT_YUV420) has_yu12_cap = true;
                 }
                 if (has_h264_out && has_yu12_cap) {
-                    fprintf(stderr, "CODA960_VPU_FOUND: %s (%s)\n", path, cap.card);
+                    vpu_log("CODA960_VPU_FOUND: %s (%s)\n", path, cap.card);
                     return f;
                 }
             }
@@ -837,7 +857,7 @@ struct Coda960AsyncDecoder {
             perror("CODA SUBSCRIBE_EVENT SOURCE_CHANGE");
         }
 
-        fprintf(stderr, "CODA960_VPU_READY: out=H264 out_len=%zu cap=%s %dx%d stride=%d async=1 zero_lag=%d\n",
+        vpu_log("CODA960_VPU_READY: out=H264 out_len=%zu cap=%s %dx%d stride=%d async=1 zero_lag=%d\n",
                 out_len[0], cap_is_nv12 ? "NV12" : "YU12", cap_w, cap_h, cap_stride, kernel_zero_lag ? 1 : 0);
         return true;
     }
@@ -849,7 +869,7 @@ struct Coda960AsyncDecoder {
             struct v4l2_event ev{};
             if (xioctl(fd, VIDIOC_DQEVENT, &ev) < 0) break;
             if (ev.type == V4L2_EVENT_SOURCE_CHANGE) {
-                fprintf(stderr, "CODA960_VPU_SOURCE_CHANGE_EVENT: changes=0x%x\n",
+                vpu_log("CODA960_VPU_SOURCE_CHANGE_EVENT: changes=0x%x\n",
                         ev.u.src_change.changes);
                 needs_reconfigure = true;
             }
@@ -962,7 +982,7 @@ struct Coda960AsyncDecoder {
             register_dmabufs_with_ipc(ipc, ipc_wait_ms);
         }
 
-        fprintf(stderr, "CODA960_CAPTURE_STREAMON_OK: %dx%d stride=%d bufs=%d expbuf=%d zero_copy_dmabuf=%d\n",
+        vpu_log("CODA960_CAPTURE_STREAMON_OK: %dx%d stride=%d bufs=%d expbuf=%d zero_copy_dmabuf=%d\n",
                 cap_w, cap_h, cap_stride, cap_count, cap_expbuf_ok ? 1 : 0, dmabuf_registered ? 1 : 0);
         return true;
     }
@@ -1088,6 +1108,8 @@ struct Coda960AsyncDecoder {
         last_sps_pps.clear();
         session_first_presented = false;
         decode_error_streak = 0;
+        last_frame_log_seq = 0;
+        last_frame_log_us = 0;
 
         bool had_display_bufs = false;
         for (int i = 0; i < cap_count; ++i) {
@@ -1217,8 +1239,7 @@ struct Coda960AsyncDecoder {
             char act_hex[65];
             format_sps_hex(incoming_sps, inc_hex, sizeof(inc_hex));
             format_sps_hex(active_sps, act_hex, sizeof(act_hex));
-            fprintf(stderr,
-                    "CODA960_VPU_RECONFIGURE_ON_SPS_CHANGE: incoming_sps=%zu active_sps=%zu "
+            vpu_log("CODA960_VPU_RECONFIGURE_ON_SPS_CHANGE: incoming_sps=%zu active_sps=%zu "
                     "synthetic=%d ev=%d inc=%s act=%s\n",
                     incoming_sps.size(), active_sps.size(),
                     active_sps_is_synthetic ? 1 : 0, needs_reconfigure ? 1 : 0, inc_hex, act_hex);
@@ -1233,8 +1254,7 @@ struct Coda960AsyncDecoder {
             (void)parse_h264_sps(active_sps.data(), active_sps.size(), act_s);
             char inc_hex[65];
             format_sps_hex(incoming_sps, inc_hex, sizeof(inc_hex));
-            fprintf(stderr,
-                    "CODA960_VPU_PREWARM_SPS_COMPATIBLE: incoming_sps=%zu active_sps=%zu "
+            vpu_log("CODA960_VPU_PREWARM_SPS_COMPATIBLE: incoming_sps=%zu active_sps=%zu "
                     "%ux%u prof=%u->%u dpb=%u->%u inc=%s (keeping prewarmed=1)\n",
                     incoming_sps.size(), active_sps.size(), inc_s.coded_width, inc_s.coded_height,
                     act_s.profile_idc, inc_s.profile_idc, act_s.effective_dpb_frames,
@@ -1257,7 +1277,7 @@ struct Coda960AsyncDecoder {
         if (total > out_len[slot]) {
             // Drop only this oversized frame — NEVER permanently disable CODA960 (P0-3)!
             if (flight_rec) flight_rec->emit_err("frame_exceeds_out_buf");
-            fprintf(stderr, "CODA960_VPU_DROP_OVERSIZED_FRAME: bytes=%zu cap=%zu\n", total, out_len[slot]);
+            vpu_log("CODA960_VPU_DROP_OVERSIZED_FRAME: bytes=%zu cap=%zu\n", total, out_len[slot]);
             return -3;
         }
 
@@ -1335,8 +1355,7 @@ struct Coda960AsyncDecoder {
             if (!start_capture(ipc, true, 0)) return -1;
         } else {
             if (!active_sps_is_synthetic && !incoming_sps.empty() && incoming_sps != active_sps) {
-                fprintf(stderr,
-                        "CODA960_VPU_INBAND_SPS_PASSTHROUGH: incoming_sps=%zu prev_sps=%zu (keeping live stream)\n",
+                vpu_log("CODA960_VPU_INBAND_SPS_PASSTHROUGH: incoming_sps=%zu prev_sps=%zu (keeping live stream)\n",
                         incoming_sps.size(), active_sps.size());
                 active_sps = std::move(incoming_sps);
             } else if (!incoming_sps.empty()) {
@@ -1376,6 +1395,8 @@ struct Coda960AsyncDecoder {
             // Detect CODA960 decode error flags / empty capture buffers (P0-1).
             if ((cb.flags & V4L2_BUF_FLAG_ERROR) != 0 || cb.bytesused == 0) {
                 decode_error_streak++;
+                vpu_log("CODA960_VPU_CAP_ERROR: flags=0x%x bytesused=%u streak=%u\n",
+                        cb.flags, cb.bytesused, decode_error_streak);
                 if (decode_error_streak >= 2) {
                     needs_reconfigure = true;
                 }
@@ -1450,12 +1471,19 @@ struct Coda960AsyncDecoder {
                     static_cast<uint32_t>(vpu_ms * 1000.0),
                     static_cast<uint32_t>(present_ms * 1000.0));
             }
-            if (out_seq == 1 || (out_seq % 60) == 0) {
-                fprintf(stderr,
-                        "GREENLIGHT_VPU_FRAME: backend=CODA960 dmabuf=%d seq=%u in_seq=%u lag=%d src=%dx%d vpu_ms=%.2f present_ms=%.3f fps=%.1f\n",
-                        dmabuf_registered ? 1 : 0, out_seq, in_seq,
-                        static_cast<int>(in_seq - tag_seq),
-                        cap_w, cap_h, vpu_ms, present_ms, fps_x10 / 10.0);
+            int lag = static_cast<int>(in_seq - tag_seq);
+            bool is_anomaly = (vpu_ms > 20.0) || (lag > 1);
+            bool is_summary = (out_seq == 1)
+                || (out_seq - last_frame_log_seq >= 300)
+                || (last_frame_log_us == 0)
+                || (t_done_us >= last_frame_log_us + 10000000ULL);
+            if (is_anomaly || is_summary) {
+                last_frame_log_seq = out_seq;
+                last_frame_log_us = t_done_us;
+                vpu_log("GREENLIGHT_VPU_FRAME: backend=CODA960 dmabuf=%d seq=%u in_seq=%u lag=%d src=%dx%d vpu_ms=%.2f present_ms=%.3f fps=%.1f%s\n",
+                        dmabuf_registered ? 1 : 0, out_seq, in_seq, lag,
+                        cap_w, cap_h, vpu_ms, present_ms, fps_x10 / 10.0,
+                        is_anomaly ? " anomaly=1" : "");
             }
             presented++;
         }
@@ -1471,7 +1499,7 @@ static bool safe_unlink_socket(const std::string& sock_path) {
         return errno == ENOENT;
     }
     if (!S_ISSOCK(st.st_mode)) {
-        fprintf(stderr, "vpu refusing to unlink non-socket path: %s\n", sock_path.c_str());
+        vpu_log("vpu refusing to unlink non-socket path: %s\n", sock_path.c_str());
         return false;
     }
     return unlink(sock_path.c_str()) == 0;
@@ -1488,13 +1516,13 @@ static int bind_stream_listener(const std::string& sock_path) {
     struct stat st{};
     if (lstat(sock_path.c_str(), &st) == 0) {
         if (!S_ISSOCK(st.st_mode)) {
-            fprintf(stderr, "vpu stream path exists and is not a socket: %s\n", sock_path.c_str());
+            vpu_log("vpu stream path exists and is not a socket: %s\n", sock_path.c_str());
             return -1;
         }
         int probe = try_connect_stream_daemon(sock_path);
         if (probe >= 0) {
             close(probe);
-            fprintf(stderr, "vpu daemon already running on %s\n", sock_path.c_str());
+            vpu_log("vpu daemon already running on %s\n", sock_path.c_str());
             return -1;
         }
         if (unlink(sock_path.c_str()) != 0) {
@@ -1511,7 +1539,7 @@ static int bind_stream_listener(const std::string& sock_path) {
     struct sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     if (sock_path.size() >= sizeof(addr.sun_path)) {
-        fprintf(stderr, "vpu stream socket path too long: %s\n", sock_path.c_str());
+        vpu_log("vpu stream socket path too long: %s\n", sock_path.c_str());
         close(s);
         return -1;
     }
@@ -1776,7 +1804,7 @@ int main(int argc, char** argv) {
 #endif
 
     if (!use_vpu && !init_sw()) {
-        fprintf(stderr, "Failed to initialize both CODA960 VPU and OpenH264\n");
+        vpu_log("Failed to initialize both CODA960 VPU and OpenH264\n");
         munmap(mem, TOTAL_BYTES);
         close(fd);
         return 2;
@@ -1787,11 +1815,11 @@ int main(int argc, char** argv) {
     if (daemon_mode) {
         if (use_vpu && do_prewarm) {
             if (!vpu.prewarm(ipc, eager_drm_register, 250)) {
-                fprintf(stderr, "CODA960_VPU_PREWARM_WARN: falling back to lazy init\n");
+                vpu_log("CODA960_VPU_PREWARM_WARN: falling back to lazy init\n");
                 vpu.close_dev();
                 use_vpu = vpu.init();
                 if (!use_vpu && !init_sw()) {
-                    fprintf(stderr, "Failed to recover VPU or init OpenH264 after pre-warm failure\n");
+                    vpu_log("Failed to recover VPU or init OpenH264 after pre-warm failure\n");
                     munmap(mem, TOTAL_BYTES);
                     close(fd);
                     return 2;
@@ -1811,8 +1839,7 @@ int main(int argc, char** argv) {
             close(fd);
             return 3;
         }
-        fprintf(stderr,
-                "GREENLIGHT_VPU_DAEMON_READY: sock=%s shm=%s ipc=%s dst=%dx%d backend=%s prewarmed=%d\n",
+        vpu_log("GREENLIGHT_VPU_DAEMON_READY: sock=%s shm=%s ipc=%s dst=%dx%d backend=%s prewarmed=%d\n",
                 stream_sock_path.c_str(), shm_path.c_str(), video_sock_path.c_str(), DST_W, DST_H,
                 use_vpu ? "CODA960_ASYNC_DMABUF" : "OpenH264_SW", vpu.prewarmed ? 1 : 0);
     } else {
@@ -1820,7 +1847,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "BOOT_STAGE stage=vpu_client_attach ts_us=%llu mode=standalone\n",
                 static_cast<unsigned long long>(t_attach));
         flight_rec.emit_boot_stage("vpu_client_attach", t_attach, -1.0, "standalone");
-        fprintf(stderr, "GREENLIGHT_VPU_READY: shm=%s ipc=%s dst=%dx%d backend=%s\n",
+        vpu_log("GREENLIGHT_VPU_READY: shm=%s ipc=%s dst=%dx%d backend=%s\n",
                 shm_path.c_str(), video_sock_path.c_str(), DST_W, DST_H,
                 use_vpu ? "CODA960_ASYNC_DMABUF" : "OpenH264_SW");
     }
@@ -1846,7 +1873,7 @@ int main(int argc, char** argv) {
         }
         hdr[1] = 0;
         __sync_synchronize();
-        fprintf(stderr, "GREENLIGHT_VPU_CLIENT_DISCONNECTED\n");
+        vpu_log("GREENLIGHT_VPU_CLIENT_DISCONNECTED\n");
     };
 
     while (!g_stop_requested) {
@@ -1879,17 +1906,17 @@ int main(int argc, char** argv) {
                     if (daemon_mode && !session_vpu_retried) {
                         // One clean CODA960 reset preserving cached SPS/PPS before falling back (P0-1).
                         session_vpu_retried = true;
-                        fprintf(stderr, "CODA960_VPU_RESET_AND_RETRY\n");
+                        vpu_log("CODA960_VPU_RESET_AND_RETRY\n");
                         if (vpu.reconfigure_preserve_headers(ipc)) {
                             continue;
                         }
                     }
-                    fprintf(stderr, "CODA960_VPU_ERR_FALLBACK_TO_SW\n");
+                    vpu_log("CODA960_VPU_ERR_FALLBACK_TO_SW\n");
                     use_vpu = false;
                     ipc.close_sock();
                     vpu.close_dev();
                     if (!init_sw()) {
-                        fprintf(stderr, "SW_FALLBACK_INIT_FAILED: dropping frame\n");
+                        vpu_log("SW_FALLBACK_INIT_FAILED: dropping frame\n");
                         reader.ready.pop_front();
                     }
                     continue;
@@ -1978,7 +2005,7 @@ int main(int argc, char** argv) {
                 if (!use_vpu && getenv("GL_DISABLE_VPU") == nullptr) {
                     if (vpu.init()) {
                         use_vpu = true;
-                        fprintf(stderr, "CODA960_VPU_RECOVERED_FOR_NEW_SESSION\n");
+                        vpu_log("CODA960_VPU_RECOVERED_FOR_NEW_SESSION\n");
                     }
                 }
                 int rcvbuf = 1024 * 1024;
@@ -1989,6 +2016,8 @@ int main(int argc, char** argv) {
                 vpu.session_min_seq = vpu.in_seq + 1;
                 session_vpu_retried = false;
                 uint64_t t_attach = now_us();
+                vpu_log("GREENLIGHT_VPU_CLIENT_CONNECTED: prewarmed=%d fd=%d\n",
+                        vpu.prewarmed ? 1 : 0, cfd);
                 fprintf(stderr,
                         "BOOT_STAGE stage=vpu_client_attach ts_us=%llu mode=daemon prewarmed=%d\n",
                         static_cast<unsigned long long>(t_attach), vpu.prewarmed ? 1 : 0);

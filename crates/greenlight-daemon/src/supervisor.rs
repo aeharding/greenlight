@@ -17,8 +17,10 @@ use crate::kodo_host::{
     apply_daemon_view_to_kodo, apply_radio_mode_to_kodo, apply_vip_tuner_event,
     lifecycle_snapshot_to_kodo_ui, subsys_hud_source_for_tbt_owner,
 };
+use crate::log_ts::{mono_now_ms, UiFpsLogTracker};
 use crate::maps::MapRuntime;
 use crate::media::{self, UsbAudioPlayer};
+use crate::multitouch::MultiTouchRouter;
 use crate::pairing::linux_bluez::LinuxBluezBackend;
 use crate::pairing::{format_local_clock_and_date, PairingController, TimezoneChoice};
 use crate::persistence::{local_hm_for_timezone, PersistRuntime, PersistRuntimeConfig};
@@ -59,7 +61,9 @@ use greenlight_hal::{
     RotaryId, ShutdownReason, TouchPhase, TunerBand,
 };
 use greenlight_hal_mazda_gen1::audio::ALSA_CARD_INDEX;
-use greenlight_hal_mazda_gen1::backlight::{WakeTrigger, PREWAKE_REVERSE_MIN_BRIGHTNESS};
+use greenlight_hal_mazda_gen1::backlight::{
+    WakeTrigger, DEFAULT_ACC_OFF_EXHALE_MS, PREWAKE_REVERSE_MIN_BRIGHTNESS,
+};
 use greenlight_hal_mazda_gen1::vip;
 use greenlight_kodo::hal_bridge::kodo_action_to_hal_commands;
 use greenlight_kodo::state::{
@@ -277,7 +281,7 @@ impl DisplayBackend {
             let engine = prepare_boot_engine(preview, init_rev, prewake_cfg, prewake_init_acc_on);
             host.render_and_swap(&engine, init_rev, None, None)
                 .map_err(|e| format!("initial modeset swap failed: {e}"))?;
-            println!("GREENLIGHT_UI_PAINTED_800x480_DRM");
+            gl_log!("GREENLIGHT_UI_PAINTED_800x480_DRM");
             Ok((host, engine, init_rev))
         });
 
@@ -287,7 +291,7 @@ impl DisplayBackend {
                 (Self::KodoGles(Box::new(host)), engine, init_rev)
             }
             Err(err) => {
-                eprintln!("GREENLIGHT_KODO_FALLBACK_CPU: {err}");
+                gl_warn!("GREENLIGHT_KODO_FALLBACK_CPU: {err}");
                 let init_rev = dual_rev.is_effective_reverse();
                 let engine =
                     prepare_boot_engine(preview, init_rev, prewake_cfg, prewake_init_acc_on);
@@ -309,13 +313,28 @@ impl DisplayBackend {
         matches!(self, Self::KodoGles(h) if h.dmabuf_stream_live())
     }
 
-    fn drain_video_ipc(&mut self, video_ipc: &mut Option<VideoIpcServer>) -> bool {
+    fn reset_carplay_to_black(&mut self) {
+        if let Self::KodoGles(host) = self {
+            host.reset_carplay_to_black();
+        }
+    }
+
+    fn drain_video_ipc(
+        &mut self,
+        video_ipc: &mut Option<VideoIpcServer>,
+        preserve_blur: bool,
+        day_w: f32,
+    ) -> bool {
         let (Self::KodoGles(host), Some(ipc)) = (self, video_ipc) else {
             return false;
         };
         let mut saw_registered = false;
         if ipc.accept_if_ready() {
-            host.clear_dmabufs(None);
+            if preserve_blur {
+                host.clear_dmabufs_preserving_blur(None, day_w);
+            } else {
+                host.clear_dmabufs(None);
+            }
         }
         while let Some(ev) = ipc.try_recv() {
             match ev {
@@ -327,8 +346,12 @@ impl DisplayBackend {
                     host.enqueue_dmabuf_present(buf_idx, Some(ipc));
                 }
                 VideoEvent::Stopped => {
-                    host.clear_dmabufs(Some(ipc));
-                    println!("GREENLIGHT_VIDEO_IPC_STOPPED");
+                    if preserve_blur {
+                        host.clear_dmabufs_preserving_blur(Some(ipc), day_w);
+                    } else {
+                        host.clear_dmabufs(Some(ipc));
+                    }
+                    gl_log!("GREENLIGHT_VIDEO_IPC_STOPPED (retained_blur={preserve_blur})");
                 }
             }
         }
@@ -553,11 +576,11 @@ fn spawn_lifecycle_background_workers(
                     let cur_manifest = scan.verified_key.as_ref().map(|k| k.manifest_sha256.clone());
                     if cur_manifest != last_usb_manifest {
                         match scan.verified_key {
-                            Some(ref key) => println!(
+                            Some(ref key) => gl_log!(
                                 "GREENLIGHT_USB_KEY_VERIFIED: kind={:?} version={} layout={} mount={} after_boot={}",
                                 key.kind, key.version, key.layout, key.mount_path, key.inserted_after_boot
                             ),
-                            None => println!("GREENLIGHT_USB_KEY_CLEARED"),
+                            None => gl_log!("GREENLIGHT_USB_KEY_CLEARED"),
                         }
                         last_usb_manifest = cur_manifest;
                     }
@@ -632,17 +655,17 @@ fn spawn_lifecycle_background_workers(
                                     &log_dirs,
                                     &proc_files,
                                 ) {
-                                    Ok(rep) => println!(
+                                    Ok(rep) => gl_log!(
                                         "GREENLIGHT_USB_LOG_DUMP_OK: dir={} files={} bytes={} warnings={}",
                                         rep.output_dir.display(),
                                         rep.files_written,
                                         rep.bytes_written,
                                         rep.warnings.len()
                                     ),
-                                    Err(e) => eprintln!("GREENLIGHT_USB_LOG_DUMP_WARN: {e}"),
+                                    Err(e) => gl_warn!("GREENLIGHT_USB_LOG_DUMP_WARN: {e}"),
                                 }
                             }
-                            Err(e) => eprintln!("GREENLIGHT_USB_LOG_DUMP_REMOUNT_WARN: {e}"),
+                            Err(e) => gl_warn!("GREENLIGHT_USB_LOG_DUMP_REMOUNT_WARN: {e}"),
                         }
                     }
 
@@ -695,7 +718,7 @@ fn spawn_lifecycle_background_workers(
                         }) {
                             Some(fresh) => Some(fresh),
                             None => {
-                                eprintln!(
+                                gl_warn!(
                                     "GREENLIGHT_LIFECYCLE_CHECK2_BLOCKED: kind={kind:?} reason=UsbKeyReverifyFailed"
                                 );
                                 if let Ok(mut lc) = lc_exec.lock() {
@@ -743,7 +766,7 @@ fn spawn_lifecycle_background_workers(
                     let args = match check2_args {
                         Ok(a) => a,
                         Err(block) => {
-                            eprintln!(
+                            gl_warn!(
                                 "GREENLIGHT_LIFECYCLE_CHECK2_BLOCKED: kind={kind:?} reason={block:?}"
                             );
                             continue;
@@ -755,14 +778,14 @@ fn spawn_lifecycle_background_workers(
                         "/usr/bin/greenlight-boot",
                         "/sbin/greenlight-boot",
                     ]) else {
-                        eprintln!("GREENLIGHT_LIFECYCLE_EXEC_ERR: greenlight-boot not found");
+                        gl_warn!("GREENLIGHT_LIFECYCLE_EXEC_ERR: greenlight-boot not found");
                         if let Ok(mut lc) = lc_exec.lock() {
                             lc.finish_transition(kind, Err(SafetyInterlockBlock::BackupUnverified));
                         }
                         continue;
                     };
 
-                    println!("GREENLIGHT_LIFECYCLE_EXEC: bin={boot_bin} kind={kind:?} args={args:?}");
+                    gl_log!("GREENLIGHT_LIFECYCLE_EXEC: bin={boot_bin} kind={kind:?} args={args:?}");
                     unsafe {
                         libc::sync();
                     }
@@ -791,7 +814,7 @@ fn spawn_lifecycle_background_workers(
                             }
                         }
                         Err(e) => {
-                            eprintln!("GREENLIGHT_LIFECYCLE_EXEC_ERR: {e}");
+                            gl_warn!("GREENLIGHT_LIFECYCLE_EXEC_ERR: {e}");
                             if let Ok(mut lc) = lc_exec.lock() {
                                 lc.finish_transition(
                                     kind,
@@ -823,7 +846,7 @@ pub fn run_cmu_supervisor() {
     let prewake_seed_vip_acc_off =
         should_seed_vip_boot_acc_off(&prewake_cfg, prewake_hw_acc_probe, prewake_init_acc_on);
     if prewake_cfg.enabled {
-        println!(
+        gl_log!(
             "GREENLIGHT_PREWAKE_ENABLED: init_acc_on={} hw_acc={:?} seed_vip_acc_off={} timeout_ms={} min_batt_mv={} bench_ctl={}",
             prewake_init_acc_on,
             prewake_hw_acc_probe,
@@ -1021,7 +1044,7 @@ pub fn run_cmu_supervisor() {
             // Live `--cmu`: read-only ADV7180 probe (NEVER force synthetic color bars in live mode!).
             probe::run_deferred_i2c_probes(Some(&probe_status), false);
             probe::refresh_subsystems(Some(&probe_status), None);
-            println!("=== GREENLIGHT_CMU_SUPERVISOR_RUNNING ===");
+            gl_log!("=== GREENLIGHT_CMU_SUPERVISOR_RUNNING ===");
 
             let mut hostapd_seen = false;
             let mut fe80_seen = false;
@@ -1155,14 +1178,12 @@ struct CompositorBoot {
 #[derive(Default)]
 struct LoopCounters {
     last_vhal_rev: u64,
+    last_carplay_live: bool,
     last_prewake_carplay_live: bool,
     last_usb_lib_gen: u64,
     last_usb_duck_db: u8,
     last_usb_rms_bits: Option<u32>,
     native_touch_down: bool,
-    fps_frames: u32,
-    gpu_wait_accum_us: u64,
-    missed_vsync_count: u32,
     dmabuf_frames_presented: u64,
     last_status_sec: u32,
     last_usb_gen: u64,
@@ -1312,7 +1333,8 @@ struct CompositorRuntime {
     last_kodo_lifecycle: SystemLifecycleUiState,
     last_rev_hw: bool,
     last_frame: Instant,
-    fps_timer: Instant,
+    fps_tracker: UiFpsLogTracker,
+    ui_multitouch: MultiTouchRouter,
     last_overlay_flip: Instant,
     counters: LoopCounters,
     pending_events: Vec<UiEvent>,
@@ -1341,7 +1363,7 @@ impl CompositorRuntime {
         } = boot;
 
         if !backend.supports_video_ipc() && video_ipc.is_some() {
-            eprintln!(
+            gl_warn!(
                 "GREENLIGHT_KODO_VIDEO_IPC_DISABLED: dmabuf_importer unavailable -> using SHM CarPlay"
             );
             video_ipc = None;
@@ -1431,16 +1453,16 @@ impl CompositorRuntime {
         let vehicle_hal_ipc =
             match VehicleHalIpcServer::bind(&vhal_cfg.ipc_socket_path, restrict_vhal_dir) {
                 Ok(srv) => {
-                    println!("GREENLIGHT_VEHICLE_HAL_IPC_READY: {}", srv.path().display());
+                    gl_log!("GREENLIGHT_VEHICLE_HAL_IPC_READY: {}", srv.path().display());
                     Some(srv)
                 }
                 Err(e) => {
-                    eprintln!("GREENLIGHT_VEHICLE_HAL_IPC_WARN: {e}");
+                    gl_warn!("GREENLIGHT_VEHICLE_HAL_IPC_WARN: {e}");
                     None
                 }
             };
 
-        println!(
+        gl_log!(
             "GREENLIGHT_KODO_LOOP_START: home_mode={:?} amp={:?} backend={}",
             subsys.buttons.config().home_mapping,
             amp_profile,
@@ -1480,7 +1502,8 @@ impl CompositorRuntime {
             last_kodo_lifecycle: init_kodo_lifecycle,
             last_rev_hw: init_rev,
             last_frame: now,
-            fps_timer: now,
+            fps_tracker: UiFpsLogTracker::new(mono_now_ms()),
+            ui_multitouch: MultiTouchRouter::new(),
             last_overlay_flip: now,
             counters: LoopCounters {
                 last_vhal_rev: initial_vhal_rev,
@@ -1554,6 +1577,10 @@ impl CompositorRuntime {
         if rev_hw {
             self.sync_carplay_hid(false);
         }
+        gl_log!(
+            "REVERSE_STATE: engaged={rev_hw} source={source:?} screen={:?} bl={eff_bl}",
+            self.engine.frame().screen
+        );
     }
 
     /// Drain VIP SPI input queue directly into `pending_events`, followed by LVDS touch & UDP ctl.
@@ -1573,8 +1600,9 @@ impl CompositorRuntime {
                     InputEvent::Button { key, pressed } => {
                         self.pending_events.push(UiEvent::Key { key, pressed });
                     }
-                    InputEvent::Touch { x, y, phase, .. } => {
+                    InputEvent::Touch { slot, x, y, phase } => {
                         self.pending_events.push(UiEvent::Touch {
+                            slot,
                             down: matches!(phase, TouchPhase::Down | TouchPhase::Move),
                             x,
                             y,
@@ -1638,7 +1666,7 @@ impl CompositorRuntime {
                     TimezoneChoice::from_iana(self.subsys.timezone()) as usize,
                 );
                 self.counters.last_status_sec = u32::MAX;
-                println!("GREENLIGHT_TIMEZONE: {}", self.subsys.timezone());
+                gl_log!("GREENLIGHT_TIMEZONE: {}", self.subsys.timezone());
             }
             UiEvent::SaveFmPreset {
                 slot,
@@ -1649,12 +1677,12 @@ impl CompositorRuntime {
                     .subsys
                     .save_tuner_preset(slot, TunerBand::Fm, freq_khz, label)
                 {
-                    println!("GREENLIGHT_FM_PRESET_SAVED: slot={slot} freq_khz={freq_khz}");
+                    gl_log!("GREENLIGHT_FM_PRESET_SAVED: slot={slot} freq_khz={freq_khz}");
                 }
             }
             UiEvent::RemoveFmPreset { slot } => {
                 self.subsys.remove_tuner_preset(slot);
-                println!("GREENLIGHT_FM_PRESET_REMOVED: slot={slot}");
+                gl_log!("GREENLIGHT_FM_PRESET_REMOVED: slot={slot}");
             }
             UiEvent::SyncPersistVaults => self.subsys.sync_vaults_now(),
             UiEvent::PairCarPlay {
@@ -1677,23 +1705,23 @@ impl CompositorRuntime {
                         paired_epoch_s: epoch_s,
                         last_seen_epoch_s: epoch_s,
                     }) {
-                    Ok(()) => println!("GREENLIGHT_PAIR_CARPLAY_OK: id={controller_id}"),
-                    Err(e) => eprintln!("GREENLIGHT_PAIR_CARPLAY_ERR: {e}"),
+                    Ok(()) => gl_log!("GREENLIGHT_PAIR_CARPLAY_OK: id={controller_id}"),
+                    Err(e) => gl_warn!("GREENLIGHT_PAIR_CARPLAY_ERR: {e}"),
                 }
             }
             UiEvent::UnpairCarPlay { controller_id } => match controller_id {
                 Some(id) => {
                     let removed = self.subsys.remove_carplay_pairing(&id);
-                    println!("GREENLIGHT_UNPAIR_CARPLAY: id={id} removed={removed}");
+                    gl_log!("GREENLIGHT_UNPAIR_CARPLAY: id={id} removed={removed}");
                 }
                 None => {
                     self.subsys.clear_all_carplay_pairings();
-                    println!("GREENLIGHT_UNPAIR_CARPLAY: cleared_all=true");
+                    gl_log!("GREENLIGHT_UNPAIR_CARPLAY: cleared_all=true");
                 }
             },
             UiEvent::BluetoothBondCount(remaining) => {
                 self.subsys.on_bluetooth_bond_change(remaining);
-                println!("GREENLIGHT_BT_BONDS: remaining={remaining}");
+                gl_log!("GREENLIGHT_BT_BONDS: remaining={remaining}");
             }
             UiEvent::SetBtPairing(active) => {
                 if active {
@@ -1769,7 +1797,7 @@ impl CompositorRuntime {
                     .start_bench_madison_sample_route(&mut self.engine, now_s)
                 {
                     Ok(upd) => self.subsys.on_native_nav_guidance(&upd, now_ms),
-                    Err(e) => eprintln!("GREENLIGHT_MAPS_DEMO_ROUTE_ERR: {e}"),
+                    Err(e) => gl_warn!("GREENLIGHT_MAPS_DEMO_ROUTE_ERR: {e}"),
                 },
                 "clear" | "off" => {
                     let hud_clear = self.map_rt.clear_pack_and_route(&mut self.engine, now_s);
@@ -1784,7 +1812,7 @@ impl CompositorRuntime {
                         self.counters.last_ui_brightness = eff;
                         self.shared.hw_status.lock().unwrap().brightness = eff;
                     }
-                    println!("GREENLIGHT_BRIGHTNESS: {eff}");
+                    gl_log!("GREENLIGHT_BRIGHTNESS: {eff}");
                 }
             }
             UiEvent::SetReverseOverride(on) => {
@@ -1880,37 +1908,98 @@ impl CompositorRuntime {
                         .handle_button(key, pressed, now_ms, &mut self.engine, now_s);
                 }
             }
-            UiEvent::Touch { down, x, y } => {
+            UiEvent::Touch { slot, down, x, y } => {
                 if self.subsys.on_touch_wake(down, now_ms) == InputWakeDisposition::ConsumedForWake
                 {
                     self.shared
                         .display_sleeping
                         .store(self.eff_display_sleeping(), Ordering::Release);
                     self.counters.native_touch_down = false;
+                    self.ui_multitouch.reset();
                     return;
                 }
                 if in_live_carplay {
                     self.counters.native_touch_down = false;
-                    input::send_carplay_hid(
-                        self.hid_sock.as_ref(),
-                        &format!("T {} {} {}", i32::from(down), x, y),
+                    let mt_out = self.ui_multitouch.process_single_slot(
+                        slot,
+                        down,
+                        x,
+                        y,
+                        now_ms.saturating_mul(1_000),
+                        true,
+                        false,
                     );
+                    if let Some(ref pre) = mt_out.pre_up_hid {
+                        input::send_carplay_hid(self.hid_sock.as_ref(), pre);
+                    }
+                    if let Some(ref pkt) = mt_out.primary_hid {
+                        input::send_carplay_hid(self.hid_sock.as_ref(), pkt);
+                    }
                 } else {
-                    let kind = match (down, self.counters.native_touch_down) {
-                        (true, false) => Some(TouchEventKind::Down),
-                        (true, true) => Some(TouchEventKind::Move),
-                        (false, true) => Some(TouchEventKind::Up),
-                        (false, false) => None,
-                    };
-                    self.counters.native_touch_down = down;
-                    if let Some(kind) = kind {
-                        self.engine.handle_input(
-                            KodoInput::Touch {
-                                kind,
-                                x: x as f32,
-                                y: y as f32,
-                            },
-                            now_s,
+                    self.ui_multitouch.reset();
+                    if slot == 0 {
+                        let kind = match (down, self.counters.native_touch_down) {
+                            (true, false) => Some(TouchEventKind::Down),
+                            (true, true) => Some(TouchEventKind::Move),
+                            (false, true) => Some(TouchEventKind::Up),
+                            (false, false) => None,
+                        };
+                        self.counters.native_touch_down = down;
+                        if let Some(kind) = kind {
+                            self.engine.handle_input(
+                                KodoInput::Touch {
+                                    kind,
+                                    x: x as f32,
+                                    y: y as f32,
+                                },
+                                now_s,
+                            );
+                        }
+                    }
+                }
+            }
+            UiEvent::PowerAccChanged(on) => {
+                if !self.prewake.is_enabled() {
+                    if on {
+                        self.engine
+                            .handle_input(KodoInput::WakeSleep { awake: true }, now_s);
+                        if let Ok(st) = self.subsys.backlight.cancel_acc_off_exhale(now_ms) {
+                            self.counters.last_ui_brightness = st.hardware_level;
+                            self.shared.hw_status.lock().unwrap().brightness = st.hardware_level;
+                        }
+                        gl_log!("ACC_OFF_EXHALE: cancelled (ACC ON)");
+                    } else {
+                        self.engine
+                            .handle_input(KodoInput::WakeSleep { awake: false }, now_s);
+                        if !eff_rev {
+                            let _ = self
+                                .subsys
+                                .backlight
+                                .start_acc_off_exhale(DEFAULT_ACC_OFF_EXHALE_MS, now_ms);
+                            gl_log!(
+                                "ACC_OFF_EXHALE: started (kodo=220ms lvds={}ms rev=false)",
+                                DEFAULT_ACC_OFF_EXHALE_MS
+                            );
+                        } else {
+                            gl_log!("ACC_OFF_EXHALE: deferred (FMVSS 111 Reverse active)");
+                        }
+                    }
+                }
+            }
+            UiEvent::PowerShutdownRequested => {
+                if !self.prewake.is_enabled() {
+                    if self.engine.frame().awake {
+                        self.engine
+                            .handle_input(KodoInput::WakeSleep { awake: false }, now_s);
+                    }
+                    if !eff_rev && !self.subsys.backlight.is_acc_off_exhaling() {
+                        let _ = self
+                            .subsys
+                            .backlight
+                            .start_acc_off_exhale(DEFAULT_ACC_OFF_EXHALE_MS, now_ms);
+                        gl_log!(
+                            "ACC_OFF_EXHALE: started on Safe_Shutdown (kodo=220ms lvds={}ms)",
+                            DEFAULT_ACC_OFF_EXHALE_MS
                         );
                     }
                 }
@@ -1974,7 +2063,7 @@ impl CompositorRuntime {
                         self.audio_player.play_index(self.engine.frame().usb_idx);
                     } else if self.audio_player.is_playing() {
                         self.audio_player.pause();
-                        println!("GREENLIGHT_AUDIO_PAUSE");
+                        gl_log!("GREENLIGHT_AUDIO_PAUSE");
                     }
                 }
                 KodoAction::UsbSelectTrack(idx) if self.audio_player.is_playing() => {
@@ -2003,7 +2092,7 @@ impl CompositorRuntime {
                 }
                 KodoAction::RequestRebootToStock => {
                     if rev_hw || self.shared.dual_rev.is_effective_reverse() {
-                        eprintln!("GREENLIGHT_REBOOT_STOCK_BLOCKED: FMVSS 111 Reverse active");
+                        gl_warn!("GREENLIGHT_REBOOT_STOCK_BLOCKED: FMVSS 111 Reverse active");
                         self.engine
                             .set_status_notice(Some("Cannot Reboot While in Reverse"));
                     } else {
@@ -2024,7 +2113,7 @@ impl CompositorRuntime {
                                     .handle_input(KodoInput::SystemLifecycleUpdated(ui), now_s);
                             }
                             if !resp.status.is_ok() {
-                                eprintln!(
+                                gl_warn!(
                                     "GREENLIGHT_REBOOT_STOCK_BLOCKED: status={} detail={}",
                                     resp.status.as_code(),
                                     resp.detail
@@ -2047,7 +2136,7 @@ impl CompositorRuntime {
                             .handle_input(KodoInput::SystemLifecycleUpdated(ui), now_s);
                     }
                     if !resp.status.is_ok() {
-                        eprintln!(
+                        gl_warn!(
                             "GREENLIGHT_UNINSTALL_BLOCKED: status={} detail={}",
                             resp.status.as_code(),
                             resp.detail
@@ -2065,7 +2154,7 @@ impl CompositorRuntime {
                             .handle_input(KodoInput::SystemLifecycleUpdated(ui), now_s);
                     }
                     if !resp.status.is_ok() {
-                        eprintln!(
+                        gl_warn!(
                             "GREENLIGHT_USB_UPDATE_BLOCKED: status={} detail={}",
                             resp.status.as_code(),
                             resp.detail
@@ -2107,7 +2196,7 @@ impl CompositorRuntime {
                             self.counters.last_vhal_rev = self.vehicle_hal.state_revision();
                         } else {
                             oem_hal_rejected = true;
-                            eprintln!(
+                            gl_warn!(
                                 "GREENLIGHT_KODO_VHAL_REJECT: status={} detail={}",
                                 resp.status.as_code(),
                                 resp.detail
@@ -2296,12 +2385,12 @@ impl CompositorRuntime {
         let wdi_kicks = self.shared.vip_telem.wdi_kicks.load(Ordering::Relaxed);
         if !self.health_gate.is_published() {
             match self.health_gate.evaluate_and_publish(vip_acks, wdi_kicks) {
-                Ok(true) => println!(
+                Ok(true) => gl_log!(
                     "GREENLIGHT_DAEMON_HEALTHY: mode={} vip_acks={vip_acks} wdi_kicks={wdi_kicks}",
                     self.health_gate.mode()
                 ),
                 Ok(false) => {}
-                Err(e) => eprintln!("GREENLIGHT_DAEMON_HEALTHY_ERR: {e}"),
+                Err(e) => gl_warn!("GREENLIGHT_DAEMON_HEALTHY_ERR: {e}"),
             }
         }
 
@@ -2381,7 +2470,11 @@ impl CompositorRuntime {
             }
 
             // 2. Drain CODA960 DMABUF video IPC, CarPlay Continuity IPC, UART5 RDS & VIP Tuner RX
-            if self.backend.drain_video_ipc(&mut self.video_ipc) {
+            if self.backend.drain_video_ipc(
+                &mut self.video_ipc,
+                self.subsys.modes.carplay_connected(),
+                self.engine.frame().day_w,
+            ) {
                 self.waterfall
                     .emit_stage(BootStage::VpuClientAttach, Some("dmabuf_registered"));
             }
@@ -2468,9 +2561,16 @@ impl CompositorRuntime {
                 &mut self.engine,
                 now_s,
             ) {
-                println!("GREENLIGHT_UI_AUTO_FOCUS_CARPLAY! (dmabuf={dmabuf_live})");
+                gl_log!("GREENLIGHT_UI_AUTO_FOCUS_CARPLAY! (dmabuf={dmabuf_live})");
             }
             let carplay_live = self.subsys.modes.carplay_connected();
+            if carplay_live != self.counters.last_carplay_live {
+                self.counters.last_carplay_live = carplay_live;
+                if !carplay_live {
+                    self.backend.reset_carplay_to_black();
+                }
+                gl_log!("CARPLAY_SESSION: live={carplay_live} dmabuf={dmabuf_live}");
+            }
             if self.prewake.is_enabled() && carplay_live != self.counters.last_prewake_carplay_live
             {
                 self.counters.last_prewake_carplay_live = carplay_live;
@@ -2494,6 +2594,11 @@ impl CompositorRuntime {
             let cam_live = cam_signal.0;
             if Some(cam_signal) != self.counters.last_cam_signal {
                 self.counters.last_cam_signal = Some(cam_signal);
+                gl_log!(
+                    "CAMERA_SIGNAL: locked={} warming_up={} rev_hw={rev_hw}",
+                    cam_signal.0,
+                    cam_signal.1
+                );
                 self.engine.handle_input(
                     KodoInput::ReverseCameraSignal {
                         locked: cam_signal.0,
@@ -2604,6 +2709,11 @@ impl CompositorRuntime {
             );
 
             if self.counters.last_presented_screen != Some(screen_now) {
+                gl_log!(
+                    "UI_SCREEN: {:?} -> {:?} (carplay_live={carplay_live} rev_hw={rev_hw})",
+                    self.counters.last_presented_screen,
+                    screen_now
+                );
                 self.ui_rec.emit(FlightEvent::UiState {
                     view: screen_label(screen_now).into(),
                     reason: if rev_hw {
@@ -2619,8 +2729,11 @@ impl CompositorRuntime {
             }
 
             // 9. Update SHM camera buffer, poll Offline Maps, and present via backend
+            //    FMVSS 111 P0-5: clear tex_reverse IMMEDIATELY if !cam_live while cam_visible,
+            //    or once the smooth 220 ms Reverse exit crossfade (`rev_w <= 0.001`) finishes!
             if !cam_live {
-                if self.counters.cam_has_frame {
+                if self.counters.cam_has_frame && (cam_visible || self.engine.frame().rev_w <= 0.001)
+                {
                     if let DisplayBackend::KodoGles(ref mut host) = self.backend {
                         host.clear_camera_to_black();
                     }
@@ -2680,11 +2793,8 @@ impl CompositorRuntime {
                         map_frame,
                     ) {
                         Ok(telem) => {
-                            self.counters.fps_frames += 1;
-                            self.counters.gpu_wait_accum_us += telem.gpu_wait_us;
-                            if telem.missed_vsync {
-                                self.counters.missed_vsync_count += 1;
-                            }
+                            self.fps_tracker
+                                .record_frame(telem.gpu_wait_us, telem.missed_vsync);
                             if let Some(buf_idx) = bound_dmabuf_idx {
                                 self.counters.dmabuf_frames_presented += 1;
                                 if !rev_hw {
@@ -2711,7 +2821,7 @@ impl CompositorRuntime {
                             }
                         }
                         Err(e) => {
-                            eprintln!("GREENLIGHT_KODO_SWAP_ERR: {e}");
+                            gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
                             thread::sleep(Duration::from_millis(2));
                         }
                     }
@@ -2731,7 +2841,7 @@ impl CompositorRuntime {
                         dt,
                         frame_start: now,
                     }) {
-                        self.counters.fps_frames += 1;
+                        self.fps_tracker.record_frame(0, false);
                         if proj_frame_updated && !rev_hw && now_live_cp {
                             self.waterfall
                                 .emit_stage(BootStage::FirstIdrOnGlass, Some("cpu_shm"));
@@ -2740,39 +2850,29 @@ impl CompositorRuntime {
                 }
             }
 
-            if self.fps_timer.elapsed() >= Duration::from_secs(10) {
-                let secs = self.fps_timer.elapsed().as_secs_f32().max(0.001);
-                let fps = self.counters.fps_frames as f32 / secs;
+            if let Some(rep) = self.fps_tracker.evaluate(mono_now_ms()) {
                 match &mut self.backend {
                     DisplayBackend::KodoGles(_) => {
-                        let avg_gpu_us = if self.counters.fps_frames > 0 {
-                            self.counters.gpu_wait_accum_us / self.counters.fps_frames as u64
-                        } else {
-                            0
-                        };
-                        println!(
-                            "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true gpu_avg_us={} missed_vsync={})",
-                            fps,
+                        gl_log!(
+                            "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true gpu_avg_us={} missed_vsync={}{})",
+                            rep.fps,
                             screen_now,
                             carplay_live,
                             dmabuf_live,
                             self.counters.dmabuf_frames_presented,
-                            avg_gpu_us,
-                            self.counters.missed_vsync_count
+                            rep.avg_gpu_us,
+                            rep.missed_vsync,
+                            if rep.anomaly { " anomaly=1" } else { "" }
                         );
                     }
                     DisplayBackend::CpuDrm(cpu) => {
-                        cpu.set_measured_fps(fps);
-                        println!(
+                        cpu.set_measured_fps(rep.fps);
+                        gl_log!(
                             "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf=false overlay_frames=0 kodo_gles2=false)",
-                            fps, screen_now, carplay_live
+                            rep.fps, screen_now, carplay_live
                         );
                     }
                 }
-                self.counters.fps_frames = 0;
-                self.counters.gpu_wait_accum_us = 0;
-                self.counters.missed_vsync_count = 0;
-                self.fps_timer = Instant::now();
             }
         }
     }

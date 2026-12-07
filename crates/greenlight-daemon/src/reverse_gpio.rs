@@ -244,7 +244,7 @@ pub mod linux {
         let mut gpio = match LinuxReverseGpio::open(vip::HW_REVERSE_GPIO, active_high) {
             Ok(g) => g,
             Err(err) => {
-                eprintln!(
+                gl_warn!(
                     "REVERSE_GPIO_UNAVAILABLE: gpio={} active_high={} err={} (falling back to VIP SPI Reverse)",
                     vip::HW_REVERSE_GPIO,
                     active_high,
@@ -256,7 +256,7 @@ pub mod linux {
 
         let mut errs = 0u32;
         let init_step = rev.poll_gpio_once(&mut gpio, &mut errs);
-        println!(
+        gl_log!(
             "REVERSE_GPIO_READY: gpio={} active_high={} initial_engaged={} healthy={}",
             vip::HW_REVERSE_GPIO,
             active_high,
@@ -276,7 +276,7 @@ pub mod linux {
                 let step = rev.poll_gpio_once(&mut gpio, &mut consecutive_errs);
                 if step.read_ok {
                     if fault_logged {
-                        println!(
+                        gl_log!(
                             "REVERSE_GPIO_RECOVERED: gpio={} engaged={}",
                             vip::HW_REVERSE_GPIO,
                             step.gpio_engaged
@@ -285,7 +285,7 @@ pub mod linux {
                     }
                     if step.gpio_engaged != last_gpio_logged {
                         last_gpio_logged = step.gpio_engaged;
-                        println!(
+                        gl_log!(
                             "REVERSE_GPIO_EDGE: gpio={} engaged={} vip={} effective_hw={} edges={}",
                             vip::HW_REVERSE_GPIO,
                             step.gpio_engaged,
@@ -303,7 +303,7 @@ pub mod linux {
                     }
                     if consecutive_errs >= super::MAX_CONSECUTIVE_GPIO_ERRORS && !fault_logged {
                         fault_logged = true;
-                        eprintln!(
+                        gl_warn!(
                             "REVERSE_GPIO_FAULT: gpio={} errors={} (degraded to VIP SPI Reverse backup)",
                             vip::HW_REVERSE_GPIO,
                             rev.gpio_errors()

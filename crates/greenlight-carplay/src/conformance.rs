@@ -755,6 +755,7 @@ impl MockCarPlayReceiver {
             ContinuityCommand::SendLocation { .. } => {
                 self.location_fixes_received = self.location_fixes_received.saturating_add(1);
             }
+            ContinuityCommand::SetNavGain { .. } => {}
         }
 
         (out, need_keyframe)

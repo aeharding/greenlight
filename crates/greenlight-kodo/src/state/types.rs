@@ -25,17 +25,49 @@ pub const UNINSTALL_HOLD_SECS: f32 = 2.0;
 pub const UNINSTALL_HOLD_DECAY_SECS: f32 = 0.18;
 /// Quiet first-boot removable-USB bottom notice copy (#55).
 pub const FIRST_BOOT_USB_NOTICE: &str = "Greenlight ready — you can remove the USB drive";
-/// Crisp cubic ease-out fade-in duration (`150 ms`) once backup camera signal locks (Drive #3).
-pub const REVERSE_FADE_IN_SECS: f32 = 0.150;
+/// Crisp cubic ease-out fade-in duration (`160 ms`) once backup camera signal locks (Drive #7).
+pub const REVERSE_FADE_IN_SECS: f32 = 0.160;
+/// Fast obsidian dimming veil duration (`140 ms`, `0.0 -> 0.82`) while ADV7182 locks CVBS (Drive #7).
+pub const REVERSE_WARMUP_VEIL_SECS: f32 = 0.140;
+/// Peak obsidian veil opacity (`0.82`) over underlying live scene during Reverse camera warm-up.
+pub const REVERSE_WARMUP_VEIL_MAX: f32 = 0.82;
+/// Smooth Reverse exit crossfade duration (`220 ms` cubic ease-out `1.0 -> 0.0`, Drive #7).
+pub const REVERSE_EXIT_FADE_SECS: f32 = 0.220;
 /// Maximum warm-up grace window (`1.5 s`) suppressing "Camera Signal Unavailable" while ADV7182 locks.
 pub const REVERSE_WARMUP_TIMEOUT_SECS: f32 = 1.50;
+/// Issue #58 ACC-OFF Horizon Exhale duration (`220 ms` cubic ease-in-out; fits `<= 250 ms` quiesce).
+pub const ACC_OFF_EXHALE_SECS: f32 = 0.220;
 
-/// Cubic ease-out (`1 - (1 - t)^3`) opacity curve over [`REVERSE_FADE_IN_SECS`] (150 ms).
+/// Cubic ease-out (`1 - (1 - t)^3`) opacity curve over [`REVERSE_FADE_IN_SECS`] (160 ms).
 #[inline]
 pub fn reverse_fade_ease_out(elapsed_s: f32) -> f32 {
     let t = (elapsed_s / REVERSE_FADE_IN_SECS).clamp(0.0, 1.0);
     let inv = 1.0 - t;
     1.0 - inv * inv * inv
+}
+
+/// Fast obsidian dimming veil curve (`0.0 -> 0.82` over [`REVERSE_WARMUP_VEIL_SECS`], 140 ms).
+#[inline]
+pub fn reverse_warmup_veil_alpha(elapsed_s: f32) -> f32 {
+    let t = (elapsed_s / REVERSE_WARMUP_VEIL_SECS).clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    REVERSE_WARMUP_VEIL_MAX * (1.0 - inv * inv * inv)
+}
+
+/// Smooth Reverse exit crossfade curve (`start_alpha -> 0.0` over [`REVERSE_EXIT_FADE_SECS`], 220 ms).
+#[inline]
+pub fn reverse_exit_fade_ease_out(elapsed_s: f32, start_alpha: f32) -> f32 {
+    let t = (elapsed_s / REVERSE_EXIT_FADE_SECS).clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    start_alpha.clamp(0.0, 1.0) * (inv * inv)
+}
+
+/// Issue #58 ACC-OFF Horizon Exhale curve (`start_wake -> 0.0` cubic ease-in-out over 220 ms).
+#[inline]
+pub fn acc_off_exhale_wake(elapsed_s: f32, start_wake: f32) -> f32 {
+    let t = (elapsed_s / ACC_OFF_EXHALE_SECS).clamp(0.0, 1.0);
+    let ease = t * t * (3.0 - 2.0 * t);
+    start_wake.clamp(0.0, 1.0) * (1.0 - ease)
 }
 
 pub const MAP_ZOOM_MIN: f32 = 11.0;
@@ -834,8 +866,10 @@ pub struct KodoFrameState {
     pub camera_signal_live: bool,
     /// True while on Reverse and awaiting ADV7182 signal lock within [`REVERSE_WARMUP_TIMEOUT_SECS`].
     pub camera_warming_up: bool,
-    /// Crisp 150 ms cubic ease-out (`1 - (1 - t)^3`) opacity (`0.0..=1.0`) for locked Reverse video.
+    /// Crisp 160 ms cubic ease-out (`1 - (1 - t)^3`) opacity (`0.0..=1.0`) for locked Reverse video.
     pub reverse_video_alpha: f32,
+    /// Fast 140 ms obsidian dimming veil (`0.0..=0.82`) over underlying live scene while locking CVBS.
+    pub reverse_entry_veil_alpha: f32,
     /// True when Reverse should display the FMVSS 111 `"Camera Signal Unavailable"` notice.
     pub reverse_signal_unavailable: bool,
 
@@ -975,6 +1009,7 @@ impl Default for KodoFrameState {
             camera_signal_live: true,
             camera_warming_up: false,
             reverse_video_alpha: 0.0,
+            reverse_entry_veil_alpha: 0.0,
             reverse_signal_unavailable: false,
             cam_z: 1.0,
             cam_vel: 0.0,

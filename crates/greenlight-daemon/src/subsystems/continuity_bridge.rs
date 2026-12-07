@@ -110,6 +110,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             if let Some(ref icons) = self.oem_icons {
                 self.push_continuity(icons.to_set_oem_icons_command());
             }
+            self.push_nav_gain_to_carplay();
             engine.handle_input(KodoInput::CarPlayConnected(true), now_s);
             // If Kodo auto-focused CarPlay on boot, mirror permanent screen ownership into ModeArbitrator
             if engine.frame().screen == Screen::CarPlay {
@@ -179,6 +180,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         if let Some(ref icons) = self.oem_icons {
             self.push_continuity(icons.to_set_oem_icons_command());
         }
+        self.push_nav_gain_to_carplay();
     }
 
     /// Advertise current Night Mode and validated Mazda OEM icons immediately when a new
@@ -221,7 +223,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 capabilities,
             } => {
                 self.continuity_hid_peer = true;
-                println!(
+                gl_log!(
                     "GREENLIGHT_CARPLAY_CONTINUITY_HELLO: rx={rx_version} caps={capabilities:?}"
                 );
                 // Immediately advertise current Night Mode + Mazda OEM return icons!
@@ -233,7 +235,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 wireless,
             } => {
                 self.continuity_session_active = connected;
-                println!(
+                gl_log!(
                     "GREENLIGHT_CARPLAY_SESSION: connected={connected} wireless={wireless} device={device_name:?}"
                 );
                 if connected
@@ -275,27 +277,41 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 self.sync_call_and_speech_effects(now_ms, engine, now_s);
             }
             ContinuityEvent::OemIconRequested { sizes_px } => {
-                println!("GREENLIGHT_CARPLAY_OEM_ICON_REQ: sizes={sizes_px:?}");
+                gl_log!("GREENLIGHT_CARPLAY_OEM_ICON_REQ: sizes={sizes_px:?}");
                 if let Some(ref icons) = self.oem_icons {
                     self.push_continuity(icons.to_set_oem_icons_command());
                 }
             }
             ContinuityEvent::NightModeAck { enabled } => {
-                println!("GREENLIGHT_CARPLAY_NIGHT_MODE_ACK: enabled={enabled}");
+                gl_log!("GREENLIGHT_CARPLAY_NIGHT_MODE_ACK: enabled={enabled}");
             }
             ContinuityEvent::LocationControl { active, mask } => {
                 self.location_active = active;
                 self.location_mask = mask;
-                println!(
+                gl_log!(
                     "GREENLIGHT_CARPLAY_LOCATION_CTRL: active={active} mask={mask:?} bench_gps={}",
                     self.bench_gps_feed.is_some()
                 );
             }
             ContinuityEvent::HidSetInputMode { uuid, mode } => {
-                println!("GREENLIGHT_CARPLAY_HID_INPUT_MODE: uuid={uuid} mode={mode:?}");
+                gl_log!("GREENLIGHT_CARPLAY_HID_INPUT_MODE: uuid={uuid} mode={mode:?}");
             }
             ContinuityEvent::DisableBluetooth { device_id } => {
-                println!("GREENLIGHT_CARPLAY_DISABLE_BT: device_id={device_id}");
+                gl_log!("GREENLIGHT_CARPLAY_DISABLE_BT: device_id={device_id}");
+            }
+            ContinuityEvent::AltAudioState { active } => {
+                gl_log!("GREENLIGHT_CARPLAY_ALT_AUDIO: active={active}");
+                if active {
+                    if !self.last_nav_focus {
+                        self.last_nav_focus = true;
+                        let _ = self.audio.request_focus(HalAudioStream::Navigation, now_ms);
+                        self.sync_audio_to_kodo(now_ms, false, engine, now_s);
+                    }
+                } else if self.last_nav_focus {
+                    self.last_nav_focus = false;
+                    let _ = self.audio.release_focus(HalAudioStream::Navigation, now_ms);
+                    self.sync_audio_to_kodo(now_ms, false, engine, now_s);
+                }
             }
         }
     }
@@ -402,23 +418,18 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         &mut self,
         guidance: &CarPlayRouteGuidance,
         now_ms: u64,
-        engine: &mut KodoEngine,
-        now_s: f64,
+        _engine: &mut KodoEngine,
+        _now_s: f64,
     ) {
         let hud_cmd = guidance.to_hud_command();
         self.push_hal(CarCommand::Hud(hud_cmd));
 
+        // Visual iAP2 turn-by-turn proximity wakes a night-dimmed screen (`wake_for_nav`),
+        // but MUST NOT hijack `AudioDspRouter` onto `HalAudioStream::Navigation`: visual
+        // route guidance stays active continuously during music playback even when no voice
+        // prompt is speaking, which previously pinned the Bose volume HUD to "Nav Vol 4".
         let wake_nav = guidance.should_wake_night_screen(self.nav_wake_threshold_m);
         let _ = self.backlight.set_nav_maneuver_active(wake_nav, now_ms);
-        if wake_nav != self.last_nav_focus {
-            self.last_nav_focus = wake_nav;
-            if wake_nav {
-                let _ = self.audio.request_focus(HalAudioStream::Navigation, now_ms);
-            } else {
-                let _ = self.audio.release_focus(HalAudioStream::Navigation, now_ms);
-            }
-            self.sync_audio_to_kodo(now_ms, false, engine, now_s);
-        }
     }
 
     /// Unified call, Siri speech, and hardware microphone power coordinator (P0-3).

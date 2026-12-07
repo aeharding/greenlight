@@ -265,25 +265,29 @@ telnet_cmd("glctl knob 1", wait=0.8)
 snap_webcam("04_settings_vehicle")
 telnet_cmd("glctl reverse 1", wait=0.8)
 snap_webcam("05_reverse_preempt")
-pre_ui_raw = telnet_cmd("echo \"UI_CNT=$(grep -c '^UI_FPS:' /tmp/greenlightd.log 2>/dev/null || true)\"", wait=1.0)
+pre_ui_raw = telnet_cmd("echo \"UI_CNT=$(grep -Ec '^(\\[[0-9]+\\.[0-9]+\\] )?UI_FPS:' /tmp/greenlightd.log 2>/dev/null || true)\"", wait=1.0)
 pre_ui_cnt = int(kv(pre_ui_raw, "UI_CNT") or "0")
 
 telnet_cmd("glctl reverse 0; glctl view carplay", wait=1.2)
 snap_webcam("06_carplay_restored")
 
-# greenlightd logs UI_FPS on a 10 s cadence; poll up to 13 s for a fresh post-restore line
-# so we never evaluate a stale pre-restore Settings/Reverse UI_FPS entry (even with --no-webcam).
+# greenlightd logs healthy UI_FPS on a 30 s cadence (immediate on anomaly); poll up to 35 s for
+# a fresh post-restore line so we never evaluate a stale pre-restore Settings/Reverse UI_FPS entry.
 ui_last = "no UI_FPS line"
 ui_restored_ok = False
-poll_deadline = time.time() + 13.0
+poll_deadline = time.time() + 35.0
 while time.time() < poll_deadline:
     ui_check = telnet_cmd(
-        "echo \"UI_CNT=$(grep -c '^UI_FPS:' /tmp/greenlightd.log 2>/dev/null || true)\"\n"
-        "grep '^UI_FPS:' /tmp/greenlightd.log 2>/dev/null | tail -n 1",
+        "echo \"UI_CNT=$(grep -Ec '^(\\[[0-9]+\\.[0-9]+\\] )?UI_FPS:' /tmp/greenlightd.log 2>/dev/null || true)\"\n"
+        "grep -E '^(\\[[0-9]+\\.[0-9]+\\] )?UI_FPS:' /tmp/greenlightd.log 2>/dev/null | tail -n 1",
         wait=1.0,
     )
     cur_cnt = int(kv(ui_check, "UI_CNT") or "0")
-    ui_fps_lines = [ln.strip() for ln in ui_check.splitlines() if ln.strip().startswith("UI_FPS:")]
+    ui_fps_lines = [
+        ln.strip()
+        for ln in ui_check.splitlines()
+        if re.match(r"^(?:\[\d+\.\d+\]\s+)?UI_FPS:", ln.strip())
+    ]
     if ui_fps_lines:
         ui_last = ui_fps_lines[-1]
     if (

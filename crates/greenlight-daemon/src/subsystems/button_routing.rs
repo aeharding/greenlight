@@ -60,7 +60,7 @@ pub fn try_load_oem_icons() -> Option<OemIconSet> {
         if p.is_dir() {
             match OemIconSet::load_from_dir(p) {
                 Ok(set) => {
-                    println!(
+                    gl_log!(
                         "GREENLIGHT_CARPLAY_OEM_ICONS_READY: dir={} label={} sizes=[120,180,256]",
                         p.display(),
                         set.label
@@ -68,7 +68,7 @@ pub fn try_load_oem_icons() -> Option<OemIconSet> {
                     return Some(set);
                 }
                 Err(e) => {
-                    eprintln!(
+                    gl_warn!(
                         "GREENLIGHT_CARPLAY_OEM_ICONS_WARN: {} ({e:?})",
                         p.display()
                     );
@@ -116,7 +116,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             Ok(WakeOutcome::ConsumedForWake) => InputWakeDisposition::ConsumedForWake,
             Ok(WakeOutcome::PassThrough) => InputWakeDisposition::Processed,
             Err(e) => {
-                eprintln!("GREENLIGHT_BACKLIGHT_WAKE_WARN: {e}");
+                gl_warn!("GREENLIGHT_BACKLIGHT_WAKE_WARN: {e}");
                 InputWakeDisposition::Processed
             }
         }
@@ -137,7 +137,10 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         }
         let _ = self.backlight.trigger_wake(WakeTrigger::AudioControl, now_ms);
         if let Err(e) = self.audio.adjust_volume(delta as i32, now_ms) {
-            eprintln!("GREENLIGHT_AUDIO_VOL_WARN: {e}");
+            gl_warn!("GREENLIGHT_AUDIO_VOL_WARN: {e}");
+        }
+        if self.audio.state(now_ms).latched_stream == HalAudioStream::Navigation {
+            self.push_nav_gain_to_carplay();
         }
         self.sync_audio_to_kodo(now_ms, true, engine, now_s);
         self.persist_audio_volumes_debounced(now_ms);
@@ -152,7 +155,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     ) {
         let _ = self.backlight.trigger_wake(WakeTrigger::AudioControl, now_ms);
         if let Err(e) = self.audio.toggle_music_mute(now_ms) {
-            eprintln!("GREENLIGHT_AUDIO_MUTE_WARN: {e}");
+            gl_warn!("GREENLIGHT_AUDIO_MUTE_WARN: {e}");
         }
         self.sync_audio_to_kodo(now_ms, true, engine, now_s);
         self.persist_audio_volumes_debounced(now_ms);
@@ -185,6 +188,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         let st = self.audio.state(now_ms);
         let kodo_stream = hal_stream_to_kodo(st.latched_stream);
         let kodo_level = mazda_vol_to_kodo(mazda_step, false);
+        gl_log!(
+            "VOL_HUD: source=amp stream={kodo_stream:?} amp={level}/{max} kodo={kodo_level}/40 muted={muted}"
+        );
         engine.handle_input(
             KodoInput::AudioVolumeSync {
                 stream: kodo_stream,
@@ -539,6 +545,8 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 let _ = self.audio.set_stream_volume(hal_stream, mazda_level, now_ms);
                 if hal_stream == HalAudioStream::Media {
                     let _ = self.audio.set_music_mute(muted, now_ms);
+                } else if hal_stream == HalAudioStream::Navigation {
+                    self.push_nav_gain_to_carplay();
                 } else if hal_stream == HalAudioStream::Telephony {
                     let _ = self
                         .audio
@@ -570,9 +578,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                         _ => 0,  // Off (0 dB)
                     };
                     if let Err(e) = self.audio.set_nav_duck_db(duck_db, now_ms) {
-                        eprintln!("GREENLIGHT_AUDIO_NAV_DUCK_WARN: {e}");
+                        gl_warn!("GREENLIGHT_AUDIO_NAV_DUCK_WARN: {e}");
                     }
-                    println!("GREENLIGHT_NAV_DUCK_DB: {duck_db}");
+                    gl_log!("GREENLIGHT_NAV_DUCK_DB: {duck_db}");
                 }
                 AUDIO_ROW_STARTUP_VOL_CAP => {
                     self.startup_vol_cap = match value {
@@ -580,7 +588,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                         2 => Some(24), // Medium
                         _ => None,     // Last
                     };
-                    println!("GREENLIGHT_STARTUP_VOL_CAP: {:?}", self.startup_vol_cap);
+                    gl_log!("GREENLIGHT_STARTUP_VOL_CAP: {:?}", self.startup_vol_cap);
                 }
                 _ => {}
             },
@@ -612,17 +620,17 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                         _ => AutoScreenOffTimeout::Off,
                     };
                     self.set_auto_screen_off_pref(timeout, now_ms, engine);
-                    println!("GREENLIGHT_NIGHT_SCREEN_OFF: {timeout:?}");
+                    gl_log!("GREENLIGHT_NIGHT_SCREEN_OFF: {timeout:?}");
                 }
                 DISPLAY_ROW_WAKE_FOR_NAV => {
                     let enabled = value != 0;
                     self.set_wake_for_nav_pref(enabled, now_ms, engine);
-                    println!("GREENLIGHT_WAKE_FOR_NAV: {enabled}");
+                    gl_log!("GREENLIGHT_WAKE_FOR_NAV: {enabled}");
                 }
                 DISPLAY_ROW_TIMEZONE => {
                     let tz_iana = TimezoneChoice::from_index(value).to_iana();
                     self.set_timezone_pref(tz_iana);
-                    println!("GREENLIGHT_TIMEZONE: {}", self.timezone);
+                    gl_log!("GREENLIGHT_TIMEZONE: {}", self.timezone);
                 }
                 DISPLAY_ROW_NIGHT_TRIM => {}
                 _ => {}
@@ -650,7 +658,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                     ),
                 };
                 self.set_commander_mapping_pref(home_map, fav_map, engine);
-                println!("GREENLIGHT_COMMANDER_MAPPING: {:?}", self.buttons.config());
+                gl_log!("GREENLIGHT_COMMANDER_MAPPING: {:?}", self.buttons.config());
             }
             _ => {}
         }
@@ -697,5 +705,69 @@ mod external_amp_tests {
         assert!(!engine.frame().vol_muted);
         assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(3, false));
         assert!(subsys.pop_vip_tx().is_none());
+    }
+
+    #[test]
+    fn drive7_visual_route_guidance_never_pins_bose_volume_hud_to_nav_vol_4() {
+        use greenlight_carplay::{
+            CarPlayManeuverType, CarPlayRouteGuidance, CarPlayRouteState, ContinuityEvent,
+            DistanceUnits,
+        };
+        use greenlight_kodo::state::AudioStream as KodoAudioStream;
+
+        let mut subsys = DaemonSubsystems::new(
+            MockAudioHardware::new(),
+            MockBacklightSink::new(),
+            ButtonRouterConfig::default(),
+            None,
+        );
+        let mut engine = KodoEngine::new_live();
+        subsys.init(0);
+
+        // Exact live-car repro: active CarPlay visual turn-by-turn guidance at 16 m
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: CarPlayRouteGuidance {
+                    route_state: CarPlayRouteState::Active,
+                    maneuver: CarPlayManeuverType::Right,
+                    distance_to_maneuver_m: Some(16),
+                    distance_units: Some(DistanceUnits::Meters),
+                    road_name: Some("E Washington Ave".into()),
+                    current_road_name: None,
+                    destination_name: None,
+                    speed_limit_kph: None,
+                    eta_seconds: Some(180),
+                },
+            },
+            1_000,
+            &mut engine,
+            1.0,
+        );
+
+        // Turning the Bose volume knob across steps 0..=7/63 MUST track Music volume honestly
+        // (0 -> Muted/0, 1..7 -> 1..4) and NEVER get stuck at "Nav Vol 4"!
+        for (i, amp_step) in (0u8..=7).enumerate() {
+            let t_ms = 1_100 + (i as u64) * 100;
+            subsys.on_external_amp_volume(amp_step, 63, false, t_ms, &mut engine, t_ms as f64 / 1000.0);
+            engine.step(0.016, (t_ms + 16) as f64 / 1000.0);
+            assert_eq!(
+                engine.frame().vol_stream,
+                KodoAudioStream::Music,
+                "amp step {amp_step}/63 must show Music stream, not Nav"
+            );
+            assert_eq!(
+                engine.frame().vol_level,
+                mazda_vol_to_kodo(amp_step, false),
+                "amp step {amp_step}/63 must map honestly without min-4 pin"
+            );
+            assert!(subsys.pop_vip_tx().is_none(), "never fight Bose amp over VIP");
+        }
+        assert_eq!(engine.frame().vol_level, 4);
+
+        // Turning back down to 1/63 drops cleanly to Kodo level 1 (NOT stuck at 4!)
+        subsys.on_external_amp_volume(1, 63, false, 2_500, &mut engine, 2.5);
+        engine.step(0.016, 2.516);
+        assert_eq!(engine.frame().vol_stream, KodoAudioStream::Music);
+        assert_eq!(engine.frame().vol_level, 1);
     }
 }

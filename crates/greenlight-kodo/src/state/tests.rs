@@ -1338,11 +1338,17 @@ fn fmvss_111_inhibits_sleep_and_commander_steering_during_hw_reverse() {
         "RequestDeepSleep must never be emitted during live hardware Reverse"
     );
 
-    // 3. Releasing hw Reverse allows the deferred sleep exhale to proceed -> RequestDeepSleep
+    // 3. Releasing hw Reverse initiates smooth 220 ms exit crossfade & deferred sleep exhale -> RequestDeepSleep
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
-    assert_eq!(eng.frame().rev_w, 0.0);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(
+        eng.frame().rev_w > 0.99,
+        "Reverse exit starts smooth 220 ms crossfade from live alpha"
+    );
     assert!(!eng.frame().awake, "deferred sleep should begin once hw Reverse disengages");
-    t = step_frames(&mut eng, 180, 1.0 / 60.0, t);
+    t = step_frames(&mut eng, 16, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().rev_w, 0.0, "Reverse exit crossfade must complete within 220 ms");
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
     assert!(
         eng.drain_actions()
             .any(|a| a == KodoAction::RequestDeepSleep),
@@ -3434,7 +3440,7 @@ fn drive3_reverse_camera_warmup_suppresses_error_and_fades_in_150ms() {
 
     let mut prev_alpha = 0.0f32;
     let mut mid_alpha = 0.0f32;
-    for i in 1..=9 {
+    for i in 1..=10 {
         t += 1.0 / 60.0;
         eng.handle_input(
             KodoInput::ReverseCameraSignal {
@@ -3450,18 +3456,18 @@ fn drive3_reverse_camera_warmup_suppresses_error_and_fades_in_150ms() {
             "fade-in alpha must be strictly increasing at step {i}: prev={prev_alpha}, cur={a}"
         );
         if i == 3 {
-            // 50 ms / 150 ms -> t = 1/3 -> 1 - (2/3)^3 = 19/27 ~= 0.7037
+            // 50 ms / 160 ms -> t = 5/16 -> 1 - (11/16)^3 ~= 0.6750
             mid_alpha = a;
         }
         prev_alpha = a;
     }
     assert!(
-        (mid_alpha - (1.0 - (2.0_f32 / 3.0).powi(3))).abs() < 0.03,
-        "50 ms cubic ease-out should be ~0.704, got {mid_alpha}"
+        (mid_alpha - (1.0 - (11.0_f32 / 16.0).powi(3))).abs() < 0.03,
+        "50 ms cubic ease-out over 160 ms should be ~0.675, got {mid_alpha}"
     );
     assert!(
         (eng.frame().reverse_video_alpha - 1.0).abs() < 1e-4,
-        "alpha must reach 1.0 at 150 ms, got {}",
+        "alpha must reach 1.0 by 160 ms (10 frames), got {}",
         eng.frame().reverse_video_alpha
     );
 }
@@ -3585,9 +3591,134 @@ fn drive3_reverse_camera_legacy_bench_fade_and_exit_reset() {
         0.0,
         "second Reverse entry must reset fade cleanly back to 0.0"
     );
-    t = step_frames(&mut eng, 9, 1.0 / 60.0, t + 0.04);
+    t = step_frames(&mut eng, 10, 1.0 / 60.0, t + 0.04);
     assert!((eng.frame().reverse_video_alpha - 1.0).abs() < 1e-4);
     let _ = t;
+}
+
+#[test]
+fn drive7_reverse_entry_veil_and_220ms_exit_crossfade_and_acc_off_exhale() {
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 30, 1.0 / 60.0, 0.0);
+    let home_tz_awake = eng.frame().pose_home.pos[2];
+
+    // 1. Reverse entry while warming up ramps obsidian veil 0.0 -> 0.82 over 140 ms (zero hard cut)
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: false,
+            warming_up: true,
+        },
+        t,
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert_eq!(eng.frame().reverse_entry_veil_alpha, 0.0);
+    t = step_frames(&mut eng, 4, 1.0 / 60.0, t); // 66.7 ms
+    let mid_veil = eng.frame().reverse_entry_veil_alpha;
+    assert!(
+        mid_veil > 0.35 && mid_veil < 0.80,
+        "66.7 ms entry veil should be mid-ramp, got {mid_veil}"
+    );
+    t = step_frames(&mut eng, 6, 1.0 / 60.0, t); // 166.7 ms >= 140 ms
+    assert!(
+        (eng.frame().reverse_entry_veil_alpha - REVERSE_WARMUP_VEIL_MAX).abs() < 1e-4,
+        "entry veil must settle at 0.82"
+    );
+
+    // Lock CVBS -> smooth 160 ms fade-in -> settled 1.0 -> exit triggers 220 ms smooth crossfade!
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        t,
+    );
+    t = step_frames(&mut eng, 10, 1.0 / 60.0, t);
+    assert!((eng.frame().reverse_video_alpha - 1.0).abs() < 1e-4);
+
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!((eng.frame().rev_w - 1.0).abs() < 1e-4);
+    assert_eq!(eng.frame().reverse_entry_veil_alpha, 0.0);
+    t = step_frames(&mut eng, 6, 1.0 / 60.0, t); // 100 ms
+    assert!(
+        eng.frame().rev_w > 0.15 && eng.frame().rev_w < 0.55,
+        "100 ms Reverse exit crossfade should be smoothly decaying, got {}",
+        eng.frame().rev_w
+    );
+    t = step_frames(&mut eng, 8, 1.0 / 60.0, t); // 233 ms >= 220 ms
+    assert_eq!(eng.frame().rev_w, 0.0, "Reverse exit crossfade must complete by 220 ms");
+
+    // 2. Exit during WarmingUp (never locked) snaps rev_w=0 immediately & fades entry veil cleanly
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: false,
+            warming_up: true,
+        },
+        t,
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    t = step_frames(&mut eng, 9, 1.0 / 60.0, t);
+    assert!((eng.frame().reverse_entry_veil_alpha - REVERSE_WARMUP_VEIL_MAX).abs() < 1e-4);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    assert_eq!(eng.frame().rev_w, 0.0);
+    t = step_frames(&mut eng, 10, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().reverse_entry_veil_alpha, 0.0);
+
+    // 3. Issue #58 ACC-OFF Horizon Exhale: deterministic 220 ms cubic ease-in-out + -3% Z-recede + <=250 ms RequestDeepSleep
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::WakeSleep { awake: false }, t);
+    t = step_frames(&mut eng, 6, 1.0 / 60.0, t); // 100 ms
+    assert!(
+        eng.frame().wake > 0.30 && eng.frame().wake < 0.70,
+        "100 ms ACC-OFF exhale should be mid-collapse, got {}",
+        eng.frame().wake
+    );
+    assert!(
+        eng.frame().pose_home.pos[2] < home_tz_awake - 10.0,
+        "ACC-OFF exhale must apply subtle -3% Z-recede (awake tz={home_tz_awake}, exhale tz={})",
+        eng.frame().pose_home.pos[2]
+    );
+
+    // 0 ms cancel on ACC-ON mid-exhale
+    eng.handle_input(KodoInput::WakeSleep { awake: true }, t);
+    assert!(eng.frame().awake);
+    t = step_frames(&mut eng, 30, 1.0 / 60.0, t);
+    assert!(eng.frame().wake > 0.98);
+
+    // 0 ms FMVSS 111 Reverse preempt mid-exhale
+    eng.handle_input(KodoInput::WakeSleep { awake: false }, t);
+    t = step_frames(&mut eng, 4, 1.0 / 60.0, t);
+    assert!(eng.frame().wake < 0.90);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert!(eng.frame().awake);
+    assert_eq!(eng.frame().wake, 1.0, "Reverse must snap wake=1.0 at 0 ms mid-exhale");
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
+
+    // Complete 220 ms exhale emits RequestDeepSleep within <= 250 ms
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::WakeSleep { awake: false }, t);
+    t = step_frames(&mut eng, 14, 1.0 / 60.0, t); // 233 ms <= 250 ms
+    assert!(eng.frame().wake < 0.015, "220 ms exhale must reach black, got {}", eng.frame().wake);
+    assert!(
+        eng.drain_actions().any(|a| a == KodoAction::RequestDeepSleep),
+        "RequestDeepSleep must fire within <= 250 ms quiesce window"
+    );
+
+    // 4. Drive #7 volume sync: authoritative amp level 0..3 is trusted without synthetic min-4 clamp
+    eng.handle_input(KodoInput::WakeSleep { awake: true }, t);
+    eng.handle_input(
+        KodoInput::AudioVolumeSync {
+            stream: AudioStream::Music,
+            level: 2,
+            muted: false,
+            show_overlay: true,
+        },
+        t,
+    );
+    eng.step(1.0 / 60.0, t + 1.0 / 60.0);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
+    assert_eq!(eng.frame().vol_level, 2);
 }
 
 #[test]

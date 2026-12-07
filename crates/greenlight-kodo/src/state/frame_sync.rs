@@ -56,7 +56,11 @@ impl KodoEngine {
         let is_rev = self.screen == Screen::Reverse || self.hw_reverse_engaged;
         self.frame.awake = self.awake;
         self.frame.wake = self.springs.wake.v;
-        self.frame.wake_text = ((self.springs.wake.v - 0.42) / 0.52).clamp(0.0, 1.0);
+        self.frame.wake_text = if self.awake {
+            ((self.springs.wake.v - 0.42) / 0.52).clamp(0.0, 1.0)
+        } else {
+            ((self.springs.wake.v - 0.48) / 0.50).clamp(0.0, 1.0)
+        };
         self.frame.screen = self.screen;
         self.frame.prev_screen = self.prev_screen;
         self.frame.rev_w = self.springs.rev_w.v;
@@ -73,6 +77,7 @@ impl KodoEngine {
         } else {
             0.0
         };
+        self.frame.reverse_entry_veil_alpha = self.reverse_entry_veil_alpha;
         self.frame.reverse_signal_unavailable =
             is_rev && !self.camera_signal_live && !warmup_active;
         self.frame.is_24h = self.is_24h_enabled();
@@ -262,7 +267,11 @@ impl KodoEngine {
         self.sync_frame_immediate();
 
         self.frame.wake = self.springs.wake.v;
-        self.frame.wake_text = ((self.springs.wake.v - 0.42) / 0.52).clamp(0.0, 1.0);
+        self.frame.wake_text = if self.awake {
+            ((self.springs.wake.v - 0.42) / 0.52).clamp(0.0, 1.0)
+        } else {
+            ((self.springs.wake.v - 0.48) / 0.50).clamp(0.0, 1.0)
+        };
 
         self.frame.screen_w = [
             self.springs.home_w.v,

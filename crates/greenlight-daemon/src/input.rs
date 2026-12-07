@@ -1,9 +1,10 @@
 //! Input subsystem: Zero-flood LVDS UART1 Multi-Touch with Smart CarPlay HID Coalescing,
 //! and local UDP control socket (`127.0.0.1:49875`).
 
+use crate::multitouch::MultiTouchRouter;
 use greenlight_carplay::{CommanderHomeMapping, FavoritesMapping, NightModeOverride};
-use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab, SCREEN_H, SCREEN_W};
-use greenlight_hal::{AutoScreenOffTimeout, CarKey, InputEvent, TouchPhase};
+use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
+use greenlight_hal::{AutoScreenOffTimeout, CarKey};
 use greenlight_hal_mazda_gen1::lvds_uart;
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use std::collections::VecDeque;
@@ -26,7 +27,11 @@ pub enum UiEvent {
     Knob(i8),
     Volume(i8),
     Key { key: CarKey, pressed: bool },
-    Touch { down: bool, x: u16, y: u16 },
+    Touch { slot: u8, down: bool, x: u16, y: u16 },
+    /// Issue #58: VIP ACC state transition (`false` = ACC-OFF exhale, `true` = ACC-ON cancel/wake)
+    PowerAccChanged(bool),
+    /// Issue #58: VIP `Safe_Shutdown` powerdown exhale trigger
+    PowerShutdownRequested,
     SetView(ActiveView),
     SetBrightness(u16),
     SetReverseOverride(bool),
@@ -123,32 +128,33 @@ pub fn spawn_lvds_touch_thread(
         // Track `Option<u16>` so an initial `desired_brightness == 0` (Issue #3 stealth pre-wake)
         // is flushed immediately to LVDS UART1 rather than skipped as unchanged!
         let mut last_br: Option<u16> = None;
-        let mut was_down = false;
-        let mut wake_swallowing = false;
-        let mut last_x: u16 = 400;
-        let mut last_y: u16 = 240;
-        let mut last_sent_x: u16 = u16::MAX;
-        let mut last_sent_y: u16 = u16::MAX;
-        let mut last_move_sent = Instant::now() - Duration::from_secs(1);
+        let mut router = MultiTouchRouter::new();
+        let started = Instant::now();
 
         loop {
             // Wait for the next phase-locked quiet slot (+4.5 ms / +13.0 ms in every 20.025 ms
             // display cycle = 100 Hz polling with 0 overlap against the 49.94 Hz display sync pulse).
-            lvds.wait_next_poll_slot(was_down);
+            let any_down_before = router.any_down();
+            lvds.wait_next_poll_slot(any_down_before);
             let cur_br = desired_brightness.load(Ordering::Acquire);
             if last_br != Some(cur_br) {
                 let _ = lvds.set_brightness(cur_br);
                 last_br = Some(cur_br);
             }
             let sleeping_now = display_sleeping.load(Ordering::Acquire);
-            let carplay_now = in_live_carplay.load(Ordering::Acquire) && !sleeping_now && !wake_swallowing;
+            let carplay_now = in_live_carplay.load(Ordering::Acquire);
             let poll_t0 = Instant::now();
             let poll_res = lvds.poll_touch_frame();
             let poll_us = poll_t0.elapsed().as_micros() as u32;
             if poll_res.is_none() {
-                if was_down || poll_us >= 3_000 {
+                if any_down_before || poll_us >= 3_000 {
                     rec.emit(FlightEvent::TouchPollAnomaly {
-                        reason: if was_down { "missed_in_swipe" } else { "missed_idle" }.into(),
+                        reason: if any_down_before {
+                            "missed_in_swipe"
+                        } else {
+                            "missed_idle"
+                        }
+                        .into(),
                         poll_us,
                     });
                 }
@@ -159,154 +165,62 @@ pub fn spawn_lvds_touch_thread(
                 });
             }
             if let Some(events) = poll_res {
-                if events.is_empty() {
-                    if was_down {
-                        println!("LVDS_TOUCH: up ({last_x}, {last_y})");
-                        rec.emit(FlightEvent::TouchRaw {
-                            slot: 0,
-                            phase: 2,
-                            x: last_x,
-                            y: last_y,
-                            poll_us,
+                let now_us = started.elapsed().as_micros() as u64;
+                let out = router.process_lvds_frame(&events, now_us, carplay_now, sleeping_now);
+                for raw in &out.raw_reports {
+                    rec.emit(FlightEvent::TouchRaw {
+                        slot: raw.slot,
+                        phase: raw.phase,
+                        x: raw.x,
+                        y: raw.y,
+                        poll_us,
+                    });
+                }
+                for edge in &out.edges {
+                    gl_log!(
+                        "LVDS_TOUCH: slot={} {} ({}, {})",
+                        edge.slot,
+                        if edge.down { "down" } else { "up" },
+                        edge.x,
+                        edge.y
+                    );
+                }
+                if let Some(ref pre_up) = out.pre_up_hid {
+                    send_carplay_hid(direct_hid_sock.as_ref(), pre_up);
+                    if let Some(first) = out.raw_reports.first() {
+                        rec.emit(FlightEvent::TouchHid {
+                            action: "flushed_pre_up".into(),
+                            down: true,
+                            x: first.x,
+                            y: first.y,
                         });
-                        if carplay_now {
-                            // Always flush the final unsent Move coordinate as Touch=1 right before
-                            // Touch=0 so iOS UIPanGestureRecognizer gets the true release velocity
-                            // during fast flicks (e.g. Dashboard/Widgets -> Apps)!
-                            if last_x != last_sent_x || last_y != last_sent_y {
-                                send_carplay_hid(
-                                    direct_hid_sock.as_ref(),
-                                    &format!("T 1 {last_x} {last_y}"),
-                                );
-                                rec.emit(FlightEvent::TouchHid {
-                                    action: "flushed_pre_up".into(),
-                                    down: true,
-                                    x: last_x,
-                                    y: last_y,
-                                });
-                            }
-                            send_carplay_hid(
-                                direct_hid_sock.as_ref(),
-                                &format!("T 0 {last_x} {last_y}"),
-                            );
-                            rec.emit(FlightEvent::TouchHid {
-                                action: "sent".into(),
-                                down: false,
-                                x: last_x,
-                                y: last_y,
-                            });
-                        } else if let Ok(mut g) = ui_events.lock()
-                            && g.len() < 128
-                        {
-                            g.push_back(UiEvent::Touch {
-                                down: false,
-                                x: last_x,
-                                y: last_y,
-                            });
-                        }
-                        was_down = false;
-                        wake_swallowing = false;
-                        last_sent_x = u16::MAX;
-                        last_sent_y = u16::MAX;
                     }
-                } else {
-                    for ev in events {
-                        if let InputEvent::Touch { slot, x, y, phase } = ev {
-                            if slot != 0 {
-                                continue;
-                            }
-                            let down = matches!(phase, TouchPhase::Down | TouchPhase::Move);
-                            if down && !was_down && sleeping_now {
-                                // Issue #1: First touch on sleeping screen wakes display via UI loop
-                                // without leaking a blind tap into CarPlay HID!
-                                wake_swallowing = true;
-                            }
-                            let carplay_route = carplay_now && !wake_swallowing;
-                            if down || was_down {
-                                let cx = x.min(SCREEN_W as u16);
-                                let cy = y.min(SCREEN_H as u16);
-                                let edge = down != was_down;
-                                let phase_code = if down && !was_down {
-                                    0
-                                } else {
-                                    match phase {
-                                        TouchPhase::Down => 0,
-                                        TouchPhase::Move => 1,
-                                        TouchPhase::Up => 2,
-                                        TouchPhase::Cancel => 3,
-                                    }
-                                };
-                                rec.emit(FlightEvent::TouchRaw {
-                                    slot,
-                                    phase: phase_code,
-                                    x: cx,
-                                    y: cy,
-                                    poll_us,
-                                });
-                                if edge {
-                                    println!(
-                                        "LVDS_TOUCH: {} ({cx}, {cy})",
-                                        if down { "down" } else { "up" }
-                                    );
-                                }
-                                last_x = cx;
-                                last_y = cy;
-                                if carplay_route {
-                                    // Flush any unsent pre-lift position right before a TouchPhase::Up edge
-                                    if !down && was_down && (cx != last_sent_x || cy != last_sent_y) {
-                                        send_carplay_hid(
-                                            direct_hid_sock.as_ref(),
-                                            &format!("T 1 {cx} {cy}"),
-                                        );
-                                        rec.emit(FlightEvent::TouchHid {
-                                            action: "flushed_pre_up".into(),
-                                            down: true,
-                                            x: cx,
-                                            y: cy,
-                                        });
-                                    }
-                                    // 100 Hz active poll + 14.5 ms gate = crisp locked 60 Hz 1:1 with CarPlay VSYNC
-                                    // without creating extra unaggregated 2.4 GHz wl12xx TX contention.
-                                    let moved = cx != last_sent_x || cy != last_sent_y;
-                                    let move_ready =
-                                        moved && last_move_sent.elapsed() >= Duration::from_micros(14_500);
-                                    if edge || move_ready {
-                                        send_carplay_hid(
-                                            direct_hid_sock.as_ref(),
-                                            &format!("T {} {cx} {cy}", i32::from(down)),
-                                        );
-                                        rec.emit(FlightEvent::TouchHid {
-                                            action: "sent".into(),
-                                            down,
-                                            x: cx,
-                                            y: cy,
-                                        });
-                                        last_sent_x = cx;
-                                        last_sent_y = cy;
-                                        last_move_sent = Instant::now();
-                                    } else if moved {
-                                        rec.emit(FlightEvent::TouchHid {
-                                            action: "held".into(),
-                                            down,
-                                            x: cx,
-                                            y: cy,
-                                        });
-                                    }
-                                } else if (edge || cx != last_sent_x || cy != last_sent_y)
-                                    && let Ok(mut g) = ui_events.lock()
-                                    && g.len() < 128
-                                {
-                                    g.push_back(UiEvent::Touch { down, x: cx, y: cy });
-                                    last_sent_x = cx;
-                                    last_sent_y = cy;
-                                }
-                                was_down = down;
-                                if !down {
-                                    wake_swallowing = false;
-                                }
-                            }
-                        }
+                }
+                if let Some(ref pkt) = out.primary_hid {
+                    send_carplay_hid(direct_hid_sock.as_ref(), pkt);
+                    if let Some(first) = out.raw_reports.first() {
+                        rec.emit(FlightEvent::TouchHid {
+                            action: "sent".into(),
+                            down: first.phase != 2,
+                            x: first.x,
+                            y: first.y,
+                        });
                     }
+                } else if out.hid_move_held
+                    && let Some(first) = out.raw_reports.first()
+                {
+                    rec.emit(FlightEvent::TouchHid {
+                        action: "held".into(),
+                        down: true,
+                        x: first.x,
+                        y: first.y,
+                    });
+                }
+                if let Some((slot, down, x, y)) = out.native_ui_touch
+                    && let Ok(mut g) = ui_events.lock()
+                    && g.len() < 128
+                {
+                    g.push_back(UiEvent::Touch { slot, down, x, y });
                 }
             }
         }
@@ -449,7 +363,12 @@ fn parse_control_command(line: &str) -> ControlAction {
             let down = p[1] == "down" || p[1] == "1";
             let x = p[2].parse::<u16>().unwrap_or(400);
             let y = p[3].parse::<u16>().unwrap_or(240);
-            Some(UiEvent::Touch { down, x, y })
+            let slot = p
+                .get(4)
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(0)
+                .min(3);
+            Some(UiEvent::Touch { slot, down, x, y })
         }
         "brightness" if p.len() >= 2 => p[1].parse::<u16>().ok().map(UiEvent::SetBrightness),
         "reverse" if p.len() >= 2 => {
@@ -641,7 +560,7 @@ fn run_control_udp_loop(
                 let line = String::from_utf8_lossy(&buf[..n]);
                 match parse_control_command(&line) {
                     ControlAction::Mark(reason) => {
-                        println!("GREENLIGHT_FLIGHT_MARK: {reason}");
+                        gl_log!("GREENLIGHT_FLIGHT_MARK: {reason}");
                         rec.emit(FlightEvent::Mark {
                             reason,
                             manual: true,
@@ -686,7 +605,7 @@ pub fn spawn_control_udp_thread(ui_events: Arc<Mutex<VecDeque<UiEvent>>>) {
         let Ok(sock) = UdpSocket::bind(GREENLIGHT_CTL_ADDR) else {
             return;
         };
-        println!("GREENLIGHT_CTL_READY: udp://{GREENLIGHT_CTL_ADDR}");
+        gl_log!("GREENLIGHT_CTL_READY: udp://{GREENLIGHT_CTL_ADDR}");
         run_control_udp_loop(sock, ui_events, None);
     });
 }

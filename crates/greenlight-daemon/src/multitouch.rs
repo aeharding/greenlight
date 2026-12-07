@@ -1,0 +1,467 @@
+//! Multi-touch slot state machine (`slot 0..3`) & CarPlay UDP `127.0.0.1:49876` HID router.
+//!
+//! Preserves 100% backward-compatible `"T <0|1> <x> <y>"` packets for single-finger gestures
+//! while unlocking full 2..4-finger multi-touch (`"MT <count> <slot> <down> <x> <y> ..."`) for
+//! CarPlay pinch-to-zoom / two-finger gestures, with:
+//! - Implicit slot lift detection when a previously-down slot disappears from a valid LVDS frame
+//! - `< 50 us` immediate dispatch on any contact Down/Up edge
+//! - Pre-lift velocity flush right before release so iOS gesture recognizers see true flick velocity
+//! - `14.5 ms` (`<= 60 Hz`) deduplicated move pacing to prevent 2.4 GHz Wi-Fi RTSP flooding
+//! - Issue #1 wake-swallowing guard so the first touch waking a dark screen never leaks to CarPlay.
+
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+use core::fmt::Write;
+use greenlight_hal::{InputEvent, TouchPhase};
+
+pub const MAX_TOUCH_SLOTS: usize = 4;
+pub const TOUCH_MAX_X: u16 = 800;
+pub const TOUCH_MAX_Y: u16 = 480;
+/// 60 Hz move coalescing gate (14.5 ms -> locked 1:1 with CarPlay VSYNC without Wi-Fi flood).
+pub const TOUCH_MOVE_PACE_US: u64 = 14_500;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TouchSlot {
+    pub down: bool,
+    pub x: u16,
+    pub y: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchEdgeLog {
+    pub slot: u8,
+    pub down: bool,
+    pub x: u16,
+    pub y: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TouchRawReport {
+    pub slot: u8,
+    pub phase: u8,
+    pub x: u16,
+    pub y: u16,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TouchFrameOutput {
+    /// Optional pre-lift move flush packet (sent immediately before `primary_hid` on finger lift).
+    pub pre_up_hid: Option<String>,
+    /// Primary CarPlay UDP `127.0.0.1:49876` HID packet (`"T ..."` or `"MT ..."`).
+    pub primary_hid: Option<String>,
+    /// True when a CarPlay move was intentionally held back by the 14.5 ms pacing gate.
+    pub hid_move_held: bool,
+    /// Native Kodo UI touch event (primary slot 0 only when not routing to CarPlay).
+    pub native_ui_touch: Option<(u8, bool, u16, u16)>,
+    /// Contact Down/Up edge transitions for diagnostic logging.
+    pub edges: Vec<TouchEdgeLog>,
+    /// Per-slot raw touch telemetry records for Flight Recorder.
+    pub raw_reports: Vec<TouchRawReport>,
+}
+
+/// Format a CarPlay multi-touch UDP datagram (`MT <count> <slot> <down> <x> <y> ...`).
+pub fn format_mt_datagram(entries: &[(u8, bool, u16, u16)]) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(8 + entries.len() * 14);
+    let _ = write!(out, "MT {}", entries.len());
+    for &(slot, down, x, y) in entries {
+        let _ = write!(out, " {} {} {} {}", slot, u8::from(down), x, y);
+    }
+    Some(out)
+}
+
+/// Stateful 4-slot touch tracker & CarPlay HID / native Kodo UI router.
+#[derive(Debug, Clone)]
+pub struct MultiTouchRouter {
+    slots: [TouchSlot; MAX_TOUCH_SLOTS],
+    last_sent: [TouchSlot; MAX_TOUCH_SLOTS],
+    last_sent_valid: [bool; MAX_TOUCH_SLOTS],
+    last_ui_slot0: Option<(bool, u16, u16)>,
+    last_send_us: u64,
+    has_sent: bool,
+    wake_swallowing: bool,
+    gesture_multitouch: bool,
+}
+
+impl Default for MultiTouchRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MultiTouchRouter {
+    pub fn new() -> Self {
+        Self {
+            slots: [TouchSlot::default(); MAX_TOUCH_SLOTS],
+            last_sent: [TouchSlot::default(); MAX_TOUCH_SLOTS],
+            last_sent_valid: [false; MAX_TOUCH_SLOTS],
+            last_ui_slot0: None,
+            last_send_us: 0,
+            has_sent: false,
+            wake_swallowing: false,
+            gesture_multitouch: false,
+        }
+    }
+
+    pub fn any_down(&self) -> bool {
+        self.slots.iter().any(|s| s.down)
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Process one complete valid LVDS UART1 touch poll frame (0..=4 simultaneous contacts).
+    pub fn process_lvds_frame(
+        &mut self,
+        events: &[InputEvent],
+        now_us: u64,
+        carplay_live: bool,
+        sleeping_now: bool,
+    ) -> TouchFrameOutput {
+        let mut next = self.slots;
+        let mut seen = [false; MAX_TOUCH_SLOTS];
+        let mut explicit_phase: [Option<TouchPhase>; MAX_TOUCH_SLOTS] = [None; MAX_TOUCH_SLOTS];
+
+        for ev in events {
+            if let InputEvent::Touch { slot, x, y, phase } = *ev {
+                let s = usize::from(slot);
+                if s >= MAX_TOUCH_SLOTS {
+                    continue;
+                }
+                let cx = x.min(TOUCH_MAX_X);
+                let cy = y.min(TOUCH_MAX_Y);
+                let down = matches!(phase, TouchPhase::Down | TouchPhase::Move);
+                next[s] = TouchSlot {
+                    down,
+                    x: cx,
+                    y: cy,
+                };
+                seen[s] = true;
+                explicit_phase[s] = Some(phase);
+            }
+        }
+
+        // Any previously-down slot omitted from a valid frame is an implicit finger lift.
+        for s in 0..MAX_TOUCH_SLOTS {
+            if self.slots[s].down && !seen[s] {
+                next[s].down = false;
+            }
+        }
+
+        self.apply_next_slots(next, explicit_phase, now_us, carplay_live, sleeping_now)
+    }
+
+    /// Process a single-slot touch update (e.g. from VIP SPI or UDP `glctl touch`), preserving
+    /// any other currently active slots for multi-touch testing & routing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_single_slot(
+        &mut self,
+        slot: u8,
+        down: bool,
+        x: u16,
+        y: u16,
+        now_us: u64,
+        carplay_live: bool,
+        sleeping_now: bool,
+    ) -> TouchFrameOutput {
+        let s = usize::from(slot);
+        if s >= MAX_TOUCH_SLOTS {
+            return TouchFrameOutput::default();
+        }
+        let mut next = self.slots;
+        let cx = x.min(TOUCH_MAX_X);
+        let cy = y.min(TOUCH_MAX_Y);
+        next[s] = TouchSlot {
+            down,
+            x: cx,
+            y: cy,
+        };
+        let mut explicit_phase = [None; MAX_TOUCH_SLOTS];
+        explicit_phase[s] = Some(if down {
+            if self.slots[s].down {
+                TouchPhase::Move
+            } else {
+                TouchPhase::Down
+            }
+        } else {
+            TouchPhase::Up
+        });
+        self.apply_next_slots(next, explicit_phase, now_us, carplay_live, sleeping_now)
+    }
+
+    fn apply_next_slots(
+        &mut self,
+        next: [TouchSlot; MAX_TOUCH_SLOTS],
+        explicit_phase: [Option<TouchPhase>; MAX_TOUCH_SLOTS],
+        now_us: u64,
+        carplay_live: bool,
+        sleeping_now: bool,
+    ) -> TouchFrameOutput {
+        let mut out = TouchFrameOutput::default();
+        let any_prev_down = self.slots.iter().any(|s| s.down);
+        let any_now_down = next.iter().any(|s| s.down);
+
+        if !any_prev_down && !any_now_down {
+            self.wake_swallowing = false;
+            self.gesture_multitouch = false;
+            return out;
+        }
+
+        if !any_prev_down && any_now_down && sleeping_now {
+            self.wake_swallowing = true;
+        }
+
+        let active_count = next.iter().filter(|s| s.down).count();
+        if active_count >= 2 || next[1..].iter().any(|s| s.down) {
+            self.gesture_multitouch = true;
+        }
+
+        let mut any_edge = false;
+        let mut any_lifting = false;
+        let mut any_moved_since_sent = false;
+        let mut any_active_moved_since_sent = false;
+
+        for s in 0..MAX_TOUCH_SLOTS {
+            let prev = self.slots[s];
+            let cur = next[s];
+            if !prev.down && !cur.down {
+                continue;
+            }
+            let edge = prev.down != cur.down;
+            if edge {
+                any_edge = true;
+                if prev.down && !cur.down {
+                    any_lifting = true;
+                }
+                out.edges.push(TouchEdgeLog {
+                    slot: s as u8,
+                    down: cur.down,
+                    x: cur.x,
+                    y: cur.y,
+                });
+            }
+            let phase_code = if cur.down && !prev.down {
+                0
+            } else if !cur.down && prev.down {
+                2
+            } else {
+                match explicit_phase[s] {
+                    Some(TouchPhase::Down) => 0,
+                    Some(TouchPhase::Move) | None => 1,
+                    Some(TouchPhase::Up) => 2,
+                    Some(TouchPhase::Cancel) => 3,
+                }
+            };
+            out.raw_reports.push(TouchRawReport {
+                slot: s as u8,
+                phase: phase_code,
+                x: cur.x,
+                y: cur.y,
+            });
+
+            let pos_changed =
+                !self.last_sent_valid[s] || cur.x != self.last_sent[s].x || cur.y != self.last_sent[s].y;
+            if pos_changed {
+                any_moved_since_sent = true;
+                if cur.down {
+                    any_active_moved_since_sent = true;
+                }
+            }
+        }
+
+        let carplay_route = carplay_live && !sleeping_now && !self.wake_swallowing;
+        if carplay_route {
+            // Flush unsent final move coordinate immediately before finger lift so iOS gets
+            // true release velocity during fast flicks / pinches.
+            if any_lifting && any_moved_since_sent {
+                out.pre_up_hid = self.format_carplay_packet(&next, true);
+            }
+
+            let pace_ready =
+                !self.has_sent || now_us.saturating_sub(self.last_send_us) >= TOUCH_MOVE_PACE_US;
+            if any_edge || (any_active_moved_since_sent && pace_ready) {
+                out.primary_hid = self.format_carplay_packet(&next, false);
+                self.last_sent = next;
+                for s in 0..MAX_TOUCH_SLOTS {
+                    self.last_sent_valid[s] = next[s].down;
+                }
+                self.last_send_us = now_us;
+                self.has_sent = true;
+            } else if any_active_moved_since_sent {
+                out.hid_move_held = true;
+            }
+        } else {
+            // Native Kodo UI consumes primary slot 0 (edge or coordinate move).
+            let s0 = next[0];
+            let s0_prev = self.slots[0];
+            if s0.down || s0_prev.down {
+                let candidate = (s0.down, s0.x, s0.y);
+                if s0.down != s0_prev.down || self.last_ui_slot0 != Some(candidate) {
+                    out.native_ui_touch = Some((0, s0.down, s0.x, s0.y));
+                    self.last_ui_slot0 = if s0.down { Some(candidate) } else { None };
+                }
+            }
+        }
+
+        self.slots = next;
+        if !any_now_down {
+            self.wake_swallowing = false;
+            self.gesture_multitouch = false;
+            self.last_sent = [TouchSlot::default(); MAX_TOUCH_SLOTS];
+            self.last_sent_valid = [false; MAX_TOUCH_SLOTS];
+            self.last_ui_slot0 = None;
+            self.has_sent = false;
+        }
+        out
+    }
+
+    fn format_carplay_packet(
+        &self,
+        next: &[TouchSlot; MAX_TOUCH_SLOTS],
+        force_lifting_down: bool,
+    ) -> Option<String> {
+        if !self.gesture_multitouch {
+            let s0 = next[0];
+            let down = if force_lifting_down { true } else { s0.down };
+            return Some(format!("T {} {} {}", u8::from(down), s0.x, s0.y));
+        }
+
+        let mut entries = [(0u8, false, 0u16, 0u16); MAX_TOUCH_SLOTS];
+        let mut n = 0usize;
+        for s in 0..MAX_TOUCH_SLOTS {
+            let was = self.slots[s].down;
+            let now = next[s].down;
+            if was || now {
+                let down = if force_lifting_down { was || now } else { now };
+                entries[n] = (s as u8, down, next[s].x, next[s].y);
+                n += 1;
+            }
+        }
+        format_mt_datagram(&entries[..n])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch(slot: u8, x: u16, y: u16, phase: TouchPhase) -> InputEvent {
+        InputEvent::Touch { slot, x, y, phase }
+    }
+
+    #[test]
+    fn single_finger_stays_backward_compatible_with_t_datagrams_and_pre_up_flush() {
+        let mut r = MultiTouchRouter::new();
+
+        // Down -> immediate T 1
+        let o1 = r.process_lvds_frame(&[touch(0, 120, 200, TouchPhase::Down)], 10_000, true, false);
+        assert_eq!(o1.primary_hid.as_deref(), Some("T 1 120 200"));
+        assert_eq!(o1.pre_up_hid, None);
+
+        // Move within 14.5 ms -> held (coalesced)
+        let o2 = r.process_lvds_frame(&[touch(0, 180, 210, TouchPhase::Move)], 15_000, true, false);
+        assert_eq!(o2.primary_hid, None);
+        assert!(o2.hid_move_held);
+
+        // Implicit lift (empty frame) -> flushes unsent move (180, 210) BEFORE T 0!
+        let o3 = r.process_lvds_frame(&[], 18_000, true, false);
+        assert_eq!(o3.pre_up_hid.as_deref(), Some("T 1 180 210"));
+        assert_eq!(o3.primary_hid.as_deref(), Some("T 0 180 210"));
+        assert!(!r.any_down());
+    }
+
+    #[test]
+    fn two_finger_pinch_emits_mt_down_move_up_and_handles_implicit_lift() {
+        let mut r = MultiTouchRouter::new();
+
+        // Finger 0 touches down
+        let o1 = r.process_lvds_frame(&[touch(0, 300, 240, TouchPhase::Down)], 0, true, false);
+        assert_eq!(o1.primary_hid.as_deref(), Some("T 1 300 240"));
+
+        // Finger 1 joins -> immediate MT 2 packet (zero pacing wait on edge!)
+        let o2 = r.process_lvds_frame(
+            &[
+                touch(0, 300, 240, TouchPhase::Move),
+                touch(1, 500, 240, TouchPhase::Down),
+            ],
+            5_000,
+            true,
+            false,
+        );
+        assert_eq!(
+            o2.primary_hid.as_deref(),
+            Some("MT 2 0 1 300 240 1 1 500 240")
+        );
+
+        // Spread fingers after 15 ms -> paced MT 2 move
+        let o3 = r.process_lvds_frame(
+            &[
+                touch(0, 240, 240, TouchPhase::Move),
+                touch(1, 560, 240, TouchPhase::Move),
+            ],
+            20_000,
+            true,
+            false,
+        );
+        assert_eq!(
+            o3.primary_hid.as_deref(),
+            Some("MT 2 0 1 240 240 1 1 560 240")
+        );
+
+        // Finger 1 implicitly lifts (disappears from frame while finger 0 stays down!)
+        let o4 = r.process_lvds_frame(&[touch(0, 240, 240, TouchPhase::Move)], 25_000, true, false);
+        assert_eq!(
+            o4.primary_hid.as_deref(),
+            Some("MT 2 0 1 240 240 1 0 560 240")
+        );
+
+        // Finger 0 lifts -> clean MT 1 release and gesture resets back to single-touch ready
+        let o5 = r.process_lvds_frame(&[], 30_000, true, false);
+        assert_eq!(o5.primary_hid.as_deref(), Some("MT 1 0 0 240 240"));
+        assert!(!r.any_down());
+
+        // Next fresh single-finger tap uses T again
+        let o6 = r.process_lvds_frame(&[touch(0, 400, 240, TouchPhase::Down)], 50_000, true, false);
+        assert_eq!(o6.primary_hid.as_deref(), Some("T 1 400 240"));
+    }
+
+    #[test]
+    fn sleeping_screen_swallows_entire_multitouch_wake_gesture_without_leaking_to_carplay() {
+        let mut r = MultiTouchRouter::new();
+        let o1 = r.process_lvds_frame(
+            &[
+                touch(0, 200, 200, TouchPhase::Down),
+                touch(1, 600, 200, TouchPhase::Down),
+            ],
+            1_000,
+            true,
+            true,
+        );
+        assert_eq!(o1.primary_hid, None);
+        assert_eq!(o1.native_ui_touch, Some((0, true, 200, 200)));
+
+        // Even after screen wakes mid-gesture, still swallowed until all fingers lift!
+        let o2 = r.process_lvds_frame(
+            &[
+                touch(0, 210, 200, TouchPhase::Move),
+                touch(1, 590, 200, TouchPhase::Move),
+            ],
+            20_000,
+            true,
+            false,
+        );
+        assert_eq!(o2.primary_hid, None);
+
+        // Lift all -> clears wake_swallowing
+        let o3 = r.process_lvds_frame(&[], 40_000, true, false);
+        assert_eq!(o3.primary_hid, None);
+        assert_eq!(o3.native_ui_touch, Some((0, false, 210, 200)));
+
+        // Subsequent tap routes cleanly to CarPlay
+        let o4 = r.process_lvds_frame(&[touch(0, 400, 240, TouchPhase::Down)], 60_000, true, false);
+        assert_eq!(o4.primary_hid.as_deref(), Some("T 1 400 240"));
+    }
+}

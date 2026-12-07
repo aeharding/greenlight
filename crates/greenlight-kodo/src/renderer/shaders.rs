@@ -156,7 +156,7 @@ void main() {
         // Apple UIVisualEffectView Dark Vibrancy grade pre-baked on the 100x60 K4 FBO
         // (64x fewer pixels than 800x480 composite -> keeps GC2000 locked at 60.0 fps!).
         float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-        vec3 vib = clamp(mix(vec3(luma), c, 1.55), 0.0, 1.0);
+        vec3 vib = clamp(mix(vec3(luma), c, 1.42), 0.0, 1.0);
         vec3 rich = vib * mix(vec3(1.0), vib, 0.38);
         c = rich * uVibGain;
     }
@@ -226,10 +226,12 @@ void main() {
     // Flip V for top-down 2D texture uploads (`uCarPlaySharp` / `uReverseTex`) vs bottom-up GL FBOs (`uMistTex` / `uCarPlayBlur`).
     vec2 uvTop = vec2(vUv.x, 1.0 - vUv.y);
 
-    // Safety Rule (FMVSS 111): 0ms direct hardware Reverse cut — zero obsidian tint, zero animation!
-    if (uRevW > 0.5) {
+    // Safety Rule (FMVSS 111): direct hardware Reverse feed (opaque when GL_BLEND off at uRevW=1.0,
+    // premultiplied alpha crossfade when GL_BLEND on during 160 ms fade-in / 220 ms exit!).
+    if (uRevW > 0.001) {
         vec3 revCol = texture2D(uReverseTex, uvTop).rgb;
-        gl_FragColor = vec4(revCol, 1.0);
+        float revA = clamp(uRevW, 0.0, 1.0);
+        gl_FragColor = vec4(revCol * revA, revA);
         return;
     }
 
@@ -264,13 +266,14 @@ void main() {
             }
         }
 
-        // Deeper smoked obsidian vignette + quieted mist over blurred CarPlay for jewel contrast
-        float cpSmokeAlpha = mix(0.92, mix(0.58, 0.70, uDayW), vig);
+        // Calibrated smoked obsidian vignette + quieted mist over blurred CarPlay for lush bokeh contrast
+        float cpSmokeAlpha = mix(mix(0.90, 0.86, uDayW), mix(0.46, 0.54, uDayW), vig);
         float baseAlpha = mix(1.0, cpSmokeAlpha, uCpBgVis * mistVis);
         float overlayAlpha = clamp(baseAlpha * (1.0 - uCpW), 0.0, 1.0);
-        vec3 smokedMist = mistCol * mix(1.0, 0.55, uCpBgVis * (1.0 - uCpW));
+        vec3 smokedMist = mistCol * mix(1.0, 0.22, uCpBgVis * (1.0 - uCpW));
+        float cpWakeVis = mix(mistVis, smoothstep(0.42, 0.98, uWake), uCpW);
 
-        outCol = mix(cpCol, smokedMist, overlayAlpha);
+        outCol = mix(cpCol * cpWakeVis, smokedMist, overlayAlpha);
     }
 
     gl_FragColor = vec4(outCol, 1.0);
@@ -305,9 +308,10 @@ uniform float uRevW;
 void main() {
     vec2 uvTop = vec2(vUv.x, 1.0 - vUv.y);
 
-    if (uRevW > 0.5) {
+    if (uRevW > 0.001) {
         vec3 revCol = texture2D(uReverseTex, uvTop).rgb;
-        gl_FragColor = vec4(revCol, 1.0);
+        float revA = clamp(uRevW, 0.0, 1.0);
+        gl_FragColor = vec4(revCol * revA, revA);
         return;
     }
 
@@ -338,12 +342,13 @@ void main() {
             }
         }
 
-        float cpSmokeAlpha = mix(0.92, mix(0.58, 0.70, uDayW), vig);
+        float cpSmokeAlpha = mix(mix(0.90, 0.86, uDayW), mix(0.46, 0.54, uDayW), vig);
         float baseAlpha = mix(1.0, cpSmokeAlpha, uCpBgVis * mistVis);
         float overlayAlpha = clamp(baseAlpha * (1.0 - uCpW), 0.0, 1.0);
-        vec3 smokedMist = mistCol * mix(1.0, 0.55, uCpBgVis * (1.0 - uCpW));
+        vec3 smokedMist = mistCol * mix(1.0, 0.22, uCpBgVis * (1.0 - uCpW));
+        float cpWakeVis = mix(mistVis, smoothstep(0.42, 0.98, uWake), uCpW);
 
-        outCol = mix(cpCol, smokedMist, overlayAlpha);
+        outCol = mix(cpCol * cpWakeVis, smokedMist, overlayAlpha);
     }
 
     gl_FragColor = vec4(outCol, 1.0);
@@ -364,10 +369,12 @@ precision mediump float;
 
 varying vec2 vUv;
 uniform samplerExternalOES uReverseTex;
+uniform float uRevAlpha;
 
 void main() {
     vec2 uvTop = vec2(vUv.x, 1.0 - vUv.y);
-    gl_FragColor = vec4(texture2D(uReverseTex, uvTop).rgb, 1.0);
+    float a = clamp(uRevAlpha, 0.0, 1.0);
+    gl_FragColor = vec4(texture2D(uReverseTex, uvTop).rgb * a, a);
 }
 "#;
 

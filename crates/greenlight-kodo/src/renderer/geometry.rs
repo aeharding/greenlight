@@ -443,18 +443,57 @@ impl RibbonBatcher {
         self.extrude_scratch(5.0, 0.88, false);
     }
 
-    /// Ignition Wake / ACC-Off Sleep pinpoint starlight spark + outward-drawing horizon line.
-    pub fn push_wake_spark(&mut self, wake: f32) {
-        if wake <= 0.005 || wake >= 0.96 {
+    /// Ignition Wake / Issue #58 ACC-OFF Horizon Exhale pinpoint starlight spark + horizon line.
+    ///
+    /// - Wake (`exhaling == false`): pinpoint starlight at `(400, 240)` rises to `y = 266` and
+    ///   draws the curved horizon outward.
+    /// - ACC-OFF Exhale (`exhaling == true`): stays anchored on `y = 266`, collapsing the curved
+    ///   horizon filament symmetrically inward into a serene pinpoint starlight ember at `(400, 266)`.
+    pub fn push_wake_spark(&mut self, wake: f32, exhaling: bool) {
+        let max_wake = if exhaling { 0.985 } else { 0.96 };
+        if wake <= 0.005 || wake >= max_wake {
             return;
         }
-        let s0 = smoothstep(0.0, 0.72, wake);
+        let w = wake.clamp(0.0, 1.0);
+        if exhaling {
+            let cy = 266.0f32;
+            // Coincident handoff from the receding 3D Home horizon (which fades out over 0.94..0.58)
+            // into a single inward-collapsing filament centered on (400, 266) — zero double horizon!
+            let wake_len = (350.0 * smoothstep(0.04, 0.76, w)).max(2.0);
+            let line_fade = smoothstep(0.02, 0.22, w) * (1.0 - smoothstep(0.62, 0.88, w)) * 0.82;
+            if line_fade > 0.01 && wake_len > 4.0 {
+                let steps = 40usize;
+                let curve_drop = 18.4 * smoothstep(0.06, 0.76, w);
+                self.pts_scratch.clear();
+                for i in 0..=steps {
+                    let wnx = -1.6 + 3.2 * (i as f32 / steps as f32);
+                    let x = 400.0 + wnx * wake_len;
+                    let y = cy + wnx * wnx * curve_drop;
+                    let a = (-wnx * wnx * 1.9).exp() * line_fade;
+                    self.pts_scratch.push((x, y, [0.95, 0.97, 1.0, a]));
+                }
+                self.extrude_scratch(5.0, 1.12, false);
+            }
+            let ember_a = (smoothstep(0.0, 0.22, w) * smoothstep(0.84, 0.26, w)).clamp(0.0, 1.0);
+            if ember_a > 0.005 {
+                self.push_radial_glow(400.0, cy, 46.0, 0.12, [0.95, 0.97, 1.0, ember_a * 0.88]);
+                self.push_disc(
+                    400.0,
+                    cy,
+                    2.6 * smoothstep(0.02, 0.26, w),
+                    [1.0, 1.0, 1.0, ember_a],
+                );
+            }
+            return;
+        }
+
+        let s0 = smoothstep(0.0, 0.72, w);
         let cy = 240.0 + (266.0 - 240.0) * s0;
-        let spark_a = (wake.clamp(0.0, 1.0) * PI).sin() * 1.0;
+        let spark_a = (w * PI).sin();
         self.push_radial_glow(400.0, cy, 42.0, 0.14, [0.95, 0.97, 1.0, spark_a.min(1.0)]);
 
-        let wake_len = (350.0 * smoothstep(0.04, 0.88, wake)).max(2.0);
-        let line_fade = (1.0 - smoothstep(0.65, 0.96, wake)) * 0.65;
+        let wake_len = (350.0 * smoothstep(0.04, 0.88, w)).max(2.0);
+        let line_fade = (1.0 - smoothstep(0.65, 0.96, w)) * 0.65;
         if line_fade > 0.01 && wake_len > 4.0 {
             let steps = 40usize;
             self.pts_scratch.clear();
@@ -469,7 +508,8 @@ impl RibbonBatcher {
         }
     }
 
-    /// Stop 0: CarPlay upper wireless carrier arcs (3 undulating luminous ribbons around `(400, 206)`).
+    /// Stop 0: CarPlay upper wireless carrier arcs (3 continuously expanding seamless ribbons
+    /// around `(400, 206)`, #60c — zero 4.0 s wrap seam!).
     pub fn push_carplay_carrier_arcs(
         &mut self,
         col_a: [f32; 3],
@@ -487,20 +527,26 @@ impl RibbonBatcher {
         ];
         let steps = 28usize;
         for k in 0..3 {
-            let fk = k as f32;
-            let base_rad = 76.0 + fk * 44.0 + ((t_sec * 11.0) % 44.0) * 0.25;
-            let k_alpha = (0.16 - fk * 0.036) * weight * day_boost;
+            let p = (t_sec * 0.14 + (k as f32) / 3.0).rem_euclid(1.0);
+            let base_rad = 68.0 + p * 168.0;
+            let life_alpha = smoothstep(0.0, 0.22, p)
+                * smoothstep(1.0, 0.38, p)
+                * 0.18
+                * weight
+                * day_boost;
+            if life_alpha <= 0.002 {
+                continue;
+            }
             self.pts_scratch.clear();
             for i in 0..=steps {
                 // Extend slightly below horizontal so smoothstep(0.18, -0.35, sin_a) fades both ends to 0.0
                 let u = i as f32 / steps as f32;
                 let ang = -PI * 1.12 + u * (PI * 1.24);
-                let wave = 4.0 * (ang * 3.0 + t_sec * 0.9 + fk).sin();
+                let wave = 4.2 * (ang * 3.0 + t_sec * 0.85 - base_rad * 0.022).sin();
                 let rad = base_rad + wave;
                 let sin_a = ang.sin();
                 let upper_mask = smoothstep(0.18, -0.35, sin_a);
-                let rad_mask = smoothstep(235.0, 118.0, rad);
-                let a = k_alpha * upper_mask * rad_mask;
+                let a = life_alpha * upper_mask;
                 self.pts_scratch
                     .push((400.0 + ang.cos() * rad, 206.0 + sin_a * rad, [rgb[0], rgb[1], rgb[2], a]));
             }
@@ -1211,6 +1257,168 @@ impl RibbonBatcher {
             3.4 * scale,
             [rgb[0], rgb[1], rgb[2], (0.85 + 0.15 * breath) * alpha],
         );
+    }
+
+    /// Bluetooth rune + outward-breathing side radio waves centered at `(cx, cy)` for
+    /// `StandbyMode::Pairing` (#60a). Transitions cleanly to `push_pairing_emblem` Wi-Fi arcs
+    /// once paired (`StandbyMode::DeviceList`). Zero heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_bt_pairing_emblem(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        t_sec: f32,
+        active: bool,
+        rgb: [f32; 3],
+        alpha: f32,
+    ) {
+        if alpha <= 0.005 {
+            return;
+        }
+        let breath = if active {
+            0.5 + 0.5 * (t_sec * 1.9).sin()
+        } else {
+            0.2
+        };
+
+        // Soft ambient radial glow behind Bluetooth rune
+        self.push_radial_glow(
+            cx,
+            cy,
+            46.0 * scale,
+            0.085,
+            [rgb[0], rgb[1], rgb[2], (0.14 + 0.12 * breath) * alpha],
+        );
+
+        // Crisp continuous Bluetooth rune polyline with round corner joints (zero miter spikes!)
+        let rune = [
+            (cx - 10.0 * scale, cy + 10.0 * scale),
+            (cx + 10.0 * scale, cy - 10.0 * scale),
+            (cx, cy - 20.0 * scale),
+            (cx, cy + 20.0 * scale),
+            (cx + 10.0 * scale, cy + 10.0 * scale),
+            (cx - 10.0 * scale, cy - 10.0 * scale),
+        ];
+        self.push_map_polyline(
+            &rune,
+            2.2 * scale,
+            None,
+            [rgb[0], rgb[1], rgb[2], (0.88 + 0.12 * breath) * alpha],
+            true,
+        );
+
+        // 2 outward-breathing symmetric side radio arcs (±32 deg left & right)
+        let half_arc = 32.0f32.to_radians();
+        let segs = 12usize;
+        for k in 0..2 {
+            let (rad, arc_alpha) = if active {
+                let p = (t_sec * 0.55 + (k as f32) * 0.5).rem_euclid(1.0);
+                let r = (23.0 + p * 14.0) * scale;
+                let a = smoothstep(0.0, 0.24, p) * smoothstep(1.0, 0.34, p) * 0.80 * alpha;
+                (r, a)
+            } else {
+                let r = (25.5 + (k as f32) * 8.5) * scale;
+                let a = (0.48 - (k as f32) * 0.18) * alpha;
+                (r, a)
+            };
+            if arc_alpha <= 0.004 {
+                continue;
+            }
+            for &center_ang in &[0.0f32, PI] {
+                self.pts_scratch.clear();
+                for i in 0..=segs {
+                    let u = i as f32 / segs as f32;
+                    let ang = center_ang - half_arc + (2.0 * half_arc) * u;
+                    let end_fade = smoothstep(0.0, 0.16, u) * smoothstep(1.0, 0.84, u);
+                    self.pts_scratch.push((
+                        cx + ang.cos() * rad,
+                        cy + ang.sin() * rad,
+                        [rgb[0], rgb[1], rgb[2], arc_alpha * end_fade],
+                    ));
+                }
+                self.extrude_scratch(1.8 * scale, -0.32, false);
+            }
+        }
+    }
+
+    /// Weaving cobalt-silver perspective road ribbons below `y = 266` for the Offline Maps
+    /// optional-SD / empty state (#60b). Zero new shaders, zero heap allocations.
+    pub fn push_maps_empty_perspective_roads(&mut self, t_sec: f32, vis: f32, day_boost: f32) {
+        if vis <= 0.005 {
+            return;
+        }
+        let sway = |u: f32| -> f32 { (u * 2.6 - t_sec * 0.55).sin() * 42.0 * u * u };
+        let half_w = |u: f32| -> f32 { 8.0 + 290.0 * u.powf(1.45) };
+        let road_y = |u: f32| -> f32 { 266.0 + 214.0 * u.powf(1.55) };
+
+        const STEPS: usize = 30;
+        // 1. Outer road edges (±1.0) with soft cobalt glow + crisp core
+        for &side in &[-1.0f32, 1.0f32] {
+            self.pts_scratch.clear();
+            for i in 0..=STEPS {
+                let u = i as f32 / STEPS as f32;
+                let x = 400.0 + sway(u) + side * half_w(u);
+                let y = road_y(u);
+                let fade = smoothstep(0.03, 0.26, u) * smoothstep(1.0, 0.86, u);
+                let a = (0.11 * fade * vis * day_boost).min(1.0);
+                self.pts_scratch.push((x, y, [0.42, 0.68, 0.98, a]));
+            }
+            self.extrude_scratch(11.0, 0.22, false);
+
+            self.pts_scratch.clear();
+            for i in 0..=STEPS {
+                let u = i as f32 / STEPS as f32;
+                let x = 400.0 + sway(u) + side * half_w(u);
+                let y = road_y(u);
+                let fade = smoothstep(0.03, 0.24, u) * smoothstep(1.0, 0.86, u);
+                let a = (0.34 * fade * vis * day_boost).min(1.0);
+                self.pts_scratch.push((x, y, [0.42, 0.68, 0.98, a]));
+            }
+            self.extrude_scratch(2.8, 0.82, false);
+        }
+
+        // 2. Inner perspective lane shoulders (±0.46)
+        for &side in &[-0.46f32, 0.46f32] {
+            self.pts_scratch.clear();
+            for i in 0..=STEPS {
+                let u = i as f32 / STEPS as f32;
+                let x = 400.0 + sway(u) + side * half_w(u);
+                let y = road_y(u);
+                let fade = smoothstep(0.04, 0.28, u) * smoothstep(1.0, 0.84, u);
+                let a = (0.16 * fade * vis * day_boost).min(1.0);
+                self.pts_scratch.push((x, y, [0.55, 0.78, 1.0, a]));
+            }
+            self.extrude_scratch(1.8, 1.05, false);
+        }
+
+        // 3. 5 smoothly traveling perspective center dashes along the weaving centerline
+        for k in 0..5 {
+            let u_k = ((k as f32) / 5.0 + t_sec * 0.14).rem_euclid(1.0);
+            let dash_half = 0.032 + 0.028 * u_k;
+            let u0 = (u_k - dash_half).max(0.03);
+            let u1 = (u_k + dash_half).min(0.98);
+            if u1 - u0 < 0.01 {
+                continue;
+            }
+            let base_a = smoothstep(0.04, 0.26, u_k) * smoothstep(1.0, 0.80, u_k) * 0.36 * vis * day_boost;
+            if base_a <= 0.004 {
+                continue;
+            }
+            const DASH_SEGS: usize = 6;
+            self.pts_scratch.clear();
+            for i in 0..=DASH_SEGS {
+                let s = i as f32 / DASH_SEGS as f32;
+                let u = u0 + (u1 - u0) * s;
+                let x = 400.0 + sway(u);
+                let y = 266.0 + 214.0 * u.powf(1.7);
+                let end_fade = smoothstep(0.0, 0.22, s) * smoothstep(1.0, 0.78, s);
+                self.pts_scratch
+                    .push((x, y, [0.65, 0.86, 1.0, (base_a * end_fade).min(1.0)]));
+            }
+            let stroke_hw = 1.6 + 1.4 * u_k;
+            self.extrude_scratch(stroke_hw, 0.85, false);
+        }
     }
 
     // ── Issue #24: Zero-Alloc Offline Vector Map Cartography Primitives ──────

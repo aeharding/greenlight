@@ -653,12 +653,12 @@ impl PreWakeServiceHooks for LinuxPreWakeServiceHooks {
     fn start_vpu_prewarm(&mut self) {
         self.services_active = true;
         let sock_ready = Path::new("/run/greenlight/vpu-stream.sock").exists();
-        println!("GREENLIGHT_PREWAKE_HOOK: start_vpu_prewarm (vpu_sock_present={sock_ready})");
+        gl_log!("GREENLIGHT_PREWAKE_HOOK: start_vpu_prewarm (vpu_sock_present={sock_ready})");
     }
 
     fn start_radio_stack(&mut self) {
         self.services_active = true;
-        println!("GREENLIGHT_PREWAKE_HOOK: start_radio_stack");
+        gl_log!("GREENLIGHT_PREWAKE_HOOK: start_radio_stack");
     }
 
     fn enable_bt_auto_page(&mut self) {
@@ -667,14 +667,14 @@ impl PreWakeServiceHooks for LinuxPreWakeServiceHooks {
         self.services_active = true;
         self.reap_finished_nonblocking();
         if self.bt_page_child.is_some() {
-            println!("GREENLIGHT_PREWAKE_HOOK: enable_bt_auto_page (already in-flight)");
+            gl_log!("GREENLIGHT_PREWAKE_HOOK: enable_bt_auto_page (already in-flight)");
             return;
         }
         let Some(script) = self.resolve_bt_script() else {
-            println!("GREENLIGHT_PREWAKE_HOOK: enable_bt_auto_page (helper absent)");
+            gl_log!("GREENLIGHT_PREWAKE_HOOK: enable_bt_auto_page (helper absent)");
             return;
         };
-        println!(
+        gl_log!(
             "GREENLIGHT_PREWAKE_HOOK: enable_bt_auto_page script={}",
             script.display()
         );
@@ -689,7 +689,7 @@ impl PreWakeServiceHooks for LinuxPreWakeServiceHooks {
                 self.bt_page_child = Some(child);
             }
             Err(e) => {
-                eprintln!("GREENLIGHT_PREWAKE_HOOK_WARN: bt-fast-connect spawn failed: {e}");
+                gl_warn!("GREENLIGHT_PREWAKE_HOOK_WARN: bt-fast-connect spawn failed: {e}");
             }
         }
     }
@@ -703,7 +703,7 @@ impl PreWakeServiceHooks for LinuxPreWakeServiceHooks {
         self.reap_finished_nonblocking();
         if self.services_active {
             self.services_active = false;
-            println!("GREENLIGHT_PREWAKE_HOOK: stop_prewake_services");
+            gl_log!("GREENLIGHT_PREWAKE_HOOK: stop_prewake_services");
         }
     }
 
@@ -923,13 +923,13 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
         if matches!(event, CarEvent::Power(PowerEvent::BatteryVoltageMv { .. }))
             && !self.bridge.is_atod_calibrated()
         {
-            eprintln!("GREENLIGHT_PREWAKE_BLOCKED: ignoring uncalibrated BatteryVoltageMv");
+            gl_warn!("GREENLIGHT_PREWAKE_BLOCKED: ignoring uncalibrated BatteryVoltageMv");
             return outcome;
         }
         if matches!(event, CarEvent::Power(PowerEvent::DoorUnlockWake))
             && !self.bridge.is_atod_calibrated()
         {
-            eprintln!("GREENLIGHT_PREWAKE_BLOCKED: uncalibrated_atod on DoorUnlockWake -> failing closed");
+            gl_warn!("GREENLIGHT_PREWAKE_BLOCKED: uncalibrated_atod on DoorUnlockWake -> failing closed");
             // Feed CanDoorUnlockWake with battery_mv: None so state machine fails closed
             // without ever starting pre-wake services (while still respecting Reverse/ACC ON).
             let acts = self
@@ -1030,13 +1030,13 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
             && matches!(cur, PreWakeState::HeadlessPreWake { .. })
         {
             outcome.entered_headless_prewake = true;
-            println!("GREENLIGHT_PREWAKE_ENTERED: stealth_dark=true audio_muted=true");
+            gl_log!("GREENLIGHT_PREWAKE_ENTERED: stealth_dark=true audio_muted=true");
         }
         if !matches!(prev, PreWakeState::Revealing { .. } | PreWakeState::Awake)
             && matches!(cur, PreWakeState::Revealing { .. } | PreWakeState::Awake)
         {
             outcome.revealed_on_acc = true;
-            println!(
+            gl_log!(
                 "GREENLIGHT_PREWAKE_ACC_REVEAL: carplay_ready={} ramp_ms={}",
                 self.ctrl.is_carplay_ready(),
                 self.cfg.reveal_ramp_ms
@@ -1046,13 +1046,13 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
             && matches!(cur, PreWakeState::PreWakeTimedOut { .. })
         {
             outcome.timed_out = true;
-            println!("GREENLIGHT_PREWAKE_TIMED_OUT -> releasing power for 0.002A deep sleep");
+            gl_log!("GREENLIGHT_PREWAKE_TIMED_OUT -> releasing power for 0.002A deep sleep");
         }
         if let PreWakeState::PoweringDown { reason } = cur
             && prev != cur
         {
             outcome.powerdown_reason = Some(reason);
-            println!("GREENLIGHT_PREWAKE_POWERDOWN: reason={reason:?}");
+            gl_log!("GREENLIGHT_PREWAKE_POWERDOWN: reason={reason:?}");
         }
     }
 

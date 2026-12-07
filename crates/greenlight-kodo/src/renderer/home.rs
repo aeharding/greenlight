@@ -29,9 +29,12 @@ impl KodoRenderer {
 
         // 1. Curved Home Horizon Line + CarPlay arrival shimmer + Stop 2 Maps cobalt whisper
         //    (folded directly into the single horizon pass — zero duplicate 55k-px horizon overdraw!)
-        let horiz_vis = (1.0 - f.bg_weights[HOME_STOP_FM] * 0.72)
-            * smoothstep(0.28, 0.90, f.wake)
-            * home_vis;
+        let horiz_wake = if f.awake {
+            smoothstep(0.28, 0.90, f.wake)
+        } else {
+            smoothstep(0.58, 0.94, f.wake)
+        };
+        let horiz_vis = (1.0 - f.bg_weights[HOME_STOP_FM] * 0.72) * horiz_wake * home_vis;
         self.ribbons.push_home_horizon(
             f.bg_weights[HOME_STOP_SETTINGS],
             f.bg_weights[HOME_STOP_MAPS],
@@ -358,7 +361,8 @@ impl KodoRenderer {
         );
 
         self.flush_ribbons(&mvp, false);
-        self.draw_mercury_indicator(&mvp, f, home_vis, day_boost);
+        let merc_vis = if f.awake { home_vis } else { text_alpha };
+        self.draw_mercury_indicator(&mvp, f, merc_vis, day_boost);
         self.flush_text(&mvp, false);
     }
 

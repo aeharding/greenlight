@@ -349,13 +349,13 @@ impl DrmDisplay {
             ..Default::default()
         };
         if let Err(e) = drm_ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &mut set_crtc) {
-            eprintln!("DRM_SETCRTC_ERR: {e}");
+            gl_warn!("DRM_SETCRTC_ERR: {e}");
             Self::destroy_dumb_buffer(fd, &b1);
             Self::destroy_dumb_buffer(fd, &b0);
             return None;
         }
 
-        println!(
+        gl_log!(
             "GREENLIGHT_DRM_READY: {} crtc={} conn={} mode={}x{}@{}Hz fb=[{},{}]",
             card_path,
             chosen_crtc,
@@ -581,10 +581,10 @@ impl CpuDrmDisplay {
         let last_frame = if let Some(ref mut disp) = drm {
             disp.present_black();
             health_gate.mark_drm_painted("cpu_drm");
-            println!("GREENLIGHT_UI_PAINTED_800x480_DRM");
+            gl_log!("GREENLIGHT_UI_PAINTED_800x480_DRM");
             FallbackFrame::Black
         } else {
-            eprintln!("GREENLIGHT_DRM_OPEN_ERR: KMS display node unavailable");
+            gl_warn!("GREENLIGHT_DRM_OPEN_ERR: KMS display node unavailable");
             FallbackFrame::None
         };
         Self { drm, last_frame }

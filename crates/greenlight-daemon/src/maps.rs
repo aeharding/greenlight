@@ -124,7 +124,7 @@ pub fn discover_best_glmap_pack(cfg: &TileStoreConfig) -> Option<(PathBuf, TileS
                     }
                 }
                 Err(e) => {
-                    eprintln!("GREENLIGHT_MAPS_SKIP: {} ({e})", path.display());
+                    gl_warn!("GREENLIGHT_MAPS_SKIP: {} ({e})", path.display());
                 }
             }
         }
@@ -236,7 +236,7 @@ impl MapRuntime {
                         lat_deg: 0.0,
                         lon_deg: 0.0,
                     });
-                println!(
+                gl_log!(
                     "GREENLIGHT_MAPS_PACK_ACTIVE: region={:?} version={} tiles={} center=({:.4},{:.4})",
                     payload.region,
                     store.pack_version(),
@@ -562,7 +562,7 @@ fn run_loader_worker(
     {
         let region = store.region_name().to_string();
         let center = store.pack_center();
-        println!("GREENLIGHT_MAPS_DISCOVERED: {}", path.display());
+        gl_log!("GREENLIGHT_MAPS_DISCOVERED: {}", path.display());
         let _ = ev_tx.try_send(LoadedPackPayload {
             epoch: init_epoch,
             store: Some(store),
@@ -586,7 +586,7 @@ fn run_loader_worker(
                 {
                     let region = store.region_name().to_string();
                     let center = store.pack_center();
-                    println!("GREENLIGHT_MAPS_DISCOVERED: {}", path.display());
+                    gl_log!("GREENLIGHT_MAPS_DISCOVERED: {}", path.display());
                     let _ = ev_tx.try_send(LoadedPackPayload {
                         epoch,
                         store: Some(store),
@@ -615,7 +615,7 @@ fn run_loader_worker(
                     }
                 }
                 Err(e) => {
-                    eprintln!("GREENLIGHT_MAPS_LOAD_ERR: {} ({e})", path.display());
+                    gl_warn!("GREENLIGHT_MAPS_LOAD_ERR: {} ({e})", path.display());
                 }
             },
             Ok(MapLoaderCmd::LoadBenchMadisonFixture(epoch)) => match build_madison_isthmus_store(1) {
@@ -636,7 +636,7 @@ fn run_loader_worker(
                     }
                 }
                 Err(e) => {
-                    eprintln!("GREENLIGHT_MAPS_FIXTURE_ERR: {e}");
+                    gl_warn!("GREENLIGHT_MAPS_FIXTURE_ERR: {e}");
                 }
             },
             Ok(MapLoaderCmd::UnloadPack(_epoch)) => {
@@ -652,7 +652,7 @@ fn run_loader_worker(
                     {
                         let region = store.region_name().to_string();
                         let center = store.pack_center();
-                        println!("GREENLIGHT_MAPS_DISCOVERED: {}", path.display());
+                        gl_log!("GREENLIGHT_MAPS_DISCOVERED: {}", path.display());
                         let _ = ev_tx.try_send(LoadedPackPayload {
                             epoch: scan_epoch,
                             store: Some(store),

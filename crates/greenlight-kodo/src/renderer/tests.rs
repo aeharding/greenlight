@@ -1587,7 +1587,8 @@ fn drive5_reverse_is_unobstructed_camera_feed_preserving_fade_and_failsafe() {
     let dt = 1.0 / 60.0;
     let mut now = 0.0f64;
 
-    // 1. WarmingUpBlack (<= 1.5 s): pure obsidian — ZERO ribbons, ZERO text (no guidelines, no 'R' badge, no banner).
+    // 1. WarmingUpBlack (<= 1.5 s): renders underlying scene + 140 ms dimming veil (zero abrupt black cut,
+    //    zero parking guidelines, zero "Camera Signal Unavailable" banner!).
     engine.handle_input(
         KodoInput::ReverseCameraSignal {
             locked: false,
@@ -1598,18 +1599,18 @@ fn drive5_reverse_is_unobstructed_camera_feed_preserving_fade_and_failsafe() {
     engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
     now += dt as f64;
     engine.step(dt, now);
+    assert!(
+        engine.frame().reverse_entry_veil_alpha > 0.0
+            && engine.frame().reverse_entry_veil_alpha < 0.82
+    );
     renderer.render_frame(&engine, 0);
     let warmup_stats = renderer.last_stats();
-    assert_eq!(
-        warmup_stats.ribbon_verts, 0,
-        "WarmingUpBlack must draw ZERO parking guideline ribbons"
-    );
-    assert_eq!(
-        warmup_stats.text_verts, 0,
-        "WarmingUpBlack must render ZERO overlay text (no 'R' badge or unavailable banner)"
+    assert!(
+        warmup_stats.draw_calls >= 2,
+        "WarmingUpBlack must render underlying scene + dimming veil instead of an abrupt black cut"
     );
 
-    // 2. LiveVideo mid-fade (0 < alpha < 0.999): ONLY the 6-vert 150 ms obsidian fade-in veil, ZERO text!
+    // 2. LiveVideo mid-fade (0 < alpha < 0.999): renders underlying scene + veil + alpha-blended Reverse!
     engine.handle_input(
         KodoInput::ReverseCameraSignal {
             locked: true,
@@ -1628,11 +1629,10 @@ fn drive5_reverse_is_unobstructed_camera_feed_preserving_fade_and_failsafe() {
     );
     renderer.render_frame(&engine, 0);
     let mid_fade_stats = renderer.last_stats();
-    assert_eq!(
-        mid_fade_stats.ribbon_verts, 6,
-        "LiveVideo mid-fade must draw ONLY the 6-vert obsidian veil (zero parking guidelines)"
+    assert!(
+        mid_fade_stats.draw_calls >= 2,
+        "LiveVideo mid-fade must crossfade Reverse smoothly over the dimmed scene"
     );
-    assert_eq!(mid_fade_stats.text_verts, 0);
 
     // 3. Settled LiveVideo (alpha >= 0.999, even with live CAN steering!): pure full-bleed camera feed (0 ribbons, 0 text)!
     engine.handle_input(KodoInput::SteeringAngleDeg(14.0), now);
@@ -1753,4 +1753,109 @@ fn drive5_bt_forget_cancel_and_confirm_renderer_parity() {
     renderer.render_frame(&engine, 0);
     let settings_stats = renderer.last_stats();
     assert!(settings_stats.ribbon_verts > 0 && settings_stats.text_verts > 0);
+}
+
+#[test]
+fn drive7_retained_carplay_blur_exhale_and_issue60_zero_alloc() {
+    use crate::state::{HardKey, KodoInput, Screen};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let mut engine = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // 1. Live external CarPlay texture -> snapshot blur before DMABUF detach -> Home stays vibrant
+    //    WITHOUT re-running Kawase on 1x1 black placeholder!
+    engine.handle_input(KodoInput::CarPlayConnected(true), now);
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for _ in 0..30 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.set_external_carplay_texture(Some((77, true)));
+    assert!(renderer.has_sharp_carplay_surface());
+    renderer.snapshot_carplay_blur_before_detach(engine.frame().day_w);
+    renderer.set_external_carplay_texture(None);
+    assert!(!renderer.has_sharp_carplay_surface());
+    assert!(
+        renderer.has_live_carplay_surface(),
+        "retained 100x60 Kawase blur must stay live after transient DMABUF detach"
+    );
+    renderer.render_frame(&engine, 0);
+    assert!(
+        !renderer.last_stats().kawase_ran,
+        "Kawase must NEVER run over 1x1 black placeholder and clobber retained Home blur"
+    );
+
+    // True CarPlay disconnect clears retained blur completely
+    renderer.reset_carplay_to_black();
+    assert!(!renderer.has_live_carplay_surface());
+
+    // 2. #60a StandbyMode::Pairing Bluetooth rune emblem renders cleanly
+    engine.handle_input(KodoInput::CarPlayConnected(false), now);
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    for _ in 0..30 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    assert_eq!(engine.frame().screen, Screen::CarPlayStandby);
+    renderer.render_frame(&engine, 0);
+    assert!(renderer.last_stats().ribbon_verts > 0 && renderer.last_stats().text_verts > 0);
+
+    // 3. #60b Maps empty state (no .glmap pack) renders living mist + perspective road ribbons
+    engine.handle_input(KodoInput::GoScreen(Screen::Maps), now);
+    for _ in 0..30 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    let maps_stats = renderer.last_stats();
+    assert!(
+        maps_stats.draw_calls >= 4 && maps_stats.ribbon_verts > 400,
+        "Maps empty state must draw mist + composite + perspective road ribbons, got {:?}",
+        maps_stats
+    );
+
+    // 4. #60c CarPlay carrier arcs are mathematically continuous across t=4.0s wrap!
+    let mut b1 = RibbonBatcher::new(4096);
+    let mut b2 = RibbonBatcher::new(4096);
+    b1.push_carplay_carrier_arcs([0.22, 0.78, 0.56], 3.999, 1.0, 1.0);
+    b2.push_carplay_carrier_arcs([0.22, 0.78, 0.56], 4.001, 1.0, 1.0);
+    assert_eq!(b1.vertices().len(), b2.vertices().len());
+    for (v1, v2) in b1.vertices().iter().zip(b2.vertices().iter()) {
+        assert!(
+            (v1.x - v2.x).abs() < 0.5 && (v1.y - v2.y).abs() < 0.5,
+            "carrier arcs must have ZERO 4.0 s jump seam: ({}, {}) vs ({}, {})",
+            v1.x,
+            v1.y,
+            v2.x,
+            v2.y
+        );
+    }
+
+    // 5. #58 ACC-OFF Horizon Exhale renders spark at mid-collapse and reaches pure black at 220 ms
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for _ in 0..20 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    engine.handle_input(KodoInput::WakeSleep { awake: false }, now);
+    for _ in 0..7 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    assert!(renderer.last_stats().ribbon_verts > 0);
+    for _ in 0..10 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    assert!(is_pure_black_frame(engine.frame()));
+    renderer.render_frame(&engine, 0);
+    assert_eq!(renderer.last_stats().draw_calls, 0);
 }

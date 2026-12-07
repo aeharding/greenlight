@@ -5,6 +5,7 @@
 //! and `<50 us` Commander CarPlay HID fast-path live in one focused, readable module.
 
 use crate::input::{self, UiEvent};
+use crate::log_ts::{VipRxLogDecision, VipRxStdoutFilter, HEALTHY_SUMMARY_INTERVAL_MS};
 use crate::persistence::PersistRuntime;
 use crate::postdrive::{
     DEFAULT_MAZDA_GEN1_ATOD_CALIBRATION_PATH, POSTDRIVE_MIN_RESTORE_BRIGHTNESS,
@@ -473,15 +474,15 @@ impl WdiTracker {
             telemetry.wdi_kicks.store(self.kicks, Ordering::Relaxed);
         }
         match arm_action {
-            WdiArmAction::Armed => println!(
+            WdiArmAction::Armed => gl_log!(
                 "VIP_WDI_ARMED: gpio={} disabled=false",
                 vip::HW_WDI_DISABLE_GPIO
             ),
-            WdiArmAction::SkippedOptOut => println!(
+            WdiArmAction::SkippedOptOut => gl_log!(
                 "VIP_WDI_ARM_SKIPPED: gpio={} reason=recovery_opt_out (greenlight.no_wdi_arm=1)",
                 vip::HW_WDI_DISABLE_GPIO
             ),
-            WdiArmAction::Failed => eprintln!(
+            WdiArmAction::Failed => gl_warn!(
                 "VIP_WDI_ARM_WARN: failed to clear DO_WDI_DISABLE gpio={} (attempt {}/{})",
                 vip::HW_WDI_DISABLE_GPIO, self.arm_failures, WDI_ARM_MAX_FAILURES
             ),
@@ -915,7 +916,7 @@ fn queue_tau_shutdown_mute(state: &mut vip::VipLinkState) -> usize {
 
 fn drain_persist_quiesce_reports(persist_rt: &PersistRuntime) {
     while let Some(rep) = persist_rt.poll_quiesce_report() {
-        println!(
+        gl_log!(
             "GREENLIGHT_PERSIST_QUIESCE_DONE: elapsed_ms={} within_410ms={} persistent={} flushed_settings={} flushed_pairings={} synced_vaults={} synced_fs={} remounted_ro={}",
             rep.elapsed.as_millis(),
             rep.within_power_cut_window,
@@ -927,8 +928,19 @@ fn drain_persist_quiesce_reports(persist_rt: &PersistRuntime) {
             rep.remounted_read_only
         );
         for w in &rep.warnings {
-            eprintln!("GREENLIGHT_PERSIST_QUIESCE_WARN: {w}");
+            gl_warn!("GREENLIGHT_PERSIST_QUIESCE_WARN: {w}");
         }
+    }
+}
+
+/// Enqueue a high-priority power-lifecycle UI event (`PowerAccChanged` / `PowerShutdownRequested`),
+/// evicting an older non-power entry if the bounded queue is full so ACC-OFF exhale is never lost.
+fn push_urgent_ui_event(ui_events: &Mutex<VecDeque<UiEvent>>, ev: UiEvent) {
+    if let Ok(mut uq) = ui_events.lock() {
+        if uq.len() >= 128 {
+            let _ = uq.pop_front();
+        }
+        uq.push_back(ev);
     }
 }
 
@@ -1058,10 +1070,10 @@ fn apply_postdrive_effects(
     }
 
     if eff.quiesce_storage && args.persist_rt.trigger_acc_off_quiesce() {
-        println!("VIP_POSTDRIVE_ACC_OFF -> spawned non-blocking <=250ms GL_DATA quiesce worker!");
+        gl_log!("VIP_POSTDRIVE_ACC_OFF -> spawned non-blocking <=250ms GL_DATA quiesce worker!");
     }
     if eff.resume_storage && args.persist_rt.trigger_acc_on_resume() {
-        println!("VIP_POSTDRIVE_ACC_ON -> queued GL_DATA resume_writable()");
+        gl_log!("VIP_POSTDRIVE_ACC_ON -> queued GL_DATA resume_writable()");
     }
 
     eff.enter_powerdown_sleep && !rev_now
@@ -1083,19 +1095,38 @@ fn execute_vip_powerdown_sleep(
         pd.abort_for_powerdown_now();
     }
     let _ = args.persist_rt.trigger_acc_off_quiesce();
+    // Issue #58: If the display is still visibly awake when Safe_Shutdown fires, trigger and wait
+    // <= 260 ms for BOTH the 220 ms Kodo Horizon Exhale + 240 ms LVDS backlight ramp to reach 0
+    // AND storage quiesce to finish, kicking DO_WDI every 20 ms!
+    let wait_for_exhale = !args.postdrive_darkened.load(Ordering::Acquire)
+        && args.desired_brightness.load(Ordering::Acquire) > 0;
+    if wait_for_exhale {
+        push_urgent_ui_event(&args.ui_events, UiEvent::PowerShutdownRequested);
+    }
     let q_wait_t0 = Instant::now();
-    while !args.persist_rt.is_quiesce_idle() && q_wait_t0.elapsed() < Duration::from_millis(300) {
+    let max_wait = Duration::from_millis(300);
+    let exhale_cap = Duration::from_millis(260);
+    while q_wait_t0.elapsed() < max_wait {
+        let quiesce_done = args.persist_rt.is_quiesce_idle();
+        let exhale_done = !wait_for_exhale
+            || args.desired_brightness.load(Ordering::Acquire) == 0
+            || q_wait_t0.elapsed() >= exhale_cap;
+        if quiesce_done && exhale_done {
+            break;
+        }
         io.wdi.kick_if_due(&args.telemetry);
         thread::sleep(Duration::from_millis(20));
     }
     drain_persist_quiesce_reports(&args.persist_rt);
-    println!(
-        "VIP_SAFE_SHUTDOWN_TRIGGERED ({reason_label} safe_shutdown={} acc_off={}) -> sending powerdown sequence!",
-        io.state.safe_shutdown_seen, io.state.acc_off_seen
+    gl_log!(
+        "VIP_SAFE_SHUTDOWN_TRIGGERED ({reason_label} safe_shutdown={} acc_off={} wait_ms={}) -> sending powerdown sequence!",
+        io.state.safe_shutdown_seen,
+        io.state.acc_off_seen,
+        q_wait_t0.elapsed().as_millis()
     );
     let mute_frames = queue_tau_shutdown_mute(io.state);
     if mute_frames > 0 {
-        println!(
+        gl_log!(
             "VIP_TAU_SHUTDOWN_MUTE_QUEUED: frames={mute_frames} restore_soft_mute={}",
             io.state.boot_entertainment_muted() == Some(true)
         );
@@ -1111,7 +1142,7 @@ fn execute_vip_powerdown_sleep(
             }
         }
     }
-    println!("VIP_POWERDOWN_ACKED -> syncing and halting for 0.001A sleep!");
+    gl_log!("VIP_POWERDOWN_ACKED -> syncing and halting for 0.001A sleep!");
     unsafe {
         libc::sync();
     }
@@ -1152,10 +1183,10 @@ pub(crate) fn spawn_vip_thread(args: VipThreadArgs) -> thread::JoinHandle<()> {
                 if let Err(e) =
                     run_daemon_vip_loop(&mut bus, &args, direct_hid_sock.as_ref(), &vip_rec)
                 {
-                    eprintln!("VIP_LOOP_ERR: {e}");
+                    gl_warn!("VIP_LOOP_ERR: {e}");
                 }
             }
-            Err(e) => eprintln!("VIP_OPEN_ERR: {e}"),
+            Err(e) => gl_warn!("VIP_OPEN_ERR: {e}"),
         }
     })
 }
@@ -1180,7 +1211,7 @@ fn run_daemon_vip_loop(
         if let Some(ref cal_path) = args.prewake_cfg.atod_calibration_path {
             match load_atod_calibration_file(cal_path) {
                 Ok(cal) => {
-                    println!(
+                    gl_log!(
                         "VIP_ATOD_CALIBRATION_LOADED: path={} msg_id=0x{:04x} offset={}",
                         cal_path.display(),
                         cal.msg_id,
@@ -1194,14 +1225,14 @@ fn run_daemon_vip_loop(
                         lifecycle_battery_gate,
                     );
                 }
-                Err(e) => eprintln!("VIP_ATOD_CALIBRATION_ERR: {e} (pre-wake fails closed)"),
+                Err(e) => gl_warn!("VIP_ATOD_CALIBRATION_ERR: {e} (pre-wake fails closed)"),
             }
         }
         if let Some(ref rule_path) = args.prewake_cfg.door_unlock_rule_path {
             match load_door_unlock_rule_file(rule_path) {
                 Ok(rule) => {
                     state.set_door_unlock_rule(Some(rule));
-                    println!(
+                    gl_log!(
                         "VIP_DOOR_UNLOCK_RULE_LOADED: path={} msg_id=0x{:04x} offset={} mask=0x{:02x}",
                         rule_path.display(),
                         rule.msg_id,
@@ -1209,7 +1240,7 @@ fn run_daemon_vip_loop(
                         rule.mask
                     );
                 }
-                Err(e) => eprintln!("VIP_DOOR_UNLOCK_RULE_ERR: {e}"),
+                Err(e) => gl_warn!("VIP_DOOR_UNLOCK_RULE_ERR: {e}"),
             }
         }
     }
@@ -1234,7 +1265,7 @@ fn run_daemon_vip_loop(
     if let Err(e) =
         write_reverse_active_marker(Path::new(REVERSE_ACTIVE_MARKER_PATH), init_rev_now)
     {
-        eprintln!("VIP_REVERSE_MARKER_WARN: {e}");
+        gl_warn!("VIP_REVERSE_MARKER_WARN: {e}");
     }
     frame_logger.record_gpio43_edge(
         0,
@@ -1244,7 +1275,7 @@ fn run_daemon_vip_loop(
     );
     if let Some(en) = sync_camera_power_for_reverse(&mut state, init_rev_now, &mut last_cam_pwr_en)
     {
-        println!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued at startup)");
+        gl_log!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued at startup)");
     }
 
     let mut last_postdrive_rev =
@@ -1264,7 +1295,7 @@ fn run_daemon_vip_loop(
         if last_postdrive_rev {
             let _ = rt.on_reverse_changed(0, true);
         }
-        println!(
+        gl_log!(
             "GREENLIGHT_POSTDRIVE_SUPERVISOR_ENABLED: telemetry={:?} profile_loaded={} init_rev={}",
             rt.telemetry_mode(),
             rt.is_profile_loaded(),
@@ -1285,6 +1316,8 @@ fn run_daemon_vip_loop(
     let mut last_atod_poll_ms: Option<u64> = None;
     let mut wdi = WdiTracker::new();
     let mut last_log = Instant::now();
+    let mut first_alive_logged = false;
+    let mut vip_rx_filter = VipRxStdoutFilter::from_env();
     let mut acc_off_since: Option<Instant> = args.seed_vip_acc_off.then(Instant::now);
     let mut prewake_hold_since: Option<Instant> = None;
     let mut bookmark_hold_start: Option<(CarKey, Instant)> = None;
@@ -1298,7 +1331,7 @@ fn run_daemon_vip_loop(
         if std::fs::symlink_metadata(default_cal_path).is_ok() {
             match load_atod_calibration_file(default_cal_path) {
                 Ok(cal) => {
-                    println!(
+                    gl_log!(
                         "VIP_LIFECYCLE_ATOD_CALIBRATION_LOADED: path={} msg_id=0x{:04x} offset={}",
                         default_cal_path.display(),
                         cal.msg_id,
@@ -1312,7 +1345,7 @@ fn run_daemon_vip_loop(
                         lifecycle_battery_gate,
                     );
                 }
-                Err(e) => eprintln!(
+                Err(e) => gl_warn!(
                     "VIP_LIFECYCLE_ATOD_CALIBRATION_WARN: {e} (relying on VIP 0x00e1 brownout guard)"
                 ),
             }
@@ -1325,7 +1358,7 @@ fn run_daemon_vip_loop(
         atod_cal_loaded,
     );
     if let Some(ref poll_cfg) = active_atod_poll {
-        println!(
+        gl_log!(
             "VIP_ATOD_POLL_ENABLED: msg_id=0x{:04x} payload={:02x?} interval_ms={}",
             poll_cfg.msg_id,
             poll_cfg.payload_bytes(),
@@ -1333,7 +1366,7 @@ fn run_daemon_vip_loop(
         );
     }
 
-    println!(
+    gl_log!(
         "VIP_LOOP_START: spidev={} wdi_gpio={} speed={}Hz mode={}",
         vip::VIP_SPI_DEV,
         vip::HW_WDI_GPIO,
@@ -1372,13 +1405,13 @@ fn run_daemon_vip_loop(
             if let Err(e) =
                 write_reverse_active_marker(Path::new(REVERSE_ACTIVE_MARKER_PATH), loop_rev_now)
             {
-                eprintln!("VIP_REVERSE_MARKER_WARN: {e}");
+                gl_warn!("VIP_REVERSE_MARKER_WARN: {e}");
             }
         }
         if let Some(en) =
             sync_camera_power_for_reverse(&mut state, loop_rev_now, &mut last_cam_pwr_en)
         {
-            println!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued)");
+            gl_log!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued)");
         }
         drain_persist_quiesce_reports(&args.persist_rt);
         if let Some(ref mut pd) = postdrive_rt
@@ -1472,20 +1505,15 @@ fn run_daemon_vip_loop(
             let logged_rx =
                 frame_logger.record_spi_exchange(ts_ms, &tx, sent_data, &decoded, &events);
             if matches!(decoded, vip::RxFrame::Nack) {
-                println!(
-                    "VIP_RX_NACK [{:6.2}s] total_nacks={}",
-                    started.elapsed().as_secs_f64(),
-                    state.rx_nacks
-                );
+                gl_warn!("VIP_RX_NACK: total_nacks={}", state.rx_nacks);
             }
             if maybe_queue_initial_vbs_and_tau_probe(
                 &mut state,
                 ts_ms,
                 &mut tau_status_poll_queued,
             ) {
-                println!(
-                    "VIP_VBS_TAU_PROBE_QUEUED [{:6.2}s]: 0x0144 [01] + 0x01d5 [95, 01] + 0x0241 [ff]",
-                    started.elapsed().as_secs_f64()
+                gl_log!(
+                    "VIP_VBS_TAU_PROBE_QUEUED: 0x0144 [01] + 0x01d5 [95, 01] + 0x0241 [ff]"
                 );
             }
             if maybe_queue_cmumedia_route_and_unmute(
@@ -1494,18 +1522,14 @@ fn run_daemon_vip_loop(
                 vbs_ready_acked_on_vehicle,
                 &mut cmumedia_routed,
             ) {
-                println!(
-                    "VIP_TAU_CMUMEDIA_ROUTED [{:6.2}s]: 0x01b4 [a0, 68, 10, 00] + 0x0187 UnMute(01,02,03)",
-                    started.elapsed().as_secs_f64()
-                );
+                gl_log!("VIP_TAU_CMUMEDIA_ROUTED: 0x01b4 [a0, 68, 10, 00] + 0x0187 UnMute(01,02,03)");
             }
             if !bose_amp_logged
                 && let Some(amp1) = state.amp_status_1()
             {
                 bose_amp_logged = true;
-                println!(
-                    "VIP_AMP_STATUS_1 [{:6.2}s]: bose={} amp_type={:?} audio_pilot={:?} centerpoint={:?}",
-                    started.elapsed().as_secs_f64(),
+                gl_log!(
+                    "VIP_AMP_STATUS_1: bose={} amp_type={:?} audio_pilot={:?} centerpoint={:?}",
                     amp1.is_bose(),
                     amp1.amp_type,
                     amp1.audio_pilot,
@@ -1516,9 +1540,8 @@ fn run_daemon_vip_loop(
                 && let Some(lm) = state.last_mode_status()
             {
                 last_mode_logged = true;
-                println!(
-                    "VIP_LAST_MODE_STATUS [{:6.2}s]: ent_mute=0x{:02x} (muted={:?}) active=0x{:02x} prev=0x{:02x} broadcast=0x{:02x} current=0x{:02x} cd=0x{:02x}/0x{:02x} aux=0x{:02x}",
-                    started.elapsed().as_secs_f64(),
+                gl_log!(
+                    "VIP_LAST_MODE_STATUS: ent_mute=0x{:02x} (muted={:?}) active=0x{:02x} prev=0x{:02x} broadcast=0x{:02x} current=0x{:02x} cd=0x{:02x}/0x{:02x} aux=0x{:02x}",
                     lm.entertainment_mute_raw,
                     lm.entertainment_muted(),
                     lm.last_active_src,
@@ -1533,48 +1556,52 @@ fn run_daemon_vip_loop(
 
             if let vip::RxFrame::Data(ref msg) = decoded {
                 if msg.msg_id == vip::MSG_HB_REQ {
-                    println!(
-                        "VIP_HB_REQ [{:6.2}s] count={} -> queued 0x0030!",
-                        started.elapsed().as_secs_f64(),
-                        state.hb_requests
-                    );
+                    if vip_rx_filter.decide(msg.msg_id, false) == VipRxLogDecision::LogRaw {
+                        gl_log!("VIP_HB_REQ: count={} -> queued 0x0030!", state.hb_requests);
+                    }
                 } else if !is_noisy_continuous_can_id(msg.msg_id)
                     && let Some((unmapped, suppressed)) = logged_rx
                 {
-                    if unmapped {
-                        println!(
-                            "VIP_RX [{:6.2}s] id=0x{:04x} len={} data={:02x?} unmapped=1",
-                            started.elapsed().as_secs_f64(),
-                            msg.msg_id,
-                            msg.payload.len(),
-                            msg.payload
-                        );
-                    } else if suppressed > 0 {
-                        println!(
-                            "VIP_RX [{:6.2}s] id=0x{:04x} len={} data={:02x?} suppressed={suppressed}",
-                            started.elapsed().as_secs_f64(),
-                            msg.msg_id,
-                            msg.payload.len(),
-                            msg.payload
-                        );
-                    } else {
-                        println!(
-                            "VIP_RX [{:6.2}s] id=0x{:04x} len={} data={:02x?}",
-                            started.elapsed().as_secs_f64(),
-                            msg.msg_id,
-                            msg.payload.len(),
-                            msg.payload
-                        );
+                    match vip_rx_filter.decide(msg.msg_id, unmapped) {
+                        VipRxLogDecision::Suppress => {}
+                        VipRxLogDecision::LogFirstUnknown => {
+                            gl_log!(
+                                "VIP_RX_UNKNOWN_FIRST: id=0x{:04x} len={} data={:02x?}",
+                                msg.msg_id,
+                                msg.payload.len(),
+                                msg.payload
+                            );
+                        }
+                        VipRxLogDecision::LogRaw => {
+                            if unmapped {
+                                gl_log!(
+                                    "VIP_RX: id=0x{:04x} len={} data={:02x?} unmapped=1",
+                                    msg.msg_id,
+                                    msg.payload.len(),
+                                    msg.payload
+                                );
+                            } else if suppressed > 0 {
+                                gl_log!(
+                                    "VIP_RX: id=0x{:04x} len={} data={:02x?} suppressed={suppressed}",
+                                    msg.msg_id,
+                                    msg.payload.len(),
+                                    msg.payload
+                                );
+                            } else {
+                                gl_log!(
+                                    "VIP_RX: id=0x{:04x} len={} data={:02x?}",
+                                    msg.msg_id,
+                                    msg.payload.len(),
+                                    msg.payload
+                                );
+                            }
+                        }
                     }
                 }
             }
 
             for ev in &events {
-                println!(
-                    "HAL_EVENT [{:6.2}s]: {:?}",
-                    started.elapsed().as_secs_f64(),
-                    ev
-                );
+                gl_log!("HAL_EVENT: {:?}", ev);
                 let postdrive_acc_off_active = postdrive_rt
                     .as_ref()
                     .is_some_and(PostDriveRuntime::is_acc_off_active);
@@ -1602,16 +1629,17 @@ fn run_daemon_vip_loop(
                                 Path::new(REVERSE_ACTIVE_MARKER_PATH),
                                 rev_edge,
                             ) {
-                                eprintln!("VIP_REVERSE_MARKER_WARN: {e}");
+                                gl_warn!("VIP_REVERSE_MARKER_WARN: {e}");
                             }
                         }
                         if let Some(en) =
                             sync_camera_power_for_reverse(&mut state, rev_edge, &mut last_cam_pwr_en)
                         {
-                            println!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued on vip edge)");
+                            gl_log!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued on vip edge)");
                         }
                     }
                     CarEvent::Power(PowerEvent::AccChanged { on }) => {
+                        push_urgent_ui_event(&args.ui_events, UiEvent::PowerAccChanged(*on));
                         if let Ok(mut lc) = args.lifecycle.lock() {
                             apply_vip_event_to_lifecycle(
                                 lc.telemetry_mut(),
@@ -1625,10 +1653,10 @@ fn run_daemon_vip_loop(
                         if routing.run_legacy_acc_persist {
                             if *on {
                                 if args.persist_rt.trigger_acc_on_resume() {
-                                    println!("VIP_ACC_ON -> queued GL_DATA resume_writable()");
+                                    gl_log!("VIP_ACC_ON -> queued GL_DATA resume_writable()");
                                 }
                             } else if args.persist_rt.trigger_acc_off_quiesce() {
-                                println!(
+                                gl_log!(
                                     "VIP_ACC_OFF -> spawned non-blocking <=250ms GL_DATA quiesce worker!"
                                 );
                             }
@@ -1646,10 +1674,11 @@ fn run_daemon_vip_loop(
                             args.prewake_bridge.push_event(ev.clone());
                         }
                         if *state == IgnitionState::Run && args.persist_rt.trigger_acc_on_resume() {
-                            println!("VIP_IGN_RUN -> queued GL_DATA resume_writable()");
+                            gl_log!("VIP_IGN_RUN -> queued GL_DATA resume_writable()");
                         }
                     }
                     CarEvent::Power(PowerEvent::ShutdownRequested { .. }) => {
+                        push_urgent_ui_event(&args.ui_events, UiEvent::PowerShutdownRequested);
                         if let Ok(mut lc) = args.lifecycle.lock() {
                             apply_vip_event_to_lifecycle(
                                 lc.telemetry_mut(),
@@ -1661,7 +1690,7 @@ fn run_daemon_vip_loop(
                             args.prewake_bridge.push_event(ev.clone());
                         }
                         if args.persist_rt.trigger_acc_off_quiesce() {
-                            println!(
+                            gl_log!(
                                 "VIP_SHUTDOWN_REQ -> spawned non-blocking <=250ms GL_DATA quiesce worker!"
                             );
                         }
@@ -1744,7 +1773,7 @@ fn run_daemon_vip_loop(
                                         && k == key
                                         && t0.elapsed() >= Duration::from_millis(1500)
                                     {
-                                        println!("GREENLIGHT_INCAR_BOOKMARK: hold_{key:?}");
+                                        gl_log!("GREENLIGHT_INCAR_BOOKMARK: hold_{key:?}");
                                         vip_rec.emit(FlightEvent::Mark {
                                             reason: format!("incar_hold_{key:?}"),
                                             manual: true,
@@ -1979,8 +2008,14 @@ fn run_daemon_vip_loop(
             }
         }
 
-        if last_log.elapsed() >= Duration::from_secs(2) {
-            println!(
+        let alive_cadence = if first_alive_logged {
+            Duration::from_millis(HEALTHY_SUMMARY_INTERVAL_MS)
+        } else {
+            Duration::from_secs(2)
+        };
+        if last_log.elapsed() >= alive_cadence {
+            first_alive_logged = true;
+            gl_log!(
                 "VIP_ALIVE uptime={:.1}s wdi_kicks={} irqs={} tx={} rx_valid={} acks={} nacks={} bad_csum={} hb_req={} hb_tx={} hello={}",
                 started.elapsed().as_secs_f64(),
                 wdi.kicks,

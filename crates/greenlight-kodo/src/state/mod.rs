@@ -45,8 +45,8 @@ pub use greenlight_maps::{
     fractional_tile_to_geo, geo_to_fractional_tile, GeoCoord, ViewportCamera, PIXELS_PER_TILE,
 };
 pub use pose::{
-    compute_3d_poses, hinge_pose_x, pose_to_mvp_800x480, proj_plane_3d,
-    project_plane_point_800x480, ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y,
+    compute_3d_poses, compute_3d_poses_with_recede, hinge_pose_x, pose_to_mvp_800x480,
+    proj_plane_3d, project_plane_point_800x480, ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y,
 };
 pub use springs::{
     rubber_band, smoothstep, step_spring, KodoSprings, Spring, WAKE_REVEAL_D, WAKE_REVEAL_K,
@@ -132,13 +132,18 @@ pub struct KodoEngine {
     pub(crate) usb_playing: bool,
     pub(crate) external_audio_rms: Option<f32>,
 
-    // Reverse steering, camera signal & impulses
+    // Reverse steering, camera signal & transitions (Drive #7: 140 ms veil, 160 ms fade-in, 220 ms exit)
     pub(crate) steer_deg: f32,
     pub(crate) has_live_steering: bool,
     pub(crate) camera_signal_live: bool,
     pub(crate) camera_warming_up: bool,
     pub(crate) reverse_warmup_elapsed_s: f32,
     pub(crate) reverse_fade_elapsed_s: f32,
+    pub(crate) reverse_entry_veil_alpha: f32,
+    pub(crate) reverse_exit_start_alpha: f32,
+    pub(crate) reverse_exit_elapsed_s: f32,
+    pub(crate) acc_off_exhale_elapsed_s: f32,
+    pub(crate) acc_off_exhale_start_wake: f32,
     pub(crate) ripple_energy: f32,
     pub(crate) cp_wave: f32,
 
@@ -269,6 +274,11 @@ impl KodoEngine {
             camera_warming_up: false,
             reverse_warmup_elapsed_s: 0.0,
             reverse_fade_elapsed_s: 0.0,
+            reverse_entry_veil_alpha: 0.0,
+            reverse_exit_start_alpha: 0.0,
+            reverse_exit_elapsed_s: 0.0,
+            acc_off_exhale_elapsed_s: 0.0,
+            acc_off_exhale_start_wake: 0.0,
             ripple_energy: 0.0,
             cp_wave: 2.0,
             active_audio_stream: AudioStream::Music,
@@ -1065,10 +1075,10 @@ impl KodoEngine {
                 muted,
                 show_overlay,
             } => {
-                let clamped = match stream {
-                    AudioStream::Music => level.min(40),
-                    AudioStream::Nav | AudioStream::Phone => level.clamp(4, 40),
-                };
+                // Trust authoritative hardware/daemon volume sync (`0..=40`) without imposing a
+                // synthetic min-4 floor: local `AudioDspRouter` already enforces floor 4 for
+                // internal prompts, while external Bose/TAU amps genuinely report low steps `0..6`.
+                let clamped = level.min(40);
                 match stream {
                     AudioStream::Music => {
                         self.vol_music = clamped;
@@ -1230,7 +1240,8 @@ impl KodoEngine {
             }
         }
 
-        // Drive #3: Backup camera warm-up grace (<= 1.5 s) & crisp 150 ms cubic ease-out fade-in
+        // Drive #7: Backup camera smooth entry veil (140 ms -> 0.82), warm-up grace (<= 1.5 s),
+        // 160 ms cubic ease-out fade-in on CVBS lock, and 220 ms cubic ease-out exit crossfade!
         if self.screen == Screen::Reverse {
             if self.camera_signal_live {
                 self.reverse_fade_elapsed_s =
@@ -1238,10 +1249,39 @@ impl KodoEngine {
             } else if self.camera_warming_up {
                 self.reverse_warmup_elapsed_s =
                     (self.reverse_warmup_elapsed_s + dt).min(REVERSE_WARMUP_TIMEOUT_SECS + 1.0);
+                if self.reverse_warmup_elapsed_s <= REVERSE_WARMUP_TIMEOUT_SECS {
+                    self.reverse_entry_veil_alpha =
+                        reverse_warmup_veil_alpha(self.reverse_warmup_elapsed_s);
+                } else {
+                    self.reverse_entry_veil_alpha = 0.0;
+                }
+            } else {
+                self.reverse_entry_veil_alpha = 0.0;
             }
         } else {
             self.reverse_warmup_elapsed_s = 0.0;
             self.reverse_fade_elapsed_s = 0.0;
+            if self.reverse_exit_start_alpha > 0.001 {
+                self.reverse_exit_elapsed_s =
+                    (self.reverse_exit_elapsed_s + dt).min(REVERSE_EXIT_FADE_SECS);
+                let rw = reverse_exit_fade_ease_out(
+                    self.reverse_exit_elapsed_s,
+                    self.reverse_exit_start_alpha,
+                );
+                if self.reverse_exit_elapsed_s >= REVERSE_EXIT_FADE_SECS || rw <= 0.001 {
+                    self.reverse_exit_start_alpha = 0.0;
+                    self.springs.rev_w.snap(0.0);
+                } else {
+                    self.springs.rev_w.snap(rw);
+                }
+            } else {
+                self.springs.rev_w.snap(0.0);
+            }
+            if self.reverse_entry_veil_alpha > 0.0 {
+                self.reverse_entry_veil_alpha = (self.reverse_entry_veil_alpha
+                    - dt * (REVERSE_WARMUP_VEIL_MAX / 0.120))
+                    .max(0.0);
+            }
         }
 
         // 2.0 s continuous Hold-to-Uninstall timer & ~180 ms early-release decay (#55)
@@ -1360,9 +1400,10 @@ impl KodoEngine {
         };
         self.springs.confirm_focus_x.target = if self.confirm_focus_right { 540.0 } else { 260.0 };
 
-        // Safety Rule (FMVSS 111): Reverse Camera is an INSTANT 0ms direct hardware cut — ZERO spring delay!
-        self.springs.rev_w.snap(if is_rev { 1.0 } else { 0.0 });
+        // Safety Rule (FMVSS 111): Reverse entry is an INSTANT 0 ms hardware cut; exit fades smoothly
+        // over 220 ms (already updated above on `self.springs.rev_w`).
         if is_rev {
+            self.springs.rev_w.snap(1.0);
             self.springs.confirm_w.snap(0.0);
         }
 
@@ -1588,17 +1629,36 @@ impl KodoEngine {
         // Integrate all springs
         self.springs.step_all(dt, self.home_dragging);
 
-        // Guarantee 0ms Reverse & 1:1 Home finger-drag backdrops stay exact after spring step
-        self.springs.rev_w.snap(if is_rev { 1.0 } else { 0.0 });
+        // Issue #58: Deterministic 220 ms cubic ease-in-out ACC-OFF Horizon Exhale (`1.0 -> 0.0`)
+        // fitting cleanly inside Mazda's `<= 250 ms` storage quiesce window.
+        if !self.awake && !self.cold_boot_reveal_armed {
+            self.acc_off_exhale_elapsed_s =
+                (self.acc_off_exhale_elapsed_s + dt).min(ACC_OFF_EXHALE_SECS);
+            let w = acc_off_exhale_wake(
+                self.acc_off_exhale_elapsed_s,
+                self.acc_off_exhale_start_wake,
+            );
+            self.springs.wake.snap(w);
+        }
+
+        // Guarantee 0ms Reverse entry & 1:1 Home finger-drag backdrops stay exact after spring step
         if is_rev {
+            self.springs.rev_w.snap(1.0);
             self.springs.confirm_w.snap(0.0);
         }
         if self.home_dragging && base_screen == Screen::Home && !is_rev {
             self.sync_home_drag_backdrops();
         }
 
-        // Compute 3D projective poses and feed camera targets back into camera springs
-        let poses = compute_3d_poses(&self.springs);
+        // Compute 3D projective poses (with subtle -3% Z-recede during ACC-OFF exhale) and feed
+        // camera targets back into camera springs
+        let exhale_recede = if !self.awake && !self.cold_boot_reveal_armed {
+            let wt = ((self.springs.wake.v - 0.48) / 0.50).clamp(0.0, 1.0);
+            1.0 - wt
+        } else {
+            0.0
+        };
+        let poses = compute_3d_poses_with_recede(&self.springs, exhale_recede);
         self.springs.cam_roll.target = poses.cam_target_roll;
         self.springs.cam_yaw.target = poses.cam_target_yaw;
         self.springs.cam_pitch.target = poses.cam_target_pitch;
@@ -1674,10 +1734,20 @@ impl KodoEngine {
             return;
         }
         self.cold_boot_reveal_armed = false;
+        let was_awake = self.awake;
         self.awake = awake;
         if !awake {
             self.springs.wake.k = WAKE_SLEEP_K;
             self.springs.wake.d = WAKE_SLEEP_D;
+            if was_awake || self.acc_off_exhale_start_wake <= 0.0 {
+                self.acc_off_exhale_elapsed_s = 0.0;
+                self.acc_off_exhale_start_wake = self.springs.wake.v.clamp(0.0, 1.0);
+            }
+        } else {
+            self.springs.wake.k = WAKE_REVEAL_K;
+            self.springs.wake.d = WAKE_REVEAL_D;
+            self.acc_off_exhale_elapsed_s = 0.0;
+            self.acc_off_exhale_start_wake = 0.0;
         }
         self.springs.wake.target = if awake { 1.0 } else { 0.0 };
         if awake {
@@ -1892,25 +1962,43 @@ impl KodoEngine {
         }
         if self.screen != Screen::Reverse {
             self.prev_screen = self.screen;
-            // Fresh Reverse entry always starts warm-up & 150 ms fade-in cleanly from 0.0.
+            // Fresh Reverse entry starts warm-up veil & 160 ms fade-in cleanly from 0.0
+            // (preserving any mid-exit video if shifting quickly R -> D -> R!).
             self.reverse_warmup_elapsed_s = 0.0;
             self.reverse_fade_elapsed_s = 0.0;
+            self.reverse_entry_veil_alpha = 0.0;
         }
+        self.reverse_exit_start_alpha = 0.0;
+        self.reverse_exit_elapsed_s = 0.0;
         self.screen = Screen::Reverse;
         self.drag = None;
         self.home_dragging = false;
         self.clear_map_drag_inertia();
-        // FMVSS 111: 0 ms instant hardware cut (including Reverse-at-t=0 / mid-reveal)!
+        // FMVSS 111: 0 ms instant hardware cut (including Reverse-at-t=0 / mid-reveal / mid-exhale)!
         self.springs.wake.snap(1.0);
         self.springs.rev_w.snap(1.0);
         self.springs.confirm_w.snap(0.0);
     }
 
     pub(crate) fn exit_reverse_to(&mut self, target: Screen) {
+        let live_alpha = if self.camera_signal_live {
+            reverse_fade_ease_out(self.reverse_fade_elapsed_s)
+        } else {
+            0.0
+        };
         self.screen = target;
-        self.springs.rev_w.snap(0.0);
         self.reverse_warmup_elapsed_s = 0.0;
         self.reverse_fade_elapsed_s = 0.0;
+        if live_alpha > 0.001 {
+            self.reverse_exit_start_alpha = live_alpha;
+            self.reverse_exit_elapsed_s = 0.0;
+            self.springs.rev_w.snap(live_alpha);
+            self.reverse_entry_veil_alpha = 0.0;
+        } else {
+            self.reverse_exit_start_alpha = 0.0;
+            self.reverse_exit_elapsed_s = 0.0;
+            self.springs.rev_w.snap(0.0);
+        }
     }
 
     fn handle_carplay_connected(&mut self, connected: bool) {

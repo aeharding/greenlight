@@ -42,7 +42,7 @@ use crate::persistence::PersistRuntime;
 use greenlight_carplay::{
     encode_nmea_bundle, BenchLocationFeed, ButtonRouter, ButtonRouterConfig, CallTimerTracker,
     ContinuityCommand, Entity, ModeArbitrator, ModeEffect, NightModeSync, NmeaSentenceMask,
-    OemIconSet, RouteAction,
+    OemIconSet, RouteAction, MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB,
 };
 use greenlight_hal::{
     AudioStream as HalAudioStream, BacklightState, CarCommand, CarKey, DisplayCommand,
@@ -101,6 +101,24 @@ pub const fn kodo_vol_to_mazda(level: u8) -> u8 {
     } else {
         scaled
     }
+}
+
+/// Default Mazda OEM navigation prompt step (`28/63` -> `0.0 dB` unity offset in `carplay-rx`).
+pub const DEFAULT_NAV_MAZDA_STEP: u8 = 28;
+
+/// Map Mazda OEM navigation step (`4..=63`, default `28`) onto CarPlay `AltAudio` gain offset in
+/// dB (`-24.0..=+12.0` dB, default `28 -> 0.0 dB`), matching `greenlight-carplay-rx` v3.6.0.
+pub fn mazda_nav_step_to_gain_db(step: u8) -> f32 {
+    let s = step.clamp(4, VOLUME_MAX);
+    let raw = if s < DEFAULT_NAV_MAZDA_STEP {
+        -f32::from(DEFAULT_NAV_MAZDA_STEP - s)
+    } else if s > DEFAULT_NAV_MAZDA_STEP {
+        let span = f32::from(VOLUME_MAX - DEFAULT_NAV_MAZDA_STEP);
+        (f32::from(s - DEFAULT_NAV_MAZDA_STEP) * (MAX_NAV_GAIN_DB / span) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    raw.clamp(MIN_NAV_GAIN_DB, MAX_NAV_GAIN_DB)
 }
 
 /// Map `greenlight_hal::AudioStream` onto Kodo's 3-stream visual indicator (`Music`/`Nav`/`Phone`).
@@ -310,7 +328,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     /// the first live VIP `0x00e0` CAN illumination frame aligns all three (P2-3).
     pub fn init(&mut self, now_ms: u64) {
         if let Err(e) = self.audio.init(now_ms) {
-            eprintln!("GREENLIGHT_AUDIO_INIT_WARN: {e}");
+            gl_warn!("GREENLIGHT_AUDIO_INIT_WARN: {e}");
         }
     }
 
@@ -363,6 +381,15 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         push_bounded(&mut self.directives, dir);
     }
 
+    pub(super) fn current_nav_gain_db(&self) -> f32 {
+        mazda_nav_step_to_gain_db(self.audio.stream_volume(HalAudioStream::Navigation))
+    }
+
+    pub(super) fn push_nav_gain_to_carplay(&mut self) {
+        let gain_db = self.current_nav_gain_db();
+        self.push_continuity(ContinuityCommand::SetNavGain { gain_db });
+    }
+
     pub(super) fn persist_settings_immediate<F>(&self, f: F)
     where
         F: FnOnce(&mut UserSettings) + Send + 'static,
@@ -399,9 +426,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
+        let _ = self.backlight.set_nav_maneuver_active(false, now_ms);
         if self.last_nav_focus {
             self.last_nav_focus = false;
-            let _ = self.backlight.set_nav_maneuver_active(false, now_ms);
             let _ = self.audio.release_focus(HalAudioStream::Navigation, now_ms);
             self.sync_audio_to_kodo(now_ms, false, engine, now_s);
         }
@@ -417,7 +444,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         now_s: f64,
     ) {
         if let Err(e) = self.backlight.on_illumination_changed(night_mode, now_ms) {
-            eprintln!("GREENLIGHT_BACKLIGHT_ILLUM_WARN: {e}");
+            gl_warn!("GREENLIGHT_BACKLIGHT_ILLUM_WARN: {e}");
         }
         let ev = VehicleEvent::IlluminationChanged {
             night_mode,
@@ -452,7 +479,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         now_s: f64,
     ) {
         if let Err(e) = self.backlight.set_reverse_engaged(engaged, now_ms) {
-            eprintln!("GREENLIGHT_BACKLIGHT_REV_WARN: {e}");
+            gl_warn!("GREENLIGHT_BACKLIGHT_REV_WARN: {e}");
         }
         if engaged {
             self.fav_down_at_ms = None;
@@ -500,7 +527,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         let bl = match self.backlight.tick(now_ms) {
             Ok(st) => st,
             Err(e) => {
-                eprintln!("GREENLIGHT_BACKLIGHT_TICK_WARN: {e}");
+                gl_warn!("GREENLIGHT_BACKLIGHT_TICK_WARN: {e}");
                 self.backlight.state()
             }
         };
@@ -516,7 +543,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
 
         // 2. Audio sticky-latch expiry
         if let Err(e) = self.audio.tick(now_ms) {
-            eprintln!("GREENLIGHT_AUDIO_TICK_WARN: {e}");
+            gl_warn!("GREENLIGHT_AUDIO_TICK_WARN: {e}");
         }
 
         // 3. ButtonRouter 600 ms Home long-press
