@@ -645,16 +645,18 @@ impl<H: AudioHardware> AudioDspRouter<H> {
     }
 
     /// Music-only Mute: mutes `Media` only and NEVER silences Navigation, Voice, or Telephony.
+    ///
+    /// Preserves [`Self::latched_stream`] untouched so subsequent Vol+/- adjustments continue
+    /// targeting any active or sticky-latched Nav/Voice/Call stream, while emitting `Media`'s
+    /// actual mute state and volume (matching Stock Mazda `0x01aa` entertainment mute feedback).
     pub fn set_music_mute(&mut self, muted: bool, now_ms: u64) -> Result<CarEvent, HalError> {
         self.music_muted = muted;
         self.sync_hardware(now_ms)?;
-        let target = self.latched_stream(now_ms);
-        let reported_muted = target.allows_user_mute() && self.music_muted;
         Ok(CarEvent::Audio(AudioEvent::VolumeChanged {
-            level: self.stream_volume(target),
+            level: self.stream_volume(AudioStream::Media),
             max: self.cfg.max_volume,
-            muted: reported_muted,
-            stream: target,
+            muted: self.music_muted,
+            stream: AudioStream::Media,
         }))
     }
 
@@ -879,18 +881,34 @@ mod tests {
         router.request_focus(AudioStream::Navigation, 200).unwrap();
         assert!(!router.hardware().last_muted);
 
-        // Trying to mute during Nav never mutes Nav output, and dialing down stops at floor 4!
+        // Muting or unmuting Music during Nav reports Media's actual mute state & level
+        // (matching Stock Mazda 0x01aa), never mutes Nav hardware output, and preserves the
+        // Nav volume latch so subsequent volume turns still adjust Nav (stopping at floor 4)!
+        let ev_unmute = router.set_music_mute(false, 240).unwrap();
+        assert_eq!(
+            ev_unmute,
+            CarEvent::Audio(AudioEvent::VolumeChanged {
+                level: 24,
+                max: 63,
+                muted: false,
+                stream: AudioStream::Media,
+            })
+        );
+        assert!(!router.hardware().last_muted);
+        assert_eq!(router.latched_stream(240), AudioStream::Navigation);
+
         let ev_mute = router.set_music_mute(true, 250).unwrap();
         assert_eq!(
             ev_mute,
             CarEvent::Audio(AudioEvent::VolumeChanged {
-                level: 28,
+                level: 24,
                 max: 63,
-                muted: false,
-                stream: AudioStream::Navigation,
+                muted: true,
+                stream: AudioStream::Media,
             })
         );
         assert!(!router.hardware().last_muted);
+        assert_eq!(router.latched_stream(250), AudioStream::Navigation);
 
         router.set_volume(0, 300).unwrap();
         assert_eq!(
@@ -899,19 +917,68 @@ mod tests {
         );
         assert_eq!(router.hardware().last_step, Some(MIN_PROMPT_VOLUME_FLOOR));
 
-        // Phone call also obeys minimum floor 4.
+        // Phone call also obeys minimum floor 4, and Music mute toggles during a Call still
+        // emit Media mute state without breaking Telephony's active volume latch!
         router.request_focus(AudioStream::Telephony, 400).unwrap();
+        let ev_call_unmute = router.set_music_mute(false, 410).unwrap();
+        assert_eq!(
+            ev_call_unmute,
+            CarEvent::Audio(AudioEvent::VolumeChanged {
+                level: 24,
+                max: 63,
+                muted: false,
+                stream: AudioStream::Media,
+            })
+        );
+        assert!(!router.hardware().last_muted);
+        assert_eq!(router.latched_stream(410), AudioStream::Telephony);
+
+        let ev_call_mute = router.set_music_mute(true, 420).unwrap();
+        assert_eq!(
+            ev_call_mute,
+            CarEvent::Audio(AudioEvent::VolumeChanged {
+                level: 24,
+                max: 63,
+                muted: true,
+                stream: AudioStream::Media,
+            })
+        );
+        assert!(!router.hardware().last_muted);
+        assert_eq!(router.latched_stream(420), AudioStream::Telephony);
+
         router.set_volume(1, 450).unwrap();
         assert_eq!(
             router.stream_volume(AudioStream::Telephony),
             MIN_PROMPT_VOLUME_FLOOR
         );
 
-        // Release both prompts -> Music returns cleanly to muted state!
+        // Release both prompts -> Music returns cleanly to muted state while Navigation (last
+        // prompt released) stays sticky-latched; unmuting Music during sticky latch reports Media,
+        // toggles hardware mute immediately, AND leaves Navigation sticky-latched for Vol+/-!
         router.release_focus(AudioStream::Telephony, 500).unwrap();
         router.release_focus(AudioStream::Navigation, 550).unwrap();
         assert!(router.hardware().last_muted);
         assert_eq!(router.hardware().last_duck_db, 0);
+        assert_eq!(router.latched_stream(550), AudioStream::Navigation);
+
+        let ev_sticky_unmute = router.set_music_mute(false, 600).unwrap();
+        assert_eq!(
+            ev_sticky_unmute,
+            CarEvent::Audio(AudioEvent::VolumeChanged {
+                level: 24,
+                max: 63,
+                muted: false,
+                stream: AudioStream::Media,
+            })
+        );
+        assert!(!router.hardware().last_muted);
+        assert_eq!(router.latched_stream(600), AudioStream::Navigation);
+        router.adjust_volume(3, 610).unwrap();
+        assert_eq!(
+            router.stream_volume(AudioStream::Navigation),
+            MIN_PROMPT_VOLUME_FLOOR + 3
+        );
+        assert_eq!(router.stream_volume(AudioStream::Media), 24);
     }
 
     #[test]
