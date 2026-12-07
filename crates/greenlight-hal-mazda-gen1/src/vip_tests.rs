@@ -110,9 +110,9 @@ fn safe_shutdown_and_reverse_events_decode() {
         })]
     );
 
-    // SWC Voice / Siri key (0x008f) + VBS_RADIO status (0x0110) decode cleanly
+    // SWC Voice / Siri key (0x0098, <CMU_PRODUCTION> JCI_KEY_VR) + VBS_RADIO status (0x0110) decode cleanly
     let voice = VipMessage {
-        msg_id: 0x008f,
+        msg_id: 0x0098,
         payload: vec![1],
     }
     .encode();
@@ -1121,4 +1121,57 @@ fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
     assert!(send(&mut st, 0x019b, &[0x80]).is_empty());
     assert!(send(&mut st, 0x019b, &[0xff, 0x1f, 0x00]).is_empty());
     assert!(send(&mut st, 0x01aa, &[0x99]).is_empty());
+}
+
+#[test]
+fn cmu_production_swc_button_map_replays_real_car_drive3_frames() {
+    let mut st = VipLinkState::new();
+    let send = |st: &mut VipLinkState, msg_id: u16, payload: &[u8]| {
+        let frame = VipMessage {
+            msg_id,
+            payload: payload.to_vec(),
+        }
+        .encode();
+        st.on_rx_frame(&frame, false).1
+    };
+
+    // Real-car <CMU_PRODUCTION> JCI_KEY_CONFIG.xml mapping verified on live vehicle capture:
+    // - SW2 B1 0x0098 = JCI_KEY_VR (Push-to-Speak) -> CarKey::SwcVoice
+    // - SW2 B2 0x0099 = JCI_KEY_PICKUP            -> CarKey::SwcCallAnswer
+    // - SW2 B3 0x009a = JCI_KEY_HANGUP            -> CarKey::SwcCallHangup
+    // - SW4    0x00b2 = Commander Home            -> CarKey::Home
+    // - SW4    0x00b3 = Commander Back            -> CarKey::Back
+    // - SW1 B5 0x008f = JCI_KEY_MODE              -> CarKey::Music (NOT SwcVoice!)
+    let cases = [
+        (0x0098u16, CarKey::SwcVoice),
+        (0x0099u16, CarKey::SwcCallAnswer),
+        (0x009au16, CarKey::SwcCallHangup),
+        (0x00b2u16, CarKey::Home),
+        (0x00b3u16, CarKey::Back),
+        (0x008fu16, CarKey::Music),
+    ];
+
+    for (msg_id, expected_key) in cases {
+        assert_eq!(
+            send(&mut st, msg_id, &[0x01]),
+            vec![CarEvent::Input(InputEvent::Button {
+                key: expected_key,
+                pressed: true,
+            })],
+            "VIP RX 0x{msg_id:04x} [01] must decode to {expected_key:?} press"
+        );
+        // Repeated [01] while held down must be deduplicated cleanly.
+        assert!(
+            send(&mut st, msg_id, &[0x01]).is_empty(),
+            "VIP RX 0x{msg_id:04x} repeated [01] must deduplicate while held"
+        );
+        assert_eq!(
+            send(&mut st, msg_id, &[0x00]),
+            vec![CarEvent::Input(InputEvent::Button {
+                key: expected_key,
+                pressed: false,
+            })],
+            "VIP RX 0x{msg_id:04x} [00] must decode to {expected_key:?} release"
+        );
+    }
 }

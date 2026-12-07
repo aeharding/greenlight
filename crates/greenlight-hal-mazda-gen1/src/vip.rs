@@ -1035,7 +1035,8 @@ impl VipLinkState {
                     }));
                 }
             }
-            // Individual Mazda Gen-1 / Volans switch MsgIDs from `vim_app` (`JCI_KEY_CONFIG.xml`)
+            // Individual Mazda Gen-1 / Volans switch MsgIDs from `vim_app` (`JCI_KEY_CONFIG.xml`
+            // `<CMU_PRODUCTION>` mapping verified on real vehicle capture)
             0x008b..=0x00bb => {
                 let key = match msg.msg_id {
                     // SW1 (Steering Wheel)
@@ -1043,12 +1044,12 @@ impl VipLinkState {
                     0x008c => Some(CarKey::SwcVolumeUp),
                     0x008d => Some(CarKey::SwcTrackNext),
                     0x008e => Some(CarKey::SwcTrackPrev),
-                    0x008f => Some(CarKey::SwcVoice),
+                    0x008f => Some(CarKey::Music), // SW1 B5 = JCI_KEY_MODE (Audio Source / Mode)
                     0x0090 => Some(CarKey::SwcMute),
-                    // SW2 (Commander + SWC Call/Voice)
-                    0x0098 => Some(CarKey::SwcCallAnswer),
-                    0x0099 => Some(CarKey::SwcCallHangup),
-                    0x009a => Some(CarKey::Home),
+                    // SW2 (Steering Wheel Voice/Call + Commander)
+                    0x0098 => Some(CarKey::SwcVoice),      // SW2 B1 = JCI_KEY_VR (Push-to-Speak)
+                    0x0099 => Some(CarKey::SwcCallAnswer), // SW2 B2 = JCI_KEY_PICKUP
+                    0x009a => Some(CarKey::SwcCallHangup), // SW2 B3 = JCI_KEY_HANGUP
                     0x009b => Some(CarKey::Back),
                     0x009d => Some(CarKey::CommanderUp),
                     0x009e => Some(CarKey::CommanderPush),

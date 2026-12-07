@@ -3,10 +3,11 @@
 //! Hardware-verified audio path on Mazda Connect Gen-1 CMU (`74.00.324A NA`):
 //! - Codec: TI `TLV320AIC310x` on `i2c-0 @ 0x18` ↔ `imx-ssi.0` (`mazda-aic310x`, ALSA card 0)
 //! - Verified ALSA mixer controls:
-//!   - `"PCM"` (`0..=127`, `mute`/`unmute`)
+//!   - `"PCM"` (`0..=127`, `pvolume`-only, `0.0 dB` at `127` matching Stock regs `0x2b`/`0x2c = 0x00`)
 //!   - `"Left DAC Mux"` = `"DAC_L1"`, `"Right DAC Mux"` = `"DAC_R1"`
 //!   - `"Left Line Mixer DACL1"` = `"on"`, `"Right Line Mixer DACR1"` = `"on"`
-//!   - `"Line DAC"` (`0..=118`, Bose headroom-capped to `114`), `"Line"` (`0..=127`)
+//!   - `"Line DAC"` (`0..=118`, `0.0 dB` at `118`, Bose headroom-capped to `114`, Stock regs `0x52`/`0x5c = 0x80`)
+//!   - `"Line"` (`0..=9` = `0..+9 dB` + `pswitch`, Stock `74.00.324A` regs `0x56`/`0x5d = 0x4b` = `+4 dB` unmuted)
 //!
 //! Routing policy (GitHub Issue #9):
 //! - **Opportunistic stream latching (`Call > Voice > Nav/Chime > Music`)**: volume adjustments
@@ -65,11 +66,17 @@ pub const fn volume_step_to_tlv320_pcm(step: u8) -> u8 {
     }
 }
 
+/// Stock Mazda `74.00.324A` `TLV320AIC310x` `LEFT_LOP/M` & `RIGHT_LOP/M` analog output level
+/// (regs `0x56` & `0x5d` = `0x4b`: bits `7:4 = 4` = `+4 dB` on the `0..=9` dB scale, unmuted & powered).
+pub const TLV320_STOCK_LINE_OUT_LEVEL_DB: u8 = 4;
+
 /// Build the `amixer` stdin script (`amixer -D hw:<card> -s`) for one-shot codec routing init.
 ///
 /// Note: TLV320AIC310x `'PCM'` is a `pvolume`-only control (no playback mute `pswitch`), so
-/// `'PCM' 127` omits `unmute` (avoiding `amixer` exit-1 warnings) while `'Line DAC'` and `'Line'`
-/// are explicitly unmuted at full-scale unity (`0.00 dB`) for external TAU/Bose amplifier feeds.
+/// `'PCM' 127` omits `unmute` (avoiding `amixer` exit-1 warnings). `'Line'` (`LEFT_LOP/M` &
+/// `RIGHT_LOP/M`, ALSA range `0..=9` = `0..+9 dB`) is set to Stock Mazda's hardware-verified
+/// `+4 dB` (`TLV320_STOCK_LINE_OUT_LEVEL_DB`, regs `0x56`/`0x5d = 0x4b`) rather than clamping
+/// to `+9 dB` (`127`), preventing analog input clipping on external Bose/TAU amplifiers.
 pub fn build_amixer_init_script(profile: AmplifierProfile) -> String {
     let line_dac = profile.max_line_dac();
     format!(
@@ -78,7 +85,7 @@ pub fn build_amixer_init_script(profile: AmplifierProfile) -> String {
          sset 'Left Line Mixer DACL1' on\n\
          sset 'Right Line Mixer DACR1' on\n\
          sset 'Line DAC' {line_dac} unmute\n\
-         sset 'Line' 127 unmute\n\
+         sset 'Line' {TLV320_STOCK_LINE_OUT_LEVEL_DB} unmute\n\
          sset 'PCM' 127\n"
     )
 }
@@ -1009,11 +1016,14 @@ mod tests {
     #[test]
     fn drive3_tlv320_init_script_omits_invalid_pcm_unmute_uses_line_mute_and_keeps_unity_pcm() {
         // TLV320AIC310x `PCM` is pvolume-only (no pswitch), so `sset 'PCM' 127 unmute` exits 1!
+        // `Line` (`LEFT_LOP/M` & `RIGHT_LOP/M`, regs 0x56/0x5d) has range 0..=9 (0..+9 dB) and
+        // Stock 74.00.324A silicon uses 0x4b (+4 dB, unmuted) — NEVER clamp to 127 (+9 dB)!
         let bose_script = build_amixer_init_script(AmplifierProfile::BoseExternalAmp);
         assert!(bose_script.contains("sset 'PCM' 127\n"));
         assert!(!bose_script.contains("sset 'PCM' 127 unmute"));
         assert!(bose_script.contains("sset 'Line DAC' 114 unmute"));
-        assert!(bose_script.contains("sset 'Line' 127 unmute"));
+        assert!(bose_script.contains("sset 'Line' 4 unmute"));
+        assert!(!bose_script.contains("sset 'Line' 127"));
 
         // Mute/unmute must target `'Line'` (which has a real pswitch), NEVER pvolume-only `'PCM'`!
         assert_eq!(

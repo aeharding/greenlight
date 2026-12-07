@@ -1899,3 +1899,187 @@ fn phase2b_commander_push_press_and_release_forward_to_kodo_for_2s_hold() {
         ))
     );
 }
+
+#[test]
+fn drive3_vip_0x0098_push_to_speak_routes_to_carplay_siri_voice_pulse_short_and_long_press() {
+    #[cfg(target_os = "linux")]
+    use crate::vip_loop::CarPlayHidState;
+    use greenlight_carplay::{ContinuityEnvelope, ContinuityMessage};
+    use greenlight_hal::{CarEvent, InputEvent};
+    use greenlight_hal_mazda_gen1::vip::{VipLinkState, VipMessage};
+
+    let mut vip = VipLinkState::new();
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // Bring up live CarPlay session over Continuity IPC with exact Drive #3 mode state
+    // (MainScreen=Controller, MainAudio=Controller).
+    subsys.on_continuity_client_accepted();
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Test iPhone".into()),
+            wireless: true,
+        },
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    let mut mode_snap = subsys.modes.snapshot();
+    mode_snap.carplay_connected = true;
+    mode_snap.screen_owner = Entity::Controller;
+    mode_snap.screen_permanent_owner = Entity::Controller;
+    mode_snap.main_audio_owner = Entity::Controller;
+    mode_snap.main_audio_permanent_owner = Entity::Controller;
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snap,
+        },
+        1_100,
+        &mut engine,
+        1.1,
+    );
+    // Drain initial bootstrap commands (SetNightMode, SetOemIcons, ChangeModes).
+    while subsys.pop_continuity_cmd().is_some() {}
+
+    // Helper: decode raw VIP frame, route resulting Button event through DaemonSubsystems,
+    // and collect any dispatched ContinuityCommands.
+    let feed_vip = |vip: &mut VipLinkState,
+                    subsys: &mut DaemonSubsystems<MockAudioHardware, MockBacklightSink>,
+                    engine: &mut KodoEngine,
+                    msg_id: u16,
+                    payload: &[u8],
+                    now_ms: u64|
+     -> (Vec<CarKey>, Vec<ContinuityCommand>) {
+        let frame = VipMessage {
+            msg_id,
+            payload: payload.to_vec(),
+        }
+        .encode();
+        let (_, events) = vip.on_rx_frame(&frame, false);
+        let mut keys = Vec::new();
+        for ev in events {
+            if let CarEvent::Input(InputEvent::Button { key, pressed }) = ev {
+                #[cfg(target_os = "linux")]
+                assert!(
+                    !CarPlayHidState::is_carplay_key(key)
+                        || matches!(
+                            key,
+                            CarKey::CommanderPush
+                                | CarKey::Back
+                                | CarKey::CommanderUp
+                                | CarKey::CommanderDown
+                                | CarKey::CommanderLeft
+                                | CarKey::CommanderRight
+                        ),
+                    "SWC/Home/Mode keys must never be hijacked by legacy knob fast-path"
+                );
+                let _ = subsys.handle_button(key, pressed, now_ms, engine, now_ms as f64 / 1000.0);
+                keys.push(key);
+            }
+        }
+        let mut cmds = Vec::new();
+        while let Some(c) = subsys.pop_continuity_cmd() {
+            cmds.push(c);
+        }
+        (keys, cmds)
+    };
+
+    // 1. Short Push-to-Speak press (156 ms, exact timing of real-car capture 69500 -> 69656 ms).
+    let (keys_short, cmds_short) =
+        feed_vip(&mut vip, &mut subsys, &mut engine, 0x0098, &[0x01], 69_500);
+    assert_eq!(
+        cmds_short,
+        vec![ContinuityCommand::SendHid {
+            action: CarPlayHidAction::SiriVoicePulse,
+        }],
+        "VIP 0x0098 [01] must dispatch ContinuityCommand::SendHid(SiriVoicePulse), not CallAnswerPulse (decoded keys={keys_short:?})"
+    );
+    assert_eq!(keys_short, vec![CarKey::SwcVoice]);
+    // Verify wire JSON contract expected by greenlight-carplay-rx.
+    let wire = ContinuityEnvelope::command(69_500, cmds_short[0].clone())
+        .to_ndjson_line()
+        .expect("SiriVoicePulse ContinuityEnvelope must serialize");
+    assert!(wire.contains("\"type\":\"send_hid\""), "wire={wire}");
+    assert!(wire.contains("\"kind\":\"siriVoicePulse\""), "wire={wire}");
+    let decoded = ContinuityEnvelope::from_ndjson_line(&wire).expect("round-trip decode");
+    assert_eq!(
+        decoded.body,
+        ContinuityMessage::Command(ContinuityCommand::SendHid {
+            action: CarPlayHidAction::SiriVoicePulse,
+        })
+    );
+    let (keys_rel, cmds_rel) =
+        feed_vip(&mut vip, &mut subsys, &mut engine, 0x0098, &[0x00], 69_656);
+    assert_eq!(keys_rel, vec![CarKey::SwcVoice]);
+    assert!(
+        cmds_rel.is_empty(),
+        "Release of 0x0098 must not emit a duplicate Siri trigger"
+    );
+
+    // 2. Long Push-to-Speak hold (1200 ms with SPI retry [01] while held).
+    let (keys_long, cmds_long) =
+        feed_vip(&mut vip, &mut subsys, &mut engine, 0x0098, &[0x01], 73_430);
+    assert_eq!(keys_long, vec![CarKey::SwcVoice]);
+    assert_eq!(
+        cmds_long,
+        vec![ContinuityCommand::SendHid {
+            action: CarPlayHidAction::SiriVoicePulse,
+        }]
+    );
+    let (keys_retry, cmds_retry) =
+        feed_vip(&mut vip, &mut subsys, &mut engine, 0x0098, &[0x01], 74_000);
+    assert!(keys_retry.is_empty() && cmds_retry.is_empty());
+    let (keys_long_rel, cmds_long_rel) =
+        feed_vip(&mut vip, &mut subsys, &mut engine, 0x0098, &[0x00], 74_630);
+    assert_eq!(keys_long_rel, vec![CarKey::SwcVoice]);
+    assert!(cmds_long_rel.is_empty());
+
+    // 3. SW2 B2 0x0099 (JCI_KEY_PICKUP) -> CallAnswerPulse; SW2 B3 0x009a (JCI_KEY_HANGUP) -> CallHangupPulse.
+    let (k99, c99) = feed_vip(&mut vip, &mut subsys, &mut engine, 0x0099, &[0x01], 76_000);
+    assert_eq!(k99, vec![CarKey::SwcCallAnswer]);
+    assert_eq!(
+        c99,
+        vec![ContinuityCommand::SendHid {
+            action: CarPlayHidAction::CallAnswerPulse,
+        }]
+    );
+    let (k99r, _) = feed_vip(&mut vip, &mut subsys, &mut engine, 0x0099, &[0x00], 76_150);
+    assert_eq!(k99r, vec![CarKey::SwcCallAnswer]);
+
+    let (k9a, c9a) = feed_vip(&mut vip, &mut subsys, &mut engine, 0x009a, &[0x01], 77_000);
+    assert_eq!(k9a, vec![CarKey::SwcCallHangup]);
+    assert_eq!(
+        c9a,
+        vec![ContinuityCommand::SendHid {
+            action: CarPlayHidAction::CallHangupPulse,
+        }]
+    );
+    let (k9ar, _) = feed_vip(&mut vip, &mut subsys, &mut engine, 0x009a, &[0x00], 77_150);
+    assert_eq!(k9ar, vec![CarKey::SwcCallHangup]);
+
+    // 4. SW4 0x00b2 (Commander Home) short press -> AcHomePulse.
+    let (kb2, cb2) = feed_vip(&mut vip, &mut subsys, &mut engine, 0x00b2, &[0x01], 78_000);
+    assert_eq!(kb2, vec![CarKey::Home]);
+    assert!(cb2.is_empty());
+    let (kb2r, cb2r) = feed_vip(&mut vip, &mut subsys, &mut engine, 0x00b2, &[0x00], 78_200);
+    assert_eq!(kb2r, vec![CarKey::Home]);
+    assert_eq!(
+        cb2r,
+        vec![ContinuityCommand::SendHid {
+            action: CarPlayHidAction::AcHomePulse,
+        }]
+    );
+
+    // 5. SW1 B5 0x008f (JCI_KEY_MODE) -> CarKey::Music (NowPlaying UI, NEVER SiriVoicePulse!).
+    let (k8f, c8f) = feed_vip(&mut vip, &mut subsys, &mut engine, 0x008f, &[0x01], 79_000);
+    assert_eq!(k8f, vec![CarKey::Music]);
+    assert_eq!(
+        c8f,
+        vec![ContinuityCommand::RequestUi {
+            url: "nowplaying:".into(),
+        }]
+    );
+    let (k8fr, _) = feed_vip(&mut vip, &mut subsys, &mut engine, 0x008f, &[0x00], 79_150);
+    assert_eq!(k8fr, vec![CarKey::Music]);
+}
