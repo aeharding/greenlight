@@ -54,43 +54,65 @@ const MAX_RIBBON_VERTS: usize = 65_536;
 const MAX_TEXT_GLYPHS: usize = 2_048;
 const MAX_TEXT_VERTS: usize = MAX_TEXT_GLYPHS * 6;
 
-/// Triple-buffered lazy-grow streaming VBO ring eliminates 2.68 MiB/frame (`161 MiB/s`) of
-/// Vivante GC2000 / Mesa `etnaviv` CMA/GEM buffer orphaning on every Home, Settings, & Reverse frame.
-/// Because `DrmEglSurface` completes hardware VSync flip before starting the next frame, slot
-/// `(N % 3)` is 3 VSyncs (~50 ms) old and guaranteed GPU-idle for pure `glBufferSubData`.
+/// Triple-buffered per-flush lazy-grow streaming VBO ring eliminates BOTH:
+/// 1. Drive #3's 2.68 MiB/frame (`161 MiB/s`) `glBufferData(NULL)` CMA/GEM VBO orphaning, AND
+/// 2. Drive #4's +5–6 ms Mesa 24.0.9 `etnaviv` `valid_buffer_range` intra-frame BO aliasing stall
+///    (where flush #2 Top Bar wrote to `offset > 0` of flush #1's VBO, triggering a synchronous
+///    mid-frame `etna_flush()` + `etna_bo_cpu_prep()` GPU drain!).
+///
+/// Every flush within a frame writes at offset `0` into its own dedicated VBO slot
+/// `vbos[frame_slot][flush_idx]` that is 3 VSyncs (~50 ms) old and guaranteed GPU-idle.
 const VBO_RING_LEN: usize = 3;
-const INIT_RIBBON_VBO_VERTS: usize = 8_192;
-const INIT_TEXT_VBO_VERTS: usize = 2_048;
+const MAX_FLUSHES_PER_FRAME: usize = 8;
+const INIT_PRIMARY_RIBBON_VBO_VERTS: usize = 8_192;
+const INIT_SECONDARY_RIBBON_VBO_VERTS: usize = 1_024;
+const INIT_PRIMARY_TEXT_VBO_VERTS: usize = 1_024;
+const INIT_SECONDARY_TEXT_VBO_VERTS: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextureStorage {
     Black1x1,
     FullRgba,
     FullBgra,
+    Rgb565 { w: u32, h: u32 },
 }
 
 struct StreamingVboRing {
-    vbos: [GLuint; VBO_RING_LEN],
-    caps: [usize; VBO_RING_LEN],
+    vbos: [[GLuint; MAX_FLUSHES_PER_FRAME]; VBO_RING_LEN],
+    caps: [[usize; MAX_FLUSHES_PER_FRAME]; VBO_RING_LEN],
+    primary_init_verts: usize,
+    secondary_init_verts: usize,
     max_verts: usize,
     slot: usize,
-    cursor: usize,
+    flush_idx: usize,
     frame_verts: usize,
 }
 
 impl StreamingVboRing {
-    fn new(gl: &Gl, init_verts: usize, max_verts: usize, elem_bytes: usize) -> Self {
-        let init_cap = init_verts.min(max_verts);
-        let mut vbos = [0u32; VBO_RING_LEN];
-        for vbo in &mut vbos {
-            *vbo = create_dynamic_vbo(gl, init_cap * elem_bytes);
+    fn new(
+        gl: &Gl,
+        primary_init_verts: usize,
+        secondary_init_verts: usize,
+        max_verts: usize,
+    ) -> Self {
+        // Generate VBO names once at boot (<0.05 ms, 0 bytes CMA until each flush slot is used!).
+        let mut flat = [0u32; VBO_RING_LEN * MAX_FLUSHES_PER_FRAME];
+        unsafe {
+            (gl.gen_buffers)(flat.len() as GLsizei, flat.as_mut_ptr());
+        }
+        let mut vbos = [[0u32; MAX_FLUSHES_PER_FRAME]; VBO_RING_LEN];
+        for (f, row) in vbos.iter_mut().enumerate() {
+            let base = f * MAX_FLUSHES_PER_FRAME;
+            row.copy_from_slice(&flat[base..base + MAX_FLUSHES_PER_FRAME]);
         }
         Self {
             vbos,
-            caps: [init_cap; VBO_RING_LEN],
+            caps: [[0; MAX_FLUSHES_PER_FRAME]; VBO_RING_LEN],
+            primary_init_verts: primary_init_verts.min(max_verts),
+            secondary_init_verts: secondary_init_verts.min(max_verts),
             max_verts,
             slot: 0,
-            cursor: 0,
+            flush_idx: 0,
             frame_verts: 0,
         }
     }
@@ -98,7 +120,7 @@ impl StreamingVboRing {
     #[inline]
     fn begin_frame(&mut self) {
         self.slot = (self.slot + 1) % VBO_RING_LEN;
-        self.cursor = 0;
+        self.flush_idx = 0;
         self.frame_verts = 0;
     }
 
@@ -107,20 +129,34 @@ impl StreamingVboRing {
         self.frame_verts
     }
 
-    /// Reserve a monotonic slice inside the current frame's VBO ring slot.
-    /// Steady-state frames emit ZERO `glBufferData` calls; a rare dense Maps burst grows the
-    /// active slot cleanly (power-of-two capped at `max_verts`) and resets the new BO's cursor.
+    /// Reserve a dedicated per-flush VBO at offset `0` in the current frame's ring slot.
+    /// Steady-state frames emit ZERO `glBufferData` calls and ZERO intra-frame VBO aliases;
+    /// each flush slot allocates lazily on first use and grows power-of-two only on denser bursts.
     fn reserve_slice(
         &mut self,
         gl: &Gl,
         count: usize,
         elem_bytes: usize,
     ) -> (GLuint, usize, usize) {
+        let remaining = self.max_verts.saturating_sub(self.frame_verts);
+        let want = count.min(remaining);
+        if want == 0 {
+            return (0, 0, 0);
+        }
         let slot = self.slot;
-        let vbo = self.vbos[slot];
-        if self.cursor + count > self.caps[slot] && self.caps[slot] < self.max_verts {
-            let new_cap = (self.cursor + count)
+        let overflow = self.flush_idx >= MAX_FLUSHES_PER_FRAME;
+        let fidx = self.flush_idx.min(MAX_FLUSHES_PER_FRAME - 1);
+        let vbo = self.vbos[slot][fidx];
+        let min_init = if fidx == 0 {
+            self.primary_init_verts
+        } else {
+            self.secondary_init_verts
+        };
+        if overflow || want > self.caps[slot][fidx] {
+            let new_cap = want
                 .next_power_of_two()
+                .max(min_init)
+                .max(self.caps[slot][fidx])
                 .min(self.max_verts);
             unsafe {
                 (gl.bind_buffer)(GL_ARRAY_BUFFER, vbo);
@@ -131,20 +167,19 @@ impl StreamingVboRing {
                     GL_STREAM_DRAW,
                 );
             }
-            self.caps[slot] = new_cap;
-            self.cursor = 0;
+            self.caps[slot][fidx] = new_cap;
         }
-        let avail = self.caps[slot].saturating_sub(self.cursor);
-        let take = count.min(avail);
-        let first = self.cursor;
-        self.cursor += take;
+        let take = want.min(self.caps[slot][fidx]);
+        self.flush_idx = self.flush_idx.saturating_add(1);
         self.frame_verts += take;
-        (vbo, first, take)
+        (vbo, 0, take)
     }
 
     unsafe fn delete(&self, gl: &Gl) {
-        unsafe {
-            (gl.delete_buffers)(self.vbos.len() as GLsizei, self.vbos.as_ptr());
+        for row in &self.vbos {
+            unsafe {
+                (gl.delete_buffers)(row.len() as GLsizei, row.as_ptr());
+            }
         }
     }
 }
@@ -338,8 +373,11 @@ pub struct KodoRenderer {
     tex_msdf: LazySlot<GLuint>,
     tex_carplay: GLuint,
     tex_carplay_storage: TextureStorage,
-    tex_reverse: GLuint,
-    tex_reverse_storage: TextureStorage,
+    /// Double-buffered ping-pong Reverse camera textures so `glTexSubImage2D` ALWAYS uploads into
+    /// the inactive BO (never stalling on the texture GC2000 sampled on frame `N-1`).
+    tex_reverse: [GLuint; 2],
+    tex_reverse_storage: [TextureStorage; 2],
+    tex_reverse_active: usize,
     external_carplay_tex: Option<(GLuint, bool)>,
     external_reverse_tex: Option<(GLuint, bool)>,
 
@@ -379,7 +417,10 @@ impl KodoRenderer {
         // Upgraded to 800x480 lazily only if CPU `upload_*_rgba()` or `seed_demo_textures()` runs.
         let black_px: [u8; 4] = [0, 0, 0, 255];
         let tex_carplay = create_rgba_texture(&gl, 1, 1, &black_px);
-        let tex_reverse = create_rgba_texture(&gl, 1, 1, &black_px);
+        let tex_reverse = [
+            create_rgba_texture(&gl, 1, 1, &black_px),
+            create_rgba_texture(&gl, 1, 1, &black_px),
+        ];
 
         // Pre-allocate static & dynamic VBOs ONCE at boot (~0.49 ms)
         let fs_verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
@@ -395,15 +436,15 @@ impl KodoRenderer {
 
         let vbo_ribbon_ring = StreamingVboRing::new(
             &gl,
-            INIT_RIBBON_VBO_VERTS,
+            INIT_PRIMARY_RIBBON_VBO_VERTS,
+            INIT_SECONDARY_RIBBON_VBO_VERTS,
             MAX_RIBBON_VERTS,
-            size_of::<RibbonVertex>(),
         );
         let vbo_text_ring = StreamingVboRing::new(
             &gl,
-            INIT_TEXT_VBO_VERTS,
+            INIT_PRIMARY_TEXT_VBO_VERTS,
+            INIT_SECONDARY_TEXT_VBO_VERTS,
             MAX_TEXT_VERTS,
-            size_of::<TextVertex>(),
         );
 
         unsafe {
@@ -441,7 +482,8 @@ impl KodoRenderer {
             tex_carplay,
             tex_carplay_storage: TextureStorage::Black1x1,
             tex_reverse,
-            tex_reverse_storage: TextureStorage::Black1x1,
+            tex_reverse_storage: [TextureStorage::Black1x1; 2],
+            tex_reverse_active: 0,
             external_carplay_tex: None,
             external_reverse_tex: None,
             vbo_fs_quad,
@@ -485,6 +527,11 @@ impl KodoRenderer {
         }
     }
 
+    #[inline]
+    pub(super) fn active_reverse_tex(&self) -> GLuint {
+        self.tex_reverse[self.tex_reverse_active]
+    }
+
     /// Upload a new 800x480 RGBA8 CarPlay frame (desktop simulator / CPU fallback path).
     pub fn upload_carplay_rgba(&mut self, rgba: &[u8]) {
         if rgba.len() < (SCREEN_W * SCREEN_H * 4) as usize {
@@ -495,6 +542,7 @@ impl KodoRenderer {
         unsafe {
             (self.gl.active_texture)(GL_TEXTURE0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+            (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
             if self.tex_carplay_storage == TextureStorage::FullRgba {
                 (self.gl.tex_sub_image_2d)(
                     GL_TEXTURE_2D,
@@ -508,7 +556,6 @@ impl KodoRenderer {
                     rgba.as_ptr() as *const c_void,
                 );
             } else {
-                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
                 (self.gl.tex_image_2d)(
                     GL_TEXTURE_2D,
                     0,
@@ -540,6 +587,7 @@ impl KodoRenderer {
             unsafe {
                 (self.gl.active_texture)(GL_TEXTURE0);
                 (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
                 if self.tex_carplay_storage == TextureStorage::FullBgra {
                     (self.gl.tex_sub_image_2d)(
                         GL_TEXTURE_2D,
@@ -553,7 +601,6 @@ impl KodoRenderer {
                         bgra.as_ptr() as *const c_void,
                     );
                 } else {
-                    (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
                     (self.gl.tex_image_2d)(
                         GL_TEXTURE_2D,
                         0,
@@ -602,15 +649,18 @@ impl KodoRenderer {
         }
     }
 
-    /// Upload a new 800x480 RGBA8 ADV7180 Reverse Camera frame.
+    /// Upload a new 800x480 RGBA8 ADV7180 Reverse Camera frame into the inactive ping-pong slot.
     pub fn upload_reverse_rgba(&mut self, rgba: &[u8]) {
         if rgba.len() < (SCREEN_W * SCREEN_H * 4) as usize {
             return;
         }
+        let next = self.tex_reverse_active ^ 1;
+        let tex = self.tex_reverse[next];
         unsafe {
             (self.gl.active_texture)(GL_TEXTURE0);
-            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_reverse);
-            if self.tex_reverse_storage == TextureStorage::FullRgba {
+            (self.gl.bind_texture)(GL_TEXTURE_2D, tex);
+            (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+            if self.tex_reverse_storage[next] == TextureStorage::FullRgba {
                 (self.gl.tex_sub_image_2d)(
                     GL_TEXTURE_2D,
                     0,
@@ -623,7 +673,6 @@ impl KodoRenderer {
                     rgba.as_ptr() as *const c_void,
                 );
             } else {
-                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
                 (self.gl.tex_image_2d)(
                     GL_TEXTURE_2D,
                     0,
@@ -635,14 +684,15 @@ impl KodoRenderer {
                     GL_UNSIGNED_BYTE,
                     rgba.as_ptr() as *const c_void,
                 );
-                self.tex_reverse_storage = TextureStorage::FullRgba;
+                self.tex_reverse_storage[next] = TextureStorage::FullRgba;
             }
         }
+        self.tex_reverse_active = next;
     }
 
     /// Upload a new 800x480 `0xAARRGGBB` (`[B, G, R, A]` on little-endian) ADV7180/ADV7182 Reverse
-    /// Camera frame directly via `GL_EXT_texture_format_BGRA8888`, eliminating the 1.54 MiB scalar
-    /// BGRA->RGBA CPU swizzle on ARMv7 while falling back cleanly to `GL_RGBA` if unsupported.
+    /// Camera frame directly via `GL_EXT_texture_format_BGRA8888` into the inactive ping-pong slot,
+    /// eliminating both the 1.54 MiB scalar CPU swizzle and `etnaviv` GPU-busy texture BO stalls.
     pub fn upload_reverse_bgra_words(&mut self, bgra: &[u32]) {
         let pixels = (SCREEN_W * SCREEN_H) as usize;
         if bgra.len() < pixels {
@@ -651,10 +701,13 @@ impl KodoRenderer {
         if let Some((internal_fmt, fmt)) =
             bgra_upload_formats(self.gl.is_gles, self.gl.has_bgra_ext)
         {
+            let next = self.tex_reverse_active ^ 1;
+            let tex = self.tex_reverse[next];
             unsafe {
                 (self.gl.active_texture)(GL_TEXTURE0);
-                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_reverse);
-                if self.tex_reverse_storage == TextureStorage::FullBgra {
+                (self.gl.bind_texture)(GL_TEXTURE_2D, tex);
+                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+                if self.tex_reverse_storage[next] == TextureStorage::FullBgra {
                     (self.gl.tex_sub_image_2d)(
                         GL_TEXTURE_2D,
                         0,
@@ -667,7 +720,6 @@ impl KodoRenderer {
                         bgra.as_ptr() as *const c_void,
                     );
                 } else {
-                    (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
                     (self.gl.tex_image_2d)(
                         GL_TEXTURE_2D,
                         0,
@@ -679,13 +731,67 @@ impl KodoRenderer {
                         GL_UNSIGNED_BYTE,
                         bgra.as_ptr() as *const c_void,
                     );
-                    self.tex_reverse_storage = TextureStorage::FullBgra;
+                    self.tex_reverse_storage[next] = TextureStorage::FullBgra;
                 }
             }
+            self.tex_reverse_active = next;
             return;
         }
         self.swizzle_bgra_into_fallback(bgra);
         self.upload_reverse_fallback_scratch();
+    }
+
+    /// Upload a native `width x height` 16-bit `RGB565` (`GL_RGB` / `GL_UNSIGNED_SHORT_5_6_5`)
+    /// Reverse Camera frame (e.g. `720x480` = `691 KiB`, `-55%` upload/tiling bandwidth vs `800x480`
+    /// BGRA8888, scaled free by GC2000's hardware bilinear sampler) into the inactive ping-pong slot.
+    pub fn upload_reverse_rgb565(&mut self, width: u32, height: u32, rgb565: &[u16]) {
+        if width == 0 || height == 0 || width > 2048 || height > 2048 {
+            return;
+        }
+        let Some(pixels) = (width as usize).checked_mul(height as usize) else {
+            return;
+        };
+        if rgb565.len() < pixels {
+            return;
+        }
+        let next = self.tex_reverse_active ^ 1;
+        let tex = self.tex_reverse[next];
+        let target = TextureStorage::Rgb565 {
+            w: width,
+            h: height,
+        };
+        unsafe {
+            (self.gl.active_texture)(GL_TEXTURE0);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, tex);
+            (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 2);
+            if self.tex_reverse_storage[next] == target {
+                (self.gl.tex_sub_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    width as GLsizei,
+                    height as GLsizei,
+                    GL_RGB,
+                    GL_UNSIGNED_SHORT_5_6_5,
+                    rgb565.as_ptr() as *const c_void,
+                );
+            } else {
+                (self.gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGB as GLint,
+                    width as GLsizei,
+                    height as GLsizei,
+                    0,
+                    GL_RGB,
+                    GL_UNSIGNED_SHORT_5_6_5,
+                    rgb565.as_ptr() as *const c_void,
+                );
+                self.tex_reverse_storage[next] = target;
+            }
+        }
+        self.tex_reverse_active = next;
     }
 
     fn swizzle_bgra_into_fallback(&mut self, bgra: &[u32]) {
@@ -710,6 +816,7 @@ impl KodoRenderer {
         unsafe {
             (self.gl.active_texture)(GL_TEXTURE0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+            (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
             if self.tex_carplay_storage == TextureStorage::FullRgba {
                 (self.gl.tex_sub_image_2d)(
                     GL_TEXTURE_2D,
@@ -723,7 +830,6 @@ impl KodoRenderer {
                     ptr,
                 );
             } else {
-                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
                 (self.gl.tex_image_2d)(
                     GL_TEXTURE_2D,
                     0,
@@ -741,11 +847,14 @@ impl KodoRenderer {
     }
 
     fn upload_reverse_fallback_scratch(&mut self) {
+        let next = self.tex_reverse_active ^ 1;
+        let tex = self.tex_reverse[next];
         let ptr = self.rgba_fallback_scratch.as_ptr() as *const c_void;
         unsafe {
             (self.gl.active_texture)(GL_TEXTURE0);
-            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_reverse);
-            if self.tex_reverse_storage == TextureStorage::FullRgba {
+            (self.gl.bind_texture)(GL_TEXTURE_2D, tex);
+            (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+            if self.tex_reverse_storage[next] == TextureStorage::FullRgba {
                 (self.gl.tex_sub_image_2d)(
                     GL_TEXTURE_2D,
                     0,
@@ -758,7 +867,6 @@ impl KodoRenderer {
                     ptr,
                 );
             } else {
-                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
                 (self.gl.tex_image_2d)(
                     GL_TEXTURE_2D,
                     0,
@@ -770,34 +878,37 @@ impl KodoRenderer {
                     GL_UNSIGNED_BYTE,
                     ptr,
                 );
-                self.tex_reverse_storage = TextureStorage::FullRgba;
+                self.tex_reverse_storage[next] = TextureStorage::FullRgba;
             }
         }
+        self.tex_reverse_active = next;
     }
 
-    /// Reset Reverse camera texture back to 1x1 pure opaque black in `< 0.05 ms` (FMVSS 111:
-    /// zero stale frozen camera frame, zero 1.54 MiB CPU clear or GPU upload).
+    /// Reset BOTH ping-pong Reverse camera textures back to 1x1 pure opaque black in `< 0.05 ms`
+    /// (FMVSS 111: zero stale frozen camera frame in either slot, zero 1.54 MiB CPU clear/upload).
     pub fn reset_reverse_to_black(&mut self) {
         self.external_reverse_tex = None;
-        if self.tex_reverse_storage != TextureStorage::Black1x1 {
-            let black_px: [u8; 4] = [0, 0, 0, 255];
-            unsafe {
-                (self.gl.active_texture)(GL_TEXTURE0);
-                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_reverse);
-                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
-                (self.gl.tex_image_2d)(
-                    GL_TEXTURE_2D,
-                    0,
-                    GL_RGBA as GLint,
-                    1,
-                    1,
-                    0,
-                    GL_RGBA,
-                    GL_UNSIGNED_BYTE,
-                    black_px.as_ptr() as *const c_void,
-                );
+        let black_px: [u8; 4] = [0, 0, 0, 255];
+        for slot in 0..self.tex_reverse.len() {
+            if self.tex_reverse_storage[slot] != TextureStorage::Black1x1 {
+                unsafe {
+                    (self.gl.active_texture)(GL_TEXTURE0);
+                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_reverse[slot]);
+                    (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+                    (self.gl.tex_image_2d)(
+                        GL_TEXTURE_2D,
+                        0,
+                        GL_RGBA as GLint,
+                        1,
+                        1,
+                        0,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        black_px.as_ptr() as *const c_void,
+                    );
+                }
+                self.tex_reverse_storage[slot] = TextureStorage::Black1x1;
             }
-            self.tex_reverse_storage = TextureStorage::Black1x1;
         }
     }
 
@@ -880,9 +991,9 @@ impl KodoRenderer {
             let live_video_drawn = matches!(rev_mode, ReverseVisualMode::LiveVideo { .. });
             if live_video_drawn {
                 if f.vol_alpha > 0.015 {
-                    let (rev_src, rev_ext) =
-                        self.external_reverse_tex.unwrap_or((self.tex_reverse, false));
-                    self.run_kawase_pyramid(rev_src, rev_ext, self.tex_reverse, 1.0, 0.0);
+                    let rev_2d = self.active_reverse_tex();
+                    let (rev_src, rev_ext) = self.external_reverse_tex.unwrap_or((rev_2d, false));
+                    self.run_kawase_pyramid(rev_src, rev_ext, rev_2d, 1.0, 0.0);
                     // Reverse overwrote fbo_blur_b — force immediate CarPlay re-blur on exit!
                     self.blur_valid = false;
                     self.last_stats.kawase_ran = true;
@@ -1382,7 +1493,7 @@ impl Drop for KodoRenderer {
         unsafe {
             let mut fbos = [0u32; 4];
             let mut fbo_n = 0usize;
-            let mut texs = [0u32; 7];
+            let mut texs = [0u32; 8];
             let mut tex_n = 0usize;
             if let Some(m) = self.fbo_mist.get() {
                 fbos[fbo_n] = m.fbo;
@@ -1404,8 +1515,10 @@ impl Drop for KodoRenderer {
             }
             texs[tex_n] = self.tex_carplay;
             tex_n += 1;
-            texs[tex_n] = self.tex_reverse;
-            tex_n += 1;
+            for &rev_tex in &self.tex_reverse {
+                texs[tex_n] = rev_tex;
+                tex_n += 1;
+            }
 
             if fbo_n > 0 {
                 (gl.delete_framebuffers)(fbo_n as GLsizei, fbos.as_ptr());
@@ -1563,21 +1676,6 @@ fn create_static_vbo(gl: &Gl, data: &[f32]) -> GLuint {
             core::mem::size_of_val(data) as GLsizeiptr,
             data.as_ptr() as *const c_void,
             GL_STATIC_DRAW,
-        );
-    }
-    vbo
-}
-
-fn create_dynamic_vbo(gl: &Gl, byte_size: usize) -> GLuint {
-    let mut vbo: GLuint = 0;
-    unsafe {
-        (gl.gen_buffers)(1, &mut vbo);
-        (gl.bind_buffer)(GL_ARRAY_BUFFER, vbo);
-        (gl.buffer_data)(
-            GL_ARRAY_BUFFER,
-            byte_size as GLsizeiptr,
-            core::ptr::null(),
-            GL_STREAM_DRAW,
         );
     }
     vbo

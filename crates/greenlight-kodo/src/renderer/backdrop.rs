@@ -251,7 +251,7 @@ impl KodoRenderer {
         };
         let rev_tex_2d = match self.external_reverse_tex {
             Some((tex, false)) => tex,
-            _ => self.tex_reverse,
+            _ => self.active_reverse_tex(),
         };
         // Bind valid 2D textures even when mist/blur FBOs haven't been allocated yet (e.g. cold
         // Reverse-at-t=0 where COMPOSITE_FRAG returns early before sampling mist/blur).

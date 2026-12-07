@@ -39,6 +39,7 @@ pub const GL_SRC_ALPHA: GLenum = 0x0302;
 pub const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
 
 pub const GL_UNSIGNED_BYTE: GLenum = 0x1401;
+pub const GL_UNSIGNED_SHORT_5_6_5: GLenum = 0x8363;
 pub const GL_FLOAT: GLenum = 0x1406;
 
 pub const GL_RGB: GLenum = 0x1907;

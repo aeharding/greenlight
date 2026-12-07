@@ -526,8 +526,30 @@ mod mock_gl {
     pub static TEX_SUB_IMAGE_CALLS: AtomicUsize = AtomicUsize::new(0);
     pub static LAST_TEX_INTERNAL_FMT: AtomicUsize = AtomicUsize::new(0);
     pub static LAST_TEX_FMT: AtomicUsize = AtomicUsize::new(0);
+    pub static LAST_TEX_TYPE: AtomicUsize = AtomicUsize::new(0);
     pub static LAST_TEX_W: AtomicUsize = AtomicUsize::new(0);
     pub static LAST_TEX_H: AtomicUsize = AtomicUsize::new(0);
+    pub static LAST_UPLOAD_TEX_ID: AtomicU32 = AtomicU32::new(0);
+    pub static LAST_UNPACK_ALIGN: AtomicUsize = AtomicUsize::new(0);
+
+    static BOUND_ARRAY_VBO: AtomicU32 = AtomicU32::new(0);
+    static ACTIVE_TEX_UNIT: AtomicU32 = AtomicU32::new(0);
+    static BOUND_TEX_2D: [AtomicU32; 4] = [
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+    ];
+    pub static SUB_DATA_LOG: Mutex<Vec<(GLuint, GLintptr)>> = Mutex::new(Vec::new());
+
+    pub fn bound_tex_2d(unit: usize) -> GLuint {
+        BOUND_TEX_2D[unit].load(Ordering::SeqCst)
+    }
+
+    pub fn take_sub_data_log() -> Vec<(GLuint, GLintptr)> {
+        let mut log = SUB_DATA_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        core::mem::take(&mut *log)
+    }
 
     pub const MODE_GLES2_GC2000: usize = 0;
     #[allow(dead_code)]
@@ -545,20 +567,41 @@ mod mock_gl {
         TEX_SUB_IMAGE_CALLS.store(0, Ordering::SeqCst);
         LAST_TEX_INTERNAL_FMT.store(0, Ordering::SeqCst);
         LAST_TEX_FMT.store(0, Ordering::SeqCst);
+        LAST_TEX_TYPE.store(0, Ordering::SeqCst);
         LAST_TEX_W.store(0, Ordering::SeqCst);
         LAST_TEX_H.store(0, Ordering::SeqCst);
+        LAST_UPLOAD_TEX_ID.store(0, Ordering::SeqCst);
+        LAST_UNPACK_ALIGN.store(0, Ordering::SeqCst);
+        SUB_DATA_LOG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     fn alloc_id() -> GLuint {
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     }
 
-    unsafe extern "C" fn mock_active_texture(_: GLenum) {}
+    unsafe extern "C" fn mock_active_texture(tex: GLenum) {
+        let unit = tex.saturating_sub(GL_TEXTURE0);
+        ACTIVE_TEX_UNIT.store(unit, Ordering::SeqCst);
+    }
     unsafe extern "C" fn mock_attach_shader(_: GLuint, _: GLuint) {}
     unsafe extern "C" fn mock_bind_attrib_location(_: GLuint, _: GLuint, _: *const GLchar) {}
-    unsafe extern "C" fn mock_bind_buffer(_: GLenum, _: GLuint) {}
+    unsafe extern "C" fn mock_bind_buffer(target: GLenum, vbo: GLuint) {
+        if target == GL_ARRAY_BUFFER {
+            BOUND_ARRAY_VBO.store(vbo, Ordering::SeqCst);
+        }
+    }
     unsafe extern "C" fn mock_bind_framebuffer(_: GLenum, _: GLuint) {}
-    unsafe extern "C" fn mock_bind_texture(_: GLenum, _: GLuint) {}
+    unsafe extern "C" fn mock_bind_texture(target: GLenum, tex: GLuint) {
+        if target == GL_TEXTURE_2D {
+            let unit = ACTIVE_TEX_UNIT.load(Ordering::SeqCst) as usize;
+            if unit < BOUND_TEX_2D.len() {
+                BOUND_TEX_2D[unit].store(tex, Ordering::SeqCst);
+            }
+        }
+    }
     unsafe extern "C" fn mock_blend_func(_: GLenum, _: GLenum) {}
     unsafe extern "C" fn mock_buffer_data(
         _: GLenum,
@@ -573,7 +616,7 @@ mod mock_gl {
     }
     unsafe extern "C" fn mock_buffer_sub_data(
         _: GLenum,
-        _: GLintptr,
+        offset: GLintptr,
         size: GLsizeiptr,
         _: *const c_void,
     ) {
@@ -581,6 +624,11 @@ mod mock_gl {
         if size > 0 {
             BUFFER_SUB_DATA_BYTES.fetch_add(size as usize, Ordering::SeqCst);
         }
+        let vbo = BOUND_ARRAY_VBO.load(Ordering::SeqCst);
+        SUB_DATA_LOG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((vbo, offset));
     }
     unsafe extern "C" fn mock_check_framebuffer_status(_: GLenum) -> GLenum {
         GL_FRAMEBUFFER_COMPLETE
@@ -667,7 +715,11 @@ mod mock_gl {
         0
     }
     unsafe extern "C" fn mock_link_program(_: GLuint) {}
-    unsafe extern "C" fn mock_pixel_store_i(_: GLenum, _: GLint) {}
+    unsafe extern "C" fn mock_pixel_store_i(pname: GLenum, param: GLint) {
+        if pname == GL_UNPACK_ALIGNMENT {
+            LAST_UNPACK_ALIGN.store(param.max(0) as usize, Ordering::SeqCst);
+        }
+    }
     unsafe extern "C" fn mock_read_pixels(
         _: GLint,
         _: GLint,
@@ -693,14 +745,19 @@ mod mock_gl {
         height: GLsizei,
         _: GLint,
         format: GLenum,
-        _: GLenum,
+        ty: GLenum,
         _: *const c_void,
     ) {
         TEX_IMAGE_CALLS.fetch_add(1, Ordering::SeqCst);
         LAST_TEX_INTERNAL_FMT.store(internalformat as usize, Ordering::SeqCst);
         LAST_TEX_FMT.store(format as usize, Ordering::SeqCst);
+        LAST_TEX_TYPE.store(ty as usize, Ordering::SeqCst);
         LAST_TEX_W.store(width.max(0) as usize, Ordering::SeqCst);
         LAST_TEX_H.store(height.max(0) as usize, Ordering::SeqCst);
+        let unit = ACTIVE_TEX_UNIT.load(Ordering::SeqCst) as usize;
+        if unit < BOUND_TEX_2D.len() {
+            LAST_UPLOAD_TEX_ID.store(BOUND_TEX_2D[unit].load(Ordering::SeqCst), Ordering::SeqCst);
+        }
     }
     unsafe extern "C" fn mock_tex_parameter_i(_: GLenum, _: GLenum, _: GLint) {}
     unsafe extern "C" fn mock_tex_sub_image_2d(
@@ -711,13 +768,18 @@ mod mock_gl {
         width: GLsizei,
         height: GLsizei,
         format: GLenum,
-        _: GLenum,
+        ty: GLenum,
         _: *const c_void,
     ) {
         TEX_SUB_IMAGE_CALLS.fetch_add(1, Ordering::SeqCst);
         LAST_TEX_FMT.store(format as usize, Ordering::SeqCst);
+        LAST_TEX_TYPE.store(ty as usize, Ordering::SeqCst);
         LAST_TEX_W.store(width.max(0) as usize, Ordering::SeqCst);
         LAST_TEX_H.store(height.max(0) as usize, Ordering::SeqCst);
+        let unit = ACTIVE_TEX_UNIT.load(Ordering::SeqCst) as usize;
+        if unit < BOUND_TEX_2D.len() {
+            LAST_UPLOAD_TEX_ID.store(BOUND_TEX_2D[unit].load(Ordering::SeqCst), Ordering::SeqCst);
+        }
     }
     unsafe extern "C" fn mock_uniform_1f(_: GLint, _: GLfloat) {}
     unsafe extern "C" fn mock_uniform_1i(_: GLint, _: GLint) {}
@@ -1140,9 +1202,13 @@ fn drive4_bgra_ext_upload_zero_swizzle_and_fallback() {
             GL_BGRA_EXT as usize
         );
 
-        // Second frame MUST use texSubImage2D with GL_BGRA_EXT (0 reallocations, 0 swizzle!)
+        // Second frame warms up the second ping-pong tex_reverse slot via texImage2D;
+        // third & fourth frames alternate both slots via pure texSubImage2D (0 reallocs, 0 swizzle!)
         renderer.upload_reverse_bgra_words(&bgra_frame);
-        assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(mock_gl::TEX_SUB_IMAGE_CALLS.load(Ordering::SeqCst), 0);
+        renderer.upload_reverse_bgra_words(&bgra_frame);
+        assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 2);
         assert_eq!(mock_gl::TEX_SUB_IMAGE_CALLS.load(Ordering::SeqCst), 1);
         assert_eq!(
             mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst),
@@ -1213,34 +1279,43 @@ fn drive4_vbo_ring_grows_lazily_on_dense_maps_burst_without_overflow() {
     let gl = mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000);
     let mut ring = StreamingVboRing::new(
         &gl,
-        INIT_RIBBON_VBO_VERTS,
+        INIT_PRIMARY_RIBBON_VBO_VERTS,
+        INIT_SECONDARY_RIBBON_VBO_VERTS,
         MAX_RIBBON_VERTS,
-        size_of::<RibbonVertex>(),
     );
 
-    // 1. 30 normal Home/Settings frames (<= 4000 verts split across 2 flushes) -> 0 glBufferData!
+    // 1. Warm up all 3 ring frames for 2 per-flush slots (primary + secondary), then verify
+    //    30 normal Home/Settings frames emit 0 glBufferData AND use DISTINCT VBOs per flush!
+    for _ in 0..VBO_RING_LEN {
+        ring.begin_frame();
+        let (vbo0, first0, take0) = ring.reserve_slice(&gl, 3_200, size_of::<RibbonVertex>());
+        let (vbo1, first1, take1) = ring.reserve_slice(&gl, 400, size_of::<RibbonVertex>());
+        assert_ne!(vbo0, vbo1, "per-flush VBO ring must never alias within one frame");
+        assert_eq!((first0, take0), (0, 3_200));
+        assert_eq!((first1, take1), (0, 400));
+    }
     mock_gl::reset_counters();
     for _ in 0..30 {
         ring.begin_frame();
         let (vbo0, first0, take0) = ring.reserve_slice(&gl, 3_200, size_of::<RibbonVertex>());
         let (vbo1, first1, take1) = ring.reserve_slice(&gl, 400, size_of::<RibbonVertex>());
-        assert_eq!(vbo0, vbo1);
+        assert_ne!(vbo0, vbo1);
         assert_eq!(first0, 0);
         assert_eq!(take0, 3_200);
-        assert_eq!(first1, 3_200);
+        assert_eq!(first1, 0);
         assert_eq!(take1, 400);
         assert_eq!(ring.frame_verts(), 3_600);
     }
     assert_eq!(mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst), 0);
 
-    // 2. Dense Maps burst (12,000 verts > 8,192 initial slot cap) across 3 frames:
+    // 2. Dense Maps burst (12,000 verts > 4,096 primary cap) across 3 frames:
     //    grows each of the 3 slots ONCE to 16,384, then stabilizes at 0 glBufferData forever!
     for _ in 0..VBO_RING_LEN {
         ring.begin_frame();
-        let (_, first0, take0) = ring.reserve_slice(&gl, 1_000, size_of::<RibbonVertex>());
+        let (vbo0, first0, take0) = ring.reserve_slice(&gl, 1_000, size_of::<RibbonVertex>());
+        let (vbo1, first1, take1) = ring.reserve_slice(&gl, 12_000, size_of::<RibbonVertex>());
+        assert_ne!(vbo0, vbo1);
         assert_eq!((first0, take0), (0, 1_000));
-        let (_, first1, take1) = ring.reserve_slice(&gl, 12_000, size_of::<RibbonVertex>());
-        // Growth orphans the prior BO and starts fresh at offset 0 while preserving total frame_verts!
         assert_eq!((first1, take1), (0, 12_000));
         assert_eq!(ring.frame_verts(), 13_000);
     }
@@ -1249,10 +1324,11 @@ fn drive4_vbo_ring_grows_lazily_on_dense_maps_burst_without_overflow() {
     mock_gl::reset_counters();
     for _ in 0..30 {
         ring.begin_frame();
-        let (_, first0, take0) = ring.reserve_slice(&gl, 1_000, size_of::<RibbonVertex>());
-        let (_, first1, take1) = ring.reserve_slice(&gl, 12_000, size_of::<RibbonVertex>());
+        let (vbo0, first0, take0) = ring.reserve_slice(&gl, 1_000, size_of::<RibbonVertex>());
+        let (vbo1, first1, take1) = ring.reserve_slice(&gl, 12_000, size_of::<RibbonVertex>());
+        assert_ne!(vbo0, vbo1);
         assert_eq!((first0, take0), (0, 1_000));
-        assert_eq!((first1, take1), (1_000, 12_000));
+        assert_eq!((first1, take1), (0, 12_000));
     }
     assert_eq!(
         mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst),
@@ -1260,7 +1336,239 @@ fn drive4_vbo_ring_grows_lazily_on_dense_maps_burst_without_overflow() {
         "after lazy growth to 16384 verts, dense Maps bursts must settle back to 0 glBufferData calls"
     );
 
+    // 3. Overflow safety: > MAX_FLUSHES_PER_FRAME flushes in one frame must never panic or corrupt.
+    ring.begin_frame();
+    for _ in 0..(MAX_FLUSHES_PER_FRAME + 2) {
+        let (vbo, first, take) = ring.reserve_slice(&gl, 64, size_of::<RibbonVertex>());
+        assert_ne!(vbo, 0);
+        assert_eq!((first, take), (0, 64));
+    }
+
     unsafe {
         ring.delete(&gl);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Drive #5: Zero Intra-Frame VBO Aliasing & tex_reverse [2] Ping-Pong (RED->GREEN)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn drive5_vbo_ring_never_aliases_same_vbo_across_flushes_in_one_frame() {
+    use std::sync::atomic::Ordering;
+
+    use crate::state::{KodoInput, Screen};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer init");
+    let mut engine = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // Wake cleanly to settled Home.
+    for _ in 0..90 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+
+    // Verify all 3 multi-flush screens (Home, CarPlayStandby, Settings):
+    // After 3-frame ring warmup, EVERY glBufferSubData within a single frame MUST target a
+    // distinct VBO handle (0 intra-frame BO aliasing -> 0 Mesa etnaviv valid_buffer_range
+    // mid-frame etna_flush() stalls!) AND emit 0 glBufferData calls!
+    for screen in [Screen::Home, Screen::CarPlayStandby, Screen::Settings] {
+        engine.handle_input(KodoInput::GoScreen(screen), now);
+        for _ in 0..45 {
+            now += dt as f64;
+            engine.step(dt, now);
+        }
+        // Warm up all 3 ring frames for this screen.
+        for _ in 0..4 {
+            renderer.render_frame(&engine, 0);
+        }
+        mock_gl::reset_counters();
+        for frame in 0..6 {
+            now += dt as f64;
+            engine.step(dt, now);
+            let _ = mock_gl::take_sub_data_log();
+            renderer.render_frame(&engine, 0);
+            let uploads = mock_gl::take_sub_data_log();
+            assert!(
+                uploads.len() >= 3,
+                "{screen:?} frame {frame}: expected >=3 multi-flush uploads (plane + top bar), got {}",
+                uploads.len()
+            );
+            for i in 0..uploads.len() {
+                for j in (i + 1)..uploads.len() {
+                    assert_ne!(
+                        uploads[i].0, uploads[j].0,
+                        "{screen:?} frame {frame}: intra-frame VBO aliasing detected! \
+                         flush #{i} and flush #{j} both called glBufferSubData on VBO {} \
+                         (causes +5-6 ms mid-frame etna_flush stall on Mesa 24.0.9 etnaviv!)",
+                        uploads[i].0
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst),
+            0,
+            "{screen:?}: steady-state multi-flush rendering must perform 0 glBufferData calls"
+        );
+    }
+}
+
+#[test]
+fn drive5_tex_reverse_ping_pongs_across_consecutive_uploads_and_draws() {
+    use std::sync::atomic::Ordering;
+
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer init");
+    let mut engine = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        now,
+    );
+    for _ in 0..12 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+
+    let bgra_frame = vec![0xFF22_4466u32; (SCREEN_W * SCREEN_H) as usize];
+    mock_gl::reset_counters();
+
+    // Frame 0 upload + draw
+    renderer.upload_reverse_bgra_words(&bgra_frame);
+    let up0 = mock_gl::LAST_UPLOAD_TEX_ID.load(Ordering::SeqCst);
+    assert_ne!(up0, 0);
+    renderer.render_frame(&engine, 0);
+    let drawn0 = mock_gl::bound_tex_2d(3); // uReverseTex is bound on GL_TEXTURE3
+    assert_eq!(drawn0, up0, "render_frame must sample the freshly uploaded Reverse texture");
+
+    // Frame 1 upload MUST target the INACTIVE ping-pong texture (never the BO GC2000 just sampled!)
+    renderer.upload_reverse_bgra_words(&bgra_frame);
+    let up1 = mock_gl::LAST_UPLOAD_TEX_ID.load(Ordering::SeqCst);
+    assert_ne!(up1, 0);
+    assert_ne!(
+        up1, drawn0,
+        "consecutive Reverse upload must ping-pong to inactive tex_reverse slot (not stall on GPU-busy VBO/tex {drawn0})"
+    );
+    renderer.render_frame(&engine, 0);
+    let drawn1 = mock_gl::bound_tex_2d(3);
+    assert_eq!(drawn1, up1);
+    assert_ne!(drawn1, drawn0);
+
+    // Frame 2 & 3 uploads reuse the two already-allocated 800x480 ping-pong slots via texSubImage2D!
+    let tex_imgs_after_warmup = mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst);
+    let sub_before = mock_gl::TEX_SUB_IMAGE_CALLS.load(Ordering::SeqCst);
+    renderer.upload_reverse_bgra_words(&bgra_frame);
+    let up2 = mock_gl::LAST_UPLOAD_TEX_ID.load(Ordering::SeqCst);
+    assert_eq!(up2, up0, "ping-pong must alternate back to slot 0");
+    renderer.upload_reverse_bgra_words(&bgra_frame);
+    let up3 = mock_gl::LAST_UPLOAD_TEX_ID.load(Ordering::SeqCst);
+    assert_eq!(up3, up1, "ping-pong must alternate back to slot 1");
+    assert_eq!(
+        mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst),
+        tex_imgs_after_warmup,
+        "steady-state ping-pong uploads must not reallocate textures via texImage2D"
+    );
+    assert_eq!(
+        mock_gl::TEX_SUB_IMAGE_CALLS.load(Ordering::SeqCst),
+        sub_before + 2
+    );
+
+    // FMVSS 111 safety: reset_reverse_to_black() MUST clear BOTH ping-pong slots to 1x1 black!
+    mock_gl::reset_counters();
+    renderer.reset_reverse_to_black();
+    assert_eq!(
+        mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst),
+        2,
+        "reset_reverse_to_black must reset BOTH ping-pong tex_reverse slots to 1x1 black"
+    );
+    assert_eq!(mock_gl::LAST_TEX_W.load(Ordering::SeqCst), 1);
+    assert_eq!(mock_gl::LAST_TEX_H.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn drive5_upload_reverse_rgb565_720x480_ping_pong_and_bounds() {
+    use std::sync::atomic::Ordering;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+
+    let rgb565_720 = vec![0x52AAu16; 720 * 480];
+    mock_gl::reset_counters();
+
+    // Invalid dimensions or short slices MUST be safe no-ops (0 GL calls).
+    renderer.upload_reverse_rgb565(0, 480, &rgb565_720);
+    renderer.upload_reverse_rgb565(720, 0, &rgb565_720);
+    renderer.upload_reverse_rgb565(4096, 480, &rgb565_720);
+    renderer.upload_reverse_rgb565(720, 480, &rgb565_720[..100]);
+    assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(mock_gl::TEX_SUB_IMAGE_CALLS.load(Ordering::SeqCst), 0);
+
+    // Frame 0 + Frame 1 warm both ping-pong slots to 720x480 GL_RGB / GL_UNSIGNED_SHORT_5_6_5.
+    renderer.upload_reverse_rgb565(720, 480, &rgb565_720);
+    let tex0 = mock_gl::LAST_UPLOAD_TEX_ID.load(Ordering::SeqCst);
+    assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(mock_gl::TEX_SUB_IMAGE_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        mock_gl::LAST_TEX_INTERNAL_FMT.load(Ordering::SeqCst),
+        GL_RGB as usize
+    );
+    assert_eq!(mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst), GL_RGB as usize);
+    assert_eq!(
+        mock_gl::LAST_TEX_TYPE.load(Ordering::SeqCst),
+        GL_UNSIGNED_SHORT_5_6_5 as usize
+    );
+    assert_eq!(mock_gl::LAST_TEX_W.load(Ordering::SeqCst), 720);
+    assert_eq!(mock_gl::LAST_TEX_H.load(Ordering::SeqCst), 480);
+    assert_eq!(mock_gl::LAST_UNPACK_ALIGN.load(Ordering::SeqCst), 2);
+
+    renderer.upload_reverse_rgb565(720, 480, &rgb565_720);
+    let tex1 = mock_gl::LAST_UPLOAD_TEX_ID.load(Ordering::SeqCst);
+    assert_ne!(tex0, tex1, "RGB565 uploads must ping-pong across both tex_reverse slots");
+    assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(mock_gl::TEX_SUB_IMAGE_CALLS.load(Ordering::SeqCst), 0);
+
+    // Frames 2 + 3 reuse both slots cleanly via texSubImage2D (0 reallocations).
+    renderer.upload_reverse_rgb565(720, 480, &rgb565_720);
+    assert_eq!(mock_gl::LAST_UPLOAD_TEX_ID.load(Ordering::SeqCst), tex0);
+    renderer.upload_reverse_rgb565(720, 480, &rgb565_720);
+    assert_eq!(mock_gl::LAST_UPLOAD_TEX_ID.load(Ordering::SeqCst), tex1);
+    assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(mock_gl::TEX_SUB_IMAGE_CALLS.load(Ordering::SeqCst), 2);
+
+    // Dimension change (e.g. 640x480) cleanly reallocates via texImage2D (never GL_INVALID_VALUE!).
+    let rgb565_640 = vec![0x1234u16; 640 * 480];
+    renderer.upload_reverse_rgb565(640, 480, &rgb565_640);
+    assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 3);
+    assert_eq!(mock_gl::LAST_TEX_W.load(Ordering::SeqCst), 640);
+    assert_eq!(mock_gl::LAST_TEX_H.load(Ordering::SeqCst), 480);
+
+    // Switching back to 32-bit BGRA restores GL_UNPACK_ALIGNMENT = 4 cleanly.
+    let bgra_800 = vec![0xFF00_88CCu32; (SCREEN_W * SCREEN_H) as usize];
+    renderer.upload_reverse_bgra_words(&bgra_800);
+    assert_eq!(mock_gl::LAST_UNPACK_ALIGN.load(Ordering::SeqCst), 4);
+    assert_eq!(mock_gl::LAST_TEX_W.load(Ordering::SeqCst), SCREEN_W as usize);
 }
