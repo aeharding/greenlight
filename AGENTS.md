@@ -13,12 +13,17 @@ Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs
 
 ## Non-Negotiable Safety & Architecture Invariants
 
-1. **Zero-Brick Hardware Locks:** `ecspi1` (NOR flash), `gpmi` (NAND), `usdhc3` (internal eMMC), and `ocotp` (eFuses) MUST remain `status = "disabled"` in `board/mazda-gen1/imx6q-mazda-cmu.dts` and locked off in `board/mazda-gen1/kernel.fragment`. Default runtime Linux builds and SD-card installs never write to internal CMU flash; pulling the SD card must always restore 100% factory stock. **SPI NOR (`mtd0..8`) and `ocotp` remain permanently off-limits.**
-   - **Gated Stage-1 Fast-Boot Tier (Opt-In Option A2 Only):** Any isolated, opt-in Stage-1 NAND fast-boot tooling (strictly outside default builds, runtime Linux DTS/Kconfig, and SD-card scripts) requires **4 mandatory fail-closed gates BEFORE any flash write**:
+1. **Zero-Brick Hardware Locks:** `ecspi1` (NOR flash), `gpmi` (NAND), `usdhc3` (internal eMMC), and `ocotp` (eFuses) MUST remain `status = "disabled"` in the default SD-only `board/mazda-gen1/imx6q-mazda-cmu.dts` and locked off in `board/mazda-gen1/kernel.fragment`. Default runtime Linux builds and SD-card installs never write to internal CMU flash; pulling the SD card must always restore 100% factory stock. **SPI NOR (`ecspi1` / `mtd0..8`), raw GPMI NAND (`gpmi`), and eFuses (`ocotp`) remain permanently off-limits across ALL builds and tiers.**
+   - **Gated Stage-1 Fast-Boot Tier (Opt-In Option A2 / Phase 2B Only):** Any isolated, opt-in Stage-1 NAND fast-boot tooling (strictly outside default SD-only builds and SD-card scripts) requires **4 mandatory fail-closed gates BEFORE any flash write**:
      1. Verified off-device factory backup (`mtd0..8` + `ffx00` SHA-256) **and a bench-proven external hardware recovery drill**;
      2. Proven Linux cold peripheral initialization without Stock 3.0.35 (LVDS/VIP/ADV7180/radio/audio), untouched Stock sectors, and verified 1-command revert;
      3. Independent `Reviewer` binary/offset/checksum audit (`0` P0/P1 findings);
      4. **Explicit per-flash human sign-off from the project owner** (never autonomous flashing; executed strictly by the `CMU Controller`).
+   - **Opt-In Phase 2B Fast-Boot eMMC `boot1` Persistence Exception (`--fastboot-emmc-boot1` ONLY, Issue #52):** Strictly opt-in Zero-SD Split-TOOB Fast-Boot builds (`board/mazda-gen1/imx6q-mazda-cmu-fastboot.dts` + `board/mazda-gen1/kernel-fastboot.fragment`, NEVER enabled in default SD-only builds) may enable internal eMMC (`&usdhc3`) **exclusively** with DT property `mazda,boot1-only-rw` AND the 3-layer kernel-enforced hard-RO guard (`board/mazda-gen1/patches/0010-mmc-block-mazda-boot1-only-rw.patch`, gated on `mazda,cmu-gen1` + `mazda,boot1-only-rw`):
+     1. **Un-bypassable partition RO:** `mmcblk0` user area (`p1`/`p2`), `mmcblk0boot0`, and GP partitions are locked hard-RO via `md->read_only = 1` + `set_disk_ro(disk, 1)`, rejecting sysfs `force_ro` clears (`-EROFS`), `BLKROSET` RW clears (`-EROFS`), and `O_RDWR` opens (`-EROFS`);
+     2. **Zero RPMB & zero raw MMC/EXT_CSD ioctls:** `mmc_blk_alloc_rpmb_part()` is skipped (zero `/dev/mmcblk0rpmb`), `MMC_IOC_CMD` / `MMC_IOC_MULTI_CMD` and `ro_lock_until_next_power_on` (`EXT_CSD[173]` `BOOT_WP`) fail closed with `-EPERM`, and `mmc_blk_shutdown()` restores `EXT_CSD[179]` `PARTITION_ACCESS = 0` before `kexec-stock`;
+     3. **Request-layer defense-in-depth:** write/discard/secure-erase/write-zeroes ops on any `md->read_only` partition are rejected in both `mmc_blk_mq_issue_rq()` and `mmc_blk_rw_rq_prep()`, exposing **only** `/dev/mmcblk0boot1` (dynamic `>= 512 KiB`, verified 100% unused `0x00` on factory silicon) writable.
+     - Permanent locks (`ecspi1`, `gpmi`, `ocotp`, all 13 Zero-Brick Kconfig locks) stay disabled identically in both profiles, enforced by `./scripts/check-safety-invariants.sh --strict` (SD-only) and `--strict --fastboot-emmc-boot1` (Phase 2B Fast-Boot).
 2. **FMVSS 111 Unconditional Reverse (`0 ms`):**
    - Rearview backup camera preemption always wins over every UI, compositor, and projection layer.
    - Never default live Reverse buffers/textures to synthetic or demo imagery (default black; keep demo fixtures explicitly opt-in for offline previews/tests).
@@ -52,8 +57,9 @@ Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs
 ## Build, Verification & Preview Quickstart
 
 ```bash
-# Safety & public-hygiene invariants (must pass 7/7 before merge/push)
+# Safety & public-hygiene invariants (must pass 11/11 on BOTH profiles before merge/push)
 ./scripts/check-safety-invariants.sh --strict
+./scripts/check-safety-invariants.sh --strict --fastboot-emmc-boot1
 
 # Host Rust toolchain (macOS)
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"

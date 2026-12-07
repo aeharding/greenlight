@@ -236,13 +236,38 @@ fi
 
 echo "=== GREENLIGHT OS OFFLINE INIT (Linux $(uname -r), slot=${GL_SLOT}, bench=${GL_BENCH}, telnet=${GL_TELNET}, verbose=${GL_VERBOSE}, tz=${TZ}) ==="
 
+# 0b. Opt-in Phase 2B Fast-Boot eMMC boot1 persistence restore (#52 / #54):
+#     Strictly no-op on default SD-only builds (where usdhc3 is disabled and /dev/mmcblk0boot1
+#     does not exist). When present, restores GLC1/GLB1 vault + GLM1 Mesa 24.0.9 shader cache
+#     in ~5-15 ms BEFORE greenlightd starts so Frame 1 gets warm shaders and zero SD wait!
+GL_VAULT_PRESTAGED=0
+if [ -b /dev/mmcblk0boot1 ] && restore_boot1_persistence /dev/mmcblk0boot1 /var/cache/mesa-shader-cache /run/greenlight/wifi-psk /run/greenlight/timezone; then
+    boot_stage "boot1_restored"
+    echo "GL_BOOT1_RESTORED_OK: dev=/dev/mmcblk0boot1"
+    if [ -z "$GL_TZ_CMDLINE" ] && [ -f /run/greenlight/timezone ] && [ ! -L /run/greenlight/timezone ] && [ -r /run/greenlight/timezone ]; then
+        boot1_tz=$(head -n 1 /run/greenlight/timezone 2>/dev/null | tr -d '\r\n ')
+        if validate_posix_tz "$boot1_tz" && [ "$boot1_tz" != "$TZ" ]; then
+            TZ="$boot1_tz"
+            export TZ
+            printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
+            echo "TZ_UPDATED_FROM_BOOT1: tz=$TZ"
+        fi
+    fi
+    if [ -s /run/greenlight/wifi-psk ] && [ -s /var/lib/greenlight/carplay/homekit.bin ] \
+        && find_expected_bt_adapter_mac /var/lib/bluetooth /dev/null >/dev/null 2>&1; then
+        GL_VAULT_PRESTAGED=1
+        : > /run/greenlight/persist-ready 2>/dev/null || true
+    fi
+fi
+
 # 1. Start REAL DRM/KMS + Renesas VIP greenlightd IMMEDIATELY at T=0 (zero storage delay!)
-"$INIT_DIR/supervise.sh" greenlightd /tmp/greenlightd.log 524288 -- /bin/greenlightd --cmu &
+#    Armed with real-car crash-loop auto-rescue lifeline (#52): 3 exits in 30 s -> kexec-stock
+#    into factory Mazda Connect whenever /lib/stock/ffx00-stock.bin is present (0-ns no-op on SD-only).
+"$INIT_DIR/supervise.sh" greenlightd /tmp/greenlightd.log 524288 --crash-rescue-stock /lib/stock/ffx00-stock.bin -- /bin/greenlightd --cmu &
 boot_stage "greenlightd_spawned"
 
 # 2. Unpack & scrub pre-staged Stage-1 RAM vault (0x37ff2000) if handed off by greenlight-boot (#41)
-GL_VAULT_PRESTAGED=0
-if [ -x /bin/greenlight-boot ] && [ -c /dev/mem ]; then
+if [ "$GL_VAULT_PRESTAGED" -eq 0 ] && [ -x /bin/greenlight-boot ] && [ -c /dev/mem ]; then
     vault_out=$(/bin/greenlight-boot vault-unpack --phys 0x37ff2000 --scrub 2>/tmp/vault-unpack.log || true)
     case "$vault_out" in
         *VAULT_UNPACKED*) GL_VAULT_PRESTAGED=1 ;;
@@ -447,11 +472,19 @@ HEOF
 
 # 5. Background Storage, Persistent Data, Secondary Sysroot, Camera, Settle & Opt-In Bench
 (
-    # 5a. Discover removable SD partitions (50 ms poll, max 5 s)
+    # 5a. Discover removable SD/USB partitions (50 ms poll, max 5 s)
+    #     Also check headless USB escape hatch as soon as any FAT32 USB key enumerates
+    #     when /lib/stock/ffx00-stock.bin is present, without cutting short SD discovery
+    #     for ordinary USB music sticks!
     sd_ready=0
+    usb_escape_checked=0
     i=0
     while [ "$i" -lt 100 ]; do
         discover_storage_partitions /dev
+        if [ "$usb_escape_checked" -eq 0 ] && [ -n "$GL_USB_MEDIA_DEV" ] && [ -f /lib/stock/ffx00-stock.bin ]; then
+            usb_escape_checked=1
+            scan_usb_boot_stock_escape /dev /mnt/usb /lib/stock/ffx00-stock.bin /bin/greenlight-boot || true
+        fi
         if [ -n "$GL_DATA_DEV" ] || [ -n "$GL_SYS_A_DEV" ] || [ -n "$GL_SYS_B_DEV" ] || [ -n "$GL_BOOT_DEV" ]; then
             sd_ready=1
             break
@@ -462,8 +495,11 @@ HEOF
 
     if [ "$sd_ready" -eq 1 ]; then
         echo "SD_DISCOVERED: boot=${GL_BOOT_DEV:-none} sys_a=${GL_SYS_A_DEV:-none} sys_b=${GL_SYS_B_DEV:-none} data=${GL_DATA_DEV:-none} usb_media=${GL_USB_MEDIA_DEV:-none}"
+        if [ "$usb_escape_checked" -eq 0 ] && [ -f /lib/stock/ffx00-stock.bin ]; then
+            scan_usb_boot_stock_escape /dev /mnt/usb /lib/stock/ffx00-stock.bin /bin/greenlight-boot || true
+        fi
     else
-        echo "SD_DISCOVERED: none (elapsed 5s)"
+        echo "SD_DISCOVERED: none (elapsed 5s, usb_media=${GL_USB_MEDIA_DEV:-none})"
     fi
 
     # 5a-2. Direct-IBC fast vault restore (#46): when Stage-1 RAM vault (0x37ff2000) was absent,

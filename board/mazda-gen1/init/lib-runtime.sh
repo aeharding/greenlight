@@ -938,3 +938,123 @@ hydrate_mesa_shader_cache() {
     [ -n "$h_dst" ] || return 0
     ( _copy_tree_regular_files "$h_src" "$h_dst" 4 )
 }
+
+# Opt-in Phase 2B Fast-Boot eMMC boot1 persistence restore (Issues #52, #54):
+# Invokes greenlight-persist in strict read-only restore mode against /dev/mmcblk0boot1
+# (GLC1/GLB1/GLM1 layout) at T~0.15 s so Frame 1 gets warm Mesa shaders and T=0 wireless
+# bring-up gets PSK/BlueZ/CarPlay/TZ with zero SD card wait.
+# Fail-closed: rejects any non-boot1 block device path (mmcblk0, mmcblk0p*, mmcblk0boot0,
+# mmcblk0rpmb, mtd*, ffx*) and is a 0-ns no-op on SD-only builds where boot1 does not exist.
+# Usage: restore_boot1_persistence [boot1_dev] [shader_dir] [wifi_psk_out] [timezone_out] [persist_bin]
+restore_boot1_persistence() {
+    b1_dev="${1:-/dev/mmcblk0boot1}"
+    b1_shader_dir="${2:-/var/cache/mesa-shader-cache}"
+    b1_psk_out="${3:-/run/greenlight/wifi-psk}"
+    b1_tz_out="${4:-/run/greenlight/timezone}"
+    b1_bin="${5:-}"
+    b1_flag="--boot1"
+
+    case "$b1_dev" in
+        /dev/mmcblk0boot1)
+            [ -b "$b1_dev" ] && [ ! -L "$b1_dev" ] || return 1
+            ;;
+        *)
+            # Allow regular test image files strictly when basename matches mmcblk0boot1*
+            # and NEVER permit mmcblk0, mmcblk0p*, mmcblk0boot0, mmcblk0rpmb, mtd*, or ffx*.
+            b1_base=$(basename "$b1_dev")
+            case "$b1_base" in
+                mmcblk0boot1|mmcblk0boot1.*)
+                    [ -f "$b1_dev" ] && [ ! -L "$b1_dev" ] || return 1
+                    b1_flag="--boot1-image"
+                    ;;
+                *)
+                    return 1
+                    ;;
+            esac
+            ;;
+    esac
+
+    if [ -z "$b1_bin" ]; then
+        for cand_bin in /usr/bin/greenlight-persist /bin/greenlight-persist; do
+            if [ -x "$cand_bin" ]; then
+                b1_bin="$cand_bin"
+                break
+            fi
+        done
+    fi
+    [ -n "$b1_bin" ] && [ -x "$b1_bin" ] || return 1
+
+    b1_out=$("$b1_bin" restore "$b1_flag" "$b1_dev" --shader-dir "$b1_shader_dir" --wifi-psk-out "$b1_psk_out" --timezone-out "$b1_tz_out" 2>"${TMPDIR:-/tmp}/boot1-restore.log" || true)
+    case "$b1_out" in
+        *BOOT1_RESTORE_OK*|*RESTORE_OK*|*BOOT1_RESTORED*)
+            printf '%s\n' "$b1_out"
+            return 0
+            ;;
+    esac
+    if [ -s "$b1_psk_out" ] && [ ! -L "$b1_psk_out" ]; then
+        return 0
+    fi
+    return 1
+}
+
+# Real-car headless USB escape-hatch lifeline (#52):
+# Inspects a mounted read-only directory (or scans removable FAT32 /dev/sd* partitions
+# mounted strictly RO `nosuid,nodev,noexec`, NEVER touching internal mmcblk*/mtd*!) for a
+# regular non-symlink `boot-stock` or `greenlight-boot-stock` trigger file at root.
+# When found and the Split-TOOB Stock image exists, invokes `greenlight-boot kexec-stock`.
+# Strictly 0-ns no-op when stock_img is absent (e.g. default SD-only builds).
+# Usage: check_usb_dir_boot_stock <mounted_dir> [stock_img] [boot_bin] [source_label]
+check_usb_dir_boot_stock() {
+    u_dir="$1"
+    u_stock="${2:-/lib/stock/ffx00-stock.bin}"
+    u_boot="${3:-${GL_BOOT_BIN:-/bin/greenlight-boot}}"
+    u_label="${4:-$u_dir}"
+
+    [ -d "$u_dir" ] && [ ! -L "$u_dir" ] || return 1
+    [ -f "$u_stock" ] && [ ! -L "$u_stock" ] || return 1
+    [ -x "$u_boot" ] || return 1
+
+    for u_trig in boot-stock greenlight-boot-stock; do
+        u_path="${u_dir}/${u_trig}"
+        if [ -f "$u_path" ] && [ ! -L "$u_path" ]; then
+            echo "USB_ESCAPE_HATCH_TRIGGERED: src=${u_label} trigger=${u_trig} img=${u_stock} -> kexec-stock"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Scan removable FAT32 /dev/sd* partitions strictly RO (nosuid,nodev,noexec) for headless
+# `boot-stock` / `greenlight-boot-stock` escape hatch and invoke `kexec-stock` if triggered.
+# Usage: scan_usb_boot_stock_escape [dev_dir] [mount_dir] [stock_img] [boot_bin]
+scan_usb_boot_stock_escape() {
+    e_dev_dir="${1:-/dev}"
+    e_mnt="${2:-/mnt/usb}"
+    e_stock="${3:-/lib/stock/ffx00-stock.bin}"
+    e_boot="${4:-${GL_BOOT_BIN:-/bin/greenlight-boot}}"
+
+    [ -f "$e_stock" ] && [ ! -L "$e_stock" ] || return 1
+    [ -x "$e_boot" ] || return 1
+    mkdir -p "$e_mnt" 2>/dev/null || return 1
+
+    for e_dev in "$e_dev_dir"/sd[a-z][0-9]* "$e_dev_dir"/sd[a-z]; do
+        [ -b "$e_dev" ] || continue
+        disk_name_of_part "$e_dev" >/dev/null 2>&1 || continue
+        case "$(basename "$e_dev")" in
+            sd[a-z]) [ -e "${e_dev}1" ] && continue ;;
+        esac
+        read_fat_label "$e_dev" >/dev/null 2>&1 || continue
+        if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$e_dev" "$e_mnt" 2>/dev/null; then
+            e_hit=0
+            if check_usb_dir_boot_stock "$e_mnt" "$e_stock" "$e_boot" "$e_dev"; then
+                e_hit=1
+            fi
+            umount "$e_mnt" 2>/dev/null || umount -l "$e_mnt" 2>/dev/null || true
+            if [ "$e_hit" -eq 1 ]; then
+                "$e_boot" kexec-stock --ffx00-image "$e_stock" 2>/tmp/usb-escape-kexec.log || true
+                return 0
+            fi
+        fi
+    done
+    return 1
+}

@@ -32,6 +32,7 @@ GREENLIGHT_KEXEC_DIR="${GREENLIGHT_KEXEC_DIR:-${KEXEC_DIR:-$REPO_DIR/work/kexec}
 GREENLIGHT_OUT_DIR="${GREENLIGHT_OUT_DIR:-${OUT_DIR:-$REPO_DIR/dist}}"
 GREENLIGHT_BLOBS_DIR="${GREENLIGHT_BLOBS_DIR:-}"
 GREENLIGHT_BOOT_BIN="${GREENLIGHT_BOOT_BIN:-}"
+GREENLIGHT_OPTION_A2_BIN="${GREENLIGHT_OPTION_A2_BIN:-}"
 GREENLIGHT_CARPLAY_RX_BIN="${GREENLIGHT_CARPLAY_RX_BIN:-}"
 GREENLIGHT_BENCH_MODE="${GREENLIGHT_BENCH_MODE:-0}"
 GREENLIGHT_BENCH_ETH0_IP="${GREENLIGHT_BENCH_ETH0_IP:-}"
@@ -45,6 +46,8 @@ GREENLIGHT_INITRAMFS_COMPRESS="${GREENLIGHT_INITRAMFS_COMPRESS:-none}"
 GREENLIGHT_KEXEC_MAX_BYTES="${GREENLIGHT_KEXEC_MAX_BYTES:-12435456}"
 GREENLIGHT_SYSROOT_PROFILE="${GREENLIGHT_SYSROOT_PROFILE:-bookworm}"
 GREENLIGHT_STAGE_POSTDRIVE_STA="${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}"
+GREENLIGHT_FASTBOOT_PROFILE="${GREENLIGHT_FASTBOOT_PROFILE:-0}"
+GREENLIGHT_KERNEL_COMP="${GREENLIGHT_KERNEL_COMP:-lz4}"
 INCLUDE_ETNAVIV="${INCLUDE_ETNAVIV:-1}"
 ETNAVIV_OVERLAY_DIR="${ETNAVIV_OVERLAY_DIR:-}"
 INCLUDE_SLIM_RADIO="${INCLUDE_SLIM_RADIO:-1}"
@@ -86,14 +89,38 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --with-postdrive-sta) GREENLIGHT_STAGE_POSTDRIVE_STA=1 ;;
+    --fastboot-emmc-boot1) GREENLIGHT_FASTBOOT_PROFILE=1 ;;
+    --option-a2-bin)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "Error: --option-a2-bin requires a file path" >&2
+        exit 2
+      fi
+      GREENLIGHT_OPTION_A2_BIN="$2"
+      shift
+      ;;
+    --kernel-comp)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "Error: --kernel-comp requires 'lz4' or 'gzip'" >&2
+        exit 2
+      fi
+      GREENLIGHT_KERNEL_COMP="$2"
+      shift
+      ;;
     -h|--help)
       cat <<EOF
-Usage: $(basename "$0") [--check-deps] [--bench] [--sysroot-profile bookworm|trixie] [--with-postdrive-sta] [--carplay-rx-bin <PATH>] [--boot-cmdline-extra <STR>]
+Usage: $(basename "$0") [--check-deps] [--bench] [--fastboot-emmc-boot1] [--kernel-comp lz4|gzip] [--sysroot-profile bookworm|trixie] [--with-postdrive-sta] [--carplay-rx-bin <PATH>] [--boot-cmdline-extra <STR>]
 
 Options:
   --check-deps                 Verify all required Docker images, volumes, and host blobs without building.
   --bench                      Opt-in lab/bench build: appends 'greenlight.bench=1 greenlight.telnet=1' to
                                built DTB /chosen/bootargs (NEVER set in default production builds!).
+  --fastboot-emmc-boot1        Opt-in Phase 2B Split-TOOB Fast-Boot build (Issue #52): builds kernel-only
+                               type=0 zImage + imx6q-mazda-cmu-fastboot.dtb (usdhc3 guarded by kernel-hard-RO
+                               mazda,boot1-only-rw) + external type=1 Zstd initrd (.cpio.zst). Default SD-only
+                               builds NEVER enable usdhc3 or CONFIG_ARM_ATAG_DTB_COMPAT.
+  --option-a2-bin <PATH>       Optional prebuilt static ARMv7 musl option-a2-ffx00 binary staged into
+                               /bin/option-a2-ffx00 for --fastboot-emmc-boot1 (else auto-built from tools/option-a2-ffx00).
+  --kernel-comp <COMP>         Kernel piggy compressor: 'lz4' (default) or 'gzip' (Split-TOOB comparison).
   --sysroot-profile <PROFILE>  Userspace sysroot & Mesa profile: 'bookworm' (default, v1.0 baseline:
                                Debian 12 + Mesa 22.3.6) or 'trixie' (opt-in Post-1.0 evergreen:
                                Debian 13 armhf + lean Mesa 26.x/25.x direct-Gallium; Issue #34).
@@ -170,6 +197,8 @@ check_deps() {
   echo "  GREENLIGHT_INITRAMFS_COMPRESS = $GREENLIGHT_INITRAMFS_COMPRESS"
   echo "  GREENLIGHT_KEXEC_MAX_BYTES    = $GREENLIGHT_KEXEC_MAX_BYTES"
   echo "  GREENLIGHT_BENCH_MODE         = $GREENLIGHT_BENCH_MODE"
+  echo "  GREENLIGHT_FASTBOOT_PROFILE   = $GREENLIGHT_FASTBOOT_PROFILE"
+  echo "  GREENLIGHT_KERNEL_COMP        = $GREENLIGHT_KERNEL_COMP"
   echo "  GREENLIGHT_SYSROOT_PROFILE    = $GREENLIGHT_SYSROOT_PROFILE"
   echo "  GREENLIGHT_BOOT_BIN           = ${GREENLIGHT_BOOT_BIN:-<build from source>}"
   echo "  GREENLIGHT_CARPLAY_RX_BIN     = ${GREENLIGHT_CARPLAY_RX_BIN:-<optional; auto-probe BLOBS_DIR/OUT_DIR>}"
@@ -189,6 +218,24 @@ check_deps() {
     0|1) ;;
     *) report_miss "GREENLIGHT_BENCH_MODE=$GREENLIGHT_BENCH_MODE (expected 0 or 1)" ;;
   esac
+  case "$GREENLIGHT_FASTBOOT_PROFILE" in
+    0|1) ;;
+    *) report_miss "GREENLIGHT_FASTBOOT_PROFILE=$GREENLIGHT_FASTBOOT_PROFILE (expected 0 or 1)" ;;
+  esac
+  case "$GREENLIGHT_KERNEL_COMP" in
+    lz4|gzip) ;;
+    *) report_miss "GREENLIGHT_KERNEL_COMP=$GREENLIGHT_KERNEL_COMP (expected lz4 or gzip)" ;;
+  esac
+  if [ "$GREENLIGHT_FASTBOOT_PROFILE" = "0" ] && [ "$GREENLIGHT_KERNEL_COMP" != "lz4" ]; then
+    report_miss "GREENLIGHT_KERNEL_COMP=$GREENLIGHT_KERNEL_COMP requires --fastboot-emmc-boot1 (default SD-only uses lz4)"
+  fi
+  if [ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ]; then
+    if command -v zstd >/dev/null 2>&1; then
+      report_ok "host zstd CLI: $(command -v zstd)"
+    else
+      report_miss "host zstd CLI (required for --fastboot-emmc-boot1 Split-TOOB .cpio.zst compression)"
+    fi
+  fi
   if [ -n "$GREENLIGHT_CMDLINE_EXTRA" ]; then
     case "$GREENLIGHT_CMDLINE_EXTRA" in
       *[!A-Za-z0-9._=:,/+\ -]*)
@@ -221,6 +268,13 @@ check_deps() {
       fi
     else
       report_miss "greenlight-boot: $GREENLIGHT_BOOT_BIN (must be an existing regular file)"
+    fi
+  fi
+  if [ -n "$GREENLIGHT_OPTION_A2_BIN" ]; then
+    if [ -f "$GREENLIGHT_OPTION_A2_BIN" ] && [ ! -L "$GREENLIGHT_OPTION_A2_BIN" ]; then
+      report_ok "option-a2-ffx00: $GREENLIGHT_OPTION_A2_BIN"
+    else
+      report_miss "option-a2-ffx00: $GREENLIGHT_OPTION_A2_BIN (must be an existing regular file)"
     fi
   fi
   if [ -n "$GREENLIGHT_CARPLAY_RX_BIN" ]; then
@@ -278,6 +332,8 @@ check_deps() {
     "board/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch" \
     "board/mazda-gen1/patches/0006-arm-compressed-inplace-0x38000000.patch" \
     "board/mazda-gen1/patches/0008-bluetooth-hci-ll-fast-baud-fw-download.patch" \
+    "board/mazda-gen1/patches/0009-arm-compressed-reloc-ibc-initrd-0x1c000000.patch" \
+    "board/mazda-gen1/patches/0010-mmc-block-mazda-boot1-only-rw.patch" \
     "board/mazda-gen1/init/init" \
     "board/mazda-gen1/init/lib-runtime.sh" \
     "board/mazda-gen1/init/supervise.sh" \
@@ -288,6 +344,18 @@ check_deps() {
       report_miss "board: $REPO_DIR/$rel"
     fi
   done
+
+  if [ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ]; then
+    for rel in \
+      "board/mazda-gen1/imx6q-mazda-cmu-fastboot.dts" \
+      "board/mazda-gen1/kernel-fastboot.fragment"; do
+      if [ -f "$REPO_DIR/$rel" ]; then
+        report_ok "fastboot: $rel"
+      else
+        report_miss "fastboot: $REPO_DIR/$rel"
+      fi
+    done
+  fi
 
   echo "-- Host sysroot & firmware (GREENLIGHT_SYSROOT_DIR) --"
   if [ "$GREENLIGHT_SYSROOT_PROFILE" = "trixie" ]; then
@@ -403,6 +471,18 @@ if [ -n "$GREENLIGHT_BOOT_BIN" ]; then
   echo "Staged prebuilt greenlight-boot binary: $GREENLIGHT_BOOT_BIN"
 fi
 
+# Stage optional prebuilt static ARMv7 musl option-a2-ffx00 (for --fastboot-emmc-boot1 zero-USB uninstall)
+GREENLIGHT_OPTION_A2_PREBUILT=0
+if [ -n "$GREENLIGHT_OPTION_A2_BIN" ]; then
+  dst_a2="$GREENLIGHT_OUT_DIR/option-a2-ffx00"
+  if ! [ "$GREENLIGHT_OPTION_A2_BIN" -ef "$dst_a2" ]; then
+    cp -f "$GREENLIGHT_OPTION_A2_BIN" "$dst_a2"
+  fi
+  chmod 755 "$dst_a2"
+  GREENLIGHT_OPTION_A2_PREBUILT=1
+  echo "Staged prebuilt option-a2-ffx00 binary: $GREENLIGHT_OPTION_A2_BIN"
+fi
+
 # Stage optional external out-of-repo CarPlay receiver binary (never committed to git)
 RESOLVED_CARPLAY_RX=""
 if [ -n "$GREENLIGHT_CARPLAY_RX_BIN" ]; then
@@ -464,8 +544,10 @@ docker run --rm \
   -v "$GREENLIGHT_CARGO_REG_VOL:/usr/local/cargo/registry" \
   -v "$GREENLIGHT_CARGO_GIT_VOL:/usr/local/cargo/git" \
   -e GREENLIGHT_STAGE_POSTDRIVE_STA="$GREENLIGHT_STAGE_POSTDRIVE_STA" \
+  -e GREENLIGHT_FASTBOOT_PROFILE="$GREENLIGHT_FASTBOOT_PROFILE" \
   -e GREENLIGHT_ENABLE_OPENH264="$GREENLIGHT_ENABLE_OPENH264" \
   -e GREENLIGHT_BOOT_PREBUILT="$GREENLIGHT_BOOT_PREBUILT" \
+  -e GREENLIGHT_OPTION_A2_PREBUILT="$GREENLIGHT_OPTION_A2_PREBUILT" \
   -w /work \
   "$GREENLIGHT_RUST_IMAGE" bash -c '
 set -euo pipefail
@@ -491,6 +573,19 @@ else
   echo "[WARN] armv7-unknown-linux-musleabihf unavailable; building dynamic glibc greenlight-boot (pass GREENLIGHT_BOOT_BIN=<musl-bin> for Stock 3.0.35 carrier!)" >&2
   cargo build --release --target armv7-unknown-linux-gnueabihf -p greenlight-boot
   cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-boot /preview/greenlight-boot
+fi
+if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
+  if [ "${GREENLIGHT_OPTION_A2_PREBUILT:-0}" = "1" ]; then
+    echo "Using explicitly staged prebuilt /preview/option-a2-ffx00 (skipping source rebuild)"
+  elif [ -f tools/option-a2-ffx00/Cargo.toml ]; then
+    if rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
+      cargo build --release --manifest-path tools/option-a2-ffx00/Cargo.toml --target armv7-unknown-linux-musleabihf
+      cp -f tools/option-a2-ffx00/target/armv7-unknown-linux-musleabihf/release/option-a2-ffx00 /preview/option-a2-ffx00
+    else
+      cargo build --release --manifest-path tools/option-a2-ffx00/Cargo.toml --target armv7-unknown-linux-gnueabihf
+      cp -f tools/option-a2-ffx00/target/armv7-unknown-linux-gnueabihf/release/option-a2-ffx00 /preview/option-a2-ffx00
+    fi
+  fi
 fi
 
 rm -f /preview/greenlight-h264-shm
@@ -533,6 +628,8 @@ docker run --rm \
   -e GREENLIGHT_INITRAMFS_COMPRESS="$GREENLIGHT_INITRAMFS_COMPRESS" \
   -e GREENLIGHT_KEXEC_MAX_BYTES="$GREENLIGHT_KEXEC_MAX_BYTES" \
   -e GREENLIGHT_BENCH_MODE="$GREENLIGHT_BENCH_MODE" \
+  -e GREENLIGHT_FASTBOOT_PROFILE="$GREENLIGHT_FASTBOOT_PROFILE" \
+  -e GREENLIGHT_KERNEL_COMP="$GREENLIGHT_KERNEL_COMP" \
   -e GREENLIGHT_BENCH_ETH0_IP="$GREENLIGHT_BENCH_ETH0_IP" \
   -e GREENLIGHT_BENCH_ETH0_GW="$GREENLIGHT_BENCH_ETH0_GW" \
   -e GREENLIGHT_CMDLINE_EXTRA="$GREENLIGHT_CMDLINE_EXTRA" \
@@ -1042,7 +1139,7 @@ rm -f /preview/greenlight-overlay.cpio.gz
 # --- B. Single-stage RAM-resident initramfs (ZERO /dev/sda2 wait for display, VPU, Wi-Fi AP, BT, Audio & CarPlay!) ---
 STAGE=/tmp/initramfs-stage
 rm -rf "$STAGE"
-mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share/greenlight/assets,etc/dbus-1,etc/greenlight/init,lib/arm-linux-gnueabihf,usr/lib/arm-linux-gnueabihf,run/dbus,var/run/hostapd,var/lib/bluetooth,var/lib/greenlight/carplay,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/sys,mnt/data,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
+mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share/greenlight/assets,etc/dbus-1,etc/greenlight/init,lib/arm-linux-gnueabihf,lib/stock,usr/lib/arm-linux-gnueabihf,run/dbus,var/run/hostapd,var/lib/bluetooth,var/lib/greenlight/carplay,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/sys,mnt/data,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
 ln -sf /run/dbus "$STAGE/var/run/dbus"
 
 mkdir -p /tmp/base-ir
@@ -1123,6 +1220,17 @@ ln -sf /usr/libexec/bluetooth/bluetoothd "$STAGE/usr/sbin/bluetoothd"
 if [ -f "$OVL/usr/bin/greenlight-carplay-rx" ]; then
   cp -f "$OVL/usr/bin/greenlight-carplay-rx" "$STAGE/usr/bin/greenlight-carplay-rx"
   chmod 755 "$STAGE/usr/bin/greenlight-carplay-rx"
+fi
+# In Zero-SD Phase 2B Fast-Boot mode (no GL_SYS_A SD partition), embed greenlight-persist & option-a2-ffx00 in type=1 initrd!
+if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
+  if [ -f "$OVL/usr/bin/greenlight-persist" ]; then
+    cp -f "$OVL/usr/bin/greenlight-persist" "$STAGE/usr/bin/greenlight-persist"
+    chmod 755 "$STAGE/usr/bin/greenlight-persist"
+  fi
+  if [ -f /preview/option-a2-ffx00 ]; then
+    cp -f /preview/option-a2-ffx00 "$STAGE/bin/option-a2-ffx00"
+    chmod 755 "$STAGE/bin/option-a2-ffx00"
+  fi
 fi
 
 # Required T=0 configs & assets (D-Bus system.conf + bluetooth.conf, ALSA cards, Mazda OEM icons)
@@ -1445,8 +1553,19 @@ chmod 644 "$STAGE/etc/greenlight/atod-calibration.json"
 mknod -m 600 "$STAGE/dev/console" c 5 1 2>/dev/null || true
 mknod -m 666 "$STAGE/dev/null" c 1 3 2>/dev/null || true
 
-rm -f "/preview/initramfs-${IMAGE_TAG}.cpio" "/preview/initramfs-${IMAGE_TAG}.cpio.gz" "/preview/initramfs-${IMAGE_TAG}.cpio.xz" "/tmp/initramfs-${IMAGE_TAG}.cpio"
-if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "none" ]; then
+rm -f "/preview/initramfs-${IMAGE_TAG}.cpio" "/preview/initramfs-${IMAGE_TAG}.cpio.gz" "/preview/initramfs-${IMAGE_TAG}.cpio.xz" "/preview/initramfs-${IMAGE_TAG}-fastboot.cpio" "/preview/initramfs-${IMAGE_TAG}-fastboot.cpio.zst" "/tmp/initramfs-${IMAGE_TAG}.cpio"
+if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
+  # Phase 2B Split-TOOB: kernel-only type=0 zImage (CONFIG_INITRAMFS_SOURCE="") + external type=1 Zstd initrd!
+  INITRAMFS_KERNEL_SRC=""
+  INITRAMFS_RAW_OUT="/preview/initramfs-${IMAGE_TAG}-fastboot.cpio"
+  INITRAMFS_OUT="$INITRAMFS_RAW_OUT"
+  (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null > "$INITRAMFS_RAW_OUT")
+  if command -v zstd >/dev/null 2>&1; then
+    zstd -19 -f -q "$INITRAMFS_RAW_OUT" -o "/preview/initramfs-${IMAGE_TAG}-fastboot.cpio.zst"
+    rm -f "$INITRAMFS_RAW_OUT"
+    INITRAMFS_OUT="/preview/initramfs-${IMAGE_TAG}-fastboot.cpio.zst"
+  fi
+elif [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "none" ]; then
   # Single-pass LZ4: embed raw uncompressed .cpio into CONFIG_INITRAMFS_SOURCE so CONFIG_KERNEL_LZ4=y
   # compresses ONCE, while emitting gzipped initramfs-*.cpio.gz (~18 MiB) for 63 MiB CMUBOOT (#41 P1-2)!
   INITRAMFS_KERNEL_SRC="/tmp/initramfs-${IMAGE_TAG}.cpio"
@@ -1573,16 +1692,21 @@ if unstripped:
 print(f"GL_SYS_A rootfs-a hygiene PASS (pruned_initramfs_bins={pruned_bins}, pruned_links={pruned_links}, stripped_elfs={stripped}, saved={saved // 1024} KiB, 0 unstripped ELFs)")
 ROOTFS_HYGIENE_PYEOF
 
-# --- C. Build Linux 7.3.7 LZ4 zImage + DTB + RAM-only oc_kexec module ---
+# --- C. Build Linux 7.3.7 zImage + DTB + RAM-only oc_kexec module ---
 cp -f /gl/board/mazda-gen1/imx6q-mazda-cmu.dts /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts
+if [ -f /gl/board/mazda-gen1/imx6q-mazda-cmu-fastboot.dts ]; then
+  cp -f /gl/board/mazda-gen1/imx6q-mazda-cmu-fastboot.dts /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu-fastboot.dts
+fi
 cd /build/linux
 
-# Idempotently apply fast-boot, zero-copy kexec, & TI serdev BT patches (0005, 0006, 0008) and fail-closed verify!
+# Idempotently apply fast-boot, zero-copy kexec, serdev BT, Split-TOOB reloc, & hard-RO eMMC patches (0005..0010) and fail-closed verify!
 # Note: GNU patch requires `-R -f` (--force) so unpatched trees return non-zero instead of prompting/flipping.
 for kpatch in \
   /gl/board/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch \
   /gl/board/mazda-gen1/patches/0006-arm-compressed-inplace-0x38000000.patch \
-  /gl/board/mazda-gen1/patches/0008-bluetooth-hci-ll-fast-baud-fw-download.patch; do
+  /gl/board/mazda-gen1/patches/0008-bluetooth-hci-ll-fast-baud-fw-download.patch \
+  /gl/board/mazda-gen1/patches/0009-arm-compressed-reloc-ibc-initrd-0x1c000000.patch \
+  /gl/board/mazda-gen1/patches/0010-mmc-block-mazda-boot1-only-rw.patch; do
   if patch -p1 -R -f --fuzz=0 --dry-run --silent < "$kpatch" >/dev/null 2>&1; then
     echo "Kernel patch already applied: $(basename "$kpatch")"
   else
@@ -1594,8 +1718,16 @@ grep -Fq "usleep_range(5000, 10000);" drivers/net/wireless/ti/wl12xx/main.c || {
 grep -Fq "#define WL1271_POWER_ON_SLEEP 80" drivers/net/wireless/ti/wlcore/wlcore_i.h || { echo "PATCH_GATE_VIOLATION: 0005 wlcore_i.h marker missing!" >&2; exit 1; }
 grep -Eq "cmp[[:space:]]+r0,[[:space:]]*#0x38000000" arch/arm/boot/compressed/head.S || { echo "PATCH_GATE_VIOLATION: 0006 head.S 0x38000000 marker missing!" >&2; exit 1; }
 grep -Fq "ll_write_bdaddr_raw" drivers/bluetooth/hci_ll.c || { echo "PATCH_GATE_VIOLATION: 0008 hci_ll.c fast-baud/bdaddr marker missing!" >&2; exit 1; }
+grep -Fq "#0x1C000000" arch/arm/boot/compressed/head.S || { echo "PATCH_GATE_VIOLATION: 0009 head.S 0x1C000000 initrd reloc marker missing!" >&2; exit 1; }
+grep -Fq "mmc_blk_mazda_boot1_only_rw" drivers/mmc/core/block.c || { echo "PATCH_GATE_VIOLATION: 0010 block.c mazda,boot1-only-rw guard missing!" >&2; exit 1; }
 
 # Preserve any existing .config so a failed Kconfig gate never leaves a polluted .config behind.
+# Reset to clean imx_v6_v7_defconfig whenever switching between sd-only and fastboot profiles so
+# dead-Kconfig trims or Split-TOOB options NEVER leak across profiles!
+KFRAG_HASH=$(sha256sum /gl/board/mazda-gen1/kernel.fragment $([ -f /gl/board/mazda-gen1/kernel-fastboot.fragment ] && echo /gl/board/mazda-gen1/kernel-fastboot.fragment) | sha256sum | cut -d" " -f1)
+CUR_KPROFILE="sd-only:${GREENLIGHT_KERNEL_COMP:-lz4}:${KFRAG_HASH}"
+[ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ] && CUR_KPROFILE="fastboot:${GREENLIGHT_KERNEL_COMP:-lz4}:${KFRAG_HASH}"
+PREV_KPROFILE="$(cat /build/.gl-last-kprofile 2>/dev/null || echo "")"
 HAD_PRIOR_CONFIG=0
 if [ -f .config ]; then
   cp -f .config /tmp/gl-prev.config
@@ -1610,14 +1742,26 @@ restore_kconfig_on_err() {
 }
 
 trap restore_kconfig_on_err ERR
-if [ ! -f .config ]; then
+if [ ! -f .config ] || [ "$PREV_KPROFILE" != "$CUR_KPROFILE" ]; then
   make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- imx_v6_v7_defconfig
 fi
 scripts/kconfig/merge_config.sh -m .config /gl/board/mazda-gen1/kernel.fragment
-scripts/config --set-str CONFIG_INITRAMFS_SOURCE "$INITRAMFS_KERNEL_SRC"
-if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "xz" ]; then
-  scripts/config --enable CONFIG_RD_XZ
-  scripts/config --enable CONFIG_XZ_DEC_ARM
+if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
+  scripts/kconfig/merge_config.sh -m .config /gl/board/mazda-gen1/kernel-fastboot.fragment
+  if [ "${GREENLIGHT_KERNEL_COMP:-lz4}" = "gzip" ]; then
+    scripts/config --disable CONFIG_KERNEL_LZ4
+    scripts/config --enable CONFIG_KERNEL_GZIP
+  else
+    scripts/config --enable CONFIG_KERNEL_LZ4
+    scripts/config --disable CONFIG_KERNEL_GZIP
+  fi
+  scripts/config --set-str CONFIG_INITRAMFS_SOURCE ""
+else
+  scripts/config --set-str CONFIG_INITRAMFS_SOURCE "$INITRAMFS_KERNEL_SRC"
+  if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "xz" ]; then
+    scripts/config --enable CONFIG_RD_XZ
+    scripts/config --enable CONFIG_XZ_DEC_ARM
+  fi
 fi
 make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
 
@@ -1636,21 +1780,37 @@ for sym in \
   fi
 done
 
-# Fast-Boot LZ4 + CAAM TRNG Contract Gates (#41)
-if [ "$(scripts/config --state CONFIG_KERNEL_LZ4)" != "y" ]; then
-  echo "FASTBOOT_KCONFIG_VIOLATION: CONFIG_KERNEL_LZ4 must be y!" >&2
-  restore_kconfig_on_err
-  exit 1
-fi
-for old_comp in CONFIG_KERNEL_GZIP CONFIG_KERNEL_XZ; do
-  st=$(scripts/config --state "$old_comp")
-  if [ "$st" != "n" ] && [ "$st" != "undef" ]; then
-    echo "FASTBOOT_KCONFIG_VIOLATION: $old_comp=$st (must be disabled when CONFIG_KERNEL_LZ4=y!)" >&2
+# Fast-Boot Kernel Compressor + CAAM TRNG Contract Gates (#41, #52)
+if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ] && [ "${GREENLIGHT_KERNEL_COMP:-lz4}" = "gzip" ]; then
+  if [ "$(scripts/config --state CONFIG_KERNEL_GZIP)" != "y" ]; then
+    echo "FASTBOOT_KCONFIG_VIOLATION: CONFIG_KERNEL_GZIP must be y when --kernel-comp gzip!" >&2
     restore_kconfig_on_err
     exit 1
   fi
-done
-if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "none" ] && [ "$(scripts/config --state CONFIG_INITRAMFS_COMPRESSION_NONE)" != "y" ]; then
+  for old_comp in CONFIG_KERNEL_LZ4 CONFIG_KERNEL_XZ; do
+    st=$(scripts/config --state "$old_comp")
+    if [ "$st" != "n" ] && [ "$st" != "undef" ]; then
+      echo "FASTBOOT_KCONFIG_VIOLATION: $old_comp=$st (must be disabled when CONFIG_KERNEL_GZIP=y!)" >&2
+      restore_kconfig_on_err
+      exit 1
+    fi
+  done
+else
+  if [ "$(scripts/config --state CONFIG_KERNEL_LZ4)" != "y" ]; then
+    echo "FASTBOOT_KCONFIG_VIOLATION: CONFIG_KERNEL_LZ4 must be y!" >&2
+    restore_kconfig_on_err
+    exit 1
+  fi
+  for old_comp in CONFIG_KERNEL_GZIP CONFIG_KERNEL_XZ; do
+    st=$(scripts/config --state "$old_comp")
+    if [ "$st" != "n" ] && [ "$st" != "undef" ]; then
+      echo "FASTBOOT_KCONFIG_VIOLATION: $old_comp=$st (must be disabled when CONFIG_KERNEL_LZ4=y!)" >&2
+      restore_kconfig_on_err
+      exit 1
+    fi
+  done
+fi
+if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" != "1" ] && [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "none" ] && [ "$(scripts/config --state CONFIG_INITRAMFS_COMPRESSION_NONE)" != "y" ]; then
   echo "FASTBOOT_KCONFIG_VIOLATION: CONFIG_INITRAMFS_COMPRESSION_NONE must be y for single-pass LZ4!" >&2
   restore_kconfig_on_err
   exit 1
@@ -1704,25 +1864,48 @@ if [ "${INCLUDE_ETNAVIV:-1}" = "1" ] && [ "$(scripts/config --state CONFIG_DRM_E
   exit 1
 fi
 
-# Appended-DTB Boot Contract Gate (required by oc_kexec.ko & docs/boot-spec.md)
+# Appended-DTB & Split-TOOB ATAG Boot Contract Gate (docs/boot-spec.md & Issue #52)
 if [ "$(scripts/config --state CONFIG_ARM_APPENDED_DTB)" != "y" ]; then
   echo "BOOT_CONTRACT_VIOLATION: CONFIG_ARM_APPENDED_DTB must be y!" >&2
   restore_kconfig_on_err
   exit 1
 fi
-atag_st=$(scripts/config --state CONFIG_ARM_ATAG_DTB_COMPAT)
-if [ "$atag_st" != "n" ] && [ "$atag_st" != "undef" ]; then
-  echo "BOOT_CONTRACT_VIOLATION: CONFIG_ARM_ATAG_DTB_COMPAT=$atag_st (must be n or undef!)" >&2
-  restore_kconfig_on_err
-  exit 1
-fi
-if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "xz" ]; then
-  if [ "$(scripts/config --state CONFIG_RD_XZ)" != "y" ] || [ "$(scripts/config --state CONFIG_XZ_DEC_ARM)" != "y" ]; then
-    echo "INITRAMFS_KCONFIG_VIOLATION: CONFIG_RD_XZ and CONFIG_XZ_DEC_ARM must both be y when GREENLIGHT_INITRAMFS_COMPRESS=xz!" >&2
+if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
+  for fb_req in CONFIG_ARM_ATAG_DTB_COMPAT CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND CONFIG_RD_ZSTD CONFIG_DECOMPRESS_ZSTD; do
+    if [ "$(scripts/config --state "$fb_req")" != "y" ]; then
+      echo "FASTBOOT_CONTRACT_VIOLATION: $fb_req must be y for Split-TOOB Fast-Boot!" >&2
+      restore_kconfig_on_err
+      exit 1
+    fi
+  done
+  from_bl=$(scripts/config --state CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER)
+  if [ "$from_bl" != "n" ] && [ "$from_bl" != "undef" ]; then
+    echo "FASTBOOT_CONTRACT_VIOLATION: CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER=$from_bl (must be n/undef!)" >&2
     restore_kconfig_on_err
     exit 1
   fi
+  ir_src_val=$(scripts/config --state CONFIG_INITRAMFS_SOURCE)
+  if [ "$ir_src_val" != "" ] && [ "$ir_src_val" != "\"\"" ] && [ "$ir_src_val" != "undef" ]; then
+    echo "FASTBOOT_CONTRACT_VIOLATION: CONFIG_INITRAMFS_SOURCE=$ir_src_val (must be empty for Split-TOOB kernel-only type=0!)" >&2
+    restore_kconfig_on_err
+    exit 1
+  fi
+else
+  atag_st=$(scripts/config --state CONFIG_ARM_ATAG_DTB_COMPAT)
+  if [ "$atag_st" != "n" ] && [ "$atag_st" != "undef" ]; then
+    echo "BOOT_CONTRACT_VIOLATION: CONFIG_ARM_ATAG_DTB_COMPAT=$atag_st (must be n or undef in SD-only builds!)" >&2
+    restore_kconfig_on_err
+    exit 1
+  fi
+  if [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "xz" ]; then
+    if [ "$(scripts/config --state CONFIG_RD_XZ)" != "y" ] || [ "$(scripts/config --state CONFIG_XZ_DEC_ARM)" != "y" ]; then
+      echo "INITRAMFS_KCONFIG_VIOLATION: CONFIG_RD_XZ and CONFIG_XZ_DEC_ARM must both be y when GREENLIGHT_INITRAMFS_COMPRESS=xz!" >&2
+      restore_kconfig_on_err
+      exit 1
+    fi
+  fi
 fi
+printf "%s\n" "$CUR_KPROFILE" > /build/.gl-last-kprofile
 trap - ERR
 rm -f /tmp/gl-prev.config
 
@@ -1780,21 +1963,53 @@ LZ4_PYEOF
   LZ4_BIN=/tmp/gl-lz4
 fi
 
-make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- LZ4="$LZ4_BIN" -j"$(nproc)" zImage nxp/imx/imx6q-mazda-cmu.dtb
+if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
+  DTB_TARGET="nxp/imx/imx6q-mazda-cmu-fastboot.dtb"
+  DTB_BASENAME="imx6q-mazda-cmu-fastboot.dtb"
+  ZIMG_PREFIX="zImage-7.3.7-greenlight-${IMAGE_TAG}-fastboot-${GREENLIGHT_KERNEL_COMP:-lz4}"
+else
+  DTB_TARGET="nxp/imx/imx6q-mazda-cmu.dtb"
+  DTB_BASENAME="imx6q-mazda-cmu.dtb"
+  ZIMG_PREFIX="zImage-7.3.7-greenlight-${IMAGE_TAG}"
+fi
+
+make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- LZ4="$LZ4_BIN" -j"$(nproc)" zImage "$DTB_TARGET"
 
 # Compiled-DTB Zero-Brick Hard Gate (sole lock protecting NOR/eMMC since SPI_IMX & ESDHC_IMX stay enabled!)
-COMPILED_DTB=/build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb
+COMPILED_DTB="/build/linux/arch/arm/boot/dts/${DTB_TARGET}"
 for node in \
   /soc/bus@2000000/spba-bus@2000000/spi@2008000 \
   /soc/nand-controller@112000 \
-  /soc/bus@2100000/mmc@2198000 \
   /soc/bus@2100000/efuse@21bc000; do
   dtb_st=$(fdtget -t s "$COMPILED_DTB" "$node" status 2>/dev/null || echo "<missing>")
   if [ "$dtb_st" != "disabled" ]; then
-    echo "ZERO_BRICK_DTB_VIOLATION: $node status=$dtb_st (must be disabled!)" >&2
+    echo "ZERO_BRICK_DTB_VIOLATION: $node status=$dtb_st (must be permanently disabled!)" >&2
     exit 1
   fi
 done
+usdhc3_st=$(fdtget -t s "$COMPILED_DTB" /soc/bus@2100000/mmc@2198000 status 2>/dev/null || echo "<missing>")
+if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
+  if [ "$usdhc3_st" != "okay" ]; then
+    echo "FASTBOOT_DTB_VIOLATION: usdhc3 status=$usdhc3_st (expected okay in opt-in fastboot DTB!)" >&2
+    exit 1
+  fi
+  for fb_prop in mazda,boot1-only-rw no-1-8-v non-removable no-sd no-sdio; do
+    if ! fdtget -p "$COMPILED_DTB" /soc/bus@2100000/mmc@2198000 2>/dev/null | grep -Fx "$fb_prop" >/dev/null; then
+      echo "ZERO_BRICK_DTB_VIOLATION: fastboot usdhc3 missing mandatory property ${fb_prop}!" >&2
+      exit 1
+    fi
+  done
+  usdhc3_bw=$(fdtget -t u "$COMPILED_DTB" /soc/bus@2100000/mmc@2198000 bus-width 2>/dev/null || echo "<missing>")
+  if [ "$usdhc3_bw" != "8" ]; then
+    echo "FASTBOOT_DTB_VIOLATION: usdhc3 bus-width=$usdhc3_bw (expected 8!)" >&2
+    exit 1
+  fi
+else
+  if [ "$usdhc3_st" != "disabled" ]; then
+    echo "ZERO_BRICK_DTB_VIOLATION: /soc/bus@2100000/mmc@2198000 status=$usdhc3_st (must be disabled in SD-only DTB!)" >&2
+    exit 1
+  fi
+fi
 # Verify zero-copy 0x38000000 capability flag and Stage-1 RAM vault reservation exist in compiled DTB
 if ! fdtget -p "$COMPILED_DTB" /chosen 2>/dev/null | grep -Fx "greenlight,inplace-zreladdr" >/dev/null; then
   echo "DTB_CONTRACT_VIOLATION: /chosen/greenlight,inplace-zreladdr missing from compiled DTB!" >&2
@@ -1852,11 +2067,11 @@ if fdtget -l "$COMPILED_DTB" /soc/bus@2000000/gpio@20a8000 2>/dev/null | grep -q
   echo "DTB_CONTRACT_VIOLATION: gpio4 must NOT hog DI_ACC_SENSE (gpio106) — /init configures direction=in via sysfs so prewake.rs never hits -EBUSY!" >&2
   exit 1
 fi
-cp -f /build/linux/arch/arm/boot/zImage "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}"
-cp -f /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dtb "/preview/imx6q-mazda-cmu.dtb"
+cp -f /build/linux/arch/arm/boot/zImage "/preview/${ZIMG_PREFIX}"
+cp -f "$COMPILED_DTB" "/preview/${DTB_BASENAME}"
 
 # Apply explicit opt-in bench/extra kernel bootargs strictly onto the built output DTB (never tracked DTS).
-OUT_DTB="/preview/imx6q-mazda-cmu.dtb"
+OUT_DTB="/preview/${DTB_BASENAME}"
 BASE_BOOTARGS=$(fdtget -t s "$OUT_DTB" /chosen bootargs)
 NEW_BOOTARGS="$BASE_BOOTARGS"
 if [ "${GREENLIGHT_BENCH_MODE:-0}" = "1" ]; then
@@ -1886,19 +2101,24 @@ if [ "${GREENLIGHT_BENCH_MODE:-0}" != "1" ]; then
 fi
 echo "DTB /chosen/bootargs (bench=${GREENLIGHT_BENCH_MODE:-0}): ${FINAL_BOOTARGS}"
 
-cat /build/linux/arch/arm/boot/zImage "$OUT_DTB" > "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb"
+cat /build/linux/arch/arm/boot/zImage "$OUT_DTB" > "/preview/${ZIMG_PREFIX}-dtb"
 
-ZIMAGE_DTB_SZ=$(stat -c %s "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb")
+ZIMAGE_DTB_SZ=$(stat -c %s "/preview/${ZIMG_PREFIX}-dtb")
 if [ "$ZIMAGE_DTB_SZ" -gt 67108864 ]; then
-  rm -f "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb"
+  rm -f "/preview/${ZIMG_PREFIX}-dtb"
   echo "STAGING_CEILING_EXCEEDED: zImage+dtb is ${ZIMAGE_DTB_SZ} bytes (> 64 MiB DDR3 staging limit at 0x38000000)!" >&2
+  exit 1
+fi
+if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ] && [ "$ZIMAGE_DTB_SZ" -gt 8355840 ]; then
+  rm -f "/preview/${ZIMG_PREFIX}-dtb"
+  echo "SPLIT_TOOB_KERNEL_OVERLAP: fastboot type=0 zImage+dtb is ${ZIMAGE_DTB_SZ} bytes (> 0x10800000 - 0x10008000 IBC type=1 boundary)!" >&2
   exit 1
 fi
 
 BUILT_ARTIFACTS=(
-  "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}"
-  "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb"
-  "/preview/imx6q-mazda-cmu.dtb"
+  "/preview/${ZIMG_PREFIX}"
+  "/preview/${ZIMG_PREFIX}-dtb"
+  "/preview/${DTB_BASENAME}"
   "$INITRAMFS_OUT"
 )
 
@@ -1939,7 +2159,7 @@ if [ "${GREENLIGHT_KEXEC_MODE:-staged}" = "embedded" ] || [ "${GREENLIGHT_KEXEC_
 fi
 
 # Emit per-component size treemap (Kernel raw + Initramfs raw by subsystem + compressed zImage-dtb vs 17.0 MiB target)
-python3 - "$STAGE" /build/linux/arch/arm/boot/Image /build/linux/usr/initramfs_data.o "/preview/zImage-7.3.7-greenlight-${IMAGE_TAG}-dtb" << "TREEMAP_PYEOF"
+python3 - "$STAGE" /build/linux/arch/arm/boot/Image /build/linux/usr/initramfs_data.o "/preview/${ZIMG_PREFIX}-dtb" << "TREEMAP_PYEOF"
 import os, sys
 from collections import defaultdict
 
@@ -2008,7 +2228,33 @@ TREEMAP_PYEOF
 ls -lh "${BUILT_ARTIFACTS[@]}"
 '
 
-echo "=== [3/3] DONE (kexec_mode=${GREENLIGHT_KEXEC_MODE}, initramfs=${GREENLIGHT_INITRAMFS_COMPRESS}, bench=${GREENLIGHT_BENCH_MODE}): $GREENLIGHT_OUT_DIR ==="
+if [ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ]; then
+  RAW_FB_CPIO="$GREENLIGHT_OUT_DIR/initramfs-${IMAGE_TAG}-fastboot.cpio"
+  ZST_FB_CPIO="$GREENLIGHT_OUT_DIR/initramfs-${IMAGE_TAG}-fastboot.cpio.zst"
+  if [ -f "$RAW_FB_CPIO" ]; then
+    echo "=== Compressing Split-TOOB type=1 initrd with host zstd -19 ==="
+    zstd -19 -f -q "$RAW_FB_CPIO" -o "$ZST_FB_CPIO"
+    rm -f "$RAW_FB_CPIO"
+  fi
+  ZIMG_FB="$GREENLIGHT_OUT_DIR/zImage-7.3.7-greenlight-${IMAGE_TAG}-fastboot-${GREENLIGHT_KERNEL_COMP}-dtb"
+  python3 - "$ZIMG_FB" "$ZST_FB_CPIO" "$GREENLIGHT_KERNEL_COMP" << 'FB_SUM_PYEOF'
+import os, sys
+zimg, initrd, comp = sys.argv[1:4]
+zsz = os.path.getsize(zimg)
+isz = os.path.getsize(initrd)
+safe_cap = 36472 * 512  # 18,673,664 B (17.808 MiB safe IBC /dev/ffx00 cap)
+stock_cpio = 3987456    # ~3.803 MiB (7,788 Stock sectors packed inside type=1 CPIO)
+tot = zsz + isz
+tot_with_stock = tot + stock_cpio
+print(f"=== Phase 2B Split-TOOB Footprint ({comp.upper()} kernel + ZSTD-19 initrd) ===")
+print(f"  type=0 kernel+DTB ({os.path.basename(zimg)}): {zsz:>10,d} B ({zsz/1048576:6.3f} MiB)")
+print(f"  type=1 initrd     ({os.path.basename(initrd)}): {isz:>10,d} B ({isz/1048576:6.3f} MiB)")
+print(f"  Combined (no stock CPIO):           {tot:>10,d} B ({tot/1048576:6.3f} MiB)  headroom={(safe_cap - tot)/1024:+8.1f} KiB vs 17.808 MiB cap")
+print(f"  Projected (+3.803 MiB Stock CPIO):  {tot_with_stock:>10,d} B ({tot_with_stock/1048576:6.3f} MiB)  headroom={(safe_cap - tot_with_stock)/1024:+8.1f} KiB vs 17.808 MiB cap")
+FB_SUM_PYEOF
+fi
+
+echo "=== [3/3] DONE (profile=$([ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ] && echo fastboot-${GREENLIGHT_KERNEL_COMP} || echo sd-only), kexec_mode=${GREENLIGHT_KEXEC_MODE}, initramfs=${GREENLIGHT_INITRAMFS_COMPRESS}, bench=${GREENLIGHT_BENCH_MODE}): $GREENLIGHT_OUT_DIR ==="
 echo "Offline SD rootfs staged at: $GREENLIGHT_OUT_DIR/rootfs-a"
 echo "Next: pack a verified 4-partition offline SD card image with:"
 echo "  ./scripts/pack-sd-card.sh --artifact-dir \"$GREENLIGHT_OUT_DIR\" --rootfs-a \"$GREENLIGHT_OUT_DIR/rootfs-a\" --output-image \"$GREENLIGHT_OUT_DIR/greenlight-sd.img\" --build-carrier"

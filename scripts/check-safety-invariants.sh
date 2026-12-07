@@ -4,18 +4,24 @@
 # Enforces AGENTS.md non-negotiable invariants locally and in CI (<1 second).
 #
 # Usage:
-#   ./scripts/check-safety-invariants.sh [--root <repo_dir>] [--strict] [--zimage <path>]
+#   ./scripts/check-safety-invariants.sh [--root <repo_dir>] [--strict] [--fastboot-emmc-boot1] [--zimage <path>] [--initrd <path>]
 #
 # Flags:
-#   --root <dir>     Repository root to check (default: parent of scripts/)
-#   --strict         Accepted for compatibility (strict zero-/dev/dri/card0 enforcement is always on)
-#   --zimage <path>  Optional ARM zImage binary to inspect for double-compressed initramfs
+#   --root <dir>             Repository root to check (default: parent of scripts/)
+#   --strict                 Accepted for compatibility (strict zero-/dev/dri/card0 enforcement is always on)
+#   --fastboot-emmc-boot1    Opt-in Phase 2B Fast-Boot profile: verifies default SD-only &usdhc3 stays disabled
+#                            AND audits opt-in imx6q-mazda-cmu-fastboot.dts + kernel-fastboot.fragment +
+#                            kernel hard-RO block.c guard (0010) + head.S initrd reloc (0009) + permanent locks
+#   --zimage <path>          Optional ARM zImage binary to inspect for double-compressed initramfs
+#   --initrd <path>          Optional Split-TOOB external type=1 initrd (.cpio.zst/.cpio.gz) to validate
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ZIMAGE_PATH=""
+INITRD_PATH=""
+FASTBOOT_EMMC_BOOT1=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -35,11 +41,23 @@ while [[ $# -gt 0 ]]; do
       ZIMAGE_PATH="$2"
       shift 2
       ;;
+    --initrd)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Error: --initrd requires a non-empty file path" >&2
+        exit 2
+      fi
+      INITRD_PATH="$2"
+      shift 2
+      ;;
+    --fastboot-emmc-boot1)
+      FASTBOOT_EMMC_BOOT1=1
+      shift
+      ;;
     --strict)
       shift
       ;;
     -h|--help)
-      sed -n '2,13p' "$0"
+      sed -n '2,18p' "$0"
       exit 0
       ;;
     *)
@@ -70,7 +88,9 @@ if [[ ! -d "${ROOT_DIR}" ]]; then
 fi
 ROOT_DIR="$(cd "${ROOT_DIR}" && pwd)"
 
-echo "=== Greenlight OS Safety Invariants Gate (root: ${ROOT_DIR}) ==="
+PROFILE_LABEL="sd-only"
+[[ ${FASTBOOT_EMMC_BOOT1} -eq 1 ]] && PROFILE_LABEL="fastboot-emmc-boot1"
+echo "=== Greenlight OS Safety Invariants Gate (root: ${ROOT_DIR}, profile: ${PROFILE_LABEL}) ==="
 
 for req_dir in "board/mazda-gen1" "crates"; do
   if [[ ! -d "${ROOT_DIR}/${req_dir}" ]]; then
@@ -90,18 +110,26 @@ fi
 # ---------------------------------------------------------------------------
 # 1. Zero-Brick DTS Hardware Locks (ecspi1, gpmi, usdhc3, ocotp, gpu_vg)
 # ---------------------------------------------------------------------------
-echo "[1/11] Zero-Brick DTS hardware locks"
+echo "[1/11] Zero-Brick DTS hardware locks (profile: ${PROFILE_LABEL})"
 DTS_FILE="${ROOT_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts"
+FASTBOOT_DTS_FILE="${ROOT_DIR}/board/mazda-gen1/imx6q-mazda-cmu-fastboot.dts"
 if [[ ! -f "${DTS_FILE}" ]]; then
   fail "Missing DTS file: ${DTS_FILE}"
 else
-  # Scan primary DTS + any sibling *.dts / *.dtsi under board/mazda-gen1/
-  DTS_FILES=()
+  # Scan primary SD-only DTS + any sibling *.dts / *.dtsi under board/mazda-gen1/,
+  # isolating the explicitly named opt-in Phase 2B imx6q-mazda-cmu-fastboot.dts
+  # so default SD-only files ALWAYS strictly forbid &usdhc3 while the opt-in file
+  # is audited separately for permanent locks + mandatory mazda,boot1-only-rw guard!
+  DEFAULT_DTS_FILES=()
   while IFS= read -r dtsf; do
-    [[ -n "${dtsf}" ]] && DTS_FILES+=("${dtsf}")
+    [[ -z "${dtsf}" ]] && continue
+    if [[ "${dtsf}" == "${FASTBOOT_DTS_FILE}" ]]; then
+      continue
+    fi
+    DEFAULT_DTS_FILES+=("${dtsf}")
   done < <(find "${ROOT_DIR}/board/mazda-gen1" -maxdepth 2 -type f \( -name "*.dts" -o -name "*.dtsi" \) | sort)
-  if [[ ${#DTS_FILES[@]} -eq 0 ]]; then
-    fail "No DTS files found under ${ROOT_DIR}/board/mazda-gen1"
+  if [[ ${#DEFAULT_DTS_FILES[@]} -eq 0 ]]; then
+    fail "No default SD-only DTS files found under ${ROOT_DIR}/board/mazda-gen1"
   else
     DTS_REPORT=""
     if ! DTS_REPORT="$(awk '
@@ -231,7 +259,7 @@ else
           }
         }
       }
-    ' "${DTS_FILES[@]}")"; then
+    ' "${DEFAULT_DTS_FILES[@]}")"; then
       fail "DTS parser failed unexpectedly"
     else
       VERDICT_COUNT=0
@@ -240,7 +268,7 @@ else
         case "${row}" in
           OK:*)
             node="${row#OK:}"
-            pass "DTS &${node} explicitly status = \"disabled\" (top-level, never re-enabled/deleted)"
+            pass "Default SD-only DTS &${node} explicitly status = \"disabled\" (top-level, never re-enabled/deleted)"
             VERDICT_COUNT=$((VERDICT_COUNT + 1))
             ;;
           BAD:unit_addr:*)
@@ -257,6 +285,221 @@ else
       done <<< "${DTS_REPORT}"
       if [[ ${VERDICT_COUNT} -lt 5 ]]; then
         fail "DTS Zero-Brick check produced fewer than 5 node verdicts (${VERDICT_COUNT})"
+      fi
+    fi
+  fi
+
+  # Opt-in Phase 2B Fast-Boot DTS & kernel hard-RO guard verification (#52):
+  # - Always audit imx6q-mazda-cmu-fastboot.dts when present so permanent locks
+  #   (ecspi1, gpmi, ocotp, gpu_vg) and mazda,boot1-only-rw can never regress.
+  # - Under --fastboot-emmc-boot1, fail closed if fastboot DTS or patches 0009/0010 are absent.
+  if [[ ${FASTBOOT_EMMC_BOOT1} -eq 1 && ! -f "${FASTBOOT_DTS_FILE}" ]]; then
+    fail "Missing opt-in Phase 2B Fast-Boot DTS: ${FASTBOOT_DTS_FILE}"
+  elif [[ -f "${FASTBOOT_DTS_FILE}" ]]; then
+    FB_DTS_REPORT=""
+    if ! FB_DTS_REPORT="$(awk '
+      BEGIN {
+        in_block_comment = 0
+        cur_node = ""
+        brace_depth = 0
+        in_str = 0
+        stmt = ""
+        has_include_base = 0
+        usdhc3_boot1_guard = 0
+        usdhc3_boot1_deleted = 0
+        forbidden_addr_re = "(ecspi@0*2008000|gpmi(-nand)?@0*112000|usdhc@0*2198000|ocotp@0*21bc000)"
+      }
+      function handle_stmt(s, node, depth,    st) {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+        if (s == "") return
+        if (s ~ forbidden_addr_re) {
+          printf "BAD:unit_addr:forbidden_unit_address_override_in_%s\n", FILENAME
+        }
+        if (node == "" || depth != 1) return
+        if (s ~ /^\/delete-property\/[[:space:]]+status$/) {
+          deleted_status[node] = 1
+          delete last_status[node]
+        } else if (node == "usdhc3" && s ~ /^\/delete-property\/[[:space:]]+mazda,boot1-only-rw$/) {
+          usdhc3_boot1_deleted = 1
+          usdhc3_boot1_guard = 0
+        } else if (node == "usdhc3" && s == "mazda,boot1-only-rw") {
+          usdhc3_boot1_guard = 1
+        } else if (match(s, /^status[[:space:]]*=[[:space:]]*"[^"]*"$/)) {
+          st = s
+          sub(/^status[[:space:]]*=[[:space:]]*"/, "", st)
+          sub(/"$/, "", st)
+          last_status[node] = st
+          if (st != "disabled") {
+            ever_non_disabled[node] = st
+          }
+        }
+      }
+      {
+        line = $0
+        if (line ~ /^[[:space:]]*#include[[:space:]]+"imx6q-mazda-cmu\.dts"[[:space:]]*$/) {
+          has_include_base = 1
+          next
+        }
+        if (line ~ /^[[:space:]]*#/) {
+          next
+        }
+        out = ""
+        while (length(line) > 0) {
+          if (in_block_comment) {
+            idx = index(line, "*/")
+            if (idx == 0) { line = "" } else { line = substr(line, idx + 2); in_block_comment = 0 }
+          } else {
+            idx = index(line, "/*")
+            if (idx == 0) { out = out line; line = "" } else { out = out substr(line, 1, idx - 1); line = substr(line, idx + 2); in_block_comment = 1 }
+          }
+        }
+        sub(/\/\/.*/, "", out)
+        if (out ~ forbidden_addr_re) {
+          printf "BAD:unit_addr:forbidden_unit_address_or_path_override\n"
+        }
+        n = length(out)
+        for (i = 1; i <= n; i++) {
+          ch = substr(out, i, 1)
+          if (in_str) {
+            stmt = stmt ch
+            if (ch == "\\" && i < n) { i++; stmt = stmt substr(out, i, 1) } else if (ch == "\"") { in_str = 0 }
+            continue
+          }
+          if (ch == "\"") { in_str = 1; stmt = stmt ch }
+          else if (ch == "{") {
+            if (brace_depth == 0) {
+              tmp = stmt
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "", tmp)
+              if (tmp ~ /^&[A-Za-z0-9_]+$/) { cur_node = substr(tmp, 2) } else { cur_node = "" }
+            }
+            stmt = ""
+            brace_depth++
+          } else if (ch == "}") {
+            handle_stmt(stmt, cur_node, brace_depth)
+            stmt = ""
+            if (brace_depth > 0) brace_depth--
+            if (brace_depth == 0) cur_node = ""
+          } else if (ch == ";") {
+            handle_stmt(stmt, cur_node, brace_depth)
+            stmt = ""
+          } else {
+            stmt = stmt ch
+          }
+        }
+        stmt = stmt " "
+      }
+      END {
+        if (!has_include_base) {
+          printf "BAD:include:missing_base_imx6q_mazda_cmu_dts_include\n"
+        }
+        n_nodes = split("ecspi1 gpmi ocotp gpu_vg", nodes, " ")
+        for (i = 1; i <= n_nodes; i++) {
+          nd = nodes[i]
+          if (nd in deleted_status) {
+            printf "BAD:%s:status_deleted_via_delete_property\n", nd
+          } else if (nd in ever_non_disabled) {
+            printf "BAD:%s:enabled_as_%s\n", nd, ever_non_disabled[nd]
+          } else if (last_status[nd] != "disabled") {
+            printf "BAD:%s:missing_top_level_disabled_status\n", nd
+          } else {
+            printf "OK_PERM:%s\n", nd
+          }
+        }
+        if ("usdhc3" in deleted_status) {
+          printf "BAD:usdhc3:status_deleted_via_delete_property\n"
+        } else if (last_status["usdhc3"] == "okay") {
+          if (usdhc3_boot1_deleted || !usdhc3_boot1_guard) {
+            printf "BAD:usdhc3:enabled_without_mazda_boot1_only_rw_guard\n"
+          } else {
+            printf "OK_USDHC3:guarded\n"
+          }
+        } else {
+          printf "BAD:usdhc3:expected_status_okay_in_fastboot_dts\n"
+        }
+      }
+    ' "${FASTBOOT_DTS_FILE}")"; then
+      fail "Fast-Boot DTS parser failed unexpectedly"
+    else
+      FB_PERM_OK=0
+      FB_USDHC3_OK=0
+      while IFS= read -r row; do
+        [[ -z "${row}" ]] && continue
+        case "${row}" in
+          OK_PERM:*)
+            FB_PERM_OK=$((FB_PERM_OK + 1))
+            ;;
+          OK_USDHC3:guarded)
+            FB_USDHC3_OK=1
+            ;;
+          BAD:unit_addr:*)
+            fail "Zero-Brick Fast-Boot DTS violation: forbidden unit-address/path override (${FASTBOOT_DTS_FILE})"
+            ;;
+          BAD:*)
+            rest="${row#BAD:}"
+            node="${rest%%:*}"
+            reason="${rest#*:}"
+            fail "Zero-Brick Fast-Boot DTS violation on ${node}: ${reason} (${FASTBOOT_DTS_FILE})"
+            ;;
+        esac
+      done <<< "${FB_DTS_REPORT}"
+      if [[ ${FB_PERM_OK} -eq 4 && ${FB_USDHC3_OK} -eq 1 ]]; then
+        pass "Opt-in Fast-Boot DTS keeps ecspi1/gpmi/ocotp/gpu_vg disabled and gates &usdhc3 with mazda,boot1-only-rw"
+      else
+        fail "Opt-in Fast-Boot DTS incomplete verdict (perm=${FB_PERM_OK}/4, usdhc3_guarded=${FB_USDHC3_OK})"
+      fi
+    fi
+
+    # Audit the 3-layer kernel hard-RO block.c guard patch (0010) + head.S initrd reloc patch (0009)
+    P_RELOC="${ROOT_DIR}/board/mazda-gen1/patches/0009-arm-compressed-reloc-ibc-initrd-0x1c000000.patch"
+    P_HARDRO="${ROOT_DIR}/board/mazda-gen1/patches/0010-mmc-block-mazda-boot1-only-rw.patch"
+    if [[ ! -f "${P_HARDRO}" ]]; then
+      fail "Missing mandatory Phase 2B kernel hard-RO eMMC guard patch: ${P_HARDRO}"
+    else
+      HARDRO_OK=1
+      for pat_spec in \
+        'of_machine_is_compatible\("mazda,cmu-gen1"\)|mazda,cmu-gen1 machine gate' \
+        'of_property_read_bool\(.*"mazda,boot1-only-rw"\)|mazda,boot1-only-rw DT property gate' \
+        'EXT_CSD_PART_CONFIG_ACC_BOOT0 \+ 1|boot1 partition selector' \
+        'MAZDA_BOOT1_MIN_SECTORS|dynamic >= 512 KiB boot1 floor' \
+        'md->read_only = 1;|un-bypassable md->read_only = 1 lock' \
+        '\.set_read_only[[:space:]]*=[[:space:]]*mmc_blk_set_read_only|BLKROSET rejection hook' \
+        'mmc_blk_ioctl_cmd|MMC_IOC_CMD rejection' \
+        'mmc_blk_ioctl_multi_cmd|MMC_IOC_MULTI_CMD rejection' \
+        'skipping RPMB partition|RPMB allocation skip' \
+        'refusing write/erase op|mmc_blk_mq_issue_rq write/discard/erase rejection' \
+        'rq_data_dir\(req\) == WRITE|mmc_blk_rw_rq_prep write rejection' \
+        'mmc_blk_part_switch\(card, md->part_type\)|mmc_blk_shutdown PARTITION_ACCESS=0 restore'; do
+        pat="${pat_spec%%|*}"
+        desc="${pat_spec#*|}"
+        if ! grep -Eq "${pat}" "${P_HARDRO}"; then
+          fail "Fast-Boot hard-RO patch 0010 missing required guard (${desc}): ${P_HARDRO}"
+          HARDRO_OK=0
+        fi
+      done
+      # Ensure both MMC_IOC_CMD and MMC_IOC_MULTI_CMD paths return -EPERM in added lines
+      if [[ "$(grep -cE '^\+.*return -EPERM;' "${P_HARDRO}" || true)" -lt 3 ]]; then
+        fail "Fast-Boot hard-RO patch 0010 must return -EPERM in power_ro_lock_store, MMC_IOC_CMD, and MMC_IOC_MULTI_CMD"
+        HARDRO_OK=0
+      fi
+      if [[ "$(grep -cE '^\+.*-EROFS;' "${P_HARDRO}" || true)" -lt 3 ]]; then
+        fail "Fast-Boot hard-RO patch 0010 must return -EROFS in force_ro_store, mmc_blk_set_read_only, and mmc_blk_rw_rq_prep"
+        HARDRO_OK=0
+      fi
+      if [[ ${HARDRO_OK} -eq 1 ]]; then
+        pass "Kernel hard-RO guard patch 0010 verified (mazda,cmu-gen1 + boot1-only-rw, force_ro/BLKROSET/-EROFS, RPMB skip, MMC_IOC_*/-EPERM, rq_prep/mq_issue write reject, shutdown part_switch)"
+      fi
+    fi
+
+    if [[ ${FASTBOOT_EMMC_BOOT1} -eq 1 ]]; then
+      if [[ ! -f "${P_RELOC}" ]]; then
+        fail "Missing mandatory Phase 2B head.S initrd relocation patch: ${P_RELOC}"
+      elif grep -Eq '^\+#ifdef CONFIG_ARM_ATAG_DTB_COMPAT' "${P_RELOC}" \
+        && grep -Eq '^\+.*0x10800000' "${P_RELOC}" \
+        && grep -Eq '^\+.*0x1C000000' "${P_RELOC}" \
+        && grep -Eq '^\+.*0x54420005' "${P_RELOC}"; then
+        pass "Split-TOOB head.S initrd relocation patch 0009 verified (0x10800000 -> 0x1C000000 under CONFIG_ARM_ATAG_DTB_COMPAT)"
+      else
+        fail "Split-TOOB head.S patch 0009 missing required ATAG_INITRD2 0x10800000 -> 0x1C000000 relocation markers"
       fi
     fi
   fi
@@ -304,6 +547,53 @@ else
     done <<< "${BAD_KCONFIG}"
   else
     pass "Zero forbidden MTD/NVMEM/QuadSPI/DRM_MSM/RTC_NVMEM/IMX_THERMAL drivers enabled"
+  fi
+
+  if grep -Eq '^CONFIG_ARM_ATAG_DTB_COMPAT=' "${KFRAG}"; then
+    fail "Default SD-only kernel.fragment MUST NOT enable CONFIG_ARM_ATAG_DTB_COMPAT (Phase 1 soft-kexec would ingest stale Stock 3.0.35 ATAGs!)"
+  fi
+fi
+
+KFRAG_FB="${ROOT_DIR}/board/mazda-gen1/kernel-fastboot.fragment"
+if [[ ${FASTBOOT_EMMC_BOOT1} -eq 1 && ! -f "${KFRAG_FB}" ]]; then
+  fail "Missing opt-in Phase 2B Fast-Boot Kconfig fragment: ${KFRAG_FB}"
+elif [[ -f "${KFRAG_FB}" ]]; then
+  FB_KFRAG_OK=0
+  for sym in "${MANDATORY_KCONFIG_LOCKS[@]}"; do
+    if grep -Eq "^# ${sym} is not set$" "${KFRAG_FB}"; then
+      FB_KFRAG_OK=$((FB_KFRAG_OK + 1))
+    else
+      fail "kernel-fastboot.fragment missing required zero-brick lock: '# ${sym} is not set'"
+    fi
+  done
+  BAD_FB_KCONFIG="$(grep -En '^(CONFIG_MTD(_[A-Z0-9_]+)?|CONFIG_NVMEM(_[A-Z0-9_]+)?|CONFIG_SPI_FSL_QUADSPI|CONFIG_DRM_MSM|CONFIG_RTC_NVMEM|CONFIG_IMX_THERMAL)=' "${KFRAG_FB}" || true)"
+  if [[ -n "${BAD_FB_KCONFIG}" ]]; then
+    while IFS= read -r badline; do
+      fail "Forbidden internal-flash/fuse/transitive-NVMEM Kconfig enabled in kernel-fastboot.fragment: ${badline}"
+    done <<< "${BAD_FB_KCONFIG}"
+  elif [[ ${FB_KFRAG_OK} -eq ${#MANDATORY_KCONFIG_LOCKS[@]} ]]; then
+    pass "Opt-in kernel-fastboot.fragment preserves all ${#MANDATORY_KCONFIG_LOCKS[@]} zero-brick Kconfig locks"
+  fi
+  if [[ ${FASTBOOT_EMMC_BOOT1} -eq 1 ]]; then
+    FB_CONTRACT_OK=1
+    for req_line in \
+      '^CONFIG_ARM_ATAG_DTB_COMPAT=y$' \
+      '^CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND=y$' \
+      '^# CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER is not set$' \
+      '^CONFIG_RD_ZSTD=y$' \
+      '^CONFIG_INITRAMFS_SOURCE=""$'; do
+      if ! grep -Eq "${req_line}" "${KFRAG_FB}"; then
+        fail "kernel-fastboot.fragment missing required Split-TOOB setting matching '${req_line}'"
+        FB_CONTRACT_OK=0
+      fi
+    done
+    if grep -Eq '^CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER=y' "${KFRAG_FB}"; then
+      fail "kernel-fastboot.fragment MUST NOT enable CMDLINE_FROM_BOOTLOADER (would clobber DTB /chosen/bootargs!)"
+      FB_CONTRACT_OK=0
+    fi
+    if [[ ${FB_CONTRACT_OK} -eq 1 ]]; then
+      pass "Opt-in kernel-fastboot.fragment Split-TOOB contract verified (ATAG_DTB_COMPAT_CMDLINE_EXTEND + RD_ZSTD + external initrd)"
+    fi
   fi
 fi
 
@@ -1283,6 +1573,15 @@ if [[ -f "${KFRAG}" ]]; then
     done <<< "${BAD_INITRAMFS_COMP}"
   fi
 fi
+if [[ -f "${KFRAG_FB}" ]]; then
+  BAD_FB_INITRAMFS_COMP="$(grep -En '^CONFIG_INITRAMFS_COMPRESSION_(GZIP|BZIP2|LZMA|XZ|LZO|LZ4|ZSTD)=y' "${KFRAG_FB}" || true)"
+  if [[ -n "${BAD_FB_INITRAMFS_COMP}" ]]; then
+    while IFS= read -r badline; do
+      fail "Double-compressed embedded initramfs enabled in board/mazda-gen1/kernel-fastboot.fragment: ${badline}"
+      DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+    done <<< "${BAD_FB_INITRAMFS_COMP}"
+  fi
+fi
 
 if [[ -n "${ZIMAGE_PATH}" ]]; then
   if [[ ! -f "${ZIMAGE_PATH}" || ! -s "${ZIMAGE_PATH}" ]]; then
@@ -1540,8 +1839,71 @@ PYEOF
   fi
 fi
 
+if [[ -n "${INITRD_PATH}" ]]; then
+  if [[ ! -f "${INITRD_PATH}" || ! -s "${INITRD_PATH}" ]]; then
+    fail "Missing or empty --initrd binary: ${INITRD_PATH}"
+    DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+  elif ! command -v python3 >/dev/null 2>&1; then
+    fail "python3 is required for --initrd Split-TOOB inspection"
+    DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+  else
+    IRD_OUT=""
+    IRD_RC=0
+    IRD_OUT="$(python3 -B - "${INITRD_PATH}" "${ZIMAGE_PATH}" << 'PYEOF'
+import os, subprocess, sys, zlib
+
+initrd_path = sys.argv[1]
+zimg_path = sys.argv[2] if len(sys.argv) > 2 else ""
+data = open(initrd_path, "rb").read()
+
+if data.startswith(b"\x28\xb5\x2f\xfd"):
+    kind = "zstd"
+    p = subprocess.run(["zstd", "-dc"], input=data, capture_output=True, timeout=30)
+    if p.returncode != 0 or not p.stdout:
+        print(f"ERR:zstd_decompress_failed_rc={p.returncode}")
+        sys.exit(1)
+    raw = p.stdout
+elif data.startswith(b"\x1f\x8b\x08"):
+    kind = "gzip"
+    try:
+        raw = zlib.decompress(data, 16 + zlib.MAX_WBITS)
+    except Exception as exc:
+        print(f"ERR:gzip_decompress_failed:{exc}")
+        sys.exit(1)
+elif data.startswith(b"070701") or data.startswith(b"070702"):
+    kind = "raw"
+    raw = data
+else:
+    print("ERR:unrecognized_initrd_magic")
+    sys.exit(1)
+
+if not (raw.startswith(b"070701") or raw.startswith(b"070702")):
+    print(f"ERR:initrd_payload_not_newc_cpio(kind={kind})")
+    sys.exit(2)
+
+extra = ""
+if zimg_path and os.path.isfile(zimg_path):
+    total = os.path.getsize(zimg_path) + len(data)
+    safe_cap = 36472 * 512  # 17.808 MiB safe IBC /dev/ffx00 cap (64-sector tail headroom)
+    extra = f",split_total={total}/{safe_cap}"
+    if total > safe_cap:
+        print(f"ERR:split_toob_exceeds_safe_ibc_cap({total}>{safe_cap})")
+        sys.exit(3)
+
+print(f"OK:initrd={kind},comp_bytes={len(data)},raw_cpio_bytes={len(raw)}{extra}")
+PYEOF
+    )" || IRD_RC=$?
+    if [[ ${IRD_RC} -ne 0 ]]; then
+      fail "Invalid Split-TOOB --initrd (${INITRD_PATH}): ${IRD_OUT}"
+      DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+    else
+      pass "Split-TOOB initrd verified (${IRD_OUT#OK:})"
+    fi
+  fi
+fi
+
 if [[ ${DBL_COMP_ISSUES} -eq 0 ]]; then
-  pass "Zero double-compressed initramfs Kconfig locks in kernel.fragment"
+  pass "Zero double-compressed initramfs Kconfig locks across kernel fragments"
 fi
 
 # ---------------------------------------------------------------------------

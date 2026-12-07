@@ -7,24 +7,56 @@
 # - Bounded exponential backoff on rapid crashes (1 -> 2 -> 4 -> 8 -> 15 s; resets after 30 s uptime)
 # - Bounded tmpfs log rotation (keeps at most 1 .prev backup; protects 1 GiB CMU RAM)
 # - Clean SIGTERM/SIGINT forwarding and PID file cleanup
+# - Optional crash-loop auto-rescue into factory Mazda Connect via kexec-stock (#52)
 #
-# Usage: supervise.sh <service-name> <log-file> <max-log-bytes> -- <cmd> [args...]
+# Usage: supervise.sh <service-name> <log-file> <max-log-bytes> [--crash-rescue-stock <img_path> [window_s]] -- <cmd> [args...]
 
 set -u
 
 if [ "$#" -lt 5 ]; then
-    echo "Usage: $0 <name> <log_file> <max_log_bytes> -- <cmd> [args...]" >&2
+    echo "Usage: $0 <name> <log_file> <max_log_bytes> [--crash-rescue-stock <img_path> [window_s]] -- <cmd> [args...]" >&2
     exit 2
 fi
 
 SVC_NAME="$1"
 LOG_FILE="$2"
 MAX_LOG_BYTES="$3"
-SEP="$4"
-shift 4
+shift 3
 
-if [ "$SEP" != "--" ] || [ "$#" -lt 1 ]; then
-    echo "Usage: $0 <name> <log_file> <max_log_bytes> -- <cmd> [args...]" >&2
+RESCUE_STOCK_IMG=""
+RESCUE_WINDOW_S=30
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --crash-rescue-stock)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "supervise: --crash-rescue-stock requires a file path" >&2
+                exit 2
+            fi
+            RESCUE_STOCK_IMG="$2"
+            shift 2
+            if [ "$#" -gt 0 ]; then
+                case "$1" in
+                    --*) ;;
+                    [0-9]*)
+                        RESCUE_WINDOW_S="$1"
+                        shift
+                        ;;
+                esac
+            fi
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            echo "Usage: $0 <name> <log_file> <max_log_bytes> [--crash-rescue-stock <img_path> [window_s]] -- <cmd> [args...]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ "$#" -lt 1 ]; then
+    echo "Usage: $0 <name> <log_file> <max_log_bytes> [--crash-rescue-stock <img_path> [window_s]] -- <cmd> [args...]" >&2
     exit 2
 fi
 
@@ -42,6 +74,7 @@ RUN_DIR="${GL_SUPERVISE_RUN_DIR:-/run/greenlight}"
 MAX_RESTARTS="${GL_SUPERVISE_MAX_RESTARTS:-0}"
 BACKOFF_MAX="${GL_SUPERVISE_BACKOFF_MAX:-15}"
 HEALTHY_UPTIME_S="${GL_SUPERVISE_HEALTHY_S:-30}"
+RESCUE_BOOT_BIN="${GL_BOOT_BIN:-/bin/greenlight-boot}"
 
 mkdir -p "$RUN_DIR" "$(dirname "$LOG_FILE")" 2>/dev/null || true
 SUP_PID_FILE="$RUN_DIR/supervise-${SVC_NAME}.pid"
@@ -103,6 +136,8 @@ trap cleanup_and_exit TERM INT HUP
 
 restarts=0
 backoff=1
+crash_t1=""
+crash_t2=""
 
 while [ "$STOPPING" -eq 0 ]; do
     rotate_log_if_needed
@@ -127,12 +162,31 @@ while [ "$STOPPING" -eq 0 ]; do
     rotate_log_if_needed
     printf '[supervise:%s] exited rc=%d after %ds (restarts=%d)\n' "$SVC_NAME" "$rc" "$lived" "$restarts" >> "$LOG_FILE"
 
-    if [ "$MAX_RESTARTS" -gt 0 ] && [ "$restarts" -ge "$MAX_RESTARTS" ]; then
-        break
-    fi
-
+    # Real-car crash-loop auto-rescue lifeline (#52): if the supervised service exits 3 times
+    # within RESCUE_WINDOW_S monotonic seconds and the Split-TOOB Stock image exists, drop
+    # cleanly back into factory Mazda Connect via kexec-stock so a daemon bug never strands a driver.
     if [ "$lived" -ge "$HEALTHY_UPTIME_S" ]; then
         backoff=1
+        crash_t1=""
+        crash_t2=""
+    elif [ -n "$RESCUE_STOCK_IMG" ]; then
+        if [ -n "$crash_t1" ] && [ $((end_s - crash_t1)) -le "$RESCUE_WINDOW_S" ]; then
+            if [ -f "$RESCUE_STOCK_IMG" ] && [ ! -L "$RESCUE_STOCK_IMG" ] && [ -x "$RESCUE_BOOT_BIN" ]; then
+                rescue_msg="CRASH_LOOP_AUTO_RESCUE: service=${SVC_NAME} crashes=3 window_s=${RESCUE_WINDOW_S} img=${RESCUE_STOCK_IMG} -> kexec-stock"
+                printf '[supervise:%s] %s\n' "$SVC_NAME" "$rescue_msg" >> "$LOG_FILE"
+                echo "$rescue_msg"
+                "$RESCUE_BOOT_BIN" kexec-stock --ffx00-image "$RESCUE_STOCK_IMG" >> "$LOG_FILE" 2>&1 || true
+            fi
+            crash_t1=""
+            crash_t2=""
+        else
+            crash_t1="$crash_t2"
+            crash_t2="$end_s"
+        fi
+    fi
+
+    if [ "$MAX_RESTARTS" -gt 0 ] && [ "$restarts" -ge "$MAX_RESTARTS" ]; then
+        break
     fi
 
     # Interruptible sleep so SIGTERM shuts down immediately
