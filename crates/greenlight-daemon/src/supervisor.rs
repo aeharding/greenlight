@@ -1309,6 +1309,9 @@ impl CompositorRuntime {
             Arc::clone(&shared.prewake_bridge),
             LinuxPreWakeServiceHooks::new(),
         );
+        // Mazda Gen-1 CMU drives an external TAU/Bose amplifier that owns speaker volume:
+        // keep TLV320AIC310x `'PCM'` at unity 127/127 (0.00 dB) across stealth-mute & focus shifts!
+        subsys.audio.set_unity_line_out(true);
         // Arm stealth backlight (0) & audio mute BEFORE `subsys.init(0)` & hydration (zero pops!).
         prewake.arm_boot_stealth_before_init(init_rev, prewake_init_acc_on, 0, &mut subsys);
         subsys.init(0);

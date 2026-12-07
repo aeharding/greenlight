@@ -357,6 +357,7 @@ pub struct AudioDspRouter<H: AudioHardware> {
     voice_active: bool,
     call_active: bool,
     stealth_muted: bool,
+    unity_line_out: bool,
     sticky_latch: Option<(AudioStream, u64)>,
     hw_synced_step: Option<u8>,
     hw_synced_bg_duck_db: Option<u8>,
@@ -385,6 +386,7 @@ impl<H: AudioHardware> AudioDspRouter<H> {
             voice_active: false,
             call_active: false,
             stealth_muted: false,
+            unity_line_out: false,
             sticky_latch: None,
             hw_synced_step: None,
             hw_synced_bg_duck_db: None,
@@ -645,7 +647,17 @@ impl<H: AudioHardware> AudioDspRouter<H> {
     /// Unconditionally forces hardware DAC mute across **all** streams (including Navigation,
     /// Chime, Voice, and Telephony prompts) without altering the user's persisted `music_muted`
     /// preference. Clearing stealth mute on `ACC ON` restores gain first, then unmutes cleanly.
+    /// Lock hardware DAC `'PCM'` gain at unity (`max_volume` -> `127/127`, `0.00 dB`) when an
+    /// external vehicle amplifier (Mazda Gen-1 TAU / Bose) owns speaker volume control.
+    /// Mute (`Line` pswitch) and background Music polite ducking continue to operate normally.
+    pub fn set_unity_line_out(&mut self, enabled: bool) {
+        self.unity_line_out = enabled;
+    }
+
     pub fn set_stealth_mute(&mut self, muted: bool, now_ms: u64) -> Result<(), HalError> {
+        if self.stealth_muted == muted && self.hw_synced_mute.is_some() {
+            return Ok(());
+        }
         self.stealth_muted = muted;
         self.sync_hardware(now_ms)
     }
@@ -697,7 +709,11 @@ impl<H: AudioHardware> AudioDspRouter<H> {
 
     fn sync_hardware(&mut self, _now_ms: u64) -> Result<(), HalError> {
         let active = self.active_stream();
-        let hw_step = self.stream_volume(active);
+        let hw_step = if self.unity_line_out {
+            self.cfg.max_volume
+        } else {
+            self.stream_volume(active)
+        };
         let bg_duck_db = self.duck_attenuation_db();
         // System stealth mute (Issue #3 HeadlessPreWake) unconditionally silences ALL streams;
         // otherwise Music-only mute keeps Nav/Voice/Call prompts audible!
@@ -1019,5 +1035,26 @@ mod tests {
             127
         );
         assert!(!router.hardware().last_muted);
+
+        // Regression: no-op set_stealth_mute(false) right after init() must NOT drop PCM to 48!
+        router.set_stealth_mute(false, 2).unwrap();
+        assert_eq!(router.hardware().last_step, Some(VOLUME_MAX));
+
+        // Mazda Gen-1 external TAU/Bose unity line-out mode keeps PCM at 127 (0.00 dB) across
+        // stealth mute toggles & CarPlay nav/call focus changes while still honoring Line mute!
+        let mut cmu_router = AudioDspRouter::new(MockAudioHardware::new());
+        cmu_router.set_unity_line_out(true);
+        cmu_router.init(0).unwrap();
+        cmu_router.set_stealth_mute(true, 10).unwrap();
+        assert!(cmu_router.hardware().last_muted);
+        assert_eq!(cmu_router.hardware().last_step, Some(VOLUME_MAX));
+        cmu_router.set_stealth_mute(false, 20).unwrap();
+        assert!(!cmu_router.hardware().last_muted);
+        assert_eq!(cmu_router.hardware().last_step, Some(VOLUME_MAX));
+        cmu_router.request_focus(AudioStream::Navigation, 30).unwrap();
+        assert_eq!(cmu_router.hardware().last_step, Some(VOLUME_MAX));
+        assert_eq!(cmu_router.hardware().last_duck_db, DEFAULT_NAV_DUCK_DB);
+        cmu_router.release_focus(AudioStream::Navigation, 40).unwrap();
+        assert_eq!(cmu_router.hardware().last_step, Some(VOLUME_MAX));
     }
 }
