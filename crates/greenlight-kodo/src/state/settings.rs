@@ -376,10 +376,16 @@ impl KodoEngine {
     pub(crate) fn activate_settings_action(&mut self, action: SettingsRowAction) {
         match action {
             SettingsRowAction::PairNewIphone => {
-                self.enter_carplay_standby(true);
+                if self.pairing_active {
+                    self.stop_pairing_if_active();
+                } else {
+                    self.enter_carplay_standby(true);
+                }
             }
             SettingsRowAction::ConnectPairedDevice(idx) => {
-                if let Some(dev) = self.paired_devices.get_mut(idx)
+                if self.paired_devices.get(idx).is_some_and(|d| d.connecting) {
+                    self.cancel_connecting_device();
+                } else if let Some(dev) = self.paired_devices.get(idx)
                     && !dev.connected
                 {
                     for d in &mut self.paired_devices {
@@ -388,6 +394,7 @@ impl KodoEngine {
                     self.paired_devices[idx].connecting = true;
                     self.carplay_device_name = self.paired_devices[idx].name;
                     self.standby_wait_elapsed_s = 0.0;
+                    self.row_forget_focus = false;
                     self.rebuild_carplay_settings_rows();
                     self.push_action(KodoAction::ConnectPairedDevice(idx));
                 }

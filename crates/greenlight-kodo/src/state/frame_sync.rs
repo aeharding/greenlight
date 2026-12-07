@@ -98,6 +98,7 @@ impl KodoEngine {
         self.frame.standby_mode = self.standby_mode;
         self.frame.standby_row_idx = self.standby_row_idx;
         self.frame.standby_row_y = self.springs.standby_row_y.v;
+        self.frame.row_forget_focus = self.row_forget_focus;
         self.frame.pairing_active = self.pairing_active;
         self.frame.pairing_remaining_s = self.pairing_remaining_s;
         self.frame.pairing_expired = self.pairing_expired;

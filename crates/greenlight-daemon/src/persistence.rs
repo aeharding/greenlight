@@ -990,6 +990,39 @@ impl PersistRuntime {
         true
     }
 
+    /// Remove any paired CarPlay/HomeKit controller matching `bt_mac` (ASCII case-insensitive)
+    /// or — when `bt_mac` was not recorded on the controller entry — matching `device_name`.
+    /// Persists atomically and clears `CarPlayHomeKit` vault when the last controller is removed.
+    pub fn remove_carplay_pairing_by_bt_mac_or_name(&self, bt_mac: &str, name: &str) -> usize {
+        let matched_ids: Vec<String> = {
+            let Ok(g) = self.shared.lock() else {
+                return 0;
+            };
+            g.pairings
+                .controllers
+                .iter()
+                .filter(|c| {
+                    let mac_match = !bt_mac.is_empty()
+                        && c.bt_mac
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case(bt_mac));
+                    let name_fallback = c.bt_mac.is_none()
+                        && !name.is_empty()
+                        && c.device_name.as_deref() == Some(name);
+                    mac_match || name_fallback
+                })
+                .map(|c| c.controller_id.clone())
+                .collect()
+        };
+        let mut removed = 0usize;
+        for id in matched_ids {
+            if self.remove_carplay_pairing(&id) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// Remove ALL paired CarPlay/HomeKit controllers and explicitly clear `carplay-homekit.vault`.
     pub fn clear_all_carplay_pairings(&self) {
         let Ok(mut g) = self.shared.lock() else {
@@ -3530,5 +3563,72 @@ mod tests {
             fs::read(restored_shaders.join("ab/shader0.bin")).unwrap(),
             b"GC2000_SHADER_BIN_V1"
         );
+    }
+
+    #[test]
+    fn drive5_remove_carplay_pairing_by_bt_mac_or_name_persists_across_reboot() {
+        let dir = TempDir::new("drive5-forget-vault");
+        let cfg = PersistRuntimeConfig {
+            persist: PersistConfig::for_explicit_dir(dir.path()),
+            debounce: Duration::from_millis(20),
+            quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+            wifi_psk_out_path: None,
+            enable_late_mount_probe: false,
+            boot1_target: None,
+            shader_cache_dir: None,
+            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
+        };
+
+        let rt = PersistRuntime::start_native(cfg.clone());
+        assert!(rt.wait_until_synced(Duration::from_secs(2)));
+        rt.record_carplay_pairing(PairedController {
+            controller_id: "phone-1".into(),
+            ltpk_hex: "11".repeat(32),
+            device_name: Some("Alex's iPhone".into()),
+            bt_mac: Some("AA:BB:CC:DD:EE:01".into()),
+            is_admin: true,
+            paired_epoch_s: 1_765_000_000,
+            last_seen_epoch_s: 1_765_000_000,
+        })
+        .unwrap();
+        rt.record_carplay_pairing(PairedController {
+            controller_id: "phone-2".into(),
+            ltpk_hex: "22".repeat(32),
+            device_name: Some("Sarah's iPhone".into()),
+            bt_mac: None,
+            is_admin: true,
+            paired_epoch_s: 1_765_000_001,
+            last_seen_epoch_s: 1_765_000_001,
+        })
+        .unwrap();
+        assert!(rt.wait_until_synced(Duration::from_secs(2)));
+
+        // Remove phone-1 by case-insensitive bt_mac; phone-2 stays intact across reopen!
+        assert_eq!(
+            rt.remove_carplay_pairing_by_bt_mac_or_name("aa:bb:cc:dd:ee:01", "Ignored"),
+            1
+        );
+        rt.on_bluetooth_bond_change(1);
+        assert!(rt.wait_until_synced(Duration::from_secs(2)));
+        drop(rt);
+
+        let rt2 = PersistRuntime::start_native(cfg.clone());
+        assert!(rt2.wait_until_synced(Duration::from_secs(2)));
+        let p2 = rt2.pairings_snapshot();
+        assert_eq!(p2.controllers.len(), 1);
+        assert_eq!(p2.controllers[0].controller_id, "phone-2");
+
+        // Remove phone-2 by name fallback when bt_mac is None + clear Bluez vault on 0 remaining!
+        assert_eq!(
+            rt2.remove_carplay_pairing_by_bt_mac_or_name("AA:BB:CC:DD:EE:99", "Sarah's iPhone"),
+            1
+        );
+        rt2.on_bluetooth_bond_change(0);
+        assert!(rt2.wait_until_synced(Duration::from_secs(2)));
+        drop(rt2);
+
+        let rt3 = PersistRuntime::start_native(cfg);
+        assert!(rt3.wait_until_synced(Duration::from_secs(2)));
+        assert!(rt3.pairings_snapshot().controllers.is_empty());
     }
 }

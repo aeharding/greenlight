@@ -407,6 +407,12 @@ pub enum ConfirmKind {
     RebootToStock,
     /// 2-step safety confirmation for `Clear All Pairings`. Default focus: Left (`"Cancel"`).
     ClearPairings,
+    /// 2-step safety confirmation for forgetting a single paired iPhone. Default focus: Left (`"Cancel"`).
+    ForgetPairedDevice {
+        index: usize,
+        name: StackStr<32>,
+        connected: bool,
+    },
     /// Uninstall Step 1 (`[Cancel] · Continue`, default Left `"Cancel"`).
     UninstallStep1,
     /// Uninstall Step 2 (`[Cancel] · Hold to Uninstall`, 2.0 s continuous hold, default Left `"Cancel"`).
@@ -660,6 +666,10 @@ pub enum KodoAction {
     CancelBtPairing { expired: bool },
     /// Issue #28: Request connection to paired iPhone index `idx`.
     ConnectPairedDevice(usize),
+    /// Drive #5: Cancel an in-flight Bluetooth/CarPlay connection attempt from the paired list.
+    CancelBtConnect,
+    /// Drive #5: Driver confirmed 2-step removal of paired iPhone index `idx`.
+    ForgetPairedDevice(usize),
     /// Issue #28: Driver accepted or rejected 6-digit Bluetooth SSP confirmation.
     RespondSspConfirm { accepted: bool },
     /// Issue #28: Driver tapped `"Retry CarPlay"` on Mode 3 fault screen.
@@ -863,6 +873,8 @@ pub struct KodoFrameState {
     pub standby_mode: StandbyMode,
     pub standby_row_idx: usize,
     pub standby_row_y: f32,
+    /// True when HardKey::Right focused the secondary `"Forget"` action on a paired-device row.
+    pub row_forget_focus: bool,
     pub pairing_active: bool,
     pub pairing_remaining_s: f32,
     pub pairing_expired: bool,
@@ -992,6 +1004,7 @@ impl Default for KodoFrameState {
             standby_mode: StandbyMode::Pairing,
             standby_row_idx: 0,
             standby_row_y: STANDBY_ROW_TOP,
+            row_forget_focus: false,
             pairing_active: false,
             pairing_remaining_s: PAIRING_WINDOW_SECS,
             pairing_expired: false,

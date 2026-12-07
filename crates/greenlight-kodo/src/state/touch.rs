@@ -464,16 +464,27 @@ impl KodoEngine {
                     StandbyMode::DeviceList => {
                         if y >= 178.0 {
                             let row_count = self.paired_devices.len() + 1;
-                            let i = ((y - STANDBY_ROW_TOP) / STANDBY_ROW_PITCH).round() as isize;
-                            if i >= 0 && (i as usize) < row_count {
-                                let idx = i as usize;
-                                self.standby_row_idx = idx;
-                                if idx < self.paired_devices.len() {
-                                    self.activate_settings_action(
-                                        SettingsRowAction::ConnectPairedDevice(idx),
-                                    );
-                                } else {
-                                    self.enter_carplay_standby(true);
+                            let scroll_top = self.standby_row_idx.saturating_sub(3);
+                            let vis_i = ((y - STANDBY_ROW_TOP) / STANDBY_ROW_PITCH).round() as isize;
+                            if (0..4).contains(&vis_i) {
+                                let idx = scroll_top + (vis_i as usize);
+                                if idx < row_count {
+                                    self.standby_row_idx = idx;
+                                    if idx < self.paired_devices.len() {
+                                        if self.paired_devices[idx].connecting {
+                                            self.cancel_connecting_device();
+                                        } else if (650.0..=768.0).contains(&x) {
+                                            self.open_forget_device_confirm(idx);
+                                        } else if (40.0..650.0).contains(&x) {
+                                            self.row_forget_focus = false;
+                                            self.activate_settings_action(
+                                                SettingsRowAction::ConnectPairedDevice(idx),
+                                            );
+                                        }
+                                    } else {
+                                        self.row_forget_focus = false;
+                                        self.enter_carplay_standby(true);
+                                    }
                                 }
                             }
                         }
@@ -595,6 +606,7 @@ impl KodoEngine {
                 }
                 if (64.0..142.0).contains(&y) {
                     if let Some(i) = settings_cat_index_at_x(x, self.settings.len()) {
+                        self.row_forget_focus = false;
                         self.set_cat_idx = i;
                         self.set_row_idx = 0;
                         self.set_scroll_idx = 0;
@@ -610,10 +622,11 @@ impl KodoEngine {
                         let row_i = i as usize;
                         self.set_zone = SettingsZone::Pane;
                         self.set_row_idx = row_i;
+                        self.row_forget_focus = false;
                         self.sync_settings_scroll(false);
 
-                        let kind = self.settings[cat_i].rows[row_i].kind;
-                        match kind {
+                        let row = self.settings[cat_i].rows[row_i];
+                        match row.kind {
                             SettingKind::Toggle { on } => {
                                 let new_on = !on;
                                 self.set_setting_toggle(cat_i, row_i, new_on);
@@ -636,7 +649,21 @@ impl KodoEngine {
                                 }
                             }
                             SettingKind::Action { action, .. } => {
-                                self.activate_settings_action(action);
+                                if let SettingsRowAction::ConnectPairedDevice(dev_idx) = action {
+                                    if self
+                                        .paired_devices
+                                        .get(dev_idx)
+                                        .is_some_and(|d| d.connecting)
+                                    {
+                                        self.cancel_connecting_device();
+                                    } else if (650.0..=768.0).contains(&x) {
+                                        self.open_forget_device_confirm(dev_idx);
+                                    } else if (40.0..650.0).contains(&x) {
+                                        self.activate_settings_action(action);
+                                    }
+                                } else {
+                                    self.activate_settings_action(action);
+                                }
                             }
                             SettingKind::Info { .. } => {}
                         }

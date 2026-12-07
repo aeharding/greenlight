@@ -1675,3 +1675,82 @@ fn drive5_reverse_is_unobstructed_camera_feed_preserving_fade_and_failsafe() {
         "SignalUnavailable must render full FMVSS 111 'Camera Signal Unavailable / Check surroundings directly' notice"
     );
 }
+
+#[test]
+fn drive5_bt_forget_cancel_and_confirm_renderer_parity() {
+    use crate::state::{HardKey, KodoInput, PairedDeviceUi, SettingCategoryId, Screen};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let mut engine = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    engine.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+        PairedDeviceUi::new("Sarah's iPhone", true, false),
+    ]);
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // -> Standby DeviceList
+    for _ in 0..60 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+
+    // 1. Focused non-connecting row (default vs row_forget_focus amber underline beam adds ribbons!)
+    renderer.render_frame(&engine, 0);
+    let idle_stats = renderer.last_stats();
+    assert!(idle_stats.ribbon_verts > 0 && idle_stats.text_verts > 0);
+
+    engine.handle_input(KodoInput::KeyPress(HardKey::Right), now);
+    assert!(engine.frame().row_forget_focus);
+    renderer.render_frame(&engine, 0);
+    let forget_foc_stats = renderer.last_stats();
+    assert!(
+        forget_foc_stats.ribbon_verts > idle_stats.ribbon_verts,
+        "row_forget_focus must emit warm-amber 54px underline beam on focused paired row"
+    );
+
+    // 2. Forget confirmation overlay (warm amber palette, zero panics)
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    for _ in 0..20 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    let modal_stats = renderer.last_stats();
+    assert!(modal_stats.text_verts > 150);
+
+    // Cancel modal -> Connect row 0 ("Connecting… | Cancel" + focus beam)
+    engine.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    assert!(engine.paired_devices()[0].connecting);
+    for _ in 0..30 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    let connecting_stats = renderer.last_stats();
+    assert!(
+        connecting_stats.ribbon_verts > idle_stats.ribbon_verts,
+        "connecting row must emit white-silver 58px Cancel underline beam (got {} vs idle {})",
+        connecting_stats.ribbon_verts,
+        idle_stats.ribbon_verts
+    );
+
+    // 3. Settings -> CarPlay active pairing countdown + Cancel + paired rows render cleanly
+    engine.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    engine.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay), now);
+    engine.set_pairing_state(true, 112.0, false, "Mazda Greenlight");
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    for _ in 0..20 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    let settings_stats = renderer.last_stats();
+    assert!(settings_stats.ribbon_verts > 0 && settings_stats.text_verts > 0);
+}

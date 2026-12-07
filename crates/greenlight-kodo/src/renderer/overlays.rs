@@ -40,7 +40,9 @@ impl KodoRenderer {
 
         let horizon_rgb = match kind {
             ConfirmKind::SspPasskey { .. } => [0.64, 0.96, 0.82], // subtle emerald-silver tint
-            ConfirmKind::RebootToStock | ConfirmKind::ClearPairings => [0.98, 0.84, 0.56], // warm amber-silver
+            ConfirmKind::RebootToStock
+            | ConfirmKind::ClearPairings
+            | ConfirmKind::ForgetPairedDevice { .. } => [0.98, 0.84, 0.56], // warm amber-silver
             ConfirmKind::UninstallStep1 | ConfirmKind::UninstallHold => [0.973, 0.443, 0.443], // warm coral
             ConfirmKind::UsbKeyPrompt {
                 kind: UsbKeyKind::Update,
@@ -73,7 +75,7 @@ impl KodoRenderer {
             ConfirmKind::RebootToStock => {
                 let _ = write!(self.str_buf, "Dual-Boot  ·  Stock Mazda");
             }
-            ConfirmKind::ClearPairings => {
+            ConfirmKind::ClearPairings | ConfirmKind::ForgetPairedDevice { .. } => {
                 let _ = write!(self.str_buf, "CarPlay  ·  Bluetooth");
             }
             ConfirmKind::UninstallStep1 => {
@@ -125,6 +127,25 @@ impl KodoRenderer {
             ConfirmKind::ClearPairings => {
                 self.text.push_text(
                     "Clear All Pairings?",
+                    400.0,
+                    198.0,
+                    FontWeight::Medium,
+                    34.0,
+                    TextAlign::Center,
+                    [1.0, 1.0, 1.0, a],
+                );
+            }
+            ConfirmKind::ForgetPairedDevice { name, .. } => {
+                self.str_buf.clear();
+                let label = if name.is_empty() {
+                    "iPhone"
+                } else {
+                    name.as_str()
+                };
+                let _ = write!(self.str_buf, "Forget \"{label}\"?");
+                self.text.push_truncated(
+                    self.str_buf.as_str(),
+                    720.0,
                     400.0,
                     198.0,
                     FontWeight::Medium,
@@ -223,6 +244,12 @@ impl KodoRenderer {
             ConfirmKind::SspPasskey { .. } => "Verify code matches iPhone",
             ConfirmKind::RebootToStock => "One-time boot  ·  Next ignition returns to Greenlight",
             ConfirmKind::ClearPairings => "Remove all paired iPhones",
+            ConfirmKind::ForgetPairedDevice { connected: true, .. } => {
+                "Disconnects active CarPlay session"
+            }
+            ConfirmKind::ForgetPairedDevice {
+                connected: false, ..
+            } => "Remove from paired CarPlay devices",
             ConfirmKind::UninstallStep1 => "Restores 100% factory Mazda Connect",
             ConfirmKind::UninstallHold => "Do not turn off ignition once started",
             ConfirmKind::UsbKeyPrompt {
@@ -262,6 +289,7 @@ impl KodoRenderer {
             ConfirmKind::SspPasskey { .. } => "Pair",
             ConfirmKind::RebootToStock => "Reboot",
             ConfirmKind::ClearPairings => "Clear",
+            ConfirmKind::ForgetPairedDevice { .. } => "Forget",
             ConfirmKind::UninstallStep1 => "Continue",
             ConfirmKind::UninstallHold => "Hold to Uninstall",
             ConfirmKind::UsbKeyPrompt {
@@ -301,7 +329,9 @@ impl KodoRenderer {
                 ..
             } => [0.886, 0.910, 0.941], // #E2E8F0
             ConfirmKind::UninstallStep1 | ConfirmKind::UninstallHold => [0.988, 0.647, 0.647], // #FCA5A5
-            ConfirmKind::RebootToStock | ConfirmKind::ClearPairings => [0.992, 0.902, 0.541], // #FDE68A
+            ConfirmKind::RebootToStock
+            | ConfirmKind::ClearPairings
+            | ConfirmKind::ForgetPairedDevice { .. } => [0.992, 0.902, 0.541], // #FDE68A
         };
         let right_beam_rgb = match kind {
             ConfirmKind::SspPasskey { .. }
@@ -315,7 +345,9 @@ impl KodoRenderer {
                 ..
             } => [0.760, 0.855, 0.960],
             ConfirmKind::UninstallStep1 | ConfirmKind::UninstallHold => [0.973, 0.443, 0.443],
-            ConfirmKind::RebootToStock | ConfirmKind::ClearPairings => [0.992, 0.840, 0.480],
+            ConfirmKind::RebootToStock
+            | ConfirmKind::ClearPairings
+            | ConfirmKind::ForgetPairedDevice { .. } => [0.992, 0.840, 0.480],
         };
         let focus_beam_rgb = if !foc_right {
             [0.95, 0.97, 1.0]

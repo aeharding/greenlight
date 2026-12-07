@@ -1987,6 +1987,12 @@ impl CompositorRuntime {
                 KodoAction::ConnectPairedDevice(idx) => {
                     self.pairing.connect_device(idx, &mut self.engine);
                 }
+                KodoAction::CancelBtConnect => {
+                    self.pairing.cancel_connect(&mut self.engine);
+                }
+                KodoAction::ForgetPairedDevice(idx) => {
+                    self.pairing.forget_device(idx, &mut self.engine, now_s);
+                }
                 KodoAction::RespondSspConfirm { accepted } => {
                     self.pairing
                         .respond_ssp(accepted, now_ms, &mut self.engine);

@@ -262,6 +262,8 @@ pub fn kodo_action_to_hal_commands(action: KodoAction) -> HalCommandBatch {
         | KodoAction::StartBtPairing
         | KodoAction::CancelBtPairing { .. }
         | KodoAction::ConnectPairedDevice(_)
+        | KodoAction::CancelBtConnect
+        | KodoAction::ForgetPairedDevice(_)
         | KodoAction::RespondSspConfirm { .. }
         | KodoAction::RetryCarPlay
         | KodoAction::RequestRebootToStock

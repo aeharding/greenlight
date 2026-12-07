@@ -91,6 +91,7 @@ pub struct KodoEngine {
     pub(crate) carplay_fault: Option<StackStr<64>>,
     pub(crate) standby_mode: StandbyMode,
     pub(crate) standby_row_idx: usize,
+    pub(crate) row_forget_focus: bool,
     pub(crate) standby_wait_elapsed_s: f32,
     pub(crate) pairing_active: bool,
     pub(crate) pairing_remaining_s: f32,
@@ -229,6 +230,7 @@ impl KodoEngine {
             carplay_fault: None,
             standby_mode: StandbyMode::DeviceList,
             standby_row_idx: 0,
+            row_forget_focus: false,
             standby_wait_elapsed_s: 0.0,
             pairing_active: false,
             pairing_remaining_s: PAIRING_WINDOW_SECS,
@@ -417,12 +419,13 @@ impl KodoEngine {
         if self.standby_row_idx > max_standby_row {
             self.standby_row_idx = max_standby_row;
         }
-        if self.screen == Screen::CarPlayStandby
-            && self.standby_mode == StandbyMode::DeviceList
-            && self.paired_devices.is_empty()
-            && self.carplay_fault.is_none()
+        if self.row_forget_focus && self.is_paired_device_row_focused_and_forgettable().is_none() {
+            self.row_forget_focus = false;
+        }
+        if let Some(ConfirmKind::ForgetPairedDevice { index, .. }) = self.confirm
+            && index >= self.paired_devices.len()
         {
-            self.standby_mode = StandbyMode::Pairing;
+            self.confirm = None;
         }
         self.rebuild_carplay_settings_rows();
         self.sync_frame_immediate();
@@ -818,6 +821,25 @@ impl KodoEngine {
             ConfirmKind::ClearPairings => {
                 if accepted {
                     self.push_action(KodoAction::RequestClearPairings);
+                }
+            }
+            ConfirmKind::ForgetPairedDevice { index, .. } => {
+                if accepted && index < self.paired_devices.len() {
+                    self.paired_devices.remove(index);
+                    self.row_forget_focus = false;
+                    if !self.carplay_live {
+                        if let Some(first) = self.paired_devices.first() {
+                            self.carplay_device_name = first.name;
+                        } else {
+                            self.carplay_device_name.clear();
+                        }
+                    }
+                    let max_standby_row = self.paired_devices.len();
+                    if self.standby_row_idx > max_standby_row {
+                        self.standby_row_idx = max_standby_row;
+                    }
+                    self.rebuild_carplay_settings_rows();
+                    self.push_action(KodoAction::ForgetPairedDevice(index));
                 }
             }
             ConfirmKind::UninstallStep1 => {
@@ -1664,8 +1686,68 @@ impl KodoEngine {
         }
     }
 
+    pub(crate) fn is_paired_device_row_focused_and_forgettable(&self) -> Option<usize> {
+        match self.screen {
+            Screen::CarPlayStandby if self.standby_mode == StandbyMode::DeviceList => {
+                let idx = self.standby_row_idx;
+                self.paired_devices
+                    .get(idx)
+                    .is_some_and(|d| !d.connecting)
+                    .then_some(idx)
+            }
+            Screen::Settings if self.set_zone == SettingsZone::Pane => {
+                let row = self
+                    .settings
+                    .get(self.set_cat_idx)?
+                    .rows
+                    .get(self.set_row_idx)?;
+                if let SettingRowId::CarPlayPairedDevice(idx) = row.id {
+                    self.paired_devices
+                        .get(idx)
+                        .is_some_and(|d| !d.connecting)
+                        .then_some(idx)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn open_forget_device_confirm(&mut self, idx: usize) {
+        if let Some(&dev) = self.paired_devices.get(idx)
+            && !dev.connecting
+        {
+            self.row_forget_focus = false;
+            self.open_confirm(ConfirmKind::ForgetPairedDevice {
+                index: idx,
+                name: dev.name,
+                connected: dev.connected,
+            });
+        }
+    }
+
+    /// Cancel an in-flight connection attempt from DeviceList / Settings -> CarPlay cleanly in place.
+    /// Returns `true` if a connecting device was active and cancelled.
+    pub(crate) fn cancel_connecting_device(&mut self) -> bool {
+        let had_connecting = self.paired_devices.iter().any(|d| d.connecting);
+        if !had_connecting {
+            return false;
+        }
+        for d in &mut self.paired_devices {
+            d.connecting = false;
+        }
+        // Settle Standby header back to calm "CarPlay Standby" immediately instead of "Connecting to ...".
+        self.standby_wait_elapsed_s = STANDBY_RECONNECT_HINT_SECS;
+        self.row_forget_focus = false;
+        self.rebuild_carplay_settings_rows();
+        self.push_action(KodoAction::CancelBtConnect);
+        true
+    }
+
     pub(crate) fn enter_carplay_standby(&mut self, force_pairing: bool) {
         self.user_navigated_from_boot = true;
+        self.row_forget_focus = false;
         if !force_pairing && self.carplay_fault.is_some() {
             self.standby_mode = StandbyMode::Fault;
         } else if force_pairing || self.paired_devices.is_empty() {
@@ -1705,6 +1787,9 @@ impl KodoEngine {
         let was_carplay = self.screen == Screen::CarPlay;
         let was_standby = self.screen == Screen::CarPlayStandby;
         let was_maps = self.screen == Screen::Maps;
+        if scr != self.screen {
+            self.row_forget_focus = false;
+        }
         if was_standby && scr != Screen::CarPlayStandby && scr != Screen::Reverse {
             self.stop_pairing_if_active();
         }
@@ -1782,11 +1867,13 @@ impl KodoEngine {
         }
         // FMVSS 111: dismiss any non-SSP confirmation overlay & abort any active hold at 0 ms!
         self.abort_uninstall_hold(true);
+        self.row_forget_focus = false;
         if matches!(
             self.confirm,
             Some(
                 ConfirmKind::RebootToStock
                     | ConfirmKind::ClearPairings
+                    | ConfirmKind::ForgetPairedDevice { .. }
                     | ConfirmKind::UninstallStep1
                     | ConfirmKind::UninstallHold
                     | ConfirmKind::UsbKeyPrompt { .. }

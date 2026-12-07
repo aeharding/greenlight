@@ -1156,6 +1156,64 @@ pub fn run() -> Result<(), String> {
     step_settled(&mut p2b, 45, &mut pt);
     shot("48-p2b-system-usb-update-row", &p2b, &mut renderer)?;
 
+    // 49..54: Drive #5 BT Forget Paired Device + Cancel Pairing/Connecting in List
+    let mut bt_t = 0.0f64;
+    let mut bt_eng = KodoEngine::new_live();
+    bt_eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+        PairedDeviceUi::new("Sarah's iPhone", true, false),
+    ]);
+    step_settled(&mut bt_eng, 20, &mut bt_t);
+    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t); // -> Standby DeviceList
+    step_settled(&mut bt_eng, 60, &mut bt_t);
+    // 49. StandbyMode::DeviceList focused non-connecting row ("Connect | Forget" idle)
+    shot("49-bt-standby-focused-forget-idle", &bt_eng, &mut renderer)?;
+
+    // 50. StandbyMode::DeviceList HardKey::Right -> "Forget" amber Medium + 54px beam
+    bt_eng.handle_input(KodoInput::KeyPress(HardKey::Right), bt_t);
+    step_settled(&mut bt_eng, 8, &mut bt_t);
+    shot("50-bt-standby-forget-focused", &bt_eng, &mut renderer)?;
+
+    // 51. ConfirmKind::ForgetPairedDevice modal (default LEFT Cancel, warm amber)
+    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t);
+    step_settled(&mut bt_eng, 35, &mut bt_t);
+    shot("51-bt-forget-confirm-modal", &bt_eng, &mut renderer)?;
+
+    // 52. StandbyMode::DeviceList connecting row ("Connecting… | Cancel" + 58px silver beam)
+    bt_eng.handle_input(KodoInput::KeyPress(HardKey::Back), bt_t);
+    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t);
+    step_settled(&mut bt_eng, 30, &mut bt_t);
+    shot("52-bt-standby-connecting-cancel", &bt_eng, &mut renderer)?;
+
+    // 53. Settings -> CarPlay: active pairing countdown ("01:42 | Cancel") + focused paired row
+    bt_eng.handle_input(KodoInput::KeyPress(HardKey::Back), bt_t); // cancel connect
+    bt_eng.handle_input(KodoInput::GoScreen(Screen::Settings), bt_t);
+    bt_eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        bt_t,
+    );
+    bt_eng.set_pairing_state(true, 102.0, false, "Mazda Greenlight");
+    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t); // Rail -> Pane
+    for _ in 0..3 {
+        bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t); // focus Alex's iPhone
+    }
+    bt_eng.handle_input(KodoInput::KeyPress(HardKey::Right), bt_t); // focus Forget
+    step_settled(&mut bt_eng, 45, &mut bt_t);
+    shot("53-bt-settings-carplay-forget-and-cancel", &bt_eng, &mut renderer)?;
+
+    // 54. StandbyMode::DeviceList empty state after forgetting last phone ("Pair New iPhone ›")
+    bt_eng.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
+    bt_eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, false)]);
+    bt_eng.handle_input(KodoInput::GoScreen(Screen::Home), bt_t);
+    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t); // -> DeviceList
+    step_settled(&mut bt_eng, 40, &mut bt_t);
+    bt_eng.handle_input(KodoInput::KeyPress(HardKey::Right), bt_t);
+    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t); // Forget confirm
+    bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t); // Right ("Forget")
+    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t); // Confirm forget
+    step_settled(&mut bt_eng, 45, &mut bt_t);
+    shot("54-bt-standby-empty-after-forget", &bt_eng, &mut renderer)?;
+
     // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
     let b0 = Instant::now();
     for _ in 0..120 {

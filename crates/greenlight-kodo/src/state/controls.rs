@@ -58,6 +58,7 @@ impl KodoEngine {
                 }
             }
             Screen::CarPlayStandby => {
+                self.row_forget_focus = false;
                 if self.standby_mode == StandbyMode::DeviceList {
                     let row_len = (self.paired_devices.len() + 1) as i32; // paired phones + "Pair New iPhone"
                     let next = (self.standby_row_idx as i32) + delta;
@@ -70,6 +71,7 @@ impl KodoEngine {
             }
             Screen::Settings => match self.set_zone {
                 SettingsZone::Rail => {
+                    self.row_forget_focus = false;
                     let next_cat = (self.set_cat_idx as i32) + delta;
                     if next_cat < 0 || next_cat >= self.settings.len() as i32 {
                         self.springs.cat_x.vel += (delta as f32) * 320.0;
@@ -81,6 +83,7 @@ impl KodoEngine {
                     }
                 }
                 SettingsZone::Pane => {
+                    self.row_forget_focus = false;
                     let row_len = self.settings[self.set_cat_idx].rows.len() as i32;
                     let next_row = (self.set_row_idx as i32) + delta;
                     if next_row < 0 || next_row >= row_len {
@@ -223,11 +226,18 @@ impl KodoEngine {
                 StandbyMode::DeviceList => {
                     let row_i = self.standby_row_idx;
                     if row_i < self.paired_devices.len() {
-                        self.activate_settings_action(SettingsRowAction::ConnectPairedDevice(
-                            row_i,
-                        ));
+                        if self.paired_devices[row_i].connecting {
+                            self.cancel_connecting_device();
+                        } else if self.row_forget_focus {
+                            self.open_forget_device_confirm(row_i);
+                        } else {
+                            self.activate_settings_action(SettingsRowAction::ConnectPairedDevice(
+                                row_i,
+                            ));
+                        }
                     } else {
                         // Bottom row: "Pair New iPhone ›"
+                        self.row_forget_focus = false;
                         self.enter_carplay_standby(true);
                     }
                 }
@@ -251,6 +261,13 @@ impl KodoEngine {
                     self.sync_settings_scroll(false);
                 }
                 SettingsZone::Pane => {
+                    if self.row_forget_focus {
+                        if let Some(dev_idx) = self.is_paired_device_row_focused_and_forgettable() {
+                            self.open_forget_device_confirm(dev_idx);
+                            return;
+                        }
+                        self.row_forget_focus = false;
+                    }
                     let cat_i = self.set_cat_idx;
                     let row_i = self.set_row_idx;
                     match self.settings[cat_i].rows[row_i].kind {
@@ -315,9 +332,16 @@ impl KodoEngine {
             self.cancel_confirm();
             return;
         }
+        if self.row_forget_focus {
+            self.row_forget_focus = false;
+            return;
+        }
         match self.screen {
             Screen::Reverse => {}
             Screen::CarPlayStandby => {
+                if self.standby_mode == StandbyMode::DeviceList && self.cancel_connecting_device() {
+                    return;
+                }
                 self.stop_pairing_if_active();
                 self.go_screen(Screen::Home);
             }
@@ -495,6 +519,7 @@ impl KodoEngine {
                         self.apply_map_pan_screen_delta(0.0, -85.0);
                     }
                 } else if self.screen == Screen::Settings && self.set_zone == SettingsZone::Rail {
+                    self.row_forget_focus = false;
                     self.set_zone = SettingsZone::Pane;
                     self.set_row_idx = 0;
                     self.set_scroll_idx = 0;
@@ -524,6 +549,7 @@ impl KodoEngine {
                     && self.set_zone == SettingsZone::Pane
                     && self.set_row_idx == 0
                 {
+                    self.row_forget_focus = false;
                     self.set_zone = SettingsZone::Rail;
                 } else {
                     self.cmd_rotate(-1);
@@ -540,6 +566,10 @@ impl KodoEngine {
                 if self.confirm.is_some() && self.screen != Screen::Reverse {
                     self.abort_uninstall_hold(false);
                     self.confirm_focus_right = false;
+                    return;
+                }
+                if self.screen != Screen::Reverse && self.row_forget_focus {
+                    self.row_forget_focus = false;
                     return;
                 }
                 if self.screen == Screen::Maps {
@@ -561,6 +591,12 @@ impl KodoEngine {
                 if self.confirm.is_some() && self.screen != Screen::Reverse {
                     self.abort_uninstall_hold(false);
                     self.confirm_focus_right = true;
+                    return;
+                }
+                if self.screen != Screen::Reverse
+                    && self.is_paired_device_row_focused_and_forgettable().is_some()
+                {
+                    self.row_forget_focus = true;
                     return;
                 }
                 if self.screen == Screen::Maps {

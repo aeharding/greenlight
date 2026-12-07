@@ -474,6 +474,8 @@ pub trait BluetoothBackend: Send {
     fn set_pairable(&mut self, enabled: bool);
     fn respond_ssp(&mut self, device_addr: &str, accepted: bool);
     fn connect_device(&mut self, device_addr: &str);
+    fn disconnect_device(&mut self, device_addr: &str);
+    fn forget_device(&mut self, device_addr: &str, device_name: &str);
     fn clear_all_pairings(&mut self);
     fn retry_carplay(&mut self);
     fn request_reboot_to_stock(&mut self);
@@ -488,6 +490,8 @@ pub struct MockBluetoothBackend {
     pub pairable_calls: Vec<bool>,
     pub ssp_responses: Vec<(String, bool)>,
     pub connect_calls: Vec<String>,
+    pub disconnect_calls: Vec<String>,
+    pub forget_calls: Vec<(String, String)>,
     pub clear_pairings_calls: u32,
     pub retry_carplay_calls: u32,
     pub reboot_to_stock_calls: u32,
@@ -510,6 +514,15 @@ impl BluetoothBackend for MockBluetoothBackend {
 
     fn connect_device(&mut self, device_addr: &str) {
         self.connect_calls.push(device_addr.to_string());
+    }
+
+    fn disconnect_device(&mut self, device_addr: &str) {
+        self.disconnect_calls.push(device_addr.to_string());
+    }
+
+    fn forget_device(&mut self, device_addr: &str, device_name: &str) {
+        self.forget_calls
+            .push((device_addr.to_string(), device_name.to_string()));
     }
 
     fn clear_all_pairings(&mut self) {
@@ -688,9 +701,20 @@ impl<B: BluetoothBackend> PairingController<B> {
         }
     }
 
-    /// Initiate connection to paired iPhone index `idx`.
+    /// Initiate connection to paired iPhone index `idx` (cancelling any prior in-flight connect).
     pub fn connect_device(&mut self, idx: usize, engine: &mut KodoEngine) {
         if let Some(dev) = self.paired_devices.get(idx).cloned() {
+            let prev_connecting: Vec<String> = self
+                .paired_devices
+                .iter()
+                .filter(|d| d.connecting && !d.address.eq_ignore_ascii_case(&dev.address))
+                .map(|d| d.address.clone())
+                .collect();
+            for prev_addr in prev_connecting {
+                if is_valid_bt_mac(&prev_addr) {
+                    self.backend.disconnect_device(&prev_addr);
+                }
+            }
             for d in &mut self.paired_devices {
                 d.connecting = d.address == dev.address;
             }
@@ -699,6 +723,55 @@ impl<B: BluetoothBackend> PairingController<B> {
             }
             self.sync_devices_to_kodo(engine);
         }
+    }
+
+    /// Cancel any in-flight Bluetooth connect attempt (and stop any active pairing/handoff timers).
+    pub fn cancel_connect(&mut self, engine: &mut KodoEngine) {
+        let connecting_addrs: Vec<String> = self
+            .paired_devices
+            .iter()
+            .filter(|d| d.connecting)
+            .map(|d| d.address.clone())
+            .collect();
+        for d in &mut self.paired_devices {
+            d.connecting = false;
+        }
+        for addr in connecting_addrs {
+            if is_valid_bt_mac(&addr) {
+                self.backend.disconnect_device(&addr);
+            }
+        }
+        if self.discoverable_until_ms.is_some() || self.post_ssp_handoff_until_ms.is_some() {
+            self.cancel_pairing(false, engine);
+        }
+        self.sync_devices_to_kodo(engine);
+    }
+
+    /// Forget paired iPhone index `idx`: cancels active SSP/pairing/connect for that device,
+    /// validates strict MAC before sending `disconnect`+`untrust`+`remove` to BlueZ + syncing
+    /// persistent vaults, removes immediately from the list, and updates Kodo UI cleanly.
+    pub fn forget_device(&mut self, idx: usize, engine: &mut KodoEngine, now_s: f64) {
+        let Some(dev) = self.paired_devices.get(idx).cloned() else {
+            return;
+        };
+        if let Some(ref ssp) = self.active_ssp
+            && ssp.device_addr.eq_ignore_ascii_case(&dev.address)
+        {
+            let ssp_addr = ssp.device_addr.clone();
+            self.active_ssp = None;
+            if is_valid_bt_mac(&ssp_addr) {
+                self.backend.respond_ssp(&ssp_addr, false);
+            }
+            engine.handle_input(KodoInput::SspConfirmCleared, now_s);
+        }
+        if self.discoverable_until_ms.is_some() || self.post_ssp_handoff_until_ms.is_some() {
+            self.cancel_pairing(false, engine);
+        }
+        self.paired_devices.remove(idx);
+        if is_valid_bt_mac(&dev.address) {
+            self.backend.forget_device(&dev.address, &dev.name);
+        }
+        self.sync_devices_to_kodo(engine);
     }
 
     /// Wipe all paired iPhones from BlueZ + runtime + GL_DATA pairing list + Kodo UI.
@@ -1066,6 +1139,24 @@ pub fn build_post_ssp_accept_cmds(addr: &str) -> Vec<String> {
         cmds.push(trust);
     }
     cmds
+}
+
+/// Build strictly validated `bluetoothctl` command sequence to disconnect, untrust, and remove a
+/// paired device. Returns empty `Vec` on any non-MAC input to eliminate stdin/argv injection.
+pub fn build_forget_device_cmds(addr: &str) -> Vec<String> {
+    if !is_valid_bt_mac(addr) {
+        return Vec::new();
+    }
+    vec![
+        format!("disconnect {addr}"),
+        format!("untrust {addr}"),
+        format!("remove {addr}"),
+    ]
+}
+
+/// Build strictly validated `bluetoothctl` disconnect command (`None` on any non-MAC input).
+pub fn build_disconnect_device_cmd(addr: &str) -> Option<String> {
+    is_valid_bt_mac(addr).then(|| format!("disconnect {addr}"))
 }
 
 fn should_log_bluez_pty_line(line: &str) -> bool {
@@ -1675,6 +1766,8 @@ pub mod linux_bluez {
         SetPairable(bool),
         RespondSsp(String, bool),
         Connect(String),
+        Disconnect(String),
+        ForgetDevice { addr: String, name: String },
         ClearAllPairings,
         RetryCarPlay,
         RebootToStock,
@@ -1728,6 +1821,23 @@ pub mod linux_bluez {
                 let _ = self
                     .cmd_tx
                     .try_send(WorkerCmd::Connect(device_addr.to_string()));
+            }
+        }
+
+        fn disconnect_device(&mut self, device_addr: &str) {
+            if is_valid_bt_mac(device_addr) {
+                let _ = self
+                    .cmd_tx
+                    .try_send(WorkerCmd::Disconnect(device_addr.to_string()));
+            }
+        }
+
+        fn forget_device(&mut self, device_addr: &str, device_name: &str) {
+            if is_valid_bt_mac(device_addr) {
+                let _ = self.cmd_tx.try_send(WorkerCmd::ForgetDevice {
+                    addr: device_addr.to_string(),
+                    name: device_name.to_string(),
+                });
             }
         }
 
@@ -2808,6 +2918,92 @@ pub mod linux_bluez {
                             }
                         }
                     }
+                    WorkerCmd::Disconnect(addr) => {
+                        if let Some(disc_cmd) = build_disconnect_device_cmd(&addr) {
+                            if pending_connect_addr
+                                .as_deref()
+                                .is_some_and(|p| p.eq_ignore_ascii_case(&addr))
+                            {
+                                pending_connect_addr = None;
+                            }
+                            if let Some(ref mut s) = session
+                                && s.init_gate.is_ready()
+                            {
+                                if !s.write_cmd(&disc_cmd)
+                                    && let Some(old) = session.take()
+                                {
+                                    old.close_and_reap();
+                                }
+                            } else if let Some(bt_bin) = find_binary(&[
+                                "/usr/bin/bluetoothctl",
+                                "/bin/bluetoothctl",
+                                "/usr/sbin/bluetoothctl",
+                            ]) {
+                                let _ = run_status_with_timeout(
+                                    Command::new(&bt_bin).args(["disconnect", &addr]),
+                                    SUBPROCESS_TIMEOUT,
+                                );
+                            }
+                        }
+                    }
+                    WorkerCmd::ForgetDevice { addr, name } => {
+                        // Strict 17-char XX:XX:XX:XX:XX:XX validation prevents injection!
+                        let forget_cmds = build_forget_device_cmds(&addr);
+                        if !forget_cmds.is_empty() {
+                            if pending_connect_addr
+                                .as_deref()
+                                .is_some_and(|p| p.eq_ignore_ascii_case(&addr))
+                            {
+                                pending_connect_addr = None;
+                            }
+                            paired_accum.retain(|(a, _)| !a.eq_ignore_ascii_case(&addr));
+                            last_emitted_paired.retain(|(a, _)| !a.eq_ignore_ascii_case(&addr));
+                            if last_dev_addr.eq_ignore_ascii_case(&addr) {
+                                last_dev_addr.clear();
+                                last_dev_name = "iPhone".to_string();
+                            }
+                            // Run disconnect + untrust + remove synchronously in worker thread
+                            // before vault persistence so /var/lib/bluetooth is already updated!
+                            if let Some(ref mut s) = session
+                                && s.init_gate.is_ready()
+                            {
+                                for cmd in &forget_cmds {
+                                    if !s.write_cmd(cmd) {
+                                        if let Some(old) = session.take() {
+                                            old.close_and_reap();
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(bt_bin) = find_binary(&[
+                                "/usr/bin/bluetoothctl",
+                                "/bin/bluetoothctl",
+                                "/usr/sbin/bluetoothctl",
+                            ]) {
+                                for subcmd in ["disconnect", "untrust", "remove"] {
+                                    let _ = run_status_with_timeout(
+                                        Command::new(&bt_bin).args([subcmd, &addr]),
+                                        SUBPROCESS_TIMEOUT,
+                                    );
+                                }
+                            }
+                            persist_rt.remove_carplay_pairing_by_bt_mac_or_name(&addr, &name);
+                            persist_rt.on_bluetooth_bond_change(last_emitted_paired.len());
+                            if last_emitted_paired.is_empty()
+                                && let Some(persist_dir) = detect_persistent_data_dir()
+                            {
+                                clear_legacy_paired_mac_nofollow(&persist_dir);
+                            }
+                            next_fs_scan_at = Instant::now() + FS_SCAN_INTERVAL_SETTLED;
+                            let _ = ev_tx.try_send(BtBackendEvent::PairedDevices(
+                                last_emitted_paired.clone(),
+                            ));
+                            let _ = ev_tx.try_send(BtBackendEvent::Notice(
+                                "Device Removed".to_string(),
+                            ));
+                        }
+                    }
                     WorkerCmd::ClearAllPairings => {
                         // P0-3c: Clear paired_accum immediately so deleted devices NEVER resurrect!
                         discoverable_on = false;
@@ -3686,5 +3882,123 @@ mod tests {
             pair_retry.on_set_discoverable(false, 2_500),
             vec!["discoverable off"]
         );
+    }
+
+    #[test]
+    fn drive5_forget_paired_device_cancel_connect_and_mac_injection_guard() {
+        // 1. Strict MAC validation prevents bluetoothctl stdin/argv injection!
+        assert_eq!(
+            build_forget_device_cmds("AA:BB:CC:DD:EE:FF"),
+            vec![
+                "disconnect AA:BB:CC:DD:EE:FF",
+                "untrust AA:BB:CC:DD:EE:FF",
+                "remove AA:BB:CC:DD:EE:FF",
+            ]
+        );
+        assert_eq!(
+            build_disconnect_device_cmd("AA:BB:CC:DD:EE:FF"),
+            Some("disconnect AA:BB:CC:DD:EE:FF".to_string())
+        );
+        for bad in [
+            "AA:BB:CC:DD:EE:FF\nremove all",
+            "AA:BB:CC:DD:EE:FF; rm -rf /",
+            "not-a-mac",
+            "",
+            "carplay:Alex's iPhone",
+        ] {
+            assert!(
+                build_forget_device_cmds(bad).is_empty(),
+                "must reject injected/invalid MAC: {bad:?}"
+            );
+            assert!(
+                build_disconnect_device_cmd(bad).is_none(),
+                "must reject injected/invalid MAC: {bad:?}"
+            );
+        }
+
+        // 2. PairingController: connect switch cancels prior connect, cancel_connect disconnects,
+        //    and forget_device cancels active pairing/SSP, removes immediately, and reconciles cleanly!
+        let mut engine = KodoEngine::new_live();
+        let mut ctrl = PairingController::new(MockBluetoothBackend::default());
+        ctrl.backend_mut()
+            .pending_events
+            .push(BtBackendEvent::PairedDevices(vec![
+                ("AA:BB:CC:DD:EE:01".into(), "Alex's iPhone".into()),
+                ("AA:BB:CC:DD:EE:02".into(), "Sarah's iPhone".into()),
+            ]));
+        ctrl.tick(1_000, &mut engine, 1.0);
+        assert_eq!(ctrl.paired_devices().len(), 2);
+        assert_eq!(engine.paired_devices().len(), 2);
+
+        // Connect device 0 -> switch to device 1 -> disconnects 0 before connecting 1!
+        ctrl.connect_device(0, &mut engine);
+        assert!(ctrl.paired_devices()[0].connecting);
+        assert_eq!(ctrl.backend().connect_calls, vec!["AA:BB:CC:DD:EE:01"]);
+        ctrl.connect_device(1, &mut engine);
+        assert!(!ctrl.paired_devices()[0].connecting);
+        assert!(ctrl.paired_devices()[1].connecting);
+        assert_eq!(ctrl.backend().disconnect_calls, vec!["AA:BB:CC:DD:EE:01"]);
+        assert_eq!(
+            ctrl.backend().connect_calls,
+            vec!["AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"]
+        );
+
+        // Cancel connect while pairing/discoverable is active stops both connect & discoverable!
+        ctrl.start_pairing(2_000, &mut engine);
+        assert!(ctrl.is_discoverable());
+        ctrl.cancel_connect(&mut engine);
+        assert!(!ctrl.paired_devices()[1].connecting);
+        assert!(!ctrl.is_discoverable());
+        assert_eq!(
+            ctrl.backend().disconnect_calls,
+            vec!["AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"]
+        );
+        assert!(ctrl.backend().discoverable_calls.last() == Some(&(false, 0)));
+
+        // Out-of-bounds forget is safe no-op.
+        ctrl.forget_device(99, &mut engine, 2.5);
+        assert_eq!(ctrl.paired_devices().len(), 2);
+        assert!(ctrl.backend().forget_calls.is_empty());
+
+        // Forget device 0 while an SSP request for it is active cancels SSP FIRST!
+        ctrl.inject_ssp_request(
+            "AA:BB:CC:DD:EE:01".into(),
+            "Alex's iPhone".into(),
+            123_456,
+            3_000,
+            &mut engine,
+            3.0,
+        );
+        assert!(ctrl.active_ssp().is_some());
+        ctrl.forget_device(0, &mut engine, 3.1);
+        assert!(ctrl.active_ssp().is_none());
+        assert_eq!(
+            ctrl.backend().ssp_responses,
+            vec![("AA:BB:CC:DD:EE:01".into(), false)]
+        );
+        assert_eq!(
+            ctrl.backend().forget_calls,
+            vec![("AA:BB:CC:DD:EE:01".into(), "Alex's iPhone".into())]
+        );
+        assert_eq!(ctrl.paired_devices().len(), 1);
+        assert_eq!(ctrl.paired_devices()[0].address, "AA:BB:CC:DD:EE:02");
+        assert_eq!(engine.paired_devices().len(), 1);
+
+        // Reconcile authoritative BlueZ snapshot after forget -> zero resurrection!
+        ctrl.backend_mut()
+            .pending_events
+            .push(BtBackendEvent::PairedDevices(vec![(
+                "AA:BB:CC:DD:EE:02".into(),
+                "Sarah's iPhone".into(),
+            )]));
+        ctrl.tick(3_500, &mut engine, 3.5);
+        assert_eq!(ctrl.paired_devices().len(), 1);
+
+        // Forget last remaining device -> stays empty with zero auto-discoverable!
+        ctrl.forget_device(0, &mut engine, 4.0);
+        assert!(ctrl.paired_devices().is_empty());
+        assert!(engine.paired_devices().is_empty());
+        assert!(!ctrl.is_discoverable());
+        assert_eq!(ctrl.backend().forget_calls.len(), 2);
     }
 }
