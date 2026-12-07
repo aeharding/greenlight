@@ -323,6 +323,8 @@
 	adv7180: camera@20 {
 		compatible = "adi,adv7182";
 		reg = <0x20>;
+		adi,force-bt656-4;
+		adi,default-input = <0x0e>; /* ADV7182_INPUT_DIFF_CVBS_AIN1_AIN2 */
 		interrupt-parent = <&gpio6>;
 		interrupts = <16 IRQ_TYPE_LEVEL_LOW>; /* GPIO6_IO16 = GPIO 176 (ADV7182 IRQ) */
 
