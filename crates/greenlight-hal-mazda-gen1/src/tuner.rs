@@ -79,7 +79,14 @@ pub const SUBCMD_SCAN: u8 = 0x06;
 pub const SUBCMD_DIRECT_CONTROL: u8 = 0x09;
 pub const SUBCMD_MUTE: u8 = 0x24;
 pub const SUBCMD_VOLUME: u8 = 0x25;
+/// Verified `0x0187` NAVI interrupt subcommand (`libjcimod_am.so::VBS_AM_SourceSelect_svc @ 0x607c`: `mov r2, #77`).
+pub const SUBCMD_NAVI_INTERRUPT: u8 = 0x4D;
 pub const SUBCMD_SOURCE_SELECT: u8 = 0x68;
+
+/// Verified `0x0187 [0xA0, 0x4D, mode, 0x01]` NAVI interrupt modes (`VBS_AM_SourceSelect_svc @ 0x60b8..0x614c`).
+pub const NAVI_INTERRUPT_OFF: u8 = 0x01;
+pub const NAVI_INTERRUPT_ON_DUCK: u8 = 0x02;
+pub const NAVI_INTERRUPT_ON_NO_DUCK: u8 = 0x03;
 
 /// Verified `0x0187` mute action bytes (`libjcimod_am.so @ 0x4f68, 0x5368`, `libjcimod_radio.so @ 0x19264`).
 pub const MUTE_ACTION_UNMUTE: u8 = 0x01;
@@ -107,6 +114,9 @@ pub const AUDIO_SRC_CMUMEDIA: u8 = 0x10;
 pub const AUDIO_SRC_BTHF: u8 = 0x13;
 pub const AUDIO_SRC_NAVI: u8 = 0x14;
 pub const AUDIO_SRC_XM: u8 = 0x17;
+/// Verified Stock `RINGTONE_PROMPT` / `RINGTONEVOL` source index (`VBS_AM_GetSourceIndex @ 0x5be0`,
+/// `VBS_AM_GetSourceString @ 0x8fa8`): used by Stock `CPSIRI`, `CPINCALL`, and `CPALERTS`.
+pub const AUDIO_SRC_RINGTONE_PROMPT: u8 = 0x18;
 
 // Verified `0x0240` / `0x0242` LastMode source indices (`libjcimod_am.so::VBS_AM_GetLastModeSourceIndex @ 0x3e3c..0x42ac`)
 /// Stock Mazda 74.00.324A `VBS_AM_LAST_MODE_SRC_CARPLAY` (`0x4158`; read back as `"CARPLAY"` @ `0x85e4`).
@@ -430,6 +440,58 @@ pub fn encode_set_last_mode_cmd(active_src: u8, prev_src: u8, broadcast_src: u8)
     VipMessage {
         msg_id: MSG_AM_SET_LAST_MODE,
         payload: vec![active_src, prev_src, broadcast_src],
+    }
+}
+
+/// Encode a verified Stock Mazda v74 NAVI interrupt frame (`MSG_AM_VOLUME_MUTE = 0x0187`, len 4,
+/// `libjcimod_am.so::VBS_AM_SourceSelect_svc @ 0x6064..0x6150`):
+/// - `active = true, duck_media = false` (`DUCKING_OFF`): `[0xA0, 0x4D, 0x03, 0x01]`
+/// - `active = true, duck_media = true`: `[0xA0, 0x4D, 0x02, 0x01]`
+/// - `active = false`: `[0xA0, 0x4D, 0x01, 0x01]`
+pub fn encode_navi_interrupt_cmd(active: bool, duck_media: bool) -> VipMessage {
+    let mode = if !active {
+        NAVI_INTERRUPT_OFF
+    } else if duck_media {
+        NAVI_INTERRUPT_ON_DUCK
+    } else {
+        NAVI_INTERRUPT_ON_NO_DUCK
+    };
+    VipMessage {
+        msg_id: MSG_AM_VOLUME_MUTE,
+        payload: vec![VBS_CMD_PREFIX, SUBCMD_NAVI_INTERRUPT, mode, 0x01],
+    }
+}
+
+/// Encode verified Stock NAVI interrupt ON (`DUCKING_OFF` = `0x0187 [0xA0, 0x4D, 0x03, 0x01]`).
+/// Uses `DUCKING_OFF` so `greenlight-carplay-rx`'s smooth `-13.98 dB` software ducking avoids double-ducking.
+pub fn encode_navi_interrupt_on_cmd() -> VipMessage {
+    encode_navi_interrupt_cmd(true, false)
+}
+
+/// Encode verified Stock NAVI interrupt OFF (`0x0187 [0xA0, 0x4D, 0x01, 0x01]`).
+pub fn encode_navi_interrupt_off_cmd() -> VipMessage {
+    encode_navi_interrupt_cmd(false, false)
+}
+
+/// Encode verified Stock `RINGTONE_PROMPT` (`0x18`, Siri/Alerts) switch relative to `CMUMEDIA` (`0x10`):
+/// - `active = true`:  `0x01b4 [0xA0, 0x68, 0x18, 0x10]`
+/// - `active = false`: `0x01b4 [0xA0, 0x68, 0x10, 0x18]`
+pub fn encode_ringtone_prompt_cmd(active: bool) -> VipMessage {
+    if active {
+        encode_source_select_cmd(AUDIO_SRC_RINGTONE_PROMPT, AUDIO_SRC_CMUMEDIA)
+    } else {
+        encode_source_select_cmd(AUDIO_SRC_CMUMEDIA, AUDIO_SRC_RINGTONE_PROMPT)
+    }
+}
+
+/// Encode verified Stock `BTHF` (`0x13`, Phone Call) switch relative to `CMUMEDIA` (`0x10`):
+/// - `active = true`:  `0x01b4 [0xA0, 0x68, 0x13, 0x10]`
+/// - `active = false`: `0x01b4 [0xA0, 0x68, 0x10, 0x13]`
+pub fn encode_bthf_source_cmd(active: bool) -> VipMessage {
+    if active {
+        encode_source_select_cmd(AUDIO_SRC_BTHF, AUDIO_SRC_CMUMEDIA)
+    } else {
+        encode_source_select_cmd(AUDIO_SRC_CMUMEDIA, AUDIO_SRC_BTHF)
     }
 }
 

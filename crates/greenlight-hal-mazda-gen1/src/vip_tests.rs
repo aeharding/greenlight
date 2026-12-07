@@ -948,7 +948,7 @@ fn cold_boot_startup_handshake_drains_all_six_frames_and_respects_reverse_on_sys
 
 #[test]
 fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
-    use greenlight_hal::AudioEvent;
+    use greenlight_hal::{AudioEvent, AudioStream};
 
     let mut st = VipLinkState::new();
     let send = |st: &mut VipLinkState, msg_id: u16, payload: &[u8]| -> Vec<CarEvent> {
@@ -968,6 +968,7 @@ fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
             level: 0,
             max: 63,
             muted: false,
+            stream: AudioStream::Media,
         })]
     );
     // t=63484 RX 0x019b ff1f000000000000000000000001 -> vol=1 muted=false
@@ -981,6 +982,7 @@ fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
             level: 1,
             max: 63,
             muted: false,
+            stream: AudioStream::Media,
         })]
     );
     // t=63485 RX 0x019c ff0101010100ff000000 (AMP_Status_1: AudioPilot=1, Centerpoint=1, Bose=1)
@@ -1020,6 +1022,7 @@ fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
                 level: expected_vol,
                 max: 63,
                 muted: false,
+                stream: AudioStream::Media,
             })]
         );
     }
@@ -1031,6 +1034,7 @@ fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
             level: 1,
             max: 63,
             muted: true,
+            stream: AudioStream::Media,
         })]
     );
     assert_eq!(
@@ -1043,6 +1047,7 @@ fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
             level: 1,
             max: 63,
             muted: true,
+            stream: AudioStream::Media,
         })]
     );
 
@@ -1053,6 +1058,7 @@ fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
             level: 1,
             max: 63,
             muted: false,
+            stream: AudioStream::Media,
         })]
     );
     assert_eq!(
@@ -1065,6 +1071,7 @@ fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
             level: 2,
             max: 63,
             muted: false,
+            stream: AudioStream::Media,
         })]
     );
     assert_eq!(
@@ -1077,6 +1084,7 @@ fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
             level: 3,
             max: 63,
             muted: false,
+            stream: AudioStream::Media,
         })]
     );
 
@@ -1087,6 +1095,7 @@ fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
             level: 3,
             max: 63,
             muted: true,
+            stream: AudioStream::Media,
         })]
     );
     // Partial-mask 0x019b: 2-byte continuation mask with ONLY bit 11 (AMP_VOL = 19) keeps muted=true!
@@ -1097,6 +1106,7 @@ fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
             level: 19,
             max: 63,
             muted: true,
+            stream: AudioStream::Media,
         })]
     );
     // Partial-mask 0x019b: 1-byte mask with bit 1=0 & bit 2=1 (AMP_SYSTEM_MUTE = 1) stays muted!
@@ -1106,6 +1116,7 @@ fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
             level: 19,
             max: 63,
             muted: true,
+            stream: AudioStream::Media,
         })]
     );
     // Clearing both bit 1 and bit 2 unmutes while preserving vol=19!
@@ -1115,12 +1126,196 @@ fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
             level: 19,
             max: 63,
             muted: false,
+            stream: AudioStream::Media,
         })]
     );
     // Truncated / invalid frames fail closed (emit nothing).
     assert!(send(&mut st, 0x019b, &[0x80]).is_empty());
     assert!(send(&mut st, 0x019b, &[0xff, 0x1f, 0x00]).is_empty());
     assert!(send(&mut st, 0x01aa, &[0x99]).is_empty());
+}
+
+#[test]
+fn bose_0x019b_stream_flags_priority_sticky_partial_masks_and_stock_encoders() {
+    use crate::tuner;
+    use greenlight_hal::{AudioEvent, AudioStream};
+
+    // 1. Verify byte-exact Stock Bose source/interrupt TX frame encoders.
+    let navi_on = tuner::encode_navi_interrupt_on_cmd();
+    assert_eq!(navi_on.msg_id, 0x0187);
+    assert_eq!(navi_on.payload, vec![0xa0, 0x4d, 0x03, 0x01]);
+    let navi_duck = tuner::encode_navi_interrupt_cmd(true, true);
+    assert_eq!(navi_duck.msg_id, 0x0187);
+    assert_eq!(navi_duck.payload, vec![0xa0, 0x4d, 0x02, 0x01]);
+    let navi_off = tuner::encode_navi_interrupt_off_cmd();
+    assert_eq!(navi_off.msg_id, 0x0187);
+    assert_eq!(navi_off.payload, vec![0xa0, 0x4d, 0x01, 0x01]);
+    let siri_on = tuner::encode_ringtone_prompt_cmd(true);
+    assert_eq!(siri_on.msg_id, 0x01b4);
+    assert_eq!(siri_on.payload, vec![0xa0, 0x68, 0x18, 0x10]);
+    let siri_off = tuner::encode_ringtone_prompt_cmd(false);
+    assert_eq!(siri_off.msg_id, 0x01b4);
+    assert_eq!(siri_off.payload, vec![0xa0, 0x68, 0x10, 0x18]);
+    let call_on = tuner::encode_bthf_source_cmd(true);
+    assert_eq!(call_on.msg_id, 0x01b4);
+    assert_eq!(call_on.payload, vec![0xa0, 0x68, 0x13, 0x10]);
+    let call_off = tuner::encode_bthf_source_cmd(false);
+    assert_eq!(call_off.msg_id, 0x01b4);
+    assert_eq!(call_off.payload, vec![0xa0, 0x68, 0x10, 0x13]);
+
+    // 2. Verify Stock 0x019b priority order (bit 7 NAVI > bit 5 BTHF > bit 6 RINGTONE > Media).
+    assert_eq!(
+        resolve_amp_volume_stream(true, true, true),
+        AudioStream::Navigation
+    );
+    assert_eq!(
+        resolve_amp_volume_stream(false, true, true),
+        AudioStream::Telephony
+    );
+    assert_eq!(
+        resolve_amp_volume_stream(false, false, true),
+        AudioStream::Voice
+    );
+    assert_eq!(
+        resolve_amp_volume_stream(false, false, false),
+        AudioStream::Media
+    );
+
+    let mut st = VipLinkState::new();
+    let send = |st: &mut VipLinkState, msg_id: u16, payload: &[u8]| -> Vec<CarEvent> {
+        let raw = VipMessage {
+            msg_id,
+            payload: payload.to_vec(),
+        }
+        .encode();
+        st.on_rx_frame(&raw, false).1
+    };
+
+    // Baseline full-mask Media vol = 12 (all group flags 0).
+    assert_eq!(
+        send(
+            &mut st,
+            0x019b,
+            &[0xff, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12]
+        ),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 12,
+            max: 63,
+            muted: false,
+            stream: AudioStream::Media,
+        })]
+    );
+
+    // Full-mask with bit 7 (AMP_NAVI_VOL, byte offset 2+7 = 9) = 1 and bit 11 (AMP_VOL) = 28.
+    assert_eq!(
+        send(
+            &mut st,
+            0x019b,
+            &[0xff, 0x1f, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 28]
+        ),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 28,
+            max: 63,
+            muted: false,
+            stream: AudioStream::Navigation,
+        })]
+    );
+    assert_eq!(st.active_amp_volume_stream(), AudioStream::Navigation);
+
+    // Partial-mask sending ONLY bit 11 (AMP_VOL = 31) keeps sticky Navigation stream!
+    assert_eq!(
+        send(&mut st, 0x019b, &[0x80, 0x10, 31]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 31,
+            max: 63,
+            muted: false,
+            stream: AudioStream::Navigation,
+        })]
+    );
+
+    // Partial-mask clearing ONLY bit 7 (mask bit 7 = byte0 0x80, byte1 0x01, val = 0) updates
+    // sticky state silently back to Media without firing a spurious VolumeChanged event.
+    assert!(send(&mut st, 0x019b, &[0x80, 0x01, 0x00]).is_empty());
+    assert_eq!(st.active_amp_volume_stream(), AudioStream::Media);
+
+    // P1-1 regression: partial-mask 0x019b mute update ([0x02, 0x01] without bit 11 AMP_VOL)
+    // after NAVI vol=31 cleared back to Media MUST report Media's cached level (12), NOT 31!
+    assert_eq!(
+        send(&mut st, 0x019b, &[0x02, 0x01]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 12,
+            max: 63,
+            muted: true,
+            stream: AudioStream::Media,
+        })]
+    );
+    assert_eq!(
+        send(&mut st, 0x019b, &[0x02, 0x00]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 12,
+            max: 63,
+            muted: false,
+            stream: AudioStream::Media,
+        })]
+    );
+
+    // Entertainment mute (0x01aa) after Nav adjustment reports last Media level (12), not Nav (31)!
+    assert_eq!(
+        send(&mut st, 0x01aa, &[0x02]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 12,
+            max: 63,
+            muted: true,
+            stream: AudioStream::Media,
+        })]
+    );
+    assert_eq!(
+        send(&mut st, 0x01aa, &[0x01]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 12,
+            max: 63,
+            muted: false,
+            stream: AudioStream::Media,
+        })]
+    );
+
+    // Partial-mask with bit 5 (AMP_BTHF_VOL = 1) + bit 6 (AMP_RINGTONE_VOL = 1) + bit 11 (AMP_VOL = 24):
+    // mask = (1<<5)|(1<<6)|(1<<11) -> byte0 = 0x80 | 0x60 = 0xe0, byte1 = 0x10.
+    // Stock priority: BTHF (bit 5) wins over RINGTONE (bit 6) -> Telephony!
+    assert_eq!(
+        send(&mut st, 0x019b, &[0xe0, 0x10, 1, 1, 24]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 24,
+            max: 63,
+            muted: false,
+            stream: AudioStream::Telephony,
+        })]
+    );
+
+    // Clear bit 5 (BTHF = 0) while bit 6 (RINGTONE) remains sticky = 1; send bit 11 = 20 -> Voice!
+    // mask = (1<<5)|(1<<11) -> byte0 = 0x80 | 0x20 = 0xa0, byte1 = 0x10.
+    assert_eq!(
+        send(&mut st, 0x019b, &[0xa0, 0x10, 0, 20]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 20,
+            max: 63,
+            muted: false,
+            stream: AudioStream::Voice,
+        })]
+    );
+
+    // Clear bit 6 (RINGTONE = 0) and send bit 11 = 15 -> returns cleanly to Media!
+    // mask = (1<<6)|(1<<11) -> byte0 = 0x80 | 0x40 = 0xc0, byte1 = 0x10.
+    assert_eq!(
+        send(&mut st, 0x019b, &[0xc0, 0x10, 0, 15]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 15,
+            max: 63,
+            muted: false,
+            stream: AudioStream::Media,
+        })]
+    );
+    assert_eq!(st.active_amp_volume_stream(), AudioStream::Media);
 }
 
 #[test]

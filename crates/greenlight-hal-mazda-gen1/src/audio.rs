@@ -450,6 +450,17 @@ impl<H: AudioHardware> AudioDspRouter<H> {
         }
     }
 
+    /// True if `stream` currently holds active audio focus on this router.
+    pub const fn has_focus(&self, stream: AudioStream) -> bool {
+        match stream {
+            AudioStream::Media => self.media_active,
+            AudioStream::Navigation => self.nav_active,
+            AudioStream::Chime => self.chime_active,
+            AudioStream::Voice => self.voice_active,
+            AudioStream::Telephony => self.call_active,
+        }
+    }
+
     /// Which stream volume adjustments currently target (active prompt/call or sticky latch).
     pub fn latched_stream(&self, now_ms: u64) -> AudioStream {
         let active = self.active_stream();
@@ -629,6 +640,7 @@ impl<H: AudioHardware> AudioDspRouter<H> {
             level: clamped,
             max: self.cfg.max_volume,
             muted: reported_muted,
+            stream,
         }))
     }
 
@@ -642,6 +654,7 @@ impl<H: AudioHardware> AudioDspRouter<H> {
             level: self.stream_volume(target),
             max: self.cfg.max_volume,
             muted: reported_muted,
+            stream: target,
         }))
     }
 
@@ -697,6 +710,7 @@ impl<H: AudioHardware> AudioDspRouter<H> {
                     level: st.effective_volume,
                     max: st.max_volume,
                     muted: !st.active_stream.is_prompt_or_call() && st.music_muted,
+                    stream: st.active_stream,
                 })))
             }
             AudioCommand::ReleaseFocus { stream } => {
@@ -705,6 +719,7 @@ impl<H: AudioHardware> AudioDspRouter<H> {
                     level: st.effective_volume,
                     max: st.max_volume,
                     muted: !st.active_stream.is_prompt_or_call() && st.music_muted,
+                    stream: st.active_stream,
                 })))
             }
             AudioCommand::SetVolume { level } => Ok(Some(self.set_volume(level, now_ms)?)),
@@ -854,7 +869,8 @@ mod tests {
             CarEvent::Audio(AudioEvent::VolumeChanged {
                 level: 24,
                 max: 63,
-                muted: true
+                muted: true,
+                stream: AudioStream::Media,
             })
         );
         assert!(router.hardware().last_muted);
@@ -870,7 +886,8 @@ mod tests {
             CarEvent::Audio(AudioEvent::VolumeChanged {
                 level: 28,
                 max: 63,
-                muted: false
+                muted: false,
+                stream: AudioStream::Navigation,
             })
         );
         assert!(!router.hardware().last_muted);

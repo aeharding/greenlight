@@ -14,8 +14,9 @@
 
 use crate::tuner;
 use greenlight_hal::{
-    AudioEvent, CameraEvent, CarEvent, CarKey, IgnitionState, InputEvent, MAX_PLAUSIBLE_BATTERY_MV,
-    PowerEvent, ReverseSource, RotaryId, ShutdownReason, TunerBand, TunerEvent, VehicleEvent,
+    AudioEvent, AudioStream, CameraEvent, CarEvent, CarKey, IgnitionState, InputEvent,
+    MAX_PLAUSIBLE_BATTERY_MV, PowerEvent, ReverseSource, RotaryId, ShutdownReason, TunerBand,
+    TunerEvent, VehicleEvent,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -82,8 +83,10 @@ pub const MSG_REVERSE_LAMP: u16 = 0x0118;
 pub const MSG_ENGINE_INFO_1: u16 = 0x011e;
 /// Verified VBS Ready (`vim_app @ 0xdd00`, `"VBS Ready Received" @ 0x1be18`).
 pub const MSG_VBS_READY: u16 = 0x0144;
-/// Verified TAU/Bose `AMP_Status_2` (`libjcimod_can.so` + real Mazda3 capture: 2B continuation
-/// PID mask bits `0..12`, bit 0 `AMP_EVENT_MUTE`, bit 1 `AMP_SW_MUTE`, bit 2 `AMP_SYSTEM_MUTE`,
+/// Verified TAU/Bose `AMP_Status_2` (`libjcimod_can.so::MODCAN_DataReadyToParse_Private @ 0x19a1c`,
+/// `VBS_BUS_CAN_AMP_Status @ 0x16bcc..0x17b9c`, and real Mazda3 capture): 2B continuation PID mask
+/// bits `0..12` (bit 0 `AMP_EVENT_MUTE`, bit 1 `AMP_SW_MUTE`, bit 2 `AMP_SYSTEM_MUTE`,
+/// bit 5 `AMP_BTHF_VOL` flag, bit 6 `AMP_RINGTONE_VOL` flag, bit 7 `AMP_NAVI_VOL` flag,
 /// bit 11 `AMP_VOL` `0..=63`).
 pub const MSG_AMP_STATUS_2: u16 = 0x019b;
 /// Verified TAU/Bose `AMP_Status_1` (`libjcimod_can.so` + real Mazda3 capture: 2B continuation
@@ -109,13 +112,38 @@ pub fn parse_continuation_pid_mask(data: &[u8]) -> Option<(u16, usize)> {
     }
 }
 
-/// Decoded `0x019b` (`AMP_Status_2`) TAU/Bose live amplifier volume & mute state.
+/// Decoded `0x019b` (`AMP_Status_2`) TAU/Bose live amplifier volume, mute & active-group state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AmpStatus2 {
     pub event_mute: Option<bool>,
     pub sw_mute: Option<bool>,
     pub system_mute: Option<bool>,
+    /// Bit 5 (`0xa0b1` `AMP_BTHF_VOL`): boolean active-group flag (`1` when TAU volume targets BTHF/Call).
+    pub bthf_vol_active: Option<bool>,
+    /// Bit 6 (`0xa0b2` `AMP_RINGTONE_VOL`): boolean active-group flag (`1` when TAU volume targets Ringtone/Siri prompt).
+    pub ringtone_vol_active: Option<bool>,
+    /// Bit 7 (`0xa0b3` `AMP_NAVI_VOL`): boolean active-group flag (`1` when TAU volume targets Navigation interrupt).
+    pub navi_vol_active: Option<bool>,
     pub volume: Option<u8>,
+}
+
+/// Resolve the authoritative [`AudioStream`] for a TAU/Bose `0x019b` volume update in exact Stock
+/// `libjcimod_can.so::VBS_BUS_CAN_AMP_Status @ 0x17578..0x17b9c` priority order:
+/// `bit 7 NAVI` -> `bit 5 BTHF` -> `bit 6 RINGTONE` -> default `Media`.
+pub const fn resolve_amp_volume_stream(
+    navi_active: bool,
+    bthf_active: bool,
+    ringtone_active: bool,
+) -> AudioStream {
+    if navi_active {
+        AudioStream::Navigation
+    } else if bthf_active {
+        AudioStream::Telephony
+    } else if ringtone_active {
+        AudioStream::Voice
+    } else {
+        AudioStream::Media
+    }
 }
 
 /// Decode verified Mazda Gen-1 `0x019b` (`AMP_Status_2`, bits `0..12`).
@@ -131,6 +159,9 @@ pub fn decode_amp_status_2(payload: &[u8]) -> Option<AmpStatus2> {
                 0 => out.event_mute = Some(val != 0),
                 1 => out.sw_mute = Some(val != 0),
                 2 => out.system_mute = Some(val != 0),
+                5 => out.bthf_vol_active = Some(val != 0),
+                6 => out.ringtone_vol_active = Some(val != 0),
+                7 => out.navi_vol_active = Some(val != 0),
                 11 => out.volume = Some(val.min(AMP_MAX_VOLUME)),
                 _ => {}
             }
@@ -739,9 +770,16 @@ pub struct VipLinkState {
     tuner_signal_strength: u8,
     tuner_ps_name: Option<String>,
     last_amp_vol: Option<u8>,
+    last_amp_media_vol: Option<u8>,
+    last_amp_nav_vol: Option<u8>,
+    last_amp_voice_vol: Option<u8>,
+    last_amp_call_vol: Option<u8>,
     last_amp_sw_mute: bool,
     last_amp_sys_mute: bool,
     last_amp_muted: bool,
+    last_amp_bthf_vol: bool,
+    last_amp_ringtone_vol: bool,
+    last_amp_navi_vol: bool,
     last_amp_status_1: Option<AmpStatus1>,
     last_mode_status: Option<LastModeStatus>,
     pressed_buttons: Vec<CarKey>,
@@ -786,9 +824,16 @@ impl VipLinkState {
             tuner_signal_strength: 0,
             tuner_ps_name: None,
             last_amp_vol: None,
+            last_amp_media_vol: None,
+            last_amp_nav_vol: None,
+            last_amp_voice_vol: None,
+            last_amp_call_vol: None,
             last_amp_sw_mute: false,
             last_amp_sys_mute: false,
             last_amp_muted: false,
+            last_amp_bthf_vol: false,
+            last_amp_ringtone_vol: false,
+            last_amp_navi_vol: false,
             last_amp_status_1: None,
             last_mode_status: None,
             pressed_buttons: Vec::with_capacity(4),
@@ -803,6 +848,33 @@ impl VipLinkState {
     /// Last decoded `0x0242` (`LastModeStatus`) frame returned by VIP NVRAM.
     pub fn last_mode_status(&self) -> Option<LastModeStatus> {
         self.last_mode_status
+    }
+
+    /// Authoritative active volume stream from sticky `0x019b` group flags (`NAVI > BTHF > RINGTONE > Media`).
+    pub const fn active_amp_volume_stream(&self) -> AudioStream {
+        resolve_amp_volume_stream(
+            self.last_amp_navi_vol,
+            self.last_amp_bthf_vol,
+            self.last_amp_ringtone_vol,
+        )
+    }
+
+    const fn last_amp_vol_for_stream(&self, stream: AudioStream) -> Option<u8> {
+        match stream {
+            AudioStream::Media => self.last_amp_media_vol,
+            AudioStream::Navigation | AudioStream::Chime => self.last_amp_nav_vol,
+            AudioStream::Voice => self.last_amp_voice_vol,
+            AudioStream::Telephony => self.last_amp_call_vol,
+        }
+    }
+
+    fn set_last_amp_vol_for_stream(&mut self, stream: AudioStream, vol: u8) {
+        match stream {
+            AudioStream::Media => self.last_amp_media_vol = Some(vol),
+            AudioStream::Navigation | AudioStream::Chime => self.last_amp_nav_vol = Some(vol),
+            AudioStream::Voice => self.last_amp_voice_vol = Some(vol),
+            AudioStream::Telephony => self.last_amp_call_vol = Some(vol),
+        }
     }
 
     /// True if either VehicleBus Reverse indicator (`0x00c0[3]` or `0x0118[1]`) is currently active.
@@ -1188,8 +1260,19 @@ impl VipLinkState {
             }
             MSG_AMP_STATUS_2 => {
                 if let Some(st) = decode_amp_status_2(&msg.payload) {
+                    if let Some(bthf) = st.bthf_vol_active {
+                        self.last_amp_bthf_vol = bthf;
+                    }
+                    if let Some(ringtone) = st.ringtone_vol_active {
+                        self.last_amp_ringtone_vol = ringtone;
+                    }
+                    if let Some(navi) = st.navi_vol_active {
+                        self.last_amp_navi_vol = navi;
+                    }
+                    let stream = self.active_amp_volume_stream();
                     if let Some(vol) = st.volume {
                         self.last_amp_vol = Some(vol);
+                        self.set_last_amp_vol_for_stream(stream, vol);
                     }
                     if let Some(sw) = st.sw_mute {
                         self.last_amp_sw_mute = sw;
@@ -1201,10 +1284,16 @@ impl VipLinkState {
                         self.last_amp_muted = self.last_amp_sw_mute || self.last_amp_sys_mute;
                     }
                     if st.volume.is_some() || st.sw_mute.is_some() || st.system_mute.is_some() {
+                        let level = st
+                            .volume
+                            .or_else(|| self.last_amp_vol_for_stream(stream))
+                            .or(self.last_amp_vol)
+                            .unwrap_or(0);
                         events.push(CarEvent::Audio(AudioEvent::VolumeChanged {
-                            level: self.last_amp_vol.unwrap_or(0),
+                            level,
                             max: AMP_MAX_VOLUME,
                             muted: self.last_amp_muted,
+                            stream,
                         }));
                     }
                 }
@@ -1214,9 +1303,10 @@ impl VipLinkState {
                     self.last_amp_sw_mute = muted;
                     self.last_amp_muted = muted || self.last_amp_sys_mute;
                     events.push(CarEvent::Audio(AudioEvent::VolumeChanged {
-                        level: self.last_amp_vol.unwrap_or(0),
+                        level: self.last_amp_media_vol.or(self.last_amp_vol).unwrap_or(0),
                         max: AMP_MAX_VOLUME,
                         muted: self.last_amp_muted,
+                        stream: AudioStream::Media,
                     }));
                 }
             }
