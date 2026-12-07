@@ -1,24 +1,24 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * greenlight-v4l2-cam — ADV7182 -> IPU2 CSI1 V4L2 -> /dev/shm/greenlight-camera.bgra
+ * greenlight-v4l2-cam — ADV7182 -> IPU2 CSI1 -> IC_PRP -> IC_PRPVF -> /dev/shm/greenlight-camera.bgra
  *
- * Captures real BT.656-4 UYVY/YUYV frames from /dev/video7 (configuring NTSC-M
- * 60 Hz via VIDIOC_S_STD and 720x480 UYVY interlaced via VIDIOC_S_FMT directly
- * so v4l2-ctl/libv4l2 are not required in initramfs), copies each row once from
- * uncached CMA DMA into L1-cached RAM, converts directly to native 720x480
- * RGB565 (zero CPU scaling), and publishes lock-free into a 2-slot ping-pong
- * shared-memory surface (64-byte GLPR header + two 4096-aligned 692,224 B
- * slots) for tear-free 60 fps backup camera compositing under dynamic guides.
+ * Captures real Stock BT.656-4 UYVY/YUYV frames from /dev/video6 (ipu2_ic_prpvf
+ * capture, CSI_DATA_DEST=IC, 720x480 UYVY V4L2_FIELD_INTERLACED_BT field=9),
+ * copies each row once from uncached CMA DMA into L1-cached RAM, converts
+ * directly to native 720x480 RGB565 (zero CPU scaling), and publishes lock-free
+ * into a 2-slot ping-pong shared-memory surface (64-byte GLPR header + two
+ * 4096-aligned 692,224 B slots) for tear-free 60 fps backup camera compositing
+ * under dynamic guides.
  *
  * Eliminates the i.MX6Q IPUv3 CSI + ADV718x free-run -> live NTSC-M vertical
- * rolling-shutter erratum (Linux Documentation/userspace-api/media/drivers/imx-uapi.rst)
- * via clean driver/userspace separation:
- *   1. ADV7182 differential CVBS (0x00=0x0E, 0x52..0x60=0xB0), BT.656-4
- *      (0x04=0xD5, 0x31=0x12, 0xE5=0x25, 0xE6=0x85), pure black free-run (0x0C=0x02,
- *      0x0D=0x88), and 1x drive strength (0xF4=0x00) are owned exclusively by
- *      the kernel adv7180 driver (patch 0012 + DTS). This daemon performs ZERO
- *      raw I2C writes (never glitches BT.656 post-STREAMON and never desyncs
- *      kernel state->register_page).
+ * rolling-shutter erratum unconditionally via CSI -> IC hardware framing plus
+ * clean driver/userspace separation:
+ *   1. ADV7182 differential CVBS (0x00=0x0E, 0x52..0x60=0xB0), exact Stock
+ *      Mazda 74.00.324A BT.656-4 (0x04=0xD5, 0x31=0x02 NEWAVMODE=0, 0xE5=0x25,
+ *      0xE6=0x4F), pure black free-run (0x0C=0x02, 0x0D=0x88), and 1x drive
+ *      strength (0xF4=0x00) are owned exclusively by the kernel adv7180 driver
+ *      (patch 0012 + DTS). This daemon performs ZERO raw I2C writes (never
+ *      glitches BT.656 post-STREAMON and never desyncs state->register_page).
  *   2. Read-only polls ADV7182 STATUS1 (0x10 bit 0 = IN_LOCK) & STATUS3
  *      (0x13 bit 4 = FREE_RUN_ACT) over /dev/i2c-1 (0x20, registers 0x00..0x3F
  *      are page-mirrored so 0x0E is never touched) while Reverse is active:
@@ -26,12 +26,15 @@
  *      (0=legacy, 1=warming_up/unlocked, 2=hardware_locked_ready) and runs a
  *      1-shot VIDIOC_STREAMOFF -> re-QBUF -> VIDIOC_STREAMON V-sync snap +
  *      2-frame transient drop on the first hardware lock of each Reverse session.
- *   3. Enables V4L2_CID_ADV_FAST_SWITCH=1 and the i.MX6Q Frame Interval Monitor
- *      (V4L2_CID_IMX_FIM_ENABLE) with bounded non-blocking POLLPRI event drain
- *      (plus V4L2_BUF_FLAG_ERROR recovery).
+ *   3. Enables V4L2_CID_ADV_FAST_SWITCH=1 and i.MX6Q Frame Interval Monitor
+ *      (V4L2_CID_IMX_FIM_*) with automatic V4L2 subdev fallback for MC-centric
+ *      /dev/video6 (adv7182/adv7180 subdev for Fast Switch, ipu2_csi1 subdev
+ *      for FIM when active) and non-blocking POLLPRI event drain (plus
+ *      V4L2_BUF_FLAG_ERROR recovery), emitting zero spurious warnings.
  *
  * Copyright (C) 2026 Greenlight OS Contributors
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/i2c-dev.h>
@@ -53,7 +56,8 @@
 #include "cam_shm_rgb565.h"
 
 #define SHM_PATH "/dev/shm/greenlight-camera.bgra"
-#define DEFAULT_DEV "/dev/video7"
+#define DEFAULT_DEV "/dev/video6"
+#define V4L2_SYSFS_CLASS_DIR "/sys/class/video4linux"
 #define ADV7182_I2C_DEV "/dev/i2c-1"
 #define ADV7182_I2C_ADDR 0x20u
 #define REQ_SRC_W 720u
@@ -151,12 +155,88 @@ static int adv7182_read_reg(int i2c_fd, uint8_t reg, uint8_t *val) {
     return 0;
 }
 
-static int set_v4l2_ctrl(int fd, uint32_t id, int32_t value, const char *name) {
+static int is_v4l_subdev_entry(const char *name) {
+    if (name == NULL || strncmp(name, "v4l-subdev", 10) != 0 || name[10] == '\0') {
+        return 0;
+    }
+    for (const char *p = name + 10; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int open_v4l_subdev_by_names(const char *const *targets, size_t n_targets,
+                                    char *out_dev, size_t out_cap) {
+    DIR *dir = opendir(V4L2_SYSFS_CLASS_DIR);
+    if (dir == NULL) {
+        return -1;
+    }
+    int found_fd = -1;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (!is_v4l_subdev_entry(ent->d_name)) {
+            continue;
+        }
+        char name_path[128];
+        int n = snprintf(name_path, sizeof(name_path), "%s/%s/name",
+                         V4L2_SYSFS_CLASS_DIR, ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(name_path)) {
+            continue;
+        }
+        int nfd = open(name_path, O_RDONLY);
+        if (nfd < 0) {
+            continue;
+        }
+        char buf[128];
+        ssize_t r = read(nfd, buf, sizeof(buf) - 1u);
+        close(nfd);
+        if (r <= 0) {
+            continue;
+        }
+        buf[r] = '\0';
+        while (r > 0 && (buf[r - 1] == '\n' || buf[r - 1] == '\r' || buf[r - 1] == ' ')) {
+            buf[--r] = '\0';
+        }
+        int matched = 0;
+        for (size_t i = 0; i < n_targets; i++) {
+            if (strcmp(buf, targets[i]) == 0) {
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched) {
+            continue;
+        }
+        char dev_path[64];
+        int dn = snprintf(dev_path, sizeof(dev_path), "/dev/%s", ent->d_name);
+        if (dn <= 0 || (size_t)dn >= sizeof(dev_path)) {
+            continue;
+        }
+        int sfd = open(dev_path, O_RDWR | O_NONBLOCK);
+        if (sfd >= 0) {
+            if (out_dev != NULL && out_cap > 0u) {
+                snprintf(out_dev, out_cap, "%s", dev_path);
+            }
+            found_fd = sfd;
+            break;
+        }
+    }
+    closedir(dir);
+    return found_fd;
+}
+
+static int set_v4l2_ctrl_quiet(int fd, uint32_t id, int32_t value) {
     struct v4l2_control ctrl;
     memset(&ctrl, 0, sizeof(ctrl));
     ctrl.id = id;
     ctrl.value = value;
-    if (xioctl(fd, VIDIOC_S_CTRL, &ctrl) < 0) {
+    return xioctl(fd, VIDIOC_S_CTRL, &ctrl);
+}
+
+static int set_v4l2_ctrl(int fd, uint32_t id, int32_t value, const char *name) {
+    if (set_v4l2_ctrl_quiet(fd, id, value) < 0) {
         fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_S_CTRL %s (0x%08x=%d) unavailable (%s)\n",
                 name, id, value, strerror(errno));
         return -1;
@@ -290,31 +370,41 @@ int main(int argc, char **argv) {
 
     int i2c_fd = adv7182_open_i2c();
 
-    /* Configure NTSC-M 60 Hz before STREAMON so idle free-run stays 60 Hz 480-line (never 50 Hz PAL). */
+    /* Configure NTSC-M 60 Hz before STREAMON on legacy video nodes; MC-centric /dev/video6
+     * (V4L2_CAP_IO_MC) omits .vidioc_s_std (-ENOTTY/-EINVAL) and inherits kernel adv7180 NTSC-M. */
     v4l2_std_id std = V4L2_STD_NTSC;
-    if (xioctl(fd, VIDIOC_S_STD, &std) < 0) {
+    if (xioctl(fd, VIDIOC_S_STD, &std) < 0 && errno != ENOTTY && errno != EINVAL) {
         fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_S_STD(NTSC) ignored (%s)\n", strerror(errno));
     }
 
-    /* Configure 720x480 UYVY interlaced directly via VIDIOC_S_FMT (replaces external v4l2-ctl). */
+    /* Configure 720x480 UYVY INTERLACED_BT (field=9) directly via VIDIOC_S_FMT so imx-ic-prpencvf
+     * sets interweave_swap=true against ipu2_ic_prpvf:1 field:seq-bt (fallback: INTERLACED -> G_FMT). */
     struct v4l2_format fmt;
     memset(&fmt, 0, sizeof(fmt));
     fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     fmt.fmt.pix.width = REQ_SRC_W;
     fmt.fmt.pix.height = REQ_SRC_H;
     fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_UYVY;
-    fmt.fmt.pix.field = V4L2_FIELD_INTERLACED;
+    fmt.fmt.pix.field = V4L2_FIELD_INTERLACED_BT;
     if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
-        fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_S_FMT 720x480 UYVY interlaced failed (%s); falling back to VIDIOC_G_FMT\n",
-                strerror(errno));
         memset(&fmt, 0, sizeof(fmt));
         fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        if (xioctl(fd, VIDIOC_G_FMT, &fmt) < 0) {
-            fprintf(stderr, "V4L2_CAM_ERR: VIDIOC_G_FMT failed: %s\n", strerror(errno));
-            if (i2c_fd >= 0) close(i2c_fd);
-            close(fd);
-            munmap(shm, CAM_SHM_TOTAL_BYTES);
-            return 1;
+        fmt.fmt.pix.width = REQ_SRC_W;
+        fmt.fmt.pix.height = REQ_SRC_H;
+        fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_UYVY;
+        fmt.fmt.pix.field = V4L2_FIELD_INTERLACED;
+        if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
+            fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_S_FMT 720x480 UYVY interlaced failed (%s); falling back to VIDIOC_G_FMT\n",
+                    strerror(errno));
+            memset(&fmt, 0, sizeof(fmt));
+            fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            if (xioctl(fd, VIDIOC_G_FMT, &fmt) < 0) {
+                fprintf(stderr, "V4L2_CAM_ERR: VIDIOC_G_FMT failed: %s\n", strerror(errno));
+                if (i2c_fd >= 0) close(i2c_fd);
+                close(fd);
+                munmap(shm, CAM_SHM_TOTAL_BYTES);
+                return 1;
+            }
         }
     }
 
@@ -353,33 +443,90 @@ int main(int argc, char **argv) {
     }
     int is_yuyv = (pixfmt == V4L2_PIX_FMT_YUYV);
 
-    /* Keep ADV7182 Fast Switching enabled across kernel adv7180_s_stream() -> ctrl_handler_setup() */
-    (void)set_v4l2_ctrl(fd, GL_V4L2_CID_ADV_FAST_SWITCH, 1, "ADV_FAST_SWITCH");
+    /* Keep ADV7182 Fast Switching enabled across kernel adv7180_s_stream() -> ctrl_handler_setup().
+     * On MC-centric /dev/video6 (V4L2_CAP_IO_MC), subdev controls are not inherited on the video node,
+     * so transparently fall back to the adv7182/adv7180 V4L2 subdev with zero spurious warnings. */
+    if (set_v4l2_ctrl_quiet(fd, GL_V4L2_CID_ADV_FAST_SWITCH, 1) == 0) {
+        fprintf(stderr, "V4L2_CAM_CTRL: ADV_FAST_SWITCH=1 via=video\n");
+    } else if (errno == EINVAL || errno == ENOTTY) {
+        static const char *const adv_names[] = { "adv7182 1-0020", "adv7180 1-0020" };
+        char adv_sd_path[64] = "";
+        int adv_sd_fd = open_v4l_subdev_by_names(adv_names, 2u, adv_sd_path, sizeof(adv_sd_path));
+        if (adv_sd_fd >= 0) {
+            if (set_v4l2_ctrl(adv_sd_fd, GL_V4L2_CID_ADV_FAST_SWITCH, 1, "ADV_FAST_SWITCH") == 0) {
+                fprintf(stderr, "V4L2_CAM_CTRL: ADV_FAST_SWITCH=1 via=subdev(%s)\n", adv_sd_path);
+            }
+            close(adv_sd_fd);
+        }
+    } else {
+        fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_S_CTRL ADV_FAST_SWITCH (0x%08x=1) unavailable (%s)\n",
+                GL_V4L2_CID_ADV_FAST_SWITCH, strerror(errno));
+    }
 
     /* Tune & enable i.MX6Q Frame Interval Monitor (FIM) + subscribe to rolling/sync-error events:
      *   - NUM=16 frames cuts random EOF IRQ jitter by 4x
      *   - TOL_MIN=55 us catches ~63.5 us 1-line rolling offset without tripping on normal IRQ noise
      *   - TOL_MAX=2500 us discards >=2.5 ms Linux IRQ stalls while NEVER blinding FIM to multi-line
      *     rolls (e.g., 6-line 381 us or 27-line 1777 us vertical roll — 250 us blinded FIM in Drive #4!)
-     *   - SKIP=8 skips post-restart settling frames before averaging begins */
-    (void)set_v4l2_ctrl(fd, GL_V4L2_CID_IMX_FIM_NUM, 16, "IMX_FIM_NUM");
-    (void)set_v4l2_ctrl(fd, GL_V4L2_CID_IMX_FIM_TOL_MIN, 55, "IMX_FIM_TOL_MIN");
-    (void)set_v4l2_ctrl(fd, GL_V4L2_CID_IMX_FIM_TOL_MAX, 2500, "IMX_FIM_TOL_MAX");
-    (void)set_v4l2_ctrl(fd, GL_V4L2_CID_IMX_FIM_SKIP, 8, "IMX_FIM_SKIP");
+     *   - SKIP=8 skips post-restart settling frames before averaging begins
+     * On MC-centric /dev/video6 (CSI1 -> IC_PRP -> IC_PRPVF), FIM controls return -EINVAL/-ENOTTY
+     * on the video node because they live on the ipu2_csi1 subdev (and are only registered when the
+     * IDMAC pad is active; CSI->IC direct handshake is hardware frame-locked with 0.0 row drift). */
+    int fim_ctrl_fd = -1;
+    int csi_sd_fd = -1;
+    char csi_sd_path[64] = "";
+    const char *fim_via = "none";
+
+    if (set_v4l2_ctrl_quiet(fd, GL_V4L2_CID_IMX_FIM_NUM, 16) == 0) {
+        fim_ctrl_fd = fd;
+        fim_via = "video";
+    } else if (errno == EINVAL || errno == ENOTTY) {
+        static const char *const csi_names[] = { "ipu2_csi1" };
+        csi_sd_fd = open_v4l_subdev_by_names(csi_names, 1u, csi_sd_path, sizeof(csi_sd_path));
+        if (csi_sd_fd >= 0) {
+            if (set_v4l2_ctrl_quiet(csi_sd_fd, GL_V4L2_CID_IMX_FIM_NUM, 16) == 0) {
+                fim_ctrl_fd = csi_sd_fd;
+                fim_via = csi_sd_path;
+            } else {
+                close(csi_sd_fd);
+                csi_sd_fd = -1;
+            }
+        }
+    }
 
     int fim_enabled = 0;
-    if (set_v4l2_ctrl(fd, GL_V4L2_CID_IMX_FIM_ENABLE, 1, "IMX_FIM_ENABLE") == 0) {
+    if (fim_ctrl_fd >= 0) {
+        (void)set_v4l2_ctrl(fim_ctrl_fd, GL_V4L2_CID_IMX_FIM_TOL_MIN, 55, "IMX_FIM_TOL_MIN");
+        (void)set_v4l2_ctrl(fim_ctrl_fd, GL_V4L2_CID_IMX_FIM_TOL_MAX, 2500, "IMX_FIM_TOL_MAX");
+        (void)set_v4l2_ctrl(fim_ctrl_fd, GL_V4L2_CID_IMX_FIM_SKIP, 8, "IMX_FIM_SKIP");
+        int fim_en_ok = (set_v4l2_ctrl(fim_ctrl_fd, GL_V4L2_CID_IMX_FIM_ENABLE, 1, "IMX_FIM_ENABLE") == 0);
+        if (csi_sd_fd >= 0) {
+            close(csi_sd_fd);
+            csi_sd_fd = -1;
+        }
+        if (fim_en_ok) {
+            struct v4l2_event_subscription sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.type = GL_V4L2_EVENT_IMX_FIM_ERR;
+            if (xioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) == 0) {
+                fim_enabled = 1;
+                fprintf(stderr, "V4L2_CAM_FIM: enabled via=%s cid=0x%08x ev=0x%08x num=16 tol=55..2500 skip=8 cap=%u\n",
+                        fim_via, GL_V4L2_CID_IMX_FIM_ENABLE, GL_V4L2_EVENT_IMX_FIM_ERR,
+                        MAX_FIM_RESYNCS_PER_REVERSE);
+            } else {
+                fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_SUBSCRIBE_EVENT FIM failed (%s)\n", strerror(errno));
+            }
+        }
+    } else {
         struct v4l2_event_subscription sub;
         memset(&sub, 0, sizeof(sub));
         sub.type = GL_V4L2_EVENT_IMX_FIM_ERR;
-        if (xioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) == 0) {
+        int ev_sub_ok = (xioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) == 0);
+        if (ev_sub_ok) {
             fim_enabled = 1;
-            fprintf(stderr, "V4L2_CAM_FIM: enabled cid=0x%08x ev=0x%08x num=16 tol=55..2500 skip=8 cap=%u\n",
-                    GL_V4L2_CID_IMX_FIM_ENABLE, GL_V4L2_EVENT_IMX_FIM_ERR,
-                    MAX_FIM_RESYNCS_PER_REVERSE);
-        } else {
-            fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_SUBSCRIBE_EVENT FIM failed (%s)\n", strerror(errno));
         }
+        fprintf(stderr, "V4L2_CAM_FIM: standby via=csi_ic ev_sub=%s (IDMAC FIM controls inactive on CSI->IC path)\n",
+                ev_sub_ok ? "ok" : "absent");
     }
 
     struct v4l2_requestbuffers req;

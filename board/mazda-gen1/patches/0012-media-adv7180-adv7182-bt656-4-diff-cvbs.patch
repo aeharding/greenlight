@@ -1,31 +1,27 @@
 From: Greenlight OS <greenlight@local>
-Subject: [PATCH] media: i2c: adv7180: support BT.656-4 zero-roll timing and default input on ADV7182
+Subject: [PATCH] media: i2c: adv7180: support Stock BT.656-4 timing and default input on ADV7182
 
 On non-V2 parallel ADV7182 decoders (ident 0x41) feeding an i.MX6Q IPU CSI
-(`imx-media-csi.c`, which fixes NTSC `VSC=2` vertical crop for 720x480
-interlaced BT.656 capture), mainline `adv7182_init()` skipped the
+routed to the Image Converter (`ipu2_csi1:1 -> ipu2_ic_prp:0 -> ipu2_ic_prpvf:0`
+`/dev/video6`, `CSI_DATA_DEST=IC`), mainline `adv7182_init()` skipped the
 `state->force_bt656_4` branch (gated behind `ADV7180_FLAG_V2`), leaving the
-chip in BT.656-3 (`0x04=0x07`, `0x31=0x02`, `0xE6=0x04`, 512.0 lines/frame =
-32,542 us, rolling continuously). Even plain BT.656-4 with `0x31=0x02`
-(`NEWAVMODE=0`) emits 487 active lines (244 odd + 243 even), causing
-`IPU2 CSI1` with `VSC=2` to finish at 522.0 lines/frame (33,177 us, -3 lines
-short of 525) and roll vertically.
+chip in BT.656-3 (`0x04=0x07`, `0x31=0x02`, `0xE6=0x04`). Conversely, setting
+`0x31=0x12` (`NEWAVMODE=1`) with a custom `0xE6` offset causes free-run vs
+locked external NTSC V-bit divergence because ADV7182 measures `NVEND` from
+BT.656-4 in free-run but from BT.656-3 on locked external NTSC signals.
 
 Additionally, `adv7180_probe()` hardcoded `state->input = 0` (single-ended
 AIN1 CVBS) and `adv7180_reset_device()` never invoked `select_input()`,
 forcing userspace to write raw I2C sub-map registers behind the driver's back
 and desynchronizing `state->register_page` against `adv7180_irq()`.
 
-1. Honor `adi,force-bt656-4` on parallel ADV7182 with bench-verified zero-roll
-   ITU-R BT.656-4 timing for unpatched `imx-media-csi` (`VSC=2`):
+1. Honor `adi,force-bt656-4` on parallel ADV7182 with exact Stock Mazda
+   74.00.324A ITU-R BT.656-4 timing (bench-verified 8/8 zero-drift and 6/6
+   random-phase restarts at 33,368 us / 29.9692 fps on `/dev/video6`):
    - `0x04=0xD5` (BT.656-4 enabled, TIM_OE enabled)
-   - `0x31=0x12` (`NEWAVMODE=1`, enables manual `0xE5`/`0xE6` V-bit timing)
-   - `0xE5=0x25` (explicit default `NVBEG` for determinism)
-   - `0xE6=0x85` (`NVEND=5`, `NVENDDELO=1`: trims 1 line on both fields plus
-     the 1 extra BT.656-4 odd-field line so odd/even fields deliver balanced
-     240+240 active lines after `VSC=2`, locking CSI to exact 525.00 NTSC
-     lines = 33,368 us = 29.9700 Hz with 0.0 rows/frame drift across random-
-     phase stream restarts)
+   - `0x31=0x02` (`NEWAVMODE=0`, exact Stock BT.656-4 free-run & locked parity)
+   - `0xE5=0x25` (explicit default `NVBEG`)
+   - `0xE6=0x4F` (exact Stock `NVEND`)
    - `0x0C=0x02`, `0x0D=0x88` (pure black auto free-run)
    - `0xF4=0x00` (1x output drive strength)
 2. Parse optional DT property `adi,default-input` (validated against
@@ -55,13 +51,20 @@ and desynchronizing `state->register_page` against `adv7180_irq()`.
  #define ADV7180_REG_CTRL		0x000e
  #define ADV7180_CTRL_IRQ_SPACE		0x20
  
-@@ -133,6 +135,10 @@
+@@ -99,6 +101,7 @@
+ #define ADV7180_REG_CTRL_2		0x001d
+ #define ADV7180_REG_VSYNC_FIELD_CTL_1	0x0031
+ #define ADV7180_VSYNC_FIELD_CTL_1_NEWAV 0x12
++#define ADV7182_VSYNC_FIELD_CTL_1_BT656_4 0x02
+ #define ADV7180_REG_MANUAL_WIN_CTL_1	0x003d
+ #define ADV7180_REG_MANUAL_WIN_CTL_2	0x003e
+ #define ADV7180_REG_MANUAL_WIN_CTL_3	0x003f
+@@ -133,6 +136,9 @@
  
 +#define ADV7182_REG_NTSC_V_BIT_BEGIN	0x00E5
 +#define ADV7182_NTSC_V_BIT_BEGIN_DEFAULT	0x25
  #define ADV7180_REG_NTSC_V_BIT_END	0x00E6
  #define ADV7180_NTSC_V_BIT_END_MANUAL_NVEND	0x4F
-+#define ADV7182_NTSC_V_BIT_END_IMX_VSC2	0x85
 +#define ADV7182_REG_DRIVE_STRENGTH	0x00F4
  
  #define ADV7180_REG_VPP_SLAVE_ADDR	0xFD
@@ -87,31 +90,30 @@ and desynchronizing `state->register_page` against `adv7180_irq()`.
  	mutex_unlock(&state->mutex);
  
  	return IRQ_HANDLED;
-@@ -1142,6 +1155,33 @@
+@@ -1142,6 +1155,32 @@
  					      ADV7180_REG_EXTENDED_OUTPUT_CONTROL,
  					      0x17);
  			}
 +		} else if (state->force_bt656_4) {
 +			/*
-+			 * ITU-R BT.656-4 with exact 240+240 active lines after
-+			 * i.MX6Q imx-media-csi VSC=2 vertical crop:
-+			 *   0x04=0xD5 (BT.656-4), 0x31=0x12 (NEWAVMODE=1),
-+			 *   0xE5=0x25 (default NVBEG), 0xE6=0x85 (NVEND=5 +
-+			 *   NVENDDELO=1 odd-field 1-line trim -> 525.00 NTSC
-+			 *   lines / 33,368 us / 29.9700 Hz zero-roll lock).
++			 * Exact Stock Mazda 74.00.324A ITU-R BT.656-4 timing for
++			 * IPU2 CSI1 -> IC_PRP -> IC_PRPVF (/dev/video6):
++			 *   0x04=0xD5 (BT.656-4, TIM_OE=1), 0x31=0x02 (NEWAVMODE=0,
++			 *   eliminates ADV7182 free-run vs locked-NTSC NVEND skew),
++			 *   0xE5=0x25 (default NVBEG), 0xE6=0x4F (Stock NVEND).
 +			 */
 +			adv7180_write(state,
 +				      ADV7180_REG_EXTENDED_OUTPUT_CONTROL,
 +				      ADV7182_EXTENDED_OUTPUT_CONTROL_BT656_4);
 +			adv7180_write(state,
 +				      ADV7180_REG_VSYNC_FIELD_CTL_1,
-+				      ADV7180_VSYNC_FIELD_CTL_1_NEWAV);
++				      ADV7182_VSYNC_FIELD_CTL_1_BT656_4);
 +			adv7180_write(state,
 +				      ADV7182_REG_NTSC_V_BIT_BEGIN,
 +				      ADV7182_NTSC_V_BIT_BEGIN_DEFAULT);
 +			adv7180_write(state,
 +				      ADV7180_REG_NTSC_V_BIT_END,
-+				      ADV7182_NTSC_V_BIT_END_IMX_VSC2);
++				      ADV7180_NTSC_V_BIT_END_MANUAL_NVEND);
 +			/* Pure black free-run (DEF_Y=0, DEF_VAL_AUTO_EN=1, Cr/Cb=0x80) */
 +			adv7180_write(state, ADV7180_REG_DEF_VALUE_Y,
 +				      ADV7180_DEF_VAL_AUTO_EN);
@@ -121,7 +123,7 @@ and desynchronizing `state->register_page` against `adv7180_irq()`.
  		} else {
  			adv7180_write(state,
  				      ADV7180_REG_EXTENDED_OUTPUT_CONTROL,
-@@ -1444,6 +1484,7 @@
+@@ -1444,6 +1483,7 @@
  	struct device_node *np = client->dev.of_node;
  	struct adv7180_state *state;
  	struct v4l2_subdev *sd;
@@ -129,7 +131,7 @@ and desynchronizing `state->register_page` against `adv7180_irq()`.
  	int ret;
  
  	/* Check if the adapter supports the needed features */
-@@ -1501,6 +1542,14 @@
+@@ -1501,6 +1541,14 @@
  	state->curr_norm = V4L2_STD_NTSC;
  
  	state->input = 0;

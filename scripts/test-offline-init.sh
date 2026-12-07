@@ -1698,9 +1698,9 @@ if grep -Fq 'open(dev, O_RDWR | O_NONBLOCK)' "$CAM_SRC" \
     && grep -Fq 'cam_drain_events_nonblocking' "$CAM_SRC" \
     && grep -Fq 'poll(&pfd, 1, 0)' "$CAM_SRC" \
     && grep -Fq 'POLLPRI' "$CAM_SRC"; then
-    pass "Drive #4 benchfix: greenlight_v4l2_cam.c opens /dev/video7 O_NONBLOCK & guards VIDIOC_DQEVENT behind non-blocking poll(POLLPRI, 0)"
+    pass "Drive #4/#6: greenlight_v4l2_cam.c opens capture device O_NONBLOCK & guards VIDIOC_DQEVENT behind non-blocking poll(POLLPRI, 0)"
 else
-    fail "Drive #4 benchfix: greenlight_v4l2_cam.c missing O_NONBLOCK open or non-blocking poll(POLLPRI, 0) guard in drain_fim_events"
+    fail "Drive #4/#6: greenlight_v4l2_cam.c missing O_NONBLOCK open or non-blocking poll(POLLPRI, 0) guard in drain_fim_events"
 fi
 
 if grep -Fq '/usr/bin/amixer -D hw:0 sset "PCM" 127' "${INIT_DIR}/init" \
@@ -1713,41 +1713,47 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 16. Drive #5 Camera BT.656-4 Kernel Patch 0012, Zero Racing I2C & 2-Slot RGB565 Ping-Pong SHM
+# 16. Drive #5/#6 Camera Stock BT.656-4 Kernel Patch 0012, Zero Racing I2C & 2-Slot RGB565 Ping-Pong SHM
 # ---------------------------------------------------------------------------
-echo "[16/16] Drive #5 ADV7182 kernel patch 0012 (BT.656-4 + diff-CVBS), zero post-STREAMON I2C & 2-slot RGB565 ping-pong SHM"
+echo "[16/17] Drive #5/#6 ADV7182 kernel patch 0012 (Stock BT.656-4 + diff-CVBS), zero post-STREAMON I2C & 2-slot RGB565 ping-pong SHM"
 
 if [ -f "$ADV_PATCH" ] \
     && grep -Fq 'ADV7182_EXTENDED_OUTPUT_CONTROL_BT656_4' "$ADV_PATCH" \
     && grep -Fq '0xD5' "$ADV_PATCH" \
-    && grep -Fq 'ADV7180_VSYNC_FIELD_CTL_1_NEWAV' "$ADV_PATCH" \
+    && grep -Fq 'ADV7182_VSYNC_FIELD_CTL_1_BT656_4' "$ADV_PATCH" \
+    && grep -Fq '0x02' "$ADV_PATCH" \
     && grep -Fq 'ADV7182_REG_NTSC_V_BIT_BEGIN' "$ADV_PATCH" \
+    && grep -Fq 'ADV7182_NTSC_V_BIT_BEGIN_DEFAULT' "$ADV_PATCH" \
     && grep -Fq '0x25' "$ADV_PATCH" \
-    && grep -Fq 'ADV7182_NTSC_V_BIT_END_IMX_VSC2' "$ADV_PATCH" \
-    && grep -Fq '0x85' "$ADV_PATCH" \
+    && grep -Fq 'ADV7180_NTSC_V_BIT_END_MANUAL_NVEND' "$ADV_PATCH" \
+    && grep -Fq '0x4F' "$ADV_PATCH" \
+    && ! grep -Fq 'ADV7182_NTSC_V_BIT_END_IMX_VSC2' "$ADV_PATCH" \
+    && ! grep -Fq '0x85' "$ADV_PATCH" \
     && grep -Fq 'ADV7182_REG_DRIVE_STRENGTH' "$ADV_PATCH" \
     && grep -Fq 'adi,default-input' "$ADV_PATCH" \
     && grep -Fq 'select_input(state, state->input)' "$ADV_PATCH" \
     && grep -Fq 'adv7180_select_page(state, 0)' "$ADV_PATCH"; then
-    pass "Drive #5: kernel patch 0012 sets ADV7182 zero-roll BT.656-4 (0x04=0xD5, 0x31=0x12, 0xE5=0x25, 0xE6=0x85), black free-run, 0xF4=0x00, adi,default-input diff-CVBS & IRQ page-0 restore"
+    pass "Drive #6: kernel patch 0012 sets exact Stock Mazda BT.656-4 (0x04=0xD5, 0x31=0x02 NEWAVMODE=0, 0xE5=0x25, 0xE6=0x4F), black free-run, 0xF4=0x00, adi,default-input diff-CVBS & IRQ page-0 restore"
 else
-    fail "Drive #5: kernel patch 0012 missing required ADV7182 BT.656-4 / NEWAVMODE / 0xE5=0x25 / 0xE6=0x85 / diff-CVBS / page-0 restore hunks"
+    fail "Drive #6: kernel patch 0012 missing Stock BT.656-4 (0x04=0xD5, 0x31=0x02, 0xE5=0x25, 0xE6=0x4F) / diff-CVBS / page-0 restore hunks or still contains 0x85 NEWAVMODE"
 fi
 
 if grep -Fq 'adi,force-bt656-4;' "$DTS_FILE" \
     && grep -Fq 'adi,default-input = <0x0e>;' "$DTS_FILE"; then
-    pass "Drive #5: imx6q-mazda-cmu.dts declares adi,force-bt656-4 & adi,default-input = <0x0e> (diff CVBS AIN1/AIN2)"
+    pass "Drive #5/#6: imx6q-mazda-cmu.dts declares adi,force-bt656-4 & adi,default-input = <0x0e> (diff CVBS AIN1/AIN2)"
 else
-    fail "Drive #5: imx6q-mazda-cmu.dts missing adi,force-bt656-4 or adi,default-input = <0x0e>"
+    fail "Drive #5/#6: imx6q-mazda-cmu.dts missing adi,force-bt656-4 or adi,default-input = <0x0e>"
 fi
 
 p12_hits="$(grep -Fc '0012-media-adv7180-adv7182-bt656-4-diff-cvbs.patch' "$BUILD_SH" || true)"
 if [ "$p12_hits" -ge 2 ] \
     && grep -Fq 'ADV7182_EXTENDED_OUTPUT_CONTROL_BT656_4' "$BUILD_SH" \
-    && grep -Fq 'ADV7182_NTSC_V_BIT_END_IMX_VSC2' "$BUILD_SH"; then
-    pass "Drive #5: build-cmu-image.sh preflights, applies (--fuzz=0), and fail-closed gates kernel patch 0012"
+    && grep -Fq 'ADV7182_VSYNC_FIELD_CTL_1_BT656_4' "$BUILD_SH" \
+    && grep -Fq 'ADV7182_NTSC_V_BIT_BEGIN_DEFAULT' "$BUILD_SH" \
+    && grep -Fq '! grep -Fq "ADV7182_NTSC_V_BIT_END_IMX_VSC2"' "$BUILD_SH"; then
+    pass "Drive #6: build-cmu-image.sh preflights, applies (--fuzz=0), and fail-closed gates Stock BT.656-4 kernel patch 0012"
 else
-    fail "Drive #5: build-cmu-image.sh missing kernel patch 0012 wiring or PATCH_GATE_VIOLATION marker (hits=${p12_hits})"
+    fail "Drive #6: build-cmu-image.sh missing Stock BT.656-4 patch 0012 wiring or PATCH_GATE_VIOLATION markers (hits=${p12_hits})"
 fi
 
 if grep -Fq 'cam_shm_rgb565.h' "$CAM_SRC" \
@@ -1758,9 +1764,9 @@ if grep -Fq 'cam_shm_rgb565.h' "$CAM_SRC" \
     && grep -Fq 'fps_x10=%u' "$CAM_SRC" \
     && ! grep -Fq 'adv7182_reapply_regs' "$CAM_SRC" \
     && ! grep -Fq 'adv7182_write_reg' "$CAM_SRC"; then
-    pass "Drive #5: greenlight_v4l2_cam.c publishes 2-slot 720x480 RGB565 ping-pong SHM with FIM TOL_MAX=2500, fps_x10 telemetry & ZERO raw I2C writes"
+    pass "Drive #5/#6: greenlight_v4l2_cam.c publishes 2-slot 720x480 RGB565 ping-pong SHM with FIM TOL_MAX=2500, fps_x10 telemetry & ZERO raw I2C writes"
 else
-    fail "Drive #5: greenlight_v4l2_cam.c missing RGB565 ping-pong SHM, FIM TOL_MAX=2500, fps_x10 telemetry, or still performs raw I2C writes"
+    fail "Drive #5/#6: greenlight_v4l2_cam.c missing RGB565 ping-pong SHM, FIM TOL_MAX=2500, fps_x10 telemetry, or still performs raw I2C writes"
 fi
 
 if command -v cc >/dev/null 2>&1; then
@@ -1768,10 +1774,130 @@ if command -v cc >/dev/null 2>&1; then
         "${REPO_DIR}/tools/greenlight-v4l2-cam/test_cam_shm_rgb565.c" \
         -o "${TMP_ROOT}/test_cam_shm_rgb565" >/dev/null 2>&1 \
         && "${TMP_ROOT}/test_cam_shm_rgb565" >/dev/null 2>&1; then
-        pass "Drive #5: tools/greenlight-v4l2-cam/test_cam_shm_rgb565.c host unit tests PASS (RGB565 LUT, 64B header, 2-slot ping-pong isolation)"
+        pass "Drive #5/#6: tools/greenlight-v4l2-cam/test_cam_shm_rgb565.c host unit tests PASS (RGB565 LUT, 64B header, 2-slot ping-pong isolation)"
     else
-        fail "Drive #5: tools/greenlight-v4l2-cam/test_cam_shm_rgb565.c failed to compile or pass"
+        fail "Drive #5/#6: tools/greenlight-v4l2-cam/test_cam_shm_rgb565.c failed to compile or pass"
     fi
+fi
+
+# ---------------------------------------------------------------------------
+# 17. Drive #6 /dev/video6 (CSI1->IC_PRP->IC_PRPVF), CKO2 12MHz Pin, Stock Mic Gain & Audio/Clock Diag
+# ---------------------------------------------------------------------------
+echo "[17/17] Drive #6 /dev/video6 unconditional zero-roll pipeline, CKO2 12MHz pin, Stock mic gain & audio/clock diag"
+
+if grep -Fq '[ -c /dev/video6 ]' "${INIT_DIR}/init" \
+    && grep -Fq "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" "${INIT_DIR}/init" \
+    && grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${INIT_DIR}/init" \
+    && grep -Fq "'ipu2_ic_prp':2->'ipu2_ic_prpvf':0[1]" "${INIT_DIR}/init" \
+    && grep -Fq "'ipu2_ic_prpvf':1->'ipu2_ic_prpvf capture':0[1]" "${INIT_DIR}/init" \
+    && grep -Fq "'ipu2_csi1':1[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" "${INIT_DIR}/init" \
+    && grep -Fq "'ipu2_ic_prp':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/init" \
+    && grep -Fq "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/init" \
+    && grep -Fq "'ipu2_ic_prpvf':1[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/init" \
+    && grep -Fq '/usr/bin/greenlight-v4l2-cam /dev/video6' "${INIT_DIR}/init" \
+    && ! grep -Fq '/usr/bin/greenlight-v4l2-cam /dev/video7' "${INIT_DIR}/init"; then
+    pass "Drive #6: /init wires CSI1->IC_PRP->IC_PRPVF (/dev/video6, 720x480 seq-bt), explicitly disables /dev/video7 & launches greenlight-v4l2-cam /dev/video6"
+else
+    fail "Drive #6: /init missing /dev/video6 CSI1->IC_PRP->IC_PRPVF media-ctl pipeline, /dev/video7 disable, or /dev/video6 launch"
+fi
+
+if grep -Fq '#define DEFAULT_DEV "/dev/video6"' "$CAM_SRC" \
+    && grep -Fq 'V4L2_FIELD_INTERLACED_BT' "$CAM_SRC" \
+    && grep -Fq 'open_v4l_subdev_by_names' "$CAM_SRC" \
+    && grep -Fq 'is_v4l_subdev_entry' "$CAM_SRC" \
+    && grep -Fq '"ipu2_csi1"' "$CAM_SRC" \
+    && grep -Fq '"adv7182 1-0020"' "$CAM_SRC" \
+    && grep -Fq 'V4L2_CAM_FIM: standby via=csi_ic' "$CAM_SRC"; then
+    pass "Drive #6: greenlight_v4l2_cam.c defaults to /dev/video6 (INTERLACED_BT) with quiet subdev FIM/Fast-Switch fallback & zero warning spam"
+else
+    fail "Drive #6: greenlight_v4l2_cam.c missing /dev/video6 default, INTERLACED_BT, or subdev FIM/Fast-Switch fallback"
+fi
+
+if grep -Fq 'IMX6QDL_CLK_CKO1_SEL' "$DTS_FILE" \
+    && grep -Fq 'IMX6QDL_CLK_CKO>,' "$DTS_FILE" \
+    && grep -Fq 'IMX6QDL_CLK_CKO1>,' "$DTS_FILE" \
+    && grep -Fq 'IMX6QDL_CLK_CKO2_SEL' "$DTS_FILE" \
+    && grep -Fq 'IMX6QDL_CLK_CKO2>;' "$DTS_FILE" \
+    && grep -Fq 'IMX6QDL_CLK_OSC>;' "$DTS_FILE" \
+    && grep -Fq '<12000000>;' "$DTS_FILE" \
+    && grep -Fq 'clocks = <&clks IMX6QDL_CLK_CKO2>;' "$DTS_FILE" \
+    && grep -Fq 'system-clock-fixed;' "$DTS_FILE" \
+    && grep -Fq '*" 57 "*" 201 "*" 198 "*" 200 "*' "$BUILD_SH" \
+    && grep -Fq 'must NEVER reparent CKO to CKO2(200)' "$BUILD_SH"; then
+    pass "Drive #6: DTS pins CKO2_SEL->OSC @ 12 MHz + binds sound_codec CKO2 (keeping CKO->CKO1->CKIL 32.768 kHz untouched) with DTB gate"
+else
+    fail "Drive #6: DTS or build-cmu-image.sh missing CKO2 12 MHz pin, sound_codec CKO2 binding, or CKO->CKO1->CKIL safety guard"
+fi
+
+if grep -Fq "cset \"name='PGA Capture Volume'\" 0,0" "${INIT_DIR}/init" \
+    && grep -Fq "cset \"name='PGA Capture Switch'\" on,on" "${INIT_DIR}/init" \
+    && grep -Fq "cset \"name='Left PGA Mixer Line1L Switch'\" on" "${INIT_DIR}/init" \
+    && grep -Fq "cset \"name='Right PGA Mixer Line1R Switch'\" on" "${INIT_DIR}/init"; then
+    pass "Drive #6: /init sets exact Stock Mazda mic capture gain (PGA 0,0 = 0 dB, PGA Switch on,on, Line1L/1R on)"
+else
+    fail "Drive #6: /init missing exact Stock Mazda mic capture amixer cset controls"
+fi
+
+D6_USB="${TMP_ROOT}/d6-diag-usb"
+D6_LOGS="${TMP_ROOT}/d6-diag-logs"
+D6_STAGE="${TMP_ROOT}/d6-diag-stage"
+D6_ADV="${TMP_ROOT}/d6-diag-adv.log"
+D6_LOCK="${TMP_ROOT}/d6-diag.lock"
+D6_CLK="${TMP_ROOT}/d6-clk-summary"
+mkdir -p "$D6_USB" "$D6_LOGS"
+: > "${D6_USB}/GREENLIGHT_DRIVE_DIAG"
+cat > "${TMP_ROOT}/mock-codec-i2cdump.sh" << 'EOF'
+#!/bin/sh
+echo "     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f"
+echo "00: 00 00 00 10 04 00 00 00 00 00 00 01 00 00 00 00"
+EOF
+cat > "${TMP_ROOT}/mock-ccosr.sh" << 'EOF'
+#!/bin/sh
+echo "0x012E008E"
+EOF
+cat > "$D6_CLK" << 'EOF'
+   clock                          enable_cnt  prepare_cnt        rate
+   osc                                     5            5    24000000
+      cko2_sel                             1            1    24000000
+         cko2_podf                         1            1    12000000
+            cko2                           1            1    12000000
+   ckil                                    1            1       32768
+      cko1_sel                             1            1       32768
+         cko1                              1            1       32768
+            cko                            1            1       32768
+   pll4_audio                              1            1   663552000
+      ssi1                                 1            1    60322909
+   unrelated_gpu_clk                       0            0   528000000
+EOF
+chmod +x "${TMP_ROOT}/mock-codec-i2cdump.sh" "${TMP_ROOT}/mock-ccosr.sh"
+
+GL_CMUBOOT_LOCK_DIR="$D6_LOCK" \
+GL_DIAG_STAGE_DIR="$D6_STAGE" \
+GL_DIAG_ADV_LOG="$D6_ADV" \
+GL_DIAG_REVERSE_FILE="${TMP_ROOT}/no-rev-d6" \
+GL_DIAG_GPIO43_FILE="${TMP_ROOT}/no-g43-d6" \
+GL_DIAG_SHM_CAM="${TMP_ROOT}/no-shm-d6" \
+GL_DIAG_LOG_SRC_DIR="$D6_LOGS" \
+GL_DIAG_I2CDUMP_CMD="${TMP_ROOT}/mock-i2cdump.sh" \
+GL_DIAG_CODEC_I2CDUMP_CMD="${TMP_ROOT}/mock-codec-i2cdump.sh" \
+GL_DIAG_CCOSR_CMD="${TMP_ROOT}/mock-ccosr.sh" \
+GL_DIAG_CLK_SUMMARY="$D6_CLK" \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "$D6_USB" --once >/dev/null 2>&1
+
+D6_OUT="${D6_USB}/greenlight-drive-logs/latest"
+if grep -Fq '=== TLV320AIC310x I2C dump (i2cdump -y -f 0 0x18 b) ===' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq '00: 00 00 00 10 04' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq '=== CCM_CCOSR (devmem 0x020c4060) ===' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq '0x012E008E' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq '=== clk_summary (cko|ssi1|pll4) ===' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq 'cko2' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq 'pll4_audio' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq 'ssi1' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && ! grep -Fq 'unrelated_gpu_clk' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq 'active camera node (/dev/video6:' "${D6_OUT}/camera-pipe.txt" 2>/dev/null; then
+    pass "Drive #6: drive-diag.sh logs TLV320 0x18 dump, CCM_CCOSR, filtered cko|ssi1|pll4 clk_summary & /dev/video6 camera pipe"
+else
+    fail "Drive #6: drive-diag.sh missing TLV320 0x18, CCM_CCOSR, clk_summary, or /dev/video6 camera-pipe diagnostics"
 fi
 
 echo ""

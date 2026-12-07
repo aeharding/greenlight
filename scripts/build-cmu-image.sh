@@ -1829,7 +1829,7 @@ grep -Fq "#0x1C000000" arch/arm/boot/compressed/head.S || { echo "PATCH_GATE_VIO
 grep -Fq "mmc_blk_mazda_boot1_only_rw" drivers/mmc/core/block.c || { echo "PATCH_GATE_VIOLATION: 0010 block.c mazda,boot1-only-rw guard missing!" >&2; exit 1; }
 grep -Fq "kexec_in_progress" drivers/mmc/core/mmc.c && grep -Fq "mmc_go_idle(host);" drivers/mmc/core/mmc.c || { echo "PATCH_GATE_VIOLATION: 0010 mmc.c kexec_in_progress CMD0 idle guard missing!" >&2; exit 1; }
 grep -Fq "CFLAGS_decompress/huf_decompress.o += -O3" lib/zstd/Makefile || { echo "PATCH_GATE_VIOLATION: 0011 lib/zstd/Makefile -O3 decompress override missing!" >&2; exit 1; }
-grep -Fq "ADV7182_EXTENDED_OUTPUT_CONTROL_BT656_4" drivers/media/i2c/adv7180.c && grep -Fq "ADV7182_NTSC_V_BIT_END_IMX_VSC2" drivers/media/i2c/adv7180.c && grep -Fq "adi,default-input" drivers/media/i2c/adv7180.c || { echo "PATCH_GATE_VIOLATION: 0012 adv7180.c BT.656-4/diff-CVBS marker missing!" >&2; exit 1; }
+grep -Fq "ADV7182_EXTENDED_OUTPUT_CONTROL_BT656_4" drivers/media/i2c/adv7180.c && grep -Fq "ADV7182_VSYNC_FIELD_CTL_1_BT656_4" drivers/media/i2c/adv7180.c && grep -Fq "ADV7182_NTSC_V_BIT_BEGIN_DEFAULT" drivers/media/i2c/adv7180.c && grep -Fq "adi,default-input" drivers/media/i2c/adv7180.c && ! grep -Fq "ADV7182_NTSC_V_BIT_END_IMX_VSC2" drivers/media/i2c/adv7180.c || { echo "PATCH_GATE_VIOLATION: 0012 adv7180.c Stock BT.656-4/diff-CVBS marker missing or stale NEWAVMODE hunk present!" >&2; exit 1; }
 
 # Preserve any existing .config so a failed Kconfig gate never leaves a polluted .config behind.
 # Reset to clean imx_v6_v7_defconfig whenever switching between sd-only and fastboot profiles so
@@ -2143,14 +2143,27 @@ if fdtget -p "$COMPILED_DTB" /soc/bus@2100000/serial@21f0000/bluetooth 2>/dev/nu
 fi
 ccm_clks=$(fdtget -t u "$COMPILED_DTB" /soc/bus@2000000/clock-controller@20c4000 assigned-clocks 2>/dev/null || echo "<missing>")
 ccm_parents=$(fdtget -t u "$COMPILED_DTB" /soc/bus@2000000/clock-controller@20c4000 assigned-clock-parents 2>/dev/null || echo "<missing>")
+ccm_rates=$(fdtget -t u "$COMPILED_DTB" /soc/bus@2000000/clock-controller@20c4000 assigned-clock-rates 2>/dev/null || echo "<missing>")
 case " $ccm_clks " in
-  *" 57 "*" 201 "*) ;;
-  *) echo "DTB_CONTRACT_VIOLATION: CCM assigned-clocks=\"$ccm_clks\" missing CKO1_SEL(57) & CKO(201)!" >&2; exit 1 ;;
+  *" 57 "*" 201 "*" 198 "*" 200 "*) ;;
+  *) echo "DTB_CONTRACT_VIOLATION: CCM assigned-clocks=\"$ccm_clks\" missing CKO1_SEL(57), CKO(201), CKO2_SEL(198) & CKO2(200)!" >&2; exit 1 ;;
 esac
 case " $ccm_parents " in
-  *" 1 "*" 169 "*) ;;
-  *) echo "DTB_CONTRACT_VIOLATION: CCM assigned-clock-parents=\"$ccm_parents\" missing CKIL(1) & CKO1(169)!" >&2; exit 1 ;;
+  *" 1 "*" 169 "*" 3 "*) ;;
+  *) echo "DTB_CONTRACT_VIOLATION: CCM assigned-clock-parents=\"$ccm_parents\" missing CKIL(1), CKO1(169) & OSC(3)!" >&2; exit 1 ;;
 esac
+case " $ccm_parents " in
+  *" 200 "*) echo "DTB_CONTRACT_VIOLATION: CCM assigned-clock-parents=\"$ccm_parents\" must NEVER reparent CKO to CKO2(200)!" >&2; exit 1 ;;
+esac
+case " $ccm_rates " in
+  *" 12000000 "*) ;;
+  *) echo "DTB_CONTRACT_VIOLATION: CCM assigned-clock-rates=\"$ccm_rates\" missing CKO2 12000000 Hz!" >&2; exit 1 ;;
+esac
+if ! fdtget -p "$COMPILED_DTB" /sound/simple-audio-card,codec 2>/dev/null | grep -Fx "clocks" >/dev/null \
+  || ! fdtget -p "$COMPILED_DTB" /sound/simple-audio-card,codec 2>/dev/null | grep -Fx "system-clock-fixed" >/dev/null; then
+  echo "DTB_CONTRACT_VIOLATION: /sound/simple-audio-card,codec missing clocks (CKO2) or system-clock-fixed!" >&2
+  exit 1
+fi
 # Verify Direct-IBC cold-peripheral bring-up nodes (#46): USB VBUS pinctrl, MAX9259 LVDS PWDNB/MS, AIC310x reset
 for reg_node in /regulator-usb-h1-vbus /regulator-usb-otg-vbus /regulator-lvds-ser; do
   if ! fdtget -p "$COMPILED_DTB" "$reg_node" 2>/dev/null | grep -Fx "pinctrl-0" >/dev/null \

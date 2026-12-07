@@ -58,6 +58,7 @@ LOG_SRC_DIR="${GL_DIAG_LOG_SRC_DIR:-/tmp}"
 SHM_CAM="${GL_DIAG_SHM_CAM:-/dev/shm/greenlight-camera.bgra}"
 BTCTL_CMD="${GL_DIAG_BTCTL_CMD:-/usr/bin/bluetoothctl}"
 BLUEZ_DIR="${GL_DIAG_BLUEZ_DIR:-/var/lib/bluetooth}"
+CLK_SUMMARY_FILE="${GL_DIAG_CLK_SUMMARY:-/sys/kernel/debug/clk/clk_summary}"
 LOCK_DIR="${GL_CMUBOOT_LOCK_DIR:-/run/greenlight/cmuboot-rw.lock}"
 POLL_INTERVAL_US="${GL_DIAG_POLL_US:-250000}"
 FLUSH_TICKS="${GL_DIAG_FLUSH_TICKS:-40}" # 40 * 250ms = 10s
@@ -212,6 +213,8 @@ stage_ram_snapshot() {
         else
             echo "(media-ctl not present)"
         fi
+        echo "=== active camera node (/dev/video6: ipu2_csi1 -> ipu2_ic_prp -> ipu2_ic_prpvf) ==="
+        ls -la /dev/video6 2>&1 || true
         echo "=== /dev/video* & /dev/shm ==="
         ls -la /dev/video* /dev/shm 2>&1 || true
         echo "=== GLPR 64B header ($SHM_CAM) ==="
@@ -284,6 +287,28 @@ stage_ram_snapshot() {
             /usr/bin/aplay -l 2>&1 || true
         else
             echo "(aplay not present)"
+        fi
+        echo "=== TLV320AIC310x I2C dump (i2cdump -y -f 0 0x18 b) ==="
+        if [ -n "${GL_DIAG_CODEC_I2CDUMP_CMD:-}" ]; then
+            "$GL_DIAG_CODEC_I2CDUMP_CMD" 2>&1 || true
+        elif command -v i2cdump >/dev/null 2>&1 && [ -c /dev/i2c-0 ]; then
+            i2cdump -y -f 0 0x18 b 2>&1 || true
+        else
+            echo "(i2cdump or /dev/i2c-0 unavailable)"
+        fi
+        echo "=== CCM_CCOSR (devmem 0x020c4060) ==="
+        if [ -n "${GL_DIAG_CCOSR_CMD:-}" ]; then
+            "$GL_DIAG_CCOSR_CMD" 2>&1 || true
+        elif command -v devmem >/dev/null 2>&1 && [ -c /dev/mem ]; then
+            devmem 0x020c4060 2>&1 || true
+        else
+            echo "(devmem or /dev/mem unavailable)"
+        fi
+        echo "=== clk_summary (cko|ssi1|pll4) ==="
+        if [ -f "$CLK_SUMMARY_FILE" ] && [ ! -L "$CLK_SUMMARY_FILE" ] && [ -r "$CLK_SUMMARY_FILE" ]; then
+            grep -iE 'cko|ssi1|pll4' "$CLK_SUMMARY_FILE" 2>&1 || true
+        else
+            echo "($CLK_SUMMARY_FILE unavailable)"
         fi
         echo "=== ps ==="
         ps 2>&1 || true

@@ -137,7 +137,8 @@
 
 		sound_codec: simple-audio-card,codec {
 			sound-dai = <&tlv320aic310x>;
-			system-clock-frequency = <12000000>;
+			clocks = <&clks IMX6QDL_CLK_CKO2>;
+			system-clock-fixed;
 		};
 	};
 
@@ -345,16 +346,21 @@
 	status = "okay";
 };
 
-/* Keep LDB_DI0_SEL parented to PLL5 video PLL (33.333 MHz LVDS) and keep CKO parented
- * to CKO1 -> CKIL (32.768 kHz SLOW_CLK for WL1285Q Wi-Fi/BT; prevents clk-imx6q.c from
- * reparenting CCM_CCOSR bit 8 to CKO2 12 MHz which hangs WL1285Q BT ROM on cold reset). */
+/* Keep LDB_DI0_SEL parented to PLL5 video PLL (33.333 MHz LVDS), keep CKO parented
+ * to CKO1 -> CKIL (32.768 kHz SLOW_CLK for WL1285Q Wi-Fi/BT; NEVER reparent CKO to CKO2
+ * which hangs WL1285Q BT ROM on cold reset!), and explicitly pin CKO2_SEL -> OSC (24 MHz)
+ * / 2 = 12.000 MHz MCLK for the TI TLV320AIC310x audio codec on GPIO_3 (CCM_CLKO2). */
 &clks {
 	assigned-clocks = <&clks IMX6QDL_CLK_LDB_DI0_SEL>,
 			  <&clks IMX6QDL_CLK_CKO1_SEL>,
-			  <&clks IMX6QDL_CLK_CKO>;
+			  <&clks IMX6QDL_CLK_CKO>,
+			  <&clks IMX6QDL_CLK_CKO2_SEL>,
+			  <&clks IMX6QDL_CLK_CKO2>;
 	assigned-clock-parents = <&clks IMX6QDL_CLK_PLL5_VIDEO_DIV>,
 				 <&clks IMX6QDL_CLK_CKIL>,
-				 <&clks IMX6QDL_CLK_CKO1>;
+				 <&clks IMX6QDL_CLK_CKO1>,
+				 <&clks IMX6QDL_CLK_OSC>;
+	assigned-clock-rates = <0>, <0>, <0>, <0>, <12000000>;
 };
 
 /* LVDS Display Bridge channel 0 -> Mazda 7" 24-bit SPWG panel (imx-drm KMS) */

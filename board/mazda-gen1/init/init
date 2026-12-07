@@ -95,9 +95,15 @@ launch_alsa_and_camera() {
         /usr/bin/amixer -D hw:0 sset "Right Line Mixer DACR1" on >/dev/null 2>&1 || true
         /usr/bin/amixer -D hw:0 sset "Line DAC" 118 unmute >/dev/null 2>&1 || true
         /usr/bin/amixer -D hw:0 sset "Line" 4 unmute >/dev/null 2>&1 || true
+        # Stock Mazda 74.00.324A mic capture gain: 0 dB PGA (reg 0x0f/0x10=0x00, vs Linux default +16 dB)
+        # with LINE1L/LINE1R capture path explicitly unmuted & routed for CarPlay Siri / voice calls.
+        /usr/bin/amixer -D hw:0 cset "name='PGA Capture Volume'" 0,0 >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 cset "name='PGA Capture Switch'" on,on >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 cset "name='Left PGA Mixer Line1L Switch'" on >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 cset "name='Right PGA Mixer Line1R Switch'" on >/dev/null 2>&1 || true
     fi
 
-    if [ -x /usr/bin/media-ctl ] && [ -x /usr/bin/greenlight-v4l2-cam ] && [ -c /dev/video7 ] \
+    if [ -x /usr/bin/media-ctl ] && [ -x /usr/bin/greenlight-v4l2-cam ] && [ -c /dev/video6 ] \
         && mkdir /run/greenlight/cam.lock 2>/dev/null; then
         cam_ent="adv7182 1-0020"
         case "$(/usr/bin/media-ctl -p 2>/dev/null || true)" in
@@ -107,14 +113,21 @@ launch_alsa_and_camera() {
         /usr/bin/media-ctl -r >/dev/null 2>&1 || true
         /usr/bin/media-ctl -l "'${cam_ent}':0->'ipu2_csi1_mux':1[1]" >/dev/null 2>&1 || true
         /usr/bin/media-ctl -l "'ipu2_csi1_mux':2->'ipu2_csi1':0[1]" >/dev/null 2>&1 || true
-        /usr/bin/media-ctl -l "'ipu2_csi1':2->'ipu2_csi1 capture':0[1]" >/dev/null 2>&1 || true
+        # Explicitly disable direct IDMAC/SMFC (/dev/video7) which rolls whenever NTSC active lines != 480 + VSC.
+        /usr/bin/media-ctl -l "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" >/dev/null 2>&1 || true
+        # Route unconditionally zero-roll CSI1 -> IC_PRP -> IC_PRPVF -> /dev/video6 (CSI_DATA_DEST=IC).
+        /usr/bin/media-ctl -l "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" >/dev/null 2>&1 || true
+        /usr/bin/media-ctl -l "'ipu2_ic_prp':2->'ipu2_ic_prpvf':0[1]" >/dev/null 2>&1 || true
+        /usr/bin/media-ctl -l "'ipu2_ic_prpvf':1->'ipu2_ic_prpvf capture':0[1]" >/dev/null 2>&1 || true
         /usr/bin/media-ctl -V "'${cam_ent}':0[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
         /usr/bin/media-ctl -V "'ipu2_csi1_mux':2[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
-        # Propagate exact NTSC-M 1001/30000 (33,367 us) frame interval onto ipu2_csi1:0 -> :2 so
-        # i.MX6Q FIM nominal matches true NTSC-M instead of defaulting to 1/30 (33,333 us).
+        # Propagate exact NTSC-M 1001/30000 (33,367 us) frame interval onto ipu2_csi1:0 -> :1 -> IC_PRP -> IC_PRPVF.
         /usr/bin/media-ctl -V "'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]" >/dev/null 2>&1 || true
-        /usr/bin/media-ctl -V "'ipu2_csi1':2[fmt:UYVY8_2X8/720x480 field:interlaced]" >/dev/null 2>&1 || true
-        # ADV7182 diff-CVBS (0x00=0x0E, 0x52..0x60=0xB0), zero-roll BT.656-4 (0x04=0xD5, 0x31=0x12, 0xE5=0x25, 0xE6=0x85),
+        /usr/bin/media-ctl -V "'ipu2_csi1':1[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" >/dev/null 2>&1 || true
+        /usr/bin/media-ctl -V "'ipu2_ic_prp':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" >/dev/null 2>&1 || true
+        /usr/bin/media-ctl -V "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" >/dev/null 2>&1 || true
+        /usr/bin/media-ctl -V "'ipu2_ic_prpvf':1[fmt:AYUV8_1X32/720x480 field:seq-bt]" >/dev/null 2>&1 || true
+        # ADV7182 diff-CVBS (0x00=0x0E, 0x52..0x60=0xB0), exact Stock Mazda BT.656-4 (0x04=0xD5, 0x31=0x02, 0xE5=0x25, 0xE6=0x4F),
         # pure black free-run (0x0C=0x02, 0x0D=0x88), and 0xF4=0x00 are owned exclusively by the
         # kernel adv7180 driver (patch 0012 + DTS adi,force-bt656-4 & adi,default-input=<0x0e>);
         # ZERO raw userspace i2cset writes so state->register_page and BT.656 sync never race.
@@ -124,7 +137,7 @@ launch_alsa_and_camera() {
             echo "=== CAMERA_INIT_PRE: i2cdump -y -f 1 0x20 b ==="
             i2cdump -y -f 1 0x20 b 2>&1 || true
         } >> /tmp/v4l2_cam.log 2>&1
-        "$INIT_DIR/supervise.sh" greenlight-v4l2-cam /tmp/v4l2_cam.log 131072 -- /usr/bin/greenlight-v4l2-cam /dev/video7 &
+        "$INIT_DIR/supervise.sh" greenlight-v4l2-cam /tmp/v4l2_cam.log 131072 -- /usr/bin/greenlight-v4l2-cam /dev/video6 &
         usleep 1000000
         {
             echo "=== CAMERA_INIT_POST: i2cdump -y -f 1 0x20 b ==="
