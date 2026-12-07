@@ -301,6 +301,7 @@ else
       BEGIN {
         in_block_comment = 0
         cur_node = ""
+        cur_subnode = ""
         brace_depth = 0
         in_str = 0
         stmt = ""
@@ -309,13 +310,27 @@ else
         usdhc3_boot1_deleted = 0
         usdhc3_no_18v = 0
         usdhc3_no_18v_deleted = 0
+        alias_mmc0_usdhc3 = 0
+        alias_mmc2_deleted = 0
         forbidden_addr_re = "(ecspi@0*2008000|gpmi(-nand)?@0*112000|usdhc@0*2198000|ocotp@0*21bc000)"
       }
-      function handle_stmt(s, node, depth,    st) {
+      function handle_stmt(s, node, subnode, depth,    st) {
         gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
         if (s == "") return
         if (s ~ forbidden_addr_re) {
           printf "BAD:unit_addr:forbidden_unit_address_override_in_%s\n", FILENAME
+        }
+        if (node == "/" && subnode == "aliases" && depth == 2) {
+          if (s ~ /^mmc0[[:space:]]*=[[:space:]]*&usdhc3$/) {
+            alias_mmc0_usdhc3 = 1
+          } else if (s ~ /^\/delete-property\/[[:space:]]+mmc0$/ || s ~ /^mmc0[[:space:]]*=/) {
+            alias_mmc0_usdhc3 = 0
+          } else if (s ~ /^\/delete-property\/[[:space:]]+mmc2$/) {
+            alias_mmc2_deleted = 1
+          } else if (s ~ /^mmc2[[:space:]]*=/) {
+            alias_mmc2_deleted = 0
+          }
+          return
         }
         if (node == "" || depth != 1) return
         if (s ~ /^\/delete-property\/[[:space:]]+status$/) {
@@ -374,20 +389,26 @@ else
           }
           if (ch == "\"") { in_str = 1; stmt = stmt ch }
           else if (ch == "{") {
+            tmp = stmt
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", tmp)
             if (brace_depth == 0) {
-              tmp = stmt
-              gsub(/^[[:space:]]+|[[:space:]]+$/, "", tmp)
-              if (tmp ~ /^&[A-Za-z0-9_]+$/) { cur_node = substr(tmp, 2) } else { cur_node = "" }
+              if (tmp ~ /^&[A-Za-z0-9_]+$/) { cur_node = substr(tmp, 2) }
+              else if (tmp == "/") { cur_node = "/" }
+              else { cur_node = "" }
+              cur_subnode = ""
+            } else if (brace_depth == 1 && cur_node == "/") {
+              cur_subnode = tmp
             }
             stmt = ""
             brace_depth++
           } else if (ch == "}") {
-            handle_stmt(stmt, cur_node, brace_depth)
+            handle_stmt(stmt, cur_node, cur_subnode, brace_depth)
             stmt = ""
             if (brace_depth > 0) brace_depth--
-            if (brace_depth == 0) cur_node = ""
+            if (brace_depth == 1) cur_subnode = ""
+            if (brace_depth == 0) { cur_node = ""; cur_subnode = "" }
           } else if (ch == ";") {
-            handle_stmt(stmt, cur_node, brace_depth)
+            handle_stmt(stmt, cur_node, cur_subnode, brace_depth)
             stmt = ""
           } else {
             stmt = stmt ch
@@ -419,6 +440,8 @@ else
             printf "BAD:usdhc3:enabled_without_mazda_boot1_only_rw_guard\n"
           } else if (usdhc3_no_18v_deleted || !usdhc3_no_18v) {
             printf "BAD:usdhc3:enabled_without_no_1_8_v_3v3_rail_guard\n"
+          } else if (!alias_mmc0_usdhc3 || !alias_mmc2_deleted) {
+            printf "BAD:usdhc3:missing_aliases_mmc0_usdhc3_or_delete_mmc2\n"
           } else {
             printf "OK_USDHC3:guarded\n"
           }
@@ -452,7 +475,7 @@ else
         esac
       done <<< "${FB_DTS_REPORT}"
       if [[ ${FB_PERM_OK} -eq 4 && ${FB_USDHC3_OK} -eq 1 ]]; then
-        pass "Opt-in Fast-Boot DTS keeps ecspi1/gpmi/ocotp/gpu_vg disabled and gates &usdhc3 with mazda,boot1-only-rw + no-1-8-v"
+        pass "Opt-in Fast-Boot DTS keeps ecspi1/gpmi/ocotp/gpu_vg disabled and gates &usdhc3 with mazda,boot1-only-rw + no-1-8-v + aliases mmc0=&usdhc3"
       else
         fail "Opt-in Fast-Boot DTS incomplete verdict (perm=${FB_PERM_OK}/4, usdhc3_guarded=${FB_USDHC3_OK})"
       fi

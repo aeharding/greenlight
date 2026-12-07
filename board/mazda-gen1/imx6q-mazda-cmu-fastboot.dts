@@ -22,6 +22,21 @@
  */
 #include "imx6q-mazda-cmu.dts"
 
+/*
+ * Pin internal eMMC (&usdhc3) to mmc0 (/dev/mmcblk0, /dev/mmcblk0boot1) instead
+ * of imx6qdl.dtsi's default mmc2 (&usdhc3 -> /dev/mmcblk2boot1), matching Stock
+ * 3.0.35, /init, greenlight-persist, and greenlight-boot kexec-stock. Keep TI
+ * WL1285Q SDIO Wi-Fi (&usdhc2) on mmc1 and delete stale mmc2 alias so
+ * of_alias_get_id(&usdhc3, "mmc") is unambiguously 0.
+ */
+/ {
+	aliases {
+		mmc0 = &usdhc3;
+		mmc1 = &usdhc2;
+		/delete-property/ mmc2;
+	};
+};
+
 /* Permanent Zero-Brick Hardware Locks (explicitly re-asserted) */
 &ecspi1 { status = "disabled"; };
 &gpmi { status = "disabled"; };
