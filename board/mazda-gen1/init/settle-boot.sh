@@ -27,6 +27,7 @@ TIMEOUT_S="${GL_SETTLE_TIMEOUT_S:-60}"
 BOOT_BIN_OVERRIDE="${GL_BOOT_BIN:-}"
 
 DIR_MODE=0
+LOCKED_MOUNT_MODE=0
 BOOT_DEV=""
 BOOT_DIR=""
 
@@ -37,6 +38,9 @@ if [ "${1:-}" = "--dir-mode" ]; then
         echo "BOOT_SETTLE_FAIL: invalid --dir-mode directory" >&2
         exit 2
     fi
+elif [ "${1:-}" = "--locked-mount" ]; then
+    LOCKED_MOUNT_MODE=1
+    BOOT_DEV="${2:-}"
 else
     BOOT_DEV="${1:-}"
 fi
@@ -47,24 +51,26 @@ is_daemon_healthy() {
     grep -Fx "status=healthy" "$HEALTH_FILE" >/dev/null 2>&1
 }
 
-elapsed_ticks=0
-max_ticks=$((TIMEOUT_S * 4))
-while [ "$elapsed_ticks" -lt "$max_ticks" ]; do
-    if is_daemon_healthy; then
-        break
-    fi
-    if command -v usleep >/dev/null 2>&1; then
-        usleep 250000
-        elapsed_ticks=$((elapsed_ticks + 1))
-    else
-        sleep 1
-        elapsed_ticks=$((elapsed_ticks + 4))
-    fi
-done
+if [ "$LOCKED_MOUNT_MODE" -eq 0 ]; then
+    elapsed_ticks=0
+    max_ticks=$((TIMEOUT_S * 4))
+    while [ "$elapsed_ticks" -lt "$max_ticks" ]; do
+        if is_daemon_healthy; then
+            break
+        fi
+        if command -v usleep >/dev/null 2>&1; then
+            usleep 250000
+            elapsed_ticks=$((elapsed_ticks + 1))
+        else
+            sleep 1
+            elapsed_ticks=$((elapsed_ticks + 4))
+        fi
+    done
 
-if ! is_daemon_healthy; then
-    echo "BOOT_SETTLE_SKIPPED: daemon_not_healthy (timeout=${TIMEOUT_S}s, leaving cmu-boot.state unsettled)"
-    exit 1
+    if ! is_daemon_healthy; then
+        echo "BOOT_SETTLE_SKIPPED: daemon_not_healthy (timeout=${TIMEOUT_S}s, leaving cmu-boot.state unsettled)"
+        exit 1
+    fi
 fi
 
 # 2. Locate greenlight-boot binary (exec-capable regular files only; never execute from noexec CMUBOOT in mount mode)
@@ -176,8 +182,9 @@ if [ "$DIR_MODE" -eq 1 ]; then
     exit "$rc"
 fi
 
-# 3. Real CMU mode: discover CMUBOOT if not passed, serialize RW mount via shared cmuboot-rw.lock,
-#    settle, sync, remount RO & unmount cleanly.
+# 3. Real CMU mode: discover CMUBOOT if not passed, serialize RW mount via shared
+#    `/run/greenlight/usb-fat32.lock` kernel flock (coordinating with greenlight-persist,
+#    greenlightd, drive-diag.sh & /init), settle, sync, remount RO & unmount cleanly.
 if [ -z "$BOOT_DEV" ]; then
     discover_storage_partitions "${GL_DEV_DIR:-/dev}" "${GL_CMUBOOT_PROBE_SEEN:-/tmp/cmuboot-probe.seen}"
     BOOT_DEV="$GL_BOOT_DEV"
@@ -188,8 +195,25 @@ if [ -z "$BOOT_DEV" ] || [ ! -b "$BOOT_DEV" ]; then
     exit 1
 fi
 
-CMUBOOT_RW_LOCK="${GL_CMUBOOT_LOCK_DIR:-/run/greenlight/cmuboot-rw.lock}"
-LOCK_HELD=0
+USB_FAT32_LOCK="${GL_USB_FAT32_LOCK:-/run/greenlight/usb-fat32.lock}"
+if [ "$LOCKED_MOUNT_MODE" -eq 0 ]; then
+    run_with_usb_fat32_lock "$USB_FAT32_LOCK" 10 sh "$0" --locked-mount "$BOOT_DEV"
+    rc=$?
+    if [ "$rc" -eq 75 ]; then
+        echo "BOOT_SETTLE_FAIL: timed out waiting for shared FAT32 USB lock ($USB_FAT32_LOCK)" >&2
+        exit 15
+    fi
+    if [ "$rc" -eq 0 ]; then
+        mkdir -p "$(dirname "$SETTLED_STAMP")" 2>/dev/null || true
+        printf 'status=settled\nboot_dev=%s\n' "$BOOT_DEV" > "$SETTLED_STAMP"
+        boot_stage "boot_settled"
+        echo "BOOT_SETTLE_OK: dev=$BOOT_DEV"
+    elif [ "$rc" -ne 10 ]; then
+        echo "BOOT_SETTLE_FAIL: rc=$rc dev=$BOOT_DEV" >&2
+    fi
+    exit "$rc"
+fi
+
 MOUNTED_BY_US=0
 cleanup_cmuboot() {
     if [ "$MOUNTED_BY_US" -eq 1 ]; then
@@ -198,18 +222,8 @@ cleanup_cmuboot() {
         umount "$MNT_DIR" 2>/dev/null || true
         MOUNTED_BY_US=0
     fi
-    if [ "$LOCK_HELD" -eq 1 ]; then
-        release_cmuboot_rw_lock "$CMUBOOT_RW_LOCK"
-        LOCK_HELD=0
-    fi
 }
 trap cleanup_cmuboot EXIT TERM INT HUP
-
-if ! acquire_cmuboot_rw_lock "$CMUBOOT_RW_LOCK" 100; then
-    echo "BOOT_SETTLE_FAIL: timed out waiting for shared cmuboot RW lock ($CMUBOOT_RW_LOCK)" >&2
-    exit 15
-fi
-LOCK_HELD=1
 
 mkdir -p "$MNT_DIR" 2>/dev/null || true
 if ! mount -t vfat -o rw,noatime,sync,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
@@ -234,13 +248,4 @@ if [ "$rc" -eq 0 ]; then
     refresh_cmuboot_vault "$BOOT_BIN" "$MNT_DIR"
 fi
 cleanup_cmuboot
-
-if [ "$rc" -eq 0 ]; then
-    mkdir -p "$(dirname "$SETTLED_STAMP")" 2>/dev/null || true
-    printf 'status=settled\nboot_dev=%s\n' "$BOOT_DEV" > "$SETTLED_STAMP"
-    boot_stage "boot_settled"
-    echo "BOOT_SETTLE_OK: dev=$BOOT_DEV"
-else
-    echo "BOOT_SETTLE_FAIL: rc=$rc dev=$BOOT_DEV" >&2
-fi
 exit "$rc"

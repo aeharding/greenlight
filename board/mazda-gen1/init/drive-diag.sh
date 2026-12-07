@@ -33,6 +33,7 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
 BOOT_DEV=""
 DIR_MODE=0
+LOCKED_ACTION=""
 USB_DIR=""
 RUN_ONCE="${GL_DIAG_ONCE:-0}"
 
@@ -46,6 +47,16 @@ while [ "$#" -gt 0 ]; do
         --once)
             RUN_ONCE=1
             shift
+            ;;
+        --locked-probe)
+            LOCKED_ACTION="probe"
+            BOOT_DEV="$2"
+            shift 2
+            ;;
+        --locked-flush)
+            LOCKED_ACTION="flush"
+            BOOT_DEV="$2"
+            shift 2
             ;;
         *)
             BOOT_DEV="$1"
@@ -76,6 +87,8 @@ SSI1_REGMAP_FILE="${GL_DIAG_SSI1_REGMAP:-/sys/kernel/debug/regmap/2028000.ssi/re
 THERMAL_FILE="${GL_DIAG_THERMAL_FILE:-/sys/class/thermal/thermal_zone0/temp}"
 PCM_STATUS_FILE="${GL_DIAG_PCM_STATUS_FILE:-/proc/asound/card0/pcm0p/sub0/status}"
 LOCK_DIR="${GL_CMUBOOT_LOCK_DIR:-/run/greenlight/cmuboot-rw.lock}"
+USB_FAT32_LOCK="${GL_USB_FAT32_LOCK:-/run/greenlight/usb-fat32.lock}"
+SESSION_FILE="${STAGE_DIR}/.boot-session"
 POLL_INTERVAL_US="${GL_DIAG_POLL_US:-250000}"
 TELEM_TICKS="${GL_DIAG_TELEM_TICKS:-40}"   # 40 * 250ms = 10s
 FLUSH_TICKS="${GL_DIAG_FLUSH_TICKS:-120}"  # 120 * 250ms = 30s
@@ -767,24 +780,53 @@ flush_snapshot() {
     fi
 
     [ -n "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] || return 1
-    if ! acquire_cmuboot_rw_lock "$LOCK_DIR" 50; then
-        echo "DRIVE_DIAG_WARN: lock busy ($LOCK_DIR), skipping flush" >&2
+    if ! run_with_usb_fat32_lock "$USB_FAT32_LOCK" 5 sh "$0" --locked-flush "$BOOT_DEV"; then
+        echo "DRIVE_DIAG_WARN: locked flush failed or lock busy ($USB_FAT32_LOCK), skipping flush" >&2
         return 1
     fi
-    LOCK_HELD=1
+    if [ -f "$SESSION_FILE" ] && [ ! -L "$SESSION_FILE" ]; then
+        BOOT_SESSION_DIR=$(head -n 1 "$SESSION_FILE" 2>/dev/null | tr -d '\r\n ')
+    fi
+    return 0
+}
+
+# Internal child dispatch executed strictly while parent holds shared `/run/greenlight/usb-fat32.lock` flock!
+if [ "$LOCKED_ACTION" = "probe" ]; then
+    [ -n "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] || exit 1
+    mkdir -p "$MNT_DIR" 2>/dev/null || true
+    marker_ok=0
+    if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
+        MOUNTED_BY_US=1
+        if [ -f "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ] && [ ! -L "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
+            marker_ok=1
+        fi
+        cleanup_mount
+    else
+        cleanup_mount
+    fi
+    [ "$marker_ok" -eq 1 ] && exit 0
+    exit 1
+elif [ "$LOCKED_ACTION" = "flush" ]; then
+    [ -n "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] || exit 1
+    if [ -f "$SESSION_FILE" ] && [ ! -L "$SESSION_FILE" ]; then
+        BOOT_SESSION_DIR=$(head -n 1 "$SESSION_FILE" 2>/dev/null | tr -d '\r\n ')
+    fi
     mkdir -p "$MNT_DIR" 2>/dev/null || true
     if mount -t vfat -o rw,noatime,sync,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
         MOUNTED_BY_US=1
         # Re-verify regular marker before writing (fail-closed if drive swapped!)
         if [ -f "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ] && [ ! -L "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
             flush_snapshot_to_dir "$MNT_DIR"
+            if [ -n "$BOOT_SESSION_DIR" ]; then
+                printf '%s\n' "$BOOT_SESSION_DIR" > "$SESSION_FILE" 2>/dev/null || true
+            fi
         fi
         cleanup_mount
-        return 0
+        exit 0
     fi
     cleanup_mount
-    return 1
-}
+    exit 1
+fi
 
 # 1. Fail-closed marker check (strictly RO once; zero writes if GREENLIGHT_DRIVE_DIAG absent!)
 if [ "$DIR_MODE" -eq 1 ]; then
@@ -797,24 +839,8 @@ else
         echo "DRIVE_DIAG_SKIPPED: no boot block device"
         exit 0
     fi
-    if ! acquire_cmuboot_rw_lock "$LOCK_DIR" 50; then
-        echo "DRIVE_DIAG_SKIPPED: unable to acquire lock for RO marker probe"
-        exit 0
-    fi
-    LOCK_HELD=1
-    mkdir -p "$MNT_DIR" 2>/dev/null || true
-    marker_ok=0
-    if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
-        MOUNTED_BY_US=1
-        if [ -f "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ] && [ ! -L "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
-            marker_ok=1
-        fi
-        cleanup_mount
-    else
-        cleanup_mount
-    fi
-    if [ "$marker_ok" -ne 1 ]; then
-        echo "DRIVE_DIAG_SKIPPED: marker GREENLIGHT_DRIVE_DIAG absent on $BOOT_DEV"
+    if ! run_with_usb_fat32_lock "$USB_FAT32_LOCK" 5 sh "$0" --locked-probe "$BOOT_DEV"; then
+        echo "DRIVE_DIAG_SKIPPED: marker GREENLIGHT_DRIVE_DIAG absent or lock busy on $BOOT_DEV"
         exit 0
     fi
 fi

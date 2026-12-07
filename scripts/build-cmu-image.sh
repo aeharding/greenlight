@@ -1176,7 +1176,7 @@ rm -f /preview/greenlight-overlay.cpio.gz
 # --- B. Single-stage RAM-resident initramfs (ZERO /dev/sda2 wait for display, VPU, Wi-Fi AP, BT, Audio & CarPlay!) ---
 STAGE=/tmp/initramfs-stage
 rm -rf "$STAGE"
-mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share/greenlight/assets,etc/dbus-1,etc/greenlight/init,lib/arm-linux-gnueabihf,lib/stock,usr/lib/arm-linux-gnueabihf,run/dbus,var/run/hostapd,var/lib/bluetooth,var/lib/greenlight/carplay,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/sys,mnt/data,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
+mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share/greenlight/assets,etc/dbus-1,etc/greenlight/init,lib/arm-linux-gnueabihf,lib/stock,usr/lib/arm-linux-gnueabihf,run/dbus,var/run/hostapd,var/lib/bluetooth,var/lib/greenlight/carplay,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/liveusb,mnt/sys,mnt/data,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
 ln -sf /run/dbus "$STAGE/var/run/dbus"
 
 mkdir -p /tmp/base-ir

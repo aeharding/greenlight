@@ -317,6 +317,12 @@ pub trait StoragePlatform: Send {
         mount_point: &Path,
         fstype: &str,
     ) -> Result<(), StorageError>;
+    fn mount_removable_ro(
+        &mut self,
+        dev_path: &Path,
+        mount_point: &Path,
+        fstype: &str,
+    ) -> Result<(), StorageError>;
     fn umount(&mut self, mount_point: &Path) -> Result<(), StorageError>;
     fn sync_filesystem(&mut self, dir: &Path) -> Result<(), StorageError>;
     fn remount_read_only(&mut self, mount_point: &Path) -> Result<(), StorageError>;
@@ -1531,43 +1537,16 @@ impl StoragePlatform for LinuxStoragePlatform {
         mount_point: &Path,
         fstype: &str,
     ) -> Result<(), StorageError> {
-        use std::ffi::CString;
+        mount_removable_linux(dev_path, mount_point, fstype, false)
+    }
 
-        let c_dev = path_to_cstring(dev_path, StorageError::MountFailed)?;
-        let c_mp = path_to_cstring(mount_point, StorageError::MountFailed)?;
-        let c_fs = CString::new(fstype)
-            .map_err(|_| StorageError::MountFailed("NUL in fstype".into()))?;
-        let c_data = mount_options_for_fstype(fstype)
-            .map(|opts| CString::new(opts).expect("static mount options contain no NUL"));
-        let data_ptr = c_data
-            .as_ref()
-            .map_or(std::ptr::null(), |s| s.as_ptr() as *const libc::c_void);
-
-        // Mount `noatime,sync,nosuid,nodev,noexec` per docs/boot-spec.md p4 Data partition spec.
-        let flags = libc::MS_NOATIME
-            | libc::MS_SYNCHRONOUS
-            | libc::MS_NOSUID
-            | libc::MS_NODEV
-            | libc::MS_NOEXEC;
-        let rc = unsafe {
-            libc::mount(
-                c_dev.as_ptr(),
-                c_mp.as_ptr(),
-                c_fs.as_ptr(),
-                flags,
-                data_ptr,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            let err = io::Error::last_os_error();
-            Err(StorageError::MountFailed(format!(
-                "mount({}, {}, {fstype}) failed: {err}",
-                dev_path.display(),
-                mount_point.display()
-            )))
-        }
+    fn mount_removable_ro(
+        &mut self,
+        dev_path: &Path,
+        mount_point: &Path,
+        fstype: &str,
+    ) -> Result<(), StorageError> {
+        mount_removable_linux(dev_path, mount_point, fstype, true)
     }
 
     fn umount(&mut self, mount_point: &Path) -> Result<(), StorageError> {
@@ -1611,6 +1590,53 @@ impl StoragePlatform for LinuxStoragePlatform {
 
     fn remount_read_write(&mut self, mount_point: &Path) -> Result<(), StorageError> {
         remount_linux(mount_point, false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mount_removable_linux(
+    dev_path: &Path,
+    mount_point: &Path,
+    fstype: &str,
+    read_only: bool,
+) -> Result<(), StorageError> {
+    use std::ffi::CString;
+
+    let c_dev = path_to_cstring(dev_path, StorageError::MountFailed)?;
+    let c_mp = path_to_cstring(mount_point, StorageError::MountFailed)?;
+    let c_fs = CString::new(fstype)
+        .map_err(|_| StorageError::MountFailed("NUL in fstype".into()))?;
+    let c_data = mount_options_for_fstype(fstype)
+        .map(|opts| CString::new(opts).expect("static mount options contain no NUL"));
+    let data_ptr = c_data
+        .as_ref()
+        .map_or(std::ptr::null(), |s| s.as_ptr() as *const libc::c_void);
+
+    // Mount `noatime,nosuid,nodev,noexec` + `MS_RDONLY` for RO bursts or `MS_SYNCHRONOUS` for RW bursts.
+    let mut flags = libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    if read_only {
+        flags |= libc::MS_RDONLY;
+    } else {
+        flags |= libc::MS_SYNCHRONOUS;
+    }
+    let rc = unsafe {
+        libc::mount(
+            c_dev.as_ptr(),
+            c_mp.as_ptr(),
+            c_fs.as_ptr(),
+            flags,
+            data_ptr,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let err = io::Error::last_os_error();
+        Err(StorageError::MountFailed(format!(
+            "mount({}, {}, {fstype}, ro={read_only}) failed: {err}",
+            dev_path.display(),
+            mount_point.display()
+        )))
     }
 }
 
@@ -1698,6 +1724,17 @@ impl StoragePlatform for HostStoragePlatform {
         ))
     }
 
+    fn mount_removable_ro(
+        &mut self,
+        _dev_path: &Path,
+        _mount_point: &Path,
+        _fstype: &str,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::MountFailed(
+            "auto-mounting requires Linux".to_string(),
+        ))
+    }
+
     fn umount(&mut self, _mount_point: &Path) -> Result<(), StorageError> {
         Err(StorageError::MountFailed(
             "unmounting requires Linux".to_string(),
@@ -1736,6 +1773,11 @@ pub fn native_storage_platform() -> Box<dyn StoragePlatform> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageOp {
     MountRemovable {
+        dev: PathBuf,
+        mount_point: PathBuf,
+        fstype: String,
+    },
+    MountRemovableRo {
         dev: PathBuf,
         mount_point: PathBuf,
         fstype: String,
@@ -1811,6 +1853,20 @@ impl StoragePlatform for MockStoragePlatform {
         fstype: &str,
     ) -> Result<(), StorageError> {
         self.ops.push(StorageOp::MountRemovable {
+            dev: dev_path.to_path_buf(),
+            mount_point: mount_point.to_path_buf(),
+            fstype: fstype.to_string(),
+        });
+        self.mount_result.clone().unwrap_or(Ok(()))
+    }
+
+    fn mount_removable_ro(
+        &mut self,
+        dev_path: &Path,
+        mount_point: &Path,
+        fstype: &str,
+    ) -> Result<(), StorageError> {
+        self.ops.push(StorageOp::MountRemovableRo {
             dev: dev_path.to_path_buf(),
             mount_point: mount_point.to_path_buf(),
             fstype: fstype.to_string(),

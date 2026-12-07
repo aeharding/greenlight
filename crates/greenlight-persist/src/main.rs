@@ -11,8 +11,10 @@
 
 use greenlight_persist::{
     AccessMode, Boot1Policy, Boot1Store, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DEFAULT_BLUEZ_RUNTIME_DIR,
-    DEFAULT_CARPLAY_RUNTIME_DIR, DEFAULT_MESA_BUILD_ID, DEFAULT_MESA_SHADER_CACHE_DIR,
-    DiscoveryConfig, PersistConfig, PersistManager, StorageMode, StoragePolicy, VaultBinding,
+    DEFAULT_CARPLAY_RUNTIME_DIR, DEFAULT_LIVE_USB_MOUNT, DEFAULT_MESA_BUILD_ID,
+    DEFAULT_MESA_SHADER_CACHE_DIR, DEFAULT_USB_FAT32_LOCK_FILE, DEFAULT_USB_LOCK_TIMEOUT,
+    DiscoveryConfig, LiveUsbBurstRequest, LiveUsbError, LiveUsbPolicy, LiveUsbStore,
+    PersistConfig, PersistManager, StorageMode, StoragePolicy, UsbFat32Lock, VaultBinding,
     VaultRestoreOutcome, VaultSyncOutcome, atomic_write_file, generate_wpa2_passphrase,
     native_storage_platform, validate_wpa2_passphrase, zeroize_string,
 };
@@ -38,6 +40,7 @@ fn main() -> ExitCode {
         "quiesce" => cmd_quiesce(&args[1..]),
         "wifi-psk" => cmd_wifi_psk(&args[1..]),
         "settings" => cmd_settings(&args[1..]),
+        "usb-lock" => cmd_usb_lock(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`\n");
             print_usage();
@@ -59,6 +62,7 @@ USAGE:
   greenlight-persist quiesce  [OPTIONS] [--budget-ms <MS>]
   greenlight-persist wifi-psk [OPTIONS] [--out <FILE>]
   greenlight-persist settings show|reset [OPTIONS]
+  greenlight-persist usb-lock [--lock-file <FILE>] [--timeout-ms <MS>] -- <CMD> [ARGS...]
 
 OPTIONS:
   --data-dir <DIR>       Explicit data directory (validated removable unless --explicit-dir)
@@ -70,9 +74,14 @@ OPTIONS:
   --out <FILE>           (wifi-psk) Atomically write 0600 passphrase file instead of stdout
   --boot1 <DEV>          Raw /dev/mmcblk0boot1 A/B store (strict HardwareBoot1Only guard)
   --boot1-image <FILE>   Explicit boot1 image file (tests/offline inspection only)
+  --live-usb <DEV>       On-demand FAT32 Live-USB block device (e.g. /dev/sda1; strict USB guard)
+  --live-usb-dir <DIR>   Explicit mock Live-USB root directory (tests/offline inspection only)
+  --live-usb-mount <DIR> Transient Live-USB mountpoint (default: {DEFAULT_LIVE_USB_MOUNT})
+  --usb-lock-file <FILE> Shared FAT32 flock file (default: {DEFAULT_USB_FAT32_LOCK_FILE})
   --shader-dir <DIR>     Mesa 24.0.9 shader cache dir (default: {DEFAULT_MESA_SHADER_CACHE_DIR})
-  --wifi-psk-out <FILE>  (boot1 restore) Write restored 0600 Wi-Fi PSK to FILE
-  --timezone-out <FILE>  (boot1 restore) Write restored POSIX timezone to FILE
+  --wifi-psk-out <FILE>  (restore) Write restored 0600 Wi-Fi PSK to FILE
+  --timezone-out <FILE>  (restore) Write restored POSIX timezone to FILE
+  --last-bt-mac-out <F>  (live-usb restore) Write restored last-paired BT MAC to FILE
   --build-id <STR>       Mesa build ID for GLM1 cache validation (default: {DEFAULT_MESA_BUILD_ID})
 
 ENVIRONMENT:
@@ -86,9 +95,13 @@ struct CommonOpts {
     budget: Duration,
     out_file: Option<PathBuf>,
     boot1_target: Option<(PathBuf, Boot1Policy)>,
+    live_usb_target: Option<(PathBuf, LiveUsbPolicy)>,
+    live_usb_mount: PathBuf,
+    usb_lock_file: PathBuf,
     shader_dir: Option<PathBuf>,
     wifi_psk_out: Option<PathBuf>,
     timezone_out: Option<PathBuf>,
+    last_bt_mac_out: Option<PathBuf>,
     mesa_build_id: String,
     bluez_dir: PathBuf,
     carplay_dir: PathBuf,
@@ -112,9 +125,13 @@ fn parse_common(
     let mut budget = DEFAULT_ACC_OFF_QUIESCE_BUDGET;
     let mut out_file = None;
     let mut boot1_target: Option<(PathBuf, Boot1Policy)> = None;
+    let mut live_usb_target: Option<(PathBuf, LiveUsbPolicy)> = None;
+    let mut live_usb_mount = PathBuf::from(DEFAULT_LIVE_USB_MOUNT);
+    let mut usb_lock_file = PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE);
     let mut shader_dir: Option<PathBuf> = None;
     let mut wifi_psk_out: Option<PathBuf> = None;
     let mut timezone_out: Option<PathBuf> = None;
+    let mut last_bt_mac_out: Option<PathBuf> = None;
     let mut mesa_build_id = DEFAULT_MESA_BUILD_ID.to_string();
 
     let mut i = 0;
@@ -135,6 +152,20 @@ fn parse_common(
                 let img = PathBuf::from(next_val(args, &mut i, "--boot1-image")?);
                 boot1_target = Some((img, Boot1Policy::ExplicitImageFile));
             }
+            "--live-usb" => {
+                let dev = PathBuf::from(next_val(args, &mut i, "--live-usb")?);
+                live_usb_target = Some((dev, LiveUsbPolicy::HardwareLiveUsbOnly));
+            }
+            "--live-usb-dir" => {
+                let dir = PathBuf::from(next_val(args, &mut i, "--live-usb-dir")?);
+                live_usb_target = Some((dir, LiveUsbPolicy::ExplicitRootDir));
+            }
+            "--live-usb-mount" => {
+                live_usb_mount = PathBuf::from(next_val(args, &mut i, "--live-usb-mount")?);
+            }
+            "--usb-lock-file" => {
+                usb_lock_file = PathBuf::from(next_val(args, &mut i, "--usb-lock-file")?);
+            }
             "--shader-dir" => {
                 shader_dir = Some(PathBuf::from(next_val(args, &mut i, "--shader-dir")?));
             }
@@ -143,6 +174,9 @@ fn parse_common(
             }
             "--timezone-out" => {
                 timezone_out = Some(PathBuf::from(next_val(args, &mut i, "--timezone-out")?));
+            }
+            "--last-bt-mac-out" => {
+                last_bt_mac_out = Some(PathBuf::from(next_val(args, &mut i, "--last-bt-mac-out")?));
             }
             "--build-id" => {
                 mesa_build_id = next_val(args, &mut i, "--build-id")?;
@@ -187,9 +221,13 @@ fn parse_common(
         budget,
         out_file,
         boot1_target,
+        live_usb_target,
+        live_usb_mount,
+        usb_lock_file,
         shader_dir,
         wifi_psk_out,
         timezone_out,
+        last_bt_mac_out,
         mesa_build_id,
         bluez_dir,
         carplay_dir,
@@ -250,6 +288,43 @@ fn cmd_status(args: &[String]) -> i32 {
             vault.bundle.pairings.controllers.len()
         );
         return 0;
+    }
+    if let Some((target, policy)) = opts.live_usb_target {
+        let store = match LiveUsbStore::open(target, opts.live_usb_mount, opts.usb_lock_file, policy)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("LIVE_USB_STATUS_FAIL: {e}");
+                return 1;
+            }
+        };
+        let mut platform = native_storage_platform();
+        match store.load_state_ro(platform.as_mut()) {
+            Ok(st) => {
+                println!("STORAGE_MODE: LiveUsbPersistent (on-demand FAT32)");
+                println!("  target:         {}", store.target().display());
+                println!("  mount_point:    {}", store.mount_point().display());
+                println!("  vault_cache:    {}", st.has_vault_cache);
+                println!("  wifi_psk:       {}", st.wifi_psk.is_some());
+                println!(
+                    "SETTINGS: gen={} status={:?} presets={}",
+                    st.settings_gen,
+                    st.settings_status,
+                    st.settings.tuner.presets.len()
+                );
+                println!(
+                    "CARPLAY_PAIRINGS: gen={} status={:?} controllers={}",
+                    st.pairings_gen,
+                    st.pairings_status,
+                    st.pairings.controllers.len()
+                );
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("LIVE_USB_STATUS_FAIL: {e}");
+                return 1;
+            }
+        }
     }
     let mgr = PersistManager::open(opts.cfg, native_storage_platform());
     match mgr.storage_mode() {
@@ -350,6 +425,59 @@ fn cmd_restore(args: &[String]) -> i32 {
             }
         }
     }
+    if let Some((target, policy)) = opts.live_usb_target {
+        let store = match LiveUsbStore::open(target, opts.live_usb_mount, opts.usb_lock_file, policy)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("LIVE_USB_RESTORE_FAIL: {e}");
+                return 1;
+            }
+        };
+        let mut platform = native_storage_platform();
+        let vaults = vec![
+            VaultBinding::bluez(opts.bluez_dir),
+            VaultBinding::carplay_homekit(opts.carplay_dir),
+        ];
+        match store.restore_runtime_ro(
+            platform.as_mut(),
+            &vaults,
+            opts.wifi_psk_out.as_deref(),
+            opts.timezone_out.as_deref(),
+            opts.last_bt_mac_out.as_deref(),
+        ) {
+            Ok(rep) => {
+                for o in &rep.vault_outcomes {
+                    match o {
+                        VaultRestoreOutcome::Restored {
+                            vault,
+                            file_count,
+                            raw_bytes,
+                            recovered_from_backup,
+                        } => println!(
+                            "RESTORE_OK [{vault}]: files={file_count} bytes={raw_bytes} recovered_from_backup={recovered_from_backup}"
+                        ),
+                        VaultRestoreOutcome::NoPersistedVault { vault } => {
+                            println!("RESTORE_SKIP [{vault}]: no persisted vault yet")
+                        }
+                    }
+                }
+                println!(
+                    "LIVE_USB_RESTORE_OK: target={} wifi_psk={} tz={} last_bt_mac={} vault_fallback={}",
+                    store.target().display(),
+                    rep.wifi_psk_restored,
+                    rep.timezone_restored.as_deref().unwrap_or("none"),
+                    rep.last_bt_mac_restored.as_deref().unwrap_or("none"),
+                    rep.used_vault_cache_fallback
+                );
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("LIVE_USB_RESTORE_FAIL: {e}");
+                return 1;
+            }
+        }
+    }
     let mgr = PersistManager::open(opts.cfg, native_storage_platform());
     match mgr.restore_all_vaults() {
         Ok(outcomes) => {
@@ -417,6 +545,38 @@ fn cmd_sync(args: &[String]) -> i32 {
         };
         println!("BOOT1_SYNC_OK: slot={slot:?} seq={seq} shaders={shader_out:?}");
         return 0;
+    }
+    if let Some((target, policy)) = opts.live_usb_target {
+        let store = match LiveUsbStore::open(target, opts.live_usb_mount, opts.usb_lock_file, policy)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("LIVE_USB_SYNC_FAIL: {e}");
+                return 1;
+            }
+        };
+        let mut platform = native_storage_platform();
+        let req = LiveUsbBurstRequest {
+            vaults_to_sync: vec![
+                VaultBinding::bluez(opts.bluez_dir),
+                VaultBinding::carplay_homekit(opts.carplay_dir),
+            ],
+            ..LiveUsbBurstRequest::default()
+        };
+        match store.commit_burst_rw(platform.as_mut(), &req) {
+            Ok(out) => {
+                println!(
+                    "LIVE_USB_SYNC_OK: vaults={} vault_cache={:?}",
+                    out.synced_vaults.len(),
+                    out.vault_cache
+                );
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("LIVE_USB_SYNC_FAIL: {e}");
+                return 1;
+            }
+        }
     }
     let mgr = PersistManager::open(opts.cfg, native_storage_platform());
     if !mgr.storage_mode().is_persistent() {
@@ -562,6 +722,54 @@ fn cmd_wifi_psk(args: &[String]) -> i32 {
         }
         return 0;
     }
+    if let Some((target, policy)) = opts.live_usb_target {
+        let store = match LiveUsbStore::open(target, opts.live_usb_mount, opts.usb_lock_file, policy)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("WIFI_PSK_FAIL: {e}");
+                return 1;
+            }
+        };
+        let mut platform = native_storage_platform();
+        let (mut psk, generated) = match store.ensure_wifi_psk(platform.as_mut()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("WIFI_PSK_FAIL: {e}");
+                return 1;
+            }
+        };
+        if let Some(out_path) = opts.out_file {
+            let Some(fname) = out_path.file_name().and_then(|s| s.to_str()) else {
+                zeroize_string(&mut psk);
+                eprintln!("WIFI_PSK_FAIL: invalid --out path {}", out_path.display());
+                return 1;
+            };
+            let parent = out_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                zeroize_string(&mut psk);
+                eprintln!("WIFI_PSK_FAIL: mkdir {} failed: {e}", parent.display());
+                return 1;
+            }
+            let res = atomic_write_file(parent, fname, psk.as_bytes(), 0o600);
+            zeroize_string(&mut psk);
+            if let Err(e) = res {
+                eprintln!("WIFI_PSK_FAIL: write {} failed: {e}", out_path.display());
+                return 1;
+            }
+            println!(
+                "WIFI_PSK_OK: persistent=true backend=live-usb generated={generated} out={}",
+                out_path.display()
+            );
+        } else {
+            println!("{psk}");
+            zeroize_string(&mut psk);
+        }
+        return 0;
+    }
     let mut mgr = PersistManager::open(opts.cfg.clone(), native_storage_platform());
     // P1-1: If concurrent boot auto-mount returned EBUSY because `greenlightd` just mounted
     // `/mnt/data` milliseconds earlier, re-check already-mounted RW storage before RO fallback.
@@ -668,5 +876,82 @@ fn cmd_settings(args: &[String]) -> i32 {
             }
         },
         _ => unreachable!(),
+    }
+}
+
+fn cmd_usb_lock(args: &[String]) -> i32 {
+    let mut lock_file = PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE);
+    let mut timeout = DEFAULT_USB_LOCK_TIMEOUT;
+    let mut i = 0;
+    let mut cmd_start: Option<usize> = None;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lock-file" => match next_val(args, &mut i, "--lock-file") {
+                Ok(v) => lock_file = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--timeout-ms" => match next_val(args, &mut i, "--timeout-ms") {
+                Ok(raw) => match raw.parse::<u64>() {
+                    Ok(ms) => timeout = Duration::from_millis(ms),
+                    Err(_) => {
+                        eprintln!("error: invalid --timeout-ms `{raw}`");
+                        return 2;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--" => {
+                cmd_start = Some(i + 1);
+                break;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown argument `{other}`");
+                return 2;
+            }
+            _ => {
+                cmd_start = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(start) = cmd_start.filter(|&idx| idx < args.len()) else {
+        eprintln!("error: usb-lock requires a command after `--`");
+        return 2;
+    };
+
+    let _guard = match UsbFat32Lock::acquire(&lock_file, timeout) {
+        Ok(g) => g,
+        Err(LiveUsbError::LockTimeout { .. }) => {
+            eprintln!(
+                "USB_LOCK_TIMEOUT: busy ({}, {} ms)",
+                lock_file.display(),
+                timeout.as_millis()
+            );
+            return 75;
+        }
+        Err(e) => {
+            eprintln!("USB_LOCK_FAIL: {e}");
+            return 1;
+        }
+    };
+
+    match std::process::Command::new(&args[start])
+        .args(&args[start + 1..])
+        .status()
+    {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("USB_LOCK_EXEC_FAIL ({}): {e}", args[start]);
+            127
+        }
     }
 }

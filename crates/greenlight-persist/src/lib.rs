@@ -15,6 +15,7 @@
 
 pub mod boot1;
 pub mod integrity;
+pub mod live_usb;
 pub mod manager;
 pub mod schema;
 pub mod storage;
@@ -40,6 +41,16 @@ pub use integrity::{
     encode_framed, load_double_buffered, load_double_buffered_validated, read_regular_bounded,
     save_double_buffered, save_double_buffered_on_dev, verify_dir_st_dev, zeroize_bytes,
     zeroize_string,
+};
+pub use live_usb::{
+    ACC_OFF_USB_LOCK_TIMEOUT, DEFAULT_LIVE_USB_DEV_FILE, DEFAULT_LIVE_USB_MOUNT,
+    DEFAULT_USB_FAT32_LOCK_FILE, DEFAULT_USB_LOCK_TIMEOUT, GLV1_HEADER_LEN, GLV1_MAGIC,
+    GLV1_MAX_ENTRIES, GLV1_MAX_HANDOFF_BYTES, GLV1_MAX_PATH_LEN, GLV1_MAX_PAYLOAD_BYTES,
+    GLV1_VERSION, LIVE_USB_BOOT_BIN_MARKER, LIVE_USB_LAST_BT_MAC_FILENAME,
+    LIVE_USB_TIMEZONE_FILENAME, LIVE_USB_VAULT_CACHE_FILENAME, LIVE_USB_WIFI_PSK_FILENAME,
+    LiveUsbBurstOutcome, LiveUsbBurstRequest, LiveUsbError, LiveUsbLoadedState, LiveUsbPolicy,
+    LiveUsbRestoreSummary, LiveUsbStore, LiveUsbVaultCacheOutcome, UsbFat32Lock,
+    read_live_usb_device_file, validate_live_usb_device_path, verify_live_usb_markers,
 };
 pub use manager::{
     ACC_OFF_USB_POWER_CUT_WINDOW, CARPLAY_PAIRINGS_FILENAME, DEFAULT_ACC_OFF_QUIESCE_BUDGET,

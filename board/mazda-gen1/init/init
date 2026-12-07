@@ -18,8 +18,8 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /dev/shm /run/greenlight /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/misc /var/cache/mesa-shader-cache /mnt/cmuboot /mnt/sys /mnt/data /mnt/usb
-chmod 755 /run/greenlight /mnt/cmuboot /mnt/sys /mnt/data /mnt/usb 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /run/greenlight /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/misc /var/cache/mesa-shader-cache /mnt/cmuboot /mnt/liveusb /mnt/sys /mnt/data /mnt/usb
+chmod 755 /run/greenlight /mnt/cmuboot /mnt/liveusb /mnt/sys /mnt/data /mnt/usb 2>/dev/null || true
 chmod 700 /var/lib/bluetooth /var/lib/greenlight /var/lib/greenlight/carplay /var/cache/mesa-shader-cache 2>/dev/null || true
 touch /var/lib/misc/udhcpd.leases
 ln -sf /run/dbus /var/run/dbus 2>/dev/null || true
@@ -701,18 +701,32 @@ HEOF
         && find_expected_bt_adapter_mac /var/lib/bluetooth /dev/null >/dev/null 2>&1; then
         vault_complete=1
     fi
-    for pbin in /bin/greenlight-persist /usr/bin/greenlight-persist; do
-        if [ -x "$pbin" ]; then
-            if [ "$GL_VAULT_PRESTAGED" -eq 0 ] || [ ! -s /run/greenlight/wifi-psk ]; then
-                "$pbin" wifi-psk --no-auto-mount --out /run/greenlight/wifi-psk >/tmp/persist-init.log 2>&1 || true
+    if [ "$GL_DATA_MOUNTED" -eq 0 ] && [ ! -b /dev/mmcblk0boot1 ] && [ -n "$GL_BOOT_DEV" ] && [ -b "$GL_BOOT_DEV" ]; then
+        if init_live_usb_persistence "$GL_BOOT_DEV" /run/greenlight /var/lib/bluetooth /var/lib/greenlight/carplay /mnt/liveusb /run/greenlight/usb-fat32.lock "$vault_complete"; then
+            if [ -z "$GL_TZ_CMDLINE" ] && [ -f /run/greenlight/timezone ] && [ ! -L /run/greenlight/timezone ] && [ -r /run/greenlight/timezone ]; then
+                lu_tz=$(head -n 1 /run/greenlight/timezone 2>/dev/null | tr -d '\r\n ')
+                if validate_posix_tz "$lu_tz" && [ "$lu_tz" != "$TZ" ]; then
+                    TZ="$lu_tz"
+                    export TZ
+                    printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
+                    echo "TZ_UPDATED_FROM_LIVE_USB: tz=$TZ"
+                fi
             fi
-            if [ "$vault_complete" -eq 0 ] && [ "$GL_DATA_MOUNTED" -eq 1 ]; then
-                "$pbin" restore --no-auto-mount >>/tmp/persist-init.log 2>&1 || true
-                echo "GL_PERSIST_RESTORE_DONE: bin=$pbin prestaged=$GL_VAULT_PRESTAGED"
-            fi
-            break
         fi
-    done
+    else
+        for pbin in /bin/greenlight-persist /usr/bin/greenlight-persist; do
+            if [ -x "$pbin" ]; then
+                if [ "$GL_VAULT_PRESTAGED" -eq 0 ] || [ ! -s /run/greenlight/wifi-psk ]; then
+                    "$pbin" wifi-psk --no-auto-mount --out /run/greenlight/wifi-psk >/tmp/persist-init.log 2>&1 || true
+                fi
+                if [ "$vault_complete" -eq 0 ] && [ "$GL_DATA_MOUNTED" -eq 1 ]; then
+                    "$pbin" restore --no-auto-mount >>/tmp/persist-init.log 2>&1 || true
+                    echo "GL_PERSIST_RESTORE_DONE: bin=$pbin prestaged=$GL_VAULT_PRESTAGED"
+                fi
+                break
+            fi
+        done
+    fi
     # Guarantee /run/greenlight/wifi-psk exists atomically BEFORE unblocking wireless bring-up (P0-C fix!)
     ensure_shared_wifi_psk >/dev/null 2>&1 || true
     # Always signal persist-ready so non-vault wireless bring-up unblocks immediately!

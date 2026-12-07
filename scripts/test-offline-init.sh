@@ -2212,7 +2212,7 @@ fi
 # ---------------------------------------------------------------------------
 # 19. Drive #8: Patch 0014 wlcore AP CAM + hostapd B20/UAPSD1/NOIW Tuning
 # ---------------------------------------------------------------------------
-echo "[19/19] Drive #8 Patch 0014 wlcore AP CAM & hostapd B20/UAPSD1/NOIW"
+echo "[19/20] Drive #8 Patch 0014 wlcore AP CAM & hostapd B20/UAPSD1/NOIW"
 
 P0014="${REPO_DIR}/board/mazda-gen1/patches/0014-wlcore-ap-sleep-auth-cam.patch"
 if [ -f "$P0014" ] \
@@ -2243,6 +2243,114 @@ if grep -Fq 'beacon_int = 20' "${REPO_DIR}/scripts/bench-e2e.sh" \
     pass "Drive #8: bench-e2e.sh wifi_ofdm_beacon gate updated to beacon_int = 20"
 else
     fail "Drive #8: bench-e2e.sh still expects stale beacon_int = 40!"
+fi
+
+# 20: Drive #8 Track 4 — On-Demand FAT32 Live-USB Persistence & Shared Lock Helpers
+echo "[20/20] Drive #8 On-Demand FAT32 Live-USB Persistence Helpers"
+D8_ROOT="${TMP_ROOT}/d8-liveusb"
+D8_USB="${D8_ROOT}/usb"
+D8_RUN="${D8_ROOT}/run"
+D8_BZ="${D8_ROOT}/bluez"
+D8_CP="${D8_ROOT}/carplay"
+D8_MNT="${D8_ROOT}/mnt"
+D8_LOCK="${D8_ROOT}/usb-fat32.lock"
+D8_CALLS="${D8_ROOT}/persist-calls.log"
+D8_LOG="${D8_ROOT}/persist-init.log"
+mkdir -p "$D8_USB" "$D8_RUN" "$D8_BZ" "$D8_CP" "$D8_MNT"
+touch "${D8_USB}/cmu-boot.toml" "${D8_USB}/greenlight-boot"
+
+# 20a: run_with_usb_fat32_lock mutual exclusion (holder blocks contender -> returns 75!)
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_with_usb_fat32_lock '${D8_LOCK}' 2 sleep 1" &
+D8_HOLD_PID=$!
+sleep 0.15
+D8_CONTEND_RC=0
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_with_usb_fat32_lock '${D8_LOCK}' 0 true" >/dev/null 2>&1 || D8_CONTEND_RC=$?
+wait "$D8_HOLD_PID" || true
+if [ "$D8_CONTEND_RC" -eq 75 ]; then
+    pass "Drive #8: run_with_usb_fat32_lock blocks concurrent contender while live holder runs (rc=75)"
+else
+    fail "Drive #8: run_with_usb_fat32_lock expected rc=75 on contention, got rc=${D8_CONTEND_RC}"
+fi
+
+# 20b: init_live_usb_persistence first-boot path (vault_complete=0 -> restore + publish live-usb-dev + wifi-psk)
+cat > "${D8_ROOT}/mock-persist.sh" << EOF
+#!/bin/sh
+echo "\$*" >> "${D8_CALLS}"
+sub="\$1"
+shift
+out=""
+while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+        --out|--wifi-psk-out) out="\$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+case "\$sub" in
+    restore)
+        exit 0
+        ;;
+    status)
+        exit 0
+        ;;
+    wifi-psk)
+        if [ -n "\$out" ]; then
+            printf 'LiveUsbPersistedPsk88\n' > "\$out"
+        fi
+        exit 0
+        ;;
+esac
+exit 1
+EOF
+chmod +x "${D8_ROOT}/mock-persist.sh"
+: > "$D8_CALLS"
+if GL_PERSIST_BIN="${D8_ROOT}/mock-persist.sh" GL_PERSIST_INIT_LOG="$D8_LOG" \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_live_usb_persistence '${D8_USB}' '${D8_RUN}' '${D8_BZ}' '${D8_CP}' '${D8_MNT}' '${D8_LOCK}' 0" >/dev/null 2>&1; then
+    D8_PUB="$(cat "${D8_RUN}/live-usb-dev" 2>/dev/null || true)"
+    D8_PSK="$(cat "${D8_RUN}/wifi-psk" 2>/dev/null || true)"
+    if [ "$D8_PUB" = "$D8_USB" ] && [ "$D8_PSK" = "LiveUsbPersistedPsk88" ] \
+        && grep -Fq "restore --live-usb-dir ${D8_USB}" "$D8_CALLS" \
+        && grep -Fq "wifi-psk --live-usb-dir ${D8_USB}" "$D8_CALLS"; then
+        pass "Drive #8: init_live_usb_persistence (first boot) runs RO restore, publishes live-usb-dev, and pins Wi-Fi PSK"
+    else
+        fail "Drive #8: init_live_usb_persistence first-boot mismatch (pub=${D8_PUB}, psk=${D8_PSK})"
+    fi
+else
+    fail "Drive #8: init_live_usb_persistence returned non-zero on valid mock Live-USB"
+fi
+
+# 20c: init_live_usb_persistence warm-boot path (vault_complete=1 + existing PSK -> RO status only, ZERO RW wifi-psk burst!)
+: > "$D8_CALLS"
+rm -f "${D8_RUN}/live-usb-dev"
+if GL_PERSIST_BIN="${D8_ROOT}/mock-persist.sh" GL_PERSIST_INIT_LOG="$D8_LOG" \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_live_usb_persistence '${D8_USB}' '${D8_RUN}' '${D8_BZ}' '${D8_CP}' '${D8_MNT}' '${D8_LOCK}' 1" >/dev/null 2>&1; then
+    D8_PUB2="$(cat "${D8_RUN}/live-usb-dev" 2>/dev/null || true)"
+    if [ "$D8_PUB2" = "$D8_USB" ] \
+        && grep -Fq "status --live-usb-dir ${D8_USB}" "$D8_CALLS" \
+        && ! grep -Fq "restore " "$D8_CALLS" \
+        && ! grep -Fq "wifi-psk " "$D8_CALLS"; then
+        pass "Drive #8: init_live_usb_persistence (vault_complete=1) runs strictly RO status and avoids overwriting live BlueZ/FAT32"
+    else
+        fail "Drive #8: init_live_usb_persistence warm-boot calls unexpected: $(cat "$D8_CALLS")"
+    fi
+else
+    fail "Drive #8: init_live_usb_persistence warm-boot returned non-zero"
+fi
+
+# 20d: init_live_usb_persistence fail-closed path (rejected stick must NOT publish live-usb-dev!)
+cat > "${D8_ROOT}/mock-persist-fail.sh" << 'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x "${D8_ROOT}/mock-persist-fail.sh"
+D8_RUN_FAIL="${D8_ROOT}/run-fail"
+mkdir -p "$D8_RUN_FAIL"
+if GL_PERSIST_BIN="${D8_ROOT}/mock-persist-fail.sh" GL_PERSIST_INIT_LOG="$D8_LOG" \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_live_usb_persistence '${D8_USB}' '${D8_RUN_FAIL}' '${D8_BZ}' '${D8_CP}' '${D8_MNT}' '${D8_LOCK}' 0" >/dev/null 2>&1; then
+    fail "Drive #8: init_live_usb_persistence must fail closed when greenlight-persist rejects device"
+elif [ ! -e "${D8_RUN_FAIL}/live-usb-dev" ]; then
+    pass "Drive #8: init_live_usb_persistence fails closed and never publishes live-usb-dev for rejected drives"
+else
+    fail "Drive #8: init_live_usb_persistence leaked live-usb-dev after rejection"
 fi
 
 echo ""

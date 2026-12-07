@@ -25,17 +25,19 @@
 use greenlight_hal::{TunerBand, VehicleSettingValue};
 use greenlight_hal_mazda_gen1::vip::AtodCalibration;
 use greenlight_persist::{
-    AccessMode, AudioSource, AutoScreenOff, Boot1Policy, Boot1Store, Boot1VaultBundle,
-    CarPlayPairingRegistry, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DEFAULT_BLUEZ_RUNTIME_DIR,
-    DEFAULT_BOOT1_DEVICE, DEFAULT_CARPLAY_RUNTIME_DIR, DEFAULT_MESA_BUILD_ID,
-    DEFAULT_MESA_SHADER_CACHE_DIR, DiscoveryConfig, FavoritesAction,
-    GLC1_FLAG_FIRST_BOOT_USB_NOTICE, HomeButtonMode,
-    IlluminationMode, PairedController, PendingQuiesceState, PersistConfig, PersistManager,
+    ACC_OFF_USB_LOCK_TIMEOUT, AccessMode, AudioSource, AutoScreenOff, Boot1Policy, Boot1Store,
+    Boot1VaultBundle, CarPlayPairingRegistry, DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+    DEFAULT_BLUEZ_RUNTIME_DIR, DEFAULT_BOOT1_DEVICE, DEFAULT_CARPLAY_RUNTIME_DIR,
+    DEFAULT_LIVE_USB_DEV_FILE, DEFAULT_LIVE_USB_MOUNT, DEFAULT_MESA_BUILD_ID,
+    DEFAULT_MESA_SHADER_CACHE_DIR, DEFAULT_USB_FAT32_LOCK_FILE, DEFAULT_USB_LOCK_TIMEOUT,
+    DiscoveryConfig, FavoritesAction, GLC1_FLAG_FIRST_BOOT_USB_NOTICE, HomeButtonMode,
+    IlluminationMode, LiveUsbBurstRequest, LiveUsbError, LiveUsbLoadedState, LiveUsbPolicy,
+    LiveUsbStore, PairedController, PendingQuiesceState, PersistConfig, PersistManager,
     QuiesceReport, QuiesceState, QuiesceTask, RadioPreset, ScreenOffGate, StorageMode,
     StoragePlatform, StoragePolicy, UserSettings, VaultBinding, VaultKind, WriteOutcome,
     atomic_write_file, capture_runtime_dir, generate_wpa2_passphrase, native_storage_platform,
-    sanitize_timezone, spawn_quiesce_mounted_only_with_pending, validate_wpa2_passphrase,
-    zeroize_bytes, zeroize_string,
+    read_live_usb_device_file, sanitize_timezone, spawn_quiesce_mounted_only_with_pending,
+    validate_wpa2_passphrase, zeroize_bytes, zeroize_string,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -161,6 +163,16 @@ pub struct PersistRuntimeConfig {
     /// Optional raw A/B `/dev/mmcblk0boot1` store for Zero-SD persistence (`HardwareBoot1Only`
     /// in production CMU mode; `ExplicitImageFile` in unit tests).
     pub boot1_target: Option<(PathBuf, Boot1Policy)>,
+    /// Optional runtime file published by `/init` naming the verified removable FAT32 Live-USB
+    /// block device (e.g. `/run/greenlight/live-usb-dev` -> `/dev/sda1`) for on-demand burst
+    /// persistence when neither `GL_DATA` ext4 nor `mmcblk0boot1` is present.
+    pub live_usb_dev_file: Option<PathBuf>,
+    /// Dedicated transient mountpoint for on-demand FAT32 Live-USB bursts (`/mnt/liveusb`).
+    pub live_usb_mount_point: PathBuf,
+    /// Shared cross-process kernel `flock(2)` file coordinating all FAT32 Live-USB mounts.
+    pub live_usb_lock_file: PathBuf,
+    /// Optional explicit Live-USB root directory for deterministic unit tests (`ExplicitRootDir`).
+    pub live_usb_explicit_root: Option<PathBuf>,
     /// Optional Mesa 24.0.9 shader cache directory persisted into `GLM1` dynamic tail on `boot1`.
     pub shader_cache_dir: Option<PathBuf>,
     /// Build fingerprint hashed into `GLM1.build_id_hash` (matches `/init` restore).
@@ -231,6 +243,11 @@ impl PersistRuntimeConfig {
                     Boot1Policy::HardwareBoot1Only,
                 )
             }),
+            live_usb_dev_file: (policy == StoragePolicy::RemovableOnly)
+                .then(|| PathBuf::from(DEFAULT_LIVE_USB_DEV_FILE)),
+            live_usb_mount_point: PathBuf::from(DEFAULT_LIVE_USB_MOUNT),
+            live_usb_lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
+            live_usb_explicit_root: None,
             shader_cache_dir: Some(shader_cache_dir),
             mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         }
@@ -246,6 +263,10 @@ impl PersistRuntimeConfig {
             wifi_psk_out_path: None,
             enable_late_mount_probe: false,
             boot1_target: None,
+            live_usb_dev_file: None,
+            live_usb_mount_point: PathBuf::from(DEFAULT_LIVE_USB_MOUNT),
+            live_usb_lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
+            live_usb_explicit_root: None,
             shader_cache_dir: None,
             mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         }
@@ -261,6 +282,10 @@ impl PersistRuntimeConfig {
             wifi_psk_out_path: None,
             enable_late_mount_probe: false,
             boot1_target: None,
+            live_usb_dev_file: None,
+            live_usb_mount_point: PathBuf::from(DEFAULT_LIVE_USB_MOUNT),
+            live_usb_lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
+            live_usb_explicit_root: None,
             shader_cache_dir: None,
             mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         }
@@ -291,7 +316,47 @@ impl PersistRuntimeConfig {
             wifi_psk_out_path: wifi_psk_out,
             enable_late_mount_probe: false,
             boot1_target: Some((image_path.into(), Boot1Policy::ExplicitImageFile)),
+            live_usb_dev_file: None,
+            live_usb_mount_point: PathBuf::from(DEFAULT_LIVE_USB_MOUNT),
+            live_usb_lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
+            live_usb_explicit_root: None,
             shader_cache_dir,
+            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
+        }
+    }
+
+    /// On-demand FAT32 Live-USB configuration for deterministic unit tests (`ExplicitRootDir`).
+    #[cfg(test)]
+    pub fn for_live_usb_dir(
+        usb_root: impl Into<PathBuf>,
+        lock_file: impl Into<PathBuf>,
+        wifi_psk_out: Option<PathBuf>,
+        vaults: Vec<VaultBinding>,
+    ) -> Self {
+        let root = usb_root.into();
+        Self {
+            persist: PersistConfig {
+                discovery: DiscoveryConfig {
+                    policy: StoragePolicy::RemovableOnly,
+                    access_mode: AccessMode::ReadWrite,
+                    explicit_dir: None,
+                    candidate_mounts: Vec::new(),
+                    candidate_devices: Vec::new(),
+                    auto_mount_target: PathBuf::new(),
+                    allow_auto_mount: false,
+                },
+                vaults,
+            },
+            debounce: Duration::from_millis(30),
+            quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+            wifi_psk_out_path: wifi_psk_out,
+            enable_late_mount_probe: false,
+            boot1_target: None,
+            live_usb_dev_file: None,
+            live_usb_mount_point: root.clone(),
+            live_usb_lock_file: lock_file.into(),
+            live_usb_explicit_root: Some(root),
+            shader_cache_dir: None,
             mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         }
     }
@@ -582,6 +647,7 @@ struct PersistShared {
     pre_mount_pairing_ops: Vec<PreMountPairingOp>,
 
     vault_sync_pending: bool,
+    vault_sync_retry_at: Option<Instant>,
     vaults_to_clear: VecDeque<VaultKind>,
     ensure_wifi_psk_pending: bool,
     shader_sync_pending: bool,
@@ -590,6 +656,8 @@ struct PersistShared {
     storage_mode: StorageMode,
     boot1_active: bool,
     boot1_quiesce_pending: bool,
+    live_usb_active: bool,
+    live_usb_quiesce_pending: bool,
     initial_open_pending: bool,
     quiesced: bool,
     quiesce_gen: u64,
@@ -642,7 +710,9 @@ impl PersistRuntime {
             && (!cfg.persist.discovery.candidate_mounts.is_empty()
                 || !cfg.persist.discovery.candidate_devices.is_empty()
                 || cfg.persist.discovery.explicit_dir.is_some()
-                || cfg.boot1_target.is_some());
+                || cfg.boot1_target.is_some()
+                || cfg.live_usb_dev_file.is_some()
+                || cfg.live_usb_explicit_root.is_some());
 
         let (initial_mgr, initial_mode, initial_settings, initial_settings_gen, initial_pairings, initial_pairings_gen) =
             if async_open {
@@ -688,6 +758,7 @@ impl PersistRuntime {
             pairings_retry_at: None,
             pre_mount_pairing_ops: Vec::new(),
             vault_sync_pending: false,
+            vault_sync_retry_at: None,
             vaults_to_clear: VecDeque::new(),
             ensure_wifi_psk_pending: cfg.wifi_psk_out_path.is_some() && initial_mode.is_persistent(),
             shader_sync_pending: false,
@@ -695,6 +766,8 @@ impl PersistRuntime {
             storage_mode: initial_mode,
             boot1_active: false,
             boot1_quiesce_pending: false,
+            live_usb_active: false,
+            live_usb_quiesce_pending: false,
             initial_open_pending: async_open,
             quiesced: false,
             quiesce_gen: 0,
@@ -777,6 +850,15 @@ impl PersistRuntime {
             .unwrap_or(false)
     }
 
+    /// Returns `true` when on-demand FAT32 Live-USB persistence is the active store.
+    #[allow(dead_code)]
+    pub fn is_live_usb_active(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|g| g.live_usb_active && !g.storage_mode.is_persistent() && !g.boot1_active)
+            .unwrap_or(false)
+    }
+
     /// Returns `true` when removable SD `GL_DATA` is mounted and active.
     pub fn is_sd_data_persistent(&self) -> bool {
         self.shared
@@ -794,6 +876,8 @@ impl PersistRuntime {
                     "SD Card · GL_DATA"
                 } else if g.boot1_active {
                     "Internal · Persistent"
+                } else if g.live_usb_active {
+                    "Live USB · Persistent"
                 } else {
                     "Temporary · RAM Only"
                 }
@@ -881,7 +965,7 @@ impl PersistRuntime {
         }
         // P1-2: Before persistent storage attaches, record per-field diff so late-mount
         // merges these edits cleanly on top of full disk settings instead of wiping them!
-        if !g.storage_mode.is_persistent() && !g.boot1_active {
+        if !g.storage_mode.is_persistent() && !g.boot1_active && !g.live_usb_active {
             let shared = &mut *g;
             shared
                 .pre_mount_settings_patch
@@ -913,6 +997,7 @@ impl PersistRuntime {
         candidate.normalize();
         if !g.storage_mode.is_persistent()
             && !g.boot1_active
+            && !g.live_usb_active
             && g.pre_mount_pairing_ops.len() < MAX_PRE_MOUNT_PAIRING_OPS
         {
             g.pre_mount_pairing_ops.push(PreMountPairingOp::Upsert(ctrl));
@@ -922,6 +1007,7 @@ impl PersistRuntime {
         g.pairings_dirty = true;
         g.pairings_retry_at = None;
         g.vault_sync_pending = true;
+        g.vault_sync_retry_at = None;
         self.cvar.notify_all();
         Ok(())
     }
@@ -937,6 +1023,7 @@ impl PersistRuntime {
         {
             if !g.storage_mode.is_persistent()
                 && !g.boot1_active
+                && !g.live_usb_active
                 && g.pre_mount_pairing_ops.len() < MAX_PRE_MOUNT_PAIRING_OPS
             {
                 g.pre_mount_pairing_ops.push(PreMountPairingOp::Touch {
@@ -957,6 +1044,7 @@ impl PersistRuntime {
             }
         }
         g.vault_sync_pending = true;
+        g.vault_sync_retry_at = None;
         self.cvar.notify_all();
     }
 
@@ -973,6 +1061,7 @@ impl PersistRuntime {
         }
         if !g.storage_mode.is_persistent()
             && !g.boot1_active
+            && !g.live_usb_active
             && g.pre_mount_pairing_ops.len() < MAX_PRE_MOUNT_PAIRING_OPS
         {
             g.pre_mount_pairing_ops
@@ -985,6 +1074,7 @@ impl PersistRuntime {
             Self::enqueue_clear_vault_locked(&mut g, VaultKind::CarPlayHomeKit);
         } else {
             g.vault_sync_pending = true;
+            g.vault_sync_retry_at = None;
         }
         self.cvar.notify_all();
         true
@@ -1030,6 +1120,7 @@ impl PersistRuntime {
         };
         if !g.storage_mode.is_persistent()
             && !g.boot1_active
+            && !g.live_usb_active
             && g.pre_mount_pairing_ops.len() < MAX_PRE_MOUNT_PAIRING_OPS
         {
             g.pre_mount_pairing_ops.push(PreMountPairingOp::ClearAll);
@@ -1054,6 +1145,7 @@ impl PersistRuntime {
             Self::enqueue_clear_vault_locked(&mut g, VaultKind::Bluez);
         } else {
             g.vault_sync_pending = true;
+            g.vault_sync_retry_at = None;
         }
         self.cvar.notify_all();
     }
@@ -1062,6 +1154,7 @@ impl PersistRuntime {
     pub fn request_vault_sync(&self) {
         if let Ok(mut g) = self.shared.lock() {
             g.vault_sync_pending = true;
+            g.vault_sync_retry_at = None;
             self.cvar.notify_all();
         }
     }
@@ -1100,6 +1193,11 @@ impl PersistRuntime {
             g.quiesce_started_at = Some(started);
             if g.boot1_active && !g.storage_mode.is_persistent() {
                 g.boot1_quiesce_pending = true;
+                self.cvar.notify_all();
+                return true;
+            }
+            if g.live_usb_active && !g.storage_mode.is_persistent() {
+                g.live_usb_quiesce_pending = true;
                 self.cvar.notify_all();
                 return true;
             }
@@ -1202,6 +1300,7 @@ impl PersistRuntime {
         g.resume_requested = true;
         g.quiesce_retrigger_needed = false;
         g.boot1_quiesce_pending = false;
+        g.live_usb_quiesce_pending = false;
         g.quiesce_gen = g.quiesce_gen.saturating_add(1);
         if let Some(ref active) = g.active_quiesce {
             active.cancel_remount.store(true, Ordering::Release);
@@ -1251,6 +1350,7 @@ impl PersistRuntime {
                     && g.pending_worker_quiesce_sync.is_none()
                     && !g.quiesce_retrigger_needed
                     && !g.boot1_quiesce_pending
+                    && !g.live_usb_quiesce_pending
             })
             .unwrap_or(true)
     }
@@ -1357,7 +1457,10 @@ impl PersistRuntime {
                 || g.active_quiesce.is_some()
                 || g.worker_draining_quiesce
                 || g.pending_worker_quiesce_sync.is_some()
-                || (g.quiesced && (g.quiesce_retrigger_needed || g.boot1_quiesce_pending));
+                || (g.quiesced
+                    && (g.quiesce_retrigger_needed
+                        || g.boot1_quiesce_pending
+                        || g.live_usb_quiesce_pending));
             if !work_left {
                 return true;
             }
@@ -1399,6 +1502,8 @@ impl PersistRuntime {
         }
         g.boot1_active = false;
         g.boot1_quiesce_pending = false;
+        g.live_usb_active = false;
+        g.live_usb_quiesce_pending = false;
         // P1-2: Start from FULL persisted settings on disk and replay ONLY pre-mount changed fields!
         let mut merged_settings = mgr.settings().clone();
         let had_pre_mount_settings = g.pre_mount_settings_patch.has_any();
@@ -1467,6 +1572,8 @@ impl PersistRuntime {
 
     fn merge_attached_boot1(&self, bundle: &Boot1VaultBundle, g: &mut PersistShared) {
         g.boot1_active = true;
+        g.live_usb_active = false;
+        g.live_usb_quiesce_pending = false;
         let mut merged_settings = bundle.settings.clone();
         merged_settings.sanitize();
         let had_pre_mount_settings = g.pre_mount_settings_patch.has_any();
@@ -1529,6 +1636,150 @@ impl PersistRuntime {
         }
     }
 
+    fn merge_attached_live_usb(&self, loaded: &LiveUsbLoadedState, g: &mut PersistShared) {
+        g.live_usb_active = true;
+        let mut merged_settings = loaded.settings.clone();
+        merged_settings.sanitize();
+        let had_pre_mount_settings = g.pre_mount_settings_patch.has_any();
+        if had_pre_mount_settings {
+            g.pre_mount_settings_patch.apply_to(&mut merged_settings);
+            g.pre_mount_settings_patch.clear();
+        }
+        g.settings = merged_settings.clone();
+        g.settings_gen = loaded.settings_gen;
+        g.late_hydrated_settings = Some(merged_settings);
+        if had_pre_mount_settings {
+            g.settings_dirty = true;
+            g.settings_flush_at = Some(Instant::now());
+        } else {
+            g.settings_dirty = false;
+            g.settings_flush_at = None;
+        }
+
+        let mut merged_pairings = loaded.pairings.clone();
+        if merged_pairings.wifi_wpa2_passphrase.is_none() {
+            merged_pairings.wifi_wpa2_passphrase = loaded.wifi_psk.clone();
+        }
+        let had_pre_mount_pairings = !g.pre_mount_pairing_ops.is_empty();
+        for op in g.pre_mount_pairing_ops.drain(..) {
+            match op {
+                PreMountPairingOp::Upsert(ctrl) => {
+                    let _ = merged_pairings.upsert_controller(ctrl);
+                }
+                PreMountPairingOp::Touch {
+                    device_name,
+                    epoch_s,
+                } => {
+                    if let Some(c) = merged_pairings
+                        .controllers
+                        .iter_mut()
+                        .find(|c| c.device_name.as_deref() == Some(device_name.as_str()))
+                    {
+                        c.last_seen_epoch_s = epoch_s;
+                    }
+                }
+                PreMountPairingOp::Remove(id) => {
+                    let _ = merged_pairings.remove_controller(&id);
+                }
+                PreMountPairingOp::ClearAll => {
+                    merged_pairings.controllers.clear();
+                }
+            }
+        }
+        merged_pairings.normalize();
+        g.pairings = merged_pairings;
+        g.pairings_gen = loaded.pairings_gen;
+        if had_pre_mount_pairings {
+            g.pairings_dirty = true;
+            g.pairings_retry_at = None;
+        } else {
+            g.pairings_dirty = false;
+            g.pairings_retry_at = None;
+        }
+        // Only trigger an RW Wi-Fi PSK ensure burst if PSK or vault cache is missing on USB;
+        // if already persisted, sync the 0600 RAM file cleanly without mounting FAT32 RW!
+        if let Some(ref out_path) = self.cfg.wifi_psk_out_path {
+            if let Some(ref existing_psk) = loaded.wifi_psk
+                && loaded.has_vault_cache
+            {
+                let needs_ram_sync = match read_bounded_regular_file(out_path, 256, false) {
+                    Ok(mut cur) => {
+                        let matches =
+                            std::str::from_utf8(&cur).is_ok_and(|s| s.trim() == existing_psk);
+                        zeroize_bytes(&mut cur);
+                        !matches
+                    }
+                    Err(_) => true,
+                };
+                if needs_ram_sync {
+                    write_wifi_psk_file_0600(out_path, existing_psk);
+                }
+                g.ensure_wifi_psk_pending = false;
+            } else {
+                g.ensure_wifi_psk_pending = true;
+            }
+        }
+        if g.quiesced {
+            g.live_usb_quiesce_pending = true;
+        }
+    }
+
+    fn try_open_live_usb(&self) -> Option<(LiveUsbStore, LiveUsbLoadedState)> {
+        let store = if let Some(ref root) = self.cfg.live_usb_explicit_root {
+            LiveUsbStore::open(
+                root,
+                &self.cfg.live_usb_mount_point,
+                &self.cfg.live_usb_lock_file,
+                LiveUsbPolicy::ExplicitRootDir,
+            )
+            .ok()?
+        } else {
+            let dev_file = self.cfg.live_usb_dev_file.as_ref()?;
+            let dev_path = match read_live_usb_device_file(dev_file) {
+                Ok(Some(p)) => p,
+                Ok(None) => return None,
+                Err(e) => {
+                    gl_warn!(
+                        "GREENLIGHT_PERSIST_LIVE_USB_DEVFILE_WARN({}): {e}",
+                        dev_file.display()
+                    );
+                    return None;
+                }
+            };
+            match LiveUsbStore::open(
+                dev_path,
+                &self.cfg.live_usb_mount_point,
+                &self.cfg.live_usb_lock_file,
+                LiveUsbPolicy::HardwareLiveUsbOnly,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    gl_warn!("GREENLIGHT_PERSIST_LIVE_USB_OPEN_WARN: {e}");
+                    return None;
+                }
+            }
+        };
+
+        let mut plat = (self.platform_factory)();
+        match store.load_state_ro(plat.as_mut()) {
+            Ok(loaded) => {
+                gl_log!(
+                    "GREENLIGHT_PERSIST_LIVE_USB_ATTACHED: target={} settings_gen={} pairings_gen={} controllers={} vault_cache={}",
+                    store.target().display(),
+                    loaded.settings_gen,
+                    loaded.pairings_gen,
+                    loaded.pairings.controllers.len(),
+                    loaded.has_vault_cache
+                );
+                Some((store, loaded))
+            }
+            Err(e) => {
+                gl_warn!("GREENLIGHT_PERSIST_LIVE_USB_LOAD_WARN: {e}");
+                None
+            }
+        }
+    }
+
     fn worker_loop(self: Arc<Self>, initial_mgr: Option<PersistManager>) {
         let boot1_store: Option<Boot1Store> = self
             .cfg
@@ -1536,9 +1787,11 @@ impl PersistRuntime {
             .as_ref()
             .and_then(|(path, policy)| Boot1Store::open(path, *policy).ok());
         let mut boot1_bundle = Boot1VaultBundle::default();
+        let mut live_usb_store: Option<LiveUsbStore> = None;
 
-        // P0-1: Perform initial RemovableOnly PersistManager::open() & Boot1Store::load_vault()
-        // inside worker thread so start_native() NEVER blocks DO_WDI or FMVSS 111 Reverse at T=0!
+        // P0-1: Perform initial RemovableOnly PersistManager::open(), Boot1Store::load_vault(),
+        // and LiveUsbStore::load_state_ro() inside worker thread so start_native() NEVER blocks
+        // DO_WDI or FMVSS 111 Reverse at T=0!
         let mut mgr = match initial_mgr {
             Some(m) => m,
             None => {
@@ -1579,6 +1832,15 @@ impl PersistRuntime {
                         g.initial_open_pending = false;
                         self.cvar.notify_all();
                     }
+                } else if !opened.storage_mode().is_persistent()
+                    && let Some((store, loaded)) = self.try_open_live_usb()
+                {
+                    live_usb_store = Some(store);
+                    if let Ok(mut g) = self.shared.lock() {
+                        self.merge_attached_live_usb(&loaded, &mut g);
+                        g.initial_open_pending = false;
+                        self.cvar.notify_all();
+                    }
                 } else if let Ok(mut g) = self.shared.lock() {
                     self.merge_attached_manager(&opened, &mut g);
                     g.initial_open_pending = false;
@@ -1607,6 +1869,14 @@ impl PersistRuntime {
                     sync_shader: bool,
                     started: Instant,
                 },
+                LiveUsbBurst {
+                    settings: Option<(UserSettings, u64, u64)>,
+                    pairings: Option<(CarPlayPairingRegistry, u64, u64)>,
+                    ensure_wifi_psk: bool,
+                    vaults_to_clear: Vec<VaultKind>,
+                    sync_vaults: bool,
+                    quiesce_started: Option<Instant>,
+                },
                 ResumeWritable(Option<ActiveQuiesce>),
                 EnsureWifiPsk,
                 FlushSettings {
@@ -1626,7 +1896,8 @@ impl PersistRuntime {
 
             let sd_persistent = mgr.storage_mode().is_persistent();
             let boot1_fallback = !sd_persistent && boot1_store.is_some();
-            let any_persistent = sd_persistent || boot1_fallback;
+            let live_usb_fallback = !sd_persistent && !boot1_fallback && live_usb_store.is_some();
+            let any_persistent = sd_persistent || boot1_fallback || live_usb_fallback;
 
             let action = {
                 let Ok(mut g) = self.shared.lock() else {
@@ -1692,6 +1963,31 @@ impl PersistRuntime {
                                 started,
                             };
                         }
+                        if g.live_usb_quiesce_pending && live_usb_fallback {
+                            g.live_usb_quiesce_pending = false;
+                            let settings = g
+                                .settings_dirty
+                                .then(|| (g.settings.clone(), g.settings_gen, g.settings_rev));
+                            let pairings = g
+                                .pairings_dirty
+                                .then(|| (g.pairings.clone(), g.pairings_gen, g.pairings_rev));
+                            let ensure_wifi_psk = g.ensure_wifi_psk_pending;
+                            g.ensure_wifi_psk_pending = false;
+                            let vaults_to_clear: Vec<VaultKind> =
+                                g.vaults_to_clear.drain(..).collect();
+                            let sync_vaults = g.vault_sync_pending;
+                            g.vault_sync_pending = false;
+                            g.vault_sync_retry_at = None;
+                            let started = g.quiesce_started_at.unwrap_or_else(Instant::now);
+                            break WorkerAction::LiveUsbBurst {
+                                settings,
+                                pairings,
+                                ensure_wifi_psk,
+                                vaults_to_clear,
+                                sync_vaults,
+                                quiesce_started: Some(started),
+                            };
+                        }
                         if g.quiesce_retrigger_needed {
                             g.quiesce_retrigger_needed = false;
                             let inflight = g.active_quiesce.take();
@@ -1716,6 +2012,48 @@ impl PersistRuntime {
                         let inflight = g.active_quiesce.take();
                         g.worker_draining_quiesce = inflight.is_some();
                         break WorkerAction::ResumeWritable(inflight);
+                    }
+                    // 3b. On-demand FAT32 Live-USB coalesced burst: batch all ready writes into
+                    //     ONE single mount -> atomic write -> vault-pack -> syncfs -> umount cycle!
+                    if live_usb_fallback {
+                        let now = Instant::now();
+                        let pairings_due = g.pairings_dirty
+                            && g.pairings_retry_at.map(|t| now >= t).unwrap_or(true);
+                        let settings_due = g.settings_dirty
+                            && g.settings_flush_at.map(|t| now >= t).unwrap_or(true);
+                        let vault_sync_due = g.vault_sync_pending
+                            && g.vault_sync_retry_at.map(|t| now >= t).unwrap_or(true);
+                        let any_due = g.ensure_wifi_psk_pending
+                            || !g.vaults_to_clear.is_empty()
+                            || pairings_due
+                            || settings_due
+                            || vault_sync_due;
+                        if any_due {
+                            // Piggyback pending debounced settings if another write is already mounting USB!
+                            let settings = g
+                                .settings_dirty
+                                .then(|| (g.settings.clone(), g.settings_gen, g.settings_rev));
+                            let pairings = g
+                                .pairings_dirty
+                                .then(|| (g.pairings.clone(), g.pairings_gen, g.pairings_rev));
+                            let ensure_wifi_psk = g.ensure_wifi_psk_pending;
+                            g.ensure_wifi_psk_pending = false;
+                            let vaults_to_clear: Vec<VaultKind> =
+                                g.vaults_to_clear.drain(..).collect();
+                            let sync_vaults = g.vault_sync_pending;
+                            g.vault_sync_pending = false;
+                            g.vault_sync_retry_at = None;
+                            g.worker_writing_settings = settings.is_some();
+                            g.worker_writing_pairings = pairings.is_some() || ensure_wifi_psk;
+                            break WorkerAction::LiveUsbBurst {
+                                settings,
+                                pairings,
+                                ensure_wifi_psk,
+                                vaults_to_clear,
+                                sync_vaults,
+                                quiesce_started: None,
+                            };
+                        }
                     }
                     // 4. Ensure per-car CSPRNG Wi-Fi WPA2-PSK & 0600 file ONLY when persistent (P1-1, P2-3)
                     if g.ensure_wifi_psk_pending && any_persistent {
@@ -1812,6 +2150,11 @@ impl PersistRuntime {
                     }
                     if g.pairings_dirty
                         && let Some(due) = g.pairings_retry_at
+                    {
+                        wait_dur = wait_dur.min(due.saturating_duration_since(now));
+                    }
+                    if g.vault_sync_pending
+                        && let Some(due) = g.vault_sync_retry_at
                     {
                         wait_dur = wait_dur.min(due.saturating_duration_since(now));
                     }
@@ -1957,6 +2300,179 @@ impl PersistRuntime {
                         self.cvar.notify_all();
                     }
                 }
+                WorkerAction::LiveUsbBurst {
+                    settings,
+                    pairings,
+                    ensure_wifi_psk,
+                    vaults_to_clear,
+                    sync_vaults,
+                    quiesce_started,
+                } => {
+                    let has_work = settings.is_some()
+                        || pairings.is_some()
+                        || ensure_wifi_psk
+                        || !vaults_to_clear.is_empty()
+                        || sync_vaults;
+                    let mut flushed_settings = false;
+                    let mut flushed_pairings = false;
+                    let mut synced_vaults = Vec::new();
+                    let mut warnings = Vec::new();
+
+                    if has_work && let Some(ref usb) = live_usb_store {
+                        let s_rev = settings.as_ref().map(|(_, _, r)| *r);
+                        let p_rev = pairings.as_ref().map(|(_, _, r)| *r);
+                        let req = LiveUsbBurstRequest {
+                            settings: settings.as_ref().map(|(s, sgen, _)| (s.clone(), *sgen)),
+                            pairings: pairings.as_ref().map(|(p, pgen, _)| (p.clone(), *pgen)),
+                            ensure_wifi_psk,
+                            vaults_to_clear: vaults_to_clear.clone(),
+                            vaults_to_sync: if sync_vaults {
+                                self.cfg.persist.vaults.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            allow_vault_shrink: !vaults_to_clear.is_empty(),
+                            lock_timeout: if quiesce_started.is_some() {
+                                ACC_OFF_USB_LOCK_TIMEOUT
+                            } else {
+                                DEFAULT_USB_LOCK_TIMEOUT
+                            },
+                        };
+                        let mut plat = (self.platform_factory)();
+                        match usb.commit_burst_rw(plat.as_mut(), &req) {
+                            Ok(mut out) => {
+                                if let Some(ref psk) = out.wifi_psk
+                                    && let Some(ref out_path) = self.cfg.wifi_psk_out_path
+                                {
+                                    let needs_sync =
+                                        match read_bounded_regular_file(out_path, 256, false) {
+                                            Ok(mut cur) => {
+                                                let matches = std::str::from_utf8(&cur)
+                                                    .is_ok_and(|s| s.trim() == psk);
+                                                zeroize_bytes(&mut cur);
+                                                !matches
+                                            }
+                                            Err(_) => true,
+                                        };
+                                    if needs_sync {
+                                        write_wifi_psk_file_0600(out_path, psk);
+                                    }
+                                }
+                                flushed_settings = out.settings_gen.is_some();
+                                flushed_pairings = out.pairings_gen.is_some();
+                                for k in &out.cleared_vaults {
+                                    if !synced_vaults.contains(k) {
+                                        synced_vaults.push(k.clone());
+                                    }
+                                }
+                                for sv in &out.synced_vaults {
+                                    let k = match sv {
+                                        greenlight_persist::VaultSyncOutcome::Synced {
+                                            vault,
+                                            ..
+                                        }
+                                        | greenlight_persist::VaultSyncOutcome::Unchanged {
+                                            vault,
+                                            ..
+                                        }
+                                        | greenlight_persist::VaultSyncOutcome::RuntimeEmpty {
+                                            vault,
+                                        }
+                                        | greenlight_persist::VaultSyncOutcome::Cleared {
+                                            vault,
+                                            ..
+                                        } => vault.clone(),
+                                    };
+                                    if !synced_vaults.contains(&k) {
+                                        synced_vaults.push(k);
+                                    }
+                                }
+                                gl_log!(
+                                    "GREENLIGHT_PERSIST_LIVE_USB_BURST_OK: settings_gen={:?} pairings_gen={:?} cleared={} synced={} vault_cache={:?}",
+                                    out.settings_gen,
+                                    out.pairings_gen,
+                                    out.cleared_vaults.len(),
+                                    out.synced_vaults.len(),
+                                    out.vault_cache
+                                );
+                                if let Ok(mut g) = self.shared.lock() {
+                                    if let Some(sgen) = out.settings_gen {
+                                        g.settings_gen = sgen;
+                                        if s_rev == Some(g.settings_rev) {
+                                            g.settings_dirty = false;
+                                            g.settings_flush_at = None;
+                                        }
+                                    }
+                                    if let Some(pgen) = out.pairings_gen {
+                                        g.pairings_gen = pgen;
+                                        if p_rev == Some(g.pairings_rev) {
+                                            g.pairings_dirty = false;
+                                            g.pairings_retry_at = None;
+                                        }
+                                    }
+                                    if let Some(ref psk) = out.wifi_psk {
+                                        g.pairings.wifi_wpa2_passphrase = Some(psk.clone());
+                                    }
+                                    g.worker_writes_completed += 1;
+                                }
+                                if let Some(ref mut psk) = out.wifi_psk {
+                                    zeroize_string(psk);
+                                }
+                            }
+                            Err(e) => {
+                                let backoff = match e {
+                                    LiveUsbError::LockTimeout { .. } => Duration::from_secs(1),
+                                    _ => Duration::from_secs(5),
+                                };
+                                gl_warn!("GREENLIGHT_PERSIST_LIVE_USB_BURST_WARN: {e}");
+                                warnings.push(format!("live-usb burst: {e}"));
+                                if let Ok(mut g) = self.shared.lock() {
+                                    let retry_at = Instant::now() + backoff;
+                                    if s_rev == Some(g.settings_rev) {
+                                        g.settings_flush_at = Some(retry_at);
+                                    }
+                                    if p_rev == Some(g.pairings_rev) {
+                                        g.pairings_retry_at = Some(retry_at);
+                                    }
+                                    if ensure_wifi_psk {
+                                        g.ensure_wifi_psk_pending = true;
+                                    }
+                                    for kind in vaults_to_clear {
+                                        Self::enqueue_clear_vault_locked(&mut g, kind);
+                                    }
+                                    if sync_vaults {
+                                        g.vault_sync_pending = true;
+                                        g.vault_sync_retry_at = Some(retry_at);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(started) = quiesce_started {
+                        let elapsed = started.elapsed();
+                        let rep = QuiesceReport {
+                            elapsed,
+                            within_power_cut_window: elapsed <= self.cfg.quiesce_budget,
+                            storage_was_persistent: live_usb_store.is_some(),
+                            flushed_settings,
+                            flushed_pairings,
+                            synced_vaults,
+                            skipped_due_to_budget: false,
+                            filesystem_synced: warnings.is_empty(),
+                            // On-demand FAT32 Live-USB is ALWAYS unmounted between bursts!
+                            remounted_read_only: true,
+                            warnings,
+                        };
+                        if let Ok(mut g) = self.shared.lock() {
+                            if g.completed_quiesce_reports.len() >= 8 {
+                                let _ = g.completed_quiesce_reports.pop_front();
+                            }
+                            g.completed_quiesce_reports.push_back(rep);
+                            self.cvar.notify_all();
+                        }
+                    }
+                }
                 WorkerAction::WorkerQuiesceRetry { inflight, started } => {
                     // Drain any single-flight quiesce task first (never drop or double-spawn!)
                     if let Some(active) = inflight {
@@ -2062,6 +2578,24 @@ impl PersistRuntime {
                         .map(|g| g.quiesced || g.active_quiesce.is_some())
                         .unwrap_or(false)
                     {
+                        continue;
+                    }
+                    if !mgr.storage_mode().is_persistent()
+                        && (boot1_store.is_some() || live_usb_store.is_some())
+                    {
+                        if let Ok(mut g) = self.shared.lock() {
+                            g.last_resume_error = None;
+                            g.worker_resumes_completed += 1;
+                            if g.settings_dirty {
+                                g.settings_flush_at = Some(Instant::now());
+                            }
+                            if g.pairings_dirty {
+                                g.pairings_retry_at = None;
+                            }
+                            if g.vault_sync_pending {
+                                g.vault_sync_retry_at = None;
+                            }
+                        }
                         continue;
                     }
                     match mgr.resume_writable() {
@@ -2428,12 +2962,21 @@ impl PersistRuntime {
                         PersistManager::open(self.cfg.persist.clone(), (self.platform_factory)());
                     if candidate.storage_mode().is_persistent() {
                         mgr = candidate;
+                        live_usb_store = None;
                         gl_log!(
                             "GREENLIGHT_PERSIST_LATE_MOUNT_ATTACHED: mode={:?}",
                             mgr.storage_mode()
                         );
                         if let Ok(mut g) = self.shared.lock() {
                             self.merge_attached_manager(&mgr, &mut g);
+                        }
+                    } else if boot1_store.is_none()
+                        && live_usb_store.is_none()
+                        && let Some((store, loaded)) = self.try_open_live_usb()
+                    {
+                        live_usb_store = Some(store);
+                        if let Ok(mut g) = self.shared.lock() {
+                            self.merge_attached_live_usb(&loaded, &mut g);
                         }
                     }
                 }
@@ -2862,6 +3405,22 @@ mod tests {
             });
             Ok(())
         }
+        fn mount_removable_ro(
+            &mut self,
+            d: &Path,
+            mp: &Path,
+            fs: &str,
+        ) -> Result<(), StorageError> {
+            let mut st = self.state.lock().unwrap();
+            st.mounted = true;
+            st.read_only = true;
+            st.ops.push(StorageOp::MountRemovableRo {
+                dev: d.to_path_buf(),
+                mount_point: mp.to_path_buf(),
+                fstype: fs.to_string(),
+            });
+            Ok(())
+        }
         fn umount(&mut self, mp: &Path) -> Result<(), StorageError> {
             let mut st = self.state.lock().unwrap();
             st.mounted = false;
@@ -2989,6 +3548,10 @@ mod tests {
             wifi_psk_out_path: None,
             enable_late_mount_probe: true,
             boot1_target: None,
+            live_usb_dev_file: None,
+            live_usb_mount_point: PathBuf::from(DEFAULT_LIVE_USB_MOUNT),
+            live_usb_lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
+            live_usb_explicit_root: None,
             shader_cache_dir: None,
             mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         };
@@ -3072,6 +3635,10 @@ mod tests {
             wifi_psk_out_path: Some(psk_out.clone()),
             enable_late_mount_probe: true,
             boot1_target: None,
+            live_usb_dev_file: None,
+            live_usb_mount_point: PathBuf::from(DEFAULT_LIVE_USB_MOUNT),
+            live_usb_lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
+            live_usb_explicit_root: None,
             shader_cache_dir: None,
             mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         };
@@ -3163,6 +3730,10 @@ mod tests {
             wifi_psk_out_path: None,
             enable_late_mount_probe: false,
             boot1_target: None,
+            live_usb_dev_file: None,
+            live_usb_mount_point: PathBuf::from(DEFAULT_LIVE_USB_MOUNT),
+            live_usb_lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
+            live_usb_explicit_root: None,
             shader_cache_dir: None,
             mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         };
@@ -3361,6 +3932,10 @@ mod tests {
             wifi_psk_out_path: None,
             enable_late_mount_probe: false,
             boot1_target: None,
+            live_usb_dev_file: None,
+            live_usb_mount_point: PathBuf::from(DEFAULT_LIVE_USB_MOUNT),
+            live_usb_lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
+            live_usb_explicit_root: None,
             shader_cache_dir: None,
             mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         };
@@ -3575,6 +4150,10 @@ mod tests {
             wifi_psk_out_path: None,
             enable_late_mount_probe: false,
             boot1_target: None,
+            live_usb_dev_file: None,
+            live_usb_mount_point: PathBuf::from(DEFAULT_LIVE_USB_MOUNT),
+            live_usb_lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
+            live_usb_explicit_root: None,
             shader_cache_dir: None,
             mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
         };
@@ -3630,5 +4209,369 @@ mod tests {
         let rt3 = PersistRuntime::start_native(cfg);
         assert!(rt3.wait_until_synced(Duration::from_secs(2)));
         assert!(rt3.pairings_snapshot().controllers.is_empty());
+    }
+
+    #[test]
+    fn drive8_live_usb_first_boot_psk_pair_reboot_restore_and_forget_stays_forgotten() {
+        let dir = TempDir::new("drive8-liveusb-e2e");
+        let usb = dir.path().join("usb-fat32");
+        let lock = dir.path().join("usb-fat32.lock");
+        let psk_out = dir.path().join("run/wifi-psk");
+        let bz_rt1 = dir.path().join("bluez-rt1");
+        let cp_rt1 = dir.path().join("carplay-rt1");
+        fs::create_dir_all(&usb).unwrap();
+        fs::write(usb.join("cmu-boot.toml"), b"active_slot = \"a\"\n").unwrap();
+        fs::write(usb.join("greenlight-boot"), b"\x7fELFmock").unwrap();
+        fs::write(usb.join("TRACK01.MP3"), b"KEEP-USER-MEDIA-UNTOUCHED").unwrap();
+
+        fs::create_dir_all(bz_rt1.join("AA:BB:CC:DD:EE:01/11:22:33:44:55:66")).unwrap();
+        fs::write(
+            bz_rt1.join("AA:BB:CC:DD:EE:01/11:22:33:44:55:66/info"),
+            b"[LinkKey]\nKey=AABBCCDDEEFF00112233445566778899\n",
+        )
+        .unwrap();
+        fs::create_dir_all(&cp_rt1).unwrap();
+        fs::write(cp_rt1.join("homekit.bin"), b"HOMEKIT-SECRET-LTPK").unwrap();
+
+        let cfg = PersistRuntimeConfig::for_live_usb_dir(
+            &usb,
+            &lock,
+            Some(psk_out.clone()),
+            vec![
+                VaultBinding::bluez(&bz_rt1),
+                VaultBinding::carplay_homekit(&cp_rt1),
+            ],
+        );
+        let factory: PlatformFactory = Arc::new(|| Box::new(MockStoragePlatform::default()));
+        let rt = PersistRuntime::start_with_factory(cfg.clone(), Arc::clone(&factory));
+        assert!(rt.wait_until_synced(Duration::from_secs(2)));
+        assert!(rt.is_live_usb_active());
+        assert!(!rt.is_sd_data_persistent());
+        assert!(!rt.is_boot1_active());
+        assert_eq!(rt.storage_display_label(), "Live USB · Persistent");
+
+        // First boot generated & persisted per-car CSPRNG Wi-Fi PSK + GLV1 vault cache!
+        let psk = fs::read_to_string(&psk_out).expect("wifi-psk written 0600");
+        assert!(validate_wpa2_passphrase(&psk).is_ok());
+        assert!(usb.join("greenlight-data/wifi_psk").is_file());
+        assert!(usb.join("greenlight-vault.bin").is_file());
+
+        // Pair iPhone + tweak settings
+        rt.mutate_settings_immediate(|s| {
+            s.display.timezone = "America/Chicago".to_string();
+            s.audio.media_volume = 36;
+            s.tuner.set_preset(0, TunerBand::Fm, 91_500, Some("WBEZ".into()));
+        });
+        rt.record_carplay_pairing(PairedController {
+            controller_id: "iphone-17-drive8".to_string(),
+            ltpk_hex: "cc".repeat(32),
+            device_name: Some("Alex iPhone".to_string()),
+            bt_mac: Some("11:22:33:44:55:66".to_string()),
+            is_admin: true,
+            paired_epoch_s: 1_765_000_000,
+            last_seen_epoch_s: 1_765_000_123,
+        })
+        .unwrap();
+        rt.on_bluetooth_bond_change(1);
+        assert!(rt.wait_until_synced(Duration::from_secs(2)));
+        drop(rt);
+
+        // Simulated Reboot #2: fresh empty runtime dirs -> restore RO + new PersistRuntime!
+        let bz_rt2 = dir.path().join("bluez-rt2");
+        let cp_rt2 = dir.path().join("carplay-rt2");
+        let psk_out2 = dir.path().join("run2/wifi-psk");
+        let tz_out2 = dir.path().join("run2/timezone");
+        let mac_out2 = dir.path().join("run2/last-bt-mac");
+        let store = LiveUsbStore::open(&usb, &usb, &lock, LiveUsbPolicy::ExplicitRootDir).unwrap();
+        let mut mock = MockStoragePlatform::default();
+        let rep2 = store
+            .restore_runtime_ro(
+                &mut mock,
+                &[
+                    VaultBinding::bluez(&bz_rt2),
+                    VaultBinding::carplay_homekit(&cp_rt2),
+                ],
+                Some(&psk_out2),
+                Some(&tz_out2),
+                Some(&mac_out2),
+            )
+            .unwrap();
+        assert!(rep2.wifi_psk_restored);
+        assert_eq!(fs::read_to_string(&psk_out2).unwrap(), psk);
+        assert_eq!(fs::read_to_string(&tz_out2).unwrap().trim(), "America/Chicago");
+        assert_eq!(
+            fs::read_to_string(&mac_out2).unwrap().trim(),
+            "11:22:33:44:55:66"
+        );
+        assert_eq!(
+            fs::read(cp_rt2.join("homekit.bin")).unwrap(),
+            b"HOMEKIT-SECRET-LTPK"
+        );
+        assert!(
+            bz_rt2
+                .join("AA:BB:CC:DD:EE:01/11:22:33:44:55:66/info")
+                .is_file()
+        );
+
+        let cfg2 = PersistRuntimeConfig::for_live_usb_dir(
+            &usb,
+            &lock,
+            Some(psk_out2.clone()),
+            vec![
+                VaultBinding::bluez(&bz_rt2),
+                VaultBinding::carplay_homekit(&cp_rt2),
+            ],
+        );
+        let rt2 = PersistRuntime::start_with_factory(cfg2, Arc::clone(&factory));
+        assert!(rt2.wait_until_synced(Duration::from_secs(2)));
+        assert!(rt2.is_live_usb_active());
+        assert_eq!(rt2.settings_snapshot().audio.media_volume, 36);
+        assert_eq!(rt2.settings_snapshot().display.timezone, "America/Chicago");
+        assert_eq!(rt2.pairings_snapshot().controllers.len(), 1);
+        assert_eq!(
+            rt2.pairings_snapshot().wifi_wpa2_passphrase.as_deref(),
+            Some(psk.as_str())
+        );
+
+        // User clicks "Clear All Pairings" -> shrinks greenlight-vault.bin & clears both vaults!
+        rt2.clear_all_carplay_pairings();
+        rt2.on_bluetooth_bond_change(0);
+        assert!(rt2.wait_until_synced(Duration::from_secs(2)));
+        drop(rt2);
+
+        // Simulated Reboot #3: forgotten iPhone MUST stay forgotten while Wi-Fi PSK + settings survive!
+        let bz_rt3 = dir.path().join("bluez-rt3");
+        let cp_rt3 = dir.path().join("carplay-rt3");
+        let psk_out3 = dir.path().join("run3/wifi-psk");
+        let mac_out3 = dir.path().join("run3/last-bt-mac");
+        let rep3 = store
+            .restore_runtime_ro(
+                &mut mock,
+                &[
+                    VaultBinding::bluez(&bz_rt3),
+                    VaultBinding::carplay_homekit(&cp_rt3),
+                ],
+                Some(&psk_out3),
+                None,
+                Some(&mac_out3),
+            )
+            .unwrap();
+        assert!(rep3.wifi_psk_restored);
+        assert_eq!(fs::read_to_string(&psk_out3).unwrap(), psk);
+        assert!(!mac_out3.exists());
+        assert!(!cp_rt3.join("homekit.bin").exists());
+        assert!(
+            !bz_rt3
+                .join("AA:BB:CC:DD:EE:01/11:22:33:44:55:66/info")
+                .exists()
+        );
+        // Boot markers & user media files remained 100% untouched!
+        assert_eq!(
+            fs::read(usb.join("TRACK01.MP3")).unwrap(),
+            b"KEEP-USER-MEDIA-UNTOUCHED"
+        );
+        assert_eq!(
+            fs::read(usb.join("cmu-boot.toml")).unwrap(),
+            b"active_slot = \"a\"\n"
+        );
+    }
+
+    #[test]
+    fn drive8_live_usb_late_devfile_merges_pre_mount_edits_unmounts_every_burst_and_quiesces() {
+        let dir = TempDir::new("drive8-liveusb-late");
+        let mnt = dir.path().join("mnt-liveusb");
+        let dev_file = dir.path().join("run/live-usb-dev");
+        let lock = dir.path().join("run/usb-fat32.lock");
+        fs::create_dir_all(&mnt).unwrap();
+        fs::create_dir_all(dev_file.parent().unwrap()).unwrap();
+        fs::write(mnt.join("cmu-boot.toml"), b"active_slot = \"a\"\n").unwrap();
+        fs::write(mnt.join("greenlight-boot"), b"\x7fELFmock").unwrap();
+
+        let state = Arc::new(Mutex::new(MockMountState::default()));
+        struct LiveUsbMockPlatform {
+            state: Arc<Mutex<MockMountState>>,
+        }
+        impl StoragePlatform for LiveUsbMockPlatform {
+            fn read_proc_mounts(&self) -> std::io::Result<String> {
+                Ok(String::new())
+            }
+            fn inspect_sys_block(&self, base_dev: &str) -> SysBlockInfo {
+                if base_dev == "sda" {
+                    SysBlockInfo {
+                        removable: Some(true),
+                        sysfs_target: Some(
+                            "/sys/devices/soc0/soc/2100000.bus/2184200.usb/ci_hdrc.1/usb1/1-1/block/sda"
+                                .to_string(),
+                        ),
+                        device_type: None,
+                    }
+                } else {
+                    SysBlockInfo::default()
+                }
+            }
+            fn device_exists(&self, dev_path: &Path) -> bool {
+                dev_path == Path::new("/dev/sda1")
+            }
+            fn verify_mount_boundary(&self, _mp: &Path) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn mount_removable(
+                &mut self,
+                d: &Path,
+                mp: &Path,
+                fs: &str,
+            ) -> Result<(), StorageError> {
+                let mut st = self.state.lock().unwrap();
+                st.mounted = true;
+                st.read_only = false;
+                st.ops.push(StorageOp::MountRemovable {
+                    dev: d.to_path_buf(),
+                    mount_point: mp.to_path_buf(),
+                    fstype: fs.to_string(),
+                });
+                Ok(())
+            }
+            fn mount_removable_ro(
+                &mut self,
+                d: &Path,
+                mp: &Path,
+                fs: &str,
+            ) -> Result<(), StorageError> {
+                let mut st = self.state.lock().unwrap();
+                st.mounted = true;
+                st.read_only = true;
+                st.ops.push(StorageOp::MountRemovableRo {
+                    dev: d.to_path_buf(),
+                    mount_point: mp.to_path_buf(),
+                    fstype: fs.to_string(),
+                });
+                Ok(())
+            }
+            fn umount(&mut self, mp: &Path) -> Result<(), StorageError> {
+                let mut st = self.state.lock().unwrap();
+                st.mounted = false;
+                st.ops.push(StorageOp::Umount(mp.to_path_buf()));
+                Ok(())
+            }
+            fn sync_filesystem(&mut self, dir: &Path) -> Result<(), StorageError> {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .ops
+                    .push(StorageOp::SyncFilesystem(dir.to_path_buf()));
+                Ok(())
+            }
+            fn remount_read_only(&mut self, mp: &Path) -> Result<(), StorageError> {
+                let mut st = self.state.lock().unwrap();
+                st.read_only = true;
+                st.ops.push(StorageOp::RemountReadOnly(mp.to_path_buf()));
+                Ok(())
+            }
+            fn remount_read_write(&mut self, mp: &Path) -> Result<(), StorageError> {
+                let mut st = self.state.lock().unwrap();
+                st.read_only = false;
+                st.ops.push(StorageOp::RemountReadWrite(mp.to_path_buf()));
+                Ok(())
+            }
+        }
+
+        let factory: PlatformFactory = {
+            let st = Arc::clone(&state);
+            Arc::new(move || {
+                Box::new(LiveUsbMockPlatform {
+                    state: Arc::clone(&st),
+                })
+            })
+        };
+
+        let cfg = PersistRuntimeConfig {
+            persist: PersistConfig {
+                discovery: DiscoveryConfig {
+                    policy: StoragePolicy::RemovableOnly,
+                    access_mode: AccessMode::ReadWrite,
+                    explicit_dir: None,
+                    candidate_mounts: Vec::new(),
+                    candidate_devices: Vec::new(),
+                    auto_mount_target: PathBuf::new(),
+                    allow_auto_mount: false,
+                },
+                vaults: Vec::new(),
+            },
+            debounce: Duration::from_secs(10),
+            quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+            wifi_psk_out_path: None,
+            enable_late_mount_probe: true,
+            boot1_target: None,
+            live_usb_dev_file: Some(dev_file.clone()),
+            live_usb_mount_point: mnt.clone(),
+            live_usb_lock_file: lock.clone(),
+            live_usb_explicit_root: None,
+            shader_cache_dir: None,
+            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
+        };
+
+        let rt = PersistRuntime::start_with_factory(cfg, factory);
+        for _ in 0..50 {
+            if !rt.shared.lock().unwrap().initial_open_pending {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rt.storage_display_label(), "Temporary · RAM Only");
+
+        // User makes a pre-mount edit BEFORE /init publishes /run/greenlight/live-usb-dev!
+        rt.mutate_settings_debounced(|s| s.audio.media_volume = 29);
+
+        // /init finishes USB enumeration and writes /run/greenlight/live-usb-dev
+        fs::write(&dev_file, b"/dev/sda1\n").unwrap();
+
+        let attach_deadline = Instant::now() + Duration::from_secs(3);
+        while !rt.is_live_usb_active() {
+            assert!(
+                Instant::now() < attach_deadline,
+                "ProbeLateMount did not attach LiveUsbStore after live-usb-dev appeared"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(rt.storage_display_label(), "Live USB · Persistent");
+        assert!(rt.wait_until_synced(Duration::from_secs(2)));
+        assert!(
+            !state.lock().unwrap().mounted,
+            "FAT32 Live-USB MUST be unmounted immediately after burst commit!"
+        );
+
+        // Make a debounced edit and drop ACC -> ACC-OFF quiesce flushes in ONE burst and unmounts!
+        rt.mutate_settings_debounced(|s| s.audio.media_volume = 42);
+        assert!(rt.trigger_acc_off_quiesce());
+        let q_deadline = Instant::now() + Duration::from_secs(2);
+        let rep = loop {
+            if let Some(r) = rt.poll_quiesce_report() {
+                break r;
+            }
+            assert!(Instant::now() < q_deadline, "Live-USB ACC-OFF quiesce timed out");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(rep.within_power_cut_window);
+        assert!(rep.storage_was_persistent);
+        assert!(rep.flushed_settings);
+        assert!(rep.filesystem_synced);
+        assert!(rep.remounted_read_only);
+        assert!(
+            !state.lock().unwrap().mounted,
+            "FAT32 Live-USB MUST remain unmounted after ACC-OFF quiesce!"
+        );
+        let ops = state.lock().unwrap().ops.clone();
+        let mounts = ops
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    StorageOp::MountRemovable { .. } | StorageOp::MountRemovableRo { .. }
+                )
+            })
+            .count();
+        let umounts = ops.iter().filter(|o| matches!(o, StorageOp::Umount(_))).count();
+        assert!(mounts >= 2);
+        assert_eq!(mounts, umounts, "every mount must pair 1:1 with umount");
     }
 }
