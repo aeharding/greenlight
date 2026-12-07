@@ -39,6 +39,15 @@ pub const BLUEZ_SPAWN_ARGS: &[&str] = &["--agent", "NoInputNoOutput"];
 /// Bounded fallback wait (2 s) before flushing init commands ONLY if an older/custom `bluetoothctl`
 /// never prints `"Agent registered"`.
 pub const BLUEZ_AGENT_READY_FALLBACK_MS: u64 = 2_000;
+/// Pacing delay (300 ms) after sending `pairable on` before emitting `discoverable-timeout` +
+/// `discoverable on` when BlueZ does not print `"Changing pairable on succeeded"` (e.g. adapter
+/// was already pairable), avoiding WL1285Q `HCI_Write_Current_IAC_LAP -EINVAL` startup bursts.
+pub const BLUEZ_DISCOVERABLE_PACE_MS: u64 = 300;
+/// Bounded retry backoff (500 ms) after `"Failed to set discoverable on"` or
+/// `"Failed to set pairable on"` so transient HCI setup errors never leave the car invisible.
+pub const BLUEZ_MODE_RETRY_BACKOFF_MS: u64 = 500;
+/// Maximum bounded retry attempts per mode-enable cycle.
+pub const BLUEZ_MODE_MAX_RETRIES: u8 = 5;
 /// Interactive `bluetoothctl` startup sequence run strictly AFTER `"Agent registered"` arrives
 /// (never at T+0 ms while `"Waiting to connect to bluetoothd..."` is in progress!).
 const BLUEZ_SESSION_INIT_CMDS: &[&str] = &[
@@ -1064,6 +1073,9 @@ fn should_log_bluez_pty_line(line: &str) -> bool {
     body.contains("[agent]")
         || body.contains("Agent registered")
         || body.contains("Failed to register")
+        || body.contains("Changing discoverable")
+        || body.contains("Changing pairable")
+        || body.contains("Discoverable:")
         || body.contains("Paired:")
         || body.contains("Trusted:")
         || body.contains("Connected:")
@@ -1073,18 +1085,30 @@ fn should_log_bluez_pty_line(line: &str) -> bool {
         || body.starts_with("[NEW] Device ")
 }
 
-/// Pure-Rust startup readiness gate for BlueZ 5.66 `bluetoothctl --agent NoInputNoOutput` PTY
-/// sessions. Holds ALL commands (`default-agent`, `power on`, `system-alias`, `pairable on`,
-/// `discoverable on`) until `bluetoothctl` prints `"Agent registered"` (preventing the T+0 ms
-/// `"Waiting to connect to bluetoothd..."` -> `"Failed to register agent object"` race!), re-arms
-/// `default-agent` + adapter config on late `"[NEW] Controller "` lines, and provides a bounded
-/// 2 s fallback only if a custom `bluetoothctl` omits `"Agent registered"`.
+/// Pure-Rust startup readiness, pacing, and retry gate for BlueZ 5.66
+/// `bluetoothctl --agent NoInputNoOutput` PTY sessions.
+///
+/// - Holds ALL commands (`default-agent`, `power on`, `system-alias`, `pairable on`) until
+///   `bluetoothctl` prints `"Agent registered"` (preventing the T+0 ms `"Waiting to connect to
+///   bluetoothd..."` -> `"Failed to register agent object"` race), with a bounded 2 s fallback.
+/// - Paces `discoverable-timeout` + `discoverable on` strictly AFTER `"Changing pairable on
+///   succeeded"` (or a 300 ms timer if already pairable) instead of blasting them in the same
+///   0-ms startup burst as `power on`/`pairable on` (preventing WL1285Q `HCI_Write_Current_IAC_LAP
+///   -EINVAL`).
+/// - Retries `"Failed to set discoverable on"` / `"Failed to set pairable on"` up to
+///   [`BLUEZ_MODE_MAX_RETRIES`] times with [`BLUEZ_MODE_RETRY_BACKOFF_MS`] backoff while the
+///   corresponding desired mode remains enabled, cancelling immediately on success or disable.
 #[derive(Debug, Clone)]
 pub struct BluezSessionInitGate {
     spawned_at_ms: u64,
     init_sent: bool,
     controller_rearmed: bool,
     agent_failed: bool,
+    pending_discoverable_at_ms: Option<u64>,
+    discoverable_retry_at_ms: Option<u64>,
+    discoverable_retries_used: u8,
+    pairable_retry_at_ms: Option<u64>,
+    pairable_retries_used: u8,
 }
 
 impl BluezSessionInitGate {
@@ -1094,6 +1118,11 @@ impl BluezSessionInitGate {
             init_sent: false,
             controller_rearmed: false,
             agent_failed: false,
+            pending_discoverable_at_ms: None,
+            discoverable_retry_at_ms: None,
+            discoverable_retries_used: 0,
+            pairable_retry_at_ms: None,
+            pairable_retries_used: 0,
         }
     }
 
@@ -1105,28 +1134,76 @@ impl BluezSessionInitGate {
         self.agent_failed
     }
 
+    pub const fn discoverable_retries_used(&self) -> u8 {
+        self.discoverable_retries_used
+    }
+
+    pub const fn pairable_retries_used(&self) -> u8 {
+        self.pairable_retries_used
+    }
+
+    fn build_discoverable_cmds(timeout_s: u16) -> Vec<String> {
+        vec![
+            format!("discoverable-timeout {timeout_s}"),
+            "discoverable on".to_string(),
+        ]
+    }
+
     fn build_init_and_mode_cmds(
+        &mut self,
+        now_ms: u64,
         discoverable_on: bool,
         pairable_on: bool,
-        timeout_s: u16,
     ) -> Vec<String> {
         let mut cmds: Vec<String> = BLUEZ_SESSION_INIT_CMDS
             .iter()
             .map(|c| (*c).to_string())
             .collect();
-        if discoverable_on {
-            cmds.push("pairable on".to_string());
-            cmds.push(format!("discoverable-timeout {timeout_s}"));
-            cmds.push("discoverable on".to_string());
-        } else if pairable_on {
+        self.discoverable_retry_at_ms = None;
+        self.discoverable_retries_used = 0;
+        self.pairable_retry_at_ms = None;
+        self.pairable_retries_used = 0;
+        if discoverable_on || pairable_on {
             cmds.push("pairable on".to_string());
         }
+        self.pending_discoverable_at_ms = discoverable_on
+            .then_some(now_ms.saturating_add(BLUEZ_DISCOVERABLE_PACE_MS));
         cmds
+    }
+
+    /// Runtime mode update once the PTY session is already ready (`is_ready() == true`).
+    /// Keeps `discoverable on` paced behind `pairable on` and resets/cancels retry timers cleanly.
+    pub fn on_set_discoverable(&mut self, enabled: bool, now_ms: u64) -> Vec<String> {
+        self.discoverable_retry_at_ms = None;
+        self.discoverable_retries_used = 0;
+        if enabled {
+            self.pairable_retry_at_ms = None;
+            self.pairable_retries_used = 0;
+            self.pending_discoverable_at_ms =
+                Some(now_ms.saturating_add(BLUEZ_DISCOVERABLE_PACE_MS));
+            vec!["pairable on".to_string()]
+        } else {
+            self.pending_discoverable_at_ms = None;
+            vec!["discoverable off".to_string()]
+        }
+    }
+
+    /// Runtime pairable mode update once the PTY session is already ready (`is_ready() == true`).
+    pub fn on_set_pairable(&mut self, enabled: bool) -> Vec<String> {
+        self.pairable_retry_at_ms = None;
+        self.pairable_retries_used = 0;
+        vec![if enabled {
+            "pairable on"
+        } else {
+            "pairable off"
+        }
+        .to_string()]
     }
 
     pub fn on_pty_line(
         &mut self,
         line: &str,
+        now_ms: u64,
         discoverable_on: bool,
         pairable_on: bool,
         timeout_s: u16,
@@ -1140,26 +1217,70 @@ impl BluezSessionInitGate {
         }
         if !self.init_sent && body.contains("Agent registered") {
             self.init_sent = true;
-            return Self::build_init_and_mode_cmds(discoverable_on, pairable_on, timeout_s);
+            return self.build_init_and_mode_cmds(now_ms, discoverable_on, pairable_on);
         }
         if self.init_sent
             && !self.controller_rearmed
             && body.starts_with("[NEW] Controller ")
         {
             self.controller_rearmed = true;
+            self.discoverable_retry_at_ms = None;
+            self.discoverable_retries_used = 0;
+            self.pairable_retry_at_ms = None;
+            self.pairable_retries_used = 0;
             let mut cmds = vec![
                 "default-agent".to_string(),
                 "power on".to_string(),
                 "system-alias \"Mazda Greenlight\"".to_string(),
             ];
-            if discoverable_on {
-                cmds.push("pairable on".to_string());
-                cmds.push(format!("discoverable-timeout {timeout_s}"));
-                cmds.push("discoverable on".to_string());
-            } else if pairable_on {
+            if discoverable_on || pairable_on {
                 cmds.push("pairable on".to_string());
             }
+            self.pending_discoverable_at_ms = discoverable_on
+                .then_some(now_ms.saturating_add(BLUEZ_DISCOVERABLE_PACE_MS));
             return cmds;
+        }
+        if body.contains("Changing discoverable on succeeded")
+            || body.contains("Discoverable: yes")
+        {
+            self.pending_discoverable_at_ms = None;
+            self.discoverable_retry_at_ms = None;
+            self.discoverable_retries_used = 0;
+            return Vec::new();
+        }
+        if body.contains("Changing pairable on succeeded") {
+            self.pairable_retry_at_ms = None;
+            self.pairable_retries_used = 0;
+            if self.pending_discoverable_at_ms.take().is_some() && discoverable_on {
+                return Self::build_discoverable_cmds(timeout_s);
+            }
+            return Vec::new();
+        }
+        if body.contains("Pairable: yes") {
+            self.pairable_retry_at_ms = None;
+            self.pairable_retries_used = 0;
+            return Vec::new();
+        }
+        if body.contains("Failed to set discoverable on") {
+            self.pending_discoverable_at_ms = None;
+            if discoverable_on && self.discoverable_retries_used < BLUEZ_MODE_MAX_RETRIES {
+                self.discoverable_retry_at_ms =
+                    Some(now_ms.saturating_add(BLUEZ_MODE_RETRY_BACKOFF_MS));
+            } else {
+                self.discoverable_retry_at_ms = None;
+            }
+            return Vec::new();
+        }
+        if body.contains("Failed to set pairable on") {
+            self.pending_discoverable_at_ms = None;
+            if (pairable_on || discoverable_on) && self.pairable_retries_used < BLUEZ_MODE_MAX_RETRIES
+            {
+                self.pairable_retry_at_ms =
+                    Some(now_ms.saturating_add(BLUEZ_MODE_RETRY_BACKOFF_MS));
+            } else {
+                self.pairable_retry_at_ms = None;
+            }
+            return Vec::new();
         }
         Vec::new()
     }
@@ -1171,13 +1292,56 @@ impl BluezSessionInitGate {
         pairable_on: bool,
         timeout_s: u16,
     ) -> Vec<String> {
-        if !self.init_sent
-            && now_ms.saturating_sub(self.spawned_at_ms) >= BLUEZ_AGENT_READY_FALLBACK_MS
-        {
-            self.init_sent = true;
-            return Self::build_init_and_mode_cmds(discoverable_on, pairable_on, timeout_s);
+        if !discoverable_on {
+            self.pending_discoverable_at_ms = None;
+            self.discoverable_retry_at_ms = None;
+            self.discoverable_retries_used = 0;
         }
-        Vec::new()
+        if !pairable_on && !discoverable_on {
+            self.pairable_retry_at_ms = None;
+            self.pairable_retries_used = 0;
+        }
+        if !self.init_sent {
+            if now_ms.saturating_sub(self.spawned_at_ms) >= BLUEZ_AGENT_READY_FALLBACK_MS {
+                self.init_sent = true;
+                return self.build_init_and_mode_cmds(now_ms, discoverable_on, pairable_on);
+            }
+            return Vec::new();
+        }
+        let mut cmds = Vec::new();
+        if let Some(due) = self.pairable_retry_at_ms
+            && now_ms >= due
+        {
+            self.pairable_retry_at_ms = None;
+            if (pairable_on || discoverable_on)
+                && self.pairable_retries_used < BLUEZ_MODE_MAX_RETRIES
+            {
+                self.pairable_retries_used = self.pairable_retries_used.saturating_add(1);
+                cmds.push("pairable on".to_string());
+                if discoverable_on {
+                    self.pending_discoverable_at_ms =
+                        Some(now_ms.saturating_add(BLUEZ_DISCOVERABLE_PACE_MS));
+                }
+            }
+        }
+        if let Some(due) = self.pending_discoverable_at_ms
+            && now_ms >= due
+        {
+            self.pending_discoverable_at_ms = None;
+            if discoverable_on {
+                cmds.extend(Self::build_discoverable_cmds(timeout_s));
+            }
+        }
+        if let Some(due) = self.discoverable_retry_at_ms
+            && now_ms >= due
+        {
+            self.discoverable_retry_at_ms = None;
+            if discoverable_on && self.discoverable_retries_used < BLUEZ_MODE_MAX_RETRIES {
+                self.discoverable_retries_used = self.discoverable_retries_used.saturating_add(1);
+                cmds.extend(Self::build_discoverable_cmds(timeout_s));
+            }
+        }
+        cmds
     }
 }
 
@@ -2270,8 +2434,10 @@ pub mod linux_bluez {
                                     println!("GREENLIGHT_BLUEZ_PTY: {line}");
                                 }
                                 let was_failed = s.init_gate.agent_failed();
+                                let elapsed_ms = s.spawned_at.elapsed().as_millis() as u64;
                                 let gate_cmds = s.init_gate.on_pty_line(
                                     &line,
+                                    elapsed_ms,
                                     discoverable_on,
                                     pairable_on,
                                     last_discoverable_timeout_s,
@@ -2424,18 +2590,37 @@ pub mod linux_bluez {
                 && let Some(ref mut s) = session
             {
                 let elapsed_ms = s.spawned_at.elapsed().as_millis() as u64;
-                let fallback_cmds = s.init_gate.on_tick(
+                let prev_ready = s.init_gate.is_ready();
+                let prev_disc_retries = s.init_gate.discoverable_retries_used();
+                let prev_pair_retries = s.init_gate.pairable_retries_used();
+                let tick_cmds = s.init_gate.on_tick(
                     elapsed_ms,
                     discoverable_on,
                     pairable_on,
                     last_discoverable_timeout_s,
                 );
-                if !fallback_cmds.is_empty() {
-                    println!(
-                        "GREENLIGHT_BLUEZ_AGENT_FALLBACK_FLUSH: elapsed_ms={elapsed_ms}"
-                    );
+                if !tick_cmds.is_empty() {
+                    if !prev_ready && s.init_gate.is_ready() {
+                        println!(
+                            "GREENLIGHT_BLUEZ_AGENT_FALLBACK_FLUSH: elapsed_ms={elapsed_ms}"
+                        );
+                    }
+                    if s.init_gate.discoverable_retries_used() > prev_disc_retries {
+                        println!(
+                            "GREENLIGHT_BLUEZ_DISCOVERABLE_RETRY: attempt={}/{} elapsed_ms={elapsed_ms}",
+                            s.init_gate.discoverable_retries_used(),
+                            BLUEZ_MODE_MAX_RETRIES
+                        );
+                    }
+                    if s.init_gate.pairable_retries_used() > prev_pair_retries {
+                        println!(
+                            "GREENLIGHT_BLUEZ_PAIRABLE_RETRY: attempt={}/{} elapsed_ms={elapsed_ms}",
+                            s.init_gate.pairable_retries_used(),
+                            BLUEZ_MODE_MAX_RETRIES
+                        );
+                    }
                     let mut ok = true;
-                    for cmd in &fallback_cmds {
+                    for cmd in &tick_cmds {
                         if !s.write_cmd(cmd) {
                             ok = false;
                             break;
@@ -2498,15 +2683,18 @@ pub mod linux_bluez {
                         if let Some(ref mut s) = session
                             && s.init_gate.is_ready()
                         {
-                            let ok = if enabled {
-                                // P1-3: Assert pairable on alongside discoverable on so respawned
-                                // sessions never end up discoverable but non-pairable!
-                                s.write_cmd("pairable on")
-                                    && s.write_cmd(&format!("discoverable-timeout {timeout_s}"))
-                                    && s.write_cmd("discoverable on")
-                            } else {
-                                s.write_cmd("discoverable off")
-                            };
+                            // P1-3 & Drive #4 bench fix: assert pairable on first, then pace
+                            // discoverable-timeout + discoverable on via BluezSessionInitGate
+                            // (with bounded 500 ms retries on transient HCI -EINVAL).
+                            let elapsed_ms = s.spawned_at.elapsed().as_millis() as u64;
+                            let cmds = s.init_gate.on_set_discoverable(enabled, elapsed_ms);
+                            let mut ok = true;
+                            for cmd in &cmds {
+                                if !s.write_cmd(cmd) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
                             if !ok && let Some(old) = session.take() {
                                 old.close_and_reap();
                             }
@@ -2539,8 +2727,14 @@ pub mod linux_bluez {
                         if let Some(ref mut s) = session
                             && s.init_gate.is_ready()
                         {
-                            let ok =
-                                s.write_cmd(if enabled { "pairable on" } else { "pairable off" });
+                            let cmds = s.init_gate.on_set_pairable(enabled);
+                            let mut ok = true;
+                            for cmd in &cmds {
+                                if !s.write_cmd(cmd) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
                             if !ok && let Some(old) = session.take() {
                                 old.close_and_reap();
                             }
@@ -3062,16 +3256,22 @@ mod tests {
         assert!(BLUEZ_SESSION_INIT_CMDS.contains(&"system-alias \"Mazda Greenlight\""));
 
         // Simulate BlueZ 5.66 startup: ZERO commands emitted while waiting for bluetoothd or on
-        // bare `[bluetooth]#` prompt; full init + pairable + discoverable flush ONLY after
-        // `Agent registered` arrives!
+        // bare `[bluetooth]#` prompt; init + `pairable on` flush ONLY after `Agent registered`,
+        // and `discoverable on` is paced strictly AFTER `Changing pairable on succeeded` (or 300 ms)!
         let mut gate = BluezSessionInitGate::new(1_000);
         assert!(!gate.is_ready());
-        assert!(gate.on_pty_line("Waiting to connect to bluetoothd...", true, true, 120).is_empty());
+        assert!(
+            gate.on_pty_line("Waiting to connect to bluetoothd...", 1_020, true, true, 120)
+                .is_empty()
+        );
         assert!(gate.on_tick(1_050, true, true, 120).is_empty());
-        assert!(gate.on_pty_line("[bluetooth]# ", true, true, 120).is_empty());
+        assert!(
+            gate.on_pty_line("[bluetooth]# ", 1_080, true, true, 120)
+                .is_empty()
+        );
         assert!(!gate.is_ready());
 
-        let flushed = gate.on_pty_line("Agent registered", true, true, 120);
+        let flushed = gate.on_pty_line("Agent registered", 1_100, true, true, 120);
         assert!(gate.is_ready());
         assert_eq!(
             flushed,
@@ -3082,14 +3282,18 @@ mod tests {
                 "show",
                 "devices Paired",
                 "pairable on",
-                "discoverable-timeout 120",
-                "discoverable on",
             ]
         );
+        // Paced discoverable fires cleanly once BlueZ confirms `Changing pairable on succeeded`.
+        assert_eq!(
+            gate.on_pty_line("Changing pairable on succeeded", 1_150, true, true, 120),
+            vec!["discoverable-timeout 120", "discoverable on"]
+        );
 
-        // Late `[NEW] Controller ` re-sends `default-agent` + adapter config cleanly once!
+        // Late `[NEW] Controller ` re-sends `default-agent` + adapter config cleanly once (also paced!).
         let rearmed = gate.on_pty_line(
             "[NEW] Controller 0E:D9:C1:8D:89:37 Mazda Greenlight [default]",
+            1_300,
             true,
             true,
             120,
@@ -3101,25 +3305,36 @@ mod tests {
                 "power on",
                 "system-alias \"Mazda Greenlight\"",
                 "pairable on",
-                "discoverable-timeout 120",
-                "discoverable on",
             ]
         );
         assert!(
             gate.on_pty_line(
                 "[NEW] Controller 0E:D9:C1:8D:89:37 Mazda Greenlight [default]",
+                1_310,
                 true,
                 true,
                 120
             )
             .is_empty()
         );
+        assert_eq!(
+            gate.on_tick(1_300 + BLUEZ_DISCOVERABLE_PACE_MS, true, true, 120),
+            vec!["discoverable-timeout 120", "discoverable on"]
+        );
 
         // Explicit failure detection on `"Failed to register agent object"`.
         let mut fail_gate = BluezSessionInitGate::new(2_000);
-        assert!(fail_gate
-            .on_pty_line("[bluetooth]# Failed to register agent object", true, true, 120)
-            .is_empty());
+        assert!(
+            fail_gate
+                .on_pty_line(
+                    "[bluetooth]# Failed to register agent object",
+                    2_050,
+                    true,
+                    true,
+                    120
+                )
+                .is_empty()
+        );
         assert!(fail_gate.agent_failed());
         assert!(!fail_gate.is_ready());
 
@@ -3128,6 +3343,11 @@ mod tests {
         let fallback = fail_gate.on_tick(4_000, true, true, 120);
         assert!(fail_gate.is_ready());
         assert_eq!(fallback.first().map(String::as_str), Some("default-agent"));
+        assert!(!fallback.iter().any(|c| c == "discoverable on"));
+        assert_eq!(
+            fail_gate.on_tick(4_000 + BLUEZ_DISCOVERABLE_PACE_MS, true, true, 120),
+            vec!["discoverable-timeout 120", "discoverable on"]
+        );
     }
 
     #[test]
@@ -3280,5 +3500,191 @@ mod tests {
         assert_eq!(ctrl2.backend().pairable_calls, vec![true]);
         ctrl2.tick(18_000, &mut engine2, 18.0);
         assert_eq!(ctrl2.backend().pairable_calls, vec![true, false]);
+    }
+
+    #[test]
+    fn drive4_bench_discoverable_pacing_and_bounded_retry_on_failed_to_set() {
+        // 1. Exact Drive #4 bench startup race:
+        //    `Agent registered` MUST NOT emit `discoverable on` in the same 0-ms burst as
+        //    `power on`/`pairable on`; waits for `Changing pairable on succeeded`.
+        let mut gate = BluezSessionInitGate::new(1_000);
+        let init_cmds = gate.on_pty_line("Agent registered", 1_100, true, true, 120);
+        assert!(
+            !init_cmds.iter().any(|c| c == "discoverable on"),
+            "must pace discoverable on after pairable on instead of 0-ms burst: {init_cmds:?}"
+        );
+        assert!(init_cmds.iter().any(|c| c == "pairable on"));
+
+        let after_pairable =
+            gate.on_pty_line("Changing pairable on succeeded", 1_150, true, true, 120);
+        assert_eq!(
+            after_pairable,
+            vec!["discoverable-timeout 120", "discoverable on"]
+        );
+
+        // 2. Exact bench failure (`HCI_Write_Current_IAC_LAP -EINVAL`):
+        //    retries after 500 ms backoff, then cancels immediately on `Changing discoverable on succeeded`!
+        assert!(
+            gate.on_pty_line(
+                "[bluetooth]# Failed to set discoverable on: org.bluez.Error.Failed",
+                1_200,
+                true,
+                true,
+                120
+            )
+            .is_empty()
+        );
+        assert!(gate.on_tick(1_699, true, true, 120).is_empty());
+        assert_eq!(gate.discoverable_retries_used(), 0);
+
+        let retry1 = gate.on_tick(1_700, true, true, 120);
+        assert_eq!(retry1, vec!["discoverable-timeout 120", "discoverable on"]);
+        assert_eq!(gate.discoverable_retries_used(), 1);
+
+        // Second failure -> retry #2 at +500 ms -> succeeds -> cancels all further retries!
+        assert!(
+            gate.on_pty_line(
+                "Failed to set discoverable on: org.bluez.Error.Failed",
+                1_720,
+                true,
+                true,
+                120
+            )
+            .is_empty()
+        );
+        assert!(gate.on_tick(2_219, true, true, 120).is_empty());
+        assert_eq!(
+            gate.on_tick(2_220, true, true, 120),
+            vec!["discoverable-timeout 120", "discoverable on"]
+        );
+        assert_eq!(gate.discoverable_retries_used(), 2);
+
+        assert!(
+            gate.on_pty_line("Changing discoverable on succeeded", 2_260, true, true, 120)
+                .is_empty()
+        );
+        assert_eq!(gate.discoverable_retries_used(), 0);
+        assert!(gate.on_tick(5_000, true, true, 120).is_empty());
+
+        // 3. `Discoverable: yes` OR `discoverable_on == false` cancels pending retry immediately!
+        assert!(
+            gate.on_pty_line(
+                "Failed to set discoverable on: org.bluez.Error.Failed",
+                5_100,
+                true,
+                true,
+                120
+            )
+            .is_empty()
+        );
+        assert!(
+            gate.on_pty_line(
+                "[CHG] Controller 0E:D9:C1:8D:89:37 Discoverable: yes",
+                5_200,
+                true,
+                true,
+                120
+            )
+            .is_empty()
+        );
+        assert!(gate.on_tick(6_000, true, true, 120).is_empty());
+
+        assert!(
+            gate.on_pty_line(
+                "Failed to set discoverable on: org.bluez.Error.Failed",
+                6_100,
+                true,
+                true,
+                120
+            )
+            .is_empty()
+        );
+        assert!(gate.on_tick(6_700, false, false, 120).is_empty());
+        assert_eq!(gate.discoverable_retries_used(), 0);
+
+        // 4. 300 ms pacing fallback when adapter is already pairable (no `Changing pairable on succeeded`).
+        let mut paced = BluezSessionInitGate::new(0);
+        let _ = paced.on_pty_line("Agent registered", 100, true, true, 120);
+        assert!(paced.on_tick(399, true, true, 120).is_empty());
+        assert_eq!(
+            paced.on_tick(400, true, true, 120),
+            vec!["discoverable-timeout 120", "discoverable on"]
+        );
+
+        // 5. Bounded max-retry cap (`BLUEZ_MODE_MAX_RETRIES == 5`): never spins endlessly!
+        let mut capped = BluezSessionInitGate::new(0);
+        let _ = capped.on_pty_line("Agent registered", 100, true, true, 120);
+        let _ = capped.on_pty_line("Changing pairable on succeeded", 150, true, true, 120);
+        let mut t = 200u64;
+        for attempt in 1..=BLUEZ_MODE_MAX_RETRIES {
+            assert!(
+                capped
+                    .on_pty_line(
+                        "Failed to set discoverable on: org.bluez.Error.Failed",
+                        t,
+                        true,
+                        true,
+                        120
+                    )
+                    .is_empty()
+            );
+            t += BLUEZ_MODE_RETRY_BACKOFF_MS;
+            assert_eq!(
+                capped.on_tick(t, true, true, 120),
+                vec!["discoverable-timeout 120", "discoverable on"]
+            );
+            assert_eq!(capped.discoverable_retries_used(), attempt);
+            t += 20;
+        }
+        // 6th failure exceeds cap -> ZERO further retries!
+        assert!(
+            capped
+                .on_pty_line(
+                    "Failed to set discoverable on: org.bluez.Error.Failed",
+                    t,
+                    true,
+                    true,
+                    120
+                )
+                .is_empty()
+        );
+        assert!(capped.on_tick(t + 5_000, true, true, 120).is_empty());
+        assert_eq!(capped.discoverable_retries_used(), BLUEZ_MODE_MAX_RETRIES);
+
+        // 6. `Failed to set pairable on` retries with 500 ms backoff and re-arms paced discoverable!
+        let mut pair_retry = BluezSessionInitGate::new(0);
+        let _ = pair_retry.on_pty_line("Agent registered", 100, true, true, 120);
+        assert!(
+            pair_retry
+                .on_pty_line(
+                    "Failed to set pairable on: org.bluez.Error.Failed",
+                    140,
+                    true,
+                    true,
+                    120
+                )
+                .is_empty()
+        );
+        // Must NOT fire discoverable early while pairable failed!
+        assert!(pair_retry.on_tick(639, true, true, 120).is_empty());
+        assert_eq!(pair_retry.on_tick(640, true, true, 120), vec!["pairable on"]);
+        assert_eq!(pair_retry.pairable_retries_used(), 1);
+        assert_eq!(
+            pair_retry.on_pty_line("Changing pairable on succeeded", 680, true, true, 120),
+            vec!["discoverable-timeout 120", "discoverable on"]
+        );
+        assert_eq!(pair_retry.pairable_retries_used(), 0);
+
+        // 7. Runtime `on_set_discoverable(true)` on an already-ready session is also paced!
+        assert_eq!(pair_retry.on_set_discoverable(true, 2_000), vec!["pairable on"]);
+        assert!(pair_retry.on_tick(2_299, true, true, 120).is_empty());
+        assert_eq!(
+            pair_retry.on_tick(2_300, true, true, 120),
+            vec!["discoverable-timeout 120", "discoverable on"]
+        );
+        assert_eq!(
+            pair_retry.on_set_discoverable(false, 2_500),
+            vec!["discoverable off"]
+        );
     }
 }
