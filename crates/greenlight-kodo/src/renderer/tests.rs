@@ -1516,7 +1516,7 @@ fn drive5_upload_reverse_rgb565_720x480_ping_pong_and_bounds() {
     )
     .expect("GLES2 GC2000 renderer");
 
-    let rgb565_720 = vec![0x52AAu16; 720 * 480];
+    let rgb565_720 = vec![0xAAu8; 720 * 480 * 2];
     mock_gl::reset_counters();
 
     // Invalid dimensions or short slices MUST be safe no-ops (0 GL calls).
@@ -1560,7 +1560,7 @@ fn drive5_upload_reverse_rgb565_720x480_ping_pong_and_bounds() {
     assert_eq!(mock_gl::TEX_SUB_IMAGE_CALLS.load(Ordering::SeqCst), 2);
 
     // Dimension change (e.g. 640x480) cleanly reallocates via texImage2D (never GL_INVALID_VALUE!).
-    let rgb565_640 = vec![0x1234u16; 640 * 480];
+    let rgb565_640 = vec![0x34u8; 640 * 480 * 2];
     renderer.upload_reverse_rgb565(640, 480, &rgb565_640);
     assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 3);
     assert_eq!(mock_gl::LAST_TEX_W.load(Ordering::SeqCst), 640);

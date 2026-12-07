@@ -1200,6 +1200,67 @@ fn decode_reverse_camera_signal(hdr: Option<projection_shm::ProjectionHeader>) -
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CameraUploadMode {
+    Skip,
+    LegacyBgra,
+    PingPongRgb565,
+}
+
+fn choose_camera_upload_mode(
+    hdr: Option<projection_shm::ProjectionHeader>,
+    last_cam_seq: u32,
+) -> CameraUploadMode {
+    let Some(h) = hdr else {
+        return CameraUploadMode::Skip;
+    };
+    if h.magic != projection_shm::PROJECTION_MAGIC
+        || h.active != 1
+        || h.frame_seq == 0
+        || h.frame_seq == last_cam_seq
+    {
+        return CameraUploadMode::Skip;
+    }
+    match h.pixel_format() {
+        Some(projection_shm::ShmPixelFormat::PingPongRgb565) => CameraUploadMode::PingPongRgb565,
+        Some(projection_shm::ShmPixelFormat::LegacyBgra8888) => CameraUploadMode::LegacyBgra,
+        None => CameraUploadMode::Skip,
+    }
+}
+
+/// Unpack a little-endian `RGB565` camera slot (`src_w x src_h`) into an `800x480` `0xAARRGGBB`
+/// framebuffer for the rare non-GLES2 `DisplayBackend::Cpu` fallback (zero heap allocations).
+fn rgb565_to_bgra8888_nearest(src_w: u32, src_h: u32, rgb565_bytes: &[u8], dst: &mut [u32]) {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    if sw == 0 || sh == 0 || dst.len() < SCREEN_W * SCREEN_H {
+        return;
+    }
+    let Some(needed) = sw.checked_mul(sh).and_then(|px| px.checked_mul(2)) else {
+        return;
+    };
+    if rgb565_bytes.len() < needed {
+        return;
+    }
+    for dy in 0..SCREEN_H {
+        let sy = (dy * sh) / SCREEN_H;
+        let src_row = sy * sw * 2;
+        let dst_row = dy * SCREEN_W;
+        for dx in 0..SCREEN_W {
+            let sx = (dx * sw) / SCREEN_W;
+            let off = src_row + sx * 2;
+            let px = u16::from_le_bytes([rgb565_bytes[off], rgb565_bytes[off + 1]]);
+            let r5 = ((px >> 11) & 0x1f) as u32;
+            let g6 = ((px >> 5) & 0x3f) as u32;
+            let b5 = (px & 0x1f) as u32;
+            let r = (r5 << 3) | (r5 >> 2);
+            let g = (g6 << 2) | (g6 >> 4);
+            let b = (b5 << 3) | (b5 >> 2);
+            dst[dst_row + dx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
 fn apply_prewake_outcome(
     outcome: PreWakeStepOutcome,
     vip_tx_queue: &Mutex<VecDeque<vip::VipMessage>>,
@@ -2566,17 +2627,38 @@ impl CompositorRuntime {
                     self.counters.cam_has_frame = false;
                 }
                 self.counters.last_cam_seq = 0;
-            } else if cam_visible {
-                let seq = cam_hdr.map(|h| h.frame_seq).unwrap_or(0);
-                if seq != self.counters.last_cam_seq
-                    && let Some(r) = self.cam_reader.as_ref()
-                    && let Some(copied_seq) = r.copy_frame_if_active(&mut self.cam_buf)
-                {
-                    self.counters.last_cam_seq = copied_seq;
-                    if let DisplayBackend::KodoGles(ref mut host) = self.backend {
-                        host.upload_camera_bgra(&self.cam_buf);
+            } else if cam_visible
+                && let Some(r) = self.cam_reader.as_ref()
+            {
+                match choose_camera_upload_mode(cam_hdr, self.counters.last_cam_seq) {
+                    CameraUploadMode::PingPongRgb565 => {
+                        let uploaded_seq = match self.backend {
+                            DisplayBackend::KodoGles(ref mut host) => r
+                                .with_rgb565_slot_if_active(|w, h, slot_bytes| {
+                                    host.upload_camera_rgb565(w, h, slot_bytes);
+                                }),
+                            DisplayBackend::CpuDrm(_) => {
+                                let dst = &mut self.cam_buf;
+                                r.with_rgb565_slot_if_active(|w, h, slot_bytes| {
+                                    rgb565_to_bgra8888_nearest(w, h, slot_bytes, dst);
+                                })
+                            }
+                        };
+                        if let Some(seq) = uploaded_seq {
+                            self.counters.last_cam_seq = seq;
+                            self.counters.cam_has_frame = true;
+                        }
                     }
-                    self.counters.cam_has_frame = true;
+                    CameraUploadMode::LegacyBgra => {
+                        if let Some(copied_seq) = r.copy_frame_if_active(&mut self.cam_buf) {
+                            self.counters.last_cam_seq = copied_seq;
+                            if let DisplayBackend::KodoGles(ref mut host) = self.backend {
+                                host.upload_camera_bgra(&self.cam_buf);
+                            }
+                            self.counters.cam_has_frame = true;
+                        }
+                    }
+                    CameraUploadMode::Skip => {}
                 }
             }
 
@@ -2803,5 +2885,51 @@ mod tests {
         assert_eq!(decode_reverse_camera_signal(Some(mk(1, 5, 0))), (true, false));
         assert_eq!(decode_reverse_camera_signal(Some(mk(1, 5, 1))), (false, true));
         assert_eq!(decode_reverse_camera_signal(Some(mk(1, 5, 2))), (true, false));
+    }
+
+    #[test]
+    fn drive5_camera_upload_mode_dispatch_and_cpu_rgb565_fallback() {
+        let mk = |seq: u32, fmt: u32| {
+            let mut reserved = [0u32; 9];
+            reserved[2] = 2;
+            reserved[4] = fmt;
+            projection_shm::ProjectionHeader {
+                magic: projection_shm::PROJECTION_MAGIC,
+                active: 1,
+                frame_seq: seq,
+                width: 720,
+                height: 480,
+                fps_x10: 300,
+                provider_kind: 3,
+                reserved,
+            }
+        };
+
+        assert_eq!(choose_camera_upload_mode(None, 0), CameraUploadMode::Skip);
+        assert_eq!(choose_camera_upload_mode(Some(mk(5, 1)), 5), CameraUploadMode::Skip);
+        assert_eq!(choose_camera_upload_mode(Some(mk(0, 1)), 0), CameraUploadMode::Skip);
+        assert_eq!(
+            choose_camera_upload_mode(Some(mk(6, 1)), 5),
+            CameraUploadMode::PingPongRgb565
+        );
+        assert_eq!(
+            choose_camera_upload_mode(Some(mk(6, 0)), 5),
+            CameraUploadMode::LegacyBgra
+        );
+        // Unknown pixel format fails closed -> Skip
+        assert_eq!(choose_camera_upload_mode(Some(mk(6, 99)), 5), CameraUploadMode::Skip);
+
+        // Verify RGB565 LE -> 0xAARRGGBB nearest-neighbor unpack for rare CPU fallback
+        let mut src = vec![0u8; 2 * 2 * 2];
+        let pixels_565: [u16; 4] = [0xF800, 0x07E0, 0x001F, 0xFFFF]; // R, G, B, White
+        for (i, &px) in pixels_565.iter().enumerate() {
+            src[i * 2..i * 2 + 2].copy_from_slice(&px.to_le_bytes());
+        }
+        let mut dst = vec![0u32; SCREEN_W * SCREEN_H];
+        rgb565_to_bgra8888_nearest(2, 2, &src, &mut dst);
+        assert_eq!(dst[0], 0xFFFF_0000); // top-left = pure red
+        assert_eq!(dst[SCREEN_W - 1], 0xFF00_FF00); // top-right = pure green
+        assert_eq!(dst[(SCREEN_H - 1) * SCREEN_W], 0xFF00_00FF); // bottom-left = pure blue
+        assert_eq!(dst[SCREEN_H * SCREEN_W - 1], 0xFFFF_FFFF); // bottom-right = pure white
     }
 }

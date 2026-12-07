@@ -757,6 +757,14 @@ pub mod linux_gles {
             self.renderer.upload_reverse_bgra_words(words);
         }
 
+        /// Upload a live native `width x height` 16-bit `RGB565` (`GL_RGB` / `GL_UNSIGNED_SHORT_5_6_5`)
+        /// backup camera frame directly from a lock-free 2-slot ping-pong SHM slice (zero `cam_buf`
+        /// memcpy, `-55%` upload/tiling traffic vs 800x480 BGRA8888, ping-pong `tex_reverse [2]`).
+        pub fn upload_camera_rgb565(&mut self, width: u32, height: u32, rgb565_bytes: &[u8]) {
+            self.renderer
+                .upload_reverse_rgb565(width, height, rgb565_bytes);
+        }
+
         /// Clear the Reverse camera texture back to 1x1 pure opaque black in `< 0.05 ms`
         /// (FMVSS 111 P0-5: never show a stale frozen frame when `!cam_live`, zero heap allocs).
         pub fn clear_camera_to_black(&mut self) {

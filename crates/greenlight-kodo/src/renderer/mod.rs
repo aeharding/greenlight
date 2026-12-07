@@ -741,17 +741,21 @@ impl KodoRenderer {
         self.upload_reverse_fallback_scratch();
     }
 
-    /// Upload a native `width x height` 16-bit `RGB565` (`GL_RGB` / `GL_UNSIGNED_SHORT_5_6_5`)
-    /// Reverse Camera frame (e.g. `720x480` = `691 KiB`, `-55%` upload/tiling bandwidth vs `800x480`
-    /// BGRA8888, scaled free by GC2000's hardware bilinear sampler) into the inactive ping-pong slot.
-    pub fn upload_reverse_rgb565(&mut self, width: u32, height: u32, rgb565: &[u16]) {
+    /// Upload a native `width x height` 16-bit little-endian `RGB565`
+    /// (`GL_RGB` / `GL_UNSIGNED_SHORT_5_6_5`) Reverse Camera frame (e.g. `720x480` = `691 KiB`,
+    /// `-55%` upload/tiling bandwidth vs `800x480` BGRA8888, scaled free by GC2000's hardware
+    /// bilinear sampler) directly from a byte slice into the inactive ping-pong slot.
+    pub fn upload_reverse_rgb565(&mut self, width: u32, height: u32, rgb565_bytes: &[u8]) {
         if width == 0 || height == 0 || width > 2048 || height > 2048 {
             return;
         }
-        let Some(pixels) = (width as usize).checked_mul(height as usize) else {
+        let Some(needed_bytes) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(2))
+        else {
             return;
         };
-        if rgb565.len() < pixels {
+        if rgb565_bytes.len() < needed_bytes {
             return;
         }
         let next = self.tex_reverse_active ^ 1;
@@ -774,7 +778,7 @@ impl KodoRenderer {
                     height as GLsizei,
                     GL_RGB,
                     GL_UNSIGNED_SHORT_5_6_5,
-                    rgb565.as_ptr() as *const c_void,
+                    rgb565_bytes.as_ptr() as *const c_void,
                 );
             } else {
                 (self.gl.tex_image_2d)(
@@ -786,7 +790,7 @@ impl KodoRenderer {
                     0,
                     GL_RGB,
                     GL_UNSIGNED_SHORT_5_6_5,
-                    rgb565.as_ptr() as *const c_void,
+                    rgb565_bytes.as_ptr() as *const c_void,
                 );
                 self.tex_reverse_storage[next] = target;
             }
