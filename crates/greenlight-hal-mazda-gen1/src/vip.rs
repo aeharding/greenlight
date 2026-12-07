@@ -14,7 +14,7 @@
 
 use crate::tuner;
 use greenlight_hal::{
-    CameraEvent, CarEvent, CarKey, IgnitionState, InputEvent, MAX_PLAUSIBLE_BATTERY_MV,
+    AudioEvent, CameraEvent, CarEvent, CarKey, IgnitionState, InputEvent, MAX_PLAUSIBLE_BATTERY_MV,
     PowerEvent, ReverseSource, RotaryId, ShutdownReason, TunerBand, TunerEvent, VehicleEvent,
 };
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,114 @@ pub const MSG_REVERSE_LAMP: u16 = 0x0118;
 pub const MSG_ENGINE_INFO_1: u16 = 0x011e;
 /// Verified VBS Ready (`vim_app @ 0xdd00`, `"VBS Ready Received" @ 0x1be18`).
 pub const MSG_VBS_READY: u16 = 0x0144;
+/// Verified TAU/Bose `AMP_Status_2` (`libjcimod_can.so` + real Mazda3 capture: 2B continuation
+/// PID mask bits `0..12`, bit 0 `AMP_EVENT_MUTE`, bit 1 `AMP_SW_MUTE`, bit 2 `AMP_SYSTEM_MUTE`,
+/// bit 11 `AMP_VOL` `0..=63`).
+pub const MSG_AMP_STATUS_2: u16 = 0x019b;
+/// Verified TAU/Bose `AMP_Status_1` (`libjcimod_can.so` + real Mazda3 capture: 2B continuation
+/// PID mask bits `0..8`: AudioPilot, Centerpoint, AmpTypes `1=Bose`, Bass, Treble, Balance, Fader, ASL).
+pub const MSG_AMP_STATUS_1: u16 = 0x019c;
+/// Verified TAU/Bose `EntertainmentMuteStatus` (`1B`: `0x01` = unmuted, `0x02` = muted).
+pub const MSG_ENTERTAINMENT_MUTE_STATUS: u16 = 0x01aa;
+/// Maximum external Mazda TAU/Bose amplifier volume step (`0..=63`).
+pub const AMP_MAX_VOLUME: u8 = 63;
+
+/// Parse a 1- or 2-byte LSB-first 7-bit continuation PID bitmask (`libjcimod_can.so`).
+/// Returns `(mask16, header_len_bytes)` or `None` if the slice is truncated.
+pub fn parse_continuation_pid_mask(data: &[u8]) -> Option<(u16, usize)> {
+    let b0 = *data.first()?;
+    if (b0 & 0x80) != 0 {
+        let b1 = *data.get(1)?;
+        let mask = ((b0 & 0x7f) as u16) | (((b1 & 0x7f) as u16) << 7);
+        Some((mask, 2))
+    } else {
+        Some(((b0 & 0x7f) as u16, 1))
+    }
+}
+
+/// Decoded `0x019b` (`AMP_Status_2`) TAU/Bose live amplifier volume & mute state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AmpStatus2 {
+    pub event_mute: Option<bool>,
+    pub sw_mute: Option<bool>,
+    pub system_mute: Option<bool>,
+    pub volume: Option<u8>,
+}
+
+/// Decode verified Mazda Gen-1 `0x019b` (`AMP_Status_2`, bits `0..12`).
+/// Fails closed (`None`) if the payload is truncated before all set bits in `0..12`.
+pub fn decode_amp_status_2(payload: &[u8]) -> Option<AmpStatus2> {
+    let (mask, mut idx) = parse_continuation_pid_mask(payload)?;
+    let mut out = AmpStatus2::default();
+    for bit in 0u16..12 {
+        if (mask & (1u16 << bit)) != 0 {
+            let val = *payload.get(idx)?;
+            idx += 1;
+            match bit {
+                0 => out.event_mute = Some(val != 0),
+                1 => out.sw_mute = Some(val != 0),
+                2 => out.system_mute = Some(val != 0),
+                11 => out.volume = Some(val.min(AMP_MAX_VOLUME)),
+                _ => {}
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Decoded `0x019c` (`AMP_Status_1`) TAU/Bose amplifier capabilities & tone settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AmpStatus1 {
+    pub audio_pilot: Option<u8>,
+    pub centerpoint: Option<u8>,
+    /// `1` = Bose external amplifier.
+    pub amp_type: Option<u8>,
+    pub bass: Option<u8>,
+    pub treble: Option<u8>,
+    pub balance: Option<u8>,
+    pub fader: Option<u8>,
+    pub asl: Option<u8>,
+}
+
+impl AmpStatus1 {
+    pub const fn is_bose(self) -> bool {
+        matches!(self.amp_type, Some(1))
+    }
+}
+
+/// Decode verified Mazda Gen-1 `0x019c` (`AMP_Status_1`, bits `0..8`).
+/// Fails closed (`None`) if the payload is truncated before all set bits in `0..8`.
+pub fn decode_amp_status_1(payload: &[u8]) -> Option<AmpStatus1> {
+    let (mask, mut idx) = parse_continuation_pid_mask(payload)?;
+    let mut out = AmpStatus1::default();
+    for bit in 0u16..8 {
+        if (mask & (1u16 << bit)) != 0 {
+            let val = *payload.get(idx)?;
+            idx += 1;
+            match bit {
+                0 => out.audio_pilot = Some(val),
+                1 => out.centerpoint = Some(val),
+                2 => out.amp_type = Some(val),
+                3 => out.bass = Some(val),
+                4 => out.treble = Some(val),
+                5 => out.balance = Some(val),
+                6 => out.fader = Some(val),
+                7 => out.asl = Some(val),
+                _ => {}
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Decode verified Mazda Gen-1 `0x01aa` (`EntertainmentMuteStatus`: `0x01`=unmuted, `0x02`=muted).
+pub fn decode_entertainment_mute_status(payload: &[u8]) -> Option<bool> {
+    match *payload.first()? {
+        0x01 => Some(false),
+        0x02 => Some(true),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VipMessage {
@@ -590,6 +698,11 @@ pub struct VipLinkState {
     tuner_stereo: bool,
     tuner_signal_strength: u8,
     tuner_ps_name: Option<String>,
+    last_amp_vol: Option<u8>,
+    last_amp_sw_mute: bool,
+    last_amp_sys_mute: bool,
+    last_amp_muted: bool,
+    last_amp_status_1: Option<AmpStatus1>,
     pressed_buttons: Vec<CarKey>,
 }
 
@@ -631,8 +744,18 @@ impl VipLinkState {
             tuner_stereo: false,
             tuner_signal_strength: 0,
             tuner_ps_name: None,
+            last_amp_vol: None,
+            last_amp_sw_mute: false,
+            last_amp_sys_mute: false,
+            last_amp_muted: false,
+            last_amp_status_1: None,
             pressed_buttons: Vec::with_capacity(4),
         }
+    }
+
+    /// Last decoded `0x019c` (`AMP_Status_1`) frame (e.g. Bose external amplifier detection).
+    pub fn amp_status_1(&self) -> Option<AmpStatus1> {
+        self.last_amp_status_1
     }
 
     /// True if either VehicleBus Reverse indicator (`0x00c0[3]` or `0x0118[1]`) is currently active.
@@ -1013,6 +1136,45 @@ impl VipLinkState {
                 if let Some(&lamp) = msg.payload.get(1) {
                     self.reverse_lamp_active = lamp != 0;
                     self.emit_bus_reverse_edge(events);
+                }
+            }
+            MSG_AMP_STATUS_2 => {
+                if let Some(st) = decode_amp_status_2(&msg.payload) {
+                    if let Some(vol) = st.volume {
+                        self.last_amp_vol = Some(vol);
+                    }
+                    if let Some(sw) = st.sw_mute {
+                        self.last_amp_sw_mute = sw;
+                    }
+                    if let Some(sys) = st.system_mute {
+                        self.last_amp_sys_mute = sys;
+                    }
+                    if st.sw_mute.is_some() || st.system_mute.is_some() {
+                        self.last_amp_muted = self.last_amp_sw_mute || self.last_amp_sys_mute;
+                    }
+                    if st.volume.is_some() || st.sw_mute.is_some() || st.system_mute.is_some() {
+                        events.push(CarEvent::Audio(AudioEvent::VolumeChanged {
+                            level: self.last_amp_vol.unwrap_or(0),
+                            max: AMP_MAX_VOLUME,
+                            muted: self.last_amp_muted,
+                        }));
+                    }
+                }
+            }
+            MSG_ENTERTAINMENT_MUTE_STATUS => {
+                if let Some(muted) = decode_entertainment_mute_status(&msg.payload) {
+                    self.last_amp_sw_mute = muted;
+                    self.last_amp_muted = muted || self.last_amp_sys_mute;
+                    events.push(CarEvent::Audio(AudioEvent::VolumeChanged {
+                        level: self.last_amp_vol.unwrap_or(0),
+                        max: AMP_MAX_VOLUME,
+                        muted: self.last_amp_muted,
+                    }));
+                }
+            }
+            MSG_AMP_STATUS_1 => {
+                if let Some(st) = decode_amp_status_1(&msg.payload) {
+                    self.last_amp_status_1 = Some(st);
                 }
             }
             tuner::MSG_TAU_STATUS

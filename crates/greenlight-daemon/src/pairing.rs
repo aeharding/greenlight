@@ -20,6 +20,10 @@ use std::path::{Path, PathBuf};
 pub const PAIRING_WINDOW_MS: u64 = 120_000;
 /// Maximum lifetime of an unanswered 6-digit Bluetooth SSP confirmation prompt (30 s).
 pub const SSP_CONFIRM_TIMEOUT_MS: u64 = 30_000;
+/// Post-SSP handoff grace window (15 s) keeping the BlueZ agent/pairable session alive after the
+/// driver accepts a passkey so `Paired: yes`, `trust <MAC>`, and iAP2 `Authorize service` finish
+/// cleanly (closed immediately once CarPlay connects for WL1285Q Wi-Fi coex).
+pub const POST_SSP_HANDOFF_GRACE_MS: u64 = 15_000;
 /// Minimum Unix timestamp considered a valid wall clock (`2020-01-01 00:00:00 UTC`).
 /// Below this threshold, Kodo omits clock/date cleanly rather than flashing 1970 or demo strings (#29).
 pub const MIN_VALID_UNIX_SECS: i64 = 1_577_836_800;
@@ -523,6 +527,7 @@ pub struct PairingController<B: BluetoothBackend> {
     bt_adapter_name: String,
     paired_devices: Vec<PairedDeviceRecord>,
     discoverable_until_ms: Option<u64>,
+    post_ssp_handoff_until_ms: Option<u64>,
     pairing_expired: bool,
     carplay_live: bool,
     active_ssp: Option<SspRequest>,
@@ -538,6 +543,7 @@ impl<B: BluetoothBackend> PairingController<B> {
             bt_adapter_name: DEFAULT_BT_ADAPTER_NAME.to_string(),
             paired_devices: Vec::new(),
             discoverable_until_ms: None,
+            post_ssp_handoff_until_ms: None,
             pairing_expired: false,
             carplay_live: false,
             active_ssp: None,
@@ -586,6 +592,7 @@ impl<B: BluetoothBackend> PairingController<B> {
         }
         let until = now_ms.saturating_add(PAIRING_WINDOW_MS);
         self.discoverable_until_ms = Some(until);
+        self.post_ssp_handoff_until_ms = None;
         self.pairing_expired = false;
         self.last_pushed_remaining_s = (PAIRING_WINDOW_MS / 1000) as i32;
         self.backend.set_pairable(true);
@@ -602,10 +609,13 @@ impl<B: BluetoothBackend> PairingController<B> {
     /// Immediately disable Bluetooth Discoverable + Pairable (WL1285Q coex #11).
     pub fn cancel_pairing(&mut self, expired: bool, engine: &mut KodoEngine) {
         let was_active = self.discoverable_until_ms.take().is_some();
+        let had_handoff = self.post_ssp_handoff_until_ms.take().is_some();
         self.pairing_expired = expired;
         self.last_pushed_remaining_s = -1;
         if was_active {
             self.backend.set_discoverable(false, 0);
+        }
+        if was_active || had_handoff {
             self.backend.set_pairable(false);
         }
         engine.set_pairing_state(false, 0.0, expired, &self.bt_adapter_name);
@@ -648,8 +658,18 @@ impl<B: BluetoothBackend> PairingController<B> {
             if accepted {
                 self.upsert_paired_device(&req.device_addr, &req.device_name, false, true, now_ms);
                 self.sync_devices_to_kodo(engine);
-                // Pairing accepted: immediately close discoverability to protect WL1285Q Wi-Fi (#11)!
-                self.cancel_pairing(false, engine);
+                // Close Discoverable immediately to protect WL1285Q Wi-Fi (#11), while keeping
+                // the BlueZ agent & Pairable window alive through the 15 s post-SSP handoff grace
+                // so `Paired: yes`, `trust <MAC>`, and iAP2 `Authorize service` complete cleanly!
+                let was_discoverable = self.discoverable_until_ms.take().is_some();
+                self.pairing_expired = false;
+                self.last_pushed_remaining_s = -1;
+                if was_discoverable {
+                    self.backend.set_discoverable(false, 0);
+                }
+                self.post_ssp_handoff_until_ms =
+                    Some(now_ms.saturating_add(POST_SSP_HANDOFF_GRACE_MS));
+                engine.set_pairing_state(false, 0.0, false, &self.bt_adapter_name);
             }
         }
     }
@@ -704,7 +724,7 @@ impl<B: BluetoothBackend> PairingController<B> {
         if connected {
             self.fault_reason = None;
             engine.handle_input(KodoInput::CarPlayFault(None), now_s);
-            if self.discoverable_until_ms.is_some() {
+            if self.discoverable_until_ms.is_some() || self.post_ssp_handoff_until_ms.is_some() {
                 self.cancel_pairing(false, engine);
             }
             if let Some(name) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
@@ -841,9 +861,21 @@ impl<B: BluetoothBackend> PairingController<B> {
             }
         }
 
-        // Enforce WL1285Q #11 coex: never leave BT discoverable while CarPlay is live (P1-3)
-        if self.carplay_live && self.discoverable_until_ms.is_some() {
+        // Enforce WL1285Q #11 coex: never leave BT discoverable/pairable while CarPlay is live (P1-3)
+        if self.carplay_live
+            && (self.discoverable_until_ms.is_some() || self.post_ssp_handoff_until_ms.is_some())
+        {
             self.cancel_pairing(false, engine);
+        }
+
+        // Expire post-SSP trust/authorization handoff grace if CarPlay has not connected within 15 s
+        if let Some(until) = self.post_ssp_handoff_until_ms
+            && now_ms >= until
+        {
+            self.post_ssp_handoff_until_ms = None;
+            if self.discoverable_until_ms.is_none() {
+                self.backend.set_pairable(false);
+            }
         }
 
         // Authoritative 120 s discoverability expiry (#11 WL1285Q scan duty cycle!)
@@ -987,6 +1019,53 @@ pub fn parse_bluetoothctl_ssp_passkey(line: &str) -> Option<u32> {
     rest[..6].parse::<u32>().ok()
 }
 
+/// Strictly detect BlueZ `bluetoothctl` service/connection authorization prompts (e.g. incoming
+/// Apple iAP2 CarPlay RFCOMM UUID `00000000-deca-fade-deca-deafdecacaff`) without allowing
+/// device-name spoofing:
+/// - `"[agent] Authorize service <uuid> (yes/no):"`
+/// - `"[agent] Request authorization (yes/no):"`
+pub fn is_bluetoothctl_authorize_prompt(line: &str) -> bool {
+    let clean = strip_ansi_escapes(line);
+    let body = strip_leading_bt_prompt(&clean).trim();
+    if let Some(rest) = body.strip_prefix("[agent] Authorize service ") {
+        let rest = rest
+            .strip_suffix(" (yes/no):")
+            .or_else(|| rest.strip_suffix(" (yes/no)"));
+        return rest.is_some_and(|svc| !svc.trim().is_empty());
+    }
+    matches!(
+        body,
+        "[agent] Request authorization (yes/no)" | "[agent] Request authorization (yes/no):"
+    )
+}
+
+/// Build a sanitized `trust <MAC>` command for `bluetoothctl` (strictly validates 17-char MAC).
+pub fn format_bluetoothctl_trust_cmd(addr: &str) -> Option<String> {
+    is_valid_bt_mac(addr).then(|| format!("trust {addr}"))
+}
+
+/// Build the `bluetoothctl` commands emitted when the driver accepts an SSP passkey:
+/// `"yes"` followed immediately by `"trust <MAC>"` when a valid peer MAC is known.
+pub fn build_post_ssp_accept_cmds(addr: &str) -> Vec<String> {
+    let mut cmds = vec!["yes".to_string()];
+    if let Some(trust) = format_bluetoothctl_trust_cmd(addr) {
+        cmds.push(trust);
+    }
+    cmds
+}
+
+fn should_log_bluez_pty_line(line: &str) -> bool {
+    let body = strip_leading_bt_prompt(line).trim();
+    body.contains("[agent]")
+        || body.contains("Paired:")
+        || body.contains("Trusted:")
+        || body.contains("Connected:")
+        || body.contains("Authorize")
+        || body.contains("Failed")
+        || body.starts_with("[NEW] Controller ")
+        || body.starts_with("[NEW] Device ")
+}
+
 /// Structured device lifecycle events parsed from `bluetoothctl` PTY output (P0-3b).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BtDeviceEvent {
@@ -1123,7 +1202,8 @@ impl PtyPromptScanner {
             let clean_tail = strip_ansi_escapes(&self.pending);
             let trimmed_tail = clean_tail.trim();
             if trimmed_tail.ends_with("(yes/no):")
-                && parse_bluetoothctl_ssp_passkey(trimmed_tail).is_some()
+                && (parse_bluetoothctl_ssp_passkey(trimmed_tail).is_some()
+                    || is_bluetoothctl_authorize_prompt(trimmed_tail))
             {
                 emitted.push(trimmed_tail.to_string());
                 self.pending.clear();
@@ -1314,7 +1394,7 @@ pub mod linux_bluez {
     enum WorkerCmd {
         SetDiscoverable(bool, u16),
         SetPairable(bool),
-        RespondSsp(bool),
+        RespondSsp(String, bool),
         Connect(String),
         ClearAllPairings,
         RetryCarPlay,
@@ -1358,8 +1438,10 @@ pub mod linux_bluez {
             let _ = self.cmd_tx.try_send(WorkerCmd::SetPairable(enabled));
         }
 
-        fn respond_ssp(&mut self, _device_addr: &str, accepted: bool) {
-            let _ = self.cmd_tx.try_send(WorkerCmd::RespondSsp(accepted));
+        fn respond_ssp(&mut self, device_addr: &str, accepted: bool) {
+            let _ = self
+                .cmd_tx
+                .try_send(WorkerCmd::RespondSsp(device_addr.to_string(), accepted));
         }
 
         fn connect_device(&mut self, device_addr: &str) {
@@ -1857,6 +1939,7 @@ pub mod linux_bluez {
     ) {
         const IDLE_SESSION_GRACE: Duration = Duration::from_secs(5);
         const CONNECT_SESSION_GRACE: Duration = Duration::from_secs(15);
+        const POST_SSP_SESSION_GRACE: Duration = Duration::from_secs(20);
         const FS_SCAN_INTERVAL_INITIAL: Duration = Duration::from_secs(2);
         const FS_SCAN_INTERVAL_SETTLED: Duration = Duration::from_secs(10);
         const BLUEZ_STARTUP_SETTLE: Duration = Duration::from_millis(1_200);
@@ -1867,6 +1950,7 @@ pub mod linux_bluez {
         let mut startup_ready_emitted = false;
         let mut last_missing_bin_at: Option<Instant> = None;
         let mut session_rearmed_on_controller = false;
+        let mut post_ssp_grace_until: Option<Instant> = None;
 
         let mut session: Option<BluezSession> = None;
         let mut next_spawn_at = Instant::now();
@@ -2078,12 +2162,26 @@ pub mod linux_bluez {
                         }
                         Ok(n) => {
                             for line in s.scanner.feed_bytes(&raw_buf[..n]) {
+                                if should_log_bluez_pty_line(&line) {
+                                    println!("GREENLIGHT_BLUEZ_PTY: {line}");
+                                }
                                 if let Some(passkey) = parse_bluetoothctl_ssp_passkey(&line) {
                                     let _ = ev_tx.try_send(BtBackendEvent::SspConfirmRequest {
                                         device_addr: last_dev_addr.clone(),
                                         device_name: last_dev_name.clone(),
                                         passkey,
                                     });
+                                } else if is_bluetoothctl_authorize_prompt(&line) {
+                                    println!("GREENLIGHT_BLUEZ_AUTH_AUTO_ACCEPT: {line}");
+                                    if !s.write_cmd("yes") {
+                                        pty_broken = true;
+                                        break;
+                                    }
+                                    let grace_end = Instant::now() + POST_SSP_SESSION_GRACE;
+                                    post_ssp_grace_until = Some(grace_end);
+                                    if let Some(ref mut d) = session_idle_deadline {
+                                        *d = (*d).max(grace_end);
+                                    }
                                 } else if line.contains("AuthenticationCanceled")
                                     || line.contains("RequestCanceled")
                                     || line.contains("[agent] Cancel")
@@ -2118,6 +2216,23 @@ pub mod linux_bluez {
                                         }
                                         BtDeviceEvent::PairedChanged { addr, paired } => {
                                             if paired {
+                                                if let Some(trust_cmd) =
+                                                    format_bluetoothctl_trust_cmd(&addr)
+                                                {
+                                                    println!(
+                                                        "GREENLIGHT_BLUEZ_PAIRED_TRUST: {trust_cmd}"
+                                                    );
+                                                    if !s.write_cmd(&trust_cmd) {
+                                                        pty_broken = true;
+                                                        break;
+                                                    }
+                                                    let grace_end =
+                                                        Instant::now() + POST_SSP_SESSION_GRACE;
+                                                    post_ssp_grace_until = Some(grace_end);
+                                                    if let Some(ref mut d) = session_idle_deadline {
+                                                        *d = (*d).max(grace_end);
+                                                    }
+                                                }
                                                 let name = if last_dev_addr == addr
                                                     && !last_dev_name.is_empty()
                                                 {
@@ -2231,7 +2346,10 @@ pub mod linux_bluez {
                                 }
                             }
                         } else if !pairable_on && session.is_some() {
-                            session_idle_deadline = Some(Instant::now() + IDLE_SESSION_GRACE);
+                            let base = Instant::now() + IDLE_SESSION_GRACE;
+                            session_idle_deadline = Some(
+                                post_ssp_grace_until.map_or(base, |g| g.max(base)),
+                            );
                         }
                         if let Some(ref mut s) = session {
                             let ok = if enabled {
@@ -2268,7 +2386,10 @@ pub mod linux_bluez {
                                 }
                             }
                         } else if !discoverable_on && session.is_some() {
-                            session_idle_deadline = Some(Instant::now() + IDLE_SESSION_GRACE);
+                            let base = Instant::now() + IDLE_SESSION_GRACE;
+                            session_idle_deadline = Some(
+                                post_ssp_grace_until.map_or(base, |g| g.max(base)),
+                            );
                         }
                         if let Some(ref mut s) = session {
                             let ok =
@@ -2278,13 +2399,41 @@ pub mod linux_bluez {
                             }
                         }
                     }
-                    WorkerCmd::RespondSsp(accepted) => {
+                    WorkerCmd::RespondSsp(addr, accepted) => {
                         if let Some(ref mut s) = session {
-                            let ok = s.write_cmd(if accepted { "yes" } else { "no" });
-                            if !ok && let Some(old) = session.take() {
+                            if accepted {
+                                let target_mac = if is_valid_bt_mac(&addr) {
+                                    addr.as_str()
+                                } else {
+                                    last_dev_addr.as_str()
+                                };
+                                let cmds = build_post_ssp_accept_cmds(target_mac);
+                                println!(
+                                    "GREENLIGHT_BLUEZ_SSP_ACCEPT: addr={} cmds={:?}",
+                                    target_mac, cmds
+                                );
+                                let mut ok = true;
+                                for c in &cmds {
+                                    if !s.write_cmd(c) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if !ok {
+                                    if let Some(old) = session.take() {
+                                        old.close_and_reap();
+                                    }
+                                } else {
+                                    let grace_end = Instant::now() + POST_SSP_SESSION_GRACE;
+                                    post_ssp_grace_until = Some(grace_end);
+                                    if !discoverable_on && !pairable_on {
+                                        session_idle_deadline = Some(grace_end);
+                                    }
+                                }
+                            } else if !s.write_cmd("no")
+                                && let Some(old) = session.take()
+                            {
                                 old.close_and_reap();
-                            } else if accepted && !discoverable_on && !pairable_on {
-                                session_idle_deadline = Some(Instant::now() + IDLE_SESSION_GRACE);
                             }
                         }
                     }
@@ -2317,6 +2466,7 @@ pub mod linux_bluez {
                         // P0-3c: Clear paired_accum immediately so deleted devices NEVER resurrect!
                         discoverable_on = false;
                         pairable_on = false;
+                        post_ssp_grace_until = None;
                         session_idle_deadline = None;
                         paired_accum.clear();
                         last_emitted_paired.clear();
@@ -2831,5 +2981,87 @@ mod tests {
         live_ctrl.tick(2_000, &mut engine3, 2.0);
         assert!(!live_ctrl.is_discoverable());
         assert!(live_ctrl.backend().discoverable_calls.is_empty());
+    }
+
+    #[test]
+    fn drive2_fresh_pair_authorize_service_prompt_and_post_ssp_handoff_grace() {
+        // (a) Non-newline BlueZ Authorize service prompt (iAP2 CarPlay UUID) MUST flush immediately!
+        let mut scanner = PtyPromptScanner::new();
+        let out = scanner.feed_bytes(
+            b"\x1b[0;94m[bluetooth]# \x1b[0m[agent] Authorize service 00000000-deca-fade-deca-deafdecacaff (yes/no): ",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "[bluetooth]# [agent] Authorize service 00000000-deca-fade-deca-deafdecacaff (yes/no):"
+                    .to_string()
+            ]
+        );
+        assert!(is_bluetoothctl_authorize_prompt(&out[0]));
+        assert!(is_bluetoothctl_authorize_prompt(
+            "[agent] Request authorization (yes/no):"
+        ));
+        assert!(!is_bluetoothctl_authorize_prompt(
+            "[NEW] Device E4:53:41:B8:C2:05 [agent] Authorize service 00000000-deca-fade-deca-deafdecacaff (yes/no):"
+        ));
+        assert_eq!(
+            build_post_ssp_accept_cmds("E4:53:41:B8:C2:05"),
+            vec!["yes".to_string(), "trust E4:53:41:B8:C2:05".to_string()]
+        );
+        assert_eq!(
+            format_bluetoothctl_trust_cmd("E4:53:41:B8:C2:05"),
+            Some("trust E4:53:41:B8:C2:05".to_string())
+        );
+        assert_eq!(
+            format_bluetoothctl_trust_cmd("E4:53:41:B8:C2:05\npower off"),
+            None
+        );
+
+        // (b) RespondSsp(true) MUST close discoverability immediately while keeping pairable/agent
+        // alive through the post-SSP trust/authorization handoff window (until CarPlay connects or
+        // 15 s grace expires)!
+        let mut ctrl = PairingController::new(MockBluetoothBackend::default());
+        let mut engine = KodoEngine::new_live();
+        ctrl.start_pairing(1_000, &mut engine);
+        ctrl.inject_ssp_request(
+            "E4:53:41:B8:C2:05".into(),
+            "Driver iPhone".into(),
+            482_910,
+            2_000,
+            &mut engine,
+            2.0,
+        );
+        ctrl.respond_ssp(true, 3_000, &mut engine);
+        assert!(!ctrl.is_discoverable());
+        assert_eq!(
+            ctrl.backend().discoverable_calls.last().copied(),
+            Some((false, 0))
+        );
+        // MUST NOT have turned pairable off immediately on SSP accept!
+        assert_eq!(ctrl.backend().pairable_calls, vec![true]);
+
+        // Still alive at +10s; closes cleanly when CarPlay connects (WL1285Q coex)!
+        ctrl.tick(13_000, &mut engine, 13.0);
+        assert_eq!(ctrl.backend().pairable_calls, vec![true]);
+        ctrl.on_carplay_session_state(true, Some("Driver iPhone"), 14_000, &mut engine, 14.0);
+        assert_eq!(ctrl.backend().pairable_calls.last().copied(), Some(false));
+
+        // (c) If CarPlay does not connect, 15 s post-SSP grace auto-closes pairable cleanly!
+        let mut ctrl2 = PairingController::new(MockBluetoothBackend::default());
+        let mut engine2 = KodoEngine::new_live();
+        ctrl2.start_pairing(1_000, &mut engine2);
+        ctrl2.inject_ssp_request(
+            "E4:53:41:B8:C2:05".into(),
+            "Driver iPhone".into(),
+            123_456,
+            2_000,
+            &mut engine2,
+            2.0,
+        );
+        ctrl2.respond_ssp(true, 3_000, &mut engine2);
+        ctrl2.tick(17_999, &mut engine2, 17.999);
+        assert_eq!(ctrl2.backend().pairable_calls, vec![true]);
+        ctrl2.tick(18_000, &mut engine2, 18.0);
+        assert_eq!(ctrl2.backend().pairable_calls, vec![true, false]);
     }
 }

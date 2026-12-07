@@ -945,3 +945,180 @@ fn cold_boot_startup_handshake_drains_all_six_frames_and_respects_reverse_on_sys
         ]
     );
 }
+
+#[test]
+fn drive2_real_car_tau_0x019b_0x019c_0x01aa_replay_and_partial_masks() {
+    use greenlight_hal::AudioEvent;
+
+    let mut st = VipLinkState::new();
+    let send = |st: &mut VipLinkState, msg_id: u16, payload: &[u8]| -> Vec<CarEvent> {
+        let raw = VipMessage {
+            msg_id,
+            payload: payload.to_vec(),
+        }
+        .encode();
+        st.on_rx_frame(&raw, false).1
+    };
+
+    // Exact Drive #2 real-car capture sequence (t=63.461s..71.340s):
+    // t=63461 RX 0x01aa [01] (Unmuted)
+    assert_eq!(
+        send(&mut st, 0x01aa, &[0x01]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 0,
+            max: 63,
+            muted: false,
+        })]
+    );
+    // t=63484 RX 0x019b ff1f000000000000000000000001 -> vol=1 muted=false
+    assert_eq!(
+        send(
+            &mut st,
+            0x019b,
+            &[0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+        ),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 1,
+            max: 63,
+            muted: false,
+        })]
+    );
+    // t=63485 RX 0x019c ff0101010100ff000000 (AMP_Status_1: AudioPilot=1, Centerpoint=1, Bose=1)
+    assert!(
+        send(
+            &mut st,
+            0x019c,
+            &[0xff, 0x01, 0x01, 0x01, 0x01, 0x00, 0xff, 0x00, 0x00, 0x00]
+        )
+        .is_empty()
+    );
+
+    // Volume knob sweeps 3 -> 6 -> 1
+    for expected_vol in [3u8, 6, 1] {
+        assert_eq!(
+            send(
+                &mut st,
+                0x019b,
+                &[
+                    0xff,
+                    0x1f,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    expected_vol
+                ]
+            ),
+            vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+                level: expected_vol,
+                max: 63,
+                muted: false,
+            })]
+        );
+    }
+
+    // t=64690 Mute push: 0x01aa [02] then 0x019b byte3=1
+    assert_eq!(
+        send(&mut st, 0x01aa, &[0x02]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 1,
+            max: 63,
+            muted: true,
+        })]
+    );
+    assert_eq!(
+        send(
+            &mut st,
+            0x019b,
+            &[0xff, 0x1f, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+        ),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 1,
+            max: 63,
+            muted: true,
+        })]
+    );
+
+    // t=65169 Unmute push + SWC Vol+ 2 -> 3
+    assert_eq!(
+        send(&mut st, 0x01aa, &[0x01]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 1,
+            max: 63,
+            muted: false,
+        })]
+    );
+    assert_eq!(
+        send(
+            &mut st,
+            0x019b,
+            &[0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02]
+        ),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 2,
+            max: 63,
+            muted: false,
+        })]
+    );
+    assert_eq!(
+        send(
+            &mut st,
+            0x019b,
+            &[0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03]
+        ),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 3,
+            max: 63,
+            muted: false,
+        })]
+    );
+
+    // Partial-mask 0x019b: 1-byte mask with ONLY bit 1 (AMP_SW_MUTE = 1) keeps vol=3!
+    assert_eq!(
+        send(&mut st, 0x019b, &[0x02, 0x01]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 3,
+            max: 63,
+            muted: true,
+        })]
+    );
+    // Partial-mask 0x019b: 2-byte continuation mask with ONLY bit 11 (AMP_VOL = 19) keeps muted=true!
+    // bit 11 = (1 << 4) in data[1], continuation bit 0x80 in data[0] => [0x80, 0x10, 19]
+    assert_eq!(
+        send(&mut st, 0x019b, &[0x80, 0x10, 19]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 19,
+            max: 63,
+            muted: true,
+        })]
+    );
+    // Partial-mask 0x019b: 1-byte mask with bit 1=0 & bit 2=1 (AMP_SYSTEM_MUTE = 1) stays muted!
+    assert_eq!(
+        send(&mut st, 0x019b, &[0x06, 0x00, 0x01]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 19,
+            max: 63,
+            muted: true,
+        })]
+    );
+    // Clearing both bit 1 and bit 2 unmutes while preserving vol=19!
+    assert_eq!(
+        send(&mut st, 0x019b, &[0x06, 0x00, 0x00]),
+        vec![CarEvent::Audio(AudioEvent::VolumeChanged {
+            level: 19,
+            max: 63,
+            muted: false,
+        })]
+    );
+    // Truncated / invalid frames fail closed (emit nothing).
+    assert!(send(&mut st, 0x019b, &[0x80]).is_empty());
+    assert!(send(&mut st, 0x019b, &[0xff, 0x1f, 0x00]).is_empty());
+    assert!(send(&mut st, 0x01aa, &[0x99]).is_empty());
+}

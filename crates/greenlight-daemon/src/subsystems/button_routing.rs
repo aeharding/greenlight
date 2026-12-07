@@ -2,7 +2,8 @@
 
 use super::{
     AC_HOME_PULSE_MS, BUTTON_DEBOUNCE_MS, DaemonDirective, DaemonSubsystems,
-    FAVORITES_SHORT_MAX_MS, InputWakeDisposition, kodo_stream_to_hal, kodo_vol_to_mazda,
+    FAVORITES_SHORT_MAX_MS, InputWakeDisposition, hal_stream_to_kodo, kodo_stream_to_hal,
+    kodo_vol_to_mazda, mazda_vol_to_kodo,
 };
 use crate::pairing::TimezoneChoice;
 use greenlight_carplay::{
@@ -13,7 +14,7 @@ use greenlight_carplay::{
 use greenlight_hal::{
     AudioStream as HalAudioStream, AutoScreenOffTimeout, CarKey, TunerBand,
 };
-use greenlight_hal_mazda_gen1::audio::AudioHardware;
+use greenlight_hal_mazda_gen1::audio::{AudioHardware, VOLUME_MAX};
 use greenlight_hal_mazda_gen1::backlight::{BacklightSink, WakeOutcome, WakeTrigger};
 use greenlight_kodo::state::{
     AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP, AudioSource, CARPLAY_ROW_COMMANDER_HOME,
@@ -156,6 +157,44 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         }
         self.sync_audio_to_kodo(now_ms, true, engine, now_s);
         self.persist_audio_volumes_debounced(now_ms);
+    }
+
+    /// Sync Kodo's live volume HUD & mute icon from autonomous external TAU/Bose amplifier
+    /// feedback (`VIP RX 0x019b` / `0x01aa`).
+    ///
+    /// Does NOT touch local TLV320 `"PCM"` gain (avoiding series double-attenuation) and NEVER
+    /// echoes TX `0x0187` back to the VIP bus (preventing amplifier feedback loops).
+    pub fn on_external_amp_volume(
+        &mut self,
+        level: u8,
+        max: u8,
+        muted: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        let _ = self.backlight.trigger_wake(WakeTrigger::AudioControl, now_ms);
+        let mazda_step = if max == 0 {
+            0
+        } else if max == VOLUME_MAX {
+            level.min(VOLUME_MAX)
+        } else {
+            ((u32::from(level.min(max)) * u32::from(VOLUME_MAX) + u32::from(max) / 2)
+                / u32::from(max))
+            .min(u32::from(VOLUME_MAX)) as u8
+        };
+        let st = self.audio.state(now_ms);
+        let kodo_stream = hal_stream_to_kodo(st.latched_stream);
+        let kodo_level = mazda_vol_to_kodo(mazda_step, false);
+        engine.handle_input(
+            KodoInput::AudioVolumeSync {
+                stream: kodo_stream,
+                level: kodo_level,
+                muted,
+                show_overlay: true,
+            },
+            now_s,
+        );
     }
 
     /// Handle a physical Mazda Commander / SWC button press/release edge (#1, #2, #9, #10).
@@ -626,5 +665,48 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod external_amp_tests {
+    use super::*;
+    use greenlight_hal_mazda_gen1::audio::MockAudioHardware;
+    use greenlight_hal_mazda_gen1::backlight::MockBacklightSink;
+
+    #[test]
+    fn external_tau_amp_volume_syncs_kodo_hud_without_touching_tlv320_or_echoing_0x0187() {
+        let mut subsys = DaemonSubsystems::new(
+            MockAudioHardware::new(),
+            MockBacklightSink::new(),
+            ButtonRouterConfig::default(),
+            None,
+        );
+        let mut engine = KodoEngine::new_live();
+        subsys.init(0);
+        let baseline_step = subsys.audio.hardware().last_step;
+        let baseline_muted = subsys.audio.hardware().last_muted;
+
+        // Drive #2 Bose volume step 6/63 unmuted -> Kodo volume HUD updates, zero TLV320/VIP echo!
+        subsys.on_external_amp_volume(6, 63, false, 1_000, &mut engine, 1.0);
+        engine.step(0.05, 1.05);
+        assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(6, false));
+        assert!(!engine.frame().vol_muted);
+        assert!(engine.frame().vol_alpha > 0.0);
+        assert_eq!(subsys.audio.hardware().last_step, baseline_step);
+        assert_eq!(subsys.audio.hardware().last_muted, baseline_muted);
+        assert!(subsys.pop_vip_tx().is_none());
+
+        // Drive #2 Mute push -> muted=true reflected in Kodo HUD (Kodo collapses vol_level to 0
+        // while muted), still zero VIP TX echo!
+        subsys.on_external_amp_volume(1, 63, true, 1_500, &mut engine, 1.5);
+        assert!(engine.frame().vol_muted);
+        assert!(subsys.pop_vip_tx().is_none());
+
+        // Drive #2 Unmute + SWC Vol+ to 3/63 -> unmuted & bar restores!
+        subsys.on_external_amp_volume(3, 63, false, 1_800, &mut engine, 1.8);
+        assert!(!engine.frame().vol_muted);
+        assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(3, false));
+        assert!(subsys.pop_vip_tx().is_none());
     }
 }

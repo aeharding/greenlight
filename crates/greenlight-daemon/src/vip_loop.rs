@@ -20,8 +20,8 @@ use greenlight_daemon::system_lifecycle::{
     SystemLifecycleController, VehicleSafetyTelemetry, monotonic_now_ms,
 };
 use greenlight_hal::{
-    CameraEvent, CarEvent, CarKey, Gear, IgnitionState, InputEvent, PowerEvent, RotaryId,
-    VehicleEvent,
+    AudioEvent, CameraEvent, CarEvent, CarKey, Gear, IgnitionState, InputEvent, PowerEvent,
+    RotaryId, VehicleEvent,
 };
 use greenlight_hal_mazda_gen1::{tuner, vip};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
@@ -356,6 +356,7 @@ pub(crate) struct VipThreadArgs {
     pub postdrive_cfg: PostDriveDaemonConfig,
     pub carplay_hid: Arc<Mutex<CarPlayHidState>>,
     pub ui_events: Arc<Mutex<VecDeque<UiEvent>>>,
+    pub amp_volume_events: Arc<Mutex<VecDeque<(u8, u8, bool)>>>,
     pub vip_tx_queue: Arc<Mutex<VecDeque<vip::VipMessage>>>,
     pub persist_rt: Arc<PersistRuntime>,
     pub prewake_cfg: PreWakeRuntimeConfig,
@@ -520,45 +521,40 @@ fn sync_camera_power_for_reverse(
     }
 }
 
-/// True for high-rate continuous CAN broadcast frames (`0x0100` Wheel Speed, `0x0116` Yaw Rate,
-/// `0x011e` Engine Info 1, and periodic `0x0175`) that must be rate-limited to `<= 1 Hz` (plus
-/// immediate logging on payload change) so neither `/tmp/greenlightd.log` nor
-/// `/tmp/greenlight-vip-frames.jsonl` wraps during live driving.
+/// True for high-rate broadcast CAN & SiriusXM text frames (`0x0100..=0x017f` except `0x0118`
+/// Reverse Lamp and `0x0144` VBS Ready, plus `0x018a` and `0x01c1`) that MUST obey a hard
+/// `<= 1 Hz` ceiling in `/tmp/greenlight-vip-frames.jsonl` (ignoring 1-LSB sensor jitter within
+/// `1000 ms`) and stay out of stdout `/tmp/greenlightd.log` so `t=0` boot, BT SSP, Reverse, and
+/// live TAU `0x019b`/`0x01aa` logs never wrap during >10 minute drives.
 pub(crate) fn is_noisy_continuous_can_id(msg_id: u16) -> bool {
-    matches!(
-        msg_id,
-        vip::MSG_WHEEL_SPEED | vip::MSG_YAW_RATE | vip::MSG_ENGINE_INFO_1 | 0x0175
-    )
+    ((0x0100..=0x017f).contains(&msg_id)
+        && !matches!(msg_id, vip::MSG_REVERSE_LAMP | vip::MSG_VBS_READY))
+        || matches!(msg_id, 0x018a | 0x01c1)
 }
 
 #[derive(Debug, Clone)]
 struct CanThrottleEntry {
     last_logged_ms: u64,
-    last_payload: Vec<u8>,
     suppressed: u32,
 }
 
-/// Shared `<= 1 Hz` (+ immediate on payload change) throttle for continuous CAN broadcast IDs.
-/// Non-continuous IDs (knobs/buttons `0x0084..=0x00bb`, power/reverse/`cam_pg` `0x0041..=0x00e2`,
-/// `0x0118`, TAU/audio/radio `0x0180..=0x01df`, and ALL unmapped MsgIDs) always log 100%.
+/// Hard `<= 1 Hz` throttle for noisy broadcast CAN/XM IDs (ignores 1-LSB jitter within `1000 ms`).
+/// High-value IDs (`0x019b`, `0x019c`, `0x01aa`, `0x0195`, `0x0118`, `0x0144`, `0x00c0`,
+/// `0x0084..=0x00bb`, `0x0041..=0x00e2`, and ALL unknown non-CAN MsgIDs) always log 100%.
 #[derive(Debug, Default)]
 pub(crate) struct ContinuousCanThrottle {
     entries: HashMap<u16, CanThrottleEntry>,
 }
 
 impl ContinuousCanThrottle {
-    pub(crate) fn should_log(&mut self, msg_id: u16, payload: &[u8], now_ms: u64) -> Option<u32> {
+    pub(crate) fn should_log(&mut self, msg_id: u16, _payload: &[u8], now_ms: u64) -> Option<u32> {
         if !is_noisy_continuous_can_id(msg_id) {
             return Some(0);
         }
         if let Some(entry) = self.entries.get_mut(&msg_id) {
-            if entry.last_payload.as_slice() != payload
-                || now_ms.saturating_sub(entry.last_logged_ms) >= CONTINUOUS_CAN_LOG_INTERVAL_MS
-            {
+            if now_ms.saturating_sub(entry.last_logged_ms) >= CONTINUOUS_CAN_LOG_INTERVAL_MS {
                 let suppressed = std::mem::take(&mut entry.suppressed);
                 entry.last_logged_ms = now_ms;
-                entry.last_payload.clear();
-                entry.last_payload.extend_from_slice(payload);
                 Some(suppressed)
             } else {
                 entry.suppressed = entry.suppressed.saturating_add(1);
@@ -569,7 +565,6 @@ impl ContinuousCanThrottle {
                 msg_id,
                 CanThrottleEntry {
                     last_logged_ms: now_ms,
-                    last_payload: payload.to_vec(),
                     suppressed: 0,
                 },
             );
@@ -822,8 +817,7 @@ pub(crate) fn write_reverse_active_marker(path: &Path, active: bool) -> std::io:
 /// Queue ONE `MSG_VBS_READY` (`0x0144 [0x01]`, verified in stock `libjcimod_can.so`) followed by
 /// ONE read-only Mazda v74 TAU connection status poll (`0x01d5 [0x95, 0x01]`) once after VIP Hello
 /// (`0x0002` -> `0x0160`), or once after warm-attach VIP readiness (`>= 3 s`), so VIP releases
-/// Private CAN / TAU frames (`0x0144`, `0x0195`/`0x019d`) without mutating car audio (`0x01b4`/
-/// `0x0187` untouched).
+/// Private CAN / TAU frames (`0x0144`, `0x0195`/`0x019b`/`0x019c`/`0x01aa`).
 fn maybe_queue_initial_vbs_and_tau_probe(
     state: &mut vip::VipLinkState,
     elapsed_ms: u64,
@@ -839,6 +833,57 @@ fn maybe_queue_initial_vbs_and_tau_probe(
             payload: vec![0x01],
         });
         state.enqueue(tuner::encode_tau_status_poll_cmd());
+        true
+    } else {
+        false
+    }
+}
+
+/// True for Mazda v74 VBS Ready / TAU / Bose amplifier frames proving a vehicle TAU is attached.
+fn is_tau_or_vbs_ready_rx(msg_id: u16) -> bool {
+    matches!(
+        msg_id,
+        vip::MSG_VBS_READY
+            | tuner::MSG_TAU_STATUS
+            | tuner::MSG_RADIO_STATUS
+            | tuner::MSG_RDS_STATUS
+            | tuner::MSG_PSN_STATUS
+            | vip::MSG_AMP_STATUS_2
+            | vip::MSG_AMP_STATUS_1
+            | vip::MSG_ENTERTAINMENT_MUTE_STATUS
+            | 0x018a
+            | tuner::MSG_TAU_TEST_MODE_RESP
+    )
+}
+
+/// Route CMU analog audio onto the Mazda3 TAU/Bose amplifier ONCE after VBS Ready (`RX 0x0144`,
+/// first TAU RX `0x0195`/`0x019b`/`0x019c`/`0x01aa`/`0x018a`, or `TX 0x0144` ACKed on a live
+/// vehicle CAN bus):
+/// - `0x01b4 [0xA0, 0x68, 0x10, 0x00]` (`AUDIO_SRC_CMUMEDIA = 0x10`)
+/// - `0x0187 [0xA0, 0x24, 0x01, 0x01]` (`UnMute SoftMute`)
+/// - `0x0187 [0xA0, 0x24, 0x01, 0x02]` (`UnMute EventMute`)
+/// - `0x0187 [0xA0, 0x24, 0x01, 0x03]` (`UnMute SysMute`)
+///
+/// Intentionally NEVER emits a `0x0187 [0xA0, 0x25, vol]` volume value so the driver's current
+/// Bose amplifier volume is strictly preserved!
+fn maybe_queue_cmumedia_route_and_unmute(
+    state: &mut vip::VipLinkState,
+    trigger_rx_id: Option<u16>,
+    vbs_ready_acked_on_vehicle: bool,
+    already_queued: &mut bool,
+) -> bool {
+    if *already_queued {
+        return false;
+    }
+    if trigger_rx_id.is_some_and(is_tau_or_vbs_ready_rx) || vbs_ready_acked_on_vehicle {
+        *already_queued = true;
+        state.enqueue(tuner::encode_source_select_cmd(
+            tuner::AUDIO_SRC_CMUMEDIA,
+            0x00,
+        ));
+        state.enqueue(tuner::encode_tau_mute_cmd(false, 0x01));
+        state.enqueue(tuner::encode_tau_mute_cmd(false, 0x02));
+        state.enqueue(tuner::encode_tau_mute_cmd(false, 0x03));
         true
     } else {
         false
@@ -1151,6 +1196,10 @@ fn run_daemon_vip_loop(
     let mut frame_logger =
         VipFrameLogger::new(PathBuf::from(VIP_FRAME_LOG_PATH), VIP_FRAME_LOG_ROTATE_BYTES);
     let mut tau_status_poll_queued = false;
+    let mut cmumedia_routed = false;
+    let mut vehicle_can_seen = false;
+    let mut pending_tx_id_for_ack: Option<u16> = None;
+    let mut bose_amp_logged = false;
     if let Err(e) =
         write_reverse_active_marker(Path::new(REVERSE_ACTIVE_MARKER_PATH), init_rev_now)
     {
@@ -1370,6 +1419,25 @@ fn run_daemon_vip_loop(
             }
 
             let ts_ms = started.elapsed().as_millis() as u64;
+            let prev_pending_tx = pending_tx_id_for_ack;
+            if sent_data {
+                pending_tx_id_for_ack = Some(u16::from_le_bytes([tx[0], tx[1]]));
+            } else if matches!(decoded, vip::RxFrame::Ack | vip::RxFrame::Nack) {
+                pending_tx_id_for_ack = None;
+            }
+            let rx_msg_id = match &decoded {
+                vip::RxFrame::Data(msg) => {
+                    if (0x0100..=0x01ff).contains(&msg.msg_id) && msg.msg_id != 0x0175 {
+                        vehicle_can_seen = true;
+                    }
+                    Some(msg.msg_id)
+                }
+                _ => None,
+            };
+            let vbs_ready_acked_on_vehicle = vehicle_can_seen
+                && matches!(decoded, vip::RxFrame::Ack)
+                && prev_pending_tx == Some(vip::MSG_VBS_READY);
+
             let logged_rx =
                 frame_logger.record_spi_exchange(ts_ms, &tx, sent_data, &decoded, &events);
             if matches!(decoded, vip::RxFrame::Nack) {
@@ -1385,8 +1453,32 @@ fn run_daemon_vip_loop(
                 &mut tau_status_poll_queued,
             ) {
                 println!(
-                    "VIP_VBS_TAU_PROBE_QUEUED [{:6.2}s]: 0x0144 [01] + 0x01d5 [95, 01] (read-only observe)",
+                    "VIP_VBS_TAU_PROBE_QUEUED [{:6.2}s]: 0x0144 [01] + 0x01d5 [95, 01]",
                     started.elapsed().as_secs_f64()
+                );
+            }
+            if maybe_queue_cmumedia_route_and_unmute(
+                &mut state,
+                rx_msg_id,
+                vbs_ready_acked_on_vehicle,
+                &mut cmumedia_routed,
+            ) {
+                println!(
+                    "VIP_TAU_CMUMEDIA_ROUTED [{:6.2}s]: 0x01b4 [a0, 68, 10, 00] + 0x0187 UnMute(01,02,03)",
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            if !bose_amp_logged
+                && let Some(amp1) = state.amp_status_1()
+            {
+                bose_amp_logged = true;
+                println!(
+                    "VIP_AMP_STATUS_1 [{:6.2}s]: bose={} amp_type={:?} audio_pilot={:?} centerpoint={:?}",
+                    started.elapsed().as_secs_f64(),
+                    amp1.is_bose(),
+                    amp1.amp_type,
+                    amp1.audio_pilot,
+                    amp1.centerpoint
                 );
             }
 
@@ -1397,7 +1489,9 @@ fn run_daemon_vip_loop(
                         started.elapsed().as_secs_f64(),
                         state.hb_requests
                     );
-                } else if let Some((unmapped, suppressed)) = logged_rx {
+                } else if !is_noisy_continuous_can_id(msg.msg_id)
+                    && let Some((unmapped, suppressed)) = logged_rx
+                {
                     if unmapped {
                         println!(
                             "VIP_RX [{:6.2}s] id=0x{:04x} len={} data={:02x?} unmapped=1",
@@ -1551,6 +1645,13 @@ fn run_daemon_vip_loop(
                                 ev,
                                 monotonic_now_ms(),
                             );
+                        }
+                    }
+                    CarEvent::Audio(AudioEvent::VolumeChanged { level, max, muted }) => {
+                        if let Ok(mut aq) = args.amp_volume_events.lock()
+                            && aq.len() < 64
+                        {
+                            aq.push_back((*level, *max, *muted));
                         }
                     }
                     CarEvent::Vehicle(VehicleEvent::IlluminationChanged {
@@ -2550,7 +2651,7 @@ mod tests {
         let log_path = dir.join("greenlight-vip-frames.jsonl");
         let prev_path = dir.join("greenlight-vip-frames.jsonl.prev");
 
-        let mut logger = VipFrameLogger::new(log_path.clone(), 780);
+        let mut logger = VipFrameLogger::new(log_path.clone(), 680);
 
         // 1. TX data frame (0x01d5 TAU poll) + simultaneous Idle + next IRQ Ack; also Nack & BadChecksum.
         let tx_poll = tuner::encode_tau_status_poll_cmd().encode();
@@ -2582,8 +2683,8 @@ mod tests {
             None
         );
 
-        // 2. Continuous CAN 0x0100: logs first, suppresses identical within 1s, logs immediately on
-        // payload change, logs again at >= 1s with suppressed count!
+        // 2. Continuous CAN 0x0100 obeys a hard <= 1 Hz cap (ignoring 1-LSB jitter within 1000 ms),
+        // emitting again at >= 1000 ms with the suppressed frame count.
         let ws_a = vip::RxFrame::Data(vip::VipMessage {
             msg_id: vip::MSG_WHEEL_SPEED,
             payload: vec![0x00, 0x00, 0x00, 0x00],
@@ -2601,22 +2702,16 @@ mod tests {
             None
         );
         assert_eq!(
-            logger.record_spi_exchange(400, &vip::FRAME_IDLE, false, &ws_a, &[]),
+            logger.record_spi_exchange(450, &vip::FRAME_IDLE, false, &ws_b, &[]),
             None
         );
-        // Immediate log on payload change (carrying 2 suppressed frames):
-        assert_eq!(
-            logger.record_spi_exchange(450, &vip::FRAME_IDLE, false, &ws_b, &[]),
-            Some((true, 2))
-        );
-        // Suppressed within 1s, then logged at +1000ms:
         assert_eq!(
             logger.record_spi_exchange(900, &vip::FRAME_IDLE, false, &ws_b, &[]),
             None
         );
         assert_eq!(
-            logger.record_spi_exchange(1_450, &vip::FRAME_IDLE, false, &ws_b, &[]),
-            Some((true, 1))
+            logger.record_spi_exchange(1_250, &vip::FRAME_IDLE, false, &ws_b, &[]),
+            Some((true, 3))
         );
 
         // 3. RX 0x0144 VBS Ready, TAU 0x0195, unmapped SW* press 0x009c, and GPIO43 edge ALWAYS log!
@@ -2664,7 +2759,7 @@ mod tests {
         assert!(combined.contains("\"msg_id\":\"0x009c\",\"len\":1,\"hex\":\"01\",\"events\":0,\"unmapped\":true"));
         assert!(combined.contains("\"msg_id\":\"0x0195\",\"len\":3,\"hex\":\"7f0102\",\"events\":0,\"unmapped\":true"));
         assert!(combined.contains("\"dir\":\"GPIO43\",\"reverse\":true,\"hw_reverse\":true,\"edges\":1"));
-        assert!(fs::metadata(&log_path).unwrap().len() <= 780);
+        assert!(fs::metadata(&log_path).unwrap().len() <= 680);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2737,9 +2832,57 @@ mod tests {
         assert!(vbs_ready_pos < tau_poll_pos);
         assert_eq!(vbs_ready_payload, Some(vec![0x01]));
         assert_eq!(tau_payload, Some(vec![0x95, 0x01]));
-        // Strict observe-only guarantee: NEVER emits 0x01b4 SourceSelect or 0x0187 Volume/Mute!
+        // Strict observe-only guarantee during initial probe: NEVER emits 0x01b4 or 0x0187 before VBS/TAU RX!
         assert!(!sent_ids.contains(&tuner::MSG_AM_SOURCE_SELECT));
         assert!(!sent_ids.contains(&tuner::MSG_AM_VOLUME_MUTE));
+
+        // Now simulate TAU / VBS Ready RX (e.g. 0x0144 or 0x018a): queues ONCE 0x01b4 CMUMEDIA
+        // followed by 0x0187 UnMute (SoftMute=0x01, EventMute=0x02, SysMute=0x03), NEVER volume!
+        let mut routed = false;
+        assert!(!maybe_queue_cmumedia_route_and_unmute(
+            &mut state,
+            Some(0x0175),
+            false,
+            &mut routed
+        ));
+        assert!(maybe_queue_cmumedia_route_and_unmute(
+            &mut state,
+            Some(vip::MSG_VBS_READY),
+            false,
+            &mut routed
+        ));
+        assert!(!maybe_queue_cmumedia_route_and_unmute(
+            &mut state,
+            Some(0x018a),
+            true,
+            &mut routed
+        ));
+
+        let mut route_frames = Vec::new();
+        for _ in 0..16 {
+            let (tx, sent_data) = state.next_tx_frame();
+            if !sent_data {
+                let _ = state.on_rx_frame(&vip::FRAME_IDLE, false);
+                if state.tx_queue_len() == 0 {
+                    break;
+                }
+                continue;
+            }
+            let id = u16::from_le_bytes([tx[0], tx[1]]);
+            let len = (tx[2] as usize).min(16);
+            route_frames.push((id, tx[3..3 + len].to_vec()));
+            let _ = state.on_rx_frame(&vip::FRAME_IDLE, true);
+            let _ = state.on_rx_frame(&vip::FRAME_ACK, false);
+        }
+        assert_eq!(
+            route_frames,
+            vec![
+                (tuner::MSG_AM_SOURCE_SELECT, vec![0xa0, 0x68, 0x10, 0x00]),
+                (tuner::MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x01, 0x01]),
+                (tuner::MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x01, 0x02]),
+                (tuner::MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x01, 0x03]),
+            ]
+        );
     }
 
     #[test]
@@ -2767,6 +2910,71 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["reverse-active".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drive2_hard_1hz_can_throttle_ignores_1lsb_jitter_and_preserves_tau_reverse_knobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "greenlight-drive2-throttle-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("greenlight-vip-frames.jsonl");
+        let mut logger = VipFrameLogger::new(log_path.clone(), 1_048_576);
+
+        // Feed 20 Hz jittering broadcast CAN / XM frames over 2000 ms (41 samples each, 1-LSB changing
+        // every 50 ms just like Drive #2!). Each noisy ID MUST log at <= 1 Hz (at most 3 samples:
+        // t=0, t=1000, t=2000)!
+        let noisy_ids = [0x011eu16, 0x0116, 0x0107, 0x0153, 0x018a, 0x01c1];
+        let mut noisy_logged = HashMap::<u16, usize>::new();
+        for tick in 0u64..=40 {
+            let ts_ms = tick * 50;
+            for &id in &noisy_ids {
+                let frame = vip::RxFrame::Data(vip::VipMessage {
+                    msg_id: id,
+                    payload: vec![0x01, (tick & 0xff) as u8, 0x00, 0x00],
+                });
+                if logger
+                    .record_spi_exchange(ts_ms, &vip::FRAME_IDLE, false, &frame, &[])
+                    .is_some()
+                {
+                    *noisy_logged.entry(id).or_default() += 1;
+                }
+            }
+        }
+        for &id in &noisy_ids {
+            let count = noisy_logged.get(&id).copied().unwrap_or(0);
+            assert!(
+                count <= 3,
+                "noisy broadcast ID 0x{id:04x} logged {count} times over 2s (exceeds hard 1 Hz!)"
+            );
+            assert!(count >= 2, "expected periodic 1 Hz sample for 0x{id:04x}");
+        }
+
+        // High-value TAU/Reverse/Knob frames MUST pass 100% unthrottled even at 20 Hz!
+        for &important_id in &[0x019bu16, 0x01aa, 0x0118, 0x0144, 0x00c0, 0x0086, 0x009c] {
+            for tick in 0u64..5 {
+                let frame = vip::RxFrame::Data(vip::VipMessage {
+                    msg_id: important_id,
+                    payload: vec![0x01],
+                });
+                assert!(
+                    logger
+                        .record_spi_exchange(
+                            3_000 + tick * 20,
+                            &vip::FRAME_IDLE,
+                            false,
+                            &frame,
+                            &[]
+                        )
+                        .is_some(),
+                    "important ID 0x{important_id:04x} must NEVER be throttled!"
+                );
+            }
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

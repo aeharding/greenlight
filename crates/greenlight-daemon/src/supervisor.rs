@@ -358,6 +358,7 @@ struct SupervisorShared {
     carplay_hid: Arc<Mutex<CarPlayHidState>>,
     dual_rev: Arc<DualSourceReverse>,
     ui_events: Arc<Mutex<VecDeque<UiEvent>>>,
+    amp_volume_events: Arc<Mutex<VecDeque<(u8, u8, bool)>>>,
     vip_tx_queue: Arc<Mutex<VecDeque<vip::VipMessage>>>,
 }
 
@@ -860,6 +861,7 @@ pub fn run_cmu_supervisor() {
         carplay_hid: Arc::new(Mutex::new(CarPlayHidState::default())),
         dual_rev: Arc::new(DualSourceReverse::new()),
         ui_events: Arc::new(Mutex::new(VecDeque::new())),
+        amp_volume_events: Arc::new(Mutex::new(VecDeque::new())),
         vip_tx_queue: Arc::new(Mutex::new(VecDeque::new())),
     };
 
@@ -915,6 +917,7 @@ pub fn run_cmu_supervisor() {
         postdrive_cfg,
         carplay_hid: Arc::clone(&shared.carplay_hid),
         ui_events: Arc::clone(&shared.ui_events),
+        amp_volume_events: Arc::clone(&shared.amp_volume_events),
         vip_tx_queue: Arc::clone(&shared.vip_tx_queue),
         persist_rt: Arc::clone(&shared.persist_rt),
         prewake_cfg: prewake_cfg.clone(),
@@ -2466,13 +2469,24 @@ impl CompositorRuntime {
                 && carplay_live;
             self.sync_carplay_hid(pre_live_cp && !eff_sleeping);
 
-            // 6. Drain VIP + Touch + UDP events and process into Kodo + Subsystems
+            // 6. Drain VIP + Touch + UDP events (plus autonomous external TAU/Bose amp volume
+            //    feedback from VIP 0x019b/0x01aa) and process into Kodo + Subsystems.
             self.collect_pending_events();
             let mut events = std::mem::take(&mut self.pending_events);
             for ev in events.drain(..) {
                 self.handle_ui_event(ev, &mut rev_hw, carplay_live, now, now_ms, now_s);
             }
             self.pending_events = events;
+            let amp_updates: Vec<(u8, u8, bool)> = self
+                .shared
+                .amp_volume_events
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            for (level, max, muted) in amp_updates {
+                self.subsys
+                    .on_external_amp_volume(level, max, muted, now_ms, &mut self.engine, now_s);
+            }
 
             // 7. Advance 60 Hz Kodo spring physics & flush actions / IPC / Vehicle HAL / VIP TX
             self.engine.step(dt, now_s);

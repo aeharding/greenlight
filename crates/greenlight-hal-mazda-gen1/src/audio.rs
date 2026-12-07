@@ -65,7 +65,7 @@ pub const fn volume_step_to_tlv320_pcm(step: u8) -> u8 {
     }
 }
 
-/// Build the `amixer` stdin script (`amixer -c <card> -s`) for one-shot codec routing init.
+/// Build the `amixer` stdin script (`amixer -D hw:<card> -s`) for one-shot codec routing init.
 pub fn build_amixer_init_script(profile: AmplifierProfile) -> String {
     let line_dac = profile.max_line_dac();
     format!(
@@ -82,22 +82,26 @@ pub fn build_amixer_init_script(profile: AmplifierProfile) -> String {
 /// Build the `amixer` command setting master `"PCM"` volume WITHOUT touching the mute switch
 /// or `"Line DAC"` (keeps `"Line DAC"` fixed at `profile.max_line_dac()` to avoid series
 /// double-attenuation and avoids muting `"Line DAC"` during prompt preemption).
+///
+/// Uses `-D hw:<card>` instead of `-c <card>` so `amixer` talks directly to the kernel ALSA
+/// control device and NEVER fails when `/usr/share/alsa/ctl/default.conf` is absent in initramfs.
 pub fn build_amixer_master_pcm_gain_command(card: u32, step: u8) -> Vec<String> {
     let pcm = volume_step_to_tlv320_pcm(step);
     vec![
-        "-c".into(),
-        card.to_string(),
+        "-D".into(),
+        format!("hw:{card}"),
         "sset".into(),
         "PCM".into(),
         pcm.to_string(),
     ]
 }
 
-/// Build the `amixer` command toggling the master `"PCM"` playback mute switch only.
+/// Build the `amixer` command toggling the master `"PCM"` playback mute switch only
+/// (via `-D hw:<card>` to bypass `/usr/share/alsa/ctl/default.conf`).
 pub fn build_amixer_master_pcm_mute_command(card: u32, muted: bool) -> Vec<String> {
     vec![
-        "-c".into(),
-        card.to_string(),
+        "-D".into(),
+        format!("hw:{card}"),
         "sset".into(),
         "PCM".into(),
         if muted { "mute" } else { "unmute" }.into(),
@@ -177,8 +181,9 @@ impl AlsaTlv320Backend {
     }
     fn run_amixer_stdin(&self, script: &str) -> Result<(), HalError> {
         use std::io::Write;
+        let hw_dev = format!("hw:{}", self.card);
         let mut child = std::process::Command::new(&self.amixer_bin)
-            .args(["-c", &self.card.to_string(), "-s"])
+            .args(["-D", &hw_dev, "-s"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -203,9 +208,9 @@ impl AlsaTlv320Backend {
 #[cfg(target_os = "linux")]
 impl AudioHardware for AlsaTlv320Backend {
     fn init_codec_routing(&mut self) -> Result<(), HalError> {
-        // One-shot `amixer -c <card> -s` batch configures DAC muxes, keeps `"Line DAC"`
+        // One-shot `amixer -D hw:<card> -s` batch configures DAC muxes, keeps `"Line DAC"`
         // fixed at `profile.max_line_dac()` (118 Standard / 114 Bose) unmuted, and avoids
-        // spawning 7 separate subprocesses during boot.
+        // spawning 7 separate subprocesses during boot or needing `/usr/share/alsa/ctl/default.conf`.
         let script = build_amixer_init_script(self.profile);
         self.run_amixer_stdin(&script)
     }
@@ -727,11 +732,11 @@ mod tests {
 
         assert_eq!(
             build_amixer_master_pcm_gain_command(0, 63),
-            vec!["-c", "0", "sset", "PCM", "127"]
+            vec!["-D", "hw:0", "sset", "PCM", "127"]
         );
         assert_eq!(
             build_amixer_master_pcm_mute_command(0, true),
-            vec!["-c", "0", "sset", "PCM", "mute"]
+            vec!["-D", "hw:0", "sset", "PCM", "mute"]
         );
     }
 
@@ -877,12 +882,12 @@ mod tests {
 
         // Master PCM command at phone default (32) and Nav floor (4) stays audible (never 0!).
         let call_pcm = build_amixer_master_pcm_gain_command(0, 32);
-        assert_eq!(call_pcm, vec!["-c", "0", "sset", "PCM", "65"]);
+        assert_eq!(call_pcm, vec!["-D", "hw:0", "sset", "PCM", "65"]);
         let floor_pcm = build_amixer_master_pcm_gain_command(0, MIN_PROMPT_VOLUME_FLOOR);
-        assert_eq!(floor_pcm, vec!["-c", "0", "sset", "PCM", "8"]);
+        assert_eq!(floor_pcm, vec!["-D", "hw:0", "sset", "PCM", "8"]);
         assert_eq!(
             build_amixer_master_pcm_mute_command(0, false),
-            vec!["-c", "0", "sset", "PCM", "unmute"]
+            vec!["-D", "hw:0", "sset", "PCM", "unmute"]
         );
 
         // Init script fixes Line DAC once at Bose 114 unmuted (never double-scaled).
