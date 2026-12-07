@@ -41,7 +41,7 @@ echo "=== Greenlight OS Offline Runtime & Carrier Hook Verification (#26) ==="
 # ---------------------------------------------------------------------------
 # 1. Syntax & Static Production-Security Audit
 # ---------------------------------------------------------------------------
-echo "[1/13] POSIX sh / bash syntax & static security audit"
+echo "[1/14] POSIX sh / bash syntax & static security audit"
 for f in "${INIT_DIR}/init" "${INIT_DIR}/lib-runtime.sh" "${INIT_DIR}/supervise.sh" \
          "${INIT_DIR}/settle-boot.sh" "${INIT_DIR}/drive-diag.sh" \
          "${HOOK_DIR}/greenlight-carrier-hook.sh" "${HOOK_DIR}/install-carrier-hook.sh" \
@@ -186,7 +186,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2. parse_cmdline Fail-Closed Production Defaults & Injection Rejection
 # ---------------------------------------------------------------------------
-echo "[2/13] parse_cmdline fail-closed security & slot/tz/ip parsing"
+echo "[2/14] parse_cmdline fail-closed security & slot/tz/ip parsing"
 run_parse() {
     local line="$1"
     local f="${TMP_ROOT}/cmdline"
@@ -220,7 +220,7 @@ assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${TMP_ROOT}/c
 # ---------------------------------------------------------------------------
 # 3. resolve_timezone & read_wifi_psk (including symlink rejection)
 # ---------------------------------------------------------------------------
-echo "[3/13] resolve_timezone & read_wifi_psk validation"
+echo "[3/14] resolve_timezone & read_wifi_psk validation"
 DATA_MOCK="${TMP_ROOT}/data"
 mkdir -p "${DATA_MOCK}/greenlight-data"
 
@@ -262,7 +262,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Bluetooth MAC validation & GL_DATA / BlueZ paired-device extraction
 # ---------------------------------------------------------------------------
-echo "[4/13] validate_bt_mac & find_last_paired_bt_mac"
+echo "[4/14] validate_bt_mac & find_last_paired_bt_mac"
 for bad_mac in "" "00:00:00:00:00:00" "ff:ff:ff:ff:ff:ff" "AA:BB:CC:DD:EE" "AA:BB:CC:DD:EE:GG" "AA:BB:CC:DD:EE:FF;id"; do
     if sh -c ". '${INIT_DIR}/lib-runtime.sh'; validate_bt_mac \"\$1\"" -- "$bad_mac"; then
         fail "validate_bt_mac should reject '$bad_mac'"
@@ -331,7 +331,7 @@ assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac
 # ---------------------------------------------------------------------------
 # 5. Sector-Aligned Partition Discovery & CMUBOOT vs /mnt/usb Deconfliction
 # ---------------------------------------------------------------------------
-echo "[5/13] Sector-aligned ext4/FAT32 partition discovery & CMUBOOT vs /mnt/usb separation"
+echo "[5/14] Sector-aligned ext4/FAT32 partition discovery & CMUBOOT vs /mnt/usb separation"
 python3 - "${TMP_ROOT}" << 'PYEOF'
 import os, struct, sys
 
@@ -447,7 +447,7 @@ fi
 # ---------------------------------------------------------------------------
 # 6. link_sysroot_overlay Non-Destructive RO Linking (including P0-1 recursion isolation!)
 # ---------------------------------------------------------------------------
-echo "[6/13] link_sysroot_overlay non-destructive RO linking & P0-1 recursion isolation"
+echo "[6/14] link_sysroot_overlay non-destructive RO linking & P0-1 recursion isolation"
 SYS_MOCK="${TMP_ROOT}/mnt_sys"
 ROOT_MOCK="${TMP_ROOT}/mock_root"
 mkdir -p "${SYS_MOCK}"/{usr/bin,usr/libexec/bluetooth,usr/share/alsa,usr/share/udhcpc,usr/lib/arm-linux-gnueabihf,lib/arm-linux-gnueabihf,etc/ssl/certs}
@@ -607,7 +607,7 @@ fi
 # ---------------------------------------------------------------------------
 # 7. Real End-to-End settle-boot.sh + Real greenlight-boot Integration
 # ---------------------------------------------------------------------------
-echo "[7/13] Real greenlight-boot settle gating & atomic state reset"
+echo "[7/14] Real greenlight-boot settle gating & atomic state reset"
 BOOT_BIN="${CARGO_TARGET_DIR:-${REPO_DIR}/target}/debug/greenlight-boot"
 if [ ! -x "$BOOT_BIN" ]; then
     cargo build --manifest-path "${REPO_DIR}/Cargo.toml" -p greenlight-boot --quiet
@@ -790,7 +790,7 @@ fi
 # ---------------------------------------------------------------------------
 # 8. supervise.sh Crash-Restart, Log Rotation & Clean SIGTERM
 # ---------------------------------------------------------------------------
-echo "[8/13] supervise.sh crash-restart, bounded log rotation & SIGTERM"
+echo "[8/14] supervise.sh crash-restart, bounded log rotation & SIGTERM"
 SUP_RUN="${TMP_ROOT}/sup-run"
 SUP_LOG="${TMP_ROOT}/sup.log"
 CRASH_COUNT="${TMP_ROOT}/crash-count"
@@ -837,7 +837,7 @@ fi
 # ---------------------------------------------------------------------------
 # 9. Cold-Boot WL1285Q BD_ADDR Programming via Native `greenlight-boot bt-addr` (#47/#50)
 # ---------------------------------------------------------------------------
-echo "[9/13] sync_bt_public_addr native greenlight-boot bt-addr wiring (cold, warm, wlan0-1 fallback)"
+echo "[9/14] sync_bt_public_addr native greenlight-boot bt-addr wiring (cold, warm, wlan0-1 fallback)"
 
 if "$BOOT_BIN" --help 2>&1 | grep -Fq "greenlight-boot bt-addr"; then
     pass "#47/#50: real greenlight-boot supports native bt-addr subcommand"
@@ -894,7 +894,7 @@ fi
 # ---------------------------------------------------------------------------
 # 10. Carrier Hook Reversible Install / Fallback / Factory Uninstall (P1-2 & P1-3)
 # ---------------------------------------------------------------------------
-echo "[10/13] Carrier hook install, Pull-SD-to-Stock, noexec/fmask & byte-identical uninstall"
+echo "[10/14] Carrier hook install, Pull-SD-to-Stock, noexec/fmask & byte-identical uninstall"
 CMU_MOCK="${TMP_ROOT}/stock-cmu"
 mkdir -p "${CMU_MOCK}/jci/scripts"
 printf '#!/bin/sh\necho stock-stage1\nexit 0\n' > "${CMU_MOCK}/jci/scripts/stage_1.sh"
@@ -986,7 +986,7 @@ fi
 # ---------------------------------------------------------------------------
 # 11. Phase 2 Gate 2A Cold Direct-IBC DTS, CONFIG_KEXEC=y & /init Safety Net (#46)
 # ---------------------------------------------------------------------------
-echo "[11/13] Direct-IBC cold DTS/Kconfig, gpio106/DO_WDI safety net, CMUBOOT vault & Mesa shader cache (#46)"
+echo "[11/14] Direct-IBC cold DTS/Kconfig, gpio106/DO_WDI safety net, CMUBOOT vault & Mesa shader cache (#46)"
 DTS_FILE="${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts"
 KFRAG_FILE="${REPO_DIR}/board/mazda-gen1/kernel.fragment"
 
@@ -1110,7 +1110,7 @@ fi
 # ---------------------------------------------------------------------------
 # 12. Phase 2B Split-TOOB boot1 Restore, Crash-Loop Rescue & USB Escape Hatch (#52)
 # ---------------------------------------------------------------------------
-echo "[12/13] Phase 2B boot1 persistence restore, crash-loop auto-rescue & headless USB escape hatch (#52)"
+echo "[12/14] Phase 2B boot1 persistence restore, crash-loop auto-rescue & headless USB escape hatch (#52)"
 
 # 12a: restore_boot1_persistence rejects non-boot1 & symlinked devices fail-closed, accepts valid boot1 image
 B1_MOCK_P="${TMP_ROOT}/mock-boot1-persist"
@@ -1223,7 +1223,7 @@ fi
 # ---------------------------------------------------------------------------
 # 13. Drive #2 Initramfs Camera+BT, Atomic PSK Race Fix, Unlabeled USB Settle & Opt-In Auto-Diag
 # ---------------------------------------------------------------------------
-echo "[13/13] Drive #2 camera+BT staging, atomic PSK race fix, unlabeled Live-CD USB & opt-in auto-diag"
+echo "[13/14] Drive #2 camera+BT staging, atomic PSK race fix, unlabeled Live-CD USB & opt-in auto-diag"
 
 # 13a: Static wiring checks for in-tree greenlight_v4l2_cam.c, /init, and build-cmu-image.sh
 CAM_SRC="${REPO_DIR}/tools/greenlight-v4l2-cam/greenlight_v4l2_cam.c"
@@ -1476,6 +1476,143 @@ if [ ! -e "${DIAG_OUT}/logs/hostapd.conf" ] \
     pass "Drive #2: drive-diag.sh strictly excludes hostapd.conf, wifi-psk & homekit.bin (zero secrets leaked)"
 else
     fail "Drive #2: drive-diag.sh leaked secret file or credential content!"
+fi
+
+# ---------------------------------------------------------------------------
+# 14. Drive #3 Camera FIM + IN_LOCK Snap, Black Free-Run, ALSA ctl/default.conf & Diag Polish
+# ---------------------------------------------------------------------------
+echo "[14/14] Drive #3 camera FIM + IN_LOCK V-sync snap, black free-run, ALSA ctl/default.conf & diag polish"
+
+# 14a: greenlight_v4l2_cam.c FIM + ADV7182 IN_LOCK snap + cached row/stage burst + NTSC std + reserved[2] signal_state
+if grep -Fq '0x009819b0' "$CAM_SRC" \
+    && grep -Fq '0x08000001' "$CAM_SRC" \
+    && grep -Fq 'VIDIOC_SUBSCRIBE_EVENT' "$CAM_SRC" \
+    && grep -Fq 'VIDIOC_DQEVENT' "$CAM_SRC" \
+    && grep -Fq 'V4L2_BUF_FLAG_ERROR' "$CAM_SRC" \
+    && grep -Fq 'V4L2_CAM_RESYNC' "$CAM_SRC" \
+    && grep -Fq 'V4L2_CAM_LOCKED' "$CAM_SRC" \
+    && grep -Fq 'I2C_SLAVE_FORCE' "$CAM_SRC" \
+    && grep -Fq '/dev/i2c-1' "$CAM_SRC" \
+    && grep -Fq 'reserved[2]' "$CAM_SRC" \
+    && grep -Fq 'stage_bgra' "$CAM_SRC" \
+    && grep -Fq 'line_buf' "$CAM_SRC" \
+    && grep -Fq 'V4L2_FIELD_SEQ_BT' "$CAM_SRC" \
+    && grep -Fq 'VIDIOC_S_STD' "$CAM_SRC" \
+    && grep -Fq 'V4L2_STD_NTSC' "$CAM_SRC" \
+    && grep -Fq 'poll(' "$CAM_SRC"; then
+    pass "Drive #3: greenlight_v4l2_cam.c wires cached row/stage burst, NTSC-M std, SEQ_BT/TB, FIM, IN_LOCK snap & reserved[2] state"
+else
+    fail "Drive #3: greenlight_v4l2_cam.c missing cached stage_bgra/line_buf, NTSC std, FIM, IN_LOCK I2C poll, or reserved[2] telemetry"
+fi
+
+# 14b: /init Stock 3.0.35 pure black free-run (0x0c=0x02, 0x0d=0x88; zero blue 0x0c=0x36!) + NTSC-M 60 Hz (0x02=0x54) + drive-diag-armed auto-verbose CarPlay
+c02_hits="$(grep -Fc 'i2cset -y -f 1 0x20 0x0c 0x02' "${INIT_DIR}/init" || true)"
+d88_hits="$(grep -Fc 'i2cset -y -f 1 0x20 0x0d 0x88' "${INIT_DIR}/init" || true)"
+v54_hits="$(grep -Fc 'i2cset -y -f 1 0x20 0x02 0x54' "${INIT_DIR}/init" || true)"
+if [ "$c02_hits" -ge 2 ] && [ "$d88_hits" -ge 2 ] && [ "$v54_hits" -ge 2 ] && ! grep -Fq 'i2cset -y -f 1 0x20 0x0c 0x36' "${INIT_DIR}/init"; then
+    pass "Drive #3: /init configures Stock black free-run (0x0c=0x02, 0x0d=0x88) + 60Hz NTSC-M (0x02=0x54) pre+post & drops blue 0x0c=0x36"
+else
+    fail "Drive #3: /init missing black free-run/NTSC-M regs (c02=${c02_hits}, d88=${d88_hits}, v54=${v54_hits}) or still writes blue 0x0c=0x36"
+fi
+
+if grep -Fq '/mnt/cmuboot/GREENLIGHT_DRIVE_DIAG' "${INIT_DIR}/init" \
+    && grep -Fq '/run/greenlight/drive-diag-armed' "${INIT_DIR}/init"; then
+    pass "Drive #3: /init detects regular GREENLIGHT_DRIVE_DIAG in Step 5a-2 and arms verbose CarPlay logging"
+else
+    fail "Drive #3: /init missing Step 5a-2 GREENLIGHT_DRIVE_DIAG -> /run/greenlight/drive-diag-armed auto-verbose hook"
+fi
+
+# 14c: build-cmu-image.sh stages usr/share/alsa/ctl/default.conf (539 B) + fail-closed STAGE gate
+ctl_hits="$(grep -Fc 'usr/share/alsa/ctl/default.conf' "$BUILD_SH" || true)"
+if [ "$ctl_hits" -ge 2 ]; then
+    pass "Drive #3: build-cmu-image.sh stages usr/share/alsa/ctl/default.conf and enforces fail-closed STAGE gate"
+else
+    fail "Drive #3: build-cmu-image.sh missing usr/share/alsa/ctl/default.conf staging or STAGE gate (hits=${ctl_hits})"
+fi
+
+# 14d: drive-diag.sh copies full >512 KiB (900 KiB) VIP JSONL unclipped + BT paired/info/dir listing with zero LinkKey leak
+D3_USB="${TMP_ROOT}/d3-diag-usb"
+D3_LOGS="${TMP_ROOT}/d3-diag-logs"
+D3_BLUEZ="${TMP_ROOT}/d3-diag-bluez"
+D3_STAGE="${TMP_ROOT}/d3-diag-stage"
+D3_ADV="${TMP_ROOT}/d3-diag-adv.log"
+D3_LOCK="${TMP_ROOT}/d3-diag.lock"
+mkdir -p "$D3_USB" "$D3_LOGS" "${D3_BLUEZ}/0E:D9:C1:8D:89:37/E4:53:41:B8:C2:05"
+: > "${D3_USB}/GREENLIGHT_DRIVE_DIAG"
+cat > "${D3_BLUEZ}/0E:D9:C1:8D:89:37/E4:53:41:B8:C2:05/info" << 'EOF'
+[General]
+Name=Test iPhone
+[LinkKey]
+Key=DEADBEEFCAFEBABE0123456789ABCDEF
+EOF
+python3 - "${D3_LOGS}/greenlight-vip-frames.jsonl" << 'PYEOF'
+import sys
+with open(sys.argv[1], "w") as f:
+    f.write('{"ts_ms":100,"marker":"T0_START"}\n')
+    pad = '{"ts_ms":50000,"dir":"RX","msg_id":"0x011e","data":"' + ("00" * 30) + '"}\n'
+    for _ in range(8500):
+        f.write(pad)
+    f.write('{"ts_ms":90000,"marker":"T90_END"}\n')
+PYEOF
+cat > "${TMP_ROOT}/mock-btctl-d3.sh" << 'EOF'
+#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in
+        show)
+            echo "Controller 0E:D9:C1:8D:89:37 (public)"
+            echo "	Name: Mazda Greenlight"
+            ;;
+        devices)
+            echo "Device E4:53:41:B8:C2:05 Test iPhone"
+            ;;
+        "devices Paired")
+            echo "Device E4:53:41:B8:C2:05 Test iPhone"
+            ;;
+        info\ *)
+            mac="${line#info }"
+            echo "Device ${mac} (public)"
+            echo "	Name: Test iPhone"
+            echo "	Paired: yes"
+            echo "	Bonded: yes"
+            ;;
+        quit)
+            break
+            ;;
+    esac
+done
+EOF
+chmod +x "${TMP_ROOT}/mock-btctl-d3.sh"
+
+GL_CMUBOOT_LOCK_DIR="$D3_LOCK" \
+GL_DIAG_STAGE_DIR="$D3_STAGE" \
+GL_DIAG_ADV_LOG="$D3_ADV" \
+GL_DIAG_REVERSE_FILE="${TMP_ROOT}/no-rev-d3" \
+GL_DIAG_GPIO43_FILE="${TMP_ROOT}/no-g43-d3" \
+GL_DIAG_SHM_CAM="${TMP_ROOT}/no-shm-d3" \
+GL_DIAG_LOG_SRC_DIR="$D3_LOGS" \
+GL_DIAG_BTCTL_CMD="${TMP_ROOT}/mock-btctl-d3.sh" \
+GL_DIAG_BLUEZ_DIR="$D3_BLUEZ" \
+GL_DIAG_I2CDUMP_CMD="${TMP_ROOT}/mock-i2cdump.sh" \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "$D3_USB" --once >/dev/null 2>&1
+
+D3_VIP_OUT="${D3_USB}/greenlight-drive-logs/latest/logs/greenlight-vip-frames.jsonl"
+D3_VIP_SZ="$(wc -c < "$D3_VIP_OUT" 2>/dev/null | tr -d ' \t\r\n' || echo 0)"
+if [ "$D3_VIP_SZ" -gt 700000 ] && grep -Fq 'T0_START' "$D3_VIP_OUT" && grep -Fq 'T90_END' "$D3_VIP_OUT"; then
+    pass "Drive #3: drive-diag.sh preserves full >512 KiB (${D3_VIP_SZ} B) VIP JSONL from T0_START through T90_END"
+else
+    fail "Drive #3: drive-diag.sh clipped VIP JSONL (size=${D3_VIP_SZ} B; missing T0_START or T90_END)"
+fi
+
+D3_BT_OUT="${D3_USB}/greenlight-drive-logs/latest/bt-wifi-alsa.txt"
+if grep -Fq '=== bluetoothctl devices Paired ===' "$D3_BT_OUT" 2>/dev/null \
+    && grep -Fq '=== bluetoothctl info E4:53:41:B8:C2:05 ===' "$D3_BT_OUT" 2>/dev/null \
+    && grep -Fq 'Paired: yes' "$D3_BT_OUT" 2>/dev/null \
+    && grep -Fq '=== /var/lib/bluetooth listing' "$D3_BT_OUT" 2>/dev/null \
+    && grep -Fq 'E4:53:41:B8:C2:05' "$D3_BT_OUT" 2>/dev/null \
+    && ! grep -rn 'DEADBEEFCAFEBABE' "${D3_USB}/greenlight-drive-logs" >/dev/null 2>&1; then
+    pass "Drive #3: drive-diag.sh logs bluetoothctl devices Paired, info <MAC> & BlueZ dir listing with ZERO LinkKey leak"
+else
+    fail "Drive #3: drive-diag.sh missing BT paired/info/listing diagnostics or leaked LinkKey!"
 fi
 
 echo ""

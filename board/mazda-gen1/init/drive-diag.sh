@@ -56,11 +56,14 @@ REV_FILE="${GL_DIAG_REVERSE_FILE:-/run/greenlight/reverse-active}"
 GPIO43_FILE="${GL_DIAG_GPIO43_FILE:-/sys/class/gpio/gpio43/value}"
 LOG_SRC_DIR="${GL_DIAG_LOG_SRC_DIR:-/tmp}"
 SHM_CAM="${GL_DIAG_SHM_CAM:-/dev/shm/greenlight-camera.bgra}"
+BTCTL_CMD="${GL_DIAG_BTCTL_CMD:-/usr/bin/bluetoothctl}"
+BLUEZ_DIR="${GL_DIAG_BLUEZ_DIR:-/var/lib/bluetooth}"
 LOCK_DIR="${GL_CMUBOOT_LOCK_DIR:-/run/greenlight/cmuboot-rw.lock}"
 POLL_INTERVAL_US="${GL_DIAG_POLL_US:-250000}"
 FLUSH_TICKS="${GL_DIAG_FLUSH_TICKS:-40}" # 40 * 250ms = 10s
 ADV_LOG_MAX_BYTES=131072
 LOG_COPY_MAX_BYTES=524288
+VIP_LOG_COPY_MAX_BYTES=2097152
 
 STOP_REQ=0
 LOCK_HELD=0
@@ -161,15 +164,24 @@ capture_adv7180() {
 copy_bounded_log() {
     src="$1"
     dst="$2"
+    max_b="${3:-$LOG_COPY_MAX_BYTES}"
     [ -f "$src" ] && [ ! -L "$src" ] && [ -r "$src" ] || return 0
     sz=$(wc -c < "$src" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
     case "$sz" in
         ''|*[!0-9]*) sz=0 ;;
     esac
-    if [ "$sz" -gt "$LOG_COPY_MAX_BYTES" ]; then
-        tail -c "$LOG_COPY_MAX_BYTES" "$src" > "$dst" 2>/dev/null || true
+    if [ "$sz" -gt "$max_b" ]; then
+        tail -c "$max_b" "$src" > "$dst" 2>/dev/null || true
     else
         cp -f "$src" "$dst" 2>/dev/null || true
+    fi
+}
+
+run_btctl() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 3 "$BTCTL_CMD" 2>&1 || true
+    else
+        "$BTCTL_CMD" 2>&1 || true
     fi
 }
 
@@ -211,17 +223,47 @@ stage_ram_snapshot() {
     } > "$STAGE_DIR/camera-pipe.txt" 2>/dev/null
 
     # 4. BT / Wi-Fi / ALSA / Process / Mount / Cmdline snapshot (STRICTLY ZERO PSKs/KEYS!)
+    bt_devs_tmp="$STAGE_DIR/.bt-devs.tmp"
+    rm -f "$bt_devs_tmp" 2>/dev/null || true
     {
         echo "=== uptime: $(read_uptime)s ==="
         echo "=== bluetoothctl show ==="
-        if [ -x /usr/bin/bluetoothctl ]; then
-            if command -v timeout >/dev/null 2>&1; then
-                printf 'show\ndevices\nquit\n' | timeout 3 /usr/bin/bluetoothctl 2>&1 || true
-            else
-                printf 'show\ndevices\nquit\n' | /usr/bin/bluetoothctl 2>&1 || true
-            fi
+        if [ -x "$BTCTL_CMD" ]; then
+            printf 'show\ndevices\nquit\n' | run_btctl > "$bt_devs_tmp"
+            cat "$bt_devs_tmp"
+            echo "=== bluetoothctl devices Paired ==="
+            printf 'devices Paired\nquit\n' | run_btctl > "${bt_devs_tmp}.p"
+            cat "${bt_devs_tmp}.p"
+            cat "${bt_devs_tmp}.p" >> "$bt_devs_tmp"
+            rm -f "${bt_devs_tmp}.p" 2>/dev/null || true
+            # Dump bluetoothctl info <MAC> for each discovered/paired device (strictly zero LinkKeys!)
+            bt_macs=$(awk '
+                {
+                    for (i = 1; i <= NF; i++) {
+                        if ($i ~ /^[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]$/) {
+                            m = toupper($i)
+                            if (i > 1 && $(i-1) == "Device" && !seen[m]) {
+                                seen[m] = 1
+                                count++
+                                if (count <= 16) print m
+                            }
+                        }
+                    }
+                }
+            ' "$bt_devs_tmp" 2>/dev/null || true)
+            for mac in $bt_macs; do
+                validate_bt_mac "$mac" || continue
+                echo "=== bluetoothctl info ${mac} ==="
+                printf 'info %s\nquit\n' "$mac" | run_btctl
+            done
         else
             echo "(bluetoothctl not present)"
+        fi
+        echo "=== /var/lib/bluetooth listing (names/perms only; ZERO LinkKeys) ==="
+        if [ -d "$BLUEZ_DIR" ]; then
+            ls -la "$BLUEZ_DIR" "$BLUEZ_DIR"/* "$BLUEZ_DIR"/*/* 2>&1 || true
+        else
+            echo "($BLUEZ_DIR absent)"
         fi
         echo "=== iw dev wlan0 info ==="
         if [ -x /usr/bin/iw ]; then
@@ -250,6 +292,7 @@ stage_ram_snapshot() {
         echo "=== /proc/cmdline ==="
         cat /proc/cmdline 2>&1 || true
     } > "$STAGE_DIR/bt-wifi-alsa.txt" 2>/dev/null
+    rm -f "$bt_devs_tmp" 2>/dev/null || true
 
     # 5. Strictly allowlisted non-secret service logs (NEVER hostapd.conf, wifi-psk, homekit.bin, or LinkKeys!)
     for lf in \
@@ -268,11 +311,11 @@ stage_ram_snapshot() {
         dbus.log \
         vpu-daemon.log \
         persist-init.log; do
-        copy_bounded_log "$LOG_SRC_DIR/$lf" "$STAGE_DIR/logs/$lf"
+        copy_bounded_log "$LOG_SRC_DIR/$lf" "$STAGE_DIR/logs/$lf" "$LOG_COPY_MAX_BYTES"
     done
     for vip_f in "$LOG_SRC_DIR"/greenlight-vip-frames.jsonl*; do
         [ -e "$vip_f" ] || continue
-        copy_bounded_log "$vip_f" "$STAGE_DIR/logs/$(basename "$vip_f")"
+        copy_bounded_log "$vip_f" "$STAGE_DIR/logs/$(basename "$vip_f")" "$VIP_LOG_COPY_MAX_BYTES"
     done
     return 0
 }

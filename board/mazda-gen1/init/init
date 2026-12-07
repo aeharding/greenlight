@@ -135,8 +135,9 @@ launch_alsa_and_camera() {
         i2cset -y -f 1 0x20 0xe0 0x01 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x0e 0x00 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x60 0x10 >/dev/null 2>&1 || true
-        i2cset -y -f 1 0x20 0x02 0x14 >/dev/null 2>&1 || true
-        i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x02 0x54 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x0c 0x02 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x0d 0x88 >/dev/null 2>&1 || true
         {
             echo "=== CAMERA_INIT_PRE: media-ctl -p ==="
             /usr/bin/media-ctl -p 2>&1 || true
@@ -146,9 +147,11 @@ launch_alsa_and_camera() {
         "$INIT_DIR/supervise.sh" greenlight-v4l2-cam /tmp/v4l2_cam.log 131072 -- /usr/bin/greenlight-v4l2-cam /dev/video7 &
         usleep 450000
         i2cset -y -f 1 0x20 0x00 0x0e >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x02 0x54 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
-        i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x0c 0x02 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x0d 0x88 >/dev/null 2>&1 || true
         {
             echo "=== CAMERA_INIT_POST: i2cdump -y -f 1 0x20 b ==="
             i2cdump -y -f 1 0x20 b 2>&1 || true
@@ -209,10 +212,11 @@ launch_carplay_rx() {
         export GL_DECODER=/usr/bin/greenlight-vpu
         export GL_OEM_ICON_DIR=/usr/share/greenlight/assets
         export GL_CONTINUITY_SOCK=/run/greenlight/carplay-continuity.sock
-        export GL_VERBOSE="$GL_VERBOSE"
-        if [ "$GL_VERBOSE" = "1" ]; then
+        if [ "$GL_VERBOSE" = "1" ] || { [ -f /run/greenlight/drive-diag-armed ] && [ ! -L /run/greenlight/drive-diag-armed ]; }; then
+            export GL_VERBOSE=1
             export RUST_LOG=info
         else
+            export GL_VERBOSE="$GL_VERBOSE"
             export RUST_LOG=error
         fi
         if [ -n "$cp_bt_mac" ]; then
@@ -550,6 +554,9 @@ HEOF
     #       so Wi-Fi AP + BlueZ + CarPlay unblock immediately without waiting for GL_SYS_A!
     if [ "$GL_VAULT_PRESTAGED" -eq 0 ] && [ -n "$GL_BOOT_DEV" ] && [ -b "$GL_BOOT_DEV" ]; then
         if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$GL_BOOT_DEV" /mnt/cmuboot 2>/dev/null; then
+            if [ -f /mnt/cmuboot/GREENLIGHT_DRIVE_DIAG ] && [ ! -L /mnt/cmuboot/GREENLIGHT_DRIVE_DIAG ]; then
+                : > /run/greenlight/drive-diag-armed 2>/dev/null || true
+            fi
             if unpack_cmuboot_vault_file /mnt/cmuboot/greenlight-vault.bin /run/greenlight /var/lib/bluetooth /var/lib/greenlight/carplay; then
                 GL_VAULT_PRESTAGED=1
                 boot_stage "vault_unpacked_cmuboot"

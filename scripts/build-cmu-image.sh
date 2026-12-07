@@ -1275,24 +1275,6 @@ AutoEnable = true
 BTEOF
 chmod 644 "$STAGE/etc/bluetooth/main.conf"
 
-# Fail-closed diagnostic & hardware tool gate (verifies i2c/audio/wifi/camera/BT/persist presence in STAGE)
-for req_applet in \
-  bin/i2cset \
-  bin/i2cget \
-  bin/i2cdump \
-  usr/bin/amixer \
-  usr/bin/aplay \
-  usr/bin/iw \
-  usr/bin/media-ctl \
-  usr/bin/bluetoothctl \
-  usr/bin/greenlight-v4l2-cam \
-  usr/bin/greenlight-persist \
-  etc/bluetooth/main.conf; do
-  if [ ! -e "$STAGE/$req_applet" ]; then
-    echo "ERROR: RAM initramfs STAGE missing required tool/config: $req_applet" >&2
-    exit 1
-  fi
-done
 # In Zero-SD Phase 2B Fast-Boot mode (no GL_SYS_A SD partition), also embed static musl option-a2-ffx00 in type=1 initrd!
 if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
   if [ ! -f /preview/option-a2-ffx00 ] || [ -L /preview/option-a2-ffx00 ]; then
@@ -1337,12 +1319,33 @@ if [ "${INCLUDE_SLIM_RADIO:-1}" = "1" ]; then
   chmod 755 "$STAGE/lib/arm-linux-gnueabihf/libdbus-1.so.3"
 fi
 if [ -d "$OVL/usr/share/alsa" ]; then
-  # Stage minimal ALSA confs (alsa.conf + aliases + pcm) in T=0 initramfs; full cards/ stays in GL_SYS_A (-160 KiB)
-  mkdir -p "$STAGE/usr/share/alsa/cards" "$STAGE/usr/share/alsa/pcm"
+  # Stage minimal ALSA confs (alsa.conf + aliases + ctl/default.conf + pcm) in T=0 initramfs; full cards/ stays in GL_SYS_A (-160 KiB)
+  mkdir -p "$STAGE/usr/share/alsa/cards" "$STAGE/usr/share/alsa/ctl" "$STAGE/usr/share/alsa/pcm"
   [ -f "$OVL/usr/share/alsa/alsa.conf" ] && cp -f "$OVL/usr/share/alsa/alsa.conf" "$STAGE/usr/share/alsa/alsa.conf"
   [ -f "$OVL/usr/share/alsa/cards/aliases.conf" ] && cp -f "$OVL/usr/share/alsa/cards/aliases.conf" "$STAGE/usr/share/alsa/cards/aliases.conf"
+  [ -f "$OVL/usr/share/alsa/ctl/default.conf" ] && cp -f "$OVL/usr/share/alsa/ctl/default.conf" "$STAGE/usr/share/alsa/ctl/default.conf"
   [ -d "$OVL/usr/share/alsa/pcm" ] && cp -a "$OVL/usr/share/alsa/pcm/." "$STAGE/usr/share/alsa/pcm/"
 fi
+
+# Fail-closed diagnostic & hardware tool gate (verifies i2c/audio/ALSA ctl/wifi/camera/BT/persist presence in STAGE)
+for req_applet in \
+  bin/i2cset \
+  bin/i2cget \
+  bin/i2cdump \
+  usr/bin/amixer \
+  usr/bin/aplay \
+  usr/share/alsa/ctl/default.conf \
+  usr/bin/iw \
+  usr/bin/media-ctl \
+  usr/bin/bluetoothctl \
+  usr/bin/greenlight-v4l2-cam \
+  usr/bin/greenlight-persist \
+  etc/bluetooth/main.conf; do
+  if [ ! -e "$STAGE/$req_applet" ]; then
+    echo "ERROR: RAM initramfs STAGE missing required tool/config: $req_applet" >&2
+    exit 1
+  fi
+done
 if [ -d "$OVL/usr/share/greenlight/assets" ]; then
   cp -a "$OVL/usr/share/greenlight/assets/." "$STAGE/usr/share/greenlight/assets/"
 fi
