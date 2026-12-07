@@ -9,23 +9,35 @@
  * disabled and IRQs/FIQs masked.
  *
  * Why hardware quiesce is mandatory here (empirically proven in live Test C):
- *   Mainline Linux 7.3.7 `imx-drm`/`ipu-v3` has no `.shutdown()` hook, leaving IPU1 scanning
- *   out LVDS with live pending VSYNC IRQs across `machine_kexec()`. When Stock 3.0.35
- *   `ipu_probe()` registers IRQ 38 (IPU1_SYNC_IRQ) before initializing its driver state,
- *   the pending IRQ fires immediately and NULL-derefs `0x00000210` in `ipu_irq_handler`.
+ *   1. Mainline Linux 7.3.7 `imx-drm`/`ipu-v3` has no `.shutdown()` hook, leaving IPU1 scanning
+ *      out LVDS with live pending VSYNC IRQs across `machine_kexec()`. When Stock 3.0.35
+ *      `ipu_probe()` registers IRQ 38 (IPU1_SYNC_IRQ) before initializing its driver state,
+ *      the pending IRQ fires immediately and NULL-derefs `0x00000210` in `ipu_irq_handler`.
+ *   2. Mainline Linux 7.3.7 `arch/arm/mach-imx/gpc.c` masks unused IRQs in `GPC_IMR1..4`
+ *      (`0x020dc008..0x020dc014`, incl. APBH DMA / BCH / USB / SDHCI) and re-masks them during
+ *      `device_shutdown()`. Stock 3.0.35 enables i.MX6Q WAIT mode expecting IBC's cold-reset
+ *      `GPC_IMR1..4 = 0`; masked bits starve WFI wakeups in `ffxblk.ko` / `v4lcapture`.
+ *   3. Mainline Linux 7.3.7 leaves `GPIO5_IO20` HIGH (MAX9259 LVDS powered), `UART1` active,
+ *      and USB 5V VBUS HOT (`GPIO3_IO31=1`, `GPIO4_IO15=1`); restoring `GPIO5_IO20=0`, masking
+ *      `UART1`, and dropping USB VBUS matches IBC cold state so Stock `lvds_service` initializes
+ *      MAX9259 + HDCP and downstream USB hubs/Ethernet/SD get a clean cold power-on reset.
  *
  * Sequence (every poll loop strictly bounded; every gated block ungated in CCM before access):
- *   1. Disable external HW watchdog: GPIO3_IO23 (DO_WDI_DISABLE) = output HIGH (matches IBC 0x913708).
- *   2. Ungate CCM_CCGR1/3/5/6 clocks for USB, SDMA, IPU1/2, UART2 before touching MMIO.
+ *   1. Disable external HW watchdog (`GPIO3_IO23 = 1`, matches IBC 0x913708) and drop USB 5V
+ *      VBUS (`GPIO3_IO31 = 0`, `GPIO4_IO15 = 0`) so downstream hubs/dongles power-cycle cleanly.
+ *   2. Ungate CCM_CCGR1/3/5/6 clocks for USB, SDMA, IPU1/2, UART1/2 before touching MMIO.
  *   3. Quiesce USB OTG (0x02184140) & Host1 (0x02184340) DMA controllers (RS=0 -> RST=1).
  *   4. Quiesce SDMA (0x020ec000) channels & assert SDMA soft reset.
  *   5. Reset IPU1 & IPU2 via SRC_SCR (SW_IPU1_RST | SW_IPU2_RST = 0x1008).
  *   6. If VDDPU (ANATOP_REG_CORE[13:9]) != 0, ungate GPU/VPU clocks and assert SRC_SCR
  *      SW_GPU_RST | SW_VPU_RST | SW_OPEN_VG_RST (0x16) while leaving VDDPU ON (matches Stock!).
- *   7. Disable & clear all pending IRQs in GIC Distributor (0x00a01000) & CPU IF (0x00a00100).
- *   8. Emit bounded "[KS]\r\n" breadcrumb on UART2 (0x021e8000, if UARTEN=1), drain TXDC,
+ *   7. Restore cold-IBC LVDS serializer state: GPIO5_IO20 (DO_LVDS_PWRDWN) = output LOW and
+ *      mask UART1 (0x02020000) IRQ/DMA enables (if UARTEN=1).
+ *   8. Disable & clear all pending IRQs in GIC Distributor (0x00a01000) & CPU IF (0x00a00100),
+ *      and clear GPC_IMR1..4 (0x020dc008..0x020dc014 = 0) to restore cold-IBC WFI wakeups.
+ *   9. Emit bounded "[KS]\r\n" breadcrumb on UART2 (0x021e8000, if UARTEN=1), drain TXDC,
  *      mask UART2 IRQ/DMA enables, and W1C sticky USR1/USR2 flags.
- *   9. ICIALLU + BPIALL + DSB + ISB, set r0=0, r1=mach_type, r2=atags_phys, pc=entry_phys.
+ *  10. ICIALLU + BPIALL + DSB + ISB, set r0=0, r1=mach_type, r2=atags_phys, pc=entry_phys.
  *
  * Assemble & verify:
  *   arm-linux-gnueabihf-gcc -march=armv7-a -marm -mfloat-abi=soft -c kexec_stock_shim.S -o shim.o
@@ -43,13 +55,22 @@ kexec_stock_shim_start:
 	/* Ensure IRQs and FIQs are strictly masked */
 	cpsid	if
 
-	/* ── 1. Disable external HW watchdog (GPIO3_IO23 DO_WDI_DISABLE = 1, IBC 0x00913708) ── */
+	/* ── 1. Disable external HW WDI (GPIO3_IO23=1) & drop USB 5V VBUS (GPIO3_IO31=0, GPIO4_IO15=0) ── */
 	ldr	r4, =0x020a4000		/* GPIO3_DR (+0x00), GPIO3_GDIR (+0x04) */
 	ldr	r3, [r4, #0x00]
-	orr	r3, r3, #(1 << 23)
+	orr	r3, r3, #(1 << 23)	/* DO_WDI_DISABLE = 1 (IBC 0x00913708) */
+	bic	r3, r3, #(1 << 31)	/* DO_HOST1_PWR = 0 (cold-reset USB H1 hub/eth0/SD) */
 	str	r3, [r4, #0x00]
 	ldr	r3, [r4, #0x04]
 	orr	r3, r3, #(1 << 23)
+	orr	r3, r3, #(1 << 31)
+	str	r3, [r4, #0x04]
+	ldr	r4, =0x020a8000		/* GPIO4_DR (+0x00), GPIO4_GDIR (+0x04) */
+	ldr	r3, [r4, #0x00]
+	bic	r3, r3, #(1 << 15)	/* DO_OTG_PWR = 0 (cold-reset USB OTG hub) */
+	str	r3, [r4, #0x00]
+	ldr	r3, [r4, #0x04]
+	orr	r3, r3, #(1 << 15)
 	str	r3, [r4, #0x04]
 	dsb
 
@@ -164,7 +185,28 @@ kexec_stock_shim_start:
 	bne	8b
 9:
 
-	/* ── 7. Quiesce GIC Distributor (0x00a01000) & CPU Interface (0x00a00100) ── */
+	/* ── 7. Restore cold-IBC LVDS state (GPIO5_IO20=0, quiesce UART1 if enabled) ── */
+	ldr	r5, =0x020ac000		/* GPIO5_DR (+0x00), GPIO5_GDIR (+0x04) */
+	ldr	r3, [r5, #0x00]
+	bic	r3, r3, #(1 << 20)	/* DO_LVDS_PWRDWN = 0 (MAX9259 cold reset, matches IBC) */
+	str	r3, [r5, #0x00]
+	ldr	r3, [r5, #0x04]
+	orr	r3, r3, #(1 << 20)
+	str	r3, [r5, #0x04]
+	ldr	r5, =0x02020000		/* UART1 base (MAX9259 LVDS control UART) */
+	ldr	r3, [r5, #0x80]		/* UCR1 */
+	tst	r3, #0x0001		/* UARTEN? */
+	beq	16f
+	mov	r3, #0x0001		/* UCR1: keep UARTEN, clear all IRQ/DMA enables */
+	str	r3, [r5, #0x80]
+	mov	r3, #0x0000		/* UCR4: clear all IRQ enables */
+	str	r3, [r5, #0x8c]
+	movw	r3, #0xffff		/* USR1/USR2: W1C sticky flags */
+	str	r3, [r5, #0x94]
+	str	r3, [r5, #0x98]
+16:	dsb
+
+	/* ── 8. Quiesce GIC Distributor (0x00a01000), CPU IF (0x00a00100), & GPC_IMR1..4 ── */
 	ldr	r5, =0x00a01000		/* GIC_DIST */
 	mov	r3, #0
 	str	r3, [r5, #0x000]	/* ICDDCR = 0 */
@@ -183,10 +225,17 @@ kexec_stock_shim_start:
 	ldr	r5, =0x00a00100		/* GIC_CPU */
 	mov	r3, #0
 	str	r3, [r5, #0x000]	/* ICCICR = 0 */
+	/* Unmask GPC_IMR1..4 (0x020dc008..0x020dc014 = 0) so Stock 3.0.35 WFI WAIT mode wakes! */
+	ldr	r5, =0x020dc000		/* GPC base */
+	mov	r3, #0
+	str	r3, [r5, #0x08]		/* GPC_IMR1 = 0 */
+	str	r3, [r5, #0x0c]		/* GPC_IMR2 = 0 */
+	str	r3, [r5, #0x10]		/* GPC_IMR3 = 0 */
+	str	r3, [r5, #0x14]		/* GPC_IMR4 = 0 */
 	dsb
 	isb
 
-	/* ── 8. Quiesce UART2 (0x021e8000): bounded "[KS]\r\n" breadcrumb + mask IRQs ── */
+	/* ── 9. Quiesce UART2 (0x021e8000): bounded "[KS]\r\n" breadcrumb + mask IRQs ── */
 	ldr	r7, =0x021e8000		/* UART2 base */
 	ldr	r3, [r7, #0x80]		/* UCR1 */
 	tst	r3, #0x0001		/* UARTEN? */
@@ -222,7 +271,7 @@ kexec_stock_shim_start:
 	str	r3, [r7, #0x98]
 	dsb
 
-	/* ── 9. Final cache/BP invalidate & legacy ARM ATAGS jump to Stock 3.0.35 ── */
+	/* ── 10. Final cache/BP invalidate & legacy ARM ATAGS jump to Stock 3.0.35 ── */
 	mov	r0, #0
 	mcr	p15, 0, r0, c7, c5, 0	/* ICIALLU */
 	mcr	p15, 0, r0, c7, c5, 6	/* BPIALL */
