@@ -41,9 +41,9 @@ echo "=== Greenlight OS Offline Runtime & Carrier Hook Verification (#26) ==="
 # ---------------------------------------------------------------------------
 # 1. Syntax & Static Production-Security Audit
 # ---------------------------------------------------------------------------
-echo "[1/12] POSIX sh / bash syntax & static security audit"
+echo "[1/13] POSIX sh / bash syntax & static security audit"
 for f in "${INIT_DIR}/init" "${INIT_DIR}/lib-runtime.sh" "${INIT_DIR}/supervise.sh" \
-         "${INIT_DIR}/settle-boot.sh" \
+         "${INIT_DIR}/settle-boot.sh" "${INIT_DIR}/drive-diag.sh" \
          "${HOOK_DIR}/greenlight-carrier-hook.sh" "${HOOK_DIR}/install-carrier-hook.sh" \
          "${HOOK_DIR}/uninstall-carrier-hook.sh"; do
     if sh -n "$f"; then
@@ -186,7 +186,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2. parse_cmdline Fail-Closed Production Defaults & Injection Rejection
 # ---------------------------------------------------------------------------
-echo "[2/12] parse_cmdline fail-closed security & slot/tz/ip parsing"
+echo "[2/13] parse_cmdline fail-closed security & slot/tz/ip parsing"
 run_parse() {
     local line="$1"
     local f="${TMP_ROOT}/cmdline"
@@ -220,7 +220,7 @@ assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${TMP_ROOT}/c
 # ---------------------------------------------------------------------------
 # 3. resolve_timezone & read_wifi_psk (including symlink rejection)
 # ---------------------------------------------------------------------------
-echo "[3/12] resolve_timezone & read_wifi_psk validation"
+echo "[3/13] resolve_timezone & read_wifi_psk validation"
 DATA_MOCK="${TMP_ROOT}/data"
 mkdir -p "${DATA_MOCK}/greenlight-data"
 
@@ -262,7 +262,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Bluetooth MAC validation & GL_DATA / BlueZ paired-device extraction
 # ---------------------------------------------------------------------------
-echo "[4/12] validate_bt_mac & find_last_paired_bt_mac"
+echo "[4/13] validate_bt_mac & find_last_paired_bt_mac"
 for bad_mac in "" "00:00:00:00:00:00" "ff:ff:ff:ff:ff:ff" "AA:BB:CC:DD:EE" "AA:BB:CC:DD:EE:GG" "AA:BB:CC:DD:EE:FF;id"; do
     if sh -c ". '${INIT_DIR}/lib-runtime.sh'; validate_bt_mac \"\$1\"" -- "$bad_mac"; then
         fail "validate_bt_mac should reject '$bad_mac'"
@@ -331,7 +331,7 @@ assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac
 # ---------------------------------------------------------------------------
 # 5. Sector-Aligned Partition Discovery & CMUBOOT vs /mnt/usb Deconfliction
 # ---------------------------------------------------------------------------
-echo "[5/12] Sector-aligned ext4/FAT32 partition discovery & CMUBOOT vs /mnt/usb separation"
+echo "[5/13] Sector-aligned ext4/FAT32 partition discovery & CMUBOOT vs /mnt/usb separation"
 python3 - "${TMP_ROOT}" << 'PYEOF'
 import os, struct, sys
 
@@ -447,7 +447,7 @@ fi
 # ---------------------------------------------------------------------------
 # 6. link_sysroot_overlay Non-Destructive RO Linking (including P0-1 recursion isolation!)
 # ---------------------------------------------------------------------------
-echo "[6/12] link_sysroot_overlay non-destructive RO linking & P0-1 recursion isolation"
+echo "[6/13] link_sysroot_overlay non-destructive RO linking & P0-1 recursion isolation"
 SYS_MOCK="${TMP_ROOT}/mnt_sys"
 ROOT_MOCK="${TMP_ROOT}/mock_root"
 mkdir -p "${SYS_MOCK}"/{usr/bin,usr/libexec/bluetooth,usr/share/alsa,usr/share/udhcpc,usr/lib/arm-linux-gnueabihf,lib/arm-linux-gnueabihf,etc/ssl/certs}
@@ -607,7 +607,7 @@ fi
 # ---------------------------------------------------------------------------
 # 7. Real End-to-End settle-boot.sh + Real greenlight-boot Integration
 # ---------------------------------------------------------------------------
-echo "[7/12] Real greenlight-boot settle gating & atomic state reset"
+echo "[7/13] Real greenlight-boot settle gating & atomic state reset"
 BOOT_BIN="${CARGO_TARGET_DIR:-${REPO_DIR}/target}/debug/greenlight-boot"
 if [ ! -x "$BOOT_BIN" ]; then
     cargo build --manifest-path "${REPO_DIR}/Cargo.toml" -p greenlight-boot --quiet
@@ -790,7 +790,7 @@ fi
 # ---------------------------------------------------------------------------
 # 8. supervise.sh Crash-Restart, Log Rotation & Clean SIGTERM
 # ---------------------------------------------------------------------------
-echo "[8/12] supervise.sh crash-restart, bounded log rotation & SIGTERM"
+echo "[8/13] supervise.sh crash-restart, bounded log rotation & SIGTERM"
 SUP_RUN="${TMP_ROOT}/sup-run"
 SUP_LOG="${TMP_ROOT}/sup.log"
 CRASH_COUNT="${TMP_ROOT}/crash-count"
@@ -837,7 +837,7 @@ fi
 # ---------------------------------------------------------------------------
 # 9. Cold-Boot WL1285Q BD_ADDR Programming via Native `greenlight-boot bt-addr` (#47/#50)
 # ---------------------------------------------------------------------------
-echo "[9/12] sync_bt_public_addr native greenlight-boot bt-addr wiring (cold, warm, wlan0-1 fallback)"
+echo "[9/13] sync_bt_public_addr native greenlight-boot bt-addr wiring (cold, warm, wlan0-1 fallback)"
 
 if "$BOOT_BIN" --help 2>&1 | grep -Fq "greenlight-boot bt-addr"; then
     pass "#47/#50: real greenlight-boot supports native bt-addr subcommand"
@@ -894,7 +894,7 @@ fi
 # ---------------------------------------------------------------------------
 # 10. Carrier Hook Reversible Install / Fallback / Factory Uninstall (P1-2 & P1-3)
 # ---------------------------------------------------------------------------
-echo "[10/12] Carrier hook install, Pull-SD-to-Stock, noexec/fmask & byte-identical uninstall"
+echo "[10/13] Carrier hook install, Pull-SD-to-Stock, noexec/fmask & byte-identical uninstall"
 CMU_MOCK="${TMP_ROOT}/stock-cmu"
 mkdir -p "${CMU_MOCK}/jci/scripts"
 printf '#!/bin/sh\necho stock-stage1\nexit 0\n' > "${CMU_MOCK}/jci/scripts/stage_1.sh"
@@ -986,7 +986,7 @@ fi
 # ---------------------------------------------------------------------------
 # 11. Phase 2 Gate 2A Cold Direct-IBC DTS, CONFIG_KEXEC=y & /init Safety Net (#46)
 # ---------------------------------------------------------------------------
-echo "[11/12] Direct-IBC cold DTS/Kconfig, gpio106/DO_WDI safety net, CMUBOOT vault & Mesa shader cache (#46)"
+echo "[11/13] Direct-IBC cold DTS/Kconfig, gpio106/DO_WDI safety net, CMUBOOT vault & Mesa shader cache (#46)"
 DTS_FILE="${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts"
 KFRAG_FILE="${REPO_DIR}/board/mazda-gen1/kernel.fragment"
 
@@ -1110,7 +1110,7 @@ fi
 # ---------------------------------------------------------------------------
 # 12. Phase 2B Split-TOOB boot1 Restore, Crash-Loop Rescue & USB Escape Hatch (#52)
 # ---------------------------------------------------------------------------
-echo "[12/12] Phase 2B boot1 persistence restore, crash-loop auto-rescue & headless USB escape hatch (#52)"
+echo "[12/13] Phase 2B boot1 persistence restore, crash-loop auto-rescue & headless USB escape hatch (#52)"
 
 # 12a: restore_boot1_persistence rejects non-boot1 & symlinked devices fail-closed, accepts valid boot1 image
 B1_MOCK_P="${TMP_ROOT}/mock-boot1-persist"
@@ -1218,6 +1218,259 @@ if sh -c ". '${INIT_DIR}/lib-runtime.sh'; check_usb_dir_boot_stock '${TMP_ROOT}/
     fail "#52: check_usb_dir_boot_stock must no-op when stock image absent"
 else
     pass "#52: check_usb_dir_boot_stock no-ops cleanly when stock image absent (SD-only safe)"
+fi
+
+# ---------------------------------------------------------------------------
+# 13. Drive #2 Initramfs Camera+BT, Atomic PSK Race Fix, Unlabeled USB Settle & Opt-In Auto-Diag
+# ---------------------------------------------------------------------------
+echo "[13/13] Drive #2 camera+BT staging, atomic PSK race fix, unlabeled Live-CD USB & opt-in auto-diag"
+
+# 13a: Static wiring checks for in-tree greenlight_v4l2_cam.c, /init, and build-cmu-image.sh
+CAM_SRC="${REPO_DIR}/tools/greenlight-v4l2-cam/greenlight_v4l2_cam.c"
+if [ -f "$CAM_SRC" ] \
+    && grep -Fq 'SPDX-License-Identifier: GPL-3.0-or-later' "$CAM_SRC" \
+    && grep -Fq 'VIDIOC_S_FMT' "$CAM_SRC" \
+    && grep -Fq '0x474C5052u' "$CAM_SRC" \
+    && grep -Fq '/dev/shm/greenlight-camera.bgra' "$CAM_SRC"; then
+    pass "Drive #2: in-tree GPL-3.0 greenlight_v4l2_cam.c sets VIDIOC_S_FMT & publishes GLPR SHM"
+else
+    fail "Drive #2: greenlight_v4l2_cam.c missing required license, VIDIOC_S_FMT, or GLPR SHM contract"
+fi
+
+if grep -Fq 'i2cset -y -f 1 0x20 0x00 0x00' "${INIT_DIR}/init" \
+    && grep -Fq 'GL_BT_ALIAS="Mazda Greenlight"' "${INIT_DIR}/init" \
+    && grep -Fq 'ensure_atomic_wifi_psk /run/greenlight/wifi-psk' "${INIT_DIR}/init" \
+    && grep -Fq 'drive-diag.sh' "${INIT_DIR}/init" \
+    && ! grep -Fq '/usr/bin/v4l2-ctl' "${INIT_DIR}/init"; then
+    pass "Drive #2: /init configures ADV7180 AIN1 (0x00=0x00), GL_BT_ALIAS, atomic PSK, drive-diag.sh & drops v4l2-ctl"
+else
+    fail "Drive #2: /init missing required Drive #2 camera/BT/PSK/diag wiring or still calls v4l2-ctl"
+fi
+
+BUILD_SH="${REPO_DIR}/scripts/build-cmu-image.sh"
+if grep -Fq 'usr/bin/bluetoothctl' "$BUILD_SH" \
+    && grep -Fq 'usr/bin/media-ctl' "$BUILD_SH" \
+    && grep -Fq 'usr/bin/greenlight-v4l2-cam' "$BUILD_SH" \
+    && grep -Fq 'usr/bin/greenlight-persist' "$BUILD_SH" \
+    && grep -Fq 'etc/bluetooth/main.conf' "$BUILD_SH" \
+    && grep -Fq 'AutoEnable = true' "$BUILD_SH" \
+    && grep -Fq 'drive-diag.sh' "$BUILD_SH"; then
+    pass "Drive #2: build-cmu-image.sh stages bluetoothctl, main.conf (AutoEnable), media-ctl, greenlight-v4l2-cam, persist & drive-diag.sh"
+else
+    fail "Drive #2: build-cmu-image.sh missing required RAM initramfs staging or BlueZ main.conf"
+fi
+
+# 13b: P0-C race fix — concurrent ensure_atomic_wifi_psk callers observe the EXACT same PSK & 0600 mode
+PSK_DIR="${TMP_ROOT}/psk-race"
+PSK_FILE="${PSK_DIR}/wifi-psk"
+PSK_LOCK="${PSK_DIR}/wifi-psk.lock"
+PSK_EMPTY_DATA="${PSK_DIR}/empty-data"
+mkdir -p "$PSK_DIR" "$PSK_EMPTY_DATA"
+for idx in 1 2 3 4; do
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; ensure_atomic_wifi_psk '${PSK_FILE}' '${PSK_EMPTY_DATA}' '${PSK_LOCK}'" > "${PSK_DIR}/out-${idx}" &
+done
+wait
+PSK_DISK="$(cat "$PSK_FILE" 2>/dev/null || true)"
+PSK_MATCH_OK=1
+for idx in 1 2 3 4; do
+    got="$(cat "${PSK_DIR}/out-${idx}" 2>/dev/null || true)"
+    if [ -z "$PSK_DISK" ] || [ "$got" != "$PSK_DISK" ]; then
+        PSK_MATCH_OK=0
+    fi
+done
+if [ "$PSK_MATCH_OK" -eq 1 ] && [ ! -d "$PSK_LOCK" ] && ! ls "${PSK_FILE}".tmp.* >/dev/null 2>&1; then
+    pass "Drive #2 P0-C: 4 concurrent ensure_atomic_wifi_psk callers converged on identical CSPRNG PSK with clean lock/tmp"
+else
+    fail "Drive #2 P0-C: concurrent ensure_atomic_wifi_psk diverged or left stale lock/tmp"
+fi
+PSK_PERM="$(stat -f '%Lp' "$PSK_FILE" 2>/dev/null || stat -c '%a' "$PSK_FILE" 2>/dev/null || echo '')"
+assert_eq "$PSK_PERM" "600" "Drive #2 P0-C: ensure_atomic_wifi_psk writes wifi-psk with 0600 permissions"
+
+# 13c: Shared cmuboot-rw.lock mutual exclusion & dead-PID stale lock recovery
+RW_LOCK="${TMP_ROOT}/cmuboot-rw.lock"
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; acquire_cmuboot_rw_lock '${RW_LOCK}' 10 && sleep 1 && release_cmuboot_rw_lock '${RW_LOCK}'" &
+HOLDER_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -f "${RW_LOCK}/pid" ] && break
+    sleep 0.05
+done
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; acquire_cmuboot_rw_lock '${RW_LOCK}' 1" >/dev/null 2>&1; then
+    fail "Drive #2: acquire_cmuboot_rw_lock must block/fail while live holder holds lock"
+else
+    pass "Drive #2: acquire_cmuboot_rw_lock blocks concurrent contender while live holder holds lock"
+fi
+wait "$HOLDER_PID" || true
+if [ ! -d "$RW_LOCK" ]; then
+    pass "Drive #2: release_cmuboot_rw_lock cleaned up lock dir cleanly"
+else
+    fail "Drive #2: lock dir remained after holder exited"
+fi
+mkdir -p "$RW_LOCK"
+printf '999999\n' > "${RW_LOCK}/pid"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; acquire_cmuboot_rw_lock '${RW_LOCK}' 10 && release_cmuboot_rw_lock '${RW_LOCK}'"; then
+    pass "Drive #2: acquire_cmuboot_rw_lock reclaimed stale lock owned by dead PID 999999"
+else
+    fail "Drive #2: acquire_cmuboot_rw_lock failed to reclaim stale lock"
+fi
+
+# 13d: Unlabeled NO NAME single-FAT32 Live-CD USB discovery (Pass 1c) + negative-cached music USB
+D2_DEV="${TMP_ROOT}/d2-dev"
+D2_SEEN="${TMP_ROOT}/d2-probe.seen"
+D2_PROBE_LOG="${TMP_ROOT}/d2-probe.log"
+mkdir -p "$D2_DEV"
+python3 - "$D2_DEV" << 'PYEOF'
+import os, sys
+d = sys.argv[1]
+def make_fat32(path, label):
+    b = bytearray(1024)
+    b[82:87] = b"FAT32"
+    b[71:82] = label.encode("ascii").ljust(11, b" ")[:11]
+    b[510:512] = b"\x55\xaa"
+    with open(path, "wb") as f:
+        f.write(b)
+make_fat32(os.path.join(d, "sda1"), "NO NAME")
+make_fat32(os.path.join(d, "sdb1"), "MUSIC")
+PYEOF
+cat > "${TMP_ROOT}/mock-cmuboot-probe.sh" << EOF
+#!/bin/sh
+echo "\$1" >> "$D2_PROBE_LOG"
+case "\$1" in
+    */sda1) exit 0 ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "${TMP_ROOT}/mock-cmuboot-probe.sh"
+: > "$D2_SEEN"
+: > "$D2_PROBE_LOG"
+d2_res="$(GL_CMUBOOT_PROBE_CMD="${TMP_ROOT}/mock-cmuboot-probe.sh" sh -c ". '${INIT_DIR}/lib-runtime.sh'; discover_storage_partitions '${D2_DEV}' '${D2_SEEN}'; printf '%s|%s|%s\n' \"\$GL_BOOT_DEV\" \"\$GL_BOOT_DISK\" \"\$GL_USB_MEDIA_DEV\"")"
+assert_eq "$d2_res" "${D2_DEV}/sda1|sda|${D2_DEV}/sdb1" "Drive #2: Pass 1c discovers unlabeled NO NAME Live-CD USB as GL_BOOT_DEV & keeps MUSIC on GL_USB_MEDIA_DEV"
+
+# Negative cache: ordinary music-only stick (no cmu-boot.toml) is probed strictly ONCE across repeated polls
+D2_MUSIC_ONLY="${TMP_ROOT}/d2-music-only"
+D2_SEEN2="${TMP_ROOT}/d2-probe2.seen"
+D2_PROBE_LOG2="${TMP_ROOT}/d2-probe2.log"
+mkdir -p "$D2_MUSIC_ONLY"
+cp "${D2_DEV}/sdb1" "${D2_MUSIC_ONLY}/sdb1"
+cat > "${TMP_ROOT}/mock-cmuboot-probe-neg.sh" << EOF
+#!/bin/sh
+echo "\$1" >> "$D2_PROBE_LOG2"
+exit 1
+EOF
+chmod +x "${TMP_ROOT}/mock-cmuboot-probe-neg.sh"
+: > "$D2_SEEN2"
+: > "$D2_PROBE_LOG2"
+GL_CMUBOOT_PROBE_CMD="${TMP_ROOT}/mock-cmuboot-probe-neg.sh" sh -c ". '${INIT_DIR}/lib-runtime.sh'; discover_storage_partitions '${D2_MUSIC_ONLY}' '${D2_SEEN2}'; discover_storage_partitions '${D2_MUSIC_ONLY}' '${D2_SEEN2}'"
+probe_hits="$(wc -l < "$D2_PROBE_LOG2" | tr -d ' \t\r\n')"
+assert_eq "$probe_hits" "1" "Drive #2: non-boot FAT32 music stick is negatively cached and probed strictly once"
+
+# 13e: drive-diag.sh opt-in marker gating, Reverse-edge ADV7180 dumps & zero-secret snapshot
+DIAG_USB_NO="${TMP_ROOT}/diag-usb-nomarker"
+DIAG_USB_SYM="${TMP_ROOT}/diag-usb-symmarker"
+DIAG_USB_OK="${TMP_ROOT}/diag-usb-armed"
+DIAG_LOGS="${TMP_ROOT}/diag-src-logs"
+DIAG_SHM="${TMP_ROOT}/diag-camera.bgra"
+DIAG_LOCK="${TMP_ROOT}/diag-cmuboot.lock"
+mkdir -p "$DIAG_USB_NO" "$DIAG_USB_SYM" "$DIAG_USB_OK" "$DIAG_LOGS"
+: > "${TMP_ROOT}/decoy-diag-marker"
+ln -s "${TMP_ROOT}/decoy-diag-marker" "${DIAG_USB_SYM}/GREENLIGHT_DRIVE_DIAG"
+: > "${DIAG_USB_OK}/GREENLIGHT_DRIVE_DIAG"
+
+if GL_CMUBOOT_LOCK_DIR="$DIAG_LOCK" sh "${INIT_DIR}/drive-diag.sh" --dir "$DIAG_USB_NO" --once >/dev/null 2>&1 \
+    && [ ! -e "${DIAG_USB_NO}/greenlight-drive-logs" ]; then
+    pass "Drive #2: drive-diag.sh exits 0 with zero writes when GREENLIGHT_DRIVE_DIAG marker is absent"
+else
+    fail "Drive #2: drive-diag.sh failed or wrote logs without GREENLIGHT_DRIVE_DIAG marker"
+fi
+
+if GL_CMUBOOT_LOCK_DIR="$DIAG_LOCK" sh "${INIT_DIR}/drive-diag.sh" --dir "$DIAG_USB_SYM" --once >/dev/null 2>&1 \
+    && [ ! -e "${DIAG_USB_SYM}/greenlight-drive-logs" ]; then
+    pass "Drive #2: drive-diag.sh rejects symlinked GREENLIGHT_DRIVE_DIAG marker fail-closed"
+else
+    fail "Drive #2: drive-diag.sh followed symlinked GREENLIGHT_DRIVE_DIAG marker"
+fi
+
+# Populate mock logs + secret decoys + 64B GLPR camera SHM header (demand=0 initially)
+printf 'daemon boot ok\n' > "${DIAG_LOGS}/greenlightd.log"
+printf '{"dir":"rx","msg_id":"0x01b4","data":"00"}\n' > "${DIAG_LOGS}/greenlight-vip-frames.jsonl"
+printf 'V4L2_CAM_START: dev=/dev/video7\n' > "${DIAG_LOGS}/v4l2_cam.log"
+printf 'wpa_passphrase=SUPER_SECRET_PSK_DO_NOT_COPY\n' > "${DIAG_LOGS}/hostapd.conf"
+printf 'SUPER_SECRET_PSK_DO_NOT_COPY\n' > "${DIAG_LOGS}/wifi-psk"
+printf 'SUPER_SECRET_HOMEKIT_DO_NOT_COPY\n' > "${DIAG_LOGS}/homekit.bin"
+python3 -c 'import struct,sys; open(sys.argv[1],"wb").write(struct.pack("<8I8I", 0x474c5052, 1, 7, 800, 480, 300, 3, 0, 0,0,0,0,0,0,0,0))' "$DIAG_SHM"
+
+cat > "${TMP_ROOT}/mock-i2cdump.sh" << 'EOF'
+#!/bin/sh
+echo "     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f"
+echo "00: 00 c8 04 0c 57 00 02 7f 80 80 00 00 36 7c c0 00"
+echo "10: 0d 2c 00 6d 12 00 00 01 93 f1 00 00 00 40 00 00"
+EOF
+chmod +x "${TMP_ROOT}/mock-i2cdump.sh"
+
+DIAG_STAGE="${TMP_ROOT}/diag-stage"
+DIAG_ADV="${TMP_ROOT}/diag-adv.log"
+GL_CMUBOOT_LOCK_DIR="$DIAG_LOCK" \
+GL_DIAG_STAGE_DIR="$DIAG_STAGE" \
+GL_DIAG_ADV_LOG="$DIAG_ADV" \
+GL_DIAG_REVERSE_FILE="${TMP_ROOT}/no-rev-file" \
+GL_DIAG_GPIO43_FILE="${TMP_ROOT}/no-gpio43-file" \
+GL_DIAG_SHM_CAM="$DIAG_SHM" \
+GL_DIAG_LOG_SRC_DIR="$DIAG_LOGS" \
+GL_DIAG_I2CDUMP_CMD="${TMP_ROOT}/mock-i2cdump.sh" \
+GL_DIAG_POLL_US=50000 \
+GL_DIAG_FLUSH_TICKS=200 \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "$DIAG_USB_OK" >/dev/null 2>&1 &
+DIAG_PID=$!
+
+# Wait for initial startup flush
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -f "${DIAG_USB_OK}/greenlight-drive-logs/latest/adv7180-regs.txt" ] && break
+    sleep 0.1
+done
+# Flip SHM ProjectionHeader.reserved[0] (camera demand) 0 -> 1 (Reverse enter!)
+python3 -c 'import struct,sys; open(sys.argv[1],"wb").write(struct.pack("<8I8I", 0x474c5052, 1, 8, 800, 480, 300, 3, 1, 0,0,0,0,0,0,0,0))' "$DIAG_SHM"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+    grep -Fq '[reverse_settled]' "${DIAG_USB_OK}/greenlight-drive-logs/latest/adv7180-regs.txt" 2>/dev/null && break
+    sleep 0.1
+done
+# Flip SHM demand 1 -> 0 (Reverse exit!)
+python3 -c 'import struct,sys; open(sys.argv[1],"wb").write(struct.pack("<8I8I", 0x474c5052, 1, 9, 800, 480, 300, 3, 0, 0,0,0,0,0,0,0,0))' "$DIAG_SHM"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+    grep -Fq '[reverse_exit]' "${DIAG_USB_OK}/greenlight-drive-logs/latest/adv7180-regs.txt" 2>/dev/null && break
+    sleep 0.1
+done
+kill -TERM "$DIAG_PID" 2>/dev/null || true
+wait "$DIAG_PID" || true
+
+DIAG_OUT="${DIAG_USB_OK}/greenlight-drive-logs/latest"
+if [ -f "${DIAG_OUT}/dmesg.txt" ] \
+    && [ -f "${DIAG_OUT}/camera-pipe.txt" ] \
+    && [ -f "${DIAG_OUT}/bt-wifi-alsa.txt" ] \
+    && [ -f "${DIAG_OUT}/logs/greenlightd.log" ] \
+    && [ -f "${DIAG_OUT}/logs/greenlight-vip-frames.jsonl" ] \
+    && [ -f "${DIAG_OUT}/logs/v4l2_cam.log" ]; then
+    pass "Drive #2: drive-diag.sh writes complete snapshot (dmesg, camera-pipe, bt-wifi-alsa, service logs & VIP JSONL)"
+else
+    fail "Drive #2: drive-diag.sh missing expected snapshot output files in ${DIAG_OUT}"
+fi
+
+if grep -Fq '[startup]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && grep -Fq '[reverse_enter]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && grep -Fq '[reverse_settled]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && grep -Fq '[reverse_exit]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && grep -Fq '[shutdown]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && grep -Fq '00: 00 c8 04 0c 57' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null; then
+    pass "Drive #2: drive-diag.sh captures startup, reverse_enter, reverse_settled, reverse_exit & shutdown ADV7180 dumps via SHM demand edge"
+else
+    fail "Drive #2: drive-diag.sh missed ADV7180 Reverse transition snapshots: $(cat "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null || true)"
+fi
+
+if [ ! -e "${DIAG_OUT}/logs/hostapd.conf" ] \
+    && [ ! -e "${DIAG_OUT}/logs/wifi-psk" ] \
+    && [ ! -e "${DIAG_OUT}/logs/homekit.bin" ] \
+    && ! grep -rn 'SUPER_SECRET' "${DIAG_USB_OK}/greenlight-drive-logs" >/dev/null 2>&1; then
+    pass "Drive #2: drive-diag.sh strictly excludes hostapd.conf, wifi-psk & homekit.bin (zero secrets leaked)"
+else
+    fail "Drive #2: drive-diag.sh leaked secret file or credential content!"
 fi
 
 echo ""

@@ -224,6 +224,113 @@ read_wifi_psk() {
     return 1
 }
 
+# Atomically acquire a directory-based lock with PID tracking & stale-lock recovery.
+# Used to serialize all brief RW mounts of GL_BOOT_DEV (settle-boot.sh <-> drive-diag.sh)
+# and concurrent PSK initialization across init subshells.
+# Usage: acquire_cmuboot_rw_lock <lock_dir> [max_wait_ds]
+acquire_cmuboot_rw_lock() {
+    lk_dir="${1:-${GL_CMUBOOT_LOCK_DIR:-/run/greenlight/cmuboot-rw.lock}}"
+    lk_wait="${2:-50}"
+    case "$lk_wait" in
+        ''|*[!0-9]*) lk_wait=50 ;;
+    esac
+    mkdir -p "$(dirname "$lk_dir")" 2>/dev/null || true
+    lk_i=0
+    while [ "$lk_i" -lt "$lk_wait" ]; do
+        if mkdir "$lk_dir" 2>/dev/null; then
+            ( umask 077 && printf '%s\n' "$$" > "$lk_dir/pid" ) 2>/dev/null || true
+            return 0
+        fi
+        # Stale lock check: reclaim if recorded PID is gone (after >=1 tick so writer can write pid)
+        if [ "$lk_i" -ge 2 ] && [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
+            lk_pid=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
+            case "$lk_pid" in
+                ''|*[!0-9]*)
+                    rm -rf "$lk_dir" 2>/dev/null || true
+                    continue
+                    ;;
+                *)
+                    if ! kill -0 "$lk_pid" 2>/dev/null; then
+                        rm -rf "$lk_dir" 2>/dev/null || true
+                        continue
+                    fi
+                    ;;
+            esac
+        elif [ "$lk_i" -ge 15 ] && [ ! -f "$lk_dir/pid" ]; then
+            # Orphaned empty lock dir left by hard kill before pid file write
+            rm -rf "$lk_dir" 2>/dev/null || true
+            continue
+        fi
+        usleep 100000 2>/dev/null || sleep 1
+        lk_i=$((lk_i + 1))
+    done
+    return 1
+}
+
+# Release an acquired cmuboot RW lock directory (only if owned by current PID or pid missing).
+release_cmuboot_rw_lock() {
+    lk_dir="${1:-${GL_CMUBOOT_LOCK_DIR:-/run/greenlight/cmuboot-rw.lock}}"
+    [ -d "$lk_dir" ] || return 0
+    if [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
+        lk_pid=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
+        if [ -n "$lk_pid" ] && [ "$lk_pid" != "$$" ]; then
+            return 0
+        fi
+    fi
+    rm -rf "$lk_dir" 2>/dev/null || true
+    return 0
+}
+
+# Race-free single-writer WPA2-PSK initializer (P0-C fix):
+# Serializes concurrent hostapd / carplay-rx / persist callers via atomic lock + .tmp -> mv,
+# guaranteeing every consumer observes the exact same per-boot/per-car CSPRNG PSK!
+# Usage: ensure_atomic_wifi_psk [psk_file] [data_dir] [lock_dir]
+ensure_atomic_wifi_psk() {
+    ep_file="${1:-/run/greenlight/wifi-psk}"
+    ep_data="${2:-/mnt/data}"
+    ep_lock="${3:-/run/greenlight/wifi-psk.lock}"
+
+    if [ -f "$ep_file" ] && [ ! -L "$ep_file" ] && [ -r "$ep_file" ]; then
+        ep_cur=$(head -n 1 "$ep_file" 2>/dev/null | tr -d '\r\n')
+        if validate_wifi_psk "$ep_cur"; then
+            printf '%s\n' "$ep_cur"
+            return 0
+        fi
+    fi
+
+    ep_locked=0
+    if acquire_cmuboot_rw_lock "$ep_lock" 30; then
+        ep_locked=1
+    fi
+
+    # Re-check inside lock in case a concurrent caller just published the PSK
+    if [ -f "$ep_file" ] && [ ! -L "$ep_file" ] && [ -r "$ep_file" ]; then
+        ep_cur=$(head -n 1 "$ep_file" 2>/dev/null | tr -d '\r\n')
+        if validate_wifi_psk "$ep_cur"; then
+            [ "$ep_locked" -eq 1 ] && release_cmuboot_rw_lock "$ep_lock"
+            printf '%s\n' "$ep_cur"
+            return 0
+        fi
+    fi
+
+    ep_val=$(read_wifi_psk "$ep_data" || true)
+    if validate_wifi_psk "$ep_val"; then
+        ep_dir=$(dirname "$ep_file")
+        mkdir -p "$ep_dir" 2>/dev/null || true
+        ep_tmp="${ep_file}.tmp.$$"
+        rm -f "$ep_tmp" 2>/dev/null || true
+        if ( umask 077 && printf '%s\n' "$ep_val" > "$ep_tmp" ) 2>/dev/null; then
+            mv -f "$ep_tmp" "$ep_file" 2>/dev/null || rm -f "$ep_tmp" 2>/dev/null || true
+        fi
+        [ "$ep_locked" -eq 1 ] && release_cmuboot_rw_lock "$ep_lock"
+        printf '%s\n' "$ep_val"
+        return 0
+    fi
+
+    [ "$ep_locked" -eq 1 ] && release_cmuboot_rw_lock "$ep_lock"
+    return 1
+}
+
 # Discover the most recently paired iPhone Bluetooth MAC for Warm Fast-Connect (#3 / #41).
 # Sources (highest priority first):
 #   1. ${GL_RUN_DIR:-/run/greenlight}/last-bt-mac (pre-staged RAM vault from greenlight-boot)
@@ -511,12 +618,39 @@ read_fat_label() {
     return 1
 }
 
-# Discover Greenlight SD card partitions (CMUBOOT, GL_SYS_A, GL_SYS_B, GL_DATA) AND any separate
+# Strictly read-only probe checking whether a FAT16/FAT32 removable partition holds a
+# valid Greenlight Live-CD / CMUBOOT root (regular non-symlink cmu-boot.toml AND greenlight-boot).
+# Overridable via GL_CMUBOOT_PROBE_CMD in offline unit tests (never mounts when non-block mock).
+probe_fat_has_cmuboot() {
+    pf_dev="$1"
+    pf_mnt="${2:-/tmp/cmuboot-probe}"
+
+    if [ -n "${GL_CMUBOOT_PROBE_CMD:-}" ]; then
+        "$GL_CMUBOOT_PROBE_CMD" "$pf_dev"
+        return $?
+    fi
+
+    [ -b "$pf_dev" ] || return 1
+    mkdir -p "$pf_mnt" 2>/dev/null || return 1
+    if ! mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$pf_dev" "$pf_mnt" 2>/dev/null; then
+        return 1
+    fi
+    pf_ok=1
+    if [ -f "$pf_mnt/cmu-boot.toml" ] && [ ! -L "$pf_mnt/cmu-boot.toml" ] \
+        && [ -f "$pf_mnt/greenlight-boot" ] && [ ! -L "$pf_mnt/greenlight-boot" ]; then
+        pf_ok=0
+    fi
+    umount "$pf_mnt" 2>/dev/null || umount -l "$pf_mnt" 2>/dev/null || true
+    return "$pf_ok"
+}
+
+# Discover Greenlight SD/USB boot partitions (CMUBOOT, GL_SYS_A, GL_SYS_B, GL_DATA) AND any separate
 # removable USB media partition (strictly excluding GL_BOOT_DISK so CMUBOOT never collides with /mnt/usb,
 # and strictly scanning USB /dev/sd* so internal eMMC /dev/mmcblk* is NEVER touched).
-# Usage: discover_storage_partitions [/dev]
+# Usage: discover_storage_partitions [/dev] [probe_seen_file]
 discover_storage_partitions() {
     dev_dir="${1:-/dev}"
+    probe_seen="${2:-}"
     GL_BOOT_DEV=""
     GL_BOOT_DISK=""
     GL_SYS_A_DEV=""
@@ -571,6 +705,39 @@ discover_storage_partitions() {
         if [ -e "$p1" ] && read_fat_label "$p1" >/dev/null 2>&1; then
             GL_BOOT_DEV="$p1"
         fi
+    fi
+
+    # Pass 1c (Drive #2 unlabeled Live-CD USB fix): When GL_BOOT_DEV is STILL empty (single FAT16/FAT32
+    # Live-CD stick labeled "NO NAME" with no GL_SYS_A/B/DATA), probe removable /dev/sd* FAT partitions
+    # strictly RO once (with optional negative-cache seen file so music sticks are never re-mounted)
+    # looking for regular non-symlink cmu-boot.toml + greenlight-boot at root!
+    if [ -z "$GL_BOOT_DEV" ]; then
+        for dev in "$dev_dir"/sd[a-z][0-9]* "$dev_dir"/sd[a-z]; do
+            [ -e "$dev" ] || continue
+            base=$(basename "$dev")
+            case "$base" in
+                sd[a-z])
+                    [ -e "${dev}1" ] && continue
+                    ;;
+                sd[a-z][0-9]*)
+                    ;;
+                *)
+                    continue
+                    ;;
+            esac
+            disk=$(disk_name_of_part "$dev") || continue
+            read_fat_label "$dev" >/dev/null 2>&1 || continue
+            if [ -n "$probe_seen" ] && [ -f "$probe_seen" ] && grep -Fxq "$dev" "$probe_seen" 2>/dev/null; then
+                continue
+            fi
+            if probe_fat_has_cmuboot "$dev" "${GL_CMUBOOT_PROBE_MNT:-/tmp/cmuboot-probe}"; then
+                GL_BOOT_DEV="$dev"
+                GL_BOOT_DISK="$disk"
+                break
+            elif [ -n "$probe_seen" ]; then
+                printf '%s\n' "$dev" >> "$probe_seen" 2>/dev/null || true
+            fi
+        done
     fi
 
     # Pass 2: Pick first non-boot removable USB media partition (NEVER on GL_BOOT_DISK!).

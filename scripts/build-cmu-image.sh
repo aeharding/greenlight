@@ -366,7 +366,9 @@ A2_ELF_PYEOF
     "board/mazda-gen1/init/init" \
     "board/mazda-gen1/init/lib-runtime.sh" \
     "board/mazda-gen1/init/supervise.sh" \
-    "board/mazda-gen1/init/settle-boot.sh"; do
+    "board/mazda-gen1/init/settle-boot.sh" \
+    "board/mazda-gen1/init/drive-diag.sh" \
+    "tools/greenlight-v4l2-cam/greenlight_v4l2_cam.c"; do
     if [ -f "$REPO_DIR/$rel" ]; then
       report_ok "board: $rel"
     else
@@ -630,7 +632,11 @@ else
     -o /preview/greenlight-vpu \
     -lpthread
 fi
-ls -lh /preview/greenlightd-live /preview/glctl /preview/greenlight-persist /preview/greenlight-boot /preview/greenlight-vpu /preview/greenlight-recorder /preview/greenlight-replay
+arm-linux-gnueabihf-gcc -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+  -ffunction-sections -fdata-sections -Wl,--gc-sections -Wall -Wextra \
+  tools/greenlight-v4l2-cam/greenlight_v4l2_cam.c \
+  -o /preview/greenlight-v4l2-cam
+ls -lh /preview/greenlightd-live /preview/glctl /preview/greenlight-persist /preview/greenlight-boot /preview/greenlight-vpu /preview/greenlight-v4l2-cam /preview/greenlight-recorder /preview/greenlight-replay
 '
 
 KEXEC_MOUNT_DIR="$REPO_DIR/board/mazda-gen1/kexec"
@@ -1216,15 +1222,19 @@ if [ -f /preview/greenlight-boot ]; then
   chmod 755 "$STAGE/bin/greenlight-boot"
 fi
 
-# Stage lean T=0 RAM-resident radio, Bluetooth, VPU, Audio & optional CarPlay receiver into initramfs (#41/#50)
-# Non-T=0 tools (greenlight-persist, greenlight-recorder, bluetoothctl, btmgmt, glctl) stay in GL_SYS_A rootfs-a.
+# Stage lean T=0 RAM-resident radio, Bluetooth, VPU, Camera, Persist, Audio & optional CarPlay receiver into initramfs (#41/#50/Drive #2)
+# Works identically across BOTH Live-CD USB (single FAT32, no GL_SYS_A) AND Phase 2B Zero-SD Split-TOOB!
 for ram_bin in \
   usr/sbin/hostapd \
   usr/bin/dbus-daemon \
   usr/libexec/bluetooth/bluetoothd \
+  usr/bin/bluetoothctl \
   usr/bin/amixer \
   usr/bin/aplay \
-  usr/bin/greenlight-vpu; do
+  usr/bin/greenlight-vpu \
+  usr/bin/greenlight-v4l2-cam \
+  usr/bin/media-ctl \
+  usr/bin/greenlight-persist; do
   if [ ! -f "$OVL/$ram_bin" ]; then
     echo "ERROR: Fast-boot RAM-resident initramfs missing required binary $ram_bin in overlay!" >&2
     exit 1
@@ -1248,14 +1258,43 @@ if [ -f "$OVL/usr/bin/greenlight-carplay-rx" ]; then
   cp -f "$OVL/usr/bin/greenlight-carplay-rx" "$STAGE/usr/bin/greenlight-carplay-rx"
   chmod 755 "$STAGE/usr/bin/greenlight-carplay-rx"
 fi
-# In Zero-SD Phase 2B Fast-Boot mode (no GL_SYS_A SD partition), embed greenlight-persist & static musl option-a2-ffx00 in type=1 initrd!
-if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
-  if [ ! -f "$OVL/usr/bin/greenlight-persist" ]; then
-    echo "ERROR: --fastboot-emmc-boot1 requires /usr/bin/greenlight-persist in type=1 initrd!" >&2
+# BlueZ AutoEnable + automotive BR/EDR profile config (without main.conf, BlueZ 5.66 boots Powered=false!)
+mkdir -p "$STAGE/etc/bluetooth"
+cat > "$STAGE/etc/bluetooth/main.conf" << "BTEOF"
+[General]
+Name = Mazda Greenlight
+Class = 0x200408
+ControllerMode = bredr
+DiscoverableTimeout = 120
+PairableTimeout = 0
+FastConnectable = true
+JustWorksRepairing = always
+
+[Policy]
+AutoEnable = true
+BTEOF
+chmod 644 "$STAGE/etc/bluetooth/main.conf"
+
+# Fail-closed diagnostic & hardware tool gate (verifies i2c/audio/wifi/camera/BT/persist presence in STAGE)
+for req_applet in \
+  bin/i2cset \
+  bin/i2cget \
+  bin/i2cdump \
+  usr/bin/amixer \
+  usr/bin/aplay \
+  usr/bin/iw \
+  usr/bin/media-ctl \
+  usr/bin/bluetoothctl \
+  usr/bin/greenlight-v4l2-cam \
+  usr/bin/greenlight-persist \
+  etc/bluetooth/main.conf; do
+  if [ ! -e "$STAGE/$req_applet" ]; then
+    echo "ERROR: RAM initramfs STAGE missing required tool/config: $req_applet" >&2
     exit 1
   fi
-  cp -f "$OVL/usr/bin/greenlight-persist" "$STAGE/usr/bin/greenlight-persist"
-  chmod 755 "$STAGE/usr/bin/greenlight-persist"
+done
+# In Zero-SD Phase 2B Fast-Boot mode (no GL_SYS_A SD partition), also embed static musl option-a2-ffx00 in type=1 initrd!
+if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
   if [ ! -f /preview/option-a2-ffx00 ] || [ -L /preview/option-a2-ffx00 ]; then
     echo "ERROR: --fastboot-emmc-boot1 requires static ARMv7 musl /preview/option-a2-ffx00 (pass --option-a2-bin <MUSL_BIN>)!" >&2
     exit 1
@@ -1531,7 +1570,8 @@ if missing_libs:
 if missing_vers:
     raise SystemExit("ERROR: Unresolved ELF VERNEED symbol versions in single-stage initramfs: " + " ".join(sorted(set(missing_vers))))
 if os.environ.get("INCLUDE_SLIM_RADIO", "1") == "1":
-    forbidden_slim = ("libsystemd", "libgcrypt", "libgpg-error", "libzstd", "liblz4", "libdw", "libelf", "libnl-route", "libreadline", "libtinfo")
+    # Note: libreadline + libtinfo are explicitly required by RAM-resident bluetoothctl.
+    forbidden_slim = ("libsystemd", "libgcrypt", "libgpg-error", "libzstd", "liblz4", "libdw", "libelf", "libnl-route")
     leaked = [
         os.path.basename(e) for e in elfs
         if any(os.path.basename(e).startswith(pfx) for pfx in forbidden_slim)
@@ -1594,7 +1634,7 @@ touch "$STAGE/var/lib/misc/udhcpd.leases"
 # Install modular offline /init and runtime supervision/settle/fast-connect helpers
 cp -f /gl/board/mazda-gen1/init/init "$STAGE/init"
 chmod 755 "$STAGE/init"
-for helper in lib-runtime.sh supervise.sh settle-boot.sh; do
+for helper in lib-runtime.sh supervise.sh settle-boot.sh drive-diag.sh; do
   cp -f "/gl/board/mazda-gen1/init/$helper" "$STAGE/etc/greenlight/init/$helper"
   chmod 755 "$STAGE/etc/greenlight/init/$helper"
 done

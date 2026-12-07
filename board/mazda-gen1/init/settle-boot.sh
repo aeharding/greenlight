@@ -176,9 +176,10 @@ if [ "$DIR_MODE" -eq 1 ]; then
     exit "$rc"
 fi
 
-# 3. Real CMU mode: discover CMUBOOT if not passed, mount briefly RW, settle, sync, remount RO & unmount
+# 3. Real CMU mode: discover CMUBOOT if not passed, serialize RW mount via shared cmuboot-rw.lock,
+#    settle, sync, remount RO & unmount cleanly.
 if [ -z "$BOOT_DEV" ]; then
-    discover_storage_partitions "${GL_DEV_DIR:-/dev}"
+    discover_storage_partitions "${GL_DEV_DIR:-/dev}" "${GL_CMUBOOT_PROBE_SEEN:-/tmp/cmuboot-probe.seen}"
     BOOT_DEV="$GL_BOOT_DEV"
 fi
 
@@ -187,6 +188,8 @@ if [ -z "$BOOT_DEV" ] || [ ! -b "$BOOT_DEV" ]; then
     exit 1
 fi
 
+CMUBOOT_RW_LOCK="${GL_CMUBOOT_LOCK_DIR:-/run/greenlight/cmuboot-rw.lock}"
+LOCK_HELD=0
 MOUNTED_BY_US=0
 cleanup_cmuboot() {
     if [ "$MOUNTED_BY_US" -eq 1 ]; then
@@ -195,8 +198,18 @@ cleanup_cmuboot() {
         umount "$MNT_DIR" 2>/dev/null || true
         MOUNTED_BY_US=0
     fi
+    if [ "$LOCK_HELD" -eq 1 ]; then
+        release_cmuboot_rw_lock "$CMUBOOT_RW_LOCK"
+        LOCK_HELD=0
+    fi
 }
 trap cleanup_cmuboot EXIT TERM INT HUP
+
+if ! acquire_cmuboot_rw_lock "$CMUBOOT_RW_LOCK" 100; then
+    echo "BOOT_SETTLE_FAIL: timed out waiting for shared cmuboot RW lock ($CMUBOOT_RW_LOCK)" >&2
+    exit 15
+fi
+LOCK_HELD=1
 
 mkdir -p "$MNT_DIR" 2>/dev/null || true
 if ! mount -t vfat -o rw,noatime,sync,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then

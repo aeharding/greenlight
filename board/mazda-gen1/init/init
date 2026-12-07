@@ -106,39 +106,31 @@ launch_alsa_and_camera() {
         /usr/bin/media-ctl -V "'adv7180 1-0020':0[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
         /usr/bin/media-ctl -V "'ipu2_csi1_mux':2[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
         /usr/bin/media-ctl -V "'ipu2_csi1':2[fmt:UYVY8_2X8/720x480 field:interlaced]" >/dev/null 2>&1 || true
-        /usr/bin/v4l2-ctl -d /dev/video7 --set-fmt-video=width=720,height=480,pixelformat=UYVY,field=interlaced >/dev/null 2>&1 || true
+        # Binary-verified Mazda Gen-1 ADV7180 CVBS AIN1 (0x00=0x00) + BT.656-3 IPU2_CSI1 sequence
+        i2cset -y -f 1 0x20 0x00 0x00 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x0f 0x04 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x03 0x0c >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
+        {
+            echo "=== CAMERA_INIT: media-ctl -p ==="
+            /usr/bin/media-ctl -p 2>&1 || true
+            echo "=== CAMERA_INIT: i2cdump -y -f 1 0x20 b ==="
+            i2cdump -y -f 1 0x20 b 2>&1 || true
+        } >> /tmp/v4l2_cam.log 2>&1
         "$INIT_DIR/supervise.sh" greenlight-v4l2-cam /tmp/v4l2_cam.log 131072 -- /usr/bin/greenlight-v4l2-cam /dev/video7 &
         usleep 450000
+        i2cset -y -f 1 0x20 0x00 0x00 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
     fi
 }
 
-# Resolve and persist shared CarPlay Wi-Fi WPA2-PSK once (identical across hostapd & carplay-rx).
+# Resolve and persist shared CarPlay Wi-Fi WPA2-PSK atomically ONCE (zero hostapd <-> carplay-rx race!).
 ensure_shared_wifi_psk() {
-    if [ -f /run/greenlight/wifi-psk ] && [ ! -L /run/greenlight/wifi-psk ] && [ -r /run/greenlight/wifi-psk ]; then
-        psk=$(head -n 1 /run/greenlight/wifi-psk 2>/dev/null | tr -d '\r\n')
-        if validate_wifi_psk "$psk"; then
-            printf '%s\n' "$psk"
-            return 0
-        fi
-    fi
-    psk=$(read_wifi_psk /mnt/data || true)
-    if validate_wifi_psk "$psk"; then
-        (
-            umask 077
-            printf '%s\n' "$psk" > /run/greenlight/wifi-psk
-        ) 2>/dev/null || true
-        printf '%s\n' "$psk"
-        return 0
-    fi
-    return 1
+    ensure_atomic_wifi_psk /run/greenlight/wifi-psk /mnt/data /run/greenlight/wifi-psk.lock
 }
 
 # Idempotent CarPlay receiver launch (exact env contract, single-owner hci0, zero PID_CAM/VPU wait).
@@ -192,7 +184,7 @@ launch_carplay_rx() {
         else
             export RUST_LOG=error
         fi
-        "$INIT_DIR/supervise.sh" greenlight-carplay-rx /tmp/carplay-rx.log 524288 -- /usr/bin/greenlight-carplay-rx &
+        GL_BT_ALIAS="Mazda Greenlight" "$INIT_DIR/supervise.sh" greenlight-carplay-rx /tmp/carplay-rx.log 524288 -- /usr/bin/greenlight-carplay-rx &
     )
     boot_stage "carplay_rx_spawned"
     return 0
@@ -478,10 +470,12 @@ HEOF
     #     /mnt/usb or cutting short SD discovery for normal USB music sticks).
     sd_ready=0
     usb_escape_seen=/tmp/usb-escape.seen
+    cmuboot_probe_seen=/tmp/cmuboot-probe.seen
     : > "$usb_escape_seen" 2>/dev/null || true
+    : > "$cmuboot_probe_seen" 2>/dev/null || true
     i=0
     while [ "$i" -lt 100 ]; do
-        discover_storage_partitions /dev
+        discover_storage_partitions /dev "$cmuboot_probe_seen"
         if [ -f /lib/stock/ffx00-stock.bin ] && [ ! -L /lib/stock/ffx00-stock.bin ]; then
             scan_usb_boot_stock_escape /dev /tmp/usb-escape /lib/stock/ffx00-stock.bin /bin/greenlight-boot "$usb_escape_seen" || true
         fi
@@ -624,6 +618,8 @@ HEOF
             break
         fi
     done
+    # Guarantee /run/greenlight/wifi-psk exists atomically BEFORE unblocking wireless bring-up (P0-C fix!)
+    ensure_shared_wifi_psk >/dev/null 2>&1 || true
     # Always signal persist-ready so non-vault wireless bring-up unblocks immediately!
     : > /run/greenlight/persist-ready 2>/dev/null || true
 
@@ -677,6 +673,12 @@ HEOF
 
     # 5f. Automatic healthy-boot settle (runs async; waits for DRM+VIP+WDI healthy before brief CMUBOOT RW settle)
     "$INIT_DIR/settle-boot.sh" "$GL_BOOT_DEV" >/tmp/boot-settle.log 2>&1 &
+
+    # 5f-2. Opt-in Single-USB Auto-Diag Collector (strictly armed ONLY when GL_BOOT_DEV has regular
+    #       0-byte GREENLIGHT_DRIVE_DIAG marker; zero writes on normal Phase 2B / production drives!)
+    if [ -n "$GL_BOOT_DEV" ] && [ -x "$INIT_DIR/drive-diag.sh" ]; then
+        "$INIT_DIR/drive-diag.sh" "$GL_BOOT_DEV" >/tmp/drive-diag.log 2>&1 &
+    fi
 
     # 5g. Start secondary/fallback services not already started at T=0 (idempotent locks)
     launch_vpu_and_recorder
