@@ -26,8 +26,14 @@ impl KodoEngine {
             return;
         }
 
+        // Step-3 pure-obsidian lifecycle op blocks navigation (only 0 ms Reverse preempts, #55)
+        if self.is_lifecycle_op_blocking_input() {
+            return;
+        }
+
         // Reusable Zero-Box Confirmation Overlay captures Commander Rotate smoothly (Cancel <-> Action)
         if self.confirm.is_some() {
+            self.abort_uninstall_hold(false);
             self.confirm_focus_right = delta > 0;
             return;
         }
@@ -144,6 +150,11 @@ impl KodoEngine {
         self.ripple_energy = 1.0;
 
         if self.screen == Screen::Reverse {
+            return;
+        }
+
+        if self.is_lifecycle_op_blocking_input() {
+            self.try_dismiss_lifecycle_failure();
             return;
         }
 
@@ -296,6 +307,10 @@ impl KodoEngine {
             }
             return;
         }
+        if self.is_lifecycle_op_blocking_input() {
+            self.try_dismiss_lifecycle_failure();
+            return;
+        }
         if self.confirm.is_some() {
             self.cancel_confirm();
             return;
@@ -354,6 +369,9 @@ impl KodoEngine {
                     }
                     return;
                 }
+                if self.is_lifecycle_op_blocking_input() {
+                    return;
+                }
                 if self.confirm.is_some() {
                     self.cancel_confirm();
                     return;
@@ -391,6 +409,9 @@ impl KodoEngine {
                 if self.screen == Screen::Reverse && self.hw_reverse_engaged {
                     return;
                 }
+                if self.is_lifecycle_op_blocking_input() {
+                    return;
+                }
                 if self.confirm.is_some() {
                     self.cancel_confirm();
                 }
@@ -422,6 +443,9 @@ impl KodoEngine {
                     self.set_awake(true);
                 }
                 if self.screen == Screen::Reverse && self.hw_reverse_engaged {
+                    return;
+                }
+                if self.is_lifecycle_op_blocking_input() {
                     return;
                 }
                 if self.confirm.is_some() {
@@ -458,7 +482,11 @@ impl KodoEngine {
                     self.set_awake(true);
                     return;
                 }
+                if self.screen != Screen::Reverse && self.is_lifecycle_op_blocking_input() {
+                    return;
+                }
                 if self.confirm.is_some() && self.screen != Screen::Reverse {
+                    self.abort_uninstall_hold(false);
                     self.confirm_focus_right = true;
                     return;
                 }
@@ -480,7 +508,11 @@ impl KodoEngine {
                     self.set_awake(true);
                     return;
                 }
+                if self.screen != Screen::Reverse && self.is_lifecycle_op_blocking_input() {
+                    return;
+                }
                 if self.confirm.is_some() && self.screen != Screen::Reverse {
+                    self.abort_uninstall_hold(false);
                     self.confirm_focus_right = false;
                     return;
                 }
@@ -502,7 +534,11 @@ impl KodoEngine {
                     self.set_awake(true);
                     return;
                 }
+                if self.screen != Screen::Reverse && self.is_lifecycle_op_blocking_input() {
+                    return;
+                }
                 if self.confirm.is_some() && self.screen != Screen::Reverse {
+                    self.abort_uninstall_hold(false);
                     self.confirm_focus_right = false;
                     return;
                 }
@@ -519,7 +555,11 @@ impl KodoEngine {
                     self.set_awake(true);
                     return;
                 }
+                if self.screen != Screen::Reverse && self.is_lifecycle_op_blocking_input() {
+                    return;
+                }
                 if self.confirm.is_some() && self.screen != Screen::Reverse {
+                    self.abort_uninstall_hold(false);
                     self.confirm_focus_right = true;
                     return;
                 }

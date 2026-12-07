@@ -75,8 +75,19 @@ impl KodoRenderer {
                 f.cp_wave,
                 0.62 * maps_vis * day_boost,
             );
+            let (empty_title, empty_sub) = if f.lifecycle.sd_card_present {
+                (
+                    "No Offline Map Installed",
+                    "Copy a .glmap region pack to the maps folder",
+                )
+            } else {
+                (
+                    "Insert SD Card for Offline Maps",
+                    "Optional — CarPlay Maps works anytime · SD slot free",
+                )
+            };
             self.text.push_text(
-                "No Offline Map Installed",
+                empty_title,
                 400.0,
                 196.0,
                 FontWeight::Medium,
@@ -85,7 +96,7 @@ impl KodoRenderer {
                 [1.0, 1.0, 1.0, alpha],
             );
             self.text.push_text(
-                "Copy a .glmap region pack to GL_DATA/maps",
+                empty_sub,
                 400.0,
                 326.0,
                 FontWeight::Regular,

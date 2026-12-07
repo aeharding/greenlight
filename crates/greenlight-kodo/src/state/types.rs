@@ -19,6 +19,12 @@ pub const PAIRING_WINDOW_SECS: f32 = 120.0;
 pub const MAX_PAIRED_DEVICES_UI: usize = 8;
 /// Seconds before disconnected Home Stop 0 transitions `"Connecting…"` -> `"Waiting for iPhone"`.
 pub const STANDBY_RECONNECT_HINT_SECS: f32 = 15.0;
+/// Continuous Commander push-hold or touch-hold duration for 4-layer Uninstall confirmation (#55).
+pub const UNINSTALL_HOLD_SECS: f32 = 2.0;
+/// Smooth decay duration (~180 ms) when releasing Hold-to-Uninstall early (#55).
+pub const UNINSTALL_HOLD_DECAY_SECS: f32 = 0.18;
+/// Quiet first-boot removable-USB bottom notice copy (#55).
+pub const FIRST_BOOT_USB_NOTICE: &str = "Greenlight ready — you can remove the USB drive";
 
 pub const MAP_ZOOM_MIN: f32 = 11.0;
 pub const MAP_ZOOM_MAX: f32 = 17.0;
@@ -175,7 +181,189 @@ pub enum UsbDriveState {
     Ready,
 }
 
-/// Reusable Zero-Box Focus Confirmation Overlay mode (#28 & #29).
+/// Persistent storage backing reported in `Settings -> System -> Storage` (#54, #55).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageMode {
+    /// Zero-SD atomic A/B persistence on internal `mmcblk0boot1`.
+    InternalPersistent,
+    /// Optional SD card `GL_DATA` mounted.
+    SdCardGlData,
+    /// Volatile RAM-only fallback (bench/sim/unmounted).
+    RamOnly,
+}
+
+impl StorageMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InternalPersistent => "Internal · Persistent",
+            Self::SdCardGlData => "SD Card · GL_DATA",
+            Self::RamOnly => "Temporary · RAM Only",
+        }
+    }
+}
+
+/// Classification of a verified Ed25519 Greenlight USB Key (#54, #55).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbKeyKind {
+    /// Verified newer version available -> `"Update Greenlight"` / `"vX.Y · USB ›"`.
+    Update,
+    /// Verified same/reinstall package -> `"Reinstall from USB"`.
+    Reinstall,
+}
+
+/// Zero-allocation verified Ed25519 USB Key descriptor (unsigned audio sticks remain `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedUsbKeyUi {
+    pub kind: UsbKeyKind,
+    pub version: StackStr<16>,
+    /// True only when the USB Key was freshly inserted after boot (never auto-pops on Boot #1).
+    pub inserted_after_boot: bool,
+}
+
+impl VerifiedUsbKeyUi {
+    pub fn new(kind: UsbKeyKind, version: &str, inserted_after_boot: bool) -> Self {
+        Self {
+            kind,
+            version: StackStr::from_str_trunc(version),
+            inserted_after_boot,
+        }
+    }
+}
+
+/// Fail-closed vehicle safety interlock block reason shared with Track 3 (#54, #55).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterlockBlockReason {
+    ReverseEngaged,
+    VehicleMoving,
+    NotParked,
+    VipTelemetryStale,
+    AccOff,
+    LowBattery,
+    BackupUnverified,
+    Busy,
+}
+
+impl InterlockBlockReason {
+    /// Short right-aligned disabled row badge in `Settings -> System` (`0.46` alpha, no chevron).
+    pub const fn row_badge(self) -> &'static str {
+        match self {
+            Self::ReverseEngaged
+            | Self::VehicleMoving
+            | Self::NotParked
+            | Self::VipTelemetryStale => "Park Required",
+            Self::AccOff => "Ignition Required",
+            Self::LowBattery => "Low Battery",
+            Self::BackupUnverified => "Backup Missing",
+            Self::Busy => "Busy",
+        }
+    }
+
+    /// Concise 3.0 s bottom notice when driver taps a blocked row.
+    pub const fn notice_text(self, op: LifecycleOpKind) -> &'static str {
+        match self {
+            Self::ReverseEngaged
+            | Self::VehicleMoving
+            | Self::NotParked
+            | Self::VipTelemetryStale => match op {
+                LifecycleOpKind::UsbUpdate => "Shift to Park to Update",
+                LifecycleOpKind::RebootToStock => "Shift to Park to Reboot",
+                LifecycleOpKind::Uninstall => "Shift to Park to Uninstall",
+            },
+            Self::AccOff => "Turn ignition ON to continue",
+            Self::LowBattery => "Start engine to continue",
+            Self::BackupUnverified => "Use USB Installer",
+            Self::Busy => "Operation already in progress",
+        }
+    }
+
+    /// Concise Step-3 fail-closed cancel screen subtitle.
+    pub const fn failed_subtext(self) -> &'static str {
+        match self {
+            Self::ReverseEngaged | Self::VehicleMoving | Self::NotParked => {
+                "Safety check tripped · Try again when parked"
+            }
+            Self::VipTelemetryStale => "Vehicle status unavailable · Try again when parked",
+            Self::AccOff => "Ignition turned off · Try again with ignition on",
+            Self::LowBattery => "Battery below 11.8 V · Start engine to continue",
+            Self::BackupUnverified => "Factory backup missing · Use USB Installer",
+            Self::Busy => "Another system operation is active · Try again shortly",
+        }
+    }
+}
+
+/// System lifecycle operation using the pure-obsidian Step-3 progress/complete/failed screen (#55).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleOpKind {
+    RebootToStock,
+    Uninstall,
+    UsbUpdate,
+}
+
+/// Unified Step-3 pure-obsidian lifecycle operation state shared with Track 3 (#54, #55).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LifecycleOpState {
+    #[default]
+    Idle,
+    InProgress {
+        op: LifecycleOpKind,
+        progress_pct: Option<u8>,
+    },
+    Complete {
+        op: LifecycleOpKind,
+    },
+    Failed {
+        op: LifecycleOpKind,
+        reason: Option<InterlockBlockReason>,
+        detail: StackStr<64>,
+    },
+}
+
+/// Complete zero-allocation `Copy` Zero-SD dual-boot, uninstall & USB Key state snapshot (#54, #55).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemLifecycleUiState {
+    pub storage_mode: StorageMode,
+    /// True when an optional SD card is present in the Mazda CMU SD slot.
+    pub sd_card_present: bool,
+    /// True on internal Zero-SD Direct-IBC installs (hides `Uninstall Greenlight` on SD-only boots).
+    pub direct_ibc_installed: bool,
+    /// True on first boot after USB install while installer USB stick remains plugged in.
+    pub first_boot_usb_notice: bool,
+    /// True when vehicle is safely parked (fail-closed false when moving or VIP telemetry stale).
+    pub vehicle_parked: bool,
+    /// Vehicle speed in tenths of km/h (`0` = stationary).
+    pub speed_kph_x10: u16,
+    /// Highest-priority active vehicle safety interlock block, if any.
+    pub interlock_block: Option<InterlockBlockReason>,
+    /// Present strictly for verified Ed25519 Greenlight USB Keys (`None` for audio/unsigned USB).
+    pub usb_key: Option<VerifiedUsbKeyUi>,
+    /// Step-3 pure-obsidian progress, completion, or fail-closed cancel screen state.
+    pub op_state: LifecycleOpState,
+}
+
+impl Default for SystemLifecycleUiState {
+    fn default() -> Self {
+        Self {
+            storage_mode: StorageMode::RamOnly,
+            sd_card_present: true,
+            direct_ibc_installed: false,
+            first_boot_usb_notice: false,
+            vehicle_parked: true,
+            speed_kph_x10: 0,
+            interlock_block: None,
+            usb_key: None,
+            op_state: LifecycleOpState::Idle,
+        }
+    }
+}
+
+impl SystemLifecycleUiState {
+    /// True when vehicle is moving or not parked (silences passive USB Key prompts & gates actions).
+    pub const fn is_moving_or_unparked(&self) -> bool {
+        !self.vehicle_parked || self.speed_kph_x10 > 0
+    }
+}
+
+/// Reusable Zero-Box Focus Confirmation Overlay mode (#28, #29, #55).
 /// Always preempted unconditionally at 0 ms by FMVSS 111 Reverse!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmKind {
@@ -184,10 +372,24 @@ pub enum ConfirmKind {
         passkey: u32,
         device_name: StackStr<32>,
     },
-    /// 2-step safety confirmation for `Reboot to Stock Mazda`. Default focus: Left (`"Cancel"`).
+    /// One-shot safety confirmation for `Reboot to Stock Mazda`. Default focus: Left (`"Cancel"`).
     RebootToStock,
     /// 2-step safety confirmation for `Clear All Pairings`. Default focus: Left (`"Cancel"`).
     ClearPairings,
+    /// Uninstall Step 1 (`[Cancel] · Continue`, default Left `"Cancel"`).
+    UninstallStep1,
+    /// Uninstall Step 2 (`[Cancel] · Hold to Uninstall`, 2.0 s continuous hold, default Left `"Cancel"`).
+    UninstallHold,
+    /// Calm parked passive USB Key prompt (`[Not Now] · Update` or `[Dismiss] · System`, default Left).
+    UsbKeyPrompt {
+        kind: UsbKeyKind,
+        version: StackStr<16>,
+    },
+    /// Explicit confirmation when activating `Update Greenlight` / `Reinstall from USB` in System.
+    UsbUpdateConfirm {
+        kind: UsbKeyKind,
+        version: StackStr<16>,
+    },
 }
 
 impl ConfirmKind {
@@ -244,8 +446,10 @@ impl RowText {
 pub enum SettingsRowAction {
     PairNewIphone,
     ConnectPairedDevice(usize),
+    UsbKey,
     RebootToStock,
     ClearPairings,
+    UninstallGreenlight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +479,8 @@ pub enum TouchEventKind {
 pub enum KodoInput {
     CommanderRotate(i8),
     KeyPress(HardKey),
+    /// Key release edge (used for true 2.0 s continuous Commander push-hold on Uninstall, #55).
+    KeyRelease(HardKey),
     VolumeDelta(i8),
     Touch {
         kind: TouchEventKind,
@@ -369,6 +575,9 @@ pub enum KodoInput {
     VehicleCapabilitiesUpdated(KodoVehicleState),
     /// Focus a Settings category by stable [`SettingCategoryId`] regardless of 4-tab vs 5-tab layout.
     FocusSettingsCategory(SettingCategoryId),
+    /// Issue #54/#55: Zero-SD storage, first-boot USB notice, vehicle safety interlocks, verified USB Key,
+    /// and Step-3 lifecycle operation status snapshot.
+    SystemLifecycleUpdated(SystemLifecycleUiState),
 }
 
 /// Zero-allocation `Copy` payload mirroring `greenlight_hal::VehicleSettingValue` for [`KodoAction`].
@@ -434,6 +643,14 @@ pub enum KodoAction {
     },
     /// Issue #31 Track 3: Driver adjusted verified ADD HUD brightness (`0..=100%`).
     SetHudBrightness { percent: u8 },
+    /// Issue #55: Driver completed 4-layer safety-gated 2.0 s Hold-to-Uninstall confirmation.
+    RequestUninstall,
+    /// Issue #55: Driver confirmed verified Ed25519 USB Key Update / Reinstall.
+    RequestUsbUpdate,
+    /// Issue #55: Driver dismissed first-boot removable-USB notice (also auto-clears on USB unplug).
+    DismissFirstBootNotice,
+    /// Issue #55: Driver dismissed Step-3 fail-closed `Failed` cancel screen (`[Done]`).
+    DismissLifecycleFailure,
     RequestDeepSleep,
 }
 
@@ -612,13 +829,23 @@ pub struct KodoFrameState {
     pub pairing_expired: bool,
     pub bt_adapter_name: StackStr<32>,
 
-    // Reusable Zero-Box Confirmation Overlay (#28 & #29; 0 ms Reverse preempted!)
+    // Reusable Zero-Box Confirmation Overlay (#28, #29, #55; 0 ms Reverse preempted!)
     pub confirm_active: Option<ConfirmKind>,
     pub confirm_w: f32,
     pub confirm_focus_right: bool,
     pub confirm_focus_x: f32,
-    /// Brief calm status notice (e.g. if `CMUBOOT` unavailable in bench/sim), zero box.
+    /// Continuous 2.0 s Hold-to-Uninstall fill progress (`0.0..=1.0`; 0.0 in Reverse, #55).
+    pub uninstall_hold_progress: f32,
+    /// True while driver is actively holding Commander Push or Touch on `"Hold to Uninstall"`.
+    pub uninstall_holding: bool,
+    /// Brief calm status notice (e.g. `"Shift to Park to Uninstall"`), zero box.
     pub status_notice: StackStr<64>,
+    /// True when sticky first-boot removable-USB notice should render (0 ms Reverse/unplug cleared).
+    pub first_boot_notice_visible: bool,
+    /// Zero-SD Dual-Boot, Uninstall & Passive USB Key snapshot (0 ms Reverse suppresses `op_state`).
+    pub lifecycle: SystemLifecycleUiState,
+    /// Active Step-3 pure-obsidian lifecycle overlay (`Idle` whenever Reverse is active!).
+    pub lifecycle_op_visible: LifecycleOpState,
 
     // Settings
     pub set_zone: SettingsZone,
@@ -732,7 +959,12 @@ impl Default for KodoFrameState {
             confirm_w: 0.0,
             confirm_focus_right: false,
             confirm_focus_x: 260.0,
+            uninstall_hold_progress: 0.0,
+            uninstall_holding: false,
             status_notice: StackStr::new(),
+            first_boot_notice_visible: false,
+            lifecycle: SystemLifecycleUiState::default(),
+            lifecycle_op_visible: LifecycleOpState::Idle,
             set_zone: SettingsZone::Rail,
             set_cat_idx: 0,
             set_row_idx: 0,

@@ -280,10 +280,12 @@ pub enum SettingRowId {
     CarPlayPairNew,
     CarPlayPairedDevice(usize),
     CarPlayStatus,
-    // System (core v1.0 + capability-gated Amplifier info row)
+    // System (core v1.0 + capability-gated USB Key, Uninstall & Amplifier rows, #31/#55)
     SystemReverseGuides,
+    SystemUsbKey,
     SystemRebootStock,
     SystemClearPairings,
+    SystemUninstall,
     SystemAmplifier,
     SystemStorage,
     SystemOsVersion,

@@ -13,9 +13,9 @@
 use super::data::{preset_center_x, settings_cat_index_at_x, FM_PRESETS, HOME_ITEMS, HOME_STOP_MAPS};
 use super::springs::rubber_band;
 use super::{
-    AudioSource, AudioStream, FmMode, KodoAction, KodoEngine, Screen, SettingKind,
-    SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, SET_ROW_PITCH, SET_ROW_TOP,
-    SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP,
+    AudioSource, AudioStream, ConfirmKind, FmMode, KodoAction, KodoEngine, Screen, SettingKind,
+    SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, UninstallHoldSource,
+    SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,8 +108,22 @@ impl KodoEngine {
             return;
         }
 
-        // If Confirmation Overlay is active (and not in Reverse), capture clean tap only
+        // Step-3 pure-obsidian lifecycle overlay blocks background touch (only [Done] on Failed)
+        if self.screen != Screen::Reverse && self.is_lifecycle_op_blocking_input() {
+            self.drag = Some(drag);
+            return;
+        }
+
+        // If Confirmation Overlay is active (and not in Reverse), capture clean tap or 2.0s hold!
         if self.screen != Screen::Reverse && self.confirm.is_some() {
+            if self.confirm == Some(ConfirmKind::UninstallHold) {
+                if y >= 340.0 && x >= 400.0 {
+                    self.start_uninstall_hold(UninstallHoldSource::Touch);
+                } else if y >= 340.0 && x < 400.0 {
+                    self.abort_uninstall_hold(false);
+                    self.confirm_focus_right = false;
+                }
+            }
             self.drag = Some(drag);
             return;
         }
@@ -159,6 +173,23 @@ impl KodoEngine {
         let dy = y - drag.y0;
         drag.x = x;
         drag.y = y;
+
+        // Abort Touch Hold-to-Uninstall at 0 ms if finger drifts off the right action zone!
+        if self.uninstall_hold_source == Some(UninstallHoldSource::Touch) {
+            if x < 380.0 || y < 320.0 || self.confirm != Some(ConfirmKind::UninstallHold) {
+                self.abort_uninstall_hold(false);
+            }
+            self.drag = Some(drag);
+            return;
+        }
+
+        // Never start background Home/Settings drags while Confirm or Step-3 overlay is open!
+        if self.screen != Screen::Reverse
+            && (self.confirm.is_some() || self.is_lifecycle_op_blocking_input())
+        {
+            self.drag = Some(drag);
+            return;
+        }
 
         if drag.mode == DragMode::Vol {
             self.drag = Some(drag);
@@ -290,6 +321,10 @@ impl KodoEngine {
     }
 
     fn touch_finish(&mut self, x: f32, y: f32, now_s: f64, is_cancel: bool) {
+        let was_touch_holding = self.uninstall_hold_source == Some(UninstallHoldSource::Touch);
+        if was_touch_holding {
+            self.abort_uninstall_hold(false);
+        }
         let Some(d) = self.drag.take() else {
             return;
         };
@@ -366,9 +401,26 @@ impl KodoEngine {
             return;
         }
 
+        // Step-3 pure-obsidian lifecycle overlay: only centered [Done] (y>=330) on Failed dismisses!
+        if self.is_lifecycle_op_blocking_input() {
+            if y >= 330.0 {
+                self.try_dismiss_lifecycle_failure();
+            }
+            return;
+        }
+
         // Reusable Zero-Box Focus Confirmation Overlay touch parity:
         // Invisible spacious touch targets x=0..400 (Cancel) & x=400..800 (Confirm) for y>=330.
-        if self.confirm.is_some() {
+        if let Some(kind) = self.confirm {
+            if kind == ConfirmKind::UninstallHold {
+                // Step 2 Hold-to-Uninstall: releasing early from right zone NEVER fires Uninstall,
+                // and drifting left off a right-zone hold NEVER accidentally fires Cancel.
+                if !was_touch_holding && d.x0 < 400.0 && d.y0 >= 330.0 && y >= 330.0 && x < 400.0 {
+                    self.confirm_focus_right = false;
+                    self.cancel_confirm();
+                }
+                return;
+            }
             if y >= 330.0 {
                 if x < 400.0 {
                     self.confirm_focus_right = false;

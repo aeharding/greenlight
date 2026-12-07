@@ -976,6 +976,186 @@ pub fn run() -> Result<(), String> {
     step_settled(&mut cb_eng, 6, &mut ct);
     shot("37-carplay-first-idr-rack-focus", &cb_eng, &mut renderer)?;
 
+    // =========================================================================
+    // #55 Phase 2B Track 4: Dual-Boot, 2.0 s Hold-to-Uninstall & Zero-SD UX
+    // =========================================================================
+    use greenlight_kodo::state::{
+        ConfirmKind as P2bConfirmKind, InterlockBlockReason, LifecycleOpKind, LifecycleOpState,
+        StorageMode, SystemLifecycleUiState, TouchEventKind as P2bTouchKind, UsbKeyKind,
+        VerifiedUsbKeyUi,
+    };
+
+    let make_p2b_eng = |now_t: &mut f64| -> KodoEngine {
+        let mut e = KodoEngine::new_live();
+        e.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, false)]);
+        e.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 10,
+                minute: 14,
+                date_label: StackStr::from_str_trunc("SUN · DEC 6"),
+                clock_valid: true,
+                outside_temp_f: Some(46),
+            },
+            *now_t,
+        );
+        e.set_system_telemetry(
+            "Internal · Persistent",
+            "v2.0.0 · i.MX6Q",
+            "VIP SPI · Online",
+            "Standby · MFi Ready",
+        );
+        step_settled(&mut e, 45, now_t);
+        e
+    };
+
+    let mut pt = 120.0f64;
+
+    // 38. First-Boot Removable-USB Quiet Bottom Notice on Zero-SD Home
+    let mut p2b = make_p2b_eng(&mut pt);
+    let first_boot_state = SystemLifecycleUiState {
+        storage_mode: StorageMode::InternalPersistent,
+        sd_card_present: false,
+        direct_ibc_installed: true,
+        first_boot_usb_notice: true,
+        vehicle_parked: true,
+        speed_kph_x10: 0,
+        interlock_block: None,
+        usb_key: None,
+        op_state: LifecycleOpState::Idle,
+    };
+    p2b.handle_input(KodoInput::SystemLifecycleUpdated(first_boot_state), pt);
+    step_settled(&mut p2b, 20, &mut pt);
+    shot("38-p2b-first-boot-usb-notice", &p2b, &mut renderer)?;
+
+    // 39. Optional-SD Maps Empty State (!sd_card_present: "Insert SD Card for Offline Maps")
+    p2b.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            first_boot_usb_notice: false,
+            ..first_boot_state
+        }),
+        pt,
+    );
+    p2b.handle_input(KodoInput::GoScreen(Screen::Maps), pt);
+    step_settled(&mut p2b, 55, &mut pt);
+    shot_map("39-p2b-maps-optional-sd-empty", &p2b, &mut renderer, None)?;
+
+    // 40. Settings -> System on Zero-SD Direct-IBC (Parked, showing Uninstall + Internal · Persistent!)
+    let direct_usb_parked = SystemLifecycleUiState {
+        storage_mode: StorageMode::InternalPersistent,
+        sd_card_present: false,
+        direct_ibc_installed: true,
+        first_boot_usb_notice: false,
+        vehicle_parked: true,
+        speed_kph_x10: 0,
+        interlock_block: None,
+        usb_key: Some(VerifiedUsbKeyUi::new(UsbKeyKind::Update, "v2.1", false)),
+        op_state: LifecycleOpState::Idle,
+    };
+    p2b.handle_input(KodoInput::GoScreen(Screen::Settings), pt);
+    p2b.handle_input(KodoInput::SystemLifecycleUpdated(direct_usb_parked), pt);
+    p2b.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::System), pt);
+    p2b.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), pt); // Rail -> Pane row 0
+    for _ in 0..4 {
+        p2b.handle_input(KodoInput::CommanderRotate(1), pt); // Focus row 4: Uninstall Greenlight (shows rows 2..5 incl. Storage!)
+    }
+    step_settled(&mut p2b, 45, &mut pt);
+    shot("40-p2b-system-direct-ibc-parked", &p2b, &mut renderer)?;
+
+    // 41. Settings -> System Moving ("Park Required" @ 0.46 alpha on Uninstall + 3s bottom notice!)
+    p2b.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            vehicle_parked: false,
+            speed_kph_x10: 450,
+            ..direct_usb_parked
+        }),
+        pt,
+    );
+    p2b.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), pt); // Triggers "Shift to Park to Uninstall"
+    step_settled(&mut p2b, 30, &mut pt);
+    shot("41-p2b-system-moving-park-required", &p2b, &mut renderer)?;
+
+    // Restore Parked for Confirm & Hold shots
+    p2b.handle_input(KodoInput::SystemLifecycleUpdated(direct_usb_parked), pt);
+    p2b.set_status_notice(None);
+
+    // 42. One-Shot Reboot to Stock Mazda Confirm Overlay (default LEFT Cancel)
+    p2b.open_confirm(P2bConfirmKind::RebootToStock);
+    step_settled(&mut p2b, 35, &mut pt);
+    shot("42-p2b-confirm-reboot-stock", &p2b, &mut renderer)?;
+
+    // 43. Uninstall Step 1 Confirm Overlay (warm-coral horizon, default LEFT Cancel)
+    p2b.open_confirm(P2bConfirmKind::UninstallStep1);
+    step_settled(&mut p2b, 35, &mut pt);
+    shot("43-p2b-uninstall-step1-confirm", &p2b, &mut renderer)?;
+
+    // 44. Uninstall Step 2: 2.0 s Hold-to-Uninstall at 60% Mid-Hold Fill (216 px coral track + leading bead!)
+    p2b.open_confirm(P2bConfirmKind::UninstallHold);
+    step_settled(&mut p2b, 20, &mut pt);
+    p2b.handle_input(
+        KodoInput::Touch {
+            kind: P2bTouchKind::Down,
+            x: 540.0,
+            y: 388.0,
+        },
+        pt,
+    );
+    step_settled(&mut p2b, 72, &mut pt); // 1.20 s / 2.00 s = 60% hold fill!
+    shot("44-p2b-uninstall-step2-hold-60pct", &p2b, &mut renderer)?;
+
+    // 45. Uninstall Step 3: Pure-Obsidian (#000000) "Restoring Factory Mazda…" Progress Screen
+    p2b.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            op_state: LifecycleOpState::InProgress {
+                op: LifecycleOpKind::Uninstall,
+                progress_pct: None,
+            },
+            ..direct_usb_parked
+        }),
+        pt,
+    );
+    step_settled(&mut p2b, 20, &mut pt);
+    shot("45-p2b-uninstall-step3-progress", &p2b, &mut renderer)?;
+
+    // 46. Parked Verified Ed25519 USB Key Auto-Prompt on Home ([Not Now] · Update)
+    let mut usb_eng = make_p2b_eng(&mut pt);
+    usb_eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            storage_mode: StorageMode::InternalPersistent,
+            sd_card_present: false,
+            direct_ibc_installed: true,
+            vehicle_parked: true,
+            usb_key: Some(VerifiedUsbKeyUi::new(UsbKeyKind::Update, "v2.1", true)),
+            op_state: LifecycleOpState::Idle,
+            ..SystemLifecycleUiState::default()
+        }),
+        pt,
+    );
+    step_settled(&mut usb_eng, 35, &mut pt);
+    shot("46-p2b-usb-key-prompt-parked", &usb_eng, &mut renderer)?;
+
+    // 47. Step 3 Fail-Closed Cancel Screen ("Uninstall Canceled" / "Greenlight Unchanged" / [Done])
+    p2b.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            op_state: LifecycleOpState::Failed {
+                op: LifecycleOpKind::Uninstall,
+                reason: Some(InterlockBlockReason::VehicleMoving),
+                detail: StackStr::new(),
+            },
+            ..direct_usb_parked
+        }),
+        pt,
+    );
+    step_settled(&mut p2b, 20, &mut pt);
+    shot("47-p2b-uninstall-step3-failed", &p2b, &mut renderer)?;
+
+    // 48. Settings -> System Top Rows with Verified Ed25519 USB Key ("Update Greenlight · v2.1 · USB ›")
+    p2b.handle_input(KodoInput::SystemLifecycleUpdated(direct_usb_parked), pt);
+    for _ in 0..3 {
+        p2b.handle_input(KodoInput::CommanderRotate(-1), pt); // Focus row 1: Update Greenlight
+    }
+    step_settled(&mut p2b, 45, &mut pt);
+    shot("48-p2b-system-usb-update-row", &p2b, &mut renderer)?;
+
     // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
     let b0 = Instant::now();
     for _ in 0..120 {

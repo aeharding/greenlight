@@ -6,8 +6,8 @@ use super::data::{compute_map_scale_bar, HOME_ITEMS};
 use super::glyph::morph_glyph_into;
 use super::pose::ComputedPoses;
 use super::{
-    AudioStream, KodoEngine, MapFrameState, MapOrientation, Screen, MAP_ZOOM_MAX, MAP_ZOOM_MIN,
-    SET_ROW_PITCH, SET_VISIBLE_ROWS,
+    AudioStream, KodoEngine, LifecycleOpState, MapFrameState, MapOrientation, Screen, MAP_ZOOM_MAX,
+    MAP_ZOOM_MIN, SET_ROW_PITCH, SET_VISIBLE_ROWS, UNINSTALL_HOLD_SECS,
 };
 
 impl KodoEngine {
@@ -91,12 +91,31 @@ impl KodoEngine {
         self.frame.pairing_expired = self.pairing_expired;
         self.frame.bt_adapter_name = self.bt_adapter_name;
 
-        // FMVSS 111: Confirmation overlay is unconditionally suppressed during Reverse!
+        // FMVSS 111: Confirmation overlay, 2.0s Hold progress, first-boot USB notice & Step-3 op
+        // overlay are unconditionally suppressed at 0 ms during Reverse!
         self.frame.confirm_active = if is_rev { None } else { self.confirm };
         self.frame.confirm_w = if is_rev { 0.0 } else { self.springs.confirm_w.v };
         self.frame.confirm_focus_right = self.confirm_focus_right;
         self.frame.confirm_focus_x = self.springs.confirm_focus_x.v;
+        self.frame.uninstall_hold_progress = if is_rev {
+            0.0
+        } else {
+            (self.uninstall_hold_elapsed_s / UNINSTALL_HOLD_SECS).clamp(0.0, 1.0)
+        };
+        self.frame.uninstall_holding = !is_rev && self.uninstall_hold_source.is_some();
         self.frame.status_notice = self.status_notice;
+        self.frame.first_boot_notice_visible = !is_rev
+            && self.lifecycle.first_boot_usb_notice
+            && matches!(self.lifecycle.op_state, LifecycleOpState::Idle)
+            && self.springs.vol_alpha.v < 0.05
+            && self.springs.confirm_w.v < 0.05
+            && self.springs.cp_w.v < 0.5;
+        self.frame.lifecycle = self.lifecycle;
+        self.frame.lifecycle_op_visible = if is_rev {
+            LifecycleOpState::Idle
+        } else {
+            self.lifecycle.op_state
+        };
 
         if self.home_dragging {
             morph_glyph_into(

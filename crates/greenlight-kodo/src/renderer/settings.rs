@@ -109,6 +109,16 @@ impl KodoRenderer {
 
         // 2. Full-width active row focus beam + soft aura
         if pane_active > 0.01 {
+            let focus_dim = if cat
+                .rows
+                .get(f.set_row_idx)
+                .and_then(|r| engine.setting_row_disabled_badge(r.id))
+                .is_some()
+            {
+                0.46
+            } else {
+                1.0
+            };
             let beam_col = [
                 0.94 + (0.68 - 0.94) * adj_w,
                 0.97 + (0.94 - 0.97) * adj_w,
@@ -124,7 +134,12 @@ impl KodoRenderer {
                 f.row_screen_y,
                 320.0,
                 38.0,
-                [glow_col[0], glow_col[1], glow_col[2], 0.14 * pane_active * set_vis * day_boost],
+                [
+                    glow_col[0],
+                    glow_col[1],
+                    glow_col[2],
+                    0.14 * pane_active * set_vis * day_boost * focus_dim,
+                ],
             );
             self.ribbons.push_tapered_h_beam(
                 400.0,
@@ -137,7 +152,7 @@ impl KodoRenderer {
                     beam_col[0],
                     beam_col[1],
                     beam_col[2],
-                    (0.54 + 0.34 * adj_w) * pane_active * set_vis * day_boost,
+                    (0.54 + 0.34 * adj_w) * pane_active * set_vis * day_boost * focus_dim,
                 ],
                 44,
             );
@@ -168,13 +183,19 @@ impl KodoRenderer {
             }
             let is_foc = !in_rail && i == f.set_row_idx;
             let is_adj = f.set_zone == SettingsZone::Adjust && i == f.set_row_idx;
-            let row_alpha = if in_rail {
+            let disabled_badge = engine.setting_row_disabled_badge(row.id);
+            let base_row_alpha = if in_rail {
                 valley_dim
             } else if is_foc {
                 1.0
             } else {
                 1.0 - 0.72 * adj_w
             } * browse_alpha;
+            let row_alpha = if disabled_badge.is_some() {
+                base_row_alpha * 0.46
+            } else {
+                base_row_alpha
+            };
 
             let (lw, lsz, lcol) = if is_foc || is_adj {
                 (FontWeight::Medium, 27.0, [1.0, 1.0, 1.0, row_alpha])
@@ -354,20 +375,33 @@ impl KodoRenderer {
                     );
                 }
                 SettingKind::Action { hint, .. } => {
-                    let hcol = if is_foc {
-                        [1.0, 1.0, 1.0, row_alpha]
+                    if let Some(badge) = disabled_badge {
+                        // Moving / interlock-guarded row (#55): 0.46-alpha right badge, NO chevron!
+                        self.text.push_text(
+                            badge,
+                            732.0,
+                            y,
+                            FontWeight::Regular,
+                            19.0,
+                            TextAlign::Right,
+                            [0.765, 0.816, 0.875, row_alpha],
+                        );
                     } else {
-                        [0.886, 0.910, 0.941, day_mix(0.80, 0.92, f.day_w) * row_alpha]
-                    };
-                    self.text.push_text(
-                        hint.as_str(),
-                        736.0,
-                        y,
-                        if is_foc { FontWeight::Medium } else { FontWeight::Regular },
-                        21.0,
-                        TextAlign::Right,
-                        hcol,
-                    );
+                        let hcol = if is_foc {
+                            [1.0, 1.0, 1.0, row_alpha]
+                        } else {
+                            [0.886, 0.910, 0.941, day_mix(0.80, 0.92, f.day_w) * row_alpha]
+                        };
+                        self.text.push_text(
+                            hint.as_str(),
+                            736.0,
+                            y,
+                            if is_foc { FontWeight::Medium } else { FontWeight::Regular },
+                            21.0,
+                            TextAlign::Right,
+                            hcol,
+                        );
+                    }
                 }
                 SettingKind::Info { val } => {
                     self.text.push_truncated(

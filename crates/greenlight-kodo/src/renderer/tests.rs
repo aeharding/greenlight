@@ -298,6 +298,31 @@ fn issue_43_pure_black_frame0_predicate_respects_reverse_confirm_volume_and_carp
     // Inactive confirm (confirm_active == None) does not keep screen lit
     f.confirm_active = None;
     assert!(is_pure_black_frame(&f));
+
+    // #55: First-boot USB notice has alpha 0.90*wake_text (== 0.0 when wake==0), so cold-boot
+    // Frame 0 still keeps its <=150 ms zero-shader pure-black fast path on Boot #1!
+    f.first_boot_notice_visible = true;
+    assert!(is_pure_black_frame(&f));
+    f.first_boot_notice_visible = false;
+
+    // #55: Active Step-3 lifecycle op screen MUST bypass pure-black fast path so progress/failed draws!
+    f.lifecycle_op_visible = crate::state::LifecycleOpState::InProgress {
+        op: crate::state::LifecycleOpKind::Uninstall,
+        progress_pct: None,
+    };
+    assert!(!is_pure_black_frame(&f));
+    f.lifecycle_op_visible = crate::state::LifecycleOpState::Complete {
+        op: crate::state::LifecycleOpKind::Uninstall,
+    };
+    assert!(!is_pure_black_frame(&f));
+    f.lifecycle_op_visible = crate::state::LifecycleOpState::Failed {
+        op: crate::state::LifecycleOpKind::Uninstall,
+        reason: Some(crate::state::InterlockBlockReason::VehicleMoving),
+        detail: crate::state::StackStr::new(),
+    };
+    assert!(!is_pure_black_frame(&f));
+    f.lifecycle_op_visible = crate::state::LifecycleOpState::Idle;
+    assert!(is_pure_black_frame(&f));
 }
 
 #[test]

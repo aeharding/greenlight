@@ -129,10 +129,13 @@ pub fn hal_event_to_kodo_input(event: &CarEvent) -> Option<KodoInput> {
             }
         }
 
-        // Hard keys & Commander D-pad (rising edge only)
+        // Hard keys & Commander D-pad (rising edge; plus CommanderPush release for 2.0 s hold, #55)
         CarEvent::Input(InputEvent::Button { key, pressed }) => {
             if !*pressed {
-                return None;
+                return match key {
+                    CarKey::CommanderPush => Some(KodoInput::KeyRelease(HardKey::CommanderPush)),
+                    _ => None,
+                };
             }
             match key {
                 CarKey::CommanderPush => Some(KodoInput::KeyPress(HardKey::CommanderPush)),
@@ -262,7 +265,11 @@ pub fn kodo_action_to_hal_commands(action: KodoAction) -> HalCommandBatch {
         | KodoAction::RespondSspConfirm { .. }
         | KodoAction::RetryCarPlay
         | KodoAction::RequestRebootToStock
-        | KodoAction::RequestClearPairings => HalCommandBatch::empty(),
+        | KodoAction::RequestClearPairings
+        | KodoAction::RequestUninstall
+        | KodoAction::RequestUsbUpdate
+        | KodoAction::DismissFirstBootNotice
+        | KodoAction::DismissLifecycleFailure => HalCommandBatch::empty(),
     }
 }
 
@@ -297,13 +304,20 @@ mod tests {
             Some(KodoInput::SteeringAngleDeg(-14.5))
         );
 
-        // Button release ignored; press mapped
+        // Non-Commander button releases ignored; CommanderPush release mapped for 2.0s Hold (#55)
         assert_eq!(
             hal_event_to_kodo_input(&CarEvent::Input(InputEvent::Button {
                 key: CarKey::Nav,
                 pressed: false,
             })),
             None
+        );
+        assert_eq!(
+            hal_event_to_kodo_input(&CarEvent::Input(InputEvent::Button {
+                key: CarKey::CommanderPush,
+                pressed: false,
+            })),
+            Some(KodoInput::KeyRelease(HardKey::CommanderPush))
         );
         assert_eq!(
             hal_event_to_kodo_input(&CarEvent::Input(InputEvent::Button {
@@ -390,6 +404,16 @@ mod tests {
             night_trim,
             vec![CarCommand::Display(DisplayCommand::SetBrightness { level: 3500 })]
         );
+
+        // #55 System lifecycle actions are routed by greenlight-daemon, emitting 0 Layer-1 HAL cmds
+        for action in [
+            KodoAction::RequestUninstall,
+            KodoAction::RequestUsbUpdate,
+            KodoAction::DismissFirstBootNotice,
+            KodoAction::DismissLifecycleFailure,
+        ] {
+            assert_eq!(kodo_action_to_hal_commands(action).into_iter().count(), 0);
+        }
 
         let sleep: Vec<CarCommand> =
             kodo_action_to_hal_commands(KodoAction::RequestDeepSleep)

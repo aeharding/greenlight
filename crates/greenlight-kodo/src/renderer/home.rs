@@ -261,7 +261,15 @@ impl KodoRenderer {
             HOME_STOP_MAPS => {
                 if !f.map.pack_loaded {
                     let _ = write!(main_str, "Offline Maps");
-                    let _ = write!(sub_str, "No Map Pack");
+                    let _ = write!(
+                        sub_str,
+                        "{}",
+                        if f.lifecycle.sd_card_present {
+                            "No Map Pack"
+                        } else {
+                            "Insert SD Card"
+                        }
+                    );
                 } else if f.map.guidance_state == MapGuidanceUiState::Navigating {
                     let dist = format_map_distance_imperial(f.map.distance_to_maneuver_m);
                     if !f.map.road_name.is_empty() {

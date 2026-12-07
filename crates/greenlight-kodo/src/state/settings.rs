@@ -13,9 +13,9 @@ use super::data::{
 };
 use super::{
     AudioSource, CarPlayLinkStatus, ConfirmKind, KodoAction, KodoEngine, KodoSettingValue,
-    RowText, Screen, SettingCategory, SettingKind, SettingRow, SettingsRowAction, SettingsZone,
-    StandbyMode, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, SET_ROW_PITCH, SET_ROW_TOP,
-    SET_VISIBLE_ROWS, STANDBY_RECONNECT_HINT_SECS,
+    LifecycleOpKind, RowText, Screen, SettingCategory, SettingKind, SettingRow, SettingsRowAction,
+    SettingsZone, StandbyMode, UsbKeyKind, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
+    SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_RECONNECT_HINT_SECS,
 };
 
 impl KodoEngine {
@@ -142,54 +142,8 @@ impl KodoEngine {
             self.vehicle_rows_scratch.clear();
         }
 
-        // 3. Rebuild System tab: optional read-only Amplifier row ONLY when VBS_AM EQ is verified
-        let rev_guides_row = self
-            .find_setting_row(SettingRowId::SystemReverseGuides)
-            .copied()
-            .unwrap_or(SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_REVERSE_GUIDES]);
-        let reboot_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_REBOOT_STOCK];
-        let clear_pairings_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_CLEAR_PAIRINGS];
-        if let Some(sys_idx) = self.category_index(SettingCategoryId::System) {
-            let rows = &mut self.settings[sys_idx].rows;
-            rows.clear();
-            rows.push(rev_guides_row);
-            rows.push(reboot_row);
-            rows.push(clear_pairings_row);
-            if next.has_any_eq() {
-                rows.push(SettingRow {
-                    id: SettingRowId::SystemAmplifier,
-                    label: RowText::Static("Amplifier"),
-                    kind: SettingKind::Info {
-                        val: RowText::Static(if next.bose_amp_present {
-                            "Bose External"
-                        } else {
-                            "Standard"
-                        }),
-                    },
-                });
-            }
-            rows.push(SettingRow {
-                id: SettingRowId::SystemStorage,
-                label: RowText::Static("Storage"),
-                kind: SettingKind::Info {
-                    val: RowText::Dynamic(self.system_storage_text),
-                },
-            });
-            rows.push(SettingRow {
-                id: SettingRowId::SystemOsVersion,
-                label: RowText::Static("Greenlight OS"),
-                kind: SettingKind::Info {
-                    val: RowText::Dynamic(self.system_os_text),
-                },
-            });
-            rows.push(SettingRow {
-                id: SettingRowId::SystemVipLink,
-                label: RowText::Static("MCU / VIP Link"),
-                kind: SettingKind::Info {
-                    val: RowText::Dynamic(self.system_vip_text),
-                },
-            });
-        }
+        // 3. Rebuild System tab (capability-gated USB Key, Uninstall & Amplifier rows, #31/#55)
+        self.rebuild_system_settings_rows_inner();
 
         // 4. Restore focused category & row identity safely
         if let Some(new_cat_idx) = self.category_index(prev_cat_id) {
@@ -295,6 +249,137 @@ impl KodoEngine {
         }
     }
 
+    /// Rebuild `Settings -> System` in exact capability-gated order (#31, #55) with zero heap alloc:
+    /// 1. Reverse Guides (Toggle)
+    /// 2. [if verified Ed25519 USB Key] Update Greenlight (`vX.Y · USB ›`) / Reinstall from USB (`›`)
+    /// 3. Reboot to Stock Mazda (`›`) — one-shot only
+    /// 4. Clear Pairings (`›`)
+    /// 5. [if internal Direct-IBC install] Uninstall Greenlight (`›` or 0.46 alpha `Park Required`)
+    /// 6. [if VBS_AM verified] Amplifier (Info)
+    /// 7. Storage (Info)
+    /// 8. Greenlight OS (Info)
+    /// 9. MCU / VIP Link (Info)
+    pub(super) fn rebuild_system_settings_rows_inner(&mut self) {
+        let rev_guides_row = self
+            .find_setting_row(SettingRowId::SystemReverseGuides)
+            .copied()
+            .unwrap_or(SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_REVERSE_GUIDES]);
+        let reboot_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_REBOOT_STOCK];
+        let clear_pairings_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_CLEAR_PAIRINGS];
+        let Some(sys_idx) = self.category_index(SettingCategoryId::System) else {
+            return;
+        };
+        let rows = &mut self.settings[sys_idx].rows;
+        rows.clear();
+        rows.push(rev_guides_row);
+
+        if let Some(usb) = self.lifecycle.usb_key {
+            let (label, hint) = match usb.kind {
+                UsbKeyKind::Update => {
+                    let mut h = StackStr::<48>::new();
+                    if usb.version.is_empty() {
+                        h.set_trunc("USB  ›");
+                    } else {
+                        use core::fmt::Write as _;
+                        let _ = write!(h, "{} · USB  ›", usb.version.as_str());
+                    }
+                    (RowText::Static("Update Greenlight"), RowText::Dynamic(h))
+                }
+                UsbKeyKind::Reinstall => {
+                    (RowText::Static("Reinstall from USB"), RowText::Static("›"))
+                }
+            };
+            rows.push(SettingRow {
+                id: SettingRowId::SystemUsbKey,
+                label,
+                kind: SettingKind::Action {
+                    hint,
+                    action: SettingsRowAction::UsbKey,
+                },
+            });
+        }
+
+        rows.push(reboot_row);
+        rows.push(clear_pairings_row);
+
+        if self.lifecycle.direct_ibc_installed {
+            rows.push(SettingRow {
+                id: SettingRowId::SystemUninstall,
+                label: RowText::Static("Uninstall Greenlight"),
+                kind: SettingKind::Action {
+                    hint: RowText::Static("›"),
+                    action: SettingsRowAction::UninstallGreenlight,
+                },
+            });
+        }
+
+        if self.vehicle_state.has_any_eq() {
+            rows.push(SettingRow {
+                id: SettingRowId::SystemAmplifier,
+                label: RowText::Static("Amplifier"),
+                kind: SettingKind::Info {
+                    val: RowText::Static(if self.vehicle_state.bose_amp_present {
+                        "Bose External"
+                    } else {
+                        "Standard"
+                    }),
+                },
+            });
+        }
+
+        rows.push(SettingRow {
+            id: SettingRowId::SystemStorage,
+            label: RowText::Static("Storage"),
+            kind: SettingKind::Info {
+                val: RowText::Dynamic(self.system_storage_text),
+            },
+        });
+        rows.push(SettingRow {
+            id: SettingRowId::SystemOsVersion,
+            label: RowText::Static("Greenlight OS"),
+            kind: SettingKind::Info {
+                val: RowText::Dynamic(self.system_os_text),
+            },
+        });
+        rows.push(SettingRow {
+            id: SettingRowId::SystemVipLink,
+            label: RowText::Static("MCU / VIP Link"),
+            kind: SettingKind::Info {
+                val: RowText::Dynamic(self.system_vip_text),
+            },
+        });
+    }
+
+    pub(super) fn rebuild_system_settings_rows_preserving_focus(&mut self) {
+        let Some(sys_idx) = self.category_index(SettingCategoryId::System) else {
+            return;
+        };
+        let on_sys = self.set_cat_idx == sys_idx;
+        let prev_row_id = if on_sys {
+            self.settings[sys_idx].rows.get(self.set_row_idx).map(|r| r.id)
+        } else {
+            None
+        };
+        self.rebuild_system_settings_rows_inner();
+        if on_sys {
+            let row_count = self.settings[sys_idx].rows.len();
+            if let Some(target_id) = prev_row_id {
+                if let Some(new_idx) = self.settings[sys_idx]
+                    .rows
+                    .iter()
+                    .position(|r| r.id == target_id)
+                {
+                    self.set_row_idx = new_idx;
+                } else {
+                    self.set_row_idx = self.set_row_idx.min(row_count.saturating_sub(1));
+                }
+            } else {
+                self.set_row_idx = self.set_row_idx.min(row_count.saturating_sub(1));
+            }
+            self.sync_settings_scroll(self.screen != Screen::Settings);
+        }
+    }
+
     pub(crate) fn activate_settings_action(&mut self, action: SettingsRowAction) {
         match action {
             SettingsRowAction::PairNewIphone => {
@@ -314,11 +399,34 @@ impl KodoEngine {
                     self.push_action(KodoAction::ConnectPairedDevice(idx));
                 }
             }
+            SettingsRowAction::UsbKey => {
+                let Some(usb) = self.lifecycle.usb_key else {
+                    return;
+                };
+                if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::UsbUpdate) {
+                    self.set_status_notice_for(reason.notice_text(LifecycleOpKind::UsbUpdate), 3.0);
+                    return;
+                }
+                self.open_confirm(ConfirmKind::UsbUpdateConfirm {
+                    kind: usb.kind,
+                    version: usb.version,
+                });
+            }
             SettingsRowAction::RebootToStock => {
                 self.open_confirm(ConfirmKind::RebootToStock);
             }
             SettingsRowAction::ClearPairings => {
                 self.open_confirm(ConfirmKind::ClearPairings);
+            }
+            SettingsRowAction::UninstallGreenlight => {
+                if !self.lifecycle.direct_ibc_installed {
+                    return;
+                }
+                if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::Uninstall) {
+                    self.set_status_notice_for(reason.notice_text(LifecycleOpKind::Uninstall), 3.0);
+                    return;
+                }
+                self.open_confirm(ConfirmKind::UninstallStep1);
             }
         }
     }

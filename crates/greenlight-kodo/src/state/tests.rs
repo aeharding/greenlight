@@ -2497,3 +2497,709 @@ fn issue_43_first_idr_carplay_attach_mid_reveal_non_hijack_and_cross_interrupts(
     assert!(eng.frame().cp_bg_vis < 0.02, "cp_bg_vis must decay to 0 on CarPlay disconnect");
     let _ = t;
 }
+
+#[test]
+fn issue_55_first_boot_usb_notice_storage_and_optional_sd_maps() {
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 40, 1.0 / 60.0, 0.0);
+
+    // 1. Zero-SD Direct-IBC first boot with installer USB still plugged in:
+    //    sticky notice visible, Storage == "Internal · Persistent", optional SD absent,
+    //    and passive USB Key auto-popup MUST be suppressed while first-boot notice is active!
+    let boot1 = SystemLifecycleUiState {
+        storage_mode: StorageMode::InternalPersistent,
+        sd_card_present: false,
+        direct_ibc_installed: true,
+        first_boot_usb_notice: true,
+        vehicle_parked: true,
+        speed_kph_x10: 0,
+        interlock_block: None,
+        usb_key: Some(VerifiedUsbKeyUi::new(UsbKeyKind::Reinstall, "v2.0", true)),
+        op_state: LifecycleOpState::Idle,
+    };
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(boot1), t);
+    assert!(eng.frame().first_boot_notice_visible);
+    assert!(!eng.frame().lifecycle.sd_card_present);
+    assert!(
+        eng.frame().confirm_active.is_none(),
+        "UsbKeyPrompt MUST stay silent during Boot #1 first-boot notice"
+    );
+    assert_eq!(
+        eng.find_setting_row(SettingRowId::SystemStorage).map(|r| match r.kind {
+            SettingKind::Info { val } => val,
+            _ => panic!("Storage row must be Info"),
+        }),
+        Some(RowText::from_dynamic("Internal · Persistent"))
+    );
+
+    // 2. Notice hides cleanly while Volume, Confirm, CarPlay, or Reverse is active
+    eng.handle_input(KodoInput::VolumeDelta(1), t + 0.02);
+    t = step_frames(&mut eng, 6, 1.0 / 60.0, t + 0.02);
+    assert!(eng.frame().vol_alpha >= 0.05);
+    assert!(!eng.frame().first_boot_notice_visible);
+    t = step_frames(&mut eng, 160, 1.0 / 60.0, t);
+    assert!(eng.frame().vol_alpha < 0.05);
+    assert!(eng.frame().first_boot_notice_visible);
+
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert!(!eng.frame().first_boot_notice_visible);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.02);
+    assert!(eng.frame().first_boot_notice_visible);
+
+    // 3. USB unplug clears notice at 0 ms; optional SD hot-plug flips storage + sd_card_present live
+    let unplugged_with_sd = SystemLifecycleUiState {
+        storage_mode: StorageMode::SdCardGlData,
+        sd_card_present: true,
+        first_boot_usb_notice: false,
+        usb_key: None,
+        ..boot1
+    };
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(unplugged_with_sd), t + 0.04);
+    assert!(!eng.frame().first_boot_notice_visible);
+    assert!(eng.frame().lifecycle.sd_card_present);
+    assert_eq!(
+        eng.find_setting_row(SettingRowId::SystemStorage).map(|r| match r.kind {
+            SettingKind::Info { val } => val,
+            _ => panic!("Storage row must be Info"),
+        }),
+        Some(RowText::from_dynamic("SD Card · GL_DATA"))
+    );
+
+    // 4. Explicit dismissal clears sticky flag and emits DismissFirstBootNotice
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(boot1), t + 0.06);
+    assert!(eng.frame().first_boot_notice_visible);
+    let _ = eng.drain_actions().count();
+    eng.dismiss_first_boot_notice();
+    assert!(!eng.frame().first_boot_notice_visible);
+    let actions: Vec<KodoAction> = eng.drain_actions().collect();
+    assert!(actions.contains(&KodoAction::DismissFirstBootNotice));
+}
+
+#[test]
+fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
+    let mut eng = KodoEngine::new_live();
+    let t = step_frames(&mut eng, 30, 1.0 / 60.0, 0.0);
+
+    // 1. SD-only boot: Uninstall Greenlight MUST be completely hidden; USB Key hidden when absent
+    let sd_only = SystemLifecycleUiState {
+        storage_mode: StorageMode::SdCardGlData,
+        sd_card_present: true,
+        direct_ibc_installed: false,
+        ..SystemLifecycleUiState::default()
+    };
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(sd_only), t);
+    let sys_idx = eng.category_index(SettingCategoryId::System).unwrap();
+    let sd_ids: Vec<SettingRowId> = eng.settings_cats()[sys_idx].rows.iter().map(|r| r.id).collect();
+    assert_eq!(
+        sd_ids,
+        vec![
+            SettingRowId::SystemReverseGuides,
+            SettingRowId::SystemRebootStock,
+            SettingRowId::SystemClearPairings,
+            SettingRowId::SystemStorage,
+            SettingRowId::SystemOsVersion,
+            SettingRowId::SystemVipLink,
+        ]
+    );
+    assert!(eng.find_setting_row(SettingRowId::SystemUninstall).is_none());
+
+    // 2. Direct-IBC + verified Update USB Key + Bose VBS_AM verified -> exact 9-row capability order!
+    let mut veh = KodoVehicleState {
+        bose_amp_present: true,
+        ..KodoVehicleState::default()
+    };
+    veh.eq_verified[0] = true;
+    eng.apply_vehicle_capabilities(veh);
+
+    let direct_update = SystemLifecycleUiState {
+        storage_mode: StorageMode::InternalPersistent,
+        sd_card_present: false,
+        direct_ibc_installed: true,
+        vehicle_parked: true,
+        speed_kph_x10: 0,
+        usb_key: Some(VerifiedUsbKeyUi::new(UsbKeyKind::Update, "v2.1", false)),
+        ..SystemLifecycleUiState::default()
+    };
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(direct_update), t + 0.02);
+    let sys_idx = eng.category_index(SettingCategoryId::System).unwrap();
+    let rows = &eng.settings_cats()[sys_idx].rows;
+    let ids: Vec<SettingRowId> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            SettingRowId::SystemReverseGuides,
+            SettingRowId::SystemUsbKey,
+            SettingRowId::SystemRebootStock,
+            SettingRowId::SystemClearPairings,
+            SettingRowId::SystemUninstall,
+            SettingRowId::SystemAmplifier,
+            SettingRowId::SystemStorage,
+            SettingRowId::SystemOsVersion,
+            SettingRowId::SystemVipLink,
+        ]
+    );
+    assert_eq!(rows[1].label_str(), "Update Greenlight");
+    assert!(matches!(
+        rows[1].kind,
+        SettingKind::Action { hint, .. } if hint.as_str() == "v2.1 · USB  ›"
+    ));
+    assert_eq!(rows[4].label_str(), "Uninstall Greenlight");
+    assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemUninstall), None);
+    assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemUsbKey), None);
+
+    // Reinstall USB Key label check
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            usb_key: Some(VerifiedUsbKeyUi::new(UsbKeyKind::Reinstall, "v2.0", false)),
+            ..direct_update
+        }),
+        t + 0.04,
+    );
+    let usb_row = eng.find_setting_row(SettingRowId::SystemUsbKey).unwrap();
+    assert_eq!(usb_row.label_str(), "Reinstall from USB");
+
+    // 3. Moving vehicle guard: rows stay visible (never disappear mid-drive!) with "Park Required",
+    //    tapping/pushing opens ZERO confirm overlay and shows exact 3.0 s bottom notice!
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.05);
+    eng.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::System), t + 0.06);
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            vehicle_parked: false,
+            speed_kph_x10: 420,
+            ..direct_update
+        }),
+        t + 0.07,
+    );
+    assert!(eng.find_setting_row(SettingRowId::SystemUninstall).is_some());
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        Some("Park Required")
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUsbKey),
+        Some("Park Required")
+    );
+
+    // Push Uninstall row while moving -> ZERO confirm overlay + "Shift to Park to Uninstall"
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08); // Rail -> Pane row 0
+    for _ in 0..4 {
+        eng.handle_input(KodoInput::CommanderRotate(1), t + 0.09);
+    }
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(eng.frame().status_notice.as_str(), "Shift to Park to Uninstall");
+
+    // Push USB Update row while moving -> ZERO confirm overlay + "Shift to Park to Update"
+    for _ in 0..3 {
+        eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.11);
+    }
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(eng.frame().status_notice.as_str(), "Shift to Park to Update");
+
+    // 4. Typed interlock badges: LowBattery, BackupUnverified (Uninstall-only!), AccOff
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            interlock_block: Some(InterlockBlockReason::LowBattery),
+            ..direct_update
+        }),
+        t + 0.14,
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        Some("Low Battery")
+    );
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            interlock_block: Some(InterlockBlockReason::BackupUnverified),
+            ..direct_update
+        }),
+        t + 0.16,
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        Some("Backup Missing")
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUsbKey),
+        None,
+        "BackupUnverified blocks Uninstall only, never USB Update!"
+    );
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            interlock_block: Some(InterlockBlockReason::AccOff),
+            ..direct_update
+        }),
+        t + 0.18,
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        Some("Ignition Required")
+    );
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            interlock_block: Some(InterlockBlockReason::Busy),
+            ..direct_update
+        }),
+        t + 0.19,
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        Some("Busy")
+    );
+
+    // 5. Restores immediately to full interactive state when parked & clear
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(direct_update), t + 0.20);
+    assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemUninstall), None);
+    assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemUsbKey), None);
+}
+
+#[test]
+fn issue_55_four_layer_2s_hold_to_uninstall_commander_and_touch_parity() {
+    let mut eng = KodoEngine::new_live();
+    let parked_ibc = SystemLifecycleUiState {
+        storage_mode: StorageMode::InternalPersistent,
+        sd_card_present: false,
+        direct_ibc_installed: true,
+        vehicle_parked: true,
+        speed_kph_x10: 0,
+        ..SystemLifecycleUiState::default()
+    };
+    let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t);
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    eng.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::System), t);
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
+
+    // Navigate to Uninstall Greenlight (row 3 when no USB Key: RevGuides, Reboot, Clear, Uninstall)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    for _ in 0..3 {
+        eng.handle_input(KodoInput::CommanderRotate(1), t);
+    }
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::UninstallStep1));
+    assert!(!eng.frame().confirm_focus_right, "Step 1 MUST default LEFT to Cancel");
+
+    // Step 1 default push cancels safely with ZERO action
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(eng.drain_actions().count(), 0);
+
+    // Re-open Step 1 -> rotate Right ("Continue") -> Push -> opens Step 2 UninstallHold (default LEFT Cancel!)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.05);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.06);
+    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::UninstallHold));
+    assert!(!eng.frame().confirm_focus_right, "Step 2 MUST default LEFT to Cancel");
+
+    // Commander Hold: rotate right -> press & hold 1.2 s -> early release -> ZERO action + ~180 ms decay!
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.08);
+    assert!(eng.frame().confirm_focus_right);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
+    assert!(eng.frame().uninstall_holding);
+    t = step_frames(&mut eng, 72, 1.0 / 60.0, t + 0.10); // 1.20 s
+    assert!(
+        (eng.frame().uninstall_hold_progress - 0.60).abs() < 0.03,
+        "1.2s / 2.0s should be ~0.60, got {}",
+        eng.frame().uninstall_hold_progress
+    );
+    assert_eq!(eng.drain_actions().count(), 0);
+    eng.handle_input(KodoInput::KeyRelease(HardKey::CommanderPush), t);
+    assert!(!eng.frame().uninstall_holding);
+    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::UninstallHold));
+    t = step_frames(&mut eng, 14, 1.0 / 60.0, t); // ~233 ms > 180 ms decay
+    assert_eq!(eng.frame().uninstall_hold_progress, 0.0);
+    assert_eq!(eng.drain_actions().count(), 0);
+
+    // Commander Hold: hold full 2.00 s continuously -> emits RequestUninstall ONCE + enters InProgress!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    t = step_frames(&mut eng, 122, 1.0 / 60.0, t); // 2.03 s
+    let actions: Vec<KodoAction> = eng.drain_actions().collect();
+    assert_eq!(
+        actions.iter().filter(|a| **a == KodoAction::RequestUninstall).count(),
+        1
+    );
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(
+        eng.frame().lifecycle_op_visible,
+        LifecycleOpState::InProgress {
+            op: LifecycleOpKind::Uninstall,
+            progress_pct: None,
+        }
+    );
+
+    // Reset back to Idle and verify Touch Hold 100% parity + drift abort + 0 ms Reverse/Moving aborts!
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t);
+    eng.open_confirm(ConfirmKind::UninstallHold);
+    let _ = eng.drain_actions().count();
+
+    // Quick touch tap on right zone (0.1 s) NEVER fires Uninstall!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 540.0,
+            y: 388.0,
+        },
+        t,
+    );
+    assert!(eng.frame().uninstall_holding);
+    t = step_frames(&mut eng, 6, 1.0 / 60.0, t);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 540.0,
+            y: 388.0,
+        },
+        t,
+    );
+    assert!(!eng.frame().uninstall_holding);
+    assert_eq!(eng.drain_actions().count(), 0);
+    t = step_frames(&mut eng, 14, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().uninstall_hold_progress, 0.0);
+
+    // Touch drift out of right zone (x < 380) aborts hold AND lifting over left does not falsely cancel!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 540.0,
+            y: 388.0,
+        },
+        t,
+    );
+    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
+    assert!(eng.frame().uninstall_hold_progress > 0.3);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 340.0,
+            y: 388.0,
+        },
+        t,
+    );
+    assert!(!eng.frame().uninstall_holding);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 260.0,
+            y: 388.0,
+        },
+        t + 0.01,
+    );
+    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::UninstallHold));
+    t = step_frames(&mut eng, 14, 1.0 / 60.0, t + 0.01);
+    assert_eq!(eng.frame().uninstall_hold_progress, 0.0);
+
+    // 0 ms FMVSS 111 Reverse preemption mid-hold!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 540.0,
+            y: 388.0,
+        },
+        t,
+    );
+    t = step_frames(&mut eng, 75, 1.0 / 60.0, t);
+    assert!(eng.frame().uninstall_hold_progress > 0.5);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().rev_w, 1.0);
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(eng.frame().uninstall_hold_progress, 0.0);
+    assert!(!eng.frame().uninstall_holding);
+    assert_eq!(eng.drain_actions().count(), 0);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.02);
+
+    // 0 ms Moving-vehicle abort mid-hold -> cancels + "Shift to Park to Uninstall"
+    eng.open_confirm(ConfirmKind::UninstallHold);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 540.0,
+            y: 388.0,
+        },
+        t + 0.04,
+    );
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t + 0.04);
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            vehicle_parked: false,
+            speed_kph_x10: 150,
+            ..parked_ibc
+        }),
+        t,
+    );
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(eng.frame().uninstall_hold_progress, 0.0);
+    assert_eq!(eng.frame().status_notice.as_str(), "Shift to Park to Uninstall");
+    assert_eq!(eng.drain_actions().count(), 0);
+
+    // Full 2.00 s continuous Touch Hold completes cleanly!
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t + 0.02);
+    eng.open_confirm(ConfirmKind::UninstallHold);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 540.0,
+            y: 388.0,
+        },
+        t + 0.04,
+    );
+    t = step_frames(&mut eng, 122, 1.0 / 60.0, t + 0.04);
+    let touch_actions: Vec<KodoAction> = eng.drain_actions().collect();
+    assert_eq!(
+        touch_actions
+            .iter()
+            .filter(|a| **a == KodoAction::RequestUninstall)
+            .count(),
+        1
+    );
+    assert_eq!(
+        eng.frame().lifecycle_op_visible,
+        LifecycleOpState::InProgress {
+            op: LifecycleOpKind::Uninstall,
+            progress_pct: None,
+        }
+    );
+    let _ = t;
+}
+
+#[test]
+fn issue_55_step3_lifecycle_op_gating_and_reverse_preemption() {
+    let mut eng = KodoEngine::new_live();
+    let t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    // 1. InProgress blocks all Commander/HardKey/Touch navigation EXCEPT 0 ms Reverse!
+    let in_prog = SystemLifecycleUiState {
+        storage_mode: StorageMode::InternalPersistent,
+        direct_ibc_installed: true,
+        op_state: LifecycleOpState::InProgress {
+            op: LifecycleOpKind::Uninstall,
+            progress_pct: Some(45),
+        },
+        ..SystemLifecycleUiState::default()
+    };
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(in_prog), t);
+    assert_eq!(eng.frame().lifecycle_op_visible, in_prog.op_state);
+    let _ = eng.drain_actions().count();
+    for input in [
+        KodoInput::CommanderRotate(1),
+        KodoInput::KeyPress(HardKey::CommanderPush),
+        KodoInput::KeyPress(HardKey::Back),
+        KodoInput::KeyPress(HardKey::Home),
+        KodoInput::KeyPress(HardKey::Nav),
+        KodoInput::KeyPress(HardKey::Music),
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 388.0,
+        },
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 388.0,
+        },
+    ] {
+        eng.handle_input(input, t + 0.02);
+    }
+    assert_eq!(eng.frame().lifecycle_op_visible, in_prog.op_state);
+    assert_eq!(eng.drain_actions().count(), 0);
+
+    // FMVSS 111 Reverse preempts Step-3 at 0 ms and restores it on Reverse release!
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.04);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().rev_w, 1.0);
+    assert_eq!(eng.frame().lifecycle_op_visible, LifecycleOpState::Idle);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.06);
+    assert_eq!(eng.frame().lifecycle_op_visible, in_prog.op_state);
+
+    // 2. Failed screen dismisses cleanly via [Done] (Touch or CommanderPush/Back) -> DismissLifecycleFailure!
+    let failed = SystemLifecycleUiState {
+        op_state: LifecycleOpState::Failed {
+            op: LifecycleOpKind::Uninstall,
+            reason: Some(InterlockBlockReason::VehicleMoving),
+            detail: StackStr::new(),
+        },
+        ..in_prog
+    };
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(failed), t + 0.08);
+    assert_eq!(eng.frame().lifecycle_op_visible, failed.op_state);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 388.0,
+        },
+        t + 0.10,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 388.0,
+        },
+        t + 0.11,
+    );
+    assert_eq!(eng.frame().lifecycle_op_visible, LifecycleOpState::Idle);
+    let actions: Vec<KodoAction> = eng.drain_actions().collect();
+    assert!(actions.contains(&KodoAction::DismissLifecycleFailure));
+}
+
+#[test]
+fn issue_55_zero_driving_hijack_passive_usb_key_prompt_and_zero_alloc() {
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+    let usb_update = VerifiedUsbKeyUi::new(UsbKeyKind::Update, "v2.1", true);
+    let usb_reinstall = VerifiedUsbKeyUi::new(UsbKeyKind::Reinstall, "v2.0", true);
+
+    // 1. 100% SILENT while driving (speed > 0 / unparked)
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            vehicle_parked: false,
+            speed_kph_x10: 500,
+            usb_key: Some(usb_update),
+            ..SystemLifecycleUiState::default()
+        }),
+        t,
+    );
+    assert!(eng.frame().confirm_active.is_none());
+    assert!(eng.find_setting_row(SettingRowId::SystemUsbKey).is_some());
+
+    // Unplug so next insertion is fresh
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState::default()),
+        t + 0.02,
+    );
+
+    // 2. 100% SILENT inside active CarPlay even while parked!
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.04);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            vehicle_parked: true,
+            usb_key: Some(usb_update),
+            ..SystemLifecycleUiState::default()
+        }),
+        t + 0.06,
+    );
+    assert!(eng.frame().confirm_active.is_none());
+
+    // Return to Home, unplug, then insert fresh Update USB Key while parked -> opens calm prompt!
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), t + 0.08);
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState::default()),
+        t + 0.10,
+    );
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            vehicle_parked: true,
+            usb_key: Some(usb_update),
+            ..SystemLifecycleUiState::default()
+        }),
+        t + 0.12,
+    );
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::UsbKeyPrompt {
+            kind: UsbKeyKind::Update,
+            version: StackStr::from_str_trunc("v2.1"),
+        })
+    );
+    assert!(!eng.frame().confirm_focus_right, "USB prompt MUST default LEFT (Not Now)");
+
+    // Auto-dismiss at 0 ms when vehicle starts moving!
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            vehicle_parked: false,
+            speed_kph_x10: 80,
+            usb_key: Some(usb_update),
+            ..SystemLifecycleUiState::default()
+        }),
+        t + 0.14,
+    );
+    assert!(eng.frame().confirm_active.is_none());
+
+    // Unplug & re-insert Reinstall USB Key parked on Home -> [Dismiss] · System -> jumps to System tab!
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState::default()),
+        t + 0.16,
+    );
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            direct_ibc_installed: true,
+            vehicle_parked: true,
+            usb_key: Some(usb_reinstall),
+            ..SystemLifecycleUiState::default()
+        }),
+        t + 0.18,
+    );
+    assert!(matches!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::UsbKeyPrompt {
+            kind: UsbKeyKind::Reinstall,
+            ..
+        })
+    ));
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.20);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.22);
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert_eq!(
+        eng.settings_cats()[eng.frame().set_cat_idx].id,
+        SettingCategoryId::System
+    );
+
+    // Auto-dismiss at 0 ms on USB unplug and Reverse; Update right-confirm emits RequestUsbUpdate!
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.24);
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState::default()),
+        t + 0.26,
+    );
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            vehicle_parked: true,
+            usb_key: Some(usb_update),
+            ..SystemLifecycleUiState::default()
+        }),
+        t + 0.28,
+    );
+    assert!(eng.frame().confirm_active.is_some());
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState::default()),
+        t + 0.30,
+    );
+    assert!(eng.frame().confirm_active.is_none());
+
+    // Confirm Update -> emits RequestUsbUpdate + enters Step-3 InProgress { UsbUpdate }
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            vehicle_parked: true,
+            usb_key: Some(usb_update),
+            ..SystemLifecycleUiState::default()
+        }),
+        t + 0.32,
+    );
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.34);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.36);
+    let actions: Vec<KodoAction> = eng.drain_actions().collect();
+    assert!(actions.contains(&KodoAction::RequestUsbUpdate));
+    assert_eq!(
+        eng.frame().lifecycle_op_visible,
+        LifecycleOpState::InProgress {
+            op: LifecycleOpKind::UsbUpdate,
+            progress_pct: None,
+        }
+    );
+
+    // Zero-alloc step() check while stepping lifecycle states
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t + 0.36);
+    assert_eq!(
+        eng.frame().lifecycle_op_visible,
+        LifecycleOpState::InProgress {
+            op: LifecycleOpKind::UsbUpdate,
+            progress_pct: None,
+        }
+    );
+    let _ = t;
+}

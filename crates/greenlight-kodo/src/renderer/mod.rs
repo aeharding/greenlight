@@ -37,7 +37,7 @@ use lazy_gl::LazySlot;
 use crate::msdf::{FontWeight, MsdfAtlas, TextAlign, TextBatcher, TextVertex};
 use crate::renderer::geometry::{smoothstep, RibbonBatcher, RibbonVertex, StackStr};
 use crate::renderer::gl::*;
-use crate::state::{KodoEngine, KodoFrameState};
+use crate::state::{KodoEngine, KodoFrameState, LifecycleOpState, FIRST_BOOT_USB_NOTICE};
 use crate::{SCREEN_H, SCREEN_W};
 use greenlight_maps::ViewportFrame;
 
@@ -163,6 +163,7 @@ pub(super) fn is_pure_black_frame(f: &KodoFrameState) -> bool {
         && f.cp_w <= 0.001
         && f.vol_alpha <= 0.015
         && (f.confirm_w <= 0.01 || f.confirm_active.is_none())
+        && matches!(f.lifecycle_op_visible, LifecycleOpState::Idle)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -608,6 +609,42 @@ impl KodoRenderer {
         }
 
         // ------------------------------------------------------------------
+        // PASS 8c: PURE-OBSIDIAN STEP-3 LIFECYCLE OP SCREEN (#55)
+        // Pure #000000 100% obsidian veil for Uninstall / USB Update / Dual-Boot
+        // Progress, Complete, and Fail-Closed Cancel screens.
+        // Strictly BELOW FMVSS 111 Reverse (0 ms Reverse preempts unconditionally!).
+        // ------------------------------------------------------------------
+        if !matches!(f.lifecycle_op_visible, LifecycleOpState::Idle) {
+            let gl = &self.gl;
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+                (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                (gl.disable)(GL_BLEND);
+                (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+                (gl.clear)(GL_COLOR_BUFFER_BIT);
+            }
+            let day_boost = 1.0 + 0.25 * f.day_w;
+            self.draw_lifecycle_op_overlay(f, day_boost);
+            if f.vol_alpha * f.wake_text > 0.015 {
+                self.draw_volume_layer(f, false);
+            }
+            if f.night_scrim_alpha > 0.002 {
+                let a = f.night_scrim_alpha.clamp(0.0, 1.0);
+                self.ribbons.clear();
+                self.ribbons.push_gradient_rect(
+                    0.0,
+                    0.0,
+                    SCREEN_W as f32,
+                    SCREEN_H as f32,
+                    [0.0, 0.0, 0.0, a],
+                    [0.0, 0.0, 0.0, a],
+                );
+                self.flush_ribbons(&ORTHO_800X480, false);
+            }
+            return;
+        }
+
+        // ------------------------------------------------------------------
         // PASS 1 & 2: Quarter-res Mist + Dual-Kawase Blur over Live CarPlay
         // Skip Mist + Base Composite when wake <= 0.18 with no CarPlay underlay:
         // both MIST_FRAG (mistVis == 0.0) and COMPOSITE_FRAG output exact #000000,
@@ -738,11 +775,38 @@ impl KodoRenderer {
         // PASS 8: FOREGROUND HUD (Rock-Steady Top Bar + Status Notice + Volume)
         // ------------------------------------------------------------------
         self.draw_top_bar(engine, f, top_bar_vis);
-        if !f.status_notice.is_empty() && f.vol_alpha < 0.05 && f.confirm_w < 0.05 && f.cp_w < 0.5 {
+        let bottom_notice = if !f.status_notice.is_empty() {
+            Some(f.status_notice.as_str())
+        } else if f.first_boot_notice_visible {
+            Some(FIRST_BOOT_USB_NOTICE)
+        } else {
+            None
+        };
+        if let Some(notice) = bottom_notice
+            && f.wake_text > 0.015
+            && f.vol_alpha < 0.05
+            && f.confirm_w < 0.05
+            && f.cp_w < 0.5
+            && f.rev_w <= 0.0
+        {
             self.ribbons.clear();
             self.text.clear();
+            // Soft feathered obsidian bottom edge when over Settings valley rows so the notice
+            // never visually competes with a peeking 5th row at y=456 (zero box/pill!).
+            if f.screen_w[1] > 0.15 {
+                let scrim_a = (0.94 * f.wake_text * f.screen_w[1]).clamp(0.0, 0.94);
+                self.ribbons.push_gradient_rect(
+                    0.0,
+                    412.0,
+                    SCREEN_W as f32,
+                    SCREEN_H as f32,
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, scrim_a],
+                );
+                self.flush_ribbons(&ORTHO_800X480, false);
+            }
             self.text.push_truncated(
-                f.status_notice.as_str(),
+                notice,
                 720.0,
                 400.0,
                 454.0,
