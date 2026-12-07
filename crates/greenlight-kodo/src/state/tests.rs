@@ -532,9 +532,12 @@ fn reverse_fmvss_111_0ms_preemption_and_touch_lockout() {
         assert_eq!(eng.frame().rev_w, 1.0);
     }
 
-    // Hardware reverse disengages -> instant 0ms return to prev_screen (FM)
+    // Hardware reverse disengages -> immediate screen return to prev_screen (FM) + smooth 160 ms blur exit!
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 2.5);
     assert_eq!(eng.frame().screen, Screen::Fm);
+    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Blurring);
+    let _ = step_frames(&mut eng, 25, 1.0 / 60.0, 2.5);
+    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Idle);
     assert_eq!(eng.frame().rev_w, 0.0);
 }
 
@@ -1041,12 +1044,13 @@ fn volume_touch_drag_usb_scrub_wrap_and_tone_presets() {
     let t = step_frames(&mut eng, 25, 1.0 / 60.0, 2.0);
     assert!(eng.frame().vol_alpha > 0.35);
 
-    // Touch drag along bottom edge (y >= 434) adjusts latched Nav stream and enforces min 4
+    // Touch drag along Concept #7 right crescent (x >= 680, y=403 bottom -> y=77 top) adjusts
+    // latched Nav stream and enforces min 4
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
-            x: 10.0,
-            y: 455.0,
+            x: 760.0,
+            y: 403.0,
         },
         t,
     );
@@ -1055,8 +1059,8 @@ fn volume_touch_drag_usb_scrub_wrap_and_tone_presets() {
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Move,
-            x: 790.0,
-            y: 455.0,
+            x: 760.0,
+            y: 77.0,
         },
         t + 0.02,
     );
@@ -1064,11 +1068,15 @@ fn volume_touch_drag_usb_scrub_wrap_and_tone_presets() {
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Up,
-            x: 790.0,
-            y: 455.0,
+            x: 760.0,
+            y: 77.0,
         },
         t + 0.03,
     );
+
+    // Let Concept #7 right-crescent Volume HUD retract cleanly before testing far-right x=764 USB scrub
+    let t = step_frames(&mut eng, 160, 1.0 / 60.0, t + 0.03);
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Hidden);
 
     // Switch to FM -> tap USB header tab (x=140, y=34) -> scrub wave near end -> auto-advances track
     eng.handle_input(KodoInput::GoScreen(Screen::Fm), t + 0.05);
@@ -1364,7 +1372,7 @@ fn fmvss_111_inhibits_sleep_and_commander_steering_during_hw_reverse() {
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
     assert!(eng.frame().awake);
 
-    // 5. Simulated Reverse (non-hardware GoScreen) still permits knob demo + instant Nav snap
+    // 5. Simulated Reverse (non-hardware GoScreen) still permits knob demo + immediate Nav exit
     eng.handle_input(KodoInput::GoScreen(Screen::Reverse), t);
     assert!(!eng.hw_reverse_engaged());
     let before = eng.steer_deg;
@@ -1372,6 +1380,8 @@ fn fmvss_111_inhibits_sleep_and_commander_steering_during_hw_reverse() {
     assert!((eng.steer_deg - (before + 4.0)).abs() < 1e-4);
     eng.handle_input(KodoInput::KeyPress(HardKey::Nav), t);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
+    t = step_frames(&mut eng, 30, 1.0 / 60.0, t);
+    let _ = t;
     assert_eq!(eng.frame().rev_w, 0.0);
 }
 
@@ -1489,12 +1499,15 @@ fn issue_28_standby_modes_120s_expiry_ssp_confirm_and_0ms_reverse_preemption() {
     t = step_frames(&mut eng, 960, 1.0 / 60.0, t);
     assert_eq!(eng.frame().carplay_status, CarPlayLinkStatus::WaitingForPhone);
 
-    // Pushing Home Stop 0 now opens Mode 2 DeviceList; pushing row 0 emits ConnectPairedDevice(0)
+    // Pushing Home Stop 0 now opens Mode 2 DeviceList; pushing row 0 opens Device Action Overlay
+    // defaulting to [0] Connect, and confirming Push emits ConnectPairedDevice(0)!
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
     assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
     assert_eq!(eng.frame().standby_mode, StandbyMode::DeviceList);
-    let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.05);
+    assert!(eng.frame().device_action_active.is_some());
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
     assert!(eng
         .drain_actions()
         .any(|a| a == KodoAction::ConnectPairedDevice(0)));
@@ -1634,23 +1647,23 @@ fn p0_4_p2_2_p2_5_silent_goscreen_nav_ducking_default_live_call_tap_and_reverse_
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
-            x: 680.0,
-            y: 455.0,
+            x: 760.0,
+            y: 120.0,
         },
         3.1,
     );
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Up,
-            x: 680.0,
-            y: 455.0,
+            x: 760.0,
+            y: 120.0,
         },
         3.12,
     );
     assert_ne!(
         eng.frame().vol_level,
         before_vol,
-        "volume filament drag during Reverse must still work when SSP confirm is hidden behind Reverse"
+        "Concept #7 right-crescent volume drag during Reverse must still work when SSP confirm is hidden behind Reverse"
     );
 }
 
@@ -3395,7 +3408,11 @@ fn drive3_reverse_camera_warmup_suppresses_error_and_fades_in_150ms() {
     );
     eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
     assert_eq!(eng.frame().screen, Screen::Reverse);
-    assert_eq!(eng.frame().rev_w, 1.0, "FMVSS 111: Reverse screen cut must remain 0 ms");
+    assert_eq!(
+        eng.frame().rev_w,
+        0.0,
+        "Drive #8: keep outgoing view crisp during ADV7182 warmup while FMVSS 111 locks Screen::Reverse at 0 ms"
+    );
     assert!(!eng.frame().camera_signal_live);
     assert!(eng.frame().camera_warming_up);
     assert!(
@@ -3420,7 +3437,7 @@ fn drive3_reverse_camera_warmup_suppresses_error_and_fades_in_150ms() {
         assert_eq!(eng.frame().reverse_video_alpha, 0.0);
     }
 
-    // (b) ADV7182 locks (IN_LOCK == 1): smoothly ramp reverse_video_alpha 0.0 -> 1.0 over 150 ms
+    // (b) ADV7182 locks (IN_LOCK == 1): smoothly ramp reverse_video_alpha 0.0 -> 1.0 over 200 ms
     //     using cubic ease-out 1 - (1 - t)^3 (zero harsh pop, unaffected by 60 Hz repeated ticks!).
     eng.handle_input(
         KodoInput::ReverseCameraSignal {
@@ -3429,6 +3446,7 @@ fn drive3_reverse_camera_warmup_suppresses_error_and_fades_in_150ms() {
         },
         t,
     );
+    assert_eq!(eng.frame().rev_w, 1.0);
     assert!(eng.frame().camera_signal_live);
     assert!(!eng.frame().camera_warming_up);
     assert!(!eng.frame().reverse_signal_unavailable);
@@ -3440,7 +3458,7 @@ fn drive3_reverse_camera_warmup_suppresses_error_and_fades_in_150ms() {
 
     let mut prev_alpha = 0.0f32;
     let mut mid_alpha = 0.0f32;
-    for i in 1..=10 {
+    for i in 1..=12 {
         t += 1.0 / 60.0;
         eng.handle_input(
             KodoInput::ReverseCameraSignal {
@@ -3456,18 +3474,18 @@ fn drive3_reverse_camera_warmup_suppresses_error_and_fades_in_150ms() {
             "fade-in alpha must be strictly increasing at step {i}: prev={prev_alpha}, cur={a}"
         );
         if i == 3 {
-            // 50 ms / 160 ms -> t = 5/16 -> 1 - (11/16)^3 ~= 0.6750
+            // 50 ms / 200 ms -> t = 0.25 -> 1 - 0.75^3 = 0.578125
             mid_alpha = a;
         }
         prev_alpha = a;
     }
     assert!(
-        (mid_alpha - (1.0 - (11.0_f32 / 16.0).powi(3))).abs() < 0.03,
-        "50 ms cubic ease-out over 160 ms should be ~0.675, got {mid_alpha}"
+        (mid_alpha - (1.0 - 0.75_f32.powi(3))).abs() < 0.03,
+        "50 ms cubic ease-out over 200 ms should be ~0.578, got {mid_alpha}"
     );
     assert!(
         (eng.frame().reverse_video_alpha - 1.0).abs() < 1e-4,
-        "alpha must reach 1.0 by 160 ms (10 frames), got {}",
+        "alpha must reach 1.0 by 200 ms (12 frames), got {}",
         eng.frame().reverse_video_alpha
     );
 }
@@ -3576,8 +3594,8 @@ fn drive3_reverse_camera_legacy_bench_fade_and_exit_reset() {
         "duplicate ReverseChanged(true) must not reset active fade"
     );
 
-    // Finish fade to 1.0
-    t = step_frames(&mut eng, 6, 1.0 / 60.0, t);
+    // Finish 200 ms fade to 1.0 (12 frames total at 60 Hz)
+    t = step_frames(&mut eng, 9, 1.0 / 60.0, t);
     assert!((eng.frame().reverse_video_alpha - 1.0).abs() < 1e-4);
 
     // (e) Exit Reverse resets fade cleanly -> next Reverse shift fades in freshly from 0.0!
@@ -3591,18 +3609,19 @@ fn drive3_reverse_camera_legacy_bench_fade_and_exit_reset() {
         0.0,
         "second Reverse entry must reset fade cleanly back to 0.0"
     );
-    t = step_frames(&mut eng, 10, 1.0 / 60.0, t + 0.04);
+    t = step_frames(&mut eng, 13, 1.0 / 60.0, t + 0.04);
     assert!((eng.frame().reverse_video_alpha - 1.0).abs() < 1e-4);
     let _ = t;
 }
 
 #[test]
-fn drive7_reverse_entry_veil_and_220ms_exit_crossfade_and_acc_off_exhale() {
+fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_exhale() {
     let mut eng = KodoEngine::new_live();
     let mut t = step_frames(&mut eng, 30, 1.0 / 60.0, 0.0);
     let home_tz_awake = eng.frame().pose_home.pos[2];
 
-    // 1. Reverse entry while warming up ramps obsidian veil 0.0 -> 0.82 over 140 ms (zero hard cut)
+    // 1. Reverse entry during <= 1.5 s ADV7182 warmup: stays 100% crisp & unblurred on outgoing
+    //    view (ZERO dimming veil, ZERO black cut, camera_warming_up=true, reverse_video_alpha=0.0).
     eng.handle_input(
         KodoInput::ReverseCameraSignal {
             locked: false,
@@ -3611,20 +3630,12 @@ fn drive7_reverse_entry_veil_and_220ms_exit_crossfade_and_acc_off_exhale() {
         t,
     );
     eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
-    assert_eq!(eng.frame().reverse_entry_veil_alpha, 0.0);
-    t = step_frames(&mut eng, 4, 1.0 / 60.0, t); // 66.7 ms
-    let mid_veil = eng.frame().reverse_entry_veil_alpha;
-    assert!(
-        mid_veil > 0.35 && mid_veil < 0.80,
-        "66.7 ms entry veil should be mid-ramp, got {mid_veil}"
-    );
-    t = step_frames(&mut eng, 6, 1.0 / 60.0, t); // 166.7 ms >= 140 ms
-    assert!(
-        (eng.frame().reverse_entry_veil_alpha - REVERSE_WARMUP_VEIL_MAX).abs() < 1e-4,
-        "entry veil must settle at 0.82"
-    );
+    t = step_frames(&mut eng, 6, 1.0 / 60.0, t);
+    assert!(eng.frame().camera_warming_up);
+    assert!(!eng.frame().reverse_signal_unavailable);
+    assert_eq!(eng.frame().reverse_video_alpha, 0.0);
 
-    // Lock CVBS -> smooth 160 ms fade-in -> settled 1.0 -> exit triggers 220 ms smooth crossfade!
+    // 2. Lock CVBS -> smooth 200 ms easeOutCubic optical crossfade (0.0 -> 1.0)!
     eng.handle_input(
         KodoInput::ReverseCameraSignal {
             locked: true,
@@ -3632,23 +3643,110 @@ fn drive7_reverse_entry_veil_and_220ms_exit_crossfade_and_acc_off_exhale() {
         },
         t,
     );
-    t = step_frames(&mut eng, 10, 1.0 / 60.0, t);
+    t = step_frames(&mut eng, 6, 1.0 / 60.0, t); // 100 ms mid-crossfade
+    assert!(
+        eng.frame().reverse_video_alpha > 0.5 && eng.frame().reverse_video_alpha < 0.99,
+        "100 ms easeOutCubic Reverse entry should be mid-crossfade, got {}",
+        eng.frame().reverse_video_alpha
+    );
+    t = step_frames(&mut eng, 8, 1.0 / 60.0, t); // 233 ms >= 200 ms
     assert!((eng.frame().reverse_video_alpha - 1.0).abs() < 1e-4);
 
+    // 3. Reverse -> Native Home exit: 160 ms Blurring -> 220 ms DissolvingToNative -> Idle!
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
     assert_eq!(eng.frame().screen, Screen::Home);
-    assert!((eng.frame().rev_w - 1.0).abs() < 1e-4);
-    assert_eq!(eng.frame().reverse_entry_veil_alpha, 0.0);
-    t = step_frames(&mut eng, 6, 1.0 / 60.0, t); // 100 ms
+    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Blurring);
+    t = step_frames(&mut eng, 5, 1.0 / 60.0, t); // 83 ms mid-blur
+    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Blurring);
     assert!(
-        eng.frame().rev_w > 0.15 && eng.frame().rev_w < 0.55,
-        "100 ms Reverse exit crossfade should be smoothly decaying, got {}",
-        eng.frame().rev_w
+        eng.frame().reverse_exit_progress > 0.4 && eng.frame().reverse_exit_progress < 0.99,
+        "83 ms Reverse exit blur should be mid-ramp, got {}",
+        eng.frame().reverse_exit_progress
     );
-    t = step_frames(&mut eng, 8, 1.0 / 60.0, t); // 233 ms >= 220 ms
-    assert_eq!(eng.frame().rev_w, 0.0, "Reverse exit crossfade must complete by 220 ms");
+    t = step_frames(&mut eng, 6, 1.0 / 60.0, t); // >= 160 ms -> DissolvingToNative
+    assert_eq!(
+        eng.frame().reverse_exit_phase,
+        ReverseExitPhase::DissolvingToNative
+    );
+    t = step_frames(&mut eng, 16, 1.0 / 60.0, t); // >= 220 ms -> Idle
+    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert_eq!(eng.frame().rev_w, 0.0);
 
-    // 2. Exit during WarmingUp (never locked) snaps rev_w=0 immediately & fades entry veil cleanly
+    // 4. Reverse -> CarPlay exit: Blurring (160 ms) -> HoldingCarPlay until CarPlayVideoReady(true)
+    //    -> UnblurringCarPlay (240 ms) -> settled crisp CarPlay!
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
+
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        t,
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    t = step_frames(&mut eng, 15, 1.0 / 60.0, t);
+    // Simulate iOS pausing CarPlay video after Borrow
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Blurring);
+    t = step_frames(&mut eng, 11, 1.0 / 60.0, t); // >= 160 ms -> HoldingCarPlay
+    assert_eq!(
+        eng.frame().reverse_exit_phase,
+        ReverseExitPhase::HoldingCarPlay
+    );
+    // Stays serenely holding blurred Reverse while awaiting fresh CarPlay DMABUF
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
+    assert_eq!(
+        eng.frame().reverse_exit_phase,
+        ReverseExitPhase::HoldingCarPlay
+    );
+    // Fresh CarPlay IDR binds -> immediately transitions to 240 ms UnblurringCarPlay!
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    t = step_frames(&mut eng, 4, 1.0 / 60.0, t);
+    assert_eq!(
+        eng.frame().reverse_exit_phase,
+        ReverseExitPhase::UnblurringCarPlay
+    );
+    t = step_frames(&mut eng, 16, 1.0 / 60.0, t); // >= 240 ms -> settled CarPlay
+    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
+
+    // 5. Home -> CarPlay choreography: 180 ms easeOutCubic Home exhale + serene hold until
+    //    CarPlayVideoReady(true) + 240 ms easeOutQuart rack-focus un-blur!
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    t = step_frames(&mut eng, 6, 1.0 / 60.0, t); // 100 ms mid-exhale
+    assert!(
+        eng.frame().home_carplay_exhale > 0.5 && eng.frame().home_carplay_exhale < 1.0,
+        "100 ms Home->CarPlay exhale should be mid-ramp, got {}",
+        eng.frame().home_carplay_exhale
+    );
+    assert_eq!(
+        eng.frame().cp_unblur,
+        0.0,
+        "Home->CarPlay must hold blurred until fresh CarPlay DMABUF binds"
+    );
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    t = step_frames(&mut eng, 6, 1.0 / 60.0, t);
+    assert!(
+        eng.frame().cp_unblur > 0.4 && eng.frame().cp_unblur < 1.0,
+        "mid-unblur should ease out smoothly, got {}",
+        eng.frame().cp_unblur
+    );
+    t = step_frames(&mut eng, 12, 1.0 / 60.0, t);
+    assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
+
+    // 6. Quick R -> D during warmup (never locked!) snaps cleanly back with ZERO blur exit
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    t = step_frames(&mut eng, 15, 1.0 / 60.0, t);
     eng.handle_input(
         KodoInput::ReverseCameraSignal {
             locked: false,
@@ -3657,14 +3755,12 @@ fn drive7_reverse_entry_veil_and_220ms_exit_crossfade_and_acc_off_exhale() {
         t,
     );
     eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
-    t = step_frames(&mut eng, 9, 1.0 / 60.0, t);
-    assert!((eng.frame().reverse_entry_veil_alpha - REVERSE_WARMUP_VEIL_MAX).abs() < 1e-4);
+    t = step_frames(&mut eng, 5, 1.0 / 60.0, t);
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Idle);
     assert_eq!(eng.frame().rev_w, 0.0);
-    t = step_frames(&mut eng, 10, 1.0 / 60.0, t);
-    assert_eq!(eng.frame().reverse_entry_veil_alpha, 0.0);
 
-    // 3. Issue #58 ACC-OFF Horizon Exhale: deterministic 220 ms cubic ease-in-out + -3% Z-recede + <=250 ms RequestDeepSleep
+    // 7. Issue #58 ACC-OFF Horizon Exhale: deterministic 220 ms cubic ease-in-out + -3% Z-recede + <=250 ms RequestDeepSleep
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::WakeSleep { awake: false }, t);
     t = step_frames(&mut eng, 6, 1.0 / 60.0, t); // 100 ms
@@ -3705,7 +3801,8 @@ fn drive7_reverse_entry_veil_and_220ms_exit_crossfade_and_acc_off_exhale() {
         "RequestDeepSleep must fire within <= 250 ms quiesce window"
     );
 
-    // 4. Drive #7 volume sync: authoritative amp level 0..3 is trusted without synthetic min-4 clamp
+    // 8. Drive #8 volume sync: authoritative amp level 0..3 is trusted without synthetic min-4 clamp
+    //    and ActiveAudioStreamChanged NEVER mutates an already-open Volume HUD stream!
     eng.handle_input(KodoInput::WakeSleep { awake: true }, t);
     eng.handle_input(
         KodoInput::AudioVolumeSync {
@@ -3719,10 +3816,16 @@ fn drive7_reverse_entry_veil_and_220ms_exit_crossfade_and_acc_off_exhale() {
     eng.step(1.0 / 60.0, t + 1.0 / 60.0);
     assert_eq!(eng.frame().vol_stream, AudioStream::Music);
     assert_eq!(eng.frame().vol_level, 2);
+    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Phone), t + 0.05);
+    assert_eq!(
+        eng.frame().vol_stream,
+        AudioStream::Music,
+        "an open Music Volume HUD must NEVER mutate into Phone mid-display"
+    );
 }
 
 #[test]
-fn drive5_bt_forget_paired_device_commander_touch_empty_state_and_reverse_preemption() {
+fn drive8_commander_first_device_action_overlay_unified_pairing_and_reverse_preemption() {
     let mut eng = KodoEngine::new_live();
     let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
     eng.set_paired_devices(&[
@@ -3733,33 +3836,45 @@ fn drive5_bt_forget_paired_device_commander_touch_empty_state_and_reverse_preemp
     assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
     assert_eq!(eng.frame().standby_mode, StandbyMode::DeviceList);
     assert_eq!(eng.frame().standby_row_idx, 0);
-    assert!(!eng.frame().row_forget_focus);
+    assert!(eng.frame().device_action_active.is_none());
 
-    // 1. HardKey::Right focuses secondary "Forget", Left & Back clear it cleanly staying on list.
-    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.02);
-    assert!(eng.frame().row_forget_focus);
-    eng.handle_input(KodoInput::KeyPress(HardKey::Left), t + 0.04);
-    assert!(!eng.frame().row_forget_focus);
-    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
-
-    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.06);
-    assert!(eng.frame().row_forget_focus);
-    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.08);
-    assert!(!eng.frame().row_forget_focus);
-    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
-
-    // 2. CommanderRotate ALWAYS resets row_forget_focus.
-    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.10);
-    assert!(eng.frame().row_forget_focus);
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.12);
+    // 1. Strict 1 click = 1 row navigation (zero hidden HardKey::Right Forget focus!)
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.02);
     assert_eq!(eng.frame().standby_row_idx, 1);
-    assert!(!eng.frame().row_forget_focus);
+    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.04);
+    assert_eq!(eng.frame().standby_row_idx, 0);
 
-    // 3. HardKey::Right + CommanderPush opens safe 2-step Confirm (default LEFT = Cancel!)
-    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.14);
-    assert!(eng.frame().row_forget_focus);
+    // 2. Pushing row 0 opens Kodo Device Action Overlay defaulting to [0] Connect!
     let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.06);
+    assert_eq!(
+        eng.frame().device_action_active,
+        Some(DeviceActionState {
+            index: 0,
+            name: StackStr::from_str_trunc("Alex's iPhone"),
+            connected: false,
+            focus_idx: 0,
+        })
+    );
+    assert_eq!(eng.drain_actions().count(), 0);
+
+    // Rotate 0 -> 1 ("Forget") -> 2 ("Cancel") -> Back closes calmly with zero action!
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.08);
+    assert_eq!(eng.frame().device_action_active.unwrap().focus_idx, 1);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.10);
+    assert_eq!(eng.frame().device_action_active.unwrap().focus_idx, 2);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12); // Cancel
+    assert!(eng.frame().device_action_active.is_none());
+    assert_eq!(eng.paired_devices().len(), 2);
+
+    // 3. Open Device Action on row 1 (connected) -> rotate to [1] Forget -> Push opens safe
+    //    2-step ConfirmKind::ForgetPairedDevice defaulting LEFT to Cancel!
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.14);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.16);
+    assert!(eng.frame().device_action_active.unwrap().connected);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.18); // focus Forget
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.20);
+    assert!(eng.frame().device_action_active.is_none());
     assert_eq!(
         eng.frame().confirm_active,
         Some(ConfirmKind::ForgetPairedDevice {
@@ -3769,32 +3884,45 @@ fn drive5_bt_forget_paired_device_commander_touch_empty_state_and_reverse_preemp
         })
     );
     assert!(!eng.frame().confirm_focus_right, "Forget confirm MUST default LEFT to Cancel!");
-    assert!(!eng.frame().row_forget_focus);
 
     // Immediate Push cancels safely (zero delete!)
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.18);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.22);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(eng.paired_devices().len(), 2);
     assert_eq!(eng.drain_actions().count(), 0);
 
-    // 4. Touch on x=700 (650..=768) on row 0 opens Confirm directly (never deletes on 1 tap!)
+    // 4. Touch parity: tapping row 0 opens Device Action Overlay -> tapping Forget (x=400, y=366)
+    //    opens Confirm -> FMVSS 111 0 ms Reverse preemption dismisses cleanly without deleting!
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
-            x: 700.0,
+            x: 400.0,
             y: STANDBY_ROW_TOP,
         },
-        t + 0.20,
+        t + 0.24,
     );
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Up,
-            x: 700.0,
+            x: 400.0,
             y: STANDBY_ROW_TOP,
         },
-        t + 0.22,
+        t + 0.26,
     );
-    assert_eq!(eng.frame().standby_row_idx, 0);
+    assert_eq!(eng.frame().device_action_active.unwrap().index, 0);
+    // FMVSS 111 0 ms Reverse dismisses Device Action Overlay cleanly!
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.28);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert!(eng.frame().device_action_active.is_none());
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.30);
+    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
+    assert!(eng.frame().device_action_active.is_none());
+
+    // Touch tap row 0 -> tap Forget (x=400, y=366) -> confirm Right ("Forget") removes row 0!
+    eng.handle_input(KodoInput::Touch { kind: TouchEventKind::Down, x: 400.0, y: STANDBY_ROW_TOP }, t + 0.32);
+    eng.handle_input(KodoInput::Touch { kind: TouchEventKind::Up, x: 400.0, y: STANDBY_ROW_TOP }, t + 0.34);
+    eng.handle_input(KodoInput::Touch { kind: TouchEventKind::Down, x: 400.0, y: 366.0 }, t + 0.36);
+    eng.handle_input(KodoInput::Touch { kind: TouchEventKind::Up, x: 400.0, y: 366.0 }, t + 0.38);
     assert_eq!(
         eng.frame().confirm_active,
         Some(ConfirmKind::ForgetPairedDevice {
@@ -3803,25 +3931,9 @@ fn drive5_bt_forget_paired_device_commander_touch_empty_state_and_reverse_preemp
             connected: false,
         })
     );
-    assert_eq!(eng.paired_devices().len(), 2);
-
-    // FMVSS 111 0 ms Reverse preemption dismisses Forget confirm safely without deleting!
-    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.24);
-    assert_eq!(eng.frame().screen, Screen::Reverse);
-    assert!(eng.frame().confirm_active.is_none());
-    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.26);
-    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
-    assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(eng.paired_devices().len(), 2);
-
-    // 5. Confirm Right ("Forget") on row 0 removes device immediately & emits ForgetPairedDevice(0)
-    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.28);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.30);
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.32); // focus Right ("Forget")
-    assert!(eng.frame().confirm_focus_right);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.40);
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.34);
-    assert!(eng.frame().confirm_active.is_none());
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.42);
     assert_eq!(eng.paired_devices().len(), 1);
     assert_eq!(eng.paired_devices()[0].name.as_str(), "Sarah's iPhone");
     assert!(eng.drain_actions().any(|a| a
@@ -3830,13 +3942,14 @@ fn drive5_bt_forget_paired_device_commander_touch_empty_state_and_reverse_preemp
             name: StackStr::from_str_trunc("Alex's iPhone"),
         }));
 
-    // 6. Forget the LAST device -> stays calmly on DeviceList with "Pair New iPhone ›" focused
+    // 5. Forget the LAST device -> stays calmly on DeviceList with "Pair New iPhone ›" focused
     //    (row 0) and does NOT auto-start BT advertising!
-    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.36);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.38);
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.40);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.44); // Device Action
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.46); // Forget
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.48); // Confirm
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.50); // Right = Forget
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.42);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.52);
     assert!(eng.paired_devices().is_empty());
     assert_eq!(eng.frame().standby_mode, StandbyMode::DeviceList);
     assert_eq!(eng.frame().standby_row_idx, 0);
@@ -3847,73 +3960,70 @@ fn drive5_bt_forget_paired_device_commander_touch_empty_state_and_reverse_preemp
         name: StackStr::from_str_trunc("Sarah's iPhone"),
     }));
     assert!(!actions.contains(&KodoAction::StartBtPairing));
-    // Subsequent authoritative empty snapshot keeps DeviceList calmly without auto-advertising.
-    eng.set_paired_devices(&[]);
-    assert_eq!(eng.frame().standby_mode, StandbyMode::DeviceList);
-    assert!(!eng.frame().pairing_active);
 
-    // 7. Settings -> CarPlay paired-device row supports HardKey::Right + Push AND Touch x=700!
+    // 6. Settings -> CarPlay: paired row opens the SAME Device Action Overlay, and "Pair New iPhone"
+    //    ALWAYS opens the unified full-screen StandbyMode::Pairing and returns cleanly to Settings on Back!
     eng.set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", false, false)]);
-    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.44);
-    eng.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay), t + 0.46);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.48); // Rail -> Pane row 0
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.54);
+    eng.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay), t + 0.56);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.58); // Rail -> Pane row 0
     for _ in 0..CARPLAY_PAIRED_START {
-        eng.handle_input(KodoInput::CommanderRotate(1), t + 0.50);
+        eng.handle_input(KodoInput::CommanderRotate(1), t + 0.60);
     }
-    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.52);
-    assert!(eng.frame().row_forget_focus);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.54);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.62);
     assert_eq!(
-        eng.frame().confirm_active,
-        Some(ConfirmKind::ForgetPairedDevice {
+        eng.frame().device_action_active,
+        Some(DeviceActionState {
             index: 0,
             name: StackStr::from_str_trunc("Driver iPhone"),
             connected: false,
+            focus_idx: 0,
         })
     );
-    // 8. P1 regression: async paired_devices reorder while Forget confirm is open MUST dismiss
-    //    the modal fail-closed instead of deleting the newly promoted phone at index 0!
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.64);
+    assert!(eng.frame().device_action_active.is_none());
+
+    // Navigate to "Pair New iPhone" in Settings -> CarPlay -> Push opens full-screen Pairing view!
+    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.66); // CARPLAY_ROW_PAIR_NEW
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.68);
+    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
+    assert_eq!(eng.frame().standby_mode, StandbyMode::Pairing);
+    assert!(eng.frame().pairing_active);
+    assert!(eng.drain_actions().any(|a| a == KodoAction::StartBtPairing));
+    // Pressing Back cancels BT pairing AND returns cleanly to Settings -> CarPlay!
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.70);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert!(!eng.frame().pairing_active);
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::CancelBtPairing { expired: false }));
+
+    // 7. P1 regression: async paired_devices reorder while DeviceAction or Forget confirm is open
+    //    MUST dismiss the overlay fail-closed instead of acting on the newly promoted phone at idx 0!
     eng.set_paired_devices(&[
         PairedDeviceUi::new("Work iPhone", false, false),
         PairedDeviceUi::new("Personal iPhone", false, false),
     ]);
-    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.56);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.58); // -> Standby DeviceList
-    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.60);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.62); // Open Forget "Work iPhone" @ idx 0
-    assert_eq!(
-        eng.frame().confirm_active,
-        Some(ConfirmKind::ForgetPairedDevice {
-            index: 0,
-            name: StackStr::from_str_trunc("Work iPhone"),
-            connected: false,
-        })
-    );
-    // Async Continuity auto-connect promotes "Personal iPhone" to index 0!
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.72);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.74); // -> Standby DeviceList
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.76); // Open DeviceAction "Work iPhone" @ idx 0
+    assert_eq!(eng.frame().device_action_active.unwrap().name.as_str(), "Work iPhone");
     eng.set_paired_devices(&[
         PairedDeviceUi::new("Personal iPhone", true, false),
         PairedDeviceUi::new("Work iPhone", false, false),
     ]);
     assert!(
-        eng.frame().confirm_active.is_none(),
-        "async reorder moving another device into index 0 MUST dismiss Forget confirm fail-closed!"
+        eng.frame().device_action_active.is_none(),
+        "async reorder moving another device into index 0 MUST dismiss Device Action fail-closed!"
     );
-    let _ = eng.drain_actions().count();
-    // Even if driver immediately pushes right after reorder, ZERO ForgetPairedDevice is emitted!
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.64);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.66);
-    assert_eq!(eng.paired_devices().len(), 2);
-    assert_eq!(eng.paired_devices()[0].name.as_str(), "Personal iPhone");
-    assert!(!eng
-        .drain_actions()
-        .any(|a| matches!(a, KodoAction::ForgetPairedDevice { .. })));
-
-    t = step_frames(&mut eng, 2, 1.0 / 60.0, t + 0.66);
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t + 0.76);
     let _ = t;
 }
 
 #[test]
-fn drive5_bt_cancel_connecting_and_settings_pairing_from_list() {
+fn drive8_bt_cancel_connecting_in_place_from_list_and_settings() {
     let mut eng = KodoEngine::new_live();
     let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
     eng.set_paired_devices(&[
@@ -3923,28 +4033,25 @@ fn drive5_bt_cancel_connecting_and_settings_pairing_from_list() {
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // -> Standby DeviceList
     assert_eq!(eng.frame().standby_mode, StandbyMode::DeviceList);
 
-    // 1. Connect row 0 -> HardKey::Right ignored while connecting -> Push cancels in-place!
+    // 1. Connect row 0 via Device Action Overlay ([0] Connect) -> 1-push instant Cancel while connecting!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02); // Open Device Action
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04); // Confirm Connect
     assert!(eng.paired_devices()[0].connecting);
     assert!(eng
         .drain_actions()
         .any(|a| a == KodoAction::ConnectPairedDevice(0)));
 
-    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.04);
-    assert!(!eng.frame().row_forget_focus, "Forget MUST be hidden while connecting");
-    // Step back onto row 0 if Right rotated (Right fell through to cmd_rotate(1) on connecting row -> rotate back)
-    if eng.frame().standby_row_idx != 0 {
-        eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.05);
-    }
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.06);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.06); // 1-push Cancel!
     assert!(!eng.paired_devices()[0].connecting);
+    assert!(eng.frame().device_action_active.is_none());
     assert_eq!(eng.frame().carplay_status, CarPlayLinkStatus::WaitingForPhone);
     assert!(eng.drain_actions().any(|a| a == KodoAction::CancelBtConnect));
 
     // 2. Touch tap on connecting row cancels immediately!
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08); // Device Action
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10); // Connect
     assert!(eng.paired_devices()[0].connecting);
     let _ = eng.drain_actions().count();
     eng.handle_input(
@@ -3953,7 +4060,7 @@ fn drive5_bt_cancel_connecting_and_settings_pairing_from_list() {
             x: 400.0,
             y: STANDBY_ROW_TOP,
         },
-        t + 0.10,
+        t + 0.12,
     );
     eng.handle_input(
         KodoInput::Touch {
@@ -3961,58 +4068,148 @@ fn drive5_bt_cancel_connecting_and_settings_pairing_from_list() {
             x: 400.0,
             y: STANDBY_ROW_TOP,
         },
-        t + 0.12,
+        t + 0.14,
     );
     assert!(!eng.paired_devices()[0].connecting);
     assert!(eng.drain_actions().any(|a| a == KodoAction::CancelBtConnect));
 
     // 3. Back while connecting: 1st Back cancels in-place (stays on DeviceList), 2nd Back goes Home!
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.14);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.16); // Device Action
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.18); // Connect
     assert!(eng.paired_devices()[0].connecting);
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.16);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.20);
     assert!(!eng.paired_devices()[0].connecting);
     assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
     assert!(eng.drain_actions().any(|a| a == KodoAction::CancelBtConnect));
-    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.18);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.22);
     assert_eq!(eng.frame().screen, Screen::Home);
 
     // 4. Selecting a different paired device cancels old attempt and connects to the new device!
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.20); // Home -> DeviceList
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.22); // Connect row 0
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.24); // Home -> DeviceList
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.26); // Device Action row 0
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.28); // Connect row 0
     assert!(eng.paired_devices()[0].connecting);
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.24); // Move to row 1
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.30); // Move to row 1
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.32); // Device Action row 1
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.26); // Connect row 1
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.34); // Connect row 1
     assert!(!eng.paired_devices()[0].connecting);
     assert!(eng.paired_devices()[1].connecting);
     assert!(eng
         .drain_actions()
         .any(|a| a == KodoAction::ConnectPairedDevice(1)));
 
-    // 5. Settings -> CarPlay: active pairing_active on "Pair New iPhone" cancels on Push,
-    //    and connecting paired device row cancels on Push!
-    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.28);
-    eng.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay), t + 0.30);
-    eng.set_pairing_state(true, 95.0, false, "Mazda Greenlight");
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.32); // Rail -> Pane row 0
-    for _ in 0..CARPLAY_ROW_PAIR_NEW {
-        eng.handle_input(KodoInput::CommanderRotate(1), t + 0.34);
+    // 5. Settings -> CarPlay: connecting paired device row cancels in-place on 1 Push!
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.36);
+    eng.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay), t + 0.38);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.40); // Rail -> Pane row 0
+    for _ in 0..(CARPLAY_PAIRED_START + 1) {
+        eng.handle_input(KodoInput::CommanderRotate(1), t + 0.42);
     }
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.36); // Cancel BT pairing!
-    assert!(!eng.frame().pairing_active);
-    assert_eq!(eng.frame().screen, Screen::Settings);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::CancelBtPairing { expired: false }));
-
-    // Row 1 (Sarah's iPhone) is still connecting -> navigate to it and Push to cancel!
-    eng.handle_input(KodoInput::CommanderRotate(2), t + 0.38); // CARPLAY_PAIRED_START + 1
-    let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.40);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.44);
     assert!(!eng.paired_devices()[1].connecting);
     assert!(eng.drain_actions().any(|a| a == KodoAction::CancelBtConnect));
-    t = step_frames(&mut eng, 2, 1.0 / 60.0, t + 0.40);
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t + 0.44);
+    let _ = t;
+}
+
+#[test]
+fn drive8_concept7_crescent_ignition_retract_pearl_hysteresis_and_wave_pulse() {
+    let mut eng = wake_engine();
+    let dt = 1.0 / 60.0;
+    let mut t = 2.0;
+
+    // 1. Silent boot TAU volume sync (`show_overlay: false`) MUST keep HUD hidden (zero boot popup!)
+    //    and snap vol_norm directly to live level so next Ignition has zero fake 0->N sweep!
+    eng.handle_input(
+        KodoInput::AudioVolumeSync {
+            stream: AudioStream::Music,
+            level: 16,
+            muted: false,
+            show_overlay: false,
+        },
+        t,
+    );
+    t = step_frames(&mut eng, 3, dt, t);
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Hidden);
+    assert_eq!(eng.frame().vol_alpha, 0.0);
+    assert!((eng.frame().vol_norm - 0.40).abs() < 0.005);
+
+    // 2. Auto Daylight Pearl <-> Night Smoked hysteresis on CarPlay vs native dark Kodo Home
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    eng.handle_input(KodoInput::RightEdgeLuma(Some(180)), t);
+    t = step_frames(&mut eng, 2, dt, t);
+    assert!(
+        eng.frame().vol_pearl_w > 0.99,
+        "hidden HUD on bright CarPlay (>=168) snaps immediately to Pearl so Ignition never flashes dark"
+    );
+    // Middle hysteresis band (133..=167) MUST hold Pearl cleanly
+    eng.handle_input(KodoInput::RightEdgeLuma(Some(150)), t);
+    t = step_frames(&mut eng, 2, dt, t);
+    assert!(eng.frame().vol_pearl_w > 0.99);
+    // Drop <= 132 -> Night Smoked
+    eng.handle_input(KodoInput::RightEdgeLuma(Some(120)), t);
+    t = step_frames(&mut eng, 2, dt, t);
+    assert!(eng.frame().vol_pearl_w < 0.01);
+    // Native dark Kodo Home ALWAYS stays Night Smoked even if CarPlay right-edge luma was bright
+    eng.handle_input(KodoInput::RightEdgeLuma(Some(240)), t);
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    t = step_frames(&mut eng, 2, dt, t);
+    assert!(eng.frame().vol_pearl_w < 0.01);
+
+    // 3. Kodo Crescent Ignition (280 ms) + directional wave breath + quarter-tick glint + Hold + Retract (320 ms)
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    eng.handle_input(KodoInput::VolumeDelta(6), t); // 16 -> 22 (crosses 0.50 quarter-tick!)
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Entering);
+    t = step_frames(&mut eng, 5, dt, t); // ~83 ms into 280 ms Ignition
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Entering);
+    assert!(eng.frame().vol_anim_t > 0.20 && eng.frame().vol_anim_t < 0.40);
+    assert!(
+        eng.frame().vol_wave_pulse > 0.15,
+        "volume UP must expand directional acoustic waves (+pulse), got {}",
+        eng.frame().vol_wave_pulse
+    );
+    t = step_frames(&mut eng, 16, dt, t); // past 280 ms -> Shown
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Shown);
+    assert!(
+        eng.frame().vol_tick_flash[1] > 0.0,
+        "crossing 50% must glint quarter-tick #1"
+    );
+
+    // Volume DOWN drives negative directional wave breath (reverses cleanly within ~150 ms)
+    eng.handle_input(KodoInput::VolumeDelta(-4), t);
+    t = step_frames(&mut eng, 10, dt, t);
+    assert!(
+        eng.frame().vol_wave_pulse < -0.10,
+        "volume DOWN must contract directional acoustic waves (-pulse), got {}",
+        eng.frame().vol_wave_pulse
+    );
+
+    // Wait 1.8 s hold -> mid-Exiting (~50%), then verify seamless mid-retract reversal!
+    t = step_frames(&mut eng, 108, dt, t);
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Exiting);
+    let mid_exit_t = eng.frame().vol_anim_t;
+    assert!(mid_exit_t > 0.10 && mid_exit_t < 0.90);
+    eng.handle_input(KodoInput::VolumeDelta(1), t);
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Entering);
+    assert!(
+        (eng.frame().vol_anim_t - (1.0 - mid_exit_t)).abs() < 0.02,
+        "mid-retract reversal must resume seamlessly at 1.0 - exit_t"
+    );
+
+    // 4. Mute preserves remembered level (vol_remembered_norm) while cross-morphing mute_s -> 1.0
+    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t);
+    t = step_frames(&mut eng, 25, dt, t);
+    assert!(eng.frame().vol_muted);
+    assert_eq!(eng.frame().vol_level, 0);
+    assert!(eng.frame().vol_remembered_norm > 0.40);
+    assert!(eng.frame().vol_mute_s > 0.90);
+
+    // Full Eclipse Retract after 2.0 s muted hold -> Hidden
+    t = step_frames(&mut eng, 150, dt, t);
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Hidden);
+    assert_eq!(eng.frame().vol_alpha, 0.0);
     let _ = t;
 }

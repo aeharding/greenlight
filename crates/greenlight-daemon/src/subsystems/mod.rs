@@ -40,9 +40,10 @@ pub use hw_adapters::linux_adapters;
 use crate::pairing::TimezoneChoice;
 use crate::persistence::PersistRuntime;
 use greenlight_carplay::{
-    encode_nmea_bundle, BenchLocationFeed, ButtonRouter, ButtonRouterConfig, CallTimerTracker,
-    ContinuityCommand, Entity, ModeArbitrator, ModeEffect, NightModeSync, NmeaSentenceMask,
-    OemIconSet, RouteAction, MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB,
+    encode_nmea_bundle, BenchLocationFeed, BorrowReason, ButtonRouter, ButtonRouterConfig,
+    CallTimerTracker, ContinuityCommand, Entity, ModeArbitrator, ModeChangeRequest, ModeEffect,
+    ModeTransferType, NightModeSync, NmeaSentenceMask, OemIconSet, ResourceConstraint, RouteAction,
+    MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB,
 };
 use greenlight_hal::{
     AudioStream as HalAudioStream, BacklightState, CarCommand, CarKey, DisplayCommand,
@@ -223,6 +224,15 @@ pub struct DaemonSubsystems<A: AudioHardware, B: BacklightSink> {
     pub(super) location_mask: NmeaSentenceMask,
     pub(super) bench_gps_feed: Option<BenchLocationFeed>,
     pub(super) startup_vol_cap: Option<u8>,
+    /// Last external TAU/Bose amplifier volume snapshot `(stream, level, max, muted)`.
+    /// `None` until the unsolicited boot status arrives (hydrated silently with zero popup!).
+    pub(super) last_external_amp_vol: Option<(KodoAudioStream, u8, u8, bool)>,
+    /// True once `ModeArbitrator` actually borrowed `MainScreen` for live Reverse camera video
+    /// (deferred during ~1.2 s ADV7182 warmup so CarPlay stays live & crisp until CVBS locks).
+    pub(super) reverse_screen_borrowed: bool,
+    /// Deferred `ChangeModes(MainScreen Borrow Accessory)` request held until `CAMERA_SIGNAL: locked=true`
+    /// or the 1.5 s FMVSS 111 warmup fault timer expires (Drive #8 zero-black-gap Reverse entry).
+    pub(super) pending_reverse_borrow_req: Option<ModeChangeRequest>,
 
     continuity_outbox: VecDeque<ContinuityCommand>,
     hal_outbox: VecDeque<CarCommand>,
@@ -287,6 +297,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             location_mask: NmeaSentenceMask::iap2_standard(),
             bench_gps_feed,
             startup_vol_cap: None, // Wired for future Issue #27 schema extension
+            last_external_amp_vol: None,
+            reverse_screen_borrowed: false,
+            pending_reverse_borrow_req: None,
             continuity_outbox: VecDeque::with_capacity(16),
             hal_outbox: VecDeque::with_capacity(16),
             vip_tx_outbox: VecDeque::with_capacity(8),
@@ -338,6 +351,12 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
 
     pub fn backlight_state(&self) -> BacklightState {
         self.backlight.state()
+    }
+
+    /// Returns `true` once `ChangeModes(MainScreen Borrow Accessory)` has been dispatched to
+    /// `carplay-rx` for the active Reverse engagement (false during ~1.2 s ADV7182 warmup).
+    pub fn is_reverse_screen_borrowed(&self) -> bool {
+        self.reverse_screen_borrowed
     }
 
     #[cfg(test)]
@@ -491,13 +510,88 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         }
         engine.handle_input(KodoInput::ReverseChanged { engaged }, now_s);
         let effects = self.modes.set_reverse_engaged(engaged);
-        self.apply_mode_effects(&effects, now_ms, engine, now_s);
+        if engaged {
+            self.reverse_screen_borrowed = false;
+            self.pending_reverse_borrow_req = None;
+            // Drive #8: Lock CarPlay HID & ModeArbitrator FMVSS 111 state at 0 ms, while deferring
+            // ONLY the wire `ChangeModes(MainScreen Borrow ReverseCamera)` until `CAMERA_SIGNAL: locked=true`
+            // (or >1.5 s fault) so iOS keeps streaming CarPlay cleanly during the ~1.2 s ADV7182 warmup!
+            let mut immediate_effects = Vec::with_capacity(effects.len());
+            for eff in effects {
+                if let ModeEffect::SendModeChange(ref req) = eff
+                    && req.screen.is_some_and(|s| {
+                        s.transfer == ModeTransferType::Borrow
+                            && s.reason == Some(BorrowReason::ReverseCamera)
+                    })
+                {
+                    self.pending_reverse_borrow_req = Some(req.clone());
+                } else {
+                    immediate_effects.push(eff);
+                }
+            }
+            self.apply_mode_effects(&immediate_effects, now_ms, engine, now_s);
+        } else {
+            self.pending_reverse_borrow_req = None;
+            let was_borrowed = self.reverse_screen_borrowed;
+            self.reverse_screen_borrowed = false;
+            if was_borrowed {
+                self.apply_mode_effects(&effects, now_ms, engine, now_s);
+            } else {
+                // Shifted R -> D before CVBS ever locked (never sent Borrow to iOS): suppress the
+                // matching Unborrow so iOS never sees an orphan Unborrow, while keeping all local
+                // focus restoration & pending permanent Take syncs intact!
+                let filtered: Vec<ModeEffect> = effects
+                    .into_iter()
+                    .filter(|eff| {
+                        !matches!(
+                            eff,
+                            ModeEffect::SendModeChange(req)
+                                if req.screen.is_some_and(|s| {
+                                    s.transfer == ModeTransferType::Unborrow
+                                        && s.reason == Some(BorrowReason::ReverseCamera)
+                                })
+                        )
+                    })
+                    .collect();
+                self.apply_mode_effects(&filtered, now_ms, engine, now_s);
+            }
+        }
         if !engaged
             && self.modes.carplay_connected()
             && self.modes.screen_owner() == Entity::Controller
         {
             // Protect returning from Reverse straight into CarPlay from stale Accessory echoes
             self.arm_carplay_focus_grace(now_ms);
+        }
+    }
+
+    /// Flush the deferred CarPlay `ChangeModes(MainScreen Borrow Accessory)` once ADV7182 CVBS
+    /// locks (`locked == true`) or the 1.5 s FMVSS 111 warmup timeout trips (`signal_unavailable`).
+    pub fn on_reverse_camera_signal(&mut self, locked: bool, signal_unavailable: bool) {
+        if !self.modes.is_reverse_active()
+            || self.reverse_screen_borrowed
+            || (!locked && !signal_unavailable)
+        {
+            return;
+        }
+        let req = self.pending_reverse_borrow_req.take().or_else(|| {
+            self.modes.carplay_connected().then(|| ModeChangeRequest {
+                screen: Some(greenlight_carplay::modes::ResourceTransfer {
+                    transfer: ModeTransferType::Borrow,
+                    entity: Entity::Accessory,
+                    reason: Some(BorrowReason::ReverseCamera),
+                    take_constraint: Some(ResourceConstraint::Never),
+                    borrow_constraint: Some(ResourceConstraint::Never),
+                }),
+                ..Default::default()
+            })
+        });
+        if let Some(request) = req {
+            self.reverse_screen_borrowed = true;
+            self.push_continuity(ContinuityCommand::ChangeModes { request });
+            gl_log!(
+                "REVERSE_SCREEN_BORROW: sent (locked={locked} unavailable={signal_unavailable})"
+            );
         }
     }
 

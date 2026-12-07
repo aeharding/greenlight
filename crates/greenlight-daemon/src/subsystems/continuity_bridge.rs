@@ -66,6 +66,32 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         video_live && !was_connected && engine.frame().screen == Screen::CarPlay
     }
 
+    /// Tear down the active CarPlay Wi-Fi RTSP/iAP2 session in `carplay-rx` (v3.7.0+) and clear
+    /// `/var/lib/greenlight/carplay/bt-last.txt` when forgetting a paired iPhone or clearing all
+    /// pairings (Drive #8 — eliminates the post-Forget `"Discoverability Paused"` loop!).
+    pub fn on_disconnect_carplay_session(
+        &mut self,
+        bt_mac: Option<String>,
+        force_local_teardown: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        gl_log!(
+            "CARPLAY_DISCONNECT_SESSION: bt_mac={bt_mac:?} clear_bt_last=true force_local={force_local_teardown}"
+        );
+        self.push_continuity(ContinuityCommand::DisconnectSession {
+            clear_bt_last: true,
+            bt_mac,
+        });
+        if force_local_teardown {
+            self.continuity_session_active = false;
+            self.prev_video_live = false;
+            self.video_drop_since_ms = None;
+            self.on_carplay_connected(false, now_ms, engine, now_s);
+        }
+    }
+
     /// Handle CarPlay connectivity change (from either `video_ipc`/`projection_shm` or Continuity IPC).
     pub fn on_carplay_connected(
         &mut self,

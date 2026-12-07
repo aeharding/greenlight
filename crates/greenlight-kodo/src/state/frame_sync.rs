@@ -6,9 +6,11 @@ use super::data::{compute_map_scale_bar, HOME_ITEMS};
 use super::glyph::morph_glyph_into;
 use super::pose::ComputedPoses;
 use super::{
-    reverse_fade_ease_out, AudioStream, KodoEngine, LifecycleOpState, MapFrameState,
-    MapOrientation, Screen, MAP_ZOOM_MAX, MAP_ZOOM_MIN, REVERSE_WARMUP_TIMEOUT_SECS,
-    SET_ROW_PITCH, SET_VISIBLE_ROWS, UNINSTALL_HOLD_SECS,
+    ease_out_cubic, ease_out_quart, reverse_fade_ease_out, AudioStream, DeviceActionState,
+    KodoEngine, LifecycleOpState, MapFrameState, MapOrientation, ReverseExitPhase, Screen,
+    CARPLAY_UNBLUR_SECS, HOME_TO_CARPLAY_EXHALE_SECS, MAP_ZOOM_MAX, MAP_ZOOM_MIN,
+    REVERSE_EXIT_BLUR_SECS, REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS,
+    REVERSE_WARMUP_TIMEOUT_SECS, SET_ROW_PITCH, SET_VISIBLE_ROWS, UNINSTALL_HOLD_SECS,
 };
 
 impl KodoEngine {
@@ -20,8 +22,13 @@ impl KodoEngine {
         self.springs.bg_w2.target = (1.0 - (hs - 2.0).abs()).max(0.0);
         self.springs.bg_w3.target = (hs - 2.0).max(0.0);
         let cp_live_scroll = (1.0 - hs).max(0.0);
+        let warming_passthrough = is_rev
+            && !self.camera_signal_live
+            && self.camera_warming_up
+            && self.reverse_warmup_elapsed_s <= REVERSE_WARMUP_TIMEOUT_SECS;
         self.springs.cp_bg_vis.target =
-            if base_screen == Screen::Home && self.carplay_live && !is_rev {
+            if base_screen == Screen::Home && self.carplay_live && (!is_rev || warming_passthrough)
+            {
                 cp_live_scroll
             } else {
                 0.0
@@ -77,9 +84,47 @@ impl KodoEngine {
         } else {
             0.0
         };
-        self.frame.reverse_entry_veil_alpha = self.reverse_entry_veil_alpha;
+        self.frame.reverse_exit_phase = self.reverse_exit_phase;
+        self.frame.reverse_exit_progress = match self.reverse_exit_phase {
+            ReverseExitPhase::Idle => 0.0,
+            ReverseExitPhase::Blurring => {
+                ease_out_cubic(self.reverse_exit_elapsed_s, REVERSE_EXIT_BLUR_SECS)
+            }
+            ReverseExitPhase::HoldingCarPlay => 1.0,
+            ReverseExitPhase::UnblurringCarPlay => {
+                ease_out_quart(self.reverse_exit_elapsed_s, REVERSE_EXIT_CARPLAY_UNBLUR_SECS)
+            }
+            ReverseExitPhase::DissolvingToNative => {
+                ease_out_cubic(self.reverse_exit_elapsed_s, REVERSE_EXIT_NATIVE_DISSOLVE_SECS)
+            }
+        };
         self.frame.reverse_signal_unavailable =
             is_rev && !self.camera_signal_live && !warmup_active;
+        self.frame.carplay_video_ready = self.carplay_video_ready;
+        self.frame.home_carplay_exhale = if self.screen == Screen::CarPlay
+            && self.home_carplay_exhale_active
+            && self.reverse_exit_phase == ReverseExitPhase::Idle
+        {
+            ease_out_cubic(
+                self.home_carplay_exhale_elapsed_s,
+                HOME_TO_CARPLAY_EXHALE_SECS,
+            )
+        } else {
+            0.0
+        };
+        self.frame.cp_unblur = if self.screen == Screen::CarPlay
+            && self.reverse_exit_phase == ReverseExitPhase::Idle
+        {
+            if self.carplay_video_ready {
+                ease_out_quart(self.cp_unblur_elapsed_s, CARPLAY_UNBLUR_SECS)
+            } else {
+                0.0
+            }
+        } else if is_rev && warmup_active && self.prev_screen == Screen::CarPlay {
+            if self.carplay_video_ready { 1.0 } else { 0.0 }
+        } else {
+            self.springs.cp_w.v.clamp(0.0, 1.0)
+        };
         self.frame.is_24h = self.is_24h_enabled();
         self.frame.ripple = self.ripple_energy;
         self.frame.cp_wave = self.cp_wave;
@@ -103,14 +148,24 @@ impl KodoEngine {
         self.frame.standby_mode = self.standby_mode;
         self.frame.standby_row_idx = self.standby_row_idx;
         self.frame.standby_row_y = self.springs.standby_row_y.v;
-        self.frame.row_forget_focus = self.row_forget_focus;
         self.frame.pairing_active = self.pairing_active;
         self.frame.pairing_remaining_s = self.pairing_remaining_s;
         self.frame.pairing_expired = self.pairing_expired;
         self.frame.bt_adapter_name = self.bt_adapter_name;
 
-        // FMVSS 111: Confirmation overlay, 2.0s Hold progress, first-boot USB notice & Step-3 op
-        // overlay are unconditionally suppressed at 0 ms during Reverse!
+        // FMVSS 111: Device Action, Confirmation overlay, 2.0s Hold progress, first-boot USB notice
+        // & Step-3 op overlay are unconditionally suppressed at 0 ms during Reverse!
+        self.frame.device_action_active = if is_rev { None } else { self.device_action };
+        self.frame.device_action_w = if is_rev {
+            0.0
+        } else {
+            self.springs.device_action_w.v
+        };
+        self.frame.device_action_focus_x = self.device_action.map_or(
+            self.springs.device_action_focus_x.v,
+            |_| self.springs.device_action_focus_x.v,
+        );
+        let _ = DeviceActionState::focus_x_for(0);
         self.frame.confirm_active = if is_rev { None } else { self.confirm };
         self.frame.confirm_w = if is_rev { 0.0 } else { self.springs.confirm_w.v };
         self.frame.confirm_focus_right = self.confirm_focus_right;
@@ -125,7 +180,7 @@ impl KodoEngine {
         self.frame.first_boot_notice_visible = !is_rev
             && self.lifecycle.first_boot_usb_notice
             && matches!(self.lifecycle.op_state, LifecycleOpState::Idle)
-            && self.springs.vol_alpha.v < 0.05
+            && self.effective_vol_alpha() < 0.05
             && self.springs.confirm_w.v < 0.05
             && self.springs.cp_w.v < 0.5;
         self.frame.lifecycle = self.lifecycle;
@@ -166,6 +221,10 @@ impl KodoEngine {
         let cur_vol_stream = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
         let is_muted = cur_vol_stream == AudioStream::Music
             && (self.music_muted || self.vol_music == 0);
+        self.frame.vol_phase = self.vol_phase;
+        self.frame.vol_anim_t = self.vol_anim_t;
+        self.frame.vol_alpha = self.effective_vol_alpha();
+        self.frame.vol_remembered_norm = self.current_vol_remembered_norm(cur_vol_stream);
         self.frame.vol_stream = cur_vol_stream;
         self.frame.vol_muted = is_muted;
         self.frame.vol_level = if is_muted {
@@ -174,6 +233,7 @@ impl KodoEngine {
             self.stream_volume(cur_vol_stream)
         };
         self.frame.vol_impulse = self.vol_impulse;
+        self.frame.vol_tick_flash = self.vol_tick_flash;
         self.frame.active_call_secs = if self.live_mode {
             self.external_call_secs
         } else {
@@ -355,9 +415,16 @@ impl KodoEngine {
         self.frame.fm_energy = self.springs.fm_energy.v;
         self.frame.audio_rms = audio_rms;
 
-        // Volume
-        self.frame.vol_alpha = self.springs.vol_alpha.v;
+        // Volume (Concept #7 Sculpted Right Crescent)
+        self.frame.vol_phase = self.vol_phase;
+        self.frame.vol_anim_t = self.vol_anim_t;
+        self.frame.vol_alpha = self.effective_vol_alpha();
         self.frame.vol_norm = self.springs.vol_norm.v;
+        self.frame.vol_energy = self.springs.vol_energy.v;
+        self.frame.vol_wave_pulse = self.springs.vol_wave_pulse.v;
+        self.frame.vol_mute_s = self.springs.vol_mute_s.v;
+        self.frame.vol_pearl_w = self.springs.vol_pearl_w.v;
+        self.frame.vol_tick_flash = self.vol_tick_flash;
         self.frame.vol_label_w = self.springs.vol_label_w.v;
         self.frame.vol_rgb = [
             self.springs.vol_cr.v,

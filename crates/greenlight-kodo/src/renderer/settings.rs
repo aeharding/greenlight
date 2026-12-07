@@ -6,8 +6,8 @@ use super::{day_mix, KodoRenderer};
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::smoothstep;
 use crate::state::{
-    format_mm_ss, settings_cat_x, settings_cat_y, KodoEngine, KodoFrameState, SettingKind,
-    SettingRowId, SettingsZone,
+    settings_cat_x, settings_cat_y, KodoEngine, KodoFrameState, SettingKind, SettingRowId,
+    SettingsZone,
 };
 
 /// Real 7-inch Mazda backlit TN-LVDS floor for safety-inhibited Settings rows (`#55`).
@@ -421,53 +421,6 @@ impl KodoRenderer {
                             TextAlign::Right,
                             [0.80, 0.86, 0.92, row_alpha],
                         );
-                    } else if row.id == SettingRowId::CarPlayPairNew && f.pairing_active {
-                        // Active BT pairing countdown + 1-step Cancel right on the Pair New iPhone row
-                        let rem = format_mm_ss(f.pairing_remaining_s.ceil());
-                        self.text.push_text(
-                            rem.as_str(),
-                            636.0,
-                            y,
-                            FontWeight::Medium,
-                            19.0,
-                            TextAlign::Right,
-                            [0.655, 0.953, 0.816, row_alpha],
-                        );
-                        self.ribbons.push_segment(
-                            652.0,
-                            y - 9.0,
-                            652.0,
-                            y + 9.0,
-                            1.2,
-                            [1.0, 1.0, 1.0, 0.22 * row_alpha],
-                            false,
-                        );
-                        let cancel_a = if is_foc {
-                            row_alpha
-                        } else {
-                            day_mix(0.82, 0.92, f.day_w) * row_alpha
-                        };
-                        self.text.push_text(
-                            "Cancel",
-                            736.0,
-                            y,
-                            FontWeight::Medium,
-                            20.0,
-                            TextAlign::Right,
-                            [1.0, 1.0, 1.0, cancel_a],
-                        );
-                        if is_foc {
-                            self.ribbons.push_tapered_h_beam(
-                                704.0,
-                                y + 22.0,
-                                29.0,
-                                1.4,
-                                3.6,
-                                1.25,
-                                [0.95, 0.98, 1.0, 0.78 * set_vis * day_boost],
-                                16,
-                            );
-                        }
                     } else if let SettingRowId::CarPlayPairedDevice(dev_idx) = row.id
                         && let Some(dev) = engine.paired_devices().get(dev_idx)
                     {
@@ -516,87 +469,30 @@ impl KodoRenderer {
                                     16,
                                 );
                             }
-                        } else if is_foc {
-                            let (pri_txt, pri_w, pri_col) = if dev.connected {
-                                (
-                                    "Connected",
-                                    FontWeight::Medium,
-                                    [0.525, 0.937, 0.675, row_alpha],
-                                )
-                            } else if !f.row_forget_focus {
-                                ("Connect", FontWeight::Medium, [1.0, 1.0, 1.0, row_alpha])
-                            } else {
-                                (
-                                    "Connect",
-                                    FontWeight::Regular,
-                                    [0.796, 0.835, 0.882, day_mix(0.76, 0.88, f.day_w) * row_alpha],
-                                )
-                            };
+                        } else if dev.connected {
                             self.text.push_text(
-                                pri_txt,
-                                636.0,
-                                y,
-                                pri_w,
-                                19.0,
-                                TextAlign::Right,
-                                pri_col,
-                            );
-                            self.ribbons.push_segment(
-                                652.0,
-                                y - 9.0,
-                                652.0,
-                                y + 9.0,
-                                1.2,
-                                [1.0, 1.0, 1.0, 0.22 * row_alpha],
-                                false,
-                            );
-                            let (fgt_w, fgt_col) = if f.row_forget_focus {
-                                (FontWeight::Medium, [0.992, 0.902, 0.541, row_alpha])
-                            } else {
-                                (
-                                    FontWeight::Regular,
-                                    [0.992, 0.860, 0.560, day_mix(0.76, 0.88, f.day_w) * row_alpha],
-                                )
-                            };
-                            self.text.push_text(
-                                "Forget",
+                                "Connected  ›",
                                 736.0,
                                 y,
-                                fgt_w,
-                                19.0,
+                                FontWeight::Medium,
+                                20.0,
                                 TextAlign::Right,
-                                fgt_col,
+                                [0.525, 0.937, 0.675, row_alpha],
                             );
-                            if f.row_forget_focus {
-                                self.ribbons.push_tapered_h_beam(
-                                    705.0,
-                                    y + 22.0,
-                                    27.0,
-                                    1.4,
-                                    3.6,
-                                    1.25,
-                                    [0.992, 0.840, 0.480, 0.84 * set_vis * day_boost],
-                                    16,
-                                );
-                            }
                         } else {
-                            let hcol = if dev.connected {
-                                [0.525, 0.937, 0.675, row_alpha]
+                            let chev_col = if is_foc {
+                                [1.0, 1.0, 1.0, row_alpha]
                             } else {
-                                [0.886, 0.910, 0.941, day_mix(0.80, 0.92, f.day_w) * row_alpha]
+                                [0.886, 0.910, 0.941, day_mix(0.72, 0.88, f.day_w) * row_alpha]
                             };
                             self.text.push_text(
-                                hint.as_str(),
+                                "›",
                                 736.0,
                                 y,
-                                if dev.connected {
-                                    FontWeight::Medium
-                                } else {
-                                    FontWeight::Regular
-                                },
-                                21.0,
+                                FontWeight::Medium,
+                                24.0,
                                 TextAlign::Right,
-                                hcol,
+                                chev_col,
                             );
                         }
                     } else {

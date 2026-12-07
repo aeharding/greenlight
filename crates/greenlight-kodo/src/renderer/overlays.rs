@@ -2,16 +2,174 @@
 
 use core::fmt::Write;
 
+use super::geometry::{concept7_motion, concept7_night_accent};
 use super::{day_mix, format_mm_ss, KodoRenderer, ORTHO_800X480};
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::gl::*;
 use crate::state::{
-    format_ssp_passkey, AudioSource, AudioStream, CarPlayLinkStatus, ConfirmKind, KodoEngine,
-    KodoFrameState, LifecycleOpKind, LifecycleOpState, UsbKeyKind,
+    format_ssp_passkey, AudioSource, CarPlayLinkStatus, ConfirmKind, KodoEngine, KodoFrameState,
+    LifecycleOpKind, LifecycleOpState, Screen, UsbKeyKind,
 };
 use crate::{SCREEN_H, SCREEN_W};
 
 impl KodoRenderer {
+    /// PASS 8b-0: Commander-First Zero-Box Device Action Overlay (Drive #8 Option B).
+    /// Opens when pushing/tapping any non-connecting paired iPhone row in Standby DeviceList or
+    /// Settings -> CarPlay: Phone Name + status above curved Horizon (y=244), 3 spacious
+    /// open-space actions below at x=185 / x=400 / x=615 (`Connect`/`Open CarPlay` | `Forget` | `Cancel`).
+    /// Zero new shaders; preempted unconditionally at 0 ms by FMVSS 111 Reverse!
+    pub(super) fn draw_device_action_overlay(&mut self, f: &KodoFrameState, day_boost: f32) {
+        let Some(da) = f.device_action_active else {
+            return;
+        };
+        let a = f.device_action_w.clamp(0.0, 1.0);
+        if a <= 0.01 {
+            return;
+        }
+
+        self.ribbons.clear();
+        self.text.clear();
+
+        // 1. 94% smoked obsidian full-screen veil (zero modal box!)
+        self.ribbons.push_gradient_rect(
+            0.0,
+            0.0,
+            SCREEN_W as f32,
+            SCREEN_H as f32,
+            [0.020, 0.026, 0.042, 0.94 * a],
+            [0.014, 0.018, 0.030, 0.95 * a],
+        );
+
+        // 2. Above Horizon (y=244): Phone Name (36px Med white, y=172) + honest status (22px Reg, y=214)
+        let title = if da.name.is_empty() {
+            "iPhone"
+        } else {
+            da.name.as_str()
+        };
+        self.text.push_truncated(
+            title,
+            720.0,
+            400.0,
+            172.0,
+            FontWeight::Medium,
+            36.0,
+            TextAlign::Center,
+            [1.0, 1.0, 1.0, a],
+        );
+        let (status_txt, status_col, horiz_rgb) = if da.connected {
+            (
+                "Connected",
+                [0.525, 0.937, 0.675, a],
+                [0.64, 0.96, 0.82],
+            )
+        } else {
+            (
+                "Paired iPhone",
+                [0.580, 0.639, 0.722, a],
+                [0.78, 0.88, 0.98],
+            )
+        };
+        self.text.push_text(
+            status_txt,
+            400.0,
+            214.0,
+            FontWeight::Regular,
+            22.0,
+            TextAlign::Center,
+            status_col,
+        );
+
+        // 3. Curved Horizon Line at y=244
+        self.ribbons
+            .push_tinted_curved_horizon(244.0, 19.0, horiz_rgb, None, a, day_boost);
+
+        // 4. Below Horizon (y=366): 3 spacious horizontal actions at x=185, x=400, x=615
+        struct ActionSlot<'a> {
+            label: &'a str,
+            cx: f32,
+            rgb: [f32; 3],
+            beam_rgb: [f32; 3],
+            beam_half_w: f32,
+        }
+        let primary_label = if da.connected {
+            "Open CarPlay"
+        } else {
+            "Connect"
+        };
+        let actions = [
+            ActionSlot {
+                label: primary_label,
+                cx: 185.0,
+                rgb: [0.655, 0.953, 0.816], // #A7F3D0
+                beam_rgb: [0.525, 0.937, 0.760],
+                beam_half_w: if da.connected { 84.0 } else { 62.0 },
+            },
+            ActionSlot {
+                label: "Forget",
+                cx: 400.0,
+                rgb: [0.992, 0.902, 0.541], // #FDE68A
+                beam_rgb: [0.992, 0.840, 0.480],
+                beam_half_w: 54.0,
+            },
+            ActionSlot {
+                label: "Cancel",
+                cx: 615.0,
+                rgb: [0.886, 0.910, 0.941], // #E2E8F0
+                beam_rgb: [0.95, 0.97, 1.0],
+                beam_half_w: 54.0,
+            },
+        ];
+
+        let foc = &actions[da.focus_idx.min(2)];
+        let foc_beam_rgb = foc.beam_rgb;
+        let foc_half_w = foc.beam_half_w;
+        self.ribbons.push_gaussian_aura(
+            f.device_action_focus_x,
+            368.0,
+            foc_half_w + 22.0,
+            34.0,
+            [foc_beam_rgb[0], foc_beam_rgb[1], foc_beam_rgb[2], 0.14 * a],
+        );
+        self.ribbons.push_tapered_h_beam(
+            f.device_action_focus_x,
+            392.0,
+            foc_half_w,
+            1.4,
+            4.6,
+            1.25,
+            [
+                foc_beam_rgb[0],
+                foc_beam_rgb[1],
+                foc_beam_rgb[2],
+                (0.86 * a * day_boost).min(1.0),
+            ],
+            28,
+        );
+
+        for (i, slot) in actions.iter().enumerate() {
+            let is_foc = i == da.focus_idx;
+            let (weight, size, col_a) = if is_foc {
+                (FontWeight::Medium, 26.0, a)
+            } else {
+                (FontWeight::Regular, 22.0, day_mix(0.68, 0.82, f.day_w) * a)
+            };
+            self.text.push_text(
+                slot.label,
+                slot.cx,
+                366.0,
+                weight,
+                size,
+                TextAlign::Center,
+                [slot.rgb[0], slot.rgb[1], slot.rgb[2], col_a],
+            );
+        }
+
+        self.flush_ribbons(&ORTHO_800X480, false);
+        self.flush_text(&ORTHO_800X480, false);
+        self.last_stats.fullscreen_passes += 1;
+        self.last_stats.fullscreen_blended_passes += 1;
+    }
+
     /// PASS 8b: Reusable Zero-Box Focus Confirmation Overlay (#28, #29, #55).
     /// Used for 6-digit Bluetooth SSP comparison, Reboot to Stock Mazda, Clear All Pairings,
     /// 4-layer Hold-to-Uninstall (Step 1 + 2.0 s Step 2), and parked verified USB Key prompts.
@@ -478,6 +636,8 @@ impl KodoRenderer {
 
         self.flush_ribbons(&ORTHO_800X480, false);
         self.flush_text(&ORTHO_800X480, false);
+        self.last_stats.fullscreen_passes += 1;
+        self.last_stats.fullscreen_blended_passes += 1;
     }
 
     /// PASS 8c: Pure-Obsidian (`#000000`) Step-3 Lifecycle Progress / Complete / Failed screen (#55).
@@ -952,97 +1112,73 @@ impl KodoRenderer {
         self.flush_text(&ORTHO_800X480, false);
     }
 
+    /// PASS 8a: Drive #8 Concept #7 Sculpted Right Crescent Volume HUD (Pure Icon — ZERO text,
+    /// ZERO digits, ZERO boxes, scissor-clipped `x=528..800`, 1-pass 200x120 K1 frost in `fbo_blur_a`).
     pub(super) fn draw_volume_layer(&mut self, f: &KodoFrameState, use_video_blur: bool) {
-        let a = (f.vol_alpha * f.wake_text).clamp(0.0, 1.0);
-        if a < 0.015 {
+        let wake_mul = if f.screen == Screen::Reverse {
+            1.0
+        } else {
+            f.wake_text.clamp(0.0, 1.0)
+        };
+        let m = concept7_motion(f.vol_phase, f.vol_anim_t, f.vol_alpha).scale_alpha(wake_mul);
+        if !m.any_visible() {
             return;
         }
-        // 1. 112px progressive vertical Kawase blur + smoked-obsidian scrim (`y=368..480`)
-        if let Some(vol_veil) = self.ensure_vol_veil() {
-            let blur_tex = if use_video_blur {
+
+        // 1. Scissor-clipped (`x=528..800`, 272x480) curved frosted optical right wing
+        if m.veil_a > 0.005
+            && m.veil_reach > 0.01
+            && let Some(vol_veil) = self.ensure_vol_veil()
+        {
+            let use_frost = use_video_blur && self.vol_frost_valid;
+            let blur_tex = if use_frost {
                 self.fbo_blur_abc
                     .get()
-                    .map(|(_, b, _)| b.tex)
+                    .map(|(a, _, _)| a.tex)
                     .unwrap_or(self.tex_carplay)
             } else {
                 self.tex_carplay
             };
+            let pearl_w = f.vol_pearl_w.clamp(0.0, 1.0);
+            let live_vis = 1.0 - f.vol_mute_s.clamp(0.0, 1.0);
+            let raw_norm = f.vol_norm.clamp(0.0, 1.0);
+            let surge = f.vol_energy.clamp(0.0, 1.0);
+            let tip_alpha = if live_vis > 0.02 && raw_norm > 0.02 {
+                (0.045 + 0.035 * surge) * live_vis * (1.0 - pearl_w) * m.veil_a
+            } else {
+                0.0
+            };
+            let tip_y = 392.0 - raw_norm * 304.0;
+            let accent = concept7_night_accent(f.vol_stream);
             let gl = &self.gl;
             unsafe {
+                (gl.enable)(GL_SCISSOR_TEST);
+                (gl.scissor)(528, 0, 272, SCREEN_H as GLsizei);
                 (gl.enable)(GL_BLEND);
                 (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                 (gl.use_program)(vol_veil.prog);
                 (gl.active_texture)(GL_TEXTURE0);
                 (gl.bind_texture)(GL_TEXTURE_2D, blur_tex);
                 (gl.uniform_1i)(vol_veil.u_blur_tex, 0);
-                (gl.uniform_1f)(vol_veil.u_alpha, a);
-                (gl.uniform_1f)(vol_veil.u_use_blur, if use_video_blur { 1.0 } else { 0.0 });
+                (gl.uniform_4f)(
+                    vol_veil.u_vol_params,
+                    m.veil_a,
+                    m.veil_reach,
+                    pearl_w,
+                    if use_frost { 1.0 } else { 0.0 },
+                );
+                (gl.uniform_4f)(vol_veil.u_tip_glow, 758.0, tip_y, tip_alpha, 0.0);
+                (gl.uniform_3f)(vol_veil.u_accent_rgb, accent[0], accent[1], accent[2]);
                 self.draw_static_2d_strip(self.vbo_vol_strip);
+                (gl.disable)(GL_SCISSOR_TEST);
             }
             self.last_stats.draw_calls += 1;
         }
 
-        // 2. Whisper-quiet bottom-edge filament + 2 low-amplitude silk threads + stream glyph + numeral
+        // 2. Pure Borderless Sculpted 8px Right Crescent + Living 40px Floating Stream Icon (ZERO text!)
         self.ribbons.clear();
-        self.text.clear();
-
-        self.ribbons
-            .push_volume_filament(f.vol_norm, f.vol_impulse, f.vol_rgb, a, f.time_s);
-        self.ribbons
-            .push_volume_stream_glyph(f.vol_stream, 28.0, 452.0, f.vol_muted, a);
-
-        match f.vol_stream {
-            AudioStream::Nav => {
-                self.text.push_text(
-                    "Nav",
-                    48.0,
-                    452.0,
-                    FontWeight::Medium,
-                    20.0,
-                    TextAlign::Left,
-                    [0.878, 0.949, 0.996, a],
-                );
-            }
-            AudioStream::Phone => {
-                self.text.push_text(
-                    "Call",
-                    48.0,
-                    452.0,
-                    FontWeight::Medium,
-                    20.0,
-                    TextAlign::Left,
-                    [0.655, 0.953, 0.816, a],
-                );
-            }
-            AudioStream::Music => {}
-        }
-
-        let num_col = if f.vol_muted {
-            [0.769, 0.816, 0.871, 0.86 * a]
-        } else {
-            match f.vol_stream {
-                AudioStream::Nav => [0.950, 0.985, 1.0, a],
-                AudioStream::Phone => [0.655, 0.953, 0.816, a],
-                AudioStream::Music => [1.0, 1.0, 1.0, a],
-            }
-        };
-        self.str_buf.clear();
-        if f.vol_muted {
-            let _ = write!(self.str_buf, "Muted");
-        } else {
-            let _ = write!(self.str_buf, "{}", f.vol_level);
-        }
-        self.text.push_text(
-            self.str_buf.as_str(),
-            774.0,
-            452.0,
-            FontWeight::Medium,
-            24.0,
-            TextAlign::Right,
-            num_col,
-        );
-
+        self.ribbons.push_volume_crescent(f, &m);
+        self.ribbons.push_volume_stream_icon(f, &m);
         self.flush_ribbons(&ORTHO_800X480, false);
-        self.flush_text(&ORTHO_800X480, false);
     }
 }

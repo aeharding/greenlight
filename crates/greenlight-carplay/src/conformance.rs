@@ -756,6 +756,16 @@ impl MockCarPlayReceiver {
                 self.location_fixes_received = self.location_fixes_received.saturating_add(1);
             }
             ContinuityCommand::SetNavGain { .. } => {}
+            ContinuityCommand::DisconnectSession { .. } => {
+                if self.connected {
+                    self.connected = false;
+                    out.push(ContinuityEvent::SessionState {
+                        connected: false,
+                        device_name: None,
+                        wireless: true,
+                    });
+                }
+            }
         }
 
         (out, need_keyframe)

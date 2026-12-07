@@ -67,8 +67,8 @@ use greenlight_hal_mazda_gen1::backlight::{
 use greenlight_hal_mazda_gen1::vip;
 use greenlight_kodo::hal_bridge::kodo_action_to_hal_commands;
 use greenlight_kodo::state::{
-    AudioSource, KodoAction, KodoEngine, KodoInput, MapOrientation, Screen, SettingCategoryId,
-    SystemLifecycleUiState, TouchEventKind, CAT_DISPLAY, DISPLAY_ROW_TIME_FORMAT,
+    AudioSource, KodoAction, KodoEngine, KodoInput, MapOrientation, ReverseExitPhase, Screen,
+    SettingCategoryId, SystemLifecycleUiState, TouchEventKind, CAT_DISPLAY, DISPLAY_ROW_TIME_FORMAT,
     DISPLAY_ROW_TIMEZONE,
 };
 use greenlight_persist::{
@@ -324,6 +324,7 @@ impl DisplayBackend {
         video_ipc: &mut Option<VideoIpcServer>,
         preserve_blur: bool,
         day_w: f32,
+        carplay_edge_luma: &mut Option<u8>,
     ) -> bool {
         let (Self::KodoGles(host), Some(ipc)) = (self, video_ipc) else {
             return false;
@@ -331,9 +332,10 @@ impl DisplayBackend {
         let mut saw_registered = false;
         if ipc.accept_if_ready() {
             if preserve_blur {
-                host.clear_dmabufs_preserving_blur(None, day_w);
+                let _ = host.clear_dmabufs_preserving_blur(None, day_w);
             } else {
-                host.clear_dmabufs(None);
+                let _ = host.clear_dmabufs(None);
+                *carplay_edge_luma = None;
             }
         }
         while let Some(ev) = ipc.try_recv() {
@@ -342,16 +344,25 @@ impl DisplayBackend {
                     host.register_dmabufs(info, fds, Some(ipc));
                     saw_registered = true;
                 }
-                VideoEvent::Present { buf_idx } => {
+                VideoEvent::Present {
+                    buf_idx,
+                    right_edge_luma,
+                } => {
+                    if let Some(y) = right_edge_luma {
+                        *carplay_edge_luma = Some(y);
+                    }
                     host.enqueue_dmabuf_present(buf_idx, Some(ipc));
                 }
                 VideoEvent::Stopped => {
-                    if preserve_blur {
-                        host.clear_dmabufs_preserving_blur(Some(ipc), day_w);
+                    let cleared = if preserve_blur {
+                        host.clear_dmabufs_preserving_blur(Some(ipc), day_w)
                     } else {
-                        host.clear_dmabufs(Some(ipc));
+                        *carplay_edge_luma = None;
+                        host.clear_dmabufs(Some(ipc))
+                    };
+                    if cleared {
+                        gl_log!("GREENLIGHT_VIDEO_IPC_STOPPED (retained_blur={preserve_blur})");
                     }
-                    gl_log!("GREENLIGHT_VIDEO_IPC_STOPPED (retained_blur={preserve_blur})");
                 }
             }
         }
@@ -1179,6 +1190,7 @@ struct CompositorBoot {
 struct LoopCounters {
     last_vhal_rev: u64,
     last_carplay_live: bool,
+    last_carplay_video_ready: bool,
     last_prewake_carplay_live: bool,
     last_usb_lib_gen: u64,
     last_usb_duck_db: u8,
@@ -1193,6 +1205,10 @@ struct LoopCounters {
     shm_has_frame: bool,
     last_cam_seq: u32,
     cam_has_frame: bool,
+    last_carplay_edge_luma: Option<u8>,
+    last_reverse_edge_luma: Option<u8>,
+    last_pushed_edge_luma: Option<u8>,
+    pushed_edge_luma_init: bool,
     last_presented_screen: Option<Screen>,
     last_lifecycle_sync_ms: u64,
 }
@@ -1273,6 +1289,68 @@ fn rgb565_to_bgra8888_nearest(src_w: u32, src_h: u32, rgb565_bytes: &[u8], dst: 
             dst[dst_row + dx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
         }
     }
+}
+
+/// 16-pixel (<1 us CPU) BT.601 average luma sampler along the Concept #7 Volume HUD right wing
+/// (`x = 680..780, y = 140..340` scaled to `(width, height)`) for `0xAARRGGBB` / BGRA frames.
+fn sample_bgra_right_edge_luma(buf: &[u32], width: usize, height: usize) -> Option<u8> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let needed = width.checked_mul(height)?;
+    if buf.len() < needed {
+        return None;
+    }
+    const XS_800: [usize; 4] = [688, 718, 748, 778];
+    const YS_480: [usize; 4] = [150, 210, 270, 330];
+    let mut sum: u32 = 0;
+    for &y800 in &YS_480 {
+        let sy = ((y800 * height) / 480).min(height - 1);
+        let row_off = sy * width;
+        for &x800 in &XS_800 {
+            let sx = ((x800 * width) / 800).min(width - 1);
+            let px = buf[row_off + sx];
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            sum += (77 * r + 150 * g + 29 * b) >> 8;
+        }
+    }
+    Some((sum / 16) as u8)
+}
+
+/// 16-pixel (<1 us CPU) BT.601 average luma sampler along the Concept #7 Volume HUD right wing
+/// for little-endian `RGB565` Reverse camera SHM slots.
+fn sample_rgb565_right_edge_luma(src_w: u32, src_h: u32, rgb565_bytes: &[u8]) -> Option<u8> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let needed = sw.checked_mul(sh)?.checked_mul(2)?;
+    if rgb565_bytes.len() < needed {
+        return None;
+    }
+    const XS_800: [usize; 4] = [688, 718, 748, 778];
+    const YS_480: [usize; 4] = [150, 210, 270, 330];
+    let mut sum: u32 = 0;
+    for &y800 in &YS_480 {
+        let sy = ((y800 * sh) / 480).min(sh - 1);
+        let row_off = sy * sw * 2;
+        for &x800 in &XS_800 {
+            let sx = ((x800 * sw) / 800).min(sw - 1);
+            let off = row_off + sx * 2;
+            let px = u16::from_le_bytes([rgb565_bytes[off], rgb565_bytes[off + 1]]);
+            let r5 = ((px >> 11) & 0x1f) as u32;
+            let g6 = ((px >> 5) & 0x3f) as u32;
+            let b5 = (px & 0x1f) as u32;
+            let r = (r5 << 3) | (r5 >> 2);
+            let g = (g6 << 2) | (g6 >> 4);
+            let b = (b5 << 3) | (b5 >> 2);
+            sum += (77 * r + 150 * g + 29 * b) >> 8;
+        }
+    }
+    Some((sum / 16) as u8)
 }
 
 fn apply_prewake_outcome(
@@ -1752,6 +1830,9 @@ impl CompositorRuntime {
                 self.pairing.clear_all_pairings(&mut self.engine, now_s);
                 self.subsys.clear_all_carplay_pairings();
                 self.subsys.on_bluetooth_bond_change(0);
+                self.subsys
+                    .on_disconnect_carplay_session(None, true, now_ms, &mut self.engine, now_s);
+                self.backend.reset_carplay_to_black();
             }
             UiEvent::MapZoom(z) => {
                 self.engine.handle_input(KodoInput::MapSetZoom(z), now_s);
@@ -2080,8 +2161,23 @@ impl CompositorRuntime {
                     self.pairing.cancel_connect(&mut self.engine);
                 }
                 KodoAction::ForgetPairedDevice { index, name } => {
-                    self.pairing
-                        .forget_device(index, name.as_str(), &mut self.engine, now_s);
+                    if let Some(outcome) = self.pairing.forget_device(
+                        index,
+                        name.as_str(),
+                        &mut self.engine,
+                        now_s,
+                    ) {
+                        self.subsys.on_disconnect_carplay_session(
+                            outcome.bt_mac,
+                            outcome.was_active_or_last,
+                            now_ms,
+                            &mut self.engine,
+                            now_s,
+                        );
+                        if outcome.was_active_or_last {
+                            self.backend.reset_carplay_to_black();
+                        }
+                    }
                 }
                 KodoAction::RespondSspConfirm { accepted } => {
                     self.pairing
@@ -2187,6 +2283,14 @@ impl CompositorRuntime {
                     self.pairing.clear_all_pairings(&mut self.engine, now_s);
                     self.subsys.clear_all_carplay_pairings();
                     self.subsys.on_bluetooth_bond_change(0);
+                    self.subsys.on_disconnect_carplay_session(
+                        None,
+                        true,
+                        now_ms,
+                        &mut self.engine,
+                        now_s,
+                    );
+                    self.backend.reset_carplay_to_black();
                 }
                 KodoAction::SetAudioEq { .. }
                 | KodoAction::SetVehicleSetting { .. }
@@ -2474,6 +2578,7 @@ impl CompositorRuntime {
                 &mut self.video_ipc,
                 self.subsys.modes.carplay_connected(),
                 self.engine.frame().day_w,
+                &mut self.counters.last_carplay_edge_luma,
             ) {
                 self.waterfall
                     .emit_stage(BootStage::VpuClientAttach, Some("dmabuf_registered"));
@@ -2519,7 +2624,10 @@ impl CompositorRuntime {
 
             // 2b. Bind pending CODA960 DMABUF & upload fallback SHM frame BEFORE CarPlay liveness
             //     so `Screen::CarPlay` NEVER presents a black/unpopulated texture on attach (#43, #44).
-            let bound_dmabuf_idx = if !rev_hw {
+            //     Drive #8: Also allow DMABUF binding during Reverse `camera_warming_up` (~1.2 s) so
+            //     CarPlay stays smoothly live & crisp until CVBS actually locks!
+            let allow_cp_bind = !rev_hw || self.engine.frame().camera_warming_up;
+            let bound_dmabuf_idx = if allow_cp_bind {
                 if let DisplayBackend::KodoGles(ref mut host) = self.backend {
                     host.bind_pending_dmabuf(self.video_ipc.as_ref())
                 } else {
@@ -2539,7 +2647,7 @@ impl CompositorRuntime {
             if !shm_carplay_live {
                 self.counters.shm_has_frame = false;
                 self.counters.last_proj_seq = 0;
-            } else if !rev_hw && !dmabuf_live {
+            } else if allow_cp_bind && !dmabuf_live {
                 let seq = proj_hdr.map(|h| h.frame_seq).unwrap_or(0);
                 if seq != self.counters.last_proj_seq
                     && let Some(r) = self.proj_reader.as_ref()
@@ -2548,10 +2656,18 @@ impl CompositorRuntime {
                     self.counters.last_proj_seq = copied_seq;
                     self.counters.shm_has_frame = true;
                     proj_frame_updated = true;
+                    self.counters.last_carplay_edge_luma =
+                        sample_bgra_right_edge_luma(&self.proj_buf, SCREEN_W, SCREEN_H);
                     if let DisplayBackend::KodoGles(ref mut host) = self.backend {
                         host.upload_projection_bgra(&self.proj_buf);
                     }
                 }
+            }
+            let cp_video_ready = dmabuf_live || self.counters.shm_has_frame;
+            if cp_video_ready != self.counters.last_carplay_video_ready {
+                self.counters.last_carplay_video_ready = cp_video_ready;
+                self.engine
+                    .handle_input(KodoInput::CarPlayVideoReady(cp_video_ready), now_s);
             }
 
             // 3. Projection (Wireless CarPlay), Backup Camera & USB Audio liveness
@@ -2567,6 +2683,7 @@ impl CompositorRuntime {
             if carplay_live != self.counters.last_carplay_live {
                 self.counters.last_carplay_live = carplay_live;
                 if !carplay_live {
+                    self.counters.last_carplay_edge_luma = None;
                     self.backend.reset_carplay_to_black();
                 }
                 gl_log!("CARPLAY_SESSION: live={carplay_live} dmabuf={dmabuf_live}");
@@ -2605,6 +2722,12 @@ impl CompositorRuntime {
                         warming_up: cam_signal.1,
                     },
                     now_s,
+                );
+            }
+            if rev_hw && !self.subsys.is_reverse_screen_borrowed() {
+                self.subsys.on_reverse_camera_signal(
+                    cam_signal.0,
+                    self.engine.frame().reverse_signal_unavailable,
                 );
             }
 
@@ -2729,30 +2852,37 @@ impl CompositorRuntime {
             }
 
             // 9. Update SHM camera buffer, poll Offline Maps, and present via backend
-            //    FMVSS 111 P0-5: clear tex_reverse IMMEDIATELY if !cam_live while cam_visible,
-            //    or once the smooth 220 ms Reverse exit crossfade (`rev_w <= 0.001`) finishes!
+            //    FMVSS 111 P0-5: clear tex_reverse IMMEDIATELY if !cam_live while cam_visible;
+            //    outside Reverse, preserve tex_reverse ONLY during the 160 ms Phase-1 blur capture!
             if !cam_live {
-                if self.counters.cam_has_frame && (cam_visible || self.engine.frame().rev_w <= 0.001)
-                {
+                let keep_for_exit_blur = !cam_visible
+                    && self.engine.frame().reverse_exit_phase == ReverseExitPhase::Blurring;
+                if self.counters.cam_has_frame && !keep_for_exit_blur {
                     if let DisplayBackend::KodoGles(ref mut host) = self.backend {
                         host.clear_camera_to_black();
                     }
                     self.counters.cam_has_frame = false;
                 }
                 self.counters.last_cam_seq = 0;
+                self.counters.last_reverse_edge_luma = None;
             } else if cam_visible
                 && let Some(r) = self.cam_reader.as_ref()
             {
                 match choose_camera_upload_mode(cam_hdr, self.counters.last_cam_seq) {
                     CameraUploadMode::PingPongRgb565 => {
+                        let rev_luma_slot = &mut self.counters.last_reverse_edge_luma;
                         let uploaded_seq = match self.backend {
                             DisplayBackend::KodoGles(ref mut host) => r
                                 .with_rgb565_slot_if_active(|w, h, slot_bytes| {
+                                    *rev_luma_slot =
+                                        sample_rgb565_right_edge_luma(w, h, slot_bytes);
                                     host.upload_camera_rgb565(w, h, slot_bytes);
                                 }),
                             DisplayBackend::CpuDrm(_) => {
                                 let dst = &mut self.cam_buf;
                                 r.with_rgb565_slot_if_active(|w, h, slot_bytes| {
+                                    *rev_luma_slot =
+                                        sample_rgb565_right_edge_luma(w, h, slot_bytes);
                                     rgb565_to_bgra8888_nearest(w, h, slot_bytes, dst);
                                 })
                             }
@@ -2765,6 +2895,8 @@ impl CompositorRuntime {
                     CameraUploadMode::LegacyBgra => {
                         if let Some(copied_seq) = r.copy_frame_if_active(&mut self.cam_buf) {
                             self.counters.last_cam_seq = copied_seq;
+                            self.counters.last_reverse_edge_luma =
+                                sample_bgra_right_edge_luma(&self.cam_buf, SCREEN_W, SCREEN_H);
                             if let DisplayBackend::KodoGles(ref mut host) = self.backend {
                                 host.upload_camera_bgra(&self.cam_buf);
                             }
@@ -2773,6 +2905,30 @@ impl CompositorRuntime {
                     }
                     CameraUploadMode::Skip => {}
                 }
+            }
+
+            // Concept #7 Auto Daylight Pearl <-> Night Smoked right-edge luma sync (<1 us CPU)
+            let desired_edge_luma = if screen_now == Screen::Reverse && cam_live {
+                self.counters.last_reverse_edge_luma
+            } else if screen_now == Screen::CarPlay
+                || (screen_now == Screen::Reverse
+                    && self.engine.frame().camera_warming_up
+                    && self.engine.frame().prev_screen == Screen::CarPlay)
+            {
+                self.counters.last_carplay_edge_luma
+            } else {
+                None
+            };
+            let edge_luma_changed = !self.counters.pushed_edge_luma_init
+                || match (self.counters.last_pushed_edge_luma, desired_edge_luma) {
+                    (Some(a), Some(b)) => a.abs_diff(b) >= 2,
+                    (a, b) => a != b,
+                };
+            if edge_luma_changed {
+                self.counters.pushed_edge_luma_init = true;
+                self.counters.last_pushed_edge_luma = desired_edge_luma;
+                self.engine
+                    .handle_input(KodoInput::RightEdgeLuma(desired_edge_luma), now_s);
             }
 
             self.map_rt.poll_loader(&mut self.engine, now_s);
@@ -3031,5 +3187,35 @@ mod tests {
         assert_eq!(dst[SCREEN_W - 1], 0xFF00_FF00); // top-right = pure green
         assert_eq!(dst[(SCREEN_H - 1) * SCREEN_W], 0xFF00_00FF); // bottom-left = pure blue
         assert_eq!(dst[SCREEN_H * SCREEN_W - 1], 0xFFFF_FFFF); // bottom-right = pure white
+    }
+
+    #[test]
+    fn drive8_concept7_right_edge_luma_samplers_are_accurate_and_bounds_safe() {
+        // Empty / undersized buffers fail closed cleanly
+        assert_eq!(sample_bgra_right_edge_luma(&[], 800, 480), None);
+        assert_eq!(sample_bgra_right_edge_luma(&[0u32; 10], 800, 480), None);
+        assert_eq!(sample_rgb565_right_edge_luma(720, 480, &[]), None);
+        assert_eq!(sample_rgb565_right_edge_luma(0, 480, &[0u8; 64]), None);
+
+        // Bright daylight Maps right edge (x>=680 white, left side dark) -> Y >= 240 (triggers Pearl >=168)
+        let mut bgra = vec![0xFF05_0A14_u32; SCREEN_W * SCREEN_H];
+        for y in 140..360 {
+            for x in 680..SCREEN_W {
+                bgra[y * SCREEN_W + x] = 0xFFF4_F6FA;
+            }
+        }
+        let day_y = sample_bgra_right_edge_luma(&bgra, SCREEN_W, SCREEN_H).unwrap();
+        assert!(day_y >= 240, "expected bright daylight right-edge luma >= 240, got {day_y}");
+
+        // Dark night Maps right edge -> Y <= 20 (stays Night Smoked <=132)
+        let dark = vec![0xFF08_0C14_u32; SCREEN_W * SCREEN_H];
+        let night_y = sample_bgra_right_edge_luma(&dark, SCREEN_W, SCREEN_H).unwrap();
+        assert!(night_y <= 20, "expected dark night right-edge luma <= 20, got {night_y}");
+
+        // RGB565 daylight white & night black
+        let white_565 = vec![0xFFu8; 720 * 480 * 2];
+        assert_eq!(sample_rgb565_right_edge_luma(720, 480, &white_565), Some(255));
+        let black_565 = vec![0x00u8; 720 * 480 * 2];
+        assert_eq!(sample_rgb565_right_edge_luma(720, 480, &black_565), Some(0));
     }
 }

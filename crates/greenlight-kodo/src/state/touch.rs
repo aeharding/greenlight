@@ -15,8 +15,8 @@ use super::springs::rubber_band;
 use super::{
     AudioSource, AudioStream, ConfirmKind, FmMode, KodoAction, KodoEngine, LifecycleOpState,
     Screen, SettingKind, SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind,
-    UninstallHoldSource, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH,
-    STANDBY_ROW_TOP,
+    UninstallHoldSource, VolHudPhase, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS,
+    STANDBY_ROW_PITCH, STANDBY_ROW_TOP,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,16 +99,18 @@ impl KodoEngine {
                 && matches!(self.lifecycle.op_state, LifecycleOpState::Failed { .. }),
         };
 
-        // Priority 1: Dragging along active bottom Volume filament if open (allowed during Reverse
-        // even when a non-Reverse confirmation overlay is preempted & hidden behind Reverse, P2-5).
-        if self.springs.vol_alpha.v > 0.35
-            && y >= 434.0
+        // Priority 1: Direct vertical drag along active Concept #7 right crescent (x >= 680, y = 68..=412)
+        // (allowed during Reverse even when a non-Reverse confirmation overlay is hidden behind Reverse, P2-5).
+        if self.vol_phase != VolHudPhase::Hidden
+            && self.effective_vol_alpha() > 0.35
+            && x >= 680.0
+            && (68.0..=412.0).contains(&y)
             && (self.screen == Screen::Reverse || self.confirm.is_none())
         {
             drag.mode = DragMode::Vol;
             drag.moved = true;
             self.drag = Some(drag);
-            self.apply_vol_touch_x(x);
+            self.apply_vol_touch_y(y);
             return;
         }
 
@@ -118,7 +120,7 @@ impl KodoEngine {
             return;
         }
 
-        // If Confirmation Overlay is active (and not in Reverse), capture clean tap or 2.0s hold!
+        // If Confirmation or Device Action Overlay is active (and not in Reverse), capture cleanly!
         if self.screen != Screen::Reverse && self.confirm.is_some() {
             if self.confirm == Some(ConfirmKind::UninstallHold) {
                 if y >= 340.0 && x >= 400.0 {
@@ -128,6 +130,10 @@ impl KodoEngine {
                     self.confirm_focus_right = false;
                 }
             }
+            self.drag = Some(drag);
+            return;
+        }
+        if self.screen != Screen::Reverse && self.device_action.is_some() {
             self.drag = Some(drag);
             return;
         }
@@ -197,7 +203,7 @@ impl KodoEngine {
 
         if drag.mode == DragMode::Vol {
             self.drag = Some(drag);
-            self.apply_vol_touch_x(x);
+            self.apply_vol_touch_y(y);
             return;
         }
 
@@ -439,6 +445,24 @@ impl KodoEngine {
             return;
         }
 
+        // Commander-first Device Action Overlay touch parity (3 spacious targets at x=185/400/615, y=310..430; tap outside dismisses)
+        if let Some(ref mut da) = self.device_action {
+            if (310.0..=440.0).contains(&y) {
+                let idx = if x < 292.0 {
+                    0
+                } else if x < 508.0 {
+                    1
+                } else {
+                    2
+                };
+                da.focus_idx = idx;
+                self.confirm_device_action();
+            } else {
+                self.cancel_device_action();
+            }
+            return;
+        }
+
         match self.screen {
             Screen::Reverse => {}
             Screen::CarPlay => {
@@ -448,10 +472,14 @@ impl KodoEngine {
                 }
             }
             Screen::CarPlayStandby => {
-                // Unified top-left Touch Back chevron (<) returns cleanly to Home
+                // Unified top-left Touch Back chevron (<) returns cleanly to origin screen
                 if y < 64.0 && x < 72.0 {
-                    self.stop_pairing_if_active();
-                    self.go_screen(Screen::Home);
+                    if self.standby_mode == StandbyMode::Pairing {
+                        self.exit_pairing_screen();
+                    } else {
+                        self.stop_pairing_if_active();
+                        self.go_screen(Screen::Home);
+                    }
                     return;
                 }
                 match self.standby_mode {
@@ -473,16 +501,10 @@ impl KodoEngine {
                                     if idx < self.paired_devices.len() {
                                         if self.paired_devices[idx].connecting {
                                             self.cancel_connecting_device();
-                                        } else if (650.0..=768.0).contains(&x) {
-                                            self.open_forget_device_confirm(idx);
-                                        } else if (40.0..650.0).contains(&x) {
-                                            self.row_forget_focus = false;
-                                            self.activate_settings_action(
-                                                SettingsRowAction::ConnectPairedDevice(idx),
-                                            );
+                                        } else {
+                                            self.open_device_action(idx);
                                         }
                                     } else {
-                                        self.row_forget_focus = false;
                                         self.enter_carplay_standby(true);
                                     }
                                 }
@@ -606,7 +628,6 @@ impl KodoEngine {
                 }
                 if (64.0..142.0).contains(&y) {
                     if let Some(i) = settings_cat_index_at_x(x, self.settings.len()) {
-                        self.row_forget_focus = false;
                         self.set_cat_idx = i;
                         self.set_row_idx = 0;
                         self.set_scroll_idx = 0;
@@ -622,7 +643,6 @@ impl KodoEngine {
                         let row_i = i as usize;
                         self.set_zone = SettingsZone::Pane;
                         self.set_row_idx = row_i;
-                        self.row_forget_focus = false;
                         self.sync_settings_scroll(false);
 
                         let row = self.settings[cat_i].rows[row_i];
@@ -656,10 +676,8 @@ impl KodoEngine {
                                         .is_some_and(|d| d.connecting)
                                     {
                                         self.cancel_connecting_device();
-                                    } else if (650.0..=768.0).contains(&x) {
-                                        self.open_forget_device_confirm(dev_idx);
-                                    } else if (40.0..650.0).contains(&x) {
-                                        self.activate_settings_action(action);
+                                    } else {
+                                        self.open_device_action(dev_idx);
                                     }
                                 } else {
                                     self.activate_settings_action(action);
@@ -778,11 +796,12 @@ impl KodoEngine {
         }
     }
 
-    fn apply_vol_touch_x(&mut self, x: f32) {
+    fn apply_vol_touch_y(&mut self, y: f32) {
         let s = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
         self.latched_vol_stream = Some(s);
         let min_vol: u8 = if s == AudioStream::Music { 0 } else { 4 };
-        let norm = ((x - 10.0) / 780.0).clamp(0.0, 1.0);
+        // Concept #7 sculpted right crescent vertical span: bottom tip y=403 -> 0.0, top tip y=77 -> 1.0
+        let norm = ((403.0 - y) / (403.0 - 77.0)).clamp(0.0, 1.0);
         let v = ((norm * 40.0).round() as u8).clamp(min_vol, 40);
         let prev_v = self.stream_volume(s);
         let prev_muted = self.music_muted;
@@ -790,8 +809,21 @@ impl KodoEngine {
         if s == AudioStream::Music && v > 0 && self.music_muted {
             self.music_muted = false;
         }
-        self.vol_timer = 2.0;
-        self.vol_impulse = 0.8;
+        if s == AudioStream::Music && (v > 0 || !self.music_muted) {
+            self.vol_remembered_music = v;
+        }
+        let target_norm = self.current_vol_remembered_norm(s);
+        let now_muted = s == AudioStream::Music && (self.music_muted || self.vol_music == 0);
+        self.springs.vol_norm.target = target_norm;
+        self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
+        let dir = if v > prev_v {
+            1
+        } else if v < prev_v {
+            -1
+        } else {
+            0
+        };
+        self.wake_vol_hud(dir, now_muted);
         if v != prev_v || (s == AudioStream::Music && self.music_muted != prev_muted) {
             self.push_action(KodoAction::SetVolume {
                 stream: s,

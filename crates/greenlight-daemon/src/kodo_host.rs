@@ -693,19 +693,29 @@ pub mod linux_gles {
             );
         }
 
-        pub fn clear_dmabufs(&mut self, ipc: Option<&VideoIpcServer>) {
+        pub fn clear_dmabufs(&mut self, ipc: Option<&VideoIpcServer>) -> bool {
+            let was_live = self.dmabuf_ring.is_live();
             self.renderer.reset_carplay_to_black();
             self.detach_dmabuf_ring(ipc);
+            was_live
         }
 
         /// Snapshot the active CarPlay frame into the renderer-owned 100x60 Kawase blur FBO
         /// BEFORE closing DMABUF FDs on a transient stream stop (CarPlay -> Home / Reverse while
         /// the session stays connected). Keeps Home's frosted-glass CarPlay backdrop lush and
-        /// vibrant with ZERO black cut and ZERO leaked DMABUF FDs!
-        pub fn clear_dmabufs_preserving_blur(&mut self, ipc: Option<&VideoIpcServer>, day_w: f32) {
+        /// vibrant with ZERO black cut, ZERO redundant detach snapshots, and ZERO leaked DMABUF FDs!
+        pub fn clear_dmabufs_preserving_blur(
+            &mut self,
+            ipc: Option<&VideoIpcServer>,
+            day_w: f32,
+        ) -> bool {
+            if !self.dmabuf_ring.is_live() {
+                return false;
+            }
             self.renderer.snapshot_carplay_blur_before_detach(day_w);
             self.renderer.set_external_carplay_texture(None);
             self.detach_dmabuf_ring(ipc);
+            true
         }
 
         /// Explicitly wipe CarPlay underlay & retained Home blur back to black on true disconnect.

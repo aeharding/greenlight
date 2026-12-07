@@ -1605,4 +1605,49 @@ fn drive7_alt_audio_state_and_set_nav_gain_wire_contract() {
             })
         ));
     }
+
+    // Drive #8 DisconnectSession exact JSON wire contract (single Forget & Clear All)
+    let forget_one = ContinuityEnvelope::command(
+        123456,
+        ContinuityCommand::DisconnectSession {
+            clear_bt_last: true,
+            bt_mac: Some("E4:53:41:B8:C2:05".into()),
+        },
+    );
+    let forget_wire = forget_one.to_ndjson_line().unwrap();
+    assert_eq!(
+        forget_wire.trim(),
+        r#"{"v":1,"ts_ms":123456,"cmd":{"type":"disconnect_session","clear_bt_last":true,"bt_mac":"E4:53:41:B8:C2:05"}}"#
+    );
+    assert_eq!(
+        ContinuityEnvelope::from_ndjson_line(&forget_wire).unwrap(),
+        forget_one
+    );
+
+    let clear_all = ContinuityEnvelope::command(
+        123457,
+        ContinuityCommand::DisconnectSession {
+            clear_bt_last: true,
+            bt_mac: None,
+        },
+    );
+    let clear_wire = clear_all.to_ndjson_line().unwrap();
+    assert_eq!(
+        clear_wire.trim(),
+        r#"{"v":1,"ts_ms":123457,"cmd":{"type":"disconnect_session","clear_bt_last":true}}"#
+    );
+    assert_eq!(
+        ContinuityEnvelope::from_ndjson_line(&clear_wire).unwrap(),
+        clear_all
+    );
+
+    // Control characters / empty bt_mac fail closed
+    let bad_mac = r#"{"v":1,"ts_ms":1,"cmd":{"type":"disconnect_session","clear_bt_last":true,"bt_mac":""}}"#;
+    assert!(matches!(
+        ContinuityEnvelope::from_ndjson_line(bad_mac),
+        Err(ContinuityIpcError::InvalidField {
+            field: "bt_mac",
+            ..
+        })
+    ));
 }
