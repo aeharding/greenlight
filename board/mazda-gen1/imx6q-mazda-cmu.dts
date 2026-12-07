@@ -315,16 +315,16 @@
 	};
 };
 
-/* I2C-1 (0x021a4000): Analog Devices ADV7180 backup camera decoder @ 0x20 */
+/* I2C-1 (0x021a4000): Analog Devices ADV7182 (ident 0x41) backup camera decoder @ 0x20 */
 &i2c2 {
 	clock-frequency = <100000>;
 	status = "okay";
 
 	adv7180: camera@20 {
-		compatible = "adi,adv7180";
+		compatible = "adi,adv7182";
 		reg = <0x20>;
 		interrupt-parent = <&gpio6>;
-		interrupts = <16 IRQ_TYPE_LEVEL_LOW>; /* GPIO6_IO16 = GPIO 176 (ADV7180 IRQ) */
+		interrupts = <16 IRQ_TYPE_LEVEL_LOW>; /* GPIO6_IO16 = GPIO 176 (ADV7182 IRQ) */
 
 		port {
 			adv7180_to_ipu2_csi1_mux: endpoint {

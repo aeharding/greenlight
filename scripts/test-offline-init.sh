@@ -1615,6 +1615,75 @@ else
     fail "Drive #3: drive-diag.sh missing BT paired/info/listing diagnostics or leaked LinkKey!"
 fi
 
+# ---------------------------------------------------------------------------
+# 15. Drive #4 Camera Zero-Roll / No-1s-Reset, VPU Prewarm SPS Compatibility & Retro Gates
+# ---------------------------------------------------------------------------
+echo "[15/15] Drive #4 camera adi,adv7182 + FIM/0x60 fixes, VPU prewarm SPS compatibility & AGENTS.md retro gates"
+
+DTS_FILE="${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts"
+if grep -Fq 'compatible = "adi,adv7182";' "$DTS_FILE" \
+    && ! grep -Fq 'compatible = "adi,adv7180";' "$DTS_FILE"; then
+    pass "Drive #4: imx6q-mazda-cmu.dts declares compatible = \"adi,adv7182\" (stops adv7180_set_std 0x00=0x50 clobber)"
+else
+    fail "Drive #4: imx6q-mazda-cmu.dts still declares adi,adv7180 instead of adi,adv7182"
+fi
+
+if grep -Fq 'adv7182 1-0020' "${INIT_DIR}/init" \
+    && grep -Fq 'adv7180 1-0020' "${INIT_DIR}/init" \
+    && grep -Fq "'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]" "${INIT_DIR}/init" \
+    && grep -Fq 'i2cset -y -f 1 0x20 0x60 0xb0' "${INIT_DIR}/init" \
+    && ! grep -Fq 'i2cset -y -f 1 0x20 0x60 0x10' "${INIT_DIR}/init"; then
+    pass "Drive #4: /init auto-detects adv7182/adv7180 entity, sets ipu2_csi1:0 @1001/30000 NTSC-M nominal, & keeps diff-CVBS 0x60=0xb0 (zero 0x60=0x10 clobber)"
+else
+    fail "Drive #4: /init missing adv7182 entity detect, @1001/30000 CSI nominal, or still overwrites 0x60=0x10"
+fi
+
+if grep -Fq '0x00981970' "$CAM_SRC" \
+    && grep -Fq '0x009819b1' "$CAM_SRC" \
+    && grep -Fq '0x009819b2' "$CAM_SRC" \
+    && grep -Fq '0x009819b3' "$CAM_SRC" \
+    && grep -Fq '0x009819b4' "$CAM_SRC" \
+    && grep -Fq '{ 0x60, 0xb0 }' "$CAM_SRC" \
+    && grep -Fq 'cam_resync_policy.h' "$CAM_SRC" \
+    && grep -Fq 'V4L2_CAM_FIM_CAP_REACHED' "$CAM_SRC"; then
+    pass "Drive #4: greenlight_v4l2_cam.c enables V4L2 Fast Switch (0x00981970), tunes FIM controls, asserts 0x60=0xb0 & enforces bounded resync policy"
+else
+    fail "Drive #4: greenlight_v4l2_cam.c missing Fast Switch control, FIM tuning controls, 0x60=0xb0 reapply, or bounded cam_resync_policy.h"
+fi
+
+if command -v cc >/dev/null 2>&1; then
+    if cc -std=c11 -Wall -Wextra -Werror -O2 \
+        "${REPO_DIR}/tools/greenlight-v4l2-cam/test_cam_resync_policy.c" \
+        -o "${TMP_ROOT}/test_cam_resync_policy" >/dev/null 2>&1 \
+        && "${TMP_ROOT}/test_cam_resync_policy" >/dev/null 2>&1; then
+        pass "Drive #4: tools/greenlight-v4l2-cam/test_cam_resync_policy.c host unit tests PASS"
+    else
+        fail "Drive #4: tools/greenlight-v4l2-cam/test_cam_resync_policy.c failed to compile or pass"
+    fi
+fi
+
+if command -v c++ >/dev/null 2>&1; then
+    if c++ -std=c++17 -Wall -Wextra -Werror -O2 \
+        "${REPO_DIR}/tools/greenlight-vpu/test_sps_policy.cpp" \
+        -o "${TMP_ROOT}/test_sps_policy" >/dev/null 2>&1 \
+        && "${TMP_ROOT}/test_sps_policy" >/dev/null 2>&1; then
+        pass "Drive #4: tools/greenlight-vpu/test_sps_policy.cpp host unit tests PASS (warm prewarmed=1 on compatible 800x480 SPS)"
+    else
+        fail "Drive #4: tools/greenlight-vpu/test_sps_policy.cpp failed to compile or pass"
+    fi
+fi
+
+AGENTS_MD="${REPO_DIR}/AGENTS.md"
+if grep -Fq 'Bench & Field Regression Gates' "$AGENTS_MD" \
+    && grep -qi 'zero-vault' "$AGENTS_MD" \
+    && grep -Fq 'bluetoothctl' "$AGENTS_MD" \
+    && grep -qi 'unity' "$AGENTS_MD" \
+    && grep -qi 'unwrapped' "$AGENTS_MD"; then
+    pass "Drive #4: AGENTS.md encodes all 3 Bench & Field Regression Gates (zero-vault smoke, live bluetoothctl+ALSA unity PCM, unwrapped diag logs)"
+else
+    fail "Drive #4: AGENTS.md missing Bench & Field Regression Gates or one of the 3 retro rules"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

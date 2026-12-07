@@ -45,6 +45,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "cam_resync_policy.h"
+
 #define SHM_PATH "/dev/shm/greenlight-camera.bgra"
 #define SHM_MAGIC 0x474C5052u /* "GLPR" */
 #define DEFAULT_DEV "/dev/video7"
@@ -60,9 +62,14 @@
 #define NUM_MMAP_BUFS 4u
 #define MAX_ROW_BYTES 4096u
 
-/* Linux i.MX6Q Frame Interval Monitor UAPI (include/linux/imx-media.h) */
-#define GL_V4L2_CID_IMX_FIM_ENABLE 0x009819b0u /* V4L2_CID_USER_BASE + 0x10b0 */
-#define GL_V4L2_EVENT_IMX_FIM_ERR  0x08000001u /* V4L2_EVENT_PRIVATE_START + 1 */
+/* Linux ADV718x & i.MX6Q Frame Interval Monitor UAPI (v4l2-controls.h / imx-media.h) */
+#define GL_V4L2_CID_ADV_FAST_SWITCH 0x00981970u /* V4L2_CID_USER_ADV7180_BASE + 0x00 */
+#define GL_V4L2_CID_IMX_FIM_ENABLE  0x009819b0u /* V4L2_CID_USER_IMX_BASE + 0 */
+#define GL_V4L2_CID_IMX_FIM_NUM     0x009819b1u /* V4L2_CID_USER_IMX_BASE + 1 */
+#define GL_V4L2_CID_IMX_FIM_TOL_MIN 0x009819b2u /* V4L2_CID_USER_IMX_BASE + 2 */
+#define GL_V4L2_CID_IMX_FIM_TOL_MAX 0x009819b3u /* V4L2_CID_USER_IMX_BASE + 3 */
+#define GL_V4L2_CID_IMX_FIM_SKIP    0x009819b4u /* V4L2_CID_USER_IMX_BASE + 4 */
+#define GL_V4L2_EVENT_IMX_FIM_ERR   0x08000001u /* V4L2_EVENT_PRIVATE_START + 1 */
 
 /* ProjectionHeader.reserved[2] camera_signal_state contract (cam -> greenlightd) */
 #define CAM_SIGNAL_LEGACY  0u
@@ -70,7 +77,6 @@
 #define CAM_SIGNAL_LOCKED  2u
 
 #define POST_RESTART_DROP_FRAMES 2
-#define FIM_RESYNC_COOLDOWN_MS   1000u
 
 typedef struct {
     uint32_t magic;
@@ -209,8 +215,8 @@ static int adv7182_read_reg(int i2c_fd, uint8_t reg, uint8_t *val) {
 }
 
 /* Re-apply Mazda Gen-1 ADV7182 diff-CVBS, NTSC-M 60 Hz, pure black free-run & Fast Switch
- * registers immediately after every VIDIOC_STREAMON (since mainline adv7180_s_stream() calls
- * init_device(), resetting 0x00, 0x0C, and Fast Switch 0x40E0). */
+ * registers immediately after every VIDIOC_STREAMON (defense-in-depth alongside adi,adv7182
+ * DTS + V4L2_CID_ADV_FAST_SWITCH=1 so differential front-end & black free-run never drift). */
 static void adv7182_reapply_regs(int i2c_fd) {
     if (i2c_fd < 0) {
         return;
@@ -220,10 +226,19 @@ static void adv7182_reapply_regs(int i2c_fd) {
         { 0x00, 0x0e }, /* INSEL=0x0E Differential CVBS AIN1(+)/AIN2(-) */
         { 0x02, 0x54 }, /* VID_SEL=0x5 NTSC-M 60 Hz 480-line + reserved bit 2 */
         { 0x04, 0x57 }, /* BT.656-3 (mainline imx-media-csi verified) */
+        { 0x17, 0x41 }, /* SH1 shaping filter */
         { 0x1d, 0x40 }, /* EN_LLC=1, TRI_LLC=0 */
+        { 0x52, 0xc0 }, /* ADI diff-CVBS IBIAS trim */
+        { 0x53, 0x4e }, /* ADI diff-CVBS trim */
+        { 0x54, 0x80 }, /* ADI diff-CVBS trim */
+        { 0x5a, 0x90 }, /* ADI diff-CVBS clamp adjust */
+        { 0x5f, 0xa8 }, /* ADI diff-CVBS resistor circuit */
+        { 0x60, 0xb0 }, /* ADI diff-CVBS differential mode (NEVER 0x10 single-ended!) */
         { 0x0c, 0x02 }, /* Stock 3.0.35 pure black free-run (DEF_Y=0 + DEF_VAL_AUTO_EN=1) */
         { 0x0d, 0x88 }, /* Neutral chroma (Cr=0x80, Cb=0x80) */
         { 0x0e, 0x80 }, /* User Sub Map 2 */
+        { 0xb6, 0x08 }, /* ADI diff-CVBS AGC adjust 1 */
+        { 0xc0, 0xa0 }, /* ADI diff-CVBS AGC adjust 2 */
         { 0xd9, 0x44 }, /* ADI Fast Switch required write */
         { 0x0e, 0x40 }, /* Fast Switch Map */
         { 0xe0, 0x01 }, /* Fast Switch enable */
@@ -232,6 +247,35 @@ static void adv7182_reapply_regs(int i2c_fd) {
     for (size_t i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
         (void)adv7182_write_reg(i2c_fd, seq[i][0], seq[i][1]);
     }
+}
+
+static int set_v4l2_ctrl(int fd, uint32_t id, int32_t value, const char *name) {
+    struct v4l2_control ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.id = id;
+    ctrl.value = value;
+    if (xioctl(fd, VIDIOC_S_CTRL, &ctrl) < 0) {
+        fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_S_CTRL %s (0x%08x=%d) unavailable (%s)\n",
+                name, id, value, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int drain_fim_events(int fd) {
+    int saw_fim = 0;
+    struct v4l2_event ev;
+    memset(&ev, 0, sizeof(ev));
+    while (xioctl(fd, VIDIOC_DQEVENT, &ev) == 0) {
+        if (ev.type == GL_V4L2_EVENT_IMX_FIM_ERR) {
+            saw_fim = 1;
+        }
+        if (ev.pending == 0) {
+            break;
+        }
+        memset(&ev, 0, sizeof(ev));
+    }
+    return saw_fim;
 }
 
 /* Returns 1 if ADV7182 has live locked video (IN_LOCK=1 && FREE_RUN_ACT=0), 0 if unlocked/free-run, -1 on I2C err */
@@ -274,6 +318,7 @@ static int restart_stream(int fd, unsigned nbufs, int i2c_fd, const char *reason
         return -1;
     }
     adv7182_reapply_regs(i2c_fd);
+    (void)drain_fim_events(fd);
     fprintf(stderr, "V4L2_CAM_RESYNC: reason=%s bufs=%u\n", reason, nbufs);
     return 0;
 }
@@ -373,25 +418,32 @@ int main(int argc, char **argv) {
     }
     int is_yuyv = (pixfmt == V4L2_PIX_FMT_YUYV);
 
-    /* Enable i.MX6Q Frame Interval Monitor (FIM) + subscribe to rolling/sync-error events */
-    struct v4l2_control fim_ctrl;
-    memset(&fim_ctrl, 0, sizeof(fim_ctrl));
-    fim_ctrl.id = GL_V4L2_CID_IMX_FIM_ENABLE;
-    fim_ctrl.value = 1;
+    /* Keep ADV7182 Fast Switching enabled across kernel adv7180_s_stream() -> ctrl_handler_setup() */
+    (void)set_v4l2_ctrl(fd, GL_V4L2_CID_ADV_FAST_SWITCH, 1, "ADV_FAST_SWITCH");
+
+    /* Tune & enable i.MX6Q Frame Interval Monitor (FIM) + subscribe to rolling/sync-error events:
+     *   - NUM=16 frames cuts random EOF IRQ jitter by 4x
+     *   - TOL_MIN=55 us catches ~63.5 us 1-line rolling offset without tripping on normal IRQ noise
+     *   - TOL_MAX=250 us discards isolated Linux IRQ latency spikes from polluting the average
+     *   - SKIP=8 skips post-restart settling frames before averaging begins */
+    (void)set_v4l2_ctrl(fd, GL_V4L2_CID_IMX_FIM_NUM, 16, "IMX_FIM_NUM");
+    (void)set_v4l2_ctrl(fd, GL_V4L2_CID_IMX_FIM_TOL_MIN, 55, "IMX_FIM_TOL_MIN");
+    (void)set_v4l2_ctrl(fd, GL_V4L2_CID_IMX_FIM_TOL_MAX, 250, "IMX_FIM_TOL_MAX");
+    (void)set_v4l2_ctrl(fd, GL_V4L2_CID_IMX_FIM_SKIP, 8, "IMX_FIM_SKIP");
+
     int fim_enabled = 0;
-    if (xioctl(fd, VIDIOC_S_CTRL, &fim_ctrl) == 0) {
+    if (set_v4l2_ctrl(fd, GL_V4L2_CID_IMX_FIM_ENABLE, 1, "IMX_FIM_ENABLE") == 0) {
         struct v4l2_event_subscription sub;
         memset(&sub, 0, sizeof(sub));
         sub.type = GL_V4L2_EVENT_IMX_FIM_ERR;
         if (xioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) == 0) {
             fim_enabled = 1;
-            fprintf(stderr, "V4L2_CAM_FIM: enabled cid=0x%08x ev=0x%08x\n",
-                    GL_V4L2_CID_IMX_FIM_ENABLE, GL_V4L2_EVENT_IMX_FIM_ERR);
+            fprintf(stderr, "V4L2_CAM_FIM: enabled cid=0x%08x ev=0x%08x num=16 tol=55..250 skip=8 cap=%u\n",
+                    GL_V4L2_CID_IMX_FIM_ENABLE, GL_V4L2_EVENT_IMX_FIM_ERR,
+                    MAX_FIM_RESYNCS_PER_REVERSE);
         } else {
             fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_SUBSCRIBE_EVENT FIM failed (%s)\n", strerror(errno));
         }
-    } else {
-        fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_S_CTRL FIM_ENABLE unavailable (%s)\n", strerror(errno));
     }
 
     struct v4l2_requestbuffers req;
@@ -444,6 +496,9 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
     adv7182_reapply_regs(i2c_fd);
+    if (fim_enabled) {
+        (void)drain_fim_events(fd);
+    }
     fprintf(stderr, "V4L2_CAM_STREAMON: bufs=%u i2c=%s fim=%d\n",
             nbufs, (i2c_fd >= 0) ? "ok" : "absent", fim_enabled);
 
@@ -466,8 +521,8 @@ int main(int argc, char **argv) {
 
     uint32_t seq = 0;
     uint64_t dma_frames = 0;
-    uint64_t last_resync_ms = 0;
-    int snap_done_for_reverse = 0;
+    CamResyncState resync;
+    cam_resync_init(&resync);
     int post_restart_drop = 0;
     int logged_locked = 0;
 
@@ -488,8 +543,13 @@ int main(int argc, char **argv) {
         }
 
         int demand = (*demand_ptr != 0u);
+        if (cam_resync_on_demand(&resync, demand)) {
+            /* Park -> Reverse rising edge: discard any stale FIM events queued while idle. */
+            if (fim_enabled) {
+                (void)drain_fim_events(fd);
+            }
+        }
         if (!demand) {
-            snap_done_for_reverse = 0;
             logged_locked = 0;
             hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
         }
@@ -498,32 +558,31 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        /* Drain i.MX6Q FIM rolling/vertical-sync events */
+        /* Drain i.MX6Q FIM rolling/vertical-sync events (bounded per Reverse engagement!) */
         int fim_err = 0;
         if (pfd.revents & POLLPRI) {
-            struct v4l2_event ev;
-            memset(&ev, 0, sizeof(ev));
-            while (xioctl(fd, VIDIOC_DQEVENT, &ev) == 0) {
-                if (ev.type == GL_V4L2_EVENT_IMX_FIM_ERR) {
-                    fim_err = 1;
-                }
-                if (ev.pending == 0) {
-                    break;
-                }
-                memset(&ev, 0, sizeof(ev));
-            }
+            fim_err = drain_fim_events(fd);
         }
         if (fim_err && demand) {
+            int fim_hw_locked = -1;
+            if (i2c_fd >= 0) {
+                fim_hw_locked = adv7182_poll_hw_lock(i2c_fd, NULL, NULL);
+            }
             uint64_t now = mono_ms();
-            if (last_resync_ms == 0 || (now - last_resync_ms) >= FIM_RESYNC_COOLDOWN_MS) {
+            if (cam_resync_should_fim(&resync, demand, i2c_fd >= 0, fim_hw_locked, now)) {
                 if (restart_stream(fd, nbufs, i2c_fd, "imx_fim_interval_error") < 0) {
                     break;
                 }
-                last_resync_ms = now;
+                cam_resync_record_fim(&resync, mono_ms());
                 post_restart_drop = POST_RESTART_DROP_FRAMES;
                 logged_locked = 0;
                 hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
                 continue;
+            } else if (cam_resync_fim_cap_reached(&resync) && !resync.fim_cap_logged) {
+                resync.fim_cap_logged = 1;
+                fprintf(stderr,
+                        "V4L2_CAM_FIM_CAP_REACHED: resyncs=%u (keeping live stream without further FIM resets)\n",
+                        resync.fim_resyncs_this_reverse);
             }
         }
 
@@ -549,8 +608,12 @@ int main(int argc, char **argv) {
         dma_frames++;
 
         demand = (*demand_ptr != 0u);
+        if (cam_resync_on_demand(&resync, demand)) {
+            if (fim_enabled) {
+                (void)drain_fim_events(fd);
+            }
+        }
         if (!demand) {
-            snap_done_for_reverse = 0;
             logged_locked = 0;
             hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
         }
@@ -558,11 +621,11 @@ int main(int argc, char **argv) {
         /* Recover immediately on IPU NFB4EOF / frame-corrupt flag while Reverse is active */
         if (demand && (b.flags & V4L2_BUF_FLAG_ERROR) != 0u) {
             uint64_t now = mono_ms();
-            if (last_resync_ms == 0 || (now - last_resync_ms) >= FIM_RESYNC_COOLDOWN_MS) {
+            if (cam_resync_should_buf_err(&resync, demand, now)) {
                 if (restart_stream(fd, nbufs, i2c_fd, "v4l2_buf_flag_error") < 0) {
                     break;
                 }
-                last_resync_ms = now;
+                cam_resync_record_buf_err(&resync, mono_ms());
                 post_restart_drop = POST_RESTART_DROP_FRAMES;
                 logged_locked = 0;
                 hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
@@ -575,13 +638,12 @@ int main(int argc, char **argv) {
         uint8_t s1 = 0, s3 = 0;
         if (demand && i2c_fd >= 0) {
             hw_locked = adv7182_poll_hw_lock(i2c_fd, &s1, &s3);
-            if (hw_locked == 1 && !snap_done_for_reverse) {
-                /* First hardware lock of this Reverse session -> immediate ~15 ms V-sync snap! */
-                snap_done_for_reverse = 1;
+            if (cam_resync_should_in_lock_snap(&resync, demand, hw_locked)) {
+                /* First hardware lock of this Reverse session -> 1-shot V-sync snap! */
                 if (restart_stream(fd, nbufs, i2c_fd, "adv7182_in_lock") < 0) {
                     break;
                 }
-                last_resync_ms = mono_ms();
+                cam_resync_record_in_lock_snap(&resync, mono_ms());
                 post_restart_drop = POST_RESTART_DROP_FRAMES;
                 logged_locked = 0;
                 hdr->reserved[2] = CAM_SIGNAL_WARMING;

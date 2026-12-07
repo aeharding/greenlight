@@ -51,6 +51,14 @@ Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs
    - **Simplicity & single-path deletion:** Delete superseded legacy paths in the same PR and keep modules cohesive (`<1.5k LOC` target).
    - **Log dead ends & failed experiments:** Check [docs/experiments.md](docs/experiments.md) before starting hardware/perf spikes, and append any failed, stalled, or abandoned experiment with its exact silicon measurements and root cause so the team never repeats dead ends.
 
+## Bench & Field Regression Gates
+
+Every candidate Drive build MUST clear all three gates on the bench CMU before cutting a field USB:
+
+1. **Clean Zero-Vault / Zero-SD Bench Smoke Gate:** Boot the exact Drive image with no pre-seeded Stage-1 vault and no SD persistence (`GL_DATA` empty/absent) to prove fresh-car first-time bring-up (KMS, VIP, Wi-Fi AP, BlueZ, CarPlay invite, backup camera, and audio) works cleanly without relying on bench-cached state.
+2. **Live `bluetoothctl` Agent Registration + ALSA Unity PCM Assertion:** After `greenlightd` finishes hydrating settings on the bench CMU, assert live `bluetoothctl` reports `Agent registered` (`NoInputNoOutput`) AND `amixer -c 0 sget PCM` remains at unity `127` (`0 dB`, unmuted) for the external Mazda TAU/Bose amplifier — never letting stealth-mute or startup hydration drop PCM gain.
+3. **Unwrapped Diagnostic Logs From Drive #1:** Diagnostic builds (`GREENLIGHT_DRIVE_DIAG` / verbose field drives) must configure service log rotation and collector copy caps large enough to keep `T=0` boot through shutdown unwrapped across the full drive (no truncated startup/first-connect diagnostics).
+
 ## Repo, Worktrees, Issues & Review Workflow
 
 - **Isolated worktrees:** Keep the primary `main` checkout clean. Do feature work in a dedicated git worktree (`../greenlight-wt-<slug>`, branch `feat/...` or `fix/...`). Prefer splitting kernel/DTS/platform changes into their own smaller PRs so bench bisecting stays fast.

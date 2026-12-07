@@ -99,17 +99,28 @@ launch_alsa_and_camera() {
 
     if [ -x /usr/bin/media-ctl ] && [ -x /usr/bin/greenlight-v4l2-cam ] && [ -c /dev/video7 ] \
         && mkdir /run/greenlight/cam.lock 2>/dev/null; then
+        cam_ent="adv7182 1-0020"
+        case "$(/usr/bin/media-ctl -p 2>/dev/null || true)" in
+            *"adv7182 1-0020"*) cam_ent="adv7182 1-0020" ;;
+            *) cam_ent="adv7180 1-0020" ;;
+        esac
         /usr/bin/media-ctl -r >/dev/null 2>&1 || true
-        /usr/bin/media-ctl -l "'adv7180 1-0020':0->'ipu2_csi1_mux':1[1]" >/dev/null 2>&1 || true
+        /usr/bin/media-ctl -l "'${cam_ent}':0->'ipu2_csi1_mux':1[1]" >/dev/null 2>&1 || true
         /usr/bin/media-ctl -l "'ipu2_csi1_mux':2->'ipu2_csi1':0[1]" >/dev/null 2>&1 || true
         /usr/bin/media-ctl -l "'ipu2_csi1':2->'ipu2_csi1 capture':0[1]" >/dev/null 2>&1 || true
-        /usr/bin/media-ctl -V "'adv7180 1-0020':0[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
+        /usr/bin/media-ctl -V "'${cam_ent}':0[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
         /usr/bin/media-ctl -V "'ipu2_csi1_mux':2[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
+        # Propagate exact NTSC-M 1001/30000 (33,367 us) frame interval onto ipu2_csi1:0 -> :2 so
+        # i.MX6Q FIM nominal matches true NTSC-M instead of defaulting to 1/30 (33,333 us).
+        /usr/bin/media-ctl -V "'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]" >/dev/null 2>&1 || true
         /usr/bin/media-ctl -V "'ipu2_csi1':2[fmt:UYVY8_2X8/720x480 field:interlaced]" >/dev/null 2>&1 || true
-        # Binary-verified Stock 3.0.35 Mazda Gen-1 ADV7182 (ident=0x41) Differential CVBS AIN1(+)/AIN2(-)
-        # init sequence (0x00=0x0E) + Linux 7 IPU2_CSI1 verified BT.656-3 (0x04=0x57) & auto free-run (0x0C=0x36).
+        # Binary-verified Stock 3.0.35 + ADI adv7182_select_input() Mazda Gen-1 ADV7182 (ident=0x41)
+        # Differential CVBS AIN1(+)/AIN2(-) sequence (0x00=0x0E, 0x52..0x54=0xC0/0x4E/0x80, 0x60=0xB0)
+        # + Linux 7 IPU2_CSI1 verified BT.656-3 (0x04=0x57) & pure black 60 Hz NTSC-M free-run (0x0C=0x02, 0x0D=0x88).
         i2cset -y -f 1 0x20 0x0f 0x00 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x52 0xc0 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x53 0x4e >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x54 0x80 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x00 0x10 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x00 0x0e >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x0e 0x80 >/dev/null 2>&1 || true
@@ -134,7 +145,6 @@ launch_alsa_and_camera() {
         i2cset -y -f 1 0x20 0x0e 0x40 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0xe0 0x01 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x0e 0x00 >/dev/null 2>&1 || true
-        i2cset -y -f 1 0x20 0x60 0x10 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x02 0x54 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x0c 0x02 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x0d 0x88 >/dev/null 2>&1 || true
@@ -150,6 +160,7 @@ launch_alsa_and_camera() {
         i2cset -y -f 1 0x20 0x02 0x54 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x60 0xb0 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x0c 0x02 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x0d 0x88 >/dev/null 2>&1 || true
         {

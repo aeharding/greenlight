@@ -323,6 +323,18 @@ static bool extract_nal_payload(const uint8_t* data, size_t len, uint8_t target,
     return false;
 }
 
+static void format_sps_hex(const std::vector<uint8_t>& sps, char* buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    size_t pos = 0;
+    size_t max_bytes = sps.size() < 32 ? sps.size() : 32;
+    for (size_t i = 0; i < max_bytes && pos + 2 < cap; ++i) {
+        int n = snprintf(buf + pos, cap - pos, "%02x", sps[i]);
+        if (n <= 0) break;
+        pos += static_cast<size_t>(n);
+    }
+    buf[pos] = '\0';
+}
+
 static int xioctl(int fd, unsigned long req, void* arg) {
     int r;
     do { r = ioctl(fd, req, arg); } while (r == -1 && errno == EINTR);
@@ -1188,10 +1200,10 @@ struct Coda960AsyncDecoder {
         }
 
         // Only cold-reconfigure CODA960 on V4L2_EVENT_SOURCE_CHANGE / decode error streak
-        // (`needs_reconfigure == true`) OR on the very first real stream SPS replacing the
-        // synthetic boot pre-warm SPS (`active_sps_is_synthetic == true`). Once live, same-geometry
-        // in-band VUI/timing bit flips (e.g. iOS CarPlay `M keyframe`) pass straight through
-        // without tearing down `/dev/video12` or emitting `VideoEvent::Stopped` (Issue #22).
+        // (`needs_reconfigure == true`) OR when the first real stream SPS replacing the
+        // synthetic boot pre-warm SPS is genuinely CODA960-incompatible (geometry/crop/DPB).
+        // Compatible 800x480 CarPlay SPS streams (e.g. differing in nal_ref_idc, level_idc, or
+        // VUI bytes across iPhone models) stay on the warm `prewarmed=1` fast path (~4 ms IDR)!
         std::vector<uint8_t> incoming_sps;
         if (!pending_hdr.empty()) {
             extract_nal_payload(pending_hdr.data(), pending_hdr.size(), 7, incoming_sps);
@@ -1201,13 +1213,32 @@ struct Coda960AsyncDecoder {
         }
         if (should_cold_reconfigure_vpu(
                 out_streaming, needs_reconfigure, active_sps_is_synthetic, incoming_sps, active_sps)) {
+            char inc_hex[65];
+            char act_hex[65];
+            format_sps_hex(incoming_sps, inc_hex, sizeof(inc_hex));
+            format_sps_hex(active_sps, act_hex, sizeof(act_hex));
             fprintf(stderr,
-                    "CODA960_VPU_RECONFIGURE_ON_SPS_CHANGE: incoming_sps=%zu active_sps=%zu synthetic=%d ev=%d\n",
+                    "CODA960_VPU_RECONFIGURE_ON_SPS_CHANGE: incoming_sps=%zu active_sps=%zu "
+                    "synthetic=%d ev=%d inc=%s act=%s\n",
                     incoming_sps.size(), active_sps.size(),
-                    active_sps_is_synthetic ? 1 : 0, needs_reconfigure ? 1 : 0);
+                    active_sps_is_synthetic ? 1 : 0, needs_reconfigure ? 1 : 0, inc_hex, act_hex);
             if (!reconfigure_preserve_headers(ipc)) {
                 return -1;
             }
+        } else if (out_streaming && active_sps_is_synthetic && !incoming_sps.empty() &&
+                   incoming_sps != active_sps) {
+            H264SpsSummary inc_s{};
+            H264SpsSummary act_s{};
+            (void)parse_h264_sps(incoming_sps.data(), incoming_sps.size(), inc_s);
+            (void)parse_h264_sps(active_sps.data(), active_sps.size(), act_s);
+            char inc_hex[65];
+            format_sps_hex(incoming_sps, inc_hex, sizeof(inc_hex));
+            fprintf(stderr,
+                    "CODA960_VPU_PREWARM_SPS_COMPATIBLE: incoming_sps=%zu active_sps=%zu "
+                    "%ux%u prof=%u->%u dpb=%u->%u inc=%s (keeping prewarmed=1)\n",
+                    incoming_sps.size(), active_sps.size(), inc_s.coded_width, inc_s.coded_height,
+                    act_s.profile_idc, inc_s.profile_idc, act_s.effective_dpb_frames,
+                    inc_s.effective_dpb_frames, inc_hex);
         }
 
         // If pending_hdr is empty after a reconfigure/reset, re-prepend retained last_sps_pps!
