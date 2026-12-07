@@ -18,21 +18,25 @@
  *      `device_shutdown()`. Stock 3.0.35 enables i.MX6Q WAIT mode expecting IBC's cold-reset
  *      `GPC_IMR1..4 = 0`; masked bits starve WFI wakeups in `ffxblk.ko` / `v4lcapture`.
  *   3. Mainline Linux 7.3.7 leaves `GPIO5_IO20` HIGH (MAX9259 LVDS powered), `UART1` active,
- *      and USB 5V VBUS HOT (`GPIO3_IO31=1`, `GPIO4_IO15=1`); restoring `GPIO5_IO20=0`, masking
- *      `UART1`, and dropping USB VBUS matches IBC cold state so Stock `lvds_service` initializes
- *      MAX9259 + HDCP and downstream USB hubs/Ethernet/SD get a clean cold power-on reset.
+ *      `CSI0_DAT11` (`0x020e0284`) parked at `ALT5` by `greenlightd`'s RX-guard, USB 5V VBUS
+ *      HOT (`GPIO3_IO31=1`, `GPIO4_IO15=1`), and `USBPHY1/2` + `USBNC` with stale IRQ/burst
+ *      bits; restoring exact cold-IBC state lets Stock `lvds_service` bring up MAX9259 + HDCP
+ *      and Stock `fsl-ehci.0/.1` cleanly enumerate downstream USB hubs, SD reader, and Ethernet.
  *
  * Sequence (every poll loop strictly bounded; every gated block ungated in CCM before access):
  *   1. Disable external HW watchdog (`GPIO3_IO23 = 1`, matches IBC 0x913708) and drop USB 5V
  *      VBUS (`GPIO3_IO31 = 0`, `GPIO4_IO15 = 0`) so downstream hubs/dongles power-cycle cleanly.
  *   2. Ungate CCM_CCGR1/3/5/6 clocks for USB, SDMA, IPU1/2, UART1/2 before touching MMIO.
- *   3. Quiesce USB OTG (0x02184140) & Host1 (0x02184340) DMA controllers (RS=0 -> RST=1).
+ *   3. Quiesce USB OTG (0x02184140) & Host1 (0x02184340) DMA controllers (RS=0 -> RST=1),
+ *      restore USBNC_OTG/UH1_CTRL (0x02184800/804 = 0x1280), and soft-reset USBPHY1/2
+ *      (0x020c9034/020ca034 SFTRST=1) to cold IBC state (0xC0200000).
  *   4. Quiesce SDMA (0x020ec000) channels & assert SDMA soft reset.
  *   5. Reset IPU1 & IPU2 via SRC_SCR (SW_IPU1_RST | SW_IPU2_RST = 0x1008).
  *   6. If VDDPU (ANATOP_REG_CORE[13:9]) != 0, ungate GPU/VPU clocks and assert SRC_SCR
  *      SW_GPU_RST | SW_VPU_RST | SW_OPEN_VG_RST (0x16) while leaving VDDPU ON (matches Stock!).
- *   7. Restore cold-IBC LVDS serializer state: GPIO5_IO20 (DO_LVDS_PWRDWN) = output LOW and
- *      mask UART1 (0x02020000) IRQ/DMA enables (if UARTEN=1).
+ *   7. Restore cold-IBC LVDS serializer state: GPIO5_IO20 (DO_LVDS_PWRDWN) = output LOW,
+ *      mask UART1 (0x02020000) IRQ/DMA enables (if UARTEN=1), and restore CSI0_DAT11
+ *      (0x020e0284 = ALT3 UART1_RX_DATA, daisy-chain 0x020e0920 = 1).
  *   8. Disable & clear all pending IRQs in GIC Distributor (0x00a01000) & CPU IF (0x00a00100),
  *      and clear GPC_IMR1..4 (0x020dc008..0x020dc014 = 0) to restore cold-IBC WFI wakeups.
  *   9. Emit bounded "[KS]\r\n" breadcrumb on UART2 (0x021e8000, if UARTEN=1), drain TXDC,
@@ -118,6 +122,21 @@ kexec_stock_shim_start:
 	subs	r2, r2, #1
 	bne	2b
 3:
+	/* Restore USBNC_OTG_CTRL (+0x800) & USBNC_UH1_CTRL (+0x804) to exact Stock 0x00001280 */
+	movw	r3, #0x1280
+	str	r3, [r5, #0x800]
+	str	r3, [r5, #0x804]
+	/* Soft-reset USBPHY1 (0x020c9000) & USBPHY2 (0x020ca000) to cold IBC state (0xC0200000) */
+	ldr	r6, =0x020c9000		/* USBPHY1 base (+0x34 CTRL_SET, +0x38 CTRL_CLR) */
+	add	r7, r6, #0x1000		/* USBPHY2 base (0x020ca000) */
+	mov	r3, #(1 << 30)		/* BM_USBPHY_CTRL_CLKGATE */
+	str	r3, [r6, #0x38]		/* USBPHY1 CLKGATE = 0 so SFTRST latches */
+	str	r3, [r7, #0x38]		/* USBPHY2 CLKGATE = 0 so SFTRST latches */
+	dsb
+	mov	r3, #(1 << 31)		/* BM_USBPHY_CTRL_SFTRST */
+	str	r3, [r6, #0x34]		/* USBPHY1 SFTRST = 1 */
+	str	r3, [r7, #0x34]		/* USBPHY2 SFTRST = 1 */
+	dsb
 
 	/* ── 4. Quiesce SDMA (0x020ec000) channels & soft-reset ── */
 	ldr	r5, =0x020ec000		/* SDMA base */
@@ -204,7 +223,14 @@ kexec_stock_shim_start:
 	movw	r3, #0xffff		/* USR1/USR2: W1C sticky flags */
 	str	r3, [r5, #0x94]
 	str	r3, [r5, #0x98]
-16:	dsb
+16:
+	/* Restore CSI0_DAT11 = ALT3 (UART1_RX_DATA) & daisy-chain = 1 (reverses greenlightd RX-guard) */
+	ldr	r5, =0x020e0000		/* IOMUXC base */
+	mov	r3, #3			/* ALT3 = UART1_RX_DATA */
+	str	r3, [r5, #0x284]	/* IOMUXC_SW_MUX_CTL_PAD_CSI0_DAT11 (0x020e0284) */
+	mov	r3, #1			/* CSI0_DAT11_ALT3 */
+	str	r3, [r5, #0x920]	/* IOMUXC_UART1_UART_RX_DATA_SELECT_INPUT (0x020e0920) */
+	dsb
 
 	/* ── 8. Quiesce GIC Distributor (0x00a01000), CPU IF (0x00a00100), & GPC_IMR1..4 ── */
 	ldr	r5, =0x00a01000		/* GIC_DIST */
