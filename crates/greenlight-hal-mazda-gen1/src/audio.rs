@@ -66,6 +66,10 @@ pub const fn volume_step_to_tlv320_pcm(step: u8) -> u8 {
 }
 
 /// Build the `amixer` stdin script (`amixer -D hw:<card> -s`) for one-shot codec routing init.
+///
+/// Note: TLV320AIC310x `'PCM'` is a `pvolume`-only control (no playback mute `pswitch`), so
+/// `'PCM' 127` omits `unmute` (avoiding `amixer` exit-1 warnings) while `'Line DAC'` and `'Line'`
+/// are explicitly unmuted at full-scale unity (`0.00 dB`) for external TAU/Bose amplifier feeds.
 pub fn build_amixer_init_script(profile: AmplifierProfile) -> String {
     let line_dac = profile.max_line_dac();
     format!(
@@ -75,7 +79,7 @@ pub fn build_amixer_init_script(profile: AmplifierProfile) -> String {
          sset 'Right Line Mixer DACR1' on\n\
          sset 'Line DAC' {line_dac} unmute\n\
          sset 'Line' 127 unmute\n\
-         sset 'PCM' 127 unmute\n"
+         sset 'PCM' 127\n"
     )
 }
 
@@ -96,14 +100,15 @@ pub fn build_amixer_master_pcm_gain_command(card: u32, step: u8) -> Vec<String> 
     ]
 }
 
-/// Build the `amixer` command toggling the master `"PCM"` playback mute switch only
-/// (via `-D hw:<card>` to bypass `/usr/share/alsa/ctl/default.conf`).
+/// Build the `amixer` command toggling the analog `'Line'` playback mute switch (`pswitch`)
+/// via `-D hw:<card>` (bypasses `/usr/share/alsa/ctl/default.conf` and avoids erroring on
+/// TLV320AIC310x's `pvolume`-only `'PCM'` control while keeping `'Line DAC'` headroom untouched).
 pub fn build_amixer_master_pcm_mute_command(card: u32, muted: bool) -> Vec<String> {
     vec![
         "-D".into(),
         format!("hw:{card}"),
         "sset".into(),
-        "PCM".into(),
+        "Line".into(),
         if muted { "mute" } else { "unmute" }.into(),
     ]
 }
@@ -395,11 +400,30 @@ impl<H: AudioHardware> AudioDspRouter<H> {
         &mut self.hw
     }
 
-    /// Initialize codec routing and sync initial gain/mute to hardware.
-    pub fn init(&mut self, now_ms: u64) -> Result<(), HalError> {
+    /// Initialize codec routing and keep TLV320 `'PCM'` at unity (`max_volume` -> `127/127`,
+    /// `0.00 dB`) so CMU line-out feeding Mazda's external TAU/Bose amplifier is never attenuated
+    /// down to `-39.5 dB` (`48/127`) at startup while still honoring stealth mute (Issue #3 P1-1).
+    pub fn init(&mut self, _now_ms: u64) -> Result<(), HalError> {
         self.hw.init_codec_routing()?;
         self.hw.set_mic_power(self.mic_enabled)?;
-        self.sync_hardware(now_ms)
+        let bg_duck_db = self.duck_attenuation_db();
+        self.hw.set_background_music_duck_db(bg_duck_db)?;
+        self.hw_synced_bg_duck_db = Some(bg_duck_db);
+
+        let hw_muted = self.stealth_muted || self.music_muted;
+        let unity_step = self.cfg.max_volume;
+        if hw_muted {
+            self.hw.set_output_mute(true)?;
+            self.hw_synced_mute = Some(true);
+            self.hw.set_output_gain(unity_step, unity_step, 0)?;
+            self.hw_synced_step = Some(unity_step);
+        } else {
+            self.hw.set_output_gain(unity_step, unity_step, 0)?;
+            self.hw_synced_step = Some(unity_step);
+            self.hw.set_output_mute(false)?;
+            self.hw_synced_mute = Some(false);
+        }
+        Ok(())
     }
 
     /// Highest-priority currently active audio stream (`Call > Voice > Nav/Chime > Music`).
@@ -736,7 +760,7 @@ mod tests {
         );
         assert_eq!(
             build_amixer_master_pcm_mute_command(0, true),
-            vec!["-D", "hw:0", "sset", "PCM", "mute"]
+            vec!["-D", "hw:0", "sset", "Line", "mute"]
         );
     }
 
@@ -887,13 +911,13 @@ mod tests {
         assert_eq!(floor_pcm, vec!["-D", "hw:0", "sset", "PCM", "8"]);
         assert_eq!(
             build_amixer_master_pcm_mute_command(0, false),
-            vec!["-D", "hw:0", "sset", "PCM", "unmute"]
+            vec!["-D", "hw:0", "sset", "Line", "unmute"]
         );
 
-        // Init script fixes Line DAC once at Bose 114 unmuted (never double-scaled).
+        // Init script fixes Line DAC once at Bose 114 unmuted and PCM at unity 127 (pvolume-only).
         let script = build_amixer_init_script(AmplifierProfile::BoseExternalAmp);
         assert!(script.contains("sset 'Line DAC' 114 unmute"));
-        assert!(script.contains("sset 'PCM' 127 unmute"));
+        assert!(script.contains("sset 'PCM' 127\n"));
     }
 
     #[test]
@@ -964,5 +988,36 @@ mod tests {
         router.set_stealth_mute(false, 800).unwrap();
         assert!(router.state(800).music_muted);
         assert!(router.hardware().last_muted);
+    }
+
+    #[test]
+    fn drive3_tlv320_init_script_omits_invalid_pcm_unmute_uses_line_mute_and_keeps_unity_pcm() {
+        // TLV320AIC310x `PCM` is pvolume-only (no pswitch), so `sset 'PCM' 127 unmute` exits 1!
+        let bose_script = build_amixer_init_script(AmplifierProfile::BoseExternalAmp);
+        assert!(bose_script.contains("sset 'PCM' 127\n"));
+        assert!(!bose_script.contains("sset 'PCM' 127 unmute"));
+        assert!(bose_script.contains("sset 'Line DAC' 114 unmute"));
+        assert!(bose_script.contains("sset 'Line' 127 unmute"));
+
+        // Mute/unmute must target `'Line'` (which has a real pswitch), NEVER pvolume-only `'PCM'`!
+        assert_eq!(
+            build_amixer_master_pcm_mute_command(0, true),
+            vec!["-D", "hw:0", "sset", "Line", "mute"]
+        );
+        assert_eq!(
+            build_amixer_master_pcm_mute_command(0, false),
+            vec!["-D", "hw:0", "sset", "Line", "unmute"]
+        );
+
+        // `AudioDspRouter::init()` must keep TLV320 PCM at unity 127/127 (0.00 dB, step=63)
+        // rather than dropping it to 48/127 (-39.5 dB) before external Bose/TAU volume control!
+        let mut router = AudioDspRouter::new(MockAudioHardware::new());
+        router.init(0).unwrap();
+        assert_eq!(router.hardware().last_step, Some(VOLUME_MAX));
+        assert_eq!(
+            volume_step_to_tlv320_pcm(router.hardware().last_step.unwrap()),
+            127
+        );
+        assert!(!router.hardware().last_muted);
     }
 }

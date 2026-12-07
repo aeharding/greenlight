@@ -33,13 +33,18 @@ pub const MAX_VALID_UNIX_SECS: i64 = 253_402_300_799;
 pub const DEFAULT_BT_ADAPTER_NAME: &str = "Mazda Greenlight";
 /// User-facing status notice emitted when `bluetoothctl` is absent from the system image.
 pub const BT_PAIRING_UNAVAILABLE_NOTICE: &str = "Bluetooth Pairing Unavailable";
-/// Interactive `bluetoothctl` startup sequence run before pairing/discovery commands so the
-/// WL1285Q adapter is always powered ON and named `Mazda Greenlight` before registering the agent.
+/// CLI arguments passed to `/usr/bin/bluetoothctl` so BlueZ 5.66 registers a `NoInputNoOutput`
+/// agent automatically upon connecting to `bluetoothd` (1-tap seamless CarPlay fresh-pair!).
+pub const BLUEZ_SPAWN_ARGS: &[&str] = &["--agent", "NoInputNoOutput"];
+/// Bounded fallback wait (2 s) before flushing init commands ONLY if an older/custom `bluetoothctl`
+/// never prints `"Agent registered"`.
+pub const BLUEZ_AGENT_READY_FALLBACK_MS: u64 = 2_000;
+/// Interactive `bluetoothctl` startup sequence run strictly AFTER `"Agent registered"` arrives
+/// (never at T+0 ms while `"Waiting to connect to bluetoothd..."` is in progress!).
 const BLUEZ_SESSION_INIT_CMDS: &[&str] = &[
+    "default-agent",
     "power on",
     "system-alias \"Mazda Greenlight\"",
-    "agent DisplayYesNo",
-    "default-agent",
     "show",
     "devices Paired",
 ];
@@ -1057,6 +1062,8 @@ pub fn build_post_ssp_accept_cmds(addr: &str) -> Vec<String> {
 fn should_log_bluez_pty_line(line: &str) -> bool {
     let body = strip_leading_bt_prompt(line).trim();
     body.contains("[agent]")
+        || body.contains("Agent registered")
+        || body.contains("Failed to register")
         || body.contains("Paired:")
         || body.contains("Trusted:")
         || body.contains("Connected:")
@@ -1064,6 +1071,114 @@ fn should_log_bluez_pty_line(line: &str) -> bool {
         || body.contains("Failed")
         || body.starts_with("[NEW] Controller ")
         || body.starts_with("[NEW] Device ")
+}
+
+/// Pure-Rust startup readiness gate for BlueZ 5.66 `bluetoothctl --agent NoInputNoOutput` PTY
+/// sessions. Holds ALL commands (`default-agent`, `power on`, `system-alias`, `pairable on`,
+/// `discoverable on`) until `bluetoothctl` prints `"Agent registered"` (preventing the T+0 ms
+/// `"Waiting to connect to bluetoothd..."` -> `"Failed to register agent object"` race!), re-arms
+/// `default-agent` + adapter config on late `"[NEW] Controller "` lines, and provides a bounded
+/// 2 s fallback only if a custom `bluetoothctl` omits `"Agent registered"`.
+#[derive(Debug, Clone)]
+pub struct BluezSessionInitGate {
+    spawned_at_ms: u64,
+    init_sent: bool,
+    controller_rearmed: bool,
+    agent_failed: bool,
+}
+
+impl BluezSessionInitGate {
+    pub const fn new(spawned_at_ms: u64) -> Self {
+        Self {
+            spawned_at_ms,
+            init_sent: false,
+            controller_rearmed: false,
+            agent_failed: false,
+        }
+    }
+
+    pub const fn is_ready(&self) -> bool {
+        self.init_sent
+    }
+
+    pub const fn agent_failed(&self) -> bool {
+        self.agent_failed
+    }
+
+    fn build_init_and_mode_cmds(
+        discoverable_on: bool,
+        pairable_on: bool,
+        timeout_s: u16,
+    ) -> Vec<String> {
+        let mut cmds: Vec<String> = BLUEZ_SESSION_INIT_CMDS
+            .iter()
+            .map(|c| (*c).to_string())
+            .collect();
+        if discoverable_on {
+            cmds.push("pairable on".to_string());
+            cmds.push(format!("discoverable-timeout {timeout_s}"));
+            cmds.push("discoverable on".to_string());
+        } else if pairable_on {
+            cmds.push("pairable on".to_string());
+        }
+        cmds
+    }
+
+    pub fn on_pty_line(
+        &mut self,
+        line: &str,
+        discoverable_on: bool,
+        pairable_on: bool,
+        timeout_s: u16,
+    ) -> Vec<String> {
+        let clean = strip_ansi_escapes(line);
+        let body = strip_leading_bt_prompt(&clean).trim();
+
+        if body.contains("Failed to register agent") {
+            self.agent_failed = true;
+            return Vec::new();
+        }
+        if !self.init_sent && body.contains("Agent registered") {
+            self.init_sent = true;
+            return Self::build_init_and_mode_cmds(discoverable_on, pairable_on, timeout_s);
+        }
+        if self.init_sent
+            && !self.controller_rearmed
+            && body.starts_with("[NEW] Controller ")
+        {
+            self.controller_rearmed = true;
+            let mut cmds = vec![
+                "default-agent".to_string(),
+                "power on".to_string(),
+                "system-alias \"Mazda Greenlight\"".to_string(),
+            ];
+            if discoverable_on {
+                cmds.push("pairable on".to_string());
+                cmds.push(format!("discoverable-timeout {timeout_s}"));
+                cmds.push("discoverable on".to_string());
+            } else if pairable_on {
+                cmds.push("pairable on".to_string());
+            }
+            return cmds;
+        }
+        Vec::new()
+    }
+
+    pub fn on_tick(
+        &mut self,
+        now_ms: u64,
+        discoverable_on: bool,
+        pairable_on: bool,
+        timeout_s: u16,
+    ) -> Vec<String> {
+        if !self.init_sent
+            && now_ms.saturating_sub(self.spawned_at_ms) >= BLUEZ_AGENT_READY_FALLBACK_MS
+        {
+            self.init_sent = true;
+            return Self::build_init_and_mode_cmds(discoverable_on, pairable_on, timeout_s);
+        }
+        Vec::new()
+    }
 }
 
 /// Structured device lifecycle events parsed from `bluetoothctl` PTY output (P0-3b).
@@ -1890,6 +2005,7 @@ pub mod linux_bluez {
             .try_clone()
             .map_err(|e| format!("clone PTY slave stdout failed: {e}"))?;
         let child = Command::new(bt_bin)
+            .args(BLUEZ_SPAWN_ARGS)
             .stdin(Stdio::from(slave_file))
             .stdout(Stdio::from(slave_out))
             .stderr(Stdio::null())
@@ -1908,6 +2024,8 @@ pub mod linux_bluez {
         child: Child,
         pty: File,
         scanner: PtyPromptScanner,
+        init_gate: BluezSessionInitGate,
+        spawned_at: Instant,
     }
 
     impl BluezSession {
@@ -1949,7 +2067,7 @@ pub mod linux_bluez {
         let mut bluez_up_since: Option<Instant> = None;
         let mut startup_ready_emitted = false;
         let mut last_missing_bin_at: Option<Instant> = None;
-        let mut session_rearmed_on_controller = false;
+        let mut pending_connect_addr: Option<String> = None;
         let mut post_ssp_grace_until: Option<Instant> = None;
 
         let mut session: Option<BluezSession> = None;
@@ -1970,8 +2088,7 @@ pub mod linux_bluez {
         let ensure_session = |session: &mut Option<BluezSession>,
                               next_spawn_at: &mut Instant,
                               backoff_s: &mut u64,
-                              last_missing_bin_at: &mut Option<Instant>,
-                              session_rearmed_on_controller: &mut bool|
+                              last_missing_bin_at: &mut Option<Instant>|
          -> EnsureSessionOutcome {
             // Reap exited child immediately so we NEVER leak zombies (P0-2)
             if let Some(ref mut s) = *session {
@@ -2017,17 +2134,19 @@ pub mod linux_bluez {
             }
             match spawn_bluetoothctl_pty(&bt_bin) {
                 Ok((child, pty)) => {
-                    let mut s = BluezSession {
+                    // Do NOT write any commands at T+0 ms while `bluetoothctl` is still printing
+                    // "Waiting to connect to bluetoothd...": `BluezSessionInitGate` flushes
+                    // `default-agent`, `power on`, `system-alias`, `pairable on`, and
+                    // `discoverable on` as soon as `"Agent registered"` arrives!
+                    let s = BluezSession {
                         child,
                         pty,
                         scanner: PtyPromptScanner::new(),
+                        init_gate: BluezSessionInitGate::new(0),
+                        spawned_at: Instant::now(),
                     };
-                    for init_cmd in BLUEZ_SESSION_INIT_CMDS {
-                        let _ = s.write_cmd(init_cmd);
-                    }
                     *session = Some(s);
                     *backoff_s = 1;
-                    *session_rearmed_on_controller = false;
                     EnsureSessionOutcome::Spawned
                 }
                 Err(e) => {
@@ -2112,31 +2231,16 @@ pub mod linux_bluez {
                     &mut next_spawn_at,
                     &mut backoff_s,
                     &mut last_missing_bin_at,
-                    &mut session_rearmed_on_controller,
                 ) {
-                    EnsureSessionOutcome::Spawned => {
-                        if let Some(ref mut s) = session {
-                            let ok = if discoverable_on {
-                                s.write_cmd("pairable on")
-                                    && s.write_cmd(&format!(
-                                        "discoverable-timeout {last_discoverable_timeout_s}"
-                                    ))
-                                    && s.write_cmd("discoverable on")
-                            } else {
-                                s.write_cmd("pairable on")
-                            };
-                            if !ok && let Some(old) = session.take() {
-                                old.close_and_reap();
-                            }
-                        }
-                    }
+                    EnsureSessionOutcome::Spawned
+                    | EnsureSessionOutcome::AlreadyActive
+                    | EnsureSessionOutcome::RetryLater => {}
                     EnsureSessionOutcome::BinaryMissing => {
                         // Do not spin retrying when `bluetoothctl` is absent from the image.
                         discoverable_on = false;
                         pairable_on = false;
                         session_idle_deadline = None;
                     }
-                    EnsureSessionOutcome::AlreadyActive | EnsureSessionOutcome::RetryLater => {}
                 }
             } else if let Some(ref mut s) = session {
                 // Idle grace period after pairing/connect finishes: reap exited child or close on deadline.
@@ -2164,6 +2268,35 @@ pub mod linux_bluez {
                             for line in s.scanner.feed_bytes(&raw_buf[..n]) {
                                 if should_log_bluez_pty_line(&line) {
                                     println!("GREENLIGHT_BLUEZ_PTY: {line}");
+                                }
+                                let was_failed = s.init_gate.agent_failed();
+                                let gate_cmds = s.init_gate.on_pty_line(
+                                    &line,
+                                    discoverable_on,
+                                    pairable_on,
+                                    last_discoverable_timeout_s,
+                                );
+                                if !was_failed && s.init_gate.agent_failed() {
+                                    eprintln!("GREENLIGHT_BLUEZ_AGENT_REGISTER_ERR: {line}");
+                                }
+                                if !gate_cmds.is_empty() {
+                                    let mut ok = true;
+                                    for cmd in &gate_cmds {
+                                        if !s.write_cmd(cmd) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if ok
+                                        && let Some(addr) = pending_connect_addr.take()
+                                        && !s.write_cmd(&format!("connect {addr}"))
+                                    {
+                                        ok = false;
+                                    }
+                                    if !ok {
+                                        pty_broken = true;
+                                        break;
+                                    }
                                 }
                                 if let Some(passkey) = parse_bluetoothctl_ssp_passkey(&line) {
                                     let _ = ev_tx.try_send(BtBackendEvent::SspConfirmRequest {
@@ -2264,26 +2397,6 @@ pub mod linux_bluez {
                                             last_emitted_paired.clone(),
                                         ));
                                     }
-                                } else if strip_leading_bt_prompt(&line)
-                                    .starts_with("[NEW] Controller ")
-                                {
-                                    if !session_rearmed_on_controller
-                                        && (discoverable_on || pairable_on)
-                                    {
-                                        session_rearmed_on_controller = true;
-                                        let mut ok = s.write_cmd("power on")
-                                            && s.write_cmd("system-alias \"Mazda Greenlight\"")
-                                            && s.write_cmd("pairable on");
-                                        if ok && discoverable_on {
-                                            ok = s.write_cmd(&format!(
-                                                "discoverable-timeout {last_discoverable_timeout_s}"
-                                            )) && s.write_cmd("discoverable on");
-                                        }
-                                        if !ok {
-                                            pty_broken = true;
-                                            break;
-                                        }
-                                    }
                                 } else if let Some(alias) =
                                     strip_leading_bt_prompt(&line).strip_prefix("Alias:")
                                 {
@@ -2304,6 +2417,38 @@ pub mod linux_bluez {
                             pty_broken = true;
                             break;
                         }
+                    }
+                }
+            }
+            if !pty_broken
+                && let Some(ref mut s) = session
+            {
+                let elapsed_ms = s.spawned_at.elapsed().as_millis() as u64;
+                let fallback_cmds = s.init_gate.on_tick(
+                    elapsed_ms,
+                    discoverable_on,
+                    pairable_on,
+                    last_discoverable_timeout_s,
+                );
+                if !fallback_cmds.is_empty() {
+                    println!(
+                        "GREENLIGHT_BLUEZ_AGENT_FALLBACK_FLUSH: elapsed_ms={elapsed_ms}"
+                    );
+                    let mut ok = true;
+                    for cmd in &fallback_cmds {
+                        if !s.write_cmd(cmd) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok
+                        && let Some(addr) = pending_connect_addr.take()
+                        && !s.write_cmd(&format!("connect {addr}"))
+                    {
+                        ok = false;
+                    }
+                    if !ok {
+                        pty_broken = true;
                     }
                 }
             }
@@ -2337,7 +2482,6 @@ pub mod linux_bluez {
                                         &mut next_spawn_at,
                                         &mut backoff_s,
                                         &mut last_missing_bin_at,
-                                        &mut session_rearmed_on_controller,
                                     ),
                                     EnsureSessionOutcome::BinaryMissing
                                 ) {
@@ -2351,7 +2495,9 @@ pub mod linux_bluez {
                                 post_ssp_grace_until.map_or(base, |g| g.max(base)),
                             );
                         }
-                        if let Some(ref mut s) = session {
+                        if let Some(ref mut s) = session
+                            && s.init_gate.is_ready()
+                        {
                             let ok = if enabled {
                                 // P1-3: Assert pairable on alongside discoverable on so respawned
                                 // sessions never end up discoverable but non-pairable!
@@ -2378,7 +2524,6 @@ pub mod linux_bluez {
                                         &mut next_spawn_at,
                                         &mut backoff_s,
                                         &mut last_missing_bin_at,
-                                        &mut session_rearmed_on_controller,
                                     ),
                                     EnsureSessionOutcome::BinaryMissing
                                 ) {
@@ -2391,7 +2536,9 @@ pub mod linux_bluez {
                                 post_ssp_grace_until.map_or(base, |g| g.max(base)),
                             );
                         }
-                        if let Some(ref mut s) = session {
+                        if let Some(ref mut s) = session
+                            && s.init_gate.is_ready()
+                        {
                             let ok =
                                 s.write_cmd(if enabled { "pairable on" } else { "pairable off" });
                             if !ok && let Some(old) = session.take() {
@@ -2447,11 +2594,16 @@ pub mod linux_bluez {
                                     &mut next_spawn_at,
                                     &mut backoff_s,
                                     &mut last_missing_bin_at,
-                                    &mut session_rearmed_on_controller,
                                 );
                             }
                             if let Some(ref mut s) = session {
-                                if !s.write_cmd(&format!("connect {addr}")) {
+                                if !s.init_gate.is_ready() {
+                                    pending_connect_addr = Some(addr);
+                                    if !discoverable_on && !pairable_on {
+                                        session_idle_deadline =
+                                            Some(Instant::now() + CONNECT_SESSION_GRACE);
+                                    }
+                                } else if !s.write_cmd(&format!("connect {addr}")) {
                                     if let Some(old) = session.take() {
                                         old.close_and_reap();
                                     }
@@ -2897,20 +3049,85 @@ mod tests {
 
     #[test]
     fn bluez_session_init_cmds_power_on_and_alias_before_agent() {
-        let power_idx = BLUEZ_SESSION_INIT_CMDS
-            .iter()
-            .position(|&c| c == "power on")
-            .expect("power on must be present");
-        let alias_idx = BLUEZ_SESSION_INIT_CMDS
-            .iter()
-            .position(|&c| c == "system-alias \"Mazda Greenlight\"")
-            .expect("system-alias Mazda Greenlight must be present");
-        let agent_idx = BLUEZ_SESSION_INIT_CMDS
-            .iter()
-            .position(|&c| c == "agent DisplayYesNo")
-            .expect("agent DisplayYesNo must be present");
-        assert!(power_idx < agent_idx);
-        assert!(alias_idx < agent_idx);
+        // BlueZ 5.66 live bench repro: agent MUST be passed via CLI `--agent NoInputNoOutput`
+        // (NOT interactive `agent DisplayYesNo`), and post-registration init MUST start with
+        // `default-agent` followed by `power on` and `system-alias "Mazda Greenlight"`.
+        assert_eq!(BLUEZ_SPAWN_ARGS, &["--agent", "NoInputNoOutput"]);
+        assert!(
+            !BLUEZ_SESSION_INIT_CMDS.contains(&"agent DisplayYesNo"),
+            "interactive `agent DisplayYesNo` races bluetoothd startup and fails to register"
+        );
+        assert_eq!(BLUEZ_SESSION_INIT_CMDS.first(), Some(&"default-agent"));
+        assert!(BLUEZ_SESSION_INIT_CMDS.contains(&"power on"));
+        assert!(BLUEZ_SESSION_INIT_CMDS.contains(&"system-alias \"Mazda Greenlight\""));
+
+        // Simulate BlueZ 5.66 startup: ZERO commands emitted while waiting for bluetoothd or on
+        // bare `[bluetooth]#` prompt; full init + pairable + discoverable flush ONLY after
+        // `Agent registered` arrives!
+        let mut gate = BluezSessionInitGate::new(1_000);
+        assert!(!gate.is_ready());
+        assert!(gate.on_pty_line("Waiting to connect to bluetoothd...", true, true, 120).is_empty());
+        assert!(gate.on_tick(1_050, true, true, 120).is_empty());
+        assert!(gate.on_pty_line("[bluetooth]# ", true, true, 120).is_empty());
+        assert!(!gate.is_ready());
+
+        let flushed = gate.on_pty_line("Agent registered", true, true, 120);
+        assert!(gate.is_ready());
+        assert_eq!(
+            flushed,
+            vec![
+                "default-agent",
+                "power on",
+                "system-alias \"Mazda Greenlight\"",
+                "show",
+                "devices Paired",
+                "pairable on",
+                "discoverable-timeout 120",
+                "discoverable on",
+            ]
+        );
+
+        // Late `[NEW] Controller ` re-sends `default-agent` + adapter config cleanly once!
+        let rearmed = gate.on_pty_line(
+            "[NEW] Controller 0E:D9:C1:8D:89:37 Mazda Greenlight [default]",
+            true,
+            true,
+            120,
+        );
+        assert_eq!(
+            rearmed,
+            vec![
+                "default-agent",
+                "power on",
+                "system-alias \"Mazda Greenlight\"",
+                "pairable on",
+                "discoverable-timeout 120",
+                "discoverable on",
+            ]
+        );
+        assert!(
+            gate.on_pty_line(
+                "[NEW] Controller 0E:D9:C1:8D:89:37 Mazda Greenlight [default]",
+                true,
+                true,
+                120
+            )
+            .is_empty()
+        );
+
+        // Explicit failure detection on `"Failed to register agent object"`.
+        let mut fail_gate = BluezSessionInitGate::new(2_000);
+        assert!(fail_gate
+            .on_pty_line("[bluetooth]# Failed to register agent object", true, true, 120)
+            .is_empty());
+        assert!(fail_gate.agent_failed());
+        assert!(!fail_gate.is_ready());
+
+        // Bounded 2 s fallback flushes only if an older/custom bluetoothctl omits `Agent registered`.
+        assert!(fail_gate.on_tick(3_999, true, true, 120).is_empty());
+        let fallback = fail_gate.on_tick(4_000, true, true, 120);
+        assert!(fail_gate.is_ready());
+        assert_eq!(fallback.first().map(String::as_str), Some("default-agent"));
     }
 
     #[test]
