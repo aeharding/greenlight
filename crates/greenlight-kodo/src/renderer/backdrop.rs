@@ -286,7 +286,7 @@ impl KodoRenderer {
             (gl.uniform_1i)(comp.u_rev_tex, 3);
 
             (gl.uniform_1f)(comp.u_cp_w, f.cp_w);
-            (gl.uniform_1f)(comp.u_cp_bg_vis, f.cp_bg_vis);
+            (gl.uniform_1f)(comp.u_cp_bg_vis, self.effective_cp_bg_vis(f));
             (gl.uniform_1f)(comp.u_wake, f.wake);
             (gl.uniform_1f)(comp.u_day_w, f.day_w);
             (gl.uniform_1f)(comp.u_rev_w, f.rev_w);

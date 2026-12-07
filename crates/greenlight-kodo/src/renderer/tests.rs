@@ -85,7 +85,7 @@ fn ribbon_batcher_is_strictly_zero_alloc_under_load() {
     let mut batch = RibbonBatcher::new(2048);
     let cap0 = batch.vertices().len();
     assert_eq!(cap0, 0);
-    batch.push_home_horizon(0.0, [0.22, 0.56, 0.42], 0.5, 0.5, 1.0, 1.0);
+    batch.push_home_horizon(0.0, 0.0, [0.22, 0.56, 0.42], 0.5, 0.5, 1.0, 1.0);
     batch.push_woven_silk_wave(266.0, 400.0, 0.8, 1.0, [1.0, 1.0, 1.0], 2.0, 1.0);
     assert!(batch.vertices().len() <= 2048);
     batch.clear();
@@ -337,7 +337,7 @@ fn issue_43_worst_case_shared_vbo_crossfade_maps_and_confirm_zero_alloc() {
 
     // Worst-case simultaneous crossfade: Home horizon + CarPlay carrier arcs + FM silk wave +
     // Maps polygon burst + Volume filament + Confirm Overlay separator + 32x 5-pass OSM labels.
-    ribbons.push_home_horizon(0.5, [0.22, 0.56, 0.42], 0.3, 0.6, 1.0, 1.0);
+    ribbons.push_home_horizon(0.5, 0.5, [0.22, 0.56, 0.42], 0.3, 0.6, 1.0, 1.0);
     ribbons.push_carplay_carrier_arcs([0.22, 0.56, 0.42], 1.2, 1.0, 1.0);
     ribbons.push_woven_silk_wave(266.0, 400.0, 0.8, 1.2, [0.5, 0.7, 0.9], 0.2, 1.0);
     let poly = [(40.0, 40.0), (260.0, 50.0), (240.0, 220.0), (60.0, 210.0)];
@@ -500,4 +500,767 @@ fn drive3_reverse_renderer_fade_scrim_and_warmup_suppression() {
         reverse_visual_mode(&unavail),
         ReverseVisualMode::SignalUnavailable
     );
+}
+
+// ---------------------------------------------------------------------------
+// Drive #4: Locked 60.0 fps Glass Native Home & Reverse (Red-to-Green TDD)
+// ---------------------------------------------------------------------------
+
+mod mock_gl {
+    use core::ffi::{c_char, c_void};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use crate::renderer::gl::*;
+
+    pub static LOCK: Mutex<()> = Mutex::new(());
+    static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+    static GL_MODE: AtomicUsize = AtomicUsize::new(0);
+
+    pub static BUFFER_DATA_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static BUFFER_DATA_BYTES: AtomicUsize = AtomicUsize::new(0);
+    pub static BUFFER_SUB_DATA_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static BUFFER_SUB_DATA_BYTES: AtomicUsize = AtomicUsize::new(0);
+    pub static DRAW_ARRAYS_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static TEX_IMAGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static TEX_SUB_IMAGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static LAST_TEX_INTERNAL_FMT: AtomicUsize = AtomicUsize::new(0);
+    pub static LAST_TEX_FMT: AtomicUsize = AtomicUsize::new(0);
+    pub static LAST_TEX_W: AtomicUsize = AtomicUsize::new(0);
+    pub static LAST_TEX_H: AtomicUsize = AtomicUsize::new(0);
+
+    pub const MODE_GLES2_GC2000: usize = 0;
+    #[allow(dead_code)]
+    pub const MODE_DESKTOP_GL21: usize = 1;
+    #[allow(dead_code)]
+    pub const MODE_GLES2_NO_BGRA: usize = 2;
+
+    pub fn reset_counters() {
+        BUFFER_DATA_CALLS.store(0, Ordering::SeqCst);
+        BUFFER_DATA_BYTES.store(0, Ordering::SeqCst);
+        BUFFER_SUB_DATA_CALLS.store(0, Ordering::SeqCst);
+        BUFFER_SUB_DATA_BYTES.store(0, Ordering::SeqCst);
+        DRAW_ARRAYS_CALLS.store(0, Ordering::SeqCst);
+        TEX_IMAGE_CALLS.store(0, Ordering::SeqCst);
+        TEX_SUB_IMAGE_CALLS.store(0, Ordering::SeqCst);
+        LAST_TEX_INTERNAL_FMT.store(0, Ordering::SeqCst);
+        LAST_TEX_FMT.store(0, Ordering::SeqCst);
+        LAST_TEX_W.store(0, Ordering::SeqCst);
+        LAST_TEX_H.store(0, Ordering::SeqCst);
+    }
+
+    fn alloc_id() -> GLuint {
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    unsafe extern "C" fn mock_active_texture(_: GLenum) {}
+    unsafe extern "C" fn mock_attach_shader(_: GLuint, _: GLuint) {}
+    unsafe extern "C" fn mock_bind_attrib_location(_: GLuint, _: GLuint, _: *const GLchar) {}
+    unsafe extern "C" fn mock_bind_buffer(_: GLenum, _: GLuint) {}
+    unsafe extern "C" fn mock_bind_framebuffer(_: GLenum, _: GLuint) {}
+    unsafe extern "C" fn mock_bind_texture(_: GLenum, _: GLuint) {}
+    unsafe extern "C" fn mock_blend_func(_: GLenum, _: GLenum) {}
+    unsafe extern "C" fn mock_buffer_data(
+        _: GLenum,
+        size: GLsizeiptr,
+        _: *const c_void,
+        _: GLenum,
+    ) {
+        BUFFER_DATA_CALLS.fetch_add(1, Ordering::SeqCst);
+        if size > 0 {
+            BUFFER_DATA_BYTES.fetch_add(size as usize, Ordering::SeqCst);
+        }
+    }
+    unsafe extern "C" fn mock_buffer_sub_data(
+        _: GLenum,
+        _: GLintptr,
+        size: GLsizeiptr,
+        _: *const c_void,
+    ) {
+        BUFFER_SUB_DATA_CALLS.fetch_add(1, Ordering::SeqCst);
+        if size > 0 {
+            BUFFER_SUB_DATA_BYTES.fetch_add(size as usize, Ordering::SeqCst);
+        }
+    }
+    unsafe extern "C" fn mock_check_framebuffer_status(_: GLenum) -> GLenum {
+        GL_FRAMEBUFFER_COMPLETE
+    }
+    unsafe extern "C" fn mock_clear(_: GLbitfield) {}
+    unsafe extern "C" fn mock_clear_color(_: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {}
+    unsafe extern "C" fn mock_compile_shader(_: GLuint) {}
+    unsafe extern "C" fn mock_create_program() -> GLuint {
+        alloc_id()
+    }
+    unsafe extern "C" fn mock_create_shader(_: GLenum) -> GLuint {
+        alloc_id()
+    }
+    unsafe extern "C" fn mock_delete_handles(_: GLsizei, _: *const GLuint) {}
+    unsafe extern "C" fn mock_delete_handle(_: GLuint) {}
+    unsafe extern "C" fn mock_disable(_: GLenum) {}
+    unsafe extern "C" fn mock_disable_vaa(_: GLuint) {}
+    unsafe extern "C" fn mock_draw_arrays(_: GLenum, _: GLint, _: GLsizei) {
+        DRAW_ARRAYS_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe extern "C" fn mock_enable(_: GLenum) {}
+    unsafe extern "C" fn mock_enable_vaa(_: GLuint) {}
+    unsafe extern "C" fn mock_finish() {}
+    unsafe extern "C" fn mock_fb_tex_2d(_: GLenum, _: GLenum, _: GLenum, _: GLuint, _: GLint) {}
+    unsafe extern "C" fn mock_gen_handles(n: GLsizei, out: *mut GLuint) {
+        for i in 0..(n.max(0) as usize) {
+            unsafe {
+                *out.add(i) = alloc_id();
+            }
+        }
+    }
+    unsafe extern "C" fn mock_get_attrib_location(_: GLuint, _: *const GLchar) -> GLint {
+        0
+    }
+    unsafe extern "C" fn mock_get_error() -> GLenum {
+        0
+    }
+    unsafe extern "C" fn mock_get_integer_v(_: GLenum, out: *mut GLint) {
+        unsafe {
+            *out = 0;
+        }
+    }
+    unsafe extern "C" fn mock_get_info_log(
+        _: GLuint,
+        _: GLsizei,
+        len: *mut GLsizei,
+        _: *mut GLchar,
+    ) {
+        if !len.is_null() {
+            unsafe {
+                *len = 0;
+            }
+        }
+    }
+    unsafe extern "C" fn mock_get_iv(_: GLuint, pname: GLenum, out: *mut GLint) {
+        let val = if pname == GL_COMPILE_STATUS || pname == GL_LINK_STATUS {
+            1
+        } else {
+            0
+        };
+        unsafe {
+            *out = val;
+        }
+    }
+    unsafe extern "C" fn mock_get_string(name: GLenum) -> *const u8 {
+        let mode = GL_MODE.load(Ordering::SeqCst);
+        match (name, mode) {
+            (GL_VERSION, MODE_DESKTOP_GL21) => c"2.1 Metal - 88".as_ptr().cast::<u8>(),
+            (GL_VERSION, _) => c"OpenGL ES 2.0 Mesa 24.0.9".as_ptr().cast::<u8>(),
+            (GL_RENDERER, MODE_DESKTOP_GL21) => c"Apple M2".as_ptr().cast::<u8>(),
+            (GL_RENDERER, _) => c"Vivante GC2000 rev 5108".as_ptr().cast::<u8>(),
+            (GL_EXTENSIONS, MODE_GLES2_GC2000) => {
+                c"GL_OES_EGL_image_external GL_EXT_texture_format_BGRA8888"
+                    .as_ptr()
+                    .cast::<u8>()
+            }
+            (GL_EXTENSIONS, MODE_GLES2_NO_BGRA) => {
+                c"GL_OES_EGL_image_external".as_ptr().cast::<u8>()
+            }
+            _ => c"".as_ptr().cast::<u8>(),
+        }
+    }
+    unsafe extern "C" fn mock_get_uniform_location(_: GLuint, _: *const GLchar) -> GLint {
+        0
+    }
+    unsafe extern "C" fn mock_link_program(_: GLuint) {}
+    unsafe extern "C" fn mock_pixel_store_i(_: GLenum, _: GLint) {}
+    unsafe extern "C" fn mock_read_pixels(
+        _: GLint,
+        _: GLint,
+        _: GLsizei,
+        _: GLsizei,
+        _: GLenum,
+        _: GLenum,
+        _: *mut c_void,
+    ) {
+    }
+    unsafe extern "C" fn mock_shader_source(
+        _: GLuint,
+        _: GLsizei,
+        _: *const *const c_char,
+        _: *const GLint,
+    ) {
+    }
+    unsafe extern "C" fn mock_tex_image_2d(
+        _: GLenum,
+        _: GLint,
+        internalformat: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        _: GLint,
+        format: GLenum,
+        _: GLenum,
+        _: *const c_void,
+    ) {
+        TEX_IMAGE_CALLS.fetch_add(1, Ordering::SeqCst);
+        LAST_TEX_INTERNAL_FMT.store(internalformat as usize, Ordering::SeqCst);
+        LAST_TEX_FMT.store(format as usize, Ordering::SeqCst);
+        LAST_TEX_W.store(width.max(0) as usize, Ordering::SeqCst);
+        LAST_TEX_H.store(height.max(0) as usize, Ordering::SeqCst);
+    }
+    unsafe extern "C" fn mock_tex_parameter_i(_: GLenum, _: GLenum, _: GLint) {}
+    unsafe extern "C" fn mock_tex_sub_image_2d(
+        _: GLenum,
+        _: GLint,
+        _: GLint,
+        _: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        format: GLenum,
+        _: GLenum,
+        _: *const c_void,
+    ) {
+        TEX_SUB_IMAGE_CALLS.fetch_add(1, Ordering::SeqCst);
+        LAST_TEX_FMT.store(format as usize, Ordering::SeqCst);
+        LAST_TEX_W.store(width.max(0) as usize, Ordering::SeqCst);
+        LAST_TEX_H.store(height.max(0) as usize, Ordering::SeqCst);
+    }
+    unsafe extern "C" fn mock_uniform_1f(_: GLint, _: GLfloat) {}
+    unsafe extern "C" fn mock_uniform_1i(_: GLint, _: GLint) {}
+    unsafe extern "C" fn mock_uniform_2f(_: GLint, _: GLfloat, _: GLfloat) {}
+    unsafe extern "C" fn mock_uniform_3f(_: GLint, _: GLfloat, _: GLfloat, _: GLfloat) {}
+    unsafe extern "C" fn mock_uniform_4f(
+        _: GLint,
+        _: GLfloat,
+        _: GLfloat,
+        _: GLfloat,
+        _: GLfloat,
+    ) {
+    }
+    unsafe extern "C" fn mock_uniform_matrix_4fv(
+        _: GLint,
+        _: GLsizei,
+        _: GLboolean,
+        _: *const GLfloat,
+    ) {
+    }
+    unsafe extern "C" fn mock_use_program(_: GLuint) {}
+    unsafe extern "C" fn mock_vertex_attrib_pointer(
+        _: GLuint,
+        _: GLint,
+        _: GLenum,
+        _: GLboolean,
+        _: GLsizei,
+        _: *const c_void,
+    ) {
+    }
+    unsafe extern "C" fn mock_viewport(_: GLint, _: GLint, _: GLsizei, _: GLsizei) {}
+
+    pub fn make_gl(mode: usize) -> Gl {
+        GL_MODE.store(mode, Ordering::SeqCst);
+        Gl::load_with(|name| match name {
+            "glActiveTexture" => mock_active_texture as *const c_void,
+            "glAttachShader" => mock_attach_shader as *const c_void,
+            "glBindAttribLocation" => mock_bind_attrib_location as *const c_void,
+            "glBindBuffer" => mock_bind_buffer as *const c_void,
+            "glBindFramebuffer" => mock_bind_framebuffer as *const c_void,
+            "glBindTexture" => mock_bind_texture as *const c_void,
+            "glBlendFunc" => mock_blend_func as *const c_void,
+            "glBufferData" => mock_buffer_data as *const c_void,
+            "glBufferSubData" => mock_buffer_sub_data as *const c_void,
+            "glCheckFramebufferStatus" => mock_check_framebuffer_status as *const c_void,
+            "glClear" => mock_clear as *const c_void,
+            "glClearColor" => mock_clear_color as *const c_void,
+            "glCompileShader" => mock_compile_shader as *const c_void,
+            "glCreateProgram" => mock_create_program as *const c_void,
+            "glCreateShader" => mock_create_shader as *const c_void,
+            "glDeleteBuffers" => mock_delete_handles as *const c_void,
+            "glDeleteFramebuffers" => mock_delete_handles as *const c_void,
+            "glDeleteProgram" => mock_delete_handle as *const c_void,
+            "glDeleteShader" => mock_delete_handle as *const c_void,
+            "glDeleteTextures" => mock_delete_handles as *const c_void,
+            "glDisable" => mock_disable as *const c_void,
+            "glDisableVertexAttribArray" => mock_disable_vaa as *const c_void,
+            "glDrawArrays" => mock_draw_arrays as *const c_void,
+            "glEnable" => mock_enable as *const c_void,
+            "glEnableVertexAttribArray" => mock_enable_vaa as *const c_void,
+            "glFinish" => mock_finish as *const c_void,
+            "glFramebufferTexture2D" => mock_fb_tex_2d as *const c_void,
+            "glGenBuffers" => mock_gen_handles as *const c_void,
+            "glGenFramebuffers" => mock_gen_handles as *const c_void,
+            "glGenTextures" => mock_gen_handles as *const c_void,
+            "glGetAttribLocation" => mock_get_attrib_location as *const c_void,
+            "glGetError" => mock_get_error as *const c_void,
+            "glGetIntegerv" => mock_get_integer_v as *const c_void,
+            "glGetProgramInfoLog" => mock_get_info_log as *const c_void,
+            "glGetProgramiv" => mock_get_iv as *const c_void,
+            "glGetShaderInfoLog" => mock_get_info_log as *const c_void,
+            "glGetShaderiv" => mock_get_iv as *const c_void,
+            "glGetString" => mock_get_string as *const c_void,
+            "glGetUniformLocation" => mock_get_uniform_location as *const c_void,
+            "glLinkProgram" => mock_link_program as *const c_void,
+            "glPixelStorei" => mock_pixel_store_i as *const c_void,
+            "glReadPixels" => mock_read_pixels as *const c_void,
+            "glShaderSource" => mock_shader_source as *const c_void,
+            "glTexImage2D" => mock_tex_image_2d as *const c_void,
+            "glTexParameteri" => mock_tex_parameter_i as *const c_void,
+            "glTexSubImage2D" => mock_tex_sub_image_2d as *const c_void,
+            "glUniform1f" => mock_uniform_1f as *const c_void,
+            "glUniform1i" => mock_uniform_1i as *const c_void,
+            "glUniform2f" => mock_uniform_2f as *const c_void,
+            "glUniform3f" => mock_uniform_3f as *const c_void,
+            "glUniform4f" => mock_uniform_4f as *const c_void,
+            "glUniformMatrix4fv" => mock_uniform_matrix_4fv as *const c_void,
+            "glUseProgram" => mock_use_program as *const c_void,
+            "glVertexAttribPointer" => mock_vertex_attrib_pointer as *const c_void,
+            "glViewport" => mock_viewport as *const c_void,
+            other => panic!("unexpected GL symbol requested by KodoRenderer: {other}"),
+        })
+        .expect("mock GL loader must succeed")
+    }
+}
+
+fn triangle_pixel_area(verts: &[RibbonVertex]) -> f32 {
+    verts
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|tri| {
+            let ax = tri[1].x - tri[0].x;
+            let ay = tri[1].y - tri[0].y;
+            let bx = tri[2].x - tri[0].x;
+            let by = tri[2].y - tri[0].y;
+            0.5 * (ax * by - ay * bx).abs()
+        })
+        .sum()
+}
+
+#[test]
+fn drive4_home_fast_scroll_zero_per_frame_vbo_orphaning() {
+    use std::sync::atomic::Ordering;
+
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer init");
+    let mut engine = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // Wake cleanly to settled Home and warm up all lazy GPU resources.
+    for _ in 0..90 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    for _ in 0..4 {
+        renderer.render_frame(&engine, 0);
+    }
+
+    // Drive #3 regression check: 120 consecutive 60 Hz frames of rapid Commander knob scrolling
+    // across Home stops 0 -> 1 -> 2 -> 3 -> 2 -> 1 -> 0 MUST perform ZERO glBufferData VBO
+    // orphaning/GEM reallocations (previously orphaned 2.68 MiB every single frame = 161 MiB/s!).
+    mock_gl::reset_counters();
+    let detents: [(usize, i8); 8] = [
+        (5, 1),
+        (16, 1),
+        (27, 1),
+        (45, -1),
+        (56, -1),
+        (67, -1),
+        (85, 1),
+        (96, 1),
+    ];
+    for frame in 0..120usize {
+        for &(at, delta) in &detents {
+            if frame == at {
+                engine.handle_input(KodoInput::CommanderRotate(delta), now);
+            }
+        }
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+
+    let buf_data_calls = mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst);
+    let buf_data_bytes = mock_gl::BUFFER_DATA_BYTES.load(Ordering::SeqCst);
+    let sub_data_calls = mock_gl::BUFFER_SUB_DATA_CALLS.load(Ordering::SeqCst);
+    assert_eq!(
+        buf_data_calls, 0,
+        "steady-state fast Home scroll must not call glBufferData/orphan VBOs every frame \
+         (got {buf_data_calls} calls / {buf_data_bytes} bytes in 120 frames)"
+    );
+    assert_eq!(buf_data_bytes, 0);
+    assert!(sub_data_calls >= 240, "expected steady glBufferSubData uploads");
+}
+
+#[test]
+fn drive4_home_mid_scroll_vertex_and_fillrate_budget() {
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer init");
+    let mut engine = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    for _ in 0..90 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+
+    // Sweep fast across all 4 Home stops (CarPlay -> FM -> Maps -> Settings -> CarPlay) and
+    // measure peak per-frame ribbon vertex count emitted on Home mid-scroll (worst-case FM<->Maps).
+    let mut max_home_ribbon_verts = 0usize;
+    for (idx, &delta) in [1i8, 1, 1, -1, -1, -1].iter().enumerate() {
+        engine.handle_input(KodoInput::CommanderRotate(delta), now);
+        for _ in 0..24 {
+            now += dt as f64;
+            engine.step(dt, now);
+            renderer.render_frame(&engine, 0);
+            let rv = renderer.last_stats().ribbon_verts;
+            if rv > max_home_ribbon_verts {
+                max_home_ribbon_verts = rv;
+            }
+        }
+        let _ = idx;
+    }
+    assert!(
+        max_home_ribbon_verts <= 3_850,
+        "worst-case Home fast-scroll emitted {max_home_ribbon_verts} ribbon verts (budget <= 3850 \
+         for Vivante GC2000 60.0 fps; Drive #3 peaked near 6000+ verts during FM<->Maps)"
+    );
+
+    // Verify blended exp() ribbon fillrate budgets for the heaviest Home & Settings primitives.
+    let mut batch = RibbonBatcher::new(MAX_RIBBON_VERTS);
+    batch.push_woven_silk_wave(266.0, 400.0, 0.72, 1.5, [0.8, 0.9, 1.0], 2.0, 0.85);
+    let silk_verts = batch.vertices().len();
+    let silk_area = triangle_pixel_area(batch.vertices());
+    assert!(
+        silk_verts <= 2_400,
+        "push_woven_silk_wave emitted {silk_verts} verts (budget <= 2400)"
+    );
+    assert!(
+        silk_area <= 74_000.0,
+        "push_woven_silk_wave blended exp() fill area is {silk_area:.0} px (budget <= 74000 px)"
+    );
+
+    batch.clear();
+    batch.push_home_horizon(0.0, 0.5, [0.22, 0.56, 0.42], 2.0, 0.0, 1.0, 1.0);
+    let horiz_verts = batch.vertices().len();
+    let horiz_area = triangle_pixel_area(batch.vertices());
+    assert!(
+        horiz_verts <= 600,
+        "push_home_horizon emitted {horiz_verts} verts (budget <= 600)"
+    );
+    assert!(
+        horiz_area <= 46_000.0,
+        "push_home_horizon blended exp() fill area is {horiz_area:.0} px (budget <= 46000 px)"
+    );
+
+    // Settings row focus Gaussian aura must not rasterize invisible sub-1-LSB outer tails beyond 2.15 sigma.
+    batch.clear();
+    batch.push_gaussian_aura(400.0, 200.0, 320.0, 38.0, [0.5, 0.7, 0.9, 0.14]);
+    let min_y = batch.vertices().iter().map(|v| v.y).fold(f32::INFINITY, f32::min);
+    let max_y = batch.vertices().iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
+    let aura_h = max_y - min_y;
+    assert!(
+        aura_h <= 168.0,
+        "push_gaussian_aura(ry=38) height is {aura_h:.1} px (budget <= 168 px; 2.70 sigma wasted 37% fillrate)"
+    );
+
+    // Quarter-res atmospheric mist FBO sized for GC2000 60fps headroom (160x96 = 15,360 px).
+    let mist_px = core::hint::black_box(MIST_W * MIST_H);
+    assert!(
+        mist_px <= 16_000,
+        "MIST FBO is {MIST_W}x{MIST_H} = {mist_px} px (budget <= 16000 px)"
+    );
+}
+
+#[test]
+fn drive4_kawase_skips_when_carplay_black_or_static_on_home() {
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer init");
+    let mut engine = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // Reproduce Drive #3 `GREENLIGHT_VIDEO_IPC_STOPPED`: engine returned to Home Stop 0 while
+    // `carplay_live = true` (`cp_bg_vis > 0.8`), and renderer's CarPlay texture was reset to 1x1 black!
+    engine.handle_input(KodoInput::CarPlayConnected(true), now);
+    engine.handle_input(KodoInput::GoScreen(crate::state::Screen::Home), now);
+    for _ in 0..90 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.reset_carplay_to_black();
+    assert!(
+        engine.frame().cp_bg_vis > 0.5,
+        "precondition: Home Stop 0 with carplay_live must request CarPlay bokeh underlay"
+    );
+
+    for i in 0..10 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        assert!(
+            !renderer.last_stats().kawase_ran,
+            "frame {i}: Kawase 4-pass pyramid must NOT run over a 1x1 black placeholder CarPlay texture"
+        );
+    }
+
+    // Bind a real live external CarPlay surface -> first Home frame MUST run Kawase once.
+    renderer.set_external_carplay_texture(Some((77, true)));
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    assert!(
+        renderer.last_stats().kawase_ran,
+        "first Home frame after live CarPlay surface binds must run Kawase blur once"
+    );
+
+    // While CarPlay stays static (zero new video frames submitted), subsequent Home frames
+    // MUST reuse the cached blur pyramid with ZERO Kawase passes!
+    for i in 0..10 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        assert!(
+            !renderer.last_stats().kawase_ran,
+            "static frame {i}: Kawase blur must NOT re-run when CarPlay texture has not updated"
+        );
+    }
+
+    // When a new live CarPlay video frame arrives, Kawase refreshes cleanly within the throttle window.
+    let mut refreshed = false;
+    for _ in 0..4 {
+        renderer.set_external_carplay_texture(Some((77, true)));
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        if renderer.last_stats().kawase_ran {
+            refreshed = true;
+            break;
+        }
+    }
+    assert!(
+        refreshed,
+        "Kawase must refresh cleanly when new live CarPlay frames arrive"
+    );
+}
+
+#[test]
+fn drive4_reverse_zero_vbo_orphaning_in_steady_state() {
+    use std::sync::atomic::Ordering;
+
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer init");
+    let mut engine = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        now,
+    );
+    for _ in 0..15 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+
+    mock_gl::reset_counters();
+    for i in 0..60 {
+        let steer = ((i as f32) * 0.1).sin() * 18.0;
+        engine.handle_input(KodoInput::SteeringAngleDeg(steer), now);
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+
+    let buf_data_calls = mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst);
+    let buf_data_bytes = mock_gl::BUFFER_DATA_BYTES.load(Ordering::SeqCst);
+    assert_eq!(
+        buf_data_calls, 0,
+        "steady-state view=Reverse must perform ZERO glBufferData VBO orphans \
+         (got {buf_data_calls} calls / {buf_data_bytes} bytes in 60 frames)"
+    );
+}
+
+#[test]
+fn drive4_bgra_ext_upload_zero_swizzle_and_fallback() {
+    use std::sync::atomic::Ordering;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bgra_frame = vec![0xFF11_2233u32; (SCREEN_W * SCREEN_H) as usize];
+
+    // 1. Vivante GC2000 GLES 2.0 with GL_EXT_texture_format_BGRA8888:
+    //    internalformat MUST equal GL_BGRA_EXT (0x80E1), format = GL_BGRA_EXT;
+    //    first frame allocates with texImage2D, subsequent frames update via texSubImage2D!
+    {
+        let mut renderer = KodoRenderer::new(
+            mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+            MsdfAtlas::builtin(),
+        )
+        .expect("GLES2 GC2000 renderer");
+        assert!(renderer.gl().is_gles);
+        assert!(renderer.gl().has_bgra_ext);
+        assert_eq!(
+            bgra_upload_formats(true, true),
+            Some((GL_BGRA_EXT as GLint, GL_BGRA_EXT))
+        );
+
+        mock_gl::reset_counters();
+        renderer.upload_reverse_bgra_words(&bgra_frame);
+        assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_gl::TEX_SUB_IMAGE_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            mock_gl::LAST_TEX_INTERNAL_FMT.load(Ordering::SeqCst),
+            GL_BGRA_EXT as usize
+        );
+        assert_eq!(
+            mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst),
+            GL_BGRA_EXT as usize
+        );
+
+        // Second frame MUST use texSubImage2D with GL_BGRA_EXT (0 reallocations, 0 swizzle!)
+        renderer.upload_reverse_bgra_words(&bgra_frame);
+        assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_gl::TEX_SUB_IMAGE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst),
+            GL_BGRA_EXT as usize
+        );
+        assert!(
+            renderer.rgba_fallback_scratch.is_empty(),
+            "direct GL_BGRA_EXT path must not allocate any RGBA swizzle scratch buffer"
+        );
+
+        // Reset back to 1x1 black -> next BGRA upload cleanly re-allocates 800x480 BGRA.
+        renderer.reset_reverse_to_black();
+        assert_eq!(mock_gl::LAST_TEX_W.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_gl::LAST_TEX_H.load(Ordering::SeqCst), 1);
+        renderer.upload_reverse_bgra_words(&bgra_frame);
+        assert_eq!(mock_gl::LAST_TEX_W.load(Ordering::SeqCst), SCREEN_W as usize);
+        assert_eq!(mock_gl::LAST_TEX_H.load(Ordering::SeqCst), SCREEN_H as usize);
+    }
+
+    // 2. Desktop OpenGL 2.1 (macOS CGL): internalformat = GL_RGBA, format = GL_BGRA_EXT!
+    {
+        let mut renderer = KodoRenderer::new(
+            mock_gl::make_gl(mock_gl::MODE_DESKTOP_GL21),
+            MsdfAtlas::builtin(),
+        )
+        .expect("Desktop GL 2.1 renderer");
+        assert!(!renderer.gl().is_gles);
+        assert!(renderer.gl().has_bgra_ext);
+        mock_gl::reset_counters();
+        renderer.upload_carplay_bgra_words(&bgra_frame);
+        assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            mock_gl::LAST_TEX_INTERNAL_FMT.load(Ordering::SeqCst),
+            GL_RGBA as usize
+        );
+        assert_eq!(
+            mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst),
+            GL_BGRA_EXT as usize
+        );
+    }
+
+    // 3. Fallback GLES 2.0 without GL_EXT_texture_format_BGRA8888: swizzles cleanly to GL_RGBA.
+    {
+        let mut renderer = KodoRenderer::new(
+            mock_gl::make_gl(mock_gl::MODE_GLES2_NO_BGRA),
+            MsdfAtlas::builtin(),
+        )
+        .expect("GLES2 no-BGRA renderer");
+        assert!(renderer.gl().is_gles);
+        assert!(!renderer.gl().has_bgra_ext);
+        mock_gl::reset_counters();
+        renderer.upload_reverse_bgra_words(&bgra_frame);
+        assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            mock_gl::LAST_TEX_INTERNAL_FMT.load(Ordering::SeqCst),
+            GL_RGBA as usize
+        );
+        assert_eq!(mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst), GL_RGBA as usize);
+        assert_eq!(&renderer.rgba_fallback_scratch[0..4], &[0x11, 0x22, 0x33, 0xFF]);
+    }
+}
+
+#[test]
+fn drive4_vbo_ring_grows_lazily_on_dense_maps_burst_without_overflow() {
+    use std::sync::atomic::Ordering;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gl = mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000);
+    let mut ring = StreamingVboRing::new(
+        &gl,
+        INIT_RIBBON_VBO_VERTS,
+        MAX_RIBBON_VERTS,
+        size_of::<RibbonVertex>(),
+    );
+
+    // 1. 30 normal Home/Settings frames (<= 4000 verts split across 2 flushes) -> 0 glBufferData!
+    mock_gl::reset_counters();
+    for _ in 0..30 {
+        ring.begin_frame();
+        let (vbo0, first0, take0) = ring.reserve_slice(&gl, 3_200, size_of::<RibbonVertex>());
+        let (vbo1, first1, take1) = ring.reserve_slice(&gl, 400, size_of::<RibbonVertex>());
+        assert_eq!(vbo0, vbo1);
+        assert_eq!(first0, 0);
+        assert_eq!(take0, 3_200);
+        assert_eq!(first1, 3_200);
+        assert_eq!(take1, 400);
+        assert_eq!(ring.frame_verts(), 3_600);
+    }
+    assert_eq!(mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst), 0);
+
+    // 2. Dense Maps burst (12,000 verts > 8,192 initial slot cap) across 3 frames:
+    //    grows each of the 3 slots ONCE to 16,384, then stabilizes at 0 glBufferData forever!
+    for _ in 0..VBO_RING_LEN {
+        ring.begin_frame();
+        let (_, first0, take0) = ring.reserve_slice(&gl, 1_000, size_of::<RibbonVertex>());
+        assert_eq!((first0, take0), (0, 1_000));
+        let (_, first1, take1) = ring.reserve_slice(&gl, 12_000, size_of::<RibbonVertex>());
+        // Growth orphans the prior BO and starts fresh at offset 0 while preserving total frame_verts!
+        assert_eq!((first1, take1), (0, 12_000));
+        assert_eq!(ring.frame_verts(), 13_000);
+    }
+    assert_eq!(mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst), VBO_RING_LEN);
+
+    mock_gl::reset_counters();
+    for _ in 0..30 {
+        ring.begin_frame();
+        let (_, first0, take0) = ring.reserve_slice(&gl, 1_000, size_of::<RibbonVertex>());
+        let (_, first1, take1) = ring.reserve_slice(&gl, 12_000, size_of::<RibbonVertex>());
+        assert_eq!((first0, take0), (0, 1_000));
+        assert_eq!((first1, take1), (1_000, 12_000));
+    }
+    assert_eq!(
+        mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst),
+        0,
+        "after lazy growth to 16384 verts, dense Maps bursts must settle back to 0 glBufferData calls"
+    );
+
+    unsafe {
+        ring.delete(&gl);
+    }
 }

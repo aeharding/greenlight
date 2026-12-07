@@ -27,12 +27,14 @@ impl KodoRenderer {
         self.ribbons.clear();
         self.text.clear();
 
-        // 1. Curved Home Horizon Line + CarPlay arrival shimmer
+        // 1. Curved Home Horizon Line + CarPlay arrival shimmer + Stop 2 Maps cobalt whisper
+        //    (folded directly into the single horizon pass — zero duplicate 55k-px horizon overdraw!)
         let horiz_vis = (1.0 - f.bg_weights[HOME_STOP_FM] * 0.72)
             * smoothstep(0.28, 0.90, f.wake)
             * home_vis;
         self.ribbons.push_home_horizon(
             f.bg_weights[HOME_STOP_SETTINGS],
+            f.bg_weights[HOME_STOP_MAPS],
             f.col_a,
             f.cp_wave,
             f.ripple,
@@ -40,8 +42,9 @@ impl KodoRenderer {
             day_boost,
         );
 
-        // 2. Stop-specific organic light sculptures
-        if f.bg_weights[HOME_STOP_CARPLAY] > 0.01 {
+        // 2. Stop-specific organic light sculptures (cull sub-1-LSB trailing spring tails <= 0.03
+        //    so rapid 0->3 Commander spins never stack 4 simultaneous sculptures on one GC2000 frame!)
+        if f.bg_weights[HOME_STOP_CARPLAY] > 0.03 {
             // Stage 1 pre-IDR Connecting whisper (~0.85 Hz soft sine 0.76..1.08x, #43)
             let connecting_breath = if f.carplay_status == CarPlayLinkStatus::Connecting {
                 0.92 + 0.16 * (f.time_s * 5.3407).sin()
@@ -55,7 +58,7 @@ impl KodoRenderer {
                 day_boost,
             );
         }
-        if f.bg_weights[HOME_STOP_FM] > 0.01 {
+        if f.bg_weights[HOME_STOP_FM] > 0.03 {
             let rgb = [
                 (f.col_a[0] + 0.36).min(1.0),
                 (f.col_a[1] + 0.36).min(1.0),
@@ -72,18 +75,7 @@ impl KodoRenderer {
                 0.75 * f.bg_weights[HOME_STOP_FM] * home_vis * day_boost,
             );
         }
-        if f.bg_weights[HOME_STOP_MAPS] > 0.01 {
-            // Subtle cobalt meridian horizon arc whisper for Offline Maps stop (#24)
-            self.ribbons.push_tinted_curved_horizon(
-                266.0,
-                19.0,
-                [0.42, 0.70, 0.98],
-                None,
-                0.55 * f.bg_weights[HOME_STOP_MAPS] * home_vis,
-                day_boost,
-            );
-        }
-        if f.bg_weights[HOME_STOP_SETTINGS] > 0.01 {
+        if f.bg_weights[HOME_STOP_SETTINGS] > 0.03 {
             self.ribbons.push_settings_orbital_rings(
                 f.col_a,
                 f.time_s,

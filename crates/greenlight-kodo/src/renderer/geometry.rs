@@ -212,8 +212,9 @@ impl RibbonBatcher {
         if rx <= 1.0 || ry <= 1.0 || color[3] <= 0.002 {
             return;
         }
-        // 2.70 sigma reaches exp(-7.29) ~= 0.0007 and feathers smoothly to exact 0.0 at quad edge
-        const SIGMA: f32 = 2.70;
+        // 2.15 sigma reaches exp(-4.62) ~= 0.0098 (< 0.5/255 for 0.17 glow auras) and feathers
+        // smoothly to exact 0.0 across [1.60, 2.15] in RIBBON_FRAG (-37% GC2000 fillrate vs 2.70!).
+        const SIGMA: f32 = 2.15;
         let hw = rx * SIGMA;
         let hh = ry * SIGMA;
         let mk = |ox: f32, oy: f32| RibbonVertex {
@@ -368,11 +369,13 @@ impl RibbonBatcher {
         self.extrude_scratch(half_w, falloff_rate, false);
     }
 
-    /// Draw the signature Home 3D Curved Horizon Line + soft mist + emerald CarPlay arrival shimmer!
+    /// Draw the signature Home 3D Curved Horizon Line + soft mist + emerald CarPlay arrival shimmer
+    /// + subtle cobalt meridian tint when near Stop 2 (Offline Maps), in a single ribbon pair!
     #[allow(clippy::too_many_arguments)]
     pub fn push_home_horizon(
         &mut self,
         bg_z: f32,
+        cobalt_tint: f32,
         col_a: [f32; 3],
         cp_wave: f32,
         ripple: f32,
@@ -382,38 +385,46 @@ impl RibbonBatcher {
         if vis <= 0.005 {
             return;
         }
+        const STEPS: usize = 40;
         let curve_drop = 19.0 * (1.0 - bg_z * 0.45);
-        let steps = 64usize;
         let has_cp_pulse = (-0.25..=1.25).contains(&cp_wave);
+        let cobalt = cobalt_tint.clamp(0.0, 1.0);
 
-        // 1. Soft atmospheric horizon mist ribbon (tight ~28px half-width around the curve)
-        self.pts_scratch.clear();
-        for i in 0..=steps {
-            let x = 20.0 + (760.0 * i as f32) / steps as f32;
+        // Precompute column (x, y, taper) once instead of evaluating exp() twice on ARMv7.
+        let mut cols = [(0.0f32, 0.0f32, 0.0f32); STEPS + 1];
+        for (i, slot) in cols.iter_mut().enumerate() {
+            let x = 20.0 + (760.0 * i as f32) / STEPS as f32;
             let hnx = (x - 400.0) / 350.0;
             let y = 266.0 + hnx * hnx * curve_drop;
             let taper = (-hnx * hnx * 1.85).exp();
-            let a = taper * 0.14 * day_boost * vis;
-            self.pts_scratch.push((
-                x,
-                y,
-                [
-                    (col_a[0] + 0.28).min(1.0),
-                    (col_a[1] + 0.28).min(1.0),
-                    (col_a[2] + 0.28).min(1.0),
-                    a,
-                ],
-            ));
+            *slot = (x, y, taper);
         }
-        self.extrude_scratch(34.0, 0.075, false);
 
-        // 2. Razor-crisp luminous core line + emerald CarPlay arrival shimmer pulse
+        // 1. Soft atmospheric horizon mist ribbon (24px half-width preserves core 0..16.3px identically)
+        let base_mr = (col_a[0] + 0.28).min(1.0);
+        let base_mg = (col_a[1] + 0.28).min(1.0);
+        let base_mb = (col_a[2] + 0.28).min(1.0);
+        let cob_mist_mix = cobalt * 0.42;
+        let mr = base_mr + (0.42 - base_mr) * cob_mist_mix;
+        let mg = base_mg + (0.70 - base_mg) * cob_mist_mix;
+        let mb = base_mb + (0.98 - base_mb) * cob_mist_mix;
+        let mist_gain = 0.14 * (1.0 + 0.35 * cobalt) * day_boost * vis;
+
         self.pts_scratch.clear();
-        for i in 0..=steps {
-            let x = 20.0 + (760.0 * i as f32) / steps as f32;
-            let hnx = (x - 400.0) / 350.0;
-            let y = 266.0 + hnx * hnx * curve_drop;
-            let taper = (-hnx * hnx * 1.85).exp();
+        for &(x, y, taper) in &cols {
+            self.pts_scratch.push((x, y, [mr, mg, mb, taper * mist_gain]));
+        }
+        self.extrude_scratch(24.0, 0.075, false);
+
+        // 2. Razor-crisp 1.57 px FWHM luminous core line + emerald CarPlay arrival shimmer pulse
+        let cob_core_mix = cobalt * 0.34;
+        let cr_base = 0.95 + (0.42 - 0.95) * cob_core_mix;
+        let cg_base = 0.97 + (0.70 - 0.97) * cob_core_mix;
+        let cb_base = 1.00 + (0.98 - 1.00) * cob_core_mix;
+        let core_gain = (0.62 + 0.20 * ripple) * (1.0 + 0.14 * cobalt) * day_boost;
+
+        self.pts_scratch.clear();
+        for &(x, y, taper) in &cols {
             let cp_pulse = if has_cp_pulse {
                 let d = (x / 800.0 - cp_wave) / 0.09;
                 (-d * d).exp()
@@ -421,15 +432,15 @@ impl RibbonBatcher {
                 0.0
             };
             let mix_t = cp_pulse * 0.85;
-            let r = 0.95 + (0.32 - 0.95) * mix_t;
-            let g = 0.97 + (0.96 - 0.97) * mix_t;
-            let b = 1.00 + (0.62 - 1.00) * mix_t;
-            let a = (taper * (0.62 + 0.20 * ripple) * day_boost + cp_pulse * 0.72) * vis;
+            let r = cr_base + (0.32 - cr_base) * mix_t;
+            let g = cg_base + (0.96 - cg_base) * mix_t;
+            let b = cb_base + (0.62 - cb_base) * mix_t;
+            let a = (taper * core_gain + cp_pulse * 0.72) * vis;
             self.pts_scratch.push((x, y, [r, g, b, a.min(1.0)]));
         }
         // Issue #19 real-glass 133-PPI LVDS anti-aliasing: ~1.57 px FWHM (2*ln(2)/0.88)
         // eliminates scanline beading along the shallow parabola while staying razor-delicate.
-        self.extrude_scratch(6.5, 0.88, false);
+        self.extrude_scratch(5.0, 0.88, false);
     }
 
     /// Ignition Wake / ACC-Off Sleep pinpoint starlight spark + outward-drawing horizon line.
@@ -474,7 +485,7 @@ impl RibbonBatcher {
             (col_a[1] + 0.32).min(1.0),
             (col_a[2] + 0.32).min(1.0),
         ];
-        let steps = 42usize;
+        let steps = 28usize;
         for k in 0..3 {
             let fk = k as f32;
             let base_rad = 76.0 + fk * 44.0 + ((t_sec * 11.0) % 44.0) * 0.25;
@@ -493,7 +504,7 @@ impl RibbonBatcher {
                 self.pts_scratch
                     .push((400.0 + ang.cos() * rad, 206.0 + sin_a * rad, [rgb[0], rgb[1], rgb[2], a]));
             }
-            self.extrude_scratch(9.0, 0.50, false);
+            self.extrude_scratch(7.0, 0.50, false);
         }
     }
 
@@ -513,7 +524,7 @@ impl RibbonBatcher {
             (col_a[1] + 0.34).min(1.0),
             (col_a[2] + 0.34).min(1.0),
         ];
-        let steps = 64usize;
+        let steps = 44usize;
         for (base_r, phase_sign, speed, rate, alpha_mul) in [
             (106.0f32, 1.0f32, 0.40f32, 0.65f32, 0.14f32),
             (126.0f32, -1.0f32, 0.35f32, 0.55f32, 0.10f32),
@@ -533,12 +544,13 @@ impl RibbonBatcher {
                     [rgb[0], rgb[1], rgb[2], alpha_mul * weight * day_boost],
                 ));
             }
-            self.extrude_scratch(8.5, rate, true);
+            self.extrude_scratch(6.5, rate, true);
         }
     }
 
     /// 7-Strand Audio-Breathing Woven Silk Wave (shared by Home Stop 1 & FM/USB Audio screen!).
-    /// Geometry-tight extruded triangle strips: ~7 × 64 quads = < 6% screen fill!
+    /// Geometry-tight extruded triangle strips with per-column precomputed wave envelopes
+    /// (zero redundant exp()/sin() across strands, < 71k blended px for Vivante GC2000 60fps!).
     #[allow(clippy::too_many_arguments)]
     pub fn push_woven_silk_wave(
         &mut self,
@@ -553,50 +565,74 @@ impl RibbonBatcher {
         if alpha <= 0.005 || amp_scale <= 0.005 {
             return;
         }
-        let steps = 72usize;
+        const STEPS: usize = 36;
         let has_cp_pulse = (-0.25..=1.25).contains(&cp_wave);
 
-        // 1. Soft center mist ribbon underneath the 7 strands
-        self.pts_scratch.clear();
-        for i in 0..=steps {
-            let x = 16.0 + (768.0 * i as f32) / steps as f32;
+        // Precompute per-column envelope & macro wave ONCE instead of 8x across mist + 7 strands!
+        #[derive(Clone, Copy, Default)]
+        struct SilkCol {
+            x: f32,
+            edge: f32,
+            env: f32,
+            macro_y: f32,
+            cp_pulse: f32,
+            r: f32,
+            g: f32,
+            b: f32,
+        }
+        let mut cols = [SilkCol::default(); STEPS + 1];
+        for (i, slot) in cols.iter_mut().enumerate() {
+            let x = 16.0 + (768.0 * i as f32) / STEPS as f32;
             let edge = smoothstep(0.0, 68.0, x) * smoothstep(800.0, 732.0, x);
             let env = 0.55 + 0.45 * (-((x - focus_x) / 210.0).powi(2)).exp();
             let macro_y = (x * 0.0155 - t_sec * 0.85).sin() * 19.0 * amp_scale * env
                 + (x * 0.0085 + t_sec * 0.42).sin() * 9.0 * amp_scale;
-            let a = 0.14 * amp_scale * edge * alpha;
-            self.pts_scratch
-                .push((x, base_y + macro_y, [base_rgb[0], base_rgb[1], base_rgb[2], a]));
+            let cp_pulse = if has_cp_pulse {
+                let d = (x / 800.0 - cp_wave) / 0.09;
+                (-d * d).exp()
+            } else {
+                0.0
+            };
+            let mix_t = cp_pulse * 0.90;
+            *slot = SilkCol {
+                x,
+                edge,
+                env,
+                macro_y,
+                cp_pulse,
+                r: base_rgb[0] + (0.72 - base_rgb[0]) * mix_t,
+                g: base_rgb[1] + (0.95 - base_rgb[1]) * mix_t,
+                b: base_rgb[2] + (0.84 - base_rgb[2]) * mix_t,
+            };
         }
-        self.extrude_scratch(38.0, 0.065, false);
 
-        // 2. 7 woven silk strands
+        // 1. Soft center mist ribbon underneath the 7 strands (24px half-width keeps core identical)
+        let mist_gain = 0.14 * amp_scale * alpha;
+        self.pts_scratch.clear();
+        for c in &cols {
+            self.pts_scratch.push((
+                c.x,
+                base_y + c.macro_y,
+                [base_rgb[0], base_rgb[1], base_rgb[2], mist_gain * c.edge],
+            ));
+        }
+        self.extrude_scratch(24.0, 0.065, false);
+
+        // 2. 7 woven silk strands (3.1px half-width keeps 0..2.1px core identical, trims discarded outer px)
         for s in 0..7 {
             let fi = s as f32 - 3.0;
             let strand_w = 1.0 - fi.abs() * 0.17;
+            let strand_gain = 0.34 * strand_w * alpha;
+            let spread_mul = 5.2 * fi * amp_scale;
+            let phase_off = fi * 0.14 - t_sec * 0.65;
             self.pts_scratch.clear();
-            for i in 0..=steps {
-                let x = 16.0 + (768.0 * i as f32) / steps as f32;
-                let edge = smoothstep(0.0, 68.0, x) * smoothstep(800.0, 732.0, x);
-                let env = 0.55 + 0.45 * (-((x - focus_x) / 210.0).powi(2)).exp();
-                let macro_y = (x * 0.0155 - t_sec * 0.85).sin() * 19.0 * amp_scale * env
-                    + (x * 0.0085 + t_sec * 0.42).sin() * 9.0 * amp_scale;
-                let spread = (x * 0.0135 - t_sec * 0.65 + fi * 0.14).sin() * (5.2 * fi) * amp_scale * env;
-
-                let cp_pulse = if has_cp_pulse {
-                    let d = (x / 800.0 - cp_wave) / 0.09;
-                    (-d * d).exp()
-                } else {
-                    0.0
-                };
-                let mix_t = cp_pulse * 0.90;
-                let r = base_rgb[0] + (0.72 - base_rgb[0]) * mix_t;
-                let g = base_rgb[1] + (0.95 - base_rgb[1]) * mix_t;
-                let b = base_rgb[2] + (0.84 - base_rgb[2]) * mix_t;
-                let a = (0.34 * strand_w * edge * (1.0 + cp_pulse * 0.85) * alpha).min(1.0);
-                self.pts_scratch.push((x, base_y + macro_y + spread, [r, g, b, a]));
+            for c in &cols {
+                let spread = (c.x * 0.0135 + phase_off).sin() * spread_mul * c.env;
+                let a = (strand_gain * c.edge * (1.0 + c.cp_pulse * 0.85)).min(1.0);
+                self.pts_scratch
+                    .push((c.x, base_y + c.macro_y + spread, [c.r, c.g, c.b, a]));
             }
-            self.extrude_scratch(4.2, 1.15, false);
+            self.extrude_scratch(3.1, 1.15, false);
         }
     }
 
@@ -721,40 +757,37 @@ impl RibbonBatcher {
             );
         }
 
-        let steps = 56usize;
-        // Soft mist ribbon
-        self.pts_scratch.clear();
-        for i in 0..=steps {
-            let x = 22.0 + (756.0 * i as f32) / steps as f32;
+        const STEPS: usize = 44;
+        let mut cols = [(0.0f32, 0.0f32, 0.0f32); STEPS + 1];
+        for (i, slot) in cols.iter_mut().enumerate() {
+            let x = 22.0 + (756.0 * i as f32) / STEPS as f32;
             let rx = (x - 400.0) / 362.0;
             let y = 126.0 + rx * rx * 6.0;
             let taper = (-rx * rx * 1.85).exp();
-            self.pts_scratch.push((
-                x,
-                y,
-                [
-                    (col_a[0] + 0.28).min(1.0),
-                    (col_a[1] + 0.28).min(1.0),
-                    (col_a[2] + 0.28).min(1.0),
-                    taper * 0.10 * day_boost * vis,
-                ],
-            ));
+            *slot = (x, y, taper);
         }
-        self.extrude_scratch(28.0, 0.075, false);
+        // Soft mist ribbon
+        let mr = (col_a[0] + 0.28).min(1.0);
+        let mg = (col_a[1] + 0.28).min(1.0);
+        let mb = (col_a[2] + 0.28).min(1.0);
+        let mist_gain = 0.10 * day_boost * vis;
+        self.pts_scratch.clear();
+        for &(x, y, taper) in &cols {
+            self.pts_scratch.push((x, y, [mr, mg, mb, taper * mist_gain]));
+        }
+        self.extrude_scratch(22.0, 0.075, false);
 
         // Crisp luminous core + active category crest
         let crest_boost = 0.42 + (1.0 - 0.42) * rail_act;
+        let core_taper_gain = 0.36 + 0.16 * rail_act;
+        let core_scale = day_boost * vis;
         self.pts_scratch.clear();
-        for i in 0..=steps {
-            let x = 22.0 + (756.0 * i as f32) / steps as f32;
-            let rx = (x - 400.0) / 362.0;
-            let y = 126.0 + rx * rx * 6.0;
-            let taper = (-rx * rx * 1.85).exp();
+        for &(x, y, taper) in &cols {
             let crest = (-((x - cat_x) / 56.0).powi(2)).exp() * crest_boost;
-            let a = (taper * (0.36 + 0.16 * rail_act) + crest) * day_boost * vis;
+            let a = (taper * core_taper_gain + crest) * core_scale;
             self.pts_scratch.push((x, y, [0.96, 0.98, 1.0, a.min(1.0)]));
         }
-        self.extrude_scratch(5.0, 1.25, false);
+        self.extrude_scratch(4.2, 1.25, false);
     }
 
     /// Settings in-place 3-strand living silk inline slider + crystal crest node.
@@ -849,7 +882,7 @@ impl RibbonBatcher {
             let rad = r * scale;
             let c = [color[0], color[1], color[2], color[3] * mul];
             self.pts_scratch.clear();
-            let segs = 12usize;
+            let segs = 6usize;
             for i in 0..=segs {
                 let ang = start_a + (end_a - start_a) * (i as f32 / segs as f32);
                 self.pts_scratch.push((cx + ang.cos() * rad, cy_arc + ang.sin() * rad, c));
@@ -1141,7 +1174,7 @@ impl RibbonBatcher {
         if vis <= 0.005 {
             return;
         }
-        let steps = 64usize;
+        let steps = 44usize;
 
         // 1. Soft atmospheric horizon mist ribbon
         self.pts_scratch.clear();
@@ -1160,7 +1193,7 @@ impl RibbonBatcher {
             let a = taper * 0.13 * prog_m * day_boost * vis;
             self.pts_scratch.push((x, y, [rgb[0], rgb[1], rgb[2], a]));
         }
-        self.extrude_scratch(30.0, 0.075, false);
+        self.extrude_scratch(24.0, 0.075, false);
 
         // 2. Razor-crisp 1.57 px FWHM curved core (same 0.88 falloff as Home horizon!)
         if let Some(frac) = progress_frac {
@@ -1175,7 +1208,7 @@ impl RibbonBatcher {
                 let a = taper * 0.24 * day_boost * vis;
                 self.pts_scratch.push((x, y, [0.92, 0.95, 1.0, a]));
             }
-            self.extrude_scratch(6.0, 0.92, false);
+            self.extrude_scratch(4.8, 0.92, false);
 
             // Draining emerald-silver progress whisper symmetric around x = 400
             if clamped > 0.005 {
@@ -1190,7 +1223,7 @@ impl RibbonBatcher {
                     let a = (0.86 * edge_taper * day_boost * vis).min(1.0);
                     self.pts_scratch.push((x, y, [rgb[0], rgb[1], rgb[2], a]));
                 }
-                self.extrude_scratch(6.5, 0.88, false);
+                self.extrude_scratch(5.0, 0.88, false);
             }
         } else {
             self.pts_scratch.clear();
@@ -1202,7 +1235,7 @@ impl RibbonBatcher {
                 let a = (taper * 0.66 * day_boost * vis).min(1.0);
                 self.pts_scratch.push((x, y, [rgb[0], rgb[1], rgb[2], a]));
             }
-            self.extrude_scratch(6.5, 0.88, false);
+            self.extrude_scratch(5.0, 0.88, false);
         }
     }
 

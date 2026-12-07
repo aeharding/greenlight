@@ -43,6 +43,7 @@ pub const GL_FLOAT: GLenum = 0x1406;
 
 pub const GL_RGB: GLenum = 0x1907;
 pub const GL_RGBA: GLenum = 0x1908;
+pub const GL_BGRA_EXT: GLenum = 0x80E1;
 
 pub const GL_TEXTURE_2D: GLenum = 0x0DE1;
 pub const GL_TEXTURE_EXTERNAL_OES: GLenum = 0x8D65;
@@ -78,6 +79,7 @@ pub struct Gl {
     pub is_gles: bool,
     pub has_external_oes: bool,
     pub has_program_binary: bool,
+    pub has_bgra_ext: bool,
 
     pub active_texture: unsafe extern "C" fn(GLenum),
     pub attach_shader: unsafe extern "C" fn(GLuint, GLuint),
@@ -176,11 +178,13 @@ impl Gl {
         let is_gles = version.contains("OpenGL ES");
         let has_external_oes = extensions.contains("GL_OES_EGL_image_external");
         let has_program_binary = extensions.contains("GL_OES_get_program_binary");
+        let has_bgra_ext = !is_gles || extensions.contains("GL_EXT_texture_format_BGRA8888");
 
         Ok(Self {
             is_gles,
             has_external_oes,
             has_program_binary,
+            has_bgra_ext,
             active_texture: load!("glActiveTexture"),
             attach_shader: load!("glAttachShader"),
             bind_attrib_location: load!("glBindAttribLocation"),

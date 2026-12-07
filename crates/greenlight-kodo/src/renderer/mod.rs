@@ -41,8 +41,8 @@ use crate::state::{KodoEngine, KodoFrameState, LifecycleOpState, FIRST_BOOT_USB_
 use crate::{SCREEN_H, SCREEN_W};
 use greenlight_maps::ViewportFrame;
 
-const MIST_W: GLsizei = 200;
-const MIST_H: GLsizei = 120;
+const MIST_W: GLsizei = 160;
+const MIST_H: GLsizei = 96;
 const BLUR_A_W: GLsizei = 200;
 const BLUR_A_H: GLsizei = 120;
 const BLUR_B_W: GLsizei = 100;
@@ -53,6 +53,116 @@ const BLUR_C_H: GLsizei = 30;
 const MAX_RIBBON_VERTS: usize = 65_536;
 const MAX_TEXT_GLYPHS: usize = 2_048;
 const MAX_TEXT_VERTS: usize = MAX_TEXT_GLYPHS * 6;
+
+/// Triple-buffered lazy-grow streaming VBO ring eliminates 2.68 MiB/frame (`161 MiB/s`) of
+/// Vivante GC2000 / Mesa `etnaviv` CMA/GEM buffer orphaning on every Home, Settings, & Reverse frame.
+/// Because `DrmEglSurface` completes hardware VSync flip before starting the next frame, slot
+/// `(N % 3)` is 3 VSyncs (~50 ms) old and guaranteed GPU-idle for pure `glBufferSubData`.
+const VBO_RING_LEN: usize = 3;
+const INIT_RIBBON_VBO_VERTS: usize = 8_192;
+const INIT_TEXT_VBO_VERTS: usize = 2_048;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextureStorage {
+    Black1x1,
+    FullRgba,
+    FullBgra,
+}
+
+struct StreamingVboRing {
+    vbos: [GLuint; VBO_RING_LEN],
+    caps: [usize; VBO_RING_LEN],
+    max_verts: usize,
+    slot: usize,
+    cursor: usize,
+    frame_verts: usize,
+}
+
+impl StreamingVboRing {
+    fn new(gl: &Gl, init_verts: usize, max_verts: usize, elem_bytes: usize) -> Self {
+        let init_cap = init_verts.min(max_verts);
+        let mut vbos = [0u32; VBO_RING_LEN];
+        for vbo in &mut vbos {
+            *vbo = create_dynamic_vbo(gl, init_cap * elem_bytes);
+        }
+        Self {
+            vbos,
+            caps: [init_cap; VBO_RING_LEN],
+            max_verts,
+            slot: 0,
+            cursor: 0,
+            frame_verts: 0,
+        }
+    }
+
+    #[inline]
+    fn begin_frame(&mut self) {
+        self.slot = (self.slot + 1) % VBO_RING_LEN;
+        self.cursor = 0;
+        self.frame_verts = 0;
+    }
+
+    #[inline]
+    pub(super) fn frame_verts(&self) -> usize {
+        self.frame_verts
+    }
+
+    /// Reserve a monotonic slice inside the current frame's VBO ring slot.
+    /// Steady-state frames emit ZERO `glBufferData` calls; a rare dense Maps burst grows the
+    /// active slot cleanly (power-of-two capped at `max_verts`) and resets the new BO's cursor.
+    fn reserve_slice(
+        &mut self,
+        gl: &Gl,
+        count: usize,
+        elem_bytes: usize,
+    ) -> (GLuint, usize, usize) {
+        let slot = self.slot;
+        let vbo = self.vbos[slot];
+        if self.cursor + count > self.caps[slot] && self.caps[slot] < self.max_verts {
+            let new_cap = (self.cursor + count)
+                .next_power_of_two()
+                .min(self.max_verts);
+            unsafe {
+                (gl.bind_buffer)(GL_ARRAY_BUFFER, vbo);
+                (gl.buffer_data)(
+                    GL_ARRAY_BUFFER,
+                    (new_cap * elem_bytes) as GLsizeiptr,
+                    core::ptr::null(),
+                    GL_STREAM_DRAW,
+                );
+            }
+            self.caps[slot] = new_cap;
+            self.cursor = 0;
+        }
+        let avail = self.caps[slot].saturating_sub(self.cursor);
+        let take = count.min(avail);
+        let first = self.cursor;
+        self.cursor += take;
+        self.frame_verts += take;
+        (vbo, first, take)
+    }
+
+    unsafe fn delete(&self, gl: &Gl) {
+        unsafe {
+            (gl.delete_buffers)(self.vbos.len() as GLsizei, self.vbos.as_ptr());
+        }
+    }
+}
+
+/// Resolve `(internalformat, format)` for direct zero-swizzle `0xAARRGGBB` (`[B, G, R, A]`) uploads.
+/// - GLES 2.0 (`GL_EXT_texture_format_BGRA8888`): `internalformat` MUST match `GL_BGRA_EXT`.
+/// - Desktop OpenGL 2.1 (macOS CGL / GLX): `internalformat` MUST be `GL_RGBA`, `format = GL_BGRA_EXT`.
+#[inline]
+pub(super) fn bgra_upload_formats(is_gles: bool, has_bgra_ext: bool) -> Option<(GLint, GLenum)> {
+    if !cfg!(target_endian = "little") || !has_bgra_ext {
+        return None;
+    }
+    if is_gles {
+        Some((GL_BGRA_EXT as GLint, GL_BGRA_EXT))
+    } else {
+        Some((GL_RGBA as GLint, GL_BGRA_EXT))
+    }
+}
 
 /// Flat orthographic 800x480 column-major `mat4` (top-left origin `(0, 0)` -> `(-1, +1)`).
 pub const ORTHO_800X480: [f32; 16] = [
@@ -227,33 +337,32 @@ pub struct KodoRenderer {
 
     tex_msdf: LazySlot<GLuint>,
     tex_carplay: GLuint,
-    tex_carplay_full: bool,
+    tex_carplay_storage: TextureStorage,
     tex_reverse: GLuint,
-    tex_reverse_full: bool,
+    tex_reverse_storage: TextureStorage,
     external_carplay_tex: Option<(GLuint, bool)>,
     external_reverse_tex: Option<(GLuint, bool)>,
 
     vbo_fs_quad: GLuint,
     vbo_mercury_quad: GLuint,
     vbo_vol_strip: GLuint,
-    vbo_ribbon: GLuint,
-    vbo_text: GLuint,
-    vbo_ribbon_cursor: usize,
-    vbo_text_cursor: usize,
-    vbo_ribbon_orphaned: bool,
-    vbo_text_orphaned: bool,
+    vbo_ribbon_ring: StreamingVboRing,
+    vbo_text_ring: StreamingVboRing,
 
-    // GC2000 60.0 FPS Home bokeh cache: throttles 4-pass Kawase pyramid to 20 Hz on settled Home
-    // while refreshing immediately on transitions, Volume veil, Day/Night shifts, or fresh uploads.
+    // GC2000 60.0 FPS Home bokeh cache: runs 4-pass Kawase ONLY when a live CarPlay surface
+    // exists AND has either invalidated or received a fresh frame (<= 20 Hz on settled Home,
+    // 0 Hz when static or 1x1 black placeholder!).
     blur_valid: bool,
     blur_vib_q: i32,
     blur_frame_skip: u8,
     prev_cp_underlay_vis: bool,
+    carplay_dirty: bool,
 
     ribbons: RibbonBatcher,
     text: TextBatcher,
     str_buf: StackStr<128>,
     map_pts_scratch: Vec<(f32, f32)>,
+    rgba_fallback_scratch: Vec<u8>,
     last_stats: FrameDrawStats,
 }
 
@@ -284,8 +393,18 @@ impl KodoRenderer {
         let vol_verts: [f32; 8] = [0.0, 368.0, 800.0, 368.0, 0.0, 480.0, 800.0, 480.0];
         let vbo_vol_strip = create_static_vbo(&gl, &vol_verts);
 
-        let vbo_ribbon = create_dynamic_vbo(&gl, MAX_RIBBON_VERTS * size_of::<RibbonVertex>());
-        let vbo_text = create_dynamic_vbo(&gl, MAX_TEXT_GLYPHS * 6 * size_of::<TextVertex>());
+        let vbo_ribbon_ring = StreamingVboRing::new(
+            &gl,
+            INIT_RIBBON_VBO_VERTS,
+            MAX_RIBBON_VERTS,
+            size_of::<RibbonVertex>(),
+        );
+        let vbo_text_ring = StreamingVboRing::new(
+            &gl,
+            INIT_TEXT_VBO_VERTS,
+            MAX_TEXT_VERTS,
+            size_of::<TextVertex>(),
+        );
 
         unsafe {
             (gl.disable)(GL_DEPTH_TEST);
@@ -320,28 +439,26 @@ impl KodoRenderer {
             fbo_blur_abc: LazySlot::Uninit,
             tex_msdf: LazySlot::Uninit,
             tex_carplay,
-            tex_carplay_full: false,
+            tex_carplay_storage: TextureStorage::Black1x1,
             tex_reverse,
-            tex_reverse_full: false,
+            tex_reverse_storage: TextureStorage::Black1x1,
             external_carplay_tex: None,
             external_reverse_tex: None,
             vbo_fs_quad,
             vbo_mercury_quad,
             vbo_vol_strip,
-            vbo_ribbon,
-            vbo_text,
-            vbo_ribbon_cursor: 0,
-            vbo_text_cursor: 0,
-            vbo_ribbon_orphaned: false,
-            vbo_text_orphaned: false,
+            vbo_ribbon_ring,
+            vbo_text_ring,
             blur_valid: false,
             blur_vib_q: -1,
             blur_frame_skip: 0,
             prev_cp_underlay_vis: false,
+            carplay_dirty: false,
             ribbons: RibbonBatcher::new(MAX_RIBBON_VERTS),
             text: TextBatcher::new(atlas, MAX_TEXT_GLYPHS),
             str_buf: StackStr::new(),
             map_pts_scratch: Vec::with_capacity(512),
+            rgba_fallback_scratch: Vec::new(),
             last_stats: FrameDrawStats::default(),
         })
     }
@@ -354,16 +471,31 @@ impl KodoRenderer {
         self.last_stats
     }
 
+    #[inline]
+    pub(super) fn has_live_carplay_surface(&self) -> bool {
+        self.external_carplay_tex.is_some() || self.tex_carplay_storage != TextureStorage::Black1x1
+    }
+
+    #[inline]
+    pub(super) fn effective_cp_bg_vis(&self, f: &KodoFrameState) -> f32 {
+        if self.has_live_carplay_surface() {
+            f.cp_bg_vis
+        } else {
+            0.0
+        }
+    }
+
     /// Upload a new 800x480 RGBA8 CarPlay frame (desktop simulator / CPU fallback path).
     pub fn upload_carplay_rgba(&mut self, rgba: &[u8]) {
         if rgba.len() < (SCREEN_W * SCREEN_H * 4) as usize {
             return;
         }
         self.blur_valid = false;
+        self.carplay_dirty = true;
         unsafe {
             (self.gl.active_texture)(GL_TEXTURE0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
-            if self.tex_carplay_full {
+            if self.tex_carplay_storage == TextureStorage::FullRgba {
                 (self.gl.tex_sub_image_2d)(
                     GL_TEXTURE_2D,
                     0,
@@ -388,9 +520,58 @@ impl KodoRenderer {
                     GL_UNSIGNED_BYTE,
                     rgba.as_ptr() as *const c_void,
                 );
-                self.tex_carplay_full = true;
+                self.tex_carplay_storage = TextureStorage::FullRgba;
             }
         }
+    }
+
+    /// Upload a new 800x480 `0xAARRGGBB` (`[B, G, R, A]` on little-endian) CarPlay frame directly
+    /// via `GL_EXT_texture_format_BGRA8888` with ZERO CPU byte-swizzle on Vivante GC2000 etnaviv.
+    pub fn upload_carplay_bgra_words(&mut self, bgra: &[u32]) {
+        let pixels = (SCREEN_W * SCREEN_H) as usize;
+        if bgra.len() < pixels {
+            return;
+        }
+        if let Some((internal_fmt, fmt)) =
+            bgra_upload_formats(self.gl.is_gles, self.gl.has_bgra_ext)
+        {
+            self.blur_valid = false;
+            self.carplay_dirty = true;
+            unsafe {
+                (self.gl.active_texture)(GL_TEXTURE0);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+                if self.tex_carplay_storage == TextureStorage::FullBgra {
+                    (self.gl.tex_sub_image_2d)(
+                        GL_TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        SCREEN_W as GLsizei,
+                        SCREEN_H as GLsizei,
+                        fmt,
+                        GL_UNSIGNED_BYTE,
+                        bgra.as_ptr() as *const c_void,
+                    );
+                } else {
+                    (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+                    (self.gl.tex_image_2d)(
+                        GL_TEXTURE_2D,
+                        0,
+                        internal_fmt,
+                        SCREEN_W as GLsizei,
+                        SCREEN_H as GLsizei,
+                        0,
+                        fmt,
+                        GL_UNSIGNED_BYTE,
+                        bgra.as_ptr() as *const c_void,
+                    );
+                    self.tex_carplay_storage = TextureStorage::FullBgra;
+                }
+            }
+            return;
+        }
+        self.swizzle_bgra_into_fallback(bgra);
+        self.upload_carplay_fallback_scratch();
     }
 
     /// Reset CarPlay underlay texture back to 1x1 pure opaque black and clear external OES binding
@@ -398,7 +579,8 @@ impl KodoRenderer {
     pub fn reset_carplay_to_black(&mut self) {
         self.external_carplay_tex = None;
         self.blur_valid = false;
-        if self.tex_carplay_full {
+        self.carplay_dirty = false;
+        if self.tex_carplay_storage != TextureStorage::Black1x1 {
             let black_px: [u8; 4] = [0, 0, 0, 255];
             unsafe {
                 (self.gl.active_texture)(GL_TEXTURE0);
@@ -416,7 +598,7 @@ impl KodoRenderer {
                     black_px.as_ptr() as *const c_void,
                 );
             }
-            self.tex_carplay_full = false;
+            self.tex_carplay_storage = TextureStorage::Black1x1;
         }
     }
 
@@ -428,7 +610,7 @@ impl KodoRenderer {
         unsafe {
             (self.gl.active_texture)(GL_TEXTURE0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_reverse);
-            if self.tex_reverse_full {
+            if self.tex_reverse_storage == TextureStorage::FullRgba {
                 (self.gl.tex_sub_image_2d)(
                     GL_TEXTURE_2D,
                     0,
@@ -453,7 +635,142 @@ impl KodoRenderer {
                     GL_UNSIGNED_BYTE,
                     rgba.as_ptr() as *const c_void,
                 );
-                self.tex_reverse_full = true;
+                self.tex_reverse_storage = TextureStorage::FullRgba;
+            }
+        }
+    }
+
+    /// Upload a new 800x480 `0xAARRGGBB` (`[B, G, R, A]` on little-endian) ADV7180/ADV7182 Reverse
+    /// Camera frame directly via `GL_EXT_texture_format_BGRA8888`, eliminating the 1.54 MiB scalar
+    /// BGRA->RGBA CPU swizzle on ARMv7 while falling back cleanly to `GL_RGBA` if unsupported.
+    pub fn upload_reverse_bgra_words(&mut self, bgra: &[u32]) {
+        let pixels = (SCREEN_W * SCREEN_H) as usize;
+        if bgra.len() < pixels {
+            return;
+        }
+        if let Some((internal_fmt, fmt)) =
+            bgra_upload_formats(self.gl.is_gles, self.gl.has_bgra_ext)
+        {
+            unsafe {
+                (self.gl.active_texture)(GL_TEXTURE0);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_reverse);
+                if self.tex_reverse_storage == TextureStorage::FullBgra {
+                    (self.gl.tex_sub_image_2d)(
+                        GL_TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        SCREEN_W as GLsizei,
+                        SCREEN_H as GLsizei,
+                        fmt,
+                        GL_UNSIGNED_BYTE,
+                        bgra.as_ptr() as *const c_void,
+                    );
+                } else {
+                    (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+                    (self.gl.tex_image_2d)(
+                        GL_TEXTURE_2D,
+                        0,
+                        internal_fmt,
+                        SCREEN_W as GLsizei,
+                        SCREEN_H as GLsizei,
+                        0,
+                        fmt,
+                        GL_UNSIGNED_BYTE,
+                        bgra.as_ptr() as *const c_void,
+                    );
+                    self.tex_reverse_storage = TextureStorage::FullBgra;
+                }
+            }
+            return;
+        }
+        self.swizzle_bgra_into_fallback(bgra);
+        self.upload_reverse_fallback_scratch();
+    }
+
+    fn swizzle_bgra_into_fallback(&mut self, bgra: &[u32]) {
+        let needed = (SCREEN_W * SCREEN_H * 4) as usize;
+        if self.rgba_fallback_scratch.len() < needed {
+            self.rgba_fallback_scratch.resize(needed, 0);
+        }
+        let pixels = (SCREEN_W * SCREEN_H) as usize;
+        let (rgba_chunks, _) = self.rgba_fallback_scratch[..needed].as_chunks_mut::<4>();
+        for (&px, out) in bgra.iter().take(pixels).zip(rgba_chunks.iter_mut()) {
+            out[0] = ((px >> 16) & 0xff) as u8;
+            out[1] = ((px >> 8) & 0xff) as u8;
+            out[2] = (px & 0xff) as u8;
+            out[3] = 0xff;
+        }
+    }
+
+    fn upload_carplay_fallback_scratch(&mut self) {
+        self.blur_valid = false;
+        self.carplay_dirty = true;
+        let ptr = self.rgba_fallback_scratch.as_ptr() as *const c_void;
+        unsafe {
+            (self.gl.active_texture)(GL_TEXTURE0);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+            if self.tex_carplay_storage == TextureStorage::FullRgba {
+                (self.gl.tex_sub_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    SCREEN_W as GLsizei,
+                    SCREEN_H as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    ptr,
+                );
+            } else {
+                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+                (self.gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as GLint,
+                    SCREEN_W as GLsizei,
+                    SCREEN_H as GLsizei,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    ptr,
+                );
+                self.tex_carplay_storage = TextureStorage::FullRgba;
+            }
+        }
+    }
+
+    fn upload_reverse_fallback_scratch(&mut self) {
+        let ptr = self.rgba_fallback_scratch.as_ptr() as *const c_void;
+        unsafe {
+            (self.gl.active_texture)(GL_TEXTURE0);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_reverse);
+            if self.tex_reverse_storage == TextureStorage::FullRgba {
+                (self.gl.tex_sub_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    SCREEN_W as GLsizei,
+                    SCREEN_H as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    ptr,
+                );
+            } else {
+                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+                (self.gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as GLint,
+                    SCREEN_W as GLsizei,
+                    SCREEN_H as GLsizei,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    ptr,
+                );
+                self.tex_reverse_storage = TextureStorage::FullRgba;
             }
         }
     }
@@ -462,7 +779,7 @@ impl KodoRenderer {
     /// zero stale frozen camera frame, zero 1.54 MiB CPU clear or GPU upload).
     pub fn reset_reverse_to_black(&mut self) {
         self.external_reverse_tex = None;
-        if self.tex_reverse_full {
+        if self.tex_reverse_storage != TextureStorage::Black1x1 {
             let black_px: [u8; 4] = [0, 0, 0, 255];
             unsafe {
                 (self.gl.active_texture)(GL_TEXTURE0);
@@ -480,7 +797,7 @@ impl KodoRenderer {
                     black_px.as_ptr() as *const c_void,
                 );
             }
-            self.tex_reverse_full = false;
+            self.tex_reverse_storage = TextureStorage::Black1x1;
         }
     }
 
@@ -489,6 +806,9 @@ impl KodoRenderer {
     pub fn set_external_carplay_texture(&mut self, tex_id: Option<(GLuint, bool)>) {
         if self.external_carplay_tex.is_some() != tex_id.is_some() {
             self.blur_valid = false;
+        }
+        if tex_id.is_some() {
+            self.carplay_dirty = true;
         }
         self.external_carplay_tex = tex_id;
     }
@@ -709,7 +1029,9 @@ impl KodoRenderer {
         // so clearing directly keeps early wake-spark frames shader-light (#43)!
         // ------------------------------------------------------------------
         let mist_vis = smoothstep(0.18, 0.96, f.wake);
-        let cp_underlay_vis = f.cp_w.max(f.cp_bg_vis * f.wake);
+        let has_live_cp = self.has_live_carplay_surface();
+        let eff_cp_bg_vis = self.effective_cp_bg_vis(f);
+        let cp_underlay_vis = f.cp_w.max(eff_cp_bg_vis * f.wake);
         let cp_underlay_now = cp_underlay_vis > 0.015;
         if cp_underlay_now && !self.prev_cp_underlay_vis {
             self.blur_valid = false;
@@ -722,8 +1044,8 @@ impl KodoRenderer {
             self.run_mist_pass(f);
         }
 
-        let need_cp_blur = (cp_underlay_now && f.cp_w < 0.99)
-            || (f.vol_alpha > 0.015 && f.cp_w > 0.02);
+        let need_cp_blur = has_live_cp
+            && ((cp_underlay_now && f.cp_w < 0.99) || (f.vol_alpha > 0.015 && f.cp_w > 0.02));
         if need_cp_blur {
             let vib_gain = if f.cp_w < 0.99 {
                 0.56 + (0.42 - 0.56) * f.day_w
@@ -732,17 +1054,19 @@ impl KodoRenderer {
             };
             let vib_q = (vib_gain * 100.0).round() as i32;
             let settled_home = f.cp_w <= 0.001 && f.vol_alpha <= 0.015;
-            let must_refresh =
-                !self.blur_valid || !settled_home || vib_q != self.blur_vib_q || self.blur_frame_skip == 0;
+            let must_refresh = !self.blur_valid
+                || vib_q != self.blur_vib_q
+                || (self.carplay_dirty && (!settled_home || self.blur_frame_skip == 0));
             if must_refresh {
                 let (src_tex, is_ext) = self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
                 self.run_kawase_pyramid(src_tex, is_ext, self.tex_carplay, 1.22, vib_gain);
                 self.blur_valid = true;
                 self.blur_vib_q = vib_q;
                 self.blur_frame_skip = 2;
+                self.carplay_dirty = false;
                 self.last_stats.kawase_ran = true;
             } else {
-                self.blur_frame_skip -= 1;
+                self.blur_frame_skip = self.blur_frame_skip.saturating_sub(1);
             }
         }
 
@@ -876,7 +1200,7 @@ impl KodoRenderer {
             self.flush_text(&ORTHO_800X480, false);
         }
         if f.vol_alpha * f.wake_text > 0.015 {
-            self.draw_volume_layer(f, f.cp_w > 0.02);
+            self.draw_volume_layer(f, f.cp_w > 0.02 && has_live_cp);
         }
 
         // ------------------------------------------------------------------
@@ -906,37 +1230,30 @@ impl KodoRenderer {
     }
 
 
-    /// Orphan both dynamic streaming VBOs once at frame start and reset monotonic append cursors.
-    /// Prevents Vivante GC2000 / Mesa etnaviv mid-frame pipeline stalls from overwriting offset 0
-    /// while earlier draws in the same frame's command buffer still reference the VBO.
+    /// Advance the triple-buffered streaming VBO ring to the next GPU-idle slot and reset
+    /// monotonic per-frame append cursors (zero per-frame `glBufferData` CMA/GEM orphaning!).
     fn begin_frame_vbos(&mut self) {
-        self.vbo_ribbon_cursor = 0;
-        self.vbo_text_cursor = 0;
-        // Lazy-orphan streaming VBOs on the first flush of each frame that actually emits
-        // vertices, avoiding ~1.1 MiB/frame of unused etnaviv GEM allocations during settled
-        // fullscreen CarPlay video playback.
-        self.vbo_ribbon_orphaned = false;
-        self.vbo_text_orphaned = false;
+        self.vbo_ribbon_ring.begin_frame();
+        self.vbo_text_ring.begin_frame();
     }
 
     fn flush_ribbons(&mut self, mvp: &[f32; 16], feather: bool) {
-        let count = self
-            .ribbons
-            .vertices()
-            .len()
-            .min(MAX_RIBBON_VERTS.saturating_sub(self.vbo_ribbon_cursor));
-        if count == 0 {
+        let req_count = self.ribbons.vertices().len();
+        if req_count == 0 {
             return;
         }
         let Some(ribbon_prog) = self.ensure_ribbon() else {
             return;
         };
+        let (vbo, first_vert, count) =
+            self.vbo_ribbon_ring
+                .reserve_slice(&self.gl, req_count, size_of::<RibbonVertex>());
+        if count == 0 {
+            return;
+        }
         let verts = self.ribbons.vertices();
-        let orphan_now = !self.vbo_ribbon_orphaned;
-        self.vbo_ribbon_orphaned = true;
         let gl = &self.gl;
         let stride = size_of::<RibbonVertex>() as GLsizei;
-        let first_vert = self.vbo_ribbon_cursor;
         let byte_offset = (first_vert * size_of::<RibbonVertex>()) as GLintptr;
         let byte_len = (count * size_of::<RibbonVertex>()) as GLsizeiptr;
         unsafe {
@@ -952,15 +1269,7 @@ impl KodoRenderer {
                 (gl.uniform_2f)(ribbon_prog.u_feather_bot, 0.0, 0.0);
             }
 
-            (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_ribbon);
-            if orphan_now {
-                (gl.buffer_data)(
-                    GL_ARRAY_BUFFER,
-                    (MAX_RIBBON_VERTS * size_of::<RibbonVertex>()) as GLsizeiptr,
-                    core::ptr::null(),
-                    GL_STREAM_DRAW,
-                );
-            }
+            (gl.bind_buffer)(GL_ARRAY_BUFFER, vbo);
             (gl.buffer_sub_data)(
                 GL_ARRAY_BUFFER,
                 byte_offset,
@@ -982,18 +1291,13 @@ impl KodoRenderer {
             (gl.disable_vertex_attrib_array)(1);
             (gl.disable_vertex_attrib_array)(0);
         }
-        self.vbo_ribbon_cursor += count;
         self.last_stats.draw_calls += 1;
         self.last_stats.ribbon_verts += count;
     }
 
     fn flush_text(&mut self, mvp: &[f32; 16], feather: bool) {
-        let count = self
-            .text
-            .vertices()
-            .len()
-            .min(MAX_TEXT_VERTS.saturating_sub(self.vbo_text_cursor));
-        if count == 0 {
+        let req_count = self.text.vertices().len();
+        if req_count == 0 {
             return;
         }
         let Some(msdf_prog) = self.ensure_msdf() else {
@@ -1002,12 +1306,15 @@ impl KodoRenderer {
         let Some(tex_msdf) = self.ensure_tex_msdf() else {
             return;
         };
+        let (vbo, first_vert, count) =
+            self.vbo_text_ring
+                .reserve_slice(&self.gl, req_count, size_of::<TextVertex>());
+        if count == 0 {
+            return;
+        }
         let verts = self.text.vertices();
-        let orphan_now = !self.vbo_text_orphaned;
-        self.vbo_text_orphaned = true;
         let gl = &self.gl;
         let stride = size_of::<TextVertex>() as GLsizei;
-        let first_vert = self.vbo_text_cursor;
         let byte_offset = (first_vert * size_of::<TextVertex>()) as GLintptr;
         let byte_len = (count * size_of::<TextVertex>()) as GLsizeiptr;
         unsafe {
@@ -1026,15 +1333,7 @@ impl KodoRenderer {
                 (gl.uniform_2f)(msdf_prog.u_feather_bot, 0.0, 0.0);
             }
 
-            (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_text);
-            if orphan_now {
-                (gl.buffer_data)(
-                    GL_ARRAY_BUFFER,
-                    (MAX_TEXT_VERTS * size_of::<TextVertex>()) as GLsizeiptr,
-                    core::ptr::null(),
-                    GL_STREAM_DRAW,
-                );
-            }
+            (gl.bind_buffer)(GL_ARRAY_BUFFER, vbo);
             (gl.buffer_sub_data)(
                 GL_ARRAY_BUFFER,
                 byte_offset,
@@ -1058,7 +1357,6 @@ impl KodoRenderer {
             (gl.disable_vertex_attrib_array)(1);
             (gl.disable_vertex_attrib_array)(0);
         }
-        self.vbo_text_cursor += count;
         self.last_stats.draw_calls += 1;
         self.last_stats.text_verts += count;
     }
@@ -1117,10 +1415,10 @@ impl Drop for KodoRenderer {
                 self.vbo_fs_quad,
                 self.vbo_mercury_quad,
                 self.vbo_vol_strip,
-                self.vbo_ribbon,
-                self.vbo_text,
             ];
             (gl.delete_buffers)(vbos.len() as GLsizei, vbos.as_ptr());
+            self.vbo_ribbon_ring.delete(gl);
+            self.vbo_text_ring.delete(gl);
             if let Some(p) = self.mist.get() {
                 (gl.delete_program)(p.prog);
             }

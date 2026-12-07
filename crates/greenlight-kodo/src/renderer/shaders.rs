@@ -24,7 +24,7 @@ void main() {
 }
 "#;
 
-/// Pass 1 (200x120 1/4-res FBO = 24,000 px): Obsidian atmospheric mist, 2-layer 3D starlight dust,
+/// Pass 1 (160x96 1/5-res FBO = 15,360 px): Obsidian atmospheric mist, 2-layer 3D starlight dust,
 /// subtle perspective horizon road ribs while cruising in Z-depth, focus aura, and daylight floor.
 pub const MIST_FRAG: &str = r#"
 #ifdef GL_ES
@@ -96,11 +96,14 @@ void main() {
     float starBright = (0.11 + 0.24 * clamp(uCamPose.w, 0.0, 1.0)) * (1.0 - uDayW * 0.72);
 
     float zMotion = clamp(uCamPose.w * 0.55 + abs(uCamVel) * 0.36, 0.0, 1.0);
-    float belowCrest = smoothstep(198.0, 275.0, p.y) * (1.0 - smoothstep(395.0, 480.0, p.y));
-    float perspRoad = 440.0 / max(16.0, p.y - 182.0);
-    float rx = (uv.x - 0.5) * 1.95;
-    float roadArch = exp(-(rx * rx));
-    float roadRibs = exp(-abs(fract(perspRoad * 0.36 - uCamZ * 1.15) - 0.5) * 24.0) * belowCrest * roadArch * zMotion * 0.22;
+    float roadRibs = 0.0;
+    if (zMotion > 0.005 && p.y > 198.0) {
+        float belowCrest = smoothstep(198.0, 275.0, p.y) * (1.0 - smoothstep(395.0, 480.0, p.y));
+        float perspRoad = 440.0 / max(16.0, p.y - 182.0);
+        float rx = (uv.x - 0.5) * 1.95;
+        float roadArch = exp(-(rx * rx));
+        roadRibs = exp(-abs(fract(perspRoad * 0.36 - uCamZ * 1.15) - 0.5) * 24.0) * belowCrest * roadArch * zMotion * 0.22;
+    }
 
     vec2 fp = (p - uFocusPos) / vec2(230.0, 130.0);
     float focusAura = exp(-dot(fp, fp)) * (0.17 + 0.07 * uRipple);
@@ -419,8 +422,8 @@ void main() {
         float r = length(vDist.xy);
         profile = exp(-r * vDist.z) * (1.0 - smoothstep(0.68, 1.0, r));
     } else if (vDist.z < -0.5) {
-        float edge = (1.0 - smoothstep(1.95, 2.70, abs(vDist.x)))
-                   * (1.0 - smoothstep(1.95, 2.70, abs(vDist.y)));
+        float edge = (1.0 - smoothstep(1.60, 2.15, abs(vDist.x)))
+                   * (1.0 - smoothstep(1.60, 2.15, abs(vDist.y)));
         profile = exp(-dot(vDist.xy, vDist.xy) * (-vDist.z - 1.0)) * edge;
     } else if (vDist.z < 0.0) {
         float inner = min(0.999, max(0.0, 1.0 + vDist.z * 2.0));

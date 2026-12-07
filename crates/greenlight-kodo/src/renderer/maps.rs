@@ -305,7 +305,8 @@ impl KodoRenderer {
                     }
                     // Atomic 5-pass (4 halo + 1 fg) glyph budget guard: never starve TBT/Top Bar/
                     // Confirm Overlay text and never emit partial halo-only map labels (#24 P1-1).
-                    let used_glyphs = (self.vbo_text_cursor + self.text.vertices().len()) / 6;
+                    let used_glyphs =
+                        (self.vbo_text_ring.frame_verts() + self.text.vertices().len()) / 6;
                     if !map_label_fits_glyph_budget(used_glyphs, text, 5) {
                         continue;
                     }
