@@ -362,6 +362,7 @@ A2_ELF_PYEOF
     "board/mazda-gen1/patches/0008-bluetooth-hci-ll-fast-baud-fw-download.patch" \
     "board/mazda-gen1/patches/0009-arm-compressed-reloc-ibc-initrd-0x1c000000.patch" \
     "board/mazda-gen1/patches/0010-mmc-block-mazda-boot1-only-rw.patch" \
+    "board/mazda-gen1/patches/0011-zstd-decompress-O3.patch" \
     "board/mazda-gen1/init/init" \
     "board/mazda-gen1/init/lib-runtime.sh" \
     "board/mazda-gen1/init/supervise.sh" \
@@ -1752,14 +1753,15 @@ if [ -f /gl/board/mazda-gen1/imx6q-mazda-cmu-fastboot.dts ]; then
 fi
 cd /build/linux
 
-# Idempotently apply fast-boot, zero-copy kexec, serdev BT, Split-TOOB reloc, & hard-RO eMMC patches (0005..0010) and fail-closed verify!
+# Idempotently apply fast-boot, zero-copy kexec, serdev BT, Split-TOOB reloc, hard-RO eMMC, & ZSTD -O3 patches (0005..0011) and fail-closed verify!
 # Note: GNU patch requires `-R -f` (--force) so unpatched trees return non-zero instead of prompting/flipping.
 for kpatch in \
   /gl/board/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch \
   /gl/board/mazda-gen1/patches/0006-arm-compressed-inplace-0x38000000.patch \
   /gl/board/mazda-gen1/patches/0008-bluetooth-hci-ll-fast-baud-fw-download.patch \
   /gl/board/mazda-gen1/patches/0009-arm-compressed-reloc-ibc-initrd-0x1c000000.patch \
-  /gl/board/mazda-gen1/patches/0010-mmc-block-mazda-boot1-only-rw.patch; do
+  /gl/board/mazda-gen1/patches/0010-mmc-block-mazda-boot1-only-rw.patch \
+  /gl/board/mazda-gen1/patches/0011-zstd-decompress-O3.patch; do
   if patch -p1 -R -f --fuzz=0 --dry-run --silent < "$kpatch" >/dev/null 2>&1; then
     echo "Kernel patch already applied: $(basename "$kpatch")"
   else
@@ -1774,6 +1776,7 @@ grep -Fq "ll_write_bdaddr_raw" drivers/bluetooth/hci_ll.c || { echo "PATCH_GATE_
 grep -Fq "#0x1C000000" arch/arm/boot/compressed/head.S || { echo "PATCH_GATE_VIOLATION: 0009 head.S 0x1C000000 initrd reloc marker missing!" >&2; exit 1; }
 grep -Fq "mmc_blk_mazda_boot1_only_rw" drivers/mmc/core/block.c || { echo "PATCH_GATE_VIOLATION: 0010 block.c mazda,boot1-only-rw guard missing!" >&2; exit 1; }
 grep -Fq "kexec_in_progress" drivers/mmc/core/mmc.c && grep -Fq "mmc_go_idle(host);" drivers/mmc/core/mmc.c || { echo "PATCH_GATE_VIOLATION: 0010 mmc.c kexec_in_progress CMD0 idle guard missing!" >&2; exit 1; }
+grep -Fq "CFLAGS_decompress/huf_decompress.o += -O3" lib/zstd/Makefile || { echo "PATCH_GATE_VIOLATION: 0011 lib/zstd/Makefile -O3 decompress override missing!" >&2; exit 1; }
 
 # Preserve any existing .config so a failed Kconfig gate never leaves a polluted .config behind.
 # Reset to clean imx_v6_v7_defconfig whenever switching between sd-only and fastboot profiles so
