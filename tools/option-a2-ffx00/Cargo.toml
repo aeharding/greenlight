@@ -2,7 +2,7 @@
 
 [package]
 name = "option-a2-ffx00"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Isolated opt-in fail-closed Option A2 /dev/ffx00 dual-slot writer, verifier, and 1-command revert tool (Gate 2A, #46)"

@@ -1287,3 +1287,174 @@ fn phase2b_pid1_flash_helper_update_and_uninstall_round_trip() {
         mods_alt.join("3.0.35-eu-rev2/kernel/datalight/ffxblk/ffxblk.ko")
     );
 }
+
+#[test]
+fn phase2b_vip_keepalive_wire_protocol_spidev_guard_and_module_resolvers() {
+    use option_a2_ffx00::pid1_helper::{
+        FlashHelperConfig, RELFS_MODULE_REL_PATHS, SPIDEV_MODULE_REL_PATH, VIP_FRAME_ACK,
+        VIP_FRAME_IDLE, VIP_FRAME_NACK, VIP_MSG_HB_REQ, VIP_MSG_HB_RESP, VIP_MSG_MAP_NORMAL_MODE,
+        VIP_MSG_MAP_POWERDOWN_READY, VIP_MSG_POWER_HOLD, VIP_MSG_SPI_COMM_READY,
+        VIP_MSG_SYS_HELLO, VIP_SPI_DEV, VipLinkMini, VipRxFrame, decode_vip_rx, encode_vip_frame,
+        requires_vip_keepalive, resolve_relfs_module_paths, resolve_spidev_module_path,
+        validate_vip_spi_dev,
+    };
+    use std::path::PathBuf;
+
+    // 1. Strict SPI-NOR guard: ONLY /dev/spidev1.0 is permitted!
+    assert!(validate_vip_spi_dev(VIP_SPI_DEV).is_ok());
+    for forbidden in ["/dev/spidev0.0", "/dev/spidev0.1", "/dev/spidev3.0", ""] {
+        assert!(
+            matches!(
+                validate_vip_spi_dev(forbidden),
+                Err(OptionA2Error::ForbiddenTarget(_))
+            ),
+            "expected ForbiddenTarget for `{forbidden}`"
+        );
+    }
+
+    // 2. Exact 20-byte Renesas VIP wire vectors (verified against vip.rs & live 2.6h soak)
+    let hb = encode_vip_frame(VIP_MSG_HB_RESP, &[]);
+    assert_eq!((hb[0], hb[1], hb[2], hb[19]), (0x30, 0x00, 0x00, 0x30));
+    let pwr = encode_vip_frame(VIP_MSG_POWER_HOLD, b"1");
+    assert_eq!(
+        (pwr[0], pwr[1], pwr[2], pwr[3], pwr[19]),
+        (0x43, 0x00, 0x01, 0x31, 0x75)
+    );
+    let norm = encode_vip_frame(VIP_MSG_MAP_NORMAL_MODE, b"1");
+    assert_eq!(
+        (norm[0], norm[1], norm[2], norm[3], norm[19]),
+        (0x50, 0x00, 0x01, 0x31, 0x82)
+    );
+    let pd = encode_vip_frame(VIP_MSG_MAP_POWERDOWN_READY, b"0");
+    assert_eq!(
+        (pd[0], pd[1], pd[2], pd[3], pd[19]),
+        (0x51, 0x00, 0x01, 0x30, 0x82)
+    );
+    let hello = encode_vip_frame(VIP_MSG_SYS_HELLO, &[]);
+    assert_eq!((hello[0], hello[1], hello[2], hello[19]), (0x02, 0x00, 0x00, 0x02));
+    let ready = encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[]);
+    assert_eq!(
+        (ready[0], ready[1], ready[2], ready[19]),
+        (0x60, 0x01, 0x00, 0x61)
+    );
+    assert_eq!(decode_vip_rx(&VIP_FRAME_IDLE), VipRxFrame::Idle);
+    assert_eq!(decode_vip_rx(&VIP_FRAME_ACK), VipRxFrame::Ack);
+    assert_eq!(decode_vip_rx(&VIP_FRAME_NACK), VipRxFrame::Nack);
+
+    // 3. Stop-and-wait handshake, reactive HB_REQ / SYS_HELLO, and BadChecksum -> NACK
+    let mut link = VipLinkMini::new();
+    link.enqueue_startup_handshake();
+    let expected_startup = [hb, pwr, norm, pd, hello, ready];
+    for exp in expected_startup {
+        let (tx, sd) = link.next_tx_frame();
+        assert_eq!(tx, exp);
+        assert!(sd);
+        assert_eq!(link.on_rx_frame(&VIP_FRAME_IDLE, sd), VipRxFrame::Idle);
+        let (tx_wait, sd_wait) = link.next_tx_frame();
+        assert_eq!(tx_wait, VIP_FRAME_IDLE);
+        assert!(!sd_wait);
+        assert_eq!(link.on_rx_frame(&VIP_FRAME_ACK, sd_wait), VipRxFrame::Ack);
+    }
+    assert_eq!(link.rx_acks, 6);
+    assert_eq!(link.cs_change, 0);
+
+    // VIP sends MSG_HB_REQ (0x0031) -> we reply FRAME_ACK then MSG_HB_RESP (0x0030)!
+    let hb_req = encode_vip_frame(VIP_MSG_HB_REQ, &[]);
+    assert_eq!(
+        link.on_rx_frame(&hb_req, false),
+        VipRxFrame::Data {
+            msg_id: VIP_MSG_HB_REQ,
+            len: 0
+        }
+    );
+    let (tx_ack, sd_ack) = link.next_tx_frame();
+    assert_eq!(tx_ack, VIP_FRAME_ACK);
+    assert!(!sd_ack);
+    link.on_rx_frame(&VIP_FRAME_IDLE, sd_ack);
+    let (tx_hb, sd_hb) = link.next_tx_frame();
+    assert_eq!(tx_hb, hb);
+    assert!(sd_hb);
+    link.on_rx_frame(&VIP_FRAME_IDLE, sd_hb);
+    let (tx_i, sd_i) = link.next_tx_frame();
+    assert_eq!(tx_i, VIP_FRAME_IDLE);
+    link.on_rx_frame(&VIP_FRAME_ACK, sd_i);
+
+    // Bad checksum -> next TX is FRAME_NACK
+    let mut corrupt = hb_req;
+    corrupt[19] ^= 0xff;
+    assert_eq!(link.on_rx_frame(&corrupt, false), VipRxFrame::BadChecksum);
+    assert_eq!(link.rx_bad_csum, 1);
+    let (tx_nack, sd_nack) = link.next_tx_frame();
+    assert_eq!(tx_nack, VIP_FRAME_NACK);
+    assert!(!sd_nack);
+
+    // 4. Adaptive Stock 3.0.35 cs_change 0 -> 1 fallback after 12 unanswered transfers
+    let mut dead_link = VipLinkMini::new();
+    dead_link.enqueue_startup_handshake();
+    assert_eq!(dead_link.cs_change, 0);
+    for _ in 0..12 {
+        let (_tx, sd) = dead_link.next_tx_frame();
+        dead_link.on_rx_frame(&VIP_FRAME_IDLE, sd);
+    }
+    assert_eq!(dead_link.cs_change, 1);
+    let (tx_rehandshake, sd_re) = dead_link.next_tx_frame();
+    assert_eq!(tx_rehandshake, hb);
+    assert!(sd_re);
+
+    // 5. requires_vip_keepalive policy
+    let dummy_sha = Sha256::hash_bytes(b"k");
+    assert!(requires_vip_keepalive(&FlashHelperConfig::Update {
+        factory_sector0_path: PathBuf::from("/gl-fh/factory-sector0.bin"),
+        kernel_path: PathBuf::from("/gl-fh/kernel.dtb"),
+        expected_kernel_sha256: dummy_sha,
+        initramfs_path: None,
+        expected_initramfs_sha256: None,
+        cmdline: "greenlight.direct_ibc=1".to_string(),
+        embed_stock_cpio: true,
+        expected_stock_sha256: None,
+    }));
+    assert!(requires_vip_keepalive(&FlashHelperConfig::Uninstall {
+        factory_sector0_path: PathBuf::from("/gl-fh/factory-sector0.bin"),
+        restore_erased_fill: true,
+        expected_stock_sha256: None,
+    }));
+    assert!(!requires_vip_keepalive(&FlashHelperConfig::Uninstall {
+        factory_sector0_path: PathBuf::from("/gl-fh/factory-sector0.bin"),
+        restore_erased_fill: false,
+        expected_stock_sha256: None,
+    }));
+
+    // 6. relfs & spidev.ko module resolvers (including -localversion fallback & symlink refusal!)
+    let dir = TempDir::new("pid1-vip-resolvers");
+    let mods_root = dir.path().join("initrd-mods");
+    for rel in RELFS_MODULE_REL_PATHS {
+        let p = mods_root.join("3.0.35").join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"\x7fELF").unwrap();
+    }
+    let relfs = resolve_relfs_module_paths(&mods_root, "3.0.35-dirty");
+    assert_eq!(
+        relfs[2],
+        mods_root.join("3.0.35/kernel/datalight/relfs/relfs.ko")
+    );
+
+    let rootfs = dir.path().join("newroot");
+    let spidev_real = rootfs
+        .join("lib/modules/3.0.35-custom")
+        .join(SPIDEV_MODULE_REL_PATH);
+    fs::create_dir_all(spidev_real.parent().unwrap()).unwrap();
+    fs::write(&spidev_real, b"\x7fELF").unwrap();
+    assert_eq!(
+        resolve_spidev_module_path(&rootfs, "3.0.35-other"),
+        Some(spidev_real.clone())
+    );
+
+    // Symlink spidev.ko must be rejected (returns None)!
+    let bad_rootfs = dir.path().join("badroot");
+    let sym_spidev = bad_rootfs
+        .join("lib/modules/3.0.35")
+        .join(SPIDEV_MODULE_REL_PATH);
+    fs::create_dir_all(sym_spidev.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&spidev_real, &sym_spidev).unwrap();
+    assert_eq!(resolve_spidev_module_path(&bad_rootfs, "3.0.35"), None);
+}

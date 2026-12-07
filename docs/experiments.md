@@ -168,6 +168,41 @@
 
 ---
 
+### 1.21 PID-1 Clean-Room Flash-Helper `+20.4 s` Renesas VIP Watchdog & Stock `spidev.ko` Location (`#56`)
+- **Symptom:** During live 1-Tap Zero-USB Uninstall (`rdinit=/gl-flash-helper` with `GL_FH_RESTORE_ERASED_FILL=1`), PID 1 loaded `ffxos.ko`/`flashfx.ko`/`ffxblk.ko` by `+3.03 s` and atomically restored factory Sector 0 (`63929151...`) at `~+3.3 s` (so the CMU booted 100% bone-stock Mazda Connect with zero brick risk), **but the Renesas VIP MCU reset the i.MX6Q CPU at `+20.402 s`** (`"Detected CMU reboot in previous cycle"`) mid-way through refilling `36,488` tail sectors (`18.68 MiB` @ `~0.75 MiB/s` FlashFX NAND = `~23 s`), leaving sectors `~33,000..43,112` non-`0xfe`.
+- **Root Cause Proven on Live Stock `3.0.35`:**
+  1. Even with external HW WDI disabled (`GPIO3_IO23 = DO_WDI_DISABLE = 1` in `kexec_stock_shim.S`), the Renesas VIP MCU runs an independent **`~20 s` SPI heartbeat watchdog** expecting `0x0030` (`MSG_HB_RESP`) over `/dev/spidev1.0` (`ecspi2`, `4 MHz`, `SPI_MODE_3`, paced by `GPIO42` falling edge). Both `uninstall --restore-erased-fill` (`~23 s`) and `action=update` (`~28 s` for `17.8 MiB` Split-TOOB + readback) exceed `20 s`.
+  2. Stock `3.0.35`'s `spidev` driver is a **loadable module** (`spidev.ko`, `10,193 B`), NOT built into Stock's `zImage` and NOT inside Stock's `type=1` initrd — it lives on Stock rootfs `/dev/ffx01p1` at `/lib/modules/3.0.35/kernel/drivers/spi/spidev.ko`, while Stock's `type=1` initrd already carries `relos.ko`, `reliance.ko`, and `relfs.ko`.
+- **Zero-Blob Working Fix (`tools/option-a2-ffx00/src/pid1_helper.rs`, `#56`):**
+  1. Load `relos.ko` → `reliance.ko` → `relfs.ko`, mount `/dev/ffx01p1` strictly read-only (`MS_RDONLY | MS_NOATIME = 0x401`) onto `/newroot`, `SYS_init_module` the user's own `spidev.ko`, and **unconditionally `umount("/newroot")` before any `/dev/ffx00` write**.
+  2. Spawn a `128 KiB`-stack background `VipKeepaliveGuard` thread strictly locked to `/dev/spidev1.0` (refusing `spidev0.*` SPI-NOR!), polling `GPIO42`, pulsing `DO_WDI` (`GPIO84`, `400 ms`), and running the 20-byte startup (`0x0030`/`0x0043`/`0x0050`/`0x0051`/`0x0002`/`0x0160`) + `900 ms`/reactive `0x0030` heartbeat with adaptive `cs_change = 0 → 1` fallback. Fail closed before writing `/dev/ffx00` on long flashes (`update` or `restore_erased_fill=1`) if VIP keepalive fails to start.
+
+---
+
+### 1.22 `imx6q.dtsi` `mmc2 = &usdhc3` Alias Trap (`/dev/mmcblk2*` vs `/dev/mmcblk0*`, `#52`)
+- **Symptom:** On the first Phase 2B zero-flash RAM-emu boot with `&usdhc3` enabled, Linux `7.3.7` exposed the internal `MMC04G` eMMC as `/dev/mmcblk2` & `/dev/mmcblk2boot1` instead of `/dev/mmcblk0*`, causing `/init`, `greenlight-persist`, and `kexec-stock` (`DEFAULT_EMMC_USER_DEV = "/dev/mmcblk0"`) to miss it.
+- **Root Cause:** Upstream `arch/arm/boot/dts/nxp/imx/imx6q.dtsi` defines `aliases { mmc0 = &usdhc1; mmc1 = &usdhc2; mmc2 = &usdhc3; };`, pinning `usdhc3` to block index `2` even when `usdhc1`/`usdhc2` are disabled.
+- **Working Fix (`board/mazda-gen1/imx6q-mazda-cmu-fastboot.dts`):** Override `aliases { mmc0 = &usdhc3; mmc1 = &usdhc2; /delete-property/ mmc2; };` so internal eMMC deterministically binds to `/dev/mmcblk0` and `/dev/mmcblk0boot1` (100% matching Stock `3.0.35`, `/init`, `greenlight-persist`, and `kexec-stock`).
+
+---
+
+### 1.23 Warm `kexec-stock` eMMC Handoff (`CMD5` `mmc_go_idle()` + `PARTITION_ACCESS = 0` + `uSDHC3` `RSTA`, `#52`/`#53`)
+- **Symptom / Risk:** Once mainline Linux `7.3.7` enables `&usdhc3` and writes to `/dev/mmcblk0boot1` (`EXT_CSD[179] PARTITION_ACCESS = 2`), a warm `kexec-stock` into Stock `3.0.35` could leave the eMMC card in sleep (`CMD5`) or parked on `boot1`, causing `mmc0: error -110` and failing to mount Stock's `/tmp/mnt/resources` (`p1`) & `/tmp/mnt/data_persist` (`p2`).
+- **Working Defense-in-Depth Fix:**
+  1. Mainline kernel shutdown (`0010-mmc-block-mazda-boot1-only-rw.patch`) switches `EXT_CSD[179] PARTITION_ACCESS` back to `0` (user area) and issues `CMD0` (`mmc_go_idle()`) instead of `CMD5` sleep on `kexec` shutdown.
+  2. Userspace `greenlight-boot kexec-stock` executes a cache-dropped (`BLKFLSBUF`) 1-sector RO read on `/dev/mmcblk0` right before `reboot(KEXEC)`.
+  3. MMU-off `kexec_stock_shim.S` (`1,128 B`) ungates `CCM_CCGR6 |= 0xc3` (`usboh3 | usdhc3`), masks/clears `uSDHC3` (`0x02198000`) IRQs, and asserts `SYS_CTRL.RSTA` (`BIT(24)`).
+- **Live Silicon Proof (Post-`boot1`-Write Drill):** Immediately after `greenlight-persist sync --boot1 /dev/mmcblk0boot1` (`PARTITION_ACCESS=2`), warm `kexec-stock` booted unmodified Stock `3.0.35` with **`DMESG_ERR_110=0`**, `mmc1: new high speed DDR MMC card`, and both `/dev/mmcblk0p1` (`ro`) and `/dev/mmcblk0p2` (`rw`) mounted cleanly.
+
+---
+
+### 1.24 Kernel `lib/zstd` `-O3` Hot-Loop Override Under `-Os` (`-309 ms` Initramfs Unpack, `73ab6fe`)
+- **Hypothesis:** `CONFIG_CC_OPTIMIZE_FOR_SIZE=y` (`-Os`) shrank the ARMv7 kernel cleanly, but penalized `lib/zstd` decompression (`1.33 s` to unpack the `25 MiB` ZSTD-19 initramfs in Phase 2B Split-TOOB).
+- **Working Fix (`73ab6fe`, Patch `0011`):** Override `-O3` exclusively for `lib/zstd/decompress/*.o` (`zstd_decompress_block.o`, `huf_decompress.o`, `fse_decompress.o`) while keeping the rest of the kernel at `-Os`.
+- **Live Silicon Proof (`a2aebb0`):** ZSTD-19 initramfs unpack dropped from **`1.334 s` → `1.016–1.045 s` (`-309 ms`)** at negligible kernel-size cost (`+785.2 KiB` headroom preserved), bringing dead-cold Split-TOOB `kodo_first_frame` down to **`1.451–1.518 s`** kernel and `backlight_revealed` to **`1.604–1.691 s`**.
+
+---
+
 ## 2. Phase 1 (`867cc58`) vs Phase 1.5 (`92099e9`) Verified Cold-Boot Benchmarks
 
 Measured across 3 consecutive `0.000 A` cold power cycles on real silicon (`12.02 V / 2.0 A`, zero internal flash writes):
