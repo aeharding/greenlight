@@ -3203,3 +3203,176 @@ fn issue_55_zero_driving_hijack_passive_usb_key_prompt_and_zero_alloc() {
     );
     let _ = t;
 }
+
+#[test]
+fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    // 1. P2-2: fail_closed() constructor blocks RebootToStock, Uninstall, and UsbUpdate until live Park
+    let fc = SystemLifecycleUiState {
+        direct_ibc_installed: true,
+        usb_key: Some(VerifiedUsbKeyUi::new(UsbKeyKind::Update, "v2.1", false)),
+        ..SystemLifecycleUiState::fail_closed()
+    };
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(fc), t);
+    assert!(!eng.system_lifecycle().vehicle_parked);
+    assert_eq!(
+        eng.system_lifecycle().interlock_block,
+        Some(InterlockBlockReason::VipTelemetryStale)
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
+        Some("Park Required")
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        Some("Park Required")
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUsbKey),
+        Some("Park Required")
+    );
+
+    // 2. P1-1: Moving vehicle blocks RebootToStock across badge, activation, and 0 ms mid-confirm abort!
+    let parked_ibc = SystemLifecycleUiState {
+        storage_mode: StorageMode::InternalPersistent,
+        sd_card_present: false,
+        direct_ibc_installed: true,
+        vehicle_parked: true,
+        speed_kph_x10: 0,
+        ..SystemLifecycleUiState::default()
+    };
+    let moving_ibc = SystemLifecycleUiState {
+        vehicle_parked: false,
+        speed_kph_x10: 420,
+        ..parked_ibc
+    };
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    eng.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::System), t);
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(moving_ibc), t);
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
+        Some("Park Required")
+    );
+    // Navigate to Reboot to Stock Mazda (row 1 when no USB Key) & push while moving -> ZERO overlay!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02); // Rail -> Pane row 0
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.03); // row 1 = Reboot to Stock Mazda
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(eng.frame().status_notice.as_str(), "Shift to Park to Reboot");
+
+    // LowBattery allows one-shot RebootToStock (no flash write), while BackupUnverified blocks
+    // Direct-IBC RebootToStock (and allows SD-only RebootToStock).
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            interlock_block: Some(InterlockBlockReason::LowBattery),
+            ..parked_ibc
+        }),
+        t + 0.06,
+    );
+    assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock), None);
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        Some("Low Battery")
+    );
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            interlock_block: Some(InterlockBlockReason::BackupUnverified),
+            ..parked_ibc
+        }),
+        t + 0.08,
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
+        Some("Backup Missing")
+    );
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            direct_ibc_installed: false,
+            interlock_block: Some(InterlockBlockReason::BackupUnverified),
+            ..parked_ibc
+        }),
+        t + 0.09,
+    );
+    assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock), None);
+
+    // Park & open RebootToStock confirm -> vehicle starts moving mid-confirm -> 0 ms auto-dismiss!
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t + 0.10);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
+    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::RebootToStock));
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(moving_ibc), t + 0.14);
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(eng.frame().status_notice.as_str(), "Shift to Park to Reboot");
+    assert_eq!(eng.drain_actions().count(), 0);
+
+    // 3. P2-1: Finger lifted right after a 2.0 s touch-hold transitions to Failed MUST NOT
+    //    accidentally dismiss the fail-closed error screen before the driver reads it!
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t + 0.16);
+    eng.open_confirm(ConfirmKind::UninstallHold);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 540.0,
+            y: 388.0,
+        },
+        t + 0.18,
+    );
+    t = step_frames(&mut eng, 122, 1.0 / 60.0, t + 0.18); // completes 2.0 s hold -> InProgress
+    assert!(matches!(
+        eng.frame().lifecycle_op_visible,
+        LifecycleOpState::InProgress {
+            op: LifecycleOpKind::Uninstall,
+            ..
+        }
+    ));
+    // Track 3 immediately reports Failed while finger is still pressed down!
+    let failed_state = SystemLifecycleUiState {
+        op_state: LifecycleOpState::Failed {
+            op: LifecycleOpKind::Uninstall,
+            reason: Some(InterlockBlockReason::LowBattery),
+            detail: StackStr::new(),
+        },
+        ..parked_ibc
+    };
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(failed_state), t);
+    let _ = eng.drain_actions().count();
+    // Driver lifts the hold finger -> Failed screen MUST remain visible!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 540.0,
+            y: 388.0,
+        },
+        t + 0.02,
+    );
+    assert_eq!(
+        eng.frame().lifecycle_op_visible,
+        failed_state.op_state,
+        "lifting 2.0 s hold finger must NOT dismiss immediate Failed error screen!"
+    );
+    assert_eq!(eng.drain_actions().count(), 0);
+
+    // A fresh tap on [Done] (y>=330) dismisses Failed cleanly!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 388.0,
+        },
+        t + 0.20,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 388.0,
+        },
+        t + 0.25,
+    );
+    assert_eq!(eng.frame().lifecycle_op_visible, LifecycleOpState::Idle);
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::DismissLifecycleFailure));
+}

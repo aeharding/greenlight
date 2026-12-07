@@ -13,9 +13,10 @@
 use super::data::{preset_center_x, settings_cat_index_at_x, FM_PRESETS, HOME_ITEMS, HOME_STOP_MAPS};
 use super::springs::rubber_band;
 use super::{
-    AudioSource, AudioStream, ConfirmKind, FmMode, KodoAction, KodoEngine, Screen, SettingKind,
-    SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, UninstallHoldSource,
-    SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP,
+    AudioSource, AudioStream, ConfirmKind, FmMode, KodoAction, KodoEngine, LifecycleOpState,
+    Screen, SettingKind, SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind,
+    UninstallHoldSource, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH,
+    STANDBY_ROW_TOP,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,7 @@ pub(crate) struct TouchDrag {
     pub scroll_start_y: f32,
     pub slider_cat_idx: usize,
     pub slider_row_idx: usize,
+    pub started_on_lifecycle_failed: bool,
 }
 
 impl KodoEngine {
@@ -93,6 +95,8 @@ impl KodoEngine {
             scroll_start_y: self.springs.set_scroll_y.v,
             slider_cat_idx: 0,
             slider_row_idx: 0,
+            started_on_lifecycle_failed: self.screen != Screen::Reverse
+                && matches!(self.lifecycle.op_state, LifecycleOpState::Failed { .. }),
         };
 
         // Priority 1: Dragging along active bottom Volume filament if open (allowed during Reverse
@@ -401,9 +405,11 @@ impl KodoEngine {
             return;
         }
 
-        // Step-3 pure-obsidian lifecycle overlay: only centered [Done] (y>=330) on Failed dismisses!
+        // Step-3 pure-obsidian lifecycle overlay: only a fresh tap starting on Failed [Done]
+        // (y0>=330, y>=330) dismisses — releasing a 2.0 s hold finger that just transitioned to
+        // Failed NEVER accidentally dismisses the error before the driver reads it!
         if self.is_lifecycle_op_blocking_input() {
-            if y >= 330.0 {
+            if d.started_on_lifecycle_failed && d.y0 >= 330.0 && y >= 330.0 {
                 self.try_dismiss_lifecycle_failure();
             }
             return;

@@ -413,6 +413,14 @@ impl KodoEngine {
                 });
             }
             SettingsRowAction::RebootToStock => {
+                if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::RebootToStock)
+                {
+                    self.set_status_notice_for(
+                        reason.notice_text(LifecycleOpKind::RebootToStock),
+                        3.0,
+                    );
+                    return;
+                }
                 self.open_confirm(ConfirmKind::RebootToStock);
             }
             SettingsRowAction::ClearPairings => {

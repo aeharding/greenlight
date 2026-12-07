@@ -340,6 +340,9 @@ pub struct SystemLifecycleUiState {
     pub op_state: LifecycleOpState,
 }
 
+/// Bench/sim/test default (`vehicle_parked = true`, `RamOnly`, `sd_card_present = true`,
+/// `direct_ibc_installed = false`). Production daemon startup (`#54`) MUST initialize from
+/// [`SystemLifecycleUiState::fail_closed`] until live VIP telemetry confirms Park.
 impl Default for SystemLifecycleUiState {
     fn default() -> Self {
         Self {
@@ -357,6 +360,22 @@ impl Default for SystemLifecycleUiState {
 }
 
 impl SystemLifecycleUiState {
+    /// Fail-closed automotive startup state: treats vehicle as unparked with
+    /// [`InterlockBlockReason::VipTelemetryStale`] until Track 3 (`#54`) confirms live VIP telemetry.
+    pub const fn fail_closed() -> Self {
+        Self {
+            storage_mode: StorageMode::RamOnly,
+            sd_card_present: false,
+            direct_ibc_installed: false,
+            first_boot_usb_notice: false,
+            vehicle_parked: false,
+            speed_kph_x10: 0,
+            interlock_block: Some(InterlockBlockReason::VipTelemetryStale),
+            usb_key: None,
+            op_state: LifecycleOpState::Idle,
+        }
+    }
+
     /// True when vehicle is moving or not parked (silences passive USB Key prompts & gates actions).
     pub const fn is_moving_or_unparked(&self) -> bool {
         !self.vehicle_parked || self.speed_kph_x10 > 0

@@ -530,9 +530,19 @@ impl KodoEngine {
             return Some(InterlockBlockReason::ReverseEngaged);
         }
         if let Some(reason) = self.lifecycle.interlock_block {
-            // BackupUnverified specifically blocks Uninstall (driver can still update via USB Key).
-            if reason != InterlockBlockReason::BackupUnverified || op == LifecycleOpKind::Uninstall
-            {
+            let applies = match reason {
+                // BackupUnverified blocks Uninstall unconditionally and RebootToStock on Direct-IBC
+                // (never blocks USB Update recovery!).
+                InterlockBlockReason::BackupUnverified => {
+                    op == LifecycleOpKind::Uninstall
+                        || (op == LifecycleOpKind::RebootToStock
+                            && self.lifecycle.direct_ibc_installed)
+                }
+                // LowBattery blocks flash-writing ops (Uninstall / USB Update); one-shot reboot allowed.
+                InterlockBlockReason::LowBattery => op != LifecycleOpKind::RebootToStock,
+                _ => true,
+            };
+            if applies {
                 return Some(reason);
             }
         }
@@ -547,9 +557,12 @@ impl KodoEngine {
     }
 
     /// Returns the right-aligned disabled badge (`"Park Required"`, `"Low Battery"`, `"Backup Missing"`,
-    /// `"Ignition Required"`) for capability-gated `Settings -> System` action rows when blocked (#55).
+    /// `"Ignition Required"`, `"Busy"`) for safety-gated `Settings -> System` action rows when blocked (#55).
     pub fn setting_row_disabled_badge(&self, id: SettingRowId) -> Option<&'static str> {
         match id {
+            SettingRowId::SystemRebootStock => self
+                .effective_interlock_block(LifecycleOpKind::RebootToStock)
+                .map(InterlockBlockReason::row_badge),
             SettingRowId::SystemUninstall => self
                 .effective_interlock_block(LifecycleOpKind::Uninstall)
                 .map(InterlockBlockReason::row_badge),
@@ -629,6 +642,16 @@ impl KodoEngine {
                 self.confirm = None;
                 if self.screen != Screen::Reverse {
                     self.set_status_notice_for(reason.notice_text(LifecycleOpKind::UsbUpdate), 3.0);
+                }
+            } else if self.confirm == Some(ConfirmKind::RebootToStock)
+                && let Some(reason) = self.effective_interlock_block(LifecycleOpKind::RebootToStock)
+            {
+                self.confirm = None;
+                if self.screen != Screen::Reverse {
+                    self.set_status_notice_for(
+                        reason.notice_text(LifecycleOpKind::RebootToStock),
+                        3.0,
+                    );
                 }
             }
         }
@@ -772,7 +795,18 @@ impl KodoEngine {
             }
             ConfirmKind::RebootToStock => {
                 if accepted {
-                    self.push_action(KodoAction::RequestRebootToStock);
+                    if let Some(reason) =
+                        self.effective_interlock_block(LifecycleOpKind::RebootToStock)
+                    {
+                        self.set_status_notice_for(
+                            reason.notice_text(LifecycleOpKind::RebootToStock),
+                            3.0,
+                        );
+                    } else {
+                        // Track 3 drives Step-3 `InProgress { RebootToStock }` authoritatively when
+                        // executing `kexec-stock`, keeping bench/sim (no CMUBOOT) non-wedged.
+                        self.push_action(KodoAction::RequestRebootToStock);
+                    }
                 }
             }
             ConfirmKind::ClearPairings => {
