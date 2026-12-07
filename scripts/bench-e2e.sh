@@ -4,7 +4,7 @@
 # Verifies a live Mazda Connect Gen-1 bench CMU running Greenlight OS (<CMU_IP>:2323):
 #   1. Kernel, Process Hygiene & Persistence Health (Linux 7.3.7, imx-drm KMS, VIP SPI ACKs,
 #      0 panics, 0 zombie processes, 0 crash-looping services, RESTORE_OK for active vaults)
-#   2. Wi-Fi & Radio Discipline (OFDM basic_rate_set=0x248, beacon_int=40, sleep_auth=0, bt_coex_state=1 idle iAP2 ACL)
+#   2. Wi-Fi & Radio Discipline (OFDM basic_rate_set=0x248, beacon_int=20, sleep_auth=0, bt_coex_state=1 idle iAP2 ACL)
 #   3. Monotonic BOOT_STAGE Waterfall (exec -> first_frame <= 300 ms, wifi_up -> mdns -> first_idr)
 #   4. Transition & Layered UI Verification (CarPlay -> Home -> Settings tabs -> Reverse -> CarPlay)
 #      with physical USB webcam frames saved to $GREENLIGHT_E2E_OUT_DIR (default: ./dist/e2e-latest)
@@ -190,7 +190,7 @@ gate(
 gate("zero_uart1_rx_flood", rx_flood_delta == 0, f"rx_flood_delta={rx_flood_delta}")
 gate("imx_drm_ready", drm_ready >= 1, f"drm_ready={drm_ready}")
 gate("vip_spi_alive", "nacks=0" in vip_last and "hello=true" in vip_last, vip_last or "missing")
-gate("wifi_ofdm_beacon", "basic_rate_set = 0x248" in vifs and "beacon_int = 40" in vifs, vifs)
+gate("wifi_ofdm_beacon", "basic_rate_set = 0x248" in vifs and "beacon_int = 20" in vifs, vifs)
 gate("wlcore_cam_mode", sleep_auth == "0", f"sleep_auth={sleep_auth}")
 gate("bt_coex_idle_iap2_acl", bt_coex in ("0", "1"), f"bt_coex_state={bt_coex}")
 

@@ -1177,20 +1177,28 @@ fn cmu_production_swc_button_map_replays_real_car_drive3_frames() {
 }
 
 #[test]
-fn last_mode_status_0x0242_decodes_and_latches_boot_entertainment_mute() {
+fn last_mode_status_0x0242_decodes_and_encodes_0x0240_set_last_mode() {
     let req = crate::tuner::encode_get_last_mode_cmd();
     assert_eq!(req.msg_id, crate::tuner::MSG_AM_GET_LAST_MODE);
     assert_eq!(req.payload, vec![0xff]);
+
+    let set_lm = crate::tuner::encode_set_last_mode_cmd(
+        crate::tuner::LAST_MODE_SRC_CARPLAY,
+        crate::tuner::AUDIO_SRC_FM,
+        crate::tuner::AUDIO_SRC_FM,
+    );
+    assert_eq!(set_lm.msg_id, crate::tuner::MSG_AM_SET_LAST_MODE);
+    assert_eq!(set_lm.payload, vec![0x23, 0x03, 0x03]);
 
     // Truncated <8B frames fail closed.
     assert!(decode_last_mode_status(&[0x02, 0x03, 0x03]).is_none());
 
     // Exact 8-byte 0x0242 payload verified in libjcimod_am.so @ 0xb15c:
-    // [ent_mute=0x02(muted), active=0x03(FM), prev=0x03(FM), broadcast=0x03(FM), cur=0x00(NONE), cd=0, cd_type=0, aux=0]
+    // [ent_mute=0x02(muted), active=0x03(FM), prev=0x03(FM), broadcast=0x03(FM), cur=0x03(FM), cd=0, cd_type=0, aux=0]
     let mut st = VipLinkState::new();
     let lm_frame = VipMessage {
         msg_id: MSG_LAST_MODE_STATUS,
-        payload: vec![0x02, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00],
+        payload: vec![0x02, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00],
     }
     .encode();
     let _ = st.on_rx_frame(&lm_frame, false);
@@ -1199,27 +1207,20 @@ fn last_mode_status_0x0242_decodes_and_latches_boot_entertainment_mute() {
     assert_eq!(decoded.entertainment_mute_raw, 0x02);
     assert_eq!(decoded.entertainment_muted(), Some(true));
     assert_eq!(decoded.last_active_src, 0x03);
+    assert_eq!(decoded.last_prev_src, 0x03);
     assert_eq!(decoded.last_broadcast_src, 0x03);
-    assert_eq!(decoded.current_src, 0x00);
-    assert_eq!(st.boot_entertainment_muted(), Some(true));
+    assert_eq!(decoded.current_src, 0x03);
 
-    // Subsequent runtime 0x01aa [0x01] (unmuted) updates live mute state but MUST preserve
-    // latched boot_entertainment_muted == Some(true) so ACC-OFF shutdown restores SoftMute!
-    let unmute_frame = VipMessage {
-        msg_id: MSG_ENTERTAINMENT_MUTE_STATUS,
-        payload: vec![0x01],
-    }
-    .encode();
-    let _ = st.on_rx_frame(&unmute_frame, false);
-    assert_eq!(st.boot_entertainment_muted(), Some(true));
-
-    // Fresh boot reporting 0x0242 byte[0]=0x01 (unmuted) latches Some(false).
-    let mut st_unmuted = VipLinkState::new();
-    let lm_unmuted = VipMessage {
+    // Unmuted CARPLAY LastModeStatus matches live Stock 74.00.324A push-to-start readback.
+    let mut st_cp = VipLinkState::new();
+    let lm_cp = VipMessage {
         msg_id: MSG_LAST_MODE_STATUS,
-        payload: vec![0x01, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00],
+        payload: vec![0x01, 0x23, 0x03, 0x03, 0x10, 0x00, 0x00, 0x00],
     }
     .encode();
-    let _ = st_unmuted.on_rx_frame(&lm_unmuted, false);
-    assert_eq!(st_unmuted.boot_entertainment_muted(), Some(false));
+    let _ = st_cp.on_rx_frame(&lm_cp, false);
+    let dec_cp = st_cp.last_mode_status().expect("0x0242 CARPLAY decoded");
+    assert_eq!(dec_cp.entertainment_muted(), Some(false));
+    assert_eq!(dec_cp.last_active_src, crate::tuner::LAST_MODE_SRC_CARPLAY);
+    assert_eq!(dec_cp.current_src, crate::tuner::AUDIO_SRC_CMUMEDIA);
 }

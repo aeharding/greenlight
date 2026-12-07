@@ -63,6 +63,9 @@ pub const MSG_RADIO_TEXT_REQ: u16 = 0x01bb;
 pub const MSG_RADIO_HD_SIS_REQ: u16 = 0x01bd;
 /// Verified TX (`libjcimod_radio.so::vbs_radio_getTauStatus @ 0x14b18`): Poll TAU connection status (len 2: `[0x95, 0x01]` -> triggers `0x0195`).
 pub const MSG_RADIO_TAU_STATUS_POLL: u16 = 0x01d5;
+/// Verified TX (`libjcimod_am.so::VBS_AM_SetLastMode_svc @ 0x711c`): Persist VIP NVRAM LastMode
+/// (len 3: `[active_src, prev_src, broadcast_src]`, indices from `VBS_AM_GetLastModeSourceIndex @ 0x3e3c`).
+pub const MSG_AM_SET_LAST_MODE: u16 = 0x0240;
 /// Verified TX (`libjcimod_am.so::VBS_AM_GetLastMode_svc @ 0x5704`): Read-only query of VIP NVRAM
 /// `LastModeStatus` (len 1: `[0xFF]` -> triggers RX `0x0242`).
 pub const MSG_AM_GET_LAST_MODE: u16 = 0x0241;
@@ -104,6 +107,13 @@ pub const AUDIO_SRC_CMUMEDIA: u8 = 0x10;
 pub const AUDIO_SRC_BTHF: u8 = 0x13;
 pub const AUDIO_SRC_NAVI: u8 = 0x14;
 pub const AUDIO_SRC_XM: u8 = 0x17;
+
+// Verified `0x0240` / `0x0242` LastMode source indices (`libjcimod_am.so::VBS_AM_GetLastModeSourceIndex @ 0x3e3c..0x42ac`)
+/// Stock Mazda 74.00.324A `VBS_AM_LAST_MODE_SRC_CARPLAY` (`0x4158`; read back as `"CARPLAY"` @ `0x85e4`).
+/// Persisting `0x23` in VIP NVRAM prevents TAU from auto-resuming FM static on next push-to-start.
+pub const LAST_MODE_SRC_CARPLAY: u8 = 0x23;
+/// Stock Mazda 74.00.324A `VBS_AM_LAST_MODE_SRC_CARPLAY_NOAUDIO` (`0x4224`; read back as `"NONE"` @ `0x8674`).
+pub const LAST_MODE_SRC_CARPLAY_NOAUDIO: u8 = 0x25;
 
 // Verified RX MsgIDs (TAU/AMP -> Private CAN -> VIP SPI -> CMU)
 // All use packed LSB-first PID bitmasks (`libjcimod_can.so::MODCAN_GetDataOnePIDMask @ 0x9c88`,
@@ -411,6 +421,15 @@ pub fn encode_get_last_mode_cmd() -> VipMessage {
     VipMessage {
         msg_id: MSG_AM_GET_LAST_MODE,
         payload: vec![0xff],
+    }
+}
+
+/// Encode a verified Mazda v74 `VBS_AM_SetLastMode` command (`MSG_AM_SET_LAST_MODE = 0x0240`,
+/// len 3: `[active_src, prev_src, broadcast_src]`, `libjcimod_am.so::VBS_AM_SetLastMode_svc @ 0x711c`).
+pub fn encode_set_last_mode_cmd(active_src: u8, prev_src: u8, broadcast_src: u8) -> VipMessage {
+    VipMessage {
+        msg_id: MSG_AM_SET_LAST_MODE,
+        payload: vec![active_src, prev_src, broadcast_src],
     }
 }
 

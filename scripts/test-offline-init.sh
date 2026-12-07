@@ -2209,6 +2209,42 @@ else
     fail "Drive #7: greenlight-v4l2-cam missing monotonic cam_log() or adv7182_in_lock resync"
 fi
 
+# ---------------------------------------------------------------------------
+# 19. Drive #8: Patch 0014 wlcore AP CAM + hostapd B20/UAPSD1/NOIW Tuning
+# ---------------------------------------------------------------------------
+echo "[19/19] Drive #8 Patch 0014 wlcore AP CAM & hostapd B20/UAPSD1/NOIW"
+
+P0014="${REPO_DIR}/board/mazda-gen1/patches/0014-wlcore-ap-sleep-auth-cam.patch"
+if [ -f "$P0014" ] \
+    && grep -Fq 'wl1271_acx_sleep_auth(wl, WL1271_PSM_CAM);' "$P0014" \
+    && grep -Fq '0014-wlcore-ap-sleep-auth-cam.patch' "${REPO_DIR}/scripts/build-cmu-image.sh" \
+    && grep -Fq 'PATCH_GATE_VIOLATION: 0014' "${REPO_DIR}/scripts/build-cmu-image.sh"; then
+    pass "Drive #8: Patch 0014 forces AP WL1271_PSM_CAM (sleep_auth=0) & wired into build-cmu-image.sh fail-closed gate"
+else
+    fail "Drive #8: Patch 0014 or build-cmu-image.sh fail-closed gate missing!"
+fi
+
+if grep -Fq 'beacon_int=20' "${INIT_DIR}/init" \
+    && grep -Fq 'uapsd_advertisement_enabled=1' "${INIT_DIR}/init" \
+    && grep -Fq 'wmm_enabled=1' "${INIT_DIR}/init" \
+    && grep -Fq 'ieee80211n=1' "${INIT_DIR}/init" \
+    && grep -Fq 'dtim_period=1' "${INIT_DIR}/init" \
+    && grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
+    && ! grep -Fq 'interworking=' "${INIT_DIR}/init" \
+    && ! grep -Fq 'venue_group=' "${INIT_DIR}/init" \
+    && ! grep -Fq 'venue_type=' "${INIT_DIR}/init"; then
+    pass "Drive #8: /init hostapd template uses B20+UAPSD1+NOIW while keeping WMM, 802.11n, DTIM=1 & quiet-channel auto-select"
+else
+    fail "Drive #8: /init hostapd template missing B20/UAPSD1/NOIW settings or retains stale Interworking/venue keys!"
+fi
+
+if grep -Fq 'beacon_int = 20' "${REPO_DIR}/scripts/bench-e2e.sh" \
+    && ! grep -Fq 'beacon_int = 40' "${REPO_DIR}/scripts/bench-e2e.sh"; then
+    pass "Drive #8: bench-e2e.sh wifi_ofdm_beacon gate updated to beacon_int = 20"
+else
+    fail "Drive #8: bench-e2e.sh still expects stale beacon_int = 40!"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

@@ -744,8 +744,6 @@ pub struct VipLinkState {
     last_amp_muted: bool,
     last_amp_status_1: Option<AmpStatus1>,
     last_mode_status: Option<LastModeStatus>,
-    boot_entertainment_muted: Option<bool>,
-    pub tau_cmumedia_routed: bool,
     pressed_buttons: Vec<CarKey>,
 }
 
@@ -793,8 +791,6 @@ impl VipLinkState {
             last_amp_muted: false,
             last_amp_status_1: None,
             last_mode_status: None,
-            boot_entertainment_muted: None,
-            tau_cmumedia_routed: false,
             pressed_buttons: Vec::with_capacity(4),
         }
     }
@@ -807,12 +803,6 @@ impl VipLinkState {
     /// Last decoded `0x0242` (`LastModeStatus`) frame returned by VIP NVRAM.
     pub fn last_mode_status(&self) -> Option<LastModeStatus> {
         self.last_mode_status
-    }
-
-    /// First observed boot EntertainmentMute state (`Some(true)` = muted, `Some(false)` = unmuted)
-    /// latched from the first `0x0242` or `0x01aa` frame before subsequent runtime unmute changes.
-    pub fn boot_entertainment_muted(&self) -> Option<bool> {
-        self.boot_entertainment_muted
     }
 
     /// True if either VehicleBus Reverse indicator (`0x00c0[3]` or `0x0118[1]`) is currently active.
@@ -1221,7 +1211,6 @@ impl VipLinkState {
             }
             MSG_ENTERTAINMENT_MUTE_STATUS => {
                 if let Some(muted) = decode_entertainment_mute_status(&msg.payload) {
-                    self.boot_entertainment_muted.get_or_insert(muted);
                     self.last_amp_sw_mute = muted;
                     self.last_amp_muted = muted || self.last_amp_sys_mute;
                     events.push(CarEvent::Audio(AudioEvent::VolumeChanged {
@@ -1234,9 +1223,6 @@ impl VipLinkState {
             MSG_LAST_MODE_STATUS => {
                 if let Some(st) = decode_last_mode_status(&msg.payload) {
                     self.last_mode_status = Some(st);
-                    if let Some(muted) = st.entertainment_muted() {
-                        self.boot_entertainment_muted.get_or_insert(muted);
-                    }
                 }
             }
             MSG_AMP_STATUS_1 => {
