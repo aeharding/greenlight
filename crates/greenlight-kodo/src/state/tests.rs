@@ -3975,6 +3975,45 @@ fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
             index: 0,
             name: StackStr::from_str_trunc("Alex's iPhone"),
         }));
+    // Same-frame CarPlayConnected(false) echo from daemon MUST NOT reset standby_wait_elapsed_s
+    // and flash "Connecting…" on Home Stop 0 right after explicit Disconnect!
+    eng.handle_input(KodoInput::CarPlayConnected(false), t + 0.405);
+    assert_eq!(
+        eng.frame().carplay_status,
+        CarPlayLinkStatus::WaitingForPhone,
+        "explicit Disconnect + same-frame CarPlayConnected(false) must settle calmly to WaitingForPhone/Paired"
+    );
+
+    // Async paired-device list reorder while an inline phone row is expanded MUST keep BOTH
+    // expanded_phone_idx AND set_row_idx aligned with the moved phone row!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.41);
+    assert_eq!(eng.frame().expanded_phone_idx, Some(0));
+    assert_eq!(eng.frame().set_row_idx, CARPLAY_PAIRED_START);
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new_with_projection(
+            "Sarah's Pixel 9",
+            PhoneProjectionKind::AndroidAuto,
+            false,
+            false,
+        ),
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+    ]);
+    assert_eq!(eng.frame().expanded_phone_idx, Some(1));
+    assert_eq!(eng.frame().set_row_idx, CARPLAY_PAIRED_START + 1);
+    // Reorder back to original order before continuing Forget check
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+        PairedDeviceUi::new_with_projection(
+            "Sarah's Pixel 9",
+            PhoneProjectionKind::AndroidAuto,
+            false,
+            false,
+        ),
+    ]);
+    assert_eq!(eng.frame().expanded_phone_idx, Some(0));
+    assert_eq!(eng.frame().set_row_idx, CARPLAY_PAIRED_START);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.415);
+    assert_eq!(eng.frame().expanded_phone_idx, None);
 
     // Expand Phone 0 again -> Rotate to Right (1 = Forget) -> Instant 1-push Forget (ZERO modal!)
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.42);

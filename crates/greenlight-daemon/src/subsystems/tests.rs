@@ -2286,6 +2286,7 @@ fn drive8_forget_and_clear_pairings_emit_disconnect_session_and_prevent_discover
     pairing.on_carplay_session_state(true, Some("Alex's iPhone"), 1_100, &mut engine, 1.1);
     while subsys.pop_continuity_cmd().is_some() {}
     while subsys.pop_directive().is_some() {}
+    while subsys.pop_directive().is_some() {}
 
     // Forget the active phone -> returns MAC + was_active_or_last=true -> emits DisconnectSession!
     let outcome = pairing
@@ -2394,6 +2395,7 @@ fn drive8_zero_crud_disconnect_one_step_switch_and_pairing_handoff_preserve_bond
     );
     pairing.on_carplay_session_state(true, Some("Alex's iPhone"), 1_100, &mut engine, 1.1);
     while subsys.pop_continuity_cmd().is_some() {}
+    while subsys.pop_directive().is_some() {}
 
     // 1. Non-destructive Disconnect from Settings -> Phones inline bar:
     //    emits DisconnectSession { clear_bt_last: false, bt_mac } and preserves BOTH paired bonds!
@@ -2439,6 +2441,7 @@ fn drive8_zero_crud_disconnect_one_step_switch_and_pairing_handoff_preserve_bond
     );
     pairing.on_carplay_session_state(true, Some("Alex's iPhone"), 2_000, &mut engine, 2.0);
     while subsys.pop_continuity_cmd().is_some() {}
+    while subsys.pop_directive().is_some() {}
 
     let switch_prev = pairing
         .connect_device(1, &mut engine)
@@ -2452,6 +2455,37 @@ fn drive8_zero_crud_disconnect_one_step_switch_and_pairing_handoff_preserve_bond
         2_100,
         &mut engine,
         2.1,
+    );
+    // Drain same-frame DaemonDirective::CarPlaySessionUpdated { connected: false } into
+    // PairingController (exact supervisor.rs::flush_actions_and_outputs order) and verify
+    // target Phone 1 preserves `connecting == true` (P1-1 regression check!).
+    let mut saw_disconnect_dir = false;
+    while let Some(dir) = subsys.pop_directive() {
+        if let DaemonDirective::CarPlaySessionUpdated {
+            connected,
+            device_name,
+        } = dir
+        {
+            if !connected {
+                saw_disconnect_dir = true;
+            }
+            pairing.on_carplay_session_state(
+                connected,
+                device_name.as_deref(),
+                2_100,
+                &mut engine,
+                2.1,
+            );
+        }
+    }
+    assert!(saw_disconnect_dir);
+    assert!(
+        !engine.paired_devices()[0].connected && !engine.paired_devices()[0].connecting,
+        "previous Phone 0 must be cleanly disconnected after 1-step switch"
+    );
+    assert!(
+        engine.paired_devices()[1].connecting,
+        "target Phone 1 MUST retain connecting=true across same-frame DisconnectSession teardown!"
     );
     assert_eq!(
         subsys.pop_continuity_cmd(),

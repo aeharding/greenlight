@@ -974,6 +974,7 @@ impl<B: BluetoothBackend> PairingController<B> {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
+        let was_live = self.carplay_live;
         self.carplay_live = connected;
         if connected {
             self.fault_reason = None;
@@ -999,9 +1000,14 @@ impl<B: BluetoothBackend> PairingController<B> {
                 }
             }
         } else {
+            // Always clear `connected` on session drop, but preserve an in-flight target phone's
+            // `connecting = true` set by a 1-step switch (`connect_device` already cleared the old
+            // phone and set `self.carplay_live = false` before `DisconnectSession` echoed back!).
             for d in &mut self.paired_devices {
                 d.connected = false;
-                d.connecting = false;
+                if was_live {
+                    d.connecting = false;
+                }
             }
         }
         self.sync_devices_to_kodo(engine);

@@ -476,6 +476,7 @@ impl KodoEngine {
         if self.standby_row_idx > max_dev_idx {
             self.standby_row_idx = max_dev_idx;
         }
+        let mut expanded_reordered_idx = None;
         if let Some(exp_idx) = self.expanded_phone_idx {
             let still_matches = self
                 .paired_devices
@@ -488,12 +489,22 @@ impl KodoEngine {
                     .position(|d| d.name == self.expanded_phone_name)
                 {
                     self.expanded_phone_idx = Some(new_idx);
+                    expanded_reordered_idx = Some(new_idx);
                 } else {
                     self.collapse_expanded_phone(false);
                 }
             }
         }
         self.rebuild_carplay_settings_rows();
+        if let Some(new_idx) = expanded_reordered_idx
+            && self
+                .settings_cats()
+                .get(self.set_cat_idx)
+                .is_some_and(|c| c.id == SettingCategoryId::CarPlay)
+        {
+            self.set_row_idx = CARPLAY_PAIRED_START + new_idx;
+            self.sync_settings_scroll(false);
+        }
         self.sync_frame_immediate();
     }
 
@@ -2538,6 +2549,7 @@ impl KodoEngine {
     }
 
     fn handle_carplay_connected(&mut self, connected: bool) {
+        let was_live = self.carplay_live;
         self.carplay_live = connected;
         if !self.live_mode {
             self.carplay_video_ready = connected;
@@ -2578,7 +2590,13 @@ impl KodoEngine {
                 self.cp_wave = -0.18;
             }
         } else {
-            self.standby_wait_elapsed_s = 0.0;
+            // Only reset standby reconnect hint timer on a real live -> disconnected drop;
+            // explicit `disconnect_paired_device()` already set `carplay_live = false` and
+            // settled `standby_wait_elapsed_s` so Home Stop 0 shows calm "Paired" without
+            // flashing "Connecting…" when same-frame `CarPlayConnected(false)` arrives!
+            if was_live {
+                self.standby_wait_elapsed_s = 0.0;
+            }
             if self.screen == Screen::CarPlay {
                 self.go_screen_silent(Screen::Home);
             } else if self.screen == Screen::Reverse && self.prev_screen == Screen::CarPlay {
