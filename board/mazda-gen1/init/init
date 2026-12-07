@@ -473,17 +473,17 @@ HEOF
 # 5. Background Storage, Persistent Data, Secondary Sysroot, Camera, Settle & Opt-In Bench
 (
     # 5a. Discover removable SD/USB partitions (50 ms poll, max 5 s)
-    #     Also check headless USB escape hatch as soon as any FAT32 USB key enumerates
-    #     when /lib/stock/ffx00-stock.bin is present, without cutting short SD discovery
-    #     for ordinary USB music sticks!
+    #     Incrementally check newly-enumerated FAT32 USB drives across all ports using a
+    #     dedicated /tmp/usb-escape mountpoint and seen-device cache (never colliding with
+    #     /mnt/usb or cutting short SD discovery for normal USB music sticks).
     sd_ready=0
-    usb_escape_checked=0
+    usb_escape_seen=/tmp/usb-escape.seen
+    : > "$usb_escape_seen" 2>/dev/null || true
     i=0
     while [ "$i" -lt 100 ]; do
         discover_storage_partitions /dev
-        if [ "$usb_escape_checked" -eq 0 ] && [ -n "$GL_USB_MEDIA_DEV" ] && [ -f /lib/stock/ffx00-stock.bin ]; then
-            usb_escape_checked=1
-            scan_usb_boot_stock_escape /dev /mnt/usb /lib/stock/ffx00-stock.bin /bin/greenlight-boot || true
+        if [ -f /lib/stock/ffx00-stock.bin ] && [ ! -L /lib/stock/ffx00-stock.bin ]; then
+            scan_usb_boot_stock_escape /dev /tmp/usb-escape /lib/stock/ffx00-stock.bin /bin/greenlight-boot "$usb_escape_seen" || true
         fi
         if [ -n "$GL_DATA_DEV" ] || [ -n "$GL_SYS_A_DEV" ] || [ -n "$GL_SYS_B_DEV" ] || [ -n "$GL_BOOT_DEV" ]; then
             sd_ready=1
@@ -495,8 +495,17 @@ HEOF
 
     if [ "$sd_ready" -eq 1 ]; then
         echo "SD_DISCOVERED: boot=${GL_BOOT_DEV:-none} sys_a=${GL_SYS_A_DEV:-none} sys_b=${GL_SYS_B_DEV:-none} data=${GL_DATA_DEV:-none} usb_media=${GL_USB_MEDIA_DEV:-none}"
-        if [ "$usb_escape_checked" -eq 0 ] && [ -f /lib/stock/ffx00-stock.bin ]; then
-            scan_usb_boot_stock_escape /dev /mnt/usb /lib/stock/ffx00-stock.bin /bin/greenlight-boot || true
+        # If SD enumerated early (e.g. 0.3s) while /lib/stock/ffx00-stock.bin exists, continue
+        # non-blocking background USB escape-hatch scanning (~4s) for slower USB Port 2 drives!
+        if [ -f /lib/stock/ffx00-stock.bin ] && [ ! -L /lib/stock/ffx00-stock.bin ]; then
+            (
+                esc_i=0
+                while [ "$esc_i" -lt 40 ]; do
+                    scan_usb_boot_stock_escape /dev /tmp/usb-escape /lib/stock/ffx00-stock.bin /bin/greenlight-boot "$usb_escape_seen" && exit 0
+                    usleep 100000
+                    esc_i=$((esc_i + 1))
+                done
+            ) &
         fi
     else
         echo "SD_DISCOVERED: none (elapsed 5s, usb_media=${GL_USB_MEDIA_DEV:-none})"

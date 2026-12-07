@@ -34,14 +34,19 @@ while [ "$#" -gt 0 ]; do
             fi
             RESCUE_STOCK_IMG="$2"
             shift 2
-            if [ "$#" -gt 0 ]; then
+            if [ "$#" -gt 0 ] && [ "$1" != "--" ]; then
                 case "$1" in
-                    --*) ;;
-                    [0-9]*)
-                        RESCUE_WINDOW_S="$1"
-                        shift
+                    ""|*[!0-9]*)
+                        echo "supervise: invalid --crash-rescue-stock window_s: $1" >&2
+                        exit 2
                         ;;
                 esac
+                if [ "$1" -le 0 ]; then
+                    echo "supervise: --crash-rescue-stock window_s must be > 0: $1" >&2
+                    exit 2
+                fi
+                RESCUE_WINDOW_S="$1"
+                shift
             fi
             ;;
         --)

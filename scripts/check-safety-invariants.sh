@@ -307,6 +307,8 @@ else
         has_include_base = 0
         usdhc3_boot1_guard = 0
         usdhc3_boot1_deleted = 0
+        usdhc3_no_18v = 0
+        usdhc3_no_18v_deleted = 0
         forbidden_addr_re = "(ecspi@0*2008000|gpmi(-nand)?@0*112000|usdhc@0*2198000|ocotp@0*21bc000)"
       }
       function handle_stmt(s, node, depth,    st) {
@@ -324,6 +326,11 @@ else
           usdhc3_boot1_guard = 0
         } else if (node == "usdhc3" && s == "mazda,boot1-only-rw") {
           usdhc3_boot1_guard = 1
+        } else if (node == "usdhc3" && s ~ /^\/delete-property\/[[:space:]]+no-1-8-v$/) {
+          usdhc3_no_18v_deleted = 1
+          usdhc3_no_18v = 0
+        } else if (node == "usdhc3" && s == "no-1-8-v") {
+          usdhc3_no_18v = 1
         } else if (match(s, /^status[[:space:]]*=[[:space:]]*"[^"]*"$/)) {
           st = s
           sub(/^status[[:space:]]*=[[:space:]]*"/, "", st)
@@ -410,6 +417,8 @@ else
         } else if (last_status["usdhc3"] == "okay") {
           if (usdhc3_boot1_deleted || !usdhc3_boot1_guard) {
             printf "BAD:usdhc3:enabled_without_mazda_boot1_only_rw_guard\n"
+          } else if (usdhc3_no_18v_deleted || !usdhc3_no_18v) {
+            printf "BAD:usdhc3:enabled_without_no_1_8_v_3v3_rail_guard\n"
           } else {
             printf "OK_USDHC3:guarded\n"
           }
@@ -443,13 +452,13 @@ else
         esac
       done <<< "${FB_DTS_REPORT}"
       if [[ ${FB_PERM_OK} -eq 4 && ${FB_USDHC3_OK} -eq 1 ]]; then
-        pass "Opt-in Fast-Boot DTS keeps ecspi1/gpmi/ocotp/gpu_vg disabled and gates &usdhc3 with mazda,boot1-only-rw"
+        pass "Opt-in Fast-Boot DTS keeps ecspi1/gpmi/ocotp/gpu_vg disabled and gates &usdhc3 with mazda,boot1-only-rw + no-1-8-v"
       else
         fail "Opt-in Fast-Boot DTS incomplete verdict (perm=${FB_PERM_OK}/4, usdhc3_guarded=${FB_USDHC3_OK})"
       fi
     fi
 
-    # Audit the 3-layer kernel hard-RO block.c guard patch (0010) + head.S initrd reloc patch (0009)
+    # Audit the 3-layer kernel hard-RO block.c guard + mmc.c kexec CMD0 idle patch (0010) + head.S reloc (0009)
     P_RELOC="${ROOT_DIR}/board/mazda-gen1/patches/0009-arm-compressed-reloc-ibc-initrd-0x1c000000.patch"
     P_HARDRO="${ROOT_DIR}/board/mazda-gen1/patches/0010-mmc-block-mazda-boot1-only-rw.patch"
     if [[ ! -f "${P_HARDRO}" ]]; then
@@ -457,26 +466,29 @@ else
     else
       HARDRO_OK=1
       for pat_spec in \
-        'of_machine_is_compatible\("mazda,cmu-gen1"\)|mazda,cmu-gen1 machine gate' \
-        'of_property_read_bool\(.*"mazda,boot1-only-rw"\)|mazda,boot1-only-rw DT property gate' \
-        'EXT_CSD_PART_CONFIG_ACC_BOOT0 \+ 1|boot1 partition selector' \
-        'MAZDA_BOOT1_MIN_SECTORS|dynamic >= 512 KiB boot1 floor' \
-        'md->read_only = 1;|un-bypassable md->read_only = 1 lock' \
-        '\.set_read_only[[:space:]]*=[[:space:]]*mmc_blk_set_read_only|BLKROSET rejection hook' \
-        'mmc_blk_ioctl_cmd|MMC_IOC_CMD rejection' \
-        'mmc_blk_ioctl_multi_cmd|MMC_IOC_MULTI_CMD rejection' \
-        'skipping RPMB partition|RPMB allocation skip' \
-        'refusing write/erase op|mmc_blk_mq_issue_rq write/discard/erase rejection' \
-        'rq_data_dir\(req\) == WRITE|mmc_blk_rw_rq_prep write rejection' \
-        'mmc_blk_part_switch\(card, md->part_type\)|mmc_blk_shutdown PARTITION_ACCESS=0 restore'; do
+        '^\+.*of_machine_is_compatible\("mazda,cmu-gen1"\)|mazda,cmu-gen1 machine gate' \
+        '^\+.*of_property_read_bool\(.*"mazda,boot1-only-rw"\)|mazda,boot1-only-rw DT property gate' \
+        '^\+.*EXT_CSD_PART_CONFIG_ACC_BOOT0 \+ 1|boot1 partition selector' \
+        '^\+#define MAZDA_BOOT1_MIN_SECTORS|dynamic >= 512 KiB boot1 floor' \
+        '^\+.*md->read_only = 1;|un-bypassable md->read_only = 1 lock' \
+        '^\+.*\.set_read_only[[:space:]]*=[[:space:]]*mmc_blk_set_read_only|BLKROSET rejection hook' \
+        '^\+.*skipping RPMB partition|RPMB allocation skip' \
+        '^\+.*refusing write/erase op|mmc_blk_mq_issue_rq write/discard/erase rejection' \
+        '^\+.*rq_data_dir\(req\) == WRITE|mmc_blk_rw_rq_prep write rejection' \
+        '^\+.*mmc_blk_part_switch\(card, md->part_type\)|mmc_blk_shutdown PARTITION_ACCESS=0 restore' \
+        '^\+#include <linux/kexec\.h>|mmc.c kexec_in_progress header' \
+        '^\+.*kexec_in_progress|mmc_shutdown warm kexec_in_progress gate' \
+        '^\+.*_mmc_flush_cache\(host\)|mmc_shutdown kexec cache flush' \
+        '^\+.*mmc_deselect_cards\(host\)|mmc_shutdown kexec card deselect' \
+        '^\+.*mmc_go_idle\(host\)|mmc_shutdown kexec CMD0 GO_IDLE_STATE'; do
         pat="${pat_spec%%|*}"
         desc="${pat_spec#*|}"
         if ! grep -Eq "${pat}" "${P_HARDRO}"; then
-          fail "Fast-Boot hard-RO patch 0010 missing required guard (${desc}): ${P_HARDRO}"
+          fail "Fast-Boot hard-RO patch 0010 missing required added-line guard (${desc}): ${P_HARDRO}"
           HARDRO_OK=0
         fi
       done
-      # Ensure both MMC_IOC_CMD and MMC_IOC_MULTI_CMD paths return -EPERM in added lines
+      # Ensure power_ro_lock_store, MMC_IOC_CMD, and MMC_IOC_MULTI_CMD paths return -EPERM in added lines
       if [[ "$(grep -cE '^\+.*return -EPERM;' "${P_HARDRO}" || true)" -lt 3 ]]; then
         fail "Fast-Boot hard-RO patch 0010 must return -EPERM in power_ro_lock_store, MMC_IOC_CMD, and MMC_IOC_MULTI_CMD"
         HARDRO_OK=0
@@ -486,7 +498,7 @@ else
         HARDRO_OK=0
       fi
       if [[ ${HARDRO_OK} -eq 1 ]]; then
-        pass "Kernel hard-RO guard patch 0010 verified (mazda,cmu-gen1 + boot1-only-rw, force_ro/BLKROSET/-EROFS, RPMB skip, MMC_IOC_*/-EPERM, rq_prep/mq_issue write reject, shutdown part_switch)"
+        pass "Kernel hard-RO + kexec idle patch 0010 verified (mazda,cmu-gen1 + boot1-only-rw, force_ro/BLKROSET/-EROFS, RPMB skip, MMC_IOC_*/-EPERM, rq_prep/mq_issue write reject, shutdown part_switch + mmc_go_idle)"
       fi
     fi
 
@@ -1856,36 +1868,129 @@ initrd_path = sys.argv[1]
 zimg_path = sys.argv[2] if len(sys.argv) > 2 else ""
 data = open(initrd_path, "rb").read()
 
+HEX_BYTES = set(b"0123456789abcdefABCDEF")
+
+def is_valid_newc_cpio(buf, off=0):
+    if off + 110 > len(buf):
+        return False
+    magic = buf[off:off + 6]
+    if magic not in (b"070701", b"070702"):
+        return False
+    return all(b in HEX_BYTES for b in buf[off + 6:off + 110])
+
+def find_zstd_frame_end(blob, start=0):
+    # RFC 8878 §3.1.1 standard Zstandard frame boundary parser (supports concatenated
+    # [ZSTD initrd] + [0..3 NUL pad] + [raw 070701 Stock CPIO trailer] Split-TOOB blobs!).
+    pos = start
+    n = len(blob)
+    if pos + 5 > n or blob[pos:pos + 4] != b"\x28\xb5\x2f\xfd":
+        return None
+    pos += 4
+    fhd = blob[pos]
+    pos += 1
+    fcs_flag = (fhd >> 6) & 3
+    single_seg = (fhd >> 5) & 1
+    has_checksum = (fhd >> 2) & 1
+    dict_flag = fhd & 3
+    if not single_seg:
+        pos += 1
+    pos += (0, 1, 2, 4)[dict_flag]
+    if fcs_flag == 0:
+        pos += 1 if single_seg else 0
+    else:
+        pos += (0, 2, 4, 8)[fcs_flag]
+    if pos > n:
+        return None
+    while True:
+        if pos + 3 > n:
+            return None
+        bh = blob[pos] | (blob[pos + 1] << 8) | (blob[pos + 2] << 16)
+        pos += 3
+        last_block = bh & 1
+        btype = (bh >> 1) & 3
+        bsize = bh >> 3
+        if btype == 3:
+            return None
+        pos += 1 if btype == 1 else bsize
+        if pos > n:
+            return None
+        if last_block:
+            break
+    if has_checksum:
+        pos += 4
+        if pos > n:
+            return None
+    return pos
+
+trailer_bytes = 0
 if data.startswith(b"\x28\xb5\x2f\xfd"):
     kind = "zstd"
-    p = subprocess.run(["zstd", "-dc"], input=data, capture_output=True, timeout=30)
+    zstd_end = 0
+    while zstd_end < len(data) and data[zstd_end:zstd_end + 4] == b"\x28\xb5\x2f\xfd":
+        nxt = find_zstd_frame_end(data, zstd_end)
+        if nxt is None:
+            print(f"ERR:malformed_zstd_frame_at_{zstd_end}")
+            sys.exit(1)
+        zstd_end = nxt
+    try:
+        p = subprocess.run(["zstd", "-dc"], input=data[:zstd_end], capture_output=True, timeout=30)
+    except FileNotFoundError:
+        print("ERR:zstd_cli_not_installed")
+        sys.exit(1)
     if p.returncode != 0 or not p.stdout:
         print(f"ERR:zstd_decompress_failed_rc={p.returncode}")
         sys.exit(1)
     raw = p.stdout
+    if zstd_end < len(data):
+        # Verify Linux init/initramfs.c 4-byte NUL alignment + trailing uncompressed newc CPIO
+        tail = zstd_end
+        while tail < len(data) and data[tail] == 0:
+            tail += 1
+        if tail < len(data):
+            if (tail & 3) != 0:
+                print(f"ERR:unaligned_cpio_trailer_at_{tail}")
+                sys.exit(2)
+            if not is_valid_newc_cpio(data, tail):
+                print(f"ERR:invalid_trailer_after_zstd_at_{tail}")
+                sys.exit(2)
+            trailer_bytes = len(data) - tail
+            kind = "zstd+raw_cpio"
 elif data.startswith(b"\x1f\x8b\x08"):
     kind = "gzip"
     try:
-        raw = zlib.decompress(data, 16 + zlib.MAX_WBITS)
+        d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        raw = d.decompress(data)
+        if d.unused_data:
+            tail = len(data) - len(d.unused_data)
+            while tail < len(data) and data[tail] == 0:
+                tail += 1
+            if tail < len(data):
+                if (tail & 3) != 0 or not is_valid_newc_cpio(data, tail):
+                    print(f"ERR:invalid_trailer_after_gzip_at_{tail}")
+                    sys.exit(2)
+                trailer_bytes = len(data) - tail
+                kind = "gzip+raw_cpio"
     except Exception as exc:
         print(f"ERR:gzip_decompress_failed:{exc}")
         sys.exit(1)
-elif data.startswith(b"070701") or data.startswith(b"070702"):
+elif is_valid_newc_cpio(data, 0):
     kind = "raw"
     raw = data
 else:
     print("ERR:unrecognized_initrd_magic")
     sys.exit(1)
 
-if not (raw.startswith(b"070701") or raw.startswith(b"070702")):
+if not is_valid_newc_cpio(raw, 0):
     print(f"ERR:initrd_payload_not_newc_cpio(kind={kind})")
     sys.exit(2)
 
 extra = ""
+if trailer_bytes:
+    extra += f",trailer_cpio_bytes={trailer_bytes}"
 if zimg_path and os.path.isfile(zimg_path):
     total = os.path.getsize(zimg_path) + len(data)
     safe_cap = 36472 * 512  # 17.808 MiB safe IBC /dev/ffx00 cap (64-sector tail headroom)
-    extra = f",split_total={total}/{safe_cap}"
+    extra += f",split_total={total}/{safe_cap}"
     if total > safe_cap:
         print(f"ERR:split_toob_exceeds_safe_ibc_cap({total}>{safe_cap})")
         sys.exit(3)

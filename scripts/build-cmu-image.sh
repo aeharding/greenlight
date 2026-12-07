@@ -272,9 +272,37 @@ check_deps() {
   fi
   if [ -n "$GREENLIGHT_OPTION_A2_BIN" ]; then
     if [ -f "$GREENLIGHT_OPTION_A2_BIN" ] && [ ! -L "$GREENLIGHT_OPTION_A2_BIN" ]; then
-      report_ok "option-a2-ffx00: $GREENLIGHT_OPTION_A2_BIN"
+      if python3 - "$GREENLIGHT_OPTION_A2_BIN" << 'A2_ELF_PYEOF'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+    sys.exit(1)
+_, e_machine, _, _, e_phoff, _, _, _, e_phentsize, e_phnum = struct.unpack_from("<HHIIIIIHHH", data, 16)
+if e_machine != 40 or e_phoff == 0 or e_phnum == 0:
+    sys.exit(1)
+for i in range(e_phnum):
+    off = e_phoff + i * e_phentsize
+    if off + 4 > len(data):
+        sys.exit(1)
+    p_type = struct.unpack_from("<I", data, off)[0]
+    if p_type == 3:  # PT_INTERP -> dynamic ELF rejected!
+        sys.exit(2)
+sys.exit(0)
+A2_ELF_PYEOF
+      then
+        report_ok "option-a2-ffx00: $GREENLIGHT_OPTION_A2_BIN (static ARM32 ELF, 0 PT_INTERP)"
+      else
+        report_miss "option-a2-ffx00: $GREENLIGHT_OPTION_A2_BIN must be a static 32-bit ARM musl ELF with zero PT_INTERP!"
+      fi
     else
       report_miss "option-a2-ffx00: $GREENLIGHT_OPTION_A2_BIN (must be an existing regular file)"
+    fi
+  elif [ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ]; then
+    if command -v docker >/dev/null 2>&1 && docker image inspect "$GREENLIGHT_RUST_IMAGE" >/dev/null 2>&1 && \
+       docker run --rm "$GREENLIGHT_RUST_IMAGE" rustup target list --installed 2>/dev/null | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
+      report_ok "option-a2-ffx00: will build static ARMv7 musl from tools/option-a2-ffx00"
+    else
+      report_miss "option-a2-ffx00: --fastboot-emmc-boot1 requires static ARMv7 musl option-a2-ffx00 (pass --option-a2-bin <MUSL_BIN>; $GREENLIGHT_RUST_IMAGE lacks armv7-unknown-linux-musleabihf)"
     fi
   fi
   if [ -n "$GREENLIGHT_CARPLAY_RX_BIN" ]; then
@@ -577,14 +605,12 @@ fi
 if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
   if [ "${GREENLIGHT_OPTION_A2_PREBUILT:-0}" = "1" ]; then
     echo "Using explicitly staged prebuilt /preview/option-a2-ffx00 (skipping source rebuild)"
-  elif [ -f tools/option-a2-ffx00/Cargo.toml ]; then
-    if rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
-      cargo build --release --manifest-path tools/option-a2-ffx00/Cargo.toml --target armv7-unknown-linux-musleabihf
-      cp -f tools/option-a2-ffx00/target/armv7-unknown-linux-musleabihf/release/option-a2-ffx00 /preview/option-a2-ffx00
-    else
-      cargo build --release --manifest-path tools/option-a2-ffx00/Cargo.toml --target armv7-unknown-linux-gnueabihf
-      cp -f tools/option-a2-ffx00/target/armv7-unknown-linux-gnueabihf/release/option-a2-ffx00 /preview/option-a2-ffx00
-    fi
+  elif [ -f tools/option-a2-ffx00/Cargo.toml ] && rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
+    cargo build --locked --release --manifest-path tools/option-a2-ffx00/Cargo.toml --target armv7-unknown-linux-musleabihf
+    cp -f tools/option-a2-ffx00/target/armv7-unknown-linux-musleabihf/release/option-a2-ffx00 /preview/option-a2-ffx00
+  else
+    echo "ERROR: --fastboot-emmc-boot1 requires static ARMv7 musl option-a2-ffx00 (no dynamic glibc fallback! Pass --option-a2-bin <MUSL_BIN> or install armv7-unknown-linux-musleabihf)." >&2
+    exit 1
   fi
 fi
 
@@ -1221,16 +1247,43 @@ if [ -f "$OVL/usr/bin/greenlight-carplay-rx" ]; then
   cp -f "$OVL/usr/bin/greenlight-carplay-rx" "$STAGE/usr/bin/greenlight-carplay-rx"
   chmod 755 "$STAGE/usr/bin/greenlight-carplay-rx"
 fi
-# In Zero-SD Phase 2B Fast-Boot mode (no GL_SYS_A SD partition), embed greenlight-persist & option-a2-ffx00 in type=1 initrd!
+# In Zero-SD Phase 2B Fast-Boot mode (no GL_SYS_A SD partition), embed greenlight-persist & static musl option-a2-ffx00 in type=1 initrd!
 if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
-  if [ -f "$OVL/usr/bin/greenlight-persist" ]; then
-    cp -f "$OVL/usr/bin/greenlight-persist" "$STAGE/usr/bin/greenlight-persist"
-    chmod 755 "$STAGE/usr/bin/greenlight-persist"
+  if [ ! -f "$OVL/usr/bin/greenlight-persist" ]; then
+    echo "ERROR: --fastboot-emmc-boot1 requires /usr/bin/greenlight-persist in type=1 initrd!" >&2
+    exit 1
   fi
-  if [ -f /preview/option-a2-ffx00 ]; then
-    cp -f /preview/option-a2-ffx00 "$STAGE/bin/option-a2-ffx00"
-    chmod 755 "$STAGE/bin/option-a2-ffx00"
+  cp -f "$OVL/usr/bin/greenlight-persist" "$STAGE/usr/bin/greenlight-persist"
+  chmod 755 "$STAGE/usr/bin/greenlight-persist"
+  if [ ! -f /preview/option-a2-ffx00 ] || [ -L /preview/option-a2-ffx00 ]; then
+    echo "ERROR: --fastboot-emmc-boot1 requires static ARMv7 musl /preview/option-a2-ffx00 (pass --option-a2-bin <MUSL_BIN>)!" >&2
+    exit 1
   fi
+  cp -f /preview/option-a2-ffx00 "$STAGE/bin/option-a2-ffx00"
+  chmod 755 "$STAGE/bin/option-a2-ffx00"
+  # Fail-closed static ARM32 ELF gate (matches #53 greenlight-boot validate_flash_helper_elf: 0 PT_INTERP, 0 DT_NEEDED!)
+  python3 - "$STAGE/bin/option-a2-ffx00" << "A2_STAGE_PYEOF"
+import struct, subprocess, sys
+p = sys.argv[1]
+data = open(p, "rb").read()
+if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+    raise SystemExit(f"ERROR: {p} is not a 32-bit little-endian ELF!")
+_, e_machine, _, _, e_phoff, _, _, _, e_phentsize, e_phnum = struct.unpack_from("<HHIIIIIHHH", data, 16)
+if e_machine != 40 or e_phoff == 0 or e_phnum == 0:
+    raise SystemExit(f"ERROR: {p} is not an ARM32 ELF (e_machine={e_machine})!")
+for i in range(e_phnum):
+    off = e_phoff + i * e_phentsize
+    if off + 4 > len(data):
+        raise SystemExit(f"ERROR: truncated program header in {p}")
+    p_type = struct.unpack_from("<I", data, off)[0]
+    if p_type == 3:
+        raise SystemExit(f"ERROR: {p} has PT_INTERP (dynamic glibc ELF rejected for Stock 3.0.35 PID-1 flash-helper!)")
+out = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-d", p], text=True, stderr=subprocess.DEVNULL)
+needed = [line.split("[")[1].split("]")[0] for line in out.splitlines() if "(NEEDED)" in line and "[" in line]
+if needed:
+    raise SystemExit(f"ERROR: {p} has DT_NEEDED entries (must be static musl!): {needed}")
+print(f"Fast-Boot /bin/option-a2-ffx00 static ARM32 ELF gate PASS ({len(data)} B, 0 PT_INTERP, 0 DT_NEEDED)")
+A2_STAGE_PYEOF
 fi
 
 # Required T=0 configs & assets (D-Bus system.conf + bluetooth.conf, ALSA cards, Mazda OEM icons)
@@ -1720,6 +1773,7 @@ grep -Eq "cmp[[:space:]]+r0,[[:space:]]*#0x38000000" arch/arm/boot/compressed/he
 grep -Fq "ll_write_bdaddr_raw" drivers/bluetooth/hci_ll.c || { echo "PATCH_GATE_VIOLATION: 0008 hci_ll.c fast-baud/bdaddr marker missing!" >&2; exit 1; }
 grep -Fq "#0x1C000000" arch/arm/boot/compressed/head.S || { echo "PATCH_GATE_VIOLATION: 0009 head.S 0x1C000000 initrd reloc marker missing!" >&2; exit 1; }
 grep -Fq "mmc_blk_mazda_boot1_only_rw" drivers/mmc/core/block.c || { echo "PATCH_GATE_VIOLATION: 0010 block.c mazda,boot1-only-rw guard missing!" >&2; exit 1; }
+grep -Fq "kexec_in_progress" drivers/mmc/core/mmc.c && grep -Fq "mmc_go_idle(host);" drivers/mmc/core/mmc.c || { echo "PATCH_GATE_VIOLATION: 0010 mmc.c kexec_in_progress CMD0 idle guard missing!" >&2; exit 1; }
 
 # Preserve any existing .config so a failed Kconfig gate never leaves a polluted .config behind.
 # Reset to clean imx_v6_v7_defconfig whenever switching between sd-only and fastboot profiles so

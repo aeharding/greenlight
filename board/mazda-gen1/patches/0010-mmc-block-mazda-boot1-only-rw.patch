@@ -1,5 +1,5 @@
 From: Greenlight OS <greenlight@local>
-Subject: [PATCH] mmc: block: add opt-in mazda,boot1-only-rw kernel hard-RO guard
+Subject: [PATCH] mmc: block/core: add opt-in mazda,boot1-only-rw hard-RO guard & kexec idle shutdown
 
 For opt-in Mazda Connect Gen-1 Phase 2B Fast-Boot builds where internal eMMC
 (usdhc3) is explicitly enabled with DT property `mazda,boot1-only-rw` on a
@@ -20,7 +20,10 @@ protection over factory stock eMMC partitions while exposing only
    on any `md->read_only` partition in both `mmc_blk_mq_issue_rq()` and
    `mmc_blk_rw_rq_prep()`.
 6. Restore `EXT_CSD[179]` `PARTITION_ACCESS = 0` (user area) in
-   `mmc_blk_shutdown()` so `kexec-stock` hands Stock 3.0.35 the user area.
+   `mmc_blk_shutdown()`, and during warm `kexec_in_progress` in
+   `drivers/mmc/core/mmc.c:mmc_shutdown()`, flush cache, deselect, and issue
+   `mmc_go_idle(host)` (CMD0) instead of CMD5 SLEEP / EXT_CSD[34] POWER_OFF_LONG
+   so always-powered eMMC without RST_n re-initializes cleanly in Stock 3.0.35.
 
 Zero effect on default SD-only builds (where `&usdhc3` remains disabled) or
 on any MMC host lacking `mazda,boot1-only-rw`.
@@ -283,3 +286,43 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  }
  
  static int mmc_blk_suspend(struct device *dev)
+--- a/drivers/mmc/core/mmc.c
++++ b/drivers/mmc/core/mmc.c
+@@ -15,6 +15,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/random.h>
+ #include <linux/sysfs.h>
++#include <linux/kexec.h>
+ 
+ #include <linux/mmc/host.h>
+ #include <linux/mmc/card.h>
+@@ -2241,6 +2242,29 @@
+ 		return 0;
+ 
+ 	/*
++	 * On Mazda Connect Gen-1 warm kexec-stock, internal eMMC VCC stays
++	 * powered with no RST_n GPIO. Avoid CMD5 SLEEP / POWER_OFF_LONG (which
++	 * can make eMMC ignore CMD0 on warm re-init in Stock 3.0.35); instead
++	 * flush cache, deselect, and issue CMD0 GO_IDLE_STATE into clean idle
++	 * (1-bit SDR, PARTITION_ACCESS=0).
++	 */
++	if (kexec_in_progress &&
++	    of_machine_is_compatible("mazda,cmu-gen1") &&
++	    mmc_dev(host) && mmc_dev(host)->of_node &&
++	    of_property_read_bool(mmc_dev(host)->of_node, "mazda,boot1-only-rw")) {
++		if (mmc_card_suspended(host->card))
++			err = _mmc_resume(host);
++		mmc_claim_host(host);
++		if (!err)
++			_mmc_flush_cache(host);
++		mmc_deselect_cards(host);
++		mmc_go_idle(host);
++		mmc_card_set_suspended(host->card);
++		mmc_release_host(host);
++		return 0;
++	}
++
++	/*
+ 	 * If the card remains suspended at this point and it was done by using
+ 	 * the sleep-cmd (CMD5), we may need to re-initialize it first, to allow
+ 	 * us to send the preferred poweroff-notification cmd at shutdown.

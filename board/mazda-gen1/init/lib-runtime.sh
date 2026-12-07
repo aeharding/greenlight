@@ -1026,12 +1026,16 @@ check_usb_dir_boot_stock() {
 
 # Scan removable FAT32 /dev/sd* partitions strictly RO (nosuid,nodev,noexec) for headless
 # `boot-stock` / `greenlight-boot-stock` escape hatch and invoke `kexec-stock` if triggered.
-# Usage: scan_usb_boot_stock_escape [dev_dir] [mount_dir] [stock_img] [boot_bin]
+# Uses a dedicated mountpoint (default /tmp/usb-escape, never colliding with /mnt/usb) and
+# optional seen-device cache file so newly-enumerated USB Port 2/3 drives are always checked
+# across the boot window without re-mounting already-checked drives.
+# Usage: scan_usb_boot_stock_escape [dev_dir] [mount_dir] [stock_img] [boot_bin] [seen_file]
 scan_usb_boot_stock_escape() {
     e_dev_dir="${1:-/dev}"
-    e_mnt="${2:-/mnt/usb}"
+    e_mnt="${2:-/tmp/usb-escape}"
     e_stock="${3:-/lib/stock/ffx00-stock.bin}"
     e_boot="${4:-${GL_BOOT_BIN:-/bin/greenlight-boot}}"
+    e_seen="${5:-}"
 
     [ -f "$e_stock" ] && [ ! -L "$e_stock" ] || return 1
     [ -x "$e_boot" ] || return 1
@@ -1043,8 +1047,14 @@ scan_usb_boot_stock_escape() {
         case "$(basename "$e_dev")" in
             sd[a-z]) [ -e "${e_dev}1" ] && continue ;;
         esac
+        if [ -n "$e_seen" ] && [ -f "$e_seen" ] && grep -Fxq "$e_dev" "$e_seen" 2>/dev/null; then
+            continue
+        fi
         read_fat_label "$e_dev" >/dev/null 2>&1 || continue
         if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$e_dev" "$e_mnt" 2>/dev/null; then
+            if [ -n "$e_seen" ]; then
+                printf '%s\n' "$e_dev" >> "$e_seen" 2>/dev/null || true
+            fi
             e_hit=0
             if check_usb_dir_boot_stock "$e_mnt" "$e_stock" "$e_boot" "$e_dev"; then
                 e_hit=1

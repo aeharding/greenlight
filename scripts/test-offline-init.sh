@@ -41,7 +41,7 @@ echo "=== Greenlight OS Offline Runtime & Carrier Hook Verification (#26) ==="
 # ---------------------------------------------------------------------------
 # 1. Syntax & Static Production-Security Audit
 # ---------------------------------------------------------------------------
-echo "[1/11] POSIX sh / bash syntax & static security audit"
+echo "[1/12] POSIX sh / bash syntax & static security audit"
 for f in "${INIT_DIR}/init" "${INIT_DIR}/lib-runtime.sh" "${INIT_DIR}/supervise.sh" \
          "${INIT_DIR}/settle-boot.sh" \
          "${HOOK_DIR}/greenlight-carrier-hook.sh" "${HOOK_DIR}/install-carrier-hook.sh" \
@@ -186,7 +186,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2. parse_cmdline Fail-Closed Production Defaults & Injection Rejection
 # ---------------------------------------------------------------------------
-echo "[2/11] parse_cmdline fail-closed security & slot/tz/ip parsing"
+echo "[2/12] parse_cmdline fail-closed security & slot/tz/ip parsing"
 run_parse() {
     local line="$1"
     local f="${TMP_ROOT}/cmdline"
@@ -220,7 +220,7 @@ assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${TMP_ROOT}/c
 # ---------------------------------------------------------------------------
 # 3. resolve_timezone & read_wifi_psk (including symlink rejection)
 # ---------------------------------------------------------------------------
-echo "[3/11] resolve_timezone & read_wifi_psk validation"
+echo "[3/12] resolve_timezone & read_wifi_psk validation"
 DATA_MOCK="${TMP_ROOT}/data"
 mkdir -p "${DATA_MOCK}/greenlight-data"
 
@@ -262,7 +262,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Bluetooth MAC validation & GL_DATA / BlueZ paired-device extraction
 # ---------------------------------------------------------------------------
-echo "[4/11] validate_bt_mac & find_last_paired_bt_mac"
+echo "[4/12] validate_bt_mac & find_last_paired_bt_mac"
 for bad_mac in "" "00:00:00:00:00:00" "ff:ff:ff:ff:ff:ff" "AA:BB:CC:DD:EE" "AA:BB:CC:DD:EE:GG" "AA:BB:CC:DD:EE:FF;id"; do
     if sh -c ". '${INIT_DIR}/lib-runtime.sh'; validate_bt_mac \"\$1\"" -- "$bad_mac"; then
         fail "validate_bt_mac should reject '$bad_mac'"
@@ -331,7 +331,7 @@ assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac
 # ---------------------------------------------------------------------------
 # 5. Sector-Aligned Partition Discovery & CMUBOOT vs /mnt/usb Deconfliction
 # ---------------------------------------------------------------------------
-echo "[5/11] Sector-aligned ext4/FAT32 partition discovery & CMUBOOT vs /mnt/usb separation"
+echo "[5/12] Sector-aligned ext4/FAT32 partition discovery & CMUBOOT vs /mnt/usb separation"
 python3 - "${TMP_ROOT}" << 'PYEOF'
 import os, struct, sys
 
@@ -447,7 +447,7 @@ fi
 # ---------------------------------------------------------------------------
 # 6. link_sysroot_overlay Non-Destructive RO Linking (including P0-1 recursion isolation!)
 # ---------------------------------------------------------------------------
-echo "[6/11] link_sysroot_overlay non-destructive RO linking & P0-1 recursion isolation"
+echo "[6/12] link_sysroot_overlay non-destructive RO linking & P0-1 recursion isolation"
 SYS_MOCK="${TMP_ROOT}/mnt_sys"
 ROOT_MOCK="${TMP_ROOT}/mock_root"
 mkdir -p "${SYS_MOCK}"/{usr/bin,usr/libexec/bluetooth,usr/share/alsa,usr/share/udhcpc,usr/lib/arm-linux-gnueabihf,lib/arm-linux-gnueabihf,etc/ssl/certs}
@@ -607,7 +607,7 @@ fi
 # ---------------------------------------------------------------------------
 # 7. Real End-to-End settle-boot.sh + Real greenlight-boot Integration
 # ---------------------------------------------------------------------------
-echo "[7/11] Real greenlight-boot settle gating & atomic state reset"
+echo "[7/12] Real greenlight-boot settle gating & atomic state reset"
 BOOT_BIN="${CARGO_TARGET_DIR:-${REPO_DIR}/target}/debug/greenlight-boot"
 if [ ! -x "$BOOT_BIN" ]; then
     cargo build --manifest-path "${REPO_DIR}/Cargo.toml" -p greenlight-boot --quiet
@@ -790,7 +790,7 @@ fi
 # ---------------------------------------------------------------------------
 # 8. supervise.sh Crash-Restart, Log Rotation & Clean SIGTERM
 # ---------------------------------------------------------------------------
-echo "[8/11] supervise.sh crash-restart, bounded log rotation & SIGTERM"
+echo "[8/12] supervise.sh crash-restart, bounded log rotation & SIGTERM"
 SUP_RUN="${TMP_ROOT}/sup-run"
 SUP_LOG="${TMP_ROOT}/sup.log"
 CRASH_COUNT="${TMP_ROOT}/crash-count"
@@ -837,7 +837,7 @@ fi
 # ---------------------------------------------------------------------------
 # 9. Cold-Boot WL1285Q BD_ADDR Programming via Native `greenlight-boot bt-addr` (#47/#50)
 # ---------------------------------------------------------------------------
-echo "[9/11] sync_bt_public_addr native greenlight-boot bt-addr wiring (cold, warm, wlan0-1 fallback)"
+echo "[9/12] sync_bt_public_addr native greenlight-boot bt-addr wiring (cold, warm, wlan0-1 fallback)"
 
 if "$BOOT_BIN" --help 2>&1 | grep -Fq "greenlight-boot bt-addr"; then
     pass "#47/#50: real greenlight-boot supports native bt-addr subcommand"
@@ -894,7 +894,7 @@ fi
 # ---------------------------------------------------------------------------
 # 10. Carrier Hook Reversible Install / Fallback / Factory Uninstall (P1-2 & P1-3)
 # ---------------------------------------------------------------------------
-echo "[10/11] Carrier hook install, Pull-SD-to-Stock, noexec/fmask & byte-identical uninstall"
+echo "[10/12] Carrier hook install, Pull-SD-to-Stock, noexec/fmask & byte-identical uninstall"
 CMU_MOCK="${TMP_ROOT}/stock-cmu"
 mkdir -p "${CMU_MOCK}/jci/scripts"
 printf '#!/bin/sh\necho stock-stage1\nexit 0\n' > "${CMU_MOCK}/jci/scripts/stage_1.sh"
@@ -986,7 +986,7 @@ fi
 # ---------------------------------------------------------------------------
 # 11. Phase 2 Gate 2A Cold Direct-IBC DTS, CONFIG_KEXEC=y & /init Safety Net (#46)
 # ---------------------------------------------------------------------------
-echo "[11/11] Direct-IBC cold DTS/Kconfig, gpio106/DO_WDI safety net, CMUBOOT vault & Mesa shader cache (#46)"
+echo "[11/12] Direct-IBC cold DTS/Kconfig, gpio106/DO_WDI safety net, CMUBOOT vault & Mesa shader cache (#46)"
 DTS_FILE="${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts"
 KFRAG_FILE="${REPO_DIR}/board/mazda-gen1/kernel.fragment"
 
@@ -1105,6 +1105,119 @@ if [ ! -e "${MESA_DST}/mesa_shader_cache/ab/evil-link" ] && [ ! -L "${MESA_DST}/
     pass "#46: hydrate_mesa_shader_cache rejects symlinked cache entry fail-closed"
 else
     fail "#46: hydrate_mesa_shader_cache copied symlinked cache entry"
+fi
+
+# ---------------------------------------------------------------------------
+# 12. Phase 2B Split-TOOB boot1 Restore, Crash-Loop Rescue & USB Escape Hatch (#52)
+# ---------------------------------------------------------------------------
+echo "[12/12] Phase 2B boot1 persistence restore, crash-loop auto-rescue & headless USB escape hatch (#52)"
+
+# 12a: restore_boot1_persistence rejects non-boot1 & symlinked devices fail-closed, accepts valid boot1 image
+B1_MOCK_P="${TMP_ROOT}/mock-boot1-persist"
+B1_MOCK_LOG="${TMP_ROOT}/mock-boot1-persist.args"
+cat > "$B1_MOCK_P" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" > "$B1_MOCK_LOG"
+echo "BOOT1_RESTORE_OK: bytes=524288"
+exit 0
+EOF
+chmod 755 "$B1_MOCK_P"
+
+for bad_b1 in mmcblk0 mmcblk0p1 mmcblk0p2 mmcblk0boot0 mmcblk0rpmb mtd0 ffx00; do
+    : > "${TMP_ROOT}/${bad_b1}"
+    rm -f "$B1_MOCK_LOG"
+    if sh -c ". '${INIT_DIR}/lib-runtime.sh'; restore_boot1_persistence '${TMP_ROOT}/${bad_b1}' '${TMP_ROOT}/b1-shaders' '${TMP_ROOT}/b1-psk' '${TMP_ROOT}/b1-tz' '${B1_MOCK_P}'" >/dev/null 2>&1; then
+        fail "#52: restore_boot1_persistence must reject ${bad_b1}"
+    elif [ ! -e "$B1_MOCK_LOG" ]; then
+        pass "#52: restore_boot1_persistence rejects ${bad_b1} fail-closed"
+    else
+        fail "#52: restore_boot1_persistence invoked persist on forbidden ${bad_b1}"
+    fi
+done
+
+: > "${TMP_ROOT}/mmcblk0boot1.img"
+ln -s "${TMP_ROOT}/mmcblk0boot1.img" "${TMP_ROOT}/mmcblk0boot1.sym"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; restore_boot1_persistence '${TMP_ROOT}/mmcblk0boot1.sym' '${TMP_ROOT}/b1-shaders' '${TMP_ROOT}/b1-psk' '${TMP_ROOT}/b1-tz' '${B1_MOCK_P}'" >/dev/null 2>&1; then
+    fail "#52: restore_boot1_persistence must reject symlinked boot1 target"
+else
+    pass "#52: restore_boot1_persistence rejects symlinked boot1 target fail-closed"
+fi
+
+rm -f "$B1_MOCK_LOG"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; restore_boot1_persistence '${TMP_ROOT}/mmcblk0boot1.img' '${TMP_ROOT}/b1-shaders' '${TMP_ROOT}/b1-psk' '${TMP_ROOT}/b1-tz' '${B1_MOCK_P}'" >/dev/null 2>&1; then
+    assert_eq "$(cat "$B1_MOCK_LOG")" "restore --boot1-image ${TMP_ROOT}/mmcblk0boot1.img --shader-dir ${TMP_ROOT}/b1-shaders --wifi-psk-out ${TMP_ROOT}/b1-psk --timezone-out ${TMP_ROOT}/b1-tz" \
+        "#52: restore_boot1_persistence passes exact locked #54 CLI flags"
+else
+    fail "#52: restore_boot1_persistence failed on valid mmcblk0boot1.img"
+fi
+
+# 12b: supervise.sh --crash-rescue-stock validates numeric window, ignores 2 crashes, triggers on 3rd within 30s, rejects symlinks
+RESCUE_MOCK_BOOT="${TMP_ROOT}/mock-rescue-boot"
+RESCUE_BOOT_LOG="${TMP_ROOT}/mock-rescue-boot.args"
+cat > "$RESCUE_MOCK_BOOT" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" > "$RESCUE_BOOT_LOG"
+exit 0
+EOF
+chmod 755 "$RESCUE_MOCK_BOOT"
+printf 'TOOB' > "${TMP_ROOT}/p2b-ffx00-stock.bin"
+
+if sh "${INIT_DIR}/supervise.sh" greenlightd "${TMP_ROOT}/sup-badwin.log" 65536 --crash-rescue-stock "${TMP_ROOT}/p2b-ffx00-stock.bin" 30s -- /bin/sh -c 'exit 0' >/dev/null 2>&1; then
+    fail "#52: supervise.sh must reject non-numeric crash-rescue window '30s'"
+else
+    pass "#52: supervise.sh rejects non-numeric crash-rescue window '30s' fail-closed"
+fi
+
+rm -f "$RESCUE_BOOT_LOG"
+GL_SUPERVISE_RUN_DIR="${TMP_ROOT}/sup-r2" GL_SUPERVISE_MAX_RESTARTS=2 GL_SUPERVISE_BACKOFF_MAX=0 GL_BOOT_BIN="$RESCUE_MOCK_BOOT" \
+    sh "${INIT_DIR}/supervise.sh" greenlightd "${TMP_ROOT}/sup-r2.log" 65536 --crash-rescue-stock "${TMP_ROOT}/p2b-ffx00-stock.bin" 30 -- /bin/sh -c 'exit 1' >/dev/null 2>&1
+if [ ! -e "$RESCUE_BOOT_LOG" ]; then
+    pass "#52: supervise.sh 2 crashes do NOT prematurely invoke kexec-stock"
+else
+    fail "#52: supervise.sh 2 crashes prematurely invoked kexec-stock"
+fi
+
+rm -f "$RESCUE_BOOT_LOG"
+GL_SUPERVISE_RUN_DIR="${TMP_ROOT}/sup-r3" GL_SUPERVISE_MAX_RESTARTS=3 GL_SUPERVISE_BACKOFF_MAX=0 GL_BOOT_BIN="$RESCUE_MOCK_BOOT" \
+    sh "${INIT_DIR}/supervise.sh" greenlightd "${TMP_ROOT}/sup-r3.log" 65536 --crash-rescue-stock "${TMP_ROOT}/p2b-ffx00-stock.bin" 30 -- /bin/sh -c 'exit 1' >/dev/null 2>&1
+assert_eq "$(cat "$RESCUE_BOOT_LOG" 2>/dev/null || echo none)" "kexec-stock --ffx00-image ${TMP_ROOT}/p2b-ffx00-stock.bin" \
+    "#52: supervise.sh 3 crashes in <=30s invokes exact kexec-stock --ffx00-image rescue"
+
+ln -s "${TMP_ROOT}/p2b-ffx00-stock.bin" "${TMP_ROOT}/p2b-sym-stock.bin"
+rm -f "$RESCUE_BOOT_LOG"
+GL_SUPERVISE_RUN_DIR="${TMP_ROOT}/sup-rsym" GL_SUPERVISE_MAX_RESTARTS=3 GL_SUPERVISE_BACKOFF_MAX=0 GL_BOOT_BIN="$RESCUE_MOCK_BOOT" \
+    sh "${INIT_DIR}/supervise.sh" greenlightd "${TMP_ROOT}/sup-rsym.log" 65536 --crash-rescue-stock "${TMP_ROOT}/p2b-sym-stock.bin" 30 -- /bin/sh -c 'exit 1' >/dev/null 2>&1
+if [ ! -e "$RESCUE_BOOT_LOG" ]; then
+    pass "#52: supervise.sh rejects symlinked stock rescue image fail-closed"
+else
+    fail "#52: supervise.sh invoked kexec-stock on symlinked stock image"
+fi
+
+# 12c: check_usb_dir_boot_stock triggers on regular boot-stock/greenlight-boot-stock, rejects symlinks & absent stock image
+mkdir -p "${TMP_ROOT}/esc-u1" "${TMP_ROOT}/esc-u2" "${TMP_ROOT}/esc-u3"
+: > "${TMP_ROOT}/esc-u1/boot-stock"
+: > "${TMP_ROOT}/esc-u2/greenlight-boot-stock"
+ln -s "${TMP_ROOT}/esc-u1/boot-stock" "${TMP_ROOT}/esc-u3/boot-stock"
+
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; check_usb_dir_boot_stock '${TMP_ROOT}/esc-u1' '${TMP_ROOT}/p2b-ffx00-stock.bin' '${RESCUE_MOCK_BOOT}' /dev/sdb1" >/dev/null 2>&1; then
+    pass "#52: check_usb_dir_boot_stock triggers on regular boot-stock"
+else
+    fail "#52: check_usb_dir_boot_stock missed regular boot-stock"
+fi
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; check_usb_dir_boot_stock '${TMP_ROOT}/esc-u2' '${TMP_ROOT}/p2b-ffx00-stock.bin' '${RESCUE_MOCK_BOOT}' /dev/sdb1" >/dev/null 2>&1; then
+    pass "#52: check_usb_dir_boot_stock triggers on regular greenlight-boot-stock"
+else
+    fail "#52: check_usb_dir_boot_stock missed regular greenlight-boot-stock"
+fi
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; check_usb_dir_boot_stock '${TMP_ROOT}/esc-u3' '${TMP_ROOT}/p2b-ffx00-stock.bin' '${RESCUE_MOCK_BOOT}' /dev/sdb1" >/dev/null 2>&1; then
+    fail "#52: check_usb_dir_boot_stock must reject symlinked boot-stock"
+else
+    pass "#52: check_usb_dir_boot_stock rejects symlinked boot-stock fail-closed"
+fi
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; check_usb_dir_boot_stock '${TMP_ROOT}/esc-u1' '${TMP_ROOT}/nonexistent-stock.bin' '${RESCUE_MOCK_BOOT}' /dev/sdb1" >/dev/null 2>&1; then
+    fail "#52: check_usb_dir_boot_stock must no-op when stock image absent"
+else
+    pass "#52: check_usb_dir_boot_stock no-ops cleanly when stock image absent (SD-only safe)"
 fi
 
 echo ""
