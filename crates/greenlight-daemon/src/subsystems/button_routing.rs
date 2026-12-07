@@ -147,6 +147,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     }
 
     /// Handle physical Mute button (`CarKey::Mute`) via `AudioDspRouter` (Music-only Mute!).
+    ///
+    /// Stock Mazda rule: Mute ALWAYS toggles Music ONLY and shows Music muted/unmuted honestly
+    /// on the HUD without clobbering any active `Navigation` / `Telephony` volume latch!
     pub fn on_mute_toggle(
         &mut self,
         now_ms: u64,
@@ -157,7 +160,22 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         if let Err(e) = self.audio.toggle_music_mute(now_ms) {
             gl_warn!("GREENLIGHT_AUDIO_MUTE_WARN: {e}");
         }
-        self.sync_audio_to_kodo(now_ms, true, engine, now_s);
+        let st = self.audio.state(now_ms);
+        engine.handle_input(
+            KodoInput::ActiveAudioStreamChanged(super::hal_stream_to_kodo(st.active_stream)),
+            now_s,
+        );
+        let media_level =
+            super::mazda_vol_to_kodo(self.audio.stream_volume(HalAudioStream::Media), false);
+        engine.handle_input(
+            KodoInput::AudioVolumeSync {
+                stream: greenlight_kodo::state::AudioStream::Music,
+                level: media_level,
+                muted: st.music_muted,
+                show_overlay: true,
+            },
+            now_s,
+        );
         self.persist_audio_volumes_debounced(now_ms);
     }
 

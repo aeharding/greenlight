@@ -559,17 +559,27 @@ impl KodoEngine {
                 if !self.awake {
                     return;
                 }
-                // Real Mazda rule: Mute ALWAYS mutes/unmutes Music ONLY — never Nav or Phone!
+                // Stock Mazda rule:
+                // 1. Only Music can be muted/unmuted (never Nav or Phone).
+                // 2. Music can be muted/unmuted at ANY point (even while Nav/Phone is latched).
+                // 3. Mute/unmute MUST NOT change `latched_vol_stream`: turning volume right after
+                //    Mute continues modifying the latched Nav/Phone stream without unmuting Music!
                 let was_hidden = self.vol_phase == VolHudPhase::Hidden;
+                let prev_hud_stream = self.current_vol_hud_stream();
                 let prev_muted = self.music_muted || self.vol_music == 0;
                 self.music_muted = !self.music_muted;
                 if self.vol_music > 0 {
                     self.vol_remembered_music = self.vol_music;
+                } else if !self.music_muted && self.vol_remembered_music > 0 {
+                    // If external hardware reported level=0 while muted, unmuting restores the
+                    // remembered listening level instead of staying stuck muted at 0!
+                    self.vol_music = self.vol_remembered_music;
                 }
-                self.latched_vol_stream = Some(AudioStream::Music);
+                let stream_changed = !was_hidden && prev_hud_stream != AudioStream::Music;
+                self.vol_hud_stream = Some(AudioStream::Music);
                 let target_norm = self.current_vol_remembered_norm(AudioStream::Music);
                 let now_muted = self.music_muted || self.vol_music == 0;
-                if was_hidden {
+                if was_hidden || stream_changed {
                     self.springs.vol_norm.snap(target_norm);
                     self.springs.vol_mute_s.snap(if prev_muted { 1.0 } else { 0.0 });
                 }
@@ -708,10 +718,13 @@ impl KodoEngine {
             return;
         }
         let was_hidden = self.vol_phase == VolHudPhase::Hidden;
+        let prev_hud_stream = self.current_vol_hud_stream();
         if self.latched_vol_stream.is_none() || was_hidden {
             self.latched_vol_stream = Some(self.active_audio_stream);
         }
         let s = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
+        let stream_changed = !was_hidden && prev_hud_stream != s;
+        self.vol_hud_stream = Some(s);
         let prev_muted = s == AudioStream::Music && (self.music_muted || self.vol_music == 0);
         let prev_norm = self.current_vol_remembered_norm(s);
         if s == AudioStream::Music && self.music_muted && delta > 0 {
@@ -726,7 +739,7 @@ impl KodoEngine {
         }
         let target_norm = self.current_vol_remembered_norm(s);
         let now_muted = s == AudioStream::Music && (self.music_muted || self.vol_music == 0);
-        if was_hidden {
+        if was_hidden || stream_changed {
             self.springs.vol_norm.snap(prev_norm);
             self.springs.vol_mute_s.snap(if prev_muted { 1.0 } else { 0.0 });
         }

@@ -571,7 +571,8 @@ fn volume_opportunistic_latch_sticky_min4_and_music_only_mute() {
     assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
     assert_eq!(eng.frame().vol_level, 4); // Minimum 4 for Phone!
 
-    // Mute button ALWAYS mutes Music ONLY — NEVER Phone or Nav!
+    // Mute button ALWAYS mutes Music ONLY — NEVER Phone or Nav — and NEVER clobbers an active
+    // Phone/Nav volume latch!
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t + 0.10);
     assert_eq!(eng.frame().vol_stream, AudioStream::Music);
@@ -587,16 +588,89 @@ fn volume_opportunistic_latch_sticky_min4_and_music_only_mute() {
         }]
     );
 
+    // Turning volume right after Mute MUST continue modifying the latched Phone stream (NOT Music)
+    // and MUST NOT unmute Music!
+    eng.handle_input(KodoInput::VolumeDelta(2), t + 0.14);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
+    assert!(!eng.frame().vol_muted);
+    assert_eq!(eng.frame().vol_level, 6); // 4 + 2 on Phone!
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::SetVolume {
+            stream: AudioStream::Phone,
+            level: 6,
+            muted: false,
+        }]
+    );
+
+    // Hardware AudioVolumeSync for a Music mute-only update (e.g. 0x01aa while Phone is latched)
+    // shows Music unmuted/muted honestly on the HUD WITHOUT clobbering the Phone latch!
+    eng.handle_input(
+        KodoInput::AudioVolumeSync {
+            stream: AudioStream::Music,
+            level: 24,
+            muted: false,
+            show_overlay: true,
+        },
+        t + 0.18,
+    );
+    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
+    assert!(!eng.frame().vol_muted);
+    assert_eq!(eng.frame().vol_level, 24);
+    eng.handle_input(
+        KodoInput::AudioVolumeSync {
+            stream: AudioStream::Music,
+            level: 0,
+            muted: true,
+            show_overlay: true,
+        },
+        t + 0.20,
+    );
+    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
+    assert!(eng.frame().vol_muted);
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::VolumeDelta(-2), t + 0.22);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
+    assert!(!eng.frame().vol_muted);
+    assert_eq!(eng.frame().vol_level, 4); // Back to Phone floor 4; Music STILL muted!
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::SetVolume {
+            stream: AudioStream::Phone,
+            level: 4,
+            muted: false,
+        }]
+    );
+
     // After overlay dismisses, Phone stream is STILL unmuted at level 4
-    let t2 = step_frames(&mut eng, 180, 1.0 / 60.0, t + 0.10);
+    let t2 = step_frames(&mut eng, 180, 1.0 / 60.0, t + 0.22);
     assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
     assert!(!eng.frame().vol_muted);
     assert_eq!(eng.frame().vol_level, 4);
     assert!(eng.frame().active_call_secs.is_some());
 
-    // Turning Music volume UP unmutes Music cleanly
-    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), t2);
-    eng.handle_input(KodoInput::VolumeDelta(2), t2 + 0.02);
+    // Pressing Mute from hidden HUD during active Phone call does NOT latch Music either:
+    // turning volume immediately after latches active Phone stream!
+    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t2); // unmutes Music (was muted above)
+    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
+    assert!(!eng.frame().vol_muted);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t2 + 0.02); // re-mutes Music
+    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
+    assert!(eng.frame().vol_muted);
+    eng.handle_input(KodoInput::VolumeDelta(1), t2 + 0.04);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
+    assert_eq!(eng.frame().vol_level, 5);
+
+    let t3 = step_frames(&mut eng, 180, 1.0 / 60.0, t2 + 0.04);
+    // Turning Music volume UP unmutes Music cleanly once back on Music
+    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), t3);
+    eng.handle_input(KodoInput::AudioVolumeSync {
+        stream: AudioStream::Music,
+        level: 24,
+        muted: true,
+        show_overlay: false,
+    }, t3 + 0.01);
+    eng.handle_input(KodoInput::VolumeDelta(2), t3 + 0.02);
     assert_eq!(eng.frame().vol_stream, AudioStream::Music);
     assert!(!eng.frame().vol_muted);
     assert_eq!(eng.frame().vol_level, 26);

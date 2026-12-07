@@ -235,7 +235,7 @@ impl KodoEngine {
             .map(|t| t.pos_s)
             .unwrap_or(0.0);
 
-        let cur_vol_stream = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
+        let cur_vol_stream = self.current_vol_hud_stream();
         let is_muted = cur_vol_stream == AudioStream::Music
             && (self.music_muted || self.vol_music == 0);
         self.frame.vol_phase = self.vol_phase;

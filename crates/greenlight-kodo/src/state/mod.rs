@@ -168,7 +168,12 @@ pub struct KodoEngine {
 
     // Multi-stream volume & Drive #8 Concept #7 Sculpted Right Crescent state
     pub(crate) active_audio_stream: AudioStream,
+    /// Stream targeted by volume knob / touch-drag while the HUD is latched (`Nav`/`Phone`/`Music`).
+    /// Never overwritten by Music-only Mute toggles (stock Mazda rule!).
     pub(crate) latched_vol_stream: Option<AudioStream>,
+    /// Stream currently rendered on the Concept #7 Volume HUD (temporarily shows `Music` muted/unmuted
+    /// on Mute press while leaving `latched_vol_stream` untouched!).
+    pub(crate) vol_hud_stream: Option<AudioStream>,
     pub(crate) vol_music: u8,
     pub(crate) vol_remembered_music: u8,
     pub(crate) vol_nav: u8,
@@ -319,6 +324,7 @@ impl KodoEngine {
             cp_wave: 2.0,
             active_audio_stream: AudioStream::Music,
             latched_vol_stream: None,
+            vol_hud_stream: None,
             vol_music: 24,
             vol_remembered_music: 24,
             vol_nav: 28,
@@ -1119,6 +1125,9 @@ impl KodoEngine {
                 // synthetic min-4 floor: local `AudioDspRouter` already enforces floor 4 for
                 // internal prompts, while external Bose/TAU amps genuinely report low steps `0..6`.
                 let clamped = level.min(40);
+                let prev_music_vol = self.vol_music;
+                let prev_music_muted = self.music_muted;
+                let prev_hud_stream = self.current_vol_hud_stream();
                 let prev_level = if stream == AudioStream::Music
                     && self.music_muted
                     && self.vol_music == 0
@@ -1130,6 +1139,11 @@ impl KodoEngine {
                 let prev_muted =
                     stream == AudioStream::Music && (self.music_muted || self.vol_music == 0);
                 let was_hidden = self.vol_phase == VolHudPhase::Hidden;
+                let is_music_mute_only = stream == AudioStream::Music
+                    && muted != prev_music_muted
+                    && (muted
+                        || clamped == prev_music_vol
+                        || clamped == self.vol_remembered_music);
                 match stream {
                     AudioStream::Music => {
                         self.vol_music = clamped;
@@ -1145,14 +1159,18 @@ impl KodoEngine {
                 let now_muted =
                     stream == AudioStream::Music && (self.music_muted || self.vol_music == 0);
                 if show_overlay {
-                    // Authoritative hardware Bose/daemon stream truth updates the active HUD stream
-                    // immediately (e.g. Media -> Nav on 0x019b bit 7 or Call on bit 5).
-                    let stream_changed =
-                        !was_hidden && self.latched_vol_stream != Some(stream);
-                    self.latched_vol_stream = Some(stream);
+                    // Authoritative hardware Bose/daemon stream truth updates the displayed HUD
+                    // stream immediately, while a Music mute-only update (e.g. hardware 0x01aa
+                    // while Nav/Phone is latched) MUST NOT clobber `latched_vol_stream`!
+                    let stream_changed = !was_hidden && prev_hud_stream != stream;
+                    self.vol_hud_stream = Some(stream);
+                    if !is_music_mute_only {
+                        self.latched_vol_stream = Some(stream);
+                    }
                     if was_hidden || stream_changed {
                         // Ignite right at the live angle (ZERO fake 0 -> N sweep!).
                         let start_norm = if stream_changed
+                            || is_music_mute_only
                             || (clamped as i32 - prev_level as i32).abs() > 3
                         {
                             target_norm
@@ -1174,7 +1192,7 @@ impl KodoEngine {
                     self.wake_vol_hud(dir, now_muted);
                 } else if was_hidden {
                     // Silent sync (e.g., TAU boot initial level): snap springs with ZERO popup!
-                    let cur_stream = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
+                    let cur_stream = self.current_vol_hud_stream();
                     if cur_stream == stream {
                         self.springs.vol_norm.snap(target_norm);
                         self.springs.vol_mute_s.snap(if now_muted { 1.0 } else { 0.0 });
@@ -1752,6 +1770,7 @@ impl KodoEngine {
             VolHudPhase::Hidden => {
                 self.vol_anim_t = 0.0;
                 self.latched_vol_stream = None;
+                self.vol_hud_stream = None;
             }
             VolHudPhase::Entering => {
                 self.vol_anim_t = (self.vol_anim_t + dt / VOL_ENTER_SECS).min(1.0);
@@ -1776,11 +1795,12 @@ impl KodoEngine {
                     self.vol_phase = VolHudPhase::Hidden;
                     self.vol_anim_t = 0.0;
                     self.latched_vol_stream = None;
+                    self.vol_hud_stream = None;
                 }
             }
         }
 
-        let cur_vol_stream = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
+        let cur_vol_stream = self.current_vol_hud_stream();
         let is_cur_muted = cur_vol_stream == AudioStream::Music
             && (self.music_muted || self.vol_music == 0);
         let remembered_norm = self.current_vol_remembered_norm(cur_vol_stream);
@@ -1975,6 +1995,13 @@ impl KodoEngine {
 
     /// Remembered non-muted volume fraction (`0.0..=1.0`) for `stream` (preserves pre-mute Music level
     /// so Concept #7 renders the muted crimson ghost arc and anchors Ignition/Retract at live level).
+    #[inline]
+    pub(crate) fn current_vol_hud_stream(&self) -> AudioStream {
+        self.vol_hud_stream
+            .or(self.latched_vol_stream)
+            .unwrap_or(self.active_audio_stream)
+    }
+
     #[inline]
     pub(crate) fn current_vol_remembered_norm(&self, stream: AudioStream) -> f32 {
         let level = if stream == AudioStream::Music && self.music_muted && self.vol_music == 0 {

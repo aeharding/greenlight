@@ -904,14 +904,20 @@ impl KodoEngine {
     }
 
     fn apply_vol_touch_y(&mut self, y: f32) {
+        let was_hidden = self.vol_phase == VolHudPhase::Hidden;
+        let prev_hud_stream = self.current_vol_hud_stream();
         let s = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
+        let stream_changed = !was_hidden && prev_hud_stream != s;
         self.latched_vol_stream = Some(s);
+        self.vol_hud_stream = Some(s);
         let min_vol: u8 = if s == AudioStream::Music { 0 } else { 4 };
         // Concept #7 sculpted right crescent vertical span: bottom tip y=403 -> 0.0, top tip y=77 -> 1.0
         let norm = ((403.0 - y) / (403.0 - 77.0)).clamp(0.0, 1.0);
         let v = ((norm * 40.0).round() as u8).clamp(min_vol, 40);
         let prev_v = self.stream_volume(s);
+        let prev_norm = self.current_vol_remembered_norm(s);
         let prev_muted = self.music_muted;
+        let prev_stream_muted = s == AudioStream::Music && (self.music_muted || self.vol_music == 0);
         self.set_stream_volume(s, v);
         if s == AudioStream::Music && v > 0 && self.music_muted {
             self.music_muted = false;
@@ -921,6 +927,10 @@ impl KodoEngine {
         }
         let target_norm = self.current_vol_remembered_norm(s);
         let now_muted = s == AudioStream::Music && (self.music_muted || self.vol_music == 0);
+        if was_hidden || stream_changed {
+            self.springs.vol_norm.snap(prev_norm);
+            self.springs.vol_mute_s.snap(if prev_stream_muted { 1.0 } else { 0.0 });
+        }
         self.springs.vol_norm.target = target_norm;
         self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
         let dir = if v > prev_v {
