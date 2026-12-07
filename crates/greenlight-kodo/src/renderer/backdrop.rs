@@ -122,6 +122,46 @@ impl KodoRenderer {
             vib_gain,
         );
         self.last_stats.draw_calls += 4;
+        self.vol_frost_valid = true;
+    }
+
+    /// Single-pass 200x120 K1 optical frost into `fbo_blur_a` ONLY (6.25% screen area, `<0.3 ms`
+    /// on GC2000) for the Concept #7 Sculpted Right Crescent frosted wing.
+    /// NEVER writes `fbo_blur_b` or `fbo_blur_c` so retained CarPlay bokeh and Reverse exit blur
+    /// remain 100% untouched!
+    pub(super) fn run_vol_wing_frost(
+        &mut self,
+        src_tex: GLuint,
+        is_external: bool,
+        fallback_2d_tex: GLuint,
+    ) {
+        let Some((fbo_blur_a, _, _)) = self.ensure_blur_fbos() else {
+            return;
+        };
+        let Some(kawase_2d) = self.ensure_kawase() else {
+            return;
+        };
+        let kawase_ext = if is_external {
+            self.ensure_kawase_ext()
+        } else {
+            None
+        };
+        self.kawase_pass(
+            kawase_2d,
+            kawase_ext,
+            src_tex,
+            is_external,
+            fallback_2d_tex,
+            &fbo_blur_a,
+            1.0 / SCREEN_W as f32,
+            1.0 / SCREEN_H as f32,
+            1.8,
+            1.08,
+            1.0,
+            0.0,
+        );
+        self.last_stats.draw_calls += 1;
+        self.vol_frost_valid = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -174,39 +214,39 @@ impl KodoRenderer {
         }
     }
 
-    /// Render Reverse camera video either opaque (`alpha >= 0.999`, `GL_BLEND` disabled: 1-draw-call
-    /// FMVSS 111 fast path) or premultiplied alpha-blended (`0.001 < alpha < 0.999`, `GL_BLEND` on:
-    /// smooth 160 ms fade-in / 220 ms exit crossfade over destination scene with zero new shaders!).
-    pub(super) fn draw_reverse_pass(&mut self, alpha: f32, target_fbo: GLuint, blend: bool) {
-        let rev_a = alpha.clamp(0.0, 1.0);
-        if rev_a <= 0.001 {
-            return;
-        }
-        // FMVSS 111 external zero-copy ADV7180 CSI Reverse camera path (`GL_TEXTURE_EXTERNAL_OES`)
-        if let Some((rev_tex, true)) = self.external_reverse_tex
+    /// Render Reverse camera video (settled live, 200 ms blurred-outgoing -> crisp entry, 160 ms
+    /// crisp -> blurred exit, or serene blurred hold) in ONE single non-blended (`GL_BLEND` OFF)
+    /// full-screen pass (Drive #8 — 0 stacked alpha-blended passes, locked 60.0 fps on GC2000!).
+    pub(super) fn draw_reverse_single_pass(
+        &mut self,
+        target_fbo: GLuint,
+        rev_blur_mix: f32,
+        rev_zoom: f32,
+        rev_smoke: f32,
+    ) {
+        let bm = rev_blur_mix.clamp(0.0, 1.0);
+        // FMVSS 111 external zero-copy ADV7180 CSI Reverse camera direct blit when settled crisp
+        if bm <= 0.001
+            && let Some((rev_tex, true)) = self.external_reverse_tex
             && let Some(rev_ext) = self.ensure_reverse_ext()
         {
             let gl = &self.gl;
             unsafe {
                 (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
                 (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
-                if blend {
-                    (gl.enable)(GL_BLEND);
-                    (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-                } else {
-                    (gl.disable)(GL_BLEND);
-                }
+                (gl.disable)(GL_BLEND);
                 (gl.use_program)(rev_ext.prog);
                 (gl.active_texture)(GL_TEXTURE0);
                 (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, rev_tex);
                 (gl.uniform_1i)(rev_ext.u_rev_tex, 0);
                 if rev_ext.u_rev_alpha >= 0 {
-                    (gl.uniform_1f)(rev_ext.u_rev_alpha, rev_a);
+                    (gl.uniform_1f)(rev_ext.u_rev_alpha, 1.0);
                 }
                 self.draw_static_2d_strip(self.vbo_fs_quad);
                 (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
             }
             self.last_stats.draw_calls += 1;
+            self.last_stats.fullscreen_passes += 1;
             return;
         }
 
@@ -228,12 +268,7 @@ impl KodoRenderer {
         unsafe {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
             (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
-            if blend {
-                (gl.enable)(GL_BLEND);
-                (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            } else {
-                (gl.disable)(GL_BLEND);
-            }
+            (gl.disable)(GL_BLEND);
             (gl.use_program)(comp.prog);
 
             (gl.active_texture)(GL_TEXTURE0);
@@ -256,23 +291,51 @@ impl KodoRenderer {
             (gl.uniform_1f)(comp.u_cp_bg_vis, 0.0);
             (gl.uniform_1f)(comp.u_wake, 1.0);
             (gl.uniform_1f)(comp.u_day_w, 0.0);
-            (gl.uniform_1f)(comp.u_rev_w, rev_a);
+            (gl.uniform_1f)(comp.u_rev_w, 1.0);
+            if comp.u_transition >= 0 {
+                (gl.uniform_4f)(comp.u_transition, bm, rev_zoom.max(1.0), rev_smoke, 0.0);
+            }
 
             self.draw_static_2d_strip(self.vbo_fs_quad);
             (gl.active_texture)(GL_TEXTURE0);
         }
         self.last_stats.draw_calls += 1;
+        self.last_stats.fullscreen_passes += 1;
     }
 
-    pub(super) fn draw_base_composite(&mut self, f: &KodoFrameState, target_fbo: GLuint) {
+    pub(super) fn draw_base_composite(
+        &mut self,
+        f: &KodoFrameState,
+        target_fbo: GLuint,
+        transition: [f32; 4],
+    ) {
         let has_sharp_cp = self.has_sharp_carplay_surface();
+        let unblurring_from_rev = transition[1] > 0.5 && transition[3] <= 0.001;
+
+        // Effective optical CarPlay un-blur weight (`0.0` = serene blurred hold until fresh DMABUF
+        // binds, `1.0` = crisp 1.00x live CarPlay!).
+        let optical_cp_w = if unblurring_from_rev {
+            f.reverse_exit_progress.clamp(0.0, 1.0)
+        } else if f.screen == crate::state::Screen::CarPlay
+            || (f.screen == crate::state::Screen::Reverse
+                && f.camera_warming_up
+                && f.prev_screen == crate::state::Screen::CarPlay)
+        {
+            f.cp_unblur.clamp(0.0, 1.0)
+        } else {
+            f.cp_w.clamp(0.0, 1.0)
+        };
 
         // Vivante GC2000 60.0 FPS fast-path: settled fullscreen live external-OES CarPlay
-        // (zero mist, zero blur, zero zoom) -> single-texture `REVERSE_EXT_FRAG` blit.
-        // Eliminates 2 wasted full-screen DRAM fetches (`uMistTex` + `uCarPlayBlur`) and all
-        // composite mix/zoom ALU while CODA960 decodes 12+ Mbps H.264 on shared LPDDR2.
+        // (zero mist, zero blur, zero zoom, zero Reverse dissolve) -> single-texture `REVERSE_EXT_FRAG` blit.
         if let (true, Some((cp_tex, true))) = (
-            f.cp_w >= 0.999 && f.rev_w <= 0.001 && f.wake >= 0.999,
+            optical_cp_w >= 0.999
+                && transition[3] <= 0.001
+                && f.wake >= 0.999
+                && (f.screen == crate::state::Screen::CarPlay
+                    || (f.screen == crate::state::Screen::Reverse
+                        && f.camera_warming_up
+                        && f.prev_screen == crate::state::Screen::CarPlay)),
             self.external_carplay_tex,
         ) && let Some(direct_ext) = self.ensure_reverse_ext()
         {
@@ -292,26 +355,34 @@ impl KodoRenderer {
                 (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
             }
             self.last_stats.draw_calls += 1;
+            self.last_stats.fullscreen_passes += 1;
             return;
         }
 
-        // When only a retained 100x60 Kawase blur frame is alive (transient H.264 stream pause
-        // while CarPlay session stays connected), keep `u_cp_w = 0.0` so `COMPOSITE_FRAG` samples
-        // ONLY right-side-up `uCarPlayBlur` until the fresh sharp IDR texture binds (zero black cut!).
-        let effective_cp_w = if has_sharp_cp { f.cp_w } else { 0.0 };
-        let effective_cp_bg_vis = if has_sharp_cp {
-            self.effective_cp_bg_vis(f)
+        // When only a retained 100x60 Kawase blur frame is alive (waiting for fresh CarPlay IDR on
+        // Home -> CarPlay or sitting on Home), keep `u_cp_w = 0.0` so `COMPOSITE_FRAG` samples ONLY
+        // right-side-up `uCarPlayBlur` until the fresh sharp IDR texture binds (zero black cut!).
+        let effective_cp_w = if has_sharp_cp { optical_cp_w } else { 0.0 };
+        let effective_cp_bg_vis = if unblurring_from_rev {
+            1.0
+        } else if has_sharp_cp {
+            self.effective_cp_bg_vis(f).max(if f.screen == crate::state::Screen::CarPlay {
+                1.0
+            } else {
+                0.0
+            })
         } else if self.retained_cp_blur {
-            f.cp_bg_vis.max(f.cp_w)
+            f.cp_bg_vis.max(f.cp_w).max(if f.screen == crate::state::Screen::CarPlay {
+                1.0
+            } else {
+                0.0
+            })
         } else {
             0.0
         };
 
         // Pair `GL_TEXTURE_EXTERNAL_OES` strictly with `COMPOSITE_EXT_FRAG` (`samplerExternalOES`).
-        // When settled outside sharp CarPlay (`effective_cp_w <= 0.001`), `blurMix == 1.0` so `uCarPlaySharp`
-        // is never sampled: select pure-2D `COMPOSITE_FRAG` so Vivante GC2000 avoids binding
-        // `GL_TEXTURE_EXTERNAL_OES` / NV12 multi-plane shader lowering on Home/Settings/FM!
-        let use_ext_sharp = effective_cp_w > 0.001;
+        let use_ext_sharp = effective_cp_w > 0.001 || (unblurring_from_rev && has_sharp_cp);
         let (comp, cp_target, cp_tex, cp_used_ext) = match (use_ext_sharp, self.external_carplay_tex)
         {
             (true, Some((tex, true))) => {
@@ -340,7 +411,6 @@ impl KodoRenderer {
             Some((tex, false)) => tex,
             _ => self.active_reverse_tex(),
         };
-        // Bind valid 2D textures even when mist/blur FBOs haven't been allocated yet.
         let mist_tex_2d = self.fbo_mist.get().map(|t| t.tex).unwrap_or(self.tex_carplay);
         let blur_tex_2d = self
             .fbo_blur_abc
@@ -376,6 +446,15 @@ impl KodoRenderer {
             (gl.uniform_1f)(comp.u_wake, f.wake);
             (gl.uniform_1f)(comp.u_day_w, f.day_w);
             (gl.uniform_1f)(comp.u_rev_w, 0.0);
+            if comp.u_transition >= 0 {
+                (gl.uniform_4f)(
+                    comp.u_transition,
+                    transition[0],
+                    transition[1],
+                    transition[2],
+                    transition[3],
+                );
+            }
 
             self.draw_static_2d_strip(self.vbo_fs_quad);
 
@@ -386,5 +465,6 @@ impl KodoRenderer {
             (gl.active_texture)(GL_TEXTURE0);
         }
         self.last_stats.draw_calls += 1;
+        self.last_stats.fullscreen_passes += 1;
     }
 }

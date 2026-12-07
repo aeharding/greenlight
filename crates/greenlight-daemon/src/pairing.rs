@@ -337,6 +337,26 @@ pub fn is_safe_removable_sd_sysfs(removable_txt: Option<&str>, dev_realpath: Opt
     rem_flag || on_usb
 }
 
+/// Safely remove `/var/lib/greenlight/carplay/bt-last.txt` without following symlinks when
+/// forgetting a matching Bluetooth MAC (or clearing all pairings, Drive #8).
+pub fn clear_bt_last_file_nofollow(path: &Path, match_mac: Option<&str>) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    if let Some(target_mac) = match_mac {
+        let Some(contents) = read_bounded_regular_file_nofollow(path, 256) else {
+            return false;
+        };
+        if !contents.trim().eq_ignore_ascii_case(target_mac.trim()) {
+            return false;
+        }
+    }
+    std::fs::remove_file(path).is_ok()
+}
+
 /// Remove only legacy `last_paired_iphone_mac` from persistent `GL_DATA` without following symlinks.
 /// `carplay_pairings.glp*` and `vaults/*.vault*` are owned exclusively by `PersistRuntime` so
 /// `gl-persist-worker` remains the single writer on `GL_DATA` (zero concurrent-writer races!).
@@ -540,6 +560,16 @@ impl BluetoothBackend for MockBluetoothBackend {
     fn poll_events(&mut self) -> Vec<BtBackendEvent> {
         std::mem::take(&mut self.pending_events)
     }
+}
+
+/// Outcome of forgetting a single paired iPhone via [`PairingController::forget_device`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgetDeviceOutcome {
+    /// Validated 17-char Bluetooth MAC address of the forgotten device (when available).
+    pub bt_mac: Option<String>,
+    /// True if the forgotten phone was connected/connecting OR was the last remaining paired phone,
+    /// requiring immediate local CarPlay session teardown so pairing can resume immediately!
+    pub was_active_or_last: bool,
 }
 
 /// Pure-Rust Bluetooth SSP pairing & device coordinator (#28 & #29).
@@ -751,23 +781,24 @@ impl<B: BluetoothBackend> PairingController<B> {
     /// same-frame reorder races): cancels active SSP/pairing/connect for that device, validates
     /// strict MAC before sending `disconnect`+`untrust`+`remove` to BlueZ + syncing persistent
     /// vaults, removes immediately from the list, and updates Kodo UI cleanly.
+    ///
+    /// Returns [`Some(ForgetDeviceOutcome)`] when a device was actually removed so `supervisor.rs`
+    /// can tear down any live `carplay-rx` Wi-Fi session via `ContinuityCommand::DisconnectSession`.
     pub fn forget_device(
         &mut self,
         idx: usize,
         expected_name: &str,
         engine: &mut KodoEngine,
         now_s: f64,
-    ) {
-        let Some(dev) = self.paired_devices.get(idx).cloned() else {
-            return;
-        };
+    ) -> Option<ForgetDeviceOutcome> {
+        let dev = self.paired_devices.get(idx).cloned()?;
         if !expected_name.is_empty()
             && StackStr::<32>::from_str_trunc(&dev.name).as_str() != expected_name
         {
             // Same-frame reorder race (e.g. CarPlay Continuity upsert promoted another device to
             // index 0 before ForgetPairedDevice drained): resync Kodo and NEVER delete wrong phone!
             self.sync_devices_to_kodo(engine);
-            return;
+            return None;
         }
         if let Some(ref ssp) = self.active_ssp
             && ssp.device_addr.eq_ignore_ascii_case(&dev.address)
@@ -782,16 +813,29 @@ impl<B: BluetoothBackend> PairingController<B> {
         if self.discoverable_until_ms.is_some() || self.post_ssp_handoff_until_ms.is_some() {
             self.cancel_pairing(false, engine);
         }
+        let bt_mac = is_valid_bt_mac(&dev.address).then(|| dev.address.clone());
+        let was_connected = dev.connected || dev.connecting;
         self.paired_devices.remove(idx);
+        let was_active_or_last = was_connected || self.paired_devices.is_empty();
+        if was_active_or_last {
+            // Immediately release the WL1285Q coex lock so pushing "Pair New iPhone" right after
+            // Forget enables Discoverable cleanly instead of looping on "Discoverability Paused"!
+            self.carplay_live = false;
+        }
         if is_valid_bt_mac(&dev.address) {
             self.backend.forget_device(&dev.address, &dev.name);
         }
         self.sync_devices_to_kodo(engine);
+        Some(ForgetDeviceOutcome {
+            bt_mac,
+            was_active_or_last,
+        })
     }
 
     /// Wipe all paired iPhones from BlueZ + runtime + GL_DATA pairing list + Kodo UI.
     pub fn clear_all_pairings(&mut self, engine: &mut KodoEngine, now_s: f64) {
         self.startup_auto_pairing_checked = true;
+        self.carplay_live = false;
         self.cancel_pairing(false, engine);
         self.active_ssp = None;
         engine.handle_input(KodoInput::SspConfirmCleared, now_s);
@@ -3005,6 +3049,12 @@ pub mod linux_bluez {
                             }
                             persist_rt.remove_carplay_pairing_by_bt_mac_or_name(&addr, &name);
                             persist_rt.on_bluetooth_bond_change(last_emitted_paired.len());
+                            let bt_last_match = (!last_emitted_paired.is_empty())
+                                .then_some(addr.as_str());
+                            let _ = clear_bt_last_file_nofollow(
+                                Path::new("/var/lib/greenlight/carplay/bt-last.txt"),
+                                bt_last_match,
+                            );
                             if last_emitted_paired.is_empty()
                                 && let Some(persist_dir) = detect_persistent_data_dir()
                             {
@@ -4016,10 +4066,43 @@ mod tests {
         assert_eq!(ctrl.paired_devices().len(), 1);
 
         // Forget last remaining device -> stays empty with zero auto-discoverable!
-        ctrl.forget_device(0, "Sarah's iPhone", &mut engine, 4.0);
+        let last_out = ctrl.forget_device(0, "Sarah's iPhone", &mut engine, 4.0);
+        assert_eq!(
+            last_out,
+            Some(ForgetDeviceOutcome {
+                bt_mac: Some("AA:BB:CC:DD:EE:02".into()),
+                was_active_or_last: true,
+            })
+        );
         assert!(ctrl.paired_devices().is_empty());
         assert!(engine.paired_devices().is_empty());
         assert!(!ctrl.is_discoverable());
         assert_eq!(ctrl.backend().forget_calls.len(), 2);
+
+        // 3. Drive #8: clear_bt_last_file_nofollow removes matching MAC / all and rejects symlinks!
+        let tmp = std::env::temp_dir().join(format!(
+            "greenlight_bt_last_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let bt_last = tmp.join("bt-last.txt");
+        std::fs::write(&bt_last, "E4:53:41:B8:C2:05\n").unwrap();
+        // Mismatched MAC leaves file untouched
+        assert!(!clear_bt_last_file_nofollow(&bt_last, Some("AA:BB:CC:DD:EE:01")));
+        assert!(bt_last.exists());
+        // Case-insensitive matching MAC deletes cleanly
+        assert!(clear_bt_last_file_nofollow(&bt_last, Some("e4:53:41:b8:c2:05")));
+        assert!(!bt_last.exists());
+        // Symlink target is rejected fail-closed!
+        #[cfg(unix)]
+        {
+            let real = tmp.join("victim.txt");
+            std::fs::write(&real, "E4:53:41:B8:C2:05\n").unwrap();
+            std::os::unix::fs::symlink(&real, &bt_last).unwrap();
+            assert!(!clear_bt_last_file_nofollow(&bt_last, None));
+            assert!(real.exists());
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

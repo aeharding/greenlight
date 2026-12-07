@@ -2,8 +2,8 @@
 
 use super::{
     AC_HOME_PULSE_MS, BUTTON_DEBOUNCE_MS, DaemonDirective, DaemonSubsystems,
-    FAVORITES_SHORT_MAX_MS, InputWakeDisposition, hal_stream_to_kodo, kodo_stream_to_hal,
-    kodo_vol_to_mazda, mazda_vol_to_kodo,
+    FAVORITES_SHORT_MAX_MS, InputWakeDisposition, kodo_stream_to_hal, kodo_vol_to_mazda,
+    mazda_vol_to_kodo,
 };
 use crate::pairing::TimezoneChoice;
 use greenlight_carplay::{
@@ -161,11 +161,11 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         self.persist_audio_volumes_debounced(now_ms);
     }
 
-    /// Sync Kodo's live volume HUD & mute icon from autonomous external TAU/Bose amplifier
-    /// feedback (`VIP RX 0x019b` / `0x01aa`).
+    /// Sync Kodo's Concept #7 Volume HUD & mute state from autonomous external TAU/Bose amplifier
+    /// feedback (`VIP RX 0x019b` / `0x01aa`) for the default `Media` stream.
     ///
-    /// Does NOT touch local TLV320 `"PCM"` gain (avoiding series double-attenuation) and NEVER
-    /// echoes TX `0x0187` back to the VIP bus (preventing amplifier feedback loops).
+    /// Delegates to [`Self::on_external_amp_volume_for_stream`] so Track 5's hardware `0x019b`
+    /// bit 5/6/7 stream decoding hooks up in a single line with zero stream-latching cosplay.
     pub fn on_external_amp_volume(
         &mut self,
         level: u8,
@@ -175,7 +175,45 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        let _ = self.backlight.trigger_wake(WakeTrigger::AudioControl, now_ms);
+        self.on_external_amp_volume_for_stream(
+            HalAudioStream::Media,
+            level,
+            max,
+            muted,
+            now_ms,
+            engine,
+            now_s,
+        );
+    }
+
+    /// Sync Kodo's Concept #7 Volume HUD & mute state from an authoritative hardware TAU/Bose
+    /// amplifier volume packet (`Media` -> Music, `Navigation`/`Voice` -> Nav, `Telephony` -> Call).
+    ///
+    /// Clean-slate rules (Drive #8):
+    /// - Initial unsolicited boot status from TAU syncs SILENTLY (`show_overlay: false`, no wake
+    ///   trigger) so booting NEVER flashes a spurious volume popup.
+    /// - Identical repeat status packets are ignored without re-opening the overlay.
+    /// - NEVER consults `AudioDspRouter::latched_stream` or invents fake streams on Media packets.
+    /// - NEVER touches local TLV320 `"PCM"` gain or echoes TX `0x0187` back to the VIP bus.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_external_amp_volume_for_stream(
+        &mut self,
+        stream: HalAudioStream,
+        level: u8,
+        max: u8,
+        muted: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        let kodo_stream = super::hal_stream_to_kodo(stream);
+        let snap = (kodo_stream, level, max, muted);
+        let is_initial_boot = self.last_external_amp_vol.is_none();
+        if self.last_external_amp_vol == Some(snap) {
+            return;
+        }
+        self.last_external_amp_vol = Some(snap);
+
         let mazda_step = if max == 0 {
             0
         } else if max == VOLUME_MAX {
@@ -185,18 +223,20 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 / u32::from(max))
             .min(u32::from(VOLUME_MAX)) as u8
         };
-        let st = self.audio.state(now_ms);
-        let kodo_stream = hal_stream_to_kodo(st.latched_stream);
         let kodo_level = mazda_vol_to_kodo(mazda_step, false);
+        let show_overlay = !is_initial_boot;
+        if show_overlay {
+            let _ = self.backlight.trigger_wake(WakeTrigger::AudioControl, now_ms);
+        }
         gl_log!(
-            "VOL_HUD: source=amp stream={kodo_stream:?} amp={level}/{max} kodo={kodo_level}/40 muted={muted}"
+            "VOL_HUD: source=amp stream={kodo_stream:?} amp={level}/{max} kodo={kodo_level}/40 muted={muted} show={show_overlay}"
         );
         engine.handle_input(
             KodoInput::AudioVolumeSync {
                 stream: kodo_stream,
                 level: kodo_level,
                 muted,
-                show_overlay: true,
+                show_overlay,
             },
             now_s,
         );
@@ -672,7 +712,11 @@ mod external_amp_tests {
     use greenlight_hal_mazda_gen1::backlight::MockBacklightSink;
 
     #[test]
-    fn external_tau_amp_volume_syncs_kodo_hud_without_touching_tlv320_or_echoing_0x0187() {
+    fn external_tau_amp_volume_syncs_silently_on_boot_and_never_cosplays_phone_or_nav() {
+        use greenlight_carplay::ContinuityEvent;
+        use greenlight_kodo::state::AudioStream as KodoAudioStream;
+        use greenlight_persist::UserSettings;
+
         let mut subsys = DaemonSubsystems::new(
             MockAudioHardware::new(),
             MockBacklightSink::new(),
@@ -681,28 +725,60 @@ mod external_amp_tests {
         );
         let mut engine = KodoEngine::new_live();
         subsys.init(0);
+        // Exact Drive #7 boot repro: hydrate_from_settings() previously armed sticky_latch=Telephony!
+        let settings = UserSettings::default();
+        subsys.hydrate_from_settings(&settings, 0, &mut engine, 0.0);
         let baseline_step = subsys.audio.hardware().last_step;
         let baseline_muted = subsys.audio.hardware().last_muted;
 
-        // Drive #2 Bose volume step 6/63 unmuted -> Kodo volume HUD updates, zero TLV320/VIP echo!
-        subsys.on_external_amp_volume(6, 63, false, 1_000, &mut engine, 1.0);
-        engine.step(0.05, 1.05);
-        assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(6, false));
-        assert!(!engine.frame().vol_muted);
-        assert!(engine.frame().vol_alpha > 0.0);
+        // 1. Initial unsolicited TAU boot status (9/63) MUST sync silently (NO boot popup, NO Phone!)
+        subsys.on_external_amp_volume(9, 63, false, 2_051, &mut engine, 2.051);
+        engine.step(0.05, 2.101);
+        assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(9, false));
+        assert_eq!(engine.frame().vol_stream, KodoAudioStream::Music);
+        assert_eq!(
+            engine.frame().vol_alpha,
+            0.0,
+            "initial boot TAU status MUST NOT pop a volume HUD on boot"
+        );
         assert_eq!(subsys.audio.hardware().last_step, baseline_step);
         assert_eq!(subsys.audio.hardware().last_muted, baseline_muted);
         assert!(subsys.pop_vip_tx().is_none());
 
-        // Drive #2 Mute push -> muted=true reflected in Kodo HUD (Kodo collapses vol_level to 0
-        // while muted), still zero VIP TX echo!
-        subsys.on_external_amp_volume(1, 63, true, 1_500, &mut engine, 1.5);
-        assert!(engine.frame().vol_muted);
+        // Duplicate identical status repeat stays silent
+        subsys.on_external_amp_volume(9, 63, false, 2_200, &mut engine, 2.2);
+        engine.step(0.05, 2.25);
+        assert_eq!(engine.frame().vol_alpha, 0.0);
+
+        // 2. Real Bose volume turn (6/63) opens the ONE honest unified HUD (even during AltAudioState!)
+        subsys.on_continuity_event(
+            ContinuityEvent::AltAudioState { active: true },
+            2_500,
+            &mut engine,
+            2.5,
+        );
+        let before_amp_step = subsys.audio.hardware().last_step;
+        let before_amp_muted = subsys.audio.hardware().last_muted;
+        subsys.on_external_amp_volume(6, 63, false, 2_600, &mut engine, 2.6);
+        engine.step(0.05, 2.65);
+        assert_eq!(engine.frame().vol_stream, KodoAudioStream::Music);
+        assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(6, false));
+        assert!(!engine.frame().vol_muted);
+        assert!(engine.frame().vol_alpha > 0.0);
+        assert_eq!(subsys.audio.hardware().last_step, before_amp_step);
+        assert_eq!(subsys.audio.hardware().last_muted, before_amp_muted);
         assert!(subsys.pop_vip_tx().is_none());
 
-        // Drive #2 Unmute + SWC Vol+ to 3/63 -> unmuted & bar restores!
-        subsys.on_external_amp_volume(3, 63, false, 1_800, &mut engine, 1.8);
+        // 3. Mute push -> muted=true reflected honestly, zero VIP TX echo
+        subsys.on_external_amp_volume(1, 63, true, 3_000, &mut engine, 3.0);
+        assert!(engine.frame().vol_muted);
+        assert_eq!(engine.frame().vol_stream, KodoAudioStream::Music);
+        assert!(subsys.pop_vip_tx().is_none());
+
+        // 4. Unmute + SWC Vol+ to 3/63 -> unmuted & bar restores honestly
+        subsys.on_external_amp_volume(3, 63, false, 3_300, &mut engine, 3.3);
         assert!(!engine.frame().vol_muted);
+        assert_eq!(engine.frame().vol_stream, KodoAudioStream::Music);
         assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(3, false));
         assert!(subsys.pop_vip_tx().is_none());
     }

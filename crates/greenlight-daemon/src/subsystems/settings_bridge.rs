@@ -123,6 +123,8 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             let _ = self.audio.set_stream_volume(stream, vol, now_ms);
         }
         let _ = self.audio.set_music_mute(settings.audio.muted, now_ms);
+        // Silent boot hydration must NEVER arm a transient Telephony/Nav sticky latch!
+        self.audio.clear_sticky_latch();
 
         for (stream, level, muted) in [
             (

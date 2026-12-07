@@ -2,7 +2,7 @@
 
 use super::{
     AudioSource, AudioStream, FmMode, HardKey, KodoAction, KodoEngine, MapGuidanceUiState, Screen,
-    SettingKind, SettingsRowAction, SettingsZone, StandbyMode, FM_PRESETS, HOME_ITEMS,
+    SettingKind, SettingsRowAction, SettingsZone, StandbyMode, VolHudPhase, FM_PRESETS, HOME_ITEMS,
     HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, PAIRING_WINDOW_SECS,
 };
 
@@ -38,6 +38,13 @@ impl KodoEngine {
             return;
         }
 
+        // Commander-first Device Action Overlay (Connect/Open CarPlay <-> Forget <-> Cancel)
+        if let Some(ref mut da) = self.device_action {
+            let next = ((da.focus_idx as i32) + delta).clamp(0, 2) as usize;
+            da.focus_idx = next;
+            return;
+        }
+
         match self.screen {
             Screen::Reverse | Screen::CarPlay => {}
             Screen::Home => {
@@ -58,7 +65,6 @@ impl KodoEngine {
                 }
             }
             Screen::CarPlayStandby => {
-                self.row_forget_focus = false;
                 if self.standby_mode == StandbyMode::DeviceList {
                     let row_len = (self.paired_devices.len() + 1) as i32; // paired phones + "Pair New iPhone"
                     let next = (self.standby_row_idx as i32) + delta;
@@ -71,7 +77,6 @@ impl KodoEngine {
             }
             Screen::Settings => match self.set_zone {
                 SettingsZone::Rail => {
-                    self.row_forget_focus = false;
                     let next_cat = (self.set_cat_idx as i32) + delta;
                     if next_cat < 0 || next_cat >= self.settings.len() as i32 {
                         self.springs.cat_x.vel += (delta as f32) * 320.0;
@@ -83,7 +88,6 @@ impl KodoEngine {
                     }
                 }
                 SettingsZone::Pane => {
-                    self.row_forget_focus = false;
                     let row_len = self.settings[self.set_cat_idx].rows.len() as i32;
                     let next_row = (self.set_row_idx as i32) + delta;
                     if next_row < 0 || next_row >= row_len {
@@ -166,6 +170,11 @@ impl KodoEngine {
             return;
         }
 
+        if self.device_action.is_some() {
+            self.confirm_device_action();
+            return;
+        }
+
         match self.screen {
             Screen::Reverse => {}
             Screen::CarPlay => {
@@ -208,13 +217,7 @@ impl KodoEngine {
             Screen::CarPlayStandby => match self.standby_mode {
                 StandbyMode::Pairing => {
                     if self.pairing_active {
-                        self.stop_pairing_if_active();
-                        if !self.paired_devices.is_empty() {
-                            self.standby_mode = StandbyMode::DeviceList;
-                            self.standby_row_idx = 0;
-                        } else {
-                            self.go_screen(Screen::Home);
-                        }
+                        self.exit_pairing_screen();
                     } else {
                         // Expired / paused -> "Pair Again"
                         self.pairing_active = true;
@@ -228,16 +231,11 @@ impl KodoEngine {
                     if row_i < self.paired_devices.len() {
                         if self.paired_devices[row_i].connecting {
                             self.cancel_connecting_device();
-                        } else if self.row_forget_focus {
-                            self.open_forget_device_confirm(row_i);
                         } else {
-                            self.activate_settings_action(SettingsRowAction::ConnectPairedDevice(
-                                row_i,
-                            ));
+                            self.open_device_action(row_i);
                         }
                     } else {
                         // Bottom row: "Pair New iPhone ›"
-                        self.row_forget_focus = false;
                         self.enter_carplay_standby(true);
                     }
                 }
@@ -261,13 +259,6 @@ impl KodoEngine {
                     self.sync_settings_scroll(false);
                 }
                 SettingsZone::Pane => {
-                    if self.row_forget_focus {
-                        if let Some(dev_idx) = self.is_paired_device_row_focused_and_forgettable() {
-                            self.open_forget_device_confirm(dev_idx);
-                            return;
-                        }
-                        self.row_forget_focus = false;
-                    }
                     let cat_i = self.set_cat_idx;
                     let row_i = self.set_row_idx;
                     match self.settings[cat_i].rows[row_i].kind {
@@ -278,7 +269,19 @@ impl KodoEngine {
                             self.set_zone = SettingsZone::Adjust;
                         }
                         SettingKind::Action { action, .. } => {
-                            self.activate_settings_action(action);
+                            if let SettingsRowAction::ConnectPairedDevice(dev_idx) = action {
+                                if self
+                                    .paired_devices
+                                    .get(dev_idx)
+                                    .is_some_and(|d| d.connecting)
+                                {
+                                    self.cancel_connecting_device();
+                                } else {
+                                    self.open_device_action(dev_idx);
+                                }
+                            } else {
+                                self.activate_settings_action(action);
+                            }
                         }
                         SettingKind::Info { .. } => {}
                     }
@@ -332,13 +335,17 @@ impl KodoEngine {
             self.cancel_confirm();
             return;
         }
-        if self.row_forget_focus {
-            self.row_forget_focus = false;
+        if self.device_action.is_some() {
+            self.cancel_device_action();
             return;
         }
         match self.screen {
             Screen::Reverse => {}
             Screen::CarPlayStandby => {
+                if self.standby_mode == StandbyMode::Pairing {
+                    self.exit_pairing_screen();
+                    return;
+                }
                 if self.standby_mode == StandbyMode::DeviceList && self.cancel_connecting_device() {
                     return;
                 }
@@ -398,6 +405,10 @@ impl KodoEngine {
                 }
                 if self.confirm.is_some() {
                     self.cancel_confirm();
+                    return;
+                }
+                if self.device_action.is_some() {
+                    self.cancel_device_action();
                     return;
                 }
                 self.user_navigated_from_boot = true;
@@ -491,10 +502,22 @@ impl KodoEngine {
                     return;
                 }
                 // Real Mazda rule: Mute ALWAYS mutes/unmutes Music ONLY — never Nav or Phone!
+                let was_hidden = self.vol_phase == VolHudPhase::Hidden;
+                let prev_muted = self.music_muted || self.vol_music == 0;
                 self.music_muted = !self.music_muted;
+                if self.vol_music > 0 {
+                    self.vol_remembered_music = self.vol_music;
+                }
                 self.latched_vol_stream = Some(AudioStream::Music);
-                self.vol_timer = 2.0;
-                self.vol_impulse = 0.6;
+                let target_norm = self.current_vol_remembered_norm(AudioStream::Music);
+                let now_muted = self.music_muted || self.vol_music == 0;
+                if was_hidden {
+                    self.springs.vol_norm.snap(target_norm);
+                    self.springs.vol_mute_s.snap(if prev_muted { 1.0 } else { 0.0 });
+                }
+                self.springs.vol_norm.target = target_norm;
+                self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
+                self.wake_vol_hud(if self.music_muted { -1 } else { 1 }, now_muted);
                 self.push_action(KodoAction::SetVolume {
                     stream: AudioStream::Music,
                     level: self.vol_music,
@@ -514,12 +537,15 @@ impl KodoEngine {
                     self.confirm_focus_right = true;
                     return;
                 }
+                if self.device_action.is_some() && self.screen != Screen::Reverse {
+                    self.cmd_rotate(1);
+                    return;
+                }
                 if self.screen == Screen::Maps {
                     if self.map_pack_loaded {
                         self.apply_map_pan_screen_delta(0.0, -85.0);
                     }
                 } else if self.screen == Screen::Settings && self.set_zone == SettingsZone::Rail {
-                    self.row_forget_focus = false;
                     self.set_zone = SettingsZone::Pane;
                     self.set_row_idx = 0;
                     self.set_scroll_idx = 0;
@@ -541,6 +567,10 @@ impl KodoEngine {
                     self.confirm_focus_right = false;
                     return;
                 }
+                if self.device_action.is_some() && self.screen != Screen::Reverse {
+                    self.cmd_rotate(-1);
+                    return;
+                }
                 if self.screen == Screen::Maps {
                     if self.map_pack_loaded {
                         self.apply_map_pan_screen_delta(0.0, 85.0);
@@ -549,7 +579,6 @@ impl KodoEngine {
                     && self.set_zone == SettingsZone::Pane
                     && self.set_row_idx == 0
                 {
-                    self.row_forget_focus = false;
                     self.set_zone = SettingsZone::Rail;
                 } else {
                     self.cmd_rotate(-1);
@@ -568,8 +597,8 @@ impl KodoEngine {
                     self.confirm_focus_right = false;
                     return;
                 }
-                if self.screen != Screen::Reverse && self.row_forget_focus {
-                    self.row_forget_focus = false;
+                if self.device_action.is_some() && self.screen != Screen::Reverse {
+                    self.cmd_rotate(-1);
                     return;
                 }
                 if self.screen == Screen::Maps {
@@ -593,10 +622,8 @@ impl KodoEngine {
                     self.confirm_focus_right = true;
                     return;
                 }
-                if self.screen != Screen::Reverse
-                    && self.is_paired_device_row_focused_and_forgettable().is_some()
-                {
-                    self.row_forget_focus = true;
+                if self.device_action.is_some() && self.screen != Screen::Reverse {
+                    self.cmd_rotate(1);
                     return;
                 }
                 if self.screen == Screen::Maps {
@@ -614,10 +641,13 @@ impl KodoEngine {
         if !self.awake {
             return;
         }
-        if self.latched_vol_stream.is_none() || self.vol_timer <= 0.0 {
+        let was_hidden = self.vol_phase == VolHudPhase::Hidden;
+        if self.latched_vol_stream.is_none() || was_hidden {
             self.latched_vol_stream = Some(self.active_audio_stream);
         }
         let s = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
+        let prev_muted = s == AudioStream::Music && (self.music_muted || self.vol_music == 0);
+        let prev_norm = self.current_vol_remembered_norm(s);
         if s == AudioStream::Music && self.music_muted && delta > 0 {
             self.music_muted = false;
         }
@@ -625,8 +655,18 @@ impl KodoEngine {
         let cur = self.stream_volume(s) as i32;
         let next = (cur + delta).clamp(min_vol, 40) as u8;
         self.set_stream_volume(s, next);
-        self.vol_timer = 2.0;
-        self.vol_impulse = 1.0;
+        if s == AudioStream::Music && (next > 0 || !self.music_muted) {
+            self.vol_remembered_music = next;
+        }
+        let target_norm = self.current_vol_remembered_norm(s);
+        let now_muted = s == AudioStream::Music && (self.music_muted || self.vol_music == 0);
+        if was_hidden {
+            self.springs.vol_norm.snap(prev_norm);
+            self.springs.vol_mute_s.snap(if prev_muted { 1.0 } else { 0.0 });
+        }
+        self.springs.vol_norm.target = target_norm;
+        self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
+        self.wake_vol_hud(if delta >= 0 { 1 } else { -1 }, now_muted);
         self.push_action(KodoAction::SetVolume {
             stream: s,
             level: next,

@@ -215,11 +215,11 @@ impl KodoEngine {
 
         for (i, dev) in self.paired_devices.iter().enumerate() {
             let hint = if dev.connected {
-                RowText::Static("Connected")
+                RowText::Static("Connected  ›")
             } else if dev.connecting {
                 RowText::Static("Connecting…")
             } else {
-                RowText::Static("Connect  ›")
+                RowText::Static("›")
             };
             cat.rows.push(SettingRow {
                 id: SettingRowId::CarPlayPairedDevice(i),
@@ -376,11 +376,8 @@ impl KodoEngine {
     pub(crate) fn activate_settings_action(&mut self, action: SettingsRowAction) {
         match action {
             SettingsRowAction::PairNewIphone => {
-                if self.pairing_active {
-                    self.stop_pairing_if_active();
-                } else {
-                    self.enter_carplay_standby(true);
-                }
+                // Unified full-screen Pair New iPhone view (never stranded on a cramped Settings row!)
+                self.enter_carplay_standby(true);
             }
             SettingsRowAction::ConnectPairedDevice(idx) => {
                 if self.paired_devices.get(idx).is_some_and(|d| d.connecting) {
@@ -394,7 +391,7 @@ impl KodoEngine {
                     self.paired_devices[idx].connecting = true;
                     self.carplay_device_name = self.paired_devices[idx].name;
                     self.standby_wait_elapsed_s = 0.0;
-                    self.row_forget_focus = false;
+                    self.device_action = None;
                     self.rebuild_carplay_settings_rows();
                     self.push_action(KodoAction::ConnectPairedDevice(idx));
                 }

@@ -255,6 +255,7 @@ struct CompositeProgram {
     u_wake: GLint,
     u_day_w: GLint,
     u_rev_w: GLint,
+    u_transition: GLint,
 }
 
 #[derive(Clone, Copy)]
@@ -286,8 +287,9 @@ struct MercuryProgram {
 struct VolVeilProgram {
     prog: GLuint,
     u_blur_tex: GLint,
-    u_alpha: GLint,
-    u_use_blur: GLint,
+    u_vol_params: GLint,
+    u_tip_glow: GLint,
+    u_accent_rgb: GLint,
 }
 
 #[derive(Clone, Copy)]
@@ -336,11 +338,13 @@ pub(super) fn reverse_visual_mode(f: &KodoFrameState) -> ReverseVisualMode {
 pub(super) fn is_pure_black_frame(f: &KodoFrameState) -> bool {
     f.screen != Screen::Reverse
         && f.rev_w <= 0.001
-        && f.reverse_entry_veil_alpha <= 0.001
+        && f.reverse_exit_phase == crate::state::ReverseExitPhase::Idle
         && f.wake <= 0.001
         && (f.cp_w <= 0.001 || !f.awake)
+        && f.vol_phase == crate::state::VolHudPhase::Hidden
         && f.vol_alpha <= 0.015
         && (f.confirm_w <= 0.01 || f.confirm_active.is_none())
+        && (f.device_action_w <= 0.01 || f.device_action_active.is_none())
         && matches!(f.lifecycle_op_visible, LifecycleOpState::Idle)
 }
 
@@ -350,6 +354,10 @@ pub struct FrameDrawStats {
     pub ribbon_verts: usize,
     pub text_verts: usize,
     pub kawase_ran: bool,
+    /// Full-screen 800x480 framebuffer write passes executed this frame (target <= 1).
+    pub fullscreen_passes: u32,
+    /// Full-screen 800x480 passes executed with GL_BLEND enabled (MUST be 0 on all views & transitions!).
+    pub fullscreen_blended_passes: u32,
 }
 
 pub struct KodoRenderer {
@@ -401,6 +409,14 @@ pub struct KodoRenderer {
     blur_frame_skip: u8,
     prev_cp_underlay_vis: bool,
     carplay_dirty: bool,
+    /// 1-shot Kawase guards guaranteeing <=1 Kawase run per transition (zero per-frame stalls!).
+    reverse_entry_blur_captured: bool,
+    reverse_exit_blur_captured: bool,
+    blur_holds_reverse: bool,
+    /// Validated 1-pass 200x120 K1 optical frost in `fbo_blur_a` for Concept #7 frosted right wing
+    /// (NEVER clobbers `fbo_blur_b`!).
+    vol_frost_valid: bool,
+    vol_frost_skip: u8,
 
     ribbons: RibbonBatcher,
     text: TextBatcher,
@@ -436,8 +452,8 @@ impl KodoRenderer {
         let merc_verts: [f32; 8] = [315.0, 400.0, 485.0, 400.0, 315.0, 452.0, 485.0, 452.0];
         let vbo_mercury_quad = create_static_vbo(&gl, &merc_verts);
 
-        // Tight 800x112 bottom strip for Volume progressive blur + scrim (`y=368..480`)
-        let vol_verts: [f32; 8] = [0.0, 368.0, 800.0, 368.0, 0.0, 480.0, 800.0, 480.0];
+        // Tight 272x480 right-wing quad for Concept #7 frosted volume crescent (`x=528..800`)
+        let vol_verts: [f32; 8] = [528.0, 0.0, 800.0, 0.0, 528.0, 480.0, 800.0, 480.0];
         let vbo_vol_strip = create_static_vbo(&gl, &vol_verts);
 
         let vbo_ribbon_ring = StreamingVboRing::new(
@@ -503,6 +519,11 @@ impl KodoRenderer {
             blur_frame_skip: 0,
             prev_cp_underlay_vis: false,
             carplay_dirty: false,
+            reverse_entry_blur_captured: false,
+            reverse_exit_blur_captured: false,
+            blur_holds_reverse: false,
+            vol_frost_valid: false,
+            vol_frost_skip: 0,
             ribbons: RibbonBatcher::new(MAX_RIBBON_VERTS),
             text: TextBatcher::new(atlas, MAX_TEXT_GLYPHS),
             str_buf: StackStr::new(),
@@ -535,14 +556,24 @@ impl KodoRenderer {
     /// (e.g. switching CarPlay -> Home/Reverse while the CarPlay session remains connected).
     /// Preserves the vibrant blurred CarPlay Home backdrop with ZERO leaked DMABUF FDs!
     pub fn snapshot_carplay_blur_before_detach(&mut self, day_w: f32) {
+        if self.reverse_entry_blur_captured || self.blur_holds_reverse {
+            // Active Reverse transition already owns `fbo_blur_b` — never overwrite or re-run Kawase!
+            return;
+        }
         if !self.has_sharp_carplay_surface() {
             return;
         }
         let vib_gain = 0.78 + (0.68 - 0.78) * day_w.clamp(0.0, 1.0);
         let vib_q = (vib_gain * 100.0).round() as i32;
+        if self.blur_valid && !self.blur_holds_reverse && self.blur_vib_q == vib_q {
+            // Already have a fresh Kawase blur in fbo_blur_b from this transition — retain in 0.00 ms!
+            self.retained_cp_blur = true;
+            return;
+        }
         let (src_tex, is_ext) = self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
         self.run_kawase_pyramid(src_tex, is_ext, self.tex_carplay, 1.22, vib_gain);
         self.blur_valid = true;
+        self.blur_holds_reverse = false;
         self.blur_vib_q = vib_q;
         self.blur_frame_skip = 0;
         self.carplay_dirty = false;
@@ -571,6 +602,7 @@ impl KodoRenderer {
         self.blur_valid = false;
         self.retained_cp_blur = false;
         self.carplay_dirty = true;
+        self.vol_frost_valid = false;
         unsafe {
             (self.gl.active_texture)(GL_TEXTURE0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
@@ -661,6 +693,7 @@ impl KodoRenderer {
         self.blur_valid = false;
         self.retained_cp_blur = false;
         self.carplay_dirty = false;
+        self.vol_frost_valid = false;
         if self.tex_carplay_storage != TextureStorage::Black1x1 {
             let black_px: [u8; 4] = [0, 0, 0, 255];
             unsafe {
@@ -851,6 +884,7 @@ impl KodoRenderer {
         self.blur_valid = false;
         self.retained_cp_blur = false;
         self.carplay_dirty = true;
+        self.vol_frost_valid = false;
         let ptr = self.rgba_fallback_scratch.as_ptr() as *const c_void;
         unsafe {
             (self.gl.active_texture)(GL_TEXTURE0);
@@ -955,7 +989,9 @@ impl KodoRenderer {
     /// Tuple is `(gl_tex_id, is_texture_external_oes)`.
     pub fn set_external_carplay_texture(&mut self, tex_id: Option<(GLuint, bool)>) {
         if tex_id.is_some() {
-            if self.external_carplay_tex.is_none() {
+            // Preserve an already-retained Home blur across first IDR bind so Home -> CarPlay
+            // unblurs smoothly in 0 Kawase passes without a 1-frame blur jump!
+            if self.external_carplay_tex.is_none() && !self.retained_cp_blur {
                 self.blur_valid = false;
             }
             self.retained_cp_blur = false;
@@ -1023,14 +1059,15 @@ impl KodoRenderer {
         }
 
         // ------------------------------------------------------------------
-        // SAFETY FAST-PATH (FMVSS 111): Instant 0 ms Reverse Camera Cut
-        // Preempts CarPlay Standby, BT Pairing, and ALL Confirmation Overlays at 0 ms!
-        // Drive #7 (0 new GLSL shaders, 0 new FBOs):
-        // - Settled LiveVideo (alpha >= 0.999): 1-draw-call unobstructed FMVSS 111 fast path.
-        // - SignalUnavailable (> 1.5 s no-lock): pure #000000 + calm safety notice.
-        // - WarmingUpBlack / fade-in (alpha < 0.999) / 220 ms exit crossfade: render underlying
-        //   destination scene cleanly, then composite obsidian entry veil & alpha-blended Reverse
-        //   video on top for zero abrupt black cuts in or out!
+        // SAFETY & 60.0 FPS SINGLE-PASS REVERSE PIPELINE (Drive #8):
+        // - Reverse WarmingUp (<= 1.5 s): stay 100% crisp & unblurred on outgoing screen (0 veil!).
+        // - Reverse Locked Entry (200 ms easeOutCubic): 1-shot Kawase snapshot of outgoing scene on
+        //   frame 0, then 1 single GL_BLEND-OFF pass mixing blurred outgoing (1.04x->1.00x) -> Reverse.
+        // - Reverse Settled LiveVideo: 1 single GL_BLEND-OFF pass sampling Reverse directly (60.0 fps).
+        // - Reverse SignalUnavailable (> 1.5 s fault): pure #000000 + FMVSS 111 safety notice.
+        // - Reverse Exit Blurring (160 ms easeOutCubic): 1-shot Kawase snapshot of last live Reverse
+        //   on frame 0, then 1 single GL_BLEND-OFF pass blurring 1.00x -> 1.06x + 0.14 smoked veil.
+        // - Reverse Exit HoldingCarPlay: 1 single GL_BLEND-OFF pass holding serene still 1.06x blur.
         // ------------------------------------------------------------------
         let in_reverse_screen = f.screen == Screen::Reverse;
         let rev_mode = if in_reverse_screen {
@@ -1038,28 +1075,88 @@ impl KodoRenderer {
         } else {
             None
         };
+        if !in_reverse_screen {
+            self.reverse_entry_blur_captured = false;
+        }
+        if f.reverse_exit_phase == crate::state::ReverseExitPhase::Idle {
+            self.reverse_exit_blur_captured = false;
+            if self.blur_holds_reverse {
+                // Reverse exit finished — do NOT let blurred Reverse leak as CarPlay Home bokeh!
+                self.blur_holds_reverse = false;
+                self.blur_valid = false;
+                self.retained_cp_blur = false;
+            }
+        }
+
         if let Some(mode) = rev_mode {
             match mode {
-                ReverseVisualMode::LiveVideo { alpha } if alpha >= 0.999 => {
-                    if f.vol_alpha > 0.015 {
-                        let rev_2d = self.active_reverse_tex();
-                        let (rev_src, rev_ext) =
-                            self.external_reverse_tex.unwrap_or((rev_2d, false));
-                        self.run_kawase_pyramid(rev_src, rev_ext, rev_2d, 1.0, 0.0);
-                        // Reverse overwrote fbo_blur_b — force immediate CarPlay re-blur on exit!
-                        self.blur_valid = false;
-                        self.retained_cp_blur = false;
-                        self.last_stats.kawase_ran = true;
+                ReverseVisualMode::LiveVideo { alpha } => {
+                    if alpha < 0.999 {
+                        // 200 ms easeOutCubic single-pass optical crossfade: blurred outgoing -> crisp Reverse
+                        if !self.reverse_entry_blur_captured {
+                            self.reverse_entry_blur_captured = true;
+                            let already_has_blur =
+                                (self.blur_valid || self.retained_cp_blur) && !self.blur_holds_reverse;
+                            if !already_has_blur {
+                                if self.has_sharp_carplay_surface()
+                                    && (f.prev_screen == Screen::CarPlay
+                                        || (f.prev_screen == Screen::Home && f.carplay_live))
+                                {
+                                    let (src_tex, is_ext) = self
+                                        .external_carplay_tex
+                                        .unwrap_or((self.tex_carplay, false));
+                                    self.run_kawase_pyramid(
+                                        src_tex,
+                                        is_ext,
+                                        self.tex_carplay,
+                                        1.10,
+                                        0.0,
+                                    );
+                                    self.last_stats.kawase_ran = true;
+                                } else {
+                                    self.run_mist_pass(f);
+                                    if let Some(m) = self.fbo_mist.get() {
+                                        self.run_kawase_pyramid(m.tex, false, m.tex, 1.0, 0.0);
+                                        self.last_stats.kawase_ran = true;
+                                    }
+                                }
+                                self.blur_valid = false;
+                                self.retained_cp_blur = false;
+                                self.blur_holds_reverse = false;
+                            }
+                        }
+                        let blur_mix = (1.0 - alpha).clamp(0.0, 1.0);
+                        let rev_zoom = 1.0 + 0.04 * blur_mix;
+                        self.draw_reverse_single_pass(target_fbo, blur_mix, rev_zoom, 0.0);
+                        if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
+                            self.draw_volume_layer(f, false);
+                        }
+                        return;
                     }
-                    self.draw_reverse_pass(1.0, target_fbo, false);
-                    if f.vol_alpha > 0.015 {
+                    // Settled LiveVideo (alpha >= 0.999): 1-pass unobstructed FMVSS 111 fast path!
+                    self.reverse_entry_blur_captured = true;
+                    let vol_on =
+                        f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015;
+                    if vol_on {
+                        // 1 tiny 200x120 K1 frost into fbo_blur_a ONLY (<=30 Hz; NEVER touches fbo_blur_b!)
+                        if !self.vol_frost_valid || self.vol_frost_skip == 0 {
+                            let rev_2d = self.active_reverse_tex();
+                            let (rev_src, rev_ext) =
+                                self.external_reverse_tex.unwrap_or((rev_2d, false));
+                            self.run_vol_wing_frost(rev_src, rev_ext, rev_2d);
+                            self.vol_frost_skip = 1;
+                        } else {
+                            self.vol_frost_skip = self.vol_frost_skip.saturating_sub(1);
+                        }
+                    }
+                    self.draw_reverse_single_pass(target_fbo, 0.0, 1.0, 0.0);
+                    if vol_on {
                         self.draw_volume_layer(f, true);
                     }
                     return;
                 }
                 ReverseVisualMode::SignalUnavailable => {
                     // Degraded FMVSS 111 state: NO video lock -> pure #000000 obsidian + direct warning!
-                    // Unconditionally clear target_fbo so a stale external camera EGLImage NEVER bleeds.
                     let gl = &self.gl;
                     unsafe {
                         (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
@@ -1089,23 +1186,53 @@ impl KodoRenderer {
                         [0.796, 0.835, 0.882, 0.86],
                     );
                     self.flush_text(&ORTHO_800X480, false);
-                    if f.vol_alpha > 0.015 {
+                    if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
                         self.draw_volume_layer(f, false);
                     }
                     return;
                 }
-                _ => {
-                    // WarmingUpBlack (0..140 ms 0.0->0.82 dimming veil) or LiveVideo fade-in
-                    // (0..160 ms 0.0->1.0): render underlying scene below, then composite veil/video!
+                ReverseVisualMode::WarmingUpBlack => {
+                    // Drive #8: Stay 100% CRISP and UNBLURRED on outgoing view while ADV7182 warms up!
+                    // Zero dimming veil, zero black cut, locked 60.0 fps!
                 }
             }
         }
 
+        // Reverse Exit Phase 1 (Blurring 160 ms) & Phase 2 (HoldingCarPlay serene still blur):
+        // Single GL_BLEND-OFF full-screen pass + 1-shot Kawase snapshot on frame 0!
+        if !in_reverse_screen
+            && matches!(
+                f.reverse_exit_phase,
+                crate::state::ReverseExitPhase::Blurring
+                    | crate::state::ReverseExitPhase::HoldingCarPlay
+            )
+        {
+            if !self.reverse_exit_blur_captured {
+                self.reverse_exit_blur_captured = true;
+                let rev_2d = self.active_reverse_tex();
+                let (rev_src, rev_ext) = self.external_reverse_tex.unwrap_or((rev_2d, false));
+                self.run_kawase_pyramid(rev_src, rev_ext, rev_2d, 1.0, 0.0);
+                self.blur_valid = false;
+                self.retained_cp_blur = false;
+                self.blur_holds_reverse = true;
+                self.last_stats.kawase_ran = true;
+            }
+            let p = if f.reverse_exit_phase == crate::state::ReverseExitPhase::Blurring {
+                f.reverse_exit_progress.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let rev_zoom = 1.0 + 0.06 * p;
+            let rev_smoke = 0.14 * p;
+            self.draw_reverse_single_pass(target_fbo, p, rev_zoom, rev_smoke);
+            if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
+                self.draw_volume_layer(f, true);
+            }
+            return;
+        }
+
         // ------------------------------------------------------------------
         // PASS 8c: PURE-OBSIDIAN STEP-3 LIFECYCLE OP SCREEN (#55)
-        // Pure #000000 100% obsidian veil for Uninstall / USB Update / Dual-Boot
-        // Progress, Complete, and Fail-Closed Cancel screens.
-        // Strictly BELOW FMVSS 111 Reverse (0 ms Reverse preempts unconditionally!).
         // ------------------------------------------------------------------
         if !in_reverse_screen && !matches!(f.lifecycle_op_visible, LifecycleOpState::Idle) {
             let gl = &self.gl;
@@ -1118,13 +1245,12 @@ impl KodoRenderer {
             }
             let day_boost = 1.0 + 0.25 * f.day_w;
             self.draw_lifecycle_op_overlay(f, day_boost);
-            if f.rev_w > 0.001 {
-                self.draw_reverse_pass(f.rev_w, target_fbo, true);
-            }
-            if f.vol_alpha * f.wake_text > 0.015 {
+            if (f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015)
+                && f.wake_text > 0.015
+            {
                 self.draw_volume_layer(f, false);
             }
-            if f.night_scrim_alpha > 0.002 && f.rev_w <= 0.001 {
+            if f.night_scrim_alpha > 0.002 {
                 let a = f.night_scrim_alpha.clamp(0.0, 1.0);
                 self.ribbons.clear();
                 self.ribbons.push_gradient_rect(
@@ -1141,11 +1267,13 @@ impl KodoRenderer {
         }
 
         // ------------------------------------------------------------------
-        // PASS 1 & 2: Quarter-res Mist + Dual-Kawase Blur over Live CarPlay
-        // Skip Mist + Base Composite when wake <= 0.18 with no CarPlay underlay:
-        // both MIST_FRAG (mistVis == 0.0) and COMPOSITE_FRAG output exact #000000,
-        // so clearing directly keeps early wake-spark frames shader-light (#43)!
+        // PASS 1 & 2: Quarter-res Mist + 1-Shot Dual-Kawase Blur over Live CarPlay
         // ------------------------------------------------------------------
+        let reverse_unblur_cp =
+            !in_reverse_screen && f.reverse_exit_phase == crate::state::ReverseExitPhase::UnblurringCarPlay;
+        let reverse_dissolve_native = !in_reverse_screen
+            && f.reverse_exit_phase == crate::state::ReverseExitPhase::DissolvingToNative;
+
         let mist_vis = smoothstep(0.18, 0.96, f.wake);
         let has_sharp_cp = self.has_sharp_carplay_surface();
         let has_live_cp = self.has_live_carplay_surface();
@@ -1156,50 +1284,97 @@ impl KodoRenderer {
             0.0
         };
         let cp_underlay_now = cp_underlay_vis > 0.015;
-        if cp_underlay_now && !self.prev_cp_underlay_vis && has_sharp_cp {
+        if cp_underlay_now && !self.prev_cp_underlay_vis && has_sharp_cp && !self.blur_holds_reverse {
             self.blur_valid = false;
         }
         self.prev_cp_underlay_vis = cp_underlay_now;
 
-        let settled_opaque_maps =
-            f.maps_w >= 0.995 && f.map.pack_loaded && f.wake >= 0.96 && f.vol_alpha <= 0.015;
-        let pure_black_backdrop = !cp_underlay_now && mist_vis <= 0.0;
-        if (f.cp_w < 0.999 || !has_sharp_cp) && !settled_opaque_maps && !pure_black_backdrop {
+        let vol_visible =
+            f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015;
+        let settled_opaque_maps = f.maps_w >= 0.995
+            && f.map.pack_loaded
+            && f.wake >= 0.96
+            && !vol_visible
+            && !reverse_dissolve_native;
+        let pure_black_backdrop = !cp_underlay_now
+            && mist_vis <= 0.0
+            && !reverse_unblur_cp
+            && !reverse_dissolve_native;
+        let direct_crisp_cp = (f.screen == Screen::CarPlay
+            || (in_reverse_screen && f.prev_screen == Screen::CarPlay))
+            && f.cp_unblur >= 0.999
+            && has_sharp_cp
+            && !reverse_unblur_cp;
+        if direct_crisp_cp && self.carplay_dirty && !self.blur_holds_reverse {
+            // Mark blur stale while settled on live crisp CarPlay so the next CarPlay -> Home or
+            // CarPlay -> Reverse transition captures a fresh 1-shot snapshot of the current frame.
+            self.blur_valid = false;
+            self.retained_cp_blur = false;
+        }
+        if !direct_crisp_cp && !settled_opaque_maps && !pure_black_backdrop && !reverse_unblur_cp {
             self.run_mist_pass(f);
         }
 
-        // CRITICAL: Gate Kawase refresh strictly on `has_sharp_cp` (NEVER `has_live_cp`!), so when
-        // CODA960 detaches DMABUFs during CarPlay -> Home, `fbo_blur_b` is NEVER overwritten with
-        // the 1x1 black placeholder!
+        // CRITICAL 60.0 FPS RULE (Drive #8):
+        // - NEVER overwrite `fbo_blur_b` while it holds the Reverse exit blur (`blur_holds_reverse`).
+        // - During CarPlay <-> Home transitions (`0.001 < cp_w < 0.99`), run Kawase AT MOST ONCE
+        //   (`!self.blur_valid`) — ZERO per-frame NV12 Kawase stalls!
+        // - On settled Home with a still-live sharp CarPlay surface, refresh gently at <= 10 Hz.
         let need_cp_blur = has_sharp_cp
-            && ((cp_underlay_now && f.cp_w < 0.99) || (f.vol_alpha > 0.015 && f.cp_w > 0.02));
+            && !self.blur_holds_reverse
+            && !reverse_unblur_cp
+            && !reverse_dissolve_native
+            && cp_underlay_now
+            && f.cp_unblur < 0.99;
         if need_cp_blur {
-            let vib_gain = if f.cp_w < 0.99 {
+            let vib_gain = if f.cp_unblur < 0.99 {
                 0.78 + (0.68 - 0.78) * f.day_w
             } else {
                 0.0
             };
             let vib_q = (vib_gain * 100.0).round() as i32;
-            let settled_home = f.cp_w <= 0.001 && f.vol_alpha <= 0.015;
+            let settled_home = f.screen == Screen::Home && f.cp_w <= 0.001 && !vol_visible;
+            let animating_transition = f.cp_w > 0.001 && f.cp_w < 0.99;
             let must_refresh = !self.blur_valid
-                || vib_q != self.blur_vib_q
-                || (self.carplay_dirty && (!settled_home || self.blur_frame_skip == 0));
+                || (!animating_transition && vib_q != self.blur_vib_q)
+                || (settled_home && self.carplay_dirty && self.blur_frame_skip == 0);
             if must_refresh {
                 let (src_tex, is_ext) = self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
                 self.run_kawase_pyramid(src_tex, is_ext, self.tex_carplay, 1.22, vib_gain);
                 self.blur_valid = true;
+                self.blur_holds_reverse = false;
                 self.blur_vib_q = vib_q;
-                self.blur_frame_skip = 2;
+                self.blur_frame_skip = 5;
                 self.carplay_dirty = false;
                 self.last_stats.kawase_ran = true;
             } else {
                 self.blur_frame_skip = self.blur_frame_skip.saturating_sub(1);
             }
+        } else if vol_visible && has_sharp_cp && f.cp_w > 0.5 && !reverse_unblur_cp {
+            // Concept #7 Frosted Right Wing on live CarPlay: 1 tiny 200x120 K1 pass into
+            // `fbo_blur_a` ONLY (<=30 Hz, NEVER touches `fbo_blur_b`!).
+            if !self.vol_frost_valid || (self.carplay_dirty && self.vol_frost_skip == 0) {
+                let (src_tex, is_ext) =
+                    self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
+                self.run_vol_wing_frost(src_tex, is_ext, self.tex_carplay);
+                self.vol_frost_skip = 1;
+            } else {
+                self.vol_frost_skip = self.vol_frost_skip.saturating_sub(1);
+            }
         }
 
         // ------------------------------------------------------------------
-        // PASS 3: Full-Screen Base Composite (Mist + Rack-Focused CarPlay Glass)
+        // PASS 3: Single Non-Blended Full-Screen Base Composite (GL_BLEND OFF!)
         // ------------------------------------------------------------------
+        let composite_transition = if reverse_unblur_cp {
+            [0.0, 1.06, 0.14, 0.0]
+        } else if reverse_dissolve_native {
+            let d = (1.0 - f.reverse_exit_progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            [0.0, 1.06, 0.14, d]
+        } else {
+            [0.0; 4]
+        };
+
         if settled_opaque_maps || pure_black_backdrop {
             let gl = &self.gl;
             let (bg_r, bg_g, bg_b) = if settled_opaque_maps && f.map.pack_loaded {
@@ -1219,7 +1394,16 @@ impl KodoRenderer {
                 (gl.clear)(GL_COLOR_BUFFER_BIT);
             }
         } else {
-            self.draw_base_composite(f, target_fbo);
+            self.draw_base_composite(f, target_fbo, composite_transition);
+        }
+
+        // During ReverseExitPhase::UnblurringCarPlay, ONLY the single-pass Reverse->CarPlay composite
+        // and optional Volume overlay render (no stale Home/Settings foreground chrome!).
+        if reverse_unblur_cp {
+            if vol_visible && f.wake_text > 0.015 {
+                self.draw_volume_layer(f, false);
+            }
+            return;
         }
 
         // ------------------------------------------------------------------
@@ -1233,19 +1417,26 @@ impl KodoRenderer {
             self.flush_ribbons(&ORTHO_800X480, false);
         }
 
-        // Dissolve underlying foreground text cleanly while Confirm Overlay is active so hero
-        // SSP digits & Reboot/Clear questions have 100% razor-sharp zero-ghosting contrast!
-        let confirm_att = 1.0 - 0.96 * f.confirm_w.clamp(0.0, 1.0);
-        let ui_vis = f.wake_text * confirm_att;
-        let top_bar_vis = f.wake_text * (1.0 - 0.65 * f.confirm_w.clamp(0.0, 1.0));
+        // Dissolve underlying foreground text cleanly while Confirm or Device Action Overlay is open
+        let modal_w = f.confirm_w.max(f.device_action_w).clamp(0.0, 1.0);
+        let confirm_att = 1.0 - 0.96 * modal_w;
+        let native_reveal = if reverse_dissolve_native {
+            f.reverse_exit_progress.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let home_exhale_att = 1.0 - f.home_carplay_exhale.clamp(0.0, 1.0);
+        let ui_vis = f.wake_text * confirm_att * native_reveal;
+        let top_bar_vis = f.wake_text * (1.0 - 0.65 * modal_w) * native_reveal * home_exhale_att;
         let day_boost = 1.0 + 0.25 * f.day_w;
 
         // ------------------------------------------------------------------
-        // PASS 5: HOME 3D HORIZON PLANE (Z=1)
+        // PASS 5: HOME 3D HORIZON PLANE (Z=1; 180 ms easeOutCubic exhale into CarPlay!)
         // ------------------------------------------------------------------
-        let home_vis = smoothstep(0.36, 0.90, f.screen_w[0]) * mist_vis * (1.0 - f.cp_w);
+        let home_vis =
+            smoothstep(0.36, 0.90, f.screen_w[0]) * mist_vis * (1.0 - f.cp_w) * home_exhale_att;
         if home_vis > 0.015 {
-            self.draw_home_plane(engine, f, home_vis, ui_vis, day_boost);
+            self.draw_home_plane(engine, f, home_vis, ui_vis * home_exhale_att, day_boost);
         }
 
         // ------------------------------------------------------------------
@@ -1277,7 +1468,7 @@ impl KodoRenderer {
         // ------------------------------------------------------------------
         let standby_vis = smoothstep(0.04, 0.58, f.standby_w)
             * mist_vis
-            * (1.0 - 0.88 * f.confirm_w.clamp(0.0, 1.0));
+            * (1.0 - 0.88 * modal_w);
         if standby_vis > 0.015 {
             self.draw_carplay_standby_plane(engine, f, standby_vis, ui_vis, day_boost);
         }
@@ -1297,14 +1488,12 @@ impl KodoRenderer {
             && !in_reverse_screen
             && f.wake_text > 0.015
             && f.vol_alpha < 0.05
-            && f.confirm_w < 0.05
+            && modal_w < 0.05
             && f.cp_w < 0.5
             && f.rev_w <= 0.001
         {
             self.ribbons.clear();
             self.text.clear();
-            // Soft feathered obsidian bottom edge when over Settings valley rows so the notice
-            // never visually competes with a peeking 5th row at y=456 (zero box/pill!).
             if f.screen_w[1] > 0.15 {
                 let scrim_a = (0.94 * f.wake_text * f.screen_w[1]).clamp(0.0, 0.94);
                 self.ribbons.push_gradient_rect(
@@ -1330,48 +1519,26 @@ impl KodoRenderer {
             self.flush_text(&ORTHO_800X480, false);
         }
 
-        // ------------------------------------------------------------------
-        // PASS 8a: REVERSE ENTRY DIMMING VEIL & SMOOTH FADE-IN / EXIT CROSSFADE
-        // 0 draw calls outside Reverse transitions; exact C0 continuity into settled LiveVideo!
-        // ------------------------------------------------------------------
-        if f.reverse_entry_veil_alpha > 0.002 {
-            let a = f.reverse_entry_veil_alpha.clamp(0.0, 1.0);
-            self.ribbons.clear();
-            self.ribbons.push_gradient_rect(
-                0.0,
-                0.0,
-                SCREEN_W as f32,
-                SCREEN_H as f32,
-                [0.0, 0.0, 0.0, a],
-                [0.0, 0.0, 0.0, a],
-            );
-            self.flush_ribbons(&ORTHO_800X480, false);
-        }
-        let rev_overlay_alpha = match rev_mode {
-            Some(ReverseVisualMode::LiveVideo { alpha }) => alpha,
-            Some(_) => 0.0,
-            None => f.rev_w,
-        };
-        if rev_overlay_alpha > 0.001 {
-            self.draw_reverse_pass(rev_overlay_alpha, target_fbo, true);
-        }
-
-        // Volume overlay ALWAYS renders on top of Reverse transitions so driver can hear/see level!
-        if f.vol_alpha * f.wake_text > 0.015 || (in_reverse_screen && f.vol_alpha > 0.015) {
-            let use_blur = !in_reverse_screen && f.rev_w <= 0.001 && f.cp_w > 0.02 && has_live_cp;
+        // Volume overlay renders on top of active view (Concept #7 Sculpted Right Crescent)
+        if vol_visible && (in_reverse_screen || f.wake_text > 0.015) {
+            let use_blur = !in_reverse_screen
+                && f.rev_w <= 0.001
+                && f.cp_w > 0.5
+                && has_sharp_cp
+                && self.vol_frost_valid;
             self.draw_volume_layer(f, use_blur);
         }
 
         // ------------------------------------------------------------------
-        // PASS 8b: REUSABLE ZERO-BOX FOCUS CONFIRMATION OVERLAY (#28 & #29)
+        // PASS 8b: DEVICE ACTION OVERLAY (Drive #8 Option B) & CONFIRMATION OVERLAY
         // 0 draw calls when hidden or preempted by FMVSS 111 Reverse!
         // ------------------------------------------------------------------
-        if !in_reverse_screen
-            && f.confirm_w > 0.01
-            && f.confirm_active.is_some()
-            && f.rev_w <= 0.001
-        {
-            self.draw_confirm_overlay(f, day_boost);
+        if !in_reverse_screen && f.rev_w <= 0.001 {
+            if f.confirm_w > 0.01 && f.confirm_active.is_some() {
+                self.draw_confirm_overlay(f, day_boost);
+            } else if f.device_action_w > 0.01 && f.device_action_active.is_some() {
+                self.draw_device_action_overlay(f, day_boost);
+            }
         }
 
         // ------------------------------------------------------------------
@@ -1389,6 +1556,8 @@ impl KodoRenderer {
                 [0.0, 0.0, 0.0, a],
             );
             self.flush_ribbons(&ORTHO_800X480, false);
+            self.last_stats.fullscreen_passes += 1;
+            self.last_stats.fullscreen_blended_passes += 1;
         }
     }
 

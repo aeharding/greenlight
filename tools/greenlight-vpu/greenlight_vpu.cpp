@@ -93,7 +93,28 @@ struct PresentMsg {
     uint32_t buf_idx;
     uint32_t seq;
     uint32_t fps_x10;
+    /// Drive #8 Auto Pearl <-> Night right-edge luma: `0x100 | avg_y (0..255)` when valid, `0` if unavailable.
+    uint32_t right_edge_luma;
 };
+
+static inline uint32_t sample_nv12_right_edge_luma(
+    const void* y_mem, size_t buf_len, int w, int h, int stride)
+{
+    if (!y_mem || w < 780 || h < 340 || stride < 780) return 0;
+    const size_t min_bytes = static_cast<size_t>(stride) * 340u;
+    if (buf_len < min_bytes) return 0;
+    const uint8_t* y = static_cast<const uint8_t*>(y_mem);
+    static const int kXs[4] = {688, 718, 748, 778};
+    static const int kYs[4] = {150, 210, 270, 330};
+    uint32_t sum = 0;
+    for (int j = 0; j < 4; ++j) {
+        const uint8_t* row = y + static_cast<size_t>(kYs[j]) * static_cast<size_t>(stride);
+        for (int i = 0; i < 4; ++i) {
+            sum += row[kXs[i]];
+        }
+    }
+    return 0x100u | ((sum + 8u) >> 4);
+}
 
 struct ReleaseMsg {
     uint32_t cmd;
@@ -564,9 +585,9 @@ struct VideoIpcClient {
         return true;
     }
 
-    bool send_present(uint32_t buf_idx, uint32_t seq, uint32_t fps_x10) {
+    bool send_present(uint32_t buf_idx, uint32_t seq, uint32_t fps_x10, uint32_t right_edge_luma = 0) {
         if (fd < 0) return false;
-        PresentMsg m{CMD_PRESENT, buf_idx, seq, fps_x10};
+        PresentMsg m{CMD_PRESENT, buf_idx, seq, fps_x10, right_edge_luma};
         ssize_t r = send(fd, &m, sizeof(m), MSG_DONTWAIT | MSG_NOSIGNAL);
         if (r != static_cast<ssize_t>(sizeof(m))) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return false;
@@ -1423,8 +1444,10 @@ struct Coda960AsyncDecoder {
             }
 
             if (dmabuf_registered && ipc.fd >= 0) {
+                uint32_t edge_luma = sample_nv12_right_edge_luma(
+                    cap_mem[cb.index], cap_len[cb.index], cap_w, cap_h, cap_stride);
                 cap_in_display[cb.index] = true;
-                if (!ipc.send_present(cb.index, out_seq, fps_x10)) {
+                if (!ipc.send_present(cb.index, out_seq, fps_x10, edge_luma)) {
                     qbuf_capture(cb.index);
                 }
             } else {

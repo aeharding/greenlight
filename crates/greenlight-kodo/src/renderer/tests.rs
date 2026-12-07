@@ -345,7 +345,22 @@ fn issue_43_worst_case_shared_vbo_crossfade_maps_and_confirm_zero_alloc() {
         ribbons.push_filled_polygon(&poly, [0.016, 0.043, 0.082, 1.0]);
         ribbons.push_map_polyline(&poly, 4.0, None, [0.35, 0.48, 0.62, 1.0], true);
     }
-    ribbons.push_volume_filament(0.75, 0.8, [0.96, 0.98, 1.0], 1.0, 1.2);
+    let mut vol_f = KodoFrameState {
+        vol_phase: crate::state::VolHudPhase::Shown,
+        vol_anim_t: 1.0,
+        vol_alpha: 1.0,
+        vol_norm: 0.75,
+        vol_remembered_norm: 0.75,
+        vol_energy: 0.8,
+        vol_wave_pulse: 0.6,
+        ..KodoFrameState::default()
+    };
+    let vol_m = crate::renderer::geometry::concept7_motion(vol_f.vol_phase, vol_f.vol_anim_t, 1.0);
+    ribbons.push_volume_crescent(&vol_f, &vol_m);
+    ribbons.push_volume_stream_icon(&vol_f, &vol_m);
+    vol_f.vol_pearl_w = 1.0;
+    ribbons.push_volume_crescent(&vol_f, &vol_m);
+    ribbons.push_volume_stream_icon(&vol_f, &vol_m);
     ribbons.push_tapered_h_beam(400.0, 388.0, 140.0, 1.0, 3.0, 1.0, [0.38, 0.65, 0.98, 0.9], 32);
 
     assert!(ribbons.vertices().len() <= MAX_RIBBON_VERTS);
@@ -730,6 +745,14 @@ mod mock_gl {
         _: *mut c_void,
     ) {
     }
+    pub static SCISSOR_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static LAST_SCISSOR_X: AtomicUsize = AtomicUsize::new(0);
+    pub static LAST_SCISSOR_W: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn mock_scissor(x: GLint, _y: GLint, width: GLsizei, _height: GLsizei) {
+        SCISSOR_CALLS.fetch_add(1, Ordering::SeqCst);
+        LAST_SCISSOR_X.store(x.max(0) as usize, Ordering::SeqCst);
+        LAST_SCISSOR_W.store(width.max(0) as usize, Ordering::SeqCst);
+    }
     unsafe extern "C" fn mock_shader_source(
         _: GLuint,
         _: GLsizei,
@@ -857,6 +880,7 @@ mod mock_gl {
             "glLinkProgram" => mock_link_program as *const c_void,
             "glPixelStorei" => mock_pixel_store_i as *const c_void,
             "glReadPixels" => mock_read_pixels as *const c_void,
+            "glScissor" => mock_scissor as *const c_void,
             "glShaderSource" => mock_shader_source as *const c_void,
             "glTexImage2D" => mock_tex_image_2d as *const c_void,
             "glTexParameteri" => mock_tex_parameter_i as *const c_void,
@@ -1574,7 +1598,7 @@ fn drive5_upload_reverse_rgb565_720x480_ping_pong_and_bounds() {
 }
 
 #[test]
-fn drive5_reverse_is_unobstructed_camera_feed_preserving_fade_and_failsafe() {
+fn drive8_reverse_single_pass_entry_settled_exit_and_failsafe() {
     use crate::state::KodoInput;
 
     let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1587,8 +1611,7 @@ fn drive5_reverse_is_unobstructed_camera_feed_preserving_fade_and_failsafe() {
     let dt = 1.0 / 60.0;
     let mut now = 0.0f64;
 
-    // 1. WarmingUpBlack (<= 1.5 s): renders underlying scene + 140 ms dimming veil (zero abrupt black cut,
-    //    zero parking guidelines, zero "Camera Signal Unavailable" banner!).
+    // 1. WarmingUp (<= 1.5 s): stays 100% crisp & unblurred on outgoing screen (0 blended veil!)
     engine.handle_input(
         KodoInput::ReverseCameraSignal {
             locked: false,
@@ -1599,18 +1622,14 @@ fn drive5_reverse_is_unobstructed_camera_feed_preserving_fade_and_failsafe() {
     engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
     now += dt as f64;
     engine.step(dt, now);
-    assert!(
-        engine.frame().reverse_entry_veil_alpha > 0.0
-            && engine.frame().reverse_entry_veil_alpha < 0.82
-    );
+    assert!(engine.frame().camera_warming_up);
+    assert_eq!(engine.frame().reverse_video_alpha, 0.0);
     renderer.render_frame(&engine, 0);
     let warmup_stats = renderer.last_stats();
-    assert!(
-        warmup_stats.draw_calls >= 2,
-        "WarmingUpBlack must render underlying scene + dimming veil instead of an abrupt black cut"
-    );
+    assert_eq!(warmup_stats.fullscreen_passes, 1);
+    assert_eq!(warmup_stats.fullscreen_blended_passes, 0);
 
-    // 2. LiveVideo mid-fade (0 < alpha < 0.999): renders underlying scene + veil + alpha-blended Reverse!
+    // 2. LiveVideo 200 ms entry crossfade: 1-shot Kawase on frame 0, then 1 single GL_BLEND-OFF pass!
     engine.handle_input(
         KodoInput::ReverseCameraSignal {
             locked: true,
@@ -1618,21 +1637,24 @@ fn drive5_reverse_is_unobstructed_camera_feed_preserving_fade_and_failsafe() {
         },
         now,
     );
-    for _ in 0..3 {
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    let entry_f0 = renderer.last_stats();
+    assert!(entry_f0.kawase_ran, "frame 0 of Reverse entry must snapshot outgoing blur once");
+    assert_eq!(entry_f0.fullscreen_passes, 1);
+    assert_eq!(entry_f0.fullscreen_blended_passes, 0);
+
+    for _ in 0..4 {
         now += dt as f64;
         engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert!(!st.kawase_ran, "frames 1..N of Reverse entry MUST NOT re-run Kawase");
+        assert_eq!(st.fullscreen_passes, 1);
+        assert_eq!(st.fullscreen_blended_passes, 0);
+        assert_eq!(st.draw_calls, 1);
     }
-    assert!(
-        engine.frame().reverse_video_alpha > 0.1 && engine.frame().reverse_video_alpha < 0.99,
-        "expected mid-fade alpha, got {}",
-        engine.frame().reverse_video_alpha
-    );
-    renderer.render_frame(&engine, 0);
-    let mid_fade_stats = renderer.last_stats();
-    assert!(
-        mid_fade_stats.draw_calls >= 2,
-        "LiveVideo mid-fade must crossfade Reverse smoothly over the dimmed scene"
-    );
 
     // 3. Settled LiveVideo (alpha >= 0.999, even with live CAN steering!): pure full-bleed camera feed (0 ribbons, 0 text)!
     engine.handle_input(KodoInput::SteeringAngleDeg(14.0), now);
@@ -1643,18 +1665,11 @@ fn drive5_reverse_is_unobstructed_camera_feed_preserving_fade_and_failsafe() {
     assert!(engine.frame().reverse_video_alpha >= 0.999);
     renderer.render_frame(&engine, 0);
     let settled_stats = renderer.last_stats();
-    assert_eq!(
-        settled_stats.ribbon_verts, 0,
-        "settled LiveVideo must emit ZERO ribbon vertices (OEM camera provides calibrated guidelines)"
-    );
-    assert_eq!(
-        settled_stats.text_verts, 0,
-        "settled LiveVideo must emit ZERO text vertices (no 'R' badge)"
-    );
-    assert_eq!(
-        settled_stats.draw_calls, 1,
-        "settled LiveVideo must be a single full-bleed camera composite draw call"
-    );
+    assert_eq!(settled_stats.ribbon_verts, 0);
+    assert_eq!(settled_stats.text_verts, 0);
+    assert_eq!(settled_stats.draw_calls, 1);
+    assert_eq!(settled_stats.fullscreen_passes, 1);
+    assert_eq!(settled_stats.fullscreen_blended_passes, 0);
 
     // 4. SignalUnavailable (> 1.5 s timeout / signal loss): ZERO ribbons + FMVSS 111 unavailable banner!
     engine.handle_input(
@@ -1677,7 +1692,7 @@ fn drive5_reverse_is_unobstructed_camera_feed_preserving_fade_and_failsafe() {
 }
 
 #[test]
-fn drive5_bt_forget_cancel_and_confirm_renderer_parity() {
+fn drive8_device_action_overlay_cancel_and_confirm_renderer_parity() {
     use crate::state::{HardKey, KodoInput, PairedDeviceUi, SettingCategoryId, Screen};
 
     let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1700,22 +1715,26 @@ fn drive5_bt_forget_cancel_and_confirm_renderer_parity() {
         engine.step(dt, now);
     }
 
-    // 1. Focused non-connecting row (default vs row_forget_focus amber underline beam adds ribbons!)
+    // 1. Clean paired device row renders cleanly with zero cramped "Connect | Forget" split!
     renderer.render_frame(&engine, 0);
     let idle_stats = renderer.last_stats();
     assert!(idle_stats.ribbon_verts > 0 && idle_stats.text_verts > 0);
 
-    engine.handle_input(KodoInput::KeyPress(HardKey::Right), now);
-    assert!(engine.frame().row_forget_focus);
-    renderer.render_frame(&engine, 0);
-    let forget_foc_stats = renderer.last_stats();
-    assert!(
-        forget_foc_stats.ribbon_verts > idle_stats.ribbon_verts,
-        "row_forget_focus must emit warm-amber 54px underline beam on focused paired row"
-    );
-
-    // 2. Forget confirmation overlay (warm amber palette, zero panics)
+    // 2. Pushing row 0 opens Kodo Device Action Overlay (Connect | Forget | Cancel)
     engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    assert!(engine.frame().device_action_active.is_some());
+    for _ in 0..20 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    let action_stats = renderer.last_stats();
+    assert!(action_stats.ribbon_verts > 0 && action_stats.text_verts > 100);
+
+    // Rotate to Forget -> Push opens warm-amber 2-step Confirm overlay
+    engine.handle_input(KodoInput::CommanderRotate(1), now);
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    assert!(engine.frame().confirm_active.is_some());
     for _ in 0..20 {
         now += dt as f64;
         engine.step(dt, now);
@@ -1724,8 +1743,9 @@ fn drive5_bt_forget_cancel_and_confirm_renderer_parity() {
     let modal_stats = renderer.last_stats();
     assert!(modal_stats.text_verts > 150);
 
-    // Cancel modal -> Connect row 0 ("Connecting… | Cancel" + focus beam)
+    // Cancel confirm -> open Device Action -> Connect row 0 ("Connecting… | Cancel" + focus beam)
     engine.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
     engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
     assert!(engine.paired_devices()[0].connecting);
     for _ in 0..30 {
@@ -1741,10 +1761,9 @@ fn drive5_bt_forget_cancel_and_confirm_renderer_parity() {
         idle_stats.ribbon_verts
     );
 
-    // 3. Settings -> CarPlay active pairing countdown + Cancel + paired rows render cleanly
+    // 3. Settings -> CarPlay clean paired rows render cleanly
     engine.handle_input(KodoInput::GoScreen(Screen::Settings), now);
     engine.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay), now);
-    engine.set_pairing_state(true, 112.0, false, "Mazda Greenlight");
     engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
     for _ in 0..20 {
         now += dt as f64;
@@ -1753,6 +1772,383 @@ fn drive5_bt_forget_cancel_and_confirm_renderer_parity() {
     renderer.render_frame(&engine, 0);
     let settings_stats = renderer.last_stats();
     assert!(settings_stats.ribbon_verts > 0 && settings_stats.text_verts > 0);
+}
+
+/// PERMANENT HARD GATE (Drive #8 — Alexander's 60.0 FPS Vivante GC2000 Fill-Rate Contract):
+///
+/// Exhaustively asserts across EVERY settled view AND EVERY 60 Hz frame of EVERY transition
+/// phase (Reverse warmup, Reverse 200 ms entry crossfade, Reverse->CarPlay blur/hold/unblur,
+/// Reverse->Home blur/dissolve, CarPlay->Home + DMABUF detach, Home->CarPlay exhale/hold/unblur,
+/// and ACC-OFF exhale) that:
+/// 1. `fullscreen_passes <= 1` on EVERY frame (never stack two 800x480 passes on GC2000!)
+/// 2. `fullscreen_blended_passes == 0` on EVERY frame (never alpha-blend an 800x480 veil!)
+/// 3. Kawase blur runs AT MOST ONCE per transition window (`0` during warmup, blur-hold,
+///    unblur, native dissolve, retained Home->CarPlay, and ACC-OFF exhale!).
+#[test]
+fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
+    use crate::state::{
+        AudioSource, HardKey, KodoInput, PairedDeviceUi, ReverseExitPhase, Screen,
+    };
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let mut engine = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    let assert_frame_budget = |label: &str, stats: FrameDrawStats| {
+        assert!(
+            stats.fullscreen_passes <= 1,
+            "GC2000 HARD GATE FAILED [{label}]: fullscreen_passes={} > 1 ({stats:?})",
+            stats.fullscreen_passes
+        );
+        assert_eq!(
+            stats.fullscreen_blended_passes, 0,
+            "GC2000 HARD GATE FAILED [{label}]: fullscreen_blended_passes={} != 0 ({stats:?})",
+            stats.fullscreen_blended_passes
+        );
+    };
+
+    // ── A. ALL SETTLED VIEWS ─────────────────────────────────────────────
+    for _ in 0..30 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    assert_frame_budget("settled:Home_disconnected", renderer.last_stats());
+
+    for (label, screen) in [
+        ("settled:Settings", Screen::Settings),
+        ("settled:Fm", Screen::Fm),
+        ("settled:Maps_empty", Screen::Maps),
+        ("settled:Standby_Pairing", Screen::CarPlayStandby),
+    ] {
+        engine.handle_input(KodoInput::GoScreen(screen), now);
+        for _ in 0..40 {
+            now += dt as f64;
+            engine.step(dt, now);
+        }
+        renderer.render_frame(&engine, 0);
+        assert_frame_budget(label, renderer.last_stats());
+    }
+
+    // Settled USB Audio
+    engine.handle_input(KodoInput::GoScreen(Screen::Fm), now);
+    engine.handle_input(KodoInput::SetAudioSource(AudioSource::Usb), now);
+    for _ in 0..25 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    assert_frame_budget("settled:Usb", renderer.last_stats());
+
+    // Settled Standby DeviceList
+    engine.set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", false, false)]);
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    for _ in 0..30 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    assert_frame_budget("settled:Standby_DeviceList", renderer.last_stats());
+
+    // Settled live external-OES CarPlay
+    engine.handle_input(KodoInput::CarPlayConnected(true), now);
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    renderer.set_external_carplay_texture(Some((91, true)));
+    for _ in 0..30 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    let cp_settled = renderer.last_stats();
+    assert_frame_budget("settled:CarPlay_live", cp_settled);
+    assert!(!cp_settled.kawase_ran);
+    assert_eq!(cp_settled.draw_calls, 1);
+
+    // ── B. CARPLAY -> REVERSE WARMUP (~1.2 s) ────────────────────────────
+    engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: false,
+            warming_up: true,
+        },
+        now,
+    );
+    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    let mut warmup_kawase = 0u32;
+    for _ in 0..72 {
+        now += dt as f64;
+        engine.step(dt, now);
+        // Simulate live 60 fps NV12 CarPlay frames still arriving during warmup!
+        renderer.set_external_carplay_texture(Some((91, true)));
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("transition:CarPlay_to_Reverse_Warmup", st);
+        if st.kawase_ran {
+            warmup_kawase += 1;
+        }
+    }
+    assert_eq!(
+        warmup_kawase, 0,
+        "Reverse warmup MUST run 0 Kawase passes (stayed crisp on live CarPlay!)"
+    );
+
+    // ── C. REVERSE LOCKED ENTRY CROSSFADE (200 ms) + MID-FADE DMABUF STOP ─
+    engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        now,
+    );
+    let mut entry_kawase = 0u32;
+    for frame_i in 0..16 {
+        now += dt as f64;
+        engine.step(dt, now);
+        if frame_i == 7 {
+            // Simulate iOS pausing CarPlay stream 118 ms after Borrow mid-crossfade!
+            renderer.snapshot_carplay_blur_before_detach(engine.frame().day_w);
+            renderer.set_external_carplay_texture(None);
+            engine.handle_input(KodoInput::CarPlayVideoReady(false), now);
+        }
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("transition:Reverse_Entry_200ms", st);
+        if st.kawase_ran {
+            entry_kawase += 1;
+        }
+    }
+    assert!(
+        entry_kawase <= 1,
+        "Reverse 200 ms entry crossfade MUST run <= 1 Kawase snapshot total, ran {entry_kawase}"
+    );
+    assert!(engine.frame().reverse_video_alpha >= 0.999);
+    renderer.render_frame(&engine, 0);
+    assert_frame_budget("settled:Reverse_LiveVideo", renderer.last_stats());
+
+    // ── D. REVERSE -> CARPLAY (BLUR 160ms + HOLD + UNBLUR 240ms) ─────────
+    engine.handle_input(KodoInput::ReverseChanged { engaged: false }, now);
+    let mut rev_exit_cp_kawase = 0u32;
+    // Phase 1: Blurring (160 ms)
+    for _ in 0..12 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("transition:Reverse_Exit_Blurring", st);
+        if st.kawase_ran {
+            rev_exit_cp_kawase += 1;
+        }
+    }
+    assert_eq!(engine.frame().reverse_exit_phase, ReverseExitPhase::HoldingCarPlay);
+    // Phase 2: HoldingCarPlay (serene still blurred Reverse awaiting fresh CarPlay IDR)
+    for _ in 0..24 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("transition:Reverse_Exit_HoldingCarPlay", st);
+        assert!(!st.kawase_ran, "HoldingCarPlay MUST run 0 Kawase passes");
+    }
+    // Phase 3: Fresh CarPlay IDR binds -> UnblurringCarPlay (240 ms)
+    renderer.set_external_carplay_texture(Some((92, true)));
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    for _ in 0..18 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("transition:Reverse_Exit_UnblurringCarPlay", st);
+        assert!(!st.kawase_ran, "UnblurringCarPlay MUST run 0 Kawase passes");
+    }
+    assert_eq!(rev_exit_cp_kawase, 1, "Reverse->CarPlay MUST run exactly 1 Kawase snapshot");
+    assert_eq!(engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+
+    // ── E. CARPLAY -> HOME (+ LIVE NV12 FRAMES + MID-TRANSITION DETACH) ──
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    let mut cp_to_home_kawase = 0u32;
+    for frame_i in 0..36 {
+        now += dt as f64;
+        engine.step(dt, now);
+        if frame_i < 6 {
+            // Exact Drive #7 stress repro: live NV12 CarPlay frames still arriving during Home exit!
+            renderer.set_external_carplay_texture(Some((92, true)));
+        } else if frame_i == 6 {
+            renderer.snapshot_carplay_blur_before_detach(engine.frame().day_w);
+            renderer.set_external_carplay_texture(None);
+            engine.handle_input(KodoInput::CarPlayVideoReady(false), now);
+        }
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("transition:CarPlay_to_Home", st);
+        if st.kawase_ran {
+            cp_to_home_kawase += 1;
+        }
+    }
+    assert!(
+        cp_to_home_kawase <= 1,
+        "CarPlay->Home MUST run <= 1 Kawase snapshot even with arriving NV12 frames, ran {cp_to_home_kawase}"
+    );
+    assert!(renderer.has_live_carplay_surface(), "Home must retain blurred CarPlay bokeh");
+    renderer.render_frame(&engine, 0);
+    assert_frame_budget("settled:Home_RetainedCarPlayBlur", renderer.last_stats());
+
+    // ── F. HOME -> CARPLAY (180ms EXHALE + BLUR HOLD + 240ms UNBLUR) ─────
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    let mut home_to_cp_kawase = 0u32;
+    for frame_i in 0..42 {
+        now += dt as f64;
+        engine.step(dt, now);
+        if frame_i == 18 {
+            renderer.set_external_carplay_texture(Some((93, true)));
+            engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+        }
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("transition:Home_to_CarPlay", st);
+        if st.kawase_ran {
+            home_to_cp_kawase += 1;
+        }
+    }
+    assert_eq!(
+        home_to_cp_kawase, 0,
+        "Home->CarPlay with retained Home blur MUST run 0 Kawase passes"
+    );
+
+    // ── G. REVERSE -> HOME (BLUR 160ms + DISSOLVE TO NATIVE 220ms) ───────
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    renderer.set_external_carplay_texture(None);
+    engine.handle_input(KodoInput::CarPlayVideoReady(false), now);
+    for _ in 0..25 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        now,
+    );
+    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    for _ in 0..16 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        assert_frame_budget("transition:Home_to_Reverse", renderer.last_stats());
+    }
+    engine.handle_input(KodoInput::ReverseChanged { engaged: false }, now);
+    let mut rev_exit_home_kawase = 0u32;
+    for _ in 0..32 {
+        now += dt as f64;
+        engine.step(dt, now);
+        let phase = engine.frame().reverse_exit_phase;
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("transition:Reverse_Exit_to_Home", st);
+        if phase == ReverseExitPhase::DissolvingToNative {
+            assert!(!st.kawase_ran, "DissolvingToNative MUST run 0 Kawase passes");
+        }
+        if phase != ReverseExitPhase::Idle && st.kawase_ran {
+            rev_exit_home_kawase += 1;
+        }
+    }
+    assert_eq!(
+        rev_exit_home_kawase, 1,
+        "Reverse->Home MUST run exactly 1 Kawase snapshot"
+    );
+    assert_eq!(engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+
+    // ── H. ACC-OFF HORIZON EXHALE (220 ms) ───────────────────────────────
+    engine.handle_input(KodoInput::WakeSleep { awake: false }, now);
+    for _ in 0..16 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("transition:ACC_OFF_Exhale", st);
+        assert!(!st.kawase_ran, "ACC-OFF exhale MUST run 0 Kawase passes");
+    }
+
+    // ── I. CONCEPT #7 SCULPTED RIGHT CRESCENT VOLUME HUD (PEARL + NIGHT + REVERSE) ──
+    // Wake cleanly back to live CarPlay, verify scissor-clipped x=528..800 right wing,
+    // 0 words/digits (text_verts == 0), <= 1 fullscreen pass, 0 blended fullscreen passes,
+    // 0 4-pass Kawase runs, and fbo_blur_b NEVER clobbered!
+    engine.handle_input(KodoInput::WakeSleep { awake: true }, now);
+    engine.handle_input(KodoInput::CarPlayConnected(true), now);
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    renderer.set_external_carplay_texture(Some((77, true)));
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    for _ in 0..30 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    // Bright Daylight Maps right-edge luma -> Pearl; trigger Volume Ignition -> Shown -> Retract
+    engine.handle_input(KodoInput::RightEdgeLuma(Some(236)), now);
+    engine.handle_input(KodoInput::VolumeDelta(2), now);
+    mock_gl::SCISSOR_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..24 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("concept7:CarPlay_Daylight_Pearl", st);
+        assert!(
+            !st.kawase_ran,
+            "Concept #7 Volume HUD on CarPlay MUST NOT run 4-pass Kawase (uses 1-pass 200x120 K1 frost in fbo_blur_a!)"
+        );
+        assert_eq!(
+            st.text_verts, 0,
+            "Concept #7 Pure Icon Volume HUD MUST emit ZERO text vertices (no words, no digits!)"
+        );
+    }
+    assert!(mock_gl::SCISSOR_CALLS.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    assert_eq!(
+        mock_gl::LAST_SCISSOR_X.load(std::sync::atomic::Ordering::SeqCst),
+        528
+    );
+    assert_eq!(
+        mock_gl::LAST_SCISSOR_W.load(std::sync::atomic::Ordering::SeqCst),
+        272
+    );
+
+    // Concept #7 Volume HUD during settled Reverse: 0 4-pass Kawase, 0 text, <=1 fullscreen pass!
+    engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        now,
+    );
+    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    for _ in 0..16 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    engine.handle_input(KodoInput::RightEdgeLuma(Some(42)), now);
+    engine.handle_input(KodoInput::VolumeDelta(-1), now);
+    for _ in 0..20 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("concept7:Reverse_Night_Smoked", st);
+        assert!(
+            !st.kawase_ran,
+            "Concept #7 Volume HUD in Reverse MUST NOT run 4-pass Kawase"
+        );
+        assert_eq!(
+            st.text_verts, 0,
+            "Concept #7 Pure Icon Volume HUD in Reverse MUST emit ZERO text vertices"
+        );
+    }
 }
 
 #[test]

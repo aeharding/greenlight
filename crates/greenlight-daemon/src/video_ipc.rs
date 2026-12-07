@@ -4,7 +4,8 @@
 //! Protocol (`/run/greenlight/video.sock`):
 //! - `REGISTER_BUFFERS` (cmd=1, 36 bytes + `SCM_RIGHTS` DMABUF fds): sent once when CODA960
 //!   negotiates stream geometry (800x480 YUV420).
-//! - `PRESENT` (cmd=2, 16 bytes): sent for every decoded VPU capture buffer index.
+//! - `PRESENT` (cmd=2, 16 or 20 bytes): sent for every decoded VPU capture buffer index,
+//!   optionally carrying `< 1 us` right-edge NV12 Y-plane luma (`0x100 | avg_y`) for Auto Pearl <-> Night!
 //! - `STOP` (cmd=3, 4 bytes): sent when stream ends.
 //! - `RELEASE` (cmd=10, 8 bytes, server -> client): sent immediately once IPU1 VSYNC has flipped
 //!   away from a buffer (or when a frame is skipped/overlay hidden) so CODA960 can QBUF it safely!
@@ -34,6 +35,8 @@ pub struct RegisterBuffersMsg {
     pub buf_size: u32,
 }
 
+const LEGACY_PRESENT_MSG_LEN: usize = 16;
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct PresentMsg {
@@ -41,6 +44,8 @@ pub struct PresentMsg {
     pub buf_idx: u32,
     pub seq: u32,
     pub fps_x10: u32,
+    /// Optional Drive #8 Auto Pearl <-> Night right-edge luma: `0x100 | avg_y` when valid, `0` otherwise.
+    pub right_edge_luma: u32,
 }
 
 #[repr(C)]
@@ -57,6 +62,7 @@ pub enum VideoEvent {
     },
     Present {
         buf_idx: u32,
+        right_edge_luma: Option<u8>,
     },
     Stopped,
 }
@@ -187,9 +193,19 @@ impl VideoIpcServer {
                 }
                 Some(VideoEvent::Registered { info, fds })
             }
-            CMD_PRESENT if n >= std::mem::size_of::<PresentMsg>() => {
-                let p = unsafe { ptr::read_unaligned(payload.as_ptr() as *const PresentMsg) };
-                Some(VideoEvent::Present { buf_idx: p.buf_idx })
+            CMD_PRESENT if n >= LEGACY_PRESENT_MSG_LEN => {
+                let buf_idx = u32::from_ne_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                let right_edge_luma = if n >= std::mem::size_of::<PresentMsg>() {
+                    let raw =
+                        u32::from_ne_bytes([payload[16], payload[17], payload[18], payload[19]]);
+                    ((raw & 0x100) != 0).then_some((raw & 0xFF) as u8)
+                } else {
+                    None
+                };
+                Some(VideoEvent::Present {
+                    buf_idx,
+                    right_edge_luma,
+                })
             }
             CMD_STOP => Some(VideoEvent::Stopped),
             _ => None,

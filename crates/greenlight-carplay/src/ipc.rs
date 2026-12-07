@@ -224,6 +224,14 @@ impl ContinuityEnvelope {
                         reason: "must be finite and within -24.0..=+12.0 dB",
                     });
                 }
+                ContinuityCommand::DisconnectSession {
+                    bt_mac: Some(mac), ..
+                } if mac.is_empty() || mac.len() > 32 || mac.chars().any(char::is_control) => {
+                    return Err(ContinuityIpcError::InvalidField {
+                        field: "bt_mac",
+                        reason: "must be non-empty, <= 32 chars, without control characters",
+                    });
+                }
                 _ => {}
             }
         }
@@ -289,6 +297,14 @@ pub enum ContinuityCommand {
     },
     /// Adjust independent CarPlay spoken navigation (`AltAudio`) software gain (`-24.0..=+12.0` dB).
     SetNavGain { gain_db: f32 },
+    /// Tear down any active CarPlay RTSP/iAP2 session and optionally clear `bt-last.txt` +
+    /// in-memory auto-reconnect targets (emitted on Forget Paired Device / Clear All Pairings).
+    DisconnectSession {
+        #[serde(default)]
+        clear_bt_last: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bt_mac: Option<String>,
+    },
 }
 
 /// Events sent from `greenlight-carplay-rx` -> `greenlightd`.

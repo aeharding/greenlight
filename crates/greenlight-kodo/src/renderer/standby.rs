@@ -184,6 +184,8 @@ impl KodoRenderer {
                 self.str_buf.clear();
                 if let Some(dev) = connecting_dev {
                     let _ = write!(self.str_buf, "Connecting to {}…", dev.name.as_str());
+                } else if let Some(conn) = devices.iter().find(|d| d.connected) {
+                    let _ = write!(self.str_buf, "Connected · {}", conn.name.as_str());
                 } else if f.carplay_status == CarPlayLinkStatus::Connecting
                     && !f.carplay_device_name.is_empty()
                 {
@@ -261,7 +263,7 @@ impl KodoRenderer {
                         )
                     };
                     if let Some(dev) = devices.get(i) {
-                        let name_max_w = if is_foc || dev.connecting { 410.0 } else { 460.0 };
+                        let name_max_w = if dev.connecting { 410.0 } else { 490.0 };
                         self.text.push_truncated(
                             dev.name.as_str(),
                             name_max_w,
@@ -318,92 +320,32 @@ impl KodoRenderer {
                                     16,
                                 );
                             }
-                        } else if is_foc {
-                            // Focused non-connecting row: "Connect"/"Connected" | "Forget"
-                            let (pri_txt, pri_w, pri_col) = if dev.connected {
-                                (
-                                    "Connected",
-                                    FontWeight::Medium,
-                                    [0.525, 0.937, 0.675, alpha],
-                                )
-                            } else if !f.row_forget_focus {
-                                ("Connect", FontWeight::Medium, [1.0, 1.0, 1.0, alpha])
-                            } else {
-                                (
-                                    "Connect",
-                                    FontWeight::Regular,
-                                    [0.796, 0.835, 0.882, day_mix(0.76, 0.88, f.day_w) * alpha],
-                                )
-                            };
+                        } else if dev.connected {
+                            // Clean Commander-first paired row: emerald "Connected ›" (Push opens Device Action Overlay)
                             self.text.push_text(
-                                pri_txt,
-                                636.0,
-                                y,
-                                pri_w,
-                                19.0,
-                                TextAlign::Right,
-                                pri_col,
-                            );
-                            self.ribbons.push_segment(
-                                652.0,
-                                y - 9.0,
-                                652.0,
-                                y + 9.0,
-                                1.2,
-                                [1.0, 1.0, 1.0, 0.22 * alpha],
-                                false,
-                            );
-                            let (fgt_w, fgt_col) = if f.row_forget_focus {
-                                (FontWeight::Medium, [0.992, 0.902, 0.541, alpha])
-                            } else {
-                                (
-                                    FontWeight::Regular,
-                                    [0.992, 0.860, 0.560, day_mix(0.76, 0.88, f.day_w) * alpha],
-                                )
-                            };
-                            self.text.push_text(
-                                "Forget",
+                                "Connected  ›",
                                 736.0,
                                 y,
-                                fgt_w,
-                                19.0,
-                                TextAlign::Right,
-                                fgt_col,
-                            );
-                            if f.row_forget_focus {
-                                self.ribbons.push_tapered_h_beam(
-                                    705.0,
-                                    y + 22.0,
-                                    27.0,
-                                    1.4,
-                                    3.6,
-                                    1.25,
-                                    [0.992, 0.840, 0.480, 0.84 * standby_vis * day_boost],
-                                    16,
-                                );
-                            }
-                        } else {
-                            // Unfocused non-connecting row: clean minimal zero-clutter status
-                            let (st_txt, st_col) = if dev.connected {
-                                ("Connected", [0.525, 0.937, 0.675, alpha])
-                            } else {
-                                (
-                                    "Connect  ›",
-                                    [0.804, 0.851, 0.902, day_mix(0.80, 0.92, f.day_w) * alpha],
-                                )
-                            };
-                            self.text.push_text(
-                                st_txt,
-                                736.0,
-                                y,
-                                if dev.connected {
-                                    FontWeight::Medium
-                                } else {
-                                    FontWeight::Regular
-                                },
+                                FontWeight::Medium,
                                 20.0,
                                 TextAlign::Right,
-                                st_col,
+                                [0.525, 0.937, 0.675, alpha],
+                            );
+                        } else {
+                            // Clean idle paired row: subtle chevron › (Push opens Connect / Forget / Cancel overlay)
+                            let chev_col = if is_foc {
+                                [1.0, 1.0, 1.0, alpha]
+                            } else {
+                                [0.804, 0.851, 0.902, day_mix(0.72, 0.86, f.day_w) * alpha]
+                            };
+                            self.text.push_text(
+                                "›",
+                                736.0,
+                                y,
+                                FontWeight::Medium,
+                                24.0,
+                                TextAlign::Right,
+                                chev_col,
                             );
                         }
                     } else {

@@ -221,17 +221,45 @@ uniform float uCpBgVis;
 uniform float uWake;
 uniform float uDayW;
 uniform float uRevW;
+uniform vec4  uTransition; // x=revBlurMix, y=zoomOverride, z=smokeOverride, w=dstBlurDissolve
 
 void main() {
     // Flip V for top-down 2D texture uploads (`uCarPlaySharp` / `uReverseTex`) vs bottom-up GL FBOs (`uMistTex` / `uCarPlayBlur`).
     vec2 uvTop = vec2(vUv.x, 1.0 - vUv.y);
 
-    // Safety Rule (FMVSS 111): direct hardware Reverse feed (opaque when GL_BLEND off at uRevW=1.0,
-    // premultiplied alpha crossfade when GL_BLEND on during 160 ms fade-in / 220 ms exit!).
-    if (uRevW > 0.001) {
-        vec3 revCol = texture2D(uReverseTex, uvTop).rgb;
-        float revA = clamp(uRevW, 0.0, 1.0);
-        gl_FragColor = vec4(revCol * revA, revA);
+    // Single-pass GL_BLEND-OFF Reverse feed & optical blur transitions (Drive #8, locked 60.0 fps):
+    // - Settled LiveVideo (bm<=0.001): 1 texture fetch (uReverseTex)
+    // - Blurred Reverse hold (bm>=0.999): 1 100x60 texture fetch (uCarPlayBlur)
+    // - 200 ms entry / 160 ms exit blur: 1 single non-blended mix pass (0 overdraw!)
+    if (uRevW > 0.5) {
+        float bm = clamp(uTransition.x, 0.0, 1.0);
+        vec3 col;
+        if (bm <= 0.001) {
+            col = texture2D(uReverseTex, uvTop).rgb;
+        } else {
+            float rz = max(uTransition.y, 1.0);
+            vec2 zBlurUv = clamp((vUv - 0.5) / rz + 0.5, 0.0, 1.0);
+            vec3 blurCol = texture2D(uCarPlayBlur, zBlurUv).rgb * (1.0 - clamp(uTransition.z, 0.0, 1.0));
+            if (bm >= 0.999) {
+                col = blurCol;
+            } else {
+                vec3 revCol = texture2D(uReverseTex, uvTop).rgb;
+                col = mix(revCol, blurCol, bm);
+            }
+        }
+        gl_FragColor = vec4(col, 1.0);
+        return;
+    }
+
+    // Reverse Exit Phase 3 -> CarPlay (240 ms easeOutQuart single-pass rack-focus 1.06x -> 1.00x)
+    if (uTransition.y > 0.5 && uTransition.w <= 0.001) {
+        float t = clamp(uCpW, 0.0, 1.0);
+        float zoom = mix(uTransition.y, 1.0, t);
+        vec2 zoomedFbo = clamp((vUv - 0.5) / zoom + 0.5, 0.0, 1.0);
+        vec2 zoomedTop = clamp((uvTop - 0.5) / zoom + 0.5, 0.0, 1.0);
+        vec3 blurCol = texture2D(uCarPlayBlur, zoomedFbo).rgb * (1.0 - clamp(uTransition.z, 0.0, 1.0) * (1.0 - t));
+        vec3 sharpCol = texture2D(uCarPlaySharp, zoomedTop).rgb;
+        gl_FragColor = vec4(mix(blurCol, sharpCol, t), 1.0);
         return;
     }
 
@@ -276,6 +304,14 @@ void main() {
         outCol = mix(cpCol * cpWakeVis, smokedMist, overlayAlpha);
     }
 
+    // Reverse Exit Phase 3 -> Native screen (220 ms easeOutCubic single-pass cross-dissolve)
+    if (uTransition.w > 0.001) {
+        float rz = max(uTransition.y, 1.0);
+        vec2 zBlurUv = clamp((vUv - 0.5) / rz + 0.5, 0.0, 1.0);
+        vec3 revBlurCol = texture2D(uCarPlayBlur, zBlurUv).rgb * (1.0 - clamp(uTransition.z, 0.0, 1.0));
+        outCol = mix(outCol, revBlurCol, clamp(uTransition.w, 0.0, 1.0));
+    }
+
     gl_FragColor = vec4(outCol, 1.0);
 }
 "#;
@@ -304,14 +340,39 @@ uniform float uCpBgVis;
 uniform float uWake;
 uniform float uDayW;
 uniform float uRevW;
+uniform vec4  uTransition;
 
 void main() {
     vec2 uvTop = vec2(vUv.x, 1.0 - vUv.y);
 
-    if (uRevW > 0.001) {
-        vec3 revCol = texture2D(uReverseTex, uvTop).rgb;
-        float revA = clamp(uRevW, 0.0, 1.0);
-        gl_FragColor = vec4(revCol * revA, revA);
+    if (uRevW > 0.5) {
+        float bm = clamp(uTransition.x, 0.0, 1.0);
+        vec3 col;
+        if (bm <= 0.001) {
+            col = texture2D(uReverseTex, uvTop).rgb;
+        } else {
+            float rz = max(uTransition.y, 1.0);
+            vec2 zBlurUv = clamp((vUv - 0.5) / rz + 0.5, 0.0, 1.0);
+            vec3 blurCol = texture2D(uCarPlayBlur, zBlurUv).rgb * (1.0 - clamp(uTransition.z, 0.0, 1.0));
+            if (bm >= 0.999) {
+                col = blurCol;
+            } else {
+                vec3 revCol = texture2D(uReverseTex, uvTop).rgb;
+                col = mix(revCol, blurCol, bm);
+            }
+        }
+        gl_FragColor = vec4(col, 1.0);
+        return;
+    }
+
+    if (uTransition.y > 0.5 && uTransition.w <= 0.001) {
+        float t = clamp(uCpW, 0.0, 1.0);
+        float zoom = mix(uTransition.y, 1.0, t);
+        vec2 zoomedFbo = clamp((vUv - 0.5) / zoom + 0.5, 0.0, 1.0);
+        vec2 zoomedTop = clamp((uvTop - 0.5) / zoom + 0.5, 0.0, 1.0);
+        vec3 blurCol = texture2D(uCarPlayBlur, zoomedFbo).rgb * (1.0 - clamp(uTransition.z, 0.0, 1.0) * (1.0 - t));
+        vec3 sharpCol = texture2D(uCarPlaySharp, zoomedTop).rgb;
+        gl_FragColor = vec4(mix(blurCol, sharpCol, t), 1.0);
         return;
     }
 
@@ -349,6 +410,13 @@ void main() {
         float cpWakeVis = mix(mistVis, smoothstep(0.42, 0.98, uWake), uCpW);
 
         outCol = mix(cpCol * cpWakeVis, smokedMist, overlayAlpha);
+    }
+
+    if (uTransition.w > 0.001) {
+        float rz = max(uTransition.y, 1.0);
+        vec2 zBlurUv = clamp((vUv - 0.5) / rz + 0.5, 0.0, 1.0);
+        vec3 revBlurCol = texture2D(uCarPlayBlur, zBlurUv).rgb * (1.0 - clamp(uTransition.z, 0.0, 1.0));
+        outCol = mix(outCol, revBlurCol, clamp(uTransition.w, 0.0, 1.0));
     }
 
     gl_FragColor = vec4(outCol, 1.0);
@@ -521,16 +589,18 @@ void main() {
 }
 "#;
 
-/// Pass 6: Volume 112px progressive vertical Kawase blur + smoked-obsidian scrim (`y = 368..480`).
-/// Runs ONLY on the bottom 112px strip when `vol_alpha > 0.015`.
+/// Pass 6: Concept #7 Sculpted Right Crescent frosted optical right wing (`x = 528..800`).
+/// Scissor-clipped (`272x480`, 34% of screen) with concentric 7-stop Gaussian-bell feather around
+/// `(975, 240)`, Auto Daylight Pearl <-> Night Smoked tint stops, and Night whisper tip glow.
+/// Samples 1-pass 200x120 K1 frost in `fbo_blur_a` (0 new FBOs, never clobbers `fbo_blur_b`!).
 pub const VOL_VEIL_VERT: &str = r#"
 attribute vec2 aPos;
+varying vec2 vScreenPx;
 varying vec2 vScreenUv;
-varying float vStripT;
 void main() {
-    // aPos.x in [0..800], aPos.y in [368..480]
+    // aPos.x in [528..800], aPos.y in [0..480]
+    vScreenPx = aPos;
     vScreenUv = vec2(aPos.x / 800.0, 1.0 - aPos.y / 480.0);
-    vStripT = clamp((aPos.y - 368.0) / 112.0, 0.0, 1.0);
     float ndcX = (aPos.x / 400.0) - 1.0;
     float ndcY = 1.0 - (aPos.y / 240.0);
     gl_Position = vec4(ndcX, ndcY, 0.0, 1.0);
@@ -546,31 +616,89 @@ precision mediump float;
 #endif
 #endif
 
+varying vec2 vScreenPx;
 varying vec2 vScreenUv;
-varying float vStripT;
 
 uniform sampler2D uBlurTex;
-uniform float uAlpha;
-uniform float uUseBlur;
+uniform vec4 uVolParams;  // (veilA, veilReach, pearlW, useBlur)
+uniform vec4 uTipGlow;    // (tipX, tipY, tipAlpha, 0.0)
+uniform vec3 uAccentRgb;  // Night stream ambient glow accent
+
+float evalMask7(float t) {
+    float a0 = mix(1.00, 0.92, clamp(t / 0.18, 0.0, 1.0));
+    float a1 = mix(a0,   0.72, clamp((t - 0.18) / 0.18, 0.0, 1.0));
+    float a2 = mix(a1,   0.46, clamp((t - 0.36) / 0.18, 0.0, 1.0));
+    float a3 = mix(a2,   0.22, clamp((t - 0.54) / 0.18, 0.0, 1.0));
+    float a4 = mix(a3,   0.06, clamp((t - 0.72) / 0.16, 0.0, 1.0));
+    return     mix(a4,   0.00, clamp((t - 0.88) / 0.12, 0.0, 1.0));
+}
+
+float evalPearlTint(float t) {
+    float a0 = mix(0.58, 0.44, clamp(t / 0.24, 0.0, 1.0));
+    float a1 = mix(a0,   0.26, clamp((t - 0.24) / 0.24, 0.0, 1.0));
+    float a2 = mix(a1,   0.10, clamp((t - 0.48) / 0.24, 0.0, 1.0));
+    float a3 = mix(a2,   0.03, clamp((t - 0.72) / 0.16, 0.0, 1.0));
+    return     mix(a3,   0.00, clamp((t - 0.88) / 0.12, 0.0, 1.0));
+}
+
+float evalNightTint(float t) {
+    float a0 = mix(0.46, 0.32, clamp(t / 0.28, 0.0, 1.0));
+    float a1 = mix(a0,   0.16, clamp((t - 0.28) / 0.28, 0.0, 1.0));
+    float a2 = mix(a1,   0.05, clamp((t - 0.56) / 0.24, 0.0, 1.0));
+    return     mix(a2,   0.00, clamp((t - 0.80) / 0.20, 0.0, 1.0));
+}
+
+float evalPearlScrim(float t) {
+    float a0 = mix(0.72, 0.44, clamp(t / 0.34, 0.0, 1.0));
+    float a1 = mix(a0,   0.14, clamp((t - 0.34) / 0.34, 0.0, 1.0));
+    return     mix(a1,   0.00, clamp((t - 0.68) / 0.32, 0.0, 1.0));
+}
+
+float evalNightScrim(float t) {
+    float a0 = mix(0.58, 0.34, clamp(t / 0.36, 0.0, 1.0));
+    float a1 = mix(a0,   0.10, clamp((t - 0.36) / 0.34, 0.0, 1.0));
+    return     mix(a1,   0.00, clamp((t - 0.70) / 0.30, 0.0, 1.0));
+}
 
 void main() {
-    // Progressive vertical blur reveal (0.0 -> 0.44 -> 0.94 -> 1.0)
-    float blurMask = smoothstep(0.0, 0.68, vStripT);
-    // Smoked-obsidian readability scrim (0.0 -> 0.22 -> 0.64 -> 0.88)
-    float scrimA = mix(
-        mix(0.0, 0.22, smoothstep(0.0, 0.38, vStripT)),
-        mix(0.64, 0.88, smoothstep(0.72, 1.0, vStripT)),
-        smoothstep(0.38, 0.72, vStripT)
-    );
+    float veilA     = uVolParams.x;
+    float veilReach = uVolParams.y;
+    float pearlW    = uVolParams.z;
+    float useBlur   = uVolParams.w;
 
-    vec3 blurRgb = texture2D(uBlurTex, vScreenUv).rgb;
-    float blurA = blurMask * uUseBlur * uAlpha;
-    float finalScrim = scrimA * uAlpha;
+    float dist   = length(vScreenPx - vec2(975.0, 240.0));
+    float rInner = mix(165.0, 196.0, veilReach);
+    float rOuter = mix(215.0, 440.0, veilReach);
 
-    // Premultiplied composite: blurred video beneath smoked obsidian scrim
-    vec3 rgb = blurRgb * blurA * (1.0 - finalScrim);
-    float a = clamp(blurA + finalScrim * (1.0 - blurA), 0.0, 1.0);
-    if (a < 0.003) discard;
-    gl_FragColor = vec4(rgb, a);
+    float maskT = clamp((dist - rInner) / max(rOuter - rInner, 1.0), 0.0, 1.0);
+    float tintT = clamp((dist - 175.0) / max(rOuter - 175.0, 1.0), 0.0, 1.0);
+
+    float mask   = evalMask7(maskT);
+    float tintA  = mix(evalNightTint(tintT),  evalPearlTint(tintT),  pearlW);
+    float scrimA = mix(evalNightScrim(tintT), evalPearlScrim(tintT), pearlW);
+
+    vec3 nightRgb = vec3(0.0157, 0.0314, 0.0549); // rgb(4,8,14)
+    vec3 pearlRgb = vec3(0.9882, 0.9961, 1.0000); // rgb(252,254,255)
+    vec3 tintRgb  = mix(nightRgb, pearlRgb, pearlW);
+
+    vec3 blurRgb  = texture2D(uBlurTex, vScreenUv).rgb;
+    vec3 frostRgb = mix(blurRgb, tintRgb, tintA);
+
+    float wingA   = mix(scrimA, mask, useBlur) * veilA;
+    vec3 wingRgb  = mix(tintRgb, frostRgb, useBlur);
+    vec3 outPrem  = wingRgb * wingA;
+    float outA    = wingA;
+
+    // Whisper-faint ambient stream glow breathing near the active tip in Night mode
+    if (uTipGlow.z > 0.001) {
+        float tipD = length(vScreenPx - uTipGlow.xy);
+        float tipF = 1.0 - clamp((tipD - 8.0) / 122.0, 0.0, 1.0);
+        float tipA = tipF * uTipGlow.z;
+        outPrem = uAccentRgb * tipA + outPrem * (1.0 - tipA);
+        outA    = clamp(tipA + outA * (1.0 - tipA), 0.0, 1.0);
+    }
+
+    if (outA < 0.003) discard;
+    gl_FragColor = vec4(outPrem, outA);
 }
 "#;

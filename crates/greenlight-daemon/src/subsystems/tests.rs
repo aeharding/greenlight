@@ -2156,3 +2156,210 @@ fn drive7_alt_audio_state_acquires_nav_focus_and_emits_independent_set_nav_gain(
     assert_eq!(engine.frame().vol_stream, KodoAudioStream::Music);
     assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(5, false));
 }
+
+#[test]
+fn drive8_delayed_reverse_borrow_waits_for_cvbs_lock_and_skips_orphan_unborrow() {
+    use greenlight_carplay::{BorrowReason, ModeTransferType};
+
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // Connect live CarPlay and focus Screen::CarPlay
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+        },
+        100,
+        &mut engine,
+        0.1,
+    );
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), 0.12);
+    subsys.sync_local_screen_owner(Screen::CarPlay, 120, &mut engine, 0.12);
+    while subsys.pop_continuity_cmd().is_some() {}
+
+    // 1. Shift into Reverse: FMVSS 111 ModeArbitrator locks immediately at 0 ms, Commander keys are
+    //    blocked, BUT wire ChangeModes(Borrow) is DEFERRED until CAMERA_SIGNAL: locked=true!
+    subsys.on_reverse_changed(true, 1_000, &mut engine, 1.0);
+    assert!(subsys.modes.is_reverse_active());
+    assert!(!subsys.is_reverse_screen_borrowed());
+    assert_eq!(engine.frame().screen, Screen::Reverse);
+    assert!(
+        subsys.pop_continuity_cmd().is_none(),
+        "MUST NOT send ChangeModes(Borrow) during ~1.2 s ADV7182 warmup"
+    );
+    // Commander Home/Nav keys remain blocked at 0 ms during warmup!
+    let _ = subsys.handle_button(CarKey::Home, true, 1_100, &mut engine, 1.1);
+    let _ = subsys.handle_button(CarKey::Home, false, 1_150, &mut engine, 1.15);
+    assert_eq!(engine.frame().screen, Screen::Reverse);
+
+    // 2. Quick R -> D before CVBS ever locks: restores CarPlay cleanly with ZERO orphan Unborrow!
+    subsys.on_reverse_changed(false, 1_500, &mut engine, 1.5);
+    assert!(!subsys.modes.is_reverse_active());
+    assert!(!subsys.is_reverse_screen_borrowed());
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    let mut cmds = Vec::new();
+    while let Some(c) = subsys.pop_continuity_cmd() {
+        cmds.push(c);
+    }
+    assert!(
+        !cmds.iter().any(|c| matches!(
+            c,
+            ContinuityCommand::ChangeModes { request }
+                if request.screen.is_some_and(|s| s.transfer == ModeTransferType::Unborrow)
+        )),
+        "shifting R->D during warmup MUST NOT emit an orphan Unborrow: {cmds:?}"
+    );
+
+    // 3. Full Reverse cycle: CVBS lock flushes ChangeModes(Borrow), exit flushes Unborrow + Keyframe!
+    subsys.on_reverse_changed(true, 2_000, &mut engine, 2.0);
+    assert!(!subsys.is_reverse_screen_borrowed());
+    assert!(subsys.pop_continuity_cmd().is_none());
+
+    subsys.on_reverse_camera_signal(true, false);
+    assert!(subsys.is_reverse_screen_borrowed());
+    match subsys.pop_continuity_cmd() {
+        Some(ContinuityCommand::ChangeModes { request }) => {
+            let scr = request.screen.expect("screen Borrow");
+            assert_eq!(scr.transfer, ModeTransferType::Borrow);
+            assert_eq!(scr.entity, Entity::Accessory);
+            assert_eq!(scr.reason, Some(BorrowReason::ReverseCamera));
+        }
+        other => panic!("expected deferred Borrow on CVBS lock, got {other:?}"),
+    }
+
+    // Shifting out of R flushes Unborrow + RequestKeyframe immediately!
+    subsys.on_reverse_changed(false, 5_000, &mut engine, 5.0);
+    assert!(!subsys.is_reverse_screen_borrowed());
+    let mut exit_cmds = Vec::new();
+    while let Some(c) = subsys.pop_continuity_cmd() {
+        exit_cmds.push(c);
+    }
+    assert!(exit_cmds.iter().any(|c| matches!(
+        c,
+        ContinuityCommand::ChangeModes { request }
+            if request.screen.is_some_and(|s| {
+                s.transfer == ModeTransferType::Unborrow
+                    && s.reason == Some(BorrowReason::ReverseCamera)
+            })
+    )));
+    assert!(exit_cmds.contains(&ContinuityCommand::RequestKeyframe));
+
+    // 4. SignalUnavailable (> 1.5 s camera fault) ALSO flushes Borrow so iOS pauses CarPlay cleanly!
+    subsys.on_reverse_changed(true, 6_000, &mut engine, 6.0);
+    subsys.on_reverse_camera_signal(false, true);
+    assert!(subsys.is_reverse_screen_borrowed());
+    assert!(matches!(
+        subsys.pop_continuity_cmd(),
+        Some(ContinuityCommand::ChangeModes { .. })
+    ));
+}
+
+#[test]
+fn drive8_forget_and_clear_pairings_emit_disconnect_session_and_prevent_discoverability_paused_loop() {
+    use crate::pairing::{BtBackendEvent, ForgetDeviceOutcome, MockBluetoothBackend, PairingController};
+
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+    let mut pairing = PairingController::new(MockBluetoothBackend::default());
+
+    // Simulate active wireless CarPlay session with paired iPhone
+    pairing
+        .backend_mut()
+        .pending_events
+        .push(BtBackendEvent::PairedDevices(vec![(
+            "E4:53:41:B8:C2:05".into(),
+            "Alex's iPhone".into(),
+        )]));
+    pairing.tick(1_000, &mut engine, 1.0);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+        },
+        1_100,
+        &mut engine,
+        1.1,
+    );
+    pairing.on_carplay_session_state(true, Some("Alex's iPhone"), 1_100, &mut engine, 1.1);
+    while subsys.pop_continuity_cmd().is_some() {}
+    while subsys.pop_directive().is_some() {}
+
+    // Forget the active phone -> returns MAC + was_active_or_last=true -> emits DisconnectSession!
+    let outcome = pairing
+        .forget_device(0, "Alex's iPhone", &mut engine, 2.0)
+        .expect("ForgetDeviceOutcome");
+    assert_eq!(
+        outcome,
+        ForgetDeviceOutcome {
+            bt_mac: Some("E4:53:41:B8:C2:05".into()),
+            was_active_or_last: true,
+        }
+    );
+    subsys.on_disconnect_carplay_session(
+        outcome.bt_mac,
+        outcome.was_active_or_last,
+        2_000,
+        &mut engine,
+        2.0,
+    );
+    assert_eq!(
+        subsys.pop_continuity_cmd(),
+        Some(ContinuityCommand::DisconnectSession {
+            clear_bt_last: true,
+            bt_mac: Some("E4:53:41:B8:C2:05".into()),
+        })
+    );
+    assert!(!subsys.modes.carplay_connected());
+    assert!(!engine.frame().carplay_live);
+
+    // Immediately starting Bluetooth pairing MUST enable Discoverable cleanly (ZERO "Discoverability Paused" loop!)
+    pairing.start_pairing(2_100, &mut engine);
+    assert!(
+        pairing.is_discoverable(),
+        "post-Forget Pair New iPhone MUST enable Discoverable cleanly instead of hitting carplay_live guard!"
+    );
+    assert_eq!(pairing.backend().discoverable_calls.last(), Some(&(true, 120)));
+
+    // Clear All Pairings emits DisconnectSession with bt_mac: None
+    while subsys.pop_continuity_cmd().is_some() {}
+    pairing.clear_all_pairings(&mut engine, 3.0);
+    subsys.on_disconnect_carplay_session(None, true, 3_000, &mut engine, 3.0);
+    assert_eq!(
+        subsys.pop_continuity_cmd(),
+        Some(ContinuityCommand::DisconnectSession {
+            clear_bt_last: true,
+            bt_mac: None,
+        })
+    );
+}
+
+#[test]
+fn drive8_authoritative_bose_stream_volume_hookup_routes_all_three_streams_without_boot_popup() {
+    use greenlight_kodo::state::{AudioStream as KodoStream, VolHudPhase};
+
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+    let _ = engine.step(0.5, 0.5);
+
+    // 1. Unsolicited boot TAU status syncs silently (ZERO boot popup!)
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Media, 14, 63, false, 100, &mut engine, 0.6);
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+    assert_eq!(engine.frame().vol_alpha, 0.0);
+
+    // 2. Authoritative Bose hardware Navigation / Voice (0x019b bit 7/6) -> Kodo Nav cyan
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Navigation, 22, 63, false, 200, &mut engine, 0.7);
+    assert_eq!(engine.frame().vol_stream, KodoStream::Nav);
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Entering);
+
+    // 3. Authoritative Bose hardware Telephony (0x019b bit 5) -> Kodo Phone mint even while HUD open!
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Telephony, 28, 63, false, 300, &mut engine, 0.8);
+    assert_eq!(engine.frame().vol_stream, KodoStream::Phone);
+
+    // 4. Authoritative Bose Media mute -> Kodo Music muted
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Media, 14, 63, true, 400, &mut engine, 0.9);
+    assert_eq!(engine.frame().vol_stream, KodoStream::Music);
+    assert!(engine.frame().vol_muted);
+}

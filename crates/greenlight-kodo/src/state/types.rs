@@ -25,41 +25,111 @@ pub const UNINSTALL_HOLD_SECS: f32 = 2.0;
 pub const UNINSTALL_HOLD_DECAY_SECS: f32 = 0.18;
 /// Quiet first-boot removable-USB bottom notice copy (#55).
 pub const FIRST_BOOT_USB_NOTICE: &str = "Greenlight ready — you can remove the USB drive";
-/// Crisp cubic ease-out fade-in duration (`160 ms`) once backup camera signal locks (Drive #7).
-pub const REVERSE_FADE_IN_SECS: f32 = 0.160;
-/// Fast obsidian dimming veil duration (`140 ms`, `0.0 -> 0.82`) while ADV7182 locks CVBS (Drive #7).
-pub const REVERSE_WARMUP_VEIL_SECS: f32 = 0.140;
-/// Peak obsidian veil opacity (`0.82`) over underlying live scene during Reverse camera warm-up.
-pub const REVERSE_WARMUP_VEIL_MAX: f32 = 0.82;
-/// Smooth Reverse exit crossfade duration (`220 ms` cubic ease-out `1.0 -> 0.0`, Drive #7).
-pub const REVERSE_EXIT_FADE_SECS: f32 = 0.220;
+/// Smooth single-pass Reverse entry optical crossfade (`200 ms easeOutCubic`) once CVBS locks (Drive #8).
+pub const REVERSE_ENTRY_TRANSITION_SECS: f32 = 0.200;
+/// Alias for [`REVERSE_ENTRY_TRANSITION_SECS`] (200 ms single-pass crossfade on CVBS lock).
+pub const REVERSE_FADE_IN_SECS: f32 = REVERSE_ENTRY_TRANSITION_SECS;
+/// Reverse exit Phase 1: crisp Reverse (1.00x) -> blurred Reverse glass (1.06x, 0.14 smoke) over `160 ms easeOutCubic`.
+pub const REVERSE_EXIT_BLUR_SECS: f32 = 0.160;
+/// Reverse exit Phase 3 (to CarPlay): blurred Reverse (1.06x) -> crisp CarPlay (1.00x) over `240 ms easeOutQuart`.
+pub const REVERSE_EXIT_CARPLAY_UNBLUR_SECS: f32 = 0.240;
+/// Reverse exit Phase 3 (to native Home/Settings/FM/Maps): blurred Reverse -> destination over `220 ms easeOutCubic`.
+pub const REVERSE_EXIT_NATIVE_DISSOLVE_SECS: f32 = 0.220;
+/// Safety ceiling (`4.0 s`) for holding blurred Reverse while waiting for fresh CarPlay DMABUF.
+pub const REVERSE_EXIT_HOLD_TIMEOUT_SECS: f32 = 4.0;
+/// Home -> CarPlay horizon & typography exhale (`180 ms easeOutCubic` with `-2%` subtle Z-recede).
+pub const HOME_TO_CARPLAY_EXHALE_SECS: f32 = 0.180;
+/// Home -> CarPlay rack-focus un-blur (`240 ms easeOutQuart`, `1.18x -> 1.00x`) starting once DMABUF binds.
+pub const CARPLAY_UNBLUR_SECS: f32 = 0.240;
 /// Maximum warm-up grace window (`1.5 s`) suppressing "Camera Signal Unavailable" while ADV7182 locks.
 pub const REVERSE_WARMUP_TIMEOUT_SECS: f32 = 1.50;
 /// Issue #58 ACC-OFF Horizon Exhale duration (`220 ms` cubic ease-in-out; fits `<= 250 ms` quiesce).
 pub const ACC_OFF_EXHALE_SECS: f32 = 0.220;
+/// Concept #7 Sculpted Right Crescent Volume HUD: Kodo Crescent Ignition duration (`280 ms`).
+pub const VOL_ENTER_SECS: f32 = 0.280;
+/// Concept #7 Sculpted Right Crescent Volume HUD: Kodo Eclipse Retract duration (`320 ms`).
+pub const VOL_EXIT_SECS: f32 = 0.320;
+/// Concept #7 Volume HUD hold duration while active/unmuted (`1.8 s`).
+pub const VOL_HOLD_ACTIVE_SECS: f32 = 1.80;
+/// Concept #7 Volume HUD hold duration while muted (`2.0 s`).
+pub const VOL_HOLD_MUTED_SECS: f32 = 2.00;
+/// Auto Pearl <-> Night hysteresis upper threshold (`Y >= 168` -> Daylight Pearl).
+pub const VOL_PEARL_ON_LUMA: u8 = 168;
+/// Auto Pearl <-> Night hysteresis lower threshold (`Y <= 132` -> Night Smoked).
+pub const VOL_PEARL_OFF_LUMA: u8 = 132;
 
-/// Cubic ease-out (`1 - (1 - t)^3`) opacity curve over [`REVERSE_FADE_IN_SECS`] (160 ms).
+/// Unit-range cubic ease-in (`t^3`) clamped to `0.0..=1.0`.
 #[inline]
-pub fn reverse_fade_ease_out(elapsed_s: f32) -> f32 {
-    let t = (elapsed_s / REVERSE_FADE_IN_SECS).clamp(0.0, 1.0);
+pub fn ease_in_cubic_01(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * u * u
+}
+
+/// Unit-range cubic ease-out (`1 - (1 - t)^3`) clamped to `0.0..=1.0`.
+#[inline]
+pub fn ease_out_cubic_01(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+/// Unit-range quartic ease-out (`1 - (1 - t)^4`) clamped to `0.0..=1.0`.
+#[inline]
+pub fn ease_out_quart_01(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv * inv
+}
+
+/// Unit-range cubic ease-in-out clamped to `0.0..=1.0`.
+#[inline]
+pub fn ease_in_out_cubic_01(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    if u < 0.5 {
+        4.0 * u * u * u
+    } else {
+        let f = -2.0 * u + 2.0;
+        1.0 - 0.5 * f * f * f
+    }
+}
+
+/// Concept #7 Sculpted Right Crescent Volume HUD choreography phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VolHudPhase {
+    #[default]
+    Hidden,
+    /// `280 ms` Kodo Crescent Ignition unfurling symmetrically from the live-volume anchor ember.
+    Entering,
+    /// Settled hold (`1.8 s` active / `2.0 s` muted / infinite while touch-dragging).
+    Shown,
+    /// `320 ms` Kodo Eclipse Retract folding symmetrically back into the live-volume anchor ember.
+    Exiting,
+}
+
+/// Cubic ease-out (`1 - (1 - t)^3`) for `elapsed_s / duration_s`.
+#[inline]
+pub fn ease_out_cubic(elapsed_s: f32, duration_s: f32) -> f32 {
+    if duration_s <= 0.0 {
+        return 1.0;
+    }
+    let t = (elapsed_s / duration_s).clamp(0.0, 1.0);
     let inv = 1.0 - t;
     1.0 - inv * inv * inv
 }
 
-/// Fast obsidian dimming veil curve (`0.0 -> 0.82` over [`REVERSE_WARMUP_VEIL_SECS`], 140 ms).
+/// Quartic ease-out (`1 - (1 - t)^4`) for silky rack-focus CarPlay un-blur.
 #[inline]
-pub fn reverse_warmup_veil_alpha(elapsed_s: f32) -> f32 {
-    let t = (elapsed_s / REVERSE_WARMUP_VEIL_SECS).clamp(0.0, 1.0);
+pub fn ease_out_quart(elapsed_s: f32, duration_s: f32) -> f32 {
+    if duration_s <= 0.0 {
+        return 1.0;
+    }
+    let t = (elapsed_s / duration_s).clamp(0.0, 1.0);
     let inv = 1.0 - t;
-    REVERSE_WARMUP_VEIL_MAX * (1.0 - inv * inv * inv)
+    1.0 - inv * inv * inv * inv
 }
 
-/// Smooth Reverse exit crossfade curve (`start_alpha -> 0.0` over [`REVERSE_EXIT_FADE_SECS`], 220 ms).
+/// Cubic ease-out (`1 - (1 - t)^3`) curve over [`REVERSE_ENTRY_TRANSITION_SECS`] (200 ms).
 #[inline]
-pub fn reverse_exit_fade_ease_out(elapsed_s: f32, start_alpha: f32) -> f32 {
-    let t = (elapsed_s / REVERSE_EXIT_FADE_SECS).clamp(0.0, 1.0);
-    let inv = 1.0 - t;
-    start_alpha.clamp(0.0, 1.0) * (inv * inv)
+pub fn reverse_fade_ease_out(elapsed_s: f32) -> f32 {
+    ease_out_cubic(elapsed_s, REVERSE_ENTRY_TRANSITION_SECS)
 }
 
 /// Issue #58 ACC-OFF Horizon Exhale curve (`start_wake -> 0.0` cubic ease-in-out over 220 ms).
@@ -68,6 +138,43 @@ pub fn acc_off_exhale_wake(elapsed_s: f32, start_wake: f32) -> f32 {
     let t = (elapsed_s / ACC_OFF_EXHALE_SECS).clamp(0.0, 1.0);
     let ease = t * t * (3.0 - 2.0 * t);
     start_wake.clamp(0.0, 1.0) * (1.0 - ease)
+}
+
+/// Clean-slate single-pass Reverse exit choreography (Drive #8 — 0 stacked GL_BLEND passes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReverseExitPhase {
+    #[default]
+    Idle,
+    /// Phase 1 (160 ms easeOutCubic): crisp Reverse (1.00x) -> blurred Reverse (1.06x, 0.14 smoke).
+    Blurring,
+    /// Phase 2 (wait for fresh CarPlay DMABUF): serene still blurred Reverse (1.06x, 0.14 smoke).
+    HoldingCarPlay,
+    /// Phase 3 (240 ms easeOutQuart on fresh DMABUF): blurred Reverse (1.06x) -> crisp CarPlay (1.00x).
+    UnblurringCarPlay,
+    /// Phase 3 (220 ms easeOutCubic to native view): blurred Reverse (1.06x) -> destination scene.
+    DissolvingToNative,
+}
+
+/// Kodo Device Action Overlay state for Commander-first paired iPhone actions (Drive #8 Option B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceActionState {
+    pub index: usize,
+    pub name: StackStr<32>,
+    pub connected: bool,
+    /// 0 = Connect / Open CarPlay (default), 1 = Forget, 2 = Cancel.
+    pub focus_idx: usize,
+}
+
+impl DeviceActionState {
+    /// Horizontal center X for action button `focus_idx` (`0 -> 185`, `1 -> 400`, `2 -> 615`).
+    #[inline]
+    pub const fn focus_x_for(idx: usize) -> f32 {
+        match idx {
+            0 => 185.0,
+            1 => 400.0,
+            _ => 615.0,
+        }
+    }
 }
 
 pub const MAP_ZOOM_MIN: f32 = 11.0;
@@ -650,6 +757,13 @@ pub enum KodoInput {
     /// Issue #54/#55: Zero-SD storage, first-boot USB notice, vehicle safety interlocks, verified USB Key,
     /// and Step-3 lifecycle operation status snapshot.
     SystemLifecycleUpdated(SystemLifecycleUiState),
+    /// Drive #8: Authoritative sharp CarPlay DMABUF/SHM video frame readiness (`true` ONLY once a
+    /// live sharp frame is bound on GPU; drives serene blur-hold until crisp frame arrives!).
+    CarPlayVideoReady(bool),
+    /// Drive #8 Concept #7: Average luminance (`0..=255`) sampled from the right edge
+    /// (`x=680..780, y=140..340`) of live CarPlay/Reverse video (`None` on native screens / no video)
+    /// for Auto Daylight Pearl <-> Night Smoked Volume HUD adaptation (`>=168` Pearl, `<=132` Night).
+    RightEdgeLuma(Option<u8>),
 }
 
 /// Zero-allocation `Copy` payload mirroring `greenlight_hal::VehicleSettingValue` for [`KodoAction`].
@@ -865,13 +979,22 @@ pub struct KodoFrameState {
     pub has_live_steering: bool,
     pub camera_signal_live: bool,
     /// True while on Reverse and awaiting ADV7182 signal lock within [`REVERSE_WARMUP_TIMEOUT_SECS`].
+    /// During warmup the outgoing view stays 100% crisp & unblurred (0 veil, 60.0 fps!).
     pub camera_warming_up: bool,
-    /// Crisp 160 ms cubic ease-out (`1 - (1 - t)^3`) opacity (`0.0..=1.0`) for locked Reverse video.
+    /// Smooth 200 ms `easeOutCubic` Reverse entry crossfade progress (`0.0 -> 1.0`) once CVBS locks.
     pub reverse_video_alpha: f32,
-    /// Fast 140 ms obsidian dimming veil (`0.0..=0.82`) over underlying live scene while locking CVBS.
-    pub reverse_entry_veil_alpha: f32,
+    /// Clean-slate Reverse exit transition phase (`Blurring` -> `HoldingCarPlay` -> `UnblurringCarPlay`/`DissolvingToNative`).
+    pub reverse_exit_phase: ReverseExitPhase,
+    /// Eased progress (`0.0..=1.0`) within the active [`ReverseExitPhase`].
+    pub reverse_exit_progress: f32,
     /// True when Reverse should display the FMVSS 111 `"Camera Signal Unavailable"` notice.
     pub reverse_signal_unavailable: bool,
+    /// True once a sharp live CarPlay video frame (DMABUF/SHM) is currently bound on GPU.
+    pub carplay_video_ready: bool,
+    /// Home -> CarPlay horizon & typography exhale (`0.0..=1.0` over `180 ms easeOutCubic`).
+    pub home_carplay_exhale: f32,
+    /// CarPlay rack-focus un-blur (`0.0` = blurred 1.18x hold, `1.0` = crisp 1.00x CarPlay over `240 ms easeOutQuart`).
+    pub cp_unblur: f32,
 
     pub cam_z: f32,
     pub cam_vel: f32,
@@ -908,12 +1031,15 @@ pub struct KodoFrameState {
     pub standby_mode: StandbyMode,
     pub standby_row_idx: usize,
     pub standby_row_y: f32,
-    /// True when HardKey::Right focused the secondary `"Forget"` action on a paired-device row.
-    pub row_forget_focus: bool,
     pub pairing_active: bool,
     pub pairing_remaining_s: f32,
     pub pairing_expired: bool,
     pub bt_adapter_name: StackStr<32>,
+
+    // Commander-First Device Action Overlay (Drive #8 Option B; 0 ms Reverse preempted!)
+    pub device_action_active: Option<DeviceActionState>,
+    pub device_action_w: f32,
+    pub device_action_focus_x: f32,
 
     // Reusable Zero-Box Confirmation Overlay (#28, #29, #55; 0 ms Reverse preempted!)
     pub confirm_active: Option<ConfirmKind>,
@@ -963,9 +1089,17 @@ pub struct KodoFrameState {
     pub usb_playing: bool,
     pub usb_pos_s: f32,
 
-    // Volume
+    // Volume (Drive #8 Concept #7 Sculpted Right Crescent)
+    pub vol_phase: VolHudPhase,
+    pub vol_anim_t: f32,
     pub vol_alpha: f32,
     pub vol_norm: f32,
+    pub vol_remembered_norm: f32,
+    pub vol_energy: f32,
+    pub vol_wave_pulse: f32,
+    pub vol_mute_s: f32,
+    pub vol_pearl_w: f32,
+    pub vol_tick_flash: [f32; 3],
     pub vol_label_w: f32,
     pub vol_rgb: [f32; 3],
     pub vol_stream: AudioStream,
@@ -1009,8 +1143,12 @@ impl Default for KodoFrameState {
             camera_signal_live: true,
             camera_warming_up: false,
             reverse_video_alpha: 0.0,
-            reverse_entry_veil_alpha: 0.0,
+            reverse_exit_phase: ReverseExitPhase::Idle,
+            reverse_exit_progress: 0.0,
             reverse_signal_unavailable: false,
+            carplay_video_ready: true,
+            home_carplay_exhale: 0.0,
+            cp_unblur: 0.0,
             cam_z: 1.0,
             cam_vel: 0.0,
             cam_pose: [0.0; 4],
@@ -1040,11 +1178,13 @@ impl Default for KodoFrameState {
             standby_mode: StandbyMode::Pairing,
             standby_row_idx: 0,
             standby_row_y: STANDBY_ROW_TOP,
-            row_forget_focus: false,
             pairing_active: false,
             pairing_remaining_s: PAIRING_WINDOW_SECS,
             pairing_expired: false,
             bt_adapter_name: StackStr::from_str_trunc("Mazda Greenlight"),
+            device_action_active: None,
+            device_action_w: 0.0,
+            device_action_focus_x: DeviceActionState::focus_x_for(0),
             confirm_active: None,
             confirm_w: 0.0,
             confirm_focus_right: false,
@@ -1081,8 +1221,16 @@ impl Default for KodoFrameState {
             usb_idx: 0,
             usb_playing: true,
             usb_pos_s: 134.0,
+            vol_phase: VolHudPhase::Hidden,
+            vol_anim_t: 0.0,
             vol_alpha: 0.0,
             vol_norm: 0.60,
+            vol_remembered_norm: 0.60,
+            vol_energy: 0.0,
+            vol_wave_pulse: 0.0,
+            vol_mute_s: 0.0,
+            vol_pearl_w: 0.0,
+            vol_tick_flash: [0.0; 3],
             vol_label_w: 0.0,
             vol_rgb: [0.96, 0.98, 1.0],
             vol_stream: AudioStream::Music,

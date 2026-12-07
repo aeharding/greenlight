@@ -528,6 +528,12 @@ impl<H: AudioHardware> AudioDspRouter<H> {
         self.sync_hardware(now_ms)
     }
 
+    /// Clear any transient sticky volume latch (e.g. immediately after silent boot hydration
+    /// so persisted `nav_volume`/`voice_volume` loads never masquerade as active call/nav focus).
+    pub fn clear_sticky_latch(&mut self) {
+        self.sticky_latch = None;
+    }
+
     /// Request audio focus for `stream`, activating polite ducking and unmuting prompts/calls.
     pub fn request_focus(
         &mut self,

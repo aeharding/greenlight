@@ -91,12 +91,15 @@ pub struct KodoEngine {
     pub(crate) carplay_fault: Option<StackStr<64>>,
     pub(crate) standby_mode: StandbyMode,
     pub(crate) standby_row_idx: usize,
-    pub(crate) row_forget_focus: bool,
+    pub(crate) pairing_origin_screen: Screen,
     pub(crate) standby_wait_elapsed_s: f32,
     pub(crate) pairing_active: bool,
     pub(crate) pairing_remaining_s: f32,
     pub(crate) pairing_expired: bool,
     pub(crate) bt_adapter_name: StackStr<32>,
+
+    // Commander-First Device Action Overlay (Drive #8 Option B)
+    pub(crate) device_action: Option<DeviceActionState>,
 
     // Reusable Zero-Box Focus Confirmation Overlay (#28, #29, #55)
     pub(crate) confirm: Option<ConfirmKind>,
@@ -132,30 +135,39 @@ pub struct KodoEngine {
     pub(crate) usb_playing: bool,
     pub(crate) external_audio_rms: Option<f32>,
 
-    // Reverse steering, camera signal & transitions (Drive #7: 140 ms veil, 160 ms fade-in, 220 ms exit)
+    // Reverse steering, camera signal & 60.0 FPS single-pass transitions (Drive #8)
     pub(crate) steer_deg: f32,
     pub(crate) has_live_steering: bool,
     pub(crate) camera_signal_live: bool,
     pub(crate) camera_warming_up: bool,
     pub(crate) reverse_warmup_elapsed_s: f32,
     pub(crate) reverse_fade_elapsed_s: f32,
-    pub(crate) reverse_entry_veil_alpha: f32,
-    pub(crate) reverse_exit_start_alpha: f32,
+    pub(crate) reverse_exit_phase: ReverseExitPhase,
     pub(crate) reverse_exit_elapsed_s: f32,
+    pub(crate) carplay_video_ready: bool,
+    pub(crate) home_carplay_exhale_active: bool,
+    pub(crate) home_carplay_exhale_elapsed_s: f32,
+    pub(crate) cp_unblur_elapsed_s: f32,
     pub(crate) acc_off_exhale_elapsed_s: f32,
     pub(crate) acc_off_exhale_start_wake: f32,
     pub(crate) ripple_energy: f32,
     pub(crate) cp_wave: f32,
 
-    // Multi-stream opportunistic volume latch
+    // Multi-stream volume & Drive #8 Concept #7 Sculpted Right Crescent state
     pub(crate) active_audio_stream: AudioStream,
     pub(crate) latched_vol_stream: Option<AudioStream>,
     pub(crate) vol_music: u8,
+    pub(crate) vol_remembered_music: u8,
     pub(crate) vol_nav: u8,
     pub(crate) vol_phone: u8,
     pub(crate) music_muted: bool,
+    pub(crate) vol_phase: VolHudPhase,
+    pub(crate) vol_anim_t: f32,
     pub(crate) vol_timer: f32,
     pub(crate) vol_impulse: f32,
+    pub(crate) vol_tick_flash: [f32; 3],
+    pub(crate) right_edge_luma: Option<u8>,
+    pub(crate) vol_pearl_active: bool,
     pub(crate) call_elapsed_s: Option<f32>,
     pub(crate) external_call_secs: Option<u32>,
     pub(crate) live_mode: bool,
@@ -235,12 +247,13 @@ impl KodoEngine {
             carplay_fault: None,
             standby_mode: StandbyMode::DeviceList,
             standby_row_idx: 0,
-            row_forget_focus: false,
+            pairing_origin_screen: Screen::Home,
             standby_wait_elapsed_s: 0.0,
             pairing_active: false,
             pairing_remaining_s: PAIRING_WINDOW_SECS,
             pairing_expired: false,
             bt_adapter_name: StackStr::from_str_trunc("Mazda Greenlight"),
+            device_action: None,
             confirm: None,
             confirm_focus_right: false,
             uninstall_hold_source: None,
@@ -274,9 +287,12 @@ impl KodoEngine {
             camera_warming_up: false,
             reverse_warmup_elapsed_s: 0.0,
             reverse_fade_elapsed_s: 0.0,
-            reverse_entry_veil_alpha: 0.0,
-            reverse_exit_start_alpha: 0.0,
+            reverse_exit_phase: ReverseExitPhase::Idle,
             reverse_exit_elapsed_s: 0.0,
+            carplay_video_ready: true,
+            home_carplay_exhale_active: false,
+            home_carplay_exhale_elapsed_s: 0.0,
+            cp_unblur_elapsed_s: 0.0,
             acc_off_exhale_elapsed_s: 0.0,
             acc_off_exhale_start_wake: 0.0,
             ripple_energy: 0.0,
@@ -284,11 +300,17 @@ impl KodoEngine {
             active_audio_stream: AudioStream::Music,
             latched_vol_stream: None,
             vol_music: 24,
+            vol_remembered_music: 24,
             vol_nav: 28,
             vol_phone: 30,
             music_muted: false,
+            vol_phase: VolHudPhase::Hidden,
+            vol_anim_t: 0.0,
             vol_timer: 0.0,
             vol_impulse: 0.0,
+            vol_tick_flash: [0.0; 3],
+            right_edge_luma: None,
+            vol_pearl_active: false,
             call_elapsed_s: None,
             external_call_secs: None,
             live_mode: false,
@@ -337,6 +359,7 @@ impl KodoEngine {
         let mut engine = Self::new();
         engine.live_mode = true;
         engine.carplay_live = false;
+        engine.carplay_video_ready = false;
         engine.springs.cp_bg_vis.snap(0.0);
         engine.paired_devices.clear();
         engine.carplay_device_name.clear();
@@ -429,8 +452,16 @@ impl KodoEngine {
         if self.standby_row_idx > max_standby_row {
             self.standby_row_idx = max_standby_row;
         }
-        if self.row_forget_focus && self.is_paired_device_row_focused_and_forgettable().is_none() {
-            self.row_forget_focus = false;
+        if let Some(mut da) = self.device_action {
+            match self.paired_devices.get(da.index) {
+                Some(dev) if dev.name == da.name && !dev.connecting => {
+                    da.connected = dev.connected;
+                    self.device_action = Some(da);
+                }
+                _ => {
+                    self.device_action = None;
+                }
+            }
         }
         if let Some(ConfirmKind::ForgetPairedDevice { index, name, .. }) = self.confirm
             && self
@@ -844,7 +875,7 @@ impl KodoEngine {
                         .is_some_and(|d| d.name == name)
                 {
                     self.paired_devices.remove(index);
-                    self.row_forget_focus = false;
+                    self.device_action = None;
                     if !self.carplay_live {
                         if let Some(first) = self.paired_devices.first() {
                             self.carplay_device_name = first.name;
@@ -1079,18 +1110,66 @@ impl KodoEngine {
                 // synthetic min-4 floor: local `AudioDspRouter` already enforces floor 4 for
                 // internal prompts, while external Bose/TAU amps genuinely report low steps `0..6`.
                 let clamped = level.min(40);
+                let prev_level = if stream == AudioStream::Music
+                    && self.music_muted
+                    && self.vol_music == 0
+                {
+                    self.vol_remembered_music
+                } else {
+                    self.stream_volume(stream)
+                };
+                let prev_muted =
+                    stream == AudioStream::Music && (self.music_muted || self.vol_music == 0);
+                let was_hidden = self.vol_phase == VolHudPhase::Hidden;
                 match stream {
                     AudioStream::Music => {
                         self.vol_music = clamped;
                         self.music_muted = muted;
+                        if clamped > 0 || !muted {
+                            self.vol_remembered_music = clamped;
+                        }
                     }
                     AudioStream::Nav => self.vol_nav = clamped,
                     AudioStream::Phone => self.vol_phone = clamped,
                 }
+                let target_norm = self.current_vol_remembered_norm(stream);
+                let now_muted =
+                    stream == AudioStream::Music && (self.music_muted || self.vol_music == 0);
                 if show_overlay {
+                    // Authoritative hardware Bose/daemon stream truth updates the active HUD stream
+                    // immediately (e.g. Media -> Nav on 0x019b bit 7 or Call on bit 5).
+                    let stream_changed =
+                        !was_hidden && self.latched_vol_stream != Some(stream);
                     self.latched_vol_stream = Some(stream);
-                    self.vol_timer = 2.4;
-                    self.vol_impulse = 1.0;
+                    if was_hidden || stream_changed {
+                        // Ignite right at the live angle (ZERO fake 0 -> N sweep!).
+                        let start_norm = if stream_changed
+                            || (clamped as i32 - prev_level as i32).abs() > 3
+                        {
+                            target_norm
+                        } else {
+                            (prev_level.min(40) as f32) / 40.0
+                        };
+                        self.springs.vol_norm.snap(start_norm);
+                        self.springs.vol_mute_s.snap(if prev_muted { 1.0 } else { 0.0 });
+                    }
+                    let dir = if now_muted != prev_muted {
+                        if now_muted { -1 } else { 1 }
+                    } else if clamped >= prev_level {
+                        1
+                    } else {
+                        -1
+                    };
+                    self.springs.vol_norm.target = target_norm;
+                    self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
+                    self.wake_vol_hud(dir, now_muted);
+                } else if was_hidden {
+                    // Silent sync (e.g., TAU boot initial level): snap springs with ZERO popup!
+                    let cur_stream = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
+                    if cur_stream == stream {
+                        self.springs.vol_norm.snap(target_norm);
+                        self.springs.vol_mute_s.snap(if now_muted { 1.0 } else { 0.0 });
+                    }
                 }
             }
             KodoInput::MapPackChanged {
@@ -1198,6 +1277,29 @@ impl KodoEngine {
             KodoInput::SystemLifecycleUpdated(state) => {
                 self.set_system_lifecycle(state);
             }
+            KodoInput::CarPlayVideoReady(ready) => {
+                let prev = self.carplay_video_ready;
+                self.carplay_video_ready = ready;
+                if ready && !prev {
+                    if self.screen == Screen::CarPlay
+                        && self.reverse_exit_phase == ReverseExitPhase::Idle
+                    {
+                        self.cp_unblur_elapsed_s = 0.0;
+                    } else if self.reverse_exit_phase == ReverseExitPhase::HoldingCarPlay {
+                        self.reverse_exit_phase = ReverseExitPhase::UnblurringCarPlay;
+                        self.reverse_exit_elapsed_s = 0.0;
+                    }
+                } else if !ready && self.screen == Screen::CarPlay {
+                    // Keep blur ready if video drops before unblur completes.
+                    if self.cp_unblur_elapsed_s < CARPLAY_UNBLUR_SECS {
+                        self.cp_unblur_elapsed_s = 0.0;
+                    }
+                }
+            }
+            KodoInput::RightEdgeLuma(luma) => {
+                self.right_edge_luma = luma;
+                self.update_vol_pearl_target();
+            }
         }
 
         // Keep discrete & immediate fields (especially 0ms Reverse rev_w and 1:1 touch drag) live right away.
@@ -1240,48 +1342,115 @@ impl KodoEngine {
             }
         }
 
-        // Drive #7: Backup camera smooth entry veil (140 ms -> 0.82), warm-up grace (<= 1.5 s),
-        // 160 ms cubic ease-out fade-in on CVBS lock, and 220 ms cubic ease-out exit crossfade!
+        // Drive #8: Clean-slate 60.0 FPS single-pass Reverse & Home<->CarPlay transitions!
+        // 1. Reverse Entry: stay 100% crisp during <=1.5 s ADV7182 warmup; on locked=true run
+        //    200 ms easeOutCubic single-pass optical crossfade from blurred outgoing -> live Reverse.
+        // 2. Reverse Exit: 160 ms easeOutCubic blur Reverse -> serene hold until CarPlay DMABUF
+        //    binds -> 240 ms easeOutQuart un-blur to crisp CarPlay (or 220 ms dissolve to native).
         if self.screen == Screen::Reverse {
+            self.reverse_exit_phase = ReverseExitPhase::Idle;
+            self.reverse_exit_elapsed_s = 0.0;
             if self.camera_signal_live {
                 self.reverse_fade_elapsed_s =
-                    (self.reverse_fade_elapsed_s + dt).min(REVERSE_FADE_IN_SECS);
+                    (self.reverse_fade_elapsed_s + dt).min(REVERSE_ENTRY_TRANSITION_SECS);
             } else if self.camera_warming_up {
                 self.reverse_warmup_elapsed_s =
                     (self.reverse_warmup_elapsed_s + dt).min(REVERSE_WARMUP_TIMEOUT_SECS + 1.0);
-                if self.reverse_warmup_elapsed_s <= REVERSE_WARMUP_TIMEOUT_SECS {
-                    self.reverse_entry_veil_alpha =
-                        reverse_warmup_veil_alpha(self.reverse_warmup_elapsed_s);
-                } else {
-                    self.reverse_entry_veil_alpha = 0.0;
-                }
-            } else {
-                self.reverse_entry_veil_alpha = 0.0;
             }
         } else {
             self.reverse_warmup_elapsed_s = 0.0;
             self.reverse_fade_elapsed_s = 0.0;
-            if self.reverse_exit_start_alpha > 0.001 {
-                self.reverse_exit_elapsed_s =
-                    (self.reverse_exit_elapsed_s + dt).min(REVERSE_EXIT_FADE_SECS);
-                let rw = reverse_exit_fade_ease_out(
-                    self.reverse_exit_elapsed_s,
-                    self.reverse_exit_start_alpha,
-                );
-                if self.reverse_exit_elapsed_s >= REVERSE_EXIT_FADE_SECS || rw <= 0.001 {
-                    self.reverse_exit_start_alpha = 0.0;
+            match self.reverse_exit_phase {
+                ReverseExitPhase::Idle => {
                     self.springs.rev_w.snap(0.0);
-                } else {
-                    self.springs.rev_w.snap(rw);
                 }
+                ReverseExitPhase::Blurring => {
+                    self.reverse_exit_elapsed_s =
+                        (self.reverse_exit_elapsed_s + dt).min(REVERSE_EXIT_BLUR_SECS);
+                    self.springs.rev_w.snap(1.0);
+                    if self.reverse_exit_elapsed_s >= REVERSE_EXIT_BLUR_SECS {
+                        self.reverse_exit_elapsed_s = 0.0;
+                        if self.screen == Screen::CarPlay {
+                            if self.carplay_video_ready {
+                                self.reverse_exit_phase = ReverseExitPhase::UnblurringCarPlay;
+                                self.springs.rev_w.snap(0.0);
+                            } else {
+                                self.reverse_exit_phase = ReverseExitPhase::HoldingCarPlay;
+                                self.springs.rev_w.snap(1.0);
+                            }
+                        } else {
+                            self.reverse_exit_phase = ReverseExitPhase::DissolvingToNative;
+                            self.springs.rev_w.snap(0.0);
+                        }
+                    }
+                }
+                ReverseExitPhase::HoldingCarPlay => {
+                    self.reverse_exit_elapsed_s =
+                        (self.reverse_exit_elapsed_s + dt).min(REVERSE_EXIT_HOLD_TIMEOUT_SECS + 1.0);
+                    if self.screen != Screen::CarPlay {
+                        self.reverse_exit_phase = ReverseExitPhase::DissolvingToNative;
+                        self.reverse_exit_elapsed_s = 0.0;
+                        self.springs.rev_w.snap(0.0);
+                    } else if self.carplay_video_ready {
+                        self.reverse_exit_phase = ReverseExitPhase::UnblurringCarPlay;
+                        self.reverse_exit_elapsed_s = 0.0;
+                        self.springs.rev_w.snap(0.0);
+                    } else if !self.carplay_live
+                        || self.reverse_exit_elapsed_s >= REVERSE_EXIT_HOLD_TIMEOUT_SECS
+                    {
+                        self.screen = Screen::Home;
+                        self.home_idx = HOME_STOP_CARPLAY;
+                        self.reverse_exit_phase = ReverseExitPhase::DissolvingToNative;
+                        self.reverse_exit_elapsed_s = 0.0;
+                        self.springs.rev_w.snap(0.0);
+                    } else {
+                        self.springs.rev_w.snap(1.0);
+                    }
+                }
+                ReverseExitPhase::UnblurringCarPlay => {
+                    self.springs.rev_w.snap(0.0);
+                    if self.screen != Screen::CarPlay {
+                        self.reverse_exit_phase = ReverseExitPhase::Idle;
+                        self.reverse_exit_elapsed_s = 0.0;
+                    } else {
+                        self.reverse_exit_elapsed_s = (self.reverse_exit_elapsed_s + dt)
+                            .min(REVERSE_EXIT_CARPLAY_UNBLUR_SECS);
+                        if self.reverse_exit_elapsed_s >= REVERSE_EXIT_CARPLAY_UNBLUR_SECS {
+                            self.reverse_exit_phase = ReverseExitPhase::Idle;
+                            self.reverse_exit_elapsed_s = 0.0;
+                            self.cp_unblur_elapsed_s = CARPLAY_UNBLUR_SECS;
+                            self.springs.cp_w.snap(1.0);
+                        }
+                    }
+                }
+                ReverseExitPhase::DissolvingToNative => {
+                    self.springs.rev_w.snap(0.0);
+                    self.reverse_exit_elapsed_s = (self.reverse_exit_elapsed_s + dt)
+                        .min(REVERSE_EXIT_NATIVE_DISSOLVE_SECS);
+                    if self.reverse_exit_elapsed_s >= REVERSE_EXIT_NATIVE_DISSOLVE_SECS {
+                        self.reverse_exit_phase = ReverseExitPhase::Idle;
+                        self.reverse_exit_elapsed_s = 0.0;
+                    }
+                }
+            }
+        }
+
+        // Home -> CarPlay choreography: 180 ms easeOutCubic Home exhale (-2% Z-recede) +
+        // serene 1.18x blurred hold until CarPlayVideoReady(true), then 240 ms easeOutQuart un-blur!
+        if self.screen == Screen::CarPlay && self.reverse_exit_phase == ReverseExitPhase::Idle {
+            if self.home_carplay_exhale_active {
+                self.home_carplay_exhale_elapsed_s =
+                    (self.home_carplay_exhale_elapsed_s + dt).min(HOME_TO_CARPLAY_EXHALE_SECS);
+            }
+            if self.carplay_video_ready {
+                self.cp_unblur_elapsed_s = (self.cp_unblur_elapsed_s + dt).min(CARPLAY_UNBLUR_SECS);
             } else {
-                self.springs.rev_w.snap(0.0);
+                self.cp_unblur_elapsed_s = 0.0;
             }
-            if self.reverse_entry_veil_alpha > 0.0 {
-                self.reverse_entry_veil_alpha = (self.reverse_entry_veil_alpha
-                    - dt * (REVERSE_WARMUP_VEIL_MAX / 0.120))
-                    .max(0.0);
-            }
+        } else if self.screen != Screen::Reverse {
+            self.home_carplay_exhale_active = false;
+            self.home_carplay_exhale_elapsed_s = 0.0;
+            self.cp_unblur_elapsed_s = 0.0;
         }
 
         // 2.0 s continuous Hold-to-Uninstall timer & ~180 ms early-release decay (#55)
@@ -1392,7 +1561,15 @@ impl KodoEngine {
             0.0
         };
 
-        // Confirmation overlay spring (strictly 0.0 during FMVSS 111 Reverse!)
+        // Device Action & Confirmation overlay springs (strictly 0.0 during FMVSS 111 Reverse!)
+        self.springs.device_action_w.target = if !is_rev && self.device_action.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        if let Some(da) = self.device_action {
+            self.springs.device_action_focus_x.target = DeviceActionState::focus_x_for(da.focus_idx);
+        }
         self.springs.confirm_w.target = if !is_rev && self.confirm.is_some() {
             1.0
         } else {
@@ -1400,11 +1577,15 @@ impl KodoEngine {
         };
         self.springs.confirm_focus_x.target = if self.confirm_focus_right { 540.0 } else { 260.0 };
 
-        // Safety Rule (FMVSS 111): Reverse entry is an INSTANT 0 ms hardware cut; exit fades smoothly
-        // over 220 ms (already updated above on `self.springs.rev_w`).
+        // Safety Rule (FMVSS 111): Reverse suppresses all modals at 0 ms; `rev_w` is driven cleanly
+        // by Reverse entry/exit state (0.0 during crisp WarmingUpPassthrough, 1.0 when locked/blurring).
         if is_rev {
-            self.springs.rev_w.snap(1.0);
+            self.springs.device_action_w.snap(0.0);
             self.springs.confirm_w.snap(0.0);
+            let rev_active_visual = self.camera_signal_live
+                || !(self.camera_warming_up
+                    && self.reverse_warmup_elapsed_s <= REVERSE_WARMUP_TIMEOUT_SECS);
+            self.springs.rev_w.snap(if rev_active_visual { 1.0 } else { 0.0 });
         }
 
         // Continuous live Home backdrop weights driven by home_scroll.v
@@ -1534,41 +1715,68 @@ impl KodoEngine {
             *elapsed += dt;
         }
 
-        // Context-bound Volume latch: stays latched while overlay is visible; unbinds on dismiss
-        if self.vol_timer > 0.0 {
-            self.vol_timer = (self.vol_timer - dt).max(0.0);
-            if self.vol_timer == 0.0 && self.springs.vol_alpha.v < 0.06 {
+        // Drive #8 Concept #7 Sculpted Right Crescent Volume HUD choreography:
+        // 280 ms Kodo Crescent Ignition -> 1.8 s / 2.0 s Hold -> 320 ms Kodo Eclipse Retract.
+        let vol_dragging = self.drag.is_some_and(|d| d.mode == touch::DragMode::Vol);
+        if !self.awake && self.vol_phase != VolHudPhase::Hidden {
+            if self.vol_phase != VolHudPhase::Exiting {
+                let cur_vis = self.effective_vol_alpha();
+                self.vol_phase = VolHudPhase::Exiting;
+                self.vol_anim_t = (1.0 - cur_vis).clamp(0.0, 1.0);
+            }
+            self.vol_timer = 0.0;
+        }
+        match self.vol_phase {
+            VolHudPhase::Hidden => {
+                self.vol_anim_t = 0.0;
                 self.latched_vol_stream = None;
             }
-        } else if self.springs.vol_alpha.v < 0.05 {
-            self.latched_vol_stream = None;
+            VolHudPhase::Entering => {
+                self.vol_anim_t = (self.vol_anim_t + dt / VOL_ENTER_SECS).min(1.0);
+                if self.vol_anim_t >= 1.0 {
+                    self.vol_phase = VolHudPhase::Shown;
+                    self.vol_anim_t = 1.0;
+                }
+            }
+            VolHudPhase::Shown => {
+                self.vol_anim_t = 1.0;
+                if !vol_dragging {
+                    self.vol_timer = (self.vol_timer - dt).max(0.0);
+                    if self.vol_timer <= 0.0 {
+                        self.vol_phase = VolHudPhase::Exiting;
+                        self.vol_anim_t = 0.0;
+                    }
+                }
+            }
+            VolHudPhase::Exiting => {
+                self.vol_anim_t = (self.vol_anim_t + dt / VOL_EXIT_SECS).min(1.0);
+                if self.vol_anim_t >= 1.0 {
+                    self.vol_phase = VolHudPhase::Hidden;
+                    self.vol_anim_t = 0.0;
+                    self.latched_vol_stream = None;
+                }
+            }
         }
 
         let cur_vol_stream = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
-        let is_cur_muted = cur_vol_stream == AudioStream::Music && self.music_muted;
-        let cur_vol_level = if is_cur_muted {
-            0
-        } else {
-            self.stream_volume(cur_vol_stream)
-        };
+        let is_cur_muted = cur_vol_stream == AudioStream::Music
+            && (self.music_muted || self.vol_music == 0);
+        let remembered_norm = self.current_vol_remembered_norm(cur_vol_stream);
         let v_cols = get_vol_stream_colors(cur_vol_stream);
+        let eff_vol_alpha = self.effective_vol_alpha();
 
-        self.springs.vol_alpha.target = if self.vol_timer > 0.0 && self.awake {
-            1.0
-        } else {
-            0.0
-        };
-        self.springs.vol_norm.target = (cur_vol_level as f32) / 40.0;
-        self.springs.vol_label_w.target =
-            if matches!(cur_vol_stream, AudioStream::Nav | AudioStream::Phone) {
-                1.0
-            } else {
-                0.0
-            };
+        self.springs.vol_alpha.snap(eff_vol_alpha);
+        self.springs.vol_norm.target = remembered_norm;
+        self.springs.vol_mute_s.target = if is_cur_muted { 1.0 } else { 0.0 };
+        self.springs.vol_energy.target = (self.springs.vol_energy.target - dt * 2.5).max(0.0);
+        self.springs.vol_wave_pulse.target *= (-dt * 4.8).exp();
+        self.springs.vol_label_w.target = 0.0;
         self.springs.vol_cr.target = v_cols[0];
         self.springs.vol_cg.target = v_cols[1];
         self.springs.vol_cb.target = v_cols[2];
-        self.vol_impulse = (self.vol_impulse - dt * 2.4).max(0.0);
+        self.vol_impulse = (self.vol_impulse - dt * 3.0).max(0.0);
+        self.update_vol_pearl_target();
+        let prev_vol_norm = self.springs.vol_norm.v;
 
         // Ambient focus aura target
         let cur_row_screen_y = self.springs.row_y.v - self.springs.set_scroll_y.v;
@@ -1629,6 +1837,18 @@ impl KodoEngine {
         // Integrate all springs
         self.springs.step_all(dt, self.home_dragging);
 
+        // Watch-escapement quarter-tick glints as volume crest passes 25% / 50% / 75%
+        let new_vol_norm = self.springs.vol_norm.v;
+        for (idx, mark) in [0.25_f32, 0.50, 0.75].iter().enumerate() {
+            let crossed = (prev_vol_norm < *mark && new_vol_norm >= *mark)
+                || (prev_vol_norm > *mark && new_vol_norm <= *mark);
+            if crossed && self.vol_phase != VolHudPhase::Hidden {
+                self.vol_tick_flash[idx] = 1.0;
+            } else {
+                self.vol_tick_flash[idx] = (self.vol_tick_flash[idx] - dt * 4.2).max(0.0);
+            }
+        }
+
         // Issue #58: Deterministic 220 ms cubic ease-in-out ACC-OFF Horizon Exhale (`1.0 -> 0.0`)
         // fitting cleanly inside Mazda's `<= 250 ms` storage quiesce window.
         if !self.awake && !self.cold_boot_reveal_armed {
@@ -1641,20 +1861,22 @@ impl KodoEngine {
             self.springs.wake.snap(w);
         }
 
-        // Guarantee 0ms Reverse entry & 1:1 Home finger-drag backdrops stay exact after spring step
+        // Guarantee 0ms Reverse modal suppression & 1:1 Home finger-drag backdrops stay exact
         if is_rev {
-            self.springs.rev_w.snap(1.0);
+            self.springs.device_action_w.snap(0.0);
             self.springs.confirm_w.snap(0.0);
         }
         if self.home_dragging && base_screen == Screen::Home && !is_rev {
             self.sync_home_drag_backdrops();
         }
 
-        // Compute 3D projective poses (with subtle -3% Z-recede during ACC-OFF exhale) and feed
-        // camera targets back into camera springs
+        // Compute 3D projective poses (subtle -3% Z-recede on ACC-OFF exhale; -2% on Home->CarPlay exhale)
         let exhale_recede = if !self.awake && !self.cold_boot_reveal_armed {
             let wt = ((self.springs.wake.v - 0.48) / 0.50).clamp(0.0, 1.0);
             1.0 - wt
+        } else if self.screen == Screen::CarPlay && self.home_carplay_exhale_active {
+            let e = ease_out_cubic(self.home_carplay_exhale_elapsed_s, HOME_TO_CARPLAY_EXHALE_SECS);
+            e * (2.0 / 3.0)
         } else {
             0.0
         };
@@ -1718,6 +1940,76 @@ impl KodoEngine {
         self.hw_reverse_engaged
     }
 
+    /// Unified Concept #7 visibility scalar (`0.0` hidden, `easeOutCubic(t)` entering, `1.0` shown, `1-t` exiting).
+    #[inline]
+    pub(crate) fn effective_vol_alpha(&self) -> f32 {
+        match self.vol_phase {
+            VolHudPhase::Hidden => 0.0,
+            VolHudPhase::Entering => ease_out_cubic_01(self.vol_anim_t),
+            VolHudPhase::Shown => 1.0,
+            VolHudPhase::Exiting => (1.0 - self.vol_anim_t).clamp(0.0, 1.0),
+        }
+    }
+
+    /// Remembered non-muted volume fraction (`0.0..=1.0`) for `stream` (preserves pre-mute Music level
+    /// so Concept #7 renders the muted crimson ghost arc and anchors Ignition/Retract at live level).
+    #[inline]
+    pub(crate) fn current_vol_remembered_norm(&self, stream: AudioStream) -> f32 {
+        let level = if stream == AudioStream::Music && self.music_muted && self.vol_music == 0 {
+            self.vol_remembered_music
+        } else {
+            self.stream_volume(stream)
+        };
+        (level.min(40) as f32) / 40.0
+    }
+
+    /// Trigger Concept #7 Kodo Crescent Ignition (280 ms) or seamless mid-retract reversal.
+    pub(crate) fn wake_vol_hud(&mut self, dir: i32, muted: bool) {
+        self.vol_timer = if muted {
+            VOL_HOLD_MUTED_SECS
+        } else {
+            VOL_HOLD_ACTIVE_SECS
+        };
+        self.vol_impulse = 1.0;
+        self.springs.vol_energy.target = 1.0;
+        if dir != 0 {
+            self.springs.vol_wave_pulse.target = if dir > 0 { 1.0 } else { -1.0 };
+        }
+        match self.vol_phase {
+            VolHudPhase::Hidden => {
+                self.vol_phase = VolHudPhase::Entering;
+                self.vol_anim_t = 0.0;
+            }
+            VolHudPhase::Exiting => {
+                self.vol_phase = VolHudPhase::Entering;
+                self.vol_anim_t = (1.0 - self.vol_anim_t).clamp(0.0, 1.0);
+            }
+            VolHudPhase::Entering | VolHudPhase::Shown => {}
+        }
+    }
+
+    /// Hysteretic Auto Daylight Pearl (`>=168`) <-> Night Smoked (`<=132`) target on video views;
+    /// native dark Kodo views remain serene Night Smoked (`pearl_w -> 0.0`).
+    pub(crate) fn update_vol_pearl_target(&mut self) {
+        let on_video_screen = matches!(self.screen, Screen::CarPlay | Screen::Reverse);
+        if !on_video_screen {
+            self.vol_pearl_active = false;
+        } else if let Some(y) = self.right_edge_luma {
+            if y >= VOL_PEARL_ON_LUMA {
+                self.vol_pearl_active = true;
+            } else if y <= VOL_PEARL_OFF_LUMA {
+                self.vol_pearl_active = false;
+            }
+        } else {
+            self.vol_pearl_active = false;
+        }
+        let target = if self.vol_pearl_active { 1.0 } else { 0.0 };
+        self.springs.vol_pearl_w.target = target;
+        if self.vol_phase == VolHudPhase::Hidden {
+            self.springs.vol_pearl_w.snap(target);
+        }
+    }
+
     /// Zero-alloc action push (bounded by pre-allocated capacity).
     pub(crate) fn push_action(&mut self, action: KodoAction) {
         if self.actions.len() < self.actions.capacity() {
@@ -1764,45 +2056,69 @@ impl KodoEngine {
         }
     }
 
-    pub(crate) fn is_paired_device_row_focused_and_forgettable(&self) -> Option<usize> {
-        match self.screen {
-            Screen::CarPlayStandby if self.standby_mode == StandbyMode::DeviceList => {
-                let idx = self.standby_row_idx;
-                self.paired_devices
-                    .get(idx)
-                    .is_some_and(|d| !d.connecting)
-                    .then_some(idx)
-            }
-            Screen::Settings if self.set_zone == SettingsZone::Pane => {
-                let row = self
-                    .settings
-                    .get(self.set_cat_idx)?
-                    .rows
-                    .get(self.set_row_idx)?;
-                if let SettingRowId::CarPlayPairedDevice(idx) = row.id {
-                    self.paired_devices
-                        .get(idx)
-                        .is_some_and(|d| !d.connecting)
-                        .then_some(idx)
-                } else {
-                    None
-                }
-            }
-            _ => None,
+    /// Open Commander-first Device Action Overlay (`Connect`/`Open CarPlay` | `Forget` | `Cancel`)
+    /// for a non-connecting paired iPhone row (Drive #8 Option B; 0 ms preempted by Reverse).
+    pub fn open_device_action(&mut self, idx: usize) {
+        if self.hw_reverse_engaged || self.screen == Screen::Reverse {
+            return;
         }
-    }
-
-    pub(crate) fn open_forget_device_confirm(&mut self, idx: usize) {
         if let Some(&dev) = self.paired_devices.get(idx)
             && !dev.connecting
         {
-            self.row_forget_focus = false;
-            self.open_confirm(ConfirmKind::ForgetPairedDevice {
+            self.device_action = Some(DeviceActionState {
                 index: idx,
                 name: dev.name,
                 connected: dev.connected,
+                focus_idx: 0,
             });
+            self.springs
+                .device_action_focus_x
+                .snap(DeviceActionState::focus_x_for(0));
+            self.sync_frame_immediate();
         }
+    }
+
+    /// Dismiss the Device Action Overlay cleanly without executing an action.
+    pub fn cancel_device_action(&mut self) {
+        self.device_action = None;
+        self.sync_frame_immediate();
+    }
+
+    /// Execute the currently focused action (`0 = Connect/Open CarPlay`, `1 = Forget`, `2 = Cancel`)
+    /// in the Device Action Overlay, re-verifying target identity fail-closed against async reorder.
+    pub(crate) fn confirm_device_action(&mut self) {
+        let Some(da) = self.device_action.take() else {
+            return;
+        };
+        match da.focus_idx {
+            0 => {
+                if let Some(&dev) = self.paired_devices.get(da.index)
+                    && dev.name == da.name
+                {
+                    if dev.connected && self.carplay_live {
+                        self.go_screen(Screen::CarPlay);
+                    } else if !dev.connected {
+                        self.activate_settings_action(SettingsRowAction::ConnectPairedDevice(
+                            da.index,
+                        ));
+                    }
+                }
+            }
+            1 => {
+                if let Some(&dev) = self.paired_devices.get(da.index)
+                    && dev.name == da.name
+                    && !dev.connecting
+                {
+                    self.open_confirm(ConfirmKind::ForgetPairedDevice {
+                        index: da.index,
+                        name: dev.name,
+                        connected: dev.connected,
+                    });
+                }
+            }
+            _ => {}
+        }
+        self.sync_frame_immediate();
     }
 
     /// Cancel an in-flight connection attempt from DeviceList / Settings -> CarPlay cleanly in place.
@@ -1817,7 +2133,7 @@ impl KodoEngine {
         }
         // Settle Standby header back to calm "CarPlay Standby" immediately instead of "Connecting to ...".
         self.standby_wait_elapsed_s = STANDBY_RECONNECT_HINT_SECS;
-        self.row_forget_focus = false;
+        self.device_action = None;
         self.rebuild_carplay_settings_rows();
         self.push_action(KodoAction::CancelBtConnect);
         true
@@ -1825,21 +2141,61 @@ impl KodoEngine {
 
     pub(crate) fn enter_carplay_standby(&mut self, force_pairing: bool) {
         self.user_navigated_from_boot = true;
-        self.row_forget_focus = false;
+        self.device_action = None;
+        let origin = if self.screen == Screen::Settings {
+            Screen::Settings
+        } else if self.screen == Screen::CarPlayStandby
+            && self.standby_mode == StandbyMode::DeviceList
+        {
+            Screen::CarPlayStandby
+        } else {
+            Screen::Home
+        };
         if !force_pairing && self.carplay_fault.is_some() {
             self.standby_mode = StandbyMode::Fault;
         } else if force_pairing || self.paired_devices.is_empty() {
+            self.pairing_origin_screen = origin;
             self.standby_mode = StandbyMode::Pairing;
             self.pairing_active = true;
             self.pairing_remaining_s = PAIRING_WINDOW_SECS;
             self.pairing_expired = false;
             self.push_action(KodoAction::StartBtPairing);
         } else {
+            self.pairing_origin_screen = Screen::Home;
             self.standby_mode = StandbyMode::DeviceList;
             self.standby_row_idx = 0;
             self.springs.standby_row_y.snap(STANDBY_ROW_TOP);
         }
         self.go_screen(Screen::CarPlayStandby);
+    }
+
+    /// Exit the unified full-screen Pairing view cleanly back to its origin screen
+    /// (`Settings -> CarPlay` if launched from Settings, `DeviceList` if launched from DeviceList
+    /// with paired devices remaining, or `Home`).
+    pub(crate) fn exit_pairing_screen(&mut self) {
+        self.stop_pairing_if_active();
+        match self.pairing_origin_screen {
+            Screen::Settings => {
+                self.go_screen(Screen::Settings);
+            }
+            Screen::CarPlayStandby if !self.paired_devices.is_empty() => {
+                self.standby_mode = StandbyMode::DeviceList;
+                self.standby_row_idx = self
+                    .standby_row_idx
+                    .min(self.paired_devices.len());
+            }
+            _ => {
+                if self.screen == Screen::CarPlayStandby
+                    && self.standby_mode == StandbyMode::Pairing
+                    && !self.paired_devices.is_empty()
+                {
+                    self.standby_mode = StandbyMode::DeviceList;
+                    self.standby_row_idx = 0;
+                } else {
+                    self.go_screen(Screen::Home);
+                }
+            }
+        }
     }
 
     pub(crate) fn stop_pairing_if_active(&mut self) {
@@ -1862,11 +2218,20 @@ impl KodoEngine {
         if !self.awake {
             self.set_awake(true);
         }
+        let was_home = self.screen == Screen::Home;
         let was_carplay = self.screen == Screen::CarPlay;
         let was_standby = self.screen == Screen::CarPlayStandby;
         let was_maps = self.screen == Screen::Maps;
         if scr != self.screen {
-            self.row_forget_focus = false;
+            self.device_action = None;
+        }
+        if scr == Screen::CarPlay && !was_carplay {
+            self.home_carplay_exhale_active = was_home;
+            self.home_carplay_exhale_elapsed_s = 0.0;
+            self.cp_unblur_elapsed_s = 0.0;
+        } else if scr != Screen::CarPlay {
+            self.home_carplay_exhale_active = false;
+            self.home_carplay_exhale_elapsed_s = 0.0;
         }
         if was_standby && scr != Screen::CarPlayStandby && scr != Screen::Reverse {
             self.stop_pairing_if_active();
@@ -1920,6 +2285,9 @@ impl KodoEngine {
         self.camera_warming_up = !locked && warming_up;
         if locked {
             self.reverse_warmup_elapsed_s = 0.0;
+            if self.screen == Screen::Reverse {
+                self.springs.rev_w.snap(1.0);
+            }
             // Only start fade from 0.0 on fresh lock transition (never reset on repeated 60 Hz polls).
             if !prev_live {
                 self.reverse_fade_elapsed_s = 0.0;
@@ -1927,6 +2295,9 @@ impl KodoEngine {
         } else {
             // Signal lost or warming up: immediately zero fade so zero stale video can linger.
             self.reverse_fade_elapsed_s = 0.0;
+            if self.screen == Screen::Reverse && !warming_up {
+                self.springs.rev_w.snap(1.0);
+            }
             // Only reset warm-up grace on fresh transition out of lock or when warming clears
             // (never reset on repeated 60 Hz warm-up polls so the 1.5 s fail-safe always fires!).
             if prev_live || !warming_up {
@@ -1943,9 +2314,9 @@ impl KodoEngine {
         if !self.awake {
             self.set_awake(true);
         }
-        // FMVSS 111: dismiss any non-SSP confirmation overlay & abort any active hold at 0 ms!
+        // FMVSS 111: dismiss any non-SSP confirmation overlay, Device Action Overlay & active hold at 0 ms!
         self.abort_uninstall_hold(true);
-        self.row_forget_focus = false;
+        self.device_action = None;
         if matches!(
             self.confirm,
             Some(
@@ -1962,40 +2333,36 @@ impl KodoEngine {
         }
         if self.screen != Screen::Reverse {
             self.prev_screen = self.screen;
-            // Fresh Reverse entry starts warm-up veil & 160 ms fade-in cleanly from 0.0
-            // (preserving any mid-exit video if shifting quickly R -> D -> R!).
             self.reverse_warmup_elapsed_s = 0.0;
             self.reverse_fade_elapsed_s = 0.0;
-            self.reverse_entry_veil_alpha = 0.0;
         }
-        self.reverse_exit_start_alpha = 0.0;
+        self.reverse_exit_phase = ReverseExitPhase::Idle;
         self.reverse_exit_elapsed_s = 0.0;
         self.screen = Screen::Reverse;
         self.drag = None;
         self.home_dragging = false;
         self.clear_map_drag_inertia();
-        // FMVSS 111: 0 ms instant hardware cut (including Reverse-at-t=0 / mid-reveal / mid-exhale)!
+        // FMVSS 111: 0 ms instant wake + modal clear (keep outgoing view crisp while warming up!)
         self.springs.wake.snap(1.0);
-        self.springs.rev_w.snap(1.0);
+        self.springs.device_action_w.snap(0.0);
         self.springs.confirm_w.snap(0.0);
+        let rev_active_visual = self.camera_signal_live || !self.camera_warming_up;
+        self.springs.rev_w.snap(if rev_active_visual { 1.0 } else { 0.0 });
     }
 
     pub(crate) fn exit_reverse_to(&mut self, target: Screen) {
-        let live_alpha = if self.camera_signal_live {
-            reverse_fade_ease_out(self.reverse_fade_elapsed_s)
-        } else {
-            0.0
-        };
+        let had_live_camera = self.camera_signal_live;
         self.screen = target;
         self.reverse_warmup_elapsed_s = 0.0;
         self.reverse_fade_elapsed_s = 0.0;
-        if live_alpha > 0.001 {
-            self.reverse_exit_start_alpha = live_alpha;
+        if had_live_camera {
+            // Phase 1 (160 ms easeOutCubic): blur crisp Reverse -> blurred Reverse glass (1.06x, 0.14 smoke)
+            self.reverse_exit_phase = ReverseExitPhase::Blurring;
             self.reverse_exit_elapsed_s = 0.0;
-            self.springs.rev_w.snap(live_alpha);
-            self.reverse_entry_veil_alpha = 0.0;
+            self.springs.rev_w.snap(1.0);
         } else {
-            self.reverse_exit_start_alpha = 0.0;
+            // Exited while still in crisp WarmingUpPassthrough (or SignalUnavailable) -> 0 ms clean return!
+            self.reverse_exit_phase = ReverseExitPhase::Idle;
             self.reverse_exit_elapsed_s = 0.0;
             self.springs.rev_w.snap(0.0);
         }
@@ -2003,6 +2370,11 @@ impl KodoEngine {
 
     fn handle_carplay_connected(&mut self, connected: bool) {
         self.carplay_live = connected;
+        if !self.live_mode {
+            self.carplay_video_ready = connected;
+        } else if !connected {
+            self.carplay_video_ready = false;
+        }
         if connected {
             self.carplay_fault = None;
             self.standby_wait_elapsed_s = 0.0;

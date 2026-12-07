@@ -95,6 +95,8 @@ pub struct KodoSprings {
     pub map_recenter_w: Spring,
     pub standby_w: Spring,
     pub standby_row_y: Spring,
+    pub device_action_w: Spring,
+    pub device_action_focus_x: Spring,
     pub confirm_w: Spring,
     pub confirm_focus_x: Spring,
     pub cp_w: Spring,
@@ -125,9 +127,13 @@ pub struct KodoSprings {
     pub fm_fine_w: Spring,
     pub fm_energy: Spring,
 
-    // Volume
+    // Volume (Concept #7 Sculpted Right Crescent)
     pub vol_alpha: Spring,
     pub vol_norm: Spring,
+    pub vol_energy: Spring,
+    pub vol_wave_pulse: Spring,
+    pub vol_mute_s: Spring,
+    pub vol_pearl_w: Spring,
     pub vol_label_w: Spring,
     pub vol_cr: Spring,
     pub vol_cg: Spring,
@@ -179,6 +185,8 @@ impl KodoSprings {
             map_recenter_w: Spring::new(0.0, 180.0, 26.8),
             standby_w: Spring::new(0.0, 155.0, 24.2),
             standby_row_y: Spring::new(STANDBY_ROW_TOP, 210.0, 28.2),
+            device_action_w: Spring::new(0.0, 210.0, 28.0),
+            device_action_focus_x: Spring::new(185.0, 250.0, 30.5),
             confirm_w: Spring::new(0.0, 210.0, 28.0),
             confirm_focus_x: Spring::new(260.0, 250.0, 30.5),
             // Critically-damped ~250 ms CarPlay rack-focus & smoked glass ambient fade (#43)
@@ -208,7 +216,11 @@ impl KodoSprings {
             fm_energy: Spring::new(0.74, 90.0, 18.0),
 
             vol_alpha: Spring::new(0.0, 95.0, 19.0),
-            vol_norm: Spring::new(0.60, 175.0, 25.0),
+            vol_norm: Spring::new(0.60, 210.0, 26.0),
+            vol_energy: Spring::new(0.0, 75.0, 16.0),
+            vol_wave_pulse: Spring::new(0.0, 140.0, 22.0),
+            vol_mute_s: Spring::new(0.0, 210.0, 26.0),
+            vol_pearl_w: Spring::new(0.0, 240.0, 31.0),
             vol_label_w: Spring::new(0.0, 160.0, 24.0),
             vol_cr: Spring::new(0.96, 90.0, 18.0),
             vol_cg: Spring::new(0.98, 90.0, 18.0),
@@ -258,6 +270,8 @@ impl KodoSprings {
         step_spring(&mut self.map_recenter_w, dt);
         step_spring(&mut self.standby_w, dt);
         step_spring(&mut self.standby_row_y, dt);
+        step_spring(&mut self.device_action_w, dt);
+        step_spring(&mut self.device_action_focus_x, dt);
         step_spring(&mut self.confirm_w, dt);
         step_spring(&mut self.confirm_focus_x, dt);
         step_spring(&mut self.cp_w, dt);
@@ -287,6 +301,10 @@ impl KodoSprings {
 
         step_spring(&mut self.vol_alpha, dt);
         step_spring(&mut self.vol_norm, dt);
+        step_spring(&mut self.vol_energy, dt);
+        step_spring(&mut self.vol_wave_pulse, dt);
+        step_spring(&mut self.vol_mute_s, dt);
+        step_spring(&mut self.vol_pearl_w, dt);
         step_spring(&mut self.vol_label_w, dt);
         step_spring(&mut self.vol_cr, dt);
         step_spring(&mut self.vol_cg, dt);

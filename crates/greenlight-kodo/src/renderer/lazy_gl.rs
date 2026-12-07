@@ -238,6 +238,7 @@ impl KodoRenderer {
                             u_wake: self.gl.uniform_loc(prog, "uWake"),
                             u_day_w: self.gl.uniform_loc(prog, "uDayW"),
                             u_rev_w: self.gl.uniform_loc(prog, "uRevW"),
+                            u_transition: self.gl.uniform_loc(prog, "uTransition"),
                             prog,
                         };
                         self.log_lazy_ms("composite", t0);
@@ -284,6 +285,7 @@ impl KodoRenderer {
                             u_wake: self.gl.uniform_loc(prog, "uWake"),
                             u_day_w: self.gl.uniform_loc(prog, "uDayW"),
                             u_rev_w: self.gl.uniform_loc(prog, "uRevW"),
+                            u_transition: self.gl.uniform_loc(prog, "uTransition"),
                             prog,
                         };
                         self.log_lazy_ms("composite_ext", t0);
@@ -422,8 +424,9 @@ impl KodoRenderer {
                     Ok(prog) => {
                         let p = VolVeilProgram {
                             u_blur_tex: self.gl.uniform_loc(prog, "uBlurTex"),
-                            u_alpha: self.gl.uniform_loc(prog, "uAlpha"),
-                            u_use_blur: self.gl.uniform_loc(prog, "uUseBlur"),
+                            u_vol_params: self.gl.uniform_loc(prog, "uVolParams"),
+                            u_tip_glow: self.gl.uniform_loc(prog, "uTipGlow"),
+                            u_accent_rgb: self.gl.uniform_loc(prog, "uAccentRgb"),
                             prog,
                         };
                         self.log_lazy_ms("vol_veil", t0);
