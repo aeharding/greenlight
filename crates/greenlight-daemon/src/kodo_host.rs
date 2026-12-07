@@ -111,18 +111,22 @@ pub fn lifecycle_snapshot_to_kodo_ui(snap: &SystemLifecycleSnapshot) -> SystemLi
         SystemStorageMode::TemporaryRam => KodoStorageMode::RamOnly,
     };
 
-    // Fail-closed Park determination: only true when confirmed stationary+parked (or bench HIL
-    // override with no live Reverse/motion/unparked signal).
-    let vehicle_parked = if snap.interlocks.reverse_active
-        || snap.vehicle_moving
-        || snap.interlocks.parked == Some(false)
-    {
-        false
-    } else if snap.interlocks.parked == Some(true) && snap.interlocks.speed_kph_x10 == Some(0) {
-        true
-    } else {
-        snap.interlocks.bench_override
-    };
+    // 1:1 parity with VehicleSafetyTelemetry::evaluate_blocks() (#54 <-> #55):
+    // True whenever no live Reverse, vehicle motion, explicit unparked gear/brake, or
+    // missing/stale VIP telemetry block is active — so stationary ACC-ON driveways (engine off),
+    // 6MT cars without PRNDL Park, and live-VIP bench CMUs render unlocked System rows while
+    // moving, unparked, Reverse, or dead/stale-VIP states remain strictly fail-closed.
+    let vehicle_parked = !snap.interlocks.reverse_active
+        && !snap.vehicle_moving
+        && snap.interlocks.parked != Some(false)
+        && !snap
+            .interlocks
+            .block_reasons
+            .contains(&SafetyInterlockBlock::NotParked)
+        && !snap
+            .interlocks
+            .block_reasons
+            .contains(&SafetyInterlockBlock::TelemetryUnavailable);
 
     let interlock_block = snap
         .interlocks
@@ -1276,5 +1280,126 @@ mod tests {
 
         // 4. KeyRelease(CommanderPush) cleanly feeds into KodoEngine without panicking.
         eng.handle_input(KodoInput::KeyRelease(HardKey::CommanderPush), 1.1);
+    }
+
+    #[test]
+    fn phase2b_kodo_bridge_allows_acc_on_driveway_and_gates_moving_or_stale_vip() {
+        use greenlight_daemon::system_lifecycle::{
+            STOCK_FFX00_BACKUP_BYTES, SystemLifecycleController, UsbKeyVerifier,
+        };
+        use greenlight_kodo::state::SettingRowId;
+
+        let dir = std::env::temp_dir().join(format!("gl-kodo-bridge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backup = dir.join("ffx00-stock.bin");
+        let mut raw = vec![0u8; STOCK_FFX00_BACKUP_BYTES as usize];
+        raw[0..4].copy_from_slice(b"TOOB");
+        raw[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let off = 0x40;
+        raw[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+        raw[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
+        raw[off + 8..off + 12].copy_from_slice(&4096u32.to_le_bytes());
+        raw[off + 12..off + 16].copy_from_slice(&1u32.to_le_bytes());
+        raw[off + 16..off + 20].copy_from_slice(&8u32.to_le_bytes());
+        raw[512 + 0x24..512 + 0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
+        std::fs::write(&backup, raw).unwrap();
+
+        let mut ctrl = SystemLifecycleController::new(
+            InstallMode::DirectIbc,
+            false,
+            backup,
+            None,
+            UsbKeyVerifier::production_default(),
+        );
+        ctrl.telemetry_mut().atod_calibrated = true;
+        let mut eng = KodoEngine::new_live();
+
+        // 1. Before VIP hello -> fail-closed ("Park Required" / VipTelemetryStale).
+        let ui_cold = lifecycle_snapshot_to_kodo_ui(&ctrl.snapshot(1_000));
+        assert!(!ui_cold.vehicle_parked);
+        assert_eq!(
+            ui_cold.interlock_block,
+            Some(InterlockBlockReason::VipTelemetryStale)
+        );
+        eng.handle_input(KodoInput::SystemLifecycleUpdated(ui_cold), 1.0);
+        assert_eq!(
+            eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
+            Some("Park Required")
+        );
+        assert_eq!(
+            eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+            Some("Park Required")
+        );
+
+        // 2. Stationary ACC-ON driveway (or live-VIP bench) @ 12.3 V with NO 0x0100 & NO PRNDL Park:
+        //    BOTH Reboot to Stock Mazda and Uninstall Greenlight are UNLOCKED (zero badges)!
+        ctrl.telemetry_mut().record_vip_alive(1_500);
+        ctrl.telemetry_mut().update_battery_mv(12_300, 1_500);
+        let ui_driveway = lifecycle_snapshot_to_kodo_ui(&ctrl.snapshot(1_600));
+        assert!(ui_driveway.vehicle_parked);
+        assert_eq!(ui_driveway.interlock_block, None);
+        eng.handle_input(KodoInput::SystemLifecycleUpdated(ui_driveway), 1.6);
+        assert_eq!(
+            eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
+            None
+        );
+        assert_eq!(
+            eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+            None
+        );
+
+        // 3. ACC-ON driveway @ 11.5 V low battery -> Reboot to Stock UNLOCKED, Uninstall shows "Low Battery"!
+        ctrl.telemetry_mut().update_battery_mv(11_500, 2_000);
+        let ui_low = lifecycle_snapshot_to_kodo_ui(&ctrl.snapshot(2_100));
+        assert!(ui_low.vehicle_parked);
+        assert_eq!(ui_low.interlock_block, Some(InterlockBlockReason::LowBattery));
+        eng.handle_input(KodoInput::SystemLifecycleUpdated(ui_low), 2.1);
+        assert_eq!(
+            eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
+            None
+        );
+        assert_eq!(
+            eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+            Some("Low Battery")
+        );
+
+        // 4. Driving @ 35 km/h -> vehicle_parked=false & VehicleMoving ("Park Required")!
+        ctrl.telemetry_mut().update_battery_mv(14_100, 2_500);
+        ctrl.telemetry_mut().update_ignition(true);
+        ctrl.telemetry_mut().update_speed(350, 2_500);
+        let ui_moving = lifecycle_snapshot_to_kodo_ui(&ctrl.snapshot(2_600));
+        assert!(!ui_moving.vehicle_parked);
+        assert_eq!(
+            ui_moving.interlock_block,
+            Some(InterlockBlockReason::VehicleMoving)
+        );
+        eng.handle_input(KodoInput::SystemLifecycleUpdated(ui_moving), 2.6);
+        assert_eq!(
+            eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
+            Some("Park Required")
+        );
+        assert_eq!(
+            eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+            Some("Park Required")
+        );
+
+        // 5. ACC OFF -> "Ignition Required" (NOT overwritten by "Park Required"!).
+        ctrl.telemetry_mut().update_speed(0, 3_000);
+        ctrl.telemetry_mut().update_ignition(false);
+        ctrl.telemetry_mut().acc_on = false;
+        let ui_acc_off = lifecycle_snapshot_to_kodo_ui(&ctrl.snapshot(3_100));
+        assert_eq!(ui_acc_off.interlock_block, Some(InterlockBlockReason::AccOff));
+        eng.handle_input(KodoInput::SystemLifecycleUpdated(ui_acc_off), 3.1);
+        assert_eq!(
+            eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
+            Some("Ignition Required")
+        );
+        assert_eq!(
+            eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+            Some("Ignition Required")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

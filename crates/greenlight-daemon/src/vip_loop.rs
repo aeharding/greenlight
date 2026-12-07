@@ -7,15 +7,18 @@
 use crate::input::{self, UiEvent};
 use crate::persistence::PersistRuntime;
 use crate::postdrive::{
-    PostDriveDaemonConfig, PostDriveRuntime, PostDriveStepEffects, VipPowerModeArbiter,
-    POSTDRIVE_MIN_RESTORE_BRIGHTNESS,
+    DEFAULT_MAZDA_GEN1_ATOD_CALIBRATION_PATH, POSTDRIVE_MIN_RESTORE_BRIGHTNESS,
+    PostDriveDaemonConfig, PostDriveRuntime, PostDriveStepEffects, VipAtodPollConfig,
+    VipPowerModeArbiter,
 };
 use crate::prewake::{
-    load_atod_calibration_file, load_door_unlock_rule_file, PreWakeRuntimeConfig,
-    PreWakeVipBridge, VipPowerdownDecision,
+    PreWakeRuntimeConfig, PreWakeVipBridge, VipPowerdownDecision, load_atod_calibration_file,
+    load_door_unlock_rule_file,
 };
 use crate::reverse_gpio::DualSourceReverse;
-use greenlight_daemon::system_lifecycle::{SystemLifecycleController, monotonic_now_ms};
+use greenlight_daemon::system_lifecycle::{
+    SystemLifecycleController, VehicleSafetyTelemetry, monotonic_now_ms,
+};
 use greenlight_hal::{
     CameraEvent, CarEvent, CarKey, Gear, IgnitionState, InputEvent, PowerEvent, RotaryId,
     VehicleEvent,
@@ -24,6 +27,7 @@ use greenlight_hal_mazda_gen1::vip;
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use std::collections::VecDeque;
 use std::net::UdpSocket;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -31,6 +35,9 @@ use std::time::{Duration, Instant};
 
 const CARPLAY_KEY_DEBOUNCE: Duration = Duration::from_millis(40);
 const CARPLAY_DPAD_DEFLECTION: i8 = 127;
+/// Lightweight VIP ATOD battery poll cadence (`0x0080 [0x03]` -> `0x0081`) for real `>= 11.8 V`
+/// lifecycle flash-safety interlocks when neither pre-wake nor post-drive already set a poll rate.
+const LIFECYCLE_ATOD_POLL_INTERVAL_MS: u64 = 5_000;
 
 // ── Shared CarPlay Commander HID State (<50 us VIP Fast-Path + UI Loop) ──────
 
@@ -520,16 +527,93 @@ fn drain_persist_quiesce_reports(persist_rt: &PersistRuntime) {
     }
 }
 
+/// True once the Renesas VIP SPI handshake (`MSG_SYS_HELLO` `0x0002`) or live bidirectional
+/// ACK + valid-frame traffic proves the VIP microcontroller link is active.
+fn is_vip_link_ready(state: &vip::VipLinkState) -> bool {
+    state.vip_hello_seen || (state.rx_acks > 0 && state.rx_valid_frames > 0)
+}
+
+/// Resolve the active VIP ATOD poll configuration, reusing any existing pre-wake/post-drive
+/// poll cadence (`2 s` default or explicit `--vip-atod-poll`) and falling back to a lightweight
+/// `5 s` `0x0080 [0x03]` poll when calibrated ATOD is loaded and `--vip-atod-poll off` was NOT set.
+fn resolve_effective_atod_poll(
+    postdrive_cfg: &PostDriveDaemonConfig,
+    prewake_enabled: bool,
+    atod_calibrated: bool,
+) -> Option<VipAtodPollConfig> {
+    if let Some(existing) = postdrive_cfg.effective_vip_atod_poll(prewake_enabled) {
+        return Some(existing);
+    }
+    if postdrive_cfg.is_vip_atod_poll_disabled() || !atod_calibrated {
+        return None;
+    }
+    Some(VipAtodPollConfig::mazda_gen1_battery_default(Some(
+        LIFECYCLE_ATOD_POLL_INTERVAL_MS,
+    )))
+}
+
+/// Mirror a decoded Renesas VIP HAL event into [`VehicleSafetyTelemetry`] using Mazda Gen-1
+/// hardware-truth semantics (`MSG_CAN_IGNITION` `0x00e2` tracks `ign_run` separately from `acc_on`!).
+fn apply_vip_event_to_lifecycle(
+    telemetry: &mut VehicleSafetyTelemetry,
+    ev: &CarEvent,
+    now_ms: u64,
+) {
+    match ev {
+        CarEvent::Power(PowerEvent::AccChanged { on }) => {
+            telemetry.acc_on = *on;
+            if *on {
+                telemetry.safe_shutdown_seen = false;
+            }
+        }
+        CarEvent::Power(PowerEvent::IgnitionChanged { state }) => {
+            telemetry.update_ignition(*state == IgnitionState::Run);
+        }
+        CarEvent::Power(PowerEvent::ShutdownRequested { .. }) => {
+            telemetry.acc_on = false;
+            telemetry.safe_shutdown_seen = true;
+        }
+        CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv }) => {
+            telemetry.update_battery_mv(*voltage_mv, now_ms);
+        }
+        CarEvent::Vehicle(VehicleEvent::SpeedChanged { kph_x10 }) => {
+            telemetry.update_speed(*kph_x10, now_ms);
+        }
+        CarEvent::Vehicle(VehicleEvent::GearChanged { gear }) => {
+            telemetry.update_parked(*gear == Gear::Park, now_ms);
+        }
+        CarEvent::Vehicle(VehicleEvent::ParkingBrakeChanged { engaged }) => {
+            if *engaged && telemetry.speed_kph_x10.unwrap_or(0) == 0 {
+                telemetry.update_parked(true, now_ms);
+            } else if !*engaged && telemetry.parked == Some(true) {
+                // Only clear if no active Gear::Park; conservative fail-closed!
+                telemetry.update_parked(false, now_ms);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn apply_atod_calibration(
     cal: Option<vip::AtodCalibration>,
     state: &mut vip::VipLinkState,
     prewake_bridge: &PreWakeVipBridge,
-) {
+    lifecycle: &Arc<Mutex<SystemLifecycleController>>,
+    enable_lifecycle_battery_gate: bool,
+) -> bool {
     if let Some(cal) = cal {
         state.set_atod_calibration(Some(cal));
         if prewake_bridge.is_enabled() {
             prewake_bridge.set_atod_calibrated(true);
         }
+        if enable_lifecycle_battery_gate
+            && let Ok(mut lc) = lifecycle.lock()
+        {
+            lc.telemetry_mut().atod_calibrated = true;
+        }
+        true
+    } else {
+        false
     }
 }
 
@@ -678,6 +762,8 @@ fn run_daemon_vip_loop(
         // Issue #3 P1-2: Hardware DI_ACC_SENSE proved ACC is OFF at boot; arm ceiling immediately.
         state.acc_off_seen = true;
     }
+    let mut atod_cal_loaded = false;
+    let lifecycle_battery_gate = !args.postdrive_cfg.is_vip_atod_poll_disabled();
     if args.prewake_cfg.enabled {
         if let Some(ref cal_path) = args.prewake_cfg.atod_calibration_path {
             match load_atod_calibration_file(cal_path) {
@@ -688,7 +774,13 @@ fn run_daemon_vip_loop(
                         cal.msg_id,
                         cal.byte_offset
                     );
-                    apply_atod_calibration(Some(cal), &mut state, &args.prewake_bridge);
+                    atod_cal_loaded |= apply_atod_calibration(
+                        Some(cal),
+                        &mut state,
+                        &args.prewake_bridge,
+                        &args.lifecycle,
+                        lifecycle_battery_gate,
+                    );
                 }
                 Err(e) => eprintln!("VIP_ATOD_CALIBRATION_ERR: {e} (pre-wake fails closed)"),
             }
@@ -730,7 +822,13 @@ fn run_daemon_vip_loop(
         let cal = rt
             .try_hydrate_from_disk(0, args.persist_rt.storage_mode().is_persistent(), true)
             .or(args.postdrive_cfg.atod_calibration);
-        apply_atod_calibration(cal, &mut state, &args.prewake_bridge);
+        atod_cal_loaded |= apply_atod_calibration(
+            cal,
+            &mut state,
+            &args.prewake_bridge,
+            &args.lifecycle,
+            lifecycle_battery_gate,
+        );
         if last_postdrive_rev {
             let _ = rt.on_reverse_changed(0, true);
         }
@@ -761,9 +859,39 @@ fn run_daemon_vip_loop(
     let mut irq_count: u64 = 0;
     let mut tx_data_count: u64 = 0;
 
-    let active_atod_poll = args
-        .postdrive_cfg
-        .effective_vip_atod_poll(args.prewake_cfg.enabled);
+    // Auto-load RAM-staged Mazda Gen-1 ATOD calibration JSON for real live >= 11.8 V lifecycle
+    // flash-safety interlocks (reusing any pre-wake/post-drive poll cadence so we never double-poll).
+    if !atod_cal_loaded && lifecycle_battery_gate {
+        let default_cal_path = Path::new(DEFAULT_MAZDA_GEN1_ATOD_CALIBRATION_PATH);
+        if std::fs::symlink_metadata(default_cal_path).is_ok() {
+            match load_atod_calibration_file(default_cal_path) {
+                Ok(cal) => {
+                    println!(
+                        "VIP_LIFECYCLE_ATOD_CALIBRATION_LOADED: path={} msg_id=0x{:04x} offset={}",
+                        default_cal_path.display(),
+                        cal.msg_id,
+                        cal.byte_offset
+                    );
+                    atod_cal_loaded |= apply_atod_calibration(
+                        Some(cal),
+                        &mut state,
+                        &args.prewake_bridge,
+                        &args.lifecycle,
+                        lifecycle_battery_gate,
+                    );
+                }
+                Err(e) => eprintln!(
+                    "VIP_LIFECYCLE_ATOD_CALIBRATION_WARN: {e} (relying on VIP 0x00e1 brownout guard)"
+                ),
+            }
+        }
+    }
+
+    let active_atod_poll = resolve_effective_atod_poll(
+        &args.postdrive_cfg,
+        args.prewake_cfg.enabled,
+        atod_cal_loaded,
+    );
     if let Some(ref poll_cfg) = active_atod_poll {
         println!(
             "VIP_ATOD_POLL_ENABLED: msg_id=0x{:04x} payload={:02x?} interval_ms={}",
@@ -851,13 +979,30 @@ fn run_daemon_vip_loop(
                 .acc_off
                 .store(state.acc_off_seen, Ordering::Relaxed);
 
-            if let vip::RxFrame::Data(ref msg) = decoded {
-                if msg.msg_id == vip::MSG_WHEEL_SPEED
-                    && let Ok(mut lc) = args.lifecycle.lock()
-                {
-                    lc.telemetry_mut()
-                        .record_vip_wheel_speed_raw(&msg.payload, monotonic_now_ms());
+            let vip_rx_now_ms = monotonic_now_ms();
+            let vip_link_ready = is_vip_link_ready(&state);
+            let is_wheel_speed = matches!(
+                decoded,
+                vip::RxFrame::Data(ref msg) if msg.msg_id == vip::MSG_WHEEL_SPEED
+            );
+            if ((vip_link_ready
+                && matches!(decoded, vip::RxFrame::Ack | vip::RxFrame::Data(_)))
+                || is_wheel_speed)
+                && let Ok(mut lc) = args.lifecycle.lock()
+            {
+                let t = lc.telemetry_mut();
+                if vip_link_ready {
+                    t.record_vip_alive(vip_rx_now_ms);
                 }
+                t.safe_shutdown_seen = state.safe_shutdown_seen;
+                if let vip::RxFrame::Data(ref msg) = decoded
+                    && msg.msg_id == vip::MSG_WHEEL_SPEED
+                {
+                    t.record_vip_wheel_speed_raw(&msg.payload, vip_rx_now_ms);
+                }
+            }
+
+            if let vip::RxFrame::Data(ref msg) = decoded {
                 if msg.msg_id == vip::MSG_HB_REQ {
                     println!(
                         "VIP_HB_REQ [{:6.2}s] count={} -> queued 0x0030!",
@@ -911,7 +1056,11 @@ fn run_daemon_vip_loop(
                     }
                     CarEvent::Power(PowerEvent::AccChanged { on }) => {
                         if let Ok(mut lc) = args.lifecycle.lock() {
-                            lc.telemetry_mut().acc_on = *on;
+                            apply_vip_event_to_lifecycle(
+                                lc.telemetry_mut(),
+                                ev,
+                                monotonic_now_ms(),
+                            );
                         }
                         if routing.forward_to_prewake {
                             args.prewake_bridge.push_event(ev.clone());
@@ -930,7 +1079,11 @@ fn run_daemon_vip_loop(
                     }
                     CarEvent::Power(PowerEvent::IgnitionChanged { state }) => {
                         if let Ok(mut lc) = args.lifecycle.lock() {
-                            lc.telemetry_mut().acc_on = *state != IgnitionState::Off;
+                            apply_vip_event_to_lifecycle(
+                                lc.telemetry_mut(),
+                                ev,
+                                monotonic_now_ms(),
+                            );
                         }
                         if routing.forward_to_prewake {
                             args.prewake_bridge.push_event(ev.clone());
@@ -941,7 +1094,11 @@ fn run_daemon_vip_loop(
                     }
                     CarEvent::Power(PowerEvent::ShutdownRequested { .. }) => {
                         if let Ok(mut lc) = args.lifecycle.lock() {
-                            lc.telemetry_mut().acc_on = false;
+                            apply_vip_event_to_lifecycle(
+                                lc.telemetry_mut(),
+                                ev,
+                                monotonic_now_ms(),
+                            );
                         }
                         if routing.forward_to_prewake {
                             args.prewake_bridge.push_event(ev.clone());
@@ -952,10 +1109,13 @@ fn run_daemon_vip_loop(
                             );
                         }
                     }
-                    CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv }) => {
+                    CarEvent::Power(PowerEvent::BatteryVoltageMv { .. }) => {
                         if let Ok(mut lc) = args.lifecycle.lock() {
-                            lc.telemetry_mut()
-                                .update_battery_mv(*voltage_mv, monotonic_now_ms());
+                            apply_vip_event_to_lifecycle(
+                                lc.telemetry_mut(),
+                                ev,
+                                monotonic_now_ms(),
+                            );
                         }
                         if routing.forward_to_prewake {
                             args.prewake_bridge.push_event(ev.clone());
@@ -966,28 +1126,17 @@ fn run_daemon_vip_loop(
                             args.prewake_bridge.push_event(ev.clone());
                         }
                     }
-                    CarEvent::Vehicle(VehicleEvent::SpeedChanged { kph_x10 }) => {
+                    CarEvent::Vehicle(
+                        VehicleEvent::SpeedChanged { .. }
+                        | VehicleEvent::GearChanged { .. }
+                        | VehicleEvent::ParkingBrakeChanged { .. },
+                    ) => {
                         if let Ok(mut lc) = args.lifecycle.lock() {
-                            lc.telemetry_mut()
-                                .update_speed(*kph_x10, monotonic_now_ms());
-                        }
-                    }
-                    CarEvent::Vehicle(VehicleEvent::GearChanged { gear }) => {
-                        if let Ok(mut lc) = args.lifecycle.lock() {
-                            lc.telemetry_mut()
-                                .update_parked(*gear == Gear::Park, monotonic_now_ms());
-                        }
-                    }
-                    CarEvent::Vehicle(VehicleEvent::ParkingBrakeChanged { engaged }) => {
-                        if let Ok(mut lc) = args.lifecycle.lock() {
-                            let now_ms = monotonic_now_ms();
-                            let t = lc.telemetry_mut();
-                            if *engaged && t.speed_kph_x10.unwrap_or(0) == 0 {
-                                t.update_parked(true, now_ms);
-                            } else if !*engaged && t.parked == Some(true) {
-                                // Only clear if no active Gear::Park; conservative fail-closed!
-                                t.update_parked(false, now_ms);
-                            }
+                            apply_vip_event_to_lifecycle(
+                                lc.telemetry_mut(),
+                                ev,
+                                monotonic_now_ms(),
+                            );
                         }
                     }
                     CarEvent::Vehicle(VehicleEvent::IlluminationChanged {
@@ -1108,7 +1257,13 @@ fn run_daemon_vip_loop(
                                 args.persist_rt.storage_mode().is_persistent(),
                                 true,
                             );
-                            apply_atod_calibration(cal, &mut state, &args.prewake_bridge);
+                            let _ = apply_atod_calibration(
+                                cal,
+                                &mut state,
+                                &args.prewake_bridge,
+                                &args.lifecycle,
+                                lifecycle_battery_gate,
+                            );
                         }
                         let eff = pd.on_hal_event(now_ms, ev);
                         let mut io = VipIo {
@@ -1151,7 +1306,13 @@ fn run_daemon_vip_loop(
                 args.persist_rt.storage_mode().is_persistent(),
                 false,
             );
-            apply_atod_calibration(cal, &mut state, &args.prewake_bridge);
+            let _ = apply_atod_calibration(
+                cal,
+                &mut state,
+                &args.prewake_bridge,
+                &args.lifecycle,
+                lifecycle_battery_gate,
+            );
 
             let rev_now = state.is_bus_reverse_engaged() || args.dual_rev.is_hardware_reverse();
             if rev_now != last_postdrive_rev {
@@ -1246,7 +1407,7 @@ fn run_daemon_vip_loop(
             if poll_cfg.is_poll_due(
                 now_ms,
                 last_atod_poll_ms,
-                state.vip_hello_seen,
+                is_vip_link_ready(&state),
                 state.tx_queue_len(),
             ) {
                 state.enqueue(poll_cfg.to_vip_message());
@@ -1817,5 +1978,150 @@ mod tests {
                 (vip::MSG_CAM_PWR_EN, vec![b'1']),
             ]
         );
+    }
+
+    #[test]
+    fn vip_ignition_off_preserves_acc_on_and_clears_seen_moving_in_driveway() {
+        use greenlight_daemon::system_lifecycle::SafetyInterlockBlock;
+        use greenlight_hal::ShutdownReason;
+
+        let mut t = VehicleSafetyTelemetry {
+            atod_calibrated: true,
+            ..VehicleSafetyTelemetry::default()
+        };
+        t.record_vip_alive(1_000);
+        apply_vip_event_to_lifecycle(
+            &mut t,
+            &CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 12_350 }),
+            1_000,
+        );
+
+        // 1. ACC-ON driveway receives MSG_CAN_IGNITION=[0] -> IgnitionChanged { Off }:
+        //    MUST NOT clear acc_on!
+        apply_vip_event_to_lifecycle(
+            &mut t,
+            &CarEvent::Power(PowerEvent::IgnitionChanged {
+                state: IgnitionState::Off,
+            }),
+            1_100,
+        );
+        assert!(t.acc_on, "IgnitionState::Off (0x00e2=0) must never clear acc_on");
+        assert!(!t.ign_run);
+        assert!(t.evaluate_blocks(1_200, true, true, true, false).is_empty());
+
+        // 2. Drive with engine ON (IGN-RUN), observe speed > 0, then shut engine off into ACC-ON:
+        //    seen_moving clears on confirmed IGN-RUN true->false while acc_on remains true!
+        apply_vip_event_to_lifecycle(
+            &mut t,
+            &CarEvent::Power(PowerEvent::IgnitionChanged {
+                state: IgnitionState::Run,
+            }),
+            2_000,
+        );
+        apply_vip_event_to_lifecycle(
+            &mut t,
+            &CarEvent::Vehicle(VehicleEvent::SpeedChanged { kph_x10: 350 }),
+            2_100,
+        );
+        assert!(t.ign_run);
+        assert!(t.seen_moving);
+        assert_eq!(
+            t.evaluate_blocks(2_200, true, true, true, false),
+            vec![SafetyInterlockBlock::NotParked]
+        );
+
+        // Shut off engine -> ACC-ON; wait 6 s so ABS/DSC 0x0100 is gone, VIP + ATOD remain fresh.
+        apply_vip_event_to_lifecycle(
+            &mut t,
+            &CarEvent::Power(PowerEvent::IgnitionChanged {
+                state: IgnitionState::Off,
+            }),
+            2_300,
+        );
+        assert!(t.acc_on);
+        assert!(!t.ign_run);
+        assert!(!t.seen_moving);
+        t.record_vip_alive(8_500);
+        apply_vip_event_to_lifecycle(
+            &mut t,
+            &CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 12_250 }),
+            8_500,
+        );
+        assert!(t.evaluate_blocks(8_600, true, true, true, false).is_empty());
+
+        // 3. Real ACC-OFF (0x0041=0x02) and VIP 0x00e1 ShutdownRequested ALWAYS block with AccOff!
+        apply_vip_event_to_lifecycle(
+            &mut t,
+            &CarEvent::Power(PowerEvent::AccChanged { on: false }),
+            9_000,
+        );
+        assert!(!t.acc_on);
+        assert_eq!(
+            t.evaluate_blocks(9_000, true, true, true, false),
+            vec![SafetyInterlockBlock::AccOff]
+        );
+        apply_vip_event_to_lifecycle(
+            &mut t,
+            &CarEvent::Power(PowerEvent::AccChanged { on: true }),
+            9_100,
+        );
+        assert!(t.evaluate_blocks(9_100, true, true, true, false).is_empty());
+        apply_vip_event_to_lifecycle(
+            &mut t,
+            &CarEvent::Power(PowerEvent::ShutdownRequested {
+                reason: ShutdownReason::AccOff,
+                deadline_ms: 3_000,
+            }),
+            9_200,
+        );
+        assert!(!t.acc_on);
+        assert!(t.safe_shutdown_seen);
+        assert_eq!(
+            t.evaluate_blocks(9_200, true, true, true, false),
+            vec![SafetyInterlockBlock::AccOff]
+        );
+    }
+
+    #[test]
+    fn resolve_effective_atod_poll_reuses_prewake_postdrive_and_defaults_5s_when_calibrated() {
+        use crate::postdrive::{DEFAULT_VIP_ATOD_POLL_INTERVAL_MS, MSG_ATOD_REQUEST_1};
+
+        // 1. Default boot without calibration -> None (zero unexpected TX).
+        let default_cfg = PostDriveDaemonConfig::default();
+        assert!(resolve_effective_atod_poll(&default_cfg, false, false).is_none());
+
+        // 2. Default boot WITH RAM ATOD calibration -> lightweight 5 s 0x0080 [0x03] poll!
+        let lc_poll = resolve_effective_atod_poll(&default_cfg, false, true)
+            .expect("calibrated lifecycle ATOD poll");
+        assert_eq!(lc_poll.msg_id, MSG_ATOD_REQUEST_1);
+        assert_eq!(lc_poll.payload_bytes(), &[0x03]);
+        assert_eq!(lc_poll.interval_ms, LIFECYCLE_ATOD_POLL_INTERVAL_MS);
+        // First sample fires immediately once VIP is ready (no 5 s cold-boot wait!).
+        assert!(lc_poll.is_poll_due(100, None, true, 0));
+        assert!(!lc_poll.is_poll_due(100, None, false, 0));
+        assert!(!lc_poll.is_poll_due(4_999, Some(100), true, 0));
+        assert!(lc_poll.is_poll_due(5_100, Some(100), true, 0));
+
+        // 3. When pre-wake or post-drive is enabled -> reuses their 2 s poll (zero double-poll!).
+        let pw_poll = resolve_effective_atod_poll(&default_cfg, true, true)
+            .expect("prewake poll reused");
+        assert_eq!(pw_poll.interval_ms, DEFAULT_VIP_ATOD_POLL_INTERVAL_MS);
+
+        let pd_cfg = PostDriveDaemonConfig::parse_flags(&[
+            "greenlightd".into(),
+            "--enable-postdrive-sync".into(),
+        ]);
+        let pd_poll = resolve_effective_atod_poll(&pd_cfg, false, true)
+            .expect("postdrive poll reused");
+        assert_eq!(pd_poll.interval_ms, DEFAULT_VIP_ATOD_POLL_INTERVAL_MS);
+
+        // 4. Explicit `--vip-atod-poll off` is strictly honored even when calibrated!
+        let off_cfg = PostDriveDaemonConfig::parse_flags(&[
+            "greenlightd".into(),
+            "--vip-atod-poll".into(),
+            "off".into(),
+        ]);
+        assert!(off_cfg.is_vip_atod_poll_disabled());
+        assert!(resolve_effective_atod_poll(&off_cfg, false, true).is_none());
     }
 }

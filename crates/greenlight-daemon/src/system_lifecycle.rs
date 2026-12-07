@@ -3,11 +3,18 @@
 //!
 //! Coordinates three safety-critical surfaces without ever blocking the 60 Hz DRM/KMS
 //! compositor, 400 ms `DO_WDI` hardware watchdog, or 0 ms FMVSS 111 Reverse loop:
-//! 1. **Double-Checked Fail-Closed Vehicle Safety Interlocks:**
-//!    - `Reverse GPIO43 == 0` (plus VIP bus Reverse)
-//!    - `VIP Speed == 0` AND `Parked == true` (fail-closed if telemetry absent or stale)
-//!    - `ACC == ON`
-//!    - `ATOD Battery >= 11.8 V` (`11_800 mV`, fail-closed if absent or stale)
+//! 1. **Double-Checked Fail-Closed Vehicle Safety Interlocks (Mazda Gen-1 Hardware-Truth):**
+//!    - `Reverse GPIO43 == 0` (plus VIP bus Reverse) — ALWAYS enforced.
+//!    - `ACC == ON` AND `!vip_safe_shutdown` (`0x00e1` hardware brownout) — ALWAYS enforced
+//!      (`MSG_CAN_IGNITION` `0x00e2` tracks `ign_run` separately so ACC-ON driveways never trip `AccOff`).
+//!    - Live Renesas VIP SPI handshake (`vip_alive` within `<= 5 s`) — dead/disconnected VIP fails closed.
+//!    - Live VIP wheel speed (`0x0100`): any `speed > 0` or explicit `parked == Some(false)` ALWAYS
+//!      blocks (`NotParked`/`VehicleMoving`), and stale `0x0100` (`> 5 s`) after observed motion or
+//!      while `ign_run == true` fails closed (`TelemetryUnavailable`), while stationary ACC-ON driveways
+//!      (engine off, ABS/DSC powered down) and 6MT cars without PRNDL Park are never falsely locked out.
+//!    - Calibrated VIP ATOD Battery `>= 11.8 V` (`11_800 mV`, stale `> 15 s` fails closed) for flash
+//!      operations (`Uninstall` / `Update`), while non-flash `RebootToStock` remains allowed when parked
+//!      at low battery (`#55` parity).
 //!    - Bench HIL override strictly via exact `/proc/cmdline` token `greenlight.bench=1`
 //!      (NEVER bypasses FMVSS 111 Reverse, live ACC OFF, live motion, or live low battery).
 //!    - Enforced BOTH at UI/IPC eligibility AND immediately prior to `kexec-stock` invocation.
@@ -63,8 +70,12 @@ pub const MIN_FLASH_BATTERY_MV: u32 = 11_800;
 /// Maximum age of VIP wheel-speed / park telemetry before failing closed (`5 s`).
 pub const SPEED_PARK_MAX_AGE_MS: u64 = 5_000;
 
-/// Maximum age of VIP ATOD battery voltage telemetry before failing closed (`10 s`).
-pub const BATTERY_MAX_AGE_MS: u64 = 10_000;
+/// Maximum age of Renesas VIP SPI link activity (`hello` / `ACK` / `Data`) before failing closed (`5 s`).
+pub const VIP_ALIVE_MAX_AGE_MS: u64 = 5_000;
+
+/// Maximum age of calibrated VIP ATOD battery voltage telemetry before failing closed (`15 s`,
+/// giving 3x headroom over the lightweight `5 s` lifecycle `0x0080 [0x03]` poll cadence).
+pub const BATTERY_MAX_AGE_MS: u64 = 15_000;
 
 /// Passive USB Key manifest and detached signature filenames at USB root.
 pub const USB_KEY_MANIFEST_FILENAME: &str = "greenlight-usb.toml";
@@ -281,16 +292,23 @@ pub fn detect_bench_override_from_cmdline(cmdline: &str) -> bool {
 // ── Double-Checked Fail-Closed Vehicle Safety Interlocks ─────────────────────
 
 /// Live vehicle safety telemetry aggregated from `DualSourceReverse` (`GPIO43`),
-/// `DI_ACC_SENSE` (`gpio106`) / VIP `0x0041`/`0x0044`, VIP wheel speed (`0x0100`) / Park,
-/// and calibrated VIP ATOD battery voltage (`0x0081`).
+/// `DI_ACC_SENSE` (`gpio106`) / VIP `0x0041`/`0x0044`/`0x00e1`, CAN ignition (`0x00e2`),
+/// Renesas VIP SPI keepalive, VIP wheel speed (`0x0100`), optional explicit Gear/ParkingBrake,
+/// and calibrated VIP ATOD battery voltage (`0x0080 [0x03]` -> `0x0081`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VehicleSafetyTelemetry {
     pub reverse_active: bool,
     pub acc_on: bool,
+    pub safe_shutdown_seen: bool,
+    pub ign_run: bool,
+    pub vip_last_rx_ms: Option<u64>,
     pub speed_kph_x10: Option<u16>,
     pub speed_updated_ms: Option<u64>,
+    pub speed_ever_seen: bool,
+    pub seen_moving: bool,
     pub parked: Option<bool>,
     pub parked_updated_ms: Option<u64>,
+    pub atod_calibrated: bool,
     pub battery_mv: Option<u32>,
     pub battery_updated_ms: Option<u64>,
     pub bench_override: bool,
@@ -301,10 +319,16 @@ impl Default for VehicleSafetyTelemetry {
         Self {
             reverse_active: false,
             acc_on: true,
+            safe_shutdown_seen: false,
+            ign_run: false,
+            vip_last_rx_ms: None,
             speed_kph_x10: None,
             speed_updated_ms: None,
+            speed_ever_seen: false,
+            seen_moving: false,
             parked: None,
             parked_updated_ms: None,
+            atod_calibrated: false,
             battery_mv: None,
             battery_updated_ms: None,
             bench_override: false,
@@ -313,21 +337,47 @@ impl Default for VehicleSafetyTelemetry {
 }
 
 impl VehicleSafetyTelemetry {
-    pub fn update_speed(&mut self, kph_x10: u16, now_ms: u64) {
-        self.speed_kph_x10 = Some(kph_x10);
-        self.speed_updated_ms = Some(now_ms);
-        if kph_x10 > 0 {
-            self.parked = Some(false);
-            self.parked_updated_ms = Some(now_ms);
+    /// Record live Renesas VIP SPI activity (post-handshake `ACK` or valid `Data` frame).
+    pub fn record_vip_alive(&mut self, now_ms: u64) {
+        self.vip_last_rx_ms = Some(now_ms);
+    }
+
+    /// Update CAN ignition run state (`MSG_CAN_IGNITION` `0x00e2`).
+    ///
+    /// - `ign_run == true` (`IgnitionState::Run`): ACC is necessarily ON and any prior latched
+    ///   `safe_shutdown_seen` is cleared (mirrors `vip.rs`).
+    /// - `ign_run == false` (`IgnitionState::Off`, e.g. engine turned off into ACC-ON driveway):
+    ///   NEVER clears `acc_on` (only `AccChanged { on: false }` / `ShutdownRequested` clear `acc_on`).
+    ///   On a confirmed `true -> false` transition, clears `seen_moving` so turning off the engine
+    ///   in a driveway when ABS/DSC stops broadcasting `0x0100` does not falsely lock out ACC-ON
+    ///   lifecycle actions (live fresh `speed > 0` still blocks unconditionally).
+    pub fn update_ignition(&mut self, ign_run: bool) {
+        let was_ign_run = self.ign_run;
+        self.ign_run = ign_run;
+        if ign_run {
+            self.acc_on = true;
+            self.safe_shutdown_seen = false;
+        } else if was_ign_run {
+            self.seen_moving = false;
         }
     }
 
+    pub fn update_speed(&mut self, kph_x10: u16, now_ms: u64) {
+        self.record_vip_alive(now_ms);
+        self.speed_kph_x10 = Some(kph_x10);
+        self.speed_updated_ms = Some(now_ms);
+        self.speed_ever_seen = true;
+        self.seen_moving = kph_x10 > 0;
+    }
+
     pub fn update_parked(&mut self, parked: bool, now_ms: u64) {
+        self.record_vip_alive(now_ms);
         self.parked = Some(parked);
         self.parked_updated_ms = Some(now_ms);
     }
 
     pub fn update_battery_mv(&mut self, voltage_mv: u32, now_ms: u64) {
+        self.record_vip_alive(now_ms);
         self.battery_mv = Some(voltage_mv);
         self.battery_updated_ms = Some(now_ms);
     }
@@ -356,6 +406,11 @@ impl VehicleSafetyTelemetry {
         self.update_speed(kph_x10, now_ms);
     }
 
+    pub fn is_vip_alive(&self, now_ms: u64) -> bool {
+        self.vip_last_rx_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) <= VIP_ALIVE_MAX_AGE_MS)
+    }
+
     pub fn is_speed_fresh(&self, now_ms: u64) -> bool {
         self.speed_kph_x10.is_some()
             && self
@@ -381,11 +436,18 @@ impl VehicleSafetyTelemetry {
         self.is_speed_fresh(now_ms) && self.speed_kph_x10.is_some_and(|v| v > 0)
     }
 
-    /// Evaluate vehicle hardware safety interlocks plus optional embedded Stock backup check.
+    /// Evaluate Mazda Gen-1 hardware-truth vehicle safety interlocks plus optional embedded Stock
+    /// backup check.
     ///
     /// - `require_battery`: `true` for flash operations (`Uninstall`, `Update`, `ready_for_flash`),
     ///   `false` for `RebootToStock` (writes 0 flash bytes so a parked driver at 11.5 V with ACC ON
     ///   is never locked out of Stock Mazda — aligned 1:1 with `#55` Kodo UI!).
+    /// - Stationary ACC-ON driveways (engine off, ABS/DSC powered down -> `0x0100` absent) and 6MT
+    ///   cars (no PRNDL Park frame) are permitted once Renesas VIP is live (`is_vip_alive`), ACC is
+    ///   ON (`!safe_shutdown_seen`), Reverse is off, and no motion/unparked state is active.
+    /// - Live `speed > 0`, explicit `parked == Some(false)`, stale `0x0100` after observed motion
+    ///   or during `ign_run == true`, dead VIP, Reverse, ACC OFF, and calibrated ATOD `< 11.8 V` /
+    ///   stale (`> 15 s`) all fail closed!
     /// - Even under `bench_override == true` (`greenlight.bench=1`), FMVSS 111 `InReverse`,
     ///   live `AccOff`, live motion/`!parked`, and (when `require_battery`) live `< 11.8 V` battery
     ///   STILL fail closed!
@@ -401,25 +463,35 @@ impl VehicleSafetyTelemetry {
         if self.reverse_active {
             blocks.push(SafetyInterlockBlock::InReverse);
         }
-        if !self.acc_on {
+        if !self.acc_on || self.safe_shutdown_seen {
             blocks.push(SafetyInterlockBlock::AccOff);
         }
 
-        // Speed == 0 AND Parked == true (fail-closed if absent/stale unless bench_override).
+        let vip_alive = self.is_vip_alive(now_ms);
         let speed_fresh = self.is_speed_fresh(now_ms);
         let parked_fresh = self.is_parked_fresh(now_ms);
+
+        // Live motion (speed > 0) or explicit unparked gear/parking-brake ALWAYS blocks!
         if (speed_fresh && self.speed_kph_x10.is_some_and(|s| s > 0))
             || (parked_fresh && self.parked == Some(false))
         {
             blocks.push(SafetyInterlockBlock::NotParked);
-        } else if (!speed_fresh || !parked_fresh) && !self.bench_override {
-            blocks.push(SafetyInterlockBlock::TelemetryUnavailable);
+        } else if !self.bench_override {
+            let stale_after_motion =
+                self.seen_moving && !(speed_fresh && self.speed_kph_x10 == Some(0));
+            let stale_speed_in_ign_run = self.ign_run && self.speed_ever_seen && !speed_fresh;
+            let stale_explicit_unparked = self.parked == Some(false) && !parked_fresh;
+            if !vip_alive || stale_after_motion || stale_speed_in_ign_run || stale_explicit_unparked
+            {
+                blocks.push(SafetyInterlockBlock::TelemetryUnavailable);
+            }
         }
 
-        // ATOD Battery >= 11.8 V for flash operations only (fail-closed if absent/stale unless bench_override).
-        if require_battery {
-            let batt_fresh = self.is_battery_fresh(now_ms);
-            if batt_fresh {
+        // Calibrated ATOD Battery >= 11.8 V for flash operations only (fail-closed if calibrated/seen
+        // and stale > 15 s, unless bench_override). When uncalibrated, relies on VIP 0x00e1 guard.
+        let enforce_battery = self.atod_calibrated || self.battery_updated_ms.is_some();
+        if require_battery && enforce_battery {
+            if self.is_battery_fresh(now_ms) {
                 if self.battery_mv.is_some_and(|mv| mv < MIN_FLASH_BATTERY_MV) {
                     blocks.push(SafetyInterlockBlock::LowBattery);
                 }
@@ -446,15 +518,21 @@ impl VehicleSafetyTelemetry {
         busy: bool,
     ) -> VehicleSafetyInterlockSnapshot {
         let block_reasons = self.evaluate_blocks(now_ms, true, true, stock_backup_verified, busy);
-        let vip_telemetry_fresh = self.is_speed_fresh(now_ms)
-            && self.is_parked_fresh(now_ms)
-            && self.is_battery_fresh(now_ms);
+        let speed_fresh = self.is_speed_fresh(now_ms);
+        let parked_fresh = self.is_parked_fresh(now_ms);
+        let motion_telemetry_ok =
+            !(self.seen_moving && !(speed_fresh && self.speed_kph_x10 == Some(0)))
+                && !(self.ign_run && self.speed_ever_seen && !speed_fresh)
+                && !(self.parked == Some(false) && !parked_fresh);
+        let batt_ok = !(self.atod_calibrated || self.battery_updated_ms.is_some())
+            || self.is_battery_fresh(now_ms);
+        let vip_telemetry_fresh = self.is_vip_alive(now_ms) && motion_telemetry_ok && batt_ok;
         VehicleSafetyInterlockSnapshot {
             ready_for_flash: block_reasons.is_empty(),
             reverse_active: self.reverse_active,
-            acc_on: self.acc_on,
-            speed_kph_x10: self.is_speed_fresh(now_ms).then_some(self.speed_kph_x10).flatten(),
-            parked: self.is_parked_fresh(now_ms).then_some(self.parked).flatten(),
+            acc_on: self.acc_on && !self.safe_shutdown_seen,
+            speed_kph_x10: speed_fresh.then_some(self.speed_kph_x10).flatten(),
+            parked: parked_fresh.then_some(self.parked).flatten(),
             vip_telemetry_fresh,
             battery_mv: self.is_battery_fresh(now_ms).then_some(self.battery_mv).flatten(),
             bench_override: self.bench_override,
@@ -2259,68 +2337,69 @@ mod tests {
         let b0 = t.evaluate_blocks(10_000, true, true, true, false);
         assert_eq!(b0, vec![SafetyInterlockBlock::TelemetryUnavailable]);
 
-        // Populate all 4 live passing signals -> ALL CLEAR.
+        // Populate live passing signals -> ALL CLEAR.
         t.acc_on = true;
         t.reverse_active = false;
+        t.update_ignition(true);
         t.update_speed(0, 10_000);
         t.update_parked(true, 10_000);
         t.update_battery_mv(12_400, 10_000);
         assert!(t.evaluate_blocks(10_500, true, true, true, false).is_empty());
 
-        // Stale speed/park (> 5 s) fails closed!
+        // Stale VIP / speed (> 5 s while IGN-RUN) fails closed!
         assert_eq!(
             t.evaluate_blocks(16_000, true, true, true, false),
             vec![SafetyInterlockBlock::TelemetryUnavailable]
         );
 
-        // Refresh speed/park, let battery go stale (> 10 s) -> fails closed for flash ops,
-        // while non-flash RebootToStock (require_battery=false) remains allowed!
-        t.update_speed(0, 21_000);
-        t.update_parked(true, 21_000);
+        // Refresh speed/park at 26 s so battery (from 10 s) is > 15 s stale -> fails closed for
+        // flash ops, while non-flash RebootToStock (require_battery=false) remains allowed!
+        t.update_speed(0, 26_000);
+        t.update_parked(true, 26_000);
         assert_eq!(
-            t.evaluate_blocks(21_000, true, true, true, false),
+            t.evaluate_blocks(26_000, true, true, true, false),
             vec![SafetyInterlockBlock::TelemetryUnavailable]
         );
-        assert!(t.evaluate_blocks(21_000, false, true, true, false).is_empty());
+        assert!(t.evaluate_blocks(26_000, false, true, true, false).is_empty());
 
         // Low battery (< 11.8 V) -> blocks flash ops (LowBattery), allows RebootToStock (#55 parity)!
-        t.update_battery_mv(11_500, 21_000);
+        t.update_battery_mv(11_500, 26_000);
         assert_eq!(
-            t.evaluate_blocks(21_000, true, true, true, false),
+            t.evaluate_blocks(26_000, true, true, true, false),
             vec![SafetyInterlockBlock::LowBattery]
         );
         assert!(
-            t.evaluate_blocks(21_000, false, true, true, false)
+            t.evaluate_blocks(26_000, false, true, true, false)
                 .is_empty(),
             "RebootToStock writes 0 flash bytes and must stay allowed at 11.5 V when parked & ACC ON"
         );
-        t.update_battery_mv(11_800, 21_000);
-        assert!(t.evaluate_blocks(21_000, true, true, true, false).is_empty());
+        t.update_battery_mv(11_800, 26_000);
+        assert!(t.evaluate_blocks(26_000, true, true, true, false).is_empty());
 
         // Moving (VIP speed > 0) -> NotParked!
-        t.record_vip_wheel_speed_raw(&[0x05, 0x00], 21_500);
+        t.record_vip_wheel_speed_raw(&[0x05, 0x00], 26_500);
         assert_eq!(
-            t.evaluate_blocks(21_500, true, true, true, false),
+            t.evaluate_blocks(26_500, true, true, true, false),
             vec![SafetyInterlockBlock::NotParked]
         );
-        t.record_vip_wheel_speed_raw(&[0x00, 0x00], 22_000);
-        t.update_parked(true, 22_000);
+        t.record_vip_wheel_speed_raw(&[0x00, 0x00], 27_000);
+        t.update_parked(true, 27_000);
 
         // Reverse GPIO43 -> InReverse; ACC OFF -> AccOff; Missing backup -> BackupUnverified.
         t.reverse_active = true;
         assert!(
-            t.evaluate_blocks(22_000, true, true, true, false)
+            t.evaluate_blocks(27_000, true, true, true, false)
                 .contains(&SafetyInterlockBlock::InReverse)
         );
         t.reverse_active = false;
         t.acc_on = false;
         assert!(
-            t.evaluate_blocks(22_000, true, true, true, false)
+            t.evaluate_blocks(27_000, true, true, true, false)
                 .contains(&SafetyInterlockBlock::AccOff)
         );
         t.acc_on = true;
         assert_eq!(
-            t.evaluate_blocks(22_000, true, true, false, false),
+            t.evaluate_blocks(27_000, true, true, false, false),
             vec![SafetyInterlockBlock::BackupUnverified]
         );
 
@@ -2797,5 +2876,137 @@ mod tests {
         assert!(ctrl.begin_transition(SystemTransitionKind::RebootToStock, 1_200).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mazda_gen1_hardware_truth_acc_on_driveway_6mt_ign_run_and_atod_matrix() {
+        // 1. Cold boot / dead VIP (no handshake yet) -> ALWAYS fails closed (TelemetryUnavailable).
+        let mut t = VehicleSafetyTelemetry {
+            atod_calibrated: true,
+            ..VehicleSafetyTelemetry::default()
+        };
+        assert_eq!(
+            t.evaluate_blocks(1_000, false, true, true, false),
+            vec![SafetyInterlockBlock::TelemetryUnavailable]
+        );
+        assert_eq!(
+            t.evaluate_blocks(1_000, true, true, true, false),
+            vec![SafetyInterlockBlock::TelemetryUnavailable]
+        );
+
+        // 2. Stationary ACC-ON driveway (or live-VIP bench without greenlight.bench=1):
+        //    VIP alive, 0x0100 ABSENT (engine off), parked == None (6MT / Mazda Gen-1),
+        //    calibrated ATOD waiting for first sample (~50 ms):
+        //    - RebootToStock allowed immediately; Uninstall/Update wait for first ATOD sample.
+        t.record_vip_alive(1_100);
+        assert!(t.evaluate_blocks(1_200, false, true, true, false).is_empty());
+        assert_eq!(
+            t.evaluate_blocks(1_200, true, true, true, false),
+            vec![SafetyInterlockBlock::TelemetryUnavailable]
+        );
+
+        // First calibrated ATOD sample arrives @ 12.35 V -> BOTH RebootToStock & Uninstall CLEAR!
+        t.update_battery_mv(12_350, 1_250);
+        let snap_acc = t.snapshot(1_300, true, false);
+        assert!(snap_acc.ready_for_flash);
+        assert!(snap_acc.vip_telemetry_fresh);
+        assert!(snap_acc.block_reasons.is_empty());
+        assert_eq!(snap_acc.speed_kph_x10, None);
+        assert_eq!(snap_acc.parked, None);
+        assert_eq!(snap_acc.battery_mv, Some(12_350));
+
+        // 3. ACC-ON driveway @ 11.5 V -> RebootToStock ALLOWED, flash ops BLOCKED (LowBattery).
+        t.update_battery_mv(11_500, 2_000);
+        assert!(t.evaluate_blocks(2_100, false, true, true, false).is_empty());
+        assert_eq!(
+            t.evaluate_blocks(2_100, true, true, true, false),
+            vec![SafetyInterlockBlock::LowBattery]
+        );
+
+        // 4. ACC-ON driveway with VIP alive but ATOD stale (> 15 s) -> flash ops fail closed!
+        t.update_battery_mv(12_300, 2_200);
+        t.record_vip_alive(18_000);
+        assert!(t.evaluate_blocks(18_000, false, true, true, false).is_empty());
+        assert_eq!(
+            t.evaluate_blocks(18_000, true, true, true, false),
+            vec![SafetyInterlockBlock::TelemetryUnavailable]
+        );
+
+        // 5. IGN-RUN driving (6MT, no PRNDL Park): speed > 0 -> NotParked, stale-after-motion ->
+        //    TelemetryUnavailable even while VIP heartbeats stay alive!
+        t.update_battery_mv(14_100, 20_000);
+        t.update_ignition(true);
+        t.record_vip_wheel_speed_raw(&[0x28, 0x01], 20_000);
+        assert!(t.seen_moving);
+        assert_eq!(t.parked, None, "update_speed must never write a sticky synthetic parked=false");
+        assert_eq!(
+            t.evaluate_blocks(20_500, false, true, true, false),
+            vec![SafetyInterlockBlock::NotParked]
+        );
+        // CAN 0x0100 drops out for 6 s while VIP stays alive -> fails closed!
+        t.record_vip_alive(26_500);
+        t.update_battery_mv(14_100, 26_500);
+        assert_eq!(
+            t.evaluate_blocks(26_500, false, true, true, false),
+            vec![SafetyInterlockBlock::TelemetryUnavailable]
+        );
+
+        // 6. Driver pulls into driveway and comes to a full stop (0 km/h on 6MT) -> IMMEDIATELY
+        //    allowed with ZERO 5 s synthetic-parked lockout!
+        t.record_vip_wheel_speed_raw(&[0x00, 0x00], 27_000);
+        assert!(!t.seen_moving);
+        assert!(t.evaluate_blocks(27_100, true, true, true, false).is_empty());
+
+        // 7. While IGN-RUN stays true, if 0x0100 goes stale (> 5 s) -> fails closed!
+        t.record_vip_alive(33_000);
+        t.update_battery_mv(14_000, 33_000);
+        assert_eq!(
+            t.evaluate_blocks(33_000, true, true, true, false),
+            vec![SafetyInterlockBlock::TelemetryUnavailable]
+        );
+
+        // 8. Driver shuts off engine into ACC-ON (0x00e2: 1 -> 0): acc_on stays true, ABS/DSC
+        //    stops sending 0x0100 -> driveway ACC-ON unlocked again!
+        t.update_ignition(false);
+        assert!(t.acc_on);
+        assert!(!t.ign_run);
+        assert!(t.evaluate_blocks(33_100, true, true, true, false).is_empty());
+
+        // 9. Explicit future HAL Gear::Drive (`parked = Some(false)`) blocks even at 0 km/h,
+        //    and stays fail-closed (TelemetryUnavailable) if Gear goes stale until Park arrives!
+        t.update_parked(false, 34_000);
+        assert_eq!(
+            t.evaluate_blocks(34_500, false, true, true, false),
+            vec![SafetyInterlockBlock::NotParked]
+        );
+        t.record_vip_alive(40_000);
+        t.update_battery_mv(12_400, 40_000);
+        assert_eq!(
+            t.evaluate_blocks(40_000, false, true, true, false),
+            vec![SafetyInterlockBlock::TelemetryUnavailable]
+        );
+        t.update_parked(true, 40_100);
+        assert!(t.evaluate_blocks(40_200, true, true, true, false).is_empty());
+
+        // 10. Uncalibrated board (`atod_calibrated = false`, no battery frames) relies on VIP
+        //     0x00e1 `safe_shutdown_seen` brownout guard instead of falsely locking out flash ops!
+        let mut uncal = VehicleSafetyTelemetry::default();
+        uncal.record_vip_alive(5_000);
+        assert!(uncal.evaluate_blocks(5_100, true, true, true, false).is_empty());
+        uncal.safe_shutdown_seen = true;
+        assert_eq!(
+            uncal.evaluate_blocks(5_100, true, true, true, false),
+            vec![SafetyInterlockBlock::AccOff]
+        );
+        assert!(!uncal.snapshot(5_100, true, false).acc_on);
+
+        // 11. VIP link dies (> 5 s silent) -> fails closed even in stationary ACC-ON!
+        let mut dead_vip = VehicleSafetyTelemetry::default();
+        dead_vip.record_vip_alive(1_000);
+        assert!(dead_vip.evaluate_blocks(5_900, true, true, true, false).is_empty());
+        assert_eq!(
+            dead_vip.evaluate_blocks(6_500, true, true, true, false),
+            vec![SafetyInterlockBlock::TelemetryUnavailable]
+        );
     }
 }

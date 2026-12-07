@@ -545,6 +545,12 @@ impl PostDriveDaemonConfig {
         }
     }
 
+    /// Returns `true` only when the operator explicitly disabled active VIP ATOD polling
+    /// (`--vip-atod-poll off|none` or an invalid rejected spec).
+    pub fn is_vip_atod_poll_disabled(&self) -> bool {
+        matches!(self.vip_atod_poll_selection, VipAtodPollSelection::Disabled)
+    }
+
     /// Synchronously attempt to hydrate `atod_calibration` and `profile` from their configured paths.
     #[cfg(test)]
     pub fn hydrate_from_disk(&mut self) {
