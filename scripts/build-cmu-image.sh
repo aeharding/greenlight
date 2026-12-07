@@ -933,6 +933,7 @@ for tool in greenlight-persist greenlight-vpu greenlight-v4l2-cam greenlight-rec
   [ -f "/preview/$tool" ] && cp -f "/preview/$tool" "$OVL/usr/bin/$tool" && chmod 755 "$OVL/usr/bin/$tool"
 done
 [ -f "$OVL/usr/bin/greenlight-vpu" ] && ln -sf greenlight-vpu "$OVL/usr/bin/greenlight-h264-shm"
+[ -f "$OVL/usr/bin/aplay" ] && ln -sf aplay "$OVL/usr/bin/arecord"
 if [ -f /preview/greenlight-boot ]; then
   cp -f /preview/greenlight-boot "$OVL/usr/bin/greenlight-boot" && chmod 755 "$OVL/usr/bin/greenlight-boot"
 fi
@@ -1253,6 +1254,7 @@ else
   exit 1
 fi
 ln -sf greenlight-vpu "$STAGE/usr/bin/greenlight-h264-shm"
+ln -sf aplay "$STAGE/usr/bin/arecord"
 ln -sf /usr/libexec/bluetooth/bluetoothd "$STAGE/usr/sbin/bluetoothd"
 if [ -f "$OVL/usr/bin/greenlight-carplay-rx" ]; then
   cp -f "$OVL/usr/bin/greenlight-carplay-rx" "$STAGE/usr/bin/greenlight-carplay-rx"
@@ -1334,6 +1336,7 @@ for req_applet in \
   bin/i2cdump \
   usr/bin/amixer \
   usr/bin/aplay \
+  usr/bin/arecord \
   usr/share/alsa/ctl/default.conf \
   usr/bin/iw \
   usr/bin/media-ctl \
@@ -1346,6 +1349,10 @@ for req_applet in \
     exit 1
   fi
 done
+if [ "$(readlink "$STAGE/usr/bin/arecord" 2>/dev/null || true)" != "aplay" ]; then
+  echo "ERROR: RAM initramfs STAGE usr/bin/arecord must symlink to aplay!" >&2
+  exit 1
+fi
 if [ -d "$OVL/usr/share/greenlight/assets" ]; then
   cp -a "$OVL/usr/share/greenlight/assets/." "$STAGE/usr/share/greenlight/assets/"
 fi
@@ -2305,7 +2312,7 @@ for dp, _, files in os.walk(stage):
             buckets["greenlight-boot + vpu"] += sz
         elif rel.startswith("lib/firmware/"):
             buckets["Firmware (WL1285/VPU/SDMA)"] += sz
-        elif fn in ("amixer", "aplay") or fn.startswith("libasound") or rel.startswith("usr/share/alsa"):
+        elif fn in ("amixer", "aplay", "arecord") or fn.startswith("libasound") or rel.startswith("usr/share/alsa"):
             buckets["Audio (ALSA)"] += sz
         elif fn.startswith(("libc.so", "libm.so", "ld-linux", "libgcc_s", "libnss_", "libresolv", "libpthread", "libdl", "librt")):
             buckets["glibc + runtime"] += sz

@@ -1684,6 +1684,15 @@ else
     fail "Drive #4: AGENTS.md missing Bench & Field Regression Gates or one of the 3 retro rules"
 fi
 
+if grep -Fq 'ln -sf aplay "$STAGE/usr/bin/arecord"' "$BUILD_SH" \
+    && grep -Fq 'ln -sf aplay "$OVL/usr/bin/arecord"' "$BUILD_SH" \
+    && grep -Fq 'usr/bin/arecord' "$BUILD_SH" \
+    && grep -Fq 'readlink "$STAGE/usr/bin/arecord"' "$BUILD_SH"; then
+    pass "Drive #4: build-cmu-image.sh stages 0-byte usr/bin/arecord -> aplay symlink in OVL + RAM initramfs with fail-closed STAGE gate"
+else
+    fail "Drive #4: build-cmu-image.sh missing usr/bin/arecord -> aplay symlink or fail-closed STAGE gate"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then
