@@ -395,3 +395,36 @@ fn issue_43_worst_case_shared_vbo_crossfade_maps_and_confirm_zero_alloc() {
         "TextBatcher must never heap-reallocate under worst-case crossfade burst"
     );
 }
+
+#[test]
+fn issue_55_tn_lvds_inhibited_settings_row_avoids_double_dimming() {
+    use crate::renderer::settings::{inhibited_row_alpha, settings_row_alphas};
+
+    // Real 7-inch Mazda backlit TN-LVDS floor: 0.62 Night -> 0.72 Day
+    assert!((inhibited_row_alpha(0.0) - 0.62).abs() < 1e-5);
+    assert!((inhibited_row_alpha(1.0) - 0.72).abs() < 1e-5);
+
+    // While browsing top tabs (in_rail = true), inhibited rows MUST stay at 0.62 / 0.72
+    // without multiplying by valley_dim (0.76 / 0.86) or row_dim (0.80 / 0.90)!
+    for (day_w, expected) in [(0.0f32, 0.62f32), (1.0f32, 0.72f32)] {
+        let (ra_rail, la_rail) = settings_row_alphas(true, false, false, true, 0.0, 1.0, day_w);
+        assert!((ra_rail - expected).abs() < 1e-5);
+        assert!((la_rail - expected).abs() < 1e-5);
+
+        let (ra_pane_unfoc, la_pane_unfoc) =
+            settings_row_alphas(false, false, false, true, 0.0, 1.0, day_w);
+        assert!((ra_pane_unfoc - expected).abs() < 1e-5);
+        assert!((la_pane_unfoc - expected).abs() < 1e-5);
+
+        let (ra_pane_foc, la_pane_foc) =
+            settings_row_alphas(false, true, false, true, 0.0, 1.0, day_w);
+        assert!((ra_pane_foc - expected).abs() < 1e-5);
+        assert!((la_pane_foc - expected).abs() < 1e-5);
+
+        // Active rows stay distinctly brighter than inhibited rows (1.0 focused, 0.76..0.90 unfocused)
+        let (active_foc, _) = settings_row_alphas(false, true, false, false, 0.0, 1.0, day_w);
+        let (active_rail, _) = settings_row_alphas(true, false, false, false, 0.0, 1.0, day_w);
+        assert!(active_foc > ra_pane_foc + 0.25);
+        assert!(active_rail > ra_rail + 0.12);
+    }
+}

@@ -9,6 +9,49 @@ use crate::state::{
     settings_cat_x, settings_cat_y, KodoEngine, KodoFrameState, SettingKind, SettingsZone,
 };
 
+/// Real 7-inch Mazda backlit TN-LVDS floor for safety-inhibited Settings rows (`#55`).
+/// Avoids double-dimming by `valley_dim` / `row_dim` so `"Park Required"` rows stay
+/// unmistakably dimmed vs `1.0` active rows while remaining 100% legible under ambient glare.
+#[inline]
+pub(super) fn inhibited_row_alpha(day_w: f32) -> f32 {
+    day_mix(0.62, 0.72, day_w)
+}
+
+/// Computes `(row_alpha, label_alpha)` for a Settings row, ensuring safety-inhibited rows
+/// are never double-dimmed by `valley_dim` (when browsing top tabs) or `row_dim` (unfocused pane).
+#[inline]
+pub(super) fn settings_row_alphas(
+    in_rail: bool,
+    is_foc: bool,
+    is_adj: bool,
+    is_inhibited: bool,
+    adj_w: f32,
+    browse_alpha: f32,
+    day_w: f32,
+) -> (f32, f32) {
+    let valley_dim = day_mix(0.76, 0.86, day_w);
+    let row_dim = day_mix(0.80, 0.90, day_w);
+    if is_inhibited {
+        let adj_fade = if is_foc { 1.0 } else { 1.0 - 0.72 * adj_w };
+        let a = inhibited_row_alpha(day_w) * adj_fade * browse_alpha;
+        (a, a)
+    } else {
+        let row_alpha = if in_rail {
+            valley_dim
+        } else if is_foc {
+            1.0
+        } else {
+            1.0 - 0.72 * adj_w
+        } * browse_alpha;
+        let label_alpha = if is_foc || is_adj || in_rail {
+            row_alpha
+        } else {
+            row_dim * row_alpha
+        };
+        (row_alpha, label_alpha)
+    }
+}
+
 impl KodoRenderer {
     pub(super) fn draw_settings_planes(
         &mut self,
@@ -115,7 +158,7 @@ impl KodoRenderer {
                 .and_then(|r| engine.setting_row_disabled_badge(r.id))
                 .is_some()
             {
-                0.46
+                inhibited_row_alpha(f.day_w)
             } else {
                 1.0
             };
@@ -173,9 +216,7 @@ impl KodoRenderer {
 
         // 4. Settings rows (labels + toggles + resting/inline-silk sliders + cycles + info)
         // Calibrated for Mazda 7" TN-LVDS panel: avoid double-dimming left labels when browsing
-        // the top Horizon Ridge (`in_rail`), keeping left labels crisp alongside right values.
-        let valley_dim = day_mix(0.76, 0.86, f.day_w);
-        let row_dim = day_mix(0.80, 0.90, f.day_w);
+        // the top Horizon Ridge (`in_rail`) or when a safety-inhibited row shows `"Park Required"`.
         for (i, row) in cat.rows.iter().enumerate() {
             let y = crate::state::SET_ROW_TOP + i as f32 * crate::state::SET_ROW_PITCH - f.set_scroll_y;
             if !(112.0..=494.0).contains(&y) {
@@ -184,28 +225,20 @@ impl KodoRenderer {
             let is_foc = !in_rail && i == f.set_row_idx;
             let is_adj = f.set_zone == SettingsZone::Adjust && i == f.set_row_idx;
             let disabled_badge = engine.setting_row_disabled_badge(row.id);
-            let base_row_alpha = if in_rail {
-                valley_dim
-            } else if is_foc {
-                1.0
-            } else {
-                1.0 - 0.72 * adj_w
-            } * browse_alpha;
-            let row_alpha = if disabled_badge.is_some() {
-                base_row_alpha * 0.46
-            } else {
-                base_row_alpha
-            };
+            let (row_alpha, label_alpha) = settings_row_alphas(
+                in_rail,
+                is_foc,
+                is_adj,
+                disabled_badge.is_some(),
+                adj_w,
+                browse_alpha,
+                f.day_w,
+            );
 
             let (lw, lsz, lcol) = if is_foc || is_adj {
-                (FontWeight::Medium, 27.0, [1.0, 1.0, 1.0, row_alpha])
+                (FontWeight::Medium, 27.0, [1.0, 1.0, 1.0, label_alpha])
             } else {
-                let label_a = if in_rail {
-                    row_alpha
-                } else {
-                    row_dim * row_alpha
-                };
-                (FontWeight::Regular, 22.0, [0.910, 0.941, 0.973, label_a])
+                (FontWeight::Regular, 22.0, [0.910, 0.941, 0.973, label_alpha])
             };
             self.text.push_truncated(
                 row.label_str(),
@@ -376,7 +409,8 @@ impl KodoRenderer {
                 }
                 SettingKind::Action { hint, .. } => {
                     if let Some(badge) = disabled_badge {
-                        // Moving / interlock-guarded row (#55): 0.46-alpha right badge, NO chevron!
+                        // Moving / interlock-guarded row (#55, real 7" TN-LVDS calibrated):
+                        // crisp [0.80, 0.86, 0.92, inhibited_alpha], NO chevron, zero double-dim!
                         self.text.push_text(
                             badge,
                             732.0,
@@ -384,7 +418,7 @@ impl KodoRenderer {
                             FontWeight::Regular,
                             19.0,
                             TextAlign::Right,
-                            [0.765, 0.816, 0.875, row_alpha],
+                            [0.80, 0.86, 0.92, row_alpha],
                         );
                     } else {
                         let hcol = if is_foc {
