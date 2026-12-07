@@ -186,12 +186,31 @@ launch_carplay_rx() {
     cp_bt_mac=$(find_expected_bt_adapter_mac /var/lib/bluetooth /sys/class/net/wlan0/address 2>/dev/null || true)
     validate_bt_mac "$cp_bt_mac" || cp_bt_mac=""
 
+    # Wait briefly (<= 2.5 s) for Step 4a quiet-channel scan so GL_CHANNEL matches hostapd!
+    cp_channel="11"
+    if [ -d /sys/class/net/wlan0 ]; then
+        ch_i=0
+        while [ "$ch_i" -lt 125 ]; do
+            if [ -f /run/greenlight/wifi-channel ] && [ ! -L /run/greenlight/wifi-channel ] && [ -r /run/greenlight/wifi-channel ]; then
+                cand_ch=$(head -n 1 /run/greenlight/wifi-channel 2>/dev/null | tr -d '\r\n ')
+                case "$cand_ch" in
+                    1|6|11)
+                        cp_channel="$cand_ch"
+                        break
+                        ;;
+                esac
+            fi
+            usleep 20000
+            ch_i=$((ch_i + 1))
+        done
+    fi
+
     cp_psk=$(ensure_shared_wifi_psk || true)
     (
         export GL_HOMEKIT=/var/lib/greenlight/carplay/homekit.bin
         export GL_BT_CACHE=/var/lib/greenlight/carplay/bt-last.txt
         [ -n "$cp_bssid" ] && export GL_BSSID="$cp_bssid"
-        export GL_CHANNEL=6
+        export GL_CHANNEL="$cp_channel"
         export GL_PRIMARY_INPUT=knob
         export GL_IFACE=wlan0
         export GL_SSID="Greenlight-CarPlay"
@@ -345,7 +364,7 @@ launch_alsa_and_camera &
     WIFI_SSID="Greenlight-CarPlay"
     WIFI_PSK=$(ensure_shared_wifi_psk || true)
 
-    # 4a. Wi-Fi AP bring-up (single wlcore firmware boot: NO `ip link set wlan0 up` bounce!)
+    # 4a. Wi-Fi AP bring-up with full 2.4 GHz quiet-channel selection (Ch 1 / 6 / 11, ±20 MHz overlap)
     (
         i=0
         while [ "$i" -lt 250 ]; do
@@ -360,7 +379,57 @@ launch_alsa_and_camera &
             write_sysctl /proc/sys/net/ipv6/conf/wlan0/dad_transmits 0
             write_sysctl /proc/sys/net/ipv6/conf/wlan0/autoconf 0
 
-            # Pre-set AP interface type & IPv4 while DOWN so hostapd boots AP firmware ONCE (zero STA->down->AP bounce)
+            # Full 2.4 GHz pre-hostapd scan (~180 ms on WL1285Q) catches adjacent-channel APs
+            # (e.g. Ch 3 2422 MHz overlapping Ch 1 & Ch 6) that a 3-channel scan misses!
+            WIFI_CH="11"
+            WIFI_AUTO_LINE=""
+            scan_t0=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0)
+            if [ -x /usr/bin/iw ]; then
+                /usr/bin/iw dev wlan0 set type managed 2>/dev/null || true
+                ip link set wlan0 up 2>/dev/null || true
+                scan_out=/tmp/wifi-scan.tmp
+                rm -f "$scan_out" 2>/dev/null || true
+                scan_rc=1
+                if command -v timeout >/dev/null 2>&1; then
+                    timeout 3 /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+                else
+                    /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+                fi
+                if [ "$scan_rc" -ne 0 ]; then
+                    usleep 100000 2>/dev/null || true
+                    if command -v timeout >/dev/null 2>&1; then
+                        timeout 3 /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+                    else
+                        /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+                    fi
+                fi
+                ip link set wlan0 down 2>/dev/null || true
+                scan_t1=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null || echo "$scan_t0")
+                scan_ms=$((scan_t1 - scan_t0))
+                [ "$scan_ms" -lt 0 ] && scan_ms=0
+                if [ "$scan_rc" -eq 0 ]; then
+                    sel_summary=$(select_quiet_wifi_channel "$scan_out")
+                    cand_ch=$(printf '%s\n' "$sel_summary" | awk '{ for (k = 1; k <= NF; k++) if ($k ~ /^selected=/) { sub(/^selected=/, "", $k); print $k; exit } }')
+                    case "$cand_ch" in
+                        1|6|11) WIFI_CH="$cand_ch" ;;
+                        *) WIFI_CH="11" ;;
+                    esac
+                    WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: ${sel_summary} elapsed_ms=${scan_ms}"
+                else
+                    WIFI_CH="11"
+                    WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=11 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=${scan_ms} fallback=scan_rc_${scan_rc}"
+                fi
+                rm -f "$scan_out" 2>/dev/null || true
+            else
+                WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=11 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=0 fallback=no_iw"
+            fi
+            printf '%s\n' "$WIFI_CH" > /run/greenlight/wifi-channel.tmp 2>/dev/null \
+                && mv -f /run/greenlight/wifi-channel.tmp /run/greenlight/wifi-channel 2>/dev/null || true
+            printf '%s\n' "$WIFI_AUTO_LINE" > /run/greenlight/wifi-auto-channel.tmp 2>/dev/null \
+                && mv -f /run/greenlight/wifi-auto-channel.tmp /run/greenlight/wifi-auto-channel 2>/dev/null || true
+            echo "$WIFI_AUTO_LINE"
+
+            # Switch to AP interface type & assign IPv4 while DOWN before launching hostapd
             [ -x /usr/bin/iw ] && /usr/bin/iw dev wlan0 set type __ap 2>/dev/null || true
             ip addr replace 192.168.100.1/24 dev wlan0 2>/dev/null || ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
 
@@ -388,7 +457,7 @@ ieee80211d=1
 auth_algs=3
 ignore_broadcast_ssid=0
 hw_mode=g
-channel=6
+channel=${WIFI_CH}
 wpa=2
 wpa_passphrase=${WIFI_PSK}
 wpa_key_mgmt=WPA-PSK

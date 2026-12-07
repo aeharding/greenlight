@@ -814,10 +814,11 @@ pub(crate) fn write_reverse_active_marker(path: &Path, active: bool) -> std::io:
     res
 }
 
-/// Queue ONE `MSG_VBS_READY` (`0x0144 [0x01]`, verified in stock `libjcimod_can.so`) followed by
-/// ONE read-only Mazda v74 TAU connection status poll (`0x01d5 [0x95, 0x01]`) once after VIP Hello
+/// Queue ONE `MSG_VBS_READY` (`0x0144 [0x01]`, verified in stock `libjcimod_can.so`), followed by
+/// ONE read-only Mazda v74 TAU connection status poll (`0x01d5 [0x95, 0x01]`) and ONE read-only
+/// `VBS_AM_GetLastMode` query (`0x0241 [0xFF]`, `libjcimod_am.so @ 0x5704`) once after VIP Hello
 /// (`0x0002` -> `0x0160`), or once after warm-attach VIP readiness (`>= 3 s`), so VIP releases
-/// Private CAN / TAU frames (`0x0144`, `0x0195`/`0x019b`/`0x019c`/`0x01aa`).
+/// Private CAN / TAU frames (`0x0144`, `0x0195`/`0x019b`/`0x019c`/`0x01aa`/`0x0242`).
 fn maybe_queue_initial_vbs_and_tau_probe(
     state: &mut vip::VipLinkState,
     elapsed_ms: u64,
@@ -833,6 +834,7 @@ fn maybe_queue_initial_vbs_and_tau_probe(
             payload: vec![0x01],
         });
         state.enqueue(tuner::encode_tau_status_poll_cmd());
+        state.enqueue(tuner::encode_get_last_mode_cmd());
         true
     } else {
         false
@@ -877,17 +879,38 @@ fn maybe_queue_cmumedia_route_and_unmute(
     }
     if trigger_rx_id.is_some_and(is_tau_or_vbs_ready_rx) || vbs_ready_acked_on_vehicle {
         *already_queued = true;
+        state.tau_cmumedia_routed = true;
         state.enqueue(tuner::encode_source_select_cmd(
             tuner::AUDIO_SRC_CMUMEDIA,
             0x00,
         ));
-        state.enqueue(tuner::encode_tau_mute_cmd(false, 0x01));
-        state.enqueue(tuner::encode_tau_mute_cmd(false, 0x02));
-        state.enqueue(tuner::encode_tau_mute_cmd(false, 0x03));
+        state.enqueue(tuner::encode_tau_mute_cmd(false, tuner::MUTE_TYPE_SOFT));
+        state.enqueue(tuner::encode_tau_mute_cmd(false, tuner::MUTE_TYPE_EVENT));
+        state.enqueue(tuner::encode_tau_mute_cmd(false, tuner::MUTE_TYPE_SYS));
         true
     } else {
         false
     }
+}
+
+/// Re-assert Mazda TAU/Bose mute gates before VIP powerdown sleep ONLY when this session routed
+/// and unmuted a live vehicle TAU (`state.tau_cmumedia_routed == true`):
+/// - Always sends `0x0187 [0xA0, 0x24, 0x02, 0x03]` (`Mute SysMute`) so next ignition never
+///   wakes unmuted onto untuned FM static before Stock AudioMgr boots.
+/// - Restores `0x0187 [0xA0, 0x24, 0x02, 0x01]` (`Mute SoftMute`) if VIP reported
+///   EntertainmentMute was active at boot (`boot_entertainment_muted() == Some(true)`).
+fn queue_tau_shutdown_mute(state: &mut vip::VipLinkState) -> usize {
+    if !state.tau_cmumedia_routed {
+        return 0;
+    }
+    let mut queued = 0;
+    state.enqueue(tuner::encode_tau_mute_cmd(true, tuner::MUTE_TYPE_SYS));
+    queued += 1;
+    if state.boot_entertainment_muted() == Some(true) {
+        state.enqueue(tuner::encode_tau_mute_cmd(true, tuner::MUTE_TYPE_SOFT));
+        queued += 1;
+    }
+    queued
 }
 
 fn drain_persist_quiesce_reports(persist_rt: &PersistRuntime) {
@@ -1070,6 +1093,13 @@ fn execute_vip_powerdown_sleep(
         "VIP_SAFE_SHUTDOWN_TRIGGERED ({reason_label} safe_shutdown={} acc_off={}) -> sending powerdown sequence!",
         io.state.safe_shutdown_seen, io.state.acc_off_seen
     );
+    let mute_frames = queue_tau_shutdown_mute(io.state);
+    if mute_frames > 0 {
+        println!(
+            "VIP_TAU_SHUTDOWN_MUTE_QUEUED: frames={mute_frames} restore_soft_mute={}",
+            io.state.boot_entertainment_muted() == Some(true)
+        );
+    }
     io.state.enqueue_powerdown();
     let drain_start = Instant::now();
     while drain_start.elapsed() < Duration::from_secs(2) && io.state.tx_queue_len() > 0 {
@@ -1200,6 +1230,7 @@ fn run_daemon_vip_loop(
     let mut vehicle_can_seen = false;
     let mut pending_tx_id_for_ack: Option<u16> = None;
     let mut bose_amp_logged = false;
+    let mut last_mode_logged = false;
     if let Err(e) =
         write_reverse_active_marker(Path::new(REVERSE_ACTIVE_MARKER_PATH), init_rev_now)
     {
@@ -1453,7 +1484,7 @@ fn run_daemon_vip_loop(
                 &mut tau_status_poll_queued,
             ) {
                 println!(
-                    "VIP_VBS_TAU_PROBE_QUEUED [{:6.2}s]: 0x0144 [01] + 0x01d5 [95, 01]",
+                    "VIP_VBS_TAU_PROBE_QUEUED [{:6.2}s]: 0x0144 [01] + 0x01d5 [95, 01] + 0x0241 [ff]",
                     started.elapsed().as_secs_f64()
                 );
             }
@@ -1479,6 +1510,24 @@ fn run_daemon_vip_loop(
                     amp1.amp_type,
                     amp1.audio_pilot,
                     amp1.centerpoint
+                );
+            }
+            if !last_mode_logged
+                && let Some(lm) = state.last_mode_status()
+            {
+                last_mode_logged = true;
+                println!(
+                    "VIP_LAST_MODE_STATUS [{:6.2}s]: ent_mute=0x{:02x} (muted={:?}) active=0x{:02x} prev=0x{:02x} broadcast=0x{:02x} current=0x{:02x} cd=0x{:02x}/0x{:02x} aux=0x{:02x}",
+                    started.elapsed().as_secs_f64(),
+                    lm.entertainment_mute_raw,
+                    lm.entertainment_muted(),
+                    lm.last_active_src,
+                    lm.last_prev_src,
+                    lm.last_broadcast_src,
+                    lm.current_src,
+                    lm.cd_status,
+                    lm.cd_disk_type,
+                    lm.aux_status
                 );
             }
 
@@ -2795,7 +2844,8 @@ mod tests {
         let mut sent_ids = Vec::new();
         let mut vbs_ready_payload = None;
         let mut tau_payload = None;
-        for _ in 0..16 {
+        let mut last_mode_req_payload = None;
+        for _ in 0..20 {
             let (tx, sent_data) = state.next_tx_frame();
             if !sent_data {
                 // First transfer after RxFrame::Data(MSG_SYS_HELLO) clocks out FRAME_ACK!
@@ -2812,6 +2862,8 @@ mod tests {
                 vbs_ready_payload = Some(tx[3..3 + len].to_vec());
             } else if id == tuner::MSG_RADIO_TAU_STATUS_POLL {
                 tau_payload = Some(tx[3..3 + len].to_vec());
+            } else if id == tuner::MSG_AM_GET_LAST_MODE {
+                last_mode_req_payload = Some(tx[3..3 + len].to_vec());
             }
             let _ = state.on_rx_frame(&vip::FRAME_IDLE, true);
             let _ = state.on_rx_frame(&vip::FRAME_ACK, false);
@@ -2828,10 +2880,16 @@ mod tests {
             .iter()
             .position(|&id| id == tuner::MSG_RADIO_TAU_STATUS_POLL)
             .expect("0x01d5 TAU poll sent");
+        let last_mode_pos = sent_ids
+            .iter()
+            .position(|&id| id == tuner::MSG_AM_GET_LAST_MODE)
+            .expect("0x0241 GetLastMode query sent");
         assert!(comm_ready_pos < vbs_ready_pos);
         assert!(vbs_ready_pos < tau_poll_pos);
+        assert!(tau_poll_pos < last_mode_pos);
         assert_eq!(vbs_ready_payload, Some(vec![0x01]));
         assert_eq!(tau_payload, Some(vec![0x95, 0x01]));
+        assert_eq!(last_mode_req_payload, Some(vec![0xff]));
         // Strict observe-only guarantee during initial probe: NEVER emits 0x01b4 or 0x0187 before VBS/TAU RX!
         assert!(!sent_ids.contains(&tuner::MSG_AM_SOURCE_SELECT));
         assert!(!sent_ids.contains(&tuner::MSG_AM_VOLUME_MUTE));
@@ -2882,6 +2940,101 @@ mod tests {
                 (tuner::MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x01, 0x02]),
                 (tuner::MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x01, 0x03]),
             ]
+        );
+    }
+
+    #[test]
+    fn tau_shutdown_mute_reasserts_sys_mute_and_restores_boot_soft_mute_before_powerdown() {
+        let drain_tx = |st: &mut vip::VipLinkState| -> Vec<(u16, Vec<u8>)> {
+            let mut out = Vec::new();
+            for _ in 0..24 {
+                let (tx, sent_data) = st.next_tx_frame();
+                if !sent_data {
+                    let _ = st.on_rx_frame(&vip::FRAME_IDLE, false);
+                    if st.tx_queue_len() == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let id = u16::from_le_bytes([tx[0], tx[1]]);
+                let len = (tx[2] as usize).min(16);
+                out.push((id, tx[3..3 + len].to_vec()));
+                let _ = st.on_rx_frame(&vip::FRAME_IDLE, true);
+                let _ = st.on_rx_frame(&vip::FRAME_ACK, false);
+            }
+            out
+        };
+
+        // Case 1: Bench / no TAU routed -> zero 0x0187 TX on shutdown.
+        let mut bench_st = vip::VipLinkState::new();
+        assert_eq!(queue_tau_shutdown_mute(&mut bench_st), 0);
+        assert_eq!(bench_st.tx_queue_len(), 0);
+
+        // Case 2: Live vehicle TAU routed, boot 0x0242 reported unmuted (0x01) ->
+        // re-asserts SysMute (0x03) ONLY before enqueue_powerdown().
+        let mut car_unmuted = vip::VipLinkState::new();
+        let lm_unmuted = vip::VipMessage {
+            msg_id: vip::MSG_LAST_MODE_STATUS,
+            payload: vec![0x01, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00],
+        }
+        .encode();
+        let _ = car_unmuted.on_rx_frame(&lm_unmuted, false);
+        let mut routed = false;
+        assert!(maybe_queue_cmumedia_route_and_unmute(
+            &mut car_unmuted,
+            Some(vip::MSG_VBS_READY),
+            false,
+            &mut routed
+        ));
+        let _ = drain_tx(&mut car_unmuted);
+        assert_eq!(queue_tau_shutdown_mute(&mut car_unmuted), 1);
+        car_unmuted.enqueue_powerdown();
+        let frames_unmuted = drain_tx(&mut car_unmuted);
+        assert_eq!(
+            frames_unmuted[0],
+            (tuner::MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x02, 0x03])
+        );
+        assert!(
+            frames_unmuted
+                .iter()
+                .all(|(_, p)| p != &vec![0xa0, 0x24, 0x02, 0x01]),
+            "must NOT set SoftMute when car booted unmuted"
+        );
+
+        // Case 3: Live vehicle TAU routed, boot 0x0242 reported EntertainmentMute=0x02 (muted) ->
+        // re-asserts SysMute (0x03) AND restores SoftMute (0x01) BEFORE enqueue_powerdown()!
+        let mut car_muted = vip::VipLinkState::new();
+        let lm_muted = vip::VipMessage {
+            msg_id: vip::MSG_LAST_MODE_STATUS,
+            payload: vec![0x02, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00],
+        }
+        .encode();
+        let _ = car_muted.on_rx_frame(&lm_muted, false);
+        let mut routed2 = false;
+        assert!(maybe_queue_cmumedia_route_and_unmute(
+            &mut car_muted,
+            Some(vip::MSG_VBS_READY),
+            false,
+            &mut routed2
+        ));
+        let _ = drain_tx(&mut car_muted);
+        // Even if runtime unmute happened later (0x01aa [0x01]), shutdown restores boot SoftMute!
+        let unmute_rx = vip::VipMessage {
+            msg_id: vip::MSG_ENTERTAINMENT_MUTE_STATUS,
+            payload: vec![0x01],
+        }
+        .encode();
+        let _ = car_muted.on_rx_frame(&unmute_rx, false);
+        assert_eq!(queue_tau_shutdown_mute(&mut car_muted), 2);
+        car_muted.enqueue_powerdown();
+        let frames_muted = drain_tx(&mut car_muted);
+        assert_eq!(
+            frames_muted[0],
+            (tuner::MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x02, 0x03])
+        );
+        assert_eq!(
+            frames_muted[1],
+            (tuner::MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x02, 0x01])
         );
     }
 

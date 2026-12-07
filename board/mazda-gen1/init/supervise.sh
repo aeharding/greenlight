@@ -76,6 +76,9 @@ case "$MAX_LOG_BYTES" in
 esac
 
 RUN_DIR="${GL_SUPERVISE_RUN_DIR:-/run/greenlight}"
+CRASH_DIR="${GL_SUPERVISE_CRASH_DIR:-/tmp}"
+CRASH_MAX_FILES="${GL_SUPERVISE_CRASH_MAX:-20}"
+DMESG_CMD="${GL_SUPERVISE_DMESG_CMD:-}"
 MAX_RESTARTS="${GL_SUPERVISE_MAX_RESTARTS:-0}"
 BACKOFF_MAX="${GL_SUPERVISE_BACKOFF_MAX:-15}"
 HEALTHY_UPTIME_S="${GL_SUPERVISE_HEALTHY_S:-30}"
@@ -107,6 +110,60 @@ rotate_log_if_needed() {
     esac
     if [ "$sz" -gt "$MAX_LOG_BYTES" ]; then
         mv -f "$LOG_FILE" "${LOG_FILE}.prev" 2>/dev/null || : > "$LOG_FILE"
+    fi
+}
+
+archive_crash_report() {
+    cr_rc="$1"
+    cr_end_s="$2"
+    cr_lived="$3"
+    cr_restarts="$4"
+    [ "$cr_rc" -ne 0 ] || return 0
+
+    mkdir -p "$CRASH_DIR" 2>/dev/null || return 0
+    cr_file="${CRASH_DIR}/crash-${SVC_NAME}-${cr_end_s}.txt"
+    if [ -e "$cr_file" ]; then
+        cr_file="${CRASH_DIR}/crash-${SVC_NAME}-${cr_end_s}-${cr_restarts}.txt"
+    fi
+    cr_sig="none"
+    if [ "$cr_rc" -gt 128 ] && [ "$cr_rc" -le 192 ]; then
+        cr_sig="$((cr_rc - 128))"
+    fi
+    cr_tmp="${cr_file}.tmp.$$"
+    {
+        printf 'CRASH_ARCHIVE: service=%s attempt=%d uptime_s=%s lived_s=%s exit_code=%d signal=%s\n' \
+            "$SVC_NAME" "$cr_restarts" "$cr_end_s" "$cr_lived" "$cr_rc" "$cr_sig"
+        printf '=== last 200 lines of %s ===\n' "$LOG_FILE"
+        if [ -f "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ -r "$LOG_FILE" ]; then
+            tail -n 200 "$LOG_FILE" 2>/dev/null || true
+        else
+            echo "(log unavailable)"
+        fi
+        printf '=== last 60 lines of dmesg ===\n'
+        if [ -n "$DMESG_CMD" ]; then
+            "$DMESG_CMD" 2>&1 | tail -n 60 || true
+        elif command -v dmesg >/dev/null 2>&1; then
+            dmesg 2>&1 | tail -n 60 || true
+        else
+            echo "(dmesg unavailable)"
+        fi
+    } > "$cr_tmp" 2>/dev/null && mv -f "$cr_tmp" "$cr_file" 2>/dev/null || rm -f "$cr_tmp" 2>/dev/null || true
+
+    # Bound crash archive count so a crash loop can never exhaust tmpfs RAM
+    case "$CRASH_MAX_FILES" in
+        ""|*[!0-9]*) CRASH_MAX_FILES=20 ;;
+    esac
+    if [ "$CRASH_MAX_FILES" -gt 0 ]; then
+        cr_count=$(ls -1 "$CRASH_DIR"/crash-*.txt 2>/dev/null | wc -l | tr -d ' \t\r\n')
+        case "$cr_count" in
+            ""|*[!0-9]*) cr_count=0 ;;
+        esac
+        if [ "$cr_count" -gt "$CRASH_MAX_FILES" ]; then
+            cr_drop=$((cr_count - CRASH_MAX_FILES))
+            ls -1tr "$CRASH_DIR"/crash-*.txt 2>/dev/null | head -n "$cr_drop" | while IFS= read -r old_cr; do
+                [ -f "$old_cr" ] && [ ! -L "$old_cr" ] && rm -f "$old_cr" 2>/dev/null || true
+            done
+        fi
     fi
 }
 
@@ -164,8 +221,11 @@ while [ "$STOPPING" -eq 0 ]; do
     lived=$((end_s - start_s))
     restarts=$((restarts + 1))
 
-    rotate_log_if_needed
     printf '[supervise:%s] exited rc=%d after %ds (restarts=%d)\n' "$SVC_NAME" "$rc" "$lived" "$restarts" >> "$LOG_FILE"
+    if [ "$rc" -ne 0 ]; then
+        archive_crash_report "$rc" "$end_s" "$lived" "$restarts"
+    fi
+    rotate_log_if_needed
 
     # Real-car crash-loop auto-rescue lifeline (#52): if the supervised service exits 3 times
     # within RESCUE_WINDOW_S monotonic seconds and the Split-TOOB Stock image exists, drop

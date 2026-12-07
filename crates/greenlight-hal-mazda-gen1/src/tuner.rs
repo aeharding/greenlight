@@ -63,6 +63,9 @@ pub const MSG_RADIO_TEXT_REQ: u16 = 0x01bb;
 pub const MSG_RADIO_HD_SIS_REQ: u16 = 0x01bd;
 /// Verified TX (`libjcimod_radio.so::vbs_radio_getTauStatus @ 0x14b18`): Poll TAU connection status (len 2: `[0x95, 0x01]` -> triggers `0x0195`).
 pub const MSG_RADIO_TAU_STATUS_POLL: u16 = 0x01d5;
+/// Verified TX (`libjcimod_am.so::VBS_AM_GetLastMode_svc @ 0x5704`): Read-only query of VIP NVRAM
+/// `LastModeStatus` (len 1: `[0xFF]` -> triggers RX `0x0242`).
+pub const MSG_AM_GET_LAST_MODE: u16 = 0x0241;
 
 // Verified TX subcommand bytes (`data[1]`)
 pub const SUBCMD_TUNE_UP: u8 = 0x01;
@@ -78,6 +81,11 @@ pub const SUBCMD_SOURCE_SELECT: u8 = 0x68;
 /// Verified `0x0187` mute action bytes (`libjcimod_am.so @ 0x4f68, 0x5368`, `libjcimod_radio.so @ 0x19264`).
 pub const MUTE_ACTION_UNMUTE: u8 = 0x01;
 pub const MUTE_ACTION_MUTE: u8 = 0x02;
+
+/// Verified `0x0187` muteType bytes (`libjcimod_am.so::VBS_AM_ReceiveHandler @ 0xa464, 0xa650, 0xa83c`).
+pub const MUTE_TYPE_SOFT: u8 = 0x01;
+pub const MUTE_TYPE_EVENT: u8 = 0x02;
+pub const MUTE_TYPE_SYS: u8 = 0x03;
 
 /// `0x0192` (`SUBCMD_SEEK = 0x03`) direction argument convention (`1 = Up`, `2 = Down`,
 /// matching `VBS_RADIO_Tune_Request_svc @ 0x1645c`; confirm against live TAU since the UI D-Bus caller is not on disk).
@@ -394,6 +402,15 @@ pub fn encode_tau_status_poll_cmd() -> VipMessage {
     VipMessage {
         msg_id: MSG_RADIO_TAU_STATUS_POLL,
         payload: vec![0x95, 0x01],
+    }
+}
+
+/// Encode a verified read-only Mazda v74 `VBS_AM_GetLastMode` query (`MSG_AM_GET_LAST_MODE = 0x0241`,
+/// len 1: `[0xFF]`, `libjcimod_am.so::VBS_AM_GetLastMode_svc @ 0x5704`). VIP replies with `0x0242`.
+pub fn encode_get_last_mode_cmd() -> VipMessage {
+    VipMessage {
+        msg_id: MSG_AM_GET_LAST_MODE,
+        payload: vec![0xff],
     }
 }
 

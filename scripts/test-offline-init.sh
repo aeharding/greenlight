@@ -93,11 +93,14 @@ else
     pass "/init omits obsolete tcp_thin_dupack sysctl and guards sysctl writes"
 fi
 
-# Milestone #2 Phase 1 (#41) fast-boot & CarPlay contract static guards
-if grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'ip link set wlan0 up'; then
-    fail "/init must NOT run 'ip link set wlan0 up' before hostapd (causes double wlcore FW boot)"
+# Milestone #2 Phase 1 (#41) + Drive #7 quiet-channel scan & CarPlay contract static guards
+if grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'iw dev wlan0 scan' \
+    && ! grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'iw dev wlan0 scan freq' \
+    && grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'ip link set wlan0 down' \
+    && grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'iw dev wlan0 set type __ap'; then
+    pass "Drive #7: /init runs full 2.4 GHz pre-hostapd scan then cleanly brings wlan0 down before __ap"
 else
-    pass "#41: /init avoids pre-hostapd 'ip link set wlan0 up' double wlcore firmware boot"
+    fail "Drive #7: /init must run full 'iw dev wlan0 scan' (not freq-filtered) and bring wlan0 down before set type __ap"
 fi
 
 if grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'nice -n'; then
@@ -109,11 +112,11 @@ fi
 if grep -Fq 'GL_HOMEKIT=/var/lib/greenlight/carplay/homekit.bin' "${INIT_DIR}/init" \
     && grep -Fq 'GL_BT_CACHE=/var/lib/greenlight/carplay/bt-last.txt' "${INIT_DIR}/init" \
     && grep -Fq 'GL_BSSID=' "${INIT_DIR}/init" \
-    && grep -Fq 'GL_CHANNEL=6' "${INIT_DIR}/init" \
+    && grep -Fq 'GL_CHANNEL="$cp_channel"' "${INIT_DIR}/init" \
     && grep -Fq 'vault-unpack --phys 0x37ff2000 --scrub' "${INIT_DIR}/init"; then
-    pass "#41: /init exports GL_HOMEKIT/GL_BT_CACHE/GL_BSSID/GL_CHANNEL and unpacks 0x37ff2000 vault"
+    pass "#41 / Drive #7: /init exports GL_HOMEKIT/GL_BT_CACHE/GL_BSSID/dynamic GL_CHANNEL and unpacks 0x37ff2000 vault"
 else
-    fail "#41: /init missing CarPlay env contract or 0x37ff2000 vault-unpack hook"
+    fail "#41 / Drive #7: /init missing CarPlay env contract, dynamic GL_CHANNEL, or 0x37ff2000 vault-unpack hook"
 fi
 
 if grep -Fq 'greenlight,inplace-zreladdr;' "${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts" \
@@ -1898,6 +1901,312 @@ if grep -Fq '=== TLV320AIC310x I2C dump (i2cdump -y -f 0 0x18 b) ===' "${D6_OUT}
     pass "Drive #6: drive-diag.sh logs TLV320 0x18 dump, CCM_CCOSR, filtered cko|ssi1|pll4 clk_summary & /dev/video6 camera pipe"
 else
     fail "Drive #6: drive-diag.sh missing TLV320 0x18, CCM_CCOSR, clk_summary, or /dev/video6 camera-pipe diagnostics"
+fi
+
+# ---------------------------------------------------------------------------
+# 18. Drive #7: Patch 0013 SSI1 Reset, Full-Scan Quiet Wi-Fi Channel,
+#     3-Hour Flight-Recorder Logging, Crash Archives & v4l2-cam Timestamps
+# ---------------------------------------------------------------------------
+echo "[18/18] Drive #7 SSI1 reset, Wi-Fi auto-channel, flight-recorder telemetry & crash archives"
+
+# 18a: Patch 0013 + build-cmu-image.sh fail-closed gate
+P0013="${REPO_DIR}/board/mazda-gen1/patches/0013-asoc-fsl-ssi-reset-stale-registers-on-probe.patch"
+if [ -f "$P0013" ] \
+    && grep -Fq 'fsl_ssi_imx_reset_stale_regs' "$P0013" \
+    && grep -Fq 'writel(0, iomem + REG_SSI_SCR);' "$P0013" \
+    && grep -Fq 'writel(0, iomem + REG_SSI_STCR);' "$P0013" \
+    && grep -Fq 'writel(0, iomem + REG_SSI_SRCR);' "$P0013" \
+    && grep -Fq '0013-asoc-fsl-ssi-reset-stale-registers-on-probe.patch' "${REPO_DIR}/scripts/build-cmu-image.sh" \
+    && grep -Fq 'PATCH_GATE_VIOLATION: 0013' "${REPO_DIR}/scripts/build-cmu-image.sh"; then
+    pass "Drive #7: Patch 0013 resets stale i.MX SSI1 Dual-FIFO regs pre-regmap & wired into build-cmu-image.sh gate"
+else
+    fail "Drive #7: Patch 0013 or build-cmu-image.sh fail-closed gate missing!"
+fi
+
+# 18b: select_quiet_wifi_channel() ±20 MHz overlap scoring + tie-break 11 -> 1 -> 6
+# shellcheck source=../board/mazda-gen1/init/lib-runtime.sh
+. "${INIT_DIR}/lib-runtime.sh"
+D7_GARAGE=$(printf 'BSS f4:1e:57:60:d0:b8(on wlan0)\n\tfreq: 2422\n\tsignal: -55.00 dBm\n\tSSID: Home1\nBSS f6:1e:57:60:e0:b8(on wlan0)\n\tfreq: 2422\n\tsignal: -56.00 dBm\n\tSSID: Home2\n' | select_quiet_wifi_channel)
+assert_eq "$D7_GARAGE" "selected=11 ch1=2/-55 ch6=2/-55 ch11=0/none" \
+    "Drive #7: Ch 3 (2422 MHz @ -55 dBm) overlaps Ch 1 & Ch 6 (±20 MHz) and selects clean Ch 11"
+
+D7_EMPTY=$(printf '' | select_quiet_wifi_channel)
+assert_eq "$D7_EMPTY" "selected=11 ch1=0/none ch6=0/none ch11=0/none" \
+    "Drive #7: empty Wi-Fi scan tie-breaks deterministically to Ch 11"
+
+D7_TIE16=$(printf 'BSS aa:11:22:33:44:55(on wlan0)\n\tfreq: 2462\n\tsignal: -50.00 dBm\n' | select_quiet_wifi_channel)
+assert_eq "$D7_TIE16" "selected=1 ch1=0/none ch6=0/none ch11=1/-50" \
+    "Drive #7: Ch 11 congested with Ch 1 & Ch 6 empty tie-breaks 11 -> 1 -> 6 to Ch 1"
+
+D7_PICK6=$(printf 'BSS aa:01:02:03:04:05(on wlan0)\n\tfreq: 2462\n\tsignal: -52.00 dBm\nBSS aa:01:02:03:04:06(on wlan0)\n\tfreq: 2412\n\tsignal: -58.00 dBm\nBSS aa:01:02:03:04:07(on wlan0)\n\tfreq: 2437\n\tsignal: -85.00 dBm\n' | select_quiet_wifi_channel)
+assert_eq "$D7_PICK6" "selected=6 ch1=1/-58 ch6=1/-85 ch11=1/-52" \
+    "Drive #7: Ch 11 & Ch 1 strong vs Ch 6 weak selects Ch 6"
+
+# 18c: /init dynamic Wi-Fi channel wiring
+if grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
+    && grep -Fq '/run/greenlight/wifi-channel' "${INIT_DIR}/init" \
+    && grep -Fq '/run/greenlight/wifi-auto-channel' "${INIT_DIR}/init" \
+    && grep -Fq 'WIFI_AUTO_CHANNEL:' "${INIT_DIR}/init"; then
+    pass "Drive #7: /init writes channel=\${WIFI_CH}, publishes /run/greenlight/wifi-channel & logs WIFI_AUTO_CHANNEL"
+else
+    fail "Drive #7: /init missing dynamic WIFI_CH / wifi-channel / WIFI_AUTO_CHANNEL wiring"
+fi
+
+# 18d: supervise.sh crash archives on non-zero exit (never overwritten across rapid restarts)
+D7_CRASH_DIR="${TMP_ROOT}/d7-crashes"
+D7_SUP_RUN="${TMP_ROOT}/d7-sup-run"
+D7_SUP_LOG="${TMP_ROOT}/d7-sup.log"
+mkdir -p "$D7_CRASH_DIR" "$D7_SUP_RUN"
+cat > "${TMP_ROOT}/d7-mock-dmesg.sh" << 'EOF'
+#!/bin/sh
+echo "[   12.345] MOCK_DMESG_LINE_FOR_CRASH_ARCHIVE"
+EOF
+chmod +x "${TMP_ROOT}/d7-mock-dmesg.sh"
+GL_SUPERVISE_RUN_DIR="$D7_SUP_RUN" \
+GL_SUPERVISE_CRASH_DIR="$D7_CRASH_DIR" \
+GL_SUPERVISE_DMESG_CMD="${TMP_ROOT}/d7-mock-dmesg.sh" \
+GL_SUPERVISE_MAX_RESTARTS=2 \
+GL_SUPERVISE_BACKOFF_MAX=1 \
+    sh "${INIT_DIR}/supervise.sh" d7-vpu "$D7_SUP_LOG" 65536 -- /bin/sh -c 'echo "VPU_FATAL_BOOM"; exit 42' >/dev/null 2>&1
+D7_CR_COUNT=$(ls -1 "${D7_CRASH_DIR}"/crash-d7-vpu-*.txt 2>/dev/null | wc -l | tr -d ' \t\r\n')
+D7_CR_FIRST=$(ls -1 "${D7_CRASH_DIR}"/crash-d7-vpu-*.txt 2>/dev/null | head -n 1 || true)
+if [ "$D7_CR_COUNT" -eq 2 ] \
+    && [ -n "$D7_CR_FIRST" ] \
+    && grep -Fq 'CRASH_ARCHIVE: service=d7-vpu' "$D7_CR_FIRST" \
+    && grep -Fq 'exit_code=42' "$D7_CR_FIRST" \
+    && grep -Fq 'VPU_FATAL_BOOM' "$D7_CR_FIRST" \
+    && grep -Fq 'MOCK_DMESG_LINE_FOR_CRASH_ARCHIVE' "$D7_CR_FIRST"; then
+    pass "Drive #7: supervise.sh preserves distinct crash archives (rc + log tail + dmesg tail) on repeated non-zero exits"
+else
+    fail "Drive #7: supervise.sh crash archive failed (count=${D7_CR_COUNT}, first=${D7_CR_FIRST})"
+fi
+
+# Clean rc=0 exit must NOT create a crash archive
+D7_CLEAN_CR="${TMP_ROOT}/d7-clean-crashes"
+mkdir -p "$D7_CLEAN_CR"
+GL_SUPERVISE_RUN_DIR="$D7_SUP_RUN" \
+GL_SUPERVISE_CRASH_DIR="$D7_CLEAN_CR" \
+GL_SUPERVISE_MAX_RESTARTS=1 \
+    sh "${INIT_DIR}/supervise.sh" d7-ok "${TMP_ROOT}/d7-ok.log" 65536 -- /bin/sh -c 'exit 0' >/dev/null 2>&1
+if [ -z "$(ls -1 "${D7_CLEAN_CR}"/crash-*.txt 2>/dev/null || true)" ]; then
+    pass "Drive #7: supervise.sh does NOT emit crash archive on clean rc=0 exit"
+else
+    fail "Drive #7: supervise.sh unexpectedly emitted crash archive on rc=0 exit"
+fi
+
+# 18e: drive-diag.sh per-boot rotation (boot-001..boot-004 keeping max 3), 4 MiB retention,
+#      telemetry.jsonl JSON validity (all 24 fields), zero I2C/BT hammering on periodic ticks,
+#      first-audio heavy probe, and immediate crash archive flush!
+D7_USB="${TMP_ROOT}/d7-usb"
+D7_LOGS="${TMP_ROOT}/d7-logs"
+D7_RUN="${TMP_ROOT}/d7-run"
+D7_WLCORE="${TMP_ROOT}/d7-wlcore"
+D7_THERM="${TMP_ROOT}/d7-thermal"
+D7_PCM="${TMP_ROOT}/d7-pcm-status"
+D7_AUTOCH="${TMP_ROOT}/d7-wifi-auto-channel"
+D7_WIFICH="${TMP_ROOT}/d7-wifi-channel"
+D7_CODEC_CNT="${TMP_ROOT}/d7-codec-count"
+mkdir -p "$D7_USB" "$D7_LOGS" "$D7_RUN" "${D7_WLCORE}/phy0/wlcore"
+: > "${D7_USB}/GREENLIGHT_DRIVE_DIAG"
+echo "WIFI_AUTO_CHANNEL: selected=11 ch1=2/-55 ch6=2/-55 ch11=0/none elapsed_ms=185" > "$D7_AUTOCH"
+echo "11" > "$D7_WIFICH"
+echo "54321" > "$D7_THERM"
+echo "state: PREPARED" > "$D7_PCM"
+echo "1234" > "${D7_RUN}/greenlightd.pid"
+echo "5678" > "${D7_RUN}/greenlight-vpu.pid"
+echo "9999" > "${D7_RUN}/supervise-greenlightd.pid"
+echo "17" > "${D7_WLCORE}/phy0/wlcore/retry_count"
+echo "2" > "${D7_WLCORE}/phy0/wlcore/excessive_retries"
+cat > "${D7_WLCORE}/phy0/wlcore/driver_state" << 'EOF'
+tx_blocks_available = 40
+sg_enabled = 1
+ap_fw_ps_map = 0x0
+recovery_count = 0
+EOF
+cat > "${TMP_ROOT}/d7-mock-iw.sh" << 'EOF'
+#!/bin/sh
+if [ "$3" = "info" ]; then
+    echo "Interface wlan0"
+    echo "	channel 11 (2462 MHz), width: 20 MHz, center1: 2462 MHz"
+    echo "	txpower 20.00 dBm"
+elif [ "$3" = "station" ]; then
+    echo "Station 96:47:2c:7f:06:71 (on wlan0)"
+    echo "	inactive time:	30 ms"
+    echo "	rx packets:	21815"
+    echo "	tx packets:	8712"
+    echo "	tx retries:	26"
+    echo "	tx failed:	1"
+    echo "	rx drop misc:	0"
+    echo "	signal avg:	-50 dBm"
+    echo "	rx bitrate:	52.0 MBit/s MCS 5"
+fi
+EOF
+cat > "${TMP_ROOT}/d7-mock-ssi1.sh" << 'EOF'
+#!/bin/sh
+echo "SCR(0x02028010)=0x0000105b STCR(0x0202801c)=0x0000028d SRCR(0x02028020)=0x0000020d CCM_CCGR5=0x000c0000"
+EOF
+cat > "${TMP_ROOT}/d7-mock-codec-cnt.sh" << EOF
+#!/bin/sh
+echo x >> "${D7_CODEC_CNT}"
+echo "00: 00 00 00 10 04"
+EOF
+chmod +x "${TMP_ROOT}/d7-mock-iw.sh" "${TMP_ROOT}/d7-mock-ssi1.sh" "${TMP_ROOT}/d7-mock-codec-cnt.sh"
+
+# Write a >512 KiB (700 KiB) carplay-rx.log to verify 4 MiB unclipped copy (start & end markers preserved!)
+python3 - "${D7_LOGS}/carplay-rx.log" << 'PYEOF'
+import sys
+with open(sys.argv[1], "w") as f:
+    f.write("D7_START_MINUTE_ZERO\n")
+    f.write(("A" * 1023 + "\n") * 700)
+    f.write("D7_END_HOUR_THREE\n")
+PYEOF
+
+# Run 4 simulated boots with MAX_BOOTS=3 -> boot-001 must be pruned, boot-002..004 kept!
+for b_i in 1 2 3 4; do
+    rm -f "${TMP_ROOT}/d7-telem-${b_i}.jsonl"
+    GL_CMUBOOT_LOCK_DIR="${TMP_ROOT}/d7.lock" \
+    GL_DIAG_STAGE_DIR="${TMP_ROOT}/d7-stage" \
+    GL_DIAG_ADV_LOG="${TMP_ROOT}/d7-adv-${b_i}.log" \
+    GL_DIAG_HEAVY_CAM="${TMP_ROOT}/d7-hcam-${b_i}.txt" \
+    GL_DIAG_HEAVY_HW="${TMP_ROOT}/d7-hhw-${b_i}.txt" \
+    GL_DIAG_TELEM_LOG="${TMP_ROOT}/d7-telem-${b_i}.jsonl" \
+    GL_DIAG_REVERSE_FILE="${TMP_ROOT}/d7-no-rev" \
+    GL_DIAG_GPIO43_FILE="${TMP_ROOT}/d7-no-g43" \
+    GL_DIAG_SHM_CAM="${TMP_ROOT}/d7-no-shm" \
+    GL_DIAG_LOG_SRC_DIR="$D7_LOGS" \
+    GL_DIAG_RUN_DIR="$D7_RUN" \
+    GL_DIAG_IW_CMD="${TMP_ROOT}/d7-mock-iw.sh" \
+    GL_DIAG_WLCORE_ROOT="$D7_WLCORE" \
+    GL_DIAG_WIFI_AUTO_CH_LOG="$D7_AUTOCH" \
+    GL_DIAG_WIFI_CH_FILE="$D7_WIFICH" \
+    GL_DIAG_SSI1_REGS_CMD="${TMP_ROOT}/d7-mock-ssi1.sh" \
+    GL_DIAG_THERMAL_FILE="$D7_THERM" \
+    GL_DIAG_PCM_STATUS_FILE="$D7_PCM" \
+    GL_DIAG_CODEC_I2CDUMP_CMD="${TMP_ROOT}/d7-mock-codec-cnt.sh" \
+    GL_DIAG_I2CDUMP_CMD="${TMP_ROOT}/mock-i2cdump.sh" \
+    GL_DIAG_MAX_BOOTS=3 \
+        sh "${INIT_DIR}/drive-diag.sh" --dir "$D7_USB" --once >/dev/null 2>&1
+done
+
+D7_LOGS_ROOT="${D7_USB}/greenlight-drive-logs"
+if [ ! -d "${D7_LOGS_ROOT}/boot-001" ] \
+    && [ -d "${D7_LOGS_ROOT}/boot-002" ] \
+    && [ -d "${D7_LOGS_ROOT}/boot-003" ] \
+    && [ -d "${D7_LOGS_ROOT}/boot-004" ] \
+    && [ -f "${D7_LOGS_ROOT}/latest/telemetry.jsonl" ]; then
+    pass "Drive #7: drive-diag.sh creates monotonic boot-<NNN>/ folders, prunes oldest beyond max_boots & updates latest/"
+else
+    fail "Drive #7: per-boot rotation failed: $(ls -1 "$D7_LOGS_ROOT" 2>/dev/null || true)"
+fi
+
+if grep -Fq 'D7_START_MINUTE_ZERO' "${D7_LOGS_ROOT}/boot-004/logs/carplay-rx.log" 2>/dev/null \
+    && grep -Fq 'D7_END_HOUR_THREE' "${D7_LOGS_ROOT}/boot-004/logs/carplay-rx.log" 2>/dev/null \
+    && grep -Fq 'WIFI_AUTO_CHANNEL: selected=11' "${D7_LOGS_ROOT}/boot-004/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq 'SCR(0x02028010)=0x0000105b' "${D7_LOGS_ROOT}/boot-004/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq 'excessive_retries = 2' "${D7_LOGS_ROOT}/boot-004/bt-wifi-alsa.txt" 2>/dev/null; then
+    pass "Drive #7: drive-diag.sh preserves >512 KiB (4 MiB cap) service logs + WIFI_AUTO_CHANNEL + SSI1 regs + wlcore stats"
+else
+    fail "Drive #7: drive-diag.sh clipped 700 KiB log or missed Drive #7 bt-wifi-alsa.txt sections"
+fi
+
+if python3 - "${D7_LOGS_ROOT}/boot-004/telemetry.jsonl" << 'PYEOF'
+import json, sys
+lines = [l.strip() for l in open(sys.argv[1]) if l.strip()]
+assert len(lines) >= 1, "empty telemetry.jsonl"
+row = json.loads(lines[-1])
+expected_keys = {
+    "uptime_s", "ch", "txpower", "rssi_avg", "rx_bitrate", "tx_pkts", "tx_retries",
+    "tx_failed", "rx_pkts", "rx_drop", "inactive_ms", "wl_retries", "wl_exc",
+    "ap_fw_ps", "sg_coex", "wl_recovery", "tx_blocks", "load1", "mem_free_mb",
+    "soc_temp_mc", "ssi1_scr", "ssi1_stcr", "ssi1_srcr", "service_pids",
+}
+missing = expected_keys - set(row.keys())
+assert not missing, f"missing keys: {missing}"
+assert row["ch"] == 11, row["ch"]
+assert row["txpower"] == 20.0, row["txpower"]
+assert row["rssi_avg"] == -50, row["rssi_avg"]
+assert row["rx_bitrate"] == "52.0 MBit/s MCS 5", row["rx_bitrate"]
+assert row["tx_pkts"] == 8712 and row["tx_retries"] == 26 and row["tx_failed"] == 1
+assert row["rx_pkts"] == 21815 and row["rx_drop"] == 0 and row["inactive_ms"] == 30
+assert row["wl_retries"] == 17 and row["wl_exc"] == 2
+assert row["ap_fw_ps"] == "0x0" and row["sg_coex"] == 1 and row["wl_recovery"] == 0 and row["tx_blocks"] == 40
+assert row["soc_temp_mc"] == 54321
+assert row["ssi1_scr"] == "0x0000105b" and row["ssi1_stcr"] == "0x0000028d" and row["ssi1_srcr"] == "0x0000020d"
+assert row["service_pids"].get("greenlightd") == 1234
+assert row["service_pids"].get("greenlight-vpu") == 5678
+assert "supervise-greenlightd" not in row["service_pids"]
+PYEOF
+then
+    pass "Drive #7: telemetry.jsonl parses as strict JSON with all 24 flight-recorder fields accurate"
+else
+    fail "Drive #7: telemetry.jsonl validation failed: $(cat "${D7_LOGS_ROOT}/boot-004/telemetry.jsonl" 2>/dev/null || true)"
+fi
+
+# Verify daemon mode: ZERO periodic I2C hammering across multiple telemetry/flush ticks,
+# ONCE-only heavy probe on first PCM RUNNING, and immediate crash archive flush!
+mkdir -p "${TMP_ROOT}/d7-bin"
+cat > "${TMP_ROOT}/d7-bin/usleep" << 'EOF'
+#!/bin/sh
+sleep 0.05
+EOF
+chmod +x "${TMP_ROOT}/d7-bin/usleep"
+rm -f "$D7_CODEC_CNT" "${TMP_ROOT}/d7-daemon-telem.jsonl"
+echo "state: PREPARED" > "$D7_PCM"
+PATH="${TMP_ROOT}/d7-bin:${PATH}" \
+GL_CMUBOOT_LOCK_DIR="${TMP_ROOT}/d7.lock" \
+GL_DIAG_STAGE_DIR="${TMP_ROOT}/d7-dstage" \
+GL_DIAG_ADV_LOG="${TMP_ROOT}/d7-dadv.log" \
+GL_DIAG_HEAVY_CAM="${TMP_ROOT}/d7-dhcam.txt" \
+GL_DIAG_HEAVY_HW="${TMP_ROOT}/d7-dhhw.txt" \
+GL_DIAG_TELEM_LOG="${TMP_ROOT}/d7-daemon-telem.jsonl" \
+GL_DIAG_REVERSE_FILE="${TMP_ROOT}/d7-no-rev" \
+GL_DIAG_GPIO43_FILE="${TMP_ROOT}/d7-no-g43" \
+GL_DIAG_SHM_CAM="${TMP_ROOT}/d7-no-shm" \
+GL_DIAG_LOG_SRC_DIR="$D7_LOGS" \
+GL_DIAG_RUN_DIR="$D7_RUN" \
+GL_DIAG_IW_CMD="${TMP_ROOT}/d7-mock-iw.sh" \
+GL_DIAG_WLCORE_ROOT="$D7_WLCORE" \
+GL_DIAG_WIFI_AUTO_CH_LOG="$D7_AUTOCH" \
+GL_DIAG_WIFI_CH_FILE="$D7_WIFICH" \
+GL_DIAG_SSI1_REGS_CMD="${TMP_ROOT}/d7-mock-ssi1.sh" \
+GL_DIAG_THERMAL_FILE="$D7_THERM" \
+GL_DIAG_PCM_STATUS_FILE="$D7_PCM" \
+GL_DIAG_CODEC_I2CDUMP_CMD="${TMP_ROOT}/d7-mock-codec-cnt.sh" \
+GL_DIAG_I2CDUMP_CMD="${TMP_ROOT}/mock-i2cdump.sh" \
+GL_DIAG_POLL_US=50000 \
+GL_DIAG_TELEM_TICKS=2 \
+GL_DIAG_FLUSH_TICKS=4 \
+GL_DIAG_MAX_BOOTS=5 \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "$D7_USB" >/dev/null 2>&1 &
+D7_PID=$!
+sleep 0.65
+CODEC_AFTER_TICKS=$(wc -l < "$D7_CODEC_CNT" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+TELEM_ROWS_MID=$(wc -l < "${TMP_ROOT}/d7-daemon-telem.jsonl" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+# Trigger first CarPlay audio active + new crash archive!
+echo "state: RUNNING" > "$D7_PCM"
+echo "CRASH_ARCHIVE: service=greenlight-vpu exit_code=139" > "${D7_LOGS}/crash-greenlight-vpu-99.txt"
+sleep 0.45
+CODEC_AFTER_AUDIO=$(wc -l < "$D7_CODEC_CNT" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+kill -TERM "$D7_PID" 2>/dev/null || true
+wait "$D7_PID" 2>/dev/null || true
+
+if [ "$CODEC_AFTER_TICKS" -eq 1 ] \
+    && [ "$TELEM_ROWS_MID" -ge 2 ] \
+    && [ "$CODEC_AFTER_AUDIO" -eq 2 ] \
+    && [ -f "${D7_LOGS_ROOT}/boot-005/logs/crash-greenlight-vpu-99.txt" ] \
+    && [ -f "${D7_LOGS_ROOT}/latest/logs/crash-greenlight-vpu-99.txt" ]; then
+    pass "Drive #7: zero periodic I2C hammering (1x boot, 1x first-audio), continuous telemetry rows & immediate crash flush"
+else
+    fail "Drive #7: daemon telemetry/heavy-probe gating failed (codec_ticks=${CODEC_AFTER_TICKS}, telem_mid=${TELEM_ROWS_MID}, codec_audio=${CODEC_AFTER_AUDIO})"
+fi
+
+# 18f: greenlight-v4l2-cam unified monotonic timestamps + untouched restart_stream() on adv7182_in_lock
+if grep -Fq 'static void cam_log(' "${REPO_DIR}/tools/greenlight-v4l2-cam/greenlight_v4l2_cam.c" \
+    && grep -Fq '[%llu.%03llu] %s' "${REPO_DIR}/tools/greenlight-v4l2-cam/greenlight_v4l2_cam.c" \
+    && grep -Fq 'restart_stream(fd, nbufs, "adv7182_in_lock")' "${REPO_DIR}/tools/greenlight-v4l2-cam/greenlight_v4l2_cam.c"; then
+    pass "Drive #7: greenlight-v4l2-cam uses unified CLOCK_MONOTONIC cam_log() and preserves adv7182_in_lock resync"
+else
+    fail "Drive #7: greenlight-v4l2-cam missing monotonic cam_log() or adv7182_in_lock resync"
 fi
 
 echo ""

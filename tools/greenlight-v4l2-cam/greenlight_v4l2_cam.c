@@ -42,6 +42,7 @@
 #include <linux/videodev2.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -109,15 +110,30 @@ static uint64_t mono_ms(void) {
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
+static void cam_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void cam_log(const char *fmt, ...) {
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    uint64_t ms = mono_ms();
+    fprintf(stderr, "[%llu.%03llu] %s",
+            (unsigned long long)(ms / 1000u),
+            (unsigned long long)(ms % 1000u),
+            msg);
+}
+
 static int adv7182_open_i2c(void) {
     int i2c_fd = open(ADV7182_I2C_DEV, O_RDWR);
     if (i2c_fd < 0) {
-        fprintf(stderr, "V4L2_CAM_WARN: open %s failed (%s); legacy mode (reserved[2]=0)\n",
+        cam_log("V4L2_CAM_WARN: open %s failed (%s); legacy mode (reserved[2]=0)\n",
                 ADV7182_I2C_DEV, strerror(errno));
         return -1;
     }
     if (ioctl(i2c_fd, I2C_SLAVE_FORCE, ADV7182_I2C_ADDR) < 0) {
-        fprintf(stderr, "V4L2_CAM_WARN: I2C_SLAVE_FORCE 0x%02x failed (%s); legacy mode\n",
+        cam_log("V4L2_CAM_WARN: I2C_SLAVE_FORCE 0x%02x failed (%s); legacy mode\n",
                 ADV7182_I2C_ADDR, strerror(errno));
         close(i2c_fd);
         return -1;
@@ -237,7 +253,7 @@ static int set_v4l2_ctrl_quiet(int fd, uint32_t id, int32_t value) {
 
 static int set_v4l2_ctrl(int fd, uint32_t id, int32_t value, const char *name) {
     if (set_v4l2_ctrl_quiet(fd, id, value) < 0) {
-        fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_S_CTRL %s (0x%08x=%d) unavailable (%s)\n",
+        cam_log("V4L2_CAM_WARN: VIDIOC_S_CTRL %s (0x%08x=%d) unavailable (%s)\n",
                 name, id, value, strerror(errno));
         return -1;
     }
@@ -295,7 +311,7 @@ static int adv7182_poll_hw_lock(int i2c_fd, uint8_t *out_s1, uint8_t *out_s3) {
 static int restart_stream(int fd, unsigned nbufs, const char *reason) {
     enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (xioctl(fd, VIDIOC_STREAMOFF, &type) < 0) {
-        fprintf(stderr, "V4L2_CAM_ERR: restart(%s) VIDIOC_STREAMOFF failed: %s\n",
+        cam_log("V4L2_CAM_ERR: restart(%s) VIDIOC_STREAMOFF failed: %s\n",
                 reason, strerror(errno));
         return -1;
     }
@@ -306,18 +322,18 @@ static int restart_stream(int fd, unsigned nbufs, const char *reason) {
         b.memory = V4L2_MEMORY_MMAP;
         b.index = i;
         if (xioctl(fd, VIDIOC_QBUF, &b) < 0) {
-            fprintf(stderr, "V4L2_CAM_ERR: restart(%s) VIDIOC_QBUF[%u] failed: %s\n",
+            cam_log("V4L2_CAM_ERR: restart(%s) VIDIOC_QBUF[%u] failed: %s\n",
                     reason, i, strerror(errno));
             return -1;
         }
     }
     if (xioctl(fd, VIDIOC_STREAMON, &type) < 0) {
-        fprintf(stderr, "V4L2_CAM_ERR: restart(%s) VIDIOC_STREAMON failed: %s\n",
+        cam_log("V4L2_CAM_ERR: restart(%s) VIDIOC_STREAMON failed: %s\n",
                 reason, strerror(errno));
         return -1;
     }
     (void)drain_fim_events(fd);
-    fprintf(stderr, "V4L2_CAM_RESYNC: reason=%s bufs=%u\n", reason, nbufs);
+    cam_log("V4L2_CAM_RESYNC: reason=%s bufs=%u\n", reason, nbufs);
     return 0;
 }
 
@@ -330,24 +346,24 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
 
-    fprintf(stderr, "V4L2_CAM_START: dev=%s shm=%s fmt=rgb565_pingpong stride=%u\n",
+    cam_log("V4L2_CAM_START: dev=%s shm=%s fmt=rgb565_pingpong stride=%u\n",
             dev, SHM_PATH, CAM_SHM_SLOT_STRIDE);
 
     int shm_fd = open(SHM_PATH, O_RDWR | O_CREAT, 0660);
     if (shm_fd < 0) {
-        fprintf(stderr, "V4L2_CAM_ERR: open %s failed: %s\n", SHM_PATH, strerror(errno));
+        cam_log("V4L2_CAM_ERR: open %s failed: %s\n", SHM_PATH, strerror(errno));
         return 1;
     }
     struct stat shm_st;
     if (fstat(shm_fd, &shm_st) != 0) {
-        fprintf(stderr, "V4L2_CAM_ERR: fstat %s failed: %s\n", SHM_PATH, strerror(errno));
+        cam_log("V4L2_CAM_ERR: fstat %s failed: %s\n", SHM_PATH, strerror(errno));
         close(shm_fd);
         return 1;
     }
     /* Grow SHM if smaller than 2-slot RGB565 size; never shrink an already-mapped file (avoids SIGBUS). */
     if (shm_st.st_size < (off_t)CAM_SHM_TOTAL_BYTES) {
         if (ftruncate(shm_fd, (off_t)CAM_SHM_TOTAL_BYTES) != 0) {
-            fprintf(stderr, "V4L2_CAM_ERR: ftruncate %s failed: %s\n", SHM_PATH, strerror(errno));
+            cam_log("V4L2_CAM_ERR: ftruncate %s failed: %s\n", SHM_PATH, strerror(errno));
             close(shm_fd);
             return 1;
         }
@@ -355,7 +371,7 @@ int main(int argc, char **argv) {
     uint8_t *shm = mmap(NULL, CAM_SHM_TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
     close(shm_fd);
     if (shm == MAP_FAILED) {
-        fprintf(stderr, "V4L2_CAM_ERR: mmap shm failed: %s\n", strerror(errno));
+        cam_log("V4L2_CAM_ERR: mmap shm failed: %s\n", strerror(errno));
         return 1;
     }
 
@@ -363,7 +379,7 @@ int main(int argc, char **argv) {
 
     int fd = open(dev, O_RDWR | O_NONBLOCK);
     if (fd < 0) {
-        fprintf(stderr, "V4L2_CAM_ERR: open %s failed: %s\n", dev, strerror(errno));
+        cam_log("V4L2_CAM_ERR: open %s failed: %s\n", dev, strerror(errno));
         munmap(shm, CAM_SHM_TOTAL_BYTES);
         return 1;
     }
@@ -374,7 +390,7 @@ int main(int argc, char **argv) {
      * (V4L2_CAP_IO_MC) omits .vidioc_s_std (-ENOTTY/-EINVAL) and inherits kernel adv7180 NTSC-M. */
     v4l2_std_id std = V4L2_STD_NTSC;
     if (xioctl(fd, VIDIOC_S_STD, &std) < 0 && errno != ENOTTY && errno != EINVAL) {
-        fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_S_STD(NTSC) ignored (%s)\n", strerror(errno));
+        cam_log("V4L2_CAM_WARN: VIDIOC_S_STD(NTSC) ignored (%s)\n", strerror(errno));
     }
 
     /* Configure 720x480 UYVY INTERLACED_BT (field=9) directly via VIDIOC_S_FMT so imx-ic-prpencvf
@@ -394,12 +410,12 @@ int main(int argc, char **argv) {
         fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_UYVY;
         fmt.fmt.pix.field = V4L2_FIELD_INTERLACED;
         if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
-            fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_S_FMT 720x480 UYVY interlaced failed (%s); falling back to VIDIOC_G_FMT\n",
+            cam_log("V4L2_CAM_WARN: VIDIOC_S_FMT 720x480 UYVY interlaced failed (%s); falling back to VIDIOC_G_FMT\n",
                     strerror(errno));
             memset(&fmt, 0, sizeof(fmt));
             fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             if (xioctl(fd, VIDIOC_G_FMT, &fmt) < 0) {
-                fprintf(stderr, "V4L2_CAM_ERR: VIDIOC_G_FMT failed: %s\n", strerror(errno));
+                cam_log("V4L2_CAM_ERR: VIDIOC_G_FMT failed: %s\n", strerror(errno));
                 if (i2c_fd >= 0) close(i2c_fd);
                 close(fd);
                 munmap(shm, CAM_SHM_TOTAL_BYTES);
@@ -413,7 +429,7 @@ int main(int argc, char **argv) {
     int bpl = (int)fmt.fmt.pix.bytesperline;
     uint32_t pixfmt = fmt.fmt.pix.pixelformat;
     uint32_t field = fmt.fmt.pix.field;
-    fprintf(stderr, "V4L2_CAM_FMT: dev=%s %dx%d bpl=%d sizeimage=%u field=%u fmt=%c%c%c%c\n",
+    cam_log("V4L2_CAM_FMT: dev=%s %dx%d bpl=%d sizeimage=%u field=%u fmt=%c%c%c%c\n",
             dev, src_w, src_h, bpl, fmt.fmt.pix.sizeimage, field,
             (char)(pixfmt & 0xff), (char)((pixfmt >> 8) & 0xff),
             (char)((pixfmt >> 16) & 0xff), (char)((pixfmt >> 24) & 0xff));
@@ -427,7 +443,7 @@ int main(int argc, char **argv) {
         || bpl < (int)row_bytes
         || row_bytes > MAX_ROW_BYTES
         || rgb565_frame_bytes > CAM_SHM_SLOT_STRIDE) {
-        fprintf(stderr, "V4L2_CAM_ERR: invalid capture geometry (%dx%d bpl=%d frame=%zu stride=%u)\n",
+        cam_log("V4L2_CAM_ERR: invalid capture geometry (%dx%d bpl=%d frame=%zu stride=%u)\n",
                 src_w, src_h, bpl, rgb565_frame_bytes, CAM_SHM_SLOT_STRIDE);
         if (i2c_fd >= 0) close(i2c_fd);
         close(fd);
@@ -435,7 +451,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (pixfmt != V4L2_PIX_FMT_UYVY && pixfmt != V4L2_PIX_FMT_YUYV) {
-        fprintf(stderr, "V4L2_CAM_ERR: unsupported pixel format 0x%08x (need UYVY or YUYV)\n", pixfmt);
+        cam_log("V4L2_CAM_ERR: unsupported pixel format 0x%08x (need UYVY or YUYV)\n", pixfmt);
         if (i2c_fd >= 0) close(i2c_fd);
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
@@ -447,19 +463,19 @@ int main(int argc, char **argv) {
      * On MC-centric /dev/video6 (V4L2_CAP_IO_MC), subdev controls are not inherited on the video node,
      * so transparently fall back to the adv7182/adv7180 V4L2 subdev with zero spurious warnings. */
     if (set_v4l2_ctrl_quiet(fd, GL_V4L2_CID_ADV_FAST_SWITCH, 1) == 0) {
-        fprintf(stderr, "V4L2_CAM_CTRL: ADV_FAST_SWITCH=1 via=video\n");
+        cam_log("V4L2_CAM_CTRL: ADV_FAST_SWITCH=1 via=video\n");
     } else if (errno == EINVAL || errno == ENOTTY) {
         static const char *const adv_names[] = { "adv7182 1-0020", "adv7180 1-0020" };
         char adv_sd_path[64] = "";
         int adv_sd_fd = open_v4l_subdev_by_names(adv_names, 2u, adv_sd_path, sizeof(adv_sd_path));
         if (adv_sd_fd >= 0) {
             if (set_v4l2_ctrl(adv_sd_fd, GL_V4L2_CID_ADV_FAST_SWITCH, 1, "ADV_FAST_SWITCH") == 0) {
-                fprintf(stderr, "V4L2_CAM_CTRL: ADV_FAST_SWITCH=1 via=subdev(%s)\n", adv_sd_path);
+                cam_log("V4L2_CAM_CTRL: ADV_FAST_SWITCH=1 via=subdev(%s)\n", adv_sd_path);
             }
             close(adv_sd_fd);
         }
     } else {
-        fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_S_CTRL ADV_FAST_SWITCH (0x%08x=1) unavailable (%s)\n",
+        cam_log("V4L2_CAM_WARN: VIDIOC_S_CTRL ADV_FAST_SWITCH (0x%08x=1) unavailable (%s)\n",
                 GL_V4L2_CID_ADV_FAST_SWITCH, strerror(errno));
     }
 
@@ -510,11 +526,11 @@ int main(int argc, char **argv) {
             sub.type = GL_V4L2_EVENT_IMX_FIM_ERR;
             if (xioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) == 0) {
                 fim_enabled = 1;
-                fprintf(stderr, "V4L2_CAM_FIM: enabled via=%s cid=0x%08x ev=0x%08x num=16 tol=55..2500 skip=8 cap=%u\n",
+                cam_log("V4L2_CAM_FIM: enabled via=%s cid=0x%08x ev=0x%08x num=16 tol=55..2500 skip=8 cap=%u\n",
                         fim_via, GL_V4L2_CID_IMX_FIM_ENABLE, GL_V4L2_EVENT_IMX_FIM_ERR,
                         MAX_FIM_RESYNCS_PER_REVERSE);
             } else {
-                fprintf(stderr, "V4L2_CAM_WARN: VIDIOC_SUBSCRIBE_EVENT FIM failed (%s)\n", strerror(errno));
+                cam_log("V4L2_CAM_WARN: VIDIOC_SUBSCRIBE_EVENT FIM failed (%s)\n", strerror(errno));
             }
         }
     } else {
@@ -525,7 +541,7 @@ int main(int argc, char **argv) {
         if (ev_sub_ok) {
             fim_enabled = 1;
         }
-        fprintf(stderr, "V4L2_CAM_FIM: standby via=csi_ic ev_sub=%s (IDMAC FIM controls inactive on CSI->IC path)\n",
+        cam_log("V4L2_CAM_FIM: standby via=csi_ic ev_sub=%s (IDMAC FIM controls inactive on CSI->IC path)\n",
                 ev_sub_ok ? "ok" : "absent");
     }
 
@@ -535,7 +551,7 @@ int main(int argc, char **argv) {
     req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     req.memory = V4L2_MEMORY_MMAP;
     if (xioctl(fd, VIDIOC_REQBUFS, &req) < 0 || req.count == 0) {
-        fprintf(stderr, "V4L2_CAM_ERR: VIDIOC_REQBUFS(%u) failed: %s\n", NUM_MMAP_BUFS, strerror(errno));
+        cam_log("V4L2_CAM_ERR: VIDIOC_REQBUFS(%u) failed: %s\n", NUM_MMAP_BUFS, strerror(errno));
         if (i2c_fd >= 0) close(i2c_fd);
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
@@ -553,35 +569,35 @@ int main(int argc, char **argv) {
         b.memory = V4L2_MEMORY_MMAP;
         b.index = i;
         if (xioctl(fd, VIDIOC_QUERYBUF, &b) < 0) {
-            fprintf(stderr, "V4L2_CAM_ERR: VIDIOC_QUERYBUF[%u] failed: %s\n", i, strerror(errno));
+            cam_log("V4L2_CAM_ERR: VIDIOC_QUERYBUF[%u] failed: %s\n", i, strerror(errno));
             goto cleanup;
         }
         if (b.length < min_frame_bytes) {
-            fprintf(stderr, "V4L2_CAM_ERR: buffer[%u] length %u < required %zu\n", i, b.length, min_frame_bytes);
+            cam_log("V4L2_CAM_ERR: buffer[%u] length %u < required %zu\n", i, b.length, min_frame_bytes);
             goto cleanup;
         }
         blens[i] = b.length;
         bufs[i] = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, b.m.offset);
         if (bufs[i] == MAP_FAILED) {
             bufs[i] = NULL;
-            fprintf(stderr, "V4L2_CAM_ERR: mmap buf[%u] failed: %s\n", i, strerror(errno));
+            cam_log("V4L2_CAM_ERR: mmap buf[%u] failed: %s\n", i, strerror(errno));
             goto cleanup;
         }
         if (xioctl(fd, VIDIOC_QBUF, &b) < 0) {
-            fprintf(stderr, "V4L2_CAM_ERR: initial VIDIOC_QBUF[%u] failed: %s\n", i, strerror(errno));
+            cam_log("V4L2_CAM_ERR: initial VIDIOC_QBUF[%u] failed: %s\n", i, strerror(errno));
             goto cleanup;
         }
     }
 
     enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (xioctl(fd, VIDIOC_STREAMON, &type) < 0) {
-        fprintf(stderr, "V4L2_CAM_ERR: VIDIOC_STREAMON failed: %s\n", strerror(errno));
+        cam_log("V4L2_CAM_ERR: VIDIOC_STREAMON failed: %s\n", strerror(errno));
         goto cleanup;
     }
     if (fim_enabled) {
         (void)drain_fim_events(fd);
     }
-    fprintf(stderr, "V4L2_CAM_STREAMON: bufs=%u i2c=%s fim=%d\n",
+    cam_log("V4L2_CAM_STREAMON: bufs=%u i2c=%s fim=%d\n",
             nbufs, (i2c_fd >= 0) ? "ok" : "absent", fim_enabled);
 
     hdr->magic = CAM_SHM_MAGIC;
@@ -617,7 +633,7 @@ int main(int argc, char **argv) {
             if (errno == EINTR) {
                 continue;
             }
-            fprintf(stderr, "V4L2_CAM_ERR: poll failed: %s\n", strerror(errno));
+            cam_log("V4L2_CAM_ERR: poll failed: %s\n", strerror(errno));
             break;
         }
 
@@ -661,7 +677,7 @@ int main(int argc, char **argv) {
                 continue;
             } else if (cam_resync_fim_cap_reached(&resync) && !resync.fim_cap_logged) {
                 resync.fim_cap_logged = 1;
-                fprintf(stderr,
+                cam_log(
                         "V4L2_CAM_FIM_CAP_REACHED: resyncs=%u (keeping live stream without further FIM resets)\n",
                         resync.fim_resyncs_this_reverse);
             }
@@ -679,11 +695,11 @@ int main(int argc, char **argv) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
-            fprintf(stderr, "V4L2_CAM_ERR: VIDIOC_DQBUF failed: %s\n", strerror(errno));
+            cam_log("V4L2_CAM_ERR: VIDIOC_DQBUF failed: %s\n", strerror(errno));
             break;
         }
         if (b.index >= nbufs || bufs[b.index] == NULL) {
-            fprintf(stderr, "V4L2_CAM_ERR: invalid DQBUF index %u\n", b.index);
+            cam_log("V4L2_CAM_ERR: invalid DQBUF index %u\n", b.index);
             break;
         }
         dma_frames++;
@@ -743,7 +759,7 @@ int main(int argc, char **argv) {
                 hdr->reserved[2] = CAM_SIGNAL_WARMING;
             }
             if (xioctl(fd, VIDIOC_QBUF, &b) < 0) {
-                fprintf(stderr, "V4L2_CAM_ERR: VIDIOC_QBUF[%u] failed: %s\n", b.index, strerror(errno));
+                cam_log("V4L2_CAM_ERR: VIDIOC_QBUF[%u] failed: %s\n", b.index, strerror(errno));
                 break;
             }
             continue;
@@ -783,7 +799,7 @@ int main(int argc, char **argv) {
                 sig_state = CAM_SIGNAL_LOCKED;
                 if (!logged_locked) {
                     logged_locked = 1;
-                    fprintf(stderr, "V4L2_CAM_LOCKED: seq=%u s1=0x%02x s3=0x%02x\n",
+                    cam_log("V4L2_CAM_LOCKED: seq=%u s1=0x%02x s3=0x%02x\n",
                             seq + 1u, s1, s3);
                 }
             } else {
@@ -801,7 +817,7 @@ int main(int argc, char **argv) {
                                           (now_ms > rate_window_ms) ? (now_ms - rate_window_ms) : 0u);
                 rate_window_ms = now_ms;
                 rate_window_dma = dma_frames;
-                fprintf(stderr, "V4L2_CAM_FRAME: seq=%u dma=%llu bytes=%u sig=%u slot=%u fps_x10=%u\n",
+                cam_log("V4L2_CAM_FRAME: seq=%u dma=%llu bytes=%u sig=%u slot=%u fps_x10=%u\n",
                         seq, (unsigned long long)dma_frames, b.bytesused, sig_state, next_slot, fps_x10);
             }
         } else if ((dma_frames % 300u) == 0u) {
@@ -811,12 +827,12 @@ int main(int argc, char **argv) {
                 (now_ms > rate_window_ms) ? (now_ms - rate_window_ms) : 0u);
             rate_window_ms = now_ms;
             rate_window_dma = dma_frames;
-            fprintf(stderr, "V4L2_CAM_WARM_DMA: dma=%llu published_seq=%u bytes=%u fps_x10=%u\n",
+            cam_log("V4L2_CAM_WARM_DMA: dma=%llu published_seq=%u bytes=%u fps_x10=%u\n",
                     (unsigned long long)dma_frames, seq, b.bytesused, fps_x10);
         }
 
         if (xioctl(fd, VIDIOC_QBUF, &b) < 0) {
-            fprintf(stderr, "V4L2_CAM_ERR: VIDIOC_QBUF[%u] failed: %s\n", b.index, strerror(errno));
+            cam_log("V4L2_CAM_ERR: VIDIOC_QBUF[%u] failed: %s\n", b.index, strerror(errno));
             break;
         }
     }
@@ -825,7 +841,7 @@ int main(int argc, char **argv) {
     hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
     __sync_synchronize();
     xioctl(fd, VIDIOC_STREAMOFF, &type);
-    fprintf(stderr, "V4L2_CAM_STOP: published_seq=%u dma=%llu\n", seq, (unsigned long long)dma_frames);
+    cam_log("V4L2_CAM_STOP: published_seq=%u dma=%llu\n", seq, (unsigned long long)dma_frames);
 
 cleanup:
     for (unsigned i = 0; i < nbufs; i++) {

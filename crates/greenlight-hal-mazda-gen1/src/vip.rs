@@ -91,6 +91,8 @@ pub const MSG_AMP_STATUS_2: u16 = 0x019b;
 pub const MSG_AMP_STATUS_1: u16 = 0x019c;
 /// Verified TAU/Bose `EntertainmentMuteStatus` (`1B`: `0x01` = unmuted, `0x02` = muted).
 pub const MSG_ENTERTAINMENT_MUTE_STATUS: u16 = 0x01aa;
+/// Verified VIP `LastModeStatus` (`libjcimod_am.so::VBS_AM_ReceiveHandler @ 0xb15c`, 8B response to `0x0241`).
+pub const MSG_LAST_MODE_STATUS: u16 = 0x0242;
 /// Maximum external Mazda TAU/Bose amplifier volume step (`0..=63`).
 pub const AMP_MAX_VOLUME: u8 = 63;
 
@@ -189,6 +191,44 @@ pub fn decode_entertainment_mute_status(payload: &[u8]) -> Option<bool> {
         0x02 => Some(true),
         _ => None,
     }
+}
+
+/// Decoded `0x0242` (`LastModeStatus`, 8 bytes, `libjcimod_am.so::VBS_AM_ReceiveHandler @ 0xb15c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastModeStatus {
+    /// `byte[0]`: VIP persisted EntertainmentMuteStatus (`0x01` = unmuted, `0x02` = muted).
+    pub entertainment_mute_raw: u8,
+    pub last_active_src: u8,
+    pub last_prev_src: u8,
+    pub last_broadcast_src: u8,
+    pub current_src: u8,
+    pub cd_status: u8,
+    pub cd_disk_type: u8,
+    pub aux_status: u8,
+}
+
+impl LastModeStatus {
+    /// Decoded Entertainment Mute state (`0x01` = unmuted, `0x02` = muted), matching `0x01aa`.
+    pub fn entertainment_muted(&self) -> Option<bool> {
+        decode_entertainment_mute_status(&[self.entertainment_mute_raw])
+    }
+}
+
+/// Decode verified Mazda Gen-1 `0x0242` (`LastModeStatus`, 8 bytes). Fails closed on truncated frames.
+pub fn decode_last_mode_status(payload: &[u8]) -> Option<LastModeStatus> {
+    if payload.len() < 8 {
+        return None;
+    }
+    Some(LastModeStatus {
+        entertainment_mute_raw: payload[0],
+        last_active_src: payload[1],
+        last_prev_src: payload[2],
+        last_broadcast_src: payload[3],
+        current_src: payload[4],
+        cd_status: payload[5],
+        cd_disk_type: payload[6],
+        aux_status: payload[7],
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -703,6 +743,9 @@ pub struct VipLinkState {
     last_amp_sys_mute: bool,
     last_amp_muted: bool,
     last_amp_status_1: Option<AmpStatus1>,
+    last_mode_status: Option<LastModeStatus>,
+    boot_entertainment_muted: Option<bool>,
+    pub tau_cmumedia_routed: bool,
     pressed_buttons: Vec<CarKey>,
 }
 
@@ -749,6 +792,9 @@ impl VipLinkState {
             last_amp_sys_mute: false,
             last_amp_muted: false,
             last_amp_status_1: None,
+            last_mode_status: None,
+            boot_entertainment_muted: None,
+            tau_cmumedia_routed: false,
             pressed_buttons: Vec::with_capacity(4),
         }
     }
@@ -756,6 +802,17 @@ impl VipLinkState {
     /// Last decoded `0x019c` (`AMP_Status_1`) frame (e.g. Bose external amplifier detection).
     pub fn amp_status_1(&self) -> Option<AmpStatus1> {
         self.last_amp_status_1
+    }
+
+    /// Last decoded `0x0242` (`LastModeStatus`) frame returned by VIP NVRAM.
+    pub fn last_mode_status(&self) -> Option<LastModeStatus> {
+        self.last_mode_status
+    }
+
+    /// First observed boot EntertainmentMute state (`Some(true)` = muted, `Some(false)` = unmuted)
+    /// latched from the first `0x0242` or `0x01aa` frame before subsequent runtime unmute changes.
+    pub fn boot_entertainment_muted(&self) -> Option<bool> {
+        self.boot_entertainment_muted
     }
 
     /// True if either VehicleBus Reverse indicator (`0x00c0[3]` or `0x0118[1]`) is currently active.
@@ -1164,6 +1221,7 @@ impl VipLinkState {
             }
             MSG_ENTERTAINMENT_MUTE_STATUS => {
                 if let Some(muted) = decode_entertainment_mute_status(&msg.payload) {
+                    self.boot_entertainment_muted.get_or_insert(muted);
                     self.last_amp_sw_mute = muted;
                     self.last_amp_muted = muted || self.last_amp_sys_mute;
                     events.push(CarEvent::Audio(AudioEvent::VolumeChanged {
@@ -1171,6 +1229,14 @@ impl VipLinkState {
                         max: AMP_MAX_VOLUME,
                         muted: self.last_amp_muted,
                     }));
+                }
+            }
+            MSG_LAST_MODE_STATUS => {
+                if let Some(st) = decode_last_mode_status(&msg.payload) {
+                    self.last_mode_status = Some(st);
+                    if let Some(muted) = st.entertainment_muted() {
+                        self.boot_entertainment_muted.get_or_insert(muted);
+                    }
                 }
             }
             MSG_AMP_STATUS_1 => {

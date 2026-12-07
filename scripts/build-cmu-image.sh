@@ -364,6 +364,7 @@ A2_ELF_PYEOF
     "board/mazda-gen1/patches/0010-mmc-block-mazda-boot1-only-rw.patch" \
     "board/mazda-gen1/patches/0011-zstd-decompress-O3.patch" \
     "board/mazda-gen1/patches/0012-media-adv7180-adv7182-bt656-4-diff-cvbs.patch" \
+    "board/mazda-gen1/patches/0013-asoc-fsl-ssi-reset-stale-registers-on-probe.patch" \
     "board/mazda-gen1/init/init" \
     "board/mazda-gen1/init/lib-runtime.sh" \
     "board/mazda-gen1/init/supervise.sh" \
@@ -1804,7 +1805,7 @@ if [ -f /gl/board/mazda-gen1/imx6q-mazda-cmu-fastboot.dts ]; then
 fi
 cd /build/linux
 
-# Idempotently apply fast-boot, zero-copy kexec, serdev BT, Split-TOOB reloc, hard-RO eMMC, ZSTD -O3, & ADV7182 BT.656-4 patches (0005..0012) and fail-closed verify!
+# Idempotently apply fast-boot, zero-copy kexec, serdev BT, Split-TOOB reloc, hard-RO eMMC, ZSTD -O3, ADV7182 BT.656-4, & SSI1 reset patches (0005..0013) and fail-closed verify!
 # Note: GNU patch requires `-R -f` (--force) so unpatched trees return non-zero instead of prompting/flipping.
 for kpatch in \
   /gl/board/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch \
@@ -1813,7 +1814,8 @@ for kpatch in \
   /gl/board/mazda-gen1/patches/0009-arm-compressed-reloc-ibc-initrd-0x1c000000.patch \
   /gl/board/mazda-gen1/patches/0010-mmc-block-mazda-boot1-only-rw.patch \
   /gl/board/mazda-gen1/patches/0011-zstd-decompress-O3.patch \
-  /gl/board/mazda-gen1/patches/0012-media-adv7180-adv7182-bt656-4-diff-cvbs.patch; do
+  /gl/board/mazda-gen1/patches/0012-media-adv7180-adv7182-bt656-4-diff-cvbs.patch \
+  /gl/board/mazda-gen1/patches/0013-asoc-fsl-ssi-reset-stale-registers-on-probe.patch; do
   if patch -p1 -R -f --fuzz=0 --dry-run --silent < "$kpatch" >/dev/null 2>&1; then
     echo "Kernel patch already applied: $(basename "$kpatch")"
   else
@@ -1830,6 +1832,7 @@ grep -Fq "mmc_blk_mazda_boot1_only_rw" drivers/mmc/core/block.c || { echo "PATCH
 grep -Fq "kexec_in_progress" drivers/mmc/core/mmc.c && grep -Fq "mmc_go_idle(host);" drivers/mmc/core/mmc.c || { echo "PATCH_GATE_VIOLATION: 0010 mmc.c kexec_in_progress CMD0 idle guard missing!" >&2; exit 1; }
 grep -Fq "CFLAGS_decompress/huf_decompress.o += -O3" lib/zstd/Makefile || { echo "PATCH_GATE_VIOLATION: 0011 lib/zstd/Makefile -O3 decompress override missing!" >&2; exit 1; }
 grep -Fq "ADV7182_EXTENDED_OUTPUT_CONTROL_BT656_4" drivers/media/i2c/adv7180.c && grep -Fq "ADV7182_VSYNC_FIELD_CTL_1_BT656_4" drivers/media/i2c/adv7180.c && grep -Fq "ADV7182_NTSC_V_BIT_BEGIN_DEFAULT" drivers/media/i2c/adv7180.c && grep -Fq "adi,default-input" drivers/media/i2c/adv7180.c && ! grep -Fq "ADV7182_NTSC_V_BIT_END_IMX_VSC2" drivers/media/i2c/adv7180.c || { echo "PATCH_GATE_VIOLATION: 0012 adv7180.c Stock BT.656-4/diff-CVBS marker missing or stale NEWAVMODE hunk present!" >&2; exit 1; }
+grep -Fq "fsl_ssi_imx_reset_stale_regs" sound/soc/fsl/fsl_ssi.c && grep -Fq "cleared stale dual-FIFO SSI state" sound/soc/fsl/fsl_ssi.c || { echo "PATCH_GATE_VIOLATION: 0013 fsl_ssi.c stale dual-FIFO reset marker missing!" >&2; exit 1; }
 
 # Preserve any existing .config so a failed Kconfig gate never leaves a polluted .config behind.
 # Reset to clean imx_v6_v7_defconfig whenever switching between sd-only and fastboot profiles so
