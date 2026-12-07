@@ -42,8 +42,8 @@ use crate::subsystems::{
 use crate::vehicle_hal::{VehicleHalConfig, VehicleHalCoordinator};
 use crate::video_ipc::{VideoEvent, VideoIpcServer, VIDEO_SOCK_PATH};
 use crate::vip_loop::{
-    emit_carplay_hid_report, spawn_vip_thread, sync_carplay_hid_live, CarPlayHidState,
-    CarPlayKeyResult, VipThreadArgs,
+    emit_carplay_hid_report, spawn_vip_thread, sync_carplay_hid_live, CarPlayAudioDemand,
+    CarPlayHidState, CarPlayKeyResult, ExternalAmpVolumeEvent, VipThreadArgs,
 };
 use greenlight_carplay::ContinuityEvent;
 use greenlight_compositor::projection_shm::{self, PROJECTION_SHM_PATH};
@@ -57,8 +57,8 @@ use greenlight_daemon::system_lifecycle::{
 use greenlight_daemon::vehicle_hal_ipc::{VehicleHalIpcServer, VehicleHalRequest};
 use greenlight_fastconnect::profiler::{BootProfiler, BootStage};
 use greenlight_hal::{
-    CarCommand, CarEvent, DisplayCommand, HalEnvelope, InputEvent, PowerEvent, ReverseSource,
-    RotaryId, ShutdownReason, TouchPhase, TunerBand,
+    AudioStream as HalAudioStream, CarCommand, CarEvent, DisplayCommand, HalEnvelope, InputEvent,
+    PowerEvent, ReverseSource, RotaryId, ShutdownReason, TouchPhase, TunerBand,
 };
 use greenlight_hal_mazda_gen1::audio::ALSA_CARD_INDEX;
 use greenlight_hal_mazda_gen1::backlight::{
@@ -80,7 +80,7 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::net::UdpSocket;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -379,13 +379,14 @@ struct SupervisorShared {
     lifecycle_tx: mpsc::SyncSender<SystemTransitionKind>,
     prewake_bridge: Arc<PreWakeVipBridge>,
     in_live_carplay_flag: Arc<AtomicBool>,
+    carplay_audio_demand: Arc<AtomicU8>,
     display_sleeping: Arc<AtomicBool>,
     desired_brightness: Arc<AtomicU16>,
     postdrive_darkened: Arc<AtomicBool>,
     carplay_hid: Arc<Mutex<CarPlayHidState>>,
     dual_rev: Arc<DualSourceReverse>,
     ui_events: Arc<Mutex<VecDeque<UiEvent>>>,
-    amp_volume_events: Arc<Mutex<VecDeque<(u8, u8, bool)>>>,
+    amp_volume_events: Arc<Mutex<VecDeque<ExternalAmpVolumeEvent>>>,
     vip_tx_queue: Arc<Mutex<VecDeque<vip::VipMessage>>>,
 }
 
@@ -881,6 +882,7 @@ pub fn run_cmu_supervisor() {
         lifecycle_tx,
         prewake_bridge: Arc::new(PreWakeVipBridge::new(prewake_cfg.enabled)),
         in_live_carplay_flag: Arc::new(AtomicBool::new(false)),
+        carplay_audio_demand: Arc::new(AtomicU8::new(0)),
         display_sleeping: Arc::new(AtomicBool::new(false)),
         // Hold cold-boot backlight dark (0) until Frame 0 DRM swap completes (#43, #44).
         desired_brightness: Arc::new(AtomicU16::new(0)),
@@ -938,6 +940,7 @@ pub fn run_cmu_supervisor() {
         telemetry: Arc::clone(&shared.vip_telem),
         dual_rev: Arc::clone(&shared.dual_rev),
         carplay_flag: Arc::clone(&shared.in_live_carplay_flag),
+        carplay_audio_demand: Arc::clone(&shared.carplay_audio_demand),
         display_sleeping: Arc::clone(&shared.display_sleeping),
         desired_brightness: Arc::clone(&shared.desired_brightness),
         postdrive_darkened: Arc::clone(&shared.postdrive_darkened),
@@ -2765,6 +2768,15 @@ impl CompositorRuntime {
                 self.counters.last_usb_duck_db = duck_db;
                 self.audio_player.set_polite_duck_db(duck_db);
             }
+            let tau_demand = CarPlayAudioDemand {
+                connected: self.subsys.modes.carplay_connected(),
+                call_active: self.subsys.audio.has_focus(HalAudioStream::Telephony),
+                speech_active: self.subsys.audio.has_focus(HalAudioStream::Voice),
+                nav_active: self.subsys.audio.has_focus(HalAudioStream::Navigation),
+            };
+            self.shared
+                .carplay_audio_demand
+                .store(tau_demand.encode_u8(), Ordering::Release);
             let eff_sleeping = self.eff_display_sleeping();
             self.shared
                 .display_sleeping
@@ -2788,15 +2800,28 @@ impl CompositorRuntime {
                 self.handle_ui_event(ev, &mut rev_hw, carplay_live, now, now_ms, now_s);
             }
             self.pending_events = events;
-            let amp_updates: Vec<(u8, u8, bool)> = self
+            let amp_updates: Vec<ExternalAmpVolumeEvent> = self
                 .shared
                 .amp_volume_events
                 .lock()
                 .map(|mut q| q.drain(..).collect())
                 .unwrap_or_default();
-            for (level, max, muted) in amp_updates {
-                self.subsys
-                    .on_external_amp_volume(level, max, muted, now_ms, &mut self.engine, now_s);
+            for ExternalAmpVolumeEvent {
+                level,
+                max,
+                muted,
+                stream,
+            } in amp_updates
+            {
+                self.subsys.on_external_amp_volume_for_stream(
+                    stream,
+                    level,
+                    max,
+                    muted,
+                    now_ms,
+                    &mut self.engine,
+                    now_s,
+                );
             }
 
             // 7. Advance 60 Hz Kodo spring physics & flush actions / IPC / Vehicle HAL / VIP TX

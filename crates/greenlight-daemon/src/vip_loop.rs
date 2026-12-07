@@ -21,8 +21,8 @@ use greenlight_daemon::system_lifecycle::{
     SystemLifecycleController, VehicleSafetyTelemetry, monotonic_now_ms,
 };
 use greenlight_hal::{
-    AudioEvent, CameraEvent, CarEvent, CarKey, Gear, IgnitionState, InputEvent, PowerEvent,
-    RotaryId, VehicleEvent,
+    AudioEvent, AudioStream, CameraEvent, CarEvent, CarKey, Gear, IgnitionState, InputEvent,
+    PowerEvent, RotaryId, VehicleEvent,
 };
 use greenlight_hal_mazda_gen1::{tuner, vip};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
@@ -31,7 +31,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -346,18 +346,71 @@ pub(crate) fn sync_carplay_hid_live(
 
 // ── Shared Thread Context & Watchdog / Post-Drive Helpers ────────────────────
 
+/// Lock-free CarPlay audio stream demand published by the supervisor loop and consumed by
+/// [`TauAudioStreamRouter`] inside the VIP SPI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct CarPlayAudioDemand {
+    pub connected: bool,
+    pub call_active: bool,
+    pub speech_active: bool,
+    pub nav_active: bool,
+}
+
+impl CarPlayAudioDemand {
+    const BIT_CONNECTED: u8 = 1 << 0;
+    const BIT_CALL: u8 = 1 << 1;
+    const BIT_SPEECH: u8 = 1 << 2;
+    const BIT_NAV: u8 = 1 << 3;
+
+    pub const fn encode_u8(self) -> u8 {
+        let mut bits = 0u8;
+        if self.connected {
+            bits |= Self::BIT_CONNECTED;
+        }
+        if self.call_active {
+            bits |= Self::BIT_CALL;
+        }
+        if self.speech_active {
+            bits |= Self::BIT_SPEECH;
+        }
+        if self.nav_active {
+            bits |= Self::BIT_NAV;
+        }
+        bits
+    }
+
+    pub const fn decode_u8(bits: u8) -> Self {
+        Self {
+            connected: (bits & Self::BIT_CONNECTED) != 0,
+            call_active: (bits & Self::BIT_CALL) != 0,
+            speech_active: (bits & Self::BIT_SPEECH) != 0,
+            nav_active: (bits & Self::BIT_NAV) != 0,
+        }
+    }
+}
+
+/// External TAU/Bose amplifier volume update forwarded from VIP `0x019b`/`0x01aa` to the supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExternalAmpVolumeEvent {
+    pub level: u8,
+    pub max: u8,
+    pub muted: bool,
+    pub stream: AudioStream,
+}
+
 /// Shared atomic/queue handles owned by the supervisor and passed into the VIP thread.
 pub(crate) struct VipThreadArgs {
     pub telemetry: Arc<vip::linux::VipLiveTelemetry>,
     pub dual_rev: Arc<DualSourceReverse>,
     pub carplay_flag: Arc<AtomicBool>,
+    pub carplay_audio_demand: Arc<AtomicU8>,
     pub display_sleeping: Arc<AtomicBool>,
     pub desired_brightness: Arc<AtomicU16>,
     pub postdrive_darkened: Arc<AtomicBool>,
     pub postdrive_cfg: PostDriveDaemonConfig,
     pub carplay_hid: Arc<Mutex<CarPlayHidState>>,
     pub ui_events: Arc<Mutex<VecDeque<UiEvent>>>,
-    pub amp_volume_events: Arc<Mutex<VecDeque<(u8, u8, bool)>>>,
+    pub amp_volume_events: Arc<Mutex<VecDeque<ExternalAmpVolumeEvent>>>,
     pub vip_tx_queue: Arc<Mutex<VecDeque<vip::VipMessage>>>,
     pub persist_rt: Arc<PersistRuntime>,
     pub prewake_cfg: PreWakeRuntimeConfig,
@@ -998,6 +1051,156 @@ fn log_tau_route_outcome(outcome: TauRouteOutcome) {
     }
 }
 
+/// Active Bose/TAU hardware volume-group mode managed by [`TauAudioStreamRouter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TauActiveAudioMode {
+    /// Base `CMUMEDIA` (`0x10`), no NAVI interrupt (Entertainment `VOLUME_ID`).
+    #[default]
+    Media,
+    /// Base `CMUMEDIA` (`0x10`) + active NAVI interrupt (`0x0187 [a0, 4d, 03, 01]`, `VOLUME_NAVI_ID`).
+    Navigation,
+    /// Base `RINGTONE_PROMPT` (`0x18`, Siri/Alerts via `0x01b4`, `VOLUME_RINGTONE_ID`).
+    Siri,
+    /// Base `BTHF` (`0x13`, Phone Call via `0x01b4`, `VOLUME_BTHF_ID`).
+    Call,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TauStreamTransition {
+    from: TauActiveAudioMode,
+    to: TauActiveAudioMode,
+    frames_queued: usize,
+    demand: CarPlayAudioDemand,
+}
+
+/// Strict Stock Mazda 74.00.324A Bose/TAU hardware per-stream source/interrupt router
+/// (`audioMgr_ControlLogic_JCI.lua` + `libjcimod_am.so::VBS_AM_SourceSelect_svc`).
+///
+/// Gated strictly AFTER [`TauRouteGate`] finishes initial `CMUMEDIA` (`0x10`) routing.
+/// Priority: `Call (BTHF 0x13) > Siri (RINGTONE_PROMPT 0x18) > Nav (NAVI interrupt) > Media (CMUMEDIA 0x10)`.
+/// When CarPlay disconnects (`demand.connected == false`), unconditionally unwinds back to `Media`.
+#[derive(Debug, Default)]
+struct TauAudioStreamRouter {
+    current: TauActiveAudioMode,
+}
+
+impl TauAudioStreamRouter {
+    fn desired_mode(demand: CarPlayAudioDemand) -> TauActiveAudioMode {
+        if !demand.connected {
+            return TauActiveAudioMode::Media;
+        }
+        if demand.call_active {
+            TauActiveAudioMode::Call
+        } else if demand.speech_active {
+            TauActiveAudioMode::Siri
+        } else if demand.nav_active {
+            TauActiveAudioMode::Navigation
+        } else {
+            TauActiveAudioMode::Media
+        }
+    }
+
+    fn sync(
+        &mut self,
+        state: &mut vip::VipLinkState,
+        cmumedia_routed: bool,
+        demand: CarPlayAudioDemand,
+    ) -> Option<TauStreamTransition> {
+        if !cmumedia_routed {
+            return None;
+        }
+        let target = Self::desired_mode(demand);
+        if target == self.current {
+            return None;
+        }
+
+        let from = self.current;
+        let mut frames_queued = 0usize;
+        let mut push = |msg: vip::VipMessage| {
+            state.enqueue(msg);
+            frames_queued += 1;
+        };
+
+        match (from, target) {
+            (TauActiveAudioMode::Media, TauActiveAudioMode::Navigation) => {
+                push(tuner::encode_navi_interrupt_on_cmd());
+            }
+            (TauActiveAudioMode::Navigation, TauActiveAudioMode::Media) => {
+                push(tuner::encode_navi_interrupt_off_cmd());
+            }
+            (TauActiveAudioMode::Media, TauActiveAudioMode::Siri) => {
+                push(tuner::encode_ringtone_prompt_cmd(true));
+            }
+            (TauActiveAudioMode::Siri, TauActiveAudioMode::Media) => {
+                push(tuner::encode_ringtone_prompt_cmd(false));
+            }
+            (TauActiveAudioMode::Media, TauActiveAudioMode::Call) => {
+                push(tuner::encode_bthf_source_cmd(true));
+            }
+            (TauActiveAudioMode::Call, TauActiveAudioMode::Media) => {
+                push(tuner::encode_bthf_source_cmd(false));
+            }
+            (TauActiveAudioMode::Navigation, TauActiveAudioMode::Siri) => {
+                // Exit NAVI interrupt cleanly BEFORE switching TAU base source to RINGTONE_PROMPT.
+                push(tuner::encode_navi_interrupt_off_cmd());
+                push(tuner::encode_ringtone_prompt_cmd(true));
+            }
+            (TauActiveAudioMode::Navigation, TauActiveAudioMode::Call) => {
+                // Exit NAVI interrupt cleanly BEFORE switching TAU base source to BTHF.
+                push(tuner::encode_navi_interrupt_off_cmd());
+                push(tuner::encode_bthf_source_cmd(true));
+            }
+            (TauActiveAudioMode::Siri, TauActiveAudioMode::Navigation) => {
+                // Return to CMUMEDIA first, then re-arm NAVI interrupt while AltAudio is still active.
+                push(tuner::encode_ringtone_prompt_cmd(false));
+                push(tuner::encode_navi_interrupt_on_cmd());
+            }
+            (TauActiveAudioMode::Call, TauActiveAudioMode::Navigation) => {
+                // Return to CMUMEDIA first, then re-arm NAVI interrupt while AltAudio is still active.
+                push(tuner::encode_bthf_source_cmd(false));
+                push(tuner::encode_navi_interrupt_on_cmd());
+            }
+            (TauActiveAudioMode::Siri, TauActiveAudioMode::Call) => {
+                push(tuner::encode_source_select_cmd(
+                    tuner::AUDIO_SRC_BTHF,
+                    tuner::AUDIO_SRC_RINGTONE_PROMPT,
+                ));
+            }
+            (TauActiveAudioMode::Call, TauActiveAudioMode::Siri) => {
+                push(tuner::encode_source_select_cmd(
+                    tuner::AUDIO_SRC_RINGTONE_PROMPT,
+                    tuner::AUDIO_SRC_BTHF,
+                ));
+            }
+            (TauActiveAudioMode::Media, TauActiveAudioMode::Media)
+            | (TauActiveAudioMode::Navigation, TauActiveAudioMode::Navigation)
+            | (TauActiveAudioMode::Siri, TauActiveAudioMode::Siri)
+            | (TauActiveAudioMode::Call, TauActiveAudioMode::Call) => {}
+        }
+
+        self.current = target;
+        Some(TauStreamTransition {
+            from,
+            to: target,
+            frames_queued,
+            demand,
+        })
+    }
+}
+
+fn log_tau_stream_transition(tr: TauStreamTransition) {
+    gl_log!(
+        "VIP_TAU_AUDIO_STREAM: {:?} -> {:?} (frames={} connected={} call={} speech={} nav={})",
+        tr.from,
+        tr.to,
+        tr.frames_queued,
+        tr.demand.connected,
+        tr.demand.call_active,
+        tr.demand.speech_active,
+        tr.demand.nav_active
+    );
+}
+
 fn drain_persist_quiesce_reports(persist_rt: &PersistRuntime) {
     while let Some(rep) = persist_rt.poll_quiesce_report() {
         gl_log!(
@@ -1335,6 +1538,7 @@ fn run_daemon_vip_loop(
         VipFrameLogger::new(PathBuf::from(VIP_FRAME_LOG_PATH), VIP_FRAME_LOG_ROTATE_BYTES);
     let mut tau_status_poll_queued = false;
     let mut tau_route_gate = TauRouteGate::default();
+    let mut tau_stream_router = TauAudioStreamRouter::default();
     let mut vehicle_can_seen = false;
     let mut pending_tx_id_for_ack: Option<u16> = None;
     let mut bose_amp_logged = false;
@@ -1460,6 +1664,13 @@ fn run_daemon_vip_loop(
             while let Some(msg) = txq.pop_front() {
                 state.enqueue(msg);
             }
+        }
+        if let Some(tr) = tau_stream_router.sync(
+            &mut state,
+            tau_route_gate.routed,
+            CarPlayAudioDemand::decode_u8(args.carplay_audio_demand.load(Ordering::Acquire)),
+        ) {
+            log_tau_stream_transition(tr);
         }
 
         wdi.kick_if_due(&args.telemetry);
@@ -1631,6 +1842,13 @@ fn run_daemon_vip_loop(
                 &mut tau_route_gate,
             ) {
                 log_tau_route_outcome(outcome);
+            }
+            if let Some(tr) = tau_stream_router.sync(
+                &mut state,
+                tau_route_gate.routed,
+                CarPlayAudioDemand::decode_u8(args.carplay_audio_demand.load(Ordering::Acquire)),
+            ) {
+                log_tau_stream_transition(tr);
             }
 
             if let vip::RxFrame::Data(ref msg) = decoded {
@@ -1804,11 +2022,21 @@ fn run_daemon_vip_loop(
                             );
                         }
                     }
-                    CarEvent::Audio(AudioEvent::VolumeChanged { level, max, muted }) => {
+                    CarEvent::Audio(AudioEvent::VolumeChanged {
+                        level,
+                        max,
+                        muted,
+                        stream,
+                    }) => {
                         if let Ok(mut aq) = args.amp_volume_events.lock()
                             && aq.len() < 64
                         {
-                            aq.push_back((*level, *max, *muted));
+                            aq.push_back(ExternalAmpVolumeEvent {
+                                level: *level,
+                                max: *max,
+                                muted: *muted,
+                                stream: *stream,
+                            });
                         }
                     }
                     CarEvent::Vehicle(VehicleEvent::IlluminationChanged {
@@ -1974,6 +2202,13 @@ fn run_daemon_vip_loop(
             &mut tau_route_gate,
         ) {
             log_tau_route_outcome(outcome);
+        }
+        if let Some(tr) = tau_stream_router.sync(
+            &mut state,
+            tau_route_gate.routed,
+            CarPlayAudioDemand::decode_u8(args.carplay_audio_demand.load(Ordering::Acquire)),
+        ) {
+            log_tau_stream_transition(tr);
         }
 
         if state.acc_off_seen && args.prewake_bridge.is_holding_power() {
@@ -3306,5 +3541,284 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn carplay_audio_demand_bitmask_roundtrip_all_combinations() {
+        for bits in 0u8..16 {
+            let d = CarPlayAudioDemand::decode_u8(bits);
+            assert_eq!(d.encode_u8(), bits);
+            assert_eq!(d.connected, (bits & 1) != 0);
+            assert_eq!(d.call_active, (bits & 2) != 0);
+            assert_eq!(d.speech_active, (bits & 4) != 0);
+            assert_eq!(d.nav_active, (bits & 8) != 0);
+        }
+    }
+
+    #[test]
+    fn tau_audio_stream_router_gates_on_cmumedia_dedupes_and_handles_all_priority_transitions() {
+        let mut state = vip::VipLinkState::new();
+        let mut router = TauAudioStreamRouter::default();
+
+        let drain_msgs = |st: &mut vip::VipLinkState| -> Vec<(u16, Vec<u8>)> {
+            let mut out = Vec::new();
+            while st.tx_queue_len() > 0 {
+                let (tx, sent) = st.next_tx_frame();
+                assert!(sent);
+                let msg_id = u16::from_le_bytes([tx[0], tx[1]]);
+                let len = tx[2] as usize;
+                out.push((msg_id, tx[3..3 + len].to_vec()));
+                let _ = st.on_rx_frame(&vip::FRAME_IDLE, sent);
+                let (_, sd_ack) = st.next_tx_frame();
+                assert!(!sd_ack);
+                let _ = st.on_rx_frame(&vip::FRAME_ACK, sd_ack);
+            }
+            out
+        };
+
+        // 1. Strictly gated BEFORE TauRouteGate completes initial CMUMEDIA route!
+        let call_demand = CarPlayAudioDemand {
+            connected: true,
+            call_active: true,
+            speech_active: false,
+            nav_active: false,
+        };
+        assert!(router.sync(&mut state, false, call_demand).is_none());
+        assert_eq!(state.tx_queue_len(), 0);
+        assert_eq!(router.current, TauActiveAudioMode::Media);
+
+        // 2. Media -> Navigation (0x0187 [a0, 4d, 03, 01] DUCKING_OFF), strictly deduped.
+        let nav_only = CarPlayAudioDemand {
+            connected: true,
+            call_active: false,
+            speech_active: false,
+            nav_active: true,
+        };
+        let tr = router.sync(&mut state, true, nav_only).expect("Media->Nav");
+        assert_eq!(tr.from, TauActiveAudioMode::Media);
+        assert_eq!(tr.to, TauActiveAudioMode::Navigation);
+        assert_eq!(drain_msgs(&mut state), vec![(0x0187, vec![0xa0, 0x4d, 0x03, 0x01])]);
+        assert!(router.sync(&mut state, true, nav_only).is_none());
+        assert_eq!(state.tx_queue_len(), 0);
+
+        // 3. Navigation -> Siri (must emit NAVI OFF first, then RINGTONE_PROMPT ON!).
+        let nav_and_siri = CarPlayAudioDemand {
+            connected: true,
+            call_active: false,
+            speech_active: true,
+            nav_active: true,
+        };
+        let tr = router
+            .sync(&mut state, true, nav_and_siri)
+            .expect("Nav->Siri");
+        assert_eq!(tr.frames_queued, 2);
+        assert_eq!(
+            drain_msgs(&mut state),
+            vec![
+                (0x0187, vec![0xa0, 0x4d, 0x01, 0x01]),
+                (0x01b4, vec![0xa0, 0x68, 0x18, 0x10]),
+            ]
+        );
+        assert!(router.sync(&mut state, true, nav_and_siri).is_none());
+
+        // 4. Siri -> Call (Call > Siri priority; direct 0x01b4 BTHF on / RINGTONE_PROMPT off).
+        let all_active = CarPlayAudioDemand {
+            connected: true,
+            call_active: true,
+            speech_active: true,
+            nav_active: true,
+        };
+        let tr = router.sync(&mut state, true, all_active).expect("Siri->Call");
+        assert_eq!(tr.frames_queued, 1);
+        assert_eq!(
+            drain_msgs(&mut state),
+            vec![(0x01b4, vec![0xa0, 0x68, 0x13, 0x18])]
+        );
+
+        // 5. Call ends while Nav is still active (speech cleared too):
+        //    must return to CMUMEDIA (0x01b4 [a0, 68, 10, 13]) then re-arm NAVI ON!
+        let tr = router.sync(&mut state, true, nav_only).expect("Call->Nav");
+        assert_eq!(tr.frames_queued, 2);
+        assert_eq!(
+            drain_msgs(&mut state),
+            vec![
+                (0x01b4, vec![0xa0, 0x68, 0x10, 0x13]),
+                (0x0187, vec![0xa0, 0x4d, 0x03, 0x01]),
+            ]
+        );
+
+        // 6. Navigation -> Call directly (NAVI OFF first, then BTHF ON!).
+        let nav_and_call = CarPlayAudioDemand {
+            connected: true,
+            call_active: true,
+            speech_active: false,
+            nav_active: true,
+        };
+        let tr = router
+            .sync(&mut state, true, nav_and_call)
+            .expect("Nav->Call");
+        assert_eq!(tr.frames_queued, 2);
+        assert_eq!(
+            drain_msgs(&mut state),
+            vec![
+                (0x0187, vec![0xa0, 0x4d, 0x01, 0x01]),
+                (0x01b4, vec![0xa0, 0x68, 0x13, 0x10]),
+            ]
+        );
+
+        // 7. Call -> Siri (0x01b4 RINGTONE_PROMPT on / BTHF off), then Siri -> Nav (CMUMEDIA + NAVI ON).
+        let tr = router
+            .sync(&mut state, true, nav_and_siri)
+            .expect("Call->Siri");
+        assert_eq!(tr.frames_queued, 1);
+        assert_eq!(
+            drain_msgs(&mut state),
+            vec![(0x01b4, vec![0xa0, 0x68, 0x18, 0x13])]
+        );
+        let tr2 = router.sync(&mut state, true, nav_only).expect("Siri->Nav");
+        assert_eq!(tr2.frames_queued, 2);
+        assert_eq!(
+            drain_msgs(&mut state),
+            vec![
+                (0x01b4, vec![0xa0, 0x68, 0x10, 0x18]),
+                (0x0187, vec![0xa0, 0x4d, 0x03, 0x01]),
+            ]
+        );
+
+        // 8. Nav -> Media cleanly emits NAVI OFF.
+        let idle = CarPlayAudioDemand {
+            connected: true,
+            call_active: false,
+            speech_active: false,
+            nav_active: false,
+        };
+        let tr = router.sync(&mut state, true, idle).expect("Nav->Media");
+        assert_eq!(tr.frames_queued, 1);
+        assert_eq!(drain_msgs(&mut state), vec![(0x0187, vec![0xa0, 0x4d, 0x01, 0x01])]);
+
+        // 9. Media -> Siri -> Media and Media -> Call -> Media clean roundtrips.
+        let siri_only = CarPlayAudioDemand {
+            connected: true,
+            call_active: false,
+            speech_active: true,
+            nav_active: false,
+        };
+        assert!(router.sync(&mut state, true, siri_only).is_some());
+        assert_eq!(drain_msgs(&mut state), vec![(0x01b4, vec![0xa0, 0x68, 0x18, 0x10])]);
+        assert!(router.sync(&mut state, true, idle).is_some());
+        assert_eq!(drain_msgs(&mut state), vec![(0x01b4, vec![0xa0, 0x68, 0x10, 0x18])]);
+
+        assert!(router.sync(&mut state, true, call_demand).is_some());
+        assert_eq!(drain_msgs(&mut state), vec![(0x01b4, vec![0xa0, 0x68, 0x13, 0x10])]);
+        assert!(router.sync(&mut state, true, idle).is_some());
+        assert_eq!(drain_msgs(&mut state), vec![(0x01b4, vec![0xa0, 0x68, 0x10, 0x13])]);
+    }
+
+    #[test]
+    fn tau_audio_stream_router_disconnect_unwinds_cleanly_from_call_siri_and_nav() {
+        let drain_msgs = |st: &mut vip::VipLinkState| -> Vec<(u16, Vec<u8>)> {
+            let mut out = Vec::new();
+            while st.tx_queue_len() > 0 {
+                let (tx, sent) = st.next_tx_frame();
+                assert!(sent);
+                let msg_id = u16::from_le_bytes([tx[0], tx[1]]);
+                let len = tx[2] as usize;
+                out.push((msg_id, tx[3..3 + len].to_vec()));
+                let _ = st.on_rx_frame(&vip::FRAME_IDLE, sent);
+                let (_, sd_ack) = st.next_tx_frame();
+                assert!(!sd_ack);
+                let _ = st.on_rx_frame(&vip::FRAME_ACK, sd_ack);
+            }
+            out
+        };
+
+        // Case A: Disconnect mid-Call (even if stale flags remain true!) -> BTHF OFF to CMUMEDIA.
+        let mut st = vip::VipLinkState::new();
+        let mut router = TauAudioStreamRouter::default();
+        assert!(
+            router
+                .sync(
+                    &mut st,
+                    true,
+                    CarPlayAudioDemand {
+                        connected: true,
+                        call_active: true,
+                        speech_active: false,
+                        nav_active: true,
+                    }
+                )
+                .is_some()
+        );
+        let _ = drain_msgs(&mut st);
+        assert!(
+            router
+                .sync(
+                    &mut st,
+                    true,
+                    CarPlayAudioDemand {
+                        connected: false,
+                        call_active: true,
+                        speech_active: false,
+                        nav_active: true,
+                    }
+                )
+                .is_some()
+        );
+        assert_eq!(drain_msgs(&mut st), vec![(0x01b4, vec![0xa0, 0x68, 0x10, 0x13])]);
+        assert_eq!(router.current, TauActiveAudioMode::Media);
+        // Repeated disconnected ticks emit zero frames.
+        assert!(
+            router
+                .sync(&mut st, true, CarPlayAudioDemand::default())
+                .is_none()
+        );
+
+        // Case B: Disconnect mid-Siri -> RINGTONE_PROMPT OFF to CMUMEDIA.
+        assert!(
+            router
+                .sync(
+                    &mut st,
+                    true,
+                    CarPlayAudioDemand {
+                        connected: true,
+                        call_active: false,
+                        speech_active: true,
+                        nav_active: false,
+                    }
+                )
+                .is_some()
+        );
+        let _ = drain_msgs(&mut st);
+        assert!(
+            router
+                .sync(&mut st, true, CarPlayAudioDemand::default())
+                .is_some()
+        );
+        assert_eq!(drain_msgs(&mut st), vec![(0x01b4, vec![0xa0, 0x68, 0x10, 0x18])]);
+        assert_eq!(router.current, TauActiveAudioMode::Media);
+
+        // Case C: Disconnect mid-Nav -> NAVI OFF.
+        assert!(
+            router
+                .sync(
+                    &mut st,
+                    true,
+                    CarPlayAudioDemand {
+                        connected: true,
+                        call_active: false,
+                        speech_active: false,
+                        nav_active: true,
+                    }
+                )
+                .is_some()
+        );
+        let _ = drain_msgs(&mut st);
+        assert!(
+            router
+                .sync(&mut st, true, CarPlayAudioDemand::default())
+                .is_some()
+        );
+        assert_eq!(drain_msgs(&mut st), vec![(0x0187, vec![0xa0, 0x4d, 0x01, 0x01])]);
+        assert_eq!(router.current, TauActiveAudioMode::Media);
     }
 }

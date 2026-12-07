@@ -399,6 +399,7 @@ impl CarHal for SimHal {
                     level: self.volume,
                     max: 63,
                     muted: self.muted,
+                    stream: self.audio_focus.unwrap_or(AudioStream::Media),
                 }));
             }
             CarCommand::Audio(AudioCommand::SetMute { muted }) => {
@@ -407,6 +408,7 @@ impl CarHal for SimHal {
                     level: self.volume,
                     max: 63,
                     muted,
+                    stream: self.audio_focus.unwrap_or(AudioStream::Media),
                 }));
             }
             CarCommand::Audio(AudioCommand::RequestFocus { stream }) => {

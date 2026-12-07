@@ -162,10 +162,8 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     }
 
     /// Sync Kodo's Concept #7 Volume HUD & mute state from autonomous external TAU/Bose amplifier
-    /// feedback (`VIP RX 0x019b` / `0x01aa`) for the default `Media` stream.
-    ///
-    /// Delegates to [`Self::on_external_amp_volume_for_stream`] so Track 5's hardware `0x019b`
-    /// bit 5/6/7 stream decoding hooks up in a single line with zero stream-latching cosplay.
+    /// feedback (`VIP RX 0x019b` / `0x01aa`) for the default `Media` stream (test helper).
+    #[cfg(test)]
     pub fn on_external_amp_volume(
         &mut self,
         level: u8,

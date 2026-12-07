@@ -538,7 +538,12 @@ impl AudioEqParam {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioEvent {
-    VolumeChanged { level: u8, max: u8, muted: bool },
+    VolumeChanged {
+        level: u8,
+        max: u8,
+        muted: bool,
+        stream: AudioStream,
+    },
     EqParamChanged { param: AudioEqParam, value: i8 },
 }
 
