@@ -428,3 +428,76 @@ fn issue_55_tn_lvds_inhibited_settings_row_avoids_double_dimming() {
         assert!(active_rail > ra_rail + 0.12);
     }
 }
+
+#[test]
+fn drive3_reverse_renderer_fade_scrim_and_warmup_suppression() {
+    // 1. Warm-up grace (<= 1.5 s): pure obsidian + guides/badge, NO "Camera Signal Unavailable" banner!
+    let warmup_f = KodoFrameState {
+        rev_w: 1.0,
+        camera_signal_live: false,
+        camera_warming_up: true,
+        reverse_video_alpha: 0.0,
+        reverse_signal_unavailable: false,
+        ..KodoFrameState::default()
+    };
+    assert_eq!(
+        reverse_visual_mode(&warmup_f),
+        ReverseVisualMode::WarmingUpBlack
+    );
+
+    // 2. Locked but alpha == 0.0 (t = 0 ms frame before first fade step): still pure obsidian (no flash!)
+    let lock_t0 = KodoFrameState {
+        rev_w: 1.0,
+        camera_signal_live: true,
+        camera_warming_up: false,
+        reverse_video_alpha: 0.0,
+        reverse_signal_unavailable: false,
+        ..KodoFrameState::default()
+    };
+    assert_eq!(
+        reverse_visual_mode(&lock_t0),
+        ReverseVisualMode::WarmingUpBlack
+    );
+
+    // 3. Mid-fade (0.0 < alpha < 1.0): live video blended via (1 - alpha) obsidian veil
+    let mid_fade = KodoFrameState {
+        rev_w: 1.0,
+        camera_signal_live: true,
+        camera_warming_up: false,
+        reverse_video_alpha: 0.65,
+        reverse_signal_unavailable: false,
+        ..KodoFrameState::default()
+    };
+    assert_eq!(
+        reverse_visual_mode(&mid_fade),
+        ReverseVisualMode::LiveVideo { alpha: 0.65 }
+    );
+
+    // 4. Settled locked (alpha == 1.0): live video with zero extra veil
+    let settled = KodoFrameState {
+        rev_w: 1.0,
+        camera_signal_live: true,
+        camera_warming_up: false,
+        reverse_video_alpha: 1.0,
+        reverse_signal_unavailable: false,
+        ..KodoFrameState::default()
+    };
+    assert_eq!(
+        reverse_visual_mode(&settled),
+        ReverseVisualMode::LiveVideo { alpha: 1.0 }
+    );
+
+    // 5. Fail-safe unavailable (> 1.5 s timeout or capture absent): pure black + error banner, zero guides
+    let unavail = KodoFrameState {
+        rev_w: 1.0,
+        camera_signal_live: false,
+        camera_warming_up: false,
+        reverse_video_alpha: 0.0,
+        reverse_signal_unavailable: true,
+        ..KodoFrameState::default()
+    };
+    assert_eq!(
+        reverse_visual_mode(&unavail),
+        ReverseVisualMode::SignalUnavailable
+    );
+}

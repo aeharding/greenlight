@@ -153,6 +153,36 @@ struct MsdfProgram {
     u_feather_bot: GLint,
 }
 
+/// Visual rendering mode for the FMVSS 111 Reverse screen (Drive #3, zero new shaders).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum ReverseVisualMode {
+    /// Camera video is locked and fading in (`0.0 < alpha < 1.0`, draw `(1 - alpha)` obsidian veil)
+    /// or fully settled (`alpha >= 0.999`, zero extra veil draw call).
+    LiveVideo { alpha: f32 },
+    /// OEM camera is warming up (`<= 1.5 s`): pure `#000000` obsidian + `'R'` badge & silk guides,
+    /// suppressing the harsh `"Camera Signal Unavailable"` notice.
+    WarmingUpBlack,
+    /// Signal unavailable (`> 1.5 s` timeout or capture process absent/dead): pure `#000000` obsidian,
+    /// zero guides, calm `"Camera Signal Unavailable / Check surroundings directly"` notice.
+    SignalUnavailable,
+}
+
+#[inline]
+pub(super) fn reverse_visual_mode(f: &KodoFrameState) -> ReverseVisualMode {
+    if f.camera_signal_live {
+        let alpha = f.reverse_video_alpha.clamp(0.0, 1.0);
+        if alpha > 0.001 {
+            ReverseVisualMode::LiveVideo { alpha }
+        } else {
+            ReverseVisualMode::WarmingUpBlack
+        }
+    } else if f.reverse_signal_unavailable || !f.camera_warming_up {
+        ReverseVisualMode::SignalUnavailable
+    } else {
+        ReverseVisualMode::WarmingUpBlack
+    }
+}
+
 /// Returns `true` when the entire 800x480 frame is mathematically pure `#000000` obsidian
 /// (e.g. cold-boot Frame 0 with `arm_cold_boot_reveal()` or fully asleep) so we can clear
 /// directly with 0 GLSL shader compiles, 0 FBOs, and 0 draw calls (`#43`).
@@ -522,11 +552,16 @@ impl KodoRenderer {
         // ------------------------------------------------------------------
         // SAFETY FAST-PATH (FMVSS 111): Instant 0ms Reverse Camera Cut
         // Preempts CarPlay Standby, BT Pairing, and ALL Confirmation Overlays at 0 ms!
+        // Drive #3: Crisp 150 ms cubic ease-out fade-in from pure #000000 obsidian on lock
+        // (0 new shaders!) while suppressing "Camera Signal Unavailable" during <= 1.5 s warm-up.
         // ------------------------------------------------------------------
         if f.rev_w > 0.5 {
-            if f.camera_signal_live {
+            let rev_mode = reverse_visual_mode(f);
+            let live_video_drawn = matches!(rev_mode, ReverseVisualMode::LiveVideo { .. });
+            if live_video_drawn {
                 if f.vol_alpha > 0.015 {
-                    let (rev_src, rev_ext) = self.external_reverse_tex.unwrap_or((self.tex_reverse, false));
+                    let (rev_src, rev_ext) =
+                        self.external_reverse_tex.unwrap_or((self.tex_reverse, false));
                     self.run_kawase_pyramid(rev_src, rev_ext, self.tex_reverse, 1.0, 0.0);
                     // Reverse overwrote fbo_blur_b — force immediate CarPlay re-blur on exit!
                     self.blur_valid = false;
@@ -534,9 +569,9 @@ impl KodoRenderer {
                 }
                 self.draw_base_composite(f, target_fbo);
             } else {
-                // FMVSS 111 degraded no-signal path (P2-1): unconditionally clear target_fbo to
-                // pure #000000 black and skip draw_base_composite so a stale zero-copy external
-                // camera EGLImage can NEVER bleed behind "Camera Signal Unavailable"!
+                // Pure #000000 obsidian during <= 1.5 s warm-up OR degraded no-signal path (P2-1):
+                // unconditionally clear target_fbo and skip draw_base_composite so a stale zero-copy
+                // external camera EGLImage can NEVER bleed!
                 let gl = &self.gl;
                 unsafe {
                     (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
@@ -550,32 +585,55 @@ impl KodoRenderer {
             self.ribbons.clear();
             self.text.clear();
 
-            if f.camera_signal_live {
-                // Live ADV7180 video: dynamic curved silk guides (straight center when CAN steer absent)
-                if f.reverse_guides_on {
-                    let eff_steer = if f.has_live_steering { f.steer_deg } else { 0.0 };
-                    self.ribbons.push_reverse_silk_guides(eff_steer);
+            match rev_mode {
+                ReverseVisualMode::LiveVideo { alpha } => {
+                    // Crisp 150 ms ease-out fade-in using a single zero-shader obsidian veil
+                    // beneath the silk guides (0 extra geometry once settled at alpha >= 0.999!).
+                    if alpha < 0.999 {
+                        let veil_a = (1.0 - alpha).clamp(0.0, 1.0);
+                        self.ribbons.push_gradient_rect(
+                            0.0,
+                            0.0,
+                            SCREEN_W as f32,
+                            SCREEN_H as f32,
+                            [0.0, 0.0, 0.0, veil_a],
+                            [0.0, 0.0, 0.0, veil_a],
+                        );
+                    }
+                    if f.reverse_guides_on {
+                        let eff_steer = if f.has_live_steering { f.steer_deg } else { 0.0 };
+                        self.ribbons.push_reverse_silk_guides(eff_steer);
+                    }
                 }
-            } else {
-                // Degraded FMVSS 111 state: NO video lock -> pure black, ZERO guides, calm direct warning!
-                self.text.push_text(
-                    "Camera Signal Unavailable",
-                    400.0,
-                    224.0,
-                    FontWeight::Medium,
-                    28.0,
-                    TextAlign::Center,
-                    [1.0, 1.0, 1.0, 0.96],
-                );
-                self.text.push_text(
-                    "Check surroundings directly",
-                    400.0,
-                    264.0,
-                    FontWeight::Regular,
-                    20.0,
-                    TextAlign::Center,
-                    [0.796, 0.835, 0.882, 0.86],
-                );
+                ReverseVisualMode::WarmingUpBlack => {
+                    // OEM camera power-up (<= 1.5 s): pure #000000 obsidian + calm silk guides & 'R'
+                    // badge; suppress the harsh "Camera Signal Unavailable" banner while locking!
+                    if f.reverse_guides_on {
+                        let eff_steer = if f.has_live_steering { f.steer_deg } else { 0.0 };
+                        self.ribbons.push_reverse_silk_guides(eff_steer);
+                    }
+                }
+                ReverseVisualMode::SignalUnavailable => {
+                    // Degraded FMVSS 111 state: NO video lock -> pure black, ZERO guides, calm direct warning!
+                    self.text.push_text(
+                        "Camera Signal Unavailable",
+                        400.0,
+                        224.0,
+                        FontWeight::Medium,
+                        28.0,
+                        TextAlign::Center,
+                        [1.0, 1.0, 1.0, 0.96],
+                    );
+                    self.text.push_text(
+                        "Check surroundings directly",
+                        400.0,
+                        264.0,
+                        FontWeight::Regular,
+                        20.0,
+                        TextAlign::Center,
+                        [0.796, 0.835, 0.882, 0.86],
+                    );
+                }
             }
 
             // Minimal top-left gear readout: hide "· 0°" completely unless CAN steering is live (#29)
@@ -603,7 +661,7 @@ impl KodoRenderer {
             self.flush_text(&ORTHO_800X480, false);
 
             if f.vol_alpha > 0.015 {
-                self.draw_volume_layer(f, f.camera_signal_live);
+                self.draw_volume_layer(f, live_video_drawn);
             }
             return;
         }

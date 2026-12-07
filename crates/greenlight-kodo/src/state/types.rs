@@ -25,6 +25,18 @@ pub const UNINSTALL_HOLD_SECS: f32 = 2.0;
 pub const UNINSTALL_HOLD_DECAY_SECS: f32 = 0.18;
 /// Quiet first-boot removable-USB bottom notice copy (#55).
 pub const FIRST_BOOT_USB_NOTICE: &str = "Greenlight ready — you can remove the USB drive";
+/// Crisp cubic ease-out fade-in duration (`150 ms`) once backup camera signal locks (Drive #3).
+pub const REVERSE_FADE_IN_SECS: f32 = 0.150;
+/// Maximum warm-up grace window (`1.5 s`) suppressing "Camera Signal Unavailable" while ADV7182 locks.
+pub const REVERSE_WARMUP_TIMEOUT_SECS: f32 = 1.50;
+
+/// Cubic ease-out (`1 - (1 - t)^3`) opacity curve over [`REVERSE_FADE_IN_SECS`] (150 ms).
+#[inline]
+pub fn reverse_fade_ease_out(elapsed_s: f32) -> f32 {
+    let t = (elapsed_s / REVERSE_FADE_IN_SECS).clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    1.0 - inv * inv * inv
+}
 
 pub const MAP_ZOOM_MIN: f32 = 11.0;
 pub const MAP_ZOOM_MAX: f32 = 17.0;
@@ -516,6 +528,9 @@ pub enum KodoInput {
     SteeringAngleDeg(f32),
     /// Issue #29: Live ADV7180 backup camera video signal lock state (FMVSS 111 degraded UX).
     CameraSignalChanged(bool),
+    /// Drive #3: Hardware ADV7182 backup camera signal lock + warm-up state for crisp 150 ms fade-in
+    /// and clean warm-up error suppression (`<= 1.5 s` while OEM camera powers up).
+    ReverseCameraSignal { locked: bool, warming_up: bool },
     CarPlayConnected(bool),
     /// Issue #28: Live connected or active CarPlay iPhone name (never hardcoded `"iPhone 17"`).
     CarPlayDeviceName(StackStr<32>),
@@ -806,6 +821,12 @@ pub struct KodoFrameState {
     pub steer_deg: f32,
     pub has_live_steering: bool,
     pub camera_signal_live: bool,
+    /// True while on Reverse and awaiting ADV7182 signal lock within [`REVERSE_WARMUP_TIMEOUT_SECS`].
+    pub camera_warming_up: bool,
+    /// Crisp 150 ms cubic ease-out (`1 - (1 - t)^3`) opacity (`0.0..=1.0`) for locked Reverse video.
+    pub reverse_video_alpha: f32,
+    /// True when Reverse should display the FMVSS 111 `"Camera Signal Unavailable"` notice.
+    pub reverse_signal_unavailable: bool,
     pub reverse_guides_on: bool,
 
     pub cam_z: f32,
@@ -940,6 +961,9 @@ impl Default for KodoFrameState {
             steer_deg: -14.0,
             has_live_steering: true,
             camera_signal_live: true,
+            camera_warming_up: false,
+            reverse_video_alpha: 0.0,
+            reverse_signal_unavailable: false,
             reverse_guides_on: true,
             cam_z: 1.0,
             cam_vel: 0.0,

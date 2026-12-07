@@ -135,6 +135,9 @@ pub struct KodoEngine {
     pub(crate) steer_deg: f32,
     pub(crate) has_live_steering: bool,
     pub(crate) camera_signal_live: bool,
+    pub(crate) camera_warming_up: bool,
+    pub(crate) reverse_warmup_elapsed_s: f32,
+    pub(crate) reverse_fade_elapsed_s: f32,
     pub(crate) ripple_energy: f32,
     pub(crate) cp_wave: f32,
 
@@ -261,6 +264,9 @@ impl KodoEngine {
             steer_deg: -14.0,
             has_live_steering: true,
             camera_signal_live: true,
+            camera_warming_up: false,
+            reverse_warmup_elapsed_s: 0.0,
+            reverse_fade_elapsed_s: 0.0,
             ripple_energy: 0.0,
             cp_wave: 2.0,
             active_audio_stream: AudioStream::Music,
@@ -931,7 +937,10 @@ impl KodoEngine {
                 }
             }
             KodoInput::CameraSignalChanged(live) => {
-                self.camera_signal_live = live;
+                self.set_reverse_camera_signal(live, false);
+            }
+            KodoInput::ReverseCameraSignal { locked, warming_up } => {
+                self.set_reverse_camera_signal(locked, warming_up);
             }
             KodoInput::CarPlayConnected(connected) => self.handle_carplay_connected(connected),
             KodoInput::CarPlayDeviceName(name) => {
@@ -1189,6 +1198,20 @@ impl KodoEngine {
             if self.status_notice_timer == 0.0 {
                 self.status_notice.clear();
             }
+        }
+
+        // Drive #3: Backup camera warm-up grace (<= 1.5 s) & crisp 150 ms cubic ease-out fade-in
+        if self.screen == Screen::Reverse {
+            if self.camera_signal_live {
+                self.reverse_fade_elapsed_s =
+                    (self.reverse_fade_elapsed_s + dt).min(REVERSE_FADE_IN_SECS);
+            } else if self.camera_warming_up {
+                self.reverse_warmup_elapsed_s =
+                    (self.reverse_warmup_elapsed_s + dt).min(REVERSE_WARMUP_TIMEOUT_SECS + 1.0);
+            }
+        } else {
+            self.reverse_warmup_elapsed_s = 0.0;
+            self.reverse_fade_elapsed_s = 0.0;
         }
 
         // 2.0 s continuous Hold-to-Uninstall timer & ~180 ms early-release decay (#55)
@@ -1728,6 +1751,27 @@ impl KodoEngine {
         }
     }
 
+    fn set_reverse_camera_signal(&mut self, locked: bool, warming_up: bool) {
+        let prev_live = self.camera_signal_live;
+        self.camera_signal_live = locked;
+        self.camera_warming_up = !locked && warming_up;
+        if locked {
+            self.reverse_warmup_elapsed_s = 0.0;
+            // Only start fade from 0.0 on fresh lock transition (never reset on repeated 60 Hz polls).
+            if !prev_live {
+                self.reverse_fade_elapsed_s = 0.0;
+            }
+        } else {
+            // Signal lost or warming up: immediately zero fade so zero stale video can linger.
+            self.reverse_fade_elapsed_s = 0.0;
+            // Only reset warm-up grace on fresh transition out of lock or when warming clears
+            // (never reset on repeated 60 Hz warm-up polls so the 1.5 s fail-safe always fires!).
+            if prev_live || !warming_up {
+                self.reverse_warmup_elapsed_s = 0.0;
+            }
+        }
+    }
+
     fn enter_reverse(&mut self, hardware: bool) {
         self.cold_boot_reveal_armed = false;
         if hardware {
@@ -1753,6 +1797,9 @@ impl KodoEngine {
         }
         if self.screen != Screen::Reverse {
             self.prev_screen = self.screen;
+            // Fresh Reverse entry always starts warm-up & 150 ms fade-in cleanly from 0.0.
+            self.reverse_warmup_elapsed_s = 0.0;
+            self.reverse_fade_elapsed_s = 0.0;
         }
         self.screen = Screen::Reverse;
         self.drag = None;
@@ -1767,6 +1814,8 @@ impl KodoEngine {
     pub(crate) fn exit_reverse_to(&mut self, target: Screen) {
         self.screen = target;
         self.springs.rev_w.snap(0.0);
+        self.reverse_warmup_elapsed_s = 0.0;
+        self.reverse_fade_elapsed_s = 0.0;
     }
 
     fn handle_carplay_connected(&mut self, connected: bool) {

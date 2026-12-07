@@ -6,8 +6,9 @@ use super::data::{compute_map_scale_bar, HOME_ITEMS};
 use super::glyph::morph_glyph_into;
 use super::pose::ComputedPoses;
 use super::{
-    AudioStream, KodoEngine, LifecycleOpState, MapFrameState, MapOrientation, Screen, MAP_ZOOM_MAX,
-    MAP_ZOOM_MIN, SET_ROW_PITCH, SET_VISIBLE_ROWS, UNINSTALL_HOLD_SECS,
+    reverse_fade_ease_out, AudioStream, KodoEngine, LifecycleOpState, MapFrameState,
+    MapOrientation, Screen, MAP_ZOOM_MAX, MAP_ZOOM_MIN, REVERSE_WARMUP_TIMEOUT_SECS,
+    SET_ROW_PITCH, SET_VISIBLE_ROWS, UNINSTALL_HOLD_SECS,
 };
 
 impl KodoEngine {
@@ -62,7 +63,19 @@ impl KodoEngine {
         self.frame.effective_day_mode = self.effective_day_mode();
         self.frame.reverse_guides_on = self.reverse_guides_enabled();
         self.frame.has_live_steering = self.has_live_steering;
+        let warmup_active = is_rev
+            && !self.camera_signal_live
+            && self.camera_warming_up
+            && self.reverse_warmup_elapsed_s <= REVERSE_WARMUP_TIMEOUT_SECS;
         self.frame.camera_signal_live = self.camera_signal_live;
+        self.frame.camera_warming_up = warmup_active;
+        self.frame.reverse_video_alpha = if is_rev && self.camera_signal_live {
+            reverse_fade_ease_out(self.reverse_fade_elapsed_s)
+        } else {
+            0.0
+        };
+        self.frame.reverse_signal_unavailable =
+            is_rev && !self.camera_signal_live && !warmup_active;
         self.frame.is_24h = self.is_24h_enabled();
         self.frame.ripple = self.ripple_energy;
         self.frame.cp_wave = self.cp_wave;

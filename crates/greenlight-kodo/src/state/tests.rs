@@ -3376,3 +3376,220 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
         .drain_actions()
         .any(|a| a == KodoAction::DismissLifecycleFailure));
 }
+
+#[test]
+fn drive3_reverse_camera_warmup_suppresses_error_and_fades_in_150ms() {
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    // (a) Shift into Reverse while ADV7182 is warming up (IN_LOCK == 0):
+    //     instant 0 ms cut to Screen::Reverse on pure #000000 obsidian with error banner SUPPRESSED!
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: false,
+            warming_up: true,
+        },
+        t,
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().rev_w, 1.0, "FMVSS 111: Reverse screen cut must remain 0 ms");
+    assert!(!eng.frame().camera_signal_live);
+    assert!(eng.frame().camera_warming_up);
+    assert!(
+        !eng.frame().reverse_signal_unavailable,
+        "must suppress 'Camera Signal Unavailable' during <= 1.5 s OEM camera warm-up"
+    );
+    assert_eq!(eng.frame().reverse_video_alpha, 0.0);
+
+    // Hold warm-up across ~350 ms OEM camera power-up with repeated 60 Hz polling inputs
+    for _ in 0..21 {
+        t += 1.0 / 60.0;
+        eng.handle_input(
+            KodoInput::ReverseCameraSignal {
+                locked: false,
+                warming_up: true,
+            },
+            t,
+        );
+        eng.step(1.0 / 60.0, t);
+        assert!(eng.frame().camera_warming_up);
+        assert!(!eng.frame().reverse_signal_unavailable);
+        assert_eq!(eng.frame().reverse_video_alpha, 0.0);
+    }
+
+    // (b) ADV7182 locks (IN_LOCK == 1): smoothly ramp reverse_video_alpha 0.0 -> 1.0 over 150 ms
+    //     using cubic ease-out 1 - (1 - t)^3 (zero harsh pop, unaffected by 60 Hz repeated ticks!).
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        t,
+    );
+    assert!(eng.frame().camera_signal_live);
+    assert!(!eng.frame().camera_warming_up);
+    assert!(!eng.frame().reverse_signal_unavailable);
+    assert_eq!(
+        eng.frame().reverse_video_alpha,
+        0.0,
+        "first instant of lock starts fade cleanly at 0.0 (no harsh pop)"
+    );
+
+    let mut prev_alpha = 0.0f32;
+    let mut mid_alpha = 0.0f32;
+    for i in 1..=9 {
+        t += 1.0 / 60.0;
+        eng.handle_input(
+            KodoInput::ReverseCameraSignal {
+                locked: true,
+                warming_up: false,
+            },
+            t,
+        );
+        eng.step(1.0 / 60.0, t);
+        let a = eng.frame().reverse_video_alpha;
+        assert!(
+            a > prev_alpha,
+            "fade-in alpha must be strictly increasing at step {i}: prev={prev_alpha}, cur={a}"
+        );
+        if i == 3 {
+            // 50 ms / 150 ms -> t = 1/3 -> 1 - (2/3)^3 = 19/27 ~= 0.7037
+            mid_alpha = a;
+        }
+        prev_alpha = a;
+    }
+    assert!(
+        (mid_alpha - (1.0 - (2.0_f32 / 3.0).powi(3))).abs() < 0.03,
+        "50 ms cubic ease-out should be ~0.704, got {mid_alpha}"
+    );
+    assert!(
+        (eng.frame().reverse_video_alpha - 1.0).abs() < 1e-4,
+        "alpha must reach 1.0 at 150 ms, got {}",
+        eng.frame().reverse_video_alpha
+    );
+}
+
+#[test]
+fn drive3_reverse_camera_warmup_timeout_and_dead_capture_fail_safe() {
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    // (c) Warm-up that never locks (> 1.5 s) MUST trip FMVSS 111 fail-safe even under 60 Hz polls!
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: false,
+            warming_up: true,
+        },
+        t,
+    );
+    // At 1.45 s (87 frames): still within 1.5 s grace window
+    for _ in 0..87 {
+        t += 1.0 / 60.0;
+        eng.handle_input(
+            KodoInput::ReverseCameraSignal {
+                locked: false,
+                warming_up: true,
+            },
+            t,
+        );
+        eng.step(1.0 / 60.0, t);
+    }
+    assert!(eng.frame().camera_warming_up);
+    assert!(!eng.frame().reverse_signal_unavailable);
+
+    // Cross 1.50 s -> fail-safe triggers "Camera Signal Unavailable"!
+    for _ in 0..5 {
+        t += 1.0 / 60.0;
+        eng.handle_input(
+            KodoInput::ReverseCameraSignal {
+                locked: false,
+                warming_up: true,
+            },
+            t,
+        );
+        eng.step(1.0 / 60.0, t);
+    }
+    assert!(!eng.frame().camera_warming_up);
+    assert!(
+        eng.frame().reverse_signal_unavailable,
+        "unlocked warm-up > 1.5 s must fall back to 'Camera Signal Unavailable'"
+    );
+    assert_eq!(eng.frame().reverse_video_alpha, 0.0);
+
+    // Dead / absent capture process (warming_up=false, locked=false) triggers error immediately at t=0!
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.02);
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: false,
+            warming_up: false,
+        },
+        t + 0.04,
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.06);
+    assert!(!eng.frame().camera_warming_up);
+    assert!(
+        eng.frame().reverse_signal_unavailable,
+        "dead/absent capture process must immediately show 'Camera Signal Unavailable'"
+    );
+    assert_eq!(eng.frame().reverse_video_alpha, 0.0);
+
+    // Mid-Reverse signal drop (locked -> dead) immediately blacks out & shows unavailable!
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        t + 0.08,
+    );
+    t = step_frames(&mut eng, 12, 1.0 / 60.0, t + 0.08);
+    assert!((eng.frame().reverse_video_alpha - 1.0).abs() < 1e-4);
+    eng.handle_input(KodoInput::CameraSignalChanged(false), t + 0.02);
+    assert_eq!(eng.frame().reverse_video_alpha, 0.0);
+    assert!(eng.frame().reverse_signal_unavailable);
+}
+
+#[test]
+fn drive3_reverse_camera_legacy_bench_fade_and_exit_reset() {
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    // (d) Legacy bench mode: CameraSignalChanged(true) before Reverse still gets crisp 150 ms fade-in!
+    eng.handle_input(KodoInput::CameraSignalChanged(true), t);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().rev_w, 1.0);
+    assert!(eng.frame().camera_signal_live);
+    assert!(!eng.frame().reverse_signal_unavailable);
+    assert_eq!(eng.frame().reverse_video_alpha, 0.0);
+
+    // Step 4 frames (66.7 ms): mid-fade; duplicate ReverseChanged { engaged: true } MUST NOT reset fade!
+    t = step_frames(&mut eng, 4, 1.0 / 60.0, t);
+    let mid = eng.frame().reverse_video_alpha;
+    assert!(mid > 0.5 && mid < 0.95, "expected mid-fade alpha, got {mid}");
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert!(
+        (eng.frame().reverse_video_alpha - mid).abs() < 1e-5,
+        "duplicate ReverseChanged(true) must not reset active fade"
+    );
+
+    // Finish fade to 1.0
+    t = step_frames(&mut eng, 6, 1.0 / 60.0, t);
+    assert!((eng.frame().reverse_video_alpha - 1.0).abs() < 1e-4);
+
+    // (e) Exit Reverse resets fade cleanly -> next Reverse shift fades in freshly from 0.0!
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.02);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().reverse_video_alpha, 0.0);
+
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.04);
+    assert_eq!(
+        eng.frame().reverse_video_alpha,
+        0.0,
+        "second Reverse entry must reset fade cleanly back to 0.0"
+    );
+    t = step_frames(&mut eng, 9, 1.0 / 60.0, t + 0.04);
+    assert!((eng.frame().reverse_video_alpha - 1.0).abs() < 1e-4);
+    let _ = t;
+}
