@@ -154,6 +154,20 @@
 
 ---
 
+### 1.20 Linux `7.3.7` → Stock `3.0.35` `kexec-stock` USB Host1 (`hub 2-0`) Shutdown Trap (`PORTSC1.PHCD=1` + `PLL_USB2` Off + `USBPHY_IP[18]`, `#46` / `#53`)
+- **Symptom:** After `greenlight-boot kexec-stock` booted unmodified Stock `3.0.35` with `IPU1/2` reset, `GPC_IMR1..4=0` (WAIT mode ON), and `CSI0_DAT11=ALT3` (full 7″ Mazda Connect LVDS carousel), `usb 1-1` (OTG) came up cleanly, **but `hub 2-0` (`fsl-ehci.1` → SMSC `0424:2640` hub → `0424:4040` SD reader + USB Ethernet) failed to enumerate** (`USBDTC` logged `NormHMon DTC 16`).
+- **Root Cause Proven via Live Register Diff (`ci_hdrc` shutdown):**
+  1. During mainline Linux `7.3.7` `device_shutdown()`, `ci_hdrc` sets `PORTSC1.PHCD=1` (`BIT(23) = 0x00800000`) on both OTG (`0x02184184`) and Host1 (`0x02184384`) and powers down `ANATOP PLL_USB2` (`0x020c8020 = 0x00000040`, `POWER=0 / ENABLE=0 / LOCK=0`).
+  2. On i.MX6Q ChipIdea, `USBCMD.RST=1` does **not** clear `PORTSC1.PHCD`, and Stock `3.0.35` `usbh1_init()` (`0x80063858`) never touches `PORTSC1_H1`. While `PHCD=1` or `PLL_USB2` is unlocked, `USBPHY2` has no `480 MHz` clock so both `USBPHY2_CTRL.SFTRST=1` and Stock `usbh1_init()` PHY writes are silently dropped (`PWD=0x001E1C00 / CLKGATE=1 / LOCK=0` permanently).
+  3. Mainline `phy-mxs-usb.c:351` also sets `BM_USBPHY_IP_FIX` bit 18 (`0x00040000`) in `USBPHY1/2_IP` (`0x020c9090` / `0x020ca090`, outside the `SFTRST` reset domain) and `usbmisc_imx` sets `USBNC` bit 1 (`NON_BURST_SETTING = 0x1282` vs Stock `0x1280`).
+- **Working Fix (`81ee994`, MMU-off `board/mazda-gen1/kexec/kexec_stock_shim.S`):**
+  1. Drop USB 5 V VBUS (`GPIO3_IO31=0`, `GPIO4_IO15=0`) so downstream hubs/dongles cold power-cycle across decompression.
+  2. Clear `PORTSC1.PHCD` (`BIT(23)`) on OTG (`+0x184`) and H1 (`+0x384`), write `0x00003040` (`ENABLE|POWER|EN_USB_CLKS, BYPASS=0`) to `PLL_USB1` (`0x020c8010`) and `PLL_USB2` (`0x020c8020`), and bounded-poll `LOCK` (`BIT(31)`) on both PLLs (`0x80003040`).
+  3. Restore `USBNC_OTG/UH1_CTRL = 0x00001280`, clear `USBPHY1/2` `CLKGATE=0` (`+0x38`) and stale `USBPHY1/2_IP` bit 18 (`+0x98`), then assert `SFTRST=1` (`+0x34`).
+- **Live Silicon Proof (`81ee994` & Phase 2A Direct-IBC Escape-Hatch Drill):** Unmodified Stock `3.0.35` boots with full WAIT mode ON, 7″ LVDS Mazda Connect Home carousel (`1.12 s`), `SM alive!` (`7.89 s`), **both** USB buses (`0424:2640` → `0424:4040` SD + USB Ethernet SSH `:36000`), and live `option-a2-ffx00 inspect` (`RC=0` under Stock default `ulimit -s=128`).
+
+---
+
 ## 2. Phase 1 (`867cc58`) vs Phase 1.5 (`92099e9`) Verified Cold-Boot Benchmarks
 
 Measured across 3 consecutive `0.000 A` cold power cycles on real silicon (`12.02 V / 2.0 A`, zero internal flash writes):

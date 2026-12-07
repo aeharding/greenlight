@@ -11,6 +11,7 @@
 
 pub mod bt_mgmt;
 pub mod engine;
+pub mod flash_helper;
 pub mod kexec_stock;
 pub mod manifest;
 pub mod pack;
@@ -36,18 +37,25 @@ pub use bt_mgmt::{
     wait_for_controller,
 };
 pub use engine::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
+pub use flash_helper::{
+    DEFAULT_EMBEDDED_STOCK_PATH, DEFAULT_OPTION_A2_BIN_PATH, DEFAULT_UPDATE_CMDLINE,
+    FLASH_HELPER_DATA_DIR, FLASH_HELPER_INIT_PATH, FlashHelperAction, FlashHelperBuildInputs,
+    FlashHelperBuildResult, MAX_OPTION_A2_BIN_BYTES, MAX_UPDATE_INITRAMFS_BYTES,
+    MAX_UPDATE_KERNEL_BYTES, build_flash_helper_initrd, patch_cmdline_for_flash_helper,
+    validate_factory_sector0_for_helper,
+};
 pub use kexec_stock::{
     ARM_SHIM_BYTES, ATAG_CMDLINE, ATAG_CORE, ATAG_INITRD2, ATAG_MEM, ATAG_NONE, ATAG_RAMDISK,
-    ATAG_REVISION, ATAGS_PAGE_OFFSET, DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE,
-    DEFAULT_STOCK_MEM_SIZE_BYTES, ExtractedToobStock, KEXEC_ARCH_ARM, KEXEC_PAGE_SIZE,
-    KexecSegmentSpec, KexecStockError, KexecStockPlan, KexecTransport, LINUX_REBOOT_CMD_KEXEC,
-    LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, MAX_STOCK_CMDLINE_BYTES, MAX_STOCK_INITRD_BYTES,
-    MAX_STOCK_ZIMAGE_SOLO, MAX_STOCK_ZIMAGE_WITH_INITRD, MAX_TOOB_IMAGE_BYTES, MockKexecTransport,
-    PHYS_ATAGS_ADDR, PHYS_ATAGS_PAGE, PHYS_DRAM_BASE, PHYS_SHIM_PAGE, PHYS_STOCK_INITRD,
-    PHYS_STOCK_ZIMAGE, StockKexecInputs, align_up_page, build_arm_kexec_shim,
-    build_ibc_atags_page, execute_stock_kexec, extract_stock_from_toob_bytes,
-    extract_stock_from_toob_image, native_kexec_transport, plan_stock_kexec, read_regular_bounded,
-    validate_kexec_segments,
+    ATAG_REVISION, ATAGS_PAGE_OFFSET, DEFAULT_EMMC_USER_DEV, DEFAULT_STOCK_ATAG_REVISION,
+    DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES, ExtractedToobStock, KEXEC_ARCH_ARM,
+    KEXEC_PAGE_SIZE, KexecSegmentSpec, KexecStockError, KexecStockPlan, KexecTransport,
+    LINUX_REBOOT_CMD_KEXEC, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, MAX_STOCK_CMDLINE_BYTES,
+    MAX_STOCK_INITRD_BYTES, MAX_STOCK_ZIMAGE_SOLO, MAX_STOCK_ZIMAGE_WITH_INITRD,
+    MAX_TOOB_IMAGE_BYTES, MockKexecTransport, PHYS_ATAGS_ADDR, PHYS_ATAGS_PAGE, PHYS_DRAM_BASE,
+    PHYS_SHIM_PAGE, PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE, StockKexecInputs, align_up_page,
+    build_arm_kexec_shim, build_ibc_atags_page, execute_stock_kexec,
+    extract_stock_from_toob_bytes, extract_stock_from_toob_image, native_kexec_transport,
+    plan_stock_kexec, read_regular_bounded, switch_emmc_to_user_area, validate_kexec_segments,
 };
 pub use manifest::{
     BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, MANIFEST_SCHEMA_V1,

@@ -27,12 +27,13 @@
  * Sequence (every poll loop strictly bounded; every gated block ungated in CCM before access):
  *   1. Disable external HW watchdog (`GPIO3_IO23 = 1`, matches IBC 0x913708) and drop USB 5V
  *      VBUS (`GPIO3_IO31 = 0`, `GPIO4_IO15 = 0`) so downstream hubs/dongles power-cycle cleanly.
- *   2. Ungate CCM_CCGR1/3/5/6 clocks for USB, SDMA, IPU1/2, UART1/2 before touching MMIO.
+ *   2. Ungate CCM_CCGR1/3/5/6 clocks for USB, uSDHC3 (eMMC), SDMA, IPU1/2, UART1/2 before MMIO.
  *   3. Clear PORTSC1.PHCD (bit 23) on OTG (+0x184) & H1 (+0x384), lock PLL_USB1/2 (0x020c8010/20
  *      = 0x3040 -> LOCK=1), quiesce USB OTG (+0x140) & H1 (+0x340) (RS=0 -> RST=1), restore
  *      USBNC_OTG/UH1_CTRL (+0x800/+0x804 = 0x1280), clear USBPHY1/2 CLKGATE + IP bit 18
  *      (0x020c9098/020ca098), and soft-reset USBPHY1/2 (SFTRST=1) to cold IBC state (0xC0200000).
- *   4. Quiesce SDMA (0x020ec000) channels & assert SDMA soft reset.
+ *   4. Quiesce SDMA (0x020ec000) channels & assert SDMA soft reset; quiesce & soft-reset uSDHC3
+ *      (0x02198000, RSTA bit 24 + IRQ mask/W1C) so Stock cleanly mounts /tmp/mnt/data_persist.
  *   5. Reset IPU1 & IPU2 via SRC_SCR (SW_IPU1_RST | SW_IPU2_RST = 0x1008).
  *   6. If VDDPU (ANATOP_REG_CORE[13:9]) != 0, ungate GPU/VPU clocks and assert SRC_SCR
  *      SW_GPU_RST | SW_VPU_RST | SW_OPEN_VG_RST (0x16) while leaving VDDPU ON (matches Stock!).
@@ -92,9 +93,9 @@ kexec_stock_shim_start:
 	orr	r3, r3, #0x000000c0
 	orr	r3, r3, #0x0f000000
 	str	r3, [r4, #0x7c]
-	/* CCM_CCGR6 (+0x80): usboh3 (bits 1:0 = 0x3) */
+	/* CCM_CCGR6 (+0x80): usboh3 (bits 1:0 = 0x03) | usdhc3 (bits 7:6 = 0xc0) */
 	ldr	r3, [r4, #0x80]
-	orr	r3, r3, #0x00000003
+	orr	r3, r3, #0x000000c3
 	str	r3, [r4, #0x80]
 	dsb
 	isb
@@ -185,6 +186,29 @@ kexec_stock_shim_start:
 	subs	r2, r2, #1
 	bne	4b
 5:
+	/* ── 4b. Quiesce & soft-reset uSDHC3 (0x02198000, internal eMMC) for Stock data_persist ── */
+	ldr	r5, =0x02198000		/* uSDHC3 base (ESDHC_SYSTEM_CONTROL +0x2c, INT +0x30..38) */
+	mov	r3, #0
+	str	r3, [r5, #0x34]		/* INT_STATUS_EN = 0 */
+	str	r3, [r5, #0x38]		/* INT_SIGNAL_EN = 0 */
+	mvn	r3, #0
+	str	r3, [r5, #0x30]		/* INT_STATUS W1C */
+	ldr	r3, [r5, #0x2c]		/* ESDHC_SYSTEM_CONTROL */
+	orr	r3, r3, #(1 << 24)	/* RSTA (SDHCI_RESET_ALL) */
+	str	r3, [r5, #0x2c]
+	dsb
+	ldr	r2, =100000
+19:	ldr	r3, [r5, #0x2c]
+	tst	r3, #(1 << 24)
+	beq	20f
+	subs	r2, r2, #1
+	bne	19b
+20:	mov	r3, #0
+	str	r3, [r5, #0x34]		/* INT_STATUS_EN = 0 */
+	str	r3, [r5, #0x38]		/* INT_SIGNAL_EN = 0 */
+	mvn	r3, #0
+	str	r3, [r5, #0x30]		/* INT_STATUS W1C */
+	dsb
 
 	/* ── 5. Reset IPU1 & IPU2 via SRC_SCR (eliminates Stock ipu_probe IRQ 38 panic!) ── */
 	ldr	r5, =0x020d8000		/* SRC_SCR */

@@ -1,5 +1,5 @@
-//! Pure-Rust Linux ARMv7 `SYS_kexec_load` + 1036-byte hardware-quiesce & register-fixup shim
-//! for **Linux 7 -> Stock 3.0.35** 1-command software undo (Phase 2 Gate 2A, #46).
+//! Pure-Rust Linux ARMv7 `SYS_kexec_load` + 1128-byte hardware-quiesce & register-fixup shim
+//! for **Linux 7 -> Stock 3.0.35** 1-command software undo (Phase 2 Gate 2A/2B, #46/#53).
 //!
 //! Why the MMU-off ARMv7 shim (`board/mazda-gen1/kexec/kexec_stock_shim.S`) is required:
 //! 1. **Hardware quiesce (proven in live Test C):** Linux 7.3.7 `imx-drm`/`ipu-v3` has no
@@ -9,15 +9,19 @@
 //!    IRQs in `GPC_IMR1..4` (`0x020dc008..0x020dc014`, starving Stock WFI WAIT-mode wakeups in
 //!    `ffxblk.ko`/`v4lcapture`), leaves `GPIO5_IO20=1`, `UART1` active, `CSI0_DAT11` parked at
 //!    `ALT5` (RX-guard), USB 5V VBUS HOT (`GPIO3_IO31=1`, `GPIO4_IO15=1`), `PORTSC1.PHCD=1` +
-//!    `PLL_USB2` powered down during `ci_hdrc` shutdown, and `USBPHY1/2` + `USBNC` with stale
-//!    IRQ/IP/burst bits. The MMU-off shim disables external HW WDI (`GPIO3_IO23=1`), drops USB
-//!    5V VBUS (`GPIO3_IO31=0`, `GPIO4_IO15=0`), ungates CCM clocks, clears `PORTSC1.PHCD=0`,
-//!    locks `PLL_USB1/2` (`0x3040` -> `LOCK=1`), quiesces USB OTG/H1 + restores `USBNC`
-//!    (`0x1280`) + clears `USBPHY1/2` `CLKGATE`/IP bit 18 + soft-resets `USBPHY1/2`, quiesces
-//!    SDMA, resets IPU1/IPU2 (+ GPU/VPU if VDDPU is on, keeping VDDPU ON!), restores cold-IBC
-//!    LVDS state (`GPIO5_IO20=0`, masks `UART1`, restores `CSI0_DAT11=ALT3` + daisy-chain),
-//!    clears all GIC Distributor/CPU pending IRQs, unmasks `GPC_IMR1..4 = 0`, and drains/masks
-//!    UART2 (`[KS]\r\n`).
+//!    `PLL_USB2` powered down during `ci_hdrc` shutdown, `USBPHY1/2` + `USBNC` with stale
+//!    IRQ/IP/burst bits, and (in Phase 2B Fast-Boot) `usdhc3` eMMC potentially parked on
+//!    `EXT_CSD[179] PARTITION_ACCESS=2` (`mmcblk0boot1`). Before `reboot(KEXEC)`, userspace
+//!    executes a cache-dropped 1-sector RO read on `/dev/mmcblk0` to switch `PARTITION_ACCESS`
+//!    back to `0` (user area), and the MMU-off shim disables external HW WDI (`GPIO3_IO23=1`),
+//!    drops USB 5V VBUS (`GPIO3_IO31=0`, `GPIO4_IO15=0`), ungates CCM clocks, clears
+//!    `PORTSC1.PHCD=0`, locks `PLL_USB1/2` (`0x3040` -> `LOCK=1`), quiesces USB OTG/H1 +
+//!    restores `USBNC` (`0x1280`) + clears `USBPHY1/2` `CLKGATE`/IP bit 18 + soft-resets
+//!    `USBPHY1/2`, quiesces SDMA, soft-resets `uSDHC3` (`0x02198000`), resets IPU1/IPU2
+//!    (+ GPU/VPU if VDDPU is on, keeping VDDPU ON!), restores cold-IBC LVDS state
+//!    (`GPIO5_IO20=0`, masks `UART1`, restores `CSI0_DAT11=ALT3` + daisy-chain), clears all
+//!    GIC Distributor/CPU pending IRQs, unmasks `GPC_IMR1..4 = 0`, and drains/masks UART2
+//!    (`[KS]\r\n`).
 //! 2. **DT-to-ATAGS register fixup (`arch/arm/kernel/machine_kexec.c:164`):** On a DT-booted
 //!    Linux 7 kernel, `machine_arch_type == 0xffffffff`, whereas Stock 3.0.35 requires
 //!    `r0 = 0`, `r1 = 0x00000efd` (`3837`, `MACH_TYPE_MX6Q_ARM2`), and `r2 = 0x10000100`.
@@ -26,7 +30,7 @@
 //!
 //! Therefore `kexec-stock` stages up to 4 page-aligned, non-overlapping segments:
 //! 1. `0x10000000` (4 KiB): zeroed prefix + exact IBC ATAGS at offset `0x100` (`0x10000100`).
-//! 2. `0x10003000` (4 KiB): 1036-byte ARMv7 quiesce + register-fixup shim (`entry = 0x10003000`,
+//! 2. `0x10003000` (4 KiB): 1128-byte ARMv7 quiesce + register-fixup shim (`entry = 0x10003000`,
 //!    strictly outside Stock 3.0.35's `0x10004000..0x10007fff` L1 page tables!).
 //! 3. `0x10008000`: verified Stock 3.0.35 `zImage` (`0x016f2818` magic).
 //! 4. `0x10800000` (optional): verified Stock 3.0.35 `initrd`.
@@ -50,7 +54,7 @@ pub const PHYS_ATAGS_PAGE: u32 = 0x1000_0000;
 pub const ATAGS_PAGE_OFFSET: usize = 0x100;
 /// Exact physical address of IBC ATAGS (`0x10000100`).
 pub const PHYS_ATAGS_ADDR: u32 = PHYS_ATAGS_PAGE + ATAGS_PAGE_OFFSET as u32;
-/// Page-aligned physical entry address for the 1036-byte ARMv7 hardware-quiesce + register-fixup shim.
+/// Page-aligned physical entry address for the 1128-byte ARMv7 hardware-quiesce + register-fixup shim.
 /// Placed at `0x10003000` (above ATAGS `0x10000000..0x10000fff` and strictly below Stock
 /// 3.0.35 `head.S` L1 page tables `0x10004000..0x10007fff`).
 pub const PHYS_SHIM_PAGE: u32 = 0x1000_3000;
@@ -86,56 +90,64 @@ pub const LINUX_REBOOT_MAGIC2: u32 = 672_274_793;
 /// `uapi/linux/reboot.h`: `LINUX_REBOOT_CMD_KEXEC`.
 pub const LINUX_REBOOT_CMD_KEXEC: u32 = 0x4558_4543;
 
+/// Default internal eMMC user-area device node checked before `reboot(KEXEC)` to switch
+/// `EXT_CSD[179] PARTITION_ACCESS` back from `2` (`mmcblk0boot1`) to `0` (user area).
+pub const DEFAULT_EMMC_USER_DEV: &str = "/dev/mmcblk0";
+
 /// Exact byte length of the ARMv7 hardware-quiesce + register-fixup shim
-/// (`256` verified instruction/literal-pool words + `3` parameterized tail words = `1036` bytes).
-pub const ARM_SHIM_BYTES: usize = 1036;
+/// (`279` verified instruction/literal-pool words + `3` parameterized tail words = `1128` bytes).
+pub const ARM_SHIM_BYTES: usize = 1128;
 
 /// Verified machine-code body assembled from `board/mazda-gen1/kexec/kexec_stock_shim.S`
 /// via `arm-linux-gnueabihf-gcc -march=armv7-a -marm -mfloat-abi=soft -c`.
-const ARM_SHIM_BODY_WORDS: [u32; 256] = [
-    0xf10c_00c0, 0xe59f_43a0, 0xe594_3000, 0xe383_3502, 0xe3c3_3102, 0xe584_3000,
-    0xe594_3004, 0xe383_3502, 0xe383_3102, 0xe584_3004, 0xe59f_4380, 0xe594_3000,
+const ARM_SHIM_BODY_WORDS: [u32; 279] = [
+    0xf10c_00c0, 0xe59f_43f8, 0xe594_3000, 0xe383_3502, 0xe3c3_3102, 0xe584_3000,
+    0xe594_3004, 0xe383_3502, 0xe383_3102, 0xe584_3004, 0xe59f_43d8, 0xe594_3000,
     0xe3c3_3902, 0xe584_3000, 0xe594_3004, 0xe383_3902, 0xe584_3004, 0xf57f_f04f,
-    0xe59f_4364, 0xe594_3074, 0xe59f_2360, 0xe183_3002, 0xe584_3074, 0xe594_307c,
-    0xe383_30c0, 0xe383_340f, 0xe584_307c, 0xe594_3080, 0xe383_3003, 0xe584_3080,
-    0xf57f_f04f, 0xf57f_f06f, 0xe59f_5334, 0xe595_3184, 0xe3c3_3502, 0xe585_3184,
-    0xe595_3384, 0xe3c3_3502, 0xe585_3384, 0xf57f_f04f, 0xe59f_6318, 0xe303_3040,
-    0xe586_3010, 0xe586_3020, 0xf57f_f04f, 0xe59f_2308, 0xe596_3010, 0xe596_1020,
+    0xe59f_43bc, 0xe594_3074, 0xe59f_23b8, 0xe183_3002, 0xe584_3074, 0xe594_307c,
+    0xe383_30c0, 0xe383_340f, 0xe584_307c, 0xe594_3080, 0xe383_30c3, 0xe584_3080,
+    0xf57f_f04f, 0xf57f_f06f, 0xe59f_538c, 0xe595_3184, 0xe3c3_3502, 0xe585_3184,
+    0xe595_3384, 0xe3c3_3502, 0xe585_3384, 0xf57f_f04f, 0xe59f_6370, 0xe303_3040,
+    0xe586_3010, 0xe586_3020, 0xf57f_f04f, 0xe59f_2360, 0xe596_3010, 0xe596_1020,
     0xe003_3001, 0xe313_0102, 0x1a00_0001, 0xe252_2001, 0x1aff_fff8, 0xe595_3140,
     0xe3c3_3001, 0xe585_3140, 0xe595_3340, 0xe3c3_3001, 0xe585_3340, 0xf57f_f04f,
-    0xe59f_22d0, 0xe252_2001, 0x1aff_fffd, 0xe3a0_3002, 0xe585_3140, 0xe585_3340,
-    0xf57f_f04f, 0xe59f_22b8, 0xe595_3140, 0xe595_1340, 0xe183_3001, 0xe313_0002,
+    0xe59f_2328, 0xe252_2001, 0x1aff_fffd, 0xe3a0_3002, 0xe585_3140, 0xe585_3340,
+    0xf57f_f04f, 0xe59f_2310, 0xe595_3140, 0xe595_1340, 0xe183_3001, 0xe313_0002,
     0x0a00_0001, 0xe252_2001, 0x1aff_fff8, 0xe301_3280, 0xe585_3800, 0xe585_3804,
-    0xe59f_6290, 0xe286_7a01, 0xe3a0_3101, 0xe586_3038, 0xe587_3038, 0xf57f_f04f,
+    0xe59f_62e8, 0xe286_7a01, 0xe3a0_3101, 0xe586_3038, 0xe587_3038, 0xf57f_f04f,
     0xe3a0_3701, 0xe586_3098, 0xe587_3098, 0xf57f_f04f, 0xe3a0_3102, 0xe586_3034,
-    0xe587_3034, 0xf57f_f04f, 0xe59f_525c, 0xe3e0_3000, 0xe585_3008, 0xe3a0_3000,
+    0xe587_3034, 0xf57f_f04f, 0xe59f_52b4, 0xe3e0_3000, 0xe585_3008, 0xe3a0_3000,
     0xe585_300c, 0xe585_3000, 0xe585_3038, 0xe3a0_3001, 0xe585_3024, 0xf57f_f04f,
-    0xe59f_222c, 0xe595_3024, 0xe313_0001, 0x0a00_0001, 0xe252_2001, 0x1aff_fffa,
-    0xe59f_5220, 0xe59f_6220, 0xe595_3000, 0xe183_3006, 0xe585_3000, 0xf57f_f04f,
-    0xe59f_21f4, 0xe595_3000, 0xe113_0006, 0x0a00_0001, 0xe252_2001, 0x1aff_fffa,
-    0xe59f_61f8, 0xe596_3000, 0xe3a0_2c3e, 0xe113_0002, 0x0a00_0013, 0xe594_306c,
-    0xe383_340f, 0xe584_306c, 0xe594_3074, 0xe383_3103, 0xe584_3074, 0xe594_3080,
-    0xe383_3903, 0xe584_3080, 0xf57f_f04f, 0xe595_3000, 0xe383_3016, 0xe585_3000,
-    0xf57f_f04f, 0xe59f_2190, 0xe595_3000, 0xe313_0016, 0x0a00_0001, 0xe252_2001,
-    0x1aff_fffa, 0xe59f_5198, 0xe595_3000, 0xe3c3_3601, 0xe585_3000, 0xe595_3004,
-    0xe383_3601, 0xe585_3004, 0xe59f_5180, 0xe595_3080, 0xe313_0001, 0x0a00_0006,
-    0xe3a0_3001, 0xe585_3080, 0xe3a0_3000, 0xe585_308c, 0xe30f_3fff, 0xe585_3094,
-    0xe585_3098, 0xe59f_5158, 0xe3a0_3003, 0xe585_3284, 0xe3a0_3001, 0xe585_3920,
-    0xf57f_f04f, 0xe59f_5144, 0xe3a0_3000, 0xe585_3000, 0xe595_1004, 0xe201_101f,
-    0xe281_1001, 0xe351_0008, 0x83a0_1008, 0xe285_6d06, 0xe285_7d0a, 0xe3e0_3000,
-    0xe486_3004, 0xe487_3004, 0xe251_1001, 0x1aff_fffb, 0xe59f_510c, 0xe3a0_3000,
-    0xe585_3000, 0xe59f_5104, 0xe3a0_3000, 0xe585_3008, 0xe585_300c, 0xe585_3010,
-    0xe585_3014, 0xf57f_f04f, 0xf57f_f06f, 0xe59f_70e8, 0xe597_3080, 0xe313_0001,
-    0x0a00_0011, 0xe28f_6080, 0xe3a0_1006, 0xe59f_20a0, 0xe597_30b4, 0xe313_0010,
-    0x0a00_0001, 0xe252_2001, 0x1aff_fffa, 0xe4d6_3001, 0xe587_3040, 0xe251_1001,
-    0x1aff_fff5, 0xe59f_2070, 0xe597_3098, 0xe313_0008, 0x1a00_0001, 0xe252_2001,
-    0x1aff_fffa, 0xe3a0_3001, 0xe587_3080, 0xe3a0_3000, 0xe587_308c, 0xe30f_3fff,
-    0xe587_3094, 0xe587_3098, 0xf57f_f04f, 0xe3a0_0000, 0xee07_0f15, 0xee07_0fd5,
-    0xf57f_f04f, 0xf57f_f06f, 0xe59f_1060, 0xe59f_2060, 0xe59f_f060, 0x5d53_4b5b,
-    0x0000_0a0d, 0x020a_4000, 0x020a_8000, 0x020c_4000, 0x0000_0fff, 0x0218_4000,
-    0x020c_8000, 0x0003_0d40, 0x0000_c350, 0x0001_86a0, 0x020c_9000, 0x020e_c000,
-    0x020d_8000, 0x0000_1008, 0x020c_8140, 0x020a_c000, 0x0202_0000, 0x020e_0000,
-    0x00a0_1000, 0x00a0_0100, 0x020d_c000, 0x021e_8000,
+    0xe59f_2284, 0xe595_3024, 0xe313_0001, 0x0a00_0001, 0xe252_2001, 0x1aff_fffa,
+    0xe59f_5278, 0xe3a0_3000, 0xe585_3034, 0xe585_3038, 0xe3e0_3000, 0xe585_3030,
+    0xe595_302c, 0xe383_3401, 0xe585_302c, 0xf57f_f04f, 0xe59f_2244, 0xe595_302c,
+    0xe313_0401, 0x0a00_0001, 0xe252_2001, 0x1aff_fffa, 0xe3a0_3000, 0xe585_3034,
+    0xe585_3038, 0xe3e0_3000, 0xe585_3030, 0xf57f_f04f, 0xe59f_5224, 0xe59f_6224,
+    0xe595_3000, 0xe183_3006, 0xe585_3000, 0xf57f_f04f, 0xe59f_21f4, 0xe595_3000,
+    0xe113_0006, 0x0a00_0001, 0xe252_2001, 0x1aff_fffa, 0xe59f_61fc, 0xe596_3000,
+    0xe3a0_2c3e, 0xe113_0002, 0x0a00_0013, 0xe594_306c, 0xe383_340f, 0xe584_306c,
+    0xe594_3074, 0xe383_3103, 0xe584_3074, 0xe594_3080, 0xe383_3903, 0xe584_3080,
+    0xf57f_f04f, 0xe595_3000, 0xe383_3016, 0xe585_3000, 0xf57f_f04f, 0xe59f_2190,
+    0xe595_3000, 0xe313_0016, 0x0a00_0001, 0xe252_2001, 0x1aff_fffa, 0xe59f_519c,
+    0xe595_3000, 0xe3c3_3601, 0xe585_3000, 0xe595_3004, 0xe383_3601, 0xe585_3004,
+    0xe59f_5184, 0xe595_3080, 0xe313_0001, 0x0a00_0006, 0xe3a0_3001, 0xe585_3080,
+    0xe3a0_3000, 0xe585_308c, 0xe30f_3fff, 0xe585_3094, 0xe585_3098, 0xe59f_515c,
+    0xe3a0_3003, 0xe585_3284, 0xe3a0_3001, 0xe585_3920, 0xf57f_f04f, 0xe59f_5148,
+    0xe3a0_3000, 0xe585_3000, 0xe595_1004, 0xe201_101f, 0xe281_1001, 0xe351_0008,
+    0x83a0_1008, 0xe285_6d06, 0xe285_7d0a, 0xe3e0_3000, 0xe486_3004, 0xe487_3004,
+    0xe251_1001, 0x1aff_fffb, 0xe59f_5110, 0xe3a0_3000, 0xe585_3000, 0xe59f_5108,
+    0xe3a0_3000, 0xe585_3008, 0xe585_300c, 0xe585_3010, 0xe585_3014, 0xf57f_f04f,
+    0xf57f_f06f, 0xe59f_70ec, 0xe597_3080, 0xe313_0001, 0x0a00_0011, 0xe28f_6080,
+    0xe3a0_1006, 0xe59f_20a0, 0xe597_30b4, 0xe313_0010, 0x0a00_0001, 0xe252_2001,
+    0x1aff_fffa, 0xe4d6_3001, 0xe587_3040, 0xe251_1001, 0x1aff_fff5, 0xe59f_2070,
+    0xe597_3098, 0xe313_0008, 0x1a00_0001, 0xe252_2001, 0x1aff_fffa, 0xe3a0_3001,
+    0xe587_3080, 0xe3a0_3000, 0xe587_308c, 0xe30f_3fff, 0xe587_3094, 0xe587_3098,
+    0xf57f_f04f, 0xe3a0_0000, 0xee07_0f15, 0xee07_0fd5, 0xf57f_f04f, 0xf57f_f06f,
+    0xe59f_1064, 0xe59f_2064, 0xe59f_f064, 0x5d53_4b5b, 0x0000_0a0d, 0x020a_4000,
+    0x020a_8000, 0x020c_4000, 0x0000_0fff, 0x0218_4000, 0x020c_8000, 0x0003_0d40,
+    0x0000_c350, 0x0001_86a0, 0x020c_9000, 0x020e_c000, 0x0219_8000, 0x020d_8000,
+    0x0000_1008, 0x020c_8140, 0x020a_c000, 0x0202_0000, 0x020e_0000, 0x00a0_1000,
+    0x00a0_0100, 0x020d_c000, 0x021e_8000,
 ];
 
 /// Standard ARM ATAG constants (`arch/arm/include/uapi/asm/setup.h`).
@@ -220,10 +232,10 @@ pub const fn align_up_page(len: usize) -> Option<usize> {
     }
 }
 
-/// Build the verified 1036-byte ARMv7 MMU-off hardware-quiesce + register-fixup shim
+/// Build the verified 1128-byte ARMv7 MMU-off hardware-quiesce + register-fixup shim
 /// assembled from `board/mazda-gen1/kexec/kexec_stock_shim.S`.
 ///
-/// The final 12 bytes (`[1024..1036]`) carry the parameterized `[mach_type, atags_phys, entry_phys]`
+/// The final 12 bytes (`[1116..1128]`) carry the parameterized `[mach_type, atags_phys, entry_phys]`
 /// literal pool words loaded by the final `ldr r1/r2/pc` jump instructions.
 pub fn build_arm_kexec_shim(
     mach_type: u32,
@@ -507,6 +519,7 @@ pub fn validate_kexec_segments(segments: &[KexecSegmentSpec]) -> Result<(), Kexe
 /// Extracted Stock 3.0.35 payloads from a read-only factory `ffx00` backup image.
 #[derive(Debug, Clone)]
 pub struct ExtractedToobStock {
+    pub factory_sector0: [u8; TOOB_SECTOR_SIZE],
     pub zimage: Vec<u8>,
     pub initrd: Option<Vec<u8>>,
     pub cmdline: String,
@@ -614,7 +627,10 @@ pub fn extract_stock_from_toob_bytes(image: &[u8]) -> Result<ExtractedToobStock,
     let zimage = zimage.ok_or_else(|| {
         KexecStockError::InvalidInput("TOOB image missing type=0 kernel entry".to_string())
     })?;
+    let mut factory_sector0 = [0u8; TOOB_SECTOR_SIZE];
+    factory_sector0.copy_from_slice(&image[..TOOB_SECTOR_SIZE]);
     Ok(ExtractedToobStock {
+        factory_sector0,
         zimage,
         initrd,
         cmdline: cmdline.unwrap_or_default(),
@@ -660,10 +676,82 @@ pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Kexe
     Ok(out)
 }
 
-/// Testable boundary for `SYS_kexec_load` + `sync()` + `LINUX_REBOOT_CMD_KEXEC`.
+/// Perform a read-only 1-sector (`512 B`) cache-dropped read on `dev_path` (normally
+/// `/dev/mmcblk0`) so Linux's `mmc_blk_part_switch()` switches eMMC `EXT_CSD[179]
+/// PARTITION_ACCESS` back from `2` (`mmcblk0boot1`) to `0` (user area) before jumping into
+/// Stock 3.0.35.
+///
+/// Returns `Ok(false)` when `dev_path` does not exist (e.g., SD-only / Phase 2A builds with
+/// `&usdhc3` disabled), `Ok(true)` when switched cleanly, and fails closed on symlinks or I/O
+/// errors when the device node is present.
+pub fn switch_emmc_to_user_area(dev_path: &Path) -> Result<bool, KexecStockError> {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+    let sym = match std::fs::symlink_metadata(dev_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(KexecStockError::Io(format!(
+                "lstat {}: {e}",
+                dev_path.display()
+            )));
+        }
+    };
+    if sym.file_type().is_symlink() {
+        return Err(KexecStockError::InvalidInput(format!(
+            "refusing symlink eMMC path {}",
+            dev_path.display()
+        )));
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dev_path)
+        .map_err(|e| KexecStockError::Io(format!("open {} RO: {e}", dev_path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| KexecStockError::Io(format!("fstat {}: {e}", dev_path.display())))?;
+    let ft = meta.file_type();
+    if !ft.is_block_device() && !ft.is_file() {
+        return Err(KexecStockError::InvalidInput(format!(
+            "{} is neither a block device nor a regular file",
+            dev_path.display()
+        )));
+    }
+
+    #[cfg(target_os = "linux")]
+    if ft.is_block_device() {
+        use std::os::fd::AsRawFd;
+        // Linux UAPI `BLKFLSBUF` = `_IO(0x12, 97)` = `0x1261` (read-only cache invalidation so
+        // the 512 B read below bypasses clean page cache and issues a real hardware CMD17 ->
+        // `mmc_blk_part_switch(card, 0)`!).
+        const BLKFLSBUF: libc::c_ulong = 0x1261;
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKFLSBUF as _, 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(KexecStockError::Io(format!(
+                "BLKFLSBUF {} failed: {err}",
+                dev_path.display()
+            )));
+        }
+    }
+
+    let mut sector = [0u8; TOOB_SECTOR_SIZE];
+    file.read_exact(&mut sector).map_err(|e| {
+        KexecStockError::Io(format!(
+            "read 512 B from {} to switch eMMC PARTITION_ACCESS=0: {e}",
+            dev_path.display()
+        ))
+    })?;
+    Ok(true)
+}
+
+/// Testable boundary for `SYS_kexec_load` + `sync()` + eMMC `PARTITION_ACCESS=0` + `LINUX_REBOOT_CMD_KEXEC`.
 pub trait KexecTransport {
     fn kexec_load(&mut self, plan: &KexecStockPlan) -> Result<(), KexecStockError>;
     fn sync_fs(&mut self);
+    fn prepare_emmc_user_area(&mut self) -> Result<(), KexecStockError>;
     fn reboot_kexec(&mut self) -> Result<(), KexecStockError>;
 }
 
@@ -679,6 +767,7 @@ pub fn execute_stock_kexec(
     transport.kexec_load(plan)?;
     if !load_only {
         transport.sync_fs();
+        transport.prepare_emmc_user_area()?;
         transport.reboot_kexec()?;
     }
     Ok(())
@@ -738,6 +827,11 @@ impl KexecTransport for LinuxKexecTransport {
         }
     }
 
+    fn prepare_emmc_user_area(&mut self) -> Result<(), KexecStockError> {
+        switch_emmc_to_user_area(Path::new(DEFAULT_EMMC_USER_DEV))?;
+        Ok(())
+    }
+
     fn reboot_kexec(&mut self) -> Result<(), KexecStockError> {
         let rc = unsafe {
             libc::syscall(
@@ -771,6 +865,10 @@ impl KexecTransport for HostStubKexecTransport {
     }
 
     fn sync_fs(&mut self) {}
+
+    fn prepare_emmc_user_area(&mut self) -> Result<(), KexecStockError> {
+        Ok(())
+    }
 
     fn reboot_kexec(&mut self) -> Result<(), KexecStockError> {
         Err(KexecStockError::UnsupportedHost(
@@ -820,6 +918,11 @@ impl KexecTransport for MockKexecTransport {
 
     fn sync_fs(&mut self) {
         self.calls.push("sync".to_string());
+    }
+
+    fn prepare_emmc_user_area(&mut self) -> Result<(), KexecStockError> {
+        self.calls.push("prepare_emmc_user_area".to_string());
+        Ok(())
     }
 
     fn reboot_kexec(&mut self) -> Result<(), KexecStockError> {

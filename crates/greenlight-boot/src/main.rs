@@ -17,6 +17,11 @@ use greenlight_boot::bt_mgmt::{
     MGMT_SETTING_CONNECTABLE, MGMT_SETTING_FAST_CONNECTABLE, MGMT_SETTING_POWERED,
     apply_controller_settings, ensure_public_address, open_native_mgmt, wait_for_controller,
 };
+use greenlight_boot::flash_helper::{
+    DEFAULT_OPTION_A2_BIN_PATH, DEFAULT_UPDATE_CMDLINE, FlashHelperAction, FlashHelperBuildInputs,
+    MAX_OPTION_A2_BIN_BYTES, MAX_UPDATE_INITRAMFS_BYTES, MAX_UPDATE_KERNEL_BYTES,
+    build_flash_helper_initrd, patch_cmdline_for_flash_helper,
+};
 use greenlight_boot::kexec_stock::{
     DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, MAX_STOCK_CMDLINE_BYTES,
     MAX_STOCK_INITRD_BYTES, MAX_STOCK_ZIMAGE_SOLO, StockKexecInputs, execute_stock_kexec,
@@ -27,7 +32,7 @@ use greenlight_boot::manifest::{
 };
 use greenlight_boot::pack::{PackOptions, discover_artifacts_optional, pack_boot_dir};
 use greenlight_boot::platform::{PlatformConfig, native_platform, read_vault_handoff_mem};
-use greenlight_boot::sha256::Digest;
+use greenlight_boot::sha256::{Digest, Sha256};
 use greenlight_boot::stager::{GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, IbcEmuMode};
 use greenlight_boot::vault::{
     PHYS_VAULT, VaultBundle, VaultHandoffError, VaultPackSources, VaultPackWriteOutcome,
@@ -88,7 +93,7 @@ USAGE:
   greenlight-boot vault-pack   --out <FILE> [--data-dir <DIR>] [--wifi-psk <FILE>] [--bluez-dir <DIR>] [--carplay-dir <DIR>] [--allow-empty]
   greenlight-boot vault-unpack [--phys 0x37ff2000] [--dev <PATH>] [--scrub] [--run-dir <DIR>] [--bluez-dir <DIR>] [--carplay-dir <DIR>]
   greenlight-boot bt-addr      [--index 0] [--timeout-ms 3000] [--info | [--set] <XX:XX:XX:XX:XX:XX>] [--power on|off] [--connectable on|off] [--fast-conn on|off]
-  greenlight-boot kexec-stock  (--ffx00-image <FILE> | --zimage <FILE> [--initrd <FILE>]) [--cmdline <STR> | --cmdline-file <FILE>] [--zimage-sha256 <HEX>] [--initrd-sha256 <HEX>] [--mach-type 0x0efd] [--revision 0x63000] [--mem-size-mib 1024] [--dry-run | --load-only]
+  greenlight-boot kexec-stock  (--ffx00-image <FILE> | --zimage <FILE> [--initrd <FILE>]) [--cmdline <STR> | --cmdline-file <FILE>] [--zimage-sha256 <HEX>] [--initrd-sha256 <HEX>] [--mach-type 0x0efd] [--revision 0x63000] [--mem-size-mib 1024] [--flash-helper-action <uninstall|update> [--restore-erased-fill] [--kernel <FILE> --expected-kernel-sha256 <HEX> [--initramfs <FILE> --expected-initramfs-sha256 <HEX>] [--no-embed-stock]] [--option-a2-bin <FILE>] [--expected-stock-sha256 <HEX>] [--stock-cmdline <STR>]] [--dry-run | --load-only]
 
 PLATFORM OPTIONS (dry-run / boot):
   --reverse-gpio <PATH>     Override sysfs Reverse GPIO path (default: /sys/class/gpio/Reverse/value)
@@ -1031,6 +1036,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     let mut zimage_path: Option<PathBuf> = None;
     let mut initrd_path: Option<PathBuf> = None;
     let mut cmdline_arg: Option<String> = None;
+    let mut stock_cmdline_arg: Option<String> = None;
     let mut cmdline_file: Option<PathBuf> = None;
     let mut expected_zimage_sha256: Option<Digest> = None;
     let mut expected_initrd_sha256: Option<Digest> = None;
@@ -1042,6 +1048,17 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     let mut reverse_gpio: Option<PathBuf> = None;
     let mut reverse_active_low = false; // Linux 7 raw gpio43 is active-HIGH by default
     let mut explicit_reverse_polarity = false;
+
+    // Phase 2B (~4 s clean-room Stock 3.0.35 PID-1 flash-helper options, #53/#54)
+    let mut flash_helper_action: Option<String> = None;
+    let mut restore_erased_fill = false;
+    let mut update_kernel_path: Option<PathBuf> = None;
+    let mut update_initramfs_path: Option<PathBuf> = None;
+    let mut expected_update_kernel_sha256: Option<Digest> = None;
+    let mut expected_update_initramfs_sha256: Option<Digest> = None;
+    let mut expected_stock_sha256: Option<Digest> = None;
+    let mut embed_stock_cpio = true;
+    let mut option_a2_bin_path = PathBuf::from(DEFAULT_OPTION_A2_BIN_PATH);
 
     let mut i = 0;
     while i < args.len() {
@@ -1059,6 +1076,9 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                 "--cmdline" => {
                     cmdline_arg = Some(next_val(args, &mut i, "--cmdline")?);
                 }
+                "--stock-cmdline" => {
+                    stock_cmdline_arg = Some(next_val(args, &mut i, "--stock-cmdline")?);
+                }
                 "--cmdline-file" => {
                     cmdline_file = Some(PathBuf::from(next_val(args, &mut i, "--cmdline-file")?));
                 }
@@ -1075,6 +1095,52 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                         Digest::from_hex(&raw)
                             .map_err(|e| format!("invalid --initrd-sha256: {e}"))?,
                     );
+                }
+                "--flash-helper-action" => {
+                    let raw = next_val(args, &mut i, "--flash-helper-action")?;
+                    if !matches!(raw.as_str(), "uninstall" | "update") {
+                        return Err(format!(
+                            "invalid --flash-helper-action `{raw}` (expected uninstall or update)"
+                        ));
+                    }
+                    flash_helper_action = Some(raw);
+                }
+                "--restore-erased-fill" => {
+                    restore_erased_fill = true;
+                }
+                "--kernel" => {
+                    update_kernel_path = Some(PathBuf::from(next_val(args, &mut i, "--kernel")?));
+                }
+                "--initramfs" => {
+                    update_initramfs_path =
+                        Some(PathBuf::from(next_val(args, &mut i, "--initramfs")?));
+                }
+                "--expected-kernel-sha256" => {
+                    let raw = next_val(args, &mut i, "--expected-kernel-sha256")?;
+                    expected_update_kernel_sha256 = Some(
+                        Digest::from_hex(&raw)
+                            .map_err(|e| format!("invalid --expected-kernel-sha256: {e}"))?,
+                    );
+                }
+                "--expected-initramfs-sha256" => {
+                    let raw = next_val(args, &mut i, "--expected-initramfs-sha256")?;
+                    expected_update_initramfs_sha256 = Some(
+                        Digest::from_hex(&raw)
+                            .map_err(|e| format!("invalid --expected-initramfs-sha256: {e}"))?,
+                    );
+                }
+                "--expected-stock-sha256" => {
+                    let raw = next_val(args, &mut i, "--expected-stock-sha256")?;
+                    expected_stock_sha256 = Some(
+                        Digest::from_hex(&raw)
+                            .map_err(|e| format!("invalid --expected-stock-sha256: {e}"))?,
+                    );
+                }
+                "--no-embed-stock" => {
+                    embed_stock_cpio = false;
+                }
+                "--option-a2-bin" => {
+                    option_a2_bin_path = PathBuf::from(next_val(args, &mut i, "--option-a2-bin")?);
                 }
                 "--mach-type" => {
                     let raw = next_val(args, &mut i, "--mach-type")?;
@@ -1120,9 +1186,74 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
         eprintln!("KEXEC_STOCK_FAIL: `--dry-run` and `--load-only` are mutually exclusive");
         return 1;
     }
-    if cmdline_arg.is_some() && cmdline_file.is_some() {
-        eprintln!("KEXEC_STOCK_FAIL: `--cmdline` and `--cmdline-file` are mutually exclusive");
-        return 1;
+    if flash_helper_action.is_none() {
+        if restore_erased_fill
+            || update_kernel_path.is_some()
+            || update_initramfs_path.is_some()
+            || expected_update_kernel_sha256.is_some()
+            || expected_update_initramfs_sha256.is_some()
+            || expected_stock_sha256.is_some()
+            || stock_cmdline_arg.is_some()
+            || !embed_stock_cpio
+        {
+            eprintln!(
+                "KEXEC_STOCK_FAIL: flash-helper options require `--flash-helper-action <uninstall|update>`"
+            );
+            return 1;
+        }
+        if cmdline_arg.is_some() && cmdline_file.is_some() {
+            eprintln!("KEXEC_STOCK_FAIL: `--cmdline` and `--cmdline-file` are mutually exclusive");
+            return 1;
+        }
+    } else {
+        if ffx00_image.is_none() {
+            eprintln!(
+                "KEXEC_STOCK_FAIL: `--flash-helper-action` requires `--ffx00-image <FILE>` (provides factory Sector 0 + Stock initrd)"
+            );
+            return 1;
+        }
+        if stock_cmdline_arg.is_some() && cmdline_file.is_some() {
+            eprintln!(
+                "KEXEC_STOCK_FAIL: `--stock-cmdline` and `--cmdline-file` are mutually exclusive"
+            );
+            return 1;
+        }
+        match flash_helper_action.as_deref() {
+            Some("uninstall") => {
+                if update_kernel_path.is_some()
+                    || update_initramfs_path.is_some()
+                    || expected_update_kernel_sha256.is_some()
+                    || expected_update_initramfs_sha256.is_some()
+                    || cmdline_arg.is_some()
+                {
+                    eprintln!(
+                        "KEXEC_STOCK_FAIL: `--flash-helper-action uninstall` does not accept update payload flags"
+                    );
+                    return 1;
+                }
+            }
+            Some("update") => {
+                if restore_erased_fill {
+                    eprintln!(
+                        "KEXEC_STOCK_FAIL: `--restore-erased-fill` is only valid with `--flash-helper-action uninstall`"
+                    );
+                    return 1;
+                }
+                if update_kernel_path.is_none() || expected_update_kernel_sha256.is_none() {
+                    eprintln!(
+                        "KEXEC_STOCK_FAIL: `--flash-helper-action update` requires `--kernel <FILE>` and `--expected-kernel-sha256 <HEX>`"
+                    );
+                    return 1;
+                }
+                if update_initramfs_path.is_some() != expected_update_initramfs_sha256.is_some() {
+                    eprintln!(
+                        "KEXEC_STOCK_FAIL: `--initramfs` and `--expected-initramfs-sha256` must be provided together"
+                    );
+                    return 1;
+                }
+            }
+            _ => unreachable!(),
+        }
     }
     if ffx00_image.is_some() && (zimage_path.is_some() || initrd_path.is_some()) {
         eprintln!(
@@ -1163,9 +1294,11 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
         }
     }
 
-    let (zimage, initrd, mut cmdline) = if let Some(ref img_path) = ffx00_image {
+    let (zimage, mut initrd, mut cmdline, factory_sector0_opt) = if let Some(ref img_path) =
+        ffx00_image
+    {
         match extract_stock_from_toob_image(img_path) {
-            Ok(ext) => (ext.zimage, ext.initrd, ext.cmdline),
+            Ok(ext) => (ext.zimage, ext.initrd, ext.cmdline, Some(ext.factory_sector0)),
             Err(e) => {
                 eprintln!("KEXEC_STOCK_FAIL: {e}");
                 return 11;
@@ -1191,12 +1324,17 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
         } else {
             None
         };
-        (zbytes, ibytes, String::new())
+        (zbytes, ibytes, String::new(), None)
     };
 
-    if let Some(c) = cmdline_arg {
+    if flash_helper_action.is_none() {
+        if let Some(c) = cmdline_arg.clone() {
+            cmdline = c;
+        }
+    } else if let Some(c) = stock_cmdline_arg {
         cmdline = c;
-    } else if let Some(ref cpath) = cmdline_file {
+    }
+    if let Some(ref cpath) = cmdline_file {
         match read_regular_bounded(cpath, (MAX_STOCK_CMDLINE_BYTES + 512) as u64) {
             Ok(raw) => {
                 let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
@@ -1213,6 +1351,88 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                 return 11;
             }
         }
+    }
+
+    let mut helper_overlay_bytes: Option<usize> = None;
+    if let Some(ref action_name) = flash_helper_action {
+        let Some(ref stock_initrd) = initrd else {
+            eprintln!("KEXEC_STOCK_FAIL: Stock TOOB image has no type=1 initrd for flash-helper");
+            return 11;
+        };
+        if let Some(exp_stock_initrd) = expected_initrd_sha256 {
+            let actual = Sha256::hash_bytes(stock_initrd);
+            if actual != exp_stock_initrd {
+                eprintln!(
+                    "KEXEC_STOCK_FAIL: Stock initrd SHA-256 mismatch before flash-helper overlay: got {actual}, expected {exp_stock_initrd}"
+                );
+                return 11;
+            }
+        }
+        let option_a2_bin =
+            match read_regular_bounded(&option_a2_bin_path, MAX_OPTION_A2_BIN_BYTES) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "KEXEC_STOCK_FAIL: read option-a2-ffx00 binary {}: {e}",
+                        option_a2_bin_path.display()
+                    );
+                    return 11;
+                }
+            };
+        let action = match action_name.as_str() {
+            "uninstall" => FlashHelperAction::Uninstall {
+                restore_erased_fill,
+            },
+            "update" => {
+                let kpath = update_kernel_path.as_ref().unwrap();
+                let kernel = match read_regular_bounded(kpath, MAX_UPDATE_KERNEL_BYTES) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("KEXEC_STOCK_FAIL: read update kernel: {e}");
+                        return 11;
+                    }
+                };
+                let initramfs = if let Some(ref ipath) = update_initramfs_path {
+                    match read_regular_bounded(ipath, MAX_UPDATE_INITRAMFS_BYTES) {
+                        Ok(b) => Some(b),
+                        Err(e) => {
+                            eprintln!("KEXEC_STOCK_FAIL: read update initramfs: {e}");
+                            return 11;
+                        }
+                    }
+                } else {
+                    None
+                };
+                FlashHelperAction::Update {
+                    kernel,
+                    initramfs,
+                    target_cmdline: cmdline_arg
+                        .unwrap_or_else(|| DEFAULT_UPDATE_CMDLINE.to_string()),
+                    expected_kernel_sha256: expected_update_kernel_sha256.unwrap(),
+                    expected_initramfs_sha256: expected_update_initramfs_sha256,
+                    embed_stock_cpio,
+                }
+            }
+            _ => unreachable!(),
+        };
+
+        let helper_res = match build_flash_helper_initrd(&FlashHelperBuildInputs {
+            stock_initrd,
+            factory_sector0: factory_sector0_opt.as_ref().unwrap(),
+            option_a2_bin: &option_a2_bin,
+            action,
+            expected_stock_sha256,
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("KEXEC_STOCK_FAIL: {e}");
+                return 11;
+            }
+        };
+        helper_overlay_bytes = Some(helper_res.overlay_bytes);
+        expected_initrd_sha256 = Some(helper_res.initrd_sha256);
+        initrd = Some(helper_res.initrd);
+        cmdline = patch_cmdline_for_flash_helper(&cmdline);
     }
 
     let plan = match plan_stock_kexec(StockKexecInputs {
@@ -1234,7 +1454,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
 
     if dry_run_only {
         println!(
-            "KEXEC_STOCK_DRY_RUN: entry=0x{:08x} mach_type=0x{:04x} atags=0x{:08x} zimage=0x{:08x} segments={} zimage_sha256={}{}",
+            "KEXEC_STOCK_DRY_RUN: entry=0x{:08x} mach_type=0x{:04x} atags=0x{:08x} zimage=0x{:08x} segments={} zimage_sha256={}{}{}",
             plan.entry_phys,
             plan.mach_type,
             plan.atags_phys,
@@ -1243,6 +1463,13 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
             plan.zimage_sha256,
             plan.initrd_sha256
                 .map(|d| format!(" initrd_sha256={d}"))
+                .unwrap_or_default(),
+            flash_helper_action
+                .as_deref()
+                .map(|a| format!(
+                    " flash_helper_action={a} overlay_bytes={}",
+                    helper_overlay_bytes.unwrap_or(0)
+                ))
                 .unwrap_or_default()
         );
         for seg in &plan.segments {
@@ -1261,12 +1488,16 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     match execute_stock_kexec(&plan, transport.as_mut(), load_only) {
         Ok(()) => {
             println!(
-                "KEXEC_STOCK_OK: entry=0x{:08x} mach_type=0x{:04x} segments={} load_only={} zimage_sha256={}",
+                "KEXEC_STOCK_OK: entry=0x{:08x} mach_type=0x{:04x} segments={} load_only={} zimage_sha256={}{}",
                 plan.entry_phys,
                 plan.mach_type,
                 plan.segments.len(),
                 usize::from(load_only),
-                plan.zimage_sha256
+                plan.zimage_sha256,
+                flash_helper_action
+                    .as_deref()
+                    .map(|a| format!(" flash_helper_action={a}"))
+                    .unwrap_or_default()
             );
             0
         }

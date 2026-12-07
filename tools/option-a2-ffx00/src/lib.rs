@@ -18,6 +18,9 @@
 //!   - `type = 1` (initrd) & `type = 3` (FDT) are strictly omitted (`type = 1` @ `0x10800000`
 //!     overlaps `> 7.97 MiB` payloads; Linux 7 uses embedded initramfs + appended DTB).
 
+pub mod cpio;
+pub mod pid1_helper;
+pub mod preflight;
 pub mod sha256;
 
 use crate::sha256::{Digest, Sha256};
@@ -57,6 +60,18 @@ pub const LINUX7_MAX_KERNEL_SECTORS: u32 = LINUX7_MAX_END_SECTOR_EXCL - LINUX7_K
 pub const LINUX7_MAX_KERNEL_BYTES: usize = (LINUX7_MAX_KERNEL_SECTORS as usize) * SECTOR_SIZE;
 /// Minimum plausible ARM `zImage-dtb` payload size (`4 KiB`).
 pub const LINUX7_MIN_KERNEL_BYTES: usize = 4096;
+
+/// Maximum `type=0` kernel size in Phase 2B **Split-TOOB** layout (`0x10800000 - 0x10008000`
+/// = `7.96875 MiB`), guaranteeing `type=0` NEVER collides with IBC's hardcoded `type=1` initrd
+/// load address at `0x10800000`.
+pub const SPLIT_KERNEL_MAX_BYTES: usize = 0x007f_8000;
+/// 16-sector (`8 KiB`) alignment for Split-TOOB `type=1` initrd start sector.
+pub const SPLIT_INITRD_ALIGN_SECTORS: u32 = 16;
+/// Exact number of factory Stock 3.0.35 sectors embedded in `/lib/stock/ffx00-stock.bin`
+/// (`0..=7,783` = `7,784` sectors = `3,985,408` bytes: factory sector 0 + Stock kernel/cmdline/initrd).
+pub const STOCK_EMBED_SECTOR_COUNT: u32 = 7_784;
+/// Exact byte size of embedded Stock 3.0.35 image (`3,985,408` bytes).
+pub const STOCK_EMBED_BYTES: usize = (STOCK_EMBED_SECTOR_COUNT as usize) * SECTOR_SIZE;
 
 /// Factory FlashFX unallocated sector fill byte (verified from IBC `0x0091bbe6` `memset(0xfe)`).
 pub const FFX_ERASED_FILL_BYTE: u8 = 0xfe;
@@ -200,6 +215,88 @@ pub struct InstallReport {
     pub stock_protected_sha256: Digest,
     pub old_sector0_sha256: Digest,
     pub new_sector0_sha256: Digest,
+}
+
+/// Options for Phase 2B [`install_split_toob`] (`type=0` kernel @ `8,208` + `type=1`
+/// concatenated `RD_ZSTD` initramfs `||` user's own `3.80 MiB` Stock `0..=7,783` CPIO @ next
+/// 16-sector boundary + `type=2` cmdline @ `8,192`, all `<= 44,680` IBC safe cap!).
+#[derive(Debug, Clone)]
+pub struct SplitInstallOptions {
+    pub cmdline: String,
+    pub expected_stock_sha256: Option<Digest>,
+    pub expected_kernel_sha256: Option<Digest>,
+    pub expected_initramfs_sha256: Option<Digest>,
+    /// Embed the user's own `/dev/ffx00` sectors `0..=7,783` (`3,985,408 B`) as a 4-byte-aligned
+    /// `newc` CPIO trailer at `/lib/stock/ffx00-stock.bin` (default `true`).
+    pub embed_stock_cpio: bool,
+    /// Optional path (e.g. on USB Key) where a verified copy of the user's own `3,985,408 B`
+    /// Stock `0..=7,783` image is written BEFORE any `/dev/ffx00` write (Layer 4 armor!).
+    pub backup_stock_out: Option<std::path::PathBuf>,
+    /// Require clean-canvas `0xfe` tail (`7,789..44,743`) on fresh install (default `true`).
+    pub require_clean_canvas: bool,
+    pub allow_upgrade_from_option_a2: bool,
+    pub stage_a_only: bool,
+    pub dry_run: bool,
+    pub auth: WriteSafetyAuth,
+}
+
+impl Default for SplitInstallOptions {
+    fn default() -> Self {
+        Self {
+            cmdline: DEFAULT_LINUX7_CMDLINE.to_string(),
+            expected_stock_sha256: None,
+            expected_kernel_sha256: None,
+            expected_initramfs_sha256: None,
+            embed_stock_cpio: true,
+            backup_stock_out: None,
+            require_clean_canvas: true,
+            allow_upgrade_from_option_a2: false,
+            stage_a_only: false,
+            dry_run: true,
+            auth: WriteSafetyAuth::default(),
+        }
+    }
+}
+
+/// Summary returned by [`install_split_toob`].
+#[derive(Debug, Clone)]
+pub struct SplitInstallReport {
+    pub dry_run: bool,
+    pub stage_a_only: bool,
+    pub sector0_flipped: bool,
+    pub stage0_reverted_stock: bool,
+    pub kernel_bytes: usize,
+    pub kernel_sectors: u32,
+    pub initrd_start_sector: u32,
+    pub initrd_bytes: usize,
+    pub initrd_sectors: u32,
+    pub embedded_stock_cpio: bool,
+    pub tail_margin_sectors: u32,
+    pub kernel_sha256: Digest,
+    pub base_initramfs_sha256: Digest,
+    pub initrd_total_sha256: Digest,
+    pub cmdline_sector_sha256: Digest,
+    pub stock_protected_sha256: Digest,
+    pub old_sector0_sha256: Digest,
+    pub new_sector0_sha256: Digest,
+}
+
+/// Summary returned by [`verify_split_toob`].
+#[derive(Debug, Clone)]
+pub struct SplitVerifyReport {
+    pub sector0_sha256: Digest,
+    pub stock_protected_sha256: Digest,
+    pub kernel_sha256: Digest,
+    pub base_initramfs_sha256: Digest,
+    pub initrd_total_sha256: Digest,
+    pub embedded_stock_verified: bool,
+    pub cmdline: String,
+    pub kernel_bytes: usize,
+    pub kernel_sectors: u32,
+    pub initrd_start_sector: u32,
+    pub initrd_bytes: usize,
+    pub initrd_sectors: u32,
+    pub tail_margin_sectors: u32,
 }
 
 /// Summary returned by [`verify_option_a2`].
@@ -584,25 +681,175 @@ pub fn build_option_a2_toob_sector(
     Ok(sec0)
 }
 
-/// Return `true` iff `sector0` matches an existing valid Option A2 2-entry `TOOB` pointing strictly
-/// at `LINUX7_KERNEL_START_SECTOR` (`8,208`) and `LINUX7_CMDLINE_SECTOR` (`8,192`).
+/// Round `val` up to the next multiple of `align` (must be power of two).
+pub const fn align_up_u32(val: u32, align: u32) -> Option<u32> {
+    let rem = val % align;
+    if rem == 0 {
+        Some(val)
+    } else {
+        val.checked_add(align - rem)
+    }
+}
+
+/// Build and IBC-simulate the fail-closed **3-entry Phase 2B Split-TOOB** sector-0 header:
+/// - `entry[0]`: `type=0` (Linux 7 kernel-only `zImage-dtb` @ `8,208`, `<= 7.96875 MiB` so it
+///   NEVER collides with IBC's `0x10800000` `type=1` initrd load address!)
+/// - `entry[1]`: `type=2` (1-sector NUL cmdline @ `8,192`, defeats IBC `strlen(NULL)` bug!)
+/// - `entry[2]`: `type=1` (concatenated `RD_ZSTD` initramfs `||` user's `3.80 MiB` Stock CPIO @
+///   16-sector aligned `initrd_start_sector`, end `<= 44,680`!)
+/// - `type=3` (FDT) strictly omitted; entry order `[0, 2, 1]` matches Mazda factory Stock `TOOB`!
+pub fn build_split_toob_sector(
+    kernel_bytes: u32,
+    kernel_sectors: u32,
+    initrd_start_sector: u32,
+    initrd_bytes: u32,
+    initrd_sectors: u32,
+    cmdline_payload_bytes: u32,
+) -> Result<[u8; SECTOR_SIZE], OptionA2Error> {
+    if kernel_bytes == 0
+        || (kernel_bytes as usize) > SPLIT_KERNEL_MAX_BYTES
+        || kernel_sectors == 0
+        || (kernel_bytes as u64) > (kernel_sectors as u64) * (SECTOR_SIZE as u64)
+    {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "invalid Split-TOOB kernel geometry bytes={kernel_bytes} (max {SPLIT_KERNEL_MAX_BYTES}) sectors={kernel_sectors}"
+        )));
+    }
+    let kernel_end_excl = LINUX7_KERNEL_START_SECTOR
+        .checked_add(kernel_sectors)
+        .ok_or_else(|| OptionA2Error::InvalidInput("kernel end sector overflow".to_string()))?;
+    if initrd_start_sector < kernel_end_excl
+        || !initrd_start_sector.is_multiple_of(SPLIT_INITRD_ALIGN_SECTORS)
+    {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "Split-TOOB initrd_start_sector {initrd_start_sector} must be {SPLIT_INITRD_ALIGN_SECTORS}-sector aligned and >= kernel_end {kernel_end_excl}"
+        )));
+    }
+    if initrd_bytes == 0
+        || initrd_sectors == 0
+        || (initrd_bytes as u64) > (initrd_sectors as u64) * (SECTOR_SIZE as u64)
+    {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "invalid Split-TOOB initrd geometry bytes={initrd_bytes} sectors={initrd_sectors}"
+        )));
+    }
+    let initrd_end_excl = initrd_start_sector
+        .checked_add(initrd_sectors)
+        .ok_or_else(|| OptionA2Error::InvalidInput("initrd end sector overflow".to_string()))?;
+    if initrd_end_excl > LINUX7_MAX_END_SECTOR_EXCL {
+        return Err(OptionA2Error::IbcReadBugRisk(format!(
+            "Split-TOOB initrd end_excl {initrd_end_excl} exceeds safe IBC cap {LINUX7_MAX_END_SECTOR_EXCL} (leaves < {IBC_TAIL_HEADROOM_SECTORS} tail sectors)"
+        )));
+    }
+    if cmdline_payload_bytes == 0 || cmdline_payload_bytes as usize > SECTOR_SIZE {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "invalid Split-TOOB cmdline payload_bytes={cmdline_payload_bytes}"
+        )));
+    }
+
+    // Verify ALL THREE entries pass the exact IBC 0x00912af8 simulator across spp in {1,2,4,8,16}!
+    simulate_ibc_ffx_read_ok(LINUX7_KERNEL_START_SECTOR, kernel_sectors, FFX00_TOTAL_SECTORS)?;
+    simulate_ibc_ffx_read_ok(LINUX7_CMDLINE_SECTOR, 1, FFX00_TOTAL_SECTORS)?;
+    simulate_ibc_ffx_read_ok(initrd_start_sector, initrd_sectors, FFX00_TOTAL_SECTORS)?;
+
+    let mut sec0 = [0u8; SECTOR_SIZE];
+    sec0[0..4].copy_from_slice(&TOOB_MAGIC.to_le_bytes());
+    sec0[4..8].copy_from_slice(&3u32.to_le_bytes()); // count = 3
+
+    let write_entry = |buf: &mut [u8; SECTOR_SIZE], idx: usize, e: ToobEntry| {
+        let off = TOOB_ENTRIES_OFFSET + idx * (TOOB_ENTRY_SIZE as usize);
+        buf[off..off + 4].copy_from_slice(&e.kind.to_le_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&e.entry_size.to_le_bytes());
+        buf[off + 8..off + 12].copy_from_slice(&e.payload_bytes.to_le_bytes());
+        buf[off + 12..off + 16].copy_from_slice(&e.start_sector.to_le_bytes());
+        buf[off + 16..off + 20].copy_from_slice(&e.num_sectors.to_le_bytes());
+    };
+
+    write_entry(
+        &mut sec0,
+        0,
+        ToobEntry {
+            kind: TOOB_TYPE_KERNEL,
+            entry_size: TOOB_ENTRY_SIZE,
+            payload_bytes: kernel_bytes,
+            start_sector: LINUX7_KERNEL_START_SECTOR,
+            num_sectors: kernel_sectors,
+        },
+    );
+    write_entry(
+        &mut sec0,
+        1,
+        ToobEntry {
+            kind: TOOB_TYPE_CMDLINE,
+            entry_size: TOOB_ENTRY_SIZE,
+            payload_bytes: cmdline_payload_bytes,
+            start_sector: LINUX7_CMDLINE_SECTOR,
+            num_sectors: 1,
+        },
+    );
+    write_entry(
+        &mut sec0,
+        2,
+        ToobEntry {
+            kind: TOOB_TYPE_INITRD,
+            entry_size: TOOB_ENTRY_SIZE,
+            payload_bytes: initrd_bytes,
+            start_sector: initrd_start_sector,
+            num_sectors: initrd_sectors,
+        },
+    );
+
+    let parsed = parse_toob_sector(&sec0)?;
+    if parsed.entries.len() != 3 {
+        return Err(OptionA2Error::IntegrityMismatch(
+            "constructed Split-TOOB failed round-trip entry count check".to_string(),
+        ));
+    }
+    Ok(sec0)
+}
+
+/// Return `true` iff `sector0` matches an existing valid Option A2 `TOOB` (either Phase 2A
+/// 2-entry Single-TOOB or Phase 2B 3-entry Split-TOOB) located strictly inside the safe
+/// Linux 7 window (`8,192` cmdline + `8,208..=44,679` kernel/initrd).
 pub fn is_valid_option_a2_toob(sector0: &[u8]) -> bool {
     let Ok(table) = parse_toob_sector(sector0) else {
         return false;
     };
-    if table.entries.len() != 2 {
-        return false;
-    }
     let k = table.entries.iter().find(|e| e.kind == TOOB_TYPE_KERNEL);
     let c = table.entries.iter().find(|e| e.kind == TOOB_TYPE_CMDLINE);
-    matches!(
-        (k, c),
-        (Some(k), Some(c))
-            if k.start_sector == LINUX7_KERNEL_START_SECTOR
+    let i = table.entries.iter().find(|e| e.kind == TOOB_TYPE_INITRD);
+    match (table.entries.len(), k, c, i) {
+        (2, Some(k), Some(c), None) => {
+            k.start_sector == LINUX7_KERNEL_START_SECTOR
                 && k.num_sectors <= LINUX7_MAX_KERNEL_SECTORS
                 && c.start_sector == LINUX7_CMDLINE_SECTOR
                 && c.num_sectors == 1
-    )
+        }
+        (3, Some(k), Some(c), Some(i)) => {
+            let Some(k_end) = k.end_sector_excl() else {
+                return false;
+            };
+            let Some(i_end) = i.end_sector_excl() else {
+                return false;
+            };
+            k.start_sector == LINUX7_KERNEL_START_SECTOR
+                && (k.payload_bytes as usize) <= SPLIT_KERNEL_MAX_BYTES
+                && c.start_sector == LINUX7_CMDLINE_SECTOR
+                && c.num_sectors == 1
+                && i.start_sector >= k_end
+                && i.start_sector.is_multiple_of(SPLIT_INITRD_ALIGN_SECTORS)
+                && i_end <= LINUX7_MAX_END_SECTOR_EXCL
+        }
+        _ => false,
+    }
+}
+
+pub(crate) const fn os_o_nofollow() -> i32 {
+    OS_O_NOFOLLOW
+}
+
+pub(crate) const fn os_o_cloexec() -> i32 {
+    OS_O_CLOEXEC
 }
 
 // ── OS-verified O_NOFOLLOW / O_CLOEXEC / BLKFLSBUF helpers (zero external deps) ──
@@ -865,6 +1112,625 @@ pub fn read_bounded_regular(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Opti
         )));
     }
     Ok(out)
+}
+
+pub(crate) fn open_target_ro(path: &Path) -> Result<File, OptionA2Error> {
+    Ok(open_target(path, false, None)?.file)
+}
+
+pub(crate) fn read_exact_at_offset_pub(
+    file: &File,
+    buf: &mut [u8],
+    off: u64,
+) -> Result<(), OptionA2Error> {
+    read_exact_at_offset(file, buf, off)
+}
+
+fn write_sector_aligned_chunks(
+    file: &File,
+    start_offset: u64,
+    parts: &[&[u8]],
+) -> Result<(), OptionA2Error> {
+    let mut off = start_offset;
+    let mut carry = [0u8; SECTOR_SIZE];
+    let mut carry_len = 0usize;
+
+    for &part in parts {
+        let mut rem = part;
+        if carry_len > 0 {
+            let take = (SECTOR_SIZE - carry_len).min(rem.len());
+            carry[carry_len..carry_len + take].copy_from_slice(&rem[..take]);
+            carry_len += take;
+            rem = &rem[take..];
+            if carry_len == SECTOR_SIZE {
+                write_all_at_offset(file, &carry, off)?;
+                off += SECTOR_SIZE as u64;
+                carry_len = 0;
+            }
+        }
+        let full = rem.len() & !(SECTOR_SIZE - 1);
+        if full > 0 {
+            write_all_at_offset(file, &rem[..full], off)?;
+            off += full as u64;
+            rem = &rem[full..];
+        }
+        if !rem.is_empty() {
+            carry[..rem.len()].copy_from_slice(rem);
+            carry_len = rem.len();
+        }
+    }
+    if carry_len > 0 {
+        carry[carry_len..].fill(0);
+        write_all_at_offset(file, &carry, off)?;
+    }
+    Ok(())
+}
+
+/// Read the user's own factory Stock 3.0.35 image (`sectors 0..=7,783` = `3,985,408 B`) by
+/// combining the validated 512 B `factory_sector0` with live `/dev/ffx00` sectors `1..=7,783`.
+///
+/// Even when live sector 0 currently holds Greenlight's Option A2 / Split-TOOB table (during
+/// `--allow-upgrade`), the returned `3,985,408 B` buffer always begins with the verified
+/// factory Stock sector 0 so `/lib/stock/ffx00-stock.bin` remains self-contained for both
+/// `Reboot to Stock` and `Uninstall`.
+pub fn extract_stock_toob_image(
+    target_path: &Path,
+    factory_sector0_path: &Path,
+) -> Result<(Vec<u8>, Digest), OptionA2Error> {
+    let factory_sec0 = read_bounded_regular(factory_sector0_path, SECTOR_SIZE as u64)?;
+    validate_factory_sector0(&factory_sec0)?;
+    let opened = open_target(target_path, false, None)?;
+    let stock_protected_sha = hash_stock_protected(&opened.file)?;
+
+    let mut out = vec![0u8; STOCK_EMBED_BYTES];
+    out[..SECTOR_SIZE].copy_from_slice(&factory_sec0);
+    read_exact_at_offset(
+        &opened.file,
+        &mut out[SECTOR_SIZE..],
+        SECTOR_SIZE as u64,
+    )?;
+    Ok((out, stock_protected_sha))
+}
+
+fn write_atomic_regular_backup(path: &Path, bytes: &[u8]) -> Result<Digest, OptionA2Error> {
+    use std::io::Write;
+
+    if let Ok(sym) = std::fs::symlink_metadata(path)
+        && sym.file_type().is_symlink()
+    {
+        return Err(OptionA2Error::ForbiddenTarget(format!(
+            "refusing symlink backup output: {}",
+            path.display()
+        )));
+    }
+    let expected = Sha256::hash_bytes(bytes);
+    let tmp_path = path.with_extension("tmp-a2");
+    if let Ok(sym) = std::fs::symlink_metadata(&tmp_path)
+        && sym.file_type().is_symlink()
+    {
+        return Err(OptionA2Error::ForbiddenTarget(format!(
+            "refusing symlink temp backup path: {}",
+            tmp_path.display()
+        )));
+    }
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .custom_flags(OS_O_NOFOLLOW | OS_O_CLOEXEC)
+        .open(&tmp_path)
+        .map_err(|e| OptionA2Error::Io(format!("create backup {}: {e}", tmp_path.display())))?;
+    f.write_all(bytes)
+        .map_err(|e| OptionA2Error::Io(format!("write backup {}: {e}", tmp_path.display())))?;
+    f.sync_all()
+        .map_err(|e| OptionA2Error::Io(format!("fsync backup {}: {e}", tmp_path.display())))?;
+    drop(f);
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        OptionA2Error::Io(format!(
+            "rename backup {} -> {}: {e}",
+            tmp_path.display(),
+            path.display()
+        ))
+    })?;
+    let verify_bytes = read_bounded_regular(path, (bytes.len() as u64) + 1)?;
+    let actual = Sha256::hash_bytes(&verify_bytes);
+    if actual != expected {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "backup {} readback SHA-256 mismatch (got {actual}, expected {expected})",
+            path.display()
+        )));
+    }
+    Ok(actual)
+}
+
+/// Fail-closed Phase 2B **Split-TOOB** installer (`#53`):
+/// - `type=0` (`8,208..`): kernel-only `zImage-dtb` (`<= 7.96875 MiB`, strictly below `0x10800000`)
+/// - `type=2` (`8,192`): 1-sector NUL-terminated cmdline
+/// - `type=1` (16-sector aligned after kernel, end `<= 44,680`): `base_initramfs` (`RD_ZSTD` /
+///   `GZIP` / `LZ4` / `CPIO`) concatenated with a 4-byte-aligned `newc` CPIO trailer carrying
+///   the user's own `/dev/ffx00` sectors `0..=7,783` at `/lib/stock/ffx00-stock.bin`!
+/// - Enforces Layer 2 clean-canvas tail check, Layer 4 Stock backup + Stock `1..=7,788` RO
+///   integrity, Layer 6 **Stage-0 Safe Update** (flips Sector 0 back to factory Stock BEFORE
+///   overwriting `8,192 / 8,208+`), Stage-A full SHA-256 readback, and Stage-B atomic 512 B
+///   Sector 0 commit!
+pub fn install_split_toob(
+    target_path: &Path,
+    kernel_dtb_path: &Path,
+    base_initramfs_path: &Path,
+    factory_sector0_path: &Path,
+    opts: &SplitInstallOptions,
+) -> Result<SplitInstallReport, OptionA2Error> {
+    let factory_sec0 = read_bounded_regular(factory_sector0_path, SECTOR_SIZE as u64)?;
+    validate_factory_sector0(&factory_sec0)?;
+
+    let kernel_dtb = read_bounded_regular(kernel_dtb_path, SPLIT_KERNEL_MAX_BYTES as u64)?;
+    let kernel_sectors = validate_zimage_dtb(&kernel_dtb)?;
+    if kernel_dtb.len() > SPLIT_KERNEL_MAX_BYTES {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "Split-TOOB kernel {} bytes exceeds 0x10800000 clearance ceiling {SPLIT_KERNEL_MAX_BYTES}",
+            kernel_dtb.len()
+        )));
+    }
+    let kernel_sha256 = Sha256::hash_bytes(&kernel_dtb);
+    if let Some(expected) = opts.expected_kernel_sha256
+        && kernel_sha256 != expected
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "Split-TOOB kernel SHA-256 mismatch: got {kernel_sha256}, expected {expected}"
+        )));
+    }
+
+    let base_initramfs = read_bounded_regular(base_initramfs_path, LINUX7_MAX_KERNEL_BYTES as u64)?;
+    cpio::validate_initramfs_magic(&base_initramfs)?;
+    let base_initramfs_sha256 = Sha256::hash_bytes(&base_initramfs);
+    if let Some(expected) = opts.expected_initramfs_sha256
+        && base_initramfs_sha256 != expected
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "Split-TOOB base initramfs SHA-256 mismatch: got {base_initramfs_sha256}, expected {expected}"
+        )));
+    }
+
+    let opened = open_target(target_path, !opts.dry_run, (!opts.dry_run).then_some(opts.auth))?;
+
+    let mut cur_sec0 = [0u8; SECTOR_SIZE];
+    read_exact_at_offset(&opened.file, &mut cur_sec0, 0)?;
+    let old_sector0_sha256 = Sha256::hash_bytes(&cur_sec0);
+
+    let is_fresh_stock = cur_sec0.as_slice() == factory_sec0.as_slice();
+    if !is_fresh_stock
+        && !(opts.allow_upgrade_from_option_a2 && is_valid_option_a2_toob(&cur_sec0))
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "live target sector 0 ({old_sector0_sha256}) does not match --factory-sector0 ({}) (pass --allow-upgrade to update an existing Option A2/Split-TOOB slot)",
+            Sha256::hash_bytes(&factory_sec0)
+        )));
+    }
+
+    // Layer 2: clean-canvas tail check on fresh installs (no clobbering unknown tail data!)
+    if is_fresh_stock && opts.require_clean_canvas {
+        let tail_start = ((STOCK_PROTECTED_LAST_SECTOR_INCL + 1) as u64) * (SECTOR_SIZE as u64);
+        let tail_len = opened.size_bytes - tail_start;
+        let tail_clean =
+            check_range_is_all_byte(&opened.file, tail_start, tail_len, FFX_ERASED_FILL_BYTE)?;
+        if !tail_clean {
+            return Err(OptionA2Error::SafetyInterlock(format!(
+                "Layer 2 REFUSED: {} tail sectors {}..{} are not pure 0x{:02x} on fresh install",
+                target_path.display(),
+                STOCK_PROTECTED_LAST_SECTOR_INCL + 1,
+                FFX00_TOTAL_SECTORS - 1,
+                FFX_ERASED_FILL_BYTE
+            )));
+        }
+    }
+
+    let stock_before_sha256 = hash_stock_protected(&opened.file)?;
+    if let Some(expected) = opts.expected_stock_sha256
+        && stock_before_sha256 != expected
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "Stock protected sectors 1..={STOCK_PROTECTED_LAST_SECTOR_INCL} SHA-256 mismatch before write: got {stock_before_sha256}, expected {expected}"
+        )));
+    }
+
+    // Read user's own Stock 0..=7,783 (factory_sec0 || live sectors 1..=7,783) — zero blobs in git!
+    let mut stock_0_7783 = vec![0u8; STOCK_EMBED_BYTES];
+    stock_0_7783[..SECTOR_SIZE].copy_from_slice(&factory_sec0);
+    read_exact_at_offset(&opened.file, &mut stock_0_7783[SECTOR_SIZE..], SECTOR_SIZE as u64)?;
+
+    // Layer 4: optional verified backup of user's own Stock 0..=7,783 onto USB before any flash write!
+    if let Some(ref backup_path) = opts.backup_stock_out
+        && !opts.dry_run
+    {
+        write_atomic_regular_backup(backup_path, &stock_0_7783)?;
+    }
+
+    let concat_pad_zeros = [0u8; 3];
+    let (pad_slice, stock_trailer): (&[u8], Vec<u8>) = if opts.embed_stock_cpio {
+        let pad_n = cpio::concat_pad_len(base_initramfs.len());
+        let trailer = cpio::build_stock_cpio_trailer(&stock_0_7783, cpio::STOCK_EMBED_CPIO_PATH)?;
+        (&concat_pad_zeros[..pad_n], trailer)
+    } else {
+        (&[], Vec::new())
+    };
+    drop(stock_0_7783);
+
+    let initrd_total_bytes = base_initramfs.len() + pad_slice.len() + stock_trailer.len();
+    let initrd_sectors = initrd_total_bytes.div_ceil(SECTOR_SIZE) as u32;
+    let initrd_start_sector = align_up_u32(
+        LINUX7_KERNEL_START_SECTOR + kernel_sectors,
+        SPLIT_INITRD_ALIGN_SECTORS,
+    )
+    .ok_or_else(|| OptionA2Error::InvalidInput("initrd start sector overflow".to_string()))?;
+
+    let mut initrd_hasher = Sha256::new();
+    initrd_hasher.update(&base_initramfs);
+    if !pad_slice.is_empty() {
+        initrd_hasher.update(pad_slice);
+    }
+    if !stock_trailer.is_empty() {
+        initrd_hasher.update(&stock_trailer);
+    }
+    let initrd_total_sha256 = initrd_hasher.finalize();
+
+    let (cmdline_sec, cmdline_payload_bytes) = build_cmdline_sector(&opts.cmdline)?;
+    let cmdline_sector_sha256 = Sha256::hash_bytes(&cmdline_sec);
+    let new_sec0 = build_split_toob_sector(
+        kernel_dtb.len() as u32,
+        kernel_sectors,
+        initrd_start_sector,
+        initrd_total_bytes as u32,
+        initrd_sectors,
+        cmdline_payload_bytes,
+    )?;
+    let new_sector0_sha256 = Sha256::hash_bytes(&new_sec0);
+    let tail_margin_sectors = FFX00_TOTAL_SECTORS - (initrd_start_sector + initrd_sectors);
+
+    if opts.dry_run {
+        return Ok(SplitInstallReport {
+            dry_run: true,
+            stage_a_only: opts.stage_a_only,
+            sector0_flipped: false,
+            stage0_reverted_stock: false,
+            kernel_bytes: kernel_dtb.len(),
+            kernel_sectors,
+            initrd_start_sector,
+            initrd_bytes: initrd_total_bytes,
+            initrd_sectors,
+            embedded_stock_cpio: opts.embed_stock_cpio,
+            tail_margin_sectors,
+            kernel_sha256,
+            base_initramfs_sha256,
+            initrd_total_sha256,
+            cmdline_sector_sha256,
+            stock_protected_sha256: stock_before_sha256,
+            old_sector0_sha256,
+            new_sector0_sha256,
+        });
+    }
+
+    // ── STAGE 0 (Layer 6 Safe Update): Revert sector 0 to Stock BEFORE touching 8,192/8,208+ ──
+    let mut stage0_reverted_stock = false;
+    if !is_fresh_stock {
+        let factory_s0_sha = Sha256::hash_bytes(&factory_sec0);
+        write_all_at_offset(&opened.file, &factory_sec0, 0)?;
+        flush_and_drop_cache(&opened)?;
+        let mut s0_check = [0u8; SECTOR_SIZE];
+        read_exact_at_offset(&opened.file, &mut s0_check, 0)?;
+        let s0_check_sha = Sha256::hash_bytes(&s0_check);
+        if s0_check_sha != factory_s0_sha {
+            return Err(OptionA2Error::IntegrityMismatch(format!(
+                "ABORTED BEFORE STAGE A: Stage-0 sector-0 revert to Stock failed readback (got {s0_check_sha}, expected {factory_s0_sha})"
+            )));
+        }
+        stage0_reverted_stock = true;
+    }
+
+    // ── STAGE A: Write cmdline (8,192), kernel (8,208..), and concatenated type=1 initrd ──
+    let cmd_offset = (LINUX7_CMDLINE_SECTOR as u64) * (SECTOR_SIZE as u64);
+    write_all_at_offset(&opened.file, &cmdline_sec, cmd_offset)?;
+
+    let kern_offset = (LINUX7_KERNEL_START_SECTOR as u64) * (SECTOR_SIZE as u64);
+    write_sector_aligned_chunks(&opened.file, kern_offset, &[&kernel_dtb])?;
+
+    let initrd_offset = (initrd_start_sector as u64) * (SECTOR_SIZE as u64);
+    write_sector_aligned_chunks(
+        &opened.file,
+        initrd_offset,
+        &[&base_initramfs, pad_slice, &stock_trailer],
+    )?;
+
+    flush_and_drop_cache(&opened)?;
+
+    // Full Stage-A readback verification BEFORE touching sector 0!
+    let stock_after_a = hash_stock_protected(&opened.file)?;
+    if stock_after_a != stock_before_sha256 {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "ABORTED BEFORE SECTOR-0 FLIP: Stock protected sectors 1..={STOCK_PROTECTED_LAST_SECTOR_INCL} changed during Stage A (before={stock_before_sha256}, after={stock_after_a})"
+        )));
+    }
+    let cmd_readback = hash_range(&opened.file, cmd_offset, SECTOR_SIZE as u64)?;
+    if cmd_readback != cmdline_sector_sha256 {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "ABORTED BEFORE SECTOR-0 FLIP: cmdline sector {LINUX7_CMDLINE_SECTOR} readback mismatch (got {cmd_readback}, expected {cmdline_sector_sha256})"
+        )));
+    }
+    let kern_readback = hash_range(&opened.file, kern_offset, kernel_dtb.len() as u64)?;
+    if kern_readback != kernel_sha256 {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "ABORTED BEFORE SECTOR-0 FLIP: Split-TOOB kernel readback mismatch (got {kern_readback}, expected {kernel_sha256})"
+        )));
+    }
+    let initrd_readback = hash_range(&opened.file, initrd_offset, initrd_total_bytes as u64)?;
+    if initrd_readback != initrd_total_sha256 {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "ABORTED BEFORE SECTOR-0 FLIP: Split-TOOB initrd readback mismatch (got {initrd_readback}, expected {initrd_total_sha256})"
+        )));
+    }
+
+    if opts.stage_a_only {
+        return Ok(SplitInstallReport {
+            dry_run: false,
+            stage_a_only: true,
+            sector0_flipped: false,
+            stage0_reverted_stock,
+            kernel_bytes: kernel_dtb.len(),
+            kernel_sectors,
+            initrd_start_sector,
+            initrd_bytes: initrd_total_bytes,
+            initrd_sectors,
+            embedded_stock_cpio: opts.embed_stock_cpio,
+            tail_margin_sectors,
+            kernel_sha256,
+            base_initramfs_sha256,
+            initrd_total_sha256,
+            cmdline_sector_sha256,
+            stock_protected_sha256: stock_after_a,
+            old_sector0_sha256,
+            new_sector0_sha256,
+        });
+    }
+
+    // ── STAGE B: Single atomic 512-byte sector-0 flip + fsync/BLKFLSBUF + SHA-256 readback ──
+    write_all_at_offset(&opened.file, &new_sec0, 0)?;
+    flush_and_drop_cache(&opened)?;
+
+    let mut sec0_readback = [0u8; SECTOR_SIZE];
+    read_exact_at_offset(&opened.file, &mut sec0_readback, 0)?;
+    let sec0_readback_sha = Sha256::hash_bytes(&sec0_readback);
+    if sec0_readback_sha != new_sector0_sha256 {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "CRITICAL: sector-0 readback mismatch after Split-TOOB Stage B flip (got {sec0_readback_sha}, expected {new_sector0_sha256})"
+        )));
+    }
+
+    Ok(SplitInstallReport {
+        dry_run: false,
+        stage_a_only: false,
+        sector0_flipped: true,
+        stage0_reverted_stock,
+        kernel_bytes: kernel_dtb.len(),
+        kernel_sectors,
+        initrd_start_sector,
+        initrd_bytes: initrd_total_bytes,
+        initrd_sectors,
+        embedded_stock_cpio: opts.embed_stock_cpio,
+        tail_margin_sectors,
+        kernel_sha256,
+        base_initramfs_sha256,
+        initrd_total_sha256,
+        cmdline_sector_sha256,
+        stock_protected_sha256: stock_after_a,
+        old_sector0_sha256,
+        new_sector0_sha256,
+    })
+}
+
+/// 100% read-only verification of a Phase 2B **Split-TOOB** installation on `target_path`,
+/// verifying all 3 `TOOB` entries, IBC `0x00912af8` safety, stored kernel & base initramfs
+/// SHA-256s, intact Stock `1..=7,788`, AND (when `factory_sector0_path` is provided) proving
+/// that the concatenated `newc` CPIO trailer unpacks `/lib/stock/ffx00-stock.bin` bit-for-bit
+/// identical to `factory_sector0 || target[1..=7,783]`!
+pub fn verify_split_toob(
+    target_path: &Path,
+    kernel_dtb_path: &Path,
+    base_initramfs_path: &Path,
+    factory_sector0_path: Option<&Path>,
+    expected_stock_sha256: Option<Digest>,
+) -> Result<SplitVerifyReport, OptionA2Error> {
+    let kernel_dtb = read_bounded_regular(kernel_dtb_path, SPLIT_KERNEL_MAX_BYTES as u64)?;
+    let expected_kernel_sectors = validate_zimage_dtb(&kernel_dtb)?;
+    let expected_kernel_sha = Sha256::hash_bytes(&kernel_dtb);
+
+    let base_initramfs = read_bounded_regular(base_initramfs_path, LINUX7_MAX_KERNEL_BYTES as u64)?;
+    cpio::validate_initramfs_magic(&base_initramfs)?;
+    let expected_base_sha = Sha256::hash_bytes(&base_initramfs);
+
+    let opened = open_target(target_path, false, None)?;
+    let mut sec0 = [0u8; SECTOR_SIZE];
+    read_exact_at_offset(&opened.file, &mut sec0, 0)?;
+    let sector0_sha256 = Sha256::hash_bytes(&sec0);
+    let table = parse_toob_sector(&sec0)?;
+    if table.entries.len() != 3 {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "expected 3-entry Split-TOOB (type=0 + type=2 + type=1), found {} entries",
+            table.entries.len()
+        )));
+    }
+    let kern = table
+        .entries
+        .iter()
+        .find(|e| e.kind == TOOB_TYPE_KERNEL)
+        .ok_or_else(|| {
+            OptionA2Error::IntegrityMismatch("Split-TOOB missing type=0 kernel entry".to_string())
+        })?;
+    let cmd = table
+        .entries
+        .iter()
+        .find(|e| e.kind == TOOB_TYPE_CMDLINE)
+        .ok_or_else(|| {
+            OptionA2Error::IntegrityMismatch("Split-TOOB missing type=2 cmdline entry".to_string())
+        })?;
+    let initrd = table
+        .entries
+        .iter()
+        .find(|e| e.kind == TOOB_TYPE_INITRD)
+        .ok_or_else(|| {
+            OptionA2Error::IntegrityMismatch("Split-TOOB missing type=1 initrd entry".to_string())
+        })?;
+
+    if kern.start_sector != LINUX7_KERNEL_START_SECTOR
+        || kern.num_sectors != expected_kernel_sectors
+        || kern.payload_bytes as usize != kernel_dtb.len()
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "Split-TOOB type=0 mismatch: got start={} secs={} bytes={}, expected start={LINUX7_KERNEL_START_SECTOR} secs={expected_kernel_sectors} bytes={}",
+            kern.start_sector,
+            kern.num_sectors,
+            kern.payload_bytes,
+            kernel_dtb.len()
+        )));
+    }
+    if cmd.start_sector != LINUX7_CMDLINE_SECTOR || cmd.num_sectors != 1 {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "Split-TOOB type=2 mismatch: got start={} secs={}, expected start={LINUX7_CMDLINE_SECTOR} secs=1",
+            cmd.start_sector, cmd.num_sectors
+        )));
+    }
+    let expected_initrd_start = align_up_u32(
+        LINUX7_KERNEL_START_SECTOR + expected_kernel_sectors,
+        SPLIT_INITRD_ALIGN_SECTORS,
+    )
+    .unwrap();
+    if initrd.start_sector != expected_initrd_start
+        || (initrd.payload_bytes as usize) < base_initramfs.len()
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "Split-TOOB type=1 geometry mismatch: start={} (expected {expected_initrd_start}) bytes={} (< base {})",
+            initrd.start_sector,
+            initrd.payload_bytes,
+            base_initramfs.len()
+        )));
+    }
+    simulate_ibc_ffx_read_ok(kern.start_sector, kern.num_sectors, FFX00_TOTAL_SECTORS)?;
+    simulate_ibc_ffx_read_ok(cmd.start_sector, cmd.num_sectors, FFX00_TOTAL_SECTORS)?;
+    simulate_ibc_ffx_read_ok(initrd.start_sector, initrd.num_sectors, FFX00_TOTAL_SECTORS)?;
+
+    let mut cmd_buf = [0u8; SECTOR_SIZE];
+    read_exact_at_offset(
+        &opened.file,
+        &mut cmd_buf,
+        (LINUX7_CMDLINE_SECTOR as u64) * (SECTOR_SIZE as u64),
+    )?;
+    let nul_pos = cmd_buf.iter().position(|&b| b == 0).ok_or_else(|| {
+        OptionA2Error::IntegrityMismatch("type=2 cmdline sector is not NUL-terminated".to_string())
+    })?;
+    if nul_pos == 0 {
+        return Err(OptionA2Error::IntegrityMismatch(
+            "type=2 cmdline sector is empty".to_string(),
+        ));
+    }
+    let cmdline = std::str::from_utf8(&cmd_buf[..nul_pos])
+        .map_err(|e| OptionA2Error::IntegrityMismatch(format!("non-UTF-8 cmdline: {e}")))?
+        .to_string();
+
+    let kern_sha = hash_range(
+        &opened.file,
+        (LINUX7_KERNEL_START_SECTOR as u64) * (SECTOR_SIZE as u64),
+        kernel_dtb.len() as u64,
+    )?;
+    if kern_sha != expected_kernel_sha {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "stored Split-TOOB kernel SHA-256 mismatch: got {kern_sha}, expected {expected_kernel_sha}"
+        )));
+    }
+
+    let initrd_off = (initrd.start_sector as u64) * (SECTOR_SIZE as u64);
+    let stored_base_sha = hash_range(&opened.file, initrd_off, base_initramfs.len() as u64)?;
+    if stored_base_sha != expected_base_sha {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "stored Split-TOOB base initramfs prefix SHA-256 mismatch: got {stored_base_sha}, expected {expected_base_sha}"
+        )));
+    }
+    let initrd_total_sha256 = hash_range(&opened.file, initrd_off, initrd.payload_bytes as u64)?;
+
+    let stock_sha = hash_stock_protected(&opened.file)?;
+    if let Some(expected) = expected_stock_sha256
+        && stock_sha != expected
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "Stock protected sectors 1..={STOCK_PROTECTED_LAST_SECTOR_INCL} SHA-256 mismatch: got {stock_sha}, expected {expected}"
+        )));
+    }
+
+    let mut embedded_stock_verified = false;
+    let pad_n = cpio::concat_pad_len(base_initramfs.len());
+    let trailer_rel_start = base_initramfs.len() + pad_n;
+    if (initrd.payload_bytes as usize) > trailer_rel_start {
+        let trailer_len = (initrd.payload_bytes as usize) - trailer_rel_start;
+        let mut trailer_buf = vec![0u8; trailer_len];
+        read_exact_at_offset(
+            &opened.file,
+            &mut trailer_buf,
+            initrd_off + (trailer_rel_start as u64),
+        )?;
+        let entries = cpio::parse_newc_entries(&trailer_buf)?;
+        let stock_entry = entries
+            .iter()
+            .find(|e| e.name == cpio::STOCK_EMBED_CPIO_PATH)
+            .ok_or_else(|| {
+                OptionA2Error::IntegrityMismatch(format!(
+                    "Split-TOOB CPIO trailer missing `{}`",
+                    cpio::STOCK_EMBED_CPIO_PATH
+                ))
+            })?;
+        if stock_entry.data.len() != STOCK_EMBED_BYTES {
+            return Err(OptionA2Error::IntegrityMismatch(format!(
+                "embedded `{}` size {} != expected {STOCK_EMBED_BYTES}",
+                cpio::STOCK_EMBED_CPIO_PATH,
+                stock_entry.data.len()
+            )));
+        }
+        validate_factory_sector0(&stock_entry.data[..SECTOR_SIZE])?;
+        if let Some(fs0_path) = factory_sector0_path {
+            let expected_s0 = read_bounded_regular(fs0_path, SECTOR_SIZE as u64)?;
+            if stock_entry.data[..SECTOR_SIZE] != expected_s0[..] {
+                return Err(OptionA2Error::IntegrityMismatch(
+                    "embedded /lib/stock/ffx00-stock.bin sector 0 does not match --factory-sector0"
+                        .to_string(),
+                ));
+            }
+        }
+        // Verify embedded sectors 1..=7,783 match live /dev/ffx00 sectors 1..=7,783 bit-for-bit!
+        let live_1_7783_sha = hash_range(
+            &opened.file,
+            SECTOR_SIZE as u64,
+            (STOCK_EMBED_BYTES - SECTOR_SIZE) as u64,
+        )?;
+        let emb_1_7783_sha = Sha256::hash_bytes(&stock_entry.data[SECTOR_SIZE..]);
+        if emb_1_7783_sha != live_1_7783_sha {
+            return Err(OptionA2Error::IntegrityMismatch(format!(
+                "embedded /lib/stock/ffx00-stock.bin sectors 1..=7,783 SHA-256 ({emb_1_7783_sha}) != live target ({live_1_7783_sha})"
+            )));
+        }
+        embedded_stock_verified = true;
+    }
+
+    Ok(SplitVerifyReport {
+        sector0_sha256,
+        stock_protected_sha256: stock_sha,
+        kernel_sha256: kern_sha,
+        base_initramfs_sha256: stored_base_sha,
+        initrd_total_sha256,
+        embedded_stock_verified,
+        cmdline,
+        kernel_bytes: kernel_dtb.len(),
+        kernel_sectors: kern.num_sectors,
+        initrd_start_sector: initrd.start_sector,
+        initrd_bytes: initrd.payload_bytes as usize,
+        initrd_sectors: initrd.num_sectors,
+        tail_margin_sectors: FFX00_TOTAL_SECTORS - (initrd.start_sector + initrd.num_sectors),
+    })
 }
 
 /// 100% read-only inspection of a `/dev/ffx00` device or mock image.

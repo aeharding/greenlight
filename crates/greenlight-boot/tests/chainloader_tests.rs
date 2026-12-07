@@ -4554,11 +4554,11 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
         extract_stock_from_toob_bytes, plan_stock_kexec, validate_kexec_segments,
     };
 
-    // 1. Verify exact 1036-byte ARMv7 hardware-quiesce + register-fixup shim assembled from
+    // 1. Verify exact 1128-byte ARMv7 hardware-quiesce + register-fixup shim assembled from
     //    board/mazda-gen1/kexec/kexec_stock_shim.S (fits easily in 4 KiB page @ 0x10003000)
     let shim = build_arm_kexec_shim(DEFAULT_STOCK_MACH_TYPE, PHYS_ATAGS_ADDR, PHYS_STOCK_ZIMAGE);
     assert_eq!(shim.len(), ARM_SHIM_BYTES);
-    assert_eq!(shim.len(), 1036);
+    assert_eq!(shim.len(), 1128);
     assert!(shim.len() <= KEXEC_PAGE_SIZE);
     let shim_words: Vec<u32> = shim
         .as_chunks::<4>()
@@ -4567,29 +4567,30 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
         .map(|c| u32::from_le_bytes(*c))
         .collect();
     assert_eq!(shim_words[0], 0xf10c_00c0, "must start with cpsid if");
-    // Final jump sequence before uart_tag/literal pool (words 225..233)
+    // Final jump sequence before uart_tag/literal pool (words 247..255)
     assert_eq!(
-        &shim_words[225..233],
+        &shim_words[247..255],
         &[
             0xe3a0_0000, // mov r0, #0
             0xee07_0f15, // mcr p15, 0, r0, cr7, cr5, {0} (ICIALLU)
             0xee07_0fd5, // mcr p15, 0, r0, cr7, cr5, {6} (BPIALL)
             0xf57f_f04f, // dsb sy
             0xf57f_f06f, // isb sy
-            0xe59f_1060, // ldr r1, [pc, #96] -> lit_mach
-            0xe59f_2060, // ldr r2, [pc, #96] -> lit_atags
-            0xe59f_f060, // ldr pc, [pc, #96] -> lit_entry
+            0xe59f_1064, // ldr r1, [pc, #100] -> lit_mach
+            0xe59f_2064, // ldr r2, [pc, #100] -> lit_atags
+            0xe59f_f064, // ldr pc, [pc, #100] -> lit_entry
         ]
     );
     // All critical i.MX6Q quiesce MMIO bases & masks present in literal pool
     for expected_lit in [
         0x020a_4000u32, // GPIO3 (DO_WDI_DISABLE=1, DO_HOST1_PWR=0)
         0x020a_8000,    // GPIO4 (DO_OTG_PWR=0)
-        0x020c_4000,    // CCM (CCGR1/3/5/6)
+        0x020c_4000,    // CCM (CCGR1/3/5/6 incl. usdhc3)
         0x0218_4000,    // USB OTG/H1 (PORTSC1.PHCD=0, USBCMD, USBNC)
         0x020c_8000,    // ANATOP (PLL_USB1/PLL_USB2 lock = 0x3040 -> 0x80003040)
         0x020c_9000,    // USBPHY1 (+0x1000 = USBPHY2)
         0x020e_c000,    // SDMA
+        0x0219_8000,    // uSDHC3 (internal eMMC RSTA reset for Stock data_persist)
         0x020d_8000,    // SRC_SCR (IPU1/2 + GPU/VPU reset)
         0x0000_1008,    // SW_IPU1_RST | SW_IPU2_RST
         0x020c_8140,    // ANATOP_REG_CORE (VDDPU check)
@@ -4730,9 +4731,34 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
 
     let mut mock = MockKexecTransport::default();
     execute_stock_kexec(&plan, &mut mock, false).expect("execute kexec");
-    assert_eq!(mock.calls, vec!["sync", "kexec_load", "sync", "reboot_kexec"]);
+    assert_eq!(
+        mock.calls,
+        vec![
+            "sync",
+            "kexec_load",
+            "sync",
+            "prepare_emmc_user_area",
+            "reboot_kexec"
+        ]
+    );
     assert_eq!(mock.last_entry, Some(PHYS_SHIM_PAGE));
     assert_eq!(mock.last_flags, Some(KEXEC_ARCH_ARM));
+
+    // Verify eMMC PARTITION_ACCESS=0 helper: missing -> Ok(false), regular 512B -> Ok(true),
+    // truncated -> Err, symlink -> Err.
+    let emmc_dir = TempDir::new("kexec-emmc-switch");
+    assert!(
+        !greenlight_boot::switch_emmc_to_user_area(&emmc_dir.path().join("absent")).unwrap()
+    );
+    let emmc_mock = emmc_dir.path().join("mmcblk0");
+    fs::write(&emmc_mock, vec![0x5au8; 4096]).unwrap();
+    assert!(greenlight_boot::switch_emmc_to_user_area(&emmc_mock).unwrap());
+    let emmc_short = emmc_dir.path().join("short");
+    fs::write(&emmc_short, vec![0u8; 64]).unwrap();
+    assert!(greenlight_boot::switch_emmc_to_user_area(&emmc_short).is_err());
+    let emmc_link = emmc_dir.path().join("link");
+    std::os::unix::fs::symlink(&emmc_mock, &emmc_link).unwrap();
+    assert!(greenlight_boot::switch_emmc_to_user_area(&emmc_link).is_err());
 
     let mut mock_load_only = MockKexecTransport::default();
     execute_stock_kexec(&plan, &mut mock_load_only, true).expect("load only");
@@ -4884,4 +4910,350 @@ fn stock_linux_3_0_35_128kib_stack_safety_for_verify_and_vault() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn phase2b_kexec_stock_emmc_user_area_switch_and_missing_dev_fallback() {
+    use greenlight_boot::{
+        DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES,
+        KexecStockError, MockKexecTransport, StockKexecInputs, execute_stock_kexec,
+        plan_stock_kexec, switch_emmc_to_user_area,
+    };
+
+    let work = TempDir::new("kexec-stock-emmc-switch");
+
+    // 1. Missing eMMC device node (e.g., Phase 2A SD-only build) returns Ok(false).
+    assert!(!switch_emmc_to_user_area(&work.path().join("nonexistent-mmcblk0")).unwrap());
+
+    // 2. Present 512+ B mock eMMC returns Ok(true).
+    let good_emmc = work.path().join("mock-mmcblk0");
+    fs::write(&good_emmc, vec![0x5Au8; 4096]).unwrap();
+    assert!(switch_emmc_to_user_area(&good_emmc).unwrap());
+
+    // 3. Truncated < 512 B node fails closed.
+    let short_emmc = work.path().join("short-mmcblk0");
+    fs::write(&short_emmc, vec![0u8; 128]).unwrap();
+    assert!(matches!(
+        switch_emmc_to_user_area(&short_emmc),
+        Err(KexecStockError::Io(_))
+    ));
+
+    // 4. Symlink fails closed.
+    let sym_emmc = work.path().join("sym-mmcblk0");
+    std::os::unix::fs::symlink(&good_emmc, &sym_emmc).unwrap();
+    assert!(matches!(
+        switch_emmc_to_user_area(&sym_emmc),
+        Err(KexecStockError::InvalidInput(_))
+    ));
+
+    // 5. execute_stock_kexec invokes prepare_emmc_user_area right after final sync and before reboot!
+    let zimg = synthetic_zimage_bytes(b"STOCK-EMMC-HANDOFF");
+    let plan = plan_stock_kexec(StockKexecInputs {
+        zimage: zimg,
+        initrd: None,
+        cmdline: "console=ttymxc1,115200".to_string(),
+        mach_type: DEFAULT_STOCK_MACH_TYPE,
+        revision: DEFAULT_STOCK_ATAG_REVISION,
+        mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
+        expected_zimage_sha256: None,
+        expected_initrd_sha256: None,
+    })
+    .unwrap();
+    let mut mock = MockKexecTransport::default();
+    execute_stock_kexec(&plan, &mut mock, false).unwrap();
+    assert_eq!(
+        mock.calls,
+        vec![
+            "sync",
+            "kexec_load",
+            "sync",
+            "prepare_emmc_user_area",
+            "reboot_kexec",
+        ]
+    );
+}
+
+#[test]
+fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
+    use greenlight_boot::{
+        FlashHelperAction, FlashHelperBuildInputs, KexecStockError, Sha256,
+        build_flash_helper_initrd, extract_stock_from_toob_bytes, patch_cmdline_for_flash_helper,
+        validate_factory_sector0_for_helper,
+    };
+
+    // Helper: parse SVR4 newc CPIO entries up to TRAILER!!! and return (entries, end_offset).
+    fn parse_newc(buf: &[u8]) -> (Vec<(String, u32, Vec<u8>)>, usize) {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos + 110 <= buf.len() {
+            assert_eq!(&buf[pos..pos + 6], b"070701", "bad newc magic at {pos}");
+            let mode = u32::from_str_radix(std::str::from_utf8(&buf[pos + 14..pos + 22]).unwrap(), 16)
+                .unwrap();
+            let fsize =
+                usize::from_str_radix(std::str::from_utf8(&buf[pos + 54..pos + 62]).unwrap(), 16)
+                    .unwrap();
+            let nsize =
+                usize::from_str_radix(std::str::from_utf8(&buf[pos + 94..pos + 102]).unwrap(), 16)
+                    .unwrap();
+            let name = std::str::from_utf8(&buf[pos + 110..pos + 110 + nsize - 1])
+                .unwrap()
+                .to_string();
+            let data_start = (pos + 110 + nsize + 3) & !3;
+            let data = buf[data_start..data_start + fsize].to_vec();
+            pos = (data_start + fsize + 3) & !3;
+            if name == "TRAILER!!!" {
+                return (out, pos);
+            }
+            out.push((name, mode, data));
+        }
+        panic!("missing TRAILER!!! in newc CPIO");
+    }
+
+    // Build synthetic Stock 3.0.35 TOOB image (sector 0 + zImage + cmdline + gzip-magic initrd).
+    let stock_zimg = synthetic_zimage_bytes(b"STOCK-3.0.35-ZIMAGE-FH");
+    let stock_cmd = b"console=ttymxc1,115200 lpj=8495104 ldb=sin0 init=/old rdinit=/legacy";
+    let mut stock_initrd = vec![0x1f, 0x8b, 0x08, 0x00]; // gzip magic
+    stock_initrd.extend((0..2048).map(|i| (i as u8).wrapping_mul(31)));
+
+    let z_secs = stock_zimg.len().div_ceil(512);
+    let c_start = 1 + z_secs;
+    let i_start = c_start + 1;
+    let i_secs = stock_initrd.len().div_ceil(512);
+    let total_secs = i_start + i_secs;
+    let mut toob_img = vec![0u8; total_secs * 512];
+    toob_img[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
+    toob_img[4..8].copy_from_slice(&3u32.to_le_bytes());
+    let mut put_entry = |idx: usize, kind: u32, pbytes: usize, start: usize, nsec: usize| {
+        let off = 0x40 + idx * 20;
+        toob_img[off..off + 4].copy_from_slice(&kind.to_le_bytes());
+        toob_img[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
+        toob_img[off + 8..off + 12].copy_from_slice(&(pbytes as u32).to_le_bytes());
+        toob_img[off + 12..off + 16].copy_from_slice(&(start as u32).to_le_bytes());
+        toob_img[off + 16..off + 20].copy_from_slice(&(nsec as u32).to_le_bytes());
+    };
+    put_entry(0, 0, stock_zimg.len(), 1, z_secs);
+    put_entry(1, 2, stock_cmd.len(), c_start, 1);
+    put_entry(2, 1, stock_initrd.len(), i_start, i_secs);
+    toob_img[512..512 + stock_zimg.len()].copy_from_slice(&stock_zimg);
+    toob_img[c_start * 512..c_start * 512 + stock_cmd.len()].copy_from_slice(stock_cmd);
+    toob_img[i_start * 512..i_start * 512 + stock_initrd.len()].copy_from_slice(&stock_initrd);
+
+    let extracted = extract_stock_from_toob_bytes(&toob_img).expect("extract TOOB");
+    validate_factory_sector0_for_helper(&extracted.factory_sector0).expect("valid Stock s0");
+    assert_eq!(extracted.initrd.as_deref(), Some(stock_initrd.as_slice()));
+
+    // Cmdline patcher strips old rdinit=/init= and appends rdinit=/gl-flash-helper.
+    let patched = patch_cmdline_for_flash_helper(&extracted.cmdline);
+    assert_eq!(
+        patched,
+        "console=ttymxc1,115200 lpj=8495104 ldb=sin0 rdinit=/gl-flash-helper"
+    );
+    assert_eq!(
+        patch_cmdline_for_flash_helper("quiet"),
+        "quiet console=ttymxc1,115200 rdinit=/gl-flash-helper"
+    );
+
+    // Fake static ARMv7 ELF for option-a2-ffx00
+    let mut fake_elf = vec![0x7f, b'E', b'L', b'F', 1, 1, 1, 0];
+    fake_elf.resize(1024, 0xCC);
+    let stock_sha = Sha256::hash_bytes(&toob_img[512..]);
+
+    // 1. Uninstall flash-helper initrd: overlay_cpio || stock_initrd
+    let un_res = build_flash_helper_initrd(&FlashHelperBuildInputs {
+        stock_initrd: &stock_initrd,
+        factory_sector0: &extracted.factory_sector0,
+        option_a2_bin: &fake_elf,
+        action: FlashHelperAction::Uninstall {
+            restore_erased_fill: true,
+        },
+        expected_stock_sha256: Some(stock_sha),
+    })
+    .expect("build uninstall initrd");
+    let (entries, end_off) = parse_newc(&un_res.initrd);
+    assert_eq!(end_off, un_res.overlay_bytes);
+    assert_eq!(
+        &un_res.initrd[end_off..],
+        stock_initrd.as_slice(),
+        "Stock gzip initrd must follow overlay cleanly with zero trailing bytes"
+    );
+    let map: std::collections::HashMap<_, _> =
+        entries.into_iter().map(|(k, m, d)| (k, (m, d))).collect();
+    assert_eq!(map["gl-flash-helper"].0, 0o100_755);
+    assert_eq!(map["gl-flash-helper"].1, fake_elf);
+    assert_eq!(map["gl-fh/factory-sector0.bin"].1, extracted.factory_sector0);
+    let env_txt = std::str::from_utf8(&map["gl-fh/action.env"].1).unwrap();
+    assert!(env_txt.contains("GL_FH_ACTION=uninstall\n"));
+    assert!(env_txt.contains("GL_FH_RESTORE_ERASED_FILL=1\n"));
+    assert!(env_txt.contains(&format!("GL_FH_EXPECTED_STOCK_SHA256={stock_sha}\n")));
+
+    // 2. Update (Split-TOOB) flash-helper initrd
+    let upd_kern = synthetic_zimage_bytes(b"LINUX7-UPDATE-V2");
+    let upd_ir = vec![0x28u8, 0xb5, 0x2f, 0xfd, 1, 2, 3, 4, 5, 6, 7, 8];
+    let upd_k_sha = Sha256::hash_bytes(&upd_kern);
+    let upd_i_sha = Sha256::hash_bytes(&upd_ir);
+
+    let upd_res = build_flash_helper_initrd(&FlashHelperBuildInputs {
+        stock_initrd: &stock_initrd,
+        factory_sector0: &extracted.factory_sector0,
+        option_a2_bin: &fake_elf,
+        action: FlashHelperAction::Update {
+            kernel: upd_kern.clone(),
+            initramfs: Some(upd_ir.clone()),
+            target_cmdline: "greenlight.direct_ibc=1 ver=2".to_string(),
+            expected_kernel_sha256: upd_k_sha,
+            expected_initramfs_sha256: Some(upd_i_sha),
+            embed_stock_cpio: true,
+        },
+        expected_stock_sha256: Some(stock_sha),
+    })
+    .expect("build update initrd");
+    let (u_entries, u_end) = parse_newc(&upd_res.initrd);
+    assert_eq!(&upd_res.initrd[u_end..], stock_initrd.as_slice());
+    let umap: std::collections::HashMap<_, _> =
+        u_entries.into_iter().map(|(k, m, d)| (k, (m, d))).collect();
+    assert_eq!(umap["gl-fh/kernel.dtb"].1, upd_kern);
+    assert_eq!(umap["gl-fh/initramfs.bin"].1, upd_ir);
+    let uenv = std::str::from_utf8(&umap["gl-fh/action.env"].1).unwrap();
+    assert!(uenv.contains("GL_FH_ACTION=update\n"));
+    assert!(uenv.contains("GL_FH_CMDLINE=greenlight.direct_ibc=1 ver=2\n"));
+    assert!(uenv.contains(&format!("GL_FH_KERNEL_SHA256={upd_k_sha}\n")));
+    assert!(uenv.contains(&format!("GL_FH_INITRAMFS_SHA256={upd_i_sha}\n")));
+
+    // 3. Fail-closed rejections: non-ELF binary, bad sector 0, tampered SHA, unsafe cmdline
+    assert!(matches!(
+        build_flash_helper_initrd(&FlashHelperBuildInputs {
+            stock_initrd: &stock_initrd,
+            factory_sector0: &extracted.factory_sector0,
+            option_a2_bin: b"not-an-elf-binary-at-all-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad",
+            action: FlashHelperAction::Uninstall {
+                restore_erased_fill: false
+            },
+            expected_stock_sha256: None,
+        }),
+        Err(KexecStockError::InvalidInput(_))
+    ));
+    let mut bad_s0 = extracted.factory_sector0;
+    bad_s0[0x40 + 12..0x40 + 16].copy_from_slice(&8208u32.to_le_bytes()); // Option A2, not Stock!
+    assert!(matches!(
+        validate_factory_sector0_for_helper(&bad_s0),
+        Err(KexecStockError::InvalidInput(_))
+    ));
+    let wrong_sha = Sha256::hash_bytes(b"wrong");
+    assert!(matches!(
+        build_flash_helper_initrd(&FlashHelperBuildInputs {
+            stock_initrd: &stock_initrd,
+            factory_sector0: &extracted.factory_sector0,
+            option_a2_bin: &fake_elf,
+            action: FlashHelperAction::Update {
+                kernel: upd_kern.clone(),
+                initramfs: None,
+                target_cmdline: "greenlight.direct_ibc=1".to_string(),
+                expected_kernel_sha256: wrong_sha,
+                expected_initramfs_sha256: None,
+                embed_stock_cpio: true,
+            },
+            expected_stock_sha256: None,
+        }),
+        Err(KexecStockError::IntegrityMismatch(_))
+    ));
+    assert!(matches!(
+        build_flash_helper_initrd(&FlashHelperBuildInputs {
+            stock_initrd: &stock_initrd,
+            factory_sector0: &extracted.factory_sector0,
+            option_a2_bin: &fake_elf,
+            action: FlashHelperAction::Update {
+                kernel: upd_kern.clone(),
+                initramfs: None,
+                target_cmdline: "greenlight.direct_ibc=1;rm -rf /".to_string(),
+                expected_kernel_sha256: upd_k_sha,
+                expected_initramfs_sha256: None,
+                embed_stock_cpio: true,
+            },
+            expected_stock_sha256: None,
+        }),
+        Err(KexecStockError::InvalidInput(_))
+    ));
+
+    // 4. CLI E2E `--dry-run` for locked Uninstall & Split-TOOB Update invocations!
+    let work = TempDir::new("kexec-stock-fh-cli");
+    let toob_path = work.path().join("ffx00-stock.bin");
+    let a2_path = work.path().join("option-a2-ffx00");
+    let k_path = work.path().join("zImage-v2-dtb");
+    let ir_path = work.path().join("initramfs-v2.cpio.zst");
+    fs::write(&toob_path, &toob_img).unwrap();
+    fs::write(&a2_path, &fake_elf).unwrap();
+    fs::write(&k_path, &upd_kern).unwrap();
+    fs::write(&ir_path, &upd_ir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let out_un = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--ffx00-image",
+            toob_path.to_str().unwrap(),
+            "--flash-helper-action",
+            "uninstall",
+            "--restore-erased-fill",
+            "--option-a2-bin",
+            a2_path.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run kexec-stock uninstall dry-run");
+    assert!(
+        out_un.status.success(),
+        "uninstall dry-run failed: {}",
+        String::from_utf8_lossy(&out_un.stderr)
+    );
+    let stdout_un = String::from_utf8_lossy(&out_un.stdout);
+    assert!(stdout_un.contains("flash_helper_action=uninstall"));
+    assert!(stdout_un.contains("segments=4"));
+
+    let out_up = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--ffx00-image",
+            toob_path.to_str().unwrap(),
+            "--flash-helper-action",
+            "update",
+            "--kernel",
+            k_path.to_str().unwrap(),
+            "--initramfs",
+            ir_path.to_str().unwrap(),
+            "--cmdline",
+            "greenlight.direct_ibc=1 ver=2",
+            "--expected-kernel-sha256",
+            &upd_k_sha.to_string(),
+            "--expected-initramfs-sha256",
+            &upd_i_sha.to_string(),
+            "--option-a2-bin",
+            a2_path.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run kexec-stock update dry-run");
+    assert!(
+        out_up.status.success(),
+        "update dry-run failed: {}",
+        String::from_utf8_lossy(&out_up.stderr)
+    );
+    let stdout_up = String::from_utf8_lossy(&out_up.stdout);
+    assert!(stdout_up.contains("flash_helper_action=update"));
+    assert!(stdout_up.contains("segments=4"));
+
+    // Fail-closed: update missing --expected-kernel-sha256 rejected with exit 1.
+    let bad_cli = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--ffx00-image",
+            toob_path.to_str().unwrap(),
+            "--flash-helper-action",
+            "update",
+            "--kernel",
+            k_path.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run bad update CLI");
+    assert_eq!(bad_cli.status.code(), Some(1));
 }
