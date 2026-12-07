@@ -10,13 +10,17 @@
 //!   Home top-left CarPlay jump, 3-bead liquid-mercury tap, FM/USB tabs & presets/tracks).
 //! - FMVSS 111 safety rule: touch NEVER dismisses Reverse while hardware reverse is engaged.
 
-use super::data::{preset_center_x, settings_cat_index_at_x, FM_PRESETS, HOME_ITEMS, HOME_STOP_MAPS};
+use super::data::{
+    preset_center_x, settings_cat_index_at_x, SettingRowId, FM_PRESETS, HOME_ITEMS,
+    HOME_STOP_CARPLAY, HOME_STOP_MAPS,
+};
+use super::settings::settings_row_screen_y;
 use super::springs::rubber_band;
 use super::{
-    AudioSource, AudioStream, ConfirmKind, FmMode, KodoAction, KodoEngine, LifecycleOpState,
-    Screen, SettingKind, SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind,
-    UninstallHoldSource, VolHudPhase, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS,
-    STANDBY_ROW_PITCH, STANDBY_ROW_TOP,
+    ease_out_cubic_01, AudioSource, AudioStream, ConfirmKind, FmMode, KodoAction, KodoEngine,
+    LifecycleOpState, Screen, SettingKind, SettingsRowAction, SettingsZone, StandbyMode,
+    TouchEventKind, UninstallHoldSource, VolHudPhase, SET_ROW_PITCH, SET_ROW_TOP,
+    SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +28,7 @@ pub(crate) enum DragMode {
     Tap,
     Vol,
     HomeSwipe,
+    DeviceSwipe,
     SetScroll,
     SetSlider,
     FmWave,
@@ -69,6 +74,7 @@ impl KodoEngine {
         // Mid-glide iOS touch catch: touching while gliding catches right at current visual offset.
         if self.screen == Screen::Home {
             self.springs.home_scroll.vel = 0.0;
+            self.springs.dev_pos_s.vel = 0.0;
         }
         if self.screen == Screen::Settings && y >= 142.0 {
             self.springs.set_scroll_y.vel = 0.0;
@@ -91,7 +97,11 @@ impl KodoEngine {
             vy: 0.0,
             moved: false,
             mode: DragMode::Tap,
-            home_start_scroll: self.springs.home_scroll.v,
+            home_start_scroll: if self.device_horizon_open {
+                self.springs.dev_pos_s.v
+            } else {
+                self.springs.home_scroll.v
+            },
             scroll_start_y: self.springs.set_scroll_y.v,
             slider_cat_idx: 0,
             slider_row_idx: 0,
@@ -105,7 +115,8 @@ impl KodoEngine {
             && self.effective_vol_alpha() > 0.35
             && x >= 680.0
             && (68.0..=412.0).contains(&y)
-            && (self.screen == Screen::Reverse || self.confirm.is_none())
+            && (self.screen == Screen::Reverse
+                || (self.confirm.is_none() && !self.is_lifecycle_op_blocking_input()))
         {
             drag.mode = DragMode::Vol;
             drag.moved = true;
@@ -120,7 +131,7 @@ impl KodoEngine {
             return;
         }
 
-        // If Confirmation or Device Action Overlay is active (and not in Reverse), capture cleanly!
+        // If Confirmation Overlay is active (and not in Reverse), capture cleanly!
         if self.screen != Screen::Reverse && self.confirm.is_some() {
             if self.confirm == Some(ConfirmKind::UninstallHold) {
                 if y >= 340.0 && x >= 400.0 {
@@ -130,10 +141,6 @@ impl KodoEngine {
                     self.confirm_focus_right = false;
                 }
             }
-            self.drag = Some(drag);
-            return;
-        }
-        if self.screen != Screen::Reverse && self.device_action.is_some() {
             self.drag = Some(drag);
             return;
         }
@@ -245,10 +252,20 @@ impl KodoEngine {
                 self.drag = Some(drag);
                 return;
             } else if self.screen == Screen::Home && dx.abs() > dy.abs() {
-                drag.mode = DragMode::HomeSwipe;
-                drag.moved = true;
-                self.home_dragging = true;
-            } else if self.screen == Screen::Settings && drag.y0 >= 142.0 {
+                if self.pairing_horizon_open {
+                    // Stay calm during Bluetooth pairing view
+                } else if self.device_horizon_open {
+                    drag.mode = DragMode::DeviceSwipe;
+                    drag.moved = true;
+                } else {
+                    drag.mode = DragMode::HomeSwipe;
+                    drag.moved = true;
+                    self.home_dragging = true;
+                }
+            } else if self.screen == Screen::Settings
+                && drag.y0 >= 142.0
+                && self.expanded_phone_idx.is_none()
+            {
                 let hit_i = ((drag.y0 + self.springs.set_scroll_y.v - SET_ROW_TOP) / SET_ROW_PITCH)
                     .round() as isize;
                 let row_len = self.settings[self.set_cat_idx].rows.len() as isize;
@@ -280,6 +297,25 @@ impl KodoEngine {
             }
         }
 
+        if drag.mode == DragMode::DeviceSwipe {
+            let max_stop = self.paired_devices.len() as f32;
+            let raw = drag.home_start_scroll - dx / 250.0;
+            let s = if raw < 0.0 {
+                rubber_band(raw, 0.72)
+            } else if raw > max_stop {
+                max_stop + rubber_band(raw - max_stop, 0.72)
+            } else {
+                raw
+            };
+            self.springs.dev_pos_s.v = s;
+            self.springs.dev_pos_s.target = s;
+            self.springs.dev_pos_s.vel = ((-drag.vx / 250.0) * 0.35).clamp(-4.0, 4.0);
+            let nearest = (s.round() as i32).clamp(0, max_stop as i32) as usize;
+            self.dev_idx = nearest;
+            self.drag = Some(drag);
+            return;
+        }
+
         if drag.mode == DragMode::HomeSwipe {
             // 1:1 live finger-tracked Home Horizon with Apple iOS dampened rubber-band overscroll
             let max_stop = (HOME_ITEMS.len() - 1) as f32;
@@ -302,7 +338,7 @@ impl KodoEngine {
             if nearest != self.home_idx {
                 self.home_idx = nearest;
                 if nearest != 0 {
-                    self.user_navigated_from_boot = true;
+                    self.disarm_boot_auto_launch();
                 }
             }
             self.sync_home_drag_backdrops();
@@ -353,6 +389,16 @@ impl KodoEngine {
                 self.map_pan_vy_px = rel_vy.clamp(-2000.0, 2000.0);
                 return;
             }
+            DragMode::DeviceSwipe => {
+                let max_stop = self.paired_devices.len() as i32;
+                let vel_stops = (-rel_vx / 250.0).clamp(-10.0, 10.0);
+                let projected = self.springs.dev_pos_s.v + vel_stops * 0.22;
+                let target_idx = (projected.round() as i32).clamp(0, max_stop) as usize;
+                self.dev_idx = target_idx;
+                self.springs.dev_pos_s.target = target_idx as f32;
+                self.springs.dev_pos_s.vel = vel_stops;
+                return;
+            }
             DragMode::HomeSwipe => {
                 // iOS inertial flick velocity projection + momentum handoff into spring
                 let vel_stops = (-rel_vx / 260.0).clamp(-10.0, 10.0);
@@ -361,7 +407,7 @@ impl KodoEngine {
                     (projected.round() as i32).clamp(0, (HOME_ITEMS.len() - 1) as i32) as usize;
                 self.home_idx = target_idx;
                 if target_idx != 0 {
-                    self.user_navigated_from_boot = true;
+                    self.disarm_boot_auto_launch();
                 }
                 self.springs.home_scroll.target = target_idx as f32;
                 self.springs.home_scroll.vel = vel_stops;
@@ -445,29 +491,11 @@ impl KodoEngine {
             return;
         }
 
-        // Commander-first Device Action Overlay touch parity (3 spacious targets at x=185/400/615, y=310..430; tap outside dismisses)
-        if let Some(ref mut da) = self.device_action {
-            if (310.0..=440.0).contains(&y) {
-                let idx = if x < 292.0 {
-                    0
-                } else if x < 508.0 {
-                    1
-                } else {
-                    2
-                };
-                da.focus_idx = idx;
-                self.confirm_device_action();
-            } else {
-                self.cancel_device_action();
-            }
-            return;
-        }
-
         match self.screen {
             Screen::Reverse => {}
             Screen::CarPlay => {
                 if x < 84.0 && y > 395.0 {
-                    self.user_navigated_from_boot = true;
+                    self.disarm_boot_auto_launch();
                     self.go_screen(Screen::Home);
                 }
             }
@@ -501,11 +529,15 @@ impl KodoEngine {
                                     if idx < self.paired_devices.len() {
                                         if self.paired_devices[idx].connecting {
                                             self.cancel_connecting_device();
+                                        } else if self.paired_devices[idx].connected
+                                            && self.carplay_live
+                                        {
+                                            self.go_screen(Screen::CarPlay);
                                         } else {
-                                            self.open_device_action(idx);
+                                            self.initiate_connect_device(idx, true);
                                         }
                                     } else {
-                                        self.enter_carplay_standby(true);
+                                        self.start_pairing_horizon(Screen::Home, false);
                                     }
                                 }
                             }
@@ -563,9 +595,55 @@ impl KodoEngine {
                 }
             }
             Screen::Home => {
+                // In-Place Bloomed Pairing Horizon touch parity
+                if self.pairing_horizon_open {
+                    if y < 78.0 && (280.0..=520.0).contains(&x) {
+                        self.exit_pairing_horizon();
+                    } else if y >= 365.0 {
+                        self.cmd_push();
+                    }
+                    return;
+                }
+                // Spatial Device Horizon touch parity (NO top-left `<`; top-center "CarPlay" lifts back!)
+                if self.device_horizon_open {
+                    if y < 78.0 && (280.0..=520.0).contains(&x) {
+                        self.close_device_horizon(false);
+                        return;
+                    }
+                    let stops_len = self.paired_devices.len() + 1;
+                    if (406.0..=458.0).contains(&y) {
+                        let pitch = 20.0f32;
+                        let sx = 400.0 - ((stops_len.saturating_sub(1)) as f32 * pitch) * 0.5;
+                        let half_span = ((stops_len.saturating_sub(1)) as f32 * pitch) * 0.5 + 24.0;
+                        if (x - 400.0).abs() <= half_span {
+                            let idx = (((x - sx) / pitch).round() as i32)
+                                .clamp(0, stops_len.saturating_sub(1) as i32)
+                                as usize;
+                            self.dev_idx = idx;
+                            return;
+                        }
+                    }
+                    if x < 245.0 {
+                        self.cmd_rotate(-1);
+                    } else if x > 555.0 {
+                        self.cmd_rotate(1);
+                    } else if (105.0..=375.0).contains(&y) {
+                        self.cmd_push();
+                    }
+                    return;
+                }
                 // Top-left live CarPlay dot + Wi-Fi jumps straight back into CarPlay
                 if y < 64.0 && x < 104.0 && self.carplay_live {
                     self.go_screen(Screen::CarPlay);
+                    return;
+                }
+                // Stop 0 below-horizon phone/⌄ cue triggers exact same Down-Bump into Spatial Device Horizon!
+                if self.home_idx == HOME_STOP_CARPLAY
+                    && self.can_down_bump_devices()
+                    && (220.0..=580.0).contains(&x)
+                    && (295.0..=405.0).contains(&y)
+                {
+                    self.open_device_horizon();
                     return;
                 }
                 // Bottom 4-bead liquid-mercury indicator jumps straight to stop 0..3
@@ -574,7 +652,7 @@ impl KodoEngine {
                     let b = (((x - 349.0) / 34.0).round() as i32).clamp(0, max_b) as usize;
                     self.home_idx = b;
                     if b != 0 {
-                        self.user_navigated_from_boot = true;
+                        self.disarm_boot_auto_launch();
                     }
                     return;
                 }
@@ -587,8 +665,12 @@ impl KodoEngine {
                 }
             }
             Screen::Settings => {
-                // Unified top-left Touch Back chevron (<) returns cleanly to Home
+                // Unified top-left Touch Back chevron (<): collapses expanded phone row first, else returns to Home
                 if y < 64.0 && x < 72.0 {
+                    if self.expanded_phone_idx.is_some() {
+                        self.collapse_expanded_phone(false);
+                        return;
+                    }
                     if self.set_zone == SettingsZone::Adjust {
                         self.set_zone = SettingsZone::Pane;
                     }
@@ -615,6 +697,38 @@ impl KodoEngine {
                     self.go_screen(Screen::CarPlay);
                     return;
                 }
+                // Settings -> Phones Inline Expanded Row touch parity (x < 400 left action, x >= 400 instant Forget, outside collapses)
+                if let Some(exp_dev) = self.expanded_phone_idx {
+                    let rows = &self.settings[self.set_cat_idx].rows;
+                    if let Some(exp_row_i) = rows
+                        .iter()
+                        .position(|r| r.id == SettingRowId::CarPlayPairedDevice(exp_dev))
+                    {
+                        let exp_e = ease_out_cubic_01(self.springs.phone_expand_s.v.clamp(0.0, 1.0));
+                        let exp_y = settings_row_screen_y(
+                            rows,
+                            exp_row_i,
+                            Some(exp_dev),
+                            exp_e,
+                            self.springs.set_scroll_y.v,
+                        );
+                        let act_y = exp_y + 48.0;
+                        if (y - act_y).abs() < 34.0 {
+                            self.phone_inline_action = if x < 400.0 { 0 } else { 1 };
+                            self.springs.phone_inline_action_s.target =
+                                self.phone_inline_action as f32;
+                            self.execute_expanded_phone_action();
+                            return;
+                        }
+                        if y < exp_y - 34.0 || y > exp_y + 88.0 {
+                            self.collapse_expanded_phone(false);
+                            return;
+                        }
+                    } else {
+                        self.collapse_expanded_phone(false);
+                    }
+                    return;
+                }
                 // If adjusting an inline slider, tapping outside its row commits cleanly
                 if self.has_active_slider_row() {
                     let y_row = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH
@@ -628,6 +742,7 @@ impl KodoEngine {
                 }
                 if (64.0..142.0).contains(&y) {
                     if let Some(i) = settings_cat_index_at_x(x, self.settings.len()) {
+                        self.collapse_expanded_phone(true);
                         self.set_cat_idx = i;
                         self.set_row_idx = 0;
                         self.set_scroll_idx = 0;
@@ -670,15 +785,7 @@ impl KodoEngine {
                             }
                             SettingKind::Action { action, .. } => {
                                 if let SettingsRowAction::ConnectPairedDevice(dev_idx) = action {
-                                    if self
-                                        .paired_devices
-                                        .get(dev_idx)
-                                        .is_some_and(|d| d.connecting)
-                                    {
-                                        self.cancel_connecting_device();
-                                    } else {
-                                        self.open_device_action(dev_idx);
-                                    }
+                                    self.expand_settings_phone_row(dev_idx);
                                 } else {
                                     self.activate_settings_action(action);
                                 }

@@ -155,24 +155,19 @@ pub enum ReverseExitPhase {
     DissolvingToNative,
 }
 
-/// Kodo Device Action Overlay state for Commander-first paired iPhone actions (Drive #8 Option B).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeviceActionState {
-    pub index: usize,
-    pub name: StackStr<32>,
-    pub connected: bool,
-    /// 0 = Connect / Open CarPlay (default), 1 = Forget, 2 = Cancel.
-    pub focus_idx: usize,
+/// Future-proof phone projection transport kind (co-mingled CarPlay + Android Auto on one Horizon).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PhoneProjectionKind {
+    #[default]
+    CarPlay,
+    AndroidAuto,
 }
 
-impl DeviceActionState {
-    /// Horizontal center X for action button `focus_idx` (`0 -> 185`, `1 -> 400`, `2 -> 615`).
-    #[inline]
-    pub const fn focus_x_for(idx: usize) -> f32 {
-        match idx {
-            0 => 185.0,
-            1 => 400.0,
-            _ => 615.0,
+impl PhoneProjectionKind {
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::CarPlay => "CarPlay",
+            Self::AndroidAuto => "Android Auto",
         }
     }
 }
@@ -549,12 +544,6 @@ pub enum ConfirmKind {
     RebootToStock,
     /// 2-step safety confirmation for `Clear All Pairings`. Default focus: Left (`"Cancel"`).
     ClearPairings,
-    /// 2-step safety confirmation for forgetting a single paired iPhone. Default focus: Left (`"Cancel"`).
-    ForgetPairedDevice {
-        index: usize,
-        name: StackStr<32>,
-        connected: bool,
-    },
     /// Uninstall Step 1 (`[Cancel] · Continue`, default Left `"Cancel"`).
     UninstallStep1,
     /// Uninstall Step 2 (`[Cancel] · Hold to Uninstall`, 2.0 s continuous hold, default Left `"Cancel"`).
@@ -578,18 +567,29 @@ impl ConfirmKind {
     }
 }
 
-/// Zero-allocation paired iPhone descriptor for Standby Mode 2 & Settings -> CarPlay (#28).
+/// Zero-allocation paired phone descriptor for Spatial Device Horizon & Settings -> Phones (#28).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairedDeviceUi {
     pub name: StackStr<32>,
+    pub projection: PhoneProjectionKind,
     pub connected: bool,
     pub connecting: bool,
 }
 
 impl PairedDeviceUi {
     pub fn new(name: &str, connected: bool, connecting: bool) -> Self {
+        Self::new_with_projection(name, PhoneProjectionKind::CarPlay, connected, connecting)
+    }
+
+    pub fn new_with_projection(
+        name: &str,
+        projection: PhoneProjectionKind,
+        connected: bool,
+        connecting: bool,
+    ) -> Self {
         Self {
             name: StackStr::from_str_trunc(name),
+            projection,
             connected,
             connecting,
         }
@@ -813,12 +813,15 @@ pub enum KodoAction {
     /// Issue #28: Immediately turn BlueZ Discoverable + Pairable OFF (WL1285Q coex #11).
     /// `expired == true` indicates the 120 s timed window elapsed naturally.
     CancelBtPairing { expired: bool },
-    /// Issue #28: Request connection to paired iPhone index `idx`.
+    /// Issue #28: Request connection to paired phone index `idx` (auto-disconnecting any active other phone).
     ConnectPairedDevice(usize),
+    /// Drive #8: Disconnect active session for paired phone `index` (verified by `name`) without
+    /// removing its Bluetooth bond or shrinking persistent vaults (`clear_bt_last: false`).
+    DisconnectPairedDevice { index: usize, name: StackStr<32> },
     /// Drive #5: Cancel an in-flight Bluetooth/CarPlay connection attempt from the paired list.
     CancelBtConnect,
-    /// Drive #5: Driver confirmed 2-step removal of paired iPhone index `idx` (with target `name`
-    /// guard so async / same-frame list reorders fail closed and never delete the wrong device).
+    /// Drive #8: Instant 1-push removal of paired phone `index` (with target `name` guard so async
+    /// same-frame list reorders fail closed and never delete the wrong phone).
     ForgetPairedDevice { index: usize, name: StackStr<32> },
     /// Issue #28: Driver accepted or rejected 6-digit Bluetooth SSP confirmation.
     RespondSspConfirm { accepted: bool },
@@ -1039,10 +1042,20 @@ pub struct KodoFrameState {
     pub pairing_expired: bool,
     pub bt_adapter_name: StackStr<32>,
 
-    // Commander-First Device Action Overlay (Drive #8 Option B; 0 ms Reverse preempted!)
-    pub device_action_active: Option<DeviceActionState>,
-    pub device_action_w: f32,
-    pub device_action_focus_x: f32,
+    // Zero-CRUD Spatial Device Horizon, Boot Auto-Launch Latch & Inline Settings Expansion (Drive #8)
+    pub boot_auto_launch_armed: bool,
+    pub device_horizon_open: bool,
+    pub pairing_horizon_open: bool,
+    pub dive_s: f32,
+    pub dev_idx: usize,
+    pub dev_pos_s: f32,
+    pub pairing_morph_s: f32,
+    pub expanded_phone_idx: Option<usize>,
+    pub phone_expand_s: f32,
+    pub phone_inline_action: usize,
+    pub phone_inline_action_s: f32,
+    pub primary_projection: PhoneProjectionKind,
+    pub can_down_bump_devices: bool,
 
     // Reusable Zero-Box Confirmation Overlay (#28, #29, #55; 0 ms Reverse preempted!)
     pub confirm_active: Option<ConfirmKind>,
@@ -1185,9 +1198,19 @@ impl Default for KodoFrameState {
             pairing_remaining_s: PAIRING_WINDOW_SECS,
             pairing_expired: false,
             bt_adapter_name: StackStr::from_str_trunc("Mazda Greenlight"),
-            device_action_active: None,
-            device_action_w: 0.0,
-            device_action_focus_x: DeviceActionState::focus_x_for(0),
+            boot_auto_launch_armed: true,
+            device_horizon_open: false,
+            pairing_horizon_open: false,
+            dive_s: 0.0,
+            dev_idx: 0,
+            dev_pos_s: 0.0,
+            pairing_morph_s: 0.0,
+            expanded_phone_idx: None,
+            phone_expand_s: 0.0,
+            phone_inline_action: 0,
+            phone_inline_action_s: 0.0,
+            primary_projection: PhoneProjectionKind::CarPlay,
+            can_down_bump_devices: false,
             confirm_active: None,
             confirm_w: 0.0,
             confirm_focus_right: false,

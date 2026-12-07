@@ -212,6 +212,10 @@ pub struct DaemonSubsystems<A: AudioHardware, B: BacklightSink> {
     pub(super) last_kodo_scrim_u8: u8,
     pub(super) continuity_hid_peer: bool,
     pub(super) continuity_session_active: bool,
+    /// Latched `true` after `force_local_teardown` (`DisconnectSession`) so stale in-flight
+    /// DMABUF/SHM video frames or `ModesChanged` echoes cannot immediately re-flip `carplay_live`
+    /// back to `true` before a genuinely NEW `SessionState { connected: true }` arrives (Drive #8 Gate 5).
+    pub(super) suppress_stale_video_until_session: bool,
     pub(super) prev_video_live: bool,
     pub(super) video_drop_since_ms: Option<u64>,
     pub(super) remote_screen_borrow_owner: Option<Entity>,
@@ -285,6 +289,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             last_kodo_scrim_u8: 0,
             continuity_hid_peer: false,
             continuity_session_active: false,
+            suppress_stale_video_until_session: false,
             prev_video_live: false,
             video_drop_since_ms: None,
             remote_screen_borrow_owner: None,
@@ -351,6 +356,12 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
 
     pub fn backlight_state(&self) -> BacklightState {
         self.backlight.state()
+    }
+
+    /// Returns `true` while stale post-`DisconnectSession` video frames are being suppressed
+    /// awaiting a genuinely new CarPlay `SessionState { connected: true }`.
+    pub fn is_suppressing_stale_carplay_video(&self) -> bool {
+        self.suppress_stale_video_until_session
     }
 
     /// Returns `true` once `ChangeModes(MainScreen Borrow Accessory)` has been dispatched to

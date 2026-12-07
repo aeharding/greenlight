@@ -1709,69 +1709,76 @@ fn drive8_device_action_overlay_cancel_and_confirm_renderer_parity() {
         PairedDeviceUi::new("Alex's iPhone", false, false),
         PairedDeviceUi::new("Sarah's iPhone", true, false),
     ]);
-    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // -> Standby DeviceList
-    for _ in 0..60 {
+    for _ in 0..30 {
         now += dt as f64;
         engine.step(dt, now);
     }
 
-    // 1. Clean paired device row renders cleanly with zero cramped "Connect | Forget" split!
+    // 1. Home Stop 0 with 2+ phones renders subtle downward chevron & primary phone status cleanly
     renderer.render_frame(&engine, 0);
-    let idle_stats = renderer.last_stats();
-    assert!(idle_stats.ribbon_verts > 0 && idle_stats.text_verts > 0);
+    let home_stats = renderer.last_stats();
+    assert!(home_stats.ribbon_verts > 0 && home_stats.text_verts > 0);
+    assert!(home_stats.fullscreen_passes <= 1 && home_stats.fullscreen_blended_passes == 0);
 
-    // 2. Pushing row 0 opens Kodo Device Action Overlay (Connect | Forget | Cancel)
-    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
-    assert!(engine.frame().device_action_active.is_some());
-    for _ in 0..20 {
+    // 2. Mazda physical Down-Bump dives smoothly into Spatial Device Horizon (ZERO modals!)
+    engine.handle_input(KodoInput::KeyPress(HardKey::Down), now);
+    assert!(engine.frame().device_horizon_open);
+    for _ in 0..45 {
         now += dt as f64;
         engine.step(dt, now);
     }
     renderer.render_frame(&engine, 0);
-    let action_stats = renderer.last_stats();
-    assert!(action_stats.ribbon_verts > 0 && action_stats.text_verts > 100);
+    let horizon_stats = renderer.last_stats();
+    assert!(horizon_stats.ribbon_verts > 0 && horizon_stats.text_verts > 100);
+    assert!(horizon_stats.fullscreen_passes <= 1 && horizon_stats.fullscreen_blended_passes == 0);
 
-    // Rotate to Forget -> Push opens warm-amber 2-step Confirm overlay
+    // Rotate to "Pair Phone" stop -> Push blooms In-Place Pairing right on exact same Horizon!
     engine.handle_input(KodoInput::CommanderRotate(1), now);
     engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
-    assert!(engine.frame().confirm_active.is_some());
-    for _ in 0..20 {
+    assert!(engine.frame().pairing_horizon_open);
+    for _ in 0..45 {
         now += dt as f64;
         engine.step(dt, now);
     }
     renderer.render_frame(&engine, 0);
-    let modal_stats = renderer.last_stats();
-    assert!(modal_stats.text_verts > 150);
+    let pair_stats = renderer.last_stats();
+    assert!(pair_stats.ribbon_verts > 0 && pair_stats.text_verts > 120);
+    assert!(pair_stats.fullscreen_passes <= 1 && pair_stats.fullscreen_blended_passes == 0);
 
-    // Cancel confirm -> open Device Action -> Connect row 0 ("Connecting… | Cancel" + focus beam)
-    engine.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+    // Stop Pairing -> Back to Device Horizon -> Up-Bump back to Home
     engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
-    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
-    assert!(engine.paired_devices()[0].connecting);
+    assert!(!engine.frame().pairing_horizon_open);
+    assert!(engine.frame().device_horizon_open);
+    engine.handle_input(KodoInput::KeyPress(HardKey::Up), now);
+    assert!(!engine.frame().device_horizon_open);
+
+    // 3. Settings -> Phones inline expansion (Disconnect left <-> warm-amber Forget right, 0 modals!)
+    engine.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    engine.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay), now);
+    engine.handle_input(KodoInput::KeyPress(HardKey::Down), now); // Rail -> Pane row 0 (Pair New Phone)
+    engine.handle_input(KodoInput::CommanderRotate(1), now); // row 1 (Alex's iPhone)
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // Expand inline!
+    assert_eq!(engine.frame().expanded_phone_idx, Some(0));
     for _ in 0..30 {
         now += dt as f64;
         engine.step(dt, now);
     }
     renderer.render_frame(&engine, 0);
-    let connecting_stats = renderer.last_stats();
-    assert!(
-        connecting_stats.ribbon_verts > idle_stats.ribbon_verts,
-        "connecting row must emit white-silver 58px Cancel underline beam (got {} vs idle {})",
-        connecting_stats.ribbon_verts,
-        idle_stats.ribbon_verts
-    );
+    let exp_left_stats = renderer.last_stats();
+    assert!(exp_left_stats.ribbon_verts > 0 && exp_left_stats.text_verts > 100);
+    assert!(exp_left_stats.fullscreen_passes <= 1 && exp_left_stats.fullscreen_blended_passes == 0);
 
-    // 3. Settings -> CarPlay clean paired rows render cleanly
-    engine.handle_input(KodoInput::GoScreen(Screen::Settings), now);
-    engine.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay), now);
-    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    // Rotate to Forget (x=565, warm amber #FDE68A)
+    engine.handle_input(KodoInput::CommanderRotate(1), now);
+    assert_eq!(engine.frame().phone_inline_action, 1);
     for _ in 0..20 {
         now += dt as f64;
         engine.step(dt, now);
     }
     renderer.render_frame(&engine, 0);
-    let settings_stats = renderer.last_stats();
-    assert!(settings_stats.ribbon_verts > 0 && settings_stats.text_verts > 0);
+    let exp_right_stats = renderer.last_stats();
+    assert!(exp_right_stats.ribbon_verts > 0 && exp_right_stats.text_verts > 100);
+    assert!(exp_right_stats.fullscreen_passes <= 1 && exp_right_stats.fullscreen_blended_passes == 0);
 }
 
 /// PERMANENT HARD GATE (Drive #8 — Alexander's 60.0 FPS Vivante GC2000 Fill-Rate Contract):
@@ -1811,6 +1818,19 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
             "GC2000 HARD GATE FAILED [{label}]: fullscreen_blended_passes={} != 0 ({stats:?})",
             stats.fullscreen_blended_passes
         );
+        assert!(
+            stats.active_ui_planes <= 1,
+            "GC2000 HARD GATE FAILED [{label}]: active_ui_planes={} > 1 (dual-plane overdraw blows 16.67 ms! {stats:?})",
+            stats.active_ui_planes
+        );
+        assert!(
+            !(stats.kawase_ran && stats.sampled_ext_carplay_composite),
+            "GC2000 HARD GATE FAILED [{label}]: 4-pass Kawase + 3-tex NV12 COMPOSITE_EXT stacked on same VSync! ({stats:?})"
+        );
+        assert!(
+            !(stats.sampled_ext_carplay_composite && stats.active_ui_planes > 0),
+            "GC2000 HARD GATE FAILED [{label}]: 3D UI plane stacked on top of 800x480 NV12 COMPOSITE_EXT! ({stats:?})"
+        );
     };
 
     // ── A. ALL SETTLED VIEWS ─────────────────────────────────────────────
@@ -1846,16 +1866,52 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
     renderer.render_frame(&engine, 0);
     assert_frame_budget("settled:Usb", renderer.last_stats());
 
-    // Settled Standby DeviceList
-    engine.set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", false, false)]);
+    // Settled & animated Zero-CRUD Spatial Device Horizon + In-Place Pairing + Settings -> Phones inline expansion!
+    engine.set_paired_devices(&[
+        PairedDeviceUi::new("Driver iPhone", true, false),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
+    ]);
     engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
-    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
-    for _ in 0..30 {
+    engine.handle_input(KodoInput::KeyPress(HardKey::Down), now); // Dive into Spatial Device Horizon
+    for _ in 0..35 {
         now += dt as f64;
         engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        assert_frame_budget("transition:Home_to_SpatialDeviceHorizon", renderer.last_stats());
     }
-    renderer.render_frame(&engine, 0);
-    assert_frame_budget("settled:Standby_DeviceList", renderer.last_stats());
+    engine.handle_input(KodoInput::CommanderRotate(2), now); // -> Pair Phone stop
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // Bloom In-Place Pairing
+    for _ in 0..35 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        assert_frame_budget("transition:DeviceHorizon_to_InPlacePairing", renderer.last_stats());
+    }
+    engine.handle_input(KodoInput::KeyPress(HardKey::Up), now); // Exit Pairing
+    engine.handle_input(KodoInput::KeyPress(HardKey::Up), now); // Up-Bump to Home
+    for _ in 0..25 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        assert_frame_budget("transition:SpatialDeviceHorizon_to_Home", renderer.last_stats());
+    }
+    // Settings -> Phones inline expansion pass-budget check
+    engine.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    engine.handle_input(
+        KodoInput::FocusSettingsCategory(crate::state::SettingCategoryId::CarPlay),
+        now,
+    );
+    engine.handle_input(KodoInput::KeyPress(HardKey::Down), now);
+    engine.handle_input(KodoInput::CommanderRotate(1), now);
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // Expand inline
+    for _ in 0..25 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        assert_frame_budget("transition:SettingsPhones_InlineExpand", renderer.last_stats());
+    }
+    engine.handle_input(KodoInput::KeyPress(HardKey::Back), now); // Collapse inline
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
 
     // Settled live external-OES CarPlay
     engine.handle_input(KodoInput::CarPlayConnected(true), now);
@@ -1989,6 +2045,15 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         assert_frame_budget("transition:CarPlay_to_Home", st);
         if st.kawase_ran {
             cp_to_home_kawase += 1;
+            // Gate 3 bench repro: Frame 0 NV12 Kawase capture MUST skip MIST & 3-tex NV12 COMPOSITE_EXT!
+            assert!(
+                !st.mist_ran,
+                "CarPlay->Home Frame 0 NV12 Kawase capture must skip MIST pass ({st:?})"
+            );
+            assert!(
+                !st.sampled_ext_carplay_composite,
+                "CarPlay->Home Frame 0 NV12 Kawase capture must use 1-tex direct blit, not COMPOSITE_EXT ({st:?})"
+            );
         }
     }
     assert!(
@@ -1998,6 +2063,89 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
     assert!(renderer.has_live_carplay_surface(), "Home must retain blurred CarPlay bokeh");
     renderer.render_frame(&engine, 0);
     assert_frame_budget("settled:Home_RetainedCarPlayBlur", renderer.last_stats());
+
+    // ── E2. GATE 3 BENCH REPRO: HOME -> SETTINGS & SETTINGS -> CARPLAY (0 MISSED VSYNC!) ──
+    // Warm up all deferred shaders/FBOs/VBO ring slots (matching post-boot settled Home on CMU),
+    // settle Home Stop 0 cleanly, then verify Home -> Settings emits 0 glBufferData CMA stalls,
+    // <= 1 active UI plane, <= 8 draws, <= 2400 ribbon verts, and Settings -> CarPlay (with DMABUF
+    // attaching at +150 ms!) never stacks Settings/Mist over NV12 COMPOSITE_EXT!
+    for _ in 0..40 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    while renderer.warm_next_deferred() {}
+    assert!(renderer.is_all_warmed());
+    mock_gl::reset_counters();
+    engine.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    for _ in 0..42 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("transition:Home_to_Settings_BenchGate3", st);
+        assert!(
+            st.draw_calls <= 8,
+            "Home->Settings exceeded 8 draw calls on GC2000: {st:?}"
+        );
+        assert!(
+            st.ribbon_verts <= 2_400,
+            "Home->Settings ribbon verts exceeded 2400 GC2000 budget: {st:?}"
+        );
+    }
+    assert_eq!(
+        mock_gl::BUFFER_DATA_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "post-warmup Home->Settings MUST emit 0 glBufferData CMA/GEM allocations!"
+    );
+
+    // Settings -> CarPlay (exact bare-metal CMU bench sequence: DMABUF binds at +150 ms!)
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    let mut set_to_cp_kawase = 0u32;
+    for frame_i in 0..42 {
+        now += dt as f64;
+        engine.step(dt, now);
+        if frame_i == 9 {
+            renderer.set_external_carplay_texture(Some((94, true)));
+            engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+        }
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("transition:Settings_to_CarPlay_BenchGate3", st);
+        if st.kawase_ran {
+            set_to_cp_kawase += 1;
+        }
+        if frame_i >= 10 && engine.frame().cp_unblur > 0.001 {
+            assert!(
+                !st.mist_ran && st.active_ui_planes == 0 && st.draw_calls <= 1,
+                "Settings->CarPlay unblur after DMABUF bind must be 1 single-pass draw with 0 mist & 0 Settings planes ({st:?})"
+            );
+        }
+    }
+    assert_eq!(
+        set_to_cp_kawase, 0,
+        "Settings->CarPlay with retained CarPlay blur MUST run 0 Kawase passes"
+    );
+
+    // Settled CarPlay NV12 shader-variant pre-warm (eliminates Cycle 1 Reverse->CarPlay JIT hitch!)
+    assert!(!renderer.are_external_nv12_variants_warmed());
+    assert!(renderer.warm_next_external_nv12_variant());
+    assert!(renderer.warm_next_external_nv12_variant());
+    assert!(renderer.are_external_nv12_variants_warmed());
+    assert!(!renderer.warm_next_external_nv12_variant());
+
+    // Return cleanly to Home with retained CarPlay blur for section F below
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for frame_i in 0..30 {
+        now += dt as f64;
+        engine.step(dt, now);
+        if frame_i == 4 {
+            renderer.snapshot_carplay_blur_before_detach(engine.frame().day_w);
+            renderer.set_external_carplay_texture(None);
+            engine.handle_input(KodoInput::CarPlayVideoReady(false), now);
+        }
+        renderer.render_frame(&engine, 0);
+        assert_frame_budget("transition:CarPlay_to_Home_preF", renderer.last_stats());
+    }
 
     // ── F. HOME -> CARPLAY (180ms EXHALE + BLUR HOLD + 240ms UNBLUR) ─────
     engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
@@ -2192,14 +2340,15 @@ fn drive7_retained_carplay_blur_exhale_and_issue60_zero_alloc() {
     renderer.reset_carplay_to_black();
     assert!(!renderer.has_live_carplay_surface());
 
-    // 2. #60a StandbyMode::Pairing Bluetooth rune emblem renders cleanly
+    // 2. #60a In-Place Pairing Horizon Bluetooth rune emblem renders cleanly
     engine.handle_input(KodoInput::CarPlayConnected(false), now);
     engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
     for _ in 0..30 {
         now += dt as f64;
         engine.step(dt, now);
     }
-    assert_eq!(engine.frame().screen, Screen::CarPlayStandby);
+    assert_eq!(engine.frame().screen, Screen::Home);
+    assert!(engine.frame().pairing_horizon_open);
     renderer.render_frame(&engine, 0);
     assert!(renderer.last_stats().ribbon_verts > 0 && renderer.last_stats().text_verts > 0);
 

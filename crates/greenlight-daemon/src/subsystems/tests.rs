@@ -2363,3 +2363,249 @@ fn drive8_authoritative_bose_stream_volume_hookup_routes_all_three_streams_witho
     assert_eq!(engine.frame().vol_stream, KodoStream::Music);
     assert!(engine.frame().vol_muted);
 }
+
+#[test]
+fn drive8_zero_crud_disconnect_one_step_switch_and_pairing_handoff_preserve_bonds() {
+    use crate::pairing::{
+        BtBackendEvent, DisconnectDeviceOutcome, MockBluetoothBackend, PairingController,
+    };
+
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+    let mut pairing = PairingController::new(MockBluetoothBackend::default());
+
+    pairing
+        .backend_mut()
+        .pending_events
+        .push(BtBackendEvent::PairedDevices(vec![
+            ("E4:53:41:B8:C2:05".into(), "Alex's iPhone".into()),
+            ("AA:BB:CC:DD:EE:02".into(), "Sarah's iPhone".into()),
+        ]));
+    pairing.tick(1_000, &mut engine, 1.0);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+        },
+        1_100,
+        &mut engine,
+        1.1,
+    );
+    pairing.on_carplay_session_state(true, Some("Alex's iPhone"), 1_100, &mut engine, 1.1);
+    while subsys.pop_continuity_cmd().is_some() {}
+
+    // 1. Non-destructive Disconnect from Settings -> Phones inline bar:
+    //    emits DisconnectSession { clear_bt_last: false, bt_mac } and preserves BOTH paired bonds!
+    let disc = pairing
+        .disconnect_device(0, "Alex's iPhone", &mut engine)
+        .expect("DisconnectDeviceOutcome");
+    assert_eq!(
+        disc,
+        DisconnectDeviceOutcome {
+            bt_mac: Some("E4:53:41:B8:C2:05".into()),
+            was_active: true,
+        }
+    );
+    subsys.on_disconnect_carplay_session_with_opts(
+        disc.bt_mac,
+        false,
+        disc.was_active,
+        1_500,
+        &mut engine,
+        1.5,
+    );
+    assert_eq!(
+        subsys.pop_continuity_cmd(),
+        Some(ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: Some("E4:53:41:B8:C2:05".into()),
+        })
+    );
+    assert_eq!(pairing.paired_devices().len(), 2, "Disconnect MUST NOT delete paired bonds!");
+    assert!(!engine.frame().carplay_live);
+
+    // 2. Reconnect Phone 0, then 1-step switch to Phone 1 on Spatial Device Horizon ->
+    //    automatically tears down Phone 0 (clear_bt_last: false) before connecting Phone 1!
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+        },
+        2_000,
+        &mut engine,
+        2.0,
+    );
+    pairing.on_carplay_session_state(true, Some("Alex's iPhone"), 2_000, &mut engine, 2.0);
+    while subsys.pop_continuity_cmd().is_some() {}
+
+    let switch_prev = pairing
+        .connect_device(1, &mut engine)
+        .expect("1-step switch must report active previous phone for clean teardown");
+    assert_eq!(switch_prev.bt_mac.as_deref(), Some("E4:53:41:B8:C2:05"));
+    assert!(switch_prev.was_active);
+    subsys.on_disconnect_carplay_session_with_opts(
+        switch_prev.bt_mac,
+        false,
+        switch_prev.was_active,
+        2_100,
+        &mut engine,
+        2.1,
+    );
+    assert_eq!(
+        subsys.pop_continuity_cmd(),
+        Some(ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: Some("E4:53:41:B8:C2:05".into()),
+        })
+    );
+    assert_eq!(
+        pairing.backend().connect_calls.last().map(String::as_str),
+        Some("AA:BB:CC:DD:EE:02")
+    );
+
+    // 3. Explicit Pair Phone handoff while Phone 1 is connected frees WL1285Q radio cleanly so
+    //    Discoverable starts immediately (ZERO "Discoverability Paused" loop!) without deleting bonds!
+    pairing.on_carplay_session_state(true, Some("Sarah's iPhone"), 2_500, &mut engine, 2.5);
+    let handoff = pairing
+        .disconnect_active_for_handoff(&mut engine)
+        .expect("handoff must disconnect active phone");
+    assert_eq!(handoff.bt_mac.as_deref(), Some("AA:BB:CC:DD:EE:02"));
+    pairing.start_pairing(2_600, &mut engine);
+    assert!(pairing.is_discoverable());
+    assert_eq!(pairing.paired_devices().len(), 2);
+}
+
+#[test]
+fn drive8_gate5_disconnect_session_suppresses_stale_video_and_modes_until_new_session() {
+    use crate::pairing::{BtBackendEvent, MockBluetoothBackend, PairingController};
+
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+    let mut pairing = PairingController::new(MockBluetoothBackend::default());
+    pairing
+        .backend_mut()
+        .pending_events
+        .push(BtBackendEvent::PairedDevices(vec![(
+            "E4:53:41:B8:C2:05".into(),
+            "Alex's iPhone".into(),
+        )]));
+    pairing.tick(1_000, &mut engine, 1.0);
+
+    // 1. Live Continuity CarPlay session + active DMABUF video stream
+    subsys.on_continuity_client_accepted();
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+        },
+        1_100,
+        &mut engine,
+        1.1,
+    );
+    let _ = subsys.on_video_stream_live(true, 1_105, &mut engine, 1.105);
+    assert!(subsys.modes.carplay_connected());
+    assert!(!subsys.is_suppressing_stale_carplay_video());
+    let stale_snap = subsys.modes.snapshot();
+    assert!(stale_snap.carplay_connected);
+    while let Some(dir) = subsys.pop_directive() {
+        if let DaemonDirective::CarPlaySessionUpdated {
+            connected,
+            device_name,
+        } = dir
+        {
+            pairing.on_carplay_session_state(
+                connected,
+                device_name.as_deref(),
+                1_110,
+                &mut engine,
+                1.11,
+            );
+        }
+    }
+
+    // 2. Forced DisconnectSession teardown (e.g. ClearPairings / Forget / Disconnect)
+    subsys.on_disconnect_carplay_session(None, true, 2_000, &mut engine, 2.0);
+    assert!(!subsys.modes.carplay_connected());
+    assert!(subsys.is_suppressing_stale_carplay_video());
+    while let Some(dir) = subsys.pop_directive() {
+        if let DaemonDirective::CarPlaySessionUpdated {
+            connected,
+            device_name,
+        } = dir
+        {
+            pairing.on_carplay_session_state(
+                connected,
+                device_name.as_deref(),
+                2_000,
+                &mut engine,
+                2.0,
+            );
+        }
+    }
+
+    // 3. Exact Gate 5 Bug B repro: 1 ms later stale dmabuf_live=true AND stale in-flight
+    //    ModesChanged(carplay_connected=true) arrive — MUST NOT re-flip carplay_live=true!
+    assert!(!subsys.on_video_stream_live(true, 2_001, &mut engine, 2.001));
+    assert!(!subsys.modes.carplay_connected());
+    assert!(subsys.pop_directive().is_none());
+
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: stale_snap,
+        },
+        2_002,
+        &mut engine,
+        2.002,
+    );
+    assert!(
+        !subsys.modes.carplay_connected(),
+        "stale ModesChanged must not re-flip carplay_live after DisconnectSession!"
+    );
+    assert!(subsys.pop_directive().is_none());
+
+    // Even if video drains to false while Continuity peer is still attached, latch stays armed
+    // until a genuinely NEW SessionState(connected=true) arrives.
+    assert!(!subsys.on_video_stream_live(false, 2_050, &mut engine, 2.05));
+    assert!(!subsys.on_video_stream_live(true, 2_060, &mut engine, 2.06));
+    assert!(!subsys.modes.carplay_connected());
+
+    // `glctl pair` / StartBtPairing immediately succeeds (Discoverable: yes, zero WL1285Q block!)
+    pairing.start_pairing(2_100, &mut engine);
+    assert!(
+        pairing.is_discoverable(),
+        "BT pairing must become discoverable immediately after DisconnectSession!"
+    );
+
+    // 4. A genuinely NEW CarPlay SessionState(connected=true) clears the latch cleanly!
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("New iPhone".into()),
+            wireless: true,
+        },
+        5_000,
+        &mut engine,
+        5.0,
+    );
+    assert!(!subsys.is_suppressing_stale_carplay_video());
+    assert!(subsys.modes.carplay_connected());
+    assert!(engine.frame().carplay_live);
+
+    // 5. Legacy video-only fallback (no Continuity peer): latch clears once video drains to false
+    //    so a future fresh stream can connect without Continuity IPC.
+    let mut legacy_subsys = make_subsystems();
+    let mut legacy_engine = KodoEngine::new_live();
+    let _ = legacy_subsys.on_video_stream_live(true, 1_000, &mut legacy_engine, 1.0);
+    assert!(legacy_subsys.modes.carplay_connected());
+    legacy_subsys.on_disconnect_carplay_session(None, true, 1_500, &mut legacy_engine, 1.5);
+    assert!(!legacy_subsys.modes.carplay_connected());
+    assert!(!legacy_subsys.on_video_stream_live(true, 1_501, &mut legacy_engine, 1.501));
+    assert!(!legacy_subsys.modes.carplay_connected());
+    assert!(!legacy_subsys.on_video_stream_live(false, 1_600, &mut legacy_engine, 1.6));
+    assert!(!legacy_subsys.is_suppressing_stale_carplay_video());
+    let _ = legacy_subsys.on_video_stream_live(true, 3_000, &mut legacy_engine, 3.0);
+    assert!(legacy_subsys.modes.carplay_connected());
+}

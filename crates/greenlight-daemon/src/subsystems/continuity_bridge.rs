@@ -48,6 +48,21 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         engine: &mut KodoEngine,
         now_s: f64,
     ) -> bool {
+        if self.suppress_stale_video_until_session {
+            if video_live {
+                // Ignore stale DMABUF/SHM frames trailing a forced DisconnectSession teardown
+                // until a genuinely NEW CarPlay SessionState(connected=true) arrives (Gate 5 Bug B).
+                return false;
+            }
+            self.prev_video_live = false;
+            self.video_drop_since_ms = None;
+            if !self.continuity_hid_peer {
+                // Legacy video-only test/fallback without Continuity IPC: once video actually
+                // drains to false, allow a future fresh stream to reconnect cleanly.
+                self.suppress_stale_video_until_session = false;
+            }
+            return false;
+        }
         if video_live {
             self.video_drop_since_ms = None;
         }
@@ -67,7 +82,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     }
 
     /// Tear down the active CarPlay Wi-Fi RTSP/iAP2 session in `carplay-rx` (v3.7.0+) and clear
-    /// `/var/lib/greenlight/carplay/bt-last.txt` when forgetting a paired iPhone or clearing all
+    /// `/var/lib/greenlight/carplay/bt-last.txt` when forgetting a paired phone or clearing all
     /// pairings (Drive #8 — eliminates the post-Forget `"Discoverability Paused"` loop!).
     pub fn on_disconnect_carplay_session(
         &mut self,
@@ -77,14 +92,37 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
+        self.on_disconnect_carplay_session_with_opts(
+            bt_mac,
+            true,
+            force_local_teardown,
+            now_ms,
+            engine,
+            now_s,
+        );
+    }
+
+    /// Tear down the active CarPlay Wi-Fi RTSP/iAP2 session with explicit `clear_bt_last` control:
+    /// - `clear_bt_last = true` on Forget / Clear All Pairings
+    /// - `clear_bt_last = false` on non-destructive Disconnect, 1-step phone switch, or pairing handoff
+    pub fn on_disconnect_carplay_session_with_opts(
+        &mut self,
+        bt_mac: Option<String>,
+        clear_bt_last: bool,
+        force_local_teardown: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
         gl_log!(
-            "CARPLAY_DISCONNECT_SESSION: bt_mac={bt_mac:?} clear_bt_last=true force_local={force_local_teardown}"
+            "CARPLAY_DISCONNECT_SESSION: bt_mac={bt_mac:?} clear_bt_last={clear_bt_last} force_local={force_local_teardown}"
         );
         self.push_continuity(ContinuityCommand::DisconnectSession {
-            clear_bt_last: true,
+            clear_bt_last,
             bt_mac,
         });
         if force_local_teardown {
+            self.suppress_stale_video_until_session = true;
             self.continuity_session_active = false;
             self.prev_video_live = false;
             self.video_drop_since_ms = None;
@@ -260,6 +298,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 device_name,
                 wireless,
             } => {
+                if connected {
+                    self.suppress_stale_video_until_session = false;
+                }
                 self.continuity_session_active = connected;
                 gl_log!(
                     "GREENLIGHT_CARPLAY_SESSION: connected={connected} wireless={wireless} device={device_name:?}"
@@ -350,6 +391,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         now_s: f64,
     ) {
         if snap.carplay_connected && !self.modes.carplay_connected() {
+            if self.suppress_stale_video_until_session {
+                return;
+            }
             self.continuity_session_active = true;
             self.on_carplay_connected(true, now_ms, engine, now_s);
         } else if !snap.carplay_connected && self.modes.carplay_connected() {

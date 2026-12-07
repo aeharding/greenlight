@@ -22,7 +22,7 @@ impl KodoRenderer {
         day_boost: f32,
     ) {
         let mvp = f.pose_standby.to_mvp_800x480();
-        let alpha = ui_vis * smoothstep(0.04, 0.58, f.standby_w);
+        let alpha = ui_vis * smoothstep(0.50, 0.90, f.standby_w);
 
         self.ribbons.clear();
         self.text.clear();
@@ -45,7 +45,7 @@ impl KodoRenderer {
                     standby_vis * day_boost,
                 );
                 self.text.push_text(
-                    "Pair iPhone",
+                    "Pair Phone",
                     400.0,
                     216.0,
                     FontWeight::Medium,
@@ -54,7 +54,7 @@ impl KodoRenderer {
                     [1.0, 1.0, 1.0, alpha],
                 );
 
-                // Curved Horizon Line (y=266) with draining 120 s emerald-silver progress whisper
+                // Curved Horizon Line (y=266) with draining 120 s sapphire-ice progress whisper
                 let frac = if f.pairing_active {
                     (f.pairing_remaining_s / PAIRING_WINDOW_SECS).clamp(0.0, 1.0)
                 } else {
@@ -63,7 +63,7 @@ impl KodoRenderer {
                 self.ribbons.push_tinted_curved_horizon(
                     266.0,
                     19.0,
-                    [0.525, 0.937, 0.760],
+                    [0.490, 0.827, 0.988],
                     Some(frac),
                     standby_vis,
                     day_boost,
@@ -71,7 +71,7 @@ impl KodoRenderer {
 
                 // Instructions below horizon (note: '›' U+203A is baked in Inter MSDF!)
                 self.text.push_text(
-                    "On iPhone: Settings  ›  Bluetooth",
+                    "On phone: Settings  ›  Bluetooth",
                     400.0,
                     314.0,
                     FontWeight::Regular,
@@ -91,10 +91,10 @@ impl KodoRenderer {
                     720.0,
                     400.0,
                     348.0,
-                    FontWeight::Regular,
-                    20.0,
+                    FontWeight::Medium,
+                    21.0,
                     TextAlign::Center,
-                    [0.580, 0.639, 0.722, day_mix(0.84, 0.96, f.day_w) * alpha],
+                    [0.490, 0.827, 0.988, day_mix(0.90, 1.0, f.day_w) * alpha],
                 );
 
                 // Bottom open-space action (zero box, tapered underline, optically centered on x=400)
@@ -102,39 +102,39 @@ impl KodoRenderer {
                     let rem = crate::state::format_mm_ss(f.pairing_remaining_s.ceil());
                     self.text.push_text(
                         rem.as_str(),
-                        346.0,
-                        416.0,
+                        352.0,
+                        420.0,
                         FontWeight::Regular,
-                        20.0,
+                        19.0,
                         TextAlign::Right,
                         [0.580, 0.639, 0.722, day_mix(0.82, 0.94, f.day_w) * alpha],
                     );
                     self.text.push_text(
                         "·",
-                        366.0,
-                        416.0,
+                        369.0,
+                        420.0,
                         FontWeight::Regular,
-                        20.0,
+                        19.0,
                         TextAlign::Center,
                         [0.580, 0.639, 0.722, 0.60 * alpha],
                     );
                     self.text.push_text(
-                        "Cancel",
-                        434.0,
-                        416.0,
+                        "Stop",
+                        418.0,
+                        420.0,
                         FontWeight::Medium,
-                        24.0,
+                        22.0,
                         TextAlign::Center,
                         [1.0, 1.0, 1.0, alpha],
                     );
                     self.ribbons.push_tapered_h_beam(
-                        434.0,
-                        438.0,
-                        56.0,
+                        418.0,
+                        440.0,
+                        38.0,
                         1.4,
                         4.2,
                         1.25,
-                        [0.95, 0.98, 1.0, 0.72 * standby_vis * day_boost],
+                        [0.94, 0.97, 1.0, 0.78 * standby_vis * day_boost],
                         24,
                     );
                 } else {
@@ -356,7 +356,7 @@ impl KodoRenderer {
                             [0.820, 0.920, 0.880, day_mix(0.78, 0.90, f.day_w) * alpha]
                         };
                         self.text.push_text(
-                            "Pair New iPhone",
+                            "Pair New Phone",
                             64.0,
                             y,
                             lw,

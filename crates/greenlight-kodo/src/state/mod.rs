@@ -25,9 +25,8 @@ pub use data::{
     AUDIO_EQ_UI_ORDER, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP, BCM_AUTO_RELOCK_OPTIONS,
     BCM_AUTO_RELOCK_VALUES, BCM_DOOR_LOCK_OPTIONS, BCM_HEADLIGHT_SENS_OPTIONS,
     BCM_INTERIOR_LIGHT_OPTIONS, BCM_INTERIOR_LIGHT_VALUES, CARPLAY_PAIRED_START,
-    CARPLAY_ROW_AUTO_LAUNCH, CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW,
-    CARPLAY_STANDBY_PALETTE, CAT_AUDIO, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM,
-    DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
+    CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW, CARPLAY_STANDBY_PALETTE, CAT_AUDIO,
+    CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
     DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIMEZONE, DISPLAY_ROW_TIME_FORMAT,
     DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_FM,
     HOME_STOP_MAPS, HOME_STOP_SETTINGS, KodoVehicleState, SETTINGS_CATS, SYSTEM_ROW_CLEAR_PAIRINGS,
@@ -48,6 +47,7 @@ pub use pose::{
     compute_3d_poses, compute_3d_poses_with_recede, hinge_pose_x, pose_to_mvp_800x480,
     proj_plane_3d, project_plane_point_800x480, ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y,
 };
+pub use settings::settings_row_screen_y;
 pub use springs::{
     rubber_band, smoothstep, step_spring, KodoSprings, Spring, WAKE_REVEAL_D, WAKE_REVEAL_K,
     WAKE_SLEEP_D, WAKE_SLEEP_K,
@@ -82,11 +82,21 @@ pub struct KodoEngine {
     pub(crate) screen: Screen,
     pub(crate) prev_screen: Screen,
     pub(crate) hw_reverse_engaged: bool,
-    pub(crate) user_navigated_from_boot: bool,
+    /// Boot Auto-Launch Latch (Drive #8): armed `true` on boot while untouched on Home Stop 0;
+    /// permanently disarms to `false` on ANY user navigation/input off Home Stop 0 so background
+    /// auto-connect completes silently without ever hijacking the driver's screen!
+    pub(crate) boot_auto_launch_armed: bool,
+    /// Set `true` when the user explicitly requests connecting/switching to a phone so CarPlay
+    /// opens seamlessly as soon as that connection becomes live.
+    pub(crate) explicit_launch_pending: bool,
 
-    // Home & CarPlay Standby / Pairing (#28)
+    // Home, Spatial Device Horizon & In-Place Pairing (Drive #8)
     pub(crate) home_idx: usize,
     pub(crate) home_dragging: bool,
+    pub(crate) device_horizon_open: bool,
+    pub(crate) dev_idx: usize,
+    pub(crate) pairing_horizon_open: bool,
+    pub(crate) pairing_origin_was_device_horizon: bool,
     pub(crate) carplay_device_name: StackStr<32>,
     pub(crate) carplay_fault: Option<StackStr<64>>,
     pub(crate) standby_mode: StandbyMode,
@@ -98,8 +108,11 @@ pub struct KodoEngine {
     pub(crate) pairing_expired: bool,
     pub(crate) bt_adapter_name: StackStr<32>,
 
-    // Commander-First Device Action Overlay (Drive #8 Option B)
-    pub(crate) device_action: Option<DeviceActionState>,
+    // Settings -> Phones Inline Row Expansion (zero modals!)
+    pub(crate) expanded_phone_idx: Option<usize>,
+    pub(crate) expanded_phone_name: StackStr<32>,
+    /// 0 = Connect / Disconnect / Cancel Connection (x=235), 1 = instant 1-push Forget (x=565).
+    pub(crate) phone_inline_action: usize,
 
     // Reusable Zero-Box Focus Confirmation Overlay (#28, #29, #55)
     pub(crate) confirm: Option<ConfirmKind>,
@@ -240,9 +253,14 @@ impl KodoEngine {
             screen: Screen::Home,
             prev_screen: Screen::Home,
             hw_reverse_engaged: false,
-            user_navigated_from_boot: false,
+            boot_auto_launch_armed: true,
+            explicit_launch_pending: false,
             home_idx: 0,
             home_dragging: false,
+            device_horizon_open: false,
+            dev_idx: 0,
+            pairing_horizon_open: false,
+            pairing_origin_was_device_horizon: false,
             carplay_device_name: StackStr::from_str_trunc("Wireless CarPlay"),
             carplay_fault: None,
             standby_mode: StandbyMode::DeviceList,
@@ -253,7 +271,9 @@ impl KodoEngine {
             pairing_remaining_s: PAIRING_WINDOW_SECS,
             pairing_expired: false,
             bt_adapter_name: StackStr::from_str_trunc("Mazda Greenlight"),
-            device_action: None,
+            expanded_phone_idx: None,
+            expanded_phone_name: StackStr::new(),
+            phone_inline_action: 0,
             confirm: None,
             confirm_focus_right: false,
             uninstall_hold_source: None,
@@ -434,42 +454,44 @@ impl KodoEngine {
         &self.paired_devices
     }
 
-    /// Update the real paired iPhone list from BlueZ / `greenlight-persist` (#28).
-    /// Rebuilds the dynamic `Settings -> CarPlay` paired rows in place with zero render-loop allocations.
+    /// Update the real paired phone list from BlueZ / `greenlight-persist` (#28).
+    /// Rebuilds the dynamic `Settings -> Phones` paired rows in place with zero render-loop allocations.
     pub fn set_paired_devices(&mut self, devices: &[PairedDeviceUi]) {
         self.paired_devices.clear();
         for d in devices.iter().take(MAX_PAIRED_DEVICES_UI) {
             self.paired_devices.push(*d);
         }
-        if !self.carplay_live {
-            if let Some(first) = self.paired_devices.first() {
-                self.carplay_device_name = first.name;
-            } else {
-                self.carplay_device_name.clear();
+        if let Some(p_idx) = self.primary_display_device_index() {
+            if !self.carplay_live || self.paired_devices[p_idx].connected {
+                self.carplay_device_name = self.paired_devices[p_idx].name;
             }
+        } else if !self.carplay_live {
+            self.carplay_device_name.clear();
         }
-        let max_standby_row = self.paired_devices.len();
-        if self.standby_row_idx > max_standby_row {
-            self.standby_row_idx = max_standby_row;
+        let max_dev_idx = self.paired_devices.len();
+        if self.dev_idx > max_dev_idx {
+            self.dev_idx = max_dev_idx;
+            self.springs.dev_pos_s.target = self.dev_idx as f32;
         }
-        if let Some(mut da) = self.device_action {
-            match self.paired_devices.get(da.index) {
-                Some(dev) if dev.name == da.name && !dev.connecting => {
-                    da.connected = dev.connected;
-                    self.device_action = Some(da);
-                }
-                _ => {
-                    self.device_action = None;
-                }
-            }
+        if self.standby_row_idx > max_dev_idx {
+            self.standby_row_idx = max_dev_idx;
         }
-        if let Some(ConfirmKind::ForgetPairedDevice { index, name, .. }) = self.confirm
-            && self
+        if let Some(exp_idx) = self.expanded_phone_idx {
+            let still_matches = self
                 .paired_devices
-                .get(index)
-                .is_none_or(|d| d.name != name)
-        {
-            self.confirm = None;
+                .get(exp_idx)
+                .is_some_and(|d| d.name == self.expanded_phone_name);
+            if !still_matches {
+                if let Some(new_idx) = self
+                    .paired_devices
+                    .iter()
+                    .position(|d| d.name == self.expanded_phone_name)
+                {
+                    self.expanded_phone_idx = Some(new_idx);
+                } else {
+                    self.collapse_expanded_phone(false);
+                }
+            }
         }
         self.rebuild_carplay_settings_rows();
         self.sync_frame_immediate();
@@ -867,30 +889,6 @@ impl KodoEngine {
                     self.push_action(KodoAction::RequestClearPairings);
                 }
             }
-            ConfirmKind::ForgetPairedDevice { index, name, .. } => {
-                if accepted
-                    && self
-                        .paired_devices
-                        .get(index)
-                        .is_some_and(|d| d.name == name)
-                {
-                    self.paired_devices.remove(index);
-                    self.device_action = None;
-                    if !self.carplay_live {
-                        if let Some(first) = self.paired_devices.first() {
-                            self.carplay_device_name = first.name;
-                        } else {
-                            self.carplay_device_name.clear();
-                        }
-                    }
-                    let max_standby_row = self.paired_devices.len();
-                    if self.standby_row_idx > max_standby_row {
-                        self.standby_row_idx = max_standby_row;
-                    }
-                    self.rebuild_carplay_settings_rows();
-                    self.push_action(KodoAction::ForgetPairedDevice { index, name });
-                }
-            }
             ConfirmKind::UninstallStep1 => {
                 if accepted {
                     if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::Uninstall)
@@ -932,7 +930,7 @@ impl KodoEngine {
                                 self.set_row_idx = 0;
                                 self.set_scroll_idx = 0;
                                 self.set_zone = SettingsZone::Pane;
-                                self.user_navigated_from_boot = true;
+                                self.disarm_boot_auto_launch();
                                 self.go_screen(Screen::Settings);
                                 self.sync_settings_scroll(true);
                             }
@@ -1082,7 +1080,7 @@ impl KodoEngine {
                     self.enter_reverse(false);
                 } else if !(self.screen == Screen::Reverse && self.hw_reverse_engaged) {
                     if scr != Screen::Home {
-                        self.user_navigated_from_boot = true;
+                        self.disarm_boot_auto_launch();
                     }
                     // Host-driven programmatic screen sync (e.g. ModeArbitrator / glctl) MUST NOT
                     // push FocusCarPlay / ReturnFromCarPlay actions back into DaemonSubsystems (P0-4).
@@ -1561,15 +1559,28 @@ impl KodoEngine {
             0.0
         };
 
-        // Device Action & Confirmation overlay springs (strictly 0.0 during FMVSS 111 Reverse!)
-        self.springs.device_action_w.target = if !is_rev && self.device_action.is_some() {
-            1.0
-        } else {
-            0.0
-        };
-        if let Some(da) = self.device_action {
-            self.springs.device_action_focus_x.target = DeviceActionState::focus_x_for(da.focus_idx);
-        }
+        // Spatial Device Horizon, In-Place Pairing, Settings inline expansion & Confirmation springs
+        // (strictly 0.0 during FMVSS 111 Reverse!)
+        self.springs.dive_s.target =
+            if !is_rev && base_screen == Screen::Home && self.device_horizon_open {
+                1.0
+            } else {
+                0.0
+            };
+        self.springs.dev_pos_s.target = self.dev_idx.min(self.paired_devices.len()) as f32;
+        self.springs.pairing_morph_s.target =
+            if !is_rev && base_screen == Screen::Home && self.pairing_horizon_open {
+                1.0
+            } else {
+                0.0
+            };
+        self.springs.phone_expand_s.target =
+            if !is_rev && base_screen == Screen::Settings && self.expanded_phone_idx.is_some() {
+                1.0
+            } else {
+                0.0
+            };
+        self.springs.phone_inline_action_s.target = (self.phone_inline_action.min(1)) as f32;
         self.springs.confirm_w.target = if !is_rev && self.confirm.is_some() {
             1.0
         } else {
@@ -1577,10 +1588,10 @@ impl KodoEngine {
         };
         self.springs.confirm_focus_x.target = if self.confirm_focus_right { 540.0 } else { 260.0 };
 
-        // Safety Rule (FMVSS 111): Reverse suppresses all modals at 0 ms; `rev_w` is driven cleanly
-        // by Reverse entry/exit state (0.0 during crisp WarmingUpPassthrough, 1.0 when locked/blurring).
+        // Safety Rule (FMVSS 111): Reverse suppresses all modals/inline actions at 0 ms; `rev_w` is driven
+        // cleanly by Reverse entry/exit state (0.0 during crisp WarmingUpPassthrough, 1.0 when locked/blurring).
         if is_rev {
-            self.springs.device_action_w.snap(0.0);
+            self.springs.phone_expand_s.snap(0.0);
             self.springs.confirm_w.snap(0.0);
             let rev_active_visual = self.camera_signal_live
                 || !(self.camera_warming_up
@@ -1861,9 +1872,9 @@ impl KodoEngine {
             self.springs.wake.snap(w);
         }
 
-        // Guarantee 0ms Reverse modal suppression & 1:1 Home finger-drag backdrops stay exact
+        // Guarantee 0ms Reverse modal/inline suppression & 1:1 Home finger-drag backdrops stay exact
         if is_rev {
-            self.springs.device_action_w.snap(0.0);
+            self.springs.phone_expand_s.snap(0.0);
             self.springs.confirm_w.snap(0.0);
         }
         if self.home_dragging && base_screen == Screen::Home && !is_rev {
@@ -2056,72 +2067,259 @@ impl KodoEngine {
         }
     }
 
-    /// Open Commander-first Device Action Overlay (`Connect`/`Open CarPlay` | `Forget` | `Cancel`)
-    /// for a non-connecting paired iPhone row (Drive #8 Option B; 0 ms preempted by Reverse).
-    pub fn open_device_action(&mut self, idx: usize) {
+    /// Index of the primary displayed phone on Home Stop 0: Connected -> Connecting -> First paired.
+    pub fn primary_display_device_index(&self) -> Option<usize> {
+        self.paired_devices
+            .iter()
+            .position(|d| d.connected)
+            .or_else(|| self.paired_devices.iter().position(|d| d.connecting))
+            .or_else(|| (!self.paired_devices.is_empty()).then_some(0))
+    }
+
+    /// Projection kind (`CarPlay` or `AndroidAuto`) of the primary displayed phone (default `CarPlay`).
+    pub fn primary_projection_kind(&self) -> PhoneProjectionKind {
+        self.primary_display_device_index()
+            .and_then(|i| self.paired_devices.get(i))
+            .map(|d| d.projection)
+            .unwrap_or(PhoneProjectionKind::CarPlay)
+    }
+
+    /// True ONLY when 2+ phones are paired — `< 2` phones collapses the Down-Bump cue completely!
+    pub fn can_down_bump_devices(&self) -> bool {
+        self.paired_devices.len() >= 2
+    }
+
+    /// Permanently disarm the boot auto-launch latch for this drive (called on ANY user navigation
+    /// or input off untouched Home Stop 0 so background auto-connect never hijacks the driver).
+    pub fn disarm_boot_auto_launch(&mut self) {
+        self.boot_auto_launch_armed = false;
+    }
+
+    /// Drop smoothly below Home Stop 0's Curved Horizon into the Spatial Device Horizon (`dive_s -> 1.0`).
+    pub(crate) fn open_device_horizon(&mut self) {
         if self.hw_reverse_engaged || self.screen == Screen::Reverse {
             return;
         }
-        if let Some(&dev) = self.paired_devices.get(idx)
-            && !dev.connecting
+        self.disarm_boot_auto_launch();
+        self.home_idx = HOME_STOP_CARPLAY;
+        self.device_horizon_open = true;
+        self.pairing_horizon_open = false;
+        let idx = self.primary_display_device_index().unwrap_or(0);
+        self.dev_idx = idx;
+        self.springs.dev_pos_s.snap(idx as f32);
+        self.springs.dive_s.target = 1.0;
+        self.springs.pairing_morph_s.target = 0.0;
+    }
+
+    /// Lift cleanly back out of Spatial Device Horizon / In-Place Pairing to Home Stop 0.
+    pub(crate) fn close_device_horizon(&mut self, snap: bool) {
+        self.device_horizon_open = false;
+        self.pairing_horizon_open = false;
+        if snap {
+            self.springs.dive_s.snap(0.0);
+            self.springs.pairing_morph_s.snap(0.0);
+        } else {
+            self.springs.dive_s.target = 0.0;
+            self.springs.pairing_morph_s.target = 0.0;
+        }
+    }
+
+    /// Bloom the full-screen Bluetooth Pairing view right on the shared Curved Horizon (`y = 266`).
+    /// Returns cleanly to `origin` (`Settings -> Phones`, Spatial Device Horizon, or `Home`) on Stop/Back.
+    pub(crate) fn start_pairing_horizon(&mut self, origin: Screen, from_device_horizon: bool) {
+        if self.hw_reverse_engaged || self.screen == Screen::Reverse {
+            return;
+        }
+        self.disarm_boot_auto_launch();
+        self.collapse_expanded_phone(true);
+        let from_other_screen = self.screen != Screen::Home;
+        if from_other_screen {
+            self.go_screen(Screen::Home);
+        }
+        self.home_idx = HOME_STOP_CARPLAY;
+        self.pairing_origin_screen = origin;
+        self.pairing_origin_was_device_horizon = from_device_horizon;
+        self.dev_idx = self.paired_devices.len();
+        self.device_horizon_open = true;
+        self.pairing_horizon_open = true;
+        self.pairing_active = true;
+        self.pairing_remaining_s = PAIRING_WINDOW_SECS;
+        self.pairing_expired = false;
+        if from_other_screen {
+            self.springs.home_scroll.snap(0.0);
+            self.springs.dev_pos_s.snap(self.dev_idx as f32);
+            self.springs.dive_s.snap(1.0);
+            self.springs.pairing_morph_s.snap(1.0);
+        } else {
+            self.springs.dev_pos_s.target = self.dev_idx as f32;
+            self.springs.dive_s.target = 1.0;
+            self.springs.pairing_morph_s.target = 1.0;
+        }
+        self.push_action(KodoAction::StartBtPairing);
+    }
+
+    /// Exit the bloomed Pairing Horizon cleanly back to `Settings -> Phones`, Spatial Device Horizon,
+    /// or Home Stop 0, stopping 120 s Bluetooth discoverability immediately (WL1285Q coex #11).
+    pub(crate) fn exit_pairing_horizon(&mut self) {
+        self.stop_pairing_if_active();
+        self.pairing_horizon_open = false;
+        self.springs.pairing_morph_s.target = 0.0;
+        if self.pairing_origin_screen == Screen::Settings {
+            self.device_horizon_open = false;
+            self.springs.dive_s.snap(0.0);
+            self.springs.pairing_morph_s.snap(0.0);
+            if let Some(cp_idx) = self.category_index(SettingCategoryId::CarPlay) {
+                self.set_cat_idx = cp_idx;
+                self.set_zone = SettingsZone::Pane;
+                self.sync_settings_scroll(true);
+            }
+            self.go_screen(Screen::Settings);
+        } else if self.pairing_origin_was_device_horizon && !self.paired_devices.is_empty() {
+            self.device_horizon_open = true;
+            self.dev_idx = self.dev_idx.min(self.paired_devices.len());
+            self.springs.dive_s.target = 1.0;
+        } else {
+            self.device_horizon_open = false;
+            self.springs.dive_s.target = 0.0;
+        }
+    }
+
+    /// Initiate 1-step connection/switch to paired phone `idx` (daemon tears down any active other phone).
+    pub(crate) fn initiate_connect_device(&mut self, idx: usize, explicit_launch: bool) {
+        if let Some(dev) = self.paired_devices.get(idx)
+            && !dev.connected
         {
-            self.device_action = Some(DeviceActionState {
-                index: idx,
-                name: dev.name,
-                connected: dev.connected,
-                focus_idx: 0,
-            });
-            self.springs
-                .device_action_focus_x
-                .snap(DeviceActionState::focus_x_for(0));
+            for d in &mut self.paired_devices {
+                d.connecting = false;
+            }
+            self.paired_devices[idx].connecting = true;
+            self.carplay_device_name = self.paired_devices[idx].name;
+            self.standby_wait_elapsed_s = 0.0;
+            self.explicit_launch_pending = explicit_launch;
+            self.rebuild_carplay_settings_rows();
+            self.push_action(KodoAction::ConnectPairedDevice(idx));
+        }
+    }
+
+    /// Disconnect active session for paired phone `idx` WITHOUT removing its pairing or shrinking vaults.
+    pub(crate) fn disconnect_paired_device(&mut self, idx: usize) {
+        let Some(&dev) = self.paired_devices.get(idx) else {
+            return;
+        };
+        let name = dev.name;
+        self.paired_devices[idx].connected = false;
+        self.paired_devices[idx].connecting = false;
+        self.explicit_launch_pending = false;
+        if !self.paired_devices.iter().any(|d| d.connected) {
+            self.carplay_live = false;
+            self.carplay_video_ready = false;
+        }
+        // Settle Home status cleanly to "Paired" instead of immediately claiming "Connecting…".
+        self.standby_wait_elapsed_s = STANDBY_RECONNECT_HINT_SECS;
+        self.rebuild_carplay_settings_rows();
+        self.push_action(KodoAction::DisconnectPairedDevice { index: idx, name });
+    }
+
+    /// Instant 1-push Forget from Settings -> Phones inline expanded row (zero modal, fail-closed name guard!).
+    pub(crate) fn forget_paired_device_immediate(&mut self, idx: usize, expected_name: StackStr<32>) {
+        if self
+            .paired_devices
+            .get(idx)
+            .is_none_or(|d| d.name != expected_name)
+        {
+            self.collapse_expanded_phone(false);
+            return;
+        }
+        let was_connected = self.paired_devices[idx].connected;
+        self.paired_devices.remove(idx);
+        if was_connected || self.paired_devices.is_empty() {
+            self.carplay_live = false;
+            self.carplay_video_ready = false;
+            self.explicit_launch_pending = false;
+        }
+        if let Some(p_idx) = self.primary_display_device_index() {
+            self.carplay_device_name = self.paired_devices[p_idx].name;
+        } else {
+            self.carplay_device_name.clear();
+        }
+        let max_dev_idx = self.paired_devices.len();
+        if self.dev_idx > max_dev_idx {
+            self.dev_idx = max_dev_idx;
+            self.springs.dev_pos_s.target = self.dev_idx as f32;
+        }
+        if self.standby_row_idx > max_dev_idx {
+            self.standby_row_idx = max_dev_idx;
+        }
+        self.collapse_expanded_phone(false);
+        self.rebuild_carplay_settings_rows();
+        self.push_action(KodoAction::ForgetPairedDevice {
+            index: idx,
+            name: expected_name,
+        });
+    }
+
+    /// Expand a paired phone row inline inside `Settings -> Phones` (Connect/Disconnect | Forget).
+    pub(crate) fn expand_settings_phone_row(&mut self, dev_idx: usize) {
+        if self.hw_reverse_engaged || self.screen == Screen::Reverse {
+            return;
+        }
+        if let Some(&dev) = self.paired_devices.get(dev_idx) {
+            self.expanded_phone_idx = Some(dev_idx);
+            self.expanded_phone_name = dev.name;
+            self.phone_inline_action = 0;
+            self.springs.phone_inline_action_s.snap(0.0);
+            self.springs.phone_expand_s.target = 1.0;
+            self.sync_settings_scroll(false);
             self.sync_frame_immediate();
         }
     }
 
-    /// Dismiss the Device Action Overlay cleanly without executing an action.
-    pub fn cancel_device_action(&mut self) {
-        self.device_action = None;
-        self.sync_frame_immediate();
+    /// Fold any inline-expanded phone row in `Settings -> Phones` smoothly shut.
+    pub(crate) fn collapse_expanded_phone(&mut self, snap: bool) {
+        let had = self.expanded_phone_idx.is_some();
+        self.expanded_phone_idx = None;
+        self.expanded_phone_name.clear();
+        self.phone_inline_action = 0;
+        if snap {
+            self.springs.phone_expand_s.snap(0.0);
+            self.springs.phone_inline_action_s.snap(0.0);
+        } else {
+            self.springs.phone_expand_s.target = 0.0;
+        }
+        if had && self.screen == Screen::Settings {
+            self.sync_settings_scroll(snap);
+        }
     }
 
-    /// Execute the currently focused action (`0 = Connect/Open CarPlay`, `1 = Forget`, `2 = Cancel`)
-    /// in the Device Action Overlay, re-verifying target identity fail-closed against async reorder.
-    pub(crate) fn confirm_device_action(&mut self) {
-        let Some(da) = self.device_action.take() else {
+    /// Execute the focused inline action (`0` = Connect/Disconnect/Cancel Connection, `1` = instant 1-push Forget).
+    pub(crate) fn execute_expanded_phone_action(&mut self) {
+        let Some(dev_idx) = self.expanded_phone_idx else {
             return;
         };
-        match da.focus_idx {
-            0 => {
-                if let Some(&dev) = self.paired_devices.get(da.index)
-                    && dev.name == da.name
-                {
-                    if dev.connected && self.carplay_live {
-                        self.go_screen(Screen::CarPlay);
-                    } else if !dev.connected {
-                        self.activate_settings_action(SettingsRowAction::ConnectPairedDevice(
-                            da.index,
-                        ));
-                    }
-                }
+        let Some(&dev) = self.paired_devices.get(dev_idx) else {
+            self.collapse_expanded_phone(false);
+            return;
+        };
+        if dev.name != self.expanded_phone_name {
+            self.collapse_expanded_phone(false);
+            return;
+        }
+        if self.phone_inline_action == 0 {
+            if dev.connected {
+                self.disconnect_paired_device(dev_idx);
+            } else if dev.connecting {
+                self.cancel_connecting_device();
+            } else {
+                self.initiate_connect_device(dev_idx, true);
             }
-            1 => {
-                if let Some(&dev) = self.paired_devices.get(da.index)
-                    && dev.name == da.name
-                    && !dev.connecting
-                {
-                    self.open_confirm(ConfirmKind::ForgetPairedDevice {
-                        index: da.index,
-                        name: dev.name,
-                        connected: dev.connected,
-                    });
-                }
-            }
-            _ => {}
+            self.collapse_expanded_phone(false);
+        } else {
+            self.forget_paired_device_immediate(dev_idx, dev.name);
         }
         self.sync_frame_immediate();
     }
 
-    /// Cancel an in-flight connection attempt from DeviceList / Settings -> CarPlay cleanly in place.
+    /// Cancel an in-flight connection attempt cleanly in place.
     /// Returns `true` if a connecting device was active and cancelled.
     pub(crate) fn cancel_connecting_device(&mut self) -> bool {
         let had_connecting = self.paired_devices.iter().any(|d| d.connecting);
@@ -2131,70 +2329,36 @@ impl KodoEngine {
         for d in &mut self.paired_devices {
             d.connecting = false;
         }
-        // Settle Standby header back to calm "CarPlay Standby" immediately instead of "Connecting to ...".
+        self.explicit_launch_pending = false;
         self.standby_wait_elapsed_s = STANDBY_RECONNECT_HINT_SECS;
-        self.device_action = None;
         self.rebuild_carplay_settings_rows();
         self.push_action(KodoAction::CancelBtConnect);
         true
     }
 
     pub(crate) fn enter_carplay_standby(&mut self, force_pairing: bool) {
-        self.user_navigated_from_boot = true;
-        self.device_action = None;
-        let origin = if self.screen == Screen::Settings {
-            Screen::Settings
-        } else if self.screen == Screen::CarPlayStandby
-            && self.standby_mode == StandbyMode::DeviceList
-        {
-            Screen::CarPlayStandby
-        } else {
-            Screen::Home
-        };
+        self.disarm_boot_auto_launch();
+        self.collapse_expanded_phone(true);
         if !force_pairing && self.carplay_fault.is_some() {
             self.standby_mode = StandbyMode::Fault;
-        } else if force_pairing || self.paired_devices.is_empty() {
-            self.pairing_origin_screen = origin;
-            self.standby_mode = StandbyMode::Pairing;
-            self.pairing_active = true;
-            self.pairing_remaining_s = PAIRING_WINDOW_SECS;
-            self.pairing_expired = false;
-            self.push_action(KodoAction::StartBtPairing);
+            self.go_screen(Screen::CarPlayStandby);
         } else {
-            self.pairing_origin_screen = Screen::Home;
-            self.standby_mode = StandbyMode::DeviceList;
-            self.standby_row_idx = 0;
-            self.springs.standby_row_y.snap(STANDBY_ROW_TOP);
+            let origin = if self.screen == Screen::Settings {
+                Screen::Settings
+            } else {
+                Screen::Home
+            };
+            self.start_pairing_horizon(origin, false);
         }
-        self.go_screen(Screen::CarPlayStandby);
     }
 
-    /// Exit the unified full-screen Pairing view cleanly back to its origin screen
-    /// (`Settings -> CarPlay` if launched from Settings, `DeviceList` if launched from DeviceList
-    /// with paired devices remaining, or `Home`).
+    /// Exit the legacy `Screen::CarPlayStandby` Pairing view cleanly back to its origin screen.
     pub(crate) fn exit_pairing_screen(&mut self) {
         self.stop_pairing_if_active();
-        match self.pairing_origin_screen {
-            Screen::Settings => {
-                self.go_screen(Screen::Settings);
-            }
-            Screen::CarPlayStandby if !self.paired_devices.is_empty() => {
-                self.standby_mode = StandbyMode::DeviceList;
-                self.standby_row_idx = self
-                    .standby_row_idx
-                    .min(self.paired_devices.len());
-            }
-            _ => {
-                if self.screen == Screen::CarPlayStandby
-                    && self.standby_mode == StandbyMode::Pairing
-                    && !self.paired_devices.is_empty()
-                {
-                    self.standby_mode = StandbyMode::DeviceList;
-                    self.standby_row_idx = 0;
-                } else {
-                    self.go_screen(Screen::Home);
-                }
-            }
+        if self.pairing_origin_screen == Screen::Settings {
+            self.go_screen(Screen::Settings);
+        } else {
+            self.go_screen(Screen::Home);
         }
     }
 
@@ -2218,15 +2382,21 @@ impl KodoEngine {
         if !self.awake {
             self.set_awake(true);
         }
-        let was_home = self.screen == Screen::Home;
         let was_carplay = self.screen == Screen::CarPlay;
         let was_standby = self.screen == Screen::CarPlayStandby;
         let was_maps = self.screen == Screen::Maps;
         if scr != self.screen {
-            self.device_action = None;
+            self.collapse_expanded_phone(true);
+            if scr != Screen::Home && scr != Screen::Reverse {
+                self.stop_pairing_if_active();
+                self.close_device_horizon(true);
+            }
+            if matches!(scr, Screen::Fm | Screen::Maps) {
+                self.explicit_launch_pending = false;
+            }
         }
         if scr == Screen::CarPlay && !was_carplay {
-            self.home_carplay_exhale_active = was_home;
+            self.home_carplay_exhale_active = self.screen != Screen::Reverse;
             self.home_carplay_exhale_elapsed_s = 0.0;
             self.cp_unblur_elapsed_s = 0.0;
         } else if scr != Screen::CarPlay {
@@ -2314,15 +2484,14 @@ impl KodoEngine {
         if !self.awake {
             self.set_awake(true);
         }
-        // FMVSS 111: dismiss any non-SSP confirmation overlay, Device Action Overlay & active hold at 0 ms!
+        // FMVSS 111: dismiss any non-SSP confirmation overlay, inline phone expansion & active hold at 0 ms!
         self.abort_uninstall_hold(true);
-        self.device_action = None;
+        self.collapse_expanded_phone(true);
         if matches!(
             self.confirm,
             Some(
                 ConfirmKind::RebootToStock
                     | ConfirmKind::ClearPairings
-                    | ConfirmKind::ForgetPairedDevice { .. }
                     | ConfirmKind::UninstallStep1
                     | ConfirmKind::UninstallHold
                     | ConfirmKind::UsbKeyPrompt { .. }
@@ -2342,9 +2511,9 @@ impl KodoEngine {
         self.drag = None;
         self.home_dragging = false;
         self.clear_map_drag_inertia();
-        // FMVSS 111: 0 ms instant wake + modal clear (keep outgoing view crisp while warming up!)
+        // FMVSS 111: 0 ms instant wake + modal/inline clear (keep outgoing view crisp while warming up!)
         self.springs.wake.snap(1.0);
-        self.springs.device_action_w.snap(0.0);
+        self.springs.phone_expand_s.snap(0.0);
         self.springs.confirm_w.snap(0.0);
         let rev_active_visual = self.camera_signal_live || !self.camera_warming_up;
         self.springs.rev_w.snap(if rev_active_visual { 1.0 } else { 0.0 });
@@ -2381,21 +2550,28 @@ impl KodoEngine {
             if matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. })) {
                 self.confirm = None;
             }
-            // If user explicitly opened CarPlay Standby / Pairing to connect, enter CarPlay seamlessly!
-            if self.awake && self.screen == Screen::CarPlayStandby {
-                self.stop_pairing_if_active();
-                self.go_screen(Screen::CarPlay);
-            } else if self.awake
-                && self.screen == Screen::Home
-                && self.home_idx == 0
-                && !self.user_navigated_from_boot
+            // Simplified Zero-Hijack Boot Auto-Launch Latch (Drive #8):
+            // Open live CarPlay automatically ONLY when:
+            //   1. Driver explicitly requested connecting/pairing a phone (`explicit_launch_pending`), OR
+            //   2. Driver is actively on the Pairing/Standby flow, OR
+            //   3. Boot latch is still ARMED (`boot_auto_launch_armed == true`: untouched on Home Stop 0).
+            // Once disarmed by ANY input/navigation, auto-connect completes silently in place!
+            let can_launch = self.awake
+                && self.screen != Screen::Reverse
                 && self.confirm.is_none()
                 && !self.is_lifecycle_op_blocking_input()
-                && self.carplay_auto_launch_enabled()
-            {
-                // Non-Hijacking CarPlay Auto-Launch (v1.3):
-                // Auto-enter CarPlay ONLY if on Screen::Home with home_idx == 0,
-                // user has not navigated away since boot, Auto-Launch setting is enabled, and awake.
+                && (self.explicit_launch_pending
+                    || self.pairing_horizon_open
+                    || self.screen == Screen::CarPlayStandby
+                    || (self.screen == Screen::Home
+                        && self.home_idx == HOME_STOP_CARPLAY
+                        && !self.device_horizon_open
+                        && self.boot_auto_launch_armed));
+            if can_launch {
+                self.explicit_launch_pending = false;
+                self.boot_auto_launch_armed = false;
+                self.stop_pairing_if_active();
+                self.close_device_horizon(false);
                 self.go_screen(Screen::CarPlay);
             } else {
                 // Whisper-quiet emerald arrival shimmer without hijacking the active screen!

@@ -2,7 +2,7 @@
 
 use core::fmt::Write;
 
-use super::geometry::{concept7_motion, concept7_night_accent};
+use super::geometry::{concept7_motion, concept7_night_accent, smoothstep};
 use super::{day_mix, format_mm_ss, KodoRenderer, ORTHO_800X480};
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::gl::*;
@@ -13,163 +13,6 @@ use crate::state::{
 use crate::{SCREEN_H, SCREEN_W};
 
 impl KodoRenderer {
-    /// PASS 8b-0: Commander-First Zero-Box Device Action Overlay (Drive #8 Option B).
-    /// Opens when pushing/tapping any non-connecting paired iPhone row in Standby DeviceList or
-    /// Settings -> CarPlay: Phone Name + status above curved Horizon (y=244), 3 spacious
-    /// open-space actions below at x=185 / x=400 / x=615 (`Connect`/`Open CarPlay` | `Forget` | `Cancel`).
-    /// Zero new shaders; preempted unconditionally at 0 ms by FMVSS 111 Reverse!
-    pub(super) fn draw_device_action_overlay(&mut self, f: &KodoFrameState, day_boost: f32) {
-        let Some(da) = f.device_action_active else {
-            return;
-        };
-        let a = f.device_action_w.clamp(0.0, 1.0);
-        if a <= 0.01 {
-            return;
-        }
-
-        self.ribbons.clear();
-        self.text.clear();
-
-        // 1. 94% smoked obsidian full-screen veil (zero modal box!)
-        self.ribbons.push_gradient_rect(
-            0.0,
-            0.0,
-            SCREEN_W as f32,
-            SCREEN_H as f32,
-            [0.020, 0.026, 0.042, 0.94 * a],
-            [0.014, 0.018, 0.030, 0.95 * a],
-        );
-
-        // 2. Above Horizon (y=244): Phone Name (36px Med white, y=172) + honest status (22px Reg, y=214)
-        let title = if da.name.is_empty() {
-            "iPhone"
-        } else {
-            da.name.as_str()
-        };
-        self.text.push_truncated(
-            title,
-            720.0,
-            400.0,
-            172.0,
-            FontWeight::Medium,
-            36.0,
-            TextAlign::Center,
-            [1.0, 1.0, 1.0, a],
-        );
-        let (status_txt, status_col, horiz_rgb) = if da.connected {
-            (
-                "Connected",
-                [0.525, 0.937, 0.675, a],
-                [0.64, 0.96, 0.82],
-            )
-        } else {
-            (
-                "Paired iPhone",
-                [0.580, 0.639, 0.722, a],
-                [0.78, 0.88, 0.98],
-            )
-        };
-        self.text.push_text(
-            status_txt,
-            400.0,
-            214.0,
-            FontWeight::Regular,
-            22.0,
-            TextAlign::Center,
-            status_col,
-        );
-
-        // 3. Curved Horizon Line at y=244
-        self.ribbons
-            .push_tinted_curved_horizon(244.0, 19.0, horiz_rgb, None, a, day_boost);
-
-        // 4. Below Horizon (y=366): 3 spacious horizontal actions at x=185, x=400, x=615
-        struct ActionSlot<'a> {
-            label: &'a str,
-            cx: f32,
-            rgb: [f32; 3],
-            beam_rgb: [f32; 3],
-            beam_half_w: f32,
-        }
-        let primary_label = if da.connected {
-            "Open CarPlay"
-        } else {
-            "Connect"
-        };
-        let actions = [
-            ActionSlot {
-                label: primary_label,
-                cx: 185.0,
-                rgb: [0.655, 0.953, 0.816], // #A7F3D0
-                beam_rgb: [0.525, 0.937, 0.760],
-                beam_half_w: if da.connected { 84.0 } else { 62.0 },
-            },
-            ActionSlot {
-                label: "Forget",
-                cx: 400.0,
-                rgb: [0.992, 0.902, 0.541], // #FDE68A
-                beam_rgb: [0.992, 0.840, 0.480],
-                beam_half_w: 54.0,
-            },
-            ActionSlot {
-                label: "Cancel",
-                cx: 615.0,
-                rgb: [0.886, 0.910, 0.941], // #E2E8F0
-                beam_rgb: [0.95, 0.97, 1.0],
-                beam_half_w: 54.0,
-            },
-        ];
-
-        let foc = &actions[da.focus_idx.min(2)];
-        let foc_beam_rgb = foc.beam_rgb;
-        let foc_half_w = foc.beam_half_w;
-        self.ribbons.push_gaussian_aura(
-            f.device_action_focus_x,
-            368.0,
-            foc_half_w + 22.0,
-            34.0,
-            [foc_beam_rgb[0], foc_beam_rgb[1], foc_beam_rgb[2], 0.14 * a],
-        );
-        self.ribbons.push_tapered_h_beam(
-            f.device_action_focus_x,
-            392.0,
-            foc_half_w,
-            1.4,
-            4.6,
-            1.25,
-            [
-                foc_beam_rgb[0],
-                foc_beam_rgb[1],
-                foc_beam_rgb[2],
-                (0.86 * a * day_boost).min(1.0),
-            ],
-            28,
-        );
-
-        for (i, slot) in actions.iter().enumerate() {
-            let is_foc = i == da.focus_idx;
-            let (weight, size, col_a) = if is_foc {
-                (FontWeight::Medium, 26.0, a)
-            } else {
-                (FontWeight::Regular, 22.0, day_mix(0.68, 0.82, f.day_w) * a)
-            };
-            self.text.push_text(
-                slot.label,
-                slot.cx,
-                366.0,
-                weight,
-                size,
-                TextAlign::Center,
-                [slot.rgb[0], slot.rgb[1], slot.rgb[2], col_a],
-            );
-        }
-
-        self.flush_ribbons(&ORTHO_800X480, false);
-        self.flush_text(&ORTHO_800X480, false);
-        self.last_stats.fullscreen_passes += 1;
-        self.last_stats.fullscreen_blended_passes += 1;
-    }
-
     /// PASS 8b: Reusable Zero-Box Focus Confirmation Overlay (#28, #29, #55).
     /// Used for 6-digit Bluetooth SSP comparison, Reboot to Stock Mazda, Clear All Pairings,
     /// 4-layer Hold-to-Uninstall (Step 1 + 2.0 s Step 2), and parked verified USB Key prompts.
@@ -198,9 +41,7 @@ impl KodoRenderer {
 
         let horizon_rgb = match kind {
             ConfirmKind::SspPasskey { .. } => [0.64, 0.96, 0.82], // subtle emerald-silver tint
-            ConfirmKind::RebootToStock
-            | ConfirmKind::ClearPairings
-            | ConfirmKind::ForgetPairedDevice { .. } => [0.98, 0.84, 0.56], // warm amber-silver
+            ConfirmKind::RebootToStock | ConfirmKind::ClearPairings => [0.98, 0.84, 0.56], // warm amber-silver
             ConfirmKind::UninstallStep1 | ConfirmKind::UninstallHold => [0.973, 0.443, 0.443], // warm coral
             ConfirmKind::UsbKeyPrompt {
                 kind: UsbKeyKind::Update,
@@ -233,8 +74,8 @@ impl KodoRenderer {
             ConfirmKind::RebootToStock => {
                 let _ = write!(self.str_buf, "Dual-Boot  ·  Stock Mazda");
             }
-            ConfirmKind::ClearPairings | ConfirmKind::ForgetPairedDevice { .. } => {
-                let _ = write!(self.str_buf, "CarPlay  ·  Bluetooth");
+            ConfirmKind::ClearPairings => {
+                let _ = write!(self.str_buf, "Phones  ·  Bluetooth");
             }
             ConfirmKind::UninstallStep1 => {
                 let _ = write!(self.str_buf, "Uninstall Greenlight");
@@ -285,25 +126,6 @@ impl KodoRenderer {
             ConfirmKind::ClearPairings => {
                 self.text.push_text(
                     "Clear All Pairings?",
-                    400.0,
-                    198.0,
-                    FontWeight::Medium,
-                    34.0,
-                    TextAlign::Center,
-                    [1.0, 1.0, 1.0, a],
-                );
-            }
-            ConfirmKind::ForgetPairedDevice { name, .. } => {
-                self.str_buf.clear();
-                let label = if name.is_empty() {
-                    "iPhone"
-                } else {
-                    name.as_str()
-                };
-                let _ = write!(self.str_buf, "Forget \"{label}\"?");
-                self.text.push_truncated(
-                    self.str_buf.as_str(),
-                    720.0,
                     400.0,
                     198.0,
                     FontWeight::Medium,
@@ -399,15 +221,9 @@ impl KodoRenderer {
 
         // 5. Sub-prompt (y=310, 20px Regular #94A3B8)
         let sub_prompt = match kind {
-            ConfirmKind::SspPasskey { .. } => "Verify code matches iPhone",
+            ConfirmKind::SspPasskey { .. } => "Verify code matches phone",
             ConfirmKind::RebootToStock => "One-time boot  ·  Next ignition returns to Greenlight",
-            ConfirmKind::ClearPairings => "Remove all paired iPhones",
-            ConfirmKind::ForgetPairedDevice { connected: true, .. } => {
-                "Disconnects active CarPlay session"
-            }
-            ConfirmKind::ForgetPairedDevice {
-                connected: false, ..
-            } => "Remove from paired CarPlay devices",
+            ConfirmKind::ClearPairings => "Remove all paired phones",
             ConfirmKind::UninstallStep1 => "Restores 100% factory Mazda Connect",
             ConfirmKind::UninstallHold => "Do not turn off ignition once started",
             ConfirmKind::UsbKeyPrompt {
@@ -447,7 +263,6 @@ impl KodoRenderer {
             ConfirmKind::SspPasskey { .. } => "Pair",
             ConfirmKind::RebootToStock => "Reboot",
             ConfirmKind::ClearPairings => "Clear",
-            ConfirmKind::ForgetPairedDevice { .. } => "Forget",
             ConfirmKind::UninstallStep1 => "Continue",
             ConfirmKind::UninstallHold => "Hold to Uninstall",
             ConfirmKind::UsbKeyPrompt {
@@ -487,9 +302,7 @@ impl KodoRenderer {
                 ..
             } => [0.886, 0.910, 0.941], // #E2E8F0
             ConfirmKind::UninstallStep1 | ConfirmKind::UninstallHold => [0.988, 0.647, 0.647], // #FCA5A5
-            ConfirmKind::RebootToStock
-            | ConfirmKind::ClearPairings
-            | ConfirmKind::ForgetPairedDevice { .. } => [0.992, 0.902, 0.541], // #FDE68A
+            ConfirmKind::RebootToStock | ConfirmKind::ClearPairings => [0.992, 0.902, 0.541], // #FDE68A
         };
         let right_beam_rgb = match kind {
             ConfirmKind::SspPasskey { .. }
@@ -503,9 +316,7 @@ impl KodoRenderer {
                 ..
             } => [0.760, 0.855, 0.960],
             ConfirmKind::UninstallStep1 | ConfirmKind::UninstallHold => [0.973, 0.443, 0.443],
-            ConfirmKind::RebootToStock
-            | ConfirmKind::ClearPairings
-            | ConfirmKind::ForgetPairedDevice { .. } => [0.992, 0.840, 0.480],
+            ConfirmKind::RebootToStock | ConfirmKind::ClearPairings => [0.992, 0.840, 0.480],
         };
         let focus_beam_rgb = if !foc_right {
             [0.95, 0.97, 1.0]
@@ -928,9 +739,12 @@ impl KodoRenderer {
             );
         }
 
-        // 2. Home top-bar elements (CarPlay dot [emerald / amber fault / slate] + Wi-Fi + real date/temp)
-        if hw > 0.02 {
-            let a = vis * hw;
+        // 2. Home top-bar elements (CarPlay dot + Wi-Fi + real date/temp).
+        //    Cleanly fades out as `dive_s` drops into the Spatial Device / Pairing Horizon so ONLY
+        //    the quiet top-center `"⌃ CarPlay"` breadcrumb and rock-steady top-right clock remain!
+        let home_top_a = hw * (1.0 - smoothstep(0.0, 0.55, f.dive_s));
+        if home_top_a > 0.02 {
+            let a = vis * home_top_a;
             let breath = 0.5 + 0.5 * (f.time_s * 1.8).sin();
             if f.carplay_live {
                 self.ribbons.push_disc(

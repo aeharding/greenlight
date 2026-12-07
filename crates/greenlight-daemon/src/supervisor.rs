@@ -319,6 +319,15 @@ impl DisplayBackend {
         }
     }
 
+    /// Clear BOTH the CarPlay renderer texture AND the active CODA960 DMABUF video ring so
+    /// `dmabuf_stream_live()` immediately returns `false` on forced `DisconnectSession` teardown
+    /// (Gate 5 Bug B — prevents stale DMABUF liveness from re-flipping `carplay_live=true`!).
+    fn clear_carplay_video(&mut self, ipc: Option<&VideoIpcServer>) {
+        if let Self::KodoGles(host) = self {
+            let _ = host.clear_dmabufs(ipc);
+        }
+    }
+
     fn drain_video_ipc(
         &mut self,
         video_ipc: &mut Option<VideoIpcServer>,
@@ -1843,7 +1852,13 @@ impl CompositorRuntime {
                 self.subsys.on_bluetooth_bond_change(0);
                 self.subsys
                     .on_disconnect_carplay_session(None, true, now_ms, &mut self.engine, now_s);
-                self.backend.reset_carplay_to_black();
+                teardown_local_carplay_video(
+                    &mut self.backend,
+                    self.video_ipc.as_ref(),
+                    &mut self.counters,
+                    &mut self.engine,
+                    now_s,
+                );
             }
             UiEvent::MapZoom(z) => {
                 self.engine.handle_input(KodoInput::MapSetZoom(z), now_s);
@@ -2161,12 +2176,77 @@ impl CompositorRuntime {
                 KodoAction::UsbSelectTrack(idx) if self.audio_player.is_playing() => {
                     self.audio_player.play_index(idx);
                 }
-                KodoAction::StartBtPairing => self.pairing.start_pairing(now_ms, &mut self.engine),
+                KodoAction::StartBtPairing => {
+                    if let Some(outcome) =
+                        self.pairing.disconnect_active_for_handoff(&mut self.engine)
+                    {
+                        self.subsys.on_disconnect_carplay_session_with_opts(
+                            outcome.bt_mac,
+                            false,
+                            outcome.was_active,
+                            now_ms,
+                            &mut self.engine,
+                            now_s,
+                        );
+                        if outcome.was_active {
+                            teardown_local_carplay_video(
+                                &mut self.backend,
+                                self.video_ipc.as_ref(),
+                                &mut self.counters,
+                                &mut self.engine,
+                                now_s,
+                            );
+                        }
+                    }
+                    self.pairing.start_pairing(now_ms, &mut self.engine);
+                }
                 KodoAction::CancelBtPairing { expired } => {
                     self.pairing.cancel_pairing(expired, &mut self.engine);
                 }
                 KodoAction::ConnectPairedDevice(idx) => {
-                    self.pairing.connect_device(idx, &mut self.engine);
+                    if let Some(prev) = self.pairing.connect_device(idx, &mut self.engine) {
+                        self.subsys.on_disconnect_carplay_session_with_opts(
+                            prev.bt_mac,
+                            false,
+                            prev.was_active,
+                            now_ms,
+                            &mut self.engine,
+                            now_s,
+                        );
+                        if prev.was_active {
+                            teardown_local_carplay_video(
+                                &mut self.backend,
+                                self.video_ipc.as_ref(),
+                                &mut self.counters,
+                                &mut self.engine,
+                                now_s,
+                            );
+                        }
+                    }
+                }
+                KodoAction::DisconnectPairedDevice { index, name } => {
+                    if let Some(outcome) =
+                        self.pairing
+                            .disconnect_device(index, name.as_str(), &mut self.engine)
+                    {
+                        self.subsys.on_disconnect_carplay_session_with_opts(
+                            outcome.bt_mac,
+                            false,
+                            outcome.was_active,
+                            now_ms,
+                            &mut self.engine,
+                            now_s,
+                        );
+                        if outcome.was_active {
+                            teardown_local_carplay_video(
+                                &mut self.backend,
+                                self.video_ipc.as_ref(),
+                                &mut self.counters,
+                                &mut self.engine,
+                                now_s,
+                            );
+                        }
+                    }
                 }
                 KodoAction::CancelBtConnect => {
                     self.pairing.cancel_connect(&mut self.engine);
@@ -2186,7 +2266,13 @@ impl CompositorRuntime {
                             now_s,
                         );
                         if outcome.was_active_or_last {
-                            self.backend.reset_carplay_to_black();
+                            teardown_local_carplay_video(
+                                &mut self.backend,
+                                self.video_ipc.as_ref(),
+                                &mut self.counters,
+                                &mut self.engine,
+                                now_s,
+                            );
                         }
                     }
                 }
@@ -2301,7 +2387,13 @@ impl CompositorRuntime {
                         &mut self.engine,
                         now_s,
                     );
-                    self.backend.reset_carplay_to_black();
+                    teardown_local_carplay_video(
+                        &mut self.backend,
+                        self.video_ipc.as_ref(),
+                        &mut self.counters,
+                        &mut self.engine,
+                        now_s,
+                    );
                 }
                 KodoAction::SetAudioEq { .. }
                 | KodoAction::SetVehicleSetting { .. }
@@ -2588,7 +2680,8 @@ impl CompositorRuntime {
             // 2. Drain CODA960 DMABUF video IPC, CarPlay Continuity IPC, UART5 RDS & VIP Tuner RX
             if self.backend.drain_video_ipc(
                 &mut self.video_ipc,
-                self.subsys.modes.carplay_connected(),
+                self.subsys.modes.carplay_connected()
+                    && !self.subsys.is_suppressing_stale_carplay_video(),
                 self.engine.frame().day_w,
                 &mut self.counters.last_carplay_edge_luma,
             ) {
@@ -2638,7 +2731,10 @@ impl CompositorRuntime {
             //     so `Screen::CarPlay` NEVER presents a black/unpopulated texture on attach (#43, #44).
             //     Drive #8: Also allow DMABUF binding during Reverse `camera_warming_up` (~1.2 s) so
             //     CarPlay stays smoothly live & crisp until CVBS actually locks!
-            let allow_cp_bind = !rev_hw || self.engine.frame().camera_warming_up;
+            //     Gate 5 Bug B: Never bind stale trailing frames while a forced DisconnectSession
+            //     teardown is awaiting a genuinely new CarPlay SessionState(connected=true).
+            let allow_cp_bind = (!rev_hw || self.engine.frame().camera_warming_up)
+                && !self.subsys.is_suppressing_stale_carplay_video();
             let bound_dmabuf_idx = if allow_cp_bind {
                 if let DisplayBackend::KodoGles(ref mut host) = self.backend {
                     host.bind_pending_dmabuf(self.video_ipc.as_ref())
@@ -3065,6 +3161,26 @@ impl CompositorRuntime {
                 }
             }
         }
+    }
+}
+
+/// Tear down local CarPlay DMABUF/SHM video liveness immediately on a forced
+/// `DisconnectSession` so stale trailing frames cannot re-flip `carplay_live=true` (Gate 5 Bug B).
+/// Free function taking disjoint fields so it can run inside `for action in self.drained_actions.drain(..)`.
+fn teardown_local_carplay_video(
+    backend: &mut DisplayBackend,
+    video_ipc: Option<&VideoIpcServer>,
+    counters: &mut LoopCounters,
+    engine: &mut KodoEngine,
+    now_s: f64,
+) {
+    backend.clear_carplay_video(video_ipc);
+    counters.shm_has_frame = false;
+    counters.last_proj_seq = 0;
+    counters.last_carplay_edge_luma = None;
+    if counters.last_carplay_video_ready {
+        counters.last_carplay_video_ready = false;
+        engine.handle_input(KodoInput::CarPlayVideoReady(false), now_s);
     }
 }
 

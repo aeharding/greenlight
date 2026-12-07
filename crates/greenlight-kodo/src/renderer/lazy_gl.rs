@@ -8,15 +8,20 @@
 //! remaining non-Home shaders 1-per-idle-frame post-reveal so CarPlay attach / Volume have zero
 //! mid-animation hitch and strictly zero hot-loop heap allocations once warmed.
 
+use core::mem::size_of;
 use std::time::Instant;
 
 use super::{
     create_fbo, create_rgb_texture, shaders, CompositeProgram, FboTarget, KawaseProgram,
     KodoRenderer, MercuryProgram, MistProgram, MsdfProgram, ReverseExtProgram, RibbonProgram,
-    VolVeilProgram, BLUR_A_H, BLUR_A_W, BLUR_B_H, BLUR_B_W, BLUR_C_H, BLUR_C_W, MIST_H, MIST_W,
+    VolVeilProgram, BLUR_A_H, BLUR_A_W, BLUR_B_H, BLUR_B_W, BLUR_C_H, BLUR_C_W,
+    INIT_PRIMARY_RIBBON_VBO_VERTS, INIT_PRIMARY_TEXT_VBO_VERTS, INIT_SECONDARY_RIBBON_VBO_VERTS,
+    INIT_SECONDARY_TEXT_VBO_VERTS, MIST_H, MIST_W,
 };
-use crate::msdf::{MSDF_FRAG_SRC, MSDF_VERT_SRC};
-use crate::renderer::gl::GLuint;
+use crate::msdf::{TextVertex, MSDF_FRAG_SRC, MSDF_VERT_SRC};
+use crate::renderer::geometry::RibbonVertex;
+use crate::renderer::gl::*;
+use crate::{SCREEN_H, SCREEN_W};
 
 /// Three-state lazy GPU resource slot: initializes once on demand (or idle warmup) and never
 /// retries in the 60 Hz hot loop if compilation/allocation fails.
@@ -634,8 +639,131 @@ impl KodoRenderer {
             return true;
         }
 
+        // Pre-allocate triple-buffered VBO ring flush slots 0..4 (1 slot per idle frame) so
+        // entering multi-flush screens like `Home -> Settings` incurs ZERO mid-transition
+        // `glBufferData` CMA/GEM allocations on Vivante GC2000 `etnaviv`!
+        const PREWARM_FLUSH_SLOTS: u8 = 4;
+        if self.vbo_ring_warmed_slots < PREWARM_FLUSH_SLOTS {
+            let fidx = self.vbo_ring_warmed_slots as usize;
+            let rib_cap = match fidx {
+                0 => INIT_PRIMARY_RIBBON_VBO_VERTS,
+                1 | 2 => INIT_SECONDARY_RIBBON_VBO_VERTS * 2,
+                _ => INIT_SECONDARY_RIBBON_VBO_VERTS,
+            };
+            let txt_cap = match fidx {
+                0 | 2 => INIT_PRIMARY_TEXT_VBO_VERTS,
+                _ => INIT_SECONDARY_TEXT_VBO_VERTS,
+            };
+            self.vbo_ribbon_ring
+                .prewarm_flush_slot(&self.gl, fidx, rib_cap, size_of::<RibbonVertex>());
+            self.vbo_text_ring
+                .prewarm_flush_slot(&self.gl, fidx, txt_cap, size_of::<TextVertex>());
+            self.vbo_ring_warmed_slots += 1;
+            return true;
+        }
+
         self.all_warmed = true;
         false
+    }
+
+    /// Pre-warm Mesa `etnaviv` Vivante GC2000 hardware ISA variants for `KAWASE_EXT_FRAG` and
+    /// `COMPOSITE_EXT_FRAG` with an already-bound live NV12 `GL_TEXTURE_EXTERNAL_OES` texture.
+    ///
+    /// `glLinkProgram()` compiles generic NIR only; Mesa `etnaviv` JIT-compiles the actual
+    /// GC2000 2-plane NV12 lowering shader variant on the FIRST draw call that samples an NV12
+    /// `EGLImage`. Running a single 1x1-pixel draw into scratch `fbo_blur_c` during a light
+    /// settled CarPlay frame (~5 ms GPU) eliminates the 1-frame JIT hitch on Cycle 1
+    /// `Reverse -> CarPlay` and `CarPlay -> Home`!
+    ///
+    /// Never modifies `fbo_blur_a`, `fbo_blur_b`, or the default framebuffer (`0`).
+    /// Returns `true` if a variant was warmed this call, `false` once both variants are ready.
+    pub fn warm_next_external_nv12_variant(&mut self) -> bool {
+        if self.ext_nv12_warmed_mask == 0b11 {
+            return false;
+        }
+        let Some((cp_tex, true)) = self.external_carplay_tex else {
+            return false;
+        };
+        let Some((_, _, fbo_c)) = self.ensure_blur_fbos() else {
+            return false;
+        };
+
+        if (self.ext_nv12_warmed_mask & 0b01) == 0 {
+            self.ext_nv12_warmed_mask |= 0b01;
+            if let Some(kawase_ext) = self.ensure_kawase_ext() {
+                let gl = &self.gl;
+                unsafe {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
+                    (gl.viewport)(0, 0, 1, 1);
+                    (gl.disable)(GL_BLEND);
+                    (gl.use_program)(kawase_ext.prog);
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, cp_tex);
+                    (gl.uniform_1i)(kawase_ext.u_tex, 0);
+                    (gl.uniform_2f)(
+                        kawase_ext.u_half_pixel,
+                        1.0 / SCREEN_W as f32,
+                        1.0 / SCREEN_H as f32,
+                    );
+                    (gl.uniform_1f)(kawase_ext.u_offset, 1.5);
+                    (gl.uniform_1f)(kawase_ext.u_sat, 1.22);
+                    (gl.uniform_1f)(kawase_ext.u_flip_y, 1.0);
+                    self.draw_static_2d_strip(self.vbo_fs_quad);
+                    (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                }
+            }
+            return true;
+        }
+
+        if (self.ext_nv12_warmed_mask & 0b10) == 0 {
+            self.ext_nv12_warmed_mask |= 0b10;
+            if let Some(comp_ext) = self.ensure_composite_ext() {
+                let gl = &self.gl;
+                unsafe {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
+                    (gl.viewport)(0, 0, 1, 1);
+                    (gl.disable)(GL_BLEND);
+                    (gl.use_program)(comp_ext.prog);
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+                    (gl.uniform_1i)(comp_ext.u_mist_tex, 0);
+                    (gl.active_texture)(GL_TEXTURE1);
+                    (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, cp_tex);
+                    (gl.uniform_1i)(comp_ext.u_cp_sharp, 1);
+                    (gl.active_texture)(GL_TEXTURE0 + 2);
+                    (gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+                    (gl.uniform_1i)(comp_ext.u_cp_blur, 2);
+                    (gl.active_texture)(GL_TEXTURE0 + 3);
+                    (gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+                    (gl.uniform_1i)(comp_ext.u_rev_tex, 3);
+                    (gl.uniform_1f)(comp_ext.u_cp_w, 0.5);
+                    (gl.uniform_1f)(comp_ext.u_cp_bg_vis, 1.0);
+                    (gl.uniform_1f)(comp_ext.u_wake, 1.0);
+                    (gl.uniform_1f)(comp_ext.u_day_w, 0.0);
+                    (gl.uniform_1f)(comp_ext.u_rev_w, 0.0);
+                    if comp_ext.u_transition >= 0 {
+                        (gl.uniform_4f)(comp_ext.u_transition, 0.0, 1.06, 0.14, 0.0);
+                    }
+                    self.draw_static_2d_strip(self.vbo_fs_quad);
+                    (gl.active_texture)(GL_TEXTURE1);
+                    (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                }
+            }
+            return true;
+        }
+
+        false
+    }
+
+    /// Returns `true` once both external-OES NV12 shader variants (`kawase_ext` + `composite_ext`)
+    /// have been pre-warmed against a real NV12 DMABUF surface.
+    pub fn are_external_nv12_variants_warmed(&self) -> bool {
+        self.ext_nv12_warmed_mask == 0b11
     }
 
     /// Returns `true` once all applicable shader programs, FBOs, and the MSDF atlas are warmed.

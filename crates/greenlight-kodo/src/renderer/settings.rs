@@ -6,8 +6,8 @@ use super::{day_mix, KodoRenderer};
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::smoothstep;
 use crate::state::{
-    settings_cat_x, settings_cat_y, KodoEngine, KodoFrameState, SettingKind, SettingRowId,
-    SettingsZone,
+    ease_out_cubic_01, settings_cat_x, settings_cat_y, settings_row_screen_y, KodoEngine,
+    KodoFrameState, SettingKind, SettingRowId, SettingsZone,
 };
 
 /// Real 7-inch Mazda backlit TN-LVDS floor for safety-inhibited Settings rows (`#55`).
@@ -66,7 +66,7 @@ impl KodoRenderer {
         if cats.is_empty() {
             return;
         }
-        let browse_alpha = ui_vis * smoothstep(0.04, 0.58, f.screen_w[1]);
+        let browse_alpha = ui_vis * smoothstep(0.50, 0.90, f.screen_w[1]);
         let adj_w = f.adjust_w.clamp(0.0, 1.0);
         let inline_s = f.takeover_w.clamp(0.0, 1.0);
         let in_rail = f.set_zone == SettingsZone::Rail;
@@ -125,19 +125,28 @@ impl KodoRenderer {
         let pane_mvp = f.pose_set_pane.to_mvp_800x480();
         let cat = &cats[f.set_cat_idx.min(cats.len() - 1)];
         let pane_active = 1.0 - f.rail_act;
+        let exp_e = ease_out_cubic_01(f.phone_expand_s.clamp(0.0, 1.0));
+        let has_exp = f.expanded_phone_idx.is_some() && exp_e > 0.02;
 
         self.ribbons.clear();
         self.text.clear();
 
-        // 1. Scrolling horizon depth hairlines between rows
+        // 1. Scrolling horizon depth hairlines between rows (following inline expansion geometry)
         let hair_a = (0.042 + (0.090 - 0.042) * f.rail_act)
             * (1.0 - 0.55 * adj_w)
             * set_vis
             * day_boost;
         for i in 0..cat.rows.len().saturating_sub(1) {
-            let y_sep = crate::state::SET_ROW_TOP + (i as f32 + 0.5) * crate::state::SET_ROW_PITCH
-                - f.set_scroll_y;
+            let is_exp = f.expanded_phone_idx.is_some()
+                && matches!(cat.rows[i].id, SettingRowId::CarPlayPairedDevice(di) if Some(di) == f.expanded_phone_idx);
+            if is_exp && has_exp {
+                continue;
+            }
+            let y_row =
+                settings_row_screen_y(&cat.rows, i, f.expanded_phone_idx, exp_e, f.set_scroll_y);
+            let y_sep = y_row + crate::state::SET_ROW_PITCH * 0.5;
             if (130.0..=476.0).contains(&y_sep) {
+                let dim_mul = if has_exp { 1.0 - 0.76 * exp_e } else { 1.0 };
                 self.ribbons.push_tapered_h_beam(
                     400.0,
                     y_sep,
@@ -145,14 +154,14 @@ impl KodoRenderer {
                     1.55,
                     3.2,
                     1.45,
-                    [0.88, 0.93, 1.0, hair_a],
-                    36,
+                    [0.88, 0.93, 1.0, hair_a * dim_mul],
+                    16,
                 );
             }
         }
 
-        // 2. Full-width active row focus beam + soft aura
-        if pane_active > 0.01 {
+        // 2. Full-width active row focus beam + soft aura (suppressed cleanly while a phone row is expanded inline!)
+        if pane_active > 0.01 && !has_exp {
             let focus_dim = if cat
                 .rows
                 .get(f.set_row_idx)
@@ -176,8 +185,8 @@ impl KodoRenderer {
             self.ribbons.push_gaussian_aura(
                 400.0,
                 f.row_screen_y,
-                320.0,
-                38.0,
+                256.0,
+                26.0,
                 [
                     glow_col[0],
                     glow_col[1],
@@ -198,7 +207,7 @@ impl KodoRenderer {
                     beam_col[2],
                     (0.54 + 0.34 * adj_w) * pane_active * set_vis * day_boost * focus_dim,
                 ],
-                44,
+                24,
             );
         }
 
@@ -219,25 +228,41 @@ impl KodoRenderer {
         // Calibrated for Mazda 7" TN-LVDS panel: avoid double-dimming left labels when browsing
         // the top Horizon Ridge (`in_rail`) or when a safety-inhibited row shows `"Park Required"`.
         for (i, row) in cat.rows.iter().enumerate() {
-            let y = crate::state::SET_ROW_TOP + i as f32 * crate::state::SET_ROW_PITCH - f.set_scroll_y;
+            let y =
+                settings_row_screen_y(&cat.rows, i, f.expanded_phone_idx, exp_e, f.set_scroll_y);
             if !(112.0..=494.0).contains(&y) {
                 continue;
             }
+            let is_exp = f.expanded_phone_idx.is_some()
+                && matches!(row.id, SettingRowId::CarPlayPairedDevice(di) if Some(di) == f.expanded_phone_idx);
             let is_foc = !in_rail && i == f.set_row_idx;
             let is_adj = f.set_zone == SettingsZone::Adjust && i == f.set_row_idx;
             let disabled_badge = engine.setting_row_disabled_badge(row.id);
-            let (row_alpha, label_alpha) = settings_row_alphas(
+            let (mut row_alpha, mut label_alpha) = settings_row_alphas(
                 in_rail,
-                is_foc,
+                is_foc || is_exp,
                 is_adj,
                 disabled_badge.is_some(),
                 adj_w,
                 browse_alpha,
                 f.day_w,
             );
+            // Smoothly dim neighboring rows to 0.24 while a phone row is expanded inline!
+            if has_exp && !is_exp {
+                let neighbor_dim = 1.0 + (0.24 - 1.0) * exp_e;
+                row_alpha *= neighbor_dim;
+                label_alpha *= neighbor_dim;
+            }
 
-            let (lw, lsz, lcol) = if is_foc || is_adj {
-                (FontWeight::Medium, 27.0, [1.0, 1.0, 1.0, label_alpha])
+            let is_pair_new = row.id == SettingRowId::CarPlayPairNew;
+            let (lw, lsz, lcol) = if is_pair_new {
+                (
+                    if is_foc { FontWeight::Medium } else { FontWeight::Regular },
+                    if is_foc { 25.0 } else { 22.0 },
+                    [0.490, 0.827, 0.988, row_alpha], // #7DD3FC sapphire-ice Pair New Phone
+                )
+            } else if is_foc || is_adj || is_exp {
+                (FontWeight::Medium, 25.0, [1.0, 1.0, 1.0, label_alpha])
             } else {
                 (FontWeight::Regular, 22.0, [0.910, 0.941, 0.973, label_alpha])
             };
@@ -424,77 +449,161 @@ impl KodoRenderer {
                     } else if let SettingRowId::CarPlayPairedDevice(dev_idx) = row.id
                         && let Some(dev) = engine.paired_devices().get(dev_idx)
                     {
-                        if dev.connecting {
+                        if dev.connected {
                             self.text.push_text(
-                                "Connecting…",
-                                636.0,
+                                if is_exp { "Connected" } else { "Connected  ›" },
+                                736.0,
                                 y,
                                 FontWeight::Medium,
-                                19.0,
+                                20.0,
+                                TextAlign::Right,
+                                [0.431, 0.906, 0.718, row_alpha],
+                            );
+                        } else if dev.connecting {
+                            self.text.push_text(
+                                "Connecting…",
+                                736.0,
+                                y,
+                                FontWeight::Medium,
+                                20.0,
                                 TextAlign::Right,
                                 [0.655, 0.953, 0.816, row_alpha],
                             );
-                            self.ribbons.push_segment(
-                                652.0,
-                                y - 9.0,
-                                652.0,
-                                y + 9.0,
-                                1.2,
-                                [1.0, 1.0, 1.0, 0.22 * row_alpha],
-                                false,
-                            );
-                            let cancel_a = if is_foc {
-                                row_alpha
-                            } else {
-                                day_mix(0.82, 0.92, f.day_w) * row_alpha
-                            };
-                            self.text.push_text(
-                                "Cancel",
-                                736.0,
-                                y,
-                                FontWeight::Medium,
-                                20.0,
-                                TextAlign::Right,
-                                [1.0, 1.0, 1.0, cancel_a],
-                            );
-                            if is_foc {
-                                self.ribbons.push_tapered_h_beam(
-                                    704.0,
-                                    y + 22.0,
-                                    29.0,
-                                    1.4,
-                                    3.6,
-                                    1.25,
-                                    [0.95, 0.98, 1.0, 0.78 * set_vis * day_boost],
-                                    16,
-                                );
-                            }
-                        } else if dev.connected {
-                            self.text.push_text(
-                                "Connected  ›",
-                                736.0,
-                                y,
-                                FontWeight::Medium,
-                                20.0,
-                                TextAlign::Right,
-                                [0.525, 0.937, 0.675, row_alpha],
-                            );
                         } else {
-                            let chev_col = if is_foc {
-                                [1.0, 1.0, 1.0, row_alpha]
+                            self.str_buf.clear();
+                            let tag = dev.projection.title();
+                            if is_exp {
+                                let _ = write!(self.str_buf, "{tag}");
                             } else {
-                                [0.886, 0.910, 0.941, day_mix(0.72, 0.88, f.day_w) * row_alpha]
-                            };
+                                let _ = write!(self.str_buf, "{tag}  ›");
+                            }
                             self.text.push_text(
-                                "›",
+                                self.str_buf.as_str(),
                                 736.0,
                                 y,
-                                FontWeight::Medium,
-                                24.0,
+                                FontWeight::Regular,
+                                19.0,
                                 TextAlign::Right,
-                                chev_col,
+                                [0.580, 0.639, 0.722, day_mix(0.76, 0.90, f.day_w) * row_alpha],
                             );
                         }
+
+                        // Zero-CRUD Inline Expansion Action Strip (ZERO modal box, ZERO redundant Cancel!)
+                        // Left (x=235): Connect / Disconnect / Cancel Connection
+                        // Right (x=565): Instant 1-push Forget (warm amber #FDE68A)
+                        if is_exp && exp_e > 0.02 {
+                            let act_y = y + 48.0;
+                            let exp_a = exp_e * browse_alpha;
+                            // Soft emerald elliptical panel aura behind the expanded row
+                            self.ribbons.push_gaussian_aura(
+                                400.0,
+                                y + 24.0,
+                                340.0,
+                                75.0,
+                                [0.431, 0.906, 0.718, 0.09 * exp_a * day_boost],
+                            );
+
+                            let pri_label = if dev.connected {
+                                "Disconnect"
+                            } else if dev.connecting {
+                                "Cancel Connection"
+                            } else {
+                                "Connect"
+                            };
+                            let pri_x = 235.0;
+                            let fgt_x = 565.0;
+                            let act_t = f.phone_inline_action_s.clamp(0.0, 1.0);
+                            let focus_x = pri_x + (fgt_x - pri_x) * act_t;
+                            let is_fgt_foc = f.phone_inline_action == 1;
+
+                            let aura_rgb = if is_fgt_foc {
+                                [0.984, 0.749, 0.141] // #FBBF24 warm amber
+                            } else {
+                                [0.431, 0.906, 0.718] // #6EE7B7 emerald
+                            };
+                            self.ribbons.push_gaussian_aura(
+                                focus_x,
+                                act_y + 4.0,
+                                112.0,
+                                38.0,
+                                [aura_rgb[0], aura_rgb[1], aura_rgb[2], 0.20 * exp_a * day_boost],
+                            );
+
+                            let beam_rgb = if is_fgt_foc {
+                                [0.992, 0.902, 0.541] // #FDE68A
+                            } else {
+                                [0.655, 0.953, 0.816] // #A7F3D0
+                            };
+                            let beam_hw = if is_fgt_foc {
+                                50.0
+                            } else if dev.connecting {
+                                88.0
+                            } else {
+                                72.0
+                            };
+                            self.ribbons.push_tapered_h_beam(
+                                focus_x,
+                                act_y + 21.0,
+                                beam_hw,
+                                1.4,
+                                4.2,
+                                1.25,
+                                [
+                                    beam_rgb[0],
+                                    beam_rgb[1],
+                                    beam_rgb[2],
+                                    (0.86 * exp_a * day_boost).min(1.0),
+                                ],
+                                28,
+                            );
+
+                            // Left action (Connect / Disconnect / Cancel Connection)
+                            let (pri_w, pri_col) = if !is_fgt_foc {
+                                let col = if dev.connected {
+                                    [1.0, 1.0, 1.0, exp_a]
+                                } else {
+                                    [0.431, 0.906, 0.718, exp_a]
+                                };
+                                (FontWeight::Semibold, col)
+                            } else {
+                                (FontWeight::Regular, [0.580, 0.639, 0.722, 0.68 * exp_a])
+                            };
+                            self.text.push_text(
+                                pri_label,
+                                pri_x,
+                                act_y,
+                                pri_w,
+                                21.0,
+                                TextAlign::Center,
+                                pri_col,
+                            );
+
+                            // Right action (instant 1-push Forget)
+                            let (fgt_w, fgt_col) = if is_fgt_foc {
+                                (FontWeight::Semibold, [0.992, 0.902, 0.541, exp_a])
+                            } else {
+                                (FontWeight::Regular, [0.992, 0.902, 0.541, 0.58 * exp_a])
+                            };
+                            self.text.push_text(
+                                "Forget",
+                                fgt_x,
+                                act_y,
+                                fgt_w,
+                                21.0,
+                                TextAlign::Center,
+                                fgt_col,
+                            );
+                        }
+                    } else if is_pair_new {
+                        self.text.push_text(
+                            "›",
+                            736.0,
+                            y,
+                            FontWeight::Medium,
+                            24.0,
+                            TextAlign::Right,
+                            [0.490, 0.827, 0.988, row_alpha],
+                        );
                     } else {
                         let hcol = if is_foc {
                             [1.0, 1.0, 1.0, row_alpha]

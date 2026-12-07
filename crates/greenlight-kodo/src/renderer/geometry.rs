@@ -964,8 +964,8 @@ impl RibbonBatcher {
             self.push_gaussian_aura(
                 cat_x,
                 96.0,
-                96.0,
-                36.0,
+                82.0,
+                26.0,
                 [
                     (col_a[0] + 0.28).min(1.0),
                     (col_a[1] + 0.28).min(1.0),
@@ -1432,14 +1432,14 @@ impl RibbonBatcher {
                 |_, _, _| groove_col,
             );
 
-            // Remembered-level muted crimson ghost arc
+            // Remembered-level quiescent neutral slate ghost arc (audio energy powered down)
             if m_prog > 0.01 && rem_norm > 0.005 {
                 let ghost_start = track_start.max(lerp_f32(a_mem, a_bot, m.arc_unfurl));
                 let ghost_end = track_end.min(a_mem);
                 if (ghost_end - ghost_start) > 0.004 {
                     let g_rgb = lerp_rgb(
-                        [248.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0],
-                        [220.0 / 255.0, 38.0 / 255.0, 38.0 / 255.0],
+                        [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0],
+                        [100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0],
                         pearl_w,
                     );
                     let g_alpha = lerp_f32(0.30, 0.34, pearl_w) * m_prog * arc_a;
@@ -1549,21 +1549,23 @@ impl RibbonBatcher {
             let orb_a = m.orb_a;
 
             if m_prog > 0.01 && rem_norm > 0.005 {
-                let n_mrgb = [248.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0];
-                let p_mrgb = [220.0 / 255.0, 38.0 / 255.0, 38.0 / 255.0];
-                let m_rgb = lerp_rgb(n_mrgb, p_mrgb, pearl_w);
+                // Quiescent Neutral Slate Mute: Night brushed titanium + restrained halo; Pearl flat #64748B dot
+                let n_halo_rgb = [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0];
+                let n_dot_rgb = [186.0 / 255.0, 200.0 / 255.0, 218.0 / 255.0];
+                let p_dot_rgb = [100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0];
+                let m_rgb = lerp_rgb(n_dot_rgb, p_dot_rgb, pearl_w);
                 if night_w > 0.01 {
-                    let mr = 10.0 + 5.0 * m.orb_spark;
+                    let mr = 7.0 + 4.0 * m.orb_spark;
                     self.push_radial_glow(
                         ex,
                         ey,
                         mr,
                         2.3 / mr,
-                        [n_mrgb[0], n_mrgb[1], n_mrgb[2], 0.80 * m_prog * orb_a * night_w],
+                        [n_halo_rgb[0], n_halo_rgb[1], n_halo_rgb[2], 0.36 * m_prog * orb_a * night_w],
                     );
                 }
-                let dot_r = lerp_f32(4.2 + 0.8 * m.orb_spark, 4.0 + 0.5 * m.orb_spark, pearl_w);
-                let dot_a = lerp_f32(0.95, 0.92, pearl_w) * m_prog * orb_a;
+                let dot_r = lerp_f32(4.0 + 0.6 * m.orb_spark, 4.0 + 0.5 * m.orb_spark, pearl_w);
+                let dot_a = lerp_f32(0.86, 0.88, pearl_w) * m_prog * orb_a;
                 self.push_disc(ex, ey, dot_r, [m_rgb[0], m_rgb[1], m_rgb[2], dot_a]);
             }
 
@@ -1627,8 +1629,8 @@ impl RibbonBatcher {
             pearl_w,
         );
         let muted_rgb = lerp_rgb(
-            [248.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0],
-            [220.0 / 255.0, 38.0 / 255.0, 38.0 / 255.0],
+            [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0],
+            [100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0],
             pearl_w,
         );
         let icon_rgb = lerp_rgb(active_rgb, muted_rgb, m_prog);
@@ -2032,6 +2034,230 @@ impl RibbonBatcher {
                 }
                 self.extrude_scratch(1.8 * scale, -0.32, false);
             }
+        }
+    }
+
+    /// Pure resting Bluetooth rune (`ᛒ`) without side radio arcs for the Spatial Device Horizon's
+    /// `"Pair Phone"` carousel stop (exact match to `design-carplay-connect/index.html`).
+    pub fn push_bt_rune_only(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        rgb: [f32; 3],
+        alpha: f32,
+    ) {
+        if alpha <= 0.005 || scale <= 0.05 {
+            return;
+        }
+        let rune = [
+            (cx - 8.5 * scale, cy - 10.0 * scale),
+            (cx + 8.5 * scale, cy + 7.5 * scale),
+            (cx, cy + 16.5 * scale),
+            (cx, cy - 16.5 * scale),
+            (cx + 8.5 * scale, cy - 7.5 * scale),
+            (cx - 8.5 * scale, cy + 10.0 * scale),
+        ];
+        self.push_map_polyline(&rune, 2.2 * scale, None, [rgb[0], rgb[1], rgb[2], alpha], true);
+    }
+
+    /// Minimalist rounded phone outline glyph centered at `(cx, cy)` for the Spatial Device Horizon
+    /// (zero-overlap `push_closed_polygon_stroke` body + speaker pill + home bar + emerald dot/arcs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_phone_glyph(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        color: [f32; 4],
+        connected: bool,
+        connecting: bool,
+        t_sec: f32,
+    ) {
+        let alpha = color[3];
+        if alpha <= 0.005 || scale <= 0.05 {
+            return;
+        }
+        if connected || connecting {
+            let pulse = if connecting {
+                0.55 + 0.45 * (t_sec * 4.4).sin()
+            } else {
+                1.0
+            };
+            self.push_radial_glow(
+                cx,
+                cy,
+                34.0 * scale,
+                2.3 / (34.0 * scale),
+                [110.0 / 255.0, 231.0 / 255.0, 183.0 / 255.0, 0.26 * pulse * alpha],
+            );
+        }
+
+        // Rounded 22x38 rectangle (r = 4.5) built as one seamless closed mitered loop (0 corner overlap!)
+        let hw = 11.0 * scale;
+        let hh = 19.0 * scale;
+        let cr = 4.5 * scale;
+        let corners: [(f32, f32, f32, f32); 4] = [
+            (cx + hw - cr, cy - hh + cr, -PI * 0.5, 0.0),       // top-right
+            (cx + hw - cr, cy + hh - cr, 0.0, PI * 0.5),        // bottom-right
+            (cx - hw + cr, cy + hh - cr, PI * 0.5, PI),         // bottom-left
+            (cx - hw + cr, cy - hh + cr, PI, PI * 1.5),         // top-left
+        ];
+        let mut pts = [(0.0f32, 0.0f32); 20];
+        let mut k = 0usize;
+        for &(ox, oy, a0, a1) in &corners {
+            for j in 0..=4 {
+                let ang = a0 + (a1 - a0) * (j as f32 / 4.0);
+                let (sa, ca) = ang.sin_cos();
+                pts[k] = (ox + ca * cr, oy + sa * cr);
+                k += 1;
+            }
+        }
+        self.push_closed_polygon_stroke(&pts[..k], 1.9 * scale, color);
+
+        // Top speaker pill (-3.5..3.5, y=-13.9) and bottom home indicator (-4.5..4.5, y=15.25)
+        self.push_segment_outward_caps(
+            cx - 3.5 * scale,
+            cy - 13.9 * scale,
+            cx + 3.5 * scale,
+            cy - 13.9 * scale,
+            1.8 * scale,
+            color,
+        );
+        self.push_segment_outward_caps(
+            cx - 4.5 * scale,
+            cy + 15.25 * scale,
+            cx + 4.5 * scale,
+            cy + 15.25 * scale,
+            1.5 * scale,
+            [color[0], color[1], color[2], alpha * 0.65],
+        );
+
+        if connected {
+            self.push_disc(
+                cx,
+                cy,
+                3.2 * scale,
+                [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, alpha],
+            );
+        } else if connecting {
+            let p = (t_sec * 0.85).rem_euclid(1.0);
+            let arc_a = (1.0 - p) * 0.75 * alpha;
+            if arc_a > 0.005 {
+                let rad = (14.0 + p * 18.0) * scale;
+                let arc_col = [110.0 / 255.0, 231.0 / 255.0, 183.0 / 255.0, arc_a];
+                self.push_arc_stroke_grad(
+                    cx,
+                    cy,
+                    rad,
+                    -0.55,
+                    0.55,
+                    1.5 * scale,
+                    10,
+                    |_, _, _| arc_col,
+                );
+                self.push_arc_stroke_grad(
+                    cx,
+                    cy,
+                    rad,
+                    PI - 0.55,
+                    PI + 0.55,
+                    1.5 * scale,
+                    10,
+                    |_, _, _| arc_col,
+                );
+            }
+        }
+    }
+
+    /// Clean mitered small vertical chevron (`⌄` when `up == false`, `⌃` when `up == true`)
+    /// with outward round caps and ZERO overlapping vertex disc at low alpha!
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_small_chevron_v(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        half_w: f32,
+        half_h: f32,
+        up: bool,
+        width: f32,
+        color: [f32; 4],
+    ) {
+        if color[3] <= 0.004 || width <= 0.05 {
+            return;
+        }
+        let (y_end, y_tip) = if up {
+            (cy + half_h, cy - half_h)
+        } else {
+            (cy - half_h, cy + half_h)
+        };
+        let p0 = (cx - half_w, y_end);
+        let p1 = (cx, y_tip);
+        let p2 = (cx + half_w, y_end);
+
+        let aa_px = 0.75_f32;
+        let half_t = (width * 0.5 + aa_px * 0.5).max(0.8);
+        let aa = -(aa_px / (2.0 * half_t)).clamp(0.06, 0.30);
+
+        let dx0 = p1.0 - p0.0;
+        let dy0 = p1.1 - p0.1;
+        let l0 = dx0.hypot(dy0).max(1e-4);
+        let u0x = dx0 / l0;
+        let u0y = dy0 / l0;
+        let n0x = -u0y;
+        let n0y = u0x;
+
+        let dx1 = p2.0 - p1.0;
+        let dy1 = p2.1 - p1.1;
+        let l1 = dx1.hypot(dy1).max(1e-4);
+        let u1x = dx1 / l1;
+        let u1y = dy1 / l1;
+        let n1x = -u1y;
+        let n1y = u1x;
+
+        // Exact miter normal at the tip p1
+        let mut bx = n0x + n1x;
+        let mut by = n0y + n1y;
+        let bl = bx.hypot(by).max(1e-4);
+        bx /= bl;
+        by /= bl;
+        let denom = (bx * n0x + by * n0y).max(0.45);
+        let m_off = (half_t / denom).min(half_t * 2.0);
+
+        let mk = |x: f32, y: f32, edge: f32| RibbonVertex {
+            x,
+            y,
+            dx: edge,
+            dy: 0.0,
+            falloff: aa,
+            r: color[0],
+            g: color[1],
+            b: color[2],
+            a: color[3],
+        };
+        let v0l = mk(p0.0 + n0x * half_t, p0.1 + n0y * half_t, 1.0);
+        let v0r = mk(p0.0 - n0x * half_t, p0.1 - n0y * half_t, -1.0);
+        let v1l = mk(p1.0 + bx * m_off, p1.1 + by * m_off, 1.0);
+        let v1r = mk(p1.0 - bx * m_off, p1.1 - by * m_off, -1.0);
+        let v2l = mk(p2.0 + n1x * half_t, p2.1 + n1y * half_t, 1.0);
+        let v2r = mk(p2.0 - n1x * half_t, p2.1 - n1y * half_t, -1.0);
+        self.push_quad(v0l, v1l, v0r, v1r);
+        self.push_quad(v1l, v2l, v1r, v2r);
+        self.push_round_cap_outward(p0.0, p0.1, -u0x, -u0y, half_t, aa, color);
+        self.push_round_cap_outward(p2.0, p2.1, u1x, u1y, half_t, aa, color);
+    }
+
+    /// Smooth rounded capsule indicator dot centered at `(cx, cy)` (Device Horizon bottom stop dots).
+    pub fn push_capsule_dot(&mut self, cx: f32, cy: f32, width: f32, height: f32, color: [f32; 4]) {
+        if color[3] <= 0.004 || height <= 0.2 {
+            return;
+        }
+        let r = height * 0.5;
+        let span = (width - height).max(0.0);
+        if span <= 0.3 {
+            self.push_disc(cx, cy, r, color);
+        } else {
+            self.push_segment_outward_caps(cx - span * 0.5, cy, cx + span * 0.5, cy, height, color);
         }
     }
 

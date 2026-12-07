@@ -5,17 +5,43 @@ use greenlight_hal::{VehicleSettingKey, VehicleSettingValue};
 use super::data::{
     audio_eq_param_slot, settings_cat_x, tone_palette, vehicle_setting_cycle_to_value,
     vehicle_setting_key_slot, AUDIO_EQ_UI_ORDER, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP,
-    CARPLAY_ROW_AUTO_LAUNCH, CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW,
-    CARPLAY_STANDBY_PALETTE, CAT_AUDIO, CAT_CARPLAY, CAT_SYSTEM, HOME_ITEMS, KodoVehicleState,
-    SETTINGS_CATS, SYSTEM_ROW_CLEAR_PAIRINGS, SYSTEM_ROW_REBOOT_STOCK, SettingCategoryId,
-    SettingRowId, StackStr, TonePalette, USB_AUDIO_PALETTE, VEHICLE_BCM_UI_ORDER,
+    CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW, CARPLAY_STANDBY_PALETTE, CAT_AUDIO,
+    CAT_CARPLAY, CAT_SYSTEM, HOME_ITEMS, KodoVehicleState, SETTINGS_CATS,
+    SYSTEM_ROW_CLEAR_PAIRINGS, SYSTEM_ROW_REBOOT_STOCK, SettingCategoryId, SettingRowId, StackStr,
+    TonePalette, USB_AUDIO_PALETTE, VEHICLE_BCM_UI_ORDER,
 };
 use super::{
     AudioSource, CarPlayLinkStatus, ConfirmKind, KodoAction, KodoEngine, KodoSettingValue,
-    LifecycleOpKind, RowText, Screen, SettingCategory, SettingKind, SettingRow, SettingsRowAction,
-    SettingsZone, StandbyMode, UsbKeyKind, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
-    SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_RECONNECT_HINT_SECS,
+    LifecycleOpKind, PhoneProjectionKind, RowText, Screen, SettingCategory, SettingKind,
+    SettingRow, SettingsRowAction, SettingsZone, StandbyMode, UsbKeyKind, HOME_STOP_FM,
+    HOME_STOP_MAPS, HOME_STOP_SETTINGS, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS,
+    STANDBY_RECONNECT_HINT_SECS,
 };
+
+/// Computes the visual screen Y coordinate for `row_idx` inside the active Settings pane,
+/// accounting for smooth inline phone row expansion (`+8 * expand_e` above, `+62 * expand_e` below).
+/// Shared identically by `renderer/settings.rs` and `state/touch.rs` for sub-pixel touch parity.
+pub fn settings_row_screen_y(
+    rows: &[SettingRow],
+    row_idx: usize,
+    expanded_phone_idx: Option<usize>,
+    expand_e: f32,
+    scroll_y: f32,
+) -> f32 {
+    let mut cur_y = SET_ROW_TOP;
+    for (i, r) in rows.iter().enumerate() {
+        let is_exp = expanded_phone_idx.is_some()
+            && matches!(r.id, SettingRowId::CarPlayPairedDevice(di) if Some(di) == expanded_phone_idx);
+        if is_exp {
+            cur_y += expand_e * 8.0;
+        }
+        if i == row_idx {
+            return cur_y - scroll_y;
+        }
+        cur_y += SET_ROW_PITCH + if is_exp { expand_e * 62.0 } else { 0.0 };
+    }
+    SET_ROW_TOP + (row_idx as f32) * SET_ROW_PITCH - scroll_y
+}
 
 impl KodoEngine {
     /// Look up the current live index of a Settings category (`Audio`, `Vehicle`, `Display`,
@@ -193,13 +219,7 @@ impl KodoEngine {
             return;
         };
         let cat = &mut self.settings[cp_cat_idx];
-        // Preserve current Auto-Launch & Commander Home states
-        let auto_launch_row = cat
-            .rows
-            .iter()
-            .find(|r| r.id == SettingRowId::CarPlayAutoLaunch)
-            .copied()
-            .unwrap_or(SETTINGS_CATS[CAT_CARPLAY].rows[CARPLAY_ROW_AUTO_LAUNCH]);
+        // Preserve current Commander Home cycle preference across paired phone updates.
         let cmd_home_row = cat
             .rows
             .iter()
@@ -209,8 +229,6 @@ impl KodoEngine {
         let pair_new_row = SETTINGS_CATS[CAT_CARPLAY].rows[CARPLAY_ROW_PAIR_NEW];
 
         cat.rows.clear();
-        cat.rows.push(auto_launch_row);
-        cat.rows.push(cmd_home_row);
         cat.rows.push(pair_new_row);
 
         for (i, dev) in self.paired_devices.iter().enumerate() {
@@ -219,7 +237,10 @@ impl KodoEngine {
             } else if dev.connecting {
                 RowText::Static("Connecting…")
             } else {
-                RowText::Static("›")
+                match dev.projection {
+                    PhoneProjectionKind::CarPlay => RowText::Static("CarPlay  ›"),
+                    PhoneProjectionKind::AndroidAuto => RowText::Static("Android Auto  ›"),
+                }
             };
             cat.rows.push(SettingRow {
                 id: SettingRowId::CarPlayPairedDevice(i),
@@ -231,6 +252,7 @@ impl KodoEngine {
             });
         }
 
+        cat.rows.push(cmd_home_row);
         cat.rows.push(SettingRow {
             id: SettingRowId::CarPlayStatus,
             label: RowText::Static("Status"),
@@ -376,24 +398,15 @@ impl KodoEngine {
     pub(crate) fn activate_settings_action(&mut self, action: SettingsRowAction) {
         match action {
             SettingsRowAction::PairNewIphone => {
-                // Unified full-screen Pair New iPhone view (never stranded on a cramped Settings row!)
-                self.enter_carplay_standby(true);
+                // Unified full-screen Pairing Horizon (blooms in-place on the exact same Curved Horizon,
+                // returning cleanly to Settings -> Phones on Stop/Back!)
+                self.start_pairing_horizon(Screen::Settings, false);
             }
             SettingsRowAction::ConnectPairedDevice(idx) => {
                 if self.paired_devices.get(idx).is_some_and(|d| d.connecting) {
                     self.cancel_connecting_device();
-                } else if let Some(dev) = self.paired_devices.get(idx)
-                    && !dev.connected
-                {
-                    for d in &mut self.paired_devices {
-                        d.connecting = false;
-                    }
-                    self.paired_devices[idx].connecting = true;
-                    self.carplay_device_name = self.paired_devices[idx].name;
-                    self.standby_wait_elapsed_s = 0.0;
-                    self.device_action = None;
-                    self.rebuild_carplay_settings_rows();
-                    self.push_action(KodoAction::ConnectPairedDevice(idx));
+                } else {
+                    self.initiate_connect_device(idx, true);
                 }
             }
             SettingsRowAction::UsbKey => {
@@ -436,9 +449,10 @@ impl KodoEngine {
         }
     }
 
-    /// 1-Row Lookahead Settings scroll window.
+    /// 1-Row Lookahead Settings scroll window (keeping any inline-expanded phone action bar visible).
     pub(crate) fn sync_settings_scroll(&mut self, snap: bool) {
-        let row_len = self.settings[self.set_cat_idx].rows.len();
+        let rows = &self.settings[self.set_cat_idx].rows;
+        let row_len = rows.len();
         let max_top = row_len.saturating_sub(SET_VISIBLE_ROWS);
         let mut top = self.set_scroll_idx.min(max_top);
 
@@ -452,7 +466,21 @@ impl KodoEngine {
         }
 
         self.set_scroll_idx = top;
-        let target_y = (top as f32) * SET_ROW_PITCH;
+        let mut target_y = (top as f32) * SET_ROW_PITCH;
+        if let Some(exp_dev) = self.expanded_phone_idx
+            && let Some(exp_row_i) = rows
+                .iter()
+                .position(|r| r.id == SettingRowId::CarPlayPairedDevice(exp_dev))
+        {
+            let exp_y_unscrolled =
+                settings_row_screen_y(rows, exp_row_i, Some(exp_dev), 1.0, 0.0);
+            let bottom_y = exp_y_unscrolled + 76.0 - target_y;
+            if bottom_y > 442.0 {
+                target_y += bottom_y - 442.0;
+            } else if exp_y_unscrolled - target_y < SET_ROW_TOP {
+                target_y = (exp_y_unscrolled - SET_ROW_TOP).max(0.0);
+            }
+        }
         self.springs.set_scroll_y.target = target_y;
         if snap {
             self.springs.set_scroll_y.snap(target_y);
@@ -715,16 +743,6 @@ impl KodoEngine {
         )
     }
 
-    pub(super) fn carplay_auto_launch_enabled(&self) -> bool {
-        matches!(
-            self.find_setting_row(SettingRowId::CarPlayAutoLaunch),
-            Some(SettingRow {
-                kind: SettingKind::Toggle { on: true },
-                ..
-            })
-        )
-    }
-
     pub(super) fn compute_carplay_link_status(&self) -> CarPlayLinkStatus {
         if self.carplay_live {
             CarPlayLinkStatus::Connected
@@ -732,7 +750,9 @@ impl KodoEngine {
             CarPlayLinkStatus::Fault
         } else if self.paired_devices.is_empty() {
             CarPlayLinkStatus::NoDevicesPaired
-        } else if self.standby_wait_elapsed_s < STANDBY_RECONNECT_HINT_SECS {
+        } else if self.paired_devices.iter().any(|d| d.connecting)
+            || self.standby_wait_elapsed_s < STANDBY_RECONNECT_HINT_SECS
+        {
             CarPlayLinkStatus::Connecting
         } else {
             CarPlayLinkStatus::WaitingForPhone
@@ -750,7 +770,12 @@ impl KodoEngine {
         };
         match base {
             Screen::Home => {
-                if self.home_idx == 0 && !self.carplay_live {
+                if self.pairing_horizon_open {
+                    TonePalette {
+                        col_a: [0.22, 0.52, 0.76],
+                        col_b: [0.10, 0.24, 0.42],
+                    }
+                } else if self.home_idx == 0 && !self.carplay_live {
                     CARPLAY_STANDBY_PALETTE
                 } else if self.home_idx == 1 && self.audio_source == AudioSource::Usb {
                     USB_AUDIO_PALETTE

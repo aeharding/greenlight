@@ -6,10 +6,10 @@ use super::data::{compute_map_scale_bar, HOME_ITEMS};
 use super::glyph::morph_glyph_into;
 use super::pose::ComputedPoses;
 use super::{
-    ease_out_cubic, ease_out_quart, reverse_fade_ease_out, AudioStream, DeviceActionState,
-    KodoEngine, LifecycleOpState, MapFrameState, MapOrientation, ReverseExitPhase, Screen,
-    CARPLAY_UNBLUR_SECS, HOME_TO_CARPLAY_EXHALE_SECS, MAP_ZOOM_MAX, MAP_ZOOM_MIN,
-    REVERSE_EXIT_BLUR_SECS, REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS,
+    ease_out_cubic, ease_out_quart, reverse_fade_ease_out, AudioStream, KodoEngine,
+    LifecycleOpState, MapFrameState, MapOrientation, ReverseExitPhase, Screen, CARPLAY_UNBLUR_SECS,
+    HOME_TO_CARPLAY_EXHALE_SECS, MAP_ZOOM_MAX, MAP_ZOOM_MIN, REVERSE_EXIT_BLUR_SECS,
+    REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS,
     REVERSE_WARMUP_TIMEOUT_SECS, SET_ROW_PITCH, SET_VISIBLE_ROWS, UNINSTALL_HOLD_SECS,
 };
 
@@ -153,19 +153,36 @@ impl KodoEngine {
         self.frame.pairing_expired = self.pairing_expired;
         self.frame.bt_adapter_name = self.bt_adapter_name;
 
-        // FMVSS 111: Device Action, Confirmation overlay, 2.0s Hold progress, first-boot USB notice
-        // & Step-3 op overlay are unconditionally suppressed at 0 ms during Reverse!
-        self.frame.device_action_active = if is_rev { None } else { self.device_action };
-        self.frame.device_action_w = if is_rev {
+        // Zero-CRUD Spatial Device Horizon, Boot Auto-Launch Latch & Settings inline phone expansion
+        // (unconditionally suppressed at 0 ms during FMVSS 111 Reverse!)
+        self.frame.boot_auto_launch_armed = self.boot_auto_launch_armed;
+        self.frame.device_horizon_open = !is_rev && self.device_horizon_open;
+        self.frame.pairing_horizon_open = !is_rev && self.pairing_horizon_open;
+        self.frame.dive_s = if is_rev { 0.0 } else { self.springs.dive_s.v };
+        self.frame.dev_idx = self.dev_idx;
+        self.frame.dev_pos_s = self.springs.dev_pos_s.v;
+        self.frame.pairing_morph_s = if is_rev {
             0.0
         } else {
-            self.springs.device_action_w.v
+            self.springs.pairing_morph_s.v
         };
-        self.frame.device_action_focus_x = self.device_action.map_or(
-            self.springs.device_action_focus_x.v,
-            |_| self.springs.device_action_focus_x.v,
-        );
-        let _ = DeviceActionState::focus_x_for(0);
+        self.frame.expanded_phone_idx = if is_rev {
+            None
+        } else {
+            self.expanded_phone_idx
+        };
+        self.frame.phone_expand_s = if is_rev {
+            0.0
+        } else {
+            self.springs.phone_expand_s.v
+        };
+        self.frame.phone_inline_action = self.phone_inline_action;
+        self.frame.phone_inline_action_s = self.springs.phone_inline_action_s.v;
+        self.frame.primary_projection = self.primary_projection_kind();
+        self.frame.can_down_bump_devices = self.can_down_bump_devices();
+
+        // FMVSS 111: Confirmation overlay, 2.0s Hold progress, first-boot USB notice
+        // & Step-3 op overlay are unconditionally suppressed at 0 ms during Reverse!
         self.frame.confirm_active = if is_rev { None } else { self.confirm };
         self.frame.confirm_w = if is_rev { 0.0 } else { self.springs.confirm_w.v };
         self.frame.confirm_focus_right = self.confirm_focus_right;

@@ -38,16 +38,23 @@ impl KodoEngine {
             return;
         }
 
-        // Commander-first Device Action Overlay (Connect/Open CarPlay <-> Forget <-> Cancel)
-        if let Some(ref mut da) = self.device_action {
-            let next = ((da.focus_idx as i32) + delta).clamp(0, 2) as usize;
-            da.focus_idx = next;
-            return;
-        }
-
         match self.screen {
             Screen::Reverse | Screen::CarPlay => {}
             Screen::Home => {
+                if self.pairing_horizon_open {
+                    return;
+                }
+                if self.device_horizon_open {
+                    self.disarm_boot_auto_launch();
+                    let max_idx = self.paired_devices.len() as i32; // includes "Pair Phone" stop
+                    let next = (self.dev_idx as i32) + delta;
+                    if next < 0 || next > max_idx {
+                        self.springs.dev_pos_s.vel += (delta as f32) * 2.2;
+                    } else {
+                        self.dev_idx = next as usize;
+                    }
+                    return;
+                }
                 let next = (self.home_idx as i32) + delta;
                 if next < 0 || next >= HOME_ITEMS.len() as i32 {
                     self.springs.home_scroll.vel += (delta as f32) * 2.4;
@@ -55,7 +62,7 @@ impl KodoEngine {
                 } else {
                     self.home_idx = next as usize;
                     if self.home_idx != 0 {
-                        self.user_navigated_from_boot = true;
+                        self.disarm_boot_auto_launch();
                     }
                 }
             }
@@ -75,52 +82,61 @@ impl KodoEngine {
                     }
                 }
             }
-            Screen::Settings => match self.set_zone {
-                SettingsZone::Rail => {
-                    let next_cat = (self.set_cat_idx as i32) + delta;
-                    if next_cat < 0 || next_cat >= self.settings.len() as i32 {
-                        self.springs.cat_x.vel += (delta as f32) * 320.0;
-                    } else {
-                        self.set_cat_idx = next_cat as usize;
-                        self.set_row_idx = 0;
-                        self.set_scroll_idx = 0;
-                        self.sync_settings_scroll(true);
-                    }
-                }
-                SettingsZone::Pane => {
-                    let row_len = self.settings[self.set_cat_idx].rows.len() as i32;
-                    let next_row = (self.set_row_idx as i32) + delta;
-                    if next_row < 0 || next_row >= row_len {
-                        self.springs.set_scroll_y.vel += (delta as f32) * 145.0;
-                    } else {
-                        self.set_row_idx = next_row as usize;
-                        self.sync_settings_scroll(false);
-                    }
-                }
-                SettingsZone::Adjust => {
-                    let cat_i = self.set_cat_idx;
-                    let row_i = self.set_row_idx;
-                    let kind = self.settings[cat_i].rows[row_i].kind;
-                    match kind {
-                        SettingKind::Slider {
-                            val,
-                            step,
-                            min,
-                            max,
-                            ..
-                        } => {
-                            let new_val = (val + delta * step).clamp(min, max);
-                            self.set_setting_slider(cat_i, row_i, new_val);
+            Screen::Settings => {
+                self.disarm_boot_auto_launch();
+                match self.set_zone {
+                    SettingsZone::Rail => {
+                        let next_cat = (self.set_cat_idx as i32) + delta;
+                        if next_cat < 0 || next_cat >= self.settings.len() as i32 {
+                            self.springs.cat_x.vel += (delta as f32) * 320.0;
+                        } else {
+                            self.collapse_expanded_phone(true);
+                            self.set_cat_idx = next_cat as usize;
+                            self.set_row_idx = 0;
+                            self.set_scroll_idx = 0;
+                            self.sync_settings_scroll(true);
                         }
-                        SettingKind::Cycle { options, idx } => {
-                            let len = options.len() as i32;
-                            let new_idx = ((idx as i32) + delta).rem_euclid(len) as usize;
-                            self.set_setting_cycle(cat_i, row_i, new_idx);
+                    }
+                    SettingsZone::Pane => {
+                        if self.expanded_phone_idx.is_some() {
+                            self.phone_inline_action =
+                                ((self.phone_inline_action as i32) + delta).clamp(0, 1) as usize;
+                            return;
                         }
-                        _ => {}
+                        let row_len = self.settings[self.set_cat_idx].rows.len() as i32;
+                        let next_row = (self.set_row_idx as i32) + delta;
+                        if next_row < 0 || next_row >= row_len {
+                            self.springs.set_scroll_y.vel += (delta as f32) * 145.0;
+                        } else {
+                            self.set_row_idx = next_row as usize;
+                            self.sync_settings_scroll(false);
+                        }
+                    }
+                    SettingsZone::Adjust => {
+                        let cat_i = self.set_cat_idx;
+                        let row_i = self.set_row_idx;
+                        let kind = self.settings[cat_i].rows[row_i].kind;
+                        match kind {
+                            SettingKind::Slider {
+                                val,
+                                step,
+                                min,
+                                max,
+                                ..
+                            } => {
+                                let new_val = (val + delta * step).clamp(min, max);
+                                self.set_setting_slider(cat_i, row_i, new_val);
+                            }
+                            SettingKind::Cycle { options, idx } => {
+                                let len = options.len() as i32;
+                                let new_idx = ((idx as i32) + delta).rem_euclid(len) as usize;
+                                self.set_setting_cycle(cat_i, row_i, new_idx);
+                            }
+                            _ => {}
+                        }
                     }
                 }
-            },
+            }
             Screen::Fm => {
                 if self.audio_source == AudioSource::Usb {
                     if !self.usb_tracks.is_empty() {
@@ -170,41 +186,79 @@ impl KodoEngine {
             return;
         }
 
-        if self.device_action.is_some() {
-            self.confirm_device_action();
-            return;
-        }
-
         match self.screen {
             Screen::Reverse => {}
             Screen::CarPlay => {
-                self.user_navigated_from_boot = true;
+                self.disarm_boot_auto_launch();
                 self.go_screen(Screen::Home);
             }
-            Screen::Home => match self.home_idx {
-                HOME_STOP_CARPLAY => {
-                    if self.carplay_live {
-                        self.go_screen(Screen::CarPlay);
+            Screen::Home => {
+                if self.pairing_horizon_open {
+                    if self.pairing_active {
+                        self.exit_pairing_horizon();
                     } else {
-                        // Issue #28: Pushing CarPlay when disconnected NEVER silently no-ops!
-                        self.enter_carplay_standby(false);
+                        // Expired / paused -> "Pair Again"
+                        self.pairing_active = true;
+                        self.pairing_remaining_s = PAIRING_WINDOW_SECS;
+                        self.pairing_expired = false;
+                        self.push_action(KodoAction::StartBtPairing);
                     }
+                    return;
                 }
-                HOME_STOP_FM => {
-                    self.user_navigated_from_boot = true;
-                    self.go_screen(Screen::Fm);
+                if self.device_horizon_open {
+                    if self.dev_idx >= self.paired_devices.len() {
+                        // Focused on "Pair Phone" stop -> bloom Pairing right in place on same Horizon!
+                        self.start_pairing_horizon(Screen::Home, true);
+                    } else {
+                        let dev = self.paired_devices[self.dev_idx];
+                        if dev.connected && self.carplay_live {
+                            self.close_device_horizon(false);
+                            self.go_screen(Screen::CarPlay);
+                        } else if dev.connecting {
+                            self.cancel_connecting_device();
+                        } else {
+                            // 1-step seamless phone switch (daemon tears down any active other phone)
+                            self.initiate_connect_device(self.dev_idx, true);
+                        }
+                    }
+                    return;
                 }
-                HOME_STOP_MAPS => {
-                    self.user_navigated_from_boot = true;
-                    self.go_screen(Screen::Maps);
+                match self.home_idx {
+                    HOME_STOP_CARPLAY => {
+                        if !self.carplay_live && self.carplay_fault.is_some() {
+                            self.enter_carplay_standby(false);
+                        } else if self.carplay_live {
+                            self.go_screen(Screen::CarPlay);
+                        } else if self.paired_devices.is_empty() {
+                            // 0 phones paired -> immediately enters Pairing Horizon!
+                            self.start_pairing_horizon(Screen::Home, false);
+                        } else {
+                            // 1+ phones paired -> ALWAYS connects primary displayed phone directly!
+                            // (NEVER opens submenu — ONLY Mazda physical Down-Bump opens Device Horizon!)
+                            let idx = self.primary_display_device_index().unwrap_or(0);
+                            if self.paired_devices[idx].connecting {
+                                self.explicit_launch_pending = true;
+                            } else {
+                                self.initiate_connect_device(idx, true);
+                            }
+                        }
+                    }
+                    HOME_STOP_FM => {
+                        self.disarm_boot_auto_launch();
+                        self.go_screen(Screen::Fm);
+                    }
+                    HOME_STOP_MAPS => {
+                        self.disarm_boot_auto_launch();
+                        self.go_screen(Screen::Maps);
+                    }
+                    HOME_STOP_SETTINGS => {
+                        self.disarm_boot_auto_launch();
+                        self.set_zone = SettingsZone::Rail;
+                        self.go_screen(Screen::Settings);
+                    }
+                    _ => {}
                 }
-                HOME_STOP_SETTINGS => {
-                    self.user_navigated_from_boot = true;
-                    self.set_zone = SettingsZone::Rail;
-                    self.go_screen(Screen::Settings);
-                }
-                _ => {}
-            },
+            }
             Screen::Maps => {
                 if self.map_pack_loaded {
                     if self.map_panned {
@@ -231,12 +285,13 @@ impl KodoEngine {
                     if row_i < self.paired_devices.len() {
                         if self.paired_devices[row_i].connecting {
                             self.cancel_connecting_device();
+                        } else if self.paired_devices[row_i].connected && self.carplay_live {
+                            self.go_screen(Screen::CarPlay);
                         } else {
-                            self.open_device_action(row_i);
+                            self.initiate_connect_device(row_i, true);
                         }
                     } else {
-                        // Bottom row: "Pair New iPhone ›"
-                        self.enter_carplay_standby(true);
+                        self.start_pairing_horizon(Screen::Home, false);
                     }
                 }
                 StandbyMode::Fault => {
@@ -244,10 +299,10 @@ impl KodoEngine {
                     self.carplay_fault = None;
                     self.push_action(KodoAction::RetryCarPlay);
                     if self.paired_devices.is_empty() {
-                        self.enter_carplay_standby(true);
+                        self.start_pairing_horizon(Screen::Home, false);
                     } else {
-                        self.standby_mode = StandbyMode::DeviceList;
-                        self.standby_row_idx = 0;
+                        self.home_idx = HOME_STOP_CARPLAY;
+                        self.go_screen(Screen::Home);
                     }
                 }
             },
@@ -259,6 +314,10 @@ impl KodoEngine {
                     self.sync_settings_scroll(false);
                 }
                 SettingsZone::Pane => {
+                    if self.expanded_phone_idx.is_some() {
+                        self.execute_expanded_phone_action();
+                        return;
+                    }
                     let cat_i = self.set_cat_idx;
                     let row_i = self.set_row_idx;
                     match self.settings[cat_i].rows[row_i].kind {
@@ -270,15 +329,8 @@ impl KodoEngine {
                         }
                         SettingKind::Action { action, .. } => {
                             if let SettingsRowAction::ConnectPairedDevice(dev_idx) = action {
-                                if self
-                                    .paired_devices
-                                    .get(dev_idx)
-                                    .is_some_and(|d| d.connecting)
-                                {
-                                    self.cancel_connecting_device();
-                                } else {
-                                    self.open_device_action(dev_idx);
-                                }
+                                // Zero-CRUD Inline Expansion (Connect/Disconnect | instant 1-push Forget)
+                                self.expand_settings_phone_row(dev_idx);
                             } else {
                                 self.activate_settings_action(action);
                             }
@@ -335,10 +387,6 @@ impl KodoEngine {
             self.cancel_confirm();
             return;
         }
-        if self.device_action.is_some() {
-            self.cancel_device_action();
-            return;
-        }
         match self.screen {
             Screen::Reverse => {}
             Screen::CarPlayStandby => {
@@ -352,11 +400,17 @@ impl KodoEngine {
                 self.stop_pairing_if_active();
                 self.go_screen(Screen::Home);
             }
-            Screen::Settings => match self.set_zone {
-                SettingsZone::Adjust => self.set_zone = SettingsZone::Pane,
-                SettingsZone::Pane => self.set_zone = SettingsZone::Rail,
-                SettingsZone::Rail => self.go_screen(Screen::Home),
-            },
+            Screen::Settings => {
+                if self.expanded_phone_idx.is_some() {
+                    self.collapse_expanded_phone(false);
+                    return;
+                }
+                match self.set_zone {
+                    SettingsZone::Adjust => self.set_zone = SettingsZone::Pane,
+                    SettingsZone::Pane => self.set_zone = SettingsZone::Rail,
+                    SettingsZone::Rail => self.go_screen(Screen::Home),
+                }
+            }
             Screen::Maps => {
                 if self.map_pack_loaded && self.map_panned {
                     self.recenter_map();
@@ -373,8 +427,12 @@ impl KodoEngine {
                 }
             }
             Screen::Home => {
-                // CarPlay-Primary Spatial Model: Backing out from Native Home returns directly to CarPlay.
-                if self.carplay_live {
+                if self.pairing_horizon_open {
+                    self.exit_pairing_horizon();
+                } else if self.device_horizon_open {
+                    self.close_device_horizon(false);
+                } else if self.carplay_live {
+                    // CarPlay-Primary Spatial Model: Backing out from Native Home returns directly to CarPlay.
                     self.go_screen(Screen::CarPlay);
                 } else {
                     self.springs.cam_z.vel -= 1.2;
@@ -407,18 +465,18 @@ impl KodoEngine {
                     self.cancel_confirm();
                     return;
                 }
-                if self.device_action.is_some() {
-                    self.cancel_device_action();
-                    return;
-                }
-                self.user_navigated_from_boot = true;
+                self.disarm_boot_auto_launch();
                 match self.screen {
                     Screen::CarPlay | Screen::CarPlayStandby => {
                         self.home_idx = HOME_STOP_CARPLAY;
                         self.go_screen(Screen::Home);
                     }
                     Screen::Home => {
-                        if self.carplay_live {
+                        if self.pairing_horizon_open || self.device_horizon_open {
+                            self.stop_pairing_if_active();
+                            self.close_device_horizon(false);
+                            self.home_idx = HOME_STOP_CARPLAY;
+                        } else if self.carplay_live {
                             self.go_screen(Screen::CarPlay);
                         }
                     }
@@ -450,7 +508,7 @@ impl KodoEngine {
                 if self.confirm.is_some() {
                     self.cancel_confirm();
                 }
-                self.user_navigated_from_boot = true;
+                self.disarm_boot_auto_launch();
                 let native_tbt_active = matches!(
                     self.map_guidance_state,
                     MapGuidanceUiState::Navigating | MapGuidanceUiState::OffRoute
@@ -486,7 +544,7 @@ impl KodoEngine {
                 if self.confirm.is_some() {
                     self.cancel_confirm();
                 }
-                self.user_navigated_from_boot = true;
+                self.disarm_boot_auto_launch();
                 if self.screen == Screen::Fm {
                     let next = match self.audio_source {
                         AudioSource::Fm => AudioSource::Usb,
@@ -537,19 +595,32 @@ impl KodoEngine {
                     self.confirm_focus_right = true;
                     return;
                 }
-                if self.device_action.is_some() && self.screen != Screen::Reverse {
-                    self.cmd_rotate(1);
-                    return;
-                }
                 if self.screen == Screen::Maps {
                     if self.map_pack_loaded {
                         self.apply_map_pan_screen_delta(0.0, -85.0);
                     }
+                } else if self.screen == Screen::Home {
+                    if self.device_horizon_open || self.pairing_horizon_open {
+                        // Already dropped into Spatial Device / Pairing Horizon
+                    } else if self.home_idx == HOME_STOP_CARPLAY {
+                        if self.can_down_bump_devices() {
+                            // Consistent Mazda Down-Bump grammar: drop smoothly into Spatial Device Horizon!
+                            self.open_device_horizon();
+                        } else if self.paired_devices.is_empty() {
+                            self.start_pairing_horizon(Screen::Home, false);
+                        }
+                        // 1 phone paired: stay cleanly collapsed (no unnecessary drawer!)
+                    } else {
+                        self.cmd_rotate(1);
+                    }
                 } else if self.screen == Screen::Settings && self.set_zone == SettingsZone::Rail {
+                    self.disarm_boot_auto_launch();
                     self.set_zone = SettingsZone::Pane;
                     self.set_row_idx = 0;
                     self.set_scroll_idx = 0;
                     self.sync_settings_scroll(false);
+                } else if self.screen == Screen::Settings && self.expanded_phone_idx.is_some() {
+                    // Stay focused on inline action strip while expanded
                 } else {
                     self.cmd_rotate(1);
                 }
@@ -567,14 +638,17 @@ impl KodoEngine {
                     self.confirm_focus_right = false;
                     return;
                 }
-                if self.device_action.is_some() && self.screen != Screen::Reverse {
-                    self.cmd_rotate(-1);
-                    return;
-                }
                 if self.screen == Screen::Maps {
                     if self.map_pack_loaded {
                         self.apply_map_pan_screen_delta(0.0, 85.0);
                     }
+                } else if self.screen == Screen::Home && self.pairing_horizon_open {
+                    self.exit_pairing_horizon();
+                } else if self.screen == Screen::Home && self.device_horizon_open {
+                    // Consistent Mazda Up-Bump grammar: lift smoothly back up to Home above Horizon!
+                    self.close_device_horizon(false);
+                } else if self.screen == Screen::Settings && self.expanded_phone_idx.is_some() {
+                    self.collapse_expanded_phone(false);
                 } else if self.screen == Screen::Settings
                     && self.set_zone == SettingsZone::Pane
                     && self.set_row_idx == 0
@@ -597,10 +671,6 @@ impl KodoEngine {
                     self.confirm_focus_right = false;
                     return;
                 }
-                if self.device_action.is_some() && self.screen != Screen::Reverse {
-                    self.cmd_rotate(-1);
-                    return;
-                }
                 if self.screen == Screen::Maps {
                     if self.map_pack_loaded {
                         self.apply_map_pan_screen_delta(85.0, 0.0);
@@ -620,10 +690,6 @@ impl KodoEngine {
                 if self.confirm.is_some() && self.screen != Screen::Reverse {
                     self.abort_uninstall_hold(false);
                     self.confirm_focus_right = true;
-                    return;
-                }
-                if self.device_action.is_some() && self.screen != Screen::Reverse {
-                    self.cmd_rotate(1);
                     return;
                 }
                 if self.screen == Screen::Maps {

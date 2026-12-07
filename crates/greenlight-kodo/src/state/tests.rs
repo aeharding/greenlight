@@ -72,8 +72,8 @@ fn data_tables_and_helpers_match_spec() {
     assert_eq!(eng.settings_cats()[CAT_AUDIO].rows.len(), 2);
     assert_eq!(eng.settings_cats()[CAT_DISPLAY].name, "Display");
     assert_eq!(eng.settings_cats()[CAT_DISPLAY].rows.len(), 7);
-    assert_eq!(eng.settings_cats()[CAT_CARPLAY].name, "CarPlay");
-    assert_eq!(eng.settings_cats()[CAT_CARPLAY].rows.len(), 5); // 3 fixed + 1 default paired + Status
+    assert_eq!(eng.settings_cats()[CAT_CARPLAY].name, "Phones");
+    assert_eq!(eng.settings_cats()[CAT_CARPLAY].rows.len(), 4); // Pair New Phone + 1 default paired + Commander Home + Status
     assert_eq!(eng.settings_cats()[CAT_SYSTEM].name, "System");
     assert_eq!(eng.settings_cats()[CAT_SYSTEM].rows.len(), 5);
 
@@ -1436,10 +1436,11 @@ fn issue_28_standby_modes_120s_expiry_ssp_confirm_and_0ms_reverse_preemption() {
     assert!(eng.usb_tracks().is_empty());
     assert_eq!(eng.frame().usb_drive_state, UsbDriveState::Unplugged);
 
-    // Pushing CarPlay on Home Stop 0 when disconnected NEVER silently no-ops -> enters Mode 1 Pairing!
+    // Pushing CarPlay on Home Stop 0 with 0 phones NEVER silently no-ops -> blooms In-Place Pairing Horizon!
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
-    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
-    assert_eq!(eng.frame().standby_mode, StandbyMode::Pairing);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(eng.frame().device_horizon_open);
+    assert!(eng.frame().pairing_horizon_open);
     assert!(eng.frame().pairing_active);
     assert!(eng.drain_actions().any(|a| a == KodoAction::StartBtPairing));
 
@@ -1467,9 +1468,10 @@ fn issue_28_standby_modes_120s_expiry_ssp_confirm_and_0ms_reverse_preemption() {
     assert_eq!(eng.frame().confirm_active, None);
     assert_eq!(eng.frame().confirm_w, 0.0);
 
-    // Exiting Reverse restores Standby + SSP cleanly; CommanderPush accepts Pair
+    // Exiting Reverse restores Pairing Horizon + SSP cleanly; CommanderPush accepts Pair
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.3);
-    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(eng.frame().pairing_horizon_open);
     assert!(eng.frame().confirm_active.is_some());
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.4);
     assert!(eng
@@ -1487,8 +1489,10 @@ fn issue_28_standby_modes_120s_expiry_ssp_confirm_and_0ms_reverse_preemption() {
         .drain_actions()
         .any(|a| a == KodoAction::CancelBtPairing { expired: true }));
 
-    // Mode 2: With 1+ paired phones, Home Stop 0 transitions Connecting -> WaitingForPhone after 15 s
-    eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    // Exit Pairing Horizon -> Home Stop 0 with 2 paired phones transitions Connecting -> WaitingForPhone after 15 s
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t);
+    assert!(!eng.frame().pairing_horizon_open);
+    assert!(!eng.frame().device_horizon_open);
     eng.set_paired_devices(&[
         PairedDeviceUi::new("Alex's iPhone", false, false),
         PairedDeviceUi::new("Sarah's iPhone", false, false),
@@ -1499,20 +1503,16 @@ fn issue_28_standby_modes_120s_expiry_ssp_confirm_and_0ms_reverse_preemption() {
     t = step_frames(&mut eng, 960, 1.0 / 60.0, t);
     assert_eq!(eng.frame().carplay_status, CarPlayLinkStatus::WaitingForPhone);
 
-    // Pushing Home Stop 0 now opens Mode 2 DeviceList; pushing row 0 opens Device Action Overlay
-    // defaulting to [0] Connect, and confirming Push emits ConnectPairedDevice(0)!
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
-    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
-    assert_eq!(eng.frame().standby_mode, StandbyMode::DeviceList);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.05);
-    assert!(eng.frame().device_action_active.is_some());
+    // Pushing Home Stop 0 when disconnected IMMEDIATELY connects the primary phone directly (NEVER opens submenu!)
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert!(!eng.frame().device_horizon_open);
+    assert!(eng.paired_devices()[0].connecting);
     assert!(eng
         .drain_actions()
         .any(|a| a == KodoAction::ConnectPairedDevice(0)));
 
-    // CarPlay connecting while on Standby seamlessly transitions straight into CarPlay!
+    // CarPlay connecting after explicit Push seamlessly transitions straight into CarPlay!
     eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.1);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
 
@@ -2243,11 +2243,11 @@ fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms
         },
     );
     eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st_full), t + 0.08);
-    // 5 tabs in t6w's exact order: Audio · Vehicle · Display · CarPlay · System!
+    // 5 tabs in canonical Kodo order: Audio · Vehicle · Display · Phones · System!
     let tab_names: Vec<&str> = eng.settings_cats().iter().map(|c| c.name).collect();
     assert_eq!(
         tab_names,
-        vec!["Audio", "Vehicle", "Display", "CarPlay", "System"]
+        vec!["Audio", "Vehicle", "Display", "Phones", "System"]
     );
     assert_eq!(settings_cat_span(5), 156.0);
     // Display focus + Night Trim row MUST be preserved seamlessly at new index 2!
@@ -3825,293 +3825,230 @@ fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_
 }
 
 #[test]
-fn drive8_commander_first_device_action_overlay_unified_pairing_and_reverse_preemption() {
+fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
     let mut eng = KodoEngine::new_live();
     let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    // 1. Clean collapse for <2 phones:
+    //    - 0 phones: can_down_bump_devices == false, Down-Bump or Push enters Pairing Horizon directly!
+    assert!(!eng.frame().can_down_bump_devices);
+    assert!(eng.frame().boot_auto_launch_armed);
+    //    - 1 phone: can_down_bump_devices == false, Down-Bump stays cleanly collapsed (no drawer!),
+    //      Push connects primary phone directly!
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, false)]);
+    assert!(!eng.frame().can_down_bump_devices);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.02);
+    assert!(
+        !eng.frame().device_horizon_open,
+        "1 paired phone MUST keep Down-Bump cleanly collapsed!"
+    );
+
+    // 2. 2+ phones (co-mingled CarPlay + future Android Auto): can_down_bump_devices == true!
     eng.set_paired_devices(&[
-        PairedDeviceUi::new("Alex's iPhone", false, false),
-        PairedDeviceUi::new("Sarah's iPhone", true, false),
+        PairedDeviceUi::new("Alex's iPhone", true, false),
+        PairedDeviceUi::new_with_projection(
+            "Sarah's Pixel 9",
+            PhoneProjectionKind::AndroidAuto,
+            false,
+            false,
+        ),
     ]);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // Home Stop 0 -> Standby DeviceList
-    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
-    assert_eq!(eng.frame().standby_mode, StandbyMode::DeviceList);
-    assert_eq!(eng.frame().standby_row_idx, 0);
-    assert!(eng.frame().device_action_active.is_none());
+    assert!(eng.frame().can_down_bump_devices);
+    assert_eq!(eng.frame().primary_projection, PhoneProjectionKind::CarPlay);
 
-    // 1. Strict 1 click = 1 row navigation (zero hidden HardKey::Right Forget focus!)
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.02);
-    assert_eq!(eng.frame().standby_row_idx, 1);
-    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.04);
-    assert_eq!(eng.frame().standby_row_idx, 0);
+    // Down-Bump on Home Stop 0 drops smoothly into Spatial Device Horizon & disarms boot auto-launch latch!
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.04);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(eng.frame().device_horizon_open);
+    assert!(!eng.frame().pairing_horizon_open);
+    assert!(!eng.frame().boot_auto_launch_armed);
+    assert_eq!(eng.frame().dev_idx, 0); // Focused on primary displayed phone!
 
-    // 2. Pushing row 0 opens Kodo Device Action Overlay defaulting to [0] Connect!
-    let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.06);
-    assert_eq!(
-        eng.frame().device_action_active,
-        Some(DeviceActionState {
-            index: 0,
-            name: StackStr::from_str_trunc("Alex's iPhone"),
-            connected: false,
-            focus_idx: 0,
-        })
-    );
-    assert_eq!(eng.drain_actions().count(), 0);
-
-    // Rotate 0 -> 1 ("Forget") -> 2 ("Cancel") -> Back closes calmly with zero action!
+    // Rotate across [Phone 0, Phone 1, Pair Phone]
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.06);
+    assert_eq!(eng.frame().dev_idx, 1);
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.08);
-    assert_eq!(eng.frame().device_action_active.unwrap().focus_idx, 1);
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.10);
-    assert_eq!(eng.frame().device_action_active.unwrap().focus_idx, 2);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12); // Cancel
-    assert!(eng.frame().device_action_active.is_none());
-    assert_eq!(eng.paired_devices().len(), 2);
+    assert_eq!(eng.frame().dev_idx, 2); // "Pair Phone" stop
 
-    // 3. Open Device Action on row 1 (connected) -> rotate to [1] Forget -> Push opens safe
-    //    2-step ConfirmKind::ForgetPairedDevice defaulting LEFT to Cancel!
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.14);
+    // Pushing "Pair Phone" blooms full Bluetooth Pairing RIGHT IN PLACE on the exact same Horizon!
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
+    assert!(eng.frame().pairing_horizon_open);
+    assert!(eng.frame().pairing_active);
+    assert!(eng.drain_actions().any(|a| a == KodoAction::StartBtPairing));
+
+    // Pushing "Stop" stops BT pairing and unfolds cleanly back to Spatial Device Horizon!
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
+    assert!(!eng.frame().pairing_horizon_open);
+    assert!(eng.frame().device_horizon_open);
+    assert!(!eng.frame().pairing_active);
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::CancelBtPairing { expired: false }));
+
+    // 1-step seamless switch: rotate back to Phone 1 (idle) and Push -> ConnectPairedDevice(1)!
+    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.14);
+    assert_eq!(eng.frame().dev_idx, 1);
+    let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.16);
-    assert!(eng.frame().device_action_active.unwrap().connected);
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.18); // focus Forget
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.20);
-    assert!(eng.frame().device_action_active.is_none());
-    assert_eq!(
-        eng.frame().confirm_active,
-        Some(ConfirmKind::ForgetPairedDevice {
-            index: 1,
-            name: StackStr::from_str_trunc("Sarah's iPhone"),
-            connected: true,
-        })
-    );
-    assert!(!eng.frame().confirm_focus_right, "Forget confirm MUST default LEFT to Cancel!");
+    assert!(eng.paired_devices()[1].connecting);
+    assert!(eng
+        .drain_actions()
+        .any(|a| a == KodoAction::ConnectPairedDevice(1)));
 
-    // Immediate Push cancels safely (zero delete!)
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.22);
-    assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(eng.paired_devices().len(), 2);
-    assert_eq!(eng.drain_actions().count(), 0);
+    // 1-push Cancel while connecting on Spatial Device Horizon!
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.18);
+    assert!(!eng.paired_devices()[1].connecting);
+    assert!(eng.drain_actions().any(|a| a == KodoAction::CancelBtConnect));
 
-    // 4. Touch parity: tapping row 0 opens Device Action Overlay -> tapping Forget (x=400, y=366)
-    //    opens Confirm -> FMVSS 111 0 ms Reverse preemption dismisses cleanly without deleting!
+    // Up-Bump lifts smoothly back to Home Stop 0!
+    eng.handle_input(KodoInput::KeyPress(HardKey::Up), t + 0.20);
+    assert!(!eng.frame().device_horizon_open);
+
+    // Touch parity: tapping below-horizon phone/⌄ zone (x=400, y=350) triggers Down-Bump;
+    // tapping top-center "CarPlay" breadcrumb (x=400, y=36) lifts cleanly back to Home!
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
             x: 400.0,
-            y: STANDBY_ROW_TOP,
+            y: 350.0,
         },
-        t + 0.24,
+        t + 0.22,
     );
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Up,
             x: 400.0,
-            y: STANDBY_ROW_TOP,
+            y: 350.0,
+        },
+        t + 0.24,
+    );
+    assert!(eng.frame().device_horizon_open);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 36.0,
         },
         t + 0.26,
     );
-    assert_eq!(eng.frame().device_action_active.unwrap().index, 0);
-    // FMVSS 111 0 ms Reverse dismisses Device Action Overlay cleanly!
-    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.28);
-    assert_eq!(eng.frame().screen, Screen::Reverse);
-    assert!(eng.frame().device_action_active.is_none());
-    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.30);
-    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
-    assert!(eng.frame().device_action_active.is_none());
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 36.0,
+        },
+        t + 0.28,
+    );
+    assert!(!eng.frame().device_horizon_open);
 
-    // Touch tap row 0 -> tap Forget (x=400, y=366) -> confirm Right ("Forget") removes row 0!
-    eng.handle_input(KodoInput::Touch { kind: TouchEventKind::Down, x: 400.0, y: STANDBY_ROW_TOP }, t + 0.32);
-    eng.handle_input(KodoInput::Touch { kind: TouchEventKind::Up, x: 400.0, y: STANDBY_ROW_TOP }, t + 0.34);
-    eng.handle_input(KodoInput::Touch { kind: TouchEventKind::Down, x: 400.0, y: 366.0 }, t + 0.36);
-    eng.handle_input(KodoInput::Touch { kind: TouchEventKind::Up, x: 400.0, y: 366.0 }, t + 0.38);
-    assert_eq!(
-        eng.frame().confirm_active,
-        Some(ConfirmKind::ForgetPairedDevice {
+    // 3. Settings -> Phones Zero-CRUD Inline Expansion (ZERO modals, ZERO hold-to-forget!):
+    //    Tab renamed "Phones", row 0 = "Pair New Phone", rows 1..=N = paired phones!
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.30);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        t + 0.32,
+    );
+    let phones_cat = &eng.settings_cats()[eng.frame().set_cat_idx];
+    assert_eq!(phones_cat.name, "Phones");
+    assert_eq!(phones_cat.rows[CARPLAY_ROW_PAIR_NEW].label_str(), "Pair New Phone");
+    assert_eq!(phones_cat.rows[CARPLAY_PAIRED_START].label_str(), "Alex's iPhone");
+
+    // Down-Bump enters Pane row 0 -> Rotate to Phone 0 (Connected) -> Push expands INLINE!
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.34);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.36);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.38);
+    assert_eq!(eng.frame().expanded_phone_idx, Some(0));
+    assert_eq!(eng.frame().phone_inline_action, 0); // Left = Disconnect
+    assert!(eng.frame().confirm_active.is_none());
+
+    // Push Disconnect (action 0) -> emits DisconnectPairedDevice (preserves bond!) & collapses!
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.40);
+    assert_eq!(eng.frame().expanded_phone_idx, None);
+    assert_eq!(eng.paired_devices().len(), 2); // Bond NOT deleted!
+    assert!(!eng.paired_devices()[0].connected);
+    assert!(eng.drain_actions().any(|a| a
+        == KodoAction::DisconnectPairedDevice {
             index: 0,
             name: StackStr::from_str_trunc("Alex's iPhone"),
-            connected: false,
-        })
-    );
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.40);
-    let _ = eng.drain_actions().count();
+        }));
+
+    // Expand Phone 0 again -> Rotate to Right (1 = Forget) -> Instant 1-push Forget (ZERO modal!)
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.42);
+    assert_eq!(eng.frame().expanded_phone_idx, Some(0));
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.44);
+    assert_eq!(eng.frame().phone_inline_action, 1);
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.46);
+    assert!(eng.frame().confirm_active.is_none(), "Forget MUST be instant 1-push with ZERO modal!");
+    assert_eq!(eng.frame().expanded_phone_idx, None);
     assert_eq!(eng.paired_devices().len(), 1);
-    assert_eq!(eng.paired_devices()[0].name.as_str(), "Sarah's iPhone");
+    assert_eq!(eng.paired_devices()[0].name.as_str(), "Sarah's Pixel 9");
+    assert_eq!(
+        eng.frame().primary_projection,
+        PhoneProjectionKind::AndroidAuto,
+        "Home Stop 0 dynamically adapts to Android Auto when Pixel is the primary phone!"
+    );
     assert!(eng.drain_actions().any(|a| a
         == KodoAction::ForgetPairedDevice {
             index: 0,
             name: StackStr::from_str_trunc("Alex's iPhone"),
         }));
 
-    // 5. Forget the LAST device -> stays calmly on DeviceList with "Pair New iPhone ›" focused
-    //    (row 0) and does NOT auto-start BT advertising!
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.44); // Device Action
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.46); // Forget
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.48); // Confirm
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.50); // Right = Forget
+    // 4. "Pair New Phone" in Settings -> Phones blooms Pairing Horizon & returns cleanly to Settings -> Phones on Back!
+    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.48); // back to row 0 ("Pair New Phone")
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.52);
-    assert!(eng.paired_devices().is_empty());
-    assert_eq!(eng.frame().standby_mode, StandbyMode::DeviceList);
-    assert_eq!(eng.frame().standby_row_idx, 0);
-    assert!(!eng.frame().pairing_active);
-    let actions: Vec<KodoAction> = eng.drain_actions().collect();
-    assert!(actions.contains(&KodoAction::ForgetPairedDevice {
-        index: 0,
-        name: StackStr::from_str_trunc("Sarah's iPhone"),
-    }));
-    assert!(!actions.contains(&KodoAction::StartBtPairing));
-
-    // 6. Settings -> CarPlay: paired row opens the SAME Device Action Overlay, and "Pair New iPhone"
-    //    ALWAYS opens the unified full-screen StandbyMode::Pairing and returns cleanly to Settings on Back!
-    eng.set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", false, false)]);
-    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.54);
-    eng.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay), t + 0.56);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.58); // Rail -> Pane row 0
-    for _ in 0..CARPLAY_PAIRED_START {
-        eng.handle_input(KodoInput::CommanderRotate(1), t + 0.60);
-    }
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.62);
-    assert_eq!(
-        eng.frame().device_action_active,
-        Some(DeviceActionState {
-            index: 0,
-            name: StackStr::from_str_trunc("Driver iPhone"),
-            connected: false,
-            focus_idx: 0,
-        })
-    );
-    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.64);
-    assert!(eng.frame().device_action_active.is_none());
-
-    // Navigate to "Pair New iPhone" in Settings -> CarPlay -> Push opens full-screen Pairing view!
-    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.66); // CARPLAY_ROW_PAIR_NEW
-    let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.68);
-    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
-    assert_eq!(eng.frame().standby_mode, StandbyMode::Pairing);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.50);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(eng.frame().pairing_horizon_open);
     assert!(eng.frame().pairing_active);
     assert!(eng.drain_actions().any(|a| a == KodoAction::StartBtPairing));
-    // Pressing Back cancels BT pairing AND returns cleanly to Settings -> CarPlay!
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.70);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.52);
     assert_eq!(eng.frame().screen, Screen::Settings);
+    assert!(!eng.frame().pairing_horizon_open);
     assert!(!eng.frame().pairing_active);
     assert!(eng
         .drain_actions()
         .any(|a| a == KodoAction::CancelBtPairing { expired: false }));
 
-    // 7. P1 regression: async paired_devices reorder while DeviceAction or Forget confirm is open
-    //    MUST dismiss the overlay fail-closed instead of acting on the newly promoted phone at idx 0!
-    eng.set_paired_devices(&[
-        PairedDeviceUi::new("Work iPhone", false, false),
-        PairedDeviceUi::new("Personal iPhone", false, false),
-    ]);
-    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.72);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.74); // -> Standby DeviceList
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.76); // Open DeviceAction "Work iPhone" @ idx 0
-    assert_eq!(eng.frame().device_action_active.unwrap().name.as_str(), "Work iPhone");
-    eng.set_paired_devices(&[
-        PairedDeviceUi::new("Personal iPhone", true, false),
-        PairedDeviceUi::new("Work iPhone", false, false),
-    ]);
-    assert!(
-        eng.frame().device_action_active.is_none(),
-        "async reorder moving another device into index 0 MUST dismiss Device Action fail-closed!"
-    );
-    t = step_frames(&mut eng, 2, 1.0 / 60.0, t + 0.76);
-    let _ = t;
-}
+    // 5. FMVSS 111 0 ms Reverse preemption collapses expanded inline phone row unconditionally!
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.54); // row 1 ("Sarah's Pixel 9")
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.56); // Expand inline
+    assert_eq!(eng.frame().expanded_phone_idx, Some(0));
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.58);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().expanded_phone_idx, None);
+    assert_eq!(eng.frame().phone_expand_s, 0.0);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.60);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert_eq!(eng.frame().expanded_phone_idx, None);
 
-#[test]
-fn drive8_bt_cancel_connecting_in_place_from_list_and_settings() {
-    let mut eng = KodoEngine::new_live();
-    let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+    // 6. Boot auto-launch latch verification: once disarmed by Down-Bump, background auto-connect
+    //    does NOT hijack Home; explicit phone push DOES open live CarPlay once connected!
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.62);
     eng.set_paired_devices(&[
         PairedDeviceUi::new("Alex's iPhone", false, false),
         PairedDeviceUi::new("Sarah's iPhone", false, false),
     ]);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // -> Standby DeviceList
-    assert_eq!(eng.frame().standby_mode, StandbyMode::DeviceList);
-
-    // 1. Connect row 0 via Device Action Overlay ([0] Connect) -> 1-push instant Cancel while connecting!
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02); // Open Device Action
-    let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04); // Confirm Connect
-    assert!(eng.paired_devices()[0].connecting);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::ConnectPairedDevice(0)));
-
-    let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.06); // 1-push Cancel!
-    assert!(!eng.paired_devices()[0].connecting);
-    assert!(eng.frame().device_action_active.is_none());
-    assert_eq!(eng.frame().carplay_status, CarPlayLinkStatus::WaitingForPhone);
-    assert!(eng.drain_actions().any(|a| a == KodoAction::CancelBtConnect));
-
-    // 2. Touch tap on connecting row cancels immediately!
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08); // Device Action
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10); // Connect
-    assert!(eng.paired_devices()[0].connecting);
-    let _ = eng.drain_actions().count();
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Down,
-            x: 400.0,
-            y: STANDBY_ROW_TOP,
-        },
-        t + 0.12,
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.64);
+    assert_eq!(
+        eng.frame().screen,
+        Screen::Home,
+        "Disarmed boot auto-launch latch MUST NOT hijack Home on background connect!"
     );
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Up,
-            x: 400.0,
-            y: STANDBY_ROW_TOP,
-        },
-        t + 0.14,
+    eng.handle_input(KodoInput::CarPlayConnected(false), t + 0.66);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.68); // explicit connect!
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.70);
+    assert_eq!(
+        eng.frame().screen,
+        Screen::CarPlay,
+        "Explicitly pushing a phone to connect MUST open live CarPlay once connected!"
     );
-    assert!(!eng.paired_devices()[0].connecting);
-    assert!(eng.drain_actions().any(|a| a == KodoAction::CancelBtConnect));
-
-    // 3. Back while connecting: 1st Back cancels in-place (stays on DeviceList), 2nd Back goes Home!
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.16); // Device Action
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.18); // Connect
-    assert!(eng.paired_devices()[0].connecting);
-    let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.20);
-    assert!(!eng.paired_devices()[0].connecting);
-    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
-    assert!(eng.drain_actions().any(|a| a == KodoAction::CancelBtConnect));
-    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.22);
-    assert_eq!(eng.frame().screen, Screen::Home);
-
-    // 4. Selecting a different paired device cancels old attempt and connects to the new device!
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.24); // Home -> DeviceList
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.26); // Device Action row 0
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.28); // Connect row 0
-    assert!(eng.paired_devices()[0].connecting);
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.30); // Move to row 1
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.32); // Device Action row 1
-    let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.34); // Connect row 1
-    assert!(!eng.paired_devices()[0].connecting);
-    assert!(eng.paired_devices()[1].connecting);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::ConnectPairedDevice(1)));
-
-    // 5. Settings -> CarPlay: connecting paired device row cancels in-place on 1 Push!
-    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.36);
-    eng.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay), t + 0.38);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.40); // Rail -> Pane row 0
-    for _ in 0..(CARPLAY_PAIRED_START + 1) {
-        eng.handle_input(KodoInput::CommanderRotate(1), t + 0.42);
-    }
-    let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.44);
-    assert!(!eng.paired_devices()[1].connecting);
-    assert!(eng.drain_actions().any(|a| a == KodoAction::CancelBtConnect));
-    t = step_frames(&mut eng, 2, 1.0 / 60.0, t + 0.44);
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t + 0.70);
     let _ = t;
 }
 

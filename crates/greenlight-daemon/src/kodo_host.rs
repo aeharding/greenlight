@@ -844,15 +844,22 @@ pub mod linux_gles {
                 }
             }
             self.frames_swapped = self.frames_swapped.saturating_add(1);
-            // Incrementally warm 1 deferred non-Home shader/FBO per settled idle Home frame so
-            // CarPlay attach & Volume veil never hitch on first use while Frame 0 stays <=150 ms (#43).
-            if !rev_hw
-                && self.frames_swapped >= 2
-                && !self.renderer.is_all_warmed()
-                && engine.frame().wake >= 0.96
-                && engine.frame().cp_w <= 0.001
-            {
-                self.renderer.warm_next_deferred();
+            // Incrementally warm 1 deferred shader/FBO/VBO-slot per settled idle Home frame OR
+            // settled direct-blit CarPlay frame (5 ms GPU -> 11 ms idle headroom!), then warm
+            // Mesa `etnaviv` NV12 shader variants (`kawase_ext` + `composite_ext`, 1x1 px into
+            // scratch `fbo_blur_c`) so Reverse->CarPlay Cycle 1 & CarPlay->Home have 0 JIT stalls!
+            let frame = engine.frame();
+            let settled_home_idle = frame.wake >= 0.96 && frame.cp_w <= 0.001;
+            let settled_direct_cp = frame.screen == Screen::CarPlay
+                && frame.cp_unblur >= 0.999
+                && self.dmabuf_ring.has_bound_frame()
+                && self.frames_swapped >= 4;
+            if !rev_hw && self.frames_swapped >= 2 {
+                if !self.renderer.is_all_warmed() && (settled_home_idle || settled_direct_cp) {
+                    self.renderer.warm_next_deferred();
+                } else if settled_direct_cp && !self.renderer.are_external_nv12_variants_warmed() {
+                    self.renderer.warm_next_external_nv12_variant();
+                }
             }
             Ok(telem)
         }

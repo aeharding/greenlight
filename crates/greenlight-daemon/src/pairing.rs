@@ -562,7 +562,7 @@ impl BluetoothBackend for MockBluetoothBackend {
     }
 }
 
-/// Outcome of forgetting a single paired iPhone via [`PairingController::forget_device`].
+/// Outcome of forgetting a single paired phone via [`PairingController::forget_device`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgetDeviceOutcome {
     /// Validated 17-char Bluetooth MAC address of the forgotten device (when available).
@@ -570,6 +570,16 @@ pub struct ForgetDeviceOutcome {
     /// True if the forgotten phone was connected/connecting OR was the last remaining paired phone,
     /// requiring immediate local CarPlay session teardown so pairing can resume immediately!
     pub was_active_or_last: bool,
+}
+
+/// Outcome of disconnecting an active paired phone without removing its pairing/bond
+/// (Settings -> Phones `"Disconnect"`, 1-step phone switch, or pairing handoff).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisconnectDeviceOutcome {
+    /// Validated 17-char Bluetooth MAC address of the disconnected phone (when available).
+    pub bt_mac: Option<String>,
+    /// True if an active CarPlay session was live and must be torn down locally (`clear_bt_last: false`).
+    pub was_active: bool,
 }
 
 /// Pure-Rust Bluetooth SSP pairing & device coordinator (#28 & #29).
@@ -731,28 +741,126 @@ impl<B: BluetoothBackend> PairingController<B> {
         }
     }
 
-    /// Initiate connection to paired iPhone index `idx` (cancelling any prior in-flight connect).
-    pub fn connect_device(&mut self, idx: usize, engine: &mut KodoEngine) {
-        if let Some(dev) = self.paired_devices.get(idx).cloned() {
-            let prev_connecting: Vec<String> = self
-                .paired_devices
-                .iter()
-                .filter(|d| d.connecting && !d.address.eq_ignore_ascii_case(&dev.address))
-                .map(|d| d.address.clone())
-                .collect();
-            for prev_addr in prev_connecting {
-                if is_valid_bt_mac(&prev_addr) {
-                    self.backend.disconnect_device(&prev_addr);
+    /// Initiate 1-step connection/switch to paired phone index `idx` (disconnecting any prior
+    /// in-flight connect OR any other currently connected phone without removing its bond).
+    ///
+    /// Returns [`Some(DisconnectDeviceOutcome)`] if another active CarPlay session was torn down so
+    /// `supervisor.rs` can emit `DisconnectSession { clear_bt_last: false, bt_mac }`.
+    pub fn connect_device(
+        &mut self,
+        idx: usize,
+        engine: &mut KodoEngine,
+    ) -> Option<DisconnectDeviceOutcome> {
+        let dev = self.paired_devices.get(idx).cloned()?;
+        let mut active_other_mac: Option<String> = None;
+        let mut had_active_other = false;
+        let prev_addrs: Vec<(String, bool)> = self
+            .paired_devices
+            .iter()
+            .filter(|d| {
+                (d.connecting || d.connected) && !d.address.eq_ignore_ascii_case(&dev.address)
+            })
+            .map(|d| (d.address.clone(), d.connected))
+            .collect();
+        for (prev_addr, was_conn) in prev_addrs {
+            if was_conn {
+                had_active_other = true;
+                if active_other_mac.is_none() && is_valid_bt_mac(&prev_addr) {
+                    active_other_mac = Some(prev_addr.clone());
                 }
             }
-            for d in &mut self.paired_devices {
-                d.connecting = d.address == dev.address;
+            if is_valid_bt_mac(&prev_addr) {
+                self.backend.disconnect_device(&prev_addr);
             }
-            if is_valid_bt_mac(&dev.address) {
-                self.backend.connect_device(&dev.address);
-            }
-            self.sync_devices_to_kodo(engine);
         }
+        if had_active_other || (self.carplay_live && !dev.connected) {
+            had_active_other = true;
+            self.carplay_live = false;
+        }
+        for d in &mut self.paired_devices {
+            if d.address.eq_ignore_ascii_case(&dev.address) {
+                d.connecting = !d.connected;
+            } else {
+                d.connected = false;
+                d.connecting = false;
+            }
+        }
+        if is_valid_bt_mac(&dev.address) {
+            self.backend.connect_device(&dev.address);
+        }
+        self.sync_devices_to_kodo(engine);
+        had_active_other.then_some(DisconnectDeviceOutcome {
+            bt_mac: active_other_mac,
+            was_active: true,
+        })
+    }
+
+    /// Disconnect paired phone index `idx` (verified fail-closed against `expected_name`) WITHOUT
+    /// removing its Bluetooth bond or shrinking persistent vaults (`clear_bt_last: false`).
+    pub fn disconnect_device(
+        &mut self,
+        idx: usize,
+        expected_name: &str,
+        engine: &mut KodoEngine,
+    ) -> Option<DisconnectDeviceOutcome> {
+        let dev = self.paired_devices.get(idx).cloned()?;
+        if !expected_name.is_empty()
+            && StackStr::<32>::from_str_trunc(&dev.name).as_str() != expected_name
+        {
+            self.sync_devices_to_kodo(engine);
+            return None;
+        }
+        let bt_mac = is_valid_bt_mac(&dev.address).then(|| dev.address.clone());
+        let was_active = dev.connected || dev.connecting || self.carplay_live;
+        if let Some(slot) = self.paired_devices.get_mut(idx) {
+            slot.connected = false;
+            slot.connecting = false;
+        }
+        if was_active {
+            self.carplay_live = false;
+        }
+        if is_valid_bt_mac(&dev.address) {
+            self.backend.disconnect_device(&dev.address);
+        }
+        self.sync_devices_to_kodo(engine);
+        Some(DisconnectDeviceOutcome { bt_mac, was_active })
+    }
+
+    /// Gracefully disconnect the currently active phone (without removing its bond) when the driver
+    /// explicitly initiates `"Pair Phone"` / `"Pair New Phone"` while another phone is connected,
+    /// freeing WL1285Q radio coex (#11) so Bluetooth Discoverable activates cleanly.
+    pub fn disconnect_active_for_handoff(
+        &mut self,
+        engine: &mut KodoEngine,
+    ) -> Option<DisconnectDeviceOutcome> {
+        if !self.carplay_live && !self.paired_devices.iter().any(|d| d.connected) {
+            return None;
+        }
+        let mut active_mac: Option<String> = None;
+        let active_addrs: Vec<String> = self
+            .paired_devices
+            .iter()
+            .filter(|d| d.connected || d.connecting)
+            .map(|d| d.address.clone())
+            .collect();
+        for addr in active_addrs {
+            if active_mac.is_none() && is_valid_bt_mac(&addr) {
+                active_mac = Some(addr.clone());
+            }
+            if is_valid_bt_mac(&addr) {
+                self.backend.disconnect_device(&addr);
+            }
+        }
+        for d in &mut self.paired_devices {
+            d.connected = false;
+            d.connecting = false;
+        }
+        self.carplay_live = false;
+        self.sync_devices_to_kodo(engine);
+        Some(DisconnectDeviceOutcome {
+            bt_mac: active_mac,
+            was_active: true,
+        })
     }
 
     /// Cancel any in-flight Bluetooth connect attempt (and stop any active pairing/handoff timers).

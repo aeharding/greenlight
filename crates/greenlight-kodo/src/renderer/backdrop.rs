@@ -40,6 +40,7 @@ impl KodoRenderer {
             self.draw_static_2d_strip(self.vbo_fs_quad);
         }
         self.last_stats.draw_calls += 1;
+        self.last_stats.mist_ran = true;
     }
 
     pub(super) fn run_kawase_pyramid(
@@ -308,9 +309,12 @@ impl KodoRenderer {
         f: &KodoFrameState,
         target_fbo: GLuint,
         transition: [f32; 4],
+        force_direct_cp_blit: bool,
     ) {
         let has_sharp_cp = self.has_sharp_carplay_surface();
-        let unblurring_from_rev = transition[1] > 0.5 && transition[3] <= 0.001;
+        let unblurring_cp = transition[1] > 0.5 && transition[3] <= 0.001;
+        let unblurring_from_rev = unblurring_cp
+            && f.reverse_exit_phase == crate::state::ReverseExitPhase::UnblurringCarPlay;
 
         // Effective optical CarPlay un-blur weight (`0.0` = serene blurred hold until fresh DMABUF
         // binds, `1.0` = crisp 1.00x live CarPlay!).
@@ -327,17 +331,19 @@ impl KodoRenderer {
         };
 
         // Vivante GC2000 60.0 FPS fast-path: settled fullscreen live external-OES CarPlay
-        // (zero mist, zero blur, zero zoom, zero Reverse dissolve) -> single-texture `REVERSE_EXT_FRAG` blit.
-        if let (true, Some((cp_tex, true))) = (
-            optical_cp_w >= 0.999
+        // (OR the 1-shot CarPlay->Home Kawase capture frame where `force_direct_cp_blit` keeps
+        // Frame 0 under 10 ms instead of stacking 4-pass NV12 Kawase + 3-tex NV12 COMPOSITE_EXT!)
+        // -> single-texture `REVERSE_EXT_FRAG` blit.
+        let direct_ext_eligible = force_direct_cp_blit
+            || (optical_cp_w >= 0.999
                 && transition[3] <= 0.001
                 && f.wake >= 0.999
                 && (f.screen == crate::state::Screen::CarPlay
                     || (f.screen == crate::state::Screen::Reverse
                         && f.camera_warming_up
-                        && f.prev_screen == crate::state::Screen::CarPlay)),
-            self.external_carplay_tex,
-        ) && let Some(direct_ext) = self.ensure_reverse_ext()
+                        && f.prev_screen == crate::state::Screen::CarPlay)));
+        if let (true, Some((cp_tex, true))) = (direct_ext_eligible, self.external_carplay_tex)
+            && let Some(direct_ext) = self.ensure_reverse_ext()
         {
             let gl = &self.gl;
             unsafe {
@@ -363,7 +369,7 @@ impl KodoRenderer {
         // Home -> CarPlay or sitting on Home), keep `u_cp_w = 0.0` so `COMPOSITE_FRAG` samples ONLY
         // right-side-up `uCarPlayBlur` until the fresh sharp IDR texture binds (zero black cut!).
         let effective_cp_w = if has_sharp_cp { optical_cp_w } else { 0.0 };
-        let effective_cp_bg_vis = if unblurring_from_rev {
+        let effective_cp_bg_vis = if unblurring_cp {
             1.0
         } else if has_sharp_cp {
             self.effective_cp_bg_vis(f).max(if f.screen == crate::state::Screen::CarPlay {
@@ -382,7 +388,9 @@ impl KodoRenderer {
         };
 
         // Pair `GL_TEXTURE_EXTERNAL_OES` strictly with `COMPOSITE_EXT_FRAG` (`samplerExternalOES`).
-        let use_ext_sharp = effective_cp_w > 0.001 || (unblurring_from_rev && has_sharp_cp);
+        // Outside explicit rack-focus un-blur, drop back to lightweight 2D `COMPOSITE_FRAG` once
+        // `effective_cp_w <= 0.132` (`blurMix = (1 - uCpW)*1.15 >= 1.0`, so `uCarPlaySharp` is unused!).
+        let use_ext_sharp = effective_cp_w > 0.132 || (unblurring_cp && has_sharp_cp);
         let (comp, cp_target, cp_tex, cp_used_ext) = match (use_ext_sharp, self.external_carplay_tex)
         {
             (true, Some((tex, true))) => {
@@ -466,5 +474,8 @@ impl KodoRenderer {
         }
         self.last_stats.draw_calls += 1;
         self.last_stats.fullscreen_passes += 1;
+        if cp_used_ext {
+            self.last_stats.sampled_ext_carplay_composite = true;
+        }
     }
 }

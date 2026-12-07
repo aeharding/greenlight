@@ -46,8 +46,8 @@ pub const HOME_ITEMS: [HomeItemSpec; 4] = [
     HomeItemSpec {
         id: "settings",
         name: "Settings",
-        default_main: "Display & CarPlay",
-        default_sub: "Car-Synced Night",
+        default_main: "Display & Phones",
+        default_sub: "Audio · Display · Phones · System",
         col_a: [0.46, 0.50, 0.58],
         col_b: [0.22, 0.26, 0.32],
     },
@@ -249,7 +249,7 @@ impl SettingCategoryId {
             Self::Audio => "Audio",
             Self::Vehicle => "Vehicle",
             Self::Display => "Display",
-            Self::CarPlay => "CarPlay",
+            Self::CarPlay => "Phones",
             Self::System => "System",
         }
     }
@@ -274,8 +274,7 @@ pub enum SettingRowId {
     DisplayAudioBreath,
     DisplayTimeFormat,
     DisplayTimezone,
-    // CarPlay (core v1.0)
-    CarPlayAutoLaunch,
+    // Phones (core v1.0)
     CarPlayCommanderHome,
     CarPlayPairNew,
     CarPlayPairedDevice(usize),
@@ -304,9 +303,8 @@ impl SettingRowId {
             (CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH) => Some(Self::DisplayAudioBreath),
             (CAT_DISPLAY, DISPLAY_ROW_TIME_FORMAT) => Some(Self::DisplayTimeFormat),
             (CAT_DISPLAY, DISPLAY_ROW_TIMEZONE) => Some(Self::DisplayTimezone),
-            (CAT_CARPLAY, CARPLAY_ROW_AUTO_LAUNCH) => Some(Self::CarPlayAutoLaunch),
-            (CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME) => Some(Self::CarPlayCommanderHome),
             (CAT_CARPLAY, CARPLAY_ROW_PAIR_NEW) => Some(Self::CarPlayPairNew),
+            (CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME) => Some(Self::CarPlayCommanderHome),
             (CAT_SYSTEM, SYSTEM_ROW_REBOOT_STOCK) => Some(Self::SystemRebootStock),
             (CAT_SYSTEM, SYSTEM_ROW_CLEAR_PAIRINGS) => Some(Self::SystemClearPairings),
             (CAT_SYSTEM, SYSTEM_ROW_STORAGE) => Some(Self::SystemStorage),
@@ -329,9 +327,8 @@ impl SettingRowId {
             Self::DisplayAudioBreath => Some((CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH)),
             Self::DisplayTimeFormat => Some((CAT_DISPLAY, DISPLAY_ROW_TIME_FORMAT)),
             Self::DisplayTimezone => Some((CAT_DISPLAY, DISPLAY_ROW_TIMEZONE)),
-            Self::CarPlayAutoLaunch => Some((CAT_CARPLAY, CARPLAY_ROW_AUTO_LAUNCH)),
-            Self::CarPlayCommanderHome => Some((CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME)),
             Self::CarPlayPairNew => Some((CAT_CARPLAY, CARPLAY_ROW_PAIR_NEW)),
+            Self::CarPlayCommanderHome => Some((CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME)),
             Self::SystemRebootStock => Some((CAT_SYSTEM, SYSTEM_ROW_REBOOT_STOCK)),
             Self::SystemClearPairings => Some((CAT_SYSTEM, SYSTEM_ROW_CLEAR_PAIRINGS)),
             Self::SystemStorage => Some((CAT_SYSTEM, SYSTEM_ROW_STORAGE)),
@@ -701,12 +698,14 @@ pub const DISPLAY_ROW_AUDIO_BREATH: usize = 4;
 pub const DISPLAY_ROW_TIME_FORMAT: usize = 5;
 pub const DISPLAY_ROW_TIMEZONE: usize = 6;
 
-/// CarPlay category row indices (`CAT_CARPLAY = 2`).
-pub const CARPLAY_ROW_AUTO_LAUNCH: usize = 0;
+/// Phones category row indices (`CAT_CARPLAY = 2`):
+/// Row 0 is always `"Pair New Phone ›"`, rows `1..=N` are paired phones (expanding inline),
+/// followed by `"Commander Home"` and `"Status"`.
+pub const CARPLAY_ROW_PAIR_NEW: usize = 0;
+/// Canonical index of `"Commander Home"` in static `CARPLAY_ROWS` (and `from_canonical`/`to_canonical`).
 pub const CARPLAY_ROW_COMMANDER_HOME: usize = 1;
-pub const CARPLAY_ROW_PAIR_NEW: usize = 2;
-/// First index where dynamic real paired iPhone rows are inserted (trailing row is always `Status`).
-pub const CARPLAY_PAIRED_START: usize = 3;
+/// First index where dynamic real paired phone rows are inserted in `Settings -> Phones`.
+pub const CARPLAY_PAIRED_START: usize = 1;
 
 /// System category row indices (`CAT_SYSTEM = 3`).
 pub const SYSTEM_ROW_REBOOT_STOCK: usize = 0;
@@ -793,9 +792,12 @@ const DISPLAY_ROWS: &[SettingRow] = &[
 
 const CARPLAY_ROWS: &[SettingRow] = &[
     SettingRow {
-        id: SettingRowId::CarPlayAutoLaunch,
-        label: RowText::Static("Auto-Launch"),
-        kind: SettingKind::Toggle { on: true },
+        id: SettingRowId::CarPlayPairNew,
+        label: RowText::Static("Pair New Phone"),
+        kind: SettingKind::Action {
+            hint: RowText::Static("›"),
+            action: SettingsRowAction::PairNewIphone,
+        },
     },
     SettingRow {
         id: SettingRowId::CarPlayCommanderHome,
@@ -803,14 +805,6 @@ const CARPLAY_ROWS: &[SettingRow] = &[
         kind: SettingKind::Cycle {
             options: &["Stock + Fav", "Stock Mazda", "Short Home"],
             idx: 0,
-        },
-    },
-    SettingRow {
-        id: SettingRowId::CarPlayPairNew,
-        label: RowText::Static("Pair New iPhone"),
-        kind: SettingKind::Action {
-            hint: RowText::Static("›"),
-            action: SettingsRowAction::PairNewIphone,
         },
     },
     SettingRow {
@@ -883,7 +877,7 @@ pub const SETTINGS_CATS: [SettingCategorySpec; 4] = [
     },
     SettingCategorySpec {
         id: SettingCategoryId::CarPlay,
-        name: "CarPlay",
+        name: "Phones",
         rows: CARPLAY_ROWS,
     },
     SettingCategorySpec {

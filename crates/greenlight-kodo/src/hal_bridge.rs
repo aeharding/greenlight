@@ -262,6 +262,7 @@ pub fn kodo_action_to_hal_commands(action: KodoAction) -> HalCommandBatch {
         | KodoAction::StartBtPairing
         | KodoAction::CancelBtPairing { .. }
         | KodoAction::ConnectPairedDevice(_)
+        | KodoAction::DisconnectPairedDevice { .. }
         | KodoAction::CancelBtConnect
         | KodoAction::ForgetPairedDevice { .. }
         | KodoAction::RespondSspConfirm { .. }

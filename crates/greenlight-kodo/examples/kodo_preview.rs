@@ -20,8 +20,8 @@ use greenlight_kodo::renderer::gl::*;
 use greenlight_kodo::renderer::{fill_demo_carplay_rgba, fill_demo_reverse_rgba, KodoRenderer};
 use greenlight_kodo::state::{
     AudioSource, AudioStream, ConfirmKind, HardKey, HudManeuver, KodoEngine, KodoInput,
-    MapGuidanceUiState, PairedDeviceUi, Screen, StackStr, TouchEventKind, UsbDriveState,
-    CAT_DISPLAY, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
+    MapGuidanceUiState, PairedDeviceUi, PhoneProjectionKind, Screen, StackStr, TouchEventKind,
+    UsbDriveState, CAT_DISPLAY, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
 };
 use greenlight_kodo::{SCREEN_H, SCREEN_W};
 use greenlight_maps::{
@@ -1156,64 +1156,59 @@ pub fn run() -> Result<(), String> {
     step_settled(&mut p2b, 45, &mut pt);
     shot("48-p2b-system-usb-update-row", &p2b, &mut renderer)?;
 
-    // 49..54: Drive #8 Commander-First DeviceList + Kodo Device Action Overlay + Unified Pairing
-    let mut bt_t = 0.0f64;
+    // 49..54: Drive #8 Zero-CRUD Spatial Down-Bump Home Collapse & Spatial Device Horizon!
+    let mut bt_t = 100.0f64;
     let mut bt_eng = KodoEngine::new_live();
-    bt_eng.set_paired_devices(&[
-        PairedDeviceUi::new("Alex's iPhone", false, false),
-        PairedDeviceUi::new("Sarah's iPhone", true, false),
-    ]);
-    step_settled(&mut bt_eng, 20, &mut bt_t);
-    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t); // -> Standby DeviceList
-    step_settled(&mut bt_eng, 60, &mut bt_t);
-    // 49. Clean StandbyMode::DeviceList rows ("›" idle, "Connected  ›" connected)
-    shot("49-bt-standby-clean-device-list", &bt_eng, &mut renderer)?;
-
-    // 50. Kodo Device Action Overlay (idle phone, [0] Connect focused)
-    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t);
-    step_settled(&mut bt_eng, 35, &mut bt_t);
-    shot("50-bt-device-action-connect", &bt_eng, &mut renderer)?;
-
-    // 51. Rotate to [1] Forget -> Push opens ConfirmKind::ForgetPairedDevice modal (default LEFT Cancel)
-    bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t);
-    step_settled(&mut bt_eng, 15, &mut bt_t);
-    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t);
-    step_settled(&mut bt_eng, 35, &mut bt_t);
-    shot("51-bt-forget-confirm-modal", &bt_eng, &mut renderer)?;
-
-    // 52. StandbyMode::DeviceList connecting row ("Connecting… | Cancel" + 58px silver beam)
-    bt_eng.handle_input(KodoInput::KeyPress(HardKey::Back), bt_t);
-    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t); // Device Action
-    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t); // Connect
-    step_settled(&mut bt_eng, 30, &mut bt_t);
-    shot("52-bt-standby-connecting-cancel", &bt_eng, &mut renderer)?;
-
-    // 53. Settings -> CarPlay clean paired rows ("Pair New iPhone ›" + clean device rows)
-    bt_eng.handle_input(KodoInput::KeyPress(HardKey::Back), bt_t); // cancel connect
-    bt_eng.handle_input(KodoInput::GoScreen(Screen::Settings), bt_t);
     bt_eng.handle_input(
-        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        KodoInput::ClockSync {
+            hour_24: 10,
+            minute: 14,
+            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+            clock_valid: true,
+            outside_temp_f: Some(46),
+        },
         bt_t,
     );
-    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t); // Rail -> Pane
-    for _ in 0..3 {
-        bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t); // focus Alex's iPhone
-    }
-    step_settled(&mut bt_eng, 45, &mut bt_t);
-    shot("53-bt-settings-carplay-clean-rows", &bt_eng, &mut renderer)?;
-
-    // 54. StandbyMode::DeviceList empty state after forgetting last phone ("Pair New iPhone ›")
-    bt_eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, false)]);
-    bt_eng.handle_input(KodoInput::GoScreen(Screen::Home), bt_t);
-    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t); // -> DeviceList
+    renderer.reset_carplay_to_black();
     step_settled(&mut bt_eng, 40, &mut bt_t);
-    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t); // Device Action
-    bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t); // Forget
-    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t); // Forget confirm
-    bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t); // Right ("Forget")
-    bt_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), bt_t); // Confirm forget
-    step_settled(&mut bt_eng, 45, &mut bt_t);
-    shot("54-bt-standby-empty-after-forget", &bt_eng, &mut renderer)?;
+    // 49. Home Stop 0 with 0 phones paired ("Pair Phone" sapphire-ice #7DD3FC, NO downward chevron!)
+    shot("49-spatial-home-0-phones", &bt_eng, &mut renderer)?;
+
+    // 50. Home Stop 0 with 1 phone paired (clean collapse — NO downward chevron!)
+    bt_eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", true, false)]);
+    bt_eng.handle_input(KodoInput::CarPlayConnected(true), bt_t);
+    bt_eng.handle_input(KodoInput::GoScreen(Screen::Home), bt_t);
+    renderer.seed_demo_textures(false);
+    step_settled(&mut bt_eng, 55, &mut bt_t);
+    shot("50-spatial-home-1-phone-collapse", &bt_eng, &mut renderer)?;
+
+    // 51. Home Stop 0 with 2+ phones paired (whisper-subtle animated downward chevron ⌄ below Connected!)
+    bt_eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", true, false),
+        PairedDeviceUi::new_with_projection(
+            "Sarah's Pixel 9",
+            PhoneProjectionKind::AndroidAuto,
+            false,
+            false,
+        ),
+    ]);
+    step_settled(&mut bt_eng, 20, &mut bt_t);
+    shot("51-spatial-home-2-phones-chevron", &bt_eng, &mut renderer)?;
+
+    // 52. Spatial Device Horizon via Mazda Down-Bump — Connected phone hero ("⌃ CarPlay" breadcrumb, NO top-left `<`!)
+    bt_eng.handle_input(KodoInput::KeyPress(HardKey::Down), bt_t);
+    step_settled(&mut bt_eng, 55, &mut bt_t);
+    shot("52-spatial-device-horizon-connected", &bt_eng, &mut renderer)?;
+
+    // 53. Spatial Device Horizon rotated to idle Android Auto phone ("Sarah's Pixel 9" · "Android Auto")
+    bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t);
+    step_settled(&mut bt_eng, 50, &mut bt_t);
+    shot("53-spatial-device-horizon-idle-phone", &bt_eng, &mut renderer)?;
+
+    // 54. Spatial Device Horizon rotated to "Pair Phone" stop (#7DD3FC Bluetooth rune · "CarPlay  ·  Android Auto")
+    bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t);
+    step_settled(&mut bt_eng, 50, &mut bt_t);
+    shot("54-spatial-device-horizon-pair-stop", &bt_eng, &mut renderer)?;
 
     // =========================================================================
     // 55..66: Drive #7 Polish Bundle (Home Live Blur, #60a/b/c, Reverse Veil/Fade, #58 Exhale)
@@ -1334,7 +1329,7 @@ pub fn run() -> Result<(), String> {
     shot("66-drive7-acc-off-exhale-166ms", &d7, &mut renderer)?;
 
     // =========================================================================
-    // 67..74: Drive #8 Clean-Slate Transitions & Commander-First Device Action Overlay
+    // 67..73: Drive #8 In-Place Pairing Bloom, Settings -> Phones & Single-Pass Transitions
     // =========================================================================
     let mut d8_t = 300.0f64;
     let mut d8 = KodoEngine::new_live();
@@ -1350,21 +1345,40 @@ pub fn run() -> Result<(), String> {
     );
     d8.set_paired_devices(&[
         PairedDeviceUi::new("Alex's iPhone", true, false),
-        PairedDeviceUi::new("Sarah's iPhone", false, false),
+        PairedDeviceUi::new_with_projection(
+            "Sarah's Pixel 9",
+            PhoneProjectionKind::AndroidAuto,
+            false,
+            false,
+        ),
     ]);
+    renderer.reset_carplay_to_black();
     step_settled(&mut d8, 25, &mut d8_t);
-    d8.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), d8_t); // -> Standby DeviceList
-    step_settled(&mut d8, 50, &mut d8_t);
-    // 67. Connected phone Device Action Overlay with [1] Forget focused (warm amber beam!)
-    d8.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), d8_t); // Open Device Action
-    d8.handle_input(KodoInput::CommanderRotate(1), d8_t); // Focus [1] Forget
-    step_settled(&mut d8, 35, &mut d8_t);
-    shot("67-drive8-device-action-connected-forget", &d8, &mut renderer)?;
+    // 67. Bloomed In-Place Pairing View on the exact same Curved Horizon!
+    d8.handle_input(KodoInput::KeyPress(HardKey::Down), d8_t); // -> Spatial Device Horizon
+    d8.handle_input(KodoInput::CommanderRotate(2), d8_t); // -> "Pair Phone" stop
+    d8.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), d8_t); // Bloom In-Place Pairing!
+    step_settled(&mut d8, 55, &mut d8_t);
+    shot("67-spatial-inplace-pairing-bloom", &d8, &mut renderer)?;
 
-    // 68. Connected phone Device Action Overlay with [0] Open CarPlay focused (emerald beam!)
-    d8.handle_input(KodoInput::CommanderRotate(-1), d8_t);
-    step_settled(&mut d8, 30, &mut d8_t);
-    shot("68-drive8-device-action-open-carplay", &d8, &mut renderer)?;
+    // 68. Settings -> Phones resting clean rows ("Phones" tab, sapphire-ice "Pair New Phone ›", co-mingled phones!)
+    d8.handle_input(KodoInput::KeyPress(HardKey::Home), d8_t);
+    d8.handle_input(KodoInput::CarPlayConnected(true), d8_t);
+    d8.set_system_telemetry(
+        "Live USB · Persistent",
+        "v1.0.0 · i.MX6Q",
+        "Online",
+        "Connected · 60 FPS",
+    );
+    d8.handle_input(KodoInput::GoScreen(Screen::Settings), d8_t);
+    d8.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        d8_t,
+    );
+    d8.handle_input(KodoInput::KeyPress(HardKey::Down), d8_t); // Rail -> Pane row 0 ("Pair New Phone")
+    d8.handle_input(KodoInput::CommanderRotate(1), d8_t); // focus "Alex's iPhone"
+    step_settled(&mut d8, 45, &mut d8_t);
+    shot("68-settings-phones-clean-rows", &d8, &mut renderer)?;
 
     // 69. CarPlay -> Reverse 200 ms single-pass optical crossfade (mid-crossfade at ~67 ms!)
     renderer.seed_demo_textures(false);
@@ -1532,7 +1546,7 @@ pub fn run() -> Result<(), String> {
     step_settled(&mut vol_eng, 20, &mut v_t); // settled Shown (0.33s > 280ms Ignition)
     shot("74-drive8-vol-pearl-music", &vol_eng, &mut renderer)?;
 
-    // 75. Concept #7 Daylight Pearl — Music Muted (flat crimson #DC2626 remembered ghost + x speaker!)
+    // 75. Concept #7 Daylight Pearl — Quiescent Neutral Slate Mute (flat architectural #64748B, ZERO red!)
     vol_eng.handle_input(KodoInput::KeyPress(HardKey::Mute), v_t);
     step_settled(&mut vol_eng, 28, &mut v_t);
     shot("75-drive8-vol-pearl-muted", &vol_eng, &mut renderer)?;
@@ -1575,7 +1589,7 @@ pub fn run() -> Result<(), String> {
     step_settled(&mut vol_eng, 22, &mut v_t);
     shot("80-drive8-vol-night-call", &vol_eng, &mut renderer)?;
 
-    // 81. Concept #7 Night Smoked — Muted (coral #F87171 remembered ghost + ember + x speaker!)
+    // 81. Concept #7 Night Smoked — Quiescent Brushed Titanium Mute (#94A3B8, ZERO red!)
     step_settled(&mut vol_eng, 160, &mut v_t);
     vol_eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), v_t);
     vol_eng.handle_input(KodoInput::KeyPress(HardKey::Mute), v_t);
@@ -1598,6 +1612,81 @@ pub fn run() -> Result<(), String> {
     // 84. Concept #7 Late Eclipse-Retract (~69% into 320 ms: pinpoint starlight ember dissolving!)
     step_settled(&mut vol_eng, 4, &mut v_t); // 13/60s = 217ms (~67.7% into 320ms Retract!)
     shot("84-drive8-vol-night-late-retract", &vol_eng, &mut renderer)?;
+
+    // 85..87: Drive #8 Settings -> Phones Inline Expansion & Spatial Device Horizon Connecting State!
+    let mut sp_t = 500.0f64;
+    let mut sp = KodoEngine::new_live();
+    sp.handle_input(
+        KodoInput::ClockSync {
+            hour_24: 10,
+            minute: 14,
+            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+            clock_valid: true,
+            outside_temp_f: Some(46),
+        },
+        sp_t,
+    );
+    sp.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", true, false),
+        PairedDeviceUi::new_with_projection(
+            "Sarah's Pixel 9",
+            PhoneProjectionKind::AndroidAuto,
+            false,
+            false,
+        ),
+    ]);
+    sp.handle_input(KodoInput::CarPlayConnected(true), sp_t);
+    sp.set_system_telemetry(
+        "Live USB · Persistent",
+        "v1.0.0 · i.MX6Q",
+        "Online",
+        "Connected · 60 FPS",
+    );
+    renderer.reset_carplay_to_black();
+    sp.handle_input(KodoInput::GoScreen(Screen::Settings), sp_t);
+    sp.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        sp_t,
+    );
+    sp.handle_input(KodoInput::KeyPress(HardKey::Down), sp_t); // Rail -> Pane row 0 ("Pair New Phone")
+    sp.handle_input(KodoInput::CommanderRotate(1), sp_t); // row 1 ("Alex's iPhone")
+    sp.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), sp_t); // Expand inline!
+    step_settled(&mut sp, 45, &mut sp_t);
+    // 85. Settings -> Phones Inline Expanded — Left ("Disconnect") focused w/ emerald aura & beam!
+    shot("85-settings-phones-inline-disconnect", &sp, &mut renderer)?;
+
+    // 86. Settings -> Phones Inline Expanded — Right (instant 1-push "Forget") focused in warm amber #FDE68A!
+    sp.handle_input(KodoInput::CommanderRotate(1), sp_t);
+    step_settled(&mut sp, 35, &mut sp_t);
+    shot("86-settings-phones-inline-forget-amber", &sp, &mut renderer)?;
+
+    // 87. Spatial Device Horizon mid-connect ("Connecting…" + "Cancel" + animated arcs + flowing emerald bead!)
+    let mut sp_conn = KodoEngine::new_live();
+    sp_conn.handle_input(
+        KodoInput::ClockSync {
+            hour_24: 10,
+            minute: 14,
+            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+            clock_valid: true,
+            outside_temp_f: Some(46),
+        },
+        sp_t,
+    );
+    sp_conn.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+        PairedDeviceUi::new_with_projection(
+            "Sarah's Pixel 9",
+            PhoneProjectionKind::AndroidAuto,
+            false,
+            false,
+        ),
+    ]);
+    step_settled(&mut sp_conn, 25, &mut sp_t);
+    sp_conn.handle_input(KodoInput::KeyPress(HardKey::Down), sp_t); // Home Stop 0 -> Spatial Device Horizon
+    sp_conn.handle_input(KodoInput::CommanderRotate(1), sp_t); // -> Sarah's Pixel 9
+    sp_conn.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), sp_t); // 1-step connect!
+    step_settled(&mut sp_conn, 42, &mut sp_t);
+    shot("87-spatial-device-horizon-connecting", &sp_conn, &mut renderer)?;
 
     // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
     let b0 = Instant::now();

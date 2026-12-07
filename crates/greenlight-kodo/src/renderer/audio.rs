@@ -19,7 +19,7 @@ impl KodoRenderer {
         day_boost: f32,
     ) {
         let mvp = f.pose_fm.to_mvp_800x480();
-        let plane_alpha = ui_vis * smoothstep(0.04, 0.58, f.screen_w[2]);
+        let plane_alpha = ui_vis * smoothstep(0.50, 0.90, f.screen_w[2]);
         let is_usb = f.audio_source == AudioSource::Usb;
         let is_fine = !is_usb && f.fm_mode == FmMode::FineTune;
         let fm_only = 1.0 - f.usb_w;
