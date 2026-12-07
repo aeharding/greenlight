@@ -339,6 +339,8 @@ pub enum StorageMode {
     InternalPersistent,
     /// Optional SD card `GL_DATA` mounted.
     SdCardGlData,
+    /// On-demand FAT32 Live-USB persistence (unmounted between atomic write bursts).
+    LiveUsbPersistent,
     /// Volatile RAM-only fallback (bench/sim/unmounted).
     RamOnly,
 }
@@ -348,6 +350,7 @@ impl StorageMode {
         match self {
             Self::InternalPersistent => "Internal · Persistent",
             Self::SdCardGlData => "SD Card · GL_DATA",
+            Self::LiveUsbPersistent => "Live USB · Persistent",
             Self::RamOnly => "Temporary · RAM Only",
         }
     }

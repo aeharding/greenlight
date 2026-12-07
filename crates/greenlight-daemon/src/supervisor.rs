@@ -598,6 +598,7 @@ fn spawn_lifecycle_background_workers(
 
                     let sd_gl_data = persist_watch.is_sd_data_persistent();
                     let boot1_active = persist_watch.is_boot1_active();
+                    let live_usb_active = persist_watch.is_live_usb_active();
                     let sd_inserted = sd_gl_data
                         || parse_proc_mounts(&proc_mounts).iter().any(|m| {
                             matches!(
@@ -610,7 +611,13 @@ fn spawn_lifecycle_background_workers(
                         || dir_has_glmap(Path::new("/mnt/sd/maps"));
 
                     let clear_first_boot_flag = if let Ok(mut lc) = lc_watch.lock() {
-                        lc.set_storage_state_with_boot1(sd_gl_data, boot1_active, sd_inserted, sd_maps);
+                        lc.set_storage_state_with_backends(
+                            sd_gl_data,
+                            boot1_active,
+                            live_usb_active,
+                            sd_inserted,
+                            sd_maps,
+                        );
                         lc.set_usb_key(scan.verified_key, scan.any_removable_usb_mounted);
                         lc.take_pending_clear_first_boot_flag()
                     } else {
@@ -1525,7 +1532,8 @@ impl CompositorRuntime {
         engine.set_system_lifecycle(init_kodo_lifecycle);
         let initial_vhal_rev = vehicle_hal.state_revision();
         let is_persistent = shared.persist_rt.storage_mode().is_persistent()
-            || shared.persist_rt.is_boot1_active();
+            || shared.persist_rt.is_boot1_active()
+            || shared.persist_rt.is_live_usb_active();
         let restrict_vhal_dir =
             vhal_cfg.ipc_socket_path.parent() == Some(Path::new("/run/greenlight"));
         let vehicle_hal_ipc =
@@ -2387,7 +2395,8 @@ impl CompositorRuntime {
 
         if !self.vhal_late_hydrated
             && (self.shared.persist_rt.storage_mode().is_persistent()
-                || self.shared.persist_rt.is_boot1_active())
+                || self.shared.persist_rt.is_boot1_active()
+                || self.shared.persist_rt.is_live_usb_active())
             && (!self.vhal_late_eq_hydrated || !rev_hw)
         {
             self.vhal_late_hydrated = self

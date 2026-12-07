@@ -2272,7 +2272,7 @@ else
     fail "Drive #8: run_with_usb_fat32_lock expected rc=75 on contention, got rc=${D8_CONTEND_RC}"
 fi
 
-# 20b: init_live_usb_persistence first-boot path (vault_complete=0 -> restore + publish live-usb-dev + wifi-psk)
+# 20b: init_live_usb_persistence first-boot path (vault_complete=0 -> restore -> wifi-psk -> publish live-usb-dev)
 cat > "${D8_ROOT}/mock-persist.sh" << EOF
 #!/bin/sh
 echo "\$*" >> "${D8_CALLS}"
@@ -2293,6 +2293,9 @@ case "\$sub" in
         exit 0
         ;;
     wifi-psk)
+        if [ -e "${D8_RUN}/live-usb-dev" ]; then
+            echo "LIVE_USB_DEV_PUBLISHED_TOO_EARLY" >> "${D8_CALLS}"
+        fi
         if [ -n "\$out" ]; then
             printf 'LiveUsbPersistedPsk88\n' > "\$out"
         fi
@@ -2309,8 +2312,9 @@ if GL_PERSIST_BIN="${D8_ROOT}/mock-persist.sh" GL_PERSIST_INIT_LOG="$D8_LOG" \
     D8_PSK="$(cat "${D8_RUN}/wifi-psk" 2>/dev/null || true)"
     if [ "$D8_PUB" = "$D8_USB" ] && [ "$D8_PSK" = "LiveUsbPersistedPsk88" ] \
         && grep -Fq "restore --live-usb-dir ${D8_USB}" "$D8_CALLS" \
-        && grep -Fq "wifi-psk --live-usb-dir ${D8_USB}" "$D8_CALLS"; then
-        pass "Drive #8: init_live_usb_persistence (first boot) runs RO restore, publishes live-usb-dev, and pins Wi-Fi PSK"
+        && grep -Fq "wifi-psk --live-usb-dir ${D8_USB}" "$D8_CALLS" \
+        && ! grep -Fq "LIVE_USB_DEV_PUBLISHED_TOO_EARLY" "$D8_CALLS"; then
+        pass "Drive #8: init_live_usb_persistence (first boot) runs RO restore, pins Wi-Fi PSK, then publishes live-usb-dev"
     else
         fail "Drive #8: init_live_usb_persistence first-boot mismatch (pub=${D8_PUB}, psk=${D8_PSK})"
     fi

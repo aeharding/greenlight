@@ -356,11 +356,12 @@ run_with_usb_fat32_lock() {
 #      and restore `greenlight-data/` (`wifi_psk`, `timezone`, `last_paired_iphone_mac`,
 #      `vaults/bluez.vault`, `vaults/carplay-homekit.vault`) when Stage-1 RAM vault did not already
 #      complete restore (`vault_complete == 0`).
-#   2. ONLY after verification succeeds, atomically publishes `boot_dev` to `<run_dir>/live-usb-dev`
-#      so `greenlightd` switches to `"Live USB · Persistent"` on-demand burst mode.
-#   3. On first boot ever (when `<run_dir>/wifi-psk` is still absent), performs ONE brief `rw,sync`
+#   2. On first boot ever (when `<run_dir>/wifi-psk` is still absent), performs ONE brief `rw,sync`
 #      burst via `greenlight-persist wifi-psk --live-usb` to pin CSPRNG WPA2-PSK + `greenlight-vault.bin`
 #      across restarts and immediately unmounts!
+#   3. ONLY after verification & first-boot PSK pinning succeed, atomically publishes `boot_dev` to
+#      `<run_dir>/live-usb-dev` so `greenlightd` switches to `"Live USB · Persistent"` on-demand
+#      burst mode without triggering a redundant Boot #1 RW burst!
 # Usage: init_live_usb_persistence <boot_dev_or_dir> [run_dir] [bluez_dir] [carplay_dir] [mnt_dir] [lock_file] [vault_complete]
 init_live_usb_persistence() {
     lu_target="$1"
@@ -406,20 +407,21 @@ init_live_usb_persistence() {
         fi
     fi
 
-    # Step 2: Publish verified removable Live-USB device atomically for greenlightd ProbeLateMount!
-    lu_dev_file="$lu_run/live-usb-dev"
-    lu_dev_tmp="${lu_dev_file}.tmp.$$"
-    rm -f "$lu_dev_tmp" 2>/dev/null || true
-    if ( umask 022 && printf '%s\n' "$lu_target" > "$lu_dev_tmp" ) 2>/dev/null; then
-        mv -f "$lu_dev_tmp" "$lu_dev_file" 2>/dev/null || rm -f "$lu_dev_tmp" 2>/dev/null || true
-    fi
-
-    # Step 3: First boot ever (no persisted Wi-Fi PSK yet) -> ONE brief rw,sync burst to pin CSPRNG PSK + GLV1!
+    # Step 2: First boot ever (no persisted Wi-Fi PSK yet) -> ONE brief rw,sync burst to pin
+    # CSPRNG PSK + GLV1 BEFORE publishing live-usb-dev so greenlightd skips a redundant RW burst!
     if [ ! -s "$lu_run/wifi-psk" ] || [ -L "$lu_run/wifi-psk" ]; then
         "$lu_pbin" wifi-psk "$lu_flag" "$lu_target" \
             --live-usb-mount "$lu_mnt" \
             --usb-lock-file "$lu_lock" \
             --out "$lu_run/wifi-psk" >>"$lu_log" 2>&1 || true
+    fi
+
+    # Step 3: Publish verified removable Live-USB device atomically for greenlightd ProbeLateMount!
+    lu_dev_file="$lu_run/live-usb-dev"
+    lu_dev_tmp="${lu_dev_file}.tmp.$$"
+    rm -f "$lu_dev_tmp" 2>/dev/null || true
+    if ( umask 022 && printf '%s\n' "$lu_target" > "$lu_dev_tmp" ) 2>/dev/null; then
+        mv -f "$lu_dev_tmp" "$lu_dev_file" 2>/dev/null || rm -f "$lu_dev_tmp" 2>/dev/null || true
     fi
 
     echo "GL_LIVE_USB_PERSIST_OK: target=$lu_target vault_complete=$lu_vault_complete"

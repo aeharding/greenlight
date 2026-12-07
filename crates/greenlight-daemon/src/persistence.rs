@@ -658,6 +658,7 @@ struct PersistShared {
     boot1_quiesce_pending: bool,
     live_usb_active: bool,
     live_usb_quiesce_pending: bool,
+    live_usb_retry_at: Option<Instant>,
     initial_open_pending: bool,
     quiesced: bool,
     quiesce_gen: u64,
@@ -768,6 +769,7 @@ impl PersistRuntime {
             boot1_quiesce_pending: false,
             live_usb_active: false,
             live_usb_quiesce_pending: false,
+            live_usb_retry_at: None,
             initial_open_pending: async_open,
             quiesced: false,
             quiesce_gen: 0,
@@ -851,7 +853,6 @@ impl PersistRuntime {
     }
 
     /// Returns `true` when on-demand FAT32 Live-USB persistence is the active store.
-    #[allow(dead_code)]
     pub fn is_live_usb_active(&self) -> bool {
         self.shared
             .lock()
@@ -1301,6 +1302,7 @@ impl PersistRuntime {
         g.quiesce_retrigger_needed = false;
         g.boot1_quiesce_pending = false;
         g.live_usb_quiesce_pending = false;
+        g.live_usb_retry_at = None;
         g.quiesce_gen = g.quiesce_gen.saturating_add(1);
         if let Some(ref active) = g.active_quiesce {
             active.cancel_remount.store(true, Ordering::Release);
@@ -1504,6 +1506,7 @@ impl PersistRuntime {
         g.boot1_quiesce_pending = false;
         g.live_usb_active = false;
         g.live_usb_quiesce_pending = false;
+        g.live_usb_retry_at = None;
         // P1-2: Start from FULL persisted settings on disk and replay ONLY pre-mount changed fields!
         let mut merged_settings = mgr.settings().clone();
         let had_pre_mount_settings = g.pre_mount_settings_patch.has_any();
@@ -1574,6 +1577,7 @@ impl PersistRuntime {
         g.boot1_active = true;
         g.live_usb_active = false;
         g.live_usb_quiesce_pending = false;
+        g.live_usb_retry_at = None;
         let mut merged_settings = bundle.settings.clone();
         merged_settings.sanitize();
         let had_pre_mount_settings = g.pre_mount_settings_patch.has_any();
@@ -1638,6 +1642,7 @@ impl PersistRuntime {
 
     fn merge_attached_live_usb(&self, loaded: &LiveUsbLoadedState, g: &mut PersistShared) {
         g.live_usb_active = true;
+        g.live_usb_retry_at = None;
         let mut merged_settings = loaded.settings.clone();
         merged_settings.sanitize();
         let had_pre_mount_settings = g.pre_mount_settings_patch.has_any();
@@ -1897,7 +1902,8 @@ impl PersistRuntime {
             let sd_persistent = mgr.storage_mode().is_persistent();
             let boot1_fallback = !sd_persistent && boot1_store.is_some();
             let live_usb_fallback = !sd_persistent && !boot1_fallback && live_usb_store.is_some();
-            let any_persistent = sd_persistent || boot1_fallback || live_usb_fallback;
+            let non_live_usb_persistent = sd_persistent || boot1_fallback;
+            let any_persistent = non_live_usb_persistent || live_usb_fallback;
 
             let action = {
                 let Ok(mut g) = self.shared.lock() else {
@@ -2015,8 +2021,11 @@ impl PersistRuntime {
                     }
                     // 3b. On-demand FAT32 Live-USB coalesced burst: batch all ready writes into
                     //     ONE single mount -> atomic write -> vault-pack -> syncfs -> umount cycle!
+                    //     Respect `live_usb_retry_at` backoff on MountFailed/EROFS/LockTimeout so
+                    //     pending `ensure_wifi_psk_pending` or `vaults_to_clear` NEVER busy-spin!
                     if live_usb_fallback {
                         let now = Instant::now();
+                        let live_usb_ready = g.live_usb_retry_at.map(|t| now >= t).unwrap_or(true);
                         let pairings_due = g.pairings_dirty
                             && g.pairings_retry_at.map(|t| now >= t).unwrap_or(true);
                         let settings_due = g.settings_dirty
@@ -2028,7 +2037,7 @@ impl PersistRuntime {
                             || pairings_due
                             || settings_due
                             || vault_sync_due;
-                        if any_due {
+                        if live_usb_ready && any_due {
                             // Piggyback pending debounced settings if another write is already mounting USB!
                             let settings = g
                                 .settings_dirty
@@ -2055,14 +2064,14 @@ impl PersistRuntime {
                             };
                         }
                     }
-                    // 4. Ensure per-car CSPRNG Wi-Fi WPA2-PSK & 0600 file ONLY when persistent (P1-1, P2-3)
-                    if g.ensure_wifi_psk_pending && any_persistent {
+                    // 4. Ensure per-car CSPRNG Wi-Fi WPA2-PSK & 0600 file ONLY on SD/boot1 (P1-1, P2-3)
+                    if g.ensure_wifi_psk_pending && non_live_usb_persistent {
                         g.ensure_wifi_psk_pending = false;
                         g.worker_writing_pairings = true;
                         break WorkerAction::EnsureWifiPsk;
                     }
-                    // 5. Explicit vault clears ONLY when persistent (P2-1: retain across late mount!)
-                    if any_persistent
+                    // 5. Explicit vault clears ONLY on SD/boot1 (Live-USB handles clears in 3b!)
+                    if non_live_usb_persistent
                         && let Some(kind) = g.vaults_to_clear.pop_front()
                     {
                         break WorkerAction::ClearVault(kind);
@@ -2070,7 +2079,7 @@ impl PersistRuntime {
                     // 6. CarPlay pairings flush (immediate or retry backoff after EROFS/I/O error)
                     let now = Instant::now();
                     let pairings_due = g.pairings_dirty
-                        && any_persistent
+                        && non_live_usb_persistent
                         && g.pairings_retry_at.map(|t| now >= t).unwrap_or(true);
                     if pairings_due {
                         g.worker_writing_pairings = true;
@@ -2081,7 +2090,7 @@ impl PersistRuntime {
                     }
                     // 7. Settings flush (immediate or debounce deadline reached)
                     let settings_due = g.settings_dirty
-                        && any_persistent
+                        && non_live_usb_persistent
                         && g.settings_flush_at.map(|t| now >= t).unwrap_or(true);
                     if settings_due {
                         g.worker_writing_settings = true;
@@ -2109,8 +2118,8 @@ impl PersistRuntime {
                         g.ensure_wifi_psk_pending = false;
                         self.cvar.notify_all();
                     }
-                    // 8. Runtime BlueZ & CarPlay key vault sync
-                    if g.vault_sync_pending && any_persistent {
+                    // 8. Runtime BlueZ & CarPlay key vault sync (SD/boot1; Live-USB coalesces in 3b)
+                    if g.vault_sync_pending && non_live_usb_persistent {
                         g.vault_sync_pending = false;
                         break WorkerAction::SyncVaults;
                     }
@@ -2143,20 +2152,28 @@ impl PersistRuntime {
 
                     // Compute exact next sleep deadline (zero busy-polling!)
                     let mut wait_dur = Duration::from_millis(250);
-                    if g.settings_dirty
-                        && let Some(due) = g.settings_flush_at
-                    {
-                        wait_dur = wait_dur.min(due.saturating_duration_since(now));
-                    }
-                    if g.pairings_dirty
-                        && let Some(due) = g.pairings_retry_at
-                    {
-                        wait_dur = wait_dur.min(due.saturating_duration_since(now));
-                    }
-                    if g.vault_sync_pending
-                        && let Some(due) = g.vault_sync_retry_at
-                    {
-                        wait_dur = wait_dur.min(due.saturating_duration_since(now));
+                    let live_usb_in_backoff =
+                        live_usb_fallback && g.live_usb_retry_at.is_some_and(|t| now < t);
+                    if live_usb_in_backoff {
+                        if let Some(due) = g.live_usb_retry_at {
+                            wait_dur = wait_dur.min(due.saturating_duration_since(now));
+                        }
+                    } else {
+                        if g.settings_dirty
+                            && let Some(due) = g.settings_flush_at
+                        {
+                            wait_dur = wait_dur.min(due.saturating_duration_since(now));
+                        }
+                        if g.pairings_dirty
+                            && let Some(due) = g.pairings_retry_at
+                        {
+                            wait_dur = wait_dur.min(due.saturating_duration_since(now));
+                        }
+                        if g.vault_sync_pending
+                            && let Some(due) = g.vault_sync_retry_at
+                        {
+                            wait_dur = wait_dur.min(due.saturating_duration_since(now));
+                        }
                     }
                     if self.cfg.enable_late_mount_probe
                         && !sd_persistent
@@ -2396,6 +2413,7 @@ impl PersistRuntime {
                                     out.vault_cache
                                 );
                                 if let Ok(mut g) = self.shared.lock() {
+                                    g.live_usb_retry_at = None;
                                     if let Some(sgen) = out.settings_gen {
                                         g.settings_gen = sgen;
                                         if s_rev == Some(g.settings_rev) {
@@ -2428,6 +2446,7 @@ impl PersistRuntime {
                                 warnings.push(format!("live-usb burst: {e}"));
                                 if let Ok(mut g) = self.shared.lock() {
                                     let retry_at = Instant::now() + backoff;
+                                    g.live_usb_retry_at = Some(retry_at);
                                     if s_rev == Some(g.settings_rev) {
                                         g.settings_flush_at = Some(retry_at);
                                     }
@@ -2585,6 +2604,7 @@ impl PersistRuntime {
                     {
                         if let Ok(mut g) = self.shared.lock() {
                             g.last_resume_error = None;
+                            g.live_usb_retry_at = None;
                             g.worker_resumes_completed += 1;
                             if g.settings_dirty {
                                 g.settings_flush_at = Some(Instant::now());
@@ -4573,5 +4593,160 @@ mod tests {
         let umounts = ops.iter().filter(|o| matches!(o, StorageOp::Umount(_))).count();
         assert!(mounts >= 2);
         assert_eq!(mounts, umounts, "every mount must pair 1:1 with umount");
+    }
+
+    #[test]
+    fn drive8_live_usb_burst_error_applies_backoff_without_spinning() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = TempDir::new("drive8-liveusb-backoff");
+        let mnt = dir.path().join("mnt-liveusb");
+        let dev_file = dir.path().join("run/live-usb-dev");
+        let lock = dir.path().join("run/usb-fat32.lock");
+        let psk_out = dir.path().join("run/wifi-psk");
+        fs::create_dir_all(&mnt).unwrap();
+        fs::create_dir_all(dev_file.parent().unwrap()).unwrap();
+        fs::write(mnt.join("cmu-boot.toml"), b"active_slot = \"a\"\n").unwrap();
+        fs::write(mnt.join("greenlight-boot"), b"\x7fELFmock").unwrap();
+        fs::write(&dev_file, b"/dev/sda1\n").unwrap();
+
+        let fail_rw = Arc::new(AtomicBool::new(true));
+        let rw_attempts = Arc::new(AtomicUsize::new(0));
+
+        struct FailingRwUsbPlatform {
+            fail_rw: Arc<AtomicBool>,
+            rw_attempts: Arc<AtomicUsize>,
+        }
+        impl StoragePlatform for FailingRwUsbPlatform {
+            fn read_proc_mounts(&self) -> std::io::Result<String> {
+                Ok(String::new())
+            }
+            fn inspect_sys_block(&self, base_dev: &str) -> SysBlockInfo {
+                if base_dev == "sda" {
+                    SysBlockInfo {
+                        removable: Some(true),
+                        sysfs_target: Some(
+                            "/sys/devices/soc0/soc/2100000.bus/2184200.usb/ci_hdrc.1/usb1/1-1/block/sda"
+                                .to_string(),
+                        ),
+                        device_type: None,
+                    }
+                } else {
+                    SysBlockInfo::default()
+                }
+            }
+            fn device_exists(&self, dev_path: &Path) -> bool {
+                dev_path == Path::new("/dev/sda1")
+            }
+            fn verify_mount_boundary(&self, _mp: &Path) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn mount_removable(
+                &mut self,
+                _d: &Path,
+                _mp: &Path,
+                _fs: &str,
+            ) -> Result<(), StorageError> {
+                self.rw_attempts.fetch_add(1, Ordering::SeqCst);
+                if self.fail_rw.load(Ordering::SeqCst) {
+                    return Err(StorageError::MountFailed("simulated USB unplug / EROFS".into()));
+                }
+                Ok(())
+            }
+            fn mount_removable_ro(
+                &mut self,
+                _d: &Path,
+                _mp: &Path,
+                _fs: &str,
+            ) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn umount(&mut self, _mp: &Path) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn sync_filesystem(&mut self, _dir: &Path) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn remount_read_only(&mut self, _mp: &Path) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn remount_read_write(&mut self, _mp: &Path) -> Result<(), StorageError> {
+                Ok(())
+            }
+        }
+
+        let factory: PlatformFactory = {
+            let f = Arc::clone(&fail_rw);
+            let a = Arc::clone(&rw_attempts);
+            Arc::new(move || {
+                Box::new(FailingRwUsbPlatform {
+                    fail_rw: Arc::clone(&f),
+                    rw_attempts: Arc::clone(&a),
+                })
+            })
+        };
+
+        let cfg = PersistRuntimeConfig {
+            persist: PersistConfig {
+                discovery: DiscoveryConfig {
+                    policy: StoragePolicy::RemovableOnly,
+                    access_mode: AccessMode::ReadWrite,
+                    explicit_dir: None,
+                    candidate_mounts: Vec::new(),
+                    candidate_devices: Vec::new(),
+                    auto_mount_target: PathBuf::new(),
+                    allow_auto_mount: false,
+                },
+                vaults: Vec::new(),
+            },
+            debounce: Duration::from_millis(20),
+            quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+            wifi_psk_out_path: Some(psk_out.clone()),
+            enable_late_mount_probe: false,
+            boot1_target: None,
+            live_usb_dev_file: Some(dev_file),
+            live_usb_mount_point: mnt.clone(),
+            live_usb_lock_file: lock,
+            live_usb_explicit_root: None,
+            shader_cache_dir: None,
+            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
+        };
+
+        let rt = PersistRuntime::start_with_factory(cfg, factory);
+        let attach_deadline = Instant::now() + Duration::from_secs(2);
+        while !rt.is_live_usb_active() {
+            assert!(Instant::now() < attach_deadline, "Live-USB failed to attach RO");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Queue vaults_to_clear alongside ensure_wifi_psk_pending while RW mounts fail immediately!
+        rt.clear_all_carplay_pairings();
+        rt.on_bluetooth_bond_change(0);
+
+        // Wait 180 ms: with proper 5s backoff (and NO fallthrough to SD/boot1!), RW attempts
+        // MUST stay bounded to 1-2 (never spinning hundreds/thousands of times!).
+        thread::sleep(Duration::from_millis(180));
+        let attempts_under_fault = rw_attempts.load(Ordering::SeqCst);
+        assert!(
+            (1..=2).contains(&attempts_under_fault),
+            "P1-1: LiveUsbBurst spun under persistent MountFailed: {attempts_under_fault} attempts in 180 ms"
+        );
+        // Pending vaults_to_clear and ensure_wifi_psk_pending must still be preserved!
+        {
+            let g = rt.shared.lock().unwrap();
+            assert!(g.live_usb_retry_at.is_some());
+            assert!(g.ensure_wifi_psk_pending);
+            assert!(g.vaults_to_clear.contains(&VaultKind::CarPlayHomeKit));
+            assert!(g.vaults_to_clear.contains(&VaultKind::Bluez));
+        }
+
+        // USB becomes writable again + resume clears backoff -> flushes cleanly!
+        fail_rw.store(false, Ordering::SeqCst);
+        assert!(rt.trigger_acc_off_quiesce());
+        assert!(rt.trigger_acc_on_resume());
+        assert!(rt.wait_until_synced(Duration::from_secs(2)));
+        assert!(psk_out.is_file(), "recovered Live-USB burst must persist wifi-psk");
+        assert!(mnt.join("greenlight-data/vaults/bluez.vault").is_file());
+        assert!(mnt.join("greenlight-data/vaults/carplay-homekit.vault").is_file());
     }
 }

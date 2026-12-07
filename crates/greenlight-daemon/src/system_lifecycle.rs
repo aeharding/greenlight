@@ -144,6 +144,7 @@ pub enum InstallMode {
 pub enum SystemStorageMode {
     InternalPersistent,
     SdCardData,
+    LiveUsbPersistent,
     TemporaryRam,
 }
 
@@ -152,6 +153,7 @@ impl SystemStorageMode {
         match self {
             Self::InternalPersistent => "Internal · Persistent",
             Self::SdCardData => "SD Card · GL_DATA",
+            Self::LiveUsbPersistent => "Live USB · Persistent",
             Self::TemporaryRam => "Temporary · RAM Only",
         }
     }
@@ -1917,12 +1919,31 @@ impl SystemLifecycleController {
         sd_card_inserted: bool,
         optional_sd_maps_present: bool,
     ) {
+        self.set_storage_state_with_backends(
+            sd_gl_data_mounted,
+            boot1_active,
+            false,
+            sd_card_inserted,
+            optional_sd_maps_present,
+        );
+    }
+
+    pub fn set_storage_state_with_backends(
+        &mut self,
+        sd_gl_data_mounted: bool,
+        boot1_active: bool,
+        live_usb_active: bool,
+        sd_card_inserted: bool,
+        optional_sd_maps_present: bool,
+    ) {
         self.sd_card_inserted = sd_card_inserted;
         self.optional_sd_maps_present = optional_sd_maps_present;
         self.storage_mode = if sd_gl_data_mounted {
             SystemStorageMode::SdCardData
         } else if boot1_active || self.boot1_available {
             SystemStorageMode::InternalPersistent
+        } else if live_usb_active {
+            SystemStorageMode::LiveUsbPersistent
         } else {
             SystemStorageMode::TemporaryRam
         };

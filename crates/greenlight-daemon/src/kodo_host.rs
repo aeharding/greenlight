@@ -108,6 +108,7 @@ pub fn lifecycle_snapshot_to_kodo_ui(snap: &SystemLifecycleSnapshot) -> SystemLi
     let storage_mode = match snap.storage_mode {
         SystemStorageMode::InternalPersistent => KodoStorageMode::InternalPersistent,
         SystemStorageMode::SdCardData => KodoStorageMode::SdCardGlData,
+        SystemStorageMode::LiveUsbPersistent => KodoStorageMode::LiveUsbPersistent,
         SystemStorageMode::TemporaryRam => KodoStorageMode::RamOnly,
     };
 
