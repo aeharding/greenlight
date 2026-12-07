@@ -420,7 +420,9 @@ find_last_paired_bt_mac() {
     return 1
 }
 
-# Derive Mazda Gen-1 factory Bluetooth BD_ADDR from wlan0 MAC (48-bit subtract-1 with borrow).
+# Derive deterministic dual-boot-isolated Bluetooth BD_ADDR from wlan0 MAC:
+# 48-bit subtract-1 with borrow PLUS IEEE locally-administered unicast bit (b0 = (b0 | 0x02) & 0xfe)
+# so fresh cars never collide with Stock Mazda's factory BT BD_ADDR or clobber Stock's iOS LinkKey!
 compute_bt_mac_from_wlan_mac() {
     wmac="$1"
     validate_bt_mac "$wmac" || return 1
@@ -430,7 +432,7 @@ compute_bt_mac_from_wlan_mac() {
     set -- $wmac
     IFS="$old_ifs"
     [ "$#" -eq 6 ] || return 1
-    b0=$((0x$1))
+    b0=$(( (0x$1 | 0x02) & 0xfe ))
     b1=$((0x$2))
     b2=$((0x$3))
     b3=$((0x$4))

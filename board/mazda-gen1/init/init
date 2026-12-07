@@ -106,25 +106,53 @@ launch_alsa_and_camera() {
         /usr/bin/media-ctl -V "'adv7180 1-0020':0[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
         /usr/bin/media-ctl -V "'ipu2_csi1_mux':2[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
         /usr/bin/media-ctl -V "'ipu2_csi1':2[fmt:UYVY8_2X8/720x480 field:interlaced]" >/dev/null 2>&1 || true
-        # Binary-verified Mazda Gen-1 ADV7180 CVBS AIN1 (0x00=0x00) + BT.656-3 IPU2_CSI1 sequence
-        i2cset -y -f 1 0x20 0x00 0x00 >/dev/null 2>&1 || true
-        i2cset -y -f 1 0x20 0x0f 0x04 >/dev/null 2>&1 || true
+        # Binary-verified Stock 3.0.35 Mazda Gen-1 ADV7182 (ident=0x41) Differential CVBS AIN1(+)/AIN2(-)
+        # init sequence (0x00=0x0E) + Linux 7 IPU2_CSI1 verified BT.656-3 (0x04=0x57) & auto free-run (0x0C=0x36).
+        i2cset -y -f 1 0x20 0x0f 0x00 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x52 0xc0 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x00 0x10 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x00 0x0e >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x0e 0x80 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x9c 0x00 >/dev/null 2>&1 || true
+        usleep 5000
+        i2cset -y -f 1 0x20 0x9c 0xff >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x0e 0x00 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x60 0xa0 >/dev/null 2>&1 || true
+        usleep 20000
         i2cset -y -f 1 0x20 0x03 0x0c >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x13 0x00 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x17 0x41 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x5f 0xa8 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x5a 0x90 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x60 0xb0 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x0e 0x80 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0xb6 0x08 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0xc0 0xa0 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0xd9 0x44 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x0e 0x40 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0xe0 0x01 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x0e 0x00 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x60 0x10 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x02 0x14 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
         {
-            echo "=== CAMERA_INIT: media-ctl -p ==="
+            echo "=== CAMERA_INIT_PRE: media-ctl -p ==="
             /usr/bin/media-ctl -p 2>&1 || true
-            echo "=== CAMERA_INIT: i2cdump -y -f 1 0x20 b ==="
+            echo "=== CAMERA_INIT_PRE: i2cdump -y -f 1 0x20 b ==="
             i2cdump -y -f 1 0x20 b 2>&1 || true
         } >> /tmp/v4l2_cam.log 2>&1
         "$INIT_DIR/supervise.sh" greenlight-v4l2-cam /tmp/v4l2_cam.log 131072 -- /usr/bin/greenlight-v4l2-cam /dev/video7 &
         usleep 450000
-        i2cset -y -f 1 0x20 0x00 0x00 >/dev/null 2>&1 || true
+        i2cset -y -f 1 0x20 0x00 0x0e >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x04 0x57 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x1d 0x40 >/dev/null 2>&1 || true
         i2cset -y -f 1 0x20 0x0c 0x36 >/dev/null 2>&1 || true
+        {
+            echo "=== CAMERA_INIT_POST: i2cdump -y -f 1 0x20 b ==="
+            i2cdump -y -f 1 0x20 b 2>&1 || true
+        } >> /tmp/v4l2_cam.log 2>&1
     fi
 }
 
@@ -165,6 +193,9 @@ launch_carplay_rx() {
         b_i=$((b_i + 1))
     done
 
+    cp_bt_mac=$(find_expected_bt_adapter_mac /var/lib/bluetooth /sys/class/net/wlan0/address 2>/dev/null || true)
+    validate_bt_mac "$cp_bt_mac" || cp_bt_mac=""
+
     cp_psk=$(ensure_shared_wifi_psk || true)
     (
         export GL_HOMEKIT=/var/lib/greenlight/carplay/homekit.bin
@@ -184,7 +215,11 @@ launch_carplay_rx() {
         else
             export RUST_LOG=error
         fi
-        GL_BT_ALIAS="Mazda Greenlight" "$INIT_DIR/supervise.sh" greenlight-carplay-rx /tmp/carplay-rx.log 524288 -- /usr/bin/greenlight-carplay-rx &
+        if [ -n "$cp_bt_mac" ]; then
+            GL_BT_ALIAS="Mazda Greenlight" GL_BT_MAC="$cp_bt_mac" "$INIT_DIR/supervise.sh" greenlight-carplay-rx /tmp/carplay-rx.log 524288 -- /usr/bin/greenlight-carplay-rx &
+        else
+            GL_BT_ALIAS="Mazda Greenlight" "$INIT_DIR/supervise.sh" greenlight-carplay-rx /tmp/carplay-rx.log 524288 -- /usr/bin/greenlight-carplay-rx &
+        fi
     )
     boot_stage "carplay_rx_spawned"
     return 0
@@ -340,9 +375,14 @@ launch_alsa_and_camera &
 
             WMAC=$(cat /sys/class/net/wlan0/address 2>/dev/null | tr -d ":" | tr "A-F" "a-f")
             OUI=$(printf '%s' "$WMAC" | cut -c1-6)
-            LAST_HEX=$(printf '%s' "$WMAC" | cut -c11-12)
-            BT_LAST=$(printf "%02x" $(( (0x$LAST_HEX - 1) & 0xff )) 2>/dev/null || echo "$LAST_HEX")
-            BMAC="$(printf '%s' "$WMAC" | cut -c1-10)$BT_LAST"
+            EXP_BMAC=$(find_expected_bt_adapter_mac /var/lib/bluetooth /sys/class/net/wlan0/address 2>/dev/null || true)
+            if [ -n "$EXP_BMAC" ] && validate_bt_mac "$EXP_BMAC"; then
+                BMAC=$(printf '%s' "$EXP_BMAC" | tr -d ":" | tr "A-F" "a-f")
+            else
+                LAST_HEX=$(printf '%s' "$WMAC" | cut -c11-12)
+                BT_LAST=$(printf "%02x" $(( (0x$LAST_HEX - 1) & 0xff )) 2>/dev/null || echo "$LAST_HEX")
+                BMAC="$(printf '%s' "$WMAC" | cut -c1-10)$BT_LAST"
+            fi
             CARPLAY_IE="dd4400a0400000020022010b477265656e6c6967687400020b477265656e6c6967687400030b477265656e6c69676874000403${OUI}0606${BMAC}0706${WMAC}"
             if validate_wifi_psk "$WIFI_PSK"; then
                 rm -f /tmp/hostapd.conf 2>/dev/null || true

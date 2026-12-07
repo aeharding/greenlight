@@ -320,13 +320,13 @@ ln -s "${TMP_ROOT}/sym-target-mac" "${RUN_MOCK}/last-bt-mac"
 found_sym_reject="$(GL_RUN_DIR="$RUN_MOCK" GL_CARPLAY_STATE_DIR="$CP_MOCK" sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_last_paired_bt_mac '${DATA_MOCK}' '${BLUEZ_MOCK}'")"
 assert_eq "$found_sym_reject" "DE:AD:BE:EF:00:01" "#41: symlinked last-bt-mac rejected fail-closed"
 
-# #41/#42 P0: deterministic cold-boot WL1285Q BD_ADDR derivation (wlan0 - 1 w/ borrow + bonded adapter dir)
-assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; compute_bt_mac_from_wlan_mac '0c:d9:c1:8d:89:38'")" "0C:D9:C1:8D:89:37" "#41/#42: compute_bt_mac_from_wlan_mac subtracts 1 from wlan0 MAC"
-assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; compute_bt_mac_from_wlan_mac '0c:d9:c1:8d:89:00'")" "0C:D9:C1:8D:88:FF" "#41/#42: compute_bt_mac_from_wlan_mac handles 0x00 octet borrow"
+# #41/#42 P0 + Drive #2 dual-boot BT MAC isolation: wlan0 - 1 w/ borrow + IEEE LAA bit (0x02) + bonded dir
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; compute_bt_mac_from_wlan_mac '0c:d9:c1:8d:89:38'")" "0E:D9:C1:8D:89:37" "#41/#42/Drive #2: compute_bt_mac_from_wlan_mac subtracts 1 + sets IEEE LAA bit (isolated from Stock Mazda)"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; compute_bt_mac_from_wlan_mac '0c:d9:c1:8d:89:00'")" "0E:D9:C1:8D:88:FF" "#41/#42/Drive #2: compute_bt_mac_from_wlan_mac handles 0x00 octet borrow with IEEE LAA bit"
 WLAN_ADDR_MOCK="${TMP_ROOT}/wlan0_address"
 printf '0c:d9:c1:8d:89:38\n' > "$WLAN_ADDR_MOCK"
 assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'")" "11:22:33:44:55:66" "#41/#42: find_expected_bt_adapter_mac prefers bonded BlueZ adapter dir"
-assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac '${TMP_ROOT}/empty-bluez' '${WLAN_ADDR_MOCK}'")" "0C:D9:C1:8D:89:37" "#41/#42: find_expected_bt_adapter_mac falls back to wlan0 MAC - 1"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac '${TMP_ROOT}/empty-bluez' '${WLAN_ADDR_MOCK}'")" "0E:D9:C1:8D:89:37" "#41/#42/Drive #2: find_expected_bt_adapter_mac falls back to LAA wlan0 MAC - 1"
 
 # ---------------------------------------------------------------------------
 # 5. Sector-Aligned Partition Discovery & CMUBOOT vs /mnt/usb Deconfliction
@@ -880,15 +880,15 @@ else
     fail "#47/#50: unexpected warm bt-addr output='$warm_out' log='$(cat "$BT_ADDR_LOG")'"
 fi
 
-# Empty BlueZ dir fallback: derives wlan0 MAC - 1 (0C:D9:C1:8D:89:37) and passes to bt-addr
+# Empty BlueZ dir fallback: derives LAA wlan0 MAC - 1 (0E:D9:C1:8D:89:37) and passes to bt-addr
 : > "$BT_ADDR_LOG"
 fb_out="$(MOCK_BT_CHANGED=1 GL_BOOT_BIN="${TMP_ROOT}/mock-boot-btaddr.sh" GL_BT_TEST_NO_SLEEP=1 \
     sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${TMP_ROOT}/empty-bluez' '${WLAN_ADDR_MOCK}'" </dev/null)"
-if grep -Fq "greenlight-boot bt-addr --index 0 --timeout-ms 3000 0C:D9:C1:8D:89:37" "$BT_ADDR_LOG" \
-    && printf '%s\n' "$fb_out" | grep -Fq "BT_BDADDR_PROGRAMMED: hci0 addr=0C:D9:C1:8D:89:37 target=0C:D9:C1:8D:89:37"; then
-    pass "#47/#50: empty BlueZ fallback passes wlan0 MAC - 1 to native greenlight-boot bt-addr"
+if grep -Fq "greenlight-boot bt-addr --index 0 --timeout-ms 3000 0E:D9:C1:8D:89:37" "$BT_ADDR_LOG" \
+    && printf '%s\n' "$fb_out" | grep -Fq "BT_BDADDR_PROGRAMMED: hci0 addr=0E:D9:C1:8D:89:37 target=0E:D9:C1:8D:89:37"; then
+    pass "#47/#50/Drive #2: empty BlueZ fallback passes dual-boot-isolated LAA wlan0 MAC - 1 to native greenlight-boot bt-addr"
 else
-    fail "#47/#50: unexpected wlan0-1 fallback output='$fb_out' log='$(cat "$BT_ADDR_LOG")'"
+    fail "#47/#50/Drive #2: unexpected LAA wlan0-1 fallback output='$fb_out' log='$(cat "$BT_ADDR_LOG")'"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1237,14 +1237,19 @@ else
     fail "Drive #2: greenlight_v4l2_cam.c missing required license, VIDIOC_S_FMT, or GLPR SHM contract"
 fi
 
-if grep -Fq 'i2cset -y -f 1 0x20 0x00 0x00' "${INIT_DIR}/init" \
-    && grep -Fq 'GL_BT_ALIAS="Mazda Greenlight"' "${INIT_DIR}/init" \
+if grep -Fq 'i2cset -y -f 1 0x20 0x00 0x0e' "${INIT_DIR}/init" \
+    && grep -Fq 'i2cset -y -f 1 0x20 0x52 0xc0' "${INIT_DIR}/init" \
+    && grep -Fq 'i2cset -y -f 1 0x20 0xe0 0x01' "${INIT_DIR}/init" \
+    && grep -Fq 'CAMERA_INIT_PRE' "${INIT_DIR}/init" \
+    && grep -Fq 'CAMERA_INIT_POST' "${INIT_DIR}/init" \
+    && grep -Fq 'GL_BT_ALIAS="Mazda Greenlight" GL_BT_MAC="$cp_bt_mac"' "${INIT_DIR}/init" \
+    && grep -Fq 'EXP_BMAC=$(find_expected_bt_adapter_mac /var/lib/bluetooth /sys/class/net/wlan0/address' "${INIT_DIR}/init" \
     && grep -Fq 'ensure_atomic_wifi_psk /run/greenlight/wifi-psk' "${INIT_DIR}/init" \
     && grep -Fq 'drive-diag.sh' "${INIT_DIR}/init" \
     && ! grep -Fq '/usr/bin/v4l2-ctl' "${INIT_DIR}/init"; then
-    pass "Drive #2: /init configures ADV7180 AIN1 (0x00=0x00), GL_BT_ALIAS, atomic PSK, drive-diag.sh & drops v4l2-ctl"
+    pass "Drive #2: /init configures ADV7182 diff-CVBS (0x00=0x0e, 0x52=0xc0, fast-switch, pre/post dump), LAA CARPLAY_IE + GL_BT_MAC/ALIAS, atomic PSK, drive-diag.sh & drops v4l2-ctl"
 else
-    fail "Drive #2: /init missing required Drive #2 camera/BT/PSK/diag wiring or still calls v4l2-ctl"
+    fail "Drive #2: /init missing required Drive #2 ADV7182/BT/PSK/diag wiring or still calls v4l2-ctl"
 fi
 
 BUILD_SH="${REPO_DIR}/scripts/build-cmu-image.sh"
