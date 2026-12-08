@@ -28,6 +28,10 @@ pub struct FmPreset {
     pub label: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct GuestSettings {
@@ -38,6 +42,8 @@ pub struct GuestSettings {
     pub night_mode: String,
     pub screen_off_timeout_secs: u16,
     pub wake_for_nav: bool,
+    #[serde(default = "default_true")]
+    pub audio_breath: bool,
     pub time_format_24h: bool,
     pub timezone: String,
     pub commander_home: String,
@@ -57,10 +63,11 @@ impl Default for GuestSettings {
             night_mode: "auto".into(),
             screen_off_timeout_secs: 0,
             wake_for_nav: true,
+            audio_breath: true,
             time_format_24h: false,
             timezone: DEFAULT_TIMEZONE.into(),
             commander_home: "stock".into(),
-            favorites_mode: "bookmark".into(),
+            favorites_mode: "toggle_carplay".into(),
             map_north_up: false,
             nav_gain_db: 0.0,
             fm_presets: Vec::new(),
@@ -98,6 +105,44 @@ impl GuestSettings {
         }
     }
 
+    pub fn night_override(&self) -> NightModeOverride {
+        match self.night_mode.as_str() {
+            "day" => NightModeOverride::ForceDay,
+            "night" => NightModeOverride::ForceNight,
+            _ => NightModeOverride::AutoCarSync,
+        }
+    }
+
+    /// Kodo `DisplayIllumination` cycle index: `0 = Auto`, `1 = Night`, `2 = Day`.
+    pub fn illumination_cycle_idx(&self) -> usize {
+        match self.night_mode.as_str() {
+            "night" => 1,
+            "day" => 2,
+            _ => 0,
+        }
+    }
+
+    /// Kodo `DisplayAutoScreenOff` cycle index (`0=Off, 1=15s, 2=30s, 3=60s, 4=120s`).
+    pub fn screen_off_cycle_idx(&self) -> usize {
+        match self.screen_off_timeout_secs {
+            15 => 1,
+            30 => 2,
+            60 => 3,
+            120 => 4,
+            _ => 0,
+        }
+    }
+
+    pub const fn screen_off_secs_from_cycle(idx: usize) -> u16 {
+        match idx {
+            1 => 15,
+            2 => 30,
+            3 => 60,
+            4 => 120,
+            _ => 0,
+        }
+    }
+
     pub fn set_night_override(&mut self, ov: NightModeOverride) {
         self.night_mode = match ov {
             NightModeOverride::AutoCarSync => "auto",
@@ -118,6 +163,46 @@ impl GuestSettings {
             FavoritesMapping::ToggleCarPlayGreenlight => "toggle_carplay",
         }
         .into();
+    }
+
+    pub fn commander_mappings(&self) -> (CommanderHomeMapping, FavoritesMapping) {
+        let home = if self.commander_home == "short" {
+            CommanderHomeMapping::ShortExitsToGreenlight
+        } else {
+            CommanderHomeMapping::StockMazda
+        };
+        let fav = if self.favorites_mode == "native" || self.commander_home == "short" {
+            FavoritesMapping::NativeFavorites
+        } else {
+            FavoritesMapping::ToggleCarPlayGreenlight
+        };
+        (home, fav)
+    }
+
+    /// Kodo `CarPlayCommanderHome` cycle index (`0="Stock + Fav", 1="Stock Mazda", 2="Short Home"`).
+    pub fn commander_home_cycle_idx(&self) -> usize {
+        match self.commander_mappings() {
+            (CommanderHomeMapping::ShortExitsToGreenlight, _) => 2,
+            (CommanderHomeMapping::StockMazda, FavoritesMapping::NativeFavorites) => 1,
+            (CommanderHomeMapping::StockMazda, FavoritesMapping::ToggleCarPlayGreenlight) => 0,
+        }
+    }
+
+    pub const fn commander_home_from_cycle(idx: usize) -> (CommanderHomeMapping, FavoritesMapping) {
+        match idx {
+            1 => (
+                CommanderHomeMapping::StockMazda,
+                FavoritesMapping::NativeFavorites,
+            ),
+            2 => (
+                CommanderHomeMapping::ShortExitsToGreenlight,
+                FavoritesMapping::NativeFavorites,
+            ),
+            _ => (
+                CommanderHomeMapping::StockMazda,
+                FavoritesMapping::ToggleCarPlayGreenlight,
+            ),
+        }
     }
 
     pub fn save_fm_preset(&mut self, slot: u8, freq_khz: u32, label: Option<String>) -> bool {
@@ -180,7 +265,8 @@ impl GuestStorage {
     }
 
     /// Update root dir & quota from `EvtHello.guest_storage` when `$MZD_GUEST_DIR` wasn't set.
-    pub fn adopt_hello_storage(&mut self, path: &str, quota_bytes: u64) {
+    /// Returns `true` when settings were reloaded from a newly adopted directory.
+    pub fn adopt_hello_storage(&mut self, path: &str, quota_bytes: u64) -> bool {
         if quota_bytes > 0 {
             self.quota_bytes = (quota_bytes as usize).min(64 * 1024 * 1024);
         }
@@ -192,9 +278,11 @@ impl GuestStorage {
                     loaded.sanitize();
                     self.settings = loaded;
                     self.dirty = false;
+                    return true;
                 }
             }
         }
+        false
     }
 
     pub fn dir(&self) -> &Path {

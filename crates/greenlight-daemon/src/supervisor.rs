@@ -5,7 +5,8 @@
 //! - `/run/mzd/state.shm`: `< 50 ns` zero-syscall 60 Hz hardware state seqlock.
 //! - `/run/mzd/input.sock`: 16-byte binary 100 Hz touch, rotary & 18-key stream (zero JSON).
 //! - `/run/mzd/hal.sock`: binary C-ABI + TLV control, BT, RDS, HUD, power & lifecycle.
-//! - `/run/mzd/camera.sock` & `/run/mzd/video.sock`: zero-copy `SCM_RIGHTS` DMABUF clients.
+//! - `/run/mzd/camera.sock` & `/run/mzd/video.sock`: zero-copy `SCM_RIGHTS` DMABUF servers
+//!   bound by `greenlightd` (`mzd-vpu` & `mzd-cam` connect and re-register DMABUFs automatically).
 //! - `$MZD_DRM_DEVICE`: Vivante GC2000 `etnaviv` GLES2 (`KodoGlesHost`) or `CpuDrmDisplay`.
 //! - `$MZD_GUEST_DIR`: atomic crash-safe Guest settings store (`GuestStorage`).
 //! - `GL_CONTINUITY_SOCK` (`/run/greenlight/carplay-continuity.sock`): `cprxd` CarPlay bridge.
@@ -14,7 +15,7 @@ use crate::carplay_hid::{
     CarPlayHidSender, CarPlayHidState, CarPlayKeyResult, emit_carplay_hid_report,
 };
 use crate::display::{CpuDrmDisplay, CpuPresentArgs};
-use crate::guest_storage::GuestStorage;
+use crate::guest_storage::{GuestSettings, GuestStorage};
 use crate::health::DaemonHealthGate;
 use crate::input::{self, UiEvent};
 use crate::kodo_host::linux_gles::KodoGlesHost;
@@ -36,9 +37,9 @@ use crate::subsystems::{
     try_load_oem_icons,
 };
 use crate::video_ipc::{
-    VideoEvent, VideoIpcClient, VideoIpcEvent, resolve_camera_sock_path, resolve_video_sock_path,
+    VideoEvent, VideoIpcEvent, VideoIpcServer, resolve_camera_sock_path, resolve_video_sock_path,
 };
-use greenlight_carplay::{ContinuityCommand, ContinuityEvent};
+use greenlight_carplay::{ContinuityCommand, ContinuityEvent, NightModeOverride};
 use greenlight_compositor::projection_shm::{self, PROJECTION_SHM_PATH};
 use greenlight_compositor::ui::{HardwareStatus, SCREEN_H, SCREEN_W};
 use greenlight_daemon::multitouch::MultiTouchRouter;
@@ -47,9 +48,11 @@ use greenlight_hal::{
     AudioCommand, AudioEqParam as GlEqParam, AudioStream as GlAudioStream, CarCommand,
 };
 use greenlight_kodo::state::{
-    AudioSource, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE, KodoAction, KodoEngine, KodoInput,
-    KodoSettingValue, MapOrientation, ReverseExitPhase, Screen, SettingCategoryId, TouchEventKind,
-    VolHudPhase,
+    AudioSource, AudioStream as KodoAudioStream, CARPLAY_ROW_COMMANDER_HOME, CAT_CARPLAY,
+    CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
+    DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
+    DISPLAY_ROW_WAKE_FOR_NAV, KodoAction, KodoEngine, KodoInput, KodoSettingValue, MapOrientation,
+    ReverseExitPhase, Screen, SettingRowId, TouchEventKind, VolHudPhase,
 };
 use greenlight_maps::{GeoCoord, GpsFix};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
@@ -191,6 +194,234 @@ impl DisplayBackend {
             h.reset_carplay_to_black();
         }
     }
+
+    fn clear_carplay_video(&mut self, video_ipc: Option<&VideoIpcServer>) {
+        if let Self::KodoGles(h) = self {
+            let _ = h.clear_dmabufs(video_ipc);
+        }
+    }
+}
+
+/// Pure volume hydration & change tracker preventing boot Volume HUD flash (`g1_zero_boot_vol_hud`)
+/// when booted muted while still surfacing the HUD on a `0 -> 1` volume step (`P1-1b`).
+#[derive(Debug, Clone, Copy)]
+struct VolumeHydrationTracker {
+    last_key: (u8, u8, bool),
+    hydrated: bool,
+}
+
+impl VolumeHydrationTracker {
+    fn from_initial(snap: &StateSnapshot) -> Self {
+        Self {
+            last_key: (
+                snap.volume,
+                snap.active_stream,
+                (snap.flags & MzdFlags::MUTED) != 0,
+            ),
+            hydrated: snap.seq != 0,
+        }
+    }
+
+    /// Returns `Some(show_overlay)` strictly when `(volume, active_stream, muted)` changes.
+    fn on_snapshot(&mut self, snap: &StateSnapshot) -> Option<bool> {
+        let key = (
+            snap.volume,
+            snap.active_stream,
+            (snap.flags & MzdFlags::MUTED) != 0,
+        );
+        if key == self.last_key {
+            if !self.hydrated && snap.seq != 0 {
+                self.hydrated = true;
+            }
+            return None;
+        }
+        let show_overlay = self.hydrated;
+        self.hydrated = true;
+        self.last_key = key;
+        Some(show_overlay)
+    }
+}
+
+/// Translate `KodoAction::SetVolume` into `mzd-protocol` commands (`P1-1a`).
+///
+/// Only `AudioStream::Music` emits `HalCommand::SetMute` — adjusting Nav, Voice, or Phone prompt
+/// volume MUST NEVER send `SetMute { muted: false }` and accidentally unmute muted Music!
+fn volume_action_to_hal_cmds(
+    stream: KodoAudioStream,
+    level: u8,
+    muted: bool,
+    max_vol: u8,
+) -> (HalCommand, Option<HalCommand>) {
+    let vol_cmd = HalCommand::SetVolume {
+        level: kodo_vol_to_mzd(level, max_vol),
+        stream: Some(kodo_stream_to_mzd(stream)),
+    };
+    let mute_cmd =
+        matches!(stream, KodoAudioStream::Music).then_some(HalCommand::SetMute { muted });
+    (vol_cmd, mute_cmd)
+}
+
+/// Silently hydrate all persisted Display & CarPlay settings into `KodoEngine` and `GuestSubsystems`
+/// using canonical `(CAT_*, *_ROW_*)` coordinates (invariant across 4-tab and 5-tab layouts).
+fn hydrate_kodo_and_subsys_from_settings(
+    settings: &GuestSettings,
+    engine: &mut KodoEngine,
+    subsys: &mut GuestSubsystems,
+) {
+    engine.set_setting_cycle_silent(
+        CAT_DISPLAY,
+        DISPLAY_ROW_ILLUMINATION,
+        settings.illumination_cycle_idx(),
+    );
+    engine.set_setting_slider_silent(
+        CAT_DISPLAY,
+        DISPLAY_ROW_NIGHT_TRIM,
+        i32::from(settings.night_trim_step),
+    );
+    engine.set_setting_cycle_silent(
+        CAT_DISPLAY,
+        DISPLAY_ROW_AUTO_SCREEN_OFF,
+        settings.screen_off_cycle_idx(),
+    );
+    engine.set_setting_toggle_silent(CAT_DISPLAY, DISPLAY_ROW_WAKE_FOR_NAV, settings.wake_for_nav);
+    engine.set_setting_toggle_silent(CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH, settings.audio_breath);
+    engine.set_setting_cycle_silent(
+        CAT_DISPLAY,
+        DISPLAY_ROW_TIME_FORMAT,
+        usize::from(settings.time_format_24h),
+    );
+    engine.set_setting_cycle_silent(
+        CAT_DISPLAY,
+        DISPLAY_ROW_TIMEZONE,
+        TimezoneChoice::from_iana(&settings.timezone) as usize,
+    );
+    engine.set_setting_cycle_silent(
+        CAT_CARPLAY,
+        CARPLAY_ROW_COMMANDER_HOME,
+        settings.commander_home_cycle_idx(),
+    );
+
+    subsys.set_night_override(settings.night_override());
+
+    // Respect explicit GREENLIGHT_HOME_MODE env override when set; otherwise apply persisted mapping.
+    let env_home_override = std::env::var("GREENLIGHT_HOME_MODE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .is_some();
+    if !env_home_override {
+        let (home, fav) = settings.commander_mappings();
+        let mut cfg = subsys.buttons.config();
+        cfg.home_mapping = home;
+        cfg.favorites_mapping = fav;
+        subsys.buttons.set_config(cfg);
+    }
+}
+
+/// Push persisted Guest display preferences to `mzdd` (called on boot and on `mzdd` reconnect).
+fn push_display_prefs_to_mzdd(settings: &GuestSettings, mzd: &mut MzdGuestClient) {
+    let _ = mzd.send_cmd(HalCommand::SetNightMode {
+        mode: settings.night_mode_policy(),
+    });
+    let _ = mzd.send_cmd(HalCommand::SetBrightnessStep {
+        step: settings.night_trim_step,
+    });
+    let _ = mzd.send_cmd(HalCommand::SetScreenOffTimeout {
+        seconds: settings.screen_off_timeout_secs,
+        wake_for_nav: Some(settings.wake_for_nav),
+    });
+}
+
+/// Apply one canonical `KodoAction::SettingChanged` onto `GuestStorage` + `GuestSubsystems` (`P1-2`).
+///
+/// Returns `(optional HalCommand to dispatch to mzdd, force_clock_refresh)`.
+fn apply_canonical_setting_change(
+    cat_idx: usize,
+    row_idx: usize,
+    value: i32,
+    storage: &mut GuestStorage,
+    subsys: &mut GuestSubsystems,
+) -> (Option<HalCommand>, bool) {
+    match SettingRowId::from_canonical(cat_idx, row_idx) {
+        Some(SettingRowId::DisplayIllumination) => {
+            let (ov, policy) = match value {
+                1 => (NightModeOverride::ForceNight, NightModePolicy::Night),
+                2 => (NightModeOverride::ForceDay, NightModePolicy::Day),
+                _ => (NightModeOverride::AutoCarSync, NightModePolicy::Auto),
+            };
+            storage.settings_mut().set_night_override(ov);
+            subsys.set_night_override(ov);
+            (Some(HalCommand::SetNightMode { mode: policy }), false)
+        }
+        Some(SettingRowId::DisplayAutoScreenOff) => {
+            let secs = GuestSettings::screen_off_secs_from_cycle(value.max(0) as usize);
+            storage.settings_mut().screen_off_timeout_secs = secs;
+            let wake = storage.settings().wake_for_nav;
+            (
+                Some(HalCommand::SetScreenOffTimeout {
+                    seconds: secs,
+                    wake_for_nav: Some(wake),
+                }),
+                false,
+            )
+        }
+        Some(SettingRowId::DisplayWakeForNav) => {
+            let wake = value != 0;
+            storage.settings_mut().wake_for_nav = wake;
+            let secs = storage.settings().screen_off_timeout_secs;
+            (
+                Some(HalCommand::SetScreenOffTimeout {
+                    seconds: secs,
+                    wake_for_nav: Some(wake),
+                }),
+                false,
+            )
+        }
+        Some(SettingRowId::DisplayAudioBreath) => {
+            storage.settings_mut().audio_breath = value != 0;
+            (None, false)
+        }
+        Some(SettingRowId::DisplayTimeFormat) => {
+            storage.settings_mut().time_format_24h = value != 0;
+            (None, true)
+        }
+        Some(SettingRowId::DisplayTimezone) => {
+            storage.settings_mut().timezone = TimezoneChoice::from_index(value).to_iana().into();
+            (None, true)
+        }
+        Some(SettingRowId::CarPlayCommanderHome) => {
+            let (home, fav) = GuestSettings::commander_home_from_cycle(value.max(0) as usize);
+            storage.settings_mut().set_commander_mapping(home, fav);
+            let mut cfg = subsys.buttons.config();
+            cfg.home_mapping = home;
+            cfg.favorites_mapping = fav;
+            subsys.buttons.set_config(cfg);
+            (None, false)
+        }
+        _ => (None, false),
+    }
+}
+
+/// Immediately tear down local CarPlay DMABUF/SHM video surfaces when the user disconnects,
+/// forgets, or starts pairing a new phone so no frozen frame lingers before `cprxd` emits `STOP`.
+#[allow(clippy::too_many_arguments)]
+fn teardown_local_carplay_video(
+    backend: &mut DisplayBackend,
+    video_ipc: Option<&VideoIpcServer>,
+    shm_has_frame: &mut bool,
+    last_proj_seq: &mut u32,
+    last_carplay_edge_luma: &mut Option<u8>,
+    last_cp_video_ready: &mut bool,
+    engine: &mut KodoEngine,
+    elapsed_s: f64,
+) {
+    backend.clear_carplay_video(video_ipc);
+    *shm_has_frame = false;
+    *last_proj_seq = 0;
+    *last_carplay_edge_luma = None;
+    if *last_cp_video_ready {
+        *last_cp_video_ready = false;
+        engine.handle_input(KodoInput::CarPlayVideoReady(false), elapsed_s);
+    }
 }
 
 fn gl_eq_to_mzd(p: GlEqParam) -> MzdEqParam {
@@ -316,14 +547,23 @@ pub fn run_cmu_supervisor() {
         mzd.is_connected()
     );
     let mut engine = KodoEngine::new_live();
-    if let Some(disp_cat) = engine.category_index(SettingCategoryId::Display) {
-        engine.set_setting_cycle_silent(
-            disp_cat,
-            DISPLAY_ROW_TIME_FORMAT,
-            usize::from(storage.settings().time_format_24h),
+    let mut subsys = GuestSubsystems::new(button_router_config_from_env(), try_load_oem_icons());
+    hydrate_kodo_and_subsys_from_settings(storage.settings(), &mut engine, &mut subsys);
+    let mut last_max_vol: u8 = init_snap.max_volume.max(1);
+    let mut vol_tracker = VolumeHydrationTracker::from_initial(&init_snap);
+    if init_snap.seq != 0 {
+        let mzd_stream =
+            MzdAudioStream::try_from(init_snap.active_stream).unwrap_or(MzdAudioStream::Media);
+        let is_prompt = !matches!(mzd_stream, MzdAudioStream::Media);
+        engine.handle_input(
+            KodoInput::AudioVolumeSync {
+                stream: mzd_stream_to_kodo(mzd_stream),
+                level: mzd_vol_to_kodo(init_snap.volume, last_max_vol, is_prompt),
+                muted: (init_snap.flags & MzdFlags::MUTED) != 0,
+                show_overlay: false,
+            },
+            0.0,
         );
-        let tz_idx = TimezoneChoice::from_iana(&storage.settings().timezone) as usize;
-        engine.set_setting_cycle_silent(disp_cat, DISPLAY_ROW_TIMEZONE, tz_idx);
     }
     if init_rev {
         engine.handle_input(KodoInput::ReverseChanged { engaged: true }, 0.0);
@@ -360,20 +600,15 @@ pub fn run_cmu_supervisor() {
     }
 
     // Push initial Guest display preferences to `mzdd` once connected.
-    let _ = mzd.send_cmd(HalCommand::SetNightMode {
-        mode: storage.settings().night_mode_policy(),
-    });
-    let _ = mzd.send_cmd(HalCommand::SetScreenOffTimeout {
-        seconds: storage.settings().screen_off_timeout_secs,
-        wake_for_nav: Some(storage.settings().wake_for_nav),
-    });
+    push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
 
-    // 4. Connect Layer-2 zero-copy DMABUF clients (`video.sock`, `camera.sock`) + CarPlay Continuity.
+    // 4. Bind zero-copy DMABUF IPC servers (`video.sock`, `camera.sock`) for `mzd-vpu` & `mzd-cam`
+    //    (producers `connect()` with automatic re-registration on Guest start/restart).
     let video_path = resolve_video_sock_path();
     let cam_path = resolve_camera_sock_path();
-    let mut video_ipc = VideoIpcClient::new(video_path.to_string_lossy().into_owned());
+    let mut video_ipc = VideoIpcServer::bind(&video_path.to_string_lossy());
     let mut camera_ipc = if backend.is_kodo_gles() {
-        Some(VideoIpcClient::new(cam_path.to_string_lossy().into_owned()))
+        VideoIpcServer::bind(&cam_path.to_string_lossy())
     } else {
         None
     };
@@ -386,7 +621,6 @@ pub fn run_cmu_supervisor() {
     let hid_sender = CarPlayHidSender::open();
     let mut carplay_hid = CarPlayHidState::default();
     let mut multitouch = MultiTouchRouter::new();
-    let mut subsys = GuestSubsystems::new(button_router_config_from_env(), try_load_oem_icons());
     let mut map_rt = MapRuntime::spawn_native();
     let mut audio_player = UsbAudioPlayer::new();
 
@@ -422,8 +656,6 @@ pub fn run_cmu_supervisor() {
     let mut rev_override = false;
     let mut last_night = init_snap.is_night_mode();
     let mut last_scrim: u8 = init_snap.scrim_alpha;
-    let mut last_vol_key: (u8, u8, bool) = (init_snap.volume, init_snap.active_stream, false);
-    let mut last_max_vol: u8 = init_snap.max_volume.max(1);
     let mut last_steer_x10: i16 = init_snap.steering_deg_x10;
     let mut last_hud_hold = false;
     let mut native_touch_down = false;
@@ -456,12 +688,14 @@ pub fn run_cmu_supervisor() {
         let now_ms = mono_now_ms();
         let elapsed_s = boot_t.elapsed().as_secs_f64();
 
-        // 5a. 150 ms-paced auto-reconnect for `mzdd`, `mzd-vpu`, and `mzd-cam`.
+        // 5a. 150 ms-paced auto-reconnect for `mzdd`, plus non-blocking DMABUF producer accept.
         mzd.maybe_reconnect();
         mzd.tick_heartbeat();
-        video_ipc.poll_connect();
+        if let Some(ref mut vipc) = video_ipc {
+            vipc.accept_if_ready();
+        }
         if let Some(ref mut cipc) = camera_ipc {
-            cipc.poll_connect();
+            cipc.accept_if_ready();
         }
 
         // 5b. `< 50 ns` zero-syscall `state.shm` seqlock read (authoritative FMVSS 111 Reverse!).
@@ -499,11 +733,8 @@ pub fn run_cmu_supervisor() {
             last_steer_x10 = snap.steering_deg_x10;
             engine.handle_input(KodoInput::SteeringAngleDeg(snap.steering_deg()), elapsed_s);
         }
-        let shm_muted = (snap.flags & MzdFlags::MUTED) != 0;
-        let vol_key = (snap.volume, snap.active_stream, shm_muted);
-        if vol_key != last_vol_key {
-            let show_overlay = last_vol_key != (0, 0, false);
-            last_vol_key = vol_key;
+        if let Some(show_overlay) = vol_tracker.on_snapshot(&snap) {
+            let shm_muted = (snap.flags & MzdFlags::MUTED) != 0;
             let mzd_stream =
                 MzdAudioStream::try_from(snap.active_stream).unwrap_or(MzdAudioStream::Media);
             let kodo_stream = mzd_stream_to_kodo(mzd_stream);
@@ -529,13 +760,23 @@ pub fn run_cmu_supervisor() {
         for frame in hal_batch.drain(..) {
             match frame {
                 HalFrame::Hello(hello) => {
-                    storage.adopt_hello_storage(
+                    if storage.adopt_hello_storage(
                         &hello.guest_storage.path,
                         hello.guest_storage.quota_bytes,
-                    );
+                    ) {
+                        hydrate_kodo_and_subsys_from_settings(
+                            storage.settings(),
+                            &mut engine,
+                            &mut subsys,
+                        );
+                        last_1hz_sec = u64::MAX;
+                    }
                     last_max_vol = hello.max_volume.max(1);
+                    // Always re-signal CmdGuestReady on Hello (mzd_adapter resets `guest_ready_sent`
+                    // on reconnect, so an `mzdd` restart receives CmdGuestReady even after Frame 0).
+                    mzd.signal_guest_ready(backend_tag);
+                    push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
                     if !health_gate.is_published() {
-                        mzd.signal_guest_ready(backend_tag);
                         let _ = health_gate.evaluate_and_publish(true);
                     }
                 }
@@ -648,34 +889,36 @@ pub fn run_cmu_supervisor() {
 
         // 5e. Drain zero-copy CODA960 `video.sock` & IPU2 IC `camera.sock` DMABUF rings.
         let mut bound_dmabuf_idx: Option<u32> = None;
-        while let Some(vev) = video_ipc.try_recv() {
-            match vev {
-                VideoEvent::Registered { info, fds } => {
-                    if let DisplayBackend::KodoGles(ref mut host) = backend {
-                        host.register_dmabufs(info, fds, Some(&video_ipc));
-                    } else {
-                        for fd in fds {
-                            unsafe { libc::close(fd) };
+        if let Some(ref mut vipc) = video_ipc {
+            while let Some(vev) = vipc.try_recv() {
+                match vev {
+                    VideoEvent::Registered { info, fds } => {
+                        if let DisplayBackend::KodoGles(ref mut host) = backend {
+                            host.register_dmabufs(info, fds, Some(vipc));
+                        } else {
+                            for fd in fds {
+                                unsafe { libc::close(fd) };
+                            }
                         }
                     }
-                }
-                VideoEvent::Present {
-                    buf_idx,
-                    right_edge_luma,
-                } => {
-                    if let Some(y) = right_edge_luma {
-                        last_carplay_edge_luma = Some(y);
+                    VideoEvent::Present {
+                        buf_idx,
+                        right_edge_luma,
+                    } => {
+                        if let Some(y) = right_edge_luma {
+                            last_carplay_edge_luma = Some(y);
+                        }
+                        if let DisplayBackend::KodoGles(ref mut host) = backend {
+                            host.enqueue_dmabuf_present(buf_idx, Some(vipc));
+                        } else {
+                            vipc.send_release(buf_idx);
+                        }
                     }
-                    if let DisplayBackend::KodoGles(ref mut host) = backend {
-                        host.enqueue_dmabuf_present(buf_idx, Some(&video_ipc));
-                    } else {
-                        video_ipc.send_release(buf_idx);
-                    }
-                }
-                VideoEvent::Stopped => {
-                    if let DisplayBackend::KodoGles(ref mut host) = backend {
-                        let day_w = if last_night { 0.0 } else { 1.0 };
-                        let _ = host.clear_dmabufs_preserving_blur(Some(&video_ipc), day_w);
+                    VideoEvent::Stopped => {
+                        if let DisplayBackend::KodoGles(ref mut host) = backend {
+                            let day_w = if last_night { 0.0 } else { 1.0 };
+                            let _ = host.clear_dmabufs_preserving_blur(Some(vipc), day_w);
+                        }
                     }
                 }
             }
@@ -717,7 +960,7 @@ pub fn run_cmu_supervisor() {
         }
 
         if let DisplayBackend::KodoGles(ref mut host) = backend {
-            bound_dmabuf_idx = host.bind_pending_dmabuf(Some(&video_ipc));
+            bound_dmabuf_idx = host.bind_pending_dmabuf(video_ipc.as_ref());
         }
         let dmabuf_live = backend.dmabuf_stream_live();
 
@@ -1025,6 +1268,11 @@ pub fn run_cmu_supervisor() {
                 UiEvent::SetNightOverride(ov) => {
                     storage.settings_mut().set_night_override(ov);
                     subsys.set_night_override(ov);
+                    engine.set_setting_cycle_silent(
+                        CAT_DISPLAY,
+                        DISPLAY_ROW_ILLUMINATION,
+                        storage.settings().illumination_cycle_idx(),
+                    );
                     let _ = mzd.send_cmd(HalCommand::SetNightMode {
                         mode: storage.settings().night_mode_policy(),
                     });
@@ -1032,13 +1280,19 @@ pub fn run_cmu_supervisor() {
                 UiEvent::SetAutoScreenOff(t) => {
                     let secs = (t.as_ms().unwrap_or(0) / 1_000) as u16;
                     storage.settings_mut().screen_off_timeout_secs = secs;
+                    engine.set_setting_cycle_silent(
+                        CAT_DISPLAY,
+                        DISPLAY_ROW_AUTO_SCREEN_OFF,
+                        storage.settings().screen_off_cycle_idx(),
+                    );
                     let _ = mzd.send_cmd(HalCommand::SetScreenOffTimeout {
                         seconds: secs,
-                        wake_for_nav: None,
+                        wake_for_nav: Some(storage.settings().wake_for_nav),
                     });
                 }
                 UiEvent::SetWakeForNav(w) => {
                     storage.settings_mut().wake_for_nav = w;
+                    engine.set_setting_toggle_silent(CAT_DISPLAY, DISPLAY_ROW_WAKE_FOR_NAV, w);
                     let _ = mzd.send_cmd(HalCommand::SetScreenOffTimeout {
                         seconds: storage.settings().screen_off_timeout_secs,
                         wake_for_nav: Some(w),
@@ -1048,13 +1302,21 @@ pub fn run_cmu_supervisor() {
                     storage
                         .settings_mut()
                         .set_commander_mapping(home, favorites);
+                    engine.set_setting_cycle_silent(
+                        CAT_CARPLAY,
+                        CARPLAY_ROW_COMMANDER_HOME,
+                        storage.settings().commander_home_cycle_idx(),
+                    );
                     let mut cfg = subsys.buttons.config();
                     cfg.home_mapping = home;
                     cfg.favorites_mapping = favorites;
                     subsys.buttons.set_config(cfg);
                 }
                 UiEvent::SetTimezone(tz) => {
+                    let idx = TimezoneChoice::from_iana(&tz) as usize;
                     storage.settings_mut().timezone = tz;
+                    engine.set_setting_cycle_silent(CAT_DISPLAY, DISPLAY_ROW_TIMEZONE, idx);
+                    last_1hz_sec = u64::MAX;
                 }
                 UiEvent::SaveFmPreset {
                     slot,
@@ -1068,6 +1330,18 @@ pub fn run_cmu_supervisor() {
                 }
                 UiEvent::SetBtPairing(on) => {
                     if on {
+                        if carplay_live {
+                            teardown_local_carplay_video(
+                                &mut backend,
+                                video_ipc.as_ref(),
+                                &mut shm_has_frame,
+                                &mut last_proj_seq,
+                                &mut last_carplay_edge_luma,
+                                &mut last_cp_video_ready,
+                                &mut engine,
+                                elapsed_s,
+                            );
+                        }
                         subsys.on_disconnect_carplay_session(
                             None,
                             false,
@@ -1082,6 +1356,18 @@ pub fn run_cmu_supervisor() {
                     }
                 }
                 UiEvent::ClearPairings => {
+                    if carplay_live {
+                        teardown_local_carplay_video(
+                            &mut backend,
+                            video_ipc.as_ref(),
+                            &mut shm_has_frame,
+                            &mut last_proj_seq,
+                            &mut last_carplay_edge_luma,
+                            &mut last_cp_video_ready,
+                            &mut engine,
+                            elapsed_s,
+                        );
+                    }
                     subsys.on_disconnect_carplay_session(
                         None,
                         true,
@@ -1199,20 +1485,17 @@ pub fn run_cmu_supervisor() {
                     level,
                     muted,
                 } => {
-                    let _ = mzd.send_cmd(HalCommand::SetVolume {
-                        level: kodo_vol_to_mzd(level, last_max_vol),
-                        stream: Some(kodo_stream_to_mzd(stream)),
-                    });
-                    let _ = mzd.send_cmd(HalCommand::SetMute { muted });
+                    let (vol_cmd, mute_cmd) =
+                        volume_action_to_hal_cmds(stream, level, muted, last_max_vol);
+                    let _ = mzd.send_cmd(vol_cmd);
+                    if let Some(mc) = mute_cmd {
+                        let _ = mzd.send_cmd(mc);
+                    }
                 }
-                KodoAction::SetDayMode(day) => {
-                    let mode = if day {
-                        NightModePolicy::Day
-                    } else {
-                        NightModePolicy::Night
-                    };
-                    storage.settings_mut().night_mode = if day { "day" } else { "night" }.into();
-                    let _ = mzd.send_cmd(HalCommand::SetNightMode { mode });
+                KodoAction::SetDayMode(_) => {
+                    // Authoritative policy persistence & `HalCommand::SetNightMode` are owned by
+                    // `SettingChanged(DisplayIllumination)`; never clobber `"auto"` on effective
+                    // day/night transitions (headlights or `Night -> Auto` during daytime).
                 }
                 KodoAction::SetNightTrim(step) => {
                     storage.settings_mut().night_trim_step = step;
@@ -1223,16 +1506,33 @@ pub fn run_cmu_supervisor() {
                     row_idx,
                     value,
                 } => {
-                    if engine.category_index(SettingCategoryId::Display) == Some(cat_idx) {
-                        if row_idx == DISPLAY_ROW_TIME_FORMAT {
-                            storage.settings_mut().time_format_24h = value != 0;
-                        } else if row_idx == DISPLAY_ROW_TIMEZONE {
-                            storage.settings_mut().timezone =
-                                TimezoneChoice::from_index(value).to_iana().into();
-                        }
+                    let (hal_cmd, force_clock) = apply_canonical_setting_change(
+                        cat_idx,
+                        row_idx,
+                        value,
+                        &mut storage,
+                        &mut subsys,
+                    );
+                    if let Some(cmd) = hal_cmd {
+                        let _ = mzd.send_cmd(cmd);
+                    }
+                    if force_clock {
+                        last_1hz_sec = u64::MAX;
                     }
                 }
                 KodoAction::StartBtPairing => {
+                    if carplay_live {
+                        teardown_local_carplay_video(
+                            &mut backend,
+                            video_ipc.as_ref(),
+                            &mut shm_has_frame,
+                            &mut last_proj_seq,
+                            &mut last_carplay_edge_luma,
+                            &mut last_cp_video_ready,
+                            &mut engine,
+                            elapsed_s,
+                        );
+                    }
                     subsys.on_disconnect_carplay_session(
                         None,
                         false,
@@ -1256,6 +1556,18 @@ pub fn run_cmu_supervisor() {
                 KodoAction::DisconnectPairedDevice { index, name } => {
                     if let Some(dev) = bt_devices.get(index).filter(|d| d.name == name.as_str()) {
                         let addr = dev.address.clone();
+                        if carplay_live {
+                            teardown_local_carplay_video(
+                                &mut backend,
+                                video_ipc.as_ref(),
+                                &mut shm_has_frame,
+                                &mut last_proj_seq,
+                                &mut last_carplay_edge_luma,
+                                &mut last_cp_video_ready,
+                                &mut engine,
+                                elapsed_s,
+                            );
+                        }
                         subsys.on_disconnect_carplay_session(
                             Some(addr.clone()),
                             false,
@@ -1273,6 +1585,18 @@ pub fn run_cmu_supervisor() {
                 KodoAction::ForgetPairedDevice { index, name } => {
                     if let Some(dev) = bt_devices.get(index).filter(|d| d.name == name.as_str()) {
                         let addr = dev.address.clone();
+                        if carplay_live {
+                            teardown_local_carplay_video(
+                                &mut backend,
+                                video_ipc.as_ref(),
+                                &mut shm_has_frame,
+                                &mut last_proj_seq,
+                                &mut last_carplay_edge_luma,
+                                &mut last_cp_video_ready,
+                                &mut engine,
+                                elapsed_s,
+                            );
+                        }
                         subsys.on_disconnect_carplay_session(
                             Some(addr.clone()),
                             true,
@@ -1301,6 +1625,18 @@ pub fn run_cmu_supervisor() {
                     let _ = mzd.send_cmd_ack(HalCommand::RebootStock);
                 }
                 KodoAction::RequestClearPairings => {
+                    if carplay_live {
+                        teardown_local_carplay_video(
+                            &mut backend,
+                            video_ipc.as_ref(),
+                            &mut shm_has_frame,
+                            &mut last_proj_seq,
+                            &mut last_carplay_edge_luma,
+                            &mut last_cp_video_ready,
+                            &mut engine,
+                            elapsed_s,
+                        );
+                    }
                     subsys.on_disconnect_carplay_session(
                         None,
                         true,
@@ -1513,7 +1849,7 @@ pub fn run_cmu_supervisor() {
                 let _ = mzd.send_cmd(HalCommand::SyncGuestStorage);
             }
             if let Ok(mut st) = hw_status.try_lock() {
-                st.vpu_coda_ok = video_ipc.is_connected();
+                st.vpu_coda_ok = video_ipc.as_ref().is_some_and(VideoIpcServer::is_connected);
                 if mzd.is_connected() {
                     st.vip_acks = st.vip_acks.saturating_add(1);
                 }
@@ -1530,7 +1866,7 @@ pub fn run_cmu_supervisor() {
                 match host.render_and_swap_with_camera(
                     &engine,
                     rev_hw,
-                    Some(&video_ipc),
+                    video_ipc.as_ref(),
                     camera_ipc.as_ref(),
                     map_frame,
                 ) {
@@ -1613,5 +1949,222 @@ pub fn run_cmu_supervisor() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use greenlight_carplay::{ButtonRouterConfig, CommanderHomeMapping, FavoritesMapping};
+    use std::path::PathBuf;
+
+    fn tmp_storage(tag: &str) -> GuestStorage {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = PathBuf::from(format!("/tmp/gl-sup-{tag}-{}-{ns}", std::process::id()));
+        GuestStorage::open(dir, 1024 * 1024)
+    }
+
+    #[test]
+    fn p1_1_volume_set_only_mutes_music_and_boot_muted_never_flashes_hud() {
+        // (a) Adjusting Nav/Phone prompt volume must NOT emit HalCommand::SetMute!
+        let (v_nav, m_nav) = volume_action_to_hal_cmds(KodoAudioStream::Nav, 50, false, 63);
+        assert!(matches!(
+            v_nav,
+            HalCommand::SetVolume {
+                stream: Some(MzdAudioStream::Nav),
+                ..
+            }
+        ));
+        assert!(m_nav.is_none(), "Nav volume must never emit SetMute");
+
+        let (v_phone, m_phone) = volume_action_to_hal_cmds(KodoAudioStream::Phone, 40, false, 63);
+        assert!(matches!(
+            v_phone,
+            HalCommand::SetVolume {
+                stream: Some(MzdAudioStream::Call),
+                ..
+            }
+        ));
+        assert!(m_phone.is_none(), "Phone volume must never emit SetMute");
+
+        let (_, m_music) = volume_action_to_hal_cmds(KodoAudioStream::Music, 40, true, 63);
+        assert_eq!(m_music, Some(HalCommand::SetMute { muted: true }));
+
+        // (b) Booted muted: Frame 1 MUST NOT flash Volume HUD (`g1_zero_boot_vol_hud`).
+        let init_muted = StateSnapshot {
+            seq: 1,
+            volume: 18,
+            flags: MzdFlags::MUTED,
+            ..Default::default()
+        };
+        let mut tracker = VolumeHydrationTracker::from_initial(&init_muted);
+        assert_eq!(tracker.on_snapshot(&init_muted), None);
+
+        // Unmuting after boot MUST show Volume HUD.
+        let unmuted = StateSnapshot {
+            flags: 0,
+            ..init_muted
+        };
+        assert_eq!(tracker.on_snapshot(&unmuted), Some(true));
+
+        // Booted at volume 0 (unmuted, hydrated): stepping 0 -> 1 MUST show Volume HUD!
+        let init_zero = StateSnapshot {
+            seq: 1,
+            volume: 0,
+            ..Default::default()
+        };
+        let mut z_tracker = VolumeHydrationTracker::from_initial(&init_zero);
+        assert_eq!(z_tracker.on_snapshot(&init_zero), None);
+        let step_one = StateSnapshot {
+            volume: 1,
+            ..init_zero
+        };
+        assert_eq!(
+            z_tracker.on_snapshot(&step_one),
+            Some(true),
+            "0 -> 1 volume turn must show Volume HUD"
+        );
+
+        // Unhydrated boot (`seq == 0` before mzdd connects): first real SHM update hydrates silently
+        // without flashing HUD; subsequent user turn shows HUD!
+        let cold = StateSnapshot::default();
+        let mut cold_tracker = VolumeHydrationTracker::from_initial(&cold);
+        let first_real = StateSnapshot {
+            seq: 2,
+            volume: 24,
+            ..Default::default()
+        };
+        assert_eq!(cold_tracker.on_snapshot(&first_real), Some(false));
+        let next_turn = StateSnapshot {
+            volume: 25,
+            ..first_real
+        };
+        assert_eq!(cold_tracker.on_snapshot(&next_turn), Some(true));
+    }
+
+    #[test]
+    fn p1_2_canonical_settings_dispatch_persist_and_never_clobber_auto_illumination() {
+        let mut storage = tmp_storage("p12");
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        let mut engine = KodoEngine::new_live();
+
+        // Illumination: Night (1) -> Auto (0) persists "auto" and emits NightModePolicy::Auto.
+        let (cmd_n, _) = apply_canonical_setting_change(
+            CAT_DISPLAY,
+            DISPLAY_ROW_ILLUMINATION,
+            1,
+            &mut storage,
+            &mut subsys,
+        );
+        assert_eq!(
+            cmd_n,
+            Some(HalCommand::SetNightMode {
+                mode: NightModePolicy::Night
+            })
+        );
+        assert_eq!(storage.settings().night_mode, "night");
+
+        let (cmd_a, _) = apply_canonical_setting_change(
+            CAT_DISPLAY,
+            DISPLAY_ROW_ILLUMINATION,
+            0,
+            &mut storage,
+            &mut subsys,
+        );
+        assert_eq!(
+            cmd_a,
+            Some(HalCommand::SetNightMode {
+                mode: NightModePolicy::Auto
+            })
+        );
+        assert_eq!(storage.settings().night_mode, "auto");
+
+        // Auto Screen-Off (index 3 -> 60s) & Wake For Nav (0 -> false)
+        let (cmd_so, _) = apply_canonical_setting_change(
+            CAT_DISPLAY,
+            DISPLAY_ROW_AUTO_SCREEN_OFF,
+            3,
+            &mut storage,
+            &mut subsys,
+        );
+        assert_eq!(
+            cmd_so,
+            Some(HalCommand::SetScreenOffTimeout {
+                seconds: 60,
+                wake_for_nav: Some(true),
+            })
+        );
+        assert_eq!(storage.settings().screen_off_timeout_secs, 60);
+
+        let (cmd_wn, _) = apply_canonical_setting_change(
+            CAT_DISPLAY,
+            DISPLAY_ROW_WAKE_FOR_NAV,
+            0,
+            &mut storage,
+            &mut subsys,
+        );
+        assert_eq!(
+            cmd_wn,
+            Some(HalCommand::SetScreenOffTimeout {
+                seconds: 60,
+                wake_for_nav: Some(false),
+            })
+        );
+        assert!(!storage.settings().wake_for_nav);
+
+        // Audio Breath toggle persisted
+        let (cmd_ab, _) = apply_canonical_setting_change(
+            CAT_DISPLAY,
+            DISPLAY_ROW_AUDIO_BREATH,
+            0,
+            &mut storage,
+            &mut subsys,
+        );
+        assert!(cmd_ab.is_none());
+        assert!(!storage.settings().audio_breath);
+
+        // Timezone forces immediate clock refresh
+        let (cmd_tz, force_clk) = apply_canonical_setting_change(
+            CAT_DISPLAY,
+            DISPLAY_ROW_TIMEZONE,
+            3,
+            &mut storage,
+            &mut subsys,
+        );
+        assert!(cmd_tz.is_none());
+        assert!(force_clk);
+        assert_eq!(storage.settings().timezone, "America/Los_Angeles");
+
+        // Commander Home cycle (2 = Short Home) updates ButtonRouter live & persists
+        let (cmd_ch, _) = apply_canonical_setting_change(
+            CAT_CARPLAY,
+            CARPLAY_ROW_COMMANDER_HOME,
+            2,
+            &mut storage,
+            &mut subsys,
+        );
+        assert!(cmd_ch.is_none());
+        assert_eq!(
+            subsys.buttons.config().home_mapping,
+            CommanderHomeMapping::ShortExitsToGreenlight
+        );
+        assert_eq!(
+            subsys.buttons.config().favorites_mapping,
+            FavoritesMapping::NativeFavorites
+        );
+        assert_eq!(storage.settings().commander_home, "short");
+
+        // Startup hydration cleanly restores all canonical rows back into KodoEngine & ButtonRouter
+        let mut fresh_subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        hydrate_kodo_and_subsys_from_settings(storage.settings(), &mut engine, &mut fresh_subsys);
+        assert_eq!(
+            fresh_subsys.buttons.config().home_mapping,
+            CommanderHomeMapping::ShortExitsToGreenlight
+        );
+
+        let _ = std::fs::remove_dir_all(storage.dir());
     }
 }

@@ -1004,7 +1004,8 @@ mod linux_daemon {
         let mut ring: VecDeque<(u64, Arc<[u8]>)> = VecDeque::with_capacity(MAX_RING_EVENTS);
         let mut rx_buf = [0u8; 8192];
         let mut last_sync = Instant::now();
-        let mut last_auto_incident = Instant::now() - Duration::from_secs(AUTO_COOLDOWN_SECS);
+        // Option<Instant> avoids `Instant::now() - Duration` panic on cold boot (< 60 s uptime).
+        let mut last_auto_incident: Option<Instant> = None;
         let mut pending_inc: Option<PendingIncident> = None;
         let mut incident_seq = 0u32;
         let mut consecutive_write_errs = 0u32;
@@ -1013,7 +1014,7 @@ mod linux_daemon {
                            ring: &mut VecDeque<(u64, Arc<[u8]>)>,
                            session: &mut ActiveSession,
                            pending_inc: &mut Option<PendingIncident>,
-                           last_auto_incident: &mut Instant,
+                           last_auto_incident: &mut Option<Instant>,
                            incident_seq: &mut u32,
                            consecutive_write_errs: &mut u32| {
             if let (Some(u), Some(target)) = (udp_mirror.as_ref(), udp_target.as_deref()) {
@@ -1036,10 +1037,11 @@ mod linux_daemon {
             {
                 let can_start = pending_inc.is_none()
                     && (bypass
-                        || last_auto_incident.elapsed() >= Duration::from_secs(AUTO_COOLDOWN_SECS));
+                        || last_auto_incident
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(AUTO_COOLDOWN_SECS)));
                 if can_start {
                     if !bypass {
-                        *last_auto_incident = Instant::now();
+                        *last_auto_incident = Some(Instant::now());
                     }
                     *incident_seq += 1;
                     let id = format!(
