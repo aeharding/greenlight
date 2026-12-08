@@ -183,11 +183,12 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                     .modes
                     .take_resource(ResourceKind::Screen, Entity::Controller);
                 self.apply_mode_effects(&eff, now_ms, engine, now_s);
+                self.carplay_initial_focus_done = true;
             }
         } else {
             self.remote_screen_borrow_owner = None;
             self.remote_audio_borrow_owner = None;
-            self.last_remote_screen_owner = None;
+            self.carplay_initial_focus_done = false;
             self.carplay_focus_grace_until_ms = None;
             self.video_drop_since_ms = None;
             self.swallowing_wake_key = None;
@@ -220,17 +221,17 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             Entity::Accessory
         };
         if self.modes.screen_permanent_owner() != target {
+            self.carplay_initial_focus_done = true;
             if target == Entity::Controller {
                 self.arm_carplay_focus_grace(now_ms);
             } else {
                 self.carplay_focus_grace_until_ms = None;
             }
             let effects = self.modes.take_resource(ResourceKind::Screen, target);
-            // Only forward SendModeChange — local screen is already on `screen`
+            // Drive #9 hot-screen: strips Screen Take so AirPlay Screen TCP stays live & hot!
             self.forward_mode_changes(effects);
             if target == Entity::Controller {
-                // On real iOS CarPlay, Untake alone does not reclaim MainScreen — pair with RequestUi!
-                self.push_continuity(ContinuityCommand::RequestUi { url: String::new() });
+                // Keep iOS on its active app (e.g. Maps/Spotify) — send RequestKeyframe only!
                 self.push_continuity(ContinuityCommand::RequestKeyframe);
             }
             let _ = (engine, now_s);
@@ -263,7 +264,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         now_s: f64,
     ) {
         self.continuity_hid_peer = false;
-        self.last_remote_screen_owner = None;
+        self.carplay_initial_focus_done = false;
         self.carplay_focus_grace_until_ms = None;
         if self.continuity_session_active {
             self.continuity_session_active = false;
@@ -402,8 +403,6 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             return;
         }
 
-        let prev_remote_screen = self.last_remote_screen_owner;
-        self.last_remote_screen_owner = Some(snap.screen_permanent_owner);
         if snap.screen_permanent_owner == Entity::Controller {
             // Remote iPhone confirmed CarPlay screen ownership — clear focus grace immediately so
             // a Mazda OEM Return Icon tap exits cleanly even moments later!
@@ -413,20 +412,33 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         let mut req = ModeChangeRequest::default();
         if snap.screen_permanent_owner != self.modes.screen_permanent_owner() {
             let allow_remote_screen_take = match snap.screen_permanent_owner {
-                Entity::Controller => true,
+                Entity::Controller => {
+                    // Drive #9 hot-screen (`GL_OEM_RETURN_TAKE_SCREEN=0`): iOS keeps permanent
+                    // `Controller` Screen ownership while the driver views Greenlight Home/Settings/FM.
+                    // Auto-focus CarPlay from `ModesChanged(Controller)` at most ONCE per session;
+                    // ignore all subsequent repeated `Controller` snapshots (audio/TBT/Siri echoes)
+                    // so unrelated iOS updates never yank the driver off native screens!
+                    // (Phone calls & Siri still auto-focus via transient Screen borrows.)
+                    !self.carplay_initial_focus_done
+                }
                 Entity::Accessory => {
-                    // Only exit CarPlay -> Home on a genuine remote Controller -> Accessory edge
-                    // (or first-ever snapshot after grace expires) strictly outside the FocusCarPlay
-                    // grace window. Eliminates stale in-flight AccessoryHas echoes & 30 Hz oscillation!
+                    // Discrete Mazda OEM Return Icon tap (`GL_OEM_RETURN_TAKE_SCREEN=0` emits
+                    // `ModesChanged(Accessory)` on every tap without tearing down AirPlay Screen TCP):
+                    // switch CarPlay -> Greenlight Home whenever outside the post-focus grace window,
+                    // supporting repeat OEM Return taps #2/#3/#N even without an intervening
+                    // `ModesChanged(Controller)` snapshot!
                     let in_grace = self
                         .carplay_focus_grace_until_ms
                         .is_some_and(|until| now_ms < until);
-                    !in_grace && prev_remote_screen != Some(Entity::Accessory)
+                    !in_grace
                 }
             };
             if allow_remote_screen_take {
                 req.screen = Some(take_anytime(snap.screen_permanent_owner));
+                self.carplay_initial_focus_done = true;
             }
+        } else if snap.screen_permanent_owner == Entity::Controller {
+            self.carplay_initial_focus_done = true;
         }
         if snap.main_audio_permanent_owner != self.modes.main_audio_permanent_owner() {
             req.main_audio = Some(take_anytime(snap.main_audio_permanent_owner));
@@ -608,9 +620,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 }
                 ModeEffect::CancelNativeNavigation => {}
                 ModeEffect::SendModeChange(req) => {
-                    self.push_continuity(ContinuityCommand::ChangeModes {
-                        request: req.clone(),
-                    });
+                    self.push_continuity_mode_change(req.clone());
                 }
             }
         }

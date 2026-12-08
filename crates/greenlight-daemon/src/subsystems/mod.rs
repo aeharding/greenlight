@@ -40,10 +40,9 @@ pub use hw_adapters::linux_adapters;
 use crate::pairing::TimezoneChoice;
 use crate::persistence::PersistRuntime;
 use greenlight_carplay::{
-    encode_nmea_bundle, BenchLocationFeed, BorrowReason, ButtonRouter, ButtonRouterConfig,
-    CallTimerTracker, ContinuityCommand, Entity, ModeArbitrator, ModeChangeRequest, ModeEffect,
-    ModeTransferType, NightModeSync, NmeaSentenceMask, OemIconSet, ResourceConstraint, RouteAction,
-    MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB,
+    encode_nmea_bundle, BenchLocationFeed, ButtonRouter, ButtonRouterConfig, CallTimerTracker,
+    ContinuityCommand, Entity, ModeArbitrator, ModeChangeRequest, ModeEffect, NightModeSync,
+    NmeaSentenceMask, OemIconSet, RouteAction, MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB,
 };
 use greenlight_hal::{
     AudioStream as HalAudioStream, BacklightState, CarCommand, CarKey, DisplayCommand,
@@ -65,11 +64,11 @@ pub const BUTTON_DEBOUNCE_MS: u64 = 40;
 /// Non-blocking CarPlay HID `AC Home` pulse width (100 ms, Issue #23: wide enough so 40-50 ms
 /// wireless Wi-Fi RTT never squashes short physical Commander Home pulses on iOS backboardd).
 pub const AC_HOME_PULSE_MS: u64 = 100;
-/// Grace window (ms) after locally focusing CarPlay (`Untake` + `RequestUi`) during which stale
-/// in-flight `ModesChanged(screen=Accessory)` echoes are ignored until iOS confirms `Controller`.
-/// Prevents 30 Hz Take/Untake oscillation & post-Reverse focus deadlocks while keeping Mazda OEM
-/// Return Icon instant (grace clears immediately once `ModesChanged(Controller)` arrives).
-pub const CARPLAY_FOCUS_GRACE_MS: u64 = 1_500;
+/// Grace window (ms) after locally focusing CarPlay during which stale in-flight
+/// `ModesChanged(screen=Accessory)` echoes are ignored until iOS confirms `Controller` or the
+/// short window elapses. Blocks legacy Wi-Fi/IPC echoes (<=400 ms) while keeping repeat Mazda OEM
+/// Return Icon taps responsive under Drive #9 hot-screen (`GL_OEM_RETURN_TAKE_SCREEN=0`).
+pub const CARPLAY_FOCUS_GRACE_MS: u64 = 500;
 /// Maximum Favorites press duration treated as short toggle (long >= 1500 ms is FlightRecorder bookmark).
 pub const FAVORITES_SHORT_MAX_MS: u64 = 1_400;
 /// Upcoming maneuver distance threshold (m) for Issue #1 `wake_for_nav`.
@@ -77,6 +76,10 @@ pub const DEFAULT_NAV_WAKE_THRESHOLD_M: u32 = 500;
 /// Grace window (ms) before a legacy H.264/DMABUF video stream drop triggers CarPlay disconnect.
 /// Prevents ~100 ms CODA960 VPU SPS-reconfiguration blips (Issue #22) from bouncing CarPlay -> Home.
 pub const VIDEO_DISCONNECT_GRACE_MS: u64 = 750;
+/// Initial boot settle window (ms) after the first external TAU/Bose amplifier status frame
+/// (`0x019b`) during which unsolicited boot frames (e.g. TAU sending `vol=9 sw_mute=0` followed
+/// `+48 ms` later by persisted `vol=9 sw_mute=1`) sync Kodo silently with zero HUD popup.
+pub const EXTERNAL_AMP_BOOT_SETTLE_MS: u64 = 500;
 /// Bounded capacity for outbound Continuity IPC / HAL / VIP queues (prevents unbounded growth).
 const MAX_OUTBOX_LEN: usize = 64;
 
@@ -220,7 +223,12 @@ pub struct DaemonSubsystems<A: AudioHardware, B: BacklightSink> {
     pub(super) video_drop_since_ms: Option<u64>,
     pub(super) remote_screen_borrow_owner: Option<Entity>,
     pub(super) remote_audio_borrow_owner: Option<Entity>,
-    pub(super) last_remote_screen_owner: Option<Entity>,
+    /// True once initial post-connect CarPlay focus reconciliation has completed for the current
+    /// session. Under Drive #9 hot-screen (`GL_OEM_RETURN_TAKE_SCREEN=0`), iOS retains permanent
+    /// `Controller` Screen ownership while the driver views Greenlight Home/Settings/FM, so
+    /// subsequent unrelated `ModesChanged(screen=Controller)` updates (audio/TBT/Siri echoes)
+    /// MUST NOT yank the driver off native Greenlight screens!
+    pub(super) carplay_initial_focus_done: bool,
     pub(super) carplay_focus_grace_until_ms: Option<u64>,
     pub(super) bench_rds_sim: Option<BenchRdsSimulator>,
     pub(super) last_sim_rds_ms: u64,
@@ -228,15 +236,25 @@ pub struct DaemonSubsystems<A: AudioHardware, B: BacklightSink> {
     pub(super) location_mask: NmeaSentenceMask,
     pub(super) bench_gps_feed: Option<BenchLocationFeed>,
     pub(super) startup_vol_cap: Option<u8>,
-    /// Last external TAU/Bose amplifier volume snapshot `(stream, level, max, muted)`.
-    /// `None` until the unsolicited boot status arrives (hydrated silently with zero popup!).
-    pub(super) last_external_amp_vol: Option<(KodoAudioStream, u8, u8, bool)>,
-    /// True once `ModeArbitrator` actually borrowed `MainScreen` for live Reverse camera video
-    /// (deferred during ~1.2 s ADV7182 warmup so CarPlay stays live & crisp until CVBS locks).
+    /// Monotonic `now_ms` timestamp of the first external TAU/Bose amplifier frame (`0x019b`).
+    /// All status packets within [`EXTERNAL_AMP_BOOT_SETTLE_MS`] (500 ms) sync silently so
+    /// unsolicited boot status bursts (including persisted mute at +48 ms) never flash a popup.
+    pub(super) first_amp_rx_ms: Option<u64>,
+    /// Last authoritative external TAU/Bose [`HalAudioStream`] (`Media`/`Navigation`/`Voice`/`Telephony`).
+    /// Stream transitions (e.g. `TX 0x01b4` Media <-> Siri/Voice or `TX 0x0187` Nav echoes) sync
+    /// Kodo's baseline silently (`show_overlay = false`), while a real knob turn even 55 ms later
+    /// on the same stream opens the HUD immediately with zero timer blind spot.
+    pub(super) last_external_hal_stream: Option<HalAudioStream>,
+    /// Last known external TAU/Bose `Media` mute flag so an explicit `0x01aa` entertainment mute
+    /// toggle during Siri/Nav/Call still shows the Music mute HUD without clobbering
+    /// `last_external_hal_stream`.
+    pub(super) last_external_media_muted: Option<bool>,
+    /// Last external TAU/Bose amplifier volume snapshot `(stream, level, max, muted)` for
+    /// same-stream repeat deduplication.
+    pub(super) last_external_amp_vol: Option<(HalAudioStream, u8, u8, bool)>,
+    /// Always `false` under Drive #9 hot-screen (AirPlay `MainScreen` is never borrowed/torn down
+    /// on Reverse so R -> D returns to live hot CarPlay DMABUF in `< 16 ms`).
     pub(super) reverse_screen_borrowed: bool,
-    /// Deferred `ChangeModes(MainScreen Borrow Accessory)` request held until `CAMERA_SIGNAL: locked=true`
-    /// or the 1.5 s FMVSS 111 warmup fault timer expires (Drive #8 zero-black-gap Reverse entry).
-    pub(super) pending_reverse_borrow_req: Option<ModeChangeRequest>,
 
     continuity_outbox: VecDeque<ContinuityCommand>,
     hal_outbox: VecDeque<CarCommand>,
@@ -294,7 +312,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             video_drop_since_ms: None,
             remote_screen_borrow_owner: None,
             remote_audio_borrow_owner: None,
-            last_remote_screen_owner: None,
+            carplay_initial_focus_done: false,
             carplay_focus_grace_until_ms: None,
             bench_rds_sim: sim_rds.then(BenchRdsSimulator::new),
             last_sim_rds_ms: 0,
@@ -302,9 +320,11 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             location_mask: NmeaSentenceMask::iap2_standard(),
             bench_gps_feed,
             startup_vol_cap: None, // Wired for future Issue #27 schema extension
+            first_amp_rx_ms: None,
+            last_external_hal_stream: None,
+            last_external_media_muted: None,
             last_external_amp_vol: None,
             reverse_screen_borrowed: false,
-            pending_reverse_borrow_req: None,
             continuity_outbox: VecDeque::with_capacity(16),
             hal_outbox: VecDeque::with_capacity(16),
             vip_tx_outbox: VecDeque::with_capacity(8),
@@ -442,10 +462,25 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         }
     }
 
+    /// Forward non-Screen CarPlay mode domains (`mainAudio`, `turnByTurn`, `phoneCall`, `speech`)
+    /// to `greenlight-carplay-rx` while keeping AirPlay `MainScreen` permanently hot in the
+    /// background (Drive #9 hot-screen: NEVER send `screen: Take/Borrow/Unborrow` over the wire,
+    /// eliminating the 5.66 s AirPlay Screen TCP teardown + IDR reconnect on Home/Reverse!).
+    pub(super) fn push_continuity_mode_change(&mut self, mut req: ModeChangeRequest) {
+        req.screen = None;
+        if req.main_audio.is_some()
+            || req.turn_by_turn.is_some()
+            || req.phone_call.is_some()
+            || req.speech.is_some()
+        {
+            self.push_continuity(ContinuityCommand::ChangeModes { request: req });
+        }
+    }
+
     pub(super) fn forward_mode_changes(&mut self, effects: Vec<ModeEffect>) {
         for eff in effects {
             if let ModeEffect::SendModeChange(req) = eff {
-                self.push_continuity(ContinuityCommand::ChangeModes { request: req });
+                self.push_continuity_mode_change(req);
             }
         }
     }
@@ -520,53 +555,12 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             engine.handle_input(KodoInput::SetNightScrim(0.0), now_s);
         }
         engine.handle_input(KodoInput::ReverseChanged { engaged }, now_s);
+        // Drive #9 hot-screen: FMVSS 111 locks local ModeArbitrator & CarPlay HID at 0 ms, while
+        // `push_continuity_mode_change` strips `screen: Borrow/Unborrow` so AirPlay Screen TCP +
+        // CODA960 DMABUF stay live & hot in background for `< 16 ms` R -> CarPlay return!
+        self.reverse_screen_borrowed = false;
         let effects = self.modes.set_reverse_engaged(engaged);
-        if engaged {
-            self.reverse_screen_borrowed = false;
-            self.pending_reverse_borrow_req = None;
-            // Drive #8: Lock CarPlay HID & ModeArbitrator FMVSS 111 state at 0 ms, while deferring
-            // ONLY the wire `ChangeModes(MainScreen Borrow ReverseCamera)` until `CAMERA_SIGNAL: locked=true`
-            // (or >1.5 s fault) so iOS keeps streaming CarPlay cleanly during the ~1.2 s ADV7182 warmup!
-            let mut immediate_effects = Vec::with_capacity(effects.len());
-            for eff in effects {
-                if let ModeEffect::SendModeChange(ref req) = eff
-                    && req.screen.is_some_and(|s| {
-                        s.transfer == ModeTransferType::Borrow
-                            && s.reason == Some(BorrowReason::ReverseCamera)
-                    })
-                {
-                    self.pending_reverse_borrow_req = Some(req.clone());
-                } else {
-                    immediate_effects.push(eff);
-                }
-            }
-            self.apply_mode_effects(&immediate_effects, now_ms, engine, now_s);
-        } else {
-            self.pending_reverse_borrow_req = None;
-            let was_borrowed = self.reverse_screen_borrowed;
-            self.reverse_screen_borrowed = false;
-            if was_borrowed {
-                self.apply_mode_effects(&effects, now_ms, engine, now_s);
-            } else {
-                // Shifted R -> D before CVBS ever locked (never sent Borrow to iOS): suppress the
-                // matching Unborrow so iOS never sees an orphan Unborrow, while keeping all local
-                // focus restoration & pending permanent Take syncs intact!
-                let filtered: Vec<ModeEffect> = effects
-                    .into_iter()
-                    .filter(|eff| {
-                        !matches!(
-                            eff,
-                            ModeEffect::SendModeChange(req)
-                                if req.screen.is_some_and(|s| {
-                                    s.transfer == ModeTransferType::Unborrow
-                                        && s.reason == Some(BorrowReason::ReverseCamera)
-                                })
-                        )
-                    })
-                    .collect();
-                self.apply_mode_effects(&filtered, now_ms, engine, now_s);
-            }
-        }
+        self.apply_mode_effects(&effects, now_ms, engine, now_s);
         if !engaged
             && self.modes.carplay_connected()
             && self.modes.screen_owner() == Entity::Controller
@@ -576,35 +570,10 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         }
     }
 
-    /// Flush the deferred CarPlay `ChangeModes(MainScreen Borrow Accessory)` once ADV7182 CVBS
-    /// locks (`locked == true`) or the 1.5 s FMVSS 111 warmup timeout trips (`signal_unavailable`).
-    pub fn on_reverse_camera_signal(&mut self, locked: bool, signal_unavailable: bool) {
-        if !self.modes.is_reverse_active()
-            || self.reverse_screen_borrowed
-            || (!locked && !signal_unavailable)
-        {
-            return;
-        }
-        let req = self.pending_reverse_borrow_req.take().or_else(|| {
-            self.modes.carplay_connected().then(|| ModeChangeRequest {
-                screen: Some(greenlight_carplay::modes::ResourceTransfer {
-                    transfer: ModeTransferType::Borrow,
-                    entity: Entity::Accessory,
-                    reason: Some(BorrowReason::ReverseCamera),
-                    take_constraint: Some(ResourceConstraint::Never),
-                    borrow_constraint: Some(ResourceConstraint::Never),
-                }),
-                ..Default::default()
-            })
-        });
-        if let Some(request) = req {
-            self.reverse_screen_borrowed = true;
-            self.push_continuity(ContinuityCommand::ChangeModes { request });
-            gl_log!(
-                "REVERSE_SCREEN_BORROW: sent (locked={locked} unavailable={signal_unavailable})"
-            );
-        }
-    }
+    /// Retained hook for supervisor camera-signal transitions. Under Drive #9 hot-screen,
+    /// AirPlay `MainScreen` is never borrowed/torn down during Reverse (zero wire `ChangeModes`),
+    /// so `on_reverse_camera_signal` is an intentional no-op.
+    pub fn on_reverse_camera_signal(&mut self, _locked: bool, _signal_unavailable: bool) {}
 
     /// Feed raw UART5 RS-485 `jciTds` bytes into `FmTunerController` and update Kodo live RDS!
     pub fn on_rs485_rds_bytes(&mut self, bytes: &[u8], engine: &mut KodoEngine) {
