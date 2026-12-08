@@ -169,6 +169,16 @@ static void test_ping_pong_slot_isolation_and_alternation(void) {
     assert(hdr->reserved[3] == 0u);
     assert(slot1[0] == 0xABCDu && slot1[pixels - 1u] == 0xABCDu);
 
+    /* Frame 4 -> VDIC 60p explicit fps_x10 publish (599 = 59.9 fps; zero falls back to 300) */
+    uint32_t next3 = cam_shm_next_slot(next2);
+    cam_shm_publish_slot_with_fps(shm, next3, w, h, /*fps_x10=*/599u, /*sig_state=*/2u, &seq);
+    assert(hdr->frame_seq == 4u);
+    assert(hdr->fps_x10 == 599u);
+    assert(hdr->reserved[3] == 1u);
+    cam_shm_publish_slot_with_fps(shm, next2, w, h, /*fps_x10=*/0u, /*sig_state=*/2u, &seq);
+    assert(hdr->frame_seq == 5u);
+    assert(hdr->fps_x10 == 300u);
+
     free(shm);
 }
 

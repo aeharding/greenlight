@@ -16,6 +16,7 @@ GL_BENCH_IP=""
 GL_BENCH_GW=""
 GL_WIFI_CHANNEL="6"
 GL_WIFI_AUTO_CHANNEL=0
+GL_CAM_VDIC=1
 
 GL_BOOT_DEV=""
 GL_BOOT_DISK=""
@@ -122,6 +123,7 @@ parse_cmdline() {
     GL_BENCH_GW=""
     GL_WIFI_CHANNEL="6"
     GL_WIFI_AUTO_CHANNEL=0
+    GL_CAM_VDIC=1
 
     [ -r "$cmdline_file" ] || return 0
     raw_cmd=$(cat "$cmdline_file" 2>/dev/null || true)
@@ -148,6 +150,12 @@ parse_cmdline() {
                 case "$val" in
                     1|6|11) GL_WIFI_CHANNEL="$val" ;;
                 esac
+                ;;
+            greenlight.cam_vdic=0|GL_CAM_VDIC=0)
+                GL_CAM_VDIC=0
+                ;;
+            greenlight.cam_vdic=1|GL_CAM_VDIC=1)
+                GL_CAM_VDIC=1
                 ;;
             greenlight.tz=*)
                 val="${tok#greenlight.tz=}"
@@ -1383,5 +1391,161 @@ UEOF
         rm -f "$gu_tmp" 2>/dev/null || true
         return 1
     }
+    return 0
+}
+
+# Verify that `media-ctl -p` topology has the i.MX6Q/D IPU2 VDIC direct 60p deinterlacer graph
+# cleanly enabled:
+#   ipu2_csi1:1 -> ipu2_vdic:0 [ENABLED] (and /dev/video7 IDMAC + direct weave bypass disabled)
+#   ipu2_vdic:0 (720x480 field:seq-bt) -> ipu2_vdic:2 (720x480 field:none) -> ipu2_ic_prp:0 [ENABLED]
+#   ipu2_ic_prpvf:0 (720x480 field:none)
+# Reads `media-ctl -p` output on stdin; returns 0 iff every invariant holds.
+verify_vdic_camera_topology() {
+    awk '
+        /^- entity [0-9]+:/ {
+            cur = ""
+            pad = -1
+            if ($0 ~ /: ipu2_csi1 \(/) cur = "csi1"
+            else if ($0 ~ /: ipu2_vdic \(/) cur = "vdic"
+            else if ($0 ~ /: ipu2_ic_prp \(/) cur = "prp"
+            else if ($0 ~ /: ipu2_ic_prpvf \(/) cur = "prpvf"
+            next
+        }
+        /^[[:space:]]*pad[0-9]+:/ {
+            p = $1
+            sub(/^pad/, "", p)
+            sub(/:.*/, "", p)
+            pad = p + 0
+            next
+        }
+        cur == "csi1" && pad == 1 && /-> "ipu2_vdic":0 \[ENABLED\]/ { csi_to_vdic = 1 }
+        cur == "csi1" && pad == 1 && /-> "ipu2_ic_prp":0 \[ENABLED\]/ { csi_to_prp = 1 }
+        cur == "csi1" && pad == 2 && /-> "ipu2_csi1 capture":0 \[ENABLED\]/ { csi_to_idmac = 1 }
+        cur == "vdic" && pad == 0 && /720x480/ && /field:seq-bt/ { vdic_in_ok = 1 }
+        cur == "vdic" && pad == 2 && /720x480/ && /field:none/ { vdic_out_ok = 1 }
+        cur == "vdic" && pad == 2 && /-> "ipu2_ic_prp":0 \[ENABLED\]/ { vdic_to_prp = 1 }
+        cur == "prp" && pad == 1 && /-> "ipu2_ic_prpenc":0 \[ENABLED\]/ { prp_to_prpenc = 1 }
+        cur == "prp" && pad == 2 && /-> "ipu2_ic_prpvf":0 \[ENABLED\]/ { prp_to_prpvf = 1 }
+        cur == "prpvf" && pad == 0 && /720x480/ && /field:none/ { prpvf_in_ok = 1 }
+        cur == "prpvf" && pad == 1 && /-> "ipu2_ic_prpvf capture":0 \[ENABLED\]/ { prpvf_to_cap = 1 }
+        END {
+            ok = (csi_to_vdic && !csi_to_prp && !csi_to_idmac \
+                  && vdic_in_ok && vdic_out_ok && vdic_to_prp \
+                  && !prp_to_prpenc && prp_to_prpvf \
+                  && prpvf_in_ok && prpvf_to_cap)
+            exit(ok ? 0 : 1)
+        }
+    '
+}
+
+# Atomically publish the active backup camera pipeline mode ("vdic_60p" or "weave_30i").
+write_camera_pipeline_mode() {
+    cm_file="${1:-/run/greenlight/camera-pipeline-mode}"
+    cm_val="$2"
+    [ -n "$cm_file" ] || return 0
+    [ ! -L "$cm_file" ] || return 0
+    cm_dir=$(dirname "$cm_file")
+    mkdir -p "$cm_dir" 2>/dev/null || return 0
+    cm_tmp="${cm_file}.tmp.$$"
+    rm -f "$cm_tmp" 2>/dev/null || true
+    if ( umask 022 && printf '%s\n' "$cm_val" > "$cm_tmp" ) 2>/dev/null; then
+        mv -f "$cm_tmp" "$cm_file" 2>/dev/null || rm -f "$cm_tmp" 2>/dev/null || true
+    else
+        rm -f "$cm_tmp" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# Configure the ADV7182 -> IPU2 CSI1 -> /dev/video6 backup camera media-controller pipeline (#68).
+# Primary path: direct hardware VDIC 60p deinterlacer (CSI_DATA_DEST_IC preserved -> zero roll,
+#   zero motion combing, zero CPU/GPU cost, 59.94 fps progressive field:none):
+#     adv7182/adv7180:0 -> ipu2_csi1_mux -> ipu2_csi1:1 -> ipu2_vdic:0 -> ipu2_vdic:2
+#       -> ipu2_ic_prp:0 -> ipu2_ic_prp:2 -> ipu2_ic_prpvf:0 -> ipu2_ic_prpvf:1 -> /dev/video6
+# Fail-safe fallback (automatic on GL_CAM_VDIC=0, absent ipu2_vdic, or ANY link/format/verify error):
+#   resets links (`media-ctl -r`) and wires the proven Drive #6..#9a weave 30i pipeline:
+#     adv7182/adv7180:0 -> ipu2_csi1_mux -> ipu2_csi1:1 -> ipu2_ic_prp:0 -> ipu2_ic_prpvf:0 -> /dev/video6
+# Always keeps /dev/video7 (`ipu2_csi1`:2 -> `ipu2_csi1 capture`:0) explicitly disabled!
+# Usage: configure_camera_media_pipeline [auto|vdic|weave] [media_ctl_bin] [mode_out_file]
+configure_camera_media_pipeline() {
+    cmp_req="${1:-auto}"
+    cmp_mctl="${2:-${GL_MEDIA_CTL_BIN:-/usr/bin/media-ctl}}"
+    cmp_mode_file="${3:-${GL_CAM_MODE_FILE:-/run/greenlight/camera-pipeline-mode}}"
+
+    [ -x "$cmp_mctl" ] || return 1
+
+    cmp_topo=$("$cmp_mctl" -p 2>/dev/null || true)
+    cmp_ent="adv7182 1-0020"
+    case "$cmp_topo" in
+        *"adv7182 1-0020"*) cmp_ent="adv7182 1-0020" ;;
+        *) cmp_ent="adv7180 1-0020" ;;
+    esac
+
+    cmp_has_vdic=0
+    case "$cmp_topo" in
+        *"ipu2_vdic"*) cmp_has_vdic=1 ;;
+    esac
+
+    cmp_try_vdic=1
+    cmp_fallback_reason="vdic_setup_failed"
+    if [ "$cmp_req" = "weave" ]; then
+        cmp_try_vdic=0
+        cmp_fallback_reason="requested_weave"
+    elif [ "$cmp_req" = "auto" ] && [ "${GL_CAM_VDIC:-1}" = "0" ]; then
+        cmp_try_vdic=0
+        cmp_fallback_reason="disabled_cmdline"
+    elif [ "$cmp_has_vdic" -ne 1 ]; then
+        cmp_try_vdic=0
+        cmp_fallback_reason="no_vdic_entity"
+    fi
+
+    if [ "$cmp_try_vdic" -eq 1 ]; then
+        if "$cmp_mctl" -r >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'${cmp_ent}':0->'ipu2_csi1_mux':1[1]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_csi1_mux':2->'ipu2_csi1':0[1]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_csi1':1->'ipu2_ic_prp':0[0]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_csi1':1->'ipu2_vdic':0[1]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_vdic':2->'ipu2_ic_prp':0[1]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_ic_prp':2->'ipu2_ic_prpvf':0[1]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -l "'ipu2_ic_prpvf':1->'ipu2_ic_prpvf capture':0[1]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'${cmp_ent}':0[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_csi1_mux':2[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_csi1':1[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_vdic':0[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_vdic':2[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_ic_prp':0[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" >/dev/null 2>&1 \
+            && "$cmp_mctl" -V "'ipu2_ic_prpvf':1[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" >/dev/null 2>&1; then
+            cmp_verify=$("$cmp_mctl" -p 2>/dev/null || true)
+            if printf '%s\n' "$cmp_verify" | verify_vdic_camera_topology; then
+                write_camera_pipeline_mode "$cmp_mode_file" "vdic_60p"
+                echo "CAMERA_PIPELINE_MODE: mode=vdic_60p field=none fps=59.94 sensor=${cmp_ent}"
+                return 0
+            fi
+            cmp_fallback_reason="vdic_verify_failed"
+        fi
+    fi
+
+    # Clean fail-safe fallback: reset links & wire proven zero-roll CSI1 -> IC_PRP -> IC_PRPVF (/dev/video6) weave 30i.
+    "$cmp_mctl" -r >/dev/null 2>&1 || true
+    "$cmp_mctl" -l "'${cmp_ent}':0->'ipu2_csi1_mux':1[1]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -l "'ipu2_csi1_mux':2->'ipu2_csi1':0[1]" >/dev/null 2>&1 || true
+    # Explicitly disable direct IDMAC/SMFC (/dev/video7) which rolls whenever NTSC active lines != 480 + VSC.
+    "$cmp_mctl" -l "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" >/dev/null 2>&1 || true
+    # Route unconditionally zero-roll CSI1 -> IC_PRP -> IC_PRPVF -> /dev/video6 (CSI_DATA_DEST=IC).
+    "$cmp_mctl" -l "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -l "'ipu2_ic_prp':2->'ipu2_ic_prpvf':0[1]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -l "'ipu2_ic_prpvf':1->'ipu2_ic_prpvf capture':0[1]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -V "'${cmp_ent}':0[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -V "'ipu2_csi1_mux':2[fmt:UYVY8_2X8/720x240 field:alternate]" >/dev/null 2>&1 || true
+    # Propagate exact NTSC-M 1001/30000 (33,367 us) frame interval onto ipu2_csi1:0 -> :1 -> IC_PRP -> IC_PRPVF.
+    "$cmp_mctl" -V "'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -V "'ipu2_csi1':1[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -V "'ipu2_ic_prp':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -V "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" >/dev/null 2>&1 || true
+    "$cmp_mctl" -V "'ipu2_ic_prpvf':1[fmt:AYUV8_1X32/720x480 field:seq-bt]" >/dev/null 2>&1 || true
+    write_camera_pipeline_mode "$cmp_mode_file" "weave_30i"
+    echo "CAMERA_PIPELINE_MODE: mode=weave_30i field=seq-bt fps=29.97 reason=${cmp_fallback_reason} sensor=${cmp_ent}"
     return 0
 }

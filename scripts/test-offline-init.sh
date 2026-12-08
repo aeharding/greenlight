@@ -1229,13 +1229,15 @@ else
     fail "Drive #4: imx6q-mazda-cmu.dts still declares adi,adv7180 instead of adi,adv7182"
 fi
 
-if grep -Fq 'adv7182 1-0020' "${INIT_DIR}/init" \
-    && grep -Fq 'adv7180 1-0020' "${INIT_DIR}/init" \
-    && grep -Fq "'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]" "${INIT_DIR}/init" \
-    && ! grep -Fq 'i2cset -y -f 1 0x20' "${INIT_DIR}/init"; then
-    pass "Drive #4/#5: /init auto-detects adv7182/adv7180 entity, sets ipu2_csi1:0 @1001/30000 NTSC-M nominal, & executes zero raw i2cset writes"
+if grep -Fq 'configure_camera_media_pipeline' "${INIT_DIR}/init" \
+    && grep -Fq 'adv7182 1-0020' "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq 'adv7180 1-0020' "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]" "${INIT_DIR}/lib-runtime.sh" \
+    && ! grep -Fq 'i2cset -y -f 1 0x20' "${INIT_DIR}/init" \
+    && ! grep -Fq 'i2cset -y -f 1 0x20' "${INIT_DIR}/lib-runtime.sh"; then
+    pass "Drive #4/#5: /init + lib-runtime.sh auto-detect adv7182/adv7180 entity, set ipu2_csi1:0 @1001/30000 NTSC-M nominal, & execute zero raw i2cset writes"
 else
-    fail "Drive #4/#5: /init missing adv7182 entity detect, @1001/30000 CSI nominal, or still runs raw i2cset"
+    fail "Drive #4/#5: /init + lib-runtime.sh missing adv7182 entity detect, @1001/30000 CSI nominal, or still runs raw i2cset"
 fi
 
 if grep -Fq '0x00981970' "$CAM_SRC" \
@@ -1386,19 +1388,22 @@ fi
 echo "[15/18] Drive #6 /dev/video6 unconditional zero-roll pipeline, CKO2 12MHz pin, Stock mic gain & audio/clock diag"
 
 if grep -Fq '[ -c /dev/video6 ]' "${INIT_DIR}/init" \
-    && grep -Fq "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" "${INIT_DIR}/init" \
-    && grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${INIT_DIR}/init" \
-    && grep -Fq "'ipu2_ic_prp':2->'ipu2_ic_prpvf':0[1]" "${INIT_DIR}/init" \
-    && grep -Fq "'ipu2_ic_prpvf':1->'ipu2_ic_prpvf capture':0[1]" "${INIT_DIR}/init" \
-    && grep -Fq "'ipu2_csi1':1[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" "${INIT_DIR}/init" \
-    && grep -Fq "'ipu2_ic_prp':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/init" \
-    && grep -Fq "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/init" \
-    && grep -Fq "'ipu2_ic_prpvf':1[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/init" \
+    && grep -Fq 'configure_camera_media_pipeline auto /usr/bin/media-ctl /run/greenlight/camera-pipeline-mode' "${INIT_DIR}/init" \
+    && grep -Fq "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_csi1':1->'ipu2_vdic':0[1]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_vdic':2->'ipu2_ic_prp':0[1]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_ic_prp':2->'ipu2_ic_prpvf':0[1]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_ic_prpvf':1->'ipu2_ic_prpvf capture':0[1]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_csi1':1[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_ic_prp':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_ic_prpvf':1[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/lib-runtime.sh" \
     && grep -Fq '/usr/bin/greenlight-v4l2-cam /dev/video6' "${INIT_DIR}/init" \
     && ! grep -Fq '/usr/bin/greenlight-v4l2-cam /dev/video7' "${INIT_DIR}/init"; then
-    pass "Drive #6: /init wires CSI1->IC_PRP->IC_PRPVF (/dev/video6, 720x480 seq-bt), explicitly disables /dev/video7 & launches greenlight-v4l2-cam /dev/video6"
+    pass "Drive #6/#68: /init wires /dev/video6 via configure_camera_media_pipeline (VDIC 60p + weave 30i fallback), explicitly disables /dev/video7 & launches greenlight-v4l2-cam /dev/video6"
 else
-    fail "Drive #6: /init missing /dev/video6 CSI1->IC_PRP->IC_PRPVF media-ctl pipeline, /dev/video7 disable, or /dev/video6 launch"
+    fail "Drive #6/#68: /init or lib-runtime.sh missing /dev/video6 VDIC/weave media-ctl pipeline, /dev/video7 disable, or /dev/video6 launch"
 fi
 
 if grep -Fq '#define DEFAULT_DEV "/dev/video6"' "$CAM_SRC" \
@@ -2082,6 +2087,255 @@ elif [ ! -e "${D8_RUN_FAIL}/live-usb-dev" ]; then
     pass "Drive #8: init_live_usb_persistence fails closed and never publishes live-usb-dev for rejected drives"
 else
     fail "Drive #8: init_live_usb_persistence leaked live-usb-dev after rejection"
+fi
+
+# ---------------------------------------------------------------------------
+# 21. Track 4 (#68): IPU2 VDIC 60p Hardware Deinterlacer & Fail-Safe Fallback
+# ---------------------------------------------------------------------------
+echo "[19/19] #68 IPU2 VDIC 60p hardware deinterlacer, topology verifier, fallback & C unit tests"
+
+VDIC_TMP="${TMP_ROOT}/vdic-60p"
+mkdir -p "$VDIC_TMP"
+
+# 21a: parse_cmdline GL_CAM_VDIC default=1 and A/B greenlight.cam_vdic=0 override
+printf 'console=ttymxc1,115200 quiet\n' > "${VDIC_TMP}/cmd-def"
+printf 'console=ttymxc1,115200 greenlight.cam_vdic=0 quiet\n' > "${VDIC_TMP}/cmd-off"
+printf 'console=ttymxc1,115200 greenlight.cam_vdic=0 greenlight.cam_vdic=1\n' > "${VDIC_TMP}/cmd-on"
+VDIC_DEF="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${VDIC_TMP}/cmd-def'; echo \"\$GL_CAM_VDIC\"")"
+VDIC_OFF="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${VDIC_TMP}/cmd-off'; echo \"\$GL_CAM_VDIC\"")"
+VDIC_ON="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${VDIC_TMP}/cmd-on'; echo \"\$GL_CAM_VDIC\"")"
+if [ "$VDIC_DEF" = "1" ] && [ "$VDIC_OFF" = "0" ] && [ "$VDIC_ON" = "1" ]; then
+    pass "#68: parse_cmdline defaults GL_CAM_VDIC=1 and honors greenlight.cam_vdic=0/1 A/B toggle"
+else
+    fail "#68: parse_cmdline GL_CAM_VDIC mismatch (def=${VDIC_DEF}, off=${VDIC_OFF}, on=${VDIC_ON})"
+fi
+
+# 21b: verify_vdic_camera_topology() against real Mazda3 CMU media-ctl -p format
+cat > "${VDIC_TMP}/topo-vdic-ok.txt" << 'EOF'
+- entity 71: ipu2_vdic (3 pads, 3 links)
+             type V4L2 subdev subtype Unknown flags 0
+             device node name /dev/v4l-subdev7
+	pad0: Sink
+		[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt colorspace:srgb xfer:srgb ycbcr:601 quantization:lim-range]
+		<- "ipu2_csi0":1 []
+		<- "ipu2_csi1":1 [ENABLED]
+	pad1: Sink
+		[fmt:UYVY8_2X8/640x480@1/30 field:none colorspace:srgb xfer:srgb ycbcr:601 quantization:lim-range]
+	pad2: Source
+		[fmt:AYUV8_1X32/720x480@1001/60000 field:none colorspace:srgb xfer:srgb ycbcr:601 quantization:lim-range]
+		-> "ipu2_ic_prp":0 [ENABLED]
+
+- entity 75: ipu2_ic_prp (3 pads, 5 links)
+             type V4L2 subdev subtype Unknown flags 0
+             device node name /dev/v4l-subdev8
+	pad0: Sink
+		[fmt:AYUV8_1X32/720x480@1001/60000 field:none colorspace:srgb xfer:srgb ycbcr:601 quantization:lim-range]
+		<- "ipu2_vdic":2 [ENABLED]
+		<- "ipu2_csi1":1 []
+	pad1: Source
+		[fmt:AYUV8_1X32/720x480@1001/60000 field:none]
+		-> "ipu2_ic_prpenc":0 []
+	pad2: Source
+		[fmt:AYUV8_1X32/720x480@1001/60000 field:none]
+		-> "ipu2_ic_prpvf":0 [ENABLED]
+
+- entity 88: ipu2_ic_prpvf (2 pads, 2 links)
+             type V4L2 subdev subtype Unknown flags 0
+             device node name /dev/v4l-subdev10
+	pad0: Sink
+		[fmt:AYUV8_1X32/720x480@1001/60000 field:none colorspace:srgb xfer:srgb ycbcr:601 quantization:lim-range]
+		<- "ipu2_ic_prp":2 [ENABLED]
+	pad1: Source
+		[fmt:AYUV8_1X32/720x480@1001/60000 field:none colorspace:srgb xfer:srgb ycbcr:601 quantization:lim-range]
+		-> "ipu2_ic_prpvf capture":0 [ENABLED]
+
+- entity 107: ipu2_csi1 (3 pads, 4 links)
+              type V4L2 subdev subtype Unknown flags 0
+              device node name /dev/v4l-subdev11
+	pad0: Sink
+		[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]
+		<- "ipu2_csi1_mux":2 [ENABLED]
+	pad1: Source
+		[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]
+		-> "ipu2_ic_prp":0 []
+		-> "ipu2_vdic":0 [ENABLED]
+	pad2: Source
+		[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]
+		-> "ipu2_csi1 capture":0 []
+
+- entity 133: adv7180 1-0020 (1 pad, 1 link)
+              type V4L2 subdev subtype Decoder flags 0
+              device node name /dev/v4l-subdev14
+	pad0: Source
+		[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate colorspace:smpte170m]
+		-> "ipu2_csi1_mux":1 [ENABLED]
+EOF
+
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; verify_vdic_camera_topology" < "${VDIC_TMP}/topo-vdic-ok.txt"; then
+    pass "#68: verify_vdic_camera_topology accepts valid Mazda3 IPU2 VDIC 60p graph"
+else
+    fail "#68: verify_vdic_camera_topology rejected valid VDIC 60p graph"
+fi
+
+# Negative topology mutations: /dev/video7 enabled, prpvf:0 still seq-bt, or prpenc enabled
+sed 's/-> "ipu2_csi1 capture":0 \[\]/-> "ipu2_csi1 capture":0 [ENABLED]/' "${VDIC_TMP}/topo-vdic-ok.txt" > "${VDIC_TMP}/topo-bad-vid7.txt"
+sed 's/-> "ipu2_ic_prpenc":0 \[\]/-> "ipu2_ic_prpenc":0 [ENABLED]/' "${VDIC_TMP}/topo-vdic-ok.txt" > "${VDIC_TMP}/topo-bad-prpenc.txt"
+awk '
+    /entity 88: ipu2_ic_prpvf/ { in_vf = 1 }
+    /entity 107:/ { in_vf = 0 }
+    in_vf { gsub(/field:none/, "field:seq-bt") }
+    { print }
+' "${VDIC_TMP}/topo-vdic-ok.txt" > "${VDIC_TMP}/topo-bad-field.txt"
+
+if ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; verify_vdic_camera_topology" < "${VDIC_TMP}/topo-bad-vid7.txt" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; verify_vdic_camera_topology" < "${VDIC_TMP}/topo-bad-prpenc.txt" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; verify_vdic_camera_topology" < "${VDIC_TMP}/topo-bad-field.txt"; then
+    pass "#68: verify_vdic_camera_topology rejects /dev/video7 active, VDIC->PRPENC, and non-progressive prpvf:0"
+else
+    fail "#68: verify_vdic_camera_topology failed to reject invalid VDIC topology mutation"
+fi
+
+# 21c: configure_camera_media_pipeline() full mock behavioral suite (happy VDIC, link err fallback,
+#      verify err fallback, absent VDIC entity fallback, and GL_CAM_VDIC=0 / weave A/B mode)
+cat > "${VDIC_TMP}/mock-media-ctl.sh" << 'EOF'
+#!/bin/sh
+echo "CALL: $*" >> "${MOCK_MCTL_LOG}"
+case "$1" in
+    -p)
+        if [ "${MOCK_MCTL_HAS_VDIC:-1}" = "0" ]; then
+            echo "- entity 133: adv7180 1-0020 (1 pad, 1 link)"
+            exit 0
+        fi
+        if [ "${MOCK_MCTL_BAD_VERIFY:-0}" = "1" ] && grep -Fq "ipu2_vdic" "${MOCK_MCTL_LOG}" 2>/dev/null; then
+            cat "${MOCK_MCTL_BAD_TOPO}"
+            exit 0
+        fi
+        cat "${MOCK_MCTL_OK_TOPO}"
+        exit 0
+        ;;
+    -l|-V)
+        if [ "${MOCK_MCTL_FAIL_VDIC:-0}" = "1" ]; then
+            case "$2" in
+                *ipu2_vdic*) exit 1 ;;
+            esac
+        fi
+        exit 0
+        ;;
+    -r)
+        exit 0
+        ;;
+esac
+exit 0
+EOF
+chmod +x "${VDIC_TMP}/mock-media-ctl.sh"
+
+# Scenario 1: Happy VDIC 60p path
+: > "${VDIC_TMP}/calls-ok.log"
+rm -f "${VDIC_TMP}/mode-ok"
+V_OUT1="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-ok.log" MOCK_MCTL_OK_TOPO="${VDIC_TMP}/topo-vdic-ok.txt" \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-ok'")"
+if [ "$(cat "${VDIC_TMP}/mode-ok" 2>/dev/null)" = "vdic_60p" ] \
+    && printf '%s\n' "$V_OUT1" | grep -Fq 'CAMERA_PIPELINE_MODE: mode=vdic_60p field=none fps=59.94' \
+    && grep -Fq "'ipu2_csi1':1->'ipu2_vdic':0[1]" "${VDIC_TMP}/calls-ok.log" \
+    && grep -Fq "'ipu2_vdic':2->'ipu2_ic_prp':0[1]" "${VDIC_TMP}/calls-ok.log" \
+    && grep -Fq "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" "${VDIC_TMP}/calls-ok.log" \
+    && grep -Fq "'ipu2_vdic':0[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" "${VDIC_TMP}/calls-ok.log" \
+    && grep -Fq "'ipu2_vdic':2[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" "${VDIC_TMP}/calls-ok.log" \
+    && grep -Fq "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" "${VDIC_TMP}/calls-ok.log" \
+    && ! grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${VDIC_TMP}/calls-ok.log"; then
+    pass "#68: configure_camera_media_pipeline wires VDIC 60p primary path & records vdic_60p"
+else
+    fail "#68: configure_camera_media_pipeline VDIC 60p primary mismatch (out=${V_OUT1})"
+fi
+
+# Scenario 2: Automatic fail-safe fallback when VDIC link/format fails
+: > "${VDIC_TMP}/calls-fail.log"
+rm -f "${VDIC_TMP}/mode-fail"
+V_OUT2="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-fail.log" MOCK_MCTL_OK_TOPO="${VDIC_TMP}/topo-vdic-ok.txt" MOCK_MCTL_FAIL_VDIC=1 \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-fail'")"
+R_COUNT2="$(grep -c '^CALL: -r$' "${VDIC_TMP}/calls-fail.log" 2>/dev/null || echo 0)"
+if [ "$(cat "${VDIC_TMP}/mode-fail" 2>/dev/null)" = "weave_30i" ] \
+    && [ "$R_COUNT2" -eq 2 ] \
+    && printf '%s\n' "$V_OUT2" | grep -Fq 'CAMERA_PIPELINE_MODE: mode=weave_30i field=seq-bt fps=29.97 reason=vdic_setup_failed' \
+    && grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${VDIC_TMP}/calls-fail.log" \
+    && grep -Fq "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${VDIC_TMP}/calls-fail.log"; then
+    pass "#68: configure_camera_media_pipeline auto-resets (-r) & falls back to weave_30i on VDIC error"
+else
+    fail "#68: configure_camera_media_pipeline VDIC error fallback failed (r_count=${R_COUNT2}, out=${V_OUT2})"
+fi
+
+# Scenario 3: Automatic fallback when post-verify detects mismatched topology
+: > "${VDIC_TMP}/calls-vfail.log"
+rm -f "${VDIC_TMP}/mode-vfail"
+V_OUT3="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-vfail.log" MOCK_MCTL_OK_TOPO="${VDIC_TMP}/topo-vdic-ok.txt" \
+    MOCK_MCTL_BAD_VERIFY=1 MOCK_MCTL_BAD_TOPO="${VDIC_TMP}/topo-bad-field.txt" \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-vfail'")"
+if [ "$(cat "${VDIC_TMP}/mode-vfail" 2>/dev/null)" = "weave_30i" ] \
+    && printf '%s\n' "$V_OUT3" | grep -Fq 'reason=vdic_verify_failed' \
+    && grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${VDIC_TMP}/calls-vfail.log"; then
+    pass "#68: configure_camera_media_pipeline falls back to weave_30i on topology post-verify failure"
+else
+    fail "#68: configure_camera_media_pipeline verify fallback failed (out=${V_OUT3})"
+fi
+
+# Scenario 4: Absent ipu2_vdic entity -> clean weave_30i fallback without touching VDIC
+: > "${VDIC_TMP}/calls-novdic.log"
+rm -f "${VDIC_TMP}/mode-novdic"
+V_OUT4="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-novdic.log" MOCK_MCTL_HAS_VDIC=0 \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-novdic'")"
+if [ "$(cat "${VDIC_TMP}/mode-novdic" 2>/dev/null)" = "weave_30i" ] \
+    && printf '%s\n' "$V_OUT4" | grep -Fq 'reason=no_vdic_entity' \
+    && ! grep -Fq "ipu2_vdic" "${VDIC_TMP}/calls-novdic.log"; then
+    pass "#68: configure_camera_media_pipeline falls back cleanly when ipu2_vdic entity is absent"
+else
+    fail "#68: configure_camera_media_pipeline absent-VDIC fallback failed (out=${V_OUT4})"
+fi
+
+# Scenario 5: Explicit cmdline A/B toggle (GL_CAM_VDIC=0) and runtime fallback (`weave`)
+: > "${VDIC_TMP}/calls-ab.log"
+rm -f "${VDIC_TMP}/mode-ab"
+V_OUT5="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-ab.log" MOCK_MCTL_OK_TOPO="${VDIC_TMP}/topo-vdic-ok.txt" \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; GL_CAM_VDIC=0; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-ab'")"
+if [ "$(cat "${VDIC_TMP}/mode-ab" 2>/dev/null)" = "weave_30i" ] \
+    && printf '%s\n' "$V_OUT5" | grep -Fq 'reason=disabled_cmdline' \
+    && ! grep -Fq "ipu2_vdic" "${VDIC_TMP}/calls-ab.log"; then
+    pass "#68: GL_CAM_VDIC=0 cleanly bypasses VDIC and wires weave_30i for bench A/B comparison"
+else
+    fail "#68: GL_CAM_VDIC=0 A/B toggle failed (out=${V_OUT5})"
+fi
+
+# 21d: Compile & execute all 4 host C11 unit test suites for greenlight-v4l2-cam
+if command -v cc >/dev/null 2>&1; then
+    CAM_TEST_OK=1
+    for ctest in test_cam_pipeline_mode test_cam_dmabuf_ipc test_cam_resync_policy test_cam_shm_rgb565; do
+        if cc -std=c11 -O2 -Wall -Wextra -Werror \
+            -I"${REPO_DIR}/tools/greenlight-v4l2-cam" \
+            "${REPO_DIR}/tools/greenlight-v4l2-cam/${ctest}.c" \
+            -o "${VDIC_TMP}/${ctest}" 2>"${VDIC_TMP}/${ctest}.err" \
+            && "${VDIC_TMP}/${ctest}" >/dev/null 2>&1; then
+            :
+        else
+            CAM_TEST_OK=0
+            echo "  [detail] ${ctest} failed: $(cat "${VDIC_TMP}/${ctest}.err" 2>/dev/null)"
+        fi
+    done
+    if [ "$CAM_TEST_OK" -eq 1 ]; then
+        pass "#68: all 4 C11 host unit tests (pipeline_mode, dmabuf_ipc, resync_policy, shm_rgb565) pass with -Wall -Wextra -Werror"
+    else
+        fail "#68: one or more greenlight-v4l2-cam C11 host unit tests failed"
+    fi
+fi
+
+# 21e: Static wiring checks for VDIC auto-detect, 6-buf 60p ring, runtime fallback, and drive-diag
+if grep -Fq 'get_prpvf_sink_pad_field' "$CAM_SRC" \
+    && grep -Fq 'assert_vdic_high_motion' "$CAM_SRC" \
+    && grep -Fq 'trigger_vdic_weave_fallback' "$CAM_SRC" \
+    && grep -Fq 'cam_pipeline_detect_from_prpvf_sink' "$CAM_SRC" \
+    && grep -Fq 'cam_pipeline_vdic_startup_timed_out' "$CAM_SRC" \
+    && grep -Fq 'camera-pipeline-mode' "${INIT_DIR}/drive-diag.sh"; then
+    pass "#68: greenlight_v4l2_cam.c & drive-diag.sh wire VDIC auto-detect, HIGH_MOTION, runtime weave fallback & mode telemetry"
+else
+    fail "#68: greenlight_v4l2_cam.c or drive-diag.sh missing VDIC auto-detect, runtime fallback, or telemetry wiring"
 fi
 
 echo ""

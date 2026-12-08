@@ -370,7 +370,13 @@ capture_heavy_snapshot() {
         else
             echo "(media-ctl not present)"
         fi
-        echo "=== active camera node (/dev/video6: ipu2_csi1 -> ipu2_ic_prp -> ipu2_ic_prpvf) ==="
+        echo "=== camera pipeline mode ==="
+        if [ -f "${RUN_DIR}/camera-pipeline-mode" ] && [ ! -L "${RUN_DIR}/camera-pipeline-mode" ] && [ -r "${RUN_DIR}/camera-pipeline-mode" ]; then
+            cat "${RUN_DIR}/camera-pipeline-mode" 2>&1 || true
+        else
+            echo "(camera-pipeline-mode absent)"
+        fi
+        echo "=== active camera node (/dev/video6: ipu2_csi1 -> [ipu2_vdic ->] ipu2_ic_prp -> ipu2_ic_prpvf) ==="
         ls -la /dev/video6 2>&1 || true
         echo "=== /dev/video* & /dev/shm ==="
         ls -la /dev/video* /dev/shm 2>&1 || true
