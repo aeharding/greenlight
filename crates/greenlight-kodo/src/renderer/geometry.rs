@@ -1391,12 +1391,12 @@ impl RibbonBatcher {
                     [dark[0], dark[1], dark[2], 0.80 * m.veil_a * end_fade],
                 ));
             }
-            self.extrude_scratch(24.0, 0.072, false);
+            self.extrude_scratch(21.0, 0.072, false);
         }
 
         // Tight circular cushion directly behind the 56px floating icon at (674, 240)
         // cleanly separates it from Home's flanking stop title or Settings right-aligned values.
-        let icon_r = 46.0 * (0.65 + 0.35 * m.veil_reach);
+        let icon_r = 42.0 * (0.65 + 0.35 * m.veil_reach);
         self.push_radial_glow(
             VOL_ICON_X + m.icon_x,
             VOL_ICON_Y,
@@ -1416,7 +1416,17 @@ impl RibbonBatcher {
     /// - **Night Smoked (`pearl_w == 0.0`)**: `0.16` empty track, `36px` soft outer halo, smooth
     ///   `20px` OLED blade gradient (`rgba(accent,0.56) -> hex -> #FFFFFF`, NO 2px center wire),
     ///   leading starlight bloom (`r = 19 + 5*surge`), Quiescent Slate `#94A3B8` mute.
+    #[cfg(test)]
     pub fn push_volume_crescent(&mut self, f: &KodoFrameState, m: &Concept7Motion) {
+        self.push_volume_crescent_with_pearl(f, m, f.vol_pearl_w);
+    }
+
+    pub fn push_volume_crescent_with_pearl(
+        &mut self,
+        f: &KodoFrameState,
+        m: &Concept7Motion,
+        pearl_w: f32,
+    ) {
         if m.arc_a <= 0.005 && m.orb_a <= 0.005 {
             return;
         }
@@ -1429,7 +1439,7 @@ impl RibbonBatcher {
         let thick = VOL_ARC_STROKE_W;
         let cap_r_base = thick * 0.5; // flush r = 10.0
 
-        let pearl_w = f.vol_pearl_w.clamp(0.0, 1.0);
+        let pearl_w = pearl_w.clamp(0.0, 1.0);
         let night_w = 1.0 - pearl_w;
         let m_prog = f.vol_mute_s.clamp(0.0, 1.0);
         let live_vis = 1.0 - m_prog;
@@ -1654,7 +1664,17 @@ impl RibbonBatcher {
     /// - Music speaker (0.22 interior fill + 3 directional breathing acoustic waves keyed to
     ///   perceptual audio taper `v^0.68` + smooth `x` cross-morph via `vol_mute_s`), Nav arrow, Call handset.
     /// - Night-only subtle drop shadow; Daylight Pearl has ZERO drop shadow (razor-crisp flat vector!).
+    #[cfg(test)]
     pub fn push_volume_stream_icon(&mut self, f: &KodoFrameState, m: &Concept7Motion) {
+        self.push_volume_stream_icon_with_pearl(f, m, f.vol_pearl_w);
+    }
+
+    pub fn push_volume_stream_icon_with_pearl(
+        &mut self,
+        f: &KodoFrameState,
+        m: &Concept7Motion,
+        pearl_w: f32,
+    ) {
         if m.icon_a <= 0.005 {
             return;
         }
@@ -1662,7 +1682,7 @@ impl RibbonBatcher {
         let cy = VOL_ICON_Y;
         let s = (VOL_ICON_SIZE / 24.0) * m.icon_scale;
         let lw = 2.0 * s;
-        let pearl_w = f.vol_pearl_w.clamp(0.0, 1.0);
+        let pearl_w = pearl_w.clamp(0.0, 1.0);
         let night_w = 1.0 - pearl_w;
         let m_prog = f.vol_mute_s.clamp(0.0, 1.0);
         let vis_norm = perceptual_volume_taper(f.vol_norm);

@@ -948,13 +948,19 @@ impl KodoRenderer {
             return;
         }
 
-        // 1. Scissor-clipped (`x=528..800`, 272x480) curved frosted optical right wing ONLY on
-        //    live video backdrops (CarPlay / Reverse) or Daylight Pearl!
-        //    On native dark Kodo screens (`!use_video_blur && pearl_w <= 0.01`), skip the 130,560-px
-        //    `VOL_VEIL_FRAG` pass completely and batch a ~38k-px zero-texture silhouette cushion inside
-        //    the single ribbon draw call (eliminates Drive #8 Home+VolumeHUD 30 fps drop on GC2000!).
-        let pearl_w = f.vol_pearl_w.clamp(0.0, 1.0);
-        let use_frosted_veil = use_video_blur || pearl_w > 0.01;
+        // 1. Scissor-clipped (`x=528..800`, 272x480) curved frosted optical right wing STRICTLY on
+        //    live video backdrops (`use_video_blur == true`: CarPlay / Reverse)!
+        //    Native Kodo screens (`!use_video_blur`: Home, Settings, FM, USB, Standby, Maps) are
+        //    ALWAYS dark obsidian in both Day and Night modes, so skip the 130,560-px
+        //    `VOL_VEIL_FRAG` pass completely (even while `vol_pearl_w` decays from Daylight
+        //    CarPlay -> Home!) and batch the ~38k-px zero-texture obsidian cushion + Night Smoked
+        //    crescent/icon in one ribbon draw call (locked 60.0 fps on Vivante GC2000!).
+        let use_frosted_veil = use_video_blur;
+        let pearl_w = if use_video_blur {
+            f.vol_pearl_w.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if use_frosted_veil
             && m.veil_a > 0.005
             && m.veil_reach > 0.01
@@ -1014,8 +1020,8 @@ impl KodoRenderer {
         if !use_frosted_veil {
             self.ribbons.push_volume_native_cushion(f, &m);
         }
-        self.ribbons.push_volume_crescent(f, &m);
-        self.ribbons.push_volume_stream_icon(f, &m);
+        self.ribbons.push_volume_crescent_with_pearl(f, &m, pearl_w);
+        self.ribbons.push_volume_stream_icon_with_pearl(f, &m, pearl_w);
         self.flush_ribbons(&ORTHO_800X480, false);
     }
 }

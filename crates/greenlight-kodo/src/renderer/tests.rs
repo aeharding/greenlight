@@ -1102,14 +1102,22 @@ fn drive4_kawase_skips_when_carplay_black_or_static_on_home() {
         );
     }
 
-    // Bind a real live external CarPlay surface -> first Home frame MUST run Kawase once.
+    // Bind a real live external CarPlay surface -> 2-frame GC2000 split runs Stage 1 (K1) on
+    // Frame 1 and finishes Stage 2 (K2+K3+K4) on Frame 2, skipping `run_mist_pass` on both!
     renderer.set_external_carplay_texture(Some((77, true)));
     now += dt as f64;
     engine.step(dt, now);
     renderer.render_frame(&engine, 0);
     assert!(
-        renderer.last_stats().kawase_ran,
-        "first Home frame after live CarPlay surface binds must run Kawase blur once"
+        renderer.last_stats().kawase_ran && renderer.last_stats().kawase_passes == 1,
+        "first Home frame after live CarPlay surface binds must run Stage 1 (K1 only)"
+    );
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    assert!(
+        renderer.last_stats().kawase_ran && renderer.last_stats().kawase_passes == 3,
+        "second Home frame must finish Stage 2 (K2+K3+K4)"
     );
 
     // While CarPlay stays static (zero new video frames submitted), subsequent Home frames
@@ -1126,7 +1134,7 @@ fn drive4_kawase_skips_when_carplay_black_or_static_on_home() {
 
     // When a new live CarPlay video frame arrives, Kawase refreshes cleanly within the throttle window.
     let mut refreshed = false;
-    for _ in 0..4 {
+    for _ in 0..12 {
         renderer.set_external_carplay_texture(Some((77, true)));
         now += dt as f64;
         engine.step(dt, now);
@@ -2389,6 +2397,145 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         assert!(
             st.blended_ribbon_px <= 155_000,
             "Settings + Volume HUD blended ribbon fillrate exceeded 60 fps GC2000 budget: {} px",
+            st.blended_ribbon_px
+        );
+    }
+
+    // Let Volume HUD retract cleanly before testing Drive #9b hot-screen Home Kawase & Daylight VolHUD!
+    for _ in 0..160 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    assert_eq!(engine.frame().vol_phase, crate::state::VolHudPhase::Hidden);
+
+    // ── L. DRIVE #9b HOT-SCREEN `settled_home` BACKGROUND KAWASE 2-FRAME SPLIT HARD GATE ──
+    // With hot-screen keeping CarPlay DMABUF live in background while on Home, a background
+    // clock-tick / Maps frame MUST NEVER run a 4-pass NV12 Kawase pyramid on the same frame as
+    // `run_mist_pass` + Home + TopBar (previously measured 31.3 ms on GC2000!). Instead, GC2000
+    // splits background updates across 2 frames (`Stage 1: 1 pass K1`, `Stage 2: 3 tiny 2D passes`)
+    // and skips `run_mist_pass` on both frames while preserving the prior blur seamlessly!
+    engine.handle_input(KodoInput::CarPlayConnected(true), now);
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    renderer.set_external_carplay_texture(Some((99, true)));
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    for _ in 0..35 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for _ in 0..45 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    // Now settled on Home with `blur_valid == true` and `mist_valid == true`: pump fresh hot-screen
+    // background CarPlay DMABUF frames every tick across 30 consecutive frames!
+    let mut saw_stage1 = false;
+    let mut saw_stage2 = false;
+    let mut prev_was_stage1 = false;
+    for k in 0..30u32 {
+        renderer.set_external_carplay_texture(Some((100 + k, true)));
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("drive9b:settled_home_hotscreen_bg_kawase", st);
+        assert!(
+            !(st.kawase_ran && st.mist_ran),
+            "settled_home background Kawase MUST skip run_mist_pass (zero Mist+Kawase stacking!)"
+        );
+        assert!(
+            st.kawase_passes <= 3,
+            "settled_home background CarPlay refresh MUST NEVER run full 4-pass NV12 Kawase in 1 frame (got {} passes)",
+            st.kawase_passes
+        );
+        if prev_was_stage1 {
+            assert_eq!(
+                st.kawase_passes, 3,
+                "Stage 2 (K2+K3+K4, 3 tiny 2D passes) must complete immediately on frame N+1 after Stage 1"
+            );
+            assert!(!st.mist_ran, "Stage 2 frame must skip run_mist_pass");
+            saw_stage2 = true;
+            prev_was_stage1 = false;
+        } else if st.kawase_passes == 1 {
+            assert!(!st.mist_ran, "Stage 1 frame must skip run_mist_pass");
+            saw_stage1 = true;
+            prev_was_stage1 = true;
+        }
+    }
+    assert!(
+        saw_stage1 && saw_stage2,
+        "settled_home hot-screen CarPlay updates must execute 2-frame split (saw_stage1={saw_stage1}, saw_stage2={saw_stage2})"
+    );
+
+    // ── M. DRIVE #9b DAYLIGHT `HOME + VOLUME HUD v2` HARD GATE (ZERO VOL_VEIL_FRAG!) ──
+    // Even in Daylight mode (`day_w=1.0`) AND immediately after jumping from Daylight Pearl CarPlay
+    // (`vol_pearl_w=1.0` decaying smoothly) -> Home with Volume HUD still open, native dark Kodo Home
+    // MUST skip the 130,560-px `VOL_VEIL_FRAG` pass (`vol_veil_ran == false`) and stay <= 125k px!
+    engine.handle_input(KodoInput::IlluminationChanged { day_mode: true }, now);
+    engine.handle_input(KodoInput::RightEdgeLuma(Some(220)), now);
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    for _ in 0..35 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    // Open Volume HUD on bright Daylight Pearl CarPlay (`vol_pearl_w == 1.0`), then jump straight to Home!
+    engine.handle_input(KodoInput::VolumeDelta(3), now);
+    for _ in 0..5 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    assert!(
+        engine.frame().vol_pearl_w > 0.90,
+        "precondition: Volume HUD on bright Daylight CarPlay must be in Pearl mode"
+    );
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for f_i in 0..45 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("drive9b:daylight_carplay_pearl_to_home_vol_hud", st);
+        if engine.frame().cp_w <= 0.5 {
+            assert!(
+                !st.vol_veil_ran,
+                "Daylight Home + Volume HUD (frame {f_i}, pearl_w={:.2}) MUST skip 130k-px VOL_VEIL_FRAG!",
+                engine.frame().vol_pearl_w
+            );
+            assert!(
+                !st.kawase_ran,
+                "Daylight Home + Volume HUD must NOT run Kawase while Volume HUD is active"
+            );
+            assert!(
+                st.blended_ribbon_px <= 125_000,
+                "Daylight Home + Volume HUD blended ribbon fillrate exceeded 60 fps GC2000 budget: {} px",
+                st.blended_ribbon_px
+            );
+        }
+    }
+    // Fresh Volume HUD trigger on settled Daylight Home (`day_w == 1.0`) also skips VOL_VEIL_FRAG!
+    for _ in 0..160 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    engine.handle_input(KodoInput::VolumeDelta(2), now);
+    for _ in 0..24 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("drive9b:daylight_settled_home_vol_hud", st);
+        assert!(
+            !st.vol_veil_ran,
+            "Daylight settled Home + Volume HUD MUST skip 130k-px VOL_VEIL_FRAG!"
+        );
+        assert!(!st.kawase_ran);
+        assert!(
+            st.blended_ribbon_px <= 125_000,
+            "Daylight settled Home + Volume HUD blended ribbon fillrate exceeded 125k px: {} px",
             st.blended_ribbon_px
         );
     }

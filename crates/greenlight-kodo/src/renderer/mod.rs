@@ -378,6 +378,9 @@ pub struct FrameDrawStats {
     pub ribbon_verts: usize,
     pub text_verts: usize,
     pub kawase_ran: bool,
+    /// Number of Dual-Kawase blur passes executed this frame (`0`, `1` for Stage 1 K1, `3` for
+    /// Stage 2 K2+K3+K4, or `4` for a 1-shot transition capture).
+    pub kawase_passes: u32,
     /// Full-screen 800x480 framebuffer write passes executed this frame (target <= 1).
     pub fullscreen_passes: u32,
     /// Full-screen 800x480 passes executed with GL_BLEND enabled (MUST be 0 on all views & transitions!).
@@ -449,6 +452,12 @@ pub struct KodoRenderer {
     blur_frame_skip: u8,
     prev_cp_underlay_vis: bool,
     carplay_dirty: bool,
+    /// True once `fbo_mist` has rendered at least one valid frame so 2-frame background Kawase
+    /// refreshes can skip `run_mist_pass` safely and reuse the prior mist FBO (`~3.5 ms` saved!).
+    mist_valid: bool,
+    /// True when Stage 1 (`K1 -> fbo_blur_a`) of a 2-frame `settled_home` background CarPlay blur
+    /// refresh completed on Frame `N` and Stage 2 (`K2+K3+K4 -> fbo_blur_b`) is queued for Frame `N+1`.
+    bg_kawase_stage1_ready: bool,
     /// 1-shot Kawase guards guaranteeing <=1 Kawase run per transition (zero per-frame stalls!).
     reverse_entry_blur_captured: bool,
     reverse_exit_blur_captured: bool,
@@ -561,6 +570,8 @@ impl KodoRenderer {
             blur_frame_skip: 0,
             prev_cp_underlay_vis: false,
             carplay_dirty: false,
+            mist_valid: false,
+            bg_kawase_stage1_ready: false,
             reverse_entry_blur_captured: false,
             reverse_exit_blur_captured: false,
             blur_holds_reverse: false,
@@ -735,6 +746,7 @@ impl KodoRenderer {
         self.blur_valid = false;
         self.retained_cp_blur = false;
         self.carplay_dirty = false;
+        self.bg_kawase_stage1_ready = false;
         self.vol_frost_valid = false;
         if self.tex_carplay_storage != TextureStorage::Black1x1 {
             let black_px: [u8; 4] = [0, 0, 0, 255];
@@ -1370,16 +1382,21 @@ impl KodoRenderer {
             // CarPlay -> Reverse transition captures a fresh 1-shot snapshot of the current frame.
             self.blur_valid = false;
             self.retained_cp_blur = false;
+            self.bg_kawase_stage1_ready = false;
         }
 
-        // CRITICAL 60.0 FPS RULE (Drive #8):
+        // CRITICAL 60.0 FPS RULE (Drive #8 + Drive #9b):
         // - NEVER overwrite `fbo_blur_b` while it holds the Reverse exit blur (`blur_holds_reverse`).
         // - During CarPlay <-> Home transitions (`0.001 < cp_w < 0.99`), run Kawase AT MOST ONCE
         //   (`!self.blur_valid`) — ZERO per-frame NV12 Kawase stalls!
         // - On the single 1-shot NV12 Kawase capture frame leaving CarPlay (`cp_w > 0.65`), skip
         //   MIST and present via the fast 1-tex direct blit so 4-pass NV12 Kawase NEVER stacks
         //   with MIST + 3-tex NV12 COMPOSITE_EXT on the same 16.67 ms Vivante GC2000 VSync!
-        // - On settled Home with a still-live sharp CarPlay surface, refresh gently at <= 10 Hz.
+        // - On settled Home with a live hot-screen CarPlay surface (`GL_OEM_RETURN_TAKE_SCREEN=0`),
+        //   split background Kawase refreshes across 2 frames on GC2000/GLES2 (Frame N: K1 only
+        //   into `fbo_blur_a`; Frame N+1: tiny 2D K2+K3+K4 into `fbo_blur_b`) AND skip
+        //   `run_mist_pass` on both frames (reusing valid `fbo_mist.tex`) so EVERY frame stays
+        //   well under 16.67 ms with ZERO 31 ms spikes!
         let need_cp_blur = has_sharp_cp
             && !self.blur_holds_reverse
             && !reverse_unblur_cp
@@ -1395,16 +1412,28 @@ impl KodoRenderer {
         let cp_blur_vib_q = (cp_blur_vib_gain * 100.0).round() as i32;
         let settled_home = f.screen == Screen::Home && f.cp_w <= 0.001 && !vol_visible;
         let animating_transition = f.cp_w > 0.001 && f.cp_w < 0.99;
-        let will_run_cp_kawase = need_cp_blur
+        let split_bg_kawase =
+            settled_home && (self.gl.is_gles || self.external_carplay_tex.is_some());
+        let run_split_stage2 = need_cp_blur && split_bg_kawase && self.bg_kawase_stage1_ready;
+        let run_split_stage1 = need_cp_blur
+            && split_bg_kawase
+            && !self.bg_kawase_stage1_ready
+            && (!self.blur_valid
+                || cp_blur_vib_q != self.blur_vib_q
+                || (self.carplay_dirty && self.blur_frame_skip == 0));
+        let run_full_kawase = need_cp_blur
+            && !split_bg_kawase
             && (!self.blur_valid
                 || (!animating_transition && cp_blur_vib_q != self.blur_vib_q)
                 || (settled_home && self.carplay_dirty && self.blur_frame_skip == 0));
         let kawase_capture_fast_blit =
-            will_run_cp_kawase && f.cp_w > 0.65 && self.external_carplay_tex.is_some();
+            run_full_kawase && f.cp_w > 0.65 && self.external_carplay_tex.is_some();
+        let skip_mist_for_bg_kawase = (run_split_stage1 || run_split_stage2) && self.mist_valid;
 
         if !direct_crisp_cp
             && !direct_cp_unblur
             && !kawase_capture_fast_blit
+            && !skip_mist_for_bg_kawase
             && !settled_opaque_maps
             && !pure_black_backdrop
             && !reverse_unblur_cp
@@ -1413,28 +1442,53 @@ impl KodoRenderer {
         }
 
         if need_cp_blur {
-            if will_run_cp_kawase {
+            if run_split_stage1 {
+                let (src_tex, is_ext) = self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
+                if self.run_kawase_stage1_down1(src_tex, is_ext, self.tex_carplay, 1.22) {
+                    self.bg_kawase_stage1_ready = true;
+                    self.carplay_dirty = false;
+                    self.last_stats.kawase_ran = true;
+                }
+            } else if run_split_stage2 {
+                if self.run_kawase_stage2_finish(cp_blur_vib_gain) {
+                    self.bg_kawase_stage1_ready = false;
+                    self.blur_valid = true;
+                    self.blur_holds_reverse = false;
+                    self.blur_vib_q = cp_blur_vib_q;
+                    self.blur_frame_skip = 10;
+                    self.last_stats.kawase_ran = true;
+                }
+            } else if run_full_kawase {
                 let (src_tex, is_ext) = self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
                 self.run_kawase_pyramid(src_tex, is_ext, self.tex_carplay, 1.22, cp_blur_vib_gain);
                 self.blur_valid = true;
                 self.blur_holds_reverse = false;
                 self.blur_vib_q = cp_blur_vib_q;
-                self.blur_frame_skip = 5;
+                self.blur_frame_skip = 10;
                 self.carplay_dirty = false;
                 self.last_stats.kawase_ran = true;
             } else {
+                if self.bg_kawase_stage1_ready && !settled_home {
+                    // Volume HUD or transition interrupted between Stage 1 & Stage 2: cancel Stage 1
+                    // cleanly and keep `carplay_dirty` armed so the blur refreshes once settled.
+                    self.bg_kawase_stage1_ready = false;
+                    self.carplay_dirty = true;
+                }
                 self.blur_frame_skip = self.blur_frame_skip.saturating_sub(1);
             }
-        } else if vol_visible && has_sharp_cp && f.cp_w > 0.5 && !reverse_unblur_cp && !direct_cp_unblur {
-            // Concept #7 Frosted Right Wing on live CarPlay: 1 tiny 200x120 K1 pass into
-            // `fbo_blur_a` ONLY (<=30 Hz, NEVER touches `fbo_blur_b`!).
-            if !self.vol_frost_valid || (self.carplay_dirty && self.vol_frost_skip == 0) {
-                let (src_tex, is_ext) =
-                    self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
-                self.run_vol_wing_frost(src_tex, is_ext, self.tex_carplay);
-                self.vol_frost_skip = 1;
-            } else {
-                self.vol_frost_skip = self.vol_frost_skip.saturating_sub(1);
+        } else {
+            self.bg_kawase_stage1_ready = false;
+            if vol_visible && has_sharp_cp && f.cp_w > 0.5 && !reverse_unblur_cp && !direct_cp_unblur {
+                // Concept #7 Frosted Right Wing on live CarPlay: 1 tiny 200x120 K1 pass into
+                // `fbo_blur_a` ONLY (<=30 Hz, NEVER touches `fbo_blur_b`!).
+                if !self.vol_frost_valid || (self.carplay_dirty && self.vol_frost_skip == 0) {
+                    let (src_tex, is_ext) =
+                        self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
+                    self.run_vol_wing_frost(src_tex, is_ext, self.tex_carplay);
+                    self.vol_frost_skip = 1;
+                } else {
+                    self.vol_frost_skip = self.vol_frost_skip.saturating_sub(1);
+                }
             }
         }
 
