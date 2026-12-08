@@ -1103,6 +1103,7 @@ fn maybe_queue_cmumedia_route(
     trigger_rx_id: Option<u16>,
     vbs_ready_acked_on_vehicle: bool,
     probe_queued: bool,
+    allow_audio_route: bool,
     now_ms: u64,
     gate: &mut TauRouteGate,
 ) -> Option<TauRouteOutcome> {
@@ -1115,7 +1116,10 @@ fn maybe_queue_cmumedia_route(
     {
         gate.tau_ready_seen = true;
     }
-    if !gate.tau_ready_seen {
+    // During Door-Open Stealth Pre-Wake (ACC OFF, audio muted), remain strictly observe-only:
+    // latch `tau_ready_seen` and let VIP cache `0x0242`, without starting the timeout or sending
+    // any `0x0187` unmute / `0x01b4` source-select / `0x0240` SetLastMode frames until ACC ON!
+    if !allow_audio_route || !gate.tau_ready_seen {
         return None;
     }
     if probe_queued {
@@ -1339,6 +1343,14 @@ impl TauAudioStreamRouter {
             frames_queued,
             demand,
         })
+    }
+}
+
+fn effective_tau_audio_demand(allow_audio_route: bool, raw_bits: u8) -> CarPlayAudioDemand {
+    if allow_audio_route {
+        CarPlayAudioDemand::decode_u8(raw_bits)
+    } else {
+        CarPlayAudioDemand::default()
     }
 }
 
@@ -1892,10 +1904,25 @@ fn run_daemon_vip_loop(
                 state.enqueue(msg);
             }
         }
+        let tau_audio_allowed = !args.prewake_bridge.is_audio_muted();
+        if let Some(outcome) = maybe_queue_cmumedia_route(
+            &mut state,
+            None,
+            false,
+            tau_status_poll_queued,
+            tau_audio_allowed,
+            started.elapsed().as_millis() as u64,
+            &mut tau_route_gate,
+        ) {
+            log_tau_route_outcome(outcome);
+        }
         if let Some(tr) = tau_stream_router.sync(
             &mut state,
             tau_route_gate.routed,
-            CarPlayAudioDemand::decode_u8(args.carplay_audio_demand.load(Ordering::Acquire)),
+            effective_tau_audio_demand(
+                tau_audio_allowed,
+                args.carplay_audio_demand.load(Ordering::Acquire),
+            ),
         ) {
             log_tau_stream_transition(tr);
         }
@@ -2086,11 +2113,13 @@ fn run_daemon_vip_loop(
                     lm.aux_status
                 );
             }
+            let tau_audio_allowed = !args.prewake_bridge.is_audio_muted();
             if let Some(outcome) = maybe_queue_cmumedia_route(
                 &mut state,
                 rx_msg_id,
                 vbs_ready_acked_on_vehicle,
                 tau_status_poll_queued,
+                tau_audio_allowed,
                 ts_ms,
                 &mut tau_route_gate,
             ) {
@@ -2099,7 +2128,10 @@ fn run_daemon_vip_loop(
             if let Some(tr) = tau_stream_router.sync(
                 &mut state,
                 tau_route_gate.routed,
-                CarPlayAudioDemand::decode_u8(args.carplay_audio_demand.load(Ordering::Acquire)),
+                effective_tau_audio_demand(
+                    tau_audio_allowed,
+                    args.carplay_audio_demand.load(Ordering::Acquire),
+                ),
             ) {
                 log_tau_stream_transition(tr);
             }
@@ -2470,11 +2502,13 @@ fn run_daemon_vip_loop(
         }
 
         // Advance the 600 ms 0x0242 fallback timer even when VIP goes idle after 0x0144.
+        let tau_audio_allowed = !args.prewake_bridge.is_audio_muted();
         if let Some(outcome) = maybe_queue_cmumedia_route(
             &mut state,
             None,
             false,
             tau_status_poll_queued,
+            tau_audio_allowed,
             started.elapsed().as_millis() as u64,
             &mut tau_route_gate,
         ) {
@@ -2483,7 +2517,10 @@ fn run_daemon_vip_loop(
         if let Some(tr) = tau_stream_router.sync(
             &mut state,
             tau_route_gate.routed,
-            CarPlayAudioDemand::decode_u8(args.carplay_audio_demand.load(Ordering::Acquire)),
+            effective_tau_audio_demand(
+                tau_audio_allowed,
+                args.carplay_audio_demand.load(Ordering::Acquire),
+            ),
         ) {
             log_tau_stream_transition(tr);
         }
@@ -3808,7 +3845,7 @@ mod tests {
         // Non-TAU RX (e.g. 0x0175) must NOT arm or trigger TAU routing.
         let mut gate = TauRouteGate::default();
         assert!(
-            maybe_queue_cmumedia_route(&mut state, Some(0x0175), false, true, 700, &mut gate)
+            maybe_queue_cmumedia_route(&mut state, Some(0x0175), false, true, true, 700, &mut gate)
                 .is_none()
         );
         assert!(!gate.tau_ready_seen);
@@ -3846,6 +3883,7 @@ mod tests {
                 Some(vip::MSG_VBS_READY),
                 false,
                 true,
+                true,
                 730,
                 &mut gate
             )
@@ -3866,6 +3904,7 @@ mod tests {
             Some(vip::MSG_LAST_MODE_STATUS),
             false,
             true,
+            true,
             915,
             &mut gate,
         )
@@ -3876,7 +3915,8 @@ mod tests {
 
         // One-shot guarantee: subsequent RX never re-queues.
         assert!(
-            maybe_queue_cmumedia_route(&mut st, Some(0x018a), true, true, 950, &mut gate).is_none()
+            maybe_queue_cmumedia_route(&mut st, Some(0x018a), true, true, true, 950, &mut gate)
+                .is_none()
         );
 
         let frames = drain_vip_tx(&mut st);
@@ -3919,6 +3959,7 @@ mod tests {
             Some(vip::MSG_LAST_MODE_STATUS),
             false,
             true,
+            true,
             800,
             &mut gate,
         )
@@ -3951,6 +3992,7 @@ mod tests {
             Some(vip::MSG_LAST_MODE_STATUS),
             false,
             true,
+            true,
             820,
             &mut gate_am,
         )
@@ -3971,18 +4013,23 @@ mod tests {
 
         // TAU RX before 0x0241 probe queued: remembers readiness, does not start 600 ms timer yet.
         assert!(
-            maybe_queue_cmumedia_route(&mut st, Some(0x018a), false, false, 500, &mut gate)
+            maybe_queue_cmumedia_route(&mut st, Some(0x018a), false, false, true, 500, &mut gate)
                 .is_none()
         );
         // Probe queued at t=700 ms: starts 600 ms wait window.
-        assert!(maybe_queue_cmumedia_route(&mut st, None, false, true, 700, &mut gate).is_none());
+        assert!(
+            maybe_queue_cmumedia_route(&mut st, None, false, true, true, 700, &mut gate).is_none()
+        );
         // Still within 600 ms window at t=1299 ms -> keep waiting.
-        assert!(maybe_queue_cmumedia_route(&mut st, None, false, true, 1299, &mut gate).is_none());
+        assert!(
+            maybe_queue_cmumedia_route(&mut st, None, false, true, true, 1299, &mut gate).is_none()
+        );
         assert_eq!(st.tx_queue_len(), 0);
 
         // At t=1300 ms (elapsed == 600 ms) -> fallback fires with off_src=0x00 and skips 0x0240!
-        let outcome = maybe_queue_cmumedia_route(&mut st, None, false, true, 1300, &mut gate)
-            .expect("fallback fires at 600 ms timeout");
+        let outcome =
+            maybe_queue_cmumedia_route(&mut st, None, false, true, true, 1300, &mut gate)
+                .expect("fallback fires at 600 ms timeout");
         assert_eq!(outcome.off_src, 0x00);
         assert_eq!(outcome.set_last_mode, None);
         assert!(outcome.timed_out_waiting_last_mode);
@@ -3997,6 +4044,121 @@ mod tests {
             ]
         );
         assert!(frames.iter().all(|(id, _)| *id != tuner::MSG_AM_SET_LAST_MODE));
+    }
+
+    #[test]
+    fn stealth_prewake_holds_bose_tau_silent_until_acc_on_then_routes_instantly() {
+        let bridge = PreWakeVipBridge::new(true);
+        bridge.set_audio_muted(true);
+        let mut st = vip::VipLinkState::new();
+        let mut gate = TauRouteGate::default();
+        let mut router = TauAudioStreamRouter::default();
+
+        // 1. During Door-Open Stealth Pre-Wake (ACC OFF), VBS Ready (0x0144) + LastModeStatus
+        //    (0x0242, FM active) arrive AND >2 s elapse while wireless CarPlay pre-connects with
+        //    Nav audio demand -> ZERO Bose/TAU audio frames may be queued!
+        let lm_fm = vip::VipMessage {
+            msg_id: vip::MSG_LAST_MODE_STATUS,
+            payload: vec![0x01, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00],
+        }
+        .encode();
+        let _ = st.on_rx_frame(&lm_fm, false);
+        let raw_nav_demand = CarPlayAudioDemand {
+            connected: true,
+            nav_active: true,
+            ..Default::default()
+        }
+        .encode_u8();
+
+        assert!(
+            maybe_queue_cmumedia_route(
+                &mut st,
+                Some(vip::MSG_VBS_READY),
+                false,
+                true,
+                !bridge.is_audio_muted(),
+                700,
+                &mut gate,
+            )
+            .is_none()
+        );
+        assert!(
+            maybe_queue_cmumedia_route(
+                &mut st,
+                Some(vip::MSG_LAST_MODE_STATUS),
+                false,
+                true,
+                !bridge.is_audio_muted(),
+                3_000,
+                &mut gate,
+            )
+            .is_none()
+        );
+        assert!(gate.tau_ready_seen);
+        assert!(!gate.routed);
+        assert_eq!(gate.wait_started_ms, None);
+        assert!(
+            router
+                .sync(
+                    &mut st,
+                    gate.routed,
+                    effective_tau_audio_demand(!bridge.is_audio_muted(), raw_nav_demand),
+                )
+                .is_none()
+        );
+        assert_eq!(
+            st.tx_queue_len(),
+            0,
+            "Bose/TAU MUST emit ZERO audio routing/unmute/interrupt frames while Stealth Pre-Wake is muted!"
+        );
+
+        // 2. Driver turns ACC ON -> bridge lifts audio mute -> 0 ms instant CMUMEDIA route using
+        //    cached 0x0242 + immediate Navigation interrupt sync!
+        bridge.set_audio_muted(false);
+        let outcome = maybe_queue_cmumedia_route(
+            &mut st,
+            None,
+            false,
+            true,
+            !bridge.is_audio_muted(),
+            3_050,
+            &mut gate,
+        )
+        .expect("ACC ON routes CMUMEDIA in 0 ms using cached 0x0242");
+        assert_eq!(outcome.off_src, tuner::AUDIO_SRC_FM);
+        assert_eq!(outcome.set_last_mode, Some((0x23, 0x03, 0x03)));
+        assert!(!outcome.timed_out_waiting_last_mode);
+        let tr = router
+            .sync(
+                &mut st,
+                gate.routed,
+                effective_tau_audio_demand(!bridge.is_audio_muted(), raw_nav_demand),
+            )
+            .expect("ACC ON syncs active CarPlay Nav stream onto TAU immediately");
+        assert_eq!(tr.to, TauActiveAudioMode::Navigation);
+
+        let frames = drain_vip_tx(&mut st);
+        assert_eq!(
+            frames,
+            vec![
+                (tuner::MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x02, 0x02]),
+                (tuner::MSG_AM_SOURCE_SELECT, vec![0xa0, 0x68, 0x10, 0x03]),
+                (tuner::MSG_AM_VOLUME_MUTE, vec![0xa0, 0x24, 0x01, 0x02]),
+                (tuner::MSG_AM_SET_LAST_MODE, vec![0x23, 0x03, 0x03]),
+                (tuner::MSG_AM_VOLUME_MUTE, vec![0xa0, 0x4d, 0x03, 0x01]),
+            ]
+        );
+
+        // 3. Re-entering stealth mute cleanly unwinds Navigation interrupt back to Media!
+        bridge.set_audio_muted(true);
+        let unwind = router
+            .sync(
+                &mut st,
+                gate.routed,
+                effective_tau_audio_demand(!bridge.is_audio_muted(), raw_nav_demand),
+            )
+            .expect("re-entering stealth mute unwinds TAU Navigation interrupt back to Media");
+        assert_eq!(unwind.to, TauActiveAudioMode::Media);
     }
 
     #[test]

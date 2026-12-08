@@ -27,9 +27,6 @@ use crate::vault::{
 };
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// Filename for double-buffered user settings (`settings.glp` + `settings.glp.bak`).
@@ -118,74 +115,6 @@ pub struct QuiesceReport {
     pub warnings: Vec<String>,
 }
 
-/// Non-blocking handle to an isolated ACC-OFF quiesce worker thread (`gl-persist-quiesce`).
-///
-/// Allows `greenlightd`'s VIP/FMVSS-111 main loop to kick off ACC-OFF quiesce in `< 0.1 ms`
-/// and poll completion between watchdog ticks so a slow/unplugged USB SD card can NEVER starve
-/// the 500 ms `DO_WDI` heartbeat or 0 ms Reverse preemption.
-pub struct QuiesceTask {
-    rx: Receiver<QuiesceReport>,
-}
-
-impl QuiesceTask {
-    /// Non-blocking poll for completion.
-    pub fn try_recv(&self) -> Result<QuiesceReport, TryRecvError> {
-        self.rx.try_recv()
-    }
-
-    /// Wait up to `timeout` for the isolated quiesce worker to report completion.
-    pub fn wait_timeout(&self, timeout: Duration) -> Result<QuiesceReport, RecvTimeoutError> {
-        self.rx.recv_timeout(timeout)
-    }
-}
-
-/// Optional dirty in-memory state handed off to [`spawn_quiesce_mounted_only_with_pending`]
-/// so debounced volume/tuner/settings mutations & pending vault clears are flushed inside the
-/// 250 ms ACC-OFF window right before `syncfs` + `MS_REMOUNT | MS_RDONLY`.
-#[derive(Debug, Clone, Default)]
-pub struct PendingQuiesceState {
-    pub settings: Option<(UserSettings, u64)>,
-    pub pairings: Option<(CarPlayPairingRegistry, u64)>,
-    /// Vaults that must be explicitly cleared (e.g. last paired device removed right before ACC OFF)
-    /// so removed pairings cannot resurrect on the next boot.
-    pub vaults_to_clear: Vec<VaultKind>,
-    /// Optional cancellation flag checked immediately before `remount_read_only()` so an
-    /// ACC OFF -> ON bounce can never be raced by a late/in-flight RO remount.
-    pub cancel_remount: Option<Arc<AtomicBool>>,
-}
-
-/// Spawn a dedicated background worker thread (`gl-persist-quiesce`) to run
-/// [`PersistManager::quiesce_mounted_only`] without ever blocking the caller's real-time loop.
-pub fn spawn_quiesce_mounted_only(
-    cfg: PersistConfig,
-    platform: Box<dyn StoragePlatform>,
-    budget: Duration,
-) -> Result<QuiesceTask, std::io::Error> {
-    spawn_quiesce_mounted_only_with_pending(cfg, platform, budget, PendingQuiesceState::default())
-}
-
-/// Spawn a dedicated background worker thread (`gl-persist-quiesce`) to flush any pending
-/// in-memory dirty settings/pairings + changed runtime vaults, then `syncfs` + `MS_REMOUNT | MS_RDONLY`
-/// within `budget` without ever blocking `DO_WDI` or FMVSS 111 Reverse.
-pub fn spawn_quiesce_mounted_only_with_pending(
-    cfg: PersistConfig,
-    platform: Box<dyn StoragePlatform>,
-    budget: Duration,
-    pending: PendingQuiesceState,
-) -> Result<QuiesceTask, std::io::Error> {
-    let started = Instant::now();
-    let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("gl-persist-quiesce".to_string())
-        .spawn(move || {
-            let report = PersistManager::quiesce_mounted_only_with_pending(
-                cfg, platform, started, budget, pending,
-            );
-            let _ = tx.send(report);
-        })?;
-    Ok(QuiesceTask { rx })
-}
-
 /// Top-level persistence errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PersistError {
@@ -270,9 +199,7 @@ impl PersistConfig {
                 access_mode: AccessMode::ReadWrite,
                 explicit_dir: None,
                 candidate_mounts: Vec::new(),
-                candidate_devices: Vec::new(),
                 allow_auto_mount: false,
-                ..DiscoveryConfig::default()
             },
             vaults: Vec::new(),
         }
@@ -298,8 +225,6 @@ pub struct PersistManager {
     pairings_dirty: bool,
     pairings_load_status: LoadStatus,
     vaults: Vec<VaultBinding>,
-    pending_vaults_to_clear: Vec<VaultKind>,
-    cancel_remount: Option<Arc<AtomicBool>>,
 }
 
 impl PersistManager {
@@ -415,75 +340,38 @@ impl PersistManager {
             pairings_dirty: false,
             pairings_load_status,
             vaults: cfg.vaults,
-            pending_vaults_to_clear: Vec::new(),
-            cancel_remount: None,
         }
     }
 
     /// Fast-path ACC-OFF quiesce for CLI/one-shot invocations (`greenlight-persist quiesce`):
     /// - Starts from caller-provided `started` timestamp (measured from process/command entry).
-    /// - Disables `allow_auto_mount` and uses `AccessMode::QuiesceFast` (ZERO auto-mount,
-    ///   ZERO `probe_writable`, ZERO JSON loading, ZERO directory creation).
+    /// - Uses `AccessMode::QuiesceFast` (ZERO auto-mount, ZERO `probe_writable`, ZERO JSON load,
+    ///   ZERO directory creation).
     /// - Only quiesces an already-mounted RW removable partition (or existing explicit dir).
     /// - Reserves [`QUIESCE_SYNC_REMOUNT_HEADROOM`] before starting optional vault writes.
     pub fn quiesce_mounted_only(
-        cfg: PersistConfig,
-        platform: Box<dyn StoragePlatform>,
-        started: Instant,
-        budget: Duration,
-    ) -> QuiesceReport {
-        Self::quiesce_mounted_only_with_pending(
-            cfg,
-            platform,
-            started,
-            budget,
-            PendingQuiesceState::default(),
-        )
-    }
-
-    /// Fast-path ACC-OFF quiesce variant that also flushes caller-supplied pending dirty
-    /// `UserSettings` / `CarPlayPairingRegistry` snapshots (if `data_dir` already exists on
-    /// the verified removable mount and write headroom remains) before `syncfs` + `remount_ro`.
-    pub fn quiesce_mounted_only_with_pending(
         mut cfg: PersistConfig,
         mut platform: Box<dyn StoragePlatform>,
         started: Instant,
         budget: Duration,
-        pending: PendingQuiesceState,
     ) -> QuiesceReport {
         cfg.discovery.allow_auto_mount = false;
         cfg.discovery.access_mode = AccessMode::QuiesceFast;
 
         let mode = discover_storage(&cfg.discovery, platform.as_mut());
-        let (settings, settings_gen, settings_dirty) = match pending.settings {
-            Some((mut s, base_gen)) => {
-                s.sanitize();
-                (s, base_gen, true)
-            }
-            None => (UserSettings::default(), 0, false),
-        };
-        let (pairings, pairings_gen, pairings_dirty) = match pending.pairings {
-            Some((mut p, base_gen)) if p.validate().is_ok() => {
-                p.normalize();
-                (p, base_gen, true)
-            }
-            _ => (CarPlayPairingRegistry::default(), 0, false),
-        };
         let mut mgr = Self {
             platform,
             mode,
             quiesce_state: QuiesceState::Active,
-            settings,
-            settings_gen,
-            settings_dirty,
+            settings: UserSettings::default(),
+            settings_gen: 0,
+            settings_dirty: false,
             settings_load_status: LoadStatus::InMemoryDefaults,
-            pairings,
-            pairings_gen,
-            pairings_dirty,
+            pairings: CarPlayPairingRegistry::default(),
+            pairings_gen: 0,
+            pairings_dirty: false,
             pairings_load_status: LoadStatus::InMemoryDefaults,
             vaults: cfg.vaults,
-            pending_vaults_to_clear: pending.vaults_to_clear,
-            cancel_remount: pending.cancel_remount,
         };
         mgr.quiesce_with_start(started, budget)
     }
@@ -963,31 +851,9 @@ impl PersistManager {
                 }
             }
 
-            // 3. Flush explicit vault clears (e.g. last paired device removed right before ACC OFF)
-            //    and sync changed runtime vaults while write headroom remains and data_dir exists.
+            // 3. Sync changed runtime vaults while write headroom remains and data_dir exists.
             if data_dir_ready {
-                let to_clear = std::mem::take(&mut self.pending_vaults_to_clear);
-                let mut cleared_kinds = Vec::new();
-                for kind in &to_clear {
-                    if started.elapsed() >= write_deadline {
-                        skipped_due_to_budget = true;
-                        warnings.push(format!(
-                            "skipped vault `{kind}` clear: quiesce write headroom exhausted"
-                        ));
-                        continue;
-                    }
-                    match clear_vault_on_disk_on_dev(&data_dir, kind, expected_dev) {
-                        Ok(_) => {
-                            cleared_kinds.push(kind.clone());
-                            synced_vaults.push(kind.clone());
-                        }
-                        Err(e) => warnings.push(format!("vault `{kind}` clear failed: {e}")),
-                    }
-                }
                 for binding in &self.vaults {
-                    if cleared_kinds.contains(&binding.kind) {
-                        continue;
-                    }
                     if started.elapsed() >= write_deadline {
                         skipped_due_to_budget = true;
                         warnings.push(format!(
@@ -1046,19 +912,11 @@ impl PersistManager {
             }
         };
 
-        // 5. Remount backing removable mountpoint read-only (`MS_REMOUNT | MS_RDONLY`),
-        //    unless cancelled by an ACC OFF -> ON bounce right before remounting!
-        let remount_cancelled = self
-            .cancel_remount
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        // 5. Remount backing removable mountpoint read-only (`MS_REMOUNT | MS_RDONLY`).
         let remounted_read_only = match mount_point.as_ref() {
             Some(mp) => {
                 if prev_partial.is_some_and(|(_, ro)| ro) {
                     true
-                } else if remount_cancelled {
-                    warnings.push("skipped remount RO: cancelled by ACC ON bounce".to_string());
-                    false
                 } else {
                     match self.platform.remount_read_only(mp) {
                         Ok(()) => true,
@@ -1097,53 +955,6 @@ impl PersistManager {
             remounted_read_only,
             warnings,
         }
-    }
-
-    /// Record that an isolated background quiesce thread (`spawn_quiesce_mounted_only*`)
-    /// quiesced this manager's backing mount, synchronizing `quiesce_state` and generation
-    /// counters monotonically so a subsequent [`Self::resume_writable`] ALWAYS remounts RW
-    /// cleanly (never downgrading an already-recorded `remounted_read_only = true` to `false`).
-    pub fn mark_externally_quiesced(&mut self, report: &QuiesceReport) {
-        if report.flushed_settings {
-            self.settings_gen = self.settings_gen.saturating_add(1);
-            self.settings_dirty = false;
-        }
-        if report.flushed_pairings {
-            self.pairings_gen = self.pairings_gen.saturating_add(1);
-            self.pairings_dirty = false;
-        }
-        if !self.mode.is_persistent() {
-            self.quiesce_state = QuiesceState::ReadOnlyQuiesced;
-            return;
-        }
-        let prev_synced = matches!(
-            self.quiesce_state,
-            QuiesceState::ReadOnlyQuiesced
-                | QuiesceState::QuiescedPartial {
-                    filesystem_synced: true,
-                    ..
-                }
-        );
-        let prev_ro = matches!(
-            self.quiesce_state,
-            QuiesceState::ReadOnlyQuiesced
-                | QuiesceState::QuiescedPartial {
-                    remounted_read_only: true,
-                    ..
-                }
-        );
-        let eff_synced = prev_synced || report.filesystem_synced;
-        let eff_ro = prev_ro || report.remounted_read_only;
-        let mount_present = self.mode.mount_point().is_some();
-        let fully = eff_synced && (!mount_present || eff_ro);
-        self.quiesce_state = if fully {
-            QuiesceState::ReadOnlyQuiesced
-        } else {
-            QuiesceState::QuiescedPartial {
-                filesystem_synced: eff_synced,
-                remounted_read_only: eff_ro,
-            }
-        };
     }
 
     /// Re-enable writable persistence (e.g., if driver switches ACC back ON before VIP sleep).

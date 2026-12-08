@@ -56,6 +56,10 @@ use std::time::Duration;
 const MAX_VIP_PREWAKE_QUEUE: usize = 128;
 /// Normal v1.0 ACC-OFF debounce duration before VIP deep-sleep powerdown (6 s).
 pub const NORMAL_ACC_OFF_DEBOUNCE: Duration = Duration::from_secs(6);
+/// Default single pre-wake attempt timeout on Mazda Gen-1 (30 s): ample window for door-open
+/// wireless CarPlay BT/Wi-Fi handoff while guaranteeing clean `0.002 A` deep sleep with zero
+/// battery drain if the driver grabbed something from the car without turning ACC ON.
+pub const DEFAULT_MAZDA_GEN1_PREWAKE_TIMEOUT_MS: u64 = 30_000;
 /// Empirical Mazda Gen-1 pre-wake hard timeout ceiling (50 s), finishing with `>= 10 s` margin
 /// before the Renesas VIP hard-cut at `60.0 s` post-`0x0041` (`63.82 s` post-ACC-OFF).
 pub const MAZDA_GEN1_MAX_PREWAKE_TIMEOUT_MS: u64 = 50_000;
@@ -98,7 +102,7 @@ impl Default for PreWakeRuntimeConfig {
             enabled: false,
             atod_calibration_path: None,
             door_unlock_rule_path: None,
-            prewake_timeout_ms: base.prewake_timeout_ms,
+            prewake_timeout_ms: DEFAULT_MAZDA_GEN1_PREWAKE_TIMEOUT_MS,
             min_battery_mv: base.min_battery_mv,
             reveal_ramp_ms: base.reveal_ramp_ms,
             reverse_brightness: base.reverse_brightness,
@@ -388,6 +392,7 @@ pub struct PreWakeVipBridge {
     hold_power: AtomicBool,
     powerdown_requested: AtomicBool,
     stealth_dark: AtomicBool,
+    audio_muted: AtomicBool,
     events: Mutex<VecDeque<CarEvent>>,
 }
 
@@ -399,6 +404,7 @@ impl PreWakeVipBridge {
             hold_power: AtomicBool::new(false),
             powerdown_requested: AtomicBool::new(false),
             stealth_dark: AtomicBool::new(false),
+            audio_muted: AtomicBool::new(false),
             events: Mutex::new(VecDeque::with_capacity(32)),
         }
     }
@@ -442,6 +448,16 @@ impl PreWakeVipBridge {
     #[cfg(test)]
     pub fn is_stealth_dark(&self) -> bool {
         self.stealth_dark.load(Ordering::Acquire)
+    }
+
+    /// Gate Bose/TAU VIP audio routing & stream switching while Stealth Pre-Wake audio mute holds.
+    pub fn set_audio_muted(&self, muted: bool) {
+        self.audio_muted.store(muted, Ordering::Release);
+    }
+
+    /// True whenever Stealth Pre-Wake is active and Bose/TAU must stay strictly silent/unrouted.
+    pub fn is_audio_muted(&self) -> bool {
+        self.enabled && self.audio_muted.load(Ordering::Acquire)
     }
 
     /// Push a HAL power/wake event from the VIP SPI thread into the bounded UI queue.
@@ -527,124 +543,23 @@ pub trait PreWakeServiceHooks {
     fn start_radio_stack(&mut self);
     fn enable_bt_auto_page(&mut self);
     fn stop_prewake_services(&mut self);
-    /// Non-blocking periodic child reaper called from `PreWakeCoordinator::tick()`.
-    fn poll_reap(&mut self) {}
 }
-
-/// Primary CMU install path for `bt-fast-connect.sh` (`scripts/build-cmu-image.sh:841-844`).
-#[cfg(target_os = "linux")]
-pub const DEFAULT_BT_FAST_CONNECT_PATH: &str = "/etc/greenlight/init/bt-fast-connect.sh";
-/// Secondary fallback path for custom rootfs layouts.
-#[cfg(target_os = "linux")]
-const FALLBACK_BT_FAST_CONNECT_PATH: &str = "/usr/bin/bt-fast-connect.sh";
 
 /// Non-blocking Linux CMU service hooks (never stalls the 60 Hz Kodo render loop).
 ///
-/// Tracks the spawned `bt-fast-connect.sh` child in its own process group (`setpgid(0, 0)`),
-/// reaps completed children non-blockingly via `try_wait()` (zero `<defunct>` zombies), and
-/// terminates the entire process group immediately on `stop_prewake_services()` or `Drop`
-/// so active 30 s BT paging never continues after a `LowVoltage` / `Thermal` / timeout abort.
+/// `greenlight-carplay-rx` owns native `hci0` Bluetooth auto-paging + Wi-Fi AP/CarPlay transport
+/// directly (retired shell `bt-fast-connect.sh` spawner removed in #50/#63), so pre-wake hooks
+/// stay strictly non-blocking telemetry markers with zero child processes.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
 pub struct LinuxPreWakeServiceHooks {
     services_active: bool,
-    bt_script_override: Option<PathBuf>,
-    bt_page_child: Option<std::process::Child>,
-    reaping_children: Vec<std::process::Child>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxPreWakeServiceHooks {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    #[cfg(test)]
-    pub fn with_bt_script(path: PathBuf) -> Self {
-        Self {
-            services_active: false,
-            bt_script_override: Some(path),
-            bt_page_child: None,
-            reaping_children: Vec::new(),
-        }
-    }
-
-    fn resolve_bt_script(&self) -> Option<PathBuf> {
-        let is_safe_regular = |p: &Path| {
-            std::fs::symlink_metadata(p)
-                .map(|m| m.file_type().is_file())
-                .unwrap_or(false)
-        };
-        if let Some(ref custom) = self.bt_script_override {
-            return is_safe_regular(custom).then(|| custom.clone());
-        }
-        for cand in [DEFAULT_BT_FAST_CONNECT_PATH, FALLBACK_BT_FAST_CONNECT_PATH] {
-            let p = Path::new(cand);
-            if is_safe_regular(p) {
-                return Some(p.to_path_buf());
-            }
-        }
-        None
-    }
-
-    fn reap_finished_nonblocking(&mut self) {
-        if let Some(ref mut child) = self.bt_page_child
-            && matches!(child.try_wait(), Ok(Some(_)) | Err(_))
-        {
-            self.bt_page_child = None;
-        }
-        self.reaping_children
-            .retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_)) | Err(_)));
-    }
-
-    fn terminate_child_process_group(mut child: std::process::Child) -> Option<std::process::Child> {
-        let pid = child.id() as libc::pid_t;
-        if pid > 1 {
-            // Kill the entire process group (both /bin/sh and any spawned bluetoothctl/btmgmt).
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
-        let _ = child.kill();
-        // Give the kernel a tiny bounded non-blocking window (<= 5 ms) to reap SIGKILLed child
-        // immediately; if still tearing down, keep it in `reaping_children` for next 60 Hz tick.
-        for _ in 0..10 {
-            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                return None;
-            }
-            std::thread::sleep(Duration::from_micros(500));
-        }
-        Some(child)
-    }
-
-    #[cfg(test)]
-    pub fn has_active_bt_child(&self) -> bool {
-        self.bt_page_child.is_some()
-    }
-
-    #[cfg(test)]
-    pub fn pending_reap_count(&self) -> usize {
-        self.reaping_children.len()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for LinuxPreWakeServiceHooks {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.bt_page_child.take() {
-            let pid = child.id() as libc::pid_t;
-            if pid > 1 {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        for mut child in self.reaping_children.drain(..) {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
     }
 }
 
@@ -662,53 +577,15 @@ impl PreWakeServiceHooks for LinuxPreWakeServiceHooks {
     }
 
     fn enable_bt_auto_page(&mut self) {
-        use std::os::unix::process::CommandExt;
-
         self.services_active = true;
-        self.reap_finished_nonblocking();
-        if self.bt_page_child.is_some() {
-            gl_log!("GREENLIGHT_PREWAKE_HOOK: enable_bt_auto_page (already in-flight)");
-            return;
-        }
-        let Some(script) = self.resolve_bt_script() else {
-            gl_log!("GREENLIGHT_PREWAKE_HOOK: enable_bt_auto_page (helper absent)");
-            return;
-        };
-        gl_log!(
-            "GREENLIGHT_PREWAKE_HOOK: enable_bt_auto_page script={}",
-            script.display()
-        );
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.arg(&script)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .process_group(0);
-        match cmd.spawn() {
-            Ok(child) => {
-                self.bt_page_child = Some(child);
-            }
-            Err(e) => {
-                gl_warn!("GREENLIGHT_PREWAKE_HOOK_WARN: bt-fast-connect spawn failed: {e}");
-            }
-        }
+        gl_log!("GREENLIGHT_PREWAKE_HOOK: enable_bt_auto_page (native carplay-rx hci0)");
     }
 
     fn stop_prewake_services(&mut self) {
-        if let Some(child) = self.bt_page_child.take()
-            && let Some(still_exiting) = Self::terminate_child_process_group(child)
-        {
-            self.reaping_children.push(still_exiting);
-        }
-        self.reap_finished_nonblocking();
         if self.services_active {
             self.services_active = false;
             gl_log!("GREENLIGHT_PREWAKE_HOOK: stop_prewake_services");
         }
-    }
-
-    fn poll_reap(&mut self) {
-        self.reap_finished_nonblocking();
     }
 }
 
@@ -790,6 +667,7 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
             return;
         }
         subsys.audio.set_initial_stealth_mute(true);
+        self.bridge.set_audio_muted(true);
         if !init_rev {
             let _ = subsys.backlight.set_stealth_dark(true, 0, now_ms);
             self.bridge.set_stealth_dark(true);
@@ -885,6 +763,7 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
             // Booted with ACC OFF: force stealth dark (0) + full black scrim + system audio mute!
             let _ = subsys.backlight.set_stealth_dark(true, 0, now_ms);
             let _ = subsys.audio.set_stealth_mute(true, now_ms);
+            let _ = subsys.audio.hardware_mut().set_output_mute(true);
             outcome.suppress_usb_audio = true;
             if init_rev {
                 // FMVSS 111: Reverse already engaged at T=0 -> instant >= 2500 wake!
@@ -943,6 +822,7 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
         let prev_state = self.ctrl.state();
         let acts = self.ctrl.handle_event(now_ms, PreWakeEvent::Hal(event));
         self.apply_actions(acts, now_ms, subsys, engine, now_s, &mut outcome);
+        self.sync_awake_scrim_clear(prev_state, now_ms, subsys, engine, now_s);
         self.record_transition_flags(prev_state, &mut outcome);
         self.sync_bridge_atomics();
         outcome
@@ -968,6 +848,12 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
             },
         );
         self.apply_actions(acts, now_ms, subsys, engine, now_s, &mut outcome);
+        // Defense-in-depth against `/init` background `amixer sset Line 4 unmute` racing
+        // `subsys.init(0)`: re-assert hardware codec mute right as CarPlay audio comes live!
+        if ready && self.is_audio_muted() {
+            let _ = subsys.audio.hardware_mut().set_output_mute(true);
+            outcome.suppress_usb_audio = true;
+        }
         self.sync_bridge_atomics();
         outcome
     }
@@ -1015,10 +901,33 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
         let prev_state = self.ctrl.state();
         let acts = self.ctrl.handle_event(now_ms, PreWakeEvent::Tick);
         self.apply_actions(acts, now_ms, subsys, engine, now_s, &mut outcome);
+        self.sync_awake_scrim_clear(prev_state, now_ms, subsys, engine, now_s);
         self.record_transition_flags(prev_state, &mut outcome);
-        self.hooks.poll_reap();
         self.sync_bridge_atomics();
         outcome
+    }
+
+    /// Guarantee Kodo's `night_scrim_alpha` cannot stay stuck at `1.0` after `Revealing -> Awake`
+    /// even when `subsys.tick()` did not run mid-ramp (or `reveal_ramp_ms == 0`) while
+    /// `subsys.last_kodo_scrim_u8` was still `0`.
+    fn sync_awake_scrim_clear<A: AudioHardware, B: BacklightSink>(
+        &self,
+        prev_state: PreWakeState,
+        now_ms: u64,
+        subsys: &mut DaemonSubsystems<A, B>,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        if prev_state != PreWakeState::Awake
+            && self.ctrl.state() == PreWakeState::Awake
+            && !subsys.backlight.is_stealth_dark()
+        {
+            let bl = subsys
+                .backlight
+                .tick(now_ms)
+                .unwrap_or_else(|_| subsys.backlight.state());
+            engine.handle_input(KodoInput::SetNightScrim(bl.scrim_alpha as f32 / 255.0), now_s);
+        }
     }
 
     fn record_transition_flags(&mut self, prev: PreWakeState, outcome: &mut PreWakeStepOutcome) {
@@ -1085,11 +994,16 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
                 } => match reason {
                     BacklightReason::HeadlessPreWakeDark | BacklightReason::PowerdownDark => {
                         let _ = subsys.backlight.set_stealth_dark(true, 0, now_ms);
+                        engine.handle_input(KodoInput::SetNightScrim(1.0), now_s);
                     }
                     BacklightReason::AccReveal => {
                         let _ = subsys
                             .backlight
                             .set_stealth_dark(false, u64::from(ramp_ms), now_ms);
+                        if ramp_ms == 0 {
+                            let scrim = subsys.backlight.state().scrim_alpha as f32 / 255.0;
+                            engine.handle_input(KodoInput::SetNightScrim(scrim), now_s);
+                        }
                     }
                     BacklightReason::ReverseImmediateFmvss111 => {
                         // Ensure FMVSS 111 >= 2500 floor immediately in 0 ms WITHOUT clobbering
@@ -1099,12 +1013,24 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
                             let _ = subsys.backlight.set_reverse_engaged(true, now_ms);
                         }
                         let _ = subsys.backlight.enforce_reverse_floor(floor, now_ms);
+                        engine.handle_input(KodoInput::SetNightScrim(0.0), now_s);
                     }
                 },
                 PreWakeAction::SetStealthAudioMute { muted } => {
                     let _ = subsys.audio.set_stealth_mute(muted, now_ms);
                     if muted {
+                        // Re-assert hardware codec mute unconditionally so background `/init`
+                        // ALSA unmute can never race ahead of stealth pre-wake silence!
+                        let _ = subsys.audio.hardware_mut().set_output_mute(true);
                         outcome.suppress_usb_audio = true;
+                    } else {
+                        // Guarantee hardware unmute when lifting stealth mute (while strictly
+                        // honoring explicit user Music mute) so an earlier direct hardware mute
+                        // re-assertion can never leave ALSA stuck muted.
+                        let st = subsys.audio.state(now_ms);
+                        if !st.music_muted || st.active_stream.is_prompt_or_call() {
+                            let _ = subsys.audio.hardware_mut().set_output_mute(false);
+                        }
                     }
                 }
                 PreWakeAction::HalPower(cmd) => match cmd {
@@ -1164,6 +1090,14 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
                 }
                 PreWakeAction::StopPreWakeServices => {
                     self.hooks.stop_prewake_services();
+                    if subsys.modes.carplay_connected() || self.ctrl.is_carplay_ready() {
+                        // Cleanly disconnect any pre-connected CarPlay session before VIP deep
+                        // sleep while preserving `bt-last.txt` (`clear_bt_last = false`) so the
+                        // paired iPhone still auto-reconnects seamlessly on the next drive.
+                        subsys.on_disconnect_carplay_session_with_opts(
+                            None, false, false, now_ms, engine, now_s,
+                        );
+                    }
                 }
                 PreWakeAction::EnterReverseCameraImmediate => {
                     outcome.enter_reverse_camera = true;
@@ -1182,6 +1116,7 @@ impl<H: PreWakeServiceHooks> PreWakeCoordinator<H> {
 
     fn sync_bridge_atomics(&self) {
         self.bridge.set_stealth_dark(self.is_stealth_dark());
+        self.bridge.set_audio_muted(self.is_audio_muted());
         let holding = matches!(
             self.ctrl.state(),
             PreWakeState::HeadlessPreWake { .. }
@@ -1506,11 +1441,11 @@ mod tests {
         );
         assert_eq!(
             coord.controller().remaining_prewake_ms(1_050),
-            Some(45_000)
+            Some(DEFAULT_MAZDA_GEN1_PREWAKE_TIMEOUT_MS)
         );
 
         // Keep ATOD fresh while spamming door-unlock frames -> deadline NEVER extends!
-        for t in [10_000u64, 19_000, 28_000, 37_000, 45_000] {
+        for t in [8_000u64, 16_000, 24_000, 30_000] {
             coord.on_hal_event(
                 t,
                 CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 12_450 }),
@@ -1528,12 +1463,12 @@ mod tests {
             assert!(matches!(coord.state(), PreWakeState::HeadlessPreWake { .. }));
         }
         assert_eq!(
-            coord.controller().remaining_prewake_ms(45_050),
+            coord.controller().remaining_prewake_ms(30_050),
             Some(1_000)
         );
 
-        // At 46_050 ms (exact 45 s deadline): stops services, quiesces GL_DATA, triggers 0.002A sleep!
-        let tout = coord.tick(46_050, &mut subsys, &mut engine, 46.05);
+        // At 31_050 ms (exact 30 s deadline): stops services, quiesces persist, triggers 0.002A sleep!
+        let tout = coord.tick(31_050, &mut subsys, &mut engine, 31.05);
         assert!(tout.timed_out);
         assert!(tout.trigger_persist_quiesce);
         assert!(coord.bridge().is_powerdown_requested());
@@ -1544,7 +1479,7 @@ mod tests {
         assert_eq!(
             coord
                 .bridge()
-                .vip_powerdown_decision(false, false, Some(Duration::from_secs(46)), None),
+                .vip_powerdown_decision(false, false, Some(Duration::from_secs(31)), None),
             VipPowerdownDecision::Execute
         );
     }
@@ -2058,7 +1993,7 @@ mod tests {
             1.05,
         );
         assert!(wake.vip_messages.contains(&power_hold_one));
-        let tout = c1.tick(46_050, &mut s1, &mut e1, 46.05);
+        let tout = c1.tick(31_050, &mut s1, &mut e1, 31.05);
         assert!(tout.timed_out);
         assert!(
             !tout.vip_messages.contains(&power_hold_zero),
@@ -2104,32 +2039,211 @@ mod tests {
         assert!(!thermal.vip_messages.contains(&power_hold_zero));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn p1_4_linux_hooks_resolve_cmu_path_dedup_kill_and_reap_bt_child() {
-        assert_eq!(
-            DEFAULT_BT_FAST_CONNECT_PATH,
-            "/etc/greenlight/init/bt-fast-connect.sh"
+    fn e2e_door_open_silent_carplay_preconnect_then_acc_on_reveals_carplay_with_tau_silent() {
+        let cfg = PreWakeRuntimeConfig {
+            enabled: true,
+            start_in_standby: true,
+            ..Default::default()
+        };
+        let bridge = Arc::new(PreWakeVipBridge::new(true));
+        bridge.set_atod_calibrated(true);
+        let mut coord = PreWakeCoordinator::new(cfg, bridge, MockHooks::default());
+        let mut subsys = DaemonSubsystems::new(
+            MockAudioHardware::new(),
+            MockBacklightSink::new(),
+            ButtonRouterConfig::default(),
+            None,
         );
-        let dir = std::env::temp_dir().join(format!("gl-prewake-p14-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("fake-bt-fast-connect.sh");
-        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut engine = KodoEngine::new_live();
 
-        let mut hooks = LinuxPreWakeServiceHooks::with_bt_script(script);
-        hooks.enable_bt_auto_page();
-        assert!(hooks.has_active_bt_child());
-        // Second call while still running MUST deduplicate cleanly without leaking another child
-        hooks.enable_bt_auto_page();
-        assert!(hooks.has_active_bt_child());
+        // Exact supervisor.rs boot sequence: arm stealth BEFORE subsys.init(0)!
+        coord.arm_boot_stealth_before_init(false, false, 0, &mut subsys);
+        assert!(coord.bridge().is_audio_muted());
+        assert!(coord.bridge().is_stealth_dark());
+        subsys.init(0);
 
-        // Aborting services kills the process group and reaps the child with zero zombies!
-        hooks.stop_prewake_services();
-        assert!(!hooks.has_active_bt_child());
-        assert_eq!(hooks.pending_reap_count(), 0);
+        coord.initialize(false, false, 0, &mut subsys, &mut engine, 0.0);
+        assert_eq!(subsys.backlight.state().hardware_level, 0);
+        assert_eq!(engine.frame().night_scrim_alpha, 1.0);
+        assert!(coord.bridge().is_audio_muted());
+        assert!(subsys.audio.hardware().last_muted);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // 1. Door-open wake with healthy calibrated 12.5 V battery -> enters HeadlessPreWake.
+        coord.on_hal_event(
+            500,
+            CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 12_500 }),
+            &mut subsys,
+            &mut engine,
+            0.5,
+        );
+        let wake = coord.on_hal_event(
+            550,
+            CarEvent::Power(PowerEvent::DoorUnlockWake),
+            &mut subsys,
+            &mut engine,
+            0.55,
+        );
+        assert!(wake.entered_headless_prewake);
+        assert!(coord.bridge().is_audio_muted());
+        assert!(coord.bridge().is_stealth_dark());
+        assert_eq!(subsys.backlight.state().hardware_level, 0);
+        assert_eq!(engine.frame().night_scrim_alpha, 1.0);
+
+        // 2. Simulate `/init` background ALSA `amixer sset Line 4 unmute` race right before CarPlay
+        //    connects in the background!
+        let _ = subsys.audio.hardware_mut().set_output_mute(false);
+        assert!(!subsys.audio.hardware().last_muted);
+
+        // 3. Wireless CarPlay connects + decodes first frame silently behind bl=0 & scrim=1.0!
+        //    Kodo auto-switches to Screen::CarPlay while screen stays pitch-black and ALSA+TAU stay muted.
+        subsys.on_carplay_connected(true, 3_000, &mut engine, 3.0);
+        let cp_out = coord.on_carplay_stream_ready(3_000, true, &mut subsys, &mut engine, 3.0);
+        assert!(cp_out.suppress_usb_audio);
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+        assert_eq!(subsys.backlight.state().hardware_level, 0);
+        assert_eq!(engine.frame().night_scrim_alpha, 1.0);
+        assert!(
+            subsys.audio.hardware().last_muted,
+            "on_carplay_stream_ready MUST re-assert hardware codec mute across /init unmute race"
+        );
+        assert!(coord.bridge().is_audio_muted());
+        assert!(coord.bridge().is_stealth_dark());
+
+        // 4. Driver turns ACC ON at t=5_000 ms (note: subsys.tick() NEVER ran while dark, so
+        //    last_kodo_scrim_u8 is still 0!). Skip straight to reveal completion at t=5_250 ms
+        //    to verify night_scrim_alpha CANNOT stay stuck at 1.0!
+        let rev_out = coord.on_hal_event(
+            5_000,
+            CarEvent::Power(PowerEvent::AccChanged { on: true }),
+            &mut subsys,
+            &mut engine,
+            5.0,
+        );
+        assert!(rev_out.revealed_on_acc);
+        assert!(!coord.bridge().is_audio_muted());
+        assert!(!coord.bridge().is_stealth_dark());
+        assert!(!subsys.audio.hardware().last_muted);
+
+        coord.tick(5_250, &mut subsys, &mut engine, 5.25);
+        assert_eq!(coord.state(), PreWakeState::Awake);
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+        assert_eq!(
+            engine.frame().night_scrim_alpha,
+            0.0,
+            "stale night_scrim_alpha=1.0 bug must never leave CarPlay pitch-black on ACC reveal"
+        );
+        assert!(subsys.backlight.state().hardware_level >= 3_800);
+
+        // 5. Verify zero-ramp reveal (reveal_ramp_ms == 0) ALSO clears night_scrim_alpha immediately!
+        let cfg0 = PreWakeRuntimeConfig {
+            enabled: true,
+            start_in_standby: true,
+            reveal_ramp_ms: 0,
+            ..Default::default()
+        };
+        let bridge0 = Arc::new(PreWakeVipBridge::new(true));
+        bridge0.set_atod_calibrated(true);
+        let mut c0 = PreWakeCoordinator::new(cfg0, bridge0, MockHooks::default());
+        let mut s0 = DaemonSubsystems::new(
+            MockAudioHardware::new(),
+            MockBacklightSink::new(),
+            ButtonRouterConfig::default(),
+            None,
+        );
+        s0.init(0);
+        let mut e0 = KodoEngine::new_live();
+        c0.initialize(false, false, 0, &mut s0, &mut e0, 0.0);
+        assert_eq!(e0.frame().night_scrim_alpha, 1.0);
+        c0.on_hal_event(
+            1_000,
+            CarEvent::Power(PowerEvent::AccChanged { on: true }),
+            &mut s0,
+            &mut e0,
+            1.0,
+        );
+        assert_eq!(e0.frame().night_scrim_alpha, 0.0);
+        assert!(!c0.bridge().is_audio_muted());
+    }
+
+    #[test]
+    fn e2e_door_open_30s_no_acc_disconnects_preconnected_carplay_and_sleeps() {
+        let (mut coord, mut subsys, mut engine) = make_test_harness(true, true);
+        coord.initialize(false, false, 0, &mut subsys, &mut engine, 0.0);
+
+        // 1. Door-open enters 30 s HeadlessPreWake with healthy 12.5 V battery.
+        coord.on_hal_event(
+            1_000,
+            CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 12_500 }),
+            &mut subsys,
+            &mut engine,
+            1.0,
+        );
+        coord.on_hal_event(
+            1_050,
+            CarEvent::Power(PowerEvent::DoorUnlockWake),
+            &mut subsys,
+            &mut engine,
+            1.05,
+        );
+        assert_eq!(
+            coord.controller().remaining_prewake_ms(1_050),
+            Some(30_000)
+        );
+
+        // 2. Wireless CarPlay pre-connects silently in the background at t=4_000 ms.
+        subsys.on_carplay_connected(true, 4_000, &mut engine, 4.0);
+        coord.on_carplay_stream_ready(4_000, true, &mut subsys, &mut engine, 4.0);
+        while subsys.pop_continuity_cmd().is_some() {}
+        assert_eq!(subsys.backlight.state().hardware_level, 0);
+        assert!(coord.bridge().is_audio_muted());
+
+        // Keep ATOD fresh through 29 s -> still stealth, still holding power.
+        for t in [10_000u64, 19_000, 28_000] {
+            coord.on_hal_event(
+                t,
+                CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 12_450 }),
+                &mut subsys,
+                &mut engine,
+                t as f64 / 1000.0,
+            );
+        }
+        coord.tick(30_050, &mut subsys, &mut engine, 30.05);
+        assert!(matches!(coord.state(), PreWakeState::HeadlessPreWake { .. }));
+
+        // 3. Exact 30 s deadline without ACC ON (t=31_050 ms):
+        //    - Sends non-destructive DisconnectSession { clear_bt_last: false } so paired iPhone
+        //      is preserved and exits CarPlay cleanly instead of stalling on a half-open socket!
+        //    - Triggers persistence quiesce, drops hold_power, requests VIP 0.002 A deep sleep,
+        //      and keeps backlight=0 + audio_muted=true throughout.
+        let tout = coord.tick(31_050, &mut subsys, &mut engine, 31.05);
+        assert!(tout.timed_out);
+        assert!(tout.trigger_persist_quiesce);
+        assert!(!coord.bridge().is_holding_power());
+        assert!(coord.bridge().is_powerdown_requested());
+        assert_eq!(subsys.backlight.state().hardware_level, 0);
+        assert!(subsys.audio.hardware().last_muted);
+        assert!(coord.bridge().is_audio_muted());
+        assert_eq!(
+            coord
+                .bridge()
+                .vip_powerdown_decision(false, false, Some(Duration::from_secs(31)), None),
+            VipPowerdownDecision::Execute
+        );
+
+        let mut continuity_cmds = Vec::new();
+        while let Some(cmd) = subsys.pop_continuity_cmd() {
+            continuity_cmds.push(cmd);
+        }
+        assert!(
+            continuity_cmds.contains(
+                &greenlight_carplay::ipc::ContinuityCommand::DisconnectSession {
+                    clear_bt_last: false,
+                    bt_mac: None,
+                }
+            ),
+            "30 s stealth pre-wake timeout MUST send non-destructive DisconnectSession(clear_bt_last=false): {continuity_cmds:?}"
+        );
     }
 
     #[cfg(unix)]

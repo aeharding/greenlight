@@ -21,29 +21,27 @@ use greenlight_hal::{TunerBand, VehicleSettingKey, VehicleSettingValue};
 use greenlight_persist::{
     ACC_OFF_USB_POWER_CUT_WINDOW, AccessMode, AudioSource, AutoScreenOff, CMUBOOT_MARKER_FILE,
     CarPlayPairingRegistry, DATA_SUBDIR_NAME, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DeviceSafety,
-    DiscoveryConfig, FavoritesAction, GL_DATA_VOLUME_LABEL, HomeButtonMode, IntegrityError,
-    LoadStatus,
+    DiscoveryConfig, FavoritesAction, HomeButtonMode, IntegrityError, LoadStatus,
     MAX_BACKLIGHT_LEVEL, MAX_RADIO_PRESETS, MAX_VAULT_RECURSION_DEPTH, MAX_VEHICLE_PREF_KEY_LEN,
     MAX_VEHICLE_PREFERENCES, MockStoragePlatform, PairedController, PersistConfig, PersistError,
     PersistManager, PreservedMountFlags, QUIESCE_SYNC_REMOUNT_HEADROOM, QuiesceState,
-    SETTINGS_FILENAME, SETTINGS_SCHEMA_V1, ScreenOffGate, StorageError, StorageMode, StorageOp,
+    SETTINGS_FILENAME, SETTINGS_SCHEMA_V1, ScreenOffGate, StorageError, StorageMode,
     StoragePolicy, SysBlockInfo, UserSettings, VAULT_SCHEMA_V1, VAULTS_SUBDIR,
     VFAT_SECRET_MOUNT_OPTIONS, VaultBinding, VaultError, VaultFileEntry, VaultKind,
     VaultRestoreOutcome, VaultSnapshot, VaultSyncOutcome, WriteOutcome, atomic_write_file,
     atomic_write_file_on_dev, b64_decode, b64_encode, base_block_device, clamp_vault_file_mode,
     classify_device, compute_frame_crc32, crc32, decode_framed, discover_storage, encode_framed,
-    find_mount_for_path, mount_options_for_fstype, parse_ext4_volume_label, parse_proc_mounts,
-    read_regular_bounded,
-    restore_vault_from_disk, save_double_buffered, save_double_buffered_on_dev,
-    spawn_quiesce_mounted_only, sync_vault_to_disk, validate_vault_rel_path,
-    verify_mount_boundary_stat, verify_removable_dir, zeroize_bytes, zeroize_string,
+    find_mount_for_path, mount_options_for_fstype, parse_proc_mounts, read_regular_bounded,
+    restore_vault_from_disk, save_double_buffered, save_double_buffered_on_dev, sync_vault_to_disk,
+    validate_vault_rel_path, verify_mount_boundary_stat, verify_removable_dir, zeroize_bytes,
+    zeroize_string,
 };
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 static TEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -866,9 +864,7 @@ fn p0_1_zero_brick_guard_rejects_traversal_symlinks_unmounted_mp_and_st_dev_mism
         access_mode: AccessMode::ReadWrite,
         explicit_dir: None,
         candidate_mounts: vec![mnt.path().to_path_buf()],
-        candidate_devices: Vec::new(),
         allow_auto_mount: false,
-        ..DiscoveryConfig::default()
     };
     let mode = discover_storage(&cfg, &mut plat);
     assert!(
@@ -963,84 +959,10 @@ fn p0_2_device_symlink_canonicalization_cmuboot_skip_and_automount_umount_cleanu
         access_mode: AccessMode::ReadWrite,
         explicit_dir: None,
         candidate_mounts: vec![boot_mnt.path().to_path_buf()],
-        candidate_devices: Vec::new(),
         allow_auto_mount: false,
-        ..DiscoveryConfig::default()
     };
     assert!(!discover_storage(&cfg_boot, &mut plat_boot).is_persistent());
     assert!(!boot_mnt.path().join(DATA_SUBDIR_NAME).exists());
-
-    // Case C: Auto-mount of a partition containing `cmu-boot.toml` MUST call `umount` immediately
-    // even if a spoofed ext4 header carried the `GL_DATA` label!
-    let auto_boot = TempDir::new("p0-2-auto-cmuboot");
-    fs::write(auto_boot.path().join(CMUBOOT_MARKER_FILE), b"boot=true\n").unwrap();
-    let mut plat_auto_boot = MockStoragePlatform {
-        proc_mounts: "rootfs / rootfs rw 0 0\n".into(),
-        existing_devices: vec![PathBuf::from("/dev/sda1")],
-        ..MockStoragePlatform::default()
-    };
-    plat_auto_boot.sys_blocks.insert("sda".into(), usb_sd_sys());
-    plat_auto_boot
-        .ext4_labels
-        .insert(PathBuf::from("/dev/sda1"), GL_DATA_VOLUME_LABEL.into());
-    let cfg_auto_boot = DiscoveryConfig {
-        policy: StoragePolicy::RemovableOnly,
-        access_mode: AccessMode::ReadWrite,
-        explicit_dir: None,
-        candidate_mounts: Vec::new(),
-        candidate_devices: vec!["sda1".into()],
-        auto_mount_target: auto_boot.path().to_path_buf(),
-        allow_auto_mount: true,
-    };
-    assert!(!discover_storage(&cfg_auto_boot, &mut plat_auto_boot).is_persistent());
-    assert_eq!(
-        plat_auto_boot.ops,
-        vec![
-            StorageOp::MountRemovable {
-                dev: PathBuf::from("/dev/sda1"),
-                mount_point: auto_boot.path().to_path_buf(),
-                fstype: "ext4".into(),
-            },
-            StorageOp::Umount(auto_boot.path().to_path_buf()),
-        ]
-    );
-    assert!(!auto_boot.path().join(DATA_SUBDIR_NAME).exists());
-
-    // Case D: Auto-mount where post-mount verification fails MUST call `umount` (never leak mount)!
-    let auto_fail = TempDir::new("p0-2-auto-fail");
-    let mut plat_fail = MockStoragePlatform {
-        proc_mounts: "rootfs / rootfs rw 0 0\n".into(),
-        existing_devices: vec![PathBuf::from("/dev/sda4")],
-        ..MockStoragePlatform::default()
-    };
-    plat_fail.sys_blocks.insert("sda".into(), usb_sd_sys());
-    plat_fail
-        .ext4_labels
-        .insert(PathBuf::from("/dev/sda4"), GL_DATA_VOLUME_LABEL.into());
-    plat_fail
-        .unmounted_mount_points
-        .insert(auto_fail.path().to_path_buf());
-    let cfg_fail = DiscoveryConfig {
-        policy: StoragePolicy::RemovableOnly,
-        access_mode: AccessMode::ReadWrite,
-        explicit_dir: None,
-        candidate_mounts: Vec::new(),
-        candidate_devices: vec!["sda4".into()],
-        auto_mount_target: auto_fail.path().to_path_buf(),
-        allow_auto_mount: true,
-    };
-    assert!(!discover_storage(&cfg_fail, &mut plat_fail).is_persistent());
-    assert_eq!(
-        plat_fail.ops,
-        vec![
-            StorageOp::MountRemovable {
-                dev: PathBuf::from("/dev/sda4"),
-                mount_point: auto_fail.path().to_path_buf(),
-                fstype: "ext4".into(),
-            },
-            StorageOp::Umount(auto_fail.path().to_path_buf()),
-        ]
-    );
 }
 
 #[test]
@@ -1066,14 +988,12 @@ fn discovery_rejects_internal_emmc_prefers_p4_removable_and_falls_back_to_in_mem
         access_mode: AccessMode::ReadWrite,
         explicit_dir: None,
         candidate_mounts: vec![fake_mnt.path().to_path_buf()],
-        candidate_devices: Vec::new(),
         allow_auto_mount: false,
-        ..DiscoveryConfig::default()
     };
     let mode_emmc = discover_storage(&cfg_emmc, &mut plat_emmc);
     assert!(!mode_emmc.is_persistent());
 
-    // Case B: Mountpoint backed by removable USB SD p4 (/dev/sda4) -> ACCEPTED!
+    // Case B: Mountpoint backed by removable USB media -> ACCEPTED!
     let mut plat_sd = MockStoragePlatform {
         proc_mounts: format!(
             "rootfs / rootfs rw 0 0\n/dev/sda4 {mnt_str} ext4 rw,noatime,sync 0 0\n"
@@ -1094,85 +1014,10 @@ fn discovery_rejects_internal_emmc_prefers_p4_removable_and_falls_back_to_in_mem
             && mount_point.as_deref() == Some(fake_mnt.path())
     ));
 
-    // Case C: Auto-mount strictly requires ext4 label `GL_DATA` and prefers `sda4`!
-    let auto_mp = TempDir::new("auto-mnt-p4");
-    let mut plat_auto = MockStoragePlatform {
-        proc_mounts: "rootfs / rootfs rw 0 0\n".into(),
-        existing_devices: vec![PathBuf::from("/dev/sda1"), PathBuf::from("/dev/sda4")],
-        ..MockStoragePlatform::default()
-    };
-    plat_auto.sys_blocks.insert("sda".into(), usb_sd_sys());
-    plat_auto
-        .ext4_labels
-        .insert(PathBuf::from("/dev/sda4"), GL_DATA_VOLUME_LABEL.into());
-    let cfg_auto = DiscoveryConfig {
-        policy: StoragePolicy::RemovableOnly,
-        access_mode: AccessMode::ReadWrite,
-        explicit_dir: None,
-        candidate_mounts: Vec::new(),
-        candidate_devices: vec!["sda4".into(), "sda1".into()],
-        auto_mount_target: auto_mp.path().to_path_buf(),
-        allow_auto_mount: true,
-    };
-    let mode_auto = discover_storage(&cfg_auto, &mut plat_auto);
-    assert!(mode_auto.is_persistent());
-    assert_eq!(
-        plat_auto.ops,
-        vec![StorageOp::MountRemovable {
-            dev: PathBuf::from("/dev/sda4"),
-            mount_point: auto_mp.path().to_path_buf(),
-            fstype: "ext4".into(),
-        }]
-    );
-
-    // Case D (P0-2 live-bench regression): Unlabeled / vfat USB stick (`/dev/sdb1`) or non-`GL_DATA`
-    // ext4 partition (`/dev/sda2` `GL_SYS_A`) MUST NEVER be auto-mounted onto `/mnt/data`!
-    let hijacked_mp = TempDir::new("p0-2-no-vfat-hijack");
-    let mut plat_usb_stick = MockStoragePlatform {
-        proc_mounts: "rootfs / rootfs rw 0 0\n".into(),
-        existing_devices: vec![PathBuf::from("/dev/sdb1"), PathBuf::from("/dev/sda2")],
-        ..MockStoragePlatform::default()
-    };
-    plat_usb_stick.sys_blocks.insert("sdb".into(), usb_sd_sys());
-    plat_usb_stick.sys_blocks.insert("sda".into(), usb_sd_sys());
-    plat_usb_stick
-        .ext4_labels
-        .insert(PathBuf::from("/dev/sda2"), "GL_SYS_A".into());
-    let cfg_no_hijack = DiscoveryConfig {
-        policy: StoragePolicy::RemovableOnly,
-        access_mode: AccessMode::ReadWrite,
-        explicit_dir: None,
-        candidate_mounts: Vec::new(),
-        candidate_devices: vec!["sdb1".into(), "sda2".into()],
-        auto_mount_target: hijacked_mp.path().to_path_buf(),
-        allow_auto_mount: true,
-    };
-    assert!(!discover_storage(&cfg_no_hijack, &mut plat_usb_stick).is_persistent());
-    assert!(
-        plat_usb_stick.ops.is_empty(),
-        "must never call mount(2) on non-GL_DATA devices, got {:?}",
-        plat_usb_stick.ops
-    );
-
-    // Verify pure-Rust ext4 superblock label parser matches `GL_DATA` and rejects FAT32/vfat headers
-    let mut ext4_hdr = [0u8; 2048];
-    ext4_hdr[1024 + 0x38] = 0x53;
-    ext4_hdr[1024 + 0x39] = 0xEF;
-    ext4_hdr[1024 + 0x78..1024 + 0x7F].copy_from_slice(b"GL_DATA");
-    assert_eq!(parse_ext4_volume_label(&ext4_hdr).as_deref(), Some("GL_DATA"));
-
-    let mut fat32_hdr = [0u8; 2048];
-    fat32_hdr[510] = 0x55;
-    fat32_hdr[511] = 0xAA;
-    fat32_hdr[0x42] = 0x29;
-    fat32_hdr[0x52..0x57].copy_from_slice(b"FAT32");
-    fat32_hdr[0x47..0x52].copy_from_slice(b"USB_MUSIC  ");
-    assert_eq!(parse_ext4_volume_label(&fat32_hdr), None);
-
-    // Default DiscoveryConfig must never include `/mnt/usb` or `sdb1`/`sda1` vfat candidates!
+    // Default DiscoveryConfig must never auto-mount or include `/mnt/usb`!
     let def_cfg = DiscoveryConfig::default();
+    assert!(!def_cfg.allow_auto_mount);
     assert!(!def_cfg.candidate_mounts.iter().any(|p| p == Path::new("/mnt/usb")));
-    assert!(!def_cfg.candidate_devices.iter().any(|d| d == "sdb1" || d == "sda1"));
 
     // P2-3: Mount path lookup & `/proc/mounts` unescaping (spaces, tabs, newlines, backslashes)
     let parsed = parse_proc_mounts(
@@ -1222,9 +1067,7 @@ fn p1_4_read_only_access_mode_accepts_ro_mount_with_zero_writes() {
             access_mode: AccessMode::ReadOnly,
             explicit_dir: None,
             candidate_mounts: vec![ro_mnt.path().to_path_buf()],
-            candidate_devices: Vec::new(),
             allow_auto_mount: false,
-            ..DiscoveryConfig::default()
         },
         vaults: vec![VaultBinding::bluez(bt_dst.path())],
     };
@@ -1583,9 +1426,7 @@ fn acc_off_quiesce_flushes_dirty_state_syncs_fs_remounts_ro_and_defers_later_wri
             access_mode: AccessMode::ReadWrite,
             explicit_dir: None,
             candidate_mounts: vec![mnt.path().to_path_buf()],
-            candidate_devices: Vec::new(),
             allow_auto_mount: false,
-            ..DiscoveryConfig::default()
         },
         vaults: vec![VaultBinding::bluez(bt_live.path())],
     };
@@ -1659,9 +1500,7 @@ fn quiesce_with_tight_budget_reserves_headroom_for_syncfs_and_remount_ro() {
             access_mode: AccessMode::ReadWrite,
             explicit_dir: None,
             candidate_mounts: vec![mnt.path().to_path_buf()],
-            candidate_devices: Vec::new(),
             allow_auto_mount: false,
-            ..DiscoveryConfig::default()
         },
         vaults: Vec::new(),
     };
@@ -1709,9 +1548,7 @@ fn p0_4_quiesce_partial_state_honestly_retries_ebusy_and_preserves_mount_flags()
             access_mode: AccessMode::ReadWrite,
             explicit_dir: None,
             candidate_mounts: vec![mnt.path().to_path_buf()],
-            candidate_devices: Vec::new(),
             allow_auto_mount: false,
-            ..DiscoveryConfig::default()
         },
         vaults: Vec::new(),
     };
@@ -1738,9 +1575,9 @@ fn p0_4_quiesce_partial_state_honestly_retries_ebusy_and_preserves_mount_flags()
 }
 
 #[test]
-fn p0_4_quiesce_mounted_only_and_worker_never_automount_or_probe() {
-    // Even if `allow_auto_mount: true` and `/dev/sda4` exists unmounted, `quiesce_mounted_only`
-    // MUST NEVER auto-mount or probe during ACC-OFF!
+fn p0_4_quiesce_mounted_only_never_automounts_or_creates_data_dir() {
+    // Unmounted partition -> InMemory no-op; already-mounted RW partition -> syncs + remounts RO
+    // without creating `greenlight-data`!
     let auto_mp = TempDir::new("p0-4-no-automount");
     let mut plat = MockStoragePlatform {
         proc_mounts: "rootfs / rootfs rw 0 0\n".into(),
@@ -1755,15 +1592,13 @@ fn p0_4_quiesce_mounted_only_and_worker_never_automount_or_probe() {
             access_mode: AccessMode::ReadWrite,
             explicit_dir: None,
             candidate_mounts: vec![auto_mp.path().to_path_buf()],
-            candidate_devices: vec!["sda4".into()],
-            auto_mount_target: auto_mp.path().to_path_buf(),
             allow_auto_mount: true,
         },
         vaults: Vec::new(),
     };
 
     let rep = PersistManager::quiesce_mounted_only(
-        cfg.clone(),
+        cfg,
         Box::new(plat),
         Instant::now(),
         DEFAULT_ACC_OFF_QUIESCE_BUDGET,
@@ -1772,38 +1607,33 @@ fn p0_4_quiesce_mounted_only_and_worker_never_automount_or_probe() {
     assert!(rep.within_power_cut_window);
     assert!(!auto_mp.path().join(DATA_SUBDIR_NAME).exists());
 
-    // Isolated worker thread (`spawn_quiesce_mounted_only`) completes cleanly without blocking!
-    let mounted = TempDir::new("p0-4-worker-mnt");
+    let mounted = TempDir::new("p0-4-mounted-only");
     let mounted_str = mounted.path().to_str().unwrap();
-    let mut plat_worker = MockStoragePlatform {
+    let mut plat_mounted = MockStoragePlatform {
         proc_mounts: format!("/dev/sda4 {mounted_str} ext4 rw,noatime,sync 0 0\n"),
         ..MockStoragePlatform::default()
     };
-    plat_worker.sys_blocks.insert("sda".into(), usb_sd_sys());
-    let cfg_worker = PersistConfig {
+    plat_mounted.sys_blocks.insert("sda".into(), usb_sd_sys());
+    let cfg_mounted = PersistConfig {
         discovery: DiscoveryConfig {
             policy: StoragePolicy::RemovableOnly,
             access_mode: AccessMode::QuiesceFast,
             explicit_dir: None,
             candidate_mounts: vec![mounted.path().to_path_buf()],
-            candidate_devices: Vec::new(),
             allow_auto_mount: false,
-            ..DiscoveryConfig::default()
         },
         vaults: Vec::new(),
     };
-    let task = spawn_quiesce_mounted_only(
-        cfg_worker,
-        Box::new(plat_worker),
+    let wrep = PersistManager::quiesce_mounted_only(
+        cfg_mounted,
+        Box::new(plat_mounted),
+        Instant::now(),
         DEFAULT_ACC_OFF_QUIESCE_BUDGET,
-    )
-    .unwrap();
-    let wrep = task.wait_timeout(Duration::from_secs(2)).unwrap();
+    );
     assert!(wrep.storage_was_persistent);
     assert!(wrep.filesystem_synced);
     assert!(wrep.remounted_read_only);
     assert!(wrep.within_power_cut_window);
-    // Notice `greenlight-data` was NOT created during QuiesceFast!
     assert!(!mounted.path().join(DATA_SUBDIR_NAME).exists());
 }
 
@@ -2027,10 +1857,10 @@ fn cli_end_to_end_status_sync_restore_settings_ro_and_quiesce() {
 }
 
 #[test]
-fn issue27_display_settings_timezone_wpa2_psk_and_pending_quiesce_resume() {
+fn issue27_display_settings_timezone_wpa2_psk_and_quiesce_resume() {
     use greenlight_persist::{
-        DEFAULT_TIMEZONE, IlluminationMode, PendingQuiesceState, generate_wpa2_passphrase,
-        sanitize_timezone, spawn_quiesce_mounted_only_with_pending, validate_wpa2_passphrase,
+        DEFAULT_TIMEZONE, IlluminationMode, generate_wpa2_passphrase, sanitize_timezone,
+        validate_wpa2_passphrase,
     };
 
     // Timezone sanitization blocks injection & control characters
@@ -2066,31 +1896,20 @@ fn issue27_display_settings_timezone_wpa2_psk_and_pending_quiesce_resume() {
     assert!(ds_compat.time_format_24h);
     assert_eq!(ds_compat.timezone, DEFAULT_TIMEZONE);
 
-    // PendingQuiesceState flushes dirty settings on isolated worker + mark_externally_quiesced -> resume_writable
-    let dir = TempDir::new("issue27-pending-quiesce");
+    // Deferred dirty settings flush inside quiesce_for_power_loss -> resume_writable
+    let dir = TempDir::new("issue27-quiesce");
     let mut mgr = PersistManager::open(
         PersistConfig::for_explicit_dir(dir.path()),
         Box::new(MockStoragePlatform::default()),
     );
-    let mut dirty = UserSettings::default();
-    dirty.display.illumination_mode = IlluminationMode::Day;
-    dirty.display.time_format_24h = true;
-    dirty.display.timezone = "PST8PDT,M3.2.0,M11.1.0".into();
-    let task = spawn_quiesce_mounted_only_with_pending(
-        PersistConfig::for_explicit_dir(dir.path()),
-        Box::new(MockStoragePlatform::default()),
-        DEFAULT_ACC_OFF_QUIESCE_BUDGET,
-        PendingQuiesceState {
-            settings: Some((dirty.clone(), mgr.settings_generation())),
-            pairings: None,
-            ..PendingQuiesceState::default()
-        },
-    )
-    .unwrap();
-    let rep = task.wait_timeout(Duration::from_secs(2)).unwrap();
+    mgr.mutate_settings_deferred(|s| {
+        s.display.illumination_mode = IlluminationMode::Day;
+        s.display.time_format_24h = true;
+        s.display.timezone = "PST8PDT,M3.2.0,M11.1.0".into();
+    });
+    let rep = mgr.quiesce_for_power_loss(DEFAULT_ACC_OFF_QUIESCE_BUDGET);
     assert!(rep.flushed_settings);
     assert!(rep.within_power_cut_window);
-    mgr.mark_externally_quiesced(&rep);
     assert_eq!(mgr.quiesce_state(), QuiesceState::ReadOnlyQuiesced);
     mgr.resume_writable().unwrap();
     assert_eq!(mgr.quiesce_state(), QuiesceState::Active);
@@ -2106,10 +1925,8 @@ fn issue27_display_settings_timezone_wpa2_psk_and_pending_quiesce_resume() {
 }
 
 #[test]
-fn issue27_audit_regressions_monotonic_ro_cancel_remount_clear_vault_tz_and_psk_lock() {
-    use greenlight_persist::{DEFAULT_TIMEZONE, PendingQuiesceState};
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+fn issue27_audit_regressions_tz_sanitization_resume_ro_and_psk_lock() {
+    use greenlight_persist::DEFAULT_TIMEZONE;
 
     // 1. P2-4: `sanitize_timezone` rejects leading `/` and `..` traversal segments
     let mut s = UserSettings::default();
@@ -2123,59 +1940,7 @@ fn issue27_audit_regressions_monotonic_ro_cancel_remount_clear_vault_tz_and_psk_
     s.sanitize();
     assert_eq!(s.display.timezone, "America/Chicago");
 
-    // 2. P0-3: `mark_externally_quiesced` monotonically preserves `remounted_read_only` AND
-    //    `resume_writable` inspects `/proc/mounts` `ro` to guarantee `remount_read_write`!
-    let mnt = TempDir::new("issue27-p03-ro-strand");
-    let mnt_str = mnt.path().to_str().unwrap();
-    let mut plat = MockStoragePlatform {
-        proc_mounts: format!("/dev/sda4 {mnt_str} ext4 rw,noatime 0 0\n"),
-        ..MockStoragePlatform::default()
-    };
-    plat.sys_blocks.insert("sda".into(), usb_sd_sys());
-    let cfg = PersistConfig {
-        discovery: DiscoveryConfig {
-            policy: StoragePolicy::RemovableOnly,
-            access_mode: AccessMode::ReadWrite,
-            explicit_dir: None,
-            candidate_mounts: vec![mnt.path().to_path_buf()],
-            candidate_devices: Vec::new(),
-            allow_auto_mount: false,
-            ..DiscoveryConfig::default()
-        },
-        vaults: Vec::new(),
-    };
-    let mut mgr = PersistManager::open(cfg, Box::new(plat));
-    assert!(mgr.storage_mode().is_persistent());
-
-    let rep1 = greenlight_persist::QuiesceReport {
-        elapsed: Duration::from_millis(5),
-        within_power_cut_window: true,
-        storage_was_persistent: true,
-        flushed_settings: false,
-        flushed_pairings: false,
-        synced_vaults: Vec::new(),
-        skipped_due_to_budget: false,
-        filesystem_synced: true,
-        remounted_read_only: true,
-        warnings: Vec::new(),
-    };
-    // Simulated second quiesce seeing an already-RO mount (remounted_read_only: false)
-    let rep2 = greenlight_persist::QuiesceReport {
-        remounted_read_only: false,
-        ..rep1.clone()
-    };
-    mgr.mark_externally_quiesced(&rep1);
-    assert_eq!(mgr.quiesce_state(), QuiesceState::ReadOnlyQuiesced);
-    mgr.mark_externally_quiesced(&rep2);
-    assert_eq!(
-        mgr.quiesce_state(),
-        QuiesceState::ReadOnlyQuiesced,
-        "second quiesce must NEVER downgrade ReadOnlyQuiesced -> remounted_read_only=false"
-    );
-    mgr.resume_writable().unwrap();
-    assert_eq!(mgr.quiesce_state(), QuiesceState::Active);
-
-    // Also verify `/proc/mounts` `ro` triggers `remount_read_write` even if state looked Active!
+    // 2. Quiesce RO -> resume_writable restores Active cleanly
     let mnt_ro = TempDir::new("issue27-p03-proc-ro");
     let mnt_ro_str = mnt_ro.path().to_str().unwrap();
     let mut plat_ro = MockStoragePlatform {
@@ -2190,89 +1955,17 @@ fn issue27_audit_regressions_monotonic_ro_cancel_remount_clear_vault_tz_and_psk_
                 access_mode: AccessMode::ReadWrite,
                 explicit_dir: None,
                 candidate_mounts: vec![mnt_ro.path().to_path_buf()],
-                candidate_devices: Vec::new(),
                 allow_auto_mount: false,
-                ..DiscoveryConfig::default()
             },
             vaults: Vec::new(),
         },
         Box::new(plat_ro),
     );
-    // Remount RO directly via platform so mock `/proc/mounts` flips to `ro` while mgr is still Active
     let _ = mgr_ro.quiesce_for_power_loss(DEFAULT_ACC_OFF_QUIESCE_BUDGET);
     mgr_ro.resume_writable().unwrap();
     assert_eq!(mgr_ro.quiesce_state(), QuiesceState::Active);
 
-    // 3. P0-3: `PendingQuiesceState.cancel_remount` suppresses `remount_read_only` on ACC bounce
-    let mnt_cancel = TempDir::new("issue27-p03-cancel");
-    let mnt_cancel_str = mnt_cancel.path().to_str().unwrap();
-    let make_plat_c = || {
-        let mut p = MockStoragePlatform {
-            proc_mounts: format!("/dev/sda4 {mnt_cancel_str} ext4 rw,noatime 0 0\n"),
-            ..MockStoragePlatform::default()
-        };
-        p.sys_blocks.insert("sda".into(), usb_sd_sys());
-        p
-    };
-    let cfg_c = PersistConfig {
-        discovery: DiscoveryConfig {
-            policy: StoragePolicy::RemovableOnly,
-            access_mode: AccessMode::ReadWrite,
-            explicit_dir: None,
-            candidate_mounts: vec![mnt_cancel.path().to_path_buf()],
-            candidate_devices: Vec::new(),
-            allow_auto_mount: false,
-            ..DiscoveryConfig::default()
-        },
-        vaults: Vec::new(),
-    };
-    let _ = PersistManager::open(cfg_c.clone(), Box::new(make_plat_c()));
-    let cancel_flag = Arc::new(AtomicBool::new(true));
-    let rep_cancelled = PersistManager::quiesce_mounted_only_with_pending(
-        cfg_c,
-        Box::new(make_plat_c()),
-        Instant::now(),
-        DEFAULT_ACC_OFF_QUIESCE_BUDGET,
-        PendingQuiesceState {
-            cancel_remount: Some(cancel_flag),
-            ..PendingQuiesceState::default()
-        },
-    );
-    assert!(rep_cancelled.filesystem_synced);
-    assert!(
-        !rep_cancelled.remounted_read_only,
-        "cancelled ACC-OFF bounce must skip MS_REMOUNT|MS_RDONLY"
-    );
-
-    // 4. P2-1: `PendingQuiesceState.vaults_to_clear` clears persisted vault on disk even when runtime dir is empty
-    let dir_v = TempDir::new("issue27-p21-vault-clear");
-    let rt_v = TempDir::new("issue27-p21-rt-vault");
-    fs::write(rt_v.path().join("pair.key"), b"secret-pairing").unwrap();
-    let mut cfg_v = PersistConfig::for_explicit_dir(dir_v.path());
-    cfg_v.vaults = vec![VaultBinding::carplay_homekit(rt_v.path())];
-    let mgr_v = PersistManager::open(cfg_v.clone(), Box::new(MockStoragePlatform::default()));
-    mgr_v.sync_all_vaults().unwrap();
-    // Simulate unpair right before ACC-OFF: runtime dir emptied, clear queued in PendingQuiesceState
-    fs::remove_file(rt_v.path().join("pair.key")).unwrap();
-    let rep_clear = PersistManager::quiesce_mounted_only_with_pending(
-        cfg_v.clone(),
-        Box::new(MockStoragePlatform::default()),
-        Instant::now(),
-        DEFAULT_ACC_OFF_QUIESCE_BUDGET,
-        PendingQuiesceState {
-            vaults_to_clear: vec![VaultKind::CarPlayHomeKit],
-            ..PendingQuiesceState::default()
-        },
-    );
-    assert!(rep_clear.synced_vaults.contains(&VaultKind::CarPlayHomeKit));
-    let mgr_v2 = PersistManager::open(cfg_v, Box::new(MockStoragePlatform::default()));
-    mgr_v2.restore_all_vaults().unwrap();
-    assert!(
-        !rt_v.path().join("pair.key").exists(),
-        "cleared vault must NOT resurrect on next boot"
-    );
-
-    // 5. P1-1: Concurrent `ensure_carplay_wifi_passphrase()` across two managers on same `data_dir`
+    // 3. P1-1: Concurrent `ensure_carplay_wifi_passphrase()` across two managers on same `data_dir`
     //    converges on the exact same passphrase (no PSK_A vs PSK_B first-boot race)!
     let dir_psk = TempDir::new("issue27-p11-psk-lock");
     let mut m1 = PersistManager::open(
@@ -2345,9 +2038,7 @@ fn real_silicon_acc_off_usb_disconnect_emits_clear_quiesce_diagnostic_and_handle
             access_mode: AccessMode::ReadWrite,
             explicit_dir: None,
             candidate_mounts: vec![mnt.path().to_path_buf()],
-            candidate_devices: Vec::new(),
             allow_auto_mount: false,
-            ..DiscoveryConfig::default()
         },
         vaults: Vec::new(),
     };
@@ -2392,9 +2083,7 @@ fn real_silicon_acc_off_usb_disconnect_emits_clear_quiesce_diagnostic_and_handle
             access_mode: AccessMode::QuiesceFast,
             explicit_dir: None,
             candidate_mounts: vec![ro_mnt.path().to_path_buf()],
-            candidate_devices: Vec::new(),
             allow_auto_mount: false,
-            ..DiscoveryConfig::default()
         },
         vaults: Vec::new(),
     };
@@ -2427,9 +2116,7 @@ fn real_silicon_acc_off_usb_disconnect_emits_clear_quiesce_diagnostic_and_handle
             access_mode: AccessMode::QuiesceFast,
             explicit_dir: None,
             candidate_mounts: vec![ro_mnt.path().to_path_buf(), rw_secondary.path().to_path_buf()],
-            candidate_devices: Vec::new(),
             allow_auto_mount: false,
-            ..DiscoveryConfig::default()
         },
         vaults: Vec::new(),
     };

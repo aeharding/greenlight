@@ -55,10 +55,9 @@ pub use live_usb::{
 };
 pub use manager::{
     ACC_OFF_USB_POWER_CUT_WINDOW, CARPLAY_PAIRINGS_FILENAME, DEFAULT_ACC_OFF_QUIESCE_BUDGET,
-    LoadStatus, MAX_PAIRINGS_BYTES, MAX_SETTINGS_BYTES, PendingQuiesceState, PersistConfig,
-    PersistError, PersistManager, QUIESCE_SYNC_REMOUNT_HEADROOM, QuiesceReport, QuiesceState,
-    QuiesceTask, SETTINGS_FILENAME, WriteOutcome, spawn_quiesce_mounted_only,
-    spawn_quiesce_mounted_only_with_pending,
+    LoadStatus, MAX_PAIRINGS_BYTES, MAX_SETTINGS_BYTES, PersistConfig, PersistError,
+    PersistManager, QUIESCE_SYNC_REMOUNT_HEADROOM, QuiesceReport, QuiesceState, SETTINGS_FILENAME,
+    WriteOutcome,
 };
 pub use schema::{
     AM_MAX_KHZ, AM_MIN_KHZ, AudioSettings, AudioSource, AutoScreenOff, CARPLAY_PAIRINGS_SCHEMA_V1,
@@ -71,11 +70,11 @@ pub use schema::{
 };
 pub use storage::{
     AccessMode, CMUBOOT_MARKER_FILE, DATA_SUBDIR_NAME, DEFAULT_DATA_MOUNT, DeviceSafety,
-    DiscoveryConfig, GL_DATA_VOLUME_LABEL, MockStoragePlatform, MountEntry, PreservedMountFlags,
-    StorageError, StorageMode, StorageOp, StoragePlatform, StoragePolicy, SysBlockInfo,
+    DiscoveryConfig, MockStoragePlatform, MountEntry, PreservedMountFlags, StorageError,
+    StorageMode, StorageOp, StoragePlatform, StoragePolicy, SysBlockInfo,
     VFAT_SECRET_MOUNT_OPTIONS, base_block_device, classify_device, discover_storage,
     find_mount_for_path, is_cmu_boot_partition, mount_options_for_fstype, native_storage_platform,
-    parse_ext4_volume_label, parse_proc_mounts, verify_mount_boundary_stat, verify_removable_dir,
+    parse_proc_mounts, verify_mount_boundary_stat, verify_removable_dir,
     verify_removable_dir_with_mode,
 };
 pub use vault::{

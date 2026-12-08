@@ -32,8 +32,8 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use greenlight_persist::{
-    Boot1Policy, Boot1Store, DEFAULT_BOOT1_DEVICE, DeviceSafety, MountEntry, StoragePlatform,
-    base_block_device, classify_device, parse_proc_mounts,
+    Boot1Store, DeviceSafety, MountEntry, StoragePlatform, base_block_device, classify_device,
+    parse_proc_mounts,
 };
 use greenlight_sync::crypto::{
     CryptoError, Ed25519PublicKey, Ed25519Signature, Sha256, Sha256Digest,
@@ -1689,17 +1689,6 @@ pub fn scan_mounted_usb_state(
     }
 }
 
-/// Scan mounted `ro,noexec,nosuid,nodev` removable FAT32 USB mounts from `/proc/mounts`
-/// (strictly passive, zero writes, zero auto-exec).
-pub fn scan_mounted_usb_keys(
-    proc_mounts: &str,
-    platform: &dyn StoragePlatform,
-    verifier: &UsbKeyVerifier,
-    initial_mount_paths: &BTreeSet<String>,
-) -> Option<VerifiedUsbKeyInfo> {
-    scan_mounted_usb_state(proc_mounts, platform, verifier, initial_mount_paths).verified_key
-}
-
 /// Re-verify a previously accepted USB Key directly against live `/proc/mounts` AND disk
 /// immediately prior to `kexec-stock` (Check #2 TOCTOU defense: ensures the mount is still
 /// `ro,noexec,nosuid,nodev` removable FAT32 AND Ed25519 + SHA-256 + `manifest_sha256` still match).
@@ -1874,20 +1863,6 @@ impl SystemLifecycleController {
         }
     }
 
-    pub fn from_live_cmu_env() -> Self {
-        let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
-        let install_mode = detect_install_mode_from_cmdline(&cmdline);
-        let bench_override = detect_bench_override_from_cmdline(&cmdline);
-        let boot1_store = Boot1Store::open(DEFAULT_BOOT1_DEVICE, Boot1Policy::HardwareBoot1Only).ok();
-        Self::new(
-            install_mode,
-            bench_override,
-            PathBuf::from(DEFAULT_STOCK_FFX00_BACKUP_PATH),
-            boot1_store,
-            UsbKeyVerifier::production_default(),
-        )
-    }
-
     pub fn telemetry_mut(&mut self) -> &mut VehicleSafetyTelemetry {
         &mut self.telemetry
     }
@@ -1910,22 +1885,6 @@ impl SystemLifecycleController {
 
     pub fn stock_backup_path(&self) -> &Path {
         &self.stock_backup_path
-    }
-
-    pub fn set_storage_state_with_boot1(
-        &mut self,
-        sd_gl_data_mounted: bool,
-        boot1_active: bool,
-        sd_card_inserted: bool,
-        optional_sd_maps_present: bool,
-    ) {
-        self.set_storage_state_with_backends(
-            sd_gl_data_mounted,
-            boot1_active,
-            false,
-            sd_card_inserted,
-            optional_sd_maps_present,
-        );
     }
 
     pub fn set_storage_state_with_backends(
@@ -2058,23 +2017,6 @@ impl SystemLifecycleController {
         }
     }
 
-    pub fn set_storage_state(
-        &mut self,
-        sd_gl_data_mounted: bool,
-        sd_card_inserted: bool,
-        optional_sd_maps_present: bool,
-    ) {
-        self.sd_card_inserted = sd_card_inserted;
-        self.optional_sd_maps_present = optional_sd_maps_present;
-        self.storage_mode = if sd_gl_data_mounted {
-            SystemStorageMode::SdCardData
-        } else if self.boot1_available {
-            SystemStorageMode::InternalPersistent
-        } else {
-            SystemStorageMode::TemporaryRam
-        };
-    }
-
     /// Pure O(1) in-memory update; sets `pending_clear_first_boot_flag` for asynchronous
     /// off-lock persistence on `gl-persist-worker` (NEVER performs eMMC I/O under lock!).
     pub fn set_first_boot_usb_present(&mut self, present: bool) {
@@ -2175,122 +2117,6 @@ impl SystemLifecycleController {
             transition: self.transition,
             interlocks,
         }
-    }
-
-    /// Execute a double-checked fail-closed lifecycle transition:
-    /// 1. **Interlock Check #1 (UI/IPC request entry):** verifies all hardware interlocks +
-    ///    embedded Stock backup (+ verified USB Key for Update).
-    /// 2. Transitions state to `InProgress { kind, progress_pct: Some(25) }` and runs `pre_quiesce`.
-    /// 3. **Interlock Check #2 (Immediately prior to `kexec-stock`!):** refreshes live telemetry via
-    ///    `refresh_telemetry`, re-verifies all hardware interlocks + Stock backup + (for Update)
-    ///    re-verifies the USB Key's Ed25519 signature & payload SHA-256 on disk!
-    /// 4. ONLY if Check #2 passes 100%, invokes `exec_kexec(args)`. Otherwise aborts cleanly,
-    ///    sets `SystemTransitionState::Blocked { kind, reason }`, and NEVER invokes `kexec-stock`!
-    pub fn execute_double_checked<FQ, FR, FE>(
-        &mut self,
-        kind: SystemTransitionKind,
-        t_check1_ms: u64,
-        mut pre_quiesce: FQ,
-        mut refresh_telemetry: FR,
-        mut exec_kexec: FE,
-    ) -> Result<Vec<String>, SafetyInterlockBlock>
-    where
-        FQ: FnMut(),
-        FR: FnMut(&mut VehicleSafetyTelemetry) -> u64,
-        FE: FnMut(&[String]) -> Result<(), SafetyInterlockBlock>,
-    {
-        if matches!(self.transition, SystemTransitionState::InProgress { .. }) {
-            return Err(SafetyInterlockBlock::Busy);
-        }
-        // CHECK #1 — Request-time gate
-        if let Some(block) = self.first_block_for(kind, t_check1_ms) {
-            self.transition = SystemTransitionState::Blocked {
-                kind,
-                reason: block,
-            };
-            return Err(block);
-        }
-
-        self.transition = SystemTransitionState::InProgress {
-            kind,
-            progress_pct: Some(25),
-        };
-        pre_quiesce();
-
-        // CHECK #2 — Pre-kexec re-verification right before handing off to kernel!
-        let t_check2_ms = refresh_telemetry(&mut self.telemetry);
-        let require_battery = !matches!(kind, SystemTransitionKind::RebootToStock);
-        let require_backup = match kind {
-            SystemTransitionKind::Uninstall | SystemTransitionKind::Update => true,
-            SystemTransitionKind::RebootToStock => self.install_mode == InstallMode::DirectIbc,
-        };
-        let backup_ok = verify_embedded_stock_backup(&self.stock_backup_path);
-        if let Some(block) = self
-            .telemetry
-            .evaluate_blocks(t_check2_ms, require_battery, require_backup, backup_ok, false)
-            .into_iter()
-            .next()
-        {
-            self.transition = SystemTransitionState::Blocked {
-                kind,
-                reason: block,
-            };
-            return Err(block);
-        }
-
-        // For Update: re-verify Ed25519 signature + payload SHA-256 right before kexec!
-        let verified_key = if kind == SystemTransitionKind::Update {
-            let Some(ref cur_key) = self.usb_key else {
-                let block = SafetyInterlockBlock::BackupUnverified;
-                self.transition = SystemTransitionState::Blocked {
-                    kind,
-                    reason: block,
-                };
-                return Err(block);
-            };
-            let mount_path = Path::new(&cur_key.mount_path);
-            match self
-                .usb_verifier
-                .verify_mount(mount_path, cur_key.inserted_after_boot)
-            {
-                Ok(Some(fresh)) if fresh.manifest_sha256 == cur_key.manifest_sha256 => Some(fresh),
-                _ => {
-                    let block = SafetyInterlockBlock::BackupUnverified;
-                    self.transition = SystemTransitionState::Blocked {
-                        kind,
-                        reason: block,
-                    };
-                    return Err(block);
-                }
-            }
-        } else {
-            None
-        };
-
-        let args = match build_kexec_stock_args(kind, &self.stock_backup_path, verified_key.as_ref()) {
-            Ok(a) => a,
-            Err(block) => {
-                self.transition = SystemTransitionState::Blocked {
-                    kind,
-                    reason: block,
-                };
-                return Err(block);
-            }
-        };
-
-        self.transition = SystemTransitionState::InProgress {
-            kind,
-            progress_pct: Some(90),
-        };
-        if let Err(block) = exec_kexec(&args) {
-            self.transition = SystemTransitionState::Blocked {
-                kind,
-                reason: block,
-            };
-            return Err(block);
-        }
-        self.transition = SystemTransitionState::Complete { kind };
-        Ok(args)
     }
 }
 
@@ -2496,23 +2322,12 @@ mod tests {
         ctrl.telemetry_mut().update_parked(true, 1_000);
         ctrl.telemetry_mut().update_battery_mv(12_500, 1_000);
 
-        // Case 1: Check #1 passes, then Reverse engages BEFORE Check #2 -> kexec MUST NEVER run!
-        let mut kexec_called = false;
-        let res = ctrl.execute_double_checked(
-            SystemTransitionKind::Uninstall,
-            1_100,
-            || {},
-            |t| {
-                t.reverse_active = true;
-                1_200
-            },
-            |_args| {
-                kexec_called = true;
-                Ok(())
-            },
-        );
+        // Case 1: Check #1 passes (`begin_transition`), then Reverse engages BEFORE Check #2
+        // (`check2_and_build_kexec_args`) -> kexec args MUST NOT be built!
+        assert_eq!(ctrl.begin_transition(SystemTransitionKind::Uninstall, 1_100), Ok(()));
+        ctrl.telemetry_mut().reverse_active = true;
+        let res = ctrl.check2_and_build_kexec_args(SystemTransitionKind::Uninstall, 1_200, None);
         assert_eq!(res, Err(SafetyInterlockBlock::InReverse));
-        assert!(!kexec_called, "kexec-stock MUST NOT run when Check #2 trips");
         assert_eq!(
             ctrl.snapshot(1_200).transition,
             SystemTransitionState::Blocked {
@@ -2524,20 +2339,11 @@ mod tests {
         // Dismiss blocked state, clear Reverse -> both Check #1 and Check #2 pass and build exact CLI!
         ctrl.dismiss_transition_blocked();
         ctrl.telemetry_mut().reverse_active = false;
-        let mut captured_args = Vec::new();
-        let ok = ctrl
-            .execute_double_checked(
-                SystemTransitionKind::Uninstall,
-                1_300,
-                || {},
-                |_t| 1_350,
-                |args| {
-                    captured_args = args.to_vec();
-                    Ok(())
-                },
-            )
+        assert_eq!(ctrl.begin_transition(SystemTransitionKind::Uninstall, 1_300), Ok(()));
+        let captured_args = ctrl
+            .check2_and_build_kexec_args(SystemTransitionKind::Uninstall, 1_350, None)
             .unwrap();
-        assert_eq!(ok, captured_args);
+        ctrl.finish_transition(SystemTransitionKind::Uninstall, Ok(()));
         assert_eq!(
             captured_args,
             vec![
@@ -2548,6 +2354,12 @@ mod tests {
                 "uninstall",
                 "--restore-erased-fill",
             ]
+        );
+        assert_eq!(
+            ctrl.snapshot(1_360).transition,
+            SystemTransitionState::Complete {
+                kind: SystemTransitionKind::Uninstall,
+            }
         );
 
         let _ = fs::remove_dir_all(&dir);

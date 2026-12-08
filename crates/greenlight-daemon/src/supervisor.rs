@@ -655,13 +655,9 @@ fn spawn_lifecycle_background_workers(
                     let live_usb_active = persist_watch.is_live_usb_active();
                     let sd_inserted = sd_gl_data
                         || parse_proc_mounts(&proc_mounts).iter().any(|m| {
-                            matches!(
-                                m.mount_point.to_str(),
-                                Some("/mnt/data" | "/mnt/sd" | "/mnt/maps")
-                            )
+                            matches!(m.mount_point.to_str(), Some("/mnt/sd" | "/mnt/maps"))
                         });
-                    let sd_maps = dir_has_glmap(Path::new("/mnt/data/maps"))
-                        || dir_has_glmap(Path::new("/mnt/maps"))
+                    let sd_maps = dir_has_glmap(Path::new("/mnt/maps"))
                         || dir_has_glmap(Path::new("/mnt/sd/maps"));
 
                     let clear_first_boot_flag = if let Ok(mut lc) = lc_watch.lock() {
@@ -995,6 +991,14 @@ pub fn run_cmu_supervisor() {
     shared
         .display_sleeping
         .store(init_sleeping, Ordering::Release);
+    // Pre-arm Stealth Pre-Wake audio/display bridge atomics BEFORE spawning the VIP SPI thread
+    // so Bose/TAU stays 100% silent from T=0 ns on ACC-OFF door-open boots (zero startup race).
+    if prewake_cfg.enabled && !prewake_init_acc_on {
+        shared.prewake_bridge.set_audio_muted(true);
+        if !init_rev_t0 {
+            shared.prewake_bridge.set_stealth_dark(true);
+        }
+    }
 
     // 2. Start Renesas VIP SPI + 400 ms DO_WDI watchdog + Power/Sleep thread IMMEDIATELY (T=0).
     let vip_handle = spawn_vip_thread(VipThreadArgs {
@@ -1729,6 +1733,7 @@ impl CompositorRuntime {
 
     fn eff_display_sleeping(&self) -> bool {
         self.subsys.is_display_sleeping_or_fading()
+            || self.prewake.is_stealth_dark()
             || self.shared.postdrive_darkened.load(Ordering::Acquire)
     }
 
@@ -1744,12 +1749,16 @@ impl CompositorRuntime {
     }
 
     fn publish_tau_audio_demand(&self) {
-        let tau_demand = CarPlayAudioDemand {
-            connected: self.subsys.modes.carplay_connected(),
-            call_active: self.subsys.audio.has_focus(HalAudioStream::Telephony),
-            speech_active: self.subsys.audio.has_focus(HalAudioStream::Voice),
-            nav_active: self.subsys.audio.has_focus(HalAudioStream::Navigation),
-            hud_hold_active: self.engine.frame().vol_phase != VolHudPhase::Hidden,
+        let tau_demand = if self.prewake.is_audio_muted() {
+            CarPlayAudioDemand::default()
+        } else {
+            CarPlayAudioDemand {
+                connected: self.subsys.modes.carplay_connected(),
+                call_active: self.subsys.audio.has_focus(HalAudioStream::Telephony),
+                speech_active: self.subsys.audio.has_focus(HalAudioStream::Voice),
+                nav_active: self.subsys.audio.has_focus(HalAudioStream::Navigation),
+                hud_hold_active: self.engine.frame().vol_phase != VolHudPhase::Hidden,
+            }
         };
         self.shared
             .carplay_audio_demand
@@ -2096,10 +2105,16 @@ impl CompositorRuntime {
                 }
             }
             UiEvent::Volume(delta) => {
+                if self.prewake.is_stealth_dark() {
+                    return;
+                }
                 self.subsys
                     .on_volume_delta(delta, now_ms, &mut self.engine, now_s);
             }
             UiEvent::Knob(delta) => {
+                if self.prewake.is_stealth_dark() {
+                    return;
+                }
                 if !*rev_hw
                     && self.subsys.on_wake_trigger(WakeTrigger::Commander, now_ms)
                         == InputWakeDisposition::ConsumedForWake
@@ -2123,6 +2138,9 @@ impl CompositorRuntime {
                 }
             }
             UiEvent::Key { key, pressed } => {
+                if self.prewake.is_stealth_dark() {
+                    return;
+                }
                 if in_live_carplay
                     && !self.eff_display_sleeping()
                     && CarPlayHidState::is_carplay_key(key)
@@ -2140,6 +2158,11 @@ impl CompositorRuntime {
                 }
             }
             UiEvent::Touch { slot, down, x, y } => {
+                if self.prewake.is_stealth_dark() {
+                    self.counters.native_touch_down = false;
+                    self.ui_multitouch.reset();
+                    return;
+                }
                 if self.subsys.on_touch_wake(down, now_ms) == InputWakeDisposition::ConsumedForWake
                 {
                     self.shared

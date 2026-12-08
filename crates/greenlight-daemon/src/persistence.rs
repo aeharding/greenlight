@@ -1,21 +1,19 @@
 //! Non-blocking Persistent State & 0.41 s ACC-OFF Quiesce Coordinator for `greenlightd` (#27).
 //!
-//! Bridges `greenlight-persist` (`GL_DATA p4`) into `greenlight-daemon` without EVER stalling
+//! Bridges `greenlight-persist` (`mzd-boot` `/dev/mmcblk0boot1` A/B + 1-partition FAT32 Live USB,
+//! plus `ExplicitDirectory` for desktop/unit tests) into `greenlight-daemon` without EVER stalling
 //! the 60 Hz DRM/KMS compositor, 400 ms `DO_WDI` hardware watchdog, or 0 ms FMVSS 111 Reverse:
 //! - On `StoragePolicy::RemovableOnly`, [`PersistRuntime::start_native`] is strictly O(1)
-//!   non-blocking — initial `PersistManager::open()` (auto-mount + `probe_writable`) executes
-//!   exclusively inside the background `gl-persist-worker` thread!
+//!   non-blocking — initial `Boot1Store` / `LiveUsbStore` discovery executes exclusively inside
+//!   the background `gl-persist-worker` thread!
 //! - Any pre-mount settings or pairing mutations are recorded as field-level patches/ops and
-//!   merged cleanly on top of persisted `GL_DATA` state once storage attaches (zero lost prefs!).
+//!   merged cleanly on top of persisted state once storage attaches (zero lost prefs!).
 //! - High-frequency mutations (volume knob, Night Trim slider, manual FM tune) coalesce and
 //!   debounce (`DEFAULT_DEBOUNCE = 1500 ms`) while discrete settings, presets, and pairing
 //!   changes flush immediately on `gl-persist-worker`.
 //! - On `PowerEvent::AccChanged { on: false }` / `ShutdownRequested`,
-//!   [`PersistRuntime::trigger_acc_off_quiesce`] returns in `< 0.1 ms` and enforces **single-flight**
-//!   isolated quiesce via [`spawn_quiesce_mounted_only_with_pending`] (`<= 250 ms` budget,
-//!   including pending dirty settings/pairings + `vaults_to_clear` + `cancel_remount` guard).
-//!   If an in-flight worker FD triggers `EBUSY` (`QuiescedPartial`), `gl-persist-worker`
-//!   immediately retries `quiesce_for_power_loss()` as soon as its FDs close.
+//!   [`PersistRuntime::trigger_acc_off_quiesce`] returns in `< 0.1 ms` and serializes atomic
+//!   dirty flush + quiesce directly on the single-writer `gl-persist-worker` (`<= 250 ms` budget).
 //! - Pure-Rust, zero-`unsafe`, overflow-safe (`i128`) POSIX/IANA timezone clock converter
 //!   (`local_hm_for_timezone`) handles full `i64::MIN..=i64::MAX` and Southern Hemisphere /
 //!   Jan 1 year-boundary DST transitions without mutating process env across threads.
@@ -32,17 +30,14 @@ use greenlight_persist::{
     DEFAULT_MESA_SHADER_CACHE_DIR, DEFAULT_USB_FAT32_LOCK_FILE, DEFAULT_USB_LOCK_TIMEOUT,
     DiscoveryConfig, FavoritesAction, GLC1_FLAG_FIRST_BOOT_USB_NOTICE, HomeButtonMode,
     IlluminationMode, LiveUsbBurstRequest, LiveUsbError, LiveUsbLoadedState, LiveUsbPolicy,
-    LiveUsbStore, PairedController, PendingQuiesceState, PersistConfig, PersistManager,
-    QuiesceReport, QuiesceState, QuiesceTask, RadioPreset, ScreenOffGate, StorageMode,
-    StoragePlatform, StoragePolicy, UserSettings, VaultBinding, VaultKind, WriteOutcome,
-    atomic_write_file, capture_runtime_dir, generate_wpa2_passphrase, native_storage_platform,
-    read_live_usb_device_file, sanitize_timezone, spawn_quiesce_mounted_only_with_pending,
+    LiveUsbStore, PairedController, PersistConfig, PersistManager, QuiesceReport, RadioPreset,
+    ScreenOffGate, StorageMode, StoragePlatform, StoragePolicy, UserSettings, VaultBinding,
+    VaultKind, WriteOutcome, atomic_write_file, capture_runtime_dir, generate_wpa2_passphrase,
+    native_storage_platform, read_live_usb_device_file, sanitize_timezone,
     validate_wpa2_passphrase, zeroize_bytes, zeroize_string,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -221,12 +216,11 @@ impl PersistRuntimeConfig {
                 discovery: DiscoveryConfig {
                     policy,
                     access_mode: AccessMode::ReadWrite,
-                    explicit_dir,
-                    // P0-2: `/init` owns mounting the exact `GL_DATA` ext4 partition onto
-                    // `/mnt/data`; `greenlightd` must NEVER race `/init` with auto-mount!
-                    // `ProbeLateMount` polls `/proc/mounts` and attaches once `/mnt/data` is ready.
+                    explicit_dir: (policy == StoragePolicy::ExplicitDirectory)
+                        .then_some(explicit_dir)
+                        .flatten(),
+                    candidate_mounts: Vec::new(),
                     allow_auto_mount: false,
-                    ..DiscoveryConfig::default()
                 },
                 vaults: vec![
                     VaultBinding::bluez(bluez_dir),
@@ -299,18 +293,7 @@ impl PersistRuntimeConfig {
         shader_cache_dir: Option<PathBuf>,
     ) -> Self {
         Self {
-            persist: PersistConfig {
-                discovery: DiscoveryConfig {
-                    policy: StoragePolicy::RemovableOnly,
-                    access_mode: AccessMode::ReadWrite,
-                    explicit_dir: None,
-                    candidate_mounts: Vec::new(),
-                    candidate_devices: Vec::new(),
-                    auto_mount_target: PathBuf::new(),
-                    allow_auto_mount: false,
-                },
-                vaults: Vec::new(),
-            },
+            persist: PersistConfig::in_memory(),
             debounce: Duration::from_millis(30),
             quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
             wifi_psk_out_path: wifi_psk_out,
@@ -334,19 +317,10 @@ impl PersistRuntimeConfig {
         vaults: Vec<VaultBinding>,
     ) -> Self {
         let root = usb_root.into();
+        let mut persist = PersistConfig::in_memory();
+        persist.vaults = vaults;
         Self {
-            persist: PersistConfig {
-                discovery: DiscoveryConfig {
-                    policy: StoragePolicy::RemovableOnly,
-                    access_mode: AccessMode::ReadWrite,
-                    explicit_dir: None,
-                    candidate_mounts: Vec::new(),
-                    candidate_devices: Vec::new(),
-                    auto_mount_target: PathBuf::new(),
-                    allow_auto_mount: false,
-                },
-                vaults,
-            },
+            persist,
             debounce: Duration::from_millis(30),
             quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
             wifi_psk_out_path: wifi_psk_out,
@@ -621,16 +595,6 @@ enum PreMountPairingOp {
     ClearAll,
 }
 
-struct ActiveQuiesce {
-    quiesce_gen: u64,
-    started: Instant,
-    task: QuiesceTask,
-    cancel_remount: Arc<AtomicBool>,
-    flushed_settings_rev: Option<u64>,
-    flushed_pairings_rev: Option<u64>,
-    cleared_vaults: Vec<VaultKind>,
-}
-
 struct PersistShared {
     settings: UserSettings,
     settings_rev: u64,
@@ -655,19 +619,13 @@ struct PersistShared {
 
     storage_mode: StorageMode,
     boot1_active: bool,
-    boot1_quiesce_pending: bool,
     live_usb_active: bool,
-    live_usb_quiesce_pending: bool,
     live_usb_retry_at: Option<Instant>,
     initial_open_pending: bool,
     quiesced: bool,
-    quiesce_gen: u64,
+    quiesce_pending: bool,
+    worker_quiescing: bool,
     quiesce_started_at: Option<Instant>,
-    active_quiesce: Option<ActiveQuiesce>,
-    active_cancel_remount: Option<Arc<AtomicBool>>,
-    worker_draining_quiesce: bool,
-    quiesce_retrigger_needed: bool,
-    pending_worker_quiesce_sync: Option<QuiesceReport>,
     completed_quiesce_reports: VecDeque<QuiesceReport>,
     resume_requested: bool,
     late_hydrated_settings: Option<UserSettings>,
@@ -675,8 +633,6 @@ struct PersistShared {
     worker_writes_completed: u64,
     worker_resumes_completed: u64,
     worker_busy: bool,
-    worker_writing_settings: bool,
-    worker_writing_pairings: bool,
     shutdown: bool,
 }
 
@@ -709,7 +665,6 @@ impl PersistRuntime {
         // on the caller's main thread before VIP (DO_WDI) and UI (FMVSS 111 Reverse) spawn!
         let async_open = cfg.persist.discovery.policy == StoragePolicy::RemovableOnly
             && (!cfg.persist.discovery.candidate_mounts.is_empty()
-                || !cfg.persist.discovery.candidate_devices.is_empty()
                 || cfg.persist.discovery.explicit_dir.is_some()
                 || cfg.boot1_target.is_some()
                 || cfg.live_usb_dev_file.is_some()
@@ -766,19 +721,13 @@ impl PersistRuntime {
             clear_first_boot_usb_notice_pending: false,
             storage_mode: initial_mode,
             boot1_active: false,
-            boot1_quiesce_pending: false,
             live_usb_active: false,
-            live_usb_quiesce_pending: false,
             live_usb_retry_at: None,
             initial_open_pending: async_open,
             quiesced: false,
-            quiesce_gen: 0,
+            quiesce_pending: false,
+            worker_quiescing: false,
             quiesce_started_at: None,
-            active_quiesce: None,
-            active_cancel_remount: None,
-            worker_draining_quiesce: false,
-            quiesce_retrigger_needed: false,
-            pending_worker_quiesce_sync: None,
             completed_quiesce_reports: VecDeque::new(),
             resume_requested: false,
             late_hydrated_settings: None,
@@ -786,8 +735,6 @@ impl PersistRuntime {
             worker_writes_completed: 0,
             worker_resumes_completed: 0,
             worker_busy: false,
-            worker_writing_settings: false,
-            worker_writing_pairings: false,
             shutdown: false,
         };
 
@@ -1172,128 +1119,28 @@ impl PersistRuntime {
 
     /// Non-blocking `< 0.1 ms` ACC-OFF / `ShutdownRequested` quiesce trigger (FMVSS 111 & `DO_WDI` safe).
     ///
-    /// Enforces **single-flight** quiesce (P0-3) and zero double-writer races (P0-2):
-    /// - Immediately sets `quiesced = true` to halt new normal writes on `gl-persist-worker`.
-    /// - If a prior quiesce task is already in flight (rapid `OFF -> ON -> OFF`), does NOT spawn
-    ///   a duplicate thread; instead marks `quiesce_retrigger_needed = true` so the single-flight
-    ///   flow completes cleanly on `gl-persist-worker`.
-    /// - Otherwise spawns ONE isolated `gl-persist-quiesce` worker via
-    ///   [`spawn_quiesce_mounted_only_with_pending`] (`<= 250 ms` budget) with pending dirty
-    ///   settings/pairings (skipped if `gl-persist-worker` is currently writing that file),
-    ///   pending `vaults_to_clear` (P2-1), and a shared `cancel_remount` atomic (P0-3).
+    /// Halts new normal writes immediately and wakes single-writer `gl-persist-worker` to execute
+    /// an atomic dirty flush + quiesce (`boot1`, Live-USB burst, or `ExplicitDirectory`) inside the
+    /// `<= 250 ms` ACC-OFF budget with zero double-writer races.
     ///
     /// Returns `true` if quiesce transitioned from active -> quiesced (`false` if already quiesced).
     pub fn trigger_acc_off_quiesce(&self) -> bool {
-        let launch_info = {
-            let Ok(mut g) = self.shared.lock() else {
-                return false;
-            };
-            if g.quiesced {
-                return false;
-            }
-            g.quiesced = true;
-            g.resume_requested = false;
-            g.quiesce_gen = g.quiesce_gen.saturating_add(1);
-            let started = Instant::now();
-            g.quiesce_started_at = Some(started);
-            if g.boot1_active && !g.storage_mode.is_persistent() {
-                g.boot1_quiesce_pending = true;
-                self.cvar.notify_all();
-                return true;
-            }
-            if g.live_usb_active && !g.storage_mode.is_persistent() {
-                g.live_usb_quiesce_pending = true;
-                self.cvar.notify_all();
-                return true;
-            }
-
-            // P0-3 / P1-1: Single-flight enforcement! If a prior quiesce task is still finishing
-            // (including while `gl-persist-worker` is draining it via `wait_timeout`), never spawn
-            // a second concurrent thread or drop/overwrite the existing handle.
-            if g.active_quiesce.is_some() || g.worker_draining_quiesce {
-                g.quiesce_retrigger_needed = true;
-                self.cvar.notify_all();
-                return true;
-            }
-
-            let qgen = g.quiesce_gen;
-            // P0-2: Only hand off settings/pairings to gl-persist-quiesce when gl-persist-worker
-            // is NOT mid-write on that same file (prevents concurrent double-writer .bak races!).
-            let (pending_settings, s_rev) = if g.settings_dirty && !g.worker_writing_settings {
-                (Some((g.settings.clone(), g.settings_gen)), Some(g.settings_rev))
-            } else {
-                (None, None)
-            };
-            let (pending_pairings, p_rev) = if g.pairings_dirty && !g.worker_writing_pairings {
-                (Some((g.pairings.clone(), g.pairings_gen)), Some(g.pairings_rev))
-            } else {
-                (None, None)
-            };
-            // P2-1: Include pending explicit clear_vault ops inside ACC-OFF quiesce!
-            let vaults_to_clear: Vec<VaultKind> = g.vaults_to_clear.iter().cloned().collect();
-            let cancel_remount = Arc::new(AtomicBool::new(false));
-            let pending = PendingQuiesceState {
-                settings: pending_settings,
-                pairings: pending_pairings,
-                vaults_to_clear: vaults_to_clear.clone(),
-                cancel_remount: Some(Arc::clone(&cancel_remount)),
-            };
-            self.cvar.notify_all();
-            (
-                qgen,
-                started,
-                pending,
-                cancel_remount,
-                s_rev,
-                p_rev,
-                vaults_to_clear,
-            )
+        let Ok(mut g) = self.shared.lock() else {
+            return false;
         };
-
-        let (qgen, started, pending, cancel_remount, s_rev, p_rev, cleared_vaults) = launch_info;
-        let platform = (self.platform_factory)();
-        match spawn_quiesce_mounted_only_with_pending(
-            self.cfg.persist.clone(),
-            platform,
-            self.cfg.quiesce_budget,
-            pending,
-        ) {
-            Ok(task) => {
-                if let Ok(mut g) = self.shared.lock() {
-                    // Always retain handle in `active_quiesce` (never drop!) and cancel remount
-                    // immediately if ACC already bounced back ON before spawn returned.
-                    if g.quiesce_gen != qgen || !g.quiesced {
-                        cancel_remount.store(true, Ordering::Release);
-                    }
-                    g.active_cancel_remount = Some(Arc::clone(&cancel_remount));
-                    g.active_quiesce = Some(ActiveQuiesce {
-                        quiesce_gen: qgen,
-                        started,
-                        task,
-                        cancel_remount,
-                        flushed_settings_rev: s_rev,
-                        flushed_pairings_rev: p_rev,
-                        cleared_vaults,
-                    });
-                    self.cvar.notify_all();
-                }
-                true
-            }
-            Err(e) => {
-                gl_warn!("GREENLIGHT_PERSIST_QUIESCE_SPAWN_ERR: {e}");
-                if let Ok(mut g) = self.shared.lock() {
-                    g.quiesce_retrigger_needed = true;
-                    self.cvar.notify_all();
-                }
-                true
-            }
+        if g.quiesced {
+            return false;
         }
+        g.quiesced = true;
+        g.resume_requested = false;
+        g.quiesce_started_at = Some(Instant::now());
+        g.quiesce_pending = true;
+        self.cvar.notify_all();
+        true
     }
 
-    /// Non-blocking `< 0.1 ms` ACC OFF -> ON bounce handler: cancels any pending RO remount
-    /// immediately via atomic `cancel_remount` and requests `resume_writable()` on `gl-persist-worker`
-    /// (which drains any in-flight single-flight quiesce task BEFORE remounting RW & flushing
-    /// deferred RAM writes).
+    /// Non-blocking `< 0.1 ms` ACC OFF -> ON bounce handler: requests writable resume on
+    /// `gl-persist-worker` and pulls deferred RAM writes forward immediately.
     pub fn trigger_acc_on_resume(&self) -> bool {
         let Ok(mut g) = self.shared.lock() else {
             return false;
@@ -1303,127 +1150,36 @@ impl PersistRuntime {
         }
         g.quiesced = false;
         g.resume_requested = true;
-        g.quiesce_retrigger_needed = false;
-        g.boot1_quiesce_pending = false;
-        g.live_usb_quiesce_pending = false;
+        g.quiesce_pending = false;
         g.live_usb_retry_at = None;
-        g.quiesce_gen = g.quiesce_gen.saturating_add(1);
-        if let Some(ref active) = g.active_quiesce {
-            active.cancel_remount.store(true, Ordering::Release);
-        }
-        if let Some(ref cancel) = g.active_cancel_remount {
-            cancel.store(true, Ordering::Release);
-        }
         self.cvar.notify_all();
         true
     }
 
-    /// Non-blocking poll for any completed `gl-persist-quiesce` report (safe to call on VIP/UI).
+    /// Non-blocking poll for any completed quiesce report (safe to call on VIP/UI threads).
     pub fn poll_quiesce_report(&self) -> Option<QuiesceReport> {
-        let Ok(mut g) = self.shared.lock() else {
-            return None;
-        };
-        if let Some(active) = g.active_quiesce.as_ref() {
-            match active.task.try_recv() {
-                Ok(report) => {
-                    let active = g.active_quiesce.take().unwrap();
-                    g.active_cancel_remount = None;
-                    Self::record_quiesce_completion_locked(&mut g, active, report);
-                    self.cvar.notify_all();
-                }
-                Err(TryRecvError::Disconnected) => {
-                    g.active_quiesce = None;
-                    g.active_cancel_remount = None;
-                    if g.quiesced {
-                        g.quiesce_retrigger_needed = true;
-                    }
-                    self.cvar.notify_all();
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        g.completed_quiesce_reports.pop_front()
-    }
-
-    /// Returns `true` if no ACC-OFF quiesce task or partial-EBUSY retry is currently in flight.
-    pub fn is_quiesce_idle(&self) -> bool {
-        let _ = self.poll_quiesce_report();
         self.shared
             .lock()
-            .map(|g| {
-                g.active_quiesce.is_none()
-                    && !g.worker_draining_quiesce
-                    && g.pending_worker_quiesce_sync.is_none()
-                    && !g.quiesce_retrigger_needed
-                    && !g.boot1_quiesce_pending
-                    && !g.live_usb_quiesce_pending
-            })
+            .ok()
+            .and_then(|mut g| g.completed_quiesce_reports.pop_front())
+    }
+
+    /// Returns `true` if no ACC-OFF quiesce operation is currently queued or running.
+    pub fn is_quiesce_idle(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|g| !g.quiesce_pending && !g.worker_quiescing)
             .unwrap_or(true)
     }
 
-    fn record_quiesce_completion_locked(
-        g: &mut PersistShared,
-        active: ActiveQuiesce,
-        report: QuiesceReport,
-    ) {
-        if report.flushed_settings {
-            g.settings_gen = g.settings_gen.saturating_add(1);
-            if active.flushed_settings_rev == Some(g.settings_rev) {
-                g.settings_dirty = false;
-                g.settings_flush_at = None;
+    fn push_quiesce_report(&self, rep: QuiesceReport) {
+        if let Ok(mut g) = self.shared.lock() {
+            if g.completed_quiesce_reports.len() >= 8 {
+                let _ = g.completed_quiesce_reports.pop_front();
             }
+            g.completed_quiesce_reports.push_back(rep);
+            self.cvar.notify_all();
         }
-        if report.flushed_pairings {
-            g.pairings_gen = g.pairings_gen.saturating_add(1);
-            if active.flushed_pairings_rev == Some(g.pairings_rev) {
-                g.pairings_dirty = false;
-                g.pairings_retry_at = None;
-            }
-        }
-        for kind in &active.cleared_vaults {
-            if report.synced_vaults.contains(kind) {
-                g.vaults_to_clear.retain(|k| k != kind);
-            }
-        }
-        // P0-2: If gl-persist-quiesce finished with partial sync/remount (e.g. EBUSY from a
-        // concurrently-closing worker FD) while ACC is still OFF, have gl-persist-worker
-        // immediately retry quiesce_for_power_loss() once its FDs are closed!
-        let partial_while_quiesced = g.quiesced
-            && report.storage_was_persistent
-            && (!report.filesystem_synced || !report.remounted_read_only);
-        if partial_while_quiesced {
-            g.quiesce_retrigger_needed = true;
-        }
-        // Always sync report into PersistManager monotonically (P0-3)
-        g.pending_worker_quiesce_sync = Some(match g.pending_worker_quiesce_sync.take() {
-            Some(prev) => QuiesceReport {
-                elapsed: report.elapsed,
-                within_power_cut_window: report.within_power_cut_window,
-                storage_was_persistent: prev.storage_was_persistent || report.storage_was_persistent,
-                flushed_settings: prev.flushed_settings || report.flushed_settings,
-                flushed_pairings: prev.flushed_pairings || report.flushed_pairings,
-                synced_vaults: {
-                    let mut v = prev.synced_vaults;
-                    for k in report.synced_vaults.clone() {
-                        if !v.contains(&k) {
-                            v.push(k);
-                        }
-                    }
-                    v
-                },
-                skipped_due_to_budget: report.skipped_due_to_budget,
-                filesystem_synced: prev.filesystem_synced || report.filesystem_synced,
-                remounted_read_only: prev.remounted_read_only || report.remounted_read_only,
-                warnings: report.warnings.clone(),
-            },
-            None => report.clone(),
-        });
-        let _ = active.quiesce_gen;
-        let _ = active.started;
-        if g.completed_quiesce_reports.len() >= 8 {
-            let _ = g.completed_quiesce_reports.pop_front();
-        }
-        g.completed_quiesce_reports.push_back(report);
     }
 
     /// Wait until background worker completes all currently queued writes & resumes.
@@ -1433,22 +1189,6 @@ impl PersistRuntime {
             return false;
         };
         while Instant::now() < deadline {
-            if let Some(active) = g.active_quiesce.as_ref() {
-                match active.task.try_recv() {
-                    Ok(report) => {
-                        let active = g.active_quiesce.take().unwrap();
-                        g.active_cancel_remount = None;
-                        Self::record_quiesce_completion_locked(&mut g, active, report);
-                        self.cvar.notify_all();
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        g.active_quiesce = None;
-                        g.active_cancel_remount = None;
-                        self.cvar.notify_all();
-                    }
-                    Err(TryRecvError::Empty) => {}
-                }
-            }
             let work_left = g.initial_open_pending
                 || g.worker_busy
                 || (!g.quiesced
@@ -1460,13 +1200,7 @@ impl PersistRuntime {
                         || !g.vaults_to_clear.is_empty()
                         || g.ensure_wifi_psk_pending
                         || g.resume_requested))
-                || g.active_quiesce.is_some()
-                || g.worker_draining_quiesce
-                || g.pending_worker_quiesce_sync.is_some()
-                || (g.quiesced
-                    && (g.quiesce_retrigger_needed
-                        || g.boot1_quiesce_pending
-                        || g.live_usb_quiesce_pending));
+                || (g.quiesced && (g.quiesce_pending || g.worker_quiescing));
             if !work_left {
                 return true;
             }
@@ -1501,235 +1235,131 @@ impl PersistRuntime {
             .unwrap_or((0, 0, None))
     }
 
+    fn merge_pre_mount_state(
+        g: &mut PersistShared,
+        mut base_settings: UserSettings,
+        settings_gen: Option<u64>,
+        mut base_pairings: CarPlayPairingRegistry,
+        pairings_gen: Option<u64>,
+    ) {
+        base_settings.sanitize();
+        let had_pre_mount_settings = g.pre_mount_settings_patch.has_any();
+        if had_pre_mount_settings {
+            g.pre_mount_settings_patch.apply_to(&mut base_settings);
+            g.pre_mount_settings_patch.clear();
+        }
+        g.settings = base_settings.clone();
+        if let Some(sgen) = settings_gen {
+            g.settings_gen = sgen;
+        }
+        g.late_hydrated_settings = Some(base_settings);
+        if had_pre_mount_settings {
+            g.settings_dirty = true;
+            g.settings_flush_at = Some(Instant::now());
+        } else {
+            g.settings_dirty = false;
+            g.settings_flush_at = None;
+        }
+
+        let had_pre_mount_pairings = !g.pre_mount_pairing_ops.is_empty();
+        for op in g.pre_mount_pairing_ops.drain(..) {
+            match op {
+                PreMountPairingOp::Upsert(ctrl) => {
+                    let _ = base_pairings.upsert_controller(ctrl);
+                }
+                PreMountPairingOp::Touch {
+                    device_name,
+                    epoch_s,
+                } => {
+                    if let Some(c) = base_pairings
+                        .controllers
+                        .iter_mut()
+                        .find(|c| c.device_name.as_deref() == Some(device_name.as_str()))
+                    {
+                        c.last_seen_epoch_s = epoch_s;
+                    }
+                }
+                PreMountPairingOp::Remove(id) => {
+                    let _ = base_pairings.remove_controller(&id);
+                }
+                PreMountPairingOp::ClearAll => {
+                    base_pairings.controllers.clear();
+                }
+            }
+        }
+        base_pairings.normalize();
+        g.pairings = base_pairings;
+        if let Some(pgen) = pairings_gen {
+            g.pairings_gen = pgen;
+        }
+        g.pairings_dirty = had_pre_mount_pairings;
+        g.pairings_retry_at = None;
+    }
+
     fn merge_attached_manager(&self, mgr: &PersistManager, g: &mut PersistShared) {
         g.storage_mode = mgr.storage_mode().clone();
         if !mgr.storage_mode().is_persistent() {
             return;
         }
         g.boot1_active = false;
-        g.boot1_quiesce_pending = false;
         g.live_usb_active = false;
-        g.live_usb_quiesce_pending = false;
         g.live_usb_retry_at = None;
-        // P1-2: Start from FULL persisted settings on disk and replay ONLY pre-mount changed fields!
-        let mut merged_settings = mgr.settings().clone();
-        let had_pre_mount_settings = g.pre_mount_settings_patch.has_any();
-        if had_pre_mount_settings {
-            g.pre_mount_settings_patch.apply_to(&mut merged_settings);
-            g.pre_mount_settings_patch.clear();
-        }
-        g.settings = merged_settings.clone();
-        g.settings_gen = mgr.settings_generation();
-        g.late_hydrated_settings = Some(merged_settings);
-        if had_pre_mount_settings {
-            g.settings_dirty = true;
-            g.settings_flush_at = Some(Instant::now());
-        } else {
-            g.settings_dirty = false;
-            g.settings_flush_at = None;
-        }
-
-        // P1-2: Always hydrate FULL persisted CarPlayPairingRegistry (including accessory_id,
-        // accessory_ltsk_hex, accessory_ltpk_hex, wifi_wpa2_passphrase even when controllers is empty!)
-        // and replay any pre-mount pairing ops on top!
-        let mut merged_pairings = mgr.carplay_pairings().clone();
-        let had_pre_mount_pairings = !g.pre_mount_pairing_ops.is_empty();
-        for op in g.pre_mount_pairing_ops.drain(..) {
-            match op {
-                PreMountPairingOp::Upsert(ctrl) => {
-                    let _ = merged_pairings.upsert_controller(ctrl);
-                }
-                PreMountPairingOp::Touch {
-                    device_name,
-                    epoch_s,
-                } => {
-                    if let Some(c) = merged_pairings
-                        .controllers
-                        .iter_mut()
-                        .find(|c| c.device_name.as_deref() == Some(device_name.as_str()))
-                    {
-                        c.last_seen_epoch_s = epoch_s;
-                    }
-                }
-                PreMountPairingOp::Remove(id) => {
-                    let _ = merged_pairings.remove_controller(&id);
-                }
-                PreMountPairingOp::ClearAll => {
-                    merged_pairings.controllers.clear();
-                }
-            }
-        }
-        merged_pairings.normalize();
-        g.pairings = merged_pairings;
-        g.pairings_gen = mgr.pairings_generation();
-        if had_pre_mount_pairings {
-            g.pairings_dirty = true;
-            g.pairings_retry_at = None;
-        } else {
-            g.pairings_dirty = false;
-            g.pairings_retry_at = None;
-        }
+        Self::merge_pre_mount_state(
+            g,
+            mgr.settings().clone(),
+            Some(mgr.settings_generation()),
+            mgr.carplay_pairings().clone(),
+            Some(mgr.pairings_generation()),
+        );
         g.ensure_wifi_psk_pending = self.cfg.wifi_psk_out_path.is_some();
-        // P2-2: If ACC-OFF arrived while initial open / ProbeLateMount was executing, immediately
-        // quiesce the newly mounted RW partition before the 0.41 s power-cut window expires!
         if g.quiesced {
-            g.quiesce_retrigger_needed = true;
+            g.quiesce_pending = true;
         }
     }
 
     fn merge_attached_boot1(&self, bundle: &Boot1VaultBundle, g: &mut PersistShared) {
         g.boot1_active = true;
         g.live_usb_active = false;
-        g.live_usb_quiesce_pending = false;
         g.live_usb_retry_at = None;
-        let mut merged_settings = bundle.settings.clone();
-        merged_settings.sanitize();
-        let had_pre_mount_settings = g.pre_mount_settings_patch.has_any();
-        if had_pre_mount_settings {
-            g.pre_mount_settings_patch.apply_to(&mut merged_settings);
-            g.pre_mount_settings_patch.clear();
+        let mut pairings = bundle.pairings.clone();
+        if pairings.wifi_wpa2_passphrase.is_none() {
+            pairings.wifi_wpa2_passphrase = bundle.wifi_psk.clone();
         }
-        g.settings = merged_settings.clone();
-        g.late_hydrated_settings = Some(merged_settings);
-        if had_pre_mount_settings {
-            g.settings_dirty = true;
-            g.settings_flush_at = Some(Instant::now());
-        } else {
-            g.settings_dirty = false;
-            g.settings_flush_at = None;
-        }
-
-        let mut merged_pairings = bundle.pairings.clone();
-        if merged_pairings.wifi_wpa2_passphrase.is_none() {
-            merged_pairings.wifi_wpa2_passphrase = bundle.wifi_psk.clone();
-        }
-        let had_pre_mount_pairings = !g.pre_mount_pairing_ops.is_empty();
-        for op in g.pre_mount_pairing_ops.drain(..) {
-            match op {
-                PreMountPairingOp::Upsert(ctrl) => {
-                    let _ = merged_pairings.upsert_controller(ctrl);
-                }
-                PreMountPairingOp::Touch {
-                    device_name,
-                    epoch_s,
-                } => {
-                    if let Some(c) = merged_pairings
-                        .controllers
-                        .iter_mut()
-                        .find(|c| c.device_name.as_deref() == Some(device_name.as_str()))
-                    {
-                        c.last_seen_epoch_s = epoch_s;
-                    }
-                }
-                PreMountPairingOp::Remove(id) => {
-                    let _ = merged_pairings.remove_controller(&id);
-                }
-                PreMountPairingOp::ClearAll => {
-                    merged_pairings.controllers.clear();
-                }
-            }
-        }
-        merged_pairings.normalize();
-        g.pairings = merged_pairings;
-        if had_pre_mount_pairings {
-            g.pairings_dirty = true;
-            g.pairings_retry_at = None;
-        } else {
-            g.pairings_dirty = false;
-            g.pairings_retry_at = None;
-        }
+        Self::merge_pre_mount_state(g, bundle.settings.clone(), None, pairings, None);
         g.ensure_wifi_psk_pending = self.cfg.wifi_psk_out_path.is_some();
         if g.quiesced {
-            g.boot1_quiesce_pending = true;
+            g.quiesce_pending = true;
         }
     }
 
     fn merge_attached_live_usb(&self, loaded: &LiveUsbLoadedState, g: &mut PersistShared) {
         g.live_usb_active = true;
         g.live_usb_retry_at = None;
-        let mut merged_settings = loaded.settings.clone();
-        merged_settings.sanitize();
-        let had_pre_mount_settings = g.pre_mount_settings_patch.has_any();
-        if had_pre_mount_settings {
-            g.pre_mount_settings_patch.apply_to(&mut merged_settings);
-            g.pre_mount_settings_patch.clear();
+        let mut pairings = loaded.pairings.clone();
+        if pairings.wifi_wpa2_passphrase.is_none() {
+            pairings.wifi_wpa2_passphrase = loaded.wifi_psk.clone();
         }
-        g.settings = merged_settings.clone();
-        g.settings_gen = loaded.settings_gen;
-        g.late_hydrated_settings = Some(merged_settings);
-        if had_pre_mount_settings {
-            g.settings_dirty = true;
-            g.settings_flush_at = Some(Instant::now());
-        } else {
-            g.settings_dirty = false;
-            g.settings_flush_at = None;
-        }
-
-        let mut merged_pairings = loaded.pairings.clone();
-        if merged_pairings.wifi_wpa2_passphrase.is_none() {
-            merged_pairings.wifi_wpa2_passphrase = loaded.wifi_psk.clone();
-        }
-        let had_pre_mount_pairings = !g.pre_mount_pairing_ops.is_empty();
-        for op in g.pre_mount_pairing_ops.drain(..) {
-            match op {
-                PreMountPairingOp::Upsert(ctrl) => {
-                    let _ = merged_pairings.upsert_controller(ctrl);
-                }
-                PreMountPairingOp::Touch {
-                    device_name,
-                    epoch_s,
-                } => {
-                    if let Some(c) = merged_pairings
-                        .controllers
-                        .iter_mut()
-                        .find(|c| c.device_name.as_deref() == Some(device_name.as_str()))
-                    {
-                        c.last_seen_epoch_s = epoch_s;
-                    }
-                }
-                PreMountPairingOp::Remove(id) => {
-                    let _ = merged_pairings.remove_controller(&id);
-                }
-                PreMountPairingOp::ClearAll => {
-                    merged_pairings.controllers.clear();
-                }
-            }
-        }
-        merged_pairings.normalize();
-        g.pairings = merged_pairings;
-        g.pairings_gen = loaded.pairings_gen;
-        if had_pre_mount_pairings {
-            g.pairings_dirty = true;
-            g.pairings_retry_at = None;
-        } else {
-            g.pairings_dirty = false;
-            g.pairings_retry_at = None;
-        }
+        Self::merge_pre_mount_state(
+            g,
+            loaded.settings.clone(),
+            Some(loaded.settings_gen),
+            pairings,
+            Some(loaded.pairings_gen),
+        );
         // Only trigger an RW Wi-Fi PSK ensure burst if PSK or vault cache is missing on USB;
         // if already persisted, sync the 0600 RAM file cleanly without mounting FAT32 RW!
         if let Some(ref out_path) = self.cfg.wifi_psk_out_path {
             if let Some(ref existing_psk) = loaded.wifi_psk
                 && loaded.has_vault_cache
             {
-                let needs_ram_sync = match read_bounded_regular_file(out_path, 256, false) {
-                    Ok(mut cur) => {
-                        let matches =
-                            std::str::from_utf8(&cur).is_ok_and(|s| s.trim() == existing_psk);
-                        zeroize_bytes(&mut cur);
-                        !matches
-                    }
-                    Err(_) => true,
-                };
-                if needs_ram_sync {
-                    write_wifi_psk_file_0600(out_path, existing_psk);
-                }
+                sync_wifi_psk_file_if_needed(out_path, existing_psk);
                 g.ensure_wifi_psk_pending = false;
             } else {
                 g.ensure_wifi_psk_pending = true;
             }
         }
         if g.quiesced {
-            g.live_usb_quiesce_pending = true;
+            g.quiesce_pending = true;
         }
     }
 
@@ -1871,9 +1501,10 @@ impl PersistRuntime {
         loop {
             enum WorkerAction {
                 Shutdown,
-                ApplyQuiesceSync(QuiesceReport),
-                WorkerQuiesceRetry {
-                    inflight: Option<ActiveQuiesce>,
+                MgrQuiesce {
+                    settings: Option<(UserSettings, u64)>,
+                    pairings: Option<(CarPlayPairingRegistry, u64)>,
+                    vaults_to_clear: Vec<VaultKind>,
                     started: Instant,
                 },
                 Boot1Quiesce {
@@ -1893,7 +1524,7 @@ impl PersistRuntime {
                     sync_shader_cache: bool,
                     quiesce_started: Option<Instant>,
                 },
-                ResumeWritable(Option<ActiveQuiesce>),
+                ResumeWritable,
                 EnsureWifiPsk,
                 FlushSettings {
                     settings: UserSettings,
@@ -1907,13 +1538,13 @@ impl PersistRuntime {
                 SyncVaults,
                 SyncShaderCache,
                 ClearFirstBootUsbNotice,
-                ProbeLateMount,
+                ProbeLateLiveUsb,
             }
 
-            let sd_persistent = mgr.storage_mode().is_persistent();
-            let boot1_fallback = !sd_persistent && boot1_store.is_some();
-            let live_usb_fallback = !sd_persistent && !boot1_fallback && live_usb_store.is_some();
-            let non_live_usb_persistent = sd_persistent || boot1_fallback;
+            let mgr_persistent = mgr.storage_mode().is_persistent();
+            let boot1_fallback = !mgr_persistent && boot1_store.is_some();
+            let live_usb_fallback = !mgr_persistent && !boot1_fallback && live_usb_store.is_some();
+            let non_live_usb_persistent = mgr_persistent || boot1_fallback;
             let any_persistent = non_live_usb_persistent || live_usb_fallback;
 
             let action = {
@@ -1921,43 +1552,65 @@ impl PersistRuntime {
                     break;
                 };
                 g.worker_busy = false;
-                g.worker_writing_settings = false;
-                g.worker_writing_pairings = false;
-                g.worker_draining_quiesce = false;
+                g.worker_quiescing = false;
                 self.cvar.notify_all();
                 let next = loop {
                     if g.shutdown {
                         break WorkerAction::Shutdown;
                     }
-                    // Poll any finished single-flight quiesce task cleanly
-                    if let Some(active) = g.active_quiesce.as_ref() {
-                        match active.task.try_recv() {
-                            Ok(report) => {
-                                let active = g.active_quiesce.take().unwrap();
-                                g.active_cancel_remount = None;
-                                Self::record_quiesce_completion_locked(&mut g, active, report);
-                            }
-                            Err(TryRecvError::Disconnected) => {
-                                gl_warn!(
-                                    "GREENLIGHT_PERSIST_QUIESCE_WARN: quiesce worker disconnected without report"
-                                );
-                                g.active_quiesce = None;
-                                g.active_cancel_remount = None;
-                                if g.quiesced {
-                                    g.quiesce_retrigger_needed = true;
-                                }
-                            }
-                            Err(TryRecvError::Empty) => {}
-                        }
-                    }
-                    // 1. Synchronize any completed external quiesce report monotonically into PersistManager!
-                    if let Some(rep) = g.pending_worker_quiesce_sync.take() {
-                        break WorkerAction::ApplyQuiesceSync(rep);
-                    }
-                    // 2. While quiesced for ACC OFF: flush boot1 atomically OR retry partial/EBUSY SD quiesce!
+                    // 1. While quiesced for ACC OFF: run single-writer atomic flush & quiesce!
                     if g.quiesced {
-                        if g.boot1_quiesce_pending && boot1_fallback {
-                            g.boot1_quiesce_pending = false;
+                        if g.quiesce_pending {
+                            g.quiesce_pending = false;
+                            g.worker_quiescing = true;
+                            let started = g.quiesce_started_at.unwrap_or_else(Instant::now);
+                            if boot1_fallback {
+                                let settings = g
+                                    .settings_dirty
+                                    .then(|| (g.settings.clone(), g.settings_rev));
+                                let pairings = g
+                                    .pairings_dirty
+                                    .then(|| (g.pairings.clone(), g.pairings_rev));
+                                let vaults_to_clear: Vec<VaultKind> =
+                                    g.vaults_to_clear.drain(..).collect();
+                                let sync_vaults = g.vault_sync_pending;
+                                g.vault_sync_pending = false;
+                                let sync_shader = g.shader_sync_pending;
+                                g.shader_sync_pending = false;
+                                break WorkerAction::Boot1Quiesce {
+                                    settings,
+                                    pairings,
+                                    vaults_to_clear,
+                                    sync_vaults,
+                                    sync_shader,
+                                    started,
+                                };
+                            }
+                            if live_usb_fallback {
+                                let settings = g
+                                    .settings_dirty
+                                    .then(|| (g.settings.clone(), g.settings_gen, g.settings_rev));
+                                let pairings = g
+                                    .pairings_dirty
+                                    .then(|| (g.pairings.clone(), g.pairings_gen, g.pairings_rev));
+                                let ensure_wifi_psk = g.ensure_wifi_psk_pending;
+                                g.ensure_wifi_psk_pending = false;
+                                let vaults_to_clear: Vec<VaultKind> =
+                                    g.vaults_to_clear.drain(..).collect();
+                                let sync_vaults = g.vault_sync_pending;
+                                g.vault_sync_pending = false;
+                                g.vault_sync_retry_at = None;
+                                break WorkerAction::LiveUsbBurst {
+                                    settings,
+                                    pairings,
+                                    ensure_wifi_psk,
+                                    vaults_to_clear,
+                                    sync_vaults,
+                                    // Never spend Mazda's 0.41 s ACC-OFF power-cut window on shader cache!
+                                    sync_shader_cache: false,
+                                    quiesce_started: Some(started),
+                                };
+                            }
                             let settings = g
                                 .settings_dirty
                                 .then(|| (g.settings.clone(), g.settings_rev));
@@ -1966,76 +1619,28 @@ impl PersistRuntime {
                                 .then(|| (g.pairings.clone(), g.pairings_rev));
                             let vaults_to_clear: Vec<VaultKind> =
                                 g.vaults_to_clear.drain(..).collect();
-                            let sync_vaults = g.vault_sync_pending;
                             g.vault_sync_pending = false;
-                            let sync_shader = g.shader_sync_pending;
-                            g.shader_sync_pending = false;
-                            let started = g.quiesce_started_at.unwrap_or_else(Instant::now);
-                            break WorkerAction::Boot1Quiesce {
+                            break WorkerAction::MgrQuiesce {
                                 settings,
                                 pairings,
                                 vaults_to_clear,
-                                sync_vaults,
-                                sync_shader,
                                 started,
                             };
                         }
-                        if g.live_usb_quiesce_pending && live_usb_fallback {
-                            g.live_usb_quiesce_pending = false;
-                            let settings = g
-                                .settings_dirty
-                                .then(|| (g.settings.clone(), g.settings_gen, g.settings_rev));
-                            let pairings = g
-                                .pairings_dirty
-                                .then(|| (g.pairings.clone(), g.pairings_gen, g.pairings_rev));
-                            let ensure_wifi_psk = g.ensure_wifi_psk_pending;
-                            g.ensure_wifi_psk_pending = false;
-                            let vaults_to_clear: Vec<VaultKind> =
-                                g.vaults_to_clear.drain(..).collect();
-                            let sync_vaults = g.vault_sync_pending;
-                            g.vault_sync_pending = false;
-                            g.vault_sync_retry_at = None;
-                            let started = g.quiesce_started_at.unwrap_or_else(Instant::now);
-                            break WorkerAction::LiveUsbBurst {
-                                settings,
-                                pairings,
-                                ensure_wifi_psk,
-                                vaults_to_clear,
-                                sync_vaults,
-                                // Never spend Mazda's 0.41 s ACC-OFF power-cut window on shader cache!
-                                sync_shader_cache: false,
-                                quiesce_started: Some(started),
-                            };
-                        }
-                        if g.quiesce_retrigger_needed {
-                            g.quiesce_retrigger_needed = false;
-                            let inflight = g.active_quiesce.take();
-                            g.worker_draining_quiesce = inflight.is_some();
-                            let started = g.quiesce_started_at.unwrap_or_else(Instant::now);
-                            break WorkerAction::WorkerQuiesceRetry { inflight, started };
-                        }
-                        let wait = if g.active_quiesce.is_some() {
-                            Duration::from_millis(10)
-                        } else {
-                            Duration::from_millis(50)
-                        };
-                        let Ok((guard, _)) = self.cvar.wait_timeout(g, wait) else {
+                        let Ok((guard, _)) = self.cvar.wait_timeout(g, Duration::from_millis(50))
+                        else {
                             return;
                         };
                         g = guard;
                         continue;
                     }
-                    // 3. Handle ACC OFF -> ON resume_writable() (draining single-flight quiesce first!)
+                    // 2. Handle ACC OFF -> ON resume_writable() cleanly!
                     if g.resume_requested {
                         g.resume_requested = false;
-                        let inflight = g.active_quiesce.take();
-                        g.worker_draining_quiesce = inflight.is_some();
-                        break WorkerAction::ResumeWritable(inflight);
+                        break WorkerAction::ResumeWritable;
                     }
-                    // 3b. On-demand FAT32 Live-USB coalesced burst: batch all ready writes into
-                    //     ONE single mount -> atomic write -> vault-pack -> syncfs -> umount cycle!
-                    //     Respect `live_usb_retry_at` backoff on MountFailed/EROFS/LockTimeout so
-                    //     pending `ensure_wifi_psk_pending` or `vaults_to_clear` NEVER busy-spin!
+                    // 3. On-demand FAT32 Live-USB coalesced burst: batch all ready writes into
+                    //    ONE single mount -> atomic write -> vault-pack -> syncfs -> umount cycle!
                     if live_usb_fallback {
                         let now = Instant::now();
                         let live_usb_ready = g.live_usb_retry_at.map(|t| now >= t).unwrap_or(true);
@@ -2054,7 +1659,6 @@ impl PersistRuntime {
                             || vault_sync_due
                             || shader_sync_due;
                         if live_usb_ready && any_due {
-                            // Piggyback pending debounced settings if another write is already mounting USB!
                             let settings = g
                                 .settings_dirty
                                 .then(|| (g.settings.clone(), g.settings_gen, g.settings_rev));
@@ -2072,8 +1676,6 @@ impl PersistRuntime {
                             if sync_shader_cache {
                                 g.shader_sync_pending = false;
                             }
-                            g.worker_writing_settings = settings.is_some();
-                            g.worker_writing_pairings = pairings.is_some() || ensure_wifi_psk;
                             break WorkerAction::LiveUsbBurst {
                                 settings,
                                 pairings,
@@ -2085,13 +1687,12 @@ impl PersistRuntime {
                             };
                         }
                     }
-                    // 4. Ensure per-car CSPRNG Wi-Fi WPA2-PSK & 0600 file ONLY on SD/boot1 (P1-1, P2-3)
+                    // 4. Ensure per-car CSPRNG Wi-Fi WPA2-PSK & 0600 file on boot1/explicit dir
                     if g.ensure_wifi_psk_pending && non_live_usb_persistent {
                         g.ensure_wifi_psk_pending = false;
-                        g.worker_writing_pairings = true;
                         break WorkerAction::EnsureWifiPsk;
                     }
-                    // 5. Explicit vault clears ONLY on SD/boot1 (Live-USB handles clears in 3b!)
+                    // 5. Explicit vault clears on boot1/explicit dir (Live-USB handles clears in 3!)
                     if non_live_usb_persistent
                         && let Some(kind) = g.vaults_to_clear.pop_front()
                     {
@@ -2103,7 +1704,6 @@ impl PersistRuntime {
                         && non_live_usb_persistent
                         && g.pairings_retry_at.map(|t| now >= t).unwrap_or(true);
                     if pairings_due {
-                        g.worker_writing_pairings = true;
                         break WorkerAction::FlushPairings {
                             pairings: g.pairings.clone(),
                             rev: g.pairings_rev,
@@ -2114,7 +1714,6 @@ impl PersistRuntime {
                         && non_live_usb_persistent
                         && g.settings_flush_at.map(|t| now >= t).unwrap_or(true);
                     if settings_due {
-                        g.worker_writing_settings = true;
                         break WorkerAction::FlushSettings {
                             settings: g.settings.clone(),
                             rev: g.settings_rev,
@@ -2139,7 +1738,7 @@ impl PersistRuntime {
                         g.ensure_wifi_psk_pending = false;
                         self.cvar.notify_all();
                     }
-                    // 8. Runtime BlueZ & CarPlay key vault sync (SD/boot1; Live-USB coalesces in 3b)
+                    // 8. Runtime BlueZ & CarPlay key vault sync (boot1/explicit dir)
                     if g.vault_sync_pending && non_live_usb_persistent {
                         g.vault_sync_pending = false;
                         break WorkerAction::SyncVaults;
@@ -2149,7 +1748,7 @@ impl PersistRuntime {
                     //     early shader_sync_pending while ProbeLateMount is still awaiting
                     //     `/run/greenlight/live-usb-dev` so early requests are never dropped!)
                     let live_usb_probe_pending = self.cfg.enable_late_mount_probe
-                        && !sd_persistent
+                        && !mgr_persistent
                         && boot1_store.is_none()
                         && live_usb_store.is_none()
                         && self.cfg.live_usb_dev_file.is_some()
@@ -2169,15 +1768,15 @@ impl PersistRuntime {
                         }
                         self.cvar.notify_all();
                     }
-                    // 9. Late-mount probe if T=0 started without SD GL_DATA (optional-SD hot-expand!)
+                    // 9. Late Live-USB attach probe while `/init` discovers `/run/greenlight/live-usb-dev`
                     if self.cfg.enable_late_mount_probe
-                        && !sd_persistent
+                        && !any_persistent
                         && late_mount_attempts < LATE_MOUNT_MAX_ATTEMPTS
                         && now >= next_late_probe
                     {
                         late_mount_attempts += 1;
                         next_late_probe = now + LATE_MOUNT_RETRY_INTERVAL;
-                        break WorkerAction::ProbeLateMount;
+                        break WorkerAction::ProbeLateLiveUsb;
                     }
 
                     // Compute exact next sleep deadline (zero busy-polling!)
@@ -2206,7 +1805,7 @@ impl PersistRuntime {
                         }
                     }
                     if self.cfg.enable_late_mount_probe
-                        && !sd_persistent
+                        && !any_persistent
                         && late_mount_attempts < LATE_MOUNT_MAX_ATTEMPTS
                     {
                         wait_dur = wait_dur.min(next_late_probe.saturating_duration_since(now));
@@ -2226,8 +1825,53 @@ impl PersistRuntime {
 
             match action {
                 WorkerAction::Shutdown => break,
-                WorkerAction::ApplyQuiesceSync(rep) => {
-                    mgr.mark_externally_quiesced(&rep);
+                WorkerAction::MgrQuiesce {
+                    settings,
+                    pairings,
+                    vaults_to_clear,
+                    started,
+                } => {
+                    let s_rev = settings.as_ref().map(|(_, r)| *r);
+                    let p_rev = pairings.as_ref().map(|(_, r)| *r);
+                    if let Some((s, _)) = settings {
+                        mgr.mutate_settings_deferred(|dst| *dst = s);
+                    }
+                    if let Some((p, _)) = pairings {
+                        let _ = mgr.update_carplay_pairings(|dst| {
+                            *dst = p;
+                            Ok(())
+                        });
+                    }
+                    let mut cleared_kinds = Vec::new();
+                    for kind in &vaults_to_clear {
+                        if mgr.clear_vault(kind).is_ok() {
+                            cleared_kinds.push(kind.clone());
+                        }
+                    }
+                    let rem = self.cfg.quiesce_budget.saturating_sub(started.elapsed());
+                    let mut rep = mgr.quiesce_for_power_loss(rem);
+                    for k in cleared_kinds {
+                        if !rep.synced_vaults.contains(&k) {
+                            rep.synced_vaults.push(k);
+                        }
+                    }
+                    if let Ok(mut g) = self.shared.lock() {
+                        if rep.flushed_settings {
+                            g.settings_gen = mgr.settings_generation();
+                            if s_rev == Some(g.settings_rev) {
+                                g.settings_dirty = false;
+                                g.settings_flush_at = None;
+                            }
+                        }
+                        if p_rev.is_some() {
+                            g.pairings_gen = mgr.pairings_generation();
+                            if p_rev == Some(g.pairings_rev) {
+                                g.pairings_dirty = false;
+                                g.pairings_retry_at = None;
+                            }
+                        }
+                    }
+                    self.push_quiesce_report(rep);
                 }
                 WorkerAction::Boot1Quiesce {
                     settings,
@@ -2327,7 +1971,7 @@ impl PersistRuntime {
                         }
                     }
                     let elapsed = started.elapsed();
-                    let rep = QuiesceReport {
+                    self.push_quiesce_report(QuiesceReport {
                         elapsed,
                         within_power_cut_window: elapsed <= self.cfg.quiesce_budget,
                         storage_was_persistent: boot1_store.is_some(),
@@ -2338,14 +1982,7 @@ impl PersistRuntime {
                         filesystem_synced: warnings.is_empty(),
                         remounted_read_only: true,
                         warnings,
-                    };
-                    if let Ok(mut g) = self.shared.lock() {
-                        if g.completed_quiesce_reports.len() >= 8 {
-                            let _ = g.completed_quiesce_reports.pop_front();
-                        }
-                        g.completed_quiesce_reports.push_back(rep);
-                        self.cvar.notify_all();
-                    }
+                    });
                 }
                 WorkerAction::LiveUsbBurst {
                     settings,
@@ -2401,19 +2038,7 @@ impl PersistRuntime {
                                 if let Some(ref psk) = out.wifi_psk
                                     && let Some(ref out_path) = self.cfg.wifi_psk_out_path
                                 {
-                                    let needs_sync =
-                                        match read_bounded_regular_file(out_path, 256, false) {
-                                            Ok(mut cur) => {
-                                                let matches = std::str::from_utf8(&cur)
-                                                    .is_ok_and(|s| s.trim() == psk);
-                                                zeroize_bytes(&mut cur);
-                                                !matches
-                                            }
-                                            Err(_) => true,
-                                        };
-                                    if needs_sync {
-                                        write_wifi_psk_file_0600(out_path, psk);
-                                    }
+                                    sync_wifi_psk_file_if_needed(out_path, psk);
                                 }
                                 flushed_settings = out.settings_gen.is_some();
                                 flushed_pairings = out.pairings_gen.is_some();
@@ -2514,7 +2139,7 @@ impl PersistRuntime {
 
                     if let Some(started) = quiesce_started {
                         let elapsed = started.elapsed();
-                        let rep = QuiesceReport {
+                        self.push_quiesce_report(QuiesceReport {
                             elapsed,
                             within_power_cut_window: elapsed <= self.cfg.quiesce_budget,
                             storage_was_persistent: live_usb_store.is_some(),
@@ -2526,121 +2151,11 @@ impl PersistRuntime {
                             // On-demand FAT32 Live-USB is ALWAYS unmounted between bursts!
                             remounted_read_only: true,
                             warnings,
-                        };
-                        if let Ok(mut g) = self.shared.lock() {
-                            if g.completed_quiesce_reports.len() >= 8 {
-                                let _ = g.completed_quiesce_reports.pop_front();
-                            }
-                            g.completed_quiesce_reports.push_back(rep);
-                            self.cvar.notify_all();
-                        }
+                        });
                     }
                 }
-                WorkerAction::WorkerQuiesceRetry { inflight, started } => {
-                    // Drain any single-flight quiesce task first (never drop or double-spawn!)
-                    if let Some(active) = inflight {
-                        match active.task.wait_timeout(Duration::from_millis(250)) {
-                            Ok(report) => {
-                                mgr.mark_externally_quiesced(&report);
-                                if let Ok(mut g) = self.shared.lock() {
-                                    g.worker_draining_quiesce = false;
-                                    g.active_cancel_remount = None;
-                                    Self::record_quiesce_completion_locked(&mut g, active, report);
-                                    g.pending_worker_quiesce_sync = None;
-                                }
-                            }
-                            Err(RecvTimeoutError::Timeout) => {
-                                // Still running on a slow/dying SD card: put handle back!
-                                if let Ok(mut g) = self.shared.lock() {
-                                    g.worker_draining_quiesce = false;
-                                    g.active_quiesce = Some(active);
-                                    if g.quiesced {
-                                        g.quiesce_retrigger_needed = true;
-                                    }
-                                }
-                                continue;
-                            }
-                            Err(RecvTimeoutError::Disconnected) => {
-                                // Quiesce thread exited without sending report: never spin; proceed to
-                                // direct worker quiesce if ACC is still OFF.
-                                gl_warn!(
-                                    "GREENLIGHT_PERSIST_QUIESCE_WARN: quiesce task disconnected during retry"
-                                );
-                                if let Ok(mut g) = self.shared.lock() {
-                                    g.worker_draining_quiesce = false;
-                                    g.active_cancel_remount = None;
-                                }
-                            }
-                        }
-                    }
-                    // If ACC is still OFF and PersistManager is NOT yet ReadOnlyQuiesced,
-                    // retry quiesce_for_power_loss() directly now that all worker FDs are closed!
-                    let still_quiesced = self.shared.lock().map(|g| g.quiesced).unwrap_or(false);
-                    if still_quiesced && mgr.quiesce_state() != QuiesceState::ReadOnlyQuiesced {
-                        let rem = self
-                            .cfg
-                            .quiesce_budget
-                            .saturating_sub(started.elapsed())
-                            .max(Duration::from_millis(80));
-                        let rep = mgr.quiesce_for_power_loss(rem);
-                        if let Ok(mut g) = self.shared.lock() {
-                            if g.completed_quiesce_reports.len() >= 8 {
-                                let _ = g.completed_quiesce_reports.pop_front();
-                            }
-                            g.completed_quiesce_reports.push_back(rep);
-                            self.cvar.notify_all();
-                        }
-                    }
-                }
-                WorkerAction::ResumeWritable(inflight) => {
-                    // P0-3 / P1-1: Drain single-flight quiesce task BEFORE calling resume_writable()!
-                    if let Some(active) = inflight {
-                        active.cancel_remount.store(true, Ordering::Release);
-                        match active.task.wait_timeout(Duration::from_millis(350)) {
-                            Ok(report) => {
-                                mgr.mark_externally_quiesced(&report);
-                                if let Ok(mut g) = self.shared.lock() {
-                                    g.worker_draining_quiesce = false;
-                                    g.active_cancel_remount = None;
-                                    Self::record_quiesce_completion_locked(&mut g, active, report);
-                                    g.pending_worker_quiesce_sync = None;
-                                }
-                            }
-                            Err(RecvTimeoutError::Timeout) => {
-                                // Never prematurely mark Active while a quiesce thread is still running!
-                                gl_warn!(
-                                    "GREENLIGHT_PERSIST_RESUME_WAIT_WARN: quiesce task still running (timeout)"
-                                );
-                                if let Ok(mut g) = self.shared.lock() {
-                                    g.worker_draining_quiesce = false;
-                                    g.active_quiesce = Some(active);
-                                    if !g.quiesced {
-                                        g.resume_requested = true;
-                                    }
-                                }
-                                thread::sleep(Duration::from_millis(25));
-                                continue;
-                            }
-                            Err(RecvTimeoutError::Disconnected) => {
-                                // Quiesce thread exited without sending report: never spin; proceed
-                                // to resume_writable() (which checks /proc/mounts for RO).
-                                gl_warn!(
-                                    "GREENLIGHT_PERSIST_RESUME_WAIT_WARN: quiesce task disconnected"
-                                );
-                                if let Ok(mut g) = self.shared.lock() {
-                                    g.worker_draining_quiesce = false;
-                                    g.active_cancel_remount = None;
-                                }
-                            }
-                        }
-                    }
-                    // Abort resume if ACC flipped back OFF or another quiesce is active!
-                    if self
-                        .shared
-                        .lock()
-                        .map(|g| g.quiesced || g.active_quiesce.is_some())
-                        .unwrap_or(false)
-                    {
+                WorkerAction::ResumeWritable => {
+                    if self.shared.lock().map(|g| g.quiesced).unwrap_or(false) {
                         continue;
                     }
                     if !mgr.storage_mode().is_persistent()
@@ -2668,7 +2183,6 @@ impl PersistRuntime {
                             if let Ok(mut g) = self.shared.lock() {
                                 g.last_resume_error = None;
                                 g.worker_resumes_completed += 1;
-                                // Pull any deferred dirty settings & pairings forward immediately!
                                 if g.settings_dirty {
                                     g.settings_flush_at = Some(Instant::now());
                                 }
@@ -2686,23 +2200,11 @@ impl PersistRuntime {
                     }
                 }
                 WorkerAction::EnsureWifiPsk => {
-                    // P1-1: Never write ephemeral Wi-Fi PSK in InMemory mode; sync file when persistent!
                     if mgr.storage_mode().is_persistent() {
                         match mgr.ensure_carplay_wifi_passphrase() {
                             Ok((mut psk, outcome)) => {
                                 if let Some(ref out_path) = self.cfg.wifi_psk_out_path {
-                                    let needs_sync = match read_bounded_regular_file(out_path, 256, false) {
-                                        Ok(mut cur) => {
-                                            let matches = std::str::from_utf8(&cur)
-                                                .is_ok_and(|s| s.trim() == psk);
-                                            zeroize_bytes(&mut cur);
-                                            !matches
-                                        }
-                                        Err(_) => true,
-                                    };
-                                    if needs_sync {
-                                        write_wifi_psk_file_0600(out_path, &psk);
-                                    }
+                                    sync_wifi_psk_file_if_needed(out_path, &psk);
                                 }
                                 if let Ok(mut g) = self.shared.lock() {
                                     g.pairings.wifi_wpa2_passphrase = Some(psk.clone());
@@ -2744,18 +2246,7 @@ impl PersistRuntime {
                             }
                         }
                         if let Some(ref out_path) = self.cfg.wifi_psk_out_path {
-                            let needs_sync = match read_bounded_regular_file(out_path, 256, false) {
-                                Ok(mut cur) => {
-                                    let matches = std::str::from_utf8(&cur)
-                                        .is_ok_and(|s| s.trim() == psk);
-                                    zeroize_bytes(&mut cur);
-                                    !matches
-                                }
-                                Err(_) => true,
-                            };
-                            if needs_sync {
-                                write_wifi_psk_file_0600(out_path, &psk);
-                            }
+                            sync_wifi_psk_file_if_needed(out_path, &psk);
                         }
                         if let Ok(mut g) = self.shared.lock() {
                             g.pairings.wifi_wpa2_passphrase = Some(psk.clone());
@@ -3021,20 +2512,8 @@ impl PersistRuntime {
                         }
                     }
                 }
-                WorkerAction::ProbeLateMount => {
-                    let candidate =
-                        PersistManager::open(self.cfg.persist.clone(), (self.platform_factory)());
-                    if candidate.storage_mode().is_persistent() {
-                        mgr = candidate;
-                        live_usb_store = None;
-                        gl_log!(
-                            "GREENLIGHT_PERSIST_LATE_MOUNT_ATTACHED: mode={:?}",
-                            mgr.storage_mode()
-                        );
-                        if let Ok(mut g) = self.shared.lock() {
-                            self.merge_attached_manager(&mgr, &mut g);
-                        }
-                    } else if boot1_store.is_none()
+                WorkerAction::ProbeLateLiveUsb => {
+                    if boot1_store.is_none()
                         && live_usb_store.is_none()
                         && let Some((store, loaded)) = self.try_open_live_usb()
                     {
@@ -3053,9 +2532,6 @@ impl Drop for PersistRuntime {
     fn drop(&mut self) {
         if let Ok(mut g) = self.shared.lock() {
             g.shutdown = true;
-            if let Some(ref active) = g.active_quiesce {
-                active.cancel_remount.store(true, Ordering::Release);
-            }
             self.cvar.notify_all();
         }
         if let Ok(mut w) = self.worker.lock()
@@ -3063,6 +2539,20 @@ impl Drop for PersistRuntime {
         {
             let _ = handle.join();
         }
+    }
+}
+
+fn sync_wifi_psk_file_if_needed(out_path: &Path, psk: &str) {
+    let needs_sync = match read_bounded_regular_file(out_path, 256, false) {
+        Ok(mut cur) => {
+            let matches = std::str::from_utf8(&cur).is_ok_and(|s| s.trim() == psk);
+            zeroize_bytes(&mut cur);
+            !matches
+        }
+        Err(_) => true,
+    };
+    if needs_sync {
+        write_wifi_psk_file_0600(out_path, psk);
     }
 }
 
@@ -3402,122 +2892,6 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct MockMountState {
-        mounted: bool,
-        read_only: bool,
-        open_delay: Duration,
-        sync_delay: Duration,
-        fail_first_remount_ro_ebusy: bool,
-        ops: Vec<StorageOp>,
-    }
-
-    struct StatefulMockPlatform {
-        mount_path: PathBuf,
-        state: Arc<Mutex<MockMountState>>,
-    }
-
-    impl StoragePlatform for StatefulMockPlatform {
-        fn read_proc_mounts(&self) -> std::io::Result<String> {
-            let delay = self.state.lock().unwrap().open_delay;
-            if !delay.is_zero() {
-                thread::sleep(delay);
-            }
-            let st = self.state.lock().unwrap();
-            if !st.mounted {
-                return Ok(String::new());
-            }
-            let mode = if st.read_only { "ro" } else { "rw" };
-            Ok(format!(
-                "/dev/sda4 {} ext4 {mode},noatime,sync,nosuid,nodev,noexec 0 0\n",
-                self.mount_path.display()
-            ))
-        }
-        fn inspect_sys_block(&self, base_dev: &str) -> SysBlockInfo {
-            if base_dev == "sda" {
-                SysBlockInfo {
-                    removable: Some(true),
-                    sysfs_target: Some(
-                        "/sys/devices/soc0/soc/2100000.bus/2184200.usb/ci_hdrc.1/usb1/1-1/1-1:1.0/host0/target0:0:0/0:0:0:0/block/sda"
-                            .into(),
-                    ),
-                    device_type: None,
-                }
-            } else {
-                SysBlockInfo::default()
-            }
-        }
-        fn device_exists(&self, _dev_path: &Path) -> bool {
-            false
-        }
-        fn verify_mount_boundary(&self, _mp: &Path) -> Result<(), StorageError> {
-            Ok(())
-        }
-        fn mount_removable(
-            &mut self,
-            d: &Path,
-            mp: &Path,
-            fs: &str,
-        ) -> Result<(), StorageError> {
-            let mut st = self.state.lock().unwrap();
-            st.mounted = true;
-            st.read_only = false;
-            st.ops.push(StorageOp::MountRemovable {
-                dev: d.to_path_buf(),
-                mount_point: mp.to_path_buf(),
-                fstype: fs.to_string(),
-            });
-            Ok(())
-        }
-        fn mount_removable_ro(
-            &mut self,
-            d: &Path,
-            mp: &Path,
-            fs: &str,
-        ) -> Result<(), StorageError> {
-            let mut st = self.state.lock().unwrap();
-            st.mounted = true;
-            st.read_only = true;
-            st.ops.push(StorageOp::MountRemovableRo {
-                dev: d.to_path_buf(),
-                mount_point: mp.to_path_buf(),
-                fstype: fs.to_string(),
-            });
-            Ok(())
-        }
-        fn umount(&mut self, mp: &Path) -> Result<(), StorageError> {
-            let mut st = self.state.lock().unwrap();
-            st.mounted = false;
-            st.ops.push(StorageOp::Umount(mp.to_path_buf()));
-            Ok(())
-        }
-        fn sync_filesystem(&mut self, dir: &Path) -> Result<(), StorageError> {
-            let delay = self.state.lock().unwrap().sync_delay;
-            if !delay.is_zero() {
-                thread::sleep(delay);
-            }
-            let mut st = self.state.lock().unwrap();
-            st.ops.push(StorageOp::SyncFilesystem(dir.to_path_buf()));
-            Ok(())
-        }
-        fn remount_read_only(&mut self, mp: &Path) -> Result<(), StorageError> {
-            let mut st = self.state.lock().unwrap();
-            if st.fail_first_remount_ro_ebusy {
-                st.fail_first_remount_ro_ebusy = false;
-                return Err(StorageError::RemountFailed("EBUSY (simulated open FD)".into()));
-            }
-            st.read_only = true;
-            st.ops.push(StorageOp::RemountReadOnly(mp.to_path_buf()));
-            Ok(())
-        }
-        fn remount_read_write(&mut self, mp: &Path) -> Result<(), StorageError> {
-            let mut st = self.state.lock().unwrap();
-            st.read_only = false;
-            st.ops.push(StorageOp::RemountReadWrite(mp.to_path_buf()));
-            Ok(())
-        }
-    }
-
     #[test]
     fn posix_and_iana_timezone_clock_conversion_matches_std_dst_southern_and_extremes() {
         // 2026-07-04 18:30:00 UTC -> CDT (UTC-5) = 13:30, EDT (UTC-4) = 14:30, PDT (UTC-7) = 11:30
@@ -3569,270 +2943,6 @@ mod tests {
         let _ = local_hm_for_timezone(i64::MAX, "CST6CDT,M3.2.0,M11.1.0");
         let _ = local_hm_for_timezone(i64::MIN, "UTC");
         let _ = local_hm_for_timezone(i64::MAX, "UTC");
-    }
-
-    #[test]
-    fn p0_1_removable_only_start_is_non_blocking_even_when_sd_mount_stalls() {
-        let mount = TempDir::new("p0-1-slow-sd");
-        fs::create_dir_all(mount.path().join("greenlight-data")).unwrap();
-
-        let state = Arc::new(Mutex::new(MockMountState {
-            mounted: true,
-            read_only: false,
-            open_delay: Duration::from_millis(250),
-            ..Default::default()
-        }));
-        let mp = mount.path().to_path_buf();
-        let factory: PlatformFactory = {
-            let st = Arc::clone(&state);
-            let mp = mp.clone();
-            Arc::new(move || {
-                Box::new(StatefulMockPlatform {
-                    mount_path: mp.clone(),
-                    state: Arc::clone(&st),
-                })
-            })
-        };
-
-        let cfg = PersistRuntimeConfig {
-            persist: PersistConfig {
-                discovery: DiscoveryConfig {
-                    policy: StoragePolicy::RemovableOnly,
-                    access_mode: AccessMode::ReadWrite,
-                    explicit_dir: None,
-                    candidate_mounts: vec![mp.clone()],
-                    candidate_devices: Vec::new(),
-                    auto_mount_target: mp,
-                    allow_auto_mount: false,
-                },
-                vaults: Vec::new(),
-            },
-            debounce: Duration::from_millis(20),
-            quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
-            wifi_psk_out_path: None,
-            enable_late_mount_probe: true,
-            boot1_target: None,
-            live_usb_dev_file: None,
-            live_usb_mount_point: PathBuf::from(DEFAULT_LIVE_USB_MOUNT),
-            live_usb_lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
-            live_usb_explicit_root: None,
-            shader_cache_dir: None,
-            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
-        };
-
-        // P0-1: start_with_factory MUST return in < 20 ms even when SD discovery takes 250 ms!
-        let t0 = Instant::now();
-        let rt = PersistRuntime::start_with_factory(cfg, factory);
-        assert!(
-            t0.elapsed() < Duration::from_millis(40),
-            "RemovableOnly startup blocked caller for {:?}",
-            t0.elapsed()
-        );
-        assert!(rt.wait_until_synced(Duration::from_secs(2)));
-        assert!(rt.storage_mode().is_persistent());
-    }
-
-    #[test]
-    fn p1_2_late_mount_preserves_persisted_settings_and_pairings_metadata_across_pre_mount_edits() {
-        let mount = TempDir::new("p1-2-late-merge");
-        let data_dir = mount.path().join("greenlight-data");
-        fs::create_dir_all(&data_dir).unwrap();
-
-        // Pre-populate GL_DATA with rich settings + accessory metadata & Wi-Fi PSK (controllers empty!)
-        {
-            let mut seed = PersistManager::open(
-                PersistConfig::for_explicit_dir(&data_dir),
-                Box::new(MockStoragePlatform::default()),
-            );
-            seed.update_settings(|s| {
-                s.display.illumination_mode = IlluminationMode::Night;
-                s.display.timezone = "America/New_York".into();
-                s.display.time_format_24h = true;
-                s.tuner.set_preset(0, TunerBand::Fm, 91_500, Some("KUSC".into()));
-                s.audio.media_volume = 22;
-            })
-            .unwrap();
-            seed.update_carplay_pairings(|reg| {
-                reg.accessory_id = Some("AA:BB:CC:DD:EE:FF".into());
-                reg.accessory_ltsk_hex = Some("11".repeat(32));
-                reg.accessory_ltpk_hex = Some("22".repeat(32));
-                reg.wifi_wpa2_passphrase = Some("PersistedPerCarPsk99".into());
-                Ok(())
-            })
-            .unwrap();
-        }
-
-        // Start unmounted (simulating T=0 before USB sda4 enumerates)
-        let state = Arc::new(Mutex::new(MockMountState {
-            mounted: false,
-            read_only: false,
-            ..Default::default()
-        }));
-        let mp = mount.path().to_path_buf();
-        let psk_out = mount.path().join("run-wifi-psk");
-        let factory: PlatformFactory = {
-            let st = Arc::clone(&state);
-            let mp = mp.clone();
-            Arc::new(move || {
-                Box::new(StatefulMockPlatform {
-                    mount_path: mp.clone(),
-                    state: Arc::clone(&st),
-                })
-            })
-        };
-
-        let cfg = PersistRuntimeConfig {
-            persist: PersistConfig {
-                discovery: DiscoveryConfig {
-                    policy: StoragePolicy::RemovableOnly,
-                    access_mode: AccessMode::ReadWrite,
-                    explicit_dir: None,
-                    candidate_mounts: vec![mp.clone()],
-                    candidate_devices: Vec::new(),
-                    auto_mount_target: mp,
-                    allow_auto_mount: false,
-                },
-                vaults: Vec::new(),
-            },
-            debounce: Duration::from_millis(30),
-            quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
-            wifi_psk_out_path: Some(psk_out.clone()),
-            enable_late_mount_probe: true,
-            boot1_target: None,
-            live_usb_dev_file: None,
-            live_usb_mount_point: PathBuf::from(DEFAULT_LIVE_USB_MOUNT),
-            live_usb_lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
-            live_usb_explicit_root: None,
-            shader_cache_dir: None,
-            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
-        };
-
-        let rt = PersistRuntime::start_with_factory(cfg, factory);
-        // Wait for initial InMemory open to complete
-        for _ in 0..50 {
-            if !rt.shared.lock().unwrap().initial_open_pending {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        // P1-1: MUST NOT have written an ephemeral wifi-psk file while InMemory!
-        assert!(!psk_out.exists(), "ephemeral PSK must not be written while InMemory");
-
-        // User makes ONE pre-mount volume tweak before sda4 enumerates
-        rt.mutate_settings_debounced(|s| {
-            s.audio.media_volume = 35;
-        });
-
-        // Now USB sda4 mounts at /mnt/data!
-        state.lock().unwrap().mounted = true;
-
-        // Wait for ProbeLateMount to attach & hydrate
-        let mut hydrated = None;
-        for _ in 0..80 {
-            if let Some(h) = rt.take_late_hydrated_settings() {
-                hydrated = Some(h);
-                break;
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        let merged = hydrated.expect("late mount should publish merged settings");
-        // Untouched persisted settings from GL_DATA MUST survive intact, PLUS the 1 pre-mount volume edit!
-        assert_eq!(merged.display.illumination_mode, IlluminationMode::Night);
-        assert_eq!(merged.display.timezone, "America/New_York");
-        assert!(merged.display.time_format_24h);
-        assert_eq!(merged.tuner.preset(0).map(|p| p.freq_khz), Some(91_500));
-        assert_eq!(merged.audio.media_volume, 35);
-
-        assert!(rt.wait_until_synced(Duration::from_secs(2)));
-        // Full pairing metadata & persisted Wi-Fi PSK survived even with empty controllers!
-        let p = rt.pairings_snapshot();
-        assert_eq!(p.accessory_id.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
-        assert_eq!(p.wifi_wpa2_passphrase.as_deref(), Some("PersistedPerCarPsk99"));
-        assert_eq!(fs::read_to_string(&psk_out).unwrap(), "PersistedPerCarPsk99");
-    }
-
-    #[test]
-    fn p0_2_and_p0_3_ebusy_retry_and_off_on_off_on_bounce_never_strands_mount_ro() {
-        let mount = TempDir::new("p0-2-3-bounce");
-        let data_dir = mount.path().join("greenlight-data");
-        fs::create_dir_all(&data_dir).unwrap();
-
-        let state = Arc::new(Mutex::new(MockMountState {
-            mounted: true,
-            read_only: false,
-            sync_delay: Duration::from_millis(20),
-            fail_first_remount_ro_ebusy: true, // P0-2: simulate EBUSY from open FD on first remount_ro!
-            ..Default::default()
-        }));
-        let mp = mount.path().to_path_buf();
-        let factory: PlatformFactory = {
-            let st = Arc::clone(&state);
-            let mp = mp.clone();
-            Arc::new(move || {
-                Box::new(StatefulMockPlatform {
-                    mount_path: mp.clone(),
-                    state: Arc::clone(&st),
-                })
-            })
-        };
-
-        let cfg = PersistRuntimeConfig {
-            persist: PersistConfig {
-                discovery: DiscoveryConfig {
-                    policy: StoragePolicy::RemovableOnly,
-                    access_mode: AccessMode::ReadWrite,
-                    explicit_dir: None,
-                    candidate_mounts: vec![mp.clone()],
-                    candidate_devices: Vec::new(),
-                    auto_mount_target: mp,
-                    allow_auto_mount: false,
-                },
-                vaults: Vec::new(),
-            },
-            debounce: Duration::from_secs(10),
-            quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
-            wifi_psk_out_path: None,
-            enable_late_mount_probe: false,
-            boot1_target: None,
-            live_usb_dev_file: None,
-            live_usb_mount_point: PathBuf::from(DEFAULT_LIVE_USB_MOUNT),
-            live_usb_lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
-            live_usb_explicit_root: None,
-            shader_cache_dir: None,
-            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
-        };
-        let rt = PersistRuntime::start_with_factory(cfg.clone(), Arc::clone(&factory));
-        assert!(rt.wait_until_synced(Duration::from_secs(2)));
-        assert!(rt.storage_mode().is_persistent());
-
-        // 1. P0-2: ACC OFF #1 hits EBUSY on first remount_ro -> worker retries automatically and reaches RO!
-        rt.mutate_settings_debounced(|s| s.audio.media_volume = 41);
-        assert!(rt.trigger_acc_off_quiesce());
-        assert!(rt.wait_until_synced(Duration::from_secs(2)));
-        assert!(
-            state.lock().unwrap().read_only,
-            "P0-2: worker must retry EBUSY remount_ro so GL_DATA finishes RO before 0.41 s cut!"
-        );
-
-        // 2. P0-3: Rapid OFF -> ON -> OFF -> ON bounce MUST NEVER strand mount RO!
-        assert!(rt.trigger_acc_on_resume());
-        assert!(rt.trigger_acc_off_quiesce());
-        assert!(rt.trigger_acc_on_resume());
-        rt.mutate_settings_immediate(|s| s.audio.media_volume = 46);
-        assert!(rt.wait_until_synced(Duration::from_secs(2)));
-
-        assert!(
-            !state.lock().unwrap().read_only,
-            "P0-3: mount must be cleanly back RW after OFF->ON->OFF->ON bounce!"
-        );
-        let (_, _, resume_err) = rt.telemetry_counts();
-        assert!(resume_err.is_none());
-
-        // Reopen and verify post-bounce mutation persisted cleanly!
-        drop(rt);
-        let rt2 = PersistRuntime::start_with_factory(cfg, factory);
-        assert!(rt2.wait_until_synced(Duration::from_secs(2)));
-        assert_eq!(rt2.settings_snapshot().audio.media_volume, 46);
     }
 
     #[test]
@@ -3955,57 +3065,12 @@ mod tests {
     }
 
     #[test]
-    fn acc_off_quiesce_is_non_blocking_flushes_debounced_writes_and_acc_on_resumes_rw() {
-        let mount = TempDir::new("mock-mnt-data");
-        let data_dir = mount.path().join("greenlight-data");
-        fs::create_dir_all(&data_dir).unwrap();
-
-        let state = Arc::new(Mutex::new(MockMountState {
-            mounted: true,
-            read_only: false,
-            sync_delay: Duration::from_millis(25),
-            ..Default::default()
-        }));
-        let mp = mount.path().to_path_buf();
-        let factory: PlatformFactory = {
-            let st = Arc::clone(&state);
-            let mp = mp.clone();
-            Arc::new(move || {
-                Box::new(StatefulMockPlatform {
-                    mount_path: mp.clone(),
-                    state: Arc::clone(&st),
-                })
-            })
-        };
-
-        let mut cfg = PersistRuntimeConfig {
-            persist: PersistConfig {
-                discovery: DiscoveryConfig {
-                    policy: StoragePolicy::RemovableOnly,
-                    access_mode: AccessMode::ReadWrite,
-                    explicit_dir: None,
-                    candidate_mounts: vec![mp.clone()],
-                    candidate_devices: Vec::new(),
-                    auto_mount_target: mp,
-                    allow_auto_mount: false,
-                },
-                vaults: Vec::new(),
-            },
-            debounce: Duration::from_secs(10),
-            quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
-            wifi_psk_out_path: None,
-            enable_late_mount_probe: false,
-            boot1_target: None,
-            live_usb_dev_file: None,
-            live_usb_mount_point: PathBuf::from(DEFAULT_LIVE_USB_MOUNT),
-            live_usb_lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
-            live_usb_explicit_root: None,
-            shader_cache_dir: None,
-            mesa_build_id: DEFAULT_MESA_BUILD_ID.to_string(),
-        };
-        let rt = PersistRuntime::start_with_factory(cfg.clone(), Arc::clone(&factory));
+    fn acc_off_quiesce_flushes_debounced_writes_and_acc_on_resumes() {
+        let dir = TempDir::new("explicit-quiesce-resume");
+        let mut cfg = PersistRuntimeConfig::for_explicit_dir(dir.path());
+        cfg.debounce = Duration::from_secs(10);
+        let rt = PersistRuntime::start_native(cfg.clone());
         assert!(rt.wait_until_synced(Duration::from_secs(2)));
-        assert!(rt.storage_mode().is_persistent());
 
         rt.mutate_settings_debounced(|s| {
             s.audio.media_volume = 41;
@@ -4013,11 +3078,7 @@ mod tests {
 
         let t0 = Instant::now();
         assert!(rt.trigger_acc_off_quiesce());
-        assert!(
-            t0.elapsed() < Duration::from_millis(20),
-            "trigger_acc_off_quiesce blocked caller for {:?}",
-            t0.elapsed()
-        );
+        assert!(t0.elapsed() < Duration::from_millis(20));
         assert!(!rt.trigger_acc_off_quiesce());
 
         let report = loop {
@@ -4030,73 +3091,41 @@ mod tests {
         assert!(report.within_power_cut_window);
         assert!(report.flushed_settings);
         assert!(report.filesystem_synced);
-        assert!(report.remounted_read_only);
 
+        // Rapid ACC OFF -> ON -> OFF -> ON bounce recovers cleanly and persists post-resume edit!
+        assert!(rt.trigger_acc_on_resume());
+        assert!(rt.trigger_acc_off_quiesce());
+        assert!(rt.trigger_acc_on_resume());
         rt.mutate_settings_immediate(|s| {
             s.audio.media_volume = 45;
         });
-
-        assert!(rt.trigger_acc_on_resume());
         assert!(rt.wait_until_synced(Duration::from_secs(2)));
         let (_, resumes, err) = rt.telemetry_counts();
-        assert_eq!(resumes, 1);
+        assert!(resumes >= 1);
         assert!(err.is_none());
-
-        let ops = state.lock().unwrap().ops.clone();
-        assert!(ops.iter().any(|op| matches!(op, StorageOp::SyncFilesystem(_))));
-        assert!(ops.iter().any(|op| matches!(op, StorageOp::RemountReadOnly(_))));
-        assert!(ops.iter().any(|op| matches!(op, StorageOp::RemountReadWrite(_))));
 
         drop(rt);
         cfg.debounce = Duration::from_millis(20);
-        let rt2 = PersistRuntime::start_with_factory(cfg, factory);
-        assert!(rt2.wait_until_synced(Duration::from_secs(2)));
+        let rt2 = PersistRuntime::start_native(cfg);
         assert_eq!(rt2.settings_snapshot().audio.media_volume, 45);
     }
 
     #[test]
-    fn p0_3_cancel_remount_flag_skips_late_remount_ro() {
-        let flag = Arc::new(AtomicBool::new(true));
-        let dir = TempDir::new("p0-3-cancel");
-        let rep = PersistManager::quiesce_mounted_only_with_pending(
-            PersistConfig::for_explicit_dir(dir.path()),
-            Box::new(MockStoragePlatform::default()),
-            Instant::now(),
-            DEFAULT_ACC_OFF_QUIESCE_BUDGET,
-            PendingQuiesceState {
-                cancel_remount: Some(flag),
-                ..Default::default()
-            },
-        );
-        assert!(!rep.remounted_read_only);
-    }
-
-    #[test]
-    fn p0_2_cmu_persist_config_disables_auto_mount_and_keeps_late_mount_probe() {
+    fn cmu_persist_config_targets_boot1_and_live_usb_with_zero_sd_auto_mount() {
         let cfg = PersistRuntimeConfig::for_cmu_from_env();
-        assert!(
-            !cfg.persist.discovery.allow_auto_mount,
-            "greenlightd --cmu must never race /init by auto-mounting onto /mnt/data"
-        );
-        assert!(
-            cfg.enable_late_mount_probe,
-            "greenlightd --cmu must still attach once /init mounts GL_DATA at /mnt/data"
-        );
-        assert!(
-            !cfg.persist
-                .discovery
-                .candidate_mounts
-                .iter()
-                .any(|p| p == Path::new("/mnt/usb")),
-            "persistence must never treat /mnt/usb music sticks as GL_DATA"
-        );
+        assert!(!cfg.persist.discovery.allow_auto_mount);
+        assert!(cfg.persist.discovery.candidate_mounts.is_empty());
+        assert!(cfg.enable_late_mount_probe);
         assert_eq!(
             cfg.boot1_target,
             Some((
                 PathBuf::from(DEFAULT_BOOT1_DEVICE),
                 Boot1Policy::HardwareBoot1Only
-            )),
-            "production CMU config must bind Zero-SD fallback strictly to HardwareBoot1Only"
+            ))
+        );
+        assert_eq!(
+            cfg.live_usb_dev_file,
+            Some(PathBuf::from(DEFAULT_LIVE_USB_DEV_FILE))
         );
     }
 
@@ -4453,9 +3482,15 @@ mod tests {
         fs::write(mnt.join("cmu-boot.toml"), b"active_slot = \"a\"\n").unwrap();
         fs::write(mnt.join("greenlight-boot"), b"\x7fELFmock").unwrap();
 
-        let state = Arc::new(Mutex::new(MockMountState::default()));
+        #[derive(Default)]
+        struct LiveUsbMountState {
+            mounted: bool,
+            read_only: bool,
+            ops: Vec<StorageOp>,
+        }
+        let state = Arc::new(Mutex::new(LiveUsbMountState::default()));
         struct LiveUsbMockPlatform {
-            state: Arc<Mutex<MockMountState>>,
+            state: Arc<Mutex<LiveUsbMountState>>,
         }
         impl StoragePlatform for LiveUsbMockPlatform {
             fn read_proc_mounts(&self) -> std::io::Result<String> {
@@ -4551,18 +3586,7 @@ mod tests {
         };
 
         let cfg = PersistRuntimeConfig {
-            persist: PersistConfig {
-                discovery: DiscoveryConfig {
-                    policy: StoragePolicy::RemovableOnly,
-                    access_mode: AccessMode::ReadWrite,
-                    explicit_dir: None,
-                    candidate_mounts: Vec::new(),
-                    candidate_devices: Vec::new(),
-                    auto_mount_target: PathBuf::new(),
-                    allow_auto_mount: false,
-                },
-                vaults: Vec::new(),
-            },
+            persist: PersistConfig::in_memory(),
             debounce: Duration::from_secs(10),
             quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
             wifi_psk_out_path: None,
@@ -4733,18 +3757,7 @@ mod tests {
         };
 
         let cfg = PersistRuntimeConfig {
-            persist: PersistConfig {
-                discovery: DiscoveryConfig {
-                    policy: StoragePolicy::RemovableOnly,
-                    access_mode: AccessMode::ReadWrite,
-                    explicit_dir: None,
-                    candidate_mounts: Vec::new(),
-                    candidate_devices: Vec::new(),
-                    auto_mount_target: PathBuf::new(),
-                    allow_auto_mount: false,
-                },
-                vaults: Vec::new(),
-            },
+            persist: PersistConfig::in_memory(),
             debounce: Duration::from_millis(20),
             quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
             wifi_psk_out_path: Some(psk_out.clone()),
@@ -4962,18 +3975,7 @@ mod tests {
         let factory: PlatformFactory = Arc::new(|| Box::new(MockLateUsbPlatform));
 
         let cfg = PersistRuntimeConfig {
-            persist: PersistConfig {
-                discovery: DiscoveryConfig {
-                    policy: StoragePolicy::RemovableOnly,
-                    access_mode: AccessMode::ReadWrite,
-                    explicit_dir: None,
-                    candidate_mounts: Vec::new(),
-                    candidate_devices: Vec::new(),
-                    auto_mount_target: PathBuf::new(),
-                    allow_auto_mount: false,
-                },
-                vaults: Vec::new(),
-            },
+            persist: PersistConfig::in_memory(),
             debounce: Duration::from_millis(20),
             quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
             wifi_psk_out_path: None,

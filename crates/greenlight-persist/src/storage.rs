@@ -29,30 +29,6 @@ pub const DATA_SUBDIR_NAME: &str = "greenlight-data";
 /// persistence MUST never mutate.
 pub const CMUBOOT_MARKER_FILE: &str = "cmu-boot.toml";
 
-/// Required ext2/3/4 volume label for auto-mounting the persistent `p4` Data partition onto `/mnt/data`.
-/// Prevents arbitrary removable vfat/unlabeled USB flash drives from ever hijacking `/mnt/data`!
-pub const GL_DATA_VOLUME_LABEL: &str = "GL_DATA";
-
-/// Extract the ext2/3/4 filesystem volume label from the first 2 KiB of a block device header
-/// (ext superblock magic `0xEF53` at offset `1024 + 0x38`, 16-byte label at `1024 + 0x78`).
-/// Returns `None` for non-ext4 partitions (e.g. FAT32/vfat USB sticks) or empty labels.
-pub fn parse_ext4_volume_label(hdr: &[u8]) -> Option<String> {
-    if hdr.len() < 1024 + 0x88 {
-        return None;
-    }
-    if hdr[1024 + 0x38] != 0x53 || hdr[1024 + 0x39] != 0xEF {
-        return None;
-    }
-    let raw = &hdr[1024 + 0x78..1024 + 0x88];
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    let lbl = String::from_utf8_lossy(&raw[..end]).trim().to_string();
-    if lbl.is_empty() {
-        None
-    } else {
-        Some(lbl)
-    }
-}
-
 /// Default `vfat` mount options enforcing owner-only `0600` files and `0700` directories
 /// so secret pairing keys are never world-readable on FAT32 USB/SD drives.
 pub const VFAT_SECRET_MOUNT_OPTIONS: &str = "fmask=0177,dmask=0077,shortname=mixed,utf8";
@@ -300,12 +276,6 @@ pub trait StoragePlatform: Send {
     /// Canonicalize a `/dev/...` device node path (resolves `/dev/disk/by-*` symlinks on Linux).
     fn resolve_device_path(&self, dev_path: &Path) -> PathBuf {
         dev_path.to_path_buf()
-    }
-
-    /// Read the ext2/3/4 volume label of a candidate block device (if any).
-    /// Returns `None` for non-ext4 partitions (e.g. FAT32/vfat USB sticks) or unreadable nodes.
-    fn read_ext4_volume_label(&self, _dev_path: &Path) -> Option<String> {
-        None
     }
 
     /// Verify that `mount_point` is an active mountpoint boundary (`stat(mp).st_dev != stat(mp/..).st_dev` on Linux).
@@ -592,11 +562,8 @@ pub struct DiscoveryConfig {
     pub explicit_dir: Option<PathBuf>,
     /// Existing mountpoints checked in priority order under `RemovableOnly`.
     pub candidate_mounts: Vec<PathBuf>,
-    /// Unmounted removable device names tried in priority order (`p4` Data first!).
-    pub candidate_devices: Vec<String>,
-    /// Target mountpoint when auto-mounting an unmounted removable partition.
-    pub auto_mount_target: PathBuf,
-    /// Whether to attempt mounting an unmounted removable partition (ignored unless `AccessMode::ReadWrite`).
+    /// Legacy auto-mount flag retained strictly for API compatibility (always ignored; Greenlight
+    /// mounts removable storage explicitly via `LiveUsbStore` / `Boot1Store` only).
     pub allow_auto_mount: bool,
 }
 
@@ -606,18 +573,8 @@ impl Default for DiscoveryConfig {
             policy: StoragePolicy::RemovableOnly,
             access_mode: AccessMode::ReadWrite,
             explicit_dir: None,
-            candidate_mounts: vec![
-                PathBuf::from(DEFAULT_DATA_MOUNT),
-                PathBuf::from("/mnt/greenlight-data"),
-            ],
-            // Strictly target docs/boot-spec.md p4 `GL_DATA` ext4 partitions — NEVER sda1/sdb1 vfat sticks!
-            candidate_devices: vec![
-                "sda4".to_string(),
-                "sdb4".to_string(),
-                "sdc4".to_string(),
-            ],
-            auto_mount_target: PathBuf::from(DEFAULT_DATA_MOUNT),
-            allow_auto_mount: true,
+            candidate_mounts: vec![PathBuf::from(DEFAULT_DATA_MOUNT)],
+            allow_auto_mount: false,
         }
     }
 }
@@ -1165,85 +1122,6 @@ pub fn discover_storage(
         return ro_mode;
     }
 
-    // Optionally mount an unmounted removable partition (`p4` Data preferred).
-    // NEVER auto-mount under `ReadOnly` or `QuiesceFast`!
-    if cfg.allow_auto_mount && cfg.access_mode == AccessMode::ReadWrite {
-        // Refuse to stack a new mount over an already-mounted target or symlink.
-        let already_mounted = find_mount_for_path(&mounts, &cfg.auto_mount_target)
-            .is_some_and(|e| e.mount_point == cfg.auto_mount_target);
-        if already_mounted {
-            return StorageMode::InMemory {
-                reason: format!(
-                    "auto-mount target {} is already mounted by another device",
-                    cfg.auto_mount_target.display()
-                ),
-            };
-        }
-
-        for dev in &cfg.candidate_devices {
-            let dev_path = PathBuf::from(format!("/dev/{dev}"));
-            if !platform.device_exists(&dev_path) {
-                continue;
-            }
-            let resolved_dev = platform.resolve_device_path(&dev_path);
-            let dev_str = resolved_dev.to_string_lossy().to_string();
-            let sys = base_block_device(&dev_str)
-                .map(|b| platform.inspect_sys_block(&b))
-                .unwrap_or_default();
-            if classify_device(&dev_str, "ext4", &sys) != DeviceSafety::SafeRemovable {
-                continue;
-            }
-            // P0-2: Strictly require an ext4 partition labeled `GL_DATA` before calling mount(2)
-            // so removable vfat/unlabeled USB drives can NEVER hijack `/mnt/data`!
-            if platform.read_ext4_volume_label(&resolved_dev).as_deref()
-                != Some(GL_DATA_VOLUME_LABEL)
-            {
-                continue;
-            }
-            let Ok(res) = resolve_deepest_safe_ancestor(&cfg.auto_mount_target) else {
-                continue;
-            };
-            if !res.suffix.is_empty()
-                && create_suffix_on_dev(&res.ancestor, &res.suffix, None).is_err()
-            {
-                continue;
-            }
-            if platform
-                .mount_removable(&resolved_dev, &cfg.auto_mount_target, "ext4")
-                .is_ok()
-            {
-                // Never mutate a CMUBOOT boot partition!
-                if is_cmu_boot_partition(&cfg.auto_mount_target) {
-                    let _ = platform.umount(&cfg.auto_mount_target);
-                    continue;
-                }
-                let boundary_ok = platform
-                    .verify_mount_boundary(&cfg.auto_mount_target)
-                    .is_ok();
-                let mp_dev_res = open_dir_nofollow(&cfg.auto_mount_target, None);
-                if let (true, Ok((_, mp_dev))) = (boundary_ok, mp_dev_res)
-                    && let Ok(Some(data_dir)) = ensure_data_subdir_on_mount(
-                        &cfg.auto_mount_target,
-                        mp_dev,
-                        AccessMode::ReadWrite,
-                    )
-                    && probe_writable(&data_dir, Some(mp_dev))
-                {
-                    return StorageMode::Persistent {
-                        data_dir,
-                        mount_point: Some(cfg.auto_mount_target.clone()),
-                        backing_device: Some(dev_str),
-                        fstype: Some("ext4".to_string()),
-                        read_only: false,
-                        expected_st_dev: Some(mp_dev),
-                    };
-                }
-                // Post-mount verification or write probe failed: always unmount so we never leak!
-                let _ = platform.umount(&cfg.auto_mount_target);
-            }
-        }
-    }
-
     StorageMode::InMemory {
         reason: match cfg.access_mode {
             AccessMode::ReadOnly => "no readable removable SD/USB data partition mounted".into(),
@@ -1505,26 +1383,6 @@ impl StoragePlatform for LinuxStoragePlatform {
         } else {
             dev_path.to_path_buf()
         }
-    }
-
-    fn read_ext4_volume_label(&self, dev_path: &Path) -> Option<String> {
-        use std::io::Read;
-        let mut f = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(dev_path)
-            .ok()?;
-        let mut buf = [0u8; 2048];
-        let mut read_total = 0usize;
-        while read_total < buf.len() {
-            match f.read(&mut buf[read_total..]) {
-                Ok(0) => break,
-                Ok(n) => read_total += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        parse_ext4_volume_label(&buf[..read_total])
     }
 
     fn verify_mount_boundary(&self, mount_point: &Path) -> Result<(), StorageError> {
@@ -1796,8 +1654,6 @@ pub struct MockStoragePlatform {
     pub existing_devices: Vec<PathBuf>,
     /// Optional `/dev/...` symlink resolutions for testing canonicalized device classification.
     pub device_symlinks: BTreeMap<PathBuf, PathBuf>,
-    /// Optional ext2/3/4 volume labels keyed by resolved `/dev/...` path (e.g. `GL_DATA`).
-    pub ext4_labels: BTreeMap<PathBuf, String>,
     /// Mountpoints to treat as unmounted (`st_dev == parent.st_dev`) in `verify_mount_boundary`.
     pub unmounted_mount_points: BTreeSet<PathBuf>,
     pub mount_result: Option<Result<(), StorageError>>,
@@ -1830,10 +1686,6 @@ impl StoragePlatform for MockStoragePlatform {
             .get(dev_path)
             .cloned()
             .unwrap_or_else(|| dev_path.to_path_buf())
-    }
-
-    fn read_ext4_volume_label(&self, dev_path: &Path) -> Option<String> {
-        self.ext4_labels.get(dev_path).cloned()
     }
 
     fn verify_mount_boundary(&self, mount_point: &Path) -> Result<(), StorageError> {
