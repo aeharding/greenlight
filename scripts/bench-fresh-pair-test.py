@@ -144,6 +144,7 @@ def slice_between(text: str, start: str, end: str) -> Optional[str]:
 def build_backup_script() -> str:
     return """#!/bin/sh
 set -u
+umask 077
 BK=/tmp/gl-fresh-pair-backup.tar.gz
 rm -f "$BK" /tmp/gl-fresh-pair-backup.sha256
 HK=/var/lib/greenlight/carplay/homekit.bin
@@ -230,6 +231,18 @@ if [ -n "$BTPID" ]; then
   [ -n "$BTPID" ] && kill -9 $BTPID 2>/dev/null || true
 fi
 
+RXPID=$(pidof greenlight-carplay-rx 2>/dev/null || true)
+[ -z "$RXPID" ] && RXPID=$(pidof cprxd 2>/dev/null || true)
+if [ -n "$RXPID" ]; then
+  kill $RXPID 2>/dev/null || true
+  i=0
+  while [ "$i" -lt 15 ]; do
+    kill -0 $RXPID 2>/dev/null || break
+    usleep 100000 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+fi
+
 rm -f /var/lib/greenlight/carplay/homekit.bin
 rm -f /var/lib/greenlight/carplay/bt-last.txt
 if [ -d /var/lib/bluetooth ]; then
@@ -240,9 +253,9 @@ if [ -x /usr/libexec/bluetooth/bluetoothd ]; then
   /usr/libexec/bluetooth/bluetoothd -n >>/tmp/bluetoothd.log 2>&1 &
 fi
 
-RXPID=$(pidof greenlight-carplay-rx 2>/dev/null || true)
-[ -z "$RXPID" ] && RXPID=$(pidof cprxd 2>/dev/null || true)
-[ -n "$RXPID" ] && kill $RXPID 2>/dev/null || true
+RXPID2=$(pidof greenlight-carplay-rx 2>/dev/null || true)
+[ -z "$RXPID2" ] && RXPID2=$(pidof cprxd 2>/dev/null || true)
+[ -n "$RXPID2" ] && kill $RXPID2 2>/dev/null || true
 
 i=0
 DBUS_READY=0
@@ -339,6 +352,18 @@ if [ -n "$BTPID" ]; then
   [ -n "$BTPID" ] && kill -9 $BTPID 2>/dev/null || true
 fi
 
+RXPID=$(pidof greenlight-carplay-rx 2>/dev/null || true)
+[ -z "$RXPID" ] && RXPID=$(pidof cprxd 2>/dev/null || true)
+if [ -n "$RXPID" ]; then
+  kill $RXPID 2>/dev/null || true
+  i=0
+  while [ "$i" -lt 15 ]; do
+    kill -0 $RXPID 2>/dev/null || break
+    usleep 100000 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+fi
+
 rm -f /var/lib/greenlight/carplay/homekit.bin
 rm -f /var/lib/greenlight/carplay/bt-last.txt
 if [ -d /var/lib/bluetooth ]; then
@@ -378,9 +403,9 @@ if [ -x /usr/libexec/bluetooth/bluetoothd ]; then
   /usr/libexec/bluetooth/bluetoothd -n >>/tmp/bluetoothd.log 2>&1 &
 fi
 
-RXPID=$(pidof greenlight-carplay-rx 2>/dev/null || true)
-[ -z "$RXPID" ] && RXPID=$(pidof cprxd 2>/dev/null || true)
-[ -n "$RXPID" ] && kill $RXPID 2>/dev/null || true
+RXPID2=$(pidof greenlight-carplay-rx 2>/dev/null || true)
+[ -z "$RXPID2" ] && RXPID2=$(pidof cprxd 2>/dev/null || true)
+[ -n "$RXPID2" ] && kill $RXPID2 2>/dev/null || true
 
 rm -f "$BK" /tmp/gl-fresh-pair-backup.sha256 /tmp/gl_fp_step.sh
 echo "RESTORE_COMPLETE=1"
@@ -395,6 +420,7 @@ def build_reupload_backup_script(raw_bytes: bytes) -> str:
     return (
         "#!/bin/sh\n"
         "set -u\n"
+        "umask 077\n"
         "cat <<'GLFPB64EOF' | base64 -d > /tmp/gl-fresh-pair-backup.tar.gz\n"
         f"{body}\n"
         "GLFPB64EOF\n"
@@ -415,8 +441,18 @@ class CmuTransport:
         pass
 
 
+def extract_uart_framed_stdout(raw_text: str, start_marker: str, end_marker: str) -> Tuple[int, str]:
+    """Extract only framed script stdout between echo-split start/end markers (ignores TTY echo)."""
+    framed = slice_between(raw_text, start_marker, end_marker)
+    if framed is None:
+        return 124, ""
+    rc_s = parse_scalar(framed, "FP_STEP_RC")
+    rc = int(rc_s) if rc_s and rc_s.lstrip("-").isdigit() else 124
+    return rc, framed
+
+
 class UartTransport(CmuTransport):
-    """Blocking termios UART2 transport with 16B pacing and <210B line discipline."""
+    """Blocking termios UART2 transport with 16B pacing, RX echo drain, and framed stdout."""
 
     def __init__(self, device: str, baud: int = DEFAULT_BAUD):
         self.fd = os.open(device, os.O_RDWR | os.O_NOCTTY)
@@ -443,37 +479,26 @@ class UartTransport(CmuTransport):
             os.close(self.fd)
             self.fd = -1
 
-    def _drain(self) -> None:
-        while select.select([self.fd], [], [], 0.05)[0]:
+    def _drain(self, wait_s: float = 0.05) -> None:
+        while select.select([self.fd], [], [], wait_s)[0]:
             if not os.read(self.fd, 4096):
                 break
 
-    def _send_line(self, line: str) -> None:
+    def _send_line(self, line: str, drain_rx: bool = True) -> None:
         raw = (line + "\n").encode("utf-8")
         if len(raw) > MAX_UART_LINE_BYTES:
             raise ValueError(f"UART line exceeds {MAX_UART_LINE_BYTES}B: {line[:60]!r}")
         for i in range(0, len(raw), 16):
             os.write(self.fd, raw[i : i + 16])
             time.sleep(0.012)
+            # Drain echoed TX bytes continuously so multi-KiB uploads never overflow USB-serial RX.
+            if drain_rx:
+                self._drain(wait_s=0.0)
 
-    def exec_shell(self, script: str, timeout_s: float = 30.0) -> Tuple[int, str]:
-        self._seq += 1
-        marker = f"GLFP_DONE_{self._seq}_{int(time.time()) % 10000}"
-        eof_tok = f"GLFPSH_{self._seq}"
-        split_marker = f"{marker[:4]}''{marker[4:]}"
-        # Cancel any interrupted foreground command/heredoc before uploading next step.
-        os.write(self.fd, b"\x03\n")
-        time.sleep(0.15)
-        self._drain()
-        self._send_line(f"cat <<'{eof_tok}' > /tmp/gl_fp_step.sh")
-        for line in script.splitlines():
-            self._send_line(line)
-        self._send_line(eof_tok)
-        self._send_line(f"sh /tmp/gl_fp_step.sh; echo FP_STEP_RC=$?; echo {split_marker}")
-
+    def _read_until(self, token: str, timeout_s: float) -> str:
         out = bytearray()
         deadline = time.time() + timeout_s
-        tok_b = marker.encode("utf-8")
+        tok_b = token.encode("utf-8")
         while time.time() < deadline:
             r, _, _ = select.select([self.fd], [], [], 0.2)
             if r:
@@ -482,10 +507,39 @@ class UartTransport(CmuTransport):
                     out.extend(chunk)
                     if tok_b in out:
                         break
-        text = out.decode("utf-8", errors="replace")
-        rc_s = parse_scalar(text, "FP_STEP_RC")
-        rc = int(rc_s) if rc_s and rc_s.lstrip("-").isdigit() else 124
-        return rc, text
+        return out.decode("utf-8", errors="replace")
+
+    def exec_shell(self, script: str, timeout_s: float = 30.0) -> Tuple[int, str]:
+        self._seq += 1
+        tag = f"{self._seq}_{int(time.time()) % 10000}"
+        eof_tok = f"GLFPSH_{self._seq}"
+        up_marker = f"GLFP_UP_{tag}"
+        start_marker = f"GLFP_START_{tag}"
+        end_marker = f"GLFP_END_{tag}"
+
+        def _split(m: str) -> str:
+            return f"{m[:4]}''{m[4:]}"
+
+        # Cancel any interrupted foreground command/heredoc before uploading next step.
+        os.write(self.fd, b"\x03\n")
+        time.sleep(0.15)
+        self._drain()
+        self._send_line(f"cat <<'{eof_tok}' > /tmp/gl_fp_step.sh")
+        for line in script.splitlines():
+            self._send_line(line)
+        self._send_line(eof_tok)
+        self._send_line(f"echo {_split(up_marker)}", drain_rx=False)
+        up_out = self._read_until(up_marker, timeout_s=5.0)
+        if up_marker not in up_out:
+            return 124, ""
+        self._drain()
+
+        self._send_line(
+            f"echo {_split(start_marker)}; sh /tmp/gl_fp_step.sh; echo FP_STEP_RC=$?; echo {_split(end_marker)}",
+            drain_rx=False,
+        )
+        raw_text = self._read_until(end_marker, timeout_s=timeout_s)
+        return extract_uart_framed_stdout(raw_text, start_marker, end_marker)
 
 
 class SshTransport(CmuTransport):
@@ -539,6 +593,20 @@ class BackupManifest:
     local_tar_path: Path
 
 
+def _write_secret_file_0600(path: Path, data: bytes) -> None:
+    """Atomically write secret backup/manifest data with O_NOFOLLOW, 0600 fchmod, and full write."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fh = os.fdopen(fd, "wb")
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
+        fh.write(data)
+
+
 def backup_cmu_vault(transport: CmuTransport, backup_dir: Path, max_attempts: int = 3) -> BackupManifest:
     """Create and locally SHA-256 verify the CMU's existing pairing vault (fail-closed)."""
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -567,11 +635,7 @@ def backup_cmu_vault(transport: CmuTransport, backup_dir: Path, max_attempts: in
             continue
 
         tar_path = backup_dir / "cmu-vault-backup.tar.gz"
-        fd = os.open(str(tar_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, raw)
-        finally:
-            os.close(fd)
+        _write_secret_file_0600(tar_path, raw)
 
         manifest = BackupManifest(
             backup_sha256=remote_sha,
@@ -586,30 +650,26 @@ def backup_cmu_vault(transport: CmuTransport, backup_dir: Path, max_attempts: in
             local_tar_path=tar_path,
         )
         manifest_path = backup_dir / "backup-manifest.json"
-        m_fd = os.open(str(manifest_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(
-                m_fd,
-                (
-                    json.dumps(
-                        {
-                            "backup_sha256": manifest.backup_sha256,
-                            "empty_backup": manifest.empty_backup,
-                            "homekit_present": manifest.homekit_present,
-                            "homekit_size": manifest.homekit_size,
-                            "homekit_sha256": manifest.homekit_sha256,
-                            "btlast_present": manifest.btlast_present,
-                            "btlast_sha256": manifest.btlast_sha256,
-                            "btdir_files": manifest.btdir_files,
-                            "btdir_sha256": manifest.btdir_sha256,
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                ).encode("utf-8"),
-            )
-        finally:
-            os.close(m_fd)
+        _write_secret_file_0600(
+            manifest_path,
+            (
+                json.dumps(
+                    {
+                        "backup_sha256": manifest.backup_sha256,
+                        "empty_backup": manifest.empty_backup,
+                        "homekit_present": manifest.homekit_present,
+                        "homekit_size": manifest.homekit_size,
+                        "homekit_sha256": manifest.homekit_sha256,
+                        "btlast_present": manifest.btlast_present,
+                        "btlast_sha256": manifest.btlast_sha256,
+                        "btdir_files": manifest.btdir_files,
+                        "btdir_sha256": manifest.btdir_sha256,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            ).encode("utf-8"),
+        )
         return manifest
 
     raise RuntimeError(f"FAIL-CLOSED: backup verification failed after {max_attempts} attempts: {last_err}")
@@ -766,11 +826,11 @@ class FreshPairTracker:
                 if event == "BT_IAP2_CONNECTED":
                     self.record("iap2_connected", detail, now)
                 elif event == "BT_IAP2_EVENT":
-                    if "AuthSucceeded" in detail:
+                    if re.search(r"\bevent=Authenticated\b", detail):
                         self.record("iap2_auth_ok", detail, now)
-                    elif "IdentificationAccepted" in detail:
+                    elif re.search(r"\bevent=Identified\b", detail):
                         self.record("iap2_identified", detail, now)
-                    elif "WifiCredentialsSent" in detail:
+                    elif re.search(r"\bevent=WifiCredentialsSent\b", detail):
                         self.record("iap2_wifi_sent", detail, now)
                 elif event == "RTSP_SETUP":
                     self.record("rtsp_setup", detail, now)
@@ -1083,8 +1143,8 @@ class _MockCmuTransport(CmuTransport):
                 gd = "[   10.100] GREENLIGHT_BLUEZ_AGENT_ACCEPT: AuthorizeService dev=/org/bluez/hci0/dev_11_22_33_44_55_66"
                 rx = "\n".join([
                     "BOOT_STAGE stage=iap2_connected ts_us=10200000 detail=11:22:33:44:55:66",
-                    "[   10.400s LIFE  cprxd] BT_IAP2_EVENT: peer_mac=11:22:33:44:55:66 event=AuthSucceeded",
-                    "[   10.500s LIFE  cprxd] BT_IAP2_EVENT: peer_mac=11:22:33:44:55:66 event=IdentificationAccepted",
+                    "[   10.400s LIFE  cprxd] BT_IAP2_EVENT: peer_mac=11:22:33:44:55:66 event=Authenticated",
+                    "[   10.500s LIFE  cprxd] BT_IAP2_EVENT: peer_mac=11:22:33:44:55:66 event=Identified",
                     "BOOT_STAGE stage=iap2_wifi_sent ts_us=10600000 detail=11:22:33:44:55:66",
                 ])
                 return 0, f"POLL_GD_LINES=11\nPOLL_RX_LINES=24\nPOLL_HOMEKIT_SIZE=0\nPOLL_BTLAST_EXISTS=0\n=== FP_GD_CHUNK_START ===\n{gd}\n=== FP_GD_CHUNK_END ===\n=== FP_RX_CHUNK_START ===\n{rx}\n=== FP_RX_CHUNK_END ===\n"
@@ -1103,7 +1163,7 @@ class _MockCmuTransport(CmuTransport):
                     "[   12.700s LIFE  cprxd] SESSION_CONNECTED: device=Some(\"iPhone\") wireless=true",
                     "BOOT_STAGE stage=screen_first_idr ts_us=12900000 detail=26000B",
                     "[   12.900s LIFE  cprxd] SCREEN_FIRST_IDR: bytes=26000",
-                    "[   14.900s LIFE  cprxd] SCREEN_CADENCE: fps=60.0 frames=120 drops=0",
+                    "[   42.900s LIFE  cprxd] SCREEN_CADENCE: frames=1800 dt_p50_ms=16.6 dt_p95_ms=17.2 dt_p99_ms=18.0 dt_max_ms=22.4 gt25=0 gt35=0 gt50=0",
                 ])
                 return 0, f"POLL_GD_LINES=11\nPOLL_RX_LINES=35\nPOLL_HOMEKIT_SIZE=151\nPOLL_BTLAST_EXISTS=1\n=== FP_GD_CHUNK_START ===\n=== FP_GD_CHUNK_END ===\n=== FP_RX_CHUNK_START ===\n{rx}\n=== FP_RX_CHUNK_END ===\n"
             rx = "\n".join([
@@ -1184,8 +1244,44 @@ def run_selftest() -> int:
         for ln in body.splitlines():
             assert len((ln + "\n").encode("utf-8")) <= MAX_UART_LINE_BYTES, f"{name} line too long: {ln!r}"
 
+    # 2c. Verify UART2 framed stdout ignores echoed heredoc lines containing FP_B64_START (P1-2)
+    real_b64 = base64.b64encode(b"REAL_VAULT_PAYLOAD").decode("ascii")
+    echoed_uart = "\n".join([
+        "cat <<'GLFPSH_1' > /tmp/gl_fp_step.sh",
+        'echo "=== FP_B64_START ==="',
+        'base64 "$BK"',
+        'echo "=== FP_B64_END ==="',
+        "GLFPSH_1",
+        "echo GLFP''_START_1_99; sh /tmp/gl_fp_step.sh; echo FP_STEP_RC=$?; echo GLFP''_END_1_99",
+        "GLFP_START_1_99",
+        "=== FP_B64_START ===",
+        real_b64,
+        "=== FP_B64_END ===",
+        "FP_STEP_RC=0",
+        "GLFP_END_1_99",
+    ])
+    f_rc, f_out = extract_uart_framed_stdout(echoed_uart, "GLFP_START_1_99", "GLFP_END_1_99")
+    assert f_rc == 0, f_rc
+    b64_extracted = re.sub(r"\s+", "", slice_between(f_out, "=== FP_B64_START ===", "=== FP_B64_END ===") or "")
+    assert base64.b64decode(b64_extracted) == b"REAL_VAULT_PAYLOAD", b64_extracted
+    assert extract_uart_framed_stdout("no markers", "GLFP_START_1_99", "GLFP_END_1_99") == (124, "")
+
     with tempfile.TemporaryDirectory(prefix="gl-fp-selftest-") as td:
         td_p = Path(td)
+
+        # 2d. Verify _write_secret_file_0600 tightens 0644 -> 0600 & rejects symlinks (P2-2)
+        loose = td_p / "loose.bin"
+        loose.write_bytes(b"old")
+        os.chmod(loose, 0o644)
+        _write_secret_file_0600(loose, b"secret")
+        assert (os.stat(loose).st_mode & 0o777) == 0o600
+        sym = td_p / "sym.bin"
+        os.symlink(loose, sym)
+        try:
+            _write_secret_file_0600(sym, b"bad")
+            raise AssertionError("expected O_NOFOLLOW to reject symlink")
+        except OSError:
+            pass
 
         # 3. Full 5-phase happy path + backup 0600 + verified restore
         mock_ok = _MockCmuTransport()

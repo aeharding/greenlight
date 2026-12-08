@@ -349,6 +349,7 @@ if [ "$RUN_SOAK" = "1" ]; then
   echo "G6_DISCONNECTS=$(tail -n +$((RX6 + 1)) /tmp/carplay-rx.log | grep -icE 'disconnect|SESSION_DISCONNECTED|teardown|session.*closed|rtsp.*closed' || true)"
   echo "G6_AUDIO_TRIMS=$(tail -n +$((RX6 + 1)) /tmp/carplay-rx.log | grep -icE 'Trimmed src buffer|Missing audio|trims=[1-9]|audio_trims=[1-9]' || true)"
   echo "G6_CPRXD_ERRORS=$(tail -n +$((RX6 + 1)) /tmp/carplay-rx.log | grep -cE 'ERROR cprxd\]|CARPLAY_MFI_ERROR|CARPLAY_PAIR_VERIFY_FAIL|SCREEN_ERROR:|BT_ERROR:' || true)"
+  echo "G6_SCREEN_CADENCE=$(grep -cE 'LIFE +cprxd\].*SCREEN_CADENCE' /tmp/carplay-rx.log 2>/dev/null || true)"
   echo "G6_SUPERVISE_RESTARTS=$(grep -hic 'starting (attempt=[2-9]' /tmp/*.log 2>/dev/null | awk '{{s+=$1}} END{{print s+0}}')"
   echo "G6_DMESG_OOPS=$(dmesg | grep -icE 'oops|BUG:|Call Trace|panic' || true)"
   echo "=== GATE6_END ==="
@@ -621,7 +622,6 @@ def evaluate_gates(
                 "pair_verify_ok",
                 "SCREEN_FIRST_IDR",
                 "BT_COEX",
-                "SCREEN_CADENCE",
             ]
             if require_bt_handoff:
                 required.extend(["bt_page_sent", "iap2_wifi_sent", "mdns_ctrl_found"])
@@ -630,7 +630,7 @@ def evaluate_gates(
             add_gate(
                 "g2_cprxd_lifecycle_and_zero_errors",
                 len(missing) == 0 and cprx_errs == "0" and cprx_trims == "0",
-                f"errors={cprx_errs} audio_trims={cprx_trims} missing={missing} seen={present} deltas={cprxd_milestones['deltas_ms']}",
+                f"errors={cprx_errs} audio_trims={cprx_trims} cadence={cprxd_milestones['screen_cadence_count']} missing={missing} seen={present} deltas={cprxd_milestones['deltas_ms']}",
             )
 
     # --- Gate 3: RG16 DMABUF Rear Camera + FD Leaks ---
@@ -710,13 +710,17 @@ def evaluate_gates(
             disc = parse_scalar(g6_sec, "G6_DISCONNECTS")
             trims6 = parse_scalar(g6_sec, "G6_AUDIO_TRIMS")
             err6 = parse_scalar(g6_sec, "G6_CPRXD_ERRORS")
+            el6_s = parse_scalar(g6_sec, "G6_ELAPSED")
+            cad6_s = parse_scalar(g6_sec, "G6_SCREEN_CADENCE")
             restarts = parse_scalar(g6_sec, "G6_SUPERVISE_RESTARTS")
             oops6 = parse_scalar(g6_sec, "G6_DMESG_OOPS")
             proc_ok, proc_issues = _check_soak_fd_leaks(g6_sec)
+            el6 = int(el6_s) if el6_s and el6_s.isdigit() else 0
+            cad6_ok = (el6 < 35) or bool(cad6_s and cad6_s.isdigit() and int(cad6_s) >= 1)
             add_gate(
                 "g6_sustained_soak_zero_leaks",
-                disc == "0" and trims6 == "0" and err6 == "0" and restarts == "0" and oops6 == "0" and proc_ok,
-                f"disconnects={disc} trims={trims6} cprxd_err={err6} restarts={restarts} oops={oops6} proc_issues={proc_issues}",
+                disc == "0" and trims6 == "0" and err6 == "0" and restarts == "0" and oops6 == "0" and proc_ok and cad6_ok,
+                f"elapsed={el6_s}s cadence={cad6_s} disconnects={disc} trims={trims6} cprxd_err={err6} restarts={restarts} oops={oops6} proc_issues={proc_issues}",
             )
 
     passed_all = all(g["passed"] for g in gates)
@@ -882,7 +886,7 @@ def run_selftest() -> int:
         "BOOT_STAGE stage=pair_verify_ok ts_us=7420000 detail=CTRL-0001",
         "BOOT_STAGE stage=screen_first_idr ts_us=7890000 detail=24576B",
         "[    7.890s LIFE  cprxd] SCREEN_FIRST_IDR: bytes=24576",
-        "[   12.900s LIFE  cprxd] SCREEN_CADENCE: fps=60.0 frames=300 drops=0",
+        "[   37.900s LIFE  cprxd] SCREEN_CADENCE: frames=1800 dt_p50_ms=16.6 dt_p95_ms=17.2 dt_p99_ms=18.0 dt_max_ms=22.4 gt25=0 gt35=0 gt50=0",
         "--- CPRXD_TELEMETRY_END ---",
         "CPRXD_ERROR_COUNT=0",
         "CPRXD_AUDIO_TRIMS=0",
@@ -912,9 +916,11 @@ def run_selftest() -> int:
         "=== GATE6_START ===",
         "PROC_ROW tag=SOAK_START name=greenlightd pid=106 fds=45 rss_kb=21500",
         "PROC_ROW tag=SOAK_END name=greenlightd pid=106 fds=45 rss_kb=21500",
+        "G6_ELAPSED=180",
         "G6_DISCONNECTS=0",
         "G6_AUDIO_TRIMS=0",
         "G6_CPRXD_ERRORS=0",
+        "G6_SCREEN_CADENCE=6",
         "G6_SUPERVISE_RESTARTS=0",
         "G6_DMESG_OOPS=0",
         "=== GATE6_END ===",
@@ -935,6 +941,18 @@ def run_selftest() -> int:
     assert ms["deltas_ms"]["bt_page_to_iap2_wifi_ms"] == 750.0, ms
     assert ms["deltas_ms"]["rtsp_to_pair_verify_ms"] == 70.0, ms
     assert ms["deltas_ms"]["rtsp_to_first_idr_ms"] == 540.0, ms
+
+    # 3b. Smoke cold-boot (~11 s post-IDR, BEFORE first 30 s SCREEN_CADENCE) MUST PASS Gate 2!
+    smoke_no_cadence = evaluate_gates(
+        sample_g1,
+        sample_suite.replace("SCREEN_CADENCE:", "OTHER_CADENCE:").split("=== GATE6_START ===")[0],
+        "smoke",
+        [("/bin/greenlightd", "a" * 64)],
+        require_cold_eth0=True,
+        expect_soak=False,
+    )
+    assert smoke_no_cadence["overall_pass"] is True, smoke_no_cadence
+    assert smoke_no_cadence["cprxd_milestones"]["seen"]["SCREEN_CADENCE"] is False
 
     # 4. Fail-closed negative tests (P1-2 + #64 BlueZ D-Bus + GPL-3.0 cprxd)
     def failed_set(g1: str, st: str, exp_soak: bool = True, req_bt: bool = False) -> set:
@@ -958,8 +976,8 @@ def run_selftest() -> int:
     assert "g2_cprxd_lifecycle_and_zero_errors" in failed_set(sample_g1, sample_suite.replace("DAEMON_START:", "OTHER_EVENT:"))
     assert "g2_cprxd_lifecycle_and_zero_errors" in failed_set(sample_g1, sample_suite.replace("stage=pair_verify_ok", "stage=other"))
     assert "g2_cprxd_lifecycle_and_zero_errors" in failed_set(sample_g1, sample_suite.replace("BT_COEX: state=0", "BT_COEX: state=1"))
-    assert "g2_cprxd_lifecycle_and_zero_errors" in failed_set(sample_g1, sample_suite.replace("SCREEN_CADENCE:", "OTHER_CADENCE:"))
     assert "g2_cprxd_lifecycle_and_zero_errors" in failed_set(sample_g1, sample_suite.replace("stage=iap2_wifi_sent", "stage=other"), req_bt=True)
+    assert "g6_sustained_soak_zero_leaks" in failed_set(sample_g1, sample_suite.replace("G6_SCREEN_CADENCE=6", "G6_SCREEN_CADENCE=0"))
     assert "g3_rg16_dmabuf_camera" in failed_set(sample_g1, sample_suite.replace("G3_FD_AFTER gd=45 cam=10", "G3_FD_AFTER gd=49 cam=10"))
     assert "g3_rg16_dmabuf_camera" in failed_set(sample_g1, sample_suite.replace("G3_FD_BEFORE gd=45 cam=10", "G3_FD_BEFORE gd=0 cam=10").replace("G3_FD_AFTER gd=45 cam=10", "G3_FD_AFTER gd=0 cam=10"))
     assert "g4_gc2000_60fps_and_hot_screen" in failed_set(sample_g1, sample_suite.replace("G4_HOME_VOL_MISSED=0", "G4_HOME_VOL_MISSED=1"))
