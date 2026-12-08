@@ -27,8 +27,6 @@ pub const UNINSTALL_HOLD_DECAY_SECS: f32 = 0.18;
 pub const FIRST_BOOT_USB_NOTICE: &str = "Greenlight ready — you can remove the USB drive";
 /// Smooth single-pass Reverse entry optical crossfade (`200 ms easeOutCubic`) once CVBS locks (Drive #8).
 pub const REVERSE_ENTRY_TRANSITION_SECS: f32 = 0.200;
-/// Alias for [`REVERSE_ENTRY_TRANSITION_SECS`] (200 ms single-pass crossfade on CVBS lock).
-pub const REVERSE_FADE_IN_SECS: f32 = REVERSE_ENTRY_TRANSITION_SECS;
 /// Reverse exit Phase 1: crisp Reverse (1.00x) -> blurred Reverse glass (1.06x, 0.14 smoke) over `160 ms easeOutCubic`.
 pub const REVERSE_EXIT_BLUR_SECS: f32 = 0.160;
 /// Reverse exit Phase 3 (to CarPlay): blurred Reverse (1.06x) -> crisp CarPlay (1.00x) over `240 ms easeOutQuart`.
@@ -62,15 +60,15 @@ pub const VOL_ARC_CX: f32 = 1142.0;
 pub const VOL_ARC_CY: f32 = 240.0;
 pub const VOL_ARC_RADIUS: f32 = 404.0;
 pub const VOL_ARC_HALF_ANGLE: f32 = 0.505;
-pub const VOL_ARC_STROKE_W: f32 = 20.0;
+pub const VOL_ARC_STROKE_W: f32 = crate::tokens::VOL_ARC_THICK;
 pub const VOL_ICON_X: f32 = 674.0;
 pub const VOL_ICON_Y: f32 = 240.0;
-pub const VOL_ICON_SIZE: f32 = 56.0;
+pub const VOL_ICON_SIZE: f32 = crate::tokens::VOL_ICON_SIZE;
 /// Macro Right Crescent vertical span (`240 ± 404 * sin(0.505) ≈ 44..436`, 392 px tall).
 pub const VOL_TOUCH_Y_TOP: f32 = 44.0;
 pub const VOL_TOUCH_Y_BOT: f32 = 436.0;
 /// Perceptual audio taper exponent (`v^0.68`, strictly monotonic `0 -> 0`, `1 -> 1`).
-pub const VOL_PERCEPTUAL_TAPER_EXP: f32 = 0.68;
+pub const VOL_PERCEPTUAL_TAPER_EXP: f32 = crate::tokens::VOL_TAPER_EXP;
 
 /// Strictly monotonic perceptual audio taper (`0 -> 0`, `1 -> 1`, cruising `0.22 -> ~0.36`).
 #[inline]
@@ -189,23 +187,6 @@ pub enum ReverseExitPhase {
     UnblurringCarPlay,
     /// Phase 3 (220 ms easeOutCubic to native view): blurred Reverse (1.06x) -> destination scene.
     DissolvingToNative,
-}
-
-/// Future-proof phone projection transport kind (co-mingled CarPlay + Android Auto on one Horizon).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PhoneProjectionKind {
-    #[default]
-    CarPlay,
-    AndroidAuto,
-}
-
-impl PhoneProjectionKind {
-    pub const fn title(self) -> &'static str {
-        match self {
-            Self::CarPlay => "CarPlay",
-            Self::AndroidAuto => "Android Auto",
-        }
-    }
 }
 
 pub const MAP_ZOOM_MIN: f32 = 11.0;
@@ -607,25 +588,14 @@ impl ConfirmKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairedDeviceUi {
     pub name: StackStr<32>,
-    pub projection: PhoneProjectionKind,
     pub connected: bool,
     pub connecting: bool,
 }
 
 impl PairedDeviceUi {
     pub fn new(name: &str, connected: bool, connecting: bool) -> Self {
-        Self::new_with_projection(name, PhoneProjectionKind::CarPlay, connected, connecting)
-    }
-
-    pub fn new_with_projection(
-        name: &str,
-        projection: PhoneProjectionKind,
-        connected: bool,
-        connecting: bool,
-    ) -> Self {
         Self {
             name: StackStr::from_str_trunc(name),
-            projection,
             connected,
             connecting,
         }
@@ -1090,7 +1060,6 @@ pub struct KodoFrameState {
     pub phone_expand_s: f32,
     pub phone_inline_action: usize,
     pub phone_inline_action_s: f32,
-    pub primary_projection: PhoneProjectionKind,
     pub can_down_bump_devices: bool,
 
     // Reusable Zero-Box Confirmation Overlay (#28, #29, #55; 0 ms Reverse preempted!)
@@ -1248,7 +1217,6 @@ impl Default for KodoFrameState {
             phone_expand_s: 0.0,
             phone_inline_action: 0,
             phone_inline_action_s: 0.0,
-            primary_projection: PhoneProjectionKind::CarPlay,
             can_down_bump_devices: false,
             confirm_active: None,
             confirm_w: 0.0,

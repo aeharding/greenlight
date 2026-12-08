@@ -178,7 +178,6 @@ impl KodoEngine {
         };
         self.frame.phone_inline_action = self.phone_inline_action;
         self.frame.phone_inline_action_s = self.springs.phone_inline_action_s.v;
-        self.frame.primary_projection = self.primary_projection_kind();
         self.frame.can_down_bump_devices = self.can_down_bump_devices();
 
         // FMVSS 111: Confirmation overlay, 2.0s Hold progress, first-boot USB notice

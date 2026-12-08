@@ -278,6 +278,14 @@ impl DmabufVideoRing {
         self.is_live() && self.displayed_idx.is_some()
     }
 
+    /// Returns `true` when the GL host may safely skip binding incoming background CarPlay
+    /// DMABUF frames (settled Home with a valid frozen bokeh snapshot and at least one frame
+    /// already bound, keeping the newest decoded frame queued in `pending_idx` while
+    /// `enqueue_present` immediately releases superseded frames back to CODA960).
+    pub fn can_skip_bg_bind(&self, renderer_skip_bg_bind: bool) -> bool {
+        self.has_bound_frame() && renderer_skip_bg_bind
+    }
+
     pub fn has_any_tracked(&self) -> bool {
         self.pending_idx.is_some() || self.displayed_idx.is_some() || self.retiring_len > 0
     }
@@ -860,6 +868,15 @@ pub mod linux_gles {
         /// `Ok(())`; on `Err`, leaves the currently displayed frame intact and releases the failed
         /// buffer back to CODA960 immediately (zero buffer leaks!).
         pub fn bind_pending_dmabuf(&mut self, ipc: Option<&VideoIpcServer>) -> Option<u32> {
+            // Settled Home with a valid frozen bokeh snapshot never samples `tex_carplay_ext`:
+            // skip redundant GL DMABUF rebinds to eliminate hidden-stream DDR/AXI contention while
+            // keeping the latest CODA960 frame queued in `dmabuf_ring` for <16 ms CarPlay resume.
+            if self
+                .dmabuf_ring
+                .can_skip_bg_bind(self.renderer.should_skip_bg_carplay_bind())
+            {
+                return None;
+            }
             let importer = self.dmabuf_importer.as_mut()?;
             let (idx, frame, exp_v) = self.dmabuf_ring.peek_pending()?;
             match importer.bind_frame_with_v_offset(&frame, exp_v, self.tex_carplay_ext) {
@@ -1791,5 +1808,52 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dmabuf_ring_skip_bg_bind_releases_superseded_frames_and_resumes_on_latest_idr() {
+        let mut ring = DmabufVideoRing::default();
+        let geom = DmabufGeometry {
+            width: 800,
+            height: 480,
+            y_stride: 800,
+            u_offset: 800 * 480,
+            v_offset: 0,
+            uv_stride: 800,
+            fourcc: 0,
+        };
+        let _ = ring.register(geom, vec![10, 11, 12, 13, 14, 15, 16, 17]);
+
+        // Before first bound IDR: NEVER skip binding!
+        assert!(!ring.can_skip_bg_bind(true));
+        assert_eq!(ring.enqueue_present(0), None);
+        let (idx, _, _) = ring.peek_pending().unwrap();
+        assert_eq!(idx, 0);
+        ring.commit_bound(0);
+        assert!(ring.can_skip_bg_bind(true));
+        assert!(!ring.can_skip_bg_bind(false));
+
+        // While settled on Home (`renderer_skip = true`), 20 incoming background CarPlay frames
+        // MUST immediately release every superseded pending frame back to CODA960 (0 starvation!)
+        // while keeping the single newest frame ready in `pending_idx`!
+        let mut released_count = 0usize;
+        for step in 1u32..=20 {
+            let buf_idx = 1 + (step % 7); // cycle 1..=7 (0 stays displayed_idx)
+            if let Some(dropped) = ring.enqueue_present(buf_idx) {
+                assert_ne!(dropped, 0, "pinned displayed_idx=0 must never be dropped");
+                released_count += 1;
+            }
+            assert!(ring.can_skip_bg_bind(true));
+        }
+        assert_eq!(released_count, 19, "every superseded pending buffer must release immediately");
+
+        // The instant Home -> CarPlay flips `renderer_skip = false`, peek_pending returns the
+        // very latest frame (`1 + (20 % 7) == 7`) for <16 ms instant bind & post-VSYNC retire of 0!
+        assert!(!ring.can_skip_bg_bind(false));
+        let (latest_idx, _, _) = ring.peek_pending().unwrap();
+        assert_eq!(latest_idx, 7);
+        ring.commit_bound(latest_idx);
+        let (retired, n) = ring.on_post_vsync_swap();
+        assert_eq!(&retired[..n], &[0]);
     }
 }

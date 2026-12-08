@@ -8,6 +8,12 @@ use crate::renderer::geometry::{smoothstep, RibbonBatcher};
 use crate::state::{
     AudioSource, FmMode, KodoEngine, KodoFrameState, UsbDriveState,
 };
+use crate::tokens::{
+    rgba, EDGE_MARGIN_LEFT_X, EDGE_MARGIN_RIGHT_X, FONT_ACTION, FONT_BODY, FONT_BODY_LG,
+    FONT_CAPTION, FONT_CTA, FONT_HEADING, FONT_MICRO, FONT_TITLE, HINGE_HOME_Y, RGB_MINT_BRIGHT,
+    RGB_MINT_GLOW, RGB_SILVER_COOL, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_TEXT_MUTED, RGB_WHITE,
+    SCREEN_CENTER_X, SUB_HORIZON_Y,
+};
 
 impl KodoRenderer {
     pub(super) fn draw_fm_plane(
@@ -187,16 +193,16 @@ impl KodoRenderer {
                     );
                 }
                 let play_col = if f.usb_playing {
-                    [0.655, 0.953, 0.816, plane_alpha]
+                    rgba(RGB_MINT_GLOW, plane_alpha)
                 } else {
                     [0.820, 0.858, 0.906, day_mix(0.76, 0.90, f.day_w) * plane_alpha]
                 };
                 self.text.push_text(
                     if f.usb_playing { "Playing" } else { "Paused" },
-                    764.0,
+                    EDGE_MARGIN_RIGHT_X,
                     122.0,
                     FontWeight::Medium,
-                    23.0,
+                    FONT_CAPTION,
                     TextAlign::Right,
                     play_col,
                 );
@@ -207,19 +213,19 @@ impl KodoRenderer {
                 self.text.push_text(
                     self.str_buf.as_str(),
                     36.0,
-                    326.0,
+                    SUB_HORIZON_Y,
                     FontWeight::Regular,
-                    22.0,
+                    FONT_MICRO,
                     TextAlign::Left,
                     tcol,
                 );
                 format_mm_ss(&mut self.str_buf, trk.dur_s);
                 self.text.push_text(
                     self.str_buf.as_str(),
-                    764.0,
-                    326.0,
+                    EDGE_MARGIN_RIGHT_X,
+                    SUB_HORIZON_Y,
                     FontWeight::Regular,
-                    22.0,
+                    FONT_MICRO,
                     TextAlign::Right,
                     tcol,
                 );
@@ -228,11 +234,11 @@ impl KodoRenderer {
                     let cx = 115.0 + i as f32 * 190.0;
                     let is_cur = i == f.usb_idx;
                     let (tw, tsz, tc) = if is_cur {
-                        (FontWeight::Medium, 25.0, [1.0, 1.0, 1.0, plane_alpha])
+                        (FontWeight::Medium, FONT_BODY_LG, rgba(RGB_WHITE, plane_alpha))
                     } else {
                         (
                             FontWeight::Regular,
-                            22.0,
+                            FONT_MICRO,
                             [0.820, 0.863, 0.910, day_mix(0.58, 0.78, f.day_w) * plane_alpha],
                         )
                     };
@@ -258,7 +264,7 @@ impl KodoRenderer {
                             cx,
                             420.0,
                             FontWeight::Regular,
-                            22.0,
+                            FONT_MICRO,
                             TextAlign::Center,
                             ac,
                         );
@@ -278,21 +284,21 @@ impl KodoRenderer {
                 };
                 self.text.push_text(
                     headline,
-                    400.0,
+                    SCREEN_CENTER_X,
                     196.0,
                     FontWeight::Medium,
-                    32.0,
+                    FONT_HEADING,
                     TextAlign::Center,
-                    [1.0, 1.0, 1.0, plane_alpha],
+                    rgba(RGB_WHITE, plane_alpha),
                 );
                 self.text.push_text(
                     hint,
-                    400.0,
-                    326.0,
+                    SCREEN_CENTER_X,
+                    SUB_HORIZON_Y,
                     FontWeight::Regular,
-                    23.0,
+                    FONT_CAPTION,
                     TextAlign::Center,
-                    [0.680, 0.740, 0.820, day_mix(0.86, 0.96, f.day_w) * plane_alpha],
+                    rgba(RGB_TEXT_HINT, day_mix(0.86, 0.96, f.day_w) * plane_alpha),
                 );
             }
         } else {
@@ -302,21 +308,21 @@ impl KodoRenderer {
             let freq_w = self.text.measure_width(self.str_buf.as_str(), FontWeight::Medium, 76.0);
             self.text.push_text(
                 self.str_buf.as_str(),
-                34.0,
+                EDGE_MARGIN_LEFT_X,
                 134.0,
                 FontWeight::Medium,
                 76.0,
                 TextAlign::Left,
-                [1.0, 1.0, 1.0, plane_alpha],
+                rgba(RGB_WHITE, plane_alpha),
             );
             self.text.push_text(
                 "MHz",
-                34.0 + freq_w + 10.0,
+                EDGE_MARGIN_LEFT_X + freq_w + 10.0,
                 148.0,
                 FontWeight::Regular,
-                26.0,
+                FONT_ACTION,
                 TextAlign::Left,
-                [0.784, 0.831, 0.886, day_mix(0.80, 0.94, f.day_w) * plane_alpha],
+                rgba(RGB_TEXT_MUTED, day_mix(0.80, 0.94, f.day_w) * plane_alpha),
             );
 
             let live_rds = engine.live_rds().filter(|r| {
@@ -348,28 +354,28 @@ impl KodoRenderer {
                 )
             };
 
-            let ps_w = self.text.measure_width(ps, FontWeight::Medium, 37.0);
+            let ps_w = self.text.measure_width(ps, FontWeight::Medium, FONT_TITLE);
             self.text.push_text(
                 ps,
-                764.0,
+                EDGE_MARGIN_RIGHT_X,
                 108.0,
                 FontWeight::Medium,
-                37.0,
+                FONT_TITLE,
                 TextAlign::Right,
-                [1.0, 1.0, 1.0, plane_alpha],
+                rgba(RGB_WHITE, plane_alpha),
             );
             let pty_col = if is_fine {
-                [0.655, 0.953, 0.816, plane_alpha]
+                rgba(RGB_MINT_GLOW, plane_alpha)
             } else {
-                [0.800, 0.847, 0.898, day_mix(0.78, 0.92, f.day_w) * plane_alpha]
+                rgba(RGB_SILVER_COOL, day_mix(0.78, 0.92, f.day_w) * plane_alpha)
             };
             if !pty.is_empty() {
                 self.text.push_text(
                     pty,
-                    764.0 - ps_w - 14.0,
+                    EDGE_MARGIN_RIGHT_X - ps_w - 14.0,
                     112.0,
                     FontWeight::Regular,
-                    22.0,
+                    FONT_MICRO,
                     TextAlign::Right,
                     pty_col,
                 );
@@ -380,12 +386,12 @@ impl KodoRenderer {
                     440.0,
                     2,
                     31.0,
-                    764.0,
+                    EDGE_MARGIN_RIGHT_X,
                     152.0,
                     FontWeight::Regular,
-                    25.0,
+                    FONT_BODY_LG,
                     TextAlign::Right,
-                    [0.900, 0.925, 0.955, day_mix(0.90, 0.97, f.day_w) * plane_alpha],
+                    rgba(RGB_TEXT_BODY, day_mix(0.90, 0.97, f.day_w) * plane_alpha),
                 );
             }
 
@@ -394,40 +400,40 @@ impl KodoRenderer {
                 let x = 36.0 + ((freq_tick as f32 - 87.5) / 21.0).clamp(0.02, 0.98) * 728.0;
                 let near = (x - f.fm_needle_x).abs() < 44.0;
                 let col = if near {
-                    [1.0, 1.0, 1.0, plane_alpha]
+                    rgba(RGB_WHITE, plane_alpha)
                 } else {
-                    [0.800, 0.847, 0.898, day_mix(0.58, 0.78, f.day_w) * plane_alpha]
+                    rgba(RGB_SILVER_COOL, day_mix(0.58, 0.78, f.day_w) * plane_alpha)
                 };
                 self.str_buf.clear();
                 let _ = write!(self.str_buf, "{freq_tick}");
                 self.text.push_text(
                     self.str_buf.as_str(),
                     x,
-                    326.0,
+                    SUB_HORIZON_Y,
                     FontWeight::Regular,
-                    22.0,
+                    FONT_MICRO,
                     TextAlign::Center,
                     col,
                 );
             }
 
             if is_fine {
-                let fine_col = [0.820, 0.980, 0.898, plane_alpha];
+                let fine_col = rgba(RGB_MINT_BRIGHT, plane_alpha);
                 self.text.push_text(
                     "‹",
                     f.fm_needle_x - 30.0,
-                    266.0,
+                    HINGE_HOME_Y,
                     FontWeight::Regular,
-                    26.0,
+                    FONT_ACTION,
                     TextAlign::Center,
                     fine_col,
                 );
                 self.text.push_text(
                     "›",
                     f.fm_needle_x + 30.0,
-                    266.0,
+                    HINGE_HOME_Y,
                     FontWeight::Regular,
-                    26.0,
+                    FONT_ACTION,
                     TextAlign::Center,
                     fine_col,
                 );
@@ -446,11 +452,11 @@ impl KodoRenderer {
                 self.str_buf.clear();
                 let _ = write!(self.str_buf, "{:.1}", p.freq);
                 let (fw, fsz, fcol) = if is_foc {
-                    (FontWeight::Medium, 29.0, [1.0, 1.0, 1.0, a])
+                    (FontWeight::Medium, FONT_CTA, rgba(RGB_WHITE, a))
                 } else {
                     (
                         FontWeight::Regular,
-                        24.0,
+                        FONT_BODY,
                         [0.835, 0.875, 0.918, day_mix(0.62, 0.80, f.day_w) * a],
                     )
                 };
@@ -460,7 +466,7 @@ impl KodoRenderer {
 
                 if !p.ps.is_empty() {
                     let (pw, pcol) = if is_foc {
-                        (FontWeight::Medium, [1.0, 1.0, 1.0, day_mix(0.92, 0.98, f.day_w) * a])
+                        (FontWeight::Medium, rgba(RGB_WHITE, day_mix(0.92, 0.98, f.day_w) * a))
                     } else {
                         (
                             FontWeight::Regular,
@@ -468,7 +474,7 @@ impl KodoRenderer {
                         )
                     };
                     self.text
-                        .push_text(p.ps, cx, 418.0, pw, 22.0, TextAlign::Center, pcol);
+                        .push_text(p.ps, cx, 418.0, pw, FONT_MICRO, TextAlign::Center, pcol);
                 }
             }
         }

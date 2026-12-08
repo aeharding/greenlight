@@ -1,0 +1,378 @@
+//! Screen transitions, FMVSS 111 Reverse preemption, wake/sleep exhale, telemetry, and FM/USB hydration.
+
+use super::{
+    freq_to_x, preset_center_x, AudioSource, ConfirmKind, FmMode, KodoAction, KodoEngine,
+    LiveRdsOverlay, ReverseExitPhase, RowText, Screen, SettingKind, SettingRowId, StackStr,
+    UsbDriveState, UsbTrack, FM_PRESETS, HOME_STOP_CARPLAY, HOME_STOP_MAPS, WAKE_REVEAL_D,
+    WAKE_REVEAL_K, WAKE_SLEEP_D, WAKE_SLEEP_K,
+};
+
+impl KodoEngine {
+    /// Update live hardware & persistence telemetry rows in `CarPlay` and `System` (#29).
+    pub fn set_system_telemetry(
+        &mut self,
+        storage: &str,
+        os_version: &str,
+        vip_link: &str,
+        carplay_status: &str,
+    ) {
+        self.carplay_status_text.set_trunc(carplay_status);
+        self.system_storage_text.set_trunc(storage);
+        self.system_os_text.set_trunc(os_version);
+        self.system_vip_text.set_trunc(vip_link);
+        if let Some(r) = self.find_setting_row_mut(SettingRowId::CarPlayStatus) {
+            r.kind = SettingKind::Info {
+                val: RowText::from_dynamic(carplay_status),
+            };
+        }
+        if let Some(r) = self.find_setting_row_mut(SettingRowId::SystemStorage) {
+            r.kind = SettingKind::Info {
+                val: RowText::from_dynamic(storage),
+            };
+        }
+        if let Some(r) = self.find_setting_row_mut(SettingRowId::SystemOsVersion) {
+            r.kind = SettingKind::Info {
+                val: RowText::from_dynamic(os_version),
+            };
+        }
+        if let Some(r) = self.find_setting_row_mut(SettingRowId::SystemVipLink) {
+            r.kind = SettingKind::Info {
+                val: RowText::from_dynamic(vip_link),
+            };
+        }
+        self.sync_frame_immediate();
+    }
+
+    /// Update the real USB drive state and scanned track list (#29).
+    pub fn set_usb_tracks(&mut self, drive_state: UsbDriveState, tracks: &[UsbTrack]) {
+        self.usb_drive_state = drive_state;
+        self.usb_tracks.clear();
+        self.usb_tracks.extend_from_slice(tracks);
+        if self.usb_tracks.is_empty() {
+            self.usb_idx = 0;
+            self.usb_playing = false;
+        } else if self.usb_idx >= self.usb_tracks.len() {
+            self.usb_idx = 0;
+        }
+        self.sync_frame_immediate();
+    }
+
+    /// Display a brief, calm, zero-box status notice (e.g. if `CMUBOOT` is unavailable in bench/sim).
+    pub fn set_status_notice(&mut self, msg: Option<&str>) {
+        match msg {
+            Some(s) if !s.is_empty() => {
+                self.status_notice.set_trunc(s);
+                self.status_notice_timer = 3.5;
+            }
+            _ => {
+                self.status_notice.clear();
+                self.status_notice_timer = 0.0;
+            }
+        }
+        self.sync_frame_immediate();
+    }
+
+    /// Display a calm bottom status notice for an explicit duration in seconds (#55: 3.0 s Park guard).
+    pub fn set_status_notice_for(&mut self, msg: &str, secs: f32) {
+        if msg.is_empty() || secs <= 0.0 {
+            self.status_notice.clear();
+            self.status_notice_timer = 0.0;
+        } else {
+            self.status_notice.set_trunc(msg);
+            self.status_notice_timer = secs;
+        }
+        self.sync_frame_immediate();
+    }
+
+    pub(crate) fn set_awake(&mut self, awake: bool) {
+        if !awake && self.hw_reverse_engaged {
+            // FMVSS 111 safety rule: NEVER sleep or emit RequestDeepSleep while hardware Reverse is engaged!
+            self.pending_sleep_after_reverse = true;
+            self.awake = true;
+            self.springs.wake.target = 1.0;
+            return;
+        }
+        self.cold_boot_reveal_armed = false;
+        self.cold_boot_reveal_step_clamps = 0;
+        let was_awake = self.awake;
+        self.awake = awake;
+        if !awake {
+            self.springs.wake.k = WAKE_SLEEP_K;
+            self.springs.wake.d = WAKE_SLEEP_D;
+            if was_awake || self.acc_off_exhale_start_wake <= 0.0 {
+                self.acc_off_exhale_elapsed_s = 0.0;
+                self.acc_off_exhale_start_wake = self.springs.wake.v.clamp(0.0, 1.0);
+            }
+        } else {
+            self.springs.wake.k = WAKE_REVEAL_K;
+            self.springs.wake.d = WAKE_REVEAL_D;
+            self.acc_off_exhale_elapsed_s = 0.0;
+            self.acc_off_exhale_start_wake = 0.0;
+        }
+        self.springs.wake.target = if awake { 1.0 } else { 0.0 };
+        if awake {
+            self.pending_sleep_after_reverse = false;
+            self.deep_sleep_requested = false;
+        } else {
+            self.abort_uninstall_hold(true);
+            if matches!(self.confirm, Some(ConfirmKind::UsbKeyPrompt { .. })) {
+                self.confirm = None;
+            }
+            self.drag = None;
+            self.home_dragging = false;
+            self.clear_map_drag_inertia();
+        }
+    }
+
+    pub(crate) fn go_screen(&mut self, scr: Screen) {
+        self.go_screen_inner(scr, true);
+    }
+
+    pub(crate) fn go_screen_silent(&mut self, scr: Screen) {
+        self.go_screen_inner(scr, false);
+    }
+
+    fn go_screen_inner(&mut self, scr: Screen, emit_focus_actions: bool) {
+        if !self.awake {
+            self.set_awake(true);
+        }
+        let was_carplay = self.screen == Screen::CarPlay;
+        let was_standby = self.screen == Screen::CarPlayStandby;
+        let was_maps = self.screen == Screen::Maps;
+        if scr != self.screen {
+            self.collapse_expanded_phone(true);
+            if scr != Screen::Home && scr != Screen::Reverse {
+                self.stop_pairing_if_active();
+                self.close_device_horizon(true);
+            }
+            if matches!(scr, Screen::Fm | Screen::Maps) {
+                self.explicit_launch_pending = false;
+            }
+        }
+        if scr == Screen::CarPlay && !was_carplay {
+            self.home_carplay_exhale_active = self.screen != Screen::Reverse;
+            self.home_carplay_exhale_elapsed_s = 0.0;
+            self.cp_unblur_elapsed_s = 0.0;
+        } else if scr != Screen::CarPlay {
+            self.home_carplay_exhale_active = false;
+            self.home_carplay_exhale_elapsed_s = 0.0;
+        }
+        if was_standby && scr != Screen::CarPlayStandby && scr != Screen::Reverse {
+            self.stop_pairing_if_active();
+        }
+        if was_maps && scr != Screen::Maps {
+            self.clear_map_drag_inertia();
+        }
+        // Stepping back out of CarPlay or Standby into Home lands on Stop 0 (CarPlay) for seamless rack-focus.
+        if (was_carplay || was_standby) && scr == Screen::Home {
+            self.home_idx = HOME_STOP_CARPLAY;
+        }
+        if scr == Screen::Maps {
+            self.home_idx = HOME_STOP_MAPS;
+        }
+        if scr == Screen::CarPlay && matches!(self.confirm, Some(ConfirmKind::UsbKeyPrompt { .. }))
+        {
+            self.confirm = None;
+        }
+        self.screen = scr;
+
+        if emit_focus_actions {
+            if scr == Screen::CarPlay && !was_carplay {
+                self.push_action(KodoAction::FocusCarPlay {
+                    deep_link_maps: false,
+                });
+            } else if was_carplay && scr != Screen::CarPlay && scr != Screen::Reverse {
+                self.push_action(KodoAction::ReturnFromCarPlay);
+            }
+        }
+    }
+
+    pub(crate) fn handle_reverse_changed(&mut self, engaged: bool) {
+        if engaged {
+            self.enter_reverse(true);
+        } else {
+            self.hw_reverse_engaged = false;
+            if self.screen == Screen::Reverse {
+                let target = self.prev_screen;
+                self.exit_reverse_to(target);
+            }
+            if self.pending_sleep_after_reverse {
+                self.pending_sleep_after_reverse = false;
+                self.set_awake(false);
+            }
+        }
+    }
+
+    pub(crate) fn set_reverse_camera_signal(&mut self, locked: bool, warming_up: bool) {
+        let prev_live = self.camera_signal_live;
+        self.camera_signal_live = locked;
+        self.camera_warming_up = !locked && warming_up;
+        if locked {
+            self.reverse_warmup_elapsed_s = 0.0;
+            if self.screen == Screen::Reverse {
+                self.springs.rev_w.snap(1.0);
+            }
+            // Only start fade from 0.0 on fresh lock transition (never reset on repeated 60 Hz polls).
+            if !prev_live {
+                self.reverse_fade_elapsed_s = 0.0;
+            }
+        } else {
+            // Signal lost or warming up: immediately zero fade so zero stale video can linger.
+            self.reverse_fade_elapsed_s = 0.0;
+            if self.screen == Screen::Reverse && !warming_up {
+                self.springs.rev_w.snap(1.0);
+            }
+            // Only reset warm-up grace on fresh transition out of lock or when warming clears
+            // (never reset on repeated 60 Hz warm-up polls so the 1.5 s fail-safe always fires!).
+            if prev_live || !warming_up {
+                self.reverse_warmup_elapsed_s = 0.0;
+            }
+        }
+    }
+
+    pub(crate) fn enter_reverse(&mut self, hardware: bool) {
+        self.cold_boot_reveal_armed = false;
+        self.cold_boot_reveal_step_clamps = 0;
+        if hardware {
+            self.hw_reverse_engaged = true;
+        }
+        if !self.awake {
+            self.set_awake(true);
+        }
+        // FMVSS 111: dismiss any non-SSP confirmation overlay, inline phone expansion & active hold at 0 ms!
+        self.abort_uninstall_hold(true);
+        self.collapse_expanded_phone(true);
+        if matches!(
+            self.confirm,
+            Some(
+                ConfirmKind::RebootToStock
+                    | ConfirmKind::ClearPairings
+                    | ConfirmKind::UninstallStep1
+                    | ConfirmKind::UninstallHold
+                    | ConfirmKind::UsbKeyPrompt { .. }
+                    | ConfirmKind::UsbUpdateConfirm { .. }
+            )
+        ) {
+            self.confirm = None;
+        }
+        if self.screen != Screen::Reverse {
+            self.prev_screen = self.screen;
+            self.reverse_warmup_elapsed_s = 0.0;
+            self.reverse_fade_elapsed_s = 0.0;
+        }
+        self.reverse_exit_phase = ReverseExitPhase::Idle;
+        self.reverse_exit_elapsed_s = 0.0;
+        self.screen = Screen::Reverse;
+        self.drag = None;
+        self.home_dragging = false;
+        self.clear_map_drag_inertia();
+        // FMVSS 111: 0 ms instant wake + modal/inline clear (keep outgoing view crisp while warming up!)
+        self.springs.wake.snap(1.0);
+        self.springs.phone_expand_s.snap(0.0);
+        self.springs.confirm_w.snap(0.0);
+        let rev_active_visual = self.camera_signal_live || !self.camera_warming_up;
+        self.springs
+            .rev_w
+            .snap(if rev_active_visual { 1.0 } else { 0.0 });
+    }
+
+    pub(crate) fn exit_reverse_to(&mut self, target: Screen) {
+        let had_live_camera = self.camera_signal_live;
+        self.screen = target;
+        self.reverse_warmup_elapsed_s = 0.0;
+        self.reverse_fade_elapsed_s = 0.0;
+        if had_live_camera {
+            // Phase 1 (160 ms easeOutCubic): blur crisp Reverse -> blurred Reverse glass (1.06x, 0.14 smoke)
+            self.reverse_exit_phase = ReverseExitPhase::Blurring;
+            self.reverse_exit_elapsed_s = 0.0;
+            self.springs.rev_w.snap(1.0);
+        } else {
+            // Exited while still in crisp WarmingUpPassthrough (or SignalUnavailable) -> 0 ms clean return!
+            self.reverse_exit_phase = ReverseExitPhase::Idle;
+            self.reverse_exit_elapsed_s = 0.0;
+            self.springs.rev_w.snap(0.0);
+        }
+    }
+
+    pub(crate) fn set_audio_source(&mut self, src: AudioSource) {
+        let changed = self.audio_source != src;
+        self.audio_source = src;
+        self.fm_mode = FmMode::Presets;
+        if changed {
+            self.push_action(KodoAction::SetAudioSource(src));
+        }
+    }
+
+    pub(crate) fn set_tuned_freq(&mut self, freq: f32) {
+        let changed = (self.tuned_freq - freq).abs() > 0.005;
+        self.tuned_freq = freq;
+        if changed {
+            self.push_action(KodoAction::SetFmFrequencyKhz(
+                (freq * 1000.0).round() as u32
+            ));
+        }
+    }
+
+    /// Update live UART5 RS-485 `jciTds` RDS metadata for the currently tuned FM station (zero-alloc).
+    pub fn set_live_rds(
+        &mut self,
+        freq_khz: u32,
+        ps: Option<&str>,
+        pty: Option<&str>,
+        rt: Option<&str>,
+        stereo: bool,
+    ) {
+        let mut ps_buf = StackStr::<16>::new();
+        if let Some(s) = ps {
+            ps_buf.set_trunc(s.trim());
+        }
+        let mut pty_buf = StackStr::<24>::new();
+        if let Some(s) = pty {
+            pty_buf.set_trunc(s.trim());
+        }
+        let mut rt_buf = StackStr::<80>::new();
+        if let Some(s) = rt {
+            rt_buf.set_trunc(s.trim());
+        }
+        self.live_rds = Some(LiveRdsOverlay {
+            freq_khz,
+            ps: ps_buf,
+            pty: pty_buf,
+            rt: rt_buf,
+            stereo,
+        });
+    }
+
+    pub fn clear_live_rds(&mut self) {
+        self.live_rds = None;
+    }
+
+    /// Silently hydrate the last tuned FM frequency (kHz) and matching preset highlight
+    /// without emitting `KodoAction::SetFmFrequencyKhz` (used for boot hydration).
+    pub fn set_tuned_freq_silent(&mut self, freq_khz: u32) {
+        let freq_mhz = (freq_khz.clamp(87_500, 108_000) as f32) / 1000.0;
+        self.tuned_freq = freq_mhz;
+        if let Some((idx, _)) = FM_PRESETS
+            .iter()
+            .enumerate()
+            .find(|(_, p)| (p.freq - freq_mhz).abs() < 0.06)
+        {
+            self.preset_idx = idx;
+            self.springs.fm_preset_x.snap(preset_center_x(idx));
+        }
+        if self.audio_source == AudioSource::Fm {
+            self.springs.fm_needle_x.snap(freq_to_x(freq_mhz));
+        }
+        self.sync_frame_immediate();
+    }
+
+    /// Silently hydrate the active native audio source (`Fm` vs `Usb`) without emitting
+    /// `KodoAction::SetAudioSource` (used for boot hydration).
+    pub fn set_audio_source_silent(&mut self, src: AudioSource) {
+        self.audio_source = src;
+        self.springs
+            .usb_w
+            .snap(if src == AudioSource::Usb { 1.0 } else { 0.0 });
+        self.sync_frame_immediate();
+    }
+}

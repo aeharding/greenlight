@@ -9,6 +9,11 @@ use crate::state::{
     CarPlayLinkStatus, KodoEngine, KodoFrameState, StandbyMode, PAIRING_WINDOW_SECS,
     STANDBY_ROW_PITCH, STANDBY_ROW_TOP,
 };
+use crate::tokens::{
+    rgba, FONT_ACTION, FONT_BODY_LG, FONT_HERO_PAIR, FONT_MICRO, FONT_SUBHEAD, HINGE_HOME_Y,
+    RGB_ICE_CYAN, RGB_MINT_GLOW, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_TEXT_SUB, RGB_WHITE,
+    SCREEN_CENTER_X, STROKE_HAIRLINE,
+};
 
 impl KodoRenderer {
     /// PASS 7b: CarPlay Standby & First-Time Pairing 3D Plane (Z=2, #28).
@@ -31,12 +36,12 @@ impl KodoRenderer {
             StandbyMode::Pairing => {
                 // Mode 1: 120 s Timed Bluetooth Discoverability (#60a: Bluetooth rune in #7DD3FC)
                 let em_rgb = if f.pairing_active {
-                    [0.490, 0.827, 0.988]
+                    RGB_ICE_CYAN
                 } else {
                     [0.745, 0.800, 0.870]
                 };
                 self.ribbons.push_bt_pairing_emblem(
-                    400.0,
+                    SCREEN_CENTER_X,
                     142.0,
                     1.18,
                     f.time_s,
@@ -46,12 +51,12 @@ impl KodoRenderer {
                 );
                 self.text.push_text(
                     "Pair Phone",
-                    400.0,
+                    SCREEN_CENTER_X,
                     214.0,
                     FontWeight::Medium,
-                    44.0,
+                    FONT_HERO_PAIR,
                     TextAlign::Center,
-                    [1.0, 1.0, 1.0, alpha],
+                    rgba(RGB_WHITE, alpha),
                 );
 
                 // Curved Horizon Line (y=266) with draining 120 s sapphire-ice progress whisper
@@ -61,9 +66,9 @@ impl KodoRenderer {
                     0.0
                 };
                 self.ribbons.push_tinted_curved_horizon(
-                    266.0,
+                    HINGE_HOME_Y,
                     19.0,
-                    [0.490, 0.827, 0.988],
+                    RGB_ICE_CYAN,
                     Some(frac),
                     standby_vis,
                     day_boost,
@@ -72,12 +77,12 @@ impl KodoRenderer {
                 // Instructions below horizon (note: '›' U+203A is baked in Inter MSDF!)
                 self.text.push_text(
                     "On phone: Settings  ›  Bluetooth",
-                    400.0,
+                    SCREEN_CENTER_X,
                     314.0,
                     FontWeight::Regular,
-                    25.0,
+                    FONT_BODY_LG,
                     TextAlign::Center,
-                    [0.900, 0.925, 0.955, day_mix(0.92, 0.98, f.day_w) * alpha],
+                    rgba(RGB_TEXT_BODY, day_mix(0.92, 0.98, f.day_w) * alpha),
                 );
                 self.str_buf.clear();
                 let bt_name = if f.bt_adapter_name.is_empty() {
@@ -89,12 +94,12 @@ impl KodoRenderer {
                 self.text.push_truncated(
                     self.str_buf.as_str(),
                     720.0,
-                    400.0,
+                    SCREEN_CENTER_X,
                     352.0,
                     FontWeight::Medium,
-                    25.0,
+                    FONT_BODY_LG,
                     TextAlign::Center,
-                    [0.490, 0.827, 0.988, day_mix(0.92, 1.0, f.day_w) * alpha],
+                    rgba(RGB_ICE_CYAN, day_mix(0.92, 1.0, f.day_w) * alpha),
                 );
 
                 // Bottom open-space action (zero box, tapered underline, optically centered on x=400)
@@ -105,33 +110,33 @@ impl KodoRenderer {
                         370.0,
                         420.0,
                         FontWeight::Regular,
-                        22.0,
+                        FONT_MICRO,
                         TextAlign::Right,
-                        [0.680, 0.740, 0.820, day_mix(0.86, 0.96, f.day_w) * alpha],
+                        rgba(RGB_TEXT_HINT, day_mix(0.86, 0.96, f.day_w) * alpha),
                     );
                     self.text.push_text(
                         "·",
                         388.0,
                         420.0,
                         FontWeight::Regular,
-                        22.0,
+                        FONT_MICRO,
                         TextAlign::Center,
-                        [0.680, 0.740, 0.820, 0.72 * alpha],
+                        rgba(RGB_TEXT_HINT, 0.72 * alpha),
                     );
                     self.text.push_text(
                         "Stop",
                         440.0,
                         420.0,
                         FontWeight::Medium,
-                        26.0,
+                        FONT_ACTION,
                         TextAlign::Center,
-                        [1.0, 1.0, 1.0, alpha],
+                        rgba(RGB_WHITE, alpha),
                     );
                     self.ribbons.push_tapered_h_beam(
                         440.0,
                         442.0,
                         44.0,
-                        1.4,
+                        STROKE_HAIRLINE,
                         4.2,
                         1.25,
                         [0.94, 0.97, 1.0, 0.82 * standby_vis * day_boost],
@@ -140,27 +145,27 @@ impl KodoRenderer {
                 } else {
                     self.text.push_text(
                         "Discoverability Paused",
-                        400.0,
+                        SCREEN_CENTER_X,
                         384.0,
                         FontWeight::Regular,
-                        22.0,
+                        FONT_MICRO,
                         TextAlign::Center,
-                        [0.835, 0.871, 0.914, 0.86 * alpha],
+                        rgba(RGB_TEXT_SUB, 0.86 * alpha),
                     );
                     self.text.push_text(
                         "Pair Again",
-                        400.0,
+                        SCREEN_CENTER_X,
                         424.0,
                         FontWeight::Medium,
-                        27.0,
+                        FONT_SUBHEAD,
                         TextAlign::Center,
-                        [0.655, 0.953, 0.816, alpha],
+                        rgba(RGB_MINT_GLOW, alpha),
                     );
                     self.ribbons.push_tapered_h_beam(
-                        400.0,
+                        SCREEN_CENTER_X,
                         446.0,
                         78.0,
-                        1.4,
+                        STROKE_HAIRLINE,
                         4.4,
                         1.25,
                         [0.525, 0.937, 0.760, 0.80 * standby_vis * day_boost],

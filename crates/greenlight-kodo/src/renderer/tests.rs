@@ -2896,3 +2896,88 @@ fn drive10_cold_boot_reveal_gates_warm_next_deferred_and_nav_music_muted_badge()
     assert!(max_x < 720.0, "Nav + Music-muted badge must stay clear of crescent (max_x={max_x:.1})");
     assert!(max_y > 285.0 && max_y < 310.0, "Music-muted badge must sit cleanly below Nav arrow (max_y={max_y:.1})");
 }
+
+#[test]
+fn settled_home_with_valid_bokeh_skips_bg_carplay_dmabuf_bind_and_resumes_instantly() {
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("mock KodoRenderer init");
+    let mut engine = KodoEngine::new_live();
+    let mut now = 0.0f64;
+    let dt = 1.0 / 60.0;
+
+    // 1. Before any CarPlay texture / bokeh exists: NEVER skip binding!
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    assert!(!renderer.should_skip_bg_carplay_bind());
+
+    // 2. First external CarPlay frame binds on settled Home -> captures bokeh -> skip-bind activates!
+    renderer.set_external_carplay_texture(Some((77, true)));
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    engine.handle_input(KodoInput::CarPlayConnected(true), now);
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for _ in 0..90 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    assert!(renderer.last_stats().kawase_ran, "first Home frame captures fresh bokeh");
+    assert!(
+        renderer.should_skip_bg_carplay_bind(),
+        "settled Home with valid bokeh must allow skipping redundant bg DMABUF binds"
+    );
+
+    // 3. Scrolling Home carousel stops (Gate 3B drag) & opening Volume HUD keep skip-bind active!
+    engine.handle_input(KodoInput::CommanderRotate(1), now);
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    assert!(renderer.should_skip_bg_carplay_bind());
+
+    engine.handle_input(KodoInput::VolumeDelta(1), now);
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    assert!(renderer.should_skip_bg_carplay_bind());
+
+    // 4. Tapping CarPlay immediately disables skip-bind on frame 0 so next VSync binds latest IDR!
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    assert!(
+        !renderer.should_skip_bg_carplay_bind(),
+        "switching Home -> CarPlay must immediately re-enable DMABUF binding"
+    );
+
+    // 5. Reverse or CarPlay disconnect immediately disables skip-bind too
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for _ in 0..90 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    assert!(renderer.should_skip_bg_carplay_bind());
+
+    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    assert!(!renderer.should_skip_bg_carplay_bind());
+
+    engine.handle_input(KodoInput::ReverseChanged { engaged: false }, now);
+    for _ in 0..90 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    assert!(renderer.should_skip_bg_carplay_bind());
+
+    renderer.reset_carplay_to_black();
+    assert!(!renderer.should_skip_bg_carplay_bind());
+}
