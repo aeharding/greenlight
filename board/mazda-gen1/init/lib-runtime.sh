@@ -14,6 +14,8 @@ GL_VERBOSE=0
 GL_TZ_CMDLINE=""
 GL_BENCH_IP=""
 GL_BENCH_GW=""
+GL_WIFI_CHANNEL="6"
+GL_WIFI_AUTO_CHANNEL=0
 
 GL_BOOT_DEV=""
 GL_BOOT_DISK=""
@@ -118,6 +120,8 @@ parse_cmdline() {
     GL_TZ_CMDLINE=""
     GL_BENCH_IP=""
     GL_BENCH_GW=""
+    GL_WIFI_CHANNEL="6"
+    GL_WIFI_AUTO_CHANNEL=0
 
     [ -r "$cmdline_file" ] || return 0
     raw_cmd=$(cat "$cmdline_file" 2>/dev/null || true)
@@ -135,6 +139,15 @@ parse_cmdline() {
                 ;;
             greenlight.verbose=1)
                 GL_VERBOSE=1
+                ;;
+            greenlight.wifi_auto_channel=1|GL_WIFI_AUTO_CHANNEL=1)
+                GL_WIFI_AUTO_CHANNEL=1
+                ;;
+            greenlight.wifi_channel=*|GL_WIFI_CHANNEL=*)
+                val="${tok#*=}"
+                case "$val" in
+                    1|6|11) GL_WIFI_CHANNEL="$val" ;;
+                esac
                 ;;
             greenlight.tz=*)
                 val="${tok#greenlight.tz=}"
@@ -1239,4 +1252,136 @@ select_quiet_wifi_channel() {
     else
         awk "$sq_awk" 2>/dev/null || echo "selected=6 ch1=0/none ch6=0/none ch11=0/none"
     fi
+}
+
+# Validate an IPv4 address strictly inside the CarPlay AP DHCP pool (192.168.100.100..200).
+# Rejects gateway (.1), out-of-range octets, leading zeroes, and non-numeric strings.
+validate_carplay_dhcp_ip() {
+    dip="$1"
+    case "$dip" in
+        192.168.100.*) ;;
+        *) return 1 ;;
+    esac
+    d_last="${dip#192.168.100.}"
+    case "$d_last" in
+        ""|0*|*[!0-9]*) return 1 ;;
+    esac
+    [ "$d_last" -ge 100 ] && [ "$d_last" -le 200 ] || return 1
+    return 0
+}
+
+# Validate a unicast client MAC address for udhcpd static_lease (non-zero, non-broadcast,
+# multicast bit 0 clear). Prints normalized lowercase aa:bb:cc:dd:ee:ff on success.
+validate_unicast_client_mac() {
+    umac="$1"
+    validate_bt_mac "$umac" || return 1
+    u_first="${umac%%:*}"
+    [ $(( (0x$u_first) & 1 )) -eq 0 ] || return 1
+    printf '%s\n' "$(printf '%s' "$umac" | tr 'A-F' 'a-f')"
+    return 0
+}
+
+# Disable IPv6 Duplicate Address Detection strictly on the isolated local CarPlay AP interface
+# (default /proc/sys/net/ipv6/conf/wlan0) BEFORE bringing the link UP so fe80:: transitions
+# non-tentative in <1 ms instead of waiting 1.0-1.5 s for DAD expiry.
+# Usage: configure_wlan0_ipv6_nodad [proc_ipv6_conf_dir]
+configure_wlan0_ipv6_nodad() {
+    nd_dir="${1:-/proc/sys/net/ipv6/conf/wlan0}"
+    [ -d "$nd_dir" ] || return 0
+    for nd_knob in disable_ipv6 accept_dad dad_transmits enhanced_dad autoconf; do
+        nd_file="${nd_dir}/${nd_knob}"
+        if [ -w "$nd_file" ]; then
+            printf '0\n' > "$nd_file" 2>/dev/null || true
+        fi
+    done
+    return 0
+}
+
+# Detect BusyBox udhcpd `-a MSEC` support: on our isolated 1-hop CarPlay AP, passing `-a 0`
+# eliminates the default 2000 ms arpping() stall on cold DHCPDISCOVER -> DHCPOFFER (~7 ms!).
+# Usage: udhcpd_fast_args [udhcpd_bin]
+udhcpd_fast_args() {
+    uf_bin="${1:-/bin/udhcpd}"
+    [ -x "$uf_bin" ] || return 0
+    uf_help=$("$uf_bin" --help 2>&1 || true)
+    case "$uf_help" in
+        *"-a "*) printf '%s\n' "-a 0" ;;
+    esac
+    return 0
+}
+
+# Build runtime udhcpd.conf atomically with validated persisted `static_lease <mac> <ip>` lines
+# restored from /var/lib/greenlight/carplay/dhcp-leases.txt (part of carplay-homekit vault +
+# GLV1 greenlight-vault.bin + boot1 GLB1). Lets BusyBox udhcpd reply DHCP ACK in <5 ms on iOS
+# INIT-REBOOT instead of DHCP NAK (+2.66 s teardown/backoff/rediscover), independent of RTC drift!
+# Usage: generate_udhcpd_conf <out_conf> [leases_txt] [base_conf] [max_entries]
+generate_udhcpd_conf() {
+    gu_out="$1"
+    gu_leases="${2:-/var/lib/greenlight/carplay/dhcp-leases.txt}"
+    gu_base="${3:-/etc/udhcpd.conf}"
+    gu_max="${4:-8}"
+
+    [ -n "$gu_out" ] || return 1
+    case "$gu_max" in
+        ""|0|*[!0-9]*) gu_max=8 ;;
+    esac
+
+    gu_dir=$(dirname "$gu_out")
+    mkdir -p "$gu_dir" 2>/dev/null || return 1
+    gu_tmp="${gu_out}.tmp.$$"
+    rm -f "$gu_tmp" 2>/dev/null || true
+
+    if ! (
+        umask 022
+        if [ -f "$gu_base" ] && [ ! -L "$gu_base" ] && [ -r "$gu_base" ]; then
+            # Copy base config excluding stale static_lease/auto_time/pidfile so runtime config is authoritative.
+            grep -Ev '^[[:space:]]*(static_lease|auto_time|pidfile)[[:space:]]+' "$gu_base" > "$gu_tmp" 2>/dev/null || true
+            printf 'auto_time 15\npidfile /run/greenlight/udhcpd.pid\n' >> "$gu_tmp"
+        else
+            cat > "$gu_tmp" << 'UEOF'
+interface wlan0
+start 192.168.100.100
+end 192.168.100.200
+opt subnet 255.255.255.0
+opt lease 86400
+auto_time 15
+pidfile /run/greenlight/udhcpd.pid
+lease_file /var/lib/misc/udhcpd.leases
+UEOF
+        fi
+
+        if [ -f "$gu_leases" ] && [ ! -L "$gu_leases" ] && [ -r "$gu_leases" ]; then
+            gu_seen_macs=" "
+            gu_seen_ips=" "
+            gu_cnt=0
+            while read -r gu_raw_mac gu_raw_ip gu_extra; do
+                [ "$gu_cnt" -lt "$gu_max" ] || break
+                case "$gu_raw_mac" in
+                    ""|"#"*) continue ;;
+                esac
+                gu_mac=$(validate_unicast_client_mac "$gu_raw_mac" 2>/dev/null || true)
+                [ -n "$gu_mac" ] || continue
+                validate_carplay_dhcp_ip "$gu_raw_ip" || continue
+                case "$gu_seen_macs" in
+                    *" $gu_mac "*) continue ;;
+                esac
+                case "$gu_seen_ips" in
+                    *" $gu_raw_ip "*) continue ;;
+                esac
+                printf 'static_lease %s %s\n' "$gu_mac" "$gu_raw_ip" >> "$gu_tmp"
+                gu_seen_macs="${gu_seen_macs}${gu_mac} "
+                gu_seen_ips="${gu_seen_ips}${gu_raw_ip} "
+                gu_cnt=$((gu_cnt + 1))
+            done < "$gu_leases"
+        fi
+    ); then
+        rm -f "$gu_tmp" 2>/dev/null || true
+        return 1
+    fi
+
+    mv -f "$gu_tmp" "$gu_out" 2>/dev/null || {
+        rm -f "$gu_tmp" 2>/dev/null || true
+        return 1
+    }
+    return 0
 }

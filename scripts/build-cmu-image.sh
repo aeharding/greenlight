@@ -1647,6 +1647,8 @@ start 192.168.100.100
 end 192.168.100.200
 opt subnet 255.255.255.0
 opt lease 86400
+auto_time 15
+pidfile /run/greenlight/udhcpd.pid
 lease_file /var/lib/misc/udhcpd.leases
 EOF
 touch "$STAGE/var/lib/misc/udhcpd.leases"

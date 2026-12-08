@@ -677,6 +677,7 @@ impl CarPlayApRestorer for LinuxCarPlayApRestorer {
             ("disable_ipv6", "0\n"),
             ("accept_dad", "0\n"),
             ("dad_transmits", "0\n"),
+            ("enhanced_dad", "0\n"),
             ("autoconf", "0\n"),
         ] {
             let p = format!("/proc/sys/net/ipv6/conf/{iface}/{knob}");
@@ -689,8 +690,17 @@ impl CarPlayApRestorer for LinuxCarPlayApRestorer {
         if Path::new("/tmp/hostapd.conf").is_file() {
             Self::run_cmd("hostapd", &["-B", "/tmp/hostapd.conf"])?;
         }
-        if Path::new("/etc/udhcpd.conf").is_file() {
-            let _ = Self::run_cmd("udhcpd", &["/etc/udhcpd.conf"]);
+        let udhcpd_conf = if Path::new("/tmp/udhcpd.conf").is_file() {
+            Some("/tmp/udhcpd.conf")
+        } else if Path::new("/etc/udhcpd.conf").is_file() {
+            Some("/etc/udhcpd.conf")
+        } else {
+            None
+        };
+        if let Some(conf) = udhcpd_conf
+            && Self::run_cmd("udhcpd", &["-a", "0", conf]).is_err()
+        {
+            let _ = Self::run_cmd("udhcpd", &[conf]);
         }
         let _ = Self::run_cmd("iw", &["dev", iface, "set", "power_save", "off"]);
         if let Ok(entries) = std::fs::read_dir("/sys/kernel/debug/ieee80211") {

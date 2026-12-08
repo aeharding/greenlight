@@ -48,6 +48,18 @@ pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(1_500);
 /// Default runtime path for the `0600` per-car CarPlay Wi-Fi WPA2-PSK passphrase file.
 pub const DEFAULT_WIFI_PSK_RUNTIME_PATH: &str = "/run/greenlight/wifi-psk";
 
+/// Persisted CarPlay client DHCP `(MAC, IPv4)` lease table stored inside `/var/lib/greenlight/carplay/`
+/// so `carplay-homekit.vault`, `GLV1` `greenlight-vault.bin`, and `boot1` `GLB1` automatically restore
+/// `static_lease` lines for `udhcpd` before `wlan0` starts (iOS `INIT-REBOOT` -> `<5 ms` DHCP ACK!).
+pub const CARPLAY_DHCP_LEASES_FILENAME: &str = "dhcp-leases.txt";
+#[cfg(target_os = "linux")]
+const DEFAULT_UDHCPD_LEASES_PATH: &str = "/var/lib/misc/udhcpd.leases";
+#[cfg(target_os = "linux")]
+const DEFAULT_UDHCPD_PID_PATH: &str = "/run/greenlight/udhcpd.pid";
+const MAX_PERSISTED_DHCP_LEASES: usize = 8;
+const UDHCPD_LEASE_HEADER_BYTES: usize = 8;
+const UDHCPD_DYN_LEASE_BYTES: usize = 36;
+
 /// Hard size cap on external JSON calibration / rule / profile files (64 KiB).
 pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 65_536;
 
@@ -1848,6 +1860,9 @@ impl PersistRuntime {
                             cleared_kinds.push(kind.clone());
                         }
                     }
+                    if !vaults_to_clear.contains(&VaultKind::CarPlayHomeKit) {
+                        self.capture_wlan0_dhcp_leases_if_configured(false);
+                    }
                     let rem = self.cfg.quiesce_budget.saturating_sub(started.elapsed());
                     let mut rep = mgr.quiesce_for_power_loss(rem);
                     for k in cleared_kinds {
@@ -1916,6 +1931,9 @@ impl PersistRuntime {
                             }
                         }
                         if sync_vaults {
+                            if !vaults_to_clear.contains(&VaultKind::CarPlayHomeKit) {
+                                self.capture_wlan0_dhcp_leases_if_configured(false);
+                            }
                             for binding in &self.cfg.persist.vaults {
                                 if let Ok(Some(snap)) = capture_runtime_dir(
                                     &binding.kind,
@@ -2005,6 +2023,9 @@ impl PersistRuntime {
                     let mut warnings = Vec::new();
 
                     if has_work && let Some(ref usb) = live_usb_store {
+                        if sync_vaults && !vaults_to_clear.contains(&VaultKind::CarPlayHomeKit) {
+                            self.capture_wlan0_dhcp_leases_if_configured(quiesce_started.is_none());
+                        }
                         let s_rev = settings.as_ref().map(|(_, _, r)| *r);
                         let p_rev = pairings.as_ref().map(|(_, _, r)| *r);
                         let req = LiveUsbBurstRequest {
@@ -2425,6 +2446,7 @@ impl PersistRuntime {
                     }
                 }
                 WorkerAction::SyncVaults => {
+                    self.capture_wlan0_dhcp_leases_if_configured(true);
                     if mgr.storage_mode().is_persistent() {
                         match mgr.sync_all_vaults() {
                             Ok(outcomes) => {
@@ -2526,6 +2548,37 @@ impl PersistRuntime {
             }
         }
     }
+
+    fn capture_wlan0_dhcp_leases_if_configured(&self, allow_sigusr1_wait: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(carplay_dir) = self.cfg.persist.vaults.iter().find_map(|b| {
+                (b.kind == VaultKind::CarPlayHomeKit
+                    && b.runtime_dir == Path::new(DEFAULT_CARPLAY_RUNTIME_DIR))
+                .then_some(b.runtime_dir.as_path())
+            }) else {
+                return;
+            };
+            if allow_sigusr1_wait {
+                signal_udhcpd_flush_leases(Path::new(DEFAULT_UDHCPD_PID_PATH));
+            }
+            if capture_carplay_dhcp_leases(
+                Path::new(DEFAULT_UDHCPD_LEASES_PATH),
+                Path::new("/proc/net/arp"),
+                carplay_dir,
+            ) {
+                gl_log!(
+                    "GREENLIGHT_PERSIST_DHCP_LEASES_UPDATED: {}/{}",
+                    carplay_dir.display(),
+                    CARPLAY_DHCP_LEASES_FILENAME
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = allow_sigusr1_wait;
+        }
+    }
 }
 
 impl Drop for PersistRuntime {
@@ -2577,6 +2630,241 @@ fn write_wifi_psk_file_0600(out_path: &Path, psk: &str) {
             out_path.display()
         );
     }
+}
+
+/// Validate an IPv4 address strictly inside our `wlan0` CarPlay DHCP pool (`192.168.100.100..=200`).
+fn parse_carplay_pool_ip(raw: &str) -> Option<String> {
+    let rest = raw.trim().strip_prefix("192.168.100.")?;
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let last: u8 = rest.parse().ok()?;
+    (100..=200).contains(&last).then(|| format!("192.168.100.{last}"))
+}
+
+/// Validate and normalize a unicast non-zero non-broadcast 6-octet MAC address (`aa:bb:cc:dd:ee:ff`).
+fn normalize_unicast_client_mac(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() != 17 {
+        return None;
+    }
+    let mut octets = [0u8; 6];
+    let mut parts = s.split(':');
+    for slot in &mut octets {
+        let hex = parts.next()?;
+        if hex.len() != 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *slot = u8::from_str_radix(hex, 16).ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    if octets == [0; 6] || octets == [0xff; 6] || (octets[0] & 1) != 0 {
+        return None;
+    }
+    Some(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    ))
+}
+
+/// Parse BusyBox `udhcpd.leases` binary table (`8`-byte BE `int64_t` timestamp header followed by
+/// `N × 36`-byte packed `struct dyn_lease`: `expires[4]`, `lease_nip[4]`, `lease_mac[6]`,
+/// `hostname[20]`, `pad[2]`). Strictly filters to our `192.168.100.100..=200` pool & unicast MACs.
+pub(crate) fn parse_udhcpd_leases_bin(raw: &[u8]) -> Vec<(String, String)> {
+    if raw.len() < UDHCPD_LEASE_HEADER_BYTES
+        || !(raw.len() - UDHCPD_LEASE_HEADER_BYTES).is_multiple_of(UDHCPD_DYN_LEASE_BYTES)
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for rec in raw[UDHCPD_LEASE_HEADER_BYTES..].as_chunks::<UDHCPD_DYN_LEASE_BYTES>().0 {
+        let ip = &rec[4..8];
+        if ip[0] != 192 || ip[1] != 168 || ip[2] != 100 || !(100..=200).contains(&ip[3]) {
+            continue;
+        }
+        let mac = &rec[8..14];
+        if mac == [0; 6] || mac == [0xff; 6] || (mac[0] & 1) != 0 {
+            continue;
+        }
+        out.push((
+            format!(
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+            ),
+            format!("192.168.100.{}", ip[3]),
+        ));
+    }
+    out
+}
+
+/// Parse Linux `/proc/net/arp` entries on `wlan0` with completed neighbor flag (`0x2`) in
+/// `192.168.100.100..=200` as belt-and-suspenders alongside `udhcpd.leases`.
+pub(crate) fn parse_wlan0_arp_leases(arp_table: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in arp_table.lines().skip(1).take(256) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 || cols[5] != "wlan0" {
+            continue;
+        }
+        let flags_hex = cols[2].strip_prefix("0x").or_else(|| cols[2].strip_prefix("0X"));
+        let complete = flags_hex
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .is_some_and(|f| (f & 0x2) != 0);
+        if !complete {
+            continue;
+        }
+        let Some(ip) = parse_carplay_pool_ip(cols[0]) else {
+            continue;
+        };
+        let Some(mac) = normalize_unicast_client_mac(cols[3]) else {
+            continue;
+        };
+        out.push((mac, ip));
+    }
+    out
+}
+
+/// Merge newly observed `(mac, ip)` leases ahead of existing `dhcp-leases.txt` entries,
+/// deduplicating by BOTH `mac` and `ip` (newest wins) and capping at `MAX_PERSISTED_DHCP_LEASES`.
+/// Returns `Some(new_text)` ONLY when the canonical file content changed (zero wear on Drive #2+!).
+pub(crate) fn merge_carplay_dhcp_leases(
+    observed: &[(String, String)],
+    existing_text: &str,
+) -> Option<String> {
+    let mut seen_macs = BTreeSet::new();
+    let mut seen_ips = BTreeSet::new();
+    let mut merged: Vec<(String, String)> = Vec::new();
+
+    let mut push_entry = |raw_mac: &str, raw_ip: &str| {
+        if merged.len() >= MAX_PERSISTED_DHCP_LEASES {
+            return;
+        }
+        let Some(mac) = normalize_unicast_client_mac(raw_mac) else {
+            return;
+        };
+        let Some(ip) = parse_carplay_pool_ip(raw_ip) else {
+            return;
+        };
+        if seen_macs.contains(&mac) || seen_ips.contains(&ip) {
+            return;
+        }
+        seen_macs.insert(mac.clone());
+        seen_ips.insert(ip.clone());
+        merged.push((mac, ip));
+    };
+
+    for (mac, ip) in observed {
+        push_entry(mac, ip);
+    }
+    for line in existing_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut cols = trimmed.split_whitespace();
+        if let (Some(mac), Some(ip)) = (cols.next(), cols.next()) {
+            push_entry(mac, ip);
+        }
+    }
+
+    if merged.is_empty() {
+        return None;
+    }
+    let mut canonical = String::with_capacity(merged.len() * 36);
+    for (mac, ip) in merged {
+        canonical.push_str(&mac);
+        canonical.push(' ');
+        canonical.push_str(&ip);
+        canonical.push('\n');
+    }
+    (canonical != existing_text).then_some(canonical)
+}
+
+/// Capture live `udhcpd.leases` + `/proc/net/arp` CarPlay client leases into
+/// `<carplay_dir>/dhcp-leases.txt` (`0600`) ONLY when `carplay_dir` already holds a real pairing
+/// (`homekit.bin`) and the canonical lease table changed. Returns `true` if updated on disk.
+pub(crate) fn capture_carplay_dhcp_leases(
+    leases_bin_path: &Path,
+    arp_path: &Path,
+    carplay_dir: &Path,
+) -> bool {
+    let Ok(dir_meta) = std::fs::symlink_metadata(carplay_dir) else {
+        return false;
+    };
+    if !dir_meta.file_type().is_dir() {
+        return false;
+    }
+    let homekit_path = carplay_dir.join("homekit.bin");
+    let has_homekit = std::fs::symlink_metadata(&homekit_path)
+        .map(|m| m.file_type().is_file() && m.len() > 0)
+        .unwrap_or(false);
+    if !has_homekit {
+        return false;
+    }
+
+    let mut observed = Vec::new();
+    if let Ok(raw_bin) = read_bounded_regular_file(leases_bin_path, 16_384, false) {
+        observed.extend(parse_udhcpd_leases_bin(&raw_bin));
+    }
+    if let Ok(arp_text) = std::fs::read_to_string(arp_path) {
+        observed.extend(parse_wlan0_arp_leases(&arp_text));
+    }
+    if observed.is_empty() {
+        return false;
+    }
+
+    let out_path = carplay_dir.join(CARPLAY_DHCP_LEASES_FILENAME);
+    let existing = match std::fs::symlink_metadata(&out_path) {
+        Ok(m) if m.file_type().is_symlink() => return false,
+        Ok(m) if m.file_type().is_file() => read_bounded_regular_file(&out_path, 4_096, false)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_default(),
+        Ok(_) => return false,
+        Err(_) => String::new(),
+    };
+
+    let Some(updated) = merge_carplay_dhcp_leases(&observed, &existing) else {
+        return false;
+    };
+    atomic_write_file(
+        carplay_dir,
+        CARPLAY_DHCP_LEASES_FILENAME,
+        updated.as_bytes(),
+        0o600,
+    )
+    .is_ok()
+}
+
+/// Ask BusyBox `udhcpd` to flush its in-memory lease table to `/var/lib/misc/udhcpd.leases` via
+/// `SIGUSR1` ONLY after verifying `/proc/<pid>/comm` starts with `udhcpd` (zero stale-PID risk).
+#[cfg(target_os = "linux")]
+fn signal_udhcpd_flush_leases(pid_path: &Path) {
+    let Ok(bytes) = read_bounded_regular_file(pid_path, 32, false) else {
+        return;
+    };
+    let Ok(pid_str) = std::str::from_utf8(&bytes) else {
+        return;
+    };
+    let Ok(pid) = pid_str.trim().parse::<i32>() else {
+        return;
+    };
+    if pid <= 1 {
+        return;
+    }
+    let comm_path = format!("/proc/{pid}/comm");
+    let Ok(comm) = std::fs::read_to_string(&comm_path) else {
+        return;
+    };
+    if !comm.trim().starts_with("udhcpd") {
+        return;
+    }
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGUSR1);
+    }
+    thread::sleep(Duration::from_millis(15));
 }
 
 // ============================================================================
@@ -4015,5 +4303,126 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(rt.is_live_usb_active());
+    }
+
+    #[test]
+    fn carplay_dhcp_lease_capture_parses_udhcpd_bin_and_arp_dedups_and_roundtrips_live_usb_vault() {
+        use greenlight_persist::LIVE_USB_BOOT_BIN_MARKER;
+
+        // 1. Exact BusyBox udhcpd.leases binary format: 8-byte BE timestamp + 2 x 36-byte dyn_lease
+        let mut bin = Vec::new();
+        bin.extend_from_slice(&0x0000_0000_6b17_99e6u64.to_be_bytes());
+        // Valid record: 192.168.100.103 -> 6a:0d:1b:de:67:f8
+        let mut r1 = [0u8; 36];
+        r1[0..4].copy_from_slice(&86_400u32.to_be_bytes());
+        r1[4..8].copy_from_slice(&[192, 168, 100, 103]);
+        r1[8..14].copy_from_slice(&[0x6a, 0x0d, 0x1b, 0xde, 0x67, 0xf8]);
+        bin.extend_from_slice(&r1);
+        // Invalid record (out-of-pool .1 gateway + multicast MAC) MUST be ignored
+        let mut r2 = [0u8; 36];
+        r2[4..8].copy_from_slice(&[192, 168, 100, 1]);
+        r2[8..14].copy_from_slice(&[0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb]);
+        bin.extend_from_slice(&r2);
+        assert_eq!(
+            parse_udhcpd_leases_bin(&bin),
+            vec![("6a:0d:1b:de:67:f8".to_string(), "192.168.100.103".to_string())]
+        );
+        // Truncated/corrupt binary file fails closed to empty
+        assert!(parse_udhcpd_leases_bin(&bin[..15]).is_empty());
+
+        // 2. /proc/net/arp parser accepts ONLY complete (0x2) wlan0 192.168.100.100..=200 unicast
+        let arp_sample = "\
+IP address       HW type     Flags       HW address            Mask     Device
+192.168.100.142  0x1         0x2         AA:BB:CC:DD:EE:02     *        wlan0
+192.168.100.150  0x1         0x0         02:11:22:33:44:55     *        wlan0
+192.168.100.10   0x1         0x2         02:11:22:33:44:66     *        wlan0
+192.168.100.160  0x1         0x2         02:11:22:33:44:77     *        eth0
+192.168.100.170  0x1         0x2         03:11:22:33:44:88     *        wlan0
+";
+        assert_eq!(
+            parse_wlan0_arp_leases(arp_sample),
+            vec![("aa:bb:cc:dd:ee:02".to_string(), "192.168.100.142".to_string())]
+        );
+
+        // 3. Deduplication by BOTH MAC and IP, newest-first ordering, max 8 cap & zero-wear None
+        let existing = "\
+6a:0d:1b:de:67:f8 192.168.100.103
+02:00:00:00:00:01 192.168.100.104
+";
+        assert_eq!(
+            merge_carplay_dhcp_leases(
+                &[("6a:0d:1b:de:67:f8".into(), "192.168.100.103".into())],
+                existing
+            ),
+            None,
+            "unchanged lease MUST return None so Drive #2+ triggers zero vault wear"
+        );
+        let updated = merge_carplay_dhcp_leases(
+            &[("02:aa:bb:cc:dd:ee".into(), "192.168.100.104".into())],
+            existing,
+        )
+        .expect("new MAC taking .104 must evict stale owner");
+        assert_eq!(
+            updated,
+            "02:aa:bb:cc:dd:ee 192.168.100.104\n6a:0d:1b:de:67:f8 192.168.100.103\n"
+        );
+
+        // 4. End-to-end capture into /var/lib/greenlight/carplay + Live-USB vault/GLV1 roundtrip!
+        let dir = TempDir::new("dhcp-leases-roundtrip");
+        let leases_bin = dir.path().join("udhcpd.leases");
+        let arp_file = dir.path().join("arp");
+        let cp_dir = dir.path().join("carplay");
+        fs::create_dir_all(&cp_dir).unwrap();
+        fs::write(&leases_bin, &bin).unwrap();
+        fs::write(&arp_file, arp_sample).unwrap();
+
+        // Without homekit.bin (unpaired CMU), capture MUST stay a clean no-op!
+        assert!(!capture_carplay_dhcp_leases(&leases_bin, &arp_file, &cp_dir));
+        assert!(!cp_dir.join(CARPLAY_DHCP_LEASES_FILENAME).exists());
+
+        // With homekit.bin present, capture writes dhcp-leases.txt once, second call is a no-op!
+        fs::write(cp_dir.join("homekit.bin"), b"MOCK_HAP_IDENTITY").unwrap();
+        assert!(capture_carplay_dhcp_leases(&leases_bin, &arp_file, &cp_dir));
+        assert!(!capture_carplay_dhcp_leases(&leases_bin, &arp_file, &cp_dir));
+        let txt = fs::read_to_string(cp_dir.join(CARPLAY_DHCP_LEASES_FILENAME)).unwrap();
+        assert_eq!(
+            txt,
+            "6a:0d:1b:de:67:f8 192.168.100.103\naa:bb:cc:dd:ee:02 192.168.100.142\n"
+        );
+
+        // Pack into Live-USB carplay-homekit.vault + GLV1 greenlight-vault.bin & restore on Boot #2!
+        let usb = dir.path().join("usb");
+        let lock = dir.path().join("usb.lock");
+        fs::create_dir_all(&usb).unwrap();
+        fs::write(usb.join("cmu-boot.toml"), b"active_slot = \"a\"\n").unwrap();
+        fs::write(usb.join(LIVE_USB_BOOT_BIN_MARKER), b"\x7fELF").unwrap();
+        let store = LiveUsbStore::open(&usb, &usb, &lock, LiveUsbPolicy::ExplicitRootDir).unwrap();
+        let mut mock = MockStoragePlatform::default();
+        store
+            .commit_burst_rw(
+                &mut mock,
+                &LiveUsbBurstRequest {
+                    ensure_wifi_psk: true,
+                    vaults_to_sync: vec![VaultBinding::carplay_homekit(&cp_dir)],
+                    ..LiveUsbBurstRequest::default()
+                },
+            )
+            .unwrap();
+        let cp_boot2 = dir.path().join("carplay-boot2");
+        fs::create_dir_all(&cp_boot2).unwrap();
+        store
+            .restore_runtime_ro(
+                &mut mock,
+                &[VaultBinding::carplay_homekit(&cp_boot2)],
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(cp_boot2.join(CARPLAY_DHCP_LEASES_FILENAME)).unwrap(),
+            txt
+        );
     }
 }

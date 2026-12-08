@@ -635,7 +635,7 @@ if grep -Fq 'export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache' "${INIT_
     && grep -Fq 'export MESA_SHADER_CACHE_MAX_SIZE=32M' "${INIT_DIR}/init" \
     && grep -Fq 'init_cold_gpio_safety /sys/class/gpio' "${INIT_DIR}/init" \
     && grep -Fq 'run_early_wdi_kicker /sys/class/gpio /run/greenlight/healthy' "${INIT_DIR}/init" \
-    && grep -Fq 'while [ "$i" -lt 400 ]; do' "${INIT_DIR}/init" \
+    && grep -Fq 'while [ "$i" -lt 800 ]; do' "${INIT_DIR}/init" \
     && grep -Fq 'unpack_cmuboot_vault_file /mnt/cmuboot/greenlight-vault.bin' "${INIT_DIR}/init" \
     && grep -Fq '/bin/sh </dev/console >/dev/console 2>&1' "${INIT_DIR}/init"; then
     pass "#46: /init wires cold GPIO safety, early WDI kicker, 8s persist-ready, CMUBOOT vault, Mesa cache & UART2 shell"
@@ -1547,20 +1547,129 @@ D7_PICK6=$(printf 'BSS aa:01:02:03:04:05(on wlan0)\n\tfreq: 2462\n\tsignal: -52.
 assert_eq "$D7_PICK6" "selected=6 ch1=1/-58 ch6=1/-85 ch11=1/-52" \
     "Drive #7: Ch 11 & Ch 1 strong vs Ch 6 weak selects Ch 6"
 
-# 18c: /init dynamic Wi-Fi channel wiring & early pre-persist scan ordering
+# 18c: /init fast-boot Ch 6 default (opt-in scan), zero-DAD wlan0, and persisted static_lease udhcpd wiring
 SCAN_LINE=$(grep -n 'iw dev wlan0 scan' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 PERSIST_WAIT_LINE=$(grep -n '\[ -f /run/greenlight/persist-ready \]' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+NODAD_LINE=$(grep -n 'configure_wlan0_ipv6_nodad' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+WLAN_UP_LINE=$(grep -n 'ip link set wlan0 up' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+HOSTAPD_LINE=$(grep -n '/usr/sbin/hostapd -B' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 if grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
     && grep -Fq '/run/greenlight/wifi-channel' "${INIT_DIR}/init" \
     && grep -Fq '/run/greenlight/wifi-auto-channel' "${INIT_DIR}/init" \
     && grep -Fq 'WIFI_AUTO_CHANNEL:' "${INIT_DIR}/init" \
     && grep -Fq 'WIFI_CH="6"' "${INIT_DIR}/init" \
-    && grep -Fq 'cp_channel="6"' "${INIT_DIR}/init" \
-    && [ -n "$SCAN_LINE" ] && [ -n "$PERSIST_WAIT_LINE" ] && [ "$SCAN_LINE" -lt "$PERSIST_WAIT_LINE" ]; then
-    pass "Drive #9: /init runs early wlan0 scan before persist-ready wait, defaults to Ch 6 & publishes wifi-channel / WIFI_AUTO_CHANNEL"
+    && grep -Fq 'cp_channel="${GL_WIFI_CHANNEL:-6}"' "${INIT_DIR}/init" \
+    && grep -Fq 'if [ "$GL_WIFI_AUTO_CHANNEL" = "1" ]; then' "${INIT_DIR}/init" \
+    && grep -Fq 'generate_udhcpd_conf /tmp/udhcpd.conf' "${INIT_DIR}/init" \
+    && grep -Fq 'udhcpd_fast_args /bin/udhcpd' "${INIT_DIR}/init" \
+    && [ -n "$SCAN_LINE" ] && [ -n "$PERSIST_WAIT_LINE" ] && [ "$SCAN_LINE" -lt "$PERSIST_WAIT_LINE" ] \
+    && [ -n "$NODAD_LINE" ] && [ -n "$WLAN_UP_LINE" ] && [ "$NODAD_LINE" -lt "$WLAN_UP_LINE" ] \
+    && [ -n "$HOSTAPD_LINE" ] && [ "$NODAD_LINE" -lt "$HOSTAPD_LINE" ]; then
+    pass "Wave2 Fast-Boot: /init defaults to instant Ch 6 (opt-in scan before persist-ready), sets wlan0 IPv6 nodad before UP/hostapd & builds static_lease udhcpd.conf"
 else
-    fail "Drive #9: /init missing early pre-persist scan ordering, Ch 6 default, or WIFI_AUTO_CHANNEL wiring (scan=${SCAN_LINE}, persist=${PERSIST_WAIT_LINE})"
+    fail "Wave2 Fast-Boot: /init missing fast Ch 6 default, opt-in scan guard, nodad ordering, or static_lease udhcpd wiring (scan=${SCAN_LINE}, persist=${PERSIST_WAIT_LINE}, nodad=${NODAD_LINE}, up=${WLAN_UP_LINE}, hostapd=${HOSTAPD_LINE})"
 fi
+
+# 18c-2: parse_cmdline defaults fast Ch 6 with auto-channel OFF, and validates overrides fail-closed
+W2_CMD_DEF="${TMP_ROOT}/w2-cmdline-default"
+printf 'console=ttymxc1,115200 root=/dev/ram0\n' > "$W2_CMD_DEF"
+parse_cmdline "$W2_CMD_DEF"
+assert_eq "$GL_WIFI_CHANNEL" "6" "Wave2 Fast-Boot: default GL_WIFI_CHANNEL is 6"
+assert_eq "$GL_WIFI_AUTO_CHANNEL" "0" "Wave2 Fast-Boot: default GL_WIFI_AUTO_CHANNEL is 0 (zero blocking scan)"
+
+W2_CMD_OPT="${TMP_ROOT}/w2-cmdline-opt"
+printf 'console=ttymxc1 greenlight.wifi_channel=11 greenlight.wifi_auto_channel=1\n' > "$W2_CMD_OPT"
+parse_cmdline "$W2_CMD_OPT"
+assert_eq "$GL_WIFI_CHANNEL" "11" "Wave2 Fast-Boot: greenlight.wifi_channel=11 override accepted"
+assert_eq "$GL_WIFI_AUTO_CHANNEL" "1" "Wave2 Fast-Boot: greenlight.wifi_auto_channel=1 opt-in accepted"
+
+W2_CMD_ENV="${TMP_ROOT}/w2-cmdline-env"
+printf 'GL_WIFI_CHANNEL=1 GL_WIFI_AUTO_CHANNEL=1\n' > "$W2_CMD_ENV"
+parse_cmdline "$W2_CMD_ENV"
+assert_eq "$GL_WIFI_CHANNEL" "1" "Wave2 Fast-Boot: GL_WIFI_CHANNEL=1 token accepted"
+assert_eq "$GL_WIFI_AUTO_CHANNEL" "1" "Wave2 Fast-Boot: GL_WIFI_AUTO_CHANNEL=1 token accepted"
+
+W2_CMD_BAD="${TMP_ROOT}/w2-cmdline-bad"
+printf 'greenlight.wifi_channel=3 greenlight.wifi_auto_channel=yes\n' > "$W2_CMD_BAD"
+parse_cmdline "$W2_CMD_BAD"
+assert_eq "$GL_WIFI_CHANNEL" "6" "Wave2 Fast-Boot: invalid non-1/6/11 channel fails closed to Ch 6"
+assert_eq "$GL_WIFI_AUTO_CHANNEL" "0" "Wave2 Fast-Boot: non-1 wifi_auto_channel fails closed to 0"
+
+# 18c-3: configure_wlan0_ipv6_nodad writes 0 strictly to all 5 wlan0 IPv6 DAD knobs
+W2_IPV6_DIR="${TMP_ROOT}/w2-ipv6-wlan0"
+mkdir -p "$W2_IPV6_DIR"
+for k in disable_ipv6 accept_dad dad_transmits enhanced_dad autoconf; do
+    printf '1\n' > "${W2_IPV6_DIR}/${k}"
+done
+configure_wlan0_ipv6_nodad "$W2_IPV6_DIR"
+W2_NODAD_OK=1
+for k in disable_ipv6 accept_dad dad_transmits enhanced_dad autoconf; do
+    v=$(cat "${W2_IPV6_DIR}/${k}" 2>/dev/null || echo "err")
+    [ "$v" = "0" ] || W2_NODAD_OK=0
+done
+assert_eq "$W2_NODAD_OK" "1" "Wave2 Fast-Boot: configure_wlan0_ipv6_nodad sets disable_ipv6/accept_dad/dad_transmits/enhanced_dad/autoconf=0"
+
+# 18c-4: generate_udhcpd_conf validates, deduplicates, caps static_lease entries & rejects symlinks
+W2_BASE_CONF="${TMP_ROOT}/w2-base-udhcpd.conf"
+cat > "$W2_BASE_CONF" << 'EOF'
+interface wlan0
+start 192.168.100.100
+end 192.168.100.200
+opt subnet 255.255.255.0
+opt lease 86400
+lease_file /var/lib/misc/udhcpd.leases
+static_lease 00:11:22:33:44:55 192.168.100.199
+EOF
+W2_LEASES="${TMP_ROOT}/w2-dhcp-leases.txt"
+cat > "$W2_LEASES" << 'EOF'
+# comment line
+6A:0D:1B:DE:67:F8 192.168.100.103
+6a:0d:1b:de:67:f8 192.168.100.104
+02:aa:bb:cc:dd:01 192.168.100.103
+02:aa:bb:cc:dd:02 192.168.100.105
+01:00:5e:00:00:fb 192.168.100.106
+00:00:00:00:00:00 192.168.100.107
+02:aa:bb:cc:dd:03 192.168.100.1
+02:aa:bb:cc:dd:04 192.168.100.201
+02:aa:bb:cc:dd:05 10.0.0.5
+EOF
+W2_OUT_CONF="${TMP_ROOT}/w2-runtime-udhcpd.conf"
+generate_udhcpd_conf "$W2_OUT_CONF" "$W2_LEASES" "$W2_BASE_CONF" 8
+W2_STATIC_LINES=$(grep -E '^static_lease ' "$W2_OUT_CONF" || true)
+W2_EXPECTED_STATIC=$(printf 'static_lease 6a:0d:1b:de:67:f8 192.168.100.103\nstatic_lease 02:aa:bb:cc:dd:02 192.168.100.105')
+assert_eq "$W2_STATIC_LINES" "$W2_EXPECTED_STATIC" \
+    "Wave2 Fast-Boot: generate_udhcpd_conf normalizes MACs, deduplicates MAC+IP, and drops multicast/zero/out-of-pool entries"
+if grep -Fq 'auto_time 15' "$W2_OUT_CONF" && grep -Fq 'pidfile /run/greenlight/udhcpd.pid' "$W2_OUT_CONF"; then
+    pass "Wave2 Fast-Boot: generate_udhcpd_conf injects auto_time 15 & pidfile /run/greenlight/udhcpd.pid"
+else
+    fail "Wave2 Fast-Boot: generate_udhcpd_conf missing auto_time 15 or pidfile"
+fi
+
+W2_SYM_LEASES="${TMP_ROOT}/w2-dhcp-leases-sym.txt"
+ln -sf "$W2_LEASES" "$W2_SYM_LEASES"
+W2_OUT_SYM="${TMP_ROOT}/w2-runtime-udhcpd-sym.conf"
+generate_udhcpd_conf "$W2_OUT_SYM" "$W2_SYM_LEASES" "$W2_BASE_CONF" 8
+W2_SYM_STATIC=$(grep -E '^static_lease ' "$W2_OUT_SYM" || true)
+assert_eq "$W2_SYM_STATIC" "" "Wave2 Fast-Boot: generate_udhcpd_conf refuses symlinked dhcp-leases.txt fail-closed"
+
+# 18c-5: udhcpd_fast_args detects BusyBox `-a MSEC` capability cleanly
+W2_MOCK_UDHCPD_NEW="${TMP_ROOT}/w2-udhcpd-new"
+cat > "$W2_MOCK_UDHCPD_NEW" << 'EOF'
+#!/bin/sh
+echo "Usage: udhcpd [-fS] [-I ADDR] [-a MSEC] [CONFFILE]" >&2
+EOF
+chmod +x "$W2_MOCK_UDHCPD_NEW"
+assert_eq "$(udhcpd_fast_args "$W2_MOCK_UDHCPD_NEW")" "-a 0" \
+    "Wave2 Fast-Boot: udhcpd_fast_args emits '-a 0' when BusyBox udhcpd advertises -a"
+
+W2_MOCK_UDHCPD_OLD="${TMP_ROOT}/w2-udhcpd-old"
+cat > "$W2_MOCK_UDHCPD_OLD" << 'EOF'
+#!/bin/sh
+echo "Usage: udhcpd [-fS] [-I ADDR] [CONFFILE]" >&2
+EOF
+chmod +x "$W2_MOCK_UDHCPD_OLD"
+assert_eq "$(udhcpd_fast_args "$W2_MOCK_UDHCPD_OLD")" "" \
+    "Wave2 Fast-Boot: udhcpd_fast_args returns empty cleanly when BusyBox udhcpd lacks -a"
 
 # 18d: supervise.sh crash archives on non-zero exit (never overwritten across rapid restarts)
 D7_CRASH_DIR="${TMP_ROOT}/d7-crashes"
