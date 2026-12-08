@@ -291,7 +291,7 @@ if [ "$RUN_CAM" = "1" ]; then
   echo "=== GATE3_START ==="
   media-ctl -d /dev/media0 -p 2>/dev/null | awk '/ipu2_ic_prpvf/{{p=1}} p{{print}} /^$/{{if(p) p=0}}' | head -n 20 || true
   v4l2-ctl -d /dev/video6 --get-fmt-video 2>/dev/null || true
-  grep -E 'V4L2_CAM_(RG16|FMT|STREAMON):' /tmp/v4l2_cam.log 2>/dev/null | head -n 6 || true
+  grep -E 'V4L2_CAM_(RG16|FMT|STREAMON):' /tmp/v4l2_cam.log 2>/dev/null | tail -n 6 || true
   [ -S /run/greenlight/camera.sock ] && echo "CAM_SOCK=1" || echo "CAM_SOCK=0"
   GD_PID=$(pidof greenlightd 2>/dev/null | awk '{{print $1}}')
   CAM_PID=$(pidof greenlight-v4l2-cam 2>/dev/null | awk '{{print $1}}')
@@ -449,7 +449,12 @@ def _slice_section(text: str, start_marker: str, end_marker: str) -> Optional[st
 
 
 def _is_recorder_disabled(section: str) -> bool:
-    return parse_scalar(section, "RECORDER_ACTIVE") == "0" or "GLREC_SKIPPED" in section
+    rec = parse_scalar(section, "RECORDER_ACTIVE")
+    if rec == "0":
+        return True
+    if rec == "1":
+        return False
+    return bool(re.search(r"^GLREC_SKIPPED\b", section, re.MULTILINE))
 
 
 def _check_soak_fd_leaks(g6_sec: str, recorder_optional: bool = False) -> Tuple[bool, List[str]]:
@@ -741,14 +746,29 @@ def evaluate_gates(
             cam_sock = parse_scalar(g3_sec, "CAM_SOCK")
             egl_err = parse_scalar(g3_sec, "G3_EGL_ERRORS")
             rg16_v4l2_ctl = ("ARGB8888_1X32/800x480" in g3_sec) and ("'RGBP'" in g3_sec)
-            rg16_cam_log = any(
-                re.search(r"\bV4L2_CAM_(?:WARM_DMA|FRAME):", ln)
-                and re.search(r"\bbytes=768000\b", ln)
-                and re.search(r"\bdeint=(?:vdic_60p|weave_30i)\b", ln)
-                for ln in g3_sec.splitlines()
-            )
-            rg16_fmt = rg16_v4l2_ctl or rg16_cam_log
-            rg16_src = "v4l2_ctl" if rg16_v4l2_ctl else ("cam_log" if rg16_cam_log else "none")
+            fmt_lines = [ln for ln in g3_sec.splitlines() if re.search(r"\bV4L2_CAM_FMT:", ln)]
+            if rg16_v4l2_ctl:
+                rg16_fmt = True
+                rg16_src = "v4l2_ctl"
+            elif fmt_lines:
+                latest_fmt = fmt_lines[-1]
+                rg16_fmt = bool(
+                    re.search(r"\b800x480\b", latest_fmt)
+                    and re.search(r"\bsizeimage=768000\b", latest_fmt)
+                    and re.search(r"\bfmt=RGBP\b", latest_fmt)
+                    and re.search(r"\brg16=1\b", latest_fmt)
+                    and re.search(r"\bdeint=(?:vdic_60p|weave_30i)\b", latest_fmt)
+                )
+                rg16_src = "cam_fmt" if rg16_fmt else "cam_fmt_bad"
+            else:
+                rg16_cam_log = any(
+                    re.search(r"\bV4L2_CAM_(?:WARM_DMA|FRAME):", ln)
+                    and re.search(r"\bbytes=768000\b", ln)
+                    and re.search(r"\bdeint=(?:vdic_60p|weave_30i)\b", ln)
+                    for ln in g3_sec.splitlines()
+                )
+                rg16_fmt = rg16_cam_log
+                rg16_src = "cam_log" if rg16_cam_log else "none"
             fd_b = parse_kv_line(g3_sec, "G3_FD_BEFORE")
             fd_a = parse_kv_line(g3_sec, "G3_FD_AFTER")
             gd_b = int(fd_b["gd"]) if fd_b.get("gd", "").isdigit() else 0
@@ -1172,6 +1192,23 @@ def run_selftest() -> int:
         expect_soak=True,
     )
     assert res_weave["overall_pass"] is True, res_weave
+    # Repeat-run slim bench=0 Gate 3: V4L2_CAM_FMT rg16=1 with ZERO WARM_DMA/FRAME lines MUST PASS!
+    res_fmt_only = evaluate_gates(
+        sample_g1,
+        slim_suite.replace(
+            "V4L2_CAM_WARM_DMA: dma=480 published_seq=12 bytes=768000 ipc=1 held=0 deint=vdic_60p fps_x10=599",
+            "V4L2_CAM_FMT: dev=/dev/video6 800x480 bpl=1600 sizeimage=768000 field=1 fmt=RGBP rg16=1 deint=vdic_60p",
+        ),
+        "full",
+        [("/bin/greenlightd", "a" * 64)],
+        expect_soak=True,
+    )
+    assert res_fmt_only["overall_pass"] is True, res_fmt_only
+    # _is_recorder_disabled must honor explicit RECORDER_ACTIVE=1 even if GLREC_SKIPPED appears as substring.
+    assert _is_recorder_disabled("RECORDER_ACTIVE=1\nGLREC_SKIPPED reason=other\n") is False
+    assert _is_recorder_disabled("RECORDER_ACTIVE=0\n") is True
+    assert _is_recorder_disabled("note: GLREC_SKIPPED inline\n") is False
+    assert _is_recorder_disabled("GLREC_SKIPPED reason=recorder_disabled\n") is True
 
     # 4. Fail-closed negative tests (P1-2 + #64 BlueZ D-Bus + GPL-3.0 cprxd + slim bench=0)
     def failed_set(g1: str, st: str, exp_soak: bool = True, req_bt: bool = False) -> set:
@@ -1214,6 +1251,16 @@ def run_selftest() -> int:
     assert "g2_touch_rtt_and_acvo" in failed_set(sample_g1, re.sub(r" wire_rtt\([^)]*\)", "", slim_suite))
     assert "g3_rg16_dmabuf_camera" in failed_set(sample_g1, slim_suite.replace("bytes=768000", "bytes=576000"))
     assert "g3_rg16_dmabuf_camera" in failed_set(sample_g1, slim_suite.replace("deint=vdic_60p", "deint=none"))
+    # Latest V4L2_CAM_FMT rg16=0/UYVY MUST fail closed even if earlier rg16=1 + WARM_DMA lines exist!
+    assert "g3_rg16_dmabuf_camera" in failed_set(
+        sample_g1,
+        slim_suite.replace(
+            "CAM_SOCK=1",
+            "V4L2_CAM_FMT: dev=/dev/video6 800x480 bpl=1600 sizeimage=768000 field=1 fmt=RGBP rg16=1 deint=vdic_60p\n"
+            "V4L2_CAM_FMT: dev=/dev/video6 720x480 bpl=1440 sizeimage=691200 field=1 fmt=UYVY rg16=0 deint=weave_30i\n"
+            "CAM_SOCK=1",
+        ),
+    )
     assert "g5_siri_and_knob_coalescing" in failed_set(sample_g1, slim_suite.replace("G5_CPRXD_ERRORS=0", "G5_CPRXD_ERRORS=1"))
     assert "g6_sustained_soak_zero_leaks" in failed_set(
         sample_g1,
