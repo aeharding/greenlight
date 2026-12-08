@@ -1733,6 +1733,46 @@ impl RibbonBatcher {
             m_prog,
             dp,
         );
+
+        // Drive #10 continuous Nav/Phone lock + Music-only Mute indicator:
+        // When the slider stays locked on Nav or Phone while Music is muted, render a sleek
+        // 22px Quiescent Slate muted-speaker micro-badge centered beneath the primary stream
+        // icon (zero new shaders/FBOs, ~250 blended px) so Music mute status is 100% honest
+        // and unambiguous without ever switching the open slider away from Nav/Phone!
+        if f.vol_stream != AudioStream::Music && f.music_muted {
+            let badge_y = cy + 44.0 * m.icon_scale;
+            let s_mini = (22.0 / 24.0) * m.icon_scale;
+            let lw_mini = 2.0 * s_mini;
+            let badge_a = m.icon_a * 0.92;
+            if night_w > 0.02 {
+                self.push_stream_icon_pass(
+                    AudioStream::Music,
+                    cx,
+                    badge_y + 1.0,
+                    s_mini,
+                    lw_mini + 1.6,
+                    [0.0, 0.0, 0.0],
+                    0.26 * badge_a * night_w,
+                    false,
+                    0.0,
+                    1.0,
+                    0.0,
+                );
+            }
+            self.push_stream_icon_pass(
+                AudioStream::Music,
+                cx,
+                badge_y,
+                s_mini,
+                lw_mini,
+                muted_rgb,
+                badge_a,
+                true,
+                0.0,
+                1.0,
+                0.0,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

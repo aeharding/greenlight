@@ -457,6 +457,12 @@ pub struct KodoRenderer {
     /// (NEVER clobbers `fbo_blur_b`!).
     vol_frost_valid: bool,
     vol_frost_skip: u8,
+    /// True only when the most recently rendered frame is calm & settled (`wake >= 0.999`,
+    /// post-reveal settle window complete, no active transition / Volume HUD / Reverse) so
+    /// `warm_next_deferred()` never compiles shaders during the visible startup reveal animation.
+    deferred_warm_allowed: bool,
+    /// Post-reveal settle frames remaining before `warm_next_deferred()` may run after `wake < 0.999`.
+    wake_settle_hold_frames: u8,
 
     ribbons: RibbonBatcher,
     text: TextBatcher,
@@ -565,6 +571,8 @@ impl KodoRenderer {
             blur_holds_reverse: false,
             vol_frost_valid: false,
             vol_frost_skip: 0,
+            deferred_warm_allowed: true,
+            wake_settle_hold_frames: 0,
             ribbons: RibbonBatcher::new(MAX_RIBBON_VERTS),
             text: TextBatcher::new(atlas, MAX_TEXT_GLYPHS),
             str_buf: StackStr::new(),
@@ -1080,6 +1088,39 @@ impl KodoRenderer {
         self.last_stats = FrameDrawStats::default();
         self.begin_frame_vbos();
 
+        // Gate `warm_next_deferred()` cleanly off the visible startup/wake reveal animation:
+        // - Any frame with `wake < 0.999` (cold-boot Frame 0 pure black, First Breath reveal
+        //   ramping 0 -> 1, or sleep exhale) arms a 12-frame (~200 ms) post-reveal settle hold.
+        // - Once `wake >= 0.999`, count down ONLY on calm settled frames (settled Home with
+        //   resting horizontal scroll, or settled crisp CarPlay — zero active transition,
+        //   zero Volume HUD, zero Reverse).
+        // - `warm_next_deferred()` stays strictly blocked until the reveal finishes and settles!
+        const WAKE_SETTLE_HOLD_FRAMES: u8 = 12;
+        let vol_visible_now =
+            f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015;
+        let in_rev_now = f.screen == Screen::Reverse
+            || f.rev_w > 0.001
+            || f.reverse_exit_phase != crate::state::ReverseExitPhase::Idle;
+        let settled_home_for_warm = f.screen == Screen::Home
+            && f.screen_w[0] >= 0.99
+            && f.cp_w <= 0.005
+            && f.dive_s <= 0.005
+            && f.pairing_morph_s <= 0.005
+            && (f.home_scroll - f.home_scroll.round()).abs() < 0.01;
+        let settled_cp_for_warm =
+            f.screen == Screen::CarPlay && f.cp_w >= 0.995 && f.cp_unblur >= 0.999;
+        let calm_settled_frame =
+            !in_rev_now && !vol_visible_now && (settled_home_for_warm || settled_cp_for_warm);
+        if f.wake < 0.999 {
+            self.wake_settle_hold_frames = WAKE_SETTLE_HOLD_FRAMES;
+            self.deferred_warm_allowed = false;
+        } else if calm_settled_frame {
+            self.wake_settle_hold_frames = self.wake_settle_hold_frames.saturating_sub(1);
+            self.deferred_warm_allowed = self.wake_settle_hold_frames == 0;
+        } else {
+            self.deferred_warm_allowed = false;
+        }
+
         // ------------------------------------------------------------------
         // COLD-BOOT / SLEEP ZERO-SHADER PURE #000000 FAST-PATH (#43)
         // Guarantees Frame 0 + drmModeSetCrtc finishes in <= 150 ms on GC2000
@@ -1096,6 +1137,28 @@ impl KodoRenderer {
                 (gl.clear)(GL_COLOR_BUFFER_BIT);
             }
             return;
+        }
+
+        // Pre-compile ALL 5 core Home shaders + `fbo_mist` + `tex_msdf` together on the very first
+        // non-black Home reveal frame (`wake` ~ 0.02..0.05, still visually obsidian black) so
+        // `mist`, `ribbon_prog`, `mercury`, and `msdf_prog` NEVER stall mid-reveal as `wake`
+        // crosses the mist / `wake_text > 0` (`0.42`) thresholds!
+        // Frame 0 (`is_pure_black_frame`) still returns above with 0 shaders / 0 draw calls (#43).
+        if f.screen == Screen::Home
+            && !in_rev_now
+            && (self.mist.is_uninit()
+                || self.composite.is_uninit()
+                || self.ribbon_prog.is_uninit()
+                || self.mercury.is_uninit()
+                || self.msdf_prog.is_uninit())
+        {
+            let _ = self.ensure_fbo_mist();
+            let _ = self.ensure_mist();
+            let _ = self.ensure_composite();
+            let _ = self.ensure_ribbon();
+            let _ = self.ensure_mercury();
+            let _ = self.ensure_tex_msdf();
+            let _ = self.ensure_msdf();
         }
 
         // ------------------------------------------------------------------

@@ -123,8 +123,9 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     }
 
     /// Handle Mazda rotary volume knob delta (`RotaryId::Volume`) via `AudioDspRouter` (#9).
-    /// Enforces `Call > Voice > Nav > Music` opportunistic latch, minimum prompt floor `4`,
-    /// and Music-only unmute on volume up, syncing live state to Kodo's volume overlay.
+    /// Enforces `Call > Voice > Nav > Music` opportunistic latch, Drive #10 continuous slider
+    /// stream lock while the Volume HUD is visible (`vol_phase != Hidden`), minimum prompt floor
+    /// `4`, and Music-only unmute on volume up, syncing live state to Kodo's volume overlay.
     pub fn on_volume_delta(
         &mut self,
         delta: i8,
@@ -136,20 +137,51 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             return;
         }
         let _ = self.backlight.trigger_wake(WakeTrigger::AudioControl, now_ms);
-        if let Err(e) = self.audio.adjust_volume(delta as i32, now_ms) {
-            gl_warn!("GREENLIGHT_AUDIO_VOL_WARN: {e}");
+        if let Some(locked_kodo) = engine.latched_vol_stream() {
+            let locked_hal = kodo_stream_to_hal(locked_kodo);
+            let cur = self.audio.stream_volume(locked_hal) as i32;
+            let next = cur.saturating_add(delta as i32).clamp(0, VOLUME_MAX as i32) as u8;
+            if let Err(e) = self.audio.set_stream_volume(locked_hal, next, now_ms) {
+                gl_warn!("GREENLIGHT_AUDIO_VOL_WARN: {e}");
+            }
+            if locked_hal == HalAudioStream::Navigation {
+                self.push_nav_gain_to_carplay();
+            }
+            let st = self.audio.state(now_ms);
+            engine.handle_input(
+                KodoInput::ActiveAudioStreamChanged(super::hal_stream_to_kodo(st.active_stream)),
+                now_s,
+            );
+            let raw_level = self.audio.stream_volume(locked_hal);
+            let kodo_level = mazda_vol_to_kodo(raw_level, locked_hal.is_prompt_or_call());
+            let reported_muted = locked_hal.allows_user_mute() && st.music_muted;
+            engine.handle_input(
+                KodoInput::AudioVolumeSync {
+                    stream: locked_kodo,
+                    level: kodo_level,
+                    muted: reported_muted,
+                    show_overlay: true,
+                },
+                now_s,
+            );
+        } else {
+            if let Err(e) = self.audio.adjust_volume(delta as i32, now_ms) {
+                gl_warn!("GREENLIGHT_AUDIO_VOL_WARN: {e}");
+            }
+            if self.audio.state(now_ms).latched_stream == HalAudioStream::Navigation {
+                self.push_nav_gain_to_carplay();
+            }
+            self.sync_audio_to_kodo(now_ms, true, engine, now_s);
         }
-        if self.audio.state(now_ms).latched_stream == HalAudioStream::Navigation {
-            self.push_nav_gain_to_carplay();
-        }
-        self.sync_audio_to_kodo(now_ms, true, engine, now_s);
         self.persist_audio_volumes_debounced(now_ms);
     }
 
     /// Handle physical Mute button (`CarKey::Mute`) via `AudioDspRouter` (Music-only Mute!).
     ///
-    /// Stock Mazda rule: Mute ALWAYS toggles Music ONLY and shows Music muted/unmuted honestly
-    /// on the HUD without clobbering any active `Navigation` / `Telephony` volume latch!
+    /// Drive #10 continuous latch + Stock Mazda rule: Mute ALWAYS toggles Music ONLY. When the
+    /// Volume HUD is already open and latched on `Nav`/`Phone`, Kodo keeps the slider locked on
+    /// `Nav`/`Phone` continuously while reflecting `music_muted` cleanly; when hidden, it opens
+    /// the Music mute HUD without clobbering any active `Navigation`/`Telephony` volume latch!
     pub fn on_mute_toggle(
         &mut self,
         now_ms: u64,
@@ -236,15 +268,16 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         let in_boot_settle =
             now_ms.saturating_sub(first_ms) < super::EXTERNAL_AMP_BOOT_SETTLE_MS;
         let snap = (stream, level, max, muted);
-        let is_cross_stream_media_mute = !in_boot_settle
+        let is_media_mute_toggle = !in_boot_settle
             && stream == HalAudioStream::Media
-            && self.last_external_hal_stream.is_some()
-            && self.last_external_hal_stream != Some(HalAudioStream::Media)
             && self
                 .last_external_media_muted
                 .is_some_and(|prev_muted| prev_muted != muted);
+        let is_cross_stream_media_mute = is_media_mute_toggle
+            && self.last_external_hal_stream.is_some()
+            && self.last_external_hal_stream != Some(HalAudioStream::Media);
 
-        if !is_cross_stream_media_mute && self.last_external_amp_vol == Some(snap) {
+        if !is_media_mute_toggle && self.last_external_amp_vol == Some(snap) {
             return;
         }
 
@@ -270,7 +303,31 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             .min(u32::from(VOLUME_MAX)) as u8
         };
         let kodo_level = mazda_vol_to_kodo(mazda_step, false);
-        let show_overlay = !in_boot_settle && (!stream_changed || is_cross_stream_media_mute);
+
+        // Drive #10 continuous slider latch:
+        // - While Kodo's Volume HUD is open and latched on a stream (`engine.latched_vol_stream()`),
+        //   non-mute 0x019b packets for a DIFFERENT stream (e.g. Media echo when a Nav/Siri prompt
+        //   ends before the slider dismisses) sync ONLY Kodo's hidden background cache (`show=false`)
+        //   and NEVER mutate the open slider!
+        // - Explicit Music mute toggles (`0x01aa`) always forward `show=true` so Kodo toggles
+        //   `music_muted` immediately (keeping any open Nav/Phone slider continuously locked and
+        //   resetting its hold timer, or opening the Music mute HUD when Hidden!).
+        // - Same-stream updates matching the open latched stream continue adjusting seamlessly.
+        let locked_kodo_stream = engine.latched_vol_stream();
+        let matches_locked_stream = locked_kodo_stream == Some(kodo_stream);
+        let locked_by_other_stream =
+            locked_kodo_stream.is_some_and(|locked| locked != kodo_stream);
+        let show_overlay = if in_boot_settle {
+            false
+        } else if is_media_mute_toggle {
+            true
+        } else if locked_by_other_stream {
+            false
+        } else if matches_locked_stream {
+            true
+        } else {
+            !stream_changed
+        };
         if show_overlay {
             let _ = self.backlight.trigger_wake(WakeTrigger::AudioControl, now_ms);
         }
@@ -643,11 +700,17 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 self.persist_audio_volumes_debounced(now_ms);
             }
             KodoAction::SetNightTrim(trim) => {
-                let night_level = (1200 + (trim as i32) * 350).clamp(350, 2600) as u16;
+                // Stock Mazda Connect 74.00.324A `svcjciblmsettings.so` / `lvds_service`
+                // Night brightness curve (0..=10000 LVDS UART1 scale; trim 0 = Stock NP0 = 150;
+                // Kodo UI -2..=+2 => 50, 90, 150, 250, 390; full clamped -5..=+5 table).
+                const STOCK_NIGHT_TABLE: [u16; 11] =
+                    [10, 20, 30, 50, 90, 150, 250, 390, 620, 940, 1500];
+                const STOCK_NIGHT_NP0: u16 = 150;
+                let night_level = STOCK_NIGHT_TABLE[(trim.clamp(-5, 5) + 5) as usize];
                 let _ = self.backlight.set_night_brightness(night_level, now_ms);
-                let trim_offset = (i16::from(trim) * 350).clamp(-1000, 1000);
+                let trim_offset = (night_level as i16) - (STOCK_NIGHT_NP0 as i16);
                 self.persist_settings_debounced(move |s| {
-                    s.display.night_brightness = 1200;
+                    s.display.night_brightness = STOCK_NIGHT_NP0;
                     s.display.night_trim_offset = trim_offset;
                 });
             }

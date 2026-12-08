@@ -6,7 +6,7 @@ use super::data::{compute_map_scale_bar, HOME_ITEMS};
 use super::glyph::morph_glyph_into;
 use super::pose::ComputedPoses;
 use super::{
-    ease_out_cubic, ease_out_quart, reverse_fade_ease_out, AudioStream, KodoEngine,
+    ease_out_cubic, ease_out_quart, reverse_fade_ease_out, KodoEngine,
     LifecycleOpState, MapFrameState, MapOrientation, ReverseExitPhase, Screen, CARPLAY_UNBLUR_SECS,
     HOME_TO_CARPLAY_EXHALE_SECS, MAP_ZOOM_MAX, MAP_ZOOM_MIN, REVERSE_EXIT_BLUR_SECS,
     REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS,
@@ -236,18 +236,18 @@ impl KodoEngine {
             .unwrap_or(0.0);
 
         let cur_vol_stream = self.current_vol_hud_stream();
-        let is_muted = cur_vol_stream == AudioStream::Music
-            && (self.music_muted || self.vol_music == 0);
+        let is_muted = self.current_vol_hud_muted(cur_vol_stream);
         self.frame.vol_phase = self.vol_phase;
         self.frame.vol_anim_t = self.vol_anim_t;
         self.frame.vol_alpha = self.effective_vol_alpha();
-        self.frame.vol_remembered_norm = self.current_vol_remembered_norm(cur_vol_stream);
+        self.frame.vol_remembered_norm = self.current_vol_hud_remembered_norm(cur_vol_stream);
         self.frame.vol_stream = cur_vol_stream;
         self.frame.vol_muted = is_muted;
+        self.frame.music_muted = self.music_muted;
         self.frame.vol_level = if is_muted {
             0
         } else {
-            self.stream_volume(cur_vol_stream)
+            self.current_vol_hud_level(cur_vol_stream)
         };
         self.frame.vol_impulse = self.vol_impulse;
         self.frame.active_call_secs = if self.live_mode {

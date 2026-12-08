@@ -1156,6 +1156,10 @@ pub struct KodoFrameState {
     pub vol_stream: AudioStream,
     pub vol_level: u8,
     pub vol_muted: bool,
+    /// Authoritative Music-stream mute state (always honest even while the Volume HUD is latched
+    /// on `Nav` or `Phone`, allowing Kodo to display a subtle Music-muted badge under the Nav/Phone
+    /// icon without ever switching the slider away from the latched stream!).
+    pub music_muted: bool,
     pub vol_impulse: f32,
     pub active_call_secs: Option<u32>,
 
@@ -1296,6 +1300,7 @@ impl Default for KodoFrameState {
             vol_stream: AudioStream::Music,
             vol_level: 24,
             vol_muted: false,
+            music_muted: false,
             vol_impulse: 0.0,
             active_call_secs: None,
             map: MapFrameState::default(),

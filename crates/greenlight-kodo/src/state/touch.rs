@@ -930,6 +930,11 @@ impl KodoEngine {
         }
         let target_norm = self.current_vol_remembered_norm(s);
         let now_muted = s == AudioStream::Music && (self.music_muted || self.vol_music == 0);
+        self.vol_hud_display = Some(super::VolHudDisplaySnapshot {
+            level: if now_muted { 0 } else { v },
+            remembered_norm: target_norm,
+            muted: now_muted,
+        });
         if was_hidden || stream_changed {
             self.springs.vol_norm.snap(prev_norm);
             self.springs.vol_mute_s.snap(if prev_stream_muted { 1.0 } else { 0.0 });

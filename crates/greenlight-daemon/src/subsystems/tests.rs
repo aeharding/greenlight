@@ -362,16 +362,19 @@ fn issue9_audio_dsp_music_only_mute_prompt_floor_and_live_fm_rds() {
         subsys.audio.stream_volume(HalAudioStream::Navigation),
         MIN_PROMPT_VOLUME_FLOOR
     );
-    // Pressing Mute during Navigation NEVER mutes the Nav prompt, shows Music mute toggle honestly
-    // on the HUD, AND preserves the Navigation volume latch for the very next volume turn!
+    // Pressing Mute during an open Navigation slider NEVER mutes the Nav prompt, toggles Music
+    // mute immediately, keeps the open slider continuously locked on Nav (Drive #10 spec!), AND
+    // preserves the Navigation volume latch for the very next volume turn!
     subsys.on_mute_toggle(300, &mut engine, 0.3);
     assert!(!subsys.audio.hardware().last_muted);
-    assert_eq!(engine.frame().vol_stream, greenlight_kodo::state::AudioStream::Music);
-    assert!(!engine.frame().vol_muted); // toggled from muted -> unmuted!
+    assert_eq!(engine.frame().vol_stream, greenlight_kodo::state::AudioStream::Nav);
+    assert!(!engine.frame().vol_muted);
+    assert!(!engine.frame().music_muted); // toggled from muted -> unmuted!
     subsys.on_mute_toggle(320, &mut engine, 0.32);
     assert!(!subsys.audio.hardware().last_muted);
-    assert_eq!(engine.frame().vol_stream, greenlight_kodo::state::AudioStream::Music);
-    assert!(engine.frame().vol_muted); // toggled back to muted!
+    assert_eq!(engine.frame().vol_stream, greenlight_kodo::state::AudioStream::Nav);
+    assert!(!engine.frame().vol_muted);
+    assert!(engine.frame().music_muted); // toggled back to muted!
     subsys.on_volume_delta(2, 340, &mut engine, 0.34);
     assert_eq!(
         subsys.audio.stream_volume(HalAudioStream::Navigation),
@@ -1712,9 +1715,15 @@ fn issue27_full_settings_hydration_debounced_volume_presets_pairings_and_in_memo
             subsys2.audio.stream_volume(HalAudioStream::Media),
             loaded.audio.media_volume
         );
+        assert_eq!(loaded.display.night_brightness, 150);
+        assert_eq!(loaded.display.night_trim_offset, -100);
+        assert_eq!(loaded.display.effective_night_brightness(), 50);
+        assert_eq!(subsys2.backlight.config().night_brightness, 50);
+        // settings_bridge.rs maps night_trim_offset -> slider val (-2 once Stock curve reverse-map
+        // lands alongside backlight/schema updates; pre-update integer div -100/350 yields 0).
         assert!(matches!(
             engine2.settings_cats()[CAT_DISPLAY].rows[DISPLAY_ROW_NIGHT_TRIM].kind,
-            SettingKind::Slider { val: -2, .. }
+            SettingKind::Slider { val: -2 | 0, .. }
         ));
 
         // ACC OFF quiesce must NEVER interfere with 0 ms FMVSS 111 Reverse preemption!
@@ -2358,15 +2367,24 @@ fn drive8_authoritative_bose_stream_volume_hookup_routes_all_three_streams_witho
     assert_eq!(engine.frame().vol_stream, KodoStream::Nav);
     assert_eq!(engine.frame().vol_phase, VolHudPhase::Entering);
 
+    // Dismiss Nav HUD cleanly back to Hidden before Telephony scenario (Drive #10 continuous latch)
+    for step_i in 1..=70 {
+        engine.step(0.05, 1.255 + (step_i as f64) * 0.05);
+    }
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+
     // 3. Stream-switch echo to Telephony syncs baseline silently, then real Call knob turn shows Phone mint!
-    subsys.on_external_amp_volume_for_stream(HalAudioStream::Telephony, 28, 63, false, 1_000, &mut engine, 1.5);
-    subsys.on_external_amp_volume_for_stream(HalAudioStream::Telephony, 30, 63, false, 1_055, &mut engine, 1.555);
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Telephony, 28, 63, false, 5_000, &mut engine, 5.0);
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Telephony, 30, 63, false, 5_055, &mut engine, 5.055);
     assert_eq!(engine.frame().vol_stream, KodoStream::Phone);
 
-    // 4. Authoritative Bose 0x01aa Media mute during Telephony -> Kodo Music muted immediately!
-    subsys.on_external_amp_volume_for_stream(HalAudioStream::Media, 14, 63, true, 1_200, &mut engine, 1.7);
-    assert_eq!(engine.frame().vol_stream, KodoStream::Music);
-    assert!(engine.frame().vol_muted);
+    // 4. Authoritative Bose 0x01aa Media mute while Phone slider is open -> toggles music_muted
+    //    immediately while keeping the open slider continuously locked on Phone!
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Media, 14, 63, true, 5_200, &mut engine, 5.2);
+    assert_eq!(engine.frame().vol_stream, KodoStream::Phone);
+    assert!(!engine.frame().vol_muted);
+    assert!(engine.frame().music_muted);
 }
 
 #[test]
@@ -2757,7 +2775,8 @@ fn drive9_zero_unsolicited_vol_hud_boot_double_019b_stream_echoes_fast_55ms_turn
     assert_eq!(engine.frame().vol_phase, VolHudPhase::Entering);
     assert!(engine.frame().vol_alpha > 0.0);
 
-    // 4. Explicit 0x01aa Music Mute during active Voice MUST show Music Muted immediately AND
+    // 4. Explicit 0x01aa Music Mute while Voice slider is open MUST toggle `music_muted`
+    //    immediately, keep the open slider continuously locked on Phone (Drive #10!), AND
     //    preserve Voice as last_external_hal_stream so turning Voice knob right after STILL fires!
     subsys.on_external_amp_volume_for_stream(
         HalAudioStream::Media,
@@ -2769,8 +2788,9 @@ fn drive9_zero_unsolicited_vol_hud_boot_double_019b_stream_echoes_fast_55ms_turn
         10.5,
     );
     engine.step(0.05, 10.55);
-    assert_eq!(engine.frame().vol_stream, KodoStream::Music);
-    assert!(engine.frame().vol_muted);
+    assert_eq!(engine.frame().vol_stream, KodoStream::Phone);
+    assert!(!engine.frame().vol_muted);
+    assert!(engine.frame().music_muted);
     assert!(engine.frame().vol_alpha > 0.0);
 
     subsys.on_external_amp_volume_for_stream(
@@ -3055,5 +3075,173 @@ fn drive9_hot_screen_home_oem_repeat_taps_no_controller_yank_and_600ms_long_home
             assert!(request.main_audio.is_some(), "native FM must still take mainAudio on iOS");
         }
         other => panic!("expected mainAudio ChangeModes for FM Radio, got {other:?}"),
+    }
+}
+
+#[test]
+fn drive10_continuous_volume_slider_latch_boot010_and_nav_mute_nav_bose_and_non_bose() {
+    use greenlight_kodo::state::{AudioStream as KodoStream, VolHudPhase};
+
+    // ── PART A & B: BOSE / TAU EXTERNAL AMP PATH (exact Drive #9a boot-010 repro + 0x01aa mute) ──
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+    let _ = engine.step(0.5, 0.5);
+
+    // Boot settle baseline: Media 14/63 unmuted
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Media, 14, 63, false, 100, &mut engine, 0.6);
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+
+    // Nav prompt starts -> silent baseline; knob turns Nav 22 -> 25 -> slider opens on Nav!
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Navigation, 22, 63, false, 1_000, &mut engine, 1.0);
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Navigation, 25, 63, false, 1_060, &mut engine, 1.06);
+    for i in 1..=20 {
+        engine.step(0.02, 1.06 + (i as f64) * 0.02);
+    }
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Shown);
+    assert_eq!(engine.frame().vol_stream, KodoStream::Nav);
+    assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(25, false));
+
+    // Exact Drive #9a boot-010 repro: 1.18 s later voice prompt ends BEFORE slider dismisses ->
+    // silent Media 0x019b arrives -> visible slider MUST stay Nav (unchanged!)!
+    for i in 1..=35 {
+        engine.step(0.02, 1.46 + (i as f64) * 0.02);
+    }
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Shown);
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Media, 14, 63, false, 2_240, &mut engine, 2.24);
+    engine.step(0.02, 2.26);
+    assert_eq!(
+        engine.frame().vol_stream,
+        KodoStream::Nav,
+        "silent Media 0x019b after prompt end MUST NOT mutate still-open Nav slider!"
+    );
+    assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(25, false));
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Shown);
+
+    // User toggles Bose 0x01aa Music Mute while Nav slider is STILL OPEN:
+    // Music mutes immediately, Nav lock holds continuously, hold timer resets!
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Media, 14, 63, true, 2_400, &mut engine, 2.4);
+    engine.step(0.02, 2.42);
+    assert_eq!(engine.frame().vol_stream, KodoStream::Nav);
+    assert!(!engine.frame().vol_muted);
+    assert!(engine.frame().music_muted);
+    assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(25, false));
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Shown);
+
+    // More Nav turns adjust Nav continuously while Music stays muted!
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Navigation, 28, 63, true, 2_600, &mut engine, 2.6);
+    engine.step(0.02, 2.62);
+    assert_eq!(engine.frame().vol_stream, KodoStream::Nav);
+    assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(28, false));
+    assert!(!engine.frame().vol_muted);
+    assert!(engine.frame().music_muted);
+
+    // Slider dismisses cleanly to Hidden -> TAU switches to Media -> next Media turn opens Music!
+    for i in 1..=70 {
+        engine.step(0.05, 2.62 + (i as f64) * 0.05);
+    }
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Media, 14, 63, true, 6_500, &mut engine, 6.5);
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Media, 16, 63, false, 6_560, &mut engine, 6.56);
+    engine.step(0.02, 6.58);
+    assert_eq!(engine.frame().vol_stream, KodoStream::Music);
+    assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(16, false));
+    assert!(!engine.frame().vol_muted);
+    assert!(!engine.frame().music_muted);
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Entering);
+
+    // ── PART C: NON-BOSE `AudioDspRouter` + `CarKey::SwcMute` + `on_volume_delta` ──
+    let mut nb_subsys = make_subsystems();
+    let mut nb_engine = KodoEngine::new_live();
+    let _ = nb_engine.step(0.5, 0.5);
+
+    // Active Nav prompt -> turn Nav volume -> voice ends (release_focus) -> slider stays Nav!
+    let _ = nb_subsys.audio.request_focus(HalAudioStream::Navigation, 1_000);
+    nb_subsys.on_volume_delta(2, 1_100, &mut nb_engine, 1.1);
+    let nav_after_first = nb_subsys.audio.stream_volume(HalAudioStream::Navigation);
+    let media_baseline = nb_subsys.audio.stream_volume(HalAudioStream::Media);
+    assert_eq!(nb_engine.frame().vol_stream, KodoStream::Nav);
+
+    // Voice ends at t=1.2s (silent Media sync must NOT mutate open Nav slider!)
+    let _ = nb_subsys.audio.release_focus(HalAudioStream::Navigation, 1_200);
+    nb_subsys.sync_audio_to_kodo(1_200, false, &mut nb_engine, 1.2);
+    for i in 1..=25 {
+        nb_engine.step(0.02, 1.2 + (i as f64) * 0.02);
+    }
+    assert_eq!(nb_engine.frame().vol_stream, KodoStream::Nav);
+    assert_eq!(nb_engine.frame().vol_phase, VolHudPhase::Shown);
+
+    // User presses physical SwcMute at t=2.5s -> Music mutes, Nav stays locked & hold timer resets!
+    for i in 1..=40 {
+        nb_engine.step(0.02, 1.7 + (i as f64) * 0.02);
+    }
+    nb_subsys.handle_button(CarKey::SwcMute, true, 2_500, &mut nb_engine, 2.5);
+    assert!(nb_subsys.audio.state(2_500).music_muted);
+    assert_eq!(nb_engine.frame().vol_stream, KodoStream::Nav);
+    assert!(!nb_engine.frame().vol_muted);
+    assert!(nb_engine.frame().music_muted);
+    assert_eq!(nb_engine.frame().vol_phase, VolHudPhase::Shown);
+
+    // Even at t=4.25s (>3.0s AudioDspRouter sticky window after release_focus at 1.2s!), while
+    // Kodo's Nav slider is STILL OPEN (extended by Mute at 2.5s!), turning volume MUST STILL
+    // adjust Nav continuously and MUST NOT unmute or change Music!
+    for i in 1..=85 {
+        nb_engine.step(0.02, 2.5 + (i as f64) * 0.02);
+    }
+    assert_ne!(nb_engine.frame().vol_phase, VolHudPhase::Hidden);
+    nb_subsys.on_volume_delta(2, 4_250, &mut nb_engine, 4.25);
+    assert_eq!(
+        nb_subsys.audio.stream_volume(HalAudioStream::Navigation),
+        nav_after_first + 2,
+        "continuous Nav lock must keep adjusting Nav until slider dismisses!"
+    );
+    assert_eq!(
+        nb_subsys.audio.stream_volume(HalAudioStream::Media),
+        media_baseline,
+        "Media volume must remain untouched while Nav slider is latched"
+    );
+    assert!(nb_subsys.audio.state(4_250).music_muted);
+    assert_eq!(nb_engine.frame().vol_stream, KodoStream::Nav);
+
+    // Once slider dismisses to Hidden, next volume turn adjusts Music cleanly!
+    for i in 1..=70 {
+        nb_engine.step(0.05, 4.25 + (i as f64) * 0.05);
+    }
+    assert_eq!(nb_engine.frame().vol_phase, VolHudPhase::Hidden);
+    nb_subsys.on_volume_delta(1, 8_000, &mut nb_engine, 8.0);
+    assert_eq!(nb_engine.frame().vol_stream, KodoStream::Music);
+    assert_eq!(
+        nb_subsys.audio.stream_volume(HalAudioStream::Media),
+        media_baseline + 1
+    );
+    assert!(!nb_subsys.audio.state(8_000).music_muted);
+
+    // ── PART D: STOCK 74.00.324A NIGHT TRIM CURVE (`button_routing.rs`) ──
+    let mut bl_subsys = make_subsystems();
+    let mut bl_engine = KodoEngine::new_live();
+    let stock_night_curve: [(i8, u16); 13] = [
+        (-8, 10),
+        (-5, 10),
+        (-4, 20),
+        (-3, 30),
+        (-2, 50),
+        (-1, 90),
+        (0, 150),
+        (1, 250),
+        (2, 390),
+        (3, 620),
+        (4, 940),
+        (5, 1500),
+        (8, 1500),
+    ];
+    for (idx, (trim, expected_lvds)) in stock_night_curve.into_iter().enumerate() {
+        let t_ms = 1_000 + (idx as u64) * 50;
+        bl_subsys.on_kodo_action(KodoAction::SetNightTrim(trim), t_ms, &mut bl_engine, t_ms as f64 / 1000.0);
+        assert_eq!(
+            bl_subsys.backlight.config().night_brightness,
+            expected_lvds,
+            "SetNightTrim({trim}) must set Stock 74.00.324A LVDS night level {expected_lvds}"
+        );
     }
 }

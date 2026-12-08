@@ -2085,6 +2085,7 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
     for _ in 0..40 {
         now += dt as f64;
         engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
     }
     while renderer.warm_next_deferred() {}
     assert!(renderer.is_all_warmed());
@@ -2752,4 +2753,146 @@ fn drive8_volume_v2_macro_crescent_geometry_taper_and_zero_dashes() {
         "56px floating icon must be noticeably larger than legacy 40px icon (h={:.1})",
         iy_max - iy_min
     );
+}
+
+#[test]
+fn drive10_cold_boot_reveal_gates_warm_next_deferred_and_nav_music_muted_badge() {
+    use crate::renderer::geometry::{concept7_motion, RibbonBatcher};
+    use crate::state::{AudioStream, KodoFrameState, KodoInput, Screen, VolHudPhase};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let mut engine = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // 1. Cold-boot Frame 0 (pure #000000): 0 shaders compiled, warm_next_deferred() strictly blocked!
+    engine.arm_cold_boot_reveal();
+    assert!(is_pure_black_frame(engine.frame()));
+    renderer.render_frame(&engine, 0);
+    assert_eq!(renderer.last_stats().draw_calls, 0);
+    assert_eq!(renderer.compiled_shader_count(), 0);
+    assert!(
+        !renderer.warm_next_deferred(),
+        "warm_next_deferred() MUST NOT run on cold-boot Frame 0 (wake == 0)"
+    );
+    assert_eq!(renderer.compiled_shader_count(), 0);
+
+    // 2. Begin cold-boot reveal (`wake` ramps 0.0 -> 1.0):
+    //    - Frame 1 compiles core Home shaders + MSDF atlas while screen is still obsidian black
+    //      so `msdf_prog` never stalls mid-reveal when `wake` crosses 0.42!
+    //    - Across EVERY single frame where `wake < 0.999` (including 0.96..0.999!), calling
+    //      `warm_next_deferred()` MUST return `false` and compile ZERO additional shaders!
+    engine.begin_cold_boot_reveal();
+    now += dt as f64;
+    engine.step(dt, now);
+    assert!(engine.frame().wake > 0.001 && engine.frame().wake < 0.25);
+    renderer.render_frame(&engine, 0);
+    let core_shader_count = renderer.compiled_shader_count();
+    assert!(
+        core_shader_count >= 5,
+        "Frame 1 must compile all core Home shaders including msdf_prog before wake crosses 0.42 (got {core_shader_count})"
+    );
+    assert!(!renderer.warm_next_deferred());
+
+    let mut saw_high_wake_ramp = false;
+    for _ in 0..80 {
+        now += dt as f64;
+        engine.step(dt, now);
+        let w = engine.frame().wake;
+        renderer.render_frame(&engine, 0);
+        if w < 0.999 {
+            if w >= 0.96 {
+                saw_high_wake_ramp = true;
+            }
+            assert!(
+                !renderer.warm_next_deferred(),
+                "warm_next_deferred() MUST NOT execute while wake is still ramping (wake={w:.4})"
+            );
+            assert_eq!(
+                renderer.compiled_shader_count(),
+                core_shader_count,
+                "zero deferred shaders may compile during wake reveal (wake={w:.4})"
+            );
+        } else {
+            break;
+        }
+    }
+    assert!(
+        saw_high_wake_ramp,
+        "test must exercise the 0.96..0.999 tail of the wake reveal ramp"
+    );
+    assert!(engine.frame().wake >= 0.999);
+
+    // 3. Post-reveal settle window (12 calm settled frames): deferred warming stays gated for the
+    //    remaining 11 frames after the first >= 0.999 frame, then activates cleanly!
+    for settle_i in 0..11 {
+        assert!(
+            !renderer.warm_next_deferred(),
+            "warm_next_deferred() must wait through post-reveal settle frame {settle_i}"
+        );
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    assert!(
+        renderer.warm_next_deferred(),
+        "warm_next_deferred() must run cleanly once Home is fully revealed and settled"
+    );
+
+    // 4. Opening Volume HUD or starting a screen transition immediately pauses deferred warming
+    engine.handle_input(KodoInput::VolumeDelta(1), now);
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    assert!(
+        !renderer.warm_next_deferred(),
+        "warm_next_deferred() must pause while Volume HUD is active"
+    );
+
+    // Dismiss Volume HUD -> deferred warming resumes and reaches 100% warmed cleanly
+    for _ in 0..160 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+    renderer.render_frame(&engine, 0);
+    while renderer.warm_next_deferred() {}
+    assert!(renderer.is_all_warmed());
+
+    // 5. Nav Volume HUD with `music_muted == true` renders the subtle muted-speaker micro-badge
+    //    beneath the 56px Nav arrow (still clear of the crescent arc and within GC2000 125k px budget!)
+    let m = concept7_motion(VolHudPhase::Shown, 1.0, 1.0);
+    let mut nav_f = KodoFrameState {
+        screen: Screen::Home,
+        vol_phase: VolHudPhase::Shown,
+        vol_anim_t: 1.0,
+        vol_alpha: 1.0,
+        vol_stream: AudioStream::Nav,
+        vol_norm: 0.65,
+        vol_remembered_norm: 0.65,
+        vol_muted: false,
+        music_muted: false,
+        ..KodoFrameState::default()
+    };
+    let mut nav_unmuted = RibbonBatcher::new(8_192);
+    nav_unmuted.push_volume_stream_icon(&nav_f, &m);
+    let unmuted_count = nav_unmuted.vertices().len();
+
+    nav_f.music_muted = true;
+    let mut nav_muted_music = RibbonBatcher::new(8_192);
+    nav_muted_music.push_volume_stream_icon(&nav_f, &m);
+    let muted_verts = nav_muted_music.vertices();
+    assert!(
+        muted_verts.len() > unmuted_count,
+        "Nav HUD with music_muted=true must emit secondary muted-speaker badge"
+    );
+    let max_x = muted_verts.iter().map(|v| v.x).fold(f32::NEG_INFINITY, f32::max);
+    let max_y = muted_verts.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
+    assert!(max_x < 720.0, "Nav + Music-muted badge must stay clear of crescent (max_x={max_x:.1})");
+    assert!(max_y > 285.0 && max_y < 310.0, "Music-muted badge must sit cleanly below Nav arrow (max_y={max_y:.1})");
 }
