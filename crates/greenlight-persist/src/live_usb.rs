@@ -1225,6 +1225,18 @@ impl LiveUsbStore {
         &self,
         platform: &mut dyn StoragePlatform,
     ) -> Result<LiveUsbLoadedState, LiveUsbError> {
+        self.load_state_and_shaders_ro(platform, None)
+            .map(|(state, _)| state)
+    }
+
+    /// Read settings, pairings, Wi-Fi PSK, timezone, and last BT MAC — and optionally restore
+    /// `<usb>/greenlight-data/mesa-shader-cache.glm1` — in ONE single strictly-RO burst (`<20 ms`,
+    /// zero RW mount, zero extra mount cycles on steady-state paired Drive #2+ when `vault_complete=1`).
+    pub fn load_state_and_shaders_ro(
+        &self,
+        platform: &mut dyn StoragePlatform,
+        shader_cache: Option<(&Path, &str)>,
+    ) -> Result<(LiveUsbLoadedState, ShaderCacheOutcome), LiveUsbError> {
         self.with_mounted(platform, false, DEFAULT_USB_LOCK_TIMEOUT, |root, root_dev| {
             let has_vault_cache = root.join(LIVE_USB_VAULT_CACHE_FILENAME).is_file()
                 && !fs::symlink_metadata(root.join(LIVE_USB_VAULT_CACHE_FILENAME))
@@ -1261,18 +1273,21 @@ impl LiveUsbStore {
                 }
                 let mut pairings = CarPlayPairingRegistry::default();
                 pairings.wifi_wpa2_passphrase = wifi_psk.clone();
-                return Ok(LiveUsbLoadedState {
-                    settings: UserSettings::default(),
-                    settings_gen: 0,
-                    settings_status: LoadStatus::FreshDefaults,
-                    pairings,
-                    pairings_gen: 0,
-                    pairings_status: LoadStatus::FreshDefaults,
-                    wifi_psk,
-                    timezone,
-                    last_bt_mac,
-                    has_vault_cache,
-                });
+                return Ok((
+                    LiveUsbLoadedState {
+                        settings: UserSettings::default(),
+                        settings_gen: 0,
+                        settings_status: LoadStatus::FreshDefaults,
+                        pairings,
+                        pairings_gen: 0,
+                        pairings_status: LoadStatus::FreshDefaults,
+                        wifi_psk,
+                        timezone,
+                        last_bt_mac,
+                        has_vault_cache,
+                    },
+                    ShaderCacheOutcome::Empty,
+                ));
             }
 
             let (mut settings, settings_gen, settings_status) =
@@ -1385,18 +1400,27 @@ impl LiveUsbStore {
                 most_recent_bt_mac(&pairings).or(plain_mac)
             };
 
-            Ok(LiveUsbLoadedState {
-                settings,
-                settings_gen,
-                settings_status,
-                pairings,
-                pairings_gen,
-                pairings_status,
-                wifi_psk,
-                timezone,
-                last_bt_mac,
-                has_vault_cache,
-            })
+            let shader_outcome = if let Some((shader_dir, mesa_build_id)) = shader_cache {
+                restore_live_usb_shader_cache(&data_dir, shader_dir, mesa_build_id)
+            } else {
+                ShaderCacheOutcome::Empty
+            };
+
+            Ok((
+                LiveUsbLoadedState {
+                    settings,
+                    settings_gen,
+                    settings_status,
+                    pairings,
+                    pairings_gen,
+                    pairings_status,
+                    wifi_psk,
+                    timezone,
+                    last_bt_mac,
+                    has_vault_cache,
+                },
+                shader_outcome,
+            ))
         })
     }
 

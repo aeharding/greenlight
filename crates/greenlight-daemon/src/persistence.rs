@@ -1770,15 +1770,21 @@ impl PersistRuntime {
         };
 
         let mut plat = (self.platform_factory)();
-        match store.load_state_ro(plat.as_mut()) {
-            Ok(loaded) => {
+        let shader_req = self
+            .cfg
+            .shader_cache_dir
+            .as_deref()
+            .map(|dir| (dir, self.cfg.mesa_build_id.as_str()));
+        match store.load_state_and_shaders_ro(plat.as_mut(), shader_req) {
+            Ok((loaded, shader_outcome)) => {
                 gl_log!(
-                    "GREENLIGHT_PERSIST_LIVE_USB_ATTACHED: target={} settings_gen={} pairings_gen={} controllers={} vault_cache={}",
+                    "GREENLIGHT_PERSIST_LIVE_USB_ATTACHED: target={} settings_gen={} pairings_gen={} controllers={} vault_cache={} shaders={:?}",
                     store.target().display(),
                     loaded.settings_gen,
                     loaded.pairings_gen,
                     loaded.pairings.controllers.len(),
-                    loaded.has_vault_cache
+                    loaded.has_vault_cache,
+                    shader_outcome
                 );
                 Some((store, loaded))
             }
@@ -2139,8 +2145,16 @@ impl PersistRuntime {
                         break WorkerAction::SyncVaults;
                     }
                     // 8b. Mesa 24.0.9 warm shader cache flush to mmcblk0boot1 GLM1 tail
-                    //     (Live-USB coalesces & retries shader cache in 3b above!)
-                    if g.shader_sync_pending && !live_usb_fallback {
+                    //     (Live-USB coalesces & retries shader cache in 3b above; also preserve
+                    //     early shader_sync_pending while ProbeLateMount is still awaiting
+                    //     `/run/greenlight/live-usb-dev` so early requests are never dropped!)
+                    let live_usb_probe_pending = self.cfg.enable_late_mount_probe
+                        && !sd_persistent
+                        && boot1_store.is_none()
+                        && live_usb_store.is_none()
+                        && self.cfg.live_usb_dev_file.is_some()
+                        && late_mount_attempts < LATE_MOUNT_MAX_ATTEMPTS;
+                    if g.shader_sync_pending && !live_usb_fallback && !live_usb_probe_pending {
                         g.shader_sync_pending = false;
                         if boot1_store.is_some() && self.cfg.shader_cache_dir.is_some() {
                             break WorkerAction::SyncShaderCache;
@@ -4856,5 +4870,148 @@ mod tests {
             size_before_quiesce,
             "ACC-OFF quiesce must never rewrite shader cache during 0.41 s power-cut window"
         );
+        drop(rt);
+
+        // 4. Steady-state Drive #2+ (`vault_complete=1`): `/init` runs `status --live-usb` and
+        //    SKIPS `restore --live-usb`, so `PersistRuntime::try_open_live_usb()` MUST restore
+        //    `mesa-shader-cache.glm1` directly inside its single RO attach mount!
+        let drive2_shader_dir = dir.path().join("mesa-cache-drive2-auto");
+        let mut cfg_drive2 = PersistRuntimeConfig::for_live_usb_dir(&usb, &lock, None, Vec::new());
+        cfg_drive2.shader_cache_dir = Some(drive2_shader_dir.clone());
+        let rt_drive2 = PersistRuntime::start_with_factory(cfg_drive2, Arc::clone(&factory));
+        assert!(rt_drive2.wait_until_synced(Duration::from_secs(2)));
+        assert!(rt_drive2.is_live_usb_active());
+        assert_eq!(
+            fs::read(drive2_shader_dir.join("ef/deadbeef")).unwrap(),
+            b"WARM-GC2000-ETNAVIV-ISA",
+            "Drive #2+ try_open_live_usb() must restore mesa-shader-cache.glm1 on RO attach"
+        );
+        drop(rt_drive2);
+    }
+
+    #[test]
+    fn live_usb_late_probe_preserves_early_shader_sync_pending_until_devfile_appears() {
+        use greenlight_persist::{LIVE_USB_BOOT_BIN_MARKER, LIVE_USB_SHADER_CACHE_FILENAME};
+
+        let dir = TempDir::new("liveusb-late-shader");
+        let mnt = dir.path().join("mnt-liveusb");
+        fs::create_dir_all(&mnt).unwrap();
+        fs::write(mnt.join("cmu-boot.toml"), b"active_slot = \"a\"\n").unwrap();
+        fs::write(mnt.join(LIVE_USB_BOOT_BIN_MARKER), b"\x7fELF").unwrap();
+
+        let dev_file = dir.path().join("live-usb-dev"); // intentionally absent at T=0!
+        let lock = dir.path().join("usb-fat32.lock");
+        let shader_src = dir.path().join("mesa-cache-late");
+        fs::create_dir_all(shader_src.join("cd")).unwrap();
+        fs::write(shader_src.join("cd/012345"), b"EARLY-WARM-SHADER").unwrap();
+
+        struct MockLateUsbPlatform;
+        impl StoragePlatform for MockLateUsbPlatform {
+            fn read_proc_mounts(&self) -> std::io::Result<String> {
+                Ok(String::new())
+            }
+            fn inspect_sys_block(&self, base_dev: &str) -> SysBlockInfo {
+                if base_dev == "sda" {
+                    SysBlockInfo {
+                        removable: Some(true),
+                        sysfs_target: Some(
+                            "/sys/devices/soc0/soc/2100000.bus/2184200.usb/ci_hdrc.1/usb1/1-1/block/sda"
+                                .to_string(),
+                        ),
+                        device_type: None,
+                    }
+                } else {
+                    SysBlockInfo::default()
+                }
+            }
+            fn device_exists(&self, dev_path: &Path) -> bool {
+                dev_path == Path::new("/dev/sda1")
+            }
+            fn verify_mount_boundary(&self, _mp: &Path) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn mount_removable(
+                &mut self,
+                _d: &Path,
+                _mp: &Path,
+                _fs: &str,
+            ) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn mount_removable_ro(
+                &mut self,
+                _d: &Path,
+                _mp: &Path,
+                _fs: &str,
+            ) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn umount(&mut self, _mp: &Path) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn sync_filesystem(&mut self, _mp: &Path) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn remount_read_only(&mut self, _mp: &Path) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn remount_read_write(&mut self, _mp: &Path) -> Result<(), StorageError> {
+                Ok(())
+            }
+        }
+        let factory: PlatformFactory = Arc::new(|| Box::new(MockLateUsbPlatform));
+
+        let cfg = PersistRuntimeConfig {
+            persist: PersistConfig {
+                discovery: DiscoveryConfig {
+                    policy: StoragePolicy::RemovableOnly,
+                    access_mode: AccessMode::ReadWrite,
+                    explicit_dir: None,
+                    candidate_mounts: Vec::new(),
+                    candidate_devices: Vec::new(),
+                    auto_mount_target: PathBuf::new(),
+                    allow_auto_mount: false,
+                },
+                vaults: Vec::new(),
+            },
+            debounce: Duration::from_millis(20),
+            quiesce_budget: DEFAULT_ACC_OFF_QUIESCE_BUDGET,
+            wifi_psk_out_path: None,
+            enable_late_mount_probe: true,
+            boot1_target: None,
+            live_usb_dev_file: Some(dev_file.clone()),
+            live_usb_mount_point: mnt.clone(),
+            live_usb_lock_file: lock,
+            live_usb_explicit_root: None,
+            shader_cache_dir: Some(shader_src),
+            mesa_build_id: greenlight_persist::DEFAULT_MESA_BUILD_ID.to_string(),
+        };
+
+        let rt = PersistRuntime::start_with_factory(cfg, factory);
+        // Request shader sync BEFORE `/run/greenlight/live-usb-dev` exists!
+        rt.request_shader_cache_sync();
+        thread::sleep(Duration::from_millis(80));
+        {
+            let g = rt.shared.lock().unwrap();
+            assert!(
+                g.shader_sync_pending,
+                "Step 8b must preserve early shader_sync_pending while Live-USB ProbeLateMount is active"
+            );
+        }
+
+        // Now `/init` publishes `/run/greenlight/live-usb-dev` -> ProbeLateMount attaches & flushes!
+        fs::write(&dev_file, b"/dev/sda1\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let glm1 = mnt
+            .join("greenlight-data")
+            .join(LIVE_USB_SHADER_CACHE_FILENAME);
+        while !glm1.is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "late Live-USB attach must flush preserved shader_sync_pending"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(rt.is_live_usb_active());
     }
 }
