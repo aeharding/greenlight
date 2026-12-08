@@ -579,6 +579,30 @@ HEOF
 
 # 5. Background Live-USB Storage, Persistent Data, Settle, Auto-Diag & Opt-In Bench
 (
+    # 5a-0. mzd-boot Fast USB Live-CD Dev Boot override (#65): on internal Direct-IBC
+    #       boots (greenlight.direct_ibc=1, without mzd_boot.live_usb=1), scan removable
+    #       FAT32 USB sticks in parallel so a plain Drive #10 Live-CD stick kexecs directly
+    #       in ~3.5-4s with 0 ms overhead when no USB stick is plugged in.
+    if [ -x /bin/mzd-boot ] && [ ! -L /bin/mzd-boot ]; then
+        mzd_cmdline=$(cat /proc/cmdline 2>/dev/null || true)
+        case " $mzd_cmdline " in
+            *" greenlight.direct_ibc=1 "*)
+                case " $mzd_cmdline " in
+                    *" mzd_boot.live_usb=1 "*) ;;
+                    *)
+                        if [ ! -L /tmp/mzd-boot-liveusb.log ] && [ ! -d /tmp/mzd-boot-liveusb.log ]; then
+                            /bin/mzd-boot live-usb-boot --scan-dev --poll-ms 4500 \
+                                --stock-toob /lib/stock/ffx00-stock.bin >/tmp/mzd-boot-liveusb.log 2>&1 &
+                        else
+                            /bin/mzd-boot live-usb-boot --scan-dev --poll-ms 4500 \
+                                --stock-toob /lib/stock/ffx00-stock.bin >/dev/null 2>&1 &
+                        fi
+                        ;;
+                esac
+                ;;
+        esac
+    fi
+
     # 5a. Discover removable 1-partition FAT32 Live USB + external USB media (50 ms poll, max 5 s)
     #     Incrementally check newly-enumerated FAT32 USB drives across all ports using a
     #     dedicated /tmp/usb-escape mountpoint and seen-device cache (never colliding with

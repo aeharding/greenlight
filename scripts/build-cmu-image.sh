@@ -33,6 +33,7 @@ GREENLIGHT_OUT_DIR="${GREENLIGHT_OUT_DIR:-${OUT_DIR:-$REPO_DIR/dist}}"
 GREENLIGHT_BLOBS_DIR="${GREENLIGHT_BLOBS_DIR:-}"
 GREENLIGHT_BOOT_BIN="${GREENLIGHT_BOOT_BIN:-}"
 GREENLIGHT_OPTION_A2_BIN="${GREENLIGHT_OPTION_A2_BIN:-}"
+GREENLIGHT_MZD_BOOT_BIN="${GREENLIGHT_MZD_BOOT_BIN:-}"
 GREENLIGHT_CARPLAY_RX_BIN="${GREENLIGHT_CARPLAY_RX_BIN:-}"
 GREENLIGHT_BENCH_MODE="${GREENLIGHT_BENCH_MODE:-0}"
 GREENLIGHT_BENCH_ETH0_IP="${GREENLIGHT_BENCH_ETH0_IP:-}"
@@ -98,6 +99,14 @@ while [ $# -gt 0 ]; do
       GREENLIGHT_OPTION_A2_BIN="$2"
       shift
       ;;
+    --mzd-boot-bin)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "Error: --mzd-boot-bin requires a file path" >&2
+        exit 2
+      fi
+      GREENLIGHT_MZD_BOOT_BIN="$2"
+      shift
+      ;;
     --kernel-comp)
       if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
         echo "Error: --kernel-comp requires 'lz4' or 'gzip'" >&2
@@ -120,6 +129,8 @@ Options:
                                builds NEVER enable usdhc3 or CONFIG_ARM_ATAG_DTB_COMPAT.
   --option-a2-bin <PATH>       Optional prebuilt static ARMv7 musl option-a2-ffx00 binary staged into
                                /bin/option-a2-ffx00 for --fastboot-emmc-boot1 (else auto-built from tools/option-a2-ffx00).
+  --mzd-boot-bin <PATH>        Optional prebuilt ARMv7 mzd-boot binary staged into /bin/mzd-boot for
+                               Fast USB Live-CD Dev Boot override & Stock escape (#65).
   --kernel-comp <COMP>         Kernel piggy compressor: 'lz4' (default) or 'gzip' (Split-TOOB comparison).
   --sysroot-profile <PROFILE>  Userspace sysroot & Mesa profile: 'bookworm' (default, v1.0 baseline:
                                Debian 12 + Mesa 22.3.6) or 'trixie' (opt-in Post-1.0 evergreen:
@@ -268,6 +279,25 @@ check_deps() {
       fi
     else
       report_miss "greenlight-boot: $GREENLIGHT_BOOT_BIN (must be an existing regular file)"
+    fi
+  fi
+  if [ -n "$GREENLIGHT_MZD_BOOT_BIN" ]; then
+    if [ -f "$GREENLIGHT_MZD_BOOT_BIN" ] && [ ! -L "$GREENLIGHT_MZD_BOOT_BIN" ]; then
+      if python3 - "$GREENLIGHT_MZD_BOOT_BIN" << 'MZD_ELF_PYEOF'
+import struct, sys
+data = open(sys.argv[1], "rb").read(64)
+if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+    sys.exit(1)
+_, e_machine = struct.unpack_from("<HH", data, 16)
+sys.exit(0 if e_machine == 40 else 1)
+MZD_ELF_PYEOF
+      then
+        report_ok "mzd-boot: $GREENLIGHT_MZD_BOOT_BIN (ARM32 ELF verified)"
+      else
+        report_miss "mzd-boot: $GREENLIGHT_MZD_BOOT_BIN must be a 32-bit little-endian ARM ELF"
+      fi
+    else
+      report_miss "mzd-boot: $GREENLIGHT_MZD_BOOT_BIN (must be an existing regular file)"
     fi
   fi
   if [ -n "$GREENLIGHT_OPTION_A2_BIN" ]; then
@@ -515,6 +545,33 @@ if [ -n "$GREENLIGHT_OPTION_A2_BIN" ]; then
   chmod 755 "$dst_a2"
   GREENLIGHT_OPTION_A2_PREBUILT=1
   echo "Staged prebuilt option-a2-ffx00 binary: $GREENLIGHT_OPTION_A2_BIN"
+fi
+
+# Stage optional prebuilt ARMv7 mzd-boot binary (Fast USB Live-CD Dev Boot + Stock escape, #65)
+rm -f "$GREENLIGHT_OUT_DIR/mzd-boot"
+if [ -n "$GREENLIGHT_MZD_BOOT_BIN" ]; then
+  if [ ! -f "$GREENLIGHT_MZD_BOOT_BIN" ] || [ -L "$GREENLIGHT_MZD_BOOT_BIN" ]; then
+    echo "ERROR: --mzd-boot-bin must be an existing regular non-symlink file: $GREENLIGHT_MZD_BOOT_BIN" >&2
+    exit 1
+  fi
+  if ! python3 - "$GREENLIGHT_MZD_BOOT_BIN" << 'MZD_STAGE_ELF_PYEOF'
+import struct, sys
+data = open(sys.argv[1], "rb").read(64)
+if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+    sys.exit(1)
+_, e_machine = struct.unpack_from("<HH", data, 16)
+sys.exit(0 if e_machine == 40 else 1)
+MZD_STAGE_ELF_PYEOF
+  then
+    echo "ERROR: --mzd-boot-bin must be a 32-bit little-endian ARM ELF: $GREENLIGHT_MZD_BOOT_BIN" >&2
+    exit 1
+  fi
+  dst_mzd="$GREENLIGHT_OUT_DIR/mzd-boot"
+  if ! [ "$GREENLIGHT_MZD_BOOT_BIN" -ef "$dst_mzd" ]; then
+    cp -f "$GREENLIGHT_MZD_BOOT_BIN" "$dst_mzd"
+  fi
+  chmod 755 "$dst_mzd"
+  echo "Staged prebuilt mzd-boot binary: $GREENLIGHT_MZD_BOOT_BIN"
 fi
 
 # Stage optional external out-of-repo CarPlay receiver binary (never committed to git)
@@ -1109,6 +1166,10 @@ chmod 755 "$STAGE/bin/greenlightd"
 if [ -f /preview/greenlight-boot ]; then
   cp -f /preview/greenlight-boot "$STAGE/bin/greenlight-boot"
   chmod 755 "$STAGE/bin/greenlight-boot"
+fi
+if [ -f /preview/mzd-boot ] && [ ! -L /preview/mzd-boot ]; then
+  cp -f /preview/mzd-boot "$STAGE/bin/mzd-boot"
+  chmod 755 "$STAGE/bin/mzd-boot"
 fi
 
 # Stage lean T=0 RAM-resident radio, Bluetooth, VPU, Camera, Persist, Audio & optional CarPlay receiver into initramfs (#41/#50/Drive #2)
