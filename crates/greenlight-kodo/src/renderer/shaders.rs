@@ -564,34 +564,35 @@ float sdCapsule(vec2 p, vec2 a, vec2 b, float r) {
 
 void main() {
     vec2 p = vPlanePos;
-    float indY = 426.0;
-    float threadSpan = smoothstep(327.0, 347.0, p.x) * (1.0 - smoothstep(453.0, 473.0, p.x));
-    float thread = exp(-abs(p.y - indY) * 2.2) * 0.15 * threadSpan * uDayBoost;
+    float indY = 430.0;
+    float threadSpan = smoothstep(322.0, 344.0, p.x) * (1.0 - smoothstep(456.0, 478.0, p.x));
+    float thread = exp(-abs(p.y - indY) * 2.0) * 0.18 * threadSpan * uDayBoost;
 
-    float leadX  = 349.0 + uDotPos.x * 34.0;
-    float trailX = 349.0 + uDotPos.y * 34.0;
-    float dDrop = sdCapsule(p, vec2(min(leadX, trailX) - 5.8, indY), vec2(max(leadX, trailX) + 5.8, indY), 2.4);
+    float leadX  = 346.0 + uDotPos.x * 36.0;
+    float trailX = 346.0 + uDotPos.y * 36.0;
+    float dDrop = sdCapsule(p, vec2(min(leadX, trailX) - 7.2, indY), vec2(max(leadX, trailX) + 7.2, indY), 3.0);
 
-    float dB0 = length(p - vec2(349.0, indY)) - 2.0;
-    float dB1 = length(p - vec2(383.0, indY)) - 2.0;
-    float dB2 = length(p - vec2(417.0, indY)) - 2.0;
-    float dB3 = length(p - vec2(451.0, indY)) - 2.0;
+    float dB0 = length(p - vec2(346.0, indY)) - 2.5;
+    float dB1 = length(p - vec2(382.0, indY)) - 2.5;
+    float dB2 = length(p - vec2(418.0, indY)) - 2.5;
+    float dB3 = length(p - vec2(454.0, indY)) - 2.5;
     float dBeads = min(min(dB0, dB1), min(dB2, dB3));
-    float dMorph = smin(dDrop, dBeads, 6.4);
+    float dMorph = smin(dDrop, dBeads, 7.4);
 
-    float activeGlow = (1.0 - smoothstep(-0.6, 1.8, dDrop)) * 0.88 + exp(-max(dDrop, 0.0) * 0.24) * 0.28;
-    float morphSkin  = (1.0 - smoothstep(-0.5, 1.4, dMorph)) * 0.36;
+    float activeGlow = (1.0 - smoothstep(-0.6, 1.8, dDrop)) * 0.90 + exp(-max(dDrop, 0.0) * 0.22) * 0.30;
+    float morphSkin  = (1.0 - smoothstep(-0.5, 1.4, dMorph)) * 0.44;
     vec3 rgb = (vec3(0.96, 0.98, 1.0) * (thread + activeGlow + morphSkin)
-              + (uColA + vec3(0.30)) * exp(-max(dDrop, 0.0) * 0.16) * 0.22) * uAlpha * uDayBoost;
+              + (uColA + vec3(0.30)) * exp(-max(dDrop, 0.0) * 0.15) * 0.24) * uAlpha * uDayBoost;
     float a = clamp(max(rgb.r, max(rgb.g, rgb.b)), 0.0, 1.0);
     if (a < 0.003) discard;
     gl_FragColor = vec4(rgb, a);
 }
 "#;
 
-/// Pass 6: Concept #7 Sculpted Right Crescent frosted optical right wing (`x = 528..800`).
-/// Scissor-clipped (`272x480`, 34% of screen) with concentric 7-stop Gaussian-bell feather around
-/// `(975, 240)`, Auto Daylight Pearl <-> Night Smoked tint stops, and Night whisper tip glow.
+/// Pass 6: Macro Right Crescent frosted optical right wing (`x = 528..800`).
+/// Scissor-clipped (`272x480`, 34% of screen) with smooth elliptical Gaussian-bell feather around
+/// `(936, 240)` (`rx=390, ry=355`, exact `0.0` at `x <= 546` so `x <= 550` stays razor-sharp!),
+/// Auto Daylight Pearl <-> Night Smoked tint stops, and Night whisper tip glow.
 /// Samples 1-pass 200x120 K1 frost in `fbo_blur_a` (0 new FBOs, never clobbers `fbo_blur_b`!).
 pub const VOL_VEIL_VERT: &str = r#"
 attribute vec2 aPos;
@@ -624,40 +625,33 @@ uniform vec4 uVolParams;  // (veilA, veilReach, pearlW, useBlur)
 uniform vec4 uTipGlow;    // (tipX, tipY, tipAlpha, 0.0)
 uniform vec3 uAccentRgb;  // Night stream ambient glow accent
 
-float evalMask7(float t) {
-    float a0 = mix(1.00, 0.92, clamp(t / 0.18, 0.0, 1.0));
-    float a1 = mix(a0,   0.72, clamp((t - 0.18) / 0.18, 0.0, 1.0));
-    float a2 = mix(a1,   0.46, clamp((t - 0.36) / 0.18, 0.0, 1.0));
-    float a3 = mix(a2,   0.22, clamp((t - 0.54) / 0.18, 0.0, 1.0));
-    float a4 = mix(a3,   0.06, clamp((t - 0.72) / 0.16, 0.0, 1.0));
-    return     mix(a4,   0.00, clamp((t - 0.88) / 0.12, 0.0, 1.0));
+float evalWingMask(float t) {
+    float a0 = mix(1.00, 0.92, clamp(t / 0.36, 0.0, 1.0));
+    float a1 = mix(a0,   0.58, clamp((t - 0.36) / 0.26, 0.0, 1.0));
+    float a2 = mix(a1,   0.20, clamp((t - 0.62) / 0.20, 0.0, 1.0));
+    return     mix(a2,   0.00, clamp((t - 0.82) / 0.18, 0.0, 1.0));
 }
 
 float evalPearlTint(float t) {
-    float a0 = mix(0.58, 0.44, clamp(t / 0.24, 0.0, 1.0));
-    float a1 = mix(a0,   0.26, clamp((t - 0.24) / 0.24, 0.0, 1.0));
-    float a2 = mix(a1,   0.10, clamp((t - 0.48) / 0.24, 0.0, 1.0));
-    float a3 = mix(a2,   0.03, clamp((t - 0.72) / 0.16, 0.0, 1.0));
-    return     mix(a3,   0.00, clamp((t - 0.88) / 0.12, 0.0, 1.0));
+    float a0 = mix(0.87, 0.67, clamp(t / 0.46, 0.0, 1.0));
+    float a1 = mix(a0,   0.28, clamp((t - 0.46) / 0.30, 0.0, 1.0));
+    return     mix(a1,   0.00, clamp((t - 0.76) / 0.24, 0.0, 1.0));
 }
 
 float evalNightTint(float t) {
-    float a0 = mix(0.46, 0.32, clamp(t / 0.28, 0.0, 1.0));
-    float a1 = mix(a0,   0.16, clamp((t - 0.28) / 0.28, 0.0, 1.0));
-    float a2 = mix(a1,   0.05, clamp((t - 0.56) / 0.24, 0.0, 1.0));
-    return     mix(a2,   0.00, clamp((t - 0.80) / 0.20, 0.0, 1.0));
+    float a0 = mix(0.76, 0.55, clamp(t / 0.46, 0.0, 1.0));
+    float a1 = mix(a0,   0.23, clamp((t - 0.46) / 0.30, 0.0, 1.0));
+    return     mix(a1,   0.00, clamp((t - 0.76) / 0.24, 0.0, 1.0));
 }
 
 float evalPearlScrim(float t) {
-    float a0 = mix(0.72, 0.44, clamp(t / 0.34, 0.0, 1.0));
-    float a1 = mix(a0,   0.14, clamp((t - 0.34) / 0.34, 0.0, 1.0));
-    return     mix(a1,   0.00, clamp((t - 0.68) / 0.32, 0.0, 1.0));
+    float a0 = mix(0.92, 0.44, clamp(t / 0.58, 0.0, 1.0));
+    return     mix(a0,   0.00, clamp((t - 0.58) / 0.42, 0.0, 1.0));
 }
 
 float evalNightScrim(float t) {
-    float a0 = mix(0.58, 0.34, clamp(t / 0.36, 0.0, 1.0));
-    float a1 = mix(a0,   0.10, clamp((t - 0.36) / 0.34, 0.0, 1.0));
-    return     mix(a1,   0.00, clamp((t - 0.70) / 0.30, 0.0, 1.0));
+    float a0 = mix(0.84, 0.38, clamp(t / 0.58, 0.0, 1.0));
+    return     mix(a0,   0.00, clamp((t - 0.58) / 0.42, 0.0, 1.0));
 }
 
 void main() {
@@ -666,33 +660,42 @@ void main() {
     float pearlW    = uVolParams.z;
     float useBlur   = uVolParams.w;
 
-    float dist   = length(vScreenPx - vec2(975.0, 240.0));
-    float rInner = mix(165.0, 196.0, veilReach);
-    float rOuter = mix(215.0, 440.0, veilReach);
+    // Elliptical optical wing around (936, 240): cushions 20px macro arc (y=44..436) &
+    // 56px icon (x=674) in daylight glare while hitting exact 0.0 at x <= 546!
+    vec2 rad = vec2(mix(190.0, 390.0, veilReach), mix(175.0, 355.0, veilReach));
+    float e  = length((vScreenPx - vec2(936.0, 240.0)) / rad);
 
-    float maskT = clamp((dist - rInner) / max(rOuter - rInner, 1.0), 0.0, 1.0);
-    float tintT = clamp((dist - 175.0) / max(rOuter - 175.0, 1.0), 0.0, 1.0);
+    // Early discard outside the elliptical wing (skips ~35% wasted corner texture2D fetches on GC2000!)
+    if (e >= 1.0 && uTipGlow.z <= 0.001) discard;
 
-    float mask   = evalMask7(maskT);
+    float maskT = clamp((e - 0.28) / 0.72, 0.0, 1.0);
+    float tintT = clamp((e - 0.14) / 0.86, 0.0, 1.0);
+
+    float mask   = evalWingMask(maskT);
     float tintA  = mix(evalNightTint(tintT),  evalPearlTint(tintT),  pearlW);
     float scrimA = mix(evalNightScrim(tintT), evalPearlScrim(tintT), pearlW);
 
-    vec3 nightRgb = vec3(0.0157, 0.0314, 0.0549); // rgb(4,8,14)
+    vec3 nightRgb = vec3(0.0157, 0.0314, 0.0588); // rgb(4,8,15)
     vec3 pearlRgb = vec3(0.9882, 0.9961, 1.0000); // rgb(252,254,255)
     vec3 tintRgb  = mix(nightRgb, pearlRgb, pearlW);
 
-    vec3 blurRgb  = texture2D(uBlurTex, vScreenUv).rgb;
-    vec3 frostRgb = mix(blurRgb, tintRgb, tintA);
-
-    float wingA   = mix(scrimA, mask, useBlur) * veilA;
-    vec3 wingRgb  = mix(tintRgb, frostRgb, useBlur);
-    vec3 outPrem  = wingRgb * wingA;
-    float outA    = wingA;
+    float wingA;
+    vec3 wingRgb;
+    if (useBlur > 0.5 && mask > 0.003) {
+        vec3 blurRgb = texture2D(uBlurTex, vScreenUv).rgb;
+        wingRgb = mix(blurRgb, tintRgb, tintA);
+        wingA   = mask * veilA;
+    } else {
+        wingRgb = tintRgb;
+        wingA   = scrimA * veilA;
+    }
+    vec3 outPrem = wingRgb * wingA;
+    float outA   = wingA;
 
     // Whisper-faint ambient stream glow breathing near the active tip in Night mode
     if (uTipGlow.z > 0.001) {
         float tipD = length(vScreenPx - uTipGlow.xy);
-        float tipF = 1.0 - clamp((tipD - 8.0) / 122.0, 0.0, 1.0);
+        float tipF = 1.0 - clamp((tipD - 10.0) / 132.0, 0.0, 1.0);
         float tipA = tipF * uTipGlow.z;
         outPrem = uAccentRgb * tipA + outPrem * (1.0 - tipA);
         outA    = clamp(tipA + outA * (1.0 - tipA), 0.0, 1.0);

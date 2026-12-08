@@ -389,6 +389,13 @@ pub struct FrameDrawStats {
     pub sampled_ext_carplay_composite: bool,
     /// `true` when quarter-res `MIST_FRAG` FBO pass executed this frame.
     pub mist_ran: bool,
+    /// `true` when scissor-clipped `VOL_VEIL_FRAG` frosted right wing executed this frame
+    /// (MUST be `false` on native dark Kodo Home/Settings/FM to keep GC2000 locked at 60.0 fps!).
+    pub vol_veil_ran: bool,
+    /// Total screen-clipped blended ribbon triangle area emitted this frame (tracked for GC2000
+    /// fillrate hard-gate tests; zero cost in release builds!).
+    #[cfg(test)]
+    pub blended_ribbon_px: u32,
 }
 
 pub struct KodoRenderer {
@@ -481,8 +488,8 @@ impl KodoRenderer {
         let fs_verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
         let vbo_fs_quad = create_static_vbo(&gl, &fs_verts);
 
-        // Tight 170x52 quad for liquid-mercury 4-stop indicator (`x=315..485, y=400..452`)
-        let merc_verts: [f32; 8] = [315.0, 400.0, 485.0, 400.0, 315.0, 452.0, 485.0, 452.0];
+        // Tight 170x52 quad for liquid-mercury 4-stop indicator (`x=315..485, y=404..456`)
+        let merc_verts: [f32; 8] = [315.0, 404.0, 485.0, 404.0, 315.0, 456.0, 485.0, 456.0];
         let vbo_mercury_quad = create_static_vbo(&gl, &merc_verts);
 
         // Tight 272x480 right-wing quad for Concept #7 frosted volume crescent (`x=528..800`)
@@ -1208,20 +1215,20 @@ impl KodoRenderer {
                     self.text.push_text(
                         "Camera Signal Unavailable",
                         400.0,
-                        224.0,
+                        220.0,
                         FontWeight::Medium,
-                        28.0,
+                        32.0,
                         TextAlign::Center,
                         [1.0, 1.0, 1.0, 0.96],
                     );
                     self.text.push_text(
                         "Check surroundings directly",
                         400.0,
-                        264.0,
+                        266.0,
                         FontWeight::Regular,
-                        20.0,
+                        23.0,
                         TextAlign::Center,
-                        [0.796, 0.835, 0.882, 0.86],
+                        [0.820, 0.858, 0.902, 0.90],
                     );
                     self.flush_text(&ORTHO_800X480, false);
                     if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
@@ -1603,9 +1610,9 @@ impl KodoRenderer {
                 400.0,
                 454.0,
                 FontWeight::Regular,
-                19.0,
+                22.0,
                 TextAlign::Center,
-                [0.980, 0.860, 0.560, 0.90 * f.wake_text],
+                [0.980, 0.860, 0.560, 0.94 * f.wake_text],
             );
             self.flush_text(&ORTHO_800X480, false);
         }
@@ -1713,6 +1720,23 @@ impl KodoRenderer {
         }
         self.last_stats.draw_calls += 1;
         self.last_stats.ribbon_verts += count;
+        #[cfg(test)]
+        {
+            let mut area_px = 0.0f32;
+            let mut i = 0usize;
+            while i + 3 <= count {
+                let x0 = verts[i].x.clamp(0.0, SCREEN_W as f32);
+                let y0 = verts[i].y.clamp(0.0, SCREEN_H as f32);
+                let x1 = verts[i + 1].x.clamp(0.0, SCREEN_W as f32);
+                let y1 = verts[i + 1].y.clamp(0.0, SCREEN_H as f32);
+                let x2 = verts[i + 2].x.clamp(0.0, SCREEN_W as f32);
+                let y2 = verts[i + 2].y.clamp(0.0, SCREEN_H as f32);
+                area_px += 0.5 * ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)).abs();
+                i += 3;
+            }
+            self.last_stats.blended_ribbon_px =
+                self.last_stats.blended_ribbon_px.saturating_add(area_px.round() as u32);
+        }
     }
 
     fn flush_text(&mut self, mvp: &[f32; 16], feather: bool) {

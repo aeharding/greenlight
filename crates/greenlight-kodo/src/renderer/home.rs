@@ -146,13 +146,13 @@ impl KodoRenderer {
             }
         }
 
-        // 3. 48-point twin-contour morphing focal glyph at (400, 148) (fades cleanly as Device Horizon rises)
+        // 3. 48-point twin-contour morphing focal glyph at (400, 144) (fades cleanly as Device Horizon rises)
         if home_a > 0.015 {
             self.ribbons.push_morphing_glyph(
                 &f.glyph_a,
                 &f.glyph_b,
                 400.0,
-                148.0 - dive_e * 32.0,
+                144.0 - dive_e * 32.0,
                 f.home_scroll,
                 home_a,
                 f.time_s,
@@ -161,7 +161,7 @@ impl KodoRenderer {
 
         // 4. LAYER A: Home arc destinations (Stop 0 dynamically shows "CarPlay" or "Android Auto",
         //    and morphs smoothly upward into the quiet top-center "⌃ CarPlay" breadcrumb on Down-Bump!)
-        let inactive_floor = day_mix(0.48, 0.64, f.day_w);
+        let inactive_floor = day_mix(0.60, 0.74, f.day_w);
         let items = engine.home_items();
         let fallback_names = ["CarPlay", "FM Radio", "Maps", "Settings"];
         let count = if items.is_empty() { 4 } else { items.len() };
@@ -186,9 +186,9 @@ impl KodoRenderer {
             };
 
             if i == HOME_STOP_CARPLAY && dive > 0.005 {
-                let y = 218.0 + (36.0 - 218.0) * dive_e;
-                let sz = (52.0 + (18.0 - 52.0) * dive_e).round();
-                let a = (1.0 + (0.48 - 1.0) * dive_e)
+                let y = 217.0 + (38.0 - 217.0) * dive_e;
+                let sz = (58.0 + (22.0 - 58.0) * dive_e).round();
+                let a = (1.0 + (0.72 - 1.0) * dive_e)
                     * (0.28 + 0.72 * smooth_f)
                     * text_alpha;
                 self.text.push_text(
@@ -200,18 +200,18 @@ impl KodoRenderer {
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, a],
                 );
-                // Tiny upward chevron right above "CarPlay" breadcrumb when in Spatial Device Horizon
+                // Upward chevron right above "CarPlay" breadcrumb when in Spatial Device Horizon
                 // (shows Mazda physical Up-Bump; hidden while Pairing is bloomed)
                 if dive > 0.45 && !f.pairing_horizon_open {
-                    let up_a = smoothstep(0.45, 1.0, dive) * 0.36 * text_alpha;
+                    let up_a = smoothstep(0.45, 1.0, dive) * 0.66 * text_alpha;
                     self.ribbons.push_small_chevron_v(
                         400.0,
-                        16.5,
-                        5.0,
-                        2.5,
+                        18.0,
+                        6.8,
+                        3.2,
                         true,
-                        1.6,
-                        [1.0, 1.0, 1.0, up_a],
+                        2.0,
+                        [0.86, 0.91, 0.96, up_a],
                     );
                 }
                 continue;
@@ -220,14 +220,16 @@ impl KodoRenderer {
             if home_a <= 0.01 {
                 continue;
             }
-            let y = 218.0 + delta * delta * 18.0 - dive_e * 68.0;
+            let y = 217.0 + delta * delta * 18.0 - dive_e * 68.0;
             let z_sc = 1.0 - abs_d.min(1.6) * 0.08;
             let sx = z_sc * arc_a.cos().max(0.62);
             let sy = z_sc;
-            let font_size = (25.0 + smooth_f * 27.0).round();
+            let font_size = (28.0 + smooth_f * 30.0).round();
             let stop_fade = 1.0 - smoothstep(1.04, 1.36, abs_d);
             let bezel_fade = smoothstep(56.0, 136.0, x) * smoothstep(744.0, 664.0, x);
-            let edge_fade = stop_fade * bezel_fade;
+            // Yield right-flanking Home stops cleanly behind Volume HUD v2's 56px icon & 20px crescent
+            let vol_yield = 1.0 - smoothstep(515.0, 620.0, x) * f.vol_alpha.clamp(0.0, 1.0) * 0.96;
+            let edge_fade = stop_fade * bezel_fade * vol_yield;
             let op = ((inactive_floor + smooth_f * (1.0 - inactive_floor)) * edge_fade).max(0.0)
                 * home_a;
             let weight = if smooth_f > 0.5 {
@@ -268,20 +270,20 @@ impl KodoRenderer {
                         let _ = write!(sub_str, "{cause}");
                         let main_w =
                             self.text
-                                .measure_width(main_str.as_str(), FontWeight::Medium, 24.0);
-                        let start_x = 400.0 - (24.0 + main_w) * 0.5;
+                                .measure_width(main_str.as_str(), FontWeight::Medium, 28.0);
+                        let start_x = 400.0 - (26.0 + main_w) * 0.5;
                         self.ribbons.push_disc(
                             start_x + 8.0,
-                            324.0 + sub_lift,
-                            5.0,
+                            322.0 + sub_lift,
+                            5.8,
                             [0.961, 0.620, 0.043, home_sub_a],
                         );
                         self.text.push_text(
                             main_str.as_str(),
-                            start_x + 24.0,
-                            324.0 + sub_lift,
+                            start_x + 26.0,
+                            322.0 + sub_lift,
                             FontWeight::Medium,
-                            24.0,
+                            28.0,
                             TextAlign::Left,
                             [1.0, 1.0, 1.0, home_sub_a],
                         );
@@ -289,11 +291,11 @@ impl KodoRenderer {
                             sub_str.as_str(),
                             700.0,
                             400.0,
-                            354.0 + sub_lift,
+                            356.0 + sub_lift,
                             FontWeight::Regular,
-                            19.0,
+                            22.0,
                             TextAlign::Center,
-                            [0.992, 0.902, 0.541, 0.92 * home_sub_a],
+                            [0.992, 0.902, 0.541, 0.94 * home_sub_a],
                         );
                     } else if devices.is_empty() {
                         // 0 phones paired: calm sapphire-ice "Pair Phone", ZERO downward chevron!
@@ -301,8 +303,8 @@ impl KodoRenderer {
                             "Pair Phone",
                             400.0,
                             326.0 + sub_lift,
-                            FontWeight::Regular,
-                            22.0,
+                            FontWeight::Medium,
+                            27.0,
                             TextAlign::Center,
                             [0.490, 0.827, 0.988, home_sub_a],
                         );
@@ -313,11 +315,11 @@ impl KodoRenderer {
                             p_dev.name.as_str(),
                             700.0,
                             400.0,
-                            322.0 + sub_lift,
-                            FontWeight::Regular,
-                            22.0,
+                            320.0 + sub_lift,
+                            FontWeight::Medium,
+                            28.0,
                             TextAlign::Center,
-                            [1.0, 1.0, 1.0, 0.92 * home_sub_a],
+                            [1.0, 1.0, 1.0, 0.94 * home_sub_a],
                         );
                         let (st_txt, st_w, st_col) = if p_dev.connected || f.carplay_live {
                             (
@@ -337,15 +339,15 @@ impl KodoRenderer {
                             (
                                 "Paired",
                                 FontWeight::Regular,
-                                [0.580, 0.639, 0.722, day_mix(0.84, 0.96, f.day_w) * home_sub_a],
+                                [0.660, 0.720, 0.800, day_mix(0.88, 0.98, f.day_w) * home_sub_a],
                             )
                         };
                         self.text.push_text(
                             st_txt,
                             400.0,
-                            351.0 + sub_lift,
+                            356.0 + sub_lift,
                             st_w,
-                            18.0,
+                            22.0,
                             TextAlign::Center,
                             st_col,
                         );
@@ -355,12 +357,12 @@ impl KodoRenderer {
                             let bob = (f.time_s * 2.2).sin() * 1.4;
                             self.ribbons.push_small_chevron_v(
                                 400.0,
-                                379.0 + bob + sub_lift,
-                                7.0,
-                                3.0,
+                                386.0 + bob + sub_lift,
+                                9.0,
+                                3.8,
                                 false,
-                                1.8,
-                                [1.0, 1.0, 1.0, 0.34 * home_sub_a],
+                                2.2,
+                                [0.86, 0.91, 0.96, 0.62 * home_sub_a],
                             );
                         }
                     }
@@ -437,9 +439,9 @@ impl KodoRenderer {
                         main_str.as_str(),
                         700.0,
                         400.0,
-                        330.0 + sub_lift,
+                        326.0 + sub_lift,
                         FontWeight::Medium,
-                        25.0,
+                        28.0,
                         TextAlign::Center,
                         [1.0, 1.0, 1.0, home_sub_a],
                     );
@@ -447,11 +449,11 @@ impl KodoRenderer {
                         sub_str.as_str(),
                         700.0,
                         400.0,
-                        364.0 + sub_lift,
+                        362.0 + sub_lift,
                         FontWeight::Regular,
-                        20.0,
+                        22.0,
                         TextAlign::Center,
-                        [0.800, 0.839, 0.886, day_mix(0.74, 0.90, f.day_w) * home_sub_a],
+                        [0.835, 0.871, 0.914, day_mix(0.82, 0.94, f.day_w) * home_sub_a],
                     );
                 }
                 HOME_STOP_MAPS => {
@@ -495,9 +497,9 @@ impl KodoRenderer {
                         main_str.as_str(),
                         700.0,
                         400.0,
-                        330.0 + sub_lift,
+                        326.0 + sub_lift,
                         FontWeight::Medium,
-                        25.0,
+                        28.0,
                         TextAlign::Center,
                         [1.0, 1.0, 1.0, home_sub_a],
                     );
@@ -505,31 +507,31 @@ impl KodoRenderer {
                         sub_str.as_str(),
                         700.0,
                         400.0,
-                        364.0 + sub_lift,
+                        362.0 + sub_lift,
                         FontWeight::Regular,
-                        20.0,
+                        22.0,
                         TextAlign::Center,
-                        [0.800, 0.839, 0.886, day_mix(0.74, 0.90, f.day_w) * home_sub_a],
+                        [0.835, 0.871, 0.914, day_mix(0.82, 0.94, f.day_w) * home_sub_a],
                     );
                 }
                 _ => {
                     self.text.push_text(
                         "Display & Phones",
                         400.0,
-                        330.0 + sub_lift,
+                        326.0 + sub_lift,
                         FontWeight::Medium,
-                        25.0,
+                        28.0,
                         TextAlign::Center,
                         [1.0, 1.0, 1.0, home_sub_a],
                     );
                     self.text.push_text(
                         "Audio  ·  Display  ·  Phones  ·  System",
                         400.0,
-                        364.0 + sub_lift,
+                        362.0 + sub_lift,
                         FontWeight::Regular,
-                        19.0,
+                        22.0,
                         TextAlign::Center,
-                        [0.800, 0.839, 0.886, day_mix(0.74, 0.90, f.day_w) * home_sub_a],
+                        [0.835, 0.871, 0.914, day_mix(0.82, 0.94, f.day_w) * home_sub_a],
                     );
                 }
             }
@@ -548,21 +550,21 @@ impl KodoRenderer {
                     continue;
                 }
                 let foc = (1.0 - abs_d).max(0.0);
-                let x = 400.0 + dist * 270.0;
+                let x = 400.0 + dist * 298.0;
                 let y = 216.0 + abs_d * 16.0 + rise_y;
-                let sc = 0.58 + 0.42 * ease_out_cubic_01(foc);
-                let bezel_fade = smoothstep(24.0, 104.0, x) * smoothstep(776.0, 696.0, x);
-                let a = (0.28 + 0.72 * ease_out_cubic_01(foc)) * bezel_fade * carousel_a;
+                let sc = 0.54 + 0.46 * ease_out_cubic_01(foc);
+                let bezel_fade = smoothstep(12.0, 92.0, x) * smoothstep(788.0, 708.0, x);
+                let a = (0.44 + 0.56 * ease_out_cubic_01(foc)) * bezel_fade * carousel_a;
                 let is_pair = idx >= devices.len();
 
                 if foc > 0.15 {
                     let glyph_a = a * smoothstep(0.15, 0.95, foc);
-                    let gy = 146.0 + rise_y * 0.6;
+                    let gy = 142.0 + rise_y * 0.6;
                     if is_pair {
                         self.ribbons.push_bt_rune_only(
                             x,
                             gy,
-                            0.96,
+                            1.14,
                             [0.490, 0.827, 0.988],
                             glyph_a * day_boost,
                         );
@@ -570,7 +572,7 @@ impl KodoRenderer {
                         self.ribbons.push_phone_glyph(
                             x,
                             gy,
-                            0.96,
+                            1.14,
                             [1.0, 1.0, 1.0, glyph_a],
                             dev.connected,
                             dev.connecting,
@@ -594,8 +596,8 @@ impl KodoRenderer {
                 } else {
                     FontWeight::Regular
                 };
-                let title_sz = (44.0 * sc).round();
-                let max_w = if foc > 0.5 { 460.0 } else { 220.0 };
+                let title_sz = (50.0 * sc).round();
+                let max_w = if foc > 0.5 { 476.0 } else { 220.0 };
                 self.text.push_truncated(
                     title,
                     max_w,
@@ -616,9 +618,9 @@ impl KodoRenderer {
                     400.0,
                     326.0 + rise_y * 0.35,
                     FontWeight::Regular,
-                    19.0,
+                    23.0,
                     TextAlign::Center,
-                    [0.580, 0.639, 0.722, 0.80 * carousel_a],
+                    [0.680, 0.740, 0.820, 0.88 * carousel_a],
                 );
             } else if let Some(dev) = devices.get(foc_idx) {
                 let proj_tag = dev.projection.title();
@@ -630,7 +632,7 @@ impl KodoRenderer {
                         400.0,
                         326.0 + rise_y * 0.35,
                         FontWeight::Medium,
-                        22.0,
+                        25.0,
                         TextAlign::Center,
                         [0.431, 0.906, 0.718, carousel_a],
                     );
@@ -638,20 +640,20 @@ impl KodoRenderer {
                     self.text.push_text(
                         "Connecting…",
                         400.0,
-                        324.0 + rise_y * 0.35,
+                        322.0 + rise_y * 0.35,
                         FontWeight::Medium,
-                        22.0,
+                        25.0,
                         TextAlign::Center,
                         [0.655, 0.953, 0.816, carousel_a],
                     );
                     self.text.push_text(
                         "Cancel",
                         400.0,
-                        356.0 + rise_y * 0.35,
+                        360.0 + rise_y * 0.35,
                         FontWeight::Regular,
-                        17.0,
+                        21.0,
                         TextAlign::Center,
-                        [0.886, 0.910, 0.941, 0.74 * carousel_a],
+                        [0.886, 0.910, 0.941, 0.84 * carousel_a],
                     );
                 } else {
                     self.text.push_text(
@@ -659,26 +661,26 @@ impl KodoRenderer {
                         400.0,
                         326.0 + rise_y * 0.35,
                         FontWeight::Regular,
-                        19.0,
+                        23.0,
                         TextAlign::Center,
-                        [0.580, 0.639, 0.722, 0.76 * carousel_a],
+                        [0.680, 0.740, 0.820, 0.86 * carousel_a],
                     );
                 }
             }
 
-            // Bottom device stop capsule dots (y = 432, pitch = 20)
-            let dot_y = 432.0;
-            let pitch = 20.0;
+            // Bottom device stop capsule dots (+20% car-scale: y = 434, pitch = 26)
+            let dot_y = 434.0;
+            let pitch = 26.0;
             let sx = 400.0 - ((total_stops.saturating_sub(1)) as f32 * pitch) * 0.5;
             for idx in 0..total_stops {
                 let df = (1.0 - (idx as f32 - f.dev_pos_s).abs()).max(0.0);
-                let w = 5.0 + df * 12.0;
+                let w = 6.2 + df * 15.8;
                 self.ribbons.push_capsule_dot(
                     sx + (idx as f32) * pitch,
                     dot_y,
                     w,
-                    5.0,
-                    [1.0, 1.0, 1.0, (0.22 + 0.66 * df) * carousel_a],
+                    6.2,
+                    [1.0, 1.0, 1.0, (0.36 + 0.60 * df) * carousel_a],
                 );
             }
         }
@@ -694,8 +696,8 @@ impl KodoRenderer {
             };
             self.ribbons.push_bt_pairing_emblem(
                 400.0,
-                146.0 + lift_y,
-                1.08,
+                142.0 + lift_y,
+                1.26,
                 f.time_s,
                 f.pairing_active,
                 em_rgb,
@@ -706,18 +708,18 @@ impl KodoRenderer {
                 400.0,
                 214.0 + lift_y,
                 FontWeight::Medium,
-                38.0,
+                44.0,
                 TextAlign::Center,
                 [1.0, 1.0, 1.0, pair_vis],
             );
             self.text.push_text(
                 "On phone: Settings  ›  Bluetooth",
                 400.0,
-                316.0 + lift_y,
+                314.0 + lift_y,
                 FontWeight::Regular,
-                22.0,
+                25.0,
                 TextAlign::Center,
-                [0.886, 0.910, 0.941, 0.92 * pair_vis],
+                [0.900, 0.925, 0.955, 0.94 * pair_vis],
             );
             self.str_buf.clear();
             let bt_name = if f.bt_adapter_name.is_empty() {
@@ -730,9 +732,9 @@ impl KodoRenderer {
                 self.str_buf.as_str(),
                 720.0,
                 400.0,
-                350.0 + lift_y,
+                352.0 + lift_y,
                 FontWeight::Medium,
-                21.0,
+                25.0,
                 TextAlign::Center,
                 [0.490, 0.827, 0.988, pair_vis],
             );
@@ -740,39 +742,39 @@ impl KodoRenderer {
                 let rem = crate::state::format_mm_ss(f.pairing_remaining_s.ceil());
                 self.text.push_text(
                     rem.as_str(),
-                    352.0,
+                    370.0,
                     420.0,
                     FontWeight::Regular,
-                    19.0,
+                    22.0,
                     TextAlign::Right,
-                    [0.580, 0.639, 0.722, 0.84 * pair_vis],
+                    [0.680, 0.740, 0.820, 0.90 * pair_vis],
                 );
                 self.text.push_text(
                     "·",
-                    369.0,
+                    388.0,
                     420.0,
                     FontWeight::Regular,
-                    19.0,
+                    22.0,
                     TextAlign::Center,
-                    [0.580, 0.639, 0.722, 0.60 * pair_vis],
+                    [0.680, 0.740, 0.820, 0.72 * pair_vis],
                 );
                 self.text.push_text(
                     "Stop",
-                    418.0,
+                    440.0,
                     420.0,
                     FontWeight::Medium,
-                    22.0,
+                    26.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, pair_vis],
                 );
                 self.ribbons.push_tapered_h_beam(
-                    418.0,
                     440.0,
-                    38.0,
+                    442.0,
+                    44.0,
                     1.4,
-                    4.0,
+                    4.2,
                     1.25,
-                    [0.94, 0.97, 1.0, 0.78 * pair_vis * day_boost],
+                    [0.94, 0.97, 1.0, 0.82 * pair_vis * day_boost],
                     24,
                 );
             } else {
@@ -781,23 +783,23 @@ impl KodoRenderer {
                     400.0,
                     386.0,
                     FontWeight::Regular,
-                    19.0,
+                    22.0,
                     TextAlign::Center,
-                    [0.796, 0.835, 0.882, 0.78 * pair_vis],
+                    [0.835, 0.871, 0.914, 0.86 * pair_vis],
                 );
                 self.text.push_text(
                     "Pair Again",
                     400.0,
                     424.0,
                     FontWeight::Medium,
-                    24.0,
+                    27.0,
                     TextAlign::Center,
                     [0.431, 0.906, 0.718, pair_vis],
                 );
                 self.ribbons.push_tapered_h_beam(
                     400.0,
                     446.0,
-                    72.0,
+                    78.0,
                     1.4,
                     4.2,
                     1.25,

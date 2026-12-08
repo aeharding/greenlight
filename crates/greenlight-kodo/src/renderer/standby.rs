@@ -37,8 +37,8 @@ impl KodoRenderer {
                 };
                 self.ribbons.push_bt_pairing_emblem(
                     400.0,
-                    148.0,
-                    1.0,
+                    142.0,
+                    1.18,
                     f.time_s,
                     f.pairing_active,
                     em_rgb,
@@ -47,9 +47,9 @@ impl KodoRenderer {
                 self.text.push_text(
                     "Pair Phone",
                     400.0,
-                    216.0,
+                    214.0,
                     FontWeight::Medium,
-                    36.0,
+                    44.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, alpha],
                 );
@@ -75,9 +75,9 @@ impl KodoRenderer {
                     400.0,
                     314.0,
                     FontWeight::Regular,
-                    22.0,
+                    25.0,
                     TextAlign::Center,
-                    [0.886, 0.910, 0.941, day_mix(0.90, 0.98, f.day_w) * alpha],
+                    [0.900, 0.925, 0.955, day_mix(0.92, 0.98, f.day_w) * alpha],
                 );
                 self.str_buf.clear();
                 let bt_name = if f.bt_adapter_name.is_empty() {
@@ -90,11 +90,11 @@ impl KodoRenderer {
                     self.str_buf.as_str(),
                     720.0,
                     400.0,
-                    348.0,
+                    352.0,
                     FontWeight::Medium,
-                    21.0,
+                    25.0,
                     TextAlign::Center,
-                    [0.490, 0.827, 0.988, day_mix(0.90, 1.0, f.day_w) * alpha],
+                    [0.490, 0.827, 0.988, day_mix(0.92, 1.0, f.day_w) * alpha],
                 );
 
                 // Bottom open-space action (zero box, tapered underline, optically centered on x=400)
@@ -102,39 +102,39 @@ impl KodoRenderer {
                     let rem = crate::state::format_mm_ss(f.pairing_remaining_s.ceil());
                     self.text.push_text(
                         rem.as_str(),
-                        352.0,
+                        370.0,
                         420.0,
                         FontWeight::Regular,
-                        19.0,
+                        22.0,
                         TextAlign::Right,
-                        [0.580, 0.639, 0.722, day_mix(0.82, 0.94, f.day_w) * alpha],
+                        [0.680, 0.740, 0.820, day_mix(0.86, 0.96, f.day_w) * alpha],
                     );
                     self.text.push_text(
                         "·",
-                        369.0,
+                        388.0,
                         420.0,
                         FontWeight::Regular,
-                        19.0,
+                        22.0,
                         TextAlign::Center,
-                        [0.580, 0.639, 0.722, 0.60 * alpha],
+                        [0.680, 0.740, 0.820, 0.72 * alpha],
                     );
                     self.text.push_text(
                         "Stop",
-                        418.0,
+                        440.0,
                         420.0,
                         FontWeight::Medium,
-                        22.0,
+                        26.0,
                         TextAlign::Center,
                         [1.0, 1.0, 1.0, alpha],
                     );
                     self.ribbons.push_tapered_h_beam(
-                        418.0,
                         440.0,
-                        38.0,
+                        442.0,
+                        44.0,
                         1.4,
                         4.2,
                         1.25,
-                        [0.94, 0.97, 1.0, 0.78 * standby_vis * day_boost],
+                        [0.94, 0.97, 1.0, 0.82 * standby_vis * day_boost],
                         24,
                     );
                 } else {
@@ -143,23 +143,23 @@ impl KodoRenderer {
                         400.0,
                         384.0,
                         FontWeight::Regular,
-                        19.0,
+                        22.0,
                         TextAlign::Center,
-                        [0.796, 0.835, 0.882, 0.78 * alpha],
+                        [0.835, 0.871, 0.914, 0.86 * alpha],
                     );
                     self.text.push_text(
                         "Pair Again",
                         400.0,
                         424.0,
                         FontWeight::Medium,
-                        25.0,
+                        27.0,
                         TextAlign::Center,
                         [0.655, 0.953, 0.816, alpha],
                     );
                     self.ribbons.push_tapered_h_beam(
                         400.0,
                         446.0,
-                        72.0,
+                        78.0,
                         1.4,
                         4.4,
                         1.25,
@@ -174,12 +174,12 @@ impl KodoRenderer {
                 let connecting_dev = devices.iter().find(|d| d.connecting);
                 self.ribbons.push_pairing_emblem(
                     400.0,
-                    108.0,
-                    0.78,
+                    104.0,
+                    0.92,
                     f.time_s,
                     connecting_dev.is_some(),
                     [0.655, 0.953, 0.816],
-                    0.85 * standby_vis * day_boost,
+                    0.88 * standby_vis * day_boost,
                 );
                 self.str_buf.clear();
                 if let Some(dev) = connecting_dev {
@@ -199,7 +199,7 @@ impl KodoRenderer {
                     400.0,
                     148.0,
                     FontWeight::Medium,
-                    24.0,
+                    27.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, alpha],
                 );
@@ -223,8 +223,8 @@ impl KodoRenderer {
                 self.ribbons.push_gaussian_aura(
                     400.0,
                     foc_y,
-                    320.0,
-                    36.0,
+                    190.0,
+                    22.0,
                     [0.45, 0.72, 0.62, 0.14 * standby_vis * day_boost],
                 );
                 self.ribbons.push_tapered_h_beam(
@@ -254,16 +254,16 @@ impl KodoRenderer {
                         );
                     }
                     let (lw, lsz, lcol) = if is_foc {
-                        (FontWeight::Medium, 26.0, [1.0, 1.0, 1.0, alpha])
+                        (FontWeight::Medium, 29.0, [1.0, 1.0, 1.0, alpha])
                     } else {
                         (
                             FontWeight::Regular,
-                            22.0,
-                            [0.910, 0.941, 0.973, day_mix(0.78, 0.90, f.day_w) * alpha],
+                            25.0,
+                            [0.910, 0.941, 0.973, day_mix(0.84, 0.94, f.day_w) * alpha],
                         )
                     };
                     if let Some(dev) = devices.get(i) {
-                        let name_max_w = if dev.connecting { 410.0 } else { 490.0 };
+                        let name_max_w = if dev.connecting { 390.0 } else { 470.0 };
                         self.text.push_truncated(
                             dev.name.as_str(),
                             name_max_w,
@@ -278,43 +278,43 @@ impl KodoRenderer {
                             // 1-step non-destructive cancel directly in list ("Connecting… | Cancel")
                             self.text.push_text(
                                 "Connecting…",
-                                636.0,
+                                626.0,
                                 y,
                                 FontWeight::Medium,
-                                19.0,
+                                22.0,
                                 TextAlign::Right,
                                 [0.655, 0.953, 0.816, alpha],
                             );
                             self.ribbons.push_segment(
-                                652.0,
-                                y - 9.0,
-                                652.0,
-                                y + 9.0,
-                                1.2,
-                                [1.0, 1.0, 1.0, 0.22 * alpha],
+                                644.0,
+                                y - 10.0,
+                                644.0,
+                                y + 10.0,
+                                1.4,
+                                [1.0, 1.0, 1.0, 0.28 * alpha],
                                 false,
                             );
                             let cancel_a = if is_foc {
                                 alpha
                             } else {
-                                day_mix(0.82, 0.92, f.day_w) * alpha
+                                day_mix(0.86, 0.95, f.day_w) * alpha
                             };
                             self.text.push_text(
                                 "Cancel",
                                 736.0,
                                 y,
                                 FontWeight::Medium,
-                                20.0,
+                                23.0,
                                 TextAlign::Right,
                                 [1.0, 1.0, 1.0, cancel_a],
                             );
                             if is_foc {
                                 self.ribbons.push_tapered_h_beam(
-                                    704.0,
-                                    y + 22.0,
-                                    29.0,
+                                    700.0,
+                                    y + 24.0,
+                                    34.0,
                                     1.4,
-                                    3.6,
+                                    3.8,
                                     1.25,
                                     [0.95, 0.98, 1.0, 0.78 * standby_vis * day_boost],
                                     16,
@@ -327,7 +327,7 @@ impl KodoRenderer {
                                 736.0,
                                 y,
                                 FontWeight::Medium,
-                                20.0,
+                                24.0,
                                 TextAlign::Right,
                                 [0.525, 0.937, 0.675, alpha],
                             );
@@ -336,24 +336,24 @@ impl KodoRenderer {
                             let chev_col = if is_foc {
                                 [1.0, 1.0, 1.0, alpha]
                             } else {
-                                [0.804, 0.851, 0.902, day_mix(0.72, 0.86, f.day_w) * alpha]
+                                [0.835, 0.875, 0.922, day_mix(0.80, 0.90, f.day_w) * alpha]
                             };
                             self.text.push_text(
                                 "›",
                                 736.0,
                                 y,
                                 FontWeight::Medium,
-                                24.0,
+                                28.0,
                                 TextAlign::Right,
                                 chev_col,
                             );
                         }
                     } else {
-                        // Final row: "Pair New iPhone ›"
+                        // Final row: "Pair New Phone ›"
                         let pair_col = if is_foc {
                             [0.655, 0.953, 0.816, alpha]
                         } else {
-                            [0.820, 0.920, 0.880, day_mix(0.78, 0.90, f.day_w) * alpha]
+                            [0.820, 0.920, 0.880, day_mix(0.84, 0.94, f.day_w) * alpha]
                         };
                         self.text.push_text(
                             "Pair New Phone",
@@ -369,7 +369,7 @@ impl KodoRenderer {
                             736.0,
                             y,
                             FontWeight::Medium,
-                            24.0,
+                            28.0,
                             TextAlign::Right,
                             pair_col,
                         );
@@ -381,18 +381,18 @@ impl KodoRenderer {
                 self.ribbons.push_radial_glow(
                     400.0,
                     134.0,
-                    34.0,
+                    36.0,
                     0.10,
                     [0.961, 0.620, 0.043, 0.24 * standby_vis * day_boost],
                 );
                 self.ribbons
-                    .push_disc(400.0, 134.0, 6.5, [0.961, 0.620, 0.043, alpha]);
+                    .push_disc(400.0, 134.0, 7.2, [0.961, 0.620, 0.043, alpha]);
                 self.text.push_text(
                     "CarPlay Unavailable",
                     400.0,
                     186.0,
                     FontWeight::Medium,
-                    34.0,
+                    38.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, alpha],
                 );
@@ -413,25 +413,25 @@ impl KodoRenderer {
                     cause,
                     700.0,
                     400.0,
-                    304.0,
+                    306.0,
                     FontWeight::Regular,
-                    21.0,
+                    24.0,
                     TextAlign::Center,
-                    [0.796, 0.835, 0.882, alpha],
+                    [0.835, 0.871, 0.914, alpha],
                 );
                 self.text.push_text(
                     "Retry CarPlay",
                     400.0,
                     378.0,
                     FontWeight::Medium,
-                    26.0,
+                    29.0,
                     TextAlign::Center,
                     [0.992, 0.902, 0.541, alpha],
                 );
                 self.ribbons.push_tapered_h_beam(
                     400.0,
-                    404.0,
-                    88.0,
+                    406.0,
+                    96.0,
                     1.4,
                     4.4,
                     1.25,

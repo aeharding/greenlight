@@ -30,8 +30,8 @@ pub(super) fn settings_row_alphas(
     browse_alpha: f32,
     day_w: f32,
 ) -> (f32, f32) {
-    let valley_dim = day_mix(0.76, 0.86, day_w);
-    let row_dim = day_mix(0.80, 0.90, day_w);
+    let valley_dim = day_mix(0.80, 0.90, day_w);
+    let row_dim = day_mix(0.84, 0.92, day_w);
     if is_inhibited {
         let adj_fade = if is_foc { 1.0 } else { 1.0 - 0.72 * adj_w };
         let a = inhibited_row_alpha(day_w) * adj_fade * browse_alpha;
@@ -88,8 +88,8 @@ impl KodoRenderer {
                 day_boost,
             );
 
-            let dim_in = day_mix(0.68, 0.82, f.day_w);
-            let dim_out = day_mix(0.52, 0.68, f.day_w);
+            let dim_in = day_mix(0.76, 0.88, f.day_w);
+            let dim_out = day_mix(0.64, 0.78, f.day_w);
             let cat_count = cats.len();
             for (i, cat) in cats.iter().enumerate() {
                 let cx = settings_cat_x(i, cat_count);
@@ -97,17 +97,17 @@ impl KodoRenderer {
                 let is_sel = i == f.set_cat_idx;
                 let is_foc = in_rail && is_sel;
                 let (w, sz, col) = if is_foc {
-                    (FontWeight::Medium, 26.0, [1.0, 1.0, 1.0, ridge_alpha])
+                    (FontWeight::Medium, 29.0, [1.0, 1.0, 1.0, ridge_alpha])
                 } else if is_sel {
                     (
                         FontWeight::Medium,
-                        22.0,
-                        [1.0, 1.0, 1.0, day_mix(0.88, 0.96, f.day_w) * ridge_alpha],
+                        25.0,
+                        [1.0, 1.0, 1.0, day_mix(0.90, 0.98, f.day_w) * ridge_alpha],
                     )
                 } else {
                     (
                         FontWeight::Regular,
-                        20.0,
+                        23.0,
                         [0.863, 0.902, 0.941, (if in_rail { dim_in } else { dim_out }) * ridge_alpha],
                     )
                 };
@@ -185,8 +185,8 @@ impl KodoRenderer {
             self.ribbons.push_gaussian_aura(
                 400.0,
                 f.row_screen_y,
-                256.0,
-                26.0,
+                188.0,
+                19.0,
                 [
                     glow_col[0],
                     glow_col[1],
@@ -196,7 +196,7 @@ impl KodoRenderer {
             );
             self.ribbons.push_tapered_h_beam(
                 400.0,
-                f.row_screen_y + 28.0,
+                f.row_screen_y + 30.0,
                 332.0,
                 1.35,
                 4.8,
@@ -258,13 +258,13 @@ impl KodoRenderer {
             let (lw, lsz, lcol) = if is_pair_new {
                 (
                     if is_foc { FontWeight::Medium } else { FontWeight::Regular },
-                    if is_foc { 25.0 } else { 22.0 },
+                    if is_foc { 29.0 } else { 25.0 },
                     [0.490, 0.827, 0.988, row_alpha], // #7DD3FC sapphire-ice Pair New Phone
                 )
             } else if is_foc || is_adj || is_exp {
-                (FontWeight::Medium, 25.0, [1.0, 1.0, 1.0, label_alpha])
+                (FontWeight::Medium, 29.0, [1.0, 1.0, 1.0, label_alpha])
             } else {
-                (FontWeight::Regular, 22.0, [0.910, 0.941, 0.973, label_alpha])
+                (FontWeight::Regular, 25.0, [0.910, 0.941, 0.973, label_alpha])
             };
             self.text.push_truncated(
                 row.label_str(),
@@ -282,31 +282,31 @@ impl KodoRenderer {
                     let tcol = if on {
                         [1.0, 1.0, 1.0, row_alpha]
                     } else {
-                        [0.765, 0.816, 0.875, day_mix(0.68, 0.82, f.day_w) * row_alpha]
+                        [0.800, 0.847, 0.898, day_mix(0.76, 0.88, f.day_w) * row_alpha]
                     };
                     self.text.push_text(
                         if on { "On" } else { "Off" },
-                        662.0,
+                        660.0,
                         y,
                         FontWeight::Medium,
-                        19.0,
+                        23.0,
                         TextAlign::Right,
                         tcol,
                     );
                     let track_a = if on {
-                        day_mix(0.58, 0.75, f.day_w)
+                        day_mix(0.62, 0.78, f.day_w)
                     } else {
-                        day_mix(0.22, 0.36, f.day_w)
+                        day_mix(0.28, 0.42, f.day_w)
                     } * row_alpha;
                     self.ribbons
-                        .push_segment(682.0, y, 732.0, y, 3.0, [1.0, 1.0, 1.0, track_a], true);
+                        .push_segment(682.0, y, 732.0, y, 3.4, [1.0, 1.0, 1.0, track_a], true);
                     let knob_col = if on {
                         [1.0, 1.0, 1.0, row_alpha]
                     } else {
-                        [0.769, 0.816, 0.871, day_mix(0.65, 0.82, f.day_w) * row_alpha]
+                        [0.800, 0.847, 0.898, day_mix(0.74, 0.88, f.day_w) * row_alpha]
                     };
                     self.ribbons
-                        .push_disc(if on { 730.0 } else { 684.0 }, y, 7.5, knob_col);
+                        .push_disc(if on { 730.0 } else { 684.0 }, y, 8.2, knob_col);
                 }
                 SettingKind::Slider {
                     val,
@@ -390,7 +390,7 @@ impl KodoRenderer {
                     }
 
                     let val_label = crate::state::format_slider_value(val, unit, format);
-                    let val_px = (21.0 + 6.0 * s_expand).round();
+                    let val_px = (24.0 + 6.0 * s_expand).round();
                     let val_col = if s_expand > 0.25 {
                         [0.820, 0.980, 0.898, row_alpha]
                     } else {
@@ -415,12 +415,12 @@ impl KodoRenderer {
                         write!(self.str_buf, "{opt}  ›")
                     };
                     let (cw, csz, ccol) = if is_adj {
-                        (FontWeight::Medium, 24.0, [0.820, 0.980, 0.898, row_alpha])
+                        (FontWeight::Medium, 27.0, [0.820, 0.980, 0.898, row_alpha])
                     } else {
                         (
                             FontWeight::Regular,
-                            21.0,
-                            [0.886, 0.910, 0.941, day_mix(0.84, 0.94, f.day_w) * row_alpha],
+                            24.0,
+                            [0.900, 0.925, 0.955, day_mix(0.86, 0.96, f.day_w) * row_alpha],
                         )
                     };
                     self.text.push_text(
@@ -436,15 +436,15 @@ impl KodoRenderer {
                 SettingKind::Action { hint, .. } => {
                     if let Some(badge) = disabled_badge {
                         // Moving / interlock-guarded row (#55, real 7" TN-LVDS calibrated):
-                        // crisp [0.80, 0.86, 0.92, inhibited_alpha], NO chevron, zero double-dim!
+                        // crisp [0.82, 0.88, 0.94, inhibited_alpha], NO chevron, zero double-dim!
                         self.text.push_text(
                             badge,
                             732.0,
                             y,
                             FontWeight::Regular,
-                            19.0,
+                            23.0,
                             TextAlign::Right,
-                            [0.80, 0.86, 0.92, row_alpha],
+                            [0.82, 0.88, 0.94, row_alpha],
                         );
                     } else if let SettingRowId::CarPlayPairedDevice(dev_idx) = row.id
                         && let Some(dev) = engine.paired_devices().get(dev_idx)
@@ -455,7 +455,7 @@ impl KodoRenderer {
                                 736.0,
                                 y,
                                 FontWeight::Medium,
-                                20.0,
+                                24.0,
                                 TextAlign::Right,
                                 [0.431, 0.906, 0.718, row_alpha],
                             );
@@ -465,7 +465,7 @@ impl KodoRenderer {
                                 736.0,
                                 y,
                                 FontWeight::Medium,
-                                20.0,
+                                24.0,
                                 TextAlign::Right,
                                 [0.655, 0.953, 0.816, row_alpha],
                             );
@@ -482,9 +482,9 @@ impl KodoRenderer {
                                 736.0,
                                 y,
                                 FontWeight::Regular,
-                                19.0,
+                                23.0,
                                 TextAlign::Right,
-                                [0.580, 0.639, 0.722, day_mix(0.76, 0.90, f.day_w) * row_alpha],
+                                [0.680, 0.740, 0.820, day_mix(0.84, 0.94, f.day_w) * row_alpha],
                             );
                         }
 
@@ -492,17 +492,8 @@ impl KodoRenderer {
                         // Left (x=235): Connect / Disconnect / Cancel Connection
                         // Right (x=565): Instant 1-push Forget (warm amber #FDE68A)
                         if is_exp && exp_e > 0.02 {
-                            let act_y = y + 48.0;
+                            let act_y = y + 54.0;
                             let exp_a = exp_e * browse_alpha;
-                            // Soft emerald elliptical panel aura behind the expanded row
-                            self.ribbons.push_gaussian_aura(
-                                400.0,
-                                y + 24.0,
-                                340.0,
-                                75.0,
-                                [0.431, 0.906, 0.718, 0.09 * exp_a * day_boost],
-                            );
-
                             let pri_label = if dev.connected {
                                 "Disconnect"
                             } else if dev.connecting {
@@ -524,9 +515,9 @@ impl KodoRenderer {
                             self.ribbons.push_gaussian_aura(
                                 focus_x,
                                 act_y + 4.0,
-                                112.0,
-                                38.0,
-                                [aura_rgb[0], aura_rgb[1], aura_rgb[2], 0.20 * exp_a * day_boost],
+                                74.0,
+                                22.0,
+                                [aura_rgb[0], aura_rgb[1], aura_rgb[2], 0.24 * exp_a * day_boost],
                             );
 
                             let beam_rgb = if is_fgt_foc {
@@ -535,18 +526,18 @@ impl KodoRenderer {
                                 [0.655, 0.953, 0.816] // #A7F3D0
                             };
                             let beam_hw = if is_fgt_foc {
-                                50.0
+                                58.0
                             } else if dev.connecting {
-                                88.0
+                                106.0
                             } else {
-                                72.0
+                                82.0
                             };
                             self.ribbons.push_tapered_h_beam(
                                 focus_x,
-                                act_y + 21.0,
+                                act_y + 23.0,
                                 beam_hw,
                                 1.4,
-                                4.2,
+                                4.4,
                                 1.25,
                                 [
                                     beam_rgb[0],
@@ -566,14 +557,14 @@ impl KodoRenderer {
                                 };
                                 (FontWeight::Semibold, col)
                             } else {
-                                (FontWeight::Regular, [0.580, 0.639, 0.722, 0.68 * exp_a])
+                                (FontWeight::Regular, [0.680, 0.750, 0.840, 0.78 * exp_a])
                             };
                             self.text.push_text(
                                 pri_label,
                                 pri_x,
                                 act_y,
                                 pri_w,
-                                21.0,
+                                25.0,
                                 TextAlign::Center,
                                 pri_col,
                             );
@@ -582,14 +573,14 @@ impl KodoRenderer {
                             let (fgt_w, fgt_col) = if is_fgt_foc {
                                 (FontWeight::Semibold, [0.992, 0.902, 0.541, exp_a])
                             } else {
-                                (FontWeight::Regular, [0.992, 0.902, 0.541, 0.58 * exp_a])
+                                (FontWeight::Regular, [0.992, 0.902, 0.541, 0.70 * exp_a])
                             };
                             self.text.push_text(
                                 "Forget",
                                 fgt_x,
                                 act_y,
                                 fgt_w,
-                                21.0,
+                                25.0,
                                 TextAlign::Center,
                                 fgt_col,
                             );
@@ -600,7 +591,7 @@ impl KodoRenderer {
                             736.0,
                             y,
                             FontWeight::Medium,
-                            24.0,
+                            28.0,
                             TextAlign::Right,
                             [0.490, 0.827, 0.988, row_alpha],
                         );
@@ -608,14 +599,14 @@ impl KodoRenderer {
                         let hcol = if is_foc {
                             [1.0, 1.0, 1.0, row_alpha]
                         } else {
-                            [0.886, 0.910, 0.941, day_mix(0.80, 0.92, f.day_w) * row_alpha]
+                            [0.900, 0.925, 0.955, day_mix(0.84, 0.94, f.day_w) * row_alpha]
                         };
                         self.text.push_text(
                             hint.as_str(),
                             736.0,
                             y,
                             if is_foc { FontWeight::Medium } else { FontWeight::Regular },
-                            21.0,
+                            24.0,
                             TextAlign::Right,
                             hcol,
                         );
@@ -628,9 +619,9 @@ impl KodoRenderer {
                         736.0,
                         y,
                         FontWeight::Regular,
-                        20.0,
+                        23.0,
                         TextAlign::Right,
-                        [0.804, 0.851, 0.902, day_mix(0.78, 0.90, f.day_w) * row_alpha],
+                        [0.835, 0.875, 0.922, day_mix(0.82, 0.94, f.day_w) * row_alpha],
                     );
                 }
             }

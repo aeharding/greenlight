@@ -10,7 +10,7 @@ use super::pose::{pose_to_mvp_800x480, project_plane_point_800x480};
 
 pub const MORPH_N: usize = 48;
 pub const SET_ROW_TOP: f32 = 184.0;
-pub const SET_ROW_PITCH: f32 = 68.0;
+pub const SET_ROW_PITCH: f32 = 70.0;
 pub const SET_VISIBLE_ROWS: usize = 4;
 
 pub const STANDBY_ROW_TOP: f32 = 224.0;
@@ -57,6 +57,42 @@ pub const VOL_HOLD_MUTED_SECS: f32 = 2.00;
 pub const VOL_PEARL_ON_LUMA: u8 = 168;
 /// Auto Pearl <-> Night hysteresis lower threshold (`Y <= 132` -> Night Smoked).
 pub const VOL_PEARL_OFF_LUMA: u8 = 132;
+/// Volume HUD v2 Macro Right Crescent geometry (2.5x thicker & taller for 7" 133-PPI dash).
+pub const VOL_ARC_CX: f32 = 1142.0;
+pub const VOL_ARC_CY: f32 = 240.0;
+pub const VOL_ARC_RADIUS: f32 = 404.0;
+pub const VOL_ARC_HALF_ANGLE: f32 = 0.505;
+pub const VOL_ARC_STROKE_W: f32 = 20.0;
+pub const VOL_ICON_X: f32 = 674.0;
+pub const VOL_ICON_Y: f32 = 240.0;
+pub const VOL_ICON_SIZE: f32 = 56.0;
+/// Macro Right Crescent vertical span (`240 ± 404 * sin(0.505) ≈ 44..436`, 392 px tall).
+pub const VOL_TOUCH_Y_TOP: f32 = 44.0;
+pub const VOL_TOUCH_Y_BOT: f32 = 436.0;
+/// Perceptual audio taper exponent (`v^0.68`, strictly monotonic `0 -> 0`, `1 -> 1`).
+pub const VOL_PERCEPTUAL_TAPER_EXP: f32 = 0.68;
+
+/// Strictly monotonic perceptual audio taper (`0 -> 0`, `1 -> 1`, cruising `0.22 -> ~0.36`).
+#[inline]
+pub fn perceptual_volume_taper(linear_norm: f32) -> f32 {
+    let u = linear_norm.clamp(0.0, 1.0);
+    if u <= 0.0 {
+        0.0
+    } else {
+        u.powf(VOL_PERCEPTUAL_TAPER_EXP)
+    }
+}
+
+/// Exact inverse of [`perceptual_volume_taper`] for 1:1 direct touch drag along the macro crescent.
+#[inline]
+pub fn inverse_perceptual_volume_taper(vis_norm: f32) -> f32 {
+    let u = vis_norm.clamp(0.0, 1.0);
+    if u <= 0.0 {
+        0.0
+    } else {
+        u.powf(1.0 / VOL_PERCEPTUAL_TAPER_EXP)
+    }
+}
 
 /// Unit-range cubic ease-in (`t^3`) clamped to `0.0..=1.0`.
 #[inline]
@@ -1115,7 +1151,6 @@ pub struct KodoFrameState {
     pub vol_wave_pulse: f32,
     pub vol_mute_s: f32,
     pub vol_pearl_w: f32,
-    pub vol_tick_flash: [f32; 3],
     pub vol_label_w: f32,
     pub vol_rgb: [f32; 3],
     pub vol_stream: AudioStream,
@@ -1256,7 +1291,6 @@ impl Default for KodoFrameState {
             vol_wave_pulse: 0.0,
             vol_mute_s: 0.0,
             vol_pearl_w: 0.0,
-            vol_tick_flash: [0.0; 3],
             vol_label_w: 0.0,
             vol_rgb: [0.96, 0.98, 1.0],
             vol_stream: AudioStream::Music,

@@ -2297,6 +2297,101 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
             "Concept #7 Pure Icon Volume HUD in Reverse MUST emit ZERO text vertices"
         );
     }
+
+    // ── J. HOME + VOLUME HUD v2 (Drive #8 real-car 30 FPS regression hard gate!) ──
+    // On native dark Kodo Home, Volume HUD MUST skip the 130,560-px VOL_VEIL_FRAG pass
+    // (`vol_veil_ran == false`) and stay strictly inside the 60.0 FPS blended ribbon budget!
+    engine.handle_input(KodoInput::ReverseChanged { engaged: false }, now);
+    for _ in 0..35 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for _ in 0..35 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    engine.handle_input(KodoInput::VolumeDelta(2), now);
+    for _ in 0..24 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("vol_v2:Home_With_VolumeHUD", st);
+        assert!(
+            !st.vol_veil_ran,
+            "Home + Volume HUD MUST skip 130k-px VOL_VEIL_FRAG (uses lightweight native cushion -> 60.0 fps!)"
+        );
+        assert!(!st.kawase_ran, "Home + Volume HUD MUST NOT run 4-pass Kawase");
+        assert!(
+            st.blended_ribbon_px <= 125_000,
+            "Home + Volume HUD blended ribbon fillrate exceeded 60 fps GC2000 budget: {} px",
+            st.blended_ribbon_px
+        );
+    }
+
+    // Let Volume HUD retract cleanly before measuring Settings -> Phones inline expansion alone!
+    for _ in 0..160 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    assert_eq!(engine.frame().vol_phase, crate::state::VolHudPhase::Hidden);
+
+    // ── K. SETTINGS + PHONES INLINE EXPANSION + SETTINGS VOLUME HUD (Drive #8 44 FPS hard gate!) ──
+    // Eliminated the 268k-px 340x78 row background Gaussian aura so inline expansion stays <= 95k px!
+    use crate::state::SettingCategoryId;
+    engine.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", true, false),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
+    ]);
+    engine.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    engine.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        now,
+    );
+    engine.handle_input(KodoInput::KeyPress(HardKey::Down), now); // Rail -> Pane row 0
+    engine.handle_input(KodoInput::CommanderRotate(1), now); // row 1 ("Alex's iPhone")
+    for _ in 0..35 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("settings:Phones_Pane", st);
+    }
+    // Expand phone row inline (Drive #8 boot-009 t=222s dropped to 44.3 fps here!)
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    for _ in 0..30 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("settings:Phones_Inline_Expanded", st);
+        assert!(
+            st.blended_ribbon_px <= 95_000,
+            "Settings -> Phones inline expansion exceeded 60 fps GC2000 fillrate budget: {} px",
+            st.blended_ribbon_px
+        );
+    }
+    // Settings + Volume HUD simultaneously: MUST skip VOL_VEIL_FRAG and stay inside 60 fps budget!
+    engine.handle_input(KodoInput::VolumeDelta(-1), now);
+    for _ in 0..20 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("vol_v2:Settings_With_VolumeHUD", st);
+        assert!(
+            !st.vol_veil_ran,
+            "Settings + Volume HUD MUST skip 130k-px VOL_VEIL_FRAG"
+        );
+        assert!(
+            st.blended_ribbon_px <= 155_000,
+            "Settings + Volume HUD blended ribbon fillrate exceeded 60 fps GC2000 budget: {} px",
+            st.blended_ribbon_px
+        );
+    }
 }
 
 #[test]
@@ -2403,4 +2498,85 @@ fn drive7_retained_carplay_blur_exhale_and_issue60_zero_alloc() {
     assert!(is_pure_black_frame(engine.frame()));
     renderer.render_frame(&engine, 0);
     assert_eq!(renderer.last_stats().draw_calls, 0);
+}
+
+#[test]
+fn drive8_volume_v2_macro_crescent_geometry_taper_and_zero_dashes() {
+    use crate::renderer::geometry::{concept7_motion, RibbonBatcher};
+    use crate::state::{
+        perceptual_volume_taper, AudioStream, KodoFrameState, VolHudPhase, VOL_ARC_CX, VOL_ARC_CY,
+        VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS,
+    };
+
+    let m = concept7_motion(VolHudPhase::Shown, 1.0, 1.0);
+    let mut f = KodoFrameState {
+        vol_phase: VolHudPhase::Shown,
+        vol_anim_t: 1.0,
+        vol_alpha: 1.0,
+        vol_stream: AudioStream::Music,
+        vol_norm: 0.22, // realistic cruising volume (22% linear -> ~36% tapered)
+        vol_remembered_norm: 0.22,
+        vol_pearl_w: 1.0, // Daylight Pearl (100% flat, zero halo, zero quarter dashes)
+        vol_mute_s: 0.0,
+        vol_muted: false,
+        ..KodoFrameState::default()
+    };
+
+    let mut pearl_arc = RibbonBatcher::new(16_384);
+    pearl_arc.push_volume_crescent(&f, &m);
+    let p_verts = pearl_arc.vertices();
+    assert!(!p_verts.is_empty());
+
+    // Macro crescent spans y ≈ 44..436 (±10px half-stroke -> y_min ~ 34, y_max ~ 446)
+    let min_y = p_verts.iter().map(|v| v.y).fold(f32::INFINITY, f32::min);
+    let max_y = p_verts.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        min_y < 40.0 && max_y > 440.0,
+        "Macro 20px right crescent must span full y=44..436 (got y={min_y:.1}..{max_y:.1})"
+    );
+    // Zero quarter-tick dashes inside the inner crescent curve: minimum x of crescent geometry
+    // must be >= inner edge of 20px stroke (1142 - 404 - 11 = 727px), never protruding inward!
+    let min_x = p_verts.iter().map(|v| v.x).fold(f32::INFINITY, f32::min);
+    assert!(
+        min_x >= 726.0,
+        "Macro crescent must have ZERO inward quarter-tick dashes (min_x={min_x:.1})"
+    );
+
+    // Night Smoked emits outer 36px halo + starlight bloom (more verts than 100% flat Pearl!)
+    f.vol_pearl_w = 0.0;
+    let mut night_arc = RibbonBatcher::new(16_384);
+    night_arc.push_volume_crescent(&f, &m);
+    assert!(
+        night_arc.vertices().len() > p_verts.len(),
+        "Night Smoked must include 36px outer halo & starlight bloom absent in flat Daylight Pearl"
+    );
+
+    // Verify tapered active tip height at 22% linear sits at ~36% up the 392px crescent
+    let vis_22 = perceptual_volume_taper(0.22);
+    let expected_ang = (std::f32::consts::PI - VOL_ARC_HALF_ANGLE) + vis_22 * (2.0 * VOL_ARC_HALF_ANGLE);
+    let expected_tip_y = VOL_ARC_CY + expected_ang.sin() * VOL_ARC_RADIUS;
+    assert!(
+        expected_tip_y < 305.0 && expected_tip_y > 280.0,
+        "22% linear cruising volume must taper up to y~295 (~36% visual fill), got {expected_tip_y:.1}"
+    );
+    let _ = VOL_ARC_CX;
+
+    // 56px floating icon centered around (674, 240) cleanly clear of both x<=550 and x>=728 arc
+    f.vol_pearl_w = 1.0;
+    let mut icon = RibbonBatcher::new(8_192);
+    icon.push_volume_stream_icon(&f, &m);
+    let i_verts = icon.vertices();
+    let ix_min = i_verts.iter().map(|v| v.x).fold(f32::INFINITY, f32::min);
+    let ix_max = i_verts.iter().map(|v| v.x).fold(f32::NEG_INFINITY, f32::max);
+    let iy_min = i_verts.iter().map(|v| v.y).fold(f32::INFINITY, f32::min);
+    let iy_max = i_verts.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        ix_min > 635.0 && ix_max < 720.0,
+        "56px floating icon at (674, 240) must stay cleanly clear of arc (x={ix_min:.1}..{ix_max:.1})"
+    );
+    assert!(
+        (iy_max - iy_min) > 40.0,
+        "56px floating icon must be noticeably larger than legacy 40px icon (h={:.1})",
+        iy_max - iy_min
+    );
 }

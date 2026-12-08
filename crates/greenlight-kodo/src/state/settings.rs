@@ -19,7 +19,7 @@ use super::{
 };
 
 /// Computes the visual screen Y coordinate for `row_idx` inside the active Settings pane,
-/// accounting for smooth inline phone row expansion (`+8 * expand_e` above, `+62 * expand_e` below).
+/// accounting for smooth inline phone row expansion (`+8 * expand_e` above, `+66 * expand_e` below).
 /// Shared identically by `renderer/settings.rs` and `state/touch.rs` for sub-pixel touch parity.
 pub fn settings_row_screen_y(
     rows: &[SettingRow],
@@ -38,7 +38,7 @@ pub fn settings_row_screen_y(
         if i == row_idx {
             return cur_y - scroll_y;
         }
-        cur_y += SET_ROW_PITCH + if is_exp { expand_e * 62.0 } else { 0.0 };
+        cur_y += SET_ROW_PITCH + if is_exp { expand_e * 66.0 } else { 0.0 };
     }
     SET_ROW_TOP + (row_idx as f32) * SET_ROW_PITCH - scroll_y
 }
@@ -474,9 +474,9 @@ impl KodoEngine {
         {
             let exp_y_unscrolled =
                 settings_row_screen_y(rows, exp_row_i, Some(exp_dev), 1.0, 0.0);
-            let bottom_y = exp_y_unscrolled + 76.0 - target_y;
-            if bottom_y > 442.0 {
-                target_y += bottom_y - 442.0;
+            let bottom_y = exp_y_unscrolled + 84.0 - target_y;
+            if bottom_y > 446.0 {
+                target_y += bottom_y - 446.0;
             } else if exp_y_unscrolled - target_y < SET_ROW_TOP {
                 target_y = (exp_y_unscrolled - SET_ROW_TOP).max(0.0);
             }

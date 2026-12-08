@@ -183,7 +183,6 @@ pub struct KodoEngine {
     pub(crate) vol_anim_t: f32,
     pub(crate) vol_timer: f32,
     pub(crate) vol_impulse: f32,
-    pub(crate) vol_tick_flash: [f32; 3],
     pub(crate) right_edge_luma: Option<u8>,
     pub(crate) vol_pearl_active: bool,
     pub(crate) call_elapsed_s: Option<f32>,
@@ -334,7 +333,6 @@ impl KodoEngine {
             vol_anim_t: 0.0,
             vol_timer: 0.0,
             vol_impulse: 0.0,
-            vol_tick_flash: [0.0; 3],
             right_edge_luma: None,
             vol_pearl_active: false,
             call_elapsed_s: None,
@@ -1818,7 +1816,6 @@ impl KodoEngine {
         self.springs.vol_cb.target = v_cols[2];
         self.vol_impulse = (self.vol_impulse - dt * 3.0).max(0.0);
         self.update_vol_pearl_target();
-        let prev_vol_norm = self.springs.vol_norm.v;
 
         // Ambient focus aura target
         let cur_row_screen_y = self.springs.row_y.v - self.springs.set_scroll_y.v;
@@ -1878,18 +1875,6 @@ impl KodoEngine {
 
         // Integrate all springs
         self.springs.step_all(dt, self.home_dragging);
-
-        // Watch-escapement quarter-tick glints as volume crest passes 25% / 50% / 75%
-        let new_vol_norm = self.springs.vol_norm.v;
-        for (idx, mark) in [0.25_f32, 0.50, 0.75].iter().enumerate() {
-            let crossed = (prev_vol_norm < *mark && new_vol_norm >= *mark)
-                || (prev_vol_norm > *mark && new_vol_norm <= *mark);
-            if crossed && self.vol_phase != VolHudPhase::Hidden {
-                self.vol_tick_flash[idx] = 1.0;
-            } else {
-                self.vol_tick_flash[idx] = (self.vol_tick_flash[idx] - dt * 4.2).max(0.0);
-            }
-        }
 
         // Issue #58: Deterministic 220 ms cubic ease-in-out ACC-OFF Horizon Exhale (`1.0 -> 0.0`)
         // fitting cleanly inside Mazda's `<= 250 ms` storage quiesce window.
