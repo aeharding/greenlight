@@ -19,7 +19,7 @@ Profiles:
   smoke  Fast ~75 s 5-gate regression check (Zero-Brick, Wi-Fi/AC_VO, RG16 cam,
          GC2000 60 fps + hot-screen, Siri + knob coalescing)
   full   Full 6-gate release verification including sustained wireless CarPlay soak
-  cprxd  Focused wireless CarPlay receiver parity gate (#67 cprxd oracle)
+  cprxd  Focused pure-GPL-3.0 wireless CarPlay receiver parity gate (#67 cprxd oracle)
 """
 
 import argparse
@@ -91,6 +91,22 @@ def validate_durations(drag_sec: int, soak_sec: int) -> Tuple[int, int]:
     if soak_sec < 0 or soak_sec > 3600:
         raise ValueError(f"soak_sec must be in 0..3600, got {soak_sec}")
     return drag_sec, soak_sec
+
+
+def build_gate1_commands() -> List[str]:
+    """Return UART2-safe (<220B) Gate 1 Zero-Brick + Audio + Direct BlueZ D-Bus commands."""
+    return [
+        "echo ETH0_COLD=$(cat /sys/class/net/eth0/operstate 2>/dev/null)",
+        "echo CMDLINE=$(cat /proc/cmdline)",
+        "echo MMCBLK=$(ls /dev/mmcblk* 2>/dev/null | wc -l)",
+        "echo MTD=$(ls /dev/mtd* 2>/dev/null | wc -l)",
+        "echo OOPS=$(dmesg | grep -icE 'oops|BUG:|Call Trace|kernel panic')",
+        "echo BOOT_VOL_HUD=$(awk '/^\\[[0-5]?[0-9]\\./' /tmp/greenlightd.log 2>/dev/null | grep -ic 'VOL_HUD')",
+        "echo BTCTL_COUNT=$( (ps 2>/dev/null | grep '[b]luetoothctl'; grep 'GREENLIGHT_BLUEZ_PTY' /tmp/greenlightd.log 2>/dev/null) | wc -l )",
+        "echo BLUEZ_DBUS_READY=$(grep 'GREENLIGHT_BLUEZ_DBUS_READY' /tmp/greenlightd.log 2>/dev/null | wc -l)",
+        "dd if=/dev/zero bs=4096 count=48 2>/dev/null | aplay -q -D hw:0,0 -f S16_LE -r 48000 -c 2; echo APLAY_RC=$?",
+        "arecord -q -D plughw:0,0 -f S16_LE -r 16000 -c 1 -d 1 /tmp/hil_mic.wav; echo ARECORD_RC=$?; rm -f /tmp/hil_mic.wav",
+    ]
 
 
 def build_gate_script(
@@ -165,6 +181,9 @@ proc_snap() {{
   echo "PROC_SNAP tag=$TAG uptime=$(cut -d' ' -f1 /proc/uptime)"
   for name in greenlightd greenlight-vpu greenlight-carplay-rx greenlight-v4l2-cam greenlight-recorder; do
     p=$(pidof "$name" 2>/dev/null | awk '{{print $1}}')
+    if [ "$name" = "greenlight-carplay-rx" ] && [ -z "$p" ]; then
+      p=$(pidof cprxd 2>/dev/null | awk '{{print $1}}')
+    fi
     if [ -n "$p" ]; then
       fds=$(fd_count_for_pid "$p")
       rss=$(awk '/VmRSS:/{{print $2}}' "/proc/$p/status" 2>/dev/null || echo 0)
@@ -185,7 +204,7 @@ grep -h 'WIFI_AUTO_CHANNEL' /run/greenlight/wifi-auto-channel /tmp/*.log 2>/dev/
 
 i=0
 while [ "$i" -lt 35 ]; do
-  if grep -q 'stage=carplay_first_frame_rx' /tmp/carplay-rx.log 2>/dev/null; then
+  if grep -qE 'stage=(screen_first_idr|first_idr|carplay_first_frame_rx)|SCREEN_FIRST_IDR' /tmp/carplay-rx.log 2>/dev/null; then
     break
   fi
   sleep 1
@@ -193,6 +212,7 @@ while [ "$i" -lt 35 ]; do
 done
 echo "CARPLAY_LIVE_WAITED=$i"
 RX_PID=$(pidof greenlight-carplay-rx 2>/dev/null | awk '{{print $1}}')
+[ -z "$RX_PID" ] && RX_PID=$(pidof cprxd 2>/dev/null | awk '{{print $1}}')
 echo "RX_PID=${{RX_PID:-0}}"
 
 glctl view carplay >/dev/null 2>&1 || true
@@ -210,6 +230,13 @@ echo "G2_STA_BEFORE $STA_B"
 echo "G2_STA_AFTER $STA_A"
 cat /tmp/hil/wire_g2.out
 /tmp/hil/glrec_stat "$REC_FILE" "$REC_B" "$REC_E"
+echo "--- CPRXD_TELEMETRY_START ---"
+grep -E '^BOOT_STAGE ' /tmp/carplay-rx.log 2>/dev/null | head -n 120 || true
+grep -E 'LIFE +cprxd\]' /tmp/carplay-rx.log 2>/dev/null | grep -v 'SCREEN_CADENCE' | head -n 120 || true
+grep -E 'LIFE +cprxd\].*SCREEN_CADENCE' /tmp/carplay-rx.log 2>/dev/null | tail -n 10 || true
+echo "--- CPRXD_TELEMETRY_END ---"
+echo "CPRXD_ERROR_COUNT=$(grep -E 'ERROR cprxd\]|CARPLAY_MFI_ERROR|CARPLAY_PAIR_VERIFY_FAIL|SCREEN_ERROR:|BT_ERROR:' /tmp/carplay-rx.log 2>/dev/null | wc -l | awk '{{print $1+0}}')"
+echo "CPRXD_AUDIO_TRIMS=$(grep -iE 'Trimmed src buffer|Missing audio|trims=[1-9]|audio_trims=[1-9]' /tmp/carplay-rx.log 2>/dev/null | wc -l | awk '{{print $1+0}}')"
 echo "=== GATE2_END ==="
 
 if [ "$RUN_CAM" = "1" ]; then
@@ -259,7 +286,7 @@ if [ "$RUN_UI" = "1" ]; then
   glctl view carplay >/dev/null 2>&1; sleep 2
   glctl home >/dev/null 2>&1; sleep 2
   glctl view carplay >/dev/null 2>&1; sleep 2
-  TD=$(tail -n +$((RX4 + 1)) /tmp/carplay-rx.log | grep -icE 'setup_screen|teardown|disconnect|first_idr' || true)
+  TD=$(tail -n +$((RX4 + 1)) /tmp/carplay-rx.log | grep -icE 'setup_screen|SCREEN_SETUP|teardown|disconnect|SESSION_DISCONNECTED|first_idr|SCREEN_FIRST_IDR' || true)
   echo "G4_HOT_SCREEN_TEARDOWNS=$TD"
   echo "=== GATE4_END ==="
 fi
@@ -278,7 +305,8 @@ cat /tmp/hil/wire_g5.out
 echo "G5_LIFE_LINES=$(tail -n +$((RX5 + 1)) /tmp/carplay-rx.log | grep -c 'LIFE' || true)"
 echo "G5_BACKPRESSURE=$(tail -n +$((RX5 + 1)) /tmp/carplay-rx.log | grep -c 'CARPLAY_MIC_TX_BACKPRESSURE' || true)"
 echo "G5_EV_TIMEOUTS=$(tail -n +$((RX5 + 1)) /tmp/carplay-rx.log | grep -c 'CARPLAY_EVENTS_INFLIGHT_TIMEOUT' || true)"
-echo "G5_AUDIO_TRIMS=$(tail -n +$((RX5 + 1)) /tmp/carplay-rx.log | grep -icE 'Trimmed src buffer|Missing audio|trims=[1-9]' || true)"
+echo "G5_AUDIO_TRIMS=$(tail -n +$((RX5 + 1)) /tmp/carplay-rx.log | grep -icE 'Trimmed src buffer|Missing audio|trims=[1-9]|audio_trims=[1-9]' || true)"
+echo "G5_CPRXD_ERRORS=$(tail -n +$((RX5 + 1)) /tmp/carplay-rx.log | grep -cE 'ERROR cprxd\]|CARPLAY_MFI_ERROR|CARPLAY_PAIR_VERIFY_FAIL|SCREEN_ERROR:|BT_ERROR:' || true)"
 sleep 1
 BK=$(wc -c < "$REC_FILE" 2>/dev/null || echo 0)
 i=0
@@ -318,8 +346,9 @@ if [ "$RUN_SOAK" = "1" ]; then
   echo "G6_STA_BEFORE $STA6B"
   echo "G6_STA_AFTER $STA6A"
   /tmp/hil/glrec_stat "$REC_FILE" "$REC6B" "$REC6E"
-  echo "G6_DISCONNECTS=$(tail -n +$((RX6 + 1)) /tmp/carplay-rx.log | grep -icE 'disconnect|teardown|session.*closed|rtsp.*closed' || true)"
-  echo "G6_AUDIO_TRIMS=$(tail -n +$((RX6 + 1)) /tmp/carplay-rx.log | grep -icE 'Trimmed src buffer|Missing audio|trims=[1-9]' || true)"
+  echo "G6_DISCONNECTS=$(tail -n +$((RX6 + 1)) /tmp/carplay-rx.log | grep -icE 'disconnect|SESSION_DISCONNECTED|teardown|session.*closed|rtsp.*closed' || true)"
+  echo "G6_AUDIO_TRIMS=$(tail -n +$((RX6 + 1)) /tmp/carplay-rx.log | grep -icE 'Trimmed src buffer|Missing audio|trims=[1-9]|audio_trims=[1-9]' || true)"
+  echo "G6_CPRXD_ERRORS=$(tail -n +$((RX6 + 1)) /tmp/carplay-rx.log | grep -cE 'ERROR cprxd\]|CARPLAY_MFI_ERROR|CARPLAY_PAIR_VERIFY_FAIL|SCREEN_ERROR:|BT_ERROR:' || true)"
   echo "G6_SUPERVISE_RESTARTS=$(grep -hic 'starting (attempt=[2-9]' /tmp/*.log 2>/dev/null | awk '{{s+=$1}} END{{print s+0}}')"
   echo "G6_DMESG_OOPS=$(dmesg | grep -icE 'oops|BUG:|Call Trace|panic' || true)"
   echo "=== GATE6_END ==="
@@ -396,6 +425,84 @@ def _check_soak_fd_leaks(g6_sec: str) -> Tuple[bool, List[str]]:
     return (len(issues) == 0), issues
 
 
+_RE_BOOT_STAGE = re.compile(
+    r"^BOOT_STAGE\s+stage=([A-Za-z0-9_.-]+)\s+ts_us=(\d+)(?:\s+detail=(\S+))?"
+)
+_RE_CPRXD_LIFE = re.compile(
+    r"^\[\s*(\d+)\.(\d{3})s\s+LIFE\s+cprxd\]\s+([A-Z0-9_]+)(?::\s*(.*))?$"
+)
+
+
+def parse_cprxd_milestones(text: str) -> Dict[str, object]:
+    """Parse pure-GPL-3.0 cprxd [LIFE] and column-0 BOOT_STAGE milestones."""
+    boot_stages: Dict[str, Dict[str, object]] = {}
+    life_events: Dict[str, Dict[str, object]] = {}
+    bt_coex_states: List[str] = []
+    cadence_count = 0
+    last_cadence = ""
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m_bs = _RE_BOOT_STAGE.match(line)
+        if m_bs:
+            stage, ts_us_s, detail = m_bs.group(1), m_bs.group(2), m_bs.group(3) or ""
+            boot_stages.setdefault(stage, {"ts_us": int(ts_us_s), "detail": detail})
+            continue
+        m_life = _RE_CPRXD_LIFE.match(line)
+        if m_life:
+            ts_ms = int(m_life.group(1)) * 1000 + int(m_life.group(2))
+            event = m_life.group(3)
+            detail = (m_life.group(4) or "").strip()
+            life_events.setdefault(event, {"ts_ms": ts_ms, "detail": detail})
+            if event == "BT_COEX":
+                m_st = re.search(r"\bstate=([01])\b", detail)
+                if m_st:
+                    bt_coex_states.append(m_st.group(1))
+            elif event == "SCREEN_CADENCE":
+                cadence_count += 1
+                last_cadence = detail
+
+    milestones_seen = {
+        "DAEMON_START": "DAEMON_START" in life_events,
+        "bt_page_sent": "bt_page_sent" in boot_stages,
+        "iap2_wifi_sent": "iap2_wifi_sent" in boot_stages,
+        "mdns_ctrl_found": "mdns_ctrl_found" in boot_stages,
+        "rtsp_accept": "rtsp_accept" in boot_stages,
+        "pair_verify_ok": "pair_verify_ok" in boot_stages,
+        "SCREEN_FIRST_IDR": (
+            "SCREEN_FIRST_IDR" in life_events
+            or "screen_first_idr" in boot_stages
+            or "first_idr" in boot_stages
+        ),
+        "BT_COEX": "0" in bt_coex_states,
+        "SCREEN_CADENCE": cadence_count > 0,
+    }
+
+    def _delta_ms(a: str, b: str) -> Optional[float]:
+        if a in boot_stages and b in boot_stages:
+            return round((int(boot_stages[b]["ts_us"]) - int(boot_stages[a]["ts_us"])) / 1000.0, 2)
+        return None
+
+    idr_stage = "screen_first_idr" if "screen_first_idr" in boot_stages else "first_idr"
+    deltas_ms = {
+        "bt_page_to_iap2_wifi_ms": _delta_ms("bt_page_sent", "iap2_wifi_sent"),
+        "rtsp_to_pair_verify_ms": _delta_ms("rtsp_accept", "pair_verify_ok"),
+        "rtsp_to_first_idr_ms": _delta_ms("rtsp_accept", idr_stage),
+    }
+
+    return {
+        "seen": milestones_seen,
+        "boot_stages": boot_stages,
+        "life_events": life_events,
+        "bt_coex_states": bt_coex_states,
+        "screen_cadence_count": cadence_count,
+        "last_screen_cadence": last_cadence,
+        "deltas_ms": deltas_ms,
+    }
+
+
 def evaluate_gates(
     g1_text: str,
     suite_text: str,
@@ -405,6 +512,7 @@ def evaluate_gates(
     max_touch_p95_ms: float = 25.0,
     require_cold_eth0: bool = False,
     expect_soak: bool = False,
+    require_bt_handoff: bool = False,
 ) -> Dict[str, object]:
     """Evaluate strict fail-closed PASS/FAIL verdicts from verbatim UART gate transcripts."""
     gates: List[Dict[str, object]] = []
@@ -412,7 +520,7 @@ def evaluate_gates(
     def add_gate(name: str, passed: bool, detail: str) -> None:
         gates.append({"name": name, "passed": bool(passed), "detail": detail})
 
-    # --- Gate 1: Zero-Brick + Audio + Boot Vol HUD ---
+    # --- Gate 1: Zero-Brick + Audio + Boot Vol HUD + Direct BlueZ D-Bus (#64) ---
     eth0_cold = parse_scalar(g1_text, "ETH0_COLD")
     cmdline = parse_scalar(g1_text, "CMDLINE") or ""
     mmcblk = parse_scalar(g1_text, "MMCBLK")
@@ -421,6 +529,8 @@ def evaluate_gates(
     aplay_rc = parse_scalar(g1_text, "APLAY_RC")
     arecord_rc = parse_scalar(g1_text, "ARECORD_RC")
     boot_vol_hud = parse_scalar(g1_text, "BOOT_VOL_HUD")
+    btctl_count = parse_scalar(g1_text, "BTCTL_COUNT")
+    bluez_dbus_ready = parse_scalar(g1_text, "BLUEZ_DBUS_READY")
 
     eth0_ok = (not require_cold_eth0) or (eth0_cold == "down")
     add_gate(
@@ -443,8 +553,15 @@ def evaluate_gates(
         boot_vol_hud == "0",
         f"BOOT_VOL_HUD={boot_vol_hud}",
     )
+    dbus_ready_ok = bool(bluez_dbus_ready and bluez_dbus_ready.isdigit() and int(bluez_dbus_ready) >= 1)
+    add_gate(
+        "g1_bluez_dbus_zero_btctl",
+        btctl_count == "0" and dbus_ready_ok,
+        f"BTCTL_COUNT={btctl_count} BLUEZ_DBUS_READY={bluez_dbus_ready}",
+    )
 
     g2_sec = _slice_section(suite_text, "=== GATE2_START ===", "=== GATE2_END ===")
+    cprxd_milestones: Dict[str, object] = parse_cprxd_milestones("")
     if expect_shas:
         if g2_sec is None:
             add_gate("g2_expected_shas", False, "GATE2 section missing/truncated")
@@ -457,10 +574,11 @@ def evaluate_gates(
                 f"matched={len(matches)}/{len(expect_shas)} mismatches={len(mismatches)}",
             )
 
-    # --- Gate 2: Wi-Fi Silicon Parity + Wire AC_VO + Touch RTT ---
+    # --- Gate 2: Wi-Fi Silicon Parity + Wire AC_VO + Touch RTT + cprxd [LIFE]/BOOT_STAGE ---
     if g2_sec is None:
         add_gate("g2_wifi_silicon_discipline", False, "GATE2 section missing/truncated")
         add_gate("g2_touch_rtt_and_acvo", False, "GATE2 section missing/truncated")
+        add_gate("g2_cprxd_lifecycle_and_zero_errors", False, "GATE2 section missing/truncated")
     else:
         sleep_auth = parse_scalar(g2_sec, "SLEEP_AUTH")
         beacon_int = parse_scalar(g2_sec, "HOSTAPD_BEACON_INT")
@@ -488,6 +606,32 @@ def evaluate_gates(
             )
         else:
             add_gate("g2_touch_rtt_and_acvo", False, f"ac_vo_wire={ac_vo_seen} EV_RTT missing")
+
+        cprx_sec = _slice_section(g2_sec, "--- CPRXD_TELEMETRY_START ---", "--- CPRXD_TELEMETRY_END ---")
+        cprx_errs = parse_scalar(g2_sec, "CPRXD_ERROR_COUNT")
+        cprx_trims = parse_scalar(g2_sec, "CPRXD_AUDIO_TRIMS")
+        if cprx_sec is None:
+            add_gate("g2_cprxd_lifecycle_and_zero_errors", False, "CPRXD_TELEMETRY section missing/truncated")
+        else:
+            cprxd_milestones = parse_cprxd_milestones(cprx_sec)
+            seen = cprxd_milestones["seen"]
+            required = [
+                "DAEMON_START",
+                "rtsp_accept",
+                "pair_verify_ok",
+                "SCREEN_FIRST_IDR",
+                "BT_COEX",
+                "SCREEN_CADENCE",
+            ]
+            if require_bt_handoff:
+                required.extend(["bt_page_sent", "iap2_wifi_sent", "mdns_ctrl_found"])
+            missing = [k for k in required if not seen.get(k)]
+            present = [k for k, v in seen.items() if v]
+            add_gate(
+                "g2_cprxd_lifecycle_and_zero_errors",
+                len(missing) == 0 and cprx_errs == "0" and cprx_trims == "0",
+                f"errors={cprx_errs} audio_trims={cprx_trims} missing={missing} seen={present} deltas={cprxd_milestones['deltas_ms']}",
+            )
 
     # --- Gate 3: RG16 DMABUF Rear Camera + FD Leaks ---
     if profile in ("smoke", "full"):
@@ -535,6 +679,7 @@ def evaluate_gates(
         bp = parse_scalar(g5_sec, "G5_BACKPRESSURE")
         ev_to = parse_scalar(g5_sec, "G5_EV_TIMEOUTS")
         trims = parse_scalar(g5_sec, "G5_AUDIO_TRIMS")
+        g5_err = parse_scalar(g5_sec, "G5_CPRXD_ERRORS")
         knob_m = re.search(
             r"--- G5_KNOB_BURST ---.*?GLREC_COUNTS hid_udp=(\d+) ev_tx=(\d+) ev_rx=(\d+) ev_rx_err=(\d+)",
             g5_sec,
@@ -552,8 +697,8 @@ def evaluate_gates(
             knob_detail = "knob_stats_missing"
         add_gate(
             "g5_siri_and_knob_coalescing",
-            bp == "0" and ev_to == "0" and trims == "0" and knob_ok,
-            f"backpressure={bp} timeouts={ev_to} trims={trims} knob=({knob_detail})",
+            bp == "0" and ev_to == "0" and trims == "0" and g5_err == "0" and knob_ok,
+            f"backpressure={bp} timeouts={ev_to} trims={trims} cprxd_err={g5_err} knob=({knob_detail})",
         )
 
     # --- Gate 6: Sustained Wireless CarPlay Soak ---
@@ -564,13 +709,14 @@ def evaluate_gates(
         else:
             disc = parse_scalar(g6_sec, "G6_DISCONNECTS")
             trims6 = parse_scalar(g6_sec, "G6_AUDIO_TRIMS")
+            err6 = parse_scalar(g6_sec, "G6_CPRXD_ERRORS")
             restarts = parse_scalar(g6_sec, "G6_SUPERVISE_RESTARTS")
             oops6 = parse_scalar(g6_sec, "G6_DMESG_OOPS")
             proc_ok, proc_issues = _check_soak_fd_leaks(g6_sec)
             add_gate(
                 "g6_sustained_soak_zero_leaks",
-                disc == "0" and trims6 == "0" and restarts == "0" and oops6 == "0" and proc_ok,
-                f"disconnects={disc} trims={trims6} restarts={restarts} oops={oops6} proc_issues={proc_issues}",
+                disc == "0" and trims6 == "0" and err6 == "0" and restarts == "0" and oops6 == "0" and proc_ok,
+                f"disconnects={disc} trims={trims6} cprxd_err={err6} restarts={restarts} oops={oops6} proc_issues={proc_issues}",
             )
 
     passed_all = all(g["passed"] for g in gates)
@@ -579,6 +725,7 @@ def evaluate_gates(
         "overall_pass": passed_all,
         "passed_count": sum(1 for g in gates if g["passed"]),
         "total_count": len(gates),
+        "cprxd_milestones": cprxd_milestones,
         "gates": gates,
     }
 
@@ -691,7 +838,9 @@ def run_selftest() -> int:
     assert validate_host_ip("192.0.2.10") == "192.0.2.10"
     assert validate_probe_url("http://192.0.2.10:8080/probes/") == "http://192.0.2.10:8080/probes"
 
-    # 2. Script rendering
+    # 2. Script rendering & UART2 Gate 1 line-length discipline
+    for g1_cmd in build_gate1_commands():
+        assert len(g1_cmd.encode("utf-8")) <= MAX_UART_LINE_BYTES, f"Gate 1 line too long: {g1_cmd!r}"
     script = build_gate_script(
         profile="full",
         iface="wlan0",
@@ -702,7 +851,7 @@ def run_selftest() -> int:
     assert "GATE2_START" in script and "GATE6_START" in script
     assert "check_sha /bin/greenlightd " in script
 
-    # 3. Positive full-profile evaluation
+    # 3. Positive full-profile evaluation (pure-GPL-3.0 cprxd + #64 direct BlueZ D-Bus)
     sample_g1 = "\n".join([
         "ETH0_COLD=down",
         "CMDLINE=console=ttymxc1,115200 cma=128M quiet rdinit=/init",
@@ -712,6 +861,8 @@ def run_selftest() -> int:
         "BOOT_VOL_HUD=0",
         "APLAY_RC=0",
         "ARECORD_RC=0",
+        "BTCTL_COUNT=0",
+        "BLUEZ_DBUS_READY=1",
     ])
     sample_suite = "\n".join([
         "=== GATE2_START ===",
@@ -721,6 +872,20 @@ def run_selftest() -> int:
         "HOSTAPD_UAPSD=0",
         "FLOW v6 TCP lport=41255 rport=50815 tx_pkts=600 tx_tos={0xc0:600} rx_tos={0x00:600}",
         "EV_RTT: n=284 avg=7.10ms p50=6.20ms p95=11.10ms p99=31.00ms max=52.00ms (>25ms=4 >40ms=1 >70ms=0)",
+        "--- CPRXD_TELEMETRY_START ---",
+        "[    4.120s LIFE  cprxd] DAEMON_START: version=0.1.0 neon=true iface=wlan0 hci=hci0 rtsp_port=7000",
+        "BOOT_STAGE stage=bt_page_sent ts_us=5100000 detail=AA:BB:CC:DD:EE:FF",
+        "BOOT_STAGE stage=iap2_wifi_sent ts_us=5850000 detail=AA:BB:CC:DD:EE:FF",
+        "BOOT_STAGE stage=mdns_ctrl_found ts_us=7200000 detail=iPhone",
+        "BOOT_STAGE stage=rtsp_accept ts_us=7350000 detail=[fe80::1]:51000",
+        "[    7.351s LIFE  cprxd] BT_COEX: state=0 reason=rtsp_accept path=/sys/bus/platform/devices/wl12xx.0.auto/bt_coex_state",
+        "BOOT_STAGE stage=pair_verify_ok ts_us=7420000 detail=CTRL-0001",
+        "BOOT_STAGE stage=screen_first_idr ts_us=7890000 detail=24576B",
+        "[    7.890s LIFE  cprxd] SCREEN_FIRST_IDR: bytes=24576",
+        "[   12.900s LIFE  cprxd] SCREEN_CADENCE: fps=60.0 frames=300 drops=0",
+        "--- CPRXD_TELEMETRY_END ---",
+        "CPRXD_ERROR_COUNT=0",
+        "CPRXD_AUDIO_TRIMS=0",
         "=== GATE2_END ===",
         "=== GATE3_START ===",
         "[fmt:ARGB8888_1X32/800x480@1/30 field:seq-bt]",
@@ -740,6 +905,7 @@ def run_selftest() -> int:
         "G5_BACKPRESSURE=0",
         "G5_EV_TIMEOUTS=0",
         "G5_AUDIO_TRIMS=0",
+        "G5_CPRXD_ERRORS=0",
         "--- G5_KNOB_BURST ---",
         "GLREC_COUNTS hid_udp=29 ev_tx=14 ev_rx=14 ev_rx_err=0 vpu_idr=0 vpu_lag1=0 vpu_lag2p=0 vpu_lag_max=0",
         "=== GATE5_END ===",
@@ -748,6 +914,7 @@ def run_selftest() -> int:
         "PROC_ROW tag=SOAK_END name=greenlightd pid=106 fds=45 rss_kb=21500",
         "G6_DISCONNECTS=0",
         "G6_AUDIO_TRIMS=0",
+        "G6_CPRXD_ERRORS=0",
         "G6_SUPERVISE_RESTARTS=0",
         "G6_DMESG_OOPS=0",
         "=== GATE6_END ===",
@@ -759,30 +926,54 @@ def run_selftest() -> int:
         [("/bin/greenlightd", "a" * 64)],
         require_cold_eth0=True,
         expect_soak=True,
+        require_bt_handoff=True,
     )
     assert res_ok["overall_pass"] is True, res_ok
-    assert res_ok["passed_count"] == res_ok["total_count"] == 10, res_ok
+    assert res_ok["passed_count"] == res_ok["total_count"] == 12, res_ok
+    ms = res_ok["cprxd_milestones"]
+    assert all(ms["seen"].values()), ms
+    assert ms["deltas_ms"]["bt_page_to_iap2_wifi_ms"] == 750.0, ms
+    assert ms["deltas_ms"]["rtsp_to_pair_verify_ms"] == 70.0, ms
+    assert ms["deltas_ms"]["rtsp_to_first_idr_ms"] == 540.0, ms
 
-    # 4. Fail-closed negative tests (P1-2)
-    def failed_set(g1: str, st: str, exp_soak: bool = True) -> set:
-        r = evaluate_gates(g1, st, "full", [("/bin/greenlightd", "a" * 64)], expect_soak=exp_soak)
+    # 4. Fail-closed negative tests (P1-2 + #64 BlueZ D-Bus + GPL-3.0 cprxd)
+    def failed_set(g1: str, st: str, exp_soak: bool = True, req_bt: bool = False) -> set:
+        r = evaluate_gates(
+            g1,
+            st,
+            "full",
+            [("/bin/greenlightd", "a" * 64)],
+            expect_soak=exp_soak,
+            require_bt_handoff=req_bt,
+        )
         assert r["overall_pass"] is False, f"expected fail: {r}"
         return {g["name"] for g in r["gates"] if not g["passed"]}
 
     assert "g1_zero_brick" in failed_set(sample_g1.replace("CMDLINE=console=ttymxc1,115200 cma=128M quiet rdinit=/init", "CMDLINE="), sample_suite)
     assert "g1_zero_brick" in failed_set(sample_g1.replace("rdinit=/init", "bench=1 rdinit=/init"), sample_suite)
+    assert "g1_bluez_dbus_zero_btctl" in failed_set(sample_g1.replace("BTCTL_COUNT=0", "BTCTL_COUNT=1"), sample_suite)
+    assert "g1_bluez_dbus_zero_btctl" in failed_set(sample_g1.replace("BLUEZ_DBUS_READY=1", "BLUEZ_DBUS_READY=0"), sample_suite)
+    assert "g2_cprxd_lifecycle_and_zero_errors" in failed_set(sample_g1, sample_suite.replace("CPRXD_ERROR_COUNT=0", "CPRXD_ERROR_COUNT=1"))
+    assert "g2_cprxd_lifecycle_and_zero_errors" in failed_set(sample_g1, sample_suite.replace("CPRXD_AUDIO_TRIMS=0", "CPRXD_AUDIO_TRIMS=1"))
+    assert "g2_cprxd_lifecycle_and_zero_errors" in failed_set(sample_g1, sample_suite.replace("DAEMON_START:", "OTHER_EVENT:"))
+    assert "g2_cprxd_lifecycle_and_zero_errors" in failed_set(sample_g1, sample_suite.replace("stage=pair_verify_ok", "stage=other"))
+    assert "g2_cprxd_lifecycle_and_zero_errors" in failed_set(sample_g1, sample_suite.replace("BT_COEX: state=0", "BT_COEX: state=1"))
+    assert "g2_cprxd_lifecycle_and_zero_errors" in failed_set(sample_g1, sample_suite.replace("SCREEN_CADENCE:", "OTHER_CADENCE:"))
+    assert "g2_cprxd_lifecycle_and_zero_errors" in failed_set(sample_g1, sample_suite.replace("stage=iap2_wifi_sent", "stage=other"), req_bt=True)
     assert "g3_rg16_dmabuf_camera" in failed_set(sample_g1, sample_suite.replace("G3_FD_AFTER gd=45 cam=10", "G3_FD_AFTER gd=49 cam=10"))
     assert "g3_rg16_dmabuf_camera" in failed_set(sample_g1, sample_suite.replace("G3_FD_BEFORE gd=45 cam=10", "G3_FD_BEFORE gd=0 cam=10").replace("G3_FD_AFTER gd=45 cam=10", "G3_FD_AFTER gd=0 cam=10"))
     assert "g4_gc2000_60fps_and_hot_screen" in failed_set(sample_g1, sample_suite.replace("G4_HOME_VOL_MISSED=0", "G4_HOME_VOL_MISSED=1"))
     assert "g5_siri_and_knob_coalescing" in failed_set(sample_g1, sample_suite.replace("ev_tx=14 ev_rx=14", "ev_tx=0 ev_rx=0"))
     assert "g5_siri_and_knob_coalescing" in failed_set(sample_g1, sample_suite.replace("hid_udp=29 ev_tx=14", "hid_udp=29 ev_tx=35"))
+    assert "g5_siri_and_knob_coalescing" in failed_set(sample_g1, sample_suite.replace("G5_CPRXD_ERRORS=0", "G5_CPRXD_ERRORS=1"))
     assert "g6_sustained_soak_zero_leaks" in failed_set(sample_g1, sample_suite.replace("=== GATE6_END ===", ""))
     assert "g6_sustained_soak_zero_leaks" in failed_set(sample_g1, sample_suite.split("=== GATE6_START ===")[0], exp_soak=True)
     assert "g6_sustained_soak_zero_leaks" in failed_set(sample_g1, sample_suite.replace("tag=SOAK_END name=greenlightd pid=106 fds=45", "tag=SOAK_END name=greenlightd pid=209 fds=45"))
     assert "g6_sustained_soak_zero_leaks" in failed_set(sample_g1, sample_suite.replace("tag=SOAK_END name=greenlightd pid=106 fds=45", "tag=SOAK_END name=greenlightd pid=106 fds=0"))
     assert "g6_sustained_soak_zero_leaks" in failed_set(sample_g1, sample_suite.replace("PROC_ROW tag=SOAK_END name=greenlightd pid=106 fds=45 rss_kb=21500\n", ""))
+    assert "g6_sustained_soak_zero_leaks" in failed_set(sample_g1, sample_suite.replace("G6_CPRXD_ERRORS=0", "G6_CPRXD_ERRORS=2"))
 
-    print("BENCH_HIL_SMOKE_SELFTEST_OK (14 input-validation + 10/10 positive + 12/12 fail-closed negative checks passed)")
+    print("BENCH_HIL_SMOKE_SELFTEST_OK (14 input-validation + 12/12 positive + 23/23 fail-closed negative checks passed)")
     return 0
 
 
@@ -804,6 +995,7 @@ def main() -> int:
     ap.add_argument("--max-touch-p50-ms", type=float, default=12.0)
     ap.add_argument("--max-touch-p95-ms", type=float, default=25.0)
     ap.add_argument("--require-cold-eth0", action="store_true", help="Fail Gate 1 unless eth0 is down before staging")
+    ap.add_argument("--require-bt-handoff", action="store_true", help="Require cold-boot BT->Wi-Fi stages (bt_page_sent, iap2_wifi_sent, mdns_ctrl_found)")
     args = ap.parse_args()
 
     if args.selftest:
@@ -858,17 +1050,7 @@ def main() -> int:
 
         uart = UartSession(args.uart)
         try:
-            g1_cmds = [
-                "echo ETH0_COLD=$(cat /sys/class/net/eth0/operstate 2>/dev/null)",
-                "echo CMDLINE=$(cat /proc/cmdline)",
-                "echo MMCBLK=$(ls /dev/mmcblk* 2>/dev/null | wc -l)",
-                "echo MTD=$(ls /dev/mtd* 2>/dev/null | wc -l)",
-                "echo OOPS=$(dmesg | grep -icE 'oops|BUG:|Call Trace|kernel panic')",
-                "echo BOOT_VOL_HUD=$(awk '/^\\[[0-5]?[0-9]\\./' /tmp/greenlightd.log 2>/dev/null | grep -ic 'VOL_HUD')",
-                "dd if=/dev/zero bs=4096 count=48 2>/dev/null | aplay -q -D hw:0,0 -f S16_LE -r 48000 -c 2; echo APLAY_RC=$?",
-                "arecord -q -D plughw:0,0 -f S16_LE -r 16000 -c 1 -d 1 /tmp/hil_mic.wav; echo ARECORD_RC=$?; rm -f /tmp/hil_mic.wav",
-            ]
-            g1_out = uart.run_commands(g1_cmds, "HIL_G1_DONE", timeout_s=20.0)
+            g1_out = uart.run_commands(build_gate1_commands(), "HIL_G1_DONE", timeout_s=20.0)
             (out_dir / "gate1.log").write_text(g1_out, encoding="utf-8")
 
             stage_cmds = ["mkdir -p /tmp/hil"]
@@ -899,6 +1081,7 @@ def main() -> int:
             max_touch_p95_ms=args.max_touch_p95_ms,
             require_cold_eth0=args.require_cold_eth0,
             expect_soak=expect_soak,
+            require_bt_handoff=args.require_bt_handoff,
         )
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(summary, indent=2))
