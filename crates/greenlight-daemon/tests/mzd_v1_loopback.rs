@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Fast (`< 5 s`) Fork A / B / C loopback integration suite for `greenlightd` against `mzd-kit` v1
+//! and `cprxd` `IPC_V1`:
+//!
+//! 1. `fork_abc_in_process_loopback`: always runs (macOS, Linux, isolated CI/Docker) against an
+//!    in-process mock `mzdd` (`/run/mzd/*`) + mock `cprxd` (`/run/cprxd/{control,hid}.sock`).
+//! 2. `fork_c_live_mzdd_sim_loopback`: spawns the real sibling `mzdd-sim` binary when available
+//!    (via `$MZD_SIM_BIN` or relative `../../../mzd-kit/target/{debug,release}/mzdd-sim`) and
+//!    verifies live `CmdGuestReady(GUEST_CAP_REVERSE_RENDER)`, `mzdd`-owned `healthy`,
+//!    `EvtVolumeUi`, `INPUT_FLAG_L1_CONSUMED`, `CmdSetNightTrimStep`, `CmdSetRadioCoex`, and
+//!    Reverse -> `CmdReversePresented` with zero eviction in `< 1 s`.
+
+use greenlight_carplay::{
+    ButtonRouterConfig, ContinuityCommand, ContinuityEnvelope, ContinuityEvent, ContinuityMessage,
+    ContinuityUnixConn, DEFAULT_CARPLAY_CMD_UDP_ADDR, DEFAULT_CARPLAY_EVT_UDP_ADDR,
+};
+use greenlight_daemon::carplay_hid::CarPlayHidSender;
+use greenlight_daemon::mzd_adapter::{
+    MzdGuestClient, gl_vehicle_key_to_mzd, mzd_hello_to_kodo_vehicle_state, mzd_vol_to_kodo,
+    mzd_volume_ui_to_kodo_input,
+};
+use greenlight_daemon::subsystems::GuestSubsystems;
+use greenlight_daemon::subsystems::unix_ipc::ContinuityIpcBridge;
+use greenlight_hal::VehicleSettingKey as GlVehicleSettingKey;
+use greenlight_kodo::state::{
+    AudioStream as KodoAudioStream, KodoEngine, KodoVehicleState, VolHudPhase,
+};
+use mzd_protocol::{
+    AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream as MzdAudioStream, CapabilitySupport,
+    GUEST_CAP_REVERSE_RENDER, GuestStorageBacking, GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE,
+    HalAck, HalCommand, HalEvent, HalFrame, HalHello, HalServer, INPUT_FLAG_L1_CONSUMED,
+    INPUT_SOCK_FILE, InputServer, MzdFlags, MzdInputEvent, ReverseSource, RotaryId, STATE_SHM_FILE,
+    SimInject, StateShmWriter, StateSnapshot, VehicleRegion, VehicleSettingDescriptor,
+    VehicleSettingKey, VehicleSettingValue, VolumeEventOrigin, VolumeUiEvent,
+};
+use std::fs;
+use std::os::unix::net::{UnixDatagram, UnixListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            % 1_000_000;
+        let dir =
+            std::env::temp_dir().join(format!("gl-v1-{tag}-{}-{seq}-{ns}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn fork_abc_in_process_loopback() {
+    let tmp = TempDirGuard::new("abc");
+    let mzd_dir = tmp.path().join("mzd");
+    let cprxd_dir = tmp.path().join("cprxd");
+    fs::create_dir_all(&mzd_dir).unwrap();
+    fs::create_dir_all(&cprxd_dir).unwrap();
+
+    // 1. Mock Layer-1 `mzdd` endpoints under `mzd_dir`
+    let init_snap = StateSnapshot {
+        flags: MzdFlags::HAL_READY,
+        backlight_pct: 60,
+        volume: 18,
+        max_volume: 63,
+        ..Default::default()
+    };
+    let mut shm_w = StateShmWriter::create(&mzd_dir.join(STATE_SHM_FILE), &init_snap).unwrap();
+    let mut inp_srv = InputServer::bind(&mzd_dir.join(INPUT_SOCK_FILE)).unwrap();
+    let hal_srv = HalServer::bind(&mzd_dir.join(HAL_SOCK_FILE)).unwrap();
+
+    // 2. Mock quarantined `cprxd` endpoints under `cprxd_dir`
+    let ctl_sock = cprxd_dir.join("control.sock");
+    let hid_sock = cprxd_dir.join("hid.sock");
+    let ctl_listener = UnixListener::bind(&ctl_sock).unwrap();
+    ctl_listener.set_nonblocking(true).unwrap();
+    let hid_rx = UnixDatagram::bind(&hid_sock).unwrap();
+    hid_rx
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+
+    let mzd_dir_srv = mzd_dir.clone();
+    let mzd_thread = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut hal_conn = None;
+        let mut cmds = Vec::new();
+        while Instant::now() < deadline {
+            let _ = inp_srv.accept_ready();
+            if hal_conn.is_none()
+                && let Ok(Some(c)) = hal_srv.accept_nonblocking()
+            {
+                let hello = HalHello {
+                    board_id: "mazda-gen1-loopback".into(),
+                    display: [800, 480],
+                    has_backup_camera: true,
+                    has_carplay: true,
+                    has_tuner: true,
+                    has_hud: true,
+                    hud_support: CapabilitySupport::Verified,
+                    hud_live_tx_enabled: true,
+                    bose_amp: true,
+                    max_volume: 63,
+                    region: VehicleRegion::NorthAmerica,
+                    boot1_bytes: 0,
+                    verified_eq_mask: AudioEqParam::Bass.mask_bit()
+                        | AudioEqParam::Centerpoint.mask_bit(),
+                    verified_bcm_mask: VehicleSettingKey::WalkAwayLock.mask_bit(),
+                    audio_eq: vec![AudioEqDescriptor {
+                        param: AudioEqParam::Bass,
+                        support: CapabilitySupport::Verified,
+                        min: -6,
+                        max: 6,
+                        default: 0,
+                        live_tx: true,
+                    }],
+                    vehicle_settings: vec![VehicleSettingDescriptor {
+                        key_id: VehicleSettingKey::WalkAwayLock,
+                        key: "walk_away_lock".into(),
+                        support: CapabilitySupport::Verified,
+                        value_kind: 0,
+                        live_tx: true,
+                    }],
+                    guest_storage: GuestStorageInfo {
+                        path: mzd_dir_srv.join("guest").to_string_lossy().into_owned(),
+                        backing: GuestStorageBacking::Memory,
+                        quota_bytes: 64 * 1024 * 1024,
+                    },
+                };
+                let _ = c.send_hello(hello);
+                hal_conn = Some(c);
+            }
+            if let Some(ref mut c) = hal_conn {
+                match c.try_recv() {
+                    Ok(Some(HalFrame::Command { id, want_ack, cmd })) => {
+                        match &cmd {
+                            HalCommand::GuestReady { caps } => {
+                                assert_eq!(*caps, GUEST_CAP_REVERSE_RENDER);
+                                let _ = fs::write(mzd_dir_srv.join(HEALTHY_FILE), b"ready\n");
+                                let mut s = init_snap;
+                                s.flags |= MzdFlags::GUEST_READY;
+                                shm_w.publish(&s);
+                                // Emit silent boot sync + Nav volume + UserMute while Nav-latched
+                                let _ = c.send_event(HalEvent::VolumeUi(VolumeUiEvent {
+                                    display_stream: MzdAudioStream::Media,
+                                    latched_stream: MzdAudioStream::Media,
+                                    level: 18,
+                                    max_level: 63,
+                                    music_muted: true,
+                                    show_overlay: false,
+                                    event_origin: VolumeEventOrigin::HardwareSync,
+                                }));
+                                let _ = c.send_event(HalEvent::VolumeUi(VolumeUiEvent {
+                                    display_stream: MzdAudioStream::Nav,
+                                    latched_stream: MzdAudioStream::Nav,
+                                    level: 32,
+                                    max_level: 63,
+                                    music_muted: true,
+                                    show_overlay: true,
+                                    event_origin: VolumeEventOrigin::UserKnob,
+                                }));
+                                let _ = c.send_event(HalEvent::VolumeUi(VolumeUiEvent {
+                                    display_stream: MzdAudioStream::Media,
+                                    latched_stream: MzdAudioStream::Nav,
+                                    level: 18,
+                                    max_level: 63,
+                                    music_muted: false,
+                                    show_overlay: true,
+                                    event_origin: VolumeEventOrigin::UserMute,
+                                }));
+                                // Also emit an L1-consumed volume input to confirm flag propagation
+                                let mut ev = MzdInputEvent::rotary(50, RotaryId::Volume, 1, 0);
+                                ev.flags |= INPUT_FLAG_L1_CONSUMED;
+                                inp_srv.broadcast(&ev);
+                            }
+                            HalCommand::ReversePresented => {
+                                if want_ack {
+                                    let _ = c.send_ack(
+                                        id,
+                                        HalAck {
+                                            status: AckStatus::Ok,
+                                            detail: "presented".into(),
+                                            persisted: false,
+                                        },
+                                    );
+                                }
+                                cmds.push(cmd);
+                                break;
+                            }
+                            _ => {}
+                        }
+                        if want_ack {
+                            let _ = c.send_ack(
+                                id,
+                                HalAck {
+                                    status: AckStatus::Ok,
+                                    detail: "ok".into(),
+                                    persisted: false,
+                                },
+                            );
+                        }
+                        cmds.push(cmd);
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        cmds
+    });
+
+    // 3. Connect Guest client to `mzdd` + `cprxd`
+    let mut mzd = MzdGuestClient::new(&mzd_dir);
+    assert!(mzd.connect_with_wait(Duration::from_secs(1)));
+    assert!(!mzd_dir.join(HEALTHY_FILE).exists());
+    assert!(mzd.signal_guest_ready(GUEST_CAP_REVERSE_RENDER));
+
+    let mut bridge = ContinuityIpcBridge::connect_at(
+        &ctl_sock,
+        false,
+        DEFAULT_CARPLAY_EVT_UDP_ADDR,
+        DEFAULT_CARPLAY_CMD_UDP_ADDR,
+    );
+    assert!(bridge.is_connected());
+    assert!(!bridge.has_udp_fallback());
+
+    let (ctl_stream, _) = ctl_listener.accept().unwrap();
+    ctl_stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    let mut cprxd_srv = ContinuityUnixConn::new(ctl_stream);
+
+    // 4. Drive `KodoEngine` + `GuestSubsystems` with `mzdd` & `cprxd` traffic
+    let mut engine = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // Receive Hello + 3 VolumeUi events from `mzdd`
+    let mut frames = Vec::new();
+    let mut saw_hello = false;
+    let mut vol_events = 0usize;
+    let mut veh_state = KodoVehicleState::default();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline && (!saw_hello || vol_events < 3) {
+        mzd.drain_hal(&mut frames);
+        for f in frames.drain(..) {
+            match f {
+                HalFrame::Hello(h) => {
+                    saw_hello = true;
+                    veh_state = mzd_hello_to_kodo_vehicle_state(&h, &veh_state);
+                }
+                HalFrame::Event(HalEvent::VolumeUi(ui)) => {
+                    vol_events += 1;
+                    engine.handle_input(mzd_volume_ui_to_kodo_input(ui), 1.0 + vol_events as f64);
+                    if vol_events == 1 {
+                        assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+                        assert!(engine.frame().music_muted);
+                    }
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_hello);
+    assert_eq!(vol_events, 3);
+    assert!(veh_state.bose_amp_present);
+    assert!(veh_state.hud_verified);
+    assert!(mzd.read_state().is_guest_ready());
+    assert!(mzd_dir.join(HEALTHY_FILE).is_file());
+    // After Nav knob + Music UserMute, Kodo stays latched on Nav and unmutes Music!
+    assert_eq!(engine.frame().vol_stream, KodoAudioStream::Nav);
+    assert_eq!(engine.latched_vol_stream(), Some(KodoAudioStream::Nav));
+    assert!(!engine.frame().music_muted);
+
+    // Verify L1-consumed input flag reached `input.sock`
+    let mut inputs = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline && inputs.is_empty() {
+        mzd.drain_input(&mut inputs);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(inputs.len(), 1);
+    assert_ne!(inputs[0].flags & INPUT_FLAG_L1_CONSUMED, 0);
+
+    // Fork B: `cprxd` emits RadioPriority(true) -> Guest forwards SetRadioCoex(true) to `mzdd`
+    cprxd_srv
+        .send(&ContinuityEnvelope::event(
+            100,
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+        ))
+        .unwrap();
+    let mut cevs = Vec::new();
+    let _ = bridge.poll_events(&mut cevs, 8);
+    assert_eq!(cevs.len(), 1);
+    for ev in cevs.drain(..) {
+        subsys.on_continuity_event(ev, 100, &mut engine, 2.0);
+    }
+
+    // Fork B: Pairing management -> `cprxd`
+    subsys.on_set_pairing_mode(true);
+    subsys.on_forget_carplay_device(
+        Some("02:00:00:00:00:01".into()),
+        None,
+        false,
+        101,
+        &mut engine,
+        2.1,
+    );
+    subsys.on_clear_carplay_pairings(false, 102, &mut engine, 2.2);
+    while let Some(cmd) = subsys.outbox_continuity.pop_front() {
+        assert!(!bridge.send_command(105, cmd));
+    }
+    assert_eq!(
+        cprxd_srv.recv().unwrap().unwrap().body,
+        ContinuityMessage::Command(ContinuityCommand::SetPairingMode { active: true })
+    );
+    assert_eq!(
+        cprxd_srv.recv().unwrap().unwrap().body,
+        ContinuityMessage::Command(ContinuityCommand::ForgetDevice {
+            bt_mac: Some("02:00:00:00:00:01".into()),
+            controller_id: None,
+        })
+    );
+    assert_eq!(
+        cprxd_srv.recv().unwrap().unwrap().body,
+        ContinuityMessage::Command(ContinuityCommand::ClearPairings)
+    );
+
+    // Fork B: HID DGRAM to `/run/cprxd/hid.sock`
+    let hid_tx = CarPlayHidSender::open_at(hid_sock, false);
+    hid_tx.send("K 1 0 0 0 0 1");
+    let mut hid_buf = [0u8; 64];
+    let n = hid_rx.recv(&mut hid_buf).unwrap();
+    assert_eq!(&hid_buf[..n], b"K 1 0 0 0 0 1");
+
+    // Fork B: `cprxd` disconnect restores balanced coex (`SetRadioCoex { wifi_priority: false }`)
+    drop(cprxd_srv);
+    let poll = bridge.poll_events(&mut cevs, 8);
+    assert!(poll.unix_disconnected);
+    subsys.on_continuity_disconnected(110, &mut engine, 2.3);
+
+    // Flush HAL outbox (`SetRadioCoex(true)`, `SetRadioCoex(false)`) + Fork C commands
+    while let Some(cmd) = subsys.outbox_hal.pop_front() {
+        assert!(mzd.send_cmd_ack(cmd).is_some());
+    }
+    assert!(
+        mzd.send_cmd_ack(HalCommand::SetNightTrimStep { step: -3 })
+            .is_some()
+    );
+    let key_id = gl_vehicle_key_to_mzd(GlVehicleSettingKey::WalkAwayLock);
+    assert!(
+        mzd.send_cmd_ack(HalCommand::SetVehicleSetting {
+            key_id,
+            key: key_id.as_str().into(),
+            value: VehicleSettingValue::Bool(true),
+        })
+        .is_some()
+    );
+    assert!(mzd.send_reverse_presented());
+
+    let received = mzd_thread.join().unwrap();
+    assert!(received.contains(&HalCommand::GuestReady {
+        caps: GUEST_CAP_REVERSE_RENDER
+    }));
+    assert!(received.contains(&HalCommand::SetRadioCoex {
+        wifi_priority: true
+    }));
+    assert!(received.contains(&HalCommand::SetRadioCoex {
+        wifi_priority: false
+    }));
+    assert!(received.contains(&HalCommand::SetNightTrimStep { step: -3 }));
+    assert!(received.contains(&HalCommand::SetVehicleSetting {
+        key_id: VehicleSettingKey::WalkAwayLock,
+        key: "walk_away_lock".into(),
+        value: VehicleSettingValue::Bool(true),
+    }));
+    assert!(received.contains(&HalCommand::ReversePresented));
+}
+
+fn find_mzdd_sim_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("MZD_SIM_BIN").filter(|v| !v.is_empty()) {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "../../../mzd-kit/target/debug/mzdd-sim",
+        "../../../mzd-kit/target/release/mzdd-sim",
+    ] {
+        let cand = manifest_dir.join(rel);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn send_cmd_expect_ack(
+    client: &mut MzdGuestClient,
+    cmd: HalCommand,
+    expected: AckStatus,
+    collected_events: &mut Vec<HalEvent>,
+) {
+    let id = client.send_cmd_ack(cmd).expect("send hal cmd");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut frames = Vec::new();
+    while Instant::now() < deadline {
+        client.drain_hal(&mut frames);
+        for f in frames.drain(..) {
+            match f {
+                HalFrame::Ack { id: got, ack } if got == id => {
+                    assert_eq!(ack.status, expected, "unexpected ack detail={}", ack.detail);
+                    return;
+                }
+                HalFrame::Event(ev) => collected_events.push(ev),
+                _ => {}
+            }
+        }
+        client.wait_readable(20);
+    }
+    panic!("timed out waiting for HAL Ack id={id}");
+}
+
+#[test]
+fn fork_c_live_mzdd_sim_loopback() {
+    let Some(sim_bin) = find_mzdd_sim_bin() else {
+        eprintln!(
+            "skipping live mzdd-sim loopback (MZD_SIM_BIN not set and sibling binary absent)"
+        );
+        return;
+    };
+
+    let tmp = TempDirGuard::new("sim");
+    let run_dir = tmp.path().join("run");
+    let guest_dir = tmp.path().join("guest");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(&guest_dir).unwrap();
+
+    let child = Command::new(&sim_bin)
+        .arg("--run-dir")
+        .arg(&run_dir)
+        .arg("--guest-dir")
+        .arg(&guest_dir)
+        .arg("--bose")
+        .arg("--with-hud")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mzdd-sim");
+    let _guard = ChildGuard(child);
+
+    let mut client = MzdGuestClient::new(&run_dir);
+    assert!(
+        client.connect_with_wait(Duration::from_secs(2)),
+        "failed to connect to live mzdd-sim under {}",
+        run_dir.display()
+    );
+
+    // 1. Drain EvtHello & verify capabilities
+    let mut frames = Vec::new();
+    let mut got_hello = false;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline && !got_hello {
+        client.drain_hal(&mut frames);
+        for f in frames.drain(..) {
+            if matches!(f, HalFrame::Hello(_)) {
+                got_hello = true;
+            }
+        }
+        if !got_hello {
+            client.wait_readable(20);
+        }
+    }
+    assert!(got_hello, "mzdd-sim must emit EvtHello on connect");
+
+    // 2. CmdGuestReady(GUEST_CAP_REVERSE_RENDER) -> mzdd-sim sets GUEST_READY & creates `healthy`
+    let mut events = Vec::new();
+    send_cmd_expect_ack(
+        &mut client,
+        HalCommand::GuestReady {
+            caps: GUEST_CAP_REVERSE_RENDER,
+        },
+        AckStatus::Ok,
+        &mut events,
+    );
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline
+        && (!client.read_state().is_guest_ready() || !run_dir.join(HEALTHY_FILE).is_file())
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(client.read_state().is_guest_ready());
+    assert!(run_dir.join(HEALTHY_FILE).is_file());
+
+    // 3. CmdSetNightTrimStep(-3) & CmdSetRadioCoex(true/false) -> Ack::Ok
+    send_cmd_expect_ack(
+        &mut client,
+        HalCommand::SetNightTrimStep { step: -3 },
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut client,
+        HalCommand::SetRadioCoex {
+            wifi_priority: true,
+        },
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut client,
+        HalCommand::SetRadioCoex {
+            wifi_priority: false,
+        },
+        AckStatus::Ok,
+        &mut events,
+    );
+
+    // 4. SimInject Volume rotary -> real EvtVolumeUi + INPUT_FLAG_L1_CONSUMED on input.sock
+    events.clear();
+    send_cmd_expect_ack(
+        &mut client,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::rotary(
+            200,
+            RotaryId::Volume,
+            2,
+            0,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline && !events.iter().any(|e| matches!(e, HalEvent::VolumeUi(_))) {
+        client.drain_hal(&mut frames);
+        for f in frames.drain(..) {
+            if let HalFrame::Event(ev) = f {
+                events.push(ev);
+            }
+        }
+        client.wait_readable(20);
+    }
+    let vol_ui = events
+        .iter()
+        .find_map(|e| match e {
+            HalEvent::VolumeUi(ui) => Some(*ui),
+            _ => None,
+        })
+        .expect("mzdd-sim must emit EvtVolumeUi on volume knob turn");
+    assert!(vol_ui.show_overlay);
+    let mut engine = KodoEngine::new_live();
+    engine.handle_input(mzd_volume_ui_to_kodo_input(vol_ui), 1.0);
+    assert_ne!(engine.frame().vol_phase, VolHudPhase::Hidden);
+    assert_eq!(
+        engine.frame().vol_level,
+        mzd_vol_to_kodo(vol_ui.level, vol_ui.max_level, false)
+    );
+
+    let mut inputs = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline && inputs.is_empty() {
+        client.drain_input(&mut inputs);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        inputs
+            .iter()
+            .any(|ev| (ev.flags & INPUT_FLAG_L1_CONSUMED) != 0),
+        "mzdd-sim must flag L1-consumed volume inputs with INPUT_FLAG_L1_CONSUMED"
+    );
+
+    // 5. SimInject Reverse -> CmdReversePresented -> Ack::Ok with zero DRM failover eviction!
+    send_cmd_expect_ack(
+        &mut client,
+        HalCommand::SimInject(SimInject::Reverse {
+            engaged: true,
+            source: ReverseSource::Sim,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    assert!(client.read_state().is_reverse());
+    assert!(!client.read_state().is_drm_failover());
+    send_cmd_expect_ack(
+        &mut client,
+        HalCommand::ReversePresented,
+        AckStatus::Ok,
+        &mut events,
+    );
+    assert!(!client.read_state().is_drm_failover());
+    send_cmd_expect_ack(
+        &mut client,
+        HalCommand::SimInject(SimInject::Reverse {
+            engaged: false,
+            source: ReverseSource::Sim,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    assert!(!client.read_state().is_reverse());
+}

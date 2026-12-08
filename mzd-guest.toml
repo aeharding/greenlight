@@ -31,3 +31,7 @@ hal_sock = true
 camera_sock = true
 video_sock = true
 carplay_sock = true
+
+[[layers]]
+id = "cprxd"
+optional = true

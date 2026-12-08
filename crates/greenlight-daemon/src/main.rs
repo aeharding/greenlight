@@ -8,21 +8,32 @@
 //! - `--mzd-smoke [run_dir]`: Headless `/run/mzd/*` protocol smoke test against `mzdd-sim`/`mzdd`.
 //! - `--sim` (host): Desktop simulator self-test verifying Open Car HAL + Reverse override.
 
-#[macro_use]
-mod log_ts;
-mod carplay_hid;
+#[allow(unused_macros)]
+macro_rules! gl_log {
+    ($($arg:tt)*) => {
+        greenlight_daemon::gl_log!($($arg)*)
+    };
+}
+
+#[allow(unused_macros)]
+macro_rules! gl_warn {
+    ($($arg:tt)*) => {
+        greenlight_daemon::gl_warn!($($arg)*)
+    };
+}
+
+use greenlight_daemon::mzd_adapter;
+#[cfg(target_os = "linux")]
+use greenlight_daemon::{carplay_hid, guest_storage, log_ts, subsystems};
+
 #[cfg(target_os = "linux")]
 mod display;
-mod guest_storage;
-mod health;
 #[cfg(target_os = "linux")]
 mod input;
 mod kodo_host;
 mod maps;
 mod media;
-mod mzd_adapter;
 mod pairing;
-mod subsystems;
 #[cfg(target_os = "linux")]
 mod supervisor;
 #[cfg(target_os = "linux")]

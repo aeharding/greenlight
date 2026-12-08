@@ -11,7 +11,7 @@
 Greenlight OS enforces a strict **Layer-1 / Layer-2 repository & ABI boundary** verified on every commit by `scripts/check-safety-invariants.sh --strict`:
 
 - **Layer 1 ([`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)):** Owns all Mazda Connect Gen-1 silicon and OEM buses (Renesas VIP SPI, `DO_WDI` watchdog, GPIO43 Reverse, LVDS UART1 touch/backlight, UART5 RDS, ADV7182/IPU2 60p VDIC camera capture, CODA960 H.264 decode, TI WL1285Q Wi-Fi/BT, Apple MFi 2.0C, TAU/Bose audio routing, crash-safe persistence, and zero-brick boot).
-- **Layer 2 (`aeharding/greenlight`):** Hardware-agnostic pure-Rust infotainment Guest speaking exclusively to `/run/mzd/*` (`mzd-protocol`, pinned by [`mzd-kit.lock`](../mzd-kit.lock)), `GL_CONTINUITY_SOCK` (`cprxd`), standard Linux DRM/KMS + GBM/EGL (`$MZD_DRM_DEVICE`), and ALSA. Every crate builds and passes its full unit/simulation test suite on macOS and Linux with zero hardware access.
+- **Layer 2 (`aeharding/greenlight`):** Hardware-agnostic pure-Rust infotainment Guest connecting strictly as a client to L1-bound `/run/mzd/*` (`mzd-protocol`, pinned by [`mzd-kit.lock`](../mzd-kit.lock)), `cprxd`-bound `/run/cprxd/{control,hid}.sock`, standard Linux DRM/KMS + GBM/EGL (`$MZD_DRM_DEVICE`), and ALSA. Guests never bind sockets or write files inside `/run/mzd/` (`mzdd` owns `/run/mzd/healthy` and `mzd-cam` owns `/run/mzd/camera.shm`). Every crate builds and passes its full unit/simulation test suite on macOS and Linux with zero hardware access.
 
 ---
 
@@ -19,12 +19,14 @@ Greenlight OS enforces a strict **Layer-1 / Layer-2 repository & ABI boundary** 
 
 | Endpoint | Direction | Wire Format | Purpose |
 |---|---|---|---|
-| `/run/mzd/state.shm` | `mzdd` → Guest | 64 B `MZDS` atomic seqlock (`< 50 ns`) | Zero-syscall 60 Hz Reverse, ACC, brightness, scrim, volume & CAN snapshot |
-| `/run/mzd/input.sock` | `mzdd` → Guest | 16 B binary `SOCK_SEQPACKET` (`< 5 µs`) | LVDS multi-touch, Commander/Volume dials & all 18 Mazda buttons |
-| `/run/mzd/hal.sock` | Bidirectional | Binary C-ABI + 4 B-aligned TLV | Control commands, capabilities, RDS, HUD, BT pairing, lifecycle & shutdown quiesce |
-| `/run/mzd/camera.sock` | `mzd-cam` → Guest | `SOCK_SEQPACKET` + `SCM_RIGHTS` DMABUF | Zero-copy `'RG16'` (`800×480` 60p VDIC / 30i weave) rear camera frames |
-| `/run/mzd/video.sock` | `mzd-vpu` → Guest | `SOCK_SEQPACKET` + `SCM_RIGHTS` DMABUF | Zero-copy CODA960 `'NV12'`/`'YU12'` CarPlay video frames |
-| `GL_CONTINUITY_SOCK` | `cprxd` ↔ Guest | Unix `SOCK_STREAM` NDJSON (`v1`) | Wireless CarPlay Continuity modes, route guidance, calls & HID bridge |
+| `/run/mzd/state.shm` | `mzdd` → Guest (RO) | 64 B `MZDS` atomic seqlock (`< 50 ns`) | Zero-syscall 60 Hz Reverse, ACC, brightness, scrim, volume & CAN snapshot |
+| `/run/mzd/input.sock` | `mzdd` → Guest (L1-bound) | 16 B binary `SOCK_SEQPACKET` (`< 5 µs`) | LVDS multi-touch, Commander/Volume dials & all 18 Mazda buttons (`INPUT_FLAG_L1_CONSUMED`) |
+| `/run/mzd/hal.sock` | Bidirectional (L1-bound) | Binary C-ABI + 4 B-aligned TLV | `CmdGuestReady(CAP_REVERSE_RENDER)`, `CmdReversePresented`, `EvtVolumeUi`, `SetNightTrimStep`, `SetRadioCoex`, RDS, HUD, BT & quiesce |
+| `/run/mzd/camera.sock` | `mzd-cam` → Guest (L1-bound) | `SOCK_SEQPACKET` + `SCM_RIGHTS` DMABUF | Zero-copy `'RG16'` (`800×480` 60p VDIC / 30i weave) rear camera frames |
+| `/run/mzd/camera.shm` | `mzd-cam` → Guest (RO) | 1.38 MiB 2-slot ping-pong RGB565 SHM | Read-only fallback rear camera ring owned by `mzd-cam` |
+| `/run/mzd/video.sock` | `mzd-vpu` → Guest (L1-bound) | `SOCK_SEQPACKET` + `SCM_RIGHTS` DMABUF | Zero-copy CODA960 `'NV12'`/`'YU12'` CarPlay video frames |
+| `/run/cprxd/control.sock` | `cprxd` ↔ Guest (`cprxd`-bound) | Unix `SOCK_STREAM` NDJSON (`v1`) | Wireless CarPlay Continuity modes, `RadioPriority`, pairing control, route guidance & calls |
+| `/run/cprxd/hid.sock` | Guest → `cprxd` (`cprxd`-bound) | Unix `SOCK_DGRAM` ASCII (`<= 128 B`) | Low-latency multi-touch (`T`/`MT`), Commander knob (`K`) & keyframe (`M`) bridge |
 | `$MZD_GUEST_DIR` | Guest local | Atomic JSON (`O_NOFOLLOW` + `fsync`) | Crash-safe Guest UI preferences synced inside `mzd-kit`'s 250 ms ACC-OFF window |
 
 ---
@@ -58,4 +60,4 @@ Greenlight OS keeps a strict clean-room receiver boundary — **no proprietary o
   - `tokens.rs`: ISO 15008 typography scale (`>= 22 px` floor), Kodo Obsidian color palette, stroke weights, and anchor constants.
   - `layout.rs`: Unified `HitRect` + anchor geometry shared by `renderer/*` draw calls, `state/step.rs` spring targets, and `state/touch.rs` hit-testing, with unit tests guaranteeing every interactive visual anchor lands strictly inside its `HitRect`.
 - **Real-Car Ergonomics:** Macro Right Crescent Volume HUD v2 (`20 px` arc, `56 px` stream icon, strictly monotonic `v^0.68` perceptual audio taper with exact inverse touch drag, flat Daylight Pearl on bright video vs Night OLED cushion on native dark screens, Quiescent Slate Mute).
-- **Bose & Non-Bose Audio Parity:** Unified `VolumeHudSync` latch in `greenlight-kodo` preserves Music-only mute across active Nav/Phone latches and suppresses unsolicited boot/stream-switch HUD flashes.
+- **Bose & Non-Bose Audio Parity:** `greenlightd` consumes `mzdd`'s semantic, L1-deglitched `EvtVolumeUi` (`display_stream`, `latched_stream`, `music_muted`, `show_overlay`, `event_origin`) and skips `INPUT_FLAG_L1_CONSUMED` volume/mute inputs, preserving Music-only mute across active Nav/Phone latches and suppressing boot/stream-switch HUD flashes.

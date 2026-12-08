@@ -289,18 +289,63 @@ mod tests {
 pub mod linux {
     use super::*;
     use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
+    use std::path::Path;
     use std::sync::atomic::{fence, Ordering};
 
     pub struct ProjectionShmReader {
         ptr: *mut u8,
         len: usize,
+        readonly: bool,
     }
 
-    // SAFETY: Shared projection memory mapping (header reserved[0] holds demand flag).
+    // SAFETY: Shared projection memory mapping (header reserved[0] holds demand flag when RW).
     unsafe impl Send for ProjectionShmReader {}
 
     impl ProjectionShmReader {
+        /// Open an existing Layer-1-owned SHM file strictly read-only (`O_RDONLY | O_NOFOLLOW`,
+        /// `PROT_READ`), e.g. `/run/mzd/camera.shm` (`1,388,544 B` owned by `mzd-cam`).
+        /// Never creates, resizes, or writes to the file.
+        pub fn open_readonly(path: &Path) -> std::io::Result<Self> {
+            let f = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)?;
+            let meta = f.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "SHM path must be a regular file",
+                ));
+            }
+            let file_len = meta.len() as usize;
+            if file_len < SHM_RGB565_MIN_TOTAL_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "SHM file smaller than RGB565 ping-pong ring",
+                ));
+            }
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    file_len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self {
+                ptr: ptr as *mut u8,
+                len: file_len,
+                readonly: true,
+            })
+        }
+
         pub fn open_or_create(path: &str) -> std::io::Result<Self> {
             let f = OpenOptions::new()
                 .read(true)
@@ -328,10 +373,14 @@ pub mod linux {
             Ok(Self {
                 ptr: ptr as *mut u8,
                 len: PROJECTION_SHM_TOTAL_BYTES,
+                readonly: false,
             })
         }
 
         pub fn set_demand(&self, needed: bool) {
+            if self.readonly {
+                return;
+            }
             unsafe {
                 let hdr = self.ptr as *mut ProjectionHeader;
                 std::ptr::write_volatile(&mut (*hdr).reserved[0], u32::from(needed));
@@ -342,6 +391,9 @@ pub mod linux {
         /// Signal projection decoder whether it may render directly into FB page 0 (`0x18000000`).
         /// Always cleared immediately to `false` on Reverse, Home, Settings, or dimming!
         pub fn set_direct_fb(&self, allowed: bool) {
+            if self.readonly {
+                return;
+            }
             unsafe {
                 let hdr = self.ptr as *mut ProjectionHeader;
                 std::ptr::write_volatile(&mut (*hdr).reserved[1], u32::from(allowed));
@@ -427,6 +479,9 @@ pub mod linux {
         /// Copy the latest live legacy single-slot 800x480 BGRA frame (`reserved[4] == 0`) into
         /// `dst`. Returns `Some(seq)` if active in legacy BGRA mode, or `None` otherwise.
         pub fn copy_frame_if_active(&self, dst: &mut [u32]) -> Option<u32> {
+            if self.len < PROJECTION_SHM_TOTAL_BYTES {
+                return None;
+            }
             let h = self.header();
             if h.magic != PROJECTION_MAGIC
                 || h.active != 1

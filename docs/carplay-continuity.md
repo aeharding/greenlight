@@ -6,12 +6,12 @@ Implements the clean-room, hardware-agnostic Layer 2 continuity layer for **Issu
 
 ## 1. Process Boundary & Transport Endpoints
 
-| Channel | Endpoint | Direction | Wire Format |
+| Channel | Endpoint | Direction / Owner | Wire Format |
 |---|---|---|---|
-| Continuity Control & Metadata (Unix) | `/run/greenlight/carplay-continuity.sock` | Bidirectional | Versioned NDJSON (`v: 1`) |
-| Continuity Commands (UDP fallback) | `127.0.0.1:49877` | `greenlightd` → `greenlight-carplay-rx` | Versioned NDJSON (`v: 1`) |
-| Continuity Events (UDP fallback) | `127.0.0.1:49878` | `greenlight-carplay-rx` → `greenlightd` | Versioned NDJSON (`v: 1`) |
-| Ultra-low-latency HID Bridge (existing) | `127.0.0.1:49876` | `greenlightd` → `greenlight-carplay-rx` | `T`/`K`/`M` ASCII datagrams |
+| Continuity Control & Metadata (Unix) | `/run/cprxd/control.sock` (`CPRX_CONTROL_SOCK` / `GL_CONTINUITY_SOCK`) | Bidirectional (`cprxd` binds `0660`; `greenlightd` connects as client) | Versioned NDJSON (`v: 1`, `<= 16 KiB/line`) |
+| Low-Latency HID Bridge (Unix) | `/run/cprxd/hid.sock` (`CPRX_HID_SOCK`) | `greenlightd` → `cprxd` (`cprxd` binds `0660`) | `T`/`MT`/`K`/`M` ASCII `SOCK_DGRAM` (`<= 128 B`) |
+| Debug-Only Control UDP (opt-in) | `127.0.0.1:49877` / `:49878` (`CPRX_DEBUG_UDP=1`) | Disabled by default | Versioned NDJSON (`v: 1`) |
+| Debug-Only HID UDP (opt-in) | `127.0.0.1:49876` (`CPRX_DEBUG_UDP=1`) | Disabled by default | `T`/`MT`/`K`/`M` ASCII datagrams |
 
 Every continuity message is wrapped in `ContinuityEnvelope { v: 1, ts_ms, cmd | event }`:
 
@@ -58,7 +58,8 @@ While `ReverseCamera` borrow is active, all Commander navigation keys return `Ro
 1. **Instantiate at startup**:
    - `ModeArbitrator::new()`, `ButtonRouter::default()`, `NightModeSync::new(true)`, `CallTimerTracker::new()`, `BenchLocationFeed::madison_bench(now_utc_ms)`.
    - Load Mazda OEM icons once: `OemIconSet::load_from_dir(Path::new("/usr/share/greenlight/assets"))` (or `crates/greenlight-kodo/assets/`).
-   - Bind `ContinuityUdpEndpoint::bind(DEFAULT_CARPLAY_EVT_UDP_ADDR)` (or `ContinuityUnixServer::bind(DEFAULT_CONTINUITY_SOCKET_PATH)`).
+   - Connect `ContinuityIpcBridge::connect_default()` as a non-blocking client to `/run/cprxd/control.sock` and open `CarPlayHidSender::open()` targeting `/run/cprxd/hid.sock` (loopback UDP disabled unless `CPRX_DEBUG_UDP=1`).
+   - Forward `ContinuityEvent::RadioPriority { wifi_priority }` to `mzdd` via `HalCommand::SetRadioCoex { wifi_priority }` (restoring `wifi_priority: false` on `cprxd` disconnect), and send `SetPairingMode`, `ForgetDevice`, and `ClearPairings` during Bluetooth/CarPlay pairing lifecycle transitions.
 2. **On VIP `0x00e0` `VehicleEvent::IlluminationChanged`**:
    - Feed `night_sync.on_vehicle_event(&ev)` → if `Some(cmd)`, send `ContinuityEnvelope::command(ts_ms, cmd)` to `greenlight-carplay-rx` (`127.0.0.1:49877`).
 3. **On VIP `InputEvent::Button { key, pressed }` + 20 ms tick**:

@@ -722,6 +722,17 @@ pub enum KodoInput {
         muted: bool,
         show_overlay: bool,
     },
+    /// Fork C semantic deglitched volume UI sync from `mzdd` (`EvtVolumeUi`):
+    /// carries BOTH `display_stream` AND `latched_stream` plus `music_muted`, `show_overlay`,
+    /// and `is_user_mute` so Nav-latched + Music-mute never jumps the slider or unmutes Music.
+    VolumeUiSync {
+        display_stream: AudioStream,
+        latched_stream: AudioStream,
+        level: u8,
+        music_muted: bool,
+        show_overlay: bool,
+        is_user_mute: bool,
+    },
     /// Issue #24: Installed `.glmap` pack state & real geographic bounds center (honest: `loaded=false`
     /// renders pure obsidian empty state; never loads hardcoded Madison WI in production!).
     MapPackChanged {

@@ -1,8 +1,8 @@
-//! CarPlay Continuity Control & Metadata IPC Bridge (`greenlight-carplay-rx` <-> `greenlightd`).
+//! CarPlay Continuity Control & Metadata IPC Bridge (`cprxd` <-> `greenlightd`).
 //!
 //! Provides:
-//! 1. Versioned NDJSON wire protocol over Unix domain socket (`/run/greenlight/carplay-continuity.sock`)
-//!    or localhost UDP (`127.0.0.1:49877` commands / `127.0.0.1:49878` events).
+//! 1. Versioned NDJSON wire protocol over `cprxd`-bound Unix domain socket (`/run/cprxd/control.sock`)
+//!    or opt-in debug localhost UDP (`127.0.0.1:49877` commands / `127.0.0.1:49878` events).
 //! 2. `SetNightMode(bool)` synchronization from Mazda VIP `0x00e0` headlights (`#1`).
 //! 3. Brushed-silver Mazda OEM Return Icon provider metadata, loader, and strict PNG header/IHDR
 //!    CRC-32 validator (`120` / `180` / `256` px).
@@ -31,12 +31,19 @@ use std::os::unix::net::{UnixListener, UnixStream};
 // ── Protocol & Endpoint Constants ─────────────────────────────────────────────
 
 pub const CONTINUITY_API_VERSION: u16 = 1;
-pub const DEFAULT_CONTINUITY_SOCKET_PATH: &str = "/run/greenlight/carplay-continuity.sock";
-/// Localhost UDP port for `greenlightd` -> `greenlight-carplay-rx` NDJSON commands.
+/// Default `cprxd` runtime directory (`0750`, quarantined from `/run/mzd`).
+pub const DEFAULT_CPRXD_RUN_DIR: &str = "/run/cprxd";
+/// Default `cprxd`-bound Unix `SOCK_STREAM` (`0660`) control & metadata NDJSON socket.
+pub const DEFAULT_CPRXD_CONTROL_SOCK: &str = "/run/cprxd/control.sock";
+/// Default `cprxd`-bound Unix `SOCK_DGRAM` (`0660`) low-latency ASCII HID socket.
+pub const DEFAULT_CPRXD_HID_SOCK: &str = "/run/cprxd/hid.sock";
+/// Default CarPlay Continuity control socket path (aliases [`DEFAULT_CPRXD_CONTROL_SOCK`]).
+pub const DEFAULT_CONTINUITY_SOCKET_PATH: &str = DEFAULT_CPRXD_CONTROL_SOCK;
+/// Opt-in debug localhost UDP port (`--debug-udp` / `CPRX_DEBUG_UDP=1`) for NDJSON commands.
 pub const DEFAULT_CARPLAY_CMD_UDP_ADDR: &str = "127.0.0.1:49877";
-/// Localhost UDP port for `greenlight-carplay-rx` -> `greenlightd` NDJSON events.
+/// Opt-in debug localhost UDP port (`--debug-udp` / `CPRX_DEBUG_UDP=1`) for NDJSON events.
 pub const DEFAULT_CARPLAY_EVT_UDP_ADDR: &str = "127.0.0.1:49878";
-/// Existing ultra-low-latency HID UDP socket (`T`, `K`, `M`) in `greenlight-carplay-rx`.
+/// Opt-in debug localhost UDP HID endpoint (`T`, `K`, `MT`, `M`) in `cprxd`.
 pub const LEGACY_CARPLAY_HID_UDP_ADDR: &str = "127.0.0.1:49876";
 
 /// Hard upper bound on a single NDJSON Continuity IPC frame (prevents OOM DoS on 1 GiB CMU).
@@ -232,6 +239,31 @@ impl ContinuityEnvelope {
                         reason: "must be non-empty, <= 32 chars, without control characters",
                     });
                 }
+                ContinuityCommand::ForgetDevice {
+                    bt_mac,
+                    controller_id,
+                } => {
+                    if let Some(mac) = bt_mac
+                        && (mac.is_empty()
+                            || mac.len() > 32
+                            || mac.chars().any(char::is_control))
+                    {
+                        return Err(ContinuityIpcError::InvalidField {
+                            field: "bt_mac",
+                            reason: "must be non-empty, <= 32 chars, without control characters",
+                        });
+                    }
+                    if let Some(cid) = controller_id
+                        && (cid.is_empty()
+                            || cid.len() > 128
+                            || cid.chars().any(char::is_control))
+                    {
+                        return Err(ContinuityIpcError::InvalidField {
+                            field: "controller_id",
+                            reason: "must be non-empty, <= 128 chars, without control characters",
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -298,20 +330,35 @@ pub enum ContinuityCommand {
     /// Adjust independent CarPlay spoken navigation (`AltAudio`) software gain (`-24.0..=+12.0` dB).
     SetNavGain { gain_db: f32 },
     /// Tear down any active CarPlay RTSP/iAP2 session and optionally clear `bt-last.txt` +
-    /// in-memory auto-reconnect targets (emitted on Forget Paired Device / Clear All Pairings).
+    /// in-memory auto-reconnect targets.
     DisconnectSession {
         #[serde(default)]
         clear_bt_last: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bt_mac: Option<String>,
     },
+    /// Open or close a Bluetooth pairing window (`cprxd` `IPC_V1.md` §3.3): restores balanced
+    /// Wi-Fi/BT radio coex and suppresses background auto-invites while `active == true`.
+    SetPairingMode { active: bool },
+    /// Forget a single paired device (tears down session, clears `bt-last.txt`, removes optional
+    /// HAP `controller_id`, and restores balanced radio coex).
+    ForgetDevice {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bt_mac: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_id: Option<String>,
+    },
+    /// Clear all paired controllers from `cprxd`'s HAP `PairingStore` and `bt-last.txt`.
+    ClearPairings,
+    /// Request a bounded flight-recorder diagnostic snapshot (`diag_dump` event).
+    DumpDiag,
 }
 
-/// Events sent from `greenlight-carplay-rx` -> `greenlightd`.
+/// Events sent from `cprxd` -> `greenlightd`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContinuityEvent {
-    /// Initial handshake emitted by `greenlight-carplay-rx`.
+    /// Initial handshake emitted by `cprxd`.
     Hello {
         rx_version: String,
         capabilities: Vec<String>,
@@ -347,6 +394,20 @@ pub enum ContinuityEvent {
     DisableBluetooth { device_id: String },
     /// Spoken CarPlay `AltAudio` stream liveness edge (true ONLY while a spoken prompt is playing).
     AltAudioState { active: bool },
+    /// Wi-Fi/BT TDM radio coexistence priority hint from `cprxd` (`IPC_V1.md` §3.4).
+    /// Forwarded to `mzdd` via `HalCommand::SetRadioCoex { wifi_priority }`.
+    RadioPriority { wifi_priority: bool },
+    /// Bounded flight-recorder diagnostic snapshot emitted in response to `DumpDiag`.
+    DiagDump {
+        uptime_ms: u64,
+        errors: u32,
+        audio_trims: u32,
+        coex_watchdogs: u32,
+        sessions_connected: u32,
+        ring_bytes: usize,
+        truncated: bool,
+        lines: Vec<String>,
+    },
 }
 
 // ── Transport Helpers (UDP + Unix Socket NDJSON) ──────────────────────────────
@@ -403,7 +464,7 @@ impl ContinuityUdpEndpoint {
     }
 }
 
-/// Streaming NDJSON helper over a Unix domain socket (`/run/greenlight/carplay-continuity.sock`).
+/// Streaming NDJSON helper over a Unix domain socket (`/run/cprxd/control.sock`).
 #[cfg(unix)]
 pub struct ContinuityUnixServer {
     listener: UnixListener,
