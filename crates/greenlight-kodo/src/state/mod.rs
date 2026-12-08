@@ -62,6 +62,18 @@ pub(crate) enum UninstallHoldSource {
     Touch,
 }
 
+/// Displayed Volume HUD level/mute snapshot while `vol_phase != VolHudPhase::Hidden`.
+///
+/// Updated ONLY by explicit user/overlay actions (`show_overlay == true`, `VolumeDelta`, touch drag,
+/// or `HardKey::Mute` when not locked on Nav/Phone) so background silent syncs (`show_overlay == false`)
+/// update ONLY the hidden per-stream cache and NEVER mutate or jump a visible/retracting slider!
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VolHudDisplaySnapshot {
+    pub level: u8,
+    pub remembered_norm: f32,
+    pub muted: bool,
+}
+
 pub struct KodoEngine {
     frame: KodoFrameState,
     actions: Vec<KodoAction>,
@@ -169,11 +181,15 @@ pub struct KodoEngine {
     // Multi-stream volume & Drive #8 Concept #7 Sculpted Right Crescent state
     pub(crate) active_audio_stream: AudioStream,
     /// Stream targeted by volume knob / touch-drag while the HUD is latched (`Nav`/`Phone`/`Music`).
-    /// Never overwritten by Music-only Mute toggles (stock Mazda rule!).
+    /// Never overwritten by Music-only Mute toggles or silent background syncs until the slider
+    /// dismisses to `VolHudPhase::Hidden`!
     pub(crate) latched_vol_stream: Option<AudioStream>,
-    /// Stream currently rendered on the Concept #7 Volume HUD (temporarily shows `Music` muted/unmuted
-    /// on Mute press while leaving `latched_vol_stream` untouched!).
+    /// Stream currently rendered on the Concept #7 Volume HUD (matches `latched_vol_stream`
+    /// continuously while latched, or shows `Music` when Mute is toggled from `Hidden`).
     pub(crate) vol_hud_stream: Option<AudioStream>,
+    /// Frozen visible-slider snapshot while `vol_phase != VolHudPhase::Hidden` so silent
+    /// `show_overlay == false` background syncs never mutate or jump the visible slider.
+    pub(crate) vol_hud_display: Option<VolHudDisplaySnapshot>,
     pub(crate) vol_music: u8,
     pub(crate) vol_remembered_music: u8,
     pub(crate) vol_nav: u8,
@@ -324,6 +340,7 @@ impl KodoEngine {
             active_audio_stream: AudioStream::Music,
             latched_vol_stream: None,
             vol_hud_stream: None,
+            vol_hud_display: None,
             vol_music: 24,
             vol_remembered_music: 24,
             vol_nav: 28,
@@ -452,6 +469,19 @@ impl KodoEngine {
 
     pub fn is_cold_boot_reveal_armed(&self) -> bool {
         self.cold_boot_reveal_armed
+    }
+
+    /// Returns the currently latched Volume HUD stream while the slider is visible
+    /// (`vol_phase != VolHudPhase::Hidden`), or `None` when hidden or opened purely by a
+    /// Music-mute press from hidden. Used by daemon button/amp routing to maintain one continuous
+    /// volume stream lock across prompt end and Music-only Mute toggles until slider dismissal.
+    #[inline]
+    pub fn latched_vol_stream(&self) -> Option<AudioStream> {
+        if self.vol_phase == VolHudPhase::Hidden {
+            None
+        } else {
+            self.latched_vol_stream
+        }
     }
 
     pub fn paired_devices(&self) -> &[PairedDeviceUi] {
@@ -1137,8 +1167,9 @@ impl KodoEngine {
                 let prev_muted =
                     stream == AudioStream::Music && (self.music_muted || self.vol_music == 0);
                 let was_hidden = self.vol_phase == VolHudPhase::Hidden;
-                let is_music_mute_only = stream == AudioStream::Music
-                    && muted != prev_music_muted
+                let is_music_mute_toggle =
+                    stream == AudioStream::Music && muted != prev_music_muted;
+                let is_music_mute_only = is_music_mute_toggle
                     && (muted
                         || clamped == prev_music_vol
                         || clamped == self.vol_remembered_music);
@@ -1157,39 +1188,63 @@ impl KodoEngine {
                 let now_muted =
                     stream == AudioStream::Music && (self.music_muted || self.vol_music == 0);
                 if show_overlay {
-                    // Authoritative hardware Bose/daemon stream truth updates the displayed HUD
-                    // stream immediately, while a Music mute-only update (e.g. hardware 0x01aa
-                    // while Nav/Phone is latched) MUST NOT clobber `latched_vol_stream`!
-                    let stream_changed = !was_hidden && prev_hud_stream != stream;
-                    self.vol_hud_stream = Some(stream);
-                    if !is_music_mute_only {
-                        self.latched_vol_stream = Some(stream);
-                    }
-                    if was_hidden || stream_changed {
-                        // Ignite right at the live angle (ZERO fake 0 -> N sweep!).
-                        let start_norm = if stream_changed
-                            || is_music_mute_only
-                            || (clamped as i32 - prev_level as i32).abs() > 3
-                        {
-                            target_norm
-                        } else {
-                            (prev_level.min(40) as f32) / 40.0
-                        };
-                        self.springs.vol_norm.snap(start_norm);
-                        self.springs.vol_mute_s.snap(if prev_muted { 1.0 } else { 0.0 });
-                    }
-                    let dir = if now_muted != prev_muted {
-                        if now_muted { -1 } else { 1 }
-                    } else if clamped >= prev_level {
-                        1
+                    let locked_stream = if !was_hidden {
+                        self.latched_vol_stream
                     } else {
-                        -1
+                        None
                     };
-                    self.springs.vol_norm.target = target_norm;
-                    self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
-                    self.wake_vol_hud(dir, now_muted);
+                    if let Some(locked) = locked_stream
+                        && locked != stream
+                    {
+                        // Drive #10 continuous slider latch: while the Volume HUD is open and
+                        // latched on `Nav`/`Phone` (or any stream), NEVER switch `vol_hud_stream`
+                        // or `latched_vol_stream` to a different stream! If this is a Music-only
+                        // Mute toggle (`0x01aa` / `SwcMute`), we already updated `self.music_muted`
+                        // above (rendered as a subtle muted-speaker badge under the Nav/Phone icon)
+                        // and reset the hold timer so the continuous Nav/Phone lock holds cleanly!
+                        if is_music_mute_toggle {
+                            self.wake_vol_hud(0, false);
+                        }
+                    } else {
+                        let stream_changed = !was_hidden && prev_hud_stream != stream;
+                        self.vol_hud_stream = Some(stream);
+                        if !is_music_mute_only {
+                            self.latched_vol_stream = Some(stream);
+                        }
+                        self.vol_hud_display = Some(VolHudDisplaySnapshot {
+                            level: if now_muted { 0 } else { clamped },
+                            remembered_norm: target_norm,
+                            muted: now_muted,
+                        });
+                        if was_hidden || stream_changed {
+                            // Ignite right at the live angle (ZERO fake 0 -> N sweep!).
+                            let start_norm = if stream_changed
+                                || is_music_mute_only
+                                || (clamped as i32 - prev_level as i32).abs() > 3
+                            {
+                                target_norm
+                            } else {
+                                (prev_level.min(40) as f32) / 40.0
+                            };
+                            self.springs.vol_norm.snap(start_norm);
+                            self.springs.vol_mute_s.snap(if prev_muted { 1.0 } else { 0.0 });
+                        }
+                        let dir = if now_muted != prev_muted {
+                            if now_muted { -1 } else { 1 }
+                        } else if clamped >= prev_level {
+                            1
+                        } else {
+                            -1
+                        };
+                        self.springs.vol_norm.target = target_norm;
+                        self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
+                        self.wake_vol_hud(dir, now_muted);
+                    }
                 } else if was_hidden {
-                    // Silent sync (e.g., TAU boot initial level): snap springs with ZERO popup!
+                    // Silent sync while Hidden (e.g. boot settle / idle stream switch): snap
+                    // springs cleanly to the updated background cache with ZERO popup!
+                    // When `!was_hidden`, the silent sync updated ONLY the hidden per-stream
+                    // cache above and leaves the open/retracting slider 100% untouched.
                     let cur_stream = self.current_vol_hud_stream();
                     if cur_stream == stream {
                         self.springs.vol_norm.snap(target_norm);
@@ -1769,6 +1824,7 @@ impl KodoEngine {
                 self.vol_anim_t = 0.0;
                 self.latched_vol_stream = None;
                 self.vol_hud_stream = None;
+                self.vol_hud_display = None;
             }
             VolHudPhase::Entering => {
                 self.vol_anim_t = (self.vol_anim_t + dt / VOL_ENTER_SECS).min(1.0);
@@ -1794,14 +1850,21 @@ impl KodoEngine {
                     self.vol_anim_t = 0.0;
                     self.latched_vol_stream = None;
                     self.vol_hud_stream = None;
+                    self.vol_hud_display = None;
+                    // Once fully hidden, snap springs cleanly to the live background cache.
+                    let idle_stream = self.current_vol_hud_stream();
+                    let idle_norm = self.current_vol_remembered_norm(idle_stream);
+                    let idle_muted = idle_stream == AudioStream::Music
+                        && (self.music_muted || self.vol_music == 0);
+                    self.springs.vol_norm.snap(idle_norm);
+                    self.springs.vol_mute_s.snap(if idle_muted { 1.0 } else { 0.0 });
                 }
             }
         }
 
         let cur_vol_stream = self.current_vol_hud_stream();
-        let is_cur_muted = cur_vol_stream == AudioStream::Music
-            && (self.music_muted || self.vol_music == 0);
-        let remembered_norm = self.current_vol_remembered_norm(cur_vol_stream);
+        let is_cur_muted = self.current_vol_hud_muted(cur_vol_stream);
+        let remembered_norm = self.current_vol_hud_remembered_norm(cur_vol_stream);
         let v_cols = get_vol_stream_colors(cur_vol_stream);
         let eff_vol_alpha = self.effective_vol_alpha();
 
@@ -1995,6 +2058,36 @@ impl KodoEngine {
             self.stream_volume(stream)
         };
         (level.min(40) as f32) / 40.0
+    }
+
+    #[inline]
+    pub(crate) fn current_vol_hud_level(&self, stream: AudioStream) -> u8 {
+        if self.vol_phase != VolHudPhase::Hidden
+            && let Some(disp) = self.vol_hud_display
+        {
+            return disp.level;
+        }
+        self.stream_volume(stream)
+    }
+
+    #[inline]
+    pub(crate) fn current_vol_hud_remembered_norm(&self, stream: AudioStream) -> f32 {
+        if self.vol_phase != VolHudPhase::Hidden
+            && let Some(disp) = self.vol_hud_display
+        {
+            return disp.remembered_norm;
+        }
+        self.current_vol_remembered_norm(stream)
+    }
+
+    #[inline]
+    pub(crate) fn current_vol_hud_muted(&self, stream: AudioStream) -> bool {
+        if self.vol_phase != VolHudPhase::Hidden
+            && let Some(disp) = self.vol_hud_display
+        {
+            return disp.muted;
+        }
+        stream == AudioStream::Music && (self.music_muted || self.vol_music == 0)
     }
 
     /// Trigger Concept #7 Kodo Crescent Ignition (280 ms) or seamless mid-retract reversal.

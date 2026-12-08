@@ -575,10 +575,14 @@ impl KodoRenderer {
     /// idle frames so wireless CarPlay attach, Volume veil, and Reverse transitions experience
     /// zero mid-animation shader compile stalls.
     ///
-    /// Returns `true` if a resource was warmed this call, or `false` once 100% warmed (after
-    /// which calls are a single branch with zero GPU work and zero heap allocations).
+    /// Automatically stays gated (`false`, zero GPU work) while the startup/wake reveal animation
+    /// is ramping (`wake < 0.999`), during its brief post-reveal settle window, or during any
+    /// active screen transition / Volume HUD / Reverse frame.
+    ///
+    /// Returns `true` if a resource was warmed this call, or `false` when gated or once 100%
+    /// warmed (after which calls are a single branch with zero GPU work and zero heap allocations).
     pub fn warm_next_deferred(&mut self) -> bool {
-        if self.all_warmed {
+        if self.all_warmed || !self.deferred_warm_allowed {
             return false;
         }
         let has_oes = self.gl.is_gles && self.gl.has_external_oes;

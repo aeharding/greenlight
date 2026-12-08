@@ -225,9 +225,12 @@ pub fn kodo_action_to_hal_commands(action: KodoAction) -> HalCommandBatch {
             }))
         }
 
-        // Night Trim (-2..=+2) maps onto Mazda Gen-1 LVDS UART1 backlight range (500..=5000).
+        // Stock Mazda Connect 74.00.324A Night brightness curve (-5..=+5 on 0..=10000 LVDS UART1
+        // scale; trim 0 = Stock NP0 = 150; Kodo UI -2..=+2 => 50, 90, 150, 250, 390).
         KodoAction::SetNightTrim(trim) => {
-            let level = (2500 + (trim as i32) * 500).clamp(500, 5000) as u16;
+            const STOCK_NIGHT_TABLE: [u16; 11] =
+                [10, 20, 30, 50, 90, 150, 250, 390, 620, 940, 1500];
+            let level = STOCK_NIGHT_TABLE[(trim.clamp(-5, 5) + 5) as usize];
             HalCommandBatch::one(CarCommand::Display(DisplayCommand::SetBrightness { level }))
         }
 
@@ -399,14 +402,35 @@ mod tests {
             })]
         );
 
-        let night_trim: Vec<CarCommand> =
-            kodo_action_to_hal_commands(KodoAction::SetNightTrim(2))
-                .into_iter()
-                .collect();
-        assert_eq!(
-            night_trim,
-            vec![CarCommand::Display(DisplayCommand::SetBrightness { level: 3500 })]
-        );
+        // Stock Mazda Connect 74.00.324A Night brightness table (-5..=+5, clamped)
+        let expected_night_table: [(i8, u16); 13] = [
+            (-9, 10),
+            (-5, 10),
+            (-4, 20),
+            (-3, 30),
+            (-2, 50),
+            (-1, 90),
+            (0, 150),
+            (1, 250),
+            (2, 390),
+            (3, 620),
+            (4, 940),
+            (5, 1500),
+            (9, 1500),
+        ];
+        for (trim, expected_level) in expected_night_table {
+            let night_trim: Vec<CarCommand> =
+                kodo_action_to_hal_commands(KodoAction::SetNightTrim(trim))
+                    .into_iter()
+                    .collect();
+            assert_eq!(
+                night_trim,
+                vec![CarCommand::Display(DisplayCommand::SetBrightness {
+                    level: expected_level
+                })],
+                "SetNightTrim({trim}) must map to Stock 74.00.324A level {expected_level}"
+            );
+        }
 
         // #55 System lifecycle actions are routed by greenlight-daemon, emitting 0 Layer-1 HAL cmds
         for action in [

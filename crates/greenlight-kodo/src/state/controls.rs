@@ -559,13 +559,15 @@ impl KodoEngine {
                 if !self.awake {
                     return;
                 }
-                // Stock Mazda rule:
+                // Drive #10 continuous latch + Stock Mazda Music-only Mute:
                 // 1. Only Music can be muted/unmuted (never Nav or Phone).
                 // 2. Music can be muted/unmuted at ANY point (even while Nav/Phone is latched).
-                // 3. Mute/unmute MUST NOT change `latched_vol_stream`: turning volume right after
-                //    Mute continues modifying the latched Nav/Phone stream without unmuting Music!
+                // 3. When the Volume HUD is ALREADY open & latched on Nav/Phone, keep the slider
+                //    continuously locked on Nav/Phone (resetting its hold timer and never jumping
+                //    to Music!) while updating `music_muted` honestly (subtle muted-speaker badge).
+                // 4. When opened from Hidden, show Music mute honestly WITHOUT latching Music so a
+                //    volume turn right after Mute still latches any active Nav/Phone stream!
                 let was_hidden = self.vol_phase == VolHudPhase::Hidden;
-                let prev_hud_stream = self.current_vol_hud_stream();
                 let prev_muted = self.music_muted || self.vol_music == 0;
                 self.music_muted = !self.music_muted;
                 if self.vol_music > 0 {
@@ -575,17 +577,32 @@ impl KodoEngine {
                     // remembered listening level instead of staying stuck muted at 0!
                     self.vol_music = self.vol_remembered_music;
                 }
-                let stream_changed = !was_hidden && prev_hud_stream != AudioStream::Music;
-                self.vol_hud_stream = Some(AudioStream::Music);
-                let target_norm = self.current_vol_remembered_norm(AudioStream::Music);
-                let now_muted = self.music_muted || self.vol_music == 0;
-                if was_hidden || stream_changed {
-                    self.springs.vol_norm.snap(target_norm);
-                    self.springs.vol_mute_s.snap(if prev_muted { 1.0 } else { 0.0 });
+                let locked_non_music = !was_hidden
+                    && matches!(
+                        self.latched_vol_stream,
+                        Some(AudioStream::Nav | AudioStream::Phone)
+                    );
+                if locked_non_music {
+                    self.wake_vol_hud(0, false);
+                } else {
+                    let prev_hud_stream = self.current_vol_hud_stream();
+                    let stream_changed = !was_hidden && prev_hud_stream != AudioStream::Music;
+                    self.vol_hud_stream = Some(AudioStream::Music);
+                    let target_norm = self.current_vol_remembered_norm(AudioStream::Music);
+                    let now_muted = self.music_muted || self.vol_music == 0;
+                    self.vol_hud_display = Some(super::VolHudDisplaySnapshot {
+                        level: if now_muted { 0 } else { self.vol_music },
+                        remembered_norm: target_norm,
+                        muted: now_muted,
+                    });
+                    if was_hidden || stream_changed {
+                        self.springs.vol_norm.snap(target_norm);
+                        self.springs.vol_mute_s.snap(if prev_muted { 1.0 } else { 0.0 });
+                    }
+                    self.springs.vol_norm.target = target_norm;
+                    self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
+                    self.wake_vol_hud(if self.music_muted { -1 } else { 1 }, now_muted);
                 }
-                self.springs.vol_norm.target = target_norm;
-                self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
-                self.wake_vol_hud(if self.music_muted { -1 } else { 1 }, now_muted);
                 self.push_action(KodoAction::SetVolume {
                     stream: AudioStream::Music,
                     level: self.vol_music,
@@ -739,6 +756,11 @@ impl KodoEngine {
         }
         let target_norm = self.current_vol_remembered_norm(s);
         let now_muted = s == AudioStream::Music && (self.music_muted || self.vol_music == 0);
+        self.vol_hud_display = Some(super::VolHudDisplaySnapshot {
+            level: if now_muted { 0 } else { next },
+            remembered_norm: target_norm,
+            muted: now_muted,
+        });
         if was_hidden || stream_changed {
             self.springs.vol_norm.snap(prev_norm);
             self.springs.vol_mute_s.snap(if prev_muted { 1.0 } else { 0.0 });

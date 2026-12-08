@@ -571,13 +571,16 @@ fn volume_opportunistic_latch_sticky_min4_and_music_only_mute() {
     assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
     assert_eq!(eng.frame().vol_level, 4); // Minimum 4 for Phone!
 
-    // Mute button ALWAYS mutes Music ONLY — NEVER Phone or Nav — and NEVER clobbers an active
-    // Phone/Nav volume latch!
+    // Mute button ALWAYS mutes Music ONLY — NEVER Phone or Nav — and Drive #10 continuous latch
+    // keeps the open Phone slider locked on Phone (updating `music_muted` honestly without jumping
+    // the visible slider to Music)!
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t + 0.10);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
-    assert!(eng.frame().vol_muted);
-    assert_eq!(eng.frame().vol_level, 0);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
+    assert!(!eng.frame().vol_muted);
+    assert!(eng.frame().music_muted);
+    assert_eq!(eng.frame().vol_level, 4);
+    assert_eq!(eng.latched_vol_stream(), Some(AudioStream::Phone));
     let mute_acts: Vec<_> = eng.drain_actions().collect();
     assert_eq!(
         mute_acts,
@@ -593,6 +596,7 @@ fn volume_opportunistic_latch_sticky_min4_and_music_only_mute() {
     eng.handle_input(KodoInput::VolumeDelta(2), t + 0.14);
     assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
     assert!(!eng.frame().vol_muted);
+    assert!(eng.frame().music_muted);
     assert_eq!(eng.frame().vol_level, 6); // 4 + 2 on Phone!
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
@@ -604,7 +608,7 @@ fn volume_opportunistic_latch_sticky_min4_and_music_only_mute() {
     );
 
     // Hardware AudioVolumeSync for a Music mute-only update (e.g. 0x01aa while Phone is latched)
-    // shows Music unmuted/muted honestly on the HUD WITHOUT clobbering the Phone latch!
+    // updates `music_muted` honestly while keeping the open Phone slider continuously locked!
     eng.handle_input(
         KodoInput::AudioVolumeSync {
             stream: AudioStream::Music,
@@ -614,9 +618,10 @@ fn volume_opportunistic_latch_sticky_min4_and_music_only_mute() {
         },
         t + 0.18,
     );
-    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
     assert!(!eng.frame().vol_muted);
-    assert_eq!(eng.frame().vol_level, 24);
+    assert!(!eng.frame().music_muted);
+    assert_eq!(eng.frame().vol_level, 6);
     eng.handle_input(
         KodoInput::AudioVolumeSync {
             stream: AudioStream::Music,
@@ -626,12 +631,15 @@ fn volume_opportunistic_latch_sticky_min4_and_music_only_mute() {
         },
         t + 0.20,
     );
-    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
-    assert!(eng.frame().vol_muted);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
+    assert!(!eng.frame().vol_muted);
+    assert!(eng.frame().music_muted);
+    assert_eq!(eng.frame().vol_level, 6);
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::VolumeDelta(-2), t + 0.22);
     assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
     assert!(!eng.frame().vol_muted);
+    assert!(eng.frame().music_muted);
     assert_eq!(eng.frame().vol_level, 4); // Back to Phone floor 4; Music STILL muted!
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
@@ -4294,4 +4302,113 @@ fn drive8_concept7_crescent_ignition_retract_pearl_hysteresis_and_wave_pulse() {
     assert_eq!(eng.frame().vol_phase, VolHudPhase::Hidden);
     assert_eq!(eng.frame().vol_alpha, 0.0);
     let _ = t;
+}
+
+#[test]
+fn drive10_continuous_volume_slider_latch_silent_sync_and_nav_mute_lock() {
+    let mut eng = wake_engine();
+    let dt = 1.0 / 60.0;
+    let mut t = 2.0;
+
+    // 1. Open Volume HUD on Nav (`vol_nav = 28 -> 30`)
+    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Nav), t);
+    eng.handle_input(KodoInput::VolumeDelta(2), t);
+    t = step_frames(&mut eng, 25, dt, t);
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Shown);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
+    assert_eq!(eng.frame().vol_level, 30);
+    assert_eq!(eng.latched_vol_stream(), Some(AudioStream::Nav));
+    let nav_norm_before = eng.frame().vol_norm;
+
+    // 2. Nav prompt finishes while slider is STILL OPEN: silent Media sync (`show_overlay: false`)
+    //    AND even a same-stream silent sync MUST update ONLY the hidden background cache and NEVER
+    //    change `vol_stream`, `vol_level`, `vol_norm`, or `vol_phase`!
+    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), t);
+    eng.handle_input(
+        KodoInput::AudioVolumeSync {
+            stream: AudioStream::Music,
+            level: 11,
+            muted: false,
+            show_overlay: false,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::AudioVolumeSync {
+            stream: AudioStream::Nav,
+            level: 14,
+            muted: false,
+            show_overlay: false,
+        },
+        t,
+    );
+    t = step_frames(&mut eng, 5, dt, t);
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Shown);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
+    assert_eq!(eng.frame().vol_level, 30);
+    assert!((eng.frame().vol_norm - nav_norm_before).abs() < 0.01);
+    assert_eq!(eng.latched_vol_stream(), Some(AudioStream::Nav));
+
+    // 3. `Nav change -> Mute -> More Nav change` is ONE continuous Nav lock with Music mute!
+    //    Wait 1.4 s (near hold expiry), then press Mute: hold timer resets, Music mutes, Nav stays locked!
+    t = step_frames(&mut eng, 84, dt, t);
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Shown);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
+    assert!(!eng.frame().vol_muted);
+    assert!(eng.frame().music_muted);
+    assert_eq!(eng.frame().vol_level, 30);
+    assert_eq!(eng.latched_vol_stream(), Some(AudioStream::Nav));
+    // Even 1.0 s after Mute (2.4 s since last Nav turn!), hold timer was reset so slider is STILL Shown!
+    t = step_frames(&mut eng, 60, dt, t);
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Shown);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
+
+    // More Nav turns adjust Nav seamlessly while Music remains muted!
+    eng.handle_input(
+        KodoInput::AudioVolumeSync {
+            stream: AudioStream::Nav,
+            level: 32,
+            muted: false,
+            show_overlay: true,
+        },
+        t,
+    );
+    t = step_frames(&mut eng, 10, dt, t);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
+    assert_eq!(eng.frame().vol_level, 32);
+    assert!(!eng.frame().vol_muted);
+    assert!(eng.frame().music_muted);
+
+    // 4. During `Exiting` retract, silent sync MUST NOT jump or re-trigger the retracting slider!
+    t = step_frames(&mut eng, 112, dt, t);
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Exiting);
+    eng.handle_input(
+        KodoInput::AudioVolumeSync {
+            stream: AudioStream::Music,
+            level: 9,
+            muted: true,
+            show_overlay: false,
+        },
+        t,
+    );
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Exiting);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
+    assert_eq!(eng.frame().vol_level, 32);
+
+    // 5. Once fully dismissed to `Hidden`, background cache (`Music`, level 9, muted) takes effect
+    //    and the next VolumeDelta targets `Music`!
+    t = step_frames(&mut eng, 30, dt, t);
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Hidden);
+    assert_eq!(eng.latched_vol_stream(), None);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
+    assert!(eng.frame().vol_muted);
+    assert!(eng.frame().music_muted);
+    assert_eq!(eng.frame().vol_level, 0);
+
+    eng.handle_input(KodoInput::VolumeDelta(1), t);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
+    assert!(!eng.frame().vol_muted);
+    assert!(!eng.frame().music_muted);
+    assert_eq!(eng.frame().vol_level, 10); // 9 + 1 from background cache!
 }
