@@ -27,6 +27,14 @@ use std::time::{Duration, Instant};
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(150);
 const LEGACY_PRESENT_MSG_LEN: usize = 16;
 
+/// Properly aligned ancillary control message buffer for `CMSG_FIRSTHDR`/`CMSG_NXTHDR`
+/// (prevents unaligned `cmsghdr` dereference UB on 32-bit ARMv7 Cortex-A9).
+#[repr(C)]
+union AlignedCmsgBuf {
+    buf: [u8; 256],
+    _align: libc::cmsghdr,
+}
+
 /// Resolve the L1-bound CODA960 CarPlay DMABUF socket path (`/run/mzd/video.sock`).
 pub fn resolve_video_sock_path() -> PathBuf {
     if let Some(p) = std::env::var_os("MZD_VPU_VIDEO_SOCK").filter(|v| !v.is_empty()) {
@@ -181,12 +189,12 @@ impl VideoIpcClient {
             iov_base: payload.as_mut_ptr() as *mut libc::c_void,
             iov_len: payload.len(),
         };
-        let mut cbuf = [0u8; 256];
+        let mut cbuf = AlignedCmsgBuf { buf: [0u8; 256] };
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = cbuf.len() as _;
+        msg.msg_control = unsafe { cbuf.buf.as_mut_ptr() } as *mut libc::c_void;
+        msg.msg_controllen = std::mem::size_of::<AlignedCmsgBuf>() as _;
 
         let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC) };
         if n < 0 {
@@ -223,6 +231,12 @@ impl VideoIpcClient {
                 }
                 cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
             }
+        }
+
+        // Fail closed on truncated payload or control ancillary data (closing any partial FDs).
+        if (msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC)) != 0 {
+            close_fds(&received_fds);
+            return None;
         }
 
         let n = n as usize;
@@ -454,11 +468,11 @@ mod tests {
             iov_len: std::mem::size_of::<DmabufRegV2>(),
         };
         let fds_to_send: [RawFd; 2] = [f1.as_raw_fd(), f2.as_raw_fd()];
-        let mut cbuf = [0u8; 64];
+        let mut cbuf = AlignedCmsgBuf { buf: [0u8; 256] };
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_control = unsafe { cbuf.buf.as_mut_ptr() } as *mut libc::c_void;
         msg.msg_controllen =
             unsafe { libc::CMSG_SPACE(std::mem::size_of_val(&fds_to_send) as _) } as _;
         unsafe {

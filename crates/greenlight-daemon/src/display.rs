@@ -602,6 +602,10 @@ impl CpuDrmDisplay {
         Self { drm, last_frame }
     }
 
+    pub fn has_drm(&self) -> bool {
+        self.drm.is_some()
+    }
+
     pub fn present_frame(&mut self, args: CpuPresentArgs<'_>) -> bool {
         let rendered_view = kodo_frame_to_active_view(args.engine, args.rev_hw);
         let frame_pixels = SCREEN_W * SCREEN_H;

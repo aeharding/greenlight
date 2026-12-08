@@ -150,13 +150,10 @@ impl MzdGuestClient {
         self.try_connect_all();
     }
 
-    /// Atomically claim DRM Master if `mzdd` currently owns FMVSS 111 DRM Reverse Failover,
-    /// waiting strictly until `Ack::Ok` or `!shm.is_drm_failover()` before opening KMS.
-    pub fn claim_drm_master_if_failover(&mut self, max_wait: Duration) -> bool {
-        let snap = self.read_state();
-        if !snap.is_drm_failover() {
-            return false;
-        }
+    /// Atomically claim DRM Master from `mzdd` (`CmdClaimDrmMaster`), waiting strictly until
+    /// `Ack::Ok` so `mzdd` clears `guest_drm_yielded`, drops any active DRM failover, and arms
+    /// the post-claim GC2000 EGL init grace BEFORE the Guest reopens KMS.
+    pub fn claim_drm_master(&mut self, max_wait: Duration) -> bool {
         let Some(cmd_id) = self.send_cmd_ack(HalCommand::ClaimDrmMaster) else {
             return false;
         };
@@ -182,12 +179,19 @@ impl MzdGuestClient {
                     }
                 }
             }
-            if !self.read_state().is_drm_failover() {
-                return true;
-            }
             thread::sleep(Duration::from_millis(2));
         }
         !self.read_state().is_drm_failover()
+    }
+
+    /// Atomically claim DRM Master if `mzdd` currently owns FMVSS 111 DRM Reverse Failover,
+    /// waiting strictly until `Ack::Ok` before opening KMS.
+    pub fn claim_drm_master_if_failover(&mut self, max_wait: Duration) -> bool {
+        let snap = self.read_state();
+        if !snap.is_drm_failover() {
+            return false;
+        }
+        self.claim_drm_master(max_wait)
     }
 
     /// Zero-syscall `< 50 ns` seqlock read of live vehicle hardware state.

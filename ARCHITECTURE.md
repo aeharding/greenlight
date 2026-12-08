@@ -43,5 +43,5 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
 
 - **UI & Display:** `greenlight-kodo`, `greenlight-compositor` (surface state machine, shared view types, SHM fallback reader).
 - **CarPlay, Media & Navigation:** `greenlight-carplay`, `greenlight-media`, `greenlight-maps`.
-- **Guest Daemon & Protocol:** `greenlight-daemon` (`greenlightd`, `glctl`), `vendor/mzd-protocol` (pinned by `mzd-kit.lock`).
+- **Guest Daemon & Protocol:** `greenlight-daemon` (`greenlightd`, `glctl`), `mzd-protocol` `0.2.0` (crates.io, version-pinned to `mzd-kit.lock`).
 - **Core, Sim & Telemetry:** `greenlight-hal`, `greenlight-hal-sim`, `greenlight-recorder`, `greenlight-fastconnect`, `greenlight-sync`.

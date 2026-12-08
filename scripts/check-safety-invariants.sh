@@ -138,8 +138,8 @@ else
   pass "Vivante GC2000 GLSL ES 1.00 shader hygiene verified in greenlight-kodo"
 fi
 
-# [7/9] mzd-guest.toml, mzd-kit.lock & vendored mzd-protocol integrity verification
-echo "[7/9] mzd-guest.toml, mzd-kit.lock & vendor/mzd-protocol integrity check"
+# [7/9] mzd-guest.toml, mzd-kit.lock & crates.io mzd-protocol version parity verification
+echo "[7/9] mzd-guest.toml, mzd-kit.lock & crates.io mzd-protocol parity check"
 if [[ -f "${ROOT_DIR}/mzd-guest.toml" && -f "${ROOT_DIR}/mzd-kit.lock" ]] \
   && grep -q 'id = "greenlight"' "${ROOT_DIR}/mzd-guest.toml" \
   && grep -q 'protocol_version = 1' "${ROOT_DIR}/mzd-guest.toml" \
@@ -149,21 +149,24 @@ else
   fail "Missing or malformed mzd-guest.toml / mzd-kit.lock"
 fi
 
-LOCKED_VENDOR_SHA=$(sed -n 's/^# vendor_mzd_protocol_sha256 = "\([0-9a-f]\{64\}\)"$/\1/p' "${ROOT_DIR}/mzd-kit.lock" | head -n 1)
-if command -v sha256sum >/dev/null 2>&1; then
-  SHA256_CMD=(sha256sum)
+if [[ -e "${ROOT_DIR}/vendor/mzd-protocol" ]]; then
+  fail "Stale vendor/mzd-protocol directory present (must consume crates.io mzd-protocol)"
 else
-  SHA256_CMD=(shasum -a 256)
-fi
-if [[ -n "${LOCKED_VENDOR_SHA}" && -d "${ROOT_DIR}/vendor/mzd-protocol" ]]; then
-  ACTUAL_VENDOR_SHA=$( (cd "${ROOT_DIR}/vendor/mzd-protocol" && LC_ALL=C find . -type f \( -name "*.rs" -o -name "Cargo.toml" \) | LC_ALL=C sort | while IFS= read -r vf; do "${SHA256_CMD[@]}" "$vf"; done) | "${SHA256_CMD[@]}" | awk '{print $1}')
-  if [[ "${ACTUAL_VENDOR_SHA}" == "${LOCKED_VENDOR_SHA}" ]]; then
-    pass "vendor/mzd-protocol SHA-256 matches mzd-kit.lock (${LOCKED_VENDOR_SHA:0:12}...)"
+  LOCKED_KIT_VER=$(sed -n 's/^kit_version = "\([^"]*\)"$/\1/p' "${ROOT_DIR}/mzd-kit.lock" | head -n 1)
+  if [[ -n "${LOCKED_KIT_VER}" ]] \
+    && grep -Eq "^mzd-protocol[[:space:]]*=[[:space:]]*\"${LOCKED_KIT_VER}\"" "${ROOT_DIR}/Cargo.toml" \
+    && awk -v ver="${LOCKED_KIT_VER}" '
+      /^\[\[package\]\]/ { in_pkg = 0; ok_name = 0; ok_ver = 0; ok_src = 0 }
+      /^name = "mzd-protocol"$/ { ok_name = 1 }
+      $0 == "version = \"" ver "\"" { ok_ver = 1 }
+      /^source = "registry\+https:\/\/github\.com\/rust-lang\/crates\.io-index"$/ { ok_src = 1 }
+      ok_name && ok_ver && ok_src { found = 1 }
+      END { exit(found ? 0 : 1) }
+    ' "${ROOT_DIR}/Cargo.lock"; then
+    pass "mzd-protocol ${LOCKED_KIT_VER} resolved cleanly from crates.io (matches mzd-kit.lock)"
   else
-    fail "vendor/mzd-protocol drift detected (expected ${LOCKED_VENDOR_SHA}, got ${ACTUAL_VENDOR_SHA})"
+    fail "mzd-protocol crates.io version parity mismatch with mzd-kit.lock (expected ${LOCKED_KIT_VER:-<missing>})"
   fi
-else
-  fail "Missing vendor/mzd-protocol or # vendor_mzd_protocol_sha256 pin in mzd-kit.lock"
 fi
 
 # [8/9] Unreaped Command::spawn() guard

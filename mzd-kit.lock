@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Pinned mzd-kit Layer-1 runtime & base image lockfile (compatible with `mzd-pack`)
 # mzd_kit_rev = "4e0f42bff5b7ab838769e9257f88d843013c5e4c06eebe25dcee977ba47bb4fd"
-# vendor_mzd_protocol_sha256 = "217fcfdcfde5b8858712e51c245dc658ac4b187a52d9ebdb04fff38b1eafd4dd"
 
 schema = 1
 kit_version = "0.2.0"

@@ -57,11 +57,11 @@ use greenlight_kodo::state::{
 use greenlight_maps::{GeoCoord, GpsFix};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use mzd_protocol::{
-    AudioStream as MzdAudioStream, BluetoothDevice, CarKey as MzdCarKey, GUEST_CAP_REVERSE_RENDER,
-    HalCommand, HalEvent, HalFrame, INPUT_FLAG_L1_CONSUMED, INPUT_FLAG_STEALTH_DARK,
-    INPUT_FLAG_WAKE_CONSUMED, InputKind, InputPhase, MzdFlags, MzdInputEvent, NightModePolicy,
-    RadioBand, RotaryId, StateSnapshot, VehicleSettingKey as MzdVehicleSettingKey,
-    VehicleSettingValue,
+    AudioStream as MzdAudioStream, BluetoothDevice, CarKey as MzdCarKey, DrmYieldReason,
+    GUEST_CAP_REVERSE_RENDER, HalCommand, HalEvent, HalFrame, INPUT_FLAG_L1_CONSUMED,
+    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, InputKind, InputPhase, MzdFlags,
+    MzdInputEvent, NightModePolicy, RadioBand, RotaryId, StateSnapshot,
+    VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -70,6 +70,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CAM_SHM_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const DRM_YIELD_ACK_FALLBACK_TIMEOUT: Duration = Duration::from_millis(500);
+const DRM_RECOVERY_SETTLE_GRACE: Duration = Duration::from_millis(250);
 
 fn resolve_camera_shm_path() -> PathBuf {
     if let Some(p) = std::env::var_os("MZD_CAM_SHM").filter(|v| !v.is_empty()) {
@@ -80,6 +82,112 @@ fn resolve_camera_shm_path() -> PathBuf {
 
 fn should_skip_l1_input(flags: u8) -> bool {
     (flags & (INPUT_FLAG_WAKE_CONSUMED | INPUT_FLAG_STEALTH_DARK | INPUT_FLAG_L1_CONSUMED)) != 0
+}
+
+const fn guest_ready_caps_for_drm(has_drm: bool) -> u32 {
+    if has_drm { GUEST_CAP_REVERSE_RENDER } else { 0 }
+}
+
+/// Explicit cooperative DRM-master yield/reclaim state machine (`EvtYieldDrmMaster` ->
+/// `CmdDrmYielded` -> wait for `Ack`/failover lifecycle -> `CmdClaimDrmMaster` -> `CmdGuestReady`).
+///
+/// Prevents the 16 ms immediate-reclaim race where `state.shm` still has `DRM_FAILOVER == 0`
+/// right after the Guest drops DRM master and before `mzdd` processes `CmdDrmYielded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DrmYieldTracker {
+    #[default]
+    Owned,
+    AwaitingYieldAck {
+        reason: DrmYieldReason,
+        cmd_id: Option<u32>,
+        yielded_at: Instant,
+    },
+    YieldedToLayer1 {
+        reason: DrmYieldReason,
+        saw_failover: bool,
+        acked_at: Instant,
+    },
+}
+
+impl DrmYieldTracker {
+    fn begin_yield(&mut self, reason: DrmYieldReason, cmd_id: Option<u32>, now: Instant) {
+        *self = Self::AwaitingYieldAck {
+            reason,
+            cmd_id,
+            yielded_at: now,
+        };
+    }
+
+    fn on_hal_ack(&mut self, id: u32, snap: &StateSnapshot, now: Instant) {
+        if let Self::AwaitingYieldAck {
+            reason,
+            cmd_id: Some(expected),
+            ..
+        } = *self
+            && id == expected
+        {
+            *self = Self::YieldedToLayer1 {
+                reason,
+                saw_failover: snap.is_drm_failover(),
+                acked_at: now,
+            };
+        }
+    }
+
+    fn poll_ready_to_reclaim(&mut self, snap: &StateSnapshot, now: Instant) -> bool {
+        match *self {
+            Self::Owned => false,
+            Self::AwaitingYieldAck {
+                reason,
+                cmd_id,
+                yielded_at,
+            } => {
+                if snap.is_drm_failover() {
+                    *self = Self::YieldedToLayer1 {
+                        reason,
+                        saw_failover: true,
+                        acked_at: now,
+                    };
+                    return false;
+                }
+                if cmd_id.is_none()
+                    || now.saturating_duration_since(yielded_at) >= DRM_YIELD_ACK_FALLBACK_TIMEOUT
+                {
+                    *self = Self::YieldedToLayer1 {
+                        reason,
+                        saw_failover: false,
+                        acked_at: now,
+                    };
+                    return self.poll_ready_to_reclaim(snap, now);
+                }
+                false
+            }
+            Self::YieldedToLayer1 {
+                reason,
+                ref mut saw_failover,
+                acked_at,
+            } => {
+                if snap.is_drm_failover() {
+                    *saw_failover = true;
+                    return false;
+                }
+                if reason == DrmYieldReason::Reverse && snap.is_reverse() {
+                    return false;
+                }
+                if reason == DrmYieldReason::Recovery
+                    && !*saw_failover
+                    && now.saturating_duration_since(acked_at) < DRM_RECOVERY_SETTLE_GRACE
+                {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    fn mark_reclaimed(&mut self) {
+        *self = Self::Owned;
+    }
 }
 
 struct BootWaterfall {
@@ -176,6 +284,17 @@ impl DisplayBackend {
 
     fn is_kodo_gles(&self) -> bool {
         matches!(self, Self::KodoGles(_))
+    }
+
+    fn has_drm(&self) -> bool {
+        match self {
+            Self::KodoGles(_) => true,
+            Self::CpuDrm(c) => c.has_drm(),
+        }
+    }
+
+    fn guest_ready_caps(&self) -> u32 {
+        guest_ready_caps_for_drm(self.has_drm())
     }
 
     fn dmabuf_stream_live(&self) -> bool {
@@ -528,10 +647,13 @@ pub fn run_cmu_supervisor() {
     waterfall.emit_stage(BootStage::DrmReady, Some(&frame_detail));
     waterfall.emit_custom("kodo_first_frame", Some(&frame_detail));
 
-    // Signal Layer 1 (`CmdGuestReady { caps: GUEST_CAP_REVERSE_RENDER }`) immediately after Frame 0!
+    // Signal Layer 1 (`CmdGuestReady { caps }`) immediately after Frame 0!
+    // Only declare `GUEST_CAP_REVERSE_RENDER` when we actually hold a KMS/DRM display node
+    // (`caps = 0` fail-safe otherwise so `mzdd` owns FMVSS 111 Reverse failover).
     // Under Fork A, `mzdd` itself writes `/run/mzd/healthy` and sets `MzdFlags::GUEST_READY`.
-    let _ = mzd.signal_guest_ready(GUEST_CAP_REVERSE_RENDER);
-    if init_rev {
+    let init_caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
+    let _ = mzd.signal_guest_ready(init_caps);
+    if init_rev && init_caps != 0 {
         let _ = mzd.send_reverse_presented();
     }
     let reveal_bl = mzd
@@ -601,6 +723,7 @@ pub fn run_cmu_supervisor() {
     let mut bt_devices: Vec<BluetoothDevice> = Vec::new();
     let mut pending_ssp_addr: Option<String> = None;
     let mut last_bt_discoverable = false;
+    let mut drm_yield = DrmYieldTracker::default();
 
     let mut rev_hw = init_rev;
     let mut rev_override = false;
@@ -653,21 +776,27 @@ pub fn run_cmu_supervisor() {
         if snap.max_volume > 0 {
             last_max_vol = snap.max_volume;
         }
-        // If we previously yielded DRM Master on `EvtYieldDrmMaster`, reclaim once L1 releases failover.
-        if backend.is_none() && !snap.is_drm_failover() {
-            let mut reopened = DisplayBackend::open(&mut engine, snap.is_reverse() || rev_override);
+        // If we previously yielded DRM Master on `EvtYieldDrmMaster`, wait for `DrmYielded` Ack
+        // and Layer-1 failover completion, then explicitly send `CmdClaimDrmMaster` BEFORE
+        // reopening KMS (clears `guest_drm_yielded` in `mzdd` and arms the 500 ms EGL grace).
+        if backend.is_none()
+            && drm_yield.poll_ready_to_reclaim(&snap, now)
+            && (mzd.claim_drm_master(Duration::from_millis(250))
+                || !mzd.read_state().is_drm_failover())
+        {
+            let rev_after = mzd.read_state().is_reverse() || rev_override;
+            let reopened = DisplayBackend::open(&mut engine, rev_after);
             if reopened.is_kodo_gles() && camera_ipc.is_none() {
                 camera_ipc = Some(VideoIpcClient::new(resolve_camera_sock_path()));
             }
-            let _ = &mut reopened;
+            let caps = reopened.guest_ready_caps();
             backend = Some(reopened);
-            let _ = mzd.send_cmd_ack(HalCommand::GuestReady {
-                caps: GUEST_CAP_REVERSE_RENDER,
-            });
-            if snap.is_reverse() || rev_override {
+            drm_yield.mark_reclaimed();
+            let _ = mzd.send_cmd_ack(HalCommand::GuestReady { caps });
+            if rev_after && caps != 0 {
                 let _ = mzd.send_reverse_presented();
             }
-            gl_log!("MZD_DRM_MASTER_RECLAIMED_AFTER_YIELD");
+            gl_log!("MZD_DRM_MASTER_RECLAIMED_AFTER_YIELD: caps=0x{caps:x}");
         }
         let eff_rev = snap.is_reverse() || rev_override;
         if eff_rev != rev_hw {
@@ -726,8 +855,9 @@ pub fn run_cmu_supervisor() {
                         );
                     }
                     // Always re-signal CmdGuestReady on Hello (mzd_adapter resets `guest_ready_sent`
-                    // on reconnect, so an `mzdd` restart receives CmdGuestReady + CAP_REVERSE_RENDER).
-                    let _ = mzd.signal_guest_ready(GUEST_CAP_REVERSE_RENDER);
+                    // on reconnect, so an `mzdd` restart receives accurate DRM capability flags).
+                    let caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
+                    let _ = mzd.signal_guest_ready(caps);
                     push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
                 }
                 HalFrame::Event(ev) => match ev {
@@ -795,7 +925,8 @@ pub fn run_cmu_supervisor() {
                             "MZD_YIELD_DRM_MASTER: reason={reason:?} deadline_ms={deadline_ms} -> dropping DRM master"
                         );
                         backend = None;
-                        let _ = mzd.send_cmd_ack(HalCommand::DrmYielded);
+                        let yield_cmd_id = mzd.send_cmd_ack(HalCommand::DrmYielded);
+                        drm_yield.begin_yield(reason, yield_cmd_id, now);
                     }
                     HalEvent::ShutdownRequested {
                         reason,
@@ -896,7 +1027,10 @@ pub fn run_cmu_supervisor() {
                     }
                     _ => {}
                 },
-                HalFrame::Ack { .. } | HalFrame::Command { .. } => {}
+                HalFrame::Ack { id, .. } => {
+                    drm_yield.on_hal_ack(id, &snap, now);
+                }
+                HalFrame::Command { .. } => {}
             }
         }
 
@@ -1947,7 +2081,7 @@ pub fn run_cmu_supervisor() {
                 }
             }
             Some(DisplayBackend::CpuDrm(cpu)) => {
-                if cpu.present_frame(CpuPresentArgs {
+                let presented = cpu.present_frame(CpuPresentArgs {
                     engine: &engine,
                     rev_hw,
                     now_live_cp: in_live_carplay,
@@ -1957,10 +2091,14 @@ pub fn run_cmu_supervisor() {
                     cam_live: cam_locked,
                     cam_buf: &cam_buf,
                     frame_start: now,
-                }) {
-                    if rev_hw {
-                        let _ = mzd.send_reverse_presented();
-                    }
+                });
+                if rev_hw && cpu.has_drm() {
+                    // CpuDrmDisplay holds the active Reverse scanout buffer (Black during ADV7182
+                    // warmup or live Camera) across steady-state frames even when `present_frame()`
+                    // skips redundant full-frame repaints; keep `mzdd`'s 250 ms Reverse watchdog fed!
+                    let _ = mzd.send_reverse_presented();
+                }
+                if presented {
                     fps_tracker.record_frame(0, false);
                     if proj_frame_updated && !rev_hw && in_live_carplay {
                         waterfall.emit_stage(BootStage::FirstIdrOnGlass, Some("cpu_shm"));
@@ -2171,5 +2309,174 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(storage.dir());
+    }
+
+    #[test]
+    fn p1_1_yield_drm_master_waits_for_ack_and_failover_then_claims_drm_master() {
+        use mzd_protocol::{
+            AckStatus, HAL_SOCK_FILE, HalAck, HalServer, STATE_SHM_FILE, StateShmWriter,
+        };
+
+        let t0 = Instant::now();
+        let mut tracker = DrmYieldTracker::default();
+        let snap_rev_no_fo = StateSnapshot {
+            flags: MzdFlags::REVERSE_ACTIVE,
+            ..Default::default()
+        };
+        let snap_rev_fo = StateSnapshot {
+            flags: MzdFlags::REVERSE_ACTIVE | MzdFlags::DRM_FAILOVER,
+            ..Default::default()
+        };
+        let snap_clear = StateSnapshot::default();
+
+        // 1. Right after EvtYieldDrmMaster(Reverse) + sending CmdDrmYielded(id=7), state.shm still
+        //    has DRM_FAILOVER == 0 for 16 ms: tracker MUST NOT reclaim prematurely!
+        tracker.begin_yield(DrmYieldReason::Reverse, Some(7), t0);
+        assert!(
+            !tracker.poll_ready_to_reclaim(&snap_rev_no_fo, t0 + Duration::from_millis(16)),
+            "must wait for DrmYielded Ack / DRM_FAILOVER transition instead of racing at +16 ms"
+        );
+        assert!(
+            !tracker.poll_ready_to_reclaim(&snap_clear, t0 + Duration::from_millis(16)),
+            "must wait for DrmYielded Ack even if Reverse dropped before Ack arrived"
+        );
+
+        // 2. mzdd Acks CmdDrmYielded(7) and enters DRM_FAILOVER = 1: must stay yielded!
+        tracker.on_hal_ack(7, &snap_rev_fo, t0 + Duration::from_millis(20));
+        assert!(!tracker.poll_ready_to_reclaim(&snap_rev_fo, t0 + Duration::from_millis(100)));
+        assert!(!tracker.poll_ready_to_reclaim(&snap_rev_no_fo, t0 + Duration::from_millis(120)));
+
+        // 3. Reverse clears & DRM_FAILOVER returns to 0 -> ready to reclaim!
+        assert!(tracker.poll_ready_to_reclaim(&snap_clear, t0 + Duration::from_millis(150)));
+        tracker.mark_reclaimed();
+        assert!(!tracker.poll_ready_to_reclaim(&snap_clear, t0 + Duration::from_millis(160)));
+
+        // 4. Recovery yield waits settle grace even if DRM_FAILOVER == 0 right when Ack arrives,
+        //    then latches saw_failover once DRM_FAILOVER flips to 1 and reclaims when 0 again.
+        tracker.begin_yield(DrmYieldReason::Recovery, Some(9), t0);
+        tracker.on_hal_ack(9, &snap_clear, t0 + Duration::from_millis(10));
+        assert!(!tracker.poll_ready_to_reclaim(&snap_clear, t0 + Duration::from_millis(50)));
+        assert!(!tracker.poll_ready_to_reclaim(&snap_rev_fo, t0 + Duration::from_millis(80)));
+        assert!(tracker.poll_ready_to_reclaim(&snap_clear, t0 + Duration::from_millis(120)));
+
+        // 5. End-to-end HalServer wire sequence: DrmYielded -> ClaimDrmMaster -> GuestReady
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = PathBuf::from(format!("/tmp/gl-yield-seq-{}-{ns}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shm_w = StateShmWriter::create(&dir.join(STATE_SHM_FILE), &snap_rev_no_fo).unwrap();
+        let hal_srv = HalServer::bind(&dir.join(HAL_SOCK_FILE)).unwrap();
+
+        let srv = thread::spawn(move || {
+            let mut order = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut conn = None;
+            while Instant::now() < deadline && order.len() < 3 {
+                if conn.is_none()
+                    && let Ok(Some(c)) = hal_srv.accept_nonblocking()
+                {
+                    conn = Some(c);
+                }
+                if let Some(ref mut c) = conn
+                    && let Ok(Some(HalFrame::Command { id, cmd, .. })) = c.try_recv()
+                {
+                    match cmd {
+                        HalCommand::DrmYielded => {
+                            order.push("drm_yielded");
+                            shm_w.publish(&snap_rev_fo);
+                            let _ = c.send_ack(
+                                id,
+                                HalAck {
+                                    status: AckStatus::Ok,
+                                    detail: "yielded".into(),
+                                    persisted: false,
+                                },
+                            );
+                        }
+                        HalCommand::ClaimDrmMaster => {
+                            order.push("claim_drm_master");
+                            shm_w.publish(&snap_clear);
+                            let _ = c.send_ack(
+                                id,
+                                HalAck {
+                                    status: AckStatus::Ok,
+                                    detail: "claimed".into(),
+                                    persisted: false,
+                                },
+                            );
+                        }
+                        HalCommand::GuestReady { caps } => {
+                            assert_eq!(caps, GUEST_CAP_REVERSE_RENDER);
+                            order.push("guest_ready");
+                            let _ = c.send_ack(
+                                id,
+                                HalAck {
+                                    status: AckStatus::Ok,
+                                    detail: "ready".into(),
+                                    persisted: false,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            order
+        });
+
+        let mut client = MzdGuestClient::new(&dir);
+        assert!(client.connect_with_wait(Duration::from_secs(1)));
+        let yid = client.send_cmd_ack(HalCommand::DrmYielded).unwrap();
+        let mut ytrack = DrmYieldTracker::default();
+        ytrack.begin_yield(DrmYieldReason::Reverse, Some(yid), Instant::now());
+
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            client.drain_hal(&mut frames);
+            let s = client.read_state();
+            for f in frames.drain(..) {
+                if let HalFrame::Ack { id, .. } = f {
+                    ytrack.on_hal_ack(id, &s, Instant::now());
+                }
+            }
+            if matches!(
+                ytrack,
+                DrmYieldTracker::YieldedToLayer1 {
+                    saw_failover: true,
+                    ..
+                }
+            ) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!ytrack.poll_ready_to_reclaim(&client.read_state(), Instant::now()));
+        assert!(ytrack.poll_ready_to_reclaim(&snap_clear, Instant::now()));
+        assert!(client.claim_drm_master(Duration::from_millis(500)));
+        assert!(!client.read_state().is_drm_failover());
+        assert!(
+            client
+                .send_cmd_ack(HalCommand::GuestReady {
+                    caps: guest_ready_caps_for_drm(true),
+                })
+                .is_some()
+        );
+
+        let order = srv.join().unwrap();
+        assert_eq!(
+            order,
+            vec!["drm_yielded", "claim_drm_master", "guest_ready"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_3_guest_ready_caps_fails_safe_without_drm() {
+        assert_eq!(guest_ready_caps_for_drm(true), GUEST_CAP_REVERSE_RENDER);
+        assert_eq!(guest_ready_caps_for_drm(false), 0);
     }
 }

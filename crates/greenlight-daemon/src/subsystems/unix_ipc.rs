@@ -17,9 +17,67 @@ use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// Open a non-blocking `AF_UNIX` `SOCK_STREAM` socket and initiate `connect()` without ever
+/// stalling the 60 Hz compositor loop even if `cprxd`'s listen backlog is full.
+fn connect_unix_nonblocking(path: &Path) -> io::Result<UnixStream> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "unix socket path empty or too long",
+        ));
+    }
+    for (dst, &b) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+        *dst = b as libc::c_char;
+    }
+
+    #[cfg(target_os = "linux")]
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let fd = unsafe {
+        let s = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+        if s >= 0 {
+            let _ = libc::fcntl(s, libc::F_SETFD, libc::FD_CLOEXEC);
+            let flags = libc::fcntl(s, libc::F_GETFL, 0);
+            if flags >= 0 {
+                let _ = libc::fcntl(s, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        s
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINPROGRESS) {
+            unsafe { libc::close(fd) };
+            return Err(err);
+        }
+    }
+    Ok(unsafe { UnixStream::from_raw_fd(fd) })
+}
 
 /// Bounded non-blocking outbound Unix socket write buffer cap (64 KiB, P0-2).
 pub const MAX_CONTINUITY_TX_BYTES: usize = 64 * 1024;
@@ -225,12 +283,9 @@ impl ContinuityIpcBridge {
             return false;
         }
 
-        let Ok(stream) = UnixStream::connect(&self.sock_path) else {
+        let Ok(stream) = connect_unix_nonblocking(&self.sock_path) else {
             return false;
         };
-        if stream.set_nonblocking(true).is_err() {
-            return false;
-        }
         gl_log!(
             "GREENLIGHT_CONTINUITY_CONNECTED: {}",
             self.sock_path.display()

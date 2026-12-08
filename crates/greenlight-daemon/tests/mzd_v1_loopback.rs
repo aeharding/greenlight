@@ -410,12 +410,41 @@ fn fork_abc_in_process_loopback() {
     assert!(received.contains(&HalCommand::ReversePresented));
 }
 
-fn find_mzdd_sim_bin() -> Option<PathBuf> {
+fn is_host_native_executable(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        magic == [0x7F, b'E', b'L', b'F']
+    }
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            magic,
+            [0xFE, 0xED, 0xFA, 0xCE]
+                | [0xFE, 0xED, 0xFA, 0xCF]
+                | [0xCE, 0xFA, 0xED, 0xFE]
+                | [0xCF, 0xFA, 0xED, 0xFE]
+                | [0xCA, 0xFE, 0xBA, 0xBE]
+                | [0xBE, 0xBA, 0xFE, 0xCA]
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = magic;
+        true
+    }
+}
+
+fn find_mzdd_sim_bin() -> Option<(PathBuf, bool)> {
     if let Some(p) = std::env::var_os("MZD_SIM_BIN").filter(|v| !v.is_empty()) {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
+        return Some((PathBuf::from(p), true));
     }
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     for rel in [
@@ -423,8 +452,8 @@ fn find_mzdd_sim_bin() -> Option<PathBuf> {
         "../../../mzd-kit/target/release/mzdd-sim",
     ] {
         let cand = manifest_dir.join(rel);
-        if cand.is_file() {
-            return Some(cand);
+        if cand.is_file() && is_host_native_executable(&cand) {
+            return Some((cand, false));
         }
     }
     None
@@ -458,9 +487,9 @@ fn send_cmd_expect_ack(
 
 #[test]
 fn fork_c_live_mzdd_sim_loopback() {
-    let Some(sim_bin) = find_mzdd_sim_bin() else {
+    let Some((sim_bin, explicit_env)) = find_mzdd_sim_bin() else {
         eprintln!(
-            "skipping live mzdd-sim loopback (MZD_SIM_BIN not set and sibling binary absent)"
+            "skipping live mzdd-sim loopback (MZD_SIM_BIN not set and host-native sibling binary absent)"
         );
         return;
     };
@@ -471,7 +500,7 @@ fn fork_c_live_mzdd_sim_loopback() {
     fs::create_dir_all(&run_dir).unwrap();
     fs::create_dir_all(&guest_dir).unwrap();
 
-    let child = Command::new(&sim_bin)
+    let child = match Command::new(&sim_bin)
         .arg("--run-dir")
         .arg(&run_dir)
         .arg("--guest-dir")
@@ -481,7 +510,14 @@ fn fork_c_live_mzdd_sim_loopback() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn mzdd-sim");
+    {
+        Ok(c) => c,
+        Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
+            eprintln!("skipping auto-discovered foreign-arch mzdd-sim ({e})");
+            return;
+        }
+        Err(e) => panic!("spawn mzdd-sim ({}): {e}", sim_bin.display()),
+    };
     let _guard = ChildGuard(child);
 
     let mut client = MzdGuestClient::new(&run_dir);
