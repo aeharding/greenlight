@@ -15,6 +15,10 @@ use crate::state::{
     VOL_ARC_CY, VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS, VOL_ARC_STROKE_W, VOL_ICON_SIZE, VOL_ICON_X,
     VOL_ICON_Y,
 };
+use crate::tokens::{
+    rgba, COLOR_SLATE_MUTE_DAY, COLOR_SLATE_MUTE_NIGHT, RGB_OBSIDIAN_CUSHION, RGB_PEARL_INK,
+    RGB_WHITE,
+};
 
 /// Choreographed Concept #7 Sculpted Right Crescent motion channels (exact `design-volume/index.html`
 /// 280 ms Kodo Crescent Ignition & 320 ms Kodo Eclipse Retract curves).
@@ -1376,7 +1380,7 @@ impl RibbonBatcher {
         let start_a = lerp_f32(a_anchor, a_bot, m.arc_unfurl) - pad;
         let end_a = lerp_f32(a_anchor, a_top, m.arc_unfurl) + pad;
 
-        let dark = [0.0157_f32, 0.0314, 0.0588]; // rgb(4,8,15) obsidian cushion
+        let dark = RGB_OBSIDIAN_CUSHION;
         if (end_a - start_a) > 0.01 {
             const STEPS: usize = 20;
             self.pts_scratch.clear();
@@ -1388,7 +1392,7 @@ impl RibbonBatcher {
                 self.pts_scratch.push((
                     acx + ca * r,
                     acy + sa * r,
-                    [dark[0], dark[1], dark[2], 0.80 * m.veil_a * end_fade],
+                    rgba(dark, 0.80 * m.veil_a * end_fade),
                 ));
             }
             self.extrude_scratch(21.0, 0.072, false);
@@ -1402,7 +1406,7 @@ impl RibbonBatcher {
             VOL_ICON_Y,
             icon_r,
             0.050,
-            [dark[0], dark[1], dark[2], 0.82 * m.veil_a],
+            rgba(dark, 0.82 * m.veil_a),
         );
     }
 
@@ -1468,16 +1472,12 @@ impl RibbonBatcher {
             let arc_a = m.arc_a;
 
             // Empty track groove (Pearl 0.18, Night 0.16 — zero quarter dashes, zero outer rim!)
-            let groove_rgb = lerp_rgb(
-                [1.0, 1.0, 1.0],
-                [15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0],
-                pearl_w,
-            );
+            let groove_rgb = lerp_rgb(RGB_WHITE, RGB_PEARL_INK, pearl_w);
             let groove_a = lerp_f32(0.16, 0.18, pearl_w) * arc_a;
             let groove_steps = (((track_end - track_start) / sweep) * 36.0)
                 .ceil()
                 .clamp(6.0, 40.0) as usize;
-            let groove_col = [groove_rgb[0], groove_rgb[1], groove_rgb[2], groove_a];
+            let groove_col = rgba(groove_rgb, groove_a);
             self.push_arc_stroke_grad(
                 acx,
                 acy,
@@ -1494,16 +1494,12 @@ impl RibbonBatcher {
                 let ghost_start = track_start.max(lerp_f32(a_mem, a_bot, m.arc_unfurl));
                 let ghost_end = track_end.min(a_mem);
                 if (ghost_end - ghost_start) > 0.004 {
-                    let g_rgb = lerp_rgb(
-                        [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0],
-                        [100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0],
-                        pearl_w,
-                    );
+                    let g_rgb = lerp_rgb(COLOR_SLATE_MUTE_NIGHT, COLOR_SLATE_MUTE_DAY, pearl_w);
                     let g_alpha = lerp_f32(0.30, 0.34, pearl_w) * m_prog * arc_a;
                     let g_steps = (((ghost_end - ghost_start) / sweep) * 32.0)
                         .ceil()
                         .clamp(4.0, 36.0) as usize;
-                    let g_col = [g_rgb[0], g_rgb[1], g_rgb[2], g_alpha];
+                    let g_col = rgba(g_rgb, g_alpha);
                     self.push_arc_stroke_grad(
                         acx,
                         acy,
@@ -1693,11 +1689,7 @@ impl RibbonBatcher {
             concept7_pearl_hex(f.vol_stream),
             pearl_w,
         );
-        let muted_rgb = lerp_rgb(
-            [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0],
-            [100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0],
-            pearl_w,
-        );
+        let muted_rgb = lerp_rgb(COLOR_SLATE_MUTE_NIGHT, COLOR_SLATE_MUTE_DAY, pearl_w);
         let icon_rgb = lerp_rgb(active_rgb, muted_rgb, m_prog);
 
         // Night-only soft backing shadow (EXACTLY 0.0 / skipped in Daylight Pearl!)

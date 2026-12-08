@@ -12,6 +12,14 @@ use crate::state::{
     KodoEngine, KodoFrameState, LifecycleOpKind, LifecycleOpState, Screen, UsbKeyKind, VOL_ARC_CX,
     VOL_ARC_CY, VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS,
 };
+use crate::tokens::{
+    rgba, CONFIRM_ACTION_Y, CONFIRM_LEFT_X, CONFIRM_RIGHT_X, EDGE_MARGIN_RIGHT_X, FONT_ACTION,
+    FONT_BODY, FONT_BODY_LG, FONT_CAPTION, FONT_CTA, FONT_MICRO, FONT_OVERLAY_HERO, FONT_SUBHEAD,
+    HINGE_HOME_Y, OVERLAY_HERO_Y, RADIUS_STATUS_DOT, RADIUS_SUB_STATUS_DOT, RGB_AMBER_FOCUS,
+    RGB_CRIMSON_DANGER, RGB_DOT_OFFLINE, RGB_EMERALD_DOT, RGB_MINT_GLOW, RGB_TEXT_HINT,
+    RGB_TEXT_SUB, RGB_TOPBAR_META, RGB_WHITE, RGB_WIFI_OFFLINE, RGB_WIFI_ONLINE, SCREEN_CENTER_X,
+    STROKE_HAIRLINE, STROKE_STANDARD, TOP_BAR_Y,
+};
 use crate::{SCREEN_H, SCREEN_W};
 
 impl KodoRenderer {
@@ -413,12 +421,19 @@ impl KodoRenderer {
 
         // Left action (x=260, y=388)
         let (lw, lsz, lcol) = if !foc_right {
-            (FontWeight::Medium, 29.0, [1.0, 1.0, 1.0, a])
+            (FontWeight::Medium, FONT_CTA, rgba(RGB_WHITE, a))
         } else {
-            (FontWeight::Regular, 26.0, [0.835, 0.871, 0.914, 0.74 * a])
+            (FontWeight::Regular, FONT_ACTION, rgba(RGB_TEXT_SUB, 0.74 * a))
         };
-        self.text
-            .push_text(left_label, 260.0, 388.0, lw, lsz, TextAlign::Center, lcol);
+        self.text.push_text(
+            left_label,
+            CONFIRM_LEFT_X,
+            CONFIRM_ACTION_Y,
+            lw,
+            lsz,
+            TextAlign::Center,
+            lcol,
+        );
 
         // Right action (x=540, y=388)
         let (rw, rsz, rcol) = if is_hold {
@@ -427,25 +442,24 @@ impl KodoRenderer {
             let g = right_rgb[1] + (1.0 - right_rgb[1]) * hold_p;
             let b = right_rgb[2] + (1.0 - right_rgb[2]) * hold_p;
             if foc_right {
-                (FontWeight::Medium, 29.0, [r, g, b, a])
+                (FontWeight::Medium, FONT_CTA, [r, g, b, a])
             } else {
-                (FontWeight::Regular, 25.0, [r, g, b, 0.72 * a])
+                (FontWeight::Regular, FONT_BODY_LG, [r, g, b, 0.72 * a])
             }
         } else if foc_right {
-            (
-                FontWeight::Medium,
-                30.0,
-                [right_rgb[0], right_rgb[1], right_rgb[2], a],
-            )
+            (FontWeight::Medium, 30.0, rgba(right_rgb, a))
         } else {
-            (
-                FontWeight::Regular,
-                27.0,
-                [right_rgb[0], right_rgb[1], right_rgb[2], 0.72 * a],
-            )
+            (FontWeight::Regular, FONT_SUBHEAD, rgba(right_rgb, 0.72 * a))
         };
-        self.text
-            .push_text(right_label, 540.0, 388.0, rw, rsz, TextAlign::Center, rcol);
+        self.text.push_text(
+            right_label,
+            CONFIRM_RIGHT_X,
+            CONFIRM_ACTION_Y,
+            rw,
+            rsz,
+            TextAlign::Center,
+            rcol,
+        );
 
         self.flush_ribbons(&ORTHO_800X480, false);
         self.flush_text(&ORTHO_800X480, false);
@@ -467,7 +481,7 @@ impl KodoRenderer {
                         "Uninstall Greenlight",
                         "Restoring Factory Mazda…",
                         "Do not turn off ignition",
-                        [0.973, 0.443, 0.443],
+                        RGB_CRIMSON_DANGER,
                     ),
                     LifecycleOpKind::UsbUpdate => (
                         "System Update",
@@ -485,21 +499,21 @@ impl KodoRenderer {
 
                 self.text.push_text(
                     ctx,
-                    400.0,
+                    SCREEN_CENTER_X,
                     116.0,
                     FontWeight::Regular,
-                    24.0,
+                    FONT_BODY,
                     TextAlign::Center,
-                    [0.835, 0.871, 0.914, 1.0],
+                    rgba(RGB_TEXT_SUB, 1.0),
                 );
                 self.text.push_text(
                     hero,
-                    400.0,
-                    198.0,
+                    SCREEN_CENTER_X,
+                    OVERLAY_HERO_Y,
                     FontWeight::Medium,
-                    38.0,
+                    FONT_OVERLAY_HERO,
                     TextAlign::Center,
-                    [1.0, 1.0, 1.0, 1.0],
+                    rgba(RGB_WHITE, 1.0),
                 );
 
                 if let Some(pct) = progress_pct {
@@ -507,33 +521,33 @@ impl KodoRenderer {
                     // Determinate silk progress track at y=266 spanning x=180..620 (440 px)
                     self.ribbons.push_segment(
                         180.0,
-                        266.0,
+                        HINGE_HOME_Y,
                         620.0,
-                        266.0,
-                        2.0,
-                        [rgb[0], rgb[1], rgb[2], 0.22],
+                        HINGE_HOME_Y,
+                        STROKE_STANDARD,
+                        rgba(rgb, 0.22),
                         true,
                     );
                     if frac > 0.005 {
                         let tip_x = 180.0 + 440.0 * frac;
                         self.ribbons.push_segment(
                             180.0,
-                            266.0,
+                            HINGE_HOME_Y,
                             tip_x,
-                            266.0,
+                            HINGE_HOME_Y,
                             2.8,
-                            [rgb[0], rgb[1], rgb[2], (0.96 * day_boost).min(1.0)],
+                            rgba(rgb, (0.96 * day_boost).min(1.0)),
                             true,
                         );
                         self.ribbons.push_disc(
                             tip_x,
-                            266.0,
+                            HINGE_HOME_Y,
                             9.0,
-                            [rgb[0], rgb[1], rgb[2], (0.24 * day_boost).min(1.0)],
+                            rgba(rgb, (0.24 * day_boost).min(1.0)),
                         );
                         self.ribbons.push_disc(
                             tip_x,
-                            266.0,
+                            HINGE_HOME_Y,
                             4.8,
                             [1.0, 0.92, 0.92, (0.96 * day_boost).min(1.0)],
                         );
@@ -541,12 +555,12 @@ impl KodoRenderer {
                 } else {
                     // Calm indeterminate warm-coral/cyan/amber silk shimmer along y=266
                     self.ribbons.push_woven_silk_wave(
-                        266.0,
-                        400.0,
+                        HINGE_HOME_Y,
+                        SCREEN_CENTER_X,
                         0.24,
                         f.time_s,
                         rgb,
-                        2.0,
+                        STROKE_STANDARD,
                         (0.78 * day_boost).min(1.0),
                     );
                 }
@@ -554,12 +568,12 @@ impl KodoRenderer {
                 self.text.push_truncated(
                     sub,
                     720.0,
-                    400.0,
+                    SCREEN_CENTER_X,
                     312.0,
                     FontWeight::Regular,
-                    23.0,
+                    FONT_CAPTION,
                     TextAlign::Center,
-                    [0.680, 0.740, 0.820, 1.0],
+                    rgba(RGB_TEXT_HINT, 1.0),
                 );
             }
             LifecycleOpState::Complete { op } => {
@@ -583,24 +597,24 @@ impl KodoRenderer {
 
                 self.text.push_text(
                     ctx,
-                    400.0,
+                    SCREEN_CENTER_X,
                     116.0,
                     FontWeight::Regular,
-                    24.0,
+                    FONT_BODY,
                     TextAlign::Center,
-                    [0.835, 0.871, 0.914, 1.0],
+                    rgba(RGB_TEXT_SUB, 1.0),
                 );
                 self.text.push_text(
                     hero,
-                    400.0,
-                    198.0,
+                    SCREEN_CENTER_X,
+                    OVERLAY_HERO_Y,
                     FontWeight::Medium,
-                    38.0,
+                    FONT_OVERLAY_HERO,
                     TextAlign::Center,
-                    [1.0, 1.0, 1.0, 1.0],
+                    rgba(RGB_WHITE, 1.0),
                 );
                 self.ribbons.push_tinted_curved_horizon(
-                    266.0,
+                    HINGE_HOME_Y,
                     19.0,
                     [0.64, 0.96, 0.82],
                     None,
@@ -609,12 +623,12 @@ impl KodoRenderer {
                 );
                 self.text.push_text(
                     sub,
-                    400.0,
+                    SCREEN_CENTER_X,
                     312.0,
                     FontWeight::Regular,
-                    23.0,
+                    FONT_CAPTION,
                     TextAlign::Center,
-                    [0.680, 0.740, 0.820, 1.0],
+                    rgba(RGB_TEXT_HINT, 1.0),
                 );
             }
             LifecycleOpState::Failed { op, reason, detail } => {
@@ -633,24 +647,24 @@ impl KodoRenderer {
 
                 self.text.push_text(
                     ctx,
-                    400.0,
+                    SCREEN_CENTER_X,
                     116.0,
                     FontWeight::Regular,
-                    24.0,
+                    FONT_BODY,
                     TextAlign::Center,
-                    [0.835, 0.871, 0.914, 1.0],
+                    rgba(RGB_TEXT_SUB, 1.0),
                 );
                 self.text.push_text(
                     "Greenlight Unchanged",
-                    400.0,
-                    198.0,
+                    SCREEN_CENTER_X,
+                    OVERLAY_HERO_Y,
                     FontWeight::Medium,
-                    38.0,
+                    FONT_OVERLAY_HERO,
                     TextAlign::Center,
-                    [1.0, 1.0, 1.0, 1.0],
+                    rgba(RGB_WHITE, 1.0),
                 );
                 self.ribbons.push_tinted_curved_horizon(
-                    266.0,
+                    HINGE_HOME_Y,
                     19.0,
                     [0.98, 0.84, 0.56],
                     None,
@@ -660,22 +674,27 @@ impl KodoRenderer {
                 self.text.push_truncated(
                     sub,
                     720.0,
-                    400.0,
+                    SCREEN_CENTER_X,
                     312.0,
                     FontWeight::Regular,
-                    23.0,
+                    FONT_CAPTION,
                     TextAlign::Center,
-                    [0.680, 0.740, 0.820, 1.0],
+                    rgba(RGB_TEXT_HINT, 1.0),
                 );
 
                 // Single centered action [Done] at (400, 388)
-                self.ribbons
-                    .push_gaussian_aura(400.0, 390.0, 88.0, 36.0, [0.95, 0.97, 1.0, 0.14]);
+                self.ribbons.push_gaussian_aura(
+                    SCREEN_CENTER_X,
+                    390.0,
+                    88.0,
+                    36.0,
+                    [0.95, 0.97, 1.0, 0.14],
+                );
                 self.ribbons.push_tapered_h_beam(
-                    400.0,
+                    SCREEN_CENTER_X,
                     416.0,
                     70.0,
-                    1.4,
+                    STROKE_HAIRLINE,
                     4.6,
                     1.25,
                     [0.95, 0.97, 1.0, (0.86 * day_boost).min(1.0)],
@@ -683,12 +702,12 @@ impl KodoRenderer {
                 );
                 self.text.push_text(
                     "Done",
-                    400.0,
-                    388.0,
+                    SCREEN_CENTER_X,
+                    CONFIRM_ACTION_Y,
                     FontWeight::Medium,
-                    29.0,
+                    FONT_CTA,
                     TextAlign::Center,
-                    [1.0, 1.0, 1.0, 1.0],
+                    rgba(RGB_WHITE, 1.0),
                 );
             }
         }
@@ -727,18 +746,18 @@ impl KodoRenderer {
                 let _ = write!(self.str_buf, "{}:{:02}", hr12, f.clock_min);
             }
             let dive_trim = f.dive_s.clamp(0.0, 1.0) * 2.0 * hw;
-            let clk_size = (26.0 + hw * 4.0 - dive_trim).round();
+            let clk_size = (FONT_ACTION + hw * 4.0 - dive_trim).round();
             clock_rendered_w =
                 self.text
                     .measure_width(self.str_buf.as_str(), FontWeight::Medium, clk_size);
             self.text.push_text(
                 self.str_buf.as_str(),
-                764.0,
-                34.0,
+                EDGE_MARGIN_RIGHT_X,
+                TOP_BAR_Y,
                 FontWeight::Medium,
                 clk_size,
                 TextAlign::Right,
-                [1.0, 1.0, 1.0, (0.95 + hw * 0.05) * vis],
+                rgba(RGB_WHITE, (0.95 + hw * 0.05) * vis),
             );
         }
 
@@ -752,38 +771,38 @@ impl KodoRenderer {
             if f.carplay_live {
                 self.ribbons.push_disc(
                     38.0,
-                    34.0,
+                    TOP_BAR_Y,
                     11.0 + 1.7 * breath,
-                    [0.133, 0.773, 0.369, (0.16 + 0.14 * breath) * a],
+                    rgba(RGB_EMERALD_DOT, (0.16 + 0.14 * breath) * a),
                 );
                 self.ribbons
-                    .push_disc(38.0, 34.0, 5.5, [0.133, 0.773, 0.369, a]);
+                    .push_disc(38.0, TOP_BAR_Y, RADIUS_STATUS_DOT, rgba(RGB_EMERALD_DOT, a));
             } else if f.carplay_status == CarPlayLinkStatus::Connecting {
                 // Gentle breathing mint whisper while awaiting First IDR (NEVER solid emerald, #43)
                 let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
                 self.ribbons.push_disc(
                     38.0,
-                    34.0,
-                    5.5,
-                    [0.655, 0.953, 0.816, (0.52 + 0.36 * conn_breath) * a],
+                    TOP_BAR_Y,
+                    RADIUS_STATUS_DOT,
+                    rgba(RGB_MINT_GLOW, (0.52 + 0.36 * conn_breath) * a),
                 );
             } else if f.carplay_status == CarPlayLinkStatus::Fault {
                 // Calm amber (#F59E0B) indicator on radio / MFi fault (#28)
                 self.ribbons
-                    .push_disc(38.0, 34.0, 5.8, [0.961, 0.620, 0.043, a]);
+                    .push_disc(38.0, TOP_BAR_Y, 5.8, rgba(RGB_AMBER_FOCUS, a));
             } else {
                 self.ribbons
-                    .push_disc(38.0, 34.0, 5.5, [0.420, 0.468, 0.545, a]);
+                    .push_disc(38.0, TOP_BAR_Y, RADIUS_STATUS_DOT, rgba(RGB_DOT_OFFLINE, a));
             }
             let wifi_col = if f.carplay_live {
-                [0.945, 0.961, 0.976, 0.94 * a]
+                rgba(RGB_WIFI_ONLINE, 0.94 * a)
             } else if f.carplay_status == CarPlayLinkStatus::Connecting {
                 let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
-                [0.655, 0.953, 0.816, (0.64 + 0.24 * conn_breath) * a]
+                rgba(RGB_MINT_GLOW, (0.64 + 0.24 * conn_breath) * a)
             } else {
-                [0.640, 0.700, 0.785, day_mix(0.56, 0.76, f.day_w) * a]
+                rgba(RGB_WIFI_OFFLINE, day_mix(0.56, 0.76, f.day_w) * a)
             };
-            self.ribbons.push_wifi_icon(68.0, 34.0, 1.16, wifi_col);
+            self.ribbons.push_wifi_icon(68.0, TOP_BAR_Y, 1.16, wifi_col);
 
             // Real local date (when clock_valid) + CAN ambient temp (when present); NEVER hardcoded "SAT · DEC 5"!
             self.str_buf.clear();
@@ -802,18 +821,18 @@ impl KodoRenderer {
             }
             if !self.str_buf.as_str().is_empty() {
                 let date_x = if f.clock_valid {
-                    764.0 - clock_rendered_w - 22.0
+                    EDGE_MARGIN_RIGHT_X - clock_rendered_w - 22.0
                 } else {
-                    764.0
+                    EDGE_MARGIN_RIGHT_X
                 };
                 self.text.push_text(
                     self.str_buf.as_str(),
                     date_x,
                     35.0,
                     FontWeight::Regular,
-                    22.0,
+                    FONT_MICRO,
                     TextAlign::Right,
-                    [0.824, 0.863, 0.910, day_mix(0.76, 0.92, f.day_w) * a],
+                    rgba(RGB_TOPBAR_META, day_mix(0.76, 0.92, f.day_w) * a),
                 );
             }
         }
@@ -822,12 +841,12 @@ impl KodoRenderer {
         if sub_w > 0.02 {
             let a = vis * sub_w;
             self.ribbons
-                .push_back_chevron([1.0, 1.0, 1.0, day_mix(0.88, 0.96, f.day_w) * a]);
+                .push_back_chevron(rgba(RGB_WHITE, day_mix(0.88, 0.96, f.day_w) * a));
         }
 
         // 3b. Top-right CarPlay dot/Wi-Fi + optional active call timer (Settings & FM/USB)
         let sub_wifi_x = if f.clock_valid {
-            (764.0 - clock_rendered_w - 28.0).min(670.0)
+            (EDGE_MARGIN_RIGHT_X - clock_rendered_w - 28.0).min(670.0)
         } else {
             750.0
         };
@@ -835,50 +854,55 @@ impl KodoRenderer {
         if sub_non_standby_w > 0.02 {
             let a = vis * sub_non_standby_w;
             let dot_col = if f.carplay_live {
-                [0.133, 0.773, 0.369, a]
+                rgba(RGB_EMERALD_DOT, a)
             } else if f.carplay_status == CarPlayLinkStatus::Connecting {
                 let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
-                [0.655, 0.953, 0.816, (0.52 + 0.36 * conn_breath) * a]
+                rgba(RGB_MINT_GLOW, (0.52 + 0.36 * conn_breath) * a)
             } else if f.carplay_status == CarPlayLinkStatus::Fault {
-                [0.961, 0.620, 0.043, a]
+                rgba(RGB_AMBER_FOCUS, a)
             } else {
-                [0.420, 0.468, 0.545, a]
+                rgba(RGB_DOT_OFFLINE, a)
             };
-            self.ribbons.push_disc(sub_dot_x, 34.0, 5.3, dot_col);
+            self.ribbons
+                .push_disc(sub_dot_x, TOP_BAR_Y, RADIUS_SUB_STATUS_DOT, dot_col);
             let wifi_col = if f.carplay_live {
-                [0.945, 0.961, 0.976, 0.92 * a]
+                rgba(RGB_WIFI_ONLINE, 0.92 * a)
             } else if f.carplay_status == CarPlayLinkStatus::Connecting {
                 let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
-                [0.655, 0.953, 0.816, (0.64 + 0.24 * conn_breath) * a]
+                rgba(RGB_MINT_GLOW, (0.64 + 0.24 * conn_breath) * a)
             } else {
-                [0.640, 0.700, 0.785, day_mix(0.56, 0.76, f.day_w) * a]
+                rgba(RGB_WIFI_OFFLINE, day_mix(0.56, 0.76, f.day_w) * a)
             };
-            self.ribbons.push_wifi_icon(sub_wifi_x, 34.0, 1.10, wifi_col);
+            self.ribbons.push_wifi_icon(sub_wifi_x, TOP_BAR_Y, 1.10, wifi_col);
 
             // Quiet emerald active-call timer centered at (400, 34) when visiting FM/Settings mid-call
             if let Some(call_secs) = f.active_call_secs {
                 let breath = 0.5 + 0.5 * (f.time_s * 1.8).sin();
                 format_mm_ss(&mut self.str_buf, call_secs as f32);
-                let txt_w = self.text.measure_width(self.str_buf.as_str(), FontWeight::Medium, 23.0);
+                let txt_w = self.text.measure_width(
+                    self.str_buf.as_str(),
+                    FontWeight::Medium,
+                    FONT_CAPTION,
+                );
                 let total_w = 10.5 + 10.0 + txt_w;
-                let left_x = 400.0 - total_w * 0.5;
+                let left_x = SCREEN_CENTER_X - total_w * 0.5;
                 let dot_x = left_x + 5.2;
                 self.ribbons.push_disc(
                     dot_x,
-                    34.0,
+                    TOP_BAR_Y,
                     9.8 + 1.6 * breath,
-                    [0.133, 0.773, 0.369, (0.16 + 0.14 * breath) * a],
+                    rgba(RGB_EMERALD_DOT, (0.16 + 0.14 * breath) * a),
                 );
                 self.ribbons
-                    .push_disc(dot_x, 34.0, 5.2, [0.133, 0.773, 0.369, a]);
+                    .push_disc(dot_x, TOP_BAR_Y, 5.2, rgba(RGB_EMERALD_DOT, a));
                 self.text.push_text(
                     self.str_buf.as_str(),
                     left_x + 20.5,
-                    34.0,
+                    TOP_BAR_Y,
                     FontWeight::Medium,
-                    23.0,
+                    FONT_CAPTION,
                     TextAlign::Left,
-                    [0.655, 0.953, 0.816, a],
+                    rgba(RGB_MINT_GLOW, a),
                 );
             }
         }
@@ -891,20 +915,20 @@ impl KodoRenderer {
             self.text.push_text(
                 "FM",
                 74.0,
-                34.0,
+                TOP_BAR_Y,
                 if !is_usb { FontWeight::Medium } else { FontWeight::Regular },
-                25.0,
+                FONT_BODY_LG,
                 TextAlign::Left,
-                [1.0, 1.0, 1.0, (if !is_usb { 1.0 } else { dim_src }) * a],
+                rgba(RGB_WHITE, (if !is_usb { 1.0 } else { dim_src }) * a),
             );
             self.text.push_text(
                 "USB",
                 138.0,
-                34.0,
+                TOP_BAR_Y,
                 if is_usb { FontWeight::Medium } else { FontWeight::Regular },
-                25.0,
+                FONT_BODY_LG,
                 TextAlign::Left,
-                [1.0, 1.0, 1.0, (if is_usb { 1.0 } else { dim_src }) * a],
+                rgba(RGB_WHITE, (if is_usb { 1.0 } else { dim_src }) * a),
             );
 
             let badge = if is_usb {
@@ -922,11 +946,11 @@ impl KodoRenderer {
                 self.text.push_text(
                     badge,
                     sub_dot_x - 20.0,
-                    34.0,
+                    TOP_BAR_Y,
                     FontWeight::Regular,
-                    21.0,
+                    FONT_MICRO,
                     TextAlign::Right,
-                    [0.824, 0.863, 0.910, day_mix(0.78, 0.92, f.day_w) * a],
+                    rgba(RGB_TOPBAR_META, day_mix(0.78, 0.92, f.day_w) * a),
                 );
             }
         }

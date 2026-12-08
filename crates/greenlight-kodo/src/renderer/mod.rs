@@ -38,6 +38,7 @@ use crate::msdf::{FontWeight, MsdfAtlas, TextAlign, TextBatcher, TextVertex};
 use crate::renderer::geometry::{smoothstep, RibbonBatcher, RibbonVertex, StackStr};
 use crate::renderer::gl::*;
 use crate::state::{KodoEngine, KodoFrameState, LifecycleOpState, Screen, FIRST_BOOT_USB_NOTICE};
+use crate::tokens::{rgba, FONT_CAPTION, FONT_HEADING, RGB_TEXT_SUB, RGB_WHITE, SCREEN_CENTER_X};
 use crate::{SCREEN_H, SCREEN_W};
 use greenlight_maps::ViewportFrame;
 
@@ -463,6 +464,10 @@ pub struct KodoRenderer {
     deferred_warm_allowed: bool,
     /// Post-reveal settle frames remaining before `warm_next_deferred()` may run after `wake < 0.999`.
     wake_settle_hold_frames: u8,
+    /// True only when the last rendered frame was settled on `Home` with a valid frozen bokeh
+    /// snapshot (`blur_valid && !blur_holds_reverse`), allowing the GL host to skip redundant
+    /// background CarPlay DMABUF `GL_TEXTURE_EXTERNAL_OES` rebinds without losing `< 16 ms` resume.
+    settled_home_skip_cp_bind: bool,
 
     ribbons: RibbonBatcher,
     text: TextBatcher,
@@ -573,6 +578,7 @@ impl KodoRenderer {
             vol_frost_skip: 0,
             deferred_warm_allowed: true,
             wake_settle_hold_frames: 0,
+            settled_home_skip_cp_bind: false,
             ribbons: RibbonBatcher::new(MAX_RIBBON_VERTS),
             text: TextBatcher::new(atlas, MAX_TEXT_GLYPHS),
             str_buf: StackStr::new(),
@@ -588,6 +594,14 @@ impl KodoRenderer {
 
     pub fn last_stats(&self) -> FrameDrawStats {
         self.last_stats
+    }
+
+    /// Returns `true` when the renderer is settled on `Home` with a valid frozen CarPlay bokeh
+    /// snapshot (`blur_valid && !blur_holds_reverse`) so the GL host can skip redundant background
+    /// `GL_TEXTURE_EXTERNAL_OES` DMABUF rebinds while keeping `< 16 ms` hot-screen CarPlay resume.
+    #[inline]
+    pub fn should_skip_bg_carplay_bind(&self) -> bool {
+        self.settled_home_skip_cp_bind && self.blur_valid && !self.blur_holds_reverse
     }
 
     #[inline]
@@ -742,6 +756,7 @@ impl KodoRenderer {
         self.retained_cp_blur = false;
         self.carplay_dirty = false;
         self.vol_frost_valid = false;
+        self.settled_home_skip_cp_bind = false;
         if self.tex_carplay_storage != TextureStorage::Black1x1 {
             let black_px: [u8; 4] = [0, 0, 0, 255];
             unsafe {
@@ -1044,8 +1059,11 @@ impl KodoRenderer {
             }
             self.retained_cp_blur = false;
             self.carplay_dirty = true;
-        } else if !self.retained_cp_blur {
-            self.blur_valid = false;
+        } else {
+            self.settled_home_skip_cp_bind = false;
+            if !self.retained_cp_blur {
+                self.blur_valid = false;
+            }
         }
         self.external_carplay_tex = tex_id;
     }
@@ -1086,6 +1104,7 @@ impl KodoRenderer {
     ) {
         let f = engine.frame();
         self.last_stats = FrameDrawStats::default();
+        self.settled_home_skip_cp_bind = false;
         self.begin_frame_vbos();
 
         // Gate `warm_next_deferred()` cleanly off the visible startup/wake reveal animation:
@@ -1275,21 +1294,21 @@ impl KodoRenderer {
                     self.text.clear();
                     self.text.push_text(
                         "Camera Signal Unavailable",
-                        400.0,
+                        SCREEN_CENTER_X,
                         220.0,
                         FontWeight::Medium,
-                        32.0,
+                        FONT_HEADING,
                         TextAlign::Center,
-                        [1.0, 1.0, 1.0, 0.96],
+                        rgba(RGB_WHITE, 0.96),
                     );
                     self.text.push_text(
                         "Check surroundings directly",
-                        400.0,
+                        SCREEN_CENTER_X,
                         266.0,
                         FontWeight::Regular,
-                        23.0,
+                        FONT_CAPTION,
                         TextAlign::Center,
-                        [0.820, 0.858, 0.902, 0.90],
+                        rgba(RGB_TEXT_SUB, 0.90),
                     );
                     self.flush_text(&ORTHO_800X480, false);
                     if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
@@ -1499,6 +1518,14 @@ impl KodoRenderer {
                 self.vol_frost_skip = self.vol_frost_skip.saturating_sub(1);
             }
         }
+        self.settled_home_skip_cp_bind = !in_rev_now
+            && f.screen == Screen::Home
+            && f.cp_w <= 0.001
+            && f.cp_unblur <= 0.001
+            && !direct_cp_unblur
+            && !kawase_capture_fast_blit
+            && self.blur_valid
+            && !self.blur_holds_reverse;
 
         // ------------------------------------------------------------------
         // PASS 3: Single Non-Blended Full-Screen Base Composite (GL_BLEND OFF!)

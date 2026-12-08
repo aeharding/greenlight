@@ -1,0 +1,399 @@
+//! Zero-alloc hardware Commander, Touch, Audio, Maps, and Vehicle HAL input dispatch.
+
+use super::{
+    AudioStream, ConfirmKind, GeoCoord, HardKey, KodoAction, KodoEngine, KodoInput,
+    MapOrientation, ReverseExitPhase, Screen, SettingsZone, StackStr, StandbyMode,
+    UninstallHoldSource, VolHudDisplaySnapshot, VolHudPhase, CARPLAY_UNBLUR_SECS,
+    MAP_ZOOM_DEFAULT_DRIVING, MAP_ZOOM_DEFAULT_OVERVIEW, MAP_ZOOM_MAX, MAP_ZOOM_MIN,
+};
+
+impl KodoEngine {
+    /// Processes a single hardware Commander, Touch, or Car HAL input with zero heap allocations.
+    pub fn handle_input(&mut self, input: KodoInput, now_s: f64) {
+        // Never swallow early driver interaction or First-IDR CarPlay attach while Frame-0 cold
+        // reveal is armed: begin the ~300 ms First Breath reveal immediately (#43).
+        if self.cold_boot_reveal_armed
+            && matches!(
+                input,
+                KodoInput::CommanderRotate(_)
+                    | KodoInput::KeyPress(_)
+                    | KodoInput::VolumeDelta(_)
+                    | KodoInput::Touch { .. }
+                    | KodoInput::GoScreen(_)
+                    | KodoInput::SspConfirmRequest { .. }
+                    | KodoInput::CarPlayConnected(true)
+            )
+        {
+            self.begin_cold_boot_reveal();
+        }
+        match input {
+            KodoInput::CommanderRotate(delta) => self.cmd_rotate(delta as i32),
+            KodoInput::KeyPress(key) => self.handle_key(key),
+            KodoInput::KeyRelease(key) => {
+                if key == HardKey::CommanderPush
+                    && self.uninstall_hold_source == Some(UninstallHoldSource::Commander)
+                {
+                    self.abort_uninstall_hold(false);
+                }
+            }
+            KodoInput::VolumeDelta(delta) => self.adjust_volume(delta as i32),
+            KodoInput::Touch { kind, x, y } => self.handle_touch(kind, x, y, now_s),
+            KodoInput::ReverseChanged { engaged } => self.handle_reverse_changed(engaged),
+            KodoInput::IlluminationChanged { day_mode } => {
+                let prev_eff = self.effective_day_mode();
+                self.day_mode = day_mode;
+                let new_eff = self.effective_day_mode();
+                if new_eff != prev_eff {
+                    self.push_action(KodoAction::SetDayMode(new_eff));
+                }
+            }
+            KodoInput::SteeringAngleDeg(deg) => {
+                if deg.is_finite() {
+                    self.steer_deg = deg.clamp(-32.0, 32.0);
+                    self.has_live_steering = true;
+                }
+            }
+            KodoInput::CameraSignalChanged(live) => {
+                self.set_reverse_camera_signal(live, false);
+            }
+            KodoInput::ReverseCameraSignal { locked, warming_up } => {
+                self.set_reverse_camera_signal(locked, warming_up);
+            }
+            KodoInput::CarPlayConnected(connected) => self.handle_carplay_connected(connected),
+            KodoInput::CarPlayDeviceName(name) => {
+                if !name.is_empty() {
+                    self.carplay_device_name = name;
+                }
+            }
+            KodoInput::CarPlayFault(fault) => {
+                self.carplay_fault = fault.filter(|s| !s.is_empty());
+                if self.carplay_fault.is_some()
+                    && self.screen == Screen::CarPlayStandby
+                    && !self.carplay_live
+                {
+                    self.standby_mode = StandbyMode::Fault;
+                }
+            }
+            KodoInput::SspConfirmRequest {
+                device_name,
+                passkey,
+            } => {
+                self.open_confirm(ConfirmKind::SspPasskey {
+                    passkey,
+                    device_name,
+                });
+            }
+            KodoInput::SspConfirmCleared => {
+                if matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. })) {
+                    self.confirm = None;
+                }
+            }
+            KodoInput::WakeSleep { awake } => self.set_awake(awake),
+            KodoInput::ActiveAudioStreamChanged(stream) => {
+                let prev = self.active_audio_stream;
+                self.active_audio_stream = stream;
+                if !self.live_mode {
+                    if stream == AudioStream::Phone && prev != AudioStream::Phone {
+                        self.call_elapsed_s = Some(0.0);
+                    } else if stream != AudioStream::Phone {
+                        self.call_elapsed_s = None;
+                    }
+                }
+            }
+            KodoInput::ExternalAudioRms(rms) => {
+                self.external_audio_rms =
+                    rms.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+            }
+            KodoInput::ClockSync {
+                hour_24,
+                minute,
+                date_label,
+                clock_valid,
+                outside_temp_f,
+            } => {
+                self.frame.clock_hour_24 = hour_24.min(23);
+                self.frame.clock_min = minute.min(59);
+                self.frame.date_label = date_label;
+                self.frame.clock_valid = clock_valid;
+                self.frame.outside_temp_f = outside_temp_f;
+            }
+            KodoInput::SetTone(tone) => {
+                self.tone = tone;
+            }
+            KodoInput::SetAudioSource(src) => {
+                self.set_audio_source(src);
+            }
+            KodoInput::GoScreen(scr) => {
+                if scr == Screen::Reverse {
+                    self.enter_reverse(false);
+                } else if !(self.screen == Screen::Reverse && self.hw_reverse_engaged) {
+                    if scr != Screen::Home {
+                        self.disarm_boot_auto_launch();
+                    }
+                    // Host-driven programmatic screen sync (e.g. ModeArbitrator / glctl) MUST NOT
+                    // push FocusCarPlay / ReturnFromCarPlay actions back into DaemonSubsystems (P0-4).
+                    self.go_screen_silent(scr);
+                }
+            }
+            KodoInput::SetNightScrim(alpha) => {
+                if alpha.is_finite() {
+                    self.night_scrim_alpha = alpha.clamp(0.0, 1.0);
+                }
+            }
+            KodoInput::CallTimerSync(secs) => {
+                self.external_call_secs = secs;
+                if secs.is_none() {
+                    self.call_elapsed_s = None;
+                }
+            }
+            KodoInput::AudioVolumeSync {
+                stream,
+                level,
+                muted,
+                show_overlay,
+            } => {
+                self.apply_audio_volume_sync(stream, level, muted, show_overlay);
+            }
+            KodoInput::MapPackChanged {
+                loaded,
+                region,
+                center_lat,
+                center_lon,
+            } => {
+                let was_loaded = self.map_pack_loaded;
+                self.map_pack_loaded = loaded;
+                self.map_pack_region = if loaded { region } else { StackStr::new() };
+                if loaded {
+                    if let Some(c) = GeoCoord::new(center_lat, center_lon) {
+                        self.map_pack_center_lat = c.lat_deg;
+                        self.map_pack_center_lon = c.lon_deg;
+                    }
+                    if !was_loaded && !self.map_gps_valid {
+                        // Honest No-GPS overview zoom (z=12) centered on real pack bounds
+                        self.springs.map_zoom.snap(MAP_ZOOM_DEFAULT_OVERVIEW);
+                        self.map_panned = false;
+                        self.map_pan_vx_px = 0.0;
+                        self.map_pan_vy_px = 0.0;
+                    }
+                } else {
+                    self.map_panned = false;
+                    self.map_pan_vx_px = 0.0;
+                    self.map_pan_vy_px = 0.0;
+                }
+            }
+            KodoInput::MapGpsFix {
+                lat_deg,
+                lon_deg,
+                heading_deg,
+                speed_mps,
+            } => {
+                if let Some(c) = GeoCoord::new(lat_deg, lon_deg) {
+                    let was_valid = self.map_gps_valid;
+                    self.map_gps_valid = true;
+                    self.map_vehicle_lat = c.lat_deg;
+                    self.map_vehicle_lon = c.lon_deg;
+                    if heading_deg.is_finite() {
+                        self.map_vehicle_heading_deg = heading_deg.rem_euclid(360.0);
+                    }
+                    if speed_mps.is_finite() {
+                        self.map_vehicle_speed_mps = speed_mps.clamp(0.0, 120.0);
+                    }
+                    if !was_valid {
+                        // First GPS lock: glide smoothly into driving zoom (z=15) & vehicle heading
+                        self.springs.map_zoom.target = MAP_ZOOM_DEFAULT_DRIVING;
+                        if self.map_orientation == MapOrientation::HeadingUp {
+                            self.map_heading_smoothed_deg = self.map_vehicle_heading_deg;
+                        }
+                    }
+                }
+            }
+            KodoInput::MapGpsLost => {
+                self.map_gps_valid = false;
+                self.map_vehicle_speed_mps = 0.0;
+                if !self.map_panned {
+                    self.springs.map_zoom.target = MAP_ZOOM_DEFAULT_OVERVIEW;
+                }
+            }
+            KodoInput::MapGuidanceUpdated {
+                state,
+                maneuver,
+                distance_to_maneuver_m,
+                remaining_distance_m,
+                eta_seconds,
+                road_name,
+                destination_name,
+            } => {
+                self.map_guidance_state = state;
+                self.map_maneuver = maneuver;
+                self.map_distance_to_maneuver_m = distance_to_maneuver_m;
+                self.map_remaining_distance_m = remaining_distance_m;
+                self.map_eta_seconds = eta_seconds;
+                self.map_road_name = road_name;
+                self.map_destination_name = destination_name;
+            }
+            KodoInput::MapSetZoom(z) => {
+                if z.is_finite() {
+                    self.springs.map_zoom.target = z.clamp(MAP_ZOOM_MIN, MAP_ZOOM_MAX);
+                }
+            }
+            KodoInput::MapSetOrientation(orient) => {
+                self.map_orientation = orient;
+            }
+            KodoInput::MapRecenter => {
+                self.recenter_map();
+            }
+            KodoInput::VehicleCapabilitiesUpdated(state) => {
+                self.apply_vehicle_capabilities(state);
+            }
+            KodoInput::FocusSettingsCategory(cat_id) => {
+                if !(self.screen == Screen::Reverse && self.hw_reverse_engaged)
+                    && let Some(idx) = self.category_index(cat_id)
+                {
+                    self.set_cat_idx = idx;
+                    self.set_row_idx = 0;
+                    self.set_scroll_idx = 0;
+                    self.set_zone = SettingsZone::Rail;
+                    self.sync_settings_scroll(true);
+                }
+            }
+            KodoInput::SystemLifecycleUpdated(state) => {
+                self.set_system_lifecycle(state);
+            }
+            KodoInput::CarPlayVideoReady(ready) => {
+                let prev = self.carplay_video_ready;
+                self.carplay_video_ready = ready;
+                if ready && !prev {
+                    if self.screen == Screen::CarPlay
+                        && self.reverse_exit_phase == ReverseExitPhase::Idle
+                    {
+                        self.cp_unblur_elapsed_s = 0.0;
+                    } else if self.reverse_exit_phase == ReverseExitPhase::HoldingCarPlay {
+                        self.reverse_exit_phase = ReverseExitPhase::UnblurringCarPlay;
+                        self.reverse_exit_elapsed_s = 0.0;
+                    }
+                } else if !ready && self.screen == Screen::CarPlay {
+                    // Keep blur ready if video drops before unblur completes.
+                    if self.cp_unblur_elapsed_s < CARPLAY_UNBLUR_SECS {
+                        self.cp_unblur_elapsed_s = 0.0;
+                    }
+                }
+            }
+            KodoInput::RightEdgeLuma(luma) => {
+                self.right_edge_luma = luma;
+                self.update_vol_pearl_target();
+            }
+        }
+
+        // Keep discrete & immediate fields (especially 0ms Reverse rev_w and 1:1 touch drag) live right away.
+        self.sync_frame_immediate();
+    }
+
+    fn apply_audio_volume_sync(
+        &mut self,
+        stream: AudioStream,
+        level: u8,
+        muted: bool,
+        show_overlay: bool,
+    ) {
+        // Trust authoritative hardware/daemon volume sync (`0..=40`) without imposing a
+        // synthetic min-4 floor: local `AudioDspRouter` already enforces floor 4 for
+        // internal prompts, while external Bose/TAU amps genuinely report low steps `0..6`.
+        let clamped = level.min(40);
+        let prev_music_vol = self.vol_music;
+        let prev_music_muted = self.music_muted;
+        let prev_hud_stream = self.current_vol_hud_stream();
+        let prev_level = if stream == AudioStream::Music && self.music_muted && self.vol_music == 0
+        {
+            self.vol_remembered_music
+        } else {
+            self.stream_volume(stream)
+        };
+        let prev_muted =
+            stream == AudioStream::Music && (self.music_muted || self.vol_music == 0);
+        let was_hidden = self.vol_phase == VolHudPhase::Hidden;
+        let is_music_mute_toggle = stream == AudioStream::Music && muted != prev_music_muted;
+        let is_music_mute_only = is_music_mute_toggle
+            && (muted || clamped == prev_music_vol || clamped == self.vol_remembered_music);
+        match stream {
+            AudioStream::Music => {
+                self.vol_music = clamped;
+                self.music_muted = muted;
+                if clamped > 0 || !muted {
+                    self.vol_remembered_music = clamped;
+                }
+            }
+            AudioStream::Nav => self.vol_nav = clamped,
+            AudioStream::Phone => self.vol_phone = clamped,
+        }
+        let target_norm = self.current_vol_remembered_norm(stream);
+        let now_muted = stream == AudioStream::Music && (self.music_muted || self.vol_music == 0);
+        if show_overlay {
+            let locked_stream = if !was_hidden {
+                self.latched_vol_stream
+            } else {
+                None
+            };
+            if let Some(locked) = locked_stream
+                && locked != stream
+            {
+                // Drive #10 continuous slider latch: while the Volume HUD is open and
+                // latched on `Nav`/`Phone` (or any stream), NEVER switch `vol_hud_stream`
+                // or `latched_vol_stream` to a different stream! If this is a Music-only
+                // Mute toggle (`0x01aa` / `SwcMute`), we already updated `self.music_muted`
+                // above (rendered as a subtle muted-speaker badge under the Nav/Phone icon)
+                // and reset the hold timer so the continuous Nav/Phone lock holds cleanly!
+                if is_music_mute_toggle {
+                    self.wake_vol_hud(0, false);
+                }
+            } else {
+                let stream_changed = !was_hidden && prev_hud_stream != stream;
+                self.vol_hud_stream = Some(stream);
+                if !is_music_mute_only {
+                    self.latched_vol_stream = Some(stream);
+                }
+                self.vol_hud_display = Some(VolHudDisplaySnapshot {
+                    level: if now_muted { 0 } else { clamped },
+                    remembered_norm: target_norm,
+                    muted: now_muted,
+                });
+                if was_hidden || stream_changed {
+                    // Ignite right at the live angle (ZERO fake 0 -> N sweep!).
+                    let start_norm = if stream_changed
+                        || is_music_mute_only
+                        || (clamped as i32 - prev_level as i32).abs() > 3
+                    {
+                        target_norm
+                    } else {
+                        (prev_level.min(40) as f32) / 40.0
+                    };
+                    self.springs.vol_norm.snap(start_norm);
+                    self.springs
+                        .vol_mute_s
+                        .snap(if prev_muted { 1.0 } else { 0.0 });
+                }
+                let dir = if now_muted != prev_muted {
+                    if now_muted { -1 } else { 1 }
+                } else if clamped >= prev_level {
+                    1
+                } else {
+                    -1
+                };
+                self.springs.vol_norm.target = target_norm;
+                self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
+                self.wake_vol_hud(dir, now_muted);
+            }
+        } else if was_hidden {
+            // Silent sync while Hidden (e.g. boot settle / idle stream switch): snap
+            // springs cleanly to the updated background cache with ZERO popup!
+            // When `!was_hidden`, the silent sync updated ONLY the hidden per-stream
+            // cache above and leaves the open/retracting slider 100% untouched.
+            let cur_stream = self.current_vol_hud_stream();
+            if cur_stream == stream {
+                self.springs.vol_norm.snap(target_norm);
+                self.springs
+                    .vol_mute_s
+                    .snap(if now_muted { 1.0 } else { 0.0 });
+            }
+        }
+    }
+}

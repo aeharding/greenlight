@@ -1930,11 +1930,6 @@ impl EglDmabufImporter {
             }
         }
     }
-
-    /// Number of currently cached `EGLImageKHR` handles.
-    pub fn cached_count(&self) -> usize {
-        self.cache.len()
-    }
 }
 
 impl Drop for EglDmabufImporter {

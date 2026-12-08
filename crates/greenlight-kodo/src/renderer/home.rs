@@ -12,6 +12,13 @@ use crate::state::{
     CarPlayLinkStatus, KodoEngine, KodoFrameState, MapGuidanceUiState, UsbDriveState,
     HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, PAIRING_WINDOW_SECS,
 };
+use crate::tokens::{
+    rgba, DEVICE_DOT_HEIGHT, DEVICE_DOT_PITCH, DEVICE_DOT_Y, FONT_ACTION, FONT_BODY_LG,
+    FONT_CAPTION, FONT_HERO_PAIR, FONT_HOME_HERO, FONT_MICRO, FONT_ROW_TITLE, FONT_SUBHEAD,
+    RGB_AMBER_FOCUS, RGB_AMBER_WARM, RGB_ICE_CYAN, RGB_MINT_CONNECTED, RGB_MINT_GLOW,
+    RGB_SLATE_LIGHT, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_TEXT_SUB, RGB_WHITE, SCREEN_CENTER_X,
+    STROKE_HAIRLINE, STROKE_STANDARD, SUB_HORIZON_Y,
+};
 
 impl KodoRenderer {
     pub(super) fn draw_home_plane(
@@ -159,8 +166,8 @@ impl KodoRenderer {
             );
         }
 
-        // 4. LAYER A: Home arc destinations (Stop 0 dynamically shows "CarPlay" or "Android Auto",
-        //    and morphs smoothly upward into the quiet top-center "⌃ CarPlay" breadcrumb on Down-Bump!)
+        // 4. LAYER A: Home arc destinations (Stop 0 shows "CarPlay" and morphs smoothly upward
+        //    into the quiet top-center "⌃ CarPlay" breadcrumb on Down-Bump!)
         let inactive_floor = day_mix(0.60, 0.74, f.day_w);
         let items = engine.home_items();
         let fallback_names = ["CarPlay", "FM Radio", "Maps", "Settings"];
@@ -172,11 +179,11 @@ impl KodoRenderer {
                 continue;
             }
             let arc_a = delta * 0.42;
-            let x = 400.0 + arc_a.sin() * 630.0;
+            let x = SCREEN_CENTER_X + arc_a.sin() * 630.0;
             let focus_f = (1.0 - abs_d * 0.92).max(0.0);
             let smooth_f = focus_f * focus_f * (3.0 - 2.0 * focus_f);
             let label = if i == HOME_STOP_CARPLAY {
-                f.primary_projection.title()
+                "CarPlay"
             } else if i == HOME_STOP_FM && f.audio_source == AudioSource::Usb {
                 "USB Audio"
             } else if i < items.len() {
@@ -187,7 +194,7 @@ impl KodoRenderer {
 
             if i == HOME_STOP_CARPLAY && dive > 0.005 {
                 let y = 217.0 + (38.0 - 217.0) * dive_e;
-                let sz = (58.0 + (22.0 - 58.0) * dive_e).round();
+                let sz = (FONT_HOME_HERO + (FONT_MICRO - FONT_HOME_HERO) * dive_e).round();
                 let a = (1.0 + (0.72 - 1.0) * dive_e)
                     * (0.28 + 0.72 * smooth_f)
                     * text_alpha;
@@ -198,19 +205,19 @@ impl KodoRenderer {
                     FontWeight::Medium,
                     sz,
                     TextAlign::Center,
-                    [1.0, 1.0, 1.0, a],
+                    rgba(RGB_WHITE, a),
                 );
                 // Upward chevron right above "CarPlay" breadcrumb when in Spatial Device Horizon
                 // (shows Mazda physical Up-Bump; hidden while Pairing is bloomed)
                 if dive > 0.45 && !f.pairing_horizon_open {
                     let up_a = smoothstep(0.45, 1.0, dive) * 0.66 * text_alpha;
                     self.ribbons.push_small_chevron_v(
-                        400.0,
+                        SCREEN_CENTER_X,
                         18.0,
                         6.8,
                         3.2,
                         true,
-                        2.0,
+                        STROKE_STANDARD,
                         [0.86, 0.91, 0.96, up_a],
                     );
                 }
@@ -224,7 +231,7 @@ impl KodoRenderer {
             let z_sc = 1.0 - abs_d.min(1.6) * 0.08;
             let sx = z_sc * arc_a.cos().max(0.62);
             let sy = z_sc;
-            let font_size = (28.0 + smooth_f * 30.0).round();
+            let font_size = (FONT_ROW_TITLE + smooth_f * (FONT_HOME_HERO - FONT_ROW_TITLE)).round();
             let stop_fade = 1.0 - smoothstep(1.04, 1.36, abs_d);
             let bezel_fade = smoothstep(56.0, 136.0, x) * smoothstep(744.0, 664.0, x);
             // Yield right-flanking Home stops cleanly behind Volume HUD v2's 56px icon & 20px crescent
@@ -268,45 +275,47 @@ impl KodoRenderer {
                             f.carplay_fault_reason.as_str()
                         };
                         let _ = write!(sub_str, "{cause}");
-                        let main_w =
-                            self.text
-                                .measure_width(main_str.as_str(), FontWeight::Medium, 28.0);
-                        let start_x = 400.0 - (26.0 + main_w) * 0.5;
+                        let main_w = self.text.measure_width(
+                            main_str.as_str(),
+                            FontWeight::Medium,
+                            FONT_ROW_TITLE,
+                        );
+                        let start_x = SCREEN_CENTER_X - (26.0 + main_w) * 0.5;
                         self.ribbons.push_disc(
                             start_x + 8.0,
                             322.0 + sub_lift,
                             5.8,
-                            [0.961, 0.620, 0.043, home_sub_a],
+                            rgba(RGB_AMBER_FOCUS, home_sub_a),
                         );
                         self.text.push_text(
                             main_str.as_str(),
                             start_x + 26.0,
                             322.0 + sub_lift,
                             FontWeight::Medium,
-                            28.0,
+                            FONT_ROW_TITLE,
                             TextAlign::Left,
-                            [1.0, 1.0, 1.0, home_sub_a],
+                            rgba(RGB_WHITE, home_sub_a),
                         );
                         self.text.push_truncated(
                             sub_str.as_str(),
                             700.0,
-                            400.0,
+                            SCREEN_CENTER_X,
                             356.0 + sub_lift,
                             FontWeight::Regular,
-                            22.0,
+                            FONT_MICRO,
                             TextAlign::Center,
-                            [0.992, 0.902, 0.541, 0.94 * home_sub_a],
+                            rgba(RGB_AMBER_WARM, 0.94 * home_sub_a),
                         );
                     } else if devices.is_empty() {
                         // 0 phones paired: calm sapphire-ice "Pair Phone", ZERO downward chevron!
                         self.text.push_text(
                             "Pair Phone",
-                            400.0,
-                            326.0 + sub_lift,
+                            SCREEN_CENTER_X,
+                            SUB_HORIZON_Y + sub_lift,
                             FontWeight::Medium,
-                            27.0,
+                            FONT_SUBHEAD,
                             TextAlign::Center,
-                            [0.490, 0.827, 0.988, home_sub_a],
+                            rgba(RGB_ICE_CYAN, home_sub_a),
                         );
                     } else if let Some(p_idx) = engine.primary_display_device_index()
                         && let Some(p_dev) = devices.get(p_idx)
@@ -314,27 +323,19 @@ impl KodoRenderer {
                         self.text.push_truncated(
                             p_dev.name.as_str(),
                             700.0,
-                            400.0,
+                            SCREEN_CENTER_X,
                             320.0 + sub_lift,
                             FontWeight::Medium,
-                            28.0,
+                            FONT_ROW_TITLE,
                             TextAlign::Center,
-                            [1.0, 1.0, 1.0, 0.94 * home_sub_a],
+                            rgba(RGB_WHITE, 0.94 * home_sub_a),
                         );
                         let (st_txt, st_w, st_col) = if p_dev.connected || f.carplay_live {
-                            (
-                                "Connected",
-                                FontWeight::Medium,
-                                [0.431, 0.906, 0.718, home_sub_a],
-                            )
+                            ("Connected", FontWeight::Medium, rgba(RGB_MINT_CONNECTED, home_sub_a))
                         } else if p_dev.connecting
                             || f.carplay_status == CarPlayLinkStatus::Connecting
                         {
-                            (
-                                "Connecting…",
-                                FontWeight::Medium,
-                                [0.655, 0.953, 0.816, home_sub_a],
-                            )
+                            ("Connecting…", FontWeight::Medium, rgba(RGB_MINT_GLOW, home_sub_a))
                         } else {
                             (
                                 "Paired",
@@ -344,10 +345,10 @@ impl KodoRenderer {
                         };
                         self.text.push_text(
                             st_txt,
-                            400.0,
+                            SCREEN_CENTER_X,
                             356.0 + sub_lift,
                             st_w,
-                            22.0,
+                            FONT_MICRO,
                             TextAlign::Center,
                             st_col,
                         );
@@ -614,73 +615,69 @@ impl KodoRenderer {
             let foc_idx = f.dev_idx.min(devices.len());
             if foc_idx >= devices.len() {
                 self.text.push_text(
-                    "CarPlay  ·  Android Auto",
-                    400.0,
-                    326.0 + rise_y * 0.35,
+                    "Wireless CarPlay",
+                    SCREEN_CENTER_X,
+                    SUB_HORIZON_Y + rise_y * 0.35,
                     FontWeight::Regular,
-                    23.0,
+                    FONT_CAPTION,
                     TextAlign::Center,
-                    [0.680, 0.740, 0.820, 0.88 * carousel_a],
+                    rgba(RGB_TEXT_HINT, 0.88 * carousel_a),
                 );
             } else if let Some(dev) = devices.get(foc_idx) {
-                let proj_tag = dev.projection.title();
                 if dev.connected {
-                    self.str_buf.clear();
-                    let _ = write!(self.str_buf, "Connected  ·  {proj_tag}");
                     self.text.push_text(
-                        self.str_buf.as_str(),
-                        400.0,
-                        326.0 + rise_y * 0.35,
+                        "Connected  ·  CarPlay",
+                        SCREEN_CENTER_X,
+                        SUB_HORIZON_Y + rise_y * 0.35,
                         FontWeight::Medium,
-                        25.0,
+                        FONT_BODY_LG,
                         TextAlign::Center,
-                        [0.431, 0.906, 0.718, carousel_a],
+                        rgba(RGB_MINT_CONNECTED, carousel_a),
                     );
                 } else if dev.connecting {
                     self.text.push_text(
                         "Connecting…",
-                        400.0,
+                        SCREEN_CENTER_X,
                         322.0 + rise_y * 0.35,
                         FontWeight::Medium,
-                        25.0,
+                        FONT_BODY_LG,
                         TextAlign::Center,
-                        [0.655, 0.953, 0.816, carousel_a],
+                        rgba(RGB_MINT_GLOW, carousel_a),
                     );
                     self.text.push_text(
                         "Cancel",
-                        400.0,
+                        SCREEN_CENTER_X,
                         360.0 + rise_y * 0.35,
                         FontWeight::Regular,
-                        21.0,
+                        FONT_MICRO,
                         TextAlign::Center,
-                        [0.886, 0.910, 0.941, 0.84 * carousel_a],
+                        rgba(RGB_SLATE_LIGHT, 0.84 * carousel_a),
                     );
                 } else {
                     self.text.push_text(
-                        proj_tag,
-                        400.0,
-                        326.0 + rise_y * 0.35,
+                        "CarPlay",
+                        SCREEN_CENTER_X,
+                        SUB_HORIZON_Y + rise_y * 0.35,
                         FontWeight::Regular,
-                        23.0,
+                        FONT_CAPTION,
                         TextAlign::Center,
-                        [0.680, 0.740, 0.820, 0.86 * carousel_a],
+                        rgba(RGB_TEXT_HINT, 0.86 * carousel_a),
                     );
                 }
             }
 
             // Bottom device stop capsule dots (+20% car-scale: y = 434, pitch = 26)
-            let dot_y = 434.0;
-            let pitch = 26.0;
-            let sx = 400.0 - ((total_stops.saturating_sub(1)) as f32 * pitch) * 0.5;
+            let sx = SCREEN_CENTER_X
+                - ((total_stops.saturating_sub(1)) as f32 * DEVICE_DOT_PITCH) * 0.5;
             for idx in 0..total_stops {
                 let df = (1.0 - (idx as f32 - f.dev_pos_s).abs()).max(0.0);
-                let w = 6.2 + df * 15.8;
+                let w = DEVICE_DOT_HEIGHT + df * 15.8;
                 self.ribbons.push_capsule_dot(
-                    sx + (idx as f32) * pitch,
-                    dot_y,
+                    sx + (idx as f32) * DEVICE_DOT_PITCH,
+                    DEVICE_DOT_Y,
                     w,
-                    6.2,
-                    [1.0, 1.0, 1.0, (0.36 + 0.60 * df) * carousel_a],
+                    DEVICE_DOT_HEIGHT,
+                    rgba(RGB_WHITE, (0.36 + 0.60 * df) * carousel_a),
                 );
             }
         }
@@ -690,12 +687,12 @@ impl KodoRenderer {
         if pair_vis > 0.01 {
             let lift_y = (1.0 - ease_out_cubic_01(pair_vis)) * 12.0;
             let em_rgb = if f.pairing_active {
-                [0.490, 0.827, 0.988]
+                RGB_ICE_CYAN
             } else {
                 [0.745, 0.800, 0.870]
             };
             self.ribbons.push_bt_pairing_emblem(
-                400.0,
+                SCREEN_CENTER_X,
                 142.0 + lift_y,
                 1.26,
                 f.time_s,
@@ -705,21 +702,21 @@ impl KodoRenderer {
             );
             self.text.push_text(
                 "Pair Phone",
-                400.0,
+                SCREEN_CENTER_X,
                 214.0 + lift_y,
                 FontWeight::Medium,
-                44.0,
+                FONT_HERO_PAIR,
                 TextAlign::Center,
-                [1.0, 1.0, 1.0, pair_vis],
+                rgba(RGB_WHITE, pair_vis),
             );
             self.text.push_text(
                 "On phone: Settings  ›  Bluetooth",
-                400.0,
+                SCREEN_CENTER_X,
                 314.0 + lift_y,
                 FontWeight::Regular,
-                25.0,
+                FONT_BODY_LG,
                 TextAlign::Center,
-                [0.900, 0.925, 0.955, 0.94 * pair_vis],
+                rgba(RGB_TEXT_BODY, 0.94 * pair_vis),
             );
             self.str_buf.clear();
             let bt_name = if f.bt_adapter_name.is_empty() {
@@ -731,12 +728,12 @@ impl KodoRenderer {
             self.text.push_truncated(
                 self.str_buf.as_str(),
                 720.0,
-                400.0,
+                SCREEN_CENTER_X,
                 352.0 + lift_y,
                 FontWeight::Medium,
-                25.0,
+                FONT_BODY_LG,
                 TextAlign::Center,
-                [0.490, 0.827, 0.988, pair_vis],
+                rgba(RGB_ICE_CYAN, pair_vis),
             );
             if f.pairing_active {
                 let rem = crate::state::format_mm_ss(f.pairing_remaining_s.ceil());
@@ -745,33 +742,33 @@ impl KodoRenderer {
                     370.0,
                     420.0,
                     FontWeight::Regular,
-                    22.0,
+                    FONT_MICRO,
                     TextAlign::Right,
-                    [0.680, 0.740, 0.820, 0.90 * pair_vis],
+                    rgba(RGB_TEXT_HINT, 0.90 * pair_vis),
                 );
                 self.text.push_text(
                     "·",
                     388.0,
                     420.0,
                     FontWeight::Regular,
-                    22.0,
+                    FONT_MICRO,
                     TextAlign::Center,
-                    [0.680, 0.740, 0.820, 0.72 * pair_vis],
+                    rgba(RGB_TEXT_HINT, 0.72 * pair_vis),
                 );
                 self.text.push_text(
                     "Stop",
                     440.0,
                     420.0,
                     FontWeight::Medium,
-                    26.0,
+                    FONT_ACTION,
                     TextAlign::Center,
-                    [1.0, 1.0, 1.0, pair_vis],
+                    rgba(RGB_WHITE, pair_vis),
                 );
                 self.ribbons.push_tapered_h_beam(
                     440.0,
                     442.0,
                     44.0,
-                    1.4,
+                    STROKE_HAIRLINE,
                     4.2,
                     1.25,
                     [0.94, 0.97, 1.0, 0.82 * pair_vis * day_boost],
@@ -780,30 +777,30 @@ impl KodoRenderer {
             } else {
                 self.text.push_text(
                     "Discoverability Paused",
-                    400.0,
+                    SCREEN_CENTER_X,
                     386.0,
                     FontWeight::Regular,
-                    22.0,
+                    FONT_MICRO,
                     TextAlign::Center,
-                    [0.835, 0.871, 0.914, 0.86 * pair_vis],
+                    rgba(RGB_TEXT_SUB, 0.86 * pair_vis),
                 );
                 self.text.push_text(
                     "Pair Again",
-                    400.0,
+                    SCREEN_CENTER_X,
                     424.0,
                     FontWeight::Medium,
-                    27.0,
+                    FONT_SUBHEAD,
                     TextAlign::Center,
-                    [0.431, 0.906, 0.718, pair_vis],
+                    rgba(RGB_MINT_CONNECTED, pair_vis),
                 );
                 self.ribbons.push_tapered_h_beam(
-                    400.0,
+                    SCREEN_CENTER_X,
                     446.0,
                     78.0,
-                    1.4,
+                    STROKE_HAIRLINE,
                     4.2,
                     1.25,
-                    [0.431, 0.906, 0.718, 0.80 * pair_vis * day_boost],
+                    rgba(RGB_MINT_CONNECTED, 0.80 * pair_vis * day_boost),
                     24,
                 );
             }

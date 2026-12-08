@@ -20,7 +20,7 @@ use greenlight_kodo::renderer::gl::*;
 use greenlight_kodo::renderer::{fill_demo_carplay_rgba, fill_demo_reverse_rgba, KodoRenderer};
 use greenlight_kodo::state::{
     AudioSource, AudioStream, ConfirmKind, HardKey, HudManeuver, KodoEngine, KodoInput,
-    MapGuidanceUiState, PairedDeviceUi, PhoneProjectionKind, Screen, StackStr, TouchEventKind,
+    MapGuidanceUiState, PairedDeviceUi, Screen, StackStr, TouchEventKind,
     UsbDriveState, CAT_DISPLAY, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
 };
 use greenlight_kodo::{SCREEN_H, SCREEN_W};
@@ -1185,12 +1185,7 @@ pub fn run() -> Result<(), String> {
     // 51. Home Stop 0 with 2+ phones paired (whisper-subtle animated downward chevron ⌄ below Connected!)
     bt_eng.set_paired_devices(&[
         PairedDeviceUi::new("Alex's iPhone", true, false),
-        PairedDeviceUi::new_with_projection(
-            "Sarah's Pixel 9",
-            PhoneProjectionKind::AndroidAuto,
-            false,
-            false,
-        ),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
     ]);
     step_settled(&mut bt_eng, 20, &mut bt_t);
     shot("51-spatial-home-2-phones-chevron", &bt_eng, &mut renderer)?;
@@ -1200,12 +1195,12 @@ pub fn run() -> Result<(), String> {
     step_settled(&mut bt_eng, 55, &mut bt_t);
     shot("52-spatial-device-horizon-connected", &bt_eng, &mut renderer)?;
 
-    // 53. Spatial Device Horizon rotated to idle Android Auto phone ("Sarah's Pixel 9" · "Android Auto")
+    // 53. Spatial Device Horizon rotated to idle phone ("Sarah's iPhone" · "CarPlay")
     bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t);
     step_settled(&mut bt_eng, 50, &mut bt_t);
     shot("53-spatial-device-horizon-idle-phone", &bt_eng, &mut renderer)?;
 
-    // 54. Spatial Device Horizon rotated to "Pair Phone" stop (#7DD3FC Bluetooth rune · "CarPlay  ·  Android Auto")
+    // 54. Spatial Device Horizon rotated to "Pair Phone" stop (#7DD3FC Bluetooth rune · "Wireless CarPlay")
     bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t);
     step_settled(&mut bt_eng, 50, &mut bt_t);
     shot("54-spatial-device-horizon-pair-stop", &bt_eng, &mut renderer)?;
@@ -1345,12 +1340,7 @@ pub fn run() -> Result<(), String> {
     );
     d8.set_paired_devices(&[
         PairedDeviceUi::new("Alex's iPhone", true, false),
-        PairedDeviceUi::new_with_projection(
-            "Sarah's Pixel 9",
-            PhoneProjectionKind::AndroidAuto,
-            false,
-            false,
-        ),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
     ]);
     renderer.reset_carplay_to_black();
     step_settled(&mut d8, 25, &mut d8_t);
@@ -1628,12 +1618,7 @@ pub fn run() -> Result<(), String> {
     );
     sp.set_paired_devices(&[
         PairedDeviceUi::new("Alex's iPhone", true, false),
-        PairedDeviceUi::new_with_projection(
-            "Sarah's Pixel 9",
-            PhoneProjectionKind::AndroidAuto,
-            false,
-            false,
-        ),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
     ]);
     sp.handle_input(KodoInput::CarPlayConnected(true), sp_t);
     sp.set_system_telemetry(
@@ -1674,12 +1659,7 @@ pub fn run() -> Result<(), String> {
     );
     sp_conn.set_paired_devices(&[
         PairedDeviceUi::new("Alex's iPhone", false, false),
-        PairedDeviceUi::new_with_projection(
-            "Sarah's Pixel 9",
-            PhoneProjectionKind::AndroidAuto,
-            false,
-            false,
-        ),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
     ]);
     step_settled(&mut sp_conn, 25, &mut sp_t);
     sp_conn.handle_input(KodoInput::KeyPress(HardKey::Down), sp_t); // Home Stop 0 -> Spatial Device Horizon
@@ -1742,12 +1722,7 @@ pub fn run() -> Result<(), String> {
     );
     cvol.set_paired_devices(&[
         PairedDeviceUi::new("Alex's iPhone", true, false),
-        PairedDeviceUi::new_with_projection(
-            "Sarah's Pixel 9",
-            PhoneProjectionKind::AndroidAuto,
-            false,
-            false,
-        ),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
     ]);
     cvol.handle_input(KodoInput::GoScreen(Screen::Home), cv_t);
     step_settled(&mut cvol, 45, &mut cv_t);

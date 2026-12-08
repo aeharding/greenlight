@@ -3939,18 +3939,12 @@ fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
         "1 paired phone MUST keep Down-Bump cleanly collapsed!"
     );
 
-    // 2. 2+ phones (co-mingled CarPlay + future Android Auto): can_down_bump_devices == true!
+    // 2. 2+ paired phones: can_down_bump_devices == true!
     eng.set_paired_devices(&[
         PairedDeviceUi::new("Alex's iPhone", true, false),
-        PairedDeviceUi::new_with_projection(
-            "Sarah's Pixel 9",
-            PhoneProjectionKind::AndroidAuto,
-            false,
-            false,
-        ),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
     ]);
     assert!(eng.frame().can_down_bump_devices);
-    assert_eq!(eng.frame().primary_projection, PhoneProjectionKind::CarPlay);
 
     // Down-Bump on Home Stop 0 drops smoothly into Spatial Device Horizon & disarms boot auto-launch latch!
     eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.04);
@@ -4086,12 +4080,7 @@ fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
     assert_eq!(eng.frame().expanded_phone_idx, Some(0));
     assert_eq!(eng.frame().set_row_idx, CARPLAY_PAIRED_START);
     eng.set_paired_devices(&[
-        PairedDeviceUi::new_with_projection(
-            "Sarah's Pixel 9",
-            PhoneProjectionKind::AndroidAuto,
-            false,
-            false,
-        ),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
         PairedDeviceUi::new("Alex's iPhone", false, false),
     ]);
     assert_eq!(eng.frame().expanded_phone_idx, Some(1));
@@ -4099,12 +4088,7 @@ fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
     // Reorder back to original order before continuing Forget check
     eng.set_paired_devices(&[
         PairedDeviceUi::new("Alex's iPhone", false, false),
-        PairedDeviceUi::new_with_projection(
-            "Sarah's Pixel 9",
-            PhoneProjectionKind::AndroidAuto,
-            false,
-            false,
-        ),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
     ]);
     assert_eq!(eng.frame().expanded_phone_idx, Some(0));
     assert_eq!(eng.frame().set_row_idx, CARPLAY_PAIRED_START);
@@ -4121,12 +4105,7 @@ fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
     assert!(eng.frame().confirm_active.is_none(), "Forget MUST be instant 1-push with ZERO modal!");
     assert_eq!(eng.frame().expanded_phone_idx, None);
     assert_eq!(eng.paired_devices().len(), 1);
-    assert_eq!(eng.paired_devices()[0].name.as_str(), "Sarah's Pixel 9");
-    assert_eq!(
-        eng.frame().primary_projection,
-        PhoneProjectionKind::AndroidAuto,
-        "Home Stop 0 dynamically adapts to Android Auto when Pixel is the primary phone!"
-    );
+    assert_eq!(eng.paired_devices()[0].name.as_str(), "Sarah's iPhone");
     assert!(eng.drain_actions().any(|a| a
         == KodoAction::ForgetPairedDevice {
             index: 0,
@@ -4411,4 +4390,41 @@ fn drive10_continuous_volume_slider_latch_silent_sync_and_nav_mute_lock() {
     assert!(!eng.frame().vol_muted);
     assert!(!eng.frame().music_muted);
     assert_eq!(eng.frame().vol_level, 10); // 9 + 1 from background cache!
+}
+
+#[test]
+fn cold_boot_reveal_anchors_first_post_frame1_steps_to_one_vsync() {
+    // Reference engine stepping strictly at 1/60s from Frame 1 onward
+    let mut ref_eng = KodoEngine::new_live();
+    ref_eng.arm_cold_boot_reveal();
+    ref_eng.begin_cold_boot_reveal();
+
+    // Real-silicon engine experiencing a 50 ms Frame-1 shader-compile stall before Frame 2
+    let mut hw_eng = KodoEngine::new_live();
+    hw_eng.arm_cold_boot_reveal();
+    hw_eng.begin_cold_boot_reveal();
+
+    let vsync = 1.0 / 60.0;
+    ref_eng.step(vsync, vsync as f64);
+    hw_eng.step(vsync, vsync as f64);
+    assert!((hw_eng.frame().wake - ref_eng.frame().wake).abs() < 1e-6);
+
+    // Frame 2 arrives 50 ms later (0.05 s): MUST clamp to <= 1/60 s so the reveal sweeps smoothly
+    // without a 2.1x jump!
+    ref_eng.step(vsync, (2.0 * vsync) as f64);
+    hw_eng.step(0.050, (vsync + 0.050) as f64);
+    assert!(
+        (hw_eng.frame().wake - ref_eng.frame().wake).abs() < 1e-6,
+        "post-Frame-1 stall dt=0.05s must anchor identically to 16.67ms (hw={}, ref={})",
+        hw_eng.frame().wake,
+        ref_eng.frame().wake
+    );
+
+    // By Frame 3 normal dt clamping (up to 0.035s) resumes cleanly
+    ref_eng.step(vsync, (3.0 * vsync) as f64);
+    hw_eng.step(0.035, (vsync + 0.085) as f64);
+    assert!(
+        hw_eng.frame().wake > ref_eng.frame().wake,
+        "after the 2 anchored startup steps, normal dt clamping resumes"
+    );
 }

@@ -12,7 +12,7 @@ use super::data::{
 };
 use super::{
     AudioSource, CarPlayLinkStatus, ConfirmKind, KodoAction, KodoEngine, KodoSettingValue,
-    LifecycleOpKind, PhoneProjectionKind, RowText, Screen, SettingCategory, SettingKind,
+    LifecycleOpKind, RowText, Screen, SettingCategory, SettingKind,
     SettingRow, SettingsRowAction, SettingsZone, StandbyMode, UsbKeyKind, HOME_STOP_FM,
     HOME_STOP_MAPS, HOME_STOP_SETTINGS, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS,
     STANDBY_RECONNECT_HINT_SECS,
@@ -237,10 +237,7 @@ impl KodoEngine {
             } else if dev.connecting {
                 RowText::Static("Connecting…")
             } else {
-                match dev.projection {
-                    PhoneProjectionKind::CarPlay => RowText::Static("CarPlay  ›"),
-                    PhoneProjectionKind::AndroidAuto => RowText::Static("Android Auto  ›"),
-                }
+                RowText::Static("CarPlay  ›")
             };
             cat.rows.push(SettingRow {
                 id: SettingRowId::CarPlayPairedDevice(i),
