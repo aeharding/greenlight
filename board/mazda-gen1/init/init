@@ -187,7 +187,7 @@ launch_carplay_rx() {
     validate_bt_mac "$cp_bt_mac" || cp_bt_mac=""
 
     # Wait briefly (<= 2.5 s) for Step 4a quiet-channel scan so GL_CHANNEL matches hostapd!
-    cp_channel="11"
+    cp_channel="6"
     if [ -d /sys/class/net/wlan0 ]; then
         ch_i=0
         while [ "$ch_i" -lt 125 ]; do
@@ -217,6 +217,7 @@ launch_carplay_rx() {
         export GL_PASS="$cp_psk"
         export GL_DECODER=/usr/bin/greenlight-vpu
         export GL_OEM_ICON_DIR=/usr/share/greenlight/assets
+        export GL_OEM_RETURN_TAKE_SCREEN=0
         export GL_CONTINUITY_SOCK=/run/greenlight/carplay-continuity.sock
         if [ "$GL_VERBOSE" = "1" ] || { [ -f /run/greenlight/drive-diag-armed ] && [ ! -L /run/greenlight/drive-diag-armed ]; }; then
             export GL_VERBOSE=1
@@ -339,99 +340,103 @@ launch_dbus
 launch_alsa_and_camera &
 
 # 4. Parallel Wireless AP + BlueZ + CarPlay Bring-Up (ZERO /dev/sda2 wait!)
-#    Starts at T=0 when Stage-1 RAM vault is present, else immediately after CMUBOOT vault or /dev/sda4 persist-ready.
+#    4a starts the read-only 2.4 GHz quiet-channel scan at T=0 as soon as wlan0 probes (~0.9 s),
+#    completely overlapped with USB/vault persist-ready discovery so WIFI_AUTO_CHANNEL is published
+#    well before drive-diag startup probes and hostapd launches without scan stall once ready.
+# 4a. Wi-Fi quiet-channel scan + AP bring-up (Ch 1 / 6 / 11, ±20 MHz overlap, tie-break 6 -> 11 -> 1)
 (
-    if [ "$GL_VAULT_PRESTAGED" -eq 0 ]; then
-        # Bounded 8.0 s wait (> 5.0 s SD discovery window) so Direct-IBC boots never race persist-ready.
-        i=0
-        while [ "$i" -lt 400 ]; do
-            [ -f /run/greenlight/persist-ready ] && break
-            usleep 20000
-            i=$((i + 1))
-        done
-    fi
+    i=0
+    while [ "$i" -lt 250 ]; do
+        [ -d /sys/class/net/wlan0 ] && break
+        usleep 20000
+        i=$((i + 1))
+    done
+    if [ -d /sys/class/net/wlan0 ]; then
+        # Warm Fast-Connect (#3 / #26 AC #4): skip 1-2s IPv6 DAD delay while wlan0 is DOWN!
+        write_sysctl /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 0
+        write_sysctl /proc/sys/net/ipv6/conf/wlan0/accept_dad 0
+        write_sysctl /proc/sys/net/ipv6/conf/wlan0/dad_transmits 0
+        write_sysctl /proc/sys/net/ipv6/conf/wlan0/autoconf 0
 
-    # Backward-compat guard if an external slim initramfs lacks RAM-resident hostapd
-    if [ ! -x /usr/sbin/hostapd ]; then
-        i=0
-        while [ "$i" -lt 250 ]; do
-            [ -x /usr/sbin/hostapd ] || [ -f /run/greenlight/sysroot-ready ] && break
-            usleep 20000
-            i=$((i + 1))
-        done
-    fi
-
-    WIFI_SSID="Greenlight-CarPlay"
-    WIFI_PSK=$(ensure_shared_wifi_psk || true)
-
-    # 4a. Wi-Fi AP bring-up with full 2.4 GHz quiet-channel selection (Ch 1 / 6 / 11, ±20 MHz overlap)
-    (
-        i=0
-        while [ "$i" -lt 250 ]; do
-            [ -d /sys/class/net/wlan0 ] && break
-            usleep 20000
-            i=$((i + 1))
-        done
-        if [ -d /sys/class/net/wlan0 ] && [ -x /usr/sbin/hostapd ]; then
-            # Warm Fast-Connect (#3 / #26 AC #4): skip 1-2s IPv6 DAD delay while wlan0 is DOWN!
-            write_sysctl /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 0
-            write_sysctl /proc/sys/net/ipv6/conf/wlan0/accept_dad 0
-            write_sysctl /proc/sys/net/ipv6/conf/wlan0/dad_transmits 0
-            write_sysctl /proc/sys/net/ipv6/conf/wlan0/autoconf 0
-
-            # Full 2.4 GHz pre-hostapd scan (~180 ms on WL1285Q) catches adjacent-channel APs
-            # (e.g. Ch 3 2422 MHz overlapping Ch 1 & Ch 6) that a 3-channel scan misses!
-            WIFI_CH="11"
-            WIFI_AUTO_LINE=""
-            scan_t0=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0)
-            if [ -x /usr/bin/iw ]; then
-                /usr/bin/iw dev wlan0 set type managed 2>/dev/null || true
-                ip link set wlan0 up 2>/dev/null || true
-                scan_out=/tmp/wifi-scan.tmp
-                rm -f "$scan_out" 2>/dev/null || true
-                scan_rc=1
+        # Full 2.4 GHz pre-hostapd scan (~180-580 ms on WL1285Q) catches adjacent-channel APs
+        # (e.g. Ch 3 2422 MHz overlapping Ch 1 & Ch 6) that a 3-channel scan misses!
+        # Needs only wlan0 (NOT persist-ready / WIFI_PSK), so run immediately before persist wait.
+        WIFI_CH="6"
+        WIFI_AUTO_LINE=""
+        scan_t0=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0)
+        if [ -x /usr/bin/iw ]; then
+            /usr/bin/iw dev wlan0 set type managed 2>/dev/null || true
+            ip link set wlan0 up 2>/dev/null || true
+            scan_out=/tmp/wifi-scan.tmp
+            rm -f "$scan_out" 2>/dev/null || true
+            scan_rc=1
+            if command -v timeout >/dev/null 2>&1; then
+                timeout 3 /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+            else
+                /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+            fi
+            if [ "$scan_rc" -ne 0 ]; then
+                usleep 100000 2>/dev/null || true
                 if command -v timeout >/dev/null 2>&1; then
                     timeout 3 /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
                 else
                     /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
                 fi
-                if [ "$scan_rc" -ne 0 ]; then
-                    usleep 100000 2>/dev/null || true
-                    if command -v timeout >/dev/null 2>&1; then
-                        timeout 3 /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
-                    else
-                        /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
-                    fi
-                fi
-                ip link set wlan0 down 2>/dev/null || true
-                scan_t1=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null || echo "$scan_t0")
-                scan_ms=$((scan_t1 - scan_t0))
-                [ "$scan_ms" -lt 0 ] && scan_ms=0
-                if [ "$scan_rc" -eq 0 ]; then
-                    sel_summary=$(select_quiet_wifi_channel "$scan_out")
-                    cand_ch=$(printf '%s\n' "$sel_summary" | awk '{ for (k = 1; k <= NF; k++) if ($k ~ /^selected=/) { sub(/^selected=/, "", $k); print $k; exit } }')
-                    case "$cand_ch" in
-                        1|6|11) WIFI_CH="$cand_ch" ;;
-                        *) WIFI_CH="11" ;;
-                    esac
-                    WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: ${sel_summary} elapsed_ms=${scan_ms}"
-                else
-                    WIFI_CH="11"
-                    WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=11 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=${scan_ms} fallback=scan_rc_${scan_rc}"
-                fi
-                rm -f "$scan_out" 2>/dev/null || true
-            else
-                WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=11 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=0 fallback=no_iw"
             fi
-            printf '%s\n' "$WIFI_CH" > /run/greenlight/wifi-channel.tmp 2>/dev/null \
-                && mv -f /run/greenlight/wifi-channel.tmp /run/greenlight/wifi-channel 2>/dev/null || true
-            printf '%s\n' "$WIFI_AUTO_LINE" > /run/greenlight/wifi-auto-channel.tmp 2>/dev/null \
-                && mv -f /run/greenlight/wifi-auto-channel.tmp /run/greenlight/wifi-auto-channel 2>/dev/null || true
-            echo "$WIFI_AUTO_LINE"
+            ip link set wlan0 down 2>/dev/null || true
+            scan_t1=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null || echo "$scan_t0")
+            scan_ms=$((scan_t1 - scan_t0))
+            [ "$scan_ms" -lt 0 ] && scan_ms=0
+            if [ "$scan_rc" -eq 0 ]; then
+                sel_summary=$(select_quiet_wifi_channel "$scan_out")
+                cand_ch=$(printf '%s\n' "$sel_summary" | awk '{ for (k = 1; k <= NF; k++) if ($k ~ /^selected=/) { sub(/^selected=/, "", $k); print $k; exit } }')
+                case "$cand_ch" in
+                    1|6|11) WIFI_CH="$cand_ch" ;;
+                    *) WIFI_CH="6" ;;
+                esac
+                WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: ${sel_summary} elapsed_ms=${scan_ms}"
+            else
+                WIFI_CH="6"
+                WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=6 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=${scan_ms} fallback=scan_rc_${scan_rc}"
+            fi
+            rm -f "$scan_out" 2>/dev/null || true
+        else
+            WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=6 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=0 fallback=no_iw"
+        fi
+        printf '%s\n' "$WIFI_CH" > /run/greenlight/wifi-channel.tmp 2>/dev/null \
+            && mv -f /run/greenlight/wifi-channel.tmp /run/greenlight/wifi-channel 2>/dev/null || true
+        printf '%s\n' "$WIFI_AUTO_LINE" > /run/greenlight/wifi-auto-channel.tmp 2>/dev/null \
+            && mv -f /run/greenlight/wifi-auto-channel.tmp /run/greenlight/wifi-auto-channel 2>/dev/null || true
+        echo "$WIFI_AUTO_LINE"
 
-            # Switch to AP interface type & assign IPv4 while DOWN before launching hostapd
-            [ -x /usr/bin/iw ] && /usr/bin/iw dev wlan0 set type __ap 2>/dev/null || true
-            ip addr replace 192.168.100.1/24 dev wlan0 2>/dev/null || ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
+        # Switch to AP interface type & assign IPv4 while DOWN before launching hostapd
+        [ -x /usr/bin/iw ] && /usr/bin/iw dev wlan0 set type __ap 2>/dev/null || true
+        ip addr replace 192.168.100.1/24 dev wlan0 2>/dev/null || ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
+
+        # Wait for persistent Wi-Fi PSK & BlueZ MAC (from vault or Live-USB/GL_DATA) before starting hostapd.
+        if [ "$GL_VAULT_PRESTAGED" -eq 0 ]; then
+            # Bounded 8.0 s wait (> 5.0 s SD discovery window) so Direct-IBC boots never race persist-ready.
+            i=0
+            while [ "$i" -lt 400 ]; do
+                [ -f /run/greenlight/persist-ready ] && break
+                usleep 20000
+                i=$((i + 1))
+            done
+        fi
+
+        # Backward-compat guard if an external slim initramfs lacks RAM-resident hostapd
+        if [ ! -x /usr/sbin/hostapd ]; then
+            i=0
+            while [ "$i" -lt 250 ]; do
+                [ -x /usr/sbin/hostapd ] || [ -f /run/greenlight/sysroot-ready ] && break
+                usleep 20000
+                i=$((i + 1))
+            done
+        fi
+
+        if [ -x /usr/sbin/hostapd ]; then
+            WIFI_SSID="Greenlight-CarPlay"
+            WIFI_PSK=$(ensure_shared_wifi_psk || true)
 
             WMAC=$(cat /sys/class/net/wlan0/address 2>/dev/null | tr -d ":" | tr "A-F" "a-f")
             OUI=$(printf '%s' "$WMAC" | cut -c1-6)
@@ -463,14 +468,31 @@ wpa_passphrase=${WIFI_PSK}
 wpa_key_mgmt=WPA-PSK
 rsn_pairwise=CCMP
 wpa_pairwise=CCMP
+wpa_group_rekey=86400
 max_num_sta=7
 dtim_period=1
-beacon_int=20
-uapsd_advertisement_enabled=1
+beacon_int=40
+uapsd_advertisement_enabled=0
 rts_threshold=2347
 fragm_threshold=2346
 supported_rates=60 90 120 180 240 360 480 540
 basic_rates=60 120 240
+tx_queue_data3_aifs=7
+tx_queue_data3_cwmin=15
+tx_queue_data3_cwmax=1023
+tx_queue_data3_burst=0
+tx_queue_data2_aifs=3
+tx_queue_data2_cwmin=15
+tx_queue_data2_cwmax=63
+tx_queue_data2_burst=0
+tx_queue_data1_aifs=1
+tx_queue_data1_cwmin=7
+tx_queue_data1_cwmax=15
+tx_queue_data1_burst=3.0
+tx_queue_data0_aifs=1
+tx_queue_data0_cwmin=3
+tx_queue_data0_cwmax=7
+tx_queue_data0_burst=1.5
 wmm_enabled=1
 wmm_ac_bk_cwmin=4
 wmm_ac_bk_cwmax=10
@@ -516,42 +538,53 @@ HEOF
             write_sysctl /proc/sys/net/ipv4/tcp_autocorking 0
             write_sysctl /proc/sys/net/ipv4/tcp_thin_linear_timeouts 1
             write_sysctl /proc/sys/net/ipv4/tcp_no_metrics_save 1
-            write_sysctl /proc/sys/net/ipv4/tcp_rmem "4096 262144 4194304"
-            write_sysctl /proc/sys/net/ipv4/tcp_wmem "4096 262144 4194304"
+            # Open Connect TCP buffer bounds over 2.4 GHz half-duplex wl1285q (prevent 4 MiB wireless
+            # bufferbloat while keeping net.core.{r,w}mem_max=4 MiB for local Unix VPU/recorder IPC).
+            write_sysctl /proc/sys/net/ipv4/tcp_rmem "4096 262144 1048576"
+            write_sysctl /proc/sys/net/ipv4/tcp_wmem "4096 65536 770048"
             write_sysctl /proc/sys/net/core/rmem_max 4194304
             write_sysctl /proc/sys/net/core/wmem_max 4194304
             boot_stage "wifi_ap_ready"
             apply_irq_affinity
         fi
-    ) &
+    fi
+) &
 
-    # 4b. Deterministic cold-boot WL1285Q BD_ADDR + BlueZ daemon + immediate CarPlay launch (ZERO PID_CAM / VPU wait!)
-    (
-        launch_dbus
+# 4b. Deterministic cold-boot WL1285Q BD_ADDR + BlueZ daemon + immediate CarPlay launch (ZERO PID_CAM / VPU wait!)
+(
+    if [ "$GL_VAULT_PRESTAGED" -eq 0 ]; then
+        i=0
+        while [ "$i" -lt 400 ]; do
+            [ -f /run/greenlight/persist-ready ] && break
+            usleep 20000
+            i=$((i + 1))
+        done
+    fi
 
-        # Cold-boot / Option A2 deterministic BD_ADDR (#41 / #42 P0 / #47 / #50):
-        # Native greenlight-boot bt-addr handles absent hci0, HCI_UNCONFIGURED serdev,
-        # and HCI_AUTO_OFF so WL1285Q adopts Mazda's paired BD_ADDR BEFORE bluetoothd starts.
-        sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
+    launch_dbus
 
-        if [ -x /usr/libexec/bluetooth/bluetoothd ]; then
-            if [ ! -S /run/dbus/system_bus_socket ] && [ -x /usr/bin/dbus-daemon ]; then
-                i=0
-                while [ "$i" -lt 150 ]; do
-                    [ -S /run/dbus/system_bus_socket ] && break
-                    usleep 20000
-                    i=$((i + 1))
-                done
-            fi
-            /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
-            boot_stage "bt_ready"
+    # Cold-boot / Option A2 deterministic BD_ADDR (#41 / #42 P0 / #47 / #50):
+    # Native greenlight-boot bt-addr handles absent hci0, HCI_UNCONFIGURED serdev,
+    # and HCI_AUTO_OFF so WL1285Q adopts Mazda's paired BD_ADDR BEFORE bluetoothd starts.
+    sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
+
+    if [ -x /usr/libexec/bluetooth/bluetoothd ]; then
+        if [ ! -S /run/dbus/system_bus_socket ] && [ -x /usr/bin/dbus-daemon ]; then
+            i=0
+            while [ "$i" -lt 150 ]; do
+                [ -S /run/dbus/system_bus_socket ] && break
+                usleep 20000
+                i=$((i + 1))
+            done
         fi
+        /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
+        boot_stage "bt_ready"
+    fi
 
-        # Launch greenlight-carplay-rx immediately if RAM-resident (single-owner hci0!)
-        if [ -x /usr/bin/greenlight-carplay-rx ]; then
-            launch_carplay_rx
-        fi
-    ) &
+    # Launch greenlight-carplay-rx immediately if RAM-resident (single-owner hci0!)
+    if [ -x /usr/bin/greenlight-carplay-rx ]; then
+        launch_carplay_rx
+    fi
 ) &
 
 # 5. Background Storage, Persistent Data, Secondary Sysroot, Camera, Settle & Opt-In Bench

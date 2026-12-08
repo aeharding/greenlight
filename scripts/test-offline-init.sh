@@ -94,10 +94,12 @@ else
 fi
 
 # Milestone #2 Phase 1 (#41) + Drive #7 quiet-channel scan & CarPlay contract static guards
-if grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'iw dev wlan0 scan' \
-    && ! grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'iw dev wlan0 scan freq' \
-    && grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'ip link set wlan0 down' \
-    && grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'iw dev wlan0 set type __ap'; then
+# Avoid `grep -Fq` after pipe under `set -o pipefail` (GNU grep SIGPIPE when match appears early in init).
+INIT_NONCOMMENT=$(grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" || true)
+if printf '%s\n' "$INIT_NONCOMMENT" | grep -F 'iw dev wlan0 scan' >/dev/null \
+    && ! printf '%s\n' "$INIT_NONCOMMENT" | grep -F 'iw dev wlan0 scan freq' >/dev/null \
+    && printf '%s\n' "$INIT_NONCOMMENT" | grep -F 'ip link set wlan0 down' >/dev/null \
+    && printf '%s\n' "$INIT_NONCOMMENT" | grep -F 'iw dev wlan0 set type __ap' >/dev/null; then
     pass "Drive #7: /init runs full 2.4 GHz pre-hostapd scan then cleanly brings wlan0 down before __ap"
 else
     fail "Drive #7: /init must run full 'iw dev wlan0 scan' (not freq-filtered) and bring wlan0 down before set type __ap"
@@ -113,10 +115,11 @@ if grep -Fq 'GL_HOMEKIT=/var/lib/greenlight/carplay/homekit.bin' "${INIT_DIR}/in
     && grep -Fq 'GL_BT_CACHE=/var/lib/greenlight/carplay/bt-last.txt' "${INIT_DIR}/init" \
     && grep -Fq 'GL_BSSID=' "${INIT_DIR}/init" \
     && grep -Fq 'GL_CHANNEL="$cp_channel"' "${INIT_DIR}/init" \
+    && grep -Fq 'export GL_OEM_RETURN_TAKE_SCREEN=0' "${INIT_DIR}/init" \
     && grep -Fq 'vault-unpack --phys 0x37ff2000 --scrub' "${INIT_DIR}/init"; then
-    pass "#41 / Drive #7: /init exports GL_HOMEKIT/GL_BT_CACHE/GL_BSSID/dynamic GL_CHANNEL and unpacks 0x37ff2000 vault"
+    pass "#41 / Drive #7 / Drive #9: /init exports GL_HOMEKIT/GL_BT_CACHE/GL_BSSID/dynamic GL_CHANNEL/GL_OEM_RETURN_TAKE_SCREEN=0 and unpacks 0x37ff2000 vault"
 else
-    fail "#41 / Drive #7: /init missing CarPlay env contract, dynamic GL_CHANNEL, or 0x37ff2000 vault-unpack hook"
+    fail "#41 / Drive #7 / Drive #9: /init missing CarPlay env contract, dynamic GL_CHANNEL, GL_OEM_RETURN_TAKE_SCREEN=0, or 0x37ff2000 vault-unpack hook"
 fi
 
 if grep -Fq 'greenlight,inplace-zreladdr;' "${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts" \
@@ -1923,7 +1926,7 @@ else
     fail "Drive #7: Patch 0013 or build-cmu-image.sh fail-closed gate missing!"
 fi
 
-# 18b: select_quiet_wifi_channel() ±20 MHz overlap scoring + tie-break 11 -> 1 -> 6
+# 18b: select_quiet_wifi_channel() ±20 MHz overlap scoring + tie-break 6 -> 11 -> 1 (center Ch 6 preferred)
 # shellcheck source=../board/mazda-gen1/init/lib-runtime.sh
 . "${INIT_DIR}/lib-runtime.sh"
 D7_GARAGE=$(printf 'BSS f4:1e:57:60:d0:b8(on wlan0)\n\tfreq: 2422\n\tsignal: -55.00 dBm\n\tSSID: Home1\nBSS f6:1e:57:60:e0:b8(on wlan0)\n\tfreq: 2422\n\tsignal: -56.00 dBm\n\tSSID: Home2\n' | select_quiet_wifi_channel)
@@ -1931,25 +1934,38 @@ assert_eq "$D7_GARAGE" "selected=11 ch1=2/-55 ch6=2/-55 ch11=0/none" \
     "Drive #7: Ch 3 (2422 MHz @ -55 dBm) overlaps Ch 1 & Ch 6 (±20 MHz) and selects clean Ch 11"
 
 D7_EMPTY=$(printf '' | select_quiet_wifi_channel)
-assert_eq "$D7_EMPTY" "selected=11 ch1=0/none ch6=0/none ch11=0/none" \
-    "Drive #7: empty Wi-Fi scan tie-breaks deterministically to Ch 11"
+assert_eq "$D7_EMPTY" "selected=6 ch1=0/none ch6=0/none ch11=0/none" \
+    "Drive #9: empty Wi-Fi scan tie-breaks deterministically 6 -> 11 -> 1 to center Ch 6"
 
 D7_TIE16=$(printf 'BSS aa:11:22:33:44:55(on wlan0)\n\tfreq: 2462\n\tsignal: -50.00 dBm\n' | select_quiet_wifi_channel)
-assert_eq "$D7_TIE16" "selected=1 ch1=0/none ch6=0/none ch11=1/-50" \
-    "Drive #7: Ch 11 congested with Ch 1 & Ch 6 empty tie-breaks 11 -> 1 -> 6 to Ch 1"
+assert_eq "$D7_TIE16" "selected=6 ch1=0/none ch6=0/none ch11=1/-50" \
+    "Drive #9: Ch 11 congested with Ch 1 & Ch 6 empty tie-breaks 6 -> 11 -> 1 to center Ch 6 (not edge Ch 1)"
+
+D9_TIE111=$(printf 'BSS aa:11:22:33:44:66(on wlan0)\n\tfreq: 2437\n\tsignal: -50.00 dBm\n' | select_quiet_wifi_channel)
+assert_eq "$D9_TIE111" "selected=11 ch1=0/none ch6=1/-50 ch11=0/none" \
+    "Drive #9: Ch 6 congested with Ch 1 & Ch 11 empty tie-breaks 6 -> 11 -> 1 to Ch 11"
+
+D9_ONLY1=$(printf 'BSS aa:11:22:33:44:66(on wlan0)\n\tfreq: 2437\n\tsignal: -50.00 dBm\nBSS aa:11:22:33:44:77(on wlan0)\n\tfreq: 2462\n\tsignal: -50.00 dBm\n' | select_quiet_wifi_channel)
+assert_eq "$D9_ONLY1" "selected=1 ch1=0/none ch6=1/-50 ch11=1/-50" \
+    "Drive #9: Ch 6 & Ch 11 congested with Ch 1 clean selects Ch 1"
 
 D7_PICK6=$(printf 'BSS aa:01:02:03:04:05(on wlan0)\n\tfreq: 2462\n\tsignal: -52.00 dBm\nBSS aa:01:02:03:04:06(on wlan0)\n\tfreq: 2412\n\tsignal: -58.00 dBm\nBSS aa:01:02:03:04:07(on wlan0)\n\tfreq: 2437\n\tsignal: -85.00 dBm\n' | select_quiet_wifi_channel)
 assert_eq "$D7_PICK6" "selected=6 ch1=1/-58 ch6=1/-85 ch11=1/-52" \
     "Drive #7: Ch 11 & Ch 1 strong vs Ch 6 weak selects Ch 6"
 
-# 18c: /init dynamic Wi-Fi channel wiring
+# 18c: /init dynamic Wi-Fi channel wiring & early pre-persist scan ordering
+SCAN_LINE=$(grep -n 'iw dev wlan0 scan' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+PERSIST_WAIT_LINE=$(grep -n '\[ -f /run/greenlight/persist-ready \]' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 if grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
     && grep -Fq '/run/greenlight/wifi-channel' "${INIT_DIR}/init" \
     && grep -Fq '/run/greenlight/wifi-auto-channel' "${INIT_DIR}/init" \
-    && grep -Fq 'WIFI_AUTO_CHANNEL:' "${INIT_DIR}/init"; then
-    pass "Drive #7: /init writes channel=\${WIFI_CH}, publishes /run/greenlight/wifi-channel & logs WIFI_AUTO_CHANNEL"
+    && grep -Fq 'WIFI_AUTO_CHANNEL:' "${INIT_DIR}/init" \
+    && grep -Fq 'WIFI_CH="6"' "${INIT_DIR}/init" \
+    && grep -Fq 'cp_channel="6"' "${INIT_DIR}/init" \
+    && [ -n "$SCAN_LINE" ] && [ -n "$PERSIST_WAIT_LINE" ] && [ "$SCAN_LINE" -lt "$PERSIST_WAIT_LINE" ]; then
+    pass "Drive #9: /init runs early wlan0 scan before persist-ready wait, defaults to Ch 6 & publishes wifi-channel / WIFI_AUTO_CHANNEL"
 else
-    fail "Drive #7: /init missing dynamic WIFI_CH / wifi-channel / WIFI_AUTO_CHANNEL wiring"
+    fail "Drive #9: /init missing early pre-persist scan ordering, Ch 6 default, or WIFI_AUTO_CHANNEL wiring (scan=${SCAN_LINE}, persist=${PERSIST_WAIT_LINE})"
 fi
 
 # 18d: supervise.sh crash archives on non-zero exit (never overwritten across rapid restarts)
@@ -2210,39 +2226,47 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 19. Drive #8: Patch 0014 wlcore AP CAM + hostapd B20/UAPSD1/NOIW Tuning
+# 19. Drive #9: Patch 0014 wlcore AP CAM + Open Connect hostapd & TCP Parity
 # ---------------------------------------------------------------------------
-echo "[19/20] Drive #8 Patch 0014 wlcore AP CAM & hostapd B20/UAPSD1/NOIW"
+echo "[19/20] Drive #9 Patch 0014 wlcore AP CAM & Open Connect Wi-Fi/TCP Parity"
 
 P0014="${REPO_DIR}/board/mazda-gen1/patches/0014-wlcore-ap-sleep-auth-cam.patch"
 if [ -f "$P0014" ] \
     && grep -Fq 'wl1271_acx_sleep_auth(wl, WL1271_PSM_CAM);' "$P0014" \
     && grep -Fq '0014-wlcore-ap-sleep-auth-cam.patch' "${REPO_DIR}/scripts/build-cmu-image.sh" \
     && grep -Fq 'PATCH_GATE_VIOLATION: 0014' "${REPO_DIR}/scripts/build-cmu-image.sh"; then
-    pass "Drive #8: Patch 0014 forces AP WL1271_PSM_CAM (sleep_auth=0) & wired into build-cmu-image.sh fail-closed gate"
+    pass "Drive #9: Patch 0014 forces AP WL1271_PSM_CAM (sleep_auth=0) & wired into build-cmu-image.sh fail-closed gate"
 else
-    fail "Drive #8: Patch 0014 or build-cmu-image.sh fail-closed gate missing!"
+    fail "Drive #9: Patch 0014 or build-cmu-image.sh fail-closed gate missing!"
 fi
 
-if grep -Fq 'beacon_int=20' "${INIT_DIR}/init" \
-    && grep -Fq 'uapsd_advertisement_enabled=1' "${INIT_DIR}/init" \
+if grep -Fq 'beacon_int=40' "${INIT_DIR}/init" \
+    && ! grep -Fq 'beacon_int=20' "${INIT_DIR}/init" \
+    && grep -Fq 'uapsd_advertisement_enabled=0' "${INIT_DIR}/init" \
+    && ! grep -Fq 'uapsd_advertisement_enabled=1' "${INIT_DIR}/init" \
+    && grep -Fq 'wpa_group_rekey=86400' "${INIT_DIR}/init" \
+    && grep -Fq 'tx_queue_data0_aifs=1' "${INIT_DIR}/init" \
+    && grep -Fq 'tx_queue_data1_aifs=1' "${INIT_DIR}/init" \
+    && grep -Fq 'tx_queue_data2_cwmax=63' "${INIT_DIR}/init" \
     && grep -Fq 'wmm_enabled=1' "${INIT_DIR}/init" \
     && grep -Fq 'ieee80211n=1' "${INIT_DIR}/init" \
     && grep -Fq 'dtim_period=1' "${INIT_DIR}/init" \
     && grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
+    && grep -Fq 'tcp_rmem "4096 262144 1048576"' "${INIT_DIR}/init" \
+    && grep -Fq 'tcp_wmem "4096 65536 770048"' "${INIT_DIR}/init" \
     && ! grep -Fq 'interworking=' "${INIT_DIR}/init" \
     && ! grep -Fq 'venue_group=' "${INIT_DIR}/init" \
     && ! grep -Fq 'venue_type=' "${INIT_DIR}/init"; then
-    pass "Drive #8: /init hostapd template uses B20+UAPSD1+NOIW while keeping WMM, 802.11n, DTIM=1 & quiet-channel auto-select"
+    pass "Drive #9: /init uses Open Connect parity (beacon_int=40, uapsd=0, AP EDCA tx_queue_data*, wpa_group_rekey=86400, bounded tcp_rmem/wmem)"
 else
-    fail "Drive #8: /init hostapd template missing B20/UAPSD1/NOIW settings or retains stale Interworking/venue keys!"
+    fail "Drive #9: /init hostapd/sysctl template failed Open Connect parity check!"
 fi
 
-if grep -Fq 'beacon_int = 20' "${REPO_DIR}/scripts/bench-e2e.sh" \
-    && ! grep -Fq 'beacon_int = 40' "${REPO_DIR}/scripts/bench-e2e.sh"; then
-    pass "Drive #8: bench-e2e.sh wifi_ofdm_beacon gate updated to beacon_int = 20"
+if grep -Fq 'beacon_int = 40' "${REPO_DIR}/scripts/bench-e2e.sh" \
+    && ! grep -Fq 'beacon_int = 20' "${REPO_DIR}/scripts/bench-e2e.sh"; then
+    pass "Drive #9: bench-e2e.sh wifi_ofdm_beacon gate restored to beacon_int = 40"
 else
-    fail "Drive #8: bench-e2e.sh still expects stale beacon_int = 40!"
+    fail "Drive #9: bench-e2e.sh still expects regressed beacon_int = 20!"
 fi
 
 # 20: Drive #8 Track 4 — On-Demand FAT32 Live-USB Persistence & Shared Lock Helpers
