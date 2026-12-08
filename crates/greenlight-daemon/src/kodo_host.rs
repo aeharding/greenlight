@@ -1,33 +1,28 @@
-//! Greenlight OS Kodo Obsidian v1.3 GLES2 Host & Issue #2 Hard-Key Reconciliation (`greenlightd`).
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Greenlight OS Kodo Obsidian v1.3 GLES2 Host (`greenlightd`).
 //!
-//! Bridges `greenlight-daemon` (sole DRM master, VIP SPI, LVDS UART1 touch, CODA960 `video_ipc`,
-//! ADV7180 backup camera SHM) with `greenlight-kodo` (`DrmEglSurface`, `EglDmabufImporter`,
-//! `KodoRenderer`, `KodoEngine`, `hal_bridge`).
+//! Bridges `greenlight-daemon` (`/run/mzd/*` binary protocol + zero-copy DMABUF `video_ipc`)
+//! with `greenlight-kodo` (`DrmEglSurface`, `EglDmabufImporter`, `KodoRenderer`, `KodoEngine`).
 //!
-//! Pure-Rust state machines (`HomeKeyStateMachine`, `DmabufVideoRing`, `bgra_words_to_rgba_bytes`,
+//! Pure-Rust state machines (`DmabufVideoRing`, `bgra_words_to_rgba_bytes`,
 //! `apply_daemon_view_to_kodo`) compile and unit-test on both macOS host and ARMv7 Linux;
-//! `KodoGlesHost` is compiled on Linux (`drm-egl` runtime `dlopen` backend) with graceful
-//! fallback to the legacy CPU `DrmDisplay` if `/dev/dri/renderD128` or Mesa `.so` is absent.
+//! `KodoGlesHost` is compiled on Linux (`drm-egl` runtime `dlopen` backend) honoring
+//! `$MZD_DRM_DEVICE` (with fallback to dynamic `/dev/dri/card0..=card7` discovery and CPU DRM).
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use greenlight_carplay::Entity;
 use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
-use greenlight_daemon::system_lifecycle::{
-    InstallMode, SafetyInterlockBlock, SystemLifecycleSnapshot, SystemStorageMode,
-    SystemTransitionKind, SystemTransitionState, UsbKeyKind as DaemonUsbKeyKind,
-};
-use greenlight_daemon::vehicle_hal_ipc::HudGuidanceSource;
 use greenlight_hal::{TunerBand, TunerEvent};
 use greenlight_kodo::platform::{
-    ExternalVideoFrame, DRM_FORMAT_NV12, DRM_FORMAT_RGB565, DRM_FORMAT_YUV420,
+    DRM_FORMAT_NV12, DRM_FORMAT_RGB565, DRM_FORMAT_YUV420, ExternalVideoFrame,
 };
 use greenlight_kodo::state::{
-    AudioSource, InterlockBlockReason, KodoEngine, KodoInput, LifecycleOpKind, LifecycleOpState,
-    Screen, SettingCategoryId, SettingsZone, StackStr, StorageMode as KodoStorageMode,
-    SystemLifecycleUiState, UsbKeyKind as KodoUsbKeyKind, VerifiedUsbKeyUi, CAT_CARPLAY,
-    CAT_DISPLAY, CAT_SYSTEM, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
+    AudioSource, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, HOME_STOP_CARPLAY, HOME_STOP_FM,
+    HOME_STOP_MAPS, HOME_STOP_SETTINGS, KodoEngine, KodoInput, Screen, SettingCategoryId,
+    SettingsZone,
 };
+use mzd_protocol::HudGuidanceSource;
 
 /// Fixed capacity of the zero-alloc post-VSYNC DMABUF retirement queue (CODA960 uses 8 buffers).
 pub const MAX_RETIRING_DMABUFS: usize = 16;
@@ -141,105 +136,6 @@ impl DmabufGeometry {
                 None,
             ),
         }
-    }
-}
-
-/// Map a daemon [`SafetyInterlockBlock`] + live motion state 1:1 onto Kodo's zero-alloc
-/// [`InterlockBlockReason`] (`#54` <-> `#55`).
-fn map_interlock_block(block: SafetyInterlockBlock, vehicle_moving: bool) -> InterlockBlockReason {
-    match block {
-        SafetyInterlockBlock::InReverse => InterlockBlockReason::ReverseEngaged,
-        SafetyInterlockBlock::NotParked => {
-            if vehicle_moving {
-                InterlockBlockReason::VehicleMoving
-            } else {
-                InterlockBlockReason::NotParked
-            }
-        }
-        SafetyInterlockBlock::TelemetryUnavailable => InterlockBlockReason::VipTelemetryStale,
-        SafetyInterlockBlock::AccOff => InterlockBlockReason::AccOff,
-        SafetyInterlockBlock::LowBattery => InterlockBlockReason::LowBattery,
-        SafetyInterlockBlock::BackupUnverified => InterlockBlockReason::BackupUnverified,
-        SafetyInterlockBlock::Busy => InterlockBlockReason::Busy,
-    }
-}
-
-fn map_transition_kind(kind: SystemTransitionKind) -> LifecycleOpKind {
-    match kind {
-        SystemTransitionKind::RebootToStock => LifecycleOpKind::RebootToStock,
-        SystemTransitionKind::Uninstall => LifecycleOpKind::Uninstall,
-        SystemTransitionKind::Update => LifecycleOpKind::UsbUpdate,
-    }
-}
-
-/// Convert Track 3's authoritative [`SystemLifecycleSnapshot`] into Track 4's zero-allocation
-/// `Copy` [`SystemLifecycleUiState`] with strict fail-closed semantics (`#54` <-> `#55`).
-pub fn lifecycle_snapshot_to_kodo_ui(snap: &SystemLifecycleSnapshot) -> SystemLifecycleUiState {
-    let storage_mode = match snap.storage_mode {
-        SystemStorageMode::InternalPersistent => KodoStorageMode::InternalPersistent,
-        SystemStorageMode::SdCardData => KodoStorageMode::SdCardGlData,
-        SystemStorageMode::LiveUsbPersistent => KodoStorageMode::LiveUsbPersistent,
-        SystemStorageMode::TemporaryRam => KodoStorageMode::RamOnly,
-    };
-
-    // 1:1 parity with VehicleSafetyTelemetry::evaluate_blocks() (#54 <-> #55):
-    // True whenever no live Reverse, vehicle motion, explicit unparked gear/brake, or
-    // missing/stale VIP telemetry block is active — so stationary ACC-ON driveways (engine off),
-    // 6MT cars without PRNDL Park, and live-VIP bench CMUs render unlocked System rows while
-    // moving, unparked, Reverse, or dead/stale-VIP states remain strictly fail-closed.
-    let vehicle_parked = !snap.interlocks.reverse_active
-        && !snap.vehicle_moving
-        && snap.interlocks.parked != Some(false)
-        && !snap
-            .interlocks
-            .block_reasons
-            .contains(&SafetyInterlockBlock::NotParked)
-        && !snap
-            .interlocks
-            .block_reasons
-            .contains(&SafetyInterlockBlock::TelemetryUnavailable);
-
-    let interlock_block = snap
-        .interlocks
-        .block_reasons
-        .first()
-        .copied()
-        .map(|b| map_interlock_block(b, snap.vehicle_moving));
-
-    let usb_key = snap.usb_key.as_ref().map(|k| {
-        let kind = match k.kind {
-            DaemonUsbKeyKind::Update => KodoUsbKeyKind::Update,
-            DaemonUsbKeyKind::Reinstall => KodoUsbKeyKind::Reinstall,
-        };
-        VerifiedUsbKeyUi::new(kind, &k.version, k.inserted_after_boot)
-    });
-
-    let op_state = match snap.transition {
-        SystemTransitionState::Idle => LifecycleOpState::Idle,
-        SystemTransitionState::InProgress { kind, progress_pct } => LifecycleOpState::InProgress {
-            op: map_transition_kind(kind),
-            progress_pct,
-        },
-        SystemTransitionState::Complete { kind } => LifecycleOpState::Complete {
-            op: map_transition_kind(kind),
-        },
-        SystemTransitionState::Blocked { kind, reason } => LifecycleOpState::Failed {
-            op: map_transition_kind(kind),
-            reason: Some(map_interlock_block(reason, snap.vehicle_moving)),
-            detail: StackStr::from_str_trunc(reason.user_message()),
-        },
-    };
-
-    SystemLifecycleUiState {
-        storage_mode,
-        sd_card_present: snap.sd_card_inserted,
-        direct_ibc_installed: snap.install_mode == InstallMode::DirectIbc,
-        first_boot_usb_notice: snap.first_boot_usb_present,
-        vehicle_parked,
-        speed_kph_x10: snap.interlocks.speed_kph_x10.unwrap_or(0),
-        interlock_block,
-        usb_key,
-        op_state,
     }
 }
 
@@ -549,15 +445,17 @@ pub fn kodo_frame_to_active_view(engine: &KodoEngine, rev_hw: bool) -> ActiveVie
 /// Select the authoritative [`HudGuidanceSource`] for a `CarCommand::Hud` drained from
 /// `DaemonSubsystems` based on `ModeArbitrator::turn_by_turn_owner()` (ensures Native Offline Maps
 /// HUD updates are never misattributed to CarPlay when `Entity::Accessory` owns TBT).
+#[allow(dead_code)]
 pub fn subsys_hud_source_for_tbt_owner(owner: Option<Entity>) -> HudGuidanceSource {
     match owner {
         Some(Entity::Accessory) => HudGuidanceSource::NativeMaps,
-        _ => HudGuidanceSource::CarPlay,
+        _ => HudGuidanceSource::Carplay,
     }
 }
 
 /// Apply a live VIP SPI `VBS_RADIO` [`TunerEvent`] onto `KodoEngine`, preserving any existing
 /// UART5 RS-485 `pty`/`rt` fields on the same frequency and clearing stale RDS on station change.
+#[allow(dead_code)]
 pub fn apply_vip_tuner_event(ev: &TunerEvent, engine: &mut KodoEngine) {
     let TunerEvent::Tuned {
         band: TunerBand::Fm,
@@ -603,12 +501,12 @@ pub fn apply_vip_tuner_event(ev: &TunerEvent, engine: &mut KodoEngine) {
 #[cfg(target_os = "linux")]
 pub mod linux_gles {
     use super::*;
-    use crate::video_ipc::{RegisterBuffersMsg, RegisterBuffersV2Msg, VideoIpcServer};
+    use crate::video_ipc::{RegisterBuffersMsg, RegisterBuffersV2Msg, VideoIpcClient};
     use greenlight_kodo::msdf::MsdfAtlas;
     use greenlight_kodo::platform::drm_egl::{DrmEglSurface, EglDmabufImporter};
     use greenlight_kodo::platform::{GlSurface, SwapTelemetry};
-    use greenlight_kodo::renderer::gl::{GLuint, Gl};
     use greenlight_kodo::renderer::KodoRenderer;
+    use greenlight_kodo::renderer::gl::{GLuint, Gl};
     use std::os::unix::io::RawFd;
     use std::path::Path;
     use std::thread;
@@ -674,7 +572,18 @@ pub mod linux_gles {
             let wait_ms = wait_t0.elapsed().as_secs_f64() * 1000.0;
 
             let t_surf = Instant::now();
-            let surface = DrmEglSurface::open()?;
+            let surface = match std::env::var(mzd_protocol::ENV_DRM_DEVICE) {
+                Ok(dev) if dev.trim().starts_with("/dev/dri/card") && !dev.contains("..") => {
+                    let trimmed = dev.trim();
+                    DrmEglSurface::open_path(trimmed).or_else(|e| {
+                        gl_warn!(
+                            "MZD_DRM_DEVICE_FALLBACK: open_path({trimmed}) failed ({e}); scanning /dev/dri/card*"
+                        );
+                        DrmEglSurface::open()
+                    })?
+                }
+                _ => DrmEglSurface::open()?,
+            };
             let surf_ms = t_surf.elapsed().as_secs_f64() * 1000.0;
 
             let t_gl = Instant::now();
@@ -706,7 +615,9 @@ pub mod linux_gles {
                 match surface.create_dmabuf_importer() {
                     Ok(imp) => Some(imp),
                     Err(e) => {
-                        gl_warn!("GREENLIGHT_KODO_CAM_DMABUF_INIT_WARN: {e} (falling back to SHM Camera)");
+                        gl_warn!(
+                            "GREENLIGHT_KODO_CAM_DMABUF_INIT_WARN: {e} (falling back to SHM Camera)"
+                        );
                         None
                     }
                 }
@@ -755,6 +666,7 @@ pub mod linux_gles {
             })
         }
 
+        #[allow(dead_code)]
         pub fn has_dmabuf_importer(&self) -> bool {
             self.dmabuf_importer.is_some()
         }
@@ -770,7 +682,7 @@ pub mod linux_gles {
             &mut self,
             info: RegisterBuffersMsg,
             fds: Vec<RawFd>,
-            ipc: Option<&VideoIpcServer>,
+            ipc: Option<&VideoIpcClient>,
         ) {
             // Detach external OES binding without wiping any retained Home blur so re-attaching
             // CarPlay after Home/Reverse never flashes black before the first fresh IDR binds!
@@ -808,7 +720,8 @@ pub mod linux_gles {
             );
         }
 
-        pub fn clear_dmabufs(&mut self, ipc: Option<&VideoIpcServer>) -> bool {
+        #[allow(dead_code)]
+        pub fn clear_dmabufs(&mut self, ipc: Option<&VideoIpcClient>) -> bool {
             let was_live = self.dmabuf_ring.is_live();
             self.renderer.reset_carplay_to_black();
             self.detach_dmabuf_ring(ipc);
@@ -821,7 +734,7 @@ pub mod linux_gles {
         /// vibrant with ZERO black cut, ZERO redundant detach snapshots, and ZERO leaked DMABUF FDs!
         pub fn clear_dmabufs_preserving_blur(
             &mut self,
-            ipc: Option<&VideoIpcServer>,
+            ipc: Option<&VideoIpcClient>,
             day_w: f32,
         ) -> bool {
             if !self.dmabuf_ring.is_live() {
@@ -838,7 +751,7 @@ pub mod linux_gles {
             self.renderer.reset_carplay_to_black();
         }
 
-        fn detach_dmabuf_ring(&mut self, ipc: Option<&VideoIpcServer>) {
+        fn detach_dmabuf_ring(&mut self, ipc: Option<&VideoIpcClient>) {
             if let Some(ref mut imp) = self.dmabuf_importer {
                 imp.clear();
             }
@@ -855,7 +768,7 @@ pub mod linux_gles {
             }
         }
 
-        pub fn enqueue_dmabuf_present(&mut self, buf_idx: u32, ipc: Option<&VideoIpcServer>) {
+        pub fn enqueue_dmabuf_present(&mut self, buf_idx: u32, ipc: Option<&VideoIpcClient>) {
             if let Some(dropped) = self.dmabuf_ring.enqueue_present(buf_idx)
                 && let Some(ipc) = ipc
             {
@@ -867,7 +780,7 @@ pub mod linux_gles {
         /// Two-phase commit: mutates ring ownership ONLY after `bind_frame_with_v_offset()` returns
         /// `Ok(())`; on `Err`, leaves the currently displayed frame intact and releases the failed
         /// buffer back to CODA960 immediately (zero buffer leaks!).
-        pub fn bind_pending_dmabuf(&mut self, ipc: Option<&VideoIpcServer>) -> Option<u32> {
+        pub fn bind_pending_dmabuf(&mut self, ipc: Option<&VideoIpcClient>) -> Option<u32> {
             // Settled Home with a valid frozen bokeh snapshot never samples `tex_carplay_ext`:
             // skip redundant GL DMABUF rebinds to eliminate hidden-stream DDR/AXI contention while
             // keeping the latest CODA960 frame queued in `dmabuf_ring` for <16 ms CarPlay resume.
@@ -916,7 +829,7 @@ pub mod linux_gles {
             &mut self,
             info: RegisterBuffersV2Msg,
             fds: Vec<RawFd>,
-            cam_ipc: Option<&VideoIpcServer>,
+            cam_ipc: Option<&VideoIpcClient>,
         ) {
             self.renderer.set_external_reverse_texture(None);
             if let Some(ref mut imp) = self.camera_dmabuf_importer {
@@ -955,7 +868,7 @@ pub mod linux_gles {
 
         /// Detach and release all zero-copy camera DMABUF resources and reset Reverse texture
         /// to 1x1 black (FMVSS 111: never leave a stale frame or leaked FD on stop/reconnect).
-        pub fn clear_camera_dmabufs(&mut self, cam_ipc: Option<&VideoIpcServer>) -> bool {
+        pub fn clear_camera_dmabufs(&mut self, cam_ipc: Option<&VideoIpcClient>) -> bool {
             let was_live = self.camera_dmabuf_ring.is_live();
             self.renderer.reset_reverse_to_black();
             if let Some(ref mut imp) = self.camera_dmabuf_importer {
@@ -979,7 +892,7 @@ pub mod linux_gles {
         /// Detach the external Reverse texture back to black and release any active camera DMABUF
         /// indices back to `greenlight-v4l2-cam` when Reverse exits or loses lock (keeps the 4
         /// DMABUF FDs and cached `EGLImageKHR` handles warm so re-entry binds in `<0.05 ms`!).
-        pub fn release_active_camera_dmabufs(&mut self, cam_ipc: Option<&VideoIpcServer>) {
+        pub fn release_active_camera_dmabufs(&mut self, cam_ipc: Option<&VideoIpcClient>) {
             if !self.camera_dmabuf_ring.has_any_tracked() {
                 return;
             }
@@ -996,7 +909,7 @@ pub mod linux_gles {
         pub fn enqueue_camera_dmabuf_present(
             &mut self,
             buf_idx: u32,
-            cam_ipc: Option<&VideoIpcServer>,
+            cam_ipc: Option<&VideoIpcClient>,
         ) {
             if let Some(dropped) = self.camera_dmabuf_ring.enqueue_present(buf_idx)
                 && let Some(ipc) = cam_ipc
@@ -1016,7 +929,7 @@ pub mod linux_gles {
         /// `Ok(())`; on `Err`, preserves the prior frame and immediately releases `idx` back to V4L2.
         pub fn bind_pending_camera_dmabuf(
             &mut self,
-            cam_ipc: Option<&VideoIpcServer>,
+            cam_ipc: Option<&VideoIpcClient>,
         ) -> Option<u32> {
             let importer = self.camera_dmabuf_importer.as_mut()?;
             let (idx, frame, exp_v) = self.camera_dmabuf_ring.peek_pending()?;
@@ -1075,11 +988,12 @@ pub mod linux_gles {
 
         /// Render one Kodo Obsidian v1.3 frame on Vivante GC2000 and swap on hardware LVDS VSYNC.
         /// Releases all superseded CODA960 DMABUF indices back to `greenlight-vpu` ONLY AFTER VSYNC!
+        #[allow(dead_code)]
         pub fn render_and_swap(
             &mut self,
             engine: &KodoEngine,
             rev_hw: bool,
-            ipc: Option<&VideoIpcServer>,
+            ipc: Option<&VideoIpcClient>,
             map_frame: Option<&greenlight_maps::ViewportFrame>,
         ) -> Result<SwapTelemetry, String> {
             self.render_and_swap_with_camera(engine, rev_hw, ipc, None, map_frame)
@@ -1091,8 +1005,8 @@ pub mod linux_gles {
             &mut self,
             engine: &KodoEngine,
             rev_hw: bool,
-            ipc: Option<&VideoIpcServer>,
-            cam_ipc: Option<&VideoIpcServer>,
+            ipc: Option<&VideoIpcClient>,
+            cam_ipc: Option<&VideoIpcClient>,
             map_frame: Option<&greenlight_maps::ViewportFrame>,
         ) -> Result<SwapTelemetry, String> {
             if rev_hw {
@@ -1115,7 +1029,11 @@ pub mod linux_gles {
                 let st = self.renderer.last_stats();
                 gl_log!(
                     "KODO_PROFILE_FRAME[{}]: render={ren_ms:.2}ms swap={swap_ms:.2}ms draws={} rib_v={} txt_v={} kawase={} rev={rev_hw}",
-                    self.profile_frames_logged, st.draw_calls, st.ribbon_verts, st.text_verts, st.kawase_ran
+                    self.profile_frames_logged,
+                    st.draw_calls,
+                    st.ribbon_verts,
+                    st.text_verts,
+                    st.kawase_ran
                 );
                 self.profile_frames_logged += 1;
             }
@@ -1442,11 +1360,11 @@ mod tests {
         );
         assert_eq!(
             subsys_hud_source_for_tbt_owner(Some(Entity::Controller)),
-            HudGuidanceSource::CarPlay
+            HudGuidanceSource::Carplay
         );
         assert_eq!(
             subsys_hud_source_for_tbt_owner(None),
-            HudGuidanceSource::CarPlay
+            HudGuidanceSource::Carplay
         );
     }
 
@@ -1567,250 +1485,6 @@ mod tests {
     }
 
     #[test]
-    fn phase2b_lifecycle_snapshot_maps_all_interlocks_usb_keys_and_transitions_1_to_1() {
-        use greenlight_daemon::system_lifecycle::{
-            VehicleSafetyInterlockSnapshot, VerifiedUsbKeyInfo,
-        };
-        use greenlight_kodo::state::HardKey;
-
-        let base_interlocks = VehicleSafetyInterlockSnapshot {
-            ready_for_flash: false,
-            reverse_active: false,
-            acc_on: true,
-            speed_kph_x10: None,
-            parked: None,
-            vip_telemetry_fresh: false,
-            battery_mv: None,
-            bench_override: false,
-            stock_backup_verified: false,
-            block_reasons: vec![SafetyInterlockBlock::TelemetryUnavailable],
-        };
-        let mut snap = SystemLifecycleSnapshot {
-            install_mode: InstallMode::DirectIbc,
-            storage_mode: SystemStorageMode::InternalPersistent,
-            storage_label: "Internal · Persistent".to_string(),
-            sd_card_inserted: false,
-            optional_sd_maps_present: false,
-            first_boot_usb_present: true,
-            vehicle_moving: false,
-            uninstall_block: Some(SafetyInterlockBlock::TelemetryUnavailable),
-            update_block: Some(SafetyInterlockBlock::TelemetryUnavailable),
-            reboot_stock_block: Some(SafetyInterlockBlock::TelemetryUnavailable),
-            usb_key: None,
-            transition: SystemTransitionState::Idle,
-            interlocks: base_interlocks,
-        };
-
-        // 1. Fail-closed startup with absent VIP telemetry -> vehicle_parked=false & VipTelemetryStale.
-        let ui0 = lifecycle_snapshot_to_kodo_ui(&snap);
-        assert_eq!(ui0.storage_mode, KodoStorageMode::InternalPersistent);
-        assert!(ui0.direct_ibc_installed);
-        assert!(ui0.first_boot_usb_notice);
-        assert!(!ui0.vehicle_parked);
-        assert_eq!(
-            ui0.interlock_block,
-            Some(InterlockBlockReason::VipTelemetryStale)
-        );
-
-        // 2. Parked @ 11.5 V with ACC ON & valid backup + verified USB key ->
-        //    Kodo allows RebootToStock while showing LowBattery for Uninstall/Update!
-        snap.interlocks.speed_kph_x10 = Some(0);
-        snap.interlocks.parked = Some(true);
-        snap.interlocks.battery_mv = Some(11_500);
-        snap.interlocks.vip_telemetry_fresh = true;
-        snap.interlocks.stock_backup_verified = true;
-        snap.interlocks.block_reasons = vec![SafetyInterlockBlock::LowBattery];
-        snap.usb_key = Some(VerifiedUsbKeyInfo {
-            kind: DaemonUsbKeyKind::Update,
-            version: "2.1.0".to_string(),
-            is_newer: true,
-            inserted_after_boot: true,
-            board: "mazda-gen1-imx6q".to_string(),
-            layout: "split-toob".to_string(),
-            mount_path: "/mnt/usb".to_string(),
-            manifest_sha256: "aa".repeat(32),
-            kernel_rel_path: "greenlight/zImage".to_string(),
-            kernel_sha256: "bb".repeat(32),
-            initramfs_rel_path: None,
-            initramfs_sha256: None,
-            cmdline: None,
-        });
-        let ui_low_batt = lifecycle_snapshot_to_kodo_ui(&snap);
-        assert!(ui_low_batt.vehicle_parked);
-        assert_eq!(
-            ui_low_batt.interlock_block,
-            Some(InterlockBlockReason::LowBattery)
-        );
-        let usb = ui_low_batt.usb_key.expect("verified USB key");
-        assert_eq!(usb.kind, KodoUsbKeyKind::Update);
-        assert_eq!(usb.version.as_str(), "2.1.0");
-        assert!(usb.inserted_after_boot);
-
-        let mut eng = KodoEngine::new_live();
-        eng.handle_input(KodoInput::SystemLifecycleUpdated(ui_low_batt), 1.0);
-        assert_eq!(
-            eng.effective_interlock_block(LifecycleOpKind::RebootToStock),
-            None
-        );
-        assert_eq!(
-            eng.effective_interlock_block(LifecycleOpKind::Uninstall),
-            Some(InterlockBlockReason::LowBattery)
-        );
-        assert_eq!(
-            eng.effective_interlock_block(LifecycleOpKind::UsbUpdate),
-            Some(InterlockBlockReason::LowBattery)
-        );
-
-        // 3. Moving vehicle maps NotParked -> VehicleMoving, Busy -> Busy, Blocked -> Failed.
-        snap.vehicle_moving = true;
-        snap.interlocks.speed_kph_x10 = Some(250);
-        snap.interlocks.parked = Some(false);
-        snap.interlocks.block_reasons = vec![SafetyInterlockBlock::NotParked];
-        snap.transition = SystemTransitionState::Blocked {
-            kind: SystemTransitionKind::Uninstall,
-            reason: SafetyInterlockBlock::Busy,
-        };
-        let ui_moving = lifecycle_snapshot_to_kodo_ui(&snap);
-        assert!(!ui_moving.vehicle_parked);
-        assert_eq!(
-            ui_moving.interlock_block,
-            Some(InterlockBlockReason::VehicleMoving)
-        );
-        assert!(matches!(
-            ui_moving.op_state,
-            LifecycleOpState::Failed {
-                op: LifecycleOpKind::Uninstall,
-                reason: Some(InterlockBlockReason::Busy),
-                ..
-            }
-        ));
-
-        // 4. KeyRelease(CommanderPush) cleanly feeds into KodoEngine without panicking.
-        eng.handle_input(KodoInput::KeyRelease(HardKey::CommanderPush), 1.1);
-    }
-
-    #[test]
-    fn phase2b_kodo_bridge_allows_acc_on_driveway_and_gates_moving_or_stale_vip() {
-        use greenlight_daemon::system_lifecycle::{
-            STOCK_FFX00_BACKUP_BYTES, SystemLifecycleController, UsbKeyVerifier,
-        };
-        use greenlight_kodo::state::SettingRowId;
-
-        let dir = std::env::temp_dir().join(format!("gl-kodo-bridge-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let backup = dir.join("ffx00-stock.bin");
-        let mut raw = vec![0u8; STOCK_FFX00_BACKUP_BYTES as usize];
-        raw[0..4].copy_from_slice(b"TOOB");
-        raw[4..8].copy_from_slice(&1u32.to_le_bytes());
-        let off = 0x40;
-        raw[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
-        raw[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
-        raw[off + 8..off + 12].copy_from_slice(&4096u32.to_le_bytes());
-        raw[off + 12..off + 16].copy_from_slice(&1u32.to_le_bytes());
-        raw[off + 16..off + 20].copy_from_slice(&8u32.to_le_bytes());
-        raw[512 + 0x24..512 + 0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
-        std::fs::write(&backup, raw).unwrap();
-
-        let mut ctrl = SystemLifecycleController::new(
-            InstallMode::DirectIbc,
-            false,
-            backup,
-            None,
-            UsbKeyVerifier::production_default(),
-        );
-        ctrl.telemetry_mut().atod_calibrated = true;
-        let mut eng = KodoEngine::new_live();
-
-        // 1. Before VIP hello -> fail-closed ("Park Required" / VipTelemetryStale).
-        let ui_cold = lifecycle_snapshot_to_kodo_ui(&ctrl.snapshot(1_000));
-        assert!(!ui_cold.vehicle_parked);
-        assert_eq!(
-            ui_cold.interlock_block,
-            Some(InterlockBlockReason::VipTelemetryStale)
-        );
-        eng.handle_input(KodoInput::SystemLifecycleUpdated(ui_cold), 1.0);
-        assert_eq!(
-            eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
-            Some("Park Required")
-        );
-        assert_eq!(
-            eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
-            Some("Park Required")
-        );
-
-        // 2. Stationary ACC-ON driveway (or live-VIP bench) @ 12.3 V with NO 0x0100 & NO PRNDL Park:
-        //    BOTH Reboot to Stock Mazda and Uninstall Greenlight are UNLOCKED (zero badges)!
-        ctrl.telemetry_mut().record_vip_alive(1_500);
-        ctrl.telemetry_mut().update_battery_mv(12_300, 1_500);
-        let ui_driveway = lifecycle_snapshot_to_kodo_ui(&ctrl.snapshot(1_600));
-        assert!(ui_driveway.vehicle_parked);
-        assert_eq!(ui_driveway.interlock_block, None);
-        eng.handle_input(KodoInput::SystemLifecycleUpdated(ui_driveway), 1.6);
-        assert_eq!(
-            eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
-            None
-        );
-        assert_eq!(
-            eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
-            None
-        );
-
-        // 3. ACC-ON driveway @ 11.5 V low battery -> Reboot to Stock UNLOCKED, Uninstall shows "Low Battery"!
-        ctrl.telemetry_mut().update_battery_mv(11_500, 2_000);
-        let ui_low = lifecycle_snapshot_to_kodo_ui(&ctrl.snapshot(2_100));
-        assert!(ui_low.vehicle_parked);
-        assert_eq!(ui_low.interlock_block, Some(InterlockBlockReason::LowBattery));
-        eng.handle_input(KodoInput::SystemLifecycleUpdated(ui_low), 2.1);
-        assert_eq!(
-            eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
-            None
-        );
-        assert_eq!(
-            eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
-            Some("Low Battery")
-        );
-
-        // 4. Driving @ 35 km/h -> vehicle_parked=false & VehicleMoving ("Park Required")!
-        ctrl.telemetry_mut().update_battery_mv(14_100, 2_500);
-        ctrl.telemetry_mut().update_ignition(true);
-        ctrl.telemetry_mut().update_speed(350, 2_500);
-        let ui_moving = lifecycle_snapshot_to_kodo_ui(&ctrl.snapshot(2_600));
-        assert!(!ui_moving.vehicle_parked);
-        assert_eq!(
-            ui_moving.interlock_block,
-            Some(InterlockBlockReason::VehicleMoving)
-        );
-        eng.handle_input(KodoInput::SystemLifecycleUpdated(ui_moving), 2.6);
-        assert_eq!(
-            eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
-            Some("Park Required")
-        );
-        assert_eq!(
-            eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
-            Some("Park Required")
-        );
-
-        // 5. ACC OFF -> "Ignition Required" (NOT overwritten by "Park Required"!).
-        ctrl.telemetry_mut().update_speed(0, 3_000);
-        ctrl.telemetry_mut().update_ignition(false);
-        ctrl.telemetry_mut().acc_on = false;
-        let ui_acc_off = lifecycle_snapshot_to_kodo_ui(&ctrl.snapshot(3_100));
-        assert_eq!(ui_acc_off.interlock_block, Some(InterlockBlockReason::AccOff));
-        eng.handle_input(KodoInput::SystemLifecycleUpdated(ui_acc_off), 3.1);
-        assert_eq!(
-            eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
-            Some("Ignition Required")
-        );
-        assert_eq!(
-            eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
-            Some("Ignition Required")
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn dmabuf_ring_skip_bg_bind_releases_superseded_frames_and_resumes_on_latest_idr() {
         let mut ring = DmabufVideoRing::default();
         let geom = DmabufGeometry {
@@ -1845,7 +1519,10 @@ mod tests {
             }
             assert!(ring.can_skip_bg_bind(true));
         }
-        assert_eq!(released_count, 19, "every superseded pending buffer must release immediately");
+        assert_eq!(
+            released_count, 19,
+            "every superseded pending buffer must release immediately"
+        );
 
         // The instant Home -> CarPlay flips `renderer_skip = false`, peek_pending returns the
         // very latest frame (`1 + (20 % 7) == 7`) for <16 ms instant bind & post-VSYNC retire of 0!

@@ -18,17 +18,17 @@ use greenlight_kodo::state::{UsbDriveState, UsbTrack};
 use greenlight_media::metadata::{AudioFormat, TrackMetadata};
 use greenlight_media::pcm::PcmSourceFactory;
 use greenlight_media::player::{
-    MediaFocusState, MediaLibrary, PlaybackController, PlaybackState, PumpOutcome,
-    MAX_HAL_COMMAND_QUEUE,
+    MAX_HAL_COMMAND_QUEUE, MediaFocusState, MediaLibrary, PlaybackController, PlaybackState,
+    PumpOutcome,
 };
 use greenlight_media::scanner::ScannerConfig;
-#[cfg(any(target_os = "linux", test))]
-use greenlight_media::scanner::scan_mount_root;
 #[cfg(target_os = "linux")]
 use greenlight_media::scanner::UsbMountWatcher;
+#[cfg(any(target_os = "linux", test))]
+use greenlight_media::scanner::scan_mount_root;
 use greenlight_media::sink::{AlsaConfig, AlsaPipeSink, AudioOutSink};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -40,7 +40,7 @@ const MAX_PENDING_MEDIA_CMDS: usize = 64;
 /// Sentinel `u32` bit pattern representing `live_rms() == None` (idle / yielded).
 const RMS_NONE_SENTINEL: u32 = u32::MAX;
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[allow(dead_code)]
 pub fn lookup_fm_station(khz: u32) -> &'static str {
     match khz {
         88700 => "WERN · Wisconsin Public Radio",
@@ -73,7 +73,8 @@ fn usb_library_cache() -> &'static Mutex<CachedUsbLibrary> {
 
 #[cfg(target_os = "linux")]
 fn usb_mount_watcher() -> &'static Mutex<UsbMountWatcher> {
-    USB_MOUNT_WATCHER.get_or_init(|| Mutex::new(UsbMountWatcher::new(ScannerConfig::mazda_default())))
+    USB_MOUNT_WATCHER
+        .get_or_init(|| Mutex::new(UsbMountWatcher::new(ScannerConfig::mazda_default())))
 }
 
 #[cfg(target_os = "linux")]
@@ -310,10 +311,7 @@ impl SharedPlayerState {
         }
     }
 
-    fn publish<S: AudioOutSink, F: PcmSourceFactory>(
-        &self,
-        ctrl: &mut PlaybackController<S, F>,
-    ) {
+    fn publish<S: AudioOutSink, F: PcmSourceFactory>(&self, ctrl: &mut PlaybackController<S, F>) {
         let snap = ctrl.snapshot();
         let is_playing = snap.state == PlaybackState::Playing;
         self.playing.store(is_playing, Ordering::Release);
@@ -424,12 +422,15 @@ impl UsbAudioPlayer {
     /// Stop playback completely and release `AudioStream::Media` focus.
     pub fn stop(&mut self) {
         self.shared.playing.store(false, Ordering::Release);
-        self.shared.rms_bits.store(RMS_NONE_SENTINEL, Ordering::Release);
+        self.shared
+            .rms_bits
+            .store(RMS_NONE_SENTINEL, Ordering::Release);
         self.enqueue(MediaCmd::Stop);
     }
 
     /// Configure software-only polite ducking attenuation (`0..=60` dB) applied strictly to USB
     /// PCM frames (never modifies TLV320 master hardware volume). Lock-free & coalesced.
+    #[allow(dead_code)]
     pub fn set_polite_duck_db(&self, duck_db: u8) {
         self.shared.duck_db.store(duck_db, Ordering::Release);
         let (_, cvar) = &*self.mailbox;
@@ -452,7 +453,9 @@ impl UsbAudioPlayer {
     /// `ReleaseFocus(AudioStream::Media)` (so incoming projection audio focus is never killed!).
     pub fn yield_to_projection(&self) {
         self.shared.playing.store(false, Ordering::Release);
-        self.shared.rms_bits.store(RMS_NONE_SENTINEL, Ordering::Release);
+        self.shared
+            .rms_bits
+            .store(RMS_NONE_SENTINEL, Ordering::Release);
         self.enqueue(MediaCmd::YieldToProjection);
     }
 
@@ -606,15 +609,17 @@ fn run_media_worker<S: AudioOutSink, F: PcmSourceFactory>(
 
         // 3. Pump one 20 ms 48 kHz stereo chunk (or smooth RMS decay when paused)
         let active_work = match ctrl.pump_chunk() {
-            Ok(PumpOutcome::Rendered { .. } | PumpOutcome::TrackEnded { advanced_to: Some(_) }) => {
-                true
-            }
-            Ok(PumpOutcome::Silent {
-                rms_level: Some(_),
-            }) => true,
-            Ok(PumpOutcome::Silent { rms_level: None } | PumpOutcome::TrackEnded { advanced_to: None }) => {
-                false
-            }
+            Ok(
+                PumpOutcome::Rendered { .. }
+                | PumpOutcome::TrackEnded {
+                    advanced_to: Some(_),
+                },
+            ) => true,
+            Ok(PumpOutcome::Silent { rms_level: Some(_) }) => true,
+            Ok(
+                PumpOutcome::Silent { rms_level: None }
+                | PumpOutcome::TrackEnded { advanced_to: None },
+            ) => false,
             Err(err) => {
                 gl_warn!("GREENLIGHT_MEDIA_PUMP_ERR: {err}");
                 false
@@ -678,7 +683,11 @@ mod tests {
 
     impl PcmSourceFactory for SineTrackFactory {
         fn open(&self, track: &TrackMetadata) -> io::Result<Box<dyn PcmSource>> {
-            let freq = if track.title.contains("Two") { 880.0 } else { 440.0 };
+            let freq = if track.title.contains("Two") {
+                880.0
+            } else {
+                440.0
+            };
             Ok(Box::new(StaticPcmSource::sine(
                 48_000,
                 track.duration_ms.max(2_000),
@@ -769,9 +778,11 @@ mod tests {
 
         // Drain initial RequestFocus(Media) command
         let initial_cmds = player.drain_hal_commands();
-        assert!(initial_cmds.contains(&CarCommand::Audio(AudioCommand::RequestFocus {
-            stream: AudioStream::Media
-        })));
+        assert!(
+            initial_cmds.contains(&CarCommand::Audio(AudioCommand::RequestFocus {
+                stream: AudioStream::Media
+            }))
+        );
 
         // Switch tracks via production play_index() and apply software polite ducking
         player.play_index(1);
@@ -834,10 +845,8 @@ mod tests {
     #[test]
     fn real_wav_scanner_and_builtin_decoder_play_safely_and_reject_symlinks() {
         let seq = MEDIA_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "gl_daemon_media_test_{}_{seq}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("gl_daemon_media_test_{}_{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -855,7 +864,11 @@ mod tests {
             lib.upsert_mount(root.clone(), report.tracks);
         }
         let tracks = lib.tracks().to_vec();
-        assert_eq!(tracks.len(), 1, "symlink must be rejected; only real WAV indexed");
+        assert_eq!(
+            tracks.len(),
+            1,
+            "symlink must be rejected; only real WAV indexed"
+        );
         assert_eq!(tracks[0].format, AudioFormat::Wav);
         assert_eq!(tracks[0].sample_rate_hz, 48_000);
 
@@ -914,7 +927,11 @@ mod tests {
                 .count(),
             1
         );
-        assert!(mb.queue.iter().any(|c| matches!(c, MediaCmd::YieldToProjection)));
+        assert!(
+            mb.queue
+                .iter()
+                .any(|c| matches!(c, MediaCmd::YieldToProjection))
+        );
         assert!(matches!(
             mb.queue.back(),
             Some(MediaCmd::LoadTracks(v)) if v.len() == 1 && v[0].title == "Beta"

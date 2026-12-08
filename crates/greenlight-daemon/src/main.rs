@@ -1,48 +1,43 @@
-//! `greenlightd` — Greenlight OS System Supervisor, 60 FPS DRM/KMS Compositor & Silicon HAL
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `greenlightd` — Greenlight OS Pure Layer-2 Infotainment Guest for `mzd-kit` (`PROTOCOL_V1.md`).
 //!
 //! Modes:
-//! - `--sim`: Desktop simulator self-test verifying Open Car HAL + safety camera override.
-//! - `--render-preview <dir>`: Render pixel-exact 800×480 PPM previews of the Mazda Gen-2 UI on host.
-//! - `--probe-hw` (Linux/CMU): Probes ADV7180, Apple MFi 2.0C, Audio, BT, Wi-Fi, VPU, USB, Touch.
-//! - `--cmu` (Linux/CMU): Full 60 FPS DRM/KMS supervisor with DO_WDI + Renesas VIP SPI keepalive,
-//!   zero-flood LVDS UART1 multi-touch + brightness, zero-copy CODA960 DMABUF YUV420 CarPlay
-//!   hardware overlay, and unconditional FMVSS 111 Backup Camera preemption.
+//! - `--cmu` (Linux/CMU): 60 FPS Vivante GC2000 Kodo Obsidian GLES2 compositor consuming
+//!   `/run/mzd/state.shm` (`< 50 ns`), `/run/mzd/input.sock` (16 B binary), `/run/mzd/hal.sock`
+//!   (binary C-ABI + TLV), and zero-copy DMABUF `/run/mzd/camera.sock` + `/run/mzd/video.sock`.
+//! - `--mzd-smoke [run_dir]`: Headless `/run/mzd/*` protocol smoke test against `mzdd-sim`/`mzdd`.
+//! - `--render-preview <dir>`: Render pixel-exact 800x480 PPM UI previews on host.
+//! - `--sim` (host): Desktop simulator self-test verifying Open Car HAL + Reverse override.
 
 #[macro_use]
 mod log_ts;
+mod carplay_hid;
+#[cfg(target_os = "linux")]
+mod display;
+mod guest_storage;
 mod health;
+#[cfg(target_os = "linux")]
+mod input;
 mod kodo_host;
 mod maps;
 mod media;
-mod multitouch;
+mod mzd_adapter;
 mod pairing;
-mod persistence;
-mod postdrive;
-mod prewake;
-mod reverse_gpio;
 mod subsystems;
-mod vehicle_hal;
-#[cfg(target_os = "linux")]
-mod display;
-#[cfg(target_os = "linux")]
-mod input;
-#[cfg(target_os = "linux")]
-mod probe;
 #[cfg(target_os = "linux")]
 mod supervisor;
 #[cfg(target_os = "linux")]
 mod video_ipc;
-#[cfg(target_os = "linux")]
-mod vip_loop;
 
-use greenlight_compositor::ui::{self, ActiveView, HardwareStatus, HomeTile, SettingsTab};
 use greenlight_compositor::Canvas;
+use greenlight_compositor::ui::{self, ActiveView, HardwareStatus, HomeTile, SettingsTab};
 #[cfg(not(target_arch = "arm"))]
 use greenlight_compositor::{ActiveSurface, CompositorState};
 #[cfg(not(target_arch = "arm"))]
 use greenlight_hal::{CarCommand, CarHal, PowerCommand, ProjectionKind};
 #[cfg(not(target_arch = "arm"))]
 use greenlight_hal_sim::SimHal;
+use std::path::PathBuf;
 
 #[cfg(not(target_arch = "arm"))]
 fn run_sim_selftest() {
@@ -51,7 +46,11 @@ fn run_sim_selftest() {
     let caps = hal.capabilities();
     println!(
         "greenlightd[sim]: board={} display={}x{} camera={} hud={}",
-        caps.board_id, caps.display_width, caps.display_height, caps.has_backup_camera, caps.has_hud
+        caps.board_id,
+        caps.display_width,
+        caps.display_height,
+        caps.has_backup_camera,
+        caps.has_hud
     );
     hal.send_command(CarCommand::Power(PowerCommand::SetPowerHold { hold: true }))
         .unwrap();
@@ -123,7 +122,10 @@ fn run_render_preview(dir: &str) {
         ("camera.ppm", ActiveView::BackupCamera),
         ("entertainment.ppm", ActiveView::Entertainment),
         ("navigation.ppm", ActiveView::Navigation),
-        ("settings-mazda.ppm", ActiveView::Settings(SettingsTab::MazdaVehicle)),
+        (
+            "settings-mazda.ppm",
+            ActiveView::Settings(SettingsTab::MazdaVehicle),
+        ),
     ];
     for (name, view) in cases {
         let mut canvas = Canvas {
@@ -150,8 +152,23 @@ fn main() {
     }));
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
-        let dir = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("/tmp/gl-preview");
+        let dir = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("/tmp/gl-preview");
         run_render_preview(dir);
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--mzd-smoke") {
+        let run_dir = args
+            .get(pos + 1)
+            .filter(|a| !a.starts_with('-'))
+            .map(PathBuf::from)
+            .unwrap_or_else(mzd_protocol::runtime_dir);
+        if let Err(e) = mzd_adapter::run_mzd_smoke(&run_dir) {
+            eprintln!("GREENLIGHT_MZD_SMOKE_FAIL: {e}");
+            std::process::exit(1);
+        }
         return;
     }
     if args.iter().any(|a| a == "--cmu") {
@@ -161,18 +178,13 @@ fn main() {
         eprintln!("--cmu is only supported on Linux CMU targets");
         return;
     }
-    if args.iter().any(|a| a == "--probe-hw") {
-        #[cfg(target_os = "linux")]
-        probe::run_hw_probe(None, None);
-        #[cfg(not(target_os = "linux"))]
-        eprintln!("--probe-hw is only supported on Linux CMU targets");
-        return;
-    }
     #[cfg(not(target_arch = "arm"))]
     run_sim_selftest();
     #[cfg(target_arch = "arm")]
     {
-        eprintln!("greenlightd: --sim is only supported on host/desktop builds; pass --cmu or --probe-hw");
+        eprintln!(
+            "greenlightd: --sim is only supported on host/desktop builds; pass --cmu or --mzd-smoke"
+        );
         std::process::exit(2);
     }
 }

@@ -2298,7 +2298,7 @@ impl RibbonBatcher {
 
         let dx0 = p1.0 - p0.0;
         let dy0 = p1.1 - p0.1;
-        let l0 = dx0.hypot(dy0).max(1e-4);
+        let l0 = (dx0 * dx0 + dy0 * dy0).sqrt().max(1e-4);
         let u0x = dx0 / l0;
         let u0y = dy0 / l0;
         let n0x = -u0y;
@@ -2306,7 +2306,7 @@ impl RibbonBatcher {
 
         let dx1 = p2.0 - p1.0;
         let dy1 = p2.1 - p1.1;
-        let l1 = dx1.hypot(dy1).max(1e-4);
+        let l1 = (dx1 * dx1 + dy1 * dy1).sqrt().max(1e-4);
         let u1x = dx1 / l1;
         let u1y = dy1 / l1;
         let n1x = -u1y;
@@ -2315,7 +2315,7 @@ impl RibbonBatcher {
         // Exact miter normal at the tip p1
         let mut bx = n0x + n1x;
         let mut by = n0y + n1y;
-        let bl = bx.hypot(by).max(1e-4);
+        let bl = (bx * bx + by * by).sqrt().max(1e-4);
         bx /= bl;
         by /= bl;
         let denom = (bx * n0x + by * n0y).max(0.45);
@@ -2566,7 +2566,7 @@ impl RibbonBatcher {
         self.pts_scratch.clear();
         for &(x, y) in pts.iter().take(max_n) {
             if let Some(&(px, py, _)) = self.pts_scratch.last()
-                && (x - px).hypot(y - py) < 0.35
+                && ((x - px) * (x - px) + (y - py) * (y - py)) < 0.35 * 0.35
             {
                 continue;
             }
@@ -2584,7 +2584,7 @@ impl RibbonBatcher {
                 let (x1, y1, c1) = self.pts_scratch[i + 1];
                 let dx = x1 - x0;
                 let dy = y1 - y0;
-                let len = dx.hypot(dy);
+                let len = (dx * dx + dy * dy).sqrt();
                 if len < 0.2 {
                     continue;
                 }
@@ -2622,7 +2622,7 @@ impl RibbonBatcher {
                 let (x1, y1, c1) = self.pts_scratch[i + 1];
                 let dx = x1 - x0;
                 let dy = y1 - y0;
-                let len = dx.hypot(dy);
+                let len = (dx * dx + dy * dy).sqrt();
                 if len < 0.2 {
                     continue;
                 }
@@ -2756,7 +2756,7 @@ impl RibbonBatcher {
         let head = size * 0.24;
 
         let draw_head = |batch: &mut Self, tx: f32, ty: f32, dir_x: f32, dir_y: f32| {
-            let len = dir_x.hypot(dir_y).max(1e-4);
+            let len = (dir_x * dir_x + dir_y * dir_y).sqrt().max(1e-4);
             let ux = dir_x / len;
             let uy = dir_y / len;
             let px = -uy;

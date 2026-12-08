@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# mzd-kit Guest Application Manifest (v1) — Greenlight OS Infotainment Guest
+
+[guest]
+id = "greenlight"
+name = "Greenlight OS"
+version = "2.0.0"
+license = "GPL-3.0-or-later"
+board = "mazda-gen1"
+entrypoint = "/usr/bin/greenlightd"
+args = ["--cmu"]
+
+[runtime]
+protocol_version = 1
+healthy_timeout_ms = 5000
+quiesce_budget_ms = 250
+
+[display]
+width = 800
+height = 480
+refresh_hz = 60
+drm_required = true
+
+[storage]
+quota_mib = 16
+
+[permissions]
+state_shm = true
+input_sock = true
+hal_sock = true
+camera_sock = true
+video_sock = true
+carplay_sock = true

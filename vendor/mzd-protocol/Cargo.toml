@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "mzd-protocol"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/aeharding/mzd-kit"
+rust-version = "1.75"
+description = "Zero-dependency binary C-ABI + TLV /run/mzd/* protocol crate for mzd-kit"
+
+[dependencies]
+libc = "0.2"

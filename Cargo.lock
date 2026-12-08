@@ -3,13 +3,6 @@
 version = 4
 
 [[package]]
-name = "greenlight-boot"
-version = "2.0.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "greenlight-carplay"
 version = "2.0.0"
 dependencies = [
@@ -34,15 +27,13 @@ dependencies = [
  "greenlight-compositor",
  "greenlight-fastconnect",
  "greenlight-hal",
- "greenlight-hal-mazda-gen1",
  "greenlight-hal-sim",
  "greenlight-kodo",
  "greenlight-maps",
  "greenlight-media",
- "greenlight-persist",
  "greenlight-recorder",
- "greenlight-sync",
  "libc",
+ "mzd-protocol",
  "serde",
  "serde_json",
 ]
@@ -64,26 +55,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "greenlight-hal-mazda-gen1"
-version = "2.0.0"
-dependencies = [
- "greenlight-hal",
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "greenlight-hal-sim"
 version = "2.0.0"
 dependencies = [
- "greenlight-boot",
  "greenlight-compositor",
  "greenlight-hal",
- "greenlight-hal-mazda-gen1",
  "greenlight-kodo",
  "greenlight-media",
- "greenlight-persist",
  "greenlight-recorder",
  "serde_json",
 ]
@@ -109,16 +87,6 @@ dependencies = [
 
 [[package]]
 name = "greenlight-media"
-version = "2.0.0"
-dependencies = [
- "greenlight-hal",
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "greenlight-persist"
 version = "2.0.0"
 dependencies = [
  "greenlight-hal",
@@ -163,6 +131,13 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mzd-protocol"
+version = "0.2.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "proc-macro2"

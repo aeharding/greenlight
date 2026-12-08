@@ -1,123 +1,71 @@
-//! Greenlight OS Integrated Subsystem Coordinator (#1, #2, #9, #10).
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Layer-2 CarPlay Continuity, Mode Arbitration, Button Routing & Night-Mode Sync.
 //!
-//! Wires the foundational Layer 1 & Layer 2 crates directly into `greenlight-daemon`:
-//! - **Issue #1 (`DayNightBacklightController`)**: VIP `0x00e0` Day/Night illumination,
-//!   2-stage 800 ms LVDS hardware (`0..=5000`) + Kodo compositor black-scrim (`0..=255`)
-//!   ramp to true LED screen-off (`0`), `<30 ms` first-blip-consumed wake on Commander/Touch,
-//!   `wake_for_nav` on upcoming maneuvers, and `0 ms` unconditional FMVSS 111 Reverse wake.
-//! - **Issue #2 & #10 (`greenlight-carplay`)**: `ModeArbitrator` (Take vs. Borrow/Unborrow),
-//!   `ButtonRouter` (Stock Mazda / Favorites Toggle / Short Home + Music/Nav owner routing),
-//!   `NightModeSync`, `CallTimerTracker` -> Kodo `(400, 34)` `MM:SS` timer, TBT -> `car.hud`,
-//!   brushed-silver Mazda OEM return icons (`120`/`180`/`256px`), and non-blocking
-//!   `ContinuityUnixServer` (`/run/greenlight/carplay-continuity.sock`) + UDP IPC.
-//! - **Issue #9 (`greenlight-hal-mazda-gen1`)**: `AudioDspRouter` (`Call > Voice > Nav > Music`
-//!   polite ducking, prompt floor `4`, Music-only Mute, async non-blocking ALSA worker) and
-//!   `FmTunerController` + UART5 RS-485 `jciTds` live RDS metadata feed.
-//!
-//! The pure-Rust [`DaemonSubsystems`] core is 100% deterministic and cross-platform tested on
-//! macOS and Linux using mock backends; Linux hardware adapters live in [`linux_adapters`].
+//! Pure Layer-2 coordinator consuming `greenlight-carplay` and emitting pure
+//! `mzd_protocol::HalCommand`s (ZERO `greenlight-hal-mazda-gen1` or `greenlight-persist` deps!).
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-mod button_routing;
-mod continuity_bridge;
-mod hw_adapters;
-mod settings_bridge;
 #[cfg(unix)]
 pub mod unix_ipc;
-#[cfg(test)]
-mod tests;
 
-#[cfg(target_os = "linux")]
-pub use button_routing::{button_router_config_from_env, try_load_oem_icons};
-#[cfg(any(target_os = "linux", test))]
-pub use hw_adapters::AtomicBacklightSink;
-#[cfg(test)]
-pub use hw_adapters::CoalescingAudioHardware;
-#[cfg(target_os = "linux")]
-pub use hw_adapters::linux_adapters;
-
-use crate::pairing::TimezoneChoice;
-use crate::persistence::PersistRuntime;
+use greenlight_carplay::modes::ResourceTransfer;
 use greenlight_carplay::{
-    encode_nmea_bundle, BenchLocationFeed, ButtonRouter, ButtonRouterConfig, CallTimerTracker,
-    ContinuityCommand, Entity, ModeArbitrator, ModeChangeRequest, ModeEffect, NightModeSync,
-    NmeaSentenceMask, OemIconSet, RouteAction, MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB,
+    BenchLocationFeed, BorrowReason, ButtonRouter, ButtonRouterConfig, CallStatus,
+    CallTimerTracker, CarPlayHidAction, CarPlayRouteGuidance, CarPlayRouteState, CarPlayUiUrl,
+    CommanderHomeMapping, ContinuityCommand, ContinuityEvent, Entity, FavoritesMapping,
+    MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB, ModeArbitrator, ModeChangeRequest, ModeEffect,
+    ModeTransferType, NativeDestination, NightModeOverride, NightModeSync, NmeaSentenceMask,
+    OemIconSet, ResourceConstraint, RouteAction, encode_nmea_bundle,
 };
-use greenlight_hal::{
-    AudioStream as HalAudioStream, BacklightState, CarCommand, CarKey, DisplayCommand,
-    VehicleEvent,
-};
-use greenlight_hal_mazda_gen1::audio::{AudioDspRouter, AudioHardware, VOLUME_MAX};
-use greenlight_hal_mazda_gen1::backlight::{
-    BacklightSink, DayNightBacklightController, WakeTrigger,
-};
-use greenlight_hal_mazda_gen1::tuner::{BenchRdsSimulator, FmTunerController};
-use greenlight_hal_mazda_gen1::vip::VipMessage;
-use greenlight_kodo::state::{AudioStream as KodoAudioStream, HardKey, KodoEngine, KodoInput};
-use greenlight_persist::{DEFAULT_TIMEZONE, UserSettings};
+use greenlight_hal::{CarKey, VehicleEvent};
+use greenlight_kodo::state::{HardKey, KodoEngine, KodoInput, Screen, StackStr};
+use mzd_protocol::{AudioStream as MzdAudioStream, HalCommand, HudGuidanceSource};
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Mechanical switch debounce window for Commander/SWC presses (40 ms).
 pub const BUTTON_DEBOUNCE_MS: u64 = 40;
-/// Non-blocking CarPlay HID `AC Home` pulse width (100 ms, Issue #23: wide enough so 40-50 ms
-/// wireless Wi-Fi RTT never squashes short physical Commander Home pulses on iOS backboardd).
 pub const AC_HOME_PULSE_MS: u64 = 100;
-/// Grace window (ms) after locally focusing CarPlay during which stale in-flight
-/// `ModesChanged(screen=Accessory)` echoes are ignored until iOS confirms `Controller` or the
-/// short window elapses. Blocks legacy Wi-Fi/IPC echoes (<=400 ms) while keeping repeat Mazda OEM
-/// Return Icon taps responsive under Drive #9 hot-screen (`GL_OEM_RETURN_TAKE_SCREEN=0`).
 pub const CARPLAY_FOCUS_GRACE_MS: u64 = 500;
-/// Maximum Favorites press duration treated as short toggle (long >= 1500 ms is FlightRecorder bookmark).
-pub const FAVORITES_SHORT_MAX_MS: u64 = 1_400;
-/// Upcoming maneuver distance threshold (m) for Issue #1 `wake_for_nav`.
-pub const DEFAULT_NAV_WAKE_THRESHOLD_M: u32 = 500;
-/// Grace window (ms) before a legacy H.264/DMABUF video stream drop triggers CarPlay disconnect.
-/// Prevents ~100 ms CODA960 VPU SPS-reconfiguration blips (Issue #22) from bouncing CarPlay -> Home.
 pub const VIDEO_DISCONNECT_GRACE_MS: u64 = 750;
-/// Initial boot settle window (ms) after the first external TAU/Bose amplifier status frame
-/// (`0x019b`) during which unsolicited boot frames (e.g. TAU sending `vol=9 sw_mute=0` followed
-/// `+48 ms` later by persisted `vol=9 sw_mute=1`) sync Kodo silently with zero HUD popup.
-pub const EXTERNAL_AMP_BOOT_SETTLE_MS: u64 = 500;
-/// Bounded capacity for outbound Continuity IPC / HAL / VIP queues (prevents unbounded growth).
+pub const DEFAULT_NAV_MAZDA_STEP: u8 = 28;
 const MAX_OUTBOX_LEN: usize = 64;
 
-/// Map Mazda OEM `0..=63` volume step onto Kodo's `0..=40` UI volume bar scale.
-pub const fn mazda_vol_to_kodo(step: u8, is_prompt_or_call: bool) -> u8 {
-    let clamped = if step > VOLUME_MAX { VOLUME_MAX } else { step };
-    let scaled = ((clamped as u32 * 40 + (VOLUME_MAX as u32 / 2)) / VOLUME_MAX as u32) as u8;
-    if is_prompt_or_call && scaled < 4 {
-        4
-    } else if scaled > 40 {
-        40
-    } else {
-        scaled
+fn push_bounded<T>(q: &mut VecDeque<T>, item: T) {
+    if q.len() >= MAX_OUTBOX_LEN {
+        let _ = q.pop_front();
+    }
+    q.push_back(item);
+}
+
+const fn take_anytime(entity: Entity) -> ResourceTransfer {
+    ResourceTransfer {
+        transfer: ModeTransferType::Take,
+        entity,
+        reason: None,
+        take_constraint: Some(ResourceConstraint::Anytime),
+        borrow_constraint: Some(ResourceConstraint::Anytime),
     }
 }
 
-/// Map Kodo's `0..=40` UI touch-drag volume bar onto Mazda OEM `0..=63` step scale.
-pub const fn kodo_vol_to_mazda(level: u8) -> u8 {
-    let clamped = if level > 40 { 40 } else { level };
-    let scaled = ((clamped as u32 * VOLUME_MAX as u32 + 20) / 40) as u8;
-    if scaled > VOLUME_MAX {
-        VOLUME_MAX
-    } else {
-        scaled
+const fn transient_transfer(transfer: ModeTransferType, entity: Entity) -> ResourceTransfer {
+    ResourceTransfer {
+        transfer,
+        entity,
+        reason: Some(BorrowReason::TransientUi),
+        take_constraint: None,
+        borrow_constraint: None,
     }
 }
 
-/// Default Mazda OEM navigation prompt step (`28/63` -> `0.0 dB` unity offset in `carplay-rx`).
-pub const DEFAULT_NAV_MAZDA_STEP: u8 = 28;
-
-/// Map Mazda OEM navigation step (`4..=63`, default `28`) onto CarPlay `AltAudio` gain offset in
-/// dB (`-24.0..=+12.0` dB, default `28 -> 0.0 dB`), matching `greenlight-carplay-rx` v3.6.0.
-pub fn mazda_nav_step_to_gain_db(step: u8) -> f32 {
-    let s = step.clamp(4, VOLUME_MAX);
+pub fn mazda_nav_step_to_gain_db(step: u8, max_volume: u8) -> f32 {
+    let max_v = max_volume.max(28);
+    let s = step.clamp(4, max_v);
     let raw = if s < DEFAULT_NAV_MAZDA_STEP {
         -f32::from(DEFAULT_NAV_MAZDA_STEP - s)
     } else if s > DEFAULT_NAV_MAZDA_STEP {
-        let span = f32::from(VOLUME_MAX - DEFAULT_NAV_MAZDA_STEP);
+        let span = f32::from(max_v - DEFAULT_NAV_MAZDA_STEP);
         (f32::from(s - DEFAULT_NAV_MAZDA_STEP) * (MAX_NAV_GAIN_DB / span) * 10.0).round() / 10.0
     } else {
         0.0
@@ -125,417 +73,137 @@ pub fn mazda_nav_step_to_gain_db(step: u8) -> f32 {
     raw.clamp(MIN_NAV_GAIN_DB, MAX_NAV_GAIN_DB)
 }
 
-/// Map `greenlight_hal::AudioStream` onto Kodo's 3-stream visual indicator (`Music`/`Nav`/`Phone`).
-pub const fn hal_stream_to_kodo(stream: HalAudioStream) -> KodoAudioStream {
-    match stream {
-        HalAudioStream::Media => KodoAudioStream::Music,
-        HalAudioStream::Navigation | HalAudioStream::Chime => KodoAudioStream::Nav,
-        HalAudioStream::Voice | HalAudioStream::Telephony => KodoAudioStream::Phone,
+pub fn button_router_config_from_env() -> ButtonRouterConfig {
+    let mut cfg = ButtonRouterConfig::default();
+    if let Ok(v) = std::env::var("GREENLIGHT_HOME_MODE") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "fav" | "favorites" => {
+                cfg.home_mapping = CommanderHomeMapping::StockMazda;
+                cfg.favorites_mapping = FavoritesMapping::ToggleCarPlayGreenlight;
+            }
+            "short" => {
+                cfg.home_mapping = CommanderHomeMapping::ShortExitsToGreenlight;
+                cfg.favorites_mapping = FavoritesMapping::NativeFavorites;
+            }
+            _ => {}
+        }
     }
+    cfg
 }
 
-/// Map Kodo's 3-stream indicator onto `greenlight_hal::AudioStream`.
-pub const fn kodo_stream_to_hal(stream: KodoAudioStream) -> HalAudioStream {
-    match stream {
-        KodoAudioStream::Music => HalAudioStream::Media,
-        KodoAudioStream::Nav => HalAudioStream::Navigation,
-        KodoAudioStream::Phone => HalAudioStream::Telephony,
-    }
+pub fn try_load_oem_icons() -> Option<OemIconSet> {
+    let dir = std::env::var("GL_OEM_ICON_DIR")
+        .unwrap_or_else(|_| "/usr/share/greenlight/assets".to_string());
+    OemIconSet::load_from_dir(Path::new(&dir)).ok()
 }
 
-fn push_bounded<T>(queue: &mut VecDeque<T>, item: T) {
-    if queue.len() >= MAX_OUTBOX_LEN {
-        let _ = queue.pop_front();
-    }
-    queue.push_back(item);
-}
-
-/// Side-effect directive emitted from [`DaemonSubsystems`] back to `supervisor.rs` for
-/// thread-local CarPlay HID mutex synchronization, USB audio playback, or Kodo screen focus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonDirective {
-    /// Pulse or release CarPlay HID `AC Home` (`home` bit inside `CarPlayHidState` mutex).
     CarPlayHidHome { pressed: bool },
-    /// Hold or release CarPlay HID `AC Back` (`back` bit inside `CarPlayHidState` mutex).
     CarPlayHidBack { pressed: bool },
-    /// Forward a legacy `"M keyframe"` IDR trigger over UDP `127.0.0.1:49876`.
     SendLegacyKeyframe,
-    /// Stop native USB audio playback (e.g. CarPlay permanently took `mainAudio` or focused).
     StopNativeUsbAudio,
-    /// Pause native USB audio playback transiently (e.g. Siri / Phone Call borrowed `mainAudio`).
     PauseNativeUsbAudio,
-    /// Resume native USB audio playback after transient borrow ends.
     ResumeNativeUsbAudio,
-    /// Forward a raw key press event to `KodoEngine` (e.g. `CommanderPush`, `Back`, `Music`, `Nav`).
     ForwardToKodo(HardKey),
-    /// Forward a physical key release event to `KodoEngine` (e.g. `CommanderPush` 2.0 s hold cancel).
     ForwardKeyReleaseToKodo(HardKey),
-    /// Notify `PairingController` of real CarPlay session connectivity & iPhone device name (#28).
-    CarPlaySessionUpdated {
-        connected: bool,
-        device_name: Option<String>,
-    },
 }
 
-/// Outcome of handling a physical button through [`DaemonSubsystems::handle_button`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputWakeDisposition {
-    /// Input was swallowed solely to wake the sleeping/fading display (Issue #1).
-    ConsumedForWake,
-    /// Input was processed normally while awake (or unconditional FMVSS 111 Reverse).
-    Processed,
-}
-
-/// Unified pure-Rust daemon coordinator combining Issues #1, #2, #9, and #10.
-pub struct DaemonSubsystems<A: AudioHardware, B: BacklightSink> {
-    pub backlight: DayNightBacklightController<B>,
-    pub audio: AudioDspRouter<A>,
-    pub tuner: FmTunerController,
+/// Pure Layer-2 CarPlay & Button Coordinator emitting `mzd_protocol::HalCommand`s.
+pub struct GuestSubsystems {
     pub modes: ModeArbitrator,
     pub buttons: ButtonRouter,
     pub night_sync: NightModeSync,
     pub call_timer: CallTimerTracker,
     pub oem_icons: Option<OemIconSet>,
 
-    pub(super) persist: Option<Arc<PersistRuntime>>,
-    pub(super) hydrating: bool,
-    pub(super) timezone: String,
+    continuity_session_active: bool,
+    continuity_hid_peer: bool,
+    suppress_stale_video_until_session: bool,
+    prev_video_live: bool,
+    video_drop_since_ms: Option<u64>,
+    carplay_focus_grace_until_ms: u64,
+    ac_home_release_at_ms: Option<u64>,
+    last_button_press: Option<(CarKey, u64)>,
+    call_active: bool,
+    speech_active: bool,
+    alt_audio_active: bool,
+    reverse_borrowed: bool,
+    bench_loc_feed: Option<BenchLocationFeed>,
+    location_streaming: bool,
+    location_mask: NmeaSentenceMask,
 
-    pub(super) nav_wake_threshold_m: u32,
-    pub(super) ac_home_release_at_ms: Option<u64>,
-    pub(super) last_key_press_ms: Option<(CarKey, u64)>,
-    pub(super) fav_down_at_ms: Option<u64>,
-    pub(super) swallowing_wake_touch: bool,
-    pub(super) swallowing_wake_key: Option<CarKey>,
-    pub(super) last_call_active: bool,
-    pub(super) last_call_secs_pushed: Option<u32>,
-    pub(super) last_nav_focus: bool,
-    pub(super) last_speech_focus: bool,
-    pub(super) last_mic_powered: bool,
-    pub(super) last_kodo_scrim_u8: u8,
-    pub(super) continuity_hid_peer: bool,
-    pub(super) continuity_session_active: bool,
-    /// Latched `true` after `force_local_teardown` (`DisconnectSession`) so stale in-flight
-    /// DMABUF/SHM video frames or `ModesChanged` echoes cannot immediately re-flip `carplay_live`
-    /// back to `true` before a genuinely NEW `SessionState { connected: true }` arrives (Drive #8 Gate 5).
-    pub(super) suppress_stale_video_until_session: bool,
-    pub(super) prev_video_live: bool,
-    pub(super) video_drop_since_ms: Option<u64>,
-    pub(super) remote_screen_borrow_owner: Option<Entity>,
-    pub(super) remote_audio_borrow_owner: Option<Entity>,
-    /// True once initial post-connect CarPlay focus reconciliation has completed for the current
-    /// session. Under Drive #9 hot-screen (`GL_OEM_RETURN_TAKE_SCREEN=0`), iOS retains permanent
-    /// `Controller` Screen ownership while the driver views Greenlight Home/Settings/FM, so
-    /// subsequent unrelated `ModesChanged(screen=Controller)` updates (audio/TBT/Siri echoes)
-    /// MUST NOT yank the driver off native Greenlight screens!
-    pub(super) carplay_initial_focus_done: bool,
-    pub(super) carplay_focus_grace_until_ms: Option<u64>,
-    pub(super) bench_rds_sim: Option<BenchRdsSimulator>,
-    pub(super) last_sim_rds_ms: u64,
-    pub(super) location_active: bool,
-    pub(super) location_mask: NmeaSentenceMask,
-    pub(super) bench_gps_feed: Option<BenchLocationFeed>,
-    pub(super) startup_vol_cap: Option<u8>,
-    /// Monotonic `now_ms` timestamp of the first external TAU/Bose amplifier frame (`0x019b`).
-    /// All status packets within [`EXTERNAL_AMP_BOOT_SETTLE_MS`] (500 ms) sync silently so
-    /// unsolicited boot status bursts (including persisted mute at +48 ms) never flash a popup.
-    pub(super) first_amp_rx_ms: Option<u64>,
-    /// Last authoritative external TAU/Bose [`HalAudioStream`] (`Media`/`Navigation`/`Voice`/`Telephony`).
-    /// Stream transitions (e.g. `TX 0x01b4` Media <-> Siri/Voice or `TX 0x0187` Nav echoes) sync
-    /// Kodo's baseline silently (`show_overlay = false`), while a real knob turn even 55 ms later
-    /// on the same stream opens the HUD immediately with zero timer blind spot.
-    pub(super) last_external_hal_stream: Option<HalAudioStream>,
-    /// Last known external TAU/Bose `Media` mute flag so an explicit `0x01aa` entertainment mute
-    /// toggle during Siri/Nav/Call still shows the Music mute HUD without clobbering
-    /// `last_external_hal_stream`.
-    pub(super) last_external_media_muted: Option<bool>,
-    /// Last external TAU/Bose amplifier volume snapshot `(stream, level, max, muted)` for
-    /// same-stream repeat deduplication.
-    pub(super) last_external_amp_vol: Option<(HalAudioStream, u8, u8, bool)>,
-    /// Always `false` under Drive #9 hot-screen (AirPlay `MainScreen` is never borrowed/torn down
-    /// on Reverse so R -> D returns to live hot CarPlay DMABUF in `< 16 ms`).
-    pub(super) reverse_screen_borrowed: bool,
-
-    continuity_outbox: VecDeque<ContinuityCommand>,
-    hal_outbox: VecDeque<CarCommand>,
-    vip_tx_outbox: VecDeque<VipMessage>,
-    directives: VecDeque<DaemonDirective>,
+    pub outbox_continuity: VecDeque<ContinuityCommand>,
+    pub outbox_hal: VecDeque<HalCommand>,
+    pub outbox_directives: VecDeque<DaemonDirective>,
 }
 
-impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
-    pub fn new(
-        audio_hw: A,
-        backlight_sink: B,
-        button_cfg: ButtonRouterConfig,
-        oem_icons: Option<OemIconSet>,
-    ) -> Self {
-        let sim_rds = std::env::var("GREENLIGHT_SIM_RDS")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let now_utc_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+impl GuestSubsystems {
+    pub fn new(button_cfg: ButtonRouterConfig, oem_icons: Option<OemIconSet>) -> Self {
+        let start_utc_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(1_764_966_000_000);
-        // Issue #11 / #26: Bench mock GNSS (Madison, WI) is strictly opt-in via
-        // `GREENLIGHT_BENCH_GPS=1` and NEVER active by default in production / in-car boots.
-        let bench_gps_feed = BenchLocationFeed::madison_bench_if_enabled(now_utc_ms);
+        let bench_loc_feed = BenchLocationFeed::madison_bench_if_enabled(start_utc_ms);
         Self {
-            backlight: DayNightBacklightController::new(backlight_sink),
-            audio: AudioDspRouter::new(audio_hw),
-            tuner: FmTunerController::with_bench_presets(),
             modes: ModeArbitrator::new(),
             buttons: ButtonRouter::new(button_cfg),
-            // Align NightModeSync initial state with DayNightBacklightController::new() (day=false night)
-            // until VIP 0x00e0 CAN illumination arrives (P2-3).
             night_sync: NightModeSync::new(false),
             call_timer: CallTimerTracker::new(),
             oem_icons,
-            persist: None,
-            hydrating: false,
-            timezone: DEFAULT_TIMEZONE.to_string(),
-            nav_wake_threshold_m: DEFAULT_NAV_WAKE_THRESHOLD_M,
-            ac_home_release_at_ms: None,
-            last_key_press_ms: None,
-            fav_down_at_ms: None,
-            swallowing_wake_touch: false,
-            swallowing_wake_key: None,
-            last_call_active: false,
-            last_call_secs_pushed: None,
-            last_nav_focus: false,
-            last_speech_focus: false,
-            last_mic_powered: false,
-            last_kodo_scrim_u8: 0,
-            continuity_hid_peer: false,
             continuity_session_active: false,
+            continuity_hid_peer: false,
             suppress_stale_video_until_session: false,
             prev_video_live: false,
             video_drop_since_ms: None,
-            remote_screen_borrow_owner: None,
-            remote_audio_borrow_owner: None,
-            carplay_initial_focus_done: false,
-            carplay_focus_grace_until_ms: None,
-            bench_rds_sim: sim_rds.then(BenchRdsSimulator::new),
-            last_sim_rds_ms: 0,
-            location_active: false,
-            location_mask: NmeaSentenceMask::iap2_standard(),
-            bench_gps_feed,
-            startup_vol_cap: None, // Wired for future Issue #27 schema extension
-            first_amp_rx_ms: None,
-            last_external_hal_stream: None,
-            last_external_media_muted: None,
-            last_external_amp_vol: None,
-            reverse_screen_borrowed: false,
-            continuity_outbox: VecDeque::with_capacity(16),
-            hal_outbox: VecDeque::with_capacity(16),
-            vip_tx_outbox: VecDeque::with_capacity(8),
-            directives: VecDeque::with_capacity(16),
+            carplay_focus_grace_until_ms: 0,
+            ac_home_release_at_ms: None,
+            last_button_press: None,
+            call_active: false,
+            speech_active: false,
+            alt_audio_active: false,
+            reverse_borrowed: false,
+            bench_loc_feed,
+            location_streaming: false,
+            location_mask: NmeaSentenceMask::default(),
+            outbox_continuity: VecDeque::new(),
+            outbox_hal: VecDeque::new(),
+            outbox_directives: VecDeque::new(),
         }
     }
 
-    /// Explicit deterministic bench GNSS opt-in helper for unit tests and bench harnesses.
-    /// Production in-car boots MUST NEVER enable `BenchLocationFeed` unless `GREENLIGHT_BENCH_GPS=1`.
-    #[cfg(test)]
-    pub fn set_bench_gps_opt_in(&mut self, enabled: bool, start_utc_ms: u64) {
-        self.bench_gps_feed = enabled.then(|| BenchLocationFeed::madison_bench(start_utc_ms));
+    pub fn push_continuity(&mut self, cmd: ContinuityCommand) {
+        push_bounded(&mut self.outbox_continuity, cmd);
     }
 
-    /// Returns `true` if indoor bench mock GNSS is currently enabled.
-    #[cfg(test)]
-    pub fn bench_gps_enabled(&self) -> bool {
-        self.bench_gps_feed.is_some()
+    pub fn push_hal(&mut self, cmd: HalCommand) {
+        push_bounded(&mut self.outbox_hal, cmd);
     }
 
-    /// Attach a background [`PersistRuntime`] (Issue #27) so settings, tuner presets, debounced
-    /// volumes, CarPlay/Bluetooth pairings, and ACC-OFF quiesce are persisted atomically on `GL_DATA`.
-    pub fn with_persistence(mut self, persist: Arc<PersistRuntime>) -> Self {
-        self.persist = Some(persist);
-        self
+    pub fn push_directive(&mut self, dir: DaemonDirective) {
+        push_bounded(&mut self.outbox_directives, dir);
     }
 
-    pub fn timezone(&self) -> &str {
-        &self.timezone
+    pub fn is_carplay_tbt_active(&self) -> bool {
+        self.modes.turn_by_turn_owner() == Some(Entity::Controller)
     }
 
-    pub fn timezone_choice(&self) -> TimezoneChoice {
-        TimezoneChoice::from_iana(&self.timezone)
-    }
-
-    /// Initialize codec routing once at startup.
-    /// Note: `DayNightBacklightController` and `NightModeSync` start aligned in Day (`night=false`),
-    /// while `KodoEngine::new_live()` renders Obsidian Night on unconnected bench harnesses until
-    /// the first live VIP `0x00e0` CAN illumination frame aligns all three (P2-3).
-    pub fn init(&mut self, now_ms: u64) {
-        if let Err(e) = self.audio.init(now_ms) {
-            gl_warn!("GREENLIGHT_AUDIO_INIT_WARN: {e}");
-        }
-    }
-
-    pub fn is_display_sleeping_or_fading(&self) -> bool {
-        self.backlight.is_sleeping_or_fading()
-    }
-
-    pub fn backlight_state(&self) -> BacklightState {
-        self.backlight.state()
-    }
-
-    /// Returns `true` while stale post-`DisconnectSession` video frames are being suppressed
-    /// awaiting a genuinely new CarPlay `SessionState { connected: true }`.
-    pub fn is_suppressing_stale_carplay_video(&self) -> bool {
-        self.suppress_stale_video_until_session
-    }
-
-    /// Returns `true` once `ChangeModes(MainScreen Borrow Accessory)` has been dispatched to
-    /// `carplay-rx` for the active Reverse engagement (false during ~1.2 s ADV7182 warmup).
-    pub fn is_reverse_screen_borrowed(&self) -> bool {
-        self.reverse_screen_borrowed
-    }
-
-    #[cfg(test)]
-    pub fn startup_vol_cap(&self) -> Option<u8> {
-        self.startup_vol_cap
-    }
-
-    pub(super) fn arm_carplay_focus_grace(&mut self, now_ms: u64) {
-        self.carplay_focus_grace_until_ms = Some(now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS));
-    }
-
-    pub fn pop_continuity_cmd(&mut self) -> Option<ContinuityCommand> {
-        self.continuity_outbox.pop_front()
-    }
-
-    pub fn pop_hal_cmd(&mut self) -> Option<CarCommand> {
-        self.hal_outbox.pop_front()
-    }
-
-    pub fn pop_vip_tx(&mut self) -> Option<VipMessage> {
-        self.vip_tx_outbox.pop_front()
-    }
-
-    pub fn pop_directive(&mut self) -> Option<DaemonDirective> {
-        self.directives.pop_front()
-    }
-
-    pub(super) fn push_continuity(&mut self, cmd: ContinuityCommand) {
-        push_bounded(&mut self.continuity_outbox, cmd);
-    }
-
-    pub(super) fn push_hal(&mut self, cmd: CarCommand) {
-        push_bounded(&mut self.hal_outbox, cmd);
-    }
-
-    pub(super) fn push_vip_tx(&mut self, msg: VipMessage) {
-        push_bounded(&mut self.vip_tx_outbox, msg);
-    }
-
-    pub(super) fn push_directive(&mut self, dir: DaemonDirective) {
-        push_bounded(&mut self.directives, dir);
-    }
-
-    pub(super) fn current_nav_gain_db(&self) -> f32 {
-        mazda_nav_step_to_gain_db(self.audio.stream_volume(HalAudioStream::Navigation))
-    }
-
-    pub(super) fn push_nav_gain_to_carplay(&mut self) {
-        let gain_db = self.current_nav_gain_db();
-        self.push_continuity(ContinuityCommand::SetNavGain { gain_db });
-    }
-
-    pub(super) fn persist_settings_immediate<F>(&self, f: F)
-    where
-        F: FnOnce(&mut UserSettings) + Send + 'static,
-    {
-        if !self.hydrating
-            && let Some(ref p) = self.persist
-        {
-            p.mutate_settings_immediate(f);
-        }
-    }
-
-    pub(super) fn persist_settings_debounced<F>(&self, f: F)
-    where
-        F: FnOnce(&mut UserSettings) + Send + 'static,
-    {
-        if !self.hydrating
-            && let Some(ref p) = self.persist
-        {
-            p.mutate_settings_debounced(f);
-        }
-    }
-
-    /// Forward non-Screen CarPlay mode domains (`mainAudio`, `turnByTurn`, `phoneCall`, `speech`)
-    /// to `greenlight-carplay-rx` while keeping AirPlay `MainScreen` permanently hot in the
-    /// background (Drive #9 hot-screen: NEVER send `screen: Take/Borrow/Unborrow` over the wire,
-    /// eliminating the 5.66 s AirPlay Screen TCP teardown + IDR reconnect on Home/Reverse!).
-    pub(super) fn push_continuity_mode_change(&mut self, mut req: ModeChangeRequest) {
-        req.screen = None;
-        if req.main_audio.is_some()
-            || req.turn_by_turn.is_some()
-            || req.phone_call.is_some()
-            || req.speech.is_some()
-        {
-            self.push_continuity(ContinuityCommand::ChangeModes { request: req });
-        }
-    }
-
-    pub(super) fn forward_mode_changes(&mut self, effects: Vec<ModeEffect>) {
-        for eff in effects {
-            if let ModeEffect::SendModeChange(req) = eff {
-                self.push_continuity_mode_change(req);
-            }
-        }
-    }
-
-    pub(super) fn release_nav_focus_if_active(
-        &mut self,
-        now_ms: u64,
-        engine: &mut KodoEngine,
-        now_s: f64,
-    ) {
-        let _ = self.backlight.set_nav_maneuver_active(false, now_ms);
-        if self.last_nav_focus {
-            self.last_nav_focus = false;
-            let _ = self.audio.release_focus(HalAudioStream::Navigation, now_ms);
-            self.sync_audio_to_kodo(now_ms, false, engine, now_s);
-        }
-    }
-
-    /// Handle VIP `MSG_CAN_DAY_MODE (0x00e0)` / `VehicleEvent::IlluminationChanged`.
-    pub fn on_illumination_changed(
-        &mut self,
-        night_mode: bool,
-        dimmer_level: u8,
-        now_ms: u64,
-        engine: &mut KodoEngine,
-        now_s: f64,
-    ) {
-        if let Err(e) = self.backlight.on_illumination_changed(night_mode, now_ms) {
-            gl_warn!("GREENLIGHT_BACKLIGHT_ILLUM_WARN: {e}");
-        }
+    pub fn on_night_mode_changed(&mut self, night_mode: bool) {
         let ev = VehicleEvent::IlluminationChanged {
             night_mode,
-            dimmer_level,
+            dimmer_level: 0,
         };
-        if let Some(cmd) = self.night_sync.on_vehicle_event(&ev)
-            && self.modes.carplay_connected()
-        {
+        if let Some(cmd) = self.night_sync.on_vehicle_event(&ev) {
             self.push_continuity(cmd);
         }
-        engine.handle_input(
-            KodoInput::IlluminationChanged {
-                day_mode: !night_mode,
-            },
-            now_s,
-        );
     }
 
-    /// Handle FMVSS 111 hardware Reverse gear state change (`0 ms` unconditional wake + borrow).
-    ///
-    /// Dispatches `KodoInput::ReverseChanged` BEFORE `apply_mode_effects()` (P0-4):
-    /// - On entry (`engaged == true`), Kodo immediately enters `Screen::Reverse` and latches its
-    ///   FMVSS 111 lockout.
-    /// - On exit (`engaged == false`), Kodo lifts its hardware Reverse lockout first so any
-    ///   `ModeEffect::FocusCarPlayScreen` / `ShowNativeScreen` from ownership changes that occurred
-    ///   while in Reverse (e.g., an incoming phone call) is honored rather than silently dropped!
+    pub fn set_night_override(&mut self, ov: NightModeOverride) {
+        if let Some(cmd) = self.night_sync.set_override(ov) {
+            self.push_continuity(cmd);
+        }
+    }
+
     pub fn on_reverse_changed(
         &mut self,
         engaged: bool,
@@ -543,231 +211,525 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        if let Err(e) = self.backlight.set_reverse_engaged(engaged, now_ms) {
-            gl_warn!("GREENLIGHT_BACKLIGHT_REV_WARN: {e}");
-        }
-        if engaged {
-            self.fav_down_at_ms = None;
-            self.swallowing_wake_touch = false;
-            self.swallowing_wake_key = None;
-            // Clear scrim immediately in 0 ms
-            self.last_kodo_scrim_u8 = 0;
-            engine.handle_input(KodoInput::SetNightScrim(0.0), now_s);
-        }
-        engine.handle_input(KodoInput::ReverseChanged { engaged }, now_s);
-        // Drive #9 hot-screen: FMVSS 111 locks local ModeArbitrator & CarPlay HID at 0 ms, while
-        // `push_continuity_mode_change` strips `screen: Borrow/Unborrow` so AirPlay Screen TCP +
-        // CODA960 DMABUF stay live & hot in background for `< 16 ms` R -> CarPlay return!
-        self.reverse_screen_borrowed = false;
-        let effects = self.modes.set_reverse_engaged(engaged);
-        self.apply_mode_effects(&effects, now_ms, engine, now_s);
-        if !engaged
-            && self.modes.carplay_connected()
-            && self.modes.screen_owner() == Entity::Controller
-        {
-            // Protect returning from Reverse straight into CarPlay from stale Accessory echoes
-            self.arm_carplay_focus_grace(now_ms);
-        }
-    }
-
-    /// Retained hook for supervisor camera-signal transitions. Under Drive #9 hot-screen,
-    /// AirPlay `MainScreen` is never borrowed/torn down during Reverse (zero wire `ChangeModes`),
-    /// so `on_reverse_camera_signal` is an intentional no-op.
-    pub fn on_reverse_camera_signal(&mut self, _locked: bool, _signal_unavailable: bool) {}
-
-    /// Feed raw UART5 RS-485 `jciTds` bytes into `FmTunerController` and update Kodo live RDS!
-    pub fn on_rs485_rds_bytes(&mut self, bytes: &[u8], engine: &mut KodoEngine) {
-        if self.tuner.on_rs485_bytes(bytes).is_some() {
-            let rds = self.tuner.rds();
-            engine.set_live_rds(
-                self.tuner.freq_khz(),
-                rds.ps_name.as_deref(),
-                rds.pty_label.as_deref(),
-                rds.radio_text.as_deref(),
-                self.tuner.is_stereo(),
-            );
-        }
-    }
-
-    /// Advance all subsystem timers once per compositor frame (~60 Hz, zero hot-path blocking):
-    /// - `DayNightBacklightController::tick` (2-stage 800 ms LVDS ramp + black scrim -> LED 0)
-    /// - `AudioDspRouter::tick` (sticky volume-latch expiry)
-    /// - `ButtonRouter::tick` (600 ms `Home` long-press threshold)
-    /// - Scheduled 100 ms `AC Home` HID release pulse (Issue #23)
-    /// - 1 Hz `CallTimerTracker` `MM:SS` update for Kodo `(400, 34)`
-    /// - Optional bench RDS simulator (`GREENLIGHT_SIM_RDS=1`)
-    pub fn tick(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) -> BacklightState {
-        // 1. Backlight 2-stage ramp & scrim sync
-        let bl = match self.backlight.tick(now_ms) {
-            Ok(st) => st,
-            Err(e) => {
-                gl_warn!("GREENLIGHT_BACKLIGHT_TICK_WARN: {e}");
-                self.backlight.state()
+        if engaged && !self.reverse_borrowed {
+            self.reverse_borrowed = true;
+            let _ = self.modes.set_reverse_engaged(true);
+            if self.modes.carplay_connected() {
+                let req = ModeChangeRequest {
+                    screen: Some(transient_transfer(
+                        ModeTransferType::Borrow,
+                        Entity::Accessory,
+                    )),
+                    ..Default::default()
+                };
+                self.push_continuity(ContinuityCommand::ChangeModes { request: req });
             }
-        };
-        let eff_scrim = if self.modes.is_reverse_active() {
-            0
+            engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now_s);
+        } else if !engaged && self.reverse_borrowed {
+            self.reverse_borrowed = false;
+            let _ = self.modes.set_reverse_engaged(false);
+            if self.modes.carplay_connected() {
+                let req = ModeChangeRequest {
+                    screen: Some(transient_transfer(
+                        ModeTransferType::Unborrow,
+                        Entity::Accessory,
+                    )),
+                    ..Default::default()
+                };
+                self.push_continuity(ContinuityCommand::ChangeModes { request: req });
+                self.push_continuity(ContinuityCommand::RequestKeyframe);
+                self.push_directive(DaemonDirective::SendLegacyKeyframe);
+            }
+            engine.handle_input(KodoInput::ReverseChanged { engaged: false }, now_s);
+        }
+        let _ = now_ms;
+    }
+
+    pub fn on_video_stream_live(
+        &mut self,
+        video_live: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) -> bool {
+        if self.suppress_stale_video_until_session {
+            if video_live {
+                return false;
+            }
+            self.prev_video_live = false;
+            self.video_drop_since_ms = None;
+            if !self.continuity_hid_peer {
+                self.suppress_stale_video_until_session = false;
+            }
+            return false;
+        }
+        if video_live {
+            self.video_drop_since_ms = None;
+        }
+        if video_live == self.prev_video_live {
+            return false;
+        }
+        self.prev_video_live = video_live;
+        let was_connected = self.modes.carplay_connected();
+        if !self.continuity_session_active {
+            if video_live {
+                self.on_carplay_connected(true, now_ms, engine, now_s);
+            } else if was_connected {
+                self.video_drop_since_ms = Some(now_ms);
+            }
+        }
+        video_live && !was_connected && engine.frame().screen == Screen::CarPlay
+    }
+
+    pub fn on_disconnect_carplay_session(
+        &mut self,
+        bt_mac: Option<String>,
+        clear_bt_last: bool,
+        force_local_teardown: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        self.push_continuity(ContinuityCommand::DisconnectSession {
+            clear_bt_last,
+            bt_mac,
+        });
+        if force_local_teardown {
+            self.suppress_stale_video_until_session = true;
+            self.continuity_session_active = false;
+            self.prev_video_live = false;
+            self.video_drop_since_ms = None;
+            self.on_carplay_connected(false, now_ms, engine, now_s);
+        }
+    }
+
+    pub fn on_carplay_connected(
+        &mut self,
+        connected: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        let was = self.modes.carplay_connected();
+        let effects = if connected {
+            self.modes.on_carplay_connected()
         } else {
-            bl.scrim_alpha
+            self.modes.on_carplay_disconnected()
         };
-        if eff_scrim != self.last_kodo_scrim_u8 {
-            self.last_kodo_scrim_u8 = eff_scrim;
-            engine.handle_input(KodoInput::SetNightScrim(eff_scrim as f32 / 255.0), now_s);
+        self.apply_mode_effects(&effects, now_ms, engine, now_s);
+        engine.handle_input(KodoInput::CarPlayConnected(connected), now_s);
+        if connected && !was {
+            let night_cmd = self.night_sync.on_carplay_connected();
+            self.push_continuity(night_cmd);
+            if let Some(ref icons) = self.oem_icons {
+                self.push_continuity(icons.to_set_oem_icons_command());
+            }
+            if !self.reverse_borrowed {
+                self.carplay_focus_grace_until_ms = now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
+                engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
+                self.push_continuity(ContinuityCommand::RequestKeyframe);
+                self.push_directive(DaemonDirective::SendLegacyKeyframe);
+                self.push_directive(DaemonDirective::StopNativeUsbAudio);
+            }
+        } else if !connected && was {
+            self.night_sync.on_carplay_disconnected();
+            self.call_active = false;
+            self.speech_active = false;
+            self.alt_audio_active = false;
+            self.location_streaming = false;
+            self.call_timer.clear();
+            engine.handle_input(KodoInput::CallTimerSync(None), now_s);
+            self.push_hal(HalCommand::SetAudioFocus {
+                stream: MzdAudioStream::Call,
+                active: false,
+            });
+            self.push_hal(HalCommand::SetAudioFocus {
+                stream: MzdAudioStream::Voice,
+                active: false,
+            });
+            self.push_hal(HalCommand::SetAudioFocus {
+                stream: MzdAudioStream::Nav,
+                active: false,
+            });
+            self.push_hal(HalCommand::ClearHud {
+                source: HudGuidanceSource::Carplay,
+            });
+        }
+    }
+
+    pub fn on_continuity_event(
+        &mut self,
+        ev: ContinuityEvent,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        match ev {
+            ContinuityEvent::Hello { .. } => {
+                self.continuity_hid_peer = true;
+                self.push_continuity(ContinuityCommand::SetNightMode {
+                    enabled: self.night_sync.effective_night_mode(),
+                });
+                if let Some(ref icons) = self.oem_icons {
+                    self.push_continuity(icons.to_set_oem_icons_command());
+                }
+            }
+            ContinuityEvent::SessionState {
+                connected,
+                device_name,
+                ..
+            } => {
+                self.continuity_hid_peer = true;
+                self.continuity_session_active = connected;
+                if connected {
+                    self.suppress_stale_video_until_session = false;
+                }
+                if let Some(name) = device_name {
+                    engine.handle_input(
+                        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc(&name)),
+                        now_s,
+                    );
+                }
+                self.on_carplay_connected(connected, now_ms, engine, now_s);
+            }
+            ContinuityEvent::ModesChanged { snapshot } => {
+                let in_grace = now_ms < self.carplay_focus_grace_until_ms;
+                let speech_now = snapshot.speech.is_some();
+                if speech_now != self.speech_active {
+                    self.speech_active = speech_now;
+                    self.push_hal(HalCommand::SetAudioFocus {
+                        stream: MzdAudioStream::Voice,
+                        active: speech_now,
+                    });
+                }
+                if !self.reverse_borrowed {
+                    if snapshot.screen_owner == Entity::Controller {
+                        engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
+                        self.push_directive(DaemonDirective::SendLegacyKeyframe);
+                    } else if !in_grace && engine.frame().screen == Screen::CarPlay {
+                        engine.handle_input(KodoInput::GoScreen(Screen::Home), now_s);
+                    }
+                }
+                let _ = self.modes.set_turn_by_turn(snapshot.turn_by_turn);
+                let _ = self.modes.set_phone_call(snapshot.phone_call);
+                let _ = self.modes.set_speech(snapshot.speech);
+            }
+            ContinuityEvent::CallState { call } => {
+                let active = matches!(
+                    call.status,
+                    CallStatus::Active
+                        | CallStatus::Dialing
+                        | CallStatus::Incoming
+                        | CallStatus::Holding
+                );
+                if active != self.call_active {
+                    self.call_active = active;
+                    self.push_hal(HalCommand::SetAudioFocus {
+                        stream: MzdAudioStream::Call,
+                        active,
+                    });
+                    if active {
+                        self.push_directive(DaemonDirective::PauseNativeUsbAudio);
+                    } else {
+                        self.push_directive(DaemonDirective::ResumeNativeUsbAudio);
+                    }
+                }
+                self.call_timer.update(&call, now_ms);
+                engine.handle_input(
+                    KodoInput::CallTimerSync(self.call_timer.elapsed_secs(now_ms)),
+                    now_s,
+                );
+            }
+            ContinuityEvent::AltAudioState { active } => {
+                if active != self.alt_audio_active {
+                    self.alt_audio_active = active;
+                    self.push_hal(HalCommand::SetAudioFocus {
+                        stream: MzdAudioStream::Nav,
+                        active,
+                    });
+                }
+            }
+            ContinuityEvent::RouteGuidance { guidance } => {
+                self.handle_route_guidance(&guidance);
+            }
+            ContinuityEvent::OemIconRequested { .. } => {
+                if let Some(ref icons) = self.oem_icons {
+                    self.push_continuity(icons.to_set_oem_icons_command());
+                }
+            }
+            ContinuityEvent::LocationControl { active, mask } => {
+                self.location_streaming = active;
+                self.location_mask = mask;
+            }
+            ContinuityEvent::NightModeAck { .. }
+            | ContinuityEvent::HidSetInputMode { .. }
+            | ContinuityEvent::DisableBluetooth { .. } => {}
+        }
+    }
+
+    fn handle_route_guidance(&mut self, g: &CarPlayRouteGuidance) {
+        if g.route_state != CarPlayRouteState::Active {
+            self.push_hal(HalCommand::ClearHud {
+                source: HudGuidanceSource::Carplay,
+            });
+            return;
+        }
+        let maneuver = format!("{:?}", g.maneuver);
+        let road = g.road_name.clone().filter(|r| !r.is_empty());
+        self.push_hal(HalCommand::SetHudNav {
+            source: HudGuidanceSource::Carplay,
+            maneuver,
+            distance_m: g.distance_to_maneuver_m.unwrap_or(0),
+            road,
+            speed_limit_kph: None,
+        });
+    }
+
+    pub fn sync_local_screen_owner(
+        &mut self,
+        screen: Screen,
+        now_ms: u64,
+        _engine: &mut KodoEngine,
+        _now_s: f64,
+    ) {
+        if !self.modes.carplay_connected() {
+            return;
+        }
+        let mut req = ModeChangeRequest::default();
+        if screen == Screen::CarPlay {
+            self.carplay_focus_grace_until_ms = now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
+            req.screen = Some(take_anytime(Entity::Controller));
+            self.push_continuity(ContinuityCommand::ChangeModes { request: req });
+            self.push_continuity(ContinuityCommand::RequestKeyframe);
+            self.push_directive(DaemonDirective::SendLegacyKeyframe);
+        } else if screen != Screen::Reverse {
+            req.screen = Some(take_anytime(Entity::Accessory));
+            self.push_continuity(ContinuityCommand::ChangeModes { request: req });
+        }
+    }
+
+    pub fn focus_carplay(
+        &mut self,
+        deep_link_maps: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        if !self.modes.carplay_connected() {
+            engine.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), now_s);
+            return;
+        }
+        self.carplay_focus_grace_until_ms = now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
+        let req = ModeChangeRequest {
+            screen: Some(take_anytime(Entity::Controller)),
+            ..Default::default()
+        };
+        self.push_continuity(ContinuityCommand::ChangeModes { request: req });
+        let url = if deep_link_maps {
+            CarPlayUiUrl::Maps.as_url_str().to_string()
+        } else {
+            String::new()
+        };
+        self.push_continuity(ContinuityCommand::RequestUi { url });
+        self.push_continuity(ContinuityCommand::RequestKeyframe);
+        self.push_directive(DaemonDirective::SendLegacyKeyframe);
+        self.push_directive(DaemonDirective::StopNativeUsbAudio);
+        engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
+    }
+
+    pub fn return_from_carplay(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
+        engine.handle_input(KodoInput::GoScreen(Screen::Home), now_s);
+        self.sync_local_screen_owner(Screen::Home, now_ms, engine, now_s);
+    }
+
+    pub fn on_native_nav_cancelled(&mut self, clear_hud: bool) {
+        if clear_hud {
+            self.push_hal(HalCommand::ClearHud {
+                source: HudGuidanceSource::NativeMaps,
+            });
+        }
+    }
+
+    pub fn handle_button(
+        &mut self,
+        key: CarKey,
+        pressed: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        if pressed {
+            if let Some((prev_k, prev_ms)) = self.last_button_press
+                && prev_k == key
+                && now_ms.saturating_sub(prev_ms) < BUTTON_DEBOUNCE_MS
+            {
+                return;
+            }
+            self.last_button_press = Some((key, now_ms));
         }
 
-        // 2. Audio sticky-latch expiry
-        if let Err(e) = self.audio.tick(now_ms) {
-            gl_warn!("GREENLIGHT_AUDIO_TICK_WARN: {e}");
+        if !pressed {
+            if let Some(hk) = car_key_to_hard_key(key) {
+                self.push_directive(DaemonDirective::ForwardKeyReleaseToKodo(hk));
+            }
+            let act = self.buttons.handle_button(key, false, now_ms, &self.modes);
+            self.apply_route_action(act, now_ms, engine, now_s);
+            return;
         }
 
-        // 3. ButtonRouter 600 ms Home long-press
-        let route = self.buttons.tick(now_ms, &self.modes);
-        if route != RouteAction::None {
-            self.execute_route_action(route, now_ms, engine, now_s);
+        let act = self.buttons.handle_button(key, true, now_ms, &self.modes);
+        if matches!(act, RouteAction::None) {
+            if let Some(hk) = car_key_to_hard_key(key) {
+                self.push_directive(DaemonDirective::ForwardToKodo(hk));
+            }
+        } else {
+            self.apply_route_action(act, now_ms, engine, now_s);
         }
+    }
 
-        // 4. Non-blocking 100 ms CarPlay HID AC Home release pulse (Issue #23)
-        if let Some(deadline) = self.ac_home_release_at_ms
-            && now_ms >= deadline
+    fn apply_route_action(
+        &mut self,
+        act: RouteAction,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        match act {
+            RouteAction::EnterNative(dest) => {
+                let target = match dest {
+                    NativeDestination::Home => Screen::Home,
+                    NativeDestination::Entertainment | NativeDestination::Favorites => Screen::Fm,
+                    NativeDestination::Navigation => Screen::Maps,
+                    NativeDestination::Settings => Screen::Settings,
+                };
+                engine.handle_input(KodoInput::GoScreen(target), now_s);
+                self.sync_local_screen_owner(target, now_ms, engine, now_s);
+            }
+            RouteAction::EnterCarPlay { request_ui } => {
+                self.focus_carplay(
+                    matches!(request_ui, Some(CarPlayUiUrl::Maps)),
+                    now_ms,
+                    engine,
+                    now_s,
+                );
+            }
+            RouteAction::CarPlayRequestUi(url) => {
+                self.push_continuity(ContinuityCommand::RequestUi {
+                    url: url.as_url_str().to_string(),
+                });
+            }
+            RouteAction::CarPlayHid(hid) => match hid {
+                CarPlayHidAction::AcHomePulse => {
+                    self.push_directive(DaemonDirective::CarPlayHidHome { pressed: true });
+                    self.ac_home_release_at_ms = Some(now_ms.saturating_add(AC_HOME_PULSE_MS));
+                }
+                CarPlayHidAction::AcBack { pressed } => {
+                    self.push_directive(DaemonDirective::CarPlayHidBack { pressed });
+                }
+                other => {
+                    self.push_continuity(ContinuityCommand::SendHid { action: other });
+                }
+            },
+            RouteAction::NativeBack => {
+                self.push_directive(DaemonDirective::ForwardToKodo(HardKey::Back));
+            }
+            RouteAction::None | RouteAction::BlockedByReverse => {}
+        }
+    }
+
+    fn apply_mode_effects(
+        &mut self,
+        effects: &[ModeEffect],
+        _now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        for eff in effects {
+            match eff {
+                ModeEffect::FocusCarPlayScreen => {
+                    if !self.reverse_borrowed {
+                        engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
+                        self.push_directive(DaemonDirective::SendLegacyKeyframe);
+                    }
+                }
+                ModeEffect::RequestCarPlayKeyframe => {
+                    self.push_continuity(ContinuityCommand::RequestKeyframe);
+                    self.push_directive(DaemonDirective::SendLegacyKeyframe);
+                }
+                ModeEffect::ShowNativeScreen | ModeEffect::ReturnToNativeHome => {
+                    if !self.reverse_borrowed && engine.frame().screen == Screen::CarPlay {
+                        engine.handle_input(KodoInput::GoScreen(Screen::Home), now_s);
+                    }
+                }
+                ModeEffect::StopNativeAudio => {
+                    self.push_directive(DaemonDirective::StopNativeUsbAudio);
+                }
+                ModeEffect::PauseNativeAudio => {
+                    self.push_directive(DaemonDirective::PauseNativeUsbAudio);
+                }
+                ModeEffect::ResumeNativeAudio => {
+                    self.push_directive(DaemonDirective::ResumeNativeUsbAudio);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 60 Hz non-blocking timer tick (AC Home pulse release, long-press timers, call timer, bench GNSS).
+    pub fn tick(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
+        if let Some(rel_at) = self.ac_home_release_at_ms
+            && now_ms >= rel_at
         {
             self.ac_home_release_at_ms = None;
             self.push_directive(DaemonDirective::CarPlayHidHome { pressed: false });
         }
 
-        // 5. Issue #22: Debounced legacy video-stream disconnect grace timer (750 ms)
-        if let Some(dropped_at) = self.video_drop_since_ms {
-            if self.continuity_session_active || self.prev_video_live {
-                self.video_drop_since_ms = None;
-            } else if now_ms.saturating_sub(dropped_at) >= VIDEO_DISCONNECT_GRACE_MS {
-                self.video_drop_since_ms = None;
+        if let Some(drop_since) = self.video_drop_since_ms
+            && now_ms.saturating_sub(drop_since) >= VIDEO_DISCONNECT_GRACE_MS
+        {
+            self.video_drop_since_ms = None;
+            if !self.continuity_session_active && !self.prev_video_live {
                 self.on_carplay_connected(false, now_ms, engine, now_s);
             }
         }
 
-        // 6. Monotonic CarPlay active call MM:SS update for Kodo (400, 34)
-        let call_secs = self.call_timer.elapsed_secs(now_ms);
-        if call_secs != self.last_call_secs_pushed {
-            self.last_call_secs_pushed = call_secs;
-            engine.handle_input(KodoInput::CallTimerSync(call_secs), now_s);
+        let timed = self.buttons.tick(now_ms, &self.modes);
+        if !matches!(timed, RouteAction::None) {
+            self.apply_route_action(timed, now_ms, engine, now_s);
         }
 
-        // 7. Optional bench RDS simulator (opt-in via GREENLIGHT_SIM_RDS=1)
-        if let Some(sim) = self.bench_rds_sim.as_ref()
-            && (self.last_sim_rds_ms == 0 || now_ms.saturating_sub(self.last_sim_rds_ms) >= 5_000)
-        {
-            self.last_sim_rds_ms = now_ms;
-            let bytes = sim.generate_jcitds_bytes(self.tuner.freq_khz(), now_ms);
-            if !bytes.is_empty() {
-                self.on_rs485_rds_bytes(&bytes, engine);
-            }
+        if self.call_active {
+            engine.handle_input(
+                KodoInput::CallTimerSync(self.call_timer.elapsed_secs(now_ms)),
+                now_s,
+            );
         }
 
-        // 8. Late-mount hydration when GL_DATA (p4) finishes enumerating after T=0 daemon start (#27)
-        let late_hydrated = self
-            .persist
-            .as_ref()
-            .and_then(|p| p.take_late_hydrated_settings());
-        if let Some(hydrated) = late_hydrated {
-            self.hydrate_from_settings(&hydrated, now_ms, engine, now_s);
-        }
-
-        // 9. Optional indoor bench GNSS pass-through (strictly opt-in via GREENLIGHT_BENCH_GPS=1;
-        //    always None in-car so real driving Navigation never teleports to Madison, WI!).
-        if self.location_active
-            && let Some(feed) = self.bench_gps_feed.as_mut()
+        if self.location_streaming
+            && let Some(ref mut feed) = self.bench_loc_feed
             && let Some(fix) = feed.tick(now_ms)
         {
             let nmea_sentences = encode_nmea_bundle(&fix, self.location_mask);
-            if !nmea_sentences.is_empty() {
-                self.push_continuity(ContinuityCommand::SendLocation {
-                    fix,
-                    nmea_sentences,
-                });
-            }
-        }
-
-        bl
-    }
-
-    /// Returns `true` while CarPlay currently owns `turnByTurn` (#2 / #24 mutual exclusion).
-    pub fn is_carplay_tbt_active(&self) -> bool {
-        self.modes.carplay_connected()
-            && self.modes.turn_by_turn_owner() == Some(Entity::Controller)
-    }
-
-    /// Forward native `greenlight-maps` `GuidanceUpdate` into HAL HUD outbox, `ModeArbitrator`
-    /// `turnByTurn` ownership (`docs/carplay-continuity.md §2`), and `#1` Wake-for-Nav!
-    pub fn on_native_nav_guidance(
-        &mut self,
-        update: &greenlight_maps::GuidanceUpdate,
-        now_ms: u64,
-    ) {
-        let native_active = matches!(
-            update.state,
-            greenlight_maps::GuidanceState::Navigating | greenlight_maps::GuidanceState::OffRoute
-        );
-        if native_active && self.modes.turn_by_turn_owner() != Some(Entity::Controller) {
-            let effects = self.modes.set_turn_by_turn(Some(Entity::Accessory));
-            self.forward_mode_changes(effects);
-        } else if !native_active && self.modes.turn_by_turn_owner() == Some(Entity::Accessory) {
-            let effects = self.modes.set_turn_by_turn(None);
-            self.forward_mode_changes(effects);
-        }
-        if let Some(cmd) = update.hud_command.clone() {
-            self.push_hal(cmd);
-        }
-        if update.wake_trigger.is_some()
-            && self.backlight.config().wake_for_nav
-            && !self.modes.is_reverse_active()
-        {
-            let _ = self
-                .backlight
-                .trigger_wake(WakeTrigger::NavigationManeuver, now_ms);
+            self.push_continuity(ContinuityCommand::SendLocation {
+                fix,
+                nmea_sentences,
+            });
         }
     }
+}
 
-    /// Release `ModeArbitrator` Accessory `turnByTurn` ownership and forward any `HudCommand::ClearHud`
-    /// when a native offline route or map pack is cancelled/cleared (`#24` P1-3).
-    pub fn on_native_nav_cancelled(&mut self, hud_clear: Option<CarCommand>) {
-        if self.modes.turn_by_turn_owner() == Some(Entity::Accessory) {
-            let effects = self.modes.set_turn_by_turn(None);
-            self.forward_mode_changes(effects);
-        }
-        if let Some(cmd) = hud_clear {
-            self.push_hal(cmd);
-        }
-    }
-
-    pub(super) fn sync_audio_to_kodo(
-        &self,
-        now_ms: u64,
-        show_overlay: bool,
-        engine: &mut KodoEngine,
-        now_s: f64,
-    ) {
-        let st = self.audio.state(now_ms);
-        let kodo_active = hal_stream_to_kodo(st.active_stream);
-        engine.handle_input(KodoInput::ActiveAudioStreamChanged(kodo_active), now_s);
-
-        let kodo_latched = hal_stream_to_kodo(st.latched_stream);
-        let raw_level = self.audio.stream_volume(st.latched_stream);
-        let kodo_level = mazda_vol_to_kodo(raw_level, st.latched_stream.is_prompt_or_call());
-        let reported_muted = st.latched_stream.allows_user_mute() && st.music_muted;
-        engine.handle_input(
-            KodoInput::AudioVolumeSync {
-                stream: kodo_latched,
-                level: kodo_level,
-                muted: reported_muted,
-                show_overlay,
-            },
-            now_s,
-        );
-    }
-
-    /// Expose `DisplayCommand::SetBrightness` helper for legacy/telemetry sync.
-    pub fn current_hal_brightness_cmd(&self) -> CarCommand {
-        CarCommand::Display(DisplayCommand::SetBrightness {
-            level: self.backlight.state().hardware_level,
-        })
+pub const fn car_key_to_hard_key(key: CarKey) -> Option<HardKey> {
+    match key {
+        CarKey::Home => Some(HardKey::Home),
+        CarKey::Back => Some(HardKey::Back),
+        CarKey::Nav => Some(HardKey::Nav),
+        CarKey::Music => Some(HardKey::Music),
+        CarKey::CommanderPush => Some(HardKey::CommanderPush),
+        CarKey::CommanderUp => Some(HardKey::Up),
+        CarKey::CommanderDown => Some(HardKey::Down),
+        CarKey::CommanderLeft => Some(HardKey::Left),
+        CarKey::CommanderRight => Some(HardKey::Right),
+        CarKey::SwcMute => Some(HardKey::Mute),
+        _ => None,
     }
 }

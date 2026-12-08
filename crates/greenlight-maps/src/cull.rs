@@ -298,7 +298,8 @@ pub fn enumerate_visible_tiles(
     let ay = h * f64::from(cam.vehicle_anchor_y_frac);
     let max_dx = ax.max(w - ax);
     let max_dy = ay.max(h - ay);
-    let radius_tiles = max_dx.hypot(max_dy) / px_per_tile_at_tz + 0.05;
+    // Avoid `f64::hypot` (links `hypot@GLIBC_2.35` on ARMv7); viewport dimensions are bounded.
+    let radius_tiles = (max_dx * max_dx + max_dy * max_dy).sqrt() / px_per_tile_at_tz + 0.05;
 
     let dim = TileId::grid_dim(tz);
     let max_idx_u32 = dim - 1;

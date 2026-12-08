@@ -723,7 +723,7 @@ impl DrmEglSurface {
         let libs = load_platform_libs()?;
         let dlopen_ms = t_all.elapsed().as_secs_f64() * 1000.0;
         let t0 = Instant::now();
-        let mut last_err = String::from("no /dev/dri/card0..card7 KMS node found");
+        let mut last_err = String::from("no KMS DRM display card found (card indices 0..=7)");
 
         loop {
             let mut probes = Vec::with_capacity(MAX_DRM_CARD_SCAN);
@@ -795,7 +795,7 @@ impl DrmEglSurface {
 
             if t0.elapsed() >= KMS_DISCOVERY_TIMEOUT {
                 return Err(format!(
-                    "no KMS DRM card with connected display found in /dev/dri/card0..card{} after {} ms (last: {last_err})",
+                    "no KMS DRM card with connected display found across card indices 0..={} after {} ms (last: {last_err})",
                     MAX_DRM_CARD_SCAN - 1,
                     t0.elapsed().as_millis()
                 ));

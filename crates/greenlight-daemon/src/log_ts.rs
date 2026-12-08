@@ -7,9 +7,7 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use std::collections::HashSet;
-
-/// Periodic summary cadence for healthy `UI_FPS` and `VIP_ALIVE` heartbeats (30 s).
+/// Periodic summary cadence for healthy `UI_FPS` heartbeats (30 s).
 pub const HEALTHY_SUMMARY_INTERVAL_MS: u64 = 30_000;
 /// Fast anomaly check cadence for `UI_FPS` drops (`< 58.0 fps` or `missed_vsync > 0`) (5 s).
 pub const UI_FPS_CHECK_INTERVAL_MS: u64 = 5_000;
@@ -65,51 +63,6 @@ macro_rules! gl_warn {
         let __ms = $crate::log_ts::mono_now_ms();
         eprintln!("[{}.{:03}] {}", __ms / 1_000, __ms % 1_000, format_args!($($arg)*));
     }};
-}
-
-/// Filter deciding whether a raw `VIP_RX` frame prints to stdout (`/tmp/greenlightd.log`).
-///
-/// - When `raw_enabled` (`GREENLIGHT_LOG_VIP_RAW=1`) is true, logs every throttled non-CAN frame.
-/// - Otherwise (production default), suppresses routine raw `VIP_RX` flood while ALWAYS logging
-///   the **first occurrence** of any unknown / unmapped `msg_id` so new vehicle frames are never
-///   silently lost in the field.
-#[derive(Debug, Default)]
-pub struct VipRxStdoutFilter {
-    raw_enabled: bool,
-    seen_unknown_ids: HashSet<u16>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VipRxLogDecision {
-    Suppress,
-    LogRaw,
-    LogFirstUnknown,
-}
-
-impl VipRxStdoutFilter {
-    pub fn from_env() -> Self {
-        let raw_enabled = std::env::var("GREENLIGHT_LOG_VIP_RAW")
-            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-            .unwrap_or(false);
-        Self::new(raw_enabled)
-    }
-
-    pub fn new(raw_enabled: bool) -> Self {
-        Self {
-            raw_enabled,
-            seen_unknown_ids: HashSet::new(),
-        }
-    }
-
-    pub fn decide(&mut self, msg_id: u16, unmapped: bool) -> VipRxLogDecision {
-        if self.raw_enabled {
-            return VipRxLogDecision::LogRaw;
-        }
-        if unmapped && self.seen_unknown_ids.insert(msg_id) {
-            return VipRxLogDecision::LogFirstUnknown;
-        }
-        VipRxLogDecision::Suppress
-    }
 }
 
 /// Decision returned by [`UiFpsLogTracker::evaluate`] for 3-hour drive `UI_FPS` logging.
@@ -254,22 +207,6 @@ mod tests {
     }
 
     #[test]
-    fn vip_rx_filter_suppresses_raw_by_default_but_logs_first_unknown_once() {
-        let mut f = VipRxStdoutFilter::new(false);
-        assert_eq!(f.decide(0x019b, false), VipRxLogDecision::Suppress);
-        assert_eq!(f.decide(0x0041, false), VipRxLogDecision::Suppress);
-        // First occurrence of an unknown/unmapped msg_id logs once, then suppresses repeats
-        assert_eq!(f.decide(0x02ab, true), VipRxLogDecision::LogFirstUnknown);
-        assert_eq!(f.decide(0x02ab, true), VipRxLogDecision::Suppress);
-        assert_eq!(f.decide(0x02ac, true), VipRxLogDecision::LogFirstUnknown);
-
-        // Opt-in raw env mode logs everything
-        let mut raw = VipRxStdoutFilter::new(true);
-        assert_eq!(raw.decide(0x019b, false), VipRxLogDecision::LogRaw);
-        assert_eq!(raw.decide(0x02ab, true), VipRxLogDecision::LogRaw);
-    }
-
-    #[test]
     fn ui_fps_tracker_logs_every_30s_when_healthy_and_immediately_on_anomaly() {
         let mut t = UiFpsLogTracker::new(0);
         // Initial boot confirmation emits once at 5 s so fast boot checks see locked 60.0 fps
@@ -299,7 +236,9 @@ mod tests {
         for _ in 0..60 {
             t.record_frame(1_200, false);
         }
-        let rep = t.evaluate(35_000).expect("30s healthy summary must emit at 35s");
+        let rep = t
+            .evaluate(35_000)
+            .expect("30s healthy summary must emit at 35s");
         assert!(!rep.anomaly);
         assert!((rep.fps - 60.0).abs() < 0.2);
         assert_eq!(rep.avg_gpu_us, 1_200);

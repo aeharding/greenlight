@@ -259,21 +259,18 @@ pub fn parse_proc_mounts(content: &str) -> Vec<MountEntry> {
 /// virtual block storage that must NEVER be touched by USB media indexing.
 pub fn is_forbidden_internal_device(device: &str) -> bool {
     let lower = device.to_ascii_lowercase();
-    const FORBIDDEN_PREFIXES: &[&str] = &[
-        "/dev/mtd",
-        "/dev/mmcblk",
-        "/dev/ubi",
-        "/dev/nand",
-        "/dev/nvme",
-        "/dev/loop",
-        "/dev/dm-",
-        "/dev/mapper/",
-        "/dev/ram",
-        "/dev/zram",
-        "/dev/root",
-        "/dev/disk",
+    let dev_name = lower
+        .strip_prefix("/dev")
+        .and_then(|s| s.strip_prefix('/'))
+        .unwrap_or(&lower);
+    const FORBIDDEN_DEV_PREFIXES: &[&str] = &[
+        "loop", "dm-", "mapper/", "ram", "zram", "root", "disk", "nvme", "nand", "ubi", "mmcblk",
+        "mtd",
     ];
-    if FORBIDDEN_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+    if FORBIDDEN_DEV_PREFIXES
+        .iter()
+        .any(|p| dev_name.starts_with(p))
+    {
         return true;
     }
     lower.contains("mtd")

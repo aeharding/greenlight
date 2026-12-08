@@ -178,19 +178,6 @@ impl ContinuityIpcBridge {
         }
     }
 
-    #[cfg(test)]
-    pub fn has_unix_client(&self) -> bool {
-        self.unix_client.is_some()
-    }
-
-    #[cfg(test)]
-    pub fn pending_tx_bytes(&self) -> usize {
-        self.unix_client
-            .as_ref()
-            .map(|c| c.write_buf.len())
-            .unwrap_or(0)
-    }
-
     /// Accept any new `greenlight-carplay-rx` Unix connection, flush any buffered outbound
     /// bytes, and drain up to `max_events` inbound [`ContinuityEvent`]s without blocking.
     pub fn poll_events(
@@ -219,9 +206,7 @@ impl ContinuityIpcBridge {
             gl_warn!("GREENLIGHT_CONTINUITY_FLUSH_ERR: {e}");
             drop_client = true;
         }
-        if !drop_client
-            && let Some(ref mut client) = self.unix_client
-        {
+        if !drop_client && let Some(ref mut client) = self.unix_client {
             while out.len() < max_events {
                 match client.recv() {
                     Ok(Some(env)) => {

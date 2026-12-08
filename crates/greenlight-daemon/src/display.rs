@@ -244,7 +244,11 @@ impl DrmDisplay {
 
     /// Probe a single `/dev/dri/cardN` node for connected KMS display outputs, preferring LVDS.
     fn probe_kms_node(card_path: &str) -> Option<(File, bool, u32, u32, DrmModeModeInfo)> {
-        let file = OpenOptions::new().read(true).write(true).open(card_path).ok()?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(card_path)
+            .ok()?;
         let fd = file.as_raw_fd();
 
         let mut res = DrmModeCardRes::default();
@@ -304,11 +308,29 @@ impl DrmDisplay {
         Some((file, is_lvds, connector_id, chosen_crtc, chosen_mode))
     }
 
-    /// Scan `/dev/dri/card0..=card7` for the KMS display node (skipping 0-connector render nodes
-    /// and preferring connected LVDS `imx-drm`, retrying up to 1000 ms for async driver probe).
+    /// Resolve optional `$MZD_DRM_DEVICE` (must be a clean `/dev/dri/cardN` char device).
+    fn env_drm_device() -> Option<String> {
+        let dev = std::env::var(mzd_protocol::ENV_DRM_DEVICE).ok()?;
+        let trimmed = dev.trim();
+        if trimmed.starts_with("/dev/dri/card") && !trimmed.contains("..") {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Open `$MZD_DRM_DEVICE` when exported by `mzd-kit`, falling back to a dynamic scan of
+    /// `/dev/dri/card0..=card7` (skipping 0-connector render nodes and preferring connected LVDS
+    /// `imx-drm`, retrying up to 1000 ms for async driver probe).
     pub fn open() -> Option<Self> {
+        let env_dev = Self::env_drm_device();
         let t0 = Instant::now();
         let (card_path, file, connector_id, chosen_crtc, chosen_mode) = loop {
+            if let Some(ref path) = env_dev
+                && let Some((f, _is_lvds, cid, crtc, mode)) = Self::probe_kms_node(path)
+            {
+                break (path.clone(), f, cid, crtc, mode);
+            }
             let mut fallback = None;
             let mut found_lvds = None;
             for idx in 0..8usize {
@@ -453,7 +475,8 @@ impl DrmDisplay {
         };
         if unsafe { libc::poll(&mut pfd, 1, 50) } > 0 && (pfd.revents & libc::POLLIN) != 0 {
             let mut ev_buf = [0u8; 256];
-            let _ = unsafe { libc::read(fd, ev_buf.as_mut_ptr() as *mut libc::c_void, ev_buf.len()) };
+            let _ =
+                unsafe { libc::read(fd, ev_buf.as_mut_ptr() as *mut libc::c_void, ev_buf.len()) };
         }
         self.flip_pending = false;
     }
