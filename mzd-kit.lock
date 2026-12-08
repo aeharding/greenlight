@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Pinned mzd-kit Layer-1 runtime & base image lockfile (compatible with `mzd-pack`)
-# mzd_kit_rev = "8b1a81f17b543d3ae087c531cf753eb2f229fda1e967f1f72c6adc4241837d70"
+# mzd_kit_rev = "99d79b2a87e361536429eb863d16d03a6a9d96766857ca0a21115690718594c0"
 # vendor_mzd_protocol_sha256 = "2c84f6bb04b8c1d78662531e669f8e493c3ae4e07d4ca7da5dceccac49af9837"
 
 schema = 1
 kit_version = "0.2.0"
 profile = "fastboot-emmc-boot1"
 base_bundle = "mzd-kit-base-0.2.0.tar.zst"
-base_sha256 = "e0ae333190601d4e754f59d1ce39a8e68206f85eda36f6983f1fc36798f0838b"
+base_sha256 = "71ad3516cfde73bfd005b65ae5e3745a6cffe10b75717608ece8f41ad5a0f0f0"
