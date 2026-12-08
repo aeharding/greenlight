@@ -1,23 +1,25 @@
 #!/bin/sh
-# Greenlight OS — Opt-In Single-USB Flight-Recorder & Auto-Diagnostic Collector (Drive #2..#7)
+# Greenlight OS — Opt-In Single-USB Flight-Recorder & Auto-Diagnostic Collector (Drive #2..#9)
 #
 # Strictly opt-in & fail-closed:
 #   - Armed ONLY when the boot FAT32 USB partition (GL_BOOT_DEV) contains a regular
 #     non-symlink marker file named `GREENLIGHT_DRIVE_DIAG` at its root (probed ONCE
 #     read-only; exits 0 with ZERO writes on normal Phase 2B / production drives!).
-#   - Serializes ALL brief RW mounts of GL_BOOT_DEV against settle-boot.sh via the
-#     shared atomic lock directory `${GL_CMUBOOT_LOCK_DIR:-/run/greenlight/cmuboot-rw.lock}`.
+#   - Serializes ALL mounts of GL_BOOT_DEV against settle-boot.sh, greenlight-persist,
+#     and greenlightd via the shared kernel flock `${GL_USB_FAT32_LOCK:-/run/greenlight/usb-fat32.lock}`.
 #   - Stages the complete zero-secret snapshot into RAM first so the actual FAT32 RW
-#     window is <100 ms (mount RW -> copy -> sync -> remount RO -> umount -> unlock),
+#     window is <100 ms (mount RW -> copy -> sync -> remount RO -> sync -> umount -> unlock),
 #     safe against sudden in-car ACC-OFF power drops!
-#   - Creates monotonic per-boot folders `greenlight-drive-logs/boot-<NNN>/` (retaining
-#     last 10 boots so restarts NEVER wipe a prior drive) plus updates `latest/`.
+#   - Allocates ONE monotonic per-boot folder `greenlight-drive-logs/boot-<NNN>/` per CMU
+#     boot (persisted outside STAGE_DIR in `${RUN_DIR}/diag-boot-id`, retaining last 10
+#     boots with octal-safe decimal parsing) plus updates `latest/`.
 #   - Runs heavy hardware probes (bluetoothctl, TLV320 i2cdump, media-ctl, amixer, aplay,
 #     clk_summary) ONLY at startup, once on first CarPlay audio active, on Reverse exit,
 #     and on shutdown — NEVER hammering I2C-0 or BT every 10 seconds!
 #   - Appends one lightweight zero-secret JSONL flight-recorder row every 10 s to
 #     `/tmp/telemetry.jsonl` (pure /proc, /sys, iw station dump, clock-guarded SSI1 regs)
-#     and flushes to USB every 30 s + immediately on Reverse edge, crash archive, or shutdown.
+#     and flushes to USB every 120 s idle / 180 s during active CarPlay audio (deferred while
+#     Reverse is active) + immediately on Reverse edge, first audio, crash archive, or shutdown.
 #   - Strictly excludes all secrets (NEVER copies hostapd.conf, wifi-psk, homekit.bin,
 #     or BlueZ LinkKey files).
 #
@@ -58,6 +60,12 @@ while [ "$#" -gt 0 ]; do
             BOOT_DEV="$2"
             shift 2
             ;;
+        --locked-dir-flush)
+            DIR_MODE=1
+            LOCKED_ACTION="dir-flush"
+            USB_DIR="$2"
+            shift 2
+            ;;
         *)
             BOOT_DEV="$1"
             shift
@@ -88,10 +96,42 @@ THERMAL_FILE="${GL_DIAG_THERMAL_FILE:-/sys/class/thermal/thermal_zone0/temp}"
 PCM_STATUS_FILE="${GL_DIAG_PCM_STATUS_FILE:-/proc/asound/card0/pcm0p/sub0/status}"
 LOCK_DIR="${GL_CMUBOOT_LOCK_DIR:-/run/greenlight/cmuboot-rw.lock}"
 USB_FAT32_LOCK="${GL_USB_FAT32_LOCK:-/run/greenlight/usb-fat32.lock}"
-SESSION_FILE="${STAGE_DIR}/.boot-session"
+LOCK_TIMEOUT_S="${GL_DIAG_LOCK_TIMEOUT_S:-8}"
+case "$LOCK_TIMEOUT_S" in
+    ''|*[!0-9]*) LOCK_TIMEOUT_S=8 ;;
+esac
+
+# Persist chosen boot-NNN strictly OUTSIDE STAGE_DIR (stage_ram_snapshot wipes STAGE_DIR!).
+# Real CMU mode persists in tmpfs /run/greenlight/diag-boot-id for the entire CMU boot;
+# offline --dir mode uses GL_DIAG_SESSION_FILE when given or an ephemeral per-process file.
+EPHEMERAL_SESSION_FILE=0
+if [ "$DIR_MODE" -eq 1 ]; then
+    if [ -n "${GL_DIAG_SESSION_FILE:-}" ]; then
+        SESSION_FILE="$GL_DIAG_SESSION_FILE"
+    else
+        SESSION_FILE="${STAGE_DIR}.session.$$"
+        EPHEMERAL_SESSION_FILE=1
+    fi
+else
+    SESSION_FILE="${GL_DIAG_SESSION_FILE:-${RUN_DIR}/diag-boot-id}"
+fi
+
 POLL_INTERVAL_US="${GL_DIAG_POLL_US:-250000}"
 TELEM_TICKS="${GL_DIAG_TELEM_TICKS:-40}"   # 40 * 250ms = 10s
-FLUSH_TICKS="${GL_DIAG_FLUSH_TICKS:-120}"  # 120 * 250ms = 30s
+if [ -n "${GL_DIAG_FLUSH_TICKS:-}" ]; then
+    FLUSH_TICKS="$GL_DIAG_FLUSH_TICKS"
+    ACTIVE_FLUSH_TICKS="${GL_DIAG_ACTIVE_FLUSH_TICKS:-$FLUSH_TICKS}"
+else
+    FLUSH_TICKS=480                                           # 480 * 250ms = 120s (idle)
+    ACTIVE_FLUSH_TICKS="${GL_DIAG_ACTIVE_FLUSH_TICKS:-720}"   # 720 * 250ms = 180s (active audio)
+fi
+case "$TELEM_TICKS" in ''|*[!0-9]*) TELEM_TICKS=40 ;; esac
+case "$FLUSH_TICKS" in ''|*[!0-9]*) FLUSH_TICKS=480 ;; esac
+case "$ACTIVE_FLUSH_TICKS" in ''|*[!0-9]*) ACTIVE_FLUSH_TICKS="$FLUSH_TICKS" ;; esac
+[ "$TELEM_TICKS" -lt 1 ] && TELEM_TICKS=1
+[ "$FLUSH_TICKS" -lt 1 ] && FLUSH_TICKS=1
+[ "$ACTIVE_FLUSH_TICKS" -lt 1 ] && ACTIVE_FLUSH_TICKS=1
+
 MAX_BOOT_DIRS="${GL_DIAG_MAX_BOOTS:-10}"
 ADV_LOG_MAX_BYTES=131072
 LOG_COPY_MAX_BYTES=4194304      # 4 MiB (fits full 3-hour drive without losing minute 30)
@@ -101,18 +141,42 @@ TELEM_LOG_MAX_BYTES=2097152     # 2 MiB (~8000 samples = >22 hours @ 10s cadence
 STOP_REQ=0
 LOCK_HELD=0
 MOUNTED_BY_US=0
+MOUNTED_RW=0
 BOOT_SESSION_DIR=""
+
+is_mountpoint_active() {
+    mp="$1"
+    [ -r /proc/mounts ] || return 1
+    awk -v tgt="$mp" '$2 == tgt { found = 1; exit } END { exit(found ? 0 : 1) }' /proc/mounts 2>/dev/null
+}
 
 cleanup_mount() {
     if [ "$MOUNTED_BY_US" -eq 1 ]; then
-        sync
-        mount -o remount,ro "$MNT_DIR" 2>/dev/null || true
-        umount "$MNT_DIR" 2>/dev/null || true
+        if [ "$MOUNTED_RW" -eq 1 ]; then
+            sync
+            mount -o remount,ro "$MNT_DIR" 2>/dev/null || true
+            sync
+        fi
+        umount_ok=0
+        for _u in 1 2 3; do
+            if umount "$MNT_DIR" 2>/dev/null; then
+                umount_ok=1
+                break
+            fi
+            usleep 50000 2>/dev/null || sleep 1
+        done
+        if [ "$umount_ok" -ne 1 ]; then
+            echo "DRIVE_DIAG_WARN: umount failed for $MNT_DIR after 3 retries" >&2
+        fi
         MOUNTED_BY_US=0
+        MOUNTED_RW=0
     fi
     if [ "$LOCK_HELD" -eq 1 ]; then
         release_cmuboot_rw_lock "$LOCK_DIR"
         LOCK_HELD=0
+    fi
+    if [ -z "$LOCKED_ACTION" ] && [ "$EPHEMERAL_SESSION_FILE" -eq 1 ] && [ -n "$SESSION_FILE" ]; then
+        rm -f "$SESSION_FILE" 2>/dev/null || true
     fi
 }
 
@@ -618,6 +682,9 @@ append_telemetry_sample() {
 }
 
 stage_ram_snapshot() {
+    case "$STAGE_DIR" in
+        ''|'/') return 1 ;;
+    esac
     rm -rf "$STAGE_DIR" 2>/dev/null || true
     mkdir -p "$STAGE_DIR/logs" 2>/dev/null || return 1
 
@@ -683,6 +750,56 @@ stage_ram_snapshot() {
     return 0
 }
 
+# Strip leading zeros purely in POSIX sh so neither BusyBox 1.35.0 awk ("010" + 0 == 8!)
+# nor POSIX $((...)) arithmetic ever misparses 008/009/010/011 as octal.
+strip_leading_zeros() {
+    z_in="$1"
+    while [ "${z_in#0}" != "$z_in" ] && [ "${#z_in}" -gt 1 ]; do
+        z_in="${z_in#0}"
+    done
+    printf '%s\n' "$z_in"
+}
+
+is_valid_boot_session_id() {
+    case "$1" in
+        boot-[0-9]*)
+            s_tail="${1#boot-}"
+            case "$s_tail" in
+                ''|*[!0-9]*) return 1 ;;
+                *) return 0 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+load_boot_session_id() {
+    [ -n "$SESSION_FILE" ] || return 1
+    [ -f "$SESSION_FILE" ] && [ ! -L "$SESSION_FILE" ] && [ -r "$SESSION_FILE" ] || return 1
+    s_cand=$(head -n 1 "$SESSION_FILE" 2>/dev/null | tr -d '\r\n ')
+    if is_valid_boot_session_id "$s_cand"; then
+        BOOT_SESSION_DIR="$s_cand"
+        return 0
+    fi
+    return 1
+}
+
+save_boot_session_id() {
+    [ -n "$SESSION_FILE" ] || return 0
+    is_valid_boot_session_id "$BOOT_SESSION_DIR" || return 1
+    [ ! -L "$SESSION_FILE" ] || return 1
+    s_dir=$(dirname "$SESSION_FILE")
+    mkdir -p "$s_dir" 2>/dev/null || return 1
+    s_tmp="${SESSION_FILE}.tmp.$$"
+    rm -f "$s_tmp" 2>/dev/null || true
+    if printf '%s\n' "$BOOT_SESSION_DIR" > "$s_tmp" 2>/dev/null; then
+        mv -f "$s_tmp" "$SESSION_FILE" 2>/dev/null || rm -f "$s_tmp" 2>/dev/null || true
+    else
+        rm -f "$s_tmp" 2>/dev/null || true
+    fi
+    return 0
+}
+
 list_boot_dirs_sorted() {
     lb_root="$1"
     for bd in "$lb_root"/boot-[0-9]*; do
@@ -692,12 +809,13 @@ list_boot_dirs_sorted() {
         case "$num" in
             ''|*[!0-9]*) continue ;;
         esac
-        printf '%09d %s\n' "$(printf '%s\n' "$num" | awk '{ print $1 + 0 }')" "$bname"
+        num_dec=$(strip_leading_zeros "$num")
+        printf '%09d %s\n' "$num_dec" "$bname"
     done | sort -n | awk '{ print $2 }'
 }
 
-# Allocate monotonic per-boot directory greenlight-drive-logs/boot-<NNN>/ ONCE per process
-# and prune oldest boot-* directories beyond MAX_BOOT_DIRS (default 10).
+# Allocate monotonic per-boot directory greenlight-drive-logs/boot-<NNN>/ ONCE per CMU boot
+# (persisted in SESSION_FILE outside STAGE_DIR) and prune oldest dirs beyond MAX_BOOT_DIRS.
 ensure_boot_session_dir() {
     logs_root="$1"
     mkdir -p "$logs_root" 2>/dev/null || return 1
@@ -711,8 +829,7 @@ ensure_boot_session_dir() {
             case "$num" in
                 ''|*[!0-9]*) continue ;;
             esac
-            # Strip leading zeros safely so POSIX arithmetic never treats 008/009 as invalid octal!
-            num_clean=$(printf '%s\n' "$num" | awk '{ print $1 + 0 }')
+            num_clean=$(strip_leading_zeros "$num")
             if [ "$num_clean" -gt "$max_n" ]; then
                 max_n="$num_clean"
             fi
@@ -738,6 +855,7 @@ ensure_boot_session_dir() {
                 done
             fi
         fi
+        save_boot_session_id || true
     fi
     return 0
 }
@@ -767,26 +885,35 @@ flush_snapshot() {
     stage_ram_snapshot || return 1
 
     if [ "$DIR_MODE" -eq 1 ]; then
-        if ! acquire_cmuboot_rw_lock "$LOCK_DIR" 50; then
-            echo "DRIVE_DIAG_WARN: lock busy ($LOCK_DIR), skipping flush" >&2
-            return 1
+        if [ -n "${GL_USB_FAT32_LOCK:-}" ]; then
+            if ! GL_DIAG_SESSION_FILE="$SESSION_FILE" \
+                run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-dir-flush "$USB_DIR"; then
+                echo "DRIVE_DIAG_WARN: locked dir flush failed or lock busy ($USB_FAT32_LOCK), skipping flush" >&2
+                return 1
+            fi
+        else
+            if ! acquire_cmuboot_rw_lock "$LOCK_DIR" 50; then
+                echo "DRIVE_DIAG_WARN: lock busy ($LOCK_DIR), skipping flush" >&2
+                return 1
+            fi
+            LOCK_HELD=1
+            dir_rc=0
+            GL_DIAG_SESSION_FILE="$SESSION_FILE" sh "$0" --locked-dir-flush "$USB_DIR" || dir_rc=$?
+            release_cmuboot_rw_lock "$LOCK_DIR"
+            LOCK_HELD=0
+            [ "$dir_rc" -eq 0 ] || return "$dir_rc"
         fi
-        LOCK_HELD=1
-        flush_snapshot_to_dir "$USB_DIR"
-        sync
-        release_cmuboot_rw_lock "$LOCK_DIR"
-        LOCK_HELD=0
+        load_boot_session_id || true
         return 0
     fi
 
     [ -n "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] || return 1
-    if ! run_with_usb_fat32_lock "$USB_FAT32_LOCK" 5 sh "$0" --locked-flush "$BOOT_DEV"; then
+    if ! GL_DIAG_SESSION_FILE="$SESSION_FILE" \
+        run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-flush "$BOOT_DEV"; then
         echo "DRIVE_DIAG_WARN: locked flush failed or lock busy ($USB_FAT32_LOCK), skipping flush" >&2
         return 1
     fi
-    if [ -f "$SESSION_FILE" ] && [ ! -L "$SESSION_FILE" ]; then
-        BOOT_SESSION_DIR=$(head -n 1 "$SESSION_FILE" 2>/dev/null | tr -d '\r\n ')
-    fi
+    load_boot_session_id || true
     return 0
 }
 
@@ -794,9 +921,14 @@ flush_snapshot() {
 if [ "$LOCKED_ACTION" = "probe" ]; then
     [ -n "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] || exit 1
     mkdir -p "$MNT_DIR" 2>/dev/null || true
+    if is_mountpoint_active "$MNT_DIR"; then
+        mount -o remount,ro "$MNT_DIR" 2>/dev/null || true
+        umount "$MNT_DIR" 2>/dev/null || exit 1
+    fi
     marker_ok=0
     if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
         MOUNTED_BY_US=1
+        MOUNTED_RW=0
         if [ -f "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ] && [ ! -L "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
             marker_ok=1
         fi
@@ -808,23 +940,39 @@ if [ "$LOCKED_ACTION" = "probe" ]; then
     exit 1
 elif [ "$LOCKED_ACTION" = "flush" ]; then
     [ -n "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] || exit 1
-    if [ -f "$SESSION_FILE" ] && [ ! -L "$SESSION_FILE" ]; then
-        BOOT_SESSION_DIR=$(head -n 1 "$SESSION_FILE" 2>/dev/null | tr -d '\r\n ')
-    fi
+    load_boot_session_id || true
     mkdir -p "$MNT_DIR" 2>/dev/null || true
+    if is_mountpoint_active "$MNT_DIR"; then
+        mount -o remount,ro "$MNT_DIR" 2>/dev/null || true
+        umount "$MNT_DIR" 2>/dev/null || exit 1
+    fi
+    flush_rc=1
     if mount -t vfat -o rw,noatime,sync,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
         MOUNTED_BY_US=1
+        MOUNTED_RW=1
         # Re-verify regular marker before writing (fail-closed if drive swapped!)
         if [ -f "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ] && [ ! -L "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
-            flush_snapshot_to_dir "$MNT_DIR"
-            if [ -n "$BOOT_SESSION_DIR" ]; then
-                printf '%s\n' "$BOOT_SESSION_DIR" > "$SESSION_FILE" 2>/dev/null || true
+            if flush_snapshot_to_dir "$MNT_DIR"; then
+                save_boot_session_id || true
+                flush_rc=0
             fi
         fi
         cleanup_mount
-        exit 0
+        exit "$flush_rc"
     fi
     cleanup_mount
+    exit 1
+elif [ "$LOCKED_ACTION" = "dir-flush" ]; then
+    [ -n "$USB_DIR" ] && [ -d "$USB_DIR" ] || exit 1
+    load_boot_session_id || true
+    if [ ! -f "$USB_DIR/GREENLIGHT_DRIVE_DIAG" ] || [ -L "$USB_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
+        exit 1
+    fi
+    if flush_snapshot_to_dir "$USB_DIR"; then
+        save_boot_session_id || true
+        sync
+        exit 0
+    fi
     exit 1
 fi
 
@@ -839,13 +987,13 @@ else
         echo "DRIVE_DIAG_SKIPPED: no boot block device"
         exit 0
     fi
-    if ! run_with_usb_fat32_lock "$USB_FAT32_LOCK" 5 sh "$0" --locked-probe "$BOOT_DEV"; then
+    if ! run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-probe "$BOOT_DEV"; then
         echo "DRIVE_DIAG_SKIPPED: marker GREENLIGHT_DRIVE_DIAG absent or lock busy on $BOOT_DEV"
         exit 0
     fi
 fi
 
-echo "DRIVE_DIAG_ARMED: target=${USB_DIR:-$BOOT_DEV} poll_us=$POLL_INTERVAL_US telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS max_boots=$MAX_BOOT_DIRS"
+echo "DRIVE_DIAG_ARMED: target=${USB_DIR:-$BOOT_DEV} poll_us=$POLL_INTERVAL_US telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS active_flush_ticks=$ACTIVE_FLUSH_TICKS max_boots=$MAX_BOOT_DIRS"
 
 # 2. Startup ADV7180 + heavy hardware snapshot + initial telemetry row + initial USB flush
 prev_rev=$(read_reverse_state)
@@ -861,11 +1009,14 @@ if [ "$RUN_ONCE" = "1" ]; then
     exit 0
 fi
 
-# 3. Continuous 250ms Reverse-edge + crash + first-audio watcher, 10s telemetry, 30s USB flush
+# 3. Continuous 250ms Reverse-edge + crash + first-audio watcher, 10s RAM telemetry,
+#    120s idle / 180s active-audio USB flush (periodic flushes deferred while Reverse active).
 telem_ticks=0
 flush_ticks=0
 while [ "$STOP_REQ" -eq 0 ]; do
     usleep "$POLL_INTERVAL_US" 2>/dev/null || sleep 1
+    force_flush=0
+
     cur_rev=$(read_reverse_state)
     if [ "$cur_rev" != "$prev_rev" ]; then
         if [ "$cur_rev" = "1" ]; then
@@ -877,30 +1028,31 @@ while [ "$STOP_REQ" -eq 0 ]; do
             capture_heavy_snapshot "reverse_exit"
         fi
         prev_rev="$cur_rev"
-        append_telemetry_sample
-        flush_snapshot || true
-        telem_ticks=0
-        flush_ticks=0
-        continue
+        force_flush=1
     fi
 
     # Capture heavy hardware state ONCE when CarPlay/ALSA audio first transitions to RUNNING
-    if [ "$audio_heavy_done" -eq 0 ] && is_pcm_audio_running; then
-        audio_heavy_done=1
-        capture_heavy_snapshot "first_audio_active"
-        append_telemetry_sample
-        flush_snapshot || true
-        telem_ticks=0
-        flush_ticks=0
-        continue
+    audio_running=0
+    if is_pcm_audio_running; then
+        audio_running=1
+        if [ "$audio_heavy_done" -eq 0 ]; then
+            audio_heavy_done=1
+            capture_heavy_snapshot "first_audio_active"
+            force_flush=1
+        fi
     fi
 
     # Immediate USB flush if any new supervise.sh crash archive appeared in LOG_SRC_DIR
     cur_crash_cnt=$(count_crash_files)
     if [ "$cur_crash_cnt" -gt "$last_crash_cnt" ]; then
         last_crash_cnt="$cur_crash_cnt"
+        force_flush=1
+    fi
+
+    if [ "$force_flush" -eq 1 ]; then
         append_telemetry_sample
         flush_snapshot || true
+        telem_ticks=0
         flush_ticks=0
         continue
     fi
@@ -911,7 +1063,12 @@ while [ "$STOP_REQ" -eq 0 ]; do
         append_telemetry_sample
         telem_ticks=0
     fi
-    if [ "$flush_ticks" -ge "$FLUSH_TICKS" ]; then
+
+    eff_flush_ticks="$FLUSH_TICKS"
+    if [ "$audio_running" -eq 1 ] && [ "$ACTIVE_FLUSH_TICKS" -gt "$eff_flush_ticks" ]; then
+        eff_flush_ticks="$ACTIVE_FLUSH_TICKS"
+    fi
+    if [ "$cur_rev" -eq 0 ] && [ "$flush_ticks" -ge "$eff_flush_ticks" ]; then
         flush_snapshot || true
         flush_ticks=0
     fi
