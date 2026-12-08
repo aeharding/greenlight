@@ -946,13 +946,13 @@ pub fn settings_cat_index_at_x(x: f32, count: usize) -> Option<usize> {
 
 /// Maps an FM frequency in MHz (`87.5..=108.5`) to its X coordinate along the 800px silk wave.
 pub fn freq_to_x(freq: f32) -> f32 {
-    let pct = ((freq - 87.5) / (108.5 - 87.5)).clamp(0.02, 0.98);
-    36.0 + pct * 728.0
+    let pct = ((freq - crate::layout::FM_FREQ_MIN) / crate::layout::FM_FREQ_SPAN).clamp(0.02, 0.98);
+    crate::layout::AUDIO_WAVE_X0 + pct * crate::layout::AUDIO_WAVE_W
 }
 
 /// Center X coordinate for FM preset slot `idx` (`0..6`).
 pub fn preset_center_x(idx: usize) -> f32 {
-    68.0 + (idx as f32) * 132.8
+    crate::layout::FM_PRESET_START_X + (idx as f32) * crate::layout::FM_PRESET_PITCH
 }
 
 /// Returns the matching preset slot within `±0.06 MHz`, or a neutral manual-tune station.

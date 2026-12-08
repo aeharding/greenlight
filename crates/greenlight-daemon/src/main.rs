@@ -6,7 +6,6 @@
 //!   `/run/mzd/state.shm` (`< 50 ns`), `/run/mzd/input.sock` (16 B binary), `/run/mzd/hal.sock`
 //!   (binary C-ABI + TLV), and zero-copy DMABUF `/run/mzd/camera.sock` + `/run/mzd/video.sock`.
 //! - `--mzd-smoke [run_dir]`: Headless `/run/mzd/*` protocol smoke test against `mzdd-sim`/`mzdd`.
-//! - `--render-preview <dir>`: Render pixel-exact 800x480 PPM UI previews on host.
 //! - `--sim` (host): Desktop simulator self-test verifying Open Car HAL + Reverse override.
 
 #[macro_use]
@@ -29,8 +28,6 @@ mod supervisor;
 #[cfg(target_os = "linux")]
 mod video_ipc;
 
-use greenlight_compositor::Canvas;
-use greenlight_compositor::ui::{self, ActiveView, HardwareStatus, HomeTile, SettingsTab};
 #[cfg(not(target_arch = "arm"))]
 use greenlight_compositor::{ActiveSurface, CompositorState};
 #[cfg(not(target_arch = "arm"))]
@@ -80,66 +77,6 @@ fn run_sim_selftest() {
     println!("GREENLIGHT_SIM_OK");
 }
 
-fn write_ppm(path: &str, pixels: &[u32], w: usize, h: usize) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut f = std::fs::File::create(path)?;
-    write!(f, "P6\n{w} {h}\n255\n")?;
-    let mut rgb_buf = Vec::with_capacity(w * h * 3);
-    for &p in pixels {
-        rgb_buf.push(((p >> 16) & 0xff) as u8);
-        rgb_buf.push(((p >> 8) & 0xff) as u8);
-        rgb_buf.push((p & 0xff) as u8);
-    }
-    f.write_all(&rgb_buf)
-}
-
-fn run_render_preview(dir: &str) {
-    let _ = std::fs::create_dir_all(dir);
-    let mut renderer = ui::UiRenderer::new();
-    let hw = HardwareStatus {
-        adv7180_ok: true,
-        adv7180_ident: 0x41,
-        mfi_ok: true,
-        mfi_signed_ok: true,
-        mfi_cert_bytes: 908,
-        wifi_ok: true,
-        wifi_ap_active: true,
-        bt_ok: true,
-        usb_ok: true,
-        usb_eth_up: true,
-        audio_alsa_ok: true,
-        vpu_coda_ok: true,
-        lvds_touch_ok: true,
-        vip_acks: 128,
-        wdi_kicks: 256,
-        ..Default::default()
-    };
-    let mut pixels = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
-    let cases = [
-        ("home-carplay.ppm", ActiveView::Home(HomeTile::CarPlay)),
-        ("home-camera.ppm", ActiveView::Home(HomeTile::Camera)),
-        ("carplay.ppm", ActiveView::CarPlay),
-        ("camera.ppm", ActiveView::BackupCamera),
-        ("entertainment.ppm", ActiveView::Entertainment),
-        ("navigation.ppm", ActiveView::Navigation),
-        (
-            "settings-mazda.ppm",
-            ActiveView::Settings(SettingsTab::MazdaVehicle),
-        ),
-    ];
-    for (name, view) in cases {
-        let mut canvas = Canvas {
-            width: ui::SCREEN_W,
-            height: ui::SCREEN_H,
-            pixels: &mut pixels,
-        };
-        renderer.render(&mut canvas, view, &hw, 60.0, None, None);
-        let full = format!("{dir}/{name}");
-        write_ppm(&full, &pixels, ui::SCREEN_W, ui::SCREEN_H).unwrap();
-    }
-    println!("RENDER_PREVIEW_OK: {dir}");
-}
-
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         let msg = info.to_string();
@@ -151,14 +88,6 @@ fn main() {
         });
     }));
     let args: Vec<String> = std::env::args().collect();
-    if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
-        let dir = args
-            .get(pos + 1)
-            .map(String::as_str)
-            .unwrap_or("/tmp/gl-preview");
-        run_render_preview(dir);
-        return;
-    }
     if let Some(pos) = args.iter().position(|a| a == "--mzd-smoke") {
         let run_dir = args
             .get(pos + 1)

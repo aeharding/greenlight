@@ -5,6 +5,10 @@ use core::fmt::Write;
 use greenlight_maps::{FeatureLayer, GeometryKind, ViewportFrame};
 
 use super::{day_mix, KodoRenderer, MAX_TEXT_GLYPHS};
+use crate::layout::{
+    MAPS_COMPASS_X, MAPS_COMPASS_Y, MAPS_RECENTER_X, MAPS_RECENTER_Y, MAPS_ZOOM_MINUS_Y,
+    MAPS_ZOOM_PLUS_Y, MAPS_ZOOM_X,
+};
 use crate::msdf::{FontWeight, TextAlign};
 use crate::state::{format_map_distance_imperial, KodoFrameState, MapGuidanceUiState};
 use crate::{SCREEN_H, SCREEN_W};
@@ -26,7 +30,7 @@ pub(super) fn map_label_fits_glyph_budget(used_glyphs: usize, text: &str, passes
 impl KodoRenderer {
     /// PASS 7a: Offline Vector Maps 3D Horizon Plane (Z=2, #24).
     ///
-    /// Strictly implements Designer `t6w`'s Kodo Obsidian Cartography & Quiet Edge HUD spec:
+    /// Strictly implements the Kodo Obsidian Cartography & Quiet Edge HUD spec:
     /// - 100% zero-allocation on the 60 Hz render loop (reuses `self.ribbons`, `self.text`,
     ///   and pre-allocated `self.map_pts_scratch`).
     /// - Batches ALL Water/Park polygons, Local Roads, Arterial casings/cores, Brushed-Cobalt
@@ -626,12 +630,20 @@ impl KodoRenderer {
         }
 
         // 6d. Bottom-Right Minimal North Compass Needle (758, 446)
-        self.ribbons
-            .push_compass_needle(758.0, 446.0, m.camera_heading_deg.to_radians(), maps_vis);
+        self.ribbons.push_compass_needle(
+            MAPS_COMPASS_X,
+            MAPS_COMPASS_Y,
+            m.camera_heading_deg.to_radians(),
+            maps_vis,
+        );
 
         // 6e. Quiet Right-Margin Single-Finger Touch Zoom ("+" at 758,212; "-" at 758,268)
-        self.ribbons
-            .push_map_zoom_controls(758.0, 212.0, 268.0, maps_vis);
+        self.ribbons.push_map_zoom_controls(
+            MAPS_ZOOM_X,
+            MAPS_ZOOM_PLUS_Y,
+            MAPS_ZOOM_MINUS_Y,
+            maps_vis,
+        );
 
         // 6f. Bottom-Center Dynamic Whisper:
         // - When panned (`recenter_w > 0.01`): center crosshair reticle + "Recenter" + cobalt underline
@@ -708,8 +720,8 @@ impl KodoRenderer {
             );
             self.text.push_text(
                 "Recenter",
-                401.2,
-                446.2,
+                MAPS_RECENTER_X + 1.2,
+                MAPS_RECENTER_Y + 1.2,
                 FontWeight::Medium,
                 23.0,
                 TextAlign::Center,
@@ -717,16 +729,16 @@ impl KodoRenderer {
             );
             self.text.push_text(
                 "Recenter",
-                400.0,
-                445.0,
+                MAPS_RECENTER_X,
+                MAPS_RECENTER_Y,
                 FontWeight::Medium,
                 23.0,
                 TextAlign::Center,
                 [0.729, 0.902, 0.992, rw * ui_vis],
             );
             self.ribbons.push_tapered_h_beam(
-                400.0,
-                464.0,
+                MAPS_RECENTER_X,
+                MAPS_RECENTER_Y + 19.0,
                 64.0,
                 1.2,
                 3.6,

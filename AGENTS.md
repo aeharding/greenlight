@@ -1,6 +1,6 @@
 # Greenlight OS — Agent & Team Operating Guide
 
-Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs/car-hal-spec.md](docs/car-hal-spec.md), [docs/boot-spec.md](docs/boot-spec.md), and [docs/experiments.md](docs/experiments.md) for system architecture and proven silicon dead ends. Use GitHub Issues (`aeharding/greenlight`) as the live work queue and decision record.
+Read [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/architecture.md](docs/architecture.md), [docs/developing.md](docs/developing.md), and [docs/experiments.md](docs/experiments.md) for system architecture and proven silicon dead ends. Layer-1 Mazda Gen-1 hardware/boot/HAL/persistence specs live in `aeharding/mzd-kit`; CarPlay receiver ABI lives in `aeharding/cprxd`. Use GitHub Issues (`aeharding/greenlight`) as the live work queue and decision record.
 
 ## Team Culture: Colleagues, Trust & Real Ownership
 

@@ -1,6 +1,8 @@
 # Developer & Bench Guide
 
-Everything you need to build, test on your laptop, iterate fast on real hardware, and run the push-button HIL bench smoke suite.
+Everything you need to build, test on your laptop, cross-compile `greenlightd` for ARMv7, pack onto [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit), and run the HIL bench smoke suite.
+
+> **Looking for Layer-1 kernel, DTS, `mzd-boot`, `mzdd` HAL, or `mzd-persist` build instructions?** Those moved cleanly to **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)**. Wireless CarPlay receiver build & ABI docs live in **[`aeharding/cprxd`](https://github.com/aeharding/cprxd)**.
 
 ---
 
@@ -14,61 +16,42 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 
 # Interactive desktop simulator (greenlight-hal-sim)
-cargo run -p greenlight-daemon -- --sim
+cargo run -p greenlight-daemon --bin greenlightd -- --sim
 
-# Mandatory 11/11 safety & zero-brick gates (BOTH profiles must pass before merge)
+# Mandatory 9/9 pure-Guest static safety, GLSL ES 1.00, DRM & privacy gate
 ./scripts/check-safety-invariants.sh --strict
-./scripts/check-safety-invariants.sh --strict --fastboot-emmc-boot1
+
+# Optional: smoke-test greenlightd live against mzd-kit's mzdd-sim
+cargo run -p greenlight-daemon --bin greenlightd -- --mzd-smoke /tmp/mzd-sim-run
 ```
 
 ---
 
-## 2. ARMv7 Cross-Compile & CMU Image Build
+## 2. ARMv7 Cross-Compile & `mzd-pack` Guest Packaging (`~2 s`)
 
 ```bash
-# Static Linux 3.0.35 + Linux 7.3.7 chainloader (~520 KiB, zero glibc / .note.ABI-tag)
-rustup target add armv7-unknown-linux-musleabihf
-cargo build --locked --release --target armv7-unknown-linux-musleabihf -p greenlight-boot
-
-# Type-check full Linux 7.3.7 ARMv7 workspace (via Docker builder image)
-docker run --rm -v "$PWD:/work" -v greenlight-cargo-reg:/usr/local/cargo/registry \
+# Type-check & cross-compile ARMv7 greenlightd (via Docker builder image)
+docker run --rm -v "$PWD:/work:ro" -v greenlight-cargo-reg:/usr/local/cargo/registry \
   -v greenlight-cargo-git:/usr/local/cargo/git -w /work greenlight-rust-armhf:latest \
-  cargo check --locked --target armv7-unknown-linux-gnueabihf --workspace
+  cargo clippy --locked --target armv7-unknown-linux-gnueabihf --workspace --all-targets -- -D warnings
+
+cargo build --locked --release --target armv7-unknown-linux-gnueabihf \
+  -p greenlight-daemon --bin greenlightd
 ```
 
-### Reproducible CMU Images (`scripts/build-cmu-image.sh`)
-
-Runtime proprietary blobs (Bookworm/Trixie `armhf` sysroot, TI `WL1285Q` firmware, NXP CODA960 VPU firmware, SDMA firmware, `regulatory.db*`, optional external `--carplay-rx-bin`) are **never committed to git**. Point env vars at your local host paths (`./work/...` and `./dist` by default):
-
-| Variable / Flag | Purpose |
-|---|---|
-| `GREENLIGHT_SYSROOT_DIR` | External sysroot + TI/NXP/SDMA firmware (`default: ./work/sysroot`) |
-| `GREENLIGHT_BLOBS_DIR` / `GREENLIGHT_OUT_DIR` | Prebuilt blobs dir & compiled output dir (`default: ./dist`) |
-| `--fastboot-emmc-boot1` + `--kernel-comp gzip\|lz4` | Opt-in `mzd-boot` Split-TOOB Fast-Boot build (hard-RO eMMC except `boot1`) |
-| `--mzd-boot-bin <PATH>` | Stage ARMv7 [`aeharding/mzd-boot`](https://github.com/aeharding/mzd-boot) binary for Fast USB Live-CD dev boot & Stock escape |
-| `--option-a2-bin <PATH>` | Prebuilt static ARMv7 musl `option-a2-ffx00` for zero-USB PID-1 uninstall |
-| `--carplay-rx-bin <PATH>` | Optional pluggable CarPlay receiver binary (e.g. [`aeharding/cprxd`](https://github.com/aeharding/cprxd)) |
-| `--sysroot-profile bookworm\|trixie` | Default `bookworm` (Mesa `24.0.9`) or opt-in evergreen `trixie` (`#34`) |
+Validate the binary & manifest and pack a Live-USB or Split-TOOB bundle using `mzd-check` and `mzd-pack` from [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit):
 
 ```bash
-./scripts/build-cmu-image.sh --check-deps
-./scripts/build-cmu-image.sh --fastboot-emmc-boot1 --kernel-comp gzip \
-  --mzd-boot-bin /path/to/mzd-boot --carplay-rx-bin /path/to/cprxd
+mzd-check elf target/armv7-unknown-linux-gnueabihf/release/greenlightd --max-glibc 2.34
+mzd-check manifest mzd-guest.toml
+mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock --out dist/live-usb
 ```
 
----
-
-## 3. Fast USB Live-CD Dev Loop (`12.45 s` Cold Override)
-
-On a `mzd-boot` bench unit or test car (staged with `--mzd-boot-bin`), skip Stock `jci-autoupdate` (~45 s) completely during development:
-
-1. Copy your freshly built `greenlight-boot`, `cmu-boot.toml`, and `boot/` payloads onto a plain 1-partition FAT32 USB stick (`/dev/sda1`).
-2. Plug in and cold-boot: `mzd-boot` detects the Live USB and kexecs straight into your dev build in **12.45 s** (`1.54 s` post-kexec to glass, `mzd_boot.live_usb=1`, zero internal flash writes, zero kexec loop).
-3. Unplug the USB stick to return immediately to your known-good internal boot (`+3.59 s`).
+All Layer-1 board payloads (Linux 7.3.7 `zImage`, DTS, sysroot, `mzdd`, `mzd-cam`, `mzd-vpu`, `mzd-persist`, `mzd-boot`) are assembled and locked by [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit) and pinned via [`mzd-kit.lock`](../mzd-kit.lock).
 
 ---
 
-## 4. Push-Button HIL Bench Smoke (`scripts/bench-hil-smoke.py`)
+## 3. Push-Button HIL Bench Smoke (`scripts/bench-hil-smoke.py`)
 
 Standardized bare-metal verification harness covering cold-`eth0`, 60 Hz CarPlay drag (`drag_60fps`), frame/flight-recorder telemetry (`glrec_stat`), UDP HID (`udp_send`), and wire profiling (`ab_wire_prof`):
 
@@ -95,9 +78,10 @@ Use `--dry-run` to render the gate script without opening UART, and repeatable `
 
 ---
 
-## 5. Safety & KISS Contributor Rules
+## 4. Safety & KISS Contributor Rules
 
-- **Zero-Brick First:** Default `imx6q-mazda-cmu.dts` keeps `ecspi1`, `gpmi`, `usdhc3`, and `ocotp` disabled; opt-in `mzd-boot` unlocks **only** `/dev/mmcblk0boot1` behind the 3-layer `block.c` hard-RO guard (`AGENTS.md`).
-- **0 ms FMVSS 111 Reverse:** Backup camera preemption always wins over every UI, projection, and sleep state.
-- **Delete Before Adding (KISS):** Remove superseded legacy paths in the same PR, keep modules cohesive, and log failed silicon experiments in [`docs/experiments.md`](experiments.md) so dead ends are never repeated.
-- **Strict Clean-Room Licensing:** GNU `GPL-3.0-or-later`; never commit proprietary firmware blobs, unlicensed third-party code, personal paths, or private LAN IPs/hostnames. CarPlay receiver work lives cleanly in [`aeharding/cprxd`](https://github.com/aeharding/cprxd) behind [`docs/carplay-receiver-abi.md`](carplay-receiver-abi.md).
+- **Strict Layer-2 Isolation:** Zero direct `/dev/spidev*`, `/sys/class/gpio*`, `/dev/ttymxc*`, `/dev/mem`, `/dev/mtd*`, `mmcblk0boot1`, or hardcoded `/dev/dri/card0` calls inside this repo — all Mazda Gen-1 silicon access belongs in [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit).
+- **0 ms FMVSS 111 Reverse:** Backup camera preemption always wins over every UI, projection, and sleep state (backed by `mzdd`'s crash-only Layer-1 DRM failover).
+- **Zero Cold-Boot `Instant` Panics:** Never write `Instant::now() - Duration` in production Rust code (`CLOCK_MONOTONIC < Duration` panics on `< 60 s` cold boots; use `Option<Instant>` or `checked_sub()`, enforced by `scripts/check-safety-invariants.sh --strict`).
+- **Delete Before Adding (KISS):** Remove superseded legacy paths in the same PR, keep draw coordinates and touch `HitRect`s unified in `crates/greenlight-kodo/src/layout.rs`, and log failed silicon experiments in [`docs/experiments.md`](experiments.md) so dead ends are never repeated.
+- **Strict Clean-Room Licensing:** GNU `GPL-3.0-or-later`; never commit proprietary firmware blobs, unlicensed third-party code, personal paths, or private LAN IPs/hostnames. CarPlay receiver work lives cleanly in [`aeharding/cprxd`](https://github.com/aeharding/cprxd).

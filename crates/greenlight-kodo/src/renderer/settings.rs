@@ -3,6 +3,9 @@
 use core::fmt::Write;
 
 use super::{day_mix, KodoRenderer};
+use crate::layout::{
+    slider_track_bounds, PHONE_INLINE_ACTION_DY, PHONE_INLINE_FORGET_X, PHONE_INLINE_PRIMARY_X,
+};
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::smoothstep;
 use crate::state::{
@@ -355,8 +358,7 @@ impl KodoRenderer {
                     } else {
                         ((val - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0)
                     };
-                    let x0 = 448.0 + (296.0 - 448.0) * s_expand;
-                    let x1 = 632.0 + (626.0 - 632.0) * s_expand;
+                    let (x0, x1) = slider_track_bounds(s_expand);
                     let fx = x0 + norm * (x1 - x0);
                     let is_bipolar = min < 0 && max > 0;
                     let zx = if is_bipolar {
@@ -526,7 +528,7 @@ impl KodoRenderer {
                         // Left (x=235): Connect / Disconnect / Cancel Connection
                         // Right (x=565): Instant 1-push Forget (warm amber #FDE68A)
                         if is_exp && exp_e > 0.02 {
-                            let act_y = y + 54.0;
+                            let act_y = y + PHONE_INLINE_ACTION_DY;
                             let exp_a = exp_e * browse_alpha;
                             let pri_label = if dev.connected {
                                 "Disconnect"
@@ -535,8 +537,8 @@ impl KodoRenderer {
                             } else {
                                 "Connect"
                             };
-                            let pri_x = 235.0;
-                            let fgt_x = 565.0;
+                            let pri_x = PHONE_INLINE_PRIMARY_X;
+                            let fgt_x = PHONE_INLINE_FORGET_X;
                             let act_t = f.phone_inline_action_s.clamp(0.0, 1.0);
                             let focus_x = pri_x + (fgt_x - pri_x) * act_t;
                             let is_fgt_foc = f.phone_inline_action == 1;

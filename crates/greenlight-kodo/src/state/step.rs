@@ -306,7 +306,8 @@ impl KodoEngine {
         } else {
             0.0
         };
-        self.springs.confirm_focus_x.target = if self.confirm_focus_right { 540.0 } else { 260.0 };
+        self.springs.confirm_focus_x.target =
+            crate::layout::confirm_focus_target_x(self.confirm_focus_right);
 
         // Safety Rule (FMVSS 111): Reverse suppresses all modals/inline actions at 0 ms; `rev_w` is driven
         // cleanly by Reverse entry/exit state (0.0 during crisp WarmingUpPassthrough, 1.0 when locked/blurring).
@@ -543,7 +544,8 @@ impl KodoEngine {
             }
             Screen::Settings => {
                 if active_slider.is_some() {
-                    self.springs.focus_x.target = 296.0 + self.springs.slider_norm.target * 330.0;
+                    self.springs.focus_x.target =
+                        crate::layout::slider_expand_norm_to_x(self.springs.slider_norm.target);
                     self.springs.focus_y.target = cur_row_screen_y;
                 } else {
                     self.springs.focus_x.target = if self.set_zone == SettingsZone::Rail {

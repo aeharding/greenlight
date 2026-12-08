@@ -500,11 +500,11 @@ impl KodoRenderer {
         let vbo_fs_quad = create_static_vbo(&gl, &fs_verts);
 
         // Tight 170x52 quad for liquid-mercury 4-stop indicator (`x=315..485, y=404..456`)
-        let merc_verts: [f32; 8] = [315.0, 404.0, 485.0, 404.0, 315.0, 456.0, 485.0, 456.0];
+        let merc_verts = crate::layout::HOME_MERCURY_QUAD.to_strip_verts();
         let vbo_mercury_quad = create_static_vbo(&gl, &merc_verts);
 
         // Tight 272x480 right-wing quad for Concept #7 frosted volume crescent (`x=528..800`)
-        let vol_verts: [f32; 8] = [528.0, 0.0, 800.0, 0.0, 528.0, 480.0, 800.0, 480.0];
+        let vol_verts = crate::layout::VOL_VEIL_QUAD.to_strip_verts();
         let vbo_vol_strip = create_static_vbo(&gl, &vol_verts);
 
         let vbo_ribbon_ring = StreamingVboRing::new(

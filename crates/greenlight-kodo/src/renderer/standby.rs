@@ -3,6 +3,7 @@
 use core::fmt::Write;
 
 use super::{day_mix, KodoRenderer};
+use crate::layout::{PAIRING_CTA_RETRY_Y, PAIRING_CTA_STOP_Y, STANDBY_RIDGE_Y};
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::smoothstep;
 use crate::state::{
@@ -108,7 +109,7 @@ impl KodoRenderer {
                     self.text.push_text(
                         rem.as_str(),
                         370.0,
-                        420.0,
+                        PAIRING_CTA_STOP_Y,
                         FontWeight::Regular,
                         FONT_MICRO,
                         TextAlign::Right,
@@ -117,7 +118,7 @@ impl KodoRenderer {
                     self.text.push_text(
                         "·",
                         388.0,
-                        420.0,
+                        PAIRING_CTA_STOP_Y,
                         FontWeight::Regular,
                         FONT_MICRO,
                         TextAlign::Center,
@@ -126,7 +127,7 @@ impl KodoRenderer {
                     self.text.push_text(
                         "Stop",
                         440.0,
-                        420.0,
+                        PAIRING_CTA_STOP_Y,
                         FontWeight::Medium,
                         FONT_ACTION,
                         TextAlign::Center,
@@ -134,7 +135,7 @@ impl KodoRenderer {
                     );
                     self.ribbons.push_tapered_h_beam(
                         440.0,
-                        442.0,
+                        PAIRING_CTA_STOP_Y + 22.0,
                         44.0,
                         STROKE_HAIRLINE,
                         4.2,
@@ -155,7 +156,7 @@ impl KodoRenderer {
                     self.text.push_text(
                         "Pair Again",
                         SCREEN_CENTER_X,
-                        424.0,
+                        PAIRING_CTA_RETRY_Y,
                         FontWeight::Medium,
                         FONT_SUBHEAD,
                         TextAlign::Center,
@@ -163,7 +164,7 @@ impl KodoRenderer {
                     );
                     self.ribbons.push_tapered_h_beam(
                         SCREEN_CENTER_X,
-                        446.0,
+                        PAIRING_CTA_RETRY_Y + 22.0,
                         78.0,
                         STROKE_HAIRLINE,
                         4.4,
@@ -211,7 +212,7 @@ impl KodoRenderer {
 
                 // Curved Horizon Ridge at y=178
                 self.ribbons.push_tinted_curved_horizon(
-                    178.0,
+                    STANDBY_RIDGE_Y,
                     8.0,
                     [0.92, 0.96, 1.0],
                     None,

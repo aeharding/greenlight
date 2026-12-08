@@ -11,6 +11,21 @@ Greenlight OS is the **Layer-2 infotainment application** running on top of [`ae
 
 > **Experimental Automotive Software — GPL-3.0-or-later, No Warranty:** Licensed under **GNU GPL-3.0-or-later** ([`LICENSE`](LICENSE); Inter font `SIL OFL-1.1` — see [`NOTICE`](NOTICE)) and provided **AS IS**. No proprietary firmware blobs or unlicensed CarPlay binaries are included in this repo.
 
+## How the 3 Repos Snap Together
+
+```text
+aeharding/mzd-kit                  Reusable Mazda Gen-1 platform: boot/, bsp/, mzdd/, sdk/ (mzd-vm, mzd-pack)
+        │  pinned mzd-kit-base + binary /run/mzd/* API (0750, L1-binds-all)
+        ▼
+aeharding/greenlight (this repo)   Flagship daily-driver infotainment OS (pure Guest UI; zero board/kernel dup)
+        ▲  optional pinned mzd-pack sidecar layer (/run/cprxd/{control,hid}.sock)
+aeharding/cprxd                    Standalone head-unit-agnostic GPL-3.0 Wireless CarPlay receiver (zero Mazda deps)
+```
+
+- **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)** owns `/run/mzd/*` (`0750`, L1-binds-all, binary C-ABI + `camera.shm` + `mzdd`-owned `/run/mzd/healthy`), Linux 7.3.7, `mzd-boot`, `mzdd`, `mzd-cam`, `mzd-vpu`, `mzd-persist`, and `mzd-pack`.
+- **[`aeharding/cprxd`](https://github.com/aeharding/cprxd)** is the standalone, head-unit-agnostic GPL-3.0 Wireless CarPlay receiver sidecar quarantined at `/run/cprxd/{control,hid}.sock` (zero Mazda dependencies; connects to `/run/mzd/vpu-stream.sock` when layered onto `mzd-kit`).
+- **`aeharding/greenlight`** *(this repo)* is the pure Layer-2 Guest UI/OS consuming pinned `mzd-kit-base` + optional `cprxd` `mzd-pack` sidecar layer (zero board/kernel duplication; compiles and tests on macOS & Linux).
+
 ## Architecture: Pure Layer-2 Guest on `mzd-kit`
 
 All Mazda Connect Gen-1 hardware drivers, Renesas VIP SPI, 400 ms `DO_WDI` watchdog, LVDS UART1 touch/backlight curves, ADV7182/IPU2 60p VDIC camera capture (`mzd-cam`), CODA960 H.264 decode (`mzd-vpu`), BlueZ D-Bus pairing, crash-safe `mmcblk0boot1` / Live-USB persistence (`mzd-persist`), and zero-brick kernel/bootloader live in **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)**.
@@ -32,13 +47,13 @@ All Mazda Connect Gen-1 hardware drivers, Renesas VIP SPI, 400 ms `DO_WDI` watch
 ```bash
 # 1. Run full pure-Rust workspace tests & desktop simulator self-test
 cargo test --workspace
-cargo run -p greenlight-daemon -- --sim
+cargo run -p greenlight-daemon --bin greenlightd -- --sim
 
-# 2. Run static pure-Guest safety gate (8/8 checks)
+# 2. Run static pure-Guest safety gate (9/9 checks)
 ./scripts/check-safety-invariants.sh --strict
 
 # 3. Smoke-test greenlightd live against mzd-kit's mzdd-sim
-cargo run -p greenlight-daemon -- --mzd-smoke /tmp/mzd-sim-run
+cargo run -p greenlight-daemon --bin greenlightd -- --mzd-smoke /tmp/mzd-sim-run
 ```
 
 ## Packing for Real Mazda Connect Gen-1 Hardware (`~2 s`, Zero Kernel Compile)
@@ -62,3 +77,9 @@ mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock --out dist/live-usb
 | **Guest Daemon** | `crates/greenlight-daemon` | `greenlightd` (`/run/mzd/*` client, DMABUF video/camera client, `$MZD_GUEST_DIR` store) + `glctl` |
 | **Core & Sim** | `crates/greenlight-hal`, `crates/greenlight-hal-sim`, `crates/greenlight-recorder`, `crates/greenlight-fastconnect`, `crates/greenlight-sync` | Board-agnostic HAL types, desktop simulator, `.glrec` flight recorder, boot waterfall & sync |
 | **Packaging & Tools** | `mzd-guest.toml`, `mzd-kit.lock`, `tools/{kodo-atlas-baker,bench-probes}`, `scripts/` | `mzd-pack` manifests, offline MSDF/icon bakers, HIL smoke & Guest safety gate |
+
+## Documentation
+
+- **This Repo (Layer-2 Guest):** [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`docs/architecture.md`](docs/architecture.md) · [`docs/developing.md`](docs/developing.md) · [`docs/quickstart.md`](docs/quickstart.md) · [`docs/carplay-continuity.md`](docs/carplay-continuity.md) · [`docs/offline-maps.md`](docs/offline-maps.md) · [`docs/usb-media.md`](docs/usb-media.md) · [`docs/experiments.md`](docs/experiments.md)
+- **Layer-1 Hardware, Boot, Car HAL & Persistence Specs:** Moved cleanly to **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)** (Mazda Gen-1 silicon notes, `PROTOCOL_V1`, `mzd-boot`, `mzdd`, `mzd-persist`, kernel/DTS).
+- **Wireless CarPlay Receiver ABI:** Moved cleanly to **[`aeharding/cprxd`](https://github.com/aeharding/cprxd)**.

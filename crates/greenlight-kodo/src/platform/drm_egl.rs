@@ -1426,8 +1426,7 @@ impl DrmEglSurface {
         None
     }
 
-    /// Instant 1-ioctl disable of the hardware YUV420 overlay plane (`IPU1 DP FG`),
-    /// matching `DrmDisplay::disable_overlay()` in `crates/greenlight-daemon/src/display.rs`.
+    /// Instant 1-ioctl disable of the hardware YUV420 overlay plane (`IPU1 DP FG`).
     pub fn disable_overlay_plane(&mut self) -> Result<(), String> {
         let Some(plane_id) = self.overlay_plane_id else {
             return Ok(());

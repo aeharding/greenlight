@@ -23,6 +23,22 @@ use super::{
     SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, VOL_TOUCH_Y_BOT,
     VOL_TOUCH_Y_TOP,
 };
+use crate::layout::{
+    audio_wave_x_to_frac, device_dot_index_at, home_bead_index_at_x, phone_inline_action_band,
+    slider_expand_x_to_norm, slider_expanded_hit_rect, slider_rest_x_to_norm,
+    usb_track_index_at_x, AUDIO_BOTTOM_SHELF_TOP_Y, DEV_HORIZON_LEFT_MAX_X,
+    DEV_HORIZON_RIGHT_MIN_X, FM_FREQ_MIN, FM_FREQ_SPAN, HIT_AUDIO_WAVE, HIT_CARPLAY_OEM_RETURN,
+    HIT_CONFIRM_LEFT, HIT_DEV_HORIZON_CENTER, HIT_FM_TAB, HIT_HOME_BEADS, HIT_HOME_CARPLAY_STATUS,
+    HIT_HOME_DOWN_BUMP, HIT_HORIZON_BREADCRUMB, HIT_MAPS_CARPLAY_STATUS, HIT_MAPS_COMPASS,
+    HIT_MAPS_RECENTER, HIT_MAPS_ZOOM_MINUS, HIT_MAPS_ZOOM_PLUS, HIT_MID_CALL_TIMER,
+    HIT_OVERLAY_ACTION_BAND, HIT_PAIRING_HORIZON_CTA, HIT_SETTINGS_RAIL, HIT_STANDBY_DEVICE_LIST,
+    HIT_STANDBY_FAULT_CTA, HIT_STANDBY_PAIRING_CTA, HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK,
+    HIT_TOP_BACK_FM, HIT_TOP_BACK_MAPS, HIT_UNINSTALL_HOLD_DRIFT_GUARD,
+    HIT_UNINSTALL_HOLD_START_LEFT, HIT_UNINSTALL_HOLD_START_RIGHT, HIT_USB_TAB, HIT_VOL_CRESCENT,
+    HOME_TAP_LEFT_MAX_X, HOME_TAP_RIGHT_MIN_X, PHONE_INLINE_DISMISS_BELOW_DY, SETTINGS_PANE_TOP_Y,
+    SETTINGS_ROW_HALF_HIT_H, SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1,
+};
+use crate::tokens::SCREEN_CENTER_X;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DragMode {
@@ -77,7 +93,7 @@ impl KodoEngine {
             self.springs.home_scroll.vel = 0.0;
             self.springs.dev_pos_s.vel = 0.0;
         }
-        if self.screen == Screen::Settings && y >= 142.0 {
+        if self.screen == Screen::Settings && y >= SETTINGS_PANE_TOP_Y {
             self.springs.set_scroll_y.vel = 0.0;
         }
         if self.screen == Screen::Maps {
@@ -114,8 +130,7 @@ impl KodoEngine {
         // (allowed during Reverse even when a non-Reverse confirmation overlay is hidden behind Reverse, P2-5).
         if self.vol_phase != VolHudPhase::Hidden
             && self.effective_vol_alpha() > 0.35
-            && x >= 680.0
-            && (34.0..=446.0).contains(&y)
+            && HIT_VOL_CRESCENT.contains(x, y)
             && (self.screen == Screen::Reverse
                 || (self.confirm.is_none() && !self.is_lifecycle_op_blocking_input()))
         {
@@ -135,9 +150,11 @@ impl KodoEngine {
         // If Confirmation Overlay is active (and not in Reverse), capture cleanly!
         if self.screen != Screen::Reverse && self.confirm.is_some() {
             if self.confirm == Some(ConfirmKind::UninstallHold) {
-                if y >= 340.0 && x >= 400.0 {
+                if HIT_UNINSTALL_HOLD_START_RIGHT.contains(x, y) {
                     self.start_uninstall_hold(UninstallHoldSource::Touch);
-                } else if y >= 340.0 && x < 400.0 {
+                } else if HIT_UNINSTALL_HOLD_START_LEFT.contains_half_open(x, y)
+                    || (y >= HIT_UNINSTALL_HOLD_START_LEFT.y0 && x < SCREEN_CENTER_X)
+                {
                     self.abort_uninstall_hold(false);
                     self.confirm_focus_right = false;
                 }
@@ -150,7 +167,7 @@ impl KodoEngine {
         if self.screen == Screen::Settings && self.has_active_slider_row() {
             let y_row = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH
                 - self.springs.set_scroll_y.v;
-            if (y - y_row).abs() < 34.0 && (270.0..=660.0).contains(&x) {
+            if slider_expanded_hit_rect(y_row).contains(x, y) {
                 drag.mode = DragMode::SetSlider;
                 drag.slider_cat_idx = self.set_cat_idx;
                 drag.slider_row_idx = self.set_row_idx;
@@ -162,7 +179,7 @@ impl KodoEngine {
 
         // Priority 3: Direct touch scrub/tune along FM/USB woven silk wave (when USB has tracks or FM active)
         if self.screen == Screen::Fm
-            && (210.0..=332.0).contains(&y)
+            && HIT_AUDIO_WAVE.contains(x, y)
             && (self.audio_source == AudioSource::Fm || !self.usb_tracks.is_empty())
         {
             drag.mode = DragMode::FmWave;
@@ -194,7 +211,9 @@ impl KodoEngine {
 
         // Abort Touch Hold-to-Uninstall at 0 ms if finger drifts off the right action zone!
         if self.uninstall_hold_source == Some(UninstallHoldSource::Touch) {
-            if x < 380.0 || y < 320.0 || self.confirm != Some(ConfirmKind::UninstallHold) {
+            if !HIT_UNINSTALL_HOLD_DRIFT_GUARD.contains(x, y)
+                || self.confirm != Some(ConfirmKind::UninstallHold)
+            {
                 self.abort_uninstall_hold(false);
             }
             self.drag = Some(drag);
@@ -462,7 +481,10 @@ impl KodoEngine {
         // (y0>=330, y>=330) dismisses — releasing a 2.0 s hold finger that just transitioned to
         // Failed NEVER accidentally dismisses the error before the driver reads it!
         if self.is_lifecycle_op_blocking_input() {
-            if d.started_on_lifecycle_failed && d.y0 >= 330.0 && y >= 330.0 {
+            if d.started_on_lifecycle_failed
+                && HIT_OVERLAY_ACTION_BAND.contains(d.x0, d.y0)
+                && HIT_OVERLAY_ACTION_BAND.contains(x, y)
+            {
                 self.try_dismiss_lifecycle_failure();
             }
             return;
@@ -474,14 +496,19 @@ impl KodoEngine {
             if kind == ConfirmKind::UninstallHold {
                 // Step 2 Hold-to-Uninstall: releasing early from right zone NEVER fires Uninstall,
                 // and drifting left off a right-zone hold NEVER accidentally fires Cancel.
-                if !was_touch_holding && d.x0 < 400.0 && d.y0 >= 330.0 && y >= 330.0 && x < 400.0 {
+                if !was_touch_holding
+                    && HIT_CONFIRM_LEFT.contains(d.x0, d.y0)
+                    && d.x0 < SCREEN_CENTER_X
+                    && HIT_CONFIRM_LEFT.contains(x, y)
+                    && x < SCREEN_CENTER_X
+                {
                     self.confirm_focus_right = false;
                     self.cancel_confirm();
                 }
                 return;
             }
-            if y >= 330.0 {
-                if x < 400.0 {
+            if HIT_OVERLAY_ACTION_BAND.contains(x, y) {
+                if x < SCREEN_CENTER_X {
                     self.confirm_focus_right = false;
                     self.cancel_confirm();
                 } else {
@@ -495,14 +522,14 @@ impl KodoEngine {
         match self.screen {
             Screen::Reverse => {}
             Screen::CarPlay => {
-                if x < 84.0 && y > 395.0 {
+                if x < HIT_CARPLAY_OEM_RETURN.x1 && y > HIT_CARPLAY_OEM_RETURN.y0 {
                     self.disarm_boot_auto_launch();
                     self.go_screen(Screen::Home);
                 }
             }
             Screen::CarPlayStandby => {
                 // Unified top-left Touch Back chevron (<) returns cleanly to origin screen
-                if y < 64.0 && x < 72.0 {
+                if HIT_TOP_BACK.contains_half_open(x, y) {
                     if self.standby_mode == StandbyMode::Pairing {
                         self.exit_pairing_screen();
                     } else {
@@ -514,12 +541,12 @@ impl KodoEngine {
                 match self.standby_mode {
                     StandbyMode::Pairing => {
                         // Bottom open-space action ("Cancel" / "Pair Again")
-                        if y >= 360.0 {
+                        if HIT_STANDBY_PAIRING_CTA.contains(x, y) {
                             self.cmd_push();
                         }
                     }
                     StandbyMode::DeviceList => {
-                        if y >= 178.0 {
+                        if HIT_STANDBY_DEVICE_LIST.contains(x, y) {
                             let row_count = self.paired_devices.len() + 1;
                             let scroll_top = self.standby_row_idx.saturating_sub(3);
                             let vis_i = ((y - STANDBY_ROW_TOP) / STANDBY_ROW_PITCH).round() as isize;
@@ -546,7 +573,7 @@ impl KodoEngine {
                     }
                     StandbyMode::Fault => {
                         // Centered "Retry CarPlay" action (y=382, touch target y>=330)
-                        if y >= 330.0 {
+                        if HIT_STANDBY_FAULT_CTA.contains(x, y) {
                             self.cmd_push();
                         }
                     }
@@ -554,7 +581,7 @@ impl KodoEngine {
             }
             Screen::Maps => {
                 // Unified top-left Touch Back chevron (<) (36,34; 68x64 hit)
-                if y < 68.0 && x < 72.0 {
+                if HIT_TOP_BACK_MAPS.contains_half_open(x, y) {
                     self.home_idx = HOME_STOP_MAPS;
                     self.go_screen(Screen::Home);
                     return;
@@ -562,14 +589,13 @@ impl KodoEngine {
                 // Mid-call top-center timer tap target (140x64 centered at 400,34) jumps straight to CarPlay (P2-1)
                 if self.frame.active_call_secs.is_some()
                     && self.carplay_live
-                    && (330.0..=470.0).contains(&x)
-                    && (0.0..=64.0).contains(&y)
+                    && HIT_MID_CALL_TIMER.contains(x, y)
                 {
                     self.go_screen(Screen::CarPlay);
                     return;
                 }
                 // Top-right CarPlay quick-return dot / Wi-Fi
-                if y < 68.0 && (636.0..=724.0).contains(&x) && self.carplay_live {
+                if HIT_MAPS_CARPLAY_STATUS.contains_x_incl_y_excl(x, y) && self.carplay_live {
                     self.go_screen(Screen::CarPlay);
                     return;
                 }
@@ -577,89 +603,79 @@ impl KodoEngine {
                     return;
                 }
                 // Quiet right-margin single-finger touch zoom ("+" at 758,212; "-" at 758,268; 56x56 hit)
-                if x >= 730.0 && (184.0..=240.0).contains(&y) {
+                if HIT_MAPS_ZOOM_PLUS.contains(x, y) {
                     self.nudge_map_zoom(1.0);
                     return;
                 }
-                if x >= 730.0 && (240.0..=296.0).contains(&y) {
+                if HIT_MAPS_ZOOM_MINUS.contains(x, y) {
                     self.nudge_map_zoom(-1.0);
                     return;
                 }
                 // Bottom-right Compass (758,446; 72x68 hit) toggles Heading-Up <-> North-Up
-                if x >= 720.0 && y >= 412.0 {
+                if HIT_MAPS_COMPASS.contains(x, y) {
                     self.toggle_map_orientation();
                     return;
                 }
                 // Bottom-center "Recenter" (400,446; 180x64 hit) when panned off vehicle
-                if self.map_panned && (310.0..=490.0).contains(&x) && y >= 414.0 {
+                if self.map_panned && HIT_MAPS_RECENTER.contains(x, y) {
                     self.recenter_map();
                 }
             }
             Screen::Home => {
                 // In-Place Bloomed Pairing Horizon touch parity
                 if self.pairing_horizon_open {
-                    if y < 78.0 && (280.0..=520.0).contains(&x) {
+                    if HIT_HORIZON_BREADCRUMB.contains_x_incl_y_excl(x, y) {
                         self.exit_pairing_horizon();
-                    } else if y >= 365.0 {
+                    } else if HIT_PAIRING_HORIZON_CTA.contains(x, y) {
                         self.cmd_push();
                     }
                     return;
                 }
                 // Spatial Device Horizon touch parity (NO top-left `<`; top-center "CarPlay" lifts back!)
                 if self.device_horizon_open {
-                    if y < 78.0 && (280.0..=520.0).contains(&x) {
+                    if HIT_HORIZON_BREADCRUMB.contains_x_incl_y_excl(x, y) {
                         self.close_device_horizon(false);
                         return;
                     }
                     let stops_len = self.paired_devices.len() + 1;
-                    if (406.0..=462.0).contains(&y) {
-                        let pitch = 26.0f32;
-                        let sx = 400.0 - ((stops_len.saturating_sub(1)) as f32 * pitch) * 0.5;
-                        let half_span = ((stops_len.saturating_sub(1)) as f32 * pitch) * 0.5 + 24.0;
-                        if (x - 400.0).abs() <= half_span {
-                            let idx = (((x - sx) / pitch).round() as i32)
-                                .clamp(0, stops_len.saturating_sub(1) as i32)
-                                as usize;
-                            self.dev_idx = idx;
-                            return;
-                        }
+                    if let Some(idx) = device_dot_index_at(x, y, stops_len) {
+                        self.dev_idx = idx;
+                        return;
                     }
-                    if x < 245.0 {
+                    if x < DEV_HORIZON_LEFT_MAX_X {
                         self.cmd_rotate(-1);
-                    } else if x > 555.0 {
+                    } else if x > DEV_HORIZON_RIGHT_MIN_X {
                         self.cmd_rotate(1);
-                    } else if (105.0..=375.0).contains(&y) {
+                    } else if HIT_DEV_HORIZON_CENTER.contains(x, y) {
                         self.cmd_push();
                     }
                     return;
                 }
                 // Top-left live CarPlay dot + Wi-Fi jumps straight back into CarPlay
-                if y < 64.0 && x < 104.0 && self.carplay_live {
+                if HIT_HOME_CARPLAY_STATUS.contains_half_open(x, y) && self.carplay_live {
                     self.go_screen(Screen::CarPlay);
                     return;
                 }
                 // Stop 0 below-horizon phone/⌄ cue triggers exact same Down-Bump into Spatial Device Horizon!
                 if self.home_idx == HOME_STOP_CARPLAY
                     && self.can_down_bump_devices()
-                    && (220.0..=580.0).contains(&x)
-                    && (295.0..=405.0).contains(&y)
+                    && HIT_HOME_DOWN_BUMP.contains(x, y)
                 {
                     self.open_device_horizon();
                     return;
                 }
                 // Bottom 4-bead liquid-mercury indicator jumps straight to stop 0..3
-                if (400.0..=458.0).contains(&y) && (315.0..=485.0).contains(&x) {
-                    let max_b = (HOME_ITEMS.len() - 1) as i32;
-                    let b = (((x - 346.0) / 36.0).round() as i32).clamp(0, max_b) as usize;
+                if HIT_HOME_BEADS.contains(x, y) {
+                    let b = home_bead_index_at_x(x, HOME_ITEMS.len());
                     self.home_idx = b;
                     if b != 0 {
                         self.disarm_boot_auto_launch();
                     }
                     return;
                 }
-                if x < 250.0 {
+                if x < HOME_TAP_LEFT_MAX_X {
                     self.cmd_rotate(-1);
-                } else if x > 550.0 {
+                } else if x > HOME_TAP_RIGHT_MIN_X {
                     self.cmd_rotate(1);
                 } else {
                     self.cmd_push();
@@ -667,7 +683,7 @@ impl KodoEngine {
             }
             Screen::Settings => {
                 // Unified top-left Touch Back chevron (<): collapses expanded phone row first, else returns to Home
-                if y < 64.0 && x < 72.0 {
+                if HIT_TOP_BACK.contains_half_open(x, y) {
                     if self.expanded_phone_idx.is_some() {
                         self.collapse_expanded_phone(false);
                         return;
@@ -681,8 +697,7 @@ impl KodoEngine {
                 // Mid-call top-center timer tap target (140x64 centered at 400,34) jumps straight to CarPlay
                 if self.frame.active_call_secs.is_some()
                     && self.carplay_live
-                    && (330.0..=470.0).contains(&x)
-                    && (0.0..=64.0).contains(&y)
+                    && HIT_MID_CALL_TIMER.contains(x, y)
                 {
                     if self.set_zone == SettingsZone::Adjust {
                         self.set_zone = SettingsZone::Pane;
@@ -691,7 +706,7 @@ impl KodoEngine {
                     return;
                 }
                 // Top-right live CarPlay dot + Wi-Fi jumps straight back into CarPlay
-                if y < 64.0 && (624.0..=718.0).contains(&x) && self.carplay_live {
+                if HIT_SUB_CARPLAY_STATUS.contains_x_incl_y_excl(x, y) && self.carplay_live {
                     if self.set_zone == SettingsZone::Adjust {
                         self.set_zone = SettingsZone::Pane;
                     }
@@ -713,15 +728,16 @@ impl KodoEngine {
                             exp_e,
                             self.springs.set_scroll_y.v,
                         );
-                        let act_y = exp_y + 54.0;
-                        if (y - act_y).abs() < 34.0 {
-                            self.phone_inline_action = if x < 400.0 { 0 } else { 1 };
+                        if phone_inline_action_band(exp_y).contains(x, y) {
+                            self.phone_inline_action = if x < SCREEN_CENTER_X { 0 } else { 1 };
                             self.springs.phone_inline_action_s.target =
                                 self.phone_inline_action as f32;
                             self.execute_expanded_phone_action();
                             return;
                         }
-                        if y < exp_y - 34.0 || y > exp_y + 96.0 {
+                        if y < exp_y - SETTINGS_ROW_HALF_HIT_H
+                            || y > exp_y + PHONE_INLINE_DISMISS_BELOW_DY
+                        {
                             self.collapse_expanded_phone(false);
                             return;
                         }
@@ -734,14 +750,14 @@ impl KodoEngine {
                 if self.has_active_slider_row() {
                     let y_row = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH
                         - self.springs.set_scroll_y.v;
-                    if (y - y_row).abs() < 34.0 && (270.0..=660.0).contains(&x) {
+                    if slider_expanded_hit_rect(y_row).contains(x, y) {
                         self.apply_slider_touch_x(self.set_cat_idx, self.set_row_idx, x);
                     } else {
                         self.set_zone = SettingsZone::Pane;
                     }
                     return;
                 }
-                if (64.0..142.0).contains(&y) {
+                if HIT_SETTINGS_RAIL.contains_x_incl_y_excl(x, y) {
                     if let Some(i) = settings_cat_index_at_x(x, self.settings.len()) {
                         self.collapse_expanded_phone(true);
                         self.set_cat_idx = i;
@@ -750,7 +766,7 @@ impl KodoEngine {
                         self.set_zone = SettingsZone::Rail;
                         self.sync_settings_scroll(true);
                     }
-                } else if y >= 142.0 {
+                } else if y >= SETTINGS_PANE_TOP_Y {
                     let i = ((y + self.springs.set_scroll_y.v - SET_ROW_TOP) / SET_ROW_PITCH)
                         .round() as isize;
                     let row_len = self.settings[self.set_cat_idx].rows.len() as isize;
@@ -776,8 +792,8 @@ impl KodoEngine {
                                 min, max, step, ..
                             } => {
                                 self.set_zone = SettingsZone::Adjust;
-                                if (428.0..=646.0).contains(&x) {
-                                    let norm = ((x - 448.0) / 184.0).clamp(0.0, 1.0);
+                                if (SLIDER_REST_HIT_X0..=SLIDER_REST_HIT_X1).contains(&x) {
+                                    let norm = slider_rest_x_to_norm(x);
                                     let raw = (min as f32) + norm * ((max - min) as f32);
                                     let snapped = ((raw / (step as f32)).round() as i32 * step)
                                         .clamp(min, max);
@@ -798,29 +814,28 @@ impl KodoEngine {
             }
             Screen::Fm => {
                 // Unified top-left Touch Back chevron (<) returns cleanly to Home
-                if y < 64.0 && x < 64.0 {
+                if HIT_TOP_BACK_FM.contains_half_open(x, y) {
                     self.go_screen(Screen::Home);
                     return;
                 }
                 // Mid-call top-center timer tap target (140x64 centered at 400,34) jumps straight to CarPlay
                 if self.frame.active_call_secs.is_some()
                     && self.carplay_live
-                    && (330.0..=470.0).contains(&x)
-                    && (0.0..=64.0).contains(&y)
+                    && HIT_MID_CALL_TIMER.contains(x, y)
                 {
                     self.go_screen(Screen::CarPlay);
                     return;
                 }
                 // Top-right live CarPlay dot + Wi-Fi jumps straight back into CarPlay
-                if y < 64.0 && (624.0..=718.0).contains(&x) && self.carplay_live {
+                if HIT_SUB_CARPLAY_STATUS.contains_x_incl_y_excl(x, y) && self.carplay_live {
                     self.go_screen(Screen::CarPlay);
                     return;
                 }
-                if y < 64.0 && (64.0..122.0).contains(&x) {
+                if HIT_FM_TAB.contains_half_open(x, y) {
                     self.set_audio_source(AudioSource::Fm);
                     return;
                 }
-                if y < 64.0 && (122.0..196.0).contains(&x) {
+                if HIT_USB_TAB.contains_half_open(x, y) {
                     self.set_audio_source(AudioSource::Usb);
                     return;
                 }
@@ -829,13 +844,12 @@ impl KodoEngine {
                     if self.usb_tracks.is_empty() {
                         return;
                     }
-                    if y > 345.0 {
-                        let i = ((x - 115.0) / 190.0).round() as isize;
-                        if i >= 0 && (i as usize) < self.usb_tracks.len() {
-                            self.usb_idx = i as usize;
+                    if y > AUDIO_BOTTOM_SHELF_TOP_Y {
+                        if let Some(i) = usb_track_index_at_x(x, self.usb_tracks.len()) {
+                            self.usb_idx = i;
                             self.push_action(KodoAction::UsbSelectTrack(self.usb_idx));
                         }
-                    } else if (210.0..=332.0).contains(&y) {
+                    } else if HIT_AUDIO_WAVE.contains(x, y) {
                         self.apply_fm_touch_x(x);
                     } else {
                         self.usb_playing = !self.usb_playing;
@@ -844,7 +858,7 @@ impl KodoEngine {
                     return;
                 }
 
-                if y > 345.0 {
+                if y > AUDIO_BOTTOM_SHELF_TOP_Y {
                     let mut best = 0usize;
                     let mut best_d = f32::MAX;
                     for i in 0..FM_PRESETS.len() {
@@ -857,7 +871,7 @@ impl KodoEngine {
                     self.fm_mode = FmMode::Presets;
                     self.preset_idx = best;
                     self.set_tuned_freq(FM_PRESETS[best].freq);
-                } else if (210.0..=332.0).contains(&y) {
+                } else if HIT_AUDIO_WAVE.contains(x, y) {
                     self.apply_fm_touch_x(x);
                 }
             }
@@ -868,11 +882,11 @@ impl KodoEngine {
         if self.audio_source == AudioSource::Usb {
             if let Some(trk) = self.usb_tracks.get_mut(self.usb_idx) {
                 let max_pos = (trk.dur_s - 1.0).max(0.0);
-                trk.pos_s = (((x - 36.0) / 728.0) * trk.dur_s).clamp(0.0, max_pos);
+                trk.pos_s = (audio_wave_x_to_frac(x) * trk.dur_s).clamp(0.0, max_pos);
             }
         } else {
-            let pct = ((x - 36.0) / 728.0).clamp(0.02, 0.98);
-            let raw_freq = 87.5 + pct * (108.5 - 87.5);
+            let pct = audio_wave_x_to_frac(x).clamp(0.02, 0.98);
+            let raw_freq = FM_FREQ_MIN + pct * FM_FREQ_SPAN;
             let odd_tenth = (((raw_freq - 0.1) * 5.0).round() / 5.0 + 0.1).clamp(87.9, 107.9);
             let new_freq = (odd_tenth * 10.0).round() / 10.0;
             self.fm_mode = FmMode::FineTune;
@@ -897,7 +911,7 @@ impl KodoEngine {
             min, max, step, ..
         } = row.kind
         {
-            let norm = ((x - 296.0) / 330.0).clamp(0.0, 1.0);
+            let norm = slider_expand_x_to_norm(x);
             let raw = (min as f32) + norm * ((max - min) as f32);
             let snapped = ((raw / (step as f32)).round() as i32 * step).clamp(min, max);
             self.set_setting_slider(cat_idx, row_idx, snapped);

@@ -12,9 +12,13 @@ use crate::state::{
     CarPlayLinkStatus, KodoEngine, KodoFrameState, MapGuidanceUiState, UsbDriveState,
     HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, PAIRING_WINDOW_SECS,
 };
+use crate::layout::{
+    device_dot_x, HOME_DOWN_CHEVRON_Y, HORIZON_BREADCRUMB_CHEVRON_Y, HORIZON_BREADCRUMB_Y,
+    PAIRING_CTA_RETRY_Y, PAIRING_CTA_STOP_Y,
+};
 use crate::tokens::{
-    rgba, DEVICE_DOT_HEIGHT, DEVICE_DOT_PITCH, DEVICE_DOT_Y, FONT_ACTION, FONT_BODY_LG,
-    FONT_CAPTION, FONT_HERO_PAIR, FONT_HOME_HERO, FONT_MICRO, FONT_ROW_TITLE, FONT_SUBHEAD,
+    rgba, DEVICE_DOT_HEIGHT, DEVICE_DOT_Y, FONT_ACTION, FONT_BODY_LG, FONT_CAPTION,
+    FONT_HERO_PAIR, FONT_HOME_HERO, FONT_MICRO, FONT_ROW_TITLE, FONT_SUBHEAD, HINGE_HOME_Y,
     RGB_AMBER_FOCUS, RGB_AMBER_WARM, RGB_ICE_CYAN, RGB_MINT_CONNECTED, RGB_MINT_GLOW,
     RGB_SLATE_LIGHT, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_TEXT_SUB, RGB_WHITE, SCREEN_CENTER_X,
     STROKE_HAIRLINE, STROKE_STANDARD, SUB_HORIZON_Y,
@@ -79,7 +83,7 @@ impl KodoRenderer {
                 None
             };
             self.ribbons.push_tinted_curved_horizon(
-                266.0,
+                HINGE_HOME_Y,
                 19.0,
                 horiz_rgb,
                 prog_frac,
@@ -90,8 +94,8 @@ impl KodoRenderer {
             if any_connecting && pair_m < 0.20 {
                 let flow_t = (f.time_s * 0.72).rem_euclid(1.0);
                 let px = 120.0 + 560.0 * flow_t;
-                let hnx = (px - 400.0) / 350.0;
-                let py = 266.0 + hnx * hnx * 19.0;
+                let hnx = (px - SCREEN_CENTER_X) / 350.0;
+                let py = HINGE_HOME_Y + hnx * hnx * 19.0;
                 let edge_fade = (flow_t * PI).sin();
                 self.ribbons.push_radial_glow(
                     px,
@@ -193,7 +197,7 @@ impl KodoRenderer {
             };
 
             if i == HOME_STOP_CARPLAY && dive > 0.005 {
-                let y = 217.0 + (38.0 - 217.0) * dive_e;
+                let y = 217.0 + (HORIZON_BREADCRUMB_Y - 217.0) * dive_e;
                 let sz = (FONT_HOME_HERO + (FONT_MICRO - FONT_HOME_HERO) * dive_e).round();
                 let a = (1.0 + (0.72 - 1.0) * dive_e)
                     * (0.28 + 0.72 * smooth_f)
@@ -213,7 +217,7 @@ impl KodoRenderer {
                     let up_a = smoothstep(0.45, 1.0, dive) * 0.66 * text_alpha;
                     self.ribbons.push_small_chevron_v(
                         SCREEN_CENTER_X,
-                        18.0,
+                        HORIZON_BREADCRUMB_CHEVRON_Y,
                         6.8,
                         3.2,
                         true,
@@ -357,8 +361,8 @@ impl KodoRenderer {
                         if f.can_down_bump_devices {
                             let bob = (f.time_s * 2.2).sin() * 1.4;
                             self.ribbons.push_small_chevron_v(
-                                400.0,
-                                386.0 + bob + sub_lift,
+                                SCREEN_CENTER_X,
+                                HOME_DOWN_CHEVRON_Y + bob + sub_lift,
                                 9.0,
                                 3.8,
                                 false,
@@ -667,13 +671,11 @@ impl KodoRenderer {
             }
 
             // Bottom device stop capsule dots (+20% car-scale: y = 434, pitch = 26)
-            let sx = SCREEN_CENTER_X
-                - ((total_stops.saturating_sub(1)) as f32 * DEVICE_DOT_PITCH) * 0.5;
             for idx in 0..total_stops {
                 let df = (1.0 - (idx as f32 - f.dev_pos_s).abs()).max(0.0);
                 let w = DEVICE_DOT_HEIGHT + df * 15.8;
                 self.ribbons.push_capsule_dot(
-                    sx + (idx as f32) * DEVICE_DOT_PITCH,
+                    device_dot_x(idx, total_stops),
                     DEVICE_DOT_Y,
                     w,
                     DEVICE_DOT_HEIGHT,
@@ -740,7 +742,7 @@ impl KodoRenderer {
                 self.text.push_text(
                     rem.as_str(),
                     370.0,
-                    420.0,
+                    PAIRING_CTA_STOP_Y,
                     FontWeight::Regular,
                     FONT_MICRO,
                     TextAlign::Right,
@@ -749,7 +751,7 @@ impl KodoRenderer {
                 self.text.push_text(
                     "·",
                     388.0,
-                    420.0,
+                    PAIRING_CTA_STOP_Y,
                     FontWeight::Regular,
                     FONT_MICRO,
                     TextAlign::Center,
@@ -758,7 +760,7 @@ impl KodoRenderer {
                 self.text.push_text(
                     "Stop",
                     440.0,
-                    420.0,
+                    PAIRING_CTA_STOP_Y,
                     FontWeight::Medium,
                     FONT_ACTION,
                     TextAlign::Center,
@@ -766,7 +768,7 @@ impl KodoRenderer {
                 );
                 self.ribbons.push_tapered_h_beam(
                     440.0,
-                    442.0,
+                    PAIRING_CTA_STOP_Y + 22.0,
                     44.0,
                     STROKE_HAIRLINE,
                     4.2,
@@ -787,7 +789,7 @@ impl KodoRenderer {
                 self.text.push_text(
                     "Pair Again",
                     SCREEN_CENTER_X,
-                    424.0,
+                    PAIRING_CTA_RETRY_Y,
                     FontWeight::Medium,
                     FONT_SUBHEAD,
                     TextAlign::Center,
@@ -795,7 +797,7 @@ impl KodoRenderer {
                 );
                 self.ribbons.push_tapered_h_beam(
                     SCREEN_CENTER_X,
-                    446.0,
+                    PAIRING_CTA_RETRY_Y + 22.0,
                     78.0,
                     STROKE_HAIRLINE,
                     4.2,

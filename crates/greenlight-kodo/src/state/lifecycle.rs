@@ -224,7 +224,7 @@ impl KodoEngine {
         self.confirm_focus_right = default_right;
         self.springs
             .confirm_focus_x
-            .snap(if default_right { 540.0 } else { 260.0 });
+            .snap(crate::layout::confirm_focus_target_x(default_right));
         self.sync_frame_immediate();
     }
 

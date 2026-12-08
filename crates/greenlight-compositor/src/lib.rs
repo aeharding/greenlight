@@ -1,4 +1,4 @@
-//! Greenlight OS Compositor State Machine & Emergency CPU Framebuffer Fallback
+//! Greenlight OS Compositor Surface State Machine & Shared Display Types
 //!
 //! Enforces the safety invariant: whenever `reverse_engaged` is true,
 //! `ActiveSurface::BackupCamera` unconditionally overrides every projection
@@ -105,19 +105,6 @@ impl CompositorState {
     }
 }
 
-/// Software XRGB/BGRA8888 canvas helper for emergency CPU DRM/KMS fallback rendering.
-pub struct Canvas<'a> {
-    pub width: usize,
-    pub height: usize,
-    pub pixels: &'a mut [u32],
-}
-
-impl<'a> Canvas<'a> {
-    pub fn clear(&mut self, bgra: u32) {
-        self.pixels.fill(bgra);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,91 +154,5 @@ mod tests {
         );
         comp.set_projection_connected(ProjectionKind::AndroidAuto, false);
         assert_eq!(comp.active_surface(), ActiveSurface::Launcher);
-    }
-
-    #[test]
-    fn backup_camera_blits_live_camera_frame_immediately_and_honors_fmvss111() {
-        let mut renderer = ui::UiRenderer::new();
-        let hw = ui::HardwareStatus {
-            brightness: 5000,
-            camera_streaming: true,
-            ..Default::default()
-        };
-        let cam_frame = vec![0xff_00_cc_44; ui::SCREEN_W * ui::SCREEN_H];
-        let mut out = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
-        {
-            let mut c = Canvas {
-                width: ui::SCREEN_W,
-                height: ui::SCREEN_H,
-                pixels: &mut out,
-            };
-            renderer.render(
-                &mut c,
-                ui::ActiveView::BackupCamera,
-                &hw,
-                60.0,
-                None,
-                Some(&cam_frame),
-            );
-        }
-        assert!(out.iter().all(|&p| p == 0xff_00_cc_44));
-
-        // Without CVBS signal, emergency fallback clears strictly to pure black (never fake imagery).
-        {
-            let mut c = Canvas {
-                width: ui::SCREEN_W,
-                height: ui::SCREEN_H,
-                pixels: &mut out,
-            };
-            renderer.render(&mut c, ui::ActiveView::BackupCamera, &hw, 60.0, None, None);
-        }
-        assert!(out.iter().all(|&p| p == 0xff00_0000));
-    }
-
-    #[test]
-    fn emergency_fallback_blits_live_carplay_and_blacks_out_non_camera_views() {
-        let mut renderer = ui::UiRenderer::new();
-        let hw = ui::HardwareStatus::default();
-        let proj = vec![0xff_80_a0_c0; ui::SCREEN_W * ui::SCREEN_H];
-        let mut out = vec![0u32; ui::SCREEN_W * ui::SCREEN_H];
-
-        {
-            let mut c = Canvas {
-                width: ui::SCREEN_W,
-                height: ui::SCREEN_H,
-                pixels: &mut out,
-            };
-            renderer.render(
-                &mut c,
-                ui::ActiveView::CarPlay,
-                &hw,
-                60.0,
-                Some(&proj),
-                None,
-            );
-        }
-        assert!(out.iter().all(|&p| p == 0xff_80_a0_c0));
-
-        let non_live_views = [
-            ui::ActiveView::Home(ui::HomeTile::CarPlay),
-            ui::ActiveView::CarPlay,
-            ui::ActiveView::Entertainment,
-            ui::ActiveView::Navigation,
-            ui::ActiveView::Settings(ui::SettingsTab::Display),
-            ui::ActiveView::Settings(ui::SettingsTab::System),
-        ];
-        for v in non_live_views {
-            out.fill(0xff_11_22_33);
-            let mut c = Canvas {
-                width: ui::SCREEN_W,
-                height: ui::SCREEN_H,
-                pixels: &mut out,
-            };
-            renderer.render(&mut c, v, &hw, 60.0, None, None);
-            assert!(
-                c.pixels.iter().all(|&p| p == 0xff00_0000),
-                "legacy view {v:?} must clear to pure black in emergency fallback"
-            );
-        }
     }
 }

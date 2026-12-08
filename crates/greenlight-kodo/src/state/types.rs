@@ -9,12 +9,10 @@ use super::data::{
 use super::pose::{pose_to_mvp_800x480, project_plane_point_800x480};
 
 pub const MORPH_N: usize = 48;
-pub const SET_ROW_TOP: f32 = 184.0;
-pub const SET_ROW_PITCH: f32 = 70.0;
-pub const SET_VISIBLE_ROWS: usize = 4;
-
-pub const STANDBY_ROW_TOP: f32 = 224.0;
-pub const STANDBY_ROW_PITCH: f32 = 68.0;
+pub use crate::layout::{
+    SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP,
+    VOL_TOUCH_Y_BOT, VOL_TOUCH_Y_TOP,
+};
 pub const PAIRING_WINDOW_SECS: f32 = 120.0;
 pub const MAX_PAIRED_DEVICES_UI: usize = 8;
 /// Seconds before disconnected Home Stop 0 transitions `"Connecting…"` -> `"Waiting for iPhone"`.
@@ -64,9 +62,6 @@ pub const VOL_ARC_STROKE_W: f32 = crate::tokens::VOL_ARC_THICK;
 pub const VOL_ICON_X: f32 = 674.0;
 pub const VOL_ICON_Y: f32 = 240.0;
 pub const VOL_ICON_SIZE: f32 = crate::tokens::VOL_ICON_SIZE;
-/// Macro Right Crescent vertical span (`240 ± 404 * sin(0.505) ≈ 44..436`, 392 px tall).
-pub const VOL_TOUCH_Y_TOP: f32 = 44.0;
-pub const VOL_TOUCH_Y_BOT: f32 = 436.0;
 /// Perceptual audio taper exponent (`v^0.68`, strictly monotonic `0 -> 0`, `1 -> 1`).
 pub const VOL_PERCEPTUAL_TAPER_EXP: f32 = crate::tokens::VOL_TAPER_EXP;
 

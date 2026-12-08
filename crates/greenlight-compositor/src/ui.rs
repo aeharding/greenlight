@@ -1,18 +1,11 @@
-//! Greenlight OS Shared Display Types & FMVSS 111 Emergency CPU Fallback (800×480 BGRA).
+//! Greenlight OS Shared Display View & Telemetry Types (`800×480`).
 //!
-//! Primary UI rendering runs exclusively on Vivante GC2000 `etnaviv` GLES2 (`greenlight-kodo`).
-//! This module retains only:
-//! - Shared view/status types (`ActiveView`, `HomeTile`, `SettingsTab`, `HardwareStatus`)
-//! - A zero-allocation FMVSS 111 emergency CPU fallback (`UiRenderer`) that blits live ADV7180
-//!   Backup Camera or live CarPlay SHM frames directly and clears to pure `#000000` black
-//!   otherwise (all legacy CPU Home/Settings/FM dashboards and bitmap fonts removed).
-
-use crate::Canvas;
+//! Primary UI rendering runs exclusively on Vivante GC2000 `etnaviv` GLES2 (`greenlight-kodo`),
+//! while `mzd-kit`'s `mzdd` owns crash-only Layer-1 DRM Reverse failover. This module retains only
+//! the shared view/status types (`ActiveView`, `HomeTile`, `SettingsTab`, `HardwareStatus`).
 
 pub const SCREEN_W: usize = 800;
 pub const SCREEN_H: usize = 480;
-
-const PURE_BLACK_XRGB: u32 = 0xff00_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeTile {
@@ -160,52 +153,6 @@ impl Default for HardwareStatus {
             camera_streaming: false,
             clock_hour: 0,
             clock_min: 0,
-        }
-    }
-}
-
-/// Zero-allocation FMVSS 111 emergency CPU fallback renderer.
-///
-/// Only active if Vivante GC2000 `etnaviv` GLES2 is unavailable:
-/// - `ActiveView::BackupCamera`: direct memcpy of live ADV7180 CVBS frame, or pure `#000000` black
-///   if no signal is locked (never synthetic/demo imagery).
-/// - `ActiveView::CarPlay`: direct memcpy of live CarPlay SHM frame when active, else `#000000`.
-/// - All other views: pure `#000000` black.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct UiRenderer;
-
-impl UiRenderer {
-    pub fn new() -> Self {
-        Self
-    }
-
-    pub fn render(
-        &mut self,
-        c: &mut Canvas<'_>,
-        view: ActiveView,
-        _hw: &HardwareStatus,
-        _measured_fps: f32,
-        live_projection: Option<&[u32]>,
-        live_camera: Option<&[u32]>,
-    ) {
-        match view {
-            ActiveView::BackupCamera => {
-                if let Some(frame) = live_camera {
-                    let n = c.pixels.len().min(frame.len());
-                    c.pixels[..n].copy_from_slice(&frame[..n]);
-                } else {
-                    c.clear(PURE_BLACK_XRGB);
-                }
-            }
-            ActiveView::CarPlay => {
-                if let Some(frame) = live_projection {
-                    let n = c.pixels.len().min(frame.len());
-                    c.pixels[..n].copy_from_slice(&frame[..n]);
-                } else {
-                    c.clear(PURE_BLACK_XRGB);
-                }
-            }
-            _ => c.clear(PURE_BLACK_XRGB),
         }
     }
 }

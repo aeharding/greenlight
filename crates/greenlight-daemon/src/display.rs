@@ -10,12 +10,11 @@
 
 use crate::health::DaemonHealthGate;
 use crate::kodo_host::kodo_frame_to_active_view;
-use greenlight_compositor::ui::{ActiveView, HardwareStatus, SCREEN_H, SCREEN_W};
+use greenlight_compositor::ui::{ActiveView, SCREEN_H, SCREEN_W};
 use greenlight_kodo::state::KodoEngine;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::ptr;
-use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -582,24 +581,16 @@ pub struct CpuPresentArgs<'a> {
     pub engine: &'a KodoEngine,
     pub rev_hw: bool,
     pub now_live_cp: bool,
-    pub carplay_live: bool,
     pub shm_carplay_live: bool,
     pub proj_frame_updated: bool,
     pub proj_buf: &'a [u32],
     pub cam_live: bool,
     pub cam_buf: &'a [u32],
-    pub ui_status: &'a Mutex<HardwareStatus>,
-    pub dt: f32,
     pub frame_start: Instant,
 }
 
 impl CpuDrmDisplay {
-    pub fn open(
-        _engine: &KodoEngine,
-        _init_rev: bool,
-        _ui_status: &Mutex<HardwareStatus>,
-        health_gate: &mut DaemonHealthGate,
-    ) -> Self {
+    pub fn open(health_gate: &mut DaemonHealthGate) -> Self {
         let mut drm = DrmDisplay::open();
         let last_frame = if let Some(ref mut disp) = drm {
             disp.present_black();
@@ -613,10 +604,7 @@ impl CpuDrmDisplay {
         Self { drm, last_frame }
     }
 
-    pub fn set_measured_fps(&mut self, _fps: f32) {}
-
     pub fn present_frame(&mut self, args: CpuPresentArgs<'_>) -> bool {
-        let _ = (args.dt, args.carplay_live, args.ui_status);
         let rendered_view = kodo_frame_to_active_view(args.engine, args.rev_hw);
         let frame_pixels = SCREEN_W * SCREEN_H;
 

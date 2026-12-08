@@ -38,7 +38,12 @@ pub fn settings_row_screen_y(
         if i == row_idx {
             return cur_y - scroll_y;
         }
-        cur_y += SET_ROW_PITCH + if is_exp { expand_e * 66.0 } else { 0.0 };
+        cur_y += SET_ROW_PITCH
+            + if is_exp {
+                expand_e * crate::layout::PHONE_INLINE_EXPAND_EXTRA_H
+            } else {
+                0.0
+            };
     }
     SET_ROW_TOP + (row_idx as f32) * SET_ROW_PITCH - scroll_y
 }

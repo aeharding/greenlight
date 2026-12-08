@@ -1029,8 +1029,7 @@ impl RibbonBatcher {
         if takeover_w <= 0.01 || vis <= 0.005 {
             return;
         }
-        let sx0 = 448.0 + (296.0 - 448.0) * takeover_w;
-        let sx1 = 632.0 + (626.0 - 632.0) * takeover_w;
+        let (sx0, sx1) = crate::layout::slider_track_bounds(takeover_w);
         let fill_x = sx0 + (sx1 - sx0) * slider_norm;
         let steps = 44usize;
         let silk_rgb = [
@@ -1119,8 +1118,10 @@ impl RibbonBatcher {
 
     /// Unified sub-screen top-left hairline Back chevron `<` at `(36, 34)` (+16% car-scale).
     pub fn push_back_chevron(&mut self, color: [f32; 4]) {
-        self.push_segment(42.0, 22.5, 30.5, 34.0, 2.8, color, true);
-        self.push_segment(30.5, 34.0, 42.0, 45.5, 2.8, color, true);
+        let cx = crate::layout::BACK_CHEVRON_X;
+        let cy = crate::layout::BACK_CHEVRON_Y;
+        self.push_segment(cx + 6.0, cy - 11.5, cx - 5.5, cy, 2.8, color, true);
+        self.push_segment(cx - 5.5, cy, cx + 6.0, cy + 11.5, 2.8, color, true);
     }
 
     /// Seamless outward semicircular round cap at `(cx, cy)` facing outward along unit `(tx, ty)`.

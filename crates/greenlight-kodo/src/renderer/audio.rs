@@ -3,10 +3,11 @@
 use core::fmt::Write;
 
 use super::{day_mix, format_mm_ss, KodoRenderer};
+use crate::layout::{usb_track_center_x, AUDIO_WAVE_X0};
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::{smoothstep, RibbonBatcher};
 use crate::state::{
-    AudioSource, FmMode, KodoEngine, KodoFrameState, UsbDriveState,
+    freq_to_x, preset_center_x, AudioSource, FmMode, KodoEngine, KodoFrameState, UsbDriveState,
 };
 use crate::tokens::{
     rgba, EDGE_MARGIN_LEFT_X, EDGE_MARGIN_RIGHT_X, FONT_ACTION, FONT_BODY, FONT_BODY_LG,
@@ -109,9 +110,9 @@ impl KodoRenderer {
             for (idx, &nx) in node_xs.iter().enumerate() {
                 let actual_x = presets
                     .get(idx)
-                    .map(|p| 36.0 + ((p.freq - 87.5) / 21.0).clamp(0.02, 0.98) * 728.0)
+                    .map(|p| freq_to_x(p.freq))
                     .unwrap_or(nx);
-                let ny = RibbonBatcher::silk_wave_y(actual_x, 266.0, f.fm_needle_x, live_amp, f.time_s);
+                let ny = RibbonBatcher::silk_wave_y(actual_x, HINGE_HOME_Y, f.fm_needle_x, live_amp, f.time_s);
                 let boost = (-(f.fm_needle_x - actual_x).abs() * 0.12).exp();
                 let a_base = fm_only * fm_vis * day_boost * 0.92;
                 self.ribbons.push_radial_glow(
@@ -212,7 +213,7 @@ impl KodoRenderer {
                 format_mm_ss(&mut self.str_buf, f.usb_pos_s);
                 self.text.push_text(
                     self.str_buf.as_str(),
-                    36.0,
+                    AUDIO_WAVE_X0,
                     SUB_HORIZON_Y,
                     FontWeight::Regular,
                     FONT_MICRO,
@@ -231,7 +232,7 @@ impl KodoRenderer {
                 );
 
                 for (i, t_item) in tracks.iter().take(4).enumerate() {
-                    let cx = 115.0 + i as f32 * 190.0;
+                    let cx = usb_track_center_x(i);
                     let is_cur = i == f.usb_idx;
                     let (tw, tsz, tc) = if is_cur {
                         (FontWeight::Medium, FONT_BODY_LG, rgba(RGB_WHITE, plane_alpha))
@@ -397,7 +398,7 @@ impl KodoRenderer {
 
             // Frequency scale numerals (88, 92, 96, 100, 104, 108)
             for freq_tick in [88u32, 92, 96, 100, 104, 108] {
-                let x = 36.0 + ((freq_tick as f32 - 87.5) / 21.0).clamp(0.02, 0.98) * 728.0;
+                let x = freq_to_x(freq_tick as f32);
                 let near = (x - f.fm_needle_x).abs() < 44.0;
                 let col = if near {
                     rgba(RGB_WHITE, plane_alpha)
@@ -446,7 +447,7 @@ impl KodoRenderer {
                 1.0
             };
             for (i, p) in presets.iter().enumerate() {
-                let cx = 68.0 + i as f32 * 132.8;
+                let cx = preset_center_x(i);
                 let is_foc = !is_fine && i == f.preset_idx;
                 let a = plane_alpha * preset_dim;
                 self.str_buf.clear();

@@ -138,7 +138,6 @@ impl DisplayBackend {
     fn open(
         engine: &mut KodoEngine,
         init_rev: bool,
-        hw_status: &Arc<Mutex<HardwareStatus>>,
         health_gate: &mut DaemonHealthGate,
     ) -> Self {
         match KodoGlesHost::try_open() {
@@ -150,19 +149,16 @@ impl DisplayBackend {
             }
             Err(e) => {
                 gl_warn!("GREENLIGHT_KODO_GLES_FALLBACK: {e} (using CPU DRM)");
-                let mut cpu = CpuDrmDisplay::open(engine, init_rev, hw_status, health_gate);
+                let mut cpu = CpuDrmDisplay::open(health_gate);
                 let _ = cpu.present_frame(CpuPresentArgs {
                     engine,
                     rev_hw: init_rev,
                     now_live_cp: false,
-                    carplay_live: false,
                     shm_carplay_live: false,
                     proj_frame_updated: false,
                     proj_buf: &[],
                     cam_live: false,
                     cam_buf: &[],
-                    ui_status: hw_status,
-                    dt: 1.0 / 60.0,
                     frame_start: Instant::now(),
                 });
                 health_gate.mark_drm_painted("cpu_drm");
@@ -573,7 +569,7 @@ pub fn run_cmu_supervisor() {
 
     // 3. Open Vivante GC2000 GLES2 (`$MZD_DRM_DEVICE`) or CPU DRM fallback and paint Frame 0.
     let hw_status = Arc::new(Mutex::new(HardwareStatus::default()));
-    let mut backend = DisplayBackend::open(&mut engine, init_rev, &hw_status, &mut health_gate);
+    let mut backend = DisplayBackend::open(&mut engine, init_rev, &mut health_gate);
     let backend_tag = if backend.is_kodo_gles() {
         "kodo_gles2"
     } else {
@@ -1905,14 +1901,11 @@ pub fn run_cmu_supervisor() {
                     engine: &engine,
                     rev_hw,
                     now_live_cp: in_live_carplay,
-                    carplay_live,
                     shm_carplay_live,
                     proj_frame_updated,
                     proj_buf: &proj_buf,
                     cam_live: cam_locked,
                     cam_buf: &cam_buf,
-                    ui_status: &hw_status,
-                    dt,
                     frame_start: now,
                 }) {
                     fps_tracker.record_frame(0, false);
@@ -1938,8 +1931,7 @@ pub fn run_cmu_supervisor() {
                         if rep.anomaly { " anomaly=1" } else { "" }
                     );
                 }
-                DisplayBackend::CpuDrm(cpu) => {
-                    cpu.set_measured_fps(rep.fps);
+                DisplayBackend::CpuDrm(_) => {
                     gl_log!(
                         "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf=false overlay_frames=0 kodo_gles2=false)",
                         rep.fps,

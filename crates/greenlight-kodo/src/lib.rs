@@ -13,6 +13,7 @@ pub const SCREEN_W: u32 = 800;
 pub const SCREEN_H: u32 = 480;
 
 pub mod hal_bridge;
+pub mod layout;
 pub mod msdf;
 pub mod platform;
 pub mod renderer;

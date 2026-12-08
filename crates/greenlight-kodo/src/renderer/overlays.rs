@@ -5,6 +5,10 @@ use std::f32::consts::PI;
 
 use super::geometry::{concept7_motion, concept7_night_accent, smoothstep};
 use super::{day_mix, format_mm_ss, KodoRenderer, ORTHO_800X480};
+use crate::layout::{
+    FM_TAB_TEXT_X, HOME_STATUS_DOT_X, HOME_WIFI_X, SUB_STATUS_DOT_OFFSET_X, SUB_WIFI_MAX_X,
+    USB_TAB_TEXT_X, VOL_VEIL_SCISSOR_W, VOL_VEIL_SCISSOR_X,
+};
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::gl::*;
 use crate::state::{
@@ -770,29 +774,41 @@ impl KodoRenderer {
             let breath = 0.5 + 0.5 * (f.time_s * 1.8).sin();
             if f.carplay_live {
                 self.ribbons.push_disc(
-                    38.0,
+                    HOME_STATUS_DOT_X,
                     TOP_BAR_Y,
                     11.0 + 1.7 * breath,
                     rgba(RGB_EMERALD_DOT, (0.16 + 0.14 * breath) * a),
                 );
-                self.ribbons
-                    .push_disc(38.0, TOP_BAR_Y, RADIUS_STATUS_DOT, rgba(RGB_EMERALD_DOT, a));
+                self.ribbons.push_disc(
+                    HOME_STATUS_DOT_X,
+                    TOP_BAR_Y,
+                    RADIUS_STATUS_DOT,
+                    rgba(RGB_EMERALD_DOT, a),
+                );
             } else if f.carplay_status == CarPlayLinkStatus::Connecting {
                 // Gentle breathing mint whisper while awaiting First IDR (NEVER solid emerald, #43)
                 let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
                 self.ribbons.push_disc(
-                    38.0,
+                    HOME_STATUS_DOT_X,
                     TOP_BAR_Y,
                     RADIUS_STATUS_DOT,
                     rgba(RGB_MINT_GLOW, (0.52 + 0.36 * conn_breath) * a),
                 );
             } else if f.carplay_status == CarPlayLinkStatus::Fault {
                 // Calm amber (#F59E0B) indicator on radio / MFi fault (#28)
-                self.ribbons
-                    .push_disc(38.0, TOP_BAR_Y, 5.8, rgba(RGB_AMBER_FOCUS, a));
+                self.ribbons.push_disc(
+                    HOME_STATUS_DOT_X,
+                    TOP_BAR_Y,
+                    5.8,
+                    rgba(RGB_AMBER_FOCUS, a),
+                );
             } else {
-                self.ribbons
-                    .push_disc(38.0, TOP_BAR_Y, RADIUS_STATUS_DOT, rgba(RGB_DOT_OFFLINE, a));
+                self.ribbons.push_disc(
+                    HOME_STATUS_DOT_X,
+                    TOP_BAR_Y,
+                    RADIUS_STATUS_DOT,
+                    rgba(RGB_DOT_OFFLINE, a),
+                );
             }
             let wifi_col = if f.carplay_live {
                 rgba(RGB_WIFI_ONLINE, 0.94 * a)
@@ -802,7 +818,8 @@ impl KodoRenderer {
             } else {
                 rgba(RGB_WIFI_OFFLINE, day_mix(0.56, 0.76, f.day_w) * a)
             };
-            self.ribbons.push_wifi_icon(68.0, TOP_BAR_Y, 1.16, wifi_col);
+            self.ribbons
+                .push_wifi_icon(HOME_WIFI_X, TOP_BAR_Y, 1.16, wifi_col);
 
             // Real local date (when clock_valid) + CAN ambient temp (when present); NEVER hardcoded "SAT · DEC 5"!
             self.str_buf.clear();
@@ -846,11 +863,11 @@ impl KodoRenderer {
 
         // 3b. Top-right CarPlay dot/Wi-Fi + optional active call timer (Settings & FM/USB)
         let sub_wifi_x = if f.clock_valid {
-            (EDGE_MARGIN_RIGHT_X - clock_rendered_w - 28.0).min(670.0)
+            (EDGE_MARGIN_RIGHT_X - clock_rendered_w - 28.0).min(SUB_WIFI_MAX_X)
         } else {
             750.0
         };
-        let sub_dot_x = sub_wifi_x - 26.0;
+        let sub_dot_x = sub_wifi_x - SUB_STATUS_DOT_OFFSET_X;
         if sub_non_standby_w > 0.02 {
             let a = vis * sub_non_standby_w;
             let dot_col = if f.carplay_live {
@@ -914,7 +931,7 @@ impl KodoRenderer {
             let dim_src = day_mix(0.54, 0.72, f.day_w);
             self.text.push_text(
                 "FM",
-                74.0,
+                FM_TAB_TEXT_X,
                 TOP_BAR_Y,
                 if !is_usb { FontWeight::Medium } else { FontWeight::Regular },
                 FONT_BODY_LG,
@@ -923,7 +940,7 @@ impl KodoRenderer {
             );
             self.text.push_text(
                 "USB",
-                138.0,
+                USB_TAB_TEXT_X,
                 TOP_BAR_Y,
                 if is_usb { FontWeight::Medium } else { FontWeight::Regular },
                 FONT_BODY_LG,
@@ -1016,7 +1033,12 @@ impl KodoRenderer {
             let gl = &self.gl;
             unsafe {
                 (gl.enable)(GL_SCISSOR_TEST);
-                (gl.scissor)(528, 0, 272, SCREEN_H as GLsizei);
+                (gl.scissor)(
+                    VOL_VEIL_SCISSOR_X,
+                    0,
+                    VOL_VEIL_SCISSOR_W,
+                    SCREEN_H as GLsizei,
+                );
                 (gl.enable)(GL_BLEND);
                 (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                 (gl.use_program)(vol_veil.prog);
