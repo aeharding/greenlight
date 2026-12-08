@@ -13,20 +13,22 @@
 //!   GBM_BO_USE_RENDERING`) with per-BO cached KMS `fb_id` (`gbm_bo_set_user_data`) and
 //!   blocking `poll()` + `drmModePageFlip` + `drmHandleEvent` tracking exact kernel VSYNC
 //!   `frame_delta_us` and flagging `missed_vsync` when `> 17_500 us`.
-//! - **Zero-copy CODA960 CarPlay video**: `EglDmabufImporter` caches `EGLImageKHR` handles
-//!   created via `eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT)` for `NV12` / `YU12` frames with
-//!   `EGL_ITU_REC709_EXT` + `EGL_YUV_NARROW_RANGE_EXT` hints and binds them to
-//!   `GL_TEXTURE_EXTERNAL_OES` via `glEGLImageTargetTexture2DOES`.
+//! - **Zero-copy DMABUF video & camera**: `EglDmabufImporter` delegates all
+//!   `EGL_EXT_image_dma_buf_import(_modifiers)` handling to `mzd-dmabuf-egl` using
+//!   `DrmEglSurface`'s already-loaded EGL/GLES2 function table (zero duplicate `dlopen`) while
+//!   pinning `Arc<EglDisplayOwner>` so every `EGLImageKHR` is destroyed before `eglTerminate`.
 //! - **0ms FMVSS 111 Reverse preemption**: `disable_overlay_plane()` / `preempt_for_reverse()`
 //!   executes a single immediate `drmModeSetPlane(fd, overlay_plane_id, 0, ...)` matching
 //!   `crates/greenlight-daemon/src/display.rs`.
 
 use crate::platform::{
-    build_dmabuf_egl_attribs_with_modifier, compute_swap_telemetry, ExternalVideoFrame, GlSurface,
-    PageFlipTracker, SwapTelemetry, DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12, DRM_FORMAT_RGB565,
-    DRM_FORMAT_XRGB8888, DRM_FORMAT_YUV420, EGL_LINUX_DMA_BUF_EXT, EGL_NONE,
+    DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, GlSurface, PageFlipTracker, SwapTelemetry,
+    compute_swap_telemetry,
 };
-use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr};
+use core::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
+use mzd_dmabuf_egl::{
+    DRM_FORMAT_NV12, DRM_FORMAT_YUV420, DmabufFrameDesc, EGL_NONE, EglGlesProcs, TextureTarget,
+};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -67,21 +69,10 @@ const EGL_STENCIL_SIZE: i32 = 0x3026;
 const EGL_NATIVE_VISUAL_ID: i32 = 0x302E;
 const EGL_RENDERABLE_TYPE: i32 = 0x3040;
 const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098;
-const EGL_EXTENSIONS: i32 = 0x3055;
 
 const GL_VENDOR: u32 = 0x1F00;
 const GL_RENDERER: u32 = 0x1F01;
 const GL_VERSION: u32 = 0x1F02;
-const GL_TEXTURE_2D: u32 = 0x0DE1;
-const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
-const GL_TEXTURE0: u32 = 0x84C0;
-const GL_ACTIVE_TEXTURE: u32 = 0x84E0;
-const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
-const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
-const GL_TEXTURE_WRAP_S: u32 = 0x2802;
-const GL_TEXTURE_WRAP_T: u32 = 0x2803;
-const GL_LINEAR: i32 = 0x2601;
-const GL_CLAMP_TO_EDGE: i32 = 0x812F;
 
 // ---------------------------------------------------------------------------
 // Opaque & C-Layout FFI Types (libdrm 2.4.114 / Mesa GBM / Khronos EGL)
@@ -94,12 +85,10 @@ type EglDisplay = *mut c_void;
 type EglConfig = *mut c_void;
 type EglContext = *mut c_void;
 type EglSurface = *mut c_void;
-type EglImageKhr = *mut c_void;
 
 const EGL_NO_DISPLAY: EglDisplay = ptr::null_mut();
 const EGL_NO_CONTEXT: EglContext = ptr::null_mut();
 const EGL_NO_SURFACE: EglSurface = ptr::null_mut();
-const EGL_NO_IMAGE_KHR: EglImageKhr = ptr::null_mut();
 
 #[repr(C)]
 union GbmBoHandle {
@@ -256,18 +245,6 @@ struct DrmEventContext {
 // ---------------------------------------------------------------------------
 
 type GbmBoDestroyFn = unsafe extern "C" fn(bo: *mut GbmBo, data: *mut c_void);
-
-type EglCreateImageKhrFn = unsafe extern "C" fn(
-    dpy: EglDisplay,
-    ctx: EglContext,
-    target: u32,
-    buffer: *mut c_void,
-    attrib_list: *const i32,
-) -> EglImageKhr;
-
-type EglDestroyImageKhrFn = unsafe extern "C" fn(dpy: EglDisplay, image: EglImageKhr) -> u32;
-
-type GlEglImageTargetTexture2DOesFn = unsafe extern "C" fn(target: u32, image: EglImageKhr);
 
 type EglGetPlatformDisplayFn = unsafe extern "C" fn(
     platform: u32,
@@ -973,12 +950,17 @@ impl DrmEglSurface {
                     continue;
                 }
 
-                let modes = core::slice::from_raw_parts((*conn).modes, (*conn).count_modes as usize);
+                let modes =
+                    core::slice::from_raw_parts((*conn).modes, (*conn).count_modes as usize);
                 // Prefer exact 800x480@60 LVDS mode, then preferred flag, then first listed mode.
                 let chosen_mode = modes
                     .iter()
                     .find(|m| m.hdisplay == 800 && m.vdisplay == 480 && m.vrefresh >= 58)
-                    .or_else(|| modes.iter().find(|m| m.hdisplay == 800 && m.vdisplay == 480))
+                    .or_else(|| {
+                        modes
+                            .iter()
+                            .find(|m| m.hdisplay == 800 && m.vdisplay == 480)
+                    })
                     .or_else(|| {
                         modes
                             .iter()
@@ -1101,9 +1083,12 @@ impl DrmEglSurface {
                 && !(*props).props.is_null()
                 && !(*props).prop_values.is_null()
             {
-                let ids = core::slice::from_raw_parts((*props).props, (*props).count_props as usize);
-                let vals =
-                    core::slice::from_raw_parts((*props).prop_values, (*props).count_props as usize);
+                let ids =
+                    core::slice::from_raw_parts((*props).props, (*props).count_props as usize);
+                let vals = core::slice::from_raw_parts(
+                    (*props).prop_values,
+                    (*props).count_props as usize,
+                );
                 for (i, &prop_id) in ids.iter().enumerate() {
                     let prop = (libs.drm.get_property)(fd, prop_id);
                     if prop.is_null() {
@@ -1137,8 +1122,7 @@ impl DrmEglSurface {
                 let ext_name = CString::new("eglGetPlatformDisplayEXT").unwrap();
                 let ext_ptr = (libs.egl.get_proc_address)(ext_name.as_ptr());
                 if !ext_ptr.is_null() {
-                    let get_plat_ext: EglGetPlatformDisplayExtFn =
-                        core::mem::transmute(ext_ptr);
+                    let get_plat_ext: EglGetPlatformDisplayExtFn = core::mem::transmute(ext_ptr);
                     get_plat_ext(EGL_PLATFORM_GBM_KHR, gbm_device, ptr::null())
                 } else {
                     (libs.egl.get_display)(gbm_device)
@@ -1497,10 +1481,9 @@ impl GlSurface for DrmEglSurface {
             )
         };
         if ok == EGL_FALSE {
-            Err(format!(
-                "eglMakeCurrent failed (eglError=0x{:x})",
-                unsafe { (self.libs.egl.get_error)() }
-            ))
+            Err(format!("eglMakeCurrent failed (eglError=0x{:x})", unsafe {
+                (self.libs.egl.get_error)()
+            }))
         } else {
             Ok(())
         }
@@ -1522,14 +1505,12 @@ impl GlSurface for DrmEglSurface {
             }
         }
 
-        let ok = unsafe {
-            (self.libs.egl.swap_buffers)(self.display.egl_display, self.egl_surface)
-        };
+        let ok =
+            unsafe { (self.libs.egl.swap_buffers)(self.display.egl_display, self.egl_surface) };
         if ok == EGL_FALSE {
-            return Err(format!(
-                "eglSwapBuffers failed (eglError=0x{:x})",
-                unsafe { (self.libs.egl.get_error)() }
-            ));
+            return Err(format!("eglSwapBuffers failed (eglError=0x{:x})", unsafe {
+                (self.libs.egl.get_error)()
+            }));
         }
 
         let next_bo = unsafe { (self.libs.gbm.surface_lock_front_buffer)(self.gbm_surface) };
@@ -1702,7 +1683,8 @@ impl Drop for DrmEglSurface {
         // If a wedged kernel still holds a pending flip pointer even after 250ms drain + SetCrtc,
         // intentionally keep that 16-byte PageFlipState heap allocation alive rather than risk UAF.
         if self.flip_state.waiting.load(Ordering::Acquire) {
-            let leaked = core::mem::replace(&mut self.flip_state, Box::new(PageFlipState::default()));
+            let leaked =
+                core::mem::replace(&mut self.flip_state, Box::new(PageFlipState::default()));
             let _ = Box::into_raw(leaked);
         }
         // `self.display` (`Arc<EglDisplayOwner>`) drops last; `eglTerminate` / `gbm_device_destroy`
@@ -1711,228 +1693,88 @@ impl Drop for DrmEglSurface {
 }
 
 // ---------------------------------------------------------------------------
-// EglDmabufImporter: Zero-Copy CODA960 NV12 / YU12 (GL_TEXTURE_EXTERNAL_OES)
-// and IPU2 IC RGB565 'RG16' (GL_TEXTURE_2D)
+// EglDmabufImporter: Thin Display-Pinned Adapter over `mzd_dmabuf_egl`
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DmabufCacheKey {
-    dmabuf_fd: i32,
-    width: u32,
-    height: u32,
-    fourcc: u32,
-    y_stride: u32,
-    uv_offset: u32,
-    uv_stride: u32,
-    explicit_v_offset: Option<u32>,
-}
-
-const MAX_CACHED_IMAGES: usize = 16;
-
+/// Zero-copy Vivante GC2000 DMABUF importer backed by [`mzd_dmabuf_egl::EglDmabufImporter`]
+/// and pinned to `DrmEglSurface`'s refcounted `EglDisplayOwner`.
+///
+/// Field drop order guarantees `inner` destroys all cached `EGLImageKHR` handles BEFORE
+/// `_display` can drop and call `eglTerminate` / `gbm_device_destroy` / close the DRM FD.
+/// Resolves [`EglGlesProcs`] directly from `DrmEglSurface`'s already-loaded library handles
+/// (zero duplicate `dlopen`).
 pub struct EglDmabufImporter {
-    display: Arc<EglDisplayOwner>,
-    create_image_khr: EglCreateImageKhrFn,
-    destroy_image_khr: EglDestroyImageKhrFn,
-    egl_image_target_tex2d: GlEglImageTargetTexture2DOesFn,
-    has_dmabuf_modifiers: bool,
-    cache: Vec<(DmabufCacheKey, EglImageKhr)>,
+    inner: mzd_dmabuf_egl::EglDmabufImporter,
+    _display: Arc<EglDisplayOwner>,
 }
 
-// SAFETY: `EglDmabufImporter` is bound to the single EGL compositor thread and keeps
-// `EGLDisplay` alive via `Arc<EglDisplayOwner>` until after all cached images are destroyed.
+// SAFETY: Bound to the single EGL compositor thread; `_display` keeps `EGLDisplay` alive until
+// after `inner` destroys all cached `EGLImageKHR` handles.
 unsafe impl Send for EglDmabufImporter {}
 
 impl EglDmabufImporter {
     fn new(display: Arc<EglDisplayOwner>) -> Result<Self, String> {
         let libs = display.libs;
-        let egl_display = display.egl_display;
-        unsafe {
-            let ext_ptr = (libs.egl.query_string)(egl_display, EGL_EXTENSIONS);
-            let exts = if ext_ptr.is_null() {
-                String::new()
+        let resolve = |name: &str| -> Result<*const c_void, String> {
+            let cname = CString::new(name).map_err(|_| format!("invalid proc name: {name}"))?;
+            let p = unsafe { (libs.egl.get_proc_address)(cname.as_ptr()) };
+            if p.is_null() {
+                Err(format!("eglGetProcAddress({name}) returned NULL"))
             } else {
-                CStr::from_ptr(ext_ptr).to_string_lossy().into_owned()
-            };
-            if !exts.split_whitespace().any(|e| e == "EGL_EXT_image_dma_buf_import") {
-                return Err("EGL_EXT_image_dma_buf_import extension not supported".to_string());
+                Ok(p)
             }
-            let has_dmabuf_modifiers = exts
-                .split_whitespace()
-                .any(|e| e == "EGL_EXT_image_dma_buf_import_modifiers");
-
-            let resolve = |name: &str| -> Result<*const c_void, String> {
-                let cname = CString::new(name).map_err(|_| format!("invalid proc name: {name}"))?;
-                let p = (libs.egl.get_proc_address)(cname.as_ptr());
-                if p.is_null() {
-                    Err(format!("eglGetProcAddress({name}) returned NULL"))
-                } else {
-                    Ok(p)
-                }
-            };
-
-            let create_image_khr: EglCreateImageKhrFn =
-                core::mem::transmute(resolve("eglCreateImageKHR")?);
-            let destroy_image_khr: EglDestroyImageKhrFn =
-                core::mem::transmute(resolve("eglDestroyImageKHR")?);
-            let egl_image_target_tex2d: GlEglImageTargetTexture2DOesFn =
-                core::mem::transmute(resolve("glEGLImageTargetTexture2DOES")?);
-
-            Ok(Self {
-                display,
-                create_image_khr,
-                destroy_image_khr,
-                egl_image_target_tex2d,
-                has_dmabuf_modifiers,
-                cache: Vec::with_capacity(MAX_CACHED_IMAGES),
-            })
-        }
+        };
+        let procs = unsafe {
+            EglGlesProcs {
+                egl_query_string: libs.egl.query_string,
+                egl_get_error: libs.egl.get_error,
+                egl_create_image_khr: core::mem::transmute::<
+                    *const c_void,
+                    mzd_dmabuf_egl::egl::EglCreateImageKhrFn,
+                >(resolve("eglCreateImageKHR")?),
+                egl_destroy_image_khr: core::mem::transmute::<
+                    *const c_void,
+                    mzd_dmabuf_egl::egl::EglDestroyImageKhrFn,
+                >(resolve("eglDestroyImageKHR")?),
+                gl_egl_image_target_texture2d_oes: core::mem::transmute::<
+                    *const c_void,
+                    mzd_dmabuf_egl::egl::GlEglImageTargetTexture2DOesFn,
+                >(resolve("glEGLImageTargetTexture2DOES")?),
+                gl_get_integerv: libs.gles2.get_integerv,
+                gl_active_texture: libs.gles2.active_texture,
+                gl_bind_texture: libs.gles2.bind_texture,
+                gl_tex_parameteri: libs.gles2.tex_parameteri,
+            }
+        };
+        let inner = unsafe {
+            mzd_dmabuf_egl::EglDmabufImporter::from_procs(display.egl_display, procs)
+                .map_err(|e| e.to_string())?
+        };
+        Ok(Self {
+            inner,
+            _display: display,
+        })
     }
 
-    /// Bind a DMABUF frame to `texture_id` with zero CPU copies:
-    /// - `NV12` / `YU12` (CODA960 CarPlay): `GL_TEXTURE_EXTERNAL_OES` with BT.709 narrow-range hints.
-    /// - `RG16` (`DRM_FORMAT_RGB565`, IPU2 IC Reverse Camera): `GL_TEXTURE_2D` with `DRM_FORMAT_MOD_LINEAR`.
-    ///
-    /// Imported `EGLImageKHR` handles are cached across frames for the lifetime of the
-    /// capture buffer ring; callers MUST call [`Self::clear`] when a video session stops or
-    /// re-registers DMABUF file descriptors so recycled fd numbers are never aliased.
+    /// Bind a DMABUF frame to `texture_id` with zero CPU copies and return its required GL target.
     pub fn bind_frame(
         &mut self,
-        frame: &ExternalVideoFrame,
+        generation: u64,
+        frame: &DmabufFrameDesc,
         texture_id: u32,
-    ) -> Result<(), String> {
-        self.bind_frame_with_v_offset(frame, None, texture_id)
+    ) -> Result<TextureTarget, String> {
+        self.inner
+            .bind_frame(generation, frame, texture_id)
+            .map_err(|e| e.to_string())
     }
 
-    /// Same as [`Self::bind_frame`], with an optional explicit V-plane byte offset for `YU12`.
-    pub fn bind_frame_with_v_offset(
-        &mut self,
-        frame: &ExternalVideoFrame,
-        explicit_v_offset: Option<u32>,
-        texture_id: u32,
-    ) -> Result<(), String> {
-        if texture_id == 0 {
-            return Err("invalid GL texture_id 0".to_string());
-        }
-
-        let key = DmabufCacheKey {
-            dmabuf_fd: frame.dmabuf_fd,
-            width: frame.width,
-            height: frame.height,
-            fourcc: frame.fourcc,
-            y_stride: frame.y_stride,
-            uv_offset: frame.uv_offset,
-            uv_stride: frame.uv_stride,
-            explicit_v_offset,
-        };
-
-        let image = if let Some(&(_, img)) = self.cache.iter().find(|(k, _)| *k == key) {
-            img
-        } else {
-            // Evict any stale EGLImage previously cached for a recycled fd with different geometry/fourcc.
-            self.evict_fd(frame.dmabuf_fd);
-            let plane0_mod = if frame.fourcc == DRM_FORMAT_RGB565 && self.has_dmabuf_modifiers {
-                Some(0u64) // DRM_FORMAT_MOD_LINEAR — proven OK on Vivante GC2000 Etnaviv
-            } else {
-                None
-            };
-            let (attribs, _len) =
-                build_dmabuf_egl_attribs_with_modifier(frame, explicit_v_offset, plane0_mod)?;
-            let mut img = unsafe {
-                (self.create_image_khr)(
-                    self.display.egl_display,
-                    EGL_NO_CONTEXT,
-                    EGL_LINUX_DMA_BUF_EXT,
-                    ptr::null_mut(),
-                    attribs.as_ptr(),
-                )
-            };
-            // Defensive fallback: if driver advertised modifiers ext but rejected explicit mod=0, retry without modifier attribs.
-            if img == EGL_NO_IMAGE_KHR && plane0_mod.is_some() {
-                let (fallback_attribs, _) =
-                    build_dmabuf_egl_attribs_with_modifier(frame, explicit_v_offset, None)?;
-                img = unsafe {
-                    (self.create_image_khr)(
-                        self.display.egl_display,
-                        EGL_NO_CONTEXT,
-                        EGL_LINUX_DMA_BUF_EXT,
-                        ptr::null_mut(),
-                        fallback_attribs.as_ptr(),
-                    )
-                };
-            }
-            if img == EGL_NO_IMAGE_KHR {
-                return Err(format!(
-                    "eglCreateImageKHR(DMA_BUF fd={} {}x{} fourcc=0x{:08x}) failed (eglError=0x{:x})",
-                    frame.dmabuf_fd,
-                    frame.width,
-                    frame.height,
-                    frame.fourcc,
-                    unsafe { (self.display.libs.egl.get_error)() }
-                ));
-            }
-            if self.cache.len() >= MAX_CACHED_IMAGES {
-                let (_, evicted) = self.cache.remove(0);
-                unsafe {
-                    let _ = (self.destroy_image_khr)(self.display.egl_display, evicted);
-                }
-            }
-            self.cache.push((key, img));
-            img
-        };
-
-        // Packed RGB565 ('RG16') binds to GL_TEXTURE_2D (zero samplerExternalOES needed; proven on GC2000).
-        // Multi-planar NV12 / YU12 bind to GL_TEXTURE_EXTERNAL_OES.
-        let gl_target = if frame.fourcc == DRM_FORMAT_RGB565 {
-            GL_TEXTURE_2D
-        } else {
-            GL_TEXTURE_EXTERNAL_OES
-        };
-
-        let gles2 = &self.display.libs.gles2;
-        unsafe {
-            // Save and restore GL_ACTIVE_TEXTURE so binding does not silently clobber caller units.
-            let mut prev_unit: i32 = GL_TEXTURE0 as i32;
-            (gles2.get_integerv)(GL_ACTIVE_TEXTURE, &mut prev_unit);
-            (gles2.active_texture)(GL_TEXTURE0);
-            (gles2.bind_texture)(gl_target, texture_id);
-            (gles2.tex_parameteri)(gl_target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            (gles2.tex_parameteri)(gl_target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            (gles2.tex_parameteri)(gl_target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            (gles2.tex_parameteri)(gl_target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            (self.egl_image_target_tex2d)(gl_target, image);
-            (gles2.bind_texture)(gl_target, 0);
-            (gles2.active_texture)(prev_unit as u32);
-        }
-        Ok(())
+    /// Destroy all cached `EGLImageKHR` handles belonging to `generation`.
+    pub fn evict_generation(&mut self, generation: u64) {
+        self.inner.evict_generation(generation);
     }
 
-    /// Evict and destroy any cached `EGLImageKHR` bound to `dmabuf_fd`.
-    pub fn evict_fd(&mut self, dmabuf_fd: i32) {
-        let mut idx = 0;
-        while idx < self.cache.len() {
-            if self.cache[idx].0.dmabuf_fd == dmabuf_fd {
-                let (_, img) = self.cache.swap_remove(idx);
-                unsafe {
-                    let _ = (self.destroy_image_khr)(self.display.egl_display, img);
-                }
-            } else {
-                idx += 1;
-            }
-        }
-    }
-
-    /// Destroy all cached `EGLImageKHR` handles (call on CarPlay disconnect / renegotiation).
+    /// Destroy all cached `EGLImageKHR` handles (call on CarPlay/camera stop or renegotiation).
     pub fn clear(&mut self) {
-        for (_, img) in self.cache.drain(..) {
-            unsafe {
-                let _ = (self.destroy_image_khr)(self.display.egl_display, img);
-            }
-        }
-    }
-}
-
-impl Drop for EglDmabufImporter {
-    fn drop(&mut self) {
-        self.clear();
+        self.inner.clear();
     }
 }

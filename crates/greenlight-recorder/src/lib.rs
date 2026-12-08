@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const FLIGHTREC_SOCK_PATH: &str = "/run/greenlight/flightrec.sock";
+pub const FLIGHTREC_SOCK_PATH: &str = "/run/mzd/flightrec.sock";
 pub const H264_RING_SHM_PATH: &str = "/dev/shm/greenlight-h264-ring";
 
 pub const GLREC_BLOCK_MAGIC: [u8; 4] = *b"GLR1";

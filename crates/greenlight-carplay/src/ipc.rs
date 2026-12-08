@@ -1,8 +1,7 @@
 //! CarPlay Continuity Control & Metadata IPC Bridge (`cprxd` <-> `greenlightd`).
 //!
 //! Provides:
-//! 1. Versioned NDJSON wire protocol over `cprxd`-bound Unix domain socket (`/run/cprxd/control.sock`)
-//!    or opt-in debug localhost UDP (`127.0.0.1:49877` commands / `127.0.0.1:49878` events).
+//! 1. Versioned NDJSON wire protocol over `cprxd`-bound Unix domain socket (`/run/cprxd/control.sock`).
 //! 2. `SetNightMode(bool)` synchronization from Mazda VIP `0x00e0` headlights (`#1`).
 //! 3. Brushed-silver Mazda OEM Return Icon provider metadata, loader, and strict PNG header/IHDR
 //!    CRC-32 validator (`120` / `180` / `256` px).
@@ -19,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::time::Duration;
 
@@ -37,19 +35,9 @@ pub const DEFAULT_CPRXD_RUN_DIR: &str = "/run/cprxd";
 pub const DEFAULT_CPRXD_CONTROL_SOCK: &str = "/run/cprxd/control.sock";
 /// Default `cprxd`-bound Unix `SOCK_DGRAM` (`0660`) low-latency ASCII HID socket.
 pub const DEFAULT_CPRXD_HID_SOCK: &str = "/run/cprxd/hid.sock";
-/// Default CarPlay Continuity control socket path (aliases [`DEFAULT_CPRXD_CONTROL_SOCK`]).
-pub const DEFAULT_CONTINUITY_SOCKET_PATH: &str = DEFAULT_CPRXD_CONTROL_SOCK;
-/// Opt-in debug localhost UDP port (`--debug-udp` / `CPRX_DEBUG_UDP=1`) for NDJSON commands.
-pub const DEFAULT_CARPLAY_CMD_UDP_ADDR: &str = "127.0.0.1:49877";
-/// Opt-in debug localhost UDP port (`--debug-udp` / `CPRX_DEBUG_UDP=1`) for NDJSON events.
-pub const DEFAULT_CARPLAY_EVT_UDP_ADDR: &str = "127.0.0.1:49878";
-/// Opt-in debug localhost UDP HID endpoint (`T`, `K`, `MT`, `M`) in `cprxd`.
-pub const LEGACY_CARPLAY_HID_UDP_ADDR: &str = "127.0.0.1:49876";
 
 /// Hard upper bound on a single NDJSON Continuity IPC frame (prevents OOM DoS on 1 GiB CMU).
 pub const MAX_IPC_LINE_BYTES: usize = 16 * 1024;
-/// Hard upper bound on a single UDP NDJSON Continuity IPC datagram.
-pub const MAX_UDP_DATAGRAM_BYTES: usize = 8 * 1024;
 /// Hard upper bound on a CarPlay OEM return icon PNG file (`512 KiB`).
 pub const MAX_OEM_ICON_BYTES: usize = 512 * 1024;
 /// Maximum sanitized `RequestUi` URL length.
@@ -410,59 +398,7 @@ pub enum ContinuityEvent {
     },
 }
 
-// ── Transport Helpers (UDP + Unix Socket NDJSON) ──────────────────────────────
-
-/// Non-blocking or blocking localhost UDP NDJSON endpoint for CarPlay Continuity IPC.
-pub struct ContinuityUdpEndpoint {
-    sock: UdpSocket,
-}
-
-impl ContinuityUdpEndpoint {
-    pub fn bind(addr: &str) -> Result<Self, ContinuityIpcError> {
-        let sock = UdpSocket::bind(addr)?;
-        Ok(Self { sock })
-    }
-
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.sock.local_addr()
-    }
-
-    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        self.sock.set_nonblocking(nonblocking)
-    }
-
-    pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
-        self.sock.set_read_timeout(dur)
-    }
-
-    pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
-        self.sock.set_write_timeout(dur)
-    }
-
-    pub fn send_to(
-        &self,
-        env: &ContinuityEnvelope,
-        target: SocketAddr,
-    ) -> Result<usize, ContinuityIpcError> {
-        let line = env.to_ndjson_line()?;
-        if line.len() > MAX_UDP_DATAGRAM_BYTES {
-            return Err(ContinuityIpcError::MessageTooLarge {
-                max: MAX_UDP_DATAGRAM_BYTES,
-                actual: line.len(),
-            });
-        }
-        Ok(self.sock.send_to(line.as_bytes(), target)?)
-    }
-
-    pub fn recv_from(&self) -> Result<(ContinuityEnvelope, SocketAddr), ContinuityIpcError> {
-        let mut buf = [0u8; MAX_UDP_DATAGRAM_BYTES];
-        let (n, peer) = self.sock.recv_from(&mut buf)?;
-        let line = std::str::from_utf8(&buf[..n])
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let env = ContinuityEnvelope::from_ndjson_line(line)?;
-        Ok((env, peer))
-    }
-}
+// ── Transport Helpers (Unix Socket NDJSON) ───────────────────────────────────
 
 /// Streaming NDJSON helper over a Unix domain socket (`/run/cprxd/control.sock`).
 #[cfg(unix)]

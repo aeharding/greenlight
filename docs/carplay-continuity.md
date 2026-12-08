@@ -8,10 +8,8 @@ Implements the clean-room, hardware-agnostic Layer 2 continuity layer for **Issu
 
 | Channel | Endpoint | Direction / Owner | Wire Format |
 |---|---|---|---|
-| Continuity Control & Metadata (Unix) | `/run/cprxd/control.sock` (`CPRX_CONTROL_SOCK` / `GL_CONTINUITY_SOCK`) | Bidirectional (`cprxd` binds `0660`; `greenlightd` connects as client) | Versioned NDJSON (`v: 1`, `<= 16 KiB/line`) |
-| Low-Latency HID Bridge (Unix) | `/run/cprxd/hid.sock` (`CPRX_HID_SOCK`) | `greenlightd` → `cprxd` (`cprxd` binds `0660`) | `T`/`MT`/`K`/`M` ASCII `SOCK_DGRAM` (`<= 128 B`) |
-| Debug-Only Control UDP (opt-in) | `127.0.0.1:49877` / `:49878` (`CPRX_DEBUG_UDP=1`) | Disabled by default | Versioned NDJSON (`v: 1`) |
-| Debug-Only HID UDP (opt-in) | `127.0.0.1:49876` (`CPRX_DEBUG_UDP=1`) | Disabled by default | `T`/`MT`/`K`/`M` ASCII datagrams |
+| Continuity Control & Metadata (Unix) | `/run/cprxd/control.sock` (`CPRX_CONTROL_SOCK` / `$CPRX_RUN_DIR/control.sock`) | Bidirectional (`cprxd` binds `0660`; `greenlightd` connects as client) | Versioned NDJSON (`v: 1`, `<= 16 KiB/line`) |
+| Low-Latency HID Bridge (Unix) | `/run/cprxd/hid.sock` (`CPRX_HID_SOCK` / `$CPRX_RUN_DIR/hid.sock`) | `greenlightd` → `cprxd` (`cprxd` binds `0660`) | `T`/`MT`/`K` ASCII `SOCK_DGRAM` (`<= 128 B`) |
 
 Every continuity message is wrapped in `ContinuityEnvelope { v: 1, ts_ms, cmd | event }`:
 
@@ -58,13 +56,13 @@ While `ReverseCamera` borrow is active, all Commander navigation keys return `Ro
 1. **Instantiate at startup**:
    - `ModeArbitrator::new()`, `ButtonRouter::default()`, `NightModeSync::new(true)`, `CallTimerTracker::new()`, `BenchLocationFeed::madison_bench(now_utc_ms)`.
    - Load Mazda OEM icons once: `OemIconSet::load_from_dir(Path::new("/usr/share/greenlight/assets"))` (or `crates/greenlight-kodo/assets/`).
-   - Connect `ContinuityIpcBridge::connect_default()` as a non-blocking client to `/run/cprxd/control.sock` and open `CarPlayHidSender::open()` targeting `/run/cprxd/hid.sock` (loopback UDP disabled unless `CPRX_DEBUG_UDP=1`).
-   - Forward `ContinuityEvent::RadioPriority { wifi_priority }` to `mzdd` via `HalCommand::SetRadioCoex { wifi_priority }` (restoring `wifi_priority: false` on `cprxd` disconnect), and send `SetPairingMode`, `ForgetDevice`, and `ClearPairings` during Bluetooth/CarPlay pairing lifecycle transitions.
+   - Connect `ContinuityIpcBridge::connect_default()` as a non-blocking Unix client to `/run/cprxd/control.sock` and open `CarPlayHidSender::open()` targeting `/run/cprxd/hid.sock`.
+   - Forward `ContinuityEvent::RadioPriority { wifi_priority }` to `mzdd` via `HalCommand::SetRadioCoex { wifi_priority }` (restoring `wifi_priority: false` on `cprxd` disconnect), and send `SetPairingMode { active }`, `ForgetDevice`, and `ClearPairings` during Bluetooth/CarPlay pairing lifecycle transitions.
 2. **On VIP `0x00e0` `VehicleEvent::IlluminationChanged`**:
-   - Feed `night_sync.on_vehicle_event(&ev)` → if `Some(cmd)`, send `ContinuityEnvelope::command(ts_ms, cmd)` to `greenlight-carplay-rx` (`127.0.0.1:49877`).
+   - Feed `night_sync.on_vehicle_event(&ev)` → if `Some(cmd)`, send `ContinuityEnvelope::command(ts_ms, cmd)` over `/run/cprxd/control.sock`.
 3. **On VIP `InputEvent::Button { key, pressed }` + 20 ms tick**:
    - Call `router.handle_button(key, pressed, now_ms, &modes)` and `router.tick(now_ms, &modes)`.
-   - Dispatch `RouteAction::CarPlayHid(h)` via `h.to_legacy_udp_frames()` to `127.0.0.1:49876` (and `ContinuityCommand::SendHid` on `:49877` for media/Siri/telephony usages).
+   - Dispatch `RouteAction::CarPlayHid(h)` over `/run/cprxd/hid.sock` (`K` reports for `AC Home`/`AC Back`) and `ContinuityCommand::SendHid` over `/run/cprxd/control.sock` for media/Siri/telephony usages.
    - Dispatch `RouteAction::CarPlayRequestUi(url)` via `ContinuityCommand::RequestUi { url: url.as_url_str().into() }`.
 4. **On Reverse GPIO / VIP `ReverseChanged { engaged }`**:
    - Call `modes.set_reverse_engaged(engaged)` immediately (0 ms FMVSS 111 cut) and forward emitted `ModeEffect::SendModeChange` to `greenlight-carplay-rx`.

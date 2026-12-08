@@ -14,6 +14,7 @@ path = "src/bin/glctl.rs"
 
 [dependencies]
 mzd-protocol.workspace = true
+mzd-dmabuf-egl.workspace = true
 greenlight-hal.workspace = true
 greenlight-compositor.workspace = true
 greenlight-kodo.workspace = true

@@ -2,7 +2,7 @@
 //!
 //! Runs at low priority (`nice +10`) so hot paths (`greenlightd`, `greenlight-vpu`,
 //! `greenlight-carplay-rx`) never stall by even 1 us:
-//! - Listens on `/run/greenlight/flightrec.sock` (`AF_UNIX`, `SOCK_DGRAM`, 2 MiB rcvbuf)
+//! - Listens on `/run/mzd/flightrec.sock` (`AF_UNIX`, `SOCK_DGRAM`, 2 MiB rcvbuf)
 //! - Tails `/dev/kmsg` live for kernel warnings, `wlcore`, `coda`, `imx-uart`, `imx-drm`
 //! - Samples 1 Hz system/RF/UART/CPU/thermal telemetry
 //! - Persists CRC32-framed `.glrec` sessions onto removable USB/SD (`/mnt/recorder/greenlight-recorder`)

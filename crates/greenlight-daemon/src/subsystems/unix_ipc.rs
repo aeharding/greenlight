@@ -2,20 +2,16 @@
 //! Non-blocking CarPlay Continuity Unix NDJSON client (`cprxd` `IPC_V1.md` §3).
 //!
 //! Under Fork B, `cprxd` binds and owns `/run/cprxd/control.sock` (`AF_UNIX`, `SOCK_STREAM`,
-//! mode `0660`). `greenlightd` connects strictly as a non-blocking client with 150 ms paced
-//! reconnects, bounded 64 KiB TX / 16 KiB RX framing buffers, symlink-safe socket verification,
-//! and zero default loopback UDP listeners (UDP `:49877`/`:49878` is opt-in via
-//! `CPRX_DEBUG_UDP=1` or `GL_DEBUG_UDP=1` only).
+//! mode `0660`). `greenlightd` connects strictly as a non-blocking Unix client with 150 ms paced
+//! reconnects, bounded 64 KiB TX / 16 KiB RX framing buffers, and symlink-safe socket verification.
 
 use greenlight_carplay::ipc::MAX_IPC_LINE_BYTES;
 use greenlight_carplay::{
     ContinuityCommand, ContinuityEnvelope, ContinuityEvent, ContinuityIpcError, ContinuityMessage,
-    ContinuityUdpEndpoint, DEFAULT_CARPLAY_CMD_UDP_ADDR, DEFAULT_CARPLAY_EVT_UDP_ADDR,
     DEFAULT_CPRXD_CONTROL_SOCK,
 };
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::SocketAddr;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixStream;
@@ -88,19 +84,10 @@ pub fn resolve_cprxd_control_sock_path() -> PathBuf {
     if let Some(p) = std::env::var_os("CPRX_CONTROL_SOCK").filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
     }
-    if let Some(p) = std::env::var_os("GL_CONTINUITY_SOCK").filter(|v| !v.is_empty()) {
-        return PathBuf::from(p);
-    }
     if let Some(dir) = std::env::var_os("CPRX_RUN_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir).join("control.sock");
     }
     PathBuf::from(DEFAULT_CPRXD_CONTROL_SOCK)
-}
-
-/// Returns `true` only when opt-in loopback UDP debug mode is explicitly requested.
-pub fn debug_udp_enabled() -> bool {
-    std::env::var("CPRX_DEBUG_UDP").is_ok_and(|v| v == "1")
-        || std::env::var("GL_DEBUG_UDP").is_ok_and(|v| v == "1")
 }
 
 /// Outcome flags from [`ContinuityIpcBridge::poll_events`].
@@ -202,53 +189,23 @@ impl NonBlockingUnixClient {
 }
 
 /// Non-blocking CarPlay Continuity IPC client connecting to `cprxd`-bound
-/// `/run/cprxd/control.sock` (with opt-in debug-only localhost UDP `:49878`/`:49877`).
+/// `/run/cprxd/control.sock`.
 pub struct ContinuityIpcBridge {
     sock_path: PathBuf,
     unix_client: Option<NonBlockingUnixClient>,
     last_connect_attempt: Option<Instant>,
-    udp_rx: Option<ContinuityUdpEndpoint>,
-    udp_cmd_target: Option<SocketAddr>,
 }
 
 impl ContinuityIpcBridge {
     pub fn connect_default() -> Self {
-        Self::connect_at(
-            resolve_cprxd_control_sock_path(),
-            debug_udp_enabled(),
-            DEFAULT_CARPLAY_EVT_UDP_ADDR,
-            DEFAULT_CARPLAY_CMD_UDP_ADDR,
-        )
+        Self::connect_at(resolve_cprxd_control_sock_path())
     }
 
-    pub fn connect_at(
-        sock_path: impl Into<PathBuf>,
-        enable_udp: bool,
-        udp_evt_addr: &str,
-        udp_cmd_addr: &str,
-    ) -> Self {
-        let sock_path = sock_path.into();
-        let (udp_rx, udp_cmd_target) = if enable_udp {
-            let rx = match ContinuityUdpEndpoint::bind(udp_evt_addr) {
-                Ok(ep) => {
-                    let _ = ep.set_nonblocking(true);
-                    Some(ep)
-                }
-                Err(e) => {
-                    gl_warn!("GREENLIGHT_CONTINUITY_UDP_WARN: {e}");
-                    None
-                }
-            };
-            (rx, udp_cmd_addr.parse::<SocketAddr>().ok())
-        } else {
-            (None, None)
-        };
+    pub fn connect_at(sock_path: impl Into<PathBuf>) -> Self {
         let mut bridge = Self {
-            sock_path,
+            sock_path: sock_path.into(),
             unix_client: None,
             last_connect_attempt: None,
-            udp_rx,
-            udp_cmd_target,
         };
         let _ = bridge.try_connect();
         bridge
@@ -262,11 +219,6 @@ impl ContinuityIpcBridge {
     #[allow(dead_code)]
     pub fn is_connected(&self) -> bool {
         self.unix_client.is_some()
-    }
-
-    #[allow(dead_code)]
-    pub fn has_udp_fallback(&self) -> bool {
-        self.udp_rx.is_some()
     }
 
     /// Attempt a single non-blocking symlink-safe `connect()` to `cprxd`'s control socket.
@@ -354,31 +306,11 @@ impl ContinuityIpcBridge {
             self.unix_client = None;
             result.unix_disconnected = true;
         }
-
-        if let Some(ref udp) = self.udp_rx {
-            while out.len() < max_events {
-                match udp.recv_from() {
-                    Ok((env, _peer)) => {
-                        if let ContinuityMessage::Event(ev) = env.body {
-                            out.push(ev);
-                        }
-                    }
-                    Err(ContinuityIpcError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => {
-                        break;
-                    }
-                    Err(e) => {
-                        gl_warn!("GREENLIGHT_CONTINUITY_UDP_RECV_WARN: {e}");
-                        break;
-                    }
-                }
-            }
-        }
         result
     }
 
     /// Send a [`ContinuityCommand`] over the active `cprxd` Unix stream (with framing-safe
-    /// non-blocking write buffering), falling back to opt-in debug UDP ONLY if enabled and
-    /// no Unix connection is active.
+    /// non-blocking write buffering).
     /// Returns `true` if the active Unix connection dropped due to fatal write error / TX cap.
     pub fn send_command(&mut self, ts_ms: u64, cmd: ContinuityCommand) -> bool {
         let env = ContinuityEnvelope::command(ts_ms, cmd);
@@ -389,9 +321,6 @@ impl ContinuityIpcBridge {
                 return true;
             }
             return false;
-        }
-        if let (Some(udp), Some(target)) = (self.udp_rx.as_ref(), self.udp_cmd_target) {
-            let _ = udp.send_to(&env, target);
         }
         false
     }
@@ -413,14 +342,8 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
         listener.set_nonblocking(true).unwrap();
 
-        let mut bridge = ContinuityIpcBridge::connect_at(
-            &sock_path,
-            false,
-            DEFAULT_CARPLAY_EVT_UDP_ADDR,
-            DEFAULT_CARPLAY_CMD_UDP_ADDR,
-        );
+        let mut bridge = ContinuityIpcBridge::connect_at(&sock_path);
         assert!(bridge.is_connected());
-        assert!(!bridge.has_udp_fallback());
 
         let (peer_stream, _) = listener.accept().unwrap();
         peer_stream

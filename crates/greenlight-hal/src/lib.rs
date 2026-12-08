@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const HAL_API_VERSION: u16 = 1;
-pub const DEFAULT_SOCKET_PATH: &str = "/run/greenlight/hal.sock";
 /// Upper bound of plausible 12 V automotive battery/alternator rail readings (20.0 V).
 /// Readings above this (e.g. pegged `0xFFFF` ADC / CAN SNA) must be rejected fail-closed.
 pub const MAX_PLAUSIBLE_BATTERY_MV: u32 = 20_000;

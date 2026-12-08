@@ -12,7 +12,7 @@
 
 use greenlight_carplay::{
     ButtonRouterConfig, ContinuityCommand, ContinuityEnvelope, ContinuityEvent, ContinuityMessage,
-    ContinuityUnixConn, DEFAULT_CARPLAY_CMD_UDP_ADDR, DEFAULT_CARPLAY_EVT_UDP_ADDR,
+    ContinuityUnixConn,
 };
 use greenlight_daemon::carplay_hid::CarPlayHidSender;
 use greenlight_daemon::mzd_adapter::{
@@ -246,14 +246,8 @@ fn fork_abc_in_process_loopback() {
     assert!(!mzd_dir.join(HEALTHY_FILE).exists());
     assert!(mzd.signal_guest_ready(GUEST_CAP_REVERSE_RENDER));
 
-    let mut bridge = ContinuityIpcBridge::connect_at(
-        &ctl_sock,
-        false,
-        DEFAULT_CARPLAY_EVT_UDP_ADDR,
-        DEFAULT_CARPLAY_CMD_UDP_ADDR,
-    );
+    let mut bridge = ContinuityIpcBridge::connect_at(&ctl_sock);
     assert!(bridge.is_connected());
-    assert!(!bridge.has_udp_fallback());
 
     let (ctl_stream, _) = ctl_listener.accept().unwrap();
     ctl_stream
@@ -360,7 +354,7 @@ fn fork_abc_in_process_loopback() {
     );
 
     // Fork B: HID DGRAM to `/run/cprxd/hid.sock`
-    let hid_tx = CarPlayHidSender::open_at(hid_sock, false);
+    let hid_tx = CarPlayHidSender::open_at(hid_sock);
     hid_tx.send("K 1 0 0 0 0 1");
     let mut hid_buf = [0u8; 64];
     let n = hid_rx.recv(&mut hid_buf).unwrap();

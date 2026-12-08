@@ -1084,17 +1084,6 @@ impl CarPlayHidAction {
             Self::CallHangupPulse => (HID_TELEPHONY_PAGE, HID_USAGE_DROP_CALL),
         }
     }
-
-    /// Encodes into the ultra-low-latency legacy `127.0.0.1:49876` UDP HID bridge format
-    /// (`K <sel> <back> <home> <dx> <dy> <wheel>`) where applicable.
-    pub fn to_legacy_udp_frames(self) -> Vec<&'static str> {
-        match self {
-            Self::AcHomePulse => vec!["K 0 0 1 0 0 0", "K 0 0 0 0 0 0"],
-            Self::AcBack { pressed: true } => vec!["K 0 1 0 0 0 0"],
-            Self::AcBack { pressed: false } => vec!["K 0 0 0 0 0 0"],
-            _ => Vec::new(),
-        }
-    }
 }
 
 /// Native Greenlight OS UI destinations targeted by hardware buttons.

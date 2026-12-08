@@ -6,7 +6,7 @@
 //!   the background `gl-maps-loader` worker thread.
 //! - **100% Honest Production Behavior**: NEVER auto-loads hardcoded Madison, WI fixture data on
 //!   boot! When no `.glmap` pack exists under allowed directories (`/mnt/data/greenlight-data/maps`,
-//!   `/data/maps`, `/var/lib/greenlight/maps`, `/mnt/usb/maps`, `/run/greenlight/maps`), `KodoEngine`
+//!   `/data/maps`, `/var/lib/greenlight/maps`, `/mnt/usb/maps`, `/run/mzd/maps`), `KodoEngine`
 //!   remains in its honest `"No Offline Map Installed"` empty state.
 //! - **Zero-Alloc 60 FPS Culling**: reuses one pre-allocated [`ViewportFrame`] and skips redundant
 //!   re-culling when camera/route/pack state is unchanged.

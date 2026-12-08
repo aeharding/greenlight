@@ -18,7 +18,7 @@ use crate::display::{CpuDrmDisplay, CpuPresentArgs};
 use crate::guest_storage::{GuestSettings, GuestStorage};
 use crate::input::{self, UiEvent};
 use crate::kodo_host::linux_gles::KodoGlesHost;
-use crate::kodo_host::{apply_daemon_view_to_kodo, apply_radio_mode_to_kodo};
+use crate::kodo_host::{PacedDmabufClient, apply_daemon_view_to_kodo, apply_radio_mode_to_kodo};
 use crate::log_ts::{UiFpsLogTracker, mono_now_ms};
 use crate::maps::MapRuntime;
 use crate::media::{self, UsbAudioPlayer};
@@ -37,9 +37,6 @@ use crate::subsystems::{
     DaemonDirective, GuestSubsystems, button_router_config_from_env, mazda_nav_step_to_gain_db,
     try_load_oem_icons,
 };
-use crate::video_ipc::{
-    VideoEvent, VideoIpcClient, VideoIpcEvent, resolve_camera_sock_path, resolve_video_sock_path,
-};
 use greenlight_carplay::{ContinuityCommand, ContinuityEvent, NightModeOverride};
 use greenlight_compositor::projection_shm::{self, ShmPixelFormat};
 use greenlight_compositor::ui::{HardwareStatus, SCREEN_H, SCREEN_W};
@@ -56,6 +53,7 @@ use greenlight_kodo::state::{
 };
 use greenlight_maps::{GeoCoord, GpsFix};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
+use mzd_dmabuf_egl::{DmabufIpcEvent, resolve_camera_sock_path, resolve_video_sock_path};
 use mzd_protocol::{
     AudioStream as MzdAudioStream, BluetoothDevice, CarKey as MzdCarKey, DrmYieldReason,
     GUEST_CAP_REVERSE_RENDER, HalCommand, HalEvent, HalFrame, INPUT_FLAG_L1_CONSUMED,
@@ -341,7 +339,7 @@ impl DisplayBackend {
         }
     }
 
-    fn clear_carplay_video(&mut self, video_ipc: Option<&VideoIpcClient>) {
+    fn clear_carplay_video(&mut self, video_ipc: Option<&PacedDmabufClient>) {
         if let Self::KodoGles(h) = self {
             let _ = h.clear_dmabufs(video_ipc);
         }
@@ -512,7 +510,7 @@ fn apply_canonical_setting_change(
 #[allow(clippy::too_many_arguments)]
 fn teardown_local_carplay_video(
     backend: &mut Option<DisplayBackend>,
-    video_ipc: Option<&VideoIpcClient>,
+    video_ipc: Option<&PacedDmabufClient>,
     shm_has_frame: &mut bool,
     last_proj_seq: &mut u32,
     last_carplay_edge_luma: &mut Option<u8>,
@@ -679,9 +677,9 @@ pub fn run_cmu_supervisor() {
     //    `camera.sock`) and `cprxd`-bound `/run/cprxd/{control,hid}.sock` BEFORE `CmdGuestReady`
     //    so Frame 1 in the 60 Hz compositor loop begins immediately with live camera frames ready!
     //    Open `/run/mzd/camera.shm` strictly read-only (Fork A/B: zero Guest writes in `/run/mzd/`).
-    let mut video_ipc = Some(VideoIpcClient::new(resolve_video_sock_path()));
+    let mut video_ipc = Some(PacedDmabufClient::new(resolve_video_sock_path()));
     let mut camera_ipc = if backend_is_gles {
-        Some(VideoIpcClient::new(resolve_camera_sock_path()))
+        Some(PacedDmabufClient::new(resolve_camera_sock_path()))
     } else {
         None
     };
@@ -827,7 +825,7 @@ pub fn run_cmu_supervisor() {
             }
             let reopened = DisplayBackend::open(&mut engine, rev_after);
             if reopened.is_kodo_gles() && camera_ipc.is_none() {
-                camera_ipc = Some(VideoIpcClient::new(resolve_camera_sock_path()));
+                camera_ipc = Some(PacedDmabufClient::new(resolve_camera_sock_path()));
             }
             let caps = reopened.guest_ready_caps();
             backend = Some(reopened);
@@ -1120,34 +1118,28 @@ pub fn run_cmu_supervisor() {
             subsys.on_continuity_event(cev, now_ms, &mut engine, elapsed_s);
         }
 
-        // 5e. Drain zero-copy CODA960 `video.sock` & IPU2 IC `camera.sock` DMABUF rings.
+        // 5e. Drain zero-copy CODA960 `video.sock` & IPU2 IC `camera.sock` DMABUF rings (`mzd-dmabuf-egl`).
         let mut bound_dmabuf_idx: Option<u32> = None;
         if let Some(ref mut vipc) = video_ipc {
             while let Some(vev) = vipc.try_recv() {
                 match vev {
-                    VideoEvent::Registered { info, fds } => {
+                    DmabufIpcEvent::Registered { info, fds } => {
                         if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             host.register_dmabufs(info, fds, Some(vipc));
-                        } else {
-                            for fd in fds {
-                                unsafe { libc::close(fd) };
-                            }
                         }
+                        // Non-GLES backends drop `Vec<OwnedFd>` automatically (zero FD leaks).
                     }
-                    VideoEvent::Present {
-                        buf_idx,
-                        right_edge_luma,
-                    } => {
-                        if let Some(y) = right_edge_luma {
+                    DmabufIpcEvent::Present(present) => {
+                        if let Some(y) = present.right_edge_luma() {
                             last_carplay_edge_luma = Some(y);
                         }
                         if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
-                            host.enqueue_dmabuf_present(buf_idx, Some(vipc));
+                            host.enqueue_dmabuf_present(present, Some(vipc));
                         } else {
-                            vipc.send_release(buf_idx);
+                            vipc.send_release(present.buf_idx);
                         }
                     }
-                    VideoEvent::Stopped => {
+                    DmabufIpcEvent::Stopped => {
                         if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             let day_w = if last_night { 0.0 } else { 1.0 };
                             let _ = host.clear_dmabufs_preserving_blur(Some(vipc), day_w);
@@ -1157,32 +1149,24 @@ pub fn run_cmu_supervisor() {
             }
         }
         if let Some(ref mut cipc) = camera_ipc {
-            while let Some(cev) = cipc.try_recv_v2() {
+            while let Some(cev) = cipc.try_recv() {
                 match cev {
-                    VideoIpcEvent::Registered { info, fds } => {
+                    DmabufIpcEvent::Registered { info, fds } => {
                         if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             host.register_camera_dmabufs(info, fds, Some(cipc));
-                        } else {
-                            for fd in fds {
-                                unsafe { libc::close(fd) };
-                            }
                         }
                     }
-                    VideoIpcEvent::Present {
-                        buf_idx,
-                        camera_signal_state,
-                        ..
-                    } => {
-                        if let Some(st) = camera_signal_state {
-                            last_cam_ipc_sig = Some(st);
+                    DmabufIpcEvent::Present(present) => {
+                        if let Some(st) = present.camera_signal_state() {
+                            last_cam_ipc_sig = Some(st as u8);
                         }
                         if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
-                            host.enqueue_camera_dmabuf_present(buf_idx, Some(cipc));
+                            host.enqueue_camera_dmabuf_present(present, Some(cipc));
                         } else {
-                            cipc.send_release(buf_idx);
+                            cipc.send_release(present.buf_idx);
                         }
                     }
-                    VideoIpcEvent::Stopped => {
+                    DmabufIpcEvent::Stopped => {
                         last_cam_ipc_sig = None;
                         if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             let _ = host.clear_camera_dmabufs(Some(cipc));
@@ -1693,7 +1677,6 @@ pub fn run_cmu_supervisor() {
                         emit_carplay_hid_report(&hid_sender, &ui_rec, rep);
                     }
                 }
-                DaemonDirective::SendLegacyKeyframe => hid_sender.send("M keyframe"),
                 DaemonDirective::StopNativeUsbAudio => audio_player.yield_to_projection(),
                 DaemonDirective::PauseNativeUsbAudio => audio_player.on_transient_focus_lost(),
                 DaemonDirective::ResumeNativeUsbAudio => audio_player.on_transient_focus_regained(),
@@ -1887,7 +1870,6 @@ pub fn run_cmu_supervisor() {
                     }
                 }
                 KodoAction::RetryCarPlay => {
-                    hid_sender.send("M keyframe");
                     subsys.push_continuity(ContinuityCommand::RequestKeyframe);
                 }
                 KodoAction::RequestRebootToStock => {
@@ -2122,7 +2104,9 @@ pub fn run_cmu_supervisor() {
                 let _ = mzd.send_cmd(HalCommand::SyncGuestStorage);
             }
             if let Ok(mut st) = hw_status.try_lock() {
-                st.vpu_coda_ok = video_ipc.as_ref().is_some_and(VideoIpcClient::is_connected);
+                st.vpu_coda_ok = video_ipc
+                    .as_ref()
+                    .is_some_and(PacedDmabufClient::is_connected);
                 if mzd.is_connected() {
                     st.vip_acks = st.vip_acks.saturating_add(1);
                 }

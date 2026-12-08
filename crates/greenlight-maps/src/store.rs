@@ -39,7 +39,7 @@ pub const DEFAULT_ALLOWED_MAP_ROOTS: &[&str] = &[
     "/data/maps",
     "/var/lib/greenlight/maps",
     "/mnt/usb/maps",
-    "/run/greenlight/maps",
+    "/run/mzd/maps",
 ];
 
 /// Default maximum decoded tiles retained simultaneously in RAM.

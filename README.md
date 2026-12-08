@@ -30,17 +30,12 @@ aeharding/cprxd                    Standalone head-unit-agnostic GPL-3.0 Wireles
 
 All Mazda Connect Gen-1 hardware drivers, Renesas VIP SPI, 400 ms `DO_WDI` watchdog, LVDS UART1 touch/backlight curves, ADV7182/IPU2 60p VDIC camera capture (`mzd-cam`), CODA960 H.264 decode (`mzd-vpu`), BlueZ D-Bus pairing, crash-safe `mmcblk0boot1` / Live-USB persistence (`mzd-persist`), and zero-brick kernel/bootloader live in **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)**.
 
-`greenlightd` connects exclusively as a zero-overhead binary Layer-2 client via `mzd-protocol`:
+`greenlightd` connects strictly as a Layer-2 client using the published crates.io SDK crates — zero vendored Layer-1 code and zero duplicated DMABUF/EGL plumbing:
 
-| Endpoint | Direction | Wire Format | Purpose |
-|---|---|---|---|
-| `/run/mzd/state.shm` | `mzdd` → Guest | 64 B `MZDS` atomic seqlock (`< 50 ns`) | Zero-syscall 60 Hz Reverse, ACC, brightness, scrim, volume & CAN snapshot |
-| `/run/mzd/input.sock` | `mzdd` → Guest | 16 B binary `SOCK_SEQPACKET` (`< 5 µs`) | 100 Hz LVDS multi-touch, Commander/Volume dials & all 18 Mazda buttons |
-| `/run/mzd/hal.sock` | Bidirectional | Binary C-ABI + 4 B-aligned TLV | Control commands, capabilities, RDS, HUD, BT pairing, lifecycle & shutdown quiesce |
-| `/run/mzd/camera.sock` | `mzd-cam` → Guest | `SOCK_SEQPACKET` + `SCM_RIGHTS` DMABUF | Zero-copy `'RG16'` (`800×480` 60p VDIC / 30i weave) rear camera frames |
-| `/run/mzd/video.sock` | `mzd-vpu` → Guest | `SOCK_SEQPACKET` + `SCM_RIGHTS` DMABUF | Zero-copy CODA960 `'NV12'`/`'YU12'` CarPlay video frames |
-| `GL_CONTINUITY_SOCK` | `cprxd` ↔ Guest | Unix `SOCK_STREAM` NDJSON (`v1`) | Wireless CarPlay Continuity modes, route guidance, calls & HID bridge |
-| `$MZD_GUEST_DIR` | Guest local | Atomic JSON (`O_NOFOLLOW` + `fsync`) | Crash-safe Guest UI preferences synced inside `mzd-kit`'s 250 ms ACC-OFF window |
+- **[`mzd-protocol`](https://crates.io/crates/mzd-protocol)** — `/run/mzd/{state.shm,input.sock,hal.sock}` binary C-ABI + TLV contract (documented in the **[`mzd-kit` Reference Docs](https://aeharding.github.io/mzd-kit/)**).
+- **[`mzd-dmabuf-egl`](https://crates.io/crates/mzd-dmabuf-egl)** — zero-copy Vivante GC2000 `EGLImageKHR` + `SOCK_SEQPACKET` DMABUF client for `/run/mzd/{video,camera}.sock`.
+- **[`aeharding/cprxd`](https://github.com/aeharding/cprxd)** — optional CarPlay Continuity sidecar over `/run/cprxd/{control,hid}.sock`.
+- **`$MZD_GUEST_DIR`** — atomic Guest-local UI preferences synced inside `mzd-kit`'s 250 ms ACC-OFF quiesce window.
 
 ## Quickstart (Zero Hardware, Runs on macOS & Linux)
 
@@ -81,5 +76,5 @@ mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock --out dist/live-usb
 ## Documentation
 
 - **This Repo (Layer-2 Guest):** [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`docs/architecture.md`](docs/architecture.md) · [`docs/developing.md`](docs/developing.md) · [`docs/quickstart.md`](docs/quickstart.md) · [`docs/carplay-continuity.md`](docs/carplay-continuity.md) · [`docs/offline-maps.md`](docs/offline-maps.md) · [`docs/usb-media.md`](docs/usb-media.md) · [`docs/experiments.md`](docs/experiments.md)
-- **Layer-1 Hardware, Boot, Car HAL & Persistence Specs:** Moved cleanly to **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)** (Mazda Gen-1 silicon notes, `PROTOCOL_V1`, `mzd-boot`, `mzdd`, `mzd-persist`, kernel/DTS).
-- **Wireless CarPlay Receiver ABI:** Moved cleanly to **[`aeharding/cprxd`](https://github.com/aeharding/cprxd)**.
+- **Layer-1 Platform & SDK Docs:** **[`aeharding.github.io/mzd-kit`](https://aeharding.github.io/mzd-kit/)** · **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)** · crates.io: [`mzd-protocol`](https://crates.io/crates/mzd-protocol), [`mzd-dmabuf-egl`](https://crates.io/crates/mzd-dmabuf-egl).
+- **Wireless CarPlay Receiver ABI:** **[`aeharding/cprxd`](https://github.com/aeharding/cprxd)**.

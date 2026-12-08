@@ -233,10 +233,6 @@ fn button_router_full_issue_2_routing_table() {
         CarPlayHidAction::AcHomePulse.hid_usage(),
         (HID_CONSUMER_PAGE, HID_USAGE_AC_HOME)
     );
-    assert_eq!(
-        CarPlayHidAction::AcHomePulse.to_legacy_udp_frames(),
-        vec!["K 0 0 1 0 0 0", "K 0 0 0 0 0 0"]
-    );
 
     // 2. Inside CarPlay: Home long press (>=600ms) fires immediately on tick(1600), no double-fire on release
     assert_eq!(
@@ -441,15 +437,16 @@ fn continuity_ipc_ndjson_udp_and_unix_roundtrips() {
         })
     ));
 
-    // 2. Real localhost UDP roundtrip
-    let rx = ContinuityUdpEndpoint::bind("127.0.0.1:0").unwrap();
-    let tx = ContinuityUdpEndpoint::bind("127.0.0.1:0").unwrap();
-    let dst = rx.local_addr().unwrap();
-    tx.send_to(&messages[0], dst).unwrap();
-    let (got, _) = rx.recv_from().unwrap();
-    assert_eq!(got, messages[0]);
+    // Verify SetPairingMode serializes canonical `"active"` key (never legacy `"enabled"`)
+    let pairing_line =
+        ContinuityEnvelope::command(42, ContinuityCommand::SetPairingMode { active: true })
+            .to_ndjson_line()
+            .unwrap();
+    assert!(pairing_line.contains(r#""type":"set_pairing_mode""#));
+    assert!(pairing_line.contains(r#""active":true"#));
+    assert!(!pairing_line.contains(r#""enabled""#));
 
-    // 3. Real Unix domain socket streaming NDJSON roundtrip
+    // 2. Real Unix domain socket streaming NDJSON roundtrip
     #[cfg(unix)]
     {
         let sock_path = std::env::temp_dir().join(format!(
@@ -1657,7 +1654,6 @@ fn cprxd_v1_fork_b_ipc_roundtrip_and_validation() {
     assert_eq!(DEFAULT_CPRXD_RUN_DIR, "/run/cprxd");
     assert_eq!(DEFAULT_CPRXD_CONTROL_SOCK, "/run/cprxd/control.sock");
     assert_eq!(DEFAULT_CPRXD_HID_SOCK, "/run/cprxd/hid.sock");
-    assert_eq!(DEFAULT_CONTINUITY_SOCKET_PATH, DEFAULT_CPRXD_CONTROL_SOCK);
 
     let fixtures: &[(&str, ContinuityEnvelope)] = &[
         (

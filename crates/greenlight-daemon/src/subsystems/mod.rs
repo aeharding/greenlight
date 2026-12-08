@@ -101,7 +101,6 @@ pub fn try_load_oem_icons() -> Option<OemIconSet> {
 pub enum DaemonDirective {
     CarPlayHidHome { pressed: bool },
     CarPlayHidBack { pressed: bool },
-    SendLegacyKeyframe,
     StopNativeUsbAudio,
     PauseNativeUsbAudio,
     ResumeNativeUsbAudio,
@@ -244,7 +243,6 @@ impl GuestSubsystems {
                 };
                 self.push_continuity(ContinuityCommand::ChangeModes { request: req });
                 self.push_continuity(ContinuityCommand::RequestKeyframe);
-                self.push_directive(DaemonDirective::SendLegacyKeyframe);
             }
             engine.handle_input(KodoInput::ReverseChanged { engaged: false }, now_s);
         }
@@ -401,7 +399,6 @@ impl GuestSubsystems {
                 self.carplay_focus_grace_until_ms = now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
                 engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
                 self.push_continuity(ContinuityCommand::RequestKeyframe);
-                self.push_directive(DaemonDirective::SendLegacyKeyframe);
                 self.push_directive(DaemonDirective::StopNativeUsbAudio);
             }
         } else if !connected && was {
@@ -493,7 +490,7 @@ impl GuestSubsystems {
                 if !self.reverse_borrowed && !self.bt_pairing_active {
                     if snapshot.screen_owner == Entity::Controller {
                         engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
-                        self.push_directive(DaemonDirective::SendLegacyKeyframe);
+                        self.push_continuity(ContinuityCommand::RequestKeyframe);
                     } else if !in_grace && engine.frame().screen == Screen::CarPlay {
                         engine.handle_input(KodoInput::GoScreen(Screen::Home), now_s);
                     }
@@ -607,7 +604,6 @@ impl GuestSubsystems {
             req.screen = Some(take_anytime(Entity::Controller));
             self.push_continuity(ContinuityCommand::ChangeModes { request: req });
             self.push_continuity(ContinuityCommand::RequestKeyframe);
-            self.push_directive(DaemonDirective::SendLegacyKeyframe);
         } else if screen != Screen::Reverse {
             req.screen = Some(take_anytime(Entity::Accessory));
             self.push_continuity(ContinuityCommand::ChangeModes { request: req });
@@ -638,7 +634,6 @@ impl GuestSubsystems {
         };
         self.push_continuity(ContinuityCommand::RequestUi { url });
         self.push_continuity(ContinuityCommand::RequestKeyframe);
-        self.push_directive(DaemonDirective::SendLegacyKeyframe);
         self.push_directive(DaemonDirective::StopNativeUsbAudio);
         engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
     }
@@ -755,12 +750,11 @@ impl GuestSubsystems {
                 ModeEffect::FocusCarPlayScreen => {
                     if !self.reverse_borrowed && !self.bt_pairing_active {
                         engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
-                        self.push_directive(DaemonDirective::SendLegacyKeyframe);
+                        self.push_continuity(ContinuityCommand::RequestKeyframe);
                     }
                 }
                 ModeEffect::RequestCarPlayKeyframe => {
                     self.push_continuity(ContinuityCommand::RequestKeyframe);
-                    self.push_directive(DaemonDirective::SendLegacyKeyframe);
                 }
                 ModeEffect::ShowNativeScreen | ModeEffect::ReturnToNativeHome => {
                     if !self.reverse_borrowed && engine.frame().screen == Screen::CarPlay {

@@ -1,22 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared CarPlay Commander & Touch HID bridge (`K sel back home dx dy wheel` / `T` / `MT`).
 //!
-//! Sends low-latency ASCII HID datagrams to `cprxd`-bound `/run/cprxd/hid.sock`
-//! (`CPRX_HID_SOCK` / `$CPRX_RUN_DIR/hid.sock`). Loopback UDP `127.0.0.1:49876` is
-//! disabled by default and enabled ONLY when `CPRX_DEBUG_UDP=1` (or `GL_DEBUG_UDP=1`).
+//! Sends low-latency ASCII HID datagrams strictly over `cprxd`-bound `/run/cprxd/hid.sock`
+//! (`CPRX_HID_SOCK` / `$CPRX_RUN_DIR/hid.sock`, symlink-safe Unix `SOCK_DGRAM`).
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use greenlight_carplay::DEFAULT_CPRXD_HID_SOCK;
 use greenlight_hal::CarKey;
 use greenlight_recorder::{FlightEmitter, FlightEvent};
-use std::net::UdpSocket;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const CARPLAY_HID_UDP_ADDR: &str = "127.0.0.1:49876";
 const CARPLAY_DPAD_DEFLECTION: i8 = 127;
 const CARPLAY_KEY_DEBOUNCE: Duration = Duration::from_millis(35);
 
@@ -31,43 +28,23 @@ pub fn resolve_cprxd_hid_sock_path() -> PathBuf {
     PathBuf::from(DEFAULT_CPRXD_HID_SOCK)
 }
 
-/// Returns `true` only when opt-in loopback UDP debug mode is explicitly requested.
-pub fn debug_udp_enabled() -> bool {
-    std::env::var("CPRX_DEBUG_UDP").is_ok_and(|v| v == "1")
-        || std::env::var("GL_DEBUG_UDP").is_ok_and(|v| v == "1")
-}
-
-/// Non-blocking CarPlay HID transport (Unix DGRAM `/run/cprxd/hid.sock`; opt-in UDP `:49876`).
+/// Non-blocking CarPlay HID transport (Unix `SOCK_DGRAM` `/run/cprxd/hid.sock`).
 pub struct CarPlayHidSender {
-    udp: Option<UdpSocket>,
     unix: Option<UnixDatagram>,
     unix_path: PathBuf,
 }
 
 impl CarPlayHidSender {
     pub fn open() -> Self {
-        Self::open_at(resolve_cprxd_hid_sock_path(), debug_udp_enabled())
+        Self::open_at(resolve_cprxd_hid_sock_path())
     }
 
-    pub fn open_at(unix_path: PathBuf, enable_udp: bool) -> Self {
-        let udp = if enable_udp {
-            let sock = UdpSocket::bind("127.0.0.1:0").ok();
-            if let Some(ref s) = sock {
-                let _ = s.set_nonblocking(true);
-            }
-            sock
-        } else {
-            None
-        };
+    pub fn open_at(unix_path: PathBuf) -> Self {
         let unix = UnixDatagram::unbound().ok();
         if let Some(ref u) = unix {
             let _ = u.set_nonblocking(true);
         }
-        Self {
-            udp,
-            unix,
-            unix_path,
-        }
+        Self { unix, unix_path }
     }
 
     #[allow(dead_code)]
@@ -75,22 +52,13 @@ impl CarPlayHidSender {
         &self.unix_path
     }
 
-    #[allow(dead_code)]
-    pub fn has_udp_fallback(&self) -> bool {
-        self.udp.is_some()
-    }
-
     pub fn send(&self, msg: &str) {
         if let Some(ref u) = self.unix
             && let Ok(meta) = std::fs::symlink_metadata(&self.unix_path)
             && !meta.file_type().is_symlink()
             && meta.file_type().is_socket()
-            && u.send_to(msg.as_bytes(), &self.unix_path).is_ok()
         {
-            return;
-        }
-        if let Some(ref s) = self.udp {
-            let _ = s.send_to(msg.as_bytes(), CARPLAY_HID_UDP_ADDR);
+            let _ = u.send_to(msg.as_bytes(), &self.unix_path);
         }
     }
 }
@@ -300,7 +268,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hid_sender_delivers_unix_dgram_without_udp_by_default() {
+    fn hid_sender_delivers_unix_dgram_and_rejects_symlinks() {
         let dir = std::env::temp_dir().join(format!("gl-cprxd-hid-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -310,8 +278,7 @@ mod tests {
         rx.set_read_timeout(Some(Duration::from_millis(250)))
             .unwrap();
 
-        let tx = CarPlayHidSender::open_at(sock_path.clone(), false);
-        assert!(!tx.has_udp_fallback());
+        let tx = CarPlayHidSender::open_at(sock_path.clone());
         assert_eq!(tx.unix_path(), sock_path.as_path());
 
         tx.send("K 1 0 0 0 0 2");
@@ -322,7 +289,7 @@ mod tests {
         // Refuses symlink targets fail-closed
         let link_path = dir.join("hid-link.sock");
         std::os::unix::fs::symlink(&sock_path, &link_path).unwrap();
-        let bad_tx = CarPlayHidSender::open_at(link_path, false);
+        let bad_tx = CarPlayHidSender::open_at(link_path);
         bad_tx.send("K 0 0 0 0 0 0");
         rx.set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();

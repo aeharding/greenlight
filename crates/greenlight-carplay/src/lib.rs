@@ -8,8 +8,8 @@
 //!   `turnByTurn`, `phoneCall`, `speech`) with Take vs. Borrow/Unborrow semantics,
 //!   FMVSS 111 Reverse camera safety priority, and the smart physical Commander button
 //!   router (short/long `Home`, `Music`, `Nav`, `Favorites`, `Back`).
-//! - [`ipc`]: Versioned Unix-socket / localhost UDP NDJSON continuity protocol between
-//!   `greenlight-carplay-rx` and `greenlightd`, covering VIP `0x00e0` `SetNightMode`
+//! - [`ipc`]: Versioned Unix-socket NDJSON continuity protocol between
+//!   `cprxd` (`/run/cprxd/control.sock`) and `greenlightd`, covering VIP `0x00e0` `SetNightMode`
 //!   sync, brushed-silver Mazda OEM return icon loader/validator (`120`/`180`/`256px`
 //!   PNGs), CarPlay Turn-by-Turn -> `greenlight_hal::HudCommand` mapper, and active
 //!   phone-call monotonic duration tracking for Kodo's `(400, 34)` mid-call timer.
@@ -17,7 +17,6 @@
 //!   and Apple iAP2 `LocationInformation` binary framing + deterministic bench mock
 //!   GNSS feed to suppress indoor iOS `locationd` Wi-Fi scans.
 
-pub mod conformance;
 pub mod hid;
 pub mod ipc;
 pub mod location;
@@ -26,16 +25,6 @@ pub mod modes;
 #[cfg(test)]
 mod tests;
 
-pub use conformance::{
-    contains_sps_pps_idr, encode_vpu_frame, has_annex_b_start_code, read_vpu_frame,
-    synthetic_sps_pps_idr_frame, write_vpu_frame, LegacyHidDatagram, LegacyHidError,
-    MockCarPlayReceiver, ReceiverEnvSpec, SoftHomePulseRecord, VpuStreamError,
-    AC_HOME_PULSE_MIN_MS, CARPLAY_DISPLAY_HEIGHT, CARPLAY_DISPLAY_WIDTH, CARPLAY_FOCUS_GRACE_MS,
-    DEFAULT_VPU_STREAM_SOCK, MAX_LEGACY_HID_LINE_BYTES, MAX_VPU_FRAME_BYTES,
-    REQUIRED_RECEIVER_ENV_VARS, VIDEO_DISCONNECT_GRACE_MS,
-};
-#[cfg(unix)]
-pub use conformance::ConformanceHost;
 pub use hid::{
     validate_hid_descriptor_byte_aligned, ActiveInputSource, CommanderHidReport,
     CommanderKnobProfile, HidDescriptorError, HidInputMode, MixedInputFocusTracker,
@@ -45,12 +34,11 @@ pub use ipc::{
     format_call_duration_mm_ss, png_crc32, validate_png_header, CallDirection, CallStatus,
     CallTimerTracker, CarPlayCallState, CarPlayManeuverType, CarPlayRouteGuidance,
     CarPlayRouteState, ContinuityCommand, ContinuityEnvelope, ContinuityEvent, ContinuityIpcError,
-    ContinuityMessage, ContinuityUdpEndpoint, DistanceUnits, NightModeOverride, NightModeSync,
-    OemIconAsset, OemIconDescriptor, OemIconError, OemIconSet, PngInfo, CONTINUITY_API_VERSION,
-    DEFAULT_CARPLAY_CMD_UDP_ADDR, DEFAULT_CARPLAY_EVT_UDP_ADDR, DEFAULT_CONTINUITY_SOCKET_PATH,
+    ContinuityMessage, DistanceUnits, NightModeOverride, NightModeSync, OemIconAsset,
+    OemIconDescriptor, OemIconError, OemIconSet, PngInfo, CONTINUITY_API_VERSION,
     DEFAULT_CPRXD_CONTROL_SOCK, DEFAULT_CPRXD_HID_SOCK, DEFAULT_CPRXD_RUN_DIR,
-    DEFAULT_OEM_ICON_LABEL, LEGACY_CARPLAY_HID_UDP_ADDR, MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB,
-    OEM_ICON_FILENAMES, OEM_ICON_SIZES_PX,
+    DEFAULT_OEM_ICON_LABEL, MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB, OEM_ICON_FILENAMES,
+    OEM_ICON_SIZES_PX,
 };
 #[cfg(unix)]
 pub use ipc::{ContinuityUnixConn, ContinuityUnixServer};

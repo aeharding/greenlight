@@ -138,8 +138,8 @@ else
   pass "Vivante GC2000 GLSL ES 1.00 shader hygiene verified in greenlight-kodo"
 fi
 
-# [7/9] mzd-guest.toml, mzd-kit.lock & crates.io mzd-protocol version parity verification
-echo "[7/9] mzd-guest.toml, mzd-kit.lock & crates.io mzd-protocol parity check"
+# [7/9] mzd-guest.toml, mzd-kit.lock & crates.io SDK parity verification
+echo "[7/9] mzd-guest.toml, mzd-kit.lock & crates.io mzd-protocol/mzd-dmabuf-egl parity check"
 if [[ -f "${ROOT_DIR}/mzd-guest.toml" && -f "${ROOT_DIR}/mzd-kit.lock" ]] \
   && grep -q 'id = "greenlight"' "${ROOT_DIR}/mzd-guest.toml" \
   && grep -q 'protocol_version = 1' "${ROOT_DIR}/mzd-guest.toml" \
@@ -149,24 +149,26 @@ else
   fail "Missing or malformed mzd-guest.toml / mzd-kit.lock"
 fi
 
-if [[ -e "${ROOT_DIR}/vendor/mzd-protocol" ]]; then
-  fail "Stale vendor/mzd-protocol directory present (must consume crates.io mzd-protocol)"
+if [[ -e "${ROOT_DIR}/vendor/mzd-protocol" || -e "${ROOT_DIR}/crates/greenlight-daemon/src/video_ipc.rs" ]]; then
+  fail "Duplicated Layer-1 SDK file present (must consume crates.io mzd-protocol & mzd-dmabuf-egl)"
 else
   LOCKED_KIT_VER=$(sed -n 's/^kit_version = "\([^"]*\)"$/\1/p' "${ROOT_DIR}/mzd-kit.lock" | head -n 1)
-  if [[ -n "${LOCKED_KIT_VER}" ]] \
-    && grep -Eq "^mzd-protocol[[:space:]]*=[[:space:]]*\"${LOCKED_KIT_VER}\"" "${ROOT_DIR}/Cargo.toml" \
-    && awk -v ver="${LOCKED_KIT_VER}" '
-      /^\[\[package\]\]/ { in_pkg = 0; ok_name = 0; ok_ver = 0; ok_src = 0 }
-      /^name = "mzd-protocol"$/ { ok_name = 1 }
-      $0 == "version = \"" ver "\"" { ok_ver = 1 }
-      /^source = "registry\+https:\/\/github\.com\/rust-lang\/crates\.io-index"$/ { ok_src = 1 }
-      ok_name && ok_ver && ok_src { found = 1 }
-      END { exit(found ? 0 : 1) }
-    ' "${ROOT_DIR}/Cargo.lock"; then
-    pass "mzd-protocol ${LOCKED_KIT_VER} resolved cleanly from crates.io (matches mzd-kit.lock)"
-  else
-    fail "mzd-protocol crates.io version parity mismatch with mzd-kit.lock (expected ${LOCKED_KIT_VER:-<missing>})"
-  fi
+  for sdk_crate in mzd-protocol mzd-dmabuf-egl; do
+    if [[ -n "${LOCKED_KIT_VER}" ]] \
+      && grep -Eq "^${sdk_crate}[[:space:]]*=[[:space:]]*\"${LOCKED_KIT_VER}\"" "${ROOT_DIR}/Cargo.toml" \
+      && awk -v pkg="${sdk_crate}" -v ver="${LOCKED_KIT_VER}" '
+        /^\[\[package\]\]/ { ok_name = 0; ok_ver = 0; ok_src = 0 }
+        $0 == "name = \"" pkg "\"" { ok_name = 1 }
+        $0 == "version = \"" ver "\"" { ok_ver = 1 }
+        /^source = "registry\+https:\/\/github\.com\/rust-lang\/crates\.io-index"$/ { ok_src = 1 }
+        ok_name && ok_ver && ok_src { found = 1 }
+        END { exit(found ? 0 : 1) }
+      ' "${ROOT_DIR}/Cargo.lock"; then
+      pass "${sdk_crate} ${LOCKED_KIT_VER} resolved cleanly from crates.io (matches mzd-kit.lock)"
+    else
+      fail "${sdk_crate} crates.io version parity mismatch with mzd-kit.lock (expected ${LOCKED_KIT_VER:-<missing>})"
+    fi
+  done
 fi
 
 # [8/9] Unreaped Command::spawn() guard

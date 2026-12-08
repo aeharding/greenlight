@@ -36,8 +36,6 @@ mod media;
 mod pairing;
 #[cfg(target_os = "linux")]
 mod supervisor;
-#[cfg(target_os = "linux")]
-mod video_ipc;
 
 #[cfg(not(target_arch = "arm"))]
 use greenlight_compositor::{ActiveSurface, CompositorState};

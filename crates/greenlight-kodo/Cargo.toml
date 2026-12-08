@@ -11,6 +11,7 @@ greenlight-maps.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true, optional = true }
+mzd-dmabuf-egl = { workspace = true, optional = true }
 
 [dev-dependencies]
 libc.workspace = true
@@ -18,7 +19,7 @@ libc.workspace = true
 [features]
 default = []
 # Enable Linux DRM/GBM/EGL + Etnaviv runtime backend
-drm-egl = ["dep:libc"]
+drm-egl = ["dep:libc", "dep:mzd-dmabuf-egl"]
 # Enable synthetic desktop preview demo textures (excluded from production CMU builds)
 preview = []
 
