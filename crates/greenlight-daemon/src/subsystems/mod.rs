@@ -119,6 +119,7 @@ pub struct GuestSubsystems {
 
     continuity_session_active: bool,
     continuity_hid_peer: bool,
+    bt_pairing_active: bool,
     suppress_stale_video_until_session: bool,
     prev_video_live: bool,
     video_drop_since_ms: Option<u64>,
@@ -153,6 +154,7 @@ impl GuestSubsystems {
             oem_icons,
             continuity_session_active: false,
             continuity_hid_peer: false,
+            bt_pairing_active: false,
             suppress_stale_video_until_session: false,
             prev_video_live: false,
             video_drop_since_ms: None,
@@ -186,6 +188,10 @@ impl GuestSubsystems {
 
     pub fn is_carplay_tbt_active(&self) -> bool {
         self.modes.turn_by_turn_owner() == Some(Entity::Controller)
+    }
+
+    pub const fn is_bt_pairing_active(&self) -> bool {
+        self.bt_pairing_active
     }
 
     pub fn on_night_mode_changed(&mut self, night_mode: bool) {
@@ -252,6 +258,9 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) -> bool {
+        if self.bt_pairing_active && video_live {
+            return false;
+        }
         if self.suppress_stale_video_until_session {
             if video_live {
                 return false;
@@ -301,6 +310,12 @@ impl GuestSubsystems {
 
     /// Notify `cprxd` when the Bluetooth pairing window opens or closes (`IPC_V1.md` §3.3).
     pub fn on_set_pairing_mode(&mut self, active: bool) {
+        self.bt_pairing_active = active;
+        if active {
+            self.suppress_stale_video_until_session = true;
+        } else if !self.continuity_hid_peer {
+            self.suppress_stale_video_until_session = false;
+        }
         self.push_continuity(ContinuityCommand::SetPairingMode { active });
     }
 
@@ -365,6 +380,9 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
+        if connected && self.bt_pairing_active {
+            return;
+        }
         let was = self.modes.carplay_connected();
         let effects = if connected {
             self.modes.on_carplay_connected()
@@ -425,6 +443,9 @@ impl GuestSubsystems {
                 self.push_continuity(ContinuityCommand::SetNightMode {
                     enabled: self.night_sync.effective_night_mode(),
                 });
+                if self.bt_pairing_active {
+                    self.push_continuity(ContinuityCommand::SetPairingMode { active: true });
+                }
                 if let Some(ref icons) = self.oem_icons {
                     self.push_continuity(icons.to_set_oem_icons_command());
                 }
@@ -435,6 +456,18 @@ impl GuestSubsystems {
                 ..
             } => {
                 self.continuity_hid_peer = true;
+                if connected && self.bt_pairing_active {
+                    // P1: Never allow a bouncing/auto-reconnecting already-paired phone to hijack
+                    // the screen or auto-cancel an active Bluetooth pairing window (`PAIR_COEX_1`).
+                    self.continuity_session_active = false;
+                    self.suppress_stale_video_until_session = true;
+                    self.push_continuity(ContinuityCommand::SetPairingMode { active: true });
+                    self.push_continuity(ContinuityCommand::DisconnectSession {
+                        clear_bt_last: false,
+                        bt_mac: None,
+                    });
+                    return;
+                }
                 self.continuity_session_active = connected;
                 if connected {
                     self.suppress_stale_video_until_session = false;
@@ -457,7 +490,7 @@ impl GuestSubsystems {
                         active: speech_now,
                     });
                 }
-                if !self.reverse_borrowed {
+                if !self.reverse_borrowed && !self.bt_pairing_active {
                     if snapshot.screen_owner == Entity::Controller {
                         engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
                         self.push_directive(DaemonDirective::SendLegacyKeyframe);
@@ -517,7 +550,9 @@ impl GuestSubsystems {
                 self.location_mask = mask;
             }
             ContinuityEvent::RadioPriority { wifi_priority } => {
-                self.push_hal(HalCommand::SetRadioCoex { wifi_priority });
+                if !(self.bt_pairing_active && wifi_priority) {
+                    self.push_hal(HalCommand::SetRadioCoex { wifi_priority });
+                }
             }
             ContinuityEvent::DiagDump {
                 uptime_ms,
@@ -718,7 +753,7 @@ impl GuestSubsystems {
         for eff in effects {
             match eff {
                 ModeEffect::FocusCarPlayScreen => {
-                    if !self.reverse_borrowed {
+                    if !self.reverse_borrowed && !self.bt_pairing_active {
                         engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
                         self.push_directive(DaemonDirective::SendLegacyKeyframe);
                     }
@@ -802,5 +837,168 @@ pub const fn car_key_to_hard_key(key: CarKey) -> Option<HardKey> {
         CarKey::CommanderRight => Some(HardKey::Right),
         CarKey::SwcMute => Some(HardKey::Mute),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use greenlight_carplay::ModeStateSnapshot;
+    use greenlight_kodo::state::KodoAction;
+
+    #[test]
+    fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wifi_coex() {
+        let mut engine = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+        // 1. Existing paired phone is live in CarPlay
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut engine,
+            1.0,
+        );
+        assert!(subsys.modes.carplay_connected());
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+        subsys.outbox_continuity.clear();
+        subsys.outbox_hal.clear();
+        let _ = engine.drain_actions().count();
+
+        // 2. Enter Pair New Phone: SetPairingMode(true) MUST precede DisconnectSession!
+        subsys.on_set_pairing_mode(true);
+        subsys.on_disconnect_carplay_session(
+            Some("AA:BB:CC:DD:EE:FF".into()),
+            false,
+            true,
+            2_000,
+            &mut engine,
+            2.0,
+        );
+        engine.disarm_boot_auto_launch();
+        engine.set_pairing_state(true, 120.0, false, "Mazda Greenlight");
+        assert!(subsys.is_bt_pairing_active());
+        assert!(!subsys.modes.carplay_connected());
+        assert_eq!(engine.frame().screen, Screen::Home);
+
+        let cmds: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+        assert_eq!(
+            cmds.first(),
+            Some(&ContinuityCommand::SetPairingMode { active: true }),
+            "SetPairingMode(true) must precede DisconnectSession on wire"
+        );
+        assert!(matches!(
+            cmds.get(1),
+            Some(ContinuityCommand::DisconnectSession {
+                clear_bt_last: false,
+                bt_mac: Some(mac),
+            }) if mac == "AA:BB:CC:DD:EE:FF"
+        ));
+        subsys.outbox_hal.clear();
+        let _ = engine.drain_actions().count();
+
+        // 3. Simulate +1.92 s already-paired phone bounce: SessionState, ModesChanged,
+        //    RadioPriority(wifi=true), live video frames, and cprxd Hello reconnect!
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            3_920,
+            &mut engine,
+            3.92,
+        );
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: ModeStateSnapshot {
+                    carplay_connected: true,
+                    screen_owner: Entity::Controller,
+                    screen_permanent_owner: Entity::Controller,
+                    screen_borrowed: false,
+                    main_audio_owner: Entity::Controller,
+                    main_audio_permanent_owner: Entity::Controller,
+                    main_audio_borrowed: false,
+                    turn_by_turn: None,
+                    phone_call: None,
+                    speech: None,
+                    reverse_active: false,
+                },
+            },
+            3_930,
+            &mut engine,
+            3.93,
+        );
+        subsys.on_continuity_event(
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+            3_940,
+            &mut engine,
+            3.94,
+        );
+        assert!(!subsys.on_video_stream_live(true, 3_950, &mut engine, 3.95));
+        subsys.on_continuity_event(
+            ContinuityEvent::Hello {
+                rx_version: "1.0".into(),
+                capabilities: vec!["pairing_control".into()],
+            },
+            4_000,
+            &mut engine,
+            4.0,
+        );
+
+        assert!(subsys.is_bt_pairing_active());
+        assert!(!subsys.modes.carplay_connected());
+        assert_eq!(engine.frame().screen, Screen::Home);
+        assert!(engine.frame().pairing_active);
+        let kodo_actions: Vec<KodoAction> = engine.drain_actions().collect();
+        assert!(
+            !kodo_actions
+                .iter()
+                .any(|a| matches!(a, KodoAction::CancelBtPairing { .. })),
+            "bouncing CarPlay reconnect must NEVER emit CancelBtPairing: {kodo_actions:?}"
+        );
+        assert!(
+            !subsys.outbox_hal.iter().any(|c| matches!(
+                c,
+                HalCommand::SetRadioCoex {
+                    wifi_priority: true
+                }
+            )),
+            "wifi_priority=true must be suppressed while BT pairing is active"
+        );
+        let bounce_cmds: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+        assert!(
+            bounce_cmds.contains(&ContinuityCommand::SetPairingMode { active: true }),
+            "must re-assert SetPairingMode(true) on bounce and Hello"
+        );
+        assert!(
+            bounce_cmds.contains(&ContinuityCommand::DisconnectSession {
+                clear_bt_last: false,
+                bt_mac: None,
+            }),
+            "must disconnect unwanted bouncing CarPlay session during BT pairing"
+        );
+
+        // 4. Close pairing window (e.g. new phone paired) -> new CarPlay session connects cleanly!
+        subsys.on_set_pairing_mode(false);
+        engine.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("New iPhone".into()),
+                wireless: true,
+            },
+            6_000,
+            &mut engine,
+            6.0,
+        );
+        assert!(!subsys.is_bt_pairing_active());
+        assert!(subsys.modes.carplay_connected());
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
     }
 }

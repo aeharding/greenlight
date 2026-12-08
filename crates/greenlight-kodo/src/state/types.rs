@@ -1007,6 +1007,9 @@ pub struct KodoFrameState {
     pub reverse_exit_progress: f32,
     /// True when Reverse should display the FMVSS 111 `"Camera Signal Unavailable"` notice.
     pub reverse_signal_unavailable: bool,
+    /// True during a cold boot or watchdog respawn directly into hardware Reverse so the renderer
+    /// skips Home/mist/Kawase shader compilation until Reverse exits.
+    pub cold_reverse_boot: bool,
     /// True once a sharp live CarPlay video frame (DMABUF/SHM) is currently bound on GPU.
     pub carplay_video_ready: bool,
     /// Home -> CarPlay horizon & typography exhale (`0.0..=1.0` over `180 ms easeOutCubic`).
@@ -1176,6 +1179,7 @@ impl Default for KodoFrameState {
             reverse_exit_phase: ReverseExitPhase::Idle,
             reverse_exit_progress: 0.0,
             reverse_signal_unavailable: false,
+            cold_reverse_boot: false,
             carplay_video_ready: true,
             home_carplay_exhale: 0.0,
             cp_unblur: 0.0,

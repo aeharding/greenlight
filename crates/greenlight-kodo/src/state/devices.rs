@@ -402,6 +402,7 @@ impl KodoEngine {
             // Once disarmed by ANY input/navigation, auto-connect completes silently in place!
             let can_launch = self.awake
                 && self.screen != Screen::Reverse
+                && !self.pairing_active
                 && self.confirm.is_none()
                 && !self.is_lifecycle_op_blocking_input()
                 && (self.explicit_launch_pending

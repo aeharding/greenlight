@@ -100,6 +100,7 @@ impl KodoEngine {
         };
         self.frame.reverse_signal_unavailable =
             is_rev && !self.camera_signal_live && !warmup_active;
+        self.frame.cold_reverse_boot = is_rev && self.cold_reverse_boot;
         self.frame.carplay_video_ready = self.carplay_video_ready;
         self.frame.home_carplay_exhale = if self.screen == Screen::CarPlay
             && self.home_carplay_exhale_active

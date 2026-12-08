@@ -2981,3 +2981,68 @@ fn settled_home_with_valid_bokeh_skips_bg_carplay_dmabuf_bind_and_resumes_instan
     renderer.reset_carplay_to_black();
     assert!(!renderer.should_skip_bg_carplay_bind());
 }
+
+#[test]
+fn v1_silicon_p0_cold_reverse_boot_compiles_only_composite_zero_home_mist_kawase_msdf() {
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("mock KodoRenderer init");
+    assert_eq!(renderer.compiled_shader_count(), 0);
+
+    // 1. Cold respawn directly into Reverse (warming up first) + warm_reverse_path()
+    let mut engine = KodoEngine::new_live();
+    engine.enter_cold_reverse_boot(false, true);
+    renderer.warm_reverse_path();
+    assert_eq!(
+        renderer.compiled_shader_count(),
+        1,
+        "warm_reverse_path() must compile ONLY the single-pass composite shader"
+    );
+    assert!(renderer.composite.is_ready());
+    assert!(renderer.mist.is_uninit());
+    assert!(renderer.kawase.is_uninit());
+    assert!(renderer.ribbon_prog.is_uninit());
+    assert!(renderer.mercury.is_uninit());
+    assert!(renderer.msdf_prog.is_uninit());
+    assert!(renderer.fbo_mist.is_uninit());
+    assert!(renderer.fbo_blur_abc.is_uninit());
+    assert!(renderer.tex_msdf.is_uninit());
+
+    // 2. Frame 0 during WarmingUpBlack clears pure black with 0 Home/MSDF shader compiles!
+    renderer.render_frame(&engine, 0);
+    assert_eq!(renderer.compiled_shader_count(), 1);
+    assert_eq!(renderer.last_stats().draw_calls, 0);
+    assert!(!renderer.last_stats().kawase_ran);
+
+    // 3. Frame 1 once ADV7182 locks: snaps alpha=1.0 and draws single-pass composite with ZERO
+    //    mist/kawase/Home/MSDF compiles and ZERO FBO allocations (eliminates 643 ms GC2000 stall!)
+    engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        0.016,
+    );
+    engine.step(1.0 / 60.0, 0.032);
+    assert_eq!(engine.frame().reverse_video_alpha, 1.0);
+    renderer.render_frame(&engine, 0);
+    assert_eq!(
+        renderer.compiled_shader_count(),
+        1,
+        "cold Reverse Frame 1 must compile ZERO extra shaders beyond pre-warmed composite"
+    );
+    assert!(renderer.mist.is_uninit());
+    assert!(renderer.kawase.is_uninit());
+    assert!(renderer.msdf_prog.is_uninit());
+    assert!(renderer.fbo_mist.is_uninit());
+    assert!(renderer.fbo_blur_abc.is_uninit());
+    assert!(renderer.tex_msdf.is_uninit());
+    assert_eq!(renderer.last_stats().fullscreen_passes, 1);
+    assert_eq!(renderer.last_stats().fullscreen_blended_passes, 0);
+    assert!(!renderer.last_stats().kawase_ran);
+}

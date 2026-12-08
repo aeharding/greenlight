@@ -502,12 +502,12 @@ pub fn apply_vip_tuner_event(ev: &TunerEvent, engine: &mut KodoEngine) {
 pub mod linux_gles {
     use super::*;
     use crate::video_ipc::VideoIpcClient;
-    use mzd_protocol::dmabuf::DmabufRegV2;
     use greenlight_kodo::msdf::MsdfAtlas;
     use greenlight_kodo::platform::drm_egl::{DrmEglSurface, EglDmabufImporter};
     use greenlight_kodo::platform::{GlSurface, SwapTelemetry};
     use greenlight_kodo::renderer::KodoRenderer;
     use greenlight_kodo::renderer::gl::{GLuint, Gl};
+    use mzd_protocol::dmabuf::DmabufRegV2;
     use std::os::unix::io::RawFd;
     use std::path::Path;
     use std::thread;
@@ -670,6 +670,12 @@ pub mod linux_gles {
         #[allow(dead_code)]
         pub fn has_dmabuf_importer(&self) -> bool {
             self.dmabuf_importer.is_some()
+        }
+
+        /// Pre-compile ONLY the single-pass Reverse blit shader when cold-booting or respawning
+        /// directly into hardware Reverse (zero Home/mist/Kawase/MSDF compilation stall).
+        pub fn warm_reverse_path(&mut self) {
+            self.renderer.warm_reverse_path();
         }
 
         /// Returns `true` strictly once the first decoded CODA960 DMABUF IDR frame has been

@@ -72,6 +72,27 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const CAM_SHM_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const DRM_YIELD_ACK_FALLBACK_TIMEOUT: Duration = Duration::from_millis(500);
 const DRM_RECOVERY_SETTLE_GRACE: Duration = Duration::from_millis(250);
+const PAIRING_ACK_GRACE: Duration = Duration::from_secs(2);
+
+fn snapshot_bt_addrs(devices: &[BluetoothDevice]) -> HashSet<String> {
+    devices
+        .iter()
+        .map(|d| d.address.to_ascii_uppercase())
+        .collect()
+}
+
+fn pairing_has_new_device(baseline: &HashSet<String>, devices: &[BluetoothDevice]) -> bool {
+    devices
+        .iter()
+        .any(|d| !baseline.contains(&d.address.to_ascii_uppercase()))
+}
+
+fn connected_bt_mac(devices: &[BluetoothDevice]) -> Option<String> {
+    devices
+        .iter()
+        .find(|d| d.connected)
+        .map(|d| d.address.clone())
+}
 
 fn resolve_camera_shm_path() -> PathBuf {
     if let Some(p) = std::env::var_os("MZD_CAM_SHM").filter(|v| !v.is_empty()) {
@@ -259,6 +280,9 @@ impl DisplayBackend {
     fn open(engine: &mut KodoEngine, init_rev: bool) -> Self {
         match KodoGlesHost::try_open() {
             Ok(mut host) => {
+                if init_rev {
+                    host.warm_reverse_path();
+                }
                 let _ = host.render_and_swap_with_camera(engine, init_rev, None, None, None);
                 gl_log!("GREENLIGHT_DISPLAY_BACKEND: kodo_gles2");
                 Self::KodoGles(Box::new(host))
@@ -627,13 +651,17 @@ pub fn run_cmu_supervisor() {
             0.0,
         );
     }
+    let init_cam_locked = init_snap.camera_sig_state == 2;
+    let init_cam_warming = !init_cam_locked && init_snap.camera_sig_state != 1;
     if init_rev {
-        engine.handle_input(KodoInput::ReverseChanged { engaged: true }, 0.0);
+        engine.enter_cold_reverse_boot(init_cam_locked, init_cam_warming);
     } else if (init_snap.flags & MzdFlags::STEALTH_DARK) != 0 {
         engine.handle_input(KodoInput::WakeSleep { awake: false }, 0.0);
     }
 
     // 3. Open Vivante GC2000 GLES2 (`$MZD_DRM_DEVICE`) or CPU DRM fallback and paint Frame 0.
+    //    When `init_rev == true`, `DisplayBackend::open()` pre-warms ONLY the single-pass Reverse
+    //    shader (zero Home/mist/Kawase/MSDF compile stall so Frame 1 swaps in < 20 ms!).
     let hw_status = Arc::new(Mutex::new(HardwareStatus::default()));
     let mut backend: Option<DisplayBackend> = Some(DisplayBackend::open(&mut engine, init_rev));
     let backend_is_gles = backend.as_ref().is_some_and(DisplayBackend::is_kodo_gles);
@@ -647,33 +675,10 @@ pub fn run_cmu_supervisor() {
     waterfall.emit_stage(BootStage::DrmReady, Some(&frame_detail));
     waterfall.emit_custom("kodo_first_frame", Some(&frame_detail));
 
-    // Signal Layer 1 (`CmdGuestReady { caps }`) immediately after Frame 0!
-    // Only declare `GUEST_CAP_REVERSE_RENDER` when we actually hold a KMS/DRM display node
-    // (`caps = 0` fail-safe otherwise so `mzdd` owns FMVSS 111 Reverse failover).
-    // Under Fork A, `mzdd` itself writes `/run/mzd/healthy` and sets `MzdFlags::GUEST_READY`.
-    let init_caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
-    let _ = mzd.signal_guest_ready(init_caps);
-    if init_rev && init_caps != 0 {
-        let _ = mzd.send_reverse_presented();
-    }
-    let reveal_bl = mzd
-        .read_state()
-        .backlight_pct
-        .max(storage.settings().day_brightness_pct);
-    waterfall.emit_custom(
-        "backlight_revealed",
-        Some(&format!("brightness_pct={reveal_bl}")),
-    );
-    if engine.is_cold_boot_reveal_armed() {
-        engine.begin_cold_boot_reveal();
-    }
-
-    // Push initial Guest display preferences to `mzdd` once connected.
-    push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
-
     // 4. Connect strictly as non-blocking clients to L1-bound DMABUF sockets (`video.sock`,
-    //    `camera.sock`) and `cprxd`-bound `/run/cprxd/{control,hid}.sock`. Open `/run/mzd/camera.shm`
-    //    strictly read-only (Fork A/B: zero Guest writes into `/run/mzd/` or `/dev/shm/`).
+    //    `camera.sock`) and `cprxd`-bound `/run/cprxd/{control,hid}.sock` BEFORE `CmdGuestReady`
+    //    so Frame 1 in the 60 Hz compositor loop begins immediately with live camera frames ready!
+    //    Open `/run/mzd/camera.shm` strictly read-only (Fork A/B: zero Guest writes in `/run/mzd/`).
     let mut video_ipc = Some(VideoIpcClient::new(resolve_video_sock_path()));
     let mut camera_ipc = if backend_is_gles {
         Some(VideoIpcClient::new(resolve_camera_sock_path()))
@@ -709,18 +714,43 @@ pub fn run_cmu_supervisor() {
         gl_warn!("GREENLIGHT_USB_SCAN_THREAD_ERR: {e}");
     }
 
+    // Signal Layer 1 (`CmdGuestReady { caps }`) right before entering the 60 Hz compositor loop!
+    // Only declare `GUEST_CAP_REVERSE_RENDER` when we actually hold a KMS/DRM display node
+    // (`caps = 0` fail-safe otherwise so `mzdd` owns FMVSS 111 Reverse failover).
+    // Do NOT send a premature pre-loop `CmdReversePresented`: emit it strictly from the 60 Hz
+    // loop after an actual Reverse frame swap (`mzdd` holds post-claim grace until Frame 1).
+    let init_caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
+    let _ = mzd.signal_guest_ready(init_caps);
+    let reveal_bl = mzd
+        .read_state()
+        .backlight_pct
+        .max(storage.settings().day_brightness_pct);
+    waterfall.emit_custom(
+        "backlight_revealed",
+        Some(&format!("brightness_pct={reveal_bl}")),
+    );
+    if engine.is_cold_boot_reveal_armed() {
+        engine.begin_cold_boot_reveal();
+    }
+
+    // Push initial Guest display preferences to `mzdd` once connected.
+    push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
+
     gl_log!("=== GREENLIGHT_CMU_SUPERVISOR_RUNNING ===");
 
     // 5. Zero-allocation steady-state 60 Hz Guest render & event loop.
+    //    `proj_buf` and `cam_buf` stay 0-byte until a legacy BGRA SHM fallback actually copies.
     let mut fps_tracker = UiFpsLogTracker::new(mono_now_ms());
     let mut last_frame = Instant::now();
     let mut last_overlay_flip = Instant::now();
-    let mut proj_buf = vec![0u32; SCREEN_W * SCREEN_H];
-    let mut cam_buf = vec![0u32; SCREEN_W * SCREEN_H];
+    let mut proj_buf: Vec<u32> = Vec::new();
+    let mut cam_buf: Vec<u32> = Vec::new();
     let mut input_batch: Vec<MzdInputEvent> = Vec::with_capacity(64);
     let mut hal_batch: Vec<HalFrame> = Vec::with_capacity(32);
     let mut cont_batch: Vec<ContinuityEvent> = Vec::with_capacity(16);
     let mut bt_devices: Vec<BluetoothDevice> = Vec::new();
+    let mut pairing_baseline_addrs: Option<HashSet<String>> = None;
+    let mut pairing_requested_at: Option<Instant> = None;
     let mut pending_ssp_addr: Option<String> = None;
     let mut last_bt_discoverable = false;
     let mut drm_yield = DrmYieldTracker::default();
@@ -738,7 +768,8 @@ pub fn run_cmu_supervisor() {
     let mut last_cam_seq: u32 = 0;
     let mut cam_has_frame = false;
     let mut last_cam_ipc_sig: Option<u8> = None;
-    let mut last_cam_signal: Option<(bool, bool)> = None;
+    let mut last_cam_signal: Option<(bool, bool)> =
+        init_rev.then_some((init_cam_locked, init_cam_warming));
     let mut last_carplay_live = false;
     let mut last_cp_video_ready = false;
     let mut last_carplay_edge_luma: Option<u8> = None;
@@ -784,7 +815,16 @@ pub fn run_cmu_supervisor() {
             && (mzd.claim_drm_master(Duration::from_millis(250))
                 || !mzd.read_state().is_drm_failover())
         {
-            let rev_after = mzd.read_state().is_reverse() || rev_override;
+            let post_snap = mzd.read_state();
+            let rev_after = post_snap.is_reverse() || rev_override;
+            if rev_after {
+                let locked_now = post_snap.camera_sig_state == 2
+                    || last_cam_ipc_sig == Some(2)
+                    || last_cam_signal.is_some_and(|(l, _)| l);
+                let warming_now = !locked_now && post_snap.camera_sig_state != 1;
+                engine.enter_cold_reverse_boot(locked_now, warming_now);
+                last_cam_signal = Some((locked_now, warming_now));
+            }
             let reopened = DisplayBackend::open(&mut engine, rev_after);
             if reopened.is_kodo_gles() && camera_ipc.is_none() {
                 camera_ipc = Some(VideoIpcClient::new(resolve_camera_sock_path()));
@@ -793,9 +833,6 @@ pub fn run_cmu_supervisor() {
             backend = Some(reopened);
             drm_yield.mark_reclaimed();
             let _ = mzd.send_cmd_ack(HalCommand::GuestReady { caps });
-            if rev_after && caps != 0 {
-                let _ = mzd.send_reverse_presented();
-            }
             gl_log!("MZD_DRM_MASTER_RECLAIMED_AFTER_YIELD: caps=0x{caps:x}");
         }
         let eff_rev = snap.is_reverse() || rev_override;
@@ -982,16 +1019,43 @@ pub fn run_cmu_supervisor() {
                         fault,
                         ..
                     } => {
-                        if last_bt_discoverable && !discoverable {
-                            subsys.on_set_pairing_mode(false);
+                        if discoverable {
+                            pairing_requested_at = None;
+                        }
+                        let new_phone_paired = pairing_baseline_addrs
+                            .as_ref()
+                            .is_some_and(|base| pairing_has_new_device(base, &devices));
+                        let pre_ack_grace = !discoverable
+                            && fault.is_none()
+                            && !new_phone_paired
+                            && subsys.is_bt_pairing_active()
+                            && !last_bt_discoverable
+                            && pairing_requested_at.is_some_and(|t| {
+                                now.saturating_duration_since(t) < PAIRING_ACK_GRACE
+                            });
+                        if new_phone_paired
+                            || (last_bt_discoverable && !discoverable)
+                            || (!discoverable && !pre_ack_grace && subsys.is_bt_pairing_active())
+                        {
+                            pairing_baseline_addrs = None;
+                            pairing_requested_at = None;
+                            if subsys.is_bt_pairing_active() {
+                                subsys.on_set_pairing_mode(false);
+                            }
                         }
                         last_bt_discoverable = discoverable;
                         bt_devices = devices;
+                        let eff_discoverable = discoverable || pre_ack_grace;
+                        let eff_remaining = if pre_ack_grace && remaining_s == 0 {
+                            120
+                        } else {
+                            remaining_s
+                        };
                         apply_bt_event_to_kodo(
                             &mut engine,
                             &adapter_name,
-                            discoverable,
-                            remaining_s,
+                            eff_discoverable,
+                            eff_remaining,
                             &bt_devices,
                             fault.as_deref(),
                             elapsed_s,
@@ -1148,14 +1212,19 @@ pub fn run_cmu_supervisor() {
             let seq = proj_hdr.map(|h| h.frame_seq).unwrap_or(0);
             if seq != last_proj_seq
                 && let Some(r) = proj_reader.as_ref()
-                && let Some(copied_seq) = r.copy_frame_if_active(&mut proj_buf)
             {
-                last_proj_seq = copied_seq;
-                shm_has_frame = true;
-                proj_frame_updated = true;
-                last_carplay_edge_luma = sample_bgra_right_edge_luma(&proj_buf, SCREEN_W, SCREEN_H);
-                if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
-                    host.upload_projection_bgra(&proj_buf);
+                if proj_buf.len() < SCREEN_W * SCREEN_H {
+                    proj_buf.resize(SCREEN_W * SCREEN_H, 0);
+                }
+                if let Some(copied_seq) = r.copy_frame_if_active(&mut proj_buf) {
+                    last_proj_seq = copied_seq;
+                    shm_has_frame = true;
+                    proj_frame_updated = true;
+                    last_carplay_edge_luma =
+                        sample_bgra_right_edge_luma(&proj_buf, SCREEN_W, SCREEN_H);
+                    if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
+                        host.upload_projection_bgra(&proj_buf);
+                    }
                 }
             }
         }
@@ -1514,6 +1583,9 @@ pub fn run_cmu_supervisor() {
                 }
                 UiEvent::SetBtPairing(on) => {
                     if on {
+                        pairing_baseline_addrs = Some(snapshot_bt_addrs(&bt_devices));
+                        pairing_requested_at = Some(now);
+                        let active_mac = connected_bt_mac(&bt_devices);
                         if carplay_live {
                             teardown_local_carplay_video(
                                 &mut backend,
@@ -1526,19 +1598,26 @@ pub fn run_cmu_supervisor() {
                                 elapsed_s,
                             );
                         }
+                        // P1: SetPairingMode(true) strictly BEFORE DisconnectSession & BtStartPairing
+                        // so `cprxd` arms RTSP refusal before dropping the active phone.
+                        subsys.on_set_pairing_mode(true);
                         subsys.on_disconnect_carplay_session(
-                            None,
+                            active_mac,
                             false,
                             carplay_live,
                             now_ms,
                             &mut engine,
                             elapsed_s,
                         );
-                        subsys.on_set_pairing_mode(true);
-                        let _ = mzd.send_cmd(HalCommand::BtStartPairing);
+                        engine.disarm_boot_auto_launch();
+                        engine.set_pairing_state(true, 120.0, false, "");
+                        subsys.push_hal(HalCommand::BtStartPairing);
                     } else {
+                        pairing_baseline_addrs = None;
+                        pairing_requested_at = None;
                         subsys.on_set_pairing_mode(false);
-                        let _ = mzd.send_cmd(HalCommand::BtCancelPairing);
+                        engine.set_pairing_state(false, 0.0, false, "");
+                        subsys.push_hal(HalCommand::BtCancelPairing);
                     }
                 }
                 UiEvent::ClearPairings => {
@@ -1701,6 +1780,9 @@ pub fn run_cmu_supervisor() {
                     }
                 }
                 KodoAction::StartBtPairing => {
+                    pairing_baseline_addrs = Some(snapshot_bt_addrs(&bt_devices));
+                    pairing_requested_at = Some(now);
+                    let active_mac = connected_bt_mac(&bt_devices);
                     if carplay_live {
                         teardown_local_carplay_video(
                             &mut backend,
@@ -1713,20 +1795,23 @@ pub fn run_cmu_supervisor() {
                             elapsed_s,
                         );
                     }
+                    // P1: SetPairingMode(true) strictly BEFORE DisconnectSession & BtStartPairing.
+                    subsys.on_set_pairing_mode(true);
                     subsys.on_disconnect_carplay_session(
-                        None,
+                        active_mac,
                         false,
                         carplay_live,
                         now_ms,
                         &mut engine,
                         elapsed_s,
                     );
-                    subsys.on_set_pairing_mode(true);
-                    let _ = mzd.send_cmd(HalCommand::BtStartPairing);
+                    subsys.push_hal(HalCommand::BtStartPairing);
                 }
                 KodoAction::CancelBtPairing { .. } => {
+                    pairing_baseline_addrs = None;
+                    pairing_requested_at = None;
                     subsys.on_set_pairing_mode(false);
-                    let _ = mzd.send_cmd(HalCommand::BtCancelPairing);
+                    subsys.push_hal(HalCommand::BtCancelPairing);
                 }
                 KodoAction::ConnectPairedDevice(idx) => {
                     if let Some(dev) = bt_devices.get(idx) {
@@ -1762,8 +1847,10 @@ pub fn run_cmu_supervisor() {
                     }
                 }
                 KodoAction::CancelBtConnect => {
+                    pairing_baseline_addrs = None;
+                    pairing_requested_at = None;
                     subsys.on_set_pairing_mode(false);
-                    let _ = mzd.send_cmd(HalCommand::BtCancelPairing);
+                    subsys.push_hal(HalCommand::BtCancelPairing);
                 }
                 KodoAction::ForgetPairedDevice { index, name } => {
                     if let Some(dev) = bt_devices.get(index).filter(|d| d.name == name.as_str()) {
@@ -1940,6 +2027,9 @@ pub fn run_cmu_supervisor() {
                         })
                     }
                     Some(DisplayBackend::CpuDrm(_)) => {
+                        if cam_buf.len() < SCREEN_W * SCREEN_H {
+                            cam_buf.resize(SCREEN_W * SCREEN_H, 0);
+                        }
                         r.with_rgb565_slot_if_active(|w, h, bytes| {
                             last_reverse_edge_luma = sample_rgb565_right_edge_luma(w, h, bytes);
                             rgb565_to_bgra8888_nearest(w, h, bytes, &mut cam_buf);
@@ -1951,13 +2041,19 @@ pub fn run_cmu_supervisor() {
                     last_cam_seq = seq;
                     cam_has_frame = true;
                 }
-            } else if let Some(seq) = r.copy_frame_if_active(&mut cam_buf) {
-                last_cam_seq = seq;
-                last_reverse_edge_luma = sample_bgra_right_edge_luma(&cam_buf, SCREEN_W, SCREEN_H);
-                if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
-                    host.upload_camera_bgra(&cam_buf);
+            } else {
+                if cam_buf.len() < SCREEN_W * SCREEN_H {
+                    cam_buf.resize(SCREEN_W * SCREEN_H, 0);
                 }
-                cam_has_frame = true;
+                if let Some(seq) = r.copy_frame_if_active(&mut cam_buf) {
+                    last_cam_seq = seq;
+                    last_reverse_edge_luma =
+                        sample_bgra_right_edge_luma(&cam_buf, SCREEN_W, SCREEN_H);
+                    if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
+                        host.upload_camera_bgra(&cam_buf);
+                    }
+                    cam_has_frame = true;
+                }
             }
         }
 
@@ -2478,5 +2574,41 @@ mod tests {
     fn p1_3_guest_ready_caps_fails_safe_without_drm() {
         assert_eq!(guest_ready_caps_for_drm(true), GUEST_CAP_REVERSE_RENDER);
         assert_eq!(guest_ready_caps_for_drm(false), 0);
+    }
+
+    #[test]
+    fn v1_silicon_p1_pairing_baseline_detects_only_new_bt_device() {
+        let existing = vec![BluetoothDevice {
+            address: "aa:bb:cc:dd:ee:01".into(),
+            name: "Bench iPhone".into(),
+            connected: true,
+            connecting: false,
+        }];
+        let baseline = snapshot_bt_addrs(&existing);
+        assert_eq!(
+            connected_bt_mac(&existing),
+            Some("aa:bb:cc:dd:ee:01".into())
+        );
+
+        // Same already-paired phone (even uppercase) MUST NOT trigger new-phone detection!
+        let bouncing = vec![BluetoothDevice {
+            address: "AA:BB:CC:DD:EE:01".into(),
+            name: "Bench iPhone".into(),
+            connected: true,
+            connecting: false,
+        }];
+        assert!(!pairing_has_new_device(&baseline, &bouncing));
+
+        // Brand-new paired phone triggers detection cleanly!
+        let with_new = vec![
+            bouncing[0].clone(),
+            BluetoothDevice {
+                address: "11:22:33:44:55:66".into(),
+                name: "Passenger iPhone".into(),
+                connected: false,
+                connecting: false,
+            },
+        ];
+        assert!(pairing_has_new_device(&baseline, &with_new));
     }
 }

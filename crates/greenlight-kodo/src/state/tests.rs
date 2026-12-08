@@ -4485,3 +4485,92 @@ fn fork_c_volume_ui_sync_preserves_nav_latch_on_music_mute_and_suppresses_boot_f
     assert_eq!(eng.frame().vol_level, 24);
     assert!(!eng.frame().music_muted);
 }
+
+#[test]
+fn v1_silicon_p0_cold_reverse_boot_snaps_alpha_1_and_restores_mid_drive_fade() {
+    // 1. Cold boot / watchdog respawn into Reverse while ADV7182 is still warming up:
+    let mut eng = KodoEngine::new_live();
+    eng.enter_cold_reverse_boot(false, true);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert!(eng.frame().cold_reverse_boot);
+    assert!(eng.frame().camera_warming_up);
+    assert!(!eng.frame().reverse_signal_unavailable);
+    assert_eq!(eng.frame().rev_w, 1.0);
+    assert_eq!(eng.frame().reverse_video_alpha, 0.0);
+
+    // ADV7182 locks -> direct 0 ms FMVSS 111 cut (alpha == 1.0 immediately, zero mist/Kawase fade!)
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        0.02,
+    );
+    assert_eq!(eng.frame().reverse_video_alpha, 1.0);
+    assert!(eng.frame().cold_reverse_boot);
+
+    // 2. Cold respawn mid-Reverse when camera is ALREADY locked (`camera_sig_state == 2`):
+    let mut eng_locked = KodoEngine::new_live();
+    eng_locked.enter_cold_reverse_boot(true, false);
+    assert_eq!(eng_locked.frame().screen, Screen::Reverse);
+    assert!(eng_locked.frame().cold_reverse_boot);
+    assert!(eng_locked.frame().camera_signal_live);
+    assert_eq!(eng_locked.frame().reverse_video_alpha, 1.0);
+    assert_eq!(eng_locked.frame().rev_w, 1.0);
+
+    // 3. Shifting out of Reverse clears `cold_reverse_boot`; next mid-drive Reverse shift
+    //    restores the normal 200 ms optical crossfade starting at alpha == 0.0!
+    eng_locked.handle_input(KodoInput::ReverseChanged { engaged: false }, 0.5);
+    assert_eq!(eng_locked.frame().screen, Screen::Home);
+    assert!(!eng_locked.frame().cold_reverse_boot);
+
+    let t = step_frames(&mut eng_locked, 30, 1.0 / 60.0, 0.5);
+    eng_locked.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert_eq!(eng_locked.frame().screen, Screen::Reverse);
+    assert!(!eng_locked.frame().cold_reverse_boot);
+    assert_eq!(
+        eng_locked.frame().reverse_video_alpha,
+        0.0,
+        "subsequent mid-drive Reverse entry must keep smooth 200 ms fade-in"
+    );
+}
+
+#[test]
+fn v1_silicon_p1_active_bt_pairing_never_auto_cancels_on_bouncing_carplay_connect() {
+    let mut eng = KodoEngine::new_live();
+    eng.set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", false, false)]);
+    let t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    // Enter Pairing Horizon (triggers StartBtPairing, pairing_active = true)
+    eng.start_pairing_horizon(Screen::Home, false);
+    eng.step(1.0 / 60.0, t + 1.0 / 60.0);
+    assert!(eng.frame().pairing_horizon_open);
+    assert!(eng.frame().pairing_active);
+    assert!(eng.drain_actions().any(|a| a == KodoAction::StartBtPairing));
+
+    // Simulate an already-paired phone bouncing back CarPlay while BT pairing is active:
+    // MUST NOT cancel pairing, MUST NOT emit CancelBtPairing, MUST NOT hijack to Screen::CarPlay!
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 1.9);
+    let actions: Vec<KodoAction> = eng.drain_actions().collect();
+    assert!(
+        eng.frame().pairing_active,
+        "bouncing CarPlay reconnect MUST NOT cancel active BT pairing"
+    );
+    assert!(eng.frame().pairing_horizon_open);
+    assert_ne!(eng.frame().screen, Screen::CarPlay);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, KodoAction::CancelBtPairing { .. })),
+        "unexpected CancelBtPairing emitted on CarPlay bounce: {actions:?}"
+    );
+
+    // Once a brand-new phone finishes pairing (discoverable -> false while still on Pairing Horizon),
+    // its CarPlay connection launches seamlessly into Screen::CarPlay!
+    eng.handle_input(KodoInput::CarPlayConnected(false), t + 2.0);
+    eng.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 2.5);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(!eng.frame().pairing_horizon_open);
+}

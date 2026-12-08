@@ -3,8 +3,8 @@
 use super::{
     freq_to_x, preset_center_x, AudioSource, ConfirmKind, FmMode, KodoAction, KodoEngine,
     LiveRdsOverlay, ReverseExitPhase, RowText, Screen, SettingKind, SettingRowId, StackStr,
-    UsbDriveState, UsbTrack, FM_PRESETS, HOME_STOP_CARPLAY, HOME_STOP_MAPS, WAKE_REVEAL_D,
-    WAKE_REVEAL_K, WAKE_SLEEP_D, WAKE_SLEEP_K,
+    UsbDriveState, UsbTrack, FM_PRESETS, HOME_STOP_CARPLAY, HOME_STOP_MAPS,
+    REVERSE_ENTRY_TRANSITION_SECS, WAKE_REVEAL_D, WAKE_REVEAL_K, WAKE_SLEEP_D, WAKE_SLEEP_K,
 };
 
 impl KodoEngine {
@@ -203,6 +203,17 @@ impl KodoEngine {
         }
     }
 
+    /// Cold-boot or watchdog respawn directly into hardware Reverse (FMVSS 111):
+    /// pre-seeds the live/warming camera state and sets `cold_reverse_boot = true` so the
+    /// renderer skips Home/mist/Kawase crossfade compilation and presents Frame 1 on the
+    /// single-pass Reverse shader in `< 20 ms`. Cleared cleanly on Reverse exit.
+    pub fn enter_cold_reverse_boot(&mut self, camera_locked: bool, camera_warming_up: bool) {
+        self.cold_reverse_boot = true;
+        self.set_reverse_camera_signal(camera_locked, camera_warming_up);
+        self.enter_reverse(true);
+        self.sync_frame_immediate();
+    }
+
     pub(crate) fn set_reverse_camera_signal(&mut self, locked: bool, warming_up: bool) {
         let prev_live = self.camera_signal_live;
         self.camera_signal_live = locked;
@@ -213,8 +224,14 @@ impl KodoEngine {
                 self.springs.rev_w.snap(1.0);
             }
             // Only start fade from 0.0 on fresh lock transition (never reset on repeated 60 Hz polls).
+            // During a cold boot / watchdog respawn directly into Reverse, snap alpha = 1.0
+            // immediately (0 ms FMVSS 111 cut, zero mist/Kawase shader compile stall!).
             if !prev_live {
-                self.reverse_fade_elapsed_s = 0.0;
+                self.reverse_fade_elapsed_s = if self.cold_reverse_boot {
+                    REVERSE_ENTRY_TRANSITION_SECS
+                } else {
+                    0.0
+                };
             }
         } else {
             // Signal lost or warming up: immediately zero fade so zero stale video can linger.
@@ -231,8 +248,12 @@ impl KodoEngine {
     }
 
     pub(crate) fn enter_reverse(&mut self, hardware: bool) {
+        let from_cold_boot = self.cold_boot_reveal_armed;
         self.cold_boot_reveal_armed = false;
         self.cold_boot_reveal_step_clamps = 0;
+        if from_cold_boot {
+            self.cold_reverse_boot = true;
+        }
         if hardware {
             self.hw_reverse_engaged = true;
         }
@@ -258,7 +279,13 @@ impl KodoEngine {
         if self.screen != Screen::Reverse {
             self.prev_screen = self.screen;
             self.reverse_warmup_elapsed_s = 0.0;
-            self.reverse_fade_elapsed_s = 0.0;
+            self.reverse_fade_elapsed_s = if self.cold_reverse_boot {
+                REVERSE_ENTRY_TRANSITION_SECS
+            } else {
+                0.0
+            };
+        } else if self.cold_reverse_boot && self.camera_signal_live {
+            self.reverse_fade_elapsed_s = REVERSE_ENTRY_TRANSITION_SECS;
         }
         self.reverse_exit_phase = ReverseExitPhase::Idle;
         self.reverse_exit_elapsed_s = 0.0;
@@ -270,7 +297,8 @@ impl KodoEngine {
         self.springs.wake.snap(1.0);
         self.springs.phone_expand_s.snap(0.0);
         self.springs.confirm_w.snap(0.0);
-        let rev_active_visual = self.camera_signal_live || !self.camera_warming_up;
+        let rev_active_visual =
+            self.cold_reverse_boot || self.camera_signal_live || !self.camera_warming_up;
         self.springs
             .rev_w
             .snap(if rev_active_visual { 1.0 } else { 0.0 });
@@ -278,6 +306,7 @@ impl KodoEngine {
 
     pub(crate) fn exit_reverse_to(&mut self, target: Screen) {
         let had_live_camera = self.camera_signal_live;
+        self.cold_reverse_boot = false;
         self.screen = target;
         self.reverse_warmup_elapsed_s = 0.0;
         self.reverse_fade_elapsed_s = 0.0;

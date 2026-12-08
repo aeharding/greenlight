@@ -102,6 +102,10 @@ pub struct KodoEngine {
     pub(crate) screen: Screen,
     pub(crate) prev_screen: Screen,
     pub(crate) hw_reverse_engaged: bool,
+    /// True when the daemon cold-booted or watchdog-respawned directly into hardware Reverse
+    /// (FMVSS 111): bypasses Home/mist/Kawase crossfade compilation so Frame 1 swaps live camera
+    /// on the single-pass Reverse shader in `< 20 ms`. Cleared cleanly on Reverse exit.
+    pub(crate) cold_reverse_boot: bool,
     /// Boot Auto-Launch Latch (Drive #8): armed `true` on boot while untouched on Home Stop 0;
     /// permanently disarms to `false` on ANY user navigation/input off Home Stop 0 so background
     /// auto-connect completes silently without ever hijacking the driver's screen!
@@ -282,6 +286,7 @@ impl KodoEngine {
             screen: Screen::Home,
             prev_screen: Screen::Home,
             hw_reverse_engaged: false,
+            cold_reverse_boot: false,
             boot_auto_launch_armed: true,
             explicit_launch_pending: false,
             home_idx: 0,

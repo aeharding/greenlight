@@ -571,6 +571,15 @@ impl KodoRenderer {
         }
     }
 
+    /// Pre-compile ONLY the single-pass `GL_TEXTURE_2D` Reverse camera blit shader (`vs_fullscreen`
+    /// + `composite`) when cold-booting or watchdog-respawning directly into hardware Reverse.
+    ///
+    /// Strictly avoids compiling Home/mist/Kawase/MSDF shaders or allocating FBOs/atlas so
+    /// Frame 1 presents live Reverse camera frames in `< 20 ms` (FMVSS 111 watchdog safety).
+    pub fn warm_reverse_path(&mut self) {
+        let _ = self.ensure_composite();
+    }
+
     /// Incrementally warm at most ONE deferred shader/FBO/atlas resource on settled post-boot
     /// idle frames so wireless CarPlay attach, Volume veil, and Reverse transitions experience
     /// zero mid-animation shader compile stalls.

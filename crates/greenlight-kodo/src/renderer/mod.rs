@@ -1317,6 +1317,20 @@ impl KodoRenderer {
                     return;
                 }
                 ReverseVisualMode::WarmingUpBlack => {
+                    if f.cold_reverse_boot {
+                        // Cold boot / watchdog respawn directly into hardware Reverse: no outgoing
+                        // Home scene exists yet. Clear pure #000000 without compiling Home/mist/
+                        // Kawase/MSDF shaders so Frame 1 swaps live camera in < 20 ms!
+                        let gl = &self.gl;
+                        unsafe {
+                            (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+                            (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                            (gl.disable)(GL_BLEND);
+                            (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+                            (gl.clear)(GL_COLOR_BUFFER_BIT);
+                        }
+                        return;
+                    }
                     // Drive #8: Stay 100% CRISP and UNBLURRED on outgoing view while ADV7182 warms up!
                     // Zero dimming veil, zero black cut, locked 60.0 fps!
                 }
