@@ -490,6 +490,10 @@ pub enum ShaderCacheOutcome {
         archive_bytes: usize,
         truncated_to_budget: bool,
     },
+    Unchanged {
+        seq: u64,
+        archive_bytes: usize,
+    },
     Empty,
     BuildIdMismatch {
         stored_hash: u32,

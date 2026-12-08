@@ -439,12 +439,16 @@ fn cmd_restore(args: &[String]) -> i32 {
             VaultBinding::bluez(opts.bluez_dir),
             VaultBinding::carplay_homekit(opts.carplay_dir),
         ];
+        let shader_dir = opts
+            .shader_dir
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_MESA_SHADER_CACHE_DIR));
         match store.restore_runtime_ro(
             platform.as_mut(),
             &vaults,
             opts.wifi_psk_out.as_deref(),
             opts.timezone_out.as_deref(),
             opts.last_bt_mac_out.as_deref(),
+            Some((&shader_dir, &opts.mesa_build_id)),
         ) {
             Ok(rep) => {
                 for o in &rep.vault_outcomes {
@@ -463,12 +467,13 @@ fn cmd_restore(args: &[String]) -> i32 {
                     }
                 }
                 println!(
-                    "LIVE_USB_RESTORE_OK: target={} wifi_psk={} tz={} last_bt_mac={} vault_fallback={}",
+                    "LIVE_USB_RESTORE_OK: target={} wifi_psk={} tz={} last_bt_mac={} vault_fallback={} shaders={:?}",
                     store.target().display(),
                     rep.wifi_psk_restored,
                     rep.timezone_restored.as_deref().unwrap_or("none"),
                     rep.last_bt_mac_restored.as_deref().unwrap_or("none"),
-                    rep.used_vault_cache_fallback
+                    rep.used_vault_cache_fallback,
+                    rep.shader_cache
                 );
                 return 0;
             }
@@ -561,14 +566,16 @@ fn cmd_sync(args: &[String]) -> i32 {
                 VaultBinding::bluez(opts.bluez_dir),
                 VaultBinding::carplay_homekit(opts.carplay_dir),
             ],
+            shader_cache: opts.shader_dir.map(|d| (d, opts.mesa_build_id)),
             ..LiveUsbBurstRequest::default()
         };
         match store.commit_burst_rw(platform.as_mut(), &req) {
             Ok(out) => {
                 println!(
-                    "LIVE_USB_SYNC_OK: vaults={} vault_cache={:?}",
+                    "LIVE_USB_SYNC_OK: vaults={} vault_cache={:?} shaders={:?}",
                     out.synced_vaults.len(),
-                    out.vault_cache
+                    out.vault_cache,
+                    out.shader_cache
                 );
                 return 0;
             }
