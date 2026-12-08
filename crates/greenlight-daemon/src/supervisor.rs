@@ -1956,9 +1956,17 @@ impl CompositorRuntime {
             }
             UiEvent::SetBtPairing(active) => {
                 if active {
-                    self.engine
-                        .handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), now_s);
-                    self.pairing.start_pairing(now_ms, &mut self.engine);
+                    start_bt_pairing_handoff(
+                        &mut self.pairing,
+                        &mut self.subsys,
+                        &mut self.backend,
+                        self.video_ipc.as_ref(),
+                        &mut self.counters,
+                        &mut self.engine,
+                        true,
+                        now_ms,
+                        now_s,
+                    );
                 } else {
                     self.pairing.cancel_pairing(false, &mut self.engine);
                 }
@@ -2324,28 +2332,17 @@ impl CompositorRuntime {
                     self.audio_player.play_index(idx);
                 }
                 KodoAction::StartBtPairing => {
-                    if let Some(outcome) =
-                        self.pairing.disconnect_active_for_handoff(&mut self.engine)
-                    {
-                        self.subsys.on_disconnect_carplay_session_with_opts(
-                            outcome.bt_mac,
-                            false,
-                            outcome.was_active,
-                            now_ms,
-                            &mut self.engine,
-                            now_s,
-                        );
-                        if outcome.was_active {
-                            teardown_local_carplay_video(
-                                &mut self.backend,
-                                self.video_ipc.as_ref(),
-                                &mut self.counters,
-                                &mut self.engine,
-                                now_s,
-                            );
-                        }
-                    }
-                    self.pairing.start_pairing(now_ms, &mut self.engine);
+                    start_bt_pairing_handoff(
+                        &mut self.pairing,
+                        &mut self.subsys,
+                        &mut self.backend,
+                        self.video_ipc.as_ref(),
+                        &mut self.counters,
+                        &mut self.engine,
+                        false,
+                        now_ms,
+                        now_s,
+                    );
                 }
                 KodoAction::CancelBtPairing { expired } => {
                     self.pairing.cancel_pairing(expired, &mut self.engine);
@@ -3362,6 +3359,28 @@ impl CompositorRuntime {
                 }
             }
         }
+    }
+}
+
+/// Unified Linux supervisor entry point for `KodoAction::StartBtPairing` and
+/// `UiEvent::SetBtPairing(true)`: delegates to [`DaemonSubsystems::begin_bt_pairing_with_handoff`]
+/// (which always emits `DisconnectSession { clear_bt_last: false, bt_mac }` so `cprxd` restores
+/// `bt_coex_state=1` and pauses mDNS re-invites even when `carplay_live == false`) and clears
+/// local CarPlay DMABUF/SHM video immediately when an active session was torn down.
+#[allow(clippy::too_many_arguments)]
+fn start_bt_pairing_handoff(
+    pairing: &mut PairingController<LinuxBluezBackend>,
+    subsys: &mut DaemonSubsystems<AsyncAlsaAudioHardware, AtomicBacklightSink>,
+    backend: &mut DisplayBackend,
+    video_ipc: Option<&VideoIpcServer>,
+    counters: &mut LoopCounters,
+    engine: &mut KodoEngine,
+    go_carplay_standby: bool,
+    now_ms: u64,
+    now_s: f64,
+) {
+    if subsys.begin_bt_pairing_with_handoff(pairing, go_carplay_standby, now_ms, engine, now_s) {
+        teardown_local_carplay_video(backend, video_ipc, counters, engine, now_s);
     }
 }
 

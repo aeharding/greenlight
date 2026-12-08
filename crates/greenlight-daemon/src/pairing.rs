@@ -645,11 +645,14 @@ impl<B: BluetoothBackend> PairingController<B> {
         Some(DisconnectDeviceOutcome { bt_mac, was_active })
     }
 
-    /// Gracefully disconnect active phone (keeping bond) when initiating `"Pair New Phone"`.
+    /// Gracefully disconnect active or connecting phone (keeping bond) when initiating `"Pair New Phone"`.
     pub fn disconnect_active_for_handoff(&mut self, engine: &mut KodoEngine) -> Option<DisconnectDeviceOutcome> {
-        if !self.carplay_live && !self.paired_devices.iter().any(|d| d.connected) {
+        let has_connected = self.paired_devices.iter().any(|d| d.connected);
+        let has_connecting = self.paired_devices.iter().any(|d| d.connecting);
+        if !self.carplay_live && !has_connected && !has_connecting {
             return None;
         }
+        let was_active = self.carplay_live || has_connected;
         let addrs: Vec<String> = self
             .paired_devices
             .iter()
@@ -660,7 +663,7 @@ impl<B: BluetoothBackend> PairingController<B> {
         self.clear_all_active_flags();
         self.carplay_live = false;
         self.sync_devices_to_kodo(engine);
-        Some(DisconnectDeviceOutcome { bt_mac: active_mac, was_active: true })
+        Some(DisconnectDeviceOutcome { bt_mac: active_mac, was_active })
     }
 
     /// Cancel any in-flight Bluetooth connect attempt and active pairing/handoff timers.

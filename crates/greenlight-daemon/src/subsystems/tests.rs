@@ -3246,3 +3246,218 @@ fn drive10_continuous_volume_slider_latch_boot010_and_nav_mute_nav_bose_and_non_
         );
     }
 }
+
+#[test]
+fn bt_pairing_handoff_always_emits_disconnect_session_for_start_bt_pairing_and_set_bt_pairing() {
+    use crate::pairing::{BtBackendEvent, MockBluetoothBackend, PairingController};
+    use greenlight_kodo::state::StandbyMode;
+
+    // ── 1. KodoAction::StartBtPairing (`go_carplay_standby = false`) with `carplay_live == true` ──
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+    let mut pairing = PairingController::new(MockBluetoothBackend::default());
+    pairing
+        .backend_mut()
+        .pending_events
+        .push(BtBackendEvent::PairedDevices(vec![(
+            "E4:53:41:B8:C2:05".into(),
+            "Alex's iPhone".into(),
+        )]));
+    pairing.tick(1_000, &mut engine, 1.0);
+    subsys.on_continuity_client_accepted();
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+        },
+        1_100,
+        &mut engine,
+        1.1,
+    );
+    while subsys.pop_continuity_cmd().is_some() {}
+    while let Some(dir) = subsys.pop_directive() {
+        if let DaemonDirective::CarPlaySessionUpdated {
+            connected,
+            device_name,
+        } = dir
+        {
+            pairing.on_carplay_session_state(
+                connected,
+                device_name.as_deref(),
+                1_110,
+                &mut engine,
+                1.11,
+            );
+        }
+    }
+    assert!(subsys.modes.carplay_connected());
+    assert!(!pairing.is_discoverable());
+
+    let tore_down = subsys.begin_bt_pairing_with_handoff(&mut pairing, false, 2_000, &mut engine, 2.0);
+    assert!(tore_down, "live CarPlay session must trigger local video teardown");
+    assert!(!subsys.modes.carplay_connected());
+    assert!(subsys.is_suppressing_stale_carplay_video());
+    assert!(pairing.is_discoverable(), "StartBtPairing must open Discoverable window immediately");
+    assert_eq!(pairing.backend().discoverable_calls.last(), Some(&(true, 120)));
+    assert_eq!(pairing.backend().pairable_calls.last(), Some(&true));
+    assert_eq!(
+        pairing.backend().disconnect_calls.last().map(String::as_str),
+        Some("E4:53:41:B8:C2:05")
+    );
+    assert_eq!(pairing.paired_devices().len(), 1, "handoff must preserve existing BT bonds");
+    let cmds: Vec<_> = std::iter::from_fn(|| subsys.pop_continuity_cmd()).collect();
+    assert!(
+        cmds.contains(&ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: Some("E4:53:41:B8:C2:05".into()),
+        }),
+        "StartBtPairing with live CarPlay must emit DisconnectSession(clear_bt_last=false, bt_mac): {cmds:?}"
+    );
+
+    // ── 2. KodoAction::StartBtPairing (`go_carplay_standby = false`) with `carplay_live == false` ──
+    // Simulates cprxd's pre-live Wi-Fi handoff / 8 s connect-watchdog window (`bt_coex_state == 0`,
+    // BT ACL already disconnected, CarPlay video not live yet): MUST STILL emit DisconnectSession!
+    let mut subsys2 = make_subsystems();
+    let mut engine2 = KodoEngine::new_live();
+    let mut pairing2 = PairingController::new(MockBluetoothBackend::default());
+    pairing2
+        .backend_mut()
+        .pending_events
+        .push(BtBackendEvent::PairedDevices(vec![(
+            "E4:53:41:B8:C2:05".into(),
+            "Alex's iPhone".into(),
+        )]));
+    pairing2.tick(1_000, &mut engine2, 1.0);
+    assert!(!subsys2.modes.carplay_connected());
+
+    let tore_down2 =
+        subsys2.begin_bt_pairing_with_handoff(&mut pairing2, false, 2_000, &mut engine2, 2.0);
+    assert!(!tore_down2, "idle/pre-live handoff must not force local video teardown");
+    assert!(!subsys2.is_suppressing_stale_carplay_video());
+    assert!(pairing2.is_discoverable());
+    assert_eq!(pairing2.backend().discoverable_calls.last(), Some(&(true, 120)));
+    assert_eq!(
+        subsys2.pop_continuity_cmd(),
+        Some(ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: None,
+        }),
+        "StartBtPairing with carplay_live=false MUST still emit DisconnectSession to restore bt_coex_state=1!"
+    );
+
+    // ── 3. UiEvent::SetBtPairing(true) (`go_carplay_standby = true`) with `carplay_live == true` ──
+    let mut subsys3 = make_subsystems();
+    let mut engine3 = KodoEngine::new_live();
+    let mut pairing3 = PairingController::new(MockBluetoothBackend::default());
+    pairing3
+        .backend_mut()
+        .pending_events
+        .push(BtBackendEvent::PairedDevices(vec![(
+            "AA:BB:CC:DD:EE:02".into(),
+            "Sarah's iPhone".into(),
+        )]));
+    pairing3.tick(1_000, &mut engine3, 1.0);
+    subsys3.on_continuity_client_accepted();
+    subsys3.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Sarah's iPhone".into()),
+            wireless: true,
+        },
+        1_100,
+        &mut engine3,
+        1.1,
+    );
+    while subsys3.pop_continuity_cmd().is_some() {}
+    while let Some(dir) = subsys3.pop_directive() {
+        if let DaemonDirective::CarPlaySessionUpdated {
+            connected,
+            device_name,
+        } = dir
+        {
+            pairing3.on_carplay_session_state(
+                connected,
+                device_name.as_deref(),
+                1_110,
+                &mut engine3,
+                1.11,
+            );
+        }
+    }
+    engine3.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.2);
+    assert_eq!(engine3.frame().screen, Screen::CarPlay);
+
+    let tore_down3 =
+        subsys3.begin_bt_pairing_with_handoff(&mut pairing3, true, 2_000, &mut engine3, 2.0);
+    assert!(tore_down3, "SetBtPairing(true) during live CarPlay must tear down active session");
+    assert!(!subsys3.modes.carplay_connected());
+    assert!(subsys3.is_suppressing_stale_carplay_video());
+    assert_eq!(engine3.frame().screen, Screen::CarPlayStandby);
+    assert_eq!(engine3.frame().standby_mode, StandbyMode::Pairing);
+    assert!(
+        pairing3.is_discoverable(),
+        "SetBtPairing(true) during live CarPlay must disconnect first instead of hitting carplay_live guard!"
+    );
+    let cmds3: Vec<_> = std::iter::from_fn(|| subsys3.pop_continuity_cmd()).collect();
+    assert!(
+        cmds3.contains(&ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: Some("AA:BB:CC:DD:EE:02".into()),
+        }),
+        "SetBtPairing(true) with live CarPlay must emit DisconnectSession: {cmds3:?}"
+    );
+
+    // ── 4. UiEvent::SetBtPairing(true) (`go_carplay_standby = true`) with `carplay_live == false` ──
+    let mut subsys4 = make_subsystems();
+    let mut engine4 = KodoEngine::new_live();
+    let mut pairing4 = PairingController::new(MockBluetoothBackend::default());
+    pairing4.tick(1_000, &mut engine4, 1.0);
+
+    let tore_down4 =
+        subsys4.begin_bt_pairing_with_handoff(&mut pairing4, true, 2_000, &mut engine4, 2.0);
+    assert!(!tore_down4);
+    assert_eq!(engine4.frame().screen, Screen::CarPlayStandby);
+    assert_eq!(engine4.frame().standby_mode, StandbyMode::Pairing);
+    assert!(pairing4.is_discoverable());
+    assert_eq!(
+        subsys4.pop_continuity_cmd(),
+        Some(ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: None,
+        }),
+        "SetBtPairing(true) with carplay_live=false MUST still emit DisconnectSession to restore bt_coex_state=1!"
+    );
+
+    // ── 5. Mid-connecting phone (`carplay_live == false`, `d.connecting == true`) ──
+    let mut subsys5 = make_subsystems();
+    let mut engine5 = KodoEngine::new_live();
+    let mut pairing5 = PairingController::new(MockBluetoothBackend::default());
+    pairing5
+        .backend_mut()
+        .pending_events
+        .push(BtBackendEvent::PairedDevices(vec![(
+            "11:22:33:44:55:66".into(),
+            "Work iPhone".into(),
+        )]));
+    pairing5.tick(1_000, &mut engine5, 1.0);
+    let _ = pairing5.connect_device(0, &mut engine5);
+    assert!(pairing5.paired_devices()[0].connecting);
+
+    let tore_down5 =
+        subsys5.begin_bt_pairing_with_handoff(&mut pairing5, false, 2_000, &mut engine5, 2.0);
+    assert!(!tore_down5, "connecting-only handoff must not force local CarPlay video teardown");
+    assert!(!pairing5.paired_devices()[0].connecting);
+    assert!(pairing5.is_discoverable());
+    assert_eq!(
+        pairing5.backend().disconnect_calls.last().map(String::as_str),
+        Some("11:22:33:44:55:66")
+    );
+    assert_eq!(
+        subsys5.pop_continuity_cmd(),
+        Some(ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: Some("11:22:33:44:55:66".into()),
+        })
+    );
+}

@@ -1,6 +1,7 @@
 //! CarPlay Continuity event bridge, ModeArbitrator reconciliation, call/speech/mic focus, and HUD guidance.
 
 use super::{DaemonDirective, DaemonSubsystems};
+use crate::pairing::{BluetoothBackend, PairingController};
 use greenlight_carplay::modes::ResourceTransfer;
 use greenlight_carplay::{
     BorrowReason, CarPlayRouteGuidance, ContinuityCommand, ContinuityEvent, Entity,
@@ -128,6 +129,49 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             self.video_drop_since_ms = None;
             self.on_carplay_connected(false, now_ms, engine, now_s);
         }
+    }
+
+    /// Unified Bluetooth pairing entry point for BOTH `KodoAction::StartBtPairing` (UI
+    /// *Settings -> Pair New Phone* / *Home -> Pair*) and `UiEvent::SetBtPairing(true)`
+    /// (`glctl pair`):
+    /// 1. Optionally moves Kodo to `Screen::CarPlayStandby` (`go_carplay_standby = true` for
+    ///    `glctl pair`) BEFORE `start_pairing()` so `set_pairing_state(true, ...)` latches
+    ///    `StandbyMode::Pairing`.
+    /// 2. Gracefully disconnects any active or connecting phone (preserving bonds).
+    /// 3. **Always** emits `ContinuityCommand::DisconnectSession { clear_bt_last: false, bt_mac }`
+    ///    — even when `carplay_live == false` (e.g. during `cprxd`'s pre-live Wi-Fi handoff /
+    ///    8 s connect-watchdog window where `bt_coex_state == 0`!) — so `cprxd` unconditionally
+    ///    restores `bt_coex_state = 1` and pauses `_carplay-ctrl` mDNS auto-invites before BlueZ
+    ///    opens the 120 s Discoverable window.
+    /// 4. Starts the bounded 120 s Bluetooth Discoverable + Pairable window.
+    ///
+    /// Returns `true` when an active CarPlay session was torn down locally so the Linux
+    /// supervisor also clears local DMABUF/SHM CarPlay video immediately.
+    pub fn begin_bt_pairing_with_handoff<P: BluetoothBackend>(
+        &mut self,
+        pairing: &mut PairingController<P>,
+        go_carplay_standby: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) -> bool {
+        if go_carplay_standby {
+            engine.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), now_s);
+        }
+        let outcome = pairing.disconnect_active_for_handoff(engine);
+        let bt_mac = outcome.as_ref().and_then(|o| o.bt_mac.clone());
+        let force_local_teardown =
+            outcome.as_ref().is_some_and(|o| o.was_active) || self.modes.carplay_connected();
+        self.on_disconnect_carplay_session_with_opts(
+            bt_mac,
+            false,
+            force_local_teardown,
+            now_ms,
+            engine,
+            now_s,
+        );
+        pairing.start_pairing(now_ms, engine);
+        force_local_teardown
     }
 
     /// Handle CarPlay connectivity change (from either `video_ipc`/`projection_shm` or Continuity IPC).
