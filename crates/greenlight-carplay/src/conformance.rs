@@ -756,7 +756,9 @@ impl MockCarPlayReceiver {
                 self.location_fixes_received = self.location_fixes_received.saturating_add(1);
             }
             ContinuityCommand::SetNavGain { .. } => {}
-            ContinuityCommand::DisconnectSession { .. } => {
+            ContinuityCommand::DisconnectSession { .. }
+            | ContinuityCommand::ForgetDevice { .. }
+            | ContinuityCommand::ClearPairings => {
                 if self.connected {
                     self.connected = false;
                     out.push(ContinuityEvent::SessionState {
@@ -765,6 +767,25 @@ impl MockCarPlayReceiver {
                         wireless: true,
                     });
                 }
+            }
+            ContinuityCommand::SetPairingMode { active } => {
+                if active {
+                    out.push(ContinuityEvent::RadioPriority {
+                        wifi_priority: false,
+                    });
+                }
+            }
+            ContinuityCommand::DumpDiag => {
+                out.push(ContinuityEvent::DiagDump {
+                    uptime_ms: 0,
+                    errors: 0,
+                    audio_trims: 0,
+                    coex_watchdogs: 0,
+                    sessions_connected: u32::from(self.connected),
+                    ring_bytes: 0,
+                    truncated: false,
+                    lines: Vec::new(),
+                });
             }
         }
 

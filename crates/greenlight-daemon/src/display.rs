@@ -8,7 +8,6 @@
 //! - Unconditional `0 ms` FMVSS 111 Backup Camera live frame scanout (pure `#000000` black when no
 //!   CVBS signal is locked — never synthetic/demo imagery) and live CarPlay SHM passthrough.
 
-use crate::health::DaemonHealthGate;
 use crate::kodo_host::kodo_frame_to_active_view;
 use greenlight_compositor::ui::{ActiveView, SCREEN_H, SCREEN_W};
 use greenlight_kodo::state::KodoEngine;
@@ -590,11 +589,10 @@ pub struct CpuPresentArgs<'a> {
 }
 
 impl CpuDrmDisplay {
-    pub fn open(health_gate: &mut DaemonHealthGate) -> Self {
+    pub fn open() -> Self {
         let mut drm = DrmDisplay::open();
         let last_frame = if let Some(ref mut disp) = drm {
             disp.present_black();
-            health_gate.mark_drm_painted("cpu_drm");
             gl_log!("GREENLIGHT_UI_PAINTED_800x480_DRM");
             FallbackFrame::Black
         } else {
@@ -602,6 +600,10 @@ impl CpuDrmDisplay {
             FallbackFrame::None
         };
         Self { drm, last_frame }
+    }
+
+    pub fn has_drm(&self) -> bool {
+        self.drm.is_some()
     }
 
     pub fn present_frame(&mut self, args: CpuPresentArgs<'_>) -> bool {

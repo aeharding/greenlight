@@ -7,12 +7,13 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
 │  greenlightd (Layer-2 Guest — Sole DRM Master while active, 800x480@60) │
 │  Kodo GLES2 UI (Vivante GC2000) │ Maps │ USB Audio │ Continuity / State │
 └──────────────────▲──────────────────────────────────▲───────────────────┘
-                   │ /run/mzd/* (binary PROTOCOL_V1)  │ Continuity NDJSON + UDP HID
-                   │  • state.shm (64 B seqlock)      │
-                   │  • input.sock (16 B SEQPACKET)   │
+                   │ /run/mzd/* (L1-bound PROTOCOL_V1)│ /run/cprxd/* (cprxd IPC_V1)
+                   │  • state.shm (64 B seqlock)      │  • control.sock (NDJSON v1)
+                   │  • input.sock (16 B SEQPACKET)   │  • hid.sock (DGRAM ASCII)
                    │  • hal.sock (C-ABI + TLV)        │
                    │  • camera.sock (RG16 DMABUF)     │
                    │  • video.sock (NV12 DMABUF)      │
+                   │  • camera.shm (RO RGB565 SHM)    │
 ┌──────────────────┴───────────────────────┐  ┌───────┴───────────────────┐
 │  aeharding/mzd-kit (Layer-1 OS & HAL)    │  │  aeharding/cprxd (Sidecar)│
 │  Linux 7.3.7 · mzdd · mzd-cam · mzd-vpu  │  │  Pluggable wireless       │
@@ -33,8 +34,8 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
 | Subsystem | Architecture |
 |---|---|
 | **Kodo GLES2 60.0 FPS UI** (`greenlight-kodo`) | Pure-Rust GLSL ES 1.00 renderer on Vivante GC2000 (`etnaviv`) with offline-baked Inter MSDF typography, unified ISO 15008 tokens (`tokens.rs`), single-source layout/touch `HitRect`s (`layout.rs`), zero-alloc 60 Hz spring engine (`state/`), Macro Right Crescent Volume HUD v2 (`v^0.68` perceptual taper), and unit-tested GC2000 pass & blended-pixel hard gates. |
-| **0 ms FMVSS 111 Reverse** | `greenlightd` polls `/run/mzd/state.shm` (`< 50 ns` atomic seqlock) and preempts every UI, projection, and sleep state unconditionally at `0 ms`, rendering zero-copy `RG16` DMABUFs from `/run/mzd/camera.sock`. If `greenlightd` ever crashes or stalls, `mzdd`'s Layer-1 `drm_failover` immediately claims DRM master and displays the rear camera. |
-| **Hot-Screen Wireless CarPlay** (`greenlight-carplay`) | Non-blocking Continuity NDJSON (`NightModeSync`, `CallTimerTracker`, TBT HUD, `AltAudioState`, non-screen mode arbitration) + localhost UDP HID (`50→60 Hz` multi-touch + coalesced rotary) paired with zero-copy `NV12` DMABUFs from `/run/mzd/video.sock` (`< 16 ms` Home/Reverse ↔ CarPlay switching). Android Auto was archived at `v1.0.2`. |
+| **0 ms FMVSS 111 Reverse** | `greenlightd` declares `GUEST_CAP_REVERSE_RENDER` in `CmdGuestReady`, polls `/run/mzd/state.shm` (`< 50 ns` atomic seqlock), preempts every UI/projection/sleep state at `0 ms`, renders zero-copy `RG16` DMABUFs from L1-bound `/run/mzd/camera.sock` (with read-only `/run/mzd/camera.shm` fallback), and confirms every Reverse frame via `CmdReversePresented`. If `greenlightd` ever crashes or stalls (`> 250 ms`), `mzdd`'s Layer-1 `drm_failover` immediately claims DRM master and displays the rear camera. |
+| **Hot-Screen Wireless CarPlay** (`greenlight-carplay`) | Non-blocking client to `cprxd`-bound `/run/cprxd/control.sock` (`NightModeSync`, `CallTimerTracker`, TBT HUD, `AltAudioState`, `RadioPriority` -> `SetRadioCoex`, pairing commands) + `/run/cprxd/hid.sock` Unix `SOCK_DGRAM` HID (`50→60 Hz` multi-touch + coalesced rotary) paired with zero-copy `NV12` DMABUFs from L1-bound `/run/mzd/video.sock` (`< 16 ms` Home/Reverse ↔ CarPlay switching). Android Auto was archived at `v1.0.2`. |
 | **Offline Maps & USB Audio** | `greenlight-maps` renders `.glmap` vector cartography in a single `RibbonBatcher` + `MsdfTextBatcher` draw call with `openat(O_NOFOLLOW)` pack loading; `greenlight-media` decodes native USB FLAC/MP3/WAV into ALSA without third-party audio bloat. |
 | **Guest Preferences & Flight Recorder** | `guest_storage.rs` writes atomic JSON (`O_NOFOLLOW` + `fsync`) inside `$MZD_GUEST_DIR` and triggers `HalCommand::SyncGuestStorage` so `mzd-persist` commits safely within Mazda's `250 ms` ACC-OFF quiesce window. `greenlight-recorder` emits `.glrec` telemetry. |
 
@@ -42,5 +43,5 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
 
 - **UI & Display:** `greenlight-kodo`, `greenlight-compositor` (surface state machine, shared view types, SHM fallback reader).
 - **CarPlay, Media & Navigation:** `greenlight-carplay`, `greenlight-media`, `greenlight-maps`.
-- **Guest Daemon & Protocol:** `greenlight-daemon` (`greenlightd`, `glctl`), `vendor/mzd-protocol` (pinned by `mzd-kit.lock`).
+- **Guest Daemon & Protocol:** `greenlight-daemon` (`greenlightd`, `glctl`), `mzd-protocol` `0.2.0` (crates.io, version-pinned to `mzd-kit.lock`).
 - **Core, Sim & Telemetry:** `greenlight-hal`, `greenlight-hal-sim`, `greenlight-recorder`, `greenlight-fastconnect`, `greenlight-sync`.

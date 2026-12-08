@@ -154,6 +154,23 @@ impl KodoEngine {
             } => {
                 self.apply_audio_volume_sync(stream, level, muted, show_overlay);
             }
+            KodoInput::VolumeUiSync {
+                display_stream,
+                latched_stream,
+                level,
+                music_muted,
+                show_overlay,
+                is_user_mute,
+            } => {
+                self.apply_volume_ui_sync(
+                    display_stream,
+                    latched_stream,
+                    level,
+                    music_muted,
+                    show_overlay,
+                    is_user_mute,
+                );
+            }
             KodoInput::MapPackChanged {
                 loaded,
                 region,
@@ -393,6 +410,116 @@ impl KodoEngine {
                 self.springs
                     .vol_mute_s
                     .snap(if now_muted { 1.0 } else { 0.0 });
+            }
+        }
+    }
+
+    /// Apply a semantic, L1-deglitched `VolumeUiEvent` from `mzdd` (`EvtVolumeUi`, Fork C).
+    ///
+    /// Honors BOTH `display_stream` and `latched_stream` explicitly:
+    /// - Always updates `self.music_muted` and `self.active_audio_stream = latched_stream`.
+    /// - When the HUD is already open and latched on `Nav`/`Phone` and a Music-only `UserMute`
+    ///   arrives (`is_user_mute && latched_stream != display_stream`), updates `self.music_muted`
+    ///   (rendering the subtle muted-speaker badge) and refreshes the hold timer WITHOUT jumping
+    ///   the open slider away from `latched_stream`.
+    /// - When `show_overlay == false` (boot settle / `0x019b` double-burst / silent sync), updates
+    ///   the background cache and snaps hidden springs with ZERO overlay popup.
+    fn apply_volume_ui_sync(
+        &mut self,
+        display_stream: AudioStream,
+        latched_stream: AudioStream,
+        level: u8,
+        music_muted: bool,
+        show_overlay: bool,
+        is_user_mute: bool,
+    ) {
+        let clamped = level.min(40);
+        let prev_music_muted = self.music_muted;
+        let prev_hud_stream = self.current_vol_hud_stream();
+        let prev_level =
+            if display_stream == AudioStream::Music && prev_music_muted && self.vol_music == 0 {
+                self.vol_remembered_music
+            } else {
+                self.stream_volume(display_stream)
+            };
+        let prev_muted = display_stream == AudioStream::Music
+            && (prev_music_muted || self.vol_music == 0);
+        let was_hidden = self.vol_phase == VolHudPhase::Hidden;
+
+        self.music_muted = music_muted;
+        self.active_audio_stream = latched_stream;
+        match display_stream {
+            AudioStream::Music => {
+                self.vol_music = clamped;
+                if clamped > 0 || !music_muted {
+                    self.vol_remembered_music = clamped;
+                }
+            }
+            AudioStream::Nav => self.vol_nav = clamped,
+            AudioStream::Phone => self.vol_phone = clamped,
+        }
+
+        let target_norm = self.current_vol_remembered_norm(display_stream);
+        let now_muted =
+            display_stream == AudioStream::Music && (self.music_muted || self.vol_music == 0);
+
+        if show_overlay {
+            if !was_hidden && is_user_mute && latched_stream != display_stream {
+                // Nav/Phone HUD is open and latched; keep slider locked on `latched_stream`
+                // while `self.music_muted` updates the muted-music badge cleanly!
+                self.vol_hud_stream = Some(latched_stream);
+                self.latched_vol_stream = Some(latched_stream);
+                self.wake_vol_hud(0, false);
+                return;
+            }
+
+            let stream_changed = !was_hidden && prev_hud_stream != display_stream;
+            self.vol_hud_stream = Some(display_stream);
+            self.latched_vol_stream = Some(latched_stream);
+            self.vol_hud_display = Some(VolHudDisplaySnapshot {
+                level: if now_muted { 0 } else { clamped },
+                remembered_norm: target_norm,
+                muted: now_muted,
+            });
+            if was_hidden || stream_changed {
+                let start_norm = if stream_changed
+                    || is_user_mute
+                    || (clamped as i32 - prev_level as i32).abs() > 3
+                {
+                    target_norm
+                } else {
+                    (prev_level.min(40) as f32) / 40.0
+                };
+                self.springs.vol_norm.snap(start_norm);
+                self.springs
+                    .vol_mute_s
+                    .snap(if prev_muted { 1.0 } else { 0.0 });
+            }
+            let dir = if now_muted != prev_muted {
+                if now_muted { -1 } else { 1 }
+            } else if clamped >= prev_level {
+                1
+            } else {
+                -1
+            };
+            self.springs.vol_norm.target = target_norm;
+            self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
+            self.wake_vol_hud(dir, now_muted);
+        } else if was_hidden {
+            let cur_stream = self.current_vol_hud_stream();
+            if cur_stream == display_stream {
+                self.springs.vol_norm.snap(target_norm);
+                self.springs
+                    .vol_mute_s
+                    .snap(if now_muted { 1.0 } else { 0.0 });
+            } else if cur_stream == latched_stream {
+                let latched_norm = self.current_vol_remembered_norm(latched_stream);
+                let latched_muted = latched_stream == AudioStream::Music
+                    && (self.music_muted || self.vol_music == 0);
+                self.springs.vol_norm.snap(latched_norm);
+                self.springs
+                    .vol_mute_s
+                    .snap(if latched_muted { 1.0 } else { 0.0 });
             }
         }
     }

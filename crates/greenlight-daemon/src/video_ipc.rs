@@ -1,146 +1,59 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Zero-copy Unix `SOCK_SEQPACKET` + `SCM_RIGHTS` DMABUF Video IPC Server for `mzd-kit`.
+//! Zero-copy Unix `SOCK_SEQPACKET` + `SCM_RIGHTS` DMABUF Video IPC Client for `mzd-kit` v1.
 //!
-//! `greenlightd` (sole DRM Master) binds the `/run/mzd/video.sock` and `/run/mzd/camera.sock`
-//! `SOCK_SEQPACKET` endpoints; Layer-1 media producers (`mzd-vpu` CODA960 and `mzd-cam` IPU2 IC
-//! RG16) `connect()` to them (with bounded boot/reconnect retry), send `REGISTER_BUFFERS` /
-//! `REGISTER_BUFFERS_V2` with `SCM_RIGHTS` DMABUF FDs, and stream `PRESENT` / `STOP` frames while
-//! `greenlightd` replies with `RELEASE` strictly after VSYNC flips away from each buffer.
+//! Under Fork A (`PROTOCOL_V1.md` §7.1, Wayland/PipeWire polarity), Layer-1 producers
+//! (`mzd-vpu` CODA960 and `mzd-cam` IPU2 IC `RG16`) bind and own `/run/mzd/video.sock` and
+//! `/run/mzd/camera.sock` (`0660`). `greenlightd` connects strictly as a non-blocking client
+//! (zero Guest socket binding in `/run/mzd/`), receives `REGISTER_BUFFERS` / `REGISTER_BUFFERS_V2`
+//! with `SCM_RIGHTS` DMABUF FDs, streams `PRESENT` / `STOP` frames, and sends `RELEASE` strictly
+//! after VSYNC flips away from each buffer.
 //!
-//! Socket path resolution (honoring `mzd-kit` & legacy overrides):
-//! - Video (`mzd-vpu`): `$MZD_VPU_VIDEO_SOCK` -> `$GL_VPU_VIDEO_SOCK` -> `$MZD_RUN_DIR/video.sock`
-//! - Camera (`mzd-cam`): `$MZD_CAM_SOCK` -> `$GL_CAM_SOCK` -> `$MZD_RUN_DIR/camera.sock`
+//! Socket path resolution:
+//! - Video (`mzd-vpu`): `$MZD_VPU_VIDEO_SOCK` -> `$MZD_RUN_DIR/video.sock`
+//! - Camera (`mzd-cam`): `$MZD_CAM_SOCK` -> `$MZD_RUN_DIR/camera.sock`
 
+use mzd_protocol::dmabuf::{
+    DMABUF_CMD_PRESENT, DMABUF_CMD_REGISTER_V1, DMABUF_CMD_REGISTER_V2, DMABUF_CMD_STOP,
+    DmabufPresent, DmabufRegV1, DmabufRegV2, DmabufRelease, MAX_DMABUF_FDS,
+    PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA,
+};
 use std::fs;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::time::{Duration, Instant};
 
-pub const MAX_VIDEO_DMABUFS: usize = 16;
-
-const CMD_REGISTER_BUFFERS: u32 = 1;
-const CMD_PRESENT: u32 = 2;
-const CMD_STOP: u32 = 3;
-const CMD_REGISTER_BUFFERS_V2: u32 = 4;
-const CMD_RELEASE: u32 = 10;
-
-const DRM_FOURCC_NV12: u32 = 0x3231_564e;
-const DRM_FOURCC_YU12: u32 = 0x3231_5559;
-
-/// `PresentMsg.right_edge_luma` flag bit indicating `low 8 bits = right-edge Y luma`.
-pub const PRESENT_FLAG_RIGHT_EDGE_LUMA: u32 = 0x100;
-/// `PresentMsg.right_edge_luma` flag bit indicating `low 8 bits = camera signal state (0..=2)`.
-pub const PRESENT_FLAG_CAM_SIGNAL_STATE: u32 = 0x200;
-
-/// Resolve the CODA960 CarPlay DMABUF socket path.
-pub fn resolve_video_sock_path() -> PathBuf {
-    for var in ["MZD_VPU_VIDEO_SOCK", "GL_VPU_VIDEO_SOCK"] {
-        if let Some(p) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-            return PathBuf::from(p);
-        }
-    }
-    mzd_protocol::runtime_dir().join(mzd_protocol::VIDEO_SOCK_FILE)
-}
-
-/// Resolve the IPU2 IC Reverse Camera DMABUF socket path.
-pub fn resolve_camera_sock_path() -> PathBuf {
-    for var in ["MZD_CAM_SOCK", "GL_CAM_SOCK"] {
-        if let Some(p) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-            return PathBuf::from(p);
-        }
-    }
-    mzd_protocol::runtime_dir().join(mzd_protocol::CAMERA_SOCK_FILE)
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct RegisterBuffersMsg {
-    pub cmd: u32,
-    pub count: u32,
-    pub width: u32,
-    pub height: u32,
-    pub y_stride: u32,
-    pub u_offset: u32,
-    pub v_offset: u32,
-    pub uv_stride: u32,
-    pub buf_size: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct RegisterBuffersV2Msg {
-    pub cmd: u32,
-    pub count: u32,
-    pub width: u32,
-    pub height: u32,
-    pub y_stride: u32,
-    pub u_offset: u32,
-    pub v_offset: u32,
-    pub uv_stride: u32,
-    pub buf_size: u32,
-    /// Explicit DRM fourcc (`0x3631_4752` `'RG16'`, `0x3231_564e` `'NV12'`, `0x3231_5559` `'YU12'`).
-    pub fourcc: u32,
-}
-
-impl RegisterBuffersV2Msg {
-    pub fn from_v1(info: RegisterBuffersMsg) -> Self {
-        let inferred_fourcc = if info.v_offset == 0 {
-            DRM_FOURCC_NV12
-        } else {
-            DRM_FOURCC_YU12
-        };
-        Self {
-            cmd: info.cmd,
-            count: info.count,
-            width: info.width,
-            height: info.height,
-            y_stride: info.y_stride,
-            u_offset: info.u_offset,
-            v_offset: info.v_offset,
-            uv_stride: info.uv_stride,
-            buf_size: info.buf_size,
-            fourcc: inferred_fourcc,
-        }
-    }
-
-    pub fn to_v1(self) -> RegisterBuffersMsg {
-        RegisterBuffersMsg {
-            cmd: self.cmd,
-            count: self.count,
-            width: self.width,
-            height: self.height,
-            y_stride: self.y_stride,
-            u_offset: self.u_offset,
-            v_offset: self.v_offset,
-            uv_stride: self.uv_stride,
-            buf_size: self.buf_size,
-        }
-    }
-}
-
+const RECONNECT_INTERVAL: Duration = Duration::from_millis(150);
 const LEGACY_PRESENT_MSG_LEN: usize = 16;
 
+/// Properly aligned ancillary control message buffer for `CMSG_FIRSTHDR`/`CMSG_NXTHDR`
+/// (prevents unaligned `cmsghdr` dereference UB on 32-bit ARMv7 Cortex-A9).
 #[repr(C)]
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct PresentMsg {
-    pub cmd: u32,
-    pub buf_idx: u32,
-    pub seq: u32,
-    pub fps_x10: u32,
-    pub right_edge_luma: u32,
+union AlignedCmsgBuf {
+    buf: [u8; 256],
+    _align: libc::cmsghdr,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ReleaseMsg {
-    cmd: u32,
-    buf_idx: u32,
+/// Resolve the L1-bound CODA960 CarPlay DMABUF socket path (`/run/mzd/video.sock`).
+pub fn resolve_video_sock_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("MZD_VPU_VIDEO_SOCK").filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    mzd_protocol::default_video_sock_path()
+}
+
+/// Resolve the L1-bound IPU2 IC Reverse Camera DMABUF socket path (`/run/mzd/camera.sock`).
+pub fn resolve_camera_sock_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("MZD_CAM_SOCK").filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    mzd_protocol::default_camera_sock_path()
 }
 
 pub enum VideoEvent {
     Registered {
-        info: RegisterBuffersMsg,
+        info: DmabufRegV2,
         fds: Vec<RawFd>,
     },
     Present {
@@ -153,7 +66,7 @@ pub enum VideoEvent {
 #[derive(Debug)]
 pub enum VideoIpcEvent {
     Registered {
-        info: RegisterBuffersV2Msg,
+        info: DmabufRegV2,
         fds: Vec<RawFd>,
     },
     Present {
@@ -168,59 +81,73 @@ pub enum VideoIpcEvent {
     Stopped,
 }
 
-/// Hardened non-blocking `SOCK_SEQPACKET` DMABUF IPC server bound by `greenlightd`.
+/// Non-blocking `AF_UNIX` `SOCK_SEQPACKET` DMABUF client connecting to L1-bound
+/// `/run/mzd/video.sock` (`mzd-vpu`) or `/run/mzd/camera.sock` (`mzd-cam`).
 ///
-/// Layer-1 producers (`mzd-vpu`, `mzd-cam`) `connect()` to this socket and automatically
-/// re-register their DMABUF rings whenever `greenlightd` starts or restarts.
-pub struct VideoIpcServer {
-    listen_fd: RawFd,
-    client_fd: Option<RawFd>,
-    sock_path: String,
+/// Zero `Instant::now() - Duration` subtractions (cold-boot safe); fail-closed against symlinks.
+pub struct VideoIpcClient {
+    sock_path: PathBuf,
+    fd: Option<RawFd>,
+    last_connect_attempt: Option<Instant>,
 }
 
-impl VideoIpcServer {
-    /// Bind a hardened `AF_UNIX` `SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC` listener at
-    /// `path` (`0o660`, fail-closed on symlink parent or symlink/non-socket existing target).
-    pub fn bind(path: &str) -> Option<Self> {
-        let p = Path::new(path);
-        if let Some(parent) = p.parent()
-            && !parent.as_os_str().is_empty()
+impl VideoIpcClient {
+    pub fn new(sock_path: impl Into<PathBuf>) -> Self {
+        let mut client = Self {
+            sock_path: sock_path.into(),
+            fd: None,
+            last_connect_attempt: None,
+        };
+        let _ = client.try_connect();
+        client
+    }
+
+    #[allow(dead_code)]
+    pub fn sock_path(&self) -> &Path {
+        &self.sock_path
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.fd.is_some()
+    }
+
+    /// 150 ms-paced non-blocking reconnect whenever the L1 producer starts or restarts.
+    pub fn maybe_reconnect(&mut self) -> bool {
+        if self.fd.is_some() {
+            return false;
+        }
+        if self
+            .last_connect_attempt
+            .is_some_and(|t| t.elapsed() < RECONNECT_INTERVAL)
         {
-            if let Err(e) = fs::create_dir_all(parent) {
-                gl_warn!("GREENLIGHT_VIDEO_IPC_MKDIR_ERR: {}: {e}", parent.display());
-                return None;
-            }
-            if let Ok(meta) = fs::symlink_metadata(parent)
-                && meta.file_type().is_symlink()
-            {
-                gl_warn!(
-                    "GREENLIGHT_VIDEO_IPC_SYMLINK_PARENT: refusing symlink dir {}",
-                    parent.display()
-                );
-                return None;
-            }
+            return false;
+        }
+        self.try_connect()
+    }
+
+    /// Attempt a single non-blocking `connect()` to the L1-bound `SOCK_SEQPACKET` listener.
+    pub fn try_connect(&mut self) -> bool {
+        if self.fd.is_some() {
+            return true;
+        }
+        self.last_connect_attempt = Some(Instant::now());
+
+        // Symlink-safe fail-closed check: only connect to an actual Unix socket, never symlinks.
+        let Ok(meta) = fs::symlink_metadata(&self.sock_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            return false;
         }
 
-        // Symlink-safe stale socket cleanup: only unlink an existing Unix socket, never symlinks
-        // or regular files.
-        match fs::symlink_metadata(p) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
-                    gl_warn!(
-                        "GREENLIGHT_VIDEO_IPC_UNSAFE_PATH: refusing non-socket/symlink {path}"
-                    );
-                    return None;
-                }
-                if let Err(e) = fs::remove_file(p) {
-                    gl_warn!("GREENLIGHT_VIDEO_IPC_UNLINK_ERR: {path}: {e}");
-                    return None;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                gl_warn!("GREENLIGHT_VIDEO_IPC_STAT_ERR: {path}: {e}");
-                return None;
-            }
+        let bytes = self.sock_path.as_os_str().as_encoded_bytes();
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
+            return false;
+        }
+        for (dst, &b) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+            *dst = b as libc::c_char;
         }
 
         let fd = unsafe {
@@ -231,20 +158,11 @@ impl VideoIpcServer {
             )
         };
         if fd < 0 {
-            return None;
+            return false;
         }
-        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        let bytes = path.as_bytes();
-        if bytes.len() >= addr.sun_path.len() {
-            unsafe { libc::close(fd) };
-            return None;
-        }
-        for (i, &b) in bytes.iter().enumerate() {
-            addr.sun_path[i] = b as libc::c_char;
-        }
+
         let rc = unsafe {
-            libc::bind(
+            libc::connect(
                 fd,
                 &addr as *const libc::sockaddr_un as *const libc::sockaddr,
                 std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
@@ -252,72 +170,33 @@ impl VideoIpcServer {
         };
         if rc != 0 {
             unsafe { libc::close(fd) };
-            return None;
+            return false;
         }
-        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o660));
-        if unsafe { libc::listen(fd, 4) } != 0 {
-            unsafe { libc::close(fd) };
-            let _ = fs::remove_file(p);
-            return None;
-        }
-        gl_log!("GREENLIGHT_VIDEO_IPC_READY: unix://{path}");
-        Some(Self {
-            listen_fd: fd,
-            client_fd: None,
-            sock_path: path.to_string(),
-        })
-    }
 
-    #[allow(dead_code)]
-    pub fn sock_path(&self) -> &str {
-        &self.sock_path
-    }
-
-    pub fn is_connected(&self) -> bool {
-        self.client_fd.is_some()
-    }
-
-    /// Accept any newly connected producer (`mzd-vpu` or `mzd-cam`), replacing any stale client.
-    pub fn accept_if_ready(&mut self) -> bool {
-        let cfd = unsafe {
-            libc::accept4(
-                self.listen_fd,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            )
-        };
-        if cfd >= 0 {
-            if let Some(old) = self.client_fd.take() {
-                unsafe { libc::close(old) };
-            }
-            self.client_fd = Some(cfd);
-            gl_log!(
-                "GREENLIGHT_VIDEO_IPC_CONNECTED: path={} fd={cfd}",
-                self.sock_path
-            );
-            return true;
-        }
-        false
+        self.fd = Some(fd);
+        gl_log!(
+            "GREENLIGHT_VIDEO_IPC_CONNECTED: path={} fd={fd}",
+            self.sock_path.display()
+        );
+        true
     }
 
     /// Non-blocking poll for the next DMABUF IPC event (`v1` & `v2` with `MSG_CMSG_CLOEXEC`).
     pub fn try_recv_v2(&mut self) -> Option<VideoIpcEvent> {
-        let cfd = self.client_fd?;
+        let fd = self.fd?;
         let mut payload = [0u8; 64];
         let mut iov = libc::iovec {
             iov_base: payload.as_mut_ptr() as *mut libc::c_void,
             iov_len: payload.len(),
         };
-        let mut cbuf = [0u8; 256];
+        let mut cbuf = AlignedCmsgBuf { buf: [0u8; 256] };
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = cbuf.len() as _;
+        msg.msg_control = unsafe { cbuf.buf.as_mut_ptr() } as *mut libc::c_void;
+        msg.msg_controllen = std::mem::size_of::<AlignedCmsgBuf>() as _;
 
-        let n =
-            unsafe { libc::recvmsg(cfd, &mut msg, libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC) };
+        let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC) };
         if n < 0 {
             let err = std::io::Error::last_os_error().raw_os_error();
             if err == Some(libc::EAGAIN)
@@ -344,9 +223,9 @@ impl VideoIpcServer {
                     let fd_count = data_len / std::mem::size_of::<RawFd>();
                     let data_ptr = libc::CMSG_DATA(cmsg) as *const RawFd;
                     for i in 0..fd_count {
-                        let fd = ptr::read_unaligned(data_ptr.add(i));
-                        if fd >= 0 {
-                            received_fds.push(fd);
+                        let rfd = ptr::read_unaligned(data_ptr.add(i));
+                        if rfd >= 0 {
+                            received_fds.push(rfd);
                         }
                     }
                 }
@@ -354,17 +233,23 @@ impl VideoIpcServer {
             }
         }
 
+        // Fail closed on truncated payload or control ancillary data (closing any partial FDs).
+        if (msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC)) != 0 {
+            close_fds(&received_fds);
+            return None;
+        }
+
         let n = n as usize;
         if n < 4 {
             close_fds(&received_fds);
             return None;
         }
-        let cmd = u32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        let cmd = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
         match cmd {
-            CMD_REGISTER_BUFFERS if n >= std::mem::size_of::<RegisterBuffersMsg>() => {
-                let info: RegisterBuffersMsg =
-                    unsafe { ptr::read_unaligned(payload.as_ptr() as *const RegisterBuffersMsg) };
-                let expected = (info.count as usize).min(MAX_VIDEO_DMABUFS);
+            DMABUF_CMD_REGISTER_V1 if n >= std::mem::size_of::<DmabufRegV1>() => {
+                let info: DmabufRegV1 =
+                    unsafe { ptr::read_unaligned(payload.as_ptr() as *const DmabufRegV1) };
+                let expected = (info.count as usize).min(MAX_DMABUF_FDS);
                 if received_fds.len() < expected || expected == 0 {
                     close_fds(&received_fds);
                     return None;
@@ -374,14 +259,14 @@ impl VideoIpcServer {
                     received_fds.truncate(expected);
                 }
                 Some(VideoIpcEvent::Registered {
-                    info: RegisterBuffersV2Msg::from_v1(info),
+                    info: DmabufRegV2::from_v1(info),
                     fds: received_fds,
                 })
             }
-            CMD_REGISTER_BUFFERS_V2 if n >= std::mem::size_of::<RegisterBuffersV2Msg>() => {
-                let info: RegisterBuffersV2Msg =
-                    unsafe { ptr::read_unaligned(payload.as_ptr() as *const RegisterBuffersV2Msg) };
-                let expected = (info.count as usize).min(MAX_VIDEO_DMABUFS);
+            DMABUF_CMD_REGISTER_V2 if n >= std::mem::size_of::<DmabufRegV2>() => {
+                let info: DmabufRegV2 =
+                    unsafe { ptr::read_unaligned(payload.as_ptr() as *const DmabufRegV2) };
+                let expected = (info.count as usize).min(MAX_DMABUF_FDS);
                 if received_fds.len() < expected || expected == 0 {
                     close_fds(&received_fds);
                     return None;
@@ -395,27 +280,27 @@ impl VideoIpcServer {
                     fds: received_fds,
                 })
             }
-            CMD_PRESENT if n >= LEGACY_PRESENT_MSG_LEN => {
+            DMABUF_CMD_PRESENT if n >= LEGACY_PRESENT_MSG_LEN => {
                 close_fds(&received_fds);
-                let mut pm = PresentMsg::default();
-                let copy_len = n.min(std::mem::size_of::<PresentMsg>());
+                let mut pm = DmabufPresent::default();
+                let copy_len = n.min(std::mem::size_of::<DmabufPresent>());
                 unsafe {
                     ptr::copy_nonoverlapping(
                         payload.as_ptr(),
-                        (&mut pm as *mut PresentMsg) as *mut u8,
+                        (&mut pm as *mut DmabufPresent) as *mut u8,
                         copy_len,
                     );
                 }
-                let has_meta = copy_len >= std::mem::size_of::<PresentMsg>();
+                let has_meta = copy_len >= std::mem::size_of::<DmabufPresent>();
                 let right_edge_luma =
-                    if has_meta && (pm.right_edge_luma & PRESENT_FLAG_RIGHT_EDGE_LUMA) != 0 {
-                        Some((pm.right_edge_luma & 0xff) as u8)
+                    if has_meta && (pm.meta_word & PRESENT_FLAG_RIGHT_EDGE_LUMA) != 0 {
+                        Some((pm.meta_word & 0xff) as u8)
                     } else {
                         None
                     };
                 let camera_signal_state =
-                    if has_meta && (pm.right_edge_luma & PRESENT_FLAG_CAM_SIGNAL_STATE) != 0 {
-                        Some((pm.right_edge_luma & 0xff) as u8)
+                    if has_meta && (pm.meta_word & PRESENT_FLAG_CAM_SIGNAL) != 0 {
+                        Some((pm.meta_word & 0xff) as u8)
                     } else {
                         None
                     };
@@ -427,7 +312,7 @@ impl VideoIpcServer {
                     camera_signal_state,
                 })
             }
-            CMD_STOP => {
+            DMABUF_CMD_STOP => {
                 close_fds(&received_fds);
                 Some(VideoIpcEvent::Stopped)
             }
@@ -440,10 +325,7 @@ impl VideoIpcServer {
 
     pub fn try_recv(&mut self) -> Option<VideoEvent> {
         match self.try_recv_v2()? {
-            VideoIpcEvent::Registered { info, fds } => Some(VideoEvent::Registered {
-                info: info.to_v1(),
-                fds,
-            }),
+            VideoIpcEvent::Registered { info, fds } => Some(VideoEvent::Registered { info, fds }),
             VideoIpcEvent::Present {
                 buf_idx,
                 right_edge_luma,
@@ -456,47 +338,36 @@ impl VideoIpcServer {
         }
     }
 
-    /// Return a buffer index back to the connected producer (`mzd-vpu` or `mzd-cam`) after VSYNC.
+    /// Return a buffer index back to the L1 producer (`mzd-vpu` or `mzd-cam`) strictly after VSYNC.
     pub fn send_release(&self, buf_idx: u32) {
-        let Some(cfd) = self.client_fd else {
+        let Some(fd) = self.fd else {
             return;
         };
-        let msg = ReleaseMsg {
-            cmd: CMD_RELEASE,
-            buf_idx,
-        };
+        let msg = DmabufRelease::new(buf_idx);
         let _ = unsafe {
             libc::send(
-                cfd,
-                &msg as *const ReleaseMsg as *const libc::c_void,
-                std::mem::size_of::<ReleaseMsg>(),
+                fd,
+                &msg as *const DmabufRelease as *const libc::c_void,
+                std::mem::size_of::<DmabufRelease>(),
                 libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
             )
         };
     }
 
-    fn disconnect(&mut self) {
-        if let Some(old) = self.client_fd.take() {
+    pub fn disconnect(&mut self) {
+        if let Some(old) = self.fd.take() {
             unsafe { libc::close(old) };
-            gl_log!("GREENLIGHT_VIDEO_IPC_DISCONNECTED: path={}", self.sock_path);
+            gl_log!(
+                "GREENLIGHT_VIDEO_IPC_DISCONNECTED: path={}",
+                self.sock_path.display()
+            );
         }
     }
 }
 
-impl Drop for VideoIpcServer {
+impl Drop for VideoIpcClient {
     fn drop(&mut self) {
         self.disconnect();
-        if self.listen_fd >= 0 {
-            unsafe { libc::close(self.listen_fd) };
-            self.listen_fd = -1;
-        }
-        let p = Path::new(&self.sock_path);
-        if let Ok(meta) = fs::symlink_metadata(p)
-            && !meta.file_type().is_symlink()
-            && meta.file_type().is_socket()
-        {
-            let _ = fs::remove_file(p);
-        }
     }
 }
 
@@ -511,21 +382,23 @@ fn close_fds(fds: &[RawFd]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mzd_protocol::dmabuf::{DMABUF_CMD_RELEASE, FOURCC_RG16};
     use std::os::unix::io::AsRawFd;
 
-    fn tmp_sock(tag: &str) -> String {
+    fn tmp_sock(tag: &str) -> PathBuf {
         let ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        format!(
-            "/tmp/gl-vid-{tag}-{}-{}.sock",
+        PathBuf::from(format!(
+            "/tmp/gl-vid-cli-{tag}-{}-{}.sock",
             std::process::id(),
             ns % 1_000_000
-        )
+        ))
     }
 
-    fn connect_seqpacket_client(path: &str) -> RawFd {
+    fn bind_mock_l1_seqpacket(path: &Path) -> RawFd {
+        let _ = fs::remove_file(path);
         let fd = unsafe {
             libc::socket(
                 libc::AF_UNIX,
@@ -536,42 +409,50 @@ mod tests {
         assert!(fd >= 0);
         let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        for (i, &b) in path.as_bytes().iter().enumerate() {
-            addr.sun_path[i] = b as libc::c_char;
+        for (dst, &b) in addr
+            .sun_path
+            .iter_mut()
+            .zip(path.as_os_str().as_encoded_bytes().iter())
+        {
+            *dst = b as libc::c_char;
         }
         let rc = unsafe {
-            libc::connect(
+            libc::bind(
                 fd,
                 &addr as *const libc::sockaddr_un as *const libc::sockaddr,
                 std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
             )
         };
-        assert_eq!(
-            rc, 0,
-            "producer connect() must succeed on bound VideoIpcServer"
-        );
+        assert_eq!(rc, 0);
+        assert_eq!(unsafe { libc::listen(fd, 4) }, 0);
         fd
     }
 
     #[test]
-    fn video_ipc_server_binds_accepts_register_v2_present_release_stop_and_rejects_symlink() {
-        let sock = tmp_sock("srv");
-        let mut server = VideoIpcServer::bind(&sock).expect("bind VideoIpcServer");
+    fn video_ipc_client_connects_to_l1_server_handles_register_v2_present_release_stop_and_rejects_symlink()
+     {
+        let sock = tmp_sock("l1");
+        let l1_listen = bind_mock_l1_seqpacket(&sock);
 
-        // Verify 0o660 mode on bound socket.
-        let mode = fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o660);
+        // Guest connects as client (never binds or unlinks L1 socket!).
+        let mut client = VideoIpcClient::new(&sock);
+        assert!(client.is_connected());
 
-        // Producer (`mzd-vpu` / `mzd-cam`) calls connect().
-        let client_fd = connect_seqpacket_client(&sock);
-        assert!(server.accept_if_ready());
-        assert!(server.is_connected());
+        let prod_fd = unsafe {
+            libc::accept4(
+                l1_listen,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            )
+        };
+        assert!(prod_fd >= 0);
 
-        // Send REGISTER_BUFFERS_V2 with 1 SCM_RIGHTS fd + 1 excess fd (server must close excess).
+        // L1 sends REGISTER_BUFFERS_V2 with 1 DMABUF fd + 1 excess fd (client closes excess).
         let f1 = fs::File::open("/dev/null").unwrap();
         let f2 = fs::File::open("/dev/null").unwrap();
-        let reg = RegisterBuffersV2Msg {
-            cmd: CMD_REGISTER_BUFFERS_V2,
+        let reg = DmabufRegV2 {
+            cmd: DMABUF_CMD_REGISTER_V2,
             count: 1,
             width: 800,
             height: 480,
@@ -580,18 +461,18 @@ mod tests {
             v_offset: 0,
             uv_stride: 0,
             buf_size: 800 * 480 * 2,
-            fourcc: 0x3631_4752,
+            fourcc: FOURCC_RG16,
         };
         let mut iov = libc::iovec {
-            iov_base: &reg as *const RegisterBuffersV2Msg as *mut libc::c_void,
-            iov_len: std::mem::size_of::<RegisterBuffersV2Msg>(),
+            iov_base: &reg as *const DmabufRegV2 as *mut libc::c_void,
+            iov_len: std::mem::size_of::<DmabufRegV2>(),
         };
         let fds_to_send: [RawFd; 2] = [f1.as_raw_fd(), f2.as_raw_fd()];
-        let mut cbuf = [0u8; 64];
+        let mut cbuf = AlignedCmsgBuf { buf: [0u8; 256] };
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_control = unsafe { cbuf.buf.as_mut_ptr() } as *mut libc::c_void;
         msg.msg_controllen =
             unsafe { libc::CMSG_SPACE(std::mem::size_of_val(&fds_to_send) as _) } as _;
         unsafe {
@@ -604,12 +485,12 @@ mod tests {
                 libc::CMSG_DATA(cmsg),
                 std::mem::size_of_val(&fds_to_send),
             );
-            assert!(libc::sendmsg(client_fd, &msg, 0) > 0);
+            assert!(libc::sendmsg(prod_fd, &msg, 0) > 0);
         }
 
-        match server.try_recv_v2().expect("REGISTER_BUFFERS_V2") {
+        match client.try_recv_v2().expect("REGISTER_BUFFERS_V2") {
             VideoIpcEvent::Registered { info, fds } => {
-                assert_eq!(info.fourcc, 0x3631_4752);
+                assert_eq!(info.fourcc, FOURCC_RG16);
                 assert_eq!(fds.len(), 1);
                 close_fds(&fds);
             }
@@ -617,24 +498,24 @@ mod tests {
         }
 
         // PRESENT with camera signal locked (0x200 | 2)
-        let pm = PresentMsg {
-            cmd: CMD_PRESENT,
+        let pm = DmabufPresent {
+            cmd: DMABUF_CMD_PRESENT,
             buf_idx: 0,
             seq: 7,
             fps_x10: 599,
-            right_edge_luma: PRESENT_FLAG_CAM_SIGNAL_STATE | 2,
+            meta_word: PRESENT_FLAG_CAM_SIGNAL | 2,
         };
         unsafe {
             assert!(
                 libc::send(
-                    client_fd,
-                    &pm as *const PresentMsg as *const libc::c_void,
-                    std::mem::size_of::<PresentMsg>(),
+                    prod_fd,
+                    &pm as *const DmabufPresent as *const libc::c_void,
+                    std::mem::size_of::<DmabufPresent>(),
                     0
                 ) > 0
             );
         }
-        match server.try_recv_v2().expect("PRESENT") {
+        match client.try_recv_v2().expect("PRESENT") {
             VideoIpcEvent::Present {
                 buf_idx,
                 camera_signal_state,
@@ -646,42 +527,46 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
 
-        // RELEASE server -> producer
-        server.send_release(0);
-        let mut rel = ReleaseMsg {
-            cmd: 0,
-            buf_idx: 99,
-        };
+        // RELEASE client -> L1 producer
+        client.send_release(0);
+        let mut rel = DmabufRelease::default();
         let rn = unsafe {
             libc::recv(
-                client_fd,
-                &mut rel as *mut ReleaseMsg as *mut libc::c_void,
-                std::mem::size_of::<ReleaseMsg>(),
+                prod_fd,
+                &mut rel as *mut DmabufRelease as *mut libc::c_void,
+                std::mem::size_of::<DmabufRelease>(),
                 libc::MSG_DONTWAIT,
             )
         };
-        assert_eq!(rn as usize, std::mem::size_of::<ReleaseMsg>());
-        assert_eq!(rel.cmd, CMD_RELEASE);
+        assert_eq!(rn as usize, std::mem::size_of::<DmabufRelease>());
+        assert_eq!(rel.cmd, DMABUF_CMD_RELEASE);
         assert_eq!(rel.buf_idx, 0);
 
         // STOP
-        let stop = CMD_STOP;
+        let stop = DMABUF_CMD_STOP;
         unsafe {
-            assert!(libc::send(client_fd, &stop as *const u32 as *const libc::c_void, 4, 0) > 0);
+            assert!(libc::send(prod_fd, &stop as *const u32 as *const libc::c_void, 4, 0) > 0);
         }
-        assert!(matches!(server.try_recv_v2(), Some(VideoIpcEvent::Stopped)));
-        unsafe { libc::close(client_fd) };
-        drop(server);
-        assert!(!Path::new(&sock).exists());
+        assert!(matches!(client.try_recv_v2(), Some(VideoIpcEvent::Stopped)));
+        unsafe {
+            libc::close(prod_fd);
+            libc::close(l1_listen);
+        }
+        drop(client);
+        // Dropping client MUST NEVER unlink the L1-owned socket!
+        assert!(sock.exists());
+        let _ = fs::remove_file(&sock);
 
         // Symlink refusal check
-        let decoy = tmp_sock("decoy");
+        let real_sock = tmp_sock("real");
+        let l1_real = bind_mock_l1_seqpacket(&real_sock);
         let link = tmp_sock("link");
-        fs::write(&decoy, "safe").unwrap();
-        std::os::unix::fs::symlink(&decoy, &link).unwrap();
-        assert!(VideoIpcServer::bind(&link).is_none());
-        assert_eq!(fs::read_to_string(&decoy).unwrap(), "safe");
         let _ = fs::remove_file(&link);
-        let _ = fs::remove_file(&decoy);
+        std::os::unix::fs::symlink(&real_sock, &link).unwrap();
+        let bad_client = VideoIpcClient::new(&link);
+        assert!(!bad_client.is_connected());
+        unsafe { libc::close(l1_real) };
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&real_sock);
     }
 }

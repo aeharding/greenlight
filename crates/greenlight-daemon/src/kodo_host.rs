@@ -501,7 +501,8 @@ pub fn apply_vip_tuner_event(ev: &TunerEvent, engine: &mut KodoEngine) {
 #[cfg(target_os = "linux")]
 pub mod linux_gles {
     use super::*;
-    use crate::video_ipc::{RegisterBuffersMsg, RegisterBuffersV2Msg, VideoIpcServer};
+    use crate::video_ipc::VideoIpcClient;
+    use mzd_protocol::dmabuf::DmabufRegV2;
     use greenlight_kodo::msdf::MsdfAtlas;
     use greenlight_kodo::platform::drm_egl::{DrmEglSurface, EglDmabufImporter};
     use greenlight_kodo::platform::{GlSurface, SwapTelemetry};
@@ -680,9 +681,9 @@ pub mod linux_gles {
 
         pub fn register_dmabufs(
             &mut self,
-            info: RegisterBuffersMsg,
+            info: DmabufRegV2,
             fds: Vec<RawFd>,
-            ipc: Option<&VideoIpcServer>,
+            ipc: Option<&VideoIpcClient>,
         ) {
             // Detach external OES binding without wiping any retained Home blur so re-attaching
             // CarPlay after Home/Reverse never flashes black before the first fresh IDR binds!
@@ -697,7 +698,7 @@ pub mod linux_gles {
                 u_offset: info.u_offset,
                 v_offset: info.v_offset,
                 uv_stride: info.uv_stride,
-                fourcc: 0,
+                fourcc: info.fourcc,
             };
             let (old_fds, released) = self.dmabuf_ring.register(geom, fds);
             if let Some(ipc) = ipc {
@@ -716,12 +717,12 @@ pub mod linux_gles {
                 info.width,
                 info.height,
                 info.y_stride,
-                if info.v_offset == 0 { "NV12" } else { "YU12" }
+                geom.format_name()
             );
         }
 
         #[allow(dead_code)]
-        pub fn clear_dmabufs(&mut self, ipc: Option<&VideoIpcServer>) -> bool {
+        pub fn clear_dmabufs(&mut self, ipc: Option<&VideoIpcClient>) -> bool {
             let was_live = self.dmabuf_ring.is_live();
             self.renderer.reset_carplay_to_black();
             self.detach_dmabuf_ring(ipc);
@@ -734,7 +735,7 @@ pub mod linux_gles {
         /// vibrant with ZERO black cut, ZERO redundant detach snapshots, and ZERO leaked DMABUF FDs!
         pub fn clear_dmabufs_preserving_blur(
             &mut self,
-            ipc: Option<&VideoIpcServer>,
+            ipc: Option<&VideoIpcClient>,
             day_w: f32,
         ) -> bool {
             if !self.dmabuf_ring.is_live() {
@@ -751,7 +752,7 @@ pub mod linux_gles {
             self.renderer.reset_carplay_to_black();
         }
 
-        fn detach_dmabuf_ring(&mut self, ipc: Option<&VideoIpcServer>) {
+        fn detach_dmabuf_ring(&mut self, ipc: Option<&VideoIpcClient>) {
             if let Some(ref mut imp) = self.dmabuf_importer {
                 imp.clear();
             }
@@ -768,7 +769,7 @@ pub mod linux_gles {
             }
         }
 
-        pub fn enqueue_dmabuf_present(&mut self, buf_idx: u32, ipc: Option<&VideoIpcServer>) {
+        pub fn enqueue_dmabuf_present(&mut self, buf_idx: u32, ipc: Option<&VideoIpcClient>) {
             if let Some(dropped) = self.dmabuf_ring.enqueue_present(buf_idx)
                 && let Some(ipc) = ipc
             {
@@ -780,7 +781,7 @@ pub mod linux_gles {
         /// Two-phase commit: mutates ring ownership ONLY after `bind_frame_with_v_offset()` returns
         /// `Ok(())`; on `Err`, leaves the currently displayed frame intact and releases the failed
         /// buffer back to CODA960 immediately (zero buffer leaks!).
-        pub fn bind_pending_dmabuf(&mut self, ipc: Option<&VideoIpcServer>) -> Option<u32> {
+        pub fn bind_pending_dmabuf(&mut self, ipc: Option<&VideoIpcClient>) -> Option<u32> {
             // Settled Home with a valid frozen bokeh snapshot never samples `tex_carplay_ext`:
             // skip redundant GL DMABUF rebinds to eliminate hidden-stream DDR/AXI contention while
             // keeping the latest CODA960 frame queued in `dmabuf_ring` for <16 ms CarPlay resume.
@@ -824,12 +825,12 @@ pub mod linux_gles {
         }
 
         /// Register an IPU2 IC `RG16` (`DRM_FORMAT_RGB565` 800x480) zero-copy camera DMABUF pool
-        /// from `/run/greenlight/camera.sock`, completely isolated from CarPlay's DMABUF pool.
+        /// from L1-bound `/run/mzd/camera.sock`, completely isolated from CarPlay's DMABUF pool.
         pub fn register_camera_dmabufs(
             &mut self,
-            info: RegisterBuffersV2Msg,
+            info: DmabufRegV2,
             fds: Vec<RawFd>,
-            cam_ipc: Option<&VideoIpcServer>,
+            cam_ipc: Option<&VideoIpcClient>,
         ) {
             self.renderer.set_external_reverse_texture(None);
             if let Some(ref mut imp) = self.camera_dmabuf_importer {
@@ -868,7 +869,7 @@ pub mod linux_gles {
 
         /// Detach and release all zero-copy camera DMABUF resources and reset Reverse texture
         /// to 1x1 black (FMVSS 111: never leave a stale frame or leaked FD on stop/reconnect).
-        pub fn clear_camera_dmabufs(&mut self, cam_ipc: Option<&VideoIpcServer>) -> bool {
+        pub fn clear_camera_dmabufs(&mut self, cam_ipc: Option<&VideoIpcClient>) -> bool {
             let was_live = self.camera_dmabuf_ring.is_live();
             self.renderer.reset_reverse_to_black();
             if let Some(ref mut imp) = self.camera_dmabuf_importer {
@@ -890,9 +891,9 @@ pub mod linux_gles {
         }
 
         /// Detach the external Reverse texture back to black and release any active camera DMABUF
-        /// indices back to `greenlight-v4l2-cam` when Reverse exits or loses lock (keeps the 4
+        /// indices back to `mzd-cam` when Reverse exits or loses lock (keeps the 4
         /// DMABUF FDs and cached `EGLImageKHR` handles warm so re-entry binds in `<0.05 ms`!).
-        pub fn release_active_camera_dmabufs(&mut self, cam_ipc: Option<&VideoIpcServer>) {
+        pub fn release_active_camera_dmabufs(&mut self, cam_ipc: Option<&VideoIpcClient>) {
             if !self.camera_dmabuf_ring.has_any_tracked() {
                 return;
             }
@@ -909,7 +910,7 @@ pub mod linux_gles {
         pub fn enqueue_camera_dmabuf_present(
             &mut self,
             buf_idx: u32,
-            cam_ipc: Option<&VideoIpcServer>,
+            cam_ipc: Option<&VideoIpcClient>,
         ) {
             if let Some(dropped) = self.camera_dmabuf_ring.enqueue_present(buf_idx)
                 && let Some(ipc) = cam_ipc
@@ -919,7 +920,7 @@ pub mod linux_gles {
         }
 
         /// Returns `true` after repeated consecutive EGLImage bind failures so the supervisor can
-        /// close `camera.sock` and let `greenlight-v4l2-cam` self-heal to 2-slot RGB565 SHM.
+        /// disconnect `camera.sock` and fall back to read-only `/run/mzd/camera.shm`.
         pub fn camera_dmabuf_permanently_failed(&self) -> bool {
             self.camera_dmabuf_consec_bind_errs >= 4
         }
@@ -929,7 +930,7 @@ pub mod linux_gles {
         /// `Ok(())`; on `Err`, preserves the prior frame and immediately releases `idx` back to V4L2.
         pub fn bind_pending_camera_dmabuf(
             &mut self,
-            cam_ipc: Option<&VideoIpcServer>,
+            cam_ipc: Option<&VideoIpcClient>,
         ) -> Option<u32> {
             let importer = self.camera_dmabuf_importer.as_mut()?;
             let (idx, frame, exp_v) = self.camera_dmabuf_ring.peek_pending()?;
@@ -993,7 +994,7 @@ pub mod linux_gles {
             &mut self,
             engine: &KodoEngine,
             rev_hw: bool,
-            ipc: Option<&VideoIpcServer>,
+            ipc: Option<&VideoIpcClient>,
             map_frame: Option<&greenlight_maps::ViewportFrame>,
         ) -> Result<SwapTelemetry, String> {
             self.render_and_swap_with_camera(engine, rev_hw, ipc, None, map_frame)
@@ -1005,8 +1006,8 @@ pub mod linux_gles {
             &mut self,
             engine: &KodoEngine,
             rev_hw: bool,
-            ipc: Option<&VideoIpcServer>,
-            cam_ipc: Option<&VideoIpcServer>,
+            ipc: Option<&VideoIpcClient>,
+            cam_ipc: Option<&VideoIpcClient>,
             map_frame: Option<&greenlight_maps::ViewportFrame>,
         ) -> Result<SwapTelemetry, String> {
             if rev_hw {

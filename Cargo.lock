@@ -135,6 +135,8 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mzd-protocol"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83acf18aabbb45dcfc6ceda5ded59b414a00c95c0e3138fa124771807ba058c8"
 dependencies = [
  "libc",
 ]

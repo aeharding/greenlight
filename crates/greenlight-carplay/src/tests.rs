@@ -1651,3 +1651,93 @@ fn drive7_alt_audio_state_and_set_nav_gain_wire_contract() {
         })
     ));
 }
+
+#[test]
+fn cprxd_v1_fork_b_ipc_roundtrip_and_validation() {
+    assert_eq!(DEFAULT_CPRXD_RUN_DIR, "/run/cprxd");
+    assert_eq!(DEFAULT_CPRXD_CONTROL_SOCK, "/run/cprxd/control.sock");
+    assert_eq!(DEFAULT_CPRXD_HID_SOCK, "/run/cprxd/hid.sock");
+    assert_eq!(DEFAULT_CONTINUITY_SOCKET_PATH, DEFAULT_CPRXD_CONTROL_SOCK);
+
+    let fixtures: &[(&str, ContinuityEnvelope)] = &[
+        (
+            r#"{"v":1,"ts_ms":1017,"cmd":{"type":"set_pairing_mode","active":true}}"#,
+            ContinuityEnvelope::command(1017, ContinuityCommand::SetPairingMode { active: true }),
+        ),
+        (
+            r#"{"v":1,"ts_ms":1019,"cmd":{"type":"forget_device","bt_mac":"02:00:00:00:00:01","controller_id":"11111111-2222-4333-8444-555555555555"}}"#,
+            ContinuityEnvelope::command(
+                1019,
+                ContinuityCommand::ForgetDevice {
+                    bt_mac: Some("02:00:00:00:00:01".into()),
+                    controller_id: Some("11111111-2222-4333-8444-555555555555".into()),
+                },
+            ),
+        ),
+        (
+            r#"{"v":1,"ts_ms":1020,"cmd":{"type":"forget_device"}}"#,
+            ContinuityEnvelope::command(
+                1020,
+                ContinuityCommand::ForgetDevice {
+                    bt_mac: None,
+                    controller_id: None,
+                },
+            ),
+        ),
+        (
+            r#"{"v":1,"ts_ms":1021,"cmd":{"type":"clear_pairings"}}"#,
+            ContinuityEnvelope::command(1021, ContinuityCommand::ClearPairings),
+        ),
+        (
+            r#"{"v":1,"ts_ms":1022,"cmd":{"type":"dump_diag"}}"#,
+            ContinuityEnvelope::command(1022, ContinuityCommand::DumpDiag),
+        ),
+        (
+            r#"{"v":1,"ts_ms":1200,"event":{"type":"radio_priority","wifi_priority":true}}"#,
+            ContinuityEnvelope::event(1200, ContinuityEvent::RadioPriority { wifi_priority: true }),
+        ),
+        (
+            r#"{"v":1,"ts_ms":1300,"event":{"type":"diag_dump","uptime_ms":1300,"errors":0,"audio_trims":1,"coex_watchdogs":0,"sessions_connected":1,"ring_bytes":128,"truncated":false,"lines":["BOOT_STAGE stage=mdns_announced ts_us=50000 detail=_airplay._tcp"]}}"#,
+            ContinuityEnvelope::event(
+                1300,
+                ContinuityEvent::DiagDump {
+                    uptime_ms: 1300,
+                    errors: 0,
+                    audio_trims: 1,
+                    coex_watchdogs: 0,
+                    sessions_connected: 1,
+                    ring_bytes: 128,
+                    truncated: false,
+                    lines: vec![
+                        "BOOT_STAGE stage=mdns_announced ts_us=50000 detail=_airplay._tcp".into(),
+                    ],
+                },
+            ),
+        ),
+    ];
+
+    for (expected_json, env) in fixtures {
+        let wire = env.to_ndjson_line().unwrap();
+        assert_eq!(wire.trim(), *expected_json);
+        let parsed = ContinuityEnvelope::from_ndjson_line(&wire).unwrap();
+        assert_eq!(&parsed, env);
+    }
+
+    // ForgetDevice invalid fields fail closed
+    let bad_mac = r#"{"v":1,"ts_ms":1,"cmd":{"type":"forget_device","bt_mac":""}}"#;
+    assert!(matches!(
+        ContinuityEnvelope::from_ndjson_line(bad_mac),
+        Err(ContinuityIpcError::InvalidField {
+            field: "bt_mac",
+            ..
+        })
+    ));
+    let bad_cid = r#"{"v":1,"ts_ms":1,"cmd":{"type":"forget_device","controller_id":"bad\nid"}}"#;
+    assert!(matches!(
+        ContinuityEnvelope::from_ndjson_line(bad_cid),
+        Err(ContinuityIpcError::InvalidField {
+            field: "controller_id",
+            ..
+        })
+    ));
+}

@@ -295,12 +295,67 @@ impl GuestSubsystems {
             bt_mac,
         });
         if force_local_teardown {
-            self.suppress_stale_video_until_session = true;
-            self.continuity_session_active = false;
-            self.prev_video_live = false;
-            self.video_drop_since_ms = None;
+            self.force_local_carplay_teardown(now_ms, engine, now_s);
+        }
+    }
+
+    /// Notify `cprxd` when the Bluetooth pairing window opens or closes (`IPC_V1.md` §3.3).
+    pub fn on_set_pairing_mode(&mut self, active: bool) {
+        self.push_continuity(ContinuityCommand::SetPairingMode { active });
+    }
+
+    /// Forget a single paired CarPlay/Bluetooth device in `cprxd` (`IPC_V1.md` §3.3).
+    pub fn on_forget_carplay_device(
+        &mut self,
+        bt_mac: Option<String>,
+        controller_id: Option<String>,
+        force_local_teardown: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        self.push_continuity(ContinuityCommand::ForgetDevice {
+            bt_mac,
+            controller_id,
+        });
+        if force_local_teardown {
+            self.force_local_carplay_teardown(now_ms, engine, now_s);
+        }
+    }
+
+    /// Clear all paired CarPlay controllers from `cprxd`'s HAP `PairingStore` (`IPC_V1.md` §3.3).
+    pub fn on_clear_carplay_pairings(
+        &mut self,
+        force_local_teardown: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        self.push_continuity(ContinuityCommand::ClearPairings);
+        if force_local_teardown {
+            self.force_local_carplay_teardown(now_ms, engine, now_s);
+        }
+    }
+
+    /// Handle EOF/drop on `/run/cprxd/control.sock` (e.g. `cprxd` restart): clear active
+    /// CarPlay session state and immediately restore balanced Wi-Fi/BT radio coexistence in `mzdd`.
+    pub fn on_continuity_disconnected(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
+        self.continuity_hid_peer = false;
+        self.continuity_session_active = false;
+        self.push_hal(HalCommand::SetRadioCoex {
+            wifi_priority: false,
+        });
+        if self.modes.carplay_connected() {
             self.on_carplay_connected(false, now_ms, engine, now_s);
         }
+    }
+
+    fn force_local_carplay_teardown(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
+        self.suppress_stale_video_until_session = true;
+        self.continuity_session_active = false;
+        self.prev_video_live = false;
+        self.video_drop_since_ms = None;
+        self.on_carplay_connected(false, now_ms, engine, now_s);
     }
 
     pub fn on_carplay_connected(
@@ -460,6 +515,22 @@ impl GuestSubsystems {
             ContinuityEvent::LocationControl { active, mask } => {
                 self.location_streaming = active;
                 self.location_mask = mask;
+            }
+            ContinuityEvent::RadioPriority { wifi_priority } => {
+                self.push_hal(HalCommand::SetRadioCoex { wifi_priority });
+            }
+            ContinuityEvent::DiagDump {
+                uptime_ms,
+                errors,
+                sessions_connected,
+                truncated,
+                lines,
+                ..
+            } => {
+                gl_log!(
+                    "CPRXD_DIAG_DUMP: uptime_ms={uptime_ms} errors={errors} sessions={sessions_connected} lines={} truncated={truncated}",
+                    lines.len()
+                );
             }
             ContinuityEvent::NightModeAck { .. }
             | ContinuityEvent::HidSetInputMode { .. }

@@ -48,7 +48,7 @@ pub fn format_mono_line(ms: u64, msg: &str) -> String {
 }
 
 /// Print a `CLOCK_MONOTONIC`-prefixed line to stdout (`[<mono_s>.<ms>] ...`).
-#[allow(unused_macros)]
+#[macro_export]
 macro_rules! gl_log {
     ($($arg:tt)*) => {{
         let __ms = $crate::log_ts::mono_now_ms();
@@ -57,7 +57,7 @@ macro_rules! gl_log {
 }
 
 /// Print a `CLOCK_MONOTONIC`-prefixed line to stderr (`[<mono_s>.<ms>] ...`).
-#[allow(unused_macros)]
+#[macro_export]
 macro_rules! gl_warn {
     ($($arg:tt)*) => {{
         let __ms = $crate::log_ts::mono_now_ms();

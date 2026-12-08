@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Greenlight OS Pure Layer-2 Guest 60 FPS Compositor & Event Loop (`PROTOCOL_V1.md`).
 //!
-//! Consumes `mzd-kit` Layer-1 services exclusively over `/run/mzd/*`:
+//! Consumes `mzd-kit` Layer-1 services exclusively over `/run/mzd/*` (Forks A/B/C):
 //! - `/run/mzd/state.shm`: `< 50 ns` zero-syscall 60 Hz hardware state seqlock.
 //! - `/run/mzd/input.sock`: 16-byte binary 100 Hz touch, rotary & 18-key stream (zero JSON).
-//! - `/run/mzd/hal.sock`: binary C-ABI + TLV control, BT, RDS, HUD, power & lifecycle.
-//! - `/run/mzd/camera.sock` & `/run/mzd/video.sock`: zero-copy `SCM_RIGHTS` DMABUF servers
-//!   bound by `greenlightd` (`mzd-vpu` & `mzd-cam` connect and re-register DMABUFs automatically).
+//! - `/run/mzd/hal.sock`: binary C-ABI + TLV control, semantic `EvtVolumeUi`, BT, RDS, HUD & power.
+//! - `/run/mzd/camera.sock` & `/run/mzd/video.sock`: L1-bound `SOCK_SEQPACKET` DMABUF clients
+//!   (`greenlightd` connects strictly as a client; `/run/mzd/camera.shm` opened strictly read-only).
 //! - `$MZD_DRM_DEVICE`: Vivante GC2000 `etnaviv` GLES2 (`KodoGlesHost`) or `CpuDrmDisplay`.
 //! - `$MZD_GUEST_DIR`: atomic crash-safe Guest settings store (`GuestStorage`).
-//! - `GL_CONTINUITY_SOCK` (`/run/greenlight/carplay-continuity.sock`): `cprxd` CarPlay bridge.
+//! - `/run/cprxd/{control,hid}.sock`: `cprxd`-bound CarPlay sidecar client (`IPC_V1.md`).
 
 use crate::carplay_hid::{
     CarPlayHidSender, CarPlayHidState, CarPlayKeyResult, emit_carplay_hid_report,
 };
 use crate::display::{CpuDrmDisplay, CpuPresentArgs};
 use crate::guest_storage::{GuestSettings, GuestStorage};
-use crate::health::DaemonHealthGate;
 use crate::input::{self, UiEvent};
 use crate::kodo_host::linux_gles::KodoGlesHost;
 use crate::kodo_host::{apply_daemon_view_to_kodo, apply_radio_mode_to_kodo};
@@ -24,8 +23,10 @@ use crate::log_ts::{UiFpsLogTracker, mono_now_ms};
 use crate::maps::MapRuntime;
 use crate::media::{self, UsbAudioPlayer};
 use crate::mzd_adapter::{
-    MzdGuestClient, kodo_stream_to_mzd, kodo_vol_to_mzd, mzd_key_to_hal, mzd_lifecycle_to_kodo_ui,
-    mzd_stream_to_kodo, mzd_vol_to_kodo,
+    MzdGuestClient, gl_eq_to_mzd, gl_vehicle_key_to_mzd, hal_stream_to_mzd, kodo_stream_to_mzd,
+    kodo_vol_to_mzd, mzd_eq_to_gl, mzd_hello_to_kodo_vehicle_state, mzd_key_to_hal,
+    mzd_lifecycle_to_kodo_ui, mzd_setting_val_to_gl, mzd_stream_to_kodo, mzd_vehicle_key_to_gl,
+    mzd_vol_to_kodo, mzd_volume_ui_to_kodo_input,
 };
 use crate::pairing::{
     TimezoneChoice, apply_bt_event_to_kodo, apply_bt_ssp_to_kodo, clear_bt_ssp_in_kodo,
@@ -37,37 +38,157 @@ use crate::subsystems::{
     try_load_oem_icons,
 };
 use crate::video_ipc::{
-    VideoEvent, VideoIpcEvent, VideoIpcServer, resolve_camera_sock_path, resolve_video_sock_path,
+    VideoEvent, VideoIpcClient, VideoIpcEvent, resolve_camera_sock_path, resolve_video_sock_path,
 };
 use greenlight_carplay::{ContinuityCommand, ContinuityEvent, NightModeOverride};
-use greenlight_compositor::projection_shm::{self, PROJECTION_SHM_PATH};
+use greenlight_compositor::projection_shm::{self, ShmPixelFormat};
 use greenlight_compositor::ui::{HardwareStatus, SCREEN_H, SCREEN_W};
 use greenlight_daemon::multitouch::MultiTouchRouter;
 use greenlight_fastconnect::profiler::{BootProfiler, BootStage};
-use greenlight_hal::{
-    AudioCommand, AudioEqParam as GlEqParam, AudioStream as GlAudioStream, CarCommand,
-};
+use greenlight_hal::{AudioCommand, CarCommand, VehicleSettingKey as GlVehicleSettingKey};
 use greenlight_kodo::state::{
     AudioSource, AudioStream as KodoAudioStream, CARPLAY_ROW_COMMANDER_HOME, CAT_CARPLAY,
     CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
     DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
-    DISPLAY_ROW_WAKE_FOR_NAV, KodoAction, KodoEngine, KodoInput, KodoSettingValue, MapOrientation,
-    ReverseExitPhase, Screen, SettingRowId, TouchEventKind, VolHudPhase,
+    DISPLAY_ROW_WAKE_FOR_NAV, KodoAction, KodoEngine, KodoInput, KodoSettingValue,
+    KodoVehicleState, MapOrientation, ReverseExitPhase, Screen, SettingRowId, TouchEventKind,
+    VolHudPhase,
 };
 use greenlight_maps::{GeoCoord, GpsFix};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use mzd_protocol::{
-    AudioEqParam as MzdEqParam, AudioStream as MzdAudioStream, BluetoothDevice,
-    CarKey as MzdCarKey, HalCommand, HalEvent, HalFrame, INPUT_FLAG_STEALTH_DARK,
-    INPUT_FLAG_WAKE_CONSUMED, InputKind, InputPhase, MzdFlags, MzdInputEvent, NightModePolicy,
-    RadioBand, RotaryId, StateSnapshot, VehicleSettingValue,
+    AudioStream as MzdAudioStream, BluetoothDevice, CarKey as MzdCarKey, DrmYieldReason,
+    GUEST_CAP_REVERSE_RENDER, HalCommand, HalEvent, HalFrame, INPUT_FLAG_L1_CONSUMED,
+    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, InputKind, InputPhase, MzdFlags,
+    MzdInputEvent, NightModePolicy, RadioBand, RotaryId, StateSnapshot,
+    VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
 };
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CAMERA_SHM_PATH: &str = "/dev/shm/greenlight-camera.bgra";
+const CAM_SHM_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const DRM_YIELD_ACK_FALLBACK_TIMEOUT: Duration = Duration::from_millis(500);
+const DRM_RECOVERY_SETTLE_GRACE: Duration = Duration::from_millis(250);
+
+fn resolve_camera_shm_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("MZD_CAM_SHM").filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    mzd_protocol::default_camera_shm_path()
+}
+
+fn should_skip_l1_input(flags: u8) -> bool {
+    (flags & (INPUT_FLAG_WAKE_CONSUMED | INPUT_FLAG_STEALTH_DARK | INPUT_FLAG_L1_CONSUMED)) != 0
+}
+
+const fn guest_ready_caps_for_drm(has_drm: bool) -> u32 {
+    if has_drm { GUEST_CAP_REVERSE_RENDER } else { 0 }
+}
+
+/// Explicit cooperative DRM-master yield/reclaim state machine (`EvtYieldDrmMaster` ->
+/// `CmdDrmYielded` -> wait for `Ack`/failover lifecycle -> `CmdClaimDrmMaster` -> `CmdGuestReady`).
+///
+/// Prevents the 16 ms immediate-reclaim race where `state.shm` still has `DRM_FAILOVER == 0`
+/// right after the Guest drops DRM master and before `mzdd` processes `CmdDrmYielded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DrmYieldTracker {
+    #[default]
+    Owned,
+    AwaitingYieldAck {
+        reason: DrmYieldReason,
+        cmd_id: Option<u32>,
+        yielded_at: Instant,
+    },
+    YieldedToLayer1 {
+        reason: DrmYieldReason,
+        saw_failover: bool,
+        acked_at: Instant,
+    },
+}
+
+impl DrmYieldTracker {
+    fn begin_yield(&mut self, reason: DrmYieldReason, cmd_id: Option<u32>, now: Instant) {
+        *self = Self::AwaitingYieldAck {
+            reason,
+            cmd_id,
+            yielded_at: now,
+        };
+    }
+
+    fn on_hal_ack(&mut self, id: u32, snap: &StateSnapshot, now: Instant) {
+        if let Self::AwaitingYieldAck {
+            reason,
+            cmd_id: Some(expected),
+            ..
+        } = *self
+            && id == expected
+        {
+            *self = Self::YieldedToLayer1 {
+                reason,
+                saw_failover: snap.is_drm_failover(),
+                acked_at: now,
+            };
+        }
+    }
+
+    fn poll_ready_to_reclaim(&mut self, snap: &StateSnapshot, now: Instant) -> bool {
+        match *self {
+            Self::Owned => false,
+            Self::AwaitingYieldAck {
+                reason,
+                cmd_id,
+                yielded_at,
+            } => {
+                if snap.is_drm_failover() {
+                    *self = Self::YieldedToLayer1 {
+                        reason,
+                        saw_failover: true,
+                        acked_at: now,
+                    };
+                    return false;
+                }
+                if cmd_id.is_none()
+                    || now.saturating_duration_since(yielded_at) >= DRM_YIELD_ACK_FALLBACK_TIMEOUT
+                {
+                    *self = Self::YieldedToLayer1 {
+                        reason,
+                        saw_failover: false,
+                        acked_at: now,
+                    };
+                    return self.poll_ready_to_reclaim(snap, now);
+                }
+                false
+            }
+            Self::YieldedToLayer1 {
+                reason,
+                ref mut saw_failover,
+                acked_at,
+            } => {
+                if snap.is_drm_failover() {
+                    *saw_failover = true;
+                    return false;
+                }
+                if reason == DrmYieldReason::Reverse && snap.is_reverse() {
+                    return false;
+                }
+                if reason == DrmYieldReason::Recovery
+                    && !*saw_failover
+                    && now.saturating_duration_since(acked_at) < DRM_RECOVERY_SETTLE_GRACE
+                {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    fn mark_reclaimed(&mut self) {
+        *self = Self::Owned;
+    }
+}
 
 struct BootWaterfall {
     seen: Mutex<HashSet<&'static str>>,
@@ -135,21 +256,16 @@ enum DisplayBackend {
 }
 
 impl DisplayBackend {
-    fn open(
-        engine: &mut KodoEngine,
-        init_rev: bool,
-        health_gate: &mut DaemonHealthGate,
-    ) -> Self {
+    fn open(engine: &mut KodoEngine, init_rev: bool) -> Self {
         match KodoGlesHost::try_open() {
             Ok(mut host) => {
                 let _ = host.render_and_swap_with_camera(engine, init_rev, None, None, None);
-                health_gate.mark_drm_painted("kodo_gles2");
                 gl_log!("GREENLIGHT_DISPLAY_BACKEND: kodo_gles2");
                 Self::KodoGles(Box::new(host))
             }
             Err(e) => {
                 gl_warn!("GREENLIGHT_KODO_GLES_FALLBACK: {e} (using CPU DRM)");
-                let mut cpu = CpuDrmDisplay::open(health_gate);
+                let mut cpu = CpuDrmDisplay::open();
                 let _ = cpu.present_frame(CpuPresentArgs {
                     engine,
                     rev_hw: init_rev,
@@ -161,7 +277,6 @@ impl DisplayBackend {
                     cam_buf: &[],
                     frame_start: Instant::now(),
                 });
-                health_gate.mark_drm_painted("cpu_drm");
                 Self::CpuDrm(Box::new(cpu))
             }
         }
@@ -169,6 +284,17 @@ impl DisplayBackend {
 
     fn is_kodo_gles(&self) -> bool {
         matches!(self, Self::KodoGles(_))
+    }
+
+    fn has_drm(&self) -> bool {
+        match self {
+            Self::KodoGles(_) => true,
+            Self::CpuDrm(c) => c.has_drm(),
+        }
+    }
+
+    fn guest_ready_caps(&self) -> u32 {
+        guest_ready_caps_for_drm(self.has_drm())
     }
 
     fn dmabuf_stream_live(&self) -> bool {
@@ -191,50 +317,10 @@ impl DisplayBackend {
         }
     }
 
-    fn clear_carplay_video(&mut self, video_ipc: Option<&VideoIpcServer>) {
+    fn clear_carplay_video(&mut self, video_ipc: Option<&VideoIpcClient>) {
         if let Self::KodoGles(h) = self {
             let _ = h.clear_dmabufs(video_ipc);
         }
-    }
-}
-
-/// Pure volume hydration & change tracker preventing boot Volume HUD flash (`g1_zero_boot_vol_hud`)
-/// when booted muted while still surfacing the HUD on a `0 -> 1` volume step (`P1-1b`).
-#[derive(Debug, Clone, Copy)]
-struct VolumeHydrationTracker {
-    last_key: (u8, u8, bool),
-    hydrated: bool,
-}
-
-impl VolumeHydrationTracker {
-    fn from_initial(snap: &StateSnapshot) -> Self {
-        Self {
-            last_key: (
-                snap.volume,
-                snap.active_stream,
-                (snap.flags & MzdFlags::MUTED) != 0,
-            ),
-            hydrated: snap.seq != 0,
-        }
-    }
-
-    /// Returns `Some(show_overlay)` strictly when `(volume, active_stream, muted)` changes.
-    fn on_snapshot(&mut self, snap: &StateSnapshot) -> Option<bool> {
-        let key = (
-            snap.volume,
-            snap.active_stream,
-            (snap.flags & MzdFlags::MUTED) != 0,
-        );
-        if key == self.last_key {
-            if !self.hydrated && snap.seq != 0 {
-                self.hydrated = true;
-            }
-            return None;
-        }
-        let show_overlay = self.hydrated;
-        self.hydrated = true;
-        self.last_key = key;
-        Some(show_overlay)
     }
 }
 
@@ -318,8 +404,8 @@ fn push_display_prefs_to_mzdd(settings: &GuestSettings, mzd: &mut MzdGuestClient
     let _ = mzd.send_cmd(HalCommand::SetNightMode {
         mode: settings.night_mode_policy(),
     });
-    let _ = mzd.send_cmd(HalCommand::SetBrightnessStep {
-        step: settings.night_trim_step,
+    let _ = mzd.send_cmd(HalCommand::SetNightTrimStep {
+        step: settings.night_trim_step.clamp(-5, 5),
     });
     let _ = mzd.send_cmd(HalCommand::SetScreenOffTimeout {
         seconds: settings.screen_off_timeout_secs,
@@ -401,8 +487,8 @@ fn apply_canonical_setting_change(
 /// forgets, or starts pairing a new phone so no frozen frame lingers before `cprxd` emits `STOP`.
 #[allow(clippy::too_many_arguments)]
 fn teardown_local_carplay_video(
-    backend: &mut DisplayBackend,
-    video_ipc: Option<&VideoIpcServer>,
+    backend: &mut Option<DisplayBackend>,
+    video_ipc: Option<&VideoIpcClient>,
     shm_has_frame: &mut bool,
     last_proj_seq: &mut u32,
     last_carplay_edge_luma: &mut Option<u8>,
@@ -410,35 +496,15 @@ fn teardown_local_carplay_video(
     engine: &mut KodoEngine,
     elapsed_s: f64,
 ) {
-    backend.clear_carplay_video(video_ipc);
+    if let Some(b) = backend.as_mut() {
+        b.clear_carplay_video(video_ipc);
+    }
     *shm_has_frame = false;
     *last_proj_seq = 0;
     *last_carplay_edge_luma = None;
     if *last_cp_video_ready {
         *last_cp_video_ready = false;
         engine.handle_input(KodoInput::CarPlayVideoReady(false), elapsed_s);
-    }
-}
-
-fn gl_eq_to_mzd(p: GlEqParam) -> MzdEqParam {
-    match p {
-        GlEqParam::Bass => MzdEqParam::Bass,
-        GlEqParam::Treble => MzdEqParam::Treble,
-        GlEqParam::Fade => MzdEqParam::Fade,
-        GlEqParam::Balance => MzdEqParam::Balance,
-        GlEqParam::SpeedVolume => MzdEqParam::SpeedVolume,
-        GlEqParam::Centerpoint => MzdEqParam::Centerpoint,
-        GlEqParam::AudioPilot => MzdEqParam::Audiopilot,
-    }
-}
-
-fn hal_stream_to_mzd(s: GlAudioStream) -> MzdAudioStream {
-    match s {
-        GlAudioStream::Media => MzdAudioStream::Media,
-        GlAudioStream::Navigation => MzdAudioStream::Nav,
-        GlAudioStream::Voice => MzdAudioStream::Voice,
-        GlAudioStream::Telephony => MzdAudioStream::Call,
-        GlAudioStream::Chime => MzdAudioStream::Chime,
     }
 }
 
@@ -518,9 +584,6 @@ pub fn run_cmu_supervisor() {
     let waterfall = BootWaterfall::new(FlightEmitter::new("daemon"));
     waterfall.emit_stage(BootStage::GreenlightdReady, Some("exec_mzd_guest"));
 
-    let mut health_gate = DaemonHealthGate::default();
-    health_gate.clear_stale();
-
     // 1. Connect to Layer-1 `mzdd` (`/run/mzd/{state.shm,input.sock,hal.sock}`, <20 ms ready).
     let mut mzd = MzdGuestClient::new_default();
     let _ = mzd.connect_with_wait(Duration::from_millis(1_500));
@@ -545,18 +608,21 @@ pub fn run_cmu_supervisor() {
     let mut engine = KodoEngine::new_live();
     let mut subsys = GuestSubsystems::new(button_router_config_from_env(), try_load_oem_icons());
     hydrate_kodo_and_subsys_from_settings(storage.settings(), &mut engine, &mut subsys);
+    let mut vehicle_state = KodoVehicleState::default();
     let mut last_max_vol: u8 = init_snap.max_volume.max(1);
-    let mut vol_tracker = VolumeHydrationTracker::from_initial(&init_snap);
     if init_snap.seq != 0 {
         let mzd_stream =
             MzdAudioStream::try_from(init_snap.active_stream).unwrap_or(MzdAudioStream::Media);
+        let kodo_stream = mzd_stream_to_kodo(mzd_stream);
         let is_prompt = !matches!(mzd_stream, MzdAudioStream::Media);
         engine.handle_input(
-            KodoInput::AudioVolumeSync {
-                stream: mzd_stream_to_kodo(mzd_stream),
+            KodoInput::VolumeUiSync {
+                display_stream: kodo_stream,
+                latched_stream: kodo_stream,
                 level: mzd_vol_to_kodo(init_snap.volume, last_max_vol, is_prompt),
-                muted: (init_snap.flags & MzdFlags::MUTED) != 0,
+                music_muted: (init_snap.flags & MzdFlags::MUTED) != 0,
                 show_overlay: false,
+                is_user_mute: false,
             },
             0.0,
         );
@@ -569,8 +635,9 @@ pub fn run_cmu_supervisor() {
 
     // 3. Open Vivante GC2000 GLES2 (`$MZD_DRM_DEVICE`) or CPU DRM fallback and paint Frame 0.
     let hw_status = Arc::new(Mutex::new(HardwareStatus::default()));
-    let mut backend = DisplayBackend::open(&mut engine, init_rev, &mut health_gate);
-    let backend_tag = if backend.is_kodo_gles() {
+    let mut backend: Option<DisplayBackend> = Some(DisplayBackend::open(&mut engine, init_rev));
+    let backend_is_gles = backend.as_ref().is_some_and(DisplayBackend::is_kodo_gles);
+    let backend_tag = if backend_is_gles {
         "kodo_gles2"
     } else {
         "cpu_drm"
@@ -580,9 +647,15 @@ pub fn run_cmu_supervisor() {
     waterfall.emit_stage(BootStage::DrmReady, Some(&frame_detail));
     waterfall.emit_custom("kodo_first_frame", Some(&frame_detail));
 
-    // Signal Layer 1 (`CmdGuestReady`) + touch `/run/mzd/healthy` immediately after Frame 0!
-    mzd.signal_guest_ready(backend_tag);
-    let _ = health_gate.evaluate_and_publish(true);
+    // Signal Layer 1 (`CmdGuestReady { caps }`) immediately after Frame 0!
+    // Only declare `GUEST_CAP_REVERSE_RENDER` when we actually hold a KMS/DRM display node
+    // (`caps = 0` fail-safe otherwise so `mzdd` owns FMVSS 111 Reverse failover).
+    // Under Fork A, `mzdd` itself writes `/run/mzd/healthy` and sets `MzdFlags::GUEST_READY`.
+    let init_caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
+    let _ = mzd.signal_guest_ready(init_caps);
+    if init_rev && init_caps != 0 {
+        let _ = mzd.send_reverse_presented();
+    }
     let reveal_bl = mzd
         .read_state()
         .backlight_pct
@@ -598,22 +671,24 @@ pub fn run_cmu_supervisor() {
     // Push initial Guest display preferences to `mzdd` once connected.
     push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
 
-    // 4. Bind zero-copy DMABUF IPC servers (`video.sock`, `camera.sock`) for `mzd-vpu` & `mzd-cam`
-    //    (producers `connect()` with automatic re-registration on Guest start/restart).
-    let video_path = resolve_video_sock_path();
-    let cam_path = resolve_camera_sock_path();
-    let mut video_ipc = VideoIpcServer::bind(&video_path.to_string_lossy());
-    let mut camera_ipc = if backend.is_kodo_gles() {
-        VideoIpcServer::bind(&cam_path.to_string_lossy())
+    // 4. Connect strictly as non-blocking clients to L1-bound DMABUF sockets (`video.sock`,
+    //    `camera.sock`) and `cprxd`-bound `/run/cprxd/{control,hid}.sock`. Open `/run/mzd/camera.shm`
+    //    strictly read-only (Fork A/B: zero Guest writes into `/run/mzd/` or `/dev/shm/`).
+    let mut video_ipc = Some(VideoIpcClient::new(resolve_video_sock_path()));
+    let mut camera_ipc = if backend_is_gles {
+        Some(VideoIpcClient::new(resolve_camera_sock_path()))
     } else {
         None
     };
-    let proj_reader =
-        projection_shm::linux::ProjectionShmReader::open_or_create(PROJECTION_SHM_PATH).ok();
-    let cam_reader =
-        projection_shm::linux::ProjectionShmReader::open_or_create(CAMERA_SHM_PATH).ok();
+    let proj_reader = std::env::var_os("MZD_PROJECTION_SHM")
+        .filter(|v| !v.is_empty())
+        .and_then(|p| projection_shm::linux::ProjectionShmReader::open_readonly(p.as_ref()).ok());
+    let camera_shm_path = resolve_camera_shm_path();
+    let mut cam_reader =
+        projection_shm::linux::ProjectionShmReader::open_readonly(&camera_shm_path).ok();
+    let mut last_cam_shm_retry: Option<Instant> = None;
 
-    let mut continuity_bridge = ContinuityIpcBridge::bind_default();
+    let mut continuity_bridge = ContinuityIpcBridge::connect_default();
     let hid_sender = CarPlayHidSender::open();
     let mut carplay_hid = CarPlayHidState::default();
     let mut multitouch = MultiTouchRouter::new();
@@ -647,6 +722,8 @@ pub fn run_cmu_supervisor() {
     let mut cont_batch: Vec<ContinuityEvent> = Vec::with_capacity(16);
     let mut bt_devices: Vec<BluetoothDevice> = Vec::new();
     let mut pending_ssp_addr: Option<String> = None;
+    let mut last_bt_discoverable = false;
+    let mut drm_yield = DrmYieldTracker::default();
 
     let mut rev_hw = init_rev;
     let mut rev_override = false;
@@ -684,20 +761,42 @@ pub fn run_cmu_supervisor() {
         let now_ms = mono_now_ms();
         let elapsed_s = boot_t.elapsed().as_secs_f64();
 
-        // 5a. 150 ms-paced auto-reconnect for `mzdd`, plus non-blocking DMABUF producer accept.
+        // 5a. 150 ms-paced auto-reconnect for `mzdd` & L1-bound DMABUF producers.
         mzd.maybe_reconnect();
         mzd.tick_heartbeat();
         if let Some(ref mut vipc) = video_ipc {
-            vipc.accept_if_ready();
+            vipc.maybe_reconnect();
         }
         if let Some(ref mut cipc) = camera_ipc {
-            cipc.accept_if_ready();
+            cipc.maybe_reconnect();
         }
 
         // 5b. `< 50 ns` zero-syscall `state.shm` seqlock read (authoritative FMVSS 111 Reverse!).
         let snap: StateSnapshot = mzd.read_state();
         if snap.max_volume > 0 {
             last_max_vol = snap.max_volume;
+        }
+        // If we previously yielded DRM Master on `EvtYieldDrmMaster`, wait for `DrmYielded` Ack
+        // and Layer-1 failover completion, then explicitly send `CmdClaimDrmMaster` BEFORE
+        // reopening KMS (clears `guest_drm_yielded` in `mzdd` and arms the 500 ms EGL grace).
+        if backend.is_none()
+            && drm_yield.poll_ready_to_reclaim(&snap, now)
+            && (mzd.claim_drm_master(Duration::from_millis(250))
+                || !mzd.read_state().is_drm_failover())
+        {
+            let rev_after = mzd.read_state().is_reverse() || rev_override;
+            let reopened = DisplayBackend::open(&mut engine, rev_after);
+            if reopened.is_kodo_gles() && camera_ipc.is_none() {
+                camera_ipc = Some(VideoIpcClient::new(resolve_camera_sock_path()));
+            }
+            let caps = reopened.guest_ready_caps();
+            backend = Some(reopened);
+            drm_yield.mark_reclaimed();
+            let _ = mzd.send_cmd_ack(HalCommand::GuestReady { caps });
+            if rev_after && caps != 0 {
+                let _ = mzd.send_reverse_presented();
+            }
+            gl_log!("MZD_DRM_MASTER_RECLAIMED_AFTER_YIELD: caps=0x{caps:x}");
         }
         let eff_rev = snap.is_reverse() || rev_override;
         if eff_rev != rev_hw {
@@ -729,29 +828,8 @@ pub fn run_cmu_supervisor() {
             last_steer_x10 = snap.steering_deg_x10;
             engine.handle_input(KodoInput::SteeringAngleDeg(snap.steering_deg()), elapsed_s);
         }
-        if let Some(show_overlay) = vol_tracker.on_snapshot(&snap) {
-            let shm_muted = (snap.flags & MzdFlags::MUTED) != 0;
-            let mzd_stream =
-                MzdAudioStream::try_from(snap.active_stream).unwrap_or(MzdAudioStream::Media);
-            let kodo_stream = mzd_stream_to_kodo(mzd_stream);
-            let is_prompt = !matches!(mzd_stream, MzdAudioStream::Media);
-            let kodo_lvl = mzd_vol_to_kodo(snap.volume, last_max_vol, is_prompt);
-            engine.handle_input(
-                KodoInput::AudioVolumeSync {
-                    stream: kodo_stream,
-                    level: kodo_lvl,
-                    muted: shm_muted,
-                    show_overlay,
-                },
-                elapsed_s,
-            );
-            if matches!(mzd_stream, MzdAudioStream::Nav) {
-                let gain_db = mazda_nav_step_to_gain_db(snap.volume, last_max_vol);
-                subsys.push_continuity(ContinuityCommand::SetNavGain { gain_db });
-            }
-        }
 
-        // 5c. Drain binary `/run/mzd/hal.sock` events (low-rate metadata, BT, RDS, shutdown).
+        // 5c. Drain binary `/run/mzd/hal.sock` events (semantic VolumeUi, capabilities, BT, RDS, shutdown).
         mzd.drain_hal(&mut hal_batch);
         for frame in hal_batch.drain(..) {
             match frame {
@@ -768,15 +846,88 @@ pub fn run_cmu_supervisor() {
                         last_1hz_sec = u64::MAX;
                     }
                     last_max_vol = hello.max_volume.max(1);
-                    // Always re-signal CmdGuestReady on Hello (mzd_adapter resets `guest_ready_sent`
-                    // on reconnect, so an `mzdd` restart receives CmdGuestReady even after Frame 0).
-                    mzd.signal_guest_ready(backend_tag);
-                    push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
-                    if !health_gate.is_published() {
-                        let _ = health_gate.evaluate_and_publish(true);
+                    let next_veh = mzd_hello_to_kodo_vehicle_state(&hello, &vehicle_state);
+                    if next_veh != vehicle_state {
+                        vehicle_state = next_veh;
+                        engine.handle_input(
+                            KodoInput::VehicleCapabilitiesUpdated(vehicle_state),
+                            elapsed_s,
+                        );
                     }
+                    // Always re-signal CmdGuestReady on Hello (mzd_adapter resets `guest_ready_sent`
+                    // on reconnect, so an `mzdd` restart receives accurate DRM capability flags).
+                    let caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
+                    let _ = mzd.signal_guest_ready(caps);
+                    push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
                 }
                 HalFrame::Event(ev) => match ev {
+                    HalEvent::VolumeUi(ui) => {
+                        if ui.max_level > 0 {
+                            last_max_vol = ui.max_level;
+                        }
+                        engine.handle_input(mzd_volume_ui_to_kodo_input(ui), elapsed_s);
+                        if matches!(ui.display_stream, MzdAudioStream::Nav) {
+                            let gain_db = mazda_nav_step_to_gain_db(ui.level, ui.max_level);
+                            subsys.push_continuity(ContinuityCommand::SetNavGain { gain_db });
+                        }
+                    }
+                    HalEvent::Audio {
+                        bose_amp,
+                        max_volume,
+                        eq,
+                        ..
+                    } => {
+                        if max_volume > 0 {
+                            last_max_vol = max_volume;
+                        }
+                        let mut next_veh = vehicle_state;
+                        next_veh.bose_amp_present = bose_amp;
+                        for (param, val) in eq {
+                            next_veh.set_eq_value(mzd_eq_to_gl(param), val);
+                        }
+                        if next_veh != vehicle_state {
+                            vehicle_state = next_veh;
+                            engine.handle_input(
+                                KodoInput::VehicleCapabilitiesUpdated(vehicle_state),
+                                elapsed_s,
+                            );
+                        }
+                    }
+                    HalEvent::VehicleSetting { key_id, key, value } => {
+                        let resolved = if key_id != MzdVehicleSettingKey::Custom {
+                            key_id
+                        } else {
+                            MzdVehicleSettingKey::from_key_str(&key)
+                        };
+                        if let Some(gl_k) = mzd_vehicle_key_to_gl(resolved) {
+                            let mut next_veh = vehicle_state;
+                            let gl_v = mzd_setting_val_to_gl(value);
+                            next_veh.set_bcm_value(gl_k, &gl_v);
+                            if gl_k == GlVehicleSettingKey::HudBrightness
+                                && let VehicleSettingValue::Int(pct) = value
+                            {
+                                next_veh.hud_brightness_percent = pct.clamp(0, 100) as u8;
+                            }
+                            if next_veh != vehicle_state {
+                                vehicle_state = next_veh;
+                                engine.handle_input(
+                                    KodoInput::VehicleCapabilitiesUpdated(vehicle_state),
+                                    elapsed_s,
+                                );
+                            }
+                        }
+                    }
+                    HalEvent::YieldDrmMaster {
+                        reason,
+                        deadline_ms,
+                    } => {
+                        gl_warn!(
+                            "MZD_YIELD_DRM_MASTER: reason={reason:?} deadline_ms={deadline_ms} -> dropping DRM master"
+                        );
+                        backend = None;
+                        let yield_cmd_id = mzd.send_cmd_ack(HalCommand::DrmYielded);
+                        drm_yield.begin_yield(reason, yield_cmd_id, now);
+                    }
                     HalEvent::ShutdownRequested {
                         reason,
                         deadline_ms,
@@ -831,6 +982,10 @@ pub fn run_cmu_supervisor() {
                         fault,
                         ..
                     } => {
+                        if last_bt_discoverable && !discoverable {
+                            subsys.on_set_pairing_mode(false);
+                        }
+                        last_bt_discoverable = discoverable;
                         bt_devices = devices;
                         apply_bt_event_to_kodo(
                             &mut engine,
@@ -872,13 +1027,31 @@ pub fn run_cmu_supervisor() {
                     }
                     _ => {}
                 },
-                HalFrame::Ack { .. } | HalFrame::Command { .. } => {}
+                HalFrame::Ack { id, .. } => {
+                    drm_yield.on_hal_ack(id, &snap, now);
+                }
+                HalFrame::Command { .. } => {}
             }
         }
 
-        // 5d. Poll CarPlay Continuity Unix/UDP IPC (`cprxd`).
+        // 5d. Poll CarPlay Continuity Unix client IPC (`cprxd` `/run/cprxd/control.sock`).
         cont_batch.clear();
-        let _ = continuity_bridge.poll_events(&mut cont_batch, 32);
+        let cont_poll = continuity_bridge.poll_events(&mut cont_batch, 32);
+        if cont_poll.unix_disconnected {
+            if last_carplay_live {
+                teardown_local_carplay_video(
+                    &mut backend,
+                    video_ipc.as_ref(),
+                    &mut shm_has_frame,
+                    &mut last_proj_seq,
+                    &mut last_carplay_edge_luma,
+                    &mut last_cp_video_ready,
+                    &mut engine,
+                    elapsed_s,
+                );
+            }
+            subsys.on_continuity_disconnected(now_ms, &mut engine, elapsed_s);
+        }
         for cev in cont_batch.drain(..) {
             subsys.on_continuity_event(cev, now_ms, &mut engine, elapsed_s);
         }
@@ -889,7 +1062,7 @@ pub fn run_cmu_supervisor() {
             while let Some(vev) = vipc.try_recv() {
                 match vev {
                     VideoEvent::Registered { info, fds } => {
-                        if let DisplayBackend::KodoGles(ref mut host) = backend {
+                        if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             host.register_dmabufs(info, fds, Some(vipc));
                         } else {
                             for fd in fds {
@@ -904,14 +1077,14 @@ pub fn run_cmu_supervisor() {
                         if let Some(y) = right_edge_luma {
                             last_carplay_edge_luma = Some(y);
                         }
-                        if let DisplayBackend::KodoGles(ref mut host) = backend {
+                        if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             host.enqueue_dmabuf_present(buf_idx, Some(vipc));
                         } else {
                             vipc.send_release(buf_idx);
                         }
                     }
                     VideoEvent::Stopped => {
-                        if let DisplayBackend::KodoGles(ref mut host) = backend {
+                        if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             let day_w = if last_night { 0.0 } else { 1.0 };
                             let _ = host.clear_dmabufs_preserving_blur(Some(vipc), day_w);
                         }
@@ -923,7 +1096,7 @@ pub fn run_cmu_supervisor() {
             while let Some(cev) = cipc.try_recv_v2() {
                 match cev {
                     VideoIpcEvent::Registered { info, fds } => {
-                        if let DisplayBackend::KodoGles(ref mut host) = backend {
+                        if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             host.register_camera_dmabufs(info, fds, Some(cipc));
                         } else {
                             for fd in fds {
@@ -939,7 +1112,7 @@ pub fn run_cmu_supervisor() {
                         if let Some(st) = camera_signal_state {
                             last_cam_ipc_sig = Some(st);
                         }
-                        if let DisplayBackend::KodoGles(ref mut host) = backend {
+                        if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             host.enqueue_camera_dmabuf_present(buf_idx, Some(cipc));
                         } else {
                             cipc.send_release(buf_idx);
@@ -947,7 +1120,7 @@ pub fn run_cmu_supervisor() {
                     }
                     VideoIpcEvent::Stopped => {
                         last_cam_ipc_sig = None;
-                        if let DisplayBackend::KodoGles(ref mut host) = backend {
+                        if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             let _ = host.clear_camera_dmabufs(Some(cipc));
                         }
                     }
@@ -955,10 +1128,12 @@ pub fn run_cmu_supervisor() {
             }
         }
 
-        if let DisplayBackend::KodoGles(ref mut host) = backend {
+        if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
             bound_dmabuf_idx = host.bind_pending_dmabuf(video_ipc.as_ref());
         }
-        let dmabuf_live = backend.dmabuf_stream_live();
+        let dmabuf_live = backend
+            .as_ref()
+            .is_some_and(DisplayBackend::dmabuf_stream_live);
 
         // Optional SHM CarPlay fallback when DMABUF stream is inactive.
         let proj_hdr = proj_reader.as_ref().map(|r| r.header());
@@ -979,7 +1154,7 @@ pub fn run_cmu_supervisor() {
                 shm_has_frame = true;
                 proj_frame_updated = true;
                 last_carplay_edge_luma = sample_bgra_right_edge_luma(&proj_buf, SCREEN_W, SCREEN_H);
-                if let DisplayBackend::KodoGles(ref mut host) = backend {
+                if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                     host.upload_projection_bgra(&proj_buf);
                 }
             }
@@ -997,14 +1172,23 @@ pub fn run_cmu_supervisor() {
             last_carplay_live = carplay_live;
             if !carplay_live {
                 last_carplay_edge_luma = None;
-                backend.reset_carplay_to_black();
+                if let Some(b) = backend.as_mut() {
+                    b.reset_carplay_to_black();
+                }
             }
             gl_log!("CARPLAY_SESSION: live={carplay_live} dmabuf={dmabuf_live}");
         }
 
-        // Camera DMABUF binding & signal state
+        // Camera DMABUF binding, lazy read-only `/run/mzd/camera.shm` open & signal state.
         let cam_visible_pre = rev_hw || engine.frame().screen == Screen::Reverse;
-        if cam_visible_pre && let DisplayBackend::KodoGles(ref mut host) = backend {
+        if cam_reader.is_none()
+            && last_cam_shm_retry.is_none_or(|t| t.elapsed() >= CAM_SHM_RETRY_INTERVAL)
+        {
+            last_cam_shm_retry = Some(Instant::now());
+            cam_reader =
+                projection_shm::linux::ProjectionShmReader::open_readonly(&camera_shm_path).ok();
+        }
+        if cam_visible_pre && let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
             let _ = host.bind_pending_camera_dmabuf(camera_ipc.as_ref());
             if host.camera_dmabuf_permanently_failed() && camera_ipc.is_some() {
                 let _ = host.clear_camera_dmabufs(camera_ipc.as_ref());
@@ -1012,7 +1196,9 @@ pub fn run_cmu_supervisor() {
                 last_cam_ipc_sig = None;
             }
         }
-        let cam_dmabuf_live = backend.camera_dmabuf_stream_live();
+        let cam_dmabuf_live = backend
+            .as_ref()
+            .is_some_and(DisplayBackend::camera_dmabuf_stream_live);
         let cam_hdr = cam_reader.as_ref().map(|r| r.header());
         let cam_locked = match last_cam_ipc_sig
             .or_else(|| (snap.camera_sig_state > 0).then_some(snap.camera_sig_state))
@@ -1070,7 +1256,9 @@ pub fn run_cmu_supervisor() {
         // 5g. Drain 16-byte binary `/run/mzd/input.sock` events (zero JSON, zero allocs!).
         mzd.drain_input(&mut input_batch);
         for inp in input_batch.drain(..) {
-            if (inp.flags & (INPUT_FLAG_WAKE_CONSUMED | INPUT_FLAG_STEALTH_DARK)) != 0 {
+            // Honor INPUT_FLAG_L1_CONSUMED: never re-send AdjustVolume/SetMute for L1-consumed
+            // volume knob / SWC volume / SWC mute inputs; react strictly to `EvtVolumeUi`.
+            if should_skip_l1_input(inp.flags) {
                 continue;
             }
             match InputKind::try_from(inp.kind) {
@@ -1346,8 +1534,10 @@ pub fn run_cmu_supervisor() {
                             &mut engine,
                             elapsed_s,
                         );
+                        subsys.on_set_pairing_mode(true);
                         let _ = mzd.send_cmd(HalCommand::BtStartPairing);
                     } else {
+                        subsys.on_set_pairing_mode(false);
                         let _ = mzd.send_cmd(HalCommand::BtCancelPairing);
                     }
                 }
@@ -1364,14 +1554,7 @@ pub fn run_cmu_supervisor() {
                             elapsed_s,
                         );
                     }
-                    subsys.on_disconnect_carplay_session(
-                        None,
-                        true,
-                        carplay_live,
-                        now_ms,
-                        &mut engine,
-                        elapsed_s,
-                    );
+                    subsys.on_clear_carplay_pairings(carplay_live, now_ms, &mut engine, elapsed_s);
                     let _ = mzd.send_cmd(HalCommand::BtClearAll);
                 }
                 UiEvent::MapZoom(z) => engine.handle_input(KodoInput::MapSetZoom(z), elapsed_s),
@@ -1494,8 +1677,9 @@ pub fn run_cmu_supervisor() {
                     // day/night transitions (headlights or `Night -> Auto` during daytime).
                 }
                 KodoAction::SetNightTrim(step) => {
-                    storage.settings_mut().night_trim_step = step;
-                    let _ = mzd.send_cmd(HalCommand::SetBrightnessStep { step });
+                    let clamped = step.clamp(-5, 5);
+                    storage.settings_mut().night_trim_step = clamped;
+                    let _ = mzd.send_cmd(HalCommand::SetNightTrimStep { step: clamped });
                 }
                 KodoAction::SettingChanged {
                     cat_idx,
@@ -1537,9 +1721,11 @@ pub fn run_cmu_supervisor() {
                         &mut engine,
                         elapsed_s,
                     );
+                    subsys.on_set_pairing_mode(true);
                     let _ = mzd.send_cmd(HalCommand::BtStartPairing);
                 }
                 KodoAction::CancelBtPairing { .. } => {
+                    subsys.on_set_pairing_mode(false);
                     let _ = mzd.send_cmd(HalCommand::BtCancelPairing);
                 }
                 KodoAction::ConnectPairedDevice(idx) => {
@@ -1576,6 +1762,7 @@ pub fn run_cmu_supervisor() {
                     }
                 }
                 KodoAction::CancelBtConnect => {
+                    subsys.on_set_pairing_mode(false);
                     let _ = mzd.send_cmd(HalCommand::BtCancelPairing);
                 }
                 KodoAction::ForgetPairedDevice { index, name } => {
@@ -1593,9 +1780,9 @@ pub fn run_cmu_supervisor() {
                                 elapsed_s,
                             );
                         }
-                        subsys.on_disconnect_carplay_session(
+                        subsys.on_forget_carplay_device(
                             Some(addr.clone()),
-                            true,
+                            None,
                             carplay_live,
                             now_ms,
                             &mut engine,
@@ -1633,14 +1820,7 @@ pub fn run_cmu_supervisor() {
                             elapsed_s,
                         );
                     }
-                    subsys.on_disconnect_carplay_session(
-                        None,
-                        true,
-                        carplay_live,
-                        now_ms,
-                        &mut engine,
-                        elapsed_s,
-                    );
+                    subsys.on_clear_carplay_pairings(carplay_live, now_ms, &mut engine, elapsed_s);
                     let _ = mzd.send_cmd(HalCommand::BtClearAll);
                 }
                 KodoAction::SetAudioEq { param, value } => {
@@ -1654,8 +1834,10 @@ pub fn run_cmu_supervisor() {
                         KodoSettingValue::Bool(b) => VehicleSettingValue::Bool(b),
                         KodoSettingValue::Int(i) => VehicleSettingValue::Int(i),
                     };
+                    let key_id = gl_vehicle_key_to_mzd(key);
                     let _ = mzd.send_cmd(HalCommand::SetVehicleSetting {
-                        key: format!("{key:?}"),
+                        key_id,
+                        key: key_id.as_str().to_string(),
                         value: v,
                     });
                 }
@@ -1685,7 +1867,9 @@ pub fn run_cmu_supervisor() {
         }
 
         while let Some(cmd) = subsys.outbox_continuity.pop_front() {
-            let _ = continuity_bridge.send_command(now_ms, cmd);
+            if continuity_bridge.send_command(now_ms, cmd) {
+                subsys.on_continuity_disconnected(now_ms, &mut engine, elapsed_s);
+            }
         }
         for acmd in audio_player.drain_hal_commands() {
             match acmd {
@@ -1712,16 +1896,10 @@ pub fn run_cmu_supervisor() {
         //     Offline Maps viewport, and present at locked 60 Hz VSYNC.
         let screen_now = engine.frame().screen;
         let cam_visible = rev_hw || screen_now == Screen::Reverse;
-        if let Some(r) = cam_reader.as_ref() {
-            r.set_demand(cam_visible);
-        }
-        if let Some(r) = proj_reader.as_ref() {
-            r.set_direct_fb(false);
-        }
         let keep_cam_for_exit_blur =
             !cam_visible && engine.frame().reverse_exit_phase == ReverseExitPhase::Blurring;
         if !cam_visible && !keep_cam_for_exit_blur {
-            if let DisplayBackend::KodoGles(ref mut host) = backend {
+            if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                 host.release_active_camera_dmabufs(camera_ipc.as_ref());
             }
             last_cam_ipc_sig = None;
@@ -1731,7 +1909,7 @@ pub fn run_cmu_supervisor() {
                 cam_has_frame = false;
                 last_reverse_edge_luma = None;
             } else if cam_visible && !cam_locked {
-                if let DisplayBackend::KodoGles(ref mut host) = backend {
+                if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                     host.release_active_camera_dmabufs(camera_ipc.as_ref());
                 }
                 cam_has_frame = false;
@@ -1741,7 +1919,7 @@ pub fn run_cmu_supervisor() {
             }
         } else if !cam_locked {
             if cam_has_frame && !keep_cam_for_exit_blur {
-                if let DisplayBackend::KodoGles(ref mut host) = backend {
+                if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                     host.clear_camera_to_black();
                 }
                 cam_has_frame = false;
@@ -1753,18 +1931,21 @@ pub fn run_cmu_supervisor() {
             && let Some(hdr) = cam_hdr
             && hdr.frame_seq != last_cam_seq
         {
-            if hdr.reserved[0] == 1 {
+            if hdr.pixel_format() == Some(ShmPixelFormat::PingPongRgb565) {
                 let uploaded = match backend {
-                    DisplayBackend::KodoGles(ref mut host) => {
+                    Some(DisplayBackend::KodoGles(ref mut host)) => {
                         r.with_rgb565_slot_if_active(|w, h, bytes| {
                             last_reverse_edge_luma = sample_rgb565_right_edge_luma(w, h, bytes);
                             host.upload_camera_rgb565(w, h, bytes);
                         })
                     }
-                    DisplayBackend::CpuDrm(_) => r.with_rgb565_slot_if_active(|w, h, bytes| {
-                        last_reverse_edge_luma = sample_rgb565_right_edge_luma(w, h, bytes);
-                        rgb565_to_bgra8888_nearest(w, h, bytes, &mut cam_buf);
-                    }),
+                    Some(DisplayBackend::CpuDrm(_)) => {
+                        r.with_rgb565_slot_if_active(|w, h, bytes| {
+                            last_reverse_edge_luma = sample_rgb565_right_edge_luma(w, h, bytes);
+                            rgb565_to_bgra8888_nearest(w, h, bytes, &mut cam_buf);
+                        })
+                    }
+                    None => None,
                 };
                 if let Some(seq) = uploaded {
                     last_cam_seq = seq;
@@ -1773,7 +1954,7 @@ pub fn run_cmu_supervisor() {
             } else if let Some(seq) = r.copy_frame_if_active(&mut cam_buf) {
                 last_cam_seq = seq;
                 last_reverse_edge_luma = sample_bgra_right_edge_luma(&cam_buf, SCREEN_W, SCREEN_H);
-                if let DisplayBackend::KodoGles(ref mut host) = backend {
+                if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                     host.upload_camera_bgra(&cam_buf);
                 }
                 cam_has_frame = true;
@@ -1845,7 +2026,7 @@ pub fn run_cmu_supervisor() {
                 let _ = mzd.send_cmd(HalCommand::SyncGuestStorage);
             }
             if let Ok(mut st) = hw_status.try_lock() {
-                st.vpu_coda_ok = video_ipc.as_ref().is_some_and(VideoIpcServer::is_connected);
+                st.vpu_coda_ok = video_ipc.as_ref().is_some_and(VideoIpcClient::is_connected);
                 if mzd.is_connected() {
                     st.vip_acks = st.vip_acks.saturating_add(1);
                 }
@@ -1857,7 +2038,7 @@ pub fn run_cmu_supervisor() {
         let map_frame = map_rt.prepare_viewport_frame(&engine);
 
         match &mut backend {
-            DisplayBackend::KodoGles(host) => {
+            Some(DisplayBackend::KodoGles(host)) => {
                 let flip_t0 = Instant::now();
                 match host.render_and_swap_with_camera(
                     &engine,
@@ -1867,6 +2048,9 @@ pub fn run_cmu_supervisor() {
                     map_frame,
                 ) {
                     Ok(telem) => {
+                        if rev_hw {
+                            let _ = mzd.send_reverse_presented();
+                        }
                         fps_tracker.record_frame(telem.gpu_wait_us, telem.missed_vsync);
                         if let Some(buf_idx) = bound_dmabuf_idx {
                             dmabuf_frames_presented += 1;
@@ -1896,8 +2080,8 @@ pub fn run_cmu_supervisor() {
                     }
                 }
             }
-            DisplayBackend::CpuDrm(cpu) => {
-                if cpu.present_frame(CpuPresentArgs {
+            Some(DisplayBackend::CpuDrm(cpu)) => {
+                let presented = cpu.present_frame(CpuPresentArgs {
                     engine: &engine,
                     rev_hw,
                     now_live_cp: in_live_carplay,
@@ -1907,18 +2091,29 @@ pub fn run_cmu_supervisor() {
                     cam_live: cam_locked,
                     cam_buf: &cam_buf,
                     frame_start: now,
-                }) {
+                });
+                if rev_hw && cpu.has_drm() {
+                    // CpuDrmDisplay holds the active Reverse scanout buffer (Black during ADV7182
+                    // warmup or live Camera) across steady-state frames even when `present_frame()`
+                    // skips redundant full-frame repaints; keep `mzdd`'s 250 ms Reverse watchdog fed!
+                    let _ = mzd.send_reverse_presented();
+                }
+                if presented {
                     fps_tracker.record_frame(0, false);
                     if proj_frame_updated && !rev_hw && in_live_carplay {
                         waterfall.emit_stage(BootStage::FirstIdrOnGlass, Some("cpu_shm"));
                     }
                 }
             }
+            None => {
+                // DRM master cooperatively yielded to `mzdd`; poll gently until failover clears.
+                thread::sleep(Duration::from_millis(16));
+            }
         }
 
         if let Some(rep) = fps_tracker.evaluate(mono_now_ms()) {
-            match &mut backend {
-                DisplayBackend::KodoGles(_) => {
+            match &backend {
+                Some(DisplayBackend::KodoGles(_)) => {
                     gl_log!(
                         "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true gpu_avg_us={} missed_vsync={}{})",
                         rep.fps,
@@ -1931,7 +2126,7 @@ pub fn run_cmu_supervisor() {
                         if rep.anomaly { " anomaly=1" } else { "" }
                     );
                 }
-                DisplayBackend::CpuDrm(_) => {
+                Some(DisplayBackend::CpuDrm(_)) => {
                     gl_log!(
                         "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf=false overlay_frames=0 kodo_gles2=false)",
                         rep.fps,
@@ -1939,6 +2134,7 @@ pub fn run_cmu_supervisor() {
                         carplay_live
                     );
                 }
+                None => {}
             }
         }
     }
@@ -1960,7 +2156,7 @@ mod tests {
     }
 
     #[test]
-    fn p1_1_volume_set_only_mutes_music_and_boot_muted_never_flashes_hud() {
+    fn p1_1_volume_set_only_mutes_music_and_l1_consumed_inputs_are_skipped() {
         // (a) Adjusting Nav/Phone prompt volume must NOT emit HalCommand::SetMute!
         let (v_nav, m_nav) = volume_action_to_hal_cmds(KodoAudioStream::Nav, 50, false, 63);
         assert!(matches!(
@@ -1985,56 +2181,11 @@ mod tests {
         let (_, m_music) = volume_action_to_hal_cmds(KodoAudioStream::Music, 40, true, 63);
         assert_eq!(m_music, Some(HalCommand::SetMute { muted: true }));
 
-        // (b) Booted muted: Frame 1 MUST NOT flash Volume HUD (`g1_zero_boot_vol_hud`).
-        let init_muted = StateSnapshot {
-            seq: 1,
-            volume: 18,
-            flags: MzdFlags::MUTED,
-            ..Default::default()
-        };
-        let mut tracker = VolumeHydrationTracker::from_initial(&init_muted);
-        assert_eq!(tracker.on_snapshot(&init_muted), None);
-
-        // Unmuting after boot MUST show Volume HUD.
-        let unmuted = StateSnapshot {
-            flags: 0,
-            ..init_muted
-        };
-        assert_eq!(tracker.on_snapshot(&unmuted), Some(true));
-
-        // Booted at volume 0 (unmuted, hydrated): stepping 0 -> 1 MUST show Volume HUD!
-        let init_zero = StateSnapshot {
-            seq: 1,
-            volume: 0,
-            ..Default::default()
-        };
-        let mut z_tracker = VolumeHydrationTracker::from_initial(&init_zero);
-        assert_eq!(z_tracker.on_snapshot(&init_zero), None);
-        let step_one = StateSnapshot {
-            volume: 1,
-            ..init_zero
-        };
-        assert_eq!(
-            z_tracker.on_snapshot(&step_one),
-            Some(true),
-            "0 -> 1 volume turn must show Volume HUD"
-        );
-
-        // Unhydrated boot (`seq == 0` before mzdd connects): first real SHM update hydrates silently
-        // without flashing HUD; subsequent user turn shows HUD!
-        let cold = StateSnapshot::default();
-        let mut cold_tracker = VolumeHydrationTracker::from_initial(&cold);
-        let first_real = StateSnapshot {
-            seq: 2,
-            volume: 24,
-            ..Default::default()
-        };
-        assert_eq!(cold_tracker.on_snapshot(&first_real), Some(false));
-        let next_turn = StateSnapshot {
-            volume: 25,
-            ..first_real
-        };
-        assert_eq!(cold_tracker.on_snapshot(&next_turn), Some(true));
+        // (b) L1-consumed volume/mute inputs MUST be skipped so Guest never double-sends SetMute!
+        assert!(should_skip_l1_input(INPUT_FLAG_L1_CONSUMED));
+        assert!(should_skip_l1_input(INPUT_FLAG_WAKE_CONSUMED));
+        assert!(should_skip_l1_input(INPUT_FLAG_STEALTH_DARK));
+        assert!(!should_skip_l1_input(0));
     }
 
     #[test]
@@ -2158,5 +2309,174 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(storage.dir());
+    }
+
+    #[test]
+    fn p1_1_yield_drm_master_waits_for_ack_and_failover_then_claims_drm_master() {
+        use mzd_protocol::{
+            AckStatus, HAL_SOCK_FILE, HalAck, HalServer, STATE_SHM_FILE, StateShmWriter,
+        };
+
+        let t0 = Instant::now();
+        let mut tracker = DrmYieldTracker::default();
+        let snap_rev_no_fo = StateSnapshot {
+            flags: MzdFlags::REVERSE_ACTIVE,
+            ..Default::default()
+        };
+        let snap_rev_fo = StateSnapshot {
+            flags: MzdFlags::REVERSE_ACTIVE | MzdFlags::DRM_FAILOVER,
+            ..Default::default()
+        };
+        let snap_clear = StateSnapshot::default();
+
+        // 1. Right after EvtYieldDrmMaster(Reverse) + sending CmdDrmYielded(id=7), state.shm still
+        //    has DRM_FAILOVER == 0 for 16 ms: tracker MUST NOT reclaim prematurely!
+        tracker.begin_yield(DrmYieldReason::Reverse, Some(7), t0);
+        assert!(
+            !tracker.poll_ready_to_reclaim(&snap_rev_no_fo, t0 + Duration::from_millis(16)),
+            "must wait for DrmYielded Ack / DRM_FAILOVER transition instead of racing at +16 ms"
+        );
+        assert!(
+            !tracker.poll_ready_to_reclaim(&snap_clear, t0 + Duration::from_millis(16)),
+            "must wait for DrmYielded Ack even if Reverse dropped before Ack arrived"
+        );
+
+        // 2. mzdd Acks CmdDrmYielded(7) and enters DRM_FAILOVER = 1: must stay yielded!
+        tracker.on_hal_ack(7, &snap_rev_fo, t0 + Duration::from_millis(20));
+        assert!(!tracker.poll_ready_to_reclaim(&snap_rev_fo, t0 + Duration::from_millis(100)));
+        assert!(!tracker.poll_ready_to_reclaim(&snap_rev_no_fo, t0 + Duration::from_millis(120)));
+
+        // 3. Reverse clears & DRM_FAILOVER returns to 0 -> ready to reclaim!
+        assert!(tracker.poll_ready_to_reclaim(&snap_clear, t0 + Duration::from_millis(150)));
+        tracker.mark_reclaimed();
+        assert!(!tracker.poll_ready_to_reclaim(&snap_clear, t0 + Duration::from_millis(160)));
+
+        // 4. Recovery yield waits settle grace even if DRM_FAILOVER == 0 right when Ack arrives,
+        //    then latches saw_failover once DRM_FAILOVER flips to 1 and reclaims when 0 again.
+        tracker.begin_yield(DrmYieldReason::Recovery, Some(9), t0);
+        tracker.on_hal_ack(9, &snap_clear, t0 + Duration::from_millis(10));
+        assert!(!tracker.poll_ready_to_reclaim(&snap_clear, t0 + Duration::from_millis(50)));
+        assert!(!tracker.poll_ready_to_reclaim(&snap_rev_fo, t0 + Duration::from_millis(80)));
+        assert!(tracker.poll_ready_to_reclaim(&snap_clear, t0 + Duration::from_millis(120)));
+
+        // 5. End-to-end HalServer wire sequence: DrmYielded -> ClaimDrmMaster -> GuestReady
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = PathBuf::from(format!("/tmp/gl-yield-seq-{}-{ns}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shm_w = StateShmWriter::create(&dir.join(STATE_SHM_FILE), &snap_rev_no_fo).unwrap();
+        let hal_srv = HalServer::bind(&dir.join(HAL_SOCK_FILE)).unwrap();
+
+        let srv = thread::spawn(move || {
+            let mut order = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut conn = None;
+            while Instant::now() < deadline && order.len() < 3 {
+                if conn.is_none()
+                    && let Ok(Some(c)) = hal_srv.accept_nonblocking()
+                {
+                    conn = Some(c);
+                }
+                if let Some(ref mut c) = conn
+                    && let Ok(Some(HalFrame::Command { id, cmd, .. })) = c.try_recv()
+                {
+                    match cmd {
+                        HalCommand::DrmYielded => {
+                            order.push("drm_yielded");
+                            shm_w.publish(&snap_rev_fo);
+                            let _ = c.send_ack(
+                                id,
+                                HalAck {
+                                    status: AckStatus::Ok,
+                                    detail: "yielded".into(),
+                                    persisted: false,
+                                },
+                            );
+                        }
+                        HalCommand::ClaimDrmMaster => {
+                            order.push("claim_drm_master");
+                            shm_w.publish(&snap_clear);
+                            let _ = c.send_ack(
+                                id,
+                                HalAck {
+                                    status: AckStatus::Ok,
+                                    detail: "claimed".into(),
+                                    persisted: false,
+                                },
+                            );
+                        }
+                        HalCommand::GuestReady { caps } => {
+                            assert_eq!(caps, GUEST_CAP_REVERSE_RENDER);
+                            order.push("guest_ready");
+                            let _ = c.send_ack(
+                                id,
+                                HalAck {
+                                    status: AckStatus::Ok,
+                                    detail: "ready".into(),
+                                    persisted: false,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            order
+        });
+
+        let mut client = MzdGuestClient::new(&dir);
+        assert!(client.connect_with_wait(Duration::from_secs(1)));
+        let yid = client.send_cmd_ack(HalCommand::DrmYielded).unwrap();
+        let mut ytrack = DrmYieldTracker::default();
+        ytrack.begin_yield(DrmYieldReason::Reverse, Some(yid), Instant::now());
+
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            client.drain_hal(&mut frames);
+            let s = client.read_state();
+            for f in frames.drain(..) {
+                if let HalFrame::Ack { id, .. } = f {
+                    ytrack.on_hal_ack(id, &s, Instant::now());
+                }
+            }
+            if matches!(
+                ytrack,
+                DrmYieldTracker::YieldedToLayer1 {
+                    saw_failover: true,
+                    ..
+                }
+            ) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!ytrack.poll_ready_to_reclaim(&client.read_state(), Instant::now()));
+        assert!(ytrack.poll_ready_to_reclaim(&snap_clear, Instant::now()));
+        assert!(client.claim_drm_master(Duration::from_millis(500)));
+        assert!(!client.read_state().is_drm_failover());
+        assert!(
+            client
+                .send_cmd_ack(HalCommand::GuestReady {
+                    caps: guest_ready_caps_for_drm(true),
+                })
+                .is_some()
+        );
+
+        let order = srv.join().unwrap();
+        assert_eq!(
+            order,
+            vec!["drm_yielded", "claim_drm_master", "guest_ready"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_3_guest_ready_caps_fails_safe_without_drm() {
+        assert_eq!(guest_ready_caps_for_drm(true), GUEST_CAP_REVERSE_RENDER);
+        assert_eq!(guest_ready_caps_for_drm(false), 0);
     }
 }

@@ -4428,3 +4428,60 @@ fn cold_boot_reveal_anchors_first_post_frame1_steps_to_one_vsync() {
         "after the 2 anchored startup steps, normal dt clamping resumes"
     );
 }
+
+#[test]
+fn fork_c_volume_ui_sync_preserves_nav_latch_on_music_mute_and_suppresses_boot_flash() {
+    let mut eng = KodoEngine::new_live();
+
+    // 1. Silent boot-muted sync (show_overlay = false): zero HUD flash, music_muted = true.
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 16,
+            music_muted: true,
+            show_overlay: false,
+            is_user_mute: false,
+        },
+        0.1,
+    );
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Hidden);
+    assert!(eng.frame().music_muted);
+
+    // 2. Driver turns volume knob during spoken Nav prompt -> Nav HUD opens, music stays muted!
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Nav,
+            latched_stream: AudioStream::Nav,
+            level: 24,
+            music_muted: true,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        1.0,
+    );
+    assert_ne!(eng.frame().vol_phase, VolHudPhase::Hidden);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
+    assert_eq!(eng.latched_vol_stream(), Some(AudioStream::Nav));
+    assert_eq!(eng.frame().vol_level, 24);
+    assert!(!eng.frame().vol_muted);
+    assert!(eng.frame().music_muted);
+
+    // 3. While Nav HUD is open, driver toggles SwcMute (display=Music, latched=Nav, is_user_mute=true):
+    //    Slider MUST stay locked on Nav while `music_muted` flips cleanly to false!
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Nav,
+            level: 16,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: true,
+        },
+        1.5,
+    );
+    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
+    assert_eq!(eng.latched_vol_stream(), Some(AudioStream::Nav));
+    assert_eq!(eng.frame().vol_level, 24);
+    assert!(!eng.frame().music_muted);
+}
