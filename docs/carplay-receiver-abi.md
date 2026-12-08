@@ -2,10 +2,10 @@
 
 This document specifies the complete binary, environment, IPC, video, HID, and safety contract between **Greenlight OS** (`greenlightd` + `greenlight-vpu` + `board/mazda-gen1/init/init`) and any out-of-repo CarPlay receiver executable staged at `/usr/bin/greenlight-carplay-rx`.
 
-It serves two purposes for **Issue #31 (Track 4)**:
+It serves two purposes:
 
-1. **Drop-in Receiver Specification:** Any clean-room or appropriately licensed CarPlay receiver that implements this ABI works identically with `greenlightd`, `greenlight-kodo`, `greenlight-vpu`, and the Mazda Gen-1 offline SD boot flow without modifying Greenlight OS.
-2. **Public Binary Release Gate:** Defines the licensing separation boundary and automated CI conformance checks required before publishing prebuilt public binary SD images with CarPlay enabled.
+1. **Drop-in Receiver Specification:** Any clean-room or appropriately licensed CarPlay receiver that implements this ABI — including our standalone clean-room **GPL-3.0-or-later** Rust receiver at **[`aeharding/cprxd`](https://github.com/aeharding/cprxd)** — works identically with `greenlightd`, `greenlight-kodo`, `greenlight-vpu`, and both Live-USB and `mzd-boot` deployments without modifying Greenlight OS.
+2. **Public Binary Release Gate:** Defines the licensing separation boundary and automated CI conformance checks required before publishing prebuilt binary images with CarPlay enabled.
 
 ---
 
@@ -19,11 +19,11 @@ Greenlight OS is licensed under **`GPL-3.0-or-later`** and maintains a strict cl
   ./scripts/build-cmu-image.sh --carplay-rx-bin /path/to/greenlight-carplay-rx
   ```
   (Alternatively via `GREENLIGHT_CARPLAY_RX_BIN=/path/to/bin` or `$GREENLIGHT_BLOBS_DIR/greenlight-carplay-rx`.)
-  The build script stages the executable at `/usr/bin/greenlight-carplay-rx` (`0755`) inside the rootfs/overlay. When omitted, Greenlight OS boots normally with native FM/USB media, Kodo Obsidian UI, FMVSS 111 Reverse camera, offline maps, and opt-in Wireless Android Auto.
-- **Public Binary Release Checklist (required before shipping public prebuilt CarPlay SD images):**
-  1. Receiver binary is either clean-room open-source under a GPL-3.0-compatible license or distributed separately under explicit upstream license authorization (never vendored into this repository).
+  The build script stages the executable at `/usr/bin/greenlight-carplay-rx` (`0755`) inside the rootfs/overlay. When omitted, Greenlight OS boots normally with native FM/USB media, Kodo Obsidian UI, FMVSS 111 Reverse camera, and offline maps.
+- **Public Binary Release Checklist (required before shipping prebuilt CarPlay images):**
+  1. Receiver binary is clean-room open-source under a GPL-3.0-compatible license (e.g., [`aeharding/cprxd`](https://github.com/aeharding/cprxd), `GPL-3.0-or-later`) or distributed separately under explicit upstream license authorization (never vendored into this repository).
   2. Receiver passes **100%** of the conformance invariants in §6 (`cargo test -p greenlight-carplay --test receiver_conformance`).
-  3. `./scripts/check-safety-invariants.sh --strict` passes `7/7` with zero vendored proprietary stacks, zero personal paths, and zero internal flash drivers enabled.
+  3. `./scripts/check-safety-invariants.sh --strict` (and `--strict --fastboot-emmc-boot1` for `mzd-boot`) passes `11/11` with zero vendored proprietary stacks, zero personal paths, and enforced internal flash locks.
 
 ---
 
@@ -50,8 +50,8 @@ When `/usr/bin/greenlight-carplay-rx` is present and executable, `board/mazda-ge
 - **Apple MFi 2.0C Auth Coprocessor (Mazda Gen-1 hardware path):**
   - I2C device: `/dev/i2c-2` (`0x021a8000`) at 7-bit address **`0x10`** (`greenlight_hal_mazda_gen1::mfi::MFI_I2C_DEV` / `MFI_I2C_ADDR`).
   - Hardware wake/reset GPIO: **`GPIO1_IO16` (`gpio-16`)** — assert `0` for `30 ms`, then `1` for `35 ms` to wake the coprocessor before session authentication, and return to `0` on session close (`docs/mazda-gen1-hardware.md §3–4`).
-- **Pairing Registry & Persistent Storage (`GL_DATA` `p4`):**
-  - Mounted at `/mnt/data` (`ext4`, `nosuid,nodev,noexec`). Per-car WPA2 passphrase lives at `/mnt/data/greenlight-data/wifi_psk`, paired controller records at `/mnt/data/greenlight-data/carplay_pairings.glp` (`0600` with `.bak` double-buffer), and optional runtime CarPlay directory override via `GREENLIGHT_CARPLAY_DIR`.
+- **Pairing Registry & Persistent Storage (Live USB & `mzd-boot`):**
+  - Persisted via `greenlight-persist` (`docs/persistence.md`) either in coalesced FAT32 bursts under `<USB>/greenlight-data/` (Live USB) or raw A/B slots on `/dev/mmcblk0boot1` (`mzd-boot`), restored into `/run/greenlight/wifi-psk` and `/var/lib/greenlight/carplay` (overrideable via `GREENLIGHT_CARPLAY_DIR`) before `greenlight-carplay-rx` starts. Bluetooth pairing is handled directly over BlueZ D-Bus (`Adapter1`/`Device1`/`Agent1`) by `greenlightd`.
 - **In-Car GNSS Contract (`#11` / `#26` — Fail-Closed):**
   - Receivers **MUST NEVER** inject synthetic, static, or hardcoded coordinates over iAP2 `LocationInformation` (`0xFFFB`) during real-car driving (doing so corrupts vehicle dead-reckoning and turn-by-turn map matching!).
   - Synthetic bench NMEA 0183 injection is strictly opt-in behind **`GREENLIGHT_BENCH_GPS=1`** (checked fail-closed via `greenlight_carplay::bench_gps_enabled()`; unset, `0`, `false`, or any value other than `"1"` MUST disable mock GNSS). When real vehicle GNSS is unavailable and `GREENLIGHT_BENCH_GPS` is not `"1"`, receivers leave `LocationInformation` inactive or rely solely on live `ContinuityCommand::SendLocation` fixes from `greenlightd`.

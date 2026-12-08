@@ -7,196 +7,60 @@
 
 > Turn the key → green light → go.
 
-> **Experimental Automotive Software — No Warranty / Use at Your Own Risk:**
-> Greenlight OS is experimental, community-developed open-source software licensed
-> under the **GNU General Public License v3.0 or later ([`LICENSE`](LICENSE))**
-> (`GPL-2.0-only` for Linux kernel/kexec/DTS interfaces in `board/mazda-gen1/`,
-> `SIL OFL-1.1` for Inter font assets, `MIT` for Kenatia's `jci-autoupdate`
-> zero-serial USB trigger — see [`NOTICE`](NOTICE)) and provided
-> **AS IS**, without warranty of any kind. It interacts with automotive
-> infotainment hardware; bench-test thoroughly and comply with all applicable
-> motor-vehicle safety regulations. **No proprietary or unlicensed CarPlay
-> receiver binary or vendor firmware blobs are included in this repository**
-> (see [`NOTICE`](NOTICE) and [`SECURITY.md`](SECURITY.md)).
+Greenlight OS replaces legacy OEM infotainment software (starting with 2014+ Mazda Connect Gen-1 i.MX6 CMUs) with **Mainline Linux 7.3.7 + Rust**: locked **60.0 fps** Vivante GC2000 GLES2 UI (`greenlight-kodo`), unconditional **0 ms FMVSS 111** hardware backup camera, direct BlueZ D-Bus pairing, hardware CODA960 H.264 video, and verified **0.002 A** ACC-OFF deep sleep.
 
-Greenlight OS replaces legacy OEM infotainment stacks (starting with 2014+ Mazda Connect Gen-1 i.MX6Q CMUs) with a memory-safe **Mainline Linux 7.3.7 + Rust** daily-driver OS built for speed, FMVSS 111 safety, and hackability — running from RAM and a removable SD card with **zero internal flash writes and zero brick risk**.
+> **Experimental Automotive Software — GPL-3.0-or-later, No Warranty:** Licensed under **GNU GPL-3.0-or-later** ([`LICENSE`](LICENSE); kernel/DTS interfaces `GPL-2.0-only`, Inter font `SIL OFL-1.1`, Kenatia `jci-autoupdate` trigger `MIT` — see [`NOTICE`](NOTICE)) and provided **AS IS**. No proprietary firmware blobs or unlicensed CarPlay binaries are included in this repo. Greenlight OS talks to a pluggable CarPlay receiver over a documented 3-socket ABI ([`docs/carplay-receiver-abi.md`](docs/carplay-receiver-abi.md)), with a clean-room GPL-3.0-or-later Rust receiver under active bring-up at **[`aeharding/cprxd`](https://github.com/aeharding/cprxd)**.
 
-### Try It on Your Laptop in 3 Lines (Zero Hardware Required)
+## Two Ways to Run
+
+| Mode | Boot Time | Internal Flash | Persistence | Back to Stock |
+|---|---|---|---|---|
+| **Live USB** *(Try-It-Out)* | Stock hook → Linux 7 in RAM | **Zero writes** | Coalesced FAT32 bursts (`greenlight-data/` + Mesa shader cache) | Unplug USB |
+| **[`aeharding/mzd-boot`](https://github.com/aeharding/mzd-boot)** *(Daily Driver)* | **1.67 s** kernel / **3.36 s** IBC-to-glass (`12.45 s` cold USB Live-CD override) | Zero SPI-NOR/eFuse writes; kernel hard-RO eMMC except `boot1` | Raw A/B `/dev/mmcblk0boot1` (`60 ms` restore, zero SD card) | 1-tap `Reboot to Stock` or `2.0 s` `Hold to Uninstall` |
+
+*(The center-console SD slot is never used for OS installs — it stays free for optional offline `.glmap` maps or media.)*
+
+## Try It on Your Laptop (3 Lines, Zero Hardware)
 
 ```bash
 git clone https://github.com/aeharding/greenlight.git && cd greenlight
-cargo test --locked --workspace --all-features
+cargo test --locked --workspace
 cargo run -p greenlight-daemon -- --sim
 ```
 
-- **Live-USB Boot Spec (`greenlight-boot` v1):** [`docs/boot-spec.md`](docs/boot-spec.md)
-- **Building, ARMv7 Cross-Compile & CMU Images:** [`docs/building.md`](docs/building.md)
-- **Live-USB & `mzd-boot` Persistence:** [`docs/persistence.md`](docs/persistence.md)
+## Documentation
 
----
+- **[Quickstart & 1-Tap Uninstall](docs/quickstart.md)** — Live USB setup, `mzd-boot` fast boot, Fast USB Live-CD dev override, and instant Stock recovery.
+- **[Developer & Bench Guide](docs/developing.md)** — 5-minute laptop loop, ARMv7 Docker CMU builds, Fast USB iteration, and push-button HIL bench smoke.
+- **[Architecture](ARCHITECTURE.md)** ([deep dive](docs/architecture.md)) — 2-layer Open Car HAL, FMVSS 111 camera pipeline, IPC contracts, and zero-brick hardware locks.
+- **[CarPlay Receiver ABI](docs/carplay-receiver-abi.md)** — Clean-room 3-socket contract (`vpu-stream.sock`, `carplay-continuity.sock`, UDP HID) targeting [`aeharding/cprxd`](https://github.com/aeharding/cprxd).
 
-## v1.0 Daily Driver vs. v1.1+ Roadmap
+<details>
+<summary>Technical Reference Index</summary>
 
-### v1.0 Daily Driver Highlights
-- **Mainline Linux `7.3.7` on 2014 i.MX6Q & 60.0 FPS Kodo Obsidian GLES2:** Pure-Rust DRM/KMS + lean Mesa `etnaviv` (`kmsro`) GLSL ES 1.00 compositor on Vivante GC2000 (`greenlight-kodo`) with MSDF typography, spring-physics rotary controls, real-time silk-wave visualization, and zero webviews (no Chromium/Opera/JCI service soup).
-- **FMVSS 111 Unconditional `0 ms` Rearview Camera:** Dual-source hardware **`GPIO43` (`DI_VIP_SHIFTR`)** (synchronous `T=0` boot sample + `5 ms` zero-alloc poller) OR-ed with **Renesas VIP SPI**, unconditionally preempting UI, CarPlay, and Night Auto Screen-Off onto full-width `800×480` `ADV7180 → IPU2_CSI1` V4L2 video with `>= 1200` safety minimum brightness (`REVERSE_MIN_BRIGHTNESS`) and `< 5 ms` HID release. Early-boot Reverse defers cleanly to stock (`exit 13`) without burning a boot attempt.
-- **Night Auto-Dim & Auto Screen-Off:** Automatic day/night LVDS backlight ramps (`100..=3000 ms`) and Night Auto Screen-Off with `< 30 ms` wake on Commander or Touch input (first wake blip swallowed so it never triggers an unintended tap).
-- **Wireless CarPlay Bridge, First-Time Pairing & Honest Settings:** Native Apple MFi 2.0C (`i2c-2 @ 0x10`), TI `WL1285Q` AP (`00:A0:40` Vendor IE), CODA960 hardware H.264 VPU (zero-cold-reconfigure in-band SPS policy + ARMv7 NEON fallback), `tlv320aic310x` 48 kHz ALSA audio, CarPlay Continuity & iAP2 IPC bridge (`greenlight-carplay`), native first-time Bluetooth pairing, honest 4-category Settings (zero phantom controls or demo strings), and one-shot **Reboot to Stock Mazda** (`greenlight-boot skip-once`).
-  - **Honest CarPlay Receiver Boundary:** Greenlight OS provides the open Car HAL, Kodo GLES2 compositor, CODA960 VPU pipeline, and CarPlay Continuity IPC bridge, and **does not bundle a proprietary or unlicensed CarPlay receiver binary**. Users supply a compatible receiver binary at runtime via `--carplay-rx-bin`.
-- **Crash-Safe `GL_DATA` (`p4`) Persistence & `0.41 s` ACC-OFF `0.002 A` Deep Sleep:** Double-buffered `GLP1` CRC32-framed settings, FM/AM presets, per-car Wi-Fi PSK, and `0600` owner-only BlueZ/CarPlay vaults (`greenlight-persist`) on removable SD `p4`. On ACC OFF, a dedicated worker thread completes `syncfs` + `MS_RDONLY` remount within a `250 ms` budget — well ahead of Mazda's `410 ms` (`0.41 s`) pin-1K USB/SD power cut — transitioning straight into verified **`0.001–0.002 A`** factory deep sleep.
-- **Native USB FLAC/MP3/WAV Audio & Dual-Bus FM/AM RDS:** Zero-brick `greenlight-media` scanner (`O_NOFOLLOW` + `/proc/mounts` policy gate, bounded WAV/FLAC/MP3 tag parser, streaming 48 kHz stereo PCM with Q15 software polite ducking and lock-free 60 Hz Silk RMS) wired into `greenlightd`, alongside Mazda Gen-1 dual-bus FM/AM RDS.
-- **1-Partition FAT32 Live USB, `mzd-boot` & 11/11 Safety/Privacy CI Gate:** Single-stage RAM-resident initramfs staged onto a plain 1-partition FAT32 Live USB via `greenlight-boot pack` (decoupled ~5.1 KiB `oc_kexec_jump.ko` + DDR3 stager `<= 64 MiB`, automatic `greenlight-boot settle`) or direct `mzd-boot` Split-TOOB (`--fastboot-emmc-boot1`), guarded by 11/11 strict CI invariants (`scripts/check-safety-invariants.sh --strict`).
+- [`docs/boot-spec.md`](docs/boot-spec.md) — `cmu-boot.toml` chainload spec, DDR3 staging ABI, and `mzd-boot` Live-USB dev override
+- [`docs/persistence.md`](docs/persistence.md) — Live-USB burst persistence, `mmcblk0boot1` raw A/B vaults, `GLM1` Mesa shader cache, and ACC-OFF quiesce
+- [`docs/car-hal-spec.md`](docs/car-hal-spec.md) — Versioned Open Car HAL v1 protocol
+- [`docs/mazda-gen1-hardware.md`](docs/mazda-gen1-hardware.md) — Mazda Connect Gen-1 silicon hardware dossier
+- [`docs/experiments.md`](docs/experiments.md) — Silicon measurements, benchmarks, and proven dead ends
+- [`docs/carplay-continuity.md`](docs/carplay-continuity.md) · [`docs/usb-media.md`](docs/usb-media.md) · [`docs/offline-maps.md`](docs/offline-maps.md) · [`docs/postdrive-sync.md`](docs/postdrive-sync.md)
+- [`SECURITY.md`](SECURITY.md) · [`NOTICE`](NOTICE) · [`CHANGELOG.md`](CHANGELOG.md)
 
-### `v1.1+` Roadmap
-- **Post-Drive Home Wi-Fi STA Sync & Ed25519-Signed OTA:** Bounded post-drive VIP power-hold, `WL1285Q` STA sync, and A/B OTA staging (`crates/greenlight-sync`, `#4`).
-- **Headless Door-Unlock Pre-Wake & `< 4 s` Early Boot:** Headless pre-wake orchestration (`crates/greenlight-fastconnect`, `#3`) and live bench validation of the pre-`autostart` early-boot spike (`docs/early-boot-and-pnp-research.md`).
-- **Interactive Offline Vector Maps UI:** Wiring `crates/greenlight-maps` (`.glmap` v1 tile store + 60 fps culler + HUD TBT engine, `#24`) into the Kodo UI.
-- **OEM BCM & Active Driving Display (HUD) Integration:** Native vehicle settings and pop-up HUD turn-by-turn output.
-- **Evergreen Userspace Bump:** Debian Trixie + Mesa 25/26 userspace refresh (`#34`).
-- **Wireless Android Auto (Deferred):** Archived at tag `v1.0.2` to keep the daily-driver `greenlightd` binary lean on Wireless CarPlay + Kodo.
+</details>
 
----
+## Core Safety Guarantees
 
-## Zero-Serial In-Car Install (Plug USB → Reboot → Plug SD & Drive)
+1. **Zero-Brick Hardware Isolation:** Default Live-USB builds disable `ecspi1` (NOR), `gpmi` (NAND), `usdhc3` (eMMC), and `ocotp` (eFuses) in DTS + 13 Kconfig locks. Opt-in `mzd-boot` builds keep NOR/NAND/eFuses permanently disabled and enforce a 3-layer kernel hard-RO lock on eMMC so **only** unused `/dev/mmcblk0boot1` is writable (`11/11` CI gate in `scripts/check-safety-invariants.sh`).
+2. **FMVSS 111 Backup Camera Always Wins (`0 ms`):** Hardware `GPIO43` (`DI_VIP_SHIFTR`) + Renesas VIP SPI preempt every UI, CarPlay, and screen-off state onto `800×480` `ADV7182 → IPU2` DMABUF video; early-boot Reverse defers safely (`exit 13`) and retries once back in Park.
+3. **Strict 2-Layer Open Car HAL:** OEM protocol glue stays inside `crates/greenlight-hal-mazda-gen1`; everything above builds and tests identically on macOS/Linux via `crates/greenlight-hal-sim`.
+4. **Bounded Memory on 1 GiB Silicon:** Explicit IPC/file/parser ceilings, `O_NOFOLLOW` containment, and zero-allocation 60 fps hot paths.
 
-Plugging a Greenlight Live USB into an untouched factory Mazda Connect Gen-1 CMU will **not** auto-boot on its own — stock Linux `3.0.35` does not execute binaries from USB automatically. Setup takes ~30 seconds with **one FAT32 USB stick, zero serial wires, and zero Open Connect dependency** (see [`docs/boot-spec.md`](docs/boot-spec.md) & [`docs/building.md`](docs/building.md)):
+## Repository Map
 
-1. **One-Time Reversible USB Bootstrap (`greenlight-bootstrap`):**
-   Extract the `greenlight-usb-bootstrapper.zip` release bundle onto a FAT32 USB flash drive (or build it via `./scripts/bootstrap/build-usb-bootstrapper.sh --out-dir /Volumes/USB` / `--zip ...`). The single USB stick includes Kenatia's MIT-licensed `jci-autoupdate` + strict `N=1` `.up` trigger (`74.00.324A+`, attributed in [`NOTICE`](NOTICE) & [`LICENSES/MIT-Kenatia.txt`](LICENSES/MIT-Kenatia.txt)) alongside `tweaks.sh` (pre-`59.00.502`) — **zero bootloader, NOR, NAND, eMMC, or OCOTP eFuse writes** and **100% side-by-side co-resident with Open Connect** (defers cleanly if Open Connect already dispatches `greenlight-boot`). Plug USB in with ignition **ACC ON**, wait ~15 seconds, unplug USB, and reboot. Completely reversible at any time via `UNINSTALL_GREENLIGHT_BOOTSTRAP` on USB. *(Bench/advanced fallback: `scripts/bootstrap/serial-install.sh`.)*
-2. **Forever Plug-SD-and-Drive, Pull-SD-to-Stock:**
-   Eject your **factory Mazda Navigation SD card** and store it safely in the glovebox, then insert your Greenlight SD card. From that point on, all boots, updates, settings, and Bluetooth/CarPlay vaults live exclusively on the removable SD card — **zero internal flash writes**. Pull the SD card (or reinsert your factory Nav SD card, or select **Reboot to Stock Mazda**) at any time to boot 100% factory stock Mazda Connect.
-
----
-
-## Core Safety & Architecture Principles
-
-1. **Zero-Brick Hardware Partitioning:** Internal boot flash (`ecspi1` NOR), stock rootfs (`gpmi` NAND), internal eMMC (`usdhc3`), and eFuses (`ocotp`) stay hardware-disabled in both `board/mazda-gen1/imx6q-mazda-cmu.dts` and `board/mazda-gen1/kernel.fragment` (all 13 mandatory Kconfig locks verified in CI).
-2. **Backup Camera Always Wins (FMVSS 111):** Hardware Reverse sense (`GPIO43` || Renesas VIP SPI) overrides UI, projection, backlight dimming, and powerdown/sleep transitions unconditionally.
-3. **Strict 2-Layer Open Car HAL (`greenlight-hal` v1):** Board-specific OEM protocol glue lives strictly in Layer 1 (`greenlight-hal-mazda-gen1`). Every Layer 2 app, compositor, and projection engine talks only to the versioned Car HAL — and runs deterministically on macOS/Linux via `greenlight-hal-sim`.
-4. **Bounded Memory on 1 GiB Embedded Silicon:** IPC sockets, VFAT/ext4 mounts, metadata parsers, map packs, and flight-recorder rings enforce strict size/depth ceilings, `O_NOFOLLOW` containment, and zero-allocation 60 fps hot loops.
-
-```text
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                   Layer 2 — Hardware-Agnostic Rust OS                       │
-│                                                                             │
-│  ┌──────────────────────┐  ┌──────────────────────┐  ┌───────────────────┐  │
-│  │ Wireless CarPlay     │  │ Native USB Media &   │  │ Offline Maps      │  │
-│  │ (Continuity / iAP2)  │  │ Silk RMS Visualizer  │  │ (v1.1 .glmap)     │  │
-│  └──────────┬───────────┘  └──────────┬───────────┘  └─────────┬─────────┘  │
-│             │ CODA960 VPU /           │                        │            │
-│             │ DMA-BUF Overlay         │                        │            │
-│  ┌──────────▼─────────────────────────▼────────────────────────▼─────────┐  │
-│  │     greenlight-kodo (Etnaviv GLES2) + greenlight-compositor (DRM)     │  │
-│  │   [Top HW Plane: FMVSS 111 GPIO43 || VIP Reverse — Always Wins!]      │  │
-│  └────────────────────────────────┬──────────────────────────────────────┘  │
-│                                   │                                         │
-│            ═══ Open Car HAL Protocol (greenlight-hal v1) ═══                │
-│  car.power | car.camera | car.input | car.hud | car.audio | car.tuner | veh │
-└───────────────────────────────────┬─────────────────────────────────────────┘
-                                    │
-┌───────────────────────────────────▼─────────────────────────────────────────┐
-│                   Layer 1 — Board HAL (Written ONCE)                        │
-│                                                                             │
-│  ┌───────────────────────────────┐   ┌───────────────────────────────────┐  │
-│  │    greenlight-hal-mazda-gen1  │   │         greenlight-hal-sim        │  │
-│  │  • VIP SPI (ecspi2 @ 4 MHz)   │   │  • macOS/Linux desktop simulator  │  │
-│  │  • GPIO43 + ADV7180 CSI cam   │   │  • Deterministic E2E driving &    │  │
-│  │  • Apple MFi 2.0C (i2c-2)     │   │    v1.0 daily-driver ship gates   │  │
-│  │  • TLV320AIC310x + WL1285Q    │   │  • Zero bench hardware required   │  │
-│  └───────────────────────────────┘   └───────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## Repository Layout & Crate Inventory
-
-### Rust Workspace Crates (`crates/`)
-
-| Crate | Layer | Description |
+| Area | Paths | Role |
 |---|---|---|
-| [`crates/greenlight-hal`](crates/greenlight-hal) | HAL Spec | Versioned Open Car HAL v1 types, traits, bounded NDJSON wire protocol, and Unix socket transport |
-| [`crates/greenlight-hal-mazda-gen1`](crates/greenlight-hal-mazda-gen1) | Layer 1 | Mazda Connect Gen-1 Renesas VIP SPI protocol, `DO_WDI` watchdog, `GPIO43` Reverse, `ADV7180` camera, `TLV320AIC310x` DSP ducking, dual-bus FM/AM RDS, Day/Night LVDS ramp, Apple MFi 2.0C, and Commander hard keys |
-| [`crates/greenlight-hal-sim`](crates/greenlight-hal-sim) | Layer 1 | Desktop simulator HAL, deterministic E2E driving scenarios, soak tests, and v1.0 daily-driver ship-gate test suite |
-| [`crates/greenlight-boot`](crates/greenlight-boot) | Boot | Zero-brick static ARMv7 (`musl`) SD-card chainloader (`greenlight-boot` v1): `boot`, `verify`, `dry-run`, `settle`, `skip-once`, `pack`, DDR3 stager (`<= 64 MiB`), and Linux 3.0.35 ABI compatibility |
-| [`crates/greenlight-persist`](crates/greenlight-persist) | Storage | Crash-safe `GL_DATA` (`p4`) `GLP1` CRC32 state store, `0600` BlueZ/CarPlay secret vaults, zero-brick removable-only mount guard, and worker-thread `0.41 s` ACC-OFF quiesce |
-| [`crates/greenlight-compositor`](crates/greenlight-compositor) | Layer 2 | Lightweight DRM/KMS compositor, dynamic `/dev/dri/card0..7` discovery, and FMVSS 111 safety-first hardware camera override |
-| [`crates/greenlight-kodo`](crates/greenlight-kodo) | Layer 2 | Kodo Obsidian v1.3 60 fps GLSL ES 1.00 compositor, spring physics engine, MSDF text batcher, silk visualizer, and Vivante GC2000 `etnaviv` DRM/EGL backend |
-| [`crates/greenlight-carplay`](crates/greenlight-carplay) | Layer 2 | CarPlay Continuity & iAP2 bridge: Modes resource arbitration, smart Commander routing, NDJSON IPC, pop-up HUD turn-by-turn mapper, mid-call timer, and iAP2 NMEA/Location pass-through |
-| [`crates/greenlight-fastconnect`](crates/greenlight-fastconnect) | Layer 2 | Headless door-unlock pre-wake state machine (`v1.1+`) and canonical `BOOT_STAGE` monotonic waterfall formatter |
-| [`crates/greenlight-media`](crates/greenlight-media) | Layer 2 | Zero-brick removable USB audio library scanner (`O_NOFOLLOW`), bounded WAV/FLAC/MP3 tag parser, streaming 48 kHz PCM resampler with Q15 polite ducking, and 60 Hz Silk RMS analyzer |
-| [`crates/greenlight-maps`](crates/greenlight-maps) | Layer 2 | Clean-room offline `.glmap` v1 binary vector tile store (double CRC32 + anti-rollback OTA hot-swap), zero-alloc 60 fps 800×480 culler, and turn-by-turn guidance engine (`v1.1+` UI wiring) |
-| [`crates/greenlight-sync`](crates/greenlight-sync) | Layer 2 | Bounded post-drive VIP power-hold, `WL1285Q` Home Wi-Fi STA sync, and Ed25519-signed OTA staging (`v1.1+` bring-up) |
-| [`crates/greenlight-recorder`](crates/greenlight-recorder) | Diagnostics | Bounded black-box flight recorder (`greenlight-recorder`) and deterministic replay harness (`greenlight-replay`) |
-| [`crates/greenlight-daemon`](crates/greenlight-daemon) | Runtime | Top-level `greenlightd` system supervisor integrating HAL, `GPIO43` dual-source Reverse, Kodo GLES2, `greenlight-persist`, `greenlight-media`, and `greenlight-carplay` |
-
-### Board Support, Native Tools & Scripts
-
-| Path | Description |
-|---|---|
-| [`board/mazda-gen1/`](board/mazda-gen1) | Mainline Linux 7 device tree (`imx6q-mazda-cmu.dts`), Zero-Brick `kernel.fragment`, decoupled `oc_kexec_jump.ko` DDR3 trampoline (`GPL-2.0-only`), and offline `/init` scripts |
-| [`tools/greenlight-vpu/`](tools/greenlight-vpu) | Event-driven CODA960 hardware H.264 VPU decoder daemon (`greenlight_vpu.cpp`), zero-`SEQ_INIT` pre-warm frame, and in-band SPS policy unit tests |
-| [`tools/kodo-atlas-baker/`](tools/kodo-atlas-baker) | Offline host C++17 MSDF font & UI asset baker |
-| [`scripts/`](scripts) | `build-cmu-image.sh`, `check-safety-invariants.sh` (`11/11` strict gate), `bootstrap/` (`greenlight-bootstrap`), `early-boot/`, `usb-key/`, and offline regression suites (`test-*.sh`) |
-
----
-
-## Documentation Index
-
-| Document | Topic |
-|---|---|
-| [`docs/building.md`](docs/building.md) | Desktop builds, static `armv7-unknown-linux-musleabihf` Linux 3.0.35 ABI compatibility, and reproducible Live-USB / `mzd-boot` CMU image builds |
-| [`docs/architecture.md`](docs/architecture.md) | 2-layer system architecture, FMVSS 111 camera pipeline, and DRM/VPU media path |
-| [`docs/car-hal-spec.md`](docs/car-hal-spec.md) | Standardized, versioned Open Car HAL protocol (`greenlight-hal` v1) |
-| [`docs/boot-spec.md`](docs/boot-spec.md) | Generic 1-partition FAT32 Live-USB chainload boot specification (`cmu-boot.toml` schema v1, exit codes `10..15`, Open Connect interoperability) |
-| [`docs/early-boot-and-pnp-research.md`](docs/early-boot-and-pnp-research.md) | Early-boot (`< 4 s`) hook engineering spike, Open Connect co-residency contract, and honest `v70`/`v74` plug-and-play research |
-| [`docs/persistence.md`](docs/persistence.md) | Crash-safe Live-USB (`greenlight-data/`) & `mzd-boot` `boot1` persistence, `0600` key vaults, removable-only guard, and `0.41 s` ACC-OFF quiesce |
-| [`docs/usb-media.md`](docs/usb-media.md) | Native USB audio library, bounded WAV/FLAC/MP3 tag parser, Q15 ducking, and 60 Hz Silk RMS engine |
-| [`docs/offline-maps.md`](docs/offline-maps.md) | Offline `.glmap` v1 binary vector tile store, 60 fps viewport culler, and turn-by-turn engine |
-| [`docs/carplay-continuity.md`](docs/carplay-continuity.md) | CarPlay Continuity, Modes arbitration, smart Commander routing, and iAP2 HUD/NMEA bridge |
-| [`docs/carplay-fast-connect.md`](docs/carplay-fast-connect.md) | Wireless CarPlay fast-connect orchestration and boot-stage latency profiler |
-| [`docs/wireless-android-auto.md`](docs/wireless-android-auto.md) | Clean-room Wireless Android Auto (AAP) engine and pluggable `ProjectionProvider` switching |
-| [`docs/postdrive-sync.md`](docs/postdrive-sync.md) | Bounded post-drive VIP power-hold, Home Wi-Fi STA sync, and Ed25519-signed OTA staging |
-| [`docs/etnaviv-gc2000-plan.md`](docs/etnaviv-gc2000-plan.md) | Vivante GC2000 (`etnaviv` + `kmsro`) enablement and ARMv7 lean Mesa plan |
-| [`docs/mazda-gen1-hardware.md`](docs/mazda-gen1-hardware.md) | Real-silicon M0 hardware dossier for Mazda Connect Gen-1 (i.MX6Q rev 1.2) |
-| [`CHANGELOG.md`](CHANGELOG.md) | Release changelog summarizing v1.0.0 Daily Driver readiness |
-| [`SECURITY.md`](SECURITY.md) & [`NOTICE`](NOTICE) | Safety invariants, vulnerability reporting, and component license boundaries |
-
----
-
-## Hardware Verification Status (Mazda Connect Gen-1 Silicon)
-
-### Verified Live on Real i.MX6Q Bench Silicon (`74.00.324A NA`)
-- **Mainline Linux `7.3.7-greenlight` SMP & 60.0 FPS Kodo Obsidian GLES2:** Live RAM kexec boot (~`88 MB` RAM used / `936 MB` free), dynamic KMS discovery, `60.0 fps` Vivante GC2000 `etnaviv` GLES2 scanout (`800×480` LVDS, `0` UART1 RX floods).
-- **Zero-Brick Hardware Partitioning & `0.002 A` Deep Sleep:** Internal NOR (`ecspi1`), NAND (`gpmi`), eMMC (`usdhc3`), and eFuses (`ocotp`) disabled; pure-Rust `DO_WDI` (`gpio-84`) watchdog + Renesas VIP SPI keepalive (`0` NACKs, `0` bad checksums) transitioning cleanly on ACC OFF into **`0.001–0.002 A` (`0.02 W`)** factory deep sleep.
-- **FMVSS 111 Hardware Backup Camera & `GPIO43` Polarity:** Live `720×480 UYVY` `ADV7180 → IPU2_CSI1` (`/dev/video7`) scaled full-width `800×480` with unconditional Reverse preemption over live CarPlay, plus live Linux `7.3.7` confirmation of `GPIO43` (`gpiochip1 = 20a0000.gpio`, `GPIO2_IO11`, `active_low=0`, idle `value=0`).
-- **Wireless CarPlay Bridge & 2.6-Hour Endurance Soak:** Live Apple MFi 2.0C (`i2c-2 @ 0x10`) auth + TI `WL1285Q` AP (`00:A0:40` Vendor IE) + CODA960 hardware H.264 / ARMv7 NEON decode + 48 kHz `tlv320aic310x` ALSA audio + live Touch & Commander Knob. Verified across a **`9,409 s` (2 h 36 m)** continuous soak (`107,362` H.264 frames decoded, `10,426 / 10,426` VIP SPI ACKs, `0` kernel warnings, `0`-byte RSS leak).
-- **Automated Offline CI & Ship Gates (100% Green):** Full workspace tests, zero-warning Clippy (Linux + ARMv7), `11/11` strict safety/privacy gate, offline init (`test-offline-init.sh`), `greenlight-bootstrap` + post-Reverse retry, `drive-diag.sh`, early-boot co-residency (`91/91`), and CODA960 VPU SPS policy tests.
-
-### Remaining Live-Bench Sign-Off for v1.0.0 Tag
-- **Unplugged No-`eth0` Live Vehicle Acceptance:** Final end-to-end live CMU verification with bench Ethernet physically disconnected (1-partition FAT32 Live-USB cold-boot settle, native Bluetooth/CarPlay pairing, Night Auto Screen-Off, `GPIO43` Reverse preemption across all states, `<= 250 ms` ACC-OFF quiesce to `0.002 A`, warm auto-reconnect, and stock recovery).
-- **Early-Boot `< 4 s` Bench Timing Probe ([`docs/early-boot-and-pnp-research.md`](docs/early-boot-and-pnp-research.md)):** Read-only `scripts/early-boot/bench-probe-early-boot.sh` capture on stock Linux `3.0.35` before enabling pre-`autostart` hooks by default.
-
----
-
-## Verification & Cross-Compilation Commands
-
-```bash
-# Run the 11/11 static safety, zero-brick, licensing & privacy gate
-./scripts/check-safety-invariants.sh --strict
-
-# Run the offline init, diag, bootstrap & early-boot test suites
-./scripts/test-offline-init.sh
-./scripts/test-drive-diag.sh
-./scripts/test-greenlight-bootstrap.sh
-./scripts/test-bootstrap-reverse-retry.sh
-./scripts/test-early-boot-spike.sh
-
-# Cross-compile the static Linux 3.0.35-compatible SD chainloader (~520 KiB)
-rustup target add armv7-unknown-linux-musleabihf
-cargo build --locked --release --target armv7-unknown-linux-musleabihf -p greenlight-boot
-
-# Type-check the full Linux 7.3.7 ARMv7 workspace
-rustup target add armv7-unknown-linux-gnueabihf
-cargo check --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features
-```
+| **HAL & Sim** | `crates/greenlight-hal`, `greenlight-hal-mazda-gen1`, `greenlight-hal-sim` | Versioned Car HAL v1, Gen-1 VIP/GPIO/LVDS/TAU/MFi backend, desktop simulator |
+| **UI & Media** | `crates/greenlight-kodo`, `greenlight-compositor`, `greenlight-carplay`, `greenlight-media`, `greenlight-maps` | 60 fps GLES2 UI, DRM/KMS compositor, CarPlay Continuity/ABI, USB audio, `.glmap` maps |
+| **Core Runtime** | `crates/greenlight-daemon`, `greenlight-boot`, `greenlight-persist`, `greenlight-recorder`, `greenlight-sync`, `greenlight-fastconnect` | `greenlightd` supervisor + direct BlueZ D-Bus, static ARMv7 chainloader, crash-safe vaults, flight recorder |
+| **Board & Native** | `board/mazda-gen1/`, `tools/{greenlight-vpu,greenlight-v4l2-cam,option-a2-ffx00,kodo-atlas-baker,bench-probes}` | Linux 7.3.7 DTS/patches/init, CODA960 VPU & IPU2 camera daemons, Split-TOOB flasher, HIL probes |
+| **Scripts** | `scripts/{build-cmu-image.sh,check-safety-invariants.sh,bench-hil-smoke.py,bootstrap/,usb-key/}` | Reproducible image builds, 11/11 safety gates, HIL smoke harness, USB bootstrapper & signed USB Key |

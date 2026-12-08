@@ -11,11 +11,14 @@ Any bootloader hook (such as `scripts/bootstrap/` or an optional module in **Ope
 ## Live USB Partition Layout
 
 Greenlight OS supports **two clean boot modes**:
-1. **Plain 1-partition FAT32 Live USB** (works in any Mazda center-console USB port or USB SD reader behind `usbh1`):
+1. **Plain 1-partition FAT32 Live USB** (works in any Mazda center-console USB port behind `usbh1`):
    - Single standard `FAT32` partition (optionally labeled `CMUBOOT`, or unlabeled — discovered automatically via `cmu-boot.toml` + `greenlight-boot`).
-   - Holds `cmu-boot.toml`, `cmu-boot.state`, static ARMv7 `greenlight-boot`, `boot/{oc_kexec_jump*.ko, zImage*, *.dtb}`, `greenlight-vault.bin` (`<8 KiB` Stage-1 RAM handoff cache), and `greenlight-data/` (on-demand atomic persistence via `greenlight-persist` under `/run/greenlight/usb-fat32.lock`).
-   - Completely RAM-resident single-stage initramfs — **no** `GL_SYS_A`/`GL_SYS_B`/`GL_DATA` ext4 partitions required.
-2. **`mzd-boot` (Phase 2B Split-TOOB Fast-Boot)**: direct IBC boot with eMMC `boot1` persistence (`--fastboot-emmc-boot1`).
+   - Holds `cmu-boot.toml`, `cmu-boot.state`, static ARMv7 `greenlight-boot`, `boot/{oc_kexec_jump*.ko, zImage*, *.dtb}`, `greenlight-vault.bin` (`<8 KiB` Stage-1 RAM handoff cache), and `greenlight-data/` (on-demand atomic persistence + `mesa-shader-cache.glm1` via `greenlight-persist` under `/run/greenlight/usb-fat32.lock`).
+   - Mode A Stock bootstrap hook (`scripts/bootstrap/`) includes **SHA-256 self-updating hook refresh** and automatic **post-Reverse deferred boot retry** when `greenlight-boot` defers with exit code `13`.
+   - Completely RAM-resident single-stage initramfs — **no** 4-partition SD OS install (`GL_SYS_A`/`GL_SYS_B`/`GL_DATA`) required.
+2. **[`aeharding/mzd-boot`](https://github.com/aeharding/mzd-boot) (Split-TOOB Fast-Boot + Fast USB Live-CD Dev Override):**
+   - Direct IBC boot (`1.67 s` kernel / `3.36 s` IBC-to-glass) with `/dev/mmcblk0boot1` raw A/B persistence (`--fastboot-emmc-boot1`, 3-layer kernel hard-RO eMMC guard; SPI-NOR/GPMI/eFuses permanently disabled).
+   - **Fast USB Live-CD Dev Override (`12.45 s` IBC-to-glass):** When staged with `--mzd-boot-bin`, inserting a FAT32 Live USB (`/dev/sda1`) kexecs straight into the USB payload (`1.54 s` post-kexec to glass, `mzd_boot.live_usb=1`, zero internal flash writes, zero kexec loop); unplugging USB returns immediately to internal boot (`+3.59 s`).
 
 ---
 
@@ -23,7 +26,7 @@ Greenlight OS supports **two clean boot modes**:
 
 ```toml
 schema = 1
-name = "Greenlight OS 0.1.0"
+name = "Greenlight OS 2.0.0"
 board = "mazda-gen1-imx6q"
 # Optional: "staged" (recommended — ~5.1 KiB oc_kexec_jump.ko + DDR3 0x38000000 stager, up to 64 MiB)
 # or "embedded" (legacy monolithic .incbin oc_kexec.ko, bounded by stock 3.0.35's 11.86 MiB MODULES_VADDR ceiling)
@@ -67,7 +70,7 @@ Before calling `SYS_init_module(oc_kexec.ko)`, the chainloader MUST:
    - Decrement and `fsync` the attempt counter *before* `init_module` so a bad kernel can **never** bootloop.
    - If `defer_on_reverse = true` and the hardware `Reverse` GPIO is asserted, defer or fall through so backup camera availability is never interrupted.
 3. **Clean storage quiesce:** `sync()` and remount `/tmp/mnt/data_persist` read-only (`MS_REMOUNT | MS_RDONLY`) before jumping into the new kernel.
-4. **Pull-to-Stock Guarantee:** Removing the SD card leaves the CMU 100% stock with zero residual effect.
+4. **Pull-USB-to-Stock Guarantee:** Unplugging the Live USB leaves the CMU 100% stock with zero residual effect.
 
 ---
 
