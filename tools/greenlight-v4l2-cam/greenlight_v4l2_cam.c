@@ -1,18 +1,28 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * greenlight-v4l2-cam — ADV7182 -> IPU2 CSI1 -> IC_PRP -> IC_PRPVF -> Zero-Copy RG16 DMABUF
+ * greenlight-v4l2-cam — ADV7182 -> IPU2 CSI1 -> [IPU2 VDIC 60p ->] IC_PRP -> IC_PRPVF -> Zero-Copy RG16 DMABUF
  * (/run/greenlight/camera.sock) with seamless 2-slot RGB565 SHM fallback (/dev/shm/greenlight-camera.bgra)
  *
  * Zero-copy hardware pipeline (verified on live Mazda i.MX6Q + Mesa Etnaviv GC2000):
- *   - Keeps ipu2_ic_prpvf:0 sink UNTOUCHED (AYUV8_1X32 / 720x480 / field:seq-bt, preserving
- *     100% of the CSI->IC hardware rolling-shutter fix).
- *   - Configures ipu2_ic_prpvf:1 source to MEDIA_BUS_FMT_ARGB8888_1X32 / 800x480 / field:seq-bt
- *     via VIDIOC_SUBDEV_S_FMT so IPU2 IC performs BT.601 YUV->RGB CSC and 720->800 horizontal
+ *   - Inspects ipu2_ic_prpvf:0 active sink pad via VIDIOC_SUBDEV_G_FMT (NEVER modifies pad 0 sink,
+ *     preserving 100% of the CSI->IC / CSI->VDIC hardware rolling-shutter fix):
+ *       * VDIC 60p mode (`ipu2_ic_prpvf:0` field == V4L2_FIELD_NONE): IPU2 VDIC direct hardware
+ *         deinterlacer (`HIGH_MOTION`, 4-tap vertical filter, zero comb, zero CPU/GPU cost) feeds
+ *         59.94 fps progressive frames; configures `ipu2_ic_prpvf:1` and `/dev/video6` with
+ *         `V4L2_FIELD_NONE` and 6 CMA DMABUFs (`max_daemon_held = 4`) for drop-free 60 Hz VSYNC.
+ *       * Weave 30i fallback (`ipu2_ic_prpvf:0` field == V4L2_FIELD_SEQ_BT or unavailable):
+ *         configures `ipu2_ic_prpvf:1` with `V4L2_FIELD_SEQ_BT`, `/dev/video6` with
+ *         `V4L2_FIELD_INTERLACED_BT` (field=9), and 4 CMA DMABUFs (exact Drive #9a contract).
+ *   - Configures ipu2_ic_prpvf:1 source to MEDIA_BUS_FMT_ARGB8888_1X32 / 800x480 via
+ *     VIDIOC_SUBDEV_S_FMT so IPU2 IC performs BT.601 YUV->RGB CSC and 720->800 horizontal
  *     bilinear upscale in hardware for free (1:1 vertical so zero field bleed).
- *   - Captures 800x480 V4L2_PIX_FMT_RGB565 (DRM 'RG16', bpl=1600, 768,000 B, field=9 INTERLACED_BT)
- *     on /dev/video6, exports all 4 CMA buffers ONCE via VIDIOC_EXPBUF(O_RDWR | O_CLOEXEC), and
- *     sends them via SCM_RIGHTS (REGISTER_BUFFERS_V2) over /run/greenlight/camera.sock for 0% CPU
- *     pixel copy into greenlightd's GL_TEXTURE_2D reverse backdrop!
+ *   - Captures 800x480 V4L2_PIX_FMT_RGB565 (DRM 'RG16', bpl=1600, 768,000 B) on /dev/video6,
+ *     exports CMA buffers ONCE via VIDIOC_EXPBUF(O_RDWR | O_CLOEXEC), and sends them via
+ *     SCM_RIGHTS (REGISTER_BUFFERS_V2) over /run/greenlight/camera.sock for 0% CPU pixel copy
+ *     into greenlightd's GL_TEXTURE_2D reverse backdrop!
+ *   - Fail-safe runtime recovery: if VDIC 60p fails VIDIOC_STREAMON or fails to deliver its first
+ *     frame within 2500 ms, closes /dev/video6, re-wires the media graph to weave_30i via
+ *     lib-runtime.sh, and exits 1 so supervise.sh immediately recovers proven 30i Reverse video.
  *   - If ipu2_ic_prpvf:1 RGB565 setup or VIDIOC_EXPBUF fails, transparently reverts pad 1 to
  *     AYUV8_1X32/720x480 and runs the 720x480 UYVY -> RGB565 ping-pong SHM path; if camera.sock
  *     is temporarily disconnected while capturing 800x480 RGB565, downsamples 800->720 RGB565 into
@@ -49,6 +59,7 @@
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
 #include <linux/media-bus-format.h>
+#include <linux/v4l2-controls.h>
 #include <linux/v4l2-subdev.h>
 #include <linux/videodev2.h>
 #include <poll.h>
@@ -63,12 +74,23 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "cam_dmabuf_ipc.h"
+#include "cam_pipeline_mode.h"
 #include "cam_resync_policy.h"
 #include "cam_shm_rgb565.h"
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(CAM_V4L2_FIELD_NONE == V4L2_FIELD_NONE, "V4L2_FIELD_NONE ABI mismatch");
+_Static_assert(CAM_V4L2_FIELD_INTERLACED == V4L2_FIELD_INTERLACED, "V4L2_FIELD_INTERLACED ABI mismatch");
+_Static_assert(CAM_V4L2_FIELD_SEQ_TB == V4L2_FIELD_SEQ_TB, "V4L2_FIELD_SEQ_TB ABI mismatch");
+_Static_assert(CAM_V4L2_FIELD_SEQ_BT == V4L2_FIELD_SEQ_BT, "V4L2_FIELD_SEQ_BT ABI mismatch");
+_Static_assert(CAM_V4L2_FIELD_INTERLACED_BT == V4L2_FIELD_INTERLACED_BT, "V4L2_FIELD_INTERLACED_BT ABI mismatch");
+_Static_assert(CAM_V4L2_CID_DEINTERLACING_MODE == V4L2_CID_DEINTERLACING_MODE, "V4L2_CID_DEINTERLACING_MODE ABI mismatch");
+#endif
 
 #ifndef MEDIA_BUS_FMT_ARGB8888_1X32
 #define MEDIA_BUS_FMT_ARGB8888_1X32 0x100du
@@ -84,7 +106,6 @@
 #define ADV7182_I2C_ADDR 0x20u
 #define REQ_SRC_W 720u
 #define REQ_SRC_H 480u
-#define NUM_MMAP_BUFS 4u
 #define MAX_ROW_BYTES 4096u
 
 /* Linux ADV718x & i.MX6Q Frame Interval Monitor UAPI (v4l2-controls.h / imx-media.h) */
@@ -100,8 +121,6 @@
 #define CAM_SIGNAL_LEGACY  0u
 #define CAM_SIGNAL_WARMING 1u
 #define CAM_SIGNAL_LOCKED  2u
-
-#define POST_RESTART_DROP_FRAMES 2
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -358,8 +377,81 @@ static int restart_stream(int fd, unsigned nbufs, const char *reason) {
     return 0;
 }
 
+/* Query ipu2_ic_prpvf:0 active sink pad field (read-only) to auto-detect IPU2 VDIC 60p
+ * progressive (`V4L2_FIELD_NONE`) vs direct CSI weave 30i (`V4L2_FIELD_SEQ_BT`). */
+static int get_prpvf_sink_pad_field(uint32_t *out_field, char *out_dev, size_t out_cap) {
+    static const char *const prpvf_names[] = { "ipu2_ic_prpvf" };
+    int sfd = open_v4l_subdev_by_names(prpvf_names, 1u, out_dev, out_cap);
+    if (sfd < 0) {
+        return -1;
+    }
+    struct v4l2_subdev_format sfmt;
+    memset(&sfmt, 0, sizeof(sfmt));
+    sfmt.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+    sfmt.pad = 0u;
+    int rc = xioctl(sfd, VIDIOC_SUBDEV_G_FMT, &sfmt);
+    close(sfd);
+    if (rc < 0) {
+        return -1;
+    }
+    if (out_field != NULL) {
+        *out_field = sfmt.format.field;
+    }
+    return 0;
+}
+
+/* Defensively assert V4L2_CID_DEINTERLACING_MODE = HIGH_MOTION (3) on ipu2_vdic subdev,
+ * which is required by Linux imx-media-vdic direct CSI->VDIC link_validate(). */
+static void assert_vdic_high_motion(void) {
+    static const char *const vdic_names[] = { "ipu2_vdic" };
+    char vdic_sd_path[64] = "";
+    int vfd = open_v4l_subdev_by_names(vdic_names, 1u, vdic_sd_path, sizeof(vdic_sd_path));
+    if (vfd < 0) {
+        return;
+    }
+    if (set_v4l2_ctrl_quiet(vfd, CAM_V4L2_CID_DEINTERLACING_MODE, CAM_VDIC_MOTION_HIGH) == 0) {
+        cam_log("V4L2_CAM_VDIC: subdev=%s motion=high_motion_60p\n", vdic_sd_path);
+    } else {
+        cam_log("V4L2_CAM_WARN: ipu2_vdic V4L2_CID_DEINTERLACING_MODE=HIGH_MOTION skipped (%s)\n",
+                strerror(errno));
+    }
+    close(vfd);
+}
+
+/* Runtime fail-safe fallback: switch the media-controller graph back to the proven Drive #6..#9a
+ * weave_30i pipeline via fixed-argv execv("/bin/sh", ...) (zero user input, zero system()).
+ * Caller MUST close /dev/video6 BEFORE calling so media-ctl never hits -EBUSY. */
+static void trigger_vdic_weave_fallback(const char *reason) {
+    cam_log("V4L2_CAM_VDIC_FALLBACK: reason=%s -> switching media graph to weave_30i\n",
+            (reason != NULL) ? reason : "unknown");
+    const char *no_auto = getenv("GREENLIGHT_CAM_NO_AUTO_FALLBACK");
+    if (no_auto != NULL && strcmp(no_auto, "1") == 0) {
+        return;
+    }
+    if (access("/etc/greenlight/init/lib-runtime.sh", R_OK) != 0) {
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *const sh_argv[] = {
+            "/bin/sh",
+            "-c",
+            ". /etc/greenlight/init/lib-runtime.sh && configure_camera_media_pipeline weave",
+            NULL
+        };
+        execv("/bin/sh", sh_argv);
+        _exit(127);
+    }
+    if (pid > 0) {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            /* retry */
+        }
+    }
+}
+
 /* Configure ONLY ipu2_ic_prpvf:1 source pad (NEVER touch pad 0 sink, which stays
- * AYUV8_1X32 / 720x480 / field:seq-bt to preserve the rolling-shutter fix!). */
+ * configured by /init to preserve the CSI->VDIC / CSI->IC rolling-shutter fix!). */
 static int set_prpvf_source_pad_fmt(
     uint32_t code, uint32_t width, uint32_t height, uint32_t field, char *out_dev, size_t out_cap)
 {
@@ -382,6 +474,9 @@ static int set_prpvf_source_pad_fmt(
         return -1;
     }
     if (sfmt.format.code != code || sfmt.format.width != width || sfmt.format.height != height) {
+        return -1;
+    }
+    if (field == V4L2_FIELD_NONE && sfmt.format.field != V4L2_FIELD_NONE) {
         return -1;
     }
     return 0;
@@ -597,9 +692,35 @@ int main(int argc, char **argv) {
         : CAM_IPC_SOCK_PATH;
     const char *no_dmabuf_env = getenv("GREENLIGHT_CAM_NO_DMABUF");
     int allow_rg16_dmabuf = !(no_dmabuf_env != NULL && strcmp(no_dmabuf_env, "1") == 0);
+    const char *no_vdic_env = getenv("GREENLIGHT_CAM_NO_VDIC");
+    int force_no_vdic = (no_vdic_env != NULL && strcmp(no_vdic_env, "1") == 0);
 
-    cam_log("V4L2_CAM_START: dev=%s sock=%s shm=%s fmt=rg16_dmabuf_or_rgb565_shm stride=%u\n",
-            dev, cam_sock_path, SHM_PATH, CAM_SHM_SLOT_STRIDE);
+    uint32_t prpvf_sink_field = V4L2_FIELD_ANY;
+    char prpvf_sink_dev[64] = "";
+    int prpvf_sink_ok = (get_prpvf_sink_pad_field(
+        &prpvf_sink_field, prpvf_sink_dev, sizeof(prpvf_sink_dev)) == 0);
+    if (force_no_vdic && prpvf_sink_ok && prpvf_sink_field == V4L2_FIELD_NONE) {
+        /* Explicit bench A/B override before opening /dev/video6: re-wire graph to weave_30i. */
+        trigger_vdic_weave_fallback("env_no_vdic");
+        prpvf_sink_ok = (get_prpvf_sink_pad_field(
+            &prpvf_sink_field, prpvf_sink_dev, sizeof(prpvf_sink_dev)) == 0);
+    }
+    CamPipelineMode pipe_mode = cam_pipeline_detect_from_prpvf_sink(
+        prpvf_sink_ok, prpvf_sink_field, force_no_vdic);
+    CamPipelineConfig pipe_cfg = cam_pipeline_config_for_mode(pipe_mode);
+    const char *vdic_fallback_reason = NULL;
+
+    cam_log("V4L2_CAM_START: dev=%s sock=%s shm=%s deint=%s bufs=%u target_fps_x10=%u fmt=rg16_dmabuf_or_rgb565_shm stride=%u\n",
+            dev, cam_sock_path, SHM_PATH, pipe_cfg.mode_name, pipe_cfg.num_mmap_bufs,
+            pipe_cfg.nominal_fps_x10, CAM_SHM_SLOT_STRIDE);
+    cam_log("V4L2_CAM_PIPE: deint=%s prpvf_sink=%s sink_ok=%d sink_field=%u no_vdic=%d\n",
+            pipe_cfg.mode_name,
+            (prpvf_sink_dev[0] != '\0') ? prpvf_sink_dev : "absent",
+            prpvf_sink_ok, prpvf_sink_field, force_no_vdic);
+
+    if (pipe_cfg.mode == CAM_PIPE_VDIC_60P) {
+        assert_vdic_high_motion();
+    }
 
     int shm_fd = open(SHM_PATH, O_RDWR | O_CREAT, 0660);
     if (shm_fd < 0) {
@@ -645,11 +766,12 @@ int main(int argc, char **argv) {
         cam_log("V4L2_CAM_WARN: VIDIOC_S_STD(NTSC) ignored (%s)\n", strerror(errno));
     }
 
-    /* Zero-copy Drive #9 path (proven live on i.MX6Q + Mesa Etnaviv GC2000):
-     *   1. Leave ipu2_ic_prpvf:0 sink UNTOUCHED (AYUV8_1X32 / 720x480 / field:seq-bt).
-     *   2. Set ipu2_ic_prpvf:1 source to ARGB8888_1X32 / 800x480 / field:seq-bt via VIDIOC_SUBDEV_S_FMT
-     *      so IPU2 IC does BT.601 YUV->RGB CSC + 720->800 horizontal upscale in hardware for free.
-     *   3. Set /dev/video6 to 800x480 V4L2_PIX_FMT_RGB565 (DRM 'RG16') INTERLACED_BT (field=9).
+    /* Zero-copy Drive #9/#68 path (proven live on i.MX6Q + Mesa Etnaviv GC2000):
+     *   1. Leave ipu2_ic_prpvf:0 sink UNTOUCHED (field:none for VDIC 60p, field:seq-bt for weave 30i).
+     *   2. Set ipu2_ic_prpvf:1 source to ARGB8888_1X32 / 800x480 / pipe_cfg.prpvf_src_field via
+     *      VIDIOC_SUBDEV_S_FMT so IPU2 IC does BT.601 YUV->RGB CSC + 720->800 horizontal upscale in hardware.
+     *   3. Set /dev/video6 to 800x480 V4L2_PIX_FMT_RGB565 (DRM 'RG16') with pipe_cfg.capture_field_primary
+     *      (V4L2_FIELD_NONE for VDIC 60p progressive, V4L2_FIELD_INTERLACED_BT for weave 30i).
      * If any step fails (or GREENLIGHT_CAM_NO_DMABUF=1), restore pad 1 to AYUV8_1X32/720x480 and
      * fall back seamlessly to the proven 720x480 UYVY -> RGB565 ping-pong SHM path! */
     struct v4l2_format fmt;
@@ -659,7 +781,7 @@ int main(int argc, char **argv) {
         if (set_prpvf_source_pad_fmt(MEDIA_BUS_FMT_ARGB8888_1X32,
                                      CAM_RG16_WIDTH,
                                      CAM_RG16_HEIGHT,
-                                     V4L2_FIELD_SEQ_BT,
+                                     pipe_cfg.prpvf_src_field,
                                      prpvf_sd_path,
                                      sizeof(prpvf_sd_path)) == 0) {
             memset(&fmt, 0, sizeof(fmt));
@@ -667,32 +789,34 @@ int main(int argc, char **argv) {
             fmt.fmt.pix.width = CAM_RG16_WIDTH;
             fmt.fmt.pix.height = CAM_RG16_HEIGHT;
             fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_RGB565;
-            fmt.fmt.pix.field = V4L2_FIELD_INTERLACED_BT;
+            fmt.fmt.pix.field = pipe_cfg.capture_field_primary;
             int sfmt_rc = xioctl(fd, VIDIOC_S_FMT, &fmt);
-            if (sfmt_rc < 0) {
+            if (sfmt_rc < 0 && pipe_cfg.capture_field_fallback != pipe_cfg.capture_field_primary) {
                 memset(&fmt, 0, sizeof(fmt));
                 fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
                 fmt.fmt.pix.width = CAM_RG16_WIDTH;
                 fmt.fmt.pix.height = CAM_RG16_HEIGHT;
                 fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_RGB565;
-                fmt.fmt.pix.field = V4L2_FIELD_INTERLACED;
+                fmt.fmt.pix.field = pipe_cfg.capture_field_fallback;
                 sfmt_rc = xioctl(fd, VIDIOC_S_FMT, &fmt);
             }
             if (sfmt_rc == 0
                 && fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_RGB565
                 && fmt.fmt.pix.width == CAM_RG16_WIDTH
                 && fmt.fmt.pix.height == CAM_RG16_HEIGHT
-                && fmt.fmt.pix.bytesperline >= CAM_RG16_STRIDE) {
+                && fmt.fmt.pix.bytesperline >= CAM_RG16_STRIDE
+                && cam_pipeline_capture_field_ok(pipe_cfg.mode, fmt.fmt.pix.field)) {
                 rg16_capture = 1;
-                cam_log("V4L2_CAM_RG16: prpvf=%s:1 ARGB8888_1X32/800x480 -> RGB565 bpl=%u size=%u field=%u\n",
-                        prpvf_sd_path, fmt.fmt.pix.bytesperline, fmt.fmt.pix.sizeimage, fmt.fmt.pix.field);
+                cam_log("V4L2_CAM_RG16: prpvf=%s:1 ARGB8888_1X32/800x480 -> RGB565 bpl=%u size=%u field=%u deint=%s\n",
+                        prpvf_sd_path, fmt.fmt.pix.bytesperline, fmt.fmt.pix.sizeimage,
+                        fmt.fmt.pix.field, pipe_cfg.mode_name);
             } else {
                 cam_log("V4L2_CAM_WARN: VIDIOC_S_FMT 800x480 RGB565 rejected (%s); reverting prpvf:1 to 720x480 AYUV\n",
                         (sfmt_rc < 0) ? strerror(errno) : "format_mismatch");
                 (void)set_prpvf_source_pad_fmt(MEDIA_BUS_FMT_AYUV8_1X32,
                                                REQ_SRC_W,
                                                REQ_SRC_H,
-                                               V4L2_FIELD_SEQ_BT,
+                                               pipe_cfg.prpvf_src_field,
                                                NULL,
                                                0u);
             }
@@ -704,29 +828,33 @@ int main(int argc, char **argv) {
         (void)set_prpvf_source_pad_fmt(MEDIA_BUS_FMT_AYUV8_1X32,
                                        REQ_SRC_W,
                                        REQ_SRC_H,
-                                       V4L2_FIELD_SEQ_BT,
+                                       pipe_cfg.prpvf_src_field,
                                        NULL,
                                        0u);
     }
 
     if (!rg16_capture) {
-        /* Configure 720x480 UYVY INTERLACED_BT (field=9) directly via VIDIOC_S_FMT so imx-ic-prpencvf
-         * sets interweave_swap=true against ipu2_ic_prpvf:1 field:seq-bt (fallback: INTERLACED -> G_FMT). */
+        /* Configure 720x480 UYVY with mode-matched field (V4L2_FIELD_NONE for VDIC 60p progressive,
+         * V4L2_FIELD_INTERLACED_BT -> INTERLACED -> G_FMT for weave 30i). */
         memset(&fmt, 0, sizeof(fmt));
         fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         fmt.fmt.pix.width = REQ_SRC_W;
         fmt.fmt.pix.height = REQ_SRC_H;
         fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_UYVY;
-        fmt.fmt.pix.field = V4L2_FIELD_INTERLACED_BT;
+        fmt.fmt.pix.field = pipe_cfg.capture_field_primary;
         if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
-            memset(&fmt, 0, sizeof(fmt));
-            fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            fmt.fmt.pix.width = REQ_SRC_W;
-            fmt.fmt.pix.height = REQ_SRC_H;
-            fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_UYVY;
-            fmt.fmt.pix.field = V4L2_FIELD_INTERLACED;
-            if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
-                cam_log("V4L2_CAM_WARN: VIDIOC_S_FMT 720x480 UYVY interlaced failed (%s); falling back to VIDIOC_G_FMT\n",
+            int fallback_ok = 0;
+            if (pipe_cfg.capture_field_fallback != pipe_cfg.capture_field_primary) {
+                memset(&fmt, 0, sizeof(fmt));
+                fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                fmt.fmt.pix.width = REQ_SRC_W;
+                fmt.fmt.pix.height = REQ_SRC_H;
+                fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_UYVY;
+                fmt.fmt.pix.field = pipe_cfg.capture_field_fallback;
+                fallback_ok = (xioctl(fd, VIDIOC_S_FMT, &fmt) == 0);
+            }
+            if (!fallback_ok) {
+                cam_log("V4L2_CAM_WARN: VIDIOC_S_FMT 720x480 UYVY failed (%s); falling back to VIDIOC_G_FMT\n",
                         strerror(errno));
                 memset(&fmt, 0, sizeof(fmt));
                 fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -735,6 +863,9 @@ int main(int argc, char **argv) {
                     if (i2c_fd >= 0) close(i2c_fd);
                     close(fd);
                     munmap(shm, CAM_SHM_TOTAL_BYTES);
+                    if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
+                        trigger_vdic_weave_fallback("g_fmt_failed");
+                    }
                     return 1;
                 }
             }
@@ -746,11 +877,11 @@ int main(int argc, char **argv) {
     int bpl = (int)fmt.fmt.pix.bytesperline;
     uint32_t pixfmt = fmt.fmt.pix.pixelformat;
     uint32_t field = fmt.fmt.pix.field;
-    cam_log("V4L2_CAM_FMT: dev=%s %dx%d bpl=%d sizeimage=%u field=%u fmt=%c%c%c%c rg16=%d\n",
+    cam_log("V4L2_CAM_FMT: dev=%s %dx%d bpl=%d sizeimage=%u field=%u fmt=%c%c%c%c rg16=%d deint=%s\n",
             dev, src_w, src_h, bpl, fmt.fmt.pix.sizeimage, field,
             (char)(pixfmt & 0xff), (char)((pixfmt >> 8) & 0xff),
             (char)((pixfmt >> 16) & 0xff), (char)((pixfmt >> 24) & 0xff),
-            rg16_capture);
+            rg16_capture, pipe_cfg.mode_name);
 
     size_t row_bytes = (size_t)src_w * 2u;
     int shm_out_w = rg16_capture ? (int)CAM_SHM_FALLBACK_W : src_w;
@@ -767,6 +898,9 @@ int main(int argc, char **argv) {
         if (i2c_fd >= 0) close(i2c_fd);
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
+        if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
+            trigger_vdic_weave_fallback("invalid_geometry");
+        }
         return 1;
     }
     if (!rg16_capture && pixfmt != V4L2_PIX_FMT_UYVY && pixfmt != V4L2_PIX_FMT_YUYV) {
@@ -774,6 +908,9 @@ int main(int argc, char **argv) {
         if (i2c_fd >= 0) close(i2c_fd);
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
+        if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
+            trigger_vdic_weave_fallback("unsupported_pixfmt");
+        }
         return 1;
     }
     int is_yuyv = (pixfmt == V4L2_PIX_FMT_YUYV);
@@ -866,14 +1003,17 @@ int main(int argc, char **argv) {
 
     struct v4l2_requestbuffers req;
     memset(&req, 0, sizeof(req));
-    req.count = NUM_MMAP_BUFS;
+    req.count = pipe_cfg.num_mmap_bufs;
     req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     req.memory = V4L2_MEMORY_MMAP;
     if (xioctl(fd, VIDIOC_REQBUFS, &req) < 0 || req.count == 0) {
-        cam_log("V4L2_CAM_ERR: VIDIOC_REQBUFS(%u) failed: %s\n", NUM_MMAP_BUFS, strerror(errno));
+        cam_log("V4L2_CAM_ERR: VIDIOC_REQBUFS(%u) failed: %s\n", pipe_cfg.num_mmap_bufs, strerror(errno));
         if (i2c_fd >= 0) close(i2c_fd);
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
+        if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
+            trigger_vdic_weave_fallback("reqbufs_failed");
+        }
         return 1;
     }
 
@@ -885,6 +1025,8 @@ int main(int argc, char **argv) {
     }
     int ipc_fd = -1;
     int dmabuf_ready = 0;
+    enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    int stream_active = 0;
     unsigned nbufs = (req.count < CAM_DMABUF_MAX_BUFS) ? req.count : CAM_DMABUF_MAX_BUFS;
     size_t min_frame_bytes = (size_t)bpl * (size_t)src_h;
     int all_expbuf_ok = (rg16_capture && nbufs > CAM_DMABUF_MIN_V4L2_QUEUED);
@@ -896,10 +1038,16 @@ int main(int argc, char **argv) {
         b.index = i;
         if (xioctl(fd, VIDIOC_QUERYBUF, &b) < 0) {
             cam_log("V4L2_CAM_ERR: VIDIOC_QUERYBUF[%u] failed: %s\n", i, strerror(errno));
+            if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
+                vdic_fallback_reason = "buf_setup_failed";
+            }
             goto cleanup;
         }
         if (b.length < min_frame_bytes) {
             cam_log("V4L2_CAM_ERR: buffer[%u] length %u < required %zu\n", i, b.length, min_frame_bytes);
+            if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
+                vdic_fallback_reason = "buf_setup_failed";
+            }
             goto cleanup;
         }
         blens[i] = b.length;
@@ -907,6 +1055,9 @@ int main(int argc, char **argv) {
         if (bufs[i] == MAP_FAILED) {
             bufs[i] = NULL;
             cam_log("V4L2_CAM_ERR: mmap buf[%u] failed: %s\n", i, strerror(errno));
+            if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
+                vdic_fallback_reason = "buf_setup_failed";
+            }
             goto cleanup;
         }
         if (all_expbuf_ok) {
@@ -926,6 +1077,9 @@ int main(int argc, char **argv) {
         }
         if (xioctl(fd, VIDIOC_QBUF, &b) < 0) {
             cam_log("V4L2_CAM_ERR: initial VIDIOC_QBUF[%u] failed: %s\n", i, strerror(errno));
+            if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
+                vdic_fallback_reason = "buf_setup_failed";
+            }
             goto cleanup;
         }
     }
@@ -940,21 +1094,26 @@ int main(int argc, char **argv) {
         }
     }
 
-    enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (xioctl(fd, VIDIOC_STREAMON, &type) < 0) {
         cam_log("V4L2_CAM_ERR: VIDIOC_STREAMON failed: %s\n", strerror(errno));
+        if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
+            vdic_fallback_reason = "streamon_failed";
+        }
         goto cleanup;
     }
+    stream_active = 1;
+    uint64_t streamon_ms = mono_ms();
     if (fim_enabled) {
         (void)drain_fim_events(fd);
     }
-    cam_log("V4L2_CAM_STREAMON: bufs=%u i2c=%s fim=%d rg16=%d expbuf=%d\n",
-            nbufs, (i2c_fd >= 0) ? "ok" : "absent", fim_enabled, rg16_capture, dmabuf_ready);
+    cam_log("V4L2_CAM_STREAMON: bufs=%u i2c=%s fim=%d rg16=%d expbuf=%d deint=%s\n",
+            nbufs, (i2c_fd >= 0) ? "ok" : "absent", fim_enabled, rg16_capture, dmabuf_ready,
+            pipe_cfg.mode_name);
 
     hdr->magic = CAM_SHM_MAGIC;
     hdr->width = (uint32_t)shm_out_w;
     hdr->height = (uint32_t)src_h;
-    hdr->fps_x10 = 300u;
+    hdr->fps_x10 = pipe_cfg.nominal_fps_x10;
     hdr->provider_kind = 3u;
     hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
     hdr->reserved[3] = 0u;
@@ -977,7 +1136,7 @@ int main(int argc, char **argv) {
     uint64_t dma_frames = 0u;
     uint64_t rate_window_ms = mono_ms();
     uint64_t rate_window_dma = 0u;
-    uint32_t last_fps_x10 = 300u;
+    uint32_t last_fps_x10 = pipe_cfg.nominal_fps_x10;
     CamResyncState resync;
     cam_resync_init(&resync);
     int post_restart_drop = 0;
@@ -1043,7 +1202,21 @@ int main(int argc, char **argv) {
         }
 
         if (pr == 0) {
+            if (cam_pipeline_vdic_startup_timed_out(pipe_cfg.mode, dma_frames, streamon_ms, mono_ms())) {
+                vdic_fallback_reason = "first_frame_timeout";
+                break;
+            }
             continue;
+        }
+
+        if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0
+            && (pfds[0].revents & POLLIN) == 0) {
+            cam_log("V4L2_CAM_ERR: v4l2 poll error revents=0x%x dma=%llu\n",
+                    (unsigned)pfds[0].revents, (unsigned long long)dma_frames);
+            if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, dma_frames)) {
+                vdic_fallback_reason = "poll_err_before_first_frame";
+            }
+            break;
         }
 
         /* Drain i.MX6Q FIM rolling/vertical-sync events (bounded per Reverse engagement!) */
@@ -1070,7 +1243,7 @@ int main(int argc, char **argv) {
                 cam_resync_record_fim(&resync, mono_ms());
                 rate_window_ms = mono_ms();
                 rate_window_dma = dma_frames;
-                post_restart_drop = POST_RESTART_DROP_FRAMES;
+                post_restart_drop = pipe_cfg.post_restart_drop_frames;
                 logged_locked = 0;
                 continue;
             } else if (cam_resync_fim_cap_reached(&resync) && !resync.fim_cap_logged) {
@@ -1094,6 +1267,9 @@ int main(int argc, char **argv) {
                 continue;
             }
             cam_log("V4L2_CAM_ERR: VIDIOC_DQBUF failed: %s\n", strerror(errno));
+            if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, dma_frames)) {
+                vdic_fallback_reason = "dqbuf_err_before_first_frame";
+            }
             break;
         }
         if (b.index >= nbufs || bufs[b.index] == NULL) {
@@ -1126,7 +1302,7 @@ int main(int argc, char **argv) {
                 cam_resync_record_buf_err(&resync, mono_ms());
                 rate_window_ms = mono_ms();
                 rate_window_dma = dma_frames;
-                post_restart_drop = POST_RESTART_DROP_FRAMES;
+                post_restart_drop = pipe_cfg.post_restart_drop_frames;
                 logged_locked = 0;
                 continue;
             }
@@ -1160,7 +1336,7 @@ int main(int argc, char **argv) {
                         cam_resync_record_bg_in_lock_snap(&resync, mono_ms());
                         rate_window_ms = mono_ms();
                         rate_window_dma = dma_frames;
-                        post_restart_drop = POST_RESTART_DROP_FRAMES;
+                        post_restart_drop = pipe_cfg.post_restart_drop_frames;
                         logged_locked = 0;
                         continue;
                     }
@@ -1221,7 +1397,7 @@ int main(int argc, char **argv) {
                     seq++;
                     (void)cam_dmabuf_ring_mark_presented(&dmabuf_ring, b.index);
                     presented_zero_copy = 1;
-                    if (seq == 1u || (seq % 150u) == 0u) {
+                    if (seq == 1u || (seq % pipe_cfg.log_frame_interval) == 0u) {
                         uint64_t now_ms = mono_ms();
                         uint32_t fps_x10 = (seq == 1u)
                             ? 0u
@@ -1232,9 +1408,9 @@ int main(int argc, char **argv) {
                         }
                         rate_window_ms = now_ms;
                         rate_window_dma = dma_frames;
-                        cam_log("V4L2_CAM_FRAME: seq=%u dma=%llu bytes=%u sig=%u mode=dmabuf_rg16 buf=%u held=%u fps_x10=%u\n",
+                        cam_log("V4L2_CAM_FRAME: seq=%u dma=%llu bytes=%u sig=%u mode=dmabuf_rg16 deint=%s buf=%u held=%u fps_x10=%u\n",
                                 seq, (unsigned long long)dma_frames, b.bytesused, sig_state,
-                                b.index, dmabuf_ring.held_count, fps_x10);
+                                pipe_cfg.mode_name, b.index, dmabuf_ring.held_count, fps_x10);
                     }
                 }
             }
@@ -1272,10 +1448,11 @@ int main(int argc, char **argv) {
                 memcpy(slot_px + (size_t)dy * (size_t)shm_out_w, line_rgb565, rgb565_row_bytes);
             }
 
-            cam_shm_publish_slot(shm, next_slot, (uint32_t)shm_out_w, (uint32_t)src_h, sig_state, &seq);
+            cam_shm_publish_slot_with_fps(
+                shm, next_slot, (uint32_t)shm_out_w, (uint32_t)src_h, last_fps_x10, sig_state, &seq);
             current_slot = next_slot;
 
-            if (seq == 1u || (seq % 150u) == 0u) {
+            if (seq == 1u || (seq % pipe_cfg.log_frame_interval) == 0u) {
                 uint64_t now_ms = mono_ms();
                 uint32_t fps_x10 = (seq == 1u)
                     ? 0u
@@ -1286,10 +1463,11 @@ int main(int argc, char **argv) {
                 }
                 rate_window_ms = now_ms;
                 rate_window_dma = dma_frames;
-                cam_log("V4L2_CAM_FRAME: seq=%u dma=%llu bytes=%u sig=%u slot=%u fps_x10=%u\n",
-                        seq, (unsigned long long)dma_frames, b.bytesused, sig_state, next_slot, fps_x10);
+                cam_log("V4L2_CAM_FRAME: seq=%u dma=%llu bytes=%u sig=%u slot=%u deint=%s fps_x10=%u\n",
+                        seq, (unsigned long long)dma_frames, b.bytesused, sig_state, next_slot,
+                        pipe_cfg.mode_name, fps_x10);
             }
-        } else if (!presented_zero_copy && (dma_frames % 300u) == 0u) {
+        } else if (!presented_zero_copy && (dma_frames % pipe_cfg.warm_dma_log_interval) == 0u) {
             uint64_t now_ms = mono_ms();
             uint32_t fps_x10 = cam_measure_fps_x10(
                 (uint32_t)(dma_frames - rate_window_dma),
@@ -1299,9 +1477,9 @@ int main(int argc, char **argv) {
             }
             rate_window_ms = now_ms;
             rate_window_dma = dma_frames;
-            cam_log("V4L2_CAM_WARM_DMA: dma=%llu published_seq=%u bytes=%u ipc=%d held=%u fps_x10=%u\n",
+            cam_log("V4L2_CAM_WARM_DMA: dma=%llu published_seq=%u bytes=%u ipc=%d held=%u deint=%s fps_x10=%u\n",
                     (unsigned long long)dma_frames, seq, b.bytesused,
-                    (ipc_fd >= 0) ? 1 : 0, dmabuf_ring.held_count, fps_x10);
+                    (ipc_fd >= 0) ? 1 : 0, dmabuf_ring.held_count, pipe_cfg.mode_name, fps_x10);
         }
 
         if (!presented_zero_copy) {
@@ -1327,9 +1505,15 @@ int main(int argc, char **argv) {
         ipc_fd = -1;
     }
     xioctl(fd, VIDIOC_STREAMOFF, &type);
-    cam_log("V4L2_CAM_STOP: published_seq=%u dma=%llu\n", seq, (unsigned long long)dma_frames);
+    stream_active = 0;
+    cam_log("V4L2_CAM_STOP: published_seq=%u dma=%llu deint=%s\n",
+            seq, (unsigned long long)dma_frames, pipe_cfg.mode_name);
 
 cleanup:
+    if (stream_active && fd >= 0) {
+        xioctl(fd, VIDIOC_STREAMOFF, &type);
+        stream_active = 0;
+    }
     if (ipc_fd >= 0) {
         close(ipc_fd);
     }
@@ -1344,7 +1528,14 @@ cleanup:
     if (i2c_fd >= 0) {
         close(i2c_fd);
     }
-    close(fd);
+    if (fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
     munmap(shm, CAM_SHM_TOTAL_BYTES);
+    if (vdic_fallback_reason != NULL && !g_stop) {
+        trigger_vdic_weave_fallback(vdic_fallback_reason);
+        return 1;
+    }
     return g_stop ? 0 : 1;
 }

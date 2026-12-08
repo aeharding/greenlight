@@ -148,9 +148,15 @@ static inline uint16_t *cam_shm_slot_pixels(uint8_t *shm, uint32_t slot) {
     return (uint16_t *)(shm + cam_shm_slot_offset(slot));
 }
 
-/* Lock-free publish protocol: caller MUST finish writing all rows of `slot` BEFORE calling. */
-static inline void cam_shm_publish_slot(
-    uint8_t *shm, uint32_t slot, uint32_t width, uint32_t height, uint32_t sig_state, uint32_t *seq_io)
+/* Lock-free publish protocol with explicit fps_x10: caller MUST finish writing all rows of `slot` BEFORE calling. */
+static inline void cam_shm_publish_slot_with_fps(
+    uint8_t *shm,
+    uint32_t slot,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps_x10,
+    uint32_t sig_state,
+    uint32_t *seq_io)
 {
     CamProjectionHeader *hdr = (CamProjectionHeader *)shm;
     uint32_t s = slot & 1u;
@@ -159,7 +165,7 @@ static inline void cam_shm_publish_slot(
     hdr->magic = CAM_SHM_MAGIC;
     hdr->width = width;
     hdr->height = height;
-    hdr->fps_x10 = 300u;
+    hdr->fps_x10 = (fps_x10 > 0u) ? fps_x10 : 300u;
     hdr->provider_kind = 3u;
     hdr->reserved[2] = sig_state;
     hdr->reserved[3] = s;
@@ -169,6 +175,13 @@ static inline void cam_shm_publish_slot(
     hdr->frame_seq = ++(*seq_io);
     hdr->active = 1u;
     __sync_synchronize();
+}
+
+/* Legacy 30.0 fps convenience wrapper preserving exact existing API contract. */
+static inline void cam_shm_publish_slot(
+    uint8_t *shm, uint32_t slot, uint32_t width, uint32_t height, uint32_t sig_state, uint32_t *seq_io)
+{
+    cam_shm_publish_slot_with_fps(shm, slot, width, height, 300u, sig_state, seq_io);
 }
 
 #endif /* GREENLIGHT_CAM_SHM_RGB565_H */
