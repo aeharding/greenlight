@@ -16,7 +16,9 @@ use crate::prewake::{
     PreWakeRuntimeConfig, PreWakeVipBridge, VipPowerdownDecision, load_atod_calibration_file,
     load_door_unlock_rule_file,
 };
-use crate::reverse_gpio::DualSourceReverse;
+use crate::reverse_gpio::{
+    DualSourceReverse, VIP_REVERSE_ENTRY_DEBOUNCE_MS, VipReverseDebouncer,
+};
 use greenlight_daemon::system_lifecycle::{
     SystemLifecycleController, VehicleSafetyTelemetry, monotonic_now_ms,
 };
@@ -354,6 +356,10 @@ pub(crate) struct CarPlayAudioDemand {
     pub call_active: bool,
     pub speech_active: bool,
     pub nav_active: bool,
+    /// True while Kodo's Volume HUD slider is visible (`vol_phase != VolHudPhase::Hidden`).
+    /// Keeps Bose/TAU latched on an active non-Media stream (Nav/Siri/Call) until BOTH the
+    /// prompt ends AND the Volume HUD slider dismisses (~3 s).
+    pub hud_hold_active: bool,
 }
 
 impl CarPlayAudioDemand {
@@ -361,6 +367,7 @@ impl CarPlayAudioDemand {
     const BIT_CALL: u8 = 1 << 1;
     const BIT_SPEECH: u8 = 1 << 2;
     const BIT_NAV: u8 = 1 << 3;
+    const BIT_HUD_HOLD: u8 = 1 << 4;
 
     pub const fn encode_u8(self) -> u8 {
         let mut bits = 0u8;
@@ -376,6 +383,9 @@ impl CarPlayAudioDemand {
         if self.nav_active {
             bits |= Self::BIT_NAV;
         }
+        if self.hud_hold_active {
+            bits |= Self::BIT_HUD_HOLD;
+        }
         bits
     }
 
@@ -385,6 +395,7 @@ impl CarPlayAudioDemand {
             call_active: (bits & Self::BIT_CALL) != 0,
             speech_active: (bits & Self::BIT_SPEECH) != 0,
             nav_active: (bits & Self::BIT_NAV) != 0,
+            hud_hold_active: (bits & Self::BIT_HUD_HOLD) != 0,
         }
     }
 }
@@ -1223,7 +1234,7 @@ struct TauAudioStreamRouter {
 }
 
 impl TauAudioStreamRouter {
-    fn desired_mode(demand: CarPlayAudioDemand) -> TauActiveAudioMode {
+    fn desired_mode(&self, demand: CarPlayAudioDemand) -> TauActiveAudioMode {
         if !demand.connected {
             return TauActiveAudioMode::Media;
         }
@@ -1233,6 +1244,11 @@ impl TauAudioStreamRouter {
             TauActiveAudioMode::Siri
         } else if demand.nav_active {
             TauActiveAudioMode::Navigation
+        } else if demand.hud_hold_active && self.current != TauActiveAudioMode::Media {
+            // Keep Bose/TAU latched on Navigation/Siri/Call while the Volume HUD slider is still
+            // open (~3 s) even after a short voice prompt finishes, so volume turns and Music mute
+            // stay continuously locked on that stream until the slider dismisses.
+            self.current
         } else {
             TauActiveAudioMode::Media
         }
@@ -1247,7 +1263,7 @@ impl TauAudioStreamRouter {
         if !cmumedia_routed {
             return None;
         }
-        let target = Self::desired_mode(demand);
+        let target = self.desired_mode(demand);
         if target == self.current {
             return None;
         }
@@ -1328,14 +1344,15 @@ impl TauAudioStreamRouter {
 
 fn log_tau_stream_transition(tr: TauStreamTransition) {
     gl_log!(
-        "VIP_TAU_AUDIO_STREAM: {:?} -> {:?} (frames={} connected={} call={} speech={} nav={})",
+        "VIP_TAU_AUDIO_STREAM: {:?} -> {:?} (frames={} connected={} call={} speech={} nav={} hud_hold={})",
         tr.from,
         tr.to,
         tr.frames_queued,
         tr.demand.connected,
         tr.demand.call_active,
         tr.demand.speech_active,
-        tr.demand.nav_active
+        tr.demand.nav_active,
+        tr.demand.hud_hold_active
     );
 }
 
@@ -1594,6 +1611,61 @@ fn maybe_sleep_for_postdrive(
     false
 }
 
+/// Apply a debounced VIP VehicleBus Reverse edge (`0x0118` / `0x00c0` after 180 ms entry filter)
+/// to [`DualSourceReverse`], CarPlay HID lockout, lifecycle telemetry, `/run/greenlight/reverse-active`,
+/// and [`CameraPowerPolicy`].
+#[allow(clippy::too_many_arguments)]
+fn apply_debounced_vip_reverse_edge(
+    engaged: bool,
+    now_ms: u64,
+    state: &mut vip::VipLinkState,
+    args: &VipThreadArgs,
+    direct_hid_sock: Option<&UdpSocket>,
+    vip_rec: &FlightEmitter,
+    last_lc_rev: &mut bool,
+    cam_pwr_policy: &mut CameraPowerPolicy,
+    last_cam_pwr_en: &mut Option<bool>,
+    cam_edge_powerdown: bool,
+) {
+    if args.dual_rev.update_vip(engaged) {
+        sync_carplay_hid_live(
+            false,
+            &args.dual_rev,
+            &args.carplay_flag,
+            &args.carplay_hid,
+            direct_hid_sock,
+            vip_rec,
+        );
+    }
+    let rev_edge = args.dual_rev.is_effective_reverse();
+    if let Ok(mut lc) = args.lifecycle.lock() {
+        lc.telemetry_mut().reverse_active = rev_edge;
+    }
+    if rev_edge != *last_lc_rev {
+        *last_lc_rev = rev_edge;
+        if let Err(e) =
+            write_reverse_active_marker(Path::new(REVERSE_ACTIVE_MARKER_PATH), rev_edge)
+        {
+            gl_warn!("VIP_REVERSE_MARKER_WARN: {e}");
+        }
+    }
+    let cam_edge_spd = state.wheel_speed_kph_x10();
+    if let Some((en, reason)) = sync_camera_power_policy(
+        state,
+        cam_pwr_policy,
+        CameraPowerInputs {
+            now_ms,
+            reverse_active: rev_edge,
+            powerdown_or_sleep: cam_edge_powerdown,
+            camera_detected_now: args.camera_detected.load(Ordering::Acquire),
+            speed_kph_x10: cam_edge_spd,
+        },
+        last_cam_pwr_en,
+    ) {
+        gl_log!("VIP_CAM_PWR_EN: enabled={en} reason={reason} (0x004b queued on vip edge)");
+    }
+}
+
 /// Spawn the Renesas VIP SPI + 400 ms `DO_WDI` hardware watchdog thread.
 pub(crate) fn spawn_vip_thread(args: VipThreadArgs) -> thread::JoinHandle<()> {
     thread::spawn(move || {
@@ -1668,7 +1740,8 @@ fn run_daemon_vip_loop(
     state.enqueue_startup_handshake();
     let mut cam_pwr_policy = CameraPowerPolicy::new();
     let mut last_cam_pwr_en: Option<bool> = None;
-    let init_rev_now = state.is_bus_reverse_engaged() || args.dual_rev.is_effective_reverse();
+    let mut vip_rev_debouncer = VipReverseDebouncer::default();
+    let init_rev_now = args.dual_rev.is_effective_reverse();
     if let Ok(mut lc) = args.lifecycle.lock() {
         let t = lc.telemetry_mut();
         t.reverse_active = init_rev_now;
@@ -1693,7 +1766,7 @@ fn run_daemon_vip_loop(
     frame_logger.record_gpio43_edge(
         0,
         init_rev_now,
-        state.is_bus_reverse_engaged() || args.dual_rev.is_hardware_reverse(),
+        args.dual_rev.is_hardware_reverse(),
         last_gpio_edges,
     );
     let init_cam_powerdown =
@@ -1714,8 +1787,7 @@ fn run_daemon_vip_loop(
         gl_log!("VIP_CAM_PWR_EN: enabled={en} reason={reason} (0x004b queued at startup)");
     }
 
-    let mut last_postdrive_rev =
-        state.is_bus_reverse_engaged() || args.dual_rev.is_hardware_reverse();
+    let mut last_postdrive_rev = args.dual_rev.is_hardware_reverse();
     let mut postdrive_rt: Option<PostDriveRuntime> = if args.postdrive_cfg.enabled {
         let mut rt = PostDriveRuntime::start_native(&args.postdrive_cfg);
         let cal = rt
@@ -1829,14 +1901,14 @@ fn run_daemon_vip_loop(
         }
 
         wdi.kick_if_due(&args.telemetry);
-        let loop_rev_now = state.is_bus_reverse_engaged() || args.dual_rev.is_effective_reverse();
+        let loop_rev_now = args.dual_rev.is_effective_reverse();
         let cur_gpio_edges = args.dual_rev.gpio_edges();
         if cur_gpio_edges != last_gpio_edges {
             last_gpio_edges = cur_gpio_edges;
             frame_logger.record_gpio43_edge(
                 started.elapsed().as_millis() as u64,
                 loop_rev_now,
-                state.is_bus_reverse_engaged() || args.dual_rev.is_hardware_reverse(),
+                args.dual_rev.is_hardware_reverse(),
                 cur_gpio_edges,
             );
         }
@@ -1882,7 +1954,8 @@ fn run_daemon_vip_loop(
             && args.persist_rt.is_quiesce_idle()
         {
             let now_ms = started.elapsed().as_millis() as u64;
-            let rev_now = state.is_bus_reverse_engaged() || args.dual_rev.is_hardware_reverse();
+            let rev_now =
+                args.dual_rev.is_hardware_reverse() || vip_rev_debouncer.raw_engaged();
             let eff = pd.on_storage_quiesced(now_ms);
             let mut io = VipIo {
                 bus,
@@ -1894,11 +1967,16 @@ fn run_daemon_vip_loop(
             }
         }
 
+        let irq_wait_ms = if vip_rev_debouncer.is_pending_entry() {
+            20
+        } else {
+            50
+        };
         let got_irq = if initial_pending {
             initial_pending = false;
             true
         } else {
-            bus.wait_irq(50)
+            bus.wait_irq(irq_wait_ms)
         };
 
         if got_irq {
@@ -2080,50 +2158,30 @@ fn run_daemon_vip_loop(
                 let routing = power_arbiter.route_vip_event(ev, postdrive_acc_off_active);
                 match ev {
                     CarEvent::Camera(CameraEvent::ReverseChanged { engaged, .. }) => {
-                        if args.dual_rev.update_vip(*engaged) {
-                            sync_carplay_hid_live(
-                                false,
-                                &args.dual_rev,
-                                &args.carplay_flag,
-                                &args.carplay_hid,
+                        let rev_now_ms = started.elapsed().as_millis() as u64;
+                        let was_pending = vip_rev_debouncer.is_pending_entry();
+                        if let Some(debounced) = vip_rev_debouncer.on_raw_change(*engaged, rev_now_ms)
+                        {
+                            let cam_edge_powerdown = state.acc_off_seen
+                                || state.safe_shutdown_seen
+                                || (args.prewake_cfg.enabled && !power_arbiter.ever_saw_acc_on())
+                                || postdrive_acc_off_active;
+                            apply_debounced_vip_reverse_edge(
+                                debounced,
+                                rev_now_ms,
+                                &mut state,
+                                args,
                                 direct_hid_sock,
                                 vip_rec,
+                                &mut last_lc_rev,
+                                &mut cam_pwr_policy,
+                                &mut last_cam_pwr_en,
+                                cam_edge_powerdown,
                             );
-                        }
-                        let rev_edge =
-                            state.is_bus_reverse_engaged() || args.dual_rev.is_effective_reverse();
-                        if let Ok(mut lc) = args.lifecycle.lock() {
-                            lc.telemetry_mut().reverse_active = rev_edge;
-                        }
-                        if rev_edge != last_lc_rev {
-                            last_lc_rev = rev_edge;
-                            if let Err(e) = write_reverse_active_marker(
-                                Path::new(REVERSE_ACTIVE_MARKER_PATH),
-                                rev_edge,
-                            ) {
-                                gl_warn!("VIP_REVERSE_MARKER_WARN: {e}");
-                            }
-                        }
-                        let cam_edge_now_ms = started.elapsed().as_millis() as u64;
-                        let cam_edge_powerdown = state.acc_off_seen
-                            || state.safe_shutdown_seen
-                            || (args.prewake_cfg.enabled && !power_arbiter.ever_saw_acc_on())
-                            || postdrive_acc_off_active;
-                        let cam_edge_spd = state.wheel_speed_kph_x10();
-                        if let Some((en, reason)) = sync_camera_power_policy(
-                            &mut state,
-                            &mut cam_pwr_policy,
-                            CameraPowerInputs {
-                                now_ms: cam_edge_now_ms,
-                                reverse_active: rev_edge,
-                                powerdown_or_sleep: cam_edge_powerdown,
-                                camera_detected_now: args.camera_detected.load(Ordering::Acquire),
-                                speed_kph_x10: cam_edge_spd,
-                            },
-                            &mut last_cam_pwr_en,
-                        ) {
+                        } else if was_pending && !*engaged {
                             gl_log!(
-                                "VIP_CAM_PWR_EN: enabled={en} reason={reason} (0x004b queued on vip edge)"
+                                "VIP_REVERSE_GLITCH_FILTERED: raw 0x0118/0x00c0 dropped before {}ms debounce",
+                                VIP_REVERSE_ENTRY_DEBOUNCE_MS
                             );
                         }
                     }
@@ -2321,8 +2379,8 @@ fn run_daemon_vip_loop(
                 // Issue #4: Opt-in Layer-2 post-drive supervisor consumes HAL events directly.
                 if let Some(ref mut pd) = postdrive_rt {
                     let now_ms = started.elapsed().as_millis() as u64;
-                    let rev_now =
-                        state.is_bus_reverse_engaged() || args.dual_rev.is_hardware_reverse();
+                    let rev_now = args.dual_rev.is_hardware_reverse();
+                    let rev_sleep_guard = rev_now || vip_rev_debouncer.raw_engaged();
                     if rev_now != last_postdrive_rev {
                         last_postdrive_rev = rev_now;
                         let pre_rev_eff = pd.on_reverse_changed(now_ms, rev_now);
@@ -2337,7 +2395,7 @@ fn run_daemon_vip_loop(
                             pd,
                             &pre_rev_eff,
                             "postdrive_rev",
-                            rev_now,
+                            rev_sleep_guard,
                         ) {
                             return Ok(());
                         }
@@ -2369,7 +2427,7 @@ fn run_daemon_vip_loop(
                             pd,
                             &eff,
                             "postdrive",
-                            rev_now,
+                            rev_sleep_guard,
                         ) {
                             return Ok(());
                         }
@@ -2382,6 +2440,33 @@ fn run_daemon_vip_loop(
             } else {
                 acc_off_since = None;
             }
+        }
+
+        // Advance the 180 ms VIP 0x0118/0x00c0 Reverse entry debounce timer even when VIP SPI is idle.
+        let tick_rev_now_ms = started.elapsed().as_millis() as u64;
+        if let Some(debounced) = vip_rev_debouncer.tick(tick_rev_now_ms) {
+            gl_log!(
+                "VIP_REVERSE_DEBOUNCED_ENGAGE: engaged={debounced} after {}ms",
+                VIP_REVERSE_ENTRY_DEBOUNCE_MS
+            );
+            let cam_tick_powerdown = state.acc_off_seen
+                || state.safe_shutdown_seen
+                || (args.prewake_cfg.enabled && !power_arbiter.ever_saw_acc_on())
+                || postdrive_rt
+                    .as_ref()
+                    .is_some_and(PostDriveRuntime::is_acc_off_active);
+            apply_debounced_vip_reverse_edge(
+                debounced,
+                tick_rev_now_ms,
+                &mut state,
+                args,
+                direct_hid_sock,
+                vip_rec,
+                &mut last_lc_rev,
+                &mut cam_pwr_policy,
+                &mut last_cam_pwr_en,
+                cam_tick_powerdown,
+            );
         }
 
         // Advance the 600 ms 0x0242 fallback timer even when VIP goes idle after 0x0144.
@@ -2425,7 +2510,8 @@ fn run_daemon_vip_loop(
                 lifecycle_battery_gate,
             );
 
-            let rev_now = state.is_bus_reverse_engaged() || args.dual_rev.is_hardware_reverse();
+            let rev_now = args.dual_rev.is_hardware_reverse();
+            let rev_sleep_guard = rev_now || vip_rev_debouncer.raw_engaged();
             if rev_now != last_postdrive_rev {
                 last_postdrive_rev = rev_now;
                 let rev_eff = pd.on_reverse_changed(now_ms, rev_now);
@@ -2440,7 +2526,7 @@ fn run_daemon_vip_loop(
                     pd,
                     &rev_eff,
                     "postdrive_rev",
-                    rev_now,
+                    rev_sleep_guard,
                 ) {
                     return Ok(());
                 }
@@ -2460,7 +2546,7 @@ fn run_daemon_vip_loop(
                     pd,
                     &q_eff,
                     "postdrive_quiesce",
-                    rev_now,
+                    rev_sleep_guard,
                 ) {
                     return Ok(());
                 }
@@ -2472,13 +2558,21 @@ fn run_daemon_vip_loop(
                 state: &mut state,
                 wdi: &mut wdi,
             };
-            if maybe_sleep_for_postdrive(&mut io, args, pd, &tick_eff, "postdrive_tick", rev_now) {
+            if maybe_sleep_for_postdrive(
+                &mut io,
+                args,
+                pd,
+                &tick_eff,
+                "postdrive_tick",
+                rev_sleep_guard,
+            ) {
                 return Ok(());
             }
         }
 
-        // FMVSS 111: Never execute Safe_Shutdown / ACC-OFF / PreWake powerdown while Reverse is engaged!
-        let rev_now = state.is_bus_reverse_engaged() || args.dual_rev.is_hardware_reverse();
+        // FMVSS 111: Never execute Safe_Shutdown / ACC-OFF / PreWake powerdown while Reverse is
+        // engaged (including fail-closed inhibit while raw VIP 0x0118/0x00c0 is mid-debounce)!
+        let rev_now = args.dual_rev.is_hardware_reverse() || vip_rev_debouncer.raw_engaged();
         let pwr_decision = args.prewake_bridge.vip_powerdown_decision(
             rev_now,
             state.safe_shutdown_seen,
@@ -4000,13 +4094,14 @@ mod tests {
 
     #[test]
     fn carplay_audio_demand_bitmask_roundtrip_all_combinations() {
-        for bits in 0u8..16 {
+        for bits in 0u8..32 {
             let d = CarPlayAudioDemand::decode_u8(bits);
             assert_eq!(d.encode_u8(), bits);
             assert_eq!(d.connected, (bits & 1) != 0);
             assert_eq!(d.call_active, (bits & 2) != 0);
             assert_eq!(d.speech_active, (bits & 4) != 0);
             assert_eq!(d.nav_active, (bits & 8) != 0);
+            assert_eq!(d.hud_hold_active, (bits & 16) != 0);
         }
     }
 
@@ -4037,6 +4132,7 @@ mod tests {
             call_active: true,
             speech_active: false,
             nav_active: false,
+            hud_hold_active: false,
         };
         assert!(router.sync(&mut state, false, call_demand).is_none());
         assert_eq!(state.tx_queue_len(), 0);
@@ -4048,6 +4144,7 @@ mod tests {
             call_active: false,
             speech_active: false,
             nav_active: true,
+            hud_hold_active: false,
         };
         let tr = router.sync(&mut state, true, nav_only).expect("Media->Nav");
         assert_eq!(tr.from, TauActiveAudioMode::Media);
@@ -4062,6 +4159,7 @@ mod tests {
             call_active: false,
             speech_active: true,
             nav_active: true,
+            hud_hold_active: false,
         };
         let tr = router
             .sync(&mut state, true, nav_and_siri)
@@ -4082,6 +4180,7 @@ mod tests {
             call_active: true,
             speech_active: true,
             nav_active: true,
+            hud_hold_active: false,
         };
         let tr = router.sync(&mut state, true, all_active).expect("Siri->Call");
         assert_eq!(tr.frames_queued, 1);
@@ -4108,6 +4207,7 @@ mod tests {
             call_active: true,
             speech_active: false,
             nav_active: true,
+            hud_hold_active: false,
         };
         let tr = router
             .sync(&mut state, true, nav_and_call)
@@ -4146,6 +4246,7 @@ mod tests {
             call_active: false,
             speech_active: false,
             nav_active: false,
+            hud_hold_active: false,
         };
         let tr = router.sync(&mut state, true, idle).expect("Nav->Media");
         assert_eq!(tr.frames_queued, 1);
@@ -4157,6 +4258,7 @@ mod tests {
             call_active: false,
             speech_active: true,
             nav_active: false,
+            hud_hold_active: false,
         };
         assert!(router.sync(&mut state, true, siri_only).is_some());
         assert_eq!(drain_msgs(&mut state), vec![(0x01b4, vec![0xa0, 0x68, 0x18, 0x10])]);
@@ -4200,6 +4302,7 @@ mod tests {
                         call_active: true,
                         speech_active: false,
                         nav_active: true,
+                        hud_hold_active: false,
                     }
                 )
                 .is_some()
@@ -4215,6 +4318,7 @@ mod tests {
                         call_active: true,
                         speech_active: false,
                         nav_active: true,
+                        hud_hold_active: true,
                     }
                 )
                 .is_some()
@@ -4239,6 +4343,7 @@ mod tests {
                         call_active: false,
                         speech_active: true,
                         nav_active: false,
+                        hud_hold_active: false,
                     }
                 )
                 .is_some()
@@ -4246,13 +4351,21 @@ mod tests {
         let _ = drain_msgs(&mut st);
         assert!(
             router
-                .sync(&mut st, true, CarPlayAudioDemand::default())
+                .sync(
+                    &mut st,
+                    true,
+                    CarPlayAudioDemand {
+                        connected: false,
+                        hud_hold_active: true,
+                        ..Default::default()
+                    }
+                )
                 .is_some()
         );
         assert_eq!(drain_msgs(&mut st), vec![(0x01b4, vec![0xa0, 0x68, 0x10, 0x18])]);
         assert_eq!(router.current, TauActiveAudioMode::Media);
 
-        // Case C: Disconnect mid-Nav -> NAVI OFF.
+        // Case C: Disconnect mid-Nav -> NAVI OFF (even if HUD slider is still open!).
         assert!(
             router
                 .sync(
@@ -4263,6 +4376,7 @@ mod tests {
                         call_active: false,
                         speech_active: false,
                         nav_active: true,
+                        hud_hold_active: true,
                     }
                 )
                 .is_some()
@@ -4270,10 +4384,163 @@ mod tests {
         let _ = drain_msgs(&mut st);
         assert!(
             router
-                .sync(&mut st, true, CarPlayAudioDemand::default())
+                .sync(
+                    &mut st,
+                    true,
+                    CarPlayAudioDemand {
+                        connected: false,
+                        hud_hold_active: true,
+                        ..Default::default()
+                    }
+                )
                 .is_some()
         );
         assert_eq!(drain_msgs(&mut st), vec![(0x0187, vec![0xa0, 0x4d, 0x01, 0x01])]);
         assert_eq!(router.current, TauActiveAudioMode::Media);
+    }
+
+    #[test]
+    fn tau_audio_stream_router_hud_hold_keeps_nav_siri_call_latched_until_slider_dismisses() {
+        let drain_msgs = |st: &mut vip::VipLinkState| -> Vec<(u16, Vec<u8>)> {
+            let mut out = Vec::new();
+            while st.tx_queue_len() > 0 {
+                let (tx, sent) = st.next_tx_frame();
+                assert!(sent);
+                let msg_id = u16::from_le_bytes([tx[0], tx[1]]);
+                let len = tx[2] as usize;
+                out.push((msg_id, tx[3..3 + len].to_vec()));
+                let _ = st.on_rx_frame(&vip::FRAME_IDLE, sent);
+                let (_, sd_ack) = st.next_tx_frame();
+                assert!(!sd_ack);
+                let _ = st.on_rx_frame(&vip::FRAME_ACK, sd_ack);
+            }
+            out
+        };
+
+        let mut st = vip::VipLinkState::new();
+        let mut router = TauAudioStreamRouter::default();
+        let idle_no_hud = CarPlayAudioDemand {
+            connected: true,
+            ..Default::default()
+        };
+        let idle_with_hud = CarPlayAudioDemand {
+            connected: true,
+            hud_hold_active: true,
+            ..Default::default()
+        };
+
+        // 1. Opening Volume HUD while on Media MUST stay Media (zero spurious latch).
+        assert!(router.sync(&mut st, true, idle_with_hud).is_none());
+        assert_eq!(router.current, TauActiveAudioMode::Media);
+        assert_eq!(st.tx_queue_len(), 0);
+
+        // 2. Nav prompt starts + user adjusts volume -> Nav prompt ends while Volume HUD slider
+        //    is still open -> MUST HOLD Bose/TAU on Navigation until slider dismisses!
+        assert!(
+            router
+                .sync(
+                    &mut st,
+                    true,
+                    CarPlayAudioDemand {
+                        connected: true,
+                        nav_active: true,
+                        hud_hold_active: true,
+                        ..Default::default()
+                    }
+                )
+                .is_some()
+        );
+        assert_eq!(drain_msgs(&mut st), vec![(0x0187, vec![0xa0, 0x4d, 0x03, 0x01])]);
+        assert_eq!(router.current, TauActiveAudioMode::Navigation);
+
+        // Prompt ends (`nav_active = false`), slider still open (`hud_hold_active = true`):
+        // stays continuously latched on Navigation across ticks (Mute + further turns stay on Nav!).
+        assert!(router.sync(&mut st, true, idle_with_hud).is_none());
+        assert!(router.sync(&mut st, true, idle_with_hud).is_none());
+        assert_eq!(router.current, TauActiveAudioMode::Navigation);
+        assert_eq!(st.tx_queue_len(), 0);
+
+        // Exact tick slider dismisses (`hud_hold_active = false`): cleanly releases NAVI interrupt!
+        let tr = router
+            .sync(&mut st, true, idle_no_hud)
+            .expect("Nav hold release -> Media");
+        assert_eq!(tr.from, TauActiveAudioMode::Navigation);
+        assert_eq!(tr.to, TauActiveAudioMode::Media);
+        assert_eq!(drain_msgs(&mut st), vec![(0x0187, vec![0xa0, 0x4d, 0x01, 0x01])]);
+
+        // 3. Siri prompt ends while Volume HUD slider is open -> HOLDS Siri -> releases on dismiss!
+        assert!(
+            router
+                .sync(
+                    &mut st,
+                    true,
+                    CarPlayAudioDemand {
+                        connected: true,
+                        speech_active: true,
+                        hud_hold_active: true,
+                        ..Default::default()
+                    }
+                )
+                .is_some()
+        );
+        let _ = drain_msgs(&mut st);
+        assert!(router.sync(&mut st, true, idle_with_hud).is_none());
+        assert_eq!(router.current, TauActiveAudioMode::Siri);
+        let tr = router
+            .sync(&mut st, true, idle_no_hud)
+            .expect("Siri hold release -> Media");
+        assert_eq!(tr.from, TauActiveAudioMode::Siri);
+        assert_eq!(tr.to, TauActiveAudioMode::Media);
+        assert_eq!(drain_msgs(&mut st), vec![(0x01b4, vec![0xa0, 0x68, 0x10, 0x18])]);
+
+        // 4. Higher-priority Call preempts held Nav immediately even while HUD slider is open!
+        assert!(
+            router
+                .sync(
+                    &mut st,
+                    true,
+                    CarPlayAudioDemand {
+                        connected: true,
+                        nav_active: true,
+                        hud_hold_active: true,
+                        ..Default::default()
+                    }
+                )
+                .is_some()
+        );
+        let _ = drain_msgs(&mut st);
+        assert!(router.sync(&mut st, true, idle_with_hud).is_none());
+        assert_eq!(router.current, TauActiveAudioMode::Navigation);
+
+        let tr_preempt = router
+            .sync(
+                &mut st,
+                true,
+                CarPlayAudioDemand {
+                    connected: true,
+                    call_active: true,
+                    hud_hold_active: true,
+                    ..Default::default()
+                },
+            )
+            .expect("Call preempts held Nav");
+        assert_eq!(tr_preempt.from, TauActiveAudioMode::Navigation);
+        assert_eq!(tr_preempt.to, TauActiveAudioMode::Call);
+        assert_eq!(
+            drain_msgs(&mut st),
+            vec![
+                (0x0187, vec![0xa0, 0x4d, 0x01, 0x01]),
+                (0x01b4, vec![0xa0, 0x68, 0x13, 0x10]),
+            ]
+        );
+
+        // Call ends while slider still open -> holds Call -> releases cleanly on slider dismiss!
+        assert!(router.sync(&mut st, true, idle_with_hud).is_none());
+        assert_eq!(router.current, TauActiveAudioMode::Call);
+        let tr_call_rel = router
+            .sync(&mut st, true, idle_no_hud)
+            .expect("Call hold release -> Media");
+        assert_eq!(tr_call_rel.to, TauActiveAudioMode::Media);
+        assert_eq!(drain_msgs(&mut st), vec![(0x01b4, vec![0xa0, 0x68, 0x10, 0x13])]);
     }
 }

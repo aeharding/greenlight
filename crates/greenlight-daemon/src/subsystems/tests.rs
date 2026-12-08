@@ -9,7 +9,8 @@ use greenlight_hal_mazda_gen1::audio::{
     MockAudioHardware, DEFAULT_CALL_DUCK_DB, DEFAULT_NAV_DUCK_DB, MIN_PROMPT_VOLUME_FLOOR,
 };
 use greenlight_hal_mazda_gen1::backlight::{
-    MockBacklightSink, DEFAULT_FADE_OUT_MS, DEFAULT_WAKE_RAMP_MS, REVERSE_MIN_BRIGHTNESS,
+    DEFAULT_FADE_OUT_MS, DEFAULT_NIGHT_BRIGHTNESS, DEFAULT_WAKE_RAMP_MS, MockBacklightSink,
+    REVERSE_MIN_BRIGHTNESS,
 };
 use greenlight_hal_mazda_gen1::vip::MSG_MIC_PWR_EN;
 use greenlight_kodo::state::{
@@ -56,7 +57,7 @@ fn issue1_night_auto_screen_off_two_stage_ramp_and_first_blip_consumed_wake() {
     let mid_t = fade_start + (DEFAULT_FADE_OUT_MS / 2) + 150;
     let bl_mid = subsys.tick(mid_t, &mut engine, mid_t as f64 / 1000.0);
     assert!(subsys.is_display_sleeping_or_fading());
-    assert!(bl_mid.scrim_alpha > 0 || bl_mid.hardware_level < 1200);
+    assert!(bl_mid.scrim_alpha > 0 || bl_mid.hardware_level < DEFAULT_NIGHT_BRIGHTNESS);
 
     // Finish 800ms ramp -> true LED screen-off (0) + full black scrim (255 -> 1.0)
     let off_t = fade_start + DEFAULT_FADE_OUT_MS + 50;
@@ -96,7 +97,7 @@ fn issue1_night_auto_screen_off_two_stage_ramp_and_first_blip_consumed_wake() {
     let bl_awake = subsys.tick(awake_t, &mut engine, awake_t as f64 / 1000.0);
     assert!(!bl_awake.screen_off);
     assert_eq!(bl_awake.scrim_alpha, 0);
-    assert!(bl_awake.hardware_level >= 1000);
+    assert_eq!(bl_awake.hardware_level, DEFAULT_NIGHT_BRIGHTNESS);
     assert_eq!(engine.frame().night_scrim_alpha, 0.0);
 
     // Now fade back to black and verify Touch wake swallows BOTH Down and Up!

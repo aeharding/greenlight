@@ -1215,40 +1215,45 @@ impl VipLinkState {
                     }));
                 }
             }
-            // Individual Mazda Gen-1 / Volans switch MsgIDs from `vim_app` (`JCI_KEY_CONFIG.xml`
-            // `<CMU_PRODUCTION>` mapping verified on real vehicle capture)
+            // Individual Mazda Gen-1 / Volans switch MsgIDs verified in unstripped Stock 74.00.324A
+            // `/jci/vim/vim_app` (`keyapp_MsgHandler @ 0x162b8`, `keyapp_ButtonGroupIdToStr @ 0x181f4`,
+            // `keyapp_InitKeyCodes @ 0x15a14`, `.data @ 0x30439..0x30460`) + `JCI_KEY_CONFIG.xml`
+            // `<CMU_PRODUCTION>` + live Mazda3 Drive #2..#9a captures.
+            // Note: Resistor-ladder fault MsgIDs (`0x0095..=0x0097`, `0x00a2..=0x00a4`,
+            // `0x00af..=0x00b1` Short-to-Ground / Open) intentionally stay unmapped (`None`).
             0x008b..=0x00bb => {
                 let key = match msg.msg_id {
-                    // SW1 (Steering Wheel)
-                    0x008b => Some(CarKey::SwcVolumeDown),
-                    0x008c => Some(CarKey::SwcVolumeUp),
-                    0x008d => Some(CarKey::SwcTrackNext),
-                    0x008e => Some(CarKey::SwcTrackPrev),
-                    0x008f => Some(CarKey::Music), // SW1 B5 = JCI_KEY_MODE (Audio Source / Mode)
-                    0x0090 => Some(CarKey::SwcMute),
-                    // SW2 (Steering Wheel Voice/Call + Commander)
-                    0x0098 => Some(CarKey::SwcVoice),      // SW2 B1 = JCI_KEY_VR (Push-to-Speak)
-                    0x0099 => Some(CarKey::SwcCallAnswer), // SW2 B2 = JCI_KEY_PICKUP
-                    0x009a => Some(CarKey::SwcCallHangup), // SW2 B3 = JCI_KEY_HANGUP
-                    0x009b => Some(CarKey::Back),
-                    0x009d => Some(CarKey::CommanderUp),
-                    0x009e => Some(CarKey::CommanderPush),
-                    0x009f => Some(CarKey::CommanderDown),
-                    0x00a0 => Some(CarKey::CommanderLeft),
-                    0x00a1 => Some(CarKey::CommanderRight),
-                    // SW3 (Volans Commander cluster)
-                    0x00a7 => Some(CarKey::Music),
-                    0x00aa => Some(CarKey::CommanderUp),
-                    0x00ab => Some(CarKey::CommanderPush),
-                    0x00ac => Some(CarKey::CommanderDown),
-                    0x00ad => Some(CarKey::CommanderLeft),
-                    0x00ae => Some(CarKey::CommanderRight),
-                    // SW4 (Home / Back / Nav / Music / Favorites)
-                    0x00b2 => Some(CarKey::Home),
-                    0x00b3 => Some(CarKey::Back),
-                    0x00b4 => Some(CarKey::Nav),
-                    0x00b5 => Some(CarKey::Music),
-                    0x00b6 => Some(CarKey::Favorites),
+                    // SW1 (Steering Wheel Audio — `<CMU_PRODUCTION>` overrides B1..B6)
+                    0x008b => Some(CarKey::SwcVolumeDown), // SW1 B1 = JCI_KEY_VOLUMEDOWN (31)
+                    0x008c => Some(CarKey::SwcVolumeUp),   // SW1 B2 = JCI_KEY_VOLUMEUP (30)
+                    0x008d => Some(CarKey::SwcTrackNext),  // SW1 B3 = JCI_KEY_NEXT (26, live verified)
+                    0x008e => Some(CarKey::SwcTrackPrev),  // SW1 B4 = JCI_KEY_PREVIOUS (27)
+                    0x008f => Some(CarKey::Music),         // SW1 B5 = JCI_KEY_MODE (35, Audio Source / Mode)
+                    0x0090 => Some(CarKey::SwcMute),       // SW1 B6 = JCI_KEY_MUTE (32)
+                    // SW2 (Steering Wheel Voice/Phone `<CMU_PRODUCTION>` B1..B3 + Volans `.data` B4/B6..B10)
+                    0x0098 => Some(CarKey::SwcVoice),      // SW2 B1 = JCI_KEY_VR (34, live verified)
+                    0x0099 => Some(CarKey::SwcCallAnswer), // SW2 B2 = JCI_KEY_PICKUP (44)
+                    0x009a => Some(CarKey::SwcCallHangup), // SW2 B3 = JCI_KEY_HANGUP (45)
+                    0x009b => Some(CarKey::Back),          // SW2 B4 = KEY_BACKSPACE (14)
+                    0x009d => Some(CarKey::CommanderUp),   // SW2 B6 = KEY_UP (103)
+                    0x009e => Some(CarKey::CommanderPush), // SW2 B7 = KEY_ENTER (28)
+                    0x009f => Some(CarKey::CommanderDown), // SW2 B8 = KEY_DOWN (108)
+                    0x00a0 => Some(CarKey::CommanderLeft), // SW2 B9 = KEY_LEFT (105)
+                    0x00a1 => Some(CarKey::CommanderRight), // SW2 B10 = KEY_RIGHT (106)
+                    // SW3 (Mazda3 Commander Cluster A — keeps `vim_app` `.data @ 0x3044d..0x30456` defaults)
+                    0x00a7 => Some(CarKey::Music), // SW3 B3 = KEY_E (18, JCI_KEY_ENTERTAINMENT, live verified)
+                    0x00a8 => Some(CarKey::Nav),   // SW3 B4 = KEY_R (19, JCI_KEY_DRIVERINFO / NAV, live verified Drive #9a)
+                    0x00aa => Some(CarKey::CommanderUp),   // SW3 B6 = KEY_UP (103)
+                    0x00ab => Some(CarKey::CommanderPush), // SW3 B7 = KEY_ENTER (28, live verified)
+                    0x00ac => Some(CarKey::CommanderDown), // SW3 B8 = KEY_DOWN (108, live verified)
+                    0x00ad => Some(CarKey::CommanderLeft), // SW3 B9 = KEY_LEFT (105)
+                    0x00ae => Some(CarKey::CommanderRight), // SW3 B10 = KEY_RIGHT (106)
+                    // SW4 (Mazda3 Commander Cluster B — keeps `vim_app` `.data @ 0x30457..0x30460` defaults)
+                    0x00b2 => Some(CarKey::Home),      // SW4 B1 = KEY_HOME (102, live verified)
+                    0x00b3 => Some(CarKey::Back),      // SW4 B2 = KEY_BACKSPACE (14, live verified)
+                    0x00b4 => Some(CarKey::Nav),       // SW4 B3 = KEY_F1 (59)
+                    0x00b5 => Some(CarKey::Music),     // SW4 B4 = KEY_F2 (60)
+                    0x00b6 => Some(CarKey::Favorites), // SW4 B5 = KEY_F3 (61)
                     _ => None,
                 };
                 if let Some(key) = key {

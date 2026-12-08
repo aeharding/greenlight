@@ -3,27 +3,162 @@
 //! Implements GitHub Issues #1 and #9:
 //! - Automatic Day/Night illumination handoff from VIP `MSG_CAN_DAY_MODE (0x00e0)`
 //!   (`VehicleEvent::IlluminationChanged`).
-//! - Seamless 2-stage hardware (`0..=5000` via `/dev/ttymxc0`) + compositor black-scrim
+//! - Verbatim Stock Mazda Connect 74.00.324A Day (`100..=9800`, default `DP0 = 5000`) & Night
+//!   (`10..=1500`, default `NP0 = 150`) 11-step (`-5..=+5`) LVDS PWM lookup tables and Reverse
+//!   camera brightness boost tables extracted from unstripped `svcjciblmsettings.so`
+//!   (`SETTINGS_NvramBrightnessDayArrayVal @ 0x10ec9c`, `SETTINGS_NvramBrightnessNightArrayVal @ 0x10ecfc`)
+//!   and `lvds_service` (`exchangeCameraBrightnessTable @ 0x57d50`, `LVDS_ExchangeCameraBrightness @ 0x3671c`).
+//! - Seamless 2-stage hardware (`0..=10000` via `/dev/ttymxc0`) + compositor black-scrim
 //!   (`0..=255`) taper over ~800 ms to true LED screen-off (`0`) with zero visible step or pop.
 //! - Instant `<30 ms` wake (`25 ms` smooth ramp) on Commander input, Touch tap, Navigation
 //!   maneuvers (`wake_for_nav`), Telephony/Voice, or daylight transition — consuming the
 //!   first wake blip on Commander/Touch so it never triggers an unintended UI selection.
 //! - FMVSS 111 Unconditional Override: Hardware Reverse (`GPIO43` `DI_VIP_SHIFTR` /
-//!   `MSG_REVERSE_LAMP`) snaps backlight immediately (`0 ms`) to active target with zero delay
-//!   and is never consumed.
+//!   `MSG_REVERSE_LAMP`) snaps backlight immediately (`0 ms`) to Stock Reverse camera brightness
+//!   (`>= 233` Night / `>= 1500` Day) with zero delay and is never consumed.
 
 use greenlight_hal::{AutoScreenOffTimeout, BacklightState, HalError, VehicleEvent, WakeReason};
 
-pub const LVDS_BRIGHTNESS_MAX: u16 = 5000;
-pub const DEFAULT_DAY_BRIGHTNESS: u16 = 5000;
-pub const DEFAULT_NIGHT_BRIGHTNESS: u16 = 1200;
-/// FMVSS 111 unconditional minimum visible backlight during Reverse gear (never 0!).
-pub const REVERSE_MIN_BRIGHTNESS: u16 = DEFAULT_NIGHT_BRIGHTNESS;
+/// Maximum Mazda Gen-1 LVDS UART1 backlight PWM value (`0..=10000`, `0.01%` duty units;
+/// Stock Day `+5` = `9800` per `lvds_service::LVDS_SendBrightness @ 0x369bc`).
+pub const LVDS_BRIGHTNESS_MAX: u16 = 10_000;
+/// Verbatim Stock Mazda 74.00.324A Day default (`DP0`, step `0` = `5000`, `50.0%` duty).
+pub const DEFAULT_DAY_BRIGHTNESS: u16 = 5_000;
+/// Verbatim Stock Mazda 74.00.324A Night default (`NP0`, step `0` = `150`, `1.50%` duty).
+pub const DEFAULT_NIGHT_BRIGHTNESS: u16 = 150;
+/// FMVSS 111 unconditional minimum visible backlight during Night Reverse (Stock `NP0` camera
+/// floor `233` from `lvds_service::exchangeCameraBrightnessTable @ 0x57d50`; never `0`!).
+pub const REVERSE_MIN_BRIGHTNESS: u16 = 233;
+/// FMVSS 111 minimum visible backlight during Daylight Reverse (Stock `DM5` camera floor `1500`
+/// from `lvds_service::exchangeCameraBrightnessTable @ 0x57d50`).
+pub const DAY_REVERSE_MIN_BRIGHTNESS: u16 = 1_500;
 /// FMVSS 111 minimum visible backlight when waking directly into Reverse from stealth pre-wake
 /// or cold-sleep/powerdown states (matches `greenlight_fastconnect::prewake::MIN_REVERSE_BRIGHTNESS`).
-pub const PREWAKE_REVERSE_MIN_BRIGHTNESS: u16 = 2500;
-/// Lowest flicker-free Mazda 7" LVDS LED duty cycle before software scrim takes over to black.
-pub const DEFAULT_MIN_HW_DUTY: u16 = 180;
+pub const PREWAKE_REVERSE_MIN_BRIGHTNESS: u16 = 2_500;
+/// Lowest flicker-free Mazda 7" LVDS LED duty cycle before software scrim takes over to black
+/// (Stock `NM5` minimum = `10`, `0.10%` duty).
+pub const DEFAULT_MIN_HW_DUTY: u16 = 10;
+
+/// Minimum Stock Mazda Settings brightness slider step (`-5`: `DM5` / `NM5`).
+pub const STOCK_BRIGHTNESS_STEP_MIN: i8 = -5;
+/// Maximum Stock Mazda Settings brightness slider step (`+5`: `DP5` / `NP5`).
+pub const STOCK_BRIGHTNESS_STEP_MAX: i8 = 5;
+
+/// Verbatim Stock Mazda Connect 74.00.324A Day brightness PWM table (`-5..=+5`, `DM5..DP5`)
+/// extracted from `svcjciblmsettings.so::SETTINGS_NvramBrightnessDayArrayVal @ 0x10ec9c` and
+/// `lvds_service::exchangeCameraBrightnessTable @ 0x57d50`.
+pub const STOCK_DAY_BRIGHTNESS_CURVE: [u16; 11] = [
+    100, 230, 500, 1140, 2430, 5000, 5890, 6670, 7440, 8450, 9800,
+];
+
+/// Verbatim Stock Mazda Connect 74.00.324A Night brightness PWM table (`-5..=+5`, `NM5..NP5`)
+/// extracted from `svcjciblmsettings.so::SETTINGS_NvramBrightnessNightArrayVal @ 0x10ecfc` and
+/// `lvds_service::exchangeCameraBrightnessTable @ 0x57d50`.
+pub const STOCK_NIGHT_BRIGHTNESS_CURVE: [u16; 11] = [
+    10, 20, 30, 50, 90, 150, 250, 390, 620, 940, 1500,
+];
+
+/// Verbatim Stock Mazda Connect 74.00.324A Day Reverse Camera PWM table (`-5..=+5`)
+/// extracted from `lvds_service::exchangeCameraBrightnessTable @ 0x57d50`.
+pub const STOCK_DAY_CAMERA_BRIGHTNESS_CURVE: [u16; 11] = [
+    1500, 2200, 2900, 3600, 4300, 5000, 5890, 6670, 7440, 8450, 9800,
+];
+
+/// Verbatim Stock Mazda Connect 74.00.324A Night Reverse Camera PWM table (`-5..=+5`)
+/// extracted from `lvds_service::exchangeCameraBrightnessTable @ 0x57d50`.
+pub const STOCK_NIGHT_CAMERA_BRIGHTNESS_CURVE: [u16; 11] = [
+    150, 167, 183, 200, 217, 233, 250, 390, 620, 940, 1500,
+];
+
+const fn stock_step_to_index(step: i8) -> usize {
+    let clamped = if step < STOCK_BRIGHTNESS_STEP_MIN {
+        STOCK_BRIGHTNESS_STEP_MIN
+    } else if step > STOCK_BRIGHTNESS_STEP_MAX {
+        STOCK_BRIGHTNESS_STEP_MAX
+    } else {
+        step
+    };
+    (clamped - STOCK_BRIGHTNESS_STEP_MIN) as usize
+}
+
+/// Map a Stock Mazda Day brightness step (`-5..=+5`, clamped) to its exact LVDS PWM value.
+pub const fn stock_day_brightness_for_step(step: i8) -> u16 {
+    STOCK_DAY_BRIGHTNESS_CURVE[stock_step_to_index(step)]
+}
+
+/// Map a Stock Mazda Night brightness step (`-5..=+5`, clamped) to its exact LVDS PWM value.
+pub const fn stock_night_brightness_for_step(step: i8) -> u16 {
+    STOCK_NIGHT_BRIGHTNESS_CURVE[stock_step_to_index(step)]
+}
+
+/// Map a Stock Mazda brightness step (`-5..=+5`, clamped) to its exact Reverse Camera PWM value.
+pub const fn stock_camera_brightness_for_step(step: i8, night_mode: bool) -> u16 {
+    let idx = stock_step_to_index(step);
+    if night_mode {
+        STOCK_NIGHT_CAMERA_BRIGHTNESS_CURVE[idx]
+    } else {
+        STOCK_DAY_CAMERA_BRIGHTNESS_CURVE[idx]
+    }
+}
+
+const fn nearest_step_in_curve(curve: &[u16; 11], level: u16) -> i8 {
+    let mut best_idx = 0usize;
+    let mut best_dist = curve[0].abs_diff(level);
+    let mut i = 1usize;
+    while i < 11 {
+        let d = curve[i].abs_diff(level);
+        if d < best_dist {
+            best_dist = d;
+            best_idx = i;
+        }
+        i += 1;
+    }
+    (best_idx as i8) + STOCK_BRIGHTNESS_STEP_MIN
+}
+
+/// Find the closest Stock Mazda Night step (`-5..=+5`) for an arbitrary LVDS PWM `level`.
+pub const fn nearest_stock_night_step(level: u16) -> i8 {
+    nearest_step_in_curve(&STOCK_NIGHT_BRIGHTNESS_CURVE, level)
+}
+
+/// Find the closest Stock Mazda Day step (`-5..=+5`) for an arbitrary LVDS PWM `level`.
+pub const fn nearest_stock_day_step(level: u16) -> i8 {
+    nearest_step_in_curve(&STOCK_DAY_BRIGHTNESS_CURVE, level)
+}
+
+/// Exact Stock `lvds_service::LVDS_ExchangeCameraBrightness @ 0x3671c` lookup with FMVSS 111 floor.
+///
+/// If `normal_level` matches an entry in the active Day/Night Stock curve, returns the paired Stock
+/// camera brightness value; otherwise enforces the active Day (`1500`) / Night (`233`) camera floor.
+pub const fn stock_camera_brightness_for_level(normal_level: u16, night_mode: bool) -> u16 {
+    let (norm, cam, floor) = if night_mode {
+        (
+            &STOCK_NIGHT_BRIGHTNESS_CURVE,
+            &STOCK_NIGHT_CAMERA_BRIGHTNESS_CURVE,
+            REVERSE_MIN_BRIGHTNESS,
+        )
+    } else {
+        (
+            &STOCK_DAY_BRIGHTNESS_CURVE,
+            &STOCK_DAY_CAMERA_BRIGHTNESS_CURVE,
+            DAY_REVERSE_MIN_BRIGHTNESS,
+        )
+    };
+    let mut i = 0usize;
+    while i < 11 {
+        if norm[i] == normal_level {
+            let v = cam[i];
+            return if v < floor { floor } else { v };
+        }
+        i += 1;
+    }
+    let clamped = if normal_level > LVDS_BRIGHTNESS_MAX {
+        LVDS_BRIGHTNESS_MAX
+    } else {
+        normal_level
+    };
+    if clamped < floor { floor } else { clamped }
+}
 /// Total smooth fade-to-black duration (hardware ease + black-scrim taper -> LED off).
 pub const DEFAULT_FADE_OUT_MS: u64 = 800;
 /// Guaranteed `<30 ms` instant wake ramp duration.
@@ -367,18 +502,28 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
     fn reverse_brightness_floor(&self) -> u16 {
         if self.stealth_dark {
             PREWAKE_REVERSE_MIN_BRIGHTNESS
-        } else {
+        } else if self.is_night_mode() {
             REVERSE_MIN_BRIGHTNESS
+        } else {
+            DAY_REVERSE_MIN_BRIGHTNESS
         }
     }
 
-    /// FMVSS 111 safe target brightness: enforces `>= reverse_brightness_floor()` while Reverse is active.
+    /// Stock Mazda Reverse camera brightness (`LVDS_ExchangeCameraBrightness`) clamped by FMVSS 111 floor.
+    fn reverse_target_brightness(&self) -> u16 {
+        let cam = stock_camera_brightness_for_level(
+            self.active_target_brightness(),
+            self.is_night_mode(),
+        );
+        cam.max(self.reverse_brightness_floor())
+    }
+
+    /// FMVSS 111 safe target brightness: enforces Stock camera boost + floor while Reverse is active.
     fn effective_target_brightness(&self) -> u16 {
-        let base = self.active_target_brightness();
         if self.reverse_engaged {
-            base.max(self.reverse_brightness_floor())
+            self.reverse_target_brightness()
         } else {
-            base
+            self.active_target_brightness()
         }
     }
 
@@ -450,7 +595,7 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
         self.phase = RampPhase::Awake;
         self.scrim_alpha = 0;
         self.hw_level = if self.reverse_engaged {
-            clamped.max(self.reverse_brightness_floor())
+            self.reverse_target_brightness()
         } else {
             clamped
         };
@@ -629,9 +774,7 @@ impl<S: BacklightSink> DayNightBacklightController<S> {
 
         // FMVSS 111 Reverse: unconditional 0 ms instant visible cut (>= reverse_brightness_floor())!
         if trigger == WakeTrigger::ReverseGpio43 {
-            let reverse_target = self
-                .active_target_brightness()
-                .max(self.reverse_brightness_floor());
+            let reverse_target = self.reverse_target_brightness();
             self.phase = RampPhase::Awake;
             self.scrim_alpha = 0;
             self.hw_level = reverse_target;
@@ -979,8 +1122,9 @@ mod tests {
         let st = ctrl.state();
         assert!(!st.screen_off);
         assert_eq!(st.scrim_alpha, 0);
-        assert_eq!(st.hardware_level, DEFAULT_NIGHT_BRIGHTNESS);
-        assert_eq!(ctrl.sink().last_level, Some(DEFAULT_NIGHT_BRIGHTNESS));
+        // Stock 74.00.324A NP0 (150) boosts to camera brightness 233 (REVERSE_MIN_BRIGHTNESS) in Reverse!
+        assert_eq!(st.hardware_level, REVERSE_MIN_BRIGHTNESS);
+        assert_eq!(ctrl.sink().last_level, Some(REVERSE_MIN_BRIGHTNESS));
     }
 
     #[test]
@@ -1191,5 +1335,67 @@ mod tests {
             .unwrap();
         assert!(!ctrl.is_acc_off_exhaling());
         assert_eq!(ctrl.state().hardware_level, DEFAULT_DAY_BRIGHTNESS);
+    }
+
+    #[test]
+    fn stock_74_day_night_and_camera_brightness_curves_match_firmware_verbatim() {
+        assert_eq!(DEFAULT_DAY_BRIGHTNESS, 5_000);
+        assert_eq!(DEFAULT_NIGHT_BRIGHTNESS, 150);
+        assert_eq!(DEFAULT_MIN_HW_DUTY, 10);
+        assert_eq!(REVERSE_MIN_BRIGHTNESS, 233);
+        assert_eq!(DAY_REVERSE_MIN_BRIGHTNESS, 1_500);
+        assert_eq!(LVDS_BRIGHTNESS_MAX, 10_000);
+
+        // Exact verbatim Stock Day (-5..=+5) & Night (-5..=+5) curves
+        assert_eq!(stock_day_brightness_for_step(-5), 100);
+        assert_eq!(stock_day_brightness_for_step(0), 5000);
+        assert_eq!(stock_day_brightness_for_step(5), 9800);
+        assert_eq!(stock_day_brightness_for_step(-99), 100);
+        assert_eq!(stock_day_brightness_for_step(99), 9800);
+
+        assert_eq!(stock_night_brightness_for_step(-5), 10);
+        assert_eq!(stock_night_brightness_for_step(-2), 50);
+        assert_eq!(stock_night_brightness_for_step(-1), 90);
+        assert_eq!(stock_night_brightness_for_step(0), 150);
+        assert_eq!(stock_night_brightness_for_step(1), 250);
+        assert_eq!(stock_night_brightness_for_step(2), 390);
+        assert_eq!(stock_night_brightness_for_step(5), 1500);
+
+        // Strictly monotonically increasing across all 11 steps
+        for w in STOCK_DAY_BRIGHTNESS_CURVE.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+        for w in STOCK_NIGHT_BRIGHTNESS_CURVE.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+
+        // Round-trip nearest_stock_night_step & nearest_stock_day_step across all 11 exact levels
+        for step in STOCK_BRIGHTNESS_STEP_MIN..=STOCK_BRIGHTNESS_STEP_MAX {
+            assert_eq!(nearest_stock_night_step(stock_night_brightness_for_step(step)), step);
+            assert_eq!(nearest_stock_day_step(stock_day_brightness_for_step(step)), step);
+        }
+
+        // Exact Stock LVDS_ExchangeCameraBrightness + FMVSS 111 floor
+        assert_eq!(stock_camera_brightness_for_level(100, false), 1500);
+        assert_eq!(stock_camera_brightness_for_level(500, false), 2900);
+        assert_eq!(stock_camera_brightness_for_level(5000, false), 5000);
+        assert_eq!(stock_camera_brightness_for_level(9800, false), 9800);
+        assert_eq!(stock_camera_brightness_for_level(0, false), 1500);
+        assert_eq!(stock_camera_brightness_for_level(150, true), 233);
+        assert_eq!(stock_camera_brightness_for_level(50, true), 233);
+        assert_eq!(stock_camera_brightness_for_level(620, true), 620);
+        assert_eq!(stock_camera_brightness_for_level(1500, true), 1500);
+        assert_eq!(stock_camera_brightness_for_step(-5, true), 150);
+        assert_eq!(stock_camera_brightness_for_step(0, true), 233);
+        assert_eq!(stock_camera_brightness_for_step(-5, false), 1500);
+
+        // Controller boosts Day DM3 (500) -> 2900 in Reverse and restores 500 on exit!
+        let mut ctrl = DayNightBacklightController::new(MockBacklightSink::new());
+        ctrl.set_day_brightness(500, 100).unwrap();
+        assert_eq!(ctrl.state().hardware_level, 500);
+        let rev_day = ctrl.set_reverse_engaged(true, 200).unwrap();
+        assert_eq!(rev_day.hardware_level, 2900);
+        let exit_day = ctrl.set_reverse_engaged(false, 300).unwrap();
+        assert_eq!(exit_day.hardware_level, 500);
     }
 }

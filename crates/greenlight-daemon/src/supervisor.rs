@@ -64,14 +64,14 @@ use greenlight_hal::{
 };
 use greenlight_hal_mazda_gen1::audio::ALSA_CARD_INDEX;
 use greenlight_hal_mazda_gen1::backlight::{
-    WakeTrigger, DEFAULT_ACC_OFF_EXHALE_MS, PREWAKE_REVERSE_MIN_BRIGHTNESS,
+    LVDS_BRIGHTNESS_MAX, WakeTrigger, DEFAULT_ACC_OFF_EXHALE_MS, PREWAKE_REVERSE_MIN_BRIGHTNESS,
 };
 use greenlight_hal_mazda_gen1::vip;
 use greenlight_kodo::hal_bridge::kodo_action_to_hal_commands;
 use greenlight_kodo::state::{
     AudioSource, KodoAction, KodoEngine, KodoInput, MapOrientation, ReverseExitPhase, Screen,
-    SettingCategoryId, SystemLifecycleUiState, TouchEventKind, CAT_DISPLAY, DISPLAY_ROW_TIME_FORMAT,
-    DISPLAY_ROW_TIMEZONE,
+    SettingCategoryId, SystemLifecycleUiState, TouchEventKind, VolHudPhase, CAT_DISPLAY,
+    DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
 };
 use greenlight_persist::{
     Boot1Policy, Boot1Store, DEFAULT_BOOT1_DEVICE, IlluminationMode, UserSettings,
@@ -177,7 +177,7 @@ fn initial_cold_boot_brightness(
         } else {
             5000
         };
-        return (br.min(5000), false);
+        return (br.min(LVDS_BRIGHTNESS_MAX), false);
     }
     if prewake_cfg.enabled && !prewake_init_acc_on {
         return (0, true);
@@ -200,7 +200,7 @@ fn post_first_frame_reveal_brightness(
         } else {
             5000
         };
-        return (current_desired.max(br).min(5000), false);
+        return (current_desired.max(br).min(LVDS_BRIGHTNESS_MAX), false);
     }
     if prewake_cfg.enabled && !prewake_init_acc_on {
         return (0, false);
@@ -208,11 +208,11 @@ fn post_first_frame_reveal_brightness(
     let hydrated = match preview.display.illumination_mode {
         IlluminationMode::Night => {
             (preview.display.night_brightness as i32 + preview.display.night_trim_offset as i32)
-                .clamp(1, 5000) as u16
+                .clamp(1, i32::from(LVDS_BRIGHTNESS_MAX)) as u16
         }
-        _ => preview.display.day_brightness.clamp(1, 5000),
+        _ => preview.display.day_brightness.clamp(1, LVDS_BRIGHTNESS_MAX),
     };
-    (current_desired.max(hydrated).min(5000), true)
+    (current_desired.max(hydrated).min(LVDS_BRIGHTNESS_MAX), true)
 }
 
 fn emit_hal_command(ts_ms: u64, cmd: CarCommand) {
@@ -1743,6 +1743,19 @@ impl CompositorRuntime {
         );
     }
 
+    fn publish_tau_audio_demand(&self) {
+        let tau_demand = CarPlayAudioDemand {
+            connected: self.subsys.modes.carplay_connected(),
+            call_active: self.subsys.audio.has_focus(HalAudioStream::Telephony),
+            speech_active: self.subsys.audio.has_focus(HalAudioStream::Voice),
+            nav_active: self.subsys.audio.has_focus(HalAudioStream::Navigation),
+            hud_hold_active: self.engine.frame().vol_phase != VolHudPhase::Hidden,
+        };
+        self.shared
+            .carplay_audio_demand
+            .store(tau_demand.encode_u8(), Ordering::Release);
+    }
+
     /// Single authoritative FMVSS 111 Reverse transition handler shared by BOTH hardware GPIO/VIP
     /// edges and `UiEvent::SetReverseOverride` (eliminates Reverse state desync permanently).
     fn handle_reverse_transition(
@@ -3020,15 +3033,7 @@ impl CompositorRuntime {
                 self.counters.last_usb_duck_db = duck_db;
                 self.audio_player.set_polite_duck_db(duck_db);
             }
-            let tau_demand = CarPlayAudioDemand {
-                connected: self.subsys.modes.carplay_connected(),
-                call_active: self.subsys.audio.has_focus(HalAudioStream::Telephony),
-                speech_active: self.subsys.audio.has_focus(HalAudioStream::Voice),
-                nav_active: self.subsys.audio.has_focus(HalAudioStream::Navigation),
-            };
-            self.shared
-                .carplay_audio_demand
-                .store(tau_demand.encode_u8(), Ordering::Release);
+            self.publish_tau_audio_demand();
             let eff_sleeping = self.eff_display_sleeping();
             self.shared
                 .display_sleeping
@@ -3079,6 +3084,9 @@ impl CompositorRuntime {
             // 7. Advance 60 Hz Kodo spring physics & flush actions / IPC / Vehicle HAL / VIP TX
             self.engine.step(dt, now_s);
             self.flush_actions_and_outputs(rev_hw, now_ms, now_s);
+            // Re-publish Bose/TAU audio demand post-step so any Volume HUD open/dismiss edge
+            // in this frame updates `hud_hold_active` with zero 1-frame race!
+            self.publish_tau_audio_demand();
 
             // 8. Sync post-step HID gate, camera demand, 1 Hz telemetry & UiState recording
             let screen_now = self.engine.frame().screen;

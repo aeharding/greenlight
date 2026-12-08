@@ -19,6 +19,115 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 pub const REVERSE_GPIO_POLL_MS: u64 = 5;
 /// Consecutive sysfs read errors before marking `GPIO43` unhealthy and degrading to VIP backup.
 pub const MAX_CONSECUTIVE_GPIO_ERRORS: u32 = 5;
+/// Entry debounce (ms) applied to Renesas VIP VehicleBus Reverse (`0x0118` / `0x00c0`) before
+/// asserting [`DualSourceReverse`] `BIT_VIP`.
+///
+/// Verified against Stock 74.00.324A (`svcjcibucpsa.so` only enters Backup Cam from filtered
+/// GPIO43, `lvds_service::lvds_reverse_thread` adds `g_countReverseDelay = 6` -> 100 ms on top of
+/// GPIO43's ~400 ms VIP hardware filter) and real Mazda3 Drive #9a `boot-010` (`t=941..944s`):
+/// shifting quickly `P <-> D` past `R` pulsed `0x0118` for 37-59 ms while `GPIO43` and `0x00c0[3]`
+/// stayed false. A 180 ms VIP entry filter completely eliminates shift-through flashes while keeping
+/// real Reverse entry <= 180 ms (11x faster than FMVSS 111 2.0 s) and leaving `GPIO43` 0 ms immediate.
+pub const VIP_REVERSE_ENTRY_DEBOUNCE_MS: u64 = 180;
+
+/// Pure, monotonic-time entry debouncer for VIP VehicleBus Reverse (`0x0118` / `0x00c0`).
+///
+/// - **Rising edge (`false -> true`):** requires raw VIP Reverse to remain continuously asserted
+///   for `entry_debounce_ms` (default `180 ms`) before returning `Some(true)`.
+/// - **Falling edge (`true -> false`):** cancels any pending entry immediately (`None`, zero flash)
+///   and disengages an already-engaged debounced state immediately in `0 ms` (`Some(false)`).
+/// - **Direct `GPIO43` (`DI_VIP_SHIFTR`):** bypasses this debouncer completely (`0 ms` immediate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VipReverseDebouncer {
+    entry_debounce_ms: u64,
+    raw_engaged: bool,
+    debounced_engaged: bool,
+    rising_since_ms: Option<u64>,
+}
+
+impl Default for VipReverseDebouncer {
+    fn default() -> Self {
+        Self::new(VIP_REVERSE_ENTRY_DEBOUNCE_MS)
+    }
+}
+
+impl VipReverseDebouncer {
+    pub const fn new(entry_debounce_ms: u64) -> Self {
+        Self {
+            entry_debounce_ms,
+            raw_engaged: false,
+            debounced_engaged: false,
+            rising_since_ms: None,
+        }
+    }
+
+    #[inline]
+    pub const fn raw_engaged(&self) -> bool {
+        self.raw_engaged
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub const fn debounced_engaged(&self) -> bool {
+        self.debounced_engaged
+    }
+
+    /// True while raw VIP Reverse is asserted and waiting for `entry_debounce_ms` to elapse.
+    #[inline]
+    pub const fn is_pending_entry(&self) -> bool {
+        self.rising_since_ms.is_some() && !self.debounced_engaged
+    }
+
+    /// Record a raw VIP VehicleBus `ReverseChanged` edge at monotonic `now_ms`.
+    ///
+    /// Returns `Some(new_debounced_state)` only when the debounced state actually changes.
+    pub fn on_raw_change(&mut self, engaged: bool, now_ms: u64) -> Option<bool> {
+        self.raw_engaged = engaged;
+        if engaged {
+            if self.debounced_engaged {
+                self.rising_since_ms = None;
+                return None;
+            }
+            if self.entry_debounce_ms == 0 {
+                self.debounced_engaged = true;
+                self.rising_since_ms = None;
+                return Some(true);
+            }
+            let since = *self.rising_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= self.entry_debounce_ms {
+                self.debounced_engaged = true;
+                self.rising_since_ms = None;
+                Some(true)
+            } else {
+                None
+            }
+        } else {
+            self.rising_since_ms = None;
+            if self.debounced_engaged {
+                self.debounced_engaged = false;
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Advance the entry debounce timer at monotonic `now_ms` (e.g. when VIP SPI is otherwise idle).
+    ///
+    /// Returns `Some(true)` once `raw_engaged` has been continuously true for `entry_debounce_ms`.
+    pub fn tick(&mut self, now_ms: u64) -> Option<bool> {
+        if !self.debounced_engaged
+            && self.raw_engaged
+            && let Some(since) = self.rising_since_ms
+            && now_ms.saturating_sub(since) >= self.entry_debounce_ms
+        {
+            self.debounced_engaged = true;
+            self.rising_since_ms = None;
+            return Some(true);
+        }
+        None
+    }
+}
 
 const BIT_GPIO: u8 = 1 << 0;
 const BIT_VIP: u8 = 1 << 1;
@@ -504,5 +613,75 @@ mod tests {
         );
         assert!(!rev.set_override(false));
         assert!(!rev.is_effective_reverse());
+    }
+
+    #[test]
+    fn vip_reverse_debouncer_filters_drive9a_park_drive_sweeps_and_engages_real_reverse() {
+        let rev = DualSourceReverse::new();
+        let mut deb = VipReverseDebouncer::default();
+        assert!(!deb.raw_engaged());
+        assert!(!deb.debounced_engaged());
+        assert!(!deb.is_pending_entry());
+
+        // Replay exact Drive #9a boot-010 P <-> D shift-through 0x0118 pulses (59 ms, 45 ms, 37 ms):
+        for (t_on, t_off) in [(941_621u64, 941_680), (943_283, 943_328), (944_103, 944_140)] {
+            assert_eq!(deb.on_raw_change(true, t_on), None);
+            assert!(deb.raw_engaged());
+            assert!(deb.is_pending_entry());
+            assert!(!deb.debounced_engaged());
+            assert_eq!(deb.tick(t_off - 1), None);
+            assert_eq!(deb.on_raw_change(false, t_off), None);
+            assert!(!deb.raw_engaged());
+            assert!(!deb.is_pending_entry());
+            assert!(!deb.debounced_engaged());
+            assert!(!rev.is_hardware_reverse());
+        }
+
+        // Real sustained shift into Reverse: must NOT engage at 179 ms, MUST engage at 180 ms!
+        let t0 = 950_000u64;
+        assert_eq!(deb.on_raw_change(true, t0), None);
+        assert_eq!(deb.tick(t0 + VIP_REVERSE_ENTRY_DEBOUNCE_MS - 1), None);
+        assert!(!deb.debounced_engaged());
+        assert_eq!(deb.tick(t0 + VIP_REVERSE_ENTRY_DEBOUNCE_MS), Some(true));
+        assert!(deb.debounced_engaged());
+        assert!(!deb.is_pending_entry());
+        assert!(rev.update_vip(true));
+        assert!(rev.is_hardware_reverse());
+
+        // Duplicate true while already engaged emits nothing.
+        assert_eq!(deb.on_raw_change(true, t0 + 250), None);
+        assert_eq!(deb.tick(t0 + 500), None);
+
+        // Exiting Reverse clears immediately in 0 ms!
+        assert_eq!(deb.on_raw_change(false, t0 + 3_000), Some(false));
+        assert!(!deb.debounced_engaged());
+        assert!(!deb.raw_engaged());
+        assert!(!rev.update_vip(false));
+        assert!(!rev.is_hardware_reverse());
+    }
+
+    #[test]
+    fn gpio43_stays_0ms_immediate_while_vip_debounces_and_canceled_pulse_resets_timer() {
+        let rev = DualSourceReverse::new();
+        let mut gpio = MockReverseGpio { engaged: false };
+        let mut errs = 0u32;
+        let mut deb = VipReverseDebouncer::default();
+
+        // Two back-to-back 100 ms VIP pulses separated by 10 ms MUST NOT accumulate to 200 ms!
+        assert_eq!(deb.on_raw_change(true, 1_000), None);
+        assert_eq!(deb.tick(1_100), None);
+        assert_eq!(deb.on_raw_change(false, 1_100), None);
+        assert_eq!(deb.on_raw_change(true, 1_110), None);
+        assert_eq!(deb.tick(1_210), None);
+        assert_eq!(deb.on_raw_change(false, 1_210), None);
+        assert!(!deb.debounced_engaged());
+
+        // GPIO43 asserts Reverse while VIP is mid-debounce -> hardware Reverse engages in 0 ms!
+        assert_eq!(deb.on_raw_change(true, 2_000), None);
+        assert!(!rev.is_hardware_reverse());
+        gpio.engaged = true;
+        let step = rev.poll_gpio_once(&mut gpio, &mut errs);
+        assert!(step.hw_reverse_changed && step.effective_hw_reverse);
+        assert!(rev.is_hardware_reverse());
     }
 }

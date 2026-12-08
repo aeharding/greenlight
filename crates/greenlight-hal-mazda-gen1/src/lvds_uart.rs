@@ -4,7 +4,7 @@
 //! `LVDS_GetTouchEvents`) and `com.jci.cpp.drivers.lvds_drv.ko` (`lvds_dev_write`):
 //! - Serial port: `/dev/ttymxc0` (`uart1 @ 0x02020000`), `230400 baud, 8E1` (even parity)
 //! - Touch IRQ GPIO: `GPIO6_IO04` (Linux GPIO 164, `DI_LVDS_INT`)
-//! - Brightness command (`0..=5000` LE): `[0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, lo, hi, 0x87]`
+//! - Brightness command (`0..=10000` LE): `[0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, lo, hi, csum]`
 //! - Touch poll command (11 bytes):      `[0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x03, 0x00, 0x00, 0x00, 0x88]`
 //! - Touch response: `[0x79, 0x02, 0x00, len, 0x03, <7-byte touch records...>, csum]`
 
@@ -64,9 +64,10 @@ pub fn cold_link_settle_delay_ms(proc_uptime: &str) -> u64 {
     150u64.saturating_sub(elapsed_ms)
 }
 
-/// Build the exact 11-byte Mazda LVDS backlight brightness frame (`level` in `0..=5000`).
+/// Build the exact 11-byte Mazda LVDS backlight brightness frame (`level` in `0..=10000`;
+/// Stock Day `DP0 = 5000`, Day `DP5 = 9800`, Night `NP0 = 150`, Night `NP5 = 1500`).
 pub fn encode_brightness_cmd(level: u16) -> [u8; 11] {
-    let clamped = level.min(5000);
+    let clamped = level.min(crate::backlight::LVDS_BRIGHTNESS_MAX);
     let [lo, hi] = clamped.to_le_bytes();
     let csum = 0x87u8.wrapping_add(lo).wrapping_add(hi);
     [0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, lo, hi, csum]
@@ -517,7 +518,7 @@ pub mod linux {
             Ok(())
         }
 
-        /// Set 7" Mazda display backlight brightness (`0..=5000`, e.g., `5000` = full bright, `1200` = night).
+        /// Set 7" Mazda display backlight brightness (`0..=10000`, e.g., `5000` = Stock Day DP0, `9800` = Day DP5, `150` = Stock Night NP0).
         ///
         /// Guards the shared half-duplex UART1 line against active 49.94 Hz display heartbeat pulses
         /// (`read_rx_pin() == false`) before transmitting and waits for hardware `UART1_USR2.TXDC == 1`
@@ -628,11 +629,13 @@ mod tests {
 
     #[test]
     fn brightness_checksum_holds_across_full_range() {
-        for level in [0u16, 1, 255, 1200, 2500, 4096, 5000, 6500] {
+        for level in [
+            0u16, 1, 10, 150, 233, 255, 1200, 1500, 2500, 4096, 5000, 6500, 9800, 10_000, 12_000,
+        ] {
             let cmd = encode_brightness_cmd(level);
             let sum: u8 = cmd[..10].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
             assert_eq!(cmd[10], sum, "checksum mismatch for brightness={level}");
-            let clamped = level.min(5000);
+            let clamped = level.min(10_000);
             assert_eq!(u16::from_le_bytes([cmd[8], cmd[9]]), clamped);
         }
     }

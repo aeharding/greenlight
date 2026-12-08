@@ -7,7 +7,9 @@ use greenlight_hal::{
     AudioStream as HalAudioStream, AutoScreenOffTimeout, HalError, TunerBand, TunerPreset,
 };
 use greenlight_hal_mazda_gen1::audio::AudioHardware;
-use greenlight_hal_mazda_gen1::backlight::BacklightSink;
+use greenlight_hal_mazda_gen1::backlight::{
+    BacklightSink, LVDS_BRIGHTNESS_MAX, nearest_stock_night_step,
+};
 use greenlight_kodo::state::{
     AudioSource, AudioStream as KodoAudioStream, CARPLAY_ROW_COMMANDER_HOME, CAT_CARPLAY,
     CAT_DISPLAY, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION, DISPLAY_ROW_NIGHT_TRIM,
@@ -40,8 +42,20 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         bl_cfg.auto_screen_off = auto_screen_off_to_hal(settings.display.auto_screen_off);
         let _ = self.backlight.set_config(bl_cfg, now_ms);
 
-        // Night Trim slider (-2..=2, each step = 350 LVDS units)
-        let trim_step = (i32::from(settings.display.night_trim_offset) / 350).clamp(-2, 2);
+        // Night Trim slider (-2..=2): maps persisted effective night brightness onto the verbatim
+        // Stock 74.00.324A Night PWM curve (150 base -> -2..+2: 50, 90, 150, 250, 390), while
+        // preserving clean hydration of legacy pre-Drive#10 vaults (1200 base with ±350 steps).
+        let trim_step = if settings.display.night_brightness == 1200
+            && settings.display.night_trim_offset != 0
+            && settings.display.night_trim_offset % 350 == 0
+        {
+            (i32::from(settings.display.night_trim_offset) / 350).clamp(-2, 2)
+        } else {
+            i32::from(nearest_stock_night_step(
+                settings.display.effective_night_brightness(),
+            ))
+            .clamp(-2, 2)
+        };
         engine.set_setting_slider_silent(CAT_DISPLAY, DISPLAY_ROW_NIGHT_TRIM, trim_step);
 
         // Illumination override (Auto / Night / Day)
@@ -179,7 +193,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         });
     }
 
-    /// Direct manual brightness request (from CLI/UDP `glctl brightness <0..=5000>`).
+    /// Direct manual brightness request (from CLI/UDP `glctl brightness <0..=10000>`).
     /// FMVSS 111 floor (`>= REVERSE_MIN_BRIGHTNESS`) is enforced inside `DayNightBacklightController`.
     pub fn set_manual_brightness(&mut self, level: u16, now_ms: u64) -> Result<u16, HalError> {
         self.backlight.set_manual_brightness(level, now_ms)?;
@@ -187,10 +201,10 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         let is_night = self.backlight.is_night_mode();
         self.persist_settings_debounced(move |s| {
             if is_night {
-                s.display.night_brightness = level.min(5000);
+                s.display.night_brightness = level.min(LVDS_BRIGHTNESS_MAX);
                 s.display.night_trim_offset = 0;
             } else {
-                s.display.day_brightness = level.min(5000);
+                s.display.day_brightness = level.min(LVDS_BRIGHTNESS_MAX);
             }
         });
         Ok(eff)
@@ -381,5 +395,54 @@ const fn auto_screen_off_to_hal(val: AutoScreenOff) -> AutoScreenOffTimeout {
         AutoScreenOff::Sec30 => AutoScreenOffTimeout::Sec30,
         AutoScreenOff::Sec60 => AutoScreenOffTimeout::Sec60,
         AutoScreenOff::Sec120 => AutoScreenOffTimeout::Sec120,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use greenlight_hal_mazda_gen1::audio::MockAudioHardware;
+    use greenlight_hal_mazda_gen1::backlight::{
+        DEFAULT_NIGHT_BRIGHTNESS, MockBacklightSink, stock_night_brightness_for_step,
+    };
+    use greenlight_kodo::state::SettingKind;
+
+    #[test]
+    fn hydrate_maps_stock_night_curve_steps_and_legacy_1200_vaults_cleanly() {
+        let mut subsys = DaemonSubsystems::new(
+            MockAudioHardware::new(),
+            MockBacklightSink::new(),
+            greenlight_carplay::ButtonRouterConfig::default(),
+            None,
+        );
+        let mut engine = KodoEngine::new_live();
+        subsys.init(0);
+
+        // Stock 74.00.324A Night curve (night_brightness=150, offset=level-150 for -2..=+2)
+        for step in -2i8..=2 {
+            let level = stock_night_brightness_for_step(step);
+            let mut s = UserSettings::default();
+            s.display.night_brightness = DEFAULT_NIGHT_BRIGHTNESS;
+            s.display.night_trim_offset = (i32::from(level) - i32::from(DEFAULT_NIGHT_BRIGHTNESS)) as i16;
+            subsys.hydrate_from_settings(&s, 0, &mut engine, 0.0);
+            assert_eq!(subsys.backlight.config().night_brightness, level);
+            assert!(
+                matches!(
+                    engine.settings_cats()[CAT_DISPLAY].rows[DISPLAY_ROW_NIGHT_TRIM].kind,
+                    SettingKind::Slider { val, .. } if val == i32::from(step)
+                ),
+                "Stock step {step} (level={level}) should hydrate slider to {step}"
+            );
+        }
+
+        // Legacy Drive #9a vault (night_brightness=1200, offset=-700) still hydrates slider to -2
+        let mut legacy = UserSettings::default();
+        legacy.display.night_brightness = 1200;
+        legacy.display.night_trim_offset = -700;
+        subsys.hydrate_from_settings(&legacy, 0, &mut engine, 0.0);
+        assert!(matches!(
+            engine.settings_cats()[CAT_DISPLAY].rows[DISPLAY_ROW_NIGHT_TRIM].kind,
+            SettingKind::Slider { val: -2, .. }
+        ));
     }
 }

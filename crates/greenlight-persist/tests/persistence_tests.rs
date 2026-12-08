@@ -228,7 +228,11 @@ fn settings_schema_sanitizes_fm_presets_night_trim_commander_and_vehicle() {
     assert!(s.tuner.remove_preset(2));
     assert!(s.tuner.preset(2).is_none());
 
-    s.display.day_brightness = 9999;
+    // Verify Stock Mazda 74.00.324A DP0 (5000) / NP0 (150) defaults before mutation!
+    assert_eq!(s.display.day_brightness, 5_000);
+    assert_eq!(s.display.night_brightness, 150);
+
+    s.display.day_brightness = 12_345;
     s.display.night_brightness = 1200;
     s.display.night_trim_offset = -400;
     s.display.auto_screen_off = AutoScreenOff::Sec30;
