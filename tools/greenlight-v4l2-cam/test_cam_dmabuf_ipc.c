@@ -104,14 +104,40 @@ static void test_stream_restart_ignores_late_release(void) {
     assert(cam_dmabuf_ring_mark_presented(&st, 3u) == 1);
     assert(st.held_count == 1u);
 
-    /* restart_stream() does STREAMOFF -> QBUF all 4 -> STREAMON */
-    cam_dmabuf_ring_on_stream_restart(&st);
+    /* P1-1: Prepare restart closes active IPC socket, zeroes reconnect timestamp for immediate
+     * next-tick re-registration, and resets all 4 buffers to IN_V4L2 before STREAMOFF/QBUF/STREAMON. */
+    uint64_t last_try_ms = 12345u;
+    assert(cam_dmabuf_ring_prepare_restart(&st, /*ipc_connected=*/1, &last_try_ms) == 1);
+    assert(last_try_ms == 0u);
+    assert(cam_ipc_should_retry_connect(100u, last_try_ms, CAM_IPC_RECONNECT_INTERVAL_MS) == 1);
+    assert(cam_ipc_should_retry_connect(200u, 100u, CAM_IPC_RECONNECT_INTERVAL_MS) == 0);
+    assert(cam_ipc_should_retry_connect(350u, 100u, CAM_IPC_RECONNECT_INTERVAL_MS) == 1);
     assert(st.held_count == 0u);
     assert(cam_dmabuf_ring_in_v4l2_count(&st) == 4u);
+
+    /* Without an active IPC socket, prepare_restart still resets ring & returns 0 (no STOP needed). */
+    last_try_ms = 5000u;
+    assert(cam_dmabuf_ring_prepare_restart(&st, /*ipc_connected=*/0, &last_try_ms) == 0);
+    assert(last_try_ms == 0u);
 
     /* Late in-flight RELEASE(3) from greenlightd MUST be ignored (already re-QBUF'd!) */
     assert(cam_dmabuf_ring_on_release(&st, 3u) == 0);
     assert(cam_dmabuf_ring_in_v4l2_count(&st) == 4u);
+
+    /* Post-restart fresh socket lifecycle: drop bufs 0 & 1, then PRESENT(2) and PRESENT(3).
+     * Stale pre-restart RELEASE(3) was dropped when old socket closed, so post-restart buf 3
+     * remains safely held by greenlightd until post-restart RELEASE(2) / RELEASE(3) arrives! */
+    assert(cam_dmabuf_ring_on_dqbuf(&st, 0u) == 1);
+    cam_dmabuf_ring_on_qbuf(&st, 0u);
+    assert(cam_dmabuf_ring_on_dqbuf(&st, 1u) == 1);
+    cam_dmabuf_ring_on_qbuf(&st, 1u);
+    assert(cam_dmabuf_ring_on_dqbuf(&st, 2u) == 1);
+    assert(cam_dmabuf_ring_mark_presented(&st, 2u) == 1);
+    assert(cam_dmabuf_ring_on_dqbuf(&st, 3u) == 1);
+    assert(cam_dmabuf_ring_mark_presented(&st, 3u) == 1);
+    assert(st.held_count == 2u);
+    assert(st.state[3] == CAM_BUF_HELD_BY_DAEMON);
+    assert(cam_dmabuf_ring_in_v4l2_count(&st) == 2u);
 }
 
 static void test_two_buffer_ring_never_starves_idmac(void) {

@@ -1854,6 +1854,7 @@ fn run_daemon_vip_loop(
         let cam_loop_now_ms = started.elapsed().as_millis() as u64;
         let cam_loop_powerdown = state.acc_off_seen
             || state.safe_shutdown_seen
+            || (args.prewake_cfg.enabled && !power_arbiter.ever_saw_acc_on())
             || postdrive_rt
                 .as_ref()
                 .is_some_and(PostDriveRuntime::is_acc_off_active);
@@ -2106,6 +2107,7 @@ fn run_daemon_vip_loop(
                         let cam_edge_now_ms = started.elapsed().as_millis() as u64;
                         let cam_edge_powerdown = state.acc_off_seen
                             || state.safe_shutdown_seen
+                            || (args.prewake_cfg.enabled && !power_arbiter.ever_saw_acc_on())
                             || postdrive_acc_off_active;
                         let cam_edge_spd = state.wheel_speed_kph_x10();
                         if let Some((en, reason)) = sync_camera_power_policy(

@@ -210,6 +210,30 @@ static inline void cam_dmabuf_ring_on_stream_restart(CamDmabufRingState *st) {
     }
 }
 
+/* Pure restart-isolation transition executed right before STREAMOFF -> QBUF all -> STREAMON:
+ * resets local buffer ownership and clears `last_ipc_try_ms` to 0 so the main loop reconnects
+ * immediately on a fresh SOCK_SEQPACKET socket (dropping all pre-restart in-flight RELEASE
+ * frames at the kernel boundary and forcing greenlightd to detach any pre-restart EGLImage).
+ * Returns 1 iff an active IPC socket must be sent CAM_IPC_CMD_STOP and closed before restart. */
+static inline int cam_dmabuf_ring_prepare_restart(
+    CamDmabufRingState *st, int ipc_connected, uint64_t *last_ipc_try_ms)
+{
+    cam_dmabuf_ring_on_stream_restart(st);
+    if (last_ipc_try_ms != NULL) {
+        *last_ipc_try_ms = 0u;
+    }
+    return ipc_connected ? 1 : 0;
+}
+
+static inline int cam_ipc_should_retry_connect(
+    uint64_t now_ms, uint64_t last_try_ms, uint64_t interval_ms)
+{
+    if (last_try_ms == 0u) {
+        return 1;
+    }
+    return (now_ms >= last_try_ms && (now_ms - last_try_ms) >= interval_ms) ? 1 : 0;
+}
+
 static inline uint32_t cam_dmabuf_ring_in_v4l2_count(const CamDmabufRingState *st) {
     uint32_t n = 0u;
     for (uint32_t i = 0u; i < st->nbufs; i++) {

@@ -701,4 +701,46 @@ mod tests {
         drop(video_srv);
         assert!(!Path::new(&video_path).exists());
     }
+
+    #[test]
+    fn restart_stop_and_close_isolates_stale_pre_restart_release_from_reconnected_client() {
+        let path = temp_sock_path("cam-restart-iso");
+        let mut srv = VideoIpcServer::bind(&path).expect("bind cam sock");
+
+        // Pre-restart connection
+        let client1 = connect_client(&path);
+        assert!(srv.accept_if_ready());
+
+        // Server queues a pre-restart RELEASE(3) that client1 has NOT read yet!
+        srv.send_release(3);
+
+        // Client1 resets IPC for restart_stream(): sends CMD_STOP and closes client1!
+        let stop_bytes = CMD_STOP.to_ne_bytes();
+        send_with_fds(client1, &stop_bytes, &[]);
+        unsafe { libc::close(client1) };
+
+        // Server receives Stopped (clearing camera_dmabuf_ring + cached signal state)
+        assert!(matches!(srv.try_recv_v2(), Some(VideoIpcEvent::Stopped)));
+
+        // Client reconnects on a fresh SOCK_SEQPACKET socket after STREAMON
+        let client2 = connect_client(&path);
+        assert!(srv.accept_if_ready());
+
+        // Kernel boundary dropped the unread pre-restart RELEASE(3) when client1 closed:
+        // client2 MUST see EAGAIN (zero stale RELEASE(3) leaking into post-restart ring!).
+        let mut rel = ReleaseMsg { cmd: 0, buf_idx: 0 };
+        let got = unsafe {
+            libc::recv(
+                client2,
+                &mut rel as *mut ReleaseMsg as *mut libc::c_void,
+                std::mem::size_of::<ReleaseMsg>(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        assert_eq!(got, -1);
+        let err = std::io::Error::last_os_error().raw_os_error();
+        assert!(err == Some(libc::EAGAIN) || err == Some(libc::EWOULDBLOCK));
+
+        unsafe { libc::close(client2) };
+    }
 }

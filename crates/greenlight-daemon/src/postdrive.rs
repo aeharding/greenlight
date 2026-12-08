@@ -762,7 +762,7 @@ impl VipPowerModeArbiter {
         }
     }
 
-    #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn ever_saw_acc_on(&self) -> bool {
         self.ever_saw_acc_on
     }

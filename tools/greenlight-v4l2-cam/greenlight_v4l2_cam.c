@@ -420,6 +420,29 @@ static void cam_ipc_disconnect(
     cam_log("V4L2_CAM_DMABUF_IPC: disconnected reason=%s reclaimed=%u\n", reason, n);
 }
 
+/* Reset camera.sock RIGHT BEFORE restart_stream() (STREAMOFF -> QBUF 0..nbufs -> STREAMON):
+ * sends CAM_IPC_CMD_STOP + closes ipc_fd (no per-buf reclaim QBUF because restart_stream QBUFs
+ * every buffer). Closing the socket drops all pre-restart in-flight RELEASE frames at the kernel
+ * boundary, forces greenlightd to clear_camera_dmabufs() + last_cam_ipc_signal_state so SHM
+ * CAM_SIGNAL_WARMING masks the 2 drop frames, and sets last_ipc_try_ms=0 for immediate reconnect. */
+static void cam_ipc_reset_for_stream_restart(
+    int *ipc_fd, CamDmabufRingState *ring, uint64_t *last_ipc_try_ms, const char *reason)
+{
+    int had_ipc = (*ipc_fd >= 0);
+    if (had_ipc) {
+        uint32_t stop_cmd = CAM_IPC_CMD_STOP;
+        ssize_t r;
+        do {
+            r = send(*ipc_fd, &stop_cmd, sizeof(stop_cmd), MSG_DONTWAIT | MSG_NOSIGNAL);
+        } while (r < 0 && errno == EINTR);
+        (void)r;
+        close(*ipc_fd);
+        *ipc_fd = -1;
+        cam_log("V4L2_CAM_DMABUF_IPC: reset_for_restart reason=%s\n", reason);
+    }
+    (void)cam_dmabuf_ring_prepare_restart(ring, had_ipc, last_ipc_try_ms);
+}
+
 static int cam_ipc_try_connect_and_register(
     const char *sock_path,
     const int *dmabuf_fds,
@@ -966,10 +989,10 @@ int main(int argc, char **argv) {
     uint32_t last_published_sig = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
 
     while (!g_stop) {
-        /* Non-blocking 250 ms reconnect to greenlightd /run/greenlight/camera.sock */
+        /* Non-blocking 250 ms reconnect to greenlightd /run/greenlight/camera.sock (immediate when reset to 0) */
         if (dmabuf_ready && ipc_fd < 0) {
             uint64_t now_try = mono_ms();
-            if (now_try >= last_ipc_try_ms + CAM_IPC_RECONNECT_INTERVAL_MS) {
+            if (cam_ipc_should_retry_connect(now_try, last_ipc_try_ms, CAM_IPC_RECONNECT_INTERVAL_MS)) {
                 last_ipc_try_ms = now_try;
                 ipc_fd = cam_ipc_try_connect_and_register(
                     cam_sock_path, dmabuf_fds, nbufs,
@@ -1035,6 +1058,11 @@ int main(int argc, char **argv) {
             }
             uint64_t now = mono_ms();
             if (cam_resync_should_fim(&resync, demand, i2c_fd >= 0, fim_hw_locked, now)) {
+                hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
+                last_published_sig = hdr->reserved[2];
+                __sync_synchronize();
+                cam_ipc_reset_for_stream_restart(
+                    &ipc_fd, &dmabuf_ring, &last_ipc_try_ms, "imx_fim_interval_error");
                 if (restart_stream(fd, nbufs, "imx_fim_interval_error") < 0) {
                     break;
                 }
@@ -1044,8 +1072,6 @@ int main(int argc, char **argv) {
                 rate_window_dma = dma_frames;
                 post_restart_drop = POST_RESTART_DROP_FRAMES;
                 logged_locked = 0;
-                hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
-                last_published_sig = hdr->reserved[2];
                 continue;
             } else if (cam_resync_fim_cap_reached(&resync) && !resync.fim_cap_logged) {
                 resync.fim_cap_logged = 1;
@@ -1088,6 +1114,11 @@ int main(int argc, char **argv) {
         if (demand && (b.flags & V4L2_BUF_FLAG_ERROR) != 0u) {
             uint64_t now = mono_ms();
             if (cam_resync_should_buf_err(&resync, demand, now)) {
+                hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
+                last_published_sig = hdr->reserved[2];
+                __sync_synchronize();
+                cam_ipc_reset_for_stream_restart(
+                    &ipc_fd, &dmabuf_ring, &last_ipc_try_ms, "v4l2_buf_flag_error");
                 if (restart_stream(fd, nbufs, "v4l2_buf_flag_error") < 0) {
                     break;
                 }
@@ -1097,8 +1128,6 @@ int main(int argc, char **argv) {
                 rate_window_dma = dma_frames;
                 post_restart_drop = POST_RESTART_DROP_FRAMES;
                 logged_locked = 0;
-                hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
-                last_published_sig = hdr->reserved[2];
                 continue;
             }
         }
@@ -1119,6 +1148,11 @@ int main(int argc, char **argv) {
                     bg_hw_locked = sampled;
                     if (cam_resync_on_bg_lock_sample(&resync, bg_hw_locked)) {
                         /* First hardware lock since power-on -> 1-shot V-sync snap RIGHT NOW! */
+                        hdr->reserved[2] = CAM_SIGNAL_WARMING;
+                        last_published_sig = CAM_SIGNAL_WARMING;
+                        __sync_synchronize();
+                        cam_ipc_reset_for_stream_restart(
+                            &ipc_fd, &dmabuf_ring, &last_ipc_try_ms, "adv7182_in_lock");
                         if (restart_stream(fd, nbufs, "adv7182_in_lock") < 0) {
                             break;
                         }
@@ -1128,9 +1162,6 @@ int main(int argc, char **argv) {
                         rate_window_dma = dma_frames;
                         post_restart_drop = POST_RESTART_DROP_FRAMES;
                         logged_locked = 0;
-                        hdr->reserved[2] = CAM_SIGNAL_WARMING;
-                        last_published_sig = CAM_SIGNAL_WARMING;
-                        __sync_synchronize();
                         continue;
                     }
                     if (bg_hw_locked == 0) {

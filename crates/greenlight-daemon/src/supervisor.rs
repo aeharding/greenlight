@@ -2934,6 +2934,14 @@ impl CompositorRuntime {
                 && let DisplayBackend::KodoGles(ref mut host) = self.backend
             {
                 let _ = host.bind_pending_camera_dmabuf(self.camera_ipc.as_ref());
+                if host.camera_dmabuf_permanently_failed() && self.camera_ipc.is_some() {
+                    gl_warn!(
+                        "GREENLIGHT_KODO_CAM_DMABUF_FALLBACK_SHM: repeated EGL bind errors -> disabling camera.sock for SHM fallback"
+                    );
+                    let _ = host.clear_camera_dmabufs(self.camera_ipc.as_ref());
+                    self.camera_ipc = None;
+                    self.counters.last_cam_ipc_signal_state = None;
+                }
             }
             let cam_dmabuf_live = self.backend.camera_dmabuf_stream_live();
             let cam_ipc_connected = self.camera_ipc.as_ref().is_some_and(|c| c.is_connected());

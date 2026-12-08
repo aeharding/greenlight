@@ -627,6 +627,7 @@ pub mod linux_gles {
         tex_reverse_ext: GLuint,
         dmabuf_ring: DmabufVideoRing,
         camera_dmabuf_ring: DmabufVideoRing,
+        camera_dmabuf_consec_bind_errs: u8,
         reverse_preempted: bool,
         profile_init: bool,
         profile_frames_logged: u8,
@@ -738,6 +739,7 @@ pub mod linux_gles {
                 tex_reverse_ext,
                 dmabuf_ring: DmabufVideoRing::default(),
                 camera_dmabuf_ring: DmabufVideoRing::default(),
+                camera_dmabuf_consec_bind_errs: 0,
                 reverse_preempted: false,
                 profile_init: profile,
                 profile_frames_logged: 0,
@@ -903,6 +905,7 @@ pub mod linux_gles {
             if let Some(ref mut imp) = self.camera_dmabuf_importer {
                 imp.clear();
             }
+            self.camera_dmabuf_consec_bind_errs = 0;
             let geom = DmabufGeometry {
                 width: info.width,
                 height: info.height,
@@ -941,6 +944,7 @@ pub mod linux_gles {
             if let Some(ref mut imp) = self.camera_dmabuf_importer {
                 imp.clear();
             }
+            self.camera_dmabuf_consec_bind_errs = 0;
             let (old_fds, released) = self.camera_dmabuf_ring.clear();
             if let Some(ipc) = cam_ipc {
                 for idx in released {
@@ -984,6 +988,12 @@ pub mod linux_gles {
             }
         }
 
+        /// Returns `true` after repeated consecutive EGLImage bind failures so the supervisor can
+        /// close `camera.sock` and let `greenlight-v4l2-cam` self-heal to 2-slot RGB565 SHM.
+        pub fn camera_dmabuf_permanently_failed(&self) -> bool {
+            self.camera_dmabuf_consec_bind_errs >= 4
+        }
+
         /// Bind the latest pending camera DMABUF frame to `GL_TEXTURE_2D` (`RG16`) before rendering.
         /// Two-phase commit: mutates ring ownership ONLY after `bind_frame_with_v_offset()` returns
         /// `Ok(())`; on `Err`, preserves the prior frame and immediately releases `idx` back to V4L2.
@@ -996,12 +1006,15 @@ pub mod linux_gles {
             let is_oes = frame.fourcc != DRM_FORMAT_RGB565;
             match importer.bind_frame_with_v_offset(&frame, exp_v, self.tex_reverse_ext) {
                 Ok(()) => {
+                    self.camera_dmabuf_consec_bind_errs = 0;
                     self.camera_dmabuf_ring.commit_bound(idx);
                     self.renderer
                         .set_external_reverse_texture(Some((self.tex_reverse_ext, is_oes)));
                     Some(idx)
                 }
                 Err(e) => {
+                    self.camera_dmabuf_consec_bind_errs =
+                        self.camera_dmabuf_consec_bind_errs.saturating_add(1);
                     gl_warn!("GREENLIGHT_KODO_CAM_DMABUF_BIND_ERR(idx={idx}): {e}");
                     if let Some(bad_idx) = self.camera_dmabuf_ring.reject_pending(idx)
                         && let Some(ipc) = cam_ipc
@@ -1134,6 +1147,7 @@ pub mod linux_gles {
             if let Some(ref mut imp) = self.camera_dmabuf_importer {
                 imp.clear();
             }
+            self.camera_dmabuf_consec_bind_errs = 0;
             if self.tex_carplay_ext != 0 {
                 unsafe {
                     (self.renderer.gl().delete_textures)(1, &self.tex_carplay_ext);
