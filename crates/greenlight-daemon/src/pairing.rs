@@ -1178,7 +1178,12 @@ pub mod linux_bluez {
                     }
                     BluezDbusEvent::PairedDevicesChanged(paired) => {
                         self.last_emitted_paired = paired.clone();
-                        self.persist_rt.on_bluetooth_bond_change(self.last_emitted_paired.len());
+                        // Never clear persistent bluez.vault from passive BlueZ signals
+                        // (e.g. InterfacesRemoved(Device1) during bluetoothd SIGTERM or hci0
+                        // detach); explicit ForgetDevice / ClearAllPairings clear the vault.
+                        if !self.last_emitted_paired.is_empty() {
+                            self.persist_rt.on_bluetooth_bond_change(self.last_emitted_paired.len());
+                        }
                         let _ = self.ev_tx.try_send(BtBackendEvent::PairedDevices(paired));
                     }
                     BluezDbusEvent::DeviceConnectedChanged { address, connected } => {
@@ -1335,11 +1340,9 @@ pub mod linux_bluez {
                     self.desired_pairable = false;
                     self.pending_connect_addr = None;
                     self.last_emitted_paired.clear();
-                    if self.bootstrapped && let Some(ref mut c) = self.client {
-                        let _ = c.set_discoverable(false, 0);
-                        let _ = c.set_pairable(false);
-                        let _ = c.remove_all_devices();
-                    }
+                    self.call_client("clear_discoverable", |c| c.set_discoverable(false, 0));
+                    self.call_client("clear_pairable", |c| c.set_pairable(false));
+                    self.call_client("clear_all", |c| c.remove_all_devices());
                     for dir in ["/var/lib/greenlight/carplay", "/run/greenlight/pairings", "/var/lib/greenlight-carplay"] {
                         let _ = clear_dir_contents_nofollow(Path::new(dir));
                     }

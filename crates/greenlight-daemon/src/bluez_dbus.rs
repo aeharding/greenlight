@@ -320,7 +320,9 @@ impl<'a> WireReader<'a> {
                 if end > self.data.len() { return Err(DbusError::Protocol("truncated array".into())); }
                 if first == b'{' {
                     let inner = elem_sig.strip_prefix('{').and_then(|s| s.strip_suffix('}')).ok_or_else(|| DbusError::Protocol("malformed dict".into()))?;
-                    let (key_sig, val_sig) = split_complete_type(inner, depth + 1)?;
+                    let (key_sig, rest) = split_complete_type(inner, depth + 1)?;
+                    let (val_sig, trailing) = split_complete_type(rest, depth + 1)?;
+                    if !trailing.is_empty() { return Err(DbusError::Protocol("malformed dict entry".into())); }
                     let mut entries = Vec::new();
                     while self.pos < end {
                         self.pad(8)?;
@@ -342,6 +344,7 @@ impl<'a> WireReader<'a> {
             }
             b'(' => {
                 let mut rem = sig.strip_prefix('(').and_then(|s| s.strip_suffix(')')).ok_or_else(|| DbusError::Protocol("malformed struct".into()))?;
+                if rem.is_empty() { return Err(DbusError::Protocol("empty struct".into())); }
                 self.pad(8)?;
                 while !rem.is_empty() {
                     let (one, next) = split_complete_type(rem, depth + 1)?;
@@ -465,7 +468,13 @@ impl DbusTransport for UnixDbusTransport {
                 Ok(n) => written += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline { return Err(DbusError::Timeout); }
+                    if Instant::now() >= deadline {
+                        return Err(if written > 0 {
+                            DbusError::Io("partial write timeout".into())
+                        } else {
+                            DbusError::Timeout
+                        });
+                    }
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 Err(e) => return Err(DbusError::Io(e.to_string())),
@@ -765,9 +774,18 @@ impl<T: DbusTransport> BluezDbusClient<T> {
 
     pub fn remove_all_devices(&mut self) -> Result<usize, DbusError> {
         let adapter_path = self.adapter_path_or_err()?;
-        let _ = self.refresh_managed_objects();
+        if let Err(e) = self.refresh_managed_objects() && e.is_transport_fatal() {
+            return Err(e);
+        }
         let paths: Vec<String> = self.devices.keys().cloned().collect();
-        let removed = paths.iter().filter(|p| self.remove_device_path(&adapter_path, p).is_ok()).count();
+        let mut removed = 0usize;
+        for p in paths {
+            match self.remove_device_path(&adapter_path, &p) {
+                Ok(()) => removed += 1,
+                Err(e) if e.is_transport_fatal() => return Err(e),
+                Err(e) => gl_warn!("GREENLIGHT_BLUEZ_REMOVE_WARN: {p}: {e}"),
+            }
+        }
         self.emit_snapshot_diffs();
         Ok(removed)
     }
@@ -1030,7 +1048,8 @@ impl<T: DbusTransport> BluezDbusClient<T> {
     }
 
     fn emit_snapshot_diffs(&mut self) {
-        if let Some(ref a) = self.adapter && self.last_emitted_alias.as_deref() != Some(a.alias.as_str()) {
+        let Some(ref a) = self.adapter else { return; };
+        if self.last_emitted_alias.as_deref() != Some(a.alias.as_str()) {
             self.last_emitted_alias = Some(a.alias.clone());
             self.pending_events.push_back(BluezDbusEvent::AdapterAliasChanged(a.alias.clone()));
         }
@@ -1057,8 +1076,8 @@ mod tests {
 
     struct MockDbusTransport {
         sasl_done: bool, in_buf: Vec<u8>, out_buf: VecDeque<u8>, disconnected: bool, next_serial: u32,
-        powered: bool, alias: String, discoverable: bool, discoverable_timeout: u32, pairable: bool,
-        discovering: bool, agent: Option<(String, String)>, default_agent: Option<String>,
+        has_adapter: bool, powered: bool, alias: String, discoverable: bool, discoverable_timeout: u32,
+        pairable: bool, discovering: bool, agent: Option<(String, String)>, default_agent: Option<String>,
         devices: BTreeMap<String, BluezDeviceInfo>, fail_discoverable_times: u32, agent_replies: Vec<u32>,
     }
 
@@ -1066,8 +1085,8 @@ mod tests {
         fn new(initial: Vec<BluezDeviceInfo>) -> Self {
             Self {
                 sasl_done: false, in_buf: Vec::new(), out_buf: VecDeque::new(), disconnected: false, next_serial: 100,
-                powered: false, alias: "BlueZ 5.66".into(), discoverable: false, discoverable_timeout: 180, pairable: false,
-                discovering: false, agent: None, default_agent: None,
+                has_adapter: true, powered: false, alias: "BlueZ 5.66".into(), discoverable: false, discoverable_timeout: 180,
+                pairable: false, discovering: false, agent: None, default_agent: None,
                 devices: initial.into_iter().map(|d| (d.path.clone(), d)).collect(),
                 fail_discoverable_times: 0, agent_replies: Vec::new(),
             }
@@ -1088,16 +1107,19 @@ mod tests {
             s
         }
         fn managed_objects(&self) -> DbusValue {
-            let mut objs = vec![obj_entry("/org/bluez/hci0", BLUEZ_IFACE_ADAPTER, vec![
-                pv("Address", DbusValue::String("0E:D9:C1:8D:89:37".into())), pv("Alias", DbusValue::String(self.alias.clone())),
-                pv("Powered", DbusValue::Bool(self.powered)), pv("Discoverable", DbusValue::Bool(self.discoverable)),
-                pv("Pairable", DbusValue::Bool(self.pairable)), pv("UUIDs", DbusValue::Array("s".into(), vec![])),
-            ])];
-            for d in self.devices.values() {
-                objs.push(obj_entry(&d.path, BLUEZ_IFACE_DEVICE, vec![
-                    pv("Address", DbusValue::String(d.address.clone())), pv("Name", DbusValue::String(d.name.clone())),
-                    pv("Paired", DbusValue::Bool(d.paired)), pv("Trusted", DbusValue::Bool(d.trusted)), pv("Connected", DbusValue::Bool(d.connected)),
+            let mut objs = Vec::new();
+            if self.has_adapter {
+                objs.push(obj_entry("/org/bluez/hci0", BLUEZ_IFACE_ADAPTER, vec![
+                    pv("Address", DbusValue::String("0E:D9:C1:8D:89:37".into())), pv("Alias", DbusValue::String(self.alias.clone())),
+                    pv("Powered", DbusValue::Bool(self.powered)), pv("Discoverable", DbusValue::Bool(self.discoverable)),
+                    pv("Pairable", DbusValue::Bool(self.pairable)), pv("UUIDs", DbusValue::Array("s".into(), vec![])),
                 ]));
+                for d in self.devices.values() {
+                    objs.push(obj_entry(&d.path, BLUEZ_IFACE_DEVICE, vec![
+                        pv("Address", DbusValue::String(d.address.clone())), pv("Name", DbusValue::String(d.name.clone())),
+                        pv("Paired", DbusValue::Bool(d.paired)), pv("Trusted", DbusValue::Bool(d.trusted)), pv("Connected", DbusValue::Bool(d.connected)),
+                    ]));
+                }
             }
             DbusValue::Dict("o".into(), "a{sa{sv}}".into(), objs)
         }
@@ -1198,6 +1220,13 @@ mod tests {
         assert_eq!(device_object_path("/org/bluez/hci0", "aa:bb:cc:dd:ee:ff").as_deref(), Some("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"));
         assert_eq!(device_object_path("/org/bluez/hci0", "not-a-mac"), None);
         assert_eq!(mac_from_device_path("/org/bluez/hci0/dev_E4_53_41_B8_C2_05").as_deref(), Some("E4:53:41:B8:C2:05"));
+
+        // Corrupt signatures: empty struct a() (loop/OOM guard) and malformed dict a{s}/a{ssu}.
+        let non_empty_arr = [8u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for bad_sig in ["a()", "a{s}", "a{ssu}"] {
+            let mut r = WireReader::new(&non_empty_arr, true);
+            assert!(matches!(r.value(bad_sig, 0), Err(DbusError::Protocol(_))), "must reject {bad_sig}");
+        }
     }
 
     #[test]
@@ -1267,6 +1296,24 @@ mod tests {
             dev_info("AA:BB:CC:DD:EE:01", "Alex's iPhone", true, true),
         ]), 0).unwrap();
         assert!(client.bootstrap_bluez().unwrap());
+        let _ = client.poll().unwrap();
+
+        // Transient adapter detach (InterfacesRemoved(Adapter1)) and pre-adapter GetManagedObjects
+        // must NEVER emit PairedDevicesChanged(vec![]) (protects persistent bluez.vault!).
+        client.transport_mut().emit_signal("/", DBUS_IFACE_OBJMGR, "InterfacesRemoved", vec![
+            DbusValue::ObjectPath("/org/bluez/hci0".into()),
+            DbusValue::Array("s".into(), vec![DbusValue::String(BLUEZ_IFACE_ADAPTER.into())]),
+        ]);
+        let evs = client.poll().unwrap();
+        assert!(!evs.iter().any(|e| matches!(e, BluezDbusEvent::PairedDevicesChanged(v) if v.is_empty())));
+        assert!(client.adapter().is_none());
+
+        client.transport_mut().has_adapter = false;
+        client.refresh_managed_objects().unwrap();
+        let evs = client.poll().unwrap();
+        assert!(!evs.iter().any(|e| matches!(e, BluezDbusEvent::PairedDevicesChanged(v) if v.is_empty())));
+        client.transport_mut().has_adapter = true;
+        assert!(client.bootstrap_bluez().unwrap());
 
         client.transport_mut().emit_signal(DBUS_PATH, DBUS_SERVICE, "NameOwnerChanged", vec![
             DbusValue::String(BLUEZ_SERVICE.into()), DbusValue::String(":1.2".into()), DbusValue::String(String::new()),
@@ -1284,6 +1331,7 @@ mod tests {
         assert_eq!(client.paired_devices(), vec![("AA:BB:CC:DD:EE:01".into(), "Alex's iPhone".into())]);
 
         client.transport_mut().disconnected = true;
+        assert!(client.remove_all_devices().unwrap_err().is_transport_fatal());
         assert!(client.poll().unwrap_err().is_transport_fatal());
     }
 
