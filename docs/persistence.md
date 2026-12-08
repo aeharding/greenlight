@@ -1,16 +1,16 @@
-# Removable SD/USB Persistent State Store (`greenlight-persist`, Issue #14)
+# Live-USB & `mzd-boot` Persistent State Store (`greenlight-persist`)
 
 ## Goal
 
-Enable true self-contained in-car driving across power cycles with **zero writes to internal CMU flash** (NOR, NAND, internal eMMC, or eFuses). Pulling the SD card / USB drive always restores 100% factory Mazda Connect.
+Enable crash-safe in-car persistence across power cycles across Greenlight OS's two supported modes — **1-partition FAT32 Live USB** (zero internal flash writes; unplugging the USB drive always restores 100% factory Mazda Connect) and opt-in **`mzd-boot`** (`/dev/mmcblk0boot1` raw A/B persistence behind a 3-layer kernel hard-RO eMMC guard; SPI-NOR, raw NAND, and eFuses remain permanently disabled).
 
 ---
 
 ## Storage Layout (1-Partition FAT32 Live USB & `mzd-boot` `boot1`)
 
 Per `docs/boot-spec.md`, Greenlight OS runs in two storage-backed modes:
-1. **1-Partition FAT32 Live USB (default):** On-demand burst persistence mounts the removable FAT32 Live USB strictly under the shared `/run/greenlight/usb-fat32.lock` kernel `flock(2)` lock (`fmask=0177,dmask=0077,shortname=mixed,utf8` so secret keys are owner-only `0600`/`0700` even on FAT32) and stores state under `<USB>/greenlight-data/` plus the `<8 KiB` Stage-1 RAM cache `<USB>/greenlight-vault.bin`, unmounting immediately after each atomic commit.
-2. **`mzd-boot` Phase 2B (`--fastboot-emmc-boot1`):** Stores `GLC1`/`GLB1`/`GLM1` vaults + Mesa shader cache directly in eMMC `boot1` (`/dev/mmcblk0boot1`).
+1. **1-Partition FAT32 Live USB (default):** On-demand burst persistence mounts the removable FAT32 Live USB strictly under the shared `/run/greenlight/usb-fat32.lock` kernel `flock(2)` lock (`fmask=0177,dmask=0077,shortname=mixed,utf8` so secret keys are owner-only `0600`/`0700` even on FAT32) and stores state under `<USB>/greenlight-data/` (including the `GLM1` Mesa `24.0.9` shader cache `mesa-shader-cache.glm1`, capped at `512 KiB`, excluded from the `+0.41 s` ACC-OFF quiesce window) plus the `<8 KiB` Stage-1 RAM cache `<USB>/greenlight-vault.bin`, unmounting immediately after each atomic commit.
+2. **`mzd-boot` Fast-Boot (`--fastboot-emmc-boot1`):** Stores raw A/B `GLC1`/`GLB1`/`GLM1` vaults + Mesa `24.0.9` shader cache directly on unused eMMC `boot1` (`/dev/mmcblk0boot1`, `60 ms` early restore before USB/SD enumeration, dynamic `>= 512 KiB`).
 
 ```text
 <USB>/greenlight-data/
@@ -18,6 +18,7 @@ Per `docs/boot-spec.md`, Greenlight OS runs in two storage-backed modes:
 ├── settings.glp.bak          # Double-buffered last-known-good settings backup
 ├── carplay_pairings.glp      # 0600 GLP1 CRC32-framed CarPlay/HomeKit Ed25519 keys
 ├── carplay_pairings.glp.bak  # Double-buffered last-known-good pairings backup
+├── mesa-shader-cache.glm1    # <= 512 KiB CRC32 + mesa_build_id Mesa 24.0.9 shader archive
 └── vaults/                   # 0700 owner-only directory (created atomically via DirBuilder)
     ├── bluez.vault           # 0600 atomic snapshot of /var/lib/bluetooth
     ├── bluez.vault.bak
@@ -114,7 +115,7 @@ Measured on live Mazda Gen-1 bench hardware with 4 ms `DI_ACC_SENSE` (`gpio-106`
 | **`T + 3716 ms`** | Renesas VIP SPI `0x0041 [02, 00]` | Secondary VIP standby frame |
 
 **Architectural Consequence (Two-Layer Power-Loss Protection):**
-1. **Primary durability barrier (zero-race on ACC-fed USB hubs):** Because an ACC-fed center-console USB/SD hub collapses at **`T + 130 ms`** — ahead of both RC-filtered `gpio-106` (`T + 238 ms`) and VIP `0x0044` (`T + 1032 ms`) — `GL_DATA` is always mounted with **`rw,sync,noatime,nosuid,nodev,noexec`** and every `GLP1` / vault commit uses atomic **`tmp -> fsync(tmp) -> rename -> fsync(dir)`** with `.bak` double-buffering immediately at write time (plus immediate vault sync on pairing/connect). Even an instantaneous hard power cut leaves zero torn records.
+1. **Primary durability barrier (zero-race on ACC-fed USB hubs):** Because an ACC-fed center-console USB hub collapses at **`T + 130 ms`** — ahead of both RC-filtered `gpio-106` (`T + 238 ms`) and VIP `0x0044` (`T + 1032 ms`) — Live-USB burst persistence mounts briefly under `/run/greenlight/usb-fat32.lock`, commits every `GLP1` / vault write atomically (`tmp -> fsync(tmp) -> rename -> fsync(dir)` with `.bak` double-buffering), and unmounts cleanly immediately after each burst; in `mzd-boot` mode, `/dev/mmcblk0boot1` commits atomic A/B CRC32 slots directly on B+-powered internal eMMC. Even an instantaneous hard power cut leaves zero torn records.
 2. **Secondary quiesce barrier (B+-powered hubs, soft `ShutdownRequested`, & Reboot-to-Stock):** On `PowerEvent::AccChanged { on: false }` / `ShutdownRequested` / Reboot-to-Stock, `gl-persist-quiesce` executes a bounded `<= 250 ms` flush + `syncfs` + `MS_REMOUNT | MS_RDONLY` sequence. If an ACC-fed hub already disconnected `/sys/block/sd*` before quiesce ran, `QuiesceFast` detects the vanished removable mount and emits a clear diagnostic warning (`removable mount /mnt/data (...) already disconnected before quiesce ... prior rw,sync commits durable`) rather than silently failing; if the mount is already read-only, `QuiesceFast` reports `storage_was_persistent=true, remounted_read_only=true` cleanly with zero writes.
 
 ### Quiesce Sequence
@@ -134,14 +135,14 @@ Instead, offload persistence and ACC-OFF quiesce to a dedicated worker thread us
 ### Early-Boot / Shutdown CLI Usage
 
 ```sh
-# Read-only status inspection (zero SD writes; works on RO mounts):
-greenlight-persist status
+# Read-only status inspection (zero writes; works on RO mounts):
+greenlight-persist status [--live-usb | --boot1 /dev/mmcblk0boot1]
 
-# Early boot (before bluetoothd & CarPlay start; zero SD writes; works on RO mounts):
-greenlight-persist restore
+# Early boot restore (before bluetoothd & CarPlay start):
+greenlight-persist restore [--live-usb | --boot1 /dev/mmcblk0boot1]
 
 # Periodic or post-pairing checkpoint:
-greenlight-persist sync
+greenlight-persist sync [--live-usb | --boot1 /dev/mmcblk0boot1]
 
 # Immediately on ACC OFF (starts timer at entry; no auto-mount, no probe, no JSON load):
 greenlight-persist quiesce --budget-ms 250
