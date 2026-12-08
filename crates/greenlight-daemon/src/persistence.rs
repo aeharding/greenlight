@@ -915,7 +915,11 @@ impl PersistRuntime {
                 g.pairings_retry_at = None;
             }
             g.vault_sync_pending = true;
-            if self.cfg.shader_cache_dir.is_some() && self.cfg.boot1_target.is_some() {
+            if self.cfg.shader_cache_dir.is_some()
+                && (self.cfg.boot1_target.is_some()
+                    || self.cfg.live_usb_dev_file.is_some()
+                    || self.cfg.live_usb_explicit_root.is_some())
+            {
                 g.shader_sync_pending = true;
             }
             self.cvar.notify_all();
@@ -1880,6 +1884,7 @@ impl PersistRuntime {
                     ensure_wifi_psk: bool,
                     vaults_to_clear: Vec<VaultKind>,
                     sync_vaults: bool,
+                    sync_shader_cache: bool,
                     quiesce_started: Option<Instant>,
                 },
                 ResumeWritable(Option<ActiveQuiesce>),
@@ -1991,6 +1996,8 @@ impl PersistRuntime {
                                 ensure_wifi_psk,
                                 vaults_to_clear,
                                 sync_vaults,
+                                // Never spend Mazda's 0.41 s ACC-OFF power-cut window on shader cache!
+                                sync_shader_cache: false,
                                 quiesce_started: Some(started),
                             };
                         }
@@ -2032,11 +2039,14 @@ impl PersistRuntime {
                             && g.settings_flush_at.map(|t| now >= t).unwrap_or(true);
                         let vault_sync_due = g.vault_sync_pending
                             && g.vault_sync_retry_at.map(|t| now >= t).unwrap_or(true);
+                        let shader_sync_due =
+                            g.shader_sync_pending && self.cfg.shader_cache_dir.is_some();
                         let any_due = g.ensure_wifi_psk_pending
                             || !g.vaults_to_clear.is_empty()
                             || pairings_due
                             || settings_due
-                            || vault_sync_due;
+                            || vault_sync_due
+                            || shader_sync_due;
                         if live_usb_ready && any_due {
                             // Piggyback pending debounced settings if another write is already mounting USB!
                             let settings = g
@@ -2052,6 +2062,10 @@ impl PersistRuntime {
                             let sync_vaults = g.vault_sync_pending;
                             g.vault_sync_pending = false;
                             g.vault_sync_retry_at = None;
+                            let sync_shader_cache = shader_sync_due;
+                            if sync_shader_cache {
+                                g.shader_sync_pending = false;
+                            }
                             g.worker_writing_settings = settings.is_some();
                             g.worker_writing_pairings = pairings.is_some() || ensure_wifi_psk;
                             break WorkerAction::LiveUsbBurst {
@@ -2060,6 +2074,7 @@ impl PersistRuntime {
                                 ensure_wifi_psk,
                                 vaults_to_clear,
                                 sync_vaults,
+                                sync_shader_cache,
                                 quiesce_started: None,
                             };
                         }
@@ -2124,7 +2139,8 @@ impl PersistRuntime {
                         break WorkerAction::SyncVaults;
                     }
                     // 8b. Mesa 24.0.9 warm shader cache flush to mmcblk0boot1 GLM1 tail
-                    if g.shader_sync_pending {
+                    //     (Live-USB coalesces & retries shader cache in 3b above!)
+                    if g.shader_sync_pending && !live_usb_fallback {
                         g.shader_sync_pending = false;
                         if boot1_store.is_some() && self.cfg.shader_cache_dir.is_some() {
                             break WorkerAction::SyncShaderCache;
@@ -2323,13 +2339,15 @@ impl PersistRuntime {
                     ensure_wifi_psk,
                     vaults_to_clear,
                     sync_vaults,
+                    sync_shader_cache,
                     quiesce_started,
                 } => {
                     let has_work = settings.is_some()
                         || pairings.is_some()
                         || ensure_wifi_psk
                         || !vaults_to_clear.is_empty()
-                        || sync_vaults;
+                        || sync_vaults
+                        || sync_shader_cache;
                     let mut flushed_settings = false;
                     let mut flushed_pairings = false;
                     let mut synced_vaults = Vec::new();
@@ -2347,6 +2365,14 @@ impl PersistRuntime {
                                 self.cfg.persist.vaults.clone()
                             } else {
                                 Vec::new()
+                            },
+                            shader_cache: if sync_shader_cache {
+                                self.cfg
+                                    .shader_cache_dir
+                                    .clone()
+                                    .map(|dir| (dir, self.cfg.mesa_build_id.clone()))
+                            } else {
+                                None
                             },
                             allow_vault_shrink: !vaults_to_clear.is_empty(),
                             lock_timeout: if quiesce_started.is_some() {
@@ -2405,12 +2431,13 @@ impl PersistRuntime {
                                     }
                                 }
                                 gl_log!(
-                                    "GREENLIGHT_PERSIST_LIVE_USB_BURST_OK: settings_gen={:?} pairings_gen={:?} cleared={} synced={} vault_cache={:?}",
+                                    "GREENLIGHT_PERSIST_LIVE_USB_BURST_OK: settings_gen={:?} pairings_gen={:?} cleared={} synced={} vault_cache={:?} shaders={:?}",
                                     out.settings_gen,
                                     out.pairings_gen,
                                     out.cleared_vaults.len(),
                                     out.synced_vaults.len(),
-                                    out.vault_cache
+                                    out.vault_cache,
+                                    out.shader_cache
                                 );
                                 if let Ok(mut g) = self.shared.lock() {
                                     g.live_usb_retry_at = None;
@@ -2462,6 +2489,9 @@ impl PersistRuntime {
                                     if sync_vaults {
                                         g.vault_sync_pending = true;
                                         g.vault_sync_retry_at = Some(retry_at);
+                                    }
+                                    if sync_shader_cache {
+                                        g.shader_sync_pending = true;
                                     }
                                 }
                             }
@@ -4314,6 +4344,7 @@ mod tests {
                 Some(&psk_out2),
                 Some(&tz_out2),
                 Some(&mac_out2),
+                None,
             )
             .unwrap();
         assert!(rep2.wifi_psk_restored);
@@ -4374,6 +4405,7 @@ mod tests {
                 Some(&psk_out3),
                 None,
                 Some(&mac_out3),
+                None,
             )
             .unwrap();
         assert!(rep3.wifi_psk_restored);
@@ -4748,5 +4780,81 @@ mod tests {
         assert!(psk_out.is_file(), "recovered Live-USB burst must persist wifi-psk");
         assert!(mnt.join("greenlight-data/vaults/bluez.vault").is_file());
         assert!(mnt.join("greenlight-data/vaults/carplay-homekit.vault").is_file());
+    }
+
+    #[test]
+    fn live_usb_runtime_persists_warm_mesa_shader_cache_and_skips_during_acc_off_quiesce() {
+        use greenlight_persist::{
+            DEFAULT_MESA_BUILD_ID, LIVE_USB_BOOT_BIN_MARKER, LIVE_USB_SHADER_CACHE_FILENAME,
+            ShaderCacheOutcome,
+        };
+
+        let dir = TempDir::new("liveusb-rt-shaders");
+        let usb = dir.path().join("usb");
+        fs::create_dir_all(&usb).unwrap();
+        fs::write(usb.join("cmu-boot.toml"), b"active_slot = \"a\"\n").unwrap();
+        fs::write(usb.join(LIVE_USB_BOOT_BIN_MARKER), b"\x7fELF").unwrap();
+
+        let lock = dir.path().join("usb-fat32.lock");
+        let shader_src = dir.path().join("mesa-cache");
+        fs::create_dir_all(shader_src.join("ef")).unwrap();
+        fs::write(shader_src.join("ef/deadbeef"), b"WARM-GC2000-ETNAVIV-ISA").unwrap();
+
+        let mut cfg = PersistRuntimeConfig::for_live_usb_dir(&usb, &lock, None, Vec::new());
+        cfg.shader_cache_dir = Some(shader_src.clone());
+
+        let factory: PlatformFactory = Arc::new(|| Box::new(MockStoragePlatform::default()));
+        let rt = PersistRuntime::start_with_factory(cfg, Arc::clone(&factory));
+        assert!(rt.wait_until_synced(Duration::from_secs(2)));
+        assert!(rt.is_live_usb_active());
+
+        // 1. Runtime warm shader sync saves `<usb>/greenlight-data/mesa-shader-cache.glm1` cleanly
+        rt.request_shader_cache_sync();
+        assert!(rt.wait_until_synced(Duration::from_secs(2)));
+        let glm1 = usb
+            .join("greenlight-data")
+            .join(LIVE_USB_SHADER_CACHE_FILENAME);
+        assert!(glm1.is_file());
+
+        // 2. RO boot restore unpacks warm shaders byte-exact for 10x faster Frame-1 compile!
+        let restored_dir = dir.path().join("mesa-cache-boot2");
+        let store = LiveUsbStore::open(&usb, &usb, &lock, LiveUsbPolicy::ExplicitRootDir).unwrap();
+        let mut mock = MockStoragePlatform::default();
+        let rep = store
+            .restore_runtime_ro(
+                &mut mock,
+                &[],
+                None,
+                None,
+                None,
+                Some((&restored_dir, DEFAULT_MESA_BUILD_ID)),
+            )
+            .unwrap();
+        assert!(matches!(
+            rep.shader_cache,
+            ShaderCacheOutcome::Restored {
+                seq: 1,
+                file_count: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            fs::read(restored_dir.join("ef/deadbeef")).unwrap(),
+            b"WARM-GC2000-ETNAVIV-ISA"
+        );
+
+        // 3. ACC-OFF quiesce NEVER spends Mazda's 0.41 s power-cut window rewriting shader cache!
+        fs::write(shader_src.join("ef/newshader"), b"NEW-SHADER-NOT-FOR-QUIESCE").unwrap();
+        let size_before_quiesce = fs::metadata(&glm1).unwrap().len();
+        assert!(rt.trigger_acc_off_quiesce());
+        rt.request_shader_cache_sync();
+        assert!(rt.wait_until_settled(Duration::from_secs(2)));
+        let qrep = rt.poll_quiesce_report().expect("quiesce report");
+        assert!(qrep.within_power_cut_window);
+        assert_eq!(
+            fs::metadata(&glm1).unwrap().len(),
+            size_before_quiesce,
+            "ACC-OFF quiesce must never rewrite shader cache during 0.41 s power-cut window"
+        );
     }
 }

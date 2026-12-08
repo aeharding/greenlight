@@ -28,6 +28,10 @@
 //!      (`allow_vault_shrink = true`) on **Forget** / **Clear All Pairings** so forgotten iPhones
 //!      never resurrect on reboot.
 
+use crate::boot1::{
+    Boot1ShaderHeader, GLM1_HEADER_LEN, GLM1_MAX_PAYLOAD_CAP, GLM1_VERSION, ShaderCacheOutcome,
+    encode_shader_cache_dir, restore_shader_cache_archive, shader_build_id_hash,
+};
 use crate::integrity::{
     DoubleBufferLoad, IntegrityError, ZeroizingBytes, atomic_write_file, atomic_write_file_on_dev,
     b64_decode, crc32, is_non_posix_chmod_error, load_double_buffered_validated, open_dir_nofollow,
@@ -83,6 +87,13 @@ pub const LIVE_USB_TIMEZONE_FILENAME: &str = "timezone";
 
 /// Plain-text most-recently-paired iPhone Bluetooth MAC mirror inside `<usb>/greenlight-data/`.
 pub const LIVE_USB_LAST_BT_MAC_FILENAME: &str = "last_paired_iphone_mac";
+
+/// Bounded `GLM1` Mesa 24.0.9 `etnaviv` warm shader cache archive inside `<usb>/greenlight-data/`.
+pub const LIVE_USB_SHADER_CACHE_FILENAME: &str = "mesa-shader-cache.glm1";
+
+/// Maximum permitted on-disk size of `<usb>/greenlight-data/mesa-shader-cache.glm1` (`512 KiB + 32 B`).
+pub const LIVE_USB_SHADER_CACHE_MAX_FILE_BYTES: u64 =
+    (GLM1_HEADER_LEN + GLM1_MAX_PAYLOAD_CAP) as u64;
 
 /// Default lock acquisition timeout for normal runtime/boot operations.
 pub const DEFAULT_USB_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1005,6 +1016,7 @@ pub struct LiveUsbRestoreSummary {
     pub timezone_restored: Option<String>,
     pub last_bt_mac_restored: Option<String>,
     pub used_vault_cache_fallback: bool,
+    pub shader_cache: ShaderCacheOutcome,
 }
 
 /// Coalesced set of mutations executed in a SINGLE on-demand FAT32 mount -> write -> syncfs -> umount burst.
@@ -1015,6 +1027,9 @@ pub struct LiveUsbBurstRequest {
     pub ensure_wifi_psk: bool,
     pub vaults_to_clear: Vec<VaultKind>,
     pub vaults_to_sync: Vec<VaultBinding>,
+    /// Optional `(shader_dir, mesa_build_id)` to persist into `<usb>/greenlight-data/mesa-shader-cache.glm1`
+    /// (bounded to `512 KiB`, skipped with zero FAT32 wear when intact & unchanged).
+    pub shader_cache: Option<(PathBuf, String)>,
     /// Set `true` on explicit **Forget** / **Clear All Pairings** so `greenlight-vault.bin`
     /// cleanly shrinks/drops removed keys while accidental empty boots remain protected!
     pub allow_vault_shrink: bool,
@@ -1029,6 +1044,7 @@ impl Default for LiveUsbBurstRequest {
             ensure_wifi_psk: false,
             vaults_to_clear: Vec::new(),
             vaults_to_sync: Vec::new(),
+            shader_cache: None,
             allow_vault_shrink: false,
             lock_timeout: DEFAULT_USB_LOCK_TIMEOUT,
         }
@@ -1045,6 +1061,7 @@ pub struct LiveUsbBurstOutcome {
     pub cleared_vaults: Vec<VaultKind>,
     pub synced_vaults: Vec<VaultSyncOutcome>,
     pub vault_cache: LiveUsbVaultCacheOutcome,
+    pub shader_cache: ShaderCacheOutcome,
 }
 
 // ── LiveUsbStore ─────────────────────────────────────────────────────────────
@@ -1394,11 +1411,13 @@ impl LiveUsbStore {
         wifi_psk_out: Option<&Path>,
         timezone_out: Option<&Path>,
         last_bt_mac_out: Option<&Path>,
+        shader_cache: Option<(&Path, &str)>,
     ) -> Result<LiveUsbRestoreSummary, LiveUsbError> {
         let mut restored_psk: Option<String> = None;
         let mut restored_tz: Option<String> = None;
         let mut restored_mac: Option<String> = None;
         let mut used_vault_cache_fallback = false;
+        let mut shader_outcome = ShaderCacheOutcome::Empty;
 
         let vault_outcomes = self.with_mounted(
             platform,
@@ -1472,6 +1491,10 @@ impl LiveUsbStore {
                             restored_mac = Some(mac);
                         }
                     }
+                    if let Some((shader_dir, mesa_build_id)) = shader_cache {
+                        shader_outcome =
+                            restore_live_usb_shader_cache(&data_dir, shader_dir, mesa_build_id);
+                    }
                 } else {
                     for binding in vaults {
                         outcomes.push(VaultRestoreOutcome::NoPersistedVault {
@@ -1528,6 +1551,7 @@ impl LiveUsbStore {
             timezone_restored: restored_tz,
             last_bt_mac_restored: restored_mac,
             used_vault_cache_fallback,
+            shader_cache: shader_outcome,
         })
     }
 
@@ -1567,6 +1591,81 @@ impl LiveUsbStore {
         platform: &mut dyn StoragePlatform,
         req: &LiveUsbBurstRequest,
     ) -> Result<LiveUsbBurstOutcome, LiveUsbError> {
+        // Pre-encode any requested Mesa shader cache in RAM BEFORE mounting FAT32 so we hold the
+        // USB mount for minimum time and skip RW mounting completely when unchanged or empty!
+        let preencoded_shader = if let Some((ref sdir, ref build_id)) = req.shader_cache {
+            match encode_shader_cache_dir(sdir, GLM1_MAX_PAYLOAD_CAP) {
+                Ok((archive, file_count, truncated)) if file_count > 0 => Some(PreencodedShader {
+                    archive,
+                    file_count,
+                    truncated,
+                    build_id_hash: shader_build_id_hash(build_id),
+                }),
+                Ok(_) => None,
+                Err(e) => {
+                    return Err(LiveUsbError::Validation(format!(
+                        "shader cache encode failed: {e}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let is_shader_only = req.shader_cache.is_some()
+            && req.settings.is_none()
+            && req.pairings.is_none()
+            && !req.ensure_wifi_psk
+            && req.vaults_to_clear.is_empty()
+            && req.vaults_to_sync.is_empty();
+        if is_shader_only {
+            let Some(ref pre) = preencoded_shader else {
+                return Ok(LiveUsbBurstOutcome {
+                    settings_gen: None,
+                    pairings_gen: None,
+                    wifi_psk: None,
+                    wifi_psk_generated: false,
+                    cleared_vaults: Vec::new(),
+                    synced_vaults: Vec::new(),
+                    vault_cache: LiveUsbVaultCacheOutcome::Unchanged {
+                        bytes: 0,
+                        entries: 0,
+                    },
+                    shader_cache: ShaderCacheOutcome::Empty,
+                });
+            };
+            // Fast RO probe: if `<usb>/greenlight-data/mesa-shader-cache.glm1` is already intact
+            // and matches `(build_id_hash, len, crc32)`, skip RW mount & FAT32 dirty bit entirely!
+            let ro_unchanged =
+                self.with_mounted(platform, false, req.lock_timeout, |root, root_dev| {
+                    let data_dir = root.join(DATA_SUBDIR_NAME);
+                    match fs::symlink_metadata(&data_dir) {
+                        Ok(m) if m.file_type().is_dir() => {
+                            let _ = open_dir_nofollow(&data_dir, Some(root_dev))?;
+                            Ok(check_existing_live_usb_shader_match(&data_dir, pre))
+                        }
+                        _ => Ok(None),
+                    }
+                })?;
+            if let Some(seq) = ro_unchanged {
+                return Ok(LiveUsbBurstOutcome {
+                    settings_gen: None,
+                    pairings_gen: None,
+                    wifi_psk: None,
+                    wifi_psk_generated: false,
+                    cleared_vaults: Vec::new(),
+                    synced_vaults: Vec::new(),
+                    vault_cache: LiveUsbVaultCacheOutcome::Unchanged {
+                        bytes: 0,
+                        entries: 0,
+                    },
+                    shader_cache: ShaderCacheOutcome::Unchanged {
+                        seq,
+                        archive_bytes: pre.archive.len(),
+                    },
+                });
+            }
+        }
+
         self.with_mounted(platform, true, req.lock_timeout, |root, root_dev| {
             let data_dir = ensure_data_subdir(root, root_dev)?;
 
@@ -1722,10 +1821,23 @@ impl LiveUsbStore {
                 synced_vaults.push(out);
             }
 
+            // 4b. Atomic zero-wear `GLM1` Mesa 24.0.9 warm shader cache save (<= 512 KiB)
+            let shader_cache = if let Some(ref pre) = preencoded_shader {
+                save_live_usb_shader_cache_on_dev(&data_dir, root_dev, pre)?
+            } else {
+                ShaderCacheOutcome::Empty
+            };
+
             // 5. Atomically refresh `<usb>/greenlight-vault.bin` (`GLV1` Stage-1 RAM handoff cache)
-            let allow_shrink = req.allow_vault_shrink || !cleared_vaults.is_empty();
-            let vault_cache =
-                refresh_glv1_vault_cache_on_dev(root, &data_dir, root_dev, allow_shrink)?;
+            let vault_cache = if is_shader_only {
+                LiveUsbVaultCacheOutcome::Unchanged {
+                    bytes: 0,
+                    entries: 0,
+                }
+            } else {
+                let allow_shrink = req.allow_vault_shrink || !cleared_vaults.is_empty();
+                refresh_glv1_vault_cache_on_dev(root, &data_dir, root_dev, allow_shrink)?
+            };
 
             Ok(LiveUsbBurstOutcome {
                 settings_gen,
@@ -1735,8 +1847,150 @@ impl LiveUsbStore {
                 cleared_vaults,
                 synced_vaults,
                 vault_cache,
+                shader_cache,
             })
         })
+    }
+}
+
+struct PreencodedShader {
+    archive: Vec<u8>,
+    file_count: usize,
+    truncated: bool,
+    build_id_hash: u32,
+}
+
+impl PreencodedShader {
+    fn payload_crc32(&self) -> u32 {
+        crc32(&self.archive)
+    }
+}
+
+/// Inspect `<data_dir>/mesa-shader-cache.glm1` and return its decoded header ONLY when the full
+/// on-disk file is intact (non-symlink, exact length, valid header CRC, valid payload CRC).
+fn read_valid_live_usb_shader_header(data_dir: &Path) -> Option<Boot1ShaderHeader> {
+    let path = data_dir.join(LIVE_USB_SHADER_CACHE_FILENAME);
+    let raw = read_regular_bounded(&path, LIVE_USB_SHADER_CACHE_MAX_FILE_BYTES)
+        .ok()
+        .flatten()?;
+    if raw.len() < GLM1_HEADER_LEN {
+        return None;
+    }
+    let hdr = Boot1ShaderHeader::decode(&raw[..GLM1_HEADER_LEN], GLM1_MAX_PAYLOAD_CAP).ok()?;
+    if raw.len() != GLM1_HEADER_LEN + hdr.payload_len as usize {
+        return None;
+    }
+    if crc32(&raw[GLM1_HEADER_LEN..]) != hdr.payload_crc32 {
+        return None;
+    }
+    Some(hdr)
+}
+
+fn check_existing_live_usb_shader_match(data_dir: &Path, pre: &PreencodedShader) -> Option<u64> {
+    let hdr = read_valid_live_usb_shader_header(data_dir)?;
+    let matches = hdr.build_id_hash == pre.build_id_hash
+        && hdr.payload_len as usize == pre.archive.len()
+        && hdr.payload_crc32 == pre.payload_crc32();
+    matches.then_some(hdr.seq)
+}
+
+fn save_live_usb_shader_cache_on_dev(
+    data_dir: &Path,
+    root_dev: u64,
+    pre: &PreencodedShader,
+) -> Result<ShaderCacheOutcome, LiveUsbError> {
+    let prev_hdr = read_valid_live_usb_shader_header(data_dir);
+    let payload_crc = pre.payload_crc32();
+    if let Some(hdr) = prev_hdr
+        && hdr.build_id_hash == pre.build_id_hash
+        && hdr.payload_len as usize == pre.archive.len()
+        && hdr.payload_crc32 == payload_crc
+    {
+        return Ok(ShaderCacheOutcome::Unchanged {
+            seq: hdr.seq,
+            archive_bytes: pre.archive.len(),
+        });
+    }
+    let next_seq = prev_hdr
+        .map(|h| h.seq)
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| LiveUsbError::Validation("GLM1 shader sequence overflow".to_string()))?;
+    let hdr = Boot1ShaderHeader {
+        version: GLM1_VERSION,
+        payload_len: pre.archive.len() as u32,
+        payload_crc32: payload_crc,
+        build_id_hash: pre.build_id_hash,
+        seq: next_seq,
+    };
+    let mut blob = Vec::with_capacity(GLM1_HEADER_LEN + pre.archive.len());
+    blob.extend_from_slice(&hdr.encode());
+    blob.extend_from_slice(&pre.archive);
+    atomic_write_file_on_dev(
+        data_dir,
+        LIVE_USB_SHADER_CACHE_FILENAME,
+        &blob,
+        0o644,
+        Some(root_dev),
+    )?;
+    Ok(ShaderCacheOutcome::Saved {
+        seq: next_seq,
+        file_count: pre.file_count,
+        archive_bytes: pre.archive.len(),
+        truncated_to_budget: pre.truncated,
+    })
+}
+
+/// Strictly fail-open read-only restore of `<data_dir>/mesa-shader-cache.glm1` into `shader_dir`.
+/// Rejects symlinks, oversized files, CRC mismatches, stale Mesa build IDs, and path traversal
+/// without ever failing boot restoration of settings or pairing vaults.
+fn restore_live_usb_shader_cache(
+    data_dir: &Path,
+    shader_dir: &Path,
+    expected_build_id: &str,
+) -> ShaderCacheOutcome {
+    let path = data_dir.join(LIVE_USB_SHADER_CACHE_FILENAME);
+    let raw = match read_regular_bounded(&path, LIVE_USB_SHADER_CACHE_MAX_FILE_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return ShaderCacheOutcome::Empty,
+        Err(e) => return ShaderCacheOutcome::CorruptIgnored(e.to_string()),
+    };
+    if raw.len() < GLM1_HEADER_LEN {
+        return ShaderCacheOutcome::CorruptIgnored("GLM1 file shorter than header".to_string());
+    }
+    let hdr = match Boot1ShaderHeader::decode(&raw[..GLM1_HEADER_LEN], GLM1_MAX_PAYLOAD_CAP) {
+        Ok(h) => h,
+        Err(e) => return ShaderCacheOutcome::CorruptIgnored(e.to_string()),
+    };
+    if raw.len() != GLM1_HEADER_LEN + hdr.payload_len as usize {
+        return ShaderCacheOutcome::CorruptIgnored(format!(
+            "GLM1 file length {} != header+payload {}",
+            raw.len(),
+            GLM1_HEADER_LEN + hdr.payload_len as usize
+        ));
+    }
+    let expected_hash = shader_build_id_hash(expected_build_id);
+    if hdr.build_id_hash != expected_hash {
+        return ShaderCacheOutcome::BuildIdMismatch {
+            stored_hash: hdr.build_id_hash,
+            expected_hash,
+        };
+    }
+    let payload = &raw[GLM1_HEADER_LEN..];
+    let calc_crc = crc32(payload);
+    if calc_crc != hdr.payload_crc32 {
+        return ShaderCacheOutcome::CorruptIgnored(format!(
+            "GLM1 payload crc mismatch (stored=0x{:08x} calc=0x{calc_crc:08x})",
+            hdr.payload_crc32
+        ));
+    }
+    match restore_shader_cache_archive(payload, shader_dir) {
+        Ok((file_count, raw_bytes)) => ShaderCacheOutcome::Restored {
+            seq: hdr.seq,
+            file_count,
+            raw_bytes,
+        },
+        Err(e) => ShaderCacheOutcome::CorruptIgnored(e.to_string()),
     }
 }
 
@@ -2144,6 +2398,7 @@ mod tests {
                         VaultBinding::bluez(&bz_rt1),
                         VaultBinding::carplay_homekit(&cp_rt1),
                     ],
+                    shader_cache: None,
                     allow_vault_shrink: false,
                     lock_timeout: DEFAULT_USB_LOCK_TIMEOUT,
                 },
@@ -2179,6 +2434,7 @@ mod tests {
                 Some(&psk_out2),
                 Some(&tz_out2),
                 Some(&mac_out2),
+                None,
             )
             .unwrap();
         assert!(restored.wifi_psk_restored);
@@ -2271,6 +2527,7 @@ mod tests {
                 Some(&psk_out3),
                 None,
                 Some(&mac_out3),
+                None,
             )
             .unwrap();
         assert!(restored3.wifi_psk_restored);
@@ -2321,6 +2578,193 @@ mod tests {
         assert!(matches!(
             read_live_usb_device_file(&link).unwrap_err(),
             LiveUsbError::Integrity(IntegrityError::SymlinkRejected { .. })
+        ));
+    }
+
+    #[test]
+    fn live_usb_mesa_shader_cache_roundtrip_zero_wear_build_id_and_corruption_healing() {
+        use crate::boot1::DEFAULT_MESA_BUILD_ID;
+        use crate::storage::{MockStoragePlatform, StorageOp};
+
+        let tmp = TestDir::new("liveusb-shaders");
+        let usb = tmp.path().join("usb");
+        fs::create_dir_all(&usb).unwrap();
+        fs::write(usb.join(CMUBOOT_MARKER_FILE), b"version = 1\n").unwrap();
+        fs::write(usb.join(LIVE_USB_BOOT_BIN_MARKER), b"\x7fELF").unwrap();
+
+        let store = LiveUsbStore::open(
+            &usb,
+            tmp.path().join("mnt"),
+            tmp.path().join("usb-fat32.lock"),
+            LiveUsbPolicy::ExplicitRootDir,
+        )
+        .unwrap();
+        let mut plat = MockStoragePlatform::default();
+
+        // 1. Empty shader dir: shader-only burst skips mounting USB completely!
+        let empty_src = tmp.path().join("shaders-empty");
+        fs::create_dir_all(&empty_src).unwrap();
+        let out_empty = store
+            .commit_burst_rw(
+                &mut plat,
+                &LiveUsbBurstRequest {
+                    shader_cache: Some((empty_src, DEFAULT_MESA_BUILD_ID.to_string())),
+                    ..LiveUsbBurstRequest::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(out_empty.shader_cache, ShaderCacheOutcome::Empty);
+        assert!(plat.ops.is_empty(), "empty shader cache must perform 0 mounts");
+
+        // 2. Populated warm Mesa 24.0.9 etnaviv cache -> atomic GLM1 save under greenlight-data/
+        let src = tmp.path().join("shaders-src");
+        fs::create_dir_all(src.join("ab")).unwrap();
+        fs::write(src.join("ab/0123456789abcdef"), b"GC2000-NIR-ISA-SHADER-01").unwrap();
+        fs::write(src.join("index"), b"MESA-INDEX-BYTES").unwrap();
+
+        let out1 = store
+            .commit_burst_rw(
+                &mut plat,
+                &LiveUsbBurstRequest {
+                    shader_cache: Some((src.clone(), DEFAULT_MESA_BUILD_ID.to_string())),
+                    ..LiveUsbBurstRequest::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            out1.shader_cache,
+            ShaderCacheOutcome::Saved {
+                seq: 1,
+                file_count: 2,
+                truncated_to_budget: false,
+                ..
+            }
+        ));
+        let glm1_path = usb
+            .join("greenlight-data")
+            .join(LIVE_USB_SHADER_CACHE_FILENAME);
+        assert!(glm1_path.is_file());
+
+        // 3. Steady-state Drive #2+: identical shader cache MUST return Unchanged with ZERO RW writes!
+        let mtime_before = fs::metadata(&glm1_path).unwrap().modified().unwrap();
+        plat.ops.clear();
+        let out2 = store
+            .commit_burst_rw(
+                &mut plat,
+                &LiveUsbBurstRequest {
+                    shader_cache: Some((src.clone(), DEFAULT_MESA_BUILD_ID.to_string())),
+                    ..LiveUsbBurstRequest::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            out2.shader_cache,
+            ShaderCacheOutcome::Unchanged { seq: 1, .. }
+        ));
+        assert_eq!(
+            fs::metadata(&glm1_path).unwrap().modified().unwrap(),
+            mtime_before
+        );
+        assert!(
+            !plat.ops.iter().any(|op| matches!(
+                op,
+                StorageOp::MountRemovable { .. } | StorageOp::SyncFilesystem(_)
+            )),
+            "unchanged steady-state shader check must never mount FAT32 read-write"
+        );
+
+        // 4. RO boot restore unpacks every shader file byte-exact into tmpfs dir
+        let dst_ok = tmp.path().join("shaders-restored");
+        let rep = store
+            .restore_runtime_ro(
+                &mut plat,
+                &[],
+                None,
+                None,
+                None,
+                Some((&dst_ok, DEFAULT_MESA_BUILD_ID)),
+            )
+            .unwrap();
+        assert!(matches!(
+            rep.shader_cache,
+            ShaderCacheOutcome::Restored {
+                seq: 1,
+                file_count: 2,
+                ..
+            }
+        ));
+        assert_eq!(
+            fs::read(dst_ok.join("ab/0123456789abcdef")).unwrap(),
+            b"GC2000-NIR-ISA-SHADER-01"
+        );
+        assert_eq!(fs::read(dst_ok.join("index")).unwrap(), b"MESA-INDEX-BYTES");
+
+        // 5. Mesa upgrade (build-id mismatch) safely ignores stale cache & cleanly overwrites on save
+        let dst_mismatch = tmp.path().join("shaders-mismatch");
+        let rep_mis = store
+            .restore_runtime_ro(
+                &mut plat,
+                &[],
+                None,
+                None,
+                None,
+                Some((&dst_mismatch, "mesa-25.0.0-etnaviv")),
+            )
+            .unwrap();
+        assert!(matches!(
+            rep_mis.shader_cache,
+            ShaderCacheOutcome::BuildIdMismatch { .. }
+        ));
+        assert!(!dst_mismatch.exists());
+
+        let out_upgrade = store
+            .commit_burst_rw(
+                &mut plat,
+                &LiveUsbBurstRequest {
+                    shader_cache: Some((src.clone(), "mesa-25.0.0-etnaviv".to_string())),
+                    ..LiveUsbBurstRequest::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            out_upgrade.shader_cache,
+            ShaderCacheOutcome::Saved { seq: 2, .. }
+        ));
+
+        // 6. Bit-rot / corrupt payload on USB is gracefully ignored at boot AND auto-healed on save!
+        let mut corrupt = fs::read(&glm1_path).unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xFF;
+        fs::write(&glm1_path, &corrupt).unwrap();
+
+        let dst_corrupt = tmp.path().join("shaders-corrupt");
+        let rep_corrupt = store
+            .restore_runtime_ro(
+                &mut plat,
+                &[],
+                None,
+                None,
+                None,
+                Some((&dst_corrupt, "mesa-25.0.0-etnaviv")),
+            )
+            .unwrap();
+        assert!(matches!(
+            rep_corrupt.shader_cache,
+            ShaderCacheOutcome::CorruptIgnored(_)
+        ));
+
+        let out_heal = store
+            .commit_burst_rw(
+                &mut plat,
+                &LiveUsbBurstRequest {
+                    shader_cache: Some((src, "mesa-25.0.0-etnaviv".to_string())),
+                    ..LiveUsbBurstRequest::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            out_heal.shader_cache,
+            ShaderCacheOutcome::Saved { seq: 1, .. }
         ));
     }
 }
