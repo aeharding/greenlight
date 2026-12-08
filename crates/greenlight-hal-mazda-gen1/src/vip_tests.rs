@@ -1338,12 +1338,28 @@ fn cmu_production_swc_button_map_replays_real_car_drive3_frames() {
     // - SW4    0x00b3 = Commander Back            -> CarKey::Back
     // - SW1 B5 0x008f = JCI_KEY_MODE              -> CarKey::Music (NOT SwcVoice!)
     let cases = [
+        (0x008bu16, CarKey::SwcVolumeDown),
+        (0x008cu16, CarKey::SwcVolumeUp),
+        (0x008du16, CarKey::SwcTrackNext),
+        (0x008eu16, CarKey::SwcTrackPrev),
+        (0x008fu16, CarKey::Music),
+        (0x0090u16, CarKey::SwcMute),
         (0x0098u16, CarKey::SwcVoice),
         (0x0099u16, CarKey::SwcCallAnswer),
         (0x009au16, CarKey::SwcCallHangup),
+        (0x00a7u16, CarKey::Music),
+        // Drive #9a boot-009 t=132.314s live capture + vim_app .data @ 0x30450 (SW3 B4 KEY_R=19):
+        (0x00a8u16, CarKey::Nav),
+        (0x00aau16, CarKey::CommanderUp),
+        (0x00abu16, CarKey::CommanderPush),
+        (0x00acu16, CarKey::CommanderDown),
+        (0x00adu16, CarKey::CommanderLeft),
+        (0x00aeu16, CarKey::CommanderRight),
         (0x00b2u16, CarKey::Home),
         (0x00b3u16, CarKey::Back),
-        (0x008fu16, CarKey::Music),
+        (0x00b4u16, CarKey::Nav),
+        (0x00b5u16, CarKey::Music),
+        (0x00b6u16, CarKey::Favorites),
     ];
 
     for (msg_id, expected_key) in cases {
@@ -1367,6 +1383,21 @@ fn cmu_production_swc_button_map_replays_real_car_drive3_frames() {
                 pressed: false,
             })],
             "VIP RX 0x{msg_id:04x} [00] must decode to {expected_key:?} release"
+        );
+    }
+
+    // Resistor-ladder fault MsgIDs from `vim_app::keyapp_ButtonGroupIdToStr` (Short to Ground / Open)
+    // MUST remain unmapped and emit zero button events!
+    for fault_id in [
+        0x0095u16, 0x0096, 0x0097, 0x00a2, 0x00a3, 0x00a4, 0x00af, 0x00b0, 0x00b1,
+    ] {
+        assert!(
+            send(&mut st, fault_id, &[0x01]).is_empty(),
+            "resistor ladder fault MsgID 0x{fault_id:04x} must never emit a button press"
+        );
+        assert!(
+            send(&mut st, fault_id, &[0x00]).is_empty(),
+            "resistor ladder fault MsgID 0x{fault_id:04x} must never emit a button release"
         );
     }
 }

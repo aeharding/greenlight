@@ -30,7 +30,7 @@ use greenlight_hal::{
     InputEvent, PowerCommand, ProjectionKind, ResourceOwner, ReverseSource, TunerBand,
 };
 use greenlight_hal_mazda_gen1::backlight::{
-    BacklightConfig, WakeOutcome, WakeTrigger, REVERSE_MIN_BRIGHTNESS,
+    BacklightConfig, DEFAULT_NIGHT_BRIGHTNESS, WakeOutcome, WakeTrigger, REVERSE_MIN_BRIGHTNESS,
 };
 use greenlight_hal_mazda_gen1::hardkeys::{
     parse_sysfs_gpio_level, HardKeyAction, HardKeyContext, SmartHardKeyDecoder,
@@ -512,7 +512,7 @@ fn gate_3_two_ignition_offline_daily_driver_journey_with_persist_quiesce_under_2
         );
         hal.backlight.tick(50_030).unwrap();
         assert!(!hal.backlight.state().screen_off);
-        assert!(hal.backlight.state().hardware_level >= 1_200);
+        assert_eq!(hal.backlight.state().hardware_level, DEFAULT_NIGHT_BRIGHTNESS);
 
         // 5. ACC-OFF: GL_DATA quiesce MUST complete <= 250 ms (inside Mazda 410 ms pin-1K window!)
         let t0 = Instant::now();

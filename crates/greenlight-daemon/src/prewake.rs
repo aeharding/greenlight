@@ -1240,7 +1240,9 @@ mod tests {
     use greenlight_hal::AudioStream;
     use greenlight_hal_mazda_gen1::vip::AtodCalibration;
     use greenlight_hal_mazda_gen1::audio::MockAudioHardware;
-    use greenlight_hal_mazda_gen1::backlight::{MockBacklightSink, PREWAKE_REVERSE_MIN_BRIGHTNESS};
+    use greenlight_hal_mazda_gen1::backlight::{
+        DEFAULT_NIGHT_BRIGHTNESS, MockBacklightSink, PREWAKE_REVERSE_MIN_BRIGHTNESS,
+    };
     use greenlight_carplay::ButtonRouterConfig;
     use greenlight_hal_mazda_gen1::vip::{
         AtodByteOrder, AtodSampleWidth, MSG_ATOD_RESPONSE_1, VipLinkState,
@@ -1855,11 +1857,14 @@ mod tests {
 
     #[test]
     fn night_reverse_preserves_user_night_brightness_and_acc_off_crank_dip_recovers() {
-        // 1. ColdSleep at night (1200) -> Reverse ON wakes >= 2500 (4200) -> ACC ON -> Reverse OFF
-        //    MUST restore persisted 1200 night brightness with ZERO dark-frame flicker!
+        // 1. ColdSleep at night (DEFAULT_NIGHT_BRIGHTNESS = 150) -> Reverse ON wakes >= 2500 (4200) ->
+        //    ACC ON -> Reverse OFF MUST restore persisted night brightness with ZERO dark-frame flicker!
         let (mut coord, mut subsys, mut engine) = make_test_harness(true, true);
         subsys.on_illumination_changed(true, 30, 0, &mut engine, 0.0);
-        assert_eq!(subsys.backlight.active_target_brightness(), 1200);
+        assert_eq!(
+            subsys.backlight.active_target_brightness(),
+            DEFAULT_NIGHT_BRIGHTNESS
+        );
         coord.initialize(false, false, 0, &mut subsys, &mut engine, 0.0);
         assert_eq!(subsys.backlight.state().hardware_level, 0);
 
@@ -1878,8 +1883,14 @@ mod tests {
         subsys.backlight.sink_mut().writes.clear();
         coord.on_reverse_changed(1_200, false, ReverseSource::Gpio, &mut subsys, &mut engine, 1.2);
         assert_eq!(coord.state(), PreWakeState::Awake);
-        assert_eq!(subsys.backlight.active_target_brightness(), 1200);
-        assert_eq!(subsys.backlight.state().hardware_level, 1200);
+        assert_eq!(
+            subsys.backlight.active_target_brightness(),
+            DEFAULT_NIGHT_BRIGHTNESS
+        );
+        assert_eq!(
+            subsys.backlight.state().hardware_level,
+            DEFAULT_NIGHT_BRIGHTNESS
+        );
         assert!(
             !subsys.backlight.sink().writes.contains(&0),
             "exiting Reverse into ACC-ON Awake must never flash 0 backlight: {:?}",

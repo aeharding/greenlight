@@ -19,8 +19,8 @@ pub const CARPLAY_PAIRINGS_SCHEMA_V1: u32 = 1;
 /// Maximum FM/AM preset slots stored.
 pub const MAX_RADIO_PRESETS: usize = 18;
 
-/// Maximum LVDS hardware backlight brightness (`lvds_uart::encode_brightness_cmd(0..=5000)`).
-pub const MAX_BACKLIGHT_LEVEL: u16 = 5000;
+/// Maximum LVDS hardware backlight brightness (`lvds_uart::encode_brightness_cmd(0..=10000)`).
+pub const MAX_BACKLIGHT_LEVEL: u16 = 10_000;
 
 /// FM band legal tuning bounds (kHz, ITU/US).
 pub const FM_MIN_KHZ: u32 = 87_500;
@@ -334,9 +334,9 @@ fn default_timezone() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplaySettings {
-    /// Target daylight LVDS backlight (`0..=5000`).
+    /// Target daylight LVDS backlight (`0..=10000`, Stock Mazda 74.00.324A `DP0` default `5000`).
     pub day_brightness: u16,
-    /// Target night LVDS backlight (`0..=5000`).
+    /// Target night LVDS backlight (`0..=10000`, Stock Mazda 74.00.324A `NP0` default `150`).
     pub night_brightness: u16,
     /// Fine Night Trim adjustment applied on top of `night_brightness` (`-1000..=1000`).
     pub night_trim_offset: i16,
@@ -364,8 +364,8 @@ pub struct DisplaySettings {
 impl Default for DisplaySettings {
     fn default() -> Self {
         Self {
-            day_brightness: 4200,
-            night_brightness: 1400,
+            day_brightness: 5_000,
+            night_brightness: 150,
             night_trim_offset: 0,
             auto_screen_off: AutoScreenOff::Off,
             auto_screen_off_gate: ScreenOffGate::NightOnly,
