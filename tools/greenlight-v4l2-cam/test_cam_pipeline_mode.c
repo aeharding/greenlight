@@ -9,6 +9,10 @@
 #include "cam_pipeline_mode.h"
 
 static void test_detect_from_prpvf_sink_field(void) {
+    /* Linux UAPI V4L2_CID_DEINTERLACING_MODE = V4L2_CID_IMAGE_PROC_CLASS_BASE (0x009f0900) + 4 */
+    assert(CAM_V4L2_CID_DEINTERLACING_MODE == 0x009f0904u);
+    assert(CAM_VDIC_MOTION_HIGH == 3);
+
     /* VDIC 60p active: ipu2_ic_prpvf:0 reports progressive V4L2_FIELD_NONE (1) */
     assert(cam_pipeline_detect_from_prpvf_sink(/*ok=*/1, CAM_V4L2_FIELD_NONE, /*no_vdic=*/0)
            == CAM_PIPE_VDIC_60P);

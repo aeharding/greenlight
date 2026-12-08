@@ -59,6 +59,7 @@
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
 #include <linux/media-bus-format.h>
+#include <linux/v4l2-controls.h>
 #include <linux/v4l2-subdev.h>
 #include <linux/videodev2.h>
 #include <poll.h>
@@ -88,6 +89,7 @@ _Static_assert(CAM_V4L2_FIELD_INTERLACED == V4L2_FIELD_INTERLACED, "V4L2_FIELD_I
 _Static_assert(CAM_V4L2_FIELD_SEQ_TB == V4L2_FIELD_SEQ_TB, "V4L2_FIELD_SEQ_TB ABI mismatch");
 _Static_assert(CAM_V4L2_FIELD_SEQ_BT == V4L2_FIELD_SEQ_BT, "V4L2_FIELD_SEQ_BT ABI mismatch");
 _Static_assert(CAM_V4L2_FIELD_INTERLACED_BT == V4L2_FIELD_INTERLACED_BT, "V4L2_FIELD_INTERLACED_BT ABI mismatch");
+_Static_assert(CAM_V4L2_CID_DEINTERLACING_MODE == V4L2_CID_DEINTERLACING_MODE, "V4L2_CID_DEINTERLACING_MODE ABI mismatch");
 #endif
 
 #ifndef MEDIA_BUS_FMT_ARGB8888_1X32
@@ -1036,10 +1038,16 @@ int main(int argc, char **argv) {
         b.index = i;
         if (xioctl(fd, VIDIOC_QUERYBUF, &b) < 0) {
             cam_log("V4L2_CAM_ERR: VIDIOC_QUERYBUF[%u] failed: %s\n", i, strerror(errno));
+            if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
+                vdic_fallback_reason = "buf_setup_failed";
+            }
             goto cleanup;
         }
         if (b.length < min_frame_bytes) {
             cam_log("V4L2_CAM_ERR: buffer[%u] length %u < required %zu\n", i, b.length, min_frame_bytes);
+            if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
+                vdic_fallback_reason = "buf_setup_failed";
+            }
             goto cleanup;
         }
         blens[i] = b.length;
@@ -1047,6 +1055,9 @@ int main(int argc, char **argv) {
         if (bufs[i] == MAP_FAILED) {
             bufs[i] = NULL;
             cam_log("V4L2_CAM_ERR: mmap buf[%u] failed: %s\n", i, strerror(errno));
+            if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
+                vdic_fallback_reason = "buf_setup_failed";
+            }
             goto cleanup;
         }
         if (all_expbuf_ok) {
@@ -1066,6 +1077,9 @@ int main(int argc, char **argv) {
         }
         if (xioctl(fd, VIDIOC_QBUF, &b) < 0) {
             cam_log("V4L2_CAM_ERR: initial VIDIOC_QBUF[%u] failed: %s\n", i, strerror(errno));
+            if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
+                vdic_fallback_reason = "buf_setup_failed";
+            }
             goto cleanup;
         }
     }
