@@ -41,25 +41,21 @@ impl KodoRenderer {
         }
         self.last_stats.draw_calls += 1;
         self.last_stats.mist_ran = true;
-        self.mist_valid = true;
     }
 
-    /// Stage 1 of the 2-frame GC2000 background Kawase split: downsample `800x480` source
-    /// (`NV12 EXTERNAL_OES` or 2D RGBA) into `fbo_blur_a` (`200x120`) ONLY — 1 single draw call.
-    /// Leaves `fbo_blur_b` (`100x60`) 100% untouched so Home keeps presenting the prior completed
-    /// optical bokeh seamlessly until Stage 2 runs on the next VSync!
-    pub(super) fn run_kawase_stage1_down1(
+    pub(super) fn run_kawase_pyramid(
         &mut self,
         src_tex: GLuint,
         is_external: bool,
         fallback_2d_tex: GLuint,
         sat_boost: f32,
-    ) -> bool {
-        let Some((fbo_blur_a, _, _)) = self.ensure_blur_fbos() else {
-            return false;
+        vib_gain: f32,
+    ) {
+        let Some((fbo_blur_a, fbo_blur_b, fbo_blur_c)) = self.ensure_blur_fbos() else {
+            return;
         };
         let Some(kawase_2d) = self.ensure_kawase() else {
-            return false;
+            return;
         };
         let kawase_ext = if is_external {
             self.ensure_kawase_ext()
@@ -81,22 +77,6 @@ impl KodoRenderer {
             1.0,
             0.0,
         );
-        self.last_stats.draw_calls += 1;
-        self.last_stats.kawase_passes += 1;
-        self.vol_frost_valid = true;
-        true
-    }
-
-    /// Stage 2 of the 2-frame GC2000 background Kawase split: finish K2 -> K3 -> K4 purely on
-    /// tiny 2D RGBA FBOs (`200x120 -> 100x60 -> 50x30 -> 100x60`, 13,500 px total, zero NV12 OES!)
-    /// and atomically update `fbo_blur_b` before `draw_base_composite` reads it.
-    pub(super) fn run_kawase_stage2_finish(&mut self, vib_gain: f32) -> bool {
-        let Some((fbo_blur_a, fbo_blur_b, fbo_blur_c)) = self.ensure_blur_fbos() else {
-            return false;
-        };
-        let Some(kawase_2d) = self.ensure_kawase() else {
-            return false;
-        };
         // K2: 200x120 -> 100x60 (fbo_blur_b)
         self.kawase_pass(
             kawase_2d,
@@ -142,23 +122,8 @@ impl KodoRenderer {
             0.0,
             vib_gain,
         );
-        self.last_stats.draw_calls += 3;
-        self.last_stats.kawase_passes += 3;
-        true
-    }
-
-    pub(super) fn run_kawase_pyramid(
-        &mut self,
-        src_tex: GLuint,
-        is_external: bool,
-        fallback_2d_tex: GLuint,
-        sat_boost: f32,
-        vib_gain: f32,
-    ) {
-        self.bg_kawase_stage1_ready = false;
-        if self.run_kawase_stage1_down1(src_tex, is_external, fallback_2d_tex, sat_boost) {
-            let _ = self.run_kawase_stage2_finish(vib_gain);
-        }
+        self.last_stats.draw_calls += 4;
+        self.vol_frost_valid = true;
     }
 
     /// Single-pass 200x120 K1 optical frost into `fbo_blur_a` ONLY (6.25% screen area, `<0.3 ms`
@@ -196,7 +161,6 @@ impl KodoRenderer {
             1.0,
             0.0,
         );
-        self.bg_kawase_stage1_ready = false;
         self.last_stats.draw_calls += 1;
         self.vol_frost_valid = true;
     }

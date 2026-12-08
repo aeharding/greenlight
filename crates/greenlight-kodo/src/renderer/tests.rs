@@ -1102,26 +1102,18 @@ fn drive4_kawase_skips_when_carplay_black_or_static_on_home() {
         );
     }
 
-    // Bind a real live external CarPlay surface -> 2-frame GC2000 split runs Stage 1 (K1) on
-    // Frame 1 and finishes Stage 2 (K2+K3+K4) on Frame 2, skipping `run_mist_pass` on both!
+    // Bind a real live external CarPlay surface -> cold `!blur_valid` captures 1-shot bokeh ONCE!
     renderer.set_external_carplay_texture(Some((77, true)));
     now += dt as f64;
     engine.step(dt, now);
     renderer.render_frame(&engine, 0);
     assert!(
-        renderer.last_stats().kawase_ran && renderer.last_stats().kawase_passes == 1,
-        "first Home frame after live CarPlay surface binds must run Stage 1 (K1 only)"
-    );
-    now += dt as f64;
-    engine.step(dt, now);
-    renderer.render_frame(&engine, 0);
-    assert!(
-        renderer.last_stats().kawase_ran && renderer.last_stats().kawase_passes == 3,
-        "second Home frame must finish Stage 2 (K2+K3+K4)"
+        renderer.last_stats().kawase_ran,
+        "first Home frame after live CarPlay surface binds must capture initial bokeh snapshot"
     );
 
     // While CarPlay stays static (zero new video frames submitted), subsequent Home frames
-    // MUST reuse the cached blur pyramid with ZERO Kawase passes!
+    // MUST reuse the frozen bokeh snapshot with ZERO Kawase passes!
     for i in 0..10 {
         now += dt as f64;
         engine.step(dt, now);
@@ -1132,21 +1124,34 @@ fn drive4_kawase_skips_when_carplay_black_or_static_on_home() {
         );
     }
 
-    // When a new live CarPlay video frame arrives, Kawase refreshes cleanly within the throttle window.
-    let mut refreshed = false;
-    for _ in 0..12 {
-        renderer.set_external_carplay_texture(Some((77, true)));
+    // Even when live hot-screen background CarPlay frames stream at 60 fps while settled on Home,
+    // the 28px Gaussian bokeh MUST STAY FROZEN (0 Kawase passes -> locked 60.0 fps on GC2000!).
+    for i in 0..20 {
+        renderer.set_external_carplay_texture(Some((78 + i, true)));
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        assert!(
+            !renderer.last_stats().kawase_ran,
+            "settled_home background frame {i}: Kawase must stay frozen on hot-screen Home!"
+        );
+    }
+
+    // Day/Night mode change refreshes bokeh vibrancy cleanly once settled on Home.
+    engine.handle_input(KodoInput::IlluminationChanged { day_mode: true }, now);
+    let mut refreshed_day = false;
+    for _ in 0..25 {
         now += dt as f64;
         engine.step(dt, now);
         renderer.render_frame(&engine, 0);
         if renderer.last_stats().kawase_ran {
-            refreshed = true;
+            refreshed_day = true;
             break;
         }
     }
     assert!(
-        refreshed,
-        "Kawase must refresh cleanly when new live CarPlay frames arrive"
+        refreshed_day,
+        "Kawase must refresh bokeh vibrancy when Day/Night illumination changes"
     );
 }
 
@@ -2408,12 +2413,13 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
     }
     assert_eq!(engine.frame().vol_phase, crate::state::VolHudPhase::Hidden);
 
-    // ── L. DRIVE #9b HOT-SCREEN `settled_home` BACKGROUND KAWASE 2-FRAME SPLIT HARD GATE ──
-    // With hot-screen keeping CarPlay DMABUF live in background while on Home, a background
-    // clock-tick / Maps frame MUST NEVER run a 4-pass NV12 Kawase pyramid on the same frame as
-    // `run_mist_pass` + Home + TopBar (previously measured 31.3 ms on GC2000!). Instead, GC2000
-    // splits background updates across 2 frames (`Stage 1: 1 pass K1`, `Stage 2: 3 tiny 2D passes`)
-    // and skips `run_mist_pass` on both frames while preserving the prior blur seamlessly!
+    // ── L. DRIVE #9b HOT-SCREEN `settled_home` FROZEN BOKEH HARD GATE (ZERO KAWASE!) ──
+    // Even a single GC2000 etnaviv FBO switch/resolve alongside Home costs 28-31 ms!
+    // Once `CarPlay -> Home` captures a fresh 28px Gaussian bokeh snapshot (`blur_valid == true`),
+    // settled Home MUST keep that bokeh FROZEN (`kawase_ran == false` on EVERY frame) even while
+    // hot-screen CarPlay streams 60 fps Maps frames in the background (`carplay_dirty = true`)!
+    // Re-visiting CarPlay (receiving fresh frames) -> returning to Home captures a fresh 1-shot
+    // snapshot ONCE on transition entry, then freezes again at locked 60.0 fps!
     engine.handle_input(KodoInput::CarPlayConnected(true), now);
     engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
     renderer.set_external_carplay_texture(Some((99, true)));
@@ -2424,49 +2430,69 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         renderer.render_frame(&engine, 0);
     }
     engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    let mut entry_kawase_runs = 0u32;
     for _ in 0..45 {
         now += dt as f64;
         engine.step(dt, now);
         renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("drive9b:carplay_to_home_entry_capture", st);
+        if st.kawase_ran {
+            entry_kawase_runs += 1;
+        }
     }
-    // Now settled on Home with `blur_valid == true` and `mist_valid == true`: pump fresh hot-screen
-    // background CarPlay DMABUF frames every tick across 30 consecutive frames!
-    let mut saw_stage1 = false;
-    let mut saw_stage2 = false;
-    let mut prev_was_stage1 = false;
-    for k in 0..30u32 {
+    assert_eq!(
+        entry_kawase_runs, 1,
+        "CarPlay -> Home entry must capture fresh 28px bokeh snapshot EXACTLY ONCE (got {entry_kawase_runs})"
+    );
+    // Now settled on Home with `blur_valid == true`: pump 60 consecutive hot-screen background
+    // CarPlay DMABUF frames (simulating 60 fps Maps behind Home!) -> ZERO Kawase passes!
+    for k in 0..60u32 {
         renderer.set_external_carplay_texture(Some((100 + k, true)));
         now += dt as f64;
         engine.step(dt, now);
         renderer.render_frame(&engine, 0);
         let st = renderer.last_stats();
-        assert_frame_budget("drive9b:settled_home_hotscreen_bg_kawase", st);
+        assert_frame_budget("drive9b:settled_home_hotscreen_frozen_bokeh", st);
         assert!(
-            !(st.kawase_ran && st.mist_ran),
-            "settled_home background Kawase MUST skip run_mist_pass (zero Mist+Kawase stacking!)"
+            !st.kawase_ran,
+            "frame {k}: settled_home MUST freeze CarPlay bokeh (ZERO Kawase passes on background carplay_dirty!)"
         );
         assert!(
-            st.kawase_passes <= 3,
-            "settled_home background CarPlay refresh MUST NEVER run full 4-pass NV12 Kawase in 1 frame (got {} passes)",
-            st.kawase_passes
+            st.fullscreen_passes <= 1,
+            "frame {k}: settled_home must stay <= 1 full-screen pass (got {})",
+            st.fullscreen_passes
         );
-        if prev_was_stage1 {
-            assert_eq!(
-                st.kawase_passes, 3,
-                "Stage 2 (K2+K3+K4, 3 tiny 2D passes) must complete immediately on frame N+1 after Stage 1"
-            );
-            assert!(!st.mist_ran, "Stage 2 frame must skip run_mist_pass");
-            saw_stage2 = true;
-            prev_was_stage1 = false;
-        } else if st.kawase_passes == 1 {
-            assert!(!st.mist_ran, "Stage 1 frame must skip run_mist_pass");
-            saw_stage1 = true;
-            prev_was_stage1 = true;
+        assert!(
+            st.mist_ran && st.draw_calls <= 10,
+            "frame {k}: settled_home mist+composite+home must stay within GC2000 draw budget (mist={}, draws={})",
+            st.mist_ran,
+            st.draw_calls
+        );
+    }
+    // Re-enter live CarPlay with a new frame -> return to Home -> captures fresh bokeh ONCE again!
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    for k in 0..35u32 {
+        renderer.set_external_carplay_texture(Some((200 + k, true)));
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    let mut revisit_kawase_runs = 0u32;
+    for _ in 0..45 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_frame_budget("drive9b:carplay_revisit_to_home_capture", st);
+        if st.kawase_ran {
+            revisit_kawase_runs += 1;
         }
     }
-    assert!(
-        saw_stage1 && saw_stage2,
-        "settled_home hot-screen CarPlay updates must execute 2-frame split (saw_stage1={saw_stage1}, saw_stage2={saw_stage2})"
+    assert_eq!(
+        revisit_kawase_runs, 1,
+        "second CarPlay -> Home entry after new CarPlay frames must capture fresh bokeh ONCE (got {revisit_kawase_runs})"
     );
 
     // ── M. DRIVE #9b DAYLIGHT `HOME + VOLUME HUD v2` HARD GATE (ZERO VOL_VEIL_FRAG!) ──
