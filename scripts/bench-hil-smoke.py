@@ -93,6 +93,43 @@ def validate_durations(drag_sec: int, soak_sec: int) -> Tuple[int, int]:
     return drag_sec, soak_sec
 
 
+STAGE_FILES = ("drag_60fps", "ab_wire_prof", "glrec_stat", "udp_send", "hil_gates.sh")
+
+
+def build_stage_commands(cmu_ip: str, probe_url: str) -> List[str]:
+    """Return UART2-safe (<220B) eth0 carrier-wait + probe staging commands."""
+    cmds = ["mkdir -p /tmp/hil"]
+    if cmu_ip:
+        cmu_ip_v = validate_cmu_ip(cmu_ip)
+        cmds.append(f"ip addr add {shlex.quote(cmu_ip_v)} dev eth0 2>/dev/null; ip link set eth0 up")
+        cmds.append(
+            "i=0; while [ $i -lt 16 ]; do grep -q '^1$' /sys/class/net/eth0/carrier 2>/dev/null && break; "
+            "usleep 500000 2>/dev/null || sleep 1; i=$((i+1)); done"
+        )
+        cmds.append("echo ETH0_CARRIER=$(cat /sys/class/net/eth0/carrier 2>/dev/null || echo 0)")
+    probe_url_v = validate_probe_url(probe_url)
+    for f in STAGE_FILES:
+        url_q = shlex.quote(f"{probe_url_v}/{f}")
+        dst_q = shlex.quote(f"/tmp/hil/{f}")
+        tag = f.replace(".", "_")
+        cmds.append(f"wget -q -O {dst_q} {url_q} && chmod +x {dst_q}; echo STAGE_RC_{tag}=$?")
+    return cmds
+
+
+def verify_stage_output(stage_text: str) -> Tuple[bool, str]:
+    """Verify every staged probe exited 0 (fail-fast before executing hil_gates.sh)."""
+    carrier = parse_scalar(stage_text, "ETH0_CARRIER")
+    failed: List[str] = []
+    for f in STAGE_FILES:
+        tag = f.replace(".", "_")
+        rc = parse_scalar(stage_text, f"STAGE_RC_{tag}")
+        if rc != "0":
+            failed.append(f"{f}(rc={rc or 'MISSING'})")
+    if failed:
+        return False, f"eth0_carrier={carrier} failed={','.join(failed)}"
+    return True, f"eth0_carrier={carrier} staged={len(STAGE_FILES)}/{len(STAGE_FILES)}"
+
+
 def build_gate1_commands() -> List[str]:
     """Return UART2-safe (<220B) Gate 1 Zero-Brick + Audio + Direct BlueZ D-Bus commands."""
     return [
@@ -131,7 +168,7 @@ def build_gate_script(
     run_ui = "1" if profile in ("smoke", "full") else "0"
     run_soak = "1" if profile in ("full", "cprxd") and soak_v > 0 else "0"
 
-    return f"""#!/bin/sh
+    return rf"""#!/bin/sh
 set -u
 
 IFACE={shlex.quote(iface_v)}
@@ -141,6 +178,8 @@ RUN_CAM={shlex.quote(run_cam)}
 RUN_UI={shlex.quote(run_ui)}
 RUN_SOAK={shlex.quote(run_soak)}
 REC_FILE=$(ls /tmp/greenlight-recorder/sessions/*/events.glrec 2>/dev/null | head -n 1)
+REC_ACTIVE=0
+[ -n "$REC_FILE" ] && [ -r "$REC_FILE" ] && REC_ACTIVE=1
 
 check_sha() {{
   P="$1"
@@ -172,7 +211,7 @@ sta_metrics() {{
     /beacon interval:/ {{ bi=$3 }}
     /connected time:/ {{ ct=$3 }}
     /rx bitrate:/ {{ $1=$2=""; br=$0; sub(/^ +/,"",br) }}
-    END {{ printf "rxp=%s txp=%s txr=%s txf=%s sig=%s bi=%s conn=%s br=\\"%s\\"\\n", rxp+0, txp+0, txr+0, txf+0, sig, bi+0, ct+0, br }}
+    END {{ printf "rxp=%s txp=%s txr=%s txf=%s sig=%s bi=%s conn=%s br=\"%s\"\n", rxp+0, txp+0, txr+0, txf+0, sig, bi+0, ct+0, br }}
   '
 }}
 
@@ -195,6 +234,7 @@ proc_snap() {{
 }}
 
 echo "=== GATE2_START ==="
+echo "RECORDER_ACTIVE=$REC_ACTIVE"
 {sha_block}
 echo "SLEEP_AUTH=$(cat /sys/kernel/debug/ieee80211/phy0/wlcore/sleep_auth 2>/dev/null || echo ERR)"
 echo "HOSTAPD_BEACON_INT=$(grep '^beacon_int=' /tmp/hostapd.conf /etc/hostapd.conf 2>/dev/null | head -n 1 | cut -d= -f2)"
@@ -218,18 +258,26 @@ echo "RX_PID=${{RX_PID:-0}}"
 glctl view carplay >/dev/null 2>&1 || true
 sleep 1
 STA_B=$(sta_metrics)
-REC_B=$(wc -c < "$REC_FILE" 2>/dev/null || echo 0)
+if [ "$REC_ACTIVE" = "1" ]; then
+  REC_B=$(wc -c < "$REC_FILE" 2>/dev/null || echo 0)
+else
+  REC_B=0
+fi
 /tmp/hil/ab_wire_prof "$IFACE" $((DRAG_SEC + 1)) > /tmp/hil/wire_g2.out 2>&1 &
 WPID=$!
 usleep 200000 2>/dev/null || sleep 1
 /tmp/hil/drag_60fps "$DRAG_SEC" 60
 wait "$WPID" 2>/dev/null || true
 STA_A=$(sta_metrics)
-REC_E=$(wc -c < "$REC_FILE" 2>/dev/null || echo 0)
 echo "G2_STA_BEFORE $STA_B"
 echo "G2_STA_AFTER $STA_A"
 cat /tmp/hil/wire_g2.out
-/tmp/hil/glrec_stat "$REC_FILE" "$REC_B" "$REC_E"
+if [ "$REC_ACTIVE" = "1" ]; then
+  REC_E=$(wc -c < "$REC_FILE" 2>/dev/null || echo 0)
+  /tmp/hil/glrec_stat "$REC_FILE" "$REC_B" "$REC_E"
+else
+  echo "GLREC_SKIPPED reason=recorder_disabled"
+fi
 echo "--- CPRXD_TELEMETRY_START ---"
 grep -E '^BOOT_STAGE ' /tmp/carplay-rx.log 2>/dev/null | head -n 120 || true
 grep -E 'LIFE +cprxd\]' /tmp/carplay-rx.log 2>/dev/null | grep -v 'SCREEN_CADENCE' | head -n 120 || true
@@ -243,6 +291,7 @@ if [ "$RUN_CAM" = "1" ]; then
   echo "=== GATE3_START ==="
   media-ctl -d /dev/media0 -p 2>/dev/null | awk '/ipu2_ic_prpvf/{{p=1}} p{{print}} /^$/{{if(p) p=0}}' | head -n 20 || true
   v4l2-ctl -d /dev/video6 --get-fmt-video 2>/dev/null || true
+  grep -E 'V4L2_CAM_(RG16|FMT|STREAMON):' /tmp/v4l2_cam.log 2>/dev/null | head -n 6 || true
   [ -S /run/greenlight/camera.sock ] && echo "CAM_SOCK=1" || echo "CAM_SOCK=0"
   GD_PID=$(pidof greenlightd 2>/dev/null | awk '{{print $1}}')
   CAM_PID=$(pidof greenlight-v4l2-cam 2>/dev/null | awk '{{print $1}}')
@@ -292,6 +341,7 @@ if [ "$RUN_UI" = "1" ]; then
 fi
 
 echo "=== GATE5_START ==="
+echo "RECORDER_ACTIVE=$REC_ACTIVE"
 glctl view carplay >/dev/null 2>&1; sleep 1
 RX5=$(wc -l < /tmp/carplay-rx.log)
 /tmp/hil/ab_wire_prof "$IFACE" 7 > /tmp/hil/wire_g5.out 2>&1 &
@@ -308,24 +358,37 @@ echo "G5_EV_TIMEOUTS=$(tail -n +$((RX5 + 1)) /tmp/carplay-rx.log | grep -c 'CARP
 echo "G5_AUDIO_TRIMS=$(tail -n +$((RX5 + 1)) /tmp/carplay-rx.log | grep -icE 'Trimmed src buffer|Missing audio|trims=[1-9]|audio_trims=[1-9]' || true)"
 echo "G5_CPRXD_ERRORS=$(tail -n +$((RX5 + 1)) /tmp/carplay-rx.log | grep -cE 'ERROR cprxd\]|CARPLAY_MFI_ERROR|CARPLAY_PAIR_VERIFY_FAIL|SCREEN_ERROR:|BT_ERROR:' || true)"
 sleep 1
-BK=$(wc -c < "$REC_FILE" 2>/dev/null || echo 0)
+if [ "$REC_ACTIVE" = "1" ]; then
+  BK=$(wc -c < "$REC_FILE" 2>/dev/null || echo 0)
+else
+  BK=0
+fi
 i=0
 while [ "$i" -lt 30 ]; do
   /tmp/hil/udp_send 49876 "K 0 0 0 0 0 1"
   i=$((i + 1))
 done
 sleep 1
-EK=$(wc -c < "$REC_FILE" 2>/dev/null || echo 0)
 echo "--- G5_KNOB_BURST ---"
-/tmp/hil/glrec_stat "$REC_FILE" "$BK" "$EK" | grep -E 'GLREC_COUNTS|EV_RTT'
+if [ "$REC_ACTIVE" = "1" ]; then
+  EK=$(wc -c < "$REC_FILE" 2>/dev/null || echo 0)
+  /tmp/hil/glrec_stat "$REC_FILE" "$BK" "$EK" | grep -E 'GLREC_COUNTS|EV_RTT'
+else
+  echo "GLREC_SKIPPED reason=recorder_disabled"
+fi
 echo "=== GATE5_END ==="
 
 if [ "$RUN_SOAK" = "1" ]; then
   echo "=== GATE6_START ==="
+  echo "RECORDER_ACTIVE=$REC_ACTIVE"
   glctl view carplay >/dev/null 2>&1; sleep 1
   T0=$(cut -d. -f1 /proc/uptime)
   RX6=$(wc -l < /tmp/carplay-rx.log)
-  REC6B=$(wc -c < "$REC_FILE" 2>/dev/null || echo 0)
+  if [ "$REC_ACTIVE" = "1" ]; then
+    REC6B=$(wc -c < "$REC_FILE" 2>/dev/null || echo 0)
+  else
+    REC6B=0
+  fi
   STA6B=$(sta_metrics)
   proc_snap "SOAK_START"
   while true; do
@@ -340,12 +403,16 @@ if [ "$RUN_SOAK" = "1" ]; then
     sleep "$SLEEP_STEP"
   done
   STA6A=$(sta_metrics)
-  REC6E=$(wc -c < "$REC_FILE" 2>/dev/null || echo 0)
   proc_snap "SOAK_END"
   echo "G6_ELAPSED=$(($(cut -d. -f1 /proc/uptime) - T0))"
   echo "G6_STA_BEFORE $STA6B"
   echo "G6_STA_AFTER $STA6A"
-  /tmp/hil/glrec_stat "$REC_FILE" "$REC6B" "$REC6E"
+  if [ "$REC_ACTIVE" = "1" ]; then
+    REC6E=$(wc -c < "$REC_FILE" 2>/dev/null || echo 0)
+    /tmp/hil/glrec_stat "$REC_FILE" "$REC6B" "$REC6E"
+  else
+    echo "GLREC_SKIPPED reason=recorder_disabled"
+  fi
   echo "G6_DISCONNECTS=$(tail -n +$((RX6 + 1)) /tmp/carplay-rx.log | grep -icE 'disconnect|SESSION_DISCONNECTED|teardown|session.*closed|rtsp.*closed' || true)"
   echo "G6_AUDIO_TRIMS=$(tail -n +$((RX6 + 1)) /tmp/carplay-rx.log | grep -icE 'Trimmed src buffer|Missing audio|trims=[1-9]|audio_trims=[1-9]' || true)"
   echo "G6_CPRXD_ERRORS=$(tail -n +$((RX6 + 1)) /tmp/carplay-rx.log | grep -cE 'ERROR cprxd\]|CARPLAY_MFI_ERROR|CARPLAY_PAIR_VERIFY_FAIL|SCREEN_ERROR:|BT_ERROR:' || true)"
@@ -381,7 +448,11 @@ def _slice_section(text: str, start_marker: str, end_marker: str) -> Optional[st
     return text[s:e]
 
 
-def _check_soak_fd_leaks(g6_sec: str) -> Tuple[bool, List[str]]:
+def _is_recorder_disabled(section: str) -> bool:
+    return parse_scalar(section, "RECORDER_ACTIVE") == "0" or "GLREC_SKIPPED" in section
+
+
+def _check_soak_fd_leaks(g6_sec: str, recorder_optional: bool = False) -> Tuple[bool, List[str]]:
     start_rows: Dict[str, Tuple[int, int]] = {}
     end_rows: Dict[str, Tuple[int, int]] = {}
     for line in g6_sec.splitlines():
@@ -409,12 +480,17 @@ def _check_soak_fd_leaks(g6_sec: str) -> Tuple[bool, List[str]]:
         return False, issues
 
     all_names = sorted(set(start_rows.keys()) | set(end_rows.keys()))
+    checked = 0
     for name in all_names:
         if name not in start_rows or name not in end_rows:
             issues.append(f"{name}:missing_snapshot")
             continue
         s_pid, s_fd = start_rows[name]
         e_pid, e_fd = end_rows[name]
+        # In slim bench=0 images greenlight-recorder is intentionally disabled (pid=0 at both ends).
+        if recorder_optional and name == "greenlight-recorder" and s_pid == 0 and e_pid == 0:
+            continue
+        checked += 1
         if s_pid <= 0 or e_pid <= 0:
             issues.append(f"{name}:pid_zero({s_pid}->{e_pid})")
         elif e_pid != s_pid:
@@ -423,6 +499,8 @@ def _check_soak_fd_leaks(g6_sec: str) -> Tuple[bool, List[str]]:
             issues.append(f"{name}:fds_zero({s_fd}->{e_fd})")
         elif e_fd > s_fd + 1:
             issues.append(f"{name}:fd_leak({s_fd}->{e_fd})")
+    if checked == 0:
+        issues.append("no_active_daemons_checked")
     return (len(issues) == 0), issues
 
 
@@ -591,10 +669,23 @@ def evaluate_gates(
         )
 
         ac_vo_seen = bool(re.search(r"FLOW v[46] TCP .* tx_tos=\{[^}]*0xc0:", g2_sec))
+        g2_rec_disabled = _is_recorder_disabled(g2_sec)
         ev_rtt_m = re.search(
             r"EV_RTT: n=(\d+) avg=([0-9.]+)ms p50=([0-9.]+)ms p95=([0-9.]+)ms .* max=([0-9.]+)ms",
             g2_sec,
         )
+        wire_rtt_best: Optional[Tuple[int, float, float, float]] = None
+        for ln in g2_sec.splitlines():
+            if not re.search(r"FLOW v[46] TCP .* tx_tos=\{[^}]*0xc0:", ln):
+                continue
+            wm = re.search(
+                r"wire_rtt\(n=(\d+),p50=([0-9.]+)ms,p95=([0-9.]+)ms,p99=([0-9.]+)ms,max=([0-9.]+)ms\)",
+                ln,
+            )
+            if wm:
+                cand = (int(wm.group(1)), float(wm.group(2)), float(wm.group(3)), float(wm.group(5)))
+                if wire_rtt_best is None or cand[0] > wire_rtt_best[0]:
+                    wire_rtt_best = cand
         if ev_rtt_m:
             ev_n = int(ev_rtt_m.group(1))
             p50 = float(ev_rtt_m.group(3))
@@ -603,10 +694,18 @@ def evaluate_gates(
             add_gate(
                 "g2_touch_rtt_and_acvo",
                 ac_vo_seen and ev_n >= 50 and p50 <= max_touch_p50_ms and p95 <= max_touch_p95_ms,
-                f"ac_vo_wire={ac_vo_seen} n={ev_n} p50={p50:.2f}ms p95={p95:.2f}ms max={mx:.2f}ms",
+                f"ac_vo_wire={ac_vo_seen} src=ev_rtt n={ev_n} p50={p50:.2f}ms p95={p95:.2f}ms max={mx:.2f}ms",
+            )
+        elif g2_rec_disabled and wire_rtt_best is not None:
+            w_n, w_p50, w_p95, w_mx = wire_rtt_best
+            add_gate(
+                "g2_touch_rtt_and_acvo",
+                ac_vo_seen and w_n >= 20 and w_p50 <= max_touch_p50_ms and w_p95 <= max_touch_p95_ms,
+                f"ac_vo_wire={ac_vo_seen} src=wire_rtt n={w_n} p50={w_p50:.2f}ms p95={w_p95:.2f}ms max={w_mx:.2f}ms",
             )
         else:
-            add_gate("g2_touch_rtt_and_acvo", False, f"ac_vo_wire={ac_vo_seen} EV_RTT missing")
+            missing_reason = "wire_rtt missing (recorder disabled)" if g2_rec_disabled else "EV_RTT missing"
+            add_gate("g2_touch_rtt_and_acvo", False, f"ac_vo_wire={ac_vo_seen} {missing_reason}")
 
         cprx_sec = _slice_section(g2_sec, "--- CPRXD_TELEMETRY_START ---", "--- CPRXD_TELEMETRY_END ---")
         cprx_errs = parse_scalar(g2_sec, "CPRXD_ERROR_COUNT")
@@ -641,7 +740,15 @@ def evaluate_gates(
         else:
             cam_sock = parse_scalar(g3_sec, "CAM_SOCK")
             egl_err = parse_scalar(g3_sec, "G3_EGL_ERRORS")
-            rg16_fmt = ("ARGB8888_1X32/800x480" in g3_sec) and ("'RGBP'" in g3_sec)
+            rg16_v4l2_ctl = ("ARGB8888_1X32/800x480" in g3_sec) and ("'RGBP'" in g3_sec)
+            rg16_cam_log = any(
+                re.search(r"\bV4L2_CAM_(?:WARM_DMA|FRAME):", ln)
+                and re.search(r"\bbytes=768000\b", ln)
+                and re.search(r"\bdeint=(?:vdic_60p|weave_30i)\b", ln)
+                for ln in g3_sec.splitlines()
+            )
+            rg16_fmt = rg16_v4l2_ctl or rg16_cam_log
+            rg16_src = "v4l2_ctl" if rg16_v4l2_ctl else ("cam_log" if rg16_cam_log else "none")
             fd_b = parse_kv_line(g3_sec, "G3_FD_BEFORE")
             fd_a = parse_kv_line(g3_sec, "G3_FD_AFTER")
             gd_b = int(fd_b["gd"]) if fd_b.get("gd", "").isdigit() else 0
@@ -652,7 +759,7 @@ def evaluate_gates(
             add_gate(
                 "g3_rg16_dmabuf_camera",
                 cam_sock == "1" and rg16_fmt and egl_err == "0" and fd_clean,
-                f"cam_sock={cam_sock} rg16_fmt={rg16_fmt} egl_err={egl_err} fd_before={fd_b} fd_after={fd_a}",
+                f"cam_sock={cam_sock} rg16_fmt={rg16_fmt}({rg16_src}) egl_err={egl_err} fd_before={fd_b} fd_after={fd_a}",
             )
 
     # --- Gate 4: GC2000 60fps + Hot-Screen ---
@@ -680,6 +787,7 @@ def evaluate_gates(
         ev_to = parse_scalar(g5_sec, "G5_EV_TIMEOUTS")
         trims = parse_scalar(g5_sec, "G5_AUDIO_TRIMS")
         g5_err = parse_scalar(g5_sec, "G5_CPRXD_ERRORS")
+        g5_rec_disabled = _is_recorder_disabled(g5_sec)
         knob_m = re.search(
             r"--- G5_KNOB_BURST ---.*?GLREC_COUNTS hid_udp=(\d+) ev_tx=(\d+) ev_rx=(\d+) ev_rx_err=(\d+)",
             g5_sec,
@@ -692,6 +800,9 @@ def evaluate_gates(
             k_err = int(knob_m.group(4))
             knob_ok = k_hid >= 20 and k_tx > 0 and k_rx > 0 and k_tx <= k_hid and k_err == 0
             knob_detail = f"hid_udp={k_hid}->ev_tx={k_tx},ev_rx={k_rx},err={k_err}"
+        elif g5_rec_disabled:
+            knob_ok = True
+            knob_detail = "skipped:recorder_disabled"
         else:
             knob_ok = False
             knob_detail = "knob_stats_missing"
@@ -714,7 +825,8 @@ def evaluate_gates(
             cad6_s = parse_scalar(g6_sec, "G6_SCREEN_CADENCE")
             restarts = parse_scalar(g6_sec, "G6_SUPERVISE_RESTARTS")
             oops6 = parse_scalar(g6_sec, "G6_DMESG_OOPS")
-            proc_ok, proc_issues = _check_soak_fd_leaks(g6_sec)
+            g6_rec_disabled = _is_recorder_disabled(g6_sec)
+            proc_ok, proc_issues = _check_soak_fd_leaks(g6_sec, recorder_optional=g6_rec_disabled)
             el6 = int(el6_s) if el6_s and el6_s.isdigit() else 0
             cad6_ok = (el6 < 35) or bool(cad6_s and cad6_s.isdigit() and int(cad6_s) >= 1)
             add_gate(
@@ -842,9 +954,32 @@ def run_selftest() -> int:
     assert validate_host_ip("192.0.2.10") == "192.0.2.10"
     assert validate_probe_url("http://192.0.2.10:8080/probes/") == "http://192.0.2.10:8080/probes"
 
-    # 2. Script rendering & UART2 Gate 1 line-length discipline
+    # 2. Script rendering & UART2 Gate 1 / staging line-length discipline
     for g1_cmd in build_gate1_commands():
         assert len(g1_cmd.encode("utf-8")) <= MAX_UART_LINE_BYTES, f"Gate 1 line too long: {g1_cmd!r}"
+    stage_cmds = build_stage_commands("192.0.2.99/24", "http://192.0.2.10:8080")
+    for s_cmd in stage_cmds:
+        assert len(s_cmd.encode("utf-8")) <= MAX_UART_LINE_BYTES, f"Stage line too long: {s_cmd!r}"
+    assert any("/sys/class/net/eth0/carrier" in c for c in stage_cmds), stage_cmds
+    assert any("STAGE_RC_hil_gates_sh=$?" in c for c in stage_cmds), stage_cmds
+
+    stage_ok_log = "\n".join(
+        [
+            "wget -q -O /tmp/hil/drag_60fps http://192.0.2.10:8080/drag_60fps && chmod +x /tmp/hil/drag_60fps; echo STAGE_RC_drag_60fps=$?",
+            "ETH0_CARRIER=1",
+            "STAGE_RC_drag_60fps=0",
+            "STAGE_RC_ab_wire_prof=0",
+            "STAGE_RC_glrec_stat=0",
+            "STAGE_RC_udp_send=0",
+            "STAGE_RC_hil_gates_sh=0",
+        ]
+    )
+    ok_st, detail_st = verify_stage_output(stage_ok_log)
+    assert ok_st is True, detail_st
+    assert verify_stage_output(stage_ok_log.replace("STAGE_RC_drag_60fps=0", "STAGE_RC_drag_60fps=1"))[0] is False
+    assert verify_stage_output(stage_ok_log.replace("STAGE_RC_hil_gates_sh=0", ""))[0] is False
+    assert verify_stage_output("STAGE_RC_drag_60fps=$?\n")[0] is False
+
     script = build_gate_script(
         profile="full",
         iface="wlan0",
@@ -954,7 +1089,91 @@ def run_selftest() -> int:
     assert smoke_no_cadence["overall_pass"] is True, smoke_no_cadence
     assert smoke_no_cadence["cprxd_milestones"]["seen"]["SCREEN_CADENCE"] is False
 
-    # 4. Fail-closed negative tests (P1-2 + #64 BlueZ D-Bus + GPL-3.0 cprxd)
+    # 3c. Slim bench=0 profile: no greenlight-recorder (wire_rtt fallback, optional knob/soak recorder)
+    #     AND no v4l2-ctl/media-ctl (V4L2_CAM_WARM_DMA / V4L2_CAM_FRAME bytes=768000 + deint proof).
+    slim_suite = "\n".join([
+        "=== GATE2_START ===",
+        "RECORDER_ACTIVE=0",
+        f"SHA_MATCH path=/bin/greenlightd sha={'a' * 64}",
+        "SLEEP_AUTH=0",
+        "HOSTAPD_BEACON_INT=40",
+        "HOSTAPD_UAPSD=0",
+        "FLOW v6 TCP lport=7000 rport=50800 tx_pkts=10 tx_tos={0xc0:10} rx_tos={0x00:10} wire_rtt(n=3,p50=2.00ms,p95=3.00ms,p99=3.00ms,max=3.00ms)",
+        "FLOW v6 TCP lport=41255 rport=50815 tx_pkts=600 tx_tos={0xc0:600} rx_tos={0x00:600} wire_rtt(n=240,p50=4.80ms,p95=10.20ms,p99=14.10ms,max=19.50ms)",
+        "GLREC_SKIPPED reason=recorder_disabled",
+        "--- CPRXD_TELEMETRY_START ---",
+        "[    4.120s LIFE  cprxd] DAEMON_START: version=0.1.0 neon=true iface=wlan0 hci=hci0 rtsp_port=7000",
+        "BOOT_STAGE stage=rtsp_accept ts_us=7350000 detail=[fe80::1]:51000",
+        "[    7.351s LIFE  cprxd] BT_COEX: state=0 reason=rtsp_accept path=/sys/bus/platform/devices/wl12xx.0.auto/bt_coex_state",
+        "BOOT_STAGE stage=pair_verify_ok ts_us=7420000 detail=CTRL-0001",
+        "BOOT_STAGE stage=screen_first_idr ts_us=7890000 detail=24576B",
+        "[    7.890s LIFE  cprxd] SCREEN_FIRST_IDR: bytes=24576",
+        "--- CPRXD_TELEMETRY_END ---",
+        "CPRXD_ERROR_COUNT=0",
+        "CPRXD_AUDIO_TRIMS=0",
+        "=== GATE2_END ===",
+        "=== GATE3_START ===",
+        "CAM_SOCK=1",
+        "G3_FD_BEFORE gd=45 cam=10",
+        "G3_FD_AFTER gd=45 cam=10",
+        "V4L2_CAM_WARM_DMA: dma=480 published_seq=12 bytes=768000 ipc=1 held=0 deint=vdic_60p fps_x10=599",
+        "G3_EGL_ERRORS=0",
+        "=== GATE3_END ===",
+        "=== GATE4_START ===",
+        "G4_HOME_STEADY_MISSED=0",
+        "G4_HOME_VOL_MISSED=0",
+        "G4_SETTINGS_MISSED=0",
+        "G4_HOT_SCREEN_TEARDOWNS=0",
+        "=== GATE4_END ===",
+        "=== GATE5_START ===",
+        "RECORDER_ACTIVE=0",
+        "G5_BACKPRESSURE=0",
+        "G5_EV_TIMEOUTS=0",
+        "G5_AUDIO_TRIMS=0",
+        "G5_CPRXD_ERRORS=0",
+        "--- G5_KNOB_BURST ---",
+        "GLREC_SKIPPED reason=recorder_disabled",
+        "=== GATE5_END ===",
+        "=== GATE6_START ===",
+        "RECORDER_ACTIVE=0",
+        "PROC_ROW tag=SOAK_START name=greenlightd pid=106 fds=45 rss_kb=21500",
+        "PROC_ROW tag=SOAK_START name=greenlight-recorder pid=0 fds=0 rss_kb=0",
+        "PROC_ROW tag=SOAK_END name=greenlightd pid=106 fds=45 rss_kb=21500",
+        "PROC_ROW tag=SOAK_END name=greenlight-recorder pid=0 fds=0 rss_kb=0",
+        "G6_ELAPSED=180",
+        "GLREC_SKIPPED reason=recorder_disabled",
+        "G6_DISCONNECTS=0",
+        "G6_AUDIO_TRIMS=0",
+        "G6_CPRXD_ERRORS=0",
+        "G6_SCREEN_CADENCE=6",
+        "G6_SUPERVISE_RESTARTS=0",
+        "G6_DMESG_OOPS=0",
+        "=== GATE6_END ===",
+    ])
+    res_slim = evaluate_gates(
+        sample_g1,
+        slim_suite,
+        "full",
+        [("/bin/greenlightd", "a" * 64)],
+        require_cold_eth0=True,
+        expect_soak=True,
+    )
+    assert res_slim["overall_pass"] is True, res_slim
+    assert res_slim["passed_count"] == res_slim["total_count"] == 12, res_slim
+    # Also accept V4L2_CAM_FRAME with weave_30i in Gate 3 without v4l2-ctl.
+    res_weave = evaluate_gates(
+        sample_g1,
+        slim_suite.replace(
+            "V4L2_CAM_WARM_DMA: dma=480 published_seq=12 bytes=768000 ipc=1 held=0 deint=vdic_60p fps_x10=599",
+            "V4L2_CAM_FRAME: seq=12 dma=450 bytes=768000 sig=1 slot=0 deint=weave_30i fps_x10=299",
+        ),
+        "full",
+        [("/bin/greenlightd", "a" * 64)],
+        expect_soak=True,
+    )
+    assert res_weave["overall_pass"] is True, res_weave
+
+    # 4. Fail-closed negative tests (P1-2 + #64 BlueZ D-Bus + GPL-3.0 cprxd + slim bench=0)
     def failed_set(g1: str, st: str, exp_soak: bool = True, req_bt: bool = False) -> set:
         r = evaluate_gates(
             g1,
@@ -990,8 +1209,22 @@ def run_selftest() -> int:
     assert "g6_sustained_soak_zero_leaks" in failed_set(sample_g1, sample_suite.replace("tag=SOAK_END name=greenlightd pid=106 fds=45", "tag=SOAK_END name=greenlightd pid=106 fds=0"))
     assert "g6_sustained_soak_zero_leaks" in failed_set(sample_g1, sample_suite.replace("PROC_ROW tag=SOAK_END name=greenlightd pid=106 fds=45 rss_kb=21500\n", ""))
     assert "g6_sustained_soak_zero_leaks" in failed_set(sample_g1, sample_suite.replace("G6_CPRXD_ERRORS=0", "G6_CPRXD_ERRORS=2"))
+    # Slim bench=0 fail-closed negatives
+    assert "g2_touch_rtt_and_acvo" in failed_set(sample_g1, slim_suite.replace("p95=10.20ms", "p95=31.00ms"))
+    assert "g2_touch_rtt_and_acvo" in failed_set(sample_g1, re.sub(r" wire_rtt\([^)]*\)", "", slim_suite))
+    assert "g3_rg16_dmabuf_camera" in failed_set(sample_g1, slim_suite.replace("bytes=768000", "bytes=576000"))
+    assert "g3_rg16_dmabuf_camera" in failed_set(sample_g1, slim_suite.replace("deint=vdic_60p", "deint=none"))
+    assert "g5_siri_and_knob_coalescing" in failed_set(sample_g1, slim_suite.replace("G5_CPRXD_ERRORS=0", "G5_CPRXD_ERRORS=1"))
+    assert "g6_sustained_soak_zero_leaks" in failed_set(
+        sample_g1,
+        slim_suite.replace("tag=SOAK_START name=greenlight-recorder pid=0", "tag=SOAK_START name=greenlight-recorder pid=199"),
+    )
+    assert "g6_sustained_soak_zero_leaks" in failed_set(
+        sample_g1,
+        slim_suite.replace("name=greenlightd pid=106 fds=45", "name=greenlightd pid=0 fds=0"),
+    )
 
-    print("BENCH_HIL_SMOKE_SELFTEST_OK (14 input-validation + 12/12 positive + 23/23 fail-closed negative checks passed)")
+    print("BENCH_HIL_SMOKE_SELFTEST_OK (14 input-validation + 4 stage + slim bench=0 + 30 fail-closed negative checks passed)")
     return 0
 
 
@@ -1071,17 +1304,13 @@ def main() -> int:
             g1_out = uart.run_commands(build_gate1_commands(), "HIL_G1_DONE", timeout_s=20.0)
             (out_dir / "gate1.log").write_text(g1_out, encoding="utf-8")
 
-            stage_cmds = ["mkdir -p /tmp/hil"]
-            if cmu_ip:
-                stage_cmds.append(
-                    f"ip addr add {shlex.quote(cmu_ip)} dev eth0 2>/dev/null; ip link set eth0 up; sleep 2"
-                )
-            for f in ("drag_60fps", "ab_wire_prof", "glrec_stat", "udp_send", "hil_gates.sh"):
-                url_q = shlex.quote(f"{probe_url}/{f}")
-                dst_q = shlex.quote(f"/tmp/hil/{f}")
-                stage_cmds.append(f"wget -q -O {dst_q} {url_q} && chmod +x {dst_q}")
-            stage_out = uart.run_commands(stage_cmds, "HIL_STAGE_DONE", timeout_s=25.0)
+            stage_cmds = build_stage_commands(cmu_ip, probe_url)
+            stage_out = uart.run_commands(stage_cmds, "HIL_STAGE_DONE", timeout_s=35.0)
             (out_dir / "stage.log").write_text(stage_out, encoding="utf-8")
+            stage_ok, stage_detail = verify_stage_output(stage_out)
+            if not stage_ok:
+                print(f"ERROR: probe staging failed ({stage_detail}); see {out_dir / 'stage.log'}", file=sys.stderr)
+                return 1
 
             expect_soak = args.profile in ("full", "cprxd") and soak_sec > 0
             suite_timeout = 180.0 + (soak_sec + 60.0 if expect_soak else 0.0)

@@ -51,17 +51,27 @@ assert pkts[0].startswith("T 1 ") and pkts[-1].startswith("T 0 "), pkts
 print(f"UDP_AND_DRAG_OK received={len(pkts)} first='{pkts[0]}' last='{pkts[-1]}'")
 PY
 
-echo "=== [4/6] Test bench-hil-smoke.py syntax, --selftest, --dry-run (all profiles), and sh -n ==="
-PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -B -m py_compile "${REPO_DIR}/scripts/bench-hil-smoke.py"
-PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -B "${REPO_DIR}/scripts/bench-hil-smoke.py" --selftest
+echo "=== [4/6] Test bench-hil-smoke.py syntax (zero SyntaxWarning/DeprecationWarning), --selftest, --dry-run (all profiles), and sh -n ==="
+PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -W error::SyntaxWarning -W error::DeprecationWarning -B -m py_compile "${REPO_DIR}/scripts/bench-hil-smoke.py"
+PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -W error::SyntaxWarning -W error::DeprecationWarning -B "${REPO_DIR}/scripts/bench-hil-smoke.py" --selftest
 for prof in smoke full cprxd; do
   PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -B "${REPO_DIR}/scripts/bench-hil-smoke.py" --dry-run --profile "$prof" --out-dir "$TMP_DIR/dry-$prof"
   test -s "$TMP_DIR/dry-$prof/hil_gates.sh"
   sh -n "$TMP_DIR/dry-$prof/hil_gates.sh"
 done
+# Verify build_stage_commands() generates valid POSIX sh commands under 220 B each
+python3 -B - "${REPO_DIR}/scripts/bench-hil-smoke.py" "$TMP_DIR/stage_cmds.sh" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("bhs", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+cmds = mod.build_stage_commands("192.0.2.99/24", "http://192.0.2.10:8080")
+pathlib.Path(sys.argv[2]).write_text("#!/bin/sh\n" + "\n".join(cmds) + "\n", encoding="utf-8")
+PY
+sh -n "$TMP_DIR/stage_cmds.sh"
 
-echo "=== [5/6] Test bench-fresh-pair-test.py syntax, --selftest, --dry-run, and sh -n ==="
-PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -B -m py_compile "${REPO_DIR}/scripts/bench-fresh-pair-test.py"
+echo "=== [5/6] Test bench-fresh-pair-test.py syntax (zero SyntaxWarning/DeprecationWarning), --selftest, --dry-run, and sh -n ==="
+PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -W error::SyntaxWarning -W error::DeprecationWarning -B -m py_compile "${REPO_DIR}/scripts/bench-fresh-pair-test.py"
 PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -B "${REPO_DIR}/scripts/bench-fresh-pair-test.py" --selftest
 PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -B "${REPO_DIR}/scripts/bench-fresh-pair-test.py" --dry-run --backup-dir "$TMP_DIR/dry-fp"
 for f in 01_backup.sh 02_reset_n0.sh 03_poll.sh 04_soft_home.sh 05_restore.sh; do
