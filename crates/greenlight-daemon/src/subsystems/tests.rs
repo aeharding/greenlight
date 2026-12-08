@@ -1144,6 +1144,8 @@ fn real_silicon_focus_carplay_sends_request_ui_and_blocks_30hz_mode_oscillation(
     ctrl_snap.carplay_connected = true;
     ctrl_snap.screen_owner = Entity::Controller;
     ctrl_snap.screen_permanent_owner = Entity::Controller;
+    ctrl_snap.main_audio_owner = Entity::Controller;
+    ctrl_snap.main_audio_permanent_owner = Entity::Controller;
     subsys.on_continuity_event(
         ContinuityEvent::ModesChanged {
             snapshot: ctrl_snap.clone(),
@@ -1170,8 +1172,9 @@ fn real_silicon_focus_carplay_sends_request_ui_and_blocks_30hz_mode_oscillation(
     // Remote return MUST NOT echo a redundant ChangeModes back to iPhone!
     assert_eq!(subsys.pop_continuity_cmd(), None);
 
-    // 3. Driver taps CarPlay on Kodo Home (FocusCarPlay) -> MUST send BOTH ChangeModes(Take(Controller))
-    //    AND RequestUi { url: "" }, and ignore stale in-flight AccessoryHas snapshots!
+    // 3. Driver taps CarPlay on Kodo Home (FocusCarPlay) -> Drive #9 hot-screen keeps AirPlay
+    //    Screen TCP live (ZERO ChangeModes(screen), ZERO RequestUi("") bounce to Dashboard), emits
+    //    RequestKeyframe, and resists stale in-flight Accessory snapshots during grace!
     engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
     subsys.on_kodo_action(
         KodoAction::FocusCarPlay {
@@ -1185,12 +1188,19 @@ fn real_silicon_focus_carplay_sends_request_ui_and_blocks_30hz_mode_oscillation(
     while let Some(c) = subsys.pop_continuity_cmd() {
         cmds.push(c);
     }
-    assert!(cmds
-        .iter()
-        .any(|c| matches!(c, ContinuityCommand::ChangeModes { .. })));
-    assert!(cmds
-        .iter()
-        .any(|c| matches!(c, ContinuityCommand::RequestUi { url } if url.is_empty())));
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::ChangeModes { .. })),
+        "hot-screen FocusCarPlay must NOT send ChangeModes(screen): {cmds:?}"
+    );
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::RequestUi { url } if url.is_empty())),
+        "plain return to CarPlay must omit empty RequestUi(\"\") so iOS stays on its active app"
+    );
+    assert!(cmds.contains(&ContinuityCommand::RequestKeyframe));
 
     // 17 ms later, stale in-flight ModesChanged(Accessory) arrives -> MUST NOT bounce to Home!
     for dt in [17u64, 50, 120, 400] {
@@ -1241,7 +1251,8 @@ fn real_silicon_focus_carplay_sends_request_ui_and_blocks_30hz_mode_oscillation(
     );
     assert_eq!(subsys.pop_continuity_cmd(), None);
 
-    // 5. Reverse -> Off -> glctl/sync_local_screen_owner(CarPlay) sends RequestUi + resists stale Accessory!
+    // 5. Reverse -> Off -> glctl/sync_local_screen_owner(CarPlay) sends RequestKeyframe (ZERO
+    //    ChangeModes(screen), ZERO empty RequestUi("")) + resists stale Accessory during grace!
     subsys.on_reverse_changed(true, 2_000, &mut engine, 2.0);
     assert_eq!(engine.frame().screen, Screen::Reverse);
     subsys.on_reverse_changed(false, 2_500, &mut engine, 2.5);
@@ -1254,9 +1265,13 @@ fn real_silicon_focus_carplay_sends_request_ui_and_blocks_30hz_mode_oscillation(
     while let Some(c) = subsys.pop_continuity_cmd() {
         cmds2.push(c);
     }
-    assert!(cmds2
-        .iter()
-        .any(|c| matches!(c, ContinuityCommand::RequestUi { url } if url.is_empty())));
+    assert!(cmds2.contains(&ContinuityCommand::RequestKeyframe));
+    assert!(
+        !cmds2
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::ChangeModes { .. })),
+        "hot-screen sync_local_screen_owner(CarPlay) must NOT send ChangeModes(screen): {cmds2:?}"
+    );
     subsys.on_continuity_event(
         ContinuityEvent::ModesChanged {
             snapshot: acc_snap,
@@ -1327,6 +1342,8 @@ fn p0_4_and_p1_3_action_feedback_loop_preserves_call_borrow_maps_deeplink_oem_re
     ctrl_snap.carplay_connected = true;
     ctrl_snap.screen_owner = Entity::Controller;
     ctrl_snap.screen_permanent_owner = Entity::Controller;
+    ctrl_snap.main_audio_owner = Entity::Controller;
+    ctrl_snap.main_audio_permanent_owner = Entity::Controller;
     subsys.on_continuity_event(
         ContinuityEvent::ModesChanged {
             snapshot: ctrl_snap.clone(),
@@ -2176,9 +2193,7 @@ fn drive7_alt_audio_state_acquires_nav_focus_and_emits_independent_set_nav_gain(
 }
 
 #[test]
-fn drive8_delayed_reverse_borrow_waits_for_cvbs_lock_and_skips_orphan_unborrow() {
-    use greenlight_carplay::{BorrowReason, ModeTransferType};
-
+fn drive9_hot_screen_reverse_never_borrows_or_unborrows_airplay_screen_and_returns_instantly() {
     let mut subsys = make_subsystems();
     let mut engine = KodoEngine::new_live();
 
@@ -2197,81 +2212,48 @@ fn drive8_delayed_reverse_borrow_waits_for_cvbs_lock_and_skips_orphan_unborrow()
     subsys.sync_local_screen_owner(Screen::CarPlay, 120, &mut engine, 0.12);
     while subsys.pop_continuity_cmd().is_some() {}
 
-    // 1. Shift into Reverse: FMVSS 111 ModeArbitrator locks immediately at 0 ms, Commander keys are
-    //    blocked, BUT wire ChangeModes(Borrow) is DEFERRED until CAMERA_SIGNAL: locked=true!
+    // 1. Shift into Reverse: FMVSS 111 locks local ModeArbitrator & Commander at 0 ms, while
+    //    sending ZERO wire ChangeModes(Borrow) so AirPlay Screen TCP + DMABUF stay live & hot!
     subsys.on_reverse_changed(true, 1_000, &mut engine, 1.0);
     assert!(subsys.modes.is_reverse_active());
     assert!(!subsys.is_reverse_screen_borrowed());
     assert_eq!(engine.frame().screen, Screen::Reverse);
     assert!(
         subsys.pop_continuity_cmd().is_none(),
-        "MUST NOT send ChangeModes(Borrow) during ~1.2 s ADV7182 warmup"
+        "hot-screen Reverse entry MUST NOT send ChangeModes(Borrow)"
     );
-    // Commander Home/Nav keys remain blocked at 0 ms during warmup!
+    // Commander Home/Nav keys remain blocked at 0 ms during Reverse!
     let _ = subsys.handle_button(CarKey::Home, true, 1_100, &mut engine, 1.1);
     let _ = subsys.handle_button(CarKey::Home, false, 1_150, &mut engine, 1.15);
     assert_eq!(engine.frame().screen, Screen::Reverse);
 
-    // 2. Quick R -> D before CVBS ever locks: restores CarPlay cleanly with ZERO orphan Unborrow!
-    subsys.on_reverse_changed(false, 1_500, &mut engine, 1.5);
-    assert!(!subsys.modes.is_reverse_active());
+    // 2. CVBS lock AND SignalUnavailable (>1.5 s fault) ALSO emit ZERO wire ChangeModes(Borrow)!
+    subsys.on_reverse_camera_signal(true, false);
     assert!(!subsys.is_reverse_screen_borrowed());
-    assert_eq!(engine.frame().screen, Screen::CarPlay);
-    let mut cmds = Vec::new();
-    while let Some(c) = subsys.pop_continuity_cmd() {
-        cmds.push(c);
-    }
     assert!(
-        !cmds.iter().any(|c| matches!(
-            c,
-            ContinuityCommand::ChangeModes { request }
-                if request.screen.is_some_and(|s| s.transfer == ModeTransferType::Unborrow)
-        )),
-        "shifting R->D during warmup MUST NOT emit an orphan Unborrow: {cmds:?}"
+        subsys.pop_continuity_cmd().is_none(),
+        "hot-screen CVBS lock MUST NOT send ChangeModes(Borrow)"
     );
-
-    // 3. Full Reverse cycle: CVBS lock flushes ChangeModes(Borrow), exit flushes Unborrow + Keyframe!
-    subsys.on_reverse_changed(true, 2_000, &mut engine, 2.0);
+    subsys.on_reverse_camera_signal(false, true);
     assert!(!subsys.is_reverse_screen_borrowed());
     assert!(subsys.pop_continuity_cmd().is_none());
 
-    subsys.on_reverse_camera_signal(true, false);
-    assert!(subsys.is_reverse_screen_borrowed());
-    match subsys.pop_continuity_cmd() {
-        Some(ContinuityCommand::ChangeModes { request }) => {
-            let scr = request.screen.expect("screen Borrow");
-            assert_eq!(scr.transfer, ModeTransferType::Borrow);
-            assert_eq!(scr.entity, Entity::Accessory);
-            assert_eq!(scr.reason, Some(BorrowReason::ReverseCamera));
-        }
-        other => panic!("expected deferred Borrow on CVBS lock, got {other:?}"),
-    }
-
-    // Shifting out of R flushes Unborrow + RequestKeyframe immediately!
+    // 3. Shift R -> D: restores Screen::CarPlay immediately + RequestKeyframe with ZERO ChangeModes(Unborrow)!
     subsys.on_reverse_changed(false, 5_000, &mut engine, 5.0);
+    assert!(!subsys.modes.is_reverse_active());
     assert!(!subsys.is_reverse_screen_borrowed());
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
     let mut exit_cmds = Vec::new();
     while let Some(c) = subsys.pop_continuity_cmd() {
         exit_cmds.push(c);
     }
-    assert!(exit_cmds.iter().any(|c| matches!(
-        c,
-        ContinuityCommand::ChangeModes { request }
-            if request.screen.is_some_and(|s| {
-                s.transfer == ModeTransferType::Unborrow
-                    && s.reason == Some(BorrowReason::ReverseCamera)
-            })
-    )));
+    assert!(
+        !exit_cmds
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::ChangeModes { .. })),
+        "hot-screen Reverse exit MUST NOT emit ChangeModes(Unborrow): {exit_cmds:?}"
+    );
     assert!(exit_cmds.contains(&ContinuityCommand::RequestKeyframe));
-
-    // 4. SignalUnavailable (> 1.5 s camera fault) ALSO flushes Borrow so iOS pauses CarPlay cleanly!
-    subsys.on_reverse_changed(true, 6_000, &mut engine, 6.0);
-    subsys.on_reverse_camera_signal(false, true);
-    assert!(subsys.is_reverse_screen_borrowed());
-    assert!(matches!(
-        subsys.pop_continuity_cmd(),
-        Some(ContinuityCommand::ChangeModes { .. })
-    ));
 }
 
 #[test]
@@ -2368,17 +2350,21 @@ fn drive8_authoritative_bose_stream_volume_hookup_routes_all_three_streams_witho
     assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
     assert_eq!(engine.frame().vol_alpha, 0.0);
 
-    // 2. Authoritative Bose hardware Navigation / Voice (0x019b bit 7/6) -> Kodo Nav cyan
-    subsys.on_external_amp_volume_for_stream(HalAudioStream::Navigation, 22, 63, false, 200, &mut engine, 0.7);
+    // 2. Past 500 ms boot settle: stream-switch echo to Navigation syncs silently, then real
+    //    same-stream Nav knob turn opens Kodo Nav cyan immediately!
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Navigation, 22, 63, false, 700, &mut engine, 1.2);
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Navigation, 24, 63, false, 755, &mut engine, 1.255);
     assert_eq!(engine.frame().vol_stream, KodoStream::Nav);
     assert_eq!(engine.frame().vol_phase, VolHudPhase::Entering);
 
-    // 3. Authoritative Bose hardware Telephony (0x019b bit 5) -> Kodo Phone mint even while HUD open!
-    subsys.on_external_amp_volume_for_stream(HalAudioStream::Telephony, 28, 63, false, 300, &mut engine, 0.8);
+    // 3. Stream-switch echo to Telephony syncs baseline silently, then real Call knob turn shows Phone mint!
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Telephony, 28, 63, false, 1_000, &mut engine, 1.5);
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Telephony, 30, 63, false, 1_055, &mut engine, 1.555);
     assert_eq!(engine.frame().vol_stream, KodoStream::Phone);
 
-    // 4. Authoritative Bose Media mute -> Kodo Music muted
-    subsys.on_external_amp_volume_for_stream(HalAudioStream::Media, 14, 63, true, 400, &mut engine, 0.9);
+    // 4. Authoritative Bose 0x01aa Media mute during Telephony -> Kodo Music muted immediately!
+    subsys.on_external_amp_volume_for_stream(HalAudioStream::Media, 14, 63, true, 1_200, &mut engine, 1.7);
     assert_eq!(engine.frame().vol_stream, KodoStream::Music);
     assert!(engine.frame().vol_muted);
 }
@@ -2660,4 +2646,414 @@ fn drive8_gate5_disconnect_session_suppresses_stale_video_and_modes_until_new_se
     assert!(!legacy_subsys.is_suppressing_stale_carplay_video());
     let _ = legacy_subsys.on_video_stream_live(true, 3_000, &mut legacy_engine, 3.0);
     assert!(legacy_subsys.modes.carplay_connected());
+}
+
+#[test]
+fn drive9_zero_unsolicited_vol_hud_boot_double_019b_stream_echoes_fast_55ms_turn_and_01aa_mute() {
+    use greenlight_kodo::state::{AudioStream as KodoStream, VolHudPhase};
+
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+    let _ = engine.step(0.5, 0.5);
+
+    // 1. Exact Drive #8 boot-009 double 0x019b repro: vol=9 muted=false at t=1728 ms followed
+    //    +48 ms later by persisted vol=9 muted=true (both inside 500 ms boot settle window!).
+    //    BOTH MUST sync Kodo state silently with ZERO Volume HUD popup!
+    subsys.on_external_amp_volume_for_stream(
+        HalAudioStream::Media,
+        9,
+        63,
+        false,
+        1_728,
+        &mut engine,
+        1.728,
+    );
+    engine.step(0.016, 1.744);
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+    assert_eq!(engine.frame().vol_alpha, 0.0);
+    assert!(!engine.frame().vol_muted);
+
+    subsys.on_external_amp_volume_for_stream(
+        HalAudioStream::Media,
+        9,
+        63,
+        true,
+        1_776,
+        &mut engine,
+        1.776,
+    );
+    engine.step(0.016, 1.792);
+    assert_eq!(
+        engine.frame().vol_phase,
+        VolHudPhase::Hidden,
+        "+48 ms boot persisted-mute 0x019b MUST NOT pop Volume HUD"
+    );
+    assert_eq!(engine.frame().vol_alpha, 0.0);
+    assert!(
+        engine.frame().vol_muted,
+        "persisted mute state MUST still sync silently into Kodo"
+    );
+
+    // Even a late boot frame at +420 ms stays suppressed inside 500 ms boot settle window
+    subsys.on_external_amp_volume_for_stream(
+        HalAudioStream::Media,
+        11,
+        63,
+        false,
+        2_148,
+        &mut engine,
+        2.148,
+    );
+    engine.step(0.016, 2.164);
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+    assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(11, false));
+
+    // Exact duplicate repeat right after settle expires stays silent (same-stream dedup)
+    subsys.on_external_amp_volume_for_stream(
+        HalAudioStream::Media,
+        11,
+        63,
+        false,
+        2_300,
+        &mut engine,
+        2.300,
+    );
+    engine.step(0.016, 2.316);
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+
+    // 2. Exact Drive #8 boot-009 Siri TX 0x01b4 stream-switch echo (Media 11 -> Voice 32):
+    //    MUST sync silently with ZERO popup!
+    subsys.on_external_amp_volume_for_stream(
+        HalAudioStream::Voice,
+        32,
+        63,
+        false,
+        10_000,
+        &mut engine,
+        10.0,
+    );
+    engine.step(0.016, 10.016);
+    assert_eq!(
+        engine.frame().vol_phase,
+        VolHudPhase::Hidden,
+        "TX 0x01b4 Media -> Voice echo MUST NOT pop Volume HUD"
+    );
+    assert_eq!(engine.frame().vol_alpha, 0.0);
+
+    // 3. Fast real knob turn ONLY 55 ms later on active Voice stream (32 -> 33) MUST fire
+    //    immediately (zero timer blind spot!)
+    subsys.on_external_amp_volume_for_stream(
+        HalAudioStream::Voice,
+        33,
+        63,
+        false,
+        10_055,
+        &mut engine,
+        10.055,
+    );
+    engine.step(0.05, 10.105);
+    assert_eq!(engine.frame().vol_stream, KodoStream::Phone);
+    assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(33, false));
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Entering);
+    assert!(engine.frame().vol_alpha > 0.0);
+
+    // 4. Explicit 0x01aa Music Mute during active Voice MUST show Music Muted immediately AND
+    //    preserve Voice as last_external_hal_stream so turning Voice knob right after STILL fires!
+    subsys.on_external_amp_volume_for_stream(
+        HalAudioStream::Media,
+        11,
+        63,
+        true,
+        10_500,
+        &mut engine,
+        10.5,
+    );
+    engine.step(0.05, 10.55);
+    assert_eq!(engine.frame().vol_stream, KodoStream::Music);
+    assert!(engine.frame().vol_muted);
+    assert!(engine.frame().vol_alpha > 0.0);
+
+    subsys.on_external_amp_volume_for_stream(
+        HalAudioStream::Voice,
+        34,
+        63,
+        true,
+        10_600,
+        &mut engine,
+        10.6,
+    );
+    engine.step(0.05, 10.65);
+    assert_eq!(engine.frame().vol_stream, KodoStream::Phone);
+    assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(34, false));
+
+    // Expire HUD cleanly back to Hidden
+    for step_i in 1..=90 {
+        engine.step(0.05, 10.65 + (step_i as f64) * 0.05);
+    }
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+    assert_eq!(engine.frame().vol_alpha, 0.0);
+
+    // 5. Exact Drive #8 boot-009 184.925s -> 184.980s repro:
+    //    Siri ends (TX 0x01b4 Voice -> Media echo at 16_000 ms, muted unchanged = true) -> SILENT!
+    //    55 ms later real Media knob turn (11 -> 12, unmuted) -> FIRES IMMEDIATELY!
+    subsys.on_external_amp_volume_for_stream(
+        HalAudioStream::Media,
+        11,
+        63,
+        true,
+        16_000,
+        &mut engine,
+        16.0,
+    );
+    engine.step(0.016, 16.016);
+    assert_eq!(
+        engine.frame().vol_phase,
+        VolHudPhase::Hidden,
+        "TX 0x01b4 Voice -> Media end-of-Siri echo MUST NOT pop Volume HUD"
+    );
+
+    subsys.on_external_amp_volume_for_stream(
+        HalAudioStream::Media,
+        12,
+        63,
+        false,
+        16_055,
+        &mut engine,
+        16.055,
+    );
+    engine.step(0.05, 16.105);
+    assert_eq!(engine.frame().vol_stream, KodoStream::Music);
+    assert_eq!(engine.frame().vol_level, mazda_vol_to_kodo(12, false));
+    assert!(!engine.frame().vol_muted);
+    assert_eq!(engine.frame().vol_phase, VolHudPhase::Entering);
+    assert!(engine.frame().vol_alpha > 0.0);
+}
+
+#[test]
+fn drive9_hot_screen_home_oem_repeat_taps_no_controller_yank_and_600ms_long_home_preserved() {
+    use greenlight_carplay::{CarPlayHidAction, SpeechMode, SpeechState};
+
+    let mut subsys = make_subsystems();
+    let mut engine = KodoEngine::new_live();
+
+    // 1. Connect wireless CarPlay + initial Controller snapshot
+    subsys.on_continuity_client_accepted();
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+        },
+        100,
+        &mut engine,
+        0.1,
+    );
+    let mut ctrl_snap = subsys.modes.snapshot();
+    ctrl_snap.carplay_connected = true;
+    ctrl_snap.screen_owner = Entity::Controller;
+    ctrl_snap.screen_permanent_owner = Entity::Controller;
+    ctrl_snap.main_audio_owner = Entity::Controller;
+    ctrl_snap.main_audio_permanent_owner = Entity::Controller;
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: ctrl_snap.clone(),
+        },
+        150,
+        &mut engine,
+        0.15,
+    );
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    while subsys.pop_continuity_cmd().is_some() {}
+
+    // 2. Preserve Stock Mazda 600 ms CarKey::Home long-press gesture!
+    //    Short press (<600 ms) sends AC Home HID pulse to CarPlay; 600 ms hold exits to Greenlight Home
+    //    with ZERO ChangeModes(screen: Take(Accessory)) on the wire (AirPlay Screen TCP stays hot!).
+    subsys.handle_button(CarKey::Home, true, 1_000, &mut engine, 1.0);
+    subsys.handle_button(CarKey::Home, false, 1_120, &mut engine, 1.12);
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        subsys.pop_continuity_cmd(),
+        Some(ContinuityCommand::SendHid {
+            action: CarPlayHidAction::AcHomePulse,
+        })
+    );
+
+    subsys.handle_button(CarKey::Home, true, 2_000, &mut engine, 2.0);
+    let _ = subsys.tick(2_550, &mut engine, 2.55);
+    assert_eq!(
+        engine.frame().screen,
+        Screen::CarPlay,
+        "Home hold must not trigger before 600 ms threshold"
+    );
+    let _ = subsys.tick(2_600, &mut engine, 2.60);
+    subsys.handle_button(CarKey::Home, false, 2_650, &mut engine, 2.65);
+    assert_eq!(
+        engine.frame().screen,
+        Screen::Home,
+        "600 ms CarKey::Home long-press MUST still exit CarPlay -> Greenlight Home"
+    );
+    assert_eq!(subsys.modes.screen_permanent_owner(), Entity::Accessory);
+    assert_eq!(
+        subsys.pop_continuity_cmd(),
+        None,
+        "CarPlay -> Home MUST NOT send ChangeModes(screen: Take(Accessory))!"
+    );
+
+    // 3. Q2 guard: While on Greenlight Home, iPhone sends unrelated ModesChanged(screen=Controller,
+    //    main_audio=Controller, turn_by_turn=Some(Controller)) -> MUST NOT yank driver off Home!
+    let mut unrelated_ctrl = ctrl_snap.clone();
+    unrelated_ctrl.main_audio_owner = Entity::Controller;
+    unrelated_ctrl.main_audio_permanent_owner = Entity::Controller;
+    unrelated_ctrl.turn_by_turn = Some(Entity::Controller);
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: unrelated_ctrl,
+        },
+        3_000,
+        &mut engine,
+        3.0,
+    );
+    assert_eq!(
+        engine.frame().screen,
+        Screen::Home,
+        "repeated ModesChanged(screen=Controller) MUST NOT yank driver off Greenlight Home!"
+    );
+    assert_eq!(subsys.modes.turn_by_turn_owner(), Some(Entity::Controller));
+
+    // 4. Incoming Siri / Phone Call transient borrow STILL auto-focuses CarPlay and returns to Home!
+    let mut siri_on = ctrl_snap.clone();
+    siri_on.speech = Some(SpeechState {
+        entity: Entity::Controller,
+        mode: SpeechMode::Speaking,
+    });
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged { snapshot: siri_on },
+        3_200,
+        &mut engine,
+        3.2,
+    );
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+    let mut siri_off = ctrl_snap.clone();
+    siri_off.speech = None;
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged { snapshot: siri_off },
+        3_600,
+        &mut engine,
+        3.6,
+    );
+    assert_eq!(
+        engine.frame().screen,
+        Screen::Home,
+        "ending Siri borrow MUST return cleanly back to Greenlight Home"
+    );
+
+    // 5. Return to CarPlay via FocusCarPlay -> RequestKeyframe ONLY (no ChangeModes(screen), no
+    //    empty RequestUi("")), then verify repeat Mazda OEM Return Icon taps #1, #2, #3 under
+    //    GL_OEM_RETURN_TAKE_SCREEN=0 (with NO intervening Controller snapshots!) ALL exit to Home!
+    let mut oem_acc = ctrl_snap.clone();
+    oem_acc.screen_owner = Entity::Accessory;
+    oem_acc.screen_permanent_owner = Entity::Accessory;
+
+    for (tap_num, base_ms) in [(1u32, 4_000u64), (2, 6_000), (3, 8_000)] {
+        engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), base_ms as f64 / 1000.0);
+        subsys.on_kodo_action(
+            KodoAction::FocusCarPlay {
+                deep_link_maps: false,
+            },
+            base_ms,
+            &mut engine,
+            base_ms as f64 / 1000.0,
+        );
+        let mut focus_cmds = Vec::new();
+        while let Some(c) = subsys.pop_continuity_cmd() {
+            focus_cmds.push(c);
+        }
+        assert!(focus_cmds.contains(&ContinuityCommand::RequestKeyframe));
+        assert!(
+            !focus_cmds
+                .iter()
+                .any(|c| matches!(c, ContinuityCommand::ChangeModes { .. })),
+            "tap #{tap_num}: FocusCarPlay must NOT send ChangeModes(screen)"
+        );
+        assert!(
+            !focus_cmds
+                .iter()
+                .any(|c| matches!(c, ContinuityCommand::RequestUi { .. })),
+            "tap #{tap_num}: plain FocusCarPlay must NOT send RequestUi(\"\")"
+        );
+
+        // Tap Mazda OEM Return Icon >500 ms later (NO intervening ModesChanged(Controller)!)
+        let oem_ms = base_ms + 700;
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: oem_acc.clone(),
+            },
+            oem_ms,
+            &mut engine,
+            oem_ms as f64 / 1000.0,
+        );
+        assert_eq!(
+            engine.frame().screen,
+            Screen::Home,
+            "Mazda OEM Return Icon tap #{tap_num} MUST exit cleanly to Greenlight Home"
+        );
+        assert_eq!(
+            subsys.pop_continuity_cmd(),
+            None,
+            "OEM Return Icon tap #{tap_num} must emit ZERO ChangeModes"
+        );
+
+        // Unrelated Controller echo right after OEM Return Icon MUST NOT yank back to CarPlay!
+        let echo_ms = oem_ms + 200;
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: ctrl_snap.clone(),
+            },
+            echo_ms,
+            &mut engine,
+            echo_ms as f64 / 1000.0,
+        );
+        assert_eq!(
+            engine.frame().screen,
+            Screen::Home,
+            "tap #{tap_num}: unrelated ModesChanged(Controller) after OEM Return MUST NOT yank to CarPlay"
+        );
+    }
+
+    // 6. Explicit deep-link FocusCarPlay(deep_link_maps=true) STILL sends RequestUi("maps:")
+    //    and non-screen domains (native FM/USB mainAudio) STILL send wire ChangeModes(main_audio)!
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), 10.0);
+    subsys.on_kodo_action(
+        KodoAction::FocusCarPlay {
+            deep_link_maps: true,
+        },
+        10_000,
+        &mut engine,
+        10.0,
+    );
+    let mut map_cmds = Vec::new();
+    while let Some(c) = subsys.pop_continuity_cmd() {
+        map_cmds.push(c);
+    }
+    assert!(map_cmds.contains(&ContinuityCommand::RequestUi {
+        url: "maps:".into(),
+    }));
+    assert!(!map_cmds
+        .iter()
+        .any(|c| matches!(c, ContinuityCommand::ChangeModes { .. })));
+
+    subsys.on_kodo_action(
+        KodoAction::SetAudioSource(greenlight_kodo::state::AudioSource::Fm),
+        10_500,
+        &mut engine,
+        10.5,
+    );
+    match subsys.pop_continuity_cmd() {
+        Some(ContinuityCommand::ChangeModes { request }) => {
+            assert!(request.screen.is_none(), "mainAudio ChangeModes must keep screen=None");
+            assert!(request.main_audio.is_some(), "native FM must still take mainAudio on iOS");
+        }
+        other => panic!("expected mainAudio ChangeModes for FM Radio, got {other:?}"),
+    }
 }

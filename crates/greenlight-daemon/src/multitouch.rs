@@ -6,7 +6,9 @@
 //! - Implicit slot lift detection when a previously-down slot disappears from a valid LVDS frame
 //! - `< 50 us` immediate dispatch on any contact Down/Up edge
 //! - Pre-lift velocity flush right before release so iOS gesture recognizers see true flick velocity
-//! - `14.5 ms` (`<= 60 Hz`) deduplicated move pacing to prevent 2.4 GHz Wi-Fi RTSP flooding
+//! - Relaxed `4.0 ms` burst guard (Drive #9: passes all raw 50 Hz LVDS polls including `<14.5 ms`
+//!   UART jitter cleanly into `carplay-rx` v3.8.0's 60 Hz PWL-EMA touch resampler while blocking
+//!   sub-4 ms duplicate TTY bursts)
 //! - Issue #1 wake-swallowing guard so the first touch waking a dark screen never leaks to CarPlay.
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -17,8 +19,10 @@ use greenlight_hal::{InputEvent, TouchPhase};
 pub const MAX_TOUCH_SLOTS: usize = 4;
 pub const TOUCH_MAX_X: u16 = 800;
 pub const TOUCH_MAX_Y: u16 = 480;
-/// 60 Hz move coalescing gate (14.5 ms -> locked 1:1 with CarPlay VSYNC without Wi-Fi flood).
-pub const TOUCH_MOVE_PACE_US: u64 = 14_500;
+/// Relaxed burst coalescing guard (4.0 ms): passes every raw 50 Hz LVDS poll (including `<14.5 ms`
+/// UART jitter) directly into `carplay-rx` v3.8.0's 60 Hz PWL-EMA resampler while protecting
+/// against sub-4 ms back-to-back TTY burst spikes.
+pub const TOUCH_MOVE_PACE_US: u64 = 4_000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TouchSlot {
@@ -49,7 +53,7 @@ pub struct TouchFrameOutput {
     pub pre_up_hid: Option<String>,
     /// Primary CarPlay UDP `127.0.0.1:49876` HID packet (`"T ..."` or `"MT ..."`).
     pub primary_hid: Option<String>,
-    /// True when a CarPlay move was intentionally held back by the 14.5 ms pacing gate.
+    /// True when a CarPlay move was intentionally held back by the 4.0 ms burst guard.
     pub hid_move_held: bool,
     /// Native Kodo UI touch event (primary slot 0 only when not routing to CarPlay).
     pub native_ui_touch: Option<(u8, bool, u16, u16)>,
@@ -361,13 +365,20 @@ mod tests {
         assert_eq!(o1.primary_hid.as_deref(), Some("T 1 120 200"));
         assert_eq!(o1.pre_up_hid, None);
 
-        // Move within 14.5 ms -> held (coalesced)
-        let o2 = r.process_lvds_frame(&[touch(0, 180, 210, TouchPhase::Move)], 15_000, true, false);
+        // Jittered 50 Hz LVDS move at +10 ms (< old 14.5 ms gate!) MUST forward immediately
+        // into carplay-rx v3.8.0's 60 Hz PWL-EMA resampler (zero dropped LVDS samples!).
+        let o_jitter =
+            r.process_lvds_frame(&[touch(0, 150, 205, TouchPhase::Move)], 20_000, true, false);
+        assert_eq!(o_jitter.primary_hid.as_deref(), Some("T 1 150 205"));
+        assert!(!o_jitter.hid_move_held);
+
+        // Sub-4 ms burst move (+2 ms) -> held (coalesced)
+        let o2 = r.process_lvds_frame(&[touch(0, 180, 210, TouchPhase::Move)], 22_000, true, false);
         assert_eq!(o2.primary_hid, None);
         assert!(o2.hid_move_held);
 
         // Implicit lift (empty frame) -> flushes unsent move (180, 210) BEFORE T 0!
-        let o3 = r.process_lvds_frame(&[], 18_000, true, false);
+        let o3 = r.process_lvds_frame(&[], 23_000, true, false);
         assert_eq!(o3.pre_up_hid.as_deref(), Some("T 1 180 210"));
         assert_eq!(o3.primary_hid.as_deref(), Some("T 0 180 210"));
         assert!(!r.any_down());

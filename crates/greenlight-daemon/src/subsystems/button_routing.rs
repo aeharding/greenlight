@@ -203,14 +203,24 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     }
 
     /// Sync Kodo's Concept #7 Volume HUD & mute state from an authoritative hardware TAU/Bose
-    /// amplifier volume packet (`Media` -> Music, `Navigation`/`Voice` -> Nav, `Telephony` -> Call).
+    /// amplifier volume packet (`Media` -> Music, `Navigation` -> Nav, `Voice`/`Telephony` -> Call).
     ///
-    /// Clean-slate rules (Drive #8):
-    /// - Initial unsolicited boot status from TAU syncs SILENTLY (`show_overlay: false`, no wake
-    ///   trigger) so booting NEVER flashes a spurious volume popup.
-    /// - Identical repeat status packets are ignored without re-opening the overlay.
-    /// - NEVER consults `AudioDspRouter::latched_stream` or invents fake streams on Media packets.
-    /// - NEVER touches local TLV320 `"PCM"` gain or echoes TX `0x0187` back to the VIP bus.
+    /// Ironclad zero-unsolicited-HUD rules (verified against Stock 74.00.324A + VIP wire logs):
+    /// 1. **500 ms boot settle window:** `first_amp_rx_ms` records the first amp RX timestamp; ALL
+    ///    `0x019b` frames arriving within [`super::EXTERNAL_AMP_BOOT_SETTLE_MS`] (500 ms) sync Kodo
+    ///    silently (`show_overlay: false`, no wake trigger), swallowing TAU's two-frame boot burst
+    ///    (`vol=9 sw_mute=0` followed `+48 ms` later by persisted `vol=9 sw_mute=1`).
+    /// 2. **Stream-transition silent baseline sync (zero timer blind spot):** whenever
+    ///    `last_external_hal_stream != Some(stream)`, sync Kodo SILENTLY (`show_overlay: false`, no
+    ///    wake trigger) and update `last_external_hal_stream = Some(stream)`. This swallows 100% of
+    ///    `TX 0x01b4` / `TX 0x0187` stream-switch echoes (`Media <-> Voice/Nav/Call`) while a real
+    ///    knob turn even 55 ms later on the same stream fires the HUD immediately!
+    /// 3. **Cross-stream explicit `0x01aa` Music mute:** if `stream == Media`, `!in_boot_settle`,
+    ///    and `muted` actually toggled from `last_external_media_muted` while another stream is
+    ///    active (`Voice`/`Nav`/`Telephony`), show Music Muted/Unmuted immediately WITHOUT
+    ///    clobbering `last_external_hal_stream` (preserving Stock Mazda volume/mute latch parity!).
+    /// 4. **Same-stream dedup:** ignore identical repeat `(stream, level, max, muted)` status frames.
+    /// 5. NEVER touches local TLV320 `"PCM"` gain or echoes TX `0x0187` back to the VIP bus.
     #[allow(clippy::too_many_arguments)]
     pub fn on_external_amp_volume_for_stream(
         &mut self,
@@ -222,14 +232,34 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        let kodo_stream = super::hal_stream_to_kodo(stream);
-        let snap = (kodo_stream, level, max, muted);
-        let is_initial_boot = self.last_external_amp_vol.is_none();
-        if self.last_external_amp_vol == Some(snap) {
+        let first_ms = *self.first_amp_rx_ms.get_or_insert(now_ms);
+        let in_boot_settle =
+            now_ms.saturating_sub(first_ms) < super::EXTERNAL_AMP_BOOT_SETTLE_MS;
+        let snap = (stream, level, max, muted);
+        let is_cross_stream_media_mute = !in_boot_settle
+            && stream == HalAudioStream::Media
+            && self.last_external_hal_stream.is_some()
+            && self.last_external_hal_stream != Some(HalAudioStream::Media)
+            && self
+                .last_external_media_muted
+                .is_some_and(|prev_muted| prev_muted != muted);
+
+        if !is_cross_stream_media_mute && self.last_external_amp_vol == Some(snap) {
             return;
         }
-        self.last_external_amp_vol = Some(snap);
 
+        let stream_changed = self.last_external_hal_stream != Some(stream);
+        if is_cross_stream_media_mute {
+            self.last_external_media_muted = Some(muted);
+        } else {
+            self.last_external_amp_vol = Some(snap);
+            self.last_external_hal_stream = Some(stream);
+            if stream == HalAudioStream::Media {
+                self.last_external_media_muted = Some(muted);
+            }
+        }
+
+        let kodo_stream = super::hal_stream_to_kodo(stream);
         let mazda_step = if max == 0 {
             0
         } else if max == VOLUME_MAX {
@@ -240,7 +270,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
             .min(u32::from(VOLUME_MAX)) as u8
         };
         let kodo_level = mazda_vol_to_kodo(mazda_step, false);
-        let show_overlay = !is_initial_boot;
+        let show_overlay = !in_boot_settle && (!stream_changed || is_cross_stream_media_mute);
         if show_overlay {
             let _ = self.backlight.trigger_wake(WakeTrigger::AudioControl, now_ms);
         }
@@ -430,6 +460,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 });
             }
             RouteAction::EnterCarPlay { request_ui } => {
+                self.carplay_initial_focus_done = true;
                 let effects = self
                     .modes
                     .take_resource(ResourceKind::Screen, Entity::Controller);
@@ -440,11 +471,14 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                 }
                 if self.modes.carplay_connected() {
                     self.arm_carplay_focus_grace(now_ms);
-                    self.push_continuity(ContinuityCommand::RequestUi {
-                        url: request_ui
-                            .map(|u| u.as_url_str().to_string())
-                            .unwrap_or_default(),
-                    });
+                    self.push_continuity(ContinuityCommand::RequestKeyframe);
+                    // Drive #9 hot-screen: omit empty `RequestUi("")` on plain return so iOS stays
+                    // on the active app (e.g. Maps/Spotify); still send explicit deep links (`maps:` / `nowplaying:`).
+                    if let Some(url) = request_ui {
+                        self.push_continuity(ContinuityCommand::RequestUi {
+                            url: url.as_url_str().to_string(),
+                        });
+                    }
                 }
             }
             RouteAction::EnterNative(dest) => {
@@ -475,6 +509,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                     Entity::Accessory
                 };
                 if self.modes.screen_permanent_owner() != target_owner {
+                    self.carplay_initial_focus_done = true;
                     if target_owner == Entity::Controller {
                         self.arm_carplay_focus_grace(now_ms);
                     } else {
@@ -486,9 +521,7 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                     for eff in effects {
                         match eff {
                             ModeEffect::SendModeChange(req) => {
-                                self.push_continuity(ContinuityCommand::ChangeModes {
-                                    request: req,
-                                });
+                                self.push_continuity_mode_change(req);
                             }
                             ModeEffect::RequestCarPlayKeyframe => {
                                 self.push_directive(DaemonDirective::SendLegacyKeyframe);
@@ -496,9 +529,6 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                             }
                             _ => {}
                         }
-                    }
-                    if target_owner == Entity::Controller && self.modes.carplay_connected() {
-                        self.push_continuity(ContinuityCommand::RequestUi { url: String::new() });
                     }
                 }
             }
@@ -518,7 +548,8 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
     ) {
         match action {
             KodoAction::FocusCarPlay { deep_link_maps } => {
-                // P0-4: Guard against redundant permanent ownership takeover / duplicate RequestUi
+                self.carplay_initial_focus_done = true;
+                // P0-4: Guard against redundant local ownership transitions / duplicate keyframe requests
                 // if Controller already holds permanent Screen ownership (e.g. boot auto-launch).
                 let need_take = self.modes.screen_permanent_owner() != Entity::Controller;
                 if need_take {
@@ -535,20 +566,21 @@ impl<A: AudioHardware, B: BacklightSink> DaemonSubsystems<A, B> {
                     self.arm_carplay_focus_grace(now_ms);
                     self.push_directive(DaemonDirective::SendLegacyKeyframe);
                     self.push_continuity(ContinuityCommand::RequestKeyframe);
-                    // On real iOS CarPlay, MainScreen:Untake alone does not prompt iOS to show
-                    // CarPlay UI — always follow with RequestUi (empty URL or deep-link maps:).
-                    let url = if deep_link_maps {
-                        CarPlayUiUrl::Maps.as_url_str().to_string()
-                    } else {
-                        String::new()
-                    };
-                    self.push_continuity(ContinuityCommand::RequestUi { url });
+                    // Drive #9 hot-screen: AirPlay Screen TCP stays live in background, so plain
+                    // return-to-CarPlay keeps iOS on its active app (zero `RequestUi("")` bounce to
+                    // Dashboard); explicit Maps deep links still send `RequestUi("maps:")`.
+                    if deep_link_maps {
+                        self.push_continuity(ContinuityCommand::RequestUi {
+                            url: CarPlayUiUrl::Maps.as_url_str().to_string(),
+                        });
+                    }
                 }
             }
             KodoAction::ReturnFromCarPlay => {
+                self.carplay_initial_focus_done = true;
                 self.carplay_focus_grace_until_ms = None;
-                // P0-4: Guard against redundant ChangeModes(Take(Accessory)) echo when Accessory
-                // already holds permanent Screen ownership (e.g. remote Mazda OEM Return Icon)!
+                // Update local ModeArbitrator ownership (`Accessory`) so ButtonRouter & HID gate
+                // route to Greenlight without sending wire `ChangeModes(screen: Take(Accessory))`.
                 if self.modes.screen_permanent_owner() != Entity::Accessory {
                     let effects = self
                         .modes
