@@ -141,6 +141,54 @@ int main(void) {
         assert(storm.dq_calls == CAM_FIM_DRAIN_MAX_EVENTS);
     }
 
+    /* 10. Drive #9 OEM-beating background pre-lock & instant <16 ms Reverse entry:
+     *     - Continuous read-only ADV7182 poll cadence (150ms unlocked, 500ms locked, always when demand=1).
+     *     - Boot / <15 km/h background lock triggers 1-shot snap BEFORE Reverse engages.
+     *     - Shifting into Reverse preserves bg_locked_snapped -> ZERO redundant STREAMOFF/STREAMON!
+     *     - Highway 0x004b shutoff (hw_locked -> 0) clears bg_locked_snapped so next low-speed
+     *       pre-warm cleanly runs a fresh background 1-shot snap before parking! */
+    {
+        CamResyncState bg;
+        cam_resync_init(&bg);
+        assert(cam_resync_should_poll_i2c_now(0, -1, 0, 100, 0) == 1);
+        assert(cam_resync_should_poll_i2c_now(0, 0, 0, 200, 100) == 0);
+        assert(cam_resync_should_poll_i2c_now(0, 0, 0, 250, 100) == 1);
+        assert(cam_resync_should_poll_i2c_now(1, 1, 1, 101, 100) == 1);
+
+        /* Camera warming up in background (demand=0, hw_locked=0) -> no snap yet */
+        assert(cam_resync_on_bg_lock_sample(&bg, 0) == 0);
+        assert(bg.bg_locked_snapped == 0);
+
+        /* OEM camera finishes cold boot at t=1050ms -> background 1-shot snap fires NOW! */
+        assert(cam_resync_on_bg_lock_sample(&bg, 1) == 1);
+        cam_resync_record_bg_in_lock_snap(&bg, 1050);
+        assert(bg.bg_locked_snapped == 1);
+        assert(bg.snap_done == 1);
+        assert(cam_resync_on_bg_lock_sample(&bg, 1) == 0); /* strictly 1-shot */
+        assert(cam_resync_should_poll_i2c_now(0, 1, 1, 1400, 1050) == 0);
+        assert(cam_resync_should_poll_i2c_now(0, 1, 1, 1550, 1050) == 1);
+
+        /* Shift into Reverse at t=5000ms -> rising edge drains FIM, preserves snap_done=1 (0 ms resync!) */
+        assert(cam_resync_on_demand_preserve_bg_lock(&bg, 1, 1) == 1);
+        assert(bg.snap_done == 1);
+        assert(cam_resync_on_bg_lock_sample(&bg, 1) == 0);
+        assert(cam_resync_should_in_lock_snap(&bg, 1, 1) == 0);
+
+        /* Exit Reverse -> drive onto highway -> 0x004b turns OFF -> hw_locked drops to 0 */
+        assert(cam_resync_on_demand_preserve_bg_lock(&bg, 0, 1) == 0);
+        assert(bg.bg_locked_snapped == 1);
+        assert(cam_resync_on_bg_lock_sample(&bg, 0) == 0);
+        assert(bg.bg_locked_snapped == 0);
+        assert(bg.snap_done == 0);
+
+        /* Exit highway (<15 km/h) -> 0x004b turns ON -> ADV7182 locks in background -> fresh snap! */
+        assert(cam_resync_on_bg_lock_sample(&bg, 1) == 1);
+        cam_resync_record_bg_in_lock_snap(&bg, 120000);
+        assert(bg.bg_locked_snapped == 1);
+        assert(cam_resync_on_demand_preserve_bg_lock(&bg, 1, 1) == 1);
+        assert(bg.snap_done == 1);
+    }
+
     printf("test_cam_resync_policy: ALL PASS\n");
     return 0;
 }

@@ -1419,3 +1419,82 @@ fn last_mode_status_0x0242_decodes_and_encodes_0x0240_set_last_mode() {
     assert_eq!(dec_cp.last_active_src, crate::tuner::LAST_MODE_SRC_CARPLAY);
     assert_eq!(dec_cp.current_src, crate::tuner::AUDIO_SRC_CMUMEDIA);
 }
+
+#[test]
+fn wheel_speed_0x0100_decodes_real_mazda_captures_and_rejects_sna() {
+    // Exact stationary real-car Mazda3 capture (Drive #2..#8): 0f 1027 1027 1027 1027 -> 0.0 km/h
+    assert_eq!(
+        decode_wheel_speed_kph_x10(&[0x0f, 0x10, 0x27, 0x10, 0x27, 0x10, 0x27, 0x10, 0x27]),
+        Some(0)
+    );
+
+    // 15.00 km/h (10000 + 1500 = 11500 = 0x2cec) -> 150 (15.0 km/h)
+    let v15 = 11_500u16.to_le_bytes();
+    assert_eq!(
+        decode_wheel_speed_kph_x10(&[0x0f, v15[0], v15[1], v15[0], v15[1], v15[0], v15[1], v15[0], v15[1]]),
+        Some(150)
+    );
+
+    // 20.00 km/h (10000 + 2000 = 12000 = 0x2ee0) -> 200 (20.0 km/h)
+    let v20 = 12_000u16.to_le_bytes();
+    assert_eq!(
+        decode_wheel_speed_kph_x10(&[0x0f, v20[0], v20[1], v20[0], v20[1], v20[0], v20[1], v20[0], v20[1]]),
+        Some(200)
+    );
+
+    // Partial PID mask (front two wheels only, 0x03) with one SNA/fault (0xFFFF > 40000) ignored
+    assert_eq!(
+        decode_wheel_speed_kph_x10(&[0x03, v20[0], v20[1], 0xff, 0xff]),
+        Some(200)
+    );
+
+    // Reverse roll (9500 = -5.00 km/h) reports unsigned magnitude 50 (5.0 km/h)
+    let vrev = 9_500u16.to_le_bytes();
+    assert_eq!(decode_wheel_speed_kph_x10(&[0x01, vrev[0], vrev[1]]), Some(50));
+
+    // All-SNA or truncated/empty frames return None
+    assert_eq!(decode_wheel_speed_kph_x10(&[0x01, 0xff, 0xff]), None);
+    assert_eq!(decode_wheel_speed_kph_x10(&[0x0f, 0x10, 0x27]), None);
+    assert_eq!(decode_wheel_speed_kph_x10(&[0x00, 0x10, 0x27]), None);
+    assert_eq!(decode_wheel_speed_kph_x10(&[]), None);
+
+    // Integration through VipLinkState: updates wheel_speed_kph_x10() silently (0 HAL_EVENT spam!)
+    let mut st = VipLinkState::new();
+    let frame = VipMessage {
+        msg_id: MSG_WHEEL_SPEED,
+        payload: vec![0x0f, v20[0], v20[1], v20[0], v20[1], v20[0], v20[1], v20[0], v20[1]],
+    }
+    .encode();
+    let (_, events) = st.on_rx_frame(&frame, false);
+    assert!(events.is_empty(), "0x0100 must not spam HAL_EVENT at 10 Hz");
+    assert_eq!(st.wheel_speed_kph_x10(), Some(200));
+}
+
+#[test]
+fn sys_hello_preserves_desired_cam_pwr_en_during_boot_detect_window() {
+    let mut st = VipLinkState::new();
+    st.set_desired_cam_pwr_en(Some(true));
+    let hello = VipMessage::empty(MSG_SYS_HELLO).encode();
+    let _ = st.on_rx_frame(&hello, false);
+    let (_, ack_sd) = st.next_tx_frame();
+    let _ = st.on_rx_frame(&FRAME_IDLE, ack_sd);
+
+    let mut replies = Vec::new();
+    for _ in 0..3 {
+        let (tx, sd) = st.next_tx_frame();
+        if let RxFrame::Data(m) = decode_rx(&tx) {
+            replies.push((m.msg_id, m.payload));
+        }
+        let _ = st.on_rx_frame(&FRAME_IDLE, sd);
+        let (_, sd2) = st.next_tx_frame();
+        let _ = st.on_rx_frame(&FRAME_ACK, sd2);
+    }
+    assert_eq!(
+        replies,
+        vec![
+            (MSG_SPI_COMM_READY, vec![]),
+            (MSG_MIC_PWR_EN, vec![b'1']),
+            (MSG_CAM_PWR_EN, vec![b'1']),
+        ]
+    );
+}
