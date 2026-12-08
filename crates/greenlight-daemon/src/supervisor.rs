@@ -40,7 +40,9 @@ use crate::subsystems::{
     DaemonSubsystems, InputWakeDisposition,
 };
 use crate::vehicle_hal::{VehicleHalConfig, VehicleHalCoordinator};
-use crate::video_ipc::{VideoEvent, VideoIpcServer, VIDEO_SOCK_PATH};
+use crate::video_ipc::{
+    CAMERA_SOCK_PATH, VIDEO_SOCK_PATH, VideoEvent, VideoIpcEvent, VideoIpcServer,
+};
 use crate::vip_loop::{
     emit_carplay_hid_report, spawn_vip_thread, sync_carplay_hid_live, CarPlayAudioDemand,
     CarPlayHidState, CarPlayKeyResult, ExternalAmpVolumeEvent, VipThreadArgs,
@@ -313,6 +315,10 @@ impl DisplayBackend {
         matches!(self, Self::KodoGles(h) if h.dmabuf_stream_live())
     }
 
+    fn camera_dmabuf_stream_live(&self) -> bool {
+        matches!(self, Self::KodoGles(h) if h.camera_dmabuf_stream_live())
+    }
+
     fn reset_carplay_to_black(&mut self) {
         if let Self::KodoGles(host) = self {
             host.reset_carplay_to_black();
@@ -377,6 +383,43 @@ impl DisplayBackend {
         }
         saw_registered
     }
+
+    fn drain_camera_ipc(
+        &mut self,
+        camera_ipc: &mut Option<VideoIpcServer>,
+        cam_ipc_sig_state: &mut Option<u8>,
+    ) {
+        let (Self::KodoGles(host), Some(ipc)) = (self, camera_ipc) else {
+            return;
+        };
+        if ipc.accept_if_ready() {
+            *cam_ipc_sig_state = None;
+            let _ = host.clear_camera_dmabufs(None);
+        }
+        while let Some(ev) = ipc.try_recv_v2() {
+            match ev {
+                VideoIpcEvent::Registered { info, fds } => {
+                    host.register_camera_dmabufs(info, fds, Some(ipc));
+                }
+                VideoIpcEvent::Present {
+                    buf_idx,
+                    camera_signal_state,
+                    ..
+                } => {
+                    if let Some(sig) = camera_signal_state {
+                        *cam_ipc_sig_state = Some(sig);
+                    }
+                    host.enqueue_camera_dmabuf_present(buf_idx, Some(ipc));
+                }
+                VideoIpcEvent::Stopped => {
+                    *cam_ipc_sig_state = None;
+                    if host.clear_camera_dmabufs(Some(ipc)) {
+                        gl_log!("GREENLIGHT_CAMERA_IPC_STOPPED");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Shared handles bridging GPIO43, VIP SPI thread, LVDS touch, UDP control, and compositor thread.
@@ -394,6 +437,7 @@ struct SupervisorShared {
     postdrive_darkened: Arc<AtomicBool>,
     carplay_hid: Arc<Mutex<CarPlayHidState>>,
     dual_rev: Arc<DualSourceReverse>,
+    camera_detected: Arc<AtomicBool>,
     ui_events: Arc<Mutex<VecDeque<UiEvent>>>,
     amp_volume_events: Arc<Mutex<VecDeque<ExternalAmpVolumeEvent>>>,
     vip_tx_queue: Arc<Mutex<VecDeque<vip::VipMessage>>>,
@@ -905,6 +949,7 @@ pub fn run_cmu_supervisor() {
         postdrive_darkened: Arc::new(AtomicBool::new(false)),
         carplay_hid: Arc::new(Mutex::new(CarPlayHidState::default())),
         dual_rev: Arc::new(DualSourceReverse::new()),
+        camera_detected: Arc::new(AtomicBool::new(false)),
         ui_events: Arc::new(Mutex::new(VecDeque::new())),
         amp_volume_events: Arc::new(Mutex::new(VecDeque::new())),
         vip_tx_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -955,6 +1000,7 @@ pub fn run_cmu_supervisor() {
     let vip_handle = spawn_vip_thread(VipThreadArgs {
         telemetry: Arc::clone(&shared.vip_telem),
         dual_rev: Arc::clone(&shared.dual_rev),
+        camera_detected: Arc::clone(&shared.camera_detected),
         carplay_flag: Arc::clone(&shared.in_live_carplay_flag),
         carplay_audio_demand: Arc::clone(&shared.carplay_audio_demand),
         display_sleeping: Arc::clone(&shared.display_sleeping),
@@ -1154,8 +1200,13 @@ pub fn run_cmu_supervisor() {
             engine.begin_cold_boot_reveal();
         }
 
-        // Now bind CODA960 DMABUF video IPC, SHM buffers, UART5 RDS & UDP control off Frame-0 path.
+        // Now bind CODA960 + IPU2 IC camera DMABUF IPC, SHM buffers, UART5 RDS & UDP control off Frame-0 path.
         let video_ipc = VideoIpcServer::bind(VIDEO_SOCK_PATH);
+        let camera_ipc = if backend.supports_video_ipc() {
+            VideoIpcServer::bind(CAMERA_SOCK_PATH)
+        } else {
+            None
+        };
         let proj_reader =
             projection_shm::linux::ProjectionShmReader::open_or_create(PROJECTION_SHM_PATH).ok();
         let cam_reader =
@@ -1170,6 +1221,7 @@ pub fn run_cmu_supervisor() {
             init_rev,
             health_gate,
             video_ipc,
+            camera_ipc,
             proj_reader,
             cam_reader,
             uart5_rds_rx,
@@ -1193,6 +1245,7 @@ struct CompositorBoot {
     init_rev: bool,
     health_gate: DaemonHealthGate,
     video_ipc: Option<VideoIpcServer>,
+    camera_ipc: Option<VideoIpcServer>,
     proj_reader: Option<projection_shm::linux::ProjectionShmReader>,
     cam_reader: Option<projection_shm::linux::ProjectionShmReader>,
     uart5_rds_rx: std::sync::mpsc::Receiver<Vec<u8>>,
@@ -1219,6 +1272,8 @@ struct LoopCounters {
     last_status_sec: u32,
     last_usb_gen: u64,
     last_cam_signal: Option<(bool, bool)>,
+    last_cam_ipc_signal_state: Option<u8>,
+    camera_hw_detected_logged: bool,
     last_ui_brightness: u16,
     last_proj_seq: u32,
     shm_has_frame: bool,
@@ -1247,6 +1302,56 @@ fn decode_reverse_camera_signal(hdr: Option<projection_shm::ProjectionHeader>) -
             (true, false)
         }
     }
+}
+
+/// Returns `true` when ADV7182 has proven a real OEM rear camera is installed (`Locked == 2` via
+/// zero-copy `camera.sock` OR background SHM `reserved[2] == 2` — even while `!demand` during the
+/// 30 s boot detection window!). Bench CMUs without a camera stay `WarmingUp (1)` -> `false`.
+fn is_camera_hardware_detected(
+    hdr: Option<projection_shm::ProjectionHeader>,
+    cam_ipc_sig_state: Option<u8>,
+) -> bool {
+    if cam_ipc_sig_state == Some(2) {
+        return true;
+    }
+    hdr.is_some_and(|h| {
+        h.magic == projection_shm::PROJECTION_MAGIC
+            && h.camera_signal_state() == projection_shm::CameraSignalState::Locked
+    })
+}
+
+/// Resolve effective Kodo `(locked, warming_up)` signal across zero-copy RG16 DMABUF (`camera.sock`)
+/// and legacy/fallback SHM (`/dev/shm/greenlight-camera.bgra`).
+fn resolve_reverse_camera_signal(
+    hdr: Option<projection_shm::ProjectionHeader>,
+    cam_ipc_connected: bool,
+    cam_dmabuf_live: bool,
+    cam_ipc_sig_state: Option<u8>,
+) -> (bool, bool) {
+    if cam_dmabuf_live {
+        return match cam_ipc_sig_state {
+            Some(1) => (false, true),
+            Some(0) | Some(2) => (true, false),
+            _ => decode_reverse_camera_signal(hdr),
+        };
+    }
+    if cam_ipc_connected {
+        if cam_ipc_sig_state == Some(1) {
+            return (false, true);
+        }
+        if hdr.is_some_and(|h| {
+            h.magic == projection_shm::PROJECTION_MAGIC
+                && matches!(
+                    h.camera_signal_state(),
+                    projection_shm::CameraSignalState::WarmingUp
+                        | projection_shm::CameraSignalState::Locked
+                )
+        }) {
+            // Brief 1-frame (<16 ms) wait for first fresh RG16 DMABUF PRESENT after demand rises.
+            return (false, true);
+        }
+    }
+    decode_reverse_camera_signal(hdr)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1405,6 +1510,7 @@ struct CompositorRuntime {
     engine: KodoEngine,
     health_gate: DaemonHealthGate,
     video_ipc: Option<VideoIpcServer>,
+    camera_ipc: Option<VideoIpcServer>,
     proj_reader: Option<projection_shm::linux::ProjectionShmReader>,
     cam_reader: Option<projection_shm::linux::ProjectionShmReader>,
     uart5_rds_rx: std::sync::mpsc::Receiver<Vec<u8>>,
@@ -1447,6 +1553,7 @@ impl CompositorRuntime {
             init_rev,
             health_gate,
             mut video_ipc,
+            mut camera_ipc,
             proj_reader,
             cam_reader,
             uart5_rds_rx,
@@ -1459,11 +1566,14 @@ impl CompositorRuntime {
             waterfall,
         } = boot;
 
-        if !backend.supports_video_ipc() && video_ipc.is_some() {
-            gl_warn!(
-                "GREENLIGHT_KODO_VIDEO_IPC_DISABLED: dmabuf_importer unavailable -> using SHM CarPlay"
-            );
-            video_ipc = None;
+        if !backend.supports_video_ipc() {
+            if video_ipc.is_some() {
+                gl_warn!(
+                    "GREENLIGHT_KODO_VIDEO_IPC_DISABLED: dmabuf_importer unavailable -> using SHM CarPlay"
+                );
+                video_ipc = None;
+            }
+            camera_ipc = None;
         }
 
         let vhal_cfg = VehicleHalConfig::from_env_and_args(&cli_args);
@@ -1577,6 +1687,7 @@ impl CompositorRuntime {
             engine,
             health_gate,
             video_ipc,
+            camera_ipc,
             proj_reader,
             cam_reader,
             uart5_rds_rx,
@@ -2688,6 +2799,10 @@ impl CompositorRuntime {
                 self.waterfall
                     .emit_stage(BootStage::VpuClientAttach, Some("dmabuf_registered"));
             }
+            self.backend.drain_camera_ipc(
+                &mut self.camera_ipc,
+                &mut self.counters.last_cam_ipc_signal_state,
+            );
 
             self.continuity_events.clear();
             let poll_res = self
@@ -2814,15 +2929,47 @@ impl CompositorRuntime {
                 );
             }
 
+            let cam_visible_pre = rev_hw || self.engine.frame().screen == Screen::Reverse;
+            if cam_visible_pre
+                && let DisplayBackend::KodoGles(ref mut host) = self.backend
+            {
+                let _ = host.bind_pending_camera_dmabuf(self.camera_ipc.as_ref());
+                if host.camera_dmabuf_permanently_failed() && self.camera_ipc.is_some() {
+                    gl_warn!(
+                        "GREENLIGHT_KODO_CAM_DMABUF_FALLBACK_SHM: repeated EGL bind errors -> disabling camera.sock for SHM fallback"
+                    );
+                    let _ = host.clear_camera_dmabufs(self.camera_ipc.as_ref());
+                    self.camera_ipc = None;
+                    self.counters.last_cam_ipc_signal_state = None;
+                }
+            }
+            let cam_dmabuf_live = self.backend.camera_dmabuf_stream_live();
+            let cam_ipc_connected = self.camera_ipc.as_ref().is_some_and(|c| c.is_connected());
+
             let cam_hdr = self.cam_reader.as_ref().map(|r| r.header());
-            let cam_signal = decode_reverse_camera_signal(cam_hdr);
+            if !self.counters.camera_hw_detected_logged
+                && is_camera_hardware_detected(cam_hdr, self.counters.last_cam_ipc_signal_state)
+            {
+                self.counters.camera_hw_detected_logged = true;
+                self.shared.camera_detected.store(true, Ordering::Release);
+                gl_log!(
+                    "CAMERA_HW_DETECTED: ADV7182 hardware lock verified -> 0x004b smart keep-warm armed"
+                );
+            }
+            let cam_signal = resolve_reverse_camera_signal(
+                cam_hdr,
+                cam_ipc_connected,
+                cam_dmabuf_live,
+                self.counters.last_cam_ipc_signal_state,
+            );
             let cam_live = cam_signal.0;
             if Some(cam_signal) != self.counters.last_cam_signal {
                 self.counters.last_cam_signal = Some(cam_signal);
                 gl_log!(
-                    "CAMERA_SIGNAL: locked={} warming_up={} rev_hw={rev_hw}",
+                    "CAMERA_SIGNAL: locked={} warming_up={} dmabuf={} rev_hw={rev_hw}",
                     cam_signal.0,
-                    cam_signal.1
+                    cam_signal.1,
+                    cam_dmabuf_live
                 );
                 self.engine.handle_input(
                     KodoInput::ReverseCameraSignal {
@@ -2981,13 +3128,35 @@ impl CompositorRuntime {
                 self.counters.last_presented_screen = Some(screen_now);
             }
 
-            // 9. Update SHM camera buffer, poll Offline Maps, and present via backend
+            // 9. Update camera texture (0% CPU zero-copy RG16 DMABUF primary; SHM fallback),
+            //    poll Offline Maps, and present via backend.
             //    FMVSS 111 P0-5: clear tex_reverse IMMEDIATELY if !cam_live while cam_visible;
             //    outside Reverse, preserve tex_reverse ONLY during the 160 ms Phase-1 blur capture!
-            if !cam_live {
-                let keep_for_exit_blur = !cam_visible
-                    && self.engine.frame().reverse_exit_phase == ReverseExitPhase::Blurring;
-                if self.counters.cam_has_frame && !keep_for_exit_blur {
+            let keep_cam_for_exit_blur = !cam_visible
+                && self.engine.frame().reverse_exit_phase == ReverseExitPhase::Blurring;
+            if !cam_visible && !keep_cam_for_exit_blur {
+                if let DisplayBackend::KodoGles(ref mut host) = self.backend {
+                    host.release_active_camera_dmabufs(self.camera_ipc.as_ref());
+                }
+                self.counters.last_cam_ipc_signal_state = None;
+            }
+            if cam_dmabuf_live {
+                if !cam_visible && !keep_cam_for_exit_blur {
+                    self.counters.cam_has_frame = false;
+                    self.counters.last_reverse_edge_luma = None;
+                } else if cam_visible && !cam_live {
+                    // FMVSS 111 P0-5: signal lost mid-Reverse -> clear immediately & release buffers.
+                    if let DisplayBackend::KodoGles(ref mut host) = self.backend {
+                        host.release_active_camera_dmabufs(self.camera_ipc.as_ref());
+                    }
+                    self.counters.cam_has_frame = false;
+                    self.counters.last_reverse_edge_luma = None;
+                } else if cam_visible {
+                    // Zero-copy RG16 DMABUF already bound on GL_TEXTURE_2D: 0% CPU SHM copy!
+                    self.counters.cam_has_frame = true;
+                }
+            } else if !cam_live {
+                if self.counters.cam_has_frame && !keep_cam_for_exit_blur {
                     if let DisplayBackend::KodoGles(ref mut host) = self.backend {
                         host.clear_camera_to_black();
                     }
@@ -3072,10 +3241,11 @@ impl CompositorRuntime {
             match &mut self.backend {
                 DisplayBackend::KodoGles(host) => {
                     let flip_t0 = Instant::now();
-                    match host.render_and_swap(
+                    match host.render_and_swap_with_camera(
                         &self.engine,
                         rev_hw,
                         self.video_ipc.as_ref(),
+                        self.camera_ipc.as_ref(),
                         map_frame,
                     ) {
                         Ok(telem) => {
@@ -3291,6 +3461,34 @@ mod tests {
         assert_eq!(decode_reverse_camera_signal(Some(mk(1, 5, 0))), (true, false));
         assert_eq!(decode_reverse_camera_signal(Some(mk(1, 5, 1))), (false, true));
         assert_eq!(decode_reverse_camera_signal(Some(mk(1, 5, 2))), (true, false));
+
+        // Drive #9: hardware camera detection & zero-copy RG16 DMABUF signal resolution
+        // Bench CMU (WarmingUp=1, never locks) MUST NOT latch camera_detected!
+        assert!(!is_camera_hardware_detected(Some(mk(0, 0, 1)), None));
+        assert!(!is_camera_hardware_detected(Some(mk(0, 0, 0)), None));
+        // Real car background pre-lock (active=0, seq=0, reserved[2]=2) latches detected immediately!
+        assert!(is_camera_hardware_detected(Some(mk(0, 0, 2)), None));
+        assert!(is_camera_hardware_detected(None, Some(2)));
+
+        // Zero-copy DMABUF live uses PRESENT 0x200 | sig_state directly
+        assert_eq!(
+            resolve_reverse_camera_signal(Some(mk(0, 0, 2)), true, true, Some(2)),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_reverse_camera_signal(Some(mk(0, 0, 1)), true, true, Some(1)),
+            (false, true)
+        );
+        // Connected camera.sock waiting 1 frame (<16ms) for first RG16 PRESENT shows warming_up (zero flash!)
+        assert_eq!(
+            resolve_reverse_camera_signal(Some(mk(0, 0, 2)), true, false, None),
+            (false, true)
+        );
+        // Disconnected camera.sock falls back cleanly to SHM signal state
+        assert_eq!(
+            resolve_reverse_camera_signal(Some(mk(1, 5, 2)), false, false, None),
+            (true, false)
+        );
     }
 
     #[test]

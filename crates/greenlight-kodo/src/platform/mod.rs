@@ -12,6 +12,9 @@ pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
 pub const DRM_FORMAT_NV12: u32 = 0x3231_564e;
 /// FourCC code `'YU12'` (`DRM_FORMAT_YUV420`: 3-plane Y + U + V 4:2:0).
 pub const DRM_FORMAT_YUV420: u32 = 0x3231_5559;
+/// FourCC code `'RG16'` (`DRM_FORMAT_RGB565`: 1-plane packed 16-bit RGB565, LINEAR).
+/// Matches V4L2 `V4L2_PIX_FMT_RGB565` (`'RGBP'`) exported from i.MX6Q IPU2 IC `prpvf`.
+pub const DRM_FORMAT_RGB565: u32 = 0x3631_4752;
 
 /// VSYNC miss threshold in microseconds (Mazda 7" LVDS runs at 60.011 Hz = 16,664 us nominal).
 pub const VSYNC_MISS_THRESHOLD_US: u64 = 17_500;
@@ -25,6 +28,8 @@ pub const EGL_LINUX_DRM_FOURCC_EXT: i32 = 0x3271;
 pub const EGL_DMA_BUF_PLANE0_FD_EXT: i32 = 0x3272;
 pub const EGL_DMA_BUF_PLANE0_OFFSET_EXT: i32 = 0x3273;
 pub const EGL_DMA_BUF_PLANE0_PITCH_EXT: i32 = 0x3274;
+pub const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: i32 = 0x3443;
+pub const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: i32 = 0x3444;
 pub const EGL_DMA_BUF_PLANE1_FD_EXT: i32 = 0x3275;
 pub const EGL_DMA_BUF_PLANE1_OFFSET_EXT: i32 = 0x3276;
 pub const EGL_DMA_BUF_PLANE1_PITCH_EXT: i32 = 0x3277;
@@ -166,15 +171,28 @@ pub fn compute_swap_telemetry(frame_delta_us: u64, gpu_wait_us: u64) -> SwapTele
     }
 }
 
-/// Build a zero-allocation `EGL_EXT_image_dma_buf_import` attribute list for a CODA960
-/// `NV12` (2-plane) or `YU12` (3-plane `DRM_FORMAT_YUV420`) video frame with BT.709
-/// narrow-range color space hints matching Apple CarPlay H.264 output.
+/// Build a zero-allocation `EGL_EXT_image_dma_buf_import` attribute list for:
+/// - CODA960 `NV12` (2-plane) or `YU12` (3-plane `DRM_FORMAT_YUV420`) video frames with BT.709
+///   narrow-range color space hints matching Apple CarPlay H.264 output.
+/// - IPU2 IC `RG16` (1-plane packed `DRM_FORMAT_RGB565`, LINEAR) rear-camera frames with no
+///   Plane 1/2 attributes and no `EGL_YUV_*` hints (forbidden on RGB formats by Khronos spec).
 ///
 /// For `YU12`, if `explicit_v_offset` is `None`, the V plane offset is derived as
 /// `frame.uv_offset + frame.uv_stride * (frame.height / 2)` (matching `greenlight-vpu`).
 pub fn build_dmabuf_egl_attribs(
     frame: &ExternalVideoFrame,
     explicit_v_offset: Option<u32>,
+) -> Result<([i32; MAX_DMABUF_EGL_ATTRIBS], usize), String> {
+    build_dmabuf_egl_attribs_with_modifier(frame, explicit_v_offset, None)
+}
+
+/// Same as [`build_dmabuf_egl_attribs`], with an optional Plane 0 DRM format modifier
+/// (`EGL_EXT_image_dma_buf_import_modifiers`, e.g. `Some(0)` for `DRM_FORMAT_MOD_LINEAR` on
+/// packed `DRM_FORMAT_RGB565` camera DMABUFs).
+pub fn build_dmabuf_egl_attribs_with_modifier(
+    frame: &ExternalVideoFrame,
+    explicit_v_offset: Option<u32>,
+    plane0_modifier: Option<u64>,
 ) -> Result<([i32; MAX_DMABUF_EGL_ATTRIBS], usize), String> {
     if frame.dmabuf_fd < 0 {
         return Err(format!("invalid DMABUF fd: {}", frame.dmabuf_fd));
@@ -185,6 +203,51 @@ pub fn build_dmabuf_egl_attribs(
             frame.width, frame.height
         ));
     }
+
+    let mut attrs = [EGL_NONE; MAX_DMABUF_EGL_ATTRIBS];
+    let mut i = 0usize;
+    let mut push = |k: i32, v: i32| {
+        attrs[i] = k;
+        attrs[i + 1] = v;
+        i += 2;
+    };
+
+    if frame.fourcc == DRM_FORMAT_RGB565 {
+        let min_stride = frame
+            .width
+            .checked_mul(2)
+            .ok_or_else(|| format!("RGB565 width overflow: {}", frame.width))?;
+        if frame.y_stride < min_stride {
+            return Err(format!(
+                "RGB565 y_stride ({}) smaller than width * 2 ({})",
+                frame.y_stride, min_stride
+            ));
+        }
+
+        push(EGL_WIDTH, frame.width as i32);
+        push(EGL_HEIGHT, frame.height as i32);
+        push(EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_RGB565 as i32);
+
+        // Plane 0: packed 16-bit RGB565 (no Plane 1/2, no EGL_YUV_* hints).
+        push(EGL_DMA_BUF_PLANE0_FD_EXT, frame.dmabuf_fd);
+        push(EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0);
+        push(EGL_DMA_BUF_PLANE0_PITCH_EXT, frame.y_stride as i32);
+        if let Some(modifier) = plane0_modifier {
+            push(
+                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+                (modifier & 0xFFFF_FFFF) as u32 as i32,
+            );
+            push(
+                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+                ((modifier >> 32) & 0xFFFF_FFFF) as u32 as i32,
+            );
+        }
+
+        attrs[i] = EGL_NONE;
+        i += 1;
+        return Ok((attrs, i));
+    }
+
     if (frame.width & 1) != 0 || (frame.height & 1) != 0 {
         return Err(format!(
             "4:2:0 video dimensions must be even, got {}x{}",
@@ -206,17 +269,9 @@ pub fn build_dmabuf_egl_attribs(
         DRM_FORMAT_YUV420 => true,
         other => {
             return Err(format!(
-                "unsupported DMABUF fourcc 0x{other:08x} (expected NV12 or YU12)"
+                "unsupported DMABUF fourcc 0x{other:08x} (expected NV12, YU12, or RG16)"
             ));
         }
-    };
-
-    let mut attrs = [EGL_NONE; MAX_DMABUF_EGL_ATTRIBS];
-    let mut i = 0usize;
-    let mut push = |k: i32, v: i32| {
-        attrs[i] = k;
-        attrs[i + 1] = v;
-        i += 2;
     };
 
     push(EGL_WIDTH, frame.width as i32);
@@ -365,6 +420,78 @@ mod tests {
             kv_lookup(&attrs_exp[..len_exp], EGL_DMA_BUF_PLANE2_OFFSET_EXT),
             Some(500_000)
         );
+    }
+
+    #[test]
+    fn dmabuf_egl_attribs_rg16_single_plane_no_yuv_hints() {
+        let frame = ExternalVideoFrame {
+            dmabuf_fd: 31,
+            width: 800,
+            height: 480,
+            fourcc: DRM_FORMAT_RGB565,
+            y_stride: 1600,
+            uv_offset: 0,
+            uv_stride: 0,
+        };
+        let (attrs, len) = build_dmabuf_egl_attribs(&frame, None).expect("RG16 attribs");
+        assert_eq!(len, 13);
+        assert_eq!(attrs[len - 1], EGL_NONE);
+
+        assert_eq!(kv_lookup(&attrs[..len], EGL_WIDTH), Some(800));
+        assert_eq!(kv_lookup(&attrs[..len], EGL_HEIGHT), Some(480));
+        assert_eq!(
+            kv_lookup(&attrs[..len], EGL_LINUX_DRM_FOURCC_EXT),
+            Some(DRM_FORMAT_RGB565 as i32)
+        );
+        assert_eq!(kv_lookup(&attrs[..len], EGL_DMA_BUF_PLANE0_FD_EXT), Some(31));
+        assert_eq!(kv_lookup(&attrs[..len], EGL_DMA_BUF_PLANE0_OFFSET_EXT), Some(0));
+        assert_eq!(kv_lookup(&attrs[..len], EGL_DMA_BUF_PLANE0_PITCH_EXT), Some(1600));
+        assert_eq!(kv_lookup(&attrs[..len], EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT), None);
+        assert_eq!(kv_lookup(&attrs[..len], EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT), None);
+        // Single-plane packed RGB565 must NOT emit Plane 1/2 or any EGL_YUV_* hint.
+        assert_eq!(kv_lookup(&attrs[..len], EGL_DMA_BUF_PLANE1_FD_EXT), None);
+        assert_eq!(kv_lookup(&attrs[..len], EGL_DMA_BUF_PLANE2_FD_EXT), None);
+        assert_eq!(kv_lookup(&attrs[..len], EGL_YUV_COLOR_SPACE_HINT_EXT), None);
+        assert_eq!(kv_lookup(&attrs[..len], EGL_SAMPLE_RANGE_HINT_EXT), None);
+        assert_eq!(
+            kv_lookup(&attrs[..len], EGL_YUV_CHROMA_HORIZONTAL_SITING_HINT_EXT),
+            None
+        );
+        assert_eq!(
+            kv_lookup(&attrs[..len], EGL_YUV_CHROMA_VERTICAL_SITING_HINT_EXT),
+            None
+        );
+
+        // With explicit DRM_FORMAT_MOD_LINEAR (0) modifier (verified on GC2000 Etnaviv silicon)
+        let (mod_attrs, mod_len) =
+            build_dmabuf_egl_attribs_with_modifier(&frame, None, Some(0)).expect("RG16 linear mod");
+        assert_eq!(mod_len, 17);
+        assert_eq!(mod_attrs[mod_len - 1], EGL_NONE);
+        assert_eq!(
+            kv_lookup(&mod_attrs[..mod_len], EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT),
+            Some(0)
+        );
+        assert_eq!(
+            kv_lookup(&mod_attrs[..mod_len], EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT),
+            Some(0)
+        );
+        assert_eq!(kv_lookup(&mod_attrs[..mod_len], EGL_DMA_BUF_PLANE1_FD_EXT), None);
+        assert_eq!(kv_lookup(&mod_attrs[..mod_len], EGL_YUV_COLOR_SPACE_HINT_EXT), None);
+    }
+
+    #[test]
+    fn dmabuf_egl_attribs_rg16_rejects_too_narrow_stride() {
+        let frame = ExternalVideoFrame {
+            dmabuf_fd: 31,
+            width: 800,
+            height: 480,
+            fourcc: DRM_FORMAT_RGB565,
+            y_stride: 1599,
+            uv_offset: 0,
+            uv_stride: 0,
+        };
+        assert!(build_dmabuf_egl_attribs(&frame, None).is_err());
+        assert!(build_dmabuf_egl_attribs(&ExternalVideoFrame { dmabuf_fd: -1, ..frame }, None).is_err());
     }
 
     #[test]

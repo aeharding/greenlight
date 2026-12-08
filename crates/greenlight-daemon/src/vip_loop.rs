@@ -402,6 +402,7 @@ pub(crate) struct ExternalAmpVolumeEvent {
 pub(crate) struct VipThreadArgs {
     pub telemetry: Arc<vip::linux::VipLiveTelemetry>,
     pub dual_rev: Arc<DualSourceReverse>,
+    pub camera_detected: Arc<AtomicBool>,
     pub carplay_flag: Arc<AtomicBool>,
     pub carplay_audio_demand: Arc<AtomicU8>,
     pub display_sleeping: Arc<AtomicBool>,
@@ -544,32 +545,169 @@ impl WdiTracker {
     }
 }
 
-/// Synchronize VIP `MSG_CAM_PWR_EN` (`0x004b`) with effective Reverse state (OR of hardware
-/// `GPIO43` `DI_VIP_SHIFTR`, VIP bus `0x00c0[3]`/`0x0118[1]`, and bench Reverse override).
+/// Stock Mazda 74.00.324A `vctrl_campwr.c` `ForcePwrOn` boot detection window (30 s).
+pub(crate) const CAM_PWR_BOOT_DETECT_WINDOW_MS: u64 = 30_000;
+/// Post-Reverse keep-warm cooldown (30 s) covering parallel parking & 3-point turns.
+pub(crate) const CAM_PWR_POST_REVERSE_COOLDOWN_MS: u64 = 30_000;
+/// Low-speed pre-warm threshold (`< 15.0 km/h`) — powers camera BEFORE shifter enters Reverse.
+pub(crate) const CAM_PWR_LOW_SPEED_ON_KPH_X10: u16 = 150;
+/// Highway shutoff threshold (`>= 20.0 km/h` continuously for 10 s) — zero highway thermal wear.
+pub(crate) const CAM_PWR_HIGH_SPEED_OFF_KPH_X10: u16 = 200;
+/// Continuous `>= 20.0 km/h` hold duration required before dropping `0x004b` (`10 s`).
+pub(crate) const CAM_PWR_HIGH_SPEED_HOLD_MS: u64 = 10_000;
+
+/// Instantaneous inputs to [`CameraPowerPolicy`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CameraPowerInputs {
+    pub now_ms: u64,
+    pub reverse_active: bool,
+    pub powerdown_or_sleep: bool,
+    pub camera_detected_now: bool,
+    pub speed_kph_x10: Option<u16>,
+}
+
+/// OEM-beating `0x004b` (`DO_CAM_PWR_EN`) smart keep-warm state machine modeled directly on
+/// Stock 74.00.324A `svcjcivideoctrl.so` (`vctrl_campwr.c`) + highway thermal protection:
 ///
-/// Mirrors `rev_now` into `VipLinkState::set_hw_reverse_engaged` so cold-boot `MSG_SYS_HELLO`
-/// (`0x0002`) never emits `MSG_CAM_PWR_EN='0'` while Reverse is active. Returns `Some(enabled)`
-/// whenever a new `0x004b` frame was enqueued.
-fn sync_camera_power_for_reverse(
+/// 1. Powerdown / ACC-OFF / Sleep: ALWAYS `'0'` immediately (`0.002 A` quiescent draw preserved).
+/// 2. Reverse active (`GPIO43` or VIP `0x00c0`/`0x0118`): ALWAYS `'1'` immediately.
+/// 3. Boot 30 s detection window (starts on first ACC-ON tick): `'1'` (matching Stock `GpioChip.ko`);
+///    at `>= 30 s` if `!camera_detected` (no camera / bench CMU), drops `'0'` cleanly.
+/// 4. Once `camera_detected == true` (real car with OEM camera):
+///    - Keeps `'1'` whenever `speed < 15.0 km/h` OR within `30 s` of exiting Reverse.
+///    - Drops `'0'` once `!Reverse` AND `speed >= 20.0 km/h` continuously for `>= 10 s`.
+///    - `15.0..20.0 km/h` hysteresis band prevents stop-and-go chatter.
+#[derive(Debug, Default)]
+pub(crate) struct CameraPowerPolicy {
+    detect_window_start_ms: Option<u64>,
+    camera_detected: bool,
+    reverse_active: bool,
+    last_reverse_exit_ms: Option<u64>,
+    high_speed_since_ms: Option<u64>,
+    powered_on: bool,
+}
+
+impl CameraPowerPolicy {
+    pub const fn new() -> Self {
+        Self {
+            detect_window_start_ms: None,
+            camera_detected: false,
+            reverse_active: false,
+            last_reverse_exit_ms: None,
+            high_speed_since_ms: None,
+            powered_on: false,
+        }
+    }
+
+    pub fn evaluate(&mut self, inp: CameraPowerInputs) -> (bool, &'static str) {
+        if self.reverse_active && !inp.reverse_active {
+            self.last_reverse_exit_ms = Some(inp.now_ms);
+        }
+        self.reverse_active = inp.reverse_active;
+        if inp.camera_detected_now {
+            self.camera_detected = true;
+        }
+
+        // 1. Powerdown / ACC-OFF / Sleep: ALWAYS '0' immediately (0.002A quiescent draw untouched).
+        if inp.powerdown_or_sleep {
+            self.high_speed_since_ms = None;
+            self.powered_on = false;
+            return (false, "acc_off_or_sleep");
+        }
+
+        let win_start = *self.detect_window_start_ms.get_or_insert(inp.now_ms);
+
+        // 2. Reverse active (GPIO43 or VIP 0x0118/0x00c0): ALWAYS '1' immediately.
+        if inp.reverse_active {
+            self.high_speed_since_ms = None;
+            self.powered_on = true;
+            return (true, "reverse");
+        }
+
+        // 3. Boot 30 s detection window (matching Stock GpioChip.ko ForcePwrOn=30s).
+        if inp.now_ms.saturating_sub(win_start) < CAM_PWR_BOOT_DETECT_WINDOW_MS {
+            self.high_speed_since_ms = None;
+            self.powered_on = true;
+            return (true, "boot_detect_window");
+        }
+
+        // 3b. No OEM camera detected after 30 s (bench CMU / non-camera trim): shut off cleanly.
+        if !self.camera_detected {
+            self.high_speed_since_ms = None;
+            self.powered_on = false;
+            return (false, "no_camera_detected");
+        }
+
+        // 4a. Real OEM camera: post-Reverse 30 s cooldown (parallel parking / 3-point turns).
+        if let Some(exit_ms) = self.last_reverse_exit_ms
+            && inp.now_ms.saturating_sub(exit_ms) < CAM_PWR_POST_REVERSE_COOLDOWN_MS
+        {
+            self.high_speed_since_ms = None;
+            self.powered_on = true;
+            return (true, "post_reverse_cooldown");
+        }
+
+        // 4b. Speed-gated keep-warm with 15..20 km/h hysteresis + 10 s continuous highway hold.
+        let spd = inp.speed_kph_x10.unwrap_or(0);
+        if spd < CAM_PWR_LOW_SPEED_ON_KPH_X10 {
+            self.high_speed_since_ms = None;
+            self.powered_on = true;
+            return (true, "low_speed_prewarm");
+        }
+        if spd >= CAM_PWR_HIGH_SPEED_OFF_KPH_X10 {
+            let since = *self.high_speed_since_ms.get_or_insert(inp.now_ms);
+            if inp.now_ms.saturating_sub(since) >= CAM_PWR_HIGH_SPEED_HOLD_MS {
+                self.powered_on = false;
+                return (false, "highway_shutoff");
+            }
+            return (
+                self.powered_on,
+                if self.powered_on {
+                    "highway_hold_wait"
+                } else {
+                    "highway_shutoff"
+                },
+            );
+        }
+
+        // Hysteresis deadband [15.0, 20.0) km/h: reset highway timer & preserve current state.
+        self.high_speed_since_ms = None;
+        (
+            self.powered_on,
+            if self.powered_on {
+                "hysteresis_hold_on"
+            } else {
+                "hysteresis_hold_off"
+            },
+        )
+    }
+}
+
+/// Synchronize VIP `MSG_CAM_PWR_EN` (`0x004b`) with [`CameraPowerPolicy`].
+///
+/// Mirrors both `reverse_active` and desired `0x004b` state into `VipLinkState` so cold-boot
+/// `MSG_SYS_HELLO` (`0x0002`) never power-glitches the OEM camera ISP to `'0'` while the boot
+/// detection window or Reverse wants `'1'`. Returns `Some((enabled, reason))` whenever a new
+/// `0x004b` SPI frame was enqueued.
+fn sync_camera_power_policy(
     state: &mut vip::VipLinkState,
-    rev_now: bool,
+    policy: &mut CameraPowerPolicy,
+    inputs: CameraPowerInputs,
     last_cam_pwr_en: &mut Option<bool>,
-) -> Option<bool> {
-    state.set_hw_reverse_engaged(rev_now);
+) -> Option<(bool, &'static str)> {
+    state.set_hw_reverse_engaged(inputs.reverse_active);
+    let (desired, reason) = policy.evaluate(inputs);
+    state.set_desired_cam_pwr_en(Some(desired));
     match *last_cam_pwr_en {
         None => {
-            *last_cam_pwr_en = Some(rev_now);
-            if rev_now {
-                state.enqueue(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, true));
-                Some(true)
-            } else {
-                None
-            }
+            *last_cam_pwr_en = Some(desired);
+            state.enqueue(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, desired));
+            Some((desired, reason))
         }
-        Some(prev) if prev != rev_now => {
-            *last_cam_pwr_en = Some(rev_now);
-            state.enqueue(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, rev_now));
-            Some(rev_now)
+        Some(prev) if prev != desired => {
+            *last_cam_pwr_en = Some(desired);
+            state.enqueue(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, desired));
+            Some((desired, reason))
         }
         Some(_) => None,
     }
@@ -1411,6 +1549,9 @@ fn execute_vip_powerdown_sleep(
         io.state.acc_off_seen,
         q_wait_t0.elapsed().as_millis()
     );
+    io.state.set_desired_cam_pwr_en(Some(false));
+    io.state
+        .enqueue(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, false));
     io.state.enqueue_powerdown();
     let drain_start = Instant::now();
     while drain_start.elapsed() < Duration::from_secs(2) && io.state.tx_queue_len() > 0 {
@@ -1525,6 +1666,7 @@ fn run_daemon_vip_loop(
         }
     }
     state.enqueue_startup_handshake();
+    let mut cam_pwr_policy = CameraPowerPolicy::new();
     let mut last_cam_pwr_en: Option<bool> = None;
     let init_rev_now = state.is_bus_reverse_engaged() || args.dual_rev.is_effective_reverse();
     if let Ok(mut lc) = args.lifecycle.lock() {
@@ -1554,9 +1696,22 @@ fn run_daemon_vip_loop(
         state.is_bus_reverse_engaged() || args.dual_rev.is_hardware_reverse(),
         last_gpio_edges,
     );
-    if let Some(en) = sync_camera_power_for_reverse(&mut state, init_rev_now, &mut last_cam_pwr_en)
-    {
-        gl_log!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued at startup)");
+    let init_cam_powerdown =
+        state.acc_off_seen || state.safe_shutdown_seen || !args.prewake_init_acc_on;
+    let init_cam_spd = state.wheel_speed_kph_x10();
+    if let Some((en, reason)) = sync_camera_power_policy(
+        &mut state,
+        &mut cam_pwr_policy,
+        CameraPowerInputs {
+            now_ms: 0,
+            reverse_active: init_rev_now,
+            powerdown_or_sleep: init_cam_powerdown,
+            camera_detected_now: args.camera_detected.load(Ordering::Acquire),
+            speed_kph_x10: init_cam_spd,
+        },
+        &mut last_cam_pwr_en,
+    ) {
+        gl_log!("VIP_CAM_PWR_EN: enabled={en} reason={reason} (0x004b queued at startup)");
     }
 
     let mut last_postdrive_rev =
@@ -1696,10 +1851,30 @@ fn run_daemon_vip_loop(
                 gl_warn!("VIP_REVERSE_MARKER_WARN: {e}");
             }
         }
-        if let Some(en) =
-            sync_camera_power_for_reverse(&mut state, loop_rev_now, &mut last_cam_pwr_en)
-        {
-            gl_log!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued)");
+        let cam_loop_now_ms = started.elapsed().as_millis() as u64;
+        let cam_loop_powerdown = state.acc_off_seen
+            || state.safe_shutdown_seen
+            || (args.prewake_cfg.enabled && !power_arbiter.ever_saw_acc_on())
+            || postdrive_rt
+                .as_ref()
+                .is_some_and(PostDriveRuntime::is_acc_off_active);
+        let cam_detected_now = args.camera_detected.load(Ordering::Acquire);
+        let cam_spd_x10 = state.wheel_speed_kph_x10();
+        if let Some((en, reason)) = sync_camera_power_policy(
+            &mut state,
+            &mut cam_pwr_policy,
+            CameraPowerInputs {
+                now_ms: cam_loop_now_ms,
+                reverse_active: loop_rev_now,
+                powerdown_or_sleep: cam_loop_powerdown,
+                camera_detected_now: cam_detected_now,
+                speed_kph_x10: cam_spd_x10,
+            },
+            &mut last_cam_pwr_en,
+        ) {
+            gl_log!(
+                "VIP_CAM_PWR_EN: enabled={en} reason={reason} det={cam_detected_now} spd_x10={cam_spd_x10:?} (0x004b queued)"
+            );
         }
         drain_persist_quiesce_reports(&args.persist_rt);
         if let Some(ref mut pd) = postdrive_rt
@@ -1929,10 +2104,27 @@ fn run_daemon_vip_loop(
                                 gl_warn!("VIP_REVERSE_MARKER_WARN: {e}");
                             }
                         }
-                        if let Some(en) =
-                            sync_camera_power_for_reverse(&mut state, rev_edge, &mut last_cam_pwr_en)
-                        {
-                            gl_log!("VIP_CAM_PWR_EN: enabled={en} (0x004b queued on vip edge)");
+                        let cam_edge_now_ms = started.elapsed().as_millis() as u64;
+                        let cam_edge_powerdown = state.acc_off_seen
+                            || state.safe_shutdown_seen
+                            || (args.prewake_cfg.enabled && !power_arbiter.ever_saw_acc_on())
+                            || postdrive_acc_off_active;
+                        let cam_edge_spd = state.wheel_speed_kph_x10();
+                        if let Some((en, reason)) = sync_camera_power_policy(
+                            &mut state,
+                            &mut cam_pwr_policy,
+                            CameraPowerInputs {
+                                now_ms: cam_edge_now_ms,
+                                reverse_active: rev_edge,
+                                powerdown_or_sleep: cam_edge_powerdown,
+                                camera_detected_now: args.camera_detected.load(Ordering::Acquire),
+                                speed_kph_x10: cam_edge_spd,
+                            },
+                            &mut last_cam_pwr_en,
+                        ) {
+                            gl_log!(
+                                "VIP_CAM_PWR_EN: enabled={en} reason={reason} (0x004b queued on vip edge)"
+                            );
                         }
                     }
                     CarEvent::Power(PowerEvent::AccChanged { on }) => {
@@ -2833,67 +3025,50 @@ mod tests {
     }
 
     #[test]
-    fn sync_camera_power_for_reverse_gates_cold_and_live_edges_and_protects_sys_hello() {
-        // 1. Normal Park cold boot: no extra startup frame, live Reverse toggles 0x004b '1' / '0'.
+    fn camera_power_policy_matches_stock_30s_detect_bench_shutoff_and_sys_hello() {
+        // 1. Cold boot ACC-ON: immediate 0x004b='1' (matching Stock GpioChip.ko) AND MSG_SYS_HELLO
+        //    preserves '1' with ZERO power glitch!
         let mut st = vip::VipLinkState::new();
+        let mut pol = CameraPowerPolicy::new();
         let mut last = None;
-        assert_eq!(sync_camera_power_for_reverse(&mut st, false, &mut last), None);
-        assert_eq!(st.tx_queue_len(), 0);
-
-        assert_eq!(sync_camera_power_for_reverse(&mut st, true, &mut last), Some(true));
-        let (tx_on, sd_on) = st.next_tx_frame();
-        assert!(sd_on);
         assert_eq!(
-            vip::decode_rx(&tx_on),
-            vip::RxFrame::Data(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, true))
+            sync_camera_power_policy(
+                &mut st,
+                &mut pol,
+                CameraPowerInputs {
+                    now_ms: 0,
+                    reverse_active: false,
+                    powerdown_or_sleep: false,
+                    camera_detected_now: false,
+                    speed_kph_x10: None,
+                },
+                &mut last,
+            ),
+            Some((true, "boot_detect_window"))
         );
-        let _ = st.on_rx_frame(&vip::FRAME_IDLE, sd_on);
-        let (_, sd_ack) = st.next_tx_frame();
-        let _ = st.on_rx_frame(&vip::FRAME_ACK, sd_ack);
-
-        // Duplicate Reverse=true does not spam VIP TX queue.
-        assert_eq!(sync_camera_power_for_reverse(&mut st, true, &mut last), None);
-        assert_eq!(st.tx_queue_len(), 0);
-
-        // Disengaging Reverse queues 0x004b '0'.
-        assert_eq!(sync_camera_power_for_reverse(&mut st, false, &mut last), Some(false));
-        let (tx_off, _) = st.next_tx_frame();
-        assert_eq!(
-            vip::decode_rx(&tx_off),
-            vip::RxFrame::Data(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, false))
-        );
-
-        // 2. Cold boot IN Reverse (GPIO43=1 before 0x00c0): queues '1' immediately AND keeps '1'
-        //    even if MSG_SYS_HELLO (0x0002) arrives before VIP sends 0x00c0!
-        let mut rev_st = vip::VipLinkState::new();
-        let mut rev_last = None;
-        assert_eq!(
-            sync_camera_power_for_reverse(&mut rev_st, true, &mut rev_last),
-            Some(true)
-        );
-        let (tx0, sd0) = rev_st.next_tx_frame();
+        let (tx0, sd0) = st.next_tx_frame();
         assert_eq!(
             vip::decode_rx(&tx0),
             vip::RxFrame::Data(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, true))
         );
-        let _ = rev_st.on_rx_frame(&vip::FRAME_IDLE, sd0);
-        let (_, sd_a) = rev_st.next_tx_frame();
-        let _ = rev_st.on_rx_frame(&vip::FRAME_ACK, sd_a);
+        let _ = st.on_rx_frame(&vip::FRAME_IDLE, sd0);
+        let (_, sd_a) = st.next_tx_frame();
+        let _ = st.on_rx_frame(&vip::FRAME_ACK, sd_a);
 
+        // MSG_SYS_HELLO arriving during boot window MUST keep MSG_CAM_PWR_EN='1'!
         let hello = vip::VipMessage::empty(vip::MSG_SYS_HELLO).encode();
-        let _ = rev_st.on_rx_frame(&hello, false);
-        let (_, ack_sd) = rev_st.next_tx_frame();
-        let _ = rev_st.on_rx_frame(&vip::FRAME_IDLE, ack_sd);
-
+        let _ = st.on_rx_frame(&hello, false);
+        let (_, ack_sd) = st.next_tx_frame();
+        let _ = st.on_rx_frame(&vip::FRAME_IDLE, ack_sd);
         let mut replies = Vec::new();
         for _ in 0..3 {
-            let (tx, sd) = rev_st.next_tx_frame();
+            let (tx, sd) = st.next_tx_frame();
             if let vip::RxFrame::Data(m) = vip::decode_rx(&tx) {
                 replies.push((m.msg_id, m.payload));
             }
-            let _ = rev_st.on_rx_frame(&vip::FRAME_IDLE, sd);
-            let (_, sd2) = rev_st.next_tx_frame();
-            let _ = rev_st.on_rx_frame(&vip::FRAME_ACK, sd2);
+            let _ = st.on_rx_frame(&vip::FRAME_IDLE, sd);
+            let (_, sd2) = st.next_tx_frame();
+            let _ = st.on_rx_frame(&vip::FRAME_ACK, sd2);
         }
         assert_eq!(
             replies,
@@ -2902,6 +3077,286 @@ mod tests {
                 (vip::MSG_MIC_PWR_EN, vec![b'1']),
                 (vip::MSG_CAM_PWR_EN, vec![b'1']),
             ]
+        );
+
+        // 2. Bench CMU / no OEM camera: stays ON through 29,999 ms, drops cleanly to '0' at 30,000 ms!
+        assert_eq!(
+            sync_camera_power_policy(
+                &mut st,
+                &mut pol,
+                CameraPowerInputs {
+                    now_ms: 29_999,
+                    ..Default::default()
+                },
+                &mut last,
+            ),
+            None
+        );
+        assert_eq!(
+            sync_camera_power_policy(
+                &mut st,
+                &mut pol,
+                CameraPowerInputs {
+                    now_ms: 30_000,
+                    ..Default::default()
+                },
+                &mut last,
+            ),
+            Some((false, "no_camera_detected"))
+        );
+        let (tx_off, _) = st.next_tx_frame();
+        assert_eq!(
+            vip::decode_rx(&tx_off),
+            vip::RxFrame::Data(vip::VipMessage::ascii_bool(vip::MSG_CAM_PWR_EN, false))
+        );
+
+        // Reverse on bench STILL forces 0x004b='1' immediately, then returns '0' on exit!
+        assert_eq!(
+            sync_camera_power_policy(
+                &mut st,
+                &mut pol,
+                CameraPowerInputs {
+                    now_ms: 35_000,
+                    reverse_active: true,
+                    ..Default::default()
+                },
+                &mut last,
+            ),
+            Some((true, "reverse"))
+        );
+        assert_eq!(
+            sync_camera_power_policy(
+                &mut st,
+                &mut pol,
+                CameraPowerInputs {
+                    now_ms: 40_000,
+                    reverse_active: false,
+                    ..Default::default()
+                },
+                &mut last,
+            ),
+            Some((false, "no_camera_detected"))
+        );
+    }
+
+    #[test]
+    fn camera_power_policy_oem_speed_hysteresis_post_reverse_cooldown_and_acc_off() {
+        let mut pol = CameraPowerPolicy::new();
+
+        // Boot -> OEM camera detected at t=1.1s -> stays ON after 30s window while stationary/slow
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 0,
+                ..Default::default()
+            }),
+            (true, "boot_detect_window")
+        );
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 1_100,
+                camera_detected_now: true,
+                speed_kph_x10: Some(0),
+                ..Default::default()
+            }),
+            (true, "boot_detect_window")
+        );
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 31_000,
+                speed_kph_x10: Some(149), // 14.9 km/h < 15.0
+                ..Default::default()
+            }),
+            (true, "low_speed_prewarm")
+        );
+
+        // Accelerate to 20.0 km/h (200): stays ON for 9,999 ms
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 40_000,
+                speed_kph_x10: Some(200),
+                ..Default::default()
+            }),
+            (true, "highway_hold_wait")
+        );
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 49_999,
+                speed_kph_x10: Some(250),
+                ..Default::default()
+            }),
+            (true, "highway_hold_wait")
+        );
+
+        // Brief dip into 15..20 km/h hysteresis band (18.5 km/h) resets the 10s hold timer!
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 50_000,
+                speed_kph_x10: Some(185),
+                ..Default::default()
+            }),
+            (true, "hysteresis_hold_on")
+        );
+
+        // Back >= 20.0 km/h at t=51,000 -> requires full 10s (until 61,000) to drop OFF!
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 51_000,
+                speed_kph_x10: Some(220),
+                ..Default::default()
+            }),
+            (true, "highway_hold_wait")
+        );
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 60_999,
+                speed_kph_x10: Some(650),
+                ..Default::default()
+            }),
+            (true, "highway_hold_wait")
+        );
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 61_000,
+                speed_kph_x10: Some(650),
+                ..Default::default()
+            }),
+            (false, "highway_shutoff")
+        );
+
+        // Decelerating into 15..20 km/h deadband (16.0 km/h) keeps OFF (no stop-and-go chatter!)
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 80_000,
+                speed_kph_x10: Some(160),
+                ..Default::default()
+            }),
+            (false, "hysteresis_hold_off")
+        );
+        // Dropping below 15.0 km/h (14.9 km/h) immediately pre-warms camera ON!
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 81_000,
+                speed_kph_x10: Some(149),
+                ..Default::default()
+            }),
+            (true, "low_speed_prewarm")
+        );
+
+        // Highway shutoff -> sudden Reverse override -> immediate ON!
+        let _ = pol.evaluate(CameraPowerInputs {
+            now_ms: 100_000,
+            speed_kph_x10: Some(300),
+            ..Default::default()
+        });
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 110_000,
+                speed_kph_x10: Some(300),
+                ..Default::default()
+            }),
+            (false, "highway_shutoff")
+        );
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 111_000,
+                reverse_active: true,
+                speed_kph_x10: Some(0),
+                ..Default::default()
+            }),
+            (true, "reverse")
+        );
+
+        // Exiting Reverse at 120,000 holds ON for full 30s cooldown (even at 22 km/h!), then
+        // begins 10s highway hold after 150,000.
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 120_000,
+                reverse_active: false,
+                speed_kph_x10: Some(220),
+                ..Default::default()
+            }),
+            (true, "post_reverse_cooldown")
+        );
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 149_999,
+                reverse_active: false,
+                speed_kph_x10: Some(220),
+                ..Default::default()
+            }),
+            (true, "post_reverse_cooldown")
+        );
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 150_000,
+                reverse_active: false,
+                speed_kph_x10: Some(220),
+                ..Default::default()
+            }),
+            (true, "highway_hold_wait")
+        );
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 160_000,
+                reverse_active: false,
+                speed_kph_x10: Some(220),
+                ..Default::default()
+            }),
+            (false, "highway_shutoff")
+        );
+
+        // ACC-OFF / Sleep: IMMEDIATELY '0' even when stationary / pre-warming!
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 170_000,
+                speed_kph_x10: Some(0),
+                ..Default::default()
+            }),
+            (true, "low_speed_prewarm")
+        );
+        assert_eq!(
+            pol.evaluate(CameraPowerInputs {
+                now_ms: 171_000,
+                powerdown_or_sleep: true,
+                speed_kph_x10: Some(0),
+                ..Default::default()
+            }),
+            (false, "acc_off_or_sleep")
+        );
+
+        // Pre-Wake (boots ACC-OFF -> ACC-ON at 40s): gets full 30s detection window at 40s..70s!
+        let mut pw_pol = CameraPowerPolicy::new();
+        assert_eq!(
+            pw_pol.evaluate(CameraPowerInputs {
+                now_ms: 0,
+                powerdown_or_sleep: true,
+                ..Default::default()
+            }),
+            (false, "acc_off_or_sleep")
+        );
+        assert_eq!(
+            pw_pol.evaluate(CameraPowerInputs {
+                now_ms: 40_000,
+                powerdown_or_sleep: false,
+                ..Default::default()
+            }),
+            (true, "boot_detect_window")
+        );
+        assert_eq!(
+            pw_pol.evaluate(CameraPowerInputs {
+                now_ms: 69_999,
+                powerdown_or_sleep: false,
+                ..Default::default()
+            }),
+            (true, "boot_detect_window")
+        );
+        assert_eq!(
+            pw_pol.evaluate(CameraPowerInputs {
+                now_ms: 70_000,
+                powerdown_or_sleep: false,
+                ..Default::default()
+            }),
+            (false, "no_camera_detected")
         );
     }
 

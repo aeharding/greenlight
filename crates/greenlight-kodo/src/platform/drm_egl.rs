@@ -22,9 +22,9 @@
 //!   `crates/greenlight-daemon/src/display.rs`.
 
 use crate::platform::{
-    build_dmabuf_egl_attribs, compute_swap_telemetry, ExternalVideoFrame, GlSurface,
-    PageFlipTracker, SwapTelemetry, DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12, DRM_FORMAT_XRGB8888,
-    DRM_FORMAT_YUV420, EGL_LINUX_DMA_BUF_EXT, EGL_NONE,
+    build_dmabuf_egl_attribs_with_modifier, compute_swap_telemetry, ExternalVideoFrame, GlSurface,
+    PageFlipTracker, SwapTelemetry, DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12, DRM_FORMAT_RGB565,
+    DRM_FORMAT_XRGB8888, DRM_FORMAT_YUV420, EGL_LINUX_DMA_BUF_EXT, EGL_NONE,
 };
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr};
 use std::ffi::CString;
@@ -72,6 +72,7 @@ const EGL_EXTENSIONS: i32 = 0x3055;
 const GL_VENDOR: u32 = 0x1F00;
 const GL_RENDERER: u32 = 0x1F01;
 const GL_VERSION: u32 = 0x1F02;
+const GL_TEXTURE_2D: u32 = 0x0DE1;
 const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
 const GL_TEXTURE0: u32 = 0x84C0;
 const GL_ACTIVE_TEXTURE: u32 = 0x84E0;
@@ -1711,7 +1712,8 @@ impl Drop for DrmEglSurface {
 }
 
 // ---------------------------------------------------------------------------
-// EglDmabufImporter: Zero-Copy CODA960 NV12 / YU12 -> GL_TEXTURE_EXTERNAL_OES
+// EglDmabufImporter: Zero-Copy CODA960 NV12 / YU12 (GL_TEXTURE_EXTERNAL_OES)
+// and IPU2 IC RGB565 'RG16' (GL_TEXTURE_2D)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1733,6 +1735,7 @@ pub struct EglDmabufImporter {
     create_image_khr: EglCreateImageKhrFn,
     destroy_image_khr: EglDestroyImageKhrFn,
     egl_image_target_tex2d: GlEglImageTargetTexture2DOesFn,
+    has_dmabuf_modifiers: bool,
     cache: Vec<(DmabufCacheKey, EglImageKhr)>,
 }
 
@@ -1754,6 +1757,9 @@ impl EglDmabufImporter {
             if !exts.split_whitespace().any(|e| e == "EGL_EXT_image_dma_buf_import") {
                 return Err("EGL_EXT_image_dma_buf_import extension not supported".to_string());
             }
+            let has_dmabuf_modifiers = exts
+                .split_whitespace()
+                .any(|e| e == "EGL_EXT_image_dma_buf_import_modifiers");
 
             let resolve = |name: &str| -> Result<*const c_void, String> {
                 let cname = CString::new(name).map_err(|_| format!("invalid proc name: {name}"))?;
@@ -1777,15 +1783,17 @@ impl EglDmabufImporter {
                 create_image_khr,
                 destroy_image_khr,
                 egl_image_target_tex2d,
+                has_dmabuf_modifiers,
                 cache: Vec::with_capacity(MAX_CACHED_IMAGES),
             })
         }
     }
 
-    /// Bind a CODA960 `NV12` or `YU12` DMABUF frame to `texture_id` on `GL_TEXTURE_EXTERNAL_OES`
-    /// with zero CPU copies and BT.709 limited-range color hints.
+    /// Bind a DMABUF frame to `texture_id` with zero CPU copies:
+    /// - `NV12` / `YU12` (CODA960 CarPlay): `GL_TEXTURE_EXTERNAL_OES` with BT.709 narrow-range hints.
+    /// - `RG16` (`DRM_FORMAT_RGB565`, IPU2 IC Reverse Camera): `GL_TEXTURE_2D` with `DRM_FORMAT_MOD_LINEAR`.
     ///
-    /// Imported `EGLImageKHR` handles are cached across frames for the lifetime of the CODA960
+    /// Imported `EGLImageKHR` handles are cached across frames for the lifetime of the
     /// capture buffer ring; callers MUST call [`Self::clear`] when a video session stops or
     /// re-registers DMABUF file descriptors so recycled fd numbers are never aliased.
     pub fn bind_frame(
@@ -1823,8 +1831,14 @@ impl EglDmabufImporter {
         } else {
             // Evict any stale EGLImage previously cached for a recycled fd with different geometry/fourcc.
             self.evict_fd(frame.dmabuf_fd);
-            let (attribs, _len) = build_dmabuf_egl_attribs(frame, explicit_v_offset)?;
-            let img = unsafe {
+            let plane0_mod = if frame.fourcc == DRM_FORMAT_RGB565 && self.has_dmabuf_modifiers {
+                Some(0u64) // DRM_FORMAT_MOD_LINEAR — proven OK on Vivante GC2000 Etnaviv
+            } else {
+                None
+            };
+            let (attribs, _len) =
+                build_dmabuf_egl_attribs_with_modifier(frame, explicit_v_offset, plane0_mod)?;
+            let mut img = unsafe {
                 (self.create_image_khr)(
                     self.display.egl_display,
                     EGL_NO_CONTEXT,
@@ -1833,6 +1847,20 @@ impl EglDmabufImporter {
                     attribs.as_ptr(),
                 )
             };
+            // Defensive fallback: if driver advertised modifiers ext but rejected explicit mod=0, retry without modifier attribs.
+            if img == EGL_NO_IMAGE_KHR && plane0_mod.is_some() {
+                let (fallback_attribs, _) =
+                    build_dmabuf_egl_attribs_with_modifier(frame, explicit_v_offset, None)?;
+                img = unsafe {
+                    (self.create_image_khr)(
+                        self.display.egl_display,
+                        EGL_NO_CONTEXT,
+                        EGL_LINUX_DMA_BUF_EXT,
+                        ptr::null_mut(),
+                        fallback_attribs.as_ptr(),
+                    )
+                };
+            }
             if img == EGL_NO_IMAGE_KHR {
                 return Err(format!(
                     "eglCreateImageKHR(DMA_BUF fd={} {}x{} fourcc=0x{:08x}) failed (eglError=0x{:x})",
@@ -1853,28 +1881,27 @@ impl EglDmabufImporter {
             img
         };
 
+        // Packed RGB565 ('RG16') binds to GL_TEXTURE_2D (zero samplerExternalOES needed; proven on GC2000).
+        // Multi-planar NV12 / YU12 bind to GL_TEXTURE_EXTERNAL_OES.
+        let gl_target = if frame.fourcc == DRM_FORMAT_RGB565 {
+            GL_TEXTURE_2D
+        } else {
+            GL_TEXTURE_EXTERNAL_OES
+        };
+
         let gles2 = &self.display.libs.gles2;
         unsafe {
             // Save and restore GL_ACTIVE_TEXTURE so binding does not silently clobber caller units.
             let mut prev_unit: i32 = GL_TEXTURE0 as i32;
             (gles2.get_integerv)(GL_ACTIVE_TEXTURE, &mut prev_unit);
             (gles2.active_texture)(GL_TEXTURE0);
-            (gles2.bind_texture)(GL_TEXTURE_EXTERNAL_OES, texture_id);
-            // OES_EGL_image_external requires LINEAR/NEAREST min/mag + CLAMP_TO_EDGE wrap.
-            (gles2.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            (gles2.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            (gles2.tex_parameteri)(
-                GL_TEXTURE_EXTERNAL_OES,
-                GL_TEXTURE_WRAP_S,
-                GL_CLAMP_TO_EDGE,
-            );
-            (gles2.tex_parameteri)(
-                GL_TEXTURE_EXTERNAL_OES,
-                GL_TEXTURE_WRAP_T,
-                GL_CLAMP_TO_EDGE,
-            );
-            (self.egl_image_target_tex2d)(GL_TEXTURE_EXTERNAL_OES, image);
-            (gles2.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
+            (gles2.bind_texture)(gl_target, texture_id);
+            (gles2.tex_parameteri)(gl_target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (gles2.tex_parameteri)(gl_target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (gles2.tex_parameteri)(gl_target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (gles2.tex_parameteri)(gl_target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (self.egl_image_target_tex2d)(gl_target, image);
+            (gles2.bind_texture)(gl_target, 0);
             (gles2.active_texture)(prev_unit as u32);
         }
         Ok(())

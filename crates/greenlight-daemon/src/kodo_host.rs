@@ -19,7 +19,9 @@ use greenlight_daemon::system_lifecycle::{
 };
 use greenlight_daemon::vehicle_hal_ipc::HudGuidanceSource;
 use greenlight_hal::{TunerBand, TunerEvent};
-use greenlight_kodo::platform::{ExternalVideoFrame, DRM_FORMAT_NV12, DRM_FORMAT_YUV420};
+use greenlight_kodo::platform::{
+    ExternalVideoFrame, DRM_FORMAT_NV12, DRM_FORMAT_RGB565, DRM_FORMAT_YUV420,
+};
 use greenlight_kodo::state::{
     AudioSource, InterlockBlockReason, KodoEngine, KodoInput, LifecycleOpKind, LifecycleOpState,
     Screen, SettingCategoryId, SettingsZone, StackStr, StorageMode as KodoStorageMode,
@@ -30,22 +32,79 @@ use greenlight_kodo::state::{
 /// Fixed capacity of the zero-alloc post-VSYNC DMABUF retirement queue (CODA960 uses 8 buffers).
 pub const MAX_RETIRING_DMABUFS: usize = 16;
 
-/// Geometry descriptor for registered CODA960 `video_ipc` DMABUF capture ring.
+/// Geometry descriptor for a registered zero-copy DMABUF capture ring (`video.sock` or `camera.sock`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DmabufGeometry {
     pub width: u32,
     pub height: u32,
     pub y_stride: u32,
     pub u_offset: u32,
-    /// `0` signals `DRM_FORMAT_NV12`; non-zero signals 3-plane `DRM_FORMAT_YUV420` (`YU12`).
+    /// `0` signals `DRM_FORMAT_NV12` when `fourcc == 0`; non-zero signals 3-plane `YU12`.
     pub v_offset: u32,
     pub uv_stride: u32,
+    /// Explicit DRM fourcc (`0` = legacy inference from `v_offset`; e.g. `DRM_FORMAT_RGB565`).
+    pub fourcc: u32,
 }
 
 impl DmabufGeometry {
+    /// Resolve explicit or legacy-inferred DRM fourcc.
+    pub fn resolved_fourcc(self) -> u32 {
+        if self.fourcc != 0 {
+            self.fourcc
+        } else if self.v_offset == 0 {
+            DRM_FORMAT_NV12
+        } else {
+            DRM_FORMAT_YUV420
+        }
+    }
+
+    /// Construct a 1-plane packed `DRM_FORMAT_RGB565` (`'RG16'`) geometry (IPU2 IC rear camera).
+    #[allow(dead_code)] // Used by unit tests and camera IPC wiring
+    pub fn rgb565(width: u32, height: u32, stride: u32) -> Self {
+        Self {
+            width,
+            height,
+            y_stride: stride,
+            u_offset: 0,
+            v_offset: 0,
+            uv_stride: 0,
+            fourcc: DRM_FORMAT_RGB565,
+        }
+    }
+
+    /// Returns `true` when the EGLImage must bind to `GL_TEXTURE_EXTERNAL_OES` (`NV12`/`YU12`),
+    /// or `false` when it binds to `GL_TEXTURE_2D` (`DRM_FORMAT_RGB565`).
+    #[allow(dead_code)]
+    pub fn is_external_oes(self) -> bool {
+        self.resolved_fourcc() != DRM_FORMAT_RGB565
+    }
+
+    #[allow(dead_code)]
+    pub fn format_name(self) -> &'static str {
+        match self.resolved_fourcc() {
+            DRM_FORMAT_RGB565 => "RG16",
+            DRM_FORMAT_NV12 => "NV12",
+            DRM_FORMAT_YUV420 => "YU12",
+            _ => "UNKNOWN",
+        }
+    }
+
     pub fn to_external_frame(self, dmabuf_fd: i32) -> (ExternalVideoFrame, Option<u32>) {
-        if self.v_offset == 0 {
-            (
+        let fourcc = self.resolved_fourcc();
+        match fourcc {
+            DRM_FORMAT_RGB565 => (
+                ExternalVideoFrame {
+                    dmabuf_fd,
+                    width: self.width,
+                    height: self.height,
+                    fourcc: DRM_FORMAT_RGB565,
+                    y_stride: self.y_stride,
+                    uv_offset: 0,
+                    uv_stride: 0,
+                },
+                None,
+            ),
+            DRM_FORMAT_NV12 => (
                 ExternalVideoFrame {
                     dmabuf_fd,
                     width: self.width,
@@ -56,9 +115,8 @@ impl DmabufGeometry {
                     uv_stride: self.uv_stride,
                 },
                 None,
-            )
-        } else {
-            (
+            ),
+            DRM_FORMAT_YUV420 => (
                 ExternalVideoFrame {
                     dmabuf_fd,
                     width: self.width,
@@ -69,7 +127,19 @@ impl DmabufGeometry {
                     uv_stride: self.uv_stride,
                 },
                 Some(self.v_offset),
-            )
+            ),
+            other => (
+                ExternalVideoFrame {
+                    dmabuf_fd,
+                    width: self.width,
+                    height: self.height,
+                    fourcc: other,
+                    y_stride: self.y_stride,
+                    uv_offset: self.u_offset,
+                    uv_stride: self.uv_stride,
+                },
+                None,
+            ),
         }
     }
 }
@@ -208,6 +278,10 @@ impl DmabufVideoRing {
         self.is_live() && self.displayed_idx.is_some()
     }
 
+    pub fn has_any_tracked(&self) -> bool {
+        self.pending_idx.is_some() || self.displayed_idx.is_some() || self.retiring_len > 0
+    }
+
     pub fn registered_fds(&self) -> &[i32] {
         &self.fds
     }
@@ -259,6 +333,12 @@ impl DmabufVideoRing {
         self.geometry = None;
         let old_fds = std::mem::take(&mut self.fds);
         (old_fds, released)
+    }
+
+    /// Release all currently tracked (`pending`/`displayed`/`retiring`) buffer indices back to the
+    /// producer while keeping the registered DMABUF FDs and geometry warm across idle periods.
+    pub fn release_active_buffers(&mut self) -> Vec<u32> {
+        self.drain_all_tracked()
     }
 
     /// Enqueue a newly decoded buffer index (latest-frame-wins).
@@ -515,7 +595,7 @@ pub fn apply_vip_tuner_event(ev: &TunerEvent, engine: &mut KodoEngine) {
 #[cfg(target_os = "linux")]
 pub mod linux_gles {
     use super::*;
-    use crate::video_ipc::{RegisterBuffersMsg, VideoIpcServer};
+    use crate::video_ipc::{RegisterBuffersMsg, RegisterBuffersV2Msg, VideoIpcServer};
     use greenlight_kodo::msdf::MsdfAtlas;
     use greenlight_kodo::platform::drm_egl::{DrmEglSurface, EglDmabufImporter};
     use greenlight_kodo::platform::{GlSurface, SwapTelemetry};
@@ -535,14 +615,19 @@ pub mod linux_gles {
     ///
     /// Drop order (enforced by field order + explicit `Drop`):
     /// 1. `renderer` deletes GL programs/FBOs/VBOs/textures while EGL context is current.
-    /// 2. `dmabuf_importer` destroys cached `EGLImageKHR` handles BEFORE `dmabuf_ring` fds close.
+    /// 2. `dmabuf_importer` & `camera_dmabuf_importer` destroy cached `EGLImageKHR` handles
+    ///    BEFORE `dmabuf_ring` / `camera_dmabuf_ring` fds close.
     /// 3. `surface` restores CRTC, destroys EGL surface/context, and releases `Arc<EglDisplayOwner>`.
     pub struct KodoGlesHost {
         renderer: KodoRenderer,
         dmabuf_importer: Option<EglDmabufImporter>,
+        camera_dmabuf_importer: Option<EglDmabufImporter>,
         surface: DrmEglSurface,
         tex_carplay_ext: GLuint,
+        tex_reverse_ext: GLuint,
         dmabuf_ring: DmabufVideoRing,
+        camera_dmabuf_ring: DmabufVideoRing,
+        camera_dmabuf_consec_bind_errs: u8,
         reverse_preempted: bool,
         profile_init: bool,
         profile_frames_logged: u8,
@@ -593,8 +678,10 @@ pub mod linux_gles {
             let ren_ms = t_ren.elapsed().as_secs_f64() * 1000.0;
 
             let mut tex_carplay_ext: GLuint = 0;
+            let mut tex_reverse_ext: GLuint = 0;
             unsafe {
                 (renderer.gl().gen_textures)(1, &mut tex_carplay_ext);
+                (renderer.gl().gen_textures)(1, &mut tex_reverse_ext);
             }
 
             let t_imp = Instant::now();
@@ -604,6 +691,19 @@ pub mod linux_gles {
                     gl_warn!("GREENLIGHT_KODO_DMABUF_INIT_WARN: {e} (falling back to SHM CarPlay)");
                     None
                 }
+            };
+            // Separate importer for Reverse Camera RG16 DMABUFs so CarPlay disconnect/reconfig
+            // imp.clear() NEVER evicts live FMVSS 111 Reverse Camera EGLImages (and vice versa).
+            let camera_dmabuf_importer = if dmabuf_importer.is_some() {
+                match surface.create_dmabuf_importer() {
+                    Ok(imp) => Some(imp),
+                    Err(e) => {
+                        gl_warn!("GREENLIGHT_KODO_CAM_DMABUF_INIT_WARN: {e} (falling back to SHM Camera)");
+                        None
+                    }
+                }
+            } else {
+                None
             };
             let imp_ms = t_imp.elapsed().as_secs_f64() * 1000.0;
 
@@ -622,19 +722,24 @@ pub mod linux_gles {
                 surface.renderer_info()
             );
             gl_log!(
-                "GREENLIGHT_KODO_GLES2_READY: {} | oes_ext={} | bgra_ext={} | dmabuf_importer={}",
+                "GREENLIGHT_KODO_GLES2_READY: {} | oes_ext={} | bgra_ext={} | dmabuf_importer={} | cam_dmabuf={}",
                 surface.renderer_info(),
                 renderer.gl().has_external_oes,
                 renderer.gl().has_bgra_ext,
-                dmabuf_importer.is_some()
+                dmabuf_importer.is_some(),
+                camera_dmabuf_importer.is_some()
             );
 
             Ok(Self {
                 renderer,
                 dmabuf_importer,
+                camera_dmabuf_importer,
                 surface,
                 tex_carplay_ext,
+                tex_reverse_ext,
                 dmabuf_ring: DmabufVideoRing::default(),
+                camera_dmabuf_ring: DmabufVideoRing::default(),
+                camera_dmabuf_consec_bind_errs: 0,
                 reverse_preempted: false,
                 profile_init: profile,
                 profile_frames_logged: 0,
@@ -672,6 +777,7 @@ pub mod linux_gles {
                 u_offset: info.u_offset,
                 v_offset: info.v_offset,
                 uv_stride: info.uv_stride,
+                fourcc: 0,
             };
             let (old_fds, released) = self.dmabuf_ring.register(geom, fds);
             if let Some(ipc) = ipc {
@@ -775,6 +881,151 @@ pub mod linux_gles {
             }
         }
 
+        /// Returns `true` when the isolated Reverse Camera DMABUF EGL importer is available.
+        #[allow(dead_code)] // Wired into supervisor.rs camera IPC once Drive #8 renderer merges
+        pub fn has_camera_dmabuf_importer(&self) -> bool {
+            self.camera_dmabuf_importer.is_some()
+        }
+
+        /// Returns `true` strictly once the first IPU2 IC `RG16` camera DMABUF frame has been
+        /// bound to `GL_TEXTURE_2D` (zero black/garbage frames before first capture arrives).
+        pub fn camera_dmabuf_stream_live(&self) -> bool {
+            self.camera_dmabuf_ring.has_bound_frame() && self.camera_dmabuf_importer.is_some()
+        }
+
+        /// Register an IPU2 IC `RG16` (`DRM_FORMAT_RGB565` 800x480) zero-copy camera DMABUF pool
+        /// from `/run/greenlight/camera.sock`, completely isolated from CarPlay's DMABUF pool.
+        pub fn register_camera_dmabufs(
+            &mut self,
+            info: RegisterBuffersV2Msg,
+            fds: Vec<RawFd>,
+            cam_ipc: Option<&VideoIpcServer>,
+        ) {
+            self.renderer.set_external_reverse_texture(None);
+            if let Some(ref mut imp) = self.camera_dmabuf_importer {
+                imp.clear();
+            }
+            self.camera_dmabuf_consec_bind_errs = 0;
+            let geom = DmabufGeometry {
+                width: info.width,
+                height: info.height,
+                y_stride: info.y_stride,
+                u_offset: info.u_offset,
+                v_offset: info.v_offset,
+                uv_stride: info.uv_stride,
+                fourcc: info.fourcc,
+            };
+            let (old_fds, released) = self.camera_dmabuf_ring.register(geom, fds);
+            if let Some(ipc) = cam_ipc {
+                for idx in released {
+                    ipc.send_release(idx);
+                }
+            }
+            for fd in old_fds {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            gl_log!(
+                "GREENLIGHT_KODO_CAM_DMABUF_REGISTERED: count={} {}x{} stride={} format={}",
+                self.camera_dmabuf_ring.registered_fds().len(),
+                info.width,
+                info.height,
+                info.y_stride,
+                geom.format_name()
+            );
+        }
+
+        /// Detach and release all zero-copy camera DMABUF resources and reset Reverse texture
+        /// to 1x1 black (FMVSS 111: never leave a stale frame or leaked FD on stop/reconnect).
+        pub fn clear_camera_dmabufs(&mut self, cam_ipc: Option<&VideoIpcServer>) -> bool {
+            let was_live = self.camera_dmabuf_ring.is_live();
+            self.renderer.reset_reverse_to_black();
+            if let Some(ref mut imp) = self.camera_dmabuf_importer {
+                imp.clear();
+            }
+            self.camera_dmabuf_consec_bind_errs = 0;
+            let (old_fds, released) = self.camera_dmabuf_ring.clear();
+            if let Some(ipc) = cam_ipc {
+                for idx in released {
+                    ipc.send_release(idx);
+                }
+            }
+            for fd in old_fds {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            was_live
+        }
+
+        /// Detach the external Reverse texture back to black and release any active camera DMABUF
+        /// indices back to `greenlight-v4l2-cam` when Reverse exits or loses lock (keeps the 4
+        /// DMABUF FDs and cached `EGLImageKHR` handles warm so re-entry binds in `<0.05 ms`!).
+        pub fn release_active_camera_dmabufs(&mut self, cam_ipc: Option<&VideoIpcServer>) {
+            if !self.camera_dmabuf_ring.has_any_tracked() {
+                return;
+            }
+            self.renderer.reset_reverse_to_black();
+            let released = self.camera_dmabuf_ring.release_active_buffers();
+            if let Some(ipc) = cam_ipc {
+                for idx in released {
+                    ipc.send_release(idx);
+                }
+            }
+        }
+
+        /// Enqueue a newly captured zero-copy camera DMABUF index (latest-frame-wins).
+        pub fn enqueue_camera_dmabuf_present(
+            &mut self,
+            buf_idx: u32,
+            cam_ipc: Option<&VideoIpcServer>,
+        ) {
+            if let Some(dropped) = self.camera_dmabuf_ring.enqueue_present(buf_idx)
+                && let Some(ipc) = cam_ipc
+            {
+                ipc.send_release(dropped);
+            }
+        }
+
+        /// Returns `true` after repeated consecutive EGLImage bind failures so the supervisor can
+        /// close `camera.sock` and let `greenlight-v4l2-cam` self-heal to 2-slot RGB565 SHM.
+        pub fn camera_dmabuf_permanently_failed(&self) -> bool {
+            self.camera_dmabuf_consec_bind_errs >= 4
+        }
+
+        /// Bind the latest pending camera DMABUF frame to `GL_TEXTURE_2D` (`RG16`) before rendering.
+        /// Two-phase commit: mutates ring ownership ONLY after `bind_frame_with_v_offset()` returns
+        /// `Ok(())`; on `Err`, preserves the prior frame and immediately releases `idx` back to V4L2.
+        pub fn bind_pending_camera_dmabuf(
+            &mut self,
+            cam_ipc: Option<&VideoIpcServer>,
+        ) -> Option<u32> {
+            let importer = self.camera_dmabuf_importer.as_mut()?;
+            let (idx, frame, exp_v) = self.camera_dmabuf_ring.peek_pending()?;
+            let is_oes = frame.fourcc != DRM_FORMAT_RGB565;
+            match importer.bind_frame_with_v_offset(&frame, exp_v, self.tex_reverse_ext) {
+                Ok(()) => {
+                    self.camera_dmabuf_consec_bind_errs = 0;
+                    self.camera_dmabuf_ring.commit_bound(idx);
+                    self.renderer
+                        .set_external_reverse_texture(Some((self.tex_reverse_ext, is_oes)));
+                    Some(idx)
+                }
+                Err(e) => {
+                    self.camera_dmabuf_consec_bind_errs =
+                        self.camera_dmabuf_consec_bind_errs.saturating_add(1);
+                    gl_warn!("GREENLIGHT_KODO_CAM_DMABUF_BIND_ERR(idx={idx}): {e}");
+                    if let Some(bad_idx) = self.camera_dmabuf_ring.reject_pending(idx)
+                        && let Some(ipc) = cam_ipc
+                    {
+                        ipc.send_release(bad_idx);
+                    }
+                    None
+                }
+            }
+        }
+
         /// Upload a fallback SW-decoded CarPlay BGRA frame (when CODA960 DMABUF is not active)
         /// directly via `GL_EXT_texture_format_BGRA8888` (zero CPU swizzle on Vivante GC2000;
         /// automatic safe `GL_RGBA` fallback if the extension is absent).
@@ -786,6 +1037,7 @@ pub mod linux_gles {
         /// Upload a live ADV7180/ADV7182 backup camera BGRA frame directly via
         /// `GL_EXT_texture_format_BGRA8888`, eliminating the 1.54 MiB scalar BGRA->RGBA CPU swizzle.
         pub fn upload_camera_bgra(&mut self, words: &[u32]) {
+            self.renderer.set_external_reverse_texture(None);
             self.renderer.upload_reverse_bgra_words(words);
         }
 
@@ -793,6 +1045,7 @@ pub mod linux_gles {
         /// backup camera frame directly from a lock-free 2-slot ping-pong SHM slice (zero `cam_buf`
         /// memcpy, `-55%` upload/tiling traffic vs 800x480 BGRA8888, ping-pong `tex_reverse [2]`).
         pub fn upload_camera_rgb565(&mut self, width: u32, height: u32, rgb565_bytes: &[u8]) {
+            self.renderer.set_external_reverse_texture(None);
             self.renderer
                 .upload_reverse_rgb565(width, height, rgb565_bytes);
         }
@@ -810,6 +1063,19 @@ pub mod linux_gles {
             engine: &KodoEngine,
             rev_hw: bool,
             ipc: Option<&VideoIpcServer>,
+            map_frame: Option<&greenlight_maps::ViewportFrame>,
+        ) -> Result<SwapTelemetry, String> {
+            self.render_and_swap_with_camera(engine, rev_hw, ipc, None, map_frame)
+        }
+
+        /// Render one Kodo Obsidian v1.3 frame and swap on hardware LVDS VSYNC, releasing BOTH
+        /// CarPlay (`ipc`) and Reverse Camera (`cam_ipc`) superseded DMABUFs strictly AFTER VSYNC!
+        pub fn render_and_swap_with_camera(
+            &mut self,
+            engine: &KodoEngine,
+            rev_hw: bool,
+            ipc: Option<&VideoIpcServer>,
+            cam_ipc: Option<&VideoIpcServer>,
             map_frame: Option<&greenlight_maps::ViewportFrame>,
         ) -> Result<SwapTelemetry, String> {
             if rev_hw {
@@ -843,6 +1109,12 @@ pub mod linux_gles {
                     ipc.send_release(released_idx);
                 }
             }
+            let (cam_retired, cam_count) = self.camera_dmabuf_ring.on_post_vsync_swap();
+            if let Some(cam_ipc) = cam_ipc {
+                for &released_idx in &cam_retired[..cam_count] {
+                    cam_ipc.send_release(released_idx);
+                }
+            }
             self.frames_swapped = self.frames_swapped.saturating_add(1);
             // Incrementally warm 1 deferred shader/FBO/VBO-slot per settled idle Home frame OR
             // settled direct-blit CarPlay frame (5 ms GPU -> 11 ms idle headroom!), then warm
@@ -868,17 +1140,34 @@ pub mod linux_gles {
     impl Drop for KodoGlesHost {
         fn drop(&mut self) {
             self.renderer.set_external_carplay_texture(None);
+            self.renderer.set_external_reverse_texture(None);
             if let Some(ref mut imp) = self.dmabuf_importer {
                 imp.clear();
             }
+            if let Some(ref mut imp) = self.camera_dmabuf_importer {
+                imp.clear();
+            }
+            self.camera_dmabuf_consec_bind_errs = 0;
             if self.tex_carplay_ext != 0 {
                 unsafe {
                     (self.renderer.gl().delete_textures)(1, &self.tex_carplay_ext);
                 }
                 self.tex_carplay_ext = 0;
             }
+            if self.tex_reverse_ext != 0 {
+                unsafe {
+                    (self.renderer.gl().delete_textures)(1, &self.tex_reverse_ext);
+                }
+                self.tex_reverse_ext = 0;
+            }
             let (old_fds, _) = self.dmabuf_ring.clear();
             for fd in old_fds {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            let (old_cam_fds, _) = self.camera_dmabuf_ring.clear();
+            for fd in old_cam_fds {
                 unsafe {
                     libc::close(fd);
                 }
@@ -904,6 +1193,7 @@ mod tests {
             u_offset: 384_000,
             v_offset: 0,
             uv_stride: 800,
+            fourcc: 0,
         };
         let (old, rel) = ring.register(nv12, vec![10, 11, 12]);
         assert!(old.is_empty());
@@ -941,6 +1231,7 @@ mod tests {
             u_offset: 384_000,
             v_offset: 480_000,
             uv_stride: 400,
+            fourcc: 0,
         };
         let (old_fds, rel2) = ring.register(yu12, vec![20, 21]);
         assert_eq!(old_fds, vec![10, 11, 12]);
@@ -961,6 +1252,7 @@ mod tests {
             u_offset: 384_000,
             v_offset: 0,
             uv_stride: 800,
+            fourcc: 0,
         };
         let _ = ring.register(nv12, vec![10, 11, 12, 13, 14]);
 
@@ -1164,6 +1456,7 @@ mod tests {
             u_offset: 384_000,
             v_offset: 0,
             uv_stride: 800,
+            fourcc: 0,
         };
         // Registering an empty DMABUF pool MUST NOT mark stream live for CarPlay attach (#43)!
         let _ = ring.register(nv12, vec![30, 31, 32]);
@@ -1190,6 +1483,68 @@ mod tests {
         let (old_fds, released) = ring.clear();
         assert_eq!(old_fds, vec![30, 31, 32]);
         assert_eq!(released, vec![1]);
+        assert!(!ring.is_live());
+        assert!(!ring.has_bound_frame());
+    }
+
+    #[test]
+    fn dmabuf_ring_supports_4_buffer_rg16_rear_camera_lifecycle() {
+        let mut ring = DmabufVideoRing::default();
+        let rg16 = DmabufGeometry::rgb565(800, 480, 1600);
+        assert_eq!(rg16.resolved_fourcc(), DRM_FORMAT_RGB565);
+        assert!(!rg16.is_external_oes());
+        assert_eq!(rg16.format_name(), "RG16");
+
+        let (old, rel) = ring.register(rg16, vec![40, 41, 42, 43]);
+        assert!(old.is_empty());
+        assert!(rel.is_empty());
+        assert!(ring.is_live());
+        assert!(!ring.has_bound_frame());
+
+        // Frame 0 arrives -> binds as single-plane RG16 (uv_offset=0, uv_stride=0, explicit_v=None)
+        assert_eq!(ring.enqueue_present(0), None);
+        let (idx0, frame0, exp_v0) = ring.peek_pending().expect("RG16 frame 0");
+        assert_eq!(idx0, 0);
+        assert_eq!(frame0.dmabuf_fd, 40);
+        assert_eq!(frame0.width, 800);
+        assert_eq!(frame0.height, 480);
+        assert_eq!(frame0.fourcc, DRM_FORMAT_RGB565);
+        assert_eq!(frame0.y_stride, 1600);
+        assert_eq!(frame0.uv_offset, 0);
+        assert_eq!(frame0.uv_stride, 0);
+        assert_eq!(exp_v0, None);
+        ring.commit_bound(idx0);
+        assert!(ring.has_bound_frame());
+        assert_eq!(ring.on_post_vsync_swap().1, 0);
+
+        // Frame 1 then 2 arrive before next VSYNC -> frame 1 immediately returned for QBUF!
+        assert_eq!(ring.enqueue_present(1), None);
+        assert_eq!(ring.enqueue_present(2), Some(1));
+        let (idx2, frame2, _) = ring.peek_pending().expect("RG16 frame 2");
+        assert_eq!(idx2, 2);
+        assert_eq!(frame2.dmabuf_fd, 42);
+        ring.commit_bound(idx2);
+
+        // Post-VSYNC swap releases old displayed buffer 0 back to V4L2!
+        let (retired, cnt) = ring.on_post_vsync_swap();
+        assert_eq!(&retired[..cnt], &[0]);
+
+        // Reverse exit releases active buffer 2 while keeping all 4 FDs warm for instant re-entry!
+        assert_eq!(ring.release_active_buffers(), vec![2]);
+        assert!(ring.is_live());
+        assert!(!ring.has_bound_frame());
+        assert_eq!(ring.registered_fds(), &[40, 41, 42, 43]);
+
+        // Re-entering Reverse binds fresh frame 3 immediately
+        assert_eq!(ring.enqueue_present(3), None);
+        let (idx3, _, _) = ring.peek_pending().unwrap();
+        ring.commit_bound(idx3);
+        assert!(ring.has_bound_frame());
+
+        // Clear on camera stop/disconnect releases active buffer 3 and returns all 4 FDs to close
+        let (old_fds, rel_all) = ring.clear();
+        assert_eq!(old_fds, vec![40, 41, 42, 43]);
+        assert_eq!(rel_all, vec![3]);
         assert!(!ring.is_live());
         assert!(!ring.has_bound_frame());
     }

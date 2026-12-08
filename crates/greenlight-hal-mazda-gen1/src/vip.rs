@@ -732,6 +732,51 @@ pub fn decode_rotary_steps(payload: &[u8]) -> i32 {
     }
 }
 
+/// Mazda Skyactiv VBS `0x0100` (`MSG_WHEEL_SPEED`) zero-speed raw offset (`10,000` = `0.00 km/h`,
+/// `0.01 km/h/LSB`). Verified on real Mazda3 Drive #2..#8 captures (`0f 1027 1027 1027 1027`).
+pub const WHEEL_SPEED_ZERO_OFFSET: u16 = 10_000;
+/// Maximum valid raw wheel speed sample (`40,000` = `0x9c40` = `300.00 km/h`; values above are
+/// SNA/fault). Verified in Stock 74.00.324A `libjcimod_vdt.so::VBS_VDT_Set_L_FrntWhlSped @ 0x1db6c`.
+pub const WHEEL_SPEED_MAX_VALID: u16 = 40_000;
+
+/// Decode Mazda Gen-1 VBS `MSG_WHEEL_SPEED` (`0x0100`) payload into average vehicle speed in
+/// tenths of km/h (`kph_x10`).
+///
+/// Wire format verified in Stock 74.00.324A `libjcimod_can.so::VBS_BUS_CAN_WheelSpeed @ 0x2a65c`
+/// and live Mazda3 captures:
+/// - `payload[0]`: 1-byte PID bitmask (`bit 0` = FL, `bit 1` = FR, `bit 2` = RL, `bit 3` = RR)
+/// - `payload[1..]`: packed 16-bit LE unsigned wheel speeds for each set bit (`0.01 km/h/LSB`,
+///   offset `-100.00 km/h`, i.e. `0x2710 = 10,000` = `0.00 km/h`, max valid `0x9c40 = 40,000`).
+pub fn decode_wheel_speed_kph_x10(payload: &[u8]) -> Option<u16> {
+    let &mask = payload.first()?;
+    let active_mask = mask & 0x0f;
+    if active_mask == 0 {
+        return None;
+    }
+    let mut off = 1usize;
+    let mut sum_hundredths: u32 = 0;
+    let mut valid_count: u32 = 0;
+    for bit in 0..4u8 {
+        if (active_mask & (1 << bit)) == 0 {
+            continue;
+        }
+        if off + 2 > payload.len() {
+            return None;
+        }
+        let raw = u16::from_le_bytes([payload[off], payload[off + 1]]);
+        off += 2;
+        if raw <= WHEEL_SPEED_MAX_VALID {
+            sum_hundredths += u32::from(raw.abs_diff(WHEEL_SPEED_ZERO_OFFSET));
+            valid_count += 1;
+        }
+    }
+    if valid_count == 0 {
+        return None;
+    }
+    let avg_hundredths = (sum_hundredths + valid_count / 2) / valid_count;
+    Some(((avg_hundredths + 5) / 10).min(u32::from(u16::MAX)) as u16)
+}
+
 /// Exact replica of `IUC_SPI_ReTransmission` per-IRQ state machine.
 pub struct VipLinkState {
     /// 0 = normal, 1 = must send ACK, 2 = must send NACK
@@ -755,6 +800,8 @@ pub struct VipLinkState {
     gpio_status_reverse: bool,
     reverse_lamp_active: bool,
     hw_reverse_engaged: bool,
+    desired_cam_pwr_en: Option<bool>,
+    last_wheel_speed_kph_x10: Option<u16>,
     bus_reverse_announced: Option<bool>,
     pub atod_frames_rx: u64,
     last_atod_sample: Option<AtodSample>,
@@ -811,6 +858,8 @@ impl VipLinkState {
             gpio_status_reverse: false,
             reverse_lamp_active: false,
             hw_reverse_engaged: false,
+            desired_cam_pwr_en: None,
+            last_wheel_speed_kph_x10: None,
             bus_reverse_announced: None,
             atod_frames_rx: 0,
             last_atod_sample: None,
@@ -886,6 +935,18 @@ impl VipLinkState {
     /// cold-boot `MSG_SYS_HELLO` (`0x0002`) never disables `MSG_CAM_PWR_EN` while Reverse is active.
     pub fn set_hw_reverse_engaged(&mut self, engaged: bool) {
         self.hw_reverse_engaged = engaged;
+    }
+
+    /// Mirror smart `0x004b` `DO_CAM_PWR_EN` policy target into the VIP link state so cold-boot
+    /// `MSG_SYS_HELLO` (`0x0002`) keeps camera power ON during the Stock 30s boot detection window
+    /// without power-glitching the OEM camera ISP (Reverse always forces `'1'` fail-safe).
+    pub fn set_desired_cam_pwr_en(&mut self, enabled: Option<bool>) {
+        self.desired_cam_pwr_en = enabled;
+    }
+
+    /// Latest decoded vehicle speed (`kph_x10`) from VBS `MSG_WHEEL_SPEED` (`0x0100`).
+    pub fn wheel_speed_kph_x10(&self) -> Option<u16> {
+        self.last_wheel_speed_kph_x10
     }
 
     /// True if either VehicleBus Reverse or direct hardware `GPIO43` Reverse is active.
@@ -1092,13 +1153,13 @@ impl VipLinkState {
         match msg.msg_id {
             MSG_SYS_HELLO => {
                 self.vip_hello_seen = true;
-                // Mirror vim_app: send SPI Comm Ready (0x0160) + sync MIC/CAM defaults,
-                // never disabling camera power if VehicleBus or GPIO43 Reverse is already active!
+                // Mirror vim_app / GpioChip.ko: send SPI Comm Ready (0x0160) + sync MIC/CAM defaults,
+                // never disabling camera power if Reverse OR smart keep-warm policy wants 0x004b='1'!
                 self.enqueue(VipMessage::empty(MSG_SPI_COMM_READY));
                 self.enqueue(VipMessage::ascii_bool(MSG_MIC_PWR_EN, true));
                 self.enqueue(VipMessage::ascii_bool(
                     MSG_CAM_PWR_EN,
-                    self.is_any_reverse_engaged(),
+                    self.is_any_reverse_engaged() || self.desired_cam_pwr_en.unwrap_or(false),
                 ));
             }
             MSG_HB_REQ => {
@@ -1250,6 +1311,11 @@ impl VipLinkState {
                             IgnitionState::Off
                         },
                     }));
+                }
+            }
+            MSG_WHEEL_SPEED => {
+                if let Some(kph_x10) = decode_wheel_speed_kph_x10(&msg.payload) {
+                    self.last_wheel_speed_kph_x10 = Some(kph_x10);
                 }
             }
             MSG_REVERSE_LAMP => {
